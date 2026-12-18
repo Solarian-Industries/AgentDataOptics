@@ -1,0 +1,51 @@
+{
+	"FileVersion": 3,
+	"Version": 1,
+	"VersionName": "1.0.0",
+	"FriendlyName": "Agent Data Optics",
+	"Description": "Deterministic GPU render-data, VRAM buffer, float32 G-Buffer, two-sided garment fit & drape, contour/3D-symmetry, and diagnostic strip metrology suite for AI coding & 3D agents in Unreal Engine 5.9+.",
+	"Category": "Editor",
+	"CreatedBy": "Solarian Industries LLC",
+	"CreatedByURL": "https://github.com/Solarian-Industries/AgentDataOptics",
+	"DocsURL": "https://github.com/Solarian-Industries/AgentDataOptics",
+	"MarketplaceURL": "",
+	"SupportURL": "",
+	"EnabledByDefault": true,
+	"CanContainContent": false,
+	"IsBetaVersion": false,
+	"Installed": false,
+	"Plugins": [
+		{
+			"Name": "ChaosCloth",
+			"Enabled": true
+		},
+		{
+			"Name": "ChaosClothAsset",
+			"Enabled": true
+		},
+		{
+			"Name": "GeometryCollectionPlugin",
+			"Enabled": true
+		},
+		{
+			"Name": "HairStrands",
+			"Enabled": true
+		},
+		{
+			"Name": "GeometryCache",
+			"Enabled": true
+		}
+	],
+	"Modules": [
+		{
+			"Name": "AgentDataOpticsCore",
+			"Type": "Editor",
+			"LoadingPhase": "Default"
+		},
+		{
+			"Name": "AgentDataOpticsEditor",
+			"Type": "Editor",
+			"LoadingPhase": "PostEngineInit"
+		}
+	]
+}

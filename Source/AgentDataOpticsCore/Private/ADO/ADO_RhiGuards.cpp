@@ -1,0 +1,1553 @@
+// Copyright Solarian Industries LLC. MIT License.
+
+#include "ADO/ADO_RhiGuards.h"
+#include "ADO/ADO_PngStrip.h"
+
+#include "AssetCompilingManager.h"
+#include "Async/TaskGraphInterfaces.h"
+#include "CachedGeometry.h"
+#include "Components/DynamicMeshComponent.h"
+#include "Components/PrimitiveComponent.h"
+#include "Components/SceneCaptureComponent2D.h"
+#include "Components/SkeletalMeshComponent.h"
+#include "Components/SkinnedMeshComponent.h"
+#include "Components/StaticMeshComponent.h"
+#include "ContentStreaming.h"
+#include "DynamicMesh/DynamicMesh3.h"
+#include "Engine/Engine.h"
+#include "Engine/SkeletalMesh.h"
+#include "Engine/StaticMesh.h"
+#include "Engine/Texture2D.h"
+#include "Engine/TextureRenderTarget2D.h"
+#include "EngineUtils.h"
+#include "HAL/IConsoleManager.h"
+#include "HAL/PlatformProcess.h"
+#include "Materials/Material.h"
+#include "Materials/MaterialInterface.h"
+#include "Materials/MaterialRenderProxy.h"
+#include "MeshDescription.h"
+#include "Misc/App.h"
+#include "Misc/Paths.h"
+#include "PackedNormal.h"
+#include "PipelineStateCache.h"
+#include "RHI.h"
+#include "RHIGPUReadback.h"
+#include "RawIndexBuffer.h"
+#include "RenderGraphBuilder.h"
+#include "Rendering/SkeletalMeshLODRenderData.h"
+#include "Rendering/SkeletalMeshRenderData.h"
+#include "RenderingThread.h"
+#include "SceneInterface.h"
+#include "SkeletalRenderPublic.h"
+#include "StaticMeshAttributes.h"
+#include "StaticMeshResources.h"
+#include "TextureCompiler.h"
+
+#if ADO_WITH_GROOM
+	#include "GroomComponent.h"
+#endif
+
+#if ADO_WITH_GEOMETRY_COLLECTION
+	#include "GeometryCollection/GeometryCollection.h"
+	#include "GeometryCollection/GeometryCollectionAlgo.h"
+	#include "GeometryCollection/GeometryCollectionComponent.h"
+	#include "GeometryCollection/GeometryCollectionObject.h"
+#endif
+
+namespace ADO_NS
+{
+	bool IsMultiSizeIndexContainerCPUAccessible(const FMultiSizeIndexContainer& Container)
+	{
+		if (!Container.IsIndexBufferValid())
+		{
+			return false;
+		}
+		const FRawStaticIndexBuffer16or32Interface* IB = Container.GetIndexBuffer();
+		if (!IB)
+		{
+			return false;
+		}
+		const int32 NumIdx = IB->Num();
+		if (NumIdx <= 0)
+		{
+			return false;
+		}
+		const int32 ElemBytes = static_cast<int32>(Container.GetDataTypeSize());
+		return IB->GetResourceDataSize() >= NumIdx * FMath::Max(ElemBytes, 2);
+	}
+
+	bool IsStaticMeshTangentsCPUAccessible(const FStaticMeshVertexBuffer& SMVB, uint32 ExpectedVerts)
+	{
+		return SMVB.GetNumVertices() == ExpectedVerts && SMVB.GetTangentData() != nullptr;
+	}
+
+	bool IsSkinWeightsCPUAccessible(const FSkinWeightVertexBuffer* SW, uint32 ExpectedVerts)
+	{
+		if (!SW || SW->GetNumVertices() != ExpectedVerts)
+		{
+			return false;
+		}
+		const FSkinWeightDataVertexBuffer* DataVB = SW->GetDataVertexBuffer();
+		return DataVB != nullptr && DataVB->GetWeightData() != nullptr && DataVB->GetNumVertices() == ExpectedVerts;
+	}
+
+	bool CheckComponentHasFallbackOrInvalidMaterial(UPrimitiveComponent* Comp)
+	{
+		if (!Comp) return false;
+		const int32 NumMats = Comp->GetNumMaterials();
+		if (NumMats <= 0) return false;
+
+		const UMaterial* DefaultSurfMat = UMaterial::GetDefaultMaterial(MD_Surface);
+		const bool bIsSkinned = (Cast<USkinnedMeshComponent>(Comp) != nullptr);
+#if ADO_WITH_GROOM
+		const bool bIsGroom = (Cast<UGroomComponent>(Comp) != nullptr);
+#else
+		const bool bIsGroom = false;
+#endif
+#if ADO_WITH_GEOMETRY_COLLECTION
+		const bool bIsGC = (Cast<UGeometryCollectionComponent>(Comp) != nullptr);
+#else
+		const bool bIsGC = false;
+#endif
+
+		for (int32 i = 0; i < NumMats; ++i)
+		{
+			UMaterialInterface* MatIf = Comp->GetMaterial(i);
+			if (!MatIf) return true;
+			UMaterial* BaseMat = MatIf->GetMaterial();
+			if (!BaseMat || BaseMat == DefaultSurfMat) return true;
+			const FString BaseName = BaseMat->GetName();
+			if (BaseName.Contains(TEXT("WorldGridMaterial")) || BaseName.Contains(TEXT("DefaultMaterial")))
+			{
+				return true;
+			}
+			if (bIsSkinned && !BaseMat->CheckMaterialUsage_Concurrent(MATUSAGE_SkeletalMesh)) return true;
+			if (bIsGroom && !BaseMat->CheckMaterialUsage_Concurrent(MATUSAGE_HairStrands)) return true;
+			if (bIsGC && !BaseMat->CheckMaterialUsage_Concurrent(MATUSAGE_GeometryCollections)) return true;
+		}
+		return false;
+	}
+
+	FBaseColorStats EvaluateBaseColorAndHdrOptics(
+		const TArray<FLinearColor>& BaseColorPixels,
+		const TArray<FLinearColor>& HdrPixels,
+		const TArray<bool>& PixelIsForeground,
+		int32 ResW,
+		int32 ResH,
+		UPrimitiveComponent* OptionalComp)
+	{
+		FBaseColorStats Out;
+		if (OptionalComp)
+		{
+			Out.bFallbackDetected = CheckComponentHasFallbackOrInvalidMaterial(OptionalComp);
+		}
+		const int32 TotalPx = ResW * ResH;
+		if (BaseColorPixels.Num() != TotalPx || PixelIsForeground.Num() != TotalPx)
+		{
+			return Out;
+		}
+
+		double LumSum = 0.0;
+		int32 FgCount = 0;
+		int32 DarkCoalCount = 0;
+		int32 BlownWhiteCount = 0;
+		int32 NeutralGreyCount = 0;
+		int32 GreyStepPairs = 0;
+		int32 CheckedPairs = 0;
+		int32 HdrClippedCount = 0;
+		const bool bHasHdr = (HdrPixels.Num() == TotalPx);
+
+		for (int32 y = 0; y < ResH; ++y)
+		{
+			for (int32 x = 0; x < ResW; ++x)
+			{
+				const int32 Idx = y * ResW + x;
+				if (!PixelIsForeground[Idx]) continue;
+				++FgCount;
+				const FLinearColor& BC = BaseColorPixels[Idx];
+				const float Lum = LinearLuminance(BC);
+				LumSum += Lum;
+				if (Lum < 0.015f) ++DarkCoalCount;
+				if (Lum > 0.85f) ++BlownWhiteCount;
+
+				const float MaxC = FMath::Max3(BC.R, BC.G, BC.B);
+				const float MinC = FMath::Min3(BC.R, BC.G, BC.B);
+				const bool bNeutralGrey = ((MaxC - MinC) < 0.035f) && (Lum >= 0.06f && Lum <= 0.62f);
+				if (bNeutralGrey) ++NeutralGreyCount;
+
+				if (x + 1 < ResW && PixelIsForeground[Idx + 1])
+				{
+					++CheckedPairs;
+					const float NextLum = LinearLuminance(BaseColorPixels[Idx + 1]);
+					if (bNeutralGrey && FMath::Abs(Lum - NextLum) > 0.06f && FMath::Abs(Lum - NextLum) < 0.42f)
+					{
+						++GreyStepPairs;
+					}
+				}
+				if (bHasHdr && LinearLuminance(HdrPixels[Idx]) > 8.0f)
+				{
+					++HdrClippedCount;
+				}
+			}
+		}
+
+		if (FgCount > 0)
+		{
+			Out.MeanLuminance = static_cast<float>(LumSum / static_cast<double>(FgCount));
+			Out.DarkCoalRatio = static_cast<float>(DarkCoalCount) / static_cast<float>(FgCount);
+			Out.BlownWhiteRatio = static_cast<float>(BlownWhiteCount) / static_cast<float>(FgCount);
+			Out.HdrClippedRatio = bHasHdr ? (static_cast<float>(HdrClippedCount) / static_cast<float>(FgCount)) : 0.0f;
+
+			const float GreyFrac = static_cast<float>(NeutralGreyCount) / static_cast<float>(FgCount);
+			const float StepFrac = (CheckedPairs > 0) ? (static_cast<float>(GreyStepPairs) / static_cast<float>(CheckedPairs)) : 0.0f;
+			Out.CheckerboardScore = FMath::Clamp(GreyFrac * FMath::Clamp(StepFrac * 18.0f, 0.0f, 1.0f), 0.0f, 1.0f);
+			if (Out.CheckerboardScore > 0.42f)
+			{
+				Out.bFallbackDetected = true;
+			}
+		}
+		return Out;
+	}
+
+	bool ReadActualGpuSkinCacheGeometryForComponent(
+		USkinnedMeshComponent* Comp,
+		FActualGpuMeshReadbackData& OutData)
+	{
+		OutData = FActualGpuMeshReadbackData();
+		if (!Comp || !Comp->GetSkinnedAsset() || GUsingNullRHI || GDynamicRHI == nullptr || !FApp::CanEverRender())
+		{
+			return false;
+		}
+
+		const FSkeletalMeshRenderData* SkelRenderData = Comp->GetSkeletalMeshRenderData();
+		const FSkeletalMeshObject* MeshObj = Comp->GetMeshObject();
+		if (!SkelRenderData || !MeshObj)
+		{
+			return false;
+		}
+
+		struct FSectionReadbackRequest
+		{
+			uint32 VertexBaseIndex = 0;
+			uint32 NumVertices = 0;
+			uint32 TotalVertexCount = 0;
+			uint32 IndexBaseIndex = 0;
+			uint32 NumPrimitives = 0;
+			uint32 TotalIndexCount = 0;
+			FRHIBuffer* PosRhiBuffer = nullptr;
+			FRHIBuffer* TanRhiBuffer = nullptr;
+			FRHIBuffer* IdxRhiBuffer = nullptr;
+			uint32 PosBufferBytes = 0;
+			uint32 TanBufferBytes = 0;
+			uint32 IdxBufferBytes = 0;
+			uint32 IdxElemBytes = 2;
+		};
+
+		TArray<FSectionReadbackRequest> SectionRequests;
+		TMap<FRHIBuffer*, TUniquePtr<FRHIGPUBufferReadback>> UniqueBufferReadbacks;
+		TMap<FRHIBuffer*, uint32> UniqueBufferSizes;
+		bool bGotCachedGeom = false;
+		int32 ActiveLod = 0;
+
+		ENQUEUE_RENDER_COMMAND(ADOEnqueueActualGpuSkinCacheReadback)(
+			[SkelRenderData, MeshObj, &SectionRequests, &UniqueBufferReadbacks, &UniqueBufferSizes, &bGotCachedGeom, &ActiveLod](FRHICommandListImmediate& RHICmdList)
+			{
+				FCachedGeometry CachedGeom;
+				{
+					FRDGBuilder GraphBuilder(RHICmdList, RDG_EVENT_NAME("ADO_DataOptics_GetCachedGeometry"));
+					if (MeshObj && MeshObj->GetCachedGeometry(GraphBuilder, CachedGeom) && CachedGeom.Sections.Num() > 0)
+					{
+						bGotCachedGeom = true;
+						ActiveLod = CachedGeom.LODIndex;
+						const FSkeletalMeshLODRenderData* LodRD = SkelRenderData->LODRenderData.IsValidIndex(ActiveLod)
+							? &SkelRenderData->LODRenderData[ActiveLod]
+							: nullptr;
+						const bool bNeedGpuIndices = LodRD && !IsMultiSizeIndexContainerCPUAccessible(LodRD->MultiSizeIndexContainer);
+						const uint32 ContainerElemBytes = (LodRD && LodRD->MultiSizeIndexContainer.GetDataTypeSize() == 4) ? 4u : 2u;
+						FRHIBuffer* FallbackLodIdxRhi = (bNeedGpuIndices && LodRD->MultiSizeIndexContainer.IsIndexBufferValid() && LodRD->MultiSizeIndexContainer.GetIndexBuffer())
+							? LodRD->MultiSizeIndexContainer.GetIndexBuffer()->IndexBufferRHI.GetReference()
+							: nullptr;
+
+						for (const FCachedGeometry::Section& Sec : CachedGeom.Sections)
+						{
+							if (!Sec.PositionBuffer || !Sec.PositionBuffer->IsBuffer() || Sec.NumVertices == 0 || Sec.TotalVertexCount == 0)
+							{
+								continue;
+							}
+							FRHIBuffer* PosBuf = Sec.PositionBuffer->GetBuffer();
+							if (!PosBuf)
+							{
+								continue;
+							}
+							FSectionReadbackRequest Req;
+							Req.VertexBaseIndex = Sec.VertexBaseIndex;
+							Req.NumVertices = Sec.NumVertices;
+							Req.TotalVertexCount = Sec.TotalVertexCount;
+							Req.IndexBaseIndex = Sec.IndexBaseIndex;
+							Req.NumPrimitives = Sec.NumPrimitives;
+							Req.TotalIndexCount = Sec.TotalIndexCount;
+							Req.PosRhiBuffer = PosBuf;
+							Req.PosBufferBytes = FMath::Min<uint32>(PosBuf->GetSize(), Sec.TotalVertexCount * 12u);
+							if (Sec.TangentBuffer && Sec.TangentBuffer->IsBuffer())
+							{
+								Req.TanRhiBuffer = Sec.TangentBuffer->GetBuffer();
+								if (Req.TanRhiBuffer)
+								{
+									Req.TanBufferBytes = Req.TanRhiBuffer->GetSize();
+								}
+							}
+							if (bNeedGpuIndices)
+							{
+								FRHIBuffer* IdxBuf = (Sec.IndexBuffer && Sec.IndexBuffer->IsBuffer())
+									? Sec.IndexBuffer->GetBuffer()
+									: FallbackLodIdxRhi;
+								if (IdxBuf && IdxBuf->GetSize() >= 6u)
+								{
+									Req.IdxRhiBuffer = IdxBuf;
+									Req.IdxBufferBytes = IdxBuf->GetSize();
+									Req.IdxElemBytes = (IdxBuf->GetStride() == 4u || (Sec.TotalIndexCount > 0 && IdxBuf->GetSize() >= Sec.TotalIndexCount * 4u))
+										? 4u
+										: ContainerElemBytes;
+								}
+							}
+							SectionRequests.Add(Req);
+						}
+					}
+					GraphBuilder.Execute();
+				}
+
+				for (const FSectionReadbackRequest& Req : SectionRequests)
+				{
+					if (Req.PosRhiBuffer && Req.PosBufferBytes > 0 && !UniqueBufferReadbacks.Contains(Req.PosRhiBuffer))
+					{
+						TUniquePtr<FRHIGPUBufferReadback> PosRB = MakeUnique<FRHIGPUBufferReadback>(TEXT("ADO_SkinPosRB"));
+						PosRB->EnqueueCopy(RHICmdList, Req.PosRhiBuffer, Req.PosBufferBytes);
+						UniqueBufferReadbacks.Add(Req.PosRhiBuffer, MoveTemp(PosRB));
+						UniqueBufferSizes.Add(Req.PosRhiBuffer, Req.PosBufferBytes);
+					}
+					if (Req.TanRhiBuffer && Req.TanBufferBytes > 0 && !UniqueBufferReadbacks.Contains(Req.TanRhiBuffer))
+					{
+						TUniquePtr<FRHIGPUBufferReadback> TanRB = MakeUnique<FRHIGPUBufferReadback>(TEXT("ADO_SkinTanRB"));
+						TanRB->EnqueueCopy(RHICmdList, Req.TanRhiBuffer, Req.TanBufferBytes);
+						UniqueBufferReadbacks.Add(Req.TanRhiBuffer, MoveTemp(TanRB));
+						UniqueBufferSizes.Add(Req.TanRhiBuffer, Req.TanBufferBytes);
+					}
+					if (Req.IdxRhiBuffer && Req.IdxBufferBytes > 0 && !UniqueBufferReadbacks.Contains(Req.IdxRhiBuffer))
+					{
+						TUniquePtr<FRHIGPUBufferReadback> IdxRB = MakeUnique<FRHIGPUBufferReadback>(TEXT("ADO_SkinIdxRB"));
+						IdxRB->EnqueueCopy(RHICmdList, Req.IdxRhiBuffer, Req.IdxBufferBytes);
+						UniqueBufferReadbacks.Add(Req.IdxRhiBuffer, MoveTemp(IdxRB));
+						UniqueBufferSizes.Add(Req.IdxRhiBuffer, Req.IdxBufferBytes);
+					}
+				}
+			});
+		FlushRenderingCommands();
+
+		TMap<FRHIBuffer*, TArray<uint8>> CopiedBufferBytes;
+		ENQUEUE_RENDER_COMMAND(ADOLockActualGpuSkinCacheReadback)(
+			[&UniqueBufferReadbacks, &UniqueBufferSizes, &CopiedBufferBytes](FRHICommandListImmediate& RHICmdList)
+			{
+				RHICmdList.SubmitAndBlockUntilGPUIdle();
+				for (auto& Pair : UniqueBufferReadbacks)
+				{
+					FRHIBuffer* BufKey = Pair.Key;
+					FRHIGPUBufferReadback* RB = Pair.Value.Get();
+					const uint32 NumBytes = UniqueBufferSizes.FindRef(BufKey);
+					if (RB && NumBytes > 0)
+					{
+						if (const void* MappedPtr = RB->Lock(NumBytes))
+						{
+							TArray<uint8>& Dst = CopiedBufferBytes.Add(BufKey);
+							Dst.SetNumUninitialized(static_cast<int32>(NumBytes));
+							FMemory::Memcpy(Dst.GetData(), MappedPtr, NumBytes);
+							RB->Unlock();
+						}
+					}
+				}
+				UniqueBufferReadbacks.Empty();
+			});
+		FlushRenderingCommands();
+
+		if (!bGotCachedGeom || SectionRequests.Num() == 0 || !SkelRenderData->LODRenderData.IsValidIndex(ActiveLod))
+		{
+			return false;
+		}
+
+		const FSkeletalMeshLODRenderData& LODData = SkelRenderData->LODRenderData[ActiveLod];
+		const int32 TotalVerts = static_cast<int32>(LODData.StaticVertexBuffers.PositionVertexBuffer.GetNumVertices());
+		if (TotalVerts <= 0)
+		{
+			return false;
+		}
+
+		OutData.ActiveLOD = ActiveLod;
+		OutData.WorldPositions.Init(FVector::ZeroVector, TotalVerts);
+		OutData.WorldNormals.Init(FVector::ForwardVector, TotalVerts);
+		OutData.ValidSectionVertexMask.Init(false, TotalVerts);
+
+		const FTransform CompToWorld = Comp->GetComponentTransform();
+		const FVector CompScale = CompToWorld.GetScale3D();
+		const FVector InvSafeScale(
+			FMath::Abs(CompScale.X) > 1.0e-5 ? (1.0 / CompScale.X) : 1.0,
+			FMath::Abs(CompScale.Y) > 1.0e-5 ? (1.0 / CompScale.Y) : 1.0,
+			FMath::Abs(CompScale.Z) > 1.0e-5 ? (1.0 / CompScale.Z) : 1.0);
+		const FQuat CompRot = CompToWorld.GetRotation();
+		const bool bHighPrecisionTangents = LODData.StaticVertexBuffers.StaticMeshVertexBuffer.GetUseHighPrecisionTangentBasis();
+
+		int32 PopulatedVerts = 0;
+		for (const FSectionReadbackRequest& Req : SectionRequests)
+		{
+			const TArray<uint8>* RawPos = CopiedBufferBytes.Find(Req.PosRhiBuffer);
+			if (!RawPos || RawPos->Num() < 12) continue;
+			const TArray<uint8>* RawTan = Req.TanRhiBuffer ? CopiedBufferBytes.Find(Req.TanRhiBuffer) : nullptr;
+			const uint32 TanStride = (RawTan && Req.TotalVertexCount > 0)
+				? (static_cast<uint32>(RawTan->Num()) / Req.TotalVertexCount)
+				: 0u;
+
+			const uint32 EndVert = FMath::Min<uint32>(Req.VertexBaseIndex + Req.NumVertices, static_cast<uint32>(TotalVerts));
+			for (uint32 v = Req.VertexBaseIndex; v < EndVert; ++v)
+			{
+				const uint32 ByteOff = v * 12u;
+				if (ByteOff + 12u > static_cast<uint32>(RawPos->Num())) break;
+				const float* PosFloats = reinterpret_cast<const float*>(RawPos->GetData() + ByteOff);
+				OutData.WorldPositions[v] = CompToWorld.TransformPosition(FVector(PosFloats[0], PosFloats[1], PosFloats[2]));
+
+				FVector LocalNorm(0.0, 0.0, 1.0);
+				if (RawTan && (TanStride == 16u || (bHighPrecisionTangents && static_cast<uint32>(RawTan->Num()) >= (v + 1u) * 16u)))
+				{
+					const FPackedRGBA16N* Pair16 = reinterpret_cast<const FPackedRGBA16N*>(RawTan->GetData() + v * 16u);
+					LocalNorm = Pair16[1].ToFVector().GetSafeNormal();
+				}
+				else if (RawTan && static_cast<uint32>(RawTan->Num()) >= (v + 1u) * 8u)
+				{
+					const FPackedNormal* Pair8 = reinterpret_cast<const FPackedNormal*>(RawTan->GetData() + v * 8u);
+					LocalNorm = Pair8[1].ToFVector().GetSafeNormal();
+				}
+				else if (IsStaticMeshTangentsCPUAccessible(LODData.StaticVertexBuffers.StaticMeshVertexBuffer, static_cast<uint32>(TotalVerts)))
+				{
+					LocalNorm = FVector(LODData.StaticVertexBuffers.StaticMeshVertexBuffer.VertexTangentZ(v)).GetSafeNormal();
+				}
+
+				OutData.WorldNormals[v] = CompRot.RotateVector(LocalNorm * InvSafeScale).GetSafeNormal();
+				if (!OutData.ValidSectionVertexMask[v])
+				{
+					OutData.ValidSectionVertexMask[v] = true;
+					++PopulatedVerts;
+				}
+			}
+		}
+
+		if (IsMultiSizeIndexContainerCPUAccessible(LODData.MultiSizeIndexContainer))
+		{
+			LODData.MultiSizeIndexContainer.GetIndexBuffer(OutData.Indices);
+		}
+		else
+		{
+			TSet<FRHIBuffer*> UnpackedFullBuffers;
+			for (const FSectionReadbackRequest& Req : SectionRequests)
+			{
+				if (!Req.IdxRhiBuffer) continue;
+				const TArray<uint8>* RawIdxBytes = CopiedBufferBytes.Find(Req.IdxRhiBuffer);
+				if (!RawIdxBytes || RawIdxBytes->Num() < static_cast<int32>(Req.IdxElemBytes * 3u)) continue;
+				const uint32 MaxIndicesInBuf = static_cast<uint32>(RawIdxBytes->Num()) / FMath::Max(Req.IdxElemBytes, 2u);
+				uint32 FirstIdx = 0u;
+				uint32 EndIdx = MaxIndicesInBuf;
+				if (Req.NumPrimitives > 0 && Req.IndexBaseIndex + Req.NumPrimitives * 3u <= MaxIndicesInBuf)
+				{
+					FirstIdx = Req.IndexBaseIndex;
+					EndIdx = Req.IndexBaseIndex + Req.NumPrimitives * 3u;
+				}
+				else if (UnpackedFullBuffers.Contains(Req.IdxRhiBuffer))
+				{
+					continue;
+				}
+				else
+				{
+					UnpackedFullBuffers.Add(Req.IdxRhiBuffer);
+				}
+
+				OutData.Indices.Reserve(OutData.Indices.Num() + static_cast<int32>(EndIdx - FirstIdx));
+				if (Req.IdxElemBytes == 4u)
+				{
+					const uint32* Ptr32 = reinterpret_cast<const uint32*>(RawIdxBytes->GetData());
+					for (uint32 k = FirstIdx; k < EndIdx; ++k)
+					{
+						OutData.Indices.Add(Ptr32[k]);
+					}
+				}
+				else
+				{
+					const uint16* Ptr16 = reinterpret_cast<const uint16*>(RawIdxBytes->GetData());
+					for (uint32 k = FirstIdx; k < EndIdx; ++k)
+					{
+						OutData.Indices.Add(static_cast<uint32>(Ptr16[k]));
+					}
+				}
+			}
+		}
+
+		OutData.bReadFromGpuVram = (PopulatedVerts > 0);
+		return OutData.bReadFromGpuVram;
+	}
+
+	bool ExtractActualWorldGeometryForPrimitive(
+		UPrimitiveComponent* PrimComp,
+		FActualGpuMeshReadbackData& OutData)
+	{
+		OutData = FActualGpuMeshReadbackData();
+		if (!PrimComp) return false;
+
+		const FTransform CompToWorld = PrimComp->GetComponentTransform();
+		const FVector CompScale = CompToWorld.GetScale3D();
+		const FVector InvSafeScale(
+			FMath::Abs(CompScale.X) > 1.0e-5 ? (1.0 / CompScale.X) : 1.0,
+			FMath::Abs(CompScale.Y) > 1.0e-5 ? (1.0 / CompScale.Y) : 1.0,
+			FMath::Abs(CompScale.Z) > 1.0e-5 ? (1.0 / CompScale.Z) : 1.0);
+		const FQuat CompRot = CompToWorld.GetRotation();
+
+		if (USkinnedMeshComponent* SkinnedComp = Cast<USkinnedMeshComponent>(PrimComp))
+		{
+			const FSkeletalMeshRenderData* RD = SkinnedComp->GetSkeletalMeshRenderData();
+			if (RD && RD->LODRenderData.Num() > 0)
+			{
+				const FSkeletalMeshLODRenderData& LOD0 = RD->LODRenderData[0];
+				const uint32 NumV = LOD0.StaticVertexBuffers.PositionVertexBuffer.GetNumVertices();
+				const bool bHasCPUIdx = IsMultiSizeIndexContainerCPUAccessible(LOD0.MultiSizeIndexContainer);
+				const USkeletalMesh* SkelAssetCheck = Cast<USkeletalMesh>(SkinnedComp->GetSkinnedAsset());
+				const bool bHasFallbackMD = (SkelAssetCheck && SkelAssetCheck->HasMeshDescription(0));
+				if (NumV > 0 &&
+					LOD0.StaticVertexBuffers.PositionVertexBuffer.GetVertexData() != nullptr &&
+					(!FPlatformProperties::RequiresCookedData() || LOD0.StaticVertexBuffers.PositionVertexBuffer.GetAllowCPUAccess()) &&
+					(bHasCPUIdx || !bHasFallbackMD))
+				{
+					OutData.WorldPositions.SetNumUninitialized(NumV);
+					OutData.WorldNormals.Init(FVector::UpVector, NumV);
+					OutData.ValidSectionVertexMask.Init(true, NumV);
+
+					TArray<FVector3f> SkinnedLocal;
+					const FSkinWeightVertexBuffer* SW = SkinnedComp->GetSkinWeightBuffer(0);
+					bool bUsedSkinned = false;
+					if (SW && IsSkinWeightsCPUAccessible(SW, NumV))
+					{
+						TArray<FMatrix44f> RefToLocals;
+						SkinnedComp->GetCurrentRefToLocalMatrices(RefToLocals, 0);
+						if (RefToLocals.Num() > 0)
+						{
+							USkinnedMeshComponent::ComputeSkinnedPositions(SkinnedComp, SkinnedLocal, RefToLocals, LOD0, *SW);
+							bUsedSkinned = (SkinnedLocal.Num() == static_cast<int32>(NumV));
+						}
+					}
+					const bool bHasTan = IsStaticMeshTangentsCPUAccessible(LOD0.StaticVertexBuffers.StaticMeshVertexBuffer, NumV);
+					for (uint32 v = 0; v < NumV; ++v)
+					{
+						const FVector3f LP = bUsedSkinned ? SkinnedLocal[v] : LOD0.StaticVertexBuffers.PositionVertexBuffer.VertexPosition(v);
+						OutData.WorldPositions[v] = CompToWorld.TransformPosition(FVector(LP));
+						if (bHasTan)
+						{
+							const FVector LocalN = FVector(LOD0.StaticVertexBuffers.StaticMeshVertexBuffer.VertexTangentZ(v)).GetSafeNormal();
+							if (!LocalN.IsNearlyZero())
+							{
+								OutData.WorldNormals[v] = CompRot.RotateVector(LocalN * InvSafeScale).GetSafeNormal();
+							}
+						}
+					}
+					if (bHasCPUIdx)
+					{
+						LOD0.MultiSizeIndexContainer.GetIndexBuffer(OutData.Indices);
+					}
+					if (OutData.WorldPositions.Num() > 0 && (OutData.Indices.Num() >= 3 || !bHasFallbackMD))
+					{
+						return true;
+					}
+					OutData = FActualGpuMeshReadbackData();
+				}
+			}
+			if (USkeletalMesh* SkelMesh = Cast<USkeletalMesh>(SkinnedComp->GetSkinnedAsset()))
+			{
+				if (SkelMesh->HasMeshDescription(0))
+				{
+					if (const FMeshDescription* MD = SkelMesh->GetMeshDescription(0))
+					{
+						const TVertexAttributesConstRef<FVector3f> DescPos = MD->GetVertexPositions();
+						FStaticMeshConstAttributes ConstAttribs(*MD);
+						const TVertexInstanceAttributesConstRef<FVector3f> InstNormals = ConstAttribs.GetVertexInstanceNormals();
+						const int32 MaxVID = MD->Vertices().GetArraySize();
+						OutData.WorldPositions.Init(FVector::ZeroVector, MaxVID);
+						OutData.WorldNormals.Init(FVector::UpVector, MaxVID);
+						OutData.ValidSectionVertexMask.Init(false, MaxVID);
+						for (const FVertexID VID : MD->Vertices().GetElementIDs())
+						{
+							OutData.WorldPositions[VID.GetValue()] = CompToWorld.TransformPosition(FVector(DescPos[VID]));
+							OutData.ValidSectionVertexMask[VID.GetValue()] = true;
+						}
+						for (const FTriangleID TID : MD->Triangles().GetElementIDs())
+						{
+							const TArrayView<const FVertexInstanceID> TriInsts = MD->GetTriangleVertexInstances(TID);
+							if (TriInsts.Num() == 3)
+							{
+								for (int32 c = 0; c < 3; ++c)
+								{
+									const int32 VIdx = MD->GetVertexInstanceVertex(TriInsts[c]).GetValue();
+									if (InstNormals.IsValid() && OutData.WorldNormals.IsValidIndex(VIdx))
+									{
+										const FVector LocalN = FVector(InstNormals[TriInsts[c]]).GetSafeNormal();
+										if (!LocalN.IsNearlyZero())
+										{
+											OutData.WorldNormals[VIdx] = CompRot.RotateVector(LocalN * InvSafeScale).GetSafeNormal();
+										}
+									}
+									OutData.Indices.Add(static_cast<uint32>(VIdx));
+								}
+							}
+						}
+						return OutData.WorldPositions.Num() > 0 && OutData.Indices.Num() >= 3;
+					}
+				}
+			}
+			return false;
+		}
+
+		if (const UDynamicMeshComponent* DynComp = Cast<UDynamicMeshComponent>(PrimComp))
+		{
+			const UE::Geometry::FDynamicMesh3* DynMesh = DynComp->GetMesh();
+			if (!DynMesh || DynMesh->VertexCount() == 0) return false;
+			const int32 MaxVID = DynMesh->MaxVertexID();
+			OutData.WorldPositions.Init(FVector::ZeroVector, MaxVID);
+			OutData.WorldNormals.Init(FVector::UpVector, MaxVID);
+			OutData.ValidSectionVertexMask.Init(false, MaxVID);
+			for (int32 VID : DynMesh->VertexIndicesItr())
+			{
+				if (!OutData.WorldPositions.IsValidIndex(VID)) continue;
+				OutData.WorldPositions[VID] = CompToWorld.TransformPosition(FVector(DynMesh->GetVertex(VID)));
+				if (DynMesh->HasVertexNormals())
+				{
+					const FVector LocalN = FVector(DynMesh->GetVertexNormal(VID)).GetSafeNormal();
+					if (!LocalN.IsNearlyZero())
+					{
+						OutData.WorldNormals[VID] = CompRot.RotateVector(LocalN * InvSafeScale).GetSafeNormal();
+					}
+				}
+				OutData.ValidSectionVertexMask[VID] = true;
+			}
+			for (int32 TID : DynMesh->TriangleIndicesItr())
+			{
+				const UE::Geometry::FIndex3i Tri = DynMesh->GetTriangle(TID);
+				OutData.Indices.Add(static_cast<uint32>(Tri.A));
+				OutData.Indices.Add(static_cast<uint32>(Tri.B));
+				OutData.Indices.Add(static_cast<uint32>(Tri.C));
+			}
+			// Synthesize smooth vertex normals when DynamicMesh3 has no explicit vertex normals
+			if (!DynMesh->HasVertexNormals() && OutData.Indices.Num() >= 3)
+			{
+				TArray<FVector> AccNormals;
+				AccNormals.Init(FVector::ZeroVector, MaxVID);
+				for (int32 t = 0; t + 2 < OutData.Indices.Num(); t += 3)
+				{
+					const int32 I0 = static_cast<int32>(OutData.Indices[t]);
+					const int32 I1 = static_cast<int32>(OutData.Indices[t + 1]);
+					const int32 I2 = static_cast<int32>(OutData.Indices[t + 2]);
+					if (!OutData.WorldPositions.IsValidIndex(I0) || !OutData.WorldPositions.IsValidIndex(I1) || !OutData.WorldPositions.IsValidIndex(I2)) continue;
+					const FVector FN = FVector::CrossProduct(
+						OutData.WorldPositions[I2] - OutData.WorldPositions[I0],
+						OutData.WorldPositions[I1] - OutData.WorldPositions[I0]);
+					AccNormals[I0] += FN;
+					AccNormals[I1] += FN;
+					AccNormals[I2] += FN;
+				}
+				for (int32 v = 0; v < MaxVID; ++v)
+				{
+					if (OutData.ValidSectionVertexMask[v] && !AccNormals[v].IsNearlyZero())
+					{
+						OutData.WorldNormals[v] = AccNormals[v].GetSafeNormal();
+					}
+				}
+			}
+			return OutData.WorldPositions.Num() > 0;
+		}
+
+		if (const UStaticMeshComponent* SMComp = Cast<UStaticMeshComponent>(PrimComp))
+		{
+			UStaticMesh* StaticMesh = SMComp->GetStaticMesh();
+			if (!StaticMesh) return false;
+			const bool bHasValidSource0 = (StaticMesh->GetNumSourceModels() > 0 && StaticMesh->IsSourceModelValid(0));
+			const FStaticMeshRenderData* RD = StaticMesh->GetRenderData();
+			if (RD && RD->LODResources.Num() > 0 &&
+				RD->LODResources[0].VertexBuffers.PositionVertexBuffer.GetNumVertices() > 0 &&
+				RD->LODResources[0].VertexBuffers.PositionVertexBuffer.GetVertexData() != nullptr &&
+				(!FPlatformProperties::RequiresCookedData() || RD->LODResources[0].VertexBuffers.PositionVertexBuffer.GetAllowCPUAccess()) &&
+				(RD->LODResources[0].IndexBuffer.GetArrayView().Num() >= 3 || !bHasValidSource0))
+			{
+				const FStaticMeshLODResources& LOD0 = RD->LODResources[0];
+				const uint32 NumV = LOD0.VertexBuffers.PositionVertexBuffer.GetNumVertices();
+				const FStaticMeshVertexBuffer& SMVB = LOD0.VertexBuffers.StaticMeshVertexBuffer;
+				const bool bHasTan = (!FPlatformProperties::RequiresCookedData() || SMVB.GetAllowCPUAccess()) &&
+					(SMVB.GetNumVertices() == NumV && SMVB.GetTangentData() != nullptr);
+				OutData.WorldPositions.SetNumUninitialized(NumV);
+				OutData.WorldNormals.Init(FVector::UpVector, NumV);
+				OutData.ValidSectionVertexMask.Init(true, NumV);
+				for (uint32 v = 0; v < NumV; ++v)
+				{
+					OutData.WorldPositions[v] = CompToWorld.TransformPosition(FVector(LOD0.VertexBuffers.PositionVertexBuffer.VertexPosition(v)));
+					if (bHasTan)
+					{
+						const FVector LocalN = FVector(SMVB.VertexTangentZ(v)).GetSafeNormal();
+						if (!LocalN.IsNearlyZero())
+						{
+							OutData.WorldNormals[v] = CompRot.RotateVector(LocalN * InvSafeScale).GetSafeNormal();
+						}
+					}
+				}
+				FIndexArrayView IdxView = LOD0.IndexBuffer.GetArrayView();
+				OutData.Indices.SetNumUninitialized(IdxView.Num());
+				for (int32 i = 0; i < IdxView.Num(); ++i) OutData.Indices[i] = IdxView[i];
+				return OutData.WorldPositions.Num() > 0;
+			}
+			if (StaticMesh->GetNumSourceModels() > 0 && StaticMesh->IsSourceModelValid(0))
+			{
+				if (const FMeshDescription* MD = StaticMesh->GetMeshDescription(0))
+				{
+					if (!MD->IsEmpty())
+					{
+						const FVector3f BuildScale3f(StaticMesh->GetSourceModel(0).BuildSettings.BuildScale3D);
+						const TVertexAttributesConstRef<FVector3f> DescPos = MD->GetVertexPositions();
+						FStaticMeshConstAttributes ConstAttribs(*MD);
+						const TVertexInstanceAttributesConstRef<FVector3f> InstNormals = ConstAttribs.GetVertexInstanceNormals();
+						const int32 MaxVID = MD->Vertices().GetArraySize();
+						OutData.WorldPositions.Init(FVector::ZeroVector, MaxVID);
+						OutData.WorldNormals.Init(FVector::UpVector, MaxVID);
+						OutData.ValidSectionVertexMask.Init(false, MaxVID);
+						for (const FVertexID VID : MD->Vertices().GetElementIDs())
+						{
+							OutData.WorldPositions[VID.GetValue()] = CompToWorld.TransformPosition(FVector(DescPos[VID] * BuildScale3f));
+							OutData.ValidSectionVertexMask[VID.GetValue()] = true;
+						}
+						for (const FTriangleID TID : MD->Triangles().GetElementIDs())
+						{
+							const TArrayView<const FVertexInstanceID> TriInsts = MD->GetTriangleVertexInstances(TID);
+							if (TriInsts.Num() == 3)
+							{
+								for (int32 c = 0; c < 3; ++c)
+								{
+									const int32 VIdx = MD->GetVertexInstanceVertex(TriInsts[c]).GetValue();
+									if (InstNormals.IsValid() && OutData.WorldNormals.IsValidIndex(VIdx))
+									{
+										const FVector LocalN = FVector(InstNormals[TriInsts[c]]).GetSafeNormal();
+										if (!LocalN.IsNearlyZero())
+										{
+											OutData.WorldNormals[VIdx] = CompRot.RotateVector(LocalN * InvSafeScale).GetSafeNormal();
+										}
+									}
+									OutData.Indices.Add(static_cast<uint32>(VIdx));
+								}
+							}
+						}
+						return OutData.WorldPositions.Num() > 0;
+					}
+				}
+			}
+			return false;
+		}
+
+#if ADO_WITH_GEOMETRY_COLLECTION
+		if (UGeometryCollectionComponent* GCComp = Cast<UGeometryCollectionComponent>(PrimComp))
+		{
+			const UGeometryCollection* RestGC = GCComp->GetRestCollection();
+			const FGeometryCollection* Collection = RestGC ? const_cast<UGeometryCollection*>(RestGC)->GetGeometryCollection().Get() : nullptr;
+			if (!Collection || Collection->Vertex.Num() == 0) return false;
+			const TArray<FTransform3f>& LiveCST = GCComp->GetComponentSpaceTransforms3f();
+			const int32 NumVerts = Collection->Vertex.Num();
+			OutData.WorldPositions.Init(FVector::ZeroVector, NumVerts);
+			OutData.WorldNormals.Init(FVector::UpVector, NumVerts);
+			OutData.ValidSectionVertexMask.Init(false, NumVerts);
+
+			const int32 NumGeoms = Collection->NumElements(FGeometryCollection::GeometryGroup);
+			for (int32 g = 0; g < NumGeoms; ++g)
+			{
+				const int32 BoneIdx = Collection->TransformIndex[g];
+				if (!Collection->Transform.IsValidIndex(BoneIdx)) continue;
+				const FTransform BoneCompXf = LiveCST.IsValidIndex(BoneIdx)
+					? FTransform(LiveCST[BoneIdx])
+					: GeometryCollectionAlgo::GlobalMatrix(Collection->Transform, Collection->Parent, BoneIdx);
+				const FTransform BoneWorldXf = BoneCompXf * CompToWorld;
+				const int32 VStart = Collection->VertexStart[g];
+				const int32 VCount = Collection->VertexCount[g];
+				for (int32 v = VStart; v < VStart + VCount && v < NumVerts; ++v)
+				{
+					OutData.WorldPositions[v] = BoneWorldXf.TransformPosition(FVector(Collection->Vertex[v]));
+					if (Collection->Normal.IsValidIndex(v))
+					{
+						const FVector LocalN = FVector(Collection->Normal[v]).GetSafeNormal();
+						if (!LocalN.IsNearlyZero())
+						{
+							OutData.WorldNormals[v] = BoneWorldXf.TransformVectorNoScale(LocalN).GetSafeNormal();
+						}
+					}
+					OutData.ValidSectionVertexMask[v] = true;
+				}
+			}
+			const int32 NumFaces = Collection->Indices.Num();
+			OutData.Indices.Reserve(NumFaces * 3);
+			for (int32 f = 0; f < NumFaces; ++f)
+			{
+				if (Collection->Visible.IsValidIndex(f) && !Collection->Visible[f]) continue;
+				const FIntVector& Tri = Collection->Indices[f];
+				OutData.Indices.Add(static_cast<uint32>(Tri.X));
+				OutData.Indices.Add(static_cast<uint32>(Tri.Y));
+				OutData.Indices.Add(static_cast<uint32>(Tri.Z));
+			}
+			return OutData.WorldPositions.Num() > 0;
+		}
+#endif
+
+		return false;
+	}
+
+	double EvaluateTiltInvariantAnnularBaselineCm(const TArray<FVector>& SamplesUVW)
+	{
+		if (SamplesUVW.Num() == 0) return 0.0;
+		if (SamplesUVW.Num() < 6)
+		{
+			double Sum = 0.0;
+			for (const FVector& S : SamplesUVW) Sum += S.Z;
+			return Sum / static_cast<double>(SamplesUVW.Num());
+		}
+
+		double N = static_cast<double>(SamplesUVW.Num());
+		double Su = 0.0, Sv = 0.0, Suu = 0.0, Suv = 0.0, Svv = 0.0;
+		double Sh = 0.0, Suh = 0.0, Svh = 0.0;
+		for (const FVector& S : SamplesUVW)
+		{
+			Su += S.X; Sv += S.Y;
+			Suu += S.X * S.X; Suv += S.X * S.Y; Svv += S.Y * S.Y;
+			Sh += S.Z; Suh += S.X * S.Z; Svh += S.Y * S.Z;
+		}
+		Suu += 1.0e-4;
+		Svv += 1.0e-4;
+		const double Det = N * (Suu * Svv - Suv * Suv) - Su * (Su * Svv - Suv * Sv) + Sv * (Su * Suv - Suu * Sv);
+		if (FMath::Abs(Det) < 1.0e-7) return Sh / N;
+		const double DetA = Sh * (Suu * Svv - Suv * Suv) - Su * (Suh * Svv - Suv * Svh) + Sv * (Suh * Suv - Suu * Svh);
+		return DetA / Det;
+	}
+
+	int32 ClassifyComponentLayerRank(UPrimitiveComponent* Comp)
+	{
+		if (!Comp) return 0;
+		const FString Name = Comp->GetName().ToLower();
+		if (Name.Contains(TEXT("helmet")) || Name.Contains(TEXT("headgear")) || Name.Contains(TEXT("hood")) ||
+			Name.Contains(TEXT("armor")) || Name.Contains(TEXT("plate")) || Name.Contains(TEXT("pauldron")) || Name.Contains(TEXT("belt")))
+		{
+			return 3;
+		}
+		if (Name.Contains(TEXT("bra")) || Name.Contains(TEXT("under")) || Name.Contains(TEXT("lingerie")) || Name.Contains(TEXT("bikini")))
+		{
+			return 1;
+		}
+		if (Name.Contains(TEXT("shirt")) || Name.Contains(TEXT("top")) || Name.Contains(TEXT("dress")) ||
+			Name.Contains(TEXT("skirt")) || Name.Contains(TEXT("jacket")) || Name.Contains(TEXT("coat")) ||
+			Name.Contains(TEXT("outfit")) || Name.Contains(TEXT("garment")) || Name.Contains(TEXT("cloth")) ||
+			Name.Contains(TEXT("pants")) || Name.Contains(TEXT("shorts")) || Name.Contains(TEXT("corset")) ||
+			Name.Contains(TEXT("tunic")) || Name.Contains(TEXT("robe")))
+		{
+			return 2;
+		}
+		if (USkinnedMeshComponent* Skinned = Cast<USkinnedMeshComponent>(Comp))
+		{
+			if (Skinned->LeaderPoseComponent.IsValid()) return 2;
+		}
+		return 0;
+	}
+
+	FCaptureSession::FCaptureSession(UWorld* InWorld, int32 InResolution, bool bInEnableHardwareRhi)
+		: World(InWorld)
+		, Resolution(FMath::Clamp(InResolution, 128, 1024))
+		, bHardwareRhi(bInEnableHardwareRhi && !GUsingNullRHI && GDynamicRHI != nullptr && FApp::CanEverRender() && InWorld != nullptr)
+	{
+		if (bHardwareRhi)
+		{
+			auto OverrideIntCVar = [this](const TCHAR* Name, int32 TempVal)
+			{
+				if (IConsoleVariable* V = IConsoleManager::Get().FindConsoleVariable(Name))
+				{
+					SavedCVars.Add({ V, V->GetInt() });
+					V->Set(TempVal, ECVF_SetByCode);
+				}
+			};
+			OverrideIntCVar(TEXT("r.AsyncPipelineCompile"), 0);
+			OverrideIntCVar(TEXT("r.RayTracing.NonBlockingPipelineCreation"), 0);
+			OverrideIntCVar(TEXT("r.PSOPrecaching"), 0);
+			if (IConsoleVariable* SkinCacheCVar = IConsoleManager::Get().FindConsoleVariable(TEXT("r.SkinCache.Mode")))
+			{
+				if (SkinCacheCVar->GetInt() == 0)
+				{
+					SavedCVars.Add({ SkinCacheCVar, 0 });
+					SkinCacheCVar->Set(1, ECVF_SetByCode);
+				}
+			}
+
+			FloatRT.Reset(NewObject<UTextureRenderTarget2D>(GetTransientPackage(), NAME_None, RF_Transient));
+			FloatRT->RenderTargetFormat = ETextureRenderTargetFormat::RTF_RGBA32f;
+			FloatRT->ClearColor = FLinearColor(0.0f, 0.0f, 0.0f, 0.0f);
+			FloatRT->bAutoGenerateMips = false;
+			FloatRT->InitAutoFormat(Resolution, Resolution);
+			FloatRT->UpdateResourceImmediate(true);
+
+			CaptureComp.Reset(NewObject<USceneCaptureComponent2D>(World, NAME_None, RF_Transient));
+			CaptureComp->ProjectionType = ECameraProjectionMode::Perspective;
+			CaptureComp->FOVAngle = 28.0f;
+			CaptureComp->bCaptureEveryFrame = false;
+			CaptureComp->bCaptureOnMovement = false;
+			CaptureComp->bAlwaysPersistRenderingState = true;
+			CaptureComp->LODDistanceFactor = 0.15f;
+			CaptureComp->TextureTarget = FloatRT.Get();
+			CaptureComp->ShowFlags.SetTemporalAA(false);
+			CaptureComp->ShowFlags.SetAntiAliasing(false);
+			CaptureComp->ShowFlags.SetMotionBlur(false);
+			CaptureComp->bUseRayTracingIfEnabled = false;
+			CaptureComp->RegisterComponentWithWorld(World);
+		}
+	}
+
+	FCaptureSession::~FCaptureSession()
+	{
+		if (CaptureComp.IsValid())
+		{
+			CaptureComp->TextureTarget = nullptr;
+			CaptureComp->DestroyComponent();
+			CaptureComp.Reset();
+		}
+		if (FloatRT.IsValid())
+		{
+			FloatRT->ReleaseResource();
+			FlushRenderingCommands();
+			FloatRT.Reset();
+		}
+		if (bHardwareRhi)
+		{
+			FlushRenderingCommands();
+			PipelineStateCache::WaitForAllTasks();
+			for (const FSavedCVar& S : SavedCVars)
+			{
+				if (S.Var) S.Var->Set(S.PrevVal, ECVF_SetByCode);
+			}
+		}
+	}
+
+	bool FCaptureSession::HasHardwareRhi() const
+	{
+		return bHardwareRhi && CaptureComp.IsValid() && FloatRT.IsValid();
+	}
+
+	void FCaptureSession::PrepareFrameForComponents(const TArray<UPrimitiveComponent*>& Components)
+	{
+		CachedGeometry.Reset();
+		if (!bHardwareRhi || !World) return;
+
+		if (!World->IsGameWorld())
+		{
+			++GFrameCounter;
+			if (World->Scene)
+			{
+				World->Scene->IncrementFrameNumber();
+			}
+		}
+
+		for (UPrimitiveComponent* Prim : Components)
+		{
+			if (USkinnedMeshComponent* Skinned = Cast<USkinnedMeshComponent>(Prim))
+			{
+				EnsureComponentSkinCacheReady(Skinned);
+			}
+		}
+		World->SendAllEndOfFrameUpdates();
+		FlushRenderingCommands();
+		FAssetCompilingManager::Get().FinishAllCompilation();
+		PipelineStateCache::WaitForAllTasks();
+		FlushRenderingCommands();
+	}
+
+	const FActualGpuMeshReadbackData* FCaptureSession::GetOrReadGeometry(UPrimitiveComponent* Comp)
+	{
+		if (!Comp) return nullptr;
+		if (const TUniquePtr<FActualGpuMeshReadbackData>* Existing = CachedGeometry.Find(Comp))
+		{
+			return Existing->Get();
+		}
+
+		TUniquePtr<FActualGpuMeshReadbackData> Data = MakeUnique<FActualGpuMeshReadbackData>();
+		bool bOk = false;
+		if (USkinnedMeshComponent* Skinned = Cast<USkinnedMeshComponent>(Comp))
+		{
+			if (bHardwareRhi)
+			{
+				bOk = ReadActualGpuSkinCacheGeometryForComponent(Skinned, *Data);
+				if (!bOk && CaptureComp.IsValid() && World)
+				{
+					CaptureComp->ClearShowOnlyComponents();
+					CaptureComp->ShowOnlyComponent(Skinned);
+					CaptureComp->CaptureSource = ESceneCaptureSource::SCS_SceneDepth;
+					World->SendAllEndOfFrameUpdates();
+					CaptureComp->CaptureScene();
+					FlushRenderingCommands();
+					bOk = ReadActualGpuSkinCacheGeometryForComponent(Skinned, *Data);
+				}
+			}
+			if (!bOk)
+			{
+				bOk = ExtractActualWorldGeometryForPrimitive(Skinned, *Data);
+			}
+		}
+		else
+		{
+			bOk = ExtractActualWorldGeometryForPrimitive(Comp, *Data);
+		}
+		if (!bOk) return nullptr;
+		FActualGpuMeshReadbackData* RawPtr = Data.Get();
+		CachedGeometry.Add(Comp, MoveTemp(Data));
+		return RawPtr;
+	}
+
+	bool FCaptureSession::CaptureAovFrame(
+		const TArray<UPrimitiveComponent*>& ShowOnlyComps,
+		const FVector& CamLoc,
+		const FRotator& CamRot,
+		bool bOrthographic,
+		float OrthoWidthOrFov,
+		bool bCaptureBaseColor,
+		bool bCaptureHdrColor,
+		FAovFrame& OutFrame,
+		bool bEnableHairStrands)
+	{
+		OutFrame = FAovFrame();
+		OutFrame.Width = Resolution;
+		OutFrame.Height = Resolution;
+		OutFrame.bOrthographic = bOrthographic;
+		OutFrame.OrthoWidth = bOrthographic ? FMath::Max(OrthoWidthOrFov, 2.0f) : 100.0f;
+		OutFrame.FovDeg = bOrthographic ? 28.0f : FMath::Clamp(OrthoWidthOrFov, 10.0f, 85.0f);
+		OutFrame.CamLoc = CamLoc;
+		OutFrame.CamRot = CamRot;
+
+		if (!HasHardwareRhi())
+		{
+			return false;
+		}
+
+		CaptureComp->ProjectionType = bOrthographic ? ECameraProjectionMode::Orthographic : ECameraProjectionMode::Perspective;
+		if (bOrthographic) CaptureComp->OrthoWidth = OutFrame.OrthoWidth;
+		else CaptureComp->FOVAngle = OutFrame.FovDeg;
+		CaptureComp->ShowFlags.SetHair(bEnableHairStrands);
+		CaptureComp->SetWorldLocationAndRotation(CamLoc, CamRot);
+		CaptureComp->PrimitiveRenderMode = ESceneCapturePrimitiveRenderMode::PRM_UseShowOnlyList;
+		CaptureComp->ClearShowOnlyComponents();
+		for (UPrimitiveComponent* C : ShowOnlyComps)
+		{
+			if (C) CaptureComp->ShowOnlyComponent(C);
+		}
+
+		const FReadSurfaceDataFlags RawFloatFlags(RCM_MinMax, CubeFace_MAX);
+		FTextureRenderTargetResource* RTRes = FloatRT->GameThread_GetRenderTargetResource();
+		if (!RTRes) return false;
+
+		auto CapturePass = [&](ESceneCaptureSource Source, TArray<FLinearColor>& Dst) -> bool
+		{
+			CaptureComp->CaptureSource = Source;
+			CaptureComp->CaptureScene();
+			FlushRenderingCommands();
+			return RTRes->ReadLinearColorPixels(Dst, RawFloatFlags) && Dst.Num() == Resolution * Resolution;
+		};
+
+		if (!CapturePass(ESceneCaptureSource::SCS_SceneDepth, OutFrame.DepthPixels)) return false;
+		if (!CapturePass(ESceneCaptureSource::SCS_Normal, OutFrame.NormalPixels)) return false;
+		if (bCaptureBaseColor)
+		{
+			if (!CapturePass(ESceneCaptureSource::SCS_BaseColor, OutFrame.BaseColorPixels)) return false;
+		}
+		if (bCaptureHdrColor)
+		{
+			if (!CapturePass(ESceneCaptureSource::SCS_SceneColorHDR, OutFrame.HdrColorPixels)) return false;
+		}
+		return true;
+	}
+
+	void FCaptureSession::SoftwareRasterizeAovFrame(
+		const TArray<const FActualGpuMeshReadbackData*>& Meshes,
+		const FVector& CamLoc,
+		const FRotator& CamRot,
+		bool bOrthographic,
+		float OrthoWidthOrFov,
+		int32 Res,
+		FAovFrame& OutFrame)
+	{
+		OutFrame = FAovFrame();
+		OutFrame.Width = Res;
+		OutFrame.Height = Res;
+		OutFrame.bOrthographic = bOrthographic;
+		OutFrame.OrthoWidth = bOrthographic ? FMath::Max(OrthoWidthOrFov, 2.0f) : 100.0f;
+		OutFrame.FovDeg = bOrthographic ? 28.0f : FMath::Clamp(OrthoWidthOrFov, 10.0f, 85.0f);
+		OutFrame.CamLoc = CamLoc;
+		OutFrame.CamRot = CamRot;
+
+		const int32 TotalPx = Res * Res;
+		OutFrame.DepthPixels.Init(FLinearColor(1.0e8f, 0.0f, 0.0f, 0.0f), TotalPx);
+		OutFrame.NormalPixels.Init(FLinearColor(0.0f, 0.0f, 0.0f, 0.0f), TotalPx);
+		OutFrame.BaseColorPixels.Init(FLinearColor(0.0f, 0.0f, 0.0f, 0.0f), TotalPx);
+		OutFrame.HdrColorPixels.Init(FLinearColor(0.0f, 0.0f, 0.0f, 0.0f), TotalPx);
+
+		const FRotationMatrix CamBasis(CamRot);
+		const FVector CamFwd = CamBasis.GetScaledAxis(EAxis::X);
+		const FVector CamRight = CamBasis.GetScaledAxis(EAxis::Y);
+		const FVector CamUp = CamBasis.GetScaledAxis(EAxis::Z);
+		const double HalfOrtho = static_cast<double>(OutFrame.OrthoWidth) * 0.5;
+		const double TanHalfFov = FMath::Tan(FMath::DegreesToRadians(static_cast<double>(OutFrame.FovDeg) * 0.5));
+
+		auto ProjectPoint = [&](const FVector& WPos, double& OutPx, double& OutPy, double& OutDepth) -> bool
+		{
+			const FVector Rel = WPos - CamLoc;
+			OutDepth = FVector::DotProduct(Rel, CamFwd);
+			if (OutDepth <= 0.5) return false;
+			const double Rx = FVector::DotProduct(Rel, CamRight);
+			const double Ry = FVector::DotProduct(Rel, CamUp);
+			double UNdc = 0.0, VNdc = 0.0;
+			if (bOrthographic)
+			{
+				UNdc = Rx / FMath::Max(HalfOrtho, 1.0e-4);
+				VNdc = Ry / FMath::Max(HalfOrtho, 1.0e-4);
+			}
+			else
+			{
+				UNdc = Rx / FMath::Max(OutDepth * TanHalfFov, 1.0e-4);
+				VNdc = Ry / FMath::Max(OutDepth * TanHalfFov, 1.0e-4);
+			}
+			OutPx = (UNdc * 0.5 + 0.5) * static_cast<double>(Res) - 0.5;
+			OutPy = (0.5 - VNdc * 0.5) * static_cast<double>(Res) - 0.5;
+			return true;
+		};
+
+		for (const FActualGpuMeshReadbackData* Mesh : Meshes)
+		{
+			if (!Mesh) continue;
+			for (int32 t = 0; t + 2 < Mesh->Indices.Num(); t += 3)
+			{
+				const int32 I0 = static_cast<int32>(Mesh->Indices[t]);
+				const int32 I1 = static_cast<int32>(Mesh->Indices[t + 1]);
+				const int32 I2 = static_cast<int32>(Mesh->Indices[t + 2]);
+				if (!Mesh->WorldPositions.IsValidIndex(I0) || !Mesh->WorldPositions.IsValidIndex(I1) || !Mesh->WorldPositions.IsValidIndex(I2)) continue;
+				const FVector& P0 = Mesh->WorldPositions[I0];
+				const FVector& P1 = Mesh->WorldPositions[I1];
+				const FVector& P2 = Mesh->WorldPositions[I2];
+
+				double X0, Y0, Z0, X1, Y1, Z1, X2, Y2, Z2;
+				if (!ProjectPoint(P0, X0, Y0, Z0) || !ProjectPoint(P1, X1, Y1, Z1) || !ProjectPoint(P2, X2, Y2, Z2)) continue;
+
+				const double Area = (X1 - X0) * (Y2 - Y0) - (Y1 - Y0) * (X2 - X0);
+				if (FMath::Abs(Area) < 1.0e-5) continue;
+				const double InvArea = 1.0 / Area;
+
+				const int32 MinX = FMath::Clamp(FMath::FloorToInt(FMath::Min3(X0, X1, X2)), 0, Res - 1);
+				const int32 MaxX = FMath::Clamp(FMath::CeilToInt(FMath::Max3(X0, X1, X2)), 0, Res - 1);
+				const int32 MinY = FMath::Clamp(FMath::FloorToInt(FMath::Min3(Y0, Y1, Y2)), 0, Res - 1);
+				const int32 MaxY = FMath::Clamp(FMath::CeilToInt(FMath::Max3(Y0, Y1, Y2)), 0, Res - 1);
+
+				const FVector& N0 = Mesh->WorldNormals[I0];
+				const FVector& N1 = Mesh->WorldNormals[I1];
+				const FVector& N2 = Mesh->WorldNormals[I2];
+
+				for (int32 Py = MinY; Py <= MaxY; ++Py)
+				{
+					for (int32 Px = MinX; Px <= MaxX; ++Px)
+					{
+						const double W0 = ((X1 - Px) * (Y2 - Py) - (Y1 - Py) * (X2 - Px)) * InvArea;
+						const double W1 = ((X2 - Px) * (Y0 - Py) - (Y2 - Py) * (X0 - Px)) * InvArea;
+						const double W2 = 1.0 - W0 - W1;
+						if (W0 < -1.0e-4 || W1 < -1.0e-4 || W2 < -1.0e-4) continue;
+
+						const float DepthCm = static_cast<float>(W0 * Z0 + W1 * Z1 + W2 * Z2);
+						const int32 PIdx = Py * Res + Px;
+						if (DepthCm < OutFrame.DepthPixels[PIdx].R)
+						{
+							OutFrame.DepthPixels[PIdx].R = DepthCm;
+							const FVector InterpN = (N0 * W0 + N1 * W1 + N2 * W2).GetSafeNormal();
+							OutFrame.NormalPixels[PIdx] = FLinearColor(static_cast<float>(InterpN.X), static_cast<float>(InterpN.Y), static_cast<float>(InterpN.Z), 1.0f);
+							OutFrame.BaseColorPixels[PIdx] = FLinearColor(0.32f, 0.34f, 0.38f, 1.0f);
+							const float Shade = FMath::Clamp(0.20f + 0.70f * FMath::Max(0.0f, static_cast<float>(FVector::DotProduct(InterpN, -CamFwd))), 0.0f, 1.0f);
+							OutFrame.HdrColorPixels[PIdx] = FLinearColor(Shade * 0.45f, Shade * 0.47f, Shade * 0.50f, 1.0f);
+						}
+					}
+				}
+			}
+		}
+	}
+
+	void FCaptureSession::EnsureComponentSkinCacheReady(USkinnedMeshComponent* Comp)
+	{
+		if (!Comp || !Comp->GetSkinnedAsset()) return;
+		const int32 NumLods = FMath::Max(Comp->GetSkinnedAsset()->GetLODNum(), 1);
+		bool bChangedUsage = (Comp->SkinCacheUsage.Num() < NumLods);
+		if (!bChangedUsage)
+		{
+			for (int32 i = 0; i < NumLods; ++i)
+			{
+				if (Comp->SkinCacheUsage[i] != ESkinCacheUsage::Enabled)
+				{
+					bChangedUsage = true;
+					break;
+				}
+			}
+		}
+		if (bChangedUsage)
+		{
+			Comp->SkinCacheUsage.Init(ESkinCacheUsage::Enabled, NumLods);
+			if (Comp->IsRegistered()) Comp->RecreateRenderState_Concurrent();
+			else Comp->MarkRenderStateDirty();
+		}
+		if (USkinnedMeshComponent* Leader = Comp->LeaderPoseComponent.Get())
+		{
+			Leader->RefreshFollowerComponents();
+			Leader->ClearMotionVector();
+		}
+		Comp->ClearMotionVector();
+		Comp->UpdateBounds();
+		Comp->MarkRenderDynamicDataDirty();
+	}
+
+	bool CaptureFullDetailShowcaseScreenshot(
+		UWorld* World,
+		const FString& OutputPngPath,
+		FVector CameraLocation,
+		FRotator CameraRotation,
+		float FovDegrees,
+		int32 Width,
+		int32 Height,
+		int32 WarmupFrames,
+		float ExposureBias)
+	{
+		if (!World || OutputPngPath.IsEmpty() || GUsingNullRHI || GDynamicRHI == nullptr || !FApp::CanEverRender())
+		{
+			return false;
+		}
+
+		const int32 ClampedW = FMath::Clamp(Width, 256, 7680);
+		const int32 ClampedH = FMath::Clamp(Height, 256, 4320);
+		const int32 ClampedWarmup = FMath::Clamp(WarmupFrames, 2, 64);
+		const float ClampedFov = FMath::Clamp(FovDegrees, 8.0f, 120.0f);
+
+		struct FScopedSyncPSOCaptureGuard
+		{
+			struct FSavedCVar { IConsoleVariable* Var = nullptr; int32 PrevVal = 0; };
+			TArray<FSavedCVar, TInlineAllocator<8>> Saved;
+			FScopedSyncPSOCaptureGuard()
+			{
+				FlushRenderingCommands();
+				auto OverrideIntCVar = [this](const TCHAR* Name, int32 TempVal)
+				{
+					if (IConsoleVariable* V = IConsoleManager::Get().FindConsoleVariable(Name))
+					{
+						Saved.Add({ V, V->GetInt() });
+						V->Set(TempVal, ECVF_SetByCode);
+					}
+				};
+				OverrideIntCVar(TEXT("r.AsyncPipelineCompile"), 0);
+				OverrideIntCVar(TEXT("r.RayTracing.NonBlockingPipelineCreation"), 0);
+				OverrideIntCVar(TEXT("r.PSOPrecaching"), 0);
+				OverrideIntCVar(TEXT("r.RDG.ParallelExecute"), 0);
+				OverrideIntCVar(TEXT("r.ParallelMeshDrawCommands"), 0);
+				OverrideIntCVar(TEXT("r.vt.FeedbackLatency"), 1);
+				OverrideIntCVar(TEXT("r.VT.AsyncPageRequestTask"), 0);
+				OverrideIntCVar(TEXT("r.Streaming.FullyLoadUsedTextures"), 1);
+			}
+			~FScopedSyncPSOCaptureGuard()
+			{
+				FlushRenderingCommands();
+				PipelineStateCache::WaitForAllTasks();
+				for (const FSavedCVar& S : Saved)
+				{
+					if (S.Var) S.Var->Set(S.PrevVal, ECVF_SetByCode);
+				}
+			}
+		} ScopedSyncPSOGuard;
+
+		bool bSceneHasVirtualTextures = false;
+		for (TActorIterator<AActor> It(World); It; ++It)
+		{
+			if (AActor* Act = *It)
+			{
+				TInlineComponentArray<UPrimitiveComponent*> Prims(Act);
+				for (UPrimitiveComponent* Prim : Prims)
+				{
+					if (!Prim || !Prim->IsRegistered() || !Prim->IsVisible()) continue;
+					TArray<UMaterialInterface*> UsedMats;
+					Prim->GetUsedMaterials(UsedMats, false);
+					for (UMaterialInterface* Mat : UsedMats)
+					{
+						if (!Mat) continue;
+						TArray<UTexture*> UsedTex;
+						Mat->GetUsedTextures(UsedTex);
+						for (UTexture* Tex : UsedTex)
+						{
+							if (Tex && Tex->VirtualTextureStreaming)
+							{
+								bSceneHasVirtualTextures = true;
+								break;
+							}
+						}
+						if (bSceneHasVirtualTextures) break;
+					}
+					if (bSceneHasVirtualTextures) break;
+				}
+			}
+			if (bSceneHasVirtualTextures) break;
+		}
+
+		FTaskGraphInterface::Get().ProcessThreadUntilIdle(ENamedThreads::GameThread);
+		FAssetCompilingManager::Get().FinishAllCompilation();
+		FTextureCompilingManager::Get().FinishAllCompilation();
+		IStreamingManager::Get().StreamAllResources(2.0f);
+		FlushRenderingCommands();
+		if (!World->IsGameWorld())
+		{
+			++GFrameCounter;
+			if (World->Scene) World->Scene->IncrementFrameNumber();
+			for (TActorIterator<AActor> It(World); It; ++It)
+			{
+				if (AActor* Act = *It)
+				{
+					TInlineComponentArray<USkinnedMeshComponent*> SkinnedComps(Act);
+					for (USkinnedMeshComponent* Skinned : SkinnedComps)
+					{
+						if (Skinned && Skinned->IsRegistered() && Skinned->IsVisible())
+						{
+							if (USkinnedMeshComponent* Leader = Skinned->LeaderPoseComponent.Get())
+							{
+								Leader->RefreshFollowerComponents();
+								Leader->ClearMotionVector();
+							}
+							Skinned->ClearMotionVector();
+							Skinned->MarkRenderDynamicDataDirty();
+						}
+					}
+				}
+			}
+		}
+		World->SendAllEndOfFrameUpdates();
+		ENQUEUE_RENDER_COMMAND(ADOFlushPreCaptureUniformExpressions)(
+			[](FRHICommandListImmediate& RHICmdList)
+			{
+				FMaterialRenderProxy::UpdateDeferredCachedUniformExpressions(RHICmdList);
+			});
+		FlushRenderingCommands();
+		FAssetCompilingManager::Get().FinishAllCompilation();
+		PipelineStateCache::WaitForAllTasks();
+		FlushRenderingCommands();
+
+		TStrongObjectPtr<UTextureRenderTarget2D> HdrTarget(NewObject<UTextureRenderTarget2D>(GetTransientPackage(), NAME_None, RF_Transient));
+		HdrTarget->RenderTargetFormat = ETextureRenderTargetFormat::RTF_RGBA16f;
+		HdrTarget->ClearColor = FLinearColor::Black;
+		HdrTarget->bAutoGenerateMips = false;
+		HdrTarget->InitAutoFormat(ClampedW, ClampedH);
+		HdrTarget->UpdateResourceImmediate(true);
+
+		TStrongObjectPtr<USceneCaptureComponent2D> CaptureComp(NewObject<USceneCaptureComponent2D>(World, NAME_None, RF_Transient));
+		CaptureComp->ProjectionType = ECameraProjectionMode::Perspective;
+		CaptureComp->FOVAngle = ClampedFov;
+		CaptureComp->CaptureSource = ESceneCaptureSource::SCS_FinalToneCurveHDR;
+		CaptureComp->bCaptureEveryFrame = false;
+		CaptureComp->bCaptureOnMovement = false;
+		CaptureComp->bAlwaysPersistRenderingState = true;
+		CaptureComp->bOverrideVirtualTextureThrottle = true;
+		CaptureComp->bUseRayTracingIfEnabled = true;
+		CaptureComp->LODDistanceFactor = 0.18f;
+		CaptureComp->MaxViewDistanceOverride = -1.0f;
+		CaptureComp->TextureTarget = HdrTarget.Get();
+
+		CaptureComp->ShowFlags.SetTemporalAA(true);
+		CaptureComp->ShowFlags.SetAntiAliasing(true);
+		CaptureComp->ShowFlags.SetLumenGlobalIllumination(true);
+		CaptureComp->ShowFlags.SetLumenReflections(true);
+		CaptureComp->ShowFlags.SetAmbientOcclusion(true);
+		CaptureComp->ShowFlags.SetContactShadows(true);
+		CaptureComp->ShowFlags.SetSubsurfaceScattering(true);
+		CaptureComp->ShowFlags.SetDynamicShadows(true);
+		CaptureComp->ShowFlags.SetSpecular(true);
+		CaptureComp->ShowFlags.SetReflectionEnvironment(true);
+		CaptureComp->ShowFlags.SetSkyLighting(true);
+		CaptureComp->ShowFlags.SetToneCurve(true);
+		CaptureComp->ShowFlags.SetEyeAdaptation(true);
+		CaptureComp->ShowFlags.SetBloom(true);
+		CaptureComp->ShowFlags.SetHair(true);
+		CaptureComp->ShowFlags.SetMotionBlur(false);
+
+		CaptureComp->PostProcessBlendWeight = 1.0f;
+		FPostProcessSettings& PP = CaptureComp->PostProcessSettings;
+		PP.bOverride_DynamicGlobalIlluminationMethod = true;
+		PP.DynamicGlobalIlluminationMethod = EDynamicGlobalIlluminationMethod::Lumen;
+		PP.bOverride_ReflectionMethod = true;
+		PP.ReflectionMethod = EReflectionMethod::Lumen;
+		PP.bOverride_AutoExposureMethod = true;
+		PP.AutoExposureMethod = EAutoExposureMethod::AEM_Basic;
+		PP.bOverride_AutoExposureMinBrightness = true;
+		PP.AutoExposureMinBrightness = 1.0f;
+		PP.bOverride_AutoExposureMaxBrightness = true;
+		PP.AutoExposureMaxBrightness = 1.0f;
+		PP.bOverride_AutoExposureBias = true;
+		PP.AutoExposureBias = ExposureBias;
+		PP.bOverride_MotionBlurAmount = true;
+		PP.MotionBlurAmount = 0.0f;
+
+		CaptureComp->RegisterComponentWithWorld(World);
+		CaptureComp->SetWorldLocationAndRotation(CameraLocation, CameraRotation);
+
+		const float HalfFovRad = FMath::DegreesToRadians(FMath::Clamp(ClampedFov * 0.5f, 2.0f, 85.0f));
+		const float FovScreenSize = static_cast<float>(ClampedW) / FMath::Max(FMath::Tan(HalfFovRad), 0.05f);
+		IStreamingManager::Get().AddViewInformation(CameraLocation, static_cast<float>(ClampedW), FovScreenSize, 1.0f, /*bOverrideLocation=*/true);
+		IStreamingManager::Get().Tick(0.033f);
+		IStreamingManager::Get().StreamAllResources(5.0f);
+		IStreamingManager::Get().BlockTillAllRequestsFinished(5.0f, false);
+
+		const int32 MinWarmup = bSceneHasVirtualTextures ? FMath::Max(ClampedWarmup, 20) : FMath::Min(ClampedWarmup, 6);
+		const int32 MaxWarmup = bSceneHasVirtualTextures ? FMath::Max(ClampedWarmup * 2, 48) : FMath::Max(ClampedWarmup, 14);
+		TArray<float> PrevSampledLums;
+		float PrevSharpness = -1.0f;
+		int32 StableConsecutiveChecks = 0;
+		int32 ExecutedFrames = 0;
+		int32 LastReadbackFrame = 0;
+
+		const FReadSurfaceDataFlags RawFloatFlags(RCM_MinMax, CubeFace_MAX);
+		TArray<FLinearColor> HdrLinearPixels;
+
+		for (int32 Frame = 0; Frame < MaxWarmup; ++Frame)
+		{
+			ExecutedFrames = Frame + 1;
+			if (!World->IsGameWorld())
+			{
+				++GFrameCounter;
+				if (World->Scene) World->Scene->IncrementFrameNumber();
+			}
+			FTaskGraphInterface::Get().ProcessThreadUntilIdle(ENamedThreads::GameThread);
+			FAssetCompilingManager::Get().FinishAllCompilation();
+			FTextureCompilingManager::Get().FinishAllCompilation();
+			IStreamingManager::Get().AddViewInformation(CameraLocation, static_cast<float>(ClampedW), FovScreenSize, 1.0f, /*bOverrideLocation=*/true);
+			IStreamingManager::Get().Tick(0.020f);
+			if (bSceneHasVirtualTextures)
+			{
+				FPlatformProcess::Sleep(0.018f);
+			}
+
+			World->SendAllEndOfFrameUpdates();
+			ENQUEUE_RENDER_COMMAND(ADOFlushLoopUniformExpressions)(
+				[](FRHICommandListImmediate& RHICmdList)
+				{
+					FMaterialRenderProxy::UpdateDeferredCachedUniformExpressions(RHICmdList);
+				});
+			FlushRenderingCommands();
+			CaptureComp->CaptureScene();
+			FlushRenderingCommands();
+			PipelineStateCache::WaitForAllTasks();
+
+			const bool bCheckConvergence = (ExecutedFrames >= MinWarmup && (ExecutedFrames % 2 == 0)) || (ExecutedFrames == MinWarmup - 2);
+			if (bCheckConvergence)
+			{
+				if (FTextureRenderTargetResource* RTRes = HdrTarget->GameThread_GetRenderTargetResource())
+				{
+					if (RTRes->ReadLinearColorPixels(HdrLinearPixels, RawFloatFlags) && HdrLinearPixels.Num() == ClampedW * ClampedH)
+					{
+						LastReadbackFrame = ExecutedFrames;
+						const int32 Stride = 4;
+						const int32 SampleW = ClampedW / Stride;
+						const int32 SampleH = ClampedH / Stride;
+						TArray<float> CurLums;
+						CurLums.SetNumUninitialized(SampleW * SampleH);
+						double MeanLum = 0.0;
+						for (int32 sy = 0; sy < SampleH; ++sy)
+						{
+							for (int32 sx = 0; sx < SampleW; ++sx)
+							{
+								const float L = LinearLuminance(HdrLinearPixels[(sy * Stride) * ClampedW + (sx * Stride)]);
+								CurLums[sy * SampleW + sx] = L;
+								MeanLum += L;
+							}
+						}
+						MeanLum /= FMath::Max(static_cast<double>(CurLums.Num()), 1.0);
+
+						double LapSum = 0.0;
+						int32 LapCount = 0;
+						for (int32 sy = 1; sy < SampleH - 1; ++sy)
+						{
+							for (int32 sx = 1; sx < SampleW - 1; ++sx)
+							{
+								const float C = CurLums[sy * SampleW + sx];
+								if (C < 0.005f) continue;
+								const float Lap = FMath::Abs(
+									4.0f * C
+									- CurLums[sy * SampleW + (sx - 1)]
+									- CurLums[sy * SampleW + (sx + 1)]
+									- CurLums[(sy - 1) * SampleW + sx]
+									- CurLums[(sy + 1) * SampleW + sx]);
+								LapSum += Lap;
+								++LapCount;
+							}
+						}
+						const float CurSharpness = (LapCount > 0) ? static_cast<float>(LapSum / static_cast<double>(LapCount)) : 0.0f;
+
+						float RelRmsDelta = 1.0f;
+						if (PrevSampledLums.Num() == CurLums.Num())
+						{
+							double SqDiff = 0.0;
+							for (int32 i = 0; i < CurLums.Num(); ++i)
+							{
+								const double D = static_cast<double>(CurLums[i] - PrevSampledLums[i]);
+								SqDiff += D * D;
+							}
+							RelRmsDelta = static_cast<float>(FMath::Sqrt(SqDiff / FMath::Max(static_cast<double>(CurLums.Num()), 1.0)) / FMath::Max(MeanLum, 0.02));
+						}
+
+						const float SharpGain = (PrevSharpness > 1.0e-5f) ? ((CurSharpness - PrevSharpness) / PrevSharpness) : 0.0f;
+						PrevSampledLums = MoveTemp(CurLums);
+						PrevSharpness = CurSharpness;
+
+						const float RmsThresh = bSceneHasVirtualTextures ? 0.0025f : 0.0015f;
+						const float SharpThresh = bSceneHasVirtualTextures ? 0.0050f : 0.0020f;
+						if (ExecutedFrames >= MinWarmup && RelRmsDelta <= RmsThresh && SharpGain <= SharpThresh)
+						{
+							++StableConsecutiveChecks;
+							if (StableConsecutiveChecks >= 2)
+							{
+								break;
+							}
+						}
+						else
+						{
+							StableConsecutiveChecks = 0;
+						}
+					}
+				}
+			}
+		}
+
+		bool bSaved = false;
+		if (FTextureRenderTargetResource* RTRes = HdrTarget->GameThread_GetRenderTargetResource())
+		{
+			if (LastReadbackFrame != ExecutedFrames || HdrLinearPixels.Num() != ClampedW * ClampedH)
+			{
+				RTRes->ReadLinearColorPixels(HdrLinearPixels, RawFloatFlags);
+			}
+			if (HdrLinearPixels.Num() == ClampedW * ClampedH)
+			{
+				TArray<FColor> SrgbPixels;
+				SrgbPixels.SetNumUninitialized(ClampedW * ClampedH);
+				for (int32 i = 0; i < HdrLinearPixels.Num(); ++i)
+				{
+					FColor C = HdrLinearPixels[i].ToFColor(/*bSRGB=*/true);
+					C.A = 255;
+					SrgbPixels[i] = C;
+				}
+				bSaved = SaveColorBufferToPng(FPaths::ConvertRelativePathToFull(OutputPngPath), ClampedW, ClampedH, SrgbPixels);
+			}
+		}
+
+		CaptureComp->TextureTarget = nullptr;
+		CaptureComp->DestroyComponent();
+		HdrTarget->ReleaseResource();
+		FlushRenderingCommands();
+
+		return bSaved;
+	}
+}

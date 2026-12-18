@@ -1,0 +1,271 @@
+// Copyright Solarian Industries LLC. MIT License.
+// Pure C++ Data Optics data structures (ZERO UHT macros, ZERO UObject types).
+// Safe to vendor directly into any UE plugin under a custom ADO_NS namespace.
+
+#pragma once
+
+#include "CoreMinimal.h"
+#include "ADO/ADO_Config.h"
+
+namespace ADO_NS
+{
+	struct FActualGpuMeshReadbackData
+	{
+		bool bReadFromGpuVram = false;
+		int32 ActiveLOD = 0;
+		TArray<FVector> WorldPositions;
+		TArray<FVector> WorldNormals;
+		TArray<uint32> Indices;
+		TArray<bool> ValidSectionVertexMask;
+	};
+
+	struct FActualGpuGroomReadbackData
+	{
+		bool bReadFromGpuVram = false;
+		int32 GroupCount = 0;
+		TArray<FVector> WorldPoints;
+		TArray<uint8> PointTypes;   // 0=Inside, 1=Start (HAIR_CONTROLPOINT_START), 2=End
+		TArray<uint8> PointUCoords; // 0..255 root->tip
+	};
+
+	struct FBaseColorStats
+	{
+		float MeanLuminance = 0.0f;
+		float DarkCoalRatio = 0.0f;
+		float BlownWhiteRatio = 0.0f;
+		float CheckerboardScore = 0.0f;
+		bool bFallbackDetected = false;
+		float HdrClippedRatio = 0.0f;
+	};
+
+	struct FAovFrame
+	{
+		int32 Width = 0;
+		int32 Height = 0;
+		bool bOrthographic = false;
+		float OrthoWidth = 100.0f;
+		float FovDeg = 28.0f;
+		FVector CamLoc = FVector::ZeroVector;
+		FRotator CamRot = FRotator::ZeroRotator;
+		TArray<FLinearColor> DepthPixels;     // R = SceneDepth (cm)
+		TArray<FLinearColor> NormalPixels;    // RGB = WorldNormal
+		TArray<FLinearColor> BaseColorPixels; // RGB = Linear BaseColor
+		TArray<FLinearColor> HdrColorPixels;  // RGB = Linear SceneColorHDR
+	};
+
+	struct FMeshValidationStamp
+	{
+		bool bReadActualGpuSkinCacheVram = false;
+		bool bCapturedGbufferAovs = false;
+		int32 ActiveRenderedLOD = 0;
+		int32 RenderedVertexCount = 0;
+		int32 RenderedTriangleCount = 0;
+		float MaxCpuBoneOnlyVsGpuMm = 0.0f;
+		float MaxCpuFullVsGpuMm = 0.0f;
+		int32 GpuFoldedOrDegenerateTriangleCount = 0;
+		float GpuMaxDihedralCreaseDeg = 0.0f;
+		float GpuMaxGeometricFaceSlopeDeg = 0.0f;
+		float GpuMaxEdgeStretchRatio = 1.0f;
+		float GpuMinEdgeCompressionRatio = 1.0f;
+		float GpuLocalApexProminenceMm = 0.0f;
+		float GpuMinGarmentToBodyClearanceMm = 0.0f;
+		int32 GpuPokeThroughVertexCount = 0;
+		int32 GbufferTargetForegroundPixelCount = 0;
+		int32 GbufferBackgroundPinholePixelCount = 0;
+		float GbufferMaxAdjacentNormalStepDeg = 0.0f;
+		float GbufferBaseColorMeanLuminance = 0.0f;
+		float GbufferBaseColorDarkCoalRatio = 0.0f;
+		float GbufferBaseColorBlownWhiteRatio = 0.0f;
+		float GbufferHdrClippedPixelRatio = 0.0f;
+		float GbufferFallbackCheckerboardScore = 0.0f;
+		bool bGbufferFallbackMaterialDetected = false;
+		FString DiagnosticStripPngPath;
+		FString SummaryLog;
+	};
+
+	struct FAnimationFrameStamp
+	{
+		float TimeSec = 0.0f;
+		FVector FocusWorldLocation = FVector::ZeroVector;
+		float LocalMaxVertexJumpMm = 0.0f;
+		FMeshValidationStamp MeshStamp;
+	};
+
+	struct FAnimationValidationReport
+	{
+		FString ComponentName;
+		FString AnimationAssetName;
+		int32 SampledFrameCount = 0;
+		int32 TotalFoldedTriangleFrames = 0;
+		int32 PeakFoldedTriangleCount = 0;
+		float WorstFoldedFrameTimeSec = 0.0f;
+		float PeakDihedralCreaseDeg = 0.0f;
+		float WorstDihedralFrameTimeSec = 0.0f;
+		float PeakEdgeStretchRatio = 1.0f;
+		float WorstEdgeStretchFrameTimeSec = 0.0f;
+		float MinEdgeCompressionRatio = 1.0f;
+		float WorstEdgeCompressionFrameTimeSec = 0.0f;
+		float PeakLocalVertexJumpMm = 0.0f;
+		float WorstJumpFrameTimeSec = 0.0f;
+		int32 TotalPokeThroughFrames = 0;
+		TArray<FAnimationFrameStamp> FrameStamps;
+		TArray<FString> SavedKeyframePaths;
+		TArray<FString> SavedDataOpticsStripPaths;
+		FString SummaryLog;
+	};
+
+	struct FLayerPairMetric
+	{
+		FString InnerComponentName;
+		FString OuterComponentName;
+		int32 OverlappingPixelCount = 0;
+		int32 PokeThroughPixelCount = 0;
+		int32 CoplanarZFightPixelCount = 0;
+		int32 HoveringFloatingPixelCount = 0;
+		float MinScreenSpaceClearanceMm = 0.0f;
+		float P50ScreenSpaceClearanceMm = 0.0f;
+		float P90ScreenSpaceClearanceMm = 0.0f;
+		float P95ScreenSpaceClearanceMm = 0.0f;
+		float MaxScreenSpaceClearanceMm = 0.0f;
+		FVector WorstPokeWorldLocation = FVector::ZeroVector;
+		FVector WorstFloatingWorldLocation = FVector::ZeroVector;
+	};
+
+	struct FModularSeamMetric
+	{
+		FString ComponentA;
+		FString ComponentB;
+		int32 BoundaryPixelCount = 0;
+		int32 BackgroundCrackPixelCount = 0;
+		float MaxDepthStepMm = 0.0f;
+		float P95DepthStepMm = 0.0f;
+		float MaxNormalDiscontinuityDeg = 0.0f;
+		float MeanNormalDiscontinuityDeg = 0.0f;
+		FVector WorstSeamWorldLocation = FVector::ZeroVector;
+	};
+
+	struct FActorMultiComponentReport
+	{
+		FString ActorName;
+		bool bUsedHardwareRhi = false;
+		int32 VisibleComponentCount = 0;
+		int32 EvaluatedViewCount = 0;
+		int32 TotalPokeThroughPixels = 0;
+		int32 TotalCoplanarZFightPixels = 0;
+		int32 TotalHoveringFloatingPixels = 0;
+		float WorstScreenSpaceClearanceMm = 9999.0f;
+		float WorstP95HoverClearanceMm = 0.0f;
+		int32 TotalModularSeamCrackPixels = 0;
+		float WorstModularSeamStepMm = 0.0f;
+		TArray<FLayerPairMetric> LayerPairMetrics;
+		TArray<FModularSeamMetric> ModularSeamMetrics;
+		FString DiagnosticStripPngPath;
+		FString SummaryLog;
+	};
+
+	struct FGarmentZoneFitMetric
+	{
+		FString ZoneName;
+		bool bIsSupportZone = false;
+		int32 SampleVertexCount = 0;
+		float MinClearanceMm = 0.0f;
+		float P10ClearanceMm = 0.0f;
+		float P50ClearanceMm = 0.0f;
+		float P90ClearanceMm = 0.0f;
+		float MaxClearanceMm = 0.0f;
+		int32 PokeThroughVertexCount = 0;
+		int32 HoveringVertexCount = 0;
+		float UpperP90ThresholdMm = 0.0f;
+		bool bFailedPokeThrough = false;
+		bool bFailedHover = false;
+	};
+
+	struct FGarmentFitReport
+	{
+		FString BodyComponentName;
+		FString GarmentComponentName;
+		bool bUsedHardwareRhi = false;
+		bool bPassed = false;
+		bool bDetectedFloatingGarment = false;
+		FString FailureCode;
+		float CollarRimGapP90Mm = 0.0f;
+		float ShoulderSupportP90Mm = 0.0f;
+		float UpperBackP90Mm = 0.0f;
+		float UpperChestP90Mm = 0.0f;
+		int32 TotalPokeThroughVertexCount = 0;
+		int32 TotalSupportHoverVertexCount = 0;
+		TArray<FGarmentZoneFitMetric> ZoneMetrics;
+		FString CutawayStripPngPath;
+		FString SummaryLog;
+	};
+
+	struct FClothSettleDeltaReport
+	{
+		FString ClothComponentName;
+		bool bPassed = false;
+		bool bDetectedColliderInflationHover = false;
+		bool bDetectedFrozenRigidCloth = false;
+		FString FailureCode;
+		int32 SimulatedSubsteps = 0;
+		float PreSimSupportClearanceP50Mm = 0.0f;
+		float PostSimSupportClearanceP50Mm = 0.0f;
+		float SupportZoneClearanceDeltaMm = 0.0f;
+		float FreeDrapeSagDeltaMm = 0.0f;
+		FString SummaryLog;
+	};
+
+	struct FContourAndSymmetryReport
+	{
+		bool bUsedHardwareRhi = false;
+		float TotalHeightCm = 0.0f;
+		float ShoulderPeakWidthCm = 0.0f;
+		float BustPeakDepthCm = 0.0f;
+		float WaistMinWidthCm = 0.0f;
+		float HipPeakWidthCm = 0.0f;
+		float NeckMinWidthCm = 0.0f;
+		float BilateralDepthAsymmetryRmsMm = 0.0f;
+		float BilateralDepthMaxAsymmetryMm = 0.0f;
+		float BilateralNormalAsymmetryMeanDeg = 0.0f;
+		float BilateralSilhouetteOverlapIoU = 1.0f;
+		float Surface3DMirrorAsymmetryRmsMm = 0.0f;
+		float Surface3DMirrorAsymmetryP95Mm = 0.0f;
+		float Face3DMirrorAsymmetryP95Mm = 0.0f;
+		float FaceLaplacianRoughnessP90Mm = 0.0f;
+		TArray<float> FrontWidthProfileCm;
+		TArray<float> SideDepthProfileCm;
+		FString DiagnosticStripPngPath;
+		FString FaceRoiMatcapStripPngPath;
+		FString SummaryLog;
+	};
+
+	struct FGroomValidationReport
+	{
+		bool bReadActualGpuStrandVram = false;
+		bool bReadDifferentialHairPass = false;
+		int32 EvaluatedGroupCount = 0;
+		int32 TotalGpuControlPointCount = 0;
+		FBox GpuStrandsWorldBounds = FBox(ForceInit);
+		float MaxStrandStepLengthCm = 0.0f;
+		int32 ExplodedStrandSegmentCount = 0;
+		int32 DifferentialHairPixelCount = 0;
+		bool bHairMaterialValid = true;
+		int32 HeadgearExteriorPokeThroughPointCount = 0;
+		float MaxHeadgearPokeThroughMm = 0.0f;
+		float HairCrownCompressionMm = 0.0f;
+		FString DiagnosticStripPngPath;
+		FString SummaryLog;
+	};
+
+	struct FDestructibleValidationReport
+	{
+		bool bSuccess = false;
+		bool bUsedHardwareRhi = false;
+		int32 IntactRootProxyPinholePixels = 0;
+		float RootProxyToCollectionSurfacePopMm = 0.0f;
+		bool bInternalFractureFaceFallbackDetected = false;
+		bool bFallbackMaterialDetected = false;
+		float FracturedShardDispersionSpanCm = 0.0f;
+		FString DiagnosticStripPngPath;
+		FString SummaryLog;
+	};
+}

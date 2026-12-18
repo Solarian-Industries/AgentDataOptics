@@ -1,0 +1,113 @@
+// Copyright Solarian Industries LLC. MIT License.
+// UE 5.9 RHI CPU-accessibility guards, material fallback/BaseColor optics,
+// persistent batched D3D12 capture session (with deterministic -NullRHI software rasterizer),
+// and full-detail VT-converged showcase screenshot capture.
+
+#pragma once
+
+#include "CoreMinimal.h"
+#include "UObject/StrongObjectPtr.h"
+#include "ADO/ADO_Types.h"
+
+class UWorld;
+class UPrimitiveComponent;
+class USkinnedMeshComponent;
+class UTextureRenderTarget2D;
+class USceneCaptureComponent2D;
+class FMultiSizeIndexContainer;
+class FStaticMeshVertexBuffer;
+class FSkinWeightVertexBuffer;
+class IConsoleVariable;
+
+namespace ADO_NS
+{
+	ADO_API bool IsMultiSizeIndexContainerCPUAccessible(const FMultiSizeIndexContainer& Container);
+	ADO_API bool IsStaticMeshTangentsCPUAccessible(const FStaticMeshVertexBuffer& SMVB, uint32 ExpectedVerts);
+	ADO_API bool IsSkinWeightsCPUAccessible(const FSkinWeightVertexBuffer* SW, uint32 ExpectedVerts);
+
+	ADO_API bool CheckComponentHasFallbackOrInvalidMaterial(UPrimitiveComponent* Comp);
+
+	ADO_API FBaseColorStats EvaluateBaseColorAndHdrOptics(
+		const TArray<FLinearColor>& BaseColorPixels,
+		const TArray<FLinearColor>& HdrPixels,
+		const TArray<bool>& PixelIsForeground,
+		int32 ResW,
+		int32 ResH,
+		UPrimitiveComponent* OptionalComp = nullptr);
+
+	ADO_API bool ReadActualGpuSkinCacheGeometryForComponent(
+		USkinnedMeshComponent* Comp,
+		FActualGpuMeshReadbackData& OutData);
+
+	ADO_API bool ExtractActualWorldGeometryForPrimitive(
+		UPrimitiveComponent* PrimComp,
+		FActualGpuMeshReadbackData& OutData);
+
+	ADO_API double EvaluateTiltInvariantAnnularBaselineCm(const TArray<FVector>& SamplesUVW);
+
+	ADO_API int32 ClassifyComponentLayerRank(UPrimitiveComponent* Prim);
+
+	class ADO_API FCaptureSession
+	{
+	public:
+		FCaptureSession(UWorld* InWorld, int32 InResolution = 512, bool bInEnableHardwareRhi = true);
+		~FCaptureSession();
+
+		FCaptureSession(const FCaptureSession&) = delete;
+		FCaptureSession& operator=(const FCaptureSession&) = delete;
+
+		bool HasHardwareRhi() const;
+		int32 GetResolution() const { return Resolution; }
+
+		void PrepareFrameForComponents(const TArray<UPrimitiveComponent*>& Components);
+		const FActualGpuMeshReadbackData* GetOrReadGeometry(UPrimitiveComponent* Comp);
+
+		bool CaptureAovFrame(
+			const TArray<UPrimitiveComponent*>& ShowOnlyComps,
+			const FVector& CamLoc,
+			const FRotator& CamRot,
+			bool bOrthographic,
+			float OrthoWidthOrFov,
+			bool bCaptureBaseColor,
+			bool bCaptureHdrColor,
+			FAovFrame& OutFrame,
+			bool bEnableHairStrands = false);
+
+		static void SoftwareRasterizeAovFrame(
+			const TArray<const FActualGpuMeshReadbackData*>& Meshes,
+			const FVector& CamLoc,
+			const FRotator& CamRot,
+			bool bOrthographic,
+			float OrthoWidthOrFov,
+			int32 Res,
+			FAovFrame& OutFrame);
+
+	private:
+		static void EnsureComponentSkinCacheReady(USkinnedMeshComponent* Comp);
+
+		struct FSavedCVar
+		{
+			IConsoleVariable* Var = nullptr;
+			int32 PrevVal = 0;
+		};
+
+		UWorld* World = nullptr;
+		int32 Resolution = 512;
+		bool bHardwareRhi = false;
+		TArray<FSavedCVar> SavedCVars;
+		TStrongObjectPtr<UTextureRenderTarget2D> FloatRT;
+		TStrongObjectPtr<USceneCaptureComponent2D> CaptureComp;
+		TMap<TWeakObjectPtr<UPrimitiveComponent>, TUniquePtr<FActualGpuMeshReadbackData>> CachedGeometry;
+	};
+
+	ADO_API bool CaptureFullDetailShowcaseScreenshot(
+		UWorld* World,
+		const FString& OutputPngPath,
+		FVector CameraLocation,
+		FRotator CameraRotation,
+		float FovDegrees = 35.0f,
+		int32 Width = 2560,
+		int32 Height = 1440,
+		int32 WarmupFrames = 20,
+		float ExposureBias = 0.15f);
+}
