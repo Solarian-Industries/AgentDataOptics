@@ -407,7 +407,7 @@ namespace ADO_NS
 			}
 		}
 
-		// Stage 2: G-Buffer AOV capture (hardware D3D12 or software fallback)
+		// Stage 2: G-Buffer AOV capture (hardware GPU RHI or software fallback)
 		FAovFrame Aov;
 		const bool bWantStrip = !OptionalDiagnosticStripPngPath.IsEmpty();
 		if (bHasHardwareRhi)

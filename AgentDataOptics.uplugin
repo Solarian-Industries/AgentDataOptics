@@ -9,7 +9,8 @@
 	"CreatedByURL": "https://github.com/Solarian-Industries/AgentDataOptics",
 	"DocsURL": "https://github.com/Solarian-Industries/AgentDataOptics",
 	"MarketplaceURL": "",
-	"SupportURL": "",
+	"SupportURL": "https://github.com/Solarian-Industries/AgentDataOptics/issues",
+	"EngineVersion": "5.9.0",
 	"EnabledByDefault": true,
 	"CanContainContent": false,
 	"IsBetaVersion": false,
@@ -40,12 +41,22 @@
 		{
 			"Name": "AgentDataOpticsCore",
 			"Type": "Editor",
-			"LoadingPhase": "Default"
+			"LoadingPhase": "Default",
+			"PlatformAllowList": [
+				"Win64",
+				"Mac",
+				"Linux"
+			]
 		},
 		{
 			"Name": "AgentDataOpticsEditor",
 			"Type": "Editor",
-			"LoadingPhase": "PostEngineInit"
+			"LoadingPhase": "PostEngineInit",
+			"PlatformAllowList": [
+				"Win64",
+				"Mac",
+				"Linux"
+			]
 		}
 	]
 }

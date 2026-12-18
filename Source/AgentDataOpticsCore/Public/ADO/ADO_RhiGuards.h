@@ -1,6 +1,6 @@
 // Copyright Solarian Industries LLC. MIT License.
 // UE 5.9 RHI CPU-accessibility guards, material fallback/BaseColor optics,
-// persistent batched D3D12 capture session (with deterministic -NullRHI software rasterizer),
+// persistent batched GPU RHI capture session (with deterministic -NullRHI software rasterizer),
 // and full-detail VT-converged showcase screenshot capture.
 
 #pragma once

@@ -9,7 +9,9 @@ Human-oriented beauty renders hide defects that autonomous pipelines must catch 
 - **Deformed / lumpy / asymmetric 3D characters** (e.g., melted faces hidden at 35 px resolution on full-body turnarounds or masked by bounding-box symmetry)
 - **GPU SkinCache / Chaos Cloth / HairStrands VRAM divergence**, folded triangles, dihedral creases, modular body-part seam cracks, and fallback `WorldGridMaterial` regressions
 
-`AgentDataOptics` reads back actual D3D12 GPU buffers (`FGPUSkinCache`, `FHairStrandsDeformedResource`, SceneDepth / WorldNormal / BaseColor / HDR G-Buffer AOVs) with deterministic `-NullRHI` software rasterization fallbacks, outputting both **structured numerical verdicts** and **pure-C++ diagnostic PNG strips** (zero UMG/Slate font dependencies).
+`AgentDataOptics` reads back actual GPU buffers (`FGPUSkinCache`, `FHairStrandsDeformedResource`, SceneDepth / WorldNormal / BaseColor / HDR G-Buffer AOVs) on any Unreal-supported GPU (NVIDIA, AMD, Intel) with deterministic `-NullRHI` software rasterization fallbacks for headless CI, outputting both **structured numerical verdicts** and **pure-C++ diagnostic PNG strips** (zero UMG/Slate font dependencies).
+
+**100% Native UE C++ — Zero External Dependencies:** Ready for standalone distribution (including Fab). Requires no Python runtime, no external SDKs, no local ML models, and no vendor-specific GPU hardware.
 
 ---
 
@@ -47,13 +49,22 @@ Because `AgentDataOpticsCore` has **zero UHT types**, any marketplace / FAB plug
 
 ## Standalone UE 5.9 Build & Test
 
-Build the standalone plugin against Unreal Engine 5.9:
+**Windows (Win64 — D3D12 / NullRHI):**
 
 ```powershell
 & "C:\Program Files\Epic Games\UE_5.9\Engine\Build\BatchFiles\RunUAT.bat" BuildPlugin `
     -Plugin="$PWD\AgentDataOptics.uplugin" `
     -Package="$PWD\Saved\StagedPlugin" `
     -TargetPlatforms=Win64 -Rocket
+```
+
+**macOS (Apple Silicon / Universal — Metal / NullRHI):**
+
+```bash
+"/Users/Shared/Epic Games/UE_5.9/Engine/Build/BatchFiles/RunUAT.sh" BuildPlugin \
+    -Plugin="$PWD/AgentDataOptics.uplugin" \
+    -Package="$PWD/Saved/StagedPlugin" \
+    -TargetPlatforms=Mac -Rocket
 ```
 
 Run the built-in UE Automation Test suite (`AgentDataOptics.*`) inside any UE 5.9 host project that enables `AgentDataOptics`:
