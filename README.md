@@ -22,7 +22,7 @@ Human-oriented beauty renders hide defects that autonomous pipelines must catch 
 | **`AgentDataOpticsCore`** | **Zero** (`UCLASS`/`USTRUCT`/`UENUM`-free) | 100% pure C++ metrology library inside configurable namespace `ADO_NS` (default `AgentDataOpticsCore`) with export macro `ADO_API`. Feature-gated via `ADO_WITH_CHAOS_CLOTH`, `ADO_WITH_GROOM`, `ADO_WITH_GEOMETRY_COLLECTION`. |
 | **`AgentDataOpticsEditor`** | Thin UE Editor reflection layer | Exposes `UAgentDataOpticsSubsystem : public UEditorSubsystem` + `FADO*` Blueprint/Python structs + UE Automation Tests (`AgentDataOptics.*`). |
 
-Because `AgentDataOpticsCore` has **zero UHT types**, any marketplace / FAB plugin (such as `PhysicsPainter`) can vendor `AgentDataOpticsCore` directly into its own `Private/ThirdParty/AgentDataOptics/` folder with a private `ADO_NS` namespace — shipping **zero external plugin dependencies** and **zero symbol or UHT collisions** even when a user also installs the standalone `AgentDataOptics` plugin.
+Because `AgentDataOpticsCore` has **zero UHT types**, any marketplace / FAB plugin (such as `PhysicsDirector`) can vendor `AgentDataOpticsCore` directly into its own `Private/ThirdParty/AgentDataOptics/` folder with a private `ADO_NS` namespace — shipping **zero external plugin dependencies** and **zero symbol or UHT collisions** even when a user also installs the standalone `AgentDataOptics` plugin.
 
 ---
 
