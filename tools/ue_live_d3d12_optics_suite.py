@@ -240,15 +240,15 @@ def run_suite() -> None:
             f"hwRHI={crep.used_hardware_rhi} heightCm={crep.total_height_cm:.1f} asym3D_p95={crep.surface3d_mirror_asymmetry_p95_mm:.2f}mm contourPng={_png_ok(p_contour)} matcapPng={_png_ok(p_matcap)}",
         )
 
-        # 5. 3-Angle Orbit Lumen Lookdev GPU Audit (Clean PASS + WorldGridMaterial FAIL detector)
-        p_lumen = out_dir / "04_lumen_lookdev_3angle.png"
+        # 5. 4-Angle Polar-Included Orbit Lumen Lookdev GPU Audit (0/120/240 deg + Overhead -65 deg) + WorldGridMaterial FAIL detector
+        p_lumen = out_dir / "04_lumen_lookdev_4angle.png"
         lrep = ado.run_lumen_lookdev_data_optics(hero_sphere, 384, 0.25, 0.25, 0.10, 0.20, p_lumen.as_posix())
         if _png_ok(p_lumen):
             generated_pngs.append(str(p_lumen))
         record(
-            "05a_lumen_lookdev_3angle_gpu",
-            bool(lrep.used_hardware_rhi) and lrep.evaluated_view_count == 3 and lrep.nan_or_inf_pixel_count == 0 and bool(lrep.passed) and _png_ok(p_lumen),
-            f"hwRHI={lrep.used_hardware_rhi} passed={lrep.passed} views={lrep.evaluated_view_count} NaN={lrep.nan_or_inf_pixel_count} coal={lrep.dark_coal_ratio:.3f} snow={lrep.blown_snow_ratio:.3f} code={lrep.failure_code}",
+            "05a_lumen_lookdev_4angle_gpu",
+            bool(lrep.used_hardware_rhi) and lrep.evaluated_view_count == 4 and lrep.nan_or_inf_pixel_count == 0 and bool(lrep.passed) and _png_ok(p_lumen),
+            f"hwRHI={lrep.used_hardware_rhi} passed={lrep.passed} views={lrep.evaluated_view_count} worst={lrep.worst_view_name} NaN={lrep.nan_or_inf_pixel_count} coal={lrep.dark_coal_ratio:.3f} snow={lrep.blown_snow_ratio:.3f} code={lrep.failure_code}",
         )
         lrep_wg = ado.run_lumen_lookdev_data_optics(worldgrid_sphere, 256, 0.25, 0.25, 0.10, 0.20, "")
         record(
@@ -305,6 +305,89 @@ def run_suite() -> None:
             "08_niagara_vfx_gpu_differential",
             bool(vrep.used_hardware_rhi) and (not bool(vrep.detected_nan_or_inf_pixels)) and vrep.differential_active_pixel_count > 100 and _png_ok(p_vfx),
             f"hwRHI={vrep.used_hardware_rhi} diffPx={vrep.differential_active_pixel_count} peakHdr={vrep.peak_hdr_luminance:.2f} passed={vrep.passed} code={vrep.failure_code}",
+        )
+
+        # 9. Four-Angle Mesh Strips (Front / Side / Overhead -75 deg / UnderView +60 deg) on live GPU
+        four_dir = out_dir / "08_four_angle_mesh"
+        four_rep = ado.run_mesh_four_angle_data_optics(
+            hero_sphere.static_mesh_component,
+            base + unreal.Vector(0.0, 0.0, 120.0),
+            unreal.Vector(0.0, 1.0, 0.0),
+            50.0,
+            four_dir.as_posix(),
+            "sphere",
+            32.0,
+            None,
+            256,
+        )
+        four_paths = [
+            Path(four_rep.front_strip_png_path),
+            Path(four_rep.side_strip_png_path),
+            Path(four_rep.overhead_strip_png_path),
+            Path(four_rep.under_view_strip_png_path),
+        ]
+        for fp in four_paths:
+            if _png_ok(fp):
+                generated_pngs.append(str(fp))
+        record(
+            "09_mesh_four_angle_gpu",
+            bool(four_rep.used_hardware_rhi) and four_rep.evaluated_view_count == 4 and all(_png_ok(fp) for fp in four_paths),
+            f"hwRHI={four_rep.used_hardware_rhi} views={four_rep.evaluated_view_count} worst={four_rep.worst_view_name} passed={four_rep.passed}",
+        )
+
+        # 10. Full-Sphere 8-Angle MultiComponent Sweep + Auto Worst-Offender Surfacing
+        p_sphere_mc = out_dir / "09_multicomp_8angle_sphere.png"
+        mc_origin = base + unreal.Vector(2200.0, 0.0, 100.0)
+        mc_actor = _spawn_static_mesh(actor_sub, "/Engine/BasicShapes/Cylinder.Cylinder", mc_origin, unreal.Vector(0.32, 0.24, 1.40), "ADO_SphereMC_Actor")
+        spawned.append(mc_actor)
+        cyl_mesh = unreal.EditorAssetLibrary.load_asset("/Engine/BasicShapes/Cylinder.Cylinder")
+        sub_sys = unreal.get_engine_subsystem(unreal.SubobjectDataSubsystem)
+        handles = sub_sys.k2_gather_subobject_data_for_instance(mc_actor)
+        add_params = unreal.AddNewSubobjectParams(
+            parent_handle=handles[0],
+            new_class=unreal.StaticMeshComponent,
+        )
+        new_handle, _fail_txt = sub_sys.add_new_subobject(add_params)
+        sub_sys.rename_subobject(new_handle, unreal.Text("ShirtOuter"))
+        extra_comps = [c for c in mc_actor.get_components_by_class(unreal.StaticMeshComponent) if c != mc_actor.static_mesh_component]
+        if extra_comps:
+            mc_shirt_comp = extra_comps[0]
+            if cyl_mesh is not None:
+                mc_shirt_comp.set_static_mesh(cyl_mesh)
+            mc_shirt_comp.set_relative_location(unreal.Vector(0.0, -16.0, 0.0), False, False)
+            mc_shirt_comp.set_relative_scale3d(unreal.Vector(1.18, 1.25, 0.90))
+        mcrep = ado.run_actor_multi_component_data_optics(mc_actor, 256, True, p_sphere_mc.as_posix(), 25.0, 22.0)
+        if _png_ok(p_sphere_mc):
+            generated_pngs.append(str(p_sphere_mc))
+        if mcrep.worst_defect_strip_png_path and _png_ok(Path(mcrep.worst_defect_strip_png_path)):
+            generated_pngs.append(str(mcrep.worst_defect_strip_png_path))
+        record(
+            "10_multicomp_8angle_sphere_gpu",
+            bool(mcrep.used_hardware_rhi)
+            and mcrep.evaluated_view_count == 8
+            and (mcrep.total_poke_through_pixels > 0 or mcrep.total_hovering_floating_pixels > 0)
+            and bool(mcrep.worst_defect_view_name)
+            and _png_ok(p_sphere_mc),
+            f"hwRHI={mcrep.used_hardware_rhi} views={mcrep.evaluated_view_count} worst={mcrep.worst_defect_view_name}(score={mcrep.worst_defect_view_score}) poke={mcrep.total_poke_through_pixels} hover={mcrep.total_hovering_floating_pixels} worstPng={bool(mcrep.worst_defect_strip_png_path)}",
+        )
+
+        # 11. Modular Seam Differential GPU Audit (+6 mm gap -> SEAM_GEOMETRY_CRACK + 4-panel Seam Diff PNG)
+        s_origin = base + unreal.Vector(2800.0, 0.0, 100.0)
+        s_a = _spawn_static_mesh(actor_sub, "/Engine/BasicShapes/Cylinder.Cylinder", s_origin, unreal.Vector(0.28, 0.28, 1.0), "ADO_SeamA")
+        s_b = _spawn_static_mesh(actor_sub, "/Engine/BasicShapes/Cylinder.Cylinder", s_origin + unreal.Vector(0.0, 0.0, 100.6), unreal.Vector(0.28, 0.28, 1.0), "ADO_SeamB")
+        spawned.extend([s_a, s_b])
+        p_seam = out_dir / "10_modular_seam_diff_gpu.png"
+        srep = ado.run_modular_seam_differential_optics(s_a.static_mesh_component, s_b.static_mesh_component, 256, p_seam.as_posix(), False)
+        if _png_ok(p_seam):
+            generated_pngs.append(str(p_seam))
+        record(
+            "11_modular_seam_differential_gpu",
+            bool(srep.used_hardware_rhi)
+            and (not bool(srep.passed))
+            and srep.primary_seam_cause == "SEAM_GEOMETRY_CRACK"
+            and srep.vram_position_gap_p95_mm >= 4.0
+            and _png_ok(p_seam),
+            f"hwRHI={srep.used_hardware_rhi} primary={srep.primary_seam_cause} gapP95={srep.vram_position_gap_p95_mm:.2f}mm cs={srep.contact_shadow_contribution_p95:.3f} png={_png_ok(p_seam)}",
         )
 
     except Exception as exc:

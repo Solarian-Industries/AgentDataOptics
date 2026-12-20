@@ -11,6 +11,7 @@
 #include "ADO/ADO_MultiComponent.h"
 #include "ADO/ADO_NiagaraVfx.h"
 #include "ADO/ADO_PngStrip.h"
+#include "ADO/ADO_SeamDiff.h"
 #include "ADO/ADO_SkinCache.h"
 #include "ADO/ADO_UmgHud.h"
 
@@ -440,10 +441,10 @@ bool FADOLocomotionLookdevVfxSlicesTest::RunTest(const FString& Parameters)
 	TestTrue(TEXT("Frozen motion flag set"), LocoRep.bDetectedFrozenMotion);
 	TestTrue(TEXT("Locomotion strip PNG written"), IFileManager::Get().FileExists(*LocoRep.DiagnosticStripPngPath));
 
-	// 2. LumenLookdev 3-angle orbit software path evaluates foreground pixels & writes diagnostic strip
+	// 2. LumenLookdev 4-angle polar-included orbit software path evaluates foreground pixels & writes diagnostic strip
 	const FString LookdevPng = FPaths::Combine(FPaths::ProjectSavedDir(), TEXT("AgentDataOpticsTests/lumen_lookdev.png"));
 	const ADO_NS::FLumenLookdevReport LookdevRep = ADO_NS::RunLumenLookdevDataOptics(Host, 160, 0.20f, 0.15f, 0.05f, 0.12f, LookdevPng);
-	TestEqual(TEXT("LumenLookdev evaluated 3 orbit views"), LookdevRep.EvaluatedViewCount, 3);
+	TestEqual(TEXT("LumenLookdev evaluated 4 polar-included orbit views"), LookdevRep.EvaluatedViewCount, 4);
 	TestEqual(TEXT("LumenLookdev has 0 NaN fireflies"), LookdevRep.NanOrInfPixelCount, 0);
 	TestTrue(TEXT("LumenLookdev captured > 0 foreground pixels"), LookdevRep.ForegroundPixelCount > 0);
 	TestTrue(TEXT("LumenLookdev strip PNG written"), IFileManager::Get().FileExists(*LookdevRep.DiagnosticStripPngPath));
@@ -487,6 +488,87 @@ bool FADODiscoveryCapabilitiesTest::RunTest(const FString& Parameters)
 
 	const FString Guide = Sub->GetAgentQuickstartGuide();
 	TestTrue(TEXT("Quickstart guide contains subsystem call"), Guide.Contains(TEXT("AgentDataOpticsSubsystem")));
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+	FADOSeamDiffAndFullSphereTest,
+	"AgentDataOptics.Core.SeamDifferentialAndFullSphere",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FADOSeamDiffAndFullSphereTest::RunTest(const FString& Parameters)
+{
+	FPreviewScene::ConstructionValues CV;
+	CV.SetTransactional(false);
+	CV.SetCreatePhysicsScene(false);
+	FPreviewScene Scene(CV);
+	UWorld* World = Scene.GetWorld();
+	TestNotNull(TEXT("Preview world valid"), World);
+	if (!World) return false;
+
+	// 1. Welded open-ended Body (Z=0..60) + Head (Z=60..100) cylinder seam -> PASS
+	AActor* WeldedHost = World->SpawnActor<AActor>();
+	UDynamicMeshComponent* BodyClean = ADOTestHelpers::AttachCylinder(WeldedHost, TEXT("Body"), 12.0, 0.0, 60.0, false);
+	UDynamicMeshComponent* FaceClean = ADOTestHelpers::AttachCylinder(WeldedHost, TEXT("Face"), 12.0, 60.0, 100.0, false);
+	const FString CleanSeamPng = FPaths::Combine(FPaths::ProjectSavedDir(), TEXT("AgentDataOpticsTests/seam_clean.png"));
+	const ADO_NS::FModularSeamDifferentialReport CleanSeam = ADO_NS::RunModularSeamDifferentialOptics(BodyClean, FaceClean, 160, CleanSeamPng, false);
+	TestTrue(TEXT("Welded seam pairs boundary vertices"), CleanSeam.PairedSeamVertexCount >= 16);
+	TestTrue(TEXT("Welded seam has near-zero 3D gap (<= 0.2 mm)"), CleanSeam.VramPositionGapP95Mm <= 0.2f);
+	TestTrue(TEXT("Welded seam has near-zero normal divergence (<= 2 deg)"), CleanSeam.VramNormalDivergenceP95Deg <= 2.0f);
+	TestTrue(TEXT("Welded seam passes differential audit"), CleanSeam.bPassed);
+	TestTrue(TEXT("Welded seam PNG written"), IFileManager::Get().FileExists(*CleanSeam.DiagnosticStripPngPath));
+
+	// 2. Gapped seam (Face lifted +5 mm = +0.5 cm) -> MUST FAIL SEAM_GEOMETRY_CRACK
+	AActor* GapHost = World->SpawnActor<AActor>();
+	UDynamicMeshComponent* BodyGap = ADOTestHelpers::AttachCylinder(GapHost, TEXT("Body"), 12.0, 0.0, 60.0, false);
+	UDynamicMeshComponent* FaceGap = ADOTestHelpers::AttachCylinder(GapHost, TEXT("Face"), 12.0, 60.5, 100.5, false);
+	const ADO_NS::FModularSeamDifferentialReport GapSeam = ADO_NS::RunModularSeamDifferentialOptics(BodyGap, FaceGap, 160, TEXT(""), false);
+	TestFalse(TEXT("5 mm gapped seam fails"), GapSeam.bPassed);
+	TestTrue(TEXT("Gapped seam measures ~5 mm P95 gap"), GapSeam.VramPositionGapP95Mm >= 4.0f);
+	TestEqual(TEXT("Gapped seam primary cause is SEAM_GEOMETRY_CRACK"), GapSeam.PrimarySeamCause, FString(TEXT("SEAM_GEOMETRY_CRACK")));
+
+	// 3. Normal-discontinuity seam (0.000 mm position gap, Face normals tilted 35 deg upward) -> MUST FAIL SEAM_NORMAL_DISCONTINUITY
+	AActor* NormHost = World->SpawnActor<AActor>();
+	UDynamicMeshComponent* BodyNorm = ADOTestHelpers::AttachCylinder(NormHost, TEXT("Body"), 12.0, 0.0, 60.0, false);
+	UDynamicMeshComponent* FaceNorm = ADOTestHelpers::AttachCylinder(NormHost, TEXT("Face"), 12.0, 60.0, 100.0, false);
+	if (UE::Geometry::FDynamicMesh3* FaceMesh = FaceNorm->GetMesh())
+	{
+		for (int32 VId : FaceMesh->VertexIndicesItr())
+		{
+			const FVector3f N = FaceMesh->GetVertexNormal(VId);
+			const FVector3f Tilted = (FVector3f(N.X, N.Y, 0.7f)).GetSafeNormal();
+			FaceMesh->SetVertexNormal(VId, Tilted);
+		}
+		FaceNorm->NotifyMeshUpdated();
+	}
+	const ADO_NS::FModularSeamDifferentialReport NormSeam = ADO_NS::RunModularSeamDifferentialOptics(BodyNorm, FaceNorm, 160, TEXT(""), false);
+	TestFalse(TEXT("0 mm gap with 35 deg split normal fails"), NormSeam.bPassed);
+	TestTrue(TEXT("0 mm gap preserved (<= 0.2 mm)"), NormSeam.VramPositionGapP95Mm <= 0.2f);
+	TestTrue(TEXT("Normal divergence >= 25 deg detected"), NormSeam.VramNormalDivergenceP95Deg >= 25.0f);
+	TestEqual(TEXT("Primary cause is SEAM_NORMAL_DISCONTINUITY"), NormSeam.PrimarySeamCause, FString(TEXT("SEAM_NORMAL_DISCONTINUITY")));
+
+	// 4. RunMeshFourAngleDataOptics -> evaluates 4 complementary views and writes all 4 strips
+	const FString FourDir = FPaths::Combine(FPaths::ProjectSavedDir(), TEXT("AgentDataOpticsTests/four_angle"));
+	const ADO_NS::FFourAngleMeshReport FourRep = ADO_NS::RunMeshFourAngleDataOptics(
+		BodyClean, FVector(0.0, 0.0, 30.0), FVector(0.0, 1.0, 0.0), 16.0f, FourDir, TEXT("cyl"), 28.0f, nullptr, 160);
+	TestEqual(TEXT("FourAngleMesh evaluated 4 views"), FourRep.EvaluatedViewCount, 4);
+	TestTrue(TEXT("Front strip written"), IFileManager::Get().FileExists(*FourRep.FrontStripPngPath));
+	TestTrue(TEXT("Side strip written"), IFileManager::Get().FileExists(*FourRep.SideStripPngPath));
+	TestTrue(TEXT("Overhead strip written"), IFileManager::Get().FileExists(*FourRep.OverheadStripPngPath));
+	TestTrue(TEXT("UnderView strip written"), IFileManager::Get().FileExists(*FourRep.UnderViewStripPngPath));
+
+	// 5. Full 8-angle sphere MultiComponent sweep + automatic off-axis worst-view surfacing
+	AActor* SphereHost = World->SpawnActor<AActor>();
+	ADOTestHelpers::AttachCylinder(SphereHost, TEXT("Body"), 14.0, 0.0, 120.0, true);
+	// Shirt fits cleanly in front (+Y), but balloons +4.5 cm on the Back (-Y) -> Back view must auto-surface!
+	ADOTestHelpers::AttachCylinder(SphereHost, TEXT("Shirt"), 14.5, 20.0, 100.0, false,
+		[](double AngleRad, double) -> double { return (FMath::Sin(AngleRad) < -0.2) ? 4.5 : 0.0; });
+	const FString SpherePng = FPaths::Combine(FPaths::ProjectSavedDir(), TEXT("AgentDataOpticsTests/sphere_mc.png"));
+	const ADO_NS::FActorMultiComponentReport SphereRep = ADO_NS::RunActorMultiComponentDataOptics(SphereHost, 160, true, SpherePng, 25.0f, 22.0f);
+	TestEqual(TEXT("MultiComponent evaluated full 8-angle sphere"), SphereRep.EvaluatedViewCount, 8);
+	TestTrue(TEXT("Off-axis hover detected on full sphere"), SphereRep.TotalHoveringFloatingPixels > 0);
+	TestTrue(TEXT("WorstDefectViewName populated"), !SphereRep.WorstDefectViewName.IsEmpty());
+	TestTrue(TEXT("Auto worst-offender strip PNG emitted for non-Front defect"), !SphereRep.WorstDefectStripPngPath.IsEmpty() && IFileManager::Get().FileExists(*SphereRep.WorstDefectStripPngPath));
 	return true;
 }
 

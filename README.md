@@ -30,12 +30,12 @@ Because `AgentDataOpticsCore` has **zero UHT types**, any marketplace / FAB plug
 
 1. **Mesh & GPU SkinCache Optics (`ADO_SkinCache`)**
    - Reads live `FGPUSkinCache` VRAM buffers (`ReadActualGpuSkinCacheGeometryForComponent`), compares CPU bone-only & CPU+MorphTarget positions against GPU VRAM, detects folded triangles, dihedral creases, edge stretch/compression strain, background pinholes, and `WorldGridMaterial` fallback regressions.
-   - Sweeps animations across time (`RunAnimationDataOptics`) with an optional retarget-driver callback and emits 4-panel diagnostic strips + JSON reports.
+   - `RunMeshFourAngleDataOptics` captures all 4 complementary angles (`Front`, `Side 60°`, `Overhead -75°`, `UnderView +60°`) around a tight ROI in one call; `RunAnimationDataOptics` sweeps animations across time with optional retarget callbacks.
 2. **Two-Sided Garment Fit & Cloth Settle Optics (`ADO_GarmentFit`)**
    - `RunGarmentFitDataOptics` & `RunMultiLayerGarmentFitDataOptics`: Uniform spatial-grid 3D signed vertex-to-body-triangle clearance stratified across 7 anatomical zones (`CollarRim`, `Shoulders`, `UpperBack`, `UpperChest`, `Sleeves`, `WaistHips`, `SkirtDrape`) with 3D open-boundary collar rim detection, calibrated `GarmentStyle` presets (`"custom"`, `"fitted"`, `"tunic"`, `"robe"`, `"cape"`), underbust shrink-wrap vs. natural drape check (`UnderbustDrapeP50Mm`), skirt lampshade balloon check (`SkirtLampshadeP90Mm`, `GARMENT_SKIRT_LAMPSHADE_BALLOON`), multi-layer support surface unions (`body + inner garment`), two-sided pass/fail bounds, and a pure-C++ **4-Panel Tailor's Cross-Section Cutaway PNG** (`Mid-Sagittal Y-Z`, `Lateral Shoulder Y-Z`, `Coronal X-Z`, `Collar/Bust/Waist X-Y Rings`).
    - `RunClothSettleDeltaOptics`: Pre-sim vs. post-sim Chaos Cloth delta detecting `COLLIDER_CAPSULE_INFLATION_HOVER` and `FROZEN_RIGID_CLOTH_SIM`.
-3. **Multi-Component Deep Z-Stack & Modular Seams (`ADO_MultiComponent`)**
-   - `RunActorMultiComponentDataOptics`: Widened `MaxLayerSearchDepthCm` (default `25 cm` with normal-alignment guard) reporting `Min / P50 / P90 / P95 / Max` clearances, `HoveringFloatingPixelCount`, `WorstFloatingWorldLocation`, magenta hover highlights on diagnostic strips, plus modular skin seam step/crack checks.
+3. **Multi-Component Full-Sphere 8-Angle Z-Stack & Auto Worst-Offender Surfacing (`ADO_MultiComponent`)**
+   - `RunActorMultiComponentDataOptics`: Sweeps an 8-angle full sphere (`Front`, `FrontLeft45`, `FrontRight45`, `Left`, `Right`, `Back`, `Overhead -70°`, `UnderView +55°`) with widened `25 cm` deep Z-stacks (`Min / P50 / P90 / P95 / Max` clearances, `HoveringFloatingPixelCount`, `WorstFloatingWorldLocation`), and **automatically surfaces** off-axis `<stem>_worst_<View>.png` + tight 1:1 `<stem>_worst_zoom_<View>.png` strips whenever a non-Front view catches a worse defect.
 4. **Contour, True 3D Mirrored-Surface Symmetry & Face ROI Matcap (`ADO_ContourSymmetry`)**
    - `RunContourAndSymmetryDataOptics`: Anatomical cross-section peaks (shoulder, bust, waist, hip, neck), 2D bilateral depth/normal symmetry, **true 3D mirrored-surface symmetry** (`Surface3DMirrorAsymmetryRmsMm`, `Surface3DMirrorAsymmetryP95Mm`, `Face3DMirrorAsymmetryP95Mm`), **Face Laplacian surface lumpiness** (`FaceLaplacianRoughnessP90Mm`), and tight **512 px Face ROI Glossy Matcap Strip** (`Front`, `3/4 Left`, `3/4 Right`, `Profile`).
 5. **Groom / HairStrands Optics (`ADO_Groom`, `ADO_WITH_GROOM`)**
@@ -48,12 +48,14 @@ Because `AgentDataOpticsCore` has **zero UHT types**, any marketplace / FAB plug
    - `RunLevelGroundingDataOptics`: Multi-footprint vertical raycast (physics scene + software triangle fallback under `-NullRHI`) against non-target level geometry, reporting `FloatingActorCount`, `SunkActorCount`, `UnsupportedActorCount`, and per-actor `Min/P50/MaxGapToSurfaceMm` + `SurfaceSlopeDeg`.
 9. **Locomotion, Foot-Sliding & VAT Deformation Optics (`ADO_LocomotionVat`)**
    - `RunLocomotionVatDataOptics`: Sweeps animation phases via `FGPUSkinCache` / CPU pose readback to measure foot-skate slip, frozen motion, and VAT/skinning vertex-jump explosions (`SKINNING_OR_VAT_SPIKE_EXPLOSION`, `FROZEN_LOCOMOTION_OR_VAT`, `FOOT_SKATE_SLIP`).
-10. **Lumen, Virtual Shadow Map & Lookdev Optics (`ADO_LumenLookdev`)**
-    - `RunLumenLookdevDataOptics`: 3-angle orbit (`0°` key, `120°` rim, `240°` rear shadow) HDR AOV exposure, NaN/Inf firefly audit, clipped-highlight ratio, coal/snow PBR albedo traps, grazing Fresnel glare, and fallback `WorldGridMaterial` checks (`LUMEN_NAN_OR_INF_FIREFLIES`, `WORLD_GRID_FALLBACK_MATERIAL`, `LUMEN_GRAZING_FRESNEL_GLARE`, `LUMEN_HDR_HIGHLIGHT_CLIPPING`, `LUMEN_COAL_ALBEDO_TRAP`, `LUMEN_SNOW_ALBEDO_TRAP`).
+10. **Lumen, Virtual Shadow Map & 4-Angle Polar Lookdev Optics (`ADO_LumenLookdev`)**
+    - `RunLumenLookdevDataOptics`: 4-angle polar-included orbit (`Front_0deg`, `Rim_120deg`, `Shadow_240deg`, `Overhead_65deg`) HDR AOV exposure, NaN/Inf firefly audit, clipped-highlight ratio, coal/snow PBR albedo traps, grazing Fresnel glare, `WorldGridMaterial` fallback checks, and `WorstViewName` / `WorstViewStripPngPath` surfacing.
 11. **UMG / HUD Ultrawide (`32:9`) Safe-Zone, Hover-Jitter & WCAG Contrast Optics (`ADO_UmgHud`)**
     - `RunUmgWidgetDataOptics` (live offscreen `FWidgetRenderer` capture of a `UUserWidget`) & `RunUmgHudPngDataOptics`: Validates HUD renders for central `16:9` safe-zone discipline on `32:9` Dual-4K monitors, hover layout centroid jitter, Snow/Dungeon backdrop WCAG contrast, and local internal panel-vs-text WCAG p10 contrast (`ULTRAWIDE_OUTER_WING_SAFEZONE_LEAK`, `HUD_HOVER_LAYOUT_JITTER`, `HUD_LOW_INTERNAL_TEXT_CONTRAST`, `HUD_LOW_WCAG_CONTRAST`, `HUD_EMPTY_TRANSPARENT_CANVAS`).
 12. **Niagara / VFX Differential Optics (`ADO_NiagaraVfx`)**
     - `RunNiagaraVfxDataOptics`: Differential HDR capture (VFX visible vs. hidden across temporal ticks) detecting NaN/Inf shader explosions, bounding-box blowouts, dead/invisible emitters, and HDR bloom blowout (`VFX_NAN_OR_INF_SHADER_EXPLOSION`, `VFX_BOUNDS_EXPLOSION`, `VFX_INVISIBLE_OR_DEAD_EMITTER`, `VFX_HDR_BLOOM_BLOWOUT`) with zero Niagara link dependency.
+13. **Modular Character / MetaHuman Multi-LOD Seam Differential Optics (`ADO_SeamDiff`)**
+    - `RunModularSeamDifferentialOptics`: Audits paired 3D open-boundary VRAM across **`LOD0..LOD3`** (position gaps, cross-LOD vertex normal explosion, tangent divergence, shared-bone world desync) AND runs a 4-angle zoomed differential shading-stage AOV matrix (`FrontCollar`, `SideNeck`, `OverheadTrap`, `BackNeck`) toggling `ContactShadows`, `SubsurfaceScattering`, and `Specular` ON vs. OFF on `SCS_SceneColorHDR` with VT warmup and local interior-gradient subtraction, attributing the exact failing stage (`SEAM_GEOMETRY_CRACK`, `SEAM_LOD_TOPOLOGY_DIVERGENCE`, `SEAM_VERTEX_NORMAL_DISCONTINUITY`, `SEAM_CONTACT_SHADOW_LINE`, `SEAM_SSS_SCREENSPACE_DISCONTINUITY`, `SEAM_BASECOLOR_OR_VT_TILE_STEP`, `SEAM_SPECULAR_OR_ROUGHNESS_STEP`) onto a 4-panel zoomed Seam Differential PNG strip.
 
 ### Source-Less AI / MCP Self-Discovery & Bundled Agent Skill
 
@@ -100,7 +102,7 @@ Run the built-in UE Automation Test suite (`AgentDataOptics.*`) inside any UE 5.
     -NullRHI -Unattended -NoSplash -NoSound -Log
 ```
 
-Run the repeatable **live hardware-RHI (D3D12) GPU test suite** (`-AllowCommandletRendering`) to exercise real GPU `RTF_RGBA32f` G-Buffers, multi-layer garment fit + Tailor's Cutaway PNGs, 512 px Glossy Face ROI Matcap, 3-angle Lumen Lookdev, Level Grounding, 32:9 HUD WCAG, and differential HDR VFX:
+Run the repeatable **live hardware-RHI (D3D12) GPU test suite** (`-AllowCommandletRendering`) to exercise real GPU `RTF_RGBA32f` G-Buffers, 4-angle Mesh Optics, 8-angle full-sphere MultiComponent sweep, Modular Seam Differential attribution, multi-layer garment fit + Tailor's Cutaway PNGs, 512 px Glossy Face ROI Matcap, 4-angle polar Lumen Lookdev, Level Grounding, 32:9 HUD WCAG, and differential HDR VFX:
 
 ```powershell
 python tools/run_live_d3d12_tests.py `
@@ -112,7 +114,7 @@ python tools/run_live_d3d12_tests.py `
 
 ## Vendoring into a Host Plugin (Zero External Dependencies)
 
-See **[docs/vendoring-guide.md](docs/vendoring-guide.md)** for the full step-by-step vendoring guide, feature-flag matrix, slice reference (`core`, `multicomp`, `garment`, `contour`, `groom`, `destructible`, `level_grounding`, `locomotion_vat`, `lumen_lookdev`, `umg_hud`, `niagara_vfx`), and side-by-side coexistence checklist.
+See **[docs/vendoring-guide.md](docs/vendoring-guide.md)** for the full step-by-step vendoring guide, feature-flag matrix, slice reference (`core`, `multicomp`, `garment`, `contour`, `groom`, `destructible`, `seam_diff`, `level_grounding`, `locomotion_vat`, `lumen_lookdev`, `umg_hud`, `niagara_vfx`), and side-by-side coexistence checklist.
 
 ```bash
 python tools/vendor_ado.py \

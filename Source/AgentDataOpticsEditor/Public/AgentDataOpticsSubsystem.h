@@ -67,6 +67,26 @@ public:
 		int32 Resolution = 256);
 
 	/**
+	 * Captures 4 complementary 4-panel (Lit | Unlit Clay | Strain/Fold/Poke | Relief mm) strips around
+	 * WorldFocusPoint (cm) in one persistent GPU session: Front, Side (60 deg profile), Overhead (-75 deg down),
+	 * and UnderView (+60 deg up). Eliminates shadow/albedo camouflage and catches flat shelves, lateral creases,
+	 * underbust bridge gaps, and underside poke-through.
+	 * Failure codes: WORLD_GRID_FALLBACK_MATERIAL, MESH_GARMENT_POKE_THROUGH,
+	 * MESH_FOLDED_OR_DEGENERATE_TRIANGLES, MESH_SURFACE_PINHOLES.
+	 */
+	UFUNCTION(BlueprintCallable, Category = "AgentDataOptics|Mesh")
+	FADOFourAngleMeshReport RunMeshFourAngleDataOptics(
+		UPrimitiveComponent* TargetComponent,
+		FVector WorldFocusPoint,
+		FVector ForwardHint = FVector::ZeroVector,
+		float FocusRadiusCm = 16.0f,
+		const FString& OutputDirectory = TEXT(""),
+		const FString& FilePrefix = TEXT("mesh_4angle"),
+		float CameraFovDeg = 28.0f,
+		UPrimitiveComponent* OptionalUnderlyingBodyComponent = nullptr,
+		int32 Resolution = 256);
+
+	/**
 	 * Sweeps AnimationAsset across NumTimeSamples on TargetComponent, reading GPU SkinCache VRAM at each
 	 * phase to locate worst-case skinning divergence, folded triangles, and poke-through keyframes.
 	 */
@@ -117,8 +137,10 @@ public:
 
 	/**
 	 * Audits all visible components on TargetActor via deep float32 Z-stack ray/pixel-owner analysis
-	 * (widened MaxLayerSearchDepthCm = 25 cm). Sign convention: SignedClearanceMm < -0.25 mm = poke-through;
-	 * > HoverAlertThresholdMm = hovering/floating garment. Also checks modular Body<->Face seam cracks.
+	 * across an 8-angle full sphere (Front, FrontLeft45, FrontRight45, Left, Right, Back, Overhead -70 deg,
+	 * UnderView +55 deg when bIncludeFourCanonicalViews=true). Sign convention: SignedClearanceMm < -0.25 mm =
+	 * poke-through; > HoverAlertThresholdMm = hovering/floating garment. Always emits the canonical Front strip
+	 * and auto-emits WorstDefectStripPngPath + WorstDefectZoomPngPath whenever an off-axis angle catches a worse defect.
 	 */
 	UFUNCTION(BlueprintCallable, Category = "AgentDataOptics|MultiComponent")
 	FADOActorMultiComponentReport RunActorMultiComponentDataOptics(
@@ -128,6 +150,29 @@ public:
 		const FString& OptionalDiagnosticStripPngPath = TEXT(""),
 		float MaxLayerSearchDepthCm = 25.0f,
 		float HoverAlertThresholdMm = 22.0f);
+
+	/**
+	 * MetaHuman / Modular Character Seam Differential Optics: pairs open-boundary seam loops between
+	 * ComponentA (e.g. Body) and ComponentB (e.g. Face) directly in live GPU SkinCache VRAM across LOD0..LOD3
+	 * (position gap mm, normal divergence deg, tangent twist deg, shared bone delta mm), then runs a 4-angle
+	 * zoomed differential AOV matrix (BaseColor, WorldNormal, ContactShadows ON/OFF, SubsurfaceScattering ON/OFF,
+	 * Specular ON/OFF) to fingerprint the exact GPU stage causing any visible or 0.000mm shading seam.
+	 * Failure codes: SEAM_POSE_OR_BONE_DESYNC, SEAM_GEOMETRY_CRACK, SEAM_LOD_TOPOLOGY_DIVERGENCE,
+	 * SEAM_NORMAL_DISCONTINUITY, SEAM_TANGENT_FRAME_TWIST, SEAM_BASECOLOR_OR_VT_MISMATCH,
+	 * SEAM_CONTACT_SHADOW_LINE, SEAM_SSS_PROFILE_OR_BLEED, SEAM_SPECULAR_ROUGHNESS_STEP.
+	 */
+	UFUNCTION(BlueprintCallable, Category = "AgentDataOptics|Seam")
+	FADOModularSeamDifferentialReport RunModularSeamDifferentialOptics(
+		UPrimitiveComponent* ComponentA,
+		UPrimitiveComponent* ComponentB,
+		int32 Resolution = 384,
+		const FString& OptionalDiagnosticStripPngPath = TEXT(""),
+		bool bAuditLods0To3 = true,
+		float SeamPairMaxSearchMm = 25.0f,
+		float MaxAllowedGapP95Mm = 0.5f,
+		float MaxAllowedNormalStepP95Deg = 8.0f,
+		float MaxAllowedBaseColorStepP95 = 0.035f,
+		float MaxAllowedShadingStageStepP95 = 0.035f);
 
 	/**
 	 * Two-sided 3D garment-to-body spatial-grid metrology stratified across 7 anatomical zones
@@ -246,7 +291,8 @@ public:
 		const FString& OptionalDiagnosticStripPngPath = TEXT(""));
 
 	/**
-	 * 3-angle orbit (0 deg Front Key, 120 deg 3/4 Rim, 240 deg Rear Shadow) Lumen/Substrate lookdev audit.
+	 * 4-angle polar-included orbit (0 deg Front Key, 120 deg Rim, 240 deg Shadow, Overhead -65 deg)
+	 * Lumen/Substrate lookdev audit. Auto-emits WorstViewStripPngPath when a non-Front angle fails.
 	 * Failure codes: LUMEN_NAN_OR_INF_FIREFLIES, WORLD_GRID_FALLBACK_MATERIAL, LUMEN_GRAZING_FRESNEL_GLARE,
 	 * LUMEN_HDR_HIGHLIGHT_CLIPPING, LUMEN_COAL_ALBEDO_TRAP, LUMEN_SNOW_ALBEDO_TRAP.
 	 */

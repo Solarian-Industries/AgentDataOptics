@@ -80,6 +80,10 @@ SLICE_FILES: Dict[str, List[str]] = {
         "ADO_NiagaraVfx.h",
         "ADO_NiagaraVfx.cpp",
     ],
+    "seam_diff": [
+        "ADO_SeamDiff.h",
+        "ADO_SeamDiff.cpp",
+    ],
 }
 
 

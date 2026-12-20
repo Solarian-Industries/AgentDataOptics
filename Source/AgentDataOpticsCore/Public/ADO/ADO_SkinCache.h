@@ -40,6 +40,23 @@ namespace ADO_NS
 		UPrimitiveComponent* OptionalUnderlyingBodyComponent = nullptr,
 		int32 Resolution = 256);
 
+	/**
+	 * Captures 4 complementary 4-panel (Lit | Unlit Clay | Strain/Fold/Poke | Relief mm) diagnostic strips
+	 * around WorldFocusPoint using a single persistent GPU session: Front, Side (oblique profile),
+	 * Overhead (-75 deg down), and UnderView (+60 deg up). Eliminates shadow/albedo camouflage and catches
+	 * flat horizontal shelves, lateral creases, underbust gaps, and underside clipping in one call.
+	 */
+	ADO_API FFourAngleMeshReport RunMeshFourAngleDataOptics(
+		UPrimitiveComponent* TargetComponent,
+		FVector WorldFocusPoint,
+		FVector ForwardHint = FVector::ZeroVector,
+		float FocusRadiusCm = 16.0f,
+		const FString& OutputDirectory = TEXT(""),
+		const FString& FilePrefix = TEXT("mesh_4angle"),
+		float CameraFovDeg = 28.0f,
+		UPrimitiveComponent* OptionalUnderlyingBodyComponent = nullptr,
+		int32 Resolution = 256);
+
 	ADO_API FAnimationValidationReport RunAnimationDataOptics(
 		USkeletalMeshComponent* TargetComponent,
 		UAnimSequenceBase* AnimationAsset,

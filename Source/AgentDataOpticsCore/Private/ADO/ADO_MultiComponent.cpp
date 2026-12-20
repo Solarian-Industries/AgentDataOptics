@@ -136,15 +136,26 @@ namespace ADO_NS
 		const float OrthoWidth = FMath::Max(MaxSpan * 1.15f, 20.0f);
 		const float CamDist = FMath::Max(MaxSpan * 2.5f, 120.0f);
 
-		TArray<FVector> ViewDirs;
-		ViewDirs.Add(CanonicalFrontDir);
+		struct FSphereViewSpec
+		{
+			const TCHAR* Name;
+			FVector OutDir;
+			FVector UpHint;
+		};
+
+		TArray<FSphereViewSpec> SphereViews;
+		SphereViews.Add({ TEXT("Front"), CanonicalFrontDir, FVector::UpVector });
 		if (bIncludeFourCanonicalViews)
 		{
-			ViewDirs.Add((CanonicalSideDir * 0.5736 + CanonicalFrontDir * 0.8192).GetSafeNormal());
-			ViewDirs.Add(CanonicalSideDir);
-			ViewDirs.Add(-CanonicalFrontDir);
+			SphereViews.Add({ TEXT("FrontLeft45"),  (CanonicalFrontDir * 0.7071 + CanonicalSideDir * 0.7071).GetSafeNormal(), FVector::UpVector });
+			SphereViews.Add({ TEXT("FrontRight45"), (CanonicalFrontDir * 0.7071 - CanonicalSideDir * 0.7071).GetSafeNormal(), FVector::UpVector });
+			SphereViews.Add({ TEXT("Left"),         CanonicalSideDir, FVector::UpVector });
+			SphereViews.Add({ TEXT("Right"),        -CanonicalSideDir, FVector::UpVector });
+			SphereViews.Add({ TEXT("Back"),         -CanonicalFrontDir, FVector::UpVector });
+			SphereViews.Add({ TEXT("Overhead"),     (CanonicalFrontDir * 0.3420 + FVector::UpVector * 0.9397).GetSafeNormal(), -CanonicalFrontDir });
+			SphereViews.Add({ TEXT("UnderView"),    (CanonicalFrontDir * 0.5736 - FVector::UpVector * 0.8192).GetSafeNormal(), CanonicalFrontDir });
 		}
-		Report.EvaluatedViewCount = ViewDirs.Num();
+		Report.EvaluatedViewCount = SphereViews.Num();
 
 		TArray<int32> LayerRanks;
 		LayerRanks.SetNum(VisibleComps.Num());
@@ -164,11 +175,20 @@ namespace ADO_NS
 		TArray<bool> FirstDefectMask;
 		TArray<bool> FirstHoverMask;
 
-		for (int32 vIdx = 0; vIdx < ViewDirs.Num(); ++vIdx)
+		int32 WorstViewIdx = INDEX_NONE;
+		int32 WorstViewDefectScore = 0;
+		FVector WorstViewCamLoc = FVector::ZeroVector;
+		FRotator WorstViewCamRot = FRotator::ZeroRotator;
+		FVector WorstViewDefectWorld = FVector::ZeroVector;
+		FAovFrame WorstCompositeAov;
+		TArray<bool> WorstDefectMask;
+		TArray<bool> WorstHoverMask;
+
+		for (int32 vIdx = 0; vIdx < SphereViews.Num(); ++vIdx)
 		{
-			const FVector OutDir = ViewDirs[vIdx];
+			const FVector OutDir = SphereViews[vIdx].OutDir;
 			const FVector CamLoc = Center + OutDir * CamDist;
-			const FRotator CamRot = (-OutDir).Rotation();
+			const FRotator CamRot = FRotationMatrix::MakeFromXZ(-OutDir, SphereViews[vIdx].UpHint).Rotator();
 
 			FAovFrame CompAllAov;
 			TArray<FAovFrame> PerCompAov;
@@ -176,7 +196,7 @@ namespace ADO_NS
 
 			if (Session.HasHardwareRhi())
 			{
-				Session.CaptureAovFrame(VisibleComps, CamLoc, CamRot, /*bOrtho=*/true, OrthoWidth, /*bBase=*/true, /*bHdr=*/(vIdx == 0 && !OptionalDiagnosticStripPngPath.IsEmpty()), CompAllAov);
+				Session.CaptureAovFrame(VisibleComps, CamLoc, CamRot, /*bOrtho=*/true, OrthoWidth, /*bBase=*/(vIdx == 0), /*bHdr=*/(vIdx == 0 && !OptionalDiagnosticStripPngPath.IsEmpty()), CompAllAov);
 				for (int32 c = 0; c < VisibleComps.Num(); ++c)
 				{
 					TArray<UPrimitiveComponent*> Single = { VisibleComps[c] };
@@ -192,6 +212,14 @@ namespace ADO_NS
 					FCaptureSession::SoftwareRasterizeAovFrame(SingleGeom, CamLoc, CamRot, /*bOrtho=*/true, OrthoWidth, SafeRes, PerCompAov[c]);
 				}
 			}
+
+			int32 ViewPokeCount = 0;
+			int32 ViewZFightCount = 0;
+			int32 ViewHoverCount = 0;
+			int32 ViewCrackCount = 0;
+			int32 ViewSeamStepDefectCount = 0;
+			float ViewWorstSeverity = -1.0f;
+			FVector ViewWorstWorld = FVector::ZeroVector;
 
 			const int32 TotalPx = SafeRes * SafeRes;
 			const float MaxValidDepth = CamDist + MaxSpan * 2.0f;
@@ -359,17 +387,32 @@ namespace ADO_NS
 							if (ClearanceMm < -0.25f)
 							{
 								++Metric.PokeThroughPixelCount;
+								++ViewPokeCount;
 								ViewDefectMask[Idx] = true;
+								const float Sev = FMath::Abs(ClearanceMm) * 4.0f;
+								if (Sev > ViewWorstSeverity)
+								{
+									ViewWorstSeverity = Sev;
+									ViewWorstWorld = UnprojOrtho(x, y, InD);
+								}
 							}
 							else if (FMath::Abs(ClearanceMm) <= 0.25f)
 							{
 								++Metric.CoplanarZFightPixelCount;
+								++ViewZFightCount;
 								ViewDefectMask[Idx] = true;
 							}
 							else if (ClearanceMm > SafeHoverThresholdMm)
 							{
 								++Metric.HoveringFloatingPixelCount;
+								++ViewHoverCount;
 								ViewHoverMask[Idx] = true;
+								const float Sev = (ClearanceMm - SafeHoverThresholdMm) * 1.5f;
+								if (Sev > ViewWorstSeverity)
+								{
+									ViewWorstSeverity = Sev;
+									ViewWorstWorld = UnprojOrtho(x, y, OutD);
+								}
 							}
 						}
 					}
@@ -419,6 +462,13 @@ namespace ADO_NS
 						if (StepMm > 2.0f)
 						{
 							ViewDefectMask[Idx] = true;
+							++ViewSeamStepDefectCount;
+							const float Sev = StepMm * 3.0f;
+							if (Sev > ViewWorstSeverity)
+							{
+								ViewWorstSeverity = Sev;
+								ViewWorstWorld = UnprojOrtho(x, y, 0.5 * (Da + Db));
+							}
 						}
 
 						const FVector Na = FVector(PerCompAov[OwnA].NormalPixels[Idx].R, PerCompAov[OwnA].NormalPixels[Idx].G, PerCompAov[OwnA].NormalPixels[Idx].B).GetSafeNormal();
@@ -437,12 +487,32 @@ namespace ADO_NS
 							if (OwnerId.IsValidIndex(Adj[k]) && OwnerId[Adj[k]] == INDEX_NONE)
 							{
 								++SM.BackgroundCrackPixelCount;
+								++ViewCrackCount;
 								ViewDefectMask[Adj[k]] = true;
+								const float Sev = 250.0f;
+								if (Sev > ViewWorstSeverity)
+								{
+									ViewWorstSeverity = Sev;
+									ViewWorstWorld = UnprojOrtho(x, y, 0.5 * (Da + Db));
+								}
 								break;
 							}
 						}
 					}
 				}
+			}
+
+			const int32 ViewScore = ViewPokeCount * 4 + ViewCrackCount * 8 + ViewZFightCount * 2 + ViewSeamStepDefectCount * 3 + ViewHoverCount;
+			if (ViewScore > WorstViewDefectScore)
+			{
+				WorstViewDefectScore = ViewScore;
+				WorstViewIdx = vIdx;
+				WorstViewCamLoc = CamLoc;
+				WorstViewCamRot = CamRot;
+				WorstViewDefectWorld = ViewWorstWorld;
+				WorstCompositeAov = CompAllAov;
+				WorstDefectMask = ViewDefectMask;
+				WorstHoverMask = ViewHoverMask;
 			}
 
 			if (vIdx == 0)
@@ -451,6 +521,13 @@ namespace ADO_NS
 				FirstDefectMask = MoveTemp(ViewDefectMask);
 				FirstHoverMask = MoveTemp(ViewHoverMask);
 			}
+		}
+
+		if (WorstViewIdx != INDEX_NONE && SphereViews.IsValidIndex(WorstViewIdx))
+		{
+			Report.WorstDefectViewName = SphereViews[WorstViewIdx].Name;
+			Report.WorstDefectViewScore = WorstViewDefectScore;
+			Report.WorstDefectWorldLocation = WorstViewDefectWorld;
 		}
 
 		auto QuantileSorted = [](const TArray<float>& Sorted, float Q) -> float
@@ -500,10 +577,11 @@ namespace ADO_NS
 		if (!OptionalDiagnosticStripPngPath.IsEmpty() && FirstCompositeAov.DepthPixels.Num() == SafeRes * SafeRes)
 		{
 			const FString Footer = FString::Printf(
-				TEXT("%s | Comps=%d Views=%d | PokePx=%d ZFightPx=%d HoverPx=%d (P95=%.1fmm) | SeamCracks=%d StepP95=%.2fmm"),
+				TEXT("%s | Comps=%d Views=%d Worst=%s | PokePx=%d ZFightPx=%d HoverPx=%d (P95=%.1fmm) | SeamCracks=%d StepP95=%.2fmm"),
 				*TargetActor->GetName(),
 				Report.VisibleComponentCount,
 				Report.EvaluatedViewCount,
+				Report.WorstDefectViewName.IsEmpty() ? TEXT("NONE") : *Report.WorstDefectViewName,
 				Report.TotalPokeThroughPixels,
 				Report.TotalCoplanarZFightPixels,
 				Report.TotalHoveringFloatingPixels,
@@ -524,14 +602,90 @@ namespace ADO_NS
 			{
 				Report.DiagnosticStripPngPath = FPaths::ConvertRelativePathToFull(OptionalDiagnosticStripPngPath);
 			}
+
+			// Auto-surface the worst off-axis view + tight 1:1 zoomed evidence whenever a non-Front angle trips a defect
+			if (WorstViewIdx > 0 && WorstViewDefectScore > 0 && SphereViews.IsValidIndex(WorstViewIdx))
+			{
+				const FString BaseDir = FPaths::GetPath(OptionalDiagnosticStripPngPath);
+				const FString BaseStem = FPaths::GetBaseFilename(OptionalDiagnosticStripPngPath);
+				const FString WorstPngPath = FPaths::Combine(BaseDir, FString::Printf(TEXT("%s_worst_%s.png"), *BaseStem, SphereViews[WorstViewIdx].Name));
+
+				if (Session.HasHardwareRhi())
+				{
+					Session.CaptureAovFrame(VisibleComps, WorstViewCamLoc, WorstViewCamRot, /*bOrtho=*/true, OrthoWidth, /*bBase=*/true, /*bHdr=*/true, WorstCompositeAov);
+				}
+
+				const FString WorstFooter = FString::Printf(
+					TEXT("AUTO WORST VIEW [%s] | Score=%d | %s | Poke=%d Hover=%d Cracks=%d"),
+					SphereViews[WorstViewIdx].Name,
+					WorstViewDefectScore,
+					*TargetActor->GetName(),
+					Report.TotalPokeThroughPixels,
+					Report.TotalHoveringFloatingPixels,
+					Report.TotalModularSeamCrackPixels);
+
+				if (WorstCompositeAov.DepthPixels.Num() == SafeRes * SafeRes && ComposeDiagnosticStripPng(
+					WorstPngPath,
+					WorstCompositeAov,
+					nullptr,
+					nullptr,
+					nullptr,
+					&WorstDefectMask,
+					&WorstHoverMask,
+					false,
+					WorstFooter))
+				{
+					Report.WorstDefectStripPngPath = FPaths::ConvertRelativePathToFull(WorstPngPath);
+				}
+
+				if (!WorstViewDefectWorld.IsNearlyZero())
+				{
+					const FString ZoomPngPath = FPaths::Combine(BaseDir, FString::Printf(TEXT("%s_worst_zoom_%s.png"), *BaseStem, SphereViews[WorstViewIdx].Name));
+					const FVector ZoomOutDir = SphereViews[WorstViewIdx].OutDir;
+					const FVector ZoomCamLoc = WorstViewDefectWorld + ZoomOutDir * 42.0;
+					const FRotator ZoomCamRot = FRotationMatrix::MakeFromXZ(-ZoomOutDir, SphereViews[WorstViewIdx].UpHint).Rotator();
+
+					FAovFrame ZoomAov;
+					if (Session.HasHardwareRhi())
+					{
+						Session.CaptureAovFrame(VisibleComps, ZoomCamLoc, ZoomCamRot, /*bOrtho=*/false, 24.0f, /*bBase=*/true, /*bHdr=*/true, ZoomAov);
+					}
+					else
+					{
+						FCaptureSession::SoftwareRasterizeAovFrame(CompGeoms, ZoomCamLoc, ZoomCamRot, /*bOrtho=*/false, 24.0f, SafeRes, ZoomAov);
+					}
+
+					const FString ZoomFooter = FString::Printf(
+						TEXT("WORST DEFECT ZOOM [%s] @ (%.1f, %.1f, %.1f) | %s"),
+						SphereViews[WorstViewIdx].Name,
+						WorstViewDefectWorld.X, WorstViewDefectWorld.Y, WorstViewDefectWorld.Z,
+						*TargetActor->GetName());
+
+					if (ZoomAov.DepthPixels.Num() == SafeRes * SafeRes && ComposeDiagnosticStripPng(
+						ZoomPngPath,
+						ZoomAov,
+						nullptr,
+						nullptr,
+						nullptr,
+						nullptr,
+						nullptr,
+						false,
+						ZoomFooter))
+					{
+						Report.WorstDefectZoomPngPath = FPaths::ConvertRelativePathToFull(ZoomPngPath);
+					}
+				}
+			}
 		}
 
 		Report.SummaryLog = FString::Printf(
-			TEXT("[AgentDataOptics — MultiComponent] %s | Comps=%d Views=%d RHI=%s | Pairs=%d PokePx=%d ZFightPx=%d HoverPx=%d MinClear=%.2fmm MaxP95Hover=%.1fmm | Seams=%d Cracks=%d MaxStepP95=%.2fmm"),
+			TEXT("[AgentDataOptics — MultiComponent] %s | Comps=%d Views=%d RHI=%s WorstView=%s(Score=%d) | Pairs=%d PokePx=%d ZFightPx=%d HoverPx=%d MinClear=%.2fmm MaxP95Hover=%.1fmm | Seams=%d Cracks=%d MaxStepP95=%.2fmm"),
 			*TargetActor->GetName(),
 			Report.VisibleComponentCount,
 			Report.EvaluatedViewCount,
 			Report.bUsedHardwareRhi ? TEXT("GPU") : TEXT("CPU"),
+			Report.WorstDefectViewName.IsEmpty() ? TEXT("NONE") : *Report.WorstDefectViewName,
+			Report.WorstDefectViewScore,
 			Report.LayerPairMetrics.Num(),
 			Report.TotalPokeThroughPixels,
 			Report.TotalCoplanarZFightPixels,

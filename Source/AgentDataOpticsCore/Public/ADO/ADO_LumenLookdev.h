@@ -43,7 +43,9 @@ namespace ADO_NS
 		float GrazingFresnelGlareRatio = 0.0f;
 		float EstimatedDynamicRangeStops = 0.0f;
 		float CheckerboardScore = 0.0f;
+		FString WorstViewName;
 		FString DiagnosticStripPngPath;
+		FString WorstViewStripPngPath;
 		FString SummaryLog;
 	};
 

@@ -31,6 +31,7 @@ When you vendor Layer A into your own plugin under a private namespace (e.g. `AD
 | `contour` | `ADO_ContourSymmetry.h/.cpp` | *(none beyond `core`)* |
 | `groom` | `ADO_Groom.h/.cpp` | `HairStrandsCore` |
 | `destructible` | `ADO_Destructible.h/.cpp` | `GeometryCollectionEngine`, `GeometryCache`, `Chaos` |
+| `seam_diff` | `ADO_SeamDiff.h/.cpp` | *(none beyond `core`)* |
 | `level_grounding` | `ADO_LevelGrounding.h/.cpp` | *(none beyond `core`)* |
 | `locomotion_vat` | `ADO_LocomotionVat.h/.cpp` | *(none beyond `core`)* |
 | `lumen_lookdev` | `ADO_LumenLookdev.h/.cpp` | *(none beyond `core`)* |
@@ -49,7 +50,7 @@ Run `tools/vendor_ado.py` from `AgentDataOptics`:
 python tools/vendor_ado.py `
   --dest "C:\Path\To\MyPlugin\Source\MyPluginEditor\Private\ThirdParty\AgentDataOptics" `
   --namespace MyPluginADO `
-  --slices core,multicomp,garment,contour,groom,destructible
+  --slices core,multicomp,garment,contour,groom,destructible,seam_diff
 ```
 
 This writes:
@@ -84,7 +85,7 @@ Store a small `ado_vendor.json` at the root of your plugin (e.g. `Plugins/Physic
 python tools/vendor_ado.py `
   --dest "C:\Path\To\MyPlugin\Source\MyPluginEditor\Private\ThirdParty\AgentDataOptics" `
   --namespace MyPluginADO `
-  --slices core,multicomp,garment,contour,groom,destructible `
+  --slices core,multicomp,garment,contour,groom,destructible,seam_diff `
   --check
 ```
 

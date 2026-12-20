@@ -47,6 +47,15 @@ namespace ADO_NS
 
 	ADO_API int32 ClassifyComponentLayerRank(UPrimitiveComponent* Prim);
 
+	struct FCaptureShowFlagOverrides
+	{
+		bool bSubsurfaceScattering = true;
+		bool bContactShadows = true;
+		bool bSpecular = true;
+		bool bEnableHairStrands = false;
+		bool bWarmupVirtualTextures = false;
+	};
+
 	class ADO_API FCaptureSession
 	{
 	public:
@@ -60,6 +69,7 @@ namespace ADO_NS
 		int32 GetResolution() const { return Resolution; }
 
 		void PrepareFrameForComponents(const TArray<UPrimitiveComponent*>& Components);
+		void InvalidateComponentCache(UPrimitiveComponent* Comp = nullptr);
 		const FActualGpuMeshReadbackData* GetOrReadGeometry(UPrimitiveComponent* Comp);
 
 		bool CaptureAovFrame(
@@ -72,6 +82,32 @@ namespace ADO_NS
 			bool bCaptureHdrColor,
 			FAovFrame& OutFrame,
 			bool bEnableHairStrands = false);
+
+		/**
+		 * Captures a single linear SceneColorHDR pass with explicit rendering-stage ShowFlags
+		 * (SubsurfaceScattering, ContactShadows, Specular) and optional Virtual Texture mip warmup
+		 * for differential seam/shading A/B fingerprinting.
+		 */
+		bool CaptureHdrPassWithShowFlags(
+			const TArray<UPrimitiveComponent*>& ShowOnlyComps,
+			const FVector& CamLoc,
+			const FRotator& CamRot,
+			bool bOrthographic,
+			float OrthoWidthOrFov,
+			const FCaptureShowFlagOverrides& Flags,
+			TArray<FLinearColor>& OutHdrPixels);
+
+		/**
+		 * Runs a few lightweight SceneCapture ticks on ShowOnlyComps with Virtual Texture throttle
+		 * overridden so VT mips converge before BaseColor/HDR seam inspection.
+		 */
+		void WarmupVirtualTextures(
+			const TArray<UPrimitiveComponent*>& ShowOnlyComps,
+			const FVector& CamLoc,
+			const FRotator& CamRot,
+			bool bOrthographic,
+			float OrthoWidthOrFov,
+			int32 WarmupTicks = 4);
 
 		static void SoftwareRasterizeAovFrame(
 			const TArray<const FActualGpuMeshReadbackData*>& Meshes,

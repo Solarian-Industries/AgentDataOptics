@@ -1,0 +1,1174 @@
+// Copyright Solarian Industries LLC. MIT License.
+
+#include "ADO/ADO_SeamDiff.h"
+
+#if ADO_WITH_SEAM_DIFF
+
+#include "ADO/ADO_PngStrip.h"
+#include "ADO/ADO_RhiGuards.h"
+
+#include "Components/LODSyncComponent.h"
+#include "Components/PrimitiveComponent.h"
+#include "Components/SkeletalMeshComponent.h"
+#include "Components/SkinnedMeshComponent.h"
+#include "Engine/SubsurfaceProfile.h"
+#include "Engine/Texture.h"
+#include "Engine/World.h"
+#include "GameFramework/Actor.h"
+#include "Materials/MaterialInterface.h"
+#include "Misc/Paths.h"
+#include "Rendering/SkeletalMeshRenderData.h"
+#include "UObject/GCObjectScopeGuard.h"
+
+namespace ADO_NS
+{
+	namespace SeamDiffInternal
+	{
+		static float QuantileSorted(const TArray<float>& Sorted, float Q)
+		{
+			if (Sorted.Num() == 0) return 0.0f;
+			const int32 Idx = FMath::Clamp(FMath::FloorToInt(Q * static_cast<float>(Sorted.Num() - 1)), 0, Sorted.Num() - 1);
+			return Sorted[Idx];
+		}
+
+		// Collects vertices belonging to open geometric boundaries (welded edge use == 1, welding <= 0.15 mm UV splits).
+		static void ExtractOpenBoundaryVertices(
+			const FActualGpuMeshReadbackData& Mesh,
+			TArray<int32>& OutBoundaryVerts)
+		{
+			OutBoundaryVerts.Reset();
+			const int32 NumV = Mesh.WorldPositions.Num();
+			if (NumV == 0 || Mesh.Indices.Num() < 3) return;
+
+			// Quantize to 0.15 mm (0.015 cm) to merge coincident UV-seam vertices without fusing separate rings
+			constexpr double WeldScale = 1.0 / 0.015;
+			TMap<FIntVector, int32> CellToWeldId;
+			CellToWeldId.Reserve(NumV);
+			TArray<int32> VertToWeld;
+			VertToWeld.Init(INDEX_NONE, NumV);
+			int32 NextWeldId = 0;
+
+			for (int32 v = 0; v < NumV; ++v)
+			{
+				if (Mesh.ValidSectionVertexMask.IsValidIndex(v) && !Mesh.ValidSectionVertexMask[v]) continue;
+				const FVector& P = Mesh.WorldPositions[v];
+				const FIntVector Key(
+					FMath::RoundToInt(P.X * WeldScale),
+					FMath::RoundToInt(P.Y * WeldScale),
+					FMath::RoundToInt(P.Z * WeldScale));
+				if (const int32* Found = CellToWeldId.Find(Key))
+				{
+					VertToWeld[v] = *Found;
+				}
+				else
+				{
+					CellToWeldId.Add(Key, NextWeldId);
+					VertToWeld[v] = NextWeldId++;
+				}
+			}
+
+			TMap<uint64, int32> EdgeCounts;
+			EdgeCounts.Reserve(Mesh.Indices.Num());
+			auto AddEdge = [&](int32 W0, int32 W1)
+			{
+				if (W0 == INDEX_NONE || W1 == INDEX_NONE || W0 == W1) return;
+				const uint32 Lo = static_cast<uint32>(FMath::Min(W0, W1));
+				const uint32 Hi = static_cast<uint32>(FMath::Max(W0, W1));
+				const uint64 Key = (static_cast<uint64>(Lo) << 32) | static_cast<uint64>(Hi);
+				EdgeCounts.FindOrAdd(Key) += 1;
+			};
+
+			for (int32 t = 0; t + 2 < Mesh.Indices.Num(); t += 3)
+			{
+				const int32 I0 = static_cast<int32>(Mesh.Indices[t]);
+				const int32 I1 = static_cast<int32>(Mesh.Indices[t + 1]);
+				const int32 I2 = static_cast<int32>(Mesh.Indices[t + 2]);
+				if (!VertToWeld.IsValidIndex(I0) || !VertToWeld.IsValidIndex(I1) || !VertToWeld.IsValidIndex(I2)) continue;
+				AddEdge(VertToWeld[I0], VertToWeld[I1]);
+				AddEdge(VertToWeld[I1], VertToWeld[I2]);
+				AddEdge(VertToWeld[I2], VertToWeld[I0]);
+			}
+
+			TSet<int32> BoundaryWeldIds;
+			for (const auto& KV : EdgeCounts)
+			{
+				if (KV.Value == 1)
+				{
+					BoundaryWeldIds.Add(static_cast<int32>(KV.Key >> 32));
+					BoundaryWeldIds.Add(static_cast<int32>(KV.Key & 0xFFFFFFFFu));
+				}
+			}
+
+			if (BoundaryWeldIds.Num() == 0) return;
+
+			for (int32 v = 0; v < NumV; ++v)
+			{
+				if (VertToWeld[v] != INDEX_NONE && BoundaryWeldIds.Contains(VertToWeld[v]))
+				{
+					OutBoundaryVerts.Add(v);
+				}
+			}
+		}
+
+		struct FPairedSeamAudit
+		{
+			int32 PairedCount = 0;
+			float GapP50Mm = 0.0f;
+			float GapP95Mm = 0.0f;
+			float GapMaxMm = 0.0f;
+			float NormP50Deg = 0.0f;
+			float NormP95Deg = 0.0f;
+			float NormMaxDeg = 0.0f;
+			float TanP95Deg = 0.0f;
+			FBox SeamBounds = FBox(ForceInit);
+			FVector WorstGapWorld = FVector::ZeroVector;
+		};
+
+		static FPairedSeamAudit AuditPairedSeamGeometry(
+			const FActualGpuMeshReadbackData& MeshA,
+			const FActualGpuMeshReadbackData& MeshB,
+			float MaxSearchMm)
+		{
+			FPairedSeamAudit Out;
+			const double MaxSearchCm = static_cast<double>(FMath::Clamp(MaxSearchMm, 2.0f, 120.0f)) * 0.1;
+			const double MaxSearchSq = MaxSearchCm * MaxSearchCm;
+
+			TArray<int32> CandA, CandB;
+			ExtractOpenBoundaryVertices(MeshA, CandA);
+			ExtractOpenBoundaryVertices(MeshB, CandB);
+
+			// Fallback for closed synthetic test meshes with zero open boundaries: use all valid vertices near overlapping AABB
+			if (CandA.Num() == 0 || CandB.Num() == 0)
+			{
+				FBox BoxA(ForceInit), BoxB(ForceInit);
+				for (int32 v = 0; v < MeshA.WorldPositions.Num(); ++v)
+				{
+					if (!MeshA.ValidSectionVertexMask.IsValidIndex(v) || MeshA.ValidSectionVertexMask[v]) BoxA += MeshA.WorldPositions[v];
+				}
+				for (int32 v = 0; v < MeshB.WorldPositions.Num(); ++v)
+				{
+					if (!MeshB.ValidSectionVertexMask.IsValidIndex(v) || MeshB.ValidSectionVertexMask[v]) BoxB += MeshB.WorldPositions[v];
+				}
+				const FBox OverlapBox = BoxA.ExpandBy(MaxSearchCm).Overlap(BoxB.ExpandBy(MaxSearchCm));
+				if (OverlapBox.IsValid)
+				{
+					if (CandA.Num() == 0)
+					{
+						for (int32 v = 0; v < MeshA.WorldPositions.Num(); ++v)
+						{
+							if ((!MeshA.ValidSectionVertexMask.IsValidIndex(v) || MeshA.ValidSectionVertexMask[v]) && OverlapBox.IsInsideOrOn(MeshA.WorldPositions[v]))
+							{
+								CandA.Add(v);
+							}
+						}
+					}
+					if (CandB.Num() == 0)
+					{
+						for (int32 v = 0; v < MeshB.WorldPositions.Num(); ++v)
+						{
+							if ((!MeshB.ValidSectionVertexMask.IsValidIndex(v) || MeshB.ValidSectionVertexMask[v]) && OverlapBox.IsInsideOrOn(MeshB.WorldPositions[v]))
+							{
+								CandB.Add(v);
+							}
+						}
+					}
+				}
+			}
+
+			if (CandA.Num() == 0 || CandB.Num() == 0) return Out;
+
+			// Spatial hash CandB at cell size = MaxSearchCm so O(N) lookup stays instant even on 80k-vert MetaHumans
+			const double CellSize = FMath::Max(MaxSearchCm, 0.5);
+			const double InvCell = 1.0 / CellSize;
+			TMap<FIntVector, TArray<int32>> GridB;
+			GridB.Reserve(CandB.Num());
+			for (int32 vb : CandB)
+			{
+				const FVector& PB = MeshB.WorldPositions[vb];
+				const FIntVector C(
+					FMath::FloorToInt(PB.X * InvCell),
+					FMath::FloorToInt(PB.Y * InvCell),
+					FMath::FloorToInt(PB.Z * InvCell));
+				GridB.FindOrAdd(C).Add(vb);
+			}
+
+			TArray<float> GapsMm;
+			TArray<float> NormDegs;
+			TArray<float> TanDegs;
+			GapsMm.Reserve(CandA.Num());
+			NormDegs.Reserve(CandA.Num());
+			TanDegs.Reserve(CandA.Num());
+
+			const bool bHaveTangents = (MeshA.WorldTangents.Num() == MeshA.WorldPositions.Num())
+				&& (MeshB.WorldTangents.Num() == MeshB.WorldPositions.Num());
+
+			for (int32 va : CandA)
+			{
+				const FVector& PA = MeshA.WorldPositions[va];
+				const FIntVector BaseC(
+					FMath::FloorToInt(PA.X * InvCell),
+					FMath::FloorToInt(PA.Y * InvCell),
+					FMath::FloorToInt(PA.Z * InvCell));
+
+				double BestDistSq = MaxSearchSq;
+				int32 BestVB = INDEX_NONE;
+				for (int32 dz = -1; dz <= 1; ++dz)
+				{
+					for (int32 dy = -1; dy <= 1; ++dy)
+					{
+						for (int32 dx = -1; dx <= 1; ++dx)
+						{
+							if (const TArray<int32>* Bucket = GridB.Find(BaseC + FIntVector(dx, dy, dz)))
+							{
+								for (int32 vb : *Bucket)
+								{
+									const double D2 = FVector::DistSquared(PA, MeshB.WorldPositions[vb]);
+									if (D2 <= BestDistSq)
+									{
+										BestDistSq = D2;
+										BestVB = vb;
+									}
+								}
+							}
+						}
+					}
+				}
+
+				if (BestVB == INDEX_NONE) continue;
+
+				const float GapMm = static_cast<float>(FMath::Sqrt(BestDistSq) * 10.0);
+				GapsMm.Add(GapMm);
+				Out.SeamBounds += PA;
+				Out.SeamBounds += MeshB.WorldPositions[BestVB];
+				if (GapMm >= Out.GapMaxMm)
+				{
+					Out.GapMaxMm = GapMm;
+					Out.WorstGapWorld = 0.5 * (PA + MeshB.WorldPositions[BestVB]);
+				}
+
+				const FVector NA = MeshA.WorldNormals.IsValidIndex(va) ? MeshA.WorldNormals[va].GetSafeNormal() : FVector::ZeroVector;
+				const FVector NB = MeshB.WorldNormals.IsValidIndex(BestVB) ? MeshB.WorldNormals[BestVB].GetSafeNormal() : FVector::ZeroVector;
+				if (!NA.IsNearlyZero() && !NB.IsNearlyZero())
+				{
+					const float AngDeg = static_cast<float>(FMath::RadiansToDegrees(FMath::Acos(FMath::Clamp(FVector::DotProduct(NA, NB), -1.0, 1.0))));
+					NormDegs.Add(AngDeg);
+					Out.NormMaxDeg = FMath::Max(Out.NormMaxDeg, AngDeg);
+				}
+
+				if (bHaveTangents)
+				{
+					const FVector TA = MeshA.WorldTangents[va].GetSafeNormal();
+					const FVector TB = MeshB.WorldTangents[BestVB].GetSafeNormal();
+					if (!TA.IsNearlyZero() && !TB.IsNearlyZero())
+					{
+						const float TanDeg = static_cast<float>(FMath::RadiansToDegrees(FMath::Acos(FMath::Clamp(FVector::DotProduct(TA, TB), -1.0, 1.0))));
+						TanDegs.Add(TanDeg);
+					}
+				}
+			}
+
+			Out.PairedCount = GapsMm.Num();
+			if (GapsMm.Num() > 0)
+			{
+				GapsMm.Sort();
+				Out.GapP50Mm = QuantileSorted(GapsMm, 0.50f);
+				Out.GapP95Mm = QuantileSorted(GapsMm, 0.95f);
+				Out.GapMaxMm = GapsMm.Last();
+			}
+			if (NormDegs.Num() > 0)
+			{
+				NormDegs.Sort();
+				Out.NormP50Deg = QuantileSorted(NormDegs, 0.50f);
+				Out.NormP95Deg = QuantileSorted(NormDegs, 0.95f);
+				Out.NormMaxDeg = NormDegs.Last();
+			}
+			if (TanDegs.Num() > 0)
+			{
+				TanDegs.Sort();
+				Out.TanP95Deg = QuantileSorted(TanDegs, 0.95f);
+			}
+			return Out;
+		}
+
+		static void InspectMaterialSssAndVt(
+			UPrimitiveComponent* Comp,
+			FString& OutSssName,
+			bool& OutUsesVt)
+		{
+			OutSssName = TEXT("None");
+			OutUsesVt = false;
+			if (!Comp) return;
+
+			// Prefer actual skin/head/body material slots over non-skin slots (teeth, eyes, eyelashes, hide, lacrimal)
+			const int32 NumMats = Comp->GetNumMaterials();
+			UMaterialInterface* BestSkinMat = nullptr;
+			int32 BestScore = -100;
+			for (int32 m = 0; m < NumMats; ++m)
+			{
+				UMaterialInterface* Mat = Comp->GetMaterial(m);
+				if (!Mat) continue;
+				const FString N = Mat->GetName().ToLower();
+				int32 Score = 0;
+				if (N.Contains(TEXT("hide")) || N.Contains(TEXT("teeth")) || N.Contains(TEXT("eye")) ||
+					N.Contains(TEXT("lash")) || N.Contains(TEXT("lacrimal")) || N.Contains(TEXT("saliva")) ||
+					N.Contains(TEXT("shell")) || N.Contains(TEXT("mouth")) || N.Contains(TEXT("hair")))
+				{
+					Score -= 50;
+				}
+				if (N.Contains(TEXT("skin")) || N.Contains(TEXT("body")) || N.Contains(TEXT("head")) || N.Contains(TEXT("face")))
+				{
+					Score += 20;
+				}
+				if (N.Contains(TEXT("lod0")) || N.Contains(TEXT("lod1")))
+				{
+					Score += 5;
+				}
+				if (Mat->GetSubsurfaceProfile_Internal() != nullptr)
+				{
+					Score += 10;
+				}
+				if (Score > BestScore)
+				{
+					BestScore = Score;
+					BestSkinMat = Mat;
+				}
+			}
+
+			if (BestSkinMat)
+			{
+				if (USubsurfaceProfile* Sss = BestSkinMat->GetSubsurfaceProfile_Internal())
+				{
+					OutSssName = Sss->GetName();
+				}
+				TArray<UTexture*> UsedTextures;
+				BestSkinMat->GetUsedTextures(UsedTextures);
+				for (UTexture* Tex : UsedTextures)
+				{
+					if (Tex && Tex->VirtualTextureStreaming)
+					{
+						OutUsesVt = true;
+						break;
+					}
+				}
+			}
+		}
+
+		static float RgbDiffNorm(const FLinearColor& A, const FLinearColor& B)
+		{
+			const float DR = A.R - B.R;
+			const float DG = A.G - B.G;
+			const float DB = A.B - B.B;
+			return FMath::Sqrt(FMath::Max(0.0f, (DR * DR + DG * DG + DB * DB) / 3.0f));
+		}
+
+		static bool ComposeSeamDifferentialStripPng(
+			const FString& OutputPngPath,
+			const FAovFrame& CompositeAov,
+			const TArray<FLinearColor>& HdrBaseline,
+			const TArray<uint8>& SeamAttrCode,
+			const FString& FooterText)
+		{
+			const int32 W = CompositeAov.Width;
+			const int32 H = CompositeAov.Height;
+			if (W <= 0 || H <= 0 || CompositeAov.DepthPixels.Num() != W * H) return false;
+
+			const int32 Pad = 8;
+			const int32 HeaderH = 26;
+			const int32 FooterH = 34;
+			const int32 CanvasW = W * 4 + Pad * 5;
+			const int32 CanvasH = HeaderH + H + FooterH + Pad * 2;
+			TArray<FColor> Canvas;
+			Canvas.Init(FColor(14, 16, 20, 255), CanvasW * CanvasH);
+
+			static const TCHAR* Titles[4] = {
+				TEXT("1. ZOOMED LIT (SSS+CS ON)"),
+				TEXT("2. BASECOLOR AOV (VT/ALBEDO)"),
+				TEXT("3. WORLD NORMAL AOV"),
+				TEXT("4. SEAM STAGE ATTRIBUTION")
+			};
+
+			const FRotationMatrix CamBasis(CompositeAov.CamRot);
+			const FVector CamFwd = CamBasis.GetScaledAxis(EAxis::X);
+			const FVector CamRight = CamBasis.GetScaledAxis(EAxis::Y);
+			const FVector CamUp = CamBasis.GetScaledAxis(EAxis::Z);
+
+			const int32 TitleScale = (W >= 350) ? 2 : 1;
+			const int32 TitleY = (TitleScale == 2) ? 6 : 10;
+			for (int32 p = 0; p < 4; ++p)
+			{
+				const int32 Ox = Pad + p * (W + Pad);
+				DrawBitmapText(Canvas, CanvasW, CanvasH, Titles[p], Ox + 4, TitleY, FColor(232, 236, 242, 255), TitleScale);
+
+				for (int32 y = 0; y < H; ++y)
+				{
+					for (int32 x = 0; x < W; ++x)
+					{
+						const int32 Idx = y * W + x;
+						const float D = CompositeAov.DepthPixels[Idx].R;
+						const bool bFg = FMath::IsFinite(D) && D > 0.5f && D < 50000.0f;
+						const FVector N = CompositeAov.NormalPixels.IsValidIndex(Idx)
+							? FVector(CompositeAov.NormalPixels[Idx].R, CompositeAov.NormalPixels[Idx].G, CompositeAov.NormalPixels[Idx].B).GetSafeNormal()
+							: FVector::ZeroVector;
+
+						FColor OutC(22, 24, 30, 255);
+						if (p == 0)
+						{
+							if (HdrBaseline.IsValidIndex(Idx) && bFg)
+							{
+								OutC = TonemapAcesToSrgb(HdrBaseline[Idx]);
+							}
+							else if (bFg)
+							{
+								OutC = ShadeClayNormal(N, CamFwd, CamRight, CamUp);
+							}
+						}
+						else if (p == 1)
+						{
+							if (bFg && CompositeAov.BaseColorPixels.IsValidIndex(Idx))
+							{
+								const FLinearColor& BC = CompositeAov.BaseColorPixels[Idx];
+								OutC = FColor(LinearToSrgbByte(BC.R), LinearToSrgbByte(BC.G), LinearToSrgbByte(BC.B), 255);
+							}
+						}
+						else if (p == 2)
+						{
+							if (bFg && !N.IsNearlyZero())
+							{
+								OutC = FColor(
+									static_cast<uint8>(FMath::Clamp((N.X * 0.5 + 0.5) * 255.0, 0.0, 255.0)),
+									static_cast<uint8>(FMath::Clamp((N.Y * 0.5 + 0.5) * 255.0, 0.0, 255.0)),
+									static_cast<uint8>(FMath::Clamp((N.Z * 0.5 + 0.5) * 255.0, 0.0, 255.0)),
+									255);
+							}
+						}
+						else
+						{
+							// Panel 4: Dark clay backdrop with vivid per-stage seam attribution colors
+							// 1=Clean(Green), 2=GeoCrack(Red), 3=Normal(Orange), 4=BaseColor(Yellow),
+							// 5=ContactShadow(Cyan), 6=SSS(Magenta), 7=Specular(Blue)
+							if (bFg)
+							{
+								const FColor Clay = ShadeClayNormal(N, CamFwd, CamRight, CamUp);
+								OutC = FColor(Clay.R / 2, Clay.G / 2, Clay.B / 2, 255);
+							}
+							const uint8 Code = SeamAttrCode.IsValidIndex(Idx) ? SeamAttrCode[Idx] : 0;
+							if (Code == 1) OutC = FColor(45, 220, 110, 255);      // Clean seam (Green)
+							else if (Code == 2) OutC = FColor(255, 40, 40, 255);  // Geo crack / depth step (Red)
+							else if (Code == 3) OutC = FColor(255, 145, 30, 255); // Normal step (Orange)
+							else if (Code == 4) OutC = FColor(255, 235, 50, 255); // BaseColor/VT (Yellow)
+							else if (Code == 5) OutC = FColor(40, 235, 255, 255); // ContactShadow (Cyan)
+							else if (Code == 6) OutC = FColor(255, 65, 225, 255); // SSS differential (Magenta)
+							else if (Code == 7) OutC = FColor(85, 145, 255, 255); // Specular/Roughness (Blue)
+						}
+
+						Canvas[(HeaderH + y) * CanvasW + (Ox + x)] = OutC;
+					}
+				}
+			}
+
+			// Legend line on Panel 4 top-left corner + non-clipping crisp footer
+			const int32 P4X = Pad + 3 * (W + Pad);
+			DrawBitmapText(Canvas, CanvasW, CanvasH, TEXT("R:GEO O:NRM Y:BC C:CS M:SSS B:SPC G:OK"), P4X + 4, HeaderH + 6, FColor(245, 245, 245, 255), 1);
+			const int32 FooterScale = (FooterText.Len() * 12 + Pad * 2 <= CanvasW) ? 2 : 1;
+			DrawBitmapText(Canvas, CanvasW, CanvasH, FooterText, Pad, HeaderH + H + (FooterScale == 2 ? 10 : 12), FColor(235, 238, 244, 255), FooterScale);
+			return SaveColorBufferToPng(OutputPngPath, CanvasW, CanvasH, Canvas);
+		}
+	}
+
+	FModularSeamDifferentialReport RunModularSeamDifferentialOptics(
+		UPrimitiveComponent* ComponentA,
+		UPrimitiveComponent* ComponentB,
+		int32 Resolution,
+		const FString& OptionalDiagnosticStripPngPath,
+		bool bAuditLods0To3,
+		float SeamPairMaxSearchMm,
+		float MaxAllowedGapP95Mm,
+		float MaxAllowedNormalStepP95Deg,
+		float MaxAllowedBaseColorStepP95,
+		float MaxAllowedShadingStageStepP95)
+	{
+		using namespace SeamDiffInternal;
+
+		FModularSeamDifferentialReport Report;
+		if (!ComponentA || !ComponentB)
+		{
+			Report.PrimarySeamCause = TEXT("INVALID_INPUT");
+			Report.FailureCodes.Add(TEXT("INVALID_INPUT"));
+			Report.SummaryLog = TEXT("[AgentDataOptics — SeamDiff] Failed: ComponentA or ComponentB is null.");
+			return Report;
+		}
+
+		FGCObjectScopeGuard GuardA(ComponentA);
+		FGCObjectScopeGuard GuardB(ComponentB);
+		Report.ComponentAName = ComponentA->GetName();
+		Report.ComponentBName = ComponentB->GetName();
+
+		const int32 SafeRes = FMath::Clamp(Resolution, 128, 1024);
+		Report.bComponentACastsContactShadow = ComponentA->bCastContactShadow;
+		Report.bComponentBCastsContactShadow = ComponentB->bCastContactShadow;
+		InspectMaterialSssAndVt(ComponentA, Report.SubsurfaceProfileNameA, Report.bComponentAUsesVirtualTextures);
+		InspectMaterialSssAndVt(ComponentB, Report.SubsurfaceProfileNameB, Report.bComponentBUsesVirtualTextures);
+		Report.bSubsurfaceProfilesMatch = (Report.SubsurfaceProfileNameA == Report.SubsurfaceProfileNameB)
+			|| (Report.SubsurfaceProfileNameA == TEXT("None") && Report.SubsurfaceProfileNameB == TEXT("None"));
+
+		// Shared bone world-transform check when both are skeletal meshes
+		USkeletalMeshComponent* SkelA = Cast<USkeletalMeshComponent>(ComponentA);
+		USkeletalMeshComponent* SkelB = Cast<USkeletalMeshComponent>(ComponentB);
+		if (SkelA && SkelB)
+		{
+			static const TCHAR* SeamBones[] = {
+				TEXT("spine_04"), TEXT("spine_05"),
+				TEXT("clavicle_l"), TEXT("clavicle_r"),
+				TEXT("neck_01"), TEXT("neck_02"), TEXT("head")
+			};
+			for (const TCHAR* BoneStr : SeamBones)
+			{
+				const FName BoneName(BoneStr);
+				const int32 IdxA = SkelA->GetBoneIndex(BoneName);
+				const int32 IdxB = SkelB->GetBoneIndex(BoneName);
+				if (IdxA != INDEX_NONE && IdxB != INDEX_NONE)
+				{
+					const FTransform TA = SkelA->GetBoneTransform(IdxA);
+					const FTransform TB = SkelB->GetBoneTransform(IdxB);
+					const float DeltaMm = static_cast<float>(FVector::Distance(TA.GetLocation(), TB.GetLocation()) * 10.0);
+					const float RotDeg = static_cast<float>(FMath::RadiansToDegrees(TA.GetRotation().AngularDistance(TB.GetRotation())));
+					if (DeltaMm > Report.MaxSharedBoneDeltaMm)
+					{
+						Report.MaxSharedBoneDeltaMm = DeltaMm;
+						Report.WorstSharedBoneName = BoneStr;
+					}
+					if (RotDeg > Report.MaxSharedBoneRotDeltaDeg)
+					{
+						Report.MaxSharedBoneRotDeltaDeg = RotDeg;
+						if (Report.WorstSharedBoneName.IsEmpty()) Report.WorstSharedBoneName = BoneStr;
+					}
+				}
+			}
+		}
+
+		UWorld* World = ComponentA->GetWorld() ? ComponentA->GetWorld() : ComponentB->GetWorld();
+		FCaptureSession Session(World, SafeRes);
+		Report.bUsedHardwareRhi = Session.HasHardwareRhi();
+
+		TArray<UPrimitiveComponent*> BothComps = { ComponentA, ComponentB };
+		Session.PrepareFrameForComponents(BothComps);
+
+		const FActualGpuMeshReadbackData* GeomA = Session.GetOrReadGeometry(ComponentA);
+		const FActualGpuMeshReadbackData* GeomB = Session.GetOrReadGeometry(ComponentB);
+		if (!GeomA || !GeomB)
+		{
+			Report.PrimarySeamCause = TEXT("GEOMETRY_READBACK_FAILED");
+			Report.FailureCodes.Add(TEXT("GEOMETRY_READBACK_FAILED"));
+			Report.SummaryLog = TEXT("[AgentDataOptics — SeamDiff] Failed: Unable to read geometry for ComponentA or ComponentB.");
+			return Report;
+		}
+
+		Report.ActiveLodA = GeomA->ActiveLOD;
+		Report.ActiveLodB = GeomB->ActiveLOD;
+
+		// Stage 1: Active-LOD 3D open-boundary paired VRAM audit
+		const FPairedSeamAudit ActiveAudit = AuditPairedSeamGeometry(*GeomA, *GeomB, SeamPairMaxSearchMm);
+		Report.PairedSeamVertexCount = ActiveAudit.PairedCount;
+		Report.VramPositionGapP50Mm = ActiveAudit.GapP50Mm;
+		Report.VramPositionGapP95Mm = ActiveAudit.GapP95Mm;
+		Report.VramPositionGapMaxMm = ActiveAudit.GapMaxMm;
+		Report.VramNormalDivergenceP50Deg = ActiveAudit.NormP50Deg;
+		Report.VramNormalDivergenceP95Deg = ActiveAudit.NormP95Deg;
+		Report.VramNormalDivergenceMaxDeg = ActiveAudit.NormMaxDeg;
+		Report.VramTangentDivergenceP95Deg = ActiveAudit.TanP95Deg;
+		Report.WorstGapWorldLocation = ActiveAudit.WorstGapWorld;
+
+		if (ActiveAudit.SeamBounds.IsValid)
+		{
+			Report.SeamCentroidWorld = ActiveAudit.SeamBounds.GetCenter();
+			Report.SeamSpanCm = static_cast<float>(ActiveAudit.SeamBounds.GetSize().GetMax());
+		}
+		else
+		{
+			const FBox Combined = ComponentA->Bounds.GetBox() + ComponentB->Bounds.GetBox();
+			Report.SeamCentroidWorld = Combined.GetCenter();
+			Report.SeamSpanCm = static_cast<float>(FMath::Clamp(Combined.GetSize().GetMax() * 0.35, 12.0, 45.0));
+		}
+
+		// Optional LOD0..LOD3 cross-LOD seam audit (syncing ULODSyncComponent & warming GPU SkinCache per LOD!)
+		USkinnedMeshComponent* SkinnedA = Cast<USkinnedMeshComponent>(ComponentA);
+		USkinnedMeshComponent* SkinnedB = Cast<USkinnedMeshComponent>(ComponentB);
+		if (bAuditLods0To3 && SkinnedA && SkinnedB)
+		{
+			const FSkeletalMeshRenderData* RDA = SkinnedA->GetSkeletalMeshRenderData();
+			const FSkeletalMeshRenderData* RDB = SkinnedB->GetSkeletalMeshRenderData();
+			if (RDA && RDB && RDA->LODRenderData.Num() > 0 && RDB->LODRenderData.Num() > 0)
+			{
+				const int32 MaxLod = FMath::Min3(3, RDA->LODRenderData.Num() - 1, RDB->LODRenderData.Num() - 1);
+				const int32 PrevForcedA = SkinnedA->GetForcedLOD();
+				const int32 PrevForcedB = SkinnedB->GetForcedLOD();
+				ULODSyncComponent* LodSync = ComponentA->GetOwner() ? ComponentA->GetOwner()->FindComponentByClass<ULODSyncComponent>() : nullptr;
+				const int32 PrevLodSyncForced = LodSync ? LodSync->ForcedLOD : -1;
+
+				const FVector WarmCamLoc = Report.SeamCentroidWorld + FVector(0.0, 90.0, 0.0);
+				const FRotator WarmCamRot = (Report.SeamCentroidWorld - WarmCamLoc).Rotation();
+
+				for (int32 LodIdx = 0; LodIdx <= MaxLod; ++LodIdx)
+				{
+					if (LodSync) LodSync->ForcedLOD = LodIdx;
+					SkinnedA->SetForcedLOD(LodIdx + 1);
+					SkinnedB->SetForcedLOD(LodIdx + 1);
+					SkinnedA->UpdateLODStatus();
+					SkinnedB->UpdateLODStatus();
+					SkinnedA->RecreateRenderState_Concurrent();
+					SkinnedB->RecreateRenderState_Concurrent();
+					Session.InvalidateComponentCache();
+					Session.PrepareFrameForComponents(BothComps);
+					if (Session.HasHardwareRhi())
+					{
+						FAovFrame LodWarmAov;
+						Session.CaptureAovFrame(BothComps, WarmCamLoc, WarmCamRot, true, 60.0f, false, false, LodWarmAov);
+					}
+
+					const FActualGpuMeshReadbackData* LodGA = Session.GetOrReadGeometry(ComponentA);
+					const FActualGpuMeshReadbackData* LodGB = Session.GetOrReadGeometry(ComponentB);
+					if (LodGA && LodGB)
+					{
+						const FPairedSeamAudit LodAudit = AuditPairedSeamGeometry(*LodGA, *LodGB, SeamPairMaxSearchMm);
+						FModularSeamLodMetric LM;
+						LM.LodIndex = LodGA->ActiveLOD;
+						LM.PairedVertexCount = LodAudit.PairedCount;
+						LM.PositionGapP50Mm = LodAudit.GapP50Mm;
+						LM.PositionGapP95Mm = LodAudit.GapP95Mm;
+						LM.PositionGapMaxMm = LodAudit.GapMaxMm;
+						LM.NormalDivergenceP95Deg = LodAudit.NormP95Deg;
+						LM.NormalDivergenceMaxDeg = LodAudit.NormMaxDeg;
+						LM.TangentDivergenceP95Deg = LodAudit.TanP95Deg;
+						Report.LodMetrics.Add(LM);
+
+						const float LodSev = LM.PositionGapP95Mm * 10.0f + LM.NormalDivergenceP95Deg;
+						const float CurWorstSev = Report.WorstLodPositionGapP95Mm * 10.0f + Report.WorstLodNormalDivergenceP95Deg;
+						if (LodIdx == 0 || LodSev > CurWorstSev)
+						{
+							Report.WorstLodIndex = LM.LodIndex;
+							Report.WorstLodPositionGapP95Mm = LM.PositionGapP95Mm;
+							Report.WorstLodNormalDivergenceP95Deg = LM.NormalDivergenceP95Deg;
+						}
+					}
+				}
+
+				// Restore original forced LODs and refresh cache for Stage 2
+				if (LodSync) LodSync->ForcedLOD = PrevLodSyncForced;
+				SkinnedA->SetForcedLOD(PrevForcedA);
+				SkinnedB->SetForcedLOD(PrevForcedB);
+				SkinnedA->UpdateLODStatus();
+				SkinnedB->UpdateLODStatus();
+				SkinnedA->RecreateRenderState_Concurrent();
+				SkinnedB->RecreateRenderState_Concurrent();
+				Session.InvalidateComponentCache();
+				Session.PrepareFrameForComponents(BothComps);
+				if (Session.HasHardwareRhi())
+				{
+					FAovFrame RestoreWarmAov;
+					Session.CaptureAovFrame(BothComps, WarmCamLoc, WarmCamRot, true, 60.0f, false, false, RestoreWarmAov);
+				}
+				GeomA = Session.GetOrReadGeometry(ComponentA);
+				GeomB = Session.GetOrReadGeometry(ComponentB);
+			}
+		}
+
+		// Determine anatomical orientation for zoomed seam cameras
+		FVector FrontDir = ComponentA->GetComponentQuat().RotateVector(FVector::RightVector).GetSafeNormal();
+		FVector SideDir = ComponentA->GetComponentQuat().RotateVector(FVector::ForwardVector).GetSafeNormal();
+		if (SkelA)
+		{
+			const int32 LIdx = SkelA->GetBoneIndex(TEXT("clavicle_l"));
+			const int32 RIdx = SkelA->GetBoneIndex(TEXT("clavicle_r"));
+			if (LIdx != INDEX_NONE && RIdx != INDEX_NONE)
+			{
+				FVector Lat = SkelA->GetBoneLocation(TEXT("clavicle_l"), EBoneSpaces::WorldSpace)
+					- SkelA->GetBoneLocation(TEXT("clavicle_r"), EBoneSpaces::WorldSpace);
+				Lat.Z = 0.0;
+				if (Lat.Normalize())
+				{
+					SideDir = Lat;
+					FrontDir = FVector::CrossProduct(FVector::UpVector, SideDir).GetSafeNormal();
+				}
+			}
+		}
+		if (FrontDir.IsNearlyZero()) FrontDir = FVector::RightVector;
+		if (SideDir.IsNearlyZero()) SideDir = FVector::ForwardVector;
+
+		const float SeamOrthoWidth = FMath::Clamp(Report.SeamSpanCm * 1.45f, 16.0f, 48.0f);
+		const float SeamCamDist = FMath::Max(SeamOrthoWidth * 3.0f, 75.0f);
+
+		struct FSeamViewSpec
+		{
+			const TCHAR* Name;
+			FVector OutDir;
+			FVector UpHint;
+		};
+		const FSeamViewSpec SeamViews[4] = {
+			{ TEXT("FrontCollar"),   FrontDir, FVector::UpVector },
+			{ TEXT("SideNeck"),      (SideDir * 0.8660 + FrontDir * 0.5000).GetSafeNormal(), FVector::UpVector },
+			{ TEXT("OverheadTrap"),  (FrontDir * 0.3420 + FVector::UpVector * 0.9397).GetSafeNormal(), -FrontDir },
+			{ TEXT("BackNeck"),      -FrontDir, FVector::UpVector },
+		};
+
+		TArray<float> AllDepthStepsMm;
+		TArray<float> AllNormalStepsDeg;
+		TArray<float> AllBaseColorSteps;
+		TArray<float> AllLitSteps;
+		TArray<float> AllCsContribs;
+		TArray<float> AllSssContribs;
+		TArray<float> AllSpecContribs;
+		double SignedLumaBiasSum = 0.0;
+		int32 SignedLumaBiasCount = 0;
+
+		float BestViewStripScore = -1.0f;
+		FAovFrame BestStripAov;
+		TArray<FLinearColor> BestStripHdr;
+		TArray<uint8> BestStripAttrCode;
+
+		const TArray<UPrimitiveComponent*> OnlyA = { ComponentA };
+		const TArray<UPrimitiveComponent*> OnlyB = { ComponentB };
+		const TArray<const FActualGpuMeshReadbackData*> GeomBoth = { GeomA, GeomB };
+		const TArray<const FActualGpuMeshReadbackData*> GeomOnlyA = { GeomA };
+		const TArray<const FActualGpuMeshReadbackData*> GeomOnlyB = { GeomB };
+
+		const int32 TotalPx = SafeRes * SafeRes;
+		const float MaxValidDepth = SeamCamDist + SeamOrthoWidth * 3.0f;
+		auto IsFgDepth = [MaxValidDepth](float D) -> bool
+		{
+			return FMath::IsFinite(D) && D > 0.5f && D < MaxValidDepth;
+		};
+
+		for (int32 vIdx = 0; vIdx < 4; ++vIdx)
+		{
+			const FVector CamLoc = Report.SeamCentroidWorld + SeamViews[vIdx].OutDir * SeamCamDist;
+			const FRotator CamRot = FRotationMatrix::MakeFromXZ(-SeamViews[vIdx].OutDir, SeamViews[vIdx].UpHint).Rotator();
+
+			FAovFrame CompAllAov, AovA, AovB;
+			TArray<FLinearColor> HdrBaseline, HdrNoCs, HdrNoSss, HdrNoSpec;
+
+			if (Session.HasHardwareRhi())
+			{
+				if (vIdx == 0)
+				{
+					Session.WarmupVirtualTextures(BothComps, CamLoc, CamRot, /*bOrtho=*/true, SeamOrthoWidth, 5);
+				}
+				Session.CaptureAovFrame(BothComps, CamLoc, CamRot, /*bOrtho=*/true, SeamOrthoWidth, /*bBase=*/true, /*bHdr=*/false, CompAllAov);
+				Session.CaptureAovFrame(OnlyA, CamLoc, CamRot, /*bOrtho=*/true, SeamOrthoWidth, /*bBase=*/false, /*bHdr=*/false, AovA);
+				Session.CaptureAovFrame(OnlyB, CamLoc, CamRot, /*bOrtho=*/true, SeamOrthoWidth, /*bBase=*/false, /*bHdr=*/false, AovB);
+
+				FCaptureShowFlagOverrides FlagsBase;
+				FlagsBase.bSubsurfaceScattering = true;
+				FlagsBase.bContactShadows = true;
+				FlagsBase.bSpecular = true;
+				Session.CaptureHdrPassWithShowFlags(BothComps, CamLoc, CamRot, true, SeamOrthoWidth, FlagsBase, HdrBaseline);
+
+				FCaptureShowFlagOverrides FlagsNoCs = FlagsBase;
+				FlagsNoCs.bContactShadows = false;
+				Session.CaptureHdrPassWithShowFlags(BothComps, CamLoc, CamRot, true, SeamOrthoWidth, FlagsNoCs, HdrNoCs);
+
+				FCaptureShowFlagOverrides FlagsNoSss = FlagsBase;
+				FlagsNoSss.bSubsurfaceScattering = false;
+				Session.CaptureHdrPassWithShowFlags(BothComps, CamLoc, CamRot, true, SeamOrthoWidth, FlagsNoSss, HdrNoSss);
+
+				FCaptureShowFlagOverrides FlagsNoSpec = FlagsBase;
+				FlagsNoSpec.bSpecular = false;
+				Session.CaptureHdrPassWithShowFlags(BothComps, CamLoc, CamRot, true, SeamOrthoWidth, FlagsNoSpec, HdrNoSpec);
+			}
+			else
+			{
+				FCaptureSession::SoftwareRasterizeAovFrame(GeomBoth, CamLoc, CamRot, true, SeamOrthoWidth, SafeRes, CompAllAov);
+				FCaptureSession::SoftwareRasterizeAovFrame(GeomOnlyA, CamLoc, CamRot, true, SeamOrthoWidth, SafeRes, AovA);
+				FCaptureSession::SoftwareRasterizeAovFrame(GeomOnlyB, CamLoc, CamRot, true, SeamOrthoWidth, SafeRes, AovB);
+			}
+
+			if (CompAllAov.DepthPixels.Num() != TotalPx || AovA.DepthPixels.Num() != TotalPx || AovB.DepthPixels.Num() != TotalPx)
+			{
+				continue;
+			}
+			++Report.EvaluatedViewCount;
+
+			const bool bHasDiffHdr = (HdrBaseline.Num() == TotalPx && HdrNoCs.Num() == TotalPx && HdrNoSss.Num() == TotalPx && HdrNoSpec.Num() == TotalPx);
+			const bool bHasBaseColor = (CompAllAov.BaseColorPixels.Num() == TotalPx);
+
+			TArray<int8> Owner;
+			Owner.Init(-1, TotalPx);
+			for (int32 i = 0; i < TotalPx; ++i)
+			{
+				const float DA = AovA.DepthPixels[i].R;
+				const float DB = AovB.DepthPixels[i].R;
+				const bool bA = IsFgDepth(DA);
+				const bool bB = IsFgDepth(DB);
+				if (bA && bB) Owner[i] = (DA <= DB) ? 0 : 1;
+				else if (bA) Owner[i] = 0;
+				else if (bB) Owner[i] = 1;
+			}
+
+			// First pass: estimate interior baseline gradients so natural cylindrical lighting & depth curvature is subtracted out
+			double IntDepthSum = 0.0, IntNormSum = 0.0, IntBcSum = 0.0, IntLitSum = 0.0, IntCsSum = 0.0, IntSssSum = 0.0, IntSpecSum = 0.0;
+			int32 IntCount = 0;
+			for (int32 y = 2; y < SafeRes - 2; y += 2)
+			{
+				for (int32 x = 2; x < SafeRes - 2; x += 2)
+				{
+					const int32 Idx = y * SafeRes + x;
+					const int8 Own = Owner[Idx];
+					if (Own < 0) continue;
+					const int32 NIdx = Idx + 1;
+					if (Owner[NIdx] != Own) continue;
+					const float D0 = CompAllAov.DepthPixels[Idx].R;
+					const float D1 = CompAllAov.DepthPixels[NIdx].R;
+					if (!IsFgDepth(D0) || !IsFgDepth(D1) || FMath::Abs(D0 - D1) > 1.5f) continue;
+
+					IntDepthSum += static_cast<double>(FMath::Abs(D0 - D1) * 10.0f);
+
+					const FVector N0 = FVector(CompAllAov.NormalPixels[Idx].R, CompAllAov.NormalPixels[Idx].G, CompAllAov.NormalPixels[Idx].B).GetSafeNormal();
+					const FVector N1 = FVector(CompAllAov.NormalPixels[NIdx].R, CompAllAov.NormalPixels[NIdx].G, CompAllAov.NormalPixels[NIdx].B).GetSafeNormal();
+					if (!N0.IsNearlyZero() && !N1.IsNearlyZero())
+					{
+						IntNormSum += FMath::RadiansToDegrees(FMath::Acos(FMath::Clamp(FVector::DotProduct(N0, N1), -1.0, 1.0)));
+					}
+					if (bHasBaseColor)
+					{
+						IntBcSum += RgbDiffNorm(CompAllAov.BaseColorPixels[Idx], CompAllAov.BaseColorPixels[NIdx]);
+					}
+					if (bHasDiffHdr)
+					{
+						IntLitSum += RgbDiffNorm(HdrBaseline[Idx], HdrBaseline[NIdx]);
+						const FLinearColor Cs0 = HdrBaseline[Idx] - HdrNoCs[Idx];
+						const FLinearColor Cs1 = HdrBaseline[NIdx] - HdrNoCs[NIdx];
+						IntCsSum += RgbDiffNorm(Cs0, Cs1);
+
+						const FLinearColor Sss0 = HdrBaseline[Idx] - HdrNoSss[Idx];
+						const FLinearColor Sss1 = HdrBaseline[NIdx] - HdrNoSss[NIdx];
+						IntSssSum += RgbDiffNorm(Sss0, Sss1);
+
+						const FLinearColor Sp0 = HdrBaseline[Idx] - HdrNoSpec[Idx];
+						const FLinearColor Sp1 = HdrBaseline[NIdx] - HdrNoSpec[NIdx];
+						IntSpecSum += RgbDiffNorm(Sp0, Sp1);
+					}
+					++IntCount;
+				}
+			}
+			const float MeanIntDepthMm = (IntCount > 0) ? static_cast<float>(IntDepthSum / IntCount) : 0.0f;
+			const float MeanIntNorm = (IntCount > 0) ? static_cast<float>(IntNormSum / IntCount) : 0.0f;
+			const float MeanIntBc = (IntCount > 0) ? static_cast<float>(IntBcSum / IntCount) : 0.0f;
+			const float MeanIntLit = (IntCount > 0) ? static_cast<float>(IntLitSum / IntCount) : 0.0f;
+			const float MeanIntCs = (IntCount > 0) ? static_cast<float>(IntCsSum / IntCount) : 0.0f;
+			const float MeanIntSss = (IntCount > 0) ? static_cast<float>(IntSssSum / IntCount) : 0.0f;
+			const float MeanIntSpec = (IntCount > 0) ? static_cast<float>(IntSpecSum / IntCount) : 0.0f;
+
+			TArray<uint8> ViewAttrCode;
+			ViewAttrCode.Init(0, TotalPx);
+			float ViewScoreSum = 0.0f;
+			int32 ViewBoundaryCount = 0;
+
+			for (int32 y = 2; y < SafeRes - 2; ++y)
+			{
+				for (int32 x = 2; x < SafeRes - 2; ++x)
+				{
+					const int32 Idx = y * SafeRes + x;
+					const int8 Own0 = Owner[Idx];
+
+					// Check 1px background slit directly sandwiched between ComponentA and ComponentB at matching seam depth
+					if (Own0 < 0)
+					{
+						auto IsMatingCrackPair = [&](int32 L, int32 R) -> bool
+						{
+							if (Owner[L] < 0 || Owner[R] < 0 || Owner[L] == Owner[R]) return false;
+							const float DL = (Owner[L] == 0) ? AovA.DepthPixels[L].R : AovB.DepthPixels[L].R;
+							const float DR = (Owner[R] == 0) ? AovA.DepthPixels[R].R : AovB.DepthPixels[R].R;
+							return IsFgDepth(DL) && IsFgDepth(DR) && FMath::Abs(DL - DR) < 2.5f;
+						};
+						if (IsMatingCrackPair(Idx - 1, Idx + 1) || IsMatingCrackPair(Idx - SafeRes, Idx + SafeRes))
+						{
+							++Report.BackgroundCrackPixelCount;
+							ViewAttrCode[Idx] = 2; // Red = GeoCrack
+							ViewScoreSum += 25.0f;
+						}
+						continue;
+					}
+
+					const int32 Offsets[2] = { 1, SafeRes };
+					for (int32 dir = 0; dir < 2; ++dir)
+					{
+						const int32 NIdx = Idx + Offsets[dir];
+						const int8 Own1 = Owner[NIdx];
+						if (Own1 < 0 || Own1 == Own0) continue;
+
+						const int32 IdxA = (Own0 == 0) ? Idx : NIdx;
+						const int32 IdxB = (Own0 == 0) ? NIdx : Idx;
+						const float DA = AovA.DepthPixels[IdxA].R;
+						const float DB = AovB.DepthPixels[IdxB].R;
+						if (!IsFgDepth(DA) || !IsFgDepth(DB)) continue;
+
+						const float RawDepthStepMm = FMath::Abs(DA - DB) * 10.0f;
+						if (RawDepthStepMm > 35.0f) continue; // Genuine occlusion silhouette, not a mating seam
+
+						// Subtract local interior depth slope along the exact crossing direction so steep oblique/overhead views don't false-positive on smooth welded surfaces
+						float LocalSlopeMm = MeanIntDepthMm;
+						const int32 Step = Offsets[dir];
+						const int32 Back0 = Idx - Step;
+						const int32 Fwd1 = NIdx + Step;
+						if (Owner.IsValidIndex(Back0) && Owner[Back0] == Own0)
+						{
+							const float D0 = (Own0 == 0) ? AovA.DepthPixels[Idx].R : AovB.DepthPixels[Idx].R;
+							const float DPrev = (Own0 == 0) ? AovA.DepthPixels[Back0].R : AovB.DepthPixels[Back0].R;
+							if (IsFgDepth(DPrev)) LocalSlopeMm = FMath::Max(LocalSlopeMm, FMath::Abs(D0 - DPrev) * 10.0f);
+						}
+						if (Owner.IsValidIndex(Fwd1) && Owner[Fwd1] == Own1)
+						{
+							const float D1 = (Own1 == 0) ? AovA.DepthPixels[NIdx].R : AovB.DepthPixels[NIdx].R;
+							const float DNext = (Own1 == 0) ? AovA.DepthPixels[Fwd1].R : AovB.DepthPixels[Fwd1].R;
+							if (IsFgDepth(DNext)) LocalSlopeMm = FMath::Max(LocalSlopeMm, FMath::Abs(DNext - D1) * 10.0f);
+						}
+						const float DepthStepMm = FMath::Max(0.0f, RawDepthStepMm - LocalSlopeMm);
+
+						++Report.TotalBoundaryPixelCount;
+						++ViewBoundaryCount;
+						AllDepthStepsMm.Add(DepthStepMm);
+
+						const FVector NA = FVector(CompAllAov.NormalPixels[IdxA].R, CompAllAov.NormalPixels[IdxA].G, CompAllAov.NormalPixels[IdxA].B).GetSafeNormal();
+						const FVector NB = FVector(CompAllAov.NormalPixels[IdxB].R, CompAllAov.NormalPixels[IdxB].G, CompAllAov.NormalPixels[IdxB].B).GetSafeNormal();
+						float ExcessNormDeg = 0.0f;
+						if (!NA.IsNearlyZero() && !NB.IsNearlyZero())
+						{
+							const float RawNormDeg = static_cast<float>(FMath::RadiansToDegrees(FMath::Acos(FMath::Clamp(FVector::DotProduct(NA, NB), -1.0, 1.0))));
+							ExcessNormDeg = FMath::Max(0.0f, RawNormDeg - MeanIntNorm);
+							AllNormalStepsDeg.Add(ExcessNormDeg);
+						}
+
+						float ExcessBc = 0.0f;
+						if (bHasBaseColor)
+						{
+							const float RawBc = RgbDiffNorm(CompAllAov.BaseColorPixels[IdxA], CompAllAov.BaseColorPixels[IdxB]);
+							ExcessBc = FMath::Max(0.0f, RawBc - MeanIntBc);
+							AllBaseColorSteps.Add(ExcessBc);
+							SignedLumaBiasSum += static_cast<double>(LinearLuminance(CompAllAov.BaseColorPixels[IdxA]) - LinearLuminance(CompAllAov.BaseColorPixels[IdxB]));
+							++SignedLumaBiasCount;
+						}
+
+						float ExcessLit = 0.0f, ExcessCs = 0.0f, ExcessSss = 0.0f, ExcessSpec = 0.0f;
+						if (bHasDiffHdr)
+						{
+							ExcessLit = FMath::Max(0.0f, RgbDiffNorm(HdrBaseline[IdxA], HdrBaseline[IdxB]) - MeanIntLit);
+							AllLitSteps.Add(ExcessLit);
+
+							const FLinearColor CsA = HdrBaseline[IdxA] - HdrNoCs[IdxA];
+							const FLinearColor CsB = HdrBaseline[IdxB] - HdrNoCs[IdxB];
+							ExcessCs = FMath::Max(0.0f, RgbDiffNorm(CsA, CsB) - MeanIntCs);
+							AllCsContribs.Add(ExcessCs);
+
+							const FLinearColor SssA = HdrBaseline[IdxA] - HdrNoSss[IdxA];
+							const FLinearColor SssB = HdrBaseline[IdxB] - HdrNoSss[IdxB];
+							ExcessSss = FMath::Max(0.0f, RgbDiffNorm(SssA, SssB) - MeanIntSss);
+							AllSssContribs.Add(ExcessSss);
+
+							const FLinearColor SpA = HdrBaseline[IdxA] - HdrNoSpec[IdxA];
+							const FLinearColor SpB = HdrBaseline[IdxB] - HdrNoSpec[IdxB];
+							ExcessSpec = FMath::Max(0.0f, RgbDiffNorm(SpA, SpB) - MeanIntSpec);
+							AllSpecContribs.Add(ExcessSpec);
+						}
+
+						// Attribute pixel on Panel 4 heatmap by its dominant exceeding stage
+						uint8 Code = 1; // Green = Clean
+						float DomRatio = 1.0f;
+						auto CheckDom = [&](float Val, float Thresh, uint8 Candidate)
+						{
+							if (Thresh > 1.0e-5f && Val > Thresh)
+							{
+								const float R = Val / Thresh;
+								if (R > DomRatio)
+								{
+									DomRatio = R;
+									Code = Candidate;
+								}
+							}
+						};
+						CheckDom(DepthStepMm, 1.5f, 2);                           // Red = GeoCrack
+						CheckDom(ExcessNormDeg, MaxAllowedNormalStepP95Deg, 3);   // Orange = Normal
+						CheckDom(ExcessBc, MaxAllowedBaseColorStepP95, 4);        // Yellow = BaseColor/VT
+						CheckDom(ExcessCs, MaxAllowedShadingStageStepP95, 5);     // Cyan = ContactShadow
+						CheckDom(ExcessSss, MaxAllowedShadingStageStepP95, 6);    // Magenta = SSS
+						CheckDom(ExcessSpec, MaxAllowedShadingStageStepP95, 7);   // Blue = Specular
+
+						ViewAttrCode[IdxA] = FMath::Max(ViewAttrCode[IdxA], Code);
+						ViewAttrCode[IdxB] = FMath::Max(ViewAttrCode[IdxB], Code);
+						if (Code > 1) ViewScoreSum += DomRatio;
+					}
+				}
+			}
+
+			const float ViewScore = (ViewBoundaryCount > 0) ? (ViewScoreSum + 0.001f * static_cast<float>(ViewBoundaryCount)) : 0.0f;
+			if (ViewScore > BestViewStripScore || vIdx == 0)
+			{
+				BestViewStripScore = ViewScore;
+				Report.WorstSeamViewName = SeamViews[vIdx].Name;
+				BestStripAov = MoveTemp(CompAllAov);
+				BestStripHdr = MoveTemp(HdrBaseline);
+				BestStripAttrCode = MoveTemp(ViewAttrCode);
+			}
+		}
+
+		// Aggregate percentiles across all seam views
+		if (AllDepthStepsMm.Num() > 0)
+		{
+			AllDepthStepsMm.Sort();
+			Report.AovDepthStepP95Mm = QuantileSorted(AllDepthStepsMm, 0.95f);
+		}
+		if (AllNormalStepsDeg.Num() > 0)
+		{
+			AllNormalStepsDeg.Sort();
+			Report.AovNormalStepP95Deg = QuantileSorted(AllNormalStepsDeg, 0.95f);
+		}
+		if (AllBaseColorSteps.Num() > 0)
+		{
+			AllBaseColorSteps.Sort();
+			Report.BaseColorStepP95 = QuantileSorted(AllBaseColorSteps, 0.95f);
+		}
+		if (SignedLumaBiasCount > 0)
+		{
+			Report.BaseColorSignedLumaBias = static_cast<float>(SignedLumaBiasSum / static_cast<double>(SignedLumaBiasCount));
+		}
+		if (AllLitSteps.Num() > 0)
+		{
+			AllLitSteps.Sort();
+			Report.LitBaselineStepP95 = QuantileSorted(AllLitSteps, 0.95f);
+		}
+		if (AllCsContribs.Num() > 0)
+		{
+			AllCsContribs.Sort();
+			Report.ContactShadowContributionP95 = QuantileSorted(AllCsContribs, 0.95f);
+		}
+		if (AllSssContribs.Num() > 0)
+		{
+			AllSssContribs.Sort();
+			Report.SssContributionP95 = QuantileSorted(AllSssContribs, 0.95f);
+		}
+		if (AllSpecContribs.Num() > 0)
+		{
+			AllSpecContribs.Sort();
+			Report.SpecularContributionP95 = QuantileSorted(AllSpecContribs, 0.95f);
+		}
+
+		// Root-cause classification (ordered from highest structural precedence to shading stages)
+		if (Report.MaxSharedBoneDeltaMm > 0.5f || Report.MaxSharedBoneRotDeltaDeg > 0.5f)
+		{
+			Report.FailureCodes.Add(TEXT("SEAM_POSE_OR_BONE_DESYNC"));
+		}
+		const bool bHasAovCrack = Report.bUsedHardwareRhi
+			? (Report.BackgroundCrackPixelCount > 0 || Report.AovDepthStepP95Mm > 1.5f)
+			: (Report.AovDepthStepP95Mm > 2.0f);
+		if (Report.VramPositionGapP95Mm > MaxAllowedGapP95Mm || bHasAovCrack)
+		{
+			Report.FailureCodes.Add(TEXT("SEAM_GEOMETRY_CRACK"));
+		}
+		if (Report.LodMetrics.Num() > 1 &&
+			(Report.WorstLodPositionGapP95Mm > FMath::Max(MaxAllowedGapP95Mm, 1.0f) ||
+			 Report.WorstLodNormalDivergenceP95Deg > FMath::Max(MaxAllowedNormalStepP95Deg, 12.0f)))
+		{
+			Report.FailureCodes.Add(TEXT("SEAM_LOD_TOPOLOGY_DIVERGENCE"));
+		}
+		if (Report.VramNormalDivergenceP95Deg > MaxAllowedNormalStepP95Deg || Report.AovNormalStepP95Deg > MaxAllowedNormalStepP95Deg)
+		{
+			Report.FailureCodes.Add(TEXT("SEAM_NORMAL_DISCONTINUITY"));
+		}
+		// Only flag tangent-frame twist as a failure when it actually produces a world-space G-Buffer normal discontinuity
+		// (opposite-U UV layouts whose baked normal maps match each tangent basis still produce seamless world normals).
+		if (Report.VramTangentDivergenceP95Deg > 20.0f && Report.AovNormalStepP95Deg > MaxAllowedNormalStepP95Deg)
+		{
+			Report.FailureCodes.Add(TEXT("SEAM_TANGENT_FRAME_TWIST"));
+		}
+		if (Report.PairedSeamVertexCount > 0 && Report.TotalBoundaryPixelCount == 0)
+		{
+			Report.FailureCodes.Add(TEXT("SEAM_NO_VISIBLE_BOUNDARY_PIXELS"));
+		}
+		if (Report.bUsedHardwareRhi && Report.BaseColorStepP95 > MaxAllowedBaseColorStepP95)
+		{
+			Report.FailureCodes.Add(TEXT("SEAM_BASECOLOR_OR_VT_MISMATCH"));
+		}
+		if (Report.bUsedHardwareRhi && Report.ContactShadowContributionP95 > MaxAllowedShadingStageStepP95)
+		{
+			Report.FailureCodes.Add(TEXT("SEAM_CONTACT_SHADOW_LINE"));
+		}
+		if ((Report.bUsedHardwareRhi && Report.SssContributionP95 > MaxAllowedShadingStageStepP95) || !Report.bSubsurfaceProfilesMatch)
+		{
+			Report.FailureCodes.Add(TEXT("SEAM_SSS_PROFILE_OR_BLEED"));
+		}
+		if (Report.bUsedHardwareRhi && Report.SpecularContributionP95 > MaxAllowedShadingStageStepP95)
+		{
+			Report.FailureCodes.Add(TEXT("SEAM_SPECULAR_ROUGHNESS_STEP"));
+		}
+
+		Report.bPassed = (Report.PairedSeamVertexCount > 0 && Report.FailureCodes.Num() == 0);
+		if (Report.PairedSeamVertexCount == 0 && Report.FailureCodes.Num() == 0)
+		{
+			Report.FailureCodes.Add(TEXT("SEAM_NO_PAIRED_BOUNDARY_VERTICES"));
+		}
+		Report.PrimarySeamCause = (Report.FailureCodes.Num() > 0) ? Report.FailureCodes[0] : TEXT("NONE");
+
+		if (!OptionalDiagnosticStripPngPath.IsEmpty() && BestStripAov.Width > 0)
+		{
+			const FString Footer = FString::Printf(
+				TEXT("SEAM DIFF [%s]: %s | Gap=%.2fmm Nrm=%.1fdeg Tan=%.1fdeg | BC=%.3f CS=%.3f SSS=%.3f Spec=%.3f | Bone=%.2fmm WorstL%d"),
+				*Report.WorstSeamViewName,
+				Report.bPassed ? TEXT("PASS") : *Report.PrimarySeamCause,
+				Report.VramPositionGapP95Mm,
+				FMath::Max(Report.VramNormalDivergenceP95Deg, Report.AovNormalStepP95Deg),
+				Report.VramTangentDivergenceP95Deg,
+				Report.BaseColorStepP95,
+				Report.ContactShadowContributionP95,
+				Report.SssContributionP95,
+				Report.SpecularContributionP95,
+				Report.MaxSharedBoneDeltaMm,
+				Report.WorstLodIndex);
+
+			if (ComposeSeamDifferentialStripPng(
+				OptionalDiagnosticStripPngPath,
+				BestStripAov,
+				BestStripHdr,
+				BestStripAttrCode,
+				Footer))
+			{
+				Report.DiagnosticStripPngPath = FPaths::ConvertRelativePathToFull(OptionalDiagnosticStripPngPath);
+			}
+		}
+
+		const FString JoinedFailures = Report.FailureCodes.Num() > 0 ? FString::Join(Report.FailureCodes, TEXT(",")) : TEXT("NONE");
+		Report.SummaryLog = FString::Printf(
+			TEXT("[AgentDataOptics — SeamDiff] %s <-> %s (%s, RHI=%s, Paired=%d, Views=%d) | Causes=[%s] | VRAM: GapP95=%.2fmm(Max=%.2fmm) NrmP95=%.1fdeg TanP95=%.1fdeg BoneDelta=%.2fmm | AOV: Cracks=%d DepthP95=%.2fmm NrmP95=%.1fdeg BC=%.3f(Bias=%+.3f) Lit=%.3f CS=%.3f SSS=%.3f Spec=%.3f | SSS=[%s vs %s] CS=[%d/%d] VT=[%d/%d] WorstLOD=L%d(Gap=%.2fmm,Nrm=%.1fdeg)"),
+			*Report.ComponentAName,
+			*Report.ComponentBName,
+			Report.bPassed ? TEXT("PASS") : *Report.PrimarySeamCause,
+			Report.bUsedHardwareRhi ? TEXT("GPU") : TEXT("CPU"),
+			Report.PairedSeamVertexCount,
+			Report.EvaluatedViewCount,
+			*JoinedFailures,
+			Report.VramPositionGapP95Mm,
+			Report.VramPositionGapMaxMm,
+			Report.VramNormalDivergenceP95Deg,
+			Report.VramTangentDivergenceP95Deg,
+			Report.MaxSharedBoneDeltaMm,
+			Report.BackgroundCrackPixelCount,
+			Report.AovDepthStepP95Mm,
+			Report.AovNormalStepP95Deg,
+			Report.BaseColorStepP95,
+			Report.BaseColorSignedLumaBias,
+			Report.LitBaselineStepP95,
+			Report.ContactShadowContributionP95,
+			Report.SssContributionP95,
+			Report.SpecularContributionP95,
+			*Report.SubsurfaceProfileNameA,
+			*Report.SubsurfaceProfileNameB,
+			Report.bComponentACastsContactShadow ? 1 : 0,
+			Report.bComponentBCastsContactShadow ? 1 : 0,
+			Report.bComponentAUsesVirtualTextures ? 1 : 0,
+			Report.bComponentBUsesVirtualTextures ? 1 : 0,
+			Report.WorstLodIndex,
+			Report.WorstLodPositionGapP95Mm,
+			Report.WorstLodNormalDivergenceP95Deg);
+
+		return Report;
+	}
+}
+
+#endif // ADO_WITH_SEAM_DIFF

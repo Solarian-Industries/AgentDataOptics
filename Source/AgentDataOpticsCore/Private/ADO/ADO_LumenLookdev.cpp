@@ -72,18 +72,33 @@ namespace ADO_NS
 		const float Span = Bounds.IsValid ? FMath::Max(static_cast<float>(Bounds.GetSize().GetMax()), 25.0f) : 100.0f;
 		const float MaxFgDepth = Span * 6.0f;
 
-		// 3-angle orbit (0 deg Front Key, 120 deg 3/4 Rim, 240 deg Rear Shadow-Side)
-		static const float OrbitAnglesDeg[3] = { 0.0f, 120.0f, 240.0f };
+		// 4-angle polar-included orbit: 0 deg Front Key, 120 deg 3/4 Rim, 240 deg Rear Shadow, Overhead (-65 deg pitch)
+		struct FLookdevViewSpec
+		{
+			const TCHAR* Name;
+			FVector CamLoc;
+			FVector UpHint;
+		};
+		const FLookdevViewSpec Views[4] = {
+			{ TEXT("Front_0deg"),     Center + FVector(0.0, Span * 2.2, Span * 0.25), FVector::UpVector },
+			{ TEXT("Rim_120deg"),     Center + FVector(FMath::Sin(FMath::DegreesToRadians(120.0)) * Span * 2.2, FMath::Cos(FMath::DegreesToRadians(120.0)) * Span * 2.2, Span * 0.25), FVector::UpVector },
+			{ TEXT("Shadow_240deg"),  Center + FVector(FMath::Sin(FMath::DegreesToRadians(240.0)) * Span * 2.2, FMath::Cos(FMath::DegreesToRadians(240.0)) * Span * 2.2, Span * 0.25), FVector::UpVector },
+			{ TEXT("Overhead_65deg"), Center + FVector(0.0, Span * 0.93, Span * 2.00), FVector(0.0, -1.0, 0.0) },
+		};
+
 		FAovFrame StripAov;
+		FAovFrame WorstAov;
+		int32 WorstViewIdx = 0;
+		float WorstViewScore = -1.0f;
 		int32 TotalFgCount = 0;
 		double BaseLumWeightedSum = 0.0;
 		TArray<float> AllHdrLums;
 
-		for (int32 v = 0; v < 3; ++v)
+		for (int32 v = 0; v < 4; ++v)
 		{
-			const float Rad = FMath::DegreesToRadians(OrbitAnglesDeg[v]);
-			const FVector CamLoc = Center + FVector(FMath::Sin(Rad) * Span * 2.2, FMath::Cos(Rad) * Span * 2.2, Span * 0.25);
-			const FRotator CamRot = (Center - CamLoc).Rotation();
+			const FVector CamLoc = Views[v].CamLoc;
+			const FVector LookDir = (Center - CamLoc).GetSafeNormal();
+			const FRotator CamRot = FRotationMatrix::MakeFromXZ(LookDir, Views[v].UpHint).Rotator();
 			const FVector ViewDir = (CamLoc - Center).GetSafeNormal();
 
 			FAovFrame Aov;
@@ -160,6 +175,18 @@ namespace ADO_NS
 			Report.GrazingFresnelGlareRatio = FMath::Max(Report.GrazingFresnelGlareRatio, ViewGlare);
 			++Report.EvaluatedViewCount;
 
+			const float ViewScore = ViewGlare * 2.0f + Stats.HdrClippedRatio * 3.0f + Stats.DarkCoalRatio + Stats.BlownWhiteRatio + (Stats.bFallbackDetected ? 10.0f : 0.0f);
+			if (ViewScore > WorstViewScore)
+			{
+				WorstViewScore = ViewScore;
+				WorstViewIdx = v;
+				Report.WorstViewName = Views[v].Name;
+				if (v > 0)
+				{
+					WorstAov = Aov;
+				}
+			}
+
 			if (v == 0)
 			{
 				StripAov = MoveTemp(Aov);
@@ -195,8 +222,8 @@ namespace ADO_NS
 		if (!OptionalDiagnosticStripPngPath.IsEmpty() && StripAov.Width > 0)
 		{
 			const FString Footer = FString::Printf(
-				TEXT("LUMEN LOOKDEV (%dV): %s | LUM=%.2f COAL=%.1f%% SNOW=%.1f%% CLIP=%.1f%% GLARE=%.1f%% NAN=%d DR=%.1fEV"),
-				Report.EvaluatedViewCount, Report.bPassed ? TEXT("PASS") : *Report.FailureCode,
+				TEXT("LUMEN LOOKDEV (%dV, WORST=%s): %s | LUM=%.2f COAL=%.1f%% SNOW=%.1f%% CLIP=%.1f%% GLARE=%.1f%% NAN=%d DR=%.1fEV"),
+				Report.EvaluatedViewCount, *Report.WorstViewName, Report.bPassed ? TEXT("PASS") : *Report.FailureCode,
 				Report.MeanBaseColorLuminance, Report.DarkCoalRatio * 100.0f, Report.BlownSnowRatio * 100.0f,
 				Report.HdrClippedHighlightRatio * 100.0f, Report.GrazingFresnelGlareRatio * 100.0f,
 				Report.NanOrInfPixelCount, Report.EstimatedDynamicRangeStops);
@@ -206,12 +233,30 @@ namespace ADO_NS
 			{
 				Report.DiagnosticStripPngPath = FPaths::ConvertRelativePathToFull(OptionalDiagnosticStripPngPath);
 			}
+
+			if (!Report.bPassed && WorstViewIdx > 0 && WorstAov.Width > 0)
+			{
+				const FString BaseDir = FPaths::GetPath(OptionalDiagnosticStripPngPath);
+				const FString BaseStem = FPaths::GetBaseFilename(OptionalDiagnosticStripPngPath);
+				const FString WorstPngPath = FPaths::Combine(BaseDir, FString::Printf(TEXT("%s_worst_%s.png"), *BaseStem, *Report.WorstViewName));
+				const FString WorstFooter = FString::Printf(
+					TEXT("LUMEN WORST VIEW [%s]: %s | GLARE=%.1f%% CLIP=%.1f%% COAL=%.1f%% SNOW=%.1f%%"),
+					*Report.WorstViewName, *Report.FailureCode,
+					Report.GrazingFresnelGlareRatio * 100.0f, Report.HdrClippedHighlightRatio * 100.0f,
+					Report.DarkCoalRatio * 100.0f, Report.BlownSnowRatio * 100.0f);
+				if (ComposeDiagnosticStripPng(
+					WorstPngPath, WorstAov, Geoms.Num() > 0 ? Geoms[0] : nullptr,
+					nullptr, nullptr, nullptr, nullptr, Report.bFallbackMaterialDetected, WorstFooter))
+				{
+					Report.WorstViewStripPngPath = FPaths::ConvertRelativePathToFull(WorstPngPath);
+				}
+			}
 		}
 
 		Report.SummaryLog = FString::Printf(
-			TEXT("[AgentDataOptics — LumenLookdev] %s (%s, %d views, RHI=%s, FgPx=%d) | Lum=%.2f Coal=%.1f%% Snow=%.1f%% HdrClip=%.1f%% GrazingGlare=%.1f%% NanPx=%d DR=%.1fEV"),
+			TEXT("[AgentDataOptics — LumenLookdev] %s (%s, %d views, Worst=%s, RHI=%s, FgPx=%d) | Lum=%.2f Coal=%.1f%% Snow=%.1f%% HdrClip=%.1f%% GrazingGlare=%.1f%% NanPx=%d DR=%.1fEV"),
 			*Report.TargetName, Report.bPassed ? TEXT("PASS") : *Report.FailureCode,
-			Report.EvaluatedViewCount, Report.bUsedHardwareRhi ? TEXT("GPU") : TEXT("CPU"), TotalFgCount,
+			Report.EvaluatedViewCount, *Report.WorstViewName, Report.bUsedHardwareRhi ? TEXT("GPU") : TEXT("CPU"), TotalFgCount,
 			Report.MeanBaseColorLuminance, Report.DarkCoalRatio * 100.0f, Report.BlownSnowRatio * 100.0f,
 			Report.HdrClippedHighlightRatio * 100.0f, Report.GrazingFresnelGlareRatio * 100.0f,
 			Report.NanOrInfPixelCount, Report.EstimatedDynamicRangeStops);

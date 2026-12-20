@@ -383,6 +383,7 @@ namespace ADO_NS
 		OutData.ActiveLOD = ActiveLod;
 		OutData.WorldPositions.Init(FVector::ZeroVector, TotalVerts);
 		OutData.WorldNormals.Init(FVector::ForwardVector, TotalVerts);
+		OutData.WorldTangents.Init(FVector::RightVector, TotalVerts);
 		OutData.ValidSectionVertexMask.Init(false, TotalVerts);
 
 		const FTransform CompToWorld = Comp->GetComponentTransform();
@@ -413,22 +414,27 @@ namespace ADO_NS
 				OutData.WorldPositions[v] = CompToWorld.TransformPosition(FVector(PosFloats[0], PosFloats[1], PosFloats[2]));
 
 				FVector LocalNorm(0.0, 0.0, 1.0);
+				FVector LocalTanX(1.0, 0.0, 0.0);
 				if (RawTan && (TanStride == 16u || (bHighPrecisionTangents && static_cast<uint32>(RawTan->Num()) >= (v + 1u) * 16u)))
 				{
 					const FPackedRGBA16N* Pair16 = reinterpret_cast<const FPackedRGBA16N*>(RawTan->GetData() + v * 16u);
+					LocalTanX = Pair16[0].ToFVector().GetSafeNormal();
 					LocalNorm = Pair16[1].ToFVector().GetSafeNormal();
 				}
 				else if (RawTan && static_cast<uint32>(RawTan->Num()) >= (v + 1u) * 8u)
 				{
 					const FPackedNormal* Pair8 = reinterpret_cast<const FPackedNormal*>(RawTan->GetData() + v * 8u);
+					LocalTanX = Pair8[0].ToFVector().GetSafeNormal();
 					LocalNorm = Pair8[1].ToFVector().GetSafeNormal();
 				}
 				else if (IsStaticMeshTangentsCPUAccessible(LODData.StaticVertexBuffers.StaticMeshVertexBuffer, static_cast<uint32>(TotalVerts)))
 				{
+					LocalTanX = FVector(LODData.StaticVertexBuffers.StaticMeshVertexBuffer.VertexTangentX(v)).GetSafeNormal();
 					LocalNorm = FVector(LODData.StaticVertexBuffers.StaticMeshVertexBuffer.VertexTangentZ(v)).GetSafeNormal();
 				}
 
 				OutData.WorldNormals[v] = CompRot.RotateVector(LocalNorm * InvSafeScale).GetSafeNormal();
+				OutData.WorldTangents[v] = CompRot.RotateVector(LocalTanX * InvSafeScale).GetSafeNormal();
 				if (!OutData.ValidSectionVertexMask[v])
 				{
 					OutData.ValidSectionVertexMask[v] = true;
@@ -510,50 +516,61 @@ namespace ADO_NS
 			const FSkeletalMeshRenderData* RD = SkinnedComp->GetSkeletalMeshRenderData();
 			if (RD && RD->LODRenderData.Num() > 0)
 			{
-				const FSkeletalMeshLODRenderData& LOD0 = RD->LODRenderData[0];
-				const uint32 NumV = LOD0.StaticVertexBuffers.PositionVertexBuffer.GetNumVertices();
-				const bool bHasCPUIdx = IsMultiSizeIndexContainerCPUAccessible(LOD0.MultiSizeIndexContainer);
+				const int32 ForcedLodOneBased = SkinnedComp->GetForcedLOD();
+				const int32 RequestedLod = (ForcedLodOneBased > 0)
+					? FMath::Clamp(ForcedLodOneBased - 1, 0, RD->LODRenderData.Num() - 1)
+					: FMath::Clamp(SkinnedComp->GetPredictedLODLevel(), 0, RD->LODRenderData.Num() - 1);
+				const FSkeletalMeshLODRenderData& LODData = RD->LODRenderData[RequestedLod];
+				const uint32 NumV = LODData.StaticVertexBuffers.PositionVertexBuffer.GetNumVertices();
+				const bool bHasCPUIdx = IsMultiSizeIndexContainerCPUAccessible(LODData.MultiSizeIndexContainer);
 				const USkeletalMesh* SkelAssetCheck = Cast<USkeletalMesh>(SkinnedComp->GetSkinnedAsset());
-				const bool bHasFallbackMD = (SkelAssetCheck && SkelAssetCheck->HasMeshDescription(0));
+				const bool bHasFallbackMD = (SkelAssetCheck && SkelAssetCheck->HasMeshDescription(RequestedLod));
 				if (NumV > 0 &&
-					LOD0.StaticVertexBuffers.PositionVertexBuffer.GetVertexData() != nullptr &&
-					(!FPlatformProperties::RequiresCookedData() || LOD0.StaticVertexBuffers.PositionVertexBuffer.GetAllowCPUAccess()) &&
+					LODData.StaticVertexBuffers.PositionVertexBuffer.GetVertexData() != nullptr &&
+					(!FPlatformProperties::RequiresCookedData() || LODData.StaticVertexBuffers.PositionVertexBuffer.GetAllowCPUAccess()) &&
 					(bHasCPUIdx || !bHasFallbackMD))
 				{
+					OutData.ActiveLOD = RequestedLod;
 					OutData.WorldPositions.SetNumUninitialized(NumV);
 					OutData.WorldNormals.Init(FVector::UpVector, NumV);
+					OutData.WorldTangents.Init(FVector::RightVector, NumV);
 					OutData.ValidSectionVertexMask.Init(true, NumV);
 
 					TArray<FVector3f> SkinnedLocal;
-					const FSkinWeightVertexBuffer* SW = SkinnedComp->GetSkinWeightBuffer(0);
+					const FSkinWeightVertexBuffer* SW = SkinnedComp->GetSkinWeightBuffer(RequestedLod);
 					bool bUsedSkinned = false;
 					if (SW && IsSkinWeightsCPUAccessible(SW, NumV))
 					{
 						TArray<FMatrix44f> RefToLocals;
-						SkinnedComp->GetCurrentRefToLocalMatrices(RefToLocals, 0);
+						SkinnedComp->GetCurrentRefToLocalMatrices(RefToLocals, RequestedLod);
 						if (RefToLocals.Num() > 0)
 						{
-							USkinnedMeshComponent::ComputeSkinnedPositions(SkinnedComp, SkinnedLocal, RefToLocals, LOD0, *SW);
+							USkinnedMeshComponent::ComputeSkinnedPositions(SkinnedComp, SkinnedLocal, RefToLocals, LODData, *SW);
 							bUsedSkinned = (SkinnedLocal.Num() == static_cast<int32>(NumV));
 						}
 					}
-					const bool bHasTan = IsStaticMeshTangentsCPUAccessible(LOD0.StaticVertexBuffers.StaticMeshVertexBuffer, NumV);
+					const bool bHasTan = IsStaticMeshTangentsCPUAccessible(LODData.StaticVertexBuffers.StaticMeshVertexBuffer, NumV);
 					for (uint32 v = 0; v < NumV; ++v)
 					{
-						const FVector3f LP = bUsedSkinned ? SkinnedLocal[v] : LOD0.StaticVertexBuffers.PositionVertexBuffer.VertexPosition(v);
+						const FVector3f LP = bUsedSkinned ? SkinnedLocal[v] : LODData.StaticVertexBuffers.PositionVertexBuffer.VertexPosition(v);
 						OutData.WorldPositions[v] = CompToWorld.TransformPosition(FVector(LP));
 						if (bHasTan)
 						{
-							const FVector LocalN = FVector(LOD0.StaticVertexBuffers.StaticMeshVertexBuffer.VertexTangentZ(v)).GetSafeNormal();
+							const FVector LocalN = FVector(LODData.StaticVertexBuffers.StaticMeshVertexBuffer.VertexTangentZ(v)).GetSafeNormal();
 							if (!LocalN.IsNearlyZero())
 							{
 								OutData.WorldNormals[v] = CompRot.RotateVector(LocalN * InvSafeScale).GetSafeNormal();
+							}
+							const FVector LocalT = FVector(LODData.StaticVertexBuffers.StaticMeshVertexBuffer.VertexTangentX(v)).GetSafeNormal();
+							if (!LocalT.IsNearlyZero())
+							{
+								OutData.WorldTangents[v] = CompRot.RotateVector(LocalT * InvSafeScale).GetSafeNormal();
 							}
 						}
 					}
 					if (bHasCPUIdx)
 					{
-						LOD0.MultiSizeIndexContainer.GetIndexBuffer(OutData.Indices);
+						LODData.MultiSizeIndexContainer.GetIndexBuffer(OutData.Indices);
 					}
 					if (OutData.WorldPositions.Num() > 0 && (OutData.Indices.Num() >= 3 || !bHasFallbackMD))
 					{
@@ -903,6 +920,7 @@ namespace ADO_NS
 			CaptureComp->ShowFlags.SetAntiAliasing(false);
 			CaptureComp->ShowFlags.SetMotionBlur(false);
 			CaptureComp->bUseRayTracingIfEnabled = false;
+			CaptureComp->bOverrideVirtualTextureThrottle = true;
 			CaptureComp->RegisterComponentWithWorld(World);
 		}
 	}
@@ -963,6 +981,18 @@ namespace ADO_NS
 		FAssetCompilingManager::Get().FinishAllCompilation();
 		PipelineStateCache::WaitForAllTasks();
 		FlushRenderingCommands();
+	}
+
+	void FCaptureSession::InvalidateComponentCache(UPrimitiveComponent* Comp)
+	{
+		if (Comp)
+		{
+			CachedGeometry.Remove(Comp);
+		}
+		else
+		{
+			CachedGeometry.Reset();
+		}
 	}
 
 	const FActualGpuMeshReadbackData* FCaptureSession::GetOrReadGeometry(UPrimitiveComponent* Comp)
@@ -1066,6 +1096,96 @@ namespace ADO_NS
 			if (!CapturePass(ESceneCaptureSource::SCS_SceneColorHDR, OutFrame.HdrColorPixels)) return false;
 		}
 		return true;
+	}
+
+	void FCaptureSession::WarmupVirtualTextures(
+		const TArray<UPrimitiveComponent*>& ShowOnlyComps,
+		const FVector& CamLoc,
+		const FRotator& CamRot,
+		bool bOrthographic,
+		float OrthoWidthOrFov,
+		int32 WarmupTicks)
+	{
+		if (!HasHardwareRhi()) return;
+
+		CaptureComp->ProjectionType = bOrthographic ? ECameraProjectionMode::Orthographic : ECameraProjectionMode::Perspective;
+		if (bOrthographic) CaptureComp->OrthoWidth = FMath::Max(OrthoWidthOrFov, 2.0f);
+		else CaptureComp->FOVAngle = FMath::Clamp(OrthoWidthOrFov, 10.0f, 85.0f);
+		CaptureComp->SetWorldLocationAndRotation(CamLoc, CamRot);
+		CaptureComp->PrimitiveRenderMode = ESceneCapturePrimitiveRenderMode::PRM_UseShowOnlyList;
+		CaptureComp->ClearShowOnlyComponents();
+		for (UPrimitiveComponent* C : ShowOnlyComps)
+		{
+			if (C) CaptureComp->ShowOnlyComponent(C);
+		}
+		CaptureComp->bOverrideVirtualTextureThrottle = true;
+		CaptureComp->CaptureSource = ESceneCaptureSource::SCS_SceneColorHDR;
+		const int32 SafeTicks = FMath::Clamp(WarmupTicks, 1, 16);
+		for (int32 t = 0; t < SafeTicks; ++t)
+		{
+			CaptureComp->CaptureScene();
+			FlushRenderingCommands();
+		}
+	}
+
+	bool FCaptureSession::CaptureHdrPassWithShowFlags(
+		const TArray<UPrimitiveComponent*>& ShowOnlyComps,
+		const FVector& CamLoc,
+		const FRotator& CamRot,
+		bool bOrthographic,
+		float OrthoWidthOrFov,
+		const FCaptureShowFlagOverrides& Flags,
+		TArray<FLinearColor>& OutHdrPixels)
+	{
+		OutHdrPixels.Reset();
+		if (!HasHardwareRhi()) return false;
+
+		FTextureRenderTargetResource* RTRes = FloatRT->GameThread_GetRenderTargetResource();
+		if (!RTRes) return false;
+
+		const bool PrevSss = CaptureComp->ShowFlags.SubsurfaceScattering != 0;
+		const bool PrevCs = CaptureComp->ShowFlags.ContactShadows != 0;
+		const bool PrevSpec = CaptureComp->ShowFlags.Specular != 0;
+		const bool PrevHair = CaptureComp->ShowFlags.Hair != 0;
+
+		CaptureComp->ProjectionType = bOrthographic ? ECameraProjectionMode::Orthographic : ECameraProjectionMode::Perspective;
+		if (bOrthographic) CaptureComp->OrthoWidth = FMath::Max(OrthoWidthOrFov, 2.0f);
+		else CaptureComp->FOVAngle = FMath::Clamp(OrthoWidthOrFov, 10.0f, 85.0f);
+		CaptureComp->SetWorldLocationAndRotation(CamLoc, CamRot);
+		CaptureComp->PrimitiveRenderMode = ESceneCapturePrimitiveRenderMode::PRM_UseShowOnlyList;
+		CaptureComp->ClearShowOnlyComponents();
+		for (UPrimitiveComponent* C : ShowOnlyComps)
+		{
+			if (C) CaptureComp->ShowOnlyComponent(C);
+		}
+
+		CaptureComp->bOverrideVirtualTextureThrottle = true;
+		CaptureComp->ShowFlags.SetSubsurfaceScattering(Flags.bSubsurfaceScattering);
+		CaptureComp->ShowFlags.SetContactShadows(Flags.bContactShadows);
+		CaptureComp->ShowFlags.SetSpecular(Flags.bSpecular);
+		CaptureComp->ShowFlags.SetHair(Flags.bEnableHairStrands);
+		CaptureComp->CaptureSource = ESceneCaptureSource::SCS_SceneColorHDR;
+
+		if (Flags.bWarmupVirtualTextures)
+		{
+			for (int32 w = 0; w < 4; ++w)
+			{
+				CaptureComp->CaptureScene();
+				FlushRenderingCommands();
+			}
+		}
+
+		CaptureComp->CaptureScene();
+		FlushRenderingCommands();
+
+		const FReadSurfaceDataFlags RawFloatFlags(RCM_MinMax, CubeFace_MAX);
+		const bool bOk = RTRes->ReadLinearColorPixels(OutHdrPixels, RawFloatFlags) && OutHdrPixels.Num() == Resolution * Resolution;
+
+		CaptureComp->ShowFlags.SetSubsurfaceScattering(PrevSss);
+		CaptureComp->ShowFlags.SetContactShadows(PrevCs);
+		CaptureComp->ShowFlags.SetSpecular(PrevSpec);
+		CaptureComp->ShowFlags.SetHair(PrevHair);
+		return bOk;
 	}
 
 	void FCaptureSession::SoftwareRasterizeAovFrame(
@@ -1203,6 +1323,13 @@ namespace ADO_NS
 		{
 			Leader->RefreshFollowerComponents();
 			Leader->ClearMotionVector();
+		}
+		if (USkeletalMeshComponent* Skel = Cast<USkeletalMeshComponent>(Comp))
+		{
+			if (Skel->GetComponentSpaceTransforms().Num() == 0)
+			{
+				Skel->RefreshBoneTransforms();
+			}
 		}
 		Comp->ClearMotionVector();
 		Comp->UpdateBounds();

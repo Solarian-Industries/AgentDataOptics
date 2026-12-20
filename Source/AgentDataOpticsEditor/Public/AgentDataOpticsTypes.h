@@ -90,6 +90,74 @@ struct AGENTDATAOPTICSEDITOR_API FADOMeshValidationStamp
 };
 
 USTRUCT(BlueprintType)
+struct AGENTDATAOPTICSEDITOR_API FADOFourAngleMeshReport
+{
+	GENERATED_BODY()
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	FString ComponentName;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	bool bUsedHardwareRhi = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	bool bPassed = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	FString FailureCode;
+
+	/** Number of complementary views evaluated (4: Front, Side, Overhead -75 deg, UnderView +60 deg). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	int32 EvaluatedViewCount = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	int32 WorstFoldedTriangleCount = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	float WorstDihedralCreaseDeg = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	float WorstEdgeStretchRatio = 1.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	float MinEdgeCompressionRatio = 1.0f;
+
+	/** Minimum signed garment-to-body clearance (mm) across all 4 angles when OptionalUnderlyingBodyComponent is supplied (< -0.5 mm = poke-through). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	float MinGarmentToBodyClearanceMm = 9999.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	int32 TotalPokeThroughVertexCount = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	int32 TotalBackgroundPinholePixels = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	bool bFallbackMaterialDetected = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	FString WorstViewName;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	FString FrontStripPngPath;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	FString SideStripPngPath;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	FString OverheadStripPngPath;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	FString UnderViewStripPngPath;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	TArray<FADOMeshValidationStamp> ViewStamps;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	FString SummaryLog;
+};
+
+USTRUCT(BlueprintType)
 struct AGENTDATAOPTICSEDITOR_API FADOAnimationFrameStamp
 {
 	GENERATED_BODY()
@@ -292,8 +360,26 @@ struct AGENTDATAOPTICSEDITOR_API FADOActorMultiComponentReport
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
 	TArray<FADOModularSeamMetric> ModularSeamMetrics;
 
+	/** Name of the sphere angle (Front, FrontLeft45, FrontRight45, Left, Right, Back, Overhead, UnderView) with the worst weighted defect score. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	FString WorstDefectViewName;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	int32 WorstDefectViewScore = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	FVector WorstDefectWorldLocation = FVector::ZeroVector;
+
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
 	FString DiagnosticStripPngPath;
+
+	/** Auto-emitted 4-panel strip of WorstDefectViewName whenever a non-Front sphere angle catches a worse defect. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	FString WorstDefectStripPngPath;
+
+	/** Auto-emitted tight 1:1 perspective zoom strip centered on WorstDefectWorldLocation when an off-axis defect trips. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	FString WorstDefectZoomPngPath;
 
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
 	FString SummaryLog;
@@ -786,7 +872,7 @@ struct AGENTDATAOPTICSEDITOR_API FADOLumenLookdevReport
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
 	FString FailureCode;
 
-	/** Number of orbit camera views evaluated (default 3: front key, 120 deg rim, 240 deg shadow side). */
+	/** Number of orbit camera views evaluated (4: Front 0 deg, Rim 120 deg, Shadow 240 deg, Overhead -65 deg). */
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
 	int32 EvaluatedViewCount = 0;
 
@@ -821,10 +907,211 @@ struct AGENTDATAOPTICSEDITOR_API FADOLumenLookdevReport
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
 	float CheckerboardScore = 0.0f;
 
+	/** Name of the orbit angle (Front_0deg, Rim_120deg, Shadow_240deg, Overhead_65deg) with highest lookdev defect score. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	FString WorstViewName;
+
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
 	FString DiagnosticStripPngPath;
 
+	/** Auto-emitted extra strip when a non-Front orbit view (e.g. Overhead_65deg) fails lookdev checks. */
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	FString WorstViewStripPngPath;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	FString SummaryLog;
+};
+
+USTRUCT(BlueprintType)
+struct AGENTDATAOPTICSEDITOR_API FADOModularSeamLodMetric
+{
+	GENERATED_BODY()
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Seam")
+	int32 LodIndex = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Seam")
+	int32 PairedVertexCount = 0;
+
+	/** Median 3D distance (mm) between paired open-boundary seam vertices at this LOD. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Seam")
+	float PositionGapP50Mm = 0.0f;
+
+	/** 95th-percentile 3D distance (mm) between paired open-boundary seam vertices at this LOD. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Seam")
+	float PositionGapP95Mm = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Seam")
+	float PositionGapMaxMm = 0.0f;
+
+	/** 95th-percentile world-space vertex normal angle divergence (deg) across paired seam vertices at this LOD. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Seam")
+	float NormalDivergenceP95Deg = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Seam")
+	float NormalDivergenceMaxDeg = 0.0f;
+
+	/** 95th-percentile world-space vertex tangent-X divergence (deg) across paired seam vertices at this LOD. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Seam")
+	float TangentDivergenceP95Deg = 0.0f;
+};
+
+USTRUCT(BlueprintType)
+struct AGENTDATAOPTICSEDITOR_API FADOModularSeamDifferentialReport
+{
+	GENERATED_BODY()
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Seam")
+	FString ComponentAName;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Seam")
+	FString ComponentBName;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Seam")
+	bool bUsedHardwareRhi = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Seam")
+	bool bPassed = false;
+
+	/** Primary root-cause failure code (e.g. SEAM_GEOMETRY_CRACK, SEAM_NORMAL_DISCONTINUITY, SEAM_BASECOLOR_OR_VT_MISMATCH, SEAM_CONTACT_SHADOW_LINE, SEAM_SSS_PROFILE_OR_BLEED, SEAM_SPECULAR_ROUGHNESS_STEP, SEAM_POSE_OR_BONE_DESYNC, SEAM_LOD_TOPOLOGY_DIVERGENCE, or NONE). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Seam")
+	FString PrimarySeamCause;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Seam")
+	TArray<FString> FailureCodes;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Seam")
+	int32 ActiveLodA = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Seam")
+	int32 ActiveLodB = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Seam")
+	int32 PairedSeamVertexCount = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Seam")
+	float VramPositionGapP50Mm = 0.0f;
+
+	/** 95th-percentile 3D distance (mm) between paired Body<->Face boundary vertices in live GPU SkinCache VRAM. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Seam")
+	float VramPositionGapP95Mm = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Seam")
+	float VramPositionGapMaxMm = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Seam")
+	float VramNormalDivergenceP50Deg = 0.0f;
+
+	/** 95th-percentile world-space vertex normal divergence (deg) across paired seam vertices in live VRAM. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Seam")
+	float VramNormalDivergenceP95Deg = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Seam")
+	float VramNormalDivergenceMaxDeg = 0.0f;
+
+	/** 95th-percentile world-space tangent-X divergence (deg) across paired seam vertices (catches UV tangent twists). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Seam")
+	float VramTangentDivergenceP95Deg = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Seam")
+	FVector SeamCentroidWorld = FVector::ZeroVector;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Seam")
+	float SeamSpanCm = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Seam")
+	FVector WorstGapWorldLocation = FVector::ZeroVector;
+
+	/** Max world-space position delta (mm) among shared seam-adjacent skeleton bones (clavicles, neck, head). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Seam")
+	float MaxSharedBoneDeltaMm = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Seam")
+	float MaxSharedBoneRotDeltaDeg = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Seam")
+	FString WorstSharedBoneName;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Seam")
+	bool bComponentACastsContactShadow = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Seam")
+	bool bComponentBCastsContactShadow = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Seam")
+	FString SubsurfaceProfileNameA;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Seam")
+	FString SubsurfaceProfileNameB;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Seam")
+	bool bSubsurfaceProfilesMatch = true;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Seam")
+	bool bComponentAUsesVirtualTextures = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Seam")
+	bool bComponentBUsesVirtualTextures = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Seam")
+	int32 WorstLodIndex = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Seam")
+	float WorstLodPositionGapP95Mm = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Seam")
+	float WorstLodNormalDivergenceP95Deg = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Seam")
+	TArray<FADOModularSeamLodMetric> LodMetrics;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Seam")
+	int32 EvaluatedViewCount = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Seam")
+	int32 TotalBoundaryPixelCount = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Seam")
+	int32 BackgroundCrackPixelCount = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Seam")
+	float AovDepthStepP95Mm = 0.0f;
+
+	/** Control-subtracted P95 WorldNormal step (deg) directly across A<->B border pixels in G-Buffer. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Seam")
+	float AovNormalStepP95Deg = 0.0f;
+
+	/** Control-subtracted P95 linear RGB BaseColor discontinuity across A<->B border pixels (0..1 scale). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Seam")
+	float BaseColorStepP95 = 0.0f;
+
+	/** Signed mean luminance difference Lum(A) - Lum(B) along the seam (+ means A brighter than B). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Seam")
+	float BaseColorSignedLumaBias = 0.0f;
+
+	/** Control-subtracted P95 linear HDR step in full lit render (SSS+ContactShadows+Specular ON). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Seam")
+	float LitBaselineStepP95 = 0.0f;
+
+	/** Excess P95 HDR seam step uniquely attributable to screen-space Contact Shadows (CS ON minus CS OFF). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Seam")
+	float ContactShadowContributionP95 = 0.0f;
+
+	/** Excess P95 HDR seam step uniquely attributable to Burley Subsurface Scattering (SSS ON minus SSS OFF). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Seam")
+	float SssContributionP95 = 0.0f;
+
+	/** Excess P95 HDR seam step uniquely attributable to Specular/Roughness (Specular ON minus Specular OFF). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Seam")
+	float SpecularContributionP95 = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Seam")
+	FString WorstSeamViewName;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Seam")
+	FString DiagnosticStripPngPath;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Seam")
 	FString SummaryLog;
 };
 

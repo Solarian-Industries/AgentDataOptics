@@ -15,6 +15,7 @@ namespace ADO_NS
 		int32 ActiveLOD = 0;
 		TArray<FVector> WorldPositions;
 		TArray<FVector> WorldNormals;
+		TArray<FVector> WorldTangents;
 		TArray<uint32> Indices;
 		TArray<bool> ValidSectionVertexMask;
 	};
@@ -80,6 +81,30 @@ namespace ADO_NS
 		float GbufferFallbackCheckerboardScore = 0.0f;
 		bool bGbufferFallbackMaterialDetected = false;
 		FString DiagnosticStripPngPath;
+		FString SummaryLog;
+	};
+
+	struct FFourAngleMeshReport
+	{
+		FString ComponentName;
+		bool bUsedHardwareRhi = false;
+		bool bPassed = false;
+		FString FailureCode;
+		int32 EvaluatedViewCount = 0;
+		int32 WorstFoldedTriangleCount = 0;
+		float WorstDihedralCreaseDeg = 0.0f;
+		float WorstEdgeStretchRatio = 1.0f;
+		float MinEdgeCompressionRatio = 1.0f;
+		float MinGarmentToBodyClearanceMm = 9999.0f;
+		int32 TotalPokeThroughVertexCount = 0;
+		int32 TotalBackgroundPinholePixels = 0;
+		bool bFallbackMaterialDetected = false;
+		FString WorstViewName;
+		FString FrontStripPngPath;
+		FString SideStripPngPath;
+		FString OverheadStripPngPath;
+		FString UnderViewStripPngPath;
+		TArray<FMeshValidationStamp> ViewStamps;
 		FString SummaryLog;
 	};
 
@@ -159,7 +184,12 @@ namespace ADO_NS
 		float WorstModularSeamStepMm = 0.0f;
 		TArray<FLayerPairMetric> LayerPairMetrics;
 		TArray<FModularSeamMetric> ModularSeamMetrics;
+		FString WorstDefectViewName;
+		int32 WorstDefectViewScore = 0;
+		FVector WorstDefectWorldLocation = FVector::ZeroVector;
 		FString DiagnosticStripPngPath;
+		FString WorstDefectStripPngPath;
+		FString WorstDefectZoomPngPath;
 		FString SummaryLog;
 	};
 

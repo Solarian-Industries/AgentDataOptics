@@ -604,6 +604,174 @@ namespace ADO_NS
 			OptionalUnderlyingBodyComponent);
 	}
 
+	FFourAngleMeshReport RunMeshFourAngleDataOptics(
+		UPrimitiveComponent* TargetComponent,
+		FVector WorldFocusPoint,
+		FVector ForwardHint,
+		float FocusRadiusCm,
+		const FString& OutputDirectory,
+		const FString& FilePrefix,
+		float CameraFovDeg,
+		UPrimitiveComponent* OptionalUnderlyingBodyComponent,
+		int32 Resolution)
+	{
+		FFourAngleMeshReport Report;
+		if (!TargetComponent)
+		{
+			Report.SummaryLog = TEXT("[AgentDataOptics — FourAngleMesh] Failed: TargetComponent is null.");
+			return Report;
+		}
+
+		FGCObjectScopeGuard TargetGuard(TargetComponent);
+		Report.ComponentName = TargetComponent->GetName();
+
+		const int32 SafeRes = FMath::Clamp(Resolution, 128, 1024);
+		const float SafeRadiusCm = FMath::Clamp(FocusRadiusCm, 2.0f, 35.0f);
+		const float SafeFov = FMath::Clamp(CameraFovDeg, 12.0f, 65.0f);
+		const float CamDist = FMath::Max(SafeRadiusCm * 3.8f, 38.0f);
+
+		FVector FrontDir = ForwardHint.GetSafeNormal();
+		FVector SideDir = FVector::ZeroVector;
+		if (FrontDir.IsNearlyZero())
+		{
+			if (USkeletalMeshComponent* SkelC = Cast<USkeletalMeshComponent>(TargetComponent))
+			{
+				const int32 LIdx = SkelC->GetBoneIndex(TEXT("clavicle_l"));
+				const int32 RIdx = SkelC->GetBoneIndex(TEXT("clavicle_r"));
+				if (LIdx != INDEX_NONE && RIdx != INDEX_NONE)
+				{
+					FVector Lat = SkelC->GetBoneLocation(TEXT("clavicle_l"), EBoneSpaces::WorldSpace)
+						- SkelC->GetBoneLocation(TEXT("clavicle_r"), EBoneSpaces::WorldSpace);
+					Lat.Z = 0.0;
+					if (Lat.Normalize())
+					{
+						SideDir = Lat;
+						FrontDir = FVector::CrossProduct(FVector::UpVector, SideDir).GetSafeNormal();
+					}
+				}
+			}
+		}
+		if (FrontDir.IsNearlyZero())
+		{
+			const FQuat Rot = TargetComponent->GetComponentQuat();
+			FrontDir = Rot.RotateVector(FVector::RightVector).GetSafeNormal();
+			SideDir = Rot.RotateVector(FVector::ForwardVector).GetSafeNormal();
+		}
+		if (SideDir.IsNearlyZero())
+		{
+			SideDir = FVector::CrossProduct(FrontDir, FVector::UpVector).GetSafeNormal();
+			if (SideDir.IsNearlyZero())
+			{
+				SideDir = FVector::ForwardVector;
+			}
+		}
+		const FVector UpDir = FVector::UpVector;
+
+		FString FullOutDir;
+		if (!OutputDirectory.IsEmpty())
+		{
+			FullOutDir = FPaths::ConvertRelativePathToFull(OutputDirectory);
+			IFileManager::Get().MakeDirectory(*FullOutDir, true);
+		}
+		const FString SafePrefix = FilePrefix.IsEmpty() ? TEXT("mesh_4angle") : FilePrefix;
+
+		struct FAngleSpec
+		{
+			const TCHAR* Name;
+			FVector OffsetDir;
+			FVector UpHint;
+		};
+		const FAngleSpec Angles[4] = {
+			{ TEXT("Front"),     FrontDir, UpDir },
+			{ TEXT("Side"),      (SideDir * 0.8660 + FrontDir * 0.5000).GetSafeNormal(), UpDir },
+			{ TEXT("Overhead"),  (FrontDir * 0.2588 + UpDir * 0.9659).GetSafeNormal(), -FrontDir },
+			{ TEXT("UnderView"), (FrontDir * 0.5000 - UpDir * 0.8660).GetSafeNormal(), FrontDir },
+		};
+
+		FCaptureSession Session(TargetComponent->GetWorld(), SafeRes);
+		Report.bUsedHardwareRhi = Session.HasHardwareRhi();
+		TArray<UPrimitiveComponent*> Comps = { TargetComponent };
+		if (OptionalUnderlyingBodyComponent) Comps.Add(OptionalUnderlyingBodyComponent);
+		Session.PrepareFrameForComponents(Comps);
+
+		double WorstScore = -1.0;
+		for (int32 i = 0; i < 4; ++i)
+		{
+			const FVector CamLoc = WorldFocusPoint + Angles[i].OffsetDir * CamDist;
+			const FVector LookDir = (WorldFocusPoint - CamLoc).GetSafeNormal();
+			const FRotator CamRot = FRotationMatrix::MakeFromXZ(LookDir, Angles[i].UpHint).Rotator();
+			const FString StripPath = FullOutDir.IsEmpty()
+				? FString()
+				: FPaths::Combine(FullOutDir, FString::Printf(TEXT("%s_%s.png"), *SafePrefix, Angles[i].Name));
+
+			FMeshValidationStamp Stamp = EvaluateMeshWithSession(
+				Session,
+				TargetComponent,
+				WorldFocusPoint,
+				Angles[i].OffsetDir,
+				SafeRadiusCm,
+				StripPath,
+				CamLoc,
+				CamRot,
+				SafeFov,
+				OptionalUnderlyingBodyComponent);
+
+			Report.EvaluatedViewCount++;
+			Report.WorstFoldedTriangleCount = FMath::Max(Report.WorstFoldedTriangleCount, Stamp.GpuFoldedOrDegenerateTriangleCount);
+			Report.WorstDihedralCreaseDeg = FMath::Max(Report.WorstDihedralCreaseDeg, Stamp.GpuMaxDihedralCreaseDeg);
+			Report.WorstEdgeStretchRatio = FMath::Max(Report.WorstEdgeStretchRatio, Stamp.GpuMaxEdgeStretchRatio);
+			Report.MinEdgeCompressionRatio = FMath::Min(Report.MinEdgeCompressionRatio, Stamp.GpuMinEdgeCompressionRatio);
+			if (OptionalUnderlyingBodyComponent)
+			{
+				Report.MinGarmentToBodyClearanceMm = FMath::Min(Report.MinGarmentToBodyClearanceMm, Stamp.GpuMinGarmentToBodyClearanceMm);
+				Report.TotalPokeThroughVertexCount = FMath::Max(Report.TotalPokeThroughVertexCount, Stamp.GpuPokeThroughVertexCount);
+			}
+			Report.TotalBackgroundPinholePixels += Stamp.GbufferBackgroundPinholePixelCount;
+			Report.bFallbackMaterialDetected = Report.bFallbackMaterialDetected || Stamp.bGbufferFallbackMaterialDetected;
+
+			const double ViewScore =
+				static_cast<double>(Stamp.GpuFoldedOrDegenerateTriangleCount) * 50.0 +
+				static_cast<double>(Stamp.GpuPokeThroughVertexCount) * 20.0 +
+				static_cast<double>(Stamp.GbufferBackgroundPinholePixelCount) * 10.0 +
+				static_cast<double>(Stamp.GbufferMaxAdjacentNormalStepDeg) +
+				(Stamp.bGbufferFallbackMaterialDetected ? 500.0 : 0.0);
+			if (ViewScore > WorstScore)
+			{
+				WorstScore = ViewScore;
+				Report.WorstViewName = Angles[i].Name;
+			}
+
+			if (i == 0) Report.FrontStripPngPath = Stamp.DiagnosticStripPngPath;
+			else if (i == 1) Report.SideStripPngPath = Stamp.DiagnosticStripPngPath;
+			else if (i == 2) Report.OverheadStripPngPath = Stamp.DiagnosticStripPngPath;
+			else if (i == 3) Report.UnderViewStripPngPath = Stamp.DiagnosticStripPngPath;
+
+			Report.ViewStamps.Add(MoveTemp(Stamp));
+		}
+
+		if (Report.bFallbackMaterialDetected) Report.FailureCode = TEXT("WORLD_GRID_FALLBACK_MATERIAL");
+		else if (Report.TotalPokeThroughVertexCount > 0) Report.FailureCode = TEXT("MESH_GARMENT_POKE_THROUGH");
+		else if (Report.WorstFoldedTriangleCount > 0) Report.FailureCode = TEXT("MESH_FOLDED_OR_DEGENERATE_TRIANGLES");
+		else if (Report.TotalBackgroundPinholePixels > 8) Report.FailureCode = TEXT("MESH_SURFACE_PINHOLES");
+
+		Report.bPassed = (Report.EvaluatedViewCount == 4 && Report.FailureCode.IsEmpty());
+		Report.SummaryLog = FString::Printf(
+			TEXT("[AgentDataOptics — FourAngleMesh] %s (%s, 4V: Front/Side/Overhead/UnderView, RHI=%s) | WorstView=%s Folded=%d Dihedral=%.1fdeg Strain=[%.2fx..%.2fx] PokeVerts=%d Pinholes=%d Fallback=%s"),
+			*Report.ComponentName,
+			Report.bPassed ? TEXT("PASS") : *Report.FailureCode,
+			Report.bUsedHardwareRhi ? TEXT("GPU") : TEXT("CPU"),
+			*Report.WorstViewName,
+			Report.WorstFoldedTriangleCount,
+			Report.WorstDihedralCreaseDeg,
+			Report.MinEdgeCompressionRatio,
+			Report.WorstEdgeStretchRatio,
+			Report.TotalPokeThroughVertexCount,
+			Report.TotalBackgroundPinholePixels,
+			Report.bFallbackMaterialDetected ? TEXT("YES") : TEXT("NO"));
+
+		return Report;
+	}
+
 	FAnimationValidationReport RunAnimationDataOptics(
 		USkeletalMeshComponent* TargetComponent,
 		UAnimSequenceBase* AnimationAsset,

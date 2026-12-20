@@ -12,6 +12,7 @@
 #include "ADO/ADO_MultiComponent.h"
 #include "ADO/ADO_NiagaraVfx.h"
 #include "ADO/ADO_RhiGuards.h"
+#include "ADO/ADO_SeamDiff.h"
 #include "ADO/ADO_SkinCache.h"
 #include "ADO/ADO_UmgHud.h"
 
@@ -91,6 +92,56 @@ FADOMeshValidationStamp UAgentDataOpticsSubsystem::RunMeshDataOptics(
 		CameraFovDeg,
 		OptionalUnderlyingBodyComponent,
 		Resolution));
+}
+
+FADOFourAngleMeshReport UAgentDataOpticsSubsystem::RunMeshFourAngleDataOptics(
+	UPrimitiveComponent* TargetComponent,
+	FVector WorldFocusPoint,
+	FVector ForwardHint,
+	float FocusRadiusCm,
+	const FString& OutputDirectory,
+	const FString& FilePrefix,
+	float CameraFovDeg,
+	UPrimitiveComponent* OptionalUnderlyingBodyComponent,
+	int32 Resolution)
+{
+	const ADO_NS::FFourAngleMeshReport In = ADO_NS::RunMeshFourAngleDataOptics(
+		TargetComponent,
+		WorldFocusPoint,
+		ForwardHint,
+		FocusRadiusCm,
+		OutputDirectory,
+		FilePrefix,
+		CameraFovDeg,
+		OptionalUnderlyingBodyComponent,
+		Resolution);
+
+	FADOFourAngleMeshReport Out;
+	Out.ComponentName = In.ComponentName;
+	Out.bUsedHardwareRhi = In.bUsedHardwareRhi;
+	Out.bPassed = In.bPassed;
+	Out.FailureCode = In.FailureCode;
+	Out.EvaluatedViewCount = In.EvaluatedViewCount;
+	Out.WorstFoldedTriangleCount = In.WorstFoldedTriangleCount;
+	Out.WorstDihedralCreaseDeg = In.WorstDihedralCreaseDeg;
+	Out.WorstEdgeStretchRatio = In.WorstEdgeStretchRatio;
+	Out.MinEdgeCompressionRatio = In.MinEdgeCompressionRatio;
+	Out.MinGarmentToBodyClearanceMm = In.MinGarmentToBodyClearanceMm;
+	Out.TotalPokeThroughVertexCount = In.TotalPokeThroughVertexCount;
+	Out.TotalBackgroundPinholePixels = In.TotalBackgroundPinholePixels;
+	Out.bFallbackMaterialDetected = In.bFallbackMaterialDetected;
+	Out.WorstViewName = In.WorstViewName;
+	Out.FrontStripPngPath = In.FrontStripPngPath;
+	Out.SideStripPngPath = In.SideStripPngPath;
+	Out.OverheadStripPngPath = In.OverheadStripPngPath;
+	Out.UnderViewStripPngPath = In.UnderViewStripPngPath;
+	Out.SummaryLog = In.SummaryLog;
+	Out.ViewStamps.Reserve(In.ViewStamps.Num());
+	for (const ADO_NS::FMeshValidationStamp& S : In.ViewStamps)
+	{
+		Out.ViewStamps.Add(ConvertMeshStamp(S));
+	}
+	return Out;
 }
 
 FADOAnimationValidationReport UAgentDataOpticsSubsystem::RunAnimationDataOptics(
@@ -229,7 +280,12 @@ FADOActorMultiComponentReport UAgentDataOpticsSubsystem::RunActorMultiComponentD
 	Out.WorstP95HoverClearanceMm = In.WorstP95HoverClearanceMm;
 	Out.TotalModularSeamCrackPixels = In.TotalModularSeamCrackPixels;
 	Out.WorstModularSeamStepMm = In.WorstModularSeamStepMm;
+	Out.WorstDefectViewName = In.WorstDefectViewName;
+	Out.WorstDefectViewScore = In.WorstDefectViewScore;
+	Out.WorstDefectWorldLocation = In.WorstDefectWorldLocation;
 	Out.DiagnosticStripPngPath = In.DiagnosticStripPngPath;
+	Out.WorstDefectStripPngPath = In.WorstDefectStripPngPath;
+	Out.WorstDefectZoomPngPath = In.WorstDefectZoomPngPath;
 	Out.SummaryLog = In.SummaryLog;
 
 	for (const ADO_NS::FLayerPairMetric& P : In.LayerPairMetrics)
@@ -648,6 +704,97 @@ FADOLumenLookdevReport UAgentDataOpticsSubsystem::RunLumenLookdevDataOptics(
 	Out.GrazingFresnelGlareRatio = In.GrazingFresnelGlareRatio;
 	Out.EstimatedDynamicRangeStops = In.EstimatedDynamicRangeStops;
 	Out.CheckerboardScore = In.CheckerboardScore;
+	Out.WorstViewName = In.WorstViewName;
+	Out.DiagnosticStripPngPath = In.DiagnosticStripPngPath;
+	Out.WorstViewStripPngPath = In.WorstViewStripPngPath;
+	Out.SummaryLog = In.SummaryLog;
+#endif
+	return Out;
+}
+
+FADOModularSeamDifferentialReport UAgentDataOpticsSubsystem::RunModularSeamDifferentialOptics(
+	UPrimitiveComponent* ComponentA,
+	UPrimitiveComponent* ComponentB,
+	int32 Resolution,
+	const FString& OptionalDiagnosticStripPngPath,
+	bool bAuditLods0To3,
+	float SeamPairMaxSearchMm,
+	float MaxAllowedGapP95Mm,
+	float MaxAllowedNormalStepP95Deg,
+	float MaxAllowedBaseColorStepP95,
+	float MaxAllowedShadingStageStepP95)
+{
+	FADOModularSeamDifferentialReport Out;
+#if ADO_WITH_SEAM_DIFF
+	const ADO_NS::FModularSeamDifferentialReport In = ADO_NS::RunModularSeamDifferentialOptics(
+		ComponentA,
+		ComponentB,
+		Resolution,
+		OptionalDiagnosticStripPngPath,
+		bAuditLods0To3,
+		SeamPairMaxSearchMm,
+		MaxAllowedGapP95Mm,
+		MaxAllowedNormalStepP95Deg,
+		MaxAllowedBaseColorStepP95,
+		MaxAllowedShadingStageStepP95);
+
+	Out.ComponentAName = In.ComponentAName;
+	Out.ComponentBName = In.ComponentBName;
+	Out.bUsedHardwareRhi = In.bUsedHardwareRhi;
+	Out.bPassed = In.bPassed;
+	Out.PrimarySeamCause = In.PrimarySeamCause;
+	Out.FailureCodes = In.FailureCodes;
+	Out.ActiveLodA = In.ActiveLodA;
+	Out.ActiveLodB = In.ActiveLodB;
+	Out.PairedSeamVertexCount = In.PairedSeamVertexCount;
+	Out.VramPositionGapP50Mm = In.VramPositionGapP50Mm;
+	Out.VramPositionGapP95Mm = In.VramPositionGapP95Mm;
+	Out.VramPositionGapMaxMm = In.VramPositionGapMaxMm;
+	Out.VramNormalDivergenceP50Deg = In.VramNormalDivergenceP50Deg;
+	Out.VramNormalDivergenceP95Deg = In.VramNormalDivergenceP95Deg;
+	Out.VramNormalDivergenceMaxDeg = In.VramNormalDivergenceMaxDeg;
+	Out.VramTangentDivergenceP95Deg = In.VramTangentDivergenceP95Deg;
+	Out.SeamCentroidWorld = In.SeamCentroidWorld;
+	Out.SeamSpanCm = In.SeamSpanCm;
+	Out.WorstGapWorldLocation = In.WorstGapWorldLocation;
+	Out.MaxSharedBoneDeltaMm = In.MaxSharedBoneDeltaMm;
+	Out.MaxSharedBoneRotDeltaDeg = In.MaxSharedBoneRotDeltaDeg;
+	Out.WorstSharedBoneName = In.WorstSharedBoneName;
+	Out.bComponentACastsContactShadow = In.bComponentACastsContactShadow;
+	Out.bComponentBCastsContactShadow = In.bComponentBCastsContactShadow;
+	Out.SubsurfaceProfileNameA = In.SubsurfaceProfileNameA;
+	Out.SubsurfaceProfileNameB = In.SubsurfaceProfileNameB;
+	Out.bSubsurfaceProfilesMatch = In.bSubsurfaceProfilesMatch;
+	Out.bComponentAUsesVirtualTextures = In.bComponentAUsesVirtualTextures;
+	Out.bComponentBUsesVirtualTextures = In.bComponentBUsesVirtualTextures;
+	Out.WorstLodIndex = In.WorstLodIndex;
+	Out.WorstLodPositionGapP95Mm = In.WorstLodPositionGapP95Mm;
+	Out.WorstLodNormalDivergenceP95Deg = In.WorstLodNormalDivergenceP95Deg;
+	for (const ADO_NS::FModularSeamLodMetric& LM : In.LodMetrics)
+	{
+		FADOModularSeamLodMetric OLM;
+		OLM.LodIndex = LM.LodIndex;
+		OLM.PairedVertexCount = LM.PairedVertexCount;
+		OLM.PositionGapP50Mm = LM.PositionGapP50Mm;
+		OLM.PositionGapP95Mm = LM.PositionGapP95Mm;
+		OLM.PositionGapMaxMm = LM.PositionGapMaxMm;
+		OLM.NormalDivergenceP95Deg = LM.NormalDivergenceP95Deg;
+		OLM.NormalDivergenceMaxDeg = LM.NormalDivergenceMaxDeg;
+		OLM.TangentDivergenceP95Deg = LM.TangentDivergenceP95Deg;
+		Out.LodMetrics.Add(OLM);
+	}
+	Out.EvaluatedViewCount = In.EvaluatedViewCount;
+	Out.TotalBoundaryPixelCount = In.TotalBoundaryPixelCount;
+	Out.BackgroundCrackPixelCount = In.BackgroundCrackPixelCount;
+	Out.AovDepthStepP95Mm = In.AovDepthStepP95Mm;
+	Out.AovNormalStepP95Deg = In.AovNormalStepP95Deg;
+	Out.BaseColorStepP95 = In.BaseColorStepP95;
+	Out.BaseColorSignedLumaBias = In.BaseColorSignedLumaBias;
+	Out.LitBaselineStepP95 = In.LitBaselineStepP95;
+	Out.ContactShadowContributionP95 = In.ContactShadowContributionP95;
+	Out.SssContributionP95 = In.SssContributionP95;
+	Out.SpecularContributionP95 = In.SpecularContributionP95;
+	Out.WorstSeamViewName = In.WorstSeamViewName;
 	Out.DiagnosticStripPngPath = In.DiagnosticStripPngPath;
 	Out.SummaryLog = In.SummaryLog;
 #endif
@@ -1058,6 +1205,7 @@ FString UAgentDataOpticsSubsystem::GetAgentCapabilitiesJson() const
 	Slices->SetBoolField(TEXT("lumen_lookdev"), ADO_WITH_LUMEN_LOOKDEV != 0);
 	Slices->SetBoolField(TEXT("umg_hud"), ADO_WITH_UMG_HUD != 0);
 	Slices->SetBoolField(TEXT("niagara_vfx"), ADO_WITH_NIAGARA_VFX != 0);
+	Slices->SetBoolField(TEXT("seam_diff"), ADO_WITH_SEAM_DIFF != 0);
 	Slices->SetBoolField(TEXT("python_bridge"), true);
 	Root->SetObjectField(TEXT("compiled_slices"), Slices);
 
@@ -1080,8 +1228,10 @@ FString UAgentDataOpticsSubsystem::GetAgentCapabilitiesJson() const
 
 	TArray<TSharedPtr<FJsonValue>> Lenses;
 	Lenses.Add(MakeLens(TEXT("run_mesh_data_optics"), TEXT("Single-component GPU SkinCache VRAM + G-Buffer fold/divergence/WorldGrid check"), TEXT("cm focus, mm divergence, deg creases"), TEXT("WORLD_GRID_FALLBACK_MATERIAL")));
+	Lenses.Add(MakeLens(TEXT("run_mesh_four_angle_data_optics"), TEXT("One-call 4-angle (Front, Side, Overhead -75 deg, UnderView +60 deg) 4-panel Lit/Clay/Strain/Relief strips eliminating shadow camouflage"), TEXT("cm focus, mm clearance, deg creases"), TEXT("WORLD_GRID_FALLBACK_MATERIAL, MESH_GARMENT_POKE_THROUGH, MESH_FOLDED_OR_DEGENERATE_TRIANGLES, MESH_SURFACE_PINHOLES")));
 	Lenses.Add(MakeLens(TEXT("run_animation_data_optics"), TEXT("Time-sweep GPU SkinCache validation across AnimSequence keyframes"), TEXT("sec time, mm divergence"), TEXT("SKINNING_DIVERGENCE")));
-	Lenses.Add(MakeLens(TEXT("run_actor_multi_component_data_optics"), TEXT("Deep 25cm Z-stack poke-through + floating hover + modular Body<->Face seam cracks"), TEXT("cm search depth, mm signed clearance"), TEXT("UE_MULTI_COMP_HOVERING_GARMENT, UE_MULTI_COMP_POKE_THROUGH")));
+	Lenses.Add(MakeLens(TEXT("run_actor_multi_component_data_optics"), TEXT("8-angle full sphere (Front/45L/45R/Left/Right/Back/Overhead/UnderView) deep 25cm Z-stack poke-through + hover + seam audit with automatic worst-offender extra view & zoom PNG surfacing"), TEXT("cm search depth, mm signed clearance"), TEXT("UE_MULTI_COMP_HOVERING_GARMENT, UE_MULTI_COMP_POKE_THROUGH")));
+	Lenses.Add(MakeLens(TEXT("run_modular_seam_differential_optics"), TEXT("MetaHuman/modular seam differential kit: 3D VRAM open-boundary pairing across LOD0..LOD3 + 4-angle zoomed AOV shading-stage toggle matrix (BaseColor, Normal, ContactShadows ON/OFF, SSS ON/OFF, Specular ON/OFF)"), TEXT("mm gap/bone delta, deg normal/tangent, 0..1 RGB shading step"), TEXT("SEAM_POSE_OR_BONE_DESYNC, SEAM_GEOMETRY_CRACK, SEAM_LOD_TOPOLOGY_DIVERGENCE, SEAM_NORMAL_DISCONTINUITY, SEAM_TANGENT_FRAME_TWIST, SEAM_BASECOLOR_OR_VT_MISMATCH, SEAM_CONTACT_SHADOW_LINE, SEAM_SSS_PROFILE_OR_BLEED, SEAM_SPECULAR_ROUGHNESS_STEP")));
 	Lenses.Add(MakeLens(TEXT("run_garment_fit_data_optics"), TEXT("Two-sided 7-zone 3D garment clearance + open collar-rim loop + GarmentStyle presets (fitted|tunic|robe|cape|custom) + underbust/lampshade checks + 4-panel Tailor's Cutaway PNG"), TEXT("mm signed clearance"), TEXT("GARMENT_FLOATING_AND_POKE_THROUGH, COLLAR_RING_HOVER, GARMENT_FLOATING_SHOULDERS, GARMENT_FLOATING_SUPPORT_ZONE, GARMENT_BODY_POKE_THROUGH, GARMENT_SKIRT_LAMPSHADE_BALLOON")));
 	Lenses.Add(MakeLens(TEXT("run_multi_layer_garment_fit_data_optics"), TEXT("Multi-layer 3D garment clearance measuring an outer garment (coat/bodice/armor) against the union of body + inner garment support components"), TEXT("mm signed clearance"), TEXT("GARMENT_FLOATING_AND_POKE_THROUGH, COLLAR_RING_HOVER, GARMENT_FLOATING_SHOULDERS, GARMENT_FLOATING_SUPPORT_ZONE, GARMENT_BODY_POKE_THROUGH, GARMENT_SKIRT_LAMPSHADE_BALLOON")));
 	Lenses.Add(MakeLens(TEXT("run_cloth_settle_delta_optics"), TEXT("Pre-sim vs post-sim Chaos Cloth collider inflation hover & frozen cloth check"), TEXT("mm delta, substeps"), TEXT("COLLIDER_CAPSULE_INFLATION_HOVER, FROZEN_RIGID_CLOTH_SIM")));
@@ -1090,7 +1240,7 @@ FString UAgentDataOpticsSubsystem::GetAgentCapabilitiesJson() const
 	Lenses.Add(MakeLens(TEXT("inspect_destructible_data_optics"), TEXT("GeometryCollection intact RootProxy pinhole, depth pop & internal fracture fallback material check"), TEXT("mm pop, cm dispersion"), TEXT("ROOT_PROXY_PINHOLE, INTERNAL_FALLBACK_MATERIAL")));
 	Lenses.Add(MakeLens(TEXT("run_level_grounding_data_optics"), TEXT("Multi-footprint raycast + software triangle fallback detecting floating, sunk, or unsupported props"), TEXT("mm gap (+ floating, - sunk), deg slope"), TEXT("PROP_FLOATING, PROP_SUNK, PROP_UNSUPPORTED")));
 	Lenses.Add(MakeLens(TEXT("run_locomotion_vat_data_optics"), TEXT("Per-foot planted stance skate (foot_l/foot_r bones or L/R clusters), frozen motion & skinning/VAT spikes"), TEXT("cm disp, mm jump, cm/s foot slide"), TEXT("SKINNING_OR_VAT_SPIKE_EXPLOSION, FROZEN_LOCOMOTION_OR_VAT, FOOT_SKATE_SLIP")));
-	Lenses.Add(MakeLens(TEXT("run_lumen_lookdev_data_optics"), TEXT("3-angle orbit (0/120/240 deg) HDR NaN fireflies, coal/snow albedo traps, HDR clipping & grazing Fresnel glare"), TEXT("0..1 ratios, EV dynamic range"), TEXT("LUMEN_NAN_OR_INF_FIREFLIES, WORLD_GRID_FALLBACK_MATERIAL, LUMEN_GRAZING_FRESNEL_GLARE, LUMEN_HDR_HIGHLIGHT_CLIPPING, LUMEN_COAL_ALBEDO_TRAP, LUMEN_SNOW_ALBEDO_TRAP")));
+	Lenses.Add(MakeLens(TEXT("run_lumen_lookdev_data_optics"), TEXT("4-angle polar-included orbit (0/120/240 deg + Overhead -65 deg) HDR NaN fireflies, coal/snow albedo traps, HDR clipping & grazing Fresnel glare with worst-view surfacing"), TEXT("0..1 ratios, EV dynamic range"), TEXT("LUMEN_NAN_OR_INF_FIREFLIES, WORLD_GRID_FALLBACK_MATERIAL, LUMEN_GRAZING_FRESNEL_GLARE, LUMEN_HDR_HIGHLIGHT_CLIPPING, LUMEN_COAL_ALBEDO_TRAP, LUMEN_SNOW_ALBEDO_TRAP")));
 	Lenses.Add(MakeLens(TEXT("run_umg_hud_png_data_optics"), TEXT("Ultrawide 32:9 centered 16:9 safe-zone, Snow/Dungeon WCAG, local internal panel-vs-text WCAG p10 & hover jitter"), TEXT("px shift, 0..1 leak ratio, WCAG ratio"), TEXT("HUD_EMPTY_TRANSPARENT_CANVAS, ULTRAWIDE_OUTER_WING_SAFEZONE_LEAK, HUD_HOVER_LAYOUT_JITTER, HUD_LOW_INTERNAL_TEXT_CONTRAST, HUD_LOW_WCAG_CONTRAST")));
 	Lenses.Add(MakeLens(TEXT("run_umg_widget_data_optics"), TEXT("Live offscreen FWidgetRenderer capture of a UUserWidget -> full UMG/HUD optics check (requires hardware RHI)"), TEXT("px width/height, WCAG ratio"), TEXT("HUD_REQUIRES_HARDWARE_RHI, ULTRAWIDE_OUTER_WING_SAFEZONE_LEAK, HUD_LOW_INTERNAL_TEXT_CONTRAST")));
 	Lenses.Add(MakeLens(TEXT("run_niagara_vfx_data_optics"), TEXT("Differential HDR VFX visible vs hidden audit (NaN shader explosions, bounds blowouts, dead emitters, bloom)"), TEXT("cm bounds, linear HDR lum"), TEXT("VFX_NAN_OR_INF_SHADER_EXPLOSION, VFX_BOUNDS_EXPLOSION, VFX_INVISIBLE_OR_DEAD_EMITTER, VFX_HDR_BLOOM_BLOWOUT")));
@@ -1118,9 +1268,11 @@ FString UAgentDataOpticsSubsystem::GetAgentQuickstartGuide() const
 		TEXT("4. Cloth Settle (collider hover / frozen sim): `ado.run_cloth_settle_delta_optics(body_comp, cloth_comp)`\n")
 		TEXT("5. Face Symmetry, Lumpiness & Glossy Matcap Strip: `ado.run_contour_and_symmetry_data_optics(actor, 384, 'C:/out/contour.png', 'C:/out/face_matcap.png', 512)`\n")
 		TEXT("6. Level Grounding: `ado.run_level_grounding_data_optics(world, actors, 15.0, 25.0, 200.0, 'C:/out/ground.png')`\n")
-		TEXT("7. Locomotion / Lookdev / HUD / VFX:\n")
+		TEXT("7. Locomotion / Lookdev / HUD / VFX / SeamDiff / 4-Angle Mesh:\n")
+		TEXT("   - `ado.run_mesh_four_angle_data_optics(comp, focus_pt, fwd, 16.0, 'C:/out', 'hero')` (Front/Side/Overhead/UnderView clay+strain strips)\n")
+		TEXT("   - `ado.run_modular_seam_differential_optics(body_comp, face_comp, 384, 'C:/out/seam_diff.png', True)` (VRAM LOD0..3 + ContactShadow/SSS/Spec/BC/Normal attribution)\n")
 		TEXT("   - `ado.run_locomotion_vat_data_optics(skel_comp, anim_seq)`\n")
-		TEXT("   - `ado.run_lumen_lookdev_data_optics(actor)` (3-angle orbit + NaN firefly check)\n")
+		TEXT("   - `ado.run_lumen_lookdev_data_optics(actor)` (4-angle polar orbit incl. Overhead -65 deg + NaN firefly check)\n")
 		TEXT("   - `ado.run_umg_widget_data_optics(widget, 3840, 1080)` or `ado.run_umg_hud_png_data_optics(png_path)`\n")
 		TEXT("   - `ado.run_niagara_vfx_data_optics(vfx_comp)`\n")
 		TEXT("Note: UE Python strips leading 'b' from C++ bool fields (`bPassed` -> `passed`). Always pass forward slashes in `-script=\"C:/.../script.py\"`."),
