@@ -184,14 +184,20 @@ namespace ADO_NS
 	{
 		FString BodyComponentName;
 		FString GarmentComponentName;
+		FString AppliedGarmentStyle = TEXT("custom");
+		int32 SupportSurfaceComponentCount = 1;
 		bool bUsedHardwareRhi = false;
 		bool bPassed = false;
 		bool bDetectedFloatingGarment = false;
+		bool bDetectedUnderbustShrinkWrap = false;
+		bool bDetectedSkirtLampshade = false;
 		FString FailureCode;
 		float CollarRimGapP90Mm = 0.0f;
 		float ShoulderSupportP90Mm = 0.0f;
 		float UpperBackP90Mm = 0.0f;
 		float UpperChestP90Mm = 0.0f;
+		float UnderbustDrapeP50Mm = 0.0f;
+		float SkirtLampshadeP90Mm = 0.0f;
 		int32 TotalPokeThroughVertexCount = 0;
 		int32 TotalSupportHoverVertexCount = 0;
 		TArray<FGarmentZoneFitMetric> ZoneMetrics;

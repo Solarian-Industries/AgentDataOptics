@@ -268,6 +268,53 @@ FADOActorMultiComponentReport UAgentDataOpticsSubsystem::RunActorMultiComponentD
 	return Out;
 }
 
+namespace
+{
+	FADOGarmentFitReport ConvertGarmentFitReport(const ADO_NS::FGarmentFitReport& In)
+	{
+		FADOGarmentFitReport Out;
+		Out.BodyComponentName = In.BodyComponentName;
+		Out.GarmentComponentName = In.GarmentComponentName;
+		Out.AppliedGarmentStyle = In.AppliedGarmentStyle;
+		Out.SupportSurfaceComponentCount = In.SupportSurfaceComponentCount;
+		Out.bUsedHardwareRhi = In.bUsedHardwareRhi;
+		Out.bPassed = In.bPassed;
+		Out.bDetectedFloatingGarment = In.bDetectedFloatingGarment;
+		Out.bDetectedUnderbustShrinkWrap = In.bDetectedUnderbustShrinkWrap;
+		Out.bDetectedSkirtLampshade = In.bDetectedSkirtLampshade;
+		Out.FailureCode = In.FailureCode;
+		Out.CollarRimGapP90Mm = In.CollarRimGapP90Mm;
+		Out.ShoulderSupportP90Mm = In.ShoulderSupportP90Mm;
+		Out.UpperBackP90Mm = In.UpperBackP90Mm;
+		Out.UpperChestP90Mm = In.UpperChestP90Mm;
+		Out.UnderbustDrapeP50Mm = In.UnderbustDrapeP50Mm;
+		Out.SkirtLampshadeP90Mm = In.SkirtLampshadeP90Mm;
+		Out.TotalPokeThroughVertexCount = In.TotalPokeThroughVertexCount;
+		Out.TotalSupportHoverVertexCount = In.TotalSupportHoverVertexCount;
+		Out.CutawayStripPngPath = In.CutawayStripPngPath;
+		Out.SummaryLog = In.SummaryLog;
+		for (const ADO_NS::FGarmentZoneFitMetric& Z : In.ZoneMetrics)
+		{
+			FADOGarmentZoneFitMetric OutZ;
+			OutZ.ZoneName = Z.ZoneName;
+			OutZ.bIsSupportZone = Z.bIsSupportZone;
+			OutZ.SampleVertexCount = Z.SampleVertexCount;
+			OutZ.MinClearanceMm = Z.MinClearanceMm;
+			OutZ.P10ClearanceMm = Z.P10ClearanceMm;
+			OutZ.P50ClearanceMm = Z.P50ClearanceMm;
+			OutZ.P90ClearanceMm = Z.P90ClearanceMm;
+			OutZ.MaxClearanceMm = Z.MaxClearanceMm;
+			OutZ.PokeThroughVertexCount = Z.PokeThroughVertexCount;
+			OutZ.HoveringVertexCount = Z.HoveringVertexCount;
+			OutZ.UpperP90ThresholdMm = Z.UpperP90ThresholdMm;
+			OutZ.bFailedPokeThrough = Z.bFailedPokeThrough;
+			OutZ.bFailedHover = Z.bFailedHover;
+			Out.ZoneMetrics.Add(MoveTemp(OutZ));
+		}
+		return Out;
+	}
+}
+
 FADOGarmentFitReport UAgentDataOpticsSubsystem::RunGarmentFitDataOptics(
 	UPrimitiveComponent* BodyComponent,
 	UPrimitiveComponent* GarmentComponent,
@@ -277,54 +324,27 @@ FADOGarmentFitReport UAgentDataOpticsSubsystem::RunGarmentFitDataOptics(
 	float ShoulderMaxP90Mm,
 	float UpperBackMaxP90Mm,
 	float UpperChestMaxP90Mm,
+	float PokeThroughFloorMm,
+	const FString& GarmentStyle)
+{
+	return ConvertGarmentFitReport(ADO_NS::RunGarmentFitDataOptics(
+		BodyComponent, GarmentComponent, OptionalCutawayStripPngPath, Resolution,
+		CollarMaxP90Mm, ShoulderMaxP90Mm, UpperBackMaxP90Mm, UpperChestMaxP90Mm,
+		PokeThroughFloorMm, GarmentStyle));
+}
+
+FADOGarmentFitReport UAgentDataOpticsSubsystem::RunMultiLayerGarmentFitDataOptics(
+	UPrimitiveComponent* BodyComponent,
+	UPrimitiveComponent* OuterGarmentComponent,
+	const TArray<UPrimitiveComponent*>& AdditionalSupportComponents,
+	const FString& OptionalCutawayStripPngPath,
+	int32 Resolution,
+	const FString& GarmentStyle,
 	float PokeThroughFloorMm)
 {
-	const ADO_NS::FGarmentFitReport In = ADO_NS::RunGarmentFitDataOptics(
-		BodyComponent,
-		GarmentComponent,
-		OptionalCutawayStripPngPath,
-		Resolution,
-		CollarMaxP90Mm,
-		ShoulderMaxP90Mm,
-		UpperBackMaxP90Mm,
-		UpperChestMaxP90Mm,
-		PokeThroughFloorMm);
-
-	FADOGarmentFitReport Out;
-	Out.BodyComponentName = In.BodyComponentName;
-	Out.GarmentComponentName = In.GarmentComponentName;
-	Out.bUsedHardwareRhi = In.bUsedHardwareRhi;
-	Out.bPassed = In.bPassed;
-	Out.bDetectedFloatingGarment = In.bDetectedFloatingGarment;
-	Out.FailureCode = In.FailureCode;
-	Out.CollarRimGapP90Mm = In.CollarRimGapP90Mm;
-	Out.ShoulderSupportP90Mm = In.ShoulderSupportP90Mm;
-	Out.UpperBackP90Mm = In.UpperBackP90Mm;
-	Out.UpperChestP90Mm = In.UpperChestP90Mm;
-	Out.TotalPokeThroughVertexCount = In.TotalPokeThroughVertexCount;
-	Out.TotalSupportHoverVertexCount = In.TotalSupportHoverVertexCount;
-	Out.CutawayStripPngPath = In.CutawayStripPngPath;
-	Out.SummaryLog = In.SummaryLog;
-
-	for (const ADO_NS::FGarmentZoneFitMetric& Z : In.ZoneMetrics)
-	{
-		FADOGarmentZoneFitMetric OutZ;
-		OutZ.ZoneName = Z.ZoneName;
-		OutZ.bIsSupportZone = Z.bIsSupportZone;
-		OutZ.SampleVertexCount = Z.SampleVertexCount;
-		OutZ.MinClearanceMm = Z.MinClearanceMm;
-		OutZ.P10ClearanceMm = Z.P10ClearanceMm;
-		OutZ.P50ClearanceMm = Z.P50ClearanceMm;
-		OutZ.P90ClearanceMm = Z.P90ClearanceMm;
-		OutZ.MaxClearanceMm = Z.MaxClearanceMm;
-		OutZ.PokeThroughVertexCount = Z.PokeThroughVertexCount;
-		OutZ.HoveringVertexCount = Z.HoveringVertexCount;
-		OutZ.UpperP90ThresholdMm = Z.UpperP90ThresholdMm;
-		OutZ.bFailedPokeThrough = Z.bFailedPokeThrough;
-		OutZ.bFailedHover = Z.bFailedHover;
-		Out.ZoneMetrics.Add(MoveTemp(OutZ));
-	}
-	return Out;
+	return ConvertGarmentFitReport(ADO_NS::RunGarmentFitDataOptics(
+		BodyComponent, OuterGarmentComponent, OptionalCutawayStripPngPath, Resolution,
+		18.0f, 14.0f, 22.0f, 28.0f, PokeThroughFloorMm, GarmentStyle, AdditionalSupportComponents));
 }
 
 FADOClothSettleDeltaReport UAgentDataOpticsSubsystem::RunClothSettleDeltaOptics(
@@ -1062,7 +1082,8 @@ FString UAgentDataOpticsSubsystem::GetAgentCapabilitiesJson() const
 	Lenses.Add(MakeLens(TEXT("run_mesh_data_optics"), TEXT("Single-component GPU SkinCache VRAM + G-Buffer fold/divergence/WorldGrid check"), TEXT("cm focus, mm divergence, deg creases"), TEXT("WORLD_GRID_FALLBACK_MATERIAL")));
 	Lenses.Add(MakeLens(TEXT("run_animation_data_optics"), TEXT("Time-sweep GPU SkinCache validation across AnimSequence keyframes"), TEXT("sec time, mm divergence"), TEXT("SKINNING_DIVERGENCE")));
 	Lenses.Add(MakeLens(TEXT("run_actor_multi_component_data_optics"), TEXT("Deep 25cm Z-stack poke-through + floating hover + modular Body<->Face seam cracks"), TEXT("cm search depth, mm signed clearance"), TEXT("UE_MULTI_COMP_HOVERING_GARMENT, UE_MULTI_COMP_POKE_THROUGH")));
-	Lenses.Add(MakeLens(TEXT("run_garment_fit_data_optics"), TEXT("Two-sided 7-zone 3D garment clearance + open collar-rim loop + 4-panel Tailor's Cutaway PNG"), TEXT("mm signed clearance"), TEXT("GARMENT_FLOATING_AND_POKE_THROUGH, GARMENT_COLLAR_FLOATING_GAP, GARMENT_SHOULDER_FLOATING_GAP, GARMENT_SUPPORT_ZONE_HOVER, GARMENT_SKIN_POKE_THROUGH")));
+	Lenses.Add(MakeLens(TEXT("run_garment_fit_data_optics"), TEXT("Two-sided 7-zone 3D garment clearance + open collar-rim loop + GarmentStyle presets (fitted|tunic|robe|cape|custom) + underbust/lampshade checks + 4-panel Tailor's Cutaway PNG"), TEXT("mm signed clearance"), TEXT("GARMENT_FLOATING_AND_POKE_THROUGH, COLLAR_RING_HOVER, GARMENT_FLOATING_SHOULDERS, GARMENT_FLOATING_SUPPORT_ZONE, GARMENT_BODY_POKE_THROUGH, GARMENT_SKIRT_LAMPSHADE_BALLOON")));
+	Lenses.Add(MakeLens(TEXT("run_multi_layer_garment_fit_data_optics"), TEXT("Multi-layer 3D garment clearance measuring an outer garment (coat/bodice/armor) against the union of body + inner garment support components"), TEXT("mm signed clearance"), TEXT("GARMENT_FLOATING_AND_POKE_THROUGH, COLLAR_RING_HOVER, GARMENT_FLOATING_SHOULDERS, GARMENT_FLOATING_SUPPORT_ZONE, GARMENT_BODY_POKE_THROUGH, GARMENT_SKIRT_LAMPSHADE_BALLOON")));
 	Lenses.Add(MakeLens(TEXT("run_cloth_settle_delta_optics"), TEXT("Pre-sim vs post-sim Chaos Cloth collider inflation hover & frozen cloth check"), TEXT("mm delta, substeps"), TEXT("COLLIDER_CAPSULE_INFLATION_HOVER, FROZEN_RIGID_CLOTH_SIM")));
 	Lenses.Add(MakeLens(TEXT("run_contour_and_symmetry_data_optics"), TEXT("Silhouette peaks, true 3D mirrored-surface asymmetry, Face Laplacian lumpiness & 512px Face ROI Glossy Matcap strip"), TEXT("cm heights/widths, mm 3D asymmetry & roughness"), TEXT("FACE_SKIN_LUMPINESS, FACE_3D_MIRROR_ASYMMETRY")));
 	Lenses.Add(MakeLens(TEXT("inspect_groom_data_optics"), TEXT("Niagara HairStrands VRAM control points + differential hair pass + headgear poke-through"), TEXT("cm step, mm poke/compression"), TEXT("GROOM_EXPLODED_STRANDS, GROOM_HEADGEAR_POKE")));
@@ -1090,9 +1111,10 @@ FString UAgentDataOpticsSubsystem::GetAgentQuickstartGuide() const
 		TEXT("# AgentDataOptics Quickstart (UE %s | RHI=%s)\n")
 		TEXT("1. Subsystem: `ado = unreal.get_editor_subsystem(unreal.AgentDataOpticsSubsystem)`\n")
 		TEXT("2. Inspect live JSON capabilities: `ado.get_agent_capabilities_json()`\n")
-		TEXT("3. Garment Fit + Cutaway PNG:\n")
-		TEXT("   `rep = ado.run_garment_fit_data_optics(body_comp, garment_comp, 'C:/out/cutaway.png')`\n")
-		TEXT("   Check `rep.passed`, `rep.failure_code`, `rep.collar_rim_gap_p90_mm`, `rep.hovering_vertex_count`, `rep.poke_through_vertex_count`.\n")
+		TEXT("3. Garment Fit + Cutaway PNG (GarmentStyle: 'fitted'|'tunic'|'robe'|'cape'|'custom'):\n")
+		TEXT("   `rep = ado.run_garment_fit_data_optics(body_comp, garment_comp, 'C:/out/cutaway.png', 384, 18.0, 14.0, 22.0, 28.0, -1.0, 'tunic')`\n")
+		TEXT("   Multi-layer (coat over shirt + body): `ado.run_multi_layer_garment_fit_data_optics(body_comp, coat_comp, [shirt_comp], 'C:/out/multi.png', 384, 'fitted')`\n")
+		TEXT("   Check `rep.passed`, `rep.failure_code`, `rep.collar_rim_gap_p90_mm`, `rep.underbust_drape_p50_mm`, `rep.skirt_lampshade_p90_mm`, `rep.total_support_hover_vertex_count`, `rep.total_poke_through_vertex_count`.\n")
 		TEXT("4. Cloth Settle (collider hover / frozen sim): `ado.run_cloth_settle_delta_optics(body_comp, cloth_comp)`\n")
 		TEXT("5. Face Symmetry, Lumpiness & Glossy Matcap Strip: `ado.run_contour_and_symmetry_data_optics(actor, 384, 'C:/out/contour.png', 'C:/out/face_matcap.png', 512)`\n")
 		TEXT("6. Level Grounding: `ado.run_level_grounding_data_optics(world, actors, 15.0, 25.0, 200.0, 'C:/out/ground.png')`\n")

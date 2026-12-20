@@ -158,6 +158,21 @@ bool FADOGarmentFitTwoSidedTest::RunTest(const FString& Parameters)
 	TestFalse(TEXT("Poking dress (-8mm) fails two-sided fit check"), PokeReport.bPassed);
 	TestTrue(TEXT("Poking dress reports > 0 poke-through vertices"), PokeReport.TotalPokeThroughVertexCount > 0);
 
+	// Case 4: Style presets ("fitted" vs "tunic" underbust shrink-wrap check)
+	const ADO_NS::FGarmentFitReport TunicTight = ADO_NS::RunGarmentFitDataOptics(BodyComp, SnugDress, TEXT(""), 256, 18.0f, 14.0f, 22.0f, 28.0f, -1.0f, TEXT("tunic"));
+	TestEqual(TEXT("Tunic preset applied"), TunicTight.AppliedGarmentStyle, FString(TEXT("tunic")));
+	TestTrue(TEXT("Skin-tight +6mm garment flags underbust shrink-wrap under tunic style"), TunicTight.bDetectedUnderbustShrinkWrap);
+
+	// Case 5: Multi-layer outfit (outer coat at +18mm over body, +6mm over inner tunic at +12mm)
+	UDynamicMeshComponent* InnerTunic = ADOTestHelpers::AttachCylinder(Host, TEXT("Inner_Tunic"), 19.2, 40.0, 140.0, false);
+	UDynamicMeshComponent* OuterCoat = ADOTestHelpers::AttachCylinder(Host, TEXT("Outer_Coat"), 19.8, 40.0, 140.0, false);
+	const ADO_NS::FGarmentFitReport CoatVsBodyOnly = ADO_NS::RunGarmentFitDataOptics(BodyComp, OuterCoat, TEXT(""), 256, 12.0f, 14.0f, 18.0f, 18.0f, -1.0f, TEXT("fitted"));
+	TestFalse(TEXT("Outer coat fails fitted hover against bare body alone"), CoatVsBodyOnly.bPassed);
+	const TArray<UPrimitiveComponent*> ExtraSupports = { InnerTunic };
+	const ADO_NS::FGarmentFitReport CoatMultiLayer = ADO_NS::RunGarmentFitDataOptics(BodyComp, OuterCoat, TEXT(""), 256, 12.0f, 14.0f, 18.0f, 18.0f, -1.0f, TEXT("fitted"), ExtraSupports);
+	TestEqual(TEXT("Multi-layer garment fit used 2 support surfaces"), CoatMultiLayer.SupportSurfaceComponentCount, 2);
+	TestTrue(TEXT("Outer coat passes fitted check against body + inner tunic union"), CoatMultiLayer.bPassed);
+
 	return true;
 }
 

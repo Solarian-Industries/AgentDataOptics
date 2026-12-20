@@ -355,6 +355,14 @@ struct AGENTDATAOPTICSEDITOR_API FADOGarmentFitReport
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
 	FString GarmentComponentName;
 
+	/** Applied garment fit preset ("custom", "fitted", "tunic", "robe", or "cape"). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	FString AppliedGarmentStyle = TEXT("custom");
+
+	/** Number of support surface components combined into the 3D collision grid (1 = body only; >1 = multi-layer inner garment + body union). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	int32 SupportSurfaceComponentCount = 1;
+
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
 	bool bUsedHardwareRhi = false;
 
@@ -363,6 +371,14 @@ struct AGENTDATAOPTICSEDITOR_API FADOGarmentFitReport
 
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
 	bool bDetectedFloatingGarment = false;
+
+	/** True when an unbelted tunic/robe hugs the underbust tighter than natural gravity drape (shrink-wrap warning). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	bool bDetectedUnderbustShrinkWrap = false;
+
+	/** True when the skirt zone balloons rigidly beyond the style's lampshade p90 bound (mm). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	bool bDetectedSkirtLampshade = false;
 
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
 	FString FailureCode;
@@ -378,6 +394,14 @@ struct AGENTDATAOPTICSEDITOR_API FADOGarmentFitReport
 
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
 	float UpperChestP90Mm = 0.0f;
+
+	/** Median anterior underbust clearance (mm) used for tunic/robe drape vs. shrink-wrap checks. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	float UnderbustDrapeP50Mm = 0.0f;
+
+	/** 90th-percentile lower skirt-drape clearance (mm) used for lampshade ballooning detection. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	float SkirtLampshadeP90Mm = 0.0f;
 
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
 	int32 TotalPokeThroughVertexCount = 0;

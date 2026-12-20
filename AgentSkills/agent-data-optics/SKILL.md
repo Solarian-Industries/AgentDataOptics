@@ -30,7 +30,7 @@ guide_md  = ado.get_agent_quickstart_guide()    # concise copy-paste cheat-sheet
 | **Mesh & SkinCache** | `run_mesh_data_optics(...)`, `run_animation_data_optics(...)`, `render_data_optics_diagnostic_strip(...)` | `WORLD_GRID_FALLBACK_MATERIAL` |
 | **Showcase Capture** | `capture_full_detail_showcase_screenshot(world, png, loc, rot, ...)` | *(sync PSO + VT mip-0 convergence)* |
 | **Multi-Component** | `run_actor_multi_component_data_optics(actor, 384, True, strip_png, 25.0, 22.0)` | `UE_MULTI_COMP_HOVERING_GARMENT`, `UE_MULTI_COMP_POKE_THROUGH` |
-| **Garment Fit (Two-Sided)** | `run_garment_fit_data_optics(body_comp, garment_comp, cutaway_png)` | `GARMENT_FLOATING_AND_POKE_THROUGH`, `GARMENT_COLLAR_FLOATING_GAP`, `GARMENT_SHOULDER_FLOATING_GAP`, `GARMENT_SUPPORT_ZONE_HOVER`, `GARMENT_SKIN_POKE_THROUGH` |
+| **Garment Fit (Two-Sided)** | `run_garment_fit_data_optics(body_comp, garment_comp, cutaway_png, ..., garment_style="fitted")`, `run_multi_layer_garment_fit_data_optics(body_comp, outer_comp, [inner_comp], cutaway_png, 384, "fitted")` | `GARMENT_FLOATING_AND_POKE_THROUGH`, `COLLAR_RING_HOVER`, `GARMENT_FLOATING_SHOULDERS`, `GARMENT_FLOATING_SUPPORT_ZONE`, `GARMENT_BODY_POKE_THROUGH`, `GARMENT_SKIRT_LAMPSHADE_BALLOON` *(plus `underbust_drape_p50_mm` / `detected_underbust_shrink_wrap`)* |
 | **Cloth Settle Delta** | `run_cloth_settle_delta_optics(body_comp, cloth_comp)` | `COLLIDER_CAPSULE_INFLATION_HOVER`, `FROZEN_RIGID_CLOTH_SIM` |
 | **Contour & Face ROI** | `run_contour_and_symmetry_data_optics(target, 384, strip_png, face_matcap_png, 512)` | Check `face3d_mirror_asymmetry_p95_mm`, `face_laplacian_roughness_p90_mm`, `surface3d_mirror_asymmetry_p95_mm` |
 | **Groom / HairStrands** | `inspect_groom_data_optics(groom_comp, helmet_comp, 384, strip_png)` | Check `exploded_strand_segment_count`, `headgear_exterior_poke_through_point_count`, `hair_material_valid` |
@@ -43,8 +43,11 @@ guide_md  = ado.get_agent_quickstart_guide()    # concise copy-paste cheat-sheet
 | **Optional Tier-2/3 Bridge** | `run_external_learned_character_optics(...)`, `build_blind_critic_packet(...)`, `route_data_optics_escalation(...)` | Routes: `SHIP` (0), `FIX_DOWNSTREAM` (1), `REJECT_UPSTREAM_REROLL` (3), `ESCALATE_BLIND_CRITIC` (4); pass `state_file_path` to enforce max-2-iteration cap |
 
 ## 4. Canonical Character + Outfit QA Workflow
-1. Run `run_garment_fit_data_optics(body_comp, garment_comp, cutaway_png)` → verify `passed == True`, `collar_rim_gap_p90_mm <= 18.0`, `poke_through_vertex_count == 0`, and inspect the 4-panel Tailor's Cutaway PNG.
+1. Run `run_garment_fit_data_optics(body_comp, garment_comp, cutaway_png, 384, 18.0, 14.0, 22.0, 28.0, -1.0, "fitted")` (or `"tunic"` / `"robe"` / `"cape"`; for layered outfits like a coat over a shirt, call `run_multi_layer_garment_fit_data_optics(body_comp, coat_comp, [shirt_comp], cutaway_png, 384, "fitted")`) → verify `passed == True`, `collar_rim_gap_p90_mm <= 18.0`, `total_poke_through_vertex_count == 0`, `total_support_hover_vertex_count == 0`, no `GARMENT_SKIRT_LAMPSHADE_BALLOON` or underbust shrink-wrap, and inspect the 4-panel Tailor's Cutaway PNG.
 2. Run `run_cloth_settle_delta_optics(body_comp, cloth_comp)` → verify no `COLLIDER_CAPSULE_INFLATION_HOVER` or `FROZEN_RIGID_CLOTH_SIM`.
 3. Run `run_actor_multi_component_data_optics(actor, 384, True, multi_png)` → verify `total_screen_space_poke_through_pixels == 0`, `total_hovering_floating_pixels == 0`, and clean Body↔Face modular seam.
 4. Run `run_contour_and_symmetry_data_optics(actor, 384, contour_png, face_matcap_png, 512)` → verify `face3d_mirror_asymmetry_p95_mm` & `face_laplacian_roughness_p90_mm` and visually inspect the 512 px Glossy Matcap strip.
 5. If paired with `GameAssetPipeline`, call `build_blind_critic_packet(...)` + `route_data_optics_escalation(..., state_file_path=..., max_fix_iterations=2)` so a zero-history critic confirms before shipping and downstream fixes stop after 2 attempts.
+
+## 5. Repeatable Live Hardware-RHI (D3D12) GPU Test Suite
+Run `python tools/run_live_d3d12_tests.py --uproject "Path/To/YourProject.uproject" --out-dir "C:/tmp/ado_live_gpu"` to verify live GPU G-Buffers, multi-layer garment fit + Tailor's Cutaway PNGs, Glossy Face ROI Matcap, 3-angle Lumen Lookdev, Level Grounding, 32:9 HUD WCAG, and differential HDR VFX under `-AllowCommandletRendering`.

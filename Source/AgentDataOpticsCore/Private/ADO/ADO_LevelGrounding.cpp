@@ -338,7 +338,7 @@ namespace ADO_NS
 
 		if (!OptionalDiagnosticStripPngPath.IsEmpty() && Report.ActorMetrics.Num() > 0)
 		{
-			const int32 W = 768;
+			const int32 W = 1080;
 			const int32 RowH = 26;
 			const int32 H = FMath::Clamp(72 + Report.ActorMetrics.Num() * RowH, 160, 1024);
 			TArray<FColor> Canvas;

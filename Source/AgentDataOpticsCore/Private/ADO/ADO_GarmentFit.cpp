@@ -73,12 +73,16 @@ namespace ADO_NS
 			TMap<FIntVector, TArray<int32>> Cells;
 			double CellSizeCm = 5.0;
 
-			void Build(const FActualGpuMeshReadbackData& BodyGeom, double InCellSizeCm = 5.0)
+			void Reset(double InCellSizeCm = 5.0)
 			{
 				CellSizeCm = FMath::Max(InCellSizeCm, 1.0);
 				Tris.Reset();
 				Cells.Reset();
-				Tris.Reserve(BodyGeom.Indices.Num() / 3);
+			}
+
+			void AddMesh(const FActualGpuMeshReadbackData& BodyGeom)
+			{
+				Tris.Reserve(Tris.Num() + BodyGeom.Indices.Num() / 3);
 
 				for (int32 t = 0; t + 2 < BodyGeom.Indices.Num(); t += 3)
 				{
@@ -123,6 +127,12 @@ namespace ADO_NS
 						}
 					}
 				}
+			}
+
+			void Build(const FActualGpuMeshReadbackData& BodyGeom, double InCellSizeCm = 5.0)
+			{
+				Reset(InCellSizeCm);
+				AddMesh(BodyGeom);
 			}
 
 			FIntVector ToCell(const FVector& P) const
@@ -281,6 +291,16 @@ namespace ADO_NS
 			const FVector BodySize = BodyBounds.GetSize();
 			const double BodyHeight = FMath::Max(BodySize.Z, 40.0);
 			const double BodyHalfWidth = FMath::Max(FMath::Max(BodySize.X, BodySize.Y) * 0.5, 15.0);
+			double UnionHalfWidth = BodyHalfWidth;
+			double UnionHeight = BodyHeight;
+			for (const FVector& GP : GarmentGeom.WorldPositions)
+			{
+				const FVector Rel = GP - BodyCenter;
+				UnionHalfWidth = FMath::Max(UnionHalfWidth, FMath::Max(FMath::Abs(Rel.X), FMath::Abs(Rel.Y)));
+				UnionHeight = FMath::Max(UnionHeight, FMath::Abs(Rel.Z) * 2.0);
+			}
+			const double FitHalfWidth = FMath::Clamp(UnionHalfWidth, BodyHalfWidth, BodyHalfWidth * 3.5);
+			const double FitHeight = FMath::Clamp(UnionHeight, BodyHeight, BodyHeight * 1.6);
 
 			struct FSliceSpec
 			{
@@ -304,8 +324,8 @@ namespace ADO_NS
 					LateralAxis,
 					ForwardAxis,
 					UpAxis,
-					BodyHeight * 0.65,
-					BodyHeight * 1.08,
+					FMath::Max(FitHeight * 0.65, FitHalfWidth * 2.3),
+					FitHeight * 1.08,
 					BodyCenter
 				},
 				{
@@ -314,8 +334,8 @@ namespace ADO_NS
 					LateralAxis,
 					ForwardAxis,
 					UpAxis,
-					BodyHeight * 0.65,
-					BodyHeight * 1.08,
+					FMath::Max(FitHeight * 0.65, FitHalfWidth * 2.3),
+					FitHeight * 1.08,
 					BodyCenter + LateralAxis * ShoulderOffsetLat
 				},
 				{
@@ -324,8 +344,8 @@ namespace ADO_NS
 					ForwardAxis,
 					LateralAxis,
 					UpAxis,
-					BodyHeight * 0.78,
-					BodyHeight * 1.08,
+					FMath::Max(FitHeight * 0.78, FitHalfWidth * 2.3),
+					FitHeight * 1.08,
 					BodyCenter
 				},
 				{
@@ -334,9 +354,34 @@ namespace ADO_NS
 					UpAxis,
 					LateralAxis,
 					ForwardAxis,
-					BodyHalfWidth * 2.4,
-					BodyHalfWidth * 2.4,
+					FitHalfWidth * 2.35,
+					FitHalfWidth * 2.35,
 					UpperTorsoFocus
+				}
+			};
+
+			auto DrawClippedLineInPanel = [&](int32 PanelX0, int32 PanelY0, int32 PanelX1, int32 PanelY1, int32 x0, int32 y0, int32 x1, int32 y1, const FColor& Col, int32 Thickness)
+			{
+				const int32 Steps = FMath::Max(FMath::Abs(x1 - x0), FMath::Abs(y1 - y0));
+				const int32 R = FMath::Max(0, Thickness / 2);
+				for (int32 s = 0; s <= Steps; ++s)
+				{
+					const float t = (Steps > 0) ? (static_cast<float>(s) / static_cast<float>(Steps)) : 0.0f;
+					const int32 cx = FMath::RoundToInt(FMath::Lerp(static_cast<float>(x0), static_cast<float>(x1), t));
+					const int32 cy = FMath::RoundToInt(FMath::Lerp(static_cast<float>(y0), static_cast<float>(y1), t));
+					for (int32 dy = -R; dy <= R; ++dy)
+					{
+						const int32 py = cy + dy;
+						if (py < PanelY0 || py > PanelY1) continue;
+						for (int32 dx = -R; dx <= R; ++dx)
+						{
+							const int32 px = cx + dx;
+							if (px >= PanelX0 && px <= PanelX1)
+							{
+								Canvas[py * TotalW + px] = Col;
+							}
+						}
+					}
 				}
 			};
 
@@ -344,6 +389,10 @@ namespace ADO_NS
 			{
 				const int32 BaseX = Pad + PanelIdx * (PanelW + Pad);
 				const int32 BaseY = HeaderH;
+				const int32 ClipX0 = BaseX + 1;
+				const int32 ClipY0 = BaseY + 1;
+				const int32 ClipX1 = BaseX + PanelW - 2;
+				const int32 ClipY1 = BaseY + PanelH - 2;
 
 				auto ToPx = [&](const FVector& WPos, int32& OutX, int32& OutY)
 				{
@@ -375,7 +424,7 @@ namespace ADO_NS
 						const bool bSup = GarmentIsSupport.IsValidIndex(I0) && (GarmentIsSupport[I0] || GarmentIsSupport[I1] || GarmentIsSupport[I2]);
 						Col = ColorFromSignedClearanceMm(AvgClear, bSup, 18.0f);
 					}
-					DrawLineSegment(Canvas, TotalW, TotalH, x0, y0, x1, y1, Col, bIsGarment ? 3 : 2);
+					DrawClippedLineInPanel(ClipX0, ClipY0, ClipX1, ClipY1, x0, y0, x1, y1, Col, bIsGarment ? 3 : 2);
 				}
 			};
 
@@ -430,13 +479,51 @@ namespace ADO_NS
 		float ShoulderMaxP90Mm,
 		float UpperBackMaxP90Mm,
 		float UpperChestMaxP90Mm,
-		float PokeThroughFloorMm)
+		float PokeThroughFloorMm,
+		const FString& GarmentStyle,
+		const TArray<UPrimitiveComponent*>& OptionalAdditionalSupportComponents)
 	{
 		FGarmentFitReport Report;
 		if (!BodyComponent || !GarmentComponent)
 		{
 			Report.SummaryLog = TEXT("[AgentDataOptics — GarmentFit] Failed: BodyComponent or GarmentComponent is null.");
 			return Report;
+		}
+
+		// Apply calibrated Blender garment_fit_optics.py style presets when requested
+		const FString StyleLower = GarmentStyle.IsEmpty() ? TEXT("custom") : GarmentStyle.ToLower();
+		Report.AppliedGarmentStyle = StyleLower;
+		float EffCollarMax = CollarMaxP90Mm;
+		float EffShoulderMax = ShoulderMaxP90Mm;
+		float EffUpperBackMax = UpperBackMaxP90Mm;
+		float EffUpperChestMax = UpperChestMaxP90Mm;
+		float EffSleevesMax = 55.0f;
+		float EffWaistHipsMax = 70.0f;
+		float EffSkirtLampshadeMax = 240.0f;
+		float UnderbustMinDrapeP50Mm = -1.0f; // disabled unless tunic/robe
+		bool bUpperChestIsSupport = true;
+
+		if (StyleLower == TEXT("fitted"))
+		{
+			EffCollarMax = 12.0f; EffShoulderMax = 14.0f; EffUpperBackMax = 18.0f; EffUpperChestMax = 18.0f;
+			EffSleevesMax = 25.0f; EffWaistHipsMax = 35.0f; EffSkirtLampshadeMax = 140.0f;
+		}
+		else if (StyleLower == TEXT("tunic"))
+		{
+			EffCollarMax = 12.0f; EffShoulderMax = 14.0f; EffUpperBackMax = 20.0f; EffUpperChestMax = 20.0f;
+			EffSleevesMax = 45.0f; EffWaistHipsMax = 70.0f; EffSkirtLampshadeMax = 220.0f;
+			UnderbustMinDrapeP50Mm = 12.0f;
+		}
+		else if (StyleLower == TEXT("robe"))
+		{
+			EffCollarMax = 15.0f; EffShoulderMax = 16.0f; EffUpperBackMax = 28.0f; EffUpperChestMax = 28.0f;
+			EffSleevesMax = 80.0f; EffWaistHipsMax = 120.0f; EffSkirtLampshadeMax = 300.0f;
+			UnderbustMinDrapeP50Mm = 15.0f;
+		}
+		else if (StyleLower == TEXT("cape"))
+		{
+			EffCollarMax = 15.0f; EffShoulderMax = 18.0f; EffUpperBackMax = 30.0f; EffUpperChestMax = 300.0f;
+			bUpperChestIsSupport = false; EffSkirtLampshadeMax = 400.0f;
 		}
 
 		FGCObjectScopeGuard BodyGuard(BodyComponent);
@@ -447,6 +534,15 @@ namespace ADO_NS
 		FCaptureSession Session(BodyComponent->GetWorld(), FMath::Clamp(Resolution, 128, 1024));
 		Report.bUsedHardwareRhi = Session.HasHardwareRhi();
 		TArray<UPrimitiveComponent*> Comps = { BodyComponent, GarmentComponent };
+		TArray<UPrimitiveComponent*> ValidExtraSupports;
+		for (UPrimitiveComponent* Extra : OptionalAdditionalSupportComponents)
+		{
+			if (Extra && Extra != BodyComponent && Extra != GarmentComponent)
+			{
+				Comps.AddUnique(Extra);
+				ValidExtraSupports.AddUnique(Extra);
+			}
+		}
 		Session.PrepareFrameForComponents(Comps);
 
 		const FActualGpuMeshReadbackData* BodyGeom = Session.GetOrReadGeometry(BodyComponent);
@@ -492,10 +588,22 @@ namespace ADO_NS
 			}
 		}
 
-		// Build 3D uniform grid over body triangles
+		// Build 3D uniform grid over body + optional inner-garment support triangles (multi-layer outfits)
 		GarmentFitInternal::FBodyTriGrid BodyGrid;
 		const double BodyHeight = FMath::Max(BodyBounds.GetSize().Z, 20.0);
 		BodyGrid.Build(*BodyGeom, FMath::Clamp(BodyHeight / 32.0, 2.0, 8.0));
+		Report.SupportSurfaceComponentCount = 1;
+		for (UPrimitiveComponent* Extra : ValidExtraSupports)
+		{
+			if (const FActualGpuMeshReadbackData* ExtraGeom = Session.GetOrReadGeometry(Extra))
+			{
+				if (ExtraGeom->WorldPositions.Num() > 0 && ExtraGeom->Indices.Num() >= 3)
+				{
+					BodyGrid.AddMesh(*ExtraGeom);
+					++Report.SupportSurfaceComponentCount;
+				}
+			}
+		}
 
 		// Identify 3D open-boundary rim vertices on the garment (edges referenced by only 1 triangle using welded position keys)
 		auto QuantizePosKey = [](const FVector& P) -> FIntVector
@@ -572,13 +680,14 @@ namespace ADO_NS
 			TEXT("CollarRim"), TEXT("Shoulders"), TEXT("UpperBack"), TEXT("UpperChest"),
 			TEXT("Sleeves"), TEXT("WaistHips"), TEXT("SkirtDrape")
 		};
-		const bool ZoneIsSupport[Zone_Count] = { true, true, true, true, false, false, false };
+		const bool ZoneIsSupport[Zone_Count] = { true, true, true, bUpperChestIsSupport, false, false, false };
 		const float ZoneUpperP90Mm[Zone_Count] = {
-			CollarMaxP90Mm, ShoulderMaxP90Mm, UpperBackMaxP90Mm, UpperChestMaxP90Mm,
-			55.0f, 70.0f, 300.0f
+			EffCollarMax, EffShoulderMax, EffUpperBackMax, EffUpperChestMax,
+			EffSleevesMax, EffWaistHipsMax, EffSkirtLampshadeMax
 		};
 
 		TArray<float> ZoneSamples[Zone_Count];
+		TArray<float> UnderbustSamples;
 		TArray<float> GarmentClearanceMm;
 		TArray<bool> GarmentIsSupport;
 		GarmentClearanceMm.Init(0.0f, GarmentGeom->WorldPositions.Num());
@@ -601,6 +710,12 @@ namespace ADO_NS
 			const double LatAbs = FMath::Abs(FVector::DotProduct(Rel, LateralAxis));
 			const double FwdProj = FVector::DotProduct(Rel, ForwardAxis);
 			const bool bIsBoundary = OrigToWelded.IsValidIndex(v) && BoundaryWeldedIds.Contains(OrigToWelded[v]);
+
+			// Track anterior underbust band (ZFrac in [0.58, 0.67], anterior torso) for shrink-wrap vs drape sanity
+			if (ZFrac >= 0.58 && ZFrac <= 0.67 && FwdProj > 0.0 && LatAbs <= TorsoHalfWidth * 0.95)
+			{
+				UnderbustSamples.Add(SignedMm);
+			}
 
 			EZoneIdx Zone = Zone_WaistHips;
 			if (ZFrac >= 0.77 && bIsBoundary && LatAbs <= TorsoHalfWidth * 1.15)
@@ -673,12 +788,30 @@ namespace ADO_NS
 			if (z == Zone_Shoulders) Report.ShoulderSupportP90Mm = ZM.P90ClearanceMm;
 			if (z == Zone_UpperBack) Report.UpperBackP90Mm = ZM.P90ClearanceMm;
 			if (z == Zone_UpperChest) Report.UpperChestP90Mm = ZM.P90ClearanceMm;
+			if (z == Zone_SkirtDrape)
+			{
+				Report.SkirtLampshadeP90Mm = ZM.P90ClearanceMm;
+				if (ZM.SampleVertexCount >= 20 && ZM.P90ClearanceMm > EffSkirtLampshadeMax)
+				{
+					Report.bDetectedSkirtLampshade = true;
+				}
+			}
 
 			if (ZM.bFailedHover)
 			{
 				Report.bDetectedFloatingGarment = true;
 			}
 			Report.ZoneMetrics.Add(ZM);
+		}
+
+		if (UnderbustSamples.Num() >= 12)
+		{
+			UnderbustSamples.Sort();
+			Report.UnderbustDrapeP50Mm = GarmentFitInternal::QuantileSorted(UnderbustSamples, 0.50f);
+			if (UnderbustMinDrapeP50Mm > 0.0f && Report.UnderbustDrapeP50Mm < UnderbustMinDrapeP50Mm)
+			{
+				Report.bDetectedUnderbustShrinkWrap = true;
+			}
 		}
 
 		// Determine verdict & actionable failure code
@@ -691,14 +824,19 @@ namespace ADO_NS
 		else if (Report.bDetectedFloatingGarment)
 		{
 			Report.bPassed = false;
-			if (Report.CollarRimGapP90Mm > CollarMaxP90Mm) Report.FailureCode = TEXT("COLLAR_RING_HOVER");
-			else if (Report.ShoulderSupportP90Mm > ShoulderMaxP90Mm) Report.FailureCode = TEXT("GARMENT_FLOATING_SHOULDERS");
+			if (Report.CollarRimGapP90Mm > EffCollarMax) Report.FailureCode = TEXT("COLLAR_RING_HOVER");
+			else if (Report.ShoulderSupportP90Mm > EffShoulderMax) Report.FailureCode = TEXT("GARMENT_FLOATING_SHOULDERS");
 			else Report.FailureCode = TEXT("GARMENT_FLOATING_SUPPORT_ZONE");
 		}
 		else if (bHasPoke)
 		{
 			Report.bPassed = false;
 			Report.FailureCode = TEXT("GARMENT_BODY_POKE_THROUGH");
+		}
+		else if (Report.bDetectedSkirtLampshade)
+		{
+			Report.bPassed = false;
+			Report.FailureCode = TEXT("GARMENT_SKIRT_LAMPSHADE_BALLOON");
 		}
 		else
 		{

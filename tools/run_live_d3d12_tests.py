@@ -1,0 +1,143 @@
+#!/usr/bin/env python3
+"""Repeatable live-D3D12 / Hardware-RHI GPU test runner for AgentDataOptics.
+
+Runs `tools/ue_live_d3d12_optics_suite.py` inside Unreal Editor Commandlet mode with
+`-AllowCommandletRendering` (real D3D12/Vulkan/Metal GPU RHI — NOT `-NullRHI`), exercising:
+  - Runtime self-discovery (`GetAgentCapabilitiesJson` / `GetAgentQuickstartGuide`)
+  - Real GPU `RTF_RGBA32f` G-Buffer AOVs (`RunMeshDataOptics`)
+  - Two-sided 3D Garment Fit + `GarmentStyle` presets + Multi-Layer Support (`RunMultiLayerGarmentFitDataOptics`)
+    + 4-panel Tailor's Cutaway PNG generation
+  - 3D Mirrored Surface Symmetry + 512px 4-view Glossy Face ROI Matcap PNG (`RunContourAndSymmetryDataOptics`)
+  - 3-Angle Orbit Lumen Lookdev GPU Audit + NaN Firefly Guard (`RunLumenLookdevDataOptics`)
+  - Multi-Footprint Level Grounding (`RunLevelGroundingDataOptics`)
+  - Ultrawide 32:9 Safe-Zone & Local Panel-vs-Text WCAG HUD Check (`RunUmgHudPngDataOptics`)
+  - Differential HDR VFX GPU Audit (`RunNiagaraVfxDataOptics`)
+
+Example:
+  python tools/run_live_d3d12_tests.py --uproject "C:/Path/To/MyProject.uproject" --out-dir "C:/tmp/ado_live_gpu"
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+
+DEFAULT_UE_CMDS = [
+    r"C:\Program Files\Epic Games\UE_5.9\Engine\Binaries\Win64\UnrealEditor-Cmd.exe",
+    r"C:\Program Files\Epic Games\UE_5.8\Engine\Binaries\Win64\UnrealEditor-Cmd.exe",
+]
+
+
+def resolve_ue_cmd(explicit: str | None) -> Path:
+    if explicit:
+        p = Path(explicit)
+        if not p.is_file():
+            raise FileNotFoundError(f"UnrealEditor-Cmd not found: {p}")
+        return p
+    env_p = os.environ.get("UE_EDITOR_CMD")
+    if env_p and Path(env_p).is_file():
+        return Path(env_p)
+    for cand in DEFAULT_UE_CMDS:
+        if Path(cand).is_file():
+            return Path(cand)
+    raise FileNotFoundError(
+        "Could not locate UnrealEditor-Cmd.exe; pass --ue-cmd or set UE_EDITOR_CMD."
+    )
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="Run AgentDataOptics live hardware-RHI (D3D12) GPU test suite.")
+    ap.add_argument("--uproject", required=True, help="Path to a UE 5.9+ .uproject with AgentDataOptics enabled.")
+    ap.add_argument("--ue-cmd", default=None, help="Path to UnrealEditor-Cmd.exe (auto-detected if omitted).")
+    ap.add_argument("--out-dir", default=None, help="Directory for live GPU diagnostic PNGs & live_d3d12_report.json.")
+    ap.add_argument("--timeout", type=int, default=300, help="Subprocess timeout in seconds (default: 300).")
+    args = ap.parse_args()
+
+    uproject = Path(args.uproject).resolve()
+    if not uproject.is_file():
+        print(f"ERROR: .uproject not found: {uproject}", file=sys.stderr)
+        return 2
+
+    ue_cmd = resolve_ue_cmd(args.ue_cmd)
+    suite_script = (Path(__file__).resolve().parent / "ue_live_d3d12_optics_suite.py").resolve()
+    if not suite_script.is_file():
+        print(f"ERROR: suite script missing: {suite_script}", file=sys.stderr)
+        return 2
+
+    out_dir = Path(args.out_dir).resolve() if args.out_dir else Path(tempfile.mkdtemp(prefix="ado_live_gpu_"))
+    out_dir.mkdir(parents=True, exist_ok=True)
+    report_path = out_dir / "live_d3d12_report.json"
+    if report_path.exists():
+        report_path.unlink()
+
+    # Forward slashes avoid UE -script="\u..." Unicode escape bug on Windows paths.
+    script_arg = suite_script.as_posix()
+    cmd = [
+        str(ue_cmd),
+        str(uproject),
+        "-run=pythonscript",
+        f"-script={script_arg}",
+        "-AllowCommandletRendering",
+        "-DDC-ForceMemoryCache",
+        "-Unattended",
+        "-NoSplash",
+        "-NoSound",
+        "-NoLogTimes",
+    ]
+    env = dict(os.environ)
+    env["ADO_LIVE_TEST_OUT_DIR"] = out_dir.as_posix()
+
+    print(f"[AgentDataOptics Live GPU] UE: {ue_cmd}")
+    print(f"[AgentDataOptics Live GPU] Project: {uproject}")
+    print(f"[AgentDataOptics Live GPU] OutDir: {out_dir}")
+    proc = subprocess.run(
+        cmd,
+        env=env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=args.timeout,
+    )
+    log_path = out_dir / "ue_live_d3d12_stdout.log"
+    log_path.write_text(
+        proc.stdout[-250000:] + "\n--- STDERR ---\n" + proc.stderr[-50000:],
+        encoding="utf-8",
+    )
+
+    if not report_path.is_file():
+        print(f"FAIL: UE exited rc={proc.returncode} without writing {report_path}", file=sys.stderr)
+        print(f"See log: {log_path}", file=sys.stderr)
+        tail = "\n".join(proc.stdout.splitlines()[-40:])
+        print(tail, file=sys.stderr)
+        return 1
+
+    rep = json.loads(report_path.read_text(encoding="utf-8"))
+    print(
+        f"\n=== AgentDataOptics Live GPU Report (UE {rep.get('engine_version')} | RHI={rep.get('rhi_name')} "
+        f"| HardwareRHI={rep.get('hardware_rhi_available')}) ==="
+    )
+    for t in rep.get("tests", []):
+        tag = "PASS" if t.get("passed") else "FAIL"
+        print(f"  [{tag}] {t.get('name'):38s} | {t.get('detail', '')}")
+    if rep.get("generated_pngs"):
+        print("\nGenerated diagnostic PNGs:")
+        for p in rep["generated_pngs"]:
+            sz = Path(p).stat().st_size if Path(p).is_file() else 0
+            print(f"  - {p} ({sz:,} bytes)")
+
+    passed_n = sum(1 for t in rep.get("tests", []) if t.get("passed"))
+    total_n = len(rep.get("tests", []))
+    ok = bool(rep.get("all_passed")) and bool(rep.get("hardware_rhi_available"))
+    print(f"\nSUMMARY: {passed_n}/{total_n} passed | overall={'PASS' if ok else 'FAIL'} | report={report_path}")
+    return 0 if ok else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -132,10 +132,12 @@ public:
 	/**
 	 * Two-sided 3D garment-to-body spatial-grid metrology stratified across 7 anatomical zones
 	 * (CollarRim, Shoulders, UpperBack, UpperChest, Sleeves, WaistHips, SkirtDrape) + 3D open-boundary
-	 * collar rim loop detection. Sign convention (mm): < PokeThroughFloorMm = skin poke-through;
-	 * support zone P90 > bound = floating garment. Emits a 4-panel Tailor's Cross-Section Cutaway PNG.
-	 * Failure codes: GARMENT_FLOATING_AND_POKE_THROUGH, GARMENT_COLLAR_FLOATING_GAP,
-	 * GARMENT_SHOULDER_FLOATING_GAP, GARMENT_SUPPORT_ZONE_HOVER, GARMENT_SKIN_POKE_THROUGH.
+	 * collar rim loop detection, underbust drape check, skirt lampshade check, and optional multi-layer
+	 * support surfaces (inner shirt + body union).
+	 * GarmentStyle: "custom" (uses explicit mm args) | "fitted" | "tunic" | "robe" | "cape".
+	 * Sign convention (mm): < PokeThroughFloorMm = skin poke-through; support zone P90 > bound = floating garment.
+	 * Failure codes: GARMENT_FLOATING_AND_POKE_THROUGH, COLLAR_RING_HOVER, GARMENT_FLOATING_SHOULDERS,
+	 * GARMENT_FLOATING_SUPPORT_ZONE, GARMENT_BODY_POKE_THROUGH, GARMENT_SKIRT_LAMPSHADE_BALLOON.
 	 */
 	UFUNCTION(BlueprintCallable, Category = "AgentDataOptics|Garment")
 	FADOGarmentFitReport RunGarmentFitDataOptics(
@@ -147,6 +149,22 @@ public:
 		float ShoulderMaxP90Mm = 14.0f,
 		float UpperBackMaxP90Mm = 22.0f,
 		float UpperChestMaxP90Mm = 28.0f,
+		float PokeThroughFloorMm = -1.0f,
+		const FString& GarmentStyle = TEXT("custom"));
+
+	/**
+	 * Multi-layer variant of RunGarmentFitDataOptics measuring an outer garment (coat, bodice, armor)
+	 * against the union of BodyComponent + AdditionalSupportComponents (inner shirt/under-tunic/body).
+	 * GarmentStyle: "fitted" | "tunic" | "robe" | "cape" | "custom".
+	 */
+	UFUNCTION(BlueprintCallable, Category = "AgentDataOptics|Garment")
+	FADOGarmentFitReport RunMultiLayerGarmentFitDataOptics(
+		UPrimitiveComponent* BodyComponent,
+		UPrimitiveComponent* OuterGarmentComponent,
+		const TArray<UPrimitiveComponent*>& AdditionalSupportComponents,
+		const FString& OptionalCutawayStripPngPath = TEXT(""),
+		int32 Resolution = 384,
+		const FString& GarmentStyle = TEXT("fitted"),
 		float PokeThroughFloorMm = -1.0f);
 
 	/**

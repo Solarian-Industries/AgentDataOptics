@@ -68,6 +68,7 @@ namespace ADO_NS
 			case TEXT(']'): return TEXT("01110000100001000010000100001001110");
 			case TEXT('<'): return TEXT("00010001000100010000010000010000010");
 			case TEXT('>'): return TEXT("01000001000001000001000100010001000");
+			case TEXT('&'): return TEXT("01100100101010001000101011001001101");
 			default:        return TEXT("00000000000000000000000000000000000");
 			}
 		}
@@ -401,9 +402,10 @@ namespace ADO_NS
 			TEXT("3: STRAIN / POKE / HOVER"),
 			TEXT("4: EXCURSION / RELIEF MM")
 		};
+		const int32 TitleScale = (PanelW >= 320) ? 2 : 1;
 		for (int32 p = 0; p < 4; ++p)
 		{
-			DrawBitmapText(Canvas, TotalW, TotalH, Titles[p], OffX[p] + 6, 6, FColor(232, 238, 248, 255), 2);
+			DrawBitmapText(Canvas, TotalW, TotalH, Titles[p], OffX[p] + 6, (TitleScale == 2) ? 6 : 9, FColor(232, 238, 248, 255), TitleScale);
 		}
 
 		const bool bHasBase = (Aov.BaseColorPixels.Num() == PanelW * PanelH);
@@ -596,7 +598,8 @@ namespace ADO_NS
 		}
 
 		const FString ClampedFooter = FooterSummaryText.Left(140);
-		DrawBitmapText(Canvas, TotalW, TotalH, ClampedFooter, Pad + 4, HeaderH + PanelH + 6, FColor(205, 218, 236, 255), 2);
+		const int32 FooterScale = (TotalW >= 1200) ? 2 : 1;
+		DrawBitmapText(Canvas, TotalW, TotalH, ClampedFooter, Pad + 4, HeaderH + PanelH + ((FooterScale == 2) ? 6 : 9), FColor(205, 218, 236, 255), FooterScale);
 		return SaveColorBufferToPng(FPaths::ConvertRelativePathToFull(OutputPngPath), TotalW, TotalH, Canvas);
 	}
 

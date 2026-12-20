@@ -32,7 +32,7 @@ Because `AgentDataOpticsCore` has **zero UHT types**, any marketplace / FAB plug
    - Reads live `FGPUSkinCache` VRAM buffers (`ReadActualGpuSkinCacheGeometryForComponent`), compares CPU bone-only & CPU+MorphTarget positions against GPU VRAM, detects folded triangles, dihedral creases, edge stretch/compression strain, background pinholes, and `WorldGridMaterial` fallback regressions.
    - Sweeps animations across time (`RunAnimationDataOptics`) with an optional retarget-driver callback and emits 4-panel diagnostic strips + JSON reports.
 2. **Two-Sided Garment Fit & Cloth Settle Optics (`ADO_GarmentFit`)**
-   - `RunGarmentFitDataOptics`: Uniform spatial-grid 3D signed vertex-to-body-triangle clearance stratified across 7 anatomical zones (`CollarRim`, `Shoulders`, `UpperBack`, `UpperChest`, `Sleeves`, `WaistHips`, `SkirtDrape`) with 3D open-boundary collar rim detection, two-sided pass/fail bounds (poke-through AND support-zone hover), and a pure-C++ **4-Panel Tailor's Cross-Section Cutaway PNG** (`Mid-Sagittal Y-Z`, `Lateral Shoulder Y-Z`, `Coronal X-Z`, `Collar/Bust/Waist X-Y Rings`).
+   - `RunGarmentFitDataOptics` & `RunMultiLayerGarmentFitDataOptics`: Uniform spatial-grid 3D signed vertex-to-body-triangle clearance stratified across 7 anatomical zones (`CollarRim`, `Shoulders`, `UpperBack`, `UpperChest`, `Sleeves`, `WaistHips`, `SkirtDrape`) with 3D open-boundary collar rim detection, calibrated `GarmentStyle` presets (`"custom"`, `"fitted"`, `"tunic"`, `"robe"`, `"cape"`), underbust shrink-wrap vs. natural drape check (`UnderbustDrapeP50Mm`), skirt lampshade balloon check (`SkirtLampshadeP90Mm`, `GARMENT_SKIRT_LAMPSHADE_BALLOON`), multi-layer support surface unions (`body + inner garment`), two-sided pass/fail bounds, and a pure-C++ **4-Panel Tailor's Cross-Section Cutaway PNG** (`Mid-Sagittal Y-Z`, `Lateral Shoulder Y-Z`, `Coronal X-Z`, `Collar/Bust/Waist X-Y Rings`).
    - `RunClothSettleDeltaOptics`: Pre-sim vs. post-sim Chaos Cloth delta detecting `COLLIDER_CAPSULE_INFLATION_HOVER` and `FROZEN_RIGID_CLOTH_SIM`.
 3. **Multi-Component Deep Z-Stack & Modular Seams (`ADO_MultiComponent`)**
    - `RunActorMultiComponentDataOptics`: Widened `MaxLayerSearchDepthCm` (default `25 cm` with normal-alignment guard) reporting `Min / P50 / P90 / P95 / Max` clearances, `HoveringFloatingPixelCount`, `WorstFloatingWorldLocation`, magenta hover highlights on diagnostic strips, plus modular skin seam step/crack checks.
@@ -98,6 +98,14 @@ Run the built-in UE Automation Test suite (`AgentDataOptics.*`) inside any UE 5.
     "Path\To\YourProject.uproject" `
     -ExecCmds="Automation RunTests AgentDataOptics;Quit" `
     -NullRHI -Unattended -NoSplash -NoSound -Log
+```
+
+Run the repeatable **live hardware-RHI (D3D12) GPU test suite** (`-AllowCommandletRendering`) to exercise real GPU `RTF_RGBA32f` G-Buffers, multi-layer garment fit + Tailor's Cutaway PNGs, 512 px Glossy Face ROI Matcap, 3-angle Lumen Lookdev, Level Grounding, 32:9 HUD WCAG, and differential HDR VFX:
+
+```powershell
+python tools/run_live_d3d12_tests.py `
+    --uproject "Path\To\YourProject.uproject" `
+    --out-dir "Saved\ADO_LiveGPU"
 ```
 
 ---

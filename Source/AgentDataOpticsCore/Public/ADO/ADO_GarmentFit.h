@@ -21,7 +21,9 @@ namespace ADO_NS
 		float ShoulderMaxP90Mm = 14.0f,
 		float UpperBackMaxP90Mm = 22.0f,
 		float UpperChestMaxP90Mm = 28.0f,
-		float PokeThroughFloorMm = -1.0f);
+		float PokeThroughFloorMm = -1.0f,
+		const FString& GarmentStyle = TEXT("custom"),
+		const TArray<UPrimitiveComponent*>& OptionalAdditionalSupportComponents = TArray<UPrimitiveComponent*>());
 
 	ADO_API FClothSettleDeltaReport RunClothSettleDeltaOptics(
 		UPrimitiveComponent* BodyComponent,
