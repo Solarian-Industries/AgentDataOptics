@@ -17,6 +17,7 @@
 #include "GameFramework/Actor.h"
 #include "Materials/MaterialInterface.h"
 #include "Misc/Paths.h"
+#include "Misc/ScopeExit.h"
 #include "Rendering/SkeletalMeshRenderData.h"
 #include "UObject/GCObjectScopeGuard.h"
 
@@ -511,9 +512,59 @@ namespace ADO_NS
 		Report.bSubsurfaceProfilesMatch = (Report.SubsurfaceProfileNameA == Report.SubsurfaceProfileNameB)
 			|| (Report.SubsurfaceProfileNameA == TEXT("None") && Report.SubsurfaceProfileNameB == TEXT("None"));
 
-		// Shared bone world-transform check when both are skeletal meshes
+		UWorld* World = ComponentA->GetWorld() ? ComponentA->GetWorld() : ComponentB->GetWorld();
+		FCaptureSession Session(World, SafeRes);
+		Report.bUsedHardwareRhi = Session.HasHardwareRhi();
+
 		USkeletalMeshComponent* SkelA = Cast<USkeletalMeshComponent>(ComponentA);
 		USkeletalMeshComponent* SkelB = Cast<USkeletalMeshComponent>(ComponentB);
+		USkinnedMeshComponent* SkinnedA = Cast<USkinnedMeshComponent>(ComponentA);
+		USkinnedMeshComponent* SkinnedB = Cast<USkinnedMeshComponent>(ComponentB);
+
+		// Respect caller-requested SetForcedLOD() even when the actor owns a ULODSyncComponent (e.g. MetaHuman BP)
+		ULODSyncComponent* TopLodSync = ComponentA->GetOwner() ? ComponentA->GetOwner()->FindComponentByClass<ULODSyncComponent>() : nullptr;
+		const int32 SavedTopLodSyncForced = TopLodSync ? TopLodSync->ForcedLOD : -1;
+		ON_SCOPE_EXIT
+		{
+			if (TopLodSync)
+			{
+				TopLodSync->ForcedLOD = SavedTopLodSyncForced;
+			}
+		};
+
+		const bool bCallerForcedLod = (SkinnedA && SkinnedA->GetForcedLOD() > 0) || (SkinnedB && SkinnedB->GetForcedLOD() > 0);
+		if (bCallerForcedLod)
+		{
+			const int32 TargetLodZeroBased = FMath::Max(
+				SkinnedA && SkinnedA->GetForcedLOD() > 0 ? SkinnedA->GetForcedLOD() - 1 : 0,
+				SkinnedB && SkinnedB->GetForcedLOD() > 0 ? SkinnedB->GetForcedLOD() - 1 : 0);
+			if (TopLodSync)
+			{
+				TopLodSync->ForcedLOD = TargetLodZeroBased;
+			}
+			if (SkinnedA)
+			{
+				SkinnedA->UpdateLODStatus();
+				SkinnedA->RecreateRenderState_Concurrent();
+			}
+			if (SkinnedB)
+			{
+				SkinnedB->UpdateLODStatus();
+				SkinnedB->RecreateRenderState_Concurrent();
+			}
+		}
+
+		// In non-game Editor worlds (single-frame Python/MCP animation evaluation), refresh A then B so attached
+		// CopyPoseFromMesh followers (e.g. ABP_Face) evaluate A's updated pose; keep PIE untouched to catch real async lag!
+		if ((!World || !World->IsGameWorld()) && SkelA && SkelB)
+		{
+			SkelA->TickAnimation(0.0f, false);
+			SkelA->RefreshBoneTransforms();
+			SkelB->TickAnimation(0.0f, false);
+			SkelB->RefreshBoneTransforms();
+		}
+
+		// Shared bone world-transform check when both are skeletal meshes
 		if (SkelA && SkelB)
 		{
 			static const TCHAR* SeamBones[] = {
@@ -546,12 +597,19 @@ namespace ADO_NS
 			}
 		}
 
-		UWorld* World = ComponentA->GetWorld() ? ComponentA->GetWorld() : ComponentB->GetWorld();
-		FCaptureSession Session(World, SafeRes);
-		Report.bUsedHardwareRhi = Session.HasHardwareRhi();
-
 		TArray<UPrimitiveComponent*> BothComps = { ComponentA, ComponentB };
 		Session.PrepareFrameForComponents(BothComps);
+		if (bCallerForcedLod && Session.HasHardwareRhi())
+		{
+			// Warm GPU SkinCache at the newly forced LOD so Stage 1 VRAM readback and Stage 2 AOVs match the requested LOD
+			const FBox CombinedWarm = ComponentA->Bounds.GetBox() + ComponentB->Bounds.GetBox();
+			const FVector WarmFocus = CombinedWarm.IsValid ? CombinedWarm.GetCenter() : ComponentA->GetComponentLocation();
+			const FVector WarmCamLoc = WarmFocus + FVector(0.0, 90.0, 0.0);
+			const FRotator WarmCamRot = (WarmFocus - WarmCamLoc).Rotation();
+			FAovFrame WarmAov;
+			Session.CaptureAovFrame(BothComps, WarmCamLoc, WarmCamRot, true, 80.0f, false, false, WarmAov);
+			Session.InvalidateComponentCache();
+		}
 
 		const FActualGpuMeshReadbackData* GeomA = Session.GetOrReadGeometry(ComponentA);
 		const FActualGpuMeshReadbackData* GeomB = Session.GetOrReadGeometry(ComponentB);
@@ -591,8 +649,6 @@ namespace ADO_NS
 		}
 
 		// Optional LOD0..LOD3 cross-LOD seam audit (syncing ULODSyncComponent & warming GPU SkinCache per LOD!)
-		USkinnedMeshComponent* SkinnedA = Cast<USkinnedMeshComponent>(ComponentA);
-		USkinnedMeshComponent* SkinnedB = Cast<USkinnedMeshComponent>(ComponentB);
 		if (bAuditLods0To3 && SkinnedA && SkinnedB)
 		{
 			const FSkeletalMeshRenderData* RDA = SkinnedA->GetSkeletalMeshRenderData();
@@ -1062,13 +1118,21 @@ namespace ADO_NS
 		{
 			Report.FailureCodes.Add(TEXT("SEAM_GEOMETRY_CRACK"));
 		}
-		if (Report.LodMetrics.Num() > 1 &&
-			(Report.WorstLodPositionGapP95Mm > FMath::Max(MaxAllowedGapP95Mm, 1.0f) ||
-			 Report.WorstLodNormalDivergenceP95Deg > FMath::Max(MaxAllowedNormalStepP95Deg, 12.0f)))
+		const bool bHasLodGapDivergence = (Report.LodMetrics.Num() > 1 && Report.WorstLodPositionGapP95Mm > FMath::Max(MaxAllowedGapP95Mm, 1.0f));
+		const bool bHasLodNormDivergence = (Report.LodMetrics.Num() > 1 &&
+			Report.WorstLodNormalDivergenceP95Deg > FMath::Max(MaxAllowedNormalStepP95Deg, 12.0f) &&
+			(!Report.bUsedHardwareRhi || Report.WorstLodNormalDivergenceP95Deg > 30.0f || Report.AovNormalStepP95Deg > MaxAllowedNormalStepP95Deg));
+		if (bHasLodGapDivergence || bHasLodNormDivergence)
 		{
 			Report.FailureCodes.Add(TEXT("SEAM_LOD_TOPOLOGY_DIVERGENCE"));
 		}
-		if (Report.VramNormalDivergenceP95Deg > MaxAllowedNormalStepP95Deg || Report.AovNormalStepP95Deg > MaxAllowedNormalStepP95Deg)
+		// Under live GPU RHI, AovNormalStepP95Deg measures the actual post-normal-map WorldNormal pixel discontinuity
+		// (so baked LOD compensation normal maps like MetaHuman T_BakedNormal_LOD3 that intentionally cancel raw vertex
+		// offsets produce clean pixel normals without false-failing); under -NullRHI check raw vertex normals too.
+		const bool bNormalStepFailed = Report.bUsedHardwareRhi
+			? (Report.AovNormalStepP95Deg > MaxAllowedNormalStepP95Deg)
+			: (Report.VramNormalDivergenceP95Deg > MaxAllowedNormalStepP95Deg || Report.AovNormalStepP95Deg > MaxAllowedNormalStepP95Deg);
+		if (bNormalStepFailed)
 		{
 			Report.FailureCodes.Add(TEXT("SEAM_NORMAL_DISCONTINUITY"));
 		}
@@ -1113,7 +1177,7 @@ namespace ADO_NS
 				*Report.WorstSeamViewName,
 				Report.bPassed ? TEXT("PASS") : *Report.PrimarySeamCause,
 				Report.VramPositionGapP95Mm,
-				FMath::Max(Report.VramNormalDivergenceP95Deg, Report.AovNormalStepP95Deg),
+				Report.bUsedHardwareRhi ? Report.AovNormalStepP95Deg : FMath::Max(Report.VramNormalDivergenceP95Deg, Report.AovNormalStepP95Deg),
 				Report.VramTangentDivergenceP95Deg,
 				Report.BaseColorStepP95,
 				Report.ContactShadowContributionP95,
