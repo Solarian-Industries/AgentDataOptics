@@ -1,0 +1,102 @@
+# Vendoring Guide — Zero-Dependency Embedding of `AgentDataOpticsCore`
+
+Plugins distributed on Fab / Unreal Engine Marketplace (such as **PhysicsDirector**) must ship with **zero external plugin dependencies**, while still allowing end users to enable **both** the consumer plugin *and* the standalone **AgentDataOptics** plugin in the same Unreal Engine 5.9+ project simultaneously.
+
+---
+
+## 1. Why You Cannot Vendor `USTRUCT` / `UCLASS` Verbatim
+
+Unreal Header Tool (`UHT`) registers every `UCLASS`, `USTRUCT`, and `UENUM` in a global reflection namespace per module and generates linker exports for them. Copying reflected headers between two plugins causes immediate UHT name collisions or duplicate linker symbols when both plugins are enabled together.
+
+`AgentDataOptics` solves this with a strict two-layer architecture:
+
+1. **Layer A — `AgentDataOpticsCore` (`Source/AgentDataOpticsCore/Public/ADO/`):**
+   - **Zero UHT macros** (`no UCLASS`, `no USTRUCT`, `no UENUM`, `no .generated.h`).
+   - Every type and function lives inside the configurable namespace macro **`ADO_NS`** (defaults to `AgentDataOpticsCore`) and export macro **`ADO_API`**.
+   - Feature-gated via compile-time macros (`ADO_WITH_CHAOS_CLOTH`, `ADO_WITH_GROOM`, `ADO_WITH_GEOMETRY_COLLECTION`, etc.) so a consumer plugin never pulls in engine modules it doesn't use.
+2. **Layer B — `AgentDataOpticsEditor` (`Source/AgentDataOpticsEditor/`):**
+   - Lives **only** in the standalone `AgentDataOptics` plugin and exposes Blueprint/Python `USTRUCT`s + `UAgentDataOpticsSubsystem`.
+
+When you vendor Layer A into your own plugin under a private namespace (e.g. `ADO_NS=PhysicsDirectorADO`, `ADO_VENDORED=1`, empty `ADO_API`), the linker sees two completely disjoint C++ namespaces (`AgentDataOpticsCore::*` and `PhysicsDirectorADO::*`) with zero symbol or reflection overlap.
+
+---
+
+## 2. Available Slices
+
+| Slice Name | Files | Extra UE Module Dependencies |
+| :--- | :--- | :--- |
+| `core` *(always included)* | `ADO_Types.h`, `ADO_PngStrip`, `ADO_RhiGuards`, `ADO_SkinCache` | `Core`, `CoreUObject`, `Engine`, `RenderCore`, `RHI`, `UnrealEd`, `ImageCore`, `ImageWrapper`, `MeshDescription`, `StaticMeshDescription`, `SkeletalMeshDescription`, `GeometryFramework`, `GeometryCore` |
+| `multicomp` | `ADO_MultiComponent.h/.cpp` | *(none beyond `core`)* |
+| `garment` | `ADO_GarmentFit.h/.cpp` | `ChaosCloth`, `ChaosClothAsset`, `ChaosClothAssetEngine` (optional; disable with `--no-chaos-cloth`) |
+| `contour` | `ADO_ContourSymmetry.h/.cpp` | *(none beyond `core`)* |
+| `groom` | `ADO_Groom.h/.cpp` | `HairStrandsCore` |
+| `destructible` | `ADO_Destructible.h/.cpp` | `GeometryCollectionEngine`, `GeometryCache`, `Chaos` |
+| `level_grounding` | `ADO_LevelGrounding.h/.cpp` | *(none beyond `core`)* |
+| `locomotion_vat` | `ADO_LocomotionVat.h/.cpp` | *(none beyond `core`)* |
+| `lumen_lookdev` | `ADO_LumenLookdev.h/.cpp` | *(none beyond `core`)* |
+| `umg_hud` | `ADO_UmgHud.h/.cpp` | *(none beyond `core`)* |
+| `niagara_vfx` | `ADO_NiagaraVfx.h/.cpp` | *(none beyond `core` — zero Niagara plugin link dep)* |
+
+---
+
+## 3. Step-by-Step Vendoring Workflow
+
+### Step 1 — Export Selected Slices
+
+Run `tools/vendor_ado.py` from `AgentDataOptics`:
+
+```powershell
+python tools/vendor_ado.py `
+  --dest "C:\Path\To\MyPlugin\Source\MyPluginEditor\Private\ThirdParty\AgentDataOptics" `
+  --namespace MyPluginADO `
+  --slices core,multicomp,garment,contour,groom,destructible
+```
+
+This writes:
+- `ADO/ADO_Config.h` (auto-generated with `ADO_VENDORED=1`, `ADO_NS=MyPluginADO`, empty `ADO_API`, and matching `ADO_WITH_*` flags)
+- Only the requested headers (`ADO/ADO_*.h`) and `.cpp` files
+- `ADO_VENDOR_STAMP.json` recording the upstream Git commit SHA, slice list, and SHA-256 hash of every vendored file
+
+### Step 2 — Wire `PrivateIncludePaths` in Your Editor Module's `Build.cs`
+
+```csharp
+PrivateIncludePaths.Add(Path.Combine(ModuleDirectory, "Private", "ThirdParty", "AgentDataOptics"));
+```
+
+Because Unreal Build Tool automatically compiles all `.cpp` files under `Private/`, no manual source-file list is needed.
+
+### Step 3 — Call `MyPluginADO::*` From Your Thin Subsystem Wrapper
+
+```cpp
+#include "ADO/ADO_GarmentFit.h"
+
+const MyPluginADO::FGarmentFitReport CoreReport =
+    MyPluginADO::RunGarmentFitDataOptics(BodyComp, GarmentComp, CutawayPngPath);
+```
+
+Keep all `USTRUCT` / `UFUNCTION` reflection types inside your plugin's own public headers (`MyPluginTypes.h`) and copy fields across at the boundary.
+
+### Step 4 — Record a Consumer Manifest & Verify Parity in CI
+
+Store a small `ado_vendor.json` at the root of your plugin (e.g. `Plugins/PhysicsDirector/ado_vendor.json`) and run `--check` in CI or pre-commit hooks to catch unintended local drift:
+
+```powershell
+python tools/vendor_ado.py `
+  --dest "C:\Path\To\MyPlugin\Source\MyPluginEditor\Private\ThirdParty\AgentDataOptics" `
+  --namespace MyPluginADO `
+  --slices core,multicomp,garment,contour,groom,destructible `
+  --check
+```
+
+---
+
+## 4. Mandatory Coexistence Verification Matrix
+
+Before shipping a vendored release, verify both configurations in UE 5.9+:
+
+1. **Test A — Standalone Consumer (Zero External Dep):** Build and run automation tests with **only** your plugin enabled (`AgentDataOptics` absent).
+2. **Test B — Side-by-Side Coexistence:** Enable **both** your plugin and standalone `AgentDataOptics` in the same `.uproject`. Verify clean compilation (0 UHT collisions, 0 duplicate symbols) and run both automation suites simultaneously:
+   ```powershell
+   UnrealEditor-Cmd.exe MyProject.uproject -NullRHI -Unattended -NoSplash `
+     -ExecCmds="Automation RunTests AgentDataOptics+MyPlugin.DataOptics;Quit"
+   ```

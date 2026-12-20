@@ -124,4 +124,91 @@ public:
 		UObject* TargetGeometryCollectionOrComponent,
 		int32 Resolution = 384,
 		const FString& OptionalDiagnosticStripPngPath = TEXT(""));
+
+	UFUNCTION(BlueprintCallable, Category = "AgentDataOptics|LevelGrounding", meta = (WorldContext = "WorldContextObject"))
+	FADOLevelGroundingReport RunLevelGroundingDataOptics(
+		UObject* WorldContextObject,
+		const TArray<AActor*>& TargetActors,
+		float MaxAllowedHoverMm = 15.0f,
+		float MaxAllowedSinkMm = 25.0f,
+		float TraceSearchDistanceCm = 200.0f,
+		const FString& OptionalDiagnosticStripPngPath = TEXT(""));
+
+	UFUNCTION(BlueprintCallable, Category = "AgentDataOptics|LocomotionVat")
+	FADOLocomotionVatReport RunLocomotionVatDataOptics(
+		UPrimitiveComponent* TargetComponent,
+		UAnimSequenceBase* OptionalAnimationAsset = nullptr,
+		int32 NumPhases = 8,
+		float DurationSec = 1.0f,
+		float MinExpectedMotionCm = 0.5f,
+		float MaxAllowedJumpMm = 120.0f,
+		float MaxAllowedFootSlideCmPerSec = 45.0f,
+		const FString& OptionalDiagnosticStripPngPath = TEXT(""));
+
+	UFUNCTION(BlueprintCallable, Category = "AgentDataOptics|LumenLookdev")
+	FADOLumenLookdevReport RunLumenLookdevDataOptics(
+		AActor* TargetActor,
+		int32 Resolution = 384,
+		float MaxAllowedCoalRatio = 0.20f,
+		float MaxAllowedSnowRatio = 0.15f,
+		float MaxAllowedHdrClipRatio = 0.05f,
+		float MaxAllowedGrazingGlareRatio = 0.12f,
+		const FString& OptionalDiagnosticStripPngPath = TEXT(""));
+
+	UFUNCTION(BlueprintCallable, Category = "AgentDataOptics|UmgHud")
+	FADOUmgHudOpticsReport RunUmgHudPngDataOptics(
+		const FString& HudPngPath,
+		const FString& OptionalHoverPngPath = TEXT(""),
+		float MaxAllowedOuterWingLeakRatio = 0.005f,
+		float MinWcagContrastRatio = 3.0f,
+		float MaxAllowedHoverJitterPx = 2.0f,
+		const FString& OptionalDiagnosticStripPngPath = TEXT(""));
+
+	UFUNCTION(BlueprintCallable, Category = "AgentDataOptics|NiagaraVfx")
+	FADONiagaraVfxOpticsReport RunNiagaraVfxDataOptics(
+		UPrimitiveComponent* VfxComponent,
+		int32 Resolution = 256,
+		float MaxAllowedBoundsSpanCm = 5000.0f,
+		float MaxAllowedPeakHdrLuminance = 50.0f,
+		float MaxAllowedOverbrightRatio = 0.15f,
+		const FString& OptionalDiagnosticStripPngPath = TEXT(""));
+
+	/**
+	 * Optional Bridge to GameAssetPipeline Tier-2 Learned Optics (`scripts/data_optics.py character`).
+	 * Runs completely out-of-process via Python (reusing OptionalServerUrl when warm) and parses learned_optics_report.json.
+	 */
+	UFUNCTION(BlueprintCallable, Category = "AgentDataOptics|Bridge")
+	FADOExternalLearnedOpticsReport RunExternalLearnedCharacterOptics(
+		const FString& RoiDirectory,
+		const FString& ReferenceFaceImagePath,
+		const FString& Style = TEXT("realistic"),
+		const FString& OutputDirectory = TEXT(""),
+		const FString& GameAssetPipelineRoot = TEXT(""),
+		const FString& OptionalServerUrl = TEXT(""),
+		const FString& PythonExecutable = TEXT("python"));
+
+	/**
+	 * Optional Bridge to GameAssetPipeline Tier-3 Blind Critic Packet Builder (`scripts/blind_critic.py --backend packet`).
+	 */
+	UFUNCTION(BlueprintCallable, Category = "AgentDataOptics|Bridge")
+	FADOBlindCriticPacketReport BuildBlindCriticPacket(
+		const FString& ArtBrief,
+		const FString& ReferenceImagePath,
+		const TArray<FString>& StripPngPaths,
+		const FString& OutputDirectory,
+		const FString& GameAssetPipelineRoot = TEXT(""),
+		const FString& PythonExecutable = TEXT("python"));
+
+	/**
+	 * Optional Bridge to GameAssetPipeline Upstream-vs-Downstream Escalation Router (`scripts/blind_critic.py route`).
+	 */
+	UFUNCTION(BlueprintCallable, Category = "AgentDataOptics|Bridge")
+	FADOEscalationRouteReport RouteDataOpticsEscalation(
+		const TArray<FString>& MeshReportPaths,
+		const FString& UeReportPath = TEXT(""),
+		const FString& LearnedReportPath = TEXT(""),
+		const FString& CriticVerdictPath = TEXT(""),
+		const FString& OutputJsonPath = TEXT(""),
+		const FString& GameAssetPipelineRoot = TEXT(""),
+		const FString& PythonExecutable = TEXT("python"));
 };

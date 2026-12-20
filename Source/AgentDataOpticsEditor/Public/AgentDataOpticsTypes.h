@@ -580,3 +580,435 @@ struct AGENTDATAOPTICSEDITOR_API FADODestructibleValidationReport
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
 	FString SummaryLog;
 };
+
+USTRUCT(BlueprintType)
+struct AGENTDATAOPTICSEDITOR_API FADOLevelGroundedActorMetric
+{
+	GENERATED_BODY()
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	FString ActorName;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	bool bHasSupportingSurface = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	bool bFloating = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	bool bSunk = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	float MinGapToSurfaceMm = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	float P50GapToSurfaceMm = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	float MaxGapToSurfaceMm = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	float SurfaceSlopeDeg = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	FVector BottomCenterWorld = FVector::ZeroVector;
+};
+
+USTRUCT(BlueprintType)
+struct AGENTDATAOPTICSEDITOR_API FADOLevelGroundingReport
+{
+	GENERATED_BODY()
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	bool bPassed = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	int32 AuditedActorCount = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	int32 FloatingActorCount = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	int32 SunkActorCount = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	int32 UnsupportedActorCount = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	float WorstFloatingGapMm = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	float WorstSunkDepthMm = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	FString WorstActorName;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	TArray<FADOLevelGroundedActorMetric> ActorMetrics;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	FString DiagnosticStripPngPath;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	FString SummaryLog;
+};
+
+USTRUCT(BlueprintType)
+struct AGENTDATAOPTICSEDITOR_API FADOLocomotionPhaseSample
+{
+	GENERATED_BODY()
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	float TimeSec = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	float MeanVertexDisplacementCm = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	float MaxVertexJumpMm = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	float MinFootZCm = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	float FootHorizontalSlideCmPerSec = 0.0f;
+};
+
+USTRUCT(BlueprintType)
+struct AGENTDATAOPTICSEDITOR_API FADOLocomotionVatReport
+{
+	GENERATED_BODY()
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	FString ComponentName;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	bool bPassed = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	bool bUsedHardwareRhi = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	bool bDetectedFrozenMotion = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	bool bDetectedSkinningSpike = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	bool bDetectedFootSkate = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	FString FailureCode;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	int32 EvaluatedPhaseCount = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	float PeakMeanDisplacementCm = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	float PeakVertexJumpMm = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	float PeakFootSlideCmPerSec = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	TArray<FADOLocomotionPhaseSample> PhaseSamples;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	FString DiagnosticStripPngPath;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	FString SummaryLog;
+};
+
+USTRUCT(BlueprintType)
+struct AGENTDATAOPTICSEDITOR_API FADOLumenLookdevReport
+{
+	GENERATED_BODY()
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	FString TargetName;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	bool bPassed = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	bool bUsedHardwareRhi = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	bool bFallbackMaterialDetected = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	bool bDetectedCoalAlbedoTrap = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	bool bDetectedSnowAlbedoTrap = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	bool bDetectedHdrClipping = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	bool bDetectedGrazingFresnelGlare = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	FString FailureCode;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	int32 ForegroundPixelCount = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	float MeanBaseColorLuminance = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	float DarkCoalRatio = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	float BlownSnowRatio = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	float HdrClippedHighlightRatio = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	float CrushedBlackRatio = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	float GrazingFresnelGlareRatio = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	float EstimatedDynamicRangeStops = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	float CheckerboardScore = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	FString DiagnosticStripPngPath;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	FString SummaryLog;
+};
+
+USTRUCT(BlueprintType)
+struct AGENTDATAOPTICSEDITOR_API FADOUmgHudOpticsReport
+{
+	GENERATED_BODY()
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	bool bPassed = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	bool bIsUltrawideCanvas = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	bool bDetectedOuterWingSafeZoneLeak = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	bool bDetectedLowContrastOnSnow = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	bool bDetectedLowContrastOnDungeon = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	bool bDetectedHoverLayoutJitter = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	FString FailureCode;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	int32 Width = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	int32 Height = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	float AspectRatio = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	int32 ActiveUiPixelCount = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	int32 OuterWingLeakPixelCount = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	float OuterWingLeakRatio = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	float MeanWcagContrastOnSnow = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	float MeanWcagContrastOnDungeon = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	float HoverPixelDiffRatio = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	float HoverCentroidShiftPx = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	FString DiagnosticStripPngPath;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	FString SummaryLog;
+};
+
+USTRUCT(BlueprintType)
+struct AGENTDATAOPTICSEDITOR_API FADONiagaraVfxOpticsReport
+{
+	GENERATED_BODY()
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	FString ComponentName;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	bool bPassed = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	bool bUsedHardwareRhi = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	bool bDetectedInvisibleOrDeadEmitter = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	bool bDetectedNanOrInfPixels = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	bool bDetectedOverbrightBlowout = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	bool bDetectedBoundsExplosion = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	FString FailureCode;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	int32 DifferentialActivePixelCount = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	float ActiveScreenCoverageRatio = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	int32 NanOrInfPixelCount = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	float PeakHdrLuminance = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	float OverbrightPixelRatio = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	float BoundsSpanCm = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	float TemporalDeltaRms = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	FString DiagnosticStripPngPath;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	FString SummaryLog;
+};
+
+USTRUCT(BlueprintType)
+struct AGENTDATAOPTICSEDITOR_API FADOExternalLearnedOpticsReport
+{
+	GENERATED_BODY()
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Bridge")
+	bool bExecuted = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Bridge")
+	bool bPassed = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Bridge")
+	FString Status;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Bridge")
+	float FaceDetScoreFrontPbr = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Bridge")
+	float ArcFaceIdentityCosine = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Bridge")
+	float DinoPatchCosineMean = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Bridge")
+	float LpipsAlex = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Bridge")
+	float NormalMeanDeg = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Bridge")
+	float NormalP90Deg = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Bridge")
+	float NormalReliefRatio = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Bridge")
+	TArray<FString> Flags;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Bridge")
+	TArray<FString> Warnings;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Bridge")
+	FString LearnedFaceStripPngPath;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Bridge")
+	FString RawJsonPath;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Bridge")
+	FString SummaryLog;
+};
+
+USTRUCT(BlueprintType)
+struct AGENTDATAOPTICSEDITOR_API FADOBlindCriticPacketReport
+{
+	GENERATED_BODY()
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Bridge")
+	bool bSuccess = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Bridge")
+	FString PacketId;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Bridge")
+	FString PacketDirectory;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Bridge")
+	FString PromptFilePath;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Bridge")
+	FString VerdictSchemaPath;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Bridge")
+	FString SummaryLog;
+};
+
+USTRUCT(BlueprintType)
+struct AGENTDATAOPTICSEDITOR_API FADOEscalationRouteReport
+{
+	GENERATED_BODY()
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Bridge")
+	bool bExecuted = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Bridge")
+	FString Route;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Bridge")
+	bool bFinal = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Bridge")
+	bool bNeedsBlindCritic = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Bridge")
+	int32 ExitCode = -1;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Bridge")
+	TArray<FString> Reasons;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Bridge")
+	FString NextAction;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Bridge")
+	FString SummaryLog;
+};

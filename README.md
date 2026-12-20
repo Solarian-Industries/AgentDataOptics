@@ -44,6 +44,23 @@ Because `AgentDataOpticsCore` has **zero UHT types**, any marketplace / FAB plug
    - `InspectDestructibleDataOptics`: Engine-native intact RootProxy pinhole & proxy-to-collection depth pop audit + internal fracture-face fallback material check.
 7. **Full-Detail Showcase Capture (`ADO_RhiGuards`)**
    - `CaptureFullDetailShowcaseScreenshot`: Synchronous PSO guard + measured Virtual Texture Laplacian sharpness convergence gate.
+8. **Level Grounding & Placement Optics (`ADO_LevelGrounding`)**
+   - `RunLevelGroundingDataOptics`: Multi-footprint vertical raycast (physics scene + software triangle fallback under `-NullRHI`) against non-target level geometry, reporting `FloatingActorCount`, `SunkActorCount`, `UnsupportedActorCount`, and per-actor `Min/P50/MaxGapToSurfaceMm` + `SurfaceSlopeDeg`.
+9. **Locomotion, Foot-Sliding & VAT Deformation Optics (`ADO_LocomotionVat`)**
+   - `RunLocomotionVatDataOptics`: Sweeps animation phases via `FGPUSkinCache` / CPU pose readback to measure foot-skate slip, frozen motion, and VAT/skinning vertex-jump explosions (`SKINNING_OR_VAT_SPIKE_EXPLOSION`, `FROZEN_LOCOMOTION_OR_VAT`, `FOOT_SKATE_SLIP`).
+10. **Lumen, Virtual Shadow Map & Lookdev Optics (`ADO_LumenLookdev`)**
+    - `RunLumenLookdevDataOptics`: Multi-angle HDR AOV exposure, clipped-highlight ratio, coal/snow PBR albedo traps, grazing Fresnel glare, and fallback `WorldGridMaterial` checks (`WORLD_GRID_FALLBACK_MATERIAL`, `LUMEN_GRAZING_FRESNEL_GLARE`, `LUMEN_HDR_HIGHLIGHT_CLIPPING`, `LUMEN_COAL_ALBEDO_TRAP`, `LUMEN_SNOW_ALBEDO_TRAP`).
+11. **UMG / HUD Ultrawide (`32:9`) Safe-Zone, Hover-Jitter & WCAG Contrast Optics (`ADO_UmgHud`)**
+    - `RunUmgHudPngDataOptics`: Validates HUD PNG captures for central `16:9` safe-zone discipline on `32:9` Dual-4K monitors, hover layout centroid jitter, and WCAG AA contrast over snow & dungeon backdrops (`ULTRAWIDE_OUTER_WING_SAFEZONE_LEAK`, `HUD_HOVER_LAYOUT_JITTER`, `HUD_LOW_WCAG_CONTRAST`, `HUD_EMPTY_TRANSPARENT_CANVAS`).
+12. **Niagara / VFX Differential Optics (`ADO_NiagaraVfx`)**
+    - `RunNiagaraVfxDataOptics`: Differential HDR capture (VFX visible vs. hidden across temporal ticks) detecting NaN/Inf shader explosions, bounding-box blowouts, dead/invisible emitters, and HDR bloom blowout (`VFX_NAN_OR_INF_SHADER_EXPLOSION`, `VFX_BOUNDS_EXPLOSION`, `VFX_INVISIBLE_OR_DEAD_EMITTER`, `VFX_HDR_BLOOM_BLOWOUT`) with zero Niagara link dependency.
+
+### Optional External Python Bridge (GameAssetPipeline Integration)
+
+While `AgentDataOptics` has **zero** runtime Python or ML dependencies, `UAgentDataOpticsSubsystem` also exposes three optional Editor bridge `UFUNCTION`s for teams pairing UE with [GameAssetPipeline](https://github.com/BrianCLowe/GameAssetPipeline):
+- `RunExternalLearnedCharacterOptics(...)` — invokes `scripts/data_optics.py character` (optional Tier-2 InsightFace + MediaPipe + DSINE + DINOv2 + Aesthetic) and parses the structured JSON report.
+- `BuildBlindCriticPacket(...)` — invokes `scripts/blind_critic.py --backend packet` to strip all pass/fail banners and build a zero-bias inspection packet.
+- `RouteDataOpticsEscalation(...)` — invokes `scripts/blind_critic.py route` to enforce the `SHIP` / `FIX` / `REGEN` / `BLIND_CRITIC_REQUIRED` decision router (including the 2-iteration "Stop Polishing Garbage" cap).
 
 ---
 
@@ -79,6 +96,8 @@ Run the built-in UE Automation Test suite (`AgentDataOptics.*`) inside any UE 5.
 ---
 
 ## Vendoring into a Host Plugin (Zero External Dependencies)
+
+See **[docs/vendoring-guide.md](docs/vendoring-guide.md)** for the full step-by-step vendoring guide, feature-flag matrix, slice reference (`core`, `multicomp`, `garment`, `contour`, `groom`, `destructible`, `level_grounding`, `locomotion_vat`, `lumen_lookdev`, `umg_hud`, `niagara_vfx`), and side-by-side coexistence checklist.
 
 ```bash
 python tools/vendor_ado.py \

@@ -60,6 +60,26 @@ SLICE_FILES: Dict[str, List[str]] = {
         "ADO_Destructible.h",
         "ADO_Destructible.cpp",
     ],
+    "level_grounding": [
+        "ADO_LevelGrounding.h",
+        "ADO_LevelGrounding.cpp",
+    ],
+    "locomotion_vat": [
+        "ADO_LocomotionVat.h",
+        "ADO_LocomotionVat.cpp",
+    ],
+    "lumen_lookdev": [
+        "ADO_LumenLookdev.h",
+        "ADO_LumenLookdev.cpp",
+    ],
+    "umg_hud": [
+        "ADO_UmgHud.h",
+        "ADO_UmgHud.cpp",
+    ],
+    "niagara_vfx": [
+        "ADO_NiagaraVfx.h",
+        "ADO_NiagaraVfx.cpp",
+    ],
 }
 
 

@@ -4,8 +4,14 @@
 
 #include "ADO/ADO_ContourSymmetry.h"
 #include "ADO/ADO_GarmentFit.h"
+#include "ADO/ADO_LevelGrounding.h"
+#include "ADO/ADO_LocomotionVat.h"
+#include "ADO/ADO_LumenLookdev.h"
 #include "ADO/ADO_MultiComponent.h"
+#include "ADO/ADO_NiagaraVfx.h"
+#include "ADO/ADO_PngStrip.h"
 #include "ADO/ADO_SkinCache.h"
+#include "ADO/ADO_UmgHud.h"
 
 #include "Components/DynamicMeshComponent.h"
 #include "DynamicMesh/DynamicMesh3.h"
@@ -266,6 +272,147 @@ bool FADOMeshStampAndStripTest::RunTest(const FString& Parameters)
 	TestEqual(TEXT("Clean cylinder has 0 folded triangles"), Stamp.GpuFoldedOrDegenerateTriangleCount, 0);
 	TestTrue(TEXT("Mesh diagnostic strip PNG written"), !Stamp.DiagnosticStripPngPath.IsEmpty() && IFileManager::Get().FileExists(*Stamp.DiagnosticStripPngPath));
 
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+	FADOLevelGroundingSliceTest,
+	"AgentDataOptics.LevelGrounding.GroundedVsFloatingVsSunk",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FADOLevelGroundingSliceTest::RunTest(const FString& Parameters)
+{
+	FPreviewScene::ConstructionValues CV;
+	CV.SetTransactional(false);
+	CV.SetCreatePhysicsScene(false);
+	FPreviewScene Scene(CV);
+	UWorld* World = Scene.GetWorld();
+	TestNotNull(TEXT("Preview world valid"), World);
+	if (!World) return false;
+
+	// Floor slab with top at Z = 0 cm
+	AActor* Floor = World->SpawnActor<AActor>();
+	ADOTestHelpers::AttachCylinder(Floor, TEXT("FloorSlab"), 400.0, -10.0, 0.0, true);
+
+	// Grounded prop resting cleanly at Z = 0.2 cm (+2 mm) -> PASS
+	AActor* Grounded = World->SpawnActor<AActor>();
+	ADOTestHelpers::AttachCylinder(Grounded, TEXT("Prop_Grounded"), 20.0, 0.2, 50.0, true);
+	Grounded->SetActorLocation(FVector(-120.0, 0.0, 0.0));
+
+	// Floating prop hovering at Z = 12.0 cm (+120 mm > 15 mm bound) -> FAIL
+	AActor* Floating = World->SpawnActor<AActor>();
+	ADOTestHelpers::AttachCylinder(Floating, TEXT("Prop_Floating"), 20.0, 12.0, 62.0, true);
+	Floating->SetActorLocation(FVector(0.0, 0.0, 0.0));
+
+	// Sunk prop buried at Z = -8.0 cm (-80 mm < -25 mm bound) -> FAIL
+	AActor* Sunk = World->SpawnActor<AActor>();
+	ADOTestHelpers::AttachCylinder(Sunk, TEXT("Prop_Sunk"), 20.0, -8.0, 42.0, true);
+	Sunk->SetActorLocation(FVector(120.0, 0.0, 0.0));
+
+	const ADO_NS::FLevelGroundingReport GoodRep = ADO_NS::RunLevelGroundingDataOptics(World, { Grounded });
+	TestTrue(TEXT("Grounded prop passes level grounding"), GoodRep.bPassed);
+	TestEqual(TEXT("Grounded prop has 0 floating actors"), GoodRep.FloatingActorCount, 0);
+
+	const FString StripPath = FPaths::Combine(FPaths::ProjectSavedDir(), TEXT("AgentDataOpticsTests/level_grounding_strip.png"));
+	const ADO_NS::FLevelGroundingReport BadRep = ADO_NS::RunLevelGroundingDataOptics(World, { Grounded, Floating, Sunk }, 15.0f, 25.0f, 200.0f, StripPath);
+	TestFalse(TEXT("Mixed scene with floating & sunk props fails"), BadRep.bPassed);
+	TestEqual(TEXT("Detected exactly 1 floating prop"), BadRep.FloatingActorCount, 1);
+	TestEqual(TEXT("Detected exactly 1 sunk prop"), BadRep.SunkActorCount, 1);
+	TestTrue(TEXT("Worst floating gap > 100 mm"), BadRep.WorstFloatingGapMm > 100.0f);
+	TestTrue(TEXT("Level grounding strip PNG written"), IFileManager::Get().FileExists(*BadRep.DiagnosticStripPngPath));
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+	FADOUmgHudUltrawideSafeZoneTest,
+	"AgentDataOptics.UmgHud.Ultrawide32x9SafeZoneAndWcag",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FADOUmgHudUltrawideSafeZoneTest::RunTest(const FString& Parameters)
+{
+	// 32:9 ultrawide canvas (640 x 180) -> centered 16:9 safe-zone is X in [160..480)
+	const int32 W = 640, H = 180;
+
+	// Case 1: Clean HUD entirely inside centered 16:9 safe-zone with crisp dark backing (passes Snow & Dungeon WCAG)
+	TArray<FColor> CleanHud;
+	CleanHud.Init(FColor(0, 0, 0, 0), W * H);
+	for (int32 y = 40; y < 140; ++y)
+	{
+		for (int32 x = 220; x < 420; ++x)
+		{
+			CleanHud[y * W + x] = FColor(28, 34, 48, 255); // high contrast on snow, dark panel
+		}
+	}
+	// Mix bright crisp text band inside safe-zone so mean WCAG passes both backdrops
+	for (int32 y = 70; y < 110; ++y)
+	{
+		for (int32 x = 240; x < 400; ++x)
+		{
+			CleanHud[y * W + x] = FColor(235, 210, 120, 255);
+		}
+	}
+	const ADO_NS::FUmgHudOpticsReport CleanRep = ADO_NS::RunUmgHudBufferDataOptics(CleanHud, W, H);
+	TestTrue(TEXT("32:9 canvas recognized as ultrawide"), CleanRep.bIsUltrawideCanvas);
+	TestFalse(TEXT("Centered HUD has 0 outer-wing leak"), CleanRep.bDetectedOuterWingSafeZoneLeak);
+	TestTrue(TEXT("Centered 32:9 HUD passes"), CleanRep.bPassed);
+
+	// Case 2: Minimap pinned to far-left outer wing (X in [10..90]) -> MUST FAIL ULTRAWIDE_OUTER_WING_SAFEZONE_LEAK
+	TArray<FColor> LeakyHud = CleanHud;
+	for (int32 y = 10; y < 80; ++y)
+	{
+		for (int32 x = 10; x < 90; ++x)
+		{
+			LeakyHud[y * W + x] = FColor(230, 230, 230, 255);
+		}
+	}
+	const FString HudStrip = FPaths::Combine(FPaths::ProjectSavedDir(), TEXT("AgentDataOpticsTests/umg_hud_leak_strip.png"));
+	const ADO_NS::FUmgHudOpticsReport LeakRep = ADO_NS::RunUmgHudBufferDataOptics(LeakyHud, W, H, nullptr, 0.005f, 3.0f, 2.0f, HudStrip);
+	TestFalse(TEXT("Outer-wing pinned HUD fails"), LeakRep.bPassed);
+	TestTrue(TEXT("Outer-wing safe-zone leak detected"), LeakRep.bDetectedOuterWingSafeZoneLeak);
+	TestTrue(TEXT("HUD diagnostic PNG written"), IFileManager::Get().FileExists(*LeakRep.DiagnosticStripPngPath));
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+	FADOLocomotionLookdevVfxSlicesTest,
+	"AgentDataOptics.RoadmapSlices.LocomotionLookdevAndVfx",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FADOLocomotionLookdevVfxSlicesTest::RunTest(const FString& Parameters)
+{
+	FPreviewScene::ConstructionValues CV;
+	CV.SetTransactional(false);
+	CV.SetCreatePhysicsScene(false);
+	FPreviewScene Scene(CV);
+	UWorld* World = Scene.GetWorld();
+	TestNotNull(TEXT("Preview world valid"), World);
+	if (!World) return false;
+
+	AActor* Host = World->SpawnActor<AActor>();
+	UDynamicMeshComponent* Comp = ADOTestHelpers::AttachCylinder(Host, TEXT("StaticSubject"), 25.0, 0.0, 120.0, true);
+
+	// 1. Locomotion/VAT on a static non-moving mesh must detect FROZEN_LOCOMOTION_OR_VAT
+	const FString LocoPng = FPaths::Combine(FPaths::ProjectSavedDir(), TEXT("AgentDataOpticsTests/locomotion_frozen.png"));
+	const ADO_NS::FLocomotionVatReport LocoRep = ADO_NS::RunLocomotionVatDataOptics(Comp, nullptr, 4, 0.5f, 0.5f, 120.0f, 45.0f, LocoPng);
+	TestFalse(TEXT("Static mesh triggers frozen locomotion detection"), LocoRep.bPassed);
+	TestTrue(TEXT("Frozen motion flag set"), LocoRep.bDetectedFrozenMotion);
+	TestTrue(TEXT("Locomotion strip PNG written"), IFileManager::Get().FileExists(*LocoRep.DiagnosticStripPngPath));
+
+	// 2. LumenLookdev software path evaluates foreground pixels & writes diagnostic strip
+	const FString LookdevPng = FPaths::Combine(FPaths::ProjectSavedDir(), TEXT("AgentDataOpticsTests/lumen_lookdev.png"));
+	const ADO_NS::FLumenLookdevReport LookdevRep = ADO_NS::RunLumenLookdevDataOptics(Host, 160, 0.20f, 0.15f, 0.05f, 0.12f, LookdevPng);
+	TestTrue(TEXT("LumenLookdev captured > 0 foreground pixels"), LookdevRep.ForegroundPixelCount > 0);
+	TestTrue(TEXT("LumenLookdev strip PNG written"), IFileManager::Get().FileExists(*LookdevRep.DiagnosticStripPngPath));
+
+	// 3. Niagara/VFX optics validates bounded component and catches bounds explosion when limit is exceeded
+	const FString VfxPng = FPaths::Combine(FPaths::ProjectSavedDir(), TEXT("AgentDataOpticsTests/vfx_optics.png"));
+	const ADO_NS::FNiagaraVfxOpticsReport VfxOk = ADO_NS::RunNiagaraVfxDataOptics(Comp, 128, 5000.0f, 50.0f, 0.15f, VfxPng);
+	TestTrue(TEXT("Bounded VFX component passes finite bounds check"), VfxOk.bPassed);
+	TestTrue(TEXT("VFX diagnostic strip PNG written"), IFileManager::Get().FileExists(*VfxOk.DiagnosticStripPngPath));
+
+	const ADO_NS::FNiagaraVfxOpticsReport VfxExplode = ADO_NS::RunNiagaraVfxDataOptics(Comp, 128, 10.0f);
+	TestFalse(TEXT("Oversized VFX component triggers bounds explosion"), VfxExplode.bPassed);
+	TestTrue(TEXT("Bounds explosion flag set"), VfxExplode.bDetectedBoundsExplosion);
 	return true;
 }
 
