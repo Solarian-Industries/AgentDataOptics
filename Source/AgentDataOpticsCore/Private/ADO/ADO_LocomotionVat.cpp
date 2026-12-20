@@ -51,8 +51,35 @@ namespace ADO_NS
 		const float StepSec = SafeDuration / static_cast<float>(SafePhases - 1);
 		TArray<FVector> FirstPositions;
 		TArray<FVector> PrevPositions;
-		FVector PrevFootCenter = FVector::ZeroVector;
-		bool bHasPrevFoot = false;
+
+		// Resolve left/right foot bones if evaluating a skeletal character (avoids false skate from L<->R weight transfer)
+		FName LeftFootBone = NAME_None;
+		FName RightFootBone = NAME_None;
+		if (SkelComp)
+		{
+			static const FName LeftCandidates[] = { FName("foot_l"), FName("LeftFoot"), FName("ball_l"), FName("calf_l") };
+			static const FName RightCandidates[] = { FName("foot_r"), FName("RightFoot"), FName("ball_r"), FName("calf_r") };
+			for (const FName& N : LeftCandidates)
+			{
+				if (SkelComp->GetBoneIndex(N) != INDEX_NONE) { LeftFootBone = N; break; }
+			}
+			for (const FName& N : RightCandidates)
+			{
+				if (SkelComp->GetBoneIndex(N) != INDEX_NONE) { RightFootBone = N; break; }
+			}
+			Report.bUsedSkeletalFootBones = (LeftFootBone != NAME_None || RightFootBone != NAME_None);
+		}
+
+		struct FFootPairPhase
+		{
+			FVector LeftPos = FVector::ZeroVector;
+			bool bHasLeft = false;
+			FVector RightPos = FVector::ZeroVector;
+			bool bHasRight = false;
+		};
+		TArray<FFootPairPhase> FootPhases;
+		FootPhases.Reserve(SafePhases);
+		double GlobalFloorRefZ = 1e12;
 
 		for (int32 p = 0; p < SafePhases; ++p)
 		{
@@ -83,15 +110,17 @@ namespace ADO_NS
 				FirstPositions = Geom.WorldPositions;
 			}
 
-			// Compute mean displacement vs phase 0, max frame-to-frame jump, and stance foot centroid
+			// Compute mean displacement vs phase 0, max frame-to-frame jump, and mesh center X
 			double DispSumCm = 0.0;
 			int32 DispCount = 0;
 			double MaxJumpMm = 0.0;
 			double MinZ = 1e12;
+			double SumX = 0.0;
 			for (int32 i = 0; i < Geom.WorldPositions.Num(); ++i)
 			{
 				const FVector& Cur = Geom.WorldPositions[i];
 				MinZ = FMath::Min(MinZ, Cur.Z);
+				SumX += Cur.X;
 				if (FirstPositions.IsValidIndex(i))
 				{
 					DispSumCm += FVector::Dist(Cur, FirstPositions[i]);
@@ -103,43 +132,85 @@ namespace ADO_NS
 				}
 			}
 
-			// Stance foot centroid = vertices within 4 cm of MinZ
-			FVector FootAccum = FVector::ZeroVector;
-			int32 FootCount = 0;
-			for (const FVector& Cur : Geom.WorldPositions)
+			FFootPairPhase FP;
+			if (Report.bUsedSkeletalFootBones && SkelComp)
 			{
-				if (Cur.Z <= MinZ + 4.0)
+				if (LeftFootBone != NAME_None)
 				{
-					FootAccum += Cur;
-					++FootCount;
+					FP.LeftPos = SkelComp->GetBoneLocation(LeftFootBone);
+					FP.bHasLeft = true;
+					GlobalFloorRefZ = FMath::Min(GlobalFloorRefZ, FP.LeftPos.Z);
+				}
+				if (RightFootBone != NAME_None)
+				{
+					FP.RightPos = SkelComp->GetBoneLocation(RightFootBone);
+					FP.bHasRight = true;
+					GlobalFloorRefZ = FMath::Min(GlobalFloorRefZ, FP.RightPos.Z);
 				}
 			}
-			float FootSlideSpeed = 0.0f;
-			if (FootCount > 0)
+			else
 			{
-				const FVector FootCenter = FootAccum / static_cast<double>(FootCount);
-				if (bHasPrevFoot && StepSec > 1e-4f)
+				// Split lowest-4cm footprint vertices into Left (X < MidX) and Right (X >= MidX) clusters
+				const double MidX = SumX / static_cast<double>(FMath::Max(1, Geom.WorldPositions.Num()));
+				FVector LeftSum = FVector::ZeroVector, RightSum = FVector::ZeroVector;
+				int32 LeftN = 0, RightN = 0;
+				for (const FVector& Cur : Geom.WorldPositions)
 				{
-					const double HorizCm = FVector2D::Distance(FVector2D(FootCenter.X, FootCenter.Y), FVector2D(PrevFootCenter.X, PrevFootCenter.Y));
-					FootSlideSpeed = static_cast<float>(HorizCm / static_cast<double>(StepSec));
+					if (Cur.Z <= MinZ + 4.0)
+					{
+						if (Cur.X < MidX) { LeftSum += Cur; ++LeftN; }
+						else { RightSum += Cur; ++RightN; }
+					}
 				}
-				PrevFootCenter = FootCenter;
-				bHasPrevFoot = true;
+				if (LeftN > 0)
+				{
+					FP.LeftPos = LeftSum / static_cast<double>(LeftN);
+					FP.bHasLeft = true;
+					GlobalFloorRefZ = FMath::Min(GlobalFloorRefZ, FP.LeftPos.Z);
+				}
+				if (RightN > 0)
+				{
+					FP.RightPos = RightSum / static_cast<double>(RightN);
+					FP.bHasRight = true;
+					GlobalFloorRefZ = FMath::Min(GlobalFloorRefZ, FP.RightPos.Z);
+				}
 			}
+			FootPhases.Add(FP);
 
 			FLocomotionPhaseSample Sample;
 			Sample.TimeSec = T;
 			Sample.MeanVertexDisplacementCm = (DispCount > 0) ? static_cast<float>(DispSumCm / static_cast<double>(DispCount)) : 0.0f;
 			Sample.MaxVertexJumpMm = static_cast<float>(MaxJumpMm);
 			Sample.MinFootZCm = static_cast<float>(MinZ);
-			Sample.FootHorizontalSlideCmPerSec = FootSlideSpeed;
+			Sample.FootHorizontalSlideCmPerSec = 0.0f;
 
 			Report.PeakMeanDisplacementCm = FMath::Max(Report.PeakMeanDisplacementCm, Sample.MeanVertexDisplacementCm);
 			Report.PeakVertexJumpMm = FMath::Max(Report.PeakVertexJumpMm, Sample.MaxVertexJumpMm);
-			Report.PeakFootSlideCmPerSec = FMath::Max(Report.PeakFootSlideCmPerSec, Sample.FootHorizontalSlideCmPerSec);
 			Report.PhaseSamples.Add(Sample);
 
 			PrevPositions = MoveTemp(Geom.WorldPositions);
+		}
+
+		// Measure per-foot planted horizontal skate speed (only when the SAME foot stays within 3 cm of GlobalFloorRefZ)
+		const double PlantBandZ = GlobalFloorRefZ + 3.0;
+		for (int32 p = 1; p < FootPhases.Num() && p < Report.PhaseSamples.Num(); ++p)
+		{
+			if (StepSec <= 1e-4f) break;
+			const FFootPairPhase& PrevFP = FootPhases[p - 1];
+			const FFootPairPhase& CurFP = FootPhases[p];
+			float PhaseSlide = 0.0f;
+			if (PrevFP.bHasLeft && CurFP.bHasLeft && PrevFP.LeftPos.Z <= PlantBandZ && CurFP.LeftPos.Z <= PlantBandZ)
+			{
+				const double Dist = FVector2D::Distance(FVector2D(CurFP.LeftPos.X, CurFP.LeftPos.Y), FVector2D(PrevFP.LeftPos.X, PrevFP.LeftPos.Y));
+				PhaseSlide = FMath::Max(PhaseSlide, static_cast<float>(Dist / static_cast<double>(StepSec)));
+			}
+			if (PrevFP.bHasRight && CurFP.bHasRight && PrevFP.RightPos.Z <= PlantBandZ && CurFP.RightPos.Z <= PlantBandZ)
+			{
+				const double Dist = FVector2D::Distance(FVector2D(CurFP.RightPos.X, CurFP.RightPos.Y), FVector2D(PrevFP.RightPos.X, PrevFP.RightPos.Y));
+				PhaseSlide = FMath::Max(PhaseSlide, static_cast<float>(Dist / static_cast<double>(StepSec)));
+			}
+			Report.PhaseSamples[p].FootHorizontalSlideCmPerSec = PhaseSlide;
+			Report.PeakFootSlideCmPerSec = FMath::Max(Report.PeakFootSlideCmPerSec, PhaseSlide);
 		}
 
 		if (SkelComp && OptionalAnimationAsset)

@@ -35,6 +35,7 @@ namespace ADO_NS
 		FString ComponentName;
 		bool bPassed = false;
 		bool bUsedHardwareRhi = false;
+		bool bUsedSkeletalFootBones = false;
 		bool bDetectedFrozenMotion = false;
 		bool bDetectedSkinningSpike = false;
 		bool bDetectedFootSkate = false;

@@ -70,12 +70,15 @@ namespace ADO_NS
 		double SnowContrastSum = 0.0;
 		double DungeonContrastSum = 0.0;
 		double BaseCx = 0.0, BaseCy = 0.0, BaseWeight = 0.0;
+		TArray<float> PixLum;
+		PixLum.Init(-1.0f, Width * Height);
 
 		for (int32 y = 0; y < Height; ++y)
 		{
 			for (int32 x = 0; x < Width; ++x)
 			{
-				const FColor& Px = RgbaPixels[y * Width + x];
+				const int32 Idx = y * Width + x;
+				const FColor& Px = RgbaPixels[Idx];
 				if (Px.A < 20) continue; // transparent background
 
 				++Report.ActiveUiPixelCount;
@@ -94,6 +97,10 @@ namespace ADO_NS
 					UmgHudInternal::SrgbByteToLinear(Px.G),
 					UmgHudInternal::SrgbByteToLinear(Px.B),
 					1.0f);
+				if (Px.A >= 180)
+				{
+					PixLum[Idx] = UmgHudInternal::WcagRelativeLuminance(Fg);
+				}
 				const FLinearColor CompSnow = Fg * Alpha + SnowBg * (1.0f - Alpha);
 				const FLinearColor CompDungeon = Fg * Alpha + DungeonBg * (1.0f - Alpha);
 				SnowContrastSum += UmgHudInternal::WcagContrast(UmgHudInternal::WcagRelativeLuminance(CompSnow), SnowLum);
@@ -106,6 +113,44 @@ namespace ADO_NS
 			Report.OuterWingLeakRatio = static_cast<float>(Report.OuterWingLeakPixelCount) / static_cast<float>(Report.ActiveUiPixelCount);
 			Report.MeanWcagContrastOnSnow = static_cast<float>(SnowContrastSum / static_cast<double>(Report.ActiveUiPixelCount));
 			Report.MeanWcagContrastOnDungeon = static_cast<float>(DungeonContrastSum / static_cast<double>(Report.ActiveUiPixelCount));
+		}
+
+		// Local foreground-vs-panel contrast (catches low-contrast text drawn inside high-contrast opaque panels)
+		TArray<float> InternalEdgeContrasts;
+		if (Width >= 5 && Height >= 5)
+		{
+			InternalEdgeContrasts.Reserve(FMath::Min(Report.ActiveUiPixelCount / 4, 32768));
+			for (int32 y = 2; y < Height - 2; ++y)
+			{
+				for (int32 x = 2; x < Width - 2; ++x)
+				{
+					const float C = PixLum[y * Width + x];
+					if (C < 0.0f) continue;
+					bool bAllOpaque = true;
+					float MinL = C, MaxL = C;
+					for (int32 dy = -2; dy <= 2 && bAllOpaque; ++dy)
+					{
+						const int32 Row = (y + dy) * Width;
+						for (int32 dx = -2; dx <= 2; ++dx)
+						{
+							const float L = PixLum[Row + (x + dx)];
+							if (L < 0.0f) { bAllOpaque = false; break; }
+							MinL = FMath::Min(MinL, L);
+							MaxL = FMath::Max(MaxL, L);
+						}
+					}
+					if (bAllOpaque && (MaxL - MinL) >= 0.015f)
+					{
+						InternalEdgeContrasts.Add(UmgHudInternal::WcagContrast(MaxL, MinL));
+					}
+				}
+			}
+		}
+		Report.InternalEdgePixelCount = InternalEdgeContrasts.Num();
+		if (InternalEdgeContrasts.Num() > 0)
+		{
+			InternalEdgeContrasts.Sort();
+			Report.InternalTextWcagContrastP10 = InternalEdgeContrasts[InternalEdgeContrasts.Num() / 10];
 		}
 
 		if (OptionalHoverPixels && OptionalHoverPixels->Num() == RgbaPixels.Num())
@@ -144,10 +189,12 @@ namespace ADO_NS
 		Report.bDetectedOuterWingSafeZoneLeak = (Report.bIsUltrawideCanvas && Report.OuterWingLeakRatio > MaxAllowedOuterWingLeakRatio);
 		Report.bDetectedLowContrastOnSnow = (Report.ActiveUiPixelCount > 0 && Report.MeanWcagContrastOnSnow < MinWcagContrastRatio);
 		Report.bDetectedLowContrastOnDungeon = (Report.ActiveUiPixelCount > 0 && Report.MeanWcagContrastOnDungeon < MinWcagContrastRatio);
+		Report.bDetectedLowInternalTextContrast = (Report.InternalEdgePixelCount >= 32 && Report.InternalTextWcagContrastP10 < MinWcagContrastRatio);
 
 		if (Report.ActiveUiPixelCount == 0) Report.FailureCode = TEXT("HUD_EMPTY_TRANSPARENT_CANVAS");
 		else if (Report.bDetectedOuterWingSafeZoneLeak) Report.FailureCode = TEXT("ULTRAWIDE_OUTER_WING_SAFEZONE_LEAK");
 		else if (Report.bDetectedHoverLayoutJitter) Report.FailureCode = TEXT("HUD_HOVER_LAYOUT_JITTER");
+		else if (Report.bDetectedLowInternalTextContrast) Report.FailureCode = TEXT("HUD_LOW_INTERNAL_TEXT_CONTRAST");
 		else if (Report.bDetectedLowContrastOnSnow && Report.bDetectedLowContrastOnDungeon) Report.FailureCode = TEXT("HUD_LOW_WCAG_CONTRAST");
 
 		Report.bPassed = Report.FailureCode.IsEmpty();
@@ -196,11 +243,12 @@ namespace ADO_NS
 		}
 
 		Report.SummaryLog = FString::Printf(
-			TEXT("[AgentDataOptics — UmgHud] %s | %dx%d (%.2f:1) ActivePx=%d WingLeak=%d (%.2f%%) SnowWCAG=%.2f DungeonWCAG=%.2f HoverShift=%.2fpx"),
+			TEXT("[AgentDataOptics — UmgHud] %s | %dx%d (%.2f:1) ActivePx=%d WingLeak=%d (%.2f%%) SnowWCAG=%.2f DungeonWCAG=%.2f InternalTextP10=%.2f HoverShift=%.2fpx"),
 			Report.bPassed ? TEXT("PASS") : *Report.FailureCode,
 			Width, Height, Report.AspectRatio, Report.ActiveUiPixelCount,
 			Report.OuterWingLeakPixelCount, Report.OuterWingLeakRatio * 100.0f,
-			Report.MeanWcagContrastOnSnow, Report.MeanWcagContrastOnDungeon, Report.HoverCentroidShiftPx);
+			Report.MeanWcagContrastOnSnow, Report.MeanWcagContrastOnDungeon,
+			Report.InternalTextWcagContrastP10, Report.HoverCentroidShiftPx);
 		return Report;
 	}
 

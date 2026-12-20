@@ -2,6 +2,7 @@
 
 #include "Misc/AutomationTest.h"
 
+#include "AgentDataOpticsSubsystem.h"
 #include "ADO/ADO_ContourSymmetry.h"
 #include "ADO/ADO_GarmentFit.h"
 #include "ADO/ADO_LevelGrounding.h"
@@ -14,12 +15,16 @@
 #include "ADO/ADO_UmgHud.h"
 
 #include "Components/DynamicMeshComponent.h"
+#include "Dom/JsonObject.h"
 #include "DynamicMesh/DynamicMesh3.h"
+#include "Editor.h"
 #include "Engine/World.h"
 #include "GameFramework/Actor.h"
 #include "HAL/FileManager.h"
 #include "Misc/Paths.h"
 #include "PreviewScene.h"
+#include "Serialization/JsonReader.h"
+#include "Serialization/JsonSerializer.h"
 
 #if WITH_DEV_AUTOMATION_TESTS
 
@@ -370,6 +375,28 @@ bool FADOUmgHudUltrawideSafeZoneTest::RunTest(const FString& Parameters)
 	TestFalse(TEXT("Outer-wing pinned HUD fails"), LeakRep.bPassed);
 	TestTrue(TEXT("Outer-wing safe-zone leak detected"), LeakRep.bDetectedOuterWingSafeZoneLeak);
 	TestTrue(TEXT("HUD diagnostic PNG written"), IFileManager::Get().FileExists(*LeakRep.DiagnosticStripPngPath));
+
+	// Case 3: Dark high-contrast panel (passes Snow backdrop) with unreadable low-contrast dark-grey text inside -> MUST FAIL HUD_LOW_INTERNAL_TEXT_CONTRAST
+	TArray<FColor> MudTextHud;
+	MudTextHud.Init(FColor(0, 0, 0, 0), W * H);
+	for (int32 y = 40; y < 140; ++y)
+	{
+		for (int32 x = 220; x < 420; ++x)
+		{
+			MudTextHud[y * W + x] = FColor(28, 34, 48, 255);
+		}
+	}
+	for (int32 y = 70; y < 110; ++y)
+	{
+		for (int32 x = 240; x < 400; ++x)
+		{
+			MudTextHud[y * W + x] = FColor(62, 66, 78, 255); // ~1.5:1 local contrast against dark panel -> unreadable!
+		}
+	}
+	const ADO_NS::FUmgHudOpticsReport MudRep = ADO_NS::RunUmgHudBufferDataOptics(MudTextHud, W, H);
+	TestFalse(TEXT("Low-contrast text on dark panel fails"), MudRep.bPassed);
+	TestTrue(TEXT("Internal text low-contrast flag detected"), MudRep.bDetectedLowInternalTextContrast);
+	TestEqual(TEXT("Failure code is HUD_LOW_INTERNAL_TEXT_CONTRAST"), MudRep.FailureCode, FString(TEXT("HUD_LOW_INTERNAL_TEXT_CONTRAST")));
 	return true;
 }
 
@@ -398,9 +425,11 @@ bool FADOLocomotionLookdevVfxSlicesTest::RunTest(const FString& Parameters)
 	TestTrue(TEXT("Frozen motion flag set"), LocoRep.bDetectedFrozenMotion);
 	TestTrue(TEXT("Locomotion strip PNG written"), IFileManager::Get().FileExists(*LocoRep.DiagnosticStripPngPath));
 
-	// 2. LumenLookdev software path evaluates foreground pixels & writes diagnostic strip
+	// 2. LumenLookdev 3-angle orbit software path evaluates foreground pixels & writes diagnostic strip
 	const FString LookdevPng = FPaths::Combine(FPaths::ProjectSavedDir(), TEXT("AgentDataOpticsTests/lumen_lookdev.png"));
 	const ADO_NS::FLumenLookdevReport LookdevRep = ADO_NS::RunLumenLookdevDataOptics(Host, 160, 0.20f, 0.15f, 0.05f, 0.12f, LookdevPng);
+	TestEqual(TEXT("LumenLookdev evaluated 3 orbit views"), LookdevRep.EvaluatedViewCount, 3);
+	TestEqual(TEXT("LumenLookdev has 0 NaN fireflies"), LookdevRep.NanOrInfPixelCount, 0);
 	TestTrue(TEXT("LumenLookdev captured > 0 foreground pixels"), LookdevRep.ForegroundPixelCount > 0);
 	TestTrue(TEXT("LumenLookdev strip PNG written"), IFileManager::Get().FileExists(*LookdevRep.DiagnosticStripPngPath));
 
@@ -413,6 +442,36 @@ bool FADOLocomotionLookdevVfxSlicesTest::RunTest(const FString& Parameters)
 	const ADO_NS::FNiagaraVfxOpticsReport VfxExplode = ADO_NS::RunNiagaraVfxDataOptics(Comp, 128, 10.0f);
 	TestFalse(TEXT("Oversized VFX component triggers bounds explosion"), VfxExplode.bPassed);
 	TestTrue(TEXT("Bounds explosion flag set"), VfxExplode.bDetectedBoundsExplosion);
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+	FADODiscoveryCapabilitiesTest,
+	"AgentDataOptics.Discovery.CapabilitiesJsonAndQuickstart",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FADODiscoveryCapabilitiesTest::RunTest(const FString& Parameters)
+{
+	UAgentDataOpticsSubsystem* Sub = GEditor ? GEditor->GetEditorSubsystem<UAgentDataOpticsSubsystem>() : nullptr;
+	TestNotNull(TEXT("UAgentDataOpticsSubsystem registered in Editor"), Sub);
+	if (!Sub) return false;
+
+	const FString CapsJson = Sub->GetAgentCapabilitiesJson();
+	TestTrue(TEXT("Capabilities JSON is non-empty"), CapsJson.Len() > 200);
+
+	TSharedPtr<FJsonObject> Root;
+	const TSharedRef<TJsonReader<>> Reader = TJsonReaderFactory<>::Create(CapsJson);
+	TestTrue(TEXT("Capabilities JSON parses cleanly"), FJsonSerializer::Deserialize(Reader, Root) && Root.IsValid());
+	if (Root.IsValid())
+	{
+		const TArray<TSharedPtr<FJsonValue>>* Lenses = nullptr;
+		TestTrue(TEXT("Capabilities JSON lists >= 15 lenses"), Root->TryGetArrayField(TEXT("lenses"), Lenses) && Lenses && Lenses->Num() >= 15);
+		const TArray<TSharedPtr<FJsonValue>>* Quirks = nullptr;
+		TestTrue(TEXT("Capabilities JSON includes python_and_rhi_quirks"), Root->TryGetArrayField(TEXT("python_and_rhi_quirks"), Quirks) && Quirks && Quirks->Num() >= 3);
+	}
+
+	const FString Guide = Sub->GetAgentQuickstartGuide();
+	TestTrue(TEXT("Quickstart guide contains subsystem call"), Guide.Contains(TEXT("AgentDataOpticsSubsystem")));
 	return true;
 }
 

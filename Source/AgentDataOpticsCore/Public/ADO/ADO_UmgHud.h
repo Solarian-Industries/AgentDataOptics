@@ -26,6 +26,7 @@ namespace ADO_NS
 		bool bDetectedOuterWingSafeZoneLeak = false;
 		bool bDetectedLowContrastOnSnow = false;
 		bool bDetectedLowContrastOnDungeon = false;
+		bool bDetectedLowInternalTextContrast = false;
 		bool bDetectedHoverLayoutJitter = false;
 		FString FailureCode;
 		int32 Width = 0;
@@ -36,6 +37,8 @@ namespace ADO_NS
 		float OuterWingLeakRatio = 0.0f;
 		float MeanWcagContrastOnSnow = 0.0f;
 		float MeanWcagContrastOnDungeon = 0.0f;
+		int32 InternalEdgePixelCount = 0;
+		float InternalTextWcagContrastP10 = 0.0f;
 		float HoverPixelDiffRatio = 0.0f;
 		float HoverCentroidShiftPx = 0.0f;
 		FString DiagnosticStripPngPath;

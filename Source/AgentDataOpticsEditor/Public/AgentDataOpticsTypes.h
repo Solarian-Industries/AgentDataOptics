@@ -688,6 +688,10 @@ struct AGENTDATAOPTICSEDITOR_API FADOLocomotionVatReport
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
 	bool bUsedHardwareRhi = false;
 
+	/** True when left/right foot bones (foot_l/foot_r) were tracked independently to prevent weight-transfer false skate. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	bool bUsedSkeletalFootBones = false;
+
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
 	bool bDetectedFrozenMotion = false;
 
@@ -751,8 +755,20 @@ struct AGENTDATAOPTICSEDITOR_API FADOLumenLookdevReport
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
 	bool bDetectedGrazingFresnelGlare = false;
 
+	/** True when any HDR pixel across the 3 orbit views contains NaN or Inf (shader firefly explosion). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	bool bDetectedNanOrInfFireflies = false;
+
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
 	FString FailureCode;
+
+	/** Number of orbit camera views evaluated (default 3: front key, 120 deg rim, 240 deg shadow side). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	int32 EvaluatedViewCount = 0;
+
+	/** Count of NaN/Inf HDR pixels across all evaluated orbit views. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	int32 NanOrInfPixelCount = 0;
 
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
 	int32 ForegroundPixelCount = 0;
@@ -808,6 +824,10 @@ struct AGENTDATAOPTICSEDITOR_API FADOUmgHudOpticsReport
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
 	bool bDetectedLowContrastOnDungeon = false;
 
+	/** True when internal foreground text/glyph edges inside an opaque panel fall below MinWcagContrastRatio (p10). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	bool bDetectedLowInternalTextContrast = false;
+
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
 	bool bDetectedHoverLayoutJitter = false;
 
@@ -837,6 +857,14 @@ struct AGENTDATAOPTICSEDITOR_API FADOUmgHudOpticsReport
 
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
 	float MeanWcagContrastOnDungeon = 0.0f;
+
+	/** Count of opaque internal foreground/text edge pixels audited for local 5x5 panel-vs-text WCAG contrast. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	int32 InternalEdgePixelCount = 0;
+
+	/** 10th-percentile local WCAG contrast ratio of internal text/icons against their own panel backing (AA large >= 3.0, AA body >= 4.5). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	float InternalTextWcagContrastP10 = 0.0f;
 
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
 	float HoverPixelDiffRatio = 0.0f;

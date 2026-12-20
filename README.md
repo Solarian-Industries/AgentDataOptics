@@ -49,11 +49,18 @@ Because `AgentDataOpticsCore` has **zero UHT types**, any marketplace / FAB plug
 9. **Locomotion, Foot-Sliding & VAT Deformation Optics (`ADO_LocomotionVat`)**
    - `RunLocomotionVatDataOptics`: Sweeps animation phases via `FGPUSkinCache` / CPU pose readback to measure foot-skate slip, frozen motion, and VAT/skinning vertex-jump explosions (`SKINNING_OR_VAT_SPIKE_EXPLOSION`, `FROZEN_LOCOMOTION_OR_VAT`, `FOOT_SKATE_SLIP`).
 10. **Lumen, Virtual Shadow Map & Lookdev Optics (`ADO_LumenLookdev`)**
-    - `RunLumenLookdevDataOptics`: Multi-angle HDR AOV exposure, clipped-highlight ratio, coal/snow PBR albedo traps, grazing Fresnel glare, and fallback `WorldGridMaterial` checks (`WORLD_GRID_FALLBACK_MATERIAL`, `LUMEN_GRAZING_FRESNEL_GLARE`, `LUMEN_HDR_HIGHLIGHT_CLIPPING`, `LUMEN_COAL_ALBEDO_TRAP`, `LUMEN_SNOW_ALBEDO_TRAP`).
+    - `RunLumenLookdevDataOptics`: 3-angle orbit (`0°` key, `120°` rim, `240°` rear shadow) HDR AOV exposure, NaN/Inf firefly audit, clipped-highlight ratio, coal/snow PBR albedo traps, grazing Fresnel glare, and fallback `WorldGridMaterial` checks (`LUMEN_NAN_OR_INF_FIREFLIES`, `WORLD_GRID_FALLBACK_MATERIAL`, `LUMEN_GRAZING_FRESNEL_GLARE`, `LUMEN_HDR_HIGHLIGHT_CLIPPING`, `LUMEN_COAL_ALBEDO_TRAP`, `LUMEN_SNOW_ALBEDO_TRAP`).
 11. **UMG / HUD Ultrawide (`32:9`) Safe-Zone, Hover-Jitter & WCAG Contrast Optics (`ADO_UmgHud`)**
-    - `RunUmgHudPngDataOptics`: Validates HUD PNG captures for central `16:9` safe-zone discipline on `32:9` Dual-4K monitors, hover layout centroid jitter, and WCAG AA contrast over snow & dungeon backdrops (`ULTRAWIDE_OUTER_WING_SAFEZONE_LEAK`, `HUD_HOVER_LAYOUT_JITTER`, `HUD_LOW_WCAG_CONTRAST`, `HUD_EMPTY_TRANSPARENT_CANVAS`).
+    - `RunUmgWidgetDataOptics` (live offscreen `FWidgetRenderer` capture of a `UUserWidget`) & `RunUmgHudPngDataOptics`: Validates HUD renders for central `16:9` safe-zone discipline on `32:9` Dual-4K monitors, hover layout centroid jitter, Snow/Dungeon backdrop WCAG contrast, and local internal panel-vs-text WCAG p10 contrast (`ULTRAWIDE_OUTER_WING_SAFEZONE_LEAK`, `HUD_HOVER_LAYOUT_JITTER`, `HUD_LOW_INTERNAL_TEXT_CONTRAST`, `HUD_LOW_WCAG_CONTRAST`, `HUD_EMPTY_TRANSPARENT_CANVAS`).
 12. **Niagara / VFX Differential Optics (`ADO_NiagaraVfx`)**
     - `RunNiagaraVfxDataOptics`: Differential HDR capture (VFX visible vs. hidden across temporal ticks) detecting NaN/Inf shader explosions, bounding-box blowouts, dead/invisible emitters, and HDR bloom blowout (`VFX_NAN_OR_INF_SHADER_EXPLOSION`, `VFX_BOUNDS_EXPLOSION`, `VFX_INVISIBLE_OR_DEAD_EMITTER`, `VFX_HDR_BLOOM_BLOWOUT`) with zero Niagara link dependency.
+
+### Source-Less AI / MCP Self-Discovery & Bundled Agent Skill
+
+An AI agent connecting via UE 5.9 MCP or Python without C++ source access can orient itself in one call:
+- `ado.get_agent_capabilities_json()` — returns live UE version, GPU vs. `-NullRHI` status, compiled slice flags (`ADO_WITH_*`), UE Python quirks, every lens method with units/sign conventions, and exact failure codes.
+- `ado.get_agent_quickstart_guide()` — returns a concise Markdown quickstart cheat-sheet.
+- **[AgentSkills/agent-data-optics/SKILL.md](AgentSkills/agent-data-optics/SKILL.md)** — bundled AI/MCP skill (packaged automatically by [Config/FilterPlugin.ini](Config/FilterPlugin.ini) in Fab/binary builds).
 
 ### Optional External Python Bridge (GameAssetPipeline Integration)
 

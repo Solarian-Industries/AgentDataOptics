@@ -30,7 +30,10 @@ namespace ADO_NS
 		bool bDetectedSnowAlbedoTrap = false;
 		bool bDetectedHdrClipping = false;
 		bool bDetectedGrazingFresnelGlare = false;
+		bool bDetectedNanOrInfFireflies = false;
 		FString FailureCode;
+		int32 EvaluatedViewCount = 0;
+		int32 NanOrInfPixelCount = 0;
 		int32 ForegroundPixelCount = 0;
 		float MeanBaseColorLuminance = 0.0f;
 		float DarkCoalRatio = 0.0f;

@@ -15,15 +15,23 @@
 #include "ADO/ADO_SkinCache.h"
 #include "ADO/ADO_UmgHud.h"
 
+#include "Blueprint/UserWidget.h"
 #include "Dom/JsonObject.h"
 #include "Engine/Engine.h"
+#include "Engine/TextureRenderTarget2D.h"
 #include "Engine/World.h"
 #include "HAL/PlatformMisc.h"
 #include "HAL/PlatformProcess.h"
+#include "Misc/App.h"
+#include "Misc/EngineVersion.h"
 #include "Misc/FileHelper.h"
 #include "Misc/Paths.h"
+#include "RHI.h"
+#include "RenderingThread.h"
 #include "Serialization/JsonReader.h"
 #include "Serialization/JsonSerializer.h"
+#include "Serialization/JsonWriter.h"
+#include "Slate/WidgetRenderer.h"
 
 namespace
 {
@@ -560,6 +568,7 @@ FADOLocomotionVatReport UAgentDataOpticsSubsystem::RunLocomotionVatDataOptics(
 	Out.ComponentName = In.ComponentName;
 	Out.bPassed = In.bPassed;
 	Out.bUsedHardwareRhi = In.bUsedHardwareRhi;
+	Out.bUsedSkeletalFootBones = In.bUsedSkeletalFootBones;
 	Out.bDetectedFrozenMotion = In.bDetectedFrozenMotion;
 	Out.bDetectedSkinningSpike = In.bDetectedSkinningSpike;
 	Out.bDetectedFootSkate = In.bDetectedFootSkate;
@@ -606,7 +615,10 @@ FADOLumenLookdevReport UAgentDataOpticsSubsystem::RunLumenLookdevDataOptics(
 	Out.bDetectedSnowAlbedoTrap = In.bDetectedSnowAlbedoTrap;
 	Out.bDetectedHdrClipping = In.bDetectedHdrClipping;
 	Out.bDetectedGrazingFresnelGlare = In.bDetectedGrazingFresnelGlare;
+	Out.bDetectedNanOrInfFireflies = In.bDetectedNanOrInfFireflies;
 	Out.FailureCode = In.FailureCode;
+	Out.EvaluatedViewCount = In.EvaluatedViewCount;
+	Out.NanOrInfPixelCount = In.NanOrInfPixelCount;
 	Out.ForegroundPixelCount = In.ForegroundPixelCount;
 	Out.MeanBaseColorLuminance = In.MeanBaseColorLuminance;
 	Out.DarkCoalRatio = In.DarkCoalRatio;
@@ -640,6 +652,7 @@ FADOUmgHudOpticsReport UAgentDataOpticsSubsystem::RunUmgHudPngDataOptics(
 	Out.bDetectedOuterWingSafeZoneLeak = In.bDetectedOuterWingSafeZoneLeak;
 	Out.bDetectedLowContrastOnSnow = In.bDetectedLowContrastOnSnow;
 	Out.bDetectedLowContrastOnDungeon = In.bDetectedLowContrastOnDungeon;
+	Out.bDetectedLowInternalTextContrast = In.bDetectedLowInternalTextContrast;
 	Out.bDetectedHoverLayoutJitter = In.bDetectedHoverLayoutJitter;
 	Out.FailureCode = In.FailureCode;
 	Out.Width = In.Width;
@@ -650,6 +663,92 @@ FADOUmgHudOpticsReport UAgentDataOpticsSubsystem::RunUmgHudPngDataOptics(
 	Out.OuterWingLeakRatio = In.OuterWingLeakRatio;
 	Out.MeanWcagContrastOnSnow = In.MeanWcagContrastOnSnow;
 	Out.MeanWcagContrastOnDungeon = In.MeanWcagContrastOnDungeon;
+	Out.InternalEdgePixelCount = In.InternalEdgePixelCount;
+	Out.InternalTextWcagContrastP10 = In.InternalTextWcagContrastP10;
+	Out.HoverPixelDiffRatio = In.HoverPixelDiffRatio;
+	Out.HoverCentroidShiftPx = In.HoverCentroidShiftPx;
+	Out.DiagnosticStripPngPath = In.DiagnosticStripPngPath;
+	Out.SummaryLog = In.SummaryLog;
+#endif
+	return Out;
+}
+
+FADOUmgHudOpticsReport UAgentDataOpticsSubsystem::RunUmgWidgetDataOptics(
+	UUserWidget* TargetWidget,
+	int32 Width,
+	int32 Height,
+	float MaxAllowedOuterWingLeakRatio,
+	float MinWcagContrastRatio,
+	const FString& OptionalDiagnosticStripPngPath)
+{
+	FADOUmgHudOpticsReport Out;
+#if ADO_WITH_UMG_HUD
+	if (!TargetWidget)
+	{
+		Out.FailureCode = TEXT("HUD_NULL_WIDGET");
+		Out.SummaryLog = TEXT("[AgentDataOptics — UmgHud] Failed: TargetWidget is null.");
+		return Out;
+	}
+	if (GUsingNullRHI || GDynamicRHI == nullptr || !FApp::CanEverRender())
+	{
+		Out.FailureCode = TEXT("HUD_REQUIRES_HARDWARE_RHI");
+		Out.SummaryLog = TEXT("[AgentDataOptics — UmgHud] Live UUserWidget rendering requires hardware RHI (run with -AllowCommandletRendering or use RunUmgHudPngDataOptics).");
+		return Out;
+	}
+
+	const int32 SafeW = FMath::Clamp(Width, 64, 7680);
+	const int32 SafeH = FMath::Clamp(Height, 64, 4320);
+	TSharedRef<SWidget> SlateWidget = TargetWidget->TakeWidget();
+
+	FWidgetRenderer* Renderer = new FWidgetRenderer(/*bUseGammaCorrection=*/true, /*bInClearTarget=*/true);
+	UTextureRenderTarget2D* RT = FWidgetRenderer::CreateTargetFor(FVector2D(SafeW, SafeH), TF_Bilinear, /*bUseGammaCorrection=*/true);
+	if (!RT)
+	{
+		BeginCleanup(Renderer);
+		Out.FailureCode = TEXT("HUD_RENDER_TARGET_FAILED");
+		Out.SummaryLog = TEXT("[AgentDataOptics — UmgHud] Failed to allocate UTextureRenderTarget2D.");
+		return Out;
+	}
+	RT->ClearColor = FLinearColor(0.0f, 0.0f, 0.0f, 0.0f);
+	RT->UpdateResourceImmediate(true);
+	Renderer->DrawWidget(RT, SlateWidget, FVector2D(SafeW, SafeH), 0.0f, false);
+	FlushRenderingCommands();
+
+	TArray<FColor> Pixels;
+	bool bReadOk = false;
+	if (FTextureRenderTargetResource* Res = RT->GameThread_GetRenderTargetResource())
+	{
+		bReadOk = Res->ReadPixels(Pixels);
+	}
+	BeginCleanup(Renderer);
+
+	if (!bReadOk || Pixels.Num() != SafeW * SafeH)
+	{
+		Out.FailureCode = TEXT("HUD_READBACK_FAILED");
+		Out.SummaryLog = TEXT("[AgentDataOptics — UmgHud] Failed to read back rendered UUserWidget pixels.");
+		return Out;
+	}
+
+	const ADO_NS::FUmgHudOpticsReport In = ADO_NS::RunUmgHudBufferDataOptics(
+		Pixels, SafeW, SafeH, nullptr, MaxAllowedOuterWingLeakRatio, MinWcagContrastRatio, 2.0f, OptionalDiagnosticStripPngPath);
+	Out.bPassed = In.bPassed;
+	Out.bIsUltrawideCanvas = In.bIsUltrawideCanvas;
+	Out.bDetectedOuterWingSafeZoneLeak = In.bDetectedOuterWingSafeZoneLeak;
+	Out.bDetectedLowContrastOnSnow = In.bDetectedLowContrastOnSnow;
+	Out.bDetectedLowContrastOnDungeon = In.bDetectedLowContrastOnDungeon;
+	Out.bDetectedLowInternalTextContrast = In.bDetectedLowInternalTextContrast;
+	Out.bDetectedHoverLayoutJitter = In.bDetectedHoverLayoutJitter;
+	Out.FailureCode = In.FailureCode;
+	Out.Width = In.Width;
+	Out.Height = In.Height;
+	Out.AspectRatio = In.AspectRatio;
+	Out.ActiveUiPixelCount = In.ActiveUiPixelCount;
+	Out.OuterWingLeakPixelCount = In.OuterWingLeakPixelCount;
+	Out.OuterWingLeakRatio = In.OuterWingLeakRatio;
+	Out.MeanWcagContrastOnSnow = In.MeanWcagContrastOnSnow;
+	Out.MeanWcagContrastOnDungeon = In.MeanWcagContrastOnDungeon;
+	Out.InternalEdgePixelCount = In.InternalEdgePixelCount;
+	Out.InternalTextWcagContrastP10 = In.InternalTextWcagContrastP10;
 	Out.HoverPixelDiffRatio = In.HoverPixelDiffRatio;
 	Out.HoverCentroidShiftPx = In.HoverCentroidShiftPx;
 	Out.DiagnosticStripPngPath = In.DiagnosticStripPngPath;
@@ -857,7 +956,9 @@ FADOEscalationRouteReport UAgentDataOpticsSubsystem::RouteDataOpticsEscalation(
 	const FString& CriticVerdictPath,
 	const FString& OutputJsonPath,
 	const FString& GameAssetPipelineRoot,
-	const FString& PythonExecutable)
+	const FString& PythonExecutable,
+	const FString& StateFilePath,
+	int32 MaxFixIterations)
 {
 	FADOEscalationRouteReport Out;
 	const FString ScriptPath = ResolveGameAssetPipelineScript(GameAssetPipelineRoot, TEXT("blind_critic.py"));
@@ -876,6 +977,10 @@ FADOEscalationRouteReport UAgentDataOpticsSubsystem::RouteDataOpticsEscalation(
 	if (!LearnedReportPath.IsEmpty()) Params += FString::Printf(TEXT(" --learned-report %s"), *QuoteArg(LearnedReportPath));
 	if (!CriticVerdictPath.IsEmpty()) Params += FString::Printf(TEXT(" --verdict %s"), *QuoteArg(CriticVerdictPath));
 	if (!OutputJsonPath.IsEmpty()) Params += FString::Printf(TEXT(" --out %s"), *QuoteArg(OutputJsonPath));
+	if (!StateFilePath.IsEmpty())
+	{
+		Params += FString::Printf(TEXT(" --state-file %s --max-fix-iterations %d"), *QuoteArg(StateFilePath), FMath::Max(1, MaxFixIterations));
+	}
 
 	int32 ReturnCode = -1;
 	FString StdOut, StdErr;
@@ -907,4 +1012,96 @@ FADOEscalationRouteReport UAgentDataOpticsSubsystem::RouteDataOpticsEscalation(
 		TEXT("[AgentDataOptics — Bridge Route] route=%s final=%s needs_critic=%s rc=%d"),
 		*Out.Route, Out.bFinal ? TEXT("true") : TEXT("false"), Out.bNeedsBlindCritic ? TEXT("true") : TEXT("false"), Out.ExitCode);
 	return Out;
+}
+
+FString UAgentDataOpticsSubsystem::GetAgentCapabilitiesJson() const
+{
+	TSharedRef<FJsonObject> Root = MakeShared<FJsonObject>();
+	Root->SetStringField(TEXT("plugin"), TEXT("AgentDataOptics"));
+	Root->SetStringField(TEXT("subsystem_python"), TEXT("unreal.get_editor_subsystem(unreal.AgentDataOpticsSubsystem)"));
+	Root->SetStringField(TEXT("engine_version"), FEngineVersion::Current().ToString(EVersionComponent::Patch));
+	const bool bHasGpuRhi = (!GUsingNullRHI && GDynamicRHI != nullptr && FApp::CanEverRender());
+	Root->SetBoolField(TEXT("using_null_rhi"), GUsingNullRHI);
+	Root->SetBoolField(TEXT("hardware_rhi_available"), bHasGpuRhi);
+	Root->SetStringField(TEXT("rhi_name"), (GDynamicRHI != nullptr) ? FString(GDynamicRHI->GetName()) : TEXT("NullRHI"));
+
+	TSharedRef<FJsonObject> Slices = MakeShared<FJsonObject>();
+	Slices->SetBoolField(TEXT("core"), true);
+	Slices->SetBoolField(TEXT("multicomp"), true);
+	Slices->SetBoolField(TEXT("garment"), true);
+	Slices->SetBoolField(TEXT("contour"), true);
+	Slices->SetBoolField(TEXT("chaos_cloth"), ADO_WITH_CHAOS_CLOTH != 0);
+	Slices->SetBoolField(TEXT("groom"), ADO_WITH_GROOM != 0);
+	Slices->SetBoolField(TEXT("destructible"), ADO_WITH_GEOMETRY_COLLECTION != 0);
+	Slices->SetBoolField(TEXT("level_grounding"), ADO_WITH_LEVEL_GROUNDING != 0);
+	Slices->SetBoolField(TEXT("locomotion_vat"), ADO_WITH_LOCOMOTION_VAT != 0);
+	Slices->SetBoolField(TEXT("lumen_lookdev"), ADO_WITH_LUMEN_LOOKDEV != 0);
+	Slices->SetBoolField(TEXT("umg_hud"), ADO_WITH_UMG_HUD != 0);
+	Slices->SetBoolField(TEXT("niagara_vfx"), ADO_WITH_NIAGARA_VFX != 0);
+	Slices->SetBoolField(TEXT("python_bridge"), true);
+	Root->SetObjectField(TEXT("compiled_slices"), Slices);
+
+	TArray<TSharedPtr<FJsonValue>> Quirks;
+	Quirks.Add(MakeShared<FJsonValueString>(TEXT("UE Python strips leading 'b' from C++ bool UPROPERTYs: read report.passed (not b_passed), report.detected_floating_garment, etc.")));
+	Quirks.Add(MakeShared<FJsonValueString>(TEXT("Use forward slashes inside UnrealEditor-Cmd.exe -script=\"C:/path/to/ue_script.py\" so \\u is not parsed as a Unicode escape.")));
+	Quirks.Add(MakeShared<FJsonValueString>(TEXT("Pass -AllowCommandletRendering (or -ExecutePythonScript) for live GPU D3D12/Metal captures; -NullRHI runs CPU software fallbacks.")));
+	Quirks.Add(MakeShared<FJsonValueString>(TEXT("Signed clearance sign convention (mm): negative (< -0.25 or < -1.0 mm) = skin poke-through; positive above support bound = floating/hovering garment.")));
+	Root->SetArrayField(TEXT("python_and_rhi_quirks"), Quirks);
+
+	auto MakeLens = [](const TCHAR* PyMethod, const TCHAR* Purpose, const TCHAR* Units, const TCHAR* FailureCodes)
+	{
+		TSharedRef<FJsonObject> Obj = MakeShared<FJsonObject>();
+		Obj->SetStringField(TEXT("python_method"), PyMethod);
+		Obj->SetStringField(TEXT("purpose"), Purpose);
+		Obj->SetStringField(TEXT("units"), Units);
+		Obj->SetStringField(TEXT("failure_codes"), FailureCodes);
+		return MakeShared<FJsonValueObject>(Obj);
+	};
+
+	TArray<TSharedPtr<FJsonValue>> Lenses;
+	Lenses.Add(MakeLens(TEXT("run_mesh_data_optics"), TEXT("Single-component GPU SkinCache VRAM + G-Buffer fold/divergence/WorldGrid check"), TEXT("cm focus, mm divergence, deg creases"), TEXT("WORLD_GRID_FALLBACK_MATERIAL")));
+	Lenses.Add(MakeLens(TEXT("run_animation_data_optics"), TEXT("Time-sweep GPU SkinCache validation across AnimSequence keyframes"), TEXT("sec time, mm divergence"), TEXT("SKINNING_DIVERGENCE")));
+	Lenses.Add(MakeLens(TEXT("run_actor_multi_component_data_optics"), TEXT("Deep 25cm Z-stack poke-through + floating hover + modular Body<->Face seam cracks"), TEXT("cm search depth, mm signed clearance"), TEXT("UE_MULTI_COMP_HOVERING_GARMENT, UE_MULTI_COMP_POKE_THROUGH")));
+	Lenses.Add(MakeLens(TEXT("run_garment_fit_data_optics"), TEXT("Two-sided 7-zone 3D garment clearance + open collar-rim loop + 4-panel Tailor's Cutaway PNG"), TEXT("mm signed clearance"), TEXT("GARMENT_FLOATING_AND_POKE_THROUGH, GARMENT_COLLAR_FLOATING_GAP, GARMENT_SHOULDER_FLOATING_GAP, GARMENT_SUPPORT_ZONE_HOVER, GARMENT_SKIN_POKE_THROUGH")));
+	Lenses.Add(MakeLens(TEXT("run_cloth_settle_delta_optics"), TEXT("Pre-sim vs post-sim Chaos Cloth collider inflation hover & frozen cloth check"), TEXT("mm delta, substeps"), TEXT("COLLIDER_CAPSULE_INFLATION_HOVER, FROZEN_RIGID_CLOTH_SIM")));
+	Lenses.Add(MakeLens(TEXT("run_contour_and_symmetry_data_optics"), TEXT("Silhouette peaks, true 3D mirrored-surface asymmetry, Face Laplacian lumpiness & 512px Face ROI Glossy Matcap strip"), TEXT("cm heights/widths, mm 3D asymmetry & roughness"), TEXT("FACE_SKIN_LUMPINESS, FACE_3D_MIRROR_ASYMMETRY")));
+	Lenses.Add(MakeLens(TEXT("inspect_groom_data_optics"), TEXT("Niagara HairStrands VRAM control points + differential hair pass + headgear poke-through"), TEXT("cm step, mm poke/compression"), TEXT("GROOM_EXPLODED_STRANDS, GROOM_HEADGEAR_POKE")));
+	Lenses.Add(MakeLens(TEXT("inspect_destructible_data_optics"), TEXT("GeometryCollection intact RootProxy pinhole, depth pop & internal fracture fallback material check"), TEXT("mm pop, cm dispersion"), TEXT("ROOT_PROXY_PINHOLE, INTERNAL_FALLBACK_MATERIAL")));
+	Lenses.Add(MakeLens(TEXT("run_level_grounding_data_optics"), TEXT("Multi-footprint raycast + software triangle fallback detecting floating, sunk, or unsupported props"), TEXT("mm gap (+ floating, - sunk), deg slope"), TEXT("PROP_FLOATING, PROP_SUNK, PROP_UNSUPPORTED")));
+	Lenses.Add(MakeLens(TEXT("run_locomotion_vat_data_optics"), TEXT("Per-foot planted stance skate (foot_l/foot_r bones or L/R clusters), frozen motion & skinning/VAT spikes"), TEXT("cm disp, mm jump, cm/s foot slide"), TEXT("SKINNING_OR_VAT_SPIKE_EXPLOSION, FROZEN_LOCOMOTION_OR_VAT, FOOT_SKATE_SLIP")));
+	Lenses.Add(MakeLens(TEXT("run_lumen_lookdev_data_optics"), TEXT("3-angle orbit (0/120/240 deg) HDR NaN fireflies, coal/snow albedo traps, HDR clipping & grazing Fresnel glare"), TEXT("0..1 ratios, EV dynamic range"), TEXT("LUMEN_NAN_OR_INF_FIREFLIES, WORLD_GRID_FALLBACK_MATERIAL, LUMEN_GRAZING_FRESNEL_GLARE, LUMEN_HDR_HIGHLIGHT_CLIPPING, LUMEN_COAL_ALBEDO_TRAP, LUMEN_SNOW_ALBEDO_TRAP")));
+	Lenses.Add(MakeLens(TEXT("run_umg_hud_png_data_optics"), TEXT("Ultrawide 32:9 centered 16:9 safe-zone, Snow/Dungeon WCAG, local internal panel-vs-text WCAG p10 & hover jitter"), TEXT("px shift, 0..1 leak ratio, WCAG ratio"), TEXT("HUD_EMPTY_TRANSPARENT_CANVAS, ULTRAWIDE_OUTER_WING_SAFEZONE_LEAK, HUD_HOVER_LAYOUT_JITTER, HUD_LOW_INTERNAL_TEXT_CONTRAST, HUD_LOW_WCAG_CONTRAST")));
+	Lenses.Add(MakeLens(TEXT("run_umg_widget_data_optics"), TEXT("Live offscreen FWidgetRenderer capture of a UUserWidget -> full UMG/HUD optics check (requires hardware RHI)"), TEXT("px width/height, WCAG ratio"), TEXT("HUD_REQUIRES_HARDWARE_RHI, ULTRAWIDE_OUTER_WING_SAFEZONE_LEAK, HUD_LOW_INTERNAL_TEXT_CONTRAST")));
+	Lenses.Add(MakeLens(TEXT("run_niagara_vfx_data_optics"), TEXT("Differential HDR VFX visible vs hidden audit (NaN shader explosions, bounds blowouts, dead emitters, bloom)"), TEXT("cm bounds, linear HDR lum"), TEXT("VFX_NAN_OR_INF_SHADER_EXPLOSION, VFX_BOUNDS_EXPLOSION, VFX_INVISIBLE_OR_DEAD_EMITTER, VFX_HDR_BLOOM_BLOWOUT")));
+	Lenses.Add(MakeLens(TEXT("run_external_learned_character_optics"), TEXT("Optional GameAssetPipeline Tier-2 bridge (InsightFace + DINOv2 + LPIPS + DSINE + MediaPipe Hands)"), TEXT("cosine, deg, ratios"), TEXT("FACE_DETECTION_COLLAPSE, FACE_IDENTITY_DRIFT, FACE_NORMAL_RELIEF_CAMOUFLAGE, HAND_ANATOMY_COLLAPSE")));
+	Lenses.Add(MakeLens(TEXT("build_blind_critic_packet"), TEXT("Optional GameAssetPipeline Tier-3 sanitized neutral packet builder (zero filename/verdict leaks)"), TEXT("max 4 strips <= 2048px"), TEXT("CONTEXT_LEAK")));
+	Lenses.Add(MakeLens(TEXT("route_data_optics_escalation"), TEXT("Optional Upstream-vs-Downstream router with deterministic max-2-iteration Stop Polishing Garbage gate"), TEXT("exit codes: 0 SHIP, 1 FIX_DOWNSTREAM, 3 REJECT_UPSTREAM_REROLL, 4 ESCALATE_BLIND_CRITIC"), TEXT("SHIP, FIX_DOWNSTREAM, REJECT_UPSTREAM_REROLL, ESCALATE_BLIND_CRITIC")));
+	Root->SetArrayField(TEXT("lenses"), Lenses);
+
+	FString OutStr;
+	const TSharedRef<TJsonWriter<>> Writer = TJsonWriterFactory<>::Create(&OutStr);
+	FJsonSerializer::Serialize(Root, Writer);
+	return OutStr;
+}
+
+FString UAgentDataOpticsSubsystem::GetAgentQuickstartGuide() const
+{
+	return FString::Printf(
+		TEXT("# AgentDataOptics Quickstart (UE %s | RHI=%s)\n")
+		TEXT("1. Subsystem: `ado = unreal.get_editor_subsystem(unreal.AgentDataOpticsSubsystem)`\n")
+		TEXT("2. Inspect live JSON capabilities: `ado.get_agent_capabilities_json()`\n")
+		TEXT("3. Garment Fit + Cutaway PNG:\n")
+		TEXT("   `rep = ado.run_garment_fit_data_optics(body_comp, garment_comp, 'C:/out/cutaway.png')`\n")
+		TEXT("   Check `rep.passed`, `rep.failure_code`, `rep.collar_rim_gap_p90_mm`, `rep.hovering_vertex_count`, `rep.poke_through_vertex_count`.\n")
+		TEXT("4. Cloth Settle (collider hover / frozen sim): `ado.run_cloth_settle_delta_optics(body_comp, cloth_comp)`\n")
+		TEXT("5. Face Symmetry, Lumpiness & Glossy Matcap Strip: `ado.run_contour_and_symmetry_data_optics(actor, 384, 'C:/out/contour.png', 'C:/out/face_matcap.png', 512)`\n")
+		TEXT("6. Level Grounding: `ado.run_level_grounding_data_optics(world, actors, 15.0, 25.0, 200.0, 'C:/out/ground.png')`\n")
+		TEXT("7. Locomotion / Lookdev / HUD / VFX:\n")
+		TEXT("   - `ado.run_locomotion_vat_data_optics(skel_comp, anim_seq)`\n")
+		TEXT("   - `ado.run_lumen_lookdev_data_optics(actor)` (3-angle orbit + NaN firefly check)\n")
+		TEXT("   - `ado.run_umg_widget_data_optics(widget, 3840, 1080)` or `ado.run_umg_hud_png_data_optics(png_path)`\n")
+		TEXT("   - `ado.run_niagara_vfx_data_optics(vfx_comp)`\n")
+		TEXT("Note: UE Python strips leading 'b' from C++ bool fields (`bPassed` -> `passed`). Always pass forward slashes in `-script=\"C:/.../script.py\"`."),
+		*FEngineVersion::Current().ToString(EVersionComponent::Patch),
+		(!GUsingNullRHI && GDynamicRHI != nullptr) ? GDynamicRHI->GetName() : TEXT("NullRHI"));
 }

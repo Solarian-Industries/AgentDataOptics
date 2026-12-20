@@ -24,6 +24,9 @@ public class AgentDataOpticsEditor : ModuleRules
 		{
 			"RenderCore",
 			"RHI",
+			"Slate",
+			"SlateCore",
+			"UMG",
 			"ChaosClothAssetEngine",
 			"GeometryFramework",
 			"GeometryCore",
