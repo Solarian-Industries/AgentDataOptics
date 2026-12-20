@@ -100,7 +100,13 @@ namespace ADO_NS
 		const UMaterial* DefaultSurfMat = UMaterial::GetDefaultMaterial(MD_Surface);
 		const bool bIsSkinned = (Cast<USkinnedMeshComponent>(Comp) != nullptr);
 #if ADO_WITH_GROOM
-		const bool bIsGroom = (Cast<UGroomComponent>(Comp) != nullptr);
+		const UGroomComponent* GroomC = Cast<UGroomComponent>(Comp);
+		const bool bIsGroom = (GroomC != nullptr);
+		// Skip empty GroomComponents (e.g. unassigned Mustache/Beard slots on female MetaHumans)
+		if (GroomC && !GroomC->GroomAsset)
+		{
+			return false;
+		}
 #else
 		const bool bIsGroom = false;
 #endif
@@ -117,7 +123,8 @@ namespace ADO_NS
 			UMaterial* BaseMat = MatIf->GetMaterial();
 			if (!BaseMat || BaseMat == DefaultSurfMat) return true;
 			const FString BaseName = BaseMat->GetName();
-			if (BaseName.Contains(TEXT("WorldGridMaterial")) || BaseName.Contains(TEXT("DefaultMaterial")))
+			// Do not false-flag UE's legitimate HairDefaultMaterial on HairStrands grooms
+			if (BaseName.Contains(TEXT("WorldGridMaterial")) || BaseName.Equals(TEXT("DefaultMaterial"), ESearchCase::IgnoreCase))
 			{
 				return true;
 			}

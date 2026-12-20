@@ -49,8 +49,18 @@ namespace ADO_NS
 		}
 
 		const float StepSec = SafeDuration / static_cast<float>(SafePhases - 1);
+		// Normalize displacement jumps to a 30 Hz frame step so coarse phase sampling across long clips
+		// (e.g. 28 s ROM animations) never false-flags healthy arm swings while real 1-frame spikes still fail.
+		const float FrameNormFactor = FMath::Min(1.0f, (1.0f / 30.0f) / FMath::Max(StepSec, 1.0f / 60.0f));
+
+		FCaptureSession Session(TargetComponent->GetWorld(), 128);
+		const TArray<UPrimitiveComponent*> TargetList = { TargetComponent };
+
 		TArray<FVector> FirstPositions;
 		TArray<FVector> PrevPositions;
+		struct FRestEdge { int32 A; int32 B; float RestLenCm; };
+		TArray<FRestEdge> SampledRestEdges;
+		bool bDetectedEdgeTearExplosion = false;
 
 		// Resolve left/right foot bones if evaluating a skeletal character (avoids false skate from L<->R weight transfer)
 		FName LeftFootBone = NAME_None;
@@ -99,15 +109,64 @@ namespace ADO_NS
 			}
 
 			FActualGpuMeshReadbackData Geom;
-			if (!ExtractActualWorldGeometryForPrimitive(TargetComponent, Geom) || Geom.WorldPositions.Num() == 0)
+			if (Session.HasHardwareRhi() && SkelComp)
 			{
-				continue;
+				Session.PrepareFrameForComponents(TargetList);
+				const FBox B = TargetComponent->Bounds.GetBox();
+				const FVector C = B.IsValid ? B.GetCenter() : TargetComponent->GetComponentLocation();
+				const FVector WarmCam = C + FVector(0.0, 120.0, 0.0);
+				FAovFrame WarmAov;
+				Session.CaptureAovFrame(TargetList, WarmCam, (C - WarmCam).Rotation(), true, 160.0f, false, false, WarmAov);
+				Session.InvalidateComponentCache(TargetComponent);
+				if (const FActualGpuMeshReadbackData* GpuG = Session.GetOrReadGeometry(TargetComponent))
+				{
+					Geom = *GpuG;
+				}
+			}
+			if (Geom.WorldPositions.Num() == 0)
+			{
+				if (!ExtractActualWorldGeometryForPrimitive(TargetComponent, Geom) || Geom.WorldPositions.Num() == 0)
+				{
+					continue;
+				}
 			}
 			Report.bUsedHardwareRhi = Report.bUsedHardwareRhi || Geom.bReadFromGpuVram;
 
 			if (FirstPositions.Num() == 0)
 			{
 				FirstPositions = Geom.WorldPositions;
+				// Sample up to 6000 rest triangle edges to detect genuine skinning/VAT tear explosions (frame-step invariant!)
+				const int32 NumTris = Geom.Indices.Num() / 3;
+				const int32 TriStride = FMath::Max(1, NumTris / 2000);
+				SampledRestEdges.Reserve(FMath::Min(NumTris * 3, 6000));
+				for (int32 t = 0; t < NumTris; t += TriStride)
+				{
+					const int32 I0 = static_cast<int32>(Geom.Indices[t * 3 + 0]);
+					const int32 I1 = static_cast<int32>(Geom.Indices[t * 3 + 1]);
+					const int32 I2 = static_cast<int32>(Geom.Indices[t * 3 + 2]);
+					if (!FirstPositions.IsValidIndex(I0) || !FirstPositions.IsValidIndex(I1) || !FirstPositions.IsValidIndex(I2)) continue;
+					const float L01 = static_cast<float>(FVector::Dist(FirstPositions[I0], FirstPositions[I1]));
+					const float L12 = static_cast<float>(FVector::Dist(FirstPositions[I1], FirstPositions[I2]));
+					const float L20 = static_cast<float>(FVector::Dist(FirstPositions[I2], FirstPositions[I0]));
+					if (L01 > 0.2f) SampledRestEdges.Add({ I0, I1, L01 });
+					if (L12 > 0.2f) SampledRestEdges.Add({ I1, I2, L12 });
+					if (L20 > 0.2f) SampledRestEdges.Add({ I2, I0, L20 });
+				}
+			}
+			else if (SampledRestEdges.Num() > 0)
+			{
+				for (const FRestEdge& E : SampledRestEdges)
+				{
+					if (Geom.WorldPositions.IsValidIndex(E.A) && Geom.WorldPositions.IsValidIndex(E.B))
+					{
+						const float CurLen = static_cast<float>(FVector::Dist(Geom.WorldPositions[E.A], Geom.WorldPositions[E.B]));
+						if (CurLen > E.RestLenCm * 4.5f && (CurLen - E.RestLenCm) > 8.0f)
+						{
+							bDetectedEdgeTearExplosion = true;
+							break;
+						}
+					}
+				}
 			}
 
 			// Compute mean displacement vs phase 0, max frame-to-frame jump, and mesh center X
@@ -180,7 +239,7 @@ namespace ADO_NS
 			FLocomotionPhaseSample Sample;
 			Sample.TimeSec = T;
 			Sample.MeanVertexDisplacementCm = (DispCount > 0) ? static_cast<float>(DispSumCm / static_cast<double>(DispCount)) : 0.0f;
-			Sample.MaxVertexJumpMm = static_cast<float>(MaxJumpMm);
+			Sample.MaxVertexJumpMm = static_cast<float>(MaxJumpMm) * FrameNormFactor;
 			Sample.MinFootZCm = static_cast<float>(MinZ);
 			Sample.FootHorizontalSlideCmPerSec = 0.0f;
 
@@ -221,7 +280,7 @@ namespace ADO_NS
 
 		Report.EvaluatedPhaseCount = Report.PhaseSamples.Num();
 		Report.bDetectedFrozenMotion = (Report.EvaluatedPhaseCount < 2 || Report.PeakMeanDisplacementCm < MinExpectedMotionCm);
-		Report.bDetectedSkinningSpike = (Report.PeakVertexJumpMm > MaxAllowedJumpMm);
+		Report.bDetectedSkinningSpike = (Report.PeakVertexJumpMm > MaxAllowedJumpMm) || bDetectedEdgeTearExplosion;
 		Report.bDetectedFootSkate = (Report.PeakFootSlideCmPerSec > MaxAllowedFootSlideCmPerSec);
 		Report.bPassed = (!Report.bDetectedFrozenMotion && !Report.bDetectedSkinningSpike && !Report.bDetectedFootSkate);
 

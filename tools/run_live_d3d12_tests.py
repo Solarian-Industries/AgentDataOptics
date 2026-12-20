@@ -54,7 +54,8 @@ def resolve_ue_cmd(explicit: str | None) -> Path:
 def main() -> int:
     ap = argparse.ArgumentParser(description="Run AgentDataOptics live hardware-RHI (D3D12) GPU test suite.")
     ap.add_argument("--uproject", required=True, help="Path to a UE 5.9+ .uproject with AgentDataOptics enabled.")
-    ap.add_argument("--ue-cmd", default=None, help="Path to UnrealEditor-Cmd.exe (auto-detected if omitted).")
+    ap.add_argument("--ue-cmd", default=None, help="Path to UnrealEditor.exe (or UnrealEditor-Cmd.exe with --commandlet).")
+    ap.add_argument("--commandlet", action="store_true", help="Run via headless UnrealEditor-Cmd.exe -run=pythonscript -AllowCommandletRendering instead of default offscreen UnrealEditor.exe (skips Slate UMG & Niagara world manager).")
     ap.add_argument("--out-dir", default=None, help="Directory for live GPU diagnostic PNGs & live_d3d12_report.json.")
     ap.add_argument("--timeout", type=int, default=300, help="Subprocess timeout in seconds (default: 300).")
     args = ap.parse_args()
@@ -65,6 +66,11 @@ def main() -> int:
         return 2
 
     ue_cmd = resolve_ue_cmd(args.ue_cmd)
+    use_editor_mode = not args.commandlet
+    if use_editor_mode and ue_cmd.name.lower() == "unrealeditor-cmd.exe":
+        gui_exe = ue_cmd.with_name("UnrealEditor.exe")
+        if gui_exe.is_file():
+            ue_cmd = gui_exe
     suite_script = (Path(__file__).resolve().parent / "ue_live_d3d12_optics_suite.py").resolve()
     if not suite_script.is_file():
         print(f"ERROR: suite script missing: {suite_script}", file=sys.stderr)
@@ -78,20 +84,34 @@ def main() -> int:
 
     # Forward slashes avoid UE -script="\u..." Unicode escape bug on Windows paths.
     script_arg = suite_script.as_posix()
-    cmd = [
-        str(ue_cmd),
-        str(uproject),
-        "-run=pythonscript",
-        f"-script={script_arg}",
-        "-AllowCommandletRendering",
-        "-DDC-ForceMemoryCache",
-        "-Unattended",
-        "-NoSplash",
-        "-NoSound",
-        "-NoLogTimes",
-    ]
     env = dict(os.environ)
     env["ADO_LIVE_TEST_OUT_DIR"] = out_dir.as_posix()
+    if use_editor_mode:
+        env["ADO_LIVE_TEST_QUIT_EDITOR"] = "1"
+        cmd = [
+            str(ue_cmd),
+            str(uproject),
+            "/Engine/Maps/Entry",
+            "-RenderOffscreen",
+            "-Unattended",
+            "-NoSplash",
+            "-NoSound",
+            "-NoPause",
+            f"-ExecutePythonScript={script_arg}",
+        ]
+    else:
+        cmd = [
+            str(ue_cmd),
+            str(uproject),
+            "-run=pythonscript",
+            f"-script={script_arg}",
+            "-AllowCommandletRendering",
+            "-DDC-ForceMemoryCache",
+            "-Unattended",
+            "-NoSplash",
+            "-NoSound",
+            "-NoLogTimes",
+        ]
 
     print(f"[AgentDataOptics Live GPU] UE: {ue_cmd}")
     print(f"[AgentDataOptics Live GPU] Project: {uproject}")

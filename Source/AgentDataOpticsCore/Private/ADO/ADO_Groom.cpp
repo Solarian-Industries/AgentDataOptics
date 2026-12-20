@@ -7,6 +7,7 @@
 #include "ADO/ADO_PngStrip.h"
 #include "ADO/ADO_RhiGuards.h"
 
+#include "AssetCompilingManager.h"
 #include "Components/PrimitiveComponent.h"
 #include "GroomAsset.h"
 #include "GroomComponent.h"
@@ -269,23 +270,69 @@ namespace ADO_NS
 		FCaptureSession Session(GroomComponent->GetWorld(), SafeRes);
 		FAovFrame WithHairAov, WithoutHairAov;
 
+		TArray<UPrimitiveComponent*> ShowComps;
+		ShowComps.Add(GroomComponent);
+		if (OptionalHeadgearComponent) ShowComps.Add(OptionalHeadgearComponent);
+
+		// Flush pending GroomAsset / HairStrands DDC compilation & render-state creation before reading bounds or VRAM
 		if (Session.HasHardwareRhi())
 		{
-			const FBox Bounds = GroomComponent->Bounds.GetBox().IsValid
-				? GroomComponent->Bounds.GetBox()
-				: FBox(GroomComponent->GetComponentLocation() - FVector(25.0), GroomComponent->GetComponentLocation() + FVector(25.0));
+			FAssetCompilingManager::Get().FinishAllCompilation();
+			GroomComponent->UpdateBounds();
+			Session.PrepareFrameForComponents(ShowComps);
+		}
+
+		// Read strands first so camera framing uses ACTUAL strand world bounds (MetaHuman grooms are often authored
+		// in character-origin coordinates with vertices ~155-180 cm above component root!).
+		FActualGpuGroomReadbackData GroomData;
+		const bool bReadGroomInitial = ReadActualGpuGroomStrandsForComponent(GroomComponent, GroomData);
+		FBox StrandBounds(ForceInit);
+		if (bReadGroomInitial)
+		{
+			for (const FVector& Pt : GroomData.WorldPoints)
+			{
+				StrandBounds += Pt;
+			}
+		}
+
+		if (Session.HasHardwareRhi())
+		{
+			FBox Bounds = StrandBounds.IsValid ? StrandBounds : GroomComponent->Bounds.GetBox();
+			if (!Bounds.IsValid || Bounds.GetSize().Size() < 1.0)
+			{
+				Bounds = FBox(GroomComponent->GetComponentLocation() - FVector(25.0), GroomComponent->GetComponentLocation() + FVector(25.0));
+			}
+			if (OptionalHeadgearComponent && OptionalHeadgearComponent->Bounds.GetBox().IsValid)
+			{
+				const FBox HelmB = OptionalHeadgearComponent->Bounds.GetBox();
+				if (FVector::Distance(HelmB.GetCenter(), Bounds.GetCenter()) < 80.0)
+				{
+					Bounds += HelmB;
+				}
+			}
 			const FVector Center = Bounds.GetCenter();
-			const float Span = FMath::Max(static_cast<float>(Bounds.GetSize().GetMax()), 25.0f);
-			const FVector CamLoc = Center + FVector(0.0, Span * 2.4, Span * 0.15);
+			const float Span = FMath::Max(static_cast<float>(Bounds.GetSize().GetMax()), 22.0f);
+			// Perspective camera (UE 5.9 FHairStrands visibility requires perspective projection, not orthographic!)
+			const float FovDeg = 32.0f;
+			const float Dist = (Span * 0.68f) / FMath::Max(FMath::Tan(FMath::DegreesToRadians(FovDeg * 0.5f)), 0.1f);
+			const FVector CamLoc = Center + FVector(Dist * 0.45, Dist * 0.92, Span * 0.12);
 			const FRotator CamRot = (Center - CamLoc).Rotation();
 
-			TArray<UPrimitiveComponent*> ShowComps;
-			ShowComps.Add(GroomComponent);
-			if (OptionalHeadgearComponent) ShowComps.Add(OptionalHeadgearComponent);
+			// Warm up 2 perspective frames so HairStrands deformed buffers & materials stream in cleanly
+			Session.WarmupVirtualTextures(ShowComps, CamLoc, CamRot, /*bOrtho=*/false, FovDeg, 2);
 
-			Session.PrepareFrameForComponents(ShowComps);
-			const bool bGotWithHair = Session.CaptureAovFrame(ShowComps, CamLoc, CamRot, /*bOrtho=*/true, Span * 1.35f, /*bBase=*/false, /*bHdr=*/true, WithHairAov, /*bEnableHair=*/true);
-			const bool bGotNoHair = Session.CaptureAovFrame(ShowComps, CamLoc, CamRot, /*bOrtho=*/true, Span * 1.35f, /*bBase=*/false, /*bHdr=*/true, WithoutHairAov, /*bEnableHair=*/false);
+			// Re-try GPU VRAM readback if the initial read fell back to CPU before HairStrands buffers finished warming
+			if (!GroomData.bReadFromGpuVram)
+			{
+				FActualGpuGroomReadbackData WarmedData;
+				if (ReadActualGpuGroomStrandsForComponent(GroomComponent, WarmedData) && WarmedData.bReadFromGpuVram)
+				{
+					GroomData = MoveTemp(WarmedData);
+				}
+			}
+
+			const bool bGotWithHair = Session.CaptureAovFrame(ShowComps, CamLoc, CamRot, /*bOrtho=*/false, FovDeg, /*bBase=*/true, /*bHdr=*/true, WithHairAov, /*bEnableHair=*/true);
+			const bool bGotNoHair = Session.CaptureAovFrame(ShowComps, CamLoc, CamRot, /*bOrtho=*/false, FovDeg, /*bBase=*/false, /*bHdr=*/true, WithoutHairAov, /*bEnableHair=*/false);
 			const int32 ExpectedTotalPx = SafeRes * SafeRes;
 			if (bGotWithHair && bGotNoHair &&
 				WithHairAov.HdrColorPixels.Num() == ExpectedTotalPx &&
@@ -294,7 +341,7 @@ namespace ADO_NS
 				WithoutHairAov.DepthPixels.Num() == ExpectedTotalPx)
 			{
 				Report.bReadDifferentialHairPass = true;
-				const float MaxHairFgDepth = Span * 4.5f;
+				const float MaxHairFgDepth = Dist * 3.0f;
 				for (int32 i = 0; i < ExpectedTotalPx; ++i)
 				{
 					const FLinearColor& A = WithHairAov.HdrColorPixels[i];
@@ -314,8 +361,7 @@ namespace ADO_NS
 			}
 		}
 
-		FActualGpuGroomReadbackData GroomData;
-		if (ReadActualGpuGroomStrandsForComponent(GroomComponent, GroomData))
+		if (GroomData.WorldPoints.Num() > 0)
 		{
 			Report.bReadActualGpuStrandVram = GroomData.bReadFromGpuVram;
 			Report.EvaluatedGroupCount = GroomData.GroupCount;

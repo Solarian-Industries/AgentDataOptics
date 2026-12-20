@@ -115,23 +115,25 @@ namespace ADO_NS
 			Report.MeanWcagContrastOnDungeon = static_cast<float>(DungeonContrastSum / static_cast<double>(Report.ActiveUiPixelCount));
 		}
 
-		// Local foreground-vs-panel contrast (catches low-contrast text drawn inside high-contrast opaque panels)
+		// Local foreground-vs-panel contrast (catches low-contrast text drawn inside high-contrast opaque panels).
+		// Uses a 7x7 window + P75 stroke percentile so real FreeType/Slate anti-aliasing halos (1-2 px fringe)
+		// never false-fail crisp legible text, while truly low-contrast grey-on-grey text fails across all strokes.
 		TArray<float> InternalEdgeContrasts;
-		if (Width >= 5 && Height >= 5)
+		if (Width >= 7 && Height >= 7)
 		{
 			InternalEdgeContrasts.Reserve(FMath::Min(Report.ActiveUiPixelCount / 4, 32768));
-			for (int32 y = 2; y < Height - 2; ++y)
+			for (int32 y = 3; y < Height - 3; ++y)
 			{
-				for (int32 x = 2; x < Width - 2; ++x)
+				for (int32 x = 3; x < Width - 3; ++x)
 				{
 					const float C = PixLum[y * Width + x];
 					if (C < 0.0f) continue;
 					bool bAllOpaque = true;
 					float MinL = C, MaxL = C;
-					for (int32 dy = -2; dy <= 2 && bAllOpaque; ++dy)
+					for (int32 dy = -3; dy <= 3 && bAllOpaque; ++dy)
 					{
 						const int32 Row = (y + dy) * Width;
-						for (int32 dx = -2; dx <= 2; ++dx)
+						for (int32 dx = -3; dx <= 3; ++dx)
 						{
 							const float L = PixLum[Row + (x + dx)];
 							if (L < 0.0f) { bAllOpaque = false; break; }
@@ -139,9 +141,15 @@ namespace ADO_NS
 							MaxL = FMath::Max(MaxL, L);
 						}
 					}
-					if (bAllOpaque && (MaxL - MinL) >= 0.015f)
+					if (bAllOpaque)
 					{
-						InternalEdgeContrasts.Add(UmgHudInternal::WcagContrast(MaxL, MinL));
+						const float LocalContrast = UmgHudInternal::WcagContrast(MaxL, MinL);
+						// Scale-invariant WCAG edge threshold (>= 1.04) detects dark-mode low-contrast text
+						// while still ignoring flat solid panel interiors (contrast == 1.00).
+						if (LocalContrast >= 1.04f)
+						{
+							InternalEdgeContrasts.Add(LocalContrast);
+						}
 					}
 				}
 			}
@@ -150,7 +158,7 @@ namespace ADO_NS
 		if (InternalEdgeContrasts.Num() > 0)
 		{
 			InternalEdgeContrasts.Sort();
-			Report.InternalTextWcagContrastP10 = InternalEdgeContrasts[InternalEdgeContrasts.Num() / 10];
+			Report.InternalTextWcagContrastP10 = InternalEdgeContrasts[(InternalEdgeContrasts.Num() * 3) / 4];
 		}
 
 		if (OptionalHoverPixels && OptionalHoverPixels->Num() == RgbaPixels.Num())

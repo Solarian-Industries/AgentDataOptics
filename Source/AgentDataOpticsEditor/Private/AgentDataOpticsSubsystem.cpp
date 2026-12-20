@@ -21,6 +21,7 @@
 #include "Engine/Engine.h"
 #include "Engine/TextureRenderTarget2D.h"
 #include "Engine/World.h"
+#include "Framework/Application/SlateApplication.h"
 #include "HAL/PlatformMisc.h"
 #include "HAL/PlatformProcess.h"
 #include "Misc/App.h"
@@ -841,7 +842,7 @@ FADOUmgHudOpticsReport UAgentDataOpticsSubsystem::RunUmgHudPngDataOptics(
 }
 
 FADOUmgHudOpticsReport UAgentDataOpticsSubsystem::RunUmgWidgetDataOptics(
-	UUserWidget* TargetWidget,
+	UWidget* TargetWidget,
 	int32 Width,
 	int32 Height,
 	float MaxAllowedOuterWingLeakRatio,
@@ -859,7 +860,13 @@ FADOUmgHudOpticsReport UAgentDataOpticsSubsystem::RunUmgWidgetDataOptics(
 	if (GUsingNullRHI || GDynamicRHI == nullptr || !FApp::CanEverRender())
 	{
 		Out.FailureCode = TEXT("HUD_REQUIRES_HARDWARE_RHI");
-		Out.SummaryLog = TEXT("[AgentDataOptics — UmgHud] Live UUserWidget rendering requires hardware RHI (run with -AllowCommandletRendering or use RunUmgHudPngDataOptics).");
+		Out.SummaryLog = TEXT("[AgentDataOptics — UmgHud] Live UMG widget rendering requires hardware RHI (run with UnrealEditor.exe -RenderOffscreen -ExecutePythonScript=... or use RunUmgHudPngDataOptics).");
+		return Out;
+	}
+	if (!FSlateApplication::IsInitialized() || !FSlateApplication::Get().GetRenderer())
+	{
+		Out.FailureCode = TEXT("HUD_REQUIRES_SLATE_APPLICATION");
+		Out.SummaryLog = TEXT("[AgentDataOptics — UmgHud] Live UWidget rendering requires an initialized Slate application (run via UnrealEditor.exe -RenderOffscreen -ExecutePythonScript=... or inside Editor/MCP; in headless UnrealEditor-Cmd.exe commandlets use RunUmgHudPngDataOptics).");
 		return Out;
 	}
 
@@ -867,9 +874,11 @@ FADOUmgHudOpticsReport UAgentDataOpticsSubsystem::RunUmgWidgetDataOptics(
 	const int32 SafeH = FMath::Clamp(Height, 64, 4320);
 	TSharedRef<SWidget> SlateWidget = TargetWidget->TakeWidget();
 
+	// FWidgetRenderer(true) + CreateTargetFor(..., true) renders Slate with sRGB gamma matching the swapchain.
+	// Passing SetLinearToGamma(false) on ReadPixels prevents ReadPixels from applying a second gamma curve!
 	FWidgetRenderer* Renderer = new FWidgetRenderer(/*bUseGammaCorrection=*/true, /*bInClearTarget=*/true);
-	UTextureRenderTarget2D* RT = FWidgetRenderer::CreateTargetFor(FVector2D(SafeW, SafeH), TF_Bilinear, /*bUseGammaCorrection=*/true);
-	if (!RT)
+	TStrongObjectPtr<UTextureRenderTarget2D> RT(FWidgetRenderer::CreateTargetFor(FVector2D(SafeW, SafeH), TF_Bilinear, /*bUseGammaCorrection=*/true));
+	if (!RT.IsValid())
 	{
 		BeginCleanup(Renderer);
 		Out.FailureCode = TEXT("HUD_RENDER_TARGET_FAILED");
@@ -878,14 +887,16 @@ FADOUmgHudOpticsReport UAgentDataOpticsSubsystem::RunUmgWidgetDataOptics(
 	}
 	RT->ClearColor = FLinearColor(0.0f, 0.0f, 0.0f, 0.0f);
 	RT->UpdateResourceImmediate(true);
-	Renderer->DrawWidget(RT, SlateWidget, FVector2D(SafeW, SafeH), 0.0f, false);
+	Renderer->DrawWidget(RT.Get(), SlateWidget, FVector2D(SafeW, SafeH), 0.0f, false);
 	FlushRenderingCommands();
 
 	TArray<FColor> Pixels;
 	bool bReadOk = false;
 	if (FTextureRenderTargetResource* Res = RT->GameThread_GetRenderTargetResource())
 	{
-		bReadOk = Res->ReadPixels(Pixels);
+		FReadSurfaceDataFlags ReadFlags(RCM_UNorm, CubeFace_MAX);
+		ReadFlags.SetLinearToGamma(false);
+		bReadOk = Res->ReadPixels(Pixels, ReadFlags);
 	}
 	BeginCleanup(Renderer);
 
@@ -1242,8 +1253,8 @@ FString UAgentDataOpticsSubsystem::GetAgentCapabilitiesJson() const
 	Lenses.Add(MakeLens(TEXT("run_locomotion_vat_data_optics"), TEXT("Per-foot planted stance skate (foot_l/foot_r bones or L/R clusters), frozen motion & skinning/VAT spikes"), TEXT("cm disp, mm jump, cm/s foot slide"), TEXT("SKINNING_OR_VAT_SPIKE_EXPLOSION, FROZEN_LOCOMOTION_OR_VAT, FOOT_SKATE_SLIP")));
 	Lenses.Add(MakeLens(TEXT("run_lumen_lookdev_data_optics"), TEXT("4-angle polar-included orbit (0/120/240 deg + Overhead -65 deg) HDR NaN fireflies, coal/snow albedo traps, HDR clipping & grazing Fresnel glare with worst-view surfacing"), TEXT("0..1 ratios, EV dynamic range"), TEXT("LUMEN_NAN_OR_INF_FIREFLIES, WORLD_GRID_FALLBACK_MATERIAL, LUMEN_GRAZING_FRESNEL_GLARE, LUMEN_HDR_HIGHLIGHT_CLIPPING, LUMEN_COAL_ALBEDO_TRAP, LUMEN_SNOW_ALBEDO_TRAP")));
 	Lenses.Add(MakeLens(TEXT("run_umg_hud_png_data_optics"), TEXT("Ultrawide 32:9 centered 16:9 safe-zone, Snow/Dungeon WCAG, local internal panel-vs-text WCAG p10 & hover jitter"), TEXT("px shift, 0..1 leak ratio, WCAG ratio"), TEXT("HUD_EMPTY_TRANSPARENT_CANVAS, ULTRAWIDE_OUTER_WING_SAFEZONE_LEAK, HUD_HOVER_LAYOUT_JITTER, HUD_LOW_INTERNAL_TEXT_CONTRAST, HUD_LOW_WCAG_CONTRAST")));
-	Lenses.Add(MakeLens(TEXT("run_umg_widget_data_optics"), TEXT("Live offscreen FWidgetRenderer capture of a UUserWidget -> full UMG/HUD optics check (requires hardware RHI)"), TEXT("px width/height, WCAG ratio"), TEXT("HUD_REQUIRES_HARDWARE_RHI, ULTRAWIDE_OUTER_WING_SAFEZONE_LEAK, HUD_LOW_INTERNAL_TEXT_CONTRAST")));
-	Lenses.Add(MakeLens(TEXT("run_niagara_vfx_data_optics"), TEXT("Differential HDR VFX visible vs hidden audit (NaN shader explosions, bounds blowouts, dead emitters, bloom)"), TEXT("cm bounds, linear HDR lum"), TEXT("VFX_NAN_OR_INF_SHADER_EXPLOSION, VFX_BOUNDS_EXPLOSION, VFX_INVISIBLE_OR_DEAD_EMITTER, VFX_HDR_BLOOM_BLOWOUT")));
+	Lenses.Add(MakeLens(TEXT("run_umg_widget_data_optics"), TEXT("Live offscreen FWidgetRenderer capture of any UWidget (UUserWidget, UCanvasPanel, UBorder, etc.) -> full UMG/HUD optics check (requires hardware RHI + initialized Slate)"), TEXT("px width/height, WCAG ratio"), TEXT("HUD_REQUIRES_HARDWARE_RHI, HUD_REQUIRES_SLATE_APPLICATION, ULTRAWIDE_OUTER_WING_SAFEZONE_LEAK, HUD_LOW_INTERNAL_TEXT_CONTRAST")));
+	Lenses.Add(MakeLens(TEXT("run_niagara_vfx_data_optics"), TEXT("Differential HDR VFX visible vs hidden audit (NaN shader explosions, bounds blowouts, dead emitters, bloom)"), TEXT("cm bounds, linear HDR lum"), TEXT("VFX_NAN_OR_INF_SHADER_EXPLOSION, VFX_BOUNDS_EXPLOSION, VFX_INVISIBLE_OR_DEAD_EMITTER, VFX_HDR_BLOOM_BLOWOUT, VFX_NIAGARA_DISABLED_IN_COMMANDLET")));
 	Lenses.Add(MakeLens(TEXT("run_external_learned_character_optics"), TEXT("Optional GameAssetPipeline Tier-2 bridge (InsightFace + DINOv2 + LPIPS + DSINE + MediaPipe Hands)"), TEXT("cosine, deg, ratios"), TEXT("FACE_DETECTION_COLLAPSE, FACE_IDENTITY_DRIFT, FACE_NORMAL_RELIEF_CAMOUFLAGE, HAND_ANATOMY_COLLAPSE")));
 	Lenses.Add(MakeLens(TEXT("build_blind_critic_packet"), TEXT("Optional GameAssetPipeline Tier-3 sanitized neutral packet builder (zero filename/verdict leaks)"), TEXT("max 4 strips <= 2048px"), TEXT("CONTEXT_LEAK")));
 	Lenses.Add(MakeLens(TEXT("route_data_optics_escalation"), TEXT("Optional Upstream-vs-Downstream router with deterministic max-2-iteration Stop Polishing Garbage gate"), TEXT("exit codes: 0 SHIP, 1 FIX_DOWNSTREAM, 3 REJECT_UPSTREAM_REROLL, 4 ESCALATE_BLIND_CRITIC"), TEXT("SHIP, FIX_DOWNSTREAM, REJECT_UPSTREAM_REROLL, ESCALATE_BLIND_CRITIC")));

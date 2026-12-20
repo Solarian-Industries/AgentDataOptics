@@ -7,12 +7,118 @@
 #include "ADO/ADO_PngStrip.h"
 #include "ADO/ADO_RhiGuards.h"
 
+#include "AssetCompilingManager.h"
 #include "Components/PrimitiveComponent.h"
 #include "Engine/World.h"
+#include "HAL/IConsoleManager.h"
 #include "Misc/Paths.h"
+#include "Misc/ScopeExit.h"
+#include "RenderingThread.h"
+#include "UObject/UnrealType.h"
 
 namespace ADO_NS
 {
+	namespace NiagaraVfxInternal
+	{
+		static void TryReflectiveBoolCall(UPrimitiveComponent* Comp, const TCHAR* FuncName, bool bArg)
+		{
+			if (!Comp) return;
+			if (UFunction* Fn = Comp->FindFunction(FuncName))
+			{
+				struct FBoolParam { bool bVal; };
+				FBoolParam P{ bArg };
+				Comp->ProcessEvent(Fn, &P);
+			}
+		}
+
+		static void TryReflectiveVoidCall(UPrimitiveComponent* Comp, const TCHAR* FuncName)
+		{
+			if (!Comp) return;
+			if (UFunction* Fn = Comp->FindFunction(FuncName))
+			{
+				Comp->ProcessEvent(Fn, nullptr);
+			}
+		}
+
+		static void FlushPendingNiagaraActivation(UPrimitiveComponent* Comp)
+		{
+			if (!Comp || !Comp->IsVisible() || Comp->IsActive() || !Comp->IsComponentTickEnabled())
+			{
+				return;
+			}
+			// When a UNiagaraComponent is activated right after asset load, ActivateInternal() can defer
+			// with bAwaitingActivationDueToNotReady=true and IsActive()==false until shaders finish compiling.
+			// Ticking once with ForceWaitForCompilationOnActivate=1 (and bAutoActivate temporarily false so
+			// genuinely deactivated emitters cannot self-reactivate) flushes pending compilation synchronously.
+			IConsoleVariable* WaitCompileCVar = IConsoleManager::Get().FindConsoleVariable(TEXT("fx.Niagara.ForceWaitForCompilationOnActivate"));
+			IConsoleVariable* PsoPrecacheCVar = IConsoleManager::Get().FindConsoleVariable(TEXT("r.PSOPrecaching"));
+			const int32 PrevWaitVal = WaitCompileCVar ? WaitCompileCVar->GetInt() : 0;
+			const int32 PrevPsoVal = PsoPrecacheCVar ? PsoPrecacheCVar->GetInt() : 0;
+			if (WaitCompileCVar && PrevWaitVal == 0) WaitCompileCVar->Set(1, ECVF_SetByCode);
+			if (PsoPrecacheCVar && PrevPsoVal != 0) PsoPrecacheCVar->Set(0, ECVF_SetByCode);
+			const bool bPrevAutoActivate = Comp->bAutoActivate;
+			Comp->bAutoActivate = false;
+			ON_SCOPE_EXIT
+			{
+				Comp->bAutoActivate = bPrevAutoActivate;
+				if (WaitCompileCVar && PrevWaitVal == 0) WaitCompileCVar->Set(PrevWaitVal, ECVF_SetByCode);
+				if (PsoPrecacheCVar && PrevPsoVal != 0) PsoPrecacheCVar->Set(PrevPsoVal, ECVF_SetByCode);
+			};
+
+			FAssetCompilingManager::Get().FinishAllCompilation();
+			Comp->TickComponent(0.033f, LEVELTICK_All, nullptr);
+			if (UWorld* W = Comp->GetWorld())
+			{
+				W->SendAllEndOfFrameUpdates();
+			}
+			FlushRenderingCommands();
+		}
+
+		static bool TryAdvanceNiagaraSimulation(UPrimitiveComponent* Comp, int32 TickCount, float TickDeltaSeconds, bool bInitialWarmup)
+		{
+			if (!Comp || TickCount <= 0) return false;
+			UFunction* AdvFn = Comp->FindFunction(TEXT("AdvanceSimulation"));
+			if (!AdvFn) return false;
+
+			if (bInitialWarmup)
+			{
+				IConsoleVariable* WaitCompileCVar = IConsoleManager::Get().FindConsoleVariable(TEXT("fx.Niagara.ForceWaitForCompilationOnActivate"));
+				IConsoleVariable* PsoPrecacheCVar = IConsoleManager::Get().FindConsoleVariable(TEXT("r.PSOPrecaching"));
+				const int32 PrevWaitVal = WaitCompileCVar ? WaitCompileCVar->GetInt() : 0;
+				const int32 PrevPsoVal = PsoPrecacheCVar ? PsoPrecacheCVar->GetInt() : 0;
+				if (WaitCompileCVar && PrevWaitVal == 0) WaitCompileCVar->Set(1, ECVF_SetByCode);
+				if (PsoPrecacheCVar && PrevPsoVal != 0) PsoPrecacheCVar->Set(0, ECVF_SetByCode);
+				ON_SCOPE_EXIT
+				{
+					if (WaitCompileCVar && PrevWaitVal == 0) WaitCompileCVar->Set(PrevWaitVal, ECVF_SetByCode);
+					if (PsoPrecacheCVar && PrevPsoVal != 0) PsoPrecacheCVar->Set(PrevPsoVal, ECVF_SetByCode);
+				};
+
+				FAssetCompilingManager::Get().FinishAllCompilation();
+				// Solo mode + synchronous ReinitializeSystem guarantees SystemInstanceController initializes immediately
+				// even in single-frame Python/Editor worlds without waiting for FNiagaraWorldManager::Tick!
+				TryReflectiveBoolCall(Comp, TEXT("SetForceSolo"), true);
+				TryReflectiveVoidCall(Comp, TEXT("ReinitializeSystem"));
+			}
+
+			struct FAdvanceSimParams
+			{
+				int32 TickCount;
+				float TickDeltaSeconds;
+			};
+			FAdvanceSimParams Params{ TickCount, TickDeltaSeconds };
+			Comp->ProcessEvent(AdvFn, &Params);
+			Comp->TickComponent(TickDeltaSeconds, LEVELTICK_All, nullptr);
+			Comp->MarkRenderDynamicDataDirty();
+			if (UWorld* W = Comp->GetWorld())
+			{
+				W->SendAllEndOfFrameUpdates();
+			}
+			FlushRenderingCommands();
+			return true;
+		}
+	}
+
 	FNiagaraVfxOpticsReport RunNiagaraVfxDataOptics(
 		UPrimitiveComponent* VfxComponent,
 		int32 Resolution,
@@ -31,32 +137,96 @@ namespace ADO_NS
 		Report.ComponentName = VfxComponent->GetName();
 		const int32 SafeRes = FMath::Clamp(Resolution, 128, 1024);
 
+		// Construct FCaptureSession FIRST so r.AsyncPipelineCompile=0 and r.PSOPrecaching=0 are active
+		// before Niagara creates its SceneProxy or compiles its sprite/mesh/ribbon material shaders!
+		FCaptureSession Session(VfxComponent->GetWorld(), SafeRes);
+		Report.bUsedHardwareRhi = Session.HasHardwareRhi();
+
+		const bool bIsNiagaraLike = (VfxComponent->FindFunction(TEXT("AdvanceSimulation")) != nullptr);
+		if (bIsNiagaraLike && IsRunningCommandlet() && Report.bUsedHardwareRhi)
+		{
+			Report.FailureCode = TEXT("VFX_NIAGARA_DISABLED_IN_COMMANDLET");
+			Report.SummaryLog = TEXT("[AgentDataOptics — NiagaraVfx] UE 5.9 FNiagaraWorldManager does not activate Niagara simulations inside commandlet worlds; run via UnrealEditor.exe -RenderOffscreen -ExecutePythonScript=... or inside Editor/MCP.");
+			return Report;
+		}
+		if (bIsNiagaraLike)
+		{
+			NiagaraVfxInternal::FlushPendingNiagaraActivation(VfxComponent);
+		}
+		const bool bEmitterActiveAndVisible = VfxComponent->IsVisible() && (!bIsNiagaraLike || VfxComponent->IsActive());
+
+		// Warm up live Niagara simulation (~0.33s across 10 ticks so both looping fountains and short bursts peak cleanly)
+		if (bIsNiagaraLike && bEmitterActiveAndVisible)
+		{
+			NiagaraVfxInternal::TryAdvanceNiagaraSimulation(VfxComponent, 10, 0.033f, /*bInitialWarmup=*/true);
+			VfxComponent->UpdateBounds();
+		}
+
 		const FBoxSphereBounds BSB = VfxComponent->CalcBounds(VfxComponent->GetComponentTransform());
 		const FBox Bounds = BSB.GetBox();
-		const FVector Center = Bounds.IsValid ? Bounds.GetCenter() : VfxComponent->GetComponentLocation();
+		const FVector Center = (Bounds.IsValid && Bounds.GetSize().Size() > 1.0) ? Bounds.GetCenter() : VfxComponent->GetComponentLocation();
 		Report.BoundsSpanCm = Bounds.IsValid ? static_cast<float>(Bounds.GetSize().Size()) : 0.0f;
 		Report.bDetectedBoundsExplosion = (!FMath::IsFinite(Report.BoundsSpanCm) || Report.BoundsSpanCm > MaxAllowedBoundsSpanCm);
 
-		const float SafeSpan = FMath::Clamp(Report.BoundsSpanCm, 40.0f, 1500.0f);
+		const float SafeSpan = FMath::Clamp(Report.BoundsSpanCm, 80.0f, 1500.0f);
 		const FVector CamLoc = Center + FVector(0.0, SafeSpan * 1.9, SafeSpan * 0.25);
 		const FRotator CamRot = (Center - CamLoc).Rotation();
 
-		FCaptureSession Session(VfxComponent->GetWorld(), SafeRes);
-		Report.bUsedHardwareRhi = Session.HasHardwareRhi();
+		// UE 5.9 Stateless/Lightweight Niagara emitters defer GPU compute dispatch until main-viewport OnPreInitViews,
+		// which USceneCaptureComponent2D skips. Temporarily raising CPUThreshold forces synchronous CPU-to-GPU buffer
+		// population inside GetDataBuffer so Stateless emitters render identically in offscreen SceneCaptures!
+		IConsoleVariable* StatelessCpuThresh = IConsoleManager::Get().FindConsoleVariable(TEXT("fx.NiagaraStateless.ComputeManager.CPUThreshold"));
+		const int32 PrevStatelessThresh = StatelessCpuThresh ? StatelessCpuThresh->GetInt() : 0;
+		if (StatelessCpuThresh && PrevStatelessThresh < 100000)
+		{
+			StatelessCpuThresh->Set(100000, ECVF_SetByCode);
+		}
+		ON_SCOPE_EXIT
+		{
+			if (StatelessCpuThresh && PrevStatelessThresh < 100000)
+			{
+				StatelessCpuThresh->Set(PrevStatelessThresh, ECVF_SetByCode);
+			}
+		};
 
 		FAovFrame BgAov, VfxAov0, VfxAov1;
 		if (Session.HasHardwareRhi())
 		{
-			const bool bWasVisible = VfxComponent->IsVisible();
-			VfxComponent->SetVisibility(false, true);
-			Session.CaptureAovFrame({}, CamLoc, CamRot, /*bOrtho=*/false, 45.0f, /*bBase=*/false, /*bHdr=*/true, BgAov);
+			// Flush sprite/ribbon/mesh material shader compilation & PSOs on cold-start first Niagara capture
+			Session.PrepareFrameForComponents({ VfxComponent });
 
-			VfxComponent->SetVisibility(true, true);
-			Session.CaptureAovFrame({ VfxComponent }, CamLoc, CamRot, /*bOrtho=*/false, 45.0f, /*bBase=*/false, /*bHdr=*/true, VfxAov0);
+			FCaptureShowFlagOverrides HdrFlags;
+			HdrFlags.bWarmupVirtualTextures = false;
 
-			VfxComponent->TickComponent(0.05f, LEVELTICK_All, nullptr);
-			Session.CaptureAovFrame({ VfxComponent }, CamLoc, CamRot, /*bOrtho=*/false, 45.0f, /*bBase=*/false, /*bHdr=*/true, VfxAov1);
-			VfxComponent->SetVisibility(bWasVisible, true);
+			// Capture background with empty ShowOnlyList (never toggle SetVisibility(false), which can cull/reset Niagara!)
+			Session.CaptureHdrPassWithShowFlags({}, CamLoc, CamRot, /*bOrtho=*/false, 45.0f, HdrFlags, BgAov.HdrColorPixels);
+
+			if (bEmitterActiveAndVisible)
+			{
+				// Warm up 2 frames so GPU compute sim emitters & sprite PSOs dispatch before reading VfxAov0
+				Session.WarmupVirtualTextures({ VfxComponent }, CamLoc, CamRot, /*bOrtho=*/false, 45.0f, 2);
+				if (bIsNiagaraLike)
+				{
+					NiagaraVfxInternal::TryAdvanceNiagaraSimulation(VfxComponent, 2, 0.033f, /*bInitialWarmup=*/false);
+				}
+				Session.PrepareFrameForComponents({ VfxComponent });
+				Session.CaptureHdrPassWithShowFlags({ VfxComponent }, CamLoc, CamRot, /*bOrtho=*/false, 45.0f, HdrFlags, VfxAov0.HdrColorPixels);
+
+				if (bIsNiagaraLike)
+				{
+					NiagaraVfxInternal::TryAdvanceNiagaraSimulation(VfxComponent, 4, 0.033f, /*bInitialWarmup=*/false);
+				}
+				else
+				{
+					VfxComponent->TickComponent(0.05f, LEVELTICK_All, nullptr);
+				}
+				Session.CaptureHdrPassWithShowFlags({ VfxComponent }, CamLoc, CamRot, /*bOrtho=*/false, 45.0f, HdrFlags, VfxAov1.HdrColorPixels);
+			}
+			else
+			{
+				VfxAov0 = BgAov;
+				VfxAov1 = BgAov;
+			}
 		}
 		else
 		{

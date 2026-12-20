@@ -86,6 +86,14 @@ namespace ADO_NS
 			{ TEXT("Overhead_65deg"), Center + FVector(0.0, Span * 0.93, Span * 2.00), FVector(0.0, -1.0, 0.0) },
 		};
 
+		// Warm up Virtual Textures (e.g. MetaHuman *_VT skin/clothing) before View 0 so cold VT mips never read greyscale
+		if (Session.HasHardwareRhi())
+		{
+			const FVector WarmLook = (Center - Views[0].CamLoc).GetSafeNormal();
+			const FRotator WarmRot = FRotationMatrix::MakeFromXZ(WarmLook, Views[0].UpHint).Rotator();
+			Session.WarmupVirtualTextures(Comps, Views[0].CamLoc, WarmRot, /*bOrthographic=*/false, 35.0f, 6);
+		}
+
 		FAovFrame StripAov;
 		FAovFrame WorstAov;
 		int32 WorstViewIdx = 0;

@@ -465,7 +465,8 @@ namespace ADO_NS
 			}
 
 			DrawBitmapText(Canvas, TotalW, TotalH, TEXT("LEGEND: CREAM=BODY | RED=POKE<0 | GREEN=0..12MM | YELLOW=EASE | MAGENTA=HOVER FAIL"), Pad + 6, HeaderH + PanelH + 2, FColor(220, 226, 238, 255), 1);
-			DrawBitmapText(Canvas, TotalW, TotalH, FooterText.Left(150), Pad + 6, HeaderH + PanelH + 14, FColor(175, 212, 245, 255), 1);
+			const int32 MaxFooterChars = FMath::Max(80, (TotalW - Pad * 2 - 12) / 6);
+			DrawBitmapText(Canvas, TotalW, TotalH, FooterText.Left(MaxFooterChars), Pad + 6, HeaderH + PanelH + 14, FColor(175, 212, 245, 255), 1);
 			return SaveColorBufferToPng(FPaths::ConvertRelativePathToFull(OutputPngPath), TotalW, TotalH, Canvas);
 		}
 	}

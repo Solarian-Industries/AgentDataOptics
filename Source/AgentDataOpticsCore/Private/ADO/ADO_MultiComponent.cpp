@@ -347,7 +347,10 @@ namespace ADO_NS
 							}
 
 							const float DepthDiffCm = InD - OutD; // > 0 => Outer closer to camera (clearance); < 0 => Inner pokes through Outer
-							if (FMath::Abs(DepthDiffCm) > SafeMaxSearchCm) continue;
+							// Positive clearance searches up to SafeMaxSearchCm (catches 2-25 cm hovering garments), while negative
+							// penetration caps at -3.5 cm so foreground bare limbs (arms/hands/legs 6-25 cm closer to camera in
+							// side views) passing in front of a sleeveless garment are not false-flagged as skin poke-through.
+							if (DepthDiffCm > SafeMaxSearchCm || DepthDiffCm < -3.5f) continue;
 
 							// Reject pairing front-of-outer with opposite/back-facing surfaces when gap > 3.5cm
 							const FVector NormIn = FVector(NIn[Idx].R, NIn[Idx].G, NIn[Idx].B).GetSafeNormal();

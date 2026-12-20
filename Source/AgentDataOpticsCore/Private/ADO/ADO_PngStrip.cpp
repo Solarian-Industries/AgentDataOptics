@@ -598,7 +598,7 @@ namespace ADO_NS
 		}
 
 		const FString ClampedFooter = FooterSummaryText.Left(140);
-		const int32 FooterScale = (TotalW >= 1200) ? 2 : 1;
+		const int32 FooterScale = (ClampedFooter.Len() * 12 + Pad * 2 + 8 <= TotalW) ? 2 : 1;
 		DrawBitmapText(Canvas, TotalW, TotalH, ClampedFooter, Pad + 4, HeaderH + PanelH + ((FooterScale == 2) ? 6 : 9), FColor(205, 218, 236, 255), FooterScale);
 		return SaveColorBufferToPng(FPaths::ConvertRelativePathToFull(OutputPngPath), TotalW, TotalH, Canvas);
 	}

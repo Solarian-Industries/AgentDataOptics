@@ -12,7 +12,7 @@ class UAnimSequenceBase;
 class UGroomComponent;
 class UPrimitiveComponent;
 class USkeletalMeshComponent;
-class UUserWidget;
+class UWidget;
 
 /**
  * Editor Subsystem exposing Agent Data Optics (deterministic VRAM, G-Buffer,
@@ -323,13 +323,13 @@ public:
 		const FString& OptionalDiagnosticStripPngPath = TEXT(""));
 
 	/**
-	 * Renders a live UUserWidget offscreen at Width x Height (e.g. 3840x1080 for 32:9 ultrawide) via
-	 * FWidgetRenderer and runs the full UMG/HUD safe-zone + WCAG contrast optics check.
-	 * Requires hardware RHI (returns HUD_REQUIRES_HARDWARE_RHI under -NullRHI).
+	 * Renders any live UMG UWidget (UUserWidget, UCanvasPanel, UBorder, etc.) offscreen at Width x Height
+	 * (e.g. 3840x1080 for 32:9 ultrawide) via FWidgetRenderer and runs the full UMG/HUD safe-zone + WCAG
+	 * contrast optics check. Requires hardware RHI (returns HUD_REQUIRES_HARDWARE_RHI under -NullRHI).
 	 */
 	UFUNCTION(BlueprintCallable, Category = "AgentDataOptics|UmgHud")
 	FADOUmgHudOpticsReport RunUmgWidgetDataOptics(
-		UUserWidget* TargetWidget,
+		UWidget* TargetWidget,
 		int32 Width = 3840,
 		int32 Height = 1080,
 		float MaxAllowedOuterWingLeakRatio = 0.005f,

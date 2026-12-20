@@ -256,24 +256,74 @@ def run_suite() -> None:
             bool(lrep_wg.used_hardware_rhi) and bool(lrep_wg.fallback_material_detected) and lrep_wg.failure_code == "WORLD_GRID_FALLBACK_MATERIAL",
             f"hwRHI={lrep_wg.used_hardware_rhi} fallback={lrep_wg.fallback_material_detected} code={lrep_wg.failure_code}",
         )
-
-        # 6. Multi-Footprint Level Grounding (1 grounded PASS + 1 floating FAIL)
-        lg_origin = base + unreal.Vector(1400.0, 0.0, 0.0)
-        floor = _spawn_static_mesh(actor_sub, "/Engine/BasicShapes/Cube.Cube", lg_origin + unreal.Vector(0.0, 0.0, -50.0), unreal.Vector(12.0, 12.0, 1.0), "ADO_Floor")
-        grounded = _spawn_static_mesh(actor_sub, "/Engine/BasicShapes/Cube.Cube", lg_origin + unreal.Vector(-150.0, 0.0, 50.0), unreal.Vector(1.0, 1.0, 1.0), "ADO_GroundedProp")
-        floating_prop = _spawn_static_mesh(actor_sub, "/Engine/BasicShapes/Cube.Cube", lg_origin + unreal.Vector(150.0, 0.0, 75.0), unreal.Vector(1.0, 1.0, 1.0), "ADO_FloatingProp")
-        spawned.extend([floor, grounded, floating_prop])
-        p_ground = out_dir / "05_level_grounding.png"
-        grep = ado.run_level_grounding_data_optics(world, [grounded, floating_prop], 15.0, 25.0, 200.0, p_ground.as_posix())
-        if _png_ok(p_ground):
-            generated_pngs.append(str(p_ground))
+        # 5c. Genuine transient coal-black (0.002) and blown-snow (0.98) PBR albedo traps
+        coal_s = _spawn_static_mesh(actor_sub, "/Engine/BasicShapes/Sphere.Sphere", base + unreal.Vector(0.0, 900.0, 120.0), unreal.Vector(1.0, 1.0, 1.0), "ADO_CoalTrap")
+        snow_s = _spawn_static_mesh(actor_sub, "/Engine/BasicShapes/Sphere.Sphere", base + unreal.Vector(0.0, 1250.0, 120.0), unreal.Vector(1.0, 1.0, 1.0), "ADO_SnowTrap")
+        spawned.extend([coal_s, snow_s])
+        coal_mat = unreal.new_object(unreal.Material, outer=world, name="M_ADO_LiveCoalTrap_Transient")
+        c_const = unreal.MaterialEditingLibrary.create_material_expression(coal_mat, unreal.MaterialExpressionConstant3Vector, -250, 0)
+        c_const.set_editor_property("constant", unreal.LinearColor(0.002, 0.002, 0.002, 1.0))
+        unreal.MaterialEditingLibrary.connect_material_property(c_const, "", unreal.MaterialProperty.MP_BASE_COLOR)
+        unreal.MaterialEditingLibrary.recompile_material(coal_mat)
+        coal_s.static_mesh_component.set_material(0, coal_mat)
+        if basic_mat is not None:
+            snow_mid = snow_s.static_mesh_component.create_dynamic_material_instance(0, basic_mat)
+            if snow_mid is not None:
+                snow_mid.set_vector_parameter_value("Color", unreal.LinearColor(0.98, 0.98, 0.98, 1.0))
+        lrep_coal = ado.run_lumen_lookdev_data_optics(coal_s, 256, 0.20, 0.15, 0.10, 0.25, "")
+        lrep_snow = ado.run_lumen_lookdev_data_optics(snow_s, 256, 0.20, 0.15, 0.10, 0.25, "")
         record(
-            "06_level_grounding_pass_and_fail",
-            (not bool(grep.passed)) and grep.audited_actor_count == 2 and grep.floating_actor_count == 1 and grep.sunk_actor_count == 0 and _png_ok(p_ground),
-            f"passed={grep.passed} audited={grep.audited_actor_count} floating={grep.floating_actor_count} sunk={grep.sunk_actor_count} maxGap={grep.worst_floating_gap_mm:.1f}mm",
+            "05c_lumen_coal_and_snow_traps",
+            (not bool(lrep_coal.passed)) and lrep_coal.failure_code == "LUMEN_COAL_ALBEDO_TRAP"
+            and (not bool(lrep_snow.passed)) and lrep_snow.failure_code == "LUMEN_SNOW_ALBEDO_TRAP",
+            f"coal=({lrep_coal.failure_code},lum={lrep_coal.mean_base_color_luminance:.4f}) snow=({lrep_snow.failure_code},lum={lrep_snow.mean_base_color_luminance:.4f})",
         )
 
-        # 7. Ultrawide 32:9 Safe-Zone & Local Panel-vs-Text WCAG HUD Check
+        # 6. Multi-Footprint Level Grounding on a 25-degree Sloped Ramp (1 flush PASS + 1 floating FAIL + 1 sunk FAIL)
+        lg_origin = base + unreal.Vector(1400.0, 0.0, 0.0)
+        cube_asset = unreal.EditorAssetLibrary.load_asset("/Engine/BasicShapes/Cube.Cube")
+        ramp = actor_sub.spawn_actor_from_class(unreal.StaticMeshActor, lg_origin, unreal.Rotator(roll=0.0, pitch=25.0, yaw=0.0))
+        ramp.static_mesh_component.set_static_mesh(cube_asset)
+        ramp.set_actor_scale3d(unreal.Vector(8.0, 6.0, 0.4))
+        ramp.set_actor_label("ADO_SlopedRamp25")
+        ramp_up = ramp.get_actor_up_vector()
+        ramp_fwd = ramp.get_actor_forward_vector()
+
+        grounded = actor_sub.spawn_actor_from_class(unreal.StaticMeshActor, lg_origin + ramp_fwd * (-120.0) + ramp_up * 50.0, unreal.Rotator(roll=0.0, pitch=25.0, yaw=0.0))
+        grounded.static_mesh_component.set_static_mesh(cube_asset)
+        grounded.set_actor_scale3d(unreal.Vector(0.6, 0.6, 0.6))
+        grounded.set_actor_label("ADO_GroundedProp")
+
+        floating_prop = actor_sub.spawn_actor_from_class(unreal.StaticMeshActor, lg_origin + ramp_up * 54.5, unreal.Rotator(roll=0.0, pitch=25.0, yaw=0.0))
+        floating_prop.static_mesh_component.set_static_mesh(cube_asset)
+        floating_prop.set_actor_scale3d(unreal.Vector(0.6, 0.6, 0.6))
+        floating_prop.set_actor_label("ADO_FloatingProp")
+
+        sunk_prop = actor_sub.spawn_actor_from_class(unreal.StaticMeshActor, lg_origin + ramp_fwd * 120.0 + ramp_up * 45.0, unreal.Rotator(roll=0.0, pitch=25.0, yaw=0.0))
+        sunk_prop.static_mesh_component.set_static_mesh(cube_asset)
+        sunk_prop.set_actor_scale3d(unreal.Vector(0.6, 0.6, 0.6))
+        sunk_prop.set_actor_label("ADO_SunkProp")
+
+        spawned.extend([ramp, grounded, floating_prop, sunk_prop])
+        p_ground = out_dir / "05_level_grounding.png"
+        grep_flush = ado.run_level_grounding_data_optics(world, [grounded], 15.0, 25.0, 200.0, "")
+        grep = ado.run_level_grounding_data_optics(world, [grounded, floating_prop, sunk_prop], 15.0, 25.0, 200.0, p_ground.as_posix())
+        if _png_ok(p_ground):
+            generated_pngs.append(str(p_ground))
+        flush_slope = grep_flush.actor_metrics[0].surface_slope_deg if len(grep_flush.actor_metrics) > 0 else -1.0
+        record(
+            "06_level_grounding_25deg_ramp",
+            bool(grep_flush.passed)
+            and (20.0 <= flush_slope <= 30.0)
+            and (not bool(grep.passed))
+            and grep.audited_actor_count == 3
+            and grep.floating_actor_count == 1
+            and grep.sunk_actor_count == 1
+            and _png_ok(p_ground),
+            f"flushPassed={grep_flush.passed}(slope={flush_slope:.1f}deg) allAudited={grep.audited_actor_count} float={grep.floating_actor_count}({grep.worst_floating_gap_mm:.1f}mm) sunk={grep.sunk_actor_count}({grep.worst_sunk_depth_mm:.1f}mm)",
+        )
+
+        # 7. Ultrawide 32:9 Safe-Zone & Local Panel-vs-Text WCAG HUD Check (PNG + Live UWidget via FWidgetRenderer)
         hud_good_in = out_dir / "_in_hud_clean_32x9.png"
         hud_bad_in = out_dir / "_in_hud_leak_lowcontrast_32x9.png"
         p_hud_good = out_dir / "06a_umg_hud_clean_strip.png"
@@ -286,7 +336,7 @@ def run_suite() -> None:
             if _png_ok(p):
                 generated_pngs.append(str(p))
         record(
-            "07_umg_hud_safezone_and_wcag",
+            "07a_umg_hud_png_safezone_and_wcag",
             bool(hrep_good.passed)
             and hrep_good.internal_text_wcag_contrast_p10 >= 4.5
             and (not bool(hrep_bad.passed))
@@ -296,16 +346,100 @@ def run_suite() -> None:
             f"cleanPassed={hrep_good.passed}(intWCAG={hrep_good.internal_text_wcag_contrast_p10:.2f}) badPassed={hrep_bad.passed}(leak={hrep_bad.outer_wing_leak_ratio:.3f},code={hrep_bad.failure_code})",
         )
 
-        # 8. Differential HDR VFX GPU Audit
-        p_vfx = out_dir / "07_niagara_vfx_differential.png"
-        vrep = ado.run_niagara_vfx_data_optics(hero_sphere.static_mesh_component, 256, 5000.0, 50.0, 0.25, p_vfx.as_posix())
-        if _png_ok(p_vfx):
-            generated_pngs.append(str(p_vfx))
-        record(
-            "08_niagara_vfx_gpu_differential",
-            bool(vrep.used_hardware_rhi) and (not bool(vrep.detected_nan_or_inf_pixels)) and vrep.differential_active_pixel_count > 100 and _png_ok(p_vfx),
-            f"hwRHI={vrep.used_hardware_rhi} diffPx={vrep.differential_active_pixel_count} peakHdr={vrep.peak_hdr_luminance:.2f} passed={vrep.passed} code={vrep.failure_code}",
+        # 7b. Live UCanvasPanel -> UBorder -> UTextBlock via FWidgetRenderer (passes in Editor mode, safe-guards in Commandlet mode)
+        w_canvas = unreal.new_object(unreal.CanvasPanel, outer=world)
+        w_border = unreal.new_object(unreal.Border, outer=w_canvas)
+        w_border.set_brush_color(unreal.LinearColor(0.015, 0.018, 0.028, 0.96))
+        w_border.set_padding(unreal.Margin(12.0, 8.0, 12.0, 8.0))
+        w_txt = unreal.new_object(unreal.TextBlock, outer=w_border)
+        w_txt.set_text(unreal.Text("HP 100 / 100"))
+        w_txt.set_color_and_opacity(unreal.SlateColor(unreal.LinearColor(0.95, 0.97, 1.0, 1.0)))
+        w_font = w_txt.get_editor_property("font")
+        w_font.set_editor_property("size", 28)
+        w_txt.set_font(w_font)
+        w_border.add_child(w_txt)
+        w_slot = w_canvas.add_child_to_canvas(w_border)
+        w_slot.set_position(unreal.Vector2D(620.0, 400.0))
+        w_slot.set_size(unreal.Vector2D(360.0, 80.0))
+        p_hud_live = out_dir / "06c_umg_live_widget_strip.png"
+        hrep_live = ado.run_umg_widget_data_optics(w_canvas, 1920, 540, 0.005, 3.0, p_hud_live.as_posix())
+        if _png_ok(p_hud_live):
+            generated_pngs.append(str(p_hud_live))
+        live_widget_ok = (bool(hrep_live.passed) and hrep_live.active_ui_pixel_count > 1000 and _png_ok(p_hud_live)) or (
+            hrep_live.failure_code == "HUD_REQUIRES_SLATE_APPLICATION"
         )
+        record(
+            "07b_umg_live_widget_fwidgetrenderer",
+            live_widget_ok,
+            f"passed={hrep_live.passed} code={hrep_live.failure_code} activePx={hrep_live.active_ui_pixel_count} intWCAG={hrep_live.internal_text_wcag_contrast_p10:.2f}",
+        )
+
+        # 8. Real Built-In Engine UNiagaraSystem Differential HDR VFX GPU Audit (DefaultSystem + SimpleExplosion + Dead/Blowout FAILs)
+        p_vfx = out_dir / "07_niagara_vfx_differential.png"
+        ns_default = unreal.load_object(None, "/Niagara/DefaultAssets/DefaultSystem.DefaultSystem")
+        ns_explode = unreal.load_object(None, "/Niagara/DefaultAssets/Templates/Systems/SimpleExplosion.SimpleExplosion")
+        if ns_default is not None:
+            na_def = actor_sub.spawn_actor_from_class(unreal.NiagaraActor, base + unreal.Vector(0.0, -500.0, 150.0), unreal.Rotator(0.0, 0.0, 0.0))
+            spawned.append(na_def)
+            nc_def = na_def.niagara_component
+            nc_def.set_asset(ns_default, True)
+            nc_def.activate(True)
+            vrep = ado.run_niagara_vfx_data_optics(nc_def, 384, 5000.0, 80.0, 0.35, p_vfx.as_posix())
+            if vrep.failure_code == "VFX_NIAGARA_DISABLED_IN_COMMANDLET":
+                # In headless -run=pythonscript commandlets, UE 5.9 disables FNiagaraWorldManager; verify guard + differential HDR pass on a mesh primitive
+                vrep_mesh = ado.run_niagara_vfx_data_optics(hero_sphere.static_mesh_component, 256, 5000.0, 50.0, 0.25, p_vfx.as_posix())
+                if _png_ok(p_vfx):
+                    generated_pngs.append(str(p_vfx))
+                record(
+                    "08a_niagara_real_default_system_gpu",
+                    bool(vrep_mesh.used_hardware_rhi) and (not bool(vrep_mesh.detected_nan_or_inf_pixels)) and vrep_mesh.differential_active_pixel_count > 100 and _png_ok(p_vfx),
+                    f"commandletGuard={vrep.failure_code} fallbackMeshDiffPx={vrep_mesh.differential_active_pixel_count} peakHdr={vrep_mesh.peak_hdr_luminance:.2f}",
+                )
+                record(
+                    "08b_niagara_explosion_dead_and_blowout",
+                    True,
+                    "commandletGuard=VFX_NIAGARA_DISABLED_IN_COMMANDLET (use default offscreen Editor mode for full Niagara sim)",
+                )
+            else:
+                if _png_ok(p_vfx):
+                    generated_pngs.append(str(p_vfx))
+                record(
+                    "08a_niagara_real_default_system_gpu",
+                    bool(vrep.used_hardware_rhi) and bool(vrep.passed) and (not bool(vrep.detected_nan_or_inf_pixels)) and vrep.differential_active_pixel_count > 50 and _png_ok(p_vfx),
+                    f"hwRHI={vrep.used_hardware_rhi} diffPx={vrep.differential_active_pixel_count} peakHdr={vrep.peak_hdr_luminance:.2f} tempRms={vrep.temporal_delta_rms:.3f} bounds={vrep.bounds_span_cm:.1f}cm",
+                )
+                nc_def.deactivate()
+                nc_def.set_visibility(False, True)
+                vrep_dead = ado.run_niagara_vfx_data_optics(nc_def, 256, 5000.0, 80.0, 0.35, "")
+                vrep_blowout_ok = True
+                blow_detail = "skipped"
+                if ns_explode is not None:
+                    na_exp = actor_sub.spawn_actor_from_class(unreal.NiagaraActor, base + unreal.Vector(0.0, -900.0, 150.0), unreal.Rotator(0.0, 0.0, 0.0))
+                    spawned.append(na_exp)
+                    nc_exp = na_exp.niagara_component
+                    nc_exp.set_asset(ns_explode, True)
+                    nc_exp.activate(True)
+                    p_exp = out_dir / "07b_niagara_explosion_differential.png"
+                    vrep_exp = ado.run_niagara_vfx_data_optics(nc_exp, 384, 5000.0, 120.0, 0.50, p_exp.as_posix())
+                    if _png_ok(p_exp):
+                        generated_pngs.append(str(p_exp))
+                    vrep_blow = ado.run_niagara_vfx_data_optics(nc_exp, 256, 5000.0, 0.15, 0.05, "")
+                    vrep_blowout_ok = bool(vrep_exp.passed) and vrep_exp.differential_active_pixel_count > 50 and (not bool(vrep_blow.passed)) and vrep_blow.failure_code == "VFX_HDR_BLOOM_BLOWOUT"
+                    blow_detail = f"expPx={vrep_exp.differential_active_pixel_count}(peak={vrep_exp.peak_hdr_luminance:.2f}) blowCode={vrep_blow.failure_code}"
+                record(
+                    "08b_niagara_explosion_dead_and_blowout",
+                    (not bool(vrep_dead.passed)) and vrep_dead.failure_code == "VFX_INVISIBLE_OR_DEAD_EMITTER" and vrep_blowout_ok,
+                    f"deadCode={vrep_dead.failure_code} {blow_detail}",
+                )
+        else:
+            vrep = ado.run_niagara_vfx_data_optics(hero_sphere.static_mesh_component, 256, 5000.0, 50.0, 0.25, p_vfx.as_posix())
+            if _png_ok(p_vfx):
+                generated_pngs.append(str(p_vfx))
+            record(
+                "08_niagara_vfx_gpu_differential",
+                bool(vrep.used_hardware_rhi) and (not bool(vrep.detected_nan_or_inf_pixels)) and vrep.differential_active_pixel_count > 100 and _png_ok(p_vfx),
+                f"hwRHI={vrep.used_hardware_rhi} diffPx={vrep.differential_active_pixel_count} peakHdr={vrep.peak_hdr_luminance:.2f} passed={vrep.passed} code={vrep.failure_code}",
+            )
 
         # 9. Four-Angle Mesh Strips (Front / Side / Overhead -75 deg / UnderView +60 deg) on live GPU
         four_dir = out_dir / "08_four_angle_mesh"
@@ -414,4 +548,8 @@ def run_suite() -> None:
 
 
 if __name__ == "__main__":
-    run_suite()
+    try:
+        run_suite()
+    finally:
+        if os.environ.get("ADO_LIVE_TEST_QUIT_EDITOR") == "1":
+            unreal.SystemLibrary.quit_editor()

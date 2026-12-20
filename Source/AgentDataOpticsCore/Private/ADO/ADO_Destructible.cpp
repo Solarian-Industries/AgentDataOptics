@@ -8,6 +8,7 @@
 #include "ADO/ADO_RhiGuards.h"
 
 #include "Engine/World.h"
+#include "EngineUtils.h"
 #include "GameFramework/Actor.h"
 #include "GeometryCollection/GeometryCollectionComponent.h"
 #include "GeometryCollection/GeometryCollectionObject.h"
@@ -15,6 +16,7 @@
 #include "Materials/MaterialInterface.h"
 #include "Misc/Paths.h"
 #include "PreviewScene.h"
+#include "RenderingThread.h"
 #include "UObject/GCObjectScopeGuard.h"
 
 namespace ADO_NS
@@ -89,25 +91,84 @@ namespace ADO_NS
 		}
 		const FVector Center = Bounds.IsValid ? Bounds.GetCenter() : GCComp->GetComponentLocation();
 		const float Span = Bounds.IsValid ? FMath::Max(static_cast<float>(Bounds.GetSize().GetMax()), 25.0f) : 60.0f;
-		const FVector CamLoc = Center + FVector(0.0, Span * 2.2, Span * 0.25);
+		const float FovDeg = 32.0f;
+		const float Dist = (Span * 0.90f) / FMath::Max(FMath::Tan(FMath::DegreesToRadians(FovDeg * 0.5f)), 0.1f);
+		const FVector CamLoc = Center + FVector(Dist * 0.55, Dist * 0.85, Span * 0.35);
 		const FRotator CamRot = (Center - CamLoc).Rotation();
+
+		// UE 5.9 UGeometryCollectionComponent renders RootProxy & intact/broken meshes through
+		// UGeometryCollectionISMPoolRenderer -> child UISMPoolComponent -> UInstancedStaticMeshComponents (or ISMPoolActor).
+		// Include all child/pool primitive components in ShowOnlyList so the custom renderer is never hidden!
+		auto CollectGcRenderComponents = [&]() -> TArray<UPrimitiveComponent*>
+		{
+			TArray<UPrimitiveComponent*> Comps;
+			Comps.Add(GCComp);
+			TArray<USceneComponent*> AttachedChildren;
+			GCComp->GetChildrenComponents(true, AttachedChildren);
+			for (USceneComponent* Child : AttachedChildren)
+			{
+				if (UPrimitiveComponent* Prim = Cast<UPrimitiveComponent>(Child))
+				{
+					Comps.AddUnique(Prim);
+				}
+			}
+			if (AActor* Owner = GCComp->GetOwner())
+			{
+				TInlineComponentArray<UPrimitiveComponent*> OwnerPrims(Owner);
+				for (UPrimitiveComponent* Prim : OwnerPrims)
+				{
+					if (Prim && Prim->IsVisible()) Comps.AddUnique(Prim);
+				}
+			}
+			if (TransientScene.IsValid() && EvalWorld)
+			{
+				// In our isolated transient FPreviewScene, include any spawned ISMPool actors (excluding sky/floor spheres if any)
+				for (TActorIterator<AActor> It(EvalWorld); It; ++It)
+				{
+					AActor* Act = *It;
+					if (!Act || Act == GCComp->GetOwner()) continue;
+					if (Act->GetClass()->GetName().Contains(TEXT("ISMPool")) || Act->GetClass()->GetName().Contains(TEXT("GeometryCollection")))
+					{
+						TInlineComponentArray<UPrimitiveComponent*> PoolPrims(Act);
+						for (UPrimitiveComponent* Prim : PoolPrims)
+						{
+							if (Prim && Prim->IsVisible()) Comps.AddUnique(Prim);
+						}
+					}
+				}
+			}
+			return Comps;
+		};
 
 		FAovFrame IntactAov, WokenAov;
 		if (Session.HasHardwareRhi())
 		{
 			GCComp->ForceBrokenForCustomRenderer(false);
-			Session.CaptureAovFrame({ GCComp }, CamLoc, CamRot, /*bOrtho=*/true, Span * 1.3f, /*bBase=*/true, /*bHdr=*/false, IntactAov);
+			GCComp->TickComponent(0.016f, LEVELTICK_All, nullptr);
+			if (EvalWorld) EvalWorld->SendAllEndOfFrameUpdates();
+			FlushRenderingCommands();
+			const TArray<UPrimitiveComponent*> IntactComps = CollectGcRenderComponents();
+			Session.WarmupVirtualTextures(IntactComps, CamLoc, CamRot, /*bOrtho=*/false, FovDeg, 2);
+			Session.CaptureAovFrame(IntactComps, CamLoc, CamRot, /*bOrtho=*/false, FovDeg, /*bBase=*/true, /*bHdr=*/true, IntactAov);
+
 			GCComp->ForceBrokenForCustomRenderer(true);
-			Session.CaptureAovFrame({ GCComp }, CamLoc, CamRot, /*bOrtho=*/true, Span * 1.3f, /*bBase=*/true, /*bHdr=*/false, WokenAov);
+			GCComp->TickComponent(0.016f, LEVELTICK_All, nullptr);
+			if (EvalWorld) EvalWorld->SendAllEndOfFrameUpdates();
+			FlushRenderingCommands();
+			const TArray<UPrimitiveComponent*> BrokenComps = CollectGcRenderComponents();
+			Session.CaptureAovFrame(BrokenComps, CamLoc, CamRot, /*bOrtho=*/false, FovDeg, /*bBase=*/true, /*bHdr=*/true, WokenAov);
+
 			GCComp->ForceBrokenForCustomRenderer(false);
+			if (EvalWorld) EvalWorld->SendAllEndOfFrameUpdates();
+			FlushRenderingCommands();
 		}
 		else
 		{
-			FCaptureSession::SoftwareRasterizeAovFrame({ &IntactGeom }, CamLoc, CamRot, /*bOrtho=*/true, Span * 1.3f, SafeRes, IntactAov);
+			FCaptureSession::SoftwareRasterizeAovFrame({ &IntactGeom }, CamLoc, CamRot, /*bOrtho=*/false, FovDeg, SafeRes, IntactAov);
 			WokenAov = IntactAov;
 		}
 
-		const float MaxFgD = Span * 4.5f;
+		const float MaxFgD = Dist * 3.5f;
 		auto IsValidGcFg = [MaxFgD](float Val) -> bool
 		{
 			return FMath::IsFinite(Val) && Val > 0.5f && Val < MaxFgD;
