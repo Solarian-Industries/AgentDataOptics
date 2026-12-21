@@ -69,7 +69,10 @@ namespace ADO_NS
 		const FString& OutputDirectory = TEXT(""),
 		UPrimitiveComponent* OptionalUnderlyingBodyComponent = nullptr,
 		TFunctionRef<USkeletalMeshComponent*(USkeletalMeshComponent*, UAnimSequenceBase*)> OptionalRetargetDriverResolver =
-			[](USkeletalMeshComponent* Comp, UAnimSequenceBase*) { return Comp; });
+			[](USkeletalMeshComponent* Comp, UAnimSequenceBase*) { return Comp; },
+		FVector LocalFocusOffset = FVector::ZeroVector,
+		FVector LocalOutwardAxis = FVector(0.0, 1.0, 0.0),
+		float SubstepHz = 120.0f);
 
 	ADO_API bool RenderDiagnosticStrip(
 		UPrimitiveComponent* TargetComponent,

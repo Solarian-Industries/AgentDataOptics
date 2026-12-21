@@ -25,6 +25,13 @@ struct AGENTDATAOPTICSEDITOR_API FADOMeshValidationStamp
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
 	int32 RenderedTriangleCount = 0;
 
+	/** Number of GPU VRAM vertices inside FocusRadiusCm around WorldFocusPoint. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	int32 FocusRegionVertexCount = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	FVector GpuApexWorldLocation = FVector::ZeroVector;
+
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
 	float MaxCpuBoneOnlyVsGpuMm = 0.0f;
 
@@ -34,11 +41,16 @@ struct AGENTDATAOPTICSEDITOR_API FADOMeshValidationStamp
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
 	int32 GpuFoldedOrDegenerateTriangleCount = 0;
 
+	/** Max interior dihedral crease (deg) across position-welded (UV-seam-safe) adjacent GPU triangles inside FocusRadiusCm. */
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
 	float GpuMaxDihedralCreaseDeg = 0.0f;
 
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
 	float GpuMaxGeometricFaceSlopeDeg = 0.0f;
+
+	/** Peak GPU VRAM vertex shading-normal tilt (deg) relative to surrounding focus normal. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	float GpuMaxShadingNormalTiltDeg = 0.0f;
 
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
 	float GpuMaxEdgeStretchRatio = 1.0f;
@@ -60,6 +72,18 @@ struct AGENTDATAOPTICSEDITOR_API FADOMeshValidationStamp
 
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
 	int32 GbufferBackgroundPinholePixelCount = 0;
+
+	/** Post-rasterization unprojected 3D G-Buffer surface prominence (mm) above annular baseline (includes WPO/PDO/masked shader relief). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	float GbufferLocalApexProminenceMm = 0.0f;
+
+	/** Peak post-material G-Buffer WorldNormal tilt (deg) inside focus patch (includes normal maps). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	float GbufferMaxWorldNormalTiltDeg = 0.0f;
+
+	/** Mean pixel-to-neighbor G-Buffer WorldNormal angular variation (deg) quantifying micro-normal relief vs flat/missing normal maps. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	float GbufferMicroNormalRoughnessDeg = 0.0f;
 
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
 	float GbufferMaxAdjacentNormalStepDeg = 0.0f;
@@ -168,8 +192,13 @@ struct AGENTDATAOPTICSEDITOR_API FADOAnimationFrameStamp
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
 	FVector FocusWorldLocation = FVector::ZeroVector;
 
+	/** Peak vertex displacement (mm) measured strictly inside the focus bone/socket's local transform frame (ignores rigid locomotion). */
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
 	float LocalMaxVertexJumpMm = 0.0f;
+
+	/** Peak local focus-frame vertex speed (cm/s) between consecutive sampled frames. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	float LocalMaxVertexSpeedCmPerSec = 0.0f;
 
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
 	FADOMeshValidationStamp MeshStamp;
@@ -353,6 +382,14 @@ struct AGENTDATAOPTICSEDITOR_API FADOActorMultiComponentReport
 
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
 	float WorstModularSeamStepMm = 0.0f;
+
+	/** Number of visible components on TargetActor with null, invalid, or WorldGridMaterial fallback materials. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	int32 FallbackMaterialComponentCount = 0;
+
+	/** Names of visible components flagged for WorldGridMaterial or null material slots. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	TArray<FString> FallbackMaterialComponentNames;
 
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
 	TArray<FADOLayerPairMetric> LayerPairMetrics;
@@ -544,6 +581,45 @@ struct AGENTDATAOPTICSEDITOR_API FADOClothSettleDeltaReport
 	FString SummaryLog;
 };
 
+/** Horizontal Z-slice cross-section contour metrics automating Pass-1 visual sanity checks (peak count, central ridge, flat box shelf). */
+USTRUCT(BlueprintType)
+struct AGENTDATAOPTICSEDITOR_API FADOContourCrossSectionBand
+{
+	GENERATED_BODY()
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	FName BandName = NAME_None;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	float NormalizedHeightPct = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	float WorldZCm = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	int32 ValidSampleCount = 0;
+
+	/** Count of local topographic protrusion peaks (>= 2.5 mm prominence) along this horizontal cross-section. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	int32 DetectedProminentPeakCount = 0;
+
+	/** Depth (mm) of central sagittal valley below flanking L/R peaks (< 0 means center protrudes farther than sides). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	float CentralValleyDepthMm = 0.0f;
+
+	/** Fraction [0..1] of central band span with near-zero second derivative (detects flat horizontal box shelves). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	float FlatShelfSpanRatio = 0.0f;
+
+	/** True when chest cross-section exhibits a 3-peak central sternum ridge or protruding midline peak. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	bool bCentralRidgeAnomaly = false;
+
+	/** True when chest cross-section collapses into a flat horizontal box-shelf plateau. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	bool bFlatBoxShelfAnomaly = false;
+};
+
 USTRUCT(BlueprintType)
 struct AGENTDATAOPTICSEDITOR_API FADOContourAndSymmetryReport
 {
@@ -573,6 +649,10 @@ struct AGENTDATAOPTICSEDITOR_API FADOContourAndSymmetryReport
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
 	float BilateralDepthAsymmetryRmsMm = 0.0f;
 
+	/** 95th-percentile 2D front bilateral depth asymmetry (mm); > 5.0 mm flags Pass-1 asymmetry anomaly. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	float BilateralDepthAsymmetryP95Mm = 0.0f;
+
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
 	float BilateralDepthMaxAsymmetryMm = 0.0f;
 
@@ -581,6 +661,10 @@ struct AGENTDATAOPTICSEDITOR_API FADOContourAndSymmetryReport
 
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
 	float BilateralSilhouetteOverlapIoU = 1.0f;
+
+	/** Max front-facing interior vertical depth jump (mm); > 12.0 mm flags a single-ring skin-weight cliff. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	float MaxVerticalWeightCliffStepMm = 0.0f;
 
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
 	float Surface3DMirrorAsymmetryRmsMm = 0.0f;
@@ -593,6 +677,16 @@ struct AGENTDATAOPTICSEDITOR_API FADOContourAndSymmetryReport
 
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
 	float FaceLaplacianRoughnessP90Mm = 0.0f;
+
+	/** True when zero Pass-1 contour/symmetry/weight-cliff anomalies were detected (UE Python: pass1_visual_sanity_clean). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	bool bPass1VisualSanityClean = true;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	TArray<FString> DetectedSanityAnomalies;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	TArray<FADOContourCrossSectionBand> CrossSectionBands;
 
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
 	TArray<float> FrontWidthProfileCm;
@@ -1399,5 +1493,365 @@ struct AGENTDATAOPTICSEDITOR_API FADOEscalationRouteReport
 	FString NextAction;
 
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Bridge")
+	FString SummaryLog;
+};
+
+/**
+ * Read-only Stage-0 onboarding topology health report for any USkeletalMesh or UStaticMesh
+ * (double walls, unwelded seams, slivers, Delaunay asymmetry, sharp creases, spikes, UV0, Nanite/LODs, initial body penetration).
+ */
+USTRUCT(BlueprintType)
+struct AGENTDATAOPTICSEDITOR_API FADOMeshTopologyAuditReport
+{
+	GENERATED_BODY()
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Topology")
+	bool bSuccess = false;
+
+	/** True when OverallGrade == "Clean" (zero topology warnings or repair hazards). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Topology")
+	bool bPassed = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Topology")
+	FString AssetPath;
+
+	/** "Clean", "AuditWarnings", "NeedsRepair", or "Invalid". */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Topology")
+	FString OverallGrade;
+
+	/** Primary failure code (TOPO_COLLAPSED_UV0, TOPO_ISOLATED_SPIKES, TOPO_BOXY_CREASES, TOPO_OPEN_BODY_SPLIT_VOID, TOPO_INITIAL_PENETRATION, TOPO_SLIVER_TRIANGLES, TOPO_NANITE_ENABLED_ON_SKELMESH, TOPO_UNWELDED_SEAMS, TOPO_DOUBLE_WALLED, or NONE). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Topology")
+	FString FailureCode;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Topology")
+	int32 TotalVertices = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Topology")
+	int32 TotalTriangles = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Topology")
+	int32 LodCount = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Topology")
+	bool bIsDoubleWalledMesh = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Topology")
+	int32 DoubleWallInnerVertCount = 0;
+
+	/** Estimated median wall thickness (cm) when a double-walled inner lining is detected. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Topology")
+	float EstimatedWallThicknessCm = 0.0f;
+
+	/** Count of duplicate coincident split vertices (<= 0.45 mm) from unwelded sewing-panel seams. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Topology")
+	int32 UnweldedPanelSeamVertCount = 0;
+
+	/** Count of near-zero-area or >25:1 aspect-ratio sliver outer triangles. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Topology")
+	int32 DegenerateOrSliverTriCount = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Topology")
+	float OuterMedianEdgeLengthCm = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Topology")
+	float OuterP95EdgeLengthCm = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Topology")
+	float OuterMaxEdgeLengthCm = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Topology")
+	float BilateralAsymmetryRatio = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Topology")
+	bool bIsUnstructuredDelaunay = false;
+
+	/** Interior outer-shell edges whose adjacent triangle normals diverge by > 48 deg. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Topology")
+	int32 SharpOuterCreaseEdgeCount = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Topology")
+	float MaxOuterDihedralDeg = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Topology")
+	bool bHasBoxyAuthoredCreases = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Topology")
+	int32 IsolatedSpikeVertCount = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Topology")
+	float ApexZoneMaxEdgeCm = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Topology")
+	bool bCoarseBustOrApexMesh = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Topology")
+	int32 InitialPenetrationVertCount = 0;
+
+	/** Worst pre-sim penetration depth (mm) into OptionalReferenceBodyMesh. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Topology")
+	float WorstInitialPenetrationMm = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Topology")
+	bool bCrossesOpenBodySplitBoundary = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Topology")
+	int32 OpenSplitExposedVertCount = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Topology")
+	bool bHasCompanionHeadMesh = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Topology")
+	bool bHasConstantOrCollapsedUV0 = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Topology")
+	bool bNaniteEnabled = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Topology")
+	bool bHasAggressiveHigherLodScreenSize = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Topology")
+	TArray<FString> Findings;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Topology")
+	FString SummaryJson;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Topology")
+	FString SummaryLog;
+};
+
+/** Raw asset metadata & slot health summary (works directly on .uasset objects with no actor spawn). */
+USTRUCT(BlueprintType)
+struct AGENTDATAOPTICSEDITOR_API FADOAssetTopologyInspection
+{
+	GENERATED_BODY()
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Asset")
+	bool bValid = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Asset")
+	FString AssetPath;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Asset")
+	FString AssetClass;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Asset")
+	FString EngineVersion;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Asset")
+	int32 VertexCount = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Asset")
+	int32 TriangleCount = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Asset")
+	int32 LodCount = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Asset")
+	int32 StrandCount = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Asset")
+	FBox LocalBoundsCm = FBox(ForceInit);
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Asset")
+	TArray<FName> BoneNames;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Asset")
+	TArray<FName> MaterialSlotNames;
+
+	/** Material slot names bound to null, DefaultMaterial, or WorldGridMaterial. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Asset")
+	TArray<FString> FallbackMaterialSlotNames;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Asset")
+	bool bHasPostProcessAnimBP = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Asset")
+	int32 BoundClothingAssetCount = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Asset")
+	bool bNaniteEnabled = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Asset")
+	FString SummaryJson;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Asset")
+	FString SummaryLog;
+};
+
+/** 4 canonical orthographic views (Front, Right, Back, ThreeQuarter) rendered directly from an asset, component, or actor. */
+USTRUCT(BlueprintType)
+struct AGENTDATAOPTICSEDITOR_API FADODiagnosticViewsReport
+{
+	GENERATED_BODY()
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Visual")
+	bool bSuccess = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Visual")
+	bool bUsedHardwareRhi = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Visual")
+	FString FrontPngPath;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Visual")
+	FString RightPngPath;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Visual")
+	FString BackPngPath;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Visual")
+	FString ThreeQuarterPngPath;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Visual")
+	FString CameraMetadataJson;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Visual")
+	FString SummaryLog;
+};
+
+/** GPU-rendered mesh vs. ground-truth UGeometryCache RMSE & normal error report (ML Deformer / Morph / Alembic QA). */
+USTRUCT(BlueprintType)
+struct AGENTDATAOPTICSEDITOR_API FADOGeometryCacheRmseReport
+{
+	GENERATED_BODY()
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|GeometryCache")
+	FString ComponentName;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|GeometryCache")
+	FString GeometryCacheName;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|GeometryCache")
+	bool bUsedHardwareRhi = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|GeometryCache")
+	bool bPassed = false;
+
+	/** True when vertex counts matched 1:1 for exact index pairing; false when spatial nearest-point fallback was used. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|GeometryCache")
+	bool bUsedExactVertexIndexMatch = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|GeometryCache")
+	bool bVertexCountMismatch = false;
+
+	/** Failure codes: GEOCACHE_INVALID_OR_EMPTY, GEOCACHE_RMSE_EXCEEDED, GEOCACHE_MAX_ERROR_EXCEEDED, or NONE. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|GeometryCache")
+	FString FailureCode;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|GeometryCache")
+	int32 TrackIndex = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|GeometryCache")
+	int32 SampleIndex = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|GeometryCache")
+	int32 TargetVertexCount = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|GeometryCache")
+	int32 CacheVertexCount = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|GeometryCache")
+	int32 ComparedVertexCount = 0;
+
+	/** Root-mean-square 3D surface error (mm) between live target mesh and ground-truth UGeometryCache. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|GeometryCache")
+	float RmseMm = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|GeometryCache")
+	float MeanErrorMm = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|GeometryCache")
+	float P95ErrorMm = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|GeometryCache")
+	float MaxErrorMm = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|GeometryCache")
+	FVector WorstErrorWorldLocation = FVector::ZeroVector;
+
+	/** Mean surface normal angular error (deg) when TangentsZ normals exist in the cache. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|GeometryCache")
+	float MeanNormalErrorDeg = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|GeometryCache")
+	float MaxNormalErrorDeg = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|GeometryCache")
+	FString DiagnosticStripPngPath;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|GeometryCache")
+	FString SummaryLog;
+};
+
+/** Pre-vs-Post surface deformation diff report (denting, muscle bulge, morph sculpts, or dynamic mesh edits). */
+USTRUCT(BlueprintType)
+struct AGENTDATAOPTICSEDITOR_API FADOSurfaceDeformationDiffReport
+{
+	GENERATED_BODY()
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Deformation")
+	FString BaselineName;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Deformation")
+	FString DeformedName;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Deformation")
+	bool bUsedHardwareRhi = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Deformation")
+	bool bPassed = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Deformation")
+	bool bFallbackMaterialDetected = false;
+
+	/** Failure codes: DEFORM_INVALID_INPUT, WORLD_GRID_FALLBACK_MATERIAL, DEFORM_PINNED_BORDER_DRIFT, DEFORM_FOLDED_TRIANGLES, DEFORM_NO_DISPLACEMENT_DETECTED, or NONE. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Deformation")
+	FString FailureCode;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Deformation")
+	int32 BaselineVertexCount = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Deformation")
+	int32 DeformedVertexCount = 0;
+
+	/** Count of vertices displaced by > 0.1 mm outside any pinned border region. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Deformation")
+	int32 DisplacedVertexCount = 0;
+
+	/** Peak 3D vertex displacement (mm) inside the active deformation region. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Deformation")
+	float PeakDisplacementMm = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Deformation")
+	float P95DisplacementMm = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Deformation")
+	float MeanDisplacementMm = 0.0f;
+
+	/** Area-weighted displaced surface volume integral (cm^3). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Deformation")
+	float DisplacedVolumeCm3 = 0.0f;
+
+	/** Peak surface normal tilt change (deg) on displaced vertices (confirms rim/bulge normal recomputation). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Deformation")
+	float RimNormalTiltGainDeg = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Deformation")
+	int32 PinnedBorderVertexCount = 0;
+
+	/** Maximum unwanted drift (mm) on vertices outside PinnedBorderOutsideRadiusCm. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Deformation")
+	float PinnedBorderMaxDriftMm = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Deformation")
+	int32 FoldedOrDegenerateTriangleCount = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Deformation")
+	FVector WorstDisplacementWorldLocation = FVector::ZeroVector;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Deformation")
+	FString DiagnosticStripPngPath;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Deformation")
 	FString SummaryLog;
 };

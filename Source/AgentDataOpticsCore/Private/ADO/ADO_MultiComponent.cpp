@@ -56,6 +56,11 @@ namespace ADO_NS
 			if (bSupported)
 			{
 				VisibleComps.Add(Prim);
+				if (CheckComponentHasFallbackOrInvalidMaterial(Prim))
+				{
+					++Report.FallbackMaterialComponentCount;
+					Report.FallbackMaterialComponentNames.Add(Prim->GetName());
+				}
 			}
 		}
 
@@ -580,7 +585,7 @@ namespace ADO_NS
 		if (!OptionalDiagnosticStripPngPath.IsEmpty() && FirstCompositeAov.DepthPixels.Num() == SafeRes * SafeRes)
 		{
 			const FString Footer = FString::Printf(
-				TEXT("%s | Comps=%d Views=%d Worst=%s | PokePx=%d ZFightPx=%d HoverPx=%d (P95=%.1fmm) | SeamCracks=%d StepP95=%.2fmm"),
+				TEXT("%s | Comps=%d Views=%d Worst=%s | PokePx=%d ZFightPx=%d HoverPx=%d (P95=%.1fmm) | SeamCracks=%d StepP95=%.2fmm | Fallback=%d"),
 				*TargetActor->GetName(),
 				Report.VisibleComponentCount,
 				Report.EvaluatedViewCount,
@@ -590,7 +595,8 @@ namespace ADO_NS
 				Report.TotalHoveringFloatingPixels,
 				Report.WorstP95HoverClearanceMm,
 				Report.TotalModularSeamCrackPixels,
-				Report.WorstModularSeamStepMm);
+				Report.WorstModularSeamStepMm,
+				Report.FallbackMaterialComponentCount);
 
 			if (ComposeDiagnosticStripPng(
 				OptionalDiagnosticStripPngPath,
@@ -600,7 +606,7 @@ namespace ADO_NS
 				nullptr,
 				&FirstDefectMask,
 				&FirstHoverMask,
-				false,
+				Report.FallbackMaterialComponentCount > 0,
 				Footer))
 			{
 				Report.DiagnosticStripPngPath = FPaths::ConvertRelativePathToFull(OptionalDiagnosticStripPngPath);
@@ -682,7 +688,7 @@ namespace ADO_NS
 		}
 
 		Report.SummaryLog = FString::Printf(
-			TEXT("[AgentDataOptics — MultiComponent] %s | Comps=%d Views=%d RHI=%s WorstView=%s(Score=%d) | Pairs=%d PokePx=%d ZFightPx=%d HoverPx=%d MinClear=%.2fmm MaxP95Hover=%.1fmm | Seams=%d Cracks=%d MaxStepP95=%.2fmm"),
+			TEXT("[AgentDataOptics — MultiComponent] %s | Comps=%d Views=%d RHI=%s WorstView=%s(Score=%d) | Pairs=%d PokePx=%d ZFightPx=%d HoverPx=%d MinClear=%.2fmm MaxP95Hover=%.1fmm | Seams=%d Cracks=%d MaxStepP95=%.2fmm | FallbackMats=%d"),
 			*TargetActor->GetName(),
 			Report.VisibleComponentCount,
 			Report.EvaluatedViewCount,
@@ -697,7 +703,8 @@ namespace ADO_NS
 			Report.WorstP95HoverClearanceMm,
 			Report.ModularSeamMetrics.Num(),
 			Report.TotalModularSeamCrackPixels,
-			Report.WorstModularSeamStepMm);
+			Report.WorstModularSeamStepMm,
+			Report.FallbackMaterialComponentCount);
 
 		return Report;
 	}

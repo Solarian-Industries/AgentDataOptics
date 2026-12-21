@@ -9,8 +9,10 @@
 
 class AActor;
 class UAnimSequenceBase;
+class UGeometryCache;
 class UGroomComponent;
 class UPrimitiveComponent;
+class USkeletalMesh;
 class USkeletalMeshComponent;
 class UWidget;
 
@@ -87,8 +89,10 @@ public:
 		int32 Resolution = 256);
 
 	/**
-	 * Sweeps AnimationAsset across NumTimeSamples on TargetComponent, reading GPU SkinCache VRAM at each
-	 * phase to locate worst-case skinning divergence, folded triangles, and poke-through keyframes.
+	 * Sweeps AnimationAsset across NumTimeSamples on TargetComponent with optional 120 Hz physics sub-stepping
+	 * and sibling/follower refresh, reading GPU SkinCache VRAM at each phase and measuring vertex jump/speed
+	 * strictly inside the focus bone/socket's local frame (preventing rigid locomotion false positives).
+	 * Emits both 4-panel diagnostic strips and (on hardware RHI) full-detail showcase keyframes when enabled.
 	 */
 	UFUNCTION(BlueprintCallable, Category = "AgentDataOptics|Animation")
 	FADOAnimationValidationReport RunAnimationDataOptics(
@@ -101,7 +105,10 @@ public:
 		float EndTimeSec = -1.0f,
 		bool bRenderWorstKeyframeScreenshots = false,
 		const FString& OutputDirectory = TEXT(""),
-		UPrimitiveComponent* OptionalUnderlyingBodyComponent = nullptr);
+		UPrimitiveComponent* OptionalUnderlyingBodyComponent = nullptr,
+		FVector LocalFocusOffset = FVector::ZeroVector,
+		FVector LocalOutwardAxis = FVector(0.0, 1.0, 0.0),
+		float SubstepHz = 120.0f);
 
 	/**
 	 * Renders a pure-C++ 4-panel diagnostic PNG strip (Lit HDR | WorldNormal | Depth | Defect Heatmap)
@@ -375,6 +382,81 @@ public:
 		float MaxAllowedBoundsSpanCm = 5000.0f,
 		float MaxAllowedPeakHdrLuminance = 50.0f,
 		float MaxAllowedOverbrightRatio = 0.15f,
+		const FString& OptionalDiagnosticStripPngPath = TEXT(""));
+
+	/**
+	 * Read-only Stage-0 onboarding topology health audit for any USkeletalMesh or UStaticMesh (garments, characters,
+	 * or props; works directly on raw .uasset objects with no actor spawn). Detects double-walled inner linings,
+	 * unwelded sewing-panel seams (<= 0.45 mm), degenerate/sliver triangles (> 25:1), unstructured Delaunay asymmetry,
+	 * boxy sharp creases (> 48 deg), isolated spikes, coarse apex density, initial penetration vs OptionalReferenceBodyMesh,
+	 * open split-body collar voids, collapsed UV0, Nanite flags, and aggressive higher-LOD ScreenSize.
+	 * Units: cm edges/thickness, mm penetration, deg dihedral. Failure codes: TOPO_COLLAPSED_UV0, TOPO_ISOLATED_SPIKES,
+	 * TOPO_BOXY_CREASES, TOPO_OPEN_BODY_SPLIT_VOID, TOPO_INITIAL_PENETRATION, TOPO_SLIVER_TRIANGLES,
+	 * TOPO_NANITE_ENABLED_ON_SKELMESH, TOPO_UNWELDED_SEAMS, TOPO_DOUBLE_WALLED, or NONE.
+	 */
+	UFUNCTION(BlueprintCallable, Category = "AgentDataOptics|Topology")
+	FADOMeshTopologyAuditReport AuditMeshOrGarmentTopology(
+		UObject* TargetAsset,
+		USkeletalMesh* OptionalReferenceBodyMesh = nullptr,
+		USkeletalMesh* OptionalCompanionHeadOrBodyMesh = nullptr);
+
+	/**
+	 * Direct asset-level metadata & material-slot health inspector (works on raw USkeletalMesh, UStaticMesh,
+	 * UGroomAsset, UGeometryCollection, or UChaosClothAssetBase without spawning an actor in a level).
+	 * Reports vertex/triangle/LOD/strand counts, local bounds (cm), bone names, material slots,
+	 * FallbackMaterialSlotNames (null / WorldGridMaterial), Nanite status, and JSON summary.
+	 */
+	UFUNCTION(BlueprintCallable, Category = "AgentDataOptics|Asset")
+	FADOAssetTopologyInspection InspectAssetTopology(UObject* TargetAsset);
+
+	/**
+	 * Renders 4 canonical orthographic PNGs (Front, Right, Back, ThreeQuarter) + camera metadata JSON
+	 * directly from any raw asset (USkeletalMesh, UStaticMesh, UGeometryCollection, UChaosClothAssetBase),
+	 * component, or actor (hardware RHI HDR tonemap when available; deterministic clay normal raster under -NullRHI).
+	 */
+	UFUNCTION(BlueprintCallable, Category = "AgentDataOptics|Visual")
+	FADODiagnosticViewsReport RenderAssetDiagnosticViews(
+		UObject* TargetAssetOrActor,
+		const FString& OutputDirectory = TEXT(""),
+		int32 Resolution = 512);
+
+	/**
+	 * Compares a live GPU-rendered component (e.g. ML Deformer, MorphTarget, or LOD-baked mesh) against a
+	 * ground-truth UGeometryCache sample (SampleIndex >= 0, or SampleTimeSec when SampleIndex < 0).
+	 * Uses exact 1:1 vertex pairing when counts match or spatial nearest-surface hash fallback otherwise.
+	 * Units: mm (RmseMm, MeanErrorMm, P95ErrorMm, MaxErrorMm), deg (MeanNormalErrorDeg, MaxNormalErrorDeg).
+	 * Failure codes: GEOCACHE_INVALID_OR_EMPTY, GEOCACHE_RMSE_EXCEEDED, GEOCACHE_MAX_ERROR_EXCEEDED, or NONE.
+	 */
+	UFUNCTION(BlueprintCallable, Category = "AgentDataOptics|GeometryCache")
+	FADOGeometryCacheRmseReport CompareMeshToGeometryCacheOptics(
+		UPrimitiveComponent* TargetComponent,
+		UGeometryCache* GroundTruthCache,
+		int32 SampleIndex = 0,
+		float SampleTimeSec = 0.0f,
+		int32 TrackIndex = 0,
+		bool bCachePositionsInComponentSpace = true,
+		float MaxAllowedRmseMm = 3.0f,
+		float MaxAllowedErrorMm = 12.0f,
+		int32 Resolution = 384,
+		const FString& OptionalDiagnosticStripPngPath = TEXT(""));
+
+	/**
+	 * Pre-vs-Post surface deformation diff comparing any Baseline mesh/component against a Deformed mesh/component
+	 * (plastic denting, muscle bulge, morph sculpts, or DynamicMesh edits). Measures PeakDisplacementMm, P95DisplacementMm,
+	 * area-weighted DisplacedVolumeCm3, RimNormalTiltGainDeg, FoldedOrDegenerateTriangleCount, and optional
+	 * PinnedBorderMaxDriftMm for vertices beyond PinnedBorderOutsideRadiusCm from OptionalFocusCenterWorld.
+	 * Failure codes: DEFORM_INVALID_INPUT, WORLD_GRID_FALLBACK_MATERIAL, DEFORM_PINNED_BORDER_DRIFT,
+	 * DEFORM_FOLDED_TRIANGLES, DEFORM_NO_DISPLACEMENT_DETECTED, or NONE.
+	 */
+	UFUNCTION(BlueprintCallable, Category = "AgentDataOptics|Deformation")
+	FADOSurfaceDeformationDiffReport CompareMeshSurfaceDeformationOptics(
+		UObject* BaselineMeshOrComponent,
+		UObject* DeformedMeshOrComponent,
+		FVector OptionalFocusCenterWorld = FVector::ZeroVector,
+		float PinnedBorderOutsideRadiusCm = 0.0f,
+		float MaxAllowedPinnedBorderDriftMm = 1.0f,
+		float MinExpectedPeakDisplacementMm = 0.0f,
+		int32 Resolution = 384,
 		const FString& OptionalDiagnosticStripPngPath = TEXT(""));
 
 	/**

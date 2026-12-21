@@ -61,11 +61,14 @@ namespace ADO_NS
 		int32 ActiveRenderedLOD = 0;
 		int32 RenderedVertexCount = 0;
 		int32 RenderedTriangleCount = 0;
+		int32 FocusRegionVertexCount = 0;
+		FVector GpuApexWorldLocation = FVector::ZeroVector;
 		float MaxCpuBoneOnlyVsGpuMm = 0.0f;
 		float MaxCpuFullVsGpuMm = 0.0f;
 		int32 GpuFoldedOrDegenerateTriangleCount = 0;
 		float GpuMaxDihedralCreaseDeg = 0.0f;
 		float GpuMaxGeometricFaceSlopeDeg = 0.0f;
+		float GpuMaxShadingNormalTiltDeg = 0.0f;
 		float GpuMaxEdgeStretchRatio = 1.0f;
 		float GpuMinEdgeCompressionRatio = 1.0f;
 		float GpuLocalApexProminenceMm = 0.0f;
@@ -73,6 +76,9 @@ namespace ADO_NS
 		int32 GpuPokeThroughVertexCount = 0;
 		int32 GbufferTargetForegroundPixelCount = 0;
 		int32 GbufferBackgroundPinholePixelCount = 0;
+		float GbufferLocalApexProminenceMm = 0.0f;
+		float GbufferMaxWorldNormalTiltDeg = 0.0f;
+		float GbufferMicroNormalRoughnessDeg = 0.0f;
 		float GbufferMaxAdjacentNormalStepDeg = 0.0f;
 		float GbufferBaseColorMeanLuminance = 0.0f;
 		float GbufferBaseColorDarkCoalRatio = 0.0f;
@@ -113,6 +119,7 @@ namespace ADO_NS
 		float TimeSec = 0.0f;
 		FVector FocusWorldLocation = FVector::ZeroVector;
 		float LocalMaxVertexJumpMm = 0.0f;
+		float LocalMaxVertexSpeedCmPerSec = 0.0f;
 		FMeshValidationStamp MeshStamp;
 	};
 
@@ -182,6 +189,8 @@ namespace ADO_NS
 		float WorstP95HoverClearanceMm = 0.0f;
 		int32 TotalModularSeamCrackPixels = 0;
 		float WorstModularSeamStepMm = 0.0f;
+		int32 FallbackMaterialComponentCount = 0;
+		TArray<FString> FallbackMaterialComponentNames;
 		TArray<FLayerPairMetric> LayerPairMetrics;
 		TArray<FModularSeamMetric> ModularSeamMetrics;
 		FString WorstDefectViewName;
@@ -250,6 +259,19 @@ namespace ADO_NS
 		FString SummaryLog;
 	};
 
+	struct FContourCrossSectionBand
+	{
+		FName BandName = NAME_None;
+		float NormalizedHeightPct = 0.0f;
+		float WorldZCm = 0.0f;
+		int32 ValidSampleCount = 0;
+		int32 DetectedProminentPeakCount = 0;
+		float CentralValleyDepthMm = 0.0f;
+		float FlatShelfSpanRatio = 0.0f;
+		bool bCentralRidgeAnomaly = false;
+		bool bFlatBoxShelfAnomaly = false;
+	};
+
 	struct FContourAndSymmetryReport
 	{
 		bool bUsedHardwareRhi = false;
@@ -260,13 +282,18 @@ namespace ADO_NS
 		float HipPeakWidthCm = 0.0f;
 		float NeckMinWidthCm = 0.0f;
 		float BilateralDepthAsymmetryRmsMm = 0.0f;
+		float BilateralDepthAsymmetryP95Mm = 0.0f;
 		float BilateralDepthMaxAsymmetryMm = 0.0f;
 		float BilateralNormalAsymmetryMeanDeg = 0.0f;
 		float BilateralSilhouetteOverlapIoU = 1.0f;
+		float MaxVerticalWeightCliffStepMm = 0.0f;
 		float Surface3DMirrorAsymmetryRmsMm = 0.0f;
 		float Surface3DMirrorAsymmetryP95Mm = 0.0f;
 		float Face3DMirrorAsymmetryP95Mm = 0.0f;
 		float FaceLaplacianRoughnessP90Mm = 0.0f;
+		bool bPass1VisualSanityClean = true;
+		TArray<FString> DetectedSanityAnomalies;
+		TArray<FContourCrossSectionBand> CrossSectionBands;
 		TArray<float> FrontWidthProfileCm;
 		TArray<float> SideDepthProfileCm;
 		FString DiagnosticStripPngPath;

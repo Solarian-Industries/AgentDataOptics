@@ -31,7 +31,9 @@ When you vendor Layer A into your own plugin under a private namespace (e.g. `AD
 | `contour` | `ADO_ContourSymmetry.h/.cpp` | *(none beyond `core`)* |
 | `groom` | `ADO_Groom.h/.cpp` | `HairStrandsCore` |
 | `destructible` | `ADO_Destructible.h/.cpp` | `GeometryCollectionEngine`, `GeometryCache`, `Chaos` |
-| `seam_diff` | `ADO_SeamDiff.h/.cpp` | *(none beyond `core`)* |
+| `seam_diff` | `ADO_SeamDiff.h/.cpp` | `AnimationCore` |
+| `topology_audit` | `ADO_TopologyAudit.h/.cpp` | *(none beyond `core`)* |
+| `deformation_diff` | `ADO_DeformationDiff.h/.cpp` | `GeometryCache` (optional; disable with `--no-geometry-cache`) |
 | `level_grounding` | `ADO_LevelGrounding.h/.cpp` | *(none beyond `core`)* |
 | `locomotion_vat` | `ADO_LocomotionVat.h/.cpp` | *(none beyond `core`)* |
 | `lumen_lookdev` | `ADO_LumenLookdev.h/.cpp` | *(none beyond `core`)* |

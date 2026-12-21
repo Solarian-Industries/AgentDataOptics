@@ -3,6 +3,7 @@
 #include "AgentDataOpticsSubsystem.h"
 
 #include "ADO/ADO_ContourSymmetry.h"
+#include "ADO/ADO_DeformationDiff.h"
 #include "ADO/ADO_Destructible.h"
 #include "ADO/ADO_GarmentFit.h"
 #include "ADO/ADO_Groom.h"
@@ -14,6 +15,7 @@
 #include "ADO/ADO_RhiGuards.h"
 #include "ADO/ADO_SeamDiff.h"
 #include "ADO/ADO_SkinCache.h"
+#include "ADO/ADO_TopologyAudit.h"
 #include "ADO/ADO_UmgHud.h"
 
 #include "Blueprint/UserWidget.h"
@@ -45,11 +47,14 @@ namespace
 		Out.ActiveRenderedLOD = In.ActiveRenderedLOD;
 		Out.RenderedVertexCount = In.RenderedVertexCount;
 		Out.RenderedTriangleCount = In.RenderedTriangleCount;
+		Out.FocusRegionVertexCount = In.FocusRegionVertexCount;
+		Out.GpuApexWorldLocation = In.GpuApexWorldLocation;
 		Out.MaxCpuBoneOnlyVsGpuMm = In.MaxCpuBoneOnlyVsGpuMm;
 		Out.MaxCpuFullVsGpuMm = In.MaxCpuFullVsGpuMm;
 		Out.GpuFoldedOrDegenerateTriangleCount = In.GpuFoldedOrDegenerateTriangleCount;
 		Out.GpuMaxDihedralCreaseDeg = In.GpuMaxDihedralCreaseDeg;
 		Out.GpuMaxGeometricFaceSlopeDeg = In.GpuMaxGeometricFaceSlopeDeg;
+		Out.GpuMaxShadingNormalTiltDeg = In.GpuMaxShadingNormalTiltDeg;
 		Out.GpuMaxEdgeStretchRatio = In.GpuMaxEdgeStretchRatio;
 		Out.GpuMinEdgeCompressionRatio = In.GpuMinEdgeCompressionRatio;
 		Out.GpuLocalApexProminenceMm = In.GpuLocalApexProminenceMm;
@@ -57,6 +62,9 @@ namespace
 		Out.GpuPokeThroughVertexCount = In.GpuPokeThroughVertexCount;
 		Out.GbufferTargetForegroundPixelCount = In.GbufferTargetForegroundPixelCount;
 		Out.GbufferBackgroundPinholePixelCount = In.GbufferBackgroundPinholePixelCount;
+		Out.GbufferLocalApexProminenceMm = In.GbufferLocalApexProminenceMm;
+		Out.GbufferMaxWorldNormalTiltDeg = In.GbufferMaxWorldNormalTiltDeg;
+		Out.GbufferMicroNormalRoughnessDeg = In.GbufferMicroNormalRoughnessDeg;
 		Out.GbufferMaxAdjacentNormalStepDeg = In.GbufferMaxAdjacentNormalStepDeg;
 		Out.GbufferBaseColorMeanLuminance = In.GbufferBaseColorMeanLuminance;
 		Out.GbufferBaseColorDarkCoalRatio = In.GbufferBaseColorDarkCoalRatio;
@@ -155,7 +163,10 @@ FADOAnimationValidationReport UAgentDataOpticsSubsystem::RunAnimationDataOptics(
 	float EndTimeSec,
 	bool bRenderWorstKeyframeScreenshots,
 	const FString& OutputDirectory,
-	UPrimitiveComponent* OptionalUnderlyingBodyComponent)
+	UPrimitiveComponent* OptionalUnderlyingBodyComponent,
+	FVector LocalFocusOffset,
+	FVector LocalOutwardAxis,
+	float SubstepHz)
 {
 	const ADO_NS::FAnimationValidationReport In = ADO_NS::RunAnimationDataOptics(
 		TargetComponent,
@@ -167,7 +178,11 @@ FADOAnimationValidationReport UAgentDataOpticsSubsystem::RunAnimationDataOptics(
 		EndTimeSec,
 		bRenderWorstKeyframeScreenshots,
 		OutputDirectory,
-		OptionalUnderlyingBodyComponent);
+		OptionalUnderlyingBodyComponent,
+		[](USkeletalMeshComponent* Comp, UAnimSequenceBase*) { return Comp; },
+		LocalFocusOffset,
+		LocalOutwardAxis,
+		SubstepHz);
 
 	FADOAnimationValidationReport Out;
 	Out.ComponentName = In.ComponentName;
@@ -195,6 +210,7 @@ FADOAnimationValidationReport UAgentDataOpticsSubsystem::RunAnimationDataOptics(
 		OutFS.TimeSec = FS.TimeSec;
 		OutFS.FocusWorldLocation = FS.FocusWorldLocation;
 		OutFS.LocalMaxVertexJumpMm = FS.LocalMaxVertexJumpMm;
+		OutFS.LocalMaxVertexSpeedCmPerSec = FS.LocalMaxVertexSpeedCmPerSec;
 		OutFS.MeshStamp = ConvertMeshStamp(FS.MeshStamp);
 		Out.FrameStamps.Add(MoveTemp(OutFS));
 	}
@@ -281,6 +297,8 @@ FADOActorMultiComponentReport UAgentDataOpticsSubsystem::RunActorMultiComponentD
 	Out.WorstP95HoverClearanceMm = In.WorstP95HoverClearanceMm;
 	Out.TotalModularSeamCrackPixels = In.TotalModularSeamCrackPixels;
 	Out.WorstModularSeamStepMm = In.WorstModularSeamStepMm;
+	Out.FallbackMaterialComponentCount = In.FallbackMaterialComponentCount;
+	Out.FallbackMaterialComponentNames = In.FallbackMaterialComponentNames;
 	Out.WorstDefectViewName = In.WorstDefectViewName;
 	Out.WorstDefectViewScore = In.WorstDefectViewScore;
 	Out.WorstDefectWorldLocation = In.WorstDefectWorldLocation;
@@ -458,13 +476,32 @@ FADOContourAndSymmetryReport UAgentDataOpticsSubsystem::RunContourAndSymmetryDat
 	Out.HipPeakWidthCm = In.HipPeakWidthCm;
 	Out.NeckMinWidthCm = In.NeckMinWidthCm;
 	Out.BilateralDepthAsymmetryRmsMm = In.BilateralDepthAsymmetryRmsMm;
+	Out.BilateralDepthAsymmetryP95Mm = In.BilateralDepthAsymmetryP95Mm;
 	Out.BilateralDepthMaxAsymmetryMm = In.BilateralDepthMaxAsymmetryMm;
 	Out.BilateralNormalAsymmetryMeanDeg = In.BilateralNormalAsymmetryMeanDeg;
 	Out.BilateralSilhouetteOverlapIoU = In.BilateralSilhouetteOverlapIoU;
+	Out.MaxVerticalWeightCliffStepMm = In.MaxVerticalWeightCliffStepMm;
 	Out.Surface3DMirrorAsymmetryRmsMm = In.Surface3DMirrorAsymmetryRmsMm;
 	Out.Surface3DMirrorAsymmetryP95Mm = In.Surface3DMirrorAsymmetryP95Mm;
 	Out.Face3DMirrorAsymmetryP95Mm = In.Face3DMirrorAsymmetryP95Mm;
 	Out.FaceLaplacianRoughnessP90Mm = In.FaceLaplacianRoughnessP90Mm;
+	Out.bPass1VisualSanityClean = In.bPass1VisualSanityClean;
+	Out.DetectedSanityAnomalies = In.DetectedSanityAnomalies;
+	Out.CrossSectionBands.Reserve(In.CrossSectionBands.Num());
+	for (const ADO_NS::FContourCrossSectionBand& B : In.CrossSectionBands)
+	{
+		FADOContourCrossSectionBand OutB;
+		OutB.BandName = B.BandName;
+		OutB.NormalizedHeightPct = B.NormalizedHeightPct;
+		OutB.WorldZCm = B.WorldZCm;
+		OutB.ValidSampleCount = B.ValidSampleCount;
+		OutB.DetectedProminentPeakCount = B.DetectedProminentPeakCount;
+		OutB.CentralValleyDepthMm = B.CentralValleyDepthMm;
+		OutB.FlatShelfSpanRatio = B.FlatShelfSpanRatio;
+		OutB.bCentralRidgeAnomaly = B.bCentralRidgeAnomaly;
+		OutB.bFlatBoxShelfAnomaly = B.bFlatBoxShelfAnomaly;
+		Out.CrossSectionBands.Add(MoveTemp(OutB));
+	}
 	Out.FrontWidthProfileCm = In.FrontWidthProfileCm;
 	Out.SideDepthProfileCm = In.SideDepthProfileCm;
 	Out.DiagnosticStripPngPath = In.DiagnosticStripPngPath;
@@ -1011,6 +1048,209 @@ FADONiagaraVfxOpticsReport UAgentDataOpticsSubsystem::RunNiagaraVfxDataOptics(
 	return Out;
 }
 
+FADOMeshTopologyAuditReport UAgentDataOpticsSubsystem::AuditMeshOrGarmentTopology(
+	UObject* TargetAsset,
+	USkeletalMesh* OptionalReferenceBodyMesh,
+	USkeletalMesh* OptionalCompanionHeadOrBodyMesh)
+{
+	FADOMeshTopologyAuditReport Out;
+#if ADO_WITH_TOPOLOGY_AUDIT
+	const ADO_NS::FMeshTopologyAuditReport In = ADO_NS::AuditMeshOrGarmentTopology(
+		TargetAsset,
+		OptionalReferenceBodyMesh,
+		OptionalCompanionHeadOrBodyMesh);
+	Out.bSuccess = In.bSuccess;
+	Out.bPassed = In.bPassed;
+	Out.AssetPath = In.AssetPath;
+	Out.OverallGrade = In.OverallGrade;
+	Out.FailureCode = In.FailureCode;
+	Out.TotalVertices = In.TotalVertices;
+	Out.TotalTriangles = In.TotalTriangles;
+	Out.LodCount = In.LodCount;
+	Out.bIsDoubleWalledMesh = In.bIsDoubleWalledMesh;
+	Out.DoubleWallInnerVertCount = In.DoubleWallInnerVertCount;
+	Out.EstimatedWallThicknessCm = In.EstimatedWallThicknessCm;
+	Out.UnweldedPanelSeamVertCount = In.UnweldedPanelSeamVertCount;
+	Out.DegenerateOrSliverTriCount = In.DegenerateOrSliverTriCount;
+	Out.OuterMedianEdgeLengthCm = In.OuterMedianEdgeLengthCm;
+	Out.OuterP95EdgeLengthCm = In.OuterP95EdgeLengthCm;
+	Out.OuterMaxEdgeLengthCm = In.OuterMaxEdgeLengthCm;
+	Out.BilateralAsymmetryRatio = In.BilateralAsymmetryRatio;
+	Out.bIsUnstructuredDelaunay = In.bIsUnstructuredDelaunay;
+	Out.SharpOuterCreaseEdgeCount = In.SharpOuterCreaseEdgeCount;
+	Out.MaxOuterDihedralDeg = In.MaxOuterDihedralDeg;
+	Out.bHasBoxyAuthoredCreases = In.bHasBoxyAuthoredCreases;
+	Out.IsolatedSpikeVertCount = In.IsolatedSpikeVertCount;
+	Out.ApexZoneMaxEdgeCm = In.ApexZoneMaxEdgeCm;
+	Out.bCoarseBustOrApexMesh = In.bCoarseBustOrApexMesh;
+	Out.InitialPenetrationVertCount = In.InitialPenetrationVertCount;
+	Out.WorstInitialPenetrationMm = In.WorstInitialPenetrationMm;
+	Out.bCrossesOpenBodySplitBoundary = In.bCrossesOpenBodySplitBoundary;
+	Out.OpenSplitExposedVertCount = In.OpenSplitExposedVertCount;
+	Out.bHasCompanionHeadMesh = In.bHasCompanionHeadMesh;
+	Out.bHasConstantOrCollapsedUV0 = In.bHasConstantOrCollapsedUV0;
+	Out.bNaniteEnabled = In.bNaniteEnabled;
+	Out.bHasAggressiveHigherLodScreenSize = In.bHasAggressiveHigherLodScreenSize;
+	Out.Findings = In.Findings;
+	Out.SummaryJson = In.SummaryJson;
+	Out.SummaryLog = In.SummaryLog;
+#else
+	Out.SummaryLog = TEXT("[AgentDataOptics — TopologyAudit] Disabled (ADO_WITH_TOPOLOGY_AUDIT=0).");
+#endif
+	return Out;
+}
+
+FADOAssetTopologyInspection UAgentDataOpticsSubsystem::InspectAssetTopology(UObject* TargetAsset)
+{
+	FADOAssetTopologyInspection Out;
+#if ADO_WITH_TOPOLOGY_AUDIT
+	const ADO_NS::FAssetTopologyInspection In = ADO_NS::InspectAssetTopology(TargetAsset);
+	Out.bValid = In.bValid;
+	Out.AssetPath = In.AssetPath;
+	Out.AssetClass = In.AssetClass;
+	Out.EngineVersion = In.EngineVersion;
+	Out.VertexCount = In.VertexCount;
+	Out.TriangleCount = In.TriangleCount;
+	Out.LodCount = In.LodCount;
+	Out.StrandCount = In.StrandCount;
+	Out.LocalBoundsCm = In.LocalBoundsCm;
+	Out.BoneNames = In.BoneNames;
+	Out.MaterialSlotNames = In.MaterialSlotNames;
+	Out.FallbackMaterialSlotNames = In.FallbackMaterialSlotNames;
+	Out.bHasPostProcessAnimBP = In.bHasPostProcessAnimBP;
+	Out.BoundClothingAssetCount = In.BoundClothingAssetCount;
+	Out.bNaniteEnabled = In.bNaniteEnabled;
+	Out.SummaryJson = In.SummaryJson;
+	Out.SummaryLog = In.SummaryLog;
+#else
+	Out.SummaryLog = TEXT("[AgentDataOptics — AssetInspect] Disabled (ADO_WITH_TOPOLOGY_AUDIT=0).");
+#endif
+	return Out;
+}
+
+FADODiagnosticViewsReport UAgentDataOpticsSubsystem::RenderAssetDiagnosticViews(
+	UObject* TargetAssetOrActor,
+	const FString& OutputDirectory,
+	int32 Resolution)
+{
+	FADODiagnosticViewsReport Out;
+#if ADO_WITH_TOPOLOGY_AUDIT
+	const ADO_NS::FDiagnosticViewsReport In = ADO_NS::RenderAssetDiagnosticViews(TargetAssetOrActor, OutputDirectory, Resolution);
+	Out.bSuccess = In.bSuccess;
+	Out.bUsedHardwareRhi = In.bUsedHardwareRhi;
+	Out.FrontPngPath = In.FrontPngPath;
+	Out.RightPngPath = In.RightPngPath;
+	Out.BackPngPath = In.BackPngPath;
+	Out.ThreeQuarterPngPath = In.ThreeQuarterPngPath;
+	Out.CameraMetadataJson = In.CameraMetadataJson;
+	Out.SummaryLog = In.SummaryLog;
+#else
+	Out.SummaryLog = TEXT("[AgentDataOptics — DiagnosticViews] Disabled (ADO_WITH_TOPOLOGY_AUDIT=0).");
+#endif
+	return Out;
+}
+
+FADOGeometryCacheRmseReport UAgentDataOpticsSubsystem::CompareMeshToGeometryCacheOptics(
+	UPrimitiveComponent* TargetComponent,
+	UGeometryCache* GroundTruthCache,
+	int32 SampleIndex,
+	float SampleTimeSec,
+	int32 TrackIndex,
+	bool bCachePositionsInComponentSpace,
+	float MaxAllowedRmseMm,
+	float MaxAllowedErrorMm,
+	int32 Resolution,
+	const FString& OptionalDiagnosticStripPngPath)
+{
+	FADOGeometryCacheRmseReport Out;
+#if ADO_WITH_DEFORMATION_DIFF && ADO_WITH_GEOMETRY_CACHE
+	const ADO_NS::FGeometryCacheRmseReport In = ADO_NS::CompareMeshToGeometryCacheOptics(
+		TargetComponent,
+		GroundTruthCache,
+		SampleIndex,
+		SampleTimeSec,
+		TrackIndex,
+		bCachePositionsInComponentSpace,
+		MaxAllowedRmseMm,
+		MaxAllowedErrorMm,
+		Resolution,
+		OptionalDiagnosticStripPngPath);
+	Out.ComponentName = In.ComponentName;
+	Out.GeometryCacheName = In.GeometryCacheName;
+	Out.bUsedHardwareRhi = In.bUsedHardwareRhi;
+	Out.bPassed = In.bPassed;
+	Out.bUsedExactVertexIndexMatch = In.bUsedExactVertexIndexMatch;
+	Out.bVertexCountMismatch = In.bVertexCountMismatch;
+	Out.FailureCode = In.FailureCode;
+	Out.TrackIndex = In.TrackIndex;
+	Out.SampleIndex = In.SampleIndex;
+	Out.TargetVertexCount = In.TargetVertexCount;
+	Out.CacheVertexCount = In.CacheVertexCount;
+	Out.ComparedVertexCount = In.ComparedVertexCount;
+	Out.RmseMm = In.RmseMm;
+	Out.MeanErrorMm = In.MeanErrorMm;
+	Out.P95ErrorMm = In.P95ErrorMm;
+	Out.MaxErrorMm = In.MaxErrorMm;
+	Out.WorstErrorWorldLocation = In.WorstErrorWorldLocation;
+	Out.MeanNormalErrorDeg = In.MeanNormalErrorDeg;
+	Out.MaxNormalErrorDeg = In.MaxNormalErrorDeg;
+	Out.DiagnosticStripPngPath = In.DiagnosticStripPngPath;
+	Out.SummaryLog = In.SummaryLog;
+#else
+	Out.FailureCode = TEXT("GEOCACHE_DISABLED");
+	Out.SummaryLog = TEXT("[AgentDataOptics — GeometryCacheRMSE] Disabled (ADO_WITH_GEOMETRY_CACHE=0).");
+#endif
+	return Out;
+}
+
+FADOSurfaceDeformationDiffReport UAgentDataOpticsSubsystem::CompareMeshSurfaceDeformationOptics(
+	UObject* BaselineMeshOrComponent,
+	UObject* DeformedMeshOrComponent,
+	FVector OptionalFocusCenterWorld,
+	float PinnedBorderOutsideRadiusCm,
+	float MaxAllowedPinnedBorderDriftMm,
+	float MinExpectedPeakDisplacementMm,
+	int32 Resolution,
+	const FString& OptionalDiagnosticStripPngPath)
+{
+	FADOSurfaceDeformationDiffReport Out;
+#if ADO_WITH_DEFORMATION_DIFF
+	const ADO_NS::FSurfaceDeformationDiffReport In = ADO_NS::CompareMeshSurfaceDeformationOptics(
+		BaselineMeshOrComponent,
+		DeformedMeshOrComponent,
+		OptionalFocusCenterWorld,
+		PinnedBorderOutsideRadiusCm,
+		MaxAllowedPinnedBorderDriftMm,
+		MinExpectedPeakDisplacementMm,
+		Resolution,
+		OptionalDiagnosticStripPngPath);
+	Out.BaselineName = In.BaselineName;
+	Out.DeformedName = In.DeformedName;
+	Out.bUsedHardwareRhi = In.bUsedHardwareRhi;
+	Out.bPassed = In.bPassed;
+	Out.bFallbackMaterialDetected = In.bFallbackMaterialDetected;
+	Out.FailureCode = In.FailureCode;
+	Out.BaselineVertexCount = In.BaselineVertexCount;
+	Out.DeformedVertexCount = In.DeformedVertexCount;
+	Out.DisplacedVertexCount = In.DisplacedVertexCount;
+	Out.PeakDisplacementMm = In.PeakDisplacementMm;
+	Out.P95DisplacementMm = In.P95DisplacementMm;
+	Out.MeanDisplacementMm = In.MeanDisplacementMm;
+	Out.DisplacedVolumeCm3 = In.DisplacedVolumeCm3;
+	Out.RimNormalTiltGainDeg = In.RimNormalTiltGainDeg;
+	Out.PinnedBorderVertexCount = In.PinnedBorderVertexCount;
+	Out.PinnedBorderMaxDriftMm = In.PinnedBorderMaxDriftMm;
+	Out.FoldedOrDegenerateTriangleCount = In.FoldedOrDegenerateTriangleCount;
+	Out.WorstDisplacementWorldLocation = In.WorstDisplacementWorldLocation;
+	Out.DiagnosticStripPngPath = In.DiagnosticStripPngPath;
+	Out.SummaryLog = In.SummaryLog;
+#else
+	Out.FailureCode = TEXT("DEFORM_DISABLED");
+	Out.SummaryLog = TEXT("[AgentDataOptics — DeformationDiff] Disabled (ADO_WITH_DEFORMATION_DIFF=0).");
+#endif
+	return Out;
+}
+
 FADOExternalLearnedOpticsReport UAgentDataOpticsSubsystem::RunExternalLearnedCharacterOptics(
 	const FString& RoiDirectory,
 	const FString& ReferenceFaceImagePath,
@@ -1259,6 +1499,9 @@ FString UAgentDataOpticsSubsystem::GetAgentCapabilitiesJson() const
 	Slices->SetBoolField(TEXT("umg_hud"), ADO_WITH_UMG_HUD != 0);
 	Slices->SetBoolField(TEXT("niagara_vfx"), ADO_WITH_NIAGARA_VFX != 0);
 	Slices->SetBoolField(TEXT("seam_diff"), ADO_WITH_SEAM_DIFF != 0);
+	Slices->SetBoolField(TEXT("topology_audit"), ADO_WITH_TOPOLOGY_AUDIT != 0);
+	Slices->SetBoolField(TEXT("deformation_diff"), ADO_WITH_DEFORMATION_DIFF != 0);
+	Slices->SetBoolField(TEXT("geometry_cache"), ADO_WITH_GEOMETRY_CACHE != 0);
 	Slices->SetBoolField(TEXT("python_bridge"), true);
 	Root->SetObjectField(TEXT("compiled_slices"), Slices);
 
@@ -1280,16 +1523,21 @@ FString UAgentDataOpticsSubsystem::GetAgentCapabilitiesJson() const
 	};
 
 	TArray<TSharedPtr<FJsonValue>> Lenses;
-	Lenses.Add(MakeLens(TEXT("run_mesh_data_optics"), TEXT("Single-component GPU SkinCache VRAM + G-Buffer fold/divergence/WorldGrid check"), TEXT("cm focus, mm divergence, deg creases"), TEXT("WORLD_GRID_FALLBACK_MATERIAL")));
+	Lenses.Add(MakeLens(TEXT("run_mesh_data_optics"), TEXT("Single-component GPU SkinCache VRAM + G-Buffer fold/divergence/UV-welded dihedral crease/unprojected G-Buffer prominence/micro-normal roughness/WorldGrid check"), TEXT("cm focus, mm divergence/prominence, deg creases/micro-normals"), TEXT("WORLD_GRID_FALLBACK_MATERIAL")));
 	Lenses.Add(MakeLens(TEXT("run_mesh_four_angle_data_optics"), TEXT("One-call 4-angle (Front, Side, Overhead -75 deg, UnderView +60 deg) 4-panel Lit/Clay/Strain/Relief strips eliminating shadow camouflage"), TEXT("cm focus, mm clearance, deg creases"), TEXT("WORLD_GRID_FALLBACK_MATERIAL, MESH_GARMENT_POKE_THROUGH, MESH_FOLDED_OR_DEGENERATE_TRIANGLES, MESH_SURFACE_PINHOLES")));
-	Lenses.Add(MakeLens(TEXT("run_animation_data_optics"), TEXT("Time-sweep GPU SkinCache validation across AnimSequence keyframes"), TEXT("sec time, mm divergence"), TEXT("SKINNING_DIVERGENCE")));
-	Lenses.Add(MakeLens(TEXT("run_actor_multi_component_data_optics"), TEXT("8-angle full sphere (Front/45L/45R/Left/Right/Back/Overhead/UnderView) deep 25cm Z-stack poke-through + hover + seam audit with automatic worst-offender extra view & zoom PNG surfacing"), TEXT("cm search depth, mm signed clearance"), TEXT("UE_MULTI_COMP_HOVERING_GARMENT, UE_MULTI_COMP_POKE_THROUGH")));
+	Lenses.Add(MakeLens(TEXT("run_animation_data_optics"), TEXT("Time-sweep GPU SkinCache validation with 120 Hz physics sub-stepping, follower/sibling refresh, bone-local vertex jump/speed (mm, cm/s), worst-keyframe strips & full-detail showcase captures"), TEXT("sec time, mm local jump, cm/s speed"), TEXT("SKINNING_DIVERGENCE")));
+	Lenses.Add(MakeLens(TEXT("run_actor_multi_component_data_optics"), TEXT("8-angle full sphere (Front/45L/45R/Left/Right/Back/Overhead/UnderView) deep 25cm Z-stack poke-through + hover + seam + whole-actor WorldGridMaterial fallback sweep with automatic worst-offender strip & zoom PNG surfacing"), TEXT("cm search depth, mm signed clearance"), TEXT("UE_MULTI_COMP_HOVERING_GARMENT, UE_MULTI_COMP_POKE_THROUGH, WORLD_GRID_FALLBACK_MATERIAL")));
 	Lenses.Add(MakeLens(TEXT("run_modular_seam_differential_optics"), TEXT("MetaHuman/modular seam differential kit: 3D VRAM open-boundary pairing across LOD0..LOD3 + 4-angle zoomed AOV shading-stage toggle matrix (BaseColor, Normal, ContactShadows ON/OFF, SSS ON/OFF, Specular ON/OFF)"), TEXT("mm gap/bone delta, deg normal/tangent, 0..1 RGB shading step"), TEXT("SEAM_POSE_OR_BONE_DESYNC, SEAM_GEOMETRY_CRACK, SEAM_LOD_TOPOLOGY_DIVERGENCE, SEAM_NORMAL_DISCONTINUITY, SEAM_TANGENT_FRAME_TWIST, SEAM_BASECOLOR_OR_VT_MISMATCH, SEAM_CONTACT_SHADOW_LINE, SEAM_SSS_PROFILE_OR_BLEED, SEAM_SPECULAR_ROUGHNESS_STEP")));
 	Lenses.Add(MakeLens(TEXT("auto_fix_modular_character_seams"), TEXT("One-call MetaHuman/modular Body<->Face seam repair: welds open-boundary positions + cross-mesh area-weighted smooth normals across LODs (incl. 8-LOD Face / 4-LOD Body), locks bRecomputeNormals=false, copies seam skin weights, disables Contact Shadows, syncs TickGroup/URO, and unifies SubsurfaceProfile"), TEXT("mm search/gap, cm feather radius, deg pre-weld divergence"), TEXT("Returns success, welded_lod_count, max_closed_position_gap_mm, max_pre_weld_normal_divergence_deg")));
 	Lenses.Add(MakeLens(TEXT("run_garment_fit_data_optics"), TEXT("Two-sided 7-zone 3D garment clearance + open collar-rim loop + GarmentStyle presets (fitted|tunic|robe|cape|custom) + underbust/lampshade checks + 4-panel Tailor's Cutaway PNG"), TEXT("mm signed clearance"), TEXT("GARMENT_FLOATING_AND_POKE_THROUGH, COLLAR_RING_HOVER, GARMENT_FLOATING_SHOULDERS, GARMENT_FLOATING_SUPPORT_ZONE, GARMENT_BODY_POKE_THROUGH, GARMENT_SKIRT_LAMPSHADE_BALLOON")));
 	Lenses.Add(MakeLens(TEXT("run_multi_layer_garment_fit_data_optics"), TEXT("Multi-layer 3D garment clearance measuring an outer garment (coat/bodice/armor) against the union of body + inner garment support components"), TEXT("mm signed clearance"), TEXT("GARMENT_FLOATING_AND_POKE_THROUGH, COLLAR_RING_HOVER, GARMENT_FLOATING_SHOULDERS, GARMENT_FLOATING_SUPPORT_ZONE, GARMENT_BODY_POKE_THROUGH, GARMENT_SKIRT_LAMPSHADE_BALLOON")));
 	Lenses.Add(MakeLens(TEXT("run_cloth_settle_delta_optics"), TEXT("Pre-sim vs post-sim Chaos Cloth collider inflation hover & frozen cloth check"), TEXT("mm delta, substeps"), TEXT("COLLIDER_CAPSULE_INFLATION_HOVER, FROZEN_RIGID_CLOTH_SIM")));
-	Lenses.Add(MakeLens(TEXT("run_contour_and_symmetry_data_optics"), TEXT("Silhouette peaks, true 3D mirrored-surface asymmetry, Face Laplacian lumpiness & 512px Face ROI Glossy Matcap strip"), TEXT("cm heights/widths, mm 3D asymmetry & roughness"), TEXT("FACE_SKIN_LUMPINESS, FACE_3D_MIRROR_ASYMMETRY")));
+	Lenses.Add(MakeLens(TEXT("run_contour_and_symmetry_data_optics"), TEXT("Horizontal Z-slice cross-section peak/central-ridge/flat-shelf Pass-1 sanity bands, vertical weight-cliff step, silhouette peaks, true 3D mirrored-surface asymmetry, Face Laplacian lumpiness & 512px Face ROI Glossy Matcap strip"), TEXT("cm heights/widths, mm 3D asymmetry/cliff/roughness"), TEXT("FACE_SKIN_LUMPINESS, FACE_3D_MIRROR_ASYMMETRY, PASS1_CONTOUR_SANITY")));
+	Lenses.Add(MakeLens(TEXT("audit_mesh_or_garment_topology"), TEXT("Read-only Stage-0 onboarding topology audit on raw USkeletalMesh/UStaticMesh: double walls, unwelded seams, slivers, Delaunay asymmetry, sharp boxy creases, isolated spikes, UV0 collapse, Nanite/LODs, initial body penetration & open split-body voids"), TEXT("cm edges/thickness, mm penetration, deg dihedral"), TEXT("TOPO_COLLAPSED_UV0, TOPO_ISOLATED_SPIKES, TOPO_BOXY_CREASES, TOPO_OPEN_BODY_SPLIT_VOID, TOPO_INITIAL_PENETRATION, TOPO_SLIVER_TRIANGLES, TOPO_NANITE_ENABLED_ON_SKELMESH, TOPO_UNWELDED_SEAMS, TOPO_DOUBLE_WALLED")));
+	Lenses.Add(MakeLens(TEXT("inspect_asset_topology"), TEXT("Zero-spawn raw asset metadata & fallback-material-slot inspector for USkeletalMesh, UStaticMesh, UGroomAsset, UGeometryCollection & UChaosClothAssetBase"), TEXT("cm bounds, counts, JSON"), TEXT("Check fallback_material_slot_names, valid")));
+	Lenses.Add(MakeLens(TEXT("render_asset_diagnostic_views"), TEXT("Zero-spawn 4-view orthographic diagnostic PNG renderer (Front, Right, Back, ThreeQuarter + camera JSON) directly from a raw asset, component, or actor"), TEXT("px resolution, cm ortho width"), TEXT("Returns success + 4 PNG paths")));
+	Lenses.Add(MakeLens(TEXT("compare_mesh_to_geometry_cache_optics"), TEXT("Live GPU mesh vs ground-truth UGeometryCache RMSE, P95, Max error (mm) & normal error (deg) for ML Deformer, MorphTarget, LOD bake & Alembic parity"), TEXT("mm RMSE/Max, deg normal error"), TEXT("GEOCACHE_INVALID_OR_EMPTY, GEOCACHE_RMSE_EXCEEDED, GEOCACHE_MAX_ERROR_EXCEEDED")));
+	Lenses.Add(MakeLens(TEXT("compare_mesh_surface_deformation_optics"), TEXT("Pre-vs-Post surface deformation diff (denting, muscle bulge, morph sculpt): peak/P95 displacement (mm), area-weighted displaced volume (cm^3), rim normal tilt gain (deg), folded tris & pinned-border drift (mm)"), TEXT("mm displacement/drift, cm^3 volume, deg rim tilt"), TEXT("DEFORM_INVALID_INPUT, WORLD_GRID_FALLBACK_MATERIAL, DEFORM_PINNED_BORDER_DRIFT, DEFORM_FOLDED_TRIANGLES, DEFORM_NO_DISPLACEMENT_DETECTED")));
 	Lenses.Add(MakeLens(TEXT("inspect_groom_data_optics"), TEXT("Niagara HairStrands VRAM control points + differential hair pass + headgear poke-through"), TEXT("cm step, mm poke/compression"), TEXT("GROOM_EXPLODED_STRANDS, GROOM_HEADGEAR_POKE")));
 	Lenses.Add(MakeLens(TEXT("inspect_destructible_data_optics"), TEXT("GeometryCollection intact RootProxy pinhole, depth pop & internal fracture fallback material check"), TEXT("mm pop, cm dispersion"), TEXT("ROOT_PROXY_PINHOLE, INTERNAL_FALLBACK_MATERIAL")));
 	Lenses.Add(MakeLens(TEXT("run_level_grounding_data_optics"), TEXT("Multi-footprint raycast + software triangle fallback detecting floating, sunk, or unsupported props"), TEXT("mm gap (+ floating, - sunk), deg slope"), TEXT("PROP_FLOATING, PROP_SUNK, PROP_UNSUPPORTED")));
@@ -1320,9 +1568,15 @@ FString UAgentDataOpticsSubsystem::GetAgentQuickstartGuide() const
 		TEXT("   Multi-layer (coat over shirt + body): `ado.run_multi_layer_garment_fit_data_optics(body_comp, coat_comp, [shirt_comp], 'C:/out/multi.png', 384, 'fitted')`\n")
 		TEXT("   Check `rep.passed`, `rep.failure_code`, `rep.collar_rim_gap_p90_mm`, `rep.underbust_drape_p50_mm`, `rep.skirt_lampshade_p90_mm`, `rep.total_support_hover_vertex_count`, `rep.total_poke_through_vertex_count`.\n")
 		TEXT("4. Cloth Settle (collider hover / frozen sim): `ado.run_cloth_settle_delta_optics(body_comp, cloth_comp)`\n")
-		TEXT("5. Face Symmetry, Lumpiness & Glossy Matcap Strip: `ado.run_contour_and_symmetry_data_optics(actor, 384, 'C:/out/contour.png', 'C:/out/face_matcap.png', 512)`\n")
-		TEXT("6. Level Grounding: `ado.run_level_grounding_data_optics(world, actors, 15.0, 25.0, 200.0, 'C:/out/ground.png')`\n")
-		TEXT("7. Locomotion / Lookdev / HUD / VFX / SeamDiff / 4-Angle Mesh:\n")
+		TEXT("5. Face Symmetry, Pass-1 Contour Bands & Glossy Matcap Strip: `ado.run_contour_and_symmetry_data_optics(actor, 384, 'C:/out/contour.png', 'C:/out/face_matcap.png', 512)` (check `pass1_visual_sanity_clean`, `detected_sanity_anomalies`, `cross_section_bands`, `max_vertical_weight_cliff_step_mm`)\n")
+		TEXT("6. Stage-0 Raw Asset Inspection & Topology Audit (no actor spawn needed):\n")
+		TEXT("   - `ado.audit_mesh_or_garment_topology(mesh_asset, optional_body_mesh)` (double walls, unwelded seams, slivers, creases, spikes, UV0, Nanite/LODs)\n")
+		TEXT("   - `ado.inspect_asset_topology(asset)` & `ado.render_asset_diagnostic_views(asset, 'C:/out/views', 512)`\n")
+		TEXT("7. Ground-Truth GeometryCache RMSE & Pre-vs-Post Surface Deformation Diff:\n")
+		TEXT("   - `ado.compare_mesh_to_geometry_cache_optics(skel_comp, geocache_asset, 0, 0.0, 0, True, 3.0, 12.0, 384, 'C:/out/gc_rmse.png')`\n")
+		TEXT("   - `ado.compare_mesh_surface_deformation_optics(base_mesh_or_comp, deformed_mesh_or_comp, focus_world, pinned_rad_cm, 1.0, 0.0, 384, 'C:/out/deform.png')`\n")
+		TEXT("8. Level Grounding: `ado.run_level_grounding_data_optics(world, actors, 15.0, 25.0, 200.0, 'C:/out/ground.png')`\n")
+		TEXT("9. Locomotion / Lookdev / HUD / VFX / SeamDiff / 4-Angle Mesh:\n")
 		TEXT("   - `ado.run_mesh_four_angle_data_optics(comp, focus_pt, fwd, 16.0, 'C:/out', 'hero')` (Front/Side/Overhead/UnderView clay+strain strips)\n")
 		TEXT("   - `ado.run_modular_seam_differential_optics(body_comp, face_comp, 384, 'C:/out/seam_diff.png', True)` (VRAM LOD0..3 + ContactShadow/SSS/Spec/BC/Normal attribution)\n")
 		TEXT("   - `ado.auto_fix_modular_character_seams(body_comp, face_comp)` (one-call MetaHuman/modular seam weld + smooth normals + bRecomputeNormals=false lock + ContactShadow/Tick/SSS fix; pass bSaveModifiedAssets=True to persist)\n")

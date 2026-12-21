@@ -294,6 +294,7 @@ namespace ADO_NS
 		auto IsValidFg = [MaxValidDepth](float D) -> bool { return FMath::IsFinite(D) && D > 0.5f && D < MaxValidDepth; };
 
 		// 1. 2D Front/Side cross-section silhouette metrics + bilateral depth/normal symmetry
+		TArray<bool> AnomalyMask;
 		if (FrontAov.DepthPixels.Num() == SafeRes * SafeRes && SideAov.DepthPixels.Num() == SafeRes * SafeRes)
 		{
 			const float CmPerPx = OrthoWidth / static_cast<float>(SafeRes);
@@ -357,7 +358,9 @@ namespace ADO_NS
 				Report.HipPeakWidthCm = MaxInRange(Report.FrontWidthProfileCm, 13, 17);
 				Report.NeckMinWidthCm = MinNonZeroInRange(Report.FrontWidthProfileCm, 26, 29);
 
-				// Bilateral Front depth & normal symmetry
+				// Bilateral Front depth & normal symmetry + vertical single-ring weight-cliff detection
+				TArray<float> AsymSamplesMm;
+				AnomalyMask.Init(false, SafeRes * SafeRes);
 				double DepthSqSum = 0.0;
 				double NormAngSum = 0.0;
 				int32 SymCount = 0;
@@ -383,6 +386,36 @@ namespace ADO_NS
 
 				for (int32 y = MinFgRow; y <= MaxFgRow; ++y)
 				{
+					// Vertical weight-cliff check on front-facing interior torso pixels (ignores grazing silhouettes & limb occlusions >= 45 mm)
+					if (y >= 3 && y < SafeRes - 3)
+					{
+						for (int32 x = 2; x < SafeRes - 2; ++x)
+						{
+							const int32 PIdx = y * SafeRes + x;
+							const float D = FrontAov.DepthPixels[PIdx].R;
+							if (!IsValidFg(D)) continue;
+							const float DUp = FrontAov.DepthPixels[(y - 1) * SafeRes + x].R;
+							const float DDn = FrontAov.DepthPixels[(y + 1) * SafeRes + x].R;
+							const float DUp3 = FrontAov.DepthPixels[(y - 3) * SafeRes + x].R;
+							const float DDn3 = FrontAov.DepthPixels[(y + 3) * SafeRes + x].R;
+							const float DLf2 = FrontAov.DepthPixels[y * SafeRes + (x - 2)].R;
+							const float DRt2 = FrontAov.DepthPixels[y * SafeRes + (x + 2)].R;
+							if (IsValidFg(DUp) && IsValidFg(DDn) && IsValidFg(DUp3) && IsValidFg(DDn3) && IsValidFg(DLf2) && IsValidFg(DRt2))
+							{
+								const FVector CurN = FVector(FrontAov.NormalPixels[PIdx].R, FrontAov.NormalPixels[PIdx].G, FrontAov.NormalPixels[PIdx].B).GetSafeNormal();
+								const FVector UpN = FVector(FrontAov.NormalPixels[(y - 1) * SafeRes + x].R, FrontAov.NormalPixels[(y - 1) * SafeRes + x].G, FrontAov.NormalPixels[(y - 1) * SafeRes + x].B).GetSafeNormal();
+								if (FVector::DotProduct(CurN, ForwardAxis) > 0.35 && FVector::DotProduct(UpN, ForwardAxis) > 0.35)
+								{
+									const float StepMm = FMath::Abs(D - DUp) * 10.0f;
+									if (StepMm < 45.0f)
+									{
+										Report.MaxVerticalWeightCliffStepMm = FMath::Max(Report.MaxVerticalWeightCliffStepMm, StepMm);
+									}
+								}
+							}
+						}
+					}
+
 					for (int32 x = 0; x < MidX; ++x)
 					{
 						const int32 MirrorX = 2 * MidX - x;
@@ -397,8 +430,14 @@ namespace ADO_NS
 						{
 							++IntersectFg;
 							const double DiffMm = static_cast<double>(FMath::Abs(FrontAov.DepthPixels[IdxL].R - FrontAov.DepthPixels[IdxR].R)) * 10.0;
+							AsymSamplesMm.Add(static_cast<float>(DiffMm));
 							DepthSqSum += DiffMm * DiffMm;
 							Report.BilateralDepthMaxAsymmetryMm = FMath::Max(Report.BilateralDepthMaxAsymmetryMm, static_cast<float>(DiffMm));
+							if (DiffMm > 5.0)
+							{
+								AnomalyMask[IdxL] = true;
+								AnomalyMask[IdxR] = true;
+							}
 
 							const FVector NL = FVector(FrontAov.NormalPixels[IdxL].R, FrontAov.NormalPixels[IdxL].G, FrontAov.NormalPixels[IdxL].B).GetSafeNormal();
 							const FVector NR = FVector(FrontAov.NormalPixels[IdxR].R, FrontAov.NormalPixels[IdxR].G, FrontAov.NormalPixels[IdxR].B).GetSafeNormal();
@@ -416,10 +455,195 @@ namespace ADO_NS
 
 				if (SymCount > 0)
 				{
+					AsymSamplesMm.Sort();
 					Report.BilateralDepthAsymmetryRmsMm = static_cast<float>(FMath::Sqrt(DepthSqSum / static_cast<double>(SymCount)));
+					Report.BilateralDepthAsymmetryP95Mm = ContourInternal::QuantileSorted(AsymSamplesMm, 0.95f);
 					Report.BilateralNormalAsymmetryMeanDeg = static_cast<float>(NormAngSum / static_cast<double>(SymCount));
 				}
 				Report.BilateralSilhouetteOverlapIoU = (UnionFg > 0) ? (static_cast<float>(IntersectFg) / static_cast<float>(UnionFg)) : 1.0f;
+
+				// Horizontal Z-slice cross-section contour solver (counts prominent peaks, flags central sternum ridge & flat box-shelf)
+				struct FBandDef { const TCHAR* Name; float HeightPct; bool bCheckChestAnomalies; };
+				const FBandDef BandDefs[5] = {
+					{ TEXT("ChestBust_72Pct"),     0.72f, true  },
+					{ TEXT("UnderbustRibs_64Pct"), 0.64f, false },
+					{ TEXT("Waist_58Pct"),         0.58f, false },
+					{ TEXT("HipsGlutes_50Pct"),    0.50f, false },
+					{ TEXT("UpperThighs_42Pct"),   0.42f, false }
+				};
+				const double HalfOrtho = static_cast<double>(OrthoWidth) * 0.5;
+				for (const FBandDef& BD : BandDefs)
+				{
+					FContourCrossSectionBand Band;
+					Band.BandName = FName(BD.Name);
+					Band.NormalizedHeightPct = BD.HeightPct * 100.0f;
+					Band.WorldZCm = static_cast<float>(Bounds.Min.Z + Size.Z * BD.HeightPct);
+
+					const double VNdc = (static_cast<double>(Band.WorldZCm) - Center.Z) / FMath::Max(HalfOrtho, 1.0e-4);
+					const int32 TargetRow = FMath::Clamp(FMath::RoundToInt((0.5 - VNdc * 0.5) * static_cast<double>(SafeRes) - 0.5), 2, SafeRes - 3);
+
+					TArray<float> ProfileMm;
+					TArray<bool> ValidCol;
+					ProfileMm.Init(0.0f, SafeRes);
+					ValidCol.Init(false, SafeRes);
+					int32 MinFgX = SafeRes, MaxFgX = -1;
+
+					for (int32 x = 0; x < SafeRes; ++x)
+					{
+						double SumProt = 0.0;
+						int32 Cnt = 0;
+						for (int32 dy = -2; dy <= 2; ++dy)
+						{
+							const float D = FrontAov.DepthPixels[(TargetRow + dy) * SafeRes + x].R;
+							if (IsValidFg(D))
+							{
+								SumProt += (static_cast<double>(CamDist) - static_cast<double>(D)) * 10.0;
+								++Cnt;
+							}
+						}
+						if (Cnt > 0)
+						{
+							ProfileMm[x] = static_cast<float>(SumProt / static_cast<double>(Cnt));
+							ValidCol[x] = true;
+							MinFgX = FMath::Min(MinFgX, x);
+							MaxFgX = FMath::Max(MaxFgX, x);
+							++Band.ValidSampleCount;
+						}
+					}
+
+					if (Band.ValidSampleCount >= 16 && MaxFgX > MinFgX + 12)
+					{
+						TArray<float> Smooth = ProfileMm;
+						for (int32 x = MinFgX + 2; x <= MaxFgX - 2; ++x)
+						{
+							if (!ValidCol[x]) continue;
+							double S = 0.0; int32 C = 0;
+							for (int32 dx = -2; dx <= 2; ++dx)
+							{
+								if (ValidCol[x + dx]) { S += ProfileMm[x + dx]; ++C; }
+							}
+							if (C > 0) Smooth[x] = static_cast<float>(S / static_cast<double>(C));
+						}
+
+						TArray<int32> PeakCols;
+						const int32 SpanW = MaxFgX - MinFgX;
+						const int32 CoreMinX = MinFgX + FMath::Max(2, FMath::RoundToInt(SpanW * 0.10f));
+						const int32 CoreMaxX = MaxFgX - FMath::Max(2, FMath::RoundToInt(SpanW * 0.10f));
+
+						for (int32 x = CoreMinX + 2; x <= CoreMaxX - 2; ++x)
+						{
+							if (!ValidCol[x]) continue;
+							const float V = Smooth[x];
+							if (V >= Smooth[x - 1] && V >= Smooth[x + 1] && (V > Smooth[x - 2] || V > Smooth[x + 2]))
+							{
+								float LeftMin = V, RightMin = V;
+								for (int32 lx = x - 1; lx >= MinFgX && ValidCol[lx]; --lx)
+								{
+									LeftMin = FMath::Min(LeftMin, Smooth[lx]);
+									if (Smooth[lx] > V + 1.0f) break;
+								}
+								for (int32 rx = x + 1; rx <= MaxFgX && ValidCol[rx]; ++rx)
+								{
+									RightMin = FMath::Min(RightMin, Smooth[rx]);
+									if (Smooth[rx] > V + 1.0f) break;
+								}
+								const float ProminenceMm = FMath::Min(V - LeftMin, V - RightMin);
+								if (ProminenceMm >= 2.5f)
+								{
+									if (PeakCols.Num() == 0 || (x - PeakCols.Last()) >= FMath::Max(4, SpanW / 14))
+									{
+										PeakCols.Add(x);
+									}
+									else if (V > Smooth[PeakCols.Last()])
+									{
+										PeakCols.Last() = x;
+									}
+								}
+							}
+						}
+						Band.DetectedProminentPeakCount = PeakCols.Num();
+
+						const int32 BandMidX = (MinFgX + MaxFgX) / 2;
+						float LeftPeakVal = -1.0e9f, RightPeakVal = -1.0e9f;
+						for (int32 x = CoreMinX; x < BandMidX; ++x) if (ValidCol[x]) LeftPeakVal = FMath::Max(LeftPeakVal, Smooth[x]);
+						for (int32 x = BandMidX + 1; x <= CoreMaxX; ++x) if (ValidCol[x]) RightPeakVal = FMath::Max(RightPeakVal, Smooth[x]);
+						if (ValidCol[BandMidX] && LeftPeakVal > -1.0e8f && RightPeakVal > -1.0e8f)
+						{
+							Band.CentralValleyDepthMm = FMath::Min(LeftPeakVal, RightPeakVal) - Smooth[BandMidX];
+						}
+
+						const int32 FlatMinX = MinFgX + FMath::RoundToInt(SpanW * 0.20f);
+						const int32 FlatMaxX = MaxFgX - FMath::RoundToInt(SpanW * 0.20f);
+						int32 FlatCount = 0, FlatTotal = 0;
+						float PeakBandVal = -1.0e9f, MinBandVal = 1.0e9f;
+						for (int32 x = FlatMinX; x <= FlatMaxX; ++x)
+						{
+							if (!ValidCol[x] || !ValidCol[x - 2] || !ValidCol[x + 2]) continue;
+							PeakBandVal = FMath::Max(PeakBandVal, Smooth[x]);
+							MinBandVal = FMath::Min(MinBandVal, Smooth[x]);
+							const float SecondDerivMm = FMath::Abs(Smooth[x - 2] - 2.0f * Smooth[x] + Smooth[x + 2]);
+							if (SecondDerivMm < 0.18f) ++FlatCount;
+							++FlatTotal;
+						}
+						Band.FlatShelfSpanRatio = (FlatTotal > 0) ? (static_cast<float>(FlatCount) / static_cast<float>(FlatTotal)) : 0.0f;
+
+						if (BD.bCheckChestAnomalies)
+						{
+							if (Band.DetectedProminentPeakCount >= 3)
+							{
+								Band.bCentralRidgeAnomaly = true;
+							}
+							else if (Band.CentralValleyDepthMm < -2.0f && PeakCols.Num() >= 1)
+							{
+								const int32 CentralTol = FMath::Max(3, FMath::RoundToInt(SpanW * 0.12f));
+								for (int32 PX : PeakCols)
+								{
+									if (FMath::Abs(PX - BandMidX) <= CentralTol)
+									{
+										Band.bCentralRidgeAnomaly = true;
+										break;
+									}
+								}
+							}
+							if (Band.FlatShelfSpanRatio > 0.62f && FMath::Abs(Band.CentralValleyDepthMm) < 1.2f && (PeakBandVal - MinBandVal) < 3.5f && Band.DetectedProminentPeakCount == 0)
+							{
+								Band.bFlatBoxShelfAnomaly = true;
+							}
+
+							if (Band.bCentralRidgeAnomaly)
+							{
+								Report.DetectedSanityAnomalies.Add(FString::Printf(
+									TEXT("Central sternum ridge anomaly at %s (Peaks=%d, Valley=%.1f mm)"),
+									BD.Name, Band.DetectedProminentPeakCount, Band.CentralValleyDepthMm));
+								for (int32 x = BandMidX - 10; x <= BandMidX + 10; ++x)
+								{
+									if (x >= 0 && x < SafeRes) AnomalyMask[TargetRow * SafeRes + x] = true;
+								}
+							}
+							if (Band.bFlatBoxShelfAnomaly)
+							{
+								Report.DetectedSanityAnomalies.Add(FString::Printf(
+									TEXT("Flat horizontal box-shelf anomaly at %s (FlatRatio=%.2f)"),
+									BD.Name, Band.FlatShelfSpanRatio));
+							}
+						}
+					}
+					Report.CrossSectionBands.Add(Band);
+				}
+
+				if (Report.BilateralDepthAsymmetryP95Mm > 5.0f)
+				{
+					Report.DetectedSanityAnomalies.Add(FString::Printf(
+						TEXT("Bilateral L<->R asymmetry (RMS=%.2f mm, P95=%.2f mm, NormalMirror=%.1f deg)"),
+						Report.BilateralDepthAsymmetryRmsMm, Report.BilateralDepthAsymmetryP95Mm, Report.BilateralNormalAsymmetryMeanDeg));
+				}
+				if (Report.MaxVerticalWeightCliffStepMm > 12.0f)
+				{
+					Report.DetectedSanityAnomalies.Add(FString::Printf(
+						TEXT("Vertical single-ring weight cliff (MaxStep=%.2f mm)"),
+						Report.MaxVerticalWeightCliffStepMm));
+				}
+				Report.bPass1VisualSanityClean = (Report.DetectedSanityAnomalies.Num() == 0);
 			}
 		}
 
@@ -543,14 +767,14 @@ namespace ADO_NS
 		if (!OptionalDiagnosticStripPngPath.IsEmpty() && FrontAov.DepthPixels.Num() == SafeRes * SafeRes)
 		{
 			const FString Footer = FString::Printf(
-				TEXT("H=%.1fcm Shldr=%.1f Waist=%.1f Hip=%.1f | 2D-IoU=%.3f 3DSymP95=%.1fmm FaceSymP95=%.1fmm FaceLapP90=%.2fmm"),
+				TEXT("H=%.1fcm Pass1=%s Anom=%d | 2D-IoU=%.3f AsymP95=%.1fmm Cliff=%.1fmm 3DSymP95=%.1fmm FaceLapP90=%.2fmm"),
 				Report.TotalHeightCm,
-				Report.ShoulderPeakWidthCm,
-				Report.WaistMinWidthCm,
-				Report.HipPeakWidthCm,
+				Report.bPass1VisualSanityClean ? TEXT("CLEAN") : TEXT("FAIL"),
+				Report.DetectedSanityAnomalies.Num(),
 				Report.BilateralSilhouetteOverlapIoU,
+				Report.BilateralDepthAsymmetryP95Mm,
+				Report.MaxVerticalWeightCliffStepMm,
 				Report.Surface3DMirrorAsymmetryP95Mm,
-				Report.Face3DMirrorAsymmetryP95Mm,
 				Report.FaceLaplacianRoughnessP90Mm);
 
 			if (ComposeDiagnosticStripPng(
@@ -559,7 +783,7 @@ namespace ADO_NS
 				nullptr,
 				nullptr,
 				nullptr,
-				nullptr,
+				AnomalyMask.Num() == SafeRes * SafeRes ? &AnomalyMask : nullptr,
 				nullptr,
 				false,
 				Footer))
@@ -625,8 +849,10 @@ namespace ADO_NS
 		}
 
 		Report.SummaryLog = FString::Printf(
-			TEXT("[AgentDataOptics — Contour & Symmetry] RHI=%s | H=%.1fcm Shldr=%.1f BustDepth=%.1f Waist=%.1f Hip=%.1f Neck=%.1f | 2D-IoU=%.3f DepthRMS=%.2fmm NormMean=%.1fdeg | 3D-MirrorRMS=%.2fmm 3D-MirrorP95=%.2fmm FaceMirrorP95=%.2fmm FaceLapP90=%.2fmm"),
+			TEXT("[AgentDataOptics — Contour & Symmetry] RHI=%s Pass1=%s(Anomalies=%d) | H=%.1fcm Shldr=%.1f BustDepth=%.1f Waist=%.1f Hip=%.1f Neck=%.1f | 2D-IoU=%.3f DepthRMS=%.2fmm P95=%.2fmm Cliff=%.2fmm NormMean=%.1fdeg | 3D-MirrorRMS=%.2fmm 3D-MirrorP95=%.2fmm FaceMirrorP95=%.2fmm FaceLapP90=%.2fmm"),
 			Report.bUsedHardwareRhi ? TEXT("GPU") : TEXT("CPU"),
+			Report.bPass1VisualSanityClean ? TEXT("CLEAN") : TEXT("ANOMALY"),
+			Report.DetectedSanityAnomalies.Num(),
 			Report.TotalHeightCm,
 			Report.ShoulderPeakWidthCm,
 			Report.BustPeakDepthCm,
@@ -635,6 +861,8 @@ namespace ADO_NS
 			Report.NeckMinWidthCm,
 			Report.BilateralSilhouetteOverlapIoU,
 			Report.BilateralDepthAsymmetryRmsMm,
+			Report.BilateralDepthAsymmetryP95Mm,
+			Report.MaxVerticalWeightCliffStepMm,
 			Report.BilateralNormalAsymmetryMeanDeg,
 			Report.Surface3DMirrorAsymmetryRmsMm,
 			Report.Surface3DMirrorAsymmetryP95Mm,

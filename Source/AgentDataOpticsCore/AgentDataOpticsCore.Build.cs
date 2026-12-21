@@ -12,7 +12,8 @@ public class AgentDataOpticsCore : ModuleRules
 		{
 			"ADO_WITH_CHAOS_CLOTH=1",
 			"ADO_WITH_GROOM=1",
-			"ADO_WITH_GEOMETRY_COLLECTION=1"
+			"ADO_WITH_GEOMETRY_COLLECTION=1",
+			"ADO_WITH_GEOMETRY_CACHE=1"
 		});
 
 		PublicDependencyModuleNames.AddRange(new string[]

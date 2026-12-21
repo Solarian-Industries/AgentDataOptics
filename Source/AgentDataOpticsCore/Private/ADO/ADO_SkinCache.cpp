@@ -12,6 +12,7 @@
 #include "Dom/JsonObject.h"
 #include "Engine/SkeletalMesh.h"
 #include "Engine/World.h"
+#include "GameFramework/Actor.h"
 #include "HAL/FileManager.h"
 #include "Misc/FileHelper.h"
 #include "Misc/Paths.h"
@@ -217,6 +218,7 @@ namespace ADO_NS
 			const double RingInnerSq = FMath::Square(static_cast<double>(SafeFocusRad * 0.85f));
 			const double RingOuterSq = FMath::Square(static_cast<double>(SafeFocusRad * 1.65f));
 
+			TArray<int32> FocusVertIndices;
 			for (int32 v = 0; v < TargetGpu.WorldPositions.Num(); ++v)
 			{
 				if (!TargetGpu.ValidSectionVertexMask[v]) continue;
@@ -224,6 +226,7 @@ namespace ADO_NS
 				const double DistSq = FVector::DistSquared(P, WorldFocusPoint);
 				if (DistSq <= FocusRadSq)
 				{
+					FocusVertIndices.Add(v);
 					LocalFocusPoints.Add(P);
 					LocalAvgNormal += TargetGpu.WorldNormals[v];
 					const double ProjOut = FVector::DotProduct(P - WorldFocusPoint, SafeOutAxis);
@@ -242,6 +245,8 @@ namespace ADO_NS
 						FVector::DotProduct(D, SafeOutAxis)));
 				}
 			}
+			Stamp.FocusRegionVertexCount = FocusVertIndices.Num();
+			Stamp.GpuApexWorldLocation = ApexWorldPos;
 
 			if (!LocalAvgNormal.IsNearlyZero())
 			{
@@ -249,6 +254,7 @@ namespace ADO_NS
 				if (bAutoGbufferCamera && FVector::DotProduct(LocalAvgNormal, SafeOutAxis) > 0.25)
 				{
 					EvalOutAxis = LocalAvgNormal;
+					EvalOutAxis.FindBestAxisVectors(TanU, TanV);
 					EvalCamLoc = WorldFocusPoint + EvalOutAxis * FMath::Max(SafeFocusRad * 4.5f, 18.0f);
 					EvalCamRot = (-EvalOutAxis).Rotation();
 				}
@@ -258,14 +264,36 @@ namespace ADO_NS
 				LocalAvgNormal = SafeOutAxis;
 			}
 
+			for (int32 v : FocusVertIndices)
+			{
+				const FVector& NW = TargetGpu.WorldNormals[v];
+				if (FVector::DotProduct(NW, EvalOutAxis) < -0.10) continue;
+				const float TiltDeg = static_cast<float>(FMath::RadiansToDegrees(FMath::Acos(
+					FMath::Clamp(FVector::DotProduct(NW.GetSafeNormal(), LocalAvgNormal), -1.0, 1.0))));
+				Stamp.GpuMaxShadingNormalTiltDeg = FMath::Max(Stamp.GpuMaxShadingNormalTiltDeg, TiltDeg);
+			}
+
 			if (LocalFocusPoints.Num() > 0 && AnnularSamplesUVW.Num() > 0)
 			{
 				const double BaselineCm = EvaluateTiltInvariantAnnularBaselineCm(AnnularSamplesUVW);
 				Stamp.GpuLocalApexProminenceMm = static_cast<float>((MaxOutwardProjCm - BaselineCm) * 10.0);
 			}
 
-			// Edge-to-triangle adjacency for dihedral crease & edge stretch/compression
+			// UV-seam-safe position-welded edge-to-triangle adjacency for dihedral crease & edge stretch/compression
 			const double TriCheckRadSq = FMath::Square(static_cast<double>(SafeFocusRad * 1.45f));
+			TMap<FIntVector, uint32> CellToCanonVert;
+			auto GetCanonVertId = [&CellToCanonVert](const FVector& P) -> uint32
+			{
+				const FIntVector Cell(
+					FMath::RoundToInt(P.X * 50.0),
+					FMath::RoundToInt(P.Y * 50.0),
+					FMath::RoundToInt(P.Z * 50.0));
+				if (const uint32* Found = CellToCanonVert.Find(Cell)) return *Found;
+				const uint32 NewId = static_cast<uint32>(CellToCanonVert.Num());
+				CellToCanonVert.Add(Cell, NewId);
+				return NewId;
+			};
+
 			TMap<uint64, TArray<FVector, TInlineAllocator<2>>> EdgeNormals;
 			float MinCompress = 999.0f;
 			float MaxStretch = 0.0f;
@@ -307,14 +335,14 @@ namespace ADO_NS
 				const float SlopeDeg = static_cast<float>(FMath::RadiansToDegrees(FMath::Acos(DotOut)));
 				Stamp.GpuMaxGeometricFaceSlopeDeg = FMath::Max(Stamp.GpuMaxGeometricFaceSlopeDeg, SlopeDeg);
 
-				const uint64 Edges[3] = {
-					MakeEdgeKey(static_cast<uint32>(I0), static_cast<uint32>(I1)),
-					MakeEdgeKey(static_cast<uint32>(I1), static_cast<uint32>(I2)),
-					MakeEdgeKey(static_cast<uint32>(I2), static_cast<uint32>(I0))
-				};
+				const uint32 C0 = GetCanonVertId(P0);
+				const uint32 C1 = GetCanonVertId(P1);
+				const uint32 C2 = GetCanonVertId(P2);
+				const uint32 CanonPairs[3][2] = { { C0, C1 }, { C1, C2 }, { C2, C0 } };
 				for (int32 e = 0; e < 3; ++e)
 				{
-					auto& List = EdgeNormals.FindOrAdd(Edges[e]);
+					if (CanonPairs[e][0] == CanonPairs[e][1]) continue;
+					auto& List = EdgeNormals.FindOrAdd(MakeEdgeKey(CanonPairs[e][0], CanonPairs[e][1]));
 					for (const FVector& PrevN : List)
 					{
 						const float Dihedral = static_cast<float>(FMath::RadiansToDegrees(FMath::Acos(FMath::Clamp(FVector::DotProduct(PrevN, GeoN), -1.0, 1.0))));
@@ -457,22 +485,85 @@ namespace ADO_NS
 
 			TArray<bool> IsFg;
 			IsFg.SetNumZeroed(TotalPx);
+			TArray<bool> DefectMaskPixels;
+			DefectMaskPixels.SetNumZeroed(TotalPx);
+			TArray<FVector> PixWorldNormals;
+			PixWorldNormals.Init(EvalOutAxis, TotalPx);
+			TArray<bool> PixInMicroPatch;
+			PixInMicroPatch.SetNumZeroed(TotalPx);
+
+			const FRotationMatrix CamBasis(EvalCamRot);
+			const FVector CamFwd = CamBasis.GetScaledAxis(EAxis::X);
+			const FVector CamRight = CamBasis.GetScaledAxis(EAxis::Y);
+			const FVector CamUp = CamBasis.GetScaledAxis(EAxis::Z);
+			const double TanHalfFov = FMath::Tan(FMath::DegreesToRadians(static_cast<double>(SafeFov) * 0.5));
+			const double OuterRingMinCm = FMath::Min(1.25, static_cast<double>(SafeFocusRad) * 0.45);
+			const double OuterRingMaxCm = FMath::Min(2.35, static_cast<double>(SafeFocusRad));
+			const double MicroPatchRadCm = FMath::Min(2.20, static_cast<double>(SafeFocusRad));
+			const double InnerCrownRadCm = FMath::Min(0.65, static_cast<double>(SafeFocusRad) * 0.25);
+
+			TArray<FVector> GbufAnnulusUVW;
+			FVector GbufRingNormalAccum = FVector::ZeroVector;
+			double GbufCrownPeakCm = -1.0e18;
+			bool bFoundGbufCrown = false;
+
 			int32 FgPixels = 0;
 			int32 PinholeCount = 0;
 			float MaxNormalStep = 0.0f;
 
-			for (int32 i = 0; i < TotalPx; ++i)
+			for (int32 y = 0; y < H; ++y)
 			{
-				const float D = Aov.DepthPixels[i].R;
-				if (FMath::IsFinite(D) && D > 0.5f && D < MaxFgD)
+				const double V_ndc = 1.0 - ((static_cast<double>(y) + 0.5) / static_cast<double>(H)) * 2.0;
+				for (int32 x = 0; x < W; ++x)
 				{
-					IsFg[i] = true;
+					const int32 Idx = y * W + x;
+					const float D = Aov.DepthPixels[Idx].R;
+					if (!FMath::IsFinite(D) || D <= 0.5f || D >= MaxFgD) continue;
+					IsFg[Idx] = true;
 					++FgPixels;
+
+					FVector PixN = EvalOutAxis;
+					if (Aov.NormalPixels.Num() == TotalPx)
+					{
+						PixN = FVector(Aov.NormalPixels[Idx].R, Aov.NormalPixels[Idx].G, Aov.NormalPixels[Idx].B);
+						if (!PixN.Normalize()) PixN = EvalOutAxis;
+					}
+					PixWorldNormals[Idx] = PixN;
+
+					const double U_ndc = ((static_cast<double>(x) + 0.5) / static_cast<double>(W)) * 2.0 - 1.0;
+					const FVector UnprojWorld = EvalCamLoc + static_cast<double>(D) * (CamFwd + CamRight * (U_ndc * TanHalfFov) + CamUp * (V_ndc * TanHalfFov));
+					const FVector Rel = UnprojWorld - WorldFocusPoint;
+					if (Rel.SizeSquared() > FMath::Square(static_cast<double>(SafeFocusRad))) continue;
+
+					const double HCm = FVector::DotProduct(Rel, EvalOutAxis);
+					const double UCm = FVector::DotProduct(Rel, TanU);
+					const double VCm = FVector::DotProduct(Rel, TanV);
+					const double RPerp = FMath::Sqrt(UCm * UCm + VCm * VCm);
+					if (RPerp <= MicroPatchRadCm) PixInMicroPatch[Idx] = true;
+					if (RPerp <= InnerCrownRadCm && HCm > GbufCrownPeakCm)
+					{
+						GbufCrownPeakCm = HCm;
+						bFoundGbufCrown = true;
+					}
+					if (RPerp >= OuterRingMinCm && RPerp <= OuterRingMaxCm)
+					{
+						GbufAnnulusUVW.Add(FVector(UCm, VCm, HCm));
+						GbufRingNormalAccum += PixN;
+					}
 				}
 			}
 
+			if (bFoundGbufCrown && GbufAnnulusUVW.Num() > 0)
+			{
+				Stamp.GbufferLocalApexProminenceMm = static_cast<float>((GbufCrownPeakCm - EvaluateTiltInvariantAnnularBaselineCm(GbufAnnulusUVW)) * 10.0);
+			}
+			const FVector GbufRefNormal = GbufRingNormalAccum.IsNearlyZero() ? EvalOutAxis : GbufRingNormalAccum.GetSafeNormal();
+
+			double MicroAngleSumDeg = 0.0;
+			int32 MicroPairCount = 0;
 			for (int32 y = 1; y < H - 1; ++y)
 			{
+				const double V_ndc = 1.0 - ((static_cast<double>(y) + 0.5) / static_cast<double>(H)) * 2.0;
 				for (int32 x = 1; x < W - 1; ++x)
 				{
 					const int32 Idx = y * W + x;
@@ -481,25 +572,51 @@ namespace ADO_NS
 						if (IsFg[Idx - 1] && IsFg[Idx + 1] && IsFg[Idx - W] && IsFg[Idx + W])
 						{
 							++PinholeCount;
+							DefectMaskPixels[Idx] = true;
 						}
 					}
 					else if (Aov.NormalPixels.Num() == TotalPx)
 					{
-						const FVector N0(Aov.NormalPixels[Idx].R, Aov.NormalPixels[Idx].G, Aov.NormalPixels[Idx].B);
+						const FVector& N0 = PixWorldNormals[Idx];
 						if (IsFg[Idx + 1])
 						{
-							const FVector N1(Aov.NormalPixels[Idx + 1].R, Aov.NormalPixels[Idx + 1].G, Aov.NormalPixels[Idx + 1].B);
-							const float Ang = static_cast<float>(FMath::RadiansToDegrees(FMath::Acos(FMath::Clamp(FVector::DotProduct(N0.GetSafeNormal(), N1.GetSafeNormal()), -1.0, 1.0))));
+							const float Ang = static_cast<float>(FMath::RadiansToDegrees(FMath::Acos(FMath::Clamp(FVector::DotProduct(N0, PixWorldNormals[Idx + 1]), -1.0, 1.0))));
 							MaxNormalStep = FMath::Max(MaxNormalStep, Ang);
 						}
 						if (IsFg[Idx + W])
 						{
-							const FVector N2(Aov.NormalPixels[Idx + W].R, Aov.NormalPixels[Idx + W].G, Aov.NormalPixels[Idx + W].B);
-							const float Ang = static_cast<float>(FMath::RadiansToDegrees(FMath::Acos(FMath::Clamp(FVector::DotProduct(N0.GetSafeNormal(), N2.GetSafeNormal()), -1.0, 1.0))));
+							const float Ang = static_cast<float>(FMath::RadiansToDegrees(FMath::Acos(FMath::Clamp(FVector::DotProduct(N0, PixWorldNormals[Idx + W]), -1.0, 1.0))));
 							MaxNormalStep = FMath::Max(MaxNormalStep, Ang);
+						}
+
+						if (PixInMicroPatch[Idx])
+						{
+							const double U_ndc = ((static_cast<double>(x) + 0.5) / static_cast<double>(W)) * 2.0 - 1.0;
+							const FVector UnprojWorld = EvalCamLoc + static_cast<double>(Aov.DepthPixels[Idx].R) * (CamFwd + CamRight * (U_ndc * TanHalfFov) + CamUp * (V_ndc * TanHalfFov));
+							const FVector Rel = UnprojWorld - WorldFocusPoint;
+							const double RPerp = (Rel - EvalOutAxis * FVector::DotProduct(Rel, EvalOutAxis)).Size();
+							if (RPerp <= FMath::Min(1.25, static_cast<double>(SafeFocusRad) * 0.45))
+							{
+								const float PixTiltDeg = static_cast<float>(FMath::RadiansToDegrees(FMath::Acos(FMath::Clamp(FVector::DotProduct(N0, GbufRefNormal), -1.0, 1.0))));
+								Stamp.GbufferMaxWorldNormalTiltDeg = FMath::Max(Stamp.GbufferMaxWorldNormalTiltDeg, PixTiltDeg);
+							}
+							if (PixInMicroPatch[Idx + 1] && FMath::Abs(Aov.DepthPixels[Idx].R - Aov.DepthPixels[Idx + 1].R) < 0.25f)
+							{
+								MicroAngleSumDeg += FMath::RadiansToDegrees(FMath::Acos(FMath::Clamp(FVector::DotProduct(N0, PixWorldNormals[Idx + 1]), -1.0, 1.0)));
+								++MicroPairCount;
+							}
+							if (PixInMicroPatch[Idx + W] && FMath::Abs(Aov.DepthPixels[Idx].R - Aov.DepthPixels[Idx + W].R) < 0.25f)
+							{
+								MicroAngleSumDeg += FMath::RadiansToDegrees(FMath::Acos(FMath::Clamp(FVector::DotProduct(N0, PixWorldNormals[Idx + W]), -1.0, 1.0)));
+								++MicroPairCount;
+							}
 						}
 					}
 				}
+			}
+			if (MicroPairCount > 0)
+			{
+				Stamp.GbufferMicroNormalRoughnessDeg = static_cast<float>(MicroAngleSumDeg / static_cast<double>(MicroPairCount));
 			}
 
 			Stamp.GbufferTargetForegroundPixelCount = FgPixels;
@@ -517,7 +634,7 @@ namespace ADO_NS
 			if (bWantStrip)
 			{
 				const FString Footer = FString::Printf(
-					TEXT("%s | VRAM=%s LOD=%d Fold=%d Dihed=%.1fdeg Strain=[%.2f..%.2f] Poke=%d Fallback=%s"),
+					TEXT("%s | VRAM=%s LOD=%d Fold=%d Dihed=%.1fdeg Strain=[%.2f..%.2f] Poke=%d MicroN=%.2fdeg Fallback=%s"),
 					*TargetComponent->GetName(),
 					Stamp.bReadActualGpuSkinCacheVram ? TEXT("YES") : TEXT("CPU"),
 					Stamp.ActiveRenderedLOD,
@@ -526,6 +643,7 @@ namespace ADO_NS
 					Stamp.GpuMinEdgeCompressionRatio,
 					Stamp.GpuMaxEdgeStretchRatio,
 					Stamp.GpuPokeThroughVertexCount,
+					Stamp.GbufferMicroNormalRoughnessDeg,
 					Stamp.bGbufferFallbackMaterialDetected ? TEXT("YES") : TEXT("NO"));
 
 				if (ComposeDiagnosticStripPng(
@@ -534,7 +652,7 @@ namespace ADO_NS
 					TargetGpuPtr,
 					PerVertStrain.Num() > 0 ? &PerVertStrain : nullptr,
 					PerVertExcursionMm.Num() > 0 ? &PerVertExcursionMm : nullptr,
-					nullptr,
+					&DefectMaskPixels,
 					nullptr,
 					Stamp.bGbufferFallbackMaterialDetected,
 					Footer))
@@ -545,7 +663,7 @@ namespace ADO_NS
 		}
 
 		Stamp.SummaryLog = FString::Printf(
-			TEXT("[AgentDataOptics — Mesh] %s | VRAM=%s LOD=%d Verts=%d Tris=%d | Folded=%d MaxDihed=%.1fdeg MaxSlope=%.1fdeg Strain=[%.2fx..%.2fx] Prominence=%.1fmm Poke=%d Clear=%.1fmm | GBufferFg=%d Pinholes=%d NormStep=%.1fdeg BaseLum=%.3f Fallback=%s"),
+			TEXT("[AgentDataOptics — Mesh] %s | VRAM=%s LOD=%d Verts=%d Tris=%d | Folded=%d MaxDihed=%.1fdeg MaxSlope=%.1fdeg ShadingTilt=%.1fdeg Strain=[%.2fx..%.2fx] Prominence=%.1fmm Poke=%d Clear=%.1fmm | GBufferFg=%d Pinholes=%d GbufProm=%.1fmm MicroN=%.2fdeg NormStep=%.1fdeg BaseLum=%.3f Fallback=%s"),
 			*TargetComponent->GetName(),
 			Stamp.bReadActualGpuSkinCacheVram ? TEXT("YES") : TEXT("NO"),
 			Stamp.ActiveRenderedLOD,
@@ -554,6 +672,7 @@ namespace ADO_NS
 			Stamp.GpuFoldedOrDegenerateTriangleCount,
 			Stamp.GpuMaxDihedralCreaseDeg,
 			Stamp.GpuMaxGeometricFaceSlopeDeg,
+			Stamp.GpuMaxShadingNormalTiltDeg,
 			Stamp.GpuMinEdgeCompressionRatio,
 			Stamp.GpuMaxEdgeStretchRatio,
 			Stamp.GpuLocalApexProminenceMm,
@@ -561,6 +680,8 @@ namespace ADO_NS
 			Stamp.GpuMinGarmentToBodyClearanceMm,
 			Stamp.GbufferTargetForegroundPixelCount,
 			Stamp.GbufferBackgroundPinholePixelCount,
+			Stamp.GbufferLocalApexProminenceMm,
+			Stamp.GbufferMicroNormalRoughnessDeg,
 			Stamp.GbufferMaxAdjacentNormalStepDeg,
 			Stamp.GbufferBaseColorMeanLuminance,
 			Stamp.bGbufferFallbackMaterialDetected ? TEXT("YES") : TEXT("NO"));
@@ -783,7 +904,10 @@ namespace ADO_NS
 		bool bRenderWorstKeyframeScreenshots,
 		const FString& OutputDirectory,
 		UPrimitiveComponent* OptionalUnderlyingBodyComponent,
-		TFunctionRef<USkeletalMeshComponent*(USkeletalMeshComponent*, UAnimSequenceBase*)> OptionalRetargetDriverResolver)
+		TFunctionRef<USkeletalMeshComponent*(USkeletalMeshComponent*, UAnimSequenceBase*)> OptionalRetargetDriverResolver,
+		FVector LocalFocusOffset,
+		FVector LocalOutwardAxis,
+		float SubstepHz)
 	{
 		FAnimationValidationReport Report;
 		if (!TargetComponent || !AnimationAsset)
@@ -800,8 +924,29 @@ namespace ADO_NS
 		const float FullLengthSec = FMath::Max(AnimationAsset->GetPlayLength(), 0.01f);
 		const float SafeStartSec = FMath::Clamp(StartTimeSec, 0.0f, FullLengthSec);
 		const float SafeEndSec = (EndTimeSec > SafeStartSec) ? FMath::Min(EndTimeSec, FullLengthSec) : FullLengthSec;
-		const int32 SafeSamples = FMath::Clamp(NumTimeSamples, 2, 64);
-		const float SafeRadiusCm = FMath::Clamp(FocusRadiusCm, 2.0f, 35.0f);
+		const int32 SafeSamples = FMath::Clamp(NumTimeSamples, 2, 120);
+		const float SafeRadiusCm = FMath::Clamp(FocusRadiusCm, 2.0f, 120.0f);
+		const FVector SafeLocalOut = LocalOutwardAxis.IsNearlyZero() ? FVector(0.0, 1.0, 0.0) : LocalOutwardAxis.GetSafeNormal();
+		const float SafeSubstepHz = FMath::Clamp(SubstepHz, 0.0f, 240.0f);
+
+		TArray<USkinnedMeshComponent*> FollowerSkinnedComps;
+		TArray<USkeletalMeshComponent*> SiblingSkelComps;
+		if (AActor* OwnerActor = TargetComponent->GetOwner())
+		{
+			TInlineComponentArray<USkinnedMeshComponent*> AllSkinned(OwnerActor);
+			for (USkinnedMeshComponent* Skinned : AllSkinned)
+			{
+				if (!Skinned || Skinned == TargetComponent || Skinned->ComponentHasTag(TEXT("PP_Internal_IKRetargetSource"))) continue;
+				if (Skinned->LeaderPoseComponent.Get() == TargetComponent)
+				{
+					FollowerSkinnedComps.Add(Skinned);
+				}
+				else if (USkeletalMeshComponent* SibSkel = Cast<USkeletalMeshComponent>(Skinned))
+				{
+					SiblingSkelComps.Add(SibSkel);
+				}
+			}
+		}
 
 		USkeletalMeshComponent* AnimDriver = OptionalRetargetDriverResolver(TargetComponent, AnimationAsset);
 		if (!AnimDriver) AnimDriver = TargetComponent;
@@ -811,11 +956,107 @@ namespace ADO_NS
 		AnimDriver->SetAnimation(AnimationAsset);
 		AnimDriver->Stop();
 
-		FCaptureSession Session(TargetComponent->GetWorld(), 256);
+		UWorld* TargetWorld = TargetComponent->GetWorld();
+		const bool bNeedsPhysicsSettle = (SafeSubstepHz > 0.0f) &&
+			(TargetComponent->GetPostProcessInstance() != nullptr ||
+			 TargetComponent->GetClothingSimulationInteractor() != nullptr ||
+			 SiblingSkelComps.Num() > 0);
+
+		auto StepToAnimTime = [&](float PrevTime, float TargetTime, bool bIsFirstFrame)
+		{
+			if (bIsFirstFrame)
+			{
+				AnimDriver->SetPosition(TargetTime, /*bFireNotifies=*/false);
+				AnimDriver->Stop();
+			}
+			const float SpanDt = bIsFirstFrame
+				? (bNeedsPhysicsSettle ? 0.15f : 0.0f)
+				: FMath::Max(TargetTime - PrevTime, 0.0f);
+			const int32 SubSteps = (SafeSubstepHz > 0.0f && SpanDt > 1.0e-4f)
+				? FMath::Clamp(FMath::CeilToInt(SpanDt * SafeSubstepHz), 1, 360)
+				: 1;
+			const float SubDt = (SubSteps > 0 && SpanDt > 0.0f) ? (SpanDt / static_cast<float>(SubSteps)) : 0.0f;
+
+			for (int32 sub = 0; sub < SubSteps; ++sub)
+			{
+				const float Frac = static_cast<float>(sub + 1) / static_cast<float>(SubSteps);
+				const float CurT = bIsFirstFrame ? TargetTime : FMath::Lerp(PrevTime, TargetTime, Frac);
+				AnimDriver->SetPosition(CurT, /*bFireNotifies=*/false);
+				if (AnimDriver != TargetComponent)
+				{
+					AnimDriver->TickAnimation(SubDt, false);
+					AnimDriver->RefreshBoneTransforms(nullptr);
+				}
+				TargetComponent->TickAnimation(SubDt, false);
+				TargetComponent->RefreshBoneTransforms(nullptr);
+				TargetComponent->RefreshFollowerComponents();
+				TargetComponent->UpdateComponentToWorld();
+				TargetComponent->FinalizeBoneTransform();
+				TargetComponent->MarkRenderTransformDirty();
+				TargetComponent->MarkRenderDynamicDataDirty();
+
+				for (USkinnedMeshComponent* Fol : FollowerSkinnedComps)
+				{
+					if (Fol && Fol->IsRegistered())
+					{
+						Fol->UpdateComponentToWorld();
+						Fol->MarkRenderTransformDirty();
+						Fol->MarkRenderDynamicDataDirty();
+					}
+				}
+				for (USkeletalMeshComponent* Sib : SiblingSkelComps)
+				{
+					if (Sib && Sib->IsRegistered() && Sib->GetSkeletalMeshAsset())
+					{
+						Sib->TickAnimation(SubDt, false);
+						Sib->RefreshBoneTransforms(nullptr);
+						Sib->RefreshFollowerComponents();
+						Sib->UpdateComponentToWorld();
+						Sib->FinalizeBoneTransform();
+						Sib->MarkRenderTransformDirty();
+						Sib->MarkRenderDynamicDataDirty();
+					}
+				}
+			}
+			if (TargetWorld)
+			{
+				TargetWorld->SendAllEndOfFrameUpdates();
+			}
+			FlushRenderingCommands();
+		};
+
+		auto ResolveTrackedFocusFrame = [&](FTransform& OutFocusXf, FVector& OutFocusWorld, FVector& OutNormalWorld)
+		{
+			if (!FocusSocketOrBoneName.IsNone() && TargetComponent->DoesSocketExist(FocusSocketOrBoneName))
+			{
+				OutFocusXf = TargetComponent->GetSocketTransform(FocusSocketOrBoneName, RTS_World);
+			}
+			else if (!FocusSocketOrBoneName.IsNone() && TargetComponent->GetBoneIndex(FocusSocketOrBoneName) != INDEX_NONE)
+			{
+				OutFocusXf = TargetComponent->GetBoneTransform(TargetComponent->GetBoneIndex(FocusSocketOrBoneName));
+			}
+			else
+			{
+				OutFocusXf = TargetComponent->GetComponentTransform();
+			}
+			OutFocusWorld = LocalFocusOffset.IsNearlyZero() && FocusSocketOrBoneName.IsNone()
+				? TargetComponent->Bounds.Origin
+				: OutFocusXf.TransformPosition(LocalFocusOffset);
+			OutNormalWorld = OutFocusXf.TransformVectorNoScale(SafeLocalOut).GetSafeNormal();
+			if (OutNormalWorld.IsNearlyZero())
+			{
+				OutNormalWorld = TargetComponent->GetComponentQuat().RotateVector(FVector::RightVector).GetSafeNormal();
+			}
+		};
+
+		FCaptureSession Session(TargetWorld, 256);
 		TArray<UPrimitiveComponent*> FrameComps = { TargetComponent };
 		if (OptionalUnderlyingBodyComponent) FrameComps.Add(OptionalUnderlyingBodyComponent);
 
-		TArray<FVector> PrevPositions;
+		TArray<FVector> BaselineWorldPositions;
+		TArray<FVector> PrevLocalPositions;
+		TArray<bool> PrevValidFocusVerts;
+		float PrevTimeSec = SafeStartSec;
 		int32 WorstFoldFrameIdx = INDEX_NONE;
 		int32 WorstStrainFrameIdx = INDEX_NONE;
 		int32 WorstJumpFrameIdx = INDEX_NONE;
@@ -832,29 +1073,14 @@ namespace ADO_NS
 		{
 			const float Alpha = (SafeSamples > 1) ? (static_cast<float>(s) / static_cast<float>(SafeSamples - 1)) : 0.0f;
 			const float T = FMath::Lerp(SafeStartSec, SafeEndSec, Alpha);
+			const float FrameDt = FMath::Max(T - PrevTimeSec, 1.0e-4f);
 
-			AnimDriver->SetPosition(T, /*bFireNotifies=*/false);
-			AnimDriver->TickAnimation(0.0f, false);
-			AnimDriver->RefreshBoneTransforms();
-			AnimDriver->RefreshFollowerComponents();
-			if (TargetComponent != AnimDriver)
-			{
-				TargetComponent->TickAnimation(0.0f, false);
-				TargetComponent->RefreshBoneTransforms();
-				TargetComponent->RefreshFollowerComponents();
-			}
+			StepToAnimTime(PrevTimeSec, T, s == 0);
 			Session.PrepareFrameForComponents(FrameComps);
 
-			FVector FocusPt = TargetComponent->Bounds.Origin;
-			if (!FocusSocketOrBoneName.IsNone() && TargetComponent->DoesSocketExist(FocusSocketOrBoneName))
-			{
-				FocusPt = TargetComponent->GetSocketLocation(FocusSocketOrBoneName);
-			}
-			else if (!FocusSocketOrBoneName.IsNone() && TargetComponent->GetBoneIndex(FocusSocketOrBoneName) != INDEX_NONE)
-			{
-				FocusPt = TargetComponent->GetBoneLocation(FocusSocketOrBoneName, EBoneSpaces::WorldSpace);
-			}
-			const FVector OutAxis = TargetComponent->GetComponentQuat().RotateVector(FVector::RightVector).GetSafeNormal();
+			FTransform FocusXf;
+			FVector FocusPt, OutAxis;
+			ResolveTrackedFocusFrame(FocusXf, FocusPt, OutAxis);
 
 			FAnimationFrameStamp FS;
 			FS.TimeSec = T;
@@ -870,22 +1096,41 @@ namespace ADO_NS
 				FRotator::ZeroRotator,
 				28.0f,
 				OptionalUnderlyingBodyComponent,
-				PrevPositions.Num() > 0 ? &PrevPositions : nullptr);
+				BaselineWorldPositions.Num() > 0 ? &BaselineWorldPositions : nullptr);
 
+			// Compute jump & speed strictly inside FocusXf's local frame (so rigid locomotion never false-triggers!)
 			if (const FActualGpuMeshReadbackData* CurGeom = Session.GetOrReadGeometry(TargetComponent))
 			{
-				if (PrevPositions.Num() == CurGeom->WorldPositions.Num())
+				if (s == 0)
 				{
-					float MaxJumpMm = 0.0f;
-					for (int32 v = 0; v < CurGeom->WorldPositions.Num(); ++v)
-					{
-						if (!CurGeom->ValidSectionVertexMask[v]) continue;
-						if (FVector::DistSquared(CurGeom->WorldPositions[v], FocusPt) > FMath::Square(SafeRadiusCm)) continue;
-						MaxJumpMm = FMath::Max(MaxJumpMm, static_cast<float>(FVector::Distance(CurGeom->WorldPositions[v], PrevPositions[v]) * 10.0));
-					}
-					FS.LocalMaxVertexJumpMm = MaxJumpMm;
+					BaselineWorldPositions = CurGeom->WorldPositions;
 				}
-				PrevPositions = CurGeom->WorldPositions;
+				const int32 NumV = CurGeom->WorldPositions.Num();
+				TArray<FVector> CurLocalPos;
+				TArray<bool> CurValidFocus;
+				CurLocalPos.SetNumZeroed(NumV);
+				CurValidFocus.Init(false, NumV);
+
+				float MaxJumpMm = 0.0f;
+				float MaxSpeedCmS = 0.0f;
+				for (int32 v = 0; v < NumV; ++v)
+				{
+					if (!CurGeom->ValidSectionVertexMask[v]) continue;
+					const FVector& PW = CurGeom->WorldPositions[v];
+					if (FVector::DistSquared(PW, FocusPt) > FMath::Square(SafeRadiusCm)) continue;
+					CurLocalPos[v] = FocusXf.InverseTransformPosition(PW);
+					CurValidFocus[v] = true;
+					if (s > 0 && PrevLocalPositions.Num() == NumV && PrevValidFocusVerts[v])
+					{
+						const float JumpCm = static_cast<float>(FVector::Distance(CurLocalPos[v], PrevLocalPositions[v]));
+						MaxJumpMm = FMath::Max(MaxJumpMm, JumpCm * 10.0f);
+						MaxSpeedCmS = FMath::Max(MaxSpeedCmS, JumpCm / FrameDt);
+					}
+				}
+				FS.LocalMaxVertexJumpMm = MaxJumpMm;
+				FS.LocalMaxVertexSpeedCmPerSec = MaxSpeedCmS;
+				PrevLocalPositions = MoveTemp(CurLocalPos);
+				PrevValidFocusVerts = MoveTemp(CurValidFocus);
 			}
 
 			if (FS.MeshStamp.GpuFoldedOrDegenerateTriangleCount > 0)
@@ -931,38 +1176,54 @@ namespace ADO_NS
 			}
 
 			Report.FrameStamps.Add(MoveTemp(FS));
+			PrevTimeSec = T;
 		}
 
 		Report.SampledFrameCount = Report.FrameStamps.Num();
 
 		if (bRenderWorstKeyframeScreenshots && !FullOutDir.IsEmpty() && Report.FrameStamps.Num() > 0)
 		{
-			TSet<int32> KeyIndices;
-			if (WorstFoldFrameIdx != INDEX_NONE) KeyIndices.Add(WorstFoldFrameIdx);
-			if (WorstStrainFrameIdx != INDEX_NONE) KeyIndices.Add(WorstStrainFrameIdx);
-			if (WorstJumpFrameIdx != INDEX_NONE) KeyIndices.Add(WorstJumpFrameIdx);
-			if (KeyIndices.Num() == 0) KeyIndices.Add(Report.FrameStamps.Num() / 2);
-
-			for (int32 KIdx : KeyIndices)
+			TArray<int32> KeyIndices;
+			auto AddKey = [&KeyIndices](int32 Idx)
 			{
+				if (Idx != INDEX_NONE) KeyIndices.AddUnique(Idx);
+			};
+			AddKey(0);
+			AddKey(WorstFoldFrameIdx);
+			AddKey(WorstStrainFrameIdx);
+			AddKey(WorstJumpFrameIdx);
+			if (KeyIndices.Num() <= 1) AddKey(Report.FrameStamps.Num() / 2);
+			KeyIndices.Sort();
+
+			float ReplayPrevT = SafeStartSec;
+			for (int32 k = 0; k < KeyIndices.Num(); ++k)
+			{
+				const int32 KIdx = KeyIndices[k];
 				const FAnimationFrameStamp& KFS = Report.FrameStamps[KIdx];
-				AnimDriver->SetPosition(KFS.TimeSec, false);
-				AnimDriver->TickAnimation(0.0f, false);
-				AnimDriver->RefreshBoneTransforms();
-				AnimDriver->RefreshFollowerComponents();
-				if (TargetComponent != AnimDriver)
-				{
-					TargetComponent->TickAnimation(0.0f, false);
-					TargetComponent->RefreshBoneTransforms();
-					TargetComponent->RefreshFollowerComponents();
-				}
+				StepToAnimTime(ReplayPrevT, KFS.TimeSec, k == 0);
+				ReplayPrevT = KFS.TimeSec;
 				Session.PrepareFrameForComponents(FrameComps);
 
-				const FVector OutAxis = TargetComponent->GetComponentQuat().RotateVector(FVector::RightVector).GetSafeNormal();
+				FTransform FocusXf;
+				FVector FocusPt, OutAxis;
+				ResolveTrackedFocusFrame(FocusXf, FocusPt, OutAxis);
+
+				const FVector CamLoc = FocusPt + OutAxis * FMath::Max(SafeRadiusCm * 4.2f, 55.0f);
+				const FRotator CamRot = (FocusPt - CamLoc).Rotation();
+				if (Session.HasHardwareRhi() && TargetWorld)
+				{
+					const FString KeyframePng = FPaths::Combine(FullOutDir, FString::Printf(TEXT("anim_keyframe_%s_f%02d_t%.2fs.png"), *AnimationAsset->GetName(), KIdx, KFS.TimeSec));
+					if (CaptureFullDetailShowcaseScreenshot(TargetWorld, KeyframePng, CamLoc, CamRot, 32.0f, 1920, 1080, 12, 0.15f))
+					{
+						Report.SavedKeyframePaths.Add(FPaths::ConvertRelativePathToFull(KeyframePng));
+					}
+				}
+
 				const FString StripPath = FPaths::Combine(FullOutDir, FString::Printf(TEXT("anim_strip_%s_f%02d_t%.2fs.png"), *AnimationAsset->GetName(), KIdx, KFS.TimeSec));
 				const FMeshValidationStamp StripStamp = EvaluateMeshWithSession(
-					Session, TargetComponent, KFS.FocusWorldLocation, OutAxis, SafeRadiusCm, StripPath,
-					FVector::ZeroVector, FRotator::ZeroRotator, 28.0f, OptionalUnderlyingBodyComponent);
+					Session, TargetComponent, FocusPt, OutAxis, SafeRadiusCm, StripPath,
+					CamLoc, CamRot, 28.0f, OptionalUnderlyingBodyComponent,
+					BaselineWorldPositions.Num() > 0 ? &BaselineWorldPositions : nullptr);
 				if (!StripStamp.DiagnosticStripPngPath.IsEmpty())
 				{
 					Report.SavedDataOpticsStripPaths.Add(StripStamp.DiagnosticStripPngPath);
@@ -992,7 +1253,8 @@ namespace ADO_NS
 				FObj->SetNumberField(TEXT("max_dihedral_deg"), SafeJsonNum(FS.MeshStamp.GpuMaxDihedralCreaseDeg));
 				FObj->SetNumberField(TEXT("max_edge_stretch"), SafeJsonNum(FS.MeshStamp.GpuMaxEdgeStretchRatio));
 				FObj->SetNumberField(TEXT("min_edge_compress"), SafeJsonNum(FS.MeshStamp.GpuMinEdgeCompressionRatio));
-				FObj->SetNumberField(TEXT("vertex_jump_mm"), SafeJsonNum(FS.LocalMaxVertexJumpMm));
+				FObj->SetNumberField(TEXT("local_vertex_jump_mm"), SafeJsonNum(FS.LocalMaxVertexJumpMm));
+				FObj->SetNumberField(TEXT("local_vertex_speed_cm_s"), SafeJsonNum(FS.LocalMaxVertexSpeedCmPerSec));
 				FObj->SetNumberField(TEXT("poke_through_verts"), FS.MeshStamp.GpuPokeThroughVertexCount);
 				FramesJson.Add(MakeShared<FJsonValueObject>(FObj));
 			}
@@ -1010,7 +1272,7 @@ namespace ADO_NS
 		AnimDriver->SetAnimationMode(PrevAnimMode);
 
 		Report.SummaryLog = FString::Printf(
-			TEXT("[AgentDataOptics — Animation] %s on %s (%d frames, %.2f..%.2fs / %.2fs, Focus=%s r=%.1fcm) | FoldedFrames=%d (Peak=%d @ %.2fs), PeakDihedral=%.1fdeg, Strain=[%.2fx..%.2fx], PeakJump=%.2fmm, PokeFrames=%d, Strips=%d"),
+			TEXT("[AgentDataOptics — Animation] %s on %s (%d frames, %.2f..%.2fs / %.2fs, Focus=%s r=%.1fcm) | FoldedFrames=%d (Peak=%d @ %.2fs), PeakDihedral=%.1fdeg, Strain=[%.2fx..%.2fx], PeakLocalJump=%.2fmm, PokeFrames=%d, Keyframes=%d, Strips=%d"),
 			*AnimationAsset->GetName(),
 			*TargetComponent->GetName(),
 			Report.SampledFrameCount,
@@ -1027,6 +1289,7 @@ namespace ADO_NS
 			Report.PeakEdgeStretchRatio,
 			Report.PeakLocalVertexJumpMm,
 			Report.TotalPokeThroughFrames,
+			Report.SavedKeyframePaths.Num(),
 			Report.SavedDataOpticsStripPaths.Num());
 
 		return Report;
