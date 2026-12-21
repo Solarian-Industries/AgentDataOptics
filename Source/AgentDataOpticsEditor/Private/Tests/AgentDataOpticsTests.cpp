@@ -506,6 +506,8 @@ bool FADODiscoveryCapabilitiesTest::RunTest(const FString& Parameters)
 		TestTrue(TEXT("Capabilities JSON includes render_asset_diagnostic_views"), CapsJson.Contains(TEXT("render_asset_diagnostic_views")));
 		TestTrue(TEXT("Capabilities JSON includes compare_mesh_to_geometry_cache_optics"), CapsJson.Contains(TEXT("compare_mesh_to_geometry_cache_optics")));
 		TestTrue(TEXT("Capabilities JSON includes compare_mesh_surface_deformation_optics"), CapsJson.Contains(TEXT("compare_mesh_surface_deformation_optics")));
+		TestTrue(TEXT("Capabilities JSON includes render_data_optics_diagnostic_strip"), CapsJson.Contains(TEXT("render_data_optics_diagnostic_strip")));
+		TestTrue(TEXT("Capabilities JSON includes capture_full_detail_showcase_screenshot"), CapsJson.Contains(TEXT("capture_full_detail_showcase_screenshot")));
 		const TArray<TSharedPtr<FJsonValue>>* Quirks = nullptr;
 		TestTrue(TEXT("Capabilities JSON includes python_and_rhi_quirks"), Root->TryGetArrayField(TEXT("python_and_rhi_quirks"), Quirks) && Quirks && Quirks->Num() >= 3);
 
