@@ -1,0 +1,132 @@
+{
+  "passed_count": 21,
+  "total_count": 21,
+  "results": [
+    {
+      "name": "01_umg_live_widget_clean",
+      "passed": true,
+      "detail": "passed=True code= activePx=51680 leak=0.0000 snowWCAG=3.90 dungWCAG=4.78 intWCAG=5.57(edges=12671)"
+    },
+    {
+      "name": "02_umg_live_widget_outer_leak_fail",
+      "passed": true,
+      "detail": "passed=False code=ULTRAWIDE_OUTER_WING_SAFEZONE_LEAK activePx=109280 leak=0.527"
+    },
+    {
+      "name": "03_umg_live_widget_low_contrast_fail",
+      "passed": true,
+      "detail": "passed=False code=HUD_LOW_INTERNAL_TEXT_CONTRAST activePx=51680 intWCAG=1.24(edges=12470)"
+    },
+    {
+      "name": "04_niagara_real_fountain_pass",
+      "passed": true,
+      "detail": "passed=True code= activePx=721 cov=0.49% peakHdr=1.00 tempRms=0.6444 bounds=215.2cm"
+    },
+    {
+      "name": "05_niagara_dead_emitter_fail",
+      "passed": true,
+      "detail": "passed=False code=VFX_INVISIBLE_OR_DEAD_EMITTER activePx=0 bounds=318.9cm"
+    },
+    {
+      "name": "06_niagara_real_explosion_gpu",
+      "passed": true,
+      "detail": "passed=True code= activePx=4012 peakHdr=3.34 tempRms=0.3477 bounds=599.7cm"
+    },
+    {
+      "name": "06b_niagara_overbright_blowout_fail",
+      "passed": true,
+      "detail": "passed=False code=VFX_HDR_BLOOM_BLOWOUT activePx=1546 peakHdr=3.56"
+    },
+    {
+      "name": "07_locomotion_real_tina_idle",
+      "passed": true,
+      "detail": "passed=True code= hwRHI=True footBones=True disp=1.93cm jump=0.4mm slide=0.14cm/s"
+    },
+    {
+      "name": "08_locomotion_real_tina_rom",
+      "passed": true,
+      "detail": "passed=True code= hwRHI=True disp=45.49cm jump=30.0mm slide=2.54cm/s"
+    },
+    {
+      "name": "09_locomotion_frozen_fail",
+      "passed": true,
+      "detail": "passed=False code=FROZEN_LOCOMOTION_OR_VAT disp=0.000cm"
+    },
+    {
+      "name": "10_lumen_lookdev_real_metahuman",
+      "passed": true,
+      "detail": "passed=True code= worst=Shadow_240deg lum=0.196 coal=0.000 snow=0.000 clip=0.000 glare=0.006 chk=0.000"
+    },
+    {
+      "name": "11_lumen_lookdev_real_paragon_aurora",
+      "passed": true,
+      "detail": "passed=True code= worst=Front_0deg lum=0.104 coal=0.000 snow=0.000 clip=0.000 glare=0.000 chk=0.000"
+    },
+    {
+      "name": "12_lumen_coal_and_snow_traps",
+      "passed": true,
+      "detail": "coal=(LUMEN_COAL_ALBEDO_TRAP,lum=0.0021,ratio=1.00) snow=(LUMEN_SNOW_ALBEDO_TRAP,lum=0.9844,ratio=1.00)"
+    },
+    {
+      "name": "13_level_grounding_25deg_slope_pass",
+      "passed": true,
+      "detail": "passed=True slope=25.0deg minGap=0.0mm p50Gap=0.0mm"
+    },
+    {
+      "name": "14_level_grounding_float_and_sunk_fail",
+      "passed": true,
+      "detail": "passed=False audited=3 float=1(max=49.7mm) sunk=1(max=55.2mm)"
+    },
+    {
+      "name": "15_contour_and_face_matcap_real_tina",
+      "passed": true,
+      "detail": "height=168.6cm asym3D_p95=5.03mm face3D_p95=1.29mm faceLapP90=2.108mm pngs=(True,True)"
+    },
+    {
+      "name": "16_garment_fit_real_tina_fitted_tee",
+      "passed": true,
+      "detail": "passed=False code=GARMENT_BODY_POKE_THROUGH zones=2 collarP90=9.1mm shP90=2.1mm pokeVerts=181 hoverVerts=193 underbustP50=0.0mm"
+    },
+    {
+      "name": "17_garment_fit_real_multilayer",
+      "passed": true,
+      "detail": "passed=False code=GARMENT_FLOATING_AND_POKE_THROUGH supportComps=2 collarP90=3.3mm shP90=14.1mm pokeVerts=39"
+    },
+    {
+      "name": "18_multicomp_8angle_real_tina",
+      "passed": true,
+      "detail": "views=8 comps=4 worst=Overhead(score=580) poke=0 hover=800 worstPng=True zoomPng=True"
+    },
+    {
+      "name": "19_groom_real_hairstrands_and_helmet",
+      "passed": true,
+      "detail": "groups=1 ctrlPts=806629 gpuVram=True diffPass=True diffPx=2133 exploded=0 helmetPoke=0(max=0.0mm) matValid=True"
+    },
+    {
+      "name": "20_destructible_real_geometry_collection",
+      "passed": true,
+      "detail": "success=True pinholes=0 popMm=0.00 fallback=False intFallback=False"
+    }
+  ],
+  "pngs": [
+    "C:\\Users\\Brian\\.gemini\\antigravity\\brain\\fe5956ee-8a80-4c0d-86ed-7453e56099f2\\scratch\\ado_real_torture\\01_umg_live_clean.png",
+    "C:\\Users\\Brian\\.gemini\\antigravity\\brain\\fe5956ee-8a80-4c0d-86ed-7453e56099f2\\scratch\\ado_real_torture\\02_umg_live_outer_leak.png",
+    "C:\\Users\\Brian\\.gemini\\antigravity\\brain\\fe5956ee-8a80-4c0d-86ed-7453e56099f2\\scratch\\ado_real_torture\\03_umg_live_low_contrast.png",
+    "C:\\Users\\Brian\\.gemini\\antigravity\\brain\\fe5956ee-8a80-4c0d-86ed-7453e56099f2\\scratch\\ado_real_torture\\04_niagara_real_fountain.png",
+    "C:\\Users\\Brian\\.gemini\\antigravity\\brain\\fe5956ee-8a80-4c0d-86ed-7453e56099f2\\scratch\\ado_real_torture\\06_niagara_real_explosion.png",
+    "C:\\Users\\Brian\\.gemini\\antigravity\\brain\\fe5956ee-8a80-4c0d-86ed-7453e56099f2\\scratch\\ado_real_torture\\07_locomotion_tina_idle.png",
+    "C:\\Users\\Brian\\.gemini\\antigravity\\brain\\fe5956ee-8a80-4c0d-86ed-7453e56099f2\\scratch\\ado_real_torture\\08_locomotion_tina_rom.png",
+    "C:\\Users\\Brian\\.gemini\\antigravity\\brain\\fe5956ee-8a80-4c0d-86ed-7453e56099f2\\scratch\\ado_real_torture\\10_lumen_lookdev_real_tina.png",
+    "C:\\Users\\Brian\\.gemini\\antigravity\\brain\\fe5956ee-8a80-4c0d-86ed-7453e56099f2\\scratch\\ado_real_torture\\11_lumen_lookdev_real_aurora.png",
+    "C:\\Users\\Brian\\.gemini\\antigravity\\brain\\fe5956ee-8a80-4c0d-86ed-7453e56099f2\\scratch\\ado_real_torture\\13_level_grounding_25deg_ramp.png",
+    "C:\\Users\\Brian\\.gemini\\antigravity\\brain\\fe5956ee-8a80-4c0d-86ed-7453e56099f2\\scratch\\ado_real_torture\\15_contour_real_tina.png",
+    "C:\\Users\\Brian\\.gemini\\antigravity\\brain\\fe5956ee-8a80-4c0d-86ed-7453e56099f2\\scratch\\ado_real_torture\\16_face_matcap_512_real_tina.png",
+    "C:\\Users\\Brian\\.gemini\\antigravity\\brain\\fe5956ee-8a80-4c0d-86ed-7453e56099f2\\scratch\\ado_real_torture\\17_garment_fit_real_tee.png",
+    "C:\\Users\\Brian\\.gemini\\antigravity\\brain\\fe5956ee-8a80-4c0d-86ed-7453e56099f2\\scratch\\ado_real_torture\\18_garment_fit_real_multilayer_armor_over_tee.png",
+    "C:\\Users\\Brian\\.gemini\\antigravity\\brain\\fe5956ee-8a80-4c0d-86ed-7453e56099f2\\scratch\\ado_real_torture\\19_multicomp_8angle_real_tina.png",
+    "C:/Users/Brian/.gemini/antigravity/brain/fe5956ee-8a80-4c0d-86ed-7453e56099f2/scratch/ado_real_torture/19_multicomp_8angle_real_tina_worst_Overhead.png",
+    "C:/Users/Brian/.gemini/antigravity/brain/fe5956ee-8a80-4c0d-86ed-7453e56099f2/scratch/ado_real_torture/19_multicomp_8angle_real_tina_worst_zoom_Overhead.png",
+    "C:\\Users\\Brian\\.gemini\\antigravity\\brain\\fe5956ee-8a80-4c0d-86ed-7453e56099f2\\scratch\\ado_real_torture\\20_groom_real_high_ponytail.png",
+    "C:\\Users\\Brian\\.gemini\\antigravity\\brain\\fe5956ee-8a80-4c0d-86ed-7453e56099f2\\scratch\\ado_real_torture\\21_destructible_real_showcase_crate.png"
+  ]
+}
