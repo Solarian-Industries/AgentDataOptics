@@ -136,8 +136,9 @@ def run_suite() -> None:
         base = unreal.Vector(0.0, 0.0, 5000.0)
 
         # Spawn lighting so live D3D12 HDR/Lumen/BaseColor captures are cleanly illuminated
-        sun = actor_sub.spawn_actor_from_class(unreal.DirectionalLight, base + unreal.Vector(0.0, 0.0, 400.0), unreal.Rotator(-45.0, 35.0, 0.0))
-        sky = actor_sub.spawn_actor_from_class(unreal.SkyLight, base + unreal.Vector(0.0, 0.0, 450.0), unreal.Rotator(0.0, 0.0, 0.0))
+        # Note: UE Python unreal.Rotator positional order is (roll, pitch, yaw) — always use explicit kwargs!
+        sun = actor_sub.spawn_actor_from_class(unreal.DirectionalLight, base + unreal.Vector(0.0, 0.0, 400.0), unreal.Rotator(roll=0.0, pitch=-45.0, yaw=35.0))
+        sky = actor_sub.spawn_actor_from_class(unreal.SkyLight, base + unreal.Vector(0.0, 0.0, 450.0), unreal.Rotator(roll=0.0, pitch=0.0, yaw=0.0))
         spawned.extend([sun, sky])
 
         # 2. Live D3D12 G-Buffer AOVs + 4-Panel Mesh Diagnostic Strip (clean non-WorldGrid BasicShapeMaterial)
@@ -172,7 +173,7 @@ def run_suite() -> None:
             60.0,
             p_mesh.as_posix(),
             base + unreal.Vector(180.0, 0.0, 120.0),
-            unreal.Rotator(0.0, 180.0, 0.0),
+            unreal.Rotator(roll=0.0, pitch=0.0, yaw=180.0),
             35.0,
             None,
             256,
@@ -365,8 +366,11 @@ def run_suite() -> None:
         hrep_live = ado.run_umg_widget_data_optics(w_canvas, 1920, 540, 0.005, 3.0, p_hud_live.as_posix())
         if _png_ok(p_hud_live):
             generated_pngs.append(str(p_hud_live))
+        is_commandlet_mode = (os.environ.get("ADO_LIVE_TEST_MODE", "").lower() == "commandlet") or (
+            os.environ.get("ADO_LIVE_TEST_QUIT_EDITOR") != "1"
+        )
         live_widget_ok = (bool(hrep_live.passed) and hrep_live.active_ui_pixel_count > 1000 and _png_ok(p_hud_live)) or (
-            hrep_live.failure_code == "HUD_REQUIRES_SLATE_APPLICATION"
+            is_commandlet_mode and hrep_live.failure_code == "HUD_REQUIRES_SLATE_APPLICATION"
         )
         record(
             "07b_umg_live_widget_fwidgetrenderer",
@@ -385,7 +389,7 @@ def run_suite() -> None:
             nc_def.set_asset(ns_default, True)
             nc_def.activate(True)
             vrep = ado.run_niagara_vfx_data_optics(nc_def, 384, 5000.0, 80.0, 0.35, p_vfx.as_posix())
-            if vrep.failure_code == "VFX_NIAGARA_DISABLED_IN_COMMANDLET":
+            if is_commandlet_mode and vrep.failure_code == "VFX_NIAGARA_DISABLED_IN_COMMANDLET":
                 # In headless -run=pythonscript commandlets, UE 5.9 disables FNiagaraWorldManager; verify guard + differential HDR pass on a mesh primitive
                 vrep_mesh = ado.run_niagara_vfx_data_optics(hero_sphere.static_mesh_component, 256, 5000.0, 50.0, 0.25, p_vfx.as_posix())
                 if _png_ok(p_vfx):

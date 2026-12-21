@@ -7,7 +7,11 @@
 #include "ADO/ADO_PngStrip.h"
 #include "ADO/ADO_RhiGuards.h"
 
+#include "Components/DynamicMeshComponent.h"
 #include "Components/PrimitiveComponent.h"
+#include "Components/ShapeComponent.h"
+#include "Components/SkinnedMeshComponent.h"
+#include "Components/StaticMeshComponent.h"
 #include "Engine/HitResult.h"
 #include "Engine/World.h"
 #include "EngineUtils.h"
@@ -70,6 +74,14 @@ namespace ADO_NS
 			return Report;
 		}
 
+		auto IsRenderableMeshPrim = [](const UPrimitiveComponent* P) -> bool
+		{
+			if (!P || !P->IsVisible() || !P->IsRegistered() || P->bHiddenInGame || P->IsEditorOnly()) return false;
+			if (Cast<UShapeComponent>(P) != nullptr) return false;
+			if (P->ComponentHasTag(TEXT("ADO_Ignore")) || P->ComponentHasTag(TEXT("PP_Internal_IKRetargetSource"))) return false;
+			return true;
+		};
+
 		TArray<AActor*> ActorsToAudit;
 		if (TargetActors.Num() > 0)
 		{
@@ -83,15 +95,25 @@ namespace ADO_NS
 		}
 		else
 		{
+			// Auto-discover visible mesh prop actors (excluding floor/terrain/sky/backdrop planes)
 			for (TActorIterator<AActor> It(World); It; ++It)
 			{
 				AActor* Act = *It;
 				if (!Act || Act->IsHidden()) continue;
+				const FString NameL = Act->GetName().ToLower();
+				const FString ClsL = Act->GetClass()->GetName().ToLower();
+				if (NameL.Contains(TEXT("floor")) || NameL.Contains(TEXT("ground")) || NameL.Contains(TEXT("sky")) ||
+					ClsL.Contains(TEXT("landscape")) || ClsL.Contains(TEXT("sky")) || ClsL.Contains(TEXT("brush")) ||
+					ClsL.Contains(TEXT("worldsettings")) || ClsL.Contains(TEXT("light")))
+				{
+					continue;
+				}
 				TArray<UPrimitiveComponent*> Prims;
 				Act->GetComponents<UPrimitiveComponent>(Prims);
 				for (UPrimitiveComponent* P : Prims)
 				{
-					if (P && P->IsVisible() && P->IsRegistered())
+					if (IsRenderableMeshPrim(P) &&
+						(Cast<UStaticMeshComponent>(P) != nullptr || Cast<UDynamicMeshComponent>(P) != nullptr || Cast<USkinnedMeshComponent>(P) != nullptr))
 					{
 						ActorsToAudit.Add(Act);
 						break;
@@ -100,31 +122,41 @@ namespace ADO_NS
 			}
 		}
 
-		TSet<AActor*> TargetSet(ActorsToAudit);
-		// Pre-extract non-target floor/support meshes as fallback when physics scene is absent (e.g. -NullRHI PreviewScene)
+		// Pre-extract ALL visible world meshes tagged by owner so software fallback supports empty TargetActors
+		// AND stacked target actors (e.g. Mug resting on Table), excluding only the currently audited actor itself!
 		TArray<FActualGpuMeshReadbackData> SupportMeshes;
 		TArray<FBox> SupportBounds;
+		TArray<AActor*> SupportOwners;
 		for (TActorIterator<AActor> It(World); It; ++It)
 		{
 			AActor* Act = *It;
-			if (!Act || TargetSet.Contains(Act)) continue;
+			if (!Act || Act->IsHidden()) continue;
 			TArray<UPrimitiveComponent*> Prims;
 			Act->GetComponents<UPrimitiveComponent>(Prims);
 			for (UPrimitiveComponent* P : Prims)
 			{
-				if (!P || !P->IsVisible() || !P->IsRegistered()) continue;
+				if (!IsRenderableMeshPrim(P)) continue;
 				FActualGpuMeshReadbackData Geom;
 				if (ExtractActualWorldGeometryForPrimitive(P, Geom) && Geom.WorldPositions.Num() > 0)
 				{
 					FBox B(ForceInit);
-					for (const FVector& V : Geom.WorldPositions) B += V;
-					SupportMeshes.Add(MoveTemp(Geom));
-					SupportBounds.Add(B);
+					for (int32 vi = 0; vi < Geom.WorldPositions.Num(); ++vi)
+					{
+						if (Geom.ValidSectionVertexMask.IsValidIndex(vi) && !Geom.ValidSectionVertexMask[vi]) continue;
+						B += Geom.WorldPositions[vi];
+					}
+					if (B.IsValid)
+					{
+						SupportMeshes.Add(MoveTemp(Geom));
+						SupportBounds.Add(B);
+						SupportOwners.Add(Act);
+					}
 				}
 			}
 		}
 
 		const float SafeSearchCm = FMath::Max(TraceSearchDistanceCm, 20.0f);
+		float WorstOverallSeverityMm = -1.0f;
 
 		for (AActor* Act : ActorsToAudit)
 		{
@@ -135,7 +167,7 @@ namespace ADO_NS
 			FBox Bounds(ForceInit);
 			for (UPrimitiveComponent* P : Prims)
 			{
-				if (!P || !P->IsVisible() || !P->IsRegistered()) continue;
+				if (!IsRenderableMeshPrim(P)) continue;
 				FActualGpuMeshReadbackData Geom;
 				if (ExtractActualWorldGeometryForPrimitive(P, Geom) && Geom.WorldPositions.Num() > 0)
 				{
@@ -200,17 +232,31 @@ namespace ADO_NS
 				double BestSurfaceZ = -1e12;
 				FVector BestNormal = FVector::UpVector;
 
-				FHitResult Hit;
-				if (World->LineTraceSingleByChannel(Hit, Start, End, ECC_Visibility, QueryParams) && Hit.bBlockingHit)
+				// Use LineTraceMultiByChannel and select the closest non-penetrating upward-facing support hit
+				// (avoids hitting overhead shelves, tables, or ceilings above a grounded prop!)
+				TArray<FHitResult> Hits;
+				if (World->LineTraceMultiByChannel(Hits, Start, End, ECC_Visibility, QueryParams))
 				{
-					bGotHit = true;
-					BestSurfaceZ = Hit.ImpactPoint.Z;
-					BestNormal = Hit.ImpactNormal.GetSafeNormal();
+					double BestPhysDist = 1e12;
+					for (const FHitResult& H : Hits)
+					{
+						if (!H.bBlockingHit || H.bStartPenetrating) continue;
+						const FVector N = H.ImpactNormal.GetSafeNormal();
+						if (N.Z <= 0.1) continue;
+						const double Dist = FMath::Abs(Pt.Z - H.ImpactPoint.Z);
+						if (!bGotHit || Dist < BestPhysDist)
+						{
+							bGotHit = true;
+							BestPhysDist = Dist;
+							BestSurfaceZ = H.ImpactPoint.Z;
+							BestNormal = N;
+						}
+					}
 				}
 
 				if (!bGotHit)
 				{
-					// Software geometry fallback against non-target world meshes:
+					// Software geometry fallback against all other world meshes:
 					// Prefer upward-facing support surfaces closest to Pt.Z (avoids overhead ceilings/shelves
 					// and ignores closed floor-slab underside faces).
 					bool bGotUpward = false;
@@ -225,6 +271,7 @@ namespace ADO_NS
 
 					for (int32 m = 0; m < SupportMeshes.Num(); ++m)
 					{
+						if (SupportOwners[m] == Act) continue;
 						const FBox& SB = SupportBounds[m];
 						if (Pt.X < SB.Min.X - 1.0 || Pt.X > SB.Max.X + 1.0 || Pt.Y < SB.Min.Y - 1.0 || Pt.Y > SB.Max.Y + 1.0)
 						{
@@ -308,6 +355,12 @@ namespace ADO_NS
 			else
 			{
 				++Report.UnsupportedActorCount;
+				constexpr float UnsupportedSevMm = 1.0e5f;
+				if (UnsupportedSevMm > WorstOverallSeverityMm)
+				{
+					WorstOverallSeverityMm = UnsupportedSevMm;
+					Report.WorstActorName = M.ActorName;
+				}
 			}
 
 			if (M.bFloating)
@@ -316,6 +369,10 @@ namespace ADO_NS
 				if (M.MinGapToSurfaceMm > Report.WorstFloatingGapMm)
 				{
 					Report.WorstFloatingGapMm = M.MinGapToSurfaceMm;
+				}
+				if (M.MinGapToSurfaceMm > WorstOverallSeverityMm)
+				{
+					WorstOverallSeverityMm = M.MinGapToSurfaceMm;
 					Report.WorstActorName = M.ActorName;
 				}
 			}
@@ -326,7 +383,11 @@ namespace ADO_NS
 				if (DepthMm > Report.WorstSunkDepthMm)
 				{
 					Report.WorstSunkDepthMm = DepthMm;
-					if (Report.WorstActorName.IsEmpty()) Report.WorstActorName = M.ActorName;
+				}
+				if (DepthMm > WorstOverallSeverityMm)
+				{
+					WorstOverallSeverityMm = DepthMm;
+					Report.WorstActorName = M.ActorName;
 				}
 			}
 

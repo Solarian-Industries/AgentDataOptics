@@ -88,7 +88,8 @@ namespace ADO_NS
 					const double Bound = FMath::Max(0.0, static_cast<double>(r) * CellSizeCm);
 					if (BestIdx != INDEX_NONE && BestD2 <= Bound * Bound) break;
 				}
-				if (BestIdx == INDEX_NONE)
+				const double MaxBound = FMath::Max(0.0, static_cast<double>(MaxRadius) * CellSizeCm);
+				if (BestIdx == INDEX_NONE || BestD2 > MaxBound * MaxBound)
 				{
 					for (int32 i = 0; i < Points.Num(); ++i)
 					{
@@ -178,9 +179,10 @@ namespace ADO_NS
 			Resolution,
 			OptionalDiagnosticStripPngPath);
 #else
-		if (const FGeoCacheBackendHooks* Backend = GetGeoCacheBackend(); Backend && Backend->CompareMeshToGeometryCache)
+		FGeoCacheBackendHooks Backend;
+		if (TryGetGeoCacheBackend(Backend) && Backend.CompareMeshToGeometryCache)
 		{
-			return Backend->CompareMeshToGeometryCache(
+			return Backend.CompareMeshToGeometryCache(
 				TargetComponent,
 				GroundTruthCache,
 				SampleIndex,
@@ -268,6 +270,12 @@ namespace ADO_NS
 			const int32 I1 = static_cast<int32>(DefGeom->Indices[t + 1]);
 			const int32 I2 = static_cast<int32>(DefGeom->Indices[t + 2]);
 			if (!DefGeom->WorldPositions.IsValidIndex(I0) || !DefGeom->WorldPositions.IsValidIndex(I1) || !DefGeom->WorldPositions.IsValidIndex(I2)) continue;
+			if ((DefGeom->ValidSectionVertexMask.IsValidIndex(I0) && !DefGeom->ValidSectionVertexMask[I0]) ||
+				(DefGeom->ValidSectionVertexMask.IsValidIndex(I1) && !DefGeom->ValidSectionVertexMask[I1]) ||
+				(DefGeom->ValidSectionVertexMask.IsValidIndex(I2) && !DefGeom->ValidSectionVertexMask[I2]))
+			{
+				continue;
+			}
 			const FVector& P0 = DefGeom->WorldPositions[I0];
 			const FVector& P1 = DefGeom->WorldPositions[I1];
 			const FVector& P2 = DefGeom->WorldPositions[I2];
@@ -295,11 +303,25 @@ namespace ADO_NS
 		if (!bExactMatch)
 		{
 			FBox BaseBox(ForceInit);
-			for (const FVector& BP : BaseGeom->WorldPositions) BaseBox += BP;
-			BaseCloud.Build(BaseGeom->WorldPositions, BaseGeom->WorldNormals, FMath::Clamp(BaseBox.GetSize().GetMax() / 40.0, 0.8, 5.0));
+			TArray<FVector> ValidBasePos;
+			TArray<FVector> ValidBaseNorm;
+			ValidBasePos.Reserve(NumBaseV);
+			ValidBaseNorm.Reserve(NumBaseV);
+			for (int32 v = 0; v < NumBaseV; ++v)
+			{
+				if (BaseGeom->ValidSectionVertexMask.IsValidIndex(v) && !BaseGeom->ValidSectionVertexMask[v]) continue;
+				const FVector& BP = BaseGeom->WorldPositions[v];
+				BaseBox += BP;
+				ValidBasePos.Add(BP);
+				ValidBaseNorm.Add(BaseGeom->WorldNormals.IsValidIndex(v) ? BaseGeom->WorldNormals[v] : FVector::UpVector);
+			}
+			if (ValidBasePos.Num() > 0)
+			{
+				BaseCloud.Build(ValidBasePos, ValidBaseNorm, FMath::Clamp(BaseBox.GetSize().GetMax() / 40.0, 0.8, 5.0));
+			}
 		}
 
-		const bool bCheckPinnedBorder = (!OptionalFocusCenterWorld.IsNearlyZero() && PinnedBorderOutsideRadiusCm > 0.1f);
+		const bool bCheckPinnedBorder = (PinnedBorderOutsideRadiusCm > 0.1f);
 		const double PinnedRadSq = FMath::Square(static_cast<double>(PinnedBorderOutsideRadiusCm));
 
 		TArray<float> PerVertDispMm;
@@ -321,6 +343,7 @@ namespace ADO_NS
 			double DispCm = 0.0;
 			if (bExactMatch)
 			{
+				if (BaseGeom->ValidSectionVertexMask.IsValidIndex(v) && !BaseGeom->ValidSectionVertexMask[v]) continue;
 				BP = BaseGeom->WorldPositions[v];
 				BN = BaseGeom->WorldNormals.IsValidIndex(v) ? BaseGeom->WorldNormals[v] : BN;
 				DispCm = FVector::Distance(BP, DP);
@@ -374,7 +397,8 @@ namespace ADO_NS
 			Report.P95DisplacementMm = DeformationDiffInternal::QuantileSorted(AllDispMm, 0.95f);
 		}
 
-		if (Report.bFallbackMaterialDetected) Report.FailureCode = TEXT("WORLD_GRID_FALLBACK_MATERIAL");
+		if (AllDispMm.Num() == 0) Report.FailureCode = TEXT("DEFORM_INVALID_INPUT");
+		else if (Report.bFallbackMaterialDetected) Report.FailureCode = TEXT("WORLD_GRID_FALLBACK_MATERIAL");
 		else if (bCheckPinnedBorder && Report.PinnedBorderVertexCount > 0 && Report.PinnedBorderMaxDriftMm > MaxAllowedPinnedBorderDriftMm)
 		{
 			Report.FailureCode = TEXT("DEFORM_PINNED_BORDER_DRIFT");

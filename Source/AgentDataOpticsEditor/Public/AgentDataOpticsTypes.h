@@ -660,7 +660,7 @@ struct AGENTDATAOPTICSEDITOR_API FADOContourAndSymmetryReport
 	float BilateralNormalAsymmetryMeanDeg = 0.0f;
 
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
-	float BilateralSilhouetteOverlapIoU = 1.0f;
+	float BilateralSilhouetteOverlapIoU = 0.0f;
 
 	/** Max front-facing interior vertical depth jump (mm); > 12.0 mm flags a single-ring skin-weight cliff. */
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
@@ -680,7 +680,7 @@ struct AGENTDATAOPTICSEDITOR_API FADOContourAndSymmetryReport
 
 	/** True when zero Pass-1 contour/symmetry/weight-cliff anomalies were detected (UE Python: pass1_visual_sanity_clean). */
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
-	bool bPass1VisualSanityClean = true;
+	bool bPass1VisualSanityClean = false;
 
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
 	TArray<FString> DetectedSanityAnomalies;
@@ -1734,7 +1734,7 @@ struct AGENTDATAOPTICSEDITOR_API FADOGeometryCacheRmseReport
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|GeometryCache")
 	bool bVertexCountMismatch = false;
 
-	/** Failure codes: GEOCACHE_INVALID_OR_EMPTY, GEOCACHE_RMSE_EXCEEDED, GEOCACHE_MAX_ERROR_EXCEEDED, or NONE. */
+	/** Failure codes: GEOCACHE_PLUGIN_NOT_ENABLED, GEOCACHE_INVALID_OR_EMPTY, GEOCACHE_RMSE_EXCEEDED, GEOCACHE_MAX_ERROR_EXCEEDED, or NONE. */
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|GeometryCache")
 	FString FailureCode;
 

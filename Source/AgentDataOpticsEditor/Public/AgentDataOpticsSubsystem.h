@@ -148,13 +148,14 @@ public:
 	/**
 	 * Captures a full-detail showcase PNG after synchronous PSO compilation and measured Virtual Texture
 	 * mip-0 Laplacian sharpness convergence (prevents blurry VT mips & uncompiled shader captures).
+	 * OptionalWorldContext defaults to the active Editor world when omitted or null.
 	 */
-	UFUNCTION(BlueprintCallable, Category = "AgentDataOptics|Visual", meta = (WorldContext = "WorldContextObject", AICallable, AIAccessMode = "Read"))
+	UFUNCTION(BlueprintCallable, Category = "AgentDataOptics|Visual", meta = (AICallable, AIAccessMode = "Read"))
 	bool CaptureFullDetailShowcaseScreenshot(
-		UObject* WorldContextObject,
-		const FString& OutputPngPath,
-		FVector CameraLocation,
-		FRotator CameraRotation,
+		UObject* OptionalWorldContext = nullptr,
+		const FString& OutputPngPath = TEXT(""),
+		FVector CameraLocation = FVector::ZeroVector,
+		FRotator CameraRotation = FRotator::ZeroRotator,
 		float FovDegrees = 35.0f,
 		int32 Width = 1920,
 		int32 Height = 1080,
@@ -319,10 +320,11 @@ public:
 	 * Multi-footprint vertical raycast (physics scene + software triangle fallback under -NullRHI)
 	 * auditing TargetActors against supporting floor geometry. Sign convention (mm): positive = floating
 	 * above floor (> MaxAllowedHoverMm fails); negative = sunk below floor (< -MaxAllowedSinkMm fails).
+	 * OptionalWorldContext defaults to TargetActors' world or the active Editor world when omitted or null.
 	 */
-	UFUNCTION(BlueprintCallable, Category = "AgentDataOptics|LevelGrounding", meta = (WorldContext = "WorldContextObject", AICallable, AIAccessMode = "Read"))
+	UFUNCTION(BlueprintCallable, Category = "AgentDataOptics|LevelGrounding", meta = (AICallable, AIAccessMode = "Read", AutoCreateRefTerm = "TargetActors"))
 	FADOLevelGroundingReport RunLevelGroundingDataOptics(
-		UObject* WorldContextObject,
+		UObject* OptionalWorldContext,
 		const TArray<AActor*>& TargetActors,
 		float MaxAllowedHoverMm = 15.0f,
 		float MaxAllowedSinkMm = 25.0f,

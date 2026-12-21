@@ -26,9 +26,29 @@ namespace ADO_NS
 			if (UFunction* Fn = Comp->FindFunction(FuncName))
 			{
 				struct FBoolParam { bool bVal; };
-				FBoolParam P{ bArg };
-				Comp->ProcessEvent(Fn, &P);
+				if (Fn->ParmsSize == sizeof(FBoolParam) && Fn->GetReturnProperty() == nullptr)
+				{
+					FBoolParam P{ bArg };
+					Comp->ProcessEvent(Fn, &P);
+				}
 			}
+		}
+
+		static bool TryReflectiveBoolGetter(UPrimitiveComponent* Comp, const TCHAR* FuncName, bool& OutVal)
+		{
+			if (!Comp) return false;
+			if (UFunction* Fn = Comp->FindFunction(FuncName))
+			{
+				struct FBoolRet { bool bRet = false; };
+				if (Fn->ParmsSize == sizeof(FBoolRet) && Fn->GetReturnProperty() != nullptr)
+				{
+					FBoolRet R;
+					Comp->ProcessEvent(Fn, &R);
+					OutVal = R.bRet;
+					return true;
+				}
+			}
+			return false;
 		}
 
 		static void TryReflectiveVoidCall(UPrimitiveComponent* Comp, const TCHAR* FuncName)
@@ -36,7 +56,10 @@ namespace ADO_NS
 			if (!Comp) return;
 			if (UFunction* Fn = Comp->FindFunction(FuncName))
 			{
-				Comp->ProcessEvent(Fn, nullptr);
+				if (Fn->ParmsSize == 0 && Fn->GetReturnProperty() == nullptr)
+				{
+					Comp->ProcessEvent(Fn, nullptr);
+				}
 			}
 		}
 
@@ -46,23 +69,14 @@ namespace ADO_NS
 			{
 				return;
 			}
-			// When a UNiagaraComponent is activated right after asset load, ActivateInternal() can defer
-			// with bAwaitingActivationDueToNotReady=true and IsActive()==false until shaders finish compiling.
-			// Ticking once with ForceWaitForCompilationOnActivate=1 (and bAutoActivate temporarily false so
-			// genuinely deactivated emitters cannot self-reactivate) flushes pending compilation synchronously.
-			IConsoleVariable* WaitCompileCVar = IConsoleManager::Get().FindConsoleVariable(TEXT("fx.Niagara.ForceWaitForCompilationOnActivate"));
-			IConsoleVariable* PsoPrecacheCVar = IConsoleManager::Get().FindConsoleVariable(TEXT("r.PSOPrecaching"));
-			const int32 PrevWaitVal = WaitCompileCVar ? WaitCompileCVar->GetInt() : 0;
-			const int32 PrevPsoVal = PsoPrecacheCVar ? PsoPrecacheCVar->GetInt() : 0;
-			if (WaitCompileCVar && PrevWaitVal == 0) WaitCompileCVar->Set(1, ECVF_SetByCode);
-			if (PsoPrecacheCVar && PrevPsoVal != 0) PsoPrecacheCVar->Set(0, ECVF_SetByCode);
+			FScopedIntCVarOverrides ScopedNiagaraCVars(/*bInFlushBeforeAndAfter=*/false);
+			ScopedNiagaraCVars.OverrideIntIf(TEXT("fx.Niagara.ForceWaitForCompilationOnActivate"), 0, 1);
+			ScopedNiagaraCVars.OverrideIntIfNotEqual(TEXT("r.PSOPrecaching"), 0);
 			const bool bPrevAutoActivate = Comp->bAutoActivate;
 			Comp->bAutoActivate = false;
 			ON_SCOPE_EXIT
 			{
 				Comp->bAutoActivate = bPrevAutoActivate;
-				if (WaitCompileCVar && PrevWaitVal == 0) WaitCompileCVar->Set(PrevWaitVal, ECVF_SetByCode);
-				if (PsoPrecacheCVar && PrevPsoVal != 0) PsoPrecacheCVar->Set(PrevPsoVal, ECVF_SetByCode);
 			};
 
 			FAssetCompilingManager::Get().FinishAllCompilation();
@@ -78,21 +92,18 @@ namespace ADO_NS
 		{
 			if (!Comp || TickCount <= 0) return false;
 			UFunction* AdvFn = Comp->FindFunction(TEXT("AdvanceSimulation"));
-			if (!AdvFn) return false;
+			struct FAdvanceSimParams
+			{
+				int32 TickCount;
+				float TickDeltaSeconds;
+			};
+			if (!AdvFn || AdvFn->ParmsSize != sizeof(FAdvanceSimParams) || AdvFn->GetReturnProperty() != nullptr) return false;
 
 			if (bInitialWarmup)
 			{
-				IConsoleVariable* WaitCompileCVar = IConsoleManager::Get().FindConsoleVariable(TEXT("fx.Niagara.ForceWaitForCompilationOnActivate"));
-				IConsoleVariable* PsoPrecacheCVar = IConsoleManager::Get().FindConsoleVariable(TEXT("r.PSOPrecaching"));
-				const int32 PrevWaitVal = WaitCompileCVar ? WaitCompileCVar->GetInt() : 0;
-				const int32 PrevPsoVal = PsoPrecacheCVar ? PsoPrecacheCVar->GetInt() : 0;
-				if (WaitCompileCVar && PrevWaitVal == 0) WaitCompileCVar->Set(1, ECVF_SetByCode);
-				if (PsoPrecacheCVar && PrevPsoVal != 0) PsoPrecacheCVar->Set(0, ECVF_SetByCode);
-				ON_SCOPE_EXIT
-				{
-					if (WaitCompileCVar && PrevWaitVal == 0) WaitCompileCVar->Set(PrevWaitVal, ECVF_SetByCode);
-					if (PsoPrecacheCVar && PrevPsoVal != 0) PsoPrecacheCVar->Set(PrevPsoVal, ECVF_SetByCode);
-				};
+				FScopedIntCVarOverrides ScopedWarmupCVars(/*bInFlushBeforeAndAfter=*/false);
+				ScopedWarmupCVars.OverrideIntIf(TEXT("fx.Niagara.ForceWaitForCompilationOnActivate"), 0, 1);
+				ScopedWarmupCVars.OverrideIntIfNotEqual(TEXT("r.PSOPrecaching"), 0);
 
 				FAssetCompilingManager::Get().FinishAllCompilation();
 				// Solo mode + synchronous ReinitializeSystem guarantees SystemInstanceController initializes immediately
@@ -101,11 +112,6 @@ namespace ADO_NS
 				TryReflectiveVoidCall(Comp, TEXT("ReinitializeSystem"));
 			}
 
-			struct FAdvanceSimParams
-			{
-				int32 TickCount;
-				float TickDeltaSeconds;
-			};
 			FAdvanceSimParams Params{ TickCount, TickDeltaSeconds };
 			Comp->ProcessEvent(AdvFn, &Params);
 			Comp->TickComponent(TickDeltaSeconds, LEVELTICK_All, nullptr);
@@ -155,6 +161,16 @@ namespace ADO_NS
 		}
 		const bool bEmitterActiveAndVisible = VfxComponent->IsVisible() && (!bIsNiagaraLike || VfxComponent->IsActive());
 
+		bool bSavedForceSolo = false;
+		const bool bHasForceSoloState = bIsNiagaraLike && NiagaraVfxInternal::TryReflectiveBoolGetter(VfxComponent, TEXT("GetForceSolo"), bSavedForceSolo);
+		ON_SCOPE_EXIT
+		{
+			if (bHasForceSoloState && !bSavedForceSolo)
+			{
+				NiagaraVfxInternal::TryReflectiveBoolCall(VfxComponent, TEXT("SetForceSolo"), false);
+			}
+		};
+
 		// Warm up live Niagara simulation (~0.33s across 10 ticks so both looping fountains and short bursts peak cleanly)
 		if (bIsNiagaraLike && bEmitterActiveAndVisible)
 		{
@@ -164,30 +180,31 @@ namespace ADO_NS
 
 		const FBoxSphereBounds BSB = VfxComponent->CalcBounds(VfxComponent->GetComponentTransform());
 		const FBox Bounds = BSB.GetBox();
-		const FVector Center = (Bounds.IsValid && Bounds.GetSize().Size() > 1.0) ? Bounds.GetCenter() : VfxComponent->GetComponentLocation();
-		Report.BoundsSpanCm = Bounds.IsValid ? static_cast<float>(Bounds.GetSize().Size()) : 0.0f;
-		Report.bDetectedBoundsExplosion = (!FMath::IsFinite(Report.BoundsSpanCm) || Report.BoundsSpanCm > MaxAllowedBoundsSpanCm);
+		const double RawSpanD = (Bounds.IsValid && !Bounds.Min.ContainsNaN() && !Bounds.Max.ContainsNaN())
+			? Bounds.GetSize().Size()
+			: 0.0;
+		const bool bFiniteBounds = Bounds.IsValid && !Bounds.Min.ContainsNaN() && !Bounds.Max.ContainsNaN() &&
+			FMath::IsFinite(RawSpanD) && !Bounds.GetCenter().ContainsNaN() &&
+			FMath::IsFinite(Bounds.GetCenter().X) && FMath::IsFinite(Bounds.GetCenter().Y) && FMath::IsFinite(Bounds.GetCenter().Z);
+		Report.BoundsSpanCm = bFiniteBounds ? static_cast<float>(RawSpanD) : (Bounds.IsValid ? static_cast<float>(RawSpanD) : 0.0f);
+		Report.bDetectedBoundsExplosion = (!FMath::IsFinite(Report.BoundsSpanCm) || !bFiniteBounds || Report.BoundsSpanCm > MaxAllowedBoundsSpanCm);
 
-		const float SafeSpan = FMath::Clamp(Report.BoundsSpanCm, 80.0f, 1500.0f);
+		const FVector CompLoc = VfxComponent->GetComponentLocation();
+		const FVector SafeFallbackCenter = (!CompLoc.ContainsNaN() && FMath::IsFinite(CompLoc.X) && FMath::IsFinite(CompLoc.Y) && FMath::IsFinite(CompLoc.Z))
+			? CompLoc
+			: FVector::ZeroVector;
+		const FVector Center = (bFiniteBounds && RawSpanD > 1.0 && RawSpanD <= MaxAllowedBoundsSpanCm) ? Bounds.GetCenter() : SafeFallbackCenter;
+		const float SafeSpan = (bFiniteBounds && FMath::IsFinite(Report.BoundsSpanCm))
+			? FMath::Clamp(Report.BoundsSpanCm, 80.0f, 1500.0f)
+			: 200.0f;
 		const FVector CamLoc = Center + FVector(0.0, SafeSpan * 1.9, SafeSpan * 0.25);
 		const FRotator CamRot = (Center - CamLoc).Rotation();
 
 		// UE 5.9 Stateless/Lightweight Niagara emitters defer GPU compute dispatch until main-viewport OnPreInitViews,
 		// which USceneCaptureComponent2D skips. Temporarily raising CPUThreshold forces synchronous CPU-to-GPU buffer
 		// population inside GetDataBuffer so Stateless emitters render identically in offscreen SceneCaptures!
-		IConsoleVariable* StatelessCpuThresh = IConsoleManager::Get().FindConsoleVariable(TEXT("fx.NiagaraStateless.ComputeManager.CPUThreshold"));
-		const int32 PrevStatelessThresh = StatelessCpuThresh ? StatelessCpuThresh->GetInt() : 0;
-		if (StatelessCpuThresh && PrevStatelessThresh < 100000)
-		{
-			StatelessCpuThresh->Set(100000, ECVF_SetByCode);
-		}
-		ON_SCOPE_EXIT
-		{
-			if (StatelessCpuThresh && PrevStatelessThresh < 100000)
-			{
-				StatelessCpuThresh->Set(PrevStatelessThresh, ECVF_SetByCode);
-			}
-		};
+		FScopedIntCVarOverrides ScopedStatelessCVars(/*bInFlushBeforeAndAfter=*/false);
+		ScopedStatelessCVars.OverrideIntIfLess(TEXT("fx.NiagaraStateless.ComputeManager.CPUThreshold"), 100000);
 
 		FAovFrame BgAov, VfxAov0, VfxAov1;
 		if (Session.HasHardwareRhi())
@@ -249,6 +266,17 @@ namespace ADO_NS
 		{
 			for (int32 i = 0; i < TotalPx; ++i)
 			{
+				const bool bHasC1 = VfxAov1.HdrColorPixels.IsValidIndex(i);
+				bool bC1Finite = true;
+				if (bHasC1)
+				{
+					const FLinearColor& C1 = VfxAov1.HdrColorPixels[i];
+					if (!FMath::IsFinite(C1.R) || !FMath::IsFinite(C1.G) || !FMath::IsFinite(C1.B))
+					{
+						++Report.NanOrInfPixelCount;
+						bC1Finite = false;
+					}
+				}
 				const FLinearColor& C0 = VfxAov0.HdrColorPixels[i];
 				if (!FMath::IsFinite(C0.R) || !FMath::IsFinite(C0.G) || !FMath::IsFinite(C0.B))
 				{
@@ -266,15 +294,12 @@ namespace ADO_NS
 					{
 						++OverbrightPx;
 					}
-					if (VfxAov1.HdrColorPixels.IsValidIndex(i))
+					if (bHasC1 && bC1Finite)
 					{
 						const FLinearColor& C1 = VfxAov1.HdrColorPixels[i];
-						if (FMath::IsFinite(C1.R) && FMath::IsFinite(C1.G) && FMath::IsFinite(C1.B))
-						{
-							const double dR = C1.R - C0.R, dG = C1.G - C0.G, dB = C1.B - C0.B;
-							TemporalSqSum += (dR * dR + dG * dG + dB * dB) / 3.0;
-							++TemporalCount;
-						}
+						const double dR = C1.R - C0.R, dG = C1.G - C0.G, dB = C1.B - C0.B;
+						TemporalSqSum += (dR * dR + dG * dG + dB * dB) / 3.0;
+						++TemporalCount;
 					}
 				}
 			}

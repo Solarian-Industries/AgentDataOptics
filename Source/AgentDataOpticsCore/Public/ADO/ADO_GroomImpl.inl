@@ -55,6 +55,9 @@ namespace ADO_NS
 					FTransform LocalToWorld = FTransform::Identity;
 				};
 
+				// Synchronize with render thread before inspecting RT-owned FHairStrandsDeformedResource buffers
+				FlushRenderingCommands();
+
 				TArray<FGroomGroupReadbackReq> Reqs;
 				for (uint32 g = 0; g < NumGroups; ++g)
 				{
@@ -78,15 +81,8 @@ namespace ADO_NS
 							Req.FallbackOffset = Inst->Strands.DeformedResource->GetPositionOffset(FHairStrandsDeformedResource::EFrameType::Current);
 							if (Inst->BindingType == EHairBindingType::Skinning)
 							{
-								const FTransform& SkinnedXf = Inst->GetCurrentLocalToWorld();
-								if (!SkinnedXf.Equals(FTransform::Identity))
-								{
-									Req.LocalToWorld = SkinnedXf;
-								}
-								else if (Inst->DeformedComponent != nullptr)
-								{
-									Req.LocalToWorld = Inst->DeformedComponent->GetComponentTransform();
-								}
+								// SkinningCurrentLocalToWorld is always maintained from the bound mesh (including valid Identity at world origin!)
+								Req.LocalToWorld = Inst->GetCurrentLocalToWorld();
 							}
 							const FRDGExternalBuffer& OffBuf = Inst->Strands.DeformedResource->GetPositionOffsetBuffer(FHairStrandsDeformedResource::EFrameType::Current);
 							if (OffBuf.Buffer.IsValid() && OffBuf.Buffer->GetRHI() != nullptr && OffBuf.Buffer->GetRHI()->GetSize() >= sizeof(FVector4f))
@@ -123,22 +119,33 @@ namespace ADO_NS
 					ENQUEUE_RENDER_COMMAND(ADODataOpticsEnqueueGroomReadback)(
 						[&Reqs, &Readbacks, &ReadbackSizes](FRHICommandListImmediate& RHICmdList)
 						{
+							TArray<FRHITransitionInfo> ToCopy;
+							TArray<FRHITransitionInfo> Restore;
+							auto QueueBuf = [&](FRHIBuffer* Buf, uint32 Bytes, const TCHAR* Name)
+							{
+								if (!Buf || Bytes == 0 || Readbacks.Contains(Buf)) return;
+								ToCopy.Add(FRHITransitionInfo(Buf, ERHIAccess::Unknown, ERHIAccess::CopySrc));
+								Restore.Add(FRHITransitionInfo(Buf, ERHIAccess::CopySrc, ERHIAccess::SRVMask));
+								Readbacks.Add(Buf, MakeUnique<FRHIGPUBufferReadback>(Name));
+								ReadbackSizes.Add(Buf, Bytes);
+							};
 							for (const FGroomGroupReadbackReq& Req : Reqs)
 							{
-								if (Req.PosRhiBuffer && Req.PosBufferBytes > 0 && !Readbacks.Contains(Req.PosRhiBuffer))
+								QueueBuf(Req.PosRhiBuffer, Req.PosBufferBytes, TEXT("ADO_GroomPosRB"));
+								QueueBuf(Req.OffsetRhiBuffer, sizeof(FVector4f), TEXT("ADO_GroomOffRB"));
+							}
+							if (ToCopy.Num() > 0)
+							{
+								RHICmdList.Transition(ToCopy);
+								for (auto& Pair : Readbacks)
 								{
-									TUniquePtr<FRHIGPUBufferReadback> RB = MakeUnique<FRHIGPUBufferReadback>(TEXT("ADO_GroomPosRB"));
-									RB->EnqueueCopy(RHICmdList, Req.PosRhiBuffer, Req.PosBufferBytes);
-									Readbacks.Add(Req.PosRhiBuffer, MoveTemp(RB));
-									ReadbackSizes.Add(Req.PosRhiBuffer, Req.PosBufferBytes);
+									const uint32 Bytes = ReadbackSizes.FindRef(Pair.Key);
+									if (Pair.Key && Pair.Value.IsValid() && Bytes > 0)
+									{
+										Pair.Value->EnqueueCopy(RHICmdList, Pair.Key, Bytes);
+									}
 								}
-								if (Req.OffsetRhiBuffer && !Readbacks.Contains(Req.OffsetRhiBuffer))
-								{
-									TUniquePtr<FRHIGPUBufferReadback> OffRB = MakeUnique<FRHIGPUBufferReadback>(TEXT("ADO_GroomOffRB"));
-									OffRB->EnqueueCopy(RHICmdList, Req.OffsetRhiBuffer, sizeof(FVector4f));
-									Readbacks.Add(Req.OffsetRhiBuffer, MoveTemp(OffRB));
-									ReadbackSizes.Add(Req.OffsetRhiBuffer, sizeof(FVector4f));
-								}
+								RHICmdList.Transition(Restore);
 							}
 						});
 					FlushRenderingCommands();

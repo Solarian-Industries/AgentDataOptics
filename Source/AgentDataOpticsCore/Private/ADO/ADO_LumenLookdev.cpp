@@ -8,6 +8,7 @@
 #include "ADO/ADO_RhiGuards.h"
 
 #include "Components/PrimitiveComponent.h"
+#include "Components/ShapeComponent.h"
 #include "Engine/World.h"
 #include "GameFramework/Actor.h"
 #include "Misc/Paths.h"
@@ -39,7 +40,9 @@ namespace ADO_NS
 		FBox Bounds(ForceInit);
 		for (UPrimitiveComponent* P : RawPrims)
 		{
-			if (!P || !P->IsVisible() || !P->IsRegistered()) continue;
+			if (!P || !P->IsVisible() || !P->IsRegistered() || P->bHiddenInGame || P->IsEditorOnly()) continue;
+			if (Cast<UShapeComponent>(P) != nullptr) continue;
+			if (P->ComponentHasTag(TEXT("ADO_Ignore")) || P->ComponentHasTag(TEXT("PP_Internal_IKRetargetSource"))) continue;
 			Comps.Add(P);
 			if (CheckComponentHasFallbackOrInvalidMaterial(P))
 			{
@@ -49,6 +52,7 @@ namespace ADO_NS
 		}
 		if (Comps.Num() == 0)
 		{
+			Report.FailureCode = TEXT("LUMEN_NO_FOREGROUND_PIXELS");
 			Report.SummaryLog = TEXT("[AgentDataOptics — LumenLookdev] Failed: Actor has no visible primitive components.");
 			return Report;
 		}
@@ -57,15 +61,24 @@ namespace ADO_NS
 		Report.bUsedHardwareRhi = Session.HasHardwareRhi();
 		Session.PrepareFrameForComponents(Comps);
 
-		// Refine bounds from extracted geometry if available
+		// Refine bounds from extracted valid geometry if available (skip invalid/hidden-section (0,0,0) vertices!)
 		TArray<const FActualGpuMeshReadbackData*> Geoms;
+		FBox GeomBounds(ForceInit);
 		for (UPrimitiveComponent* P : Comps)
 		{
 			if (const FActualGpuMeshReadbackData* G = Session.GetOrReadGeometry(P))
 			{
 				Geoms.Add(G);
-				for (const FVector& V : G->WorldPositions) Bounds += V;
+				for (int32 vi = 0; vi < G->WorldPositions.Num(); ++vi)
+				{
+					if (G->ValidSectionVertexMask.IsValidIndex(vi) && !G->ValidSectionVertexMask[vi]) continue;
+					GeomBounds += G->WorldPositions[vi];
+				}
 			}
+		}
+		if (GeomBounds.IsValid)
+		{
+			Bounds = GeomBounds;
 		}
 
 		const FVector Center = Bounds.IsValid ? Bounds.GetCenter() : TargetActor->GetActorLocation();
@@ -124,6 +137,7 @@ namespace ADO_NS
 			IsFg.Init(false, NumPx);
 
 			int32 ViewFgCount = 0;
+			int32 ViewNanCount = 0;
 			int32 CrushedCount = 0;
 			int32 GrazingCount = 0;
 			int32 GrazingGlareCount = 0;
@@ -136,6 +150,7 @@ namespace ADO_NS
 					if (!FMath::IsFinite(Hc.R) || !FMath::IsFinite(Hc.G) || !FMath::IsFinite(Hc.B))
 					{
 						++Report.NanOrInfPixelCount;
+						++ViewNanCount;
 					}
 				}
 				const float D = Aov.DepthPixels.IsValidIndex(i) ? Aov.DepthPixels[i].R : 0.0f;
@@ -183,7 +198,8 @@ namespace ADO_NS
 			Report.GrazingFresnelGlareRatio = FMath::Max(Report.GrazingFresnelGlareRatio, ViewGlare);
 			++Report.EvaluatedViewCount;
 
-			const float ViewScore = ViewGlare * 2.0f + Stats.HdrClippedRatio * 3.0f + Stats.DarkCoalRatio + Stats.BlownWhiteRatio + (Stats.bFallbackDetected ? 10.0f : 0.0f);
+			const float ViewScore = ViewGlare * 2.0f + Stats.HdrClippedRatio * 3.0f + Stats.DarkCoalRatio + Stats.BlownWhiteRatio +
+				(Stats.bFallbackDetected ? 10.0f : 0.0f) + (ViewNanCount > 0 ? (20.0f + static_cast<float>(ViewNanCount) * 0.01f) : 0.0f);
 			if (ViewScore > WorstViewScore)
 			{
 				WorstViewScore = ViewScore;
@@ -224,6 +240,7 @@ namespace ADO_NS
 		else if (Report.bDetectedHdrClipping) Report.FailureCode = TEXT("LUMEN_HDR_HIGHLIGHT_CLIPPING");
 		else if (Report.bDetectedCoalAlbedoTrap) Report.FailureCode = TEXT("LUMEN_COAL_ALBEDO_TRAP");
 		else if (Report.bDetectedSnowAlbedoTrap) Report.FailureCode = TEXT("LUMEN_SNOW_ALBEDO_TRAP");
+		else if (TotalFgCount == 0) Report.FailureCode = TEXT("LUMEN_NO_FOREGROUND_PIXELS");
 
 		Report.bPassed = (TotalFgCount > 0 && Report.FailureCode.IsEmpty());
 

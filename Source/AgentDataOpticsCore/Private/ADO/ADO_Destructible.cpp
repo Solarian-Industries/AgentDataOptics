@@ -15,6 +15,7 @@
 #include "Materials/Material.h"
 #include "Materials/MaterialInterface.h"
 #include "Misc/Paths.h"
+#include "Misc/ScopeExit.h"
 #include "PreviewScene.h"
 #include "RenderingThread.h"
 #include "UObject/GCObjectScopeGuard.h"
@@ -65,7 +66,13 @@ namespace ADO_NS
 		for (int32 m = 1; m < GCComp->GetNumMaterials(); ++m)
 		{
 			UMaterialInterface* Mat = GCComp->GetMaterial(m);
-			if (!Mat || !Mat->GetMaterial() || Mat->GetMaterial() == DefaultSurf || Mat->GetMaterial()->GetName().Contains(TEXT("WorldGridMaterial")))
+			UMaterial* BaseMat = Mat ? Mat->GetMaterial() : nullptr;
+			const bool bIsBad = !BaseMat ||
+				BaseMat == DefaultSurf ||
+				BaseMat->GetName().Contains(TEXT("WorldGridMaterial")) ||
+				BaseMat->GetName().Equals(TEXT("DefaultMaterial"), ESearchCase::IgnoreCase) ||
+				(!BaseMat->bUsedAsSpecialEngineMaterial && !BaseMat->GetUsageByFlag(MATUSAGE_GeometryCollections));
+			if (bIsBad)
 			{
 				Report.bInternalFractureFaceFallbackDetected = true;
 			}
@@ -120,14 +127,20 @@ namespace ADO_NS
 					if (Prim && Prim->IsVisible()) Comps.AddUnique(Prim);
 				}
 			}
-			if (TransientScene.IsValid() && EvalWorld)
+			if (EvalWorld)
 			{
-				// In our isolated transient FPreviewScene, include any spawned ISMPool actors (excluding sky/floor spheres if any)
+				// UE 5.9 UGeometryCollectionISMPoolRenderer hosts its ISMCs on a per-level AISMPoolActor (both in
+				// transient PreviewScenes and in live Editor/PIE levels!). Always include ISMPool actors in the
+				// component's level; restrict the broader GeometryCollection actor match to isolated TransientScene.
+				ULevel* CompLevel = GCComp->GetComponentLevel();
 				for (TActorIterator<AActor> It(EvalWorld); It; ++It)
 				{
 					AActor* Act = *It;
 					if (!Act || Act == GCComp->GetOwner()) continue;
-					if (Act->GetClass()->GetName().Contains(TEXT("ISMPool")) || Act->GetClass()->GetName().Contains(TEXT("GeometryCollection")))
+					const FString ClsName = Act->GetClass()->GetName();
+					const bool bIsIsmPool = ClsName.Contains(TEXT("ISMPool")) && (!CompLevel || Act->GetLevel() == CompLevel);
+					const bool bIsTransientGc = TransientScene.IsValid() && ClsName.Contains(TEXT("GeometryCollection"));
+					if (bIsIsmPool || bIsTransientGc)
 					{
 						TInlineComponentArray<UPrimitiveComponent*> PoolPrims(Act);
 						for (UPrimitiveComponent* Prim : PoolPrims)
@@ -143,6 +156,14 @@ namespace ADO_NS
 		FAovFrame IntactAov, WokenAov;
 		if (Session.HasHardwareRhi())
 		{
+			const bool bPrevForceBroken = GCComp->IsForceBrokenForCustomRenderer();
+			ON_SCOPE_EXIT
+			{
+				GCComp->ForceBrokenForCustomRenderer(bPrevForceBroken);
+				if (EvalWorld) EvalWorld->SendAllEndOfFrameUpdates();
+				FlushRenderingCommands();
+			};
+
 			GCComp->ForceBrokenForCustomRenderer(false);
 			GCComp->TickComponent(0.016f, LEVELTICK_All, nullptr);
 			if (EvalWorld) EvalWorld->SendAllEndOfFrameUpdates();
@@ -157,10 +178,6 @@ namespace ADO_NS
 			FlushRenderingCommands();
 			const TArray<UPrimitiveComponent*> BrokenComps = CollectGcRenderComponents();
 			Session.CaptureAovFrame(BrokenComps, CamLoc, CamRot, /*bOrtho=*/false, FovDeg, /*bBase=*/true, /*bHdr=*/true, WokenAov);
-
-			GCComp->ForceBrokenForCustomRenderer(false);
-			if (EvalWorld) EvalWorld->SendAllEndOfFrameUpdates();
-			FlushRenderingCommands();
 		}
 		else
 		{

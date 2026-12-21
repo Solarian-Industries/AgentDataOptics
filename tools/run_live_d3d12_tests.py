@@ -71,6 +71,10 @@ def main() -> int:
         gui_exe = ue_cmd.with_name("UnrealEditor.exe")
         if gui_exe.is_file():
             ue_cmd = gui_exe
+    elif (not use_editor_mode) and ue_cmd.name.lower() == "unrealeditor.exe":
+        cmd_exe = ue_cmd.with_name("UnrealEditor-Cmd.exe")
+        if cmd_exe.is_file():
+            ue_cmd = cmd_exe
     suite_script = (Path(__file__).resolve().parent / "ue_live_d3d12_optics_suite.py").resolve()
     if not suite_script.is_file():
         print(f"ERROR: suite script missing: {suite_script}", file=sys.stderr)
@@ -81,14 +85,18 @@ def main() -> int:
     report_path = out_dir / "live_d3d12_report.json"
     if report_path.exists():
         report_path.unlink()
+    # Remove stale PNGs from previous runs so _png_ok() cannot pass on leftover files
+    for stale_png in out_dir.glob("*.png"):
+        stale_png.unlink()
 
     # Forward slashes avoid UE -script="\u..." Unicode escape bug on Windows paths.
     script_arg = suite_script.as_posix()
     env = dict(os.environ)
     env["ADO_LIVE_TEST_OUT_DIR"] = out_dir.as_posix()
+    env["ADO_LIVE_TEST_MODE"] = "editor" if use_editor_mode else "commandlet"
     if use_editor_mode:
         env["ADO_LIVE_TEST_QUIT_EDITOR"] = "1"
-        cmd = [
+        raw_args = [
             str(ue_cmd),
             str(uproject),
             "/Engine/Maps/Entry",
@@ -97,14 +105,13 @@ def main() -> int:
             "-NoSplash",
             "-NoSound",
             "-NoPause",
-            f"-ExecutePythonScript={script_arg}",
         ]
+        script_flag = f'-ExecutePythonScript="{script_arg}"'
     else:
-        cmd = [
+        raw_args = [
             str(ue_cmd),
             str(uproject),
             "-run=pythonscript",
-            f"-script={script_arg}",
             "-AllowCommandletRendering",
             "-DDC-ForceMemoryCache",
             "-Unattended",
@@ -112,20 +119,36 @@ def main() -> int:
             "-NoSound",
             "-NoLogTimes",
         ]
+        script_flag = f'-script="{script_arg}"'
+
+    # On Windows, UE 5.9's -ExecutePythonScript= / -script= parser requires quotes immediately AFTER '='
+    # when the path has spaces (list2cmdline would instead emit "-ExecutePythonScript=C:/With Space/..."!).
+    if os.name == "nt":
+        run_cmd: list[str] | str = subprocess.list2cmdline(raw_args) + " " + script_flag
+    else:
+        run_cmd = raw_args + [f"-ExecutePythonScript={script_arg}" if use_editor_mode else f"-script={script_arg}"]
 
     print(f"[AgentDataOptics Live GPU] UE: {ue_cmd}")
     print(f"[AgentDataOptics Live GPU] Project: {uproject}")
     print(f"[AgentDataOptics Live GPU] OutDir: {out_dir}")
-    proc = subprocess.run(
-        cmd,
-        env=env,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        timeout=args.timeout,
-    )
     log_path = out_dir / "ue_live_d3d12_stdout.log"
+    try:
+        proc = subprocess.run(
+            run_cmd,
+            env=env,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=args.timeout,
+        )
+    except subprocess.TimeoutExpired as exc:
+        out_txt = exc.stdout.decode("utf-8", errors="replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
+        err_txt = exc.stderr.decode("utf-8", errors="replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")
+        log_path.write_text(out_txt[-250000:] + "\n--- STDERR (TIMEOUT) ---\n" + err_txt[-50000:], encoding="utf-8")
+        print(f"FAIL: UE timed out after {args.timeout}s. Partial log saved to {log_path}", file=sys.stderr)
+        return 1
+
     log_path.write_text(
         proc.stdout[-250000:] + "\n--- STDERR ---\n" + proc.stderr[-50000:],
         encoding="utf-8",
@@ -141,7 +164,7 @@ def main() -> int:
     rep = json.loads(report_path.read_text(encoding="utf-8"))
     print(
         f"\n=== AgentDataOptics Live GPU Report (UE {rep.get('engine_version')} | RHI={rep.get('rhi_name')} "
-        f"| HardwareRHI={rep.get('hardware_rhi_available')}) ==="
+        f"| HardwareRHI={rep.get('hardware_rhi_available')} | UE_RC={proc.returncode}) ==="
     )
     for t in rep.get("tests", []):
         tag = "PASS" if t.get("passed") else "FAIL"
@@ -154,8 +177,10 @@ def main() -> int:
 
     passed_n = sum(1 for t in rep.get("tests", []) if t.get("passed"))
     total_n = len(rep.get("tests", []))
-    ok = bool(rep.get("all_passed")) and bool(rep.get("hardware_rhi_available"))
-    print(f"\nSUMMARY: {passed_n}/{total_n} passed | overall={'PASS' if ok else 'FAIL'} | report={report_path}")
+    ok = (proc.returncode == 0) and bool(rep.get("all_passed")) and bool(rep.get("hardware_rhi_available"))
+    if proc.returncode != 0:
+        print(f"FAIL: UE exited with non-zero return code {proc.returncode} (see {log_path})", file=sys.stderr)
+    print(f"\nSUMMARY: {passed_n}/{total_n} passed | rc={proc.returncode} | overall={'PASS' if ok else 'FAIL'} | report={report_path}")
     return 0 if ok else 1
 
 

@@ -78,7 +78,8 @@ namespace ADO_NS
 					const double Bound = FMath::Max(0.0, static_cast<double>(r) * CellSizeCm);
 					if (BestD2 <= Bound * Bound) break;
 				}
-				if (BestD2 >= 1.0e17)
+				const double MaxBound = FMath::Max(0.0, static_cast<double>(MaxRadius) * CellSizeCm);
+				if (BestD2 > MaxBound * MaxBound)
 				{
 					for (const FVector& P : Points)
 					{
@@ -105,8 +106,11 @@ namespace ADO_NS
 		int32 FaceRoiResolution)
 	{
 		FContourAndSymmetryReport Report;
+		Report.bPass1VisualSanityClean = false;
+		Report.BilateralSilhouetteOverlapIoU = 0.0f;
 		if (!TargetActorOrComponentOrAsset)
 		{
+			Report.DetectedSanityAnomalies.Add(TEXT("Target is null."));
 			Report.SummaryLog = TEXT("[AgentDataOptics — Contour & Symmetry] Failed: Target is null.");
 			return Report;
 		}
@@ -187,6 +191,7 @@ namespace ADO_NS
 
 		if (Comps.Num() == 0)
 		{
+			Report.DetectedSanityAnomalies.Add(TEXT("No evaluable mesh components found."));
 			Report.SummaryLog = TEXT("[AgentDataOptics — Contour & Symmetry] No evaluable mesh components found.");
 			return Report;
 		}
@@ -218,6 +223,7 @@ namespace ADO_NS
 		}
 		if (!Bounds.IsValid)
 		{
+			Report.DetectedSanityAnomalies.Add(TEXT("Invalid mesh bounds."));
 			Report.SummaryLog = TEXT("[AgentDataOptics — Contour & Symmetry] Invalid mesh bounds.");
 			return Report;
 		}
@@ -227,37 +233,50 @@ namespace ADO_NS
 		FVector ForwardAxis = FVector::RightVector;
 		FVector HeadWorldLocation = FVector::ZeroVector;
 		bool bHasHeadBone = false;
+		bool bResolvedClavicles = false;
+		bool bResolvedFallbackSkel = false;
 
 		for (UPrimitiveComponent* C : Comps)
 		{
 			if (USkeletalMeshComponent* SkelC = Cast<USkeletalMeshComponent>(C))
 			{
-				const int32 LIdx = SkelC->GetBoneIndex(TEXT("clavicle_l"));
-				const int32 RIdx = SkelC->GetBoneIndex(TEXT("clavicle_r"));
-				if (LIdx != INDEX_NONE && RIdx != INDEX_NONE)
+				if (!bResolvedClavicles)
 				{
-					FVector Lat = SkelC->GetBoneLocation(TEXT("clavicle_l"), EBoneSpaces::WorldSpace)
-						- SkelC->GetBoneLocation(TEXT("clavicle_r"), EBoneSpaces::WorldSpace);
-					Lat.Z = 0.0;
-					if (Lat.Normalize())
+					const int32 LIdx = SkelC->GetBoneIndex(TEXT("clavicle_l"));
+					const int32 RIdx = SkelC->GetBoneIndex(TEXT("clavicle_r"));
+					if (LIdx != INDEX_NONE && RIdx != INDEX_NONE)
 					{
-						LateralAxis = Lat;
-						ForwardAxis = FVector::CrossProduct(UpAxis, LateralAxis).GetSafeNormal();
+						FVector Lat = SkelC->GetBoneLocation(TEXT("clavicle_l"), EBoneSpaces::WorldSpace)
+							- SkelC->GetBoneLocation(TEXT("clavicle_r"), EBoneSpaces::WorldSpace);
+						Lat.Z = 0.0;
+						if (Lat.Normalize())
+						{
+							LateralAxis = Lat;
+							ForwardAxis = FVector::CrossProduct(UpAxis, LateralAxis).GetSafeNormal();
+							bResolvedClavicles = true;
+						}
+					}
+					else if (!bResolvedFallbackSkel)
+					{
+						const FQuat Rot = SkelC->GetComponentQuat();
+						LateralAxis = Rot.RotateVector(FVector::ForwardVector).GetSafeNormal();
+						ForwardAxis = Rot.RotateVector(FVector::RightVector).GetSafeNormal();
+						bResolvedFallbackSkel = true;
 					}
 				}
-				else
+				if (!bHasHeadBone)
 				{
-					const FQuat Rot = SkelC->GetComponentQuat();
-					LateralAxis = Rot.RotateVector(FVector::ForwardVector).GetSafeNormal();
-					ForwardAxis = Rot.RotateVector(FVector::RightVector).GetSafeNormal();
+					const int32 HeadIdx = SkelC->GetBoneIndex(TEXT("head"));
+					if (HeadIdx != INDEX_NONE)
+					{
+						HeadWorldLocation = SkelC->GetBoneLocation(TEXT("head"), EBoneSpaces::WorldSpace);
+						bHasHeadBone = true;
+					}
 				}
-				const int32 HeadIdx = SkelC->GetBoneIndex(TEXT("head"));
-				if (HeadIdx != INDEX_NONE)
+				if (bResolvedClavicles && bHasHeadBone)
 				{
-					HeadWorldLocation = SkelC->GetBoneLocation(TEXT("head"), EBoneSpaces::WorldSpace);
-					bHasHeadBone = true;
+					break;
 				}
-				break;
 			}
 		}
 
@@ -289,7 +308,9 @@ namespace ADO_NS
 
 		// 1. 2D Front/Side cross-section silhouette metrics + bilateral depth/normal symmetry
 		TArray<bool> AnomalyMask;
-		if (FrontAov.DepthPixels.Num() == SafeRes * SafeRes && SideAov.DepthPixels.Num() == SafeRes * SafeRes)
+		const int32 ExpectedPx = SafeRes * SafeRes;
+		if (FrontAov.DepthPixels.Num() == ExpectedPx && FrontAov.NormalPixels.Num() == ExpectedPx &&
+			SideAov.DepthPixels.Num() == ExpectedPx)
 		{
 			const float CmPerPx = OrthoWidth / static_cast<float>(SafeRes);
 			int32 MinFgRow = SafeRes, MaxFgRow = -1;
@@ -360,9 +381,9 @@ namespace ADO_NS
 				int32 SymCount = 0;
 				int32 UnionFg = 0;
 				int32 IntersectFg = 0;
-				int32 MidX = SafeRes / 2;
+				double CentroidX = (static_cast<double>(SafeRes) - 1.0) * 0.5;
 
-				// Center MidX to the foreground X centroid so off-center assets don't false-fail
+				// Center CentroidX continuously on foreground X centroid (avoids 1px rounding shift on even resolutions!)
 				double SumX = 0.0;
 				int32 CntX = 0;
 				for (int32 y = MinFgRow; y <= MaxFgRow; ++y)
@@ -371,12 +392,16 @@ namespace ADO_NS
 					{
 						if (IsValidFg(FrontAov.DepthPixels[y * SafeRes + x].R))
 						{
-							SumX += x;
+							SumX += static_cast<double>(x);
 							++CntX;
 						}
 					}
 				}
-				if (CntX > 0) MidX = FMath::Clamp(FMath::RoundToInt(SumX / static_cast<double>(CntX)), 1, SafeRes - 2);
+				if (CntX > 0)
+				{
+					CentroidX = FMath::Clamp(SumX / static_cast<double>(CntX), 1.0, static_cast<double>(SafeRes) - 2.0);
+				}
+				const int32 MaxLeftX = FMath::FloorToInt(CentroidX);
 
 				for (int32 y = MinFgRow; y <= MaxFgRow; ++y)
 				{
@@ -410,13 +435,21 @@ namespace ADO_NS
 						}
 					}
 
-					for (int32 x = 0; x < MidX; ++x)
+					TArray<bool> VisitedRight;
+					VisitedRight.Init(false, SafeRes);
+					for (int32 x = 0; x <= MaxLeftX; ++x)
 					{
-						const int32 MirrorX = 2 * MidX - x;
-						if (MirrorX < 0 || MirrorX >= SafeRes) continue;
+						const int32 MirrorX = FMath::RoundToInt(2.0 * CentroidX - static_cast<double>(x));
 						const int32 IdxL = y * SafeRes + x;
-						const int32 IdxR = y * SafeRes + MirrorX;
 						const bool bL = IsValidFg(FrontAov.DepthPixels[IdxL].R);
+						if (MirrorX < 0 || MirrorX >= SafeRes)
+						{
+							if (bL) ++UnionFg;
+							continue;
+						}
+						if (MirrorX == x) continue;
+						VisitedRight[MirrorX] = true;
+						const int32 IdxR = y * SafeRes + MirrorX;
 						const bool bR = IsValidFg(FrontAov.DepthPixels[IdxR].R);
 						if (!bL && !bR) continue;
 						++UnionFg;
@@ -443,6 +476,13 @@ namespace ADO_NS
 								NormAngSum += Ang;
 							}
 							++SymCount;
+						}
+					}
+					for (int32 rx = MaxLeftX + 1; rx < SafeRes; ++rx)
+					{
+						if (!VisitedRight[rx] && IsValidFg(FrontAov.DepthPixels[y * SafeRes + rx].R))
+						{
+							++UnionFg;
 						}
 					}
 				}
@@ -520,23 +560,34 @@ namespace ADO_NS
 						}
 
 						TArray<int32> PeakCols;
-						const int32 SpanW = MaxFgX - MinFgX;
-						const int32 CoreMinX = MinFgX + FMath::Max(2, FMath::RoundToInt(SpanW * 0.10f));
-						const int32 CoreMaxX = MaxFgX - FMath::Max(2, FMath::RoundToInt(SpanW * 0.10f));
+						// Isolate the central contiguous torso segment around CentroidX so separated A/T-pose arms don't count as extra chest peaks
+						const int32 RawMidX = FMath::Clamp(FMath::RoundToInt(CentroidX), MinFgX, MaxFgX);
+						int32 TorsoMinX = MinFgX;
+						int32 TorsoMaxX = MaxFgX;
+						if (ValidCol[RawMidX])
+						{
+							TorsoMinX = RawMidX;
+							while (TorsoMinX > MinFgX && ValidCol[TorsoMinX - 1]) --TorsoMinX;
+							TorsoMaxX = RawMidX;
+							while (TorsoMaxX < MaxFgX && ValidCol[TorsoMaxX + 1]) ++TorsoMaxX;
+						}
+						const int32 SpanW = TorsoMaxX - TorsoMinX;
+						const int32 CoreMinX = TorsoMinX + FMath::Max(2, FMath::RoundToInt(SpanW * 0.10f));
+						const int32 CoreMaxX = TorsoMaxX - FMath::Max(2, FMath::RoundToInt(SpanW * 0.10f));
 
 						for (int32 x = CoreMinX + 2; x <= CoreMaxX - 2; ++x)
 						{
-							if (!ValidCol[x]) continue;
+							if (!ValidCol[x] || !ValidCol[x - 1] || !ValidCol[x + 1] || !ValidCol[x - 2] || !ValidCol[x + 2]) continue;
 							const float V = Smooth[x];
 							if (V >= Smooth[x - 1] && V >= Smooth[x + 1] && (V > Smooth[x - 2] || V > Smooth[x + 2]))
 							{
 								float LeftMin = V, RightMin = V;
-								for (int32 lx = x - 1; lx >= MinFgX && ValidCol[lx]; --lx)
+								for (int32 lx = x - 1; lx >= TorsoMinX && ValidCol[lx]; --lx)
 								{
 									LeftMin = FMath::Min(LeftMin, Smooth[lx]);
 									if (Smooth[lx] > V + 1.0f) break;
 								}
-								for (int32 rx = x + 1; rx <= MaxFgX && ValidCol[rx]; ++rx)
+								for (int32 rx = x + 1; rx <= TorsoMaxX && ValidCol[rx]; ++rx)
 								{
 									RightMin = FMath::Min(RightMin, Smooth[rx]);
 									if (Smooth[rx] > V + 1.0f) break;
@@ -557,7 +608,7 @@ namespace ADO_NS
 						}
 						Band.DetectedProminentPeakCount = PeakCols.Num();
 
-						const int32 BandMidX = (MinFgX + MaxFgX) / 2;
+						const int32 BandMidX = (TorsoMinX + TorsoMaxX) / 2;
 						float LeftPeakVal = -1.0e9f, RightPeakVal = -1.0e9f;
 						for (int32 x = CoreMinX; x < BandMidX; ++x) if (ValidCol[x]) LeftPeakVal = FMath::Max(LeftPeakVal, Smooth[x]);
 						for (int32 x = BandMidX + 1; x <= CoreMaxX; ++x) if (ValidCol[x]) RightPeakVal = FMath::Max(RightPeakVal, Smooth[x]);
@@ -566,8 +617,8 @@ namespace ADO_NS
 							Band.CentralValleyDepthMm = FMath::Min(LeftPeakVal, RightPeakVal) - Smooth[BandMidX];
 						}
 
-						const int32 FlatMinX = MinFgX + FMath::RoundToInt(SpanW * 0.20f);
-						const int32 FlatMaxX = MaxFgX - FMath::RoundToInt(SpanW * 0.20f);
+						const int32 FlatMinX = FMath::Max(2, TorsoMinX + FMath::RoundToInt(SpanW * 0.20f));
+						const int32 FlatMaxX = FMath::Min(SafeRes - 3, TorsoMaxX - FMath::RoundToInt(SpanW * 0.20f));
 						int32 FlatCount = 0, FlatTotal = 0;
 						float PeakBandVal = -1.0e9f, MinBandVal = 1.0e9f;
 						for (int32 x = FlatMinX; x <= FlatMaxX; ++x)
@@ -639,11 +690,21 @@ namespace ADO_NS
 				}
 				Report.bPass1VisualSanityClean = (Report.DetectedSanityAnomalies.Num() == 0);
 			}
+			else
+			{
+				Report.DetectedSanityAnomalies.Add(TEXT("No foreground pixels rendered in Front orthographic AOV."));
+			}
+		}
+		else
+		{
+			Report.DetectedSanityAnomalies.Add(TEXT("Front/Side orthographic AOV capture failed."));
 		}
 
-		// 2. NEW True 3D Mirrored-Surface Symmetry + Face Laplacian Roughness (catches melted/lumpy/asymmetric 3D faces!)
-		TArray<FVector> AllSampledPoints;
-		TArray<bool> SampledIsFace;
+		// 2. True 3D Mirrored-Surface Symmetry + Face Laplacian Roughness
+		// Build the reference spatial hash over ALL valid vertices (never decimate the reference cloud!),
+		// and stride only the query loop so perfectly symmetric high-poly meshes never suffer stride error.
+		TArray<FVector> AllReferencePoints;
+		TArray<bool> AllReferenceIsFace;
 		FBox FaceBounds(ForceInit);
 		const double TotalHeightCm = FMath::Max(Size.Z, 20.0);
 		const double FaceMinZ = Bounds.Min.Z + TotalHeightCm * 0.82;
@@ -651,47 +712,48 @@ namespace ADO_NS
 		for (const FActualGpuMeshReadbackData* G : Geoms)
 		{
 			if (!G || G->WorldPositions.Num() == 0) continue;
-			const int32 Step = FMath::Max(1, G->WorldPositions.Num() / 12000);
-			for (int32 v = 0; v < G->WorldPositions.Num(); v += Step)
+			AllReferencePoints.Reserve(AllReferencePoints.Num() + G->WorldPositions.Num());
+			AllReferenceIsFace.Reserve(AllReferenceIsFace.Num() + G->WorldPositions.Num());
+			for (int32 v = 0; v < G->WorldPositions.Num(); ++v)
 			{
 				if (G->ValidSectionVertexMask.IsValidIndex(v) && !G->ValidSectionVertexMask[v]) continue;
 				const FVector& P = G->WorldPositions[v];
-				AllSampledPoints.Add(P);
+				AllReferencePoints.Add(P);
 				const bool bIsFace = bHasHeadBone
 					? (FVector::DistSquared(P, HeadWorldLocation) <= FMath::Square(TotalHeightCm * 0.14))
 					: (P.Z >= FaceMinZ);
-				SampledIsFace.Add(bIsFace);
+				AllReferenceIsFace.Add(bIsFace);
 				if (bIsFace) FaceBounds += P;
 			}
 		}
 
-		if (AllSampledPoints.Num() >= 16)
+		if (AllReferencePoints.Num() >= 16)
 		{
-			// Compute median/mean sagittal plane center along LateralAxis
 			double SumLat = 0.0;
-			for (const FVector& P : AllSampledPoints)
+			for (const FVector& P : AllReferencePoints)
 			{
 				SumLat += FVector::DotProduct(P - Center, LateralAxis);
 			}
-			const FVector SymOrigin = Center + LateralAxis * (SumLat / static_cast<double>(AllSampledPoints.Num()));
+			const FVector SymOrigin = Center + LateralAxis * (SumLat / static_cast<double>(AllReferencePoints.Num()));
 
 			ContourInternal::FPointHashGrid Grid;
-			Grid.Build(AllSampledPoints, FMath::Clamp(MaxSpan / 48.0, 1.0, 5.0));
+			Grid.Build(AllReferencePoints, FMath::Clamp(MaxSpan / 48.0, 1.0, 5.0));
 
+			const int32 QueryStep = FMath::Max(1, AllReferencePoints.Num() / 12000);
 			TArray<float> AllDistsMm;
 			TArray<float> FaceDistsMm;
-			AllDistsMm.Reserve(AllSampledPoints.Num());
+			AllDistsMm.Reserve((AllReferencePoints.Num() + QueryStep - 1) / QueryStep);
 			double SqSum = 0.0;
 
-			for (int32 i = 0; i < AllSampledPoints.Num(); ++i)
+			for (int32 i = 0; i < AllReferencePoints.Num(); i += QueryStep)
 			{
-				const FVector& P = AllSampledPoints[i];
+				const FVector& P = AllReferencePoints[i];
 				const double Lat = FVector::DotProduct(P - SymOrigin, LateralAxis);
 				const FVector Mirrored = P - 2.0 * Lat * LateralAxis;
 				const float DistMm = static_cast<float>(Grid.QueryNearestDistCm(Mirrored) * 10.0);
 				AllDistsMm.Add(DistMm);
 				SqSum += static_cast<double>(DistMm) * static_cast<double>(DistMm);
-				if (SampledIsFace[i])
+				if (AllReferenceIsFace[i])
 				{
 					FaceDistsMm.Add(DistMm);
 				}
@@ -731,6 +793,7 @@ namespace ADO_NS
 					static_cast<int32>(G->Indices[t + 1]),
 					static_cast<int32>(G->Indices[t + 2])
 				};
+				if (!G->WorldPositions.IsValidIndex(V[0]) || !G->WorldPositions.IsValidIndex(V[1]) || !G->WorldPositions.IsValidIndex(V[2])) continue;
 				if (!IsFaceVert(V[0]) && !IsFaceVert(V[1]) && !IsFaceVert(V[2])) continue;
 				for (int32 e = 0; e < 3; ++e)
 				{

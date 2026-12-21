@@ -8,6 +8,8 @@
 #include "Components/SkeletalMeshComponent.h"
 #include "Engine/World.h"
 #include "Misc/Paths.h"
+#include "Misc/ScopeExit.h"
+#include "RenderingThread.h"
 #include "UObject/GCObjectScopeGuard.h"
 
 namespace ADO_NS
@@ -242,19 +244,28 @@ namespace ADO_NS
 			FVector Hits[3];
 			int32 HitCount = 0;
 
+			auto AddUniqueHit = [&](const FVector& Cand)
+			{
+				for (int32 i = 0; i < HitCount; ++i)
+				{
+					if (FVector::DistSquared(Hits[i], Cand) <= 1.0e-8) return;
+				}
+				if (HitCount < 3) Hits[HitCount++] = Cand;
+			};
+
 			for (int32 e = 0; e < 3; ++e)
 			{
 				const int32 n = (e + 1) % 3;
 				const double a = Ds[e];
 				const double b = Ds[n];
-				if ((a >= 0.0 && b < 0.0) || (a < 0.0 && b >= 0.0))
+				if ((a > 0.0 && b < 0.0) || (a < 0.0 && b > 0.0))
 				{
 					const double t = a / (a - b);
-					if (HitCount < 3) Hits[HitCount++] = FMath::Lerp(Pts[e], Pts[n], t);
+					AddUniqueHit(FMath::Lerp(Pts[e], Pts[n], t));
 				}
 				else if (FMath::Abs(a) < 1.0e-5)
 				{
-					if (HitCount < 3) Hits[HitCount++] = Pts[e];
+					AddUniqueHit(Pts[e]);
 				}
 			}
 
@@ -662,7 +673,16 @@ namespace ADO_NS
 		}
 
 		const FVector BodyCenter = BodyBounds.GetCenter();
-		const double TorsoHalfWidth = FMath::Max(BodyBounds.GetSize().X * 0.28, 12.0);
+		double MinBodyLat = DBL_MAX, MaxBodyLat = -DBL_MAX;
+		for (int32 i = 0; i < BodyGeom->WorldPositions.Num(); ++i)
+		{
+			if (BodyGeom->ValidSectionVertexMask.IsValidIndex(i) && !BodyGeom->ValidSectionVertexMask[i]) continue;
+			const double Lat = FVector::DotProduct(BodyGeom->WorldPositions[i] - BodyCenter, LateralAxis);
+			MinBodyLat = FMath::Min(MinBodyLat, Lat);
+			MaxBodyLat = FMath::Max(MaxBodyLat, Lat);
+		}
+		const double BodyLatSpan = (MaxBodyLat > MinBodyLat) ? (MaxBodyLat - MinBodyLat) : BodyBounds.GetSize().X;
+		const double TorsoHalfWidth = FMath::Max(BodyLatSpan * 0.28, 12.0);
 		const double BodyMinZ = BodyBounds.Min.Z;
 
 		enum EZoneIdx : int32
@@ -817,7 +837,12 @@ namespace ADO_NS
 
 		// Determine verdict & actionable failure code
 		const bool bHasPoke = (Report.TotalPokeThroughVertexCount > 0);
-		if (Report.bDetectedFloatingGarment && bHasPoke)
+		if (BodyGrid.Tris.Num() == 0 || Report.ZoneMetrics.Num() == 0)
+		{
+			Report.bPassed = false;
+			Report.FailureCode = TEXT("GARMENT_NO_EVALUATED_GEOMETRY");
+		}
+		else if (Report.bDetectedFloatingGarment && bHasPoke)
 		{
 			Report.bPassed = false;
 			Report.FailureCode = TEXT("GARMENT_FLOATING_AND_POKE_THROUGH");
@@ -928,17 +953,19 @@ namespace ADO_NS
 		};
 		auto ExtractMeanSkirtZ = [](UPrimitiveComponent* Comp, const FBox& BodyBounds, float& OutMeanZCm) -> bool
 		{
-			FActualGpuMeshReadbackData G;
-			if (!ExtractActualWorldGeometryForPrimitive(Comp, G) || G.WorldPositions.Num() == 0) return false;
+			FCaptureSession SkirtSession(Comp->GetWorld(), 128);
+			SkirtSession.PrepareFrameForComponents({ Comp });
+			const FActualGpuMeshReadbackData* G = SkirtSession.GetOrReadGeometry(Comp);
+			if (!G || G->WorldPositions.Num() == 0) return false;
 			const double ThresholdZ = BodyBounds.Min.Z + BodyBounds.GetSize().Z * 0.45;
 			double SumZ = 0.0;
 			int32 Cnt = 0;
-			for (int32 i = 0; i < G.WorldPositions.Num(); ++i)
+			for (int32 i = 0; i < G->WorldPositions.Num(); ++i)
 			{
-				if (G.ValidSectionVertexMask.IsValidIndex(i) && !G.ValidSectionVertexMask[i]) continue;
-				if (G.WorldPositions[i].Z <= ThresholdZ)
+				if (G->ValidSectionVertexMask.IsValidIndex(i) && !G->ValidSectionVertexMask[i]) continue;
+				if (G->WorldPositions[i].Z <= ThresholdZ)
 				{
-					SumZ += G.WorldPositions[i].Z;
+					SumZ += G->WorldPositions[i].Z;
 					++Cnt;
 				}
 			}
@@ -956,11 +983,42 @@ namespace ADO_NS
 		const float SafeDt = FMath::Clamp(StepDeltaSec, 1.0f / 240.0f, 1.0f / 15.0f);
 		if (UWorld* World = ClothComponent->GetWorld())
 		{
+			USkeletalMeshComponent* SkelCloth = Cast<USkeletalMeshComponent>(ClothComponent);
+			const bool bPrevUpdateClothInEditor = SkelCloth ? SkelCloth->GetUpdateClothInEditor() : false;
+			if (SkelCloth)
+			{
+				SkelCloth->SetUpdateClothInEditor(true);
+			}
+			ON_SCOPE_EXIT
+			{
+				if (SkelCloth)
+				{
+					SkelCloth->SetUpdateClothInEditor(bPrevUpdateClothInEditor);
+				}
+			};
+
 			for (int32 s = 0; s < SafeSteps; ++s)
 			{
-				ClothComponent->TickComponent(SafeDt, LEVELTICK_All, nullptr);
+				if (SkelCloth && SkelCloth->GetClothingSimulationInteractor() != nullptr)
+				{
+					SkelCloth->TickClothing(SafeDt, SkelCloth->ClothTickFunction);
+					SkelCloth->WaitForExistingParallelClothSimulation_GameThread();
+					SkelCloth->MarkRenderDynamicDataDirty();
+				}
+				else
+				{
+					ClothComponent->TickComponent(SafeDt, LEVELTICK_All, nullptr);
+					ClothComponent->MarkRenderDynamicDataDirty();
+				}
 				World->SendAllEndOfFrameUpdates();
 			}
+			// Ensure any async ChaosClothComponent simulation task completes before readback
+			if (!SkelCloth && SafeSteps > 0)
+			{
+				ClothComponent->TickComponent(0.0f, LEVELTICK_All, nullptr);
+				World->SendAllEndOfFrameUpdates();
+			}
+			FlushRenderingCommands();
 		}
 		Report.SimulatedSubsteps = SafeSteps;
 

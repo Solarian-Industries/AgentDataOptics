@@ -86,7 +86,8 @@ namespace ADO_NS
 					const double Bound = FMath::Max(0.0, static_cast<double>(r) * CellSizeCm);
 					if (BestIdx != INDEX_NONE && BestD2 <= Bound * Bound) break;
 				}
-				if (BestIdx == INDEX_NONE)
+				const double MaxBound = FMath::Max(0.0, static_cast<double>(MaxRadius) * CellSizeCm);
+				if (BestIdx == INDEX_NONE || BestD2 > MaxBound * MaxBound)
 				{
 					for (int32 i = 0; i < Points.Num(); ++i)
 					{
@@ -179,6 +180,31 @@ namespace ADO_NS
 			}
 
 			const FTransform CompXf = TargetComponent->GetComponentTransform();
+			FMatrix TrackMatrix = FMatrix::Identity;
+			{
+				// Safely query UGeometryCacheTrack::MatrixSamples only when populated (UpdateMatrixData indexes MatrixSamples unchecked when empty!)
+				FResourceSizeEx MatrixResSize(EResourceSizeMode::Exclusive);
+				Track->UGeometryCacheTrack::GetResourceSizeEx(MatrixResSize);
+				if (MatrixResSize.GetDedicatedSystemMemoryBytes() >= static_cast<SIZE_T>(sizeof(FMatrix)))
+				{
+					float MatrixQueryTime = SampleTimeSec;
+					if (SampleIndex >= 0 && SampleTimeSec <= 0.0f)
+					{
+						const int32 StartF = GroundTruthCache->GetStartFrame();
+						const int32 EndF = GroundTruthCache->GetEndFrame();
+						const float Dur = Track->GetDuration();
+						if (EndF > StartF && Dur > 0.0f)
+						{
+							MatrixQueryTime = Dur * static_cast<float>(SampleIndex - StartF) / static_cast<float>(EndF - StartF);
+						}
+					}
+					int32 MatrixSampleIdx = INDEX_NONE;
+					Track->UpdateMatrixData(MatrixQueryTime, /*bLooping=*/false, MatrixSampleIdx, TrackMatrix);
+				}
+			}
+			const FMatrix TrackToWorld = TrackMatrix * (bCachePositionsInComponentSpace ? CompXf.ToMatrixWithScale() : FMatrix::Identity);
+			const FMatrix TrackToWorldNormal = TrackToWorld.Inverse().GetTransposed();
+
 			const int32 NumTargetV = TargetGeom->WorldPositions.Num();
 			const int32 NumCacheV = CacheData.Positions.Num();
 			Report.TargetVertexCount = NumTargetV;
@@ -196,27 +222,26 @@ namespace ADO_NS
 			for (int32 i = 0; i < NumCacheV; ++i)
 			{
 				const FVector RawP(CacheData.Positions[i]);
-				CacheWorldPos[i] = bCachePositionsInComponentSpace ? CompXf.TransformPosition(RawP) : RawP;
+				CacheWorldPos[i] = TrackToWorld.TransformPosition(RawP);
 				if (bHasCacheNormals)
 				{
 					const FVector RawN = FVector(CacheData.TangentsZ[i].ToFVector3f()).GetSafeNormal();
-					CacheWorldNorm[i] = bCachePositionsInComponentSpace
-						? CompXf.TransformVectorNoScale(RawN).GetSafeNormal()
-						: RawN;
+					CacheWorldNorm[i] = TrackToWorldNormal.TransformVector(RawN).GetSafeNormal();
 				}
 			}
 
 			// Map through ImportedVertexNumbers (and SkeletalMesh MeshToImportVertexMap when present)
 			// to invert UE 5.9 FOptimizeGeometryCachePreprocessor vertex reordering.
-			TArray<int32> TargetToCacheIdx;
+			// Store all split copies per DCC vertex ID so hard-edge / UV-split vertices match their best normal!
+			TArray<TArray<int32, TInlineAllocator<4>>> TargetToCacheCandidates;
 			bool bUseIndexedMapping = false;
 			if (CacheData.ImportedVertexNumbers.Num() == NumCacheV)
 			{
-				TMap<uint32, int32> ImportNumToCacheIdx;
-				ImportNumToCacheIdx.Reserve(NumCacheV);
+				TMap<uint32, TArray<int32, TInlineAllocator<4>>> ImportNumToCacheIndices;
+				ImportNumToCacheIndices.Reserve(NumCacheV);
 				for (int32 ci = 0; ci < NumCacheV; ++ci)
 				{
-					ImportNumToCacheIdx.FindOrAdd(CacheData.ImportedVertexNumbers[ci]) = ci;
+					ImportNumToCacheIndices.FindOrAdd(CacheData.ImportedVertexNumbers[ci]).Add(ci);
 				}
 
 				const TArray<int32>* SkelRenderToImport = nullptr;
@@ -235,42 +260,43 @@ namespace ADO_NS
 					}
 				}
 
-				TargetToCacheIdx.Init(INDEX_NONE, NumTargetV);
 				int32 DirectMatches = 0;
 				int32 SkelMappedMatches = 0;
 				for (int32 v = 0; v < NumTargetV; ++v)
 				{
-					if (ImportNumToCacheIdx.Contains(static_cast<uint32>(v))) ++DirectMatches;
+					if (!Report.bVertexCountMismatch && ImportNumToCacheIndices.Contains(static_cast<uint32>(v))) ++DirectMatches;
 					if (SkelRenderToImport && (*SkelRenderToImport)[v] >= 0 &&
-						ImportNumToCacheIdx.Contains(static_cast<uint32>((*SkelRenderToImport)[v])))
+						ImportNumToCacheIndices.Contains(static_cast<uint32>((*SkelRenderToImport)[v])))
 					{
 						++SkelMappedMatches;
 					}
 				}
 
-				const bool bUseSkelImportMap = (SkelRenderToImport != nullptr) && (SkelMappedMatches >= DirectMatches) && (SkelMappedMatches >= NumTargetV / 2);
+				const bool bUseSkelImportMap = (SkelRenderToImport != nullptr) && (SkelMappedMatches >= DirectMatches) && (SkelMappedMatches >= FMath::Max(1, (NumTargetV * 3) / 4));
 				if (bUseSkelImportMap)
 				{
+					TargetToCacheCandidates.SetNum(NumTargetV);
 					for (int32 v = 0; v < NumTargetV; ++v)
 					{
 						const int32 ImpId = (*SkelRenderToImport)[v];
 						if (ImpId >= 0)
 						{
-							if (const int32* Found = ImportNumToCacheIdx.Find(static_cast<uint32>(ImpId)))
+							if (const auto* Found = ImportNumToCacheIndices.Find(static_cast<uint32>(ImpId)))
 							{
-								TargetToCacheIdx[v] = *Found;
+								TargetToCacheCandidates[v] = *Found;
 							}
 						}
 					}
 					bUseIndexedMapping = true;
 				}
-				else if (DirectMatches >= NumTargetV / 2)
+				else if (!Report.bVertexCountMismatch && DirectMatches >= FMath::Max(1, (NumTargetV * 3) / 4))
 				{
+					TargetToCacheCandidates.SetNum(NumTargetV);
 					for (int32 v = 0; v < NumTargetV; ++v)
 					{
-						if (const int32* Found = ImportNumToCacheIdx.Find(static_cast<uint32>(v)))
+						if (const auto* Found = ImportNumToCacheIndices.Find(static_cast<uint32>(v)))
 						{
-							TargetToCacheIdx[v] = *Found;
+							TargetToCacheCandidates[v] = *Found;
 						}
 					}
 					bUseIndexedMapping = true;
@@ -278,8 +304,8 @@ namespace ADO_NS
 			}
 			else if (!Report.bVertexCountMismatch)
 			{
-				TargetToCacheIdx.SetNumUninitialized(NumTargetV);
-				for (int32 v = 0; v < NumTargetV; ++v) TargetToCacheIdx[v] = v;
+				TargetToCacheCandidates.SetNum(NumTargetV);
+				for (int32 v = 0; v < NumTargetV; ++v) TargetToCacheCandidates[v].Add(v);
 				bUseIndexedMapping = true;
 			}
 			Report.bUsedExactVertexIndexMatch = bUseIndexedMapping;
@@ -299,11 +325,31 @@ namespace ADO_NS
 				for (int32 v = 0; v < NumTargetV; ++v)
 				{
 					if (TargetGeom->ValidSectionVertexMask.IsValidIndex(v) && !TargetGeom->ValidSectionVertexMask[v]) continue;
-					const int32 CacheIdx = TargetToCacheIdx[v];
-					if (!CacheWorldPos.IsValidIndex(CacheIdx)) continue;
+					const auto& Cands = TargetToCacheCandidates[v];
+					if (Cands.Num() == 0) continue;
 					const FVector& TP = TargetGeom->WorldPositions[v];
 					Bounds += TP;
-					const float ErrMm = static_cast<float>(FVector::Distance(TP, CacheWorldPos[CacheIdx]) * 10.0);
+
+					const FVector TN = (bHasCacheNormals && TargetGeom->WorldNormals.IsValidIndex(v))
+						? TargetGeom->WorldNormals[v].GetSafeNormal()
+						: FVector::ZeroVector;
+					int32 BestCacheIdx = INDEX_NONE;
+					double BestDistSq = DBL_MAX;
+					double BestNormDot = -2.0;
+					for (int32 CandIdx : Cands)
+					{
+						if (!CacheWorldPos.IsValidIndex(CandIdx)) continue;
+						const double D2 = FVector::DistSquared(TP, CacheWorldPos[CandIdx]);
+						const double NDot = (!TN.IsNearlyZero() && bHasCacheNormals) ? FVector::DotProduct(TN, CacheWorldNorm[CandIdx]) : 0.0;
+						if (BestCacheIdx == INDEX_NONE || D2 < BestDistSq - 1.0e-6 || (FMath::Abs(D2 - BestDistSq) <= 1.0e-6 && NDot > BestNormDot))
+						{
+							BestCacheIdx = CandIdx;
+							BestDistSq = D2;
+							BestNormDot = NDot;
+						}
+					}
+					if (BestCacheIdx == INDEX_NONE) continue;
+					const float ErrMm = static_cast<float>(FMath::Sqrt(BestDistSq) * 10.0);
 					PerVertErrMm[v] = ErrMm;
 					ErrSamplesMm.Add(ErrMm);
 					SqSumMm += static_cast<double>(ErrMm) * static_cast<double>(ErrMm);
@@ -313,11 +359,10 @@ namespace ADO_NS
 						Report.MaxErrorMm = ErrMm;
 						Report.WorstErrorWorldLocation = TP;
 					}
-					if (bHasCacheNormals && TargetGeom->WorldNormals.IsValidIndex(v))
+					if (bHasCacheNormals && !TN.IsNearlyZero())
 					{
-						const FVector TN = TargetGeom->WorldNormals[v].GetSafeNormal();
-						const FVector& CN = CacheWorldNorm[CacheIdx];
-						if (!TN.IsNearlyZero() && !CN.IsNearlyZero())
+						const FVector& CN = CacheWorldNorm[BestCacheIdx];
+						if (!CN.IsNearlyZero())
 						{
 							const float Ang = static_cast<float>(FMath::RadiansToDegrees(FMath::Acos(FMath::Clamp(FVector::DotProduct(TN, CN), -1.0, 1.0))));
 							NormErrSumDeg += Ang;

@@ -116,8 +116,10 @@ namespace ADO_NS
 		}
 
 		// Local foreground-vs-panel contrast (catches low-contrast text drawn inside high-contrast opaque panels).
-		// Uses a 7x7 window + P75 stroke percentile so real FreeType/Slate anti-aliasing halos (1-2 px fringe)
-		// never false-fail crisp legible text, while truly low-contrast grey-on-grey text fails across all strokes.
+		// Filter to actual on-edge stroke pixels (3x3 contrast >= 1.04) so outer AA halos in empty panel space
+		// are excluded, measure full stroke-to-panel contrast across a 7x7 window (±3 px reaches full glyph core
+		// and solid panel background), and take the true 10th percentile (P10) so bright borders cannot mask
+		// illegible body text!
 		TArray<float> InternalEdgeContrasts;
 		if (Width >= 7 && Height >= 7)
 		{
@@ -128,24 +130,39 @@ namespace ADO_NS
 				{
 					const float C = PixLum[y * Width + x];
 					if (C < 0.0f) continue;
-					bool bAllOpaque = true;
+
+					// Require the pixel itself to sit directly on an internal edge (3x3 contrast >= 1.04)
+					bool bAllOpaque3 = true;
+					float Min3 = C, Max3 = C;
+					for (int32 dy = -1; dy <= 1 && bAllOpaque3; ++dy)
+					{
+						const int32 Row = (y + dy) * Width;
+						for (int32 dx = -1; dx <= 1; ++dx)
+						{
+							const float L = PixLum[Row + (x + dx)];
+							if (L < 0.0f) { bAllOpaque3 = false; break; }
+							Min3 = FMath::Min(Min3, L);
+							Max3 = FMath::Max(Max3, L);
+						}
+					}
+					if (!bAllOpaque3 || UmgHudInternal::WcagContrast(Max3, Min3) < 1.04f) continue;
+
+					bool bAllOpaque7 = true;
 					float MinL = C, MaxL = C;
-					for (int32 dy = -3; dy <= 3 && bAllOpaque; ++dy)
+					for (int32 dy = -3; dy <= 3 && bAllOpaque7; ++dy)
 					{
 						const int32 Row = (y + dy) * Width;
 						for (int32 dx = -3; dx <= 3; ++dx)
 						{
 							const float L = PixLum[Row + (x + dx)];
-							if (L < 0.0f) { bAllOpaque = false; break; }
+							if (L < 0.0f) { bAllOpaque7 = false; break; }
 							MinL = FMath::Min(MinL, L);
 							MaxL = FMath::Max(MaxL, L);
 						}
 					}
-					if (bAllOpaque)
+					if (bAllOpaque7)
 					{
 						const float LocalContrast = UmgHudInternal::WcagContrast(MaxL, MinL);
-						// Scale-invariant WCAG edge threshold (>= 1.04) detects dark-mode low-contrast text
-						// while still ignoring flat solid panel interiors (contrast == 1.00).
 						if (LocalContrast >= 1.04f)
 						{
 							InternalEdgeContrasts.Add(LocalContrast);
@@ -158,7 +175,7 @@ namespace ADO_NS
 		if (InternalEdgeContrasts.Num() > 0)
 		{
 			InternalEdgeContrasts.Sort();
-			Report.InternalTextWcagContrastP10 = InternalEdgeContrasts[(InternalEdgeContrasts.Num() * 3) / 4];
+			Report.InternalTextWcagContrastP10 = InternalEdgeContrasts[InternalEdgeContrasts.Num() / 10];
 		}
 
 		if (OptionalHoverPixels && OptionalHoverPixels->Num() == RgbaPixels.Num())
@@ -279,25 +296,40 @@ namespace ADO_NS
 		Img.ChangeFormat(ERawImageFormat::BGRA8, EGammaSpace::sRGB);
 		const int32 W = Img.SizeX;
 		const int32 H = Img.SizeY;
+		const int64 ExpectedBytes = static_cast<int64>(W) * static_cast<int64>(H) * static_cast<int64>(sizeof(FColor));
+		if (W <= 0 || H <= 0 || Img.RawData.Num() < ExpectedBytes)
+		{
+			Report.FailureCode = TEXT("HUD_PNG_LOAD_FAILED");
+			Report.SummaryLog = FString::Printf(TEXT("[AgentDataOptics — UmgHud] Invalid decoded image dimensions (%dx%d, bytes=%lld): %s"),
+				W, H, static_cast<int64>(Img.RawData.Num()), *HudPngPath);
+			return Report;
+		}
 		TArray<FColor> Pixels;
 		Pixels.SetNumUninitialized(W * H);
-		FMemory::Memcpy(Pixels.GetData(), Img.RawData.GetData(), W * H * sizeof(FColor));
+		FMemory::Memcpy(Pixels.GetData(), Img.RawData.GetData(), static_cast<SIZE_T>(ExpectedBytes));
 
 		TArray<FColor> HoverPixels;
 		const TArray<FColor>* HoverPtr = nullptr;
 		if (!OptionalHoverPngPath.IsEmpty())
 		{
 			FImage HovImg;
-			if (FImageUtils::LoadImage(*OptionalHoverPngPath, HovImg))
+			if (!FImageUtils::LoadImage(*OptionalHoverPngPath, HovImg))
 			{
-				HovImg.ChangeFormat(ERawImageFormat::BGRA8, EGammaSpace::sRGB);
-				if (HovImg.SizeX == W && HovImg.SizeY == H)
-				{
-					HoverPixels.SetNumUninitialized(W * H);
-					FMemory::Memcpy(HoverPixels.GetData(), HovImg.RawData.GetData(), W * H * sizeof(FColor));
-					HoverPtr = &HoverPixels;
-				}
+				Report.FailureCode = TEXT("HUD_HOVER_PNG_LOAD_FAILED");
+				Report.SummaryLog = FString::Printf(TEXT("[AgentDataOptics — UmgHud] Failed to load hover PNG: %s"), *OptionalHoverPngPath);
+				return Report;
 			}
+			HovImg.ChangeFormat(ERawImageFormat::BGRA8, EGammaSpace::sRGB);
+			if (HovImg.SizeX != W || HovImg.SizeY != H || HovImg.RawData.Num() < ExpectedBytes)
+			{
+				Report.FailureCode = TEXT("HUD_HOVER_DIMENSION_MISMATCH");
+				Report.SummaryLog = FString::Printf(TEXT("[AgentDataOptics — UmgHud] Hover PNG (%dx%d) does not match base HUD PNG (%dx%d)."),
+					HovImg.SizeX, HovImg.SizeY, W, H);
+				return Report;
+			}
+			HoverPixels.SetNumUninitialized(W * H);
+			FMemory::Memcpy(HoverPixels.GetData(), HovImg.RawData.GetData(), static_cast<SIZE_T>(ExpectedBytes));
+			HoverPtr = &HoverPixels;
 		}
 
 		return RunUmgHudBufferDataOptics(

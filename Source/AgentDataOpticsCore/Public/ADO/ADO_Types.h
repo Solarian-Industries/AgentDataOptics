@@ -73,6 +73,7 @@ namespace ADO_NS
 		float GpuMinEdgeCompressionRatio = 1.0f;
 		float GpuLocalApexProminenceMm = 0.0f;
 		float GpuMinGarmentToBodyClearanceMm = 0.0f;
+		bool bMeasuredGarmentBodyClearance = false;
 		int32 GpuPokeThroughVertexCount = 0;
 		int32 GbufferTargetForegroundPixelCount = 0;
 		int32 GbufferBackgroundPinholePixelCount = 0;
@@ -285,13 +286,13 @@ namespace ADO_NS
 		float BilateralDepthAsymmetryP95Mm = 0.0f;
 		float BilateralDepthMaxAsymmetryMm = 0.0f;
 		float BilateralNormalAsymmetryMeanDeg = 0.0f;
-		float BilateralSilhouetteOverlapIoU = 1.0f;
+		float BilateralSilhouetteOverlapIoU = 0.0f;
 		float MaxVerticalWeightCliffStepMm = 0.0f;
 		float Surface3DMirrorAsymmetryRmsMm = 0.0f;
 		float Surface3DMirrorAsymmetryP95Mm = 0.0f;
 		float Face3DMirrorAsymmetryP95Mm = 0.0f;
 		float FaceLaplacianRoughnessP90Mm = 0.0f;
-		bool bPass1VisualSanityClean = true;
+		bool bPass1VisualSanityClean = false;
 		TArray<FString> DetectedSanityAnomalies;
 		TArray<FContourCrossSectionBand> CrossSectionBands;
 		TArray<float> FrontWidthProfileCm;

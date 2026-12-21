@@ -6,6 +6,7 @@
 #pragma once
 
 #include "CoreMinimal.h"
+#include "Components/SkinnedMeshComponent.h"
 #include "UObject/StrongObjectPtr.h"
 #include "ADO/ADO_Types.h"
 
@@ -55,6 +56,35 @@ namespace ADO_NS
 	ADO_API double EvaluateTiltInvariantAnnularBaselineCm(const TArray<FVector>& SamplesUVW);
 
 	ADO_API int32 ClassifyComponentLayerRank(UPrimitiveComponent* Prim);
+
+	class ADO_API FScopedIntCVarOverrides
+	{
+	public:
+		explicit FScopedIntCVarOverrides(bool bInFlushBeforeAndAfter = false);
+		~FScopedIntCVarOverrides();
+
+		FScopedIntCVarOverrides(const FScopedIntCVarOverrides&) = delete;
+		FScopedIntCVarOverrides& operator=(const FScopedIntCVarOverrides&) = delete;
+
+		void OverrideInt(const TCHAR* Name, int32 TempVal);
+		void OverrideIntIf(const TCHAR* Name, int32 ExpectedCurrentVal, int32 TempVal);
+		void OverrideIntIfLess(const TCHAR* Name, int32 MinRequiredVal);
+		void OverrideIntIfNotEqual(const TCHAR* Name, int32 TempVal);
+		void RestoreAll();
+
+	private:
+		struct FSavedEntry
+		{
+			IConsoleVariable* Var = nullptr;
+			int32 PrevVal = 0;
+			bool bWasConsolePriority = false;
+		};
+
+		FName ScopeTag;
+		bool bFlushBeforeAndAfter = false;
+		bool bFlushedBeforeOverride = false;
+		TArray<FSavedEntry, TInlineAllocator<8>> Saved;
+	};
 
 	struct FCaptureShowFlagOverrides
 	{
@@ -128,21 +158,35 @@ namespace ADO_NS
 			FAovFrame& OutFrame);
 
 	private:
-		static void EnsureComponentSkinCacheReady(USkinnedMeshComponent* Comp);
+		void EnsureComponentSkinCacheReady(USkinnedMeshComponent* Comp);
+		void MarkCameraCutIfViewChanged(
+			const TArray<UPrimitiveComponent*>& ShowOnlyComps,
+			const FVector& CamLoc,
+			const FRotator& CamRot,
+			bool bOrthographic,
+			float OrthoWidthOrFov);
 
-		struct FSavedCVar
+		struct FSavedSkinCacheUsage
 		{
-			IConsoleVariable* Var = nullptr;
-			int32 PrevVal = 0;
+			TWeakObjectPtr<USkinnedMeshComponent> Comp;
+			TArray<ESkinCacheUsage> PrevUsage;
 		};
 
 		UWorld* World = nullptr;
 		int32 Resolution = 512;
 		bool bHardwareRhi = false;
-		TArray<FSavedCVar> SavedCVars;
+		FScopedIntCVarOverrides ScopedCVars;
+		TArray<FSavedSkinCacheUsage> SavedSkinCacheUsages;
 		TStrongObjectPtr<UTextureRenderTarget2D> FloatRT;
 		TStrongObjectPtr<USceneCaptureComponent2D> CaptureComp;
 		TMap<TWeakObjectPtr<UPrimitiveComponent>, TUniquePtr<FActualGpuMeshReadbackData>> CachedGeometry;
+
+		bool bHasLastCaptureView = false;
+		FVector LastCamLoc = FVector::ZeroVector;
+		FRotator LastCamRot = FRotator::ZeroRotator;
+		bool bLastOrthographic = false;
+		float LastOrthoOrFov = 0.0f;
+		TArray<TWeakObjectPtr<UPrimitiveComponent>> LastShowOnlyComps;
 	};
 
 	ADO_API bool CaptureFullDetailShowcaseScreenshot(
@@ -151,8 +195,8 @@ namespace ADO_NS
 		FVector CameraLocation,
 		FRotator CameraRotation,
 		float FovDegrees = 35.0f,
-		int32 Width = 2560,
-		int32 Height = 1440,
-		int32 WarmupFrames = 20,
-		float ExposureBias = 0.15f);
+		int32 Width = 1920,
+		int32 Height = 1080,
+		int32 WarmupFrames = 12,
+		float ExposureBias = 0.0f);
 }

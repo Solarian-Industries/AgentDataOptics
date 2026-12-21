@@ -327,6 +327,7 @@ namespace ADO_NS
 						Metric.InnerComponentName = VisibleComps[InnerIdx]->GetName();
 						Metric.OuterComponentName = VisibleComps[OuterIdx]->GetName();
 						Metric.MinScreenSpaceClearanceMm = 9999.0f;
+						Metric.MaxScreenSpaceClearanceMm = -9999.0f;
 					}
 
 					const TArray<FLinearColor>& DIn = PerCompAov[InnerIdx].DepthPixels;
@@ -488,15 +489,24 @@ namespace ADO_NS
 							SM.MaxNormalDiscontinuityDeg = FMath::Max(SM.MaxNormalDiscontinuityDeg, Ang);
 						}
 
-						// Detect 1px background slit directly adjacent to seam
+						// Detect 1px background slit sandwiched between foreground pixels on opposite sides
+						// (ignores exterior sky pixels at outer silhouette endpoints of watertight seams!)
 						const int32 Adj[4] = { Idx - 1, Idx + 1, Idx - SafeRes, Idx + SafeRes };
 						for (int32 k = 0; k < 4; ++k)
 						{
-							if (OwnerId.IsValidIndex(Adj[k]) && OwnerId[Adj[k]] == INDEX_NONE)
+							const int32 BgIdx = Adj[k];
+							if (!OwnerId.IsValidIndex(BgIdx) || OwnerId[BgIdx] != INDEX_NONE) continue;
+							const int32 BgX = BgIdx % SafeRes;
+							const int32 BgY = BgIdx / SafeRes;
+							const bool bHorizSandwiched = (BgX > 0 && BgX < SafeRes - 1) &&
+								OwnerId[BgIdx - 1] != INDEX_NONE && OwnerId[BgIdx + 1] != INDEX_NONE;
+							const bool bVertSandwiched = (BgY > 0 && BgY < SafeRes - 1) &&
+								OwnerId[BgIdx - SafeRes] != INDEX_NONE && OwnerId[BgIdx + SafeRes] != INDEX_NONE;
+							if (bHorizSandwiched || bVertSandwiched)
 							{
 								++SM.BackgroundCrackPixelCount;
 								++ViewCrackCount;
-								ViewDefectMask[Adj[k]] = true;
+								ViewDefectMask[BgIdx] = true;
 								const float Sev = 250.0f;
 								if (Sev > ViewWorstSeverity)
 								{

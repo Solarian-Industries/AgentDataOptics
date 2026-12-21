@@ -16,9 +16,10 @@ namespace ADO_NS
 #if ADO_WITH_GROOM
 		return GroomImpl::ReadActualGpuGroomStrandsImpl(GroomComp, OutData);
 #else
-		if (const FGroomBackendHooks* Backend = GetGroomBackend(); Backend && Backend->ReadStrands)
+		FGroomBackendHooks Backend;
+		if (TryGetGroomBackend(Backend) && Backend.ReadStrands)
 		{
-			return Backend->ReadStrands(GroomComp, OutData);
+			return Backend.ReadStrands(GroomComp, OutData);
 		}
 		OutData = FActualGpuGroomReadbackData();
 		return false;
@@ -38,9 +39,10 @@ namespace ADO_NS
 			Resolution,
 			OptionalDiagnosticStripPngPath);
 #else
-		if (const FGroomBackendHooks* Backend = GetGroomBackend(); Backend && Backend->InspectGroom)
+		FGroomBackendHooks Backend;
+		if (TryGetGroomBackend(Backend) && Backend.InspectGroom)
 		{
-			return Backend->InspectGroom(
+			return Backend.InspectGroom(
 				GroomComponent,
 				OptionalHeadgearComponent,
 				Resolution,

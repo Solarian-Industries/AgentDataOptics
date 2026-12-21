@@ -16,6 +16,7 @@
 #include "HAL/FileManager.h"
 #include "Misc/FileHelper.h"
 #include "Misc/Paths.h"
+#include "Misc/ScopeExit.h"
 #include "Rendering/SkeletalMeshLODRenderData.h"
 #include "Rendering/SkeletalMeshRenderData.h"
 #include "RenderingThread.h"
@@ -55,7 +56,7 @@ namespace ADO_NS
 		const FVector SafeOutAxis = ExpectedOutwardNormal.IsNearlyZero() ? FVector::ForwardVector : ExpectedOutwardNormal.GetSafeNormal();
 		FVector TanU, TanV;
 		SafeOutAxis.FindBestAxisVectors(TanU, TanV);
-		const float SafeFocusRad = FMath::Clamp(FocusRadiusCm, 0.75f, 35.0f);
+		const float SafeFocusRad = FMath::Clamp(FocusRadiusCm, 0.75f, 250.0f);
 		const float SafeFov = FMath::Clamp(CameraFovDeg, 10.0f, 75.0f);
 
 		const bool bAutoGbufferCamera = OptionalCameraLocation.IsNearlyZero() && OptionalCameraRotation.IsNearlyZero();
@@ -107,26 +108,46 @@ namespace ADO_NS
 					TArray<FMatrix44f> RefToLocals;
 					TargetSkinned->GetCurrentRefToLocalMatrices(RefToLocals, TargetGpu.ActiveLOD);
 					TArray<FVector3f> CpuBoneLocalPos;
-					USkinnedMeshComponent::ComputeSkinnedPositions(TargetSkinned, CpuBoneLocalPos, RefToLocals, LODData, *SWBuf);
+					if (RefToLocals.Num() > 0)
+					{
+						USkinnedMeshComponent::ComputeSkinnedPositions(TargetSkinned, CpuBoneLocalPos, RefToLocals, LODData, *SWBuf);
+					}
 
 					TArray<FVector3f> PreSkinMorphDelta;
 					PreSkinMorphDelta.SetNumZeroed(CpuBoneLocalPos.Num());
-					if (USkeletalMeshComponent* TargetSkelComp = Cast<USkeletalMeshComponent>(TargetSkinned))
+					if (CpuBoneLocalPos.Num() > 0)
 					{
-						if (USkeletalMesh* MeshAsset = TargetSkelComp->GetSkeletalMeshAsset())
+						auto AccumulateMorph = [&](const UMorphTarget* MT, float Weight)
 						{
-							for (const auto& CurveKV : TargetSkelComp->GetMorphTargetCurves())
+							if (!MT || FMath::IsNearlyZero(Weight, 1.0e-4f) || !MT->GetMorphLODModels().IsValidIndex(TargetGpu.ActiveLOD)) return;
+							for (const FMorphTargetDelta& DeltaItem : MT->GetMorphTargetDeltas(TargetGpu.ActiveLOD))
 							{
-								if (FMath::IsNearlyZero(CurveKV.Value, 1.0e-4f)) continue;
-								const UMorphTarget* MT = MeshAsset->FindMorphTarget(CurveKV.Key);
-								if (!MT || !MT->GetMorphLODModels().IsValidIndex(TargetGpu.ActiveLOD)) continue;
-								for (const FMorphTargetDelta& DeltaItem : MT->GetMorphTargetDeltas(TargetGpu.ActiveLOD))
+								const uint32 SrcV = DeltaItem.SourceIdx;
+								if (PreSkinMorphDelta.IsValidIndex(static_cast<int32>(SrcV)))
 								{
-									const uint32 SrcV = DeltaItem.SourceIdx;
-									if (PreSkinMorphDelta.IsValidIndex(static_cast<int32>(SrcV)))
-									{
-										PreSkinMorphDelta[SrcV] += DeltaItem.PositionDelta * CurveKV.Value;
-									}
+									PreSkinMorphDelta[SrcV] += DeltaItem.PositionDelta * Weight;
+								}
+							}
+						};
+
+						if (TargetSkinned->ActiveMorphTargets.Num() > 0)
+						{
+							for (const auto& ActiveKV : TargetSkinned->ActiveMorphTargets)
+							{
+								const int32 WeightIdx = ActiveKV.Value;
+								if (TargetSkinned->MorphTargetWeights.IsValidIndex(WeightIdx))
+								{
+									AccumulateMorph(ActiveKV.Key, TargetSkinned->MorphTargetWeights[WeightIdx]);
+								}
+							}
+						}
+						else if (USkeletalMeshComponent* TargetSkelComp = Cast<USkeletalMeshComponent>(TargetSkinned))
+						{
+							if (USkeletalMesh* MeshAsset = TargetSkelComp->GetSkeletalMeshAsset())
+							{
+								for (const auto& CurveKV : TargetSkelComp->GetMorphTargetCurves())
+								{
+									AccumulateMorph(MeshAsset->FindMorphTarget(CurveKV.Key), CurveKV.Value);
 								}
 							}
 						}
@@ -199,8 +220,10 @@ namespace ADO_NS
 				}
 			}
 			const FVector CompScale = TargetComponent->GetComponentTransform().GetScale3D();
-			const double MeanCompScale = (FMath::Abs(CompScale.X) + FMath::Abs(CompScale.Y) + FMath::Abs(CompScale.Z)) / 3.0;
-			const double SafeRefScale = (MeanCompScale > 1.0e-4) ? MeanCompScale : 1.0;
+			const FVector AbsCompScale(
+				FMath::Abs(CompScale.X) > 1.0e-4 ? FMath::Abs(CompScale.X) : 1.0,
+				FMath::Abs(CompScale.Y) > 1.0e-4 ? FMath::Abs(CompScale.Y) : 1.0,
+				FMath::Abs(CompScale.Z) > 1.0e-4 ? FMath::Abs(CompScale.Z) : 1.0);
 
 			// Filter triangles within 1.5x focus radius & compute folded count, face slope, dihedral creases, edge strain
 			struct FLocalTriInfo
@@ -358,7 +381,8 @@ namespace ADO_NS
 					{
 						const int32 A = Pairs[e][0];
 						const int32 B = Pairs[e][1];
-						const double RefLen = FVector::Distance(RefLocalPos[A], RefLocalPos[B]) * SafeRefScale;
+						const FVector RefDelta = (RefLocalPos[B] - RefLocalPos[A]) * AbsCompScale;
+						const double RefLen = RefDelta.Size();
 						if (RefLen > 0.05)
 						{
 							const float Ratio = static_cast<float>(FVector::Distance(TargetGpu.WorldPositions[A], TargetGpu.WorldPositions[B]) / RefLen);
@@ -428,6 +452,7 @@ namespace ADO_NS
 						if (MinClearMm < 9998.0f)
 						{
 							Stamp.GpuMinGarmentToBodyClearanceMm = MinClearMm;
+							Stamp.bMeasuredGarmentBodyClearance = true;
 							Stamp.GpuPokeThroughVertexCount = PokeCount;
 						}
 					}
@@ -473,10 +498,11 @@ namespace ADO_NS
 			const int32 H = Aov.Height;
 			const int32 TotalPx = W * H;
 
+			const float DepthCeiling = Aov.bOrthographic ? 65000.0f : 5.0e5f;
 			double MinD = 1.0e12;
 			for (const FLinearColor& D : Aov.DepthPixels)
 			{
-				if (FMath::IsFinite(D.R) && D.R > 0.5f && D.R < 5.0e5f)
+				if (FMath::IsFinite(D.R) && D.R > 0.5f && D.R < DepthCeiling)
 				{
 					MinD = FMath::Min(MinD, static_cast<double>(D.R));
 				}
@@ -842,7 +868,7 @@ namespace ADO_NS
 			Report.WorstDihedralCreaseDeg = FMath::Max(Report.WorstDihedralCreaseDeg, Stamp.GpuMaxDihedralCreaseDeg);
 			Report.WorstEdgeStretchRatio = FMath::Max(Report.WorstEdgeStretchRatio, Stamp.GpuMaxEdgeStretchRatio);
 			Report.MinEdgeCompressionRatio = FMath::Min(Report.MinEdgeCompressionRatio, Stamp.GpuMinEdgeCompressionRatio);
-			if (OptionalUnderlyingBodyComponent)
+			if (OptionalUnderlyingBodyComponent && Stamp.bMeasuredGarmentBodyClearance)
 			{
 				Report.MinGarmentToBodyClearanceMm = FMath::Min(Report.MinGarmentToBodyClearanceMm, Stamp.GpuMinGarmentToBodyClearanceMm);
 				Report.TotalPokeThroughVertexCount = FMath::Max(Report.TotalPokeThroughVertexCount, Stamp.GpuPokeThroughVertexCount);
@@ -952,15 +978,87 @@ namespace ADO_NS
 		if (!AnimDriver) AnimDriver = TargetComponent;
 
 		const EAnimationMode::Type PrevAnimMode = AnimDriver->GetAnimationMode();
+		const FSingleAnimationPlayData PrevAnimData = AnimDriver->AnimationData;
+		const bool bPrevDriverUpdateInEditor = AnimDriver->GetUpdateAnimationInEditor();
+		const bool bPrevTargetClothInEditor = TargetComponent->GetUpdateClothInEditor();
+		TArray<TPair<USkeletalMeshComponent*, bool>> SavedSibClothEditor;
+		for (USkeletalMeshComponent* Sib : SiblingSkelComps)
+		{
+			if (Sib)
+			{
+				SavedSibClothEditor.Add(TPair<USkeletalMeshComponent*, bool>(Sib, Sib->GetUpdateClothInEditor()));
+			}
+		}
+
+		ON_SCOPE_EXIT
+		{
+			AnimDriver->SetAnimationMode(PrevAnimMode);
+			AnimDriver->AnimationData = PrevAnimData;
+			AnimDriver->SetUpdateAnimationInEditor(bPrevDriverUpdateInEditor);
+			if (PrevAnimMode == EAnimationMode::AnimationSingleNode && PrevAnimData.AnimToPlay)
+			{
+				AnimDriver->SetPosition(PrevAnimData.SavedPosition, /*bFireNotifies=*/false);
+			}
+			AnimDriver->TickAnimation(0.0f, false);
+			AnimDriver->RefreshBoneTransforms(nullptr);
+			AnimDriver->RefreshFollowerComponents();
+			AnimDriver->MarkRenderDynamicDataDirty();
+			if (TargetComponent != AnimDriver)
+			{
+				TargetComponent->TickAnimation(0.0f, false);
+				TargetComponent->RefreshBoneTransforms(nullptr);
+				TargetComponent->RefreshFollowerComponents();
+				TargetComponent->MarkRenderDynamicDataDirty();
+			}
+			TargetComponent->SetUpdateClothInEditor(bPrevTargetClothInEditor);
+			for (const auto& KV : SavedSibClothEditor)
+			{
+				if (KV.Key) KV.Key->SetUpdateClothInEditor(KV.Value);
+			}
+		};
+
+		AnimDriver->SetUpdateAnimationInEditor(true);
 		AnimDriver->SetAnimationMode(EAnimationMode::AnimationSingleNode);
 		AnimDriver->SetAnimation(AnimationAsset);
 		AnimDriver->Stop();
 
 		UWorld* TargetWorld = TargetComponent->GetWorld();
+		bool bAnyFollowerHasCloth = false;
+		for (USkinnedMeshComponent* Fol : FollowerSkinnedComps)
+		{
+			if (Fol && Fol->GetClass()->GetName().Contains(TEXT("ChaosCloth")))
+			{
+				bAnyFollowerHasCloth = true;
+				break;
+			}
+		}
 		const bool bNeedsPhysicsSettle = (SafeSubstepHz > 0.0f) &&
 			(TargetComponent->GetPostProcessInstance() != nullptr ||
 			 TargetComponent->GetClothingSimulationInteractor() != nullptr ||
+			 bAnyFollowerHasCloth ||
 			 SiblingSkelComps.Num() > 0);
+
+		if (bNeedsPhysicsSettle)
+		{
+			if (TargetComponent->GetClothingSimulationInteractor() != nullptr)
+			{
+				TargetComponent->SetUpdateClothInEditor(true);
+			}
+			for (USkeletalMeshComponent* Sib : SiblingSkelComps)
+			{
+				if (Sib && Sib->GetClothingSimulationInteractor() != nullptr)
+				{
+					Sib->SetUpdateClothInEditor(true);
+				}
+			}
+		}
+
+		auto StepSkelClothIfActive = [](USkeletalMeshComponent* SkelC, float Dt)
+		{
+			if (!SkelC || Dt <= 0.0f || SkelC->GetClothingSimulationInteractor() == nullptr) return;
+			SkelC->TickClothing(Dt, SkelC->ClothTickFunction);
+			SkelC->WaitForExistingParallelClothSimulation_GameThread();
+		};
 
 		auto StepToAnimTime = [&](float PrevTime, float TargetTime, bool bIsFirstFrame)
 		{
@@ -992,6 +1090,7 @@ namespace ADO_NS
 				TargetComponent->RefreshFollowerComponents();
 				TargetComponent->UpdateComponentToWorld();
 				TargetComponent->FinalizeBoneTransform();
+				StepSkelClothIfActive(TargetComponent, SubDt);
 				TargetComponent->MarkRenderTransformDirty();
 				TargetComponent->MarkRenderDynamicDataDirty();
 
@@ -999,6 +1098,10 @@ namespace ADO_NS
 				{
 					if (Fol && Fol->IsRegistered())
 					{
+						if (SubDt > 0.0f && Fol->GetClass()->GetName().Contains(TEXT("ChaosCloth")))
+						{
+							static_cast<UActorComponent*>(Fol)->TickComponent(SubDt, LEVELTICK_All, nullptr);
+						}
 						Fol->UpdateComponentToWorld();
 						Fol->MarkRenderTransformDirty();
 						Fol->MarkRenderDynamicDataDirty();
@@ -1013,6 +1116,7 @@ namespace ADO_NS
 						Sib->RefreshFollowerComponents();
 						Sib->UpdateComponentToWorld();
 						Sib->FinalizeBoneTransform();
+						StepSkelClothIfActive(Sib, SubDt);
 						Sib->MarkRenderTransformDirty();
 						Sib->MarkRenderDynamicDataDirty();
 					}
@@ -1269,7 +1373,7 @@ namespace ADO_NS
 			}
 		}
 
-		AnimDriver->SetAnimationMode(PrevAnimMode);
+		// AnimDriver state is restored automatically by ON_SCOPE_EXIT above.
 
 		Report.SummaryLog = FString::Printf(
 			TEXT("[AgentDataOptics — Animation] %s on %s (%d frames, %.2f..%.2fs / %.2fs, Focus=%s r=%.1fcm) | FoldedFrames=%d (Peak=%d @ %.2fs), PeakDihedral=%.1fdeg, Strain=[%.2fx..%.2fx], PeakLocalJump=%.2fmm, PokeFrames=%d, Keyframes=%d, Strips=%d"),

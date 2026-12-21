@@ -59,11 +59,13 @@ namespace ADO_NS
 
 	ADO_API void RegisterGroomBackend(const FGroomBackendHooks& Hooks);
 	ADO_API void UnregisterGroomBackend();
+	ADO_API bool TryGetGroomBackend(FGroomBackendHooks& OutHooks);
 	ADO_API const FGroomBackendHooks* GetGroomBackend();
 	ADO_API bool IsGroomBackendAvailable();
 
 	ADO_API void RegisterGeoCacheBackend(const FGeoCacheBackendHooks& Hooks);
 	ADO_API void UnregisterGeoCacheBackend();
+	ADO_API bool TryGetGeoCacheBackend(FGeoCacheBackendHooks& OutHooks);
 	ADO_API const FGeoCacheBackendHooks* GetGeoCacheBackend();
 	ADO_API bool IsGeoCacheBackendAvailable();
 }

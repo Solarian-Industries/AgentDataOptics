@@ -245,17 +245,33 @@ def main() -> int:
         with_geometry_cache=with_geocache,
     )
 
+    def _norm_newlines(raw: bytes) -> bytes:
+        return raw.replace(b"\r\n", b"\n")
+
     dest: Path = args.dest.resolve()
     if args.check:
         mismatches: List[str] = []
+        expected_non_stamp = {rel for rel in expected.keys() if rel != "ADO_VENDOR_STAMP.json"}
         for rel, content in expected.items():
             if rel == "ADO_VENDOR_STAMP.json":
                 continue
             target = dest / rel
             if not target.exists():
                 mismatches.append(f"MISSING: {rel}")
-            elif target.read_bytes() != content:
+            elif _norm_newlines(target.read_bytes()) != _norm_newlines(content):
                 mismatches.append(f"MODIFIED: {rel}")
+        if dest.exists():
+            for existing_cpp in sorted(dest.glob("ADO_*.cpp")):
+                rel = existing_cpp.name
+                if rel not in expected_non_stamp:
+                    mismatches.append(f"ORPHAN: {rel}")
+            ado_inc = dest / "ADO"
+            if ado_inc.exists():
+                for existing_inc in sorted(ado_inc.rglob("*")):
+                    if existing_inc.is_file():
+                        rel = existing_inc.relative_to(dest).as_posix()
+                        if rel not in expected_non_stamp:
+                            mismatches.append(f"ORPHAN: {rel}")
         if mismatches:
             print("AgentDataOptics vendor drift detected:", file=sys.stderr)
             for m in mismatches:
@@ -265,10 +281,12 @@ def main() -> int:
         return 0
 
     if dest.exists():
-        # Clean only previously vendored ADO files without nuking unrelated files
+        # Clean previously vendored ADO headers AND ADO_*.cpp files without nuking unrelated files
         ado_inc = dest / "ADO"
         if ado_inc.exists():
             shutil.rmtree(ado_inc)
+        for old_cpp in dest.glob("ADO_*.cpp"):
+            old_cpp.unlink()
     dest.mkdir(parents=True, exist_ok=True)
 
     for rel, content in expected.items():

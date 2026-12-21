@@ -169,22 +169,44 @@ namespace ADO_NS
 		const FColor& Color,
 		int32 Thickness)
 	{
+		if (CanvasW <= 0 || CanvasH <= 0 || Canvas.Num() < CanvasW * CanvasH || MinX > MaxX || MinY > MaxY)
+		{
+			return;
+		}
 		const int32 T = FMath::Max(1, Thickness);
 		for (int32 k = 0; k < T; ++k)
 		{
-			const int32 X0 = FMath::Clamp(MinX + k, 0, CanvasW - 1);
-			const int32 X1 = FMath::Clamp(MaxX - k, 0, CanvasW - 1);
-			const int32 Y0 = FMath::Clamp(MinY + k, 0, CanvasH - 1);
-			const int32 Y1 = FMath::Clamp(MaxY - k, 0, CanvasH - 1);
-			for (int32 x = X0; x <= X1; ++x)
+			const int32 RawX0 = MinX + k;
+			const int32 RawX1 = MaxX - k;
+			const int32 RawY0 = MinY + k;
+			const int32 RawY1 = MaxY - k;
+			if (RawX0 > RawX1 || RawY0 > RawY1) break;
+
+			const int32 ClampedX0 = FMath::Max(RawX0, 0);
+			const int32 ClampedX1 = FMath::Min(RawX1, CanvasW - 1);
+			if (ClampedX0 <= ClampedX1)
 			{
-				Canvas[Y0 * CanvasW + x] = Color;
-				Canvas[Y1 * CanvasW + x] = Color;
+				if (RawY0 >= 0 && RawY0 < CanvasH)
+				{
+					for (int32 x = ClampedX0; x <= ClampedX1; ++x) Canvas[RawY0 * CanvasW + x] = Color;
+				}
+				if (RawY1 >= 0 && RawY1 < CanvasH)
+				{
+					for (int32 x = ClampedX0; x <= ClampedX1; ++x) Canvas[RawY1 * CanvasW + x] = Color;
+				}
 			}
-			for (int32 y = Y0; y <= Y1; ++y)
+			const int32 ClampedY0 = FMath::Max(RawY0, 0);
+			const int32 ClampedY1 = FMath::Min(RawY1, CanvasH - 1);
+			if (ClampedY0 <= ClampedY1)
 			{
-				Canvas[y * CanvasW + X0] = Color;
-				Canvas[y * CanvasW + X1] = Color;
+				if (RawX0 >= 0 && RawX0 < CanvasW)
+				{
+					for (int32 y = ClampedY0; y <= ClampedY1; ++y) Canvas[y * CanvasW + RawX0] = Color;
+				}
+				if (RawX1 >= 0 && RawX1 < CanvasW)
+				{
+					for (int32 y = ClampedY0; y <= ClampedY1; ++y) Canvas[y * CanvasW + RawX1] = Color;
+				}
 			}
 		}
 	}
@@ -385,10 +407,11 @@ namespace ADO_NS
 		const double HalfOrtho = static_cast<double>(Aov.OrthoWidth) * 0.5;
 		const double TanHalfFov = FMath::Tan(FMath::DegreesToRadians(static_cast<double>(Aov.FovDeg) * 0.5));
 
+		const float DepthCeiling = Aov.bOrthographic ? 65000.0f : 5.0e5f;
 		double MinValidDepth = 1.0e12;
 		for (const FLinearColor& D : Aov.DepthPixels)
 		{
-			if (FMath::IsFinite(D.R) && D.R > 0.5f && D.R < 5.0e5f)
+			if (FMath::IsFinite(D.R) && D.R > 0.5f && D.R < DepthCeiling)
 			{
 				MinValidDepth = FMath::Min(MinValidDepth, static_cast<double>(D.R));
 			}
@@ -486,53 +509,44 @@ namespace ADO_NS
 		{
 			TArray<float> ZBuf;
 			ZBuf.Init(1.0e8f, PanelW * PanelH);
+			const double Aspect = static_cast<double>(PanelW) / static_cast<double>(FMath::Max(1, PanelH));
+			constexpr double NearClipCm = 0.5;
 
-			auto Proj = [&](const FVector& WPos, double& Px, double& Py, double& Depth) -> bool
+			struct FStripClipVert
 			{
-				const FVector Rel = WPos - Aov.CamLoc;
-				Depth = FVector::DotProduct(Rel, CamFwd);
-				if (Depth <= 0.5) return false;
-				const double Rx = FVector::DotProduct(Rel, CamRight);
-				const double Ry = FVector::DotProduct(Rel, CamUp);
-				const double UNdc = Aov.bOrthographic ? (Rx / FMath::Max(HalfOrtho, 1.0e-4)) : (Rx / FMath::Max(Depth * TanHalfFov, 1.0e-4));
-				const double VNdc = Aov.bOrthographic ? (Ry / FMath::Max(HalfOrtho, 1.0e-4)) : (Ry / FMath::Max(Depth * TanHalfFov, 1.0e-4));
-				Px = (UNdc * 0.5 + 0.5) * static_cast<double>(PanelW) - 0.5;
-				Py = (0.5 - VNdc * 0.5) * static_cast<double>(PanelH) - 0.5;
-				return true;
+				double Rx = 0.0, Ry = 0.0, Depth = 0.0;
+				float Strain = 1.0f;
+				float ExcMm = -1.0f;
 			};
 
-			for (int32 t = 0; t + 2 < TargetGeom->Indices.Num(); t += 3)
+			auto RasterizeStripTri = [&](const FStripClipVert& V0, const FStripClipVert& V1, const FStripClipVert& V2, bool bFolded, bool bAllValidExc)
 			{
-				const int32 I0 = static_cast<int32>(TargetGeom->Indices[t]);
-				const int32 I1 = static_cast<int32>(TargetGeom->Indices[t + 1]);
-				const int32 I2 = static_cast<int32>(TargetGeom->Indices[t + 2]);
-				if (!TargetGeom->WorldPositions.IsValidIndex(I0) || !TargetGeom->WorldPositions.IsValidIndex(I1) || !TargetGeom->WorldPositions.IsValidIndex(I2)) continue;
-				const FVector& P0 = TargetGeom->WorldPositions[I0];
-				const FVector& P1 = TargetGeom->WorldPositions[I1];
-				const FVector& P2 = TargetGeom->WorldPositions[I2];
+				auto ProjVert = [&](const FStripClipVert& V, double& Px, double& Py) -> bool
+				{
+					if (!FMath::IsFinite(V.Rx) || !FMath::IsFinite(V.Ry) || !FMath::IsFinite(V.Depth) || V.Depth < NearClipCm) return false;
+					const double DenomX = Aov.bOrthographic ? FMath::Max(HalfOrtho, 1.0e-4) : FMath::Max(V.Depth * TanHalfFov, 1.0e-4);
+					const double DenomY = FMath::Max(DenomX / FMath::Max(Aspect, 1.0e-4), 1.0e-4);
+					const double UNdc = V.Rx / DenomX;
+					const double VNdc = V.Ry / DenomY;
+					Px = (UNdc * 0.5 + 0.5) * static_cast<double>(PanelW) - 0.5;
+					Py = (0.5 - VNdc * 0.5) * static_cast<double>(PanelH) - 0.5;
+					return FMath::IsFinite(Px) && FMath::IsFinite(Py);
+				};
 
-				double X0, Y0, Z0, X1, Y1, Z1, X2, Y2, Z2;
-				if (!Proj(P0, X0, Y0, Z0) || !Proj(P1, X1, Y1, Z1) || !Proj(P2, X2, Y2, Z2)) continue;
+				double X0, Y0, X1, Y1, X2, Y2;
+				if (!ProjVert(V0, X0, Y0) || !ProjVert(V1, X1, Y1) || !ProjVert(V2, X2, Y2)) return;
 				const double Area = (X1 - X0) * (Y2 - Y0) - (Y1 - Y0) * (X2 - X0);
-				if (FMath::Abs(Area) < 1.0e-5) continue;
+				if (!FMath::IsFinite(Area) || FMath::Abs(Area) < 1.0e-5) return;
 				const double InvArea = 1.0 / Area;
-
-				const FVector RawCross = FVector::CrossProduct(P2 - P0, P1 - P0);
-				const FVector AvgN = (TargetGeom->WorldNormals[I0] + TargetGeom->WorldNormals[I1] + TargetGeom->WorldNormals[I2]).GetSafeNormal();
-				const bool bFolded = (RawCross.Size() < 1.0e-7) || (FVector::DotProduct(RawCross.GetSafeNormal(), AvgN) < -0.20);
-
-				const float S0 = (OptionalPerVertStrain && OptionalPerVertStrain->IsValidIndex(I0)) ? (*OptionalPerVertStrain)[I0] : 1.0f;
-				const float S1 = (OptionalPerVertStrain && OptionalPerVertStrain->IsValidIndex(I1)) ? (*OptionalPerVertStrain)[I1] : 1.0f;
-				const float S2 = (OptionalPerVertStrain && OptionalPerVertStrain->IsValidIndex(I2)) ? (*OptionalPerVertStrain)[I2] : 1.0f;
-
-				const float E0 = (OptionalPerVertExcursionMm && OptionalPerVertExcursionMm->IsValidIndex(I0)) ? (*OptionalPerVertExcursionMm)[I0] : -1.0f;
-				const float E1 = (OptionalPerVertExcursionMm && OptionalPerVertExcursionMm->IsValidIndex(I1)) ? (*OptionalPerVertExcursionMm)[I1] : -1.0f;
-				const float E2 = (OptionalPerVertExcursionMm && OptionalPerVertExcursionMm->IsValidIndex(I2)) ? (*OptionalPerVertExcursionMm)[I2] : -1.0f;
 
 				const int32 MinX = FMath::Clamp(FMath::FloorToInt(FMath::Min3(X0, X1, X2)), 0, PanelW - 1);
 				const int32 MaxX = FMath::Clamp(FMath::CeilToInt(FMath::Max3(X0, X1, X2)), 0, PanelW - 1);
 				const int32 MinY = FMath::Clamp(FMath::FloorToInt(FMath::Min3(Y0, Y1, Y2)), 0, PanelH - 1);
 				const int32 MaxY = FMath::Clamp(FMath::CeilToInt(FMath::Max3(Y0, Y1, Y2)), 0, PanelH - 1);
+
+				const double InvZ0 = 1.0 / V0.Depth;
+				const double InvZ1 = 1.0 / V1.Depth;
+				const double InvZ2 = 1.0 / V2.Depth;
 
 				for (int32 Py = MinY; Py <= MaxY; ++Py)
 				{
@@ -542,7 +556,25 @@ namespace ADO_NS
 						const double W1 = ((X2 - Px) * (Y0 - Py) - (Y2 - Py) * (X0 - Px)) * InvArea;
 						const double W2 = 1.0 - W0 - W1;
 						if (W0 < -1.0e-4 || W1 < -1.0e-4 || W2 < -1.0e-4) continue;
-						const float D = static_cast<float>(W0 * Z0 + W1 * Z1 + W2 * Z2);
+
+						double DepthD = 0.0;
+						double BW0 = W0, BW1 = W1, BW2 = W2;
+						if (Aov.bOrthographic)
+						{
+							DepthD = W0 * V0.Depth + W1 * V1.Depth + W2 * V2.Depth;
+						}
+						else
+						{
+							const double InvZ = W0 * InvZ0 + W1 * InvZ1 + W2 * InvZ2;
+							if (InvZ <= 1.0e-9) continue;
+							DepthD = 1.0 / InvZ;
+							BW0 = (W0 * InvZ0) * DepthD;
+							BW1 = (W1 * InvZ1) * DepthD;
+							BW2 = (W2 * InvZ2) * DepthD;
+						}
+						const float D = static_cast<float>(DepthD);
+						if (!FMath::IsFinite(D) || D <= 0.5f) continue;
+
 						const int32 PIdx = Py * PanelW + Px;
 						if (D < ZBuf[PIdx])
 						{
@@ -551,6 +583,7 @@ namespace ADO_NS
 							if (OptionalPerVertStrain)
 							{
 								const bool bAlreadyDefect = (OptionalDefectMaskPixels && OptionalDefectMaskPixels->IsValidIndex(PIdx) && (*OptionalDefectMaskPixels)[PIdx]);
+								const bool bAlreadyHover = (OptionalHoverMaskPixels && OptionalHoverMaskPixels->IsValidIndex(PIdx) && (*OptionalHoverMaskPixels)[PIdx]);
 								if (bFolded || bAlreadyDefect)
 								{
 									Canvas[DstY * TotalW + (OffX[2] + Px)] = FColor(255, 42, 52, 255);
@@ -560,18 +593,100 @@ namespace ADO_NS
 									DefectMaxY = FMath::Max(DefectMaxY, Py);
 									++DefectPixelCount;
 								}
+								else if (bAlreadyHover)
+								{
+									Canvas[DstY * TotalW + (OffX[2] + Px)] = FColor(255, 32, 224, 255);
+								}
 								else
 								{
-									const float S = static_cast<float>(W0 * S0 + W1 * S1 + W2 * S2);
+									const float S = static_cast<float>(BW0 * V0.Strain + BW1 * V1.Strain + BW2 * V2.Strain);
 									Canvas[DstY * TotalW + (OffX[2] + Px)] = ColorFromStrainRatio(S);
 								}
 							}
-							if (OptionalPerVertExcursionMm && E0 >= 0.0f)
+							if (OptionalPerVertExcursionMm && bAllValidExc)
 							{
-								const float E = static_cast<float>(W0 * E0 + W1 * E1 + W2 * E2);
+								const float E = static_cast<float>(BW0 * V0.ExcMm + BW1 * V1.ExcMm + BW2 * V2.ExcMm);
 								Canvas[DstY * TotalW + (OffX[3] + Px)] = ColorFromMillimetersRamp(E, 40.0f);
 							}
 						}
+					}
+				}
+			};
+
+			for (int32 t = 0; t + 2 < TargetGeom->Indices.Num(); t += 3)
+			{
+				const int32 I0 = static_cast<int32>(TargetGeom->Indices[t]);
+				const int32 I1 = static_cast<int32>(TargetGeom->Indices[t + 1]);
+				const int32 I2 = static_cast<int32>(TargetGeom->Indices[t + 2]);
+				if (!TargetGeom->WorldPositions.IsValidIndex(I0) || !TargetGeom->WorldPositions.IsValidIndex(I1) || !TargetGeom->WorldPositions.IsValidIndex(I2)) continue;
+				if ((TargetGeom->ValidSectionVertexMask.IsValidIndex(I0) && !TargetGeom->ValidSectionVertexMask[I0]) ||
+					(TargetGeom->ValidSectionVertexMask.IsValidIndex(I1) && !TargetGeom->ValidSectionVertexMask[I1]) ||
+					(TargetGeom->ValidSectionVertexMask.IsValidIndex(I2) && !TargetGeom->ValidSectionVertexMask[I2]))
+				{
+					continue;
+				}
+				const FVector& P0 = TargetGeom->WorldPositions[I0];
+				const FVector& P1 = TargetGeom->WorldPositions[I1];
+				const FVector& P2 = TargetGeom->WorldPositions[I2];
+				if (P0.ContainsNaN() || P1.ContainsNaN() || P2.ContainsNaN()) continue;
+
+				const FVector RawCross = FVector::CrossProduct(P2 - P0, P1 - P0);
+				FVector AvgN = FVector::ZeroVector;
+				if (TargetGeom->WorldNormals.IsValidIndex(I0) && TargetGeom->WorldNormals.IsValidIndex(I1) && TargetGeom->WorldNormals.IsValidIndex(I2))
+				{
+					AvgN = (TargetGeom->WorldNormals[I0] + TargetGeom->WorldNormals[I1] + TargetGeom->WorldNormals[I2]).GetSafeNormal();
+				}
+				const bool bFolded = (RawCross.Size() < 1.0e-7) || (!AvgN.IsNearlyZero() && FVector::DotProduct(RawCross.GetSafeNormal(), AvgN) < -0.20);
+
+				const float S0 = (OptionalPerVertStrain && OptionalPerVertStrain->IsValidIndex(I0)) ? (*OptionalPerVertStrain)[I0] : 1.0f;
+				const float S1 = (OptionalPerVertStrain && OptionalPerVertStrain->IsValidIndex(I1)) ? (*OptionalPerVertStrain)[I1] : 1.0f;
+				const float S2 = (OptionalPerVertStrain && OptionalPerVertStrain->IsValidIndex(I2)) ? (*OptionalPerVertStrain)[I2] : 1.0f;
+
+				const float E0 = (OptionalPerVertExcursionMm && OptionalPerVertExcursionMm->IsValidIndex(I0)) ? (*OptionalPerVertExcursionMm)[I0] : -1.0f;
+				const float E1 = (OptionalPerVertExcursionMm && OptionalPerVertExcursionMm->IsValidIndex(I1)) ? (*OptionalPerVertExcursionMm)[I1] : -1.0f;
+				const float E2 = (OptionalPerVertExcursionMm && OptionalPerVertExcursionMm->IsValidIndex(I2)) ? (*OptionalPerVertExcursionMm)[I2] : -1.0f;
+				const bool bAllValidExc = (E0 >= 0.0f && E1 >= 0.0f && E2 >= 0.0f);
+
+				auto MakeClipVert = [&](const FVector& WPos, float S, float E) -> FStripClipVert
+				{
+					FStripClipVert CV;
+					const FVector Rel = WPos - Aov.CamLoc;
+					CV.Rx = FVector::DotProduct(Rel, CamRight);
+					CV.Ry = FVector::DotProduct(Rel, CamUp);
+					CV.Depth = FVector::DotProduct(Rel, CamFwd);
+					CV.Strain = S;
+					CV.ExcMm = E;
+					return CV;
+				};
+
+				const FStripClipVert InPoly[3] = { MakeClipVert(P0, S0, E0), MakeClipVert(P1, S1, E1), MakeClipVert(P2, S2, E2) };
+				FStripClipVert Clipped[4];
+				int32 ClipCount = 0;
+				for (int32 e = 0; e < 3; ++e)
+				{
+					const FStripClipVert& A = InPoly[e];
+					const FStripClipVert& B = InPoly[(e + 1) % 3];
+					const bool bAIn = (A.Depth >= NearClipCm);
+					const bool bBIn = (B.Depth >= NearClipCm);
+					if (bAIn && ClipCount < 4) Clipped[ClipCount++] = A;
+					if (bAIn != bBIn && ClipCount < 4)
+					{
+						const double Alpha = (NearClipCm - A.Depth) / (B.Depth - A.Depth);
+						FStripClipVert Mid;
+						Mid.Rx = FMath::Lerp(A.Rx, B.Rx, Alpha);
+						Mid.Ry = FMath::Lerp(A.Ry, B.Ry, Alpha);
+						Mid.Depth = NearClipCm;
+						Mid.Strain = FMath::Lerp(A.Strain, B.Strain, static_cast<float>(Alpha));
+						Mid.ExcMm = FMath::Lerp(A.ExcMm, B.ExcMm, static_cast<float>(Alpha));
+						Clipped[ClipCount++] = Mid;
+					}
+				}
+				if (ClipCount >= 3)
+				{
+					RasterizeStripTri(Clipped[0], Clipped[1], Clipped[2], bFolded, bAllValidExc);
+					if (ClipCount == 4)
+					{
+						RasterizeStripTri(Clipped[0], Clipped[2], Clipped[3], bFolded, bAllValidExc);
 					}
 				}
 			}
@@ -649,10 +764,11 @@ namespace ADO_NS
 			const FVector CamRight = CamBasis.GetScaledAxis(EAxis::Y);
 			const FVector CamUp = CamBasis.GetScaledAxis(EAxis::Z);
 
+			const float DepthCeiling = F.bOrthographic ? 65000.0f : 5.0e5f;
 			double MinD = 1.0e12;
 			for (const FLinearColor& D : F.DepthPixels)
 			{
-				if (FMath::IsFinite(D.R) && D.R > 0.5f && D.R < 5.0e5f)
+				if (FMath::IsFinite(D.R) && D.R > 0.5f && D.R < DepthCeiling)
 				{
 					MinD = FMath::Min(MinD, static_cast<double>(D.R));
 				}
