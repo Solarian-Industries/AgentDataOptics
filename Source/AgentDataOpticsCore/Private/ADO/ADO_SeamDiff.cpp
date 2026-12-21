@@ -7,19 +7,31 @@
 #include "ADO/ADO_PngStrip.h"
 #include "ADO/ADO_RhiGuards.h"
 
+#include "BoneWeights.h"
 #include "Components/LODSyncComponent.h"
 #include "Components/PrimitiveComponent.h"
 #include "Components/SkeletalMeshComponent.h"
 #include "Components/SkinnedMeshComponent.h"
+#include "Engine/SkeletalMesh.h"
+#include "Engine/SkinnedAssetCommon.h"
 #include "Engine/SubsurfaceProfile.h"
 #include "Engine/Texture.h"
 #include "Engine/World.h"
 #include "GameFramework/Actor.h"
+#include "Materials/MaterialInstance.h"
+#include "Materials/MaterialInstanceConstant.h"
+#include "Materials/MaterialInstanceDynamic.h"
 #include "Materials/MaterialInterface.h"
+#include "MeshDescription.h"
+#include "Misc/PackageName.h"
 #include "Misc/Paths.h"
 #include "Misc/ScopeExit.h"
 #include "Rendering/SkeletalMeshRenderData.h"
+#include "RenderingThread.h"
+#include "SkeletalMeshAttributes.h"
+#include "StaticMeshAttributes.h"
 #include "UObject/GCObjectScopeGuard.h"
+#include "UObject/SavePackage.h"
 
 namespace ADO_NS
 {
@@ -1231,6 +1243,726 @@ namespace ADO_NS
 			Report.WorstLodPositionGapP95Mm,
 			Report.WorstLodNormalDivergenceP95Deg);
 
+		return Report;
+	}
+
+	FModularSeamFixReport AutoFixModularCharacterSeams(
+		USkeletalMeshComponent* BodyComponent,
+		USkeletalMeshComponent* FaceComponent,
+		bool bWeldGeometryAndNormalsAcrossLods,
+		bool bCopySeamSkinWeights,
+		bool bDisableContactShadows,
+		bool bSyncTickGroupAndDisableURO,
+		bool bUnifySubsurfaceProfile,
+		float SeamPairMaxSearchMm,
+		float PositionFeatherRadiusCm,
+		bool bSaveModifiedAssets)
+	{
+		FModularSeamFixReport Report;
+		if (!BodyComponent || !FaceComponent)
+		{
+			Report.SummaryLog = TEXT("[AgentDataOptics — SeamFix] Failed: BodyComponent or FaceComponent is null.");
+			return Report;
+		}
+
+		// 1. Runtime shading & synchronization hardening
+		if (bDisableContactShadows)
+		{
+			BodyComponent->bCastContactShadow = false;
+			FaceComponent->bCastContactShadow = false;
+			BodyComponent->MarkRenderStateDirty();
+			FaceComponent->MarkRenderStateDirty();
+			Report.bDisabledContactShadows = true;
+		}
+
+		if (bSyncTickGroupAndDisableURO)
+		{
+			BodyComponent->bEnableUpdateRateOptimizations = false;
+			FaceComponent->bEnableUpdateRateOptimizations = false;
+			FaceComponent->SetTickGroup(TG_PostPhysics);
+			FaceComponent->AddTickPrerequisiteComponent(BodyComponent);
+			Report.bSyncedTickGroupAndDisabledURO = true;
+		}
+
+		if (bUnifySubsurfaceProfile)
+		{
+			auto FindSkinMatSlot = [](USkeletalMeshComponent* Comp, int32& OutSlot) -> UMaterialInterface*
+			{
+				OutSlot = INDEX_NONE;
+				UMaterialInterface* Best = nullptr;
+				int32 BestScore = -100;
+				for (int32 m = 0; m < Comp->GetNumMaterials(); ++m)
+				{
+					UMaterialInterface* Mat = Comp->GetMaterial(m);
+					if (!Mat) continue;
+					const FString N = Mat->GetName().ToLower();
+					int32 Score = 0;
+					if (N.Contains(TEXT("hide")) || N.Contains(TEXT("teeth")) || N.Contains(TEXT("eye")) ||
+						N.Contains(TEXT("lash")) || N.Contains(TEXT("lacrimal")) || N.Contains(TEXT("saliva")) || N.Contains(TEXT("shell")))
+					{
+						Score -= 50;
+					}
+					if (N.Contains(TEXT("skin")) || N.Contains(TEXT("body")) || N.Contains(TEXT("head")) || N.Contains(TEXT("face")))
+					{
+						Score += 20;
+					}
+					if (Mat->GetSubsurfaceProfile_Internal() != nullptr) Score += 10;
+					if (Score > BestScore)
+					{
+						BestScore = Score;
+						Best = Mat;
+						OutSlot = m;
+					}
+				}
+				return Best;
+			};
+
+			int32 BodySkinSlot = INDEX_NONE, FaceSkinSlot = INDEX_NONE;
+			UMaterialInterface* BodySkinMat = FindSkinMatSlot(BodyComponent, BodySkinSlot);
+			UMaterialInterface* FaceSkinMat = FindSkinMatSlot(FaceComponent, FaceSkinSlot);
+			USubsurfaceProfile* BodySsp = BodySkinMat ? BodySkinMat->GetSubsurfaceProfile_Internal() : nullptr;
+			USubsurfaceProfile* FaceSsp = FaceSkinMat ? FaceSkinMat->GetSubsurfaceProfile_Internal() : nullptr;
+			if (BodySsp && FaceSsp && BodySsp == FaceSsp)
+			{
+				Report.bUnifiedSubsurfaceProfile = true;
+			}
+			else if (FaceSsp && BodySkinMat && BodySkinSlot != INDEX_NONE)
+			{
+				if (UMaterialInstanceConstant* BodyMic = Cast<UMaterialInstanceConstant>(BodySkinMat))
+				{
+					BodyMic->Modify();
+					BodyMic->bOverrideSubsurfaceProfile = true;
+					BodyMic->SubsurfaceProfile = FaceSsp;
+					BodyMic->PostEditChange();
+					Report.bUnifiedSubsurfaceProfile = true;
+				}
+				else if (UMaterialInstanceDynamic* BodyMid = Cast<UMaterialInstanceDynamic>(BodySkinMat))
+				{
+					BodyMid->bOverrideSubsurfaceProfile = true;
+					BodyMid->SubsurfaceProfile = FaceSsp;
+					Report.bUnifiedSubsurfaceProfile = true;
+				}
+			}
+		}
+
+		// 2. Multi-LOD Cross-Mesh Seam Position + Shared Area-Weighted Smooth Normal + Skin-Weight Welding
+		USkeletalMesh* BodyMesh = BodyComponent->GetSkeletalMeshAsset();
+		USkeletalMesh* FaceMesh = FaceComponent->GetSkeletalMeshAsset();
+		if (bWeldGeometryAndNormalsAcrossLods && BodyMesh && FaceMesh)
+		{
+			const double MaxSearchCm = static_cast<double>(FMath::Clamp(SeamPairMaxSearchMm, 2.0f, 80.0f)) * 0.1;
+			const double MaxSearchSq = MaxSearchCm * MaxSearchCm;
+			const double FeatherRadCm = static_cast<double>(FMath::Clamp(PositionFeatherRadiusCm, 0.0f, 12.0f));
+			const double FeatherRadSq = FeatherRadCm * FeatherRadCm;
+
+			const FTransform BodyToWorld = BodyComponent->GetComponentTransform();
+			const FTransform FaceToWorld = FaceComponent->GetComponentTransform();
+			const FTransform FaceToBody = FaceToWorld.GetRelativeTransform(BodyToWorld);
+			const FTransform BodyToFace = BodyToWorld.GetRelativeTransform(FaceToWorld);
+
+			const int32 BodyLodNum = BodyMesh->GetLODNum();
+			const int32 FaceLodNum = FaceMesh->GetLODNum();
+			// MetaHuman characters pair 8 Face LODs with 4 Body LODs via BodyLOD = FaceLOD / 2.
+			const bool bIsMetaHumanTwoToOneLodPairing = (BodyLodNum >= 2 && FaceLodNum == BodyLodNum * 2);
+			const int32 MaxBodyLodCount = bIsMetaHumanTwoToOneLodPairing
+				? FMath::Min(4, BodyLodNum)
+				: FMath::Min3(4, BodyLodNum, FaceLodNum);
+
+			bool bModifiedBody = false;
+			bool bModifiedFace = false;
+
+			struct FMeshBoundaryInfo
+			{
+				TMap<FVertexID, int32> VertToWeld;
+				TArray<TArray<FVertexID>> WeldToVerts;
+				TArray<FVector> WeldPosBodySpace;
+				TSet<int32> BoundaryWeldIds;
+			};
+
+			auto ExtractBoundaryInfo = [](const FMeshDescription& MD, const FTransform& ToBodySpace, FMeshBoundaryInfo& Out)
+			{
+				const TVertexAttributesConstRef<FVector3f> PosAttr = MD.GetVertexPositions();
+				constexpr double WeldScale = 1.0 / 0.015; // 0.15 mm UV-split welding
+				TMap<FIntVector, int32> CellToWeld;
+				for (const FVertexID VID : MD.Vertices().GetElementIDs())
+				{
+					const FVector P = ToBodySpace.TransformPosition(FVector(PosAttr[VID]));
+					const FIntVector Key(
+						FMath::RoundToInt(P.X * WeldScale),
+						FMath::RoundToInt(P.Y * WeldScale),
+						FMath::RoundToInt(P.Z * WeldScale));
+					int32 WeldId = INDEX_NONE;
+					if (const int32* Existing = CellToWeld.Find(Key))
+					{
+						WeldId = *Existing;
+					}
+					else
+					{
+						WeldId = Out.WeldToVerts.AddDefaulted();
+						Out.WeldPosBodySpace.Add(P);
+						CellToWeld.Add(Key, WeldId);
+					}
+					Out.VertToWeld.Add(VID, WeldId);
+					Out.WeldToVerts[WeldId].Add(VID);
+				}
+
+				TMap<uint64, int32> EdgeCounts;
+				auto AddEdge = [&](int32 W0, int32 W1)
+				{
+					if (W0 == W1) return;
+					const uint32 Lo = static_cast<uint32>(FMath::Min(W0, W1));
+					const uint32 Hi = static_cast<uint32>(FMath::Max(W0, W1));
+					EdgeCounts.FindOrAdd((static_cast<uint64>(Lo) << 32) | static_cast<uint64>(Hi)) += 1;
+				};
+				for (const FTriangleID TID : MD.Triangles().GetElementIDs())
+				{
+					const TArrayView<const FVertexInstanceID> Insts = MD.GetTriangleVertexInstances(TID);
+					if (Insts.Num() != 3) continue;
+					const int32 W0 = Out.VertToWeld.FindRef(MD.GetVertexInstanceVertex(Insts[0]));
+					const int32 W1 = Out.VertToWeld.FindRef(MD.GetVertexInstanceVertex(Insts[1]));
+					const int32 W2 = Out.VertToWeld.FindRef(MD.GetVertexInstanceVertex(Insts[2]));
+					AddEdge(W0, W1);
+					AddEdge(W1, W2);
+					AddEdge(W2, W0);
+				}
+				for (const auto& KV : EdgeCounts)
+				{
+					if (KV.Value == 1)
+					{
+						Out.BoundaryWeldIds.Add(static_cast<int32>(KV.Key >> 32));
+						Out.BoundaryWeldIds.Add(static_cast<int32>(KV.Key & 0xFFFFFFFFu));
+					}
+				}
+			};
+
+			auto AccumulateAreaWeightedNormals = [](
+				const FMeshDescription& MD,
+				const FMeshBoundaryInfo& Info,
+				const FTransform& ToBodySpace,
+				TArray<FVector>& OutWeldNormSums)
+			{
+				OutWeldNormSums.Init(FVector::ZeroVector, Info.WeldToVerts.Num());
+				const TVertexAttributesConstRef<FVector3f> PosAttr = MD.GetVertexPositions();
+				FStaticMeshConstAttributes ConstAttribs(MD);
+				const TVertexInstanceAttributesConstRef<FVector3f> InstNorms = ConstAttribs.GetVertexInstanceNormals();
+
+				for (const FTriangleID TID : MD.Triangles().GetElementIDs())
+				{
+					const TArrayView<const FVertexInstanceID> Insts = MD.GetTriangleVertexInstances(TID);
+					if (Insts.Num() != 3) continue;
+					const FVertexID V0 = MD.GetVertexInstanceVertex(Insts[0]);
+					const FVertexID V1 = MD.GetVertexInstanceVertex(Insts[1]);
+					const FVertexID V2 = MD.GetVertexInstanceVertex(Insts[2]);
+					const FVector P0 = ToBodySpace.TransformPosition(FVector(PosAttr[V0]));
+					const FVector P1 = ToBodySpace.TransformPosition(FVector(PosAttr[V1]));
+					const FVector P2 = ToBodySpace.TransformPosition(FVector(PosAttr[V2]));
+					FVector AreaN = FVector::CrossProduct(P1 - P0, P2 - P0);
+					if (AreaN.SquaredLength() <= 1.0e-12) continue;
+
+					// Align geometric face-normal sign to the triangle's existing authored VertexInstanceNormals (winding-agnostic)
+					if (InstNorms.IsValid())
+					{
+						const FVector AvgAuthored = (
+							ToBodySpace.TransformVectorNoScale(FVector(InstNorms[Insts[0]])) +
+							ToBodySpace.TransformVectorNoScale(FVector(InstNorms[Insts[1]])) +
+							ToBodySpace.TransformVectorNoScale(FVector(InstNorms[Insts[2]]))).GetSafeNormal();
+						if (!AvgAuthored.IsNearlyZero() && FVector::DotProduct(AreaN, AvgAuthored) < 0.0)
+						{
+							AreaN = -AreaN;
+						}
+					}
+
+					const int32 W0 = Info.VertToWeld.FindRef(V0);
+					const int32 W1 = Info.VertToWeld.FindRef(V1);
+					const int32 W2 = Info.VertToWeld.FindRef(V2);
+					if (OutWeldNormSums.IsValidIndex(W0)) OutWeldNormSums[W0] += AreaN;
+					if (OutWeldNormSums.IsValidIndex(W1)) OutWeldNormSums[W1] += AreaN;
+					if (OutWeldNormSums.IsValidIndex(W2)) OutWeldNormSums[W2] += AreaN;
+				}
+			};
+
+			auto WriteWeldNormalAndOrthonormalizeTangent = [](
+				const FMeshDescription& MD,
+				const TArray<FVertexID>& Verts,
+				const FVector3f& NewNormalLocal,
+				TVertexInstanceAttributesRef<FVector3f>& InstNormals,
+				TVertexInstanceAttributesRef<FVector3f>& InstTangents)
+			{
+				if (!InstNormals.IsValid() || NewNormalLocal.IsNearlyZero()) return;
+				for (const FVertexID VID : Verts)
+				{
+					for (const FVertexInstanceID InstID : MD.GetVertexVertexInstanceIDs(VID))
+					{
+						InstNormals[InstID] = NewNormalLocal;
+						if (InstTangents.IsValid())
+						{
+							const FVector3f OldT = InstTangents[InstID];
+							const FVector3f OrthoT = (OldT - NewNormalLocal * FVector3f::DotProduct(OldT, NewNormalLocal)).GetSafeNormal();
+							if (!OrthoT.IsNearlyZero())
+							{
+								InstTangents[InstID] = OrthoT;
+							}
+						}
+					}
+				}
+			};
+
+			const FReferenceSkeleton& BodyRefSkel = BodyMesh->GetRefSkeleton();
+			const FReferenceSkeleton& FaceRefSkel = FaceMesh->GetRefSkeleton();
+
+			// Store LOD0 unified smooth seam normals (Body space) so coarser LODs keep Body in its native
+			// LOD0 smooth normal-map tangent frame without fighting baked Face LOD compensation normal maps.
+			TArray<TPair<FVector, FVector>> Lod0UnifiedSeamNormals;
+			auto FindNearestLod0SmoothNormal = [&](const FVector& PosBodySpace, const FVector& FallbackNormal) -> FVector
+			{
+				if (Lod0UnifiedSeamNormals.Num() == 0) return FallbackNormal;
+				double BestD2 = DBL_MAX;
+				int32 BestIdx = INDEX_NONE;
+				for (int32 i = 0; i < Lod0UnifiedSeamNormals.Num(); ++i)
+				{
+					const double D2 = FVector::DistSquared(PosBodySpace, Lod0UnifiedSeamNormals[i].Key);
+					if (D2 < BestD2)
+					{
+						BestD2 = D2;
+						BestIdx = i;
+					}
+				}
+				return (BestIdx != INDEX_NONE && BestD2 <= 16.0) ? Lod0UnifiedSeamNormals[BestIdx].Value : FallbackNormal;
+			};
+
+			auto DoesFaceLodUseBakedLodNormalMap = [&](const FMeshDescription& InFaceMD) -> bool
+			{
+				FStaticMeshConstAttributes ConstAttrs(InFaceMD);
+				TPolygonGroupAttributesConstRef<FName> SlotNames = ConstAttrs.GetPolygonGroupMaterialSlotNames();
+				const TArray<FSkeletalMaterial>& FaceMats = FaceMesh->GetMaterials();
+				for (const FPolygonGroupID PG : InFaceMD.PolygonGroups().GetElementIDs())
+				{
+					const FName SlotName = SlotNames.IsValid() ? SlotNames[PG] : NAME_None;
+					const FString SlotLower = SlotName.ToString().ToLower();
+					if (SlotLower.Contains(TEXT("teeth")) || SlotLower.Contains(TEXT("eye")) || SlotLower.Contains(TEXT("lash")) || SlotLower.Contains(TEXT("saliva")))
+					{
+						continue;
+					}
+					for (int32 mIdx = 0; mIdx < FaceMats.Num(); ++mIdx)
+					{
+						if (FaceMats[mIdx].MaterialSlotName == SlotName || FaceMats[mIdx].ImportedMaterialSlotName == SlotName)
+						{
+							UMaterialInterface* Mat = FaceComponent->GetMaterial(mIdx);
+							if (!Mat) Mat = FaceMats[mIdx].MaterialInterface;
+							for (UMaterialInterface* Cur = Mat; Cur != nullptr; )
+							{
+								if (const UMaterialInstance* MI = Cast<UMaterialInstance>(Cur))
+								{
+									for (const FTextureParameterValue& TPV : MI->TextureParameterValues)
+									{
+										const FString ParamLower = TPV.ParameterInfo.Name.ToString().ToLower();
+										if (ParamLower.Contains(TEXT("normal lod baked")) && TPV.ParameterValue != nullptr)
+										{
+											return true;
+										}
+									}
+									Cur = MI->Parent;
+								}
+								else
+								{
+									break;
+								}
+							}
+						}
+					}
+				}
+				return false;
+			};
+
+			for (int32 BodyLodIdx = 0; BodyLodIdx < MaxBodyLodCount; ++BodyLodIdx)
+			{
+				const int32 FaceLodIdx = bIsMetaHumanTwoToOneLodPairing ? (BodyLodIdx * 2) : BodyLodIdx;
+				if (!BodyMesh->HasMeshDescription(BodyLodIdx) || !FaceMesh->HasMeshDescription(FaceLodIdx))
+				{
+					continue;
+				}
+				FMeshDescription* BodyMD = BodyMesh->GetMeshDescription(BodyLodIdx);
+				FMeshDescription* FaceMD = FaceMesh->GetMeshDescription(FaceLodIdx);
+				if (!BodyMD || !FaceMD) continue;
+
+				FMeshBoundaryInfo BodyInfo, FaceInfo;
+				ExtractBoundaryInfo(*BodyMD, FTransform::Identity, BodyInfo);
+				ExtractBoundaryInfo(*FaceMD, FaceToBody, FaceInfo);
+
+				if (BodyInfo.BoundaryWeldIds.Num() == 0 || FaceInfo.BoundaryWeldIds.Num() == 0)
+				{
+					continue;
+				}
+
+				// Pair each Body boundary weld cluster to its nearest Face boundary weld cluster (within MaxSearchCm)
+				TArray<int32> FaceBoundList = FaceInfo.BoundaryWeldIds.Array();
+				TMap<int32, int32> BodyWeldToFaceWeld;
+				TMap<int32, int32> FaceWeldToBodyWeld;
+
+				for (int32 BW : BodyInfo.BoundaryWeldIds)
+				{
+					const FVector& PB = BodyInfo.WeldPosBodySpace[BW];
+					double BestD2 = MaxSearchSq;
+					int32 BestFW = INDEX_NONE;
+					for (int32 FW : FaceBoundList)
+					{
+						const double D2 = FVector::DistSquared(PB, FaceInfo.WeldPosBodySpace[FW]);
+						if (D2 <= BestD2)
+						{
+							BestD2 = D2;
+							BestFW = FW;
+						}
+					}
+					if (BestFW != INDEX_NONE)
+					{
+						BodyWeldToFaceWeld.Add(BW, BestFW);
+						if (!FaceWeldToBodyWeld.Contains(BestFW))
+						{
+							FaceWeldToBodyWeld.Add(BestFW, BW);
+						}
+						else
+						{
+							const int32 PrevBW = FaceWeldToBodyWeld[BestFW];
+							if (BestD2 < FVector::DistSquared(BodyInfo.WeldPosBodySpace[PrevBW], FaceInfo.WeldPosBodySpace[BestFW]))
+							{
+								FaceWeldToBodyWeld[BestFW] = BW;
+							}
+						}
+					}
+				}
+
+				if (BodyWeldToFaceWeld.Num() == 0)
+				{
+					continue;
+				}
+
+				BodyMesh->Modify();
+				FaceMesh->Modify();
+
+				TVertexAttributesRef<FVector3f> BodyPosAttr = BodyMD->GetVertexPositions();
+				FStaticMeshAttributes BodyAttribs(*BodyMD);
+				FStaticMeshAttributes FaceAttribs(*FaceMD);
+				TVertexInstanceAttributesRef<FVector3f> BodyInstNormals = BodyAttribs.GetVertexInstanceNormals();
+				TVertexInstanceAttributesRef<FVector3f> BodyInstTangents = BodyAttribs.GetVertexInstanceTangents();
+				TVertexInstanceAttributesRef<FVector3f> FaceInstNormals = FaceAttribs.GetVertexInstanceNormals();
+				TVertexInstanceAttributesRef<FVector3f> FaceInstTangents = FaceAttribs.GetVertexInstanceTangents();
+
+				// Step 2B: Exact 0.000 mm Position Weld on Body seam vertices (keeping Face DNA positions untouched)
+				struct FMovedSeamAnchor
+				{
+					FVector OrigPos;
+					FVector Delta;
+				};
+				TArray<FMovedSeamAnchor> MovedAnchors;
+				TSet<int32> SeamBodyWelds;
+				for (const auto& Pair : BodyWeldToFaceWeld)
+				{
+					const int32 BW = Pair.Key;
+					const int32 FW = Pair.Value;
+					SeamBodyWelds.Add(BW);
+					const FVector OrigP = BodyInfo.WeldPosBodySpace[BW];
+					const FVector TargetP = FaceInfo.WeldPosBodySpace[FW];
+					const FVector Delta = TargetP - OrigP;
+					const float GapMm = static_cast<float>(Delta.Size() * 10.0);
+					Report.MaxClosedPositionGapMm = FMath::Max(Report.MaxClosedPositionGapMm, GapMm);
+
+					if (GapMm > 0.005f)
+					{
+						MovedAnchors.Add({ OrigP, Delta });
+						for (const FVertexID VID : BodyInfo.WeldToVerts[BW])
+						{
+							BodyPosAttr[VID] = FVector3f(TargetP);
+						}
+						BodyInfo.WeldPosBodySpace[BW] = TargetP;
+					}
+					Report.TotalWeldedBoundaryVertices += BodyInfo.WeldToVerts[BW].Num();
+				}
+
+				// Smoothly feather interior Body vertices within FeatherRadCm of moved seam vertices
+				TSet<int32> FeatheredBodyWelds;
+				if (MovedAnchors.Num() > 0 && FeatherRadCm > 0.05)
+				{
+					FBox AnchorBox(ForceInit);
+					for (const FMovedSeamAnchor& A : MovedAnchors) AnchorBox += A.OrigPos;
+					AnchorBox = AnchorBox.ExpandBy(FeatherRadCm);
+
+					for (int32 W = 0; W < BodyInfo.WeldToVerts.Num(); ++W)
+					{
+						if (SeamBodyWelds.Contains(W)) continue;
+						const FVector& PW = BodyInfo.WeldPosBodySpace[W];
+						if (!AnchorBox.IsInsideOrOn(PW)) continue;
+
+						double WeightSum = 0.0;
+						FVector BlendedDelta = FVector::ZeroVector;
+						double MinDist = FeatherRadCm;
+						for (const FMovedSeamAnchor& A : MovedAnchors)
+						{
+							const double D2 = FVector::DistSquared(PW, A.OrigPos);
+							if (D2 >= FeatherRadSq) continue;
+							const double D = FMath::Sqrt(D2);
+							MinDist = FMath::Min(MinDist, D);
+							const double InvW = 1.0 / (D2 + 0.04);
+							WeightSum += InvW;
+							BlendedDelta += A.Delta * InvW;
+						}
+						if (WeightSum > 0.0 && MinDist < FeatherRadCm)
+						{
+							const double T = FMath::Clamp(1.0 - (MinDist / FeatherRadCm), 0.0, 1.0);
+							const double SmoothW = T * T * (3.0 - 2.0 * T);
+							const FVector NewP = PW + (BlendedDelta / WeightSum) * SmoothW;
+							for (const FVertexID VID : BodyInfo.WeldToVerts[W])
+							{
+								BodyPosAttr[VID] = FVector3f(NewP);
+							}
+							BodyInfo.WeldPosBodySpace[W] = NewP;
+							FeatheredBodyWelds.Add(W);
+							Report.TotalFeatheredInteriorVertices += BodyInfo.WeldToVerts[W].Num();
+						}
+					}
+				}
+
+				// Step 2C: Cross-Mesh Shared Area-Weighted Smooth Boundary Normals across union of Body + Face incident triangles
+				TArray<FVector> BodyAreaNorms, FaceAreaNorms;
+				AccumulateAreaWeightedNormals(*BodyMD, BodyInfo, FTransform::Identity, BodyAreaNorms);
+				AccumulateAreaWeightedNormals(*FaceMD, FaceInfo, FaceToBody, FaceAreaNorms);
+
+				const bool bFaceUsesBakedLodNormalComp = (FaceLodIdx > 0) && DoesFaceLodUseBakedLodNormalMap(*FaceMD);
+				TArray<TPair<FVector, FVector>> CurrentLodSeamNormals;
+
+				for (const auto& Pair : BodyWeldToFaceWeld)
+				{
+					const int32 BW = Pair.Key;
+					const int32 FW = Pair.Value;
+					const FVector NB = BodyAreaNorms[BW].GetSafeNormal();
+					const FVector NF = FaceAreaNorms[FW].GetSafeNormal();
+					if (!NB.IsNearlyZero() && !NF.IsNearlyZero())
+					{
+						const float PreAng = static_cast<float>(FMath::RadiansToDegrees(FMath::Acos(FMath::Clamp(FVector::DotProduct(NB, NF), -1.0, 1.0))));
+						Report.MaxPreWeldNormalDivergenceDeg = FMath::Max(Report.MaxPreWeldNormalDivergenceDeg, PreAng);
+					}
+
+					const FVector CombinedLocal = (BodyAreaNorms[BW] + FaceAreaNorms[FW]).GetSafeNormal();
+					const FVector TargetBodyNormal = (BodyLodIdx == 0)
+						? CombinedLocal
+						: FindNearestLod0SmoothNormal(BodyInfo.WeldPosBodySpace[BW], CombinedLocal);
+
+					if (BodyLodIdx == 0 && !TargetBodyNormal.IsNearlyZero())
+					{
+						Lod0UnifiedSeamNormals.Emplace(BodyInfo.WeldPosBodySpace[BW], TargetBodyNormal);
+					}
+
+					if (!TargetBodyNormal.IsNearlyZero())
+					{
+						CurrentLodSeamNormals.Emplace(BodyInfo.WeldPosBodySpace[BW], TargetBodyNormal);
+						WriteWeldNormalAndOrthonormalizeTangent(*BodyMD, BodyInfo.WeldToVerts[BW], FVector3f(TargetBodyNormal), BodyInstNormals, BodyInstTangents);
+						if (!bFaceUsesBakedLodNormalComp)
+						{
+							const FVector SharedFaceSpace = BodyToFace.TransformVectorNoScale(TargetBodyNormal).GetSafeNormal();
+							WriteWeldNormalAndOrthonormalizeTangent(*FaceMD, FaceInfo.WeldToVerts[FW], FVector3f(SharedFaceSpace), FaceInstNormals, FaceInstTangents);
+						}
+					}
+				}
+
+				// Cover any remaining Face seam welds not targeted by Body->Face (handles unequal LOD ring density)
+				if (!bFaceUsesBakedLodNormalComp)
+				{
+					for (int32 FW : FaceInfo.BoundaryWeldIds)
+					{
+						if (FaceWeldToBodyWeld.Contains(FW)) continue;
+						const FVector& PF = FaceInfo.WeldPosBodySpace[FW];
+						double BestD2 = MaxSearchSq;
+						int32 BestBW = INDEX_NONE;
+						for (int32 BW : SeamBodyWelds)
+						{
+							const double D2 = FVector::DistSquared(PF, BodyInfo.WeldPosBodySpace[BW]);
+							if (D2 <= BestD2) { BestD2 = D2; BestBW = BW; }
+						}
+						if (BestBW != INDEX_NONE)
+						{
+							const FVector CombinedLocal = (BodyAreaNorms[BestBW] + FaceAreaNorms[FW]).GetSafeNormal();
+							const FVector TargetNormal = (BodyLodIdx == 0)
+								? CombinedLocal
+								: FindNearestLod0SmoothNormal(PF, CombinedLocal);
+							if (!TargetNormal.IsNearlyZero())
+							{
+								const FVector SharedFaceSpace = BodyToFace.TransformVectorNoScale(TargetNormal).GetSafeNormal();
+								WriteWeldNormalAndOrthonormalizeTangent(*FaceMD, FaceInfo.WeldToVerts[FW], FVector3f(SharedFaceSpace), FaceInstNormals, FaceInstTangents);
+							}
+						}
+					}
+				}
+
+				// Refresh smooth normals on feathered interior Body vertices
+				for (int32 FW : FeatheredBodyWelds)
+				{
+					const FVector SmoothN = BodyAreaNorms[FW].GetSafeNormal();
+					if (!SmoothN.IsNearlyZero())
+					{
+						WriteWeldNormalAndOrthonormalizeTangent(*BodyMD, BodyInfo.WeldToVerts[FW], FVector3f(SmoothN), BodyInstNormals, BodyInstTangents);
+					}
+				}
+
+				// Step 2D: Cross-Mesh Seam Skin-Weight Parity (copy paired Face bone weights onto Body seam vertices)
+				if (bCopySeamSkinWeights)
+				{
+					FSkeletalMeshAttributes BodySkelAttrs(*BodyMD);
+					FSkeletalMeshAttributes FaceSkelAttrs(*FaceMD);
+					FSkinWeightsVertexAttributesRef BodyVSW = BodySkelAttrs.GetVertexSkinWeights();
+					FSkinWeightsVertexAttributesRef FaceVSW = FaceSkelAttrs.GetVertexSkinWeights();
+					if (BodyVSW.IsValid() && FaceVSW.IsValid())
+					{
+						for (const auto& Pair : BodyWeldToFaceWeld)
+						{
+							const int32 BW = Pair.Key;
+							const int32 FW = Pair.Value;
+							if (FaceInfo.WeldToVerts[FW].Num() == 0) continue;
+							const FVertexID FaceSampleVID = FaceInfo.WeldToVerts[FW][0];
+
+							TArray<UE::AnimationCore::FBoneWeight> MappedWeights;
+							bool bAllBonesMapped = true;
+							for (UE::AnimationCore::FBoneWeight SrcW : FaceVSW.Get(FaceSampleVID))
+							{
+								if (SrcW.GetWeight() <= 0.0f) continue;
+								const int32 SrcBoneIdx = SrcW.GetBoneIndex();
+								if (!FaceRefSkel.IsValidIndex(SrcBoneIdx)) { bAllBonesMapped = false; break; }
+								const FName BoneName = FaceRefSkel.GetBoneName(SrcBoneIdx);
+								const int32 DstBoneIdx = BodyRefSkel.FindBoneIndex(BoneName);
+								if (DstBoneIdx == INDEX_NONE) { bAllBonesMapped = false; break; }
+								MappedWeights.Emplace(static_cast<FBoneIndexType>(DstBoneIdx), SrcW.GetWeight());
+							}
+
+							if (bAllBonesMapped && MappedWeights.Num() > 0)
+							{
+								const UE::AnimationCore::FBoneWeights NewWeights = UE::AnimationCore::FBoneWeights::Create(MappedWeights);
+								for (const FVertexID BodyVID : BodyInfo.WeldToVerts[BW])
+								{
+									BodyVSW.Set(BodyVID, NewWeights);
+									++Report.TotalCopiedSkinWeightVertices;
+								}
+							}
+						}
+					}
+				}
+
+				// Lock bRecomputeNormals = false so UE 5.9's SkeletalMesh builder preserves our welded normals
+				if (FSkeletalMeshLODInfo* BodyLodInfo = BodyMesh->GetLODInfo(BodyLodIdx))
+				{
+					BodyLodInfo->BuildSettings.bRecomputeNormals = false;
+					BodyLodInfo->BuildSettings.bRecomputeTangents = false;
+				}
+				if (FSkeletalMeshLODInfo* FaceLodInfo = FaceMesh->GetLODInfo(FaceLodIdx))
+				{
+					FaceLodInfo->BuildSettings.bRecomputeNormals = false;
+					FaceLodInfo->BuildSettings.bRecomputeTangents = false;
+				}
+
+				BodyMesh->CommitMeshDescription(BodyLodIdx);
+				FaceMesh->CommitMeshDescription(FaceLodIdx);
+				bModifiedBody = true;
+				bModifiedFace = true;
+				++Report.WeldedLodCount;
+
+				// For 8-LOD MetaHumans (BodyLOD = FaceLOD / 2), also align the paired odd Face LOD (FaceLodIdx + 1)
+				if (bIsMetaHumanTwoToOneLodPairing && CurrentLodSeamNormals.Num() > 0)
+				{
+					const int32 OddFaceLodIdx = FaceLodIdx + 1;
+					if (FaceMesh->HasMeshDescription(OddFaceLodIdx))
+					{
+						if (FMeshDescription* OddFaceMD = FaceMesh->GetMeshDescription(OddFaceLodIdx))
+						{
+							const bool bOddUsesBakedComp = DoesFaceLodUseBakedLodNormalMap(*OddFaceMD);
+							if (!bOddUsesBakedComp)
+							{
+								FMeshBoundaryInfo OddFaceInfo;
+								ExtractBoundaryInfo(*OddFaceMD, FaceToBody, OddFaceInfo);
+								FStaticMeshAttributes OddFaceAttribs(*OddFaceMD);
+								TVertexInstanceAttributesRef<FVector3f> OddNorms = OddFaceAttribs.GetVertexInstanceNormals();
+								TVertexInstanceAttributesRef<FVector3f> OddTans = OddFaceAttribs.GetVertexInstanceTangents();
+								for (int32 FW : OddFaceInfo.BoundaryWeldIds)
+								{
+									const FVector& PF = OddFaceInfo.WeldPosBodySpace[FW];
+									double BestD2 = MaxSearchSq;
+									int32 BestIdx = INDEX_NONE;
+									for (int32 i = 0; i < CurrentLodSeamNormals.Num(); ++i)
+									{
+										const double D2 = FVector::DistSquared(PF, CurrentLodSeamNormals[i].Key);
+										if (D2 <= BestD2) { BestD2 = D2; BestIdx = i; }
+									}
+									if (BestIdx != INDEX_NONE)
+									{
+										const FVector SharedFaceSpace = BodyToFace.TransformVectorNoScale(CurrentLodSeamNormals[BestIdx].Value).GetSafeNormal();
+										WriteWeldNormalAndOrthonormalizeTangent(*OddFaceMD, OddFaceInfo.WeldToVerts[FW], FVector3f(SharedFaceSpace), OddNorms, OddTans);
+									}
+								}
+							}
+							if (FSkeletalMeshLODInfo* OddFaceLodInfo = FaceMesh->GetLODInfo(OddFaceLodIdx))
+							{
+								OddFaceLodInfo->BuildSettings.bRecomputeNormals = false;
+								OddFaceLodInfo->BuildSettings.bRecomputeTangents = false;
+							}
+							FaceMesh->CommitMeshDescription(OddFaceLodIdx);
+						}
+					}
+				}
+			}
+
+			if (bModifiedBody)
+			{
+				BodyMesh->PostEditChange();
+				BodyMesh->MarkPackageDirty();
+			}
+			if (bModifiedFace)
+			{
+				FaceMesh->PostEditChange();
+				FaceMesh->MarkPackageDirty();
+			}
+
+			if (bModifiedBody || bModifiedFace)
+			{
+				BodyComponent->MarkRenderStateDirty();
+				FaceComponent->MarkRenderStateDirty();
+				if (BodyComponent->IsRegistered()) BodyComponent->RecreateRenderState_Concurrent();
+				if (FaceComponent->IsRegistered()) FaceComponent->RecreateRenderState_Concurrent();
+				BodyComponent->RefreshBoneTransforms();
+				FaceComponent->RefreshBoneTransforms();
+				FlushRenderingCommands();
+
+				if (bSaveModifiedAssets)
+				{
+					auto SaveAssetPkg = [](UObject* Asset)
+					{
+						if (!Asset) return;
+						UPackage* Pkg = Asset->GetOutermost();
+						if (!Pkg || Pkg == GetTransientPackage() || Pkg->GetName().StartsWith(TEXT("/Temp/"))) return;
+						FString Filename;
+						if (FPackageName::TryConvertLongPackageNameToFilename(Pkg->GetName(), Filename, FPackageName::GetAssetPackageExtension()))
+						{
+							FSavePackageArgs Args;
+							Args.TopLevelFlags = RF_Public | RF_Standalone;
+							UPackage::SavePackage(Pkg, Asset, *Filename, Args);
+						}
+					};
+					if (bModifiedBody) SaveAssetPkg(BodyMesh);
+					if (bModifiedFace) SaveAssetPkg(FaceMesh);
+				}
+			}
+		}
+
+		Report.bSuccess = (Report.WeldedLodCount > 0 || Report.bDisabledContactShadows || Report.bSyncedTickGroupAndDisabledURO);
+		Report.SummaryLog = FString::Printf(
+			TEXT("[AgentDataOptics — SeamFix] %s <-> %s (%s) | WeldedLODs=%d SeamVerts=%d FeatheredInterior=%d CopiedWeights=%d | MaxClosedGap=%.2fmm MaxPreWeldNormDiv=%.1fdeg | ContactShadowOff=%s TickSyncUROOff=%s SssUnified=%s"),
+			*BodyComponent->GetName(),
+			*FaceComponent->GetName(),
+			Report.bSuccess ? TEXT("OK") : TEXT("NO_OP"),
+			Report.WeldedLodCount,
+			Report.TotalWeldedBoundaryVertices,
+			Report.TotalFeatheredInteriorVertices,
+			Report.TotalCopiedSkinWeightVertices,
+			Report.MaxClosedPositionGapMm,
+			Report.MaxPreWeldNormalDivergenceDeg,
+			Report.bDisabledContactShadows ? TEXT("YES") : TEXT("NO"),
+			Report.bSyncedTickGroupAndDisabledURO ? TEXT("YES") : TEXT("NO"),
+			Report.bUnifiedSubsurfaceProfile ? TEXT("YES") : TEXT("NO"));
 		return Report;
 	}
 }

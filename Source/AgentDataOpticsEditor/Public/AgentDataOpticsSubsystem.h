@@ -175,6 +175,33 @@ public:
 		float MaxAllowedShadingStageStepP95 = 0.035f);
 
 	/**
+	 * Native C++ MetaHuman / Modular Character Seam Auto-Fixer (stock UE 5.9+ compatible, zero Blueprints):
+	 * Canonical call order: run_modular_seam_differential_optics (before) -> auto_fix_modular_character_seams
+	 * -> run_modular_seam_differential_optics (after) to verify 0.000 mm gap and < 1 deg normal divergence.
+	 *   1. Welds open-boundary Body seam vertices onto Face seam vertices (0.000 mm gap, preserving Face RigLogic DNA)
+	 *      with smooth interior-ring feathering (PositionFeatherRadiusCm, cm) across authored LODs (supports both
+	 *      1:1 LOD meshes and 8-LOD Face / 4-LOD Body MetaHumans paired via BodyLOD = FaceLOD / 2).
+	 *   2. Computes cross-mesh area-weighted shared smooth vertex normals across Body + Face incident triangles,
+	 *      re-orthonormalizes tangents, and locks BuildSettings.bRecomputeNormals = false so UE 5.9 rebuilds preserve them.
+	 *   3. Copies paired Face seam bone skin weights onto Body seam vertices for zero dynamic separation in animation.
+	 *   4. Disables bCastContactShadow on split skin components, syncs Face tick group to TG_PostPhysics +
+	 *      AddTickPrerequisiteComponent(Body) with URO disabled, and unifies SubsurfaceProfile parity.
+	 * Units: SeamPairMaxSearchMm (mm), PositionFeatherRadiusCm (cm). Only saves assets to disk when bSaveModifiedAssets = true.
+	 */
+	UFUNCTION(BlueprintCallable, Category = "AgentDataOptics|Seam")
+	FADOModularSeamFixReport AutoFixModularCharacterSeams(
+		USkeletalMeshComponent* BodyComponent,
+		USkeletalMeshComponent* FaceComponent,
+		bool bWeldGeometryAndNormalsAcrossLods = true,
+		bool bCopySeamSkinWeights = true,
+		bool bDisableContactShadows = true,
+		bool bSyncTickGroupAndDisableURO = true,
+		bool bUnifySubsurfaceProfile = true,
+		float SeamPairMaxSearchMm = 25.0f,
+		float PositionFeatherRadiusCm = 2.5f,
+		bool bSaveModifiedAssets = false);
+
+	/**
 	 * Two-sided 3D garment-to-body spatial-grid metrology stratified across 7 anatomical zones
 	 * (CollarRim, Shoulders, UpperBack, UpperChest, Sleeves, WaistHips, SkirtDrape) + 3D open-boundary
 	 * collar rim loop detection, underbust drape check, skirt lampshade check, and optional multi-layer

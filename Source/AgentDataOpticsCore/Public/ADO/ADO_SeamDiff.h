@@ -21,6 +21,7 @@
 #if ADO_WITH_SEAM_DIFF
 
 class UPrimitiveComponent;
+class USkeletalMeshComponent;
 
 namespace ADO_NS
 {
@@ -112,6 +113,44 @@ namespace ADO_NS
 		float MaxAllowedNormalStepP95Deg = 8.0f,
 		float MaxAllowedBaseColorStepP95 = 0.035f,
 		float MaxAllowedShadingStageStepP95 = 0.035f);
+
+	struct FModularSeamFixReport
+	{
+		bool bSuccess = false;
+		int32 WeldedLodCount = 0;
+		int32 TotalWeldedBoundaryVertices = 0;
+		int32 TotalFeatheredInteriorVertices = 0;
+		int32 TotalCopiedSkinWeightVertices = 0;
+		float MaxClosedPositionGapMm = 0.0f;
+		float MaxPreWeldNormalDivergenceDeg = 0.0f;
+		bool bDisabledContactShadows = false;
+		bool bSyncedTickGroupAndDisabledURO = false;
+		bool bUnifiedSubsurfaceProfile = false;
+		FString SummaryLog;
+	};
+
+	/**
+	 * Native C++ MetaHuman / Modular Character Seam Auto-Fixer (stock UE 5.9+ compatible, zero Blueprints):
+	 *   1. Welds open-boundary Body seam vertices onto Face seam vertices (0.000 mm gap, preserving Face DNA)
+	 *      with smooth interior-ring feathering across authored LODs (supports both 1:1 LODs and 8-LOD Face / 4-LOD Body MetaHumans).
+	 *   2. Computes cross-mesh area-weighted shared smooth vertex normals across Body + Face incident triangles,
+	 *      re-orthonormalizes tangents, and locks BuildSettings.bRecomputeNormals = false so UE 5.9 rebuilds preserve them.
+	 *   3. Copies paired Face seam bone skin weights onto Body seam vertices for zero dynamic separation in animation.
+	 *   4. Disables bCastContactShadow on split skin components, syncs Face tick group to TG_PostPhysics +
+	 *      AddTickPrerequisiteComponent(Body) with URO disabled, and unifies SubsurfaceProfile parity.
+	 * Only saves modified packages to disk when bSaveModifiedAssets = true.
+	 */
+	ADO_API FModularSeamFixReport AutoFixModularCharacterSeams(
+		USkeletalMeshComponent* BodyComponent,
+		USkeletalMeshComponent* FaceComponent,
+		bool bWeldGeometryAndNormalsAcrossLods = true,
+		bool bCopySeamSkinWeights = true,
+		bool bDisableContactShadows = true,
+		bool bSyncTickGroupAndDisableURO = true,
+		bool bUnifySubsurfaceProfile = true,
+		float SeamPairMaxSearchMm = 25.0f,
+		float PositionFeatherRadiusCm = 2.5f,
+		bool bSaveModifiedAssets = false);
 }
 
 #endif // ADO_WITH_SEAM_DIFF

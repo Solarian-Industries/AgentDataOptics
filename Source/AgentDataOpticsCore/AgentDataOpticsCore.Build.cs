@@ -34,6 +34,7 @@ public class AgentDataOpticsCore : ModuleRules
 			"MeshDescription",
 			"StaticMeshDescription",
 			"SkeletalMeshDescription",
+			"AnimationCore",
 			"GeometryFramework",
 			"GeometryCore",
 			"ChaosCloth",

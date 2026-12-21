@@ -1115,6 +1115,56 @@ struct AGENTDATAOPTICSEDITOR_API FADOModularSeamDifferentialReport
 	FString SummaryLog;
 };
 
+/**
+ * Report from AutoFixModularCharacterSeams (cross-LOD Body<->Face seam position, shared smooth normal,
+ * and skin-weight welding + Contact Shadow / TickGroup / URO / SubsurfaceProfile remediation).
+ */
+USTRUCT(BlueprintType)
+struct AGENTDATAOPTICSEDITOR_API FADOModularSeamFixReport
+{
+	GENERATED_BODY()
+
+	/** True when at least one LOD was welded or runtime shading/tick hardening was applied. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Seam")
+	bool bSuccess = false;
+
+	/** Number of paired Body LODs welded (also updates paired odd Face LODs on 8-LOD MetaHumans). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Seam")
+	int32 WeldedLodCount = 0;
+
+	/** Total Body boundary seam vertices snapped onto paired Face boundary vertices (0.000 mm gap). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Seam")
+	int32 TotalWeldedBoundaryVertices = 0;
+
+	/** Interior Body vertices smoothly feathered within PositionFeatherRadiusCm to avoid ring creases. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Seam")
+	int32 TotalFeatheredInteriorVertices = 0;
+
+	/** Body seam vertices whose bone skin weights were copied from paired Face seam vertices. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Seam")
+	int32 TotalCopiedSkinWeightVertices = 0;
+
+	/** Maximum seam position gap (mm) closed across welded LODs. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Seam")
+	float MaxClosedPositionGapMm = 0.0f;
+
+	/** Maximum pre-weld Body<->Face boundary normal divergence (deg) before shared-normal welding. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Seam")
+	float MaxPreWeldNormalDivergenceDeg = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Seam")
+	bool bDisabledContactShadows = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Seam")
+	bool bSyncedTickGroupAndDisabledURO = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Seam")
+	bool bUnifiedSubsurfaceProfile = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Seam")
+	FString SummaryLog;
+};
+
 USTRUCT(BlueprintType)
 struct AGENTDATAOPTICSEDITOR_API FADOUmgHudOpticsReport
 {

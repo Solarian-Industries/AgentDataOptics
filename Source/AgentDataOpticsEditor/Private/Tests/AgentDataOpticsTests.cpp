@@ -15,17 +15,31 @@
 #include "ADO/ADO_SkinCache.h"
 #include "ADO/ADO_UmgHud.h"
 
+#include "AssetCompilingManager.h"
+#include "Animation/Skeleton.h"
+#include "BoneWeights.h"
 #include "Components/DynamicMeshComponent.h"
+#include "Components/SkeletalMeshComponent.h"
 #include "Dom/JsonObject.h"
 #include "DynamicMesh/DynamicMesh3.h"
 #include "Editor.h"
+#include "Engine/SkeletalMesh.h"
+#include "Engine/SkinnedAssetCommon.h"
 #include "Engine/World.h"
 #include "GameFramework/Actor.h"
 #include "HAL/FileManager.h"
+#include "Materials/Material.h"
+#include "MeshDescription.h"
 #include "Misc/Paths.h"
 #include "PreviewScene.h"
+#include "ReferenceSkeleton.h"
+#include "Rendering/SkeletalMeshLODModel.h"
+#include "Rendering/SkeletalMeshModel.h"
 #include "Serialization/JsonReader.h"
 #include "Serialization/JsonSerializer.h"
+#include "SkeletalMeshAttributes.h"
+#include "StaticMeshAttributes.h"
+#include "UObject/StrongObjectPtr.h"
 
 #if WITH_DEV_AUTOMATION_TESTS
 
@@ -569,6 +583,161 @@ bool FADOSeamDiffAndFullSphereTest::RunTest(const FString& Parameters)
 	TestTrue(TEXT("Off-axis hover detected on full sphere"), SphereRep.TotalHoveringFloatingPixels > 0);
 	TestTrue(TEXT("WorstDefectViewName populated"), !SphereRep.WorstDefectViewName.IsEmpty());
 	TestTrue(TEXT("Auto worst-offender strip PNG emitted for non-Front defect"), !SphereRep.WorstDefectStripPngPath.IsEmpty() && IFileManager::Get().FileExists(*SphereRep.WorstDefectStripPngPath));
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+	FADOAutoFixModularCharacterSeamsTest,
+	"AgentDataOptics.Core.AutoFixModularCharacterSeams",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FADOAutoFixModularCharacterSeamsTest::RunTest(const FString& Parameters)
+{
+	UAgentDataOpticsSubsystem* Sub = GEditor ? GEditor->GetEditorSubsystem<UAgentDataOpticsSubsystem>() : nullptr;
+	TestNotNull(TEXT("UAgentDataOpticsSubsystem registered in Editor"), Sub);
+	if (!Sub) return false;
+
+	auto BuildOpenSkelCylinder = [](const FString& Name, USkeleton* SharedSkel, float RadiusCm, float ZMinCm, float ZMaxCm, float NormalZTilt) -> USkeletalMesh*
+	{
+		USkeletalMesh* Mesh = NewObject<USkeletalMesh>(GetTransientPackage(), FName(*Name), RF_Transient);
+		Mesh->SetSkeleton(SharedSkel);
+		Mesh->GetRefSkeleton() = SharedSkel->GetReferenceSkeleton();
+		Mesh->CalculateInvRefMatrices();
+		Mesh->GetMaterials().Add(FSkeletalMaterial(UMaterial::GetDefaultMaterial(MD_Surface), true, false, TEXT("Skin"), TEXT("Skin")));
+		FSkeletalMeshLODInfo& LodInfo = Mesh->AddLODInfo();
+		LodInfo.BuildSettings.bRecomputeNormals = false;
+		LodInfo.BuildSettings.bRecomputeTangents = false;
+		if (FSkeletalMeshModel* ImportedModel = Mesh->GetImportedModel())
+		{
+			if (ImportedModel->LODModels.Num() == 0)
+			{
+				ImportedModel->LODModels.Add(new FSkeletalMeshLODModel());
+			}
+		}
+
+		FMeshDescription MD;
+		FSkeletalMeshAttributes Attrs(MD);
+		Attrs.Register();
+		{
+			const FReferenceSkeleton& Ref = Mesh->GetRefSkeleton();
+			auto BNames = Attrs.GetBoneNames();
+			auto BParents = Attrs.GetBoneParentIndices();
+			auto BPoses = Attrs.GetBonePoses();
+			for (int32 b = 0; b < Ref.GetRawBoneNum(); ++b)
+			{
+				const FBoneID BID = Attrs.CreateBone();
+				BNames[BID] = Ref.GetBoneName(b);
+				BParents[BID] = Ref.GetRawParentIndex(b);
+				BPoses[BID] = Ref.GetRawRefBonePose()[b];
+			}
+		}
+		const FPolygonGroupID PG = MD.CreatePolygonGroup();
+		Attrs.GetPolygonGroupMaterialSlotNames()[PG] = TEXT("Skin");
+		TVertexAttributesRef<FVector3f> VPos = MD.GetVertexPositions();
+		FSkinWeightsVertexAttributesRef VSW = Attrs.GetVertexSkinWeights();
+		TVertexInstanceAttributesRef<FVector3f> INorm = Attrs.GetVertexInstanceNormals();
+		TVertexInstanceAttributesRef<FVector3f> ITan = Attrs.GetVertexInstanceTangents();
+		TVertexInstanceAttributesRef<FVector2f> IUV = Attrs.GetVertexInstanceUVs();
+		IUV.SetNumChannels(1);
+		const UE::AnimationCore::FBoneWeights RootW = UE::AnimationCore::FBoneWeights::Create({ UE::AnimationCore::FBoneWeight(0, 1.0f) });
+
+		constexpr int32 Rings = 12;
+		constexpr int32 Segs = 24;
+		TArray<FVertexID> Grid;
+		Grid.SetNum((Rings + 1) * Segs);
+		for (int32 r = 0; r <= Rings; ++r)
+		{
+			const float Z = FMath::Lerp(ZMinCm, ZMaxCm, static_cast<float>(r) / static_cast<float>(Rings));
+			for (int32 s = 0; s < Segs; ++s)
+			{
+				const float Ang = (2.0f * PI * static_cast<float>(s)) / static_cast<float>(Segs);
+				const FVertexID VID = MD.CreateVertex();
+				VPos[VID] = FVector3f(RadiusCm * FMath::Cos(Ang), RadiusCm * FMath::Sin(Ang), Z);
+				VSW.Set(VID, RootW);
+				Grid[r * Segs + s] = VID;
+			}
+		}
+		for (int32 r = 0; r < Rings; ++r)
+		{
+			for (int32 s = 0; s < Segs; ++s)
+			{
+				const int32 NextS = (s + 1) % Segs;
+				auto MkI = [&](FVertexID V)
+				{
+					const FVertexInstanceID Inst = MD.CreateVertexInstance(V);
+					const FVector3f P = VPos[V];
+					const FVector3f RadN = FVector3f(P.X, P.Y, 0.0f).GetSafeNormal();
+					INorm[Inst] = FVector3f(RadN.X, RadN.Y, NormalZTilt).GetSafeNormal();
+					ITan[Inst] = FVector3f(-RadN.Y, RadN.X, 0.0f).GetSafeNormal();
+					IUV.Set(Inst, 0, FVector2f(0.5f, 0.5f));
+					return Inst;
+				};
+				MD.CreateTriangle(PG, { MkI(Grid[r * Segs + s]), MkI(Grid[r * Segs + NextS]), MkI(Grid[(r + 1) * Segs + NextS]) });
+				MD.CreateTriangle(PG, { MkI(Grid[r * Segs + s]), MkI(Grid[(r + 1) * Segs + NextS]), MkI(Grid[(r + 1) * Segs + s]) });
+			}
+		}
+		Mesh->CreateMeshDescription(0, MoveTemp(MD));
+		Mesh->CommitMeshDescription(0);
+		Mesh->Build();
+		FAssetCompilingManager::Get().FinishAllCompilation();
+		return Mesh;
+	};
+
+	TStrongObjectPtr<USkeleton> SharedSkel(NewObject<USkeleton>(GetTransientPackage(), TEXT("ADO_SeamFixTest_Skel"), RF_Transient));
+	{
+		FReferenceSkeletonModifier Mod(SharedSkel.Get());
+		Mod.Add(FMeshBoneInfo(TEXT("root"), TEXT("root"), INDEX_NONE), FTransform::Identity);
+		Mod.Add(FMeshBoneInfo(TEXT("neck_01"), TEXT("neck_01"), 0), FTransform(FVector(0.0, 0.0, 60.0)));
+	}
+
+	// Body ends at Z=60.0 cm, Face starts at Z=60.4 cm (+4 mm crack!) with +0.7 Z normal tilt (~35 deg normal kink!)
+	TStrongObjectPtr<USkeletalMesh> BodyMesh(BuildOpenSkelCylinder(TEXT("ADO_SeamFixTest_Body"), SharedSkel.Get(), 12.0f, 0.0f, 60.0f, 0.0f));
+	TStrongObjectPtr<USkeletalMesh> FaceMesh(BuildOpenSkelCylinder(TEXT("ADO_SeamFixTest_Face"), SharedSkel.Get(), 12.0f, 60.4f, 100.0f, 0.7f));
+
+	FPreviewScene::ConstructionValues CV;
+	CV.SetTransactional(false);
+	CV.SetCreatePhysicsScene(false);
+	FPreviewScene Scene(CV);
+	AActor* Actor = Scene.GetWorld()->SpawnActor<AActor>();
+	USkeletalMeshComponent* BodyComp = NewObject<USkeletalMeshComponent>(Actor, TEXT("Body"));
+	BodyComp->SetSkeletalMesh(BodyMesh.Get());
+	BodyComp->bCastContactShadow = true;
+	Actor->SetRootComponent(BodyComp);
+	BodyComp->RegisterComponent();
+	BodyComp->InitAnim(true);
+	BodyComp->RefreshBoneTransforms();
+
+	USkeletalMeshComponent* FaceComp = NewObject<USkeletalMeshComponent>(Actor, TEXT("Face"));
+	FaceComp->SetSkeletalMesh(FaceMesh.Get());
+	FaceComp->bCastContactShadow = true;
+	FaceComp->SetupAttachment(BodyComp);
+	FaceComp->RegisterComponent();
+	FaceComp->InitAnim(true);
+	FaceComp->RefreshBoneTransforms();
+
+	// 1. BEFORE fix: fails with ~4 mm crack and ~35 deg normal divergence
+	const FADOModularSeamDifferentialReport BeforeRep = Sub->RunModularSeamDifferentialOptics(BodyComp, FaceComp, 160, TEXT(""), true);
+	TestFalse(TEXT("Unfixed 4mm-gapped + 35deg-kinked seam fails differential audit"), BeforeRep.bPassed);
+	TestTrue(TEXT("Before gap >= 3.5 mm"), BeforeRep.VramPositionGapP95Mm >= 3.5f);
+	TestTrue(TEXT("Before normal divergence >= 25 deg"), BeforeRep.VramNormalDivergenceP95Deg >= 25.0f);
+
+	// 2. Apply native C++ AutoFixModularCharacterSeams
+	const FADOModularSeamFixReport FixRep = Sub->AutoFixModularCharacterSeams(
+		BodyComp, FaceComp, true, true, true, true, true, 25.0f, 3.0f, false);
+	TestTrue(TEXT("AutoFixModularCharacterSeams succeeds"), FixRep.bSuccess);
+	TestEqual(TEXT("Welded 1 LOD"), FixRep.WeldedLodCount, 1);
+	TestTrue(TEXT("Closed >= 3.5 mm gap"), FixRep.MaxClosedPositionGapMm >= 3.5f);
+	TestFalse(TEXT("Body bCastContactShadow disabled"), BodyComp->bCastContactShadow);
+	TestFalse(TEXT("Face bCastContactShadow disabled"), FaceComp->bCastContactShadow);
+	TestFalse(TEXT("Body LOD0 bRecomputeNormals locked false"), BodyMesh->GetLODInfo(0)->BuildSettings.bRecomputeNormals);
+	TestFalse(TEXT("Face LOD0 bRecomputeNormals locked false"), FaceMesh->GetLODInfo(0)->BuildSettings.bRecomputeNormals);
+
+	// 3. AFTER fix: gap <= 0.1 mm, normal divergence <= 1 deg, and audit PASSES!
+	const FADOModularSeamDifferentialReport AfterRep = Sub->RunModularSeamDifferentialOptics(BodyComp, FaceComp, 160, TEXT(""), true);
+	TestTrue(TEXT("Fixed seam passes differential audit"), AfterRep.bPassed);
+	TestTrue(TEXT("After gap <= 0.1 mm"), AfterRep.VramPositionGapP95Mm <= 0.1f);
+	TestTrue(TEXT("After normal divergence <= 1.0 deg"), AfterRep.VramNormalDivergenceP95Deg <= 1.0f);
+
 	return true;
 }
 

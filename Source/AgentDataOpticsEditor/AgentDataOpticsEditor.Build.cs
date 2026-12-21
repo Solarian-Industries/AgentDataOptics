@@ -31,6 +31,10 @@ public class AgentDataOpticsEditor : ModuleRules
 			"GeometryFramework",
 			"GeometryCore",
 			"GeometryCache",
+			"MeshDescription",
+			"StaticMeshDescription",
+			"SkeletalMeshDescription",
+			"AnimationCore",
 			"Json",
 			"JsonUtilities"
 		});

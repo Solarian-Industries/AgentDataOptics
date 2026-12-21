@@ -802,6 +802,48 @@ FADOModularSeamDifferentialReport UAgentDataOpticsSubsystem::RunModularSeamDiffe
 	return Out;
 }
 
+FADOModularSeamFixReport UAgentDataOpticsSubsystem::AutoFixModularCharacterSeams(
+	USkeletalMeshComponent* BodyComponent,
+	USkeletalMeshComponent* FaceComponent,
+	bool bWeldGeometryAndNormalsAcrossLods,
+	bool bCopySeamSkinWeights,
+	bool bDisableContactShadows,
+	bool bSyncTickGroupAndDisableURO,
+	bool bUnifySubsurfaceProfile,
+	float SeamPairMaxSearchMm,
+	float PositionFeatherRadiusCm,
+	bool bSaveModifiedAssets)
+{
+	FADOModularSeamFixReport Out;
+#if ADO_WITH_SEAM_DIFF
+	const ADO_NS::FModularSeamFixReport In = ADO_NS::AutoFixModularCharacterSeams(
+		BodyComponent,
+		FaceComponent,
+		bWeldGeometryAndNormalsAcrossLods,
+		bCopySeamSkinWeights,
+		bDisableContactShadows,
+		bSyncTickGroupAndDisableURO,
+		bUnifySubsurfaceProfile,
+		SeamPairMaxSearchMm,
+		PositionFeatherRadiusCm,
+		bSaveModifiedAssets);
+	Out.bSuccess = In.bSuccess;
+	Out.WeldedLodCount = In.WeldedLodCount;
+	Out.TotalWeldedBoundaryVertices = In.TotalWeldedBoundaryVertices;
+	Out.TotalFeatheredInteriorVertices = In.TotalFeatheredInteriorVertices;
+	Out.TotalCopiedSkinWeightVertices = In.TotalCopiedSkinWeightVertices;
+	Out.MaxClosedPositionGapMm = In.MaxClosedPositionGapMm;
+	Out.MaxPreWeldNormalDivergenceDeg = In.MaxPreWeldNormalDivergenceDeg;
+	Out.bDisabledContactShadows = In.bDisabledContactShadows;
+	Out.bSyncedTickGroupAndDisabledURO = In.bSyncedTickGroupAndDisabledURO;
+	Out.bUnifiedSubsurfaceProfile = In.bUnifiedSubsurfaceProfile;
+	Out.SummaryLog = In.SummaryLog;
+#else
+	Out.SummaryLog = TEXT("[AgentDataOptics — SeamFix] Disabled (ADO_WITH_SEAM_DIFF=0).");
+#endif
+	return Out;
+}
+
 FADOUmgHudOpticsReport UAgentDataOpticsSubsystem::RunUmgHudPngDataOptics(
 	const FString& HudPngPath,
 	const FString& OptionalHoverPngPath,
@@ -1243,6 +1285,7 @@ FString UAgentDataOpticsSubsystem::GetAgentCapabilitiesJson() const
 	Lenses.Add(MakeLens(TEXT("run_animation_data_optics"), TEXT("Time-sweep GPU SkinCache validation across AnimSequence keyframes"), TEXT("sec time, mm divergence"), TEXT("SKINNING_DIVERGENCE")));
 	Lenses.Add(MakeLens(TEXT("run_actor_multi_component_data_optics"), TEXT("8-angle full sphere (Front/45L/45R/Left/Right/Back/Overhead/UnderView) deep 25cm Z-stack poke-through + hover + seam audit with automatic worst-offender extra view & zoom PNG surfacing"), TEXT("cm search depth, mm signed clearance"), TEXT("UE_MULTI_COMP_HOVERING_GARMENT, UE_MULTI_COMP_POKE_THROUGH")));
 	Lenses.Add(MakeLens(TEXT("run_modular_seam_differential_optics"), TEXT("MetaHuman/modular seam differential kit: 3D VRAM open-boundary pairing across LOD0..LOD3 + 4-angle zoomed AOV shading-stage toggle matrix (BaseColor, Normal, ContactShadows ON/OFF, SSS ON/OFF, Specular ON/OFF)"), TEXT("mm gap/bone delta, deg normal/tangent, 0..1 RGB shading step"), TEXT("SEAM_POSE_OR_BONE_DESYNC, SEAM_GEOMETRY_CRACK, SEAM_LOD_TOPOLOGY_DIVERGENCE, SEAM_NORMAL_DISCONTINUITY, SEAM_TANGENT_FRAME_TWIST, SEAM_BASECOLOR_OR_VT_MISMATCH, SEAM_CONTACT_SHADOW_LINE, SEAM_SSS_PROFILE_OR_BLEED, SEAM_SPECULAR_ROUGHNESS_STEP")));
+	Lenses.Add(MakeLens(TEXT("auto_fix_modular_character_seams"), TEXT("One-call MetaHuman/modular Body<->Face seam repair: welds open-boundary positions + cross-mesh area-weighted smooth normals across LODs (incl. 8-LOD Face / 4-LOD Body), locks bRecomputeNormals=false, copies seam skin weights, disables Contact Shadows, syncs TickGroup/URO, and unifies SubsurfaceProfile"), TEXT("mm search/gap, cm feather radius, deg pre-weld divergence"), TEXT("Returns success, welded_lod_count, max_closed_position_gap_mm, max_pre_weld_normal_divergence_deg")));
 	Lenses.Add(MakeLens(TEXT("run_garment_fit_data_optics"), TEXT("Two-sided 7-zone 3D garment clearance + open collar-rim loop + GarmentStyle presets (fitted|tunic|robe|cape|custom) + underbust/lampshade checks + 4-panel Tailor's Cutaway PNG"), TEXT("mm signed clearance"), TEXT("GARMENT_FLOATING_AND_POKE_THROUGH, COLLAR_RING_HOVER, GARMENT_FLOATING_SHOULDERS, GARMENT_FLOATING_SUPPORT_ZONE, GARMENT_BODY_POKE_THROUGH, GARMENT_SKIRT_LAMPSHADE_BALLOON")));
 	Lenses.Add(MakeLens(TEXT("run_multi_layer_garment_fit_data_optics"), TEXT("Multi-layer 3D garment clearance measuring an outer garment (coat/bodice/armor) against the union of body + inner garment support components"), TEXT("mm signed clearance"), TEXT("GARMENT_FLOATING_AND_POKE_THROUGH, COLLAR_RING_HOVER, GARMENT_FLOATING_SHOULDERS, GARMENT_FLOATING_SUPPORT_ZONE, GARMENT_BODY_POKE_THROUGH, GARMENT_SKIRT_LAMPSHADE_BALLOON")));
 	Lenses.Add(MakeLens(TEXT("run_cloth_settle_delta_optics"), TEXT("Pre-sim vs post-sim Chaos Cloth collider inflation hover & frozen cloth check"), TEXT("mm delta, substeps"), TEXT("COLLIDER_CAPSULE_INFLATION_HOVER, FROZEN_RIGID_CLOTH_SIM")));
@@ -1282,6 +1325,7 @@ FString UAgentDataOpticsSubsystem::GetAgentQuickstartGuide() const
 		TEXT("7. Locomotion / Lookdev / HUD / VFX / SeamDiff / 4-Angle Mesh:\n")
 		TEXT("   - `ado.run_mesh_four_angle_data_optics(comp, focus_pt, fwd, 16.0, 'C:/out', 'hero')` (Front/Side/Overhead/UnderView clay+strain strips)\n")
 		TEXT("   - `ado.run_modular_seam_differential_optics(body_comp, face_comp, 384, 'C:/out/seam_diff.png', True)` (VRAM LOD0..3 + ContactShadow/SSS/Spec/BC/Normal attribution)\n")
+		TEXT("   - `ado.auto_fix_modular_character_seams(body_comp, face_comp)` (one-call MetaHuman/modular seam weld + smooth normals + bRecomputeNormals=false lock + ContactShadow/Tick/SSS fix; pass bSaveModifiedAssets=True to persist)\n")
 		TEXT("   - `ado.run_locomotion_vat_data_optics(skel_comp, anim_seq)`\n")
 		TEXT("   - `ado.run_lumen_lookdev_data_optics(actor)` (4-angle polar orbit incl. Overhead -65 deg + NaN firefly check)\n")
 		TEXT("   - `ado.run_umg_widget_data_optics(widget, 3840, 1080)` or `ado.run_umg_hud_png_data_optics(png_path)`\n")
