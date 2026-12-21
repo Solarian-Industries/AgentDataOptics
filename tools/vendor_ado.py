@@ -33,6 +33,8 @@ CORE_PRIVATE = REPO_ROOT / "Source" / "AgentDataOpticsCore" / "Private" / "ADO"
 SLICE_FILES: Dict[str, List[str]] = {
     "core": [
         "ADO_Types.h",
+        "ADO_OptionalBackends.h",
+        "ADO_OptionalBackends.cpp",
         "ADO_PngStrip.h",
         "ADO_PngStrip.cpp",
         "ADO_RhiGuards.h",
@@ -54,6 +56,7 @@ SLICE_FILES: Dict[str, List[str]] = {
     ],
     "groom": [
         "ADO_Groom.h",
+        "ADO_GroomImpl.inl",
         "ADO_Groom.cpp",
     ],
     "destructible": [
@@ -90,6 +93,7 @@ SLICE_FILES: Dict[str, List[str]] = {
     ],
     "deformation_diff": [
         "ADO_DeformationDiff.h",
+        "ADO_GeoCacheImpl.inl",
         "ADO_DeformationDiff.cpp",
     ],
 }
@@ -158,7 +162,8 @@ def collect_files(selected_slices: Set[str]) -> Dict[str, Path]:
         if sl not in SLICE_FILES:
             raise ValueError(f"Unknown slice '{sl}'. Valid slices: {', '.join(SLICE_FILES.keys())}")
         for fname in SLICE_FILES[sl]:
-            src = (CORE_PUBLIC / fname) if fname.endswith(".h") else (CORE_PRIVATE / fname)
+            is_public = fname.endswith((".h", ".inl"))
+            src = (CORE_PUBLIC / fname) if is_public else (CORE_PRIVATE / fname)
             if not src.exists():
                 raise FileNotFoundError(f"Expected upstream file missing: {src}")
             files[fname] = src
@@ -184,7 +189,7 @@ def build_target_tree(
     ).encode("utf-8")
 
     for fname, src_path in source_files.items():
-        rel = f"ADO/{fname}" if fname.endswith(".h") else fname
+        rel = f"ADO/{fname}" if fname.endswith((".h", ".inl")) else fname
         out[rel] = src_path.read_bytes()
 
     file_hashes = {k: sha256_bytes(v) for k, v in sorted(out.items())}
@@ -221,7 +226,11 @@ def main() -> int:
     parser.add_argument("--check", action="store_true", help="Verify destination matches upstream without modifying files.")
     args = parser.parse_args()
 
-    selected = {s.strip().lower() for s in args.slices.split(",") if s.strip()} | {"core"}
+    raw_slices = {s.strip().lower() for s in args.slices.split(",") if s.strip()}
+    if "all" in raw_slices:
+        selected = set(SLICE_FILES.keys())
+    else:
+        selected = raw_slices | {"core"}
     with_groom = (not args.no_groom) and ("groom" in selected)
     with_gc = (not args.no_destructible) and ("destructible" in selected)
     with_cloth = not args.no_chaos_cloth

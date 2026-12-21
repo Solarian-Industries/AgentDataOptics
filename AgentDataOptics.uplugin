@@ -14,27 +14,18 @@
 	"EnabledByDefault": true,
 	"CanContainContent": false,
 	"IsBetaVersion": false,
+	"IsExperimentalVersion": false,
 	"Installed": false,
 	"Plugins": [
 		{
-			"Name": "ChaosCloth",
-			"Enabled": true
-		},
-		{
-			"Name": "ChaosClothAsset",
-			"Enabled": true
-		},
-		{
-			"Name": "GeometryCollectionPlugin",
-			"Enabled": true
-		},
-		{
 			"Name": "HairStrands",
-			"Enabled": true
+			"Enabled": false,
+			"Optional": true
 		},
 		{
 			"Name": "GeometryCache",
-			"Enabled": true
+			"Enabled": false,
+			"Optional": true
 		}
 	],
 	"Modules": [
@@ -52,6 +43,26 @@
 			"Name": "AgentDataOpticsEditor",
 			"Type": "Editor",
 			"LoadingPhase": "PostEngineInit",
+			"PlatformAllowList": [
+				"Win64",
+				"Mac",
+				"Linux"
+			]
+		},
+		{
+			"Name": "AgentDataOpticsGroom",
+			"Type": "Editor",
+			"LoadingPhase": "None",
+			"PlatformAllowList": [
+				"Win64",
+				"Mac",
+				"Linux"
+			]
+		},
+		{
+			"Name": "AgentDataOpticsGeoCache",
+			"Type": "Editor",
+			"LoadingPhase": "None",
 			"PlatformAllowList": [
 				"Win64",
 				"Mac",

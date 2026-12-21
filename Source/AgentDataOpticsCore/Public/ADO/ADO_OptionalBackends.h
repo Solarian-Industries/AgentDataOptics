@@ -1,0 +1,69 @@
+// Copyright Solarian Industries LLC. MIT License.
+// Zero-UHT runtime registry for optional UE plugin backends (HairStrands Groom & GeometryCache).
+// Allows standalone AgentDataOptics to ship with ZERO required non-default UE plugins while
+// dynamically loading AgentDataOpticsGroom / AgentDataOpticsGeoCache when those UE plugins are enabled.
+
+#pragma once
+
+#include "CoreMinimal.h"
+#include "ADO/ADO_Config.h"
+#include "ADO/ADO_Types.h"
+
+class UObject;
+class UPrimitiveComponent;
+
+namespace ADO_NS
+{
+	struct FGeometryCacheRmseReport;
+
+	struct FGroomBackendHooks
+	{
+		using FInspectGroomFn = FGroomValidationReport(*)(
+			UPrimitiveComponent* GroomComponent,
+			UPrimitiveComponent* OptionalHeadgearComponent,
+			int32 Resolution,
+			const FString& OptionalDiagnosticStripPngPath);
+
+		using FReadGroomStrandsFn = bool(*)(
+			UPrimitiveComponent* GroomComponent,
+			FActualGpuGroomReadbackData& OutData);
+
+		using FInspectGroomAssetFn = bool(*)(
+			UObject* TargetAsset,
+			int32& OutStrandCount,
+			int32& OutVertexCount,
+			TArray<FName>& OutMaterialSlotNames,
+			TArray<FString>& OutFallbackMaterialSlotNames);
+
+		FInspectGroomFn InspectGroom = nullptr;
+		FReadGroomStrandsFn ReadStrands = nullptr;
+		FInspectGroomAssetFn InspectGroomAsset = nullptr;
+	};
+
+	struct FGeoCacheBackendHooks
+	{
+		using FCompareGeoCacheFn = FGeometryCacheRmseReport(*)(
+			UPrimitiveComponent* TargetComponent,
+			UObject* GroundTruthCache,
+			int32 SampleIndex,
+			float SampleTimeSec,
+			int32 TrackIndex,
+			bool bCachePositionsInComponentSpace,
+			float MaxAllowedRmseMm,
+			float MaxAllowedErrorMm,
+			int32 Resolution,
+			const FString& OptionalDiagnosticStripPngPath);
+
+		FCompareGeoCacheFn CompareMeshToGeometryCache = nullptr;
+	};
+
+	ADO_API void RegisterGroomBackend(const FGroomBackendHooks& Hooks);
+	ADO_API void UnregisterGroomBackend();
+	ADO_API const FGroomBackendHooks* GetGroomBackend();
+	ADO_API bool IsGroomBackendAvailable();
+
+	ADO_API void RegisterGeoCacheBackend(const FGeoCacheBackendHooks& Hooks);
+	ADO_API void UnregisterGeoCacheBackend();
+	ADO_API const FGeoCacheBackendHooks* GetGeoCacheBackend();
+	ADO_API bool IsGeoCacheBackendAvailable();
+}

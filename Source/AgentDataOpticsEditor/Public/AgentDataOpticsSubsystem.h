@@ -9,8 +9,7 @@
 
 class AActor;
 class UAnimSequenceBase;
-class UGeometryCache;
-class UGroomComponent;
+class UObject;
 class UPrimitiveComponent;
 class USkeletalMesh;
 class USkeletalMeshComponent;
@@ -276,10 +275,12 @@ public:
 	/**
 	 * Audits Niagara HairStrands GPU VRAM control points + differential hair visibility pass
 	 * (exploded strand segments, headgear poke-through in mm, crown compression in mm).
+	 * Accepts any UGroomComponent (passed as UPrimitiveComponent* so HairStrands stays strictly opt-in).
+	 * Auto-activates when UE's built-in HairStrands plugin is enabled; otherwise reports GROOM_PLUGIN_NOT_ENABLED.
 	 */
 	UFUNCTION(BlueprintCallable, Category = "AgentDataOptics|Groom")
 	FADOGroomValidationReport InspectGroomDataOptics(
-		UGroomComponent* GroomComponent,
+		UPrimitiveComponent* GroomComponent,
 		UPrimitiveComponent* OptionalHeadgearComponent = nullptr,
 		int32 Resolution = 384,
 		const FString& OptionalDiagnosticStripPngPath = TEXT(""));
@@ -423,14 +424,16 @@ public:
 	/**
 	 * Compares a live GPU-rendered component (e.g. ML Deformer, MorphTarget, or LOD-baked mesh) against a
 	 * ground-truth UGeometryCache sample (SampleIndex >= 0, or SampleTimeSec when SampleIndex < 0).
-	 * Uses exact 1:1 vertex pairing when counts match or spatial nearest-surface hash fallback otherwise.
+	 * Accepts UGeometryCache* (passed as UObject* so GeometryCache stays strictly opt-in; auto-activates
+	 * whenever UE's built-in GeometryCache plugin is enabled).
+	 * Uses exact 1:1 vertex pairing (via ImportedVertexNumbers / MeshToImportVertexMap) or spatial fallback.
 	 * Units: mm (RmseMm, MeanErrorMm, P95ErrorMm, MaxErrorMm), deg (MeanNormalErrorDeg, MaxNormalErrorDeg).
-	 * Failure codes: GEOCACHE_INVALID_OR_EMPTY, GEOCACHE_RMSE_EXCEEDED, GEOCACHE_MAX_ERROR_EXCEEDED, or NONE.
+	 * Failure codes: GEOCACHE_PLUGIN_NOT_ENABLED, GEOCACHE_INVALID_OR_EMPTY, GEOCACHE_RMSE_EXCEEDED, GEOCACHE_MAX_ERROR_EXCEEDED, or NONE.
 	 */
 	UFUNCTION(BlueprintCallable, Category = "AgentDataOptics|GeometryCache")
 	FADOGeometryCacheRmseReport CompareMeshToGeometryCacheOptics(
 		UPrimitiveComponent* TargetComponent,
-		UGeometryCache* GroundTruthCache,
+		UObject* GroundTruthCache,
 		int32 SampleIndex = 0,
 		float SampleTimeSec = 0.0f,
 		int32 TrackIndex = 0,

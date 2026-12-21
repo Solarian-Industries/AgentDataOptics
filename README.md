@@ -11,16 +11,18 @@ Human-oriented beauty renders hide defects that autonomous pipelines must catch 
 
 `AgentDataOptics` reads back actual GPU buffers (`FGPUSkinCache`, `FHairStrandsDeformedResource`, SceneDepth / WorldNormal / BaseColor / HDR G-Buffer AOVs) on any Unreal-supported GPU (NVIDIA, AMD, Intel) with deterministic `-NullRHI` software rasterization fallbacks for headless CI, outputting both **structured numerical verdicts** and **pure-C++ diagnostic PNG strips** (zero UMG/Slate font dependencies).
 
-**100% Native UE C++ — Zero External Dependencies:** Ready for standalone distribution (including Fab). Requires no Python runtime, no external SDKs, no local ML models, and no vendor-specific GPU hardware.
+**100% Native UE C++ — Zero Required UE Plugins & Zero External Dependencies:** Ready for standalone distribution (including Fab). Requires **no** extra Unreal Engine plugins to be enabled, no Python runtime, no external SDKs, no local ML models, and no vendor-specific GPU hardware. Optional lenses for `HairStrands` (Groom) and `GeometryCache` auto-activate via `LoadingPhase=None` adapter modules only when your project already has those built-in UE plugins enabled.
 
 ---
 
-## Two-Module Architecture (Standalone Plugin + Zero-Collision Vendoring)
+## Modular Zero-Dependency Architecture (Standalone Plugin + Zero-Collision Vendoring)
 
-| Module | UHT Macros | Purpose |
-|---|---|---|
-| **`AgentDataOpticsCore`** | **Zero** (`UCLASS`/`USTRUCT`/`UENUM`-free) | 100% pure C++ metrology library inside configurable namespace `ADO_NS` (default `AgentDataOpticsCore`) with export macro `ADO_API`. Feature-gated via `ADO_WITH_CHAOS_CLOTH`, `ADO_WITH_GROOM`, `ADO_WITH_GEOMETRY_COLLECTION`, `ADO_WITH_GEOMETRY_CACHE`. |
-| **`AgentDataOpticsEditor`** | Thin UE Editor reflection layer | Exposes `UAgentDataOpticsSubsystem : public UEditorSubsystem` + `FADO*` Blueprint/Python structs + UE Automation Tests (`AgentDataOptics.*`). |
+| Module | UHT Macros | LoadingPhase | Purpose |
+|---|---|---|---|
+| **`AgentDataOpticsCore`** | **Zero** (`UCLASS`/`USTRUCT`/`UENUM`-free) | `Default` | 100% pure C++ metrology library inside configurable namespace `ADO_NS` (default `AgentDataOpticsCore`) with export macro `ADO_API`. Links **only** core UE 5.9 Engine modules (Destructible uses core `GeometryCollectionEngine`; ChaosClothAsset & Niagara use zero-link reflection). |
+| **`AgentDataOpticsEditor`** | Thin UE Editor reflection layer | `PostEngineInit` | Exposes `UAgentDataOpticsSubsystem : public UEditorSubsystem` + `FADO*` Blueprint/Python structs + UE Automation Tests (`AgentDataOptics.*`). Dynamically loads optional adapters below only if their UE plugin is enabled. |
+| **`AgentDataOpticsGroom`** *(opt-in)* | **Zero** | `None` | Loaded automatically at startup **only** when UE's built-in `HairStrands` plugin is enabled. Registers full GPU VRAM `FHairStrandsDeformedResource` & `UGroomAsset` inspection. |
+| **`AgentDataOpticsGeoCache`** *(opt-in)* | **Zero** | `None` | Loaded automatically at startup **only** when UE's built-in `GeometryCache` plugin is enabled (on by default in UE 5.9). Registers ground-truth `UGeometryCache` RMSE inspection. |
 
 Because `AgentDataOpticsCore` has **zero UHT types**, any marketplace / FAB plugin (such as `PhysicsDirector`) can vendor `AgentDataOpticsCore` directly into its own `Private/ThirdParty/AgentDataOptics/` folder with a private `ADO_NS` namespace — shipping **zero external plugin dependencies** and **zero symbol or UHT collisions** even when a user also installs the standalone `AgentDataOptics` plugin.
 
@@ -38,10 +40,10 @@ Because `AgentDataOpticsCore` has **zero UHT types**, any marketplace / FAB plug
    - `RunActorMultiComponentDataOptics`: Sweeps an 8-angle full sphere (`Front`, `FrontLeft45`, `FrontRight45`, `Left`, `Right`, `Back`, `Overhead -70°`, `UnderView +55°`) with widened `25 cm` deep Z-stacks (`Min / P50 / P90 / P95 / Max` clearances, `HoveringFloatingPixelCount`, `WorstFloatingWorldLocation`), audits every visible sub-component for `WorldGridMaterial` / invalid fallback materials (`FallbackMaterialComponentCount`, `FallbackMaterialComponentNames`), and **automatically surfaces** off-axis `<stem>_worst_<View>.png` + tight 1:1 `<stem>_worst_zoom_<View>.png` strips whenever a non-Front view catches a worse defect.
 4. **Contour, Pass-1 Sanity Cross-Section Bands, True 3D Mirrored-Surface Symmetry & Face ROI Matcap (`ADO_ContourSymmetry`)**
    - `RunContourAndSymmetryDataOptics`: 5 horizontal Z-slice cross-section bands (`ChestBust_72Pct`, `UnderbustRibs_64Pct`, `Waist_58Pct`, `HipsGlutes_50Pct`, `UpperThighs_42Pct`) with topographic peak counting, central sternum-ridge & flat box-shelf detectors, single-ring `MaxVerticalWeightCliffStepMm`, automated `bPass1VisualSanityClean` + `DetectedSanityAnomalies`, anatomical silhouette peaks (shoulder, bust, waist, hip, neck), 2D bilateral depth/normal symmetry, **true 3D mirrored-surface symmetry** (`Surface3DMirrorAsymmetryRmsMm`, `Surface3DMirrorAsymmetryP95Mm`, `Face3DMirrorAsymmetryP95Mm`), **Face Laplacian surface lumpiness** (`FaceLaplacianRoughnessP90Mm`), and tight **512 px Face ROI Glossy Matcap Strip** (`Front`, `3/4 Left`, `3/4 Right`, `Profile`).
-5. **Groom / HairStrands Optics (`ADO_Groom`, `ADO_WITH_GROOM`)**
-   - `InspectGroomDataOptics`: Differential hair visibility pass + `FHairStrandsDeformedResource` VRAM strand readback + exploded segment & headgear poke-through checks.
-6. **Destructible / GeometryCollection Optics (`ADO_Destructible`, `ADO_WITH_GEOMETRY_COLLECTION`)**
-   - `InspectDestructibleDataOptics`: Engine-native intact RootProxy pinhole & proxy-to-collection depth pop audit + internal fracture-face fallback material check.
+5. **Groom / HairStrands Optics (`ADO_Groom`, opt-in via `AgentDataOpticsGroom` when `HairStrands` is enabled)**
+   - `InspectGroomDataOptics`: Differential hair visibility pass + `FHairStrandsDeformedResource` VRAM strand readback + exploded segment & headgear poke-through checks. Auto-activates whenever `HairStrands` is enabled; never forces `HairStrands` on in projects that don't use it.
+6. **Destructible / GeometryCollection Optics (`ADO_Destructible`, zero extra UE plugins)**
+   - `InspectDestructibleDataOptics`: Engine-native intact RootProxy pinhole & proxy-to-collection depth pop audit + internal fracture-face fallback material check (uses core Engine `GeometryCollectionEngine`).
 7. **Full-Detail Showcase Capture (`ADO_RhiGuards`)**
    - `CaptureFullDetailShowcaseScreenshot`: Synchronous PSO guard + measured Virtual Texture Laplacian sharpness convergence gate.
 8. **Level Grounding & Placement Optics (`ADO_LevelGrounding`)**
@@ -60,7 +62,7 @@ Because `AgentDataOpticsCore` has **zero UHT types**, any marketplace / FAB plug
 14. **Stage-0 Mesh / Garment Topology Onboarding Audit & Zero-Spawn Asset Inspector (`ADO_TopologyAudit`)**
     - `AuditMeshOrGarmentTopology`: Read-only Stage-0 onboarding topology audit directly on raw `USkeletalMesh` / `UStaticMesh` assets — detects double-walled inner linings (+ wall thickness), unwelded sewing-panel seams (`<= 0.45 mm`), degenerate/sliver triangles (`> 25:1`), unstructured Delaunay asymmetry, sharp boxy creases (`> 48 deg`), isolated spike vertices, coarse apex density, initial body penetration, split-body open-collar voids, collapsed UV0, Nanite flags, and aggressive higher-LOD ScreenSize.
     - `InspectAssetTopology` & `RenderAssetDiagnosticViews`: Zero-spawn raw `.uasset` metadata + fallback-material-slot audit (`USkeletalMesh`, `UStaticMesh`, `UGroomAsset`, `UGeometryCollection`, `UChaosClothAssetBase`) and 4-view orthographic diagnostic PNG renderer (`Front`, `Right`, `Back`, `ThreeQuarter` + camera JSON).
-15. **Ground-Truth `UGeometryCache` Surface RMSE & Pre-vs-Post Deformation Diff Optics (`ADO_DeformationDiff`, `ADO_WITH_GEOMETRY_CACHE`)**
+15. **Ground-Truth `UGeometryCache` Surface RMSE & Pre-vs-Post Deformation Diff Optics (`ADO_DeformationDiff`, opt-in `AgentDataOpticsGeoCache` when `GeometryCache` is enabled)**
     - `CompareMeshToGeometryCacheOptics`: Measures live GPU SkinCache / mesh component error against a ground-truth `UGeometryCache` sample (`RmseMm`, `MeanErrorMm`, `P95ErrorMm`, `MaxErrorMm`, `MeanNormalErrorDeg`, `MaxNormalErrorDeg`, exact 1:1 pairing with automatic spatial nearest-point fallback) + error heatmap strip — built for **ML Deformer**, MorphTarget compression, LOD baking, and Alembic parity QA.
     - `CompareMeshSurfaceDeformationOptics`: Compares any Baseline vs. Deformed mesh/component (denting, muscle bulge, morph sculpt, DynamicMesh edits) for `PeakDisplacementMm`, `P95DisplacementMm`, area-weighted `DisplacedVolumeCm3`, `RimNormalTiltGainDeg`, `FoldedOrDegenerateTriangleCount`, and optional `PinnedBorderMaxDriftMm`.
 

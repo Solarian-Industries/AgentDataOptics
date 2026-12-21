@@ -16,7 +16,6 @@ public class AgentDataOpticsEditor : ModuleRules
 			"EditorSubsystem",
 			"UnrealEd",
 			"AgentDataOpticsCore",
-			"HairStrandsCore",
 			"GeometryCollectionEngine"
 		});
 
@@ -24,13 +23,12 @@ public class AgentDataOpticsEditor : ModuleRules
 		{
 			"RenderCore",
 			"RHI",
+			"Projects",
 			"Slate",
 			"SlateCore",
 			"UMG",
-			"ChaosClothAssetEngine",
 			"GeometryFramework",
 			"GeometryCore",
-			"GeometryCache",
 			"MeshDescription",
 			"StaticMeshDescription",
 			"SkeletalMeshDescription",

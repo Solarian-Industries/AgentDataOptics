@@ -11,6 +11,7 @@
 #include "ADO/ADO_LumenLookdev.h"
 #include "ADO/ADO_MultiComponent.h"
 #include "ADO/ADO_NiagaraVfx.h"
+#include "ADO/ADO_OptionalBackends.h"
 #include "ADO/ADO_PngStrip.h"
 #include "ADO/ADO_SeamDiff.h"
 #include "ADO/ADO_SkinCache.h"
@@ -31,10 +32,6 @@
 #include "Engine/StaticMesh.h"
 #include "Engine/World.h"
 #include "GameFramework/Actor.h"
-#include "GeometryCache.h"
-#include "GeometryCacheCodecV1.h"
-#include "GeometryCacheMeshData.h"
-#include "GeometryCacheTrackStreamable.h"
 #include "HAL/FileManager.h"
 #include "Materials/Material.h"
 #include "MeshDescription.h"
@@ -511,6 +508,30 @@ bool FADODiscoveryCapabilitiesTest::RunTest(const FString& Parameters)
 		TestTrue(TEXT("Capabilities JSON includes compare_mesh_surface_deformation_optics"), CapsJson.Contains(TEXT("compare_mesh_surface_deformation_optics")));
 		const TArray<TSharedPtr<FJsonValue>>* Quirks = nullptr;
 		TestTrue(TEXT("Capabilities JSON includes python_and_rhi_quirks"), Root->TryGetArrayField(TEXT("python_and_rhi_quirks"), Quirks) && Quirks && Quirks->Num() >= 3);
+
+		const TSharedPtr<FJsonObject>* OptPlugins = nullptr;
+		TestTrue(TEXT("Capabilities JSON includes optional_plugins section"), Root->TryGetObjectField(TEXT("optional_plugins"), OptPlugins) && OptPlugins && (*OptPlugins).IsValid());
+		if (OptPlugins && (*OptPlugins).IsValid())
+		{
+			bool bHairReported = false;
+			bool bGeoReported = false;
+			TestTrue(TEXT("optional_plugins has hair_strands_enabled"), (*OptPlugins)->TryGetBoolField(TEXT("hair_strands_enabled"), bHairReported));
+			TestTrue(TEXT("optional_plugins has geometry_cache_enabled"), (*OptPlugins)->TryGetBoolField(TEXT("geometry_cache_enabled"), bGeoReported));
+			TestEqual(TEXT("hair_strands_enabled matches live Groom backend"), bHairReported, ADO_NS::IsGroomBackendAvailable());
+			TestEqual(TEXT("geometry_cache_enabled matches live GeoCache backend"), bGeoReported, ADO_NS::IsGeoCacheBackendAvailable());
+		}
+	}
+
+	// Verify graceful behavior when optional plugins are disabled
+	if (!ADO_NS::IsGroomBackendAvailable())
+	{
+		const FADOGroomValidationReport GroomFallback = Sub->InspectGroomDataOptics(nullptr);
+		TestTrue(TEXT("Disabled Groom lens reports GROOM_PLUGIN_NOT_ENABLED"), GroomFallback.SummaryLog.Contains(TEXT("GROOM_PLUGIN_NOT_ENABLED")));
+	}
+	if (!ADO_NS::IsGeoCacheBackendAvailable())
+	{
+		const FADOGeometryCacheRmseReport GeoFallback = Sub->CompareMeshToGeometryCacheOptics(nullptr, nullptr);
+		TestEqual(TEXT("Disabled GeoCache lens reports GEOCACHE_PLUGIN_NOT_ENABLED"), GeoFallback.FailureCode, FString(TEXT("GEOCACHE_PLUGIN_NOT_ENABLED")));
 	}
 
 	const FString Guide = Sub->GetAgentQuickstartGuide();
@@ -881,11 +902,11 @@ bool FADOTopologyAuditInspectAndViewsTest::RunTest(const FString& Parameters)
 }
 
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(
-	FADOGeometryCacheRmseAndDeformationDiffTest,
-	"AgentDataOptics.Deformation.GeometryCacheRmseAndSurfaceDiff",
+	FADOSurfaceDeformationDiffTest,
+	"AgentDataOptics.Deformation.SurfaceDeformationDiff",
 	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
 
-bool FADOGeometryCacheRmseAndDeformationDiffTest::RunTest(const FString& Parameters)
+bool FADOSurfaceDeformationDiffTest::RunTest(const FString& Parameters)
 {
 	UAgentDataOpticsSubsystem* Sub = GEditor ? GEditor->GetEditorSubsystem<UAgentDataOpticsSubsystem>() : nullptr;
 	TestNotNull(TEXT("UAgentDataOpticsSubsystem registered"), Sub);
@@ -960,86 +981,6 @@ bool FADOGeometryCacheRmseAndDeformationDiffTest::RunTest(const FString& Paramet
 	TestFalse(TEXT("Unwanted border drift fails"), DriftDiff.bPassed);
 	TestEqual(TEXT("Border drift failure code"), DriftDiff.FailureCode, FString(TEXT("DEFORM_PINNED_BORDER_DRIFT")));
 	TestTrue(TEXT("Measured pinned drift >= 4.5 mm"), DriftDiff.PinnedBorderMaxDriftMm >= 4.5f);
-
-	// 2. Ground-truth UGeometryCache RMSE test (exact match PASS vs 10 mm shifted FAIL)
-	TStrongObjectPtr<UGeometryCache> Cache(NewObject<UGeometryCache>(GetTransientPackage(), TEXT("ADO_TestGeoCache"), RF_Transient));
-	UGeometryCacheCodecV1* Codec = NewObject<UGeometryCacheCodecV1>(Cache.Get(), TEXT("ADO_TestCodecV1"), RF_Transient);
-	Codec->InitializeEncoder(0.001f, 16);
-	UGeometryCacheTrackStreamable* Track = NewObject<UGeometryCacheTrackStreamable>(Cache.Get(), TEXT("Track0"), RF_Transient);
-	Track->BeginCoding(Codec, false, false, false);
-
-	FGeometryCacheMeshData SampleData;
-	FBox3f SampleBox(ForceInit);
-	if (const UE::Geometry::FDynamicMesh3* BaseDM = BaseComp->GetMesh())
-	{
-		const int32 NV = BaseDM->VertexCount();
-		SampleData.Positions.Reserve(NV);
-		SampleData.TangentsX.Reserve(NV);
-		SampleData.TangentsZ.Reserve(NV);
-		SampleData.TextureCoordinates.Reserve(NV);
-		SampleData.ImportedVertexNumbers.Reserve(NV);
-		TMap<int32, uint32> VIdToSeq;
-		uint32 Seq = 0;
-		for (int32 VId : BaseDM->VertexIndicesItr())
-		{
-			const FVector3d P = BaseDM->GetVertex(VId);
-			const FVector3f Pf(static_cast<float>(P.X), static_cast<float>(P.Y), static_cast<float>(P.Z));
-			const FVector3f N = BaseDM->GetVertexNormal(VId).GetSafeNormal();
-			FVector3f TanX = FVector3f(-N.Y, N.X, 0.0f).GetSafeNormal();
-			if (TanX.IsNearlyZero()) TanX = FVector3f::ForwardVector;
-			SampleData.Positions.Add(Pf);
-			SampleData.TangentsX.Add(FPackedNormal(TanX));
-			SampleData.TangentsZ.Add(FPackedNormal(N));
-			SampleData.TextureCoordinates.Add(FVector2f(0.5f, 0.5f));
-			SampleData.ImportedVertexNumbers.Add(Seq);
-			SampleBox += Pf;
-			VIdToSeq.Add(VId, Seq++);
-		}
-		for (int32 TId : BaseDM->TriangleIndicesItr())
-		{
-			const UE::Geometry::FIndex3i Tri = BaseDM->GetTriangle(TId);
-			SampleData.Indices.Add(VIdToSeq.FindRef(Tri.A));
-			SampleData.Indices.Add(VIdToSeq.FindRef(Tri.B));
-			SampleData.Indices.Add(VIdToSeq.FindRef(Tri.C));
-		}
-		SampleData.BoundingBox = SampleBox;
-		SampleData.VertexInfo.bHasTangentX = true;
-		SampleData.VertexInfo.bHasTangentZ = true;
-		SampleData.VertexInfo.bHasUV0 = true;
-		SampleData.VertexInfo.bHasImportedVertexNumbers = true;
-		SampleData.VertexInfo.bConstantUV0 = false;
-		SampleData.VertexInfo.bConstantIndices = false;
-		FGeometryCacheMeshBatchInfo Batch;
-		Batch.StartIndex = 0;
-		Batch.NumTriangles = static_cast<uint32>(SampleData.Indices.Num() / 3);
-		Batch.MaterialIndex = 0;
-		SampleData.BatchesInfo.Add(Batch);
-	}
-	Track->AddMeshSample(SampleData, 0.0f, false);
-
-	// Frame 1: shift all cache positions by +1.0 cm (+10 mm)
-	FGeometryCacheMeshData ShiftedData = SampleData;
-	FBox3f ShiftedBox(ForceInit);
-	for (FVector3f& P : ShiftedData.Positions) { P.X += 1.0f; ShiftedBox += P; }
-	ShiftedData.BoundingBox = ShiftedBox;
-	Track->AddMeshSample(ShiftedData, 1.0f / 30.0f, true);
-	Track->EndCoding();
-	Cache->AddTrack(Track);
-	Cache->SetFrameStartEnd(0, 1);
-
-	const FString GcPng = FPaths::Combine(FPaths::ProjectSavedDir(), TEXT("AgentDataOpticsTests/geocache_rmse.png"));
-	const FADOGeometryCacheRmseReport ExactRep = Sub->CompareMeshToGeometryCacheOptics(
-		BaseComp, Cache.Get(), 0, 0.0f, 0, true, 1.0f, 2.0f, 160, GcPng);
-	TestTrue(TEXT("Exact match GeometryCache RMSE passes"), ExactRep.bPassed);
-	TestTrue(TEXT("Exact match used 1:1 vertex index pairing"), ExactRep.bUsedExactVertexIndexMatch);
-	TestTrue(TEXT("Exact match RMSE <= 0.1 mm"), ExactRep.RmseMm <= 0.1f);
-	TestTrue(TEXT("GeometryCache heatmap PNG emitted"), IFileManager::Get().FileExists(*ExactRep.DiagnosticStripPngPath));
-
-	const FADOGeometryCacheRmseReport FailRep = Sub->CompareMeshToGeometryCacheOptics(
-		BaseComp, Cache.Get(), 1, 0.0f, 0, true, 3.0f, 12.0f, 128, TEXT(""));
-	TestFalse(TEXT("10 mm shifted GeometryCache fails"), FailRep.bPassed);
-	TestEqual(TEXT("Failure code is GEOCACHE_RMSE_EXCEEDED"), FailRep.FailureCode, FString(TEXT("GEOCACHE_RMSE_EXCEEDED")));
-	TestTrue(TEXT("Measured RMSE ~10 mm (9.5..10.5 mm)"), FailRep.RmseMm >= 9.5f && FailRep.RmseMm <= 10.5f);
 
 	return true;
 }

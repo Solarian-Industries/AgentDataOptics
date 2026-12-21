@@ -25,15 +25,15 @@ When you vendor Layer A into your own plugin under a private namespace (e.g. `AD
 
 | Slice Name | Files | Extra UE Module Dependencies |
 | :--- | :--- | :--- |
-| `core` *(always included)* | `ADO_Types.h`, `ADO_PngStrip`, `ADO_RhiGuards`, `ADO_SkinCache` | `Core`, `CoreUObject`, `Engine`, `RenderCore`, `RHI`, `UnrealEd`, `ImageCore`, `ImageWrapper`, `MeshDescription`, `StaticMeshDescription`, `SkeletalMeshDescription`, `GeometryFramework`, `GeometryCore` |
+| `core` *(always included)* | `ADO_Types.h`, `ADO_OptionalBackends.h/.cpp`, `ADO_PngStrip`, `ADO_RhiGuards`, `ADO_SkinCache` | `Core`, `CoreUObject`, `Engine`, `RenderCore`, `RHI`, `UnrealEd`, `ImageCore`, `ImageWrapper`, `MeshDescription`, `StaticMeshDescription`, `SkeletalMeshDescription`, `GeometryFramework`, `GeometryCore` |
 | `multicomp` | `ADO_MultiComponent.h/.cpp` | *(none beyond `core`)* |
-| `garment` | `ADO_GarmentFit.h/.cpp` | `ChaosCloth`, `ChaosClothAsset`, `ChaosClothAssetEngine` (optional; disable with `--no-chaos-cloth`) |
+| `garment` | `ADO_GarmentFit.h/.cpp` | *(none beyond `core` — ChaosClothAsset handled via USkinnedAsset reflection)* |
 | `contour` | `ADO_ContourSymmetry.h/.cpp` | *(none beyond `core`)* |
-| `groom` | `ADO_Groom.h/.cpp` | `HairStrandsCore` |
-| `destructible` | `ADO_Destructible.h/.cpp` | `GeometryCollectionEngine`, `GeometryCache`, `Chaos` |
+| `groom` | `ADO_Groom.h`, `ADO_GroomImpl.inl`, `ADO_Groom.cpp` | `HairStrandsCore` *(optional; disable with `--no-groom`)* |
+| `destructible` | `ADO_Destructible.h/.cpp` | `GeometryCollectionEngine`, `Chaos` *(core UE Engine modules — zero UE plugin required)* |
 | `seam_diff` | `ADO_SeamDiff.h/.cpp` | `AnimationCore` |
 | `topology_audit` | `ADO_TopologyAudit.h/.cpp` | *(none beyond `core`)* |
-| `deformation_diff` | `ADO_DeformationDiff.h/.cpp` | `GeometryCache` (optional; disable with `--no-geometry-cache`) |
+| `deformation_diff` | `ADO_DeformationDiff.h`, `ADO_GeoCacheImpl.inl`, `ADO_DeformationDiff.cpp` | `GeometryCache` *(optional; disable with `--no-geometry-cache`)* |
 | `level_grounding` | `ADO_LevelGrounding.h/.cpp` | *(none beyond `core`)* |
 | `locomotion_vat` | `ADO_LocomotionVat.h/.cpp` | *(none beyond `core`)* |
 | `lumen_lookdev` | `ADO_LumenLookdev.h/.cpp` | *(none beyond `core`)* |

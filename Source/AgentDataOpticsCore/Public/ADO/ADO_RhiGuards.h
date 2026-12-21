@@ -10,8 +10,10 @@
 #include "ADO/ADO_Types.h"
 
 class UWorld;
+class UObject;
 class UPrimitiveComponent;
 class USkinnedMeshComponent;
+class FPreviewScene;
 class UTextureRenderTarget2D;
 class USceneCaptureComponent2D;
 class FMultiSizeIndexContainer;
@@ -26,6 +28,13 @@ namespace ADO_NS
 	ADO_API bool IsSkinWeightsCPUAccessible(const FSkinWeightVertexBuffer* SW, uint32 ExpectedVerts);
 
 	ADO_API bool CheckComponentHasFallbackOrInvalidMaterial(UPrimitiveComponent* Comp);
+
+	/**
+	 * Spawns a transient UChaosClothComponent (if ChaosClothAsset plugin is enabled) or generic
+	 * USkinnedMeshComponent inside Scene for a non-USkeletalMesh USkinnedAsset (e.g. UChaosClothAssetBase)
+	 * via UE reflection — zero link dependency on ChaosClothAssetEngine!
+	 */
+	ADO_API USkinnedMeshComponent* SpawnTransientChaosClothComponent(UObject* SkinnedClothAsset, FPreviewScene& Scene);
 
 	ADO_API FBaseColorStats EvaluateBaseColorAndHdrOptics(
 		const TArray<FLinearColor>& BaseColorPixels,

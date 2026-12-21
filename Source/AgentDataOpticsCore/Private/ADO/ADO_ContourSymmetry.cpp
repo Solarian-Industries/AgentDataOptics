@@ -10,16 +10,12 @@
 #include "Components/SkinnedMeshComponent.h"
 #include "Components/StaticMeshComponent.h"
 #include "Engine/SkeletalMesh.h"
+#include "Engine/SkinnedAsset.h"
 #include "Engine/StaticMesh.h"
 #include "GameFramework/Actor.h"
 #include "Misc/Paths.h"
 #include "PreviewScene.h"
 #include "UObject/GCObjectScopeGuard.h"
-
-#if ADO_WITH_CHAOS_CLOTH
-	#include "ChaosClothAsset/ClothAssetBase.h"
-	#include "ChaosClothAsset/ClothComponent.h"
-#endif
 
 #if ADO_WITH_GEOMETRY_COLLECTION
 	#include "GeometryCollection/GeometryCollectionComponent.h"
@@ -166,18 +162,16 @@ namespace ADO_NS
 			TransientScene->AddComponent(Comp, FTransform::Identity);
 			Comps.Add(Comp);
 		}
-#if ADO_WITH_CHAOS_CLOTH
-		else if (UChaosClothAssetBase* ClothAsset = Cast<UChaosClothAssetBase>(TargetActorOrComponentOrAsset))
+		else if (USkinnedAsset* SkinnedCloth = Cast<USkinnedAsset>(TargetActorOrComponentOrAsset))
 		{
 			FPreviewScene::ConstructionValues CV; CV.SetTransactional(false); CV.SetCreatePhysicsScene(false);
 			TransientScene = MakeUnique<FPreviewScene>(CV);
 			EvalWorld = TransientScene->GetWorld();
-			UChaosClothComponent* Comp = NewObject<UChaosClothComponent>(GetTransientPackage(), NAME_None, RF_Transient);
-			Comp->SetAsset(ClothAsset);
-			TransientScene->AddComponent(Comp, FTransform::Identity);
-			Comps.Add(Comp);
+			if (USkinnedMeshComponent* Comp = SpawnTransientChaosClothComponent(SkinnedCloth, *TransientScene))
+			{
+				Comps.Add(Comp);
+			}
 		}
-#endif
 #if ADO_WITH_GEOMETRY_COLLECTION
 		else if (UGeometryCollection* GCAsset = Cast<UGeometryCollection>(TargetActorOrComponentOrAsset))
 		{

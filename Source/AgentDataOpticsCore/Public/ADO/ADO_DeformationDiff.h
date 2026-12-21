@@ -16,7 +16,6 @@
 
 class UObject;
 class UPrimitiveComponent;
-class UGeometryCache;
 
 namespace ADO_NS
 {
@@ -77,10 +76,9 @@ namespace ADO_NS
 		FString SummaryLog;
 	};
 
-#if ADO_WITH_GEOMETRY_CACHE
 	ADO_API FGeometryCacheRmseReport CompareMeshToGeometryCacheOptics(
 		UPrimitiveComponent* TargetComponent,
-		UGeometryCache* GroundTruthCache,
+		UObject* GroundTruthCache,
 		int32 SampleIndex = 0,
 		float SampleTimeSec = 0.0f,
 		int32 TrackIndex = 0,
@@ -89,7 +87,6 @@ namespace ADO_NS
 		float MaxAllowedErrorMm = 12.0f,
 		int32 Resolution = 384,
 		const FString& OptionalDiagnosticStripPngPath = TEXT(""));
-#endif
 
 	ADO_API FSurfaceDeformationDiffReport CompareMeshSurfaceDeformationOptics(
 		UObject* BaselineMeshOrComponent,

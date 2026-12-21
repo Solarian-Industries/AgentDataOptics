@@ -4,6 +4,7 @@
 
 #if ADO_WITH_TOPOLOGY_AUDIT
 
+#include "ADO/ADO_OptionalBackends.h"
 #include "ADO/ADO_PngStrip.h"
 #include "ADO/ADO_RhiGuards.h"
 
@@ -15,6 +16,7 @@
 #include "Components/StaticMeshComponent.h"
 #include "Dom/JsonObject.h"
 #include "Engine/SkeletalMesh.h"
+#include "Engine/SkinnedAsset.h"
 #include "Engine/SkinnedAssetCommon.h"
 #include "Engine/StaticMesh.h"
 #include "GameFramework/Actor.h"
@@ -35,14 +37,8 @@
 #include "StaticMeshResources.h"
 #include "UObject/GCObjectScopeGuard.h"
 
-#if ADO_WITH_CHAOS_CLOTH
-	#include "ChaosClothAsset/ClothAssetBase.h"
-	#include "ChaosClothAsset/ClothComponent.h"
-#endif
-
 #if ADO_WITH_GROOM
 	#include "GroomAsset.h"
-	#include "GroomComponent.h"
 	#include "HairDescription.h"
 #endif
 
@@ -1039,6 +1035,19 @@ namespace ADO_NS
 				}
 			}
 		}
+#else
+		else if (TargetAsset->GetClass()->GetName().Equals(TEXT("GroomAsset")))
+		{
+			if (const FGroomBackendHooks* GroomHooks = GetGroomBackend(); GroomHooks && GroomHooks->InspectGroomAsset)
+			{
+				Out.bValid = GroomHooks->InspectGroomAsset(
+					TargetAsset,
+					Out.StrandCount,
+					Out.VertexCount,
+					Out.MaterialSlotNames,
+					Out.FallbackMaterialSlotNames);
+			}
+		}
 #endif
 #if ADO_WITH_GEOMETRY_COLLECTION
 		else if (UGeometryCollection* GC = Cast<UGeometryCollection>(TargetAsset))
@@ -1063,15 +1072,30 @@ namespace ADO_NS
 			}
 		}
 #endif
-#if ADO_WITH_CHAOS_CLOTH
-		else if (UChaosClothAssetBase* ClothAsset = Cast<UChaosClothAssetBase>(TargetAsset))
+		else if (USkinnedAsset* SkinnedAsset = Cast<USkinnedAsset>(TargetAsset))
 		{
+			// Handles UChaosClothAssetBase / UChaosOutfitAsset and any other USkinnedAsset without linking ChaosClothAssetEngine
 			Out.bValid = true;
-			Out.BoundClothingAssetCount = ClothAsset->GetNumClothSimulationModels();
-			Out.LocalBoundsCm = ClothAsset->GetBounds().GetBox();
-			const FReferenceSkeleton& RefSkel = ClothAsset->GetRefSkeleton();
+			Out.LocalBoundsCm = SkinnedAsset->GetBounds().GetBox();
+			if (const FSkeletalMeshRenderData* RD = SkinnedAsset->GetResourceForRendering())
+			{
+				Out.LodCount = RD->LODRenderData.Num();
+				if (RD->LODRenderData.Num() > 0)
+				{
+					const FSkeletalMeshLODRenderData& LOD0 = RD->LODRenderData[0];
+					Out.VertexCount = static_cast<int32>(LOD0.GetNumVertices());
+					int32 TriSum = 0;
+					for (const FSkelMeshRenderSection& Sec : LOD0.RenderSections) TriSum += static_cast<int32>(Sec.NumTriangles);
+					Out.TriangleCount = TriSum;
+				}
+			}
+			if (TargetAsset->GetClass()->GetName().Contains(TEXT("Cloth")) || TargetAsset->GetClass()->GetName().Contains(TEXT("Outfit")))
+			{
+				Out.BoundClothingAssetCount = 1;
+			}
+			const FReferenceSkeleton& RefSkel = SkinnedAsset->GetRefSkeleton();
 			for (int32 b = 0; b < RefSkel.GetNum(); ++b) Out.BoneNames.Add(RefSkel.GetBoneName(b));
-			for (const FSkeletalMaterial& Mat : ClothAsset->GetMaterials())
+			for (const FSkeletalMaterial& Mat : SkinnedAsset->GetMaterials())
 			{
 				Out.MaterialSlotNames.Add(Mat.MaterialSlotName);
 				if (TopologyAuditInternal::IsFallbackOrNullMaterial(Mat.MaterialInterface))
@@ -1080,7 +1104,6 @@ namespace ADO_NS
 				}
 			}
 		}
-#endif
 
 		TSharedRef<FJsonObject> Root = MakeShared<FJsonObject>();
 		Root->SetBoolField(TEXT("valid"), Out.bValid);
@@ -1185,18 +1208,16 @@ namespace ADO_NS
 			TransientScene->AddComponent(Comp, FTransform::Identity);
 			Comps.Add(Comp);
 		}
-#if ADO_WITH_CHAOS_CLOTH
-		else if (UChaosClothAssetBase* ClothAsset = Cast<UChaosClothAssetBase>(TargetAssetOrActor))
+		else if (USkinnedAsset* SkinnedCloth = Cast<USkinnedAsset>(TargetAssetOrActor))
 		{
 			FPreviewScene::ConstructionValues CV; CV.SetTransactional(false); CV.SetCreatePhysicsScene(false);
 			TransientScene = MakeUnique<FPreviewScene>(CV);
 			EvalWorld = TransientScene->GetWorld();
-			UChaosClothComponent* Comp = NewObject<UChaosClothComponent>(GetTransientPackage(), NAME_None, RF_Transient);
-			Comp->SetAsset(ClothAsset);
-			TransientScene->AddComponent(Comp, FTransform::Identity);
-			Comps.Add(Comp);
+			if (USkinnedMeshComponent* Comp = SpawnTransientChaosClothComponent(SkinnedCloth, *TransientScene))
+			{
+				Comps.Add(Comp);
+			}
 		}
-#endif
 #if ADO_WITH_GEOMETRY_COLLECTION
 		else if (UGeometryCollection* GCAsset = Cast<UGeometryCollection>(TargetAssetOrActor))
 		{

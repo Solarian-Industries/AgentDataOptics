@@ -12,6 +12,7 @@
 #include "ADO/ADO_LumenLookdev.h"
 #include "ADO/ADO_MultiComponent.h"
 #include "ADO/ADO_NiagaraVfx.h"
+#include "ADO/ADO_OptionalBackends.h"
 #include "ADO/ADO_RhiGuards.h"
 #include "ADO/ADO_SeamDiff.h"
 #include "ADO/ADO_SkinCache.h"
@@ -26,6 +27,7 @@
 #include "Framework/Application/SlateApplication.h"
 #include "HAL/PlatformMisc.h"
 #include "HAL/PlatformProcess.h"
+#include "Interfaces/IPluginManager.h"
 #include "Misc/App.h"
 #include "Misc/EngineVersion.h"
 #include "Misc/FileHelper.h"
@@ -511,13 +513,12 @@ FADOContourAndSymmetryReport UAgentDataOpticsSubsystem::RunContourAndSymmetryDat
 }
 
 FADOGroomValidationReport UAgentDataOpticsSubsystem::InspectGroomDataOptics(
-	UGroomComponent* GroomComponent,
+	UPrimitiveComponent* GroomComponent,
 	UPrimitiveComponent* OptionalHeadgearComponent,
 	int32 Resolution,
 	const FString& OptionalDiagnosticStripPngPath)
 {
 	FADOGroomValidationReport Out;
-#if ADO_WITH_GROOM
 	const ADO_NS::FGroomValidationReport In = ADO_NS::InspectGroomDataOptics(
 		GroomComponent,
 		OptionalHeadgearComponent,
@@ -537,9 +538,6 @@ FADOGroomValidationReport UAgentDataOpticsSubsystem::InspectGroomDataOptics(
 	Out.HairCrownCompressionMm = In.HairCrownCompressionMm;
 	Out.DiagnosticStripPngPath = In.DiagnosticStripPngPath;
 	Out.SummaryLog = In.SummaryLog;
-#else
-	Out.SummaryLog = TEXT("[AgentDataOptics — Groom] Disabled (ADO_WITH_GROOM=0).");
-#endif
 	return Out;
 }
 
@@ -1152,7 +1150,7 @@ FADODiagnosticViewsReport UAgentDataOpticsSubsystem::RenderAssetDiagnosticViews(
 
 FADOGeometryCacheRmseReport UAgentDataOpticsSubsystem::CompareMeshToGeometryCacheOptics(
 	UPrimitiveComponent* TargetComponent,
-	UGeometryCache* GroundTruthCache,
+	UObject* GroundTruthCache,
 	int32 SampleIndex,
 	float SampleTimeSec,
 	int32 TrackIndex,
@@ -1163,7 +1161,7 @@ FADOGeometryCacheRmseReport UAgentDataOpticsSubsystem::CompareMeshToGeometryCach
 	const FString& OptionalDiagnosticStripPngPath)
 {
 	FADOGeometryCacheRmseReport Out;
-#if ADO_WITH_DEFORMATION_DIFF && ADO_WITH_GEOMETRY_CACHE
+#if ADO_WITH_DEFORMATION_DIFF
 	const ADO_NS::FGeometryCacheRmseReport In = ADO_NS::CompareMeshToGeometryCacheOptics(
 		TargetComponent,
 		GroundTruthCache,
@@ -1198,7 +1196,7 @@ FADOGeometryCacheRmseReport UAgentDataOpticsSubsystem::CompareMeshToGeometryCach
 	Out.SummaryLog = In.SummaryLog;
 #else
 	Out.FailureCode = TEXT("GEOCACHE_DISABLED");
-	Out.SummaryLog = TEXT("[AgentDataOptics — GeometryCacheRMSE] Disabled (ADO_WITH_GEOMETRY_CACHE=0).");
+	Out.SummaryLog = TEXT("[AgentDataOptics — GeometryCacheRMSE] Disabled (ADO_WITH_DEFORMATION_DIFF=0).");
 #endif
 	return Out;
 }
@@ -1485,13 +1483,17 @@ FString UAgentDataOpticsSubsystem::GetAgentCapabilitiesJson() const
 	Root->SetBoolField(TEXT("hardware_rhi_available"), bHasGpuRhi);
 	Root->SetStringField(TEXT("rhi_name"), (GDynamicRHI != nullptr) ? FString(GDynamicRHI->GetName()) : TEXT("NullRHI"));
 
+	const bool bGroomActive = ADO_NS::IsGroomBackendAvailable();
+	const bool bGeoCacheActive = ADO_NS::IsGeoCacheBackendAvailable();
+	const bool bChaosClothAssetEnabled = IPluginManager::Get().FindEnabledPlugin(TEXT("ChaosClothAsset")).IsValid();
+
 	TSharedRef<FJsonObject> Slices = MakeShared<FJsonObject>();
 	Slices->SetBoolField(TEXT("core"), true);
 	Slices->SetBoolField(TEXT("multicomp"), true);
 	Slices->SetBoolField(TEXT("garment"), true);
 	Slices->SetBoolField(TEXT("contour"), true);
 	Slices->SetBoolField(TEXT("chaos_cloth"), ADO_WITH_CHAOS_CLOTH != 0);
-	Slices->SetBoolField(TEXT("groom"), ADO_WITH_GROOM != 0);
+	Slices->SetBoolField(TEXT("groom"), bGroomActive);
 	Slices->SetBoolField(TEXT("destructible"), ADO_WITH_GEOMETRY_COLLECTION != 0);
 	Slices->SetBoolField(TEXT("level_grounding"), ADO_WITH_LEVEL_GROUNDING != 0);
 	Slices->SetBoolField(TEXT("locomotion_vat"), ADO_WITH_LOCOMOTION_VAT != 0);
@@ -1501,9 +1503,16 @@ FString UAgentDataOpticsSubsystem::GetAgentCapabilitiesJson() const
 	Slices->SetBoolField(TEXT("seam_diff"), ADO_WITH_SEAM_DIFF != 0);
 	Slices->SetBoolField(TEXT("topology_audit"), ADO_WITH_TOPOLOGY_AUDIT != 0);
 	Slices->SetBoolField(TEXT("deformation_diff"), ADO_WITH_DEFORMATION_DIFF != 0);
-	Slices->SetBoolField(TEXT("geometry_cache"), ADO_WITH_GEOMETRY_CACHE != 0);
+	Slices->SetBoolField(TEXT("geometry_cache"), bGeoCacheActive);
 	Slices->SetBoolField(TEXT("python_bridge"), true);
 	Root->SetObjectField(TEXT("compiled_slices"), Slices);
+
+	TSharedRef<FJsonObject> OptionalPlugins = MakeShared<FJsonObject>();
+	OptionalPlugins->SetBoolField(TEXT("hair_strands_enabled"), bGroomActive);
+	OptionalPlugins->SetBoolField(TEXT("geometry_cache_enabled"), bGeoCacheActive);
+	OptionalPlugins->SetBoolField(TEXT("chaos_cloth_asset_enabled"), bChaosClothAssetEnabled);
+	OptionalPlugins->SetStringField(TEXT("note"), TEXT("Zero required UE plugins. HairStrands and GeometryCache adapters auto-activate only when enabled in the project; Destructible uses core Engine GeometryCollectionEngine; ChaosClothAsset & Niagara use zero-link reflection."));
+	Root->SetObjectField(TEXT("optional_plugins"), OptionalPlugins);
 
 	TArray<TSharedPtr<FJsonValue>> Quirks;
 	Quirks.Add(MakeShared<FJsonValueString>(TEXT("UE Python strips leading 'b' from C++ bool UPROPERTYs: read report.passed (not b_passed), report.detected_floating_garment, etc.")));
@@ -1536,9 +1545,9 @@ FString UAgentDataOpticsSubsystem::GetAgentCapabilitiesJson() const
 	Lenses.Add(MakeLens(TEXT("audit_mesh_or_garment_topology"), TEXT("Read-only Stage-0 onboarding topology audit on raw USkeletalMesh/UStaticMesh: double walls, unwelded seams, slivers, Delaunay asymmetry, sharp boxy creases, isolated spikes, UV0 collapse, Nanite/LODs, initial body penetration & open split-body voids"), TEXT("cm edges/thickness, mm penetration, deg dihedral"), TEXT("TOPO_COLLAPSED_UV0, TOPO_ISOLATED_SPIKES, TOPO_BOXY_CREASES, TOPO_OPEN_BODY_SPLIT_VOID, TOPO_INITIAL_PENETRATION, TOPO_SLIVER_TRIANGLES, TOPO_NANITE_ENABLED_ON_SKELMESH, TOPO_UNWELDED_SEAMS, TOPO_DOUBLE_WALLED")));
 	Lenses.Add(MakeLens(TEXT("inspect_asset_topology"), TEXT("Zero-spawn raw asset metadata & fallback-material-slot inspector for USkeletalMesh, UStaticMesh, UGroomAsset, UGeometryCollection & UChaosClothAssetBase"), TEXT("cm bounds, counts, JSON"), TEXT("Check fallback_material_slot_names, valid")));
 	Lenses.Add(MakeLens(TEXT("render_asset_diagnostic_views"), TEXT("Zero-spawn 4-view orthographic diagnostic PNG renderer (Front, Right, Back, ThreeQuarter + camera JSON) directly from a raw asset, component, or actor"), TEXT("px resolution, cm ortho width"), TEXT("Returns success + 4 PNG paths")));
-	Lenses.Add(MakeLens(TEXT("compare_mesh_to_geometry_cache_optics"), TEXT("Live GPU mesh vs ground-truth UGeometryCache RMSE, P95, Max error (mm) & normal error (deg) for ML Deformer, MorphTarget, LOD bake & Alembic parity"), TEXT("mm RMSE/Max, deg normal error"), TEXT("GEOCACHE_INVALID_OR_EMPTY, GEOCACHE_RMSE_EXCEEDED, GEOCACHE_MAX_ERROR_EXCEEDED")));
+	Lenses.Add(MakeLens(TEXT("compare_mesh_to_geometry_cache_optics"), TEXT("Live GPU mesh vs ground-truth UGeometryCache RMSE, P95, Max error (mm) & normal error (deg) for ML Deformer, MorphTarget, LOD bake & Alembic parity (opt-in: auto-activates when GeometryCache plugin is enabled)"), TEXT("mm RMSE/Max, deg normal error"), TEXT("GEOCACHE_PLUGIN_NOT_ENABLED, GEOCACHE_INVALID_OR_EMPTY, GEOCACHE_RMSE_EXCEEDED, GEOCACHE_MAX_ERROR_EXCEEDED")));
 	Lenses.Add(MakeLens(TEXT("compare_mesh_surface_deformation_optics"), TEXT("Pre-vs-Post surface deformation diff (denting, muscle bulge, morph sculpt): peak/P95 displacement (mm), area-weighted displaced volume (cm^3), rim normal tilt gain (deg), folded tris & pinned-border drift (mm)"), TEXT("mm displacement/drift, cm^3 volume, deg rim tilt"), TEXT("DEFORM_INVALID_INPUT, WORLD_GRID_FALLBACK_MATERIAL, DEFORM_PINNED_BORDER_DRIFT, DEFORM_FOLDED_TRIANGLES, DEFORM_NO_DISPLACEMENT_DETECTED")));
-	Lenses.Add(MakeLens(TEXT("inspect_groom_data_optics"), TEXT("Niagara HairStrands VRAM control points + differential hair pass + headgear poke-through"), TEXT("cm step, mm poke/compression"), TEXT("GROOM_EXPLODED_STRANDS, GROOM_HEADGEAR_POKE")));
+	Lenses.Add(MakeLens(TEXT("inspect_groom_data_optics"), TEXT("Niagara HairStrands VRAM control points + differential hair pass + headgear poke-through (opt-in: auto-activates when HairStrands plugin is enabled)"), TEXT("cm step, mm poke/compression"), TEXT("GROOM_PLUGIN_NOT_ENABLED, GROOM_EXPLODED_STRANDS, GROOM_HEADGEAR_POKE")));
 	Lenses.Add(MakeLens(TEXT("inspect_destructible_data_optics"), TEXT("GeometryCollection intact RootProxy pinhole, depth pop & internal fracture fallback material check"), TEXT("mm pop, cm dispersion"), TEXT("ROOT_PROXY_PINHOLE, INTERNAL_FALLBACK_MATERIAL")));
 	Lenses.Add(MakeLens(TEXT("run_level_grounding_data_optics"), TEXT("Multi-footprint raycast + software triangle fallback detecting floating, sunk, or unsupported props"), TEXT("mm gap (+ floating, - sunk), deg slope"), TEXT("PROP_FLOATING, PROP_SUNK, PROP_UNSUPPORTED")));
 	Lenses.Add(MakeLens(TEXT("run_locomotion_vat_data_optics"), TEXT("Per-foot planted stance skate (foot_l/foot_r bones or L/R clusters), frozen motion & skinning/VAT spikes"), TEXT("cm disp, mm jump, cm/s foot slide"), TEXT("SKINNING_OR_VAT_SPIKE_EXPLOSION, FROZEN_LOCOMOTION_OR_VAT, FOOT_SKATE_SLIP")));

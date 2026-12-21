@@ -16,6 +16,7 @@
 #include "DynamicMesh/DynamicMesh3.h"
 #include "Engine/Engine.h"
 #include "Engine/SkeletalMesh.h"
+#include "Engine/SkinnedAsset.h"
 #include "Engine/StaticMesh.h"
 #include "Engine/Texture2D.h"
 #include "Engine/TextureRenderTarget2D.h"
@@ -30,6 +31,7 @@
 #include "Misc/Paths.h"
 #include "PackedNormal.h"
 #include "PipelineStateCache.h"
+#include "PreviewScene.h"
 #include "RHI.h"
 #include "RHIGPUReadback.h"
 #include "RawIndexBuffer.h"
@@ -42,10 +44,7 @@
 #include "StaticMeshAttributes.h"
 #include "StaticMeshResources.h"
 #include "TextureCompiler.h"
-
-#if ADO_WITH_GROOM
-	#include "GroomComponent.h"
-#endif
+#include "UObject/UnrealType.h"
 
 #if ADO_WITH_GEOMETRY_COLLECTION
 	#include "GeometryCollection/GeometryCollection.h"
@@ -99,17 +98,21 @@ namespace ADO_NS
 
 		const UMaterial* DefaultSurfMat = UMaterial::GetDefaultMaterial(MD_Surface);
 		const bool bIsSkinned = (Cast<USkinnedMeshComponent>(Comp) != nullptr);
-#if ADO_WITH_GROOM
-		const UGroomComponent* GroomC = Cast<UGroomComponent>(Comp);
-		const bool bIsGroom = (GroomC != nullptr);
-		// Skip empty GroomComponents (e.g. unassigned Mustache/Beard slots on female MetaHumans)
-		if (GroomC && !GroomC->GroomAsset)
+
+		// Reflection-based GroomComponent check (zero HairStrandsCore link dependency!)
+		bool bIsGroom = false;
+		if (Comp->GetClass()->GetName().Contains(TEXT("GroomComponent")))
 		{
-			return false;
+			bIsGroom = true;
+			// Skip empty GroomComponents (e.g. unassigned Mustache/Beard slots on female MetaHumans)
+			if (const FObjectPropertyBase* GroomAssetProp = CastField<FObjectPropertyBase>(Comp->GetClass()->FindPropertyByName(TEXT("GroomAsset"))))
+			{
+				if (GroomAssetProp->GetObjectPropertyValue_InContainer(Comp) == nullptr)
+				{
+					return false;
+				}
+			}
 		}
-#else
-		const bool bIsGroom = false;
-#endif
 #if ADO_WITH_GEOMETRY_COLLECTION
 		const bool bIsGC = (Cast<UGeometryCollectionComponent>(Comp) != nullptr);
 #else
@@ -133,6 +136,36 @@ namespace ADO_NS
 			if (bIsGC && !BaseMat->CheckMaterialUsage_Concurrent(MATUSAGE_GeometryCollections)) return true;
 		}
 		return false;
+	}
+
+	USkinnedMeshComponent* SpawnTransientChaosClothComponent(UObject* SkinnedClothAsset, FPreviewScene& Scene)
+	{
+		USkinnedAsset* Skinned = Cast<USkinnedAsset>(SkinnedClothAsset);
+		if (!Skinned || Cast<USkeletalMesh>(Skinned) != nullptr)
+		{
+			return nullptr;
+		}
+		UClass* ClothCompClass = FindFirstObject<UClass>(TEXT("ChaosClothComponent"), EFindFirstObjectOptions::NativeFirst);
+		if (!ClothCompClass || !ClothCompClass->IsChildOf(USkinnedMeshComponent::StaticClass()))
+		{
+			return nullptr;
+		}
+		USkinnedMeshComponent* Comp = NewObject<USkinnedMeshComponent>(GetTransientPackage(), ClothCompClass, NAME_None, RF_Transient);
+		if (!Comp) return nullptr;
+
+		if (UFunction* SetAssetFn = ClothCompClass->FindFunctionByName(TEXT("SetAsset")))
+		{
+			struct FSetAssetParams { UObject* InAsset = nullptr; };
+			FSetAssetParams Params;
+			Params.InAsset = Skinned;
+			Comp->ProcessEvent(SetAssetFn, &Params);
+		}
+		else
+		{
+			Comp->SetSkinnedAssetAndUpdate(Skinned, true);
+		}
+		Scene.AddComponent(Comp, FTransform::Identity);
+		return Comp;
 	}
 
 	FBaseColorStats EvaluateBaseColorAndHdrOptics(

@@ -4,6 +4,7 @@
 
 #if ADO_WITH_DEFORMATION_DIFF
 
+#include "ADO/ADO_OptionalBackends.h"
 #include "ADO/ADO_PngStrip.h"
 #include "ADO/ADO_RhiGuards.h"
 
@@ -15,14 +16,10 @@
 #include "Engine/StaticMesh.h"
 #include "Misc/Paths.h"
 #include "PreviewScene.h"
-#include "Rendering/SkeletalMeshLODModel.h"
-#include "Rendering/SkeletalMeshModel.h"
 #include "UObject/GCObjectScopeGuard.h"
 
 #if ADO_WITH_GEOMETRY_CACHE
-	#include "GeometryCache.h"
-	#include "GeometryCacheMeshData.h"
-	#include "GeometryCacheTrack.h"
+	#include "ADO/ADO_GeoCacheImpl.inl"
 #endif
 
 namespace ADO_NS
@@ -156,10 +153,9 @@ namespace ADO_NS
 		}
 	}
 
-#if ADO_WITH_GEOMETRY_CACHE
 	FGeometryCacheRmseReport CompareMeshToGeometryCacheOptics(
 		UPrimitiveComponent* TargetComponent,
-		UGeometryCache* GroundTruthCache,
+		UObject* GroundTruthCache,
 		int32 SampleIndex,
 		float SampleTimeSec,
 		int32 TrackIndex,
@@ -169,331 +165,42 @@ namespace ADO_NS
 		int32 Resolution,
 		const FString& OptionalDiagnosticStripPngPath)
 	{
+#if ADO_WITH_GEOMETRY_CACHE
+		return GeoCacheImpl::CompareMeshToGeometryCacheImpl(
+			TargetComponent,
+			GroundTruthCache,
+			SampleIndex,
+			SampleTimeSec,
+			TrackIndex,
+			bCachePositionsInComponentSpace,
+			MaxAllowedRmseMm,
+			MaxAllowedErrorMm,
+			Resolution,
+			OptionalDiagnosticStripPngPath);
+#else
+		if (const FGeoCacheBackendHooks* Backend = GetGeoCacheBackend(); Backend && Backend->CompareMeshToGeometryCache)
+		{
+			return Backend->CompareMeshToGeometryCache(
+				TargetComponent,
+				GroundTruthCache,
+				SampleIndex,
+				SampleTimeSec,
+				TrackIndex,
+				bCachePositionsInComponentSpace,
+				MaxAllowedRmseMm,
+				MaxAllowedErrorMm,
+				Resolution,
+				OptionalDiagnosticStripPngPath);
+		}
+
 		FGeometryCacheRmseReport Report;
 		Report.TrackIndex = TrackIndex;
 		Report.SampleIndex = SampleIndex;
-
-		if (!TargetComponent || !GroundTruthCache)
-		{
-			Report.FailureCode = TEXT("GEOCACHE_INVALID_OR_EMPTY");
-			Report.SummaryLog = TEXT("[AgentDataOptics — GeometryCacheRMSE] Failed: TargetComponent or GroundTruthCache is null.");
-			return Report;
-		}
-
-		FGCObjectScopeGuard CompGuard(TargetComponent);
-		FGCObjectScopeGuard CacheGuard(GroundTruthCache);
-		Report.ComponentName = TargetComponent->GetName();
-		Report.GeometryCacheName = GroundTruthCache->GetName();
-
-		if (!GroundTruthCache->Tracks.IsValidIndex(TrackIndex) || !GroundTruthCache->Tracks[TrackIndex])
-		{
-			Report.FailureCode = TEXT("GEOCACHE_INVALID_OR_EMPTY");
-			Report.SummaryLog = FString::Printf(
-				TEXT("[AgentDataOptics — GeometryCacheRMSE] %s vs %s: Invalid TrackIndex=%d (num tracks=%d)."),
-				*Report.ComponentName, *Report.GeometryCacheName, TrackIndex, GroundTruthCache->Tracks.Num());
-			return Report;
-		}
-
-		UGeometryCacheTrack* Track = GroundTruthCache->Tracks[TrackIndex];
-		FGeometryCacheMeshData CacheData;
-		const bool bGotCache = (SampleIndex >= 0)
-			? Track->GetMeshDataAtSampleIndex(SampleIndex, CacheData)
-			: Track->GetMeshDataAtTime(SampleTimeSec, CacheData);
-		if (!bGotCache || CacheData.Positions.Num() == 0)
-		{
-			Report.FailureCode = TEXT("GEOCACHE_INVALID_OR_EMPTY");
-			Report.SummaryLog = FString::Printf(
-				TEXT("[AgentDataOptics — GeometryCacheRMSE] %s vs %s: Failed to read sample (SampleIdx=%d, Time=%.3fs)."),
-				*Report.ComponentName, *Report.GeometryCacheName, SampleIndex, SampleTimeSec);
-			return Report;
-		}
-
-		const int32 SafeRes = FMath::Clamp(Resolution, 128, 1024);
-		FCaptureSession Session(TargetComponent->GetWorld(), SafeRes);
-		Report.bUsedHardwareRhi = Session.HasHardwareRhi();
-		TArray<UPrimitiveComponent*> Comps = { TargetComponent };
-		Session.PrepareFrameForComponents(Comps);
-
-		const FActualGpuMeshReadbackData* TargetGeom = Session.GetOrReadGeometry(TargetComponent);
-		if (!TargetGeom || TargetGeom->WorldPositions.Num() == 0)
-		{
-			Report.FailureCode = TEXT("GEOCACHE_INVALID_OR_EMPTY");
-			Report.SummaryLog = FString::Printf(
-				TEXT("[AgentDataOptics — GeometryCacheRMSE] %s: Could not extract target mesh geometry."),
-				*Report.ComponentName);
-			return Report;
-		}
-
-		const FTransform CompXf = TargetComponent->GetComponentTransform();
-		const int32 NumTargetV = TargetGeom->WorldPositions.Num();
-		const int32 NumCacheV = CacheData.Positions.Num();
-		Report.TargetVertexCount = NumTargetV;
-		Report.CacheVertexCount = NumCacheV;
-		Report.bVertexCountMismatch = (NumTargetV != NumCacheV);
-		Report.bUsedExactVertexIndexMatch = !Report.bVertexCountMismatch;
-
-		TArray<FVector> CacheWorldPos;
-		TArray<FVector> CacheWorldNorm;
-		CacheWorldPos.SetNumUninitialized(NumCacheV);
-		const bool bHasCacheNormals = (CacheData.TangentsZ.Num() == NumCacheV);
-		if (bHasCacheNormals)
-		{
-			CacheWorldNorm.SetNumUninitialized(NumCacheV);
-		}
-		for (int32 i = 0; i < NumCacheV; ++i)
-		{
-			const FVector RawP(CacheData.Positions[i]);
-			CacheWorldPos[i] = bCachePositionsInComponentSpace ? CompXf.TransformPosition(RawP) : RawP;
-			if (bHasCacheNormals)
-			{
-				const FVector RawN = FVector(CacheData.TangentsZ[i].ToFVector3f()).GetSafeNormal();
-				CacheWorldNorm[i] = bCachePositionsInComponentSpace
-					? CompXf.TransformVectorNoScale(RawN).GetSafeNormal()
-					: RawN;
-			}
-		}
-
-		// UE 5.9 UGeometryCacheTrackStreamable / FOptimizeGeometryCachePreprocessor reorders vertices for GPU
-		// vertex-cache locality and stores the original vertex ID in CacheData.ImportedVertexNumbers.
-		// Build an exact target-vertex -> cache-vertex correspondence map whenever ImportedVertexNumbers is present!
-		TArray<int32> TargetToCacheIdx;
-		bool bUseIndexedMapping = false;
-		if (CacheData.ImportedVertexNumbers.Num() == NumCacheV)
-		{
-			TMap<uint32, int32> ImportNumToCacheIdx;
-			ImportNumToCacheIdx.Reserve(NumCacheV);
-			for (int32 ci = 0; ci < NumCacheV; ++ci)
-			{
-				ImportNumToCacheIdx.FindOrAdd(CacheData.ImportedVertexNumbers[ci]) = ci;
-			}
-
-			// Optional SkeletalMesh render-vertex -> imported-vertex lookup (handles UE chunked render vertex buffers)
-			const TArray<int32>* SkelRenderToImport = nullptr;
-			if (const USkeletalMeshComponent* SkelComp = Cast<USkeletalMeshComponent>(TargetComponent))
-			{
-				if (const USkeletalMesh* SkelMesh = SkelComp->GetSkeletalMeshAsset())
-				{
-					if (const FSkeletalMeshModel* ImpModel = SkelMesh->GetImportedModel())
-					{
-						if (ImpModel->LODModels.IsValidIndex(TargetGeom->ActiveLOD) &&
-							ImpModel->LODModels[TargetGeom->ActiveLOD].MeshToImportVertexMap.Num() == NumTargetV)
-						{
-							SkelRenderToImport = &ImpModel->LODModels[TargetGeom->ActiveLOD].MeshToImportVertexMap;
-						}
-					}
-				}
-			}
-
-			TargetToCacheIdx.Init(INDEX_NONE, NumTargetV);
-			int32 DirectMatches = 0;
-			int32 SkelMappedMatches = 0;
-			for (int32 v = 0; v < NumTargetV; ++v)
-			{
-				if (ImportNumToCacheIdx.Contains(static_cast<uint32>(v))) ++DirectMatches;
-				if (SkelRenderToImport && (*SkelRenderToImport)[v] >= 0 &&
-					ImportNumToCacheIdx.Contains(static_cast<uint32>((*SkelRenderToImport)[v])))
-				{
-					++SkelMappedMatches;
-				}
-			}
-
-			const bool bUseSkelImportMap = (SkelRenderToImport != nullptr) && (SkelMappedMatches >= DirectMatches) && (SkelMappedMatches >= NumTargetV / 2);
-			if (bUseSkelImportMap)
-			{
-				for (int32 v = 0; v < NumTargetV; ++v)
-				{
-					const int32 ImpId = (*SkelRenderToImport)[v];
-					if (ImpId >= 0)
-					{
-						if (const int32* Found = ImportNumToCacheIdx.Find(static_cast<uint32>(ImpId)))
-						{
-							TargetToCacheIdx[v] = *Found;
-						}
-					}
-				}
-				bUseIndexedMapping = true;
-			}
-			else if (DirectMatches >= NumTargetV / 2)
-			{
-				for (int32 v = 0; v < NumTargetV; ++v)
-				{
-					if (const int32* Found = ImportNumToCacheIdx.Find(static_cast<uint32>(v)))
-					{
-						TargetToCacheIdx[v] = *Found;
-					}
-				}
-				bUseIndexedMapping = true;
-			}
-		}
-		else if (!Report.bVertexCountMismatch)
-		{
-			TargetToCacheIdx.SetNumUninitialized(NumTargetV);
-			for (int32 v = 0; v < NumTargetV; ++v) TargetToCacheIdx[v] = v;
-			bUseIndexedMapping = true;
-		}
-		Report.bUsedExactVertexIndexMatch = bUseIndexedMapping;
-
-		TArray<float> PerVertErrMm;
-		PerVertErrMm.Init(0.0f, NumTargetV);
-		TArray<float> ErrSamplesMm;
-		ErrSamplesMm.Reserve(NumTargetV);
-		double SqSumMm = 0.0;
-		double SumMm = 0.0;
-		double NormErrSumDeg = 0.0;
-		int32 NormErrCount = 0;
-		FBox Bounds(ForceInit);
-
-		if (bUseIndexedMapping)
-		{
-			for (int32 v = 0; v < NumTargetV; ++v)
-			{
-				if (TargetGeom->ValidSectionVertexMask.IsValidIndex(v) && !TargetGeom->ValidSectionVertexMask[v]) continue;
-				const int32 CacheIdx = TargetToCacheIdx[v];
-				if (!CacheWorldPos.IsValidIndex(CacheIdx)) continue;
-				const FVector& TP = TargetGeom->WorldPositions[v];
-				Bounds += TP;
-				const float ErrMm = static_cast<float>(FVector::Distance(TP, CacheWorldPos[CacheIdx]) * 10.0);
-				PerVertErrMm[v] = ErrMm;
-				ErrSamplesMm.Add(ErrMm);
-				SqSumMm += static_cast<double>(ErrMm) * static_cast<double>(ErrMm);
-				SumMm += static_cast<double>(ErrMm);
-				if (ErrMm > Report.MaxErrorMm)
-				{
-					Report.MaxErrorMm = ErrMm;
-					Report.WorstErrorWorldLocation = TP;
-				}
-				if (bHasCacheNormals && TargetGeom->WorldNormals.IsValidIndex(v))
-				{
-					const FVector TN = TargetGeom->WorldNormals[v].GetSafeNormal();
-					const FVector& CN = CacheWorldNorm[CacheIdx];
-					if (!TN.IsNearlyZero() && !CN.IsNearlyZero())
-					{
-						const float Ang = static_cast<float>(FMath::RadiansToDegrees(FMath::Acos(FMath::Clamp(FVector::DotProduct(TN, CN), -1.0, 1.0))));
-						NormErrSumDeg += Ang;
-						++NormErrCount;
-						Report.MaxNormalErrorDeg = FMath::Max(Report.MaxNormalErrorDeg, Ang);
-					}
-				}
-			}
-		}
-		else
-		{
-			FBox CacheBox(ForceInit);
-			for (const FVector& CP : CacheWorldPos) CacheBox += CP;
-			const double CellCm = FMath::Clamp(CacheBox.GetSize().GetMax() / 40.0, 0.8, 5.0);
-			DeformationDiffInternal::FSpatialPointCloud Cloud;
-			Cloud.Build(CacheWorldPos, CacheWorldNorm, CellCm);
-
-			for (int32 v = 0; v < NumTargetV; ++v)
-			{
-				if (TargetGeom->ValidSectionVertexMask.IsValidIndex(v) && !TargetGeom->ValidSectionVertexMask[v]) continue;
-				const FVector& TP = TargetGeom->WorldPositions[v];
-				Bounds += TP;
-				double DistCm = 0.0;
-				const int32 NearIdx = Cloud.QueryNearestIndex(TP, DistCm);
-				if (NearIdx == INDEX_NONE) continue;
-				const float ErrMm = static_cast<float>(DistCm * 10.0);
-				PerVertErrMm[v] = ErrMm;
-				ErrSamplesMm.Add(ErrMm);
-				SqSumMm += static_cast<double>(ErrMm) * static_cast<double>(ErrMm);
-				SumMm += static_cast<double>(ErrMm);
-				if (ErrMm > Report.MaxErrorMm)
-				{
-					Report.MaxErrorMm = ErrMm;
-					Report.WorstErrorWorldLocation = TP;
-				}
-				if (bHasCacheNormals && TargetGeom->WorldNormals.IsValidIndex(v) && Cloud.Normals.IsValidIndex(NearIdx))
-				{
-					const FVector TN = TargetGeom->WorldNormals[v].GetSafeNormal();
-					const FVector& CN = Cloud.Normals[NearIdx];
-					if (!TN.IsNearlyZero() && !CN.IsNearlyZero())
-					{
-						const float Ang = static_cast<float>(FMath::RadiansToDegrees(FMath::Acos(FMath::Clamp(FVector::DotProduct(TN, CN), -1.0, 1.0))));
-						NormErrSumDeg += Ang;
-						++NormErrCount;
-						Report.MaxNormalErrorDeg = FMath::Max(Report.MaxNormalErrorDeg, Ang);
-					}
-				}
-			}
-		}
-
-		Report.ComparedVertexCount = ErrSamplesMm.Num();
-		if (Report.ComparedVertexCount > 0)
-		{
-			ErrSamplesMm.Sort();
-			Report.RmseMm = static_cast<float>(FMath::Sqrt(SqSumMm / static_cast<double>(Report.ComparedVertexCount)));
-			Report.MeanErrorMm = static_cast<float>(SumMm / static_cast<double>(Report.ComparedVertexCount));
-			Report.P95ErrorMm = DeformationDiffInternal::QuantileSorted(ErrSamplesMm, 0.95f);
-		}
-		if (NormErrCount > 0)
-		{
-			Report.MeanNormalErrorDeg = static_cast<float>(NormErrSumDeg / static_cast<double>(NormErrCount));
-		}
-
-		if (Report.ComparedVertexCount == 0) Report.FailureCode = TEXT("GEOCACHE_INVALID_OR_EMPTY");
-		else if (MaxAllowedRmseMm > 0.0f && Report.RmseMm > MaxAllowedRmseMm) Report.FailureCode = TEXT("GEOCACHE_RMSE_EXCEEDED");
-		else if (MaxAllowedErrorMm > 0.0f && Report.MaxErrorMm > MaxAllowedErrorMm) Report.FailureCode = TEXT("GEOCACHE_MAX_ERROR_EXCEEDED");
-		else Report.FailureCode = TEXT("NONE");
-
-		Report.bPassed = (Report.ComparedVertexCount > 0 && Report.FailureCode == TEXT("NONE"));
-
-		if (!OptionalDiagnosticStripPngPath.IsEmpty() && Bounds.IsValid)
-		{
-			const FVector Center = Bounds.GetCenter();
-			const float Span = FMath::Max(static_cast<float>(Bounds.GetSize().GetMax()), 20.0f);
-			const FVector CamDir = TargetComponent->GetComponentQuat().RotateVector(FVector::RightVector).GetSafeNormal();
-			const FVector CamLoc = Center + CamDir * FMath::Max(Span * 2.4f, 90.0f);
-			const FRotator CamRot = (Center - CamLoc).Rotation();
-			FAovFrame Aov;
-			if (Session.HasHardwareRhi())
-			{
-				Session.CaptureAovFrame(Comps, CamLoc, CamRot, /*bOrtho=*/true, Span * 1.25f, /*bBase=*/true, /*bHdr=*/true, Aov);
-			}
-			else
-			{
-				FCaptureSession::SoftwareRasterizeAovFrame({ TargetGeom }, CamLoc, CamRot, /*bOrtho=*/true, Span * 1.25f, SafeRes, Aov);
-			}
-
-			const FString Footer = FString::Printf(
-				TEXT("GEOCACHE RMSE: %s | %s | RMSE=%.2fMM P95=%.2fMM MAX=%.2fMM NORM=%.1fDEG"),
-				*Report.ComponentName,
-				Report.bPassed ? TEXT("PASS") : *Report.FailureCode,
-				Report.RmseMm,
-				Report.P95ErrorMm,
-				Report.MaxErrorMm,
-				Report.MeanNormalErrorDeg);
-			if (ComposeDiagnosticStripPng(
-				OptionalDiagnosticStripPngPath,
-				Aov,
-				TargetGeom,
-				nullptr,
-				&PerVertErrMm,
-				nullptr,
-				nullptr,
-				false,
-				Footer))
-			{
-				Report.DiagnosticStripPngPath = FPaths::ConvertRelativePathToFull(OptionalDiagnosticStripPngPath);
-			}
-		}
-
-		Report.SummaryLog = FString::Printf(
-			TEXT("[AgentDataOptics — GeometryCacheRMSE] %s vs %s (%s, Match=%s, N=%d) | RMSE=%.3fmm Mean=%.3fmm P95=%.3fmm Max=%.3fmm | NormMean=%.2fdeg Max=%.2fdeg"),
-			*Report.ComponentName,
-			*Report.GeometryCacheName,
-			Report.bPassed ? TEXT("PASS") : *Report.FailureCode,
-			Report.bUsedExactVertexIndexMatch ? TEXT("Exact1to1") : TEXT("SpatialNearest"),
-			Report.ComparedVertexCount,
-			Report.RmseMm,
-			Report.MeanErrorMm,
-			Report.P95ErrorMm,
-			Report.MaxErrorMm,
-			Report.MeanNormalErrorDeg,
-			Report.MaxNormalErrorDeg);
-
+		Report.FailureCode = TEXT("GEOCACHE_PLUGIN_NOT_ENABLED");
+		Report.SummaryLog = TEXT("[AgentDataOptics — GeometryCacheRMSE] GEOCACHE_PLUGIN_NOT_ENABLED: Enable Unreal Engine's built-in 'GeometryCache' plugin (and restart Editor) to use GeometryCache RMSE Data Optics.");
 		return Report;
+#endif
 	}
-#endif // ADO_WITH_GEOMETRY_CACHE
 
 	FSurfaceDeformationDiffReport CompareMeshSurfaceDeformationOptics(
 		UObject* BaselineMeshOrComponent,
