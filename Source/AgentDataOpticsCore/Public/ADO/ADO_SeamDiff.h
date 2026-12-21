@@ -151,6 +151,97 @@ namespace ADO_NS
 		float SeamPairMaxSearchMm = 25.0f,
 		float PositionFeatherRadiusCm = 2.5f,
 		bool bSaveModifiedAssets = false);
+
+	// -------------------------------------------------------------------------
+	// MetaHuman Baked Skin Texture Seam Audit & AutoFix (UE 5.9 Known Issue,
+	// companion to upstream PR #15584 & PR #15578)
+	// -------------------------------------------------------------------------
+
+	struct FMetaHumanBakedTextureSeamMetric
+	{
+		FString ComponentName;
+		FString MaterialName;
+		FString ParameterName;
+		FString TexturePath;
+		int32 Width = 0;
+		int32 Height = 0;
+		float BlackGutterPercent = 0.0f;
+		int32 BorderBlackAdjacentPixels = 0;
+		bool bVirtualTextured = false;
+		bool bNeedsDilation = false;
+	};
+
+	struct FMetaHumanBakedTextureSeamReport
+	{
+		bool bPassed = false;
+		bool bFoundHeadBentNormalSwitch = false;
+		bool bFoundBodyBentNormalSwitch = false;
+		bool bHeadUseBentNormal = false;
+		bool bBodyUseBentNormal = false;
+		bool bFoundHeadMaterialAOSwitch = false;
+		bool bFoundBodyMaterialAOSwitch = false;
+		bool bHeadUseMaterialAO = false;
+		bool bBodyUseMaterialAO = false;
+		float HeadMicroSkinTiling = 0.0f;
+		float BodyMicroSkinTiling = 0.0f;
+		bool bIndirectLightingSwitchMismatch = false;
+		bool bMicroTilingMismatch = false;
+		int32 UnpaddedTextureCount = 0;
+		float MaxBlackGutterPercent = 0.0f;
+		TArray<FString> FailureCodes;
+		TArray<FMetaHumanBakedTextureSeamMetric> TextureMetrics;
+		FString SummaryLog;
+	};
+
+	struct FMetaHumanBakedTextureSeamFixReport
+	{
+		bool bSuccess = false;
+		int32 DilatedTextureCount = 0;
+		int32 TotalDilatedPixels = 0;
+		bool bHarmonizedIndirectSwitches = false;
+		bool bHarmonizedMicroSkinTiling = false;
+		bool bRanGeometrySeamWeld = false;
+		FString SummaryLog;
+	};
+
+	/**
+	 * Audits assembled MetaHuman Body & Face materials and baked skin textures for UE 5.9's indirect-lighting
+	 * and UV-gutter texture seam issues (back of shoulders, waist, and head/body collar):
+	 *   1. METAHUMAN_BAKED_UV_GUTTER_BLACK_BLEED: pure #000000 UV-gutter pixels immediately bordering valid
+	 *      skin pixels on baked BaseColor/Scatter Virtual Textures (bleeds dark lines across VT mips).
+	 *   2. METAHUMAN_HEAD_BODY_INDIRECT_AO_MISMATCH: Head enables "Use Bent Normal" / "Use Material AO"
+	 *      while Body disables them, creating a sharp indirect-lighting brightness step across the collar.
+	 *   3. METAHUMAN_HEAD_BODY_MICRO_TILING_MISMATCH: Head vs Body "Micro Skin Tiling" mismatch (e.g. 44 vs 70).
+	 * Works under both hardware RHI and -NullRHI headless CI.
+	 */
+	ADO_API FMetaHumanBakedTextureSeamReport AuditMetaHumanBakedTextureSeams(
+		USkeletalMeshComponent* BodyComponent,
+		USkeletalMeshComponent* FaceComponent,
+		float MaxAllowedBlackGutterPercent = 0.5f,
+		float MaxAllowedMicroTilingRatio = 1.20f);
+
+	/**
+	 * Stock-UE-5.9 Native C++ One-Call Fix for MetaHuman Baked Skin Texture Seams (PR #15584):
+	 *   1. Runs fast O(N) 8-neighbor frontier-BFS UV-gutter dilation directly on unpadded TC_Default
+	 *      TSF_BGRA8 baked skin textures referenced by Body & Face (skipping engine /Engine/ & /MetaHumanCharacter/
+	 *      templates so only character-owned assets in /Game/ are modified). MaxDilationPasses <= 0 flood-fills
+	 *      100% of the empty gutter across every mip level (including 1x1); positive N caps the dilation radius to N px.
+	 *   2. Harmonizes Head/Body indirect-lighting switches ("Use Bent Normal", "Use Material AO") and
+	 *      "Micro Skin Tiling" scalar across all character-owned MaterialInstanceConstants (unwrapping runtime
+	 *      UMaterialInstanceDynamic wrappers created by MetaHuman Face RigLogic) so indirect lighting
+	 *      and pore scale match seamlessly across the collar.
+	 *   3. Optionally chains AutoFixModularCharacterSeams when bAlsoRunGeometrySeamWeld = true.
+	 * Only saves modified packages to disk when bSaveModifiedAssets = true.
+	 */
+	ADO_API FMetaHumanBakedTextureSeamFixReport AutoFixMetaHumanBakedTextureSeams(
+		USkeletalMeshComponent* BodyComponent,
+		USkeletalMeshComponent* FaceComponent,
+		bool bDilateBakedSkinTextures = true,
+		int32 MaxDilationPasses = 0,
+		bool bHarmonizeIndirectLightingSwitches = true,
+		bool bHarmonizeMicroSkinTiling = true,
+		bool bAlsoRunGeometrySeamWeld = false,
+		bool bSaveModifiedAssets = false);
 }
 
 #endif // ADO_WITH_SEAM_DIFF

@@ -8,8 +8,10 @@
 #include "ADO/ADO_GarmentFit.h"
 #include "ADO/ADO_LevelGrounding.h"
 #include "ADO/ADO_LocomotionVat.h"
+#include "ADO/ADO_LodPoseParity.h"
 #include "ADO/ADO_LumenLookdev.h"
 #include "ADO/ADO_MultiComponent.h"
+#include "ADO/ADO_NaniteOptics.h"
 #include "ADO/ADO_NiagaraVfx.h"
 #include "ADO/ADO_OptionalBackends.h"
 #include "ADO/ADO_PngStrip.h"
@@ -1298,6 +1300,96 @@ bool FADOBugHuntRegressionsTest::RunTest(const FString& Parameters)
 	const bool bFlaggedMissingUsage = ADO_NS::CheckComponentHasFallbackOrInvalidMaterial(SkelComp);
 	TestTrue(TEXT("Read-only usage check flags UMaterial missing MATUSAGE_SkeletalMesh"), bFlaggedMissingUsage);
 	TestFalse(TEXT("Read-only usage check did NOT mutate UMaterial's MATUSAGE_SkeletalMesh flag"), UnflaggedMat->GetUsageByFlag(MATUSAGE_SkeletalMesh));
+
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+	FADOUE59BountyLensesTest,
+	"AgentDataOptics.Core.UE59BountyLensesAndWorkarounds",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FADOUE59BountyLensesTest::RunTest(const FString& Parameters)
+{
+	UAgentDataOpticsSubsystem* Sub = GEditor ? GEditor->GetEditorSubsystem<UAgentDataOpticsSubsystem>() : nullptr;
+	TestNotNull(TEXT("AgentDataOpticsSubsystem available"), Sub);
+	if (!Sub) return false;
+
+	// 1. Capabilities JSON advertises all 5 new UE 5.9 bounty lenses/autofixes
+	const FString CapsJson = Sub->GetAgentCapabilitiesJson();
+	TestTrue(TEXT("Capabilities lists audit_meta_human_baked_texture_seams"), CapsJson.Contains(TEXT("audit_meta_human_baked_texture_seams")));
+	TestTrue(TEXT("Capabilities lists auto_fix_meta_human_baked_texture_seams"), CapsJson.Contains(TEXT("auto_fix_meta_human_baked_texture_seams")));
+	TestTrue(TEXT("Capabilities lists audit_skeletal_mesh_lod_pose_parity"), CapsJson.Contains(TEXT("audit_skeletal_mesh_lod_pose_parity")));
+	TestTrue(TEXT("Capabilities lists auto_fix_meta_human_breast_lod_parity"), CapsJson.Contains(TEXT("auto_fix_meta_human_breast_lod_parity")));
+	TestTrue(TEXT("Capabilities lists audit_nanite_assembly_and_shadow_visibility"), CapsJson.Contains(TEXT("audit_nanite_assembly_and_shadow_visibility")));
+
+	FPreviewScene::ConstructionValues CV;
+	CV.SetTransactional(false);
+	CV.SetCreatePhysicsScene(false);
+	FPreviewScene Scene(CV);
+	UWorld* World = Scene.GetWorld();
+	TestNotNull(TEXT("Preview world valid"), World);
+	if (!World) return false;
+
+	// 2. Bounty 3: Positive vs Negative scale Nanite Assembly detection
+	TStrongObjectPtr<UStaticMesh> CleanAsm(NewObject<UStaticMesh>(GetTransientPackage(), TEXT("ADO_TestCleanNaniteAsm"), RF_Transient));
+	{
+		FMeshNaniteSettings& NS = CleanAsm->GetNaniteSettings();
+		NS.bEnabled = true;
+		FNaniteAssemblyPart Part;
+		Part.MeshObjectPath = FSoftObjectPath(TEXT("/Engine/BasicShapes/Sphere.Sphere"));
+		NS.NaniteAssemblyData.Parts.Add(Part);
+		FNaniteAssemblyNode NodePos;
+		NodePos.PartIndex = 0;
+		NodePos.Transform = FTransform3f(FQuat4f::Identity, FVector3f(-50.f, 0.f, 0.f), FVector3f(1.f, 1.f, 1.f));
+		NS.NaniteAssemblyData.Nodes.Add(NodePos);
+	}
+	const FADONaniteOpticsAuditReport CleanAsmRep = Sub->AuditNaniteAssemblyAndShadowVisibility(CleanAsm.Get());
+	TestTrue(TEXT("Positive-scale Nanite Assembly passes"), CleanAsmRep.bPassed);
+	TestEqual(TEXT("Positive-scale Nanite Assembly has 0 negative parts"), CleanAsmRep.NegativeScaleAssemblyPartCount, 0);
+
+	TStrongObjectPtr<UStaticMesh> NegAsm(NewObject<UStaticMesh>(GetTransientPackage(), TEXT("ADO_TestNegNaniteAsm"), RF_Transient));
+	{
+		FMeshNaniteSettings& NS = NegAsm->GetNaniteSettings();
+		NS.bEnabled = true;
+		FNaniteAssemblyPart Part;
+		Part.MeshObjectPath = FSoftObjectPath(TEXT("/Engine/BasicShapes/Sphere.Sphere"));
+		NS.NaniteAssemblyData.Parts.Add(Part);
+		FNaniteAssemblyNode NodeNeg;
+		NodeNeg.PartIndex = 0;
+		NodeNeg.Transform = FTransform3f(FQuat4f::Identity, FVector3f(50.f, 0.f, 0.f), FVector3f(-1.f, 1.f, 1.f));
+		NS.NaniteAssemblyData.Nodes.Add(NodeNeg);
+	}
+	const FADONaniteOpticsAuditReport NegAsmRep = Sub->AuditNaniteAssemblyAndShadowVisibility(NegAsm.Get());
+	TestFalse(TEXT("Negative-scale Nanite Assembly fails"), NegAsmRep.bPassed);
+	TestEqual(TEXT("Negative-scale Nanite Assembly count == 1"), NegAsmRep.NegativeScaleAssemblyPartCount, 1);
+	TestTrue(TEXT("Negative-scale failure code reported"), NegAsmRep.FailureCodes.Contains(TEXT("NANITE_ASSEMBLY_NEGATIVE_SCALE_INVERTED_WINDING")));
+
+	// 3. Bounty 4: Nanite bOnlyOwnerSee + bCastHiddenShadow VSM shadow drop detection
+	AActor* ShadowActor = World->SpawnActor<AActor>();
+	UStaticMeshComponent* NaniteHiddenComp = NewObject<UStaticMeshComponent>(ShadowActor, TEXT("NaniteHiddenShadowComp"));
+	NaniteHiddenComp->SetStaticMesh(CleanAsm.Get());
+	NaniteHiddenComp->CastShadow = true;
+	NaniteHiddenComp->bOnlyOwnerSee = true;
+	NaniteHiddenComp->bCastHiddenShadow = true;
+	NaniteHiddenComp->bDisallowNanite = false;
+	ShadowActor->SetRootComponent(NaniteHiddenComp);
+	NaniteHiddenComp->RegisterComponent();
+
+	const FADONaniteOpticsAuditReport HiddenShadowRep = Sub->AuditNaniteAssemblyAndShadowVisibility(ShadowActor);
+	TestFalse(TEXT("Nanite bOnlyOwnerSee+bCastHiddenShadow fails audit"), HiddenShadowRep.bPassed);
+	TestEqual(TEXT("Dropped hidden shadow primitive count == 1"), HiddenShadowRep.DroppedHiddenShadowPrimitiveCount, 1);
+	TestTrue(TEXT("Hidden shadow failure code reported"), HiddenShadowRep.FailureCodes.Contains(TEXT("NANITE_OWNERSHIP_HIDDEN_SHADOW_DROPPED")));
+
+	// Disabling Nanite on the component satisfies stock-UE-5.9 workaround
+	NaniteHiddenComp->bDisallowNanite = true;
+	const FADONaniteOpticsAuditReport WorkaroundShadowRep = Sub->AuditNaniteAssemblyAndShadowVisibility(ShadowActor);
+	TestTrue(TEXT("bDisallowNanite=true passes hidden-shadow audit"), WorkaroundShadowRep.bPassed);
+
+	// 4. Bounty 2: Null-guard on AuditSkeletalMeshLodPoseParity
+	const FADOSkeletalLodPoseParityReport NullLodRep = Sub->AuditSkeletalMeshLodPoseParity(nullptr);
+	TestFalse(TEXT("Null component fails LOD parity audit gracefully"), NullLodRep.bPassed);
+	TestTrue(TEXT("Null component reports LOD_PARITY_INVALID_COMPONENT"), NullLodRep.FailureCodes.Contains(TEXT("LOD_PARITY_INVALID_COMPONENT")));
 
 	return true;
 }

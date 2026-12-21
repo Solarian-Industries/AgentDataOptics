@@ -1855,3 +1855,308 @@ struct AGENTDATAOPTICSEDITOR_API FADOSurfaceDeformationDiffReport
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Deformation")
 	FString SummaryLog;
 };
+
+// =============================================================================
+// Skeletal LOD Pose Parity & MetaHuman Breast LOD AutoFix (PR #15585)
+// =============================================================================
+
+USTRUCT(BlueprintType)
+struct AGENTDATAOPTICSEDITOR_API FADOLodBoneDriftSample
+{
+	GENERATED_BODY()
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|LodParity")
+	int32 LodIndex = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|LodParity")
+	FString BoneName;
+
+	/** True when this bone exists in RequiredBones and is evaluated (not collapsed to origin / stripped) at this LOD. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|LodParity")
+	bool bBonePresentInLod = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|LodParity")
+	bool bListedInBonesToRemove = false;
+
+	/** Count of vertices in this LOD with > 0.1% skin weight on this bone. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|LodParity")
+	int32 WeightedVertexCountInLod = 0;
+
+	/** 3D position drift (mm) relative to ReferenceBone compared to LOD 0. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|LodParity")
+	float DeltaVsLod0Mm = 0.0f;
+
+	/** Signed vertical Z shift (mm) relative to ReferenceBone compared to LOD 0 (+ = shifted upward). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|LodParity")
+	float VerticalDeltaVsLod0Mm = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|LodParity")
+	FVector RelativePosToRefBoneCm = FVector::ZeroVector;
+};
+
+USTRUCT(BlueprintType)
+struct AGENTDATAOPTICSEDITOR_API FADOSkeletalLodPoseParityReport
+{
+	GENERATED_BODY()
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|LodParity")
+	FString MeshName;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|LodParity")
+	FString ReferenceBoneName;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|LodParity")
+	int32 NumLods = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|LodParity")
+	bool bPassed = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|LodParity")
+	bool bUsedHardwareRhi = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|LodParity")
+	int32 WorstLodIndex = 0;
+
+	/** Maximum 3D corrective-bone drift (mm) across LOD 1..N-1 vs LOD 0. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|LodParity")
+	float MaxBoneDriftMm = 0.0f;
+
+	/** Peak signed vertical Z shift (mm) across LOD 1..N-1 vs LOD 0 (+ = upward snap). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|LodParity")
+	float MaxVerticalDriftMm = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|LodParity")
+	FString WorstBoneName;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|LodParity")
+	TArray<FString> StrippedBoneNames;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|LodParity")
+	TArray<FString> WeightDroppedLodsSummary;
+
+	/** Failure codes: LOD_PARITY_INVALID_COMPONENT, METAHUMAN_BREAST_LOD_POSE_DRIFT, METAHUMAN_BREAST_LOD_WEIGHTS_DROPPED, SKELETAL_LOD_BONE_STRIPPED, SKELETAL_LOD_CORRECTIVE_DRIFT. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|LodParity")
+	TArray<FString> FailureCodes;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|LodParity")
+	TArray<FADOLodBoneDriftSample> Samples;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|LodParity")
+	FString DiagnosticStripPngPath;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|LodParity")
+	FString SummaryLog;
+};
+
+USTRUCT(BlueprintType)
+struct AGENTDATAOPTICSEDITOR_API FADOMetaHumanBreastLodFixReport
+{
+	GENERATED_BODY()
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|LodParity")
+	bool bSuccess = false;
+
+	/** True when a shared /MetaHumanCharacter/ LODSettings template was safely cloned into the mesh's own package before editing. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|LodParity")
+	bool bClonedLocalLodSettings = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|LodParity")
+	int32 RestoredBonesInLodInfoCount = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|LodParity")
+	int32 TransferredSkinWeightLodCount = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|LodParity")
+	int32 TransferredSkinWeightVertexCount = 0;
+
+	/** True when an owner ULODSyncComponent Body mapping was clamped to <= LOD 1 to bypass stock UE 5.9 RigLogic LOD 2+ drop. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|LodParity")
+	bool bPatchedLodSyncMapping = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|LodParity")
+	bool bClampedHigherLodScreenSizes = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|LodParity")
+	int32 RecommendedMaxStockRigLogicLod = 1;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|LodParity")
+	FString SummaryLog;
+};
+
+// =============================================================================
+// MetaHuman Baked Skin Texture Seam Audit & AutoFix (PR #15584)
+// =============================================================================
+
+USTRUCT(BlueprintType)
+struct AGENTDATAOPTICSEDITOR_API FADOMetaHumanBakedTextureSeamMetric
+{
+	GENERATED_BODY()
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Seam")
+	FString ComponentName;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Seam")
+	FString MaterialName;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Seam")
+	FString ParameterName;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Seam")
+	FString TexturePath;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Seam")
+	int32 Width = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Seam")
+	int32 Height = 0;
+
+	/** Percentage (0..100%) of Mip 0 texels that are pure/near-black (#000000) UV-gutter pixels. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Seam")
+	float BlackGutterPercent = 0.0f;
+
+	/** Count of #000000 gutter texels immediately bordering valid skin texels (bleed source on VT mips). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Seam")
+	int32 BorderBlackAdjacentPixels = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Seam")
+	bool bVirtualTextured = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Seam")
+	bool bNeedsDilation = false;
+};
+
+USTRUCT(BlueprintType)
+struct AGENTDATAOPTICSEDITOR_API FADOMetaHumanBakedTextureSeamReport
+{
+	GENERATED_BODY()
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Seam")
+	bool bPassed = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Seam")
+	bool bHeadUseBentNormal = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Seam")
+	bool bBodyUseBentNormal = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Seam")
+	bool bHeadUseMaterialAO = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Seam")
+	bool bBodyUseMaterialAO = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Seam")
+	float HeadMicroSkinTiling = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Seam")
+	float BodyMicroSkinTiling = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Seam")
+	bool bIndirectLightingSwitchMismatch = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Seam")
+	bool bMicroTilingMismatch = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Seam")
+	int32 UnpaddedTextureCount = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Seam")
+	float MaxBlackGutterPercent = 0.0f;
+
+	/** Failure codes: METAHUMAN_BAKED_UV_GUTTER_BLACK_BLEED, METAHUMAN_HEAD_BODY_INDIRECT_AO_MISMATCH, METAHUMAN_HEAD_BODY_MICRO_TILING_MISMATCH. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Seam")
+	TArray<FString> FailureCodes;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Seam")
+	TArray<FADOMetaHumanBakedTextureSeamMetric> TextureMetrics;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Seam")
+	FString SummaryLog;
+};
+
+USTRUCT(BlueprintType)
+struct AGENTDATAOPTICSEDITOR_API FADOMetaHumanBakedTextureSeamFixReport
+{
+	GENERATED_BODY()
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Seam")
+	bool bSuccess = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Seam")
+	int32 DilatedTextureCount = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Seam")
+	int32 TotalDilatedPixels = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Seam")
+	bool bHarmonizedIndirectSwitches = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Seam")
+	bool bHarmonizedMicroSkinTiling = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Seam")
+	bool bRanGeometrySeamWeld = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Seam")
+	FString SummaryLog;
+};
+
+// =============================================================================
+// Nanite Assembly Negative-Scale & Hidden-Shadow Optics (PR #15582 & #15583)
+// =============================================================================
+
+USTRUCT(BlueprintType)
+struct AGENTDATAOPTICSEDITOR_API FADONaniteDefectEntry
+{
+	GENERATED_BODY()
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Nanite")
+	FString ActorOrAssetName;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Nanite")
+	FString ComponentName;
+
+	/** NANITE_ASSEMBLY_NEGATIVE_SCALE_INVERTED_WINDING or NANITE_OWNERSHIP_HIDDEN_SHADOW_DROPPED. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Nanite")
+	FString IssueCode;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Nanite")
+	FString Detail;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Nanite")
+	FString StockUE59Workaround;
+};
+
+USTRUCT(BlueprintType)
+struct AGENTDATAOPTICSEDITOR_API FADONaniteOpticsAuditReport
+{
+	GENERATED_BODY()
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Nanite")
+	bool bPassed = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Nanite")
+	bool bVirtualShadowMapsEnabled = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Nanite")
+	int32 InspectedStaticMeshCount = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Nanite")
+	int32 InspectedPrimitiveCount = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Nanite")
+	int32 NegativeScaleAssemblyPartCount = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Nanite")
+	int32 DroppedHiddenShadowPrimitiveCount = 0;
+
+	/** Failure codes: NANITE_ASSEMBLY_NEGATIVE_SCALE_INVERTED_WINDING, NANITE_OWNERSHIP_HIDDEN_SHADOW_DROPPED, NANITE_OPTICS_INVALID_TARGET. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Nanite")
+	TArray<FString> FailureCodes;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Nanite")
+	TArray<FADONaniteDefectEntry> Defects;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Nanite")
+	FString SummaryLog;
+};

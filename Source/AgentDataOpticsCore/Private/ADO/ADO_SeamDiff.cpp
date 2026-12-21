@@ -16,6 +16,7 @@
 #include "Engine/SkinnedAssetCommon.h"
 #include "Engine/SubsurfaceProfile.h"
 #include "Engine/Texture.h"
+#include "Engine/Texture2D.h"
 #include "Engine/World.h"
 #include "GameFramework/Actor.h"
 #include "Materials/MaterialInstance.h"
@@ -2121,6 +2122,655 @@ namespace ADO_NS
 			Report.bDisabledContactShadows ? TEXT("YES") : TEXT("NO"),
 			Report.bSyncedTickGroupAndDisabledURO ? TEXT("YES") : TEXT("NO"),
 			Report.bUnifiedSubsurfaceProfile ? TEXT("YES") : TEXT("NO"));
+		return Report;
+	}
+
+	// =========================================================================
+	// MetaHuman Baked Skin Texture Seam Audit & AutoFix (UE 5.9 Known Issue)
+	// =========================================================================
+
+	namespace BakedSkinSeamDetail
+	{
+		static bool IsEngineOrMetaHumanTemplate(const UObject* Asset)
+		{
+			if (!Asset) return true;
+			const FString PkgName = Asset->GetOutermost()->GetName();
+			return PkgName.StartsWith(TEXT("/Engine/")) || PkgName.StartsWith(TEXT("/MetaHumanCharacter/"));
+		}
+
+		static bool SavePackageIfUserAsset(UObject* Asset)
+		{
+			if (!Asset || IsEngineOrMetaHumanTemplate(Asset)) return false;
+			UPackage* Pkg = Asset->GetOutermost();
+			if (!Pkg || Pkg == GetTransientPackage()) return false;
+			FString Filename;
+			if (!FPackageName::TryConvertLongPackageNameToFilename(Pkg->GetName(), Filename, FPackageName::GetAssetPackageExtension()))
+			{
+				return false;
+			}
+			FSavePackageArgs SaveArgs;
+			SaveArgs.TopLevelFlags = RF_Public | RF_Standalone;
+			return UPackage::SavePackage(Pkg, Asset, *Filename, SaveArgs);
+		}
+
+		static bool IsSkinMaterialSlotName(const FString& SlotOrMatName)
+		{
+			const FString Lower = SlotOrMatName.ToLower();
+			if (Lower.Contains(TEXT("eye")) || Lower.Contains(TEXT("teeth")) || Lower.Contains(TEXT("lash")) ||
+				Lower.Contains(TEXT("saliva")) || Lower.Contains(TEXT("brow")) || Lower.Contains(TEXT("hair")) ||
+				Lower.Contains(TEXT("cartilage")) || Lower.Contains(TEXT("nail")))
+			{
+				return false;
+			}
+			return true;
+		}
+
+		static bool IsSkinColorOrScatterParam(const FName ParamName, const UTexture2D* Tex)
+		{
+			if (!Tex || Tex->CompressionSettings != TC_Default) return false;
+			const FString PLower = ParamName.ToString().ToLower();
+			const FString TLower = Tex->GetName().ToLower();
+			if (PLower.Contains(TEXT("normal")) || PLower.Contains(TEXT("rough")) || PLower.Contains(TEXT("cavity")) ||
+				PLower.Contains(TEXT("mask")) || PLower.Contains(TEXT("ao")) || PLower.Contains(TEXT("underwear")) ||
+				TLower.Contains(TEXT("normal")) || TLower.Contains(TEXT("_n_")) || TLower.EndsWith(TEXT("_n")))
+			{
+				return false;
+			}
+			return PLower.Contains(TEXT("color")) || PLower.Contains(TEXT("base")) || PLower.Contains(TEXT("albedo")) ||
+				PLower.Contains(TEXT("scatter")) || PLower.Contains(TEXT("skin")) ||
+				TLower.Contains(TEXT("_bc")) || TLower.Contains(TEXT("scatter")) || TLower.Contains(TEXT("basecolor"));
+		}
+
+		static void InspectTextureBlackGutter(
+			UTexture2D* Tex,
+			int32& OutWidth,
+			int32& OutHeight,
+			float& OutBlackPercent,
+			int32& OutBorderBlackAdjacentPixels)
+		{
+			OutWidth = 0;
+			OutHeight = 0;
+			OutBlackPercent = 0.0f;
+			OutBorderBlackAdjacentPixels = 0;
+			if (!Tex) return;
+
+			FTextureSource& Source = Tex->Source;
+			if (!Source.IsValid() || Source.GetFormat() != TSF_BGRA8 || Source.GetNumBlocks() != 1 || Source.GetNumSlices() != 1)
+			{
+				return;
+			}
+			const int64 SizeX64 = Source.GetSizeX();
+			const int64 SizeY64 = Source.GetSizeY();
+			if (SizeX64 <= 4 || SizeY64 <= 4 || SizeX64 > 16384 || SizeY64 > 16384)
+			{
+				return;
+			}
+			OutWidth = static_cast<int32>(SizeX64);
+			OutHeight = static_cast<int32>(SizeY64);
+			const int32 NumPixels = OutWidth * OutHeight;
+
+			const uint8* Mip0 = Source.LockMipReadOnly(0);
+			if (!Mip0) return;
+
+			TArray<uint8> ValidMask;
+			ValidMask.SetNumUninitialized(NumPixels);
+			int32 BlackCount = 0;
+			for (int32 i = 0; i < NumPixels; ++i)
+			{
+				const uint8* Px = Mip0 + static_cast<SIZE_T>(i) * 4u;
+				const bool bValid = (Px[0] > 2 || Px[1] > 2 || Px[2] > 2);
+				ValidMask[i] = bValid ? 1 : 0;
+				BlackCount += bValid ? 0 : 1;
+			}
+			Source.UnlockMip(0);
+
+			OutBlackPercent = 100.0f * static_cast<float>(BlackCount) / static_cast<float>(FMath::Max(1, NumPixels));
+			if (BlackCount == 0 || BlackCount == NumPixels)
+			{
+				return;
+			}
+
+			// Count black gutter pixels immediately 4-adjacent to valid skin pixels (the exact texels that bleed on VT mip/bilinear taps!)
+			int32 BorderAdjacent = 0;
+			for (int32 y = 0; y < OutHeight; ++y)
+			{
+				const int32 Row = y * OutWidth;
+				for (int32 x = 0; x < OutWidth; ++x)
+				{
+					const int32 Idx = Row + x;
+					if (ValidMask[Idx]) continue;
+					if ((x > 0 && ValidMask[Idx - 1]) ||
+						(x + 1 < OutWidth && ValidMask[Idx + 1]) ||
+						(y > 0 && ValidMask[Idx - OutWidth]) ||
+						(y + 1 < OutHeight && ValidMask[Idx + OutWidth]))
+					{
+						++BorderAdjacent;
+					}
+				}
+			}
+			OutBorderBlackAdjacentPixels = BorderAdjacent;
+		}
+
+		static int32 DilateTexture2DUVGutters(UTexture2D* Tex, int32 MaxDilationPasses)
+		{
+			if (!Tex || IsEngineOrMetaHumanTemplate(Tex) || Tex->CompressionSettings != TC_Default)
+			{
+				return 0;
+			}
+			FTextureSource& Source = Tex->Source;
+			if (!Source.IsValid() || Source.GetFormat() != TSF_BGRA8 || Source.GetNumBlocks() != 1 || Source.GetNumSlices() != 1 || Source.GetNumMips() != 1)
+			{
+				return 0;
+			}
+			const int64 SizeX64 = Source.GetSizeX();
+			const int64 SizeY64 = Source.GetSizeY();
+			if (SizeX64 <= 4 || SizeY64 <= 4 || SizeX64 > 16384 || SizeY64 > 16384)
+			{
+				return 0;
+			}
+			const int32 Width = static_cast<int32>(SizeX64);
+			const int32 Height = static_cast<int32>(SizeY64);
+			const int32 NumPixels = Width * Height;
+
+			const uint8* ReadMip0 = Source.LockMipReadOnly(0);
+			if (!ReadMip0) return 0;
+
+			TArray<uint8> ValidMask;
+			ValidMask.SetNumUninitialized(NumPixels);
+			int32 ValidCount = 0;
+			for (int32 i = 0; i < NumPixels; ++i)
+			{
+				const uint8* Px = ReadMip0 + static_cast<SIZE_T>(i) * 4u;
+				const bool bValid = (Px[0] > 2 || Px[1] > 2 || Px[2] > 2);
+				ValidMask[i] = bValid ? 1 : 0;
+				ValidCount += bValid ? 1 : 0;
+			}
+			Source.UnlockMip(0);
+
+			if (ValidCount == 0 || ValidCount == NumPixels)
+			{
+				return 0;
+			}
+
+			static constexpr int32 DX[8] = { -1, 0, 1, -1, 1, -1, 0, 1 };
+			static constexpr int32 DY[8] = { -1, -1, -1, 0, 0, 1, 1, 1 };
+
+			TArray<uint8> QueuedMask;
+			QueuedMask.SetNumZeroed(NumPixels);
+			TArray<int32> CurrentFrontier;
+			TArray<int32> NextFrontier;
+			CurrentFrontier.Reserve(Width * 8);
+			NextFrontier.Reserve(Width * 8);
+
+			for (int32 y = 0; y < Height; ++y)
+			{
+				const int32 Row = y * Width;
+				for (int32 x = 0; x < Width; ++x)
+				{
+					const int32 Idx = Row + x;
+					if (ValidMask[Idx]) continue;
+					for (int32 d = 0; d < 8; ++d)
+					{
+						const int32 nx = x + DX[d];
+						const int32 ny = y + DY[d];
+						if (nx >= 0 && nx < Width && ny >= 0 && ny < Height && ValidMask[ny * Width + nx])
+						{
+							QueuedMask[Idx] = 1;
+							CurrentFrontier.Add(Idx);
+							break;
+						}
+					}
+				}
+			}
+
+			if (CurrentFrontier.IsEmpty())
+			{
+				return 0;
+			}
+
+			Tex->Modify();
+			Tex->PreEditChange(nullptr);
+			uint8* Mip0 = Source.LockMip(0);
+			if (!Mip0)
+			{
+				Tex->PostEditChange();
+				return 0;
+			}
+
+			int32 TotalDilated = 0;
+			TArray<uint32> PendingColors;
+			// MaxDilationPasses <= 0 means full-gutter BFS flood-fill (each empty pixel visited at most once: O(W*H) total),
+			// eliminating #000000 bleed at every mip level all the way down to 1x1!
+			const int32 SafePasses = (MaxDilationPasses <= 0) ? (Width + Height) : FMath::Clamp(MaxDilationPasses, 1, 4096);
+			for (int32 Pass = 0; Pass < SafePasses && !CurrentFrontier.IsEmpty(); ++Pass)
+			{
+				PendingColors.SetNumUninitialized(CurrentFrontier.Num(), EAllowShrinking::No);
+				for (int32 f = 0; f < CurrentFrontier.Num(); ++f)
+				{
+					const int32 Idx = CurrentFrontier[f];
+					const int32 x = Idx % Width;
+					const int32 y = Idx / Width;
+					uint32 SumB = 0, SumG = 0, SumR = 0, SumA = 0, Cnt = 0;
+					for (int32 d = 0; d < 8; ++d)
+					{
+						const int32 nx = x + DX[d];
+						const int32 ny = y + DY[d];
+						if (nx >= 0 && nx < Width && ny >= 0 && ny < Height)
+						{
+							const int32 nIdx = ny * Width + nx;
+							if (ValidMask[nIdx])
+							{
+								const uint8* NPx = Mip0 + static_cast<SIZE_T>(nIdx) * 4u;
+								SumB += NPx[0]; SumG += NPx[1]; SumR += NPx[2]; SumA += NPx[3];
+								++Cnt;
+							}
+						}
+					}
+					const uint32 B = Cnt ? (SumB / Cnt) : 0u;
+					const uint32 G = Cnt ? (SumG / Cnt) : 0u;
+					const uint32 R = Cnt ? (SumR / Cnt) : 0u;
+					const uint32 A = Cnt ? (SumA / Cnt) : 255u;
+					PendingColors[f] = B | (G << 8) | (R << 16) | (A << 24);
+				}
+
+				NextFrontier.Reset();
+				for (int32 f = 0; f < CurrentFrontier.Num(); ++f)
+				{
+					const int32 Idx = CurrentFrontier[f];
+					uint8* Px = Mip0 + static_cast<SIZE_T>(Idx) * 4u;
+					const uint32 Packed = PendingColors[f];
+					Px[0] = static_cast<uint8>(Packed & 0xFFu);
+					Px[1] = static_cast<uint8>((Packed >> 8) & 0xFFu);
+					Px[2] = static_cast<uint8>((Packed >> 16) & 0xFFu);
+					Px[3] = static_cast<uint8>((Packed >> 24) & 0xFFu);
+					ValidMask[Idx] = 1;
+					++TotalDilated;
+
+					const int32 x = Idx % Width;
+					const int32 y = Idx / Width;
+					for (int32 d = 0; d < 8; ++d)
+					{
+						const int32 nx = x + DX[d];
+						const int32 ny = y + DY[d];
+						if (nx >= 0 && nx < Width && ny >= 0 && ny < Height)
+						{
+							const int32 nIdx = ny * Width + nx;
+							if (!ValidMask[nIdx] && !QueuedMask[nIdx])
+							{
+								QueuedMask[nIdx] = 1;
+								NextFrontier.Add(nIdx);
+							}
+						}
+					}
+				}
+				Swap(CurrentFrontier, NextFrontier);
+			}
+
+			Source.UnlockMip(0);
+			Tex->UpdateResource();
+			Tex->PostEditChange();
+			Tex->MarkPackageDirty();
+			return TotalDilated;
+		}
+
+		static UMaterialInstanceConstant* ResolveEditableSkinMic(UMaterialInterface* Mat)
+		{
+			UMaterialInterface* Cur = Mat;
+			while (Cur)
+			{
+				if (UMaterialInstanceConstant* Mic = Cast<UMaterialInstanceConstant>(Cur))
+				{
+					return IsEngineOrMetaHumanTemplate(Mic) ? nullptr : Mic;
+				}
+				if (UMaterialInstanceDynamic* Mid = Cast<UMaterialInstanceDynamic>(Cur))
+				{
+					Cur = Mid->Parent;
+				}
+				else
+				{
+					break;
+				}
+			}
+			return nullptr;
+		}
+
+		static void CollectEditableSkinMics(USkeletalMeshComponent* Comp, TArray<UMaterialInstanceConstant*>& OutMics)
+		{
+			if (!Comp) return;
+			const int32 NumMats = Comp->GetNumMaterials();
+			const TArray<FName> SlotNames = Comp->GetMaterialSlotNames();
+			for (int32 m = 0; m < NumMats; ++m)
+			{
+				UMaterialInterface* Mat = Comp->GetMaterial(m);
+				UMaterialInstanceConstant* Mic = ResolveEditableSkinMic(Mat);
+				if (!Mic) continue;
+				const FString SlotStr = SlotNames.IsValidIndex(m) ? SlotNames[m].ToString() : FString();
+				if (!IsSkinMaterialSlotName(SlotStr) || !IsSkinMaterialSlotName(Mic->GetName())) continue;
+				OutMics.AddUnique(Mic);
+			}
+			// Also scan the underlying SkeletalMesh asset material slots so every LOD skin MIC (LOD0/1/3/5-7) is covered
+			if (USkeletalMesh* SkelMesh = Comp->GetSkeletalMeshAsset())
+			{
+				for (const FSkeletalMaterial& SM : SkelMesh->GetMaterials())
+				{
+					UMaterialInstanceConstant* Mic = ResolveEditableSkinMic(SM.MaterialInterface);
+					if (!Mic) continue;
+					if (!IsSkinMaterialSlotName(SM.MaterialSlotName.ToString()) || !IsSkinMaterialSlotName(Mic->GetName())) continue;
+					OutMics.AddUnique(Mic);
+				}
+			}
+		}
+
+		static UMaterialInterface* FindPrimarySkinMaterial(USkeletalMeshComponent* Comp)
+		{
+			if (!Comp) return nullptr;
+			const int32 NumMats = Comp->GetNumMaterials();
+			for (int32 i = 0; i < NumMats; ++i)
+			{
+				UMaterialInterface* Mat = Comp->GetMaterial(i);
+				if (!Mat) continue;
+				const FName SlotName = Comp->GetMaterialSlotNames().IsValidIndex(i) ? Comp->GetMaterialSlotNames()[i] : NAME_None;
+				if (IsSkinMaterialSlotName(SlotName.ToString()) && IsSkinMaterialSlotName(Mat->GetName()))
+				{
+					return Mat;
+				}
+			}
+			return NumMats > 0 ? Comp->GetMaterial(0) : nullptr;
+		}
+	} // namespace BakedSkinSeamDetail
+
+	FMetaHumanBakedTextureSeamReport AuditMetaHumanBakedTextureSeams(
+		USkeletalMeshComponent* BodyComponent,
+		USkeletalMeshComponent* FaceComponent,
+		float MaxAllowedBlackGutterPercent,
+		float MaxAllowedMicroTilingRatio)
+	{
+		FMetaHumanBakedTextureSeamReport Report;
+
+		if (!BodyComponent && !FaceComponent)
+		{
+			Report.FailureCodes.AddUnique(TEXT("BAKED_SEAM_INVALID_COMPONENTS"));
+			Report.SummaryLog = TEXT("[AgentDataOptics — BakedSkinSeams] FAIL: Both BodyComponent and FaceComponent are null.");
+			return Report;
+		}
+
+		UMaterialInterface* BodyMat = BakedSkinSeamDetail::FindPrimarySkinMaterial(BodyComponent);
+		UMaterialInterface* FaceMat = BakedSkinSeamDetail::FindPrimarySkinMaterial(FaceComponent);
+
+		auto ReadSwitch = [](UMaterialInterface* Mat, const TCHAR* ParamName, bool& bFound, bool& bOutVal)
+		{
+			bFound = false;
+			bOutVal = false;
+			if (!Mat) return;
+			FGuid ExprGuid;
+			if (Mat->GetStaticSwitchParameterValue(FMaterialParameterInfo(FName(ParamName)), bOutVal, ExprGuid))
+			{
+				bFound = true;
+			}
+		};
+
+		auto ReadTiling = [](UMaterialInterface* Mat) -> float
+		{
+			if (!Mat) return 0.0f;
+			float Val = 0.0f;
+			if (Mat->GetScalarParameterValue(FMaterialParameterInfo(FName(TEXT("Micro Skin Tiling"))), Val) && Val > 0.0f) return Val;
+			if (Mat->GetScalarParameterValue(FMaterialParameterInfo(FName(TEXT("MicroNormalTiling"))), Val) && Val > 0.0f) return Val;
+			return 0.0f;
+		};
+
+		ReadSwitch(FaceMat, TEXT("Use Bent Normal"), Report.bFoundHeadBentNormalSwitch, Report.bHeadUseBentNormal);
+		ReadSwitch(BodyMat, TEXT("Use Bent Normal"), Report.bFoundBodyBentNormalSwitch, Report.bBodyUseBentNormal);
+		ReadSwitch(FaceMat, TEXT("Use Material AO"), Report.bFoundHeadMaterialAOSwitch, Report.bHeadUseMaterialAO);
+		ReadSwitch(BodyMat, TEXT("Use Material AO"), Report.bFoundBodyMaterialAOSwitch, Report.bBodyUseMaterialAO);
+
+		if ((Report.bFoundHeadBentNormalSwitch && Report.bFoundBodyBentNormalSwitch && Report.bHeadUseBentNormal != Report.bBodyUseBentNormal) ||
+			(Report.bFoundHeadMaterialAOSwitch && Report.bFoundBodyMaterialAOSwitch && Report.bHeadUseMaterialAO != Report.bBodyUseMaterialAO))
+		{
+			Report.bIndirectLightingSwitchMismatch = true;
+			Report.FailureCodes.AddUnique(TEXT("METAHUMAN_HEAD_BODY_INDIRECT_AO_MISMATCH"));
+		}
+
+		Report.HeadMicroSkinTiling = ReadTiling(FaceMat);
+		Report.BodyMicroSkinTiling = ReadTiling(BodyMat);
+		if (Report.HeadMicroSkinTiling > 0.0f && Report.BodyMicroSkinTiling > 0.0f)
+		{
+			const float Ratio = FMath::Max(Report.HeadMicroSkinTiling, Report.BodyMicroSkinTiling) /
+				FMath::Max(0.001f, FMath::Min(Report.HeadMicroSkinTiling, Report.BodyMicroSkinTiling));
+			if (Ratio > MaxAllowedMicroTilingRatio)
+			{
+				Report.bMicroTilingMismatch = true;
+				Report.FailureCodes.AddUnique(TEXT("METAHUMAN_HEAD_BODY_MICRO_TILING_MISMATCH"));
+			}
+		}
+
+		TSet<const UTexture2D*> VisitedTextures;
+		auto AuditComponentSkinTextures = [&](USkeletalMeshComponent* Comp)
+		{
+			if (!Comp) return;
+			const int32 NumMats = Comp->GetNumMaterials();
+			const TArray<FName> SlotNames = Comp->GetMaterialSlotNames();
+			for (int32 m = 0; m < NumMats; ++m)
+			{
+				UMaterialInterface* Mat = Comp->GetMaterial(m);
+				if (!Mat) continue;
+				const FString SlotStr = SlotNames.IsValidIndex(m) ? SlotNames[m].ToString() : FString::Printf(TEXT("Slot%d"), m);
+				if (!BakedSkinSeamDetail::IsSkinMaterialSlotName(SlotStr) || !BakedSkinSeamDetail::IsSkinMaterialSlotName(Mat->GetName()))
+				{
+					continue;
+				}
+				TArray<FMaterialParameterInfo> TexParams;
+				TArray<FGuid> TexGuids;
+				Mat->GetAllTextureParameterInfo(TexParams, TexGuids);
+				for (const FMaterialParameterInfo& ParamInfo : TexParams)
+				{
+					UTexture* RawTex = nullptr;
+					if (!Mat->GetTextureParameterValue(ParamInfo, RawTex) || !RawTex) continue;
+					UTexture2D* Tex2D = Cast<UTexture2D>(RawTex);
+					if (!Tex2D || VisitedTextures.Contains(Tex2D)) continue;
+					if (!BakedSkinSeamDetail::IsSkinColorOrScatterParam(ParamInfo.Name, Tex2D)) continue;
+					VisitedTextures.Add(Tex2D);
+
+					FMetaHumanBakedTextureSeamMetric Metric;
+					Metric.ComponentName = Comp->GetName();
+					Metric.MaterialName = Mat->GetName();
+					Metric.ParameterName = ParamInfo.Name.ToString();
+					Metric.TexturePath = Tex2D->GetPathName();
+					Metric.bVirtualTextured = Tex2D->VirtualTextureStreaming != 0;
+					BakedSkinSeamDetail::InspectTextureBlackGutter(
+						Tex2D, Metric.Width, Metric.Height, Metric.BlackGutterPercent, Metric.BorderBlackAdjacentPixels);
+					Metric.bNeedsDilation = (Metric.BorderBlackAdjacentPixels > 0 && Metric.BlackGutterPercent > MaxAllowedBlackGutterPercent);
+
+					if (Metric.BlackGutterPercent > Report.MaxBlackGutterPercent)
+					{
+						Report.MaxBlackGutterPercent = Metric.BlackGutterPercent;
+					}
+					if (Metric.bNeedsDilation)
+					{
+						++Report.UnpaddedTextureCount;
+						Report.FailureCodes.AddUnique(TEXT("METAHUMAN_BAKED_UV_GUTTER_BLACK_BLEED"));
+					}
+					Report.TextureMetrics.Add(MoveTemp(Metric));
+				}
+			}
+		};
+
+		AuditComponentSkinTextures(BodyComponent);
+		AuditComponentSkinTextures(FaceComponent);
+
+		Report.bPassed = Report.FailureCodes.IsEmpty();
+		Report.SummaryLog = FString::Printf(
+			TEXT("[AgentDataOptics — BakedSkinSeams] %s | UnpaddedTextures=%d (MaxBlackGutter=%.2f%%) | BentNormal(H=%d,B=%d) MatAO(H=%d,B=%d) | MicroTiling(H=%.1f,B=%.1f) | Failures=[%s]"),
+			Report.bPassed ? TEXT("PASS") : TEXT("FAIL"),
+			Report.UnpaddedTextureCount,
+			Report.MaxBlackGutterPercent,
+			Report.bHeadUseBentNormal ? 1 : 0,
+			Report.bBodyUseBentNormal ? 1 : 0,
+			Report.bHeadUseMaterialAO ? 1 : 0,
+			Report.bBodyUseMaterialAO ? 1 : 0,
+			Report.HeadMicroSkinTiling,
+			Report.BodyMicroSkinTiling,
+			*FString::Join(Report.FailureCodes, TEXT(", ")));
+		return Report;
+	}
+
+	FMetaHumanBakedTextureSeamFixReport AutoFixMetaHumanBakedTextureSeams(
+		USkeletalMeshComponent* BodyComponent,
+		USkeletalMeshComponent* FaceComponent,
+		bool bDilateBakedSkinTextures,
+		int32 MaxDilationPasses,
+		bool bHarmonizeIndirectLightingSwitches,
+		bool bHarmonizeMicroSkinTiling,
+		bool bAlsoRunGeometrySeamWeld,
+		bool bSaveModifiedAssets)
+	{
+		FMetaHumanBakedTextureSeamFixReport Report;
+		if (!BodyComponent && !FaceComponent)
+		{
+			Report.SummaryLog = TEXT("[AgentDataOptics — BakedSkinSeamFix] FAIL: Both BodyComponent and FaceComponent are null.");
+			return Report;
+		}
+
+		TArray<UObject*> ModifiedAssets;
+
+		// 1. Dilate unpadded #000000 UV gutters on user-owned (/Game/) baked skin textures
+		if (bDilateBakedSkinTextures)
+		{
+			TSet<UTexture2D*> ProcessedTextures;
+			auto DilateComponentTextures = [&](USkeletalMeshComponent* Comp)
+			{
+				if (!Comp) return;
+				const int32 NumMats = Comp->GetNumMaterials();
+				const TArray<FName> SlotNames = Comp->GetMaterialSlotNames();
+				for (int32 m = 0; m < NumMats; ++m)
+				{
+					UMaterialInterface* Mat = Comp->GetMaterial(m);
+					if (!Mat) continue;
+					const FString SlotStr = SlotNames.IsValidIndex(m) ? SlotNames[m].ToString() : FString::Printf(TEXT("Slot%d"), m);
+					if (!BakedSkinSeamDetail::IsSkinMaterialSlotName(SlotStr) || !BakedSkinSeamDetail::IsSkinMaterialSlotName(Mat->GetName()))
+					{
+						continue;
+					}
+					TArray<FMaterialParameterInfo> TexParams;
+					TArray<FGuid> TexGuids;
+					Mat->GetAllTextureParameterInfo(TexParams, TexGuids);
+					for (const FMaterialParameterInfo& ParamInfo : TexParams)
+					{
+						UTexture* RawTex = nullptr;
+						if (!Mat->GetTextureParameterValue(ParamInfo, RawTex) || !RawTex) continue;
+						UTexture2D* Tex2D = Cast<UTexture2D>(RawTex);
+						if (!Tex2D || ProcessedTextures.Contains(Tex2D)) continue;
+						if (!BakedSkinSeamDetail::IsSkinColorOrScatterParam(ParamInfo.Name, Tex2D)) continue;
+						ProcessedTextures.Add(Tex2D);
+
+						const int32 DilatedPx = BakedSkinSeamDetail::DilateTexture2DUVGutters(Tex2D, MaxDilationPasses);
+						if (DilatedPx > 0)
+						{
+							++Report.DilatedTextureCount;
+							Report.TotalDilatedPixels += DilatedPx;
+							ModifiedAssets.AddUnique(Tex2D);
+						}
+					}
+				}
+			};
+			DilateComponentTextures(BodyComponent);
+			DilateComponentTextures(FaceComponent);
+		}
+
+		// 2. Harmonize Head & Body indirect lighting switches & Micro Skin Tiling across user-owned skin MICs
+		UMaterialInterface* BodyMat = BakedSkinSeamDetail::FindPrimarySkinMaterial(BodyComponent);
+		UMaterialInterface* FaceMat = BakedSkinSeamDetail::FindPrimarySkinMaterial(FaceComponent);
+
+		if (BodyMat && FaceMat && (bHarmonizeIndirectLightingSwitches || bHarmonizeMicroSkinTiling))
+		{
+			const FMetaHumanBakedTextureSeamReport PreAudit = AuditMetaHumanBakedTextureSeams(BodyComponent, FaceComponent);
+
+			// Align Head skin MICs' BentNormal/MaterialAO to Body (since Body lacks a BentNormal texture map).
+			// Unwraps UMaterialInstanceDynamic wrappers (created by MetaHuman Face RigLogic) to their underlying
+			// character-owned UMaterialInstanceConstant across all Face LOD slots (LOD0/1/3/5-7).
+			if (bHarmonizeIndirectLightingSwitches && PreAudit.bIndirectLightingSwitchMismatch && FaceComponent)
+			{
+				TArray<UMaterialInstanceConstant*> FaceSkinMics;
+				BakedSkinSeamDetail::CollectEditableSkinMics(FaceComponent, FaceSkinMics);
+				for (UMaterialInstanceConstant* FaceMic : FaceSkinMics)
+				{
+					bool bChangedMic = false;
+					if (PreAudit.bFoundHeadBentNormalSwitch && PreAudit.bFoundBodyBentNormalSwitch && PreAudit.bHeadUseBentNormal != PreAudit.bBodyUseBentNormal)
+					{
+						FaceMic->Modify();
+						FaceMic->SetStaticSwitchParameterValueEditorOnly(FMaterialParameterInfo(FName(TEXT("Use Bent Normal"))), PreAudit.bBodyUseBentNormal);
+						bChangedMic = true;
+					}
+					if (PreAudit.bFoundHeadMaterialAOSwitch && PreAudit.bFoundBodyMaterialAOSwitch && PreAudit.bHeadUseMaterialAO != PreAudit.bBodyUseMaterialAO)
+					{
+						FaceMic->Modify();
+						FaceMic->SetStaticSwitchParameterValueEditorOnly(FMaterialParameterInfo(FName(TEXT("Use Material AO"))), PreAudit.bBodyUseMaterialAO);
+						bChangedMic = true;
+					}
+					if (bChangedMic)
+					{
+						FaceMic->UpdateStaticPermutation();
+						FaceMic->PostEditChange();
+						FaceMic->MarkPackageDirty();
+						ModifiedAssets.AddUnique(FaceMic);
+						Report.bHarmonizedIndirectSwitches = true;
+					}
+				}
+			}
+
+			// Align Body Micro Skin Tiling to Head Micro Skin Tiling (so pore scale matches across collar!)
+			if (bHarmonizeMicroSkinTiling && PreAudit.bMicroTilingMismatch && PreAudit.HeadMicroSkinTiling > 0.0f && BodyComponent)
+			{
+				TArray<UMaterialInstanceConstant*> BodySkinMics;
+				BakedSkinSeamDetail::CollectEditableSkinMics(BodyComponent, BodySkinMics);
+				for (UMaterialInstanceConstant* BodyMic : BodySkinMics)
+				{
+					float DummyVal = 0.0f;
+					if (BodyMic->GetScalarParameterValue(FMaterialParameterInfo(FName(TEXT("Micro Skin Tiling"))), DummyVal))
+					{
+						BodyMic->Modify();
+						BodyMic->SetScalarParameterValueEditorOnly(FMaterialParameterInfo(FName(TEXT("Micro Skin Tiling"))), PreAudit.HeadMicroSkinTiling);
+						BodyMic->PostEditChange();
+						BodyMic->MarkPackageDirty();
+						ModifiedAssets.AddUnique(BodyMic);
+						Report.bHarmonizedMicroSkinTiling = true;
+					}
+				}
+			}
+		}
+
+		// 3. Optional geometry/normal/contact-shadow seam weld pass
+		if (bAlsoRunGeometrySeamWeld && BodyComponent && FaceComponent)
+		{
+			const FModularSeamFixReport GeomFix = AutoFixModularCharacterSeams(
+				BodyComponent, FaceComponent, true, true, true, true, true, 25.0f, 2.5f, bSaveModifiedAssets);
+			Report.bRanGeometrySeamWeld = GeomFix.bSuccess;
+		}
+
+		if (ModifiedAssets.Num() > 0)
+		{
+			if (BodyComponent) { BodyComponent->MarkRenderStateDirty(); }
+			if (FaceComponent) { FaceComponent->MarkRenderStateDirty(); }
+			FlushRenderingCommands();
+
+			if (bSaveModifiedAssets)
+			{
+				for (UObject* Asset : ModifiedAssets)
+				{
+					BakedSkinSeamDetail::SavePackageIfUserAsset(Asset);
+				}
+			}
+		}
+
+		Report.bSuccess = (Report.DilatedTextureCount > 0 || Report.bHarmonizedIndirectSwitches ||
+			Report.bHarmonizedMicroSkinTiling || Report.bRanGeometrySeamWeld);
+		Report.SummaryLog = FString::Printf(
+			TEXT("[AgentDataOptics — BakedSkinSeamFix] %s | DilatedTextures=%d (%d px) | HarmonizedIndirectAO=%s HarmonizedMicroTiling=%s GeomSeamWeld=%s"),
+			Report.bSuccess ? TEXT("OK") : TEXT("NO_OP"),
+			Report.DilatedTextureCount,
+			Report.TotalDilatedPixels,
+			Report.bHarmonizedIndirectSwitches ? TEXT("YES") : TEXT("NO"),
+			Report.bHarmonizedMicroSkinTiling ? TEXT("YES") : TEXT("NO"),
+			Report.bRanGeometrySeamWeld ? TEXT("YES") : TEXT("NO"));
 		return Report;
 	}
 }

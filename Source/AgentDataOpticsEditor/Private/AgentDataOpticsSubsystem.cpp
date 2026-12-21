@@ -9,8 +9,10 @@
 #include "ADO/ADO_Groom.h"
 #include "ADO/ADO_LevelGrounding.h"
 #include "ADO/ADO_LocomotionVat.h"
+#include "ADO/ADO_LodPoseParity.h"
 #include "ADO/ADO_LumenLookdev.h"
 #include "ADO/ADO_MultiComponent.h"
+#include "ADO/ADO_NaniteOptics.h"
 #include "ADO/ADO_NiagaraVfx.h"
 #include "ADO/ADO_OptionalBackends.h"
 #include "ADO/ADO_RhiGuards.h"
@@ -956,6 +958,198 @@ FADOModularSeamFixReport UAgentDataOpticsSubsystem::AutoFixModularCharacterSeams
 	return Out;
 }
 
+FADOMetaHumanBakedTextureSeamReport UAgentDataOpticsSubsystem::AuditMetaHumanBakedTextureSeams(
+	USkeletalMeshComponent* BodyComponent,
+	USkeletalMeshComponent* FaceComponent,
+	float MaxAllowedBlackGutterPercent,
+	float MaxAllowedMicroTilingRatio)
+{
+	FADOMetaHumanBakedTextureSeamReport Out;
+#if ADO_WITH_SEAM_DIFF
+	const ADO_NS::FMetaHumanBakedTextureSeamReport In = ADO_NS::AuditMetaHumanBakedTextureSeams(
+		BodyComponent, FaceComponent, MaxAllowedBlackGutterPercent, MaxAllowedMicroTilingRatio);
+	Out.bPassed = In.bPassed;
+	Out.bHeadUseBentNormal = In.bHeadUseBentNormal;
+	Out.bBodyUseBentNormal = In.bBodyUseBentNormal;
+	Out.bHeadUseMaterialAO = In.bHeadUseMaterialAO;
+	Out.bBodyUseMaterialAO = In.bBodyUseMaterialAO;
+	Out.HeadMicroSkinTiling = In.HeadMicroSkinTiling;
+	Out.BodyMicroSkinTiling = In.BodyMicroSkinTiling;
+	Out.bIndirectLightingSwitchMismatch = In.bIndirectLightingSwitchMismatch;
+	Out.bMicroTilingMismatch = In.bMicroTilingMismatch;
+	Out.UnpaddedTextureCount = In.UnpaddedTextureCount;
+	Out.MaxBlackGutterPercent = In.MaxBlackGutterPercent;
+	Out.FailureCodes = In.FailureCodes;
+	for (const ADO_NS::FMetaHumanBakedTextureSeamMetric& M : In.TextureMetrics)
+	{
+		FADOMetaHumanBakedTextureSeamMetric OM;
+		OM.ComponentName = M.ComponentName;
+		OM.MaterialName = M.MaterialName;
+		OM.ParameterName = M.ParameterName;
+		OM.TexturePath = M.TexturePath;
+		OM.Width = M.Width;
+		OM.Height = M.Height;
+		OM.BlackGutterPercent = M.BlackGutterPercent;
+		OM.BorderBlackAdjacentPixels = M.BorderBlackAdjacentPixels;
+		OM.bVirtualTextured = M.bVirtualTextured;
+		OM.bNeedsDilation = M.bNeedsDilation;
+		Out.TextureMetrics.Add(MoveTemp(OM));
+	}
+	Out.SummaryLog = In.SummaryLog;
+#else
+	Out.SummaryLog = TEXT("[AgentDataOptics — BakedSkinSeams] Disabled (ADO_WITH_SEAM_DIFF=0).");
+#endif
+	return Out;
+}
+
+FADOMetaHumanBakedTextureSeamFixReport UAgentDataOpticsSubsystem::AutoFixMetaHumanBakedTextureSeams(
+	USkeletalMeshComponent* BodyComponent,
+	USkeletalMeshComponent* FaceComponent,
+	bool bDilateBakedSkinTextures,
+	int32 MaxDilationPasses,
+	bool bHarmonizeIndirectLightingSwitches,
+	bool bHarmonizeMicroSkinTiling,
+	bool bAlsoRunGeometrySeamWeld,
+	bool bSaveModifiedAssets)
+{
+	FADOMetaHumanBakedTextureSeamFixReport Out;
+#if ADO_WITH_SEAM_DIFF
+	const ADO_NS::FMetaHumanBakedTextureSeamFixReport In = ADO_NS::AutoFixMetaHumanBakedTextureSeams(
+		BodyComponent, FaceComponent, bDilateBakedSkinTextures, MaxDilationPasses,
+		bHarmonizeIndirectLightingSwitches, bHarmonizeMicroSkinTiling, bAlsoRunGeometrySeamWeld, bSaveModifiedAssets);
+	Out.bSuccess = In.bSuccess;
+	Out.DilatedTextureCount = In.DilatedTextureCount;
+	Out.TotalDilatedPixels = In.TotalDilatedPixels;
+	Out.bHarmonizedIndirectSwitches = In.bHarmonizedIndirectSwitches;
+	Out.bHarmonizedMicroSkinTiling = In.bHarmonizedMicroSkinTiling;
+	Out.bRanGeometrySeamWeld = In.bRanGeometrySeamWeld;
+	Out.SummaryLog = In.SummaryLog;
+#else
+	Out.SummaryLog = TEXT("[AgentDataOptics — BakedSkinSeamFix] Disabled (ADO_WITH_SEAM_DIFF=0).");
+#endif
+	return Out;
+}
+
+FADOSkeletalLodPoseParityReport UAgentDataOpticsSubsystem::AuditSkeletalMeshLodPoseParity(
+	USkeletalMeshComponent* TargetComponent,
+	UAnimSequenceBase* OptionalAnimationAsset,
+	float SampleTimeSec,
+	const FString& OptionalBonesToAuditCsv,
+	FName ReferenceBoneName,
+	float MaxAllowedDriftMm,
+	const FString& OptionalDiagnosticStripPngPath,
+	int32 Resolution)
+{
+	FADOSkeletalLodPoseParityReport Out;
+#if ADO_WITH_LOD_POSE_PARITY
+	TArray<FName> ParsedBones;
+	if (!OptionalBonesToAuditCsv.IsEmpty())
+	{
+		TArray<FString> Tokens;
+		OptionalBonesToAuditCsv.ParseIntoArray(Tokens, TEXT(","), true);
+		for (FString& Tok : Tokens)
+		{
+			Tok.TrimStartAndEndInline();
+			if (!Tok.IsEmpty())
+			{
+				ParsedBones.AddUnique(FName(*Tok));
+			}
+		}
+	}
+	const ADO_NS::FSkeletalLodPoseParityReport In = ADO_NS::AuditSkeletalMeshLodPoseParity(
+		TargetComponent, OptionalAnimationAsset, SampleTimeSec, ParsedBones,
+		ReferenceBoneName, MaxAllowedDriftMm, OptionalDiagnosticStripPngPath, Resolution);
+	Out.MeshName = In.MeshName;
+	Out.ReferenceBoneName = In.ReferenceBoneName;
+	Out.NumLods = In.NumLods;
+	Out.bPassed = In.bPassed;
+	Out.bUsedHardwareRhi = In.bUsedHardwareRhi;
+	Out.WorstLodIndex = In.WorstLodIndex;
+	Out.MaxBoneDriftMm = In.MaxBoneDriftMm;
+	Out.MaxVerticalDriftMm = In.MaxVerticalDriftMm;
+	Out.WorstBoneName = In.WorstBoneName;
+	Out.StrippedBoneNames = In.StrippedBoneNames;
+	Out.WeightDroppedLodsSummary = In.WeightDroppedLodsSummary;
+	Out.FailureCodes = In.FailureCodes;
+	for (const ADO_NS::FLodBoneDriftSample& S : In.Samples)
+	{
+		FADOLodBoneDriftSample OS;
+		OS.LodIndex = S.LodIndex;
+		OS.BoneName = S.BoneName;
+		OS.bBonePresentInLod = S.bBonePresentInLod;
+		OS.bListedInBonesToRemove = S.bListedInBonesToRemove;
+		OS.WeightedVertexCountInLod = S.WeightedVertexCountInLod;
+		OS.DeltaVsLod0Mm = S.DeltaVsLod0Mm;
+		OS.VerticalDeltaVsLod0Mm = S.VerticalDeltaVsLod0Mm;
+		OS.RelativePosToRefBoneCm = S.RelativePosToRefBoneCm;
+		Out.Samples.Add(MoveTemp(OS));
+	}
+	Out.DiagnosticStripPngPath = In.DiagnosticStripPngPath;
+	Out.SummaryLog = In.SummaryLog;
+#else
+	Out.SummaryLog = TEXT("[AgentDataOptics — LodPoseParity] Disabled (ADO_WITH_LOD_POSE_PARITY=0).");
+#endif
+	return Out;
+}
+
+FADOMetaHumanBreastLodFixReport UAgentDataOpticsSubsystem::AutoFixMetaHumanBreastLodParity(
+	USkeletalMeshComponent* TargetComponent,
+	bool bRestorePectoralBonesInLodSettings,
+	bool bTransferLod0PectoralSkinWeights,
+	bool bClampStockRigLogicLodSyncToLod1,
+	float MaxSkinWeightTransferRadiusCm,
+	bool bSaveModifiedAssets)
+{
+	FADOMetaHumanBreastLodFixReport Out;
+#if ADO_WITH_LOD_POSE_PARITY
+	const ADO_NS::FMetaHumanBreastLodFixReport In = ADO_NS::AutoFixMetaHumanBreastLodParity(
+		TargetComponent, bRestorePectoralBonesInLodSettings, bTransferLod0PectoralSkinWeights,
+		bClampStockRigLogicLodSyncToLod1, MaxSkinWeightTransferRadiusCm, bSaveModifiedAssets);
+	Out.bSuccess = In.bSuccess;
+	Out.bClonedLocalLodSettings = In.bClonedLocalLodSettings;
+	Out.RestoredBonesInLodInfoCount = In.RestoredBonesInLodInfoCount;
+	Out.TransferredSkinWeightLodCount = In.TransferredSkinWeightLodCount;
+	Out.TransferredSkinWeightVertexCount = In.TransferredSkinWeightVertexCount;
+	Out.bPatchedLodSyncMapping = In.bPatchedLodSyncMapping;
+	Out.bClampedHigherLodScreenSizes = In.bClampedHigherLodScreenSizes;
+	Out.RecommendedMaxStockRigLogicLod = In.RecommendedMaxStockRigLogicLod;
+	Out.SummaryLog = In.SummaryLog;
+#else
+	Out.SummaryLog = TEXT("[AgentDataOptics — BreastLodFix] Disabled (ADO_WITH_LOD_POSE_PARITY=0).");
+#endif
+	return Out;
+}
+
+FADONaniteOpticsAuditReport UAgentDataOpticsSubsystem::AuditNaniteAssemblyAndShadowVisibility(
+	UObject* TargetWorldOrActorOrAsset)
+{
+	FADONaniteOpticsAuditReport Out;
+#if ADO_WITH_NANITE_OPTICS
+	const ADO_NS::FNaniteOpticsAuditReport In = ADO_NS::AuditNaniteAssemblyAndShadowVisibility(TargetWorldOrActorOrAsset);
+	Out.bPassed = In.bPassed;
+	Out.bVirtualShadowMapsEnabled = In.bVirtualShadowMapsEnabled;
+	Out.InspectedStaticMeshCount = In.InspectedStaticMeshCount;
+	Out.InspectedPrimitiveCount = In.InspectedPrimitiveCount;
+	Out.NegativeScaleAssemblyPartCount = In.NegativeScaleAssemblyPartCount;
+	Out.DroppedHiddenShadowPrimitiveCount = In.DroppedHiddenShadowPrimitiveCount;
+	Out.FailureCodes = In.FailureCodes;
+	for (const ADO_NS::FNaniteDefectEntry& D : In.Defects)
+	{
+		FADONaniteDefectEntry OD;
+		OD.ActorOrAssetName = D.ActorOrAssetName;
+		OD.ComponentName = D.ComponentName;
+		OD.IssueCode = D.IssueCode;
+		OD.Detail = D.Detail;
+		OD.StockUE59Workaround = D.StockUE59Workaround;
+		Out.Defects.Add(MoveTemp(OD));
+	}
+	Out.SummaryLog = In.SummaryLog;
+#else
+	Out.SummaryLog = TEXT("[AgentDataOptics — NaniteOptics] Disabled (ADO_WITH_NANITE_OPTICS=0).");
+#endif
+	return Out;
+}
+
 FADOUmgHudOpticsReport UAgentDataOpticsSubsystem::RunUmgHudPngDataOptics(
 	const FString& HudPngPath,
 	const FString& OptionalHoverPngPath,
@@ -1666,6 +1860,11 @@ FString UAgentDataOpticsSubsystem::GetAgentCapabilitiesJson() const
 	Lenses.Add(MakeLens(TEXT("run_actor_multi_component_data_optics"), TEXT("8-angle full sphere (Front/45L/45R/Left/Right/Back/Overhead/UnderView) deep 25cm Z-stack poke-through + hover + seam + whole-actor WorldGridMaterial fallback sweep with automatic worst-offender strip & zoom PNG surfacing"), TEXT("cm search depth, mm signed clearance"), TEXT("Check total_poke_through_pixels, total_hovering_floating_pixels, total_modular_seam_crack_pixels, fallback_material_component_count, fallback_material_component_names")));
 	Lenses.Add(MakeLens(TEXT("run_modular_seam_differential_optics"), TEXT("MetaHuman/modular seam differential kit: 3D VRAM open-boundary pairing across paired LODs (incl. 8-LOD Face / 4-LOD Body) + 4-angle zoomed AOV shading-stage toggle matrix (BaseColor, Normal, ContactShadows ON/OFF, SSS ON/OFF, Specular ON/OFF)"), TEXT("mm gap/bone delta, deg normal/tangent, 0..1 RGB shading step"), TEXT("SEAM_POSE_OR_BONE_DESYNC, SEAM_GEOMETRY_CRACK, SEAM_LOD_TOPOLOGY_DIVERGENCE, SEAM_NORMAL_DISCONTINUITY, SEAM_TANGENT_FRAME_TWIST, SEAM_NO_VISIBLE_BOUNDARY_PIXELS, SEAM_NO_PAIRED_BOUNDARY_VERTICES, SEAM_BASECOLOR_OR_VT_MISMATCH, SEAM_CONTACT_SHADOW_LINE, SEAM_SSS_PROFILE_OR_BLEED, SEAM_SPECULAR_ROUGHNESS_STEP")));
 	Lenses.Add(MakeLens(TEXT("auto_fix_modular_character_seams"), TEXT("One-call MetaHuman/modular Body<->Face seam repair: welds open-boundary positions + cross-mesh area-weighted smooth normals across LODs (incl. 8-LOD Face / 4-LOD Body), locks bRecomputeNormals=false, copies seam skin weights, disables Contact Shadows, syncs TickGroup/URO, and unifies SubsurfaceProfile"), TEXT("mm search/gap, cm feather radius, deg pre-weld divergence"), TEXT("Returns success, welded_lod_count, max_closed_position_gap_mm, max_pre_weld_normal_divergence_deg")));
+	Lenses.Add(MakeLens(TEXT("audit_meta_human_baked_texture_seams"), TEXT("Audits MetaHuman baked skin textures and MICs for UE 5.9 indirect-lighting / UV-gutter seams (PR #15584): #000000 UV-gutter bleed on Virtual Textures, Head vs Body Use Bent Normal / Use Material AO mismatch, and Micro Skin Tiling mismatch"), TEXT("% black gutter, tiling ratio"), TEXT("METAHUMAN_BAKED_UV_GUTTER_BLACK_BLEED, METAHUMAN_HEAD_BODY_INDIRECT_AO_MISMATCH, METAHUMAN_HEAD_BODY_MICRO_TILING_MISMATCH")));
+	Lenses.Add(MakeLens(TEXT("auto_fix_meta_human_baked_texture_seams"), TEXT("Stock-UE-5.9 one-call fix for MetaHuman baked skin texture seams (PR #15584): 32-pass frontier-BFS UV-gutter dilation on character-owned baked skin textures, Head/Body BentNormal/MaterialAO & Micro Skin Tiling harmonization, optional geometry weld"), TEXT("px dilated, passes"), TEXT("Returns success, dilated_texture_count, total_dilated_pixels, harmonized_indirect_switches, harmonized_micro_skin_tiling")));
+	Lenses.Add(MakeLens(TEXT("audit_skeletal_mesh_lod_pose_parity"), TEXT("Audits SkeletalMesh corrective-bone pose & skin-weight parity across LOD 0..N-1 (detects UE 5.9 MetaHuman breast LOD height drift & stripped clavicle_pec_l/r; PR #15585)"), TEXT("mm drift, sec sample time"), TEXT("LOD_PARITY_INVALID_COMPONENT, METAHUMAN_BREAST_LOD_POSE_DRIFT, METAHUMAN_BREAST_LOD_WEIGHTS_DROPPED, SKELETAL_LOD_BONE_STRIPPED, SKELETAL_LOD_CORRECTIVE_DRIFT")));
+	Lenses.Add(MakeLens(TEXT("auto_fix_meta_human_breast_lod_parity"), TEXT("Stock-UE-5.9 one-call workaround for MetaHuman breast LOD drift (PR #15585): clones local LODSettings preserving clavicle_pec_l/r & latissimus, transfers LOD0 pectoral skin weights to LOD2+, and clamps owner ULODSyncComponent Body mapping <= LOD1"), TEXT("cm transfer radius, LOD indices"), TEXT("Returns success, cloned_local_lod_settings, restored_bones_in_lod_info_count, transferred_skin_weight_vertex_count, patched_lod_sync_mapping")));
+	Lenses.Add(MakeLens(TEXT("audit_nanite_assembly_and_shadow_visibility"), TEXT("Audits UStaticMesh/UPrimitiveComponent/AActor/UWorld for UE 5.9 Nanite bugs: negative-scale Nanite Assembly inverted back-faces (PR #15583) and Nanite bOwnerNoSee/bOnlyOwnerSee + bCastHiddenShadow VSM shadow drops (PR #15582)"), TEXT("determinant, counts"), TEXT("NANITE_ASSEMBLY_NEGATIVE_SCALE_INVERTED_WINDING, NANITE_OWNERSHIP_HIDDEN_SHADOW_DROPPED, NANITE_OPTICS_INVALID_TARGET")));
 	Lenses.Add(MakeLens(TEXT("run_garment_fit_data_optics"), TEXT("Two-sided 7-zone 3D garment clearance + open collar-rim loop + GarmentStyle presets (fitted|tunic|robe|cape|custom) + underbust/lampshade checks + 4-panel Tailor's Cutaway PNG"), TEXT("mm signed clearance"), TEXT("GARMENT_NO_EVALUATED_GEOMETRY, GARMENT_FLOATING_AND_POKE_THROUGH, COLLAR_RING_HOVER, GARMENT_FLOATING_SHOULDERS, GARMENT_FLOATING_SUPPORT_ZONE, GARMENT_BODY_POKE_THROUGH, GARMENT_SKIRT_LAMPSHADE_BALLOON")));
 	Lenses.Add(MakeLens(TEXT("run_multi_layer_garment_fit_data_optics"), TEXT("Multi-layer 3D garment clearance measuring an outer garment (coat/bodice/armor) against the union of body + inner garment support components"), TEXT("mm signed clearance"), TEXT("GARMENT_NO_EVALUATED_GEOMETRY, GARMENT_FLOATING_AND_POKE_THROUGH, COLLAR_RING_HOVER, GARMENT_FLOATING_SHOULDERS, GARMENT_FLOATING_SUPPORT_ZONE, GARMENT_BODY_POKE_THROUGH, GARMENT_SKIRT_LAMPSHADE_BALLOON")));
 	Lenses.Add(MakeLens(TEXT("run_cloth_settle_delta_optics"), TEXT("Pre-sim vs post-sim Chaos Cloth collider inflation hover & frozen cloth check"), TEXT("mm delta, substeps"), TEXT("COLLIDER_CAPSULE_INFLATION_HOVER, FROZEN_RIGID_CLOTH_SIM")));
@@ -1717,6 +1916,9 @@ FString UAgentDataOpticsSubsystem::GetAgentQuickstartGuide() const
 		TEXT("   - `ado.run_mesh_four_angle_data_optics(comp, focus_pt, fwd, 16.0, 'C:/out', 'hero')` (Front/Side/Overhead/UnderView clay+strain strips)\n")
 		TEXT("   - `ado.run_modular_seam_differential_optics(body_comp, face_comp, 384, 'C:/out/seam_diff.png', True)` (VRAM LOD0..3 + ContactShadow/SSS/Spec/BC/Normal attribution)\n")
 		TEXT("   - `ado.auto_fix_modular_character_seams(body_comp, face_comp)` (one-call MetaHuman/modular seam weld + smooth normals + bRecomputeNormals=false lock + ContactShadow/Tick/SSS fix; pass `save_modified_assets=True` to persist)\n")
+		TEXT("   - `ado.audit_meta_human_baked_texture_seams(body_comp, face_comp)` & `ado.auto_fix_meta_human_baked_texture_seams(body_comp, face_comp)` (UV-gutter dilation + BentNormal/MaterialAO/MicroSkinTiling parity; PR #15584)\n")
+		TEXT("   - `ado.audit_skeletal_mesh_lod_pose_parity(body_comp, anim_seq, 0.0)` & `ado.auto_fix_meta_human_breast_lod_parity(body_comp)` (MetaHuman breast LOD drift fix; PR #15585)\n")
+		TEXT("   - `ado.audit_nanite_assembly_and_shadow_visibility(world_or_actor_or_mesh)` (negative-scale Nanite Assembly PR #15583 + hidden-shadow VSM drop PR #15582)\n")
 		TEXT("   - `ado.run_locomotion_vat_data_optics(skel_comp, anim_seq)`\n")
 		TEXT("   - `ado.run_lumen_lookdev_data_optics(actor)` (4-angle polar orbit incl. Overhead -65 deg + NaN firefly check)\n")
 		TEXT("   - `ado.run_umg_widget_data_optics(widget, 3840, 1080)` or `ado.run_umg_hud_png_data_optics(png_path)`\n")

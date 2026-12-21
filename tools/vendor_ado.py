@@ -96,6 +96,14 @@ SLICE_FILES: Dict[str, List[str]] = {
         "ADO_GeoCacheImpl.inl",
         "ADO_DeformationDiff.cpp",
     ],
+    "lod_pose_parity": [
+        "ADO_LodPoseParity.h",
+        "ADO_LodPoseParity.cpp",
+    ],
+    "nanite_optics": [
+        "ADO_NaniteOptics.h",
+        "ADO_NaniteOptics.cpp",
+    ],
 }
 
 

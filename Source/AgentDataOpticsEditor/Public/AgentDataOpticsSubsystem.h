@@ -229,6 +229,97 @@ public:
 		bool bSaveModifiedAssets = false);
 
 	/**
+	 * Audits assembled MetaHuman Body & Face baked skin textures and material instances for UE 5.9 indirect-lighting
+	 * and UV-gutter texture seam bugs (back of shoulders, waist, and head/body collar; upstream PR #15584):
+	 * detects unpadded #000000 UV gutters adjacent to skin texels on Virtual Textures, Head vs Body
+	 * "Use Bent Normal" / "Use Material AO" mismatch, and "Micro Skin Tiling" mismatch.
+	 * Units: % black gutter (0..100), tiling ratio (> 1.20 fails). Works under hardware RHI and -NullRHI.
+	 * Failure codes: METAHUMAN_BAKED_UV_GUTTER_BLACK_BLEED, METAHUMAN_HEAD_BODY_INDIRECT_AO_MISMATCH,
+	 * METAHUMAN_HEAD_BODY_MICRO_TILING_MISMATCH.
+	 */
+	UFUNCTION(BlueprintCallable, Category = "AgentDataOptics|Seam", meta = (AICallable, AIAccessMode = "Read"))
+	FADOMetaHumanBakedTextureSeamReport AuditMetaHumanBakedTextureSeams(
+		USkeletalMeshComponent* BodyComponent,
+		USkeletalMeshComponent* FaceComponent,
+		float MaxAllowedBlackGutterPercent = 0.5f,
+		float MaxAllowedMicroTilingRatio = 1.20f);
+
+	/**
+	 * Stock-UE-5.9 one-call native C++ fix for MetaHuman baked skin texture seams (companion to PR #15584):
+	 * Canonical call order: audit_meta_human_baked_texture_seams -> auto_fix_meta_human_baked_texture_seams -> re-audit.
+	 *   1. Runs O(N) 8-neighbor frontier-BFS UV-gutter edge dilation directly on character-owned (/Game/)
+	 *      TC_Default TSF_BGRA8 baked skin textures (never touches /Engine/ or /MetaHumanCharacter/ templates).
+	 *      MaxDilationPasses <= 0 flood-fills 100% of empty black gutter across every mip level; positive N caps radius to N px.
+	 *   2. Harmonizes Head/Body "Use Bent Normal", "Use Material AO", and "Micro Skin Tiling" on character-owned MICs
+	 *      (unwrapping runtime UMaterialInstanceDynamic wrappers created by MetaHuman Face RigLogic).
+	 *   3. Optionally chains auto_fix_modular_character_seams when bAlsoRunGeometrySeamWeld = true.
+	 * Only saves modified packages to disk when bSaveModifiedAssets = true.
+	 */
+	UFUNCTION(BlueprintCallable, Category = "AgentDataOptics|Seam", meta = (AICallable, AIAccessMode = "Write"))
+	FADOMetaHumanBakedTextureSeamFixReport AutoFixMetaHumanBakedTextureSeams(
+		USkeletalMeshComponent* BodyComponent,
+		USkeletalMeshComponent* FaceComponent,
+		bool bDilateBakedSkinTextures = true,
+		int32 MaxDilationPasses = 0,
+		bool bHarmonizeIndirectLightingSwitches = true,
+		bool bHarmonizeMicroSkinTiling = true,
+		bool bAlsoRunGeometrySeamWeld = false,
+		bool bSaveModifiedAssets = false);
+
+	/**
+	 * Audits SkeletalMesh corrective-bone pose & skin-weight parity across LOD 0..N-1 (catching UE 5.9's
+	 * MetaHuman Known Issue: "Breast Geometry Level Differs Across LODs During Animation"; upstream PR #15585).
+	 * Sweeps LOD 0..N-1 with optional animation evaluation at SampleTimeSec and measures bone drift (mm) relative
+	 * to ReferenceBoneName (default "spine_04") plus LOD BonesToRemove and per-LOD skin-weight presence for
+	 * clavicle_pec_l/r and spine_04_latissimus_l/r (or OptionalBonesToAudit).
+	 * Units: mm drift (+ vertical = upward snap), sec time.
+	 * Failure codes: LOD_PARITY_INVALID_COMPONENT, METAHUMAN_BREAST_LOD_POSE_DRIFT,
+	 * METAHUMAN_BREAST_LOD_WEIGHTS_DROPPED, SKELETAL_LOD_BONE_STRIPPED, SKELETAL_LOD_CORRECTIVE_DRIFT.
+	 */
+	UFUNCTION(BlueprintCallable, Category = "AgentDataOptics|LodParity", meta = (AICallable, AIAccessMode = "Read"))
+	FADOSkeletalLodPoseParityReport AuditSkeletalMeshLodPoseParity(
+		USkeletalMeshComponent* TargetComponent,
+		UAnimSequenceBase* OptionalAnimationAsset = nullptr,
+		float SampleTimeSec = 0.0f,
+		const FString& OptionalBonesToAuditCsv = TEXT(""),
+		FName ReferenceBoneName = FName(TEXT("spine_04")),
+		float MaxAllowedDriftMm = 3.0f,
+		const FString& OptionalDiagnosticStripPngPath = TEXT(""),
+		int32 Resolution = 384);
+
+	/**
+	 * Stock-UE-5.9 one-call native C++ workaround for MetaHuman Breast LOD Drift (PR #15585):
+	 * Canonical call order: audit_skeletal_mesh_lod_pose_parity -> auto_fix_meta_human_breast_lod_parity -> re-audit.
+	 *   1. Clones shared /MetaHumanCharacter/ LODSettings into a mesh-local asset and removes clavicle_pec_l/r
+	 *      and spine_04_latissimus_l/r from BonesToRemove across LOD 1..N-1.
+	 *   2. Transfers LOD 0 pectoral skin weights onto LOD 2..N-1 FMeshDescription vertices within MaxSkinWeightTransferRadiusCm (cm).
+	 *   3. Clamps any owner ULODSyncComponent Body mapping to <= LOD 1 (or tightens higher-LOD ScreenSize on standalone
+	 *      meshes) so stock UE 5.9 RigLogic never triggers its LOD 2+ variable-joint proportion snap.
+	 * Only saves modified packages to disk when bSaveModifiedAssets = true.
+	 */
+	UFUNCTION(BlueprintCallable, Category = "AgentDataOptics|LodParity", meta = (AICallable, AIAccessMode = "Write"))
+	FADOMetaHumanBreastLodFixReport AutoFixMetaHumanBreastLodParity(
+		USkeletalMeshComponent* TargetComponent,
+		bool bRestorePectoralBonesInLodSettings = true,
+		bool bTransferLod0PectoralSkinWeights = true,
+		bool bClampStockRigLogicLodSyncToLod1 = true,
+		float MaxSkinWeightTransferRadiusCm = 2.0f,
+		bool bSaveModifiedAssets = false);
+
+	/**
+	 * Audits any UStaticMesh, UPrimitiveComponent, AActor, or UWorld (defaults to active Editor world when null)
+	 * for two UE 5.9 Nanite Known Issues (no official workaround):
+	 *   1. NANITE_ASSEMBLY_NEGATIVE_SCALE_INVERTED_WINDING: negative-determinant Nanite Assembly nodes rendering
+	 *      inside-out back-faces and corrupted normals (upstream PR #15583).
+	 *   2. NANITE_OWNERSHIP_HIDDEN_SHADOW_DROPPED: Nanite primitives with (bOwnerNoSee || bOnlyOwnerSee) &&
+	 *      bCastHiddenShadow dropping Virtual Shadow Map shadows completely (upstream PR #15582).
+	 * Works under both hardware RHI and -NullRHI headless CI.
+	 */
+	UFUNCTION(BlueprintCallable, Category = "AgentDataOptics|Nanite", meta = (AICallable, AIAccessMode = "Read"))
+	FADONaniteOpticsAuditReport AuditNaniteAssemblyAndShadowVisibility(
+		UObject* TargetWorldOrActorOrAsset = nullptr);
+
+	/**
 	 * Two-sided 3D garment-to-body spatial-grid metrology stratified across 7 anatomical zones
 	 * (CollarRim, Shoulders, UpperBack, UpperChest, Sleeves, WaistHips, SkirtDrape) + 3D open-boundary
 	 * collar rim loop detection, underbust drape check, skirt lampshade check, and optional multi-layer
