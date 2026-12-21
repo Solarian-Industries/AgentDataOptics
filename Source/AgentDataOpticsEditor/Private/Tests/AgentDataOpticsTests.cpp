@@ -522,6 +522,14 @@ bool FADODiscoveryCapabilitiesTest::RunTest(const FString& Parameters)
 			TestEqual(TEXT("hair_strands_enabled matches live Groom backend"), bHairReported, ADO_NS::IsGroomBackendAvailable());
 			TestEqual(TEXT("geometry_cache_enabled matches live GeoCache backend"), bGeoReported, ADO_NS::IsGeoCacheBackendAvailable());
 		}
+
+		const TSharedPtr<FJsonObject>* NativeMcp = nullptr;
+		TestTrue(TEXT("Capabilities JSON includes native_ue59_mcp section"), Root->TryGetObjectField(TEXT("native_ue59_mcp"), NativeMcp) && NativeMcp && (*NativeMcp).IsValid());
+		if (NativeMcp && (*NativeMcp).IsValid())
+		{
+			FString SkillKey;
+			TestTrue(TEXT("native_ue59_mcp.skill_key is /Skills/AgentDataOptics"), (*NativeMcp)->TryGetStringField(TEXT("skill_key"), SkillKey) && SkillKey == TEXT("/Skills/AgentDataOptics"));
+		}
 	}
 
 	// Verify graceful behavior when optional plugins are disabled

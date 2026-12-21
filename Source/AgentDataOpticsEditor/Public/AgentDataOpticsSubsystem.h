@@ -4,6 +4,8 @@
 
 #include "CoreMinimal.h"
 #include "EditorSubsystem.h"
+#include "ToolsetCore/ToolsetProvider.h"
+#include "ToolsetCore/ToolsetRegistration.h"
 #include "AgentDataOpticsTypes.h"
 #include "AgentDataOpticsSubsystem.generated.h"
 
@@ -17,36 +19,54 @@ class UWidget;
 
 /**
  * Editor Subsystem exposing Agent Data Optics (deterministic VRAM, G-Buffer,
- * two-sided garment fit, 3D symmetry, Groom, Destructible, Level Grounding,
- * Locomotion/VAT, Lumen Lookdev, UMG/HUD, and Niagara/VFX metrology)
- * to Blueprint, UE Python, MCP bridges, and C++.
+ * two-sided garment fit, 3D symmetry, Stage-0 topology audit, GeometryCache RMSE,
+ * surface deformation diff, MetaHuman/modular seam differential & AutoFix, Groom,
+ * Destructible, Level Grounding, Locomotion/VAT, Lumen Lookdev, UMG/HUD, and
+ * Niagara/VFX metrology) to UE 5.9 native MCP (IToolsetProvider / AICallable),
+ * Blueprint, UE Python, and C++.
  *
- * AI Agent Quickstart (UE Python / MCP):
- *   ado = unreal.get_editor_subsystem(unreal.AgentDataOpticsSubsystem)
- *   print(ado.get_agent_capabilities_json())   # call first: UE version, RHI status, slices, units, failure codes
- *   print(ado.get_agent_quickstart_guide())    # concise workflow cheat-sheet
+ * AI Agent Quickstart:
+ *   - UE 5.9 Native MCP: toolset `AgentDataOpticsEditor.AgentDataOpticsSubsystem`, skill `/Skills/AgentDataOptics`
+ *   - UE Python:
+ *       ado = unreal.get_editor_subsystem(unreal.AgentDataOpticsSubsystem)
+ *       print(ado.get_agent_capabilities_json())   # call first: UE version, RHI status, slices, units, failure codes
+ *       print(ado.get_agent_quickstart_guide())    # concise workflow cheat-sheet
  * Note: UE Python strips leading 'b' from C++ bool fields (bPassed -> passed).
  */
 UCLASS()
-class AGENTDATAOPTICSEDITOR_API UAgentDataOpticsSubsystem : public UEditorSubsystem
+class AGENTDATAOPTICSEDITOR_API UAgentDataOpticsSubsystem : public UEditorSubsystem, public IToolsetProvider
 {
 	GENERATED_BODY()
 
 public:
+	UAgentDataOpticsSubsystem();
+	virtual ~UAgentDataOpticsSubsystem() override;
+
+	//~ Begin UEditorSubsystem Interface
+	virtual void Initialize(FSubsystemCollectionBase& Collection) override;
+	virtual void Deinitialize() override;
+	//~ End UEditorSubsystem Interface
+
+	//~ Begin IToolsetProvider Interface
+	virtual FString GetToolsetVersion() const override { return TEXT("1.0.0"); }
+	virtual bool UsesInstanceDispatch() const override { return true; }
+	virtual UObject* ResolveToolDispatchTarget() const override;
+	//~ End IToolsetProvider Interface
+
 	/**
 	 * Runtime self-discovery JSON for AI agents operating over MCP/Python without C++ source access.
 	 * Returns running UE version, live GPU vs -NullRHI status, compiled feature flags (ADO_WITH_*),
 	 * Python reflection quirks (b-prefix stripping, forward slashes in -script), every lens method
 	 * with units/sign conventions/failure codes, and canonical QA workflows.
 	 */
-	UFUNCTION(BlueprintCallable, Category = "AgentDataOptics|Discovery")
+	UFUNCTION(BlueprintCallable, Category = "AgentDataOptics|Discovery", meta = (AICallable, AIAccessMode = "Read"))
 	FString GetAgentCapabilitiesJson() const;
 
 	/**
 	 * Concise Markdown quickstart cheat-sheet for AI agents / MCP tool runners showing exact Python calls,
 	 * units (cm vs mm), sign conventions, failure codes, and pass/fail interpretation.
 	 */
-	UFUNCTION(BlueprintCallable, Category = "AgentDataOptics|Discovery")
+	UFUNCTION(BlueprintCallable, Category = "AgentDataOptics|Discovery", meta = (AICallable, AIAccessMode = "Read"))
 	FString GetAgentQuickstartGuide() const;
 
 	/**
@@ -54,7 +74,7 @@ public:
 	 * around WorldFocusPoint (cm). Flags CPU-vs-GPU skinning divergence (mm), folded triangles, sharp
 	 * dihedral creases (deg), background pinholes, and WorldGridMaterial fallback regressions.
 	 */
-	UFUNCTION(BlueprintCallable, Category = "AgentDataOptics|Mesh")
+	UFUNCTION(BlueprintCallable, Category = "AgentDataOptics|Mesh", meta = (AICallable, AIAccessMode = "Read"))
 	FADOMeshValidationStamp RunMeshDataOptics(
 		UPrimitiveComponent* TargetComponent,
 		FVector WorldFocusPoint,
@@ -75,7 +95,7 @@ public:
 	 * Failure codes: WORLD_GRID_FALLBACK_MATERIAL, MESH_GARMENT_POKE_THROUGH,
 	 * MESH_FOLDED_OR_DEGENERATE_TRIANGLES, MESH_SURFACE_PINHOLES.
 	 */
-	UFUNCTION(BlueprintCallable, Category = "AgentDataOptics|Mesh")
+	UFUNCTION(BlueprintCallable, Category = "AgentDataOptics|Mesh", meta = (AICallable, AIAccessMode = "Read"))
 	FADOFourAngleMeshReport RunMeshFourAngleDataOptics(
 		UPrimitiveComponent* TargetComponent,
 		FVector WorldFocusPoint,
@@ -93,7 +113,7 @@ public:
 	 * strictly inside the focus bone/socket's local frame (preventing rigid locomotion false positives).
 	 * Emits both 4-panel diagnostic strips and (on hardware RHI) full-detail showcase keyframes when enabled.
 	 */
-	UFUNCTION(BlueprintCallable, Category = "AgentDataOptics|Animation")
+	UFUNCTION(BlueprintCallable, Category = "AgentDataOptics|Animation", meta = (AICallable, AIAccessMode = "Read"))
 	FADOAnimationValidationReport RunAnimationDataOptics(
 		USkeletalMeshComponent* TargetComponent,
 		UAnimSequenceBase* AnimationAsset,
@@ -113,7 +133,7 @@ public:
 	 * Renders a pure-C++ 4-panel diagnostic PNG strip (Lit HDR | WorldNormal | Depth | Defect Heatmap)
 	 * focused on FocusPointWorld (cm) with zero UMG/Slate dependencies.
 	 */
-	UFUNCTION(BlueprintCallable, Category = "AgentDataOptics|Visual")
+	UFUNCTION(BlueprintCallable, Category = "AgentDataOptics|Visual", meta = (AICallable, AIAccessMode = "Read"))
 	bool RenderDataOpticsDiagnosticStrip(
 		UPrimitiveComponent* TargetComponent,
 		const FString& OutputPngPath,
@@ -129,7 +149,7 @@ public:
 	 * Captures a full-detail showcase PNG after synchronous PSO compilation and measured Virtual Texture
 	 * mip-0 Laplacian sharpness convergence (prevents blurry VT mips & uncompiled shader captures).
 	 */
-	UFUNCTION(BlueprintCallable, Category = "AgentDataOptics|Visual", meta = (WorldContext = "WorldContextObject"))
+	UFUNCTION(BlueprintCallable, Category = "AgentDataOptics|Visual", meta = (WorldContext = "WorldContextObject", AICallable, AIAccessMode = "Read"))
 	bool CaptureFullDetailShowcaseScreenshot(
 		UObject* WorldContextObject,
 		const FString& OutputPngPath,
@@ -148,7 +168,7 @@ public:
 	 * poke-through; > HoverAlertThresholdMm = hovering/floating garment. Always emits the canonical Front strip
 	 * and auto-emits WorstDefectStripPngPath + WorstDefectZoomPngPath whenever an off-axis angle catches a worse defect.
 	 */
-	UFUNCTION(BlueprintCallable, Category = "AgentDataOptics|MultiComponent")
+	UFUNCTION(BlueprintCallable, Category = "AgentDataOptics|MultiComponent", meta = (AICallable, AIAccessMode = "Read"))
 	FADOActorMultiComponentReport RunActorMultiComponentDataOptics(
 		AActor* TargetActor,
 		int32 Resolution = 384,
@@ -167,7 +187,7 @@ public:
 	 * SEAM_NORMAL_DISCONTINUITY, SEAM_TANGENT_FRAME_TWIST, SEAM_BASECOLOR_OR_VT_MISMATCH,
 	 * SEAM_CONTACT_SHADOW_LINE, SEAM_SSS_PROFILE_OR_BLEED, SEAM_SPECULAR_ROUGHNESS_STEP.
 	 */
-	UFUNCTION(BlueprintCallable, Category = "AgentDataOptics|Seam")
+	UFUNCTION(BlueprintCallable, Category = "AgentDataOptics|Seam", meta = (AICallable, AIAccessMode = "Read"))
 	FADOModularSeamDifferentialReport RunModularSeamDifferentialOptics(
 		UPrimitiveComponent* ComponentA,
 		UPrimitiveComponent* ComponentB,
@@ -194,7 +214,7 @@ public:
 	 *      AddTickPrerequisiteComponent(Body) with URO disabled, and unifies SubsurfaceProfile parity.
 	 * Units: SeamPairMaxSearchMm (mm), PositionFeatherRadiusCm (cm). Only saves assets to disk when bSaveModifiedAssets = true.
 	 */
-	UFUNCTION(BlueprintCallable, Category = "AgentDataOptics|Seam")
+	UFUNCTION(BlueprintCallable, Category = "AgentDataOptics|Seam", meta = (AICallable, AIAccessMode = "Write"))
 	FADOModularSeamFixReport AutoFixModularCharacterSeams(
 		USkeletalMeshComponent* BodyComponent,
 		USkeletalMeshComponent* FaceComponent,
@@ -217,7 +237,7 @@ public:
 	 * Failure codes: GARMENT_FLOATING_AND_POKE_THROUGH, COLLAR_RING_HOVER, GARMENT_FLOATING_SHOULDERS,
 	 * GARMENT_FLOATING_SUPPORT_ZONE, GARMENT_BODY_POKE_THROUGH, GARMENT_SKIRT_LAMPSHADE_BALLOON.
 	 */
-	UFUNCTION(BlueprintCallable, Category = "AgentDataOptics|Garment")
+	UFUNCTION(BlueprintCallable, Category = "AgentDataOptics|Garment", meta = (AICallable, AIAccessMode = "Read"))
 	FADOGarmentFitReport RunGarmentFitDataOptics(
 		UPrimitiveComponent* BodyComponent,
 		UPrimitiveComponent* GarmentComponent,
@@ -235,7 +255,7 @@ public:
 	 * against the union of BodyComponent + AdditionalSupportComponents (inner shirt/under-tunic/body).
 	 * GarmentStyle: "fitted" | "tunic" | "robe" | "cape" | "custom".
 	 */
-	UFUNCTION(BlueprintCallable, Category = "AgentDataOptics|Garment")
+	UFUNCTION(BlueprintCallable, Category = "AgentDataOptics|Garment", meta = (AICallable, AIAccessMode = "Read"))
 	FADOGarmentFitReport RunMultiLayerGarmentFitDataOptics(
 		UPrimitiveComponent* BodyComponent,
 		UPrimitiveComponent* OuterGarmentComponent,
@@ -250,7 +270,7 @@ public:
 	 * Failure codes: COLLIDER_CAPSULE_INFLATION_HOVER (support clearance inflated > MaxAllowedInflationHoverDeltaMm)
 	 * and FROZEN_RIGID_CLOTH_SIM (free drape failed to sag >= MinExpectedFreeDrapeSagMm).
 	 */
-	UFUNCTION(BlueprintCallable, Category = "AgentDataOptics|Garment")
+	UFUNCTION(BlueprintCallable, Category = "AgentDataOptics|Garment", meta = (AICallable, AIAccessMode = "Read"))
 	FADOClothSettleDeltaReport RunClothSettleDeltaOptics(
 		UPrimitiveComponent* BodyComponent,
 		UPrimitiveComponent* ClothComponent,
@@ -264,7 +284,7 @@ public:
 	 * mirrored-surface asymmetry (mm), Face Laplacian lumpiness (FaceLaplacianRoughnessP90Mm),
 	 * and tight 512px 4-view Glossy Matcap Face ROI strip (Front, 3/4 L, 3/4 R, Profile).
 	 */
-	UFUNCTION(BlueprintCallable, Category = "AgentDataOptics|Contour")
+	UFUNCTION(BlueprintCallable, Category = "AgentDataOptics|Contour", meta = (AICallable, AIAccessMode = "Read"))
 	FADOContourAndSymmetryReport RunContourAndSymmetryDataOptics(
 		UObject* TargetActorOrComponentOrAsset,
 		int32 Resolution = 384,
@@ -278,7 +298,7 @@ public:
 	 * Accepts any UGroomComponent (passed as UPrimitiveComponent* so HairStrands stays strictly opt-in).
 	 * Auto-activates when UE's built-in HairStrands plugin is enabled; otherwise reports GROOM_PLUGIN_NOT_ENABLED.
 	 */
-	UFUNCTION(BlueprintCallable, Category = "AgentDataOptics|Groom")
+	UFUNCTION(BlueprintCallable, Category = "AgentDataOptics|Groom", meta = (AICallable, AIAccessMode = "Read"))
 	FADOGroomValidationReport InspectGroomDataOptics(
 		UPrimitiveComponent* GroomComponent,
 		UPrimitiveComponent* OptionalHeadgearComponent = nullptr,
@@ -289,7 +309,7 @@ public:
 	 * Audits Chaos GeometryCollection intact RootProxy UV-seam pinholes, proxy-to-collection depth pop (mm),
 	 * internal fracture-face fallback materials, and fractured shard dispersion span (cm).
 	 */
-	UFUNCTION(BlueprintCallable, Category = "AgentDataOptics|Destructible")
+	UFUNCTION(BlueprintCallable, Category = "AgentDataOptics|Destructible", meta = (AICallable, AIAccessMode = "Read"))
 	FADODestructibleValidationReport InspectDestructibleDataOptics(
 		UObject* TargetGeometryCollectionOrComponent,
 		int32 Resolution = 384,
@@ -300,7 +320,7 @@ public:
 	 * auditing TargetActors against supporting floor geometry. Sign convention (mm): positive = floating
 	 * above floor (> MaxAllowedHoverMm fails); negative = sunk below floor (< -MaxAllowedSinkMm fails).
 	 */
-	UFUNCTION(BlueprintCallable, Category = "AgentDataOptics|LevelGrounding", meta = (WorldContext = "WorldContextObject"))
+	UFUNCTION(BlueprintCallable, Category = "AgentDataOptics|LevelGrounding", meta = (WorldContext = "WorldContextObject", AICallable, AIAccessMode = "Read"))
 	FADOLevelGroundingReport RunLevelGroundingDataOptics(
 		UObject* WorldContextObject,
 		const TArray<AActor*>& TargetActors,
@@ -314,7 +334,7 @@ public:
 	 * stance frames (foot_l/foot_r bones when skeletal, L/R clusters otherwise) to prevent weight-transfer
 	 * false skate. Failure codes: SKINNING_OR_VAT_SPIKE_EXPLOSION, FROZEN_LOCOMOTION_OR_VAT, FOOT_SKATE_SLIP.
 	 */
-	UFUNCTION(BlueprintCallable, Category = "AgentDataOptics|LocomotionVat")
+	UFUNCTION(BlueprintCallable, Category = "AgentDataOptics|LocomotionVat", meta = (AICallable, AIAccessMode = "Read"))
 	FADOLocomotionVatReport RunLocomotionVatDataOptics(
 		UPrimitiveComponent* TargetComponent,
 		UAnimSequenceBase* OptionalAnimationAsset = nullptr,
@@ -331,7 +351,7 @@ public:
 	 * Failure codes: LUMEN_NAN_OR_INF_FIREFLIES, WORLD_GRID_FALLBACK_MATERIAL, LUMEN_GRAZING_FRESNEL_GLARE,
 	 * LUMEN_HDR_HIGHLIGHT_CLIPPING, LUMEN_COAL_ALBEDO_TRAP, LUMEN_SNOW_ALBEDO_TRAP.
 	 */
-	UFUNCTION(BlueprintCallable, Category = "AgentDataOptics|LumenLookdev")
+	UFUNCTION(BlueprintCallable, Category = "AgentDataOptics|LumenLookdev", meta = (AICallable, AIAccessMode = "Read"))
 	FADOLumenLookdevReport RunLumenLookdevDataOptics(
 		AActor* TargetActor,
 		int32 Resolution = 384,
@@ -348,7 +368,7 @@ public:
 	 * Failure codes: HUD_EMPTY_TRANSPARENT_CANVAS, ULTRAWIDE_OUTER_WING_SAFEZONE_LEAK,
 	 * HUD_HOVER_LAYOUT_JITTER, HUD_LOW_INTERNAL_TEXT_CONTRAST, HUD_LOW_WCAG_CONTRAST, HUD_PNG_LOAD_FAILED.
 	 */
-	UFUNCTION(BlueprintCallable, Category = "AgentDataOptics|UmgHud")
+	UFUNCTION(BlueprintCallable, Category = "AgentDataOptics|UmgHud", meta = (AICallable, AIAccessMode = "Read"))
 	FADOUmgHudOpticsReport RunUmgHudPngDataOptics(
 		const FString& HudPngPath,
 		const FString& OptionalHoverPngPath = TEXT(""),
@@ -362,7 +382,7 @@ public:
 	 * (e.g. 3840x1080 for 32:9 ultrawide) via FWidgetRenderer and runs the full UMG/HUD safe-zone + WCAG
 	 * contrast optics check. Requires hardware RHI (returns HUD_REQUIRES_HARDWARE_RHI under -NullRHI).
 	 */
-	UFUNCTION(BlueprintCallable, Category = "AgentDataOptics|UmgHud")
+	UFUNCTION(BlueprintCallable, Category = "AgentDataOptics|UmgHud", meta = (AICallable, AIAccessMode = "Read"))
 	FADOUmgHudOpticsReport RunUmgWidgetDataOptics(
 		UWidget* TargetWidget,
 		int32 Width = 3840,
@@ -376,7 +396,7 @@ public:
 	 * Failure codes: VFX_NAN_OR_INF_SHADER_EXPLOSION, VFX_BOUNDS_EXPLOSION,
 	 * VFX_INVISIBLE_OR_DEAD_EMITTER, VFX_HDR_BLOOM_BLOWOUT.
 	 */
-	UFUNCTION(BlueprintCallable, Category = "AgentDataOptics|NiagaraVfx")
+	UFUNCTION(BlueprintCallable, Category = "AgentDataOptics|NiagaraVfx", meta = (AICallable, AIAccessMode = "Read"))
 	FADONiagaraVfxOpticsReport RunNiagaraVfxDataOptics(
 		UPrimitiveComponent* VfxComponent,
 		int32 Resolution = 256,
@@ -395,7 +415,7 @@ public:
 	 * TOPO_BOXY_CREASES, TOPO_OPEN_BODY_SPLIT_VOID, TOPO_INITIAL_PENETRATION, TOPO_SLIVER_TRIANGLES,
 	 * TOPO_NANITE_ENABLED_ON_SKELMESH, TOPO_UNWELDED_SEAMS, TOPO_DOUBLE_WALLED, or NONE.
 	 */
-	UFUNCTION(BlueprintCallable, Category = "AgentDataOptics|Topology")
+	UFUNCTION(BlueprintCallable, Category = "AgentDataOptics|Topology", meta = (AICallable, AIAccessMode = "Read"))
 	FADOMeshTopologyAuditReport AuditMeshOrGarmentTopology(
 		UObject* TargetAsset,
 		USkeletalMesh* OptionalReferenceBodyMesh = nullptr,
@@ -407,7 +427,7 @@ public:
 	 * Reports vertex/triangle/LOD/strand counts, local bounds (cm), bone names, material slots,
 	 * FallbackMaterialSlotNames (null / WorldGridMaterial), Nanite status, and JSON summary.
 	 */
-	UFUNCTION(BlueprintCallable, Category = "AgentDataOptics|Asset")
+	UFUNCTION(BlueprintCallable, Category = "AgentDataOptics|Asset", meta = (AICallable, AIAccessMode = "Read"))
 	FADOAssetTopologyInspection InspectAssetTopology(UObject* TargetAsset);
 
 	/**
@@ -415,7 +435,7 @@ public:
 	 * directly from any raw asset (USkeletalMesh, UStaticMesh, UGeometryCollection, UChaosClothAssetBase),
 	 * component, or actor (hardware RHI HDR tonemap when available; deterministic clay normal raster under -NullRHI).
 	 */
-	UFUNCTION(BlueprintCallable, Category = "AgentDataOptics|Visual")
+	UFUNCTION(BlueprintCallable, Category = "AgentDataOptics|Visual", meta = (AICallable, AIAccessMode = "Read"))
 	FADODiagnosticViewsReport RenderAssetDiagnosticViews(
 		UObject* TargetAssetOrActor,
 		const FString& OutputDirectory = TEXT(""),
@@ -430,7 +450,7 @@ public:
 	 * Units: mm (RmseMm, MeanErrorMm, P95ErrorMm, MaxErrorMm), deg (MeanNormalErrorDeg, MaxNormalErrorDeg).
 	 * Failure codes: GEOCACHE_PLUGIN_NOT_ENABLED, GEOCACHE_INVALID_OR_EMPTY, GEOCACHE_RMSE_EXCEEDED, GEOCACHE_MAX_ERROR_EXCEEDED, or NONE.
 	 */
-	UFUNCTION(BlueprintCallable, Category = "AgentDataOptics|GeometryCache")
+	UFUNCTION(BlueprintCallable, Category = "AgentDataOptics|GeometryCache", meta = (AICallable, AIAccessMode = "Read"))
 	FADOGeometryCacheRmseReport CompareMeshToGeometryCacheOptics(
 		UPrimitiveComponent* TargetComponent,
 		UObject* GroundTruthCache,
@@ -451,7 +471,7 @@ public:
 	 * Failure codes: DEFORM_INVALID_INPUT, WORLD_GRID_FALLBACK_MATERIAL, DEFORM_PINNED_BORDER_DRIFT,
 	 * DEFORM_FOLDED_TRIANGLES, DEFORM_NO_DISPLACEMENT_DETECTED, or NONE.
 	 */
-	UFUNCTION(BlueprintCallable, Category = "AgentDataOptics|Deformation")
+	UFUNCTION(BlueprintCallable, Category = "AgentDataOptics|Deformation", meta = (AICallable, AIAccessMode = "Read"))
 	FADOSurfaceDeformationDiffReport CompareMeshSurfaceDeformationOptics(
 		UObject* BaselineMeshOrComponent,
 		UObject* DeformedMeshOrComponent,
@@ -466,7 +486,7 @@ public:
 	 * Optional Bridge to GameAssetPipeline Tier-2 Learned Optics (scripts/data_optics.py character).
 	 * Runs out-of-process via Python (reusing OptionalServerUrl when warm) and parses learned_optics_report.json.
 	 */
-	UFUNCTION(BlueprintCallable, Category = "AgentDataOptics|Bridge")
+	UFUNCTION(BlueprintCallable, Category = "AgentDataOptics|Bridge", meta = (AICallable, AIAccessMode = "Execute"))
 	FADOExternalLearnedOpticsReport RunExternalLearnedCharacterOptics(
 		const FString& RoiDirectory,
 		const FString& ReferenceFaceImagePath,
@@ -480,7 +500,7 @@ public:
 	 * Optional Bridge to GameAssetPipeline Tier-3 Blind Critic Packet Builder (scripts/blind_critic.py --backend packet).
 	 * Strips metadata, crops burned-in status headers, masks learned verdict badges, and verifies zero leaks.
 	 */
-	UFUNCTION(BlueprintCallable, Category = "AgentDataOptics|Bridge")
+	UFUNCTION(BlueprintCallable, Category = "AgentDataOptics|Bridge", meta = (AICallable, AIAccessMode = "Execute"))
 	FADOBlindCriticPacketReport BuildBlindCriticPacket(
 		const FString& ArtBrief,
 		const FString& ReferenceImagePath,
@@ -494,7 +514,7 @@ public:
 	 * Returns route in {SHIP, FIX_DOWNSTREAM, REJECT_UPSTREAM_REROLL, ESCALATE_BLIND_CRITIC} with exit codes
 	 * {0, 1, 3, 4}. Pass StateFilePath to enforce the deterministic MaxFixIterations cap (default 2).
 	 */
-	UFUNCTION(BlueprintCallable, Category = "AgentDataOptics|Bridge")
+	UFUNCTION(BlueprintCallable, Category = "AgentDataOptics|Bridge", meta = (AICallable, AIAccessMode = "Execute"))
 	FADOEscalationRouteReport RouteDataOpticsEscalation(
 		const TArray<FString>& MeshReportPaths,
 		const FString& UeReportPath = TEXT(""),
@@ -505,4 +525,8 @@ public:
 		const FString& PythonExecutable = TEXT("python"),
 		const FString& StateFilePath = TEXT(""),
 		int32 MaxFixIterations = 2);
+
+private:
+	/** Registers this subsystem with UE 5.9's native MCP ToolsetRegistry when loaded (zero plugin dependency). */
+	TUniquePtr<UE::Toolset::FToolsetRegistration> ToolsetRegistration;
 };

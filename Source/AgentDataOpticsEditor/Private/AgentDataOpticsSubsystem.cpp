@@ -21,6 +21,7 @@
 
 #include "Blueprint/UserWidget.h"
 #include "Dom/JsonObject.h"
+#include "Editor.h"
 #include "Engine/Engine.h"
 #include "Engine/TextureRenderTarget2D.h"
 #include "Engine/World.h"
@@ -38,6 +39,32 @@
 #include "Serialization/JsonSerializer.h"
 #include "Serialization/JsonWriter.h"
 #include "Slate/WidgetRenderer.h"
+#include "ToolsetCore/ToolsetRegistration.h"
+
+UAgentDataOpticsSubsystem::UAgentDataOpticsSubsystem() = default;
+UAgentDataOpticsSubsystem::~UAgentDataOpticsSubsystem() = default;
+
+void UAgentDataOpticsSubsystem::Initialize(FSubsystemCollectionBase& Collection)
+{
+	Super::Initialize(Collection);
+	// Register with UE 5.9's native MCP ToolsetRegistry via core ToolsetCore (zero plugin dependency):
+	// waits for ToolsetRegistry if loaded later, and does nothing cleanly if ToolsetRegistry is disabled.
+	if (!HasAnyFlags(RF_ClassDefaultObject))
+	{
+		ToolsetRegistration = MakeUnique<UE::Toolset::FToolsetRegistration>(StaticClass());
+	}
+}
+
+void UAgentDataOpticsSubsystem::Deinitialize()
+{
+	ToolsetRegistration.Reset();
+	Super::Deinitialize();
+}
+
+UObject* UAgentDataOpticsSubsystem::ResolveToolDispatchTarget() const
+{
+	return GEditor ? GEditor->GetEditorSubsystem<UAgentDataOpticsSubsystem>() : nullptr;
+}
 
 namespace
 {
@@ -1513,6 +1540,12 @@ FString UAgentDataOpticsSubsystem::GetAgentCapabilitiesJson() const
 	OptionalPlugins->SetBoolField(TEXT("chaos_cloth_asset_enabled"), bChaosClothAssetEnabled);
 	OptionalPlugins->SetStringField(TEXT("note"), TEXT("Zero required UE plugins. HairStrands and GeometryCache adapters auto-activate only when enabled in the project; Destructible uses core Engine GeometryCollectionEngine; ChaosClothAsset & Niagara use zero-link reflection."));
 	Root->SetObjectField(TEXT("optional_plugins"), OptionalPlugins);
+
+	TSharedRef<FJsonObject> NativeMcp = MakeShared<FJsonObject>();
+	NativeMcp->SetStringField(TEXT("toolset_name"), TEXT("AgentDataOpticsEditor.AgentDataOpticsSubsystem"));
+	NativeMcp->SetStringField(TEXT("skill_key"), TEXT("/Skills/AgentDataOptics"));
+	NativeMcp->SetBoolField(TEXT("toolset_registered"), ToolsetRegistration.IsValid() && ToolsetRegistration->IsRegistered());
+	Root->SetObjectField(TEXT("native_ue59_mcp"), NativeMcp);
 
 	TArray<TSharedPtr<FJsonValue>> Quirks;
 	Quirks.Add(MakeShared<FJsonValueString>(TEXT("UE Python strips leading 'b' from C++ bool UPROPERTYs: read report.passed (not b_passed), report.detected_floating_garment, etc.")));

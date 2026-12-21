@@ -15,6 +15,7 @@ public class AgentDataOpticsEditor : ModuleRules
 			"Engine",
 			"EditorSubsystem",
 			"UnrealEd",
+			"ToolsetCore",
 			"AgentDataOpticsCore",
 			"GeometryCollectionEngine"
 		});

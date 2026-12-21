@@ -5,12 +5,16 @@ description: Runbook and UE 5.9+ MCP/Python reference for Solarian-Industries/Ag
 
 # AgentDataOptics — UE 5.9+ AI / MCP Runbook
 
-Use `ado = unreal.get_editor_subsystem(unreal.AgentDataOpticsSubsystem)` in UE Python or `unreal-mcp` to verify rendered GPU buffers, geometry, garment fit, symmetry, lighting, HUD safe-zones, and VFX deterministically — with **zero** C++ source access required.
+Use `AgentDataOptics` natively through **Unreal Engine 5.9's built-in MCP server** (auto-registered toolset `AgentDataOpticsEditor.AgentDataOpticsSubsystem`, auto-discovered skill `/Skills/AgentDataOptics` via `AgentSkillToolset.ListSkills` / `GetSkills`) **or** via UE Python `ado = unreal.get_editor_subsystem(unreal.AgentDataOpticsSubsystem)` to verify rendered GPU buffers, geometry, garment fit, symmetry, lighting, HUD safe-zones, and VFX deterministically — with **zero** C++ source access and **zero** required UE plugins.
 
 ## 1. Always Call Runtime Self-Discovery First
+- **UE 5.9 Native MCP (`ToolsetRegistry`):**
+  - Read this skill via `AgentSkillToolset.GetSkills(["/Skills/AgentDataOptics"])`.
+  - Inspect all 30 tools in `AgentDataOpticsEditor.AgentDataOpticsSubsystem` (each tagged `AICallable` with `Read` / `Write` / `Execute` access mode) and call `GetAgentCapabilitiesJson` first to see live RHI, UE version, and optional plugin status.
+- **UE Python / External MCP Bridge:**
 ```python
 ado = unreal.get_editor_subsystem(unreal.AgentDataOpticsSubsystem)
-caps_json = ado.get_agent_capabilities_json()   # UE version, GPU vs -NullRHI, compiled slices, units, failure codes
+caps_json = ado.get_agent_capabilities_json()   # UE version, GPU vs -NullRHI, compiled slices, optional plugins, units, failure codes
 guide_md  = ado.get_agent_quickstart_guide()    # concise copy-paste cheat-sheet
 ```
 
