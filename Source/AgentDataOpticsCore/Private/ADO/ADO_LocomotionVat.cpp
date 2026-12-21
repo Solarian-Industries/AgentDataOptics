@@ -8,6 +8,7 @@
 #include "ADO/ADO_RhiGuards.h"
 
 #include "Animation/AnimSequenceBase.h"
+#include "Animation/AnimSingleNodeInstance.h"
 #include "Components/PrimitiveComponent.h"
 #include "Components/SkeletalMeshComponent.h"
 #include "Components/SkinnedMeshComponent.h"
@@ -38,28 +39,69 @@ namespace ADO_NS
 		const int32 SafePhases = FMath::Clamp(NumPhases, 2, 64);
 		float SafeDuration = FMath::Max(DurationSec, 0.05f);
 
+		UWorld* TargetWorld = TargetComponent->GetWorld();
+		const double SavedWorldTimeSeconds = TargetWorld->TimeSeconds;
+		const double SavedWorldRealTimeSeconds = TargetWorld->RealTimeSeconds;
+		bool bMutatedWorldTime = false;
+
 		USkinnedMeshComponent* SkinnedComp = Cast<USkinnedMeshComponent>(TargetComponent);
 		USkeletalMeshComponent* SkelComp = Cast<USkeletalMeshComponent>(TargetComponent);
 		const EAnimationMode::Type SavedAnimMode = SkelComp ? SkelComp->GetAnimationMode() : EAnimationMode::AnimationBlueprint;
 		const FSingleAnimationPlayData SavedAnimData = SkelComp ? SkelComp->AnimationData : FSingleAnimationPlayData();
 		const bool bSavedUpdateInEditor = SkelComp ? SkelComp->GetUpdateAnimationInEditor() : false;
+		UAnimSingleNodeInstance* SavedSNI = (SkelComp && SavedAnimMode == EAnimationMode::AnimationSingleNode) ? SkelComp->GetSingleNodeInstance() : nullptr;
+		const bool bHadSavedSNI = (SavedSNI != nullptr);
+		TWeakObjectPtr<UAnimationAsset> SavedSNIAsset = SavedSNI ? SavedSNI->GetCurrentAsset() : SavedAnimData.AnimToPlay.Get();
+		const float SavedSNITime = SavedSNI ? SavedSNI->GetCurrentTime() : SavedAnimData.SavedPosition;
+		const bool bSavedSNIPlaying = SavedSNI ? SavedSNI->IsPlaying() : SavedAnimData.bSavedPlaying;
+		const bool bSavedSNILooping = SavedSNI ? SavedSNI->IsLooping() : SavedAnimData.bSavedLooping;
+		const float SavedSNIPlayRate = SavedSNI ? SavedSNI->GetPlayRate() : SavedAnimData.SavedPlayRate;
 		const bool bModifiedSkelAnim = (SkelComp && OptionalAnimationAsset);
 
 		ON_SCOPE_EXIT
 		{
 			if (bModifiedSkelAnim && SkelComp)
 			{
-				SkelComp->SetAnimationMode(SavedAnimMode);
-				SkelComp->AnimationData = SavedAnimData;
-				SkelComp->SetUpdateAnimationInEditor(bSavedUpdateInEditor);
-				if (SavedAnimMode == EAnimationMode::AnimationSingleNode && SavedAnimData.AnimToPlay)
+				if (SavedAnimMode == EAnimationMode::AnimationSingleNode)
 				{
-					SkelComp->SetPosition(SavedAnimData.SavedPosition, false);
+					if (SkelComp->GetAnimationMode() != EAnimationMode::AnimationSingleNode)
+					{
+						SkelComp->SetAnimationMode(EAnimationMode::AnimationSingleNode);
+					}
+					SkelComp->AnimationData = SavedAnimData;
+					UAnimationAsset* RestoreAsset = bHadSavedSNI ? SavedSNIAsset.Get() : SavedAnimData.AnimToPlay.Get();
+					SkelComp->SetAnimation(RestoreAsset);
+					SkelComp->SetPlayRate(SavedSNIPlayRate);
+					SkelComp->SetPosition(SavedSNITime, false);
+					if (bSavedSNIPlaying)
+					{
+						SkelComp->Play(bSavedSNILooping);
+					}
+					else
+					{
+						SkelComp->Stop();
+						if (UAnimSingleNodeInstance* RestoredSNI = SkelComp->GetSingleNodeInstance())
+						{
+							RestoredSNI->SetLooping(bSavedSNILooping);
+						}
+					}
 				}
+				else
+				{
+					SkelComp->AnimationData = SavedAnimData;
+					SkelComp->SetAnimationMode(SavedAnimMode);
+				}
+				SkelComp->SetUpdateAnimationInEditor(bSavedUpdateInEditor);
 				SkelComp->TickAnimation(0.0f, false);
 				SkelComp->RefreshBoneTransforms();
 				SkelComp->RefreshFollowerComponents();
 				SkelComp->MarkRenderDynamicDataDirty();
+			}
+			if (bMutatedWorldTime && TargetWorld)
+			{
+				TargetWorld->TimeSeconds = SavedWorldTimeSeconds;
+				TargetWorld->RealTimeSeconds = SavedWorldRealTimeSeconds;
+				TargetWorld->SendAllEndOfFrameUpdates();
 			}
 		};
 
@@ -78,15 +120,23 @@ namespace ADO_NS
 		const bool bUseGpuDepthVat = (Session.HasHardwareRhi() && SkinnedComp == nullptr);
 		TArray<FLinearColor> FirstVatDepth;
 		TArray<FLinearColor> PrevVatDepth;
-		float VatMaxDepthFg = 5000.0f;
+		// Fix VAT capture camera once from initial bounds so bounds shifts across phases never inject fake camera motion
+		const FBox InitVatBounds = TargetComponent->Bounds.GetBox();
+		const FVector FixedVatCenter = InitVatBounds.IsValid ? InitVatBounds.GetCenter() : TargetComponent->GetComponentLocation();
+		const float FixedVatSpan = InitVatBounds.IsValid ? FMath::Max(static_cast<float>(InitVatBounds.GetSize().GetMax()), 40.0f) : 160.0f;
+		const FVector FixedVatCam = FixedVatCenter + FVector(0.0, FixedVatSpan * 2.2, 0.0);
+		const FRotator FixedVatRot = (FixedVatCenter - FixedVatCam).Rotation();
+		const float VatMaxDepthFg = FixedVatSpan * 6.0f;
 
 		TArray<FVector> FirstPositions;
 		TArray<FVector> PrevPositions;
+		int32 FirstActiveLod = INDEX_NONE;
 		float PrevValidTimeSec = -1.0f;
 		const FVector CompLateralAxis = TargetComponent->GetRightVector().GetSafeNormal();
 		struct FRestEdge { int32 A; int32 B; float RestLenCm; };
 		TArray<FRestEdge> SampledRestEdges;
 		bool bDetectedEdgeTearExplosion = false;
+		bool bDetectedNonFiniteVertex = false;
 
 		// Resolve left/right foot bones if evaluating a skeletal character (avoids false skate from L<->R weight transfer)
 		FName LeftFootBone = NAME_None;
@@ -134,9 +184,10 @@ namespace ADO_NS
 				TargetComponent->TickComponent(StepSec, LEVELTICK_All, nullptr);
 				if (UWorld* W = TargetComponent->GetWorld())
 				{
-					// Advance world shader time for GPU WPO / AnimToTexture VAT materials
+					// Advance world shader time for GPU WPO / AnimToTexture VAT materials (restored cleanly in ON_SCOPE_EXIT)
 					W->TimeSeconds += StepSec;
 					W->RealTimeSeconds += StepSec;
+					bMutatedWorldTime = true;
 					W->SendAllEndOfFrameUpdates();
 				}
 			}
@@ -160,37 +211,58 @@ namespace ADO_NS
 			{
 				Session.PrepareFrameForComponents(TargetList);
 				const FBox B = TargetComponent->Bounds.GetBox();
-				const FVector C = B.IsValid ? B.GetCenter() : TargetComponent->GetComponentLocation();
-				const float Span = B.IsValid ? FMath::Max(static_cast<float>(B.GetSize().GetMax()), 40.0f) : 160.0f;
-				const FVector VatCam = C + FVector(0.0, Span * 2.2, 0.0);
-				VatMaxDepthFg = Span * 6.0f;
 				FAovFrame VatAov;
-				if (Session.CaptureAovFrame(TargetList, VatCam, (C - VatCam).Rotation(), true, Span * 1.4f, false, false, VatAov) &&
+				if (Session.CaptureAovFrame(TargetList, FixedVatCam, FixedVatRot, true, FixedVatSpan * 1.4f, false, false, VatAov) &&
 					VatAov.DepthPixels.Num() == VatAov.Width * VatAov.Height)
 				{
 					Report.bUsedHardwareRhi = true;
+					const int32 VW = VatAov.Width;
+					const int32 VH = VatAov.Height;
 					const float ActualStepSec = (PrevValidTimeSec >= 0.0f) ? FMath::Max(T - PrevValidTimeSec, 1.0f / 60.0f) : FMath::Max(StepSec, 1.0f / 60.0f);
 					const float LocalFrameNorm = FMath::Min(1.0f, (1.0f / 30.0f) / ActualStepSec);
 					double DepthDispSumCm = 0.0;
 					int32 DepthDispCount = 0;
-					double MaxDepthJumpMm = 0.0;
+					TArray<float> InteriorDepthJumpsMm;
+					InteriorDepthJumpsMm.Reserve(VW * VH / 4);
+					auto IsValidVatFg = [VatMaxDepthFg](float D) -> bool { return FMath::IsFinite(D) && D > 0.5f && D < VatMaxDepthFg; };
 					if (FirstVatDepth.Num() == VatAov.DepthPixels.Num())
 					{
-						for (int32 i = 0; i < VatAov.DepthPixels.Num(); ++i)
+						for (int32 y = 1; y < VH - 1; ++y)
 						{
-							const float D = VatAov.DepthPixels[i].R;
-							const float D0 = FirstVatDepth[i].R;
-							if (FMath::IsFinite(D) && D > 0.5f && D < VatMaxDepthFg && FMath::IsFinite(D0) && D0 > 0.5f && D0 < VatMaxDepthFg)
+							for (int32 x = 1; x < VW - 1; ++x)
 							{
-								DepthDispSumCm += FMath::Abs(D - D0);
-								++DepthDispCount;
-							}
-							if (PrevVatDepth.IsValidIndex(i))
-							{
-								const float DP = PrevVatDepth[i].R;
-								if (FMath::IsFinite(D) && D > 0.5f && D < VatMaxDepthFg && FMath::IsFinite(DP) && DP > 0.5f && DP < VatMaxDepthFg)
+								const int32 i = y * VW + x;
+								const float D = VatAov.DepthPixels[i].R;
+								const float D0 = FirstVatDepth[i].R;
+								if (IsValidVatFg(D) && IsValidVatFg(D0))
 								{
-									MaxDepthJumpMm = FMath::Max(MaxDepthJumpMm, static_cast<double>(FMath::Abs(D - DP)) * 10.0);
+									DepthDispSumCm += FMath::Abs(D - D0);
+									++DepthDispCount;
+								}
+								if (PrevVatDepth.IsValidIndex(i))
+								{
+									const float DP = PrevVatDepth[i].R;
+									if (IsValidVatFg(D) && IsValidVatFg(DP))
+									{
+										// Exclude silhouette & self-occlusion depth-discontinuity edges (spatial gradient > 5 cm)
+										// so swinging limbs crossing in front of torso do not trigger false VAT vertex-spike failures!
+										const float DL = VatAov.DepthPixels[i - 1].R;
+										const float DR = VatAov.DepthPixels[i + 1].R;
+										const float DU = VatAov.DepthPixels[i - VW].R;
+										const float DD = VatAov.DepthPixels[i + VW].R;
+										const float PL = PrevVatDepth[i - 1].R;
+										const float PR = PrevVatDepth[i + 1].R;
+										const float PU = PrevVatDepth[i - VW].R;
+										const float PD = PrevVatDepth[i + VW].R;
+										const bool bSmoothCur = IsValidVatFg(DL) && IsValidVatFg(DR) && IsValidVatFg(DU) && IsValidVatFg(DD) &&
+											FMath::Abs(D - DL) < 5.0f && FMath::Abs(D - DR) < 5.0f && FMath::Abs(D - DU) < 5.0f && FMath::Abs(D - DD) < 5.0f;
+										const bool bSmoothPrev = IsValidVatFg(PL) && IsValidVatFg(PR) && IsValidVatFg(PU) && IsValidVatFg(PD) &&
+											FMath::Abs(DP - PL) < 5.0f && FMath::Abs(DP - PR) < 5.0f && FMath::Abs(DP - PU) < 5.0f && FMath::Abs(DP - PD) < 5.0f;
+										if (bSmoothCur && bSmoothPrev)
+										{
+											InteriorDepthJumpsMm.Add(FMath::Abs(D - DP) * 10.0f);
+										}
+									}
 								}
 							}
 						}
@@ -201,10 +273,17 @@ namespace ADO_NS
 					}
 					PrevVatDepth = MoveTemp(VatAov.DepthPixels);
 
+					float SmoothJumpP99Mm = 0.0f;
+					if (InteriorDepthJumpsMm.Num() > 0)
+					{
+						InteriorDepthJumpsMm.Sort();
+						SmoothJumpP99Mm = InteriorDepthJumpsMm[FMath::Clamp((InteriorDepthJumpsMm.Num() * 99) / 100, 0, InteriorDepthJumpsMm.Num() - 1)];
+					}
+
 					FLocomotionPhaseSample Sample;
 					Sample.TimeSec = T;
 					Sample.MeanVertexDisplacementCm = (DepthDispCount > 0) ? static_cast<float>(DepthDispSumCm / static_cast<double>(DepthDispCount)) : 0.0f;
-					Sample.MaxVertexJumpMm = static_cast<float>(MaxDepthJumpMm) * LocalFrameNorm;
+					Sample.MaxVertexJumpMm = SmoothJumpP99Mm * LocalFrameNorm;
 					Sample.MinFootZCm = B.IsValid ? static_cast<float>(B.Min.Z) : 0.0f;
 					Sample.FootHorizontalSlideCmPerSec = 0.0f;
 					Report.PeakMeanDisplacementCm = FMath::Max(Report.PeakMeanDisplacementCm, Sample.MeanVertexDisplacementCm);
@@ -224,8 +303,11 @@ namespace ADO_NS
 			}
 			Report.bUsedHardwareRhi = Report.bUsedHardwareRhi || Geom.bReadFromGpuVram;
 
+			const bool bSameTopologyAsFirst = (FirstPositions.Num() == 0) ||
+				(Geom.ActiveLOD == FirstActiveLod && Geom.WorldPositions.Num() == FirstPositions.Num());
 			if (FirstPositions.Num() == 0)
 			{
+				FirstActiveLod = Geom.ActiveLOD;
 				FirstPositions = Geom.WorldPositions;
 				// Sample up to 6000 rest triangle edges to detect genuine skinning/VAT tear explosions (frame-step invariant!)
 				const int32 NumTris = Geom.Indices.Num() / 3;
@@ -240,15 +322,20 @@ namespace ADO_NS
 					if ((Geom.ValidSectionVertexMask.IsValidIndex(I0) && !Geom.ValidSectionVertexMask[I0]) ||
 						(Geom.ValidSectionVertexMask.IsValidIndex(I1) && !Geom.ValidSectionVertexMask[I1]) ||
 						(Geom.ValidSectionVertexMask.IsValidIndex(I2) && !Geom.ValidSectionVertexMask[I2])) continue;
+					if (FirstPositions[I0].ContainsNaN() || FirstPositions[I1].ContainsNaN() || FirstPositions[I2].ContainsNaN())
+					{
+						bDetectedNonFiniteVertex = true;
+						continue;
+					}
 					const float L01 = static_cast<float>(FVector::Dist(FirstPositions[I0], FirstPositions[I1]));
 					const float L12 = static_cast<float>(FVector::Dist(FirstPositions[I1], FirstPositions[I2]));
 					const float L20 = static_cast<float>(FVector::Dist(FirstPositions[I2], FirstPositions[I0]));
-					if (L01 > 0.2f) SampledRestEdges.Add({ I0, I1, L01 });
-					if (L12 > 0.2f) SampledRestEdges.Add({ I1, I2, L12 });
-					if (L20 > 0.2f) SampledRestEdges.Add({ I2, I0, L20 });
+					if (FMath::IsFinite(L01) && L01 > 0.2f) SampledRestEdges.Add({ I0, I1, L01 });
+					if (FMath::IsFinite(L12) && L12 > 0.2f) SampledRestEdges.Add({ I1, I2, L12 });
+					if (FMath::IsFinite(L20) && L20 > 0.2f) SampledRestEdges.Add({ I2, I0, L20 });
 				}
 			}
-			else if (SampledRestEdges.Num() > 0)
+			else if (bSameTopologyAsFirst && SampledRestEdges.Num() > 0)
 			{
 				for (const FRestEdge& E : SampledRestEdges)
 				{
@@ -256,8 +343,15 @@ namespace ADO_NS
 					{
 						if ((Geom.ValidSectionVertexMask.IsValidIndex(E.A) && !Geom.ValidSectionVertexMask[E.A]) ||
 							(Geom.ValidSectionVertexMask.IsValidIndex(E.B) && !Geom.ValidSectionVertexMask[E.B])) continue;
-						const float CurLen = static_cast<float>(FVector::Dist(Geom.WorldPositions[E.A], Geom.WorldPositions[E.B]));
-						if (CurLen > E.RestLenCm * 4.5f && (CurLen - E.RestLenCm) > 8.0f)
+						const FVector& PA = Geom.WorldPositions[E.A];
+						const FVector& PB = Geom.WorldPositions[E.B];
+						if (PA.ContainsNaN() || PB.ContainsNaN())
+						{
+							bDetectedNonFiniteVertex = true;
+							break;
+						}
+						const float CurLen = static_cast<float>(FVector::Dist(PA, PB));
+						if (!FMath::IsFinite(CurLen) || (CurLen > E.RestLenCm * 4.5f && (CurLen - E.RestLenCm) > 8.0f))
 						{
 							bDetectedEdgeTearExplosion = true;
 							break;
@@ -266,7 +360,8 @@ namespace ADO_NS
 				}
 			}
 
-			// Compute mean displacement vs phase 0, max frame-to-frame jump, and mesh lateral center (valid vertices only!)
+			// Compute mean displacement vs phase 0, max frame-to-frame jump, and mesh lateral center (valid finite vertices only!)
+			const bool bSameAsPrev = (PrevPositions.Num() == Geom.WorldPositions.Num());
 			double DispSumCm = 0.0;
 			int32 DispCount = 0;
 			double MaxJumpMm = 0.0;
@@ -277,17 +372,34 @@ namespace ADO_NS
 			{
 				if (Geom.ValidSectionVertexMask.IsValidIndex(i) && !Geom.ValidSectionVertexMask[i]) continue;
 				const FVector& Cur = Geom.WorldPositions[i];
+				if (Cur.ContainsNaN() || !FMath::IsFinite(Cur.X) || !FMath::IsFinite(Cur.Y) || !FMath::IsFinite(Cur.Z))
+				{
+					bDetectedNonFiniteVertex = true;
+					continue;
+				}
 				MinZ = FMath::Min(MinZ, Cur.Z);
 				SumLat += FVector::DotProduct(Cur, CompLateralAxis);
 				++ValidVertCount;
-				if (FirstPositions.IsValidIndex(i))
+				if (bSameTopologyAsFirst && FirstPositions.IsValidIndex(i) && !FirstPositions[i].ContainsNaN())
 				{
-					DispSumCm += FVector::Dist(Cur, FirstPositions[i]);
-					++DispCount;
+					const double D = FVector::Dist(Cur, FirstPositions[i]);
+					if (FMath::IsFinite(D))
+					{
+						DispSumCm += D;
+						++DispCount;
+					}
 				}
-				if (PrevPositions.IsValidIndex(i))
+				if (bSameTopologyAsFirst && bSameAsPrev && PrevPositions.IsValidIndex(i) && !PrevPositions[i].ContainsNaN())
 				{
-					MaxJumpMm = FMath::Max(MaxJumpMm, FVector::Dist(Cur, PrevPositions[i]) * 10.0);
+					const double JumpMm = FVector::Dist(Cur, PrevPositions[i]) * 10.0;
+					if (FMath::IsFinite(JumpMm))
+					{
+						MaxJumpMm = FMath::Max(MaxJumpMm, JumpMm);
+					}
+					else
+					{
+						bDetectedNonFiniteVertex = true;
+					}
 				}
 			}
 
@@ -382,9 +494,9 @@ namespace ADO_NS
 		// SkelComp animation state is restored cleanly via ON_SCOPE_EXIT above.
 
 		Report.EvaluatedPhaseCount = Report.PhaseSamples.Num();
-		Report.bDetectedFrozenMotion = (Report.EvaluatedPhaseCount < 2 || Report.PeakMeanDisplacementCm < MinExpectedMotionCm);
-		Report.bDetectedSkinningSpike = (Report.PeakVertexJumpMm > MaxAllowedJumpMm) || bDetectedEdgeTearExplosion;
-		Report.bDetectedFootSkate = (Report.PeakFootSlideCmPerSec > MaxAllowedFootSlideCmPerSec);
+		Report.bDetectedFrozenMotion = (Report.EvaluatedPhaseCount < 2 || !FMath::IsFinite(Report.PeakMeanDisplacementCm) || Report.PeakMeanDisplacementCm < MinExpectedMotionCm);
+		Report.bDetectedSkinningSpike = bDetectedNonFiniteVertex || !FMath::IsFinite(Report.PeakVertexJumpMm) || (Report.PeakVertexJumpMm > MaxAllowedJumpMm) || bDetectedEdgeTearExplosion;
+		Report.bDetectedFootSkate = !FMath::IsFinite(Report.PeakFootSlideCmPerSec) || (Report.PeakFootSlideCmPerSec > MaxAllowedFootSlideCmPerSec);
 		Report.bPassed = (!Report.bDetectedFrozenMotion && !Report.bDetectedSkinningSpike && !Report.bDetectedFootSkate);
 
 		if (Report.bDetectedSkinningSpike) Report.FailureCode = TEXT("SKINNING_OR_VAT_SPIKE_EXPLOSION");

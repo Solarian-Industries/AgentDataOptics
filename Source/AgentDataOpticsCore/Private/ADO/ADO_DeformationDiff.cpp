@@ -116,7 +116,8 @@ namespace ADO_NS
 		static bool ResolveComponentForAssetOrComp(
 			UObject* Obj,
 			TUniquePtr<FPreviewScene>& OwnedScene,
-			UPrimitiveComponent*& OutComp)
+			UPrimitiveComponent*& OutComp,
+			const FTransform& SpawnTransform = FTransform::Identity)
 		{
 			OutComp = nullptr;
 			if (!Obj) return false;
@@ -136,7 +137,7 @@ namespace ADO_NS
 			{
 				USkeletalMeshComponent* Comp = NewObject<USkeletalMeshComponent>(GetTransientPackage(), NAME_None, RF_Transient);
 				Comp->SetSkeletalMesh(SkelM);
-				OwnedScene->AddComponent(Comp, FTransform::Identity);
+				OwnedScene->AddComponent(Comp, SpawnTransform);
 				Comp->InitAnim(true);
 				Comp->RefreshBoneTransforms();
 				OutComp = Comp;
@@ -146,7 +147,7 @@ namespace ADO_NS
 			{
 				UStaticMeshComponent* Comp = NewObject<UStaticMeshComponent>(GetTransientPackage(), NAME_None, RF_Transient);
 				Comp->SetStaticMesh(StaticM);
-				OwnedScene->AddComponent(Comp, FTransform::Identity);
+				OwnedScene->AddComponent(Comp, SpawnTransform);
 				OutComp = Comp;
 				return true;
 			}
@@ -227,11 +228,23 @@ namespace ADO_NS
 		Report.BaselineName = BaselineMeshOrComponent->GetName();
 		Report.DeformedName = DeformedMeshOrComponent->GetName();
 
+		// When comparing a raw mesh asset against a live scene component, spawn the transient asset component
+		// at the live component's exact world transform so world-space positions and focus spheres align 1:1.
+		FTransform AssetSpawnTransform = FTransform::Identity;
+		if (const UPrimitiveComponent* LiveDef = Cast<UPrimitiveComponent>(DeformedMeshOrComponent))
+		{
+			AssetSpawnTransform = LiveDef->GetComponentTransform();
+		}
+		else if (const UPrimitiveComponent* LiveBase = Cast<UPrimitiveComponent>(BaselineMeshOrComponent))
+		{
+			AssetSpawnTransform = LiveBase->GetComponentTransform();
+		}
+
 		TUniquePtr<FPreviewScene> BaseScene, DefScene;
 		UPrimitiveComponent* BaseComp = nullptr;
 		UPrimitiveComponent* DefComp = nullptr;
-		if (!DeformationDiffInternal::ResolveComponentForAssetOrComp(BaselineMeshOrComponent, BaseScene, BaseComp) ||
-			!DeformationDiffInternal::ResolveComponentForAssetOrComp(DeformedMeshOrComponent, DefScene, DefComp))
+		if (!DeformationDiffInternal::ResolveComponentForAssetOrComp(BaselineMeshOrComponent, BaseScene, BaseComp, AssetSpawnTransform) ||
+			!DeformationDiffInternal::ResolveComponentForAssetOrComp(DeformedMeshOrComponent, DefScene, DefComp, AssetSpawnTransform))
 		{
 			Report.FailureCode = TEXT("DEFORM_INVALID_INPUT");
 			Report.SummaryLog = TEXT("[AgentDataOptics — DeformationDiff] Failed: Targets must be UPrimitiveComponent, USkeletalMesh, or UStaticMesh.");
@@ -261,6 +274,24 @@ namespace ADO_NS
 		Report.BaselineVertexCount = NumBaseV;
 		Report.DeformedVertexCount = NumDefV;
 
+		const bool bExactMatch = (NumBaseV == NumDefV);
+		const bool bExactTriTopology = bExactMatch && (BaseGeom->Indices.Num() == DefGeom->Indices.Num());
+
+		// Check whether DefGeom->WorldNormals are real varied normals (vs. dummy uniform UpVector fallback when CPU tangents are stripped)
+		bool bDefNormalsNonUniform = false;
+		if (DefGeom->WorldNormals.Num() == NumDefV && NumDefV > 1)
+		{
+			const FVector FirstN = DefGeom->WorldNormals[0].GetSafeNormal();
+			for (int32 vi = 1; vi < NumDefV; ++vi)
+			{
+				if (FVector::DotProduct(FirstN, DefGeom->WorldNormals[vi].GetSafeNormal()) < 0.999)
+				{
+					bDefNormalsNonUniform = true;
+					break;
+				}
+			}
+		}
+
 		// Precompute per-vertex incident triangle area (cm^2) on deformed mesh for accurate volume integral
 		TArray<double> PerVertAreaCm2;
 		PerVertAreaCm2.Init(0.0, NumDefV);
@@ -279,16 +310,57 @@ namespace ADO_NS
 			const FVector& P0 = DefGeom->WorldPositions[I0];
 			const FVector& P1 = DefGeom->WorldPositions[I1];
 			const FVector& P2 = DefGeom->WorldPositions[I2];
-			const FVector RawCross = FVector::CrossProduct(P2 - P0, P1 - P0);
-			const double TwiceArea = RawCross.Size();
-			if (TwiceArea < 1.0e-7)
+			if (P0.ContainsNaN() || P1.ContainsNaN() || P2.ContainsNaN())
 			{
 				++Report.FoldedOrDegenerateTriangleCount;
 				continue;
 			}
+			const FVector RawCross = FVector::CrossProduct(P2 - P0, P1 - P0);
+			const double TwiceArea = RawCross.Size();
+			bool bBaselineAlreadyDegenerate = false;
+			FVector BaseCross = FVector::ZeroVector;
+			bool bHasValidBaseTri = false;
+			if (bExactTriTopology &&
+				BaseGeom->WorldPositions.IsValidIndex(I0) && BaseGeom->WorldPositions.IsValidIndex(I1) && BaseGeom->WorldPositions.IsValidIndex(I2))
+			{
+				const FVector& B0 = BaseGeom->WorldPositions[I0];
+				const FVector& B1 = BaseGeom->WorldPositions[I1];
+				const FVector& B2 = BaseGeom->WorldPositions[I2];
+				if (!B0.ContainsNaN() && !B1.ContainsNaN() && !B2.ContainsNaN())
+				{
+					BaseCross = FVector::CrossProduct(B2 - B0, B1 - B0);
+					bBaselineAlreadyDegenerate = (BaseCross.Size() < 1.0e-7);
+					bHasValidBaseTri = !bBaselineAlreadyDegenerate;
+				}
+			}
+			if (!FMath::IsFinite(TwiceArea) || TwiceArea < 1.0e-7)
+			{
+				// Do not flag authored baseline-degenerate pole triangles (e.g. UV spheres) as newly folded deformation triangles.
+				if (!bBaselineAlreadyDegenerate || !FMath::IsFinite(TwiceArea))
+				{
+					++Report.FoldedOrDegenerateTriangleCount;
+				}
+				continue;
+			}
 			const FVector FaceN = RawCross / TwiceArea;
-			const FVector AvgVN = (DefGeom->WorldNormals[I0] + DefGeom->WorldNormals[I1] + DefGeom->WorldNormals[I2]).GetSafeNormal();
-			if (!AvgVN.IsNearlyZero() && FVector::DotProduct(FaceN, AvgVN) < -0.25)
+			bool bTriangleFolded = false;
+			if (bExactTriTopology && bHasValidBaseTri)
+			{
+				if (FVector::DotProduct(FaceN, BaseCross.GetSafeNormal()) < -0.25)
+				{
+					bTriangleFolded = true;
+				}
+			}
+			else if (bDefNormalsNonUniform &&
+				DefGeom->WorldNormals.IsValidIndex(I0) && DefGeom->WorldNormals.IsValidIndex(I1) && DefGeom->WorldNormals.IsValidIndex(I2))
+			{
+				const FVector AvgVN = (DefGeom->WorldNormals[I0] + DefGeom->WorldNormals[I1] + DefGeom->WorldNormals[I2]).GetSafeNormal();
+				if (!AvgVN.IsNearlyZero() && FVector::DotProduct(FaceN, AvgVN) < -0.25)
+				{
+					bTriangleFolded = true;
+				}
+			}
+			if (bTriangleFolded)
 			{
 				++Report.FoldedOrDegenerateTriangleCount;
 			}
@@ -298,7 +370,6 @@ namespace ADO_NS
 			PerVertAreaCm2[I2] += ThirdArea;
 		}
 
-		const bool bExactMatch = (NumBaseV == NumDefV);
 		DeformationDiffInternal::FSpatialPointCloud BaseCloud;
 		if (!bExactMatch)
 		{
@@ -311,11 +382,12 @@ namespace ADO_NS
 			{
 				if (BaseGeom->ValidSectionVertexMask.IsValidIndex(v) && !BaseGeom->ValidSectionVertexMask[v]) continue;
 				const FVector& BP = BaseGeom->WorldPositions[v];
+				if (BP.ContainsNaN()) continue;
 				BaseBox += BP;
 				ValidBasePos.Add(BP);
 				ValidBaseNorm.Add(BaseGeom->WorldNormals.IsValidIndex(v) ? BaseGeom->WorldNormals[v] : FVector::UpVector);
 			}
-			if (ValidBasePos.Num() > 0)
+			if (ValidBasePos.Num() > 0 && BaseBox.IsValid)
 			{
 				BaseCloud.Build(ValidBasePos, ValidBaseNorm, FMath::Clamp(BaseBox.GetSize().GetMax() / 40.0, 0.8, 5.0));
 			}
@@ -336,6 +408,11 @@ namespace ADO_NS
 		{
 			if (DefGeom->ValidSectionVertexMask.IsValidIndex(v) && !DefGeom->ValidSectionVertexMask[v]) continue;
 			const FVector& DP = DefGeom->WorldPositions[v];
+			if (DP.ContainsNaN())
+			{
+				++Report.FoldedOrDegenerateTriangleCount;
+				continue;
+			}
 			Bounds += DP;
 
 			FVector BP = DP;
@@ -345,6 +422,7 @@ namespace ADO_NS
 			{
 				if (BaseGeom->ValidSectionVertexMask.IsValidIndex(v) && !BaseGeom->ValidSectionVertexMask[v]) continue;
 				BP = BaseGeom->WorldPositions[v];
+				if (BP.ContainsNaN()) continue;
 				BN = BaseGeom->WorldNormals.IsValidIndex(v) ? BaseGeom->WorldNormals[v] : BN;
 				DispCm = FVector::Distance(BP, DP);
 			}
@@ -357,6 +435,11 @@ namespace ADO_NS
 			}
 
 			const float DispMm = static_cast<float>(DispCm * 10.0);
+			if (!FMath::IsFinite(DispMm))
+			{
+				++Report.FoldedOrDegenerateTriangleCount;
+				continue;
+			}
 			PerVertDispMm[v] = DispMm;
 			AllDispMm.Add(DispMm);
 			DispSumMm += static_cast<double>(DispMm);
@@ -367,23 +450,26 @@ namespace ADO_NS
 				++Report.PinnedBorderVertexCount;
 				Report.PinnedBorderMaxDriftMm = FMath::Max(Report.PinnedBorderMaxDriftMm, DispMm);
 			}
-			else if (DispMm > 0.1f)
+			else
 			{
-				++Report.DisplacedVertexCount;
-				VolSumCm3 += DispCm * PerVertAreaCm2[v];
 				if (DispMm > Report.PeakDisplacementMm)
 				{
 					Report.PeakDisplacementMm = DispMm;
 					Report.WorstDisplacementWorldLocation = DP;
 				}
-				if (DefGeom->WorldNormals.IsValidIndex(v))
+				if (DispMm > 0.1f)
 				{
-					const FVector DN = DefGeom->WorldNormals[v].GetSafeNormal();
-					const FVector BNN = BN.GetSafeNormal();
-					if (!DN.IsNearlyZero() && !BNN.IsNearlyZero())
+					++Report.DisplacedVertexCount;
+					VolSumCm3 += DispCm * PerVertAreaCm2[v];
+					if (DefGeom->WorldNormals.IsValidIndex(v))
 					{
-						const float TiltDeg = static_cast<float>(FMath::RadiansToDegrees(FMath::Acos(FMath::Clamp(FVector::DotProduct(BNN, DN), -1.0, 1.0))));
-						Report.RimNormalTiltGainDeg = FMath::Max(Report.RimNormalTiltGainDeg, TiltDeg);
+						const FVector DN = DefGeom->WorldNormals[v].GetSafeNormal();
+						const FVector BNN = BN.GetSafeNormal();
+						if (!DN.IsNearlyZero() && !BNN.IsNearlyZero())
+						{
+							const float TiltDeg = static_cast<float>(FMath::RadiansToDegrees(FMath::Acos(FMath::Clamp(FVector::DotProduct(BNN, DN), -1.0, 1.0))));
+							Report.RimNormalTiltGainDeg = FMath::Max(Report.RimNormalTiltGainDeg, TiltDeg);
+						}
 					}
 				}
 			}

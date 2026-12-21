@@ -64,6 +64,10 @@ struct AGENTDATAOPTICSEDITOR_API FADOMeshValidationStamp
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
 	float GpuMinGarmentToBodyClearanceMm = 0.0f;
 
+	/** True when OptionalUnderlyingBodyComponent was supplied and GPU garment-to-body clearance was actually measured. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	bool bMeasuredGarmentBodyClearance = false;
+
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
 	int32 GpuPokeThroughVertexCount = 0;
 
@@ -659,7 +663,7 @@ struct AGENTDATAOPTICSEDITOR_API FADOContourAndSymmetryReport
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
 	float BilateralNormalAsymmetryMeanDeg = 0.0f;
 
-	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics", meta = (ScriptName = "BilateralSilhouetteOverlapIou;BilateralSilhouetteOverlapIoU"))
 	float BilateralSilhouetteOverlapIoU = 0.0f;
 
 	/** Max front-facing interior vertical depth jump (mm); > 12.0 mm flags a single-ring skin-weight cliff. */
@@ -1519,7 +1523,7 @@ struct AGENTDATAOPTICSEDITOR_API FADOMeshTopologyAuditReport
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Topology")
 	FString OverallGrade;
 
-	/** Primary failure code (TOPO_COLLAPSED_UV0, TOPO_ISOLATED_SPIKES, TOPO_BOXY_CREASES, TOPO_OPEN_BODY_SPLIT_VOID, TOPO_INITIAL_PENETRATION, TOPO_SLIVER_TRIANGLES, TOPO_NANITE_ENABLED_ON_SKELMESH, TOPO_UNWELDED_SEAMS, TOPO_DOUBLE_WALLED, or NONE). */
+	/** Primary failure code (TOPO_INVALID_TARGET, TOPO_MISSING_MESH_DESCRIPTION, TOPO_EMPTY_MESH, TOPO_COLLAPSED_UV0, TOPO_ISOLATED_SPIKES, TOPO_BOXY_CREASES, TOPO_OPEN_BODY_SPLIT_VOID, TOPO_INITIAL_PENETRATION, TOPO_SLIVER_TRIANGLES, TOPO_NANITE_ENABLED_ON_SKELMESH, TOPO_UNWELDED_SEAMS, TOPO_DOUBLE_WALLED, or NONE). */
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Topology")
 	FString FailureCode;
 
@@ -1734,7 +1738,7 @@ struct AGENTDATAOPTICSEDITOR_API FADOGeometryCacheRmseReport
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|GeometryCache")
 	bool bVertexCountMismatch = false;
 
-	/** Failure codes: GEOCACHE_PLUGIN_NOT_ENABLED, GEOCACHE_INVALID_OR_EMPTY, GEOCACHE_RMSE_EXCEEDED, GEOCACHE_MAX_ERROR_EXCEEDED, or NONE. */
+	/** Failure codes: GEOCACHE_PLUGIN_NOT_ENABLED, GEOCACHE_INVALID_OR_EMPTY, GEOCACHE_NON_FINITE_VERTICES, GEOCACHE_RMSE_EXCEEDED, GEOCACHE_MAX_ERROR_EXCEEDED, or NONE. */
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|GeometryCache")
 	FString FailureCode;
 
@@ -2034,10 +2038,22 @@ struct AGENTDATAOPTICSEDITOR_API FADOMetaHumanBakedTextureSeamReport
 	bool bPassed = false;
 
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Seam")
+	bool bFoundHeadBentNormalSwitch = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Seam")
+	bool bFoundBodyBentNormalSwitch = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Seam")
 	bool bHeadUseBentNormal = false;
 
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Seam")
 	bool bBodyUseBentNormal = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Seam")
+	bool bFoundHeadMaterialAOSwitch = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Seam")
+	bool bFoundBodyMaterialAOSwitch = false;
 
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Seam")
 	bool bHeadUseMaterialAO = false;
@@ -2063,7 +2079,7 @@ struct AGENTDATAOPTICSEDITOR_API FADOMetaHumanBakedTextureSeamReport
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Seam")
 	float MaxBlackGutterPercent = 0.0f;
 
-	/** Failure codes: METAHUMAN_BAKED_UV_GUTTER_BLACK_BLEED, METAHUMAN_HEAD_BODY_INDIRECT_AO_MISMATCH, METAHUMAN_HEAD_BODY_MICRO_TILING_MISMATCH. */
+	/** Failure codes: BAKED_SEAM_INVALID_COMPONENTS, METAHUMAN_BAKED_UV_GUTTER_BLACK_BLEED, METAHUMAN_HEAD_BODY_INDIRECT_AO_MISMATCH, METAHUMAN_HEAD_BODY_MICRO_TILING_MISMATCH. */
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Seam")
 	TArray<FString> FailureCodes;
 

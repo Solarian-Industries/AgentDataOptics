@@ -92,7 +92,7 @@ public:
 	 * WorldFocusPoint (cm) in one persistent GPU session: Front, Side (60 deg profile), Overhead (-75 deg down),
 	 * and UnderView (+60 deg up). Eliminates shadow/albedo camouflage and catches flat shelves, lateral creases,
 	 * underbust bridge gaps, and underside poke-through.
-	 * Failure codes: WORLD_GRID_FALLBACK_MATERIAL, MESH_GARMENT_POKE_THROUGH,
+	 * Failure codes: MESH_EMPTY_OR_NOT_VISIBLE, WORLD_GRID_FALLBACK_MATERIAL, MESH_GARMENT_POKE_THROUGH,
 	 * MESH_FOLDED_OR_DEGENERATE_TRIANGLES, MESH_SURFACE_PINHOLES.
 	 */
 	UFUNCTION(BlueprintCallable, Category = "AgentDataOptics|Mesh", meta = (AICallable, AIAccessMode = "Read"))
@@ -150,7 +150,7 @@ public:
 	 * mip-0 Laplacian sharpness convergence (prevents blurry VT mips & uncompiled shader captures).
 	 * OptionalWorldContext defaults to the active Editor world when omitted or null.
 	 */
-	UFUNCTION(BlueprintCallable, Category = "AgentDataOptics|Visual", meta = (AICallable, AIAccessMode = "Read"))
+	UFUNCTION(BlueprintCallable, Category = "AgentDataOptics|Visual", meta = (AICallable, AIAccessMode = "Read", WorldContext = "OptionalWorldContext"))
 	bool CaptureFullDetailShowcaseScreenshot(
 		UObject* OptionalWorldContext = nullptr,
 		const FString& OutputPngPath = TEXT(""),
@@ -234,8 +234,8 @@ public:
 	 * detects unpadded #000000 UV gutters adjacent to skin texels on Virtual Textures, Head vs Body
 	 * "Use Bent Normal" / "Use Material AO" mismatch, and "Micro Skin Tiling" mismatch.
 	 * Units: % black gutter (0..100), tiling ratio (> 1.20 fails). Works under hardware RHI and -NullRHI.
-	 * Failure codes: METAHUMAN_BAKED_UV_GUTTER_BLACK_BLEED, METAHUMAN_HEAD_BODY_INDIRECT_AO_MISMATCH,
-	 * METAHUMAN_HEAD_BODY_MICRO_TILING_MISMATCH.
+	 * Failure codes: BAKED_SEAM_INVALID_COMPONENTS, METAHUMAN_BAKED_UV_GUTTER_BLACK_BLEED,
+	 * METAHUMAN_HEAD_BODY_INDIRECT_AO_MISMATCH, METAHUMAN_HEAD_BODY_MICRO_TILING_MISMATCH.
 	 */
 	UFUNCTION(BlueprintCallable, Category = "AgentDataOptics|Seam", meta = (AICallable, AIAccessMode = "Read"))
 	FADOMetaHumanBakedTextureSeamReport AuditMetaHumanBakedTextureSeams(
@@ -247,8 +247,9 @@ public:
 	/**
 	 * Stock-UE-5.9 one-call native C++ fix for MetaHuman baked skin texture seams (companion to PR #15584):
 	 * Canonical call order: audit_meta_human_baked_texture_seams -> auto_fix_meta_human_baked_texture_seams -> re-audit.
-	 *   1. Runs O(N) 8-neighbor frontier-BFS UV-gutter edge dilation directly on character-owned (/Game/)
-	 *      TC_Default TSF_BGRA8 baked skin textures (never touches /Engine/ or /MetaHumanCharacter/ templates).
+	 *   1. Runs O(N) UV0-masked 8-neighbor frontier-BFS UV-gutter edge dilation directly on character-owned (/Game/)
+	 *      TC_Default / TC_BC7 TSF_BGRA8 baked skin textures (never touches /Engine/ or /MetaHumanCharacter/ templates,
+	 *      and preserves interior dark pixels inside UV0 islands such as eyeliner, nostrils, mouth, and tattoos).
 	 *      MaxDilationPasses <= 0 flood-fills 100% of empty black gutter across every mip level; positive N caps radius to N px.
 	 *   2. Harmonizes Head/Body "Use Bent Normal", "Use Material AO", and "Micro Skin Tiling" on character-owned MICs
 	 *      (unwrapping runtime UMaterialInstanceDynamic wrappers created by MetaHuman Face RigLogic).
@@ -292,7 +293,8 @@ public:
 	 * Canonical call order: audit_skeletal_mesh_lod_pose_parity -> auto_fix_meta_human_breast_lod_parity -> re-audit.
 	 *   1. Clones shared /MetaHumanCharacter/ LODSettings into a mesh-local asset and removes clavicle_pec_l/r
 	 *      and spine_04_latissimus_l/r from BonesToRemove across LOD 1..N-1.
-	 *   2. Transfers LOD 0 pectoral skin weights onto LOD 2..N-1 FMeshDescription vertices within MaxSkinWeightTransferRadiusCm (cm).
+	 *   2. Transfers LOD 0 pectoral skin weights onto LOD 1..N-1 FMeshDescription vertices within MaxSkinWeightTransferRadiusCm (cm)
+	 *      using normal-aligned nearest-vertex matching against all LOD 0 vertices.
 	 *   3. Clamps any owner ULODSyncComponent Body mapping to <= LOD 1 (or tightens higher-LOD ScreenSize on standalone
 	 *      meshes) so stock UE 5.9 RigLogic never triggers its LOD 2+ variable-joint proportion snap.
 	 * Only saves modified packages to disk when bSaveModifiedAssets = true.
@@ -413,7 +415,7 @@ public:
 	 * above floor (> MaxAllowedHoverMm fails); negative = sunk below floor (< -MaxAllowedSinkMm fails).
 	 * OptionalWorldContext defaults to TargetActors' world or the active Editor world when omitted or null.
 	 */
-	UFUNCTION(BlueprintCallable, Category = "AgentDataOptics|LevelGrounding", meta = (AICallable, AIAccessMode = "Read", AutoCreateRefTerm = "TargetActors"))
+	UFUNCTION(BlueprintCallable, Category = "AgentDataOptics|LevelGrounding", meta = (AICallable, AIAccessMode = "Read", WorldContext = "OptionalWorldContext", AutoCreateRefTerm = "TargetActors"))
 	FADOLevelGroundingReport RunLevelGroundingDataOptics(
 		UObject* OptionalWorldContext,
 		const TArray<AActor*>& TargetActors,
@@ -441,8 +443,8 @@ public:
 	/**
 	 * 4-angle polar-included orbit (0 deg Front Key, 120 deg Rim, 240 deg Shadow, Overhead -65 deg)
 	 * Lumen/Substrate lookdev audit. Auto-emits WorstViewStripPngPath when a non-Front angle fails.
-	 * Failure codes: LUMEN_NAN_OR_INF_FIREFLIES, WORLD_GRID_FALLBACK_MATERIAL, LUMEN_GRAZING_FRESNEL_GLARE,
-	 * LUMEN_HDR_HIGHLIGHT_CLIPPING, LUMEN_COAL_ALBEDO_TRAP, LUMEN_SNOW_ALBEDO_TRAP.
+	 * Failure codes: LUMEN_CAPTURE_FAILED, LUMEN_NO_FOREGROUND_PIXELS, LUMEN_NAN_OR_INF_FIREFLIES, WORLD_GRID_FALLBACK_MATERIAL,
+	 * LUMEN_GRAZING_FRESNEL_GLARE, LUMEN_HDR_HIGHLIGHT_CLIPPING, LUMEN_COAL_ALBEDO_TRAP, LUMEN_SNOW_ALBEDO_TRAP.
 	 */
 	UFUNCTION(BlueprintCallable, Category = "AgentDataOptics|LumenLookdev", meta = (AICallable, AIAccessMode = "Read"))
 	FADOLumenLookdevReport RunLumenLookdevDataOptics(
@@ -458,8 +460,9 @@ public:
 	 * Audits a HUD/UI PNG capture (and optional hover-state PNG) for ultrawide (32:9 -> centered 16:9)
 	 * outer-wing safe-zone leaks, Snow/Dungeon backdrop WCAG contrast, local panel-vs-text WCAG contrast
 	 * (InternalTextWcagContrastP10), and hover layout centroid jitter (px).
-	 * Failure codes: HUD_EMPTY_TRANSPARENT_CANVAS, ULTRAWIDE_OUTER_WING_SAFEZONE_LEAK,
-	 * HUD_HOVER_LAYOUT_JITTER, HUD_LOW_INTERNAL_TEXT_CONTRAST, HUD_LOW_WCAG_CONTRAST, HUD_PNG_LOAD_FAILED.
+	 * Failure codes: HUD_PNG_LOAD_FAILED, HUD_HOVER_PNG_LOAD_FAILED, HUD_HOVER_DIMENSION_MISMATCH,
+	 * HUD_EMPTY_TRANSPARENT_CANVAS, ULTRAWIDE_OUTER_WING_SAFEZONE_LEAK, HUD_HOVER_LAYOUT_JITTER,
+	 * HUD_LOW_INTERNAL_TEXT_CONTRAST, HUD_LOW_WCAG_CONTRAST.
 	 */
 	UFUNCTION(BlueprintCallable, Category = "AgentDataOptics|UmgHud", meta = (AICallable, AIAccessMode = "Read"))
 	FADOUmgHudOpticsReport RunUmgHudPngDataOptics(
@@ -486,8 +489,8 @@ public:
 
 	/**
 	 * Differential HDR capture (VFX visible vs hidden across temporal ticks) with zero Niagara link dep.
-	 * Failure codes: VFX_NAN_OR_INF_SHADER_EXPLOSION, VFX_BOUNDS_EXPLOSION,
-	 * VFX_INVISIBLE_OR_DEAD_EMITTER, VFX_HDR_BLOOM_BLOWOUT.
+	 * Failure codes: VFX_CAPTURE_FAILED, VFX_NAN_OR_INF_SHADER_EXPLOSION, VFX_BOUNDS_EXPLOSION,
+	 * VFX_INVISIBLE_OR_DEAD_EMITTER, VFX_HDR_BLOOM_BLOWOUT, VFX_NIAGARA_DISABLED_IN_COMMANDLET.
 	 */
 	UFUNCTION(BlueprintCallable, Category = "AgentDataOptics|NiagaraVfx", meta = (AICallable, AIAccessMode = "Read"))
 	FADONiagaraVfxOpticsReport RunNiagaraVfxDataOptics(
@@ -504,9 +507,10 @@ public:
 	 * unwelded sewing-panel seams (<= 0.45 mm), degenerate/sliver triangles (> 25:1), unstructured Delaunay asymmetry,
 	 * boxy sharp creases (> 48 deg), isolated spikes, coarse apex density, initial penetration vs OptionalReferenceBodyMesh,
 	 * open split-body collar voids, collapsed UV0, Nanite flags, and aggressive higher-LOD ScreenSize.
-	 * Units: cm edges/thickness, mm penetration, deg dihedral. Failure codes: TOPO_COLLAPSED_UV0, TOPO_ISOLATED_SPIKES,
-	 * TOPO_BOXY_CREASES, TOPO_OPEN_BODY_SPLIT_VOID, TOPO_INITIAL_PENETRATION, TOPO_SLIVER_TRIANGLES,
-	 * TOPO_NANITE_ENABLED_ON_SKELMESH, TOPO_UNWELDED_SEAMS, TOPO_DOUBLE_WALLED, or NONE.
+	 * Units: cm edges/thickness, mm penetration, deg dihedral. Failure codes: TOPO_INVALID_TARGET,
+	 * TOPO_MISSING_MESH_DESCRIPTION, TOPO_EMPTY_MESH, TOPO_COLLAPSED_UV0, TOPO_ISOLATED_SPIKES, TOPO_BOXY_CREASES,
+	 * TOPO_OPEN_BODY_SPLIT_VOID, TOPO_INITIAL_PENETRATION, TOPO_SLIVER_TRIANGLES, TOPO_NANITE_ENABLED_ON_SKELMESH,
+	 * TOPO_UNWELDED_SEAMS, TOPO_DOUBLE_WALLED, or NONE.
 	 */
 	UFUNCTION(BlueprintCallable, Category = "AgentDataOptics|Topology", meta = (AICallable, AIAccessMode = "Read"))
 	FADOMeshTopologyAuditReport AuditMeshOrGarmentTopology(
@@ -541,7 +545,7 @@ public:
 	 * whenever UE's built-in GeometryCache plugin is enabled).
 	 * Uses exact 1:1 vertex pairing (via ImportedVertexNumbers / MeshToImportVertexMap) or spatial fallback.
 	 * Units: mm (RmseMm, MeanErrorMm, P95ErrorMm, MaxErrorMm), deg (MeanNormalErrorDeg, MaxNormalErrorDeg).
-	 * Failure codes: GEOCACHE_PLUGIN_NOT_ENABLED, GEOCACHE_INVALID_OR_EMPTY, GEOCACHE_RMSE_EXCEEDED, GEOCACHE_MAX_ERROR_EXCEEDED, or NONE.
+	 * Failure codes: GEOCACHE_PLUGIN_NOT_ENABLED, GEOCACHE_INVALID_OR_EMPTY, GEOCACHE_NON_FINITE_VERTICES, GEOCACHE_RMSE_EXCEEDED, GEOCACHE_MAX_ERROR_EXCEEDED, or NONE.
 	 */
 	UFUNCTION(BlueprintCallable, Category = "AgentDataOptics|GeometryCache", meta = (AICallable, AIAccessMode = "Read"))
 	FADOGeometryCacheRmseReport CompareMeshToGeometryCacheOptics(
@@ -607,7 +611,7 @@ public:
 	 * Returns route in {SHIP, FIX_DOWNSTREAM, REJECT_UPSTREAM_REROLL, ESCALATE_BLIND_CRITIC} with exit codes
 	 * {0, 1, 3, 4}. Pass StateFilePath to enforce the deterministic MaxFixIterations cap (default 2).
 	 */
-	UFUNCTION(BlueprintCallable, Category = "AgentDataOptics|Bridge", meta = (AICallable, AIAccessMode = "Execute"))
+	UFUNCTION(BlueprintCallable, Category = "AgentDataOptics|Bridge", meta = (AICallable, AIAccessMode = "Execute", AutoCreateRefTerm = "MeshReportPaths"))
 	FADOEscalationRouteReport RouteDataOpticsEscalation(
 		const TArray<FString>& MeshReportPaths,
 		const FString& UeReportPath = TEXT(""),

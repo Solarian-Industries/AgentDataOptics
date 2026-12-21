@@ -32,7 +32,7 @@ namespace ADO_NS
 {
 	namespace GroomImpl
 	{
-		static bool ReadActualGpuGroomStrandsImpl(
+		inline bool ReadActualGpuGroomStrandsImpl(
 			UPrimitiveComponent* InComp,
 			FActualGpuGroomReadbackData& OutData)
 		{
@@ -264,7 +264,7 @@ namespace ADO_NS
 			return false;
 		}
 
-		static FGroomValidationReport InspectGroomDataOpticsImpl(
+		inline FGroomValidationReport InspectGroomDataOpticsImpl(
 			UPrimitiveComponent* InGroomComp,
 			UPrimitiveComponent* OptionalHeadgearComponent,
 			int32 Resolution,
@@ -305,7 +305,10 @@ namespace ADO_NS
 			{
 				for (const FVector& Pt : GroomData.WorldPoints)
 				{
-					StrandBounds += Pt;
+					if (!Pt.ContainsNaN() && FMath::IsFinite(Pt.X) && FMath::IsFinite(Pt.Y) && FMath::IsFinite(Pt.Z))
+					{
+						StrandBounds += Pt;
+					}
 				}
 			}
 
@@ -382,15 +385,34 @@ namespace ADO_NS
 				for (int32 i = 0; i < GroomData.WorldPoints.Num(); ++i)
 				{
 					const FVector& Pt = GroomData.WorldPoints[i];
-					WorldBounds += Pt;
+					const bool bPtFinite = !Pt.ContainsNaN() && FMath::IsFinite(Pt.X) && FMath::IsFinite(Pt.Y) && FMath::IsFinite(Pt.Z);
+					if (bPtFinite)
+					{
+						WorldBounds += Pt;
+					}
+					else
+					{
+						++Report.ExplodedStrandSegmentCount;
+						continue;
+					}
 					const bool bIsCurveStart = (i == 0) || (GroomData.PointTypes[i] == 1u) || (GroomData.PointUCoords[i] < GroomData.PointUCoords[i - 1]);
 					if (!bIsCurveStart)
 					{
-						const float StepCm = static_cast<float>(FVector::Distance(Pt, GroomData.WorldPoints[i - 1]));
-						Report.MaxStrandStepLengthCm = FMath::Max(Report.MaxStrandStepLengthCm, StepCm);
-						if (StepCm > 25.0f)
+						const FVector& PrevPt = GroomData.WorldPoints[i - 1];
+						const bool bPrevFinite = !PrevPt.ContainsNaN() && FMath::IsFinite(PrevPt.X) && FMath::IsFinite(PrevPt.Y) && FMath::IsFinite(PrevPt.Z);
+						if (!bPrevFinite)
 						{
 							++Report.ExplodedStrandSegmentCount;
+							continue;
+						}
+						const float StepCm = static_cast<float>(FVector::Distance(Pt, PrevPt));
+						if (!FMath::IsFinite(StepCm) || StepCm > 25.0f)
+						{
+							++Report.ExplodedStrandSegmentCount;
+						}
+						if (FMath::IsFinite(StepCm))
+						{
+							Report.MaxStrandStepLengthCm = FMath::Max(Report.MaxStrandStepLengthCm, StepCm);
 						}
 					}
 				}
@@ -417,6 +439,7 @@ namespace ADO_NS
 							for (int32 i = 0; i < GroomData.WorldPoints.Num(); ++i)
 							{
 								const FVector& SP = GroomData.WorldPoints[i];
+								if (SP.ContainsNaN() || !FMath::IsFinite(SP.X) || !FMath::IsFinite(SP.Y) || !FMath::IsFinite(SP.Z)) continue;
 								if (SP.Z < CrownMinZ || FVector::Distance(SP, HelmetCenter) > HelmetMaxRad * 1.45) continue;
 
 								double BestD2 = 1.0e18;
@@ -427,9 +450,16 @@ namespace ADO_NS
 									const int32 I1 = static_cast<int32>(HelmetGeom->Indices[t + 1]);
 									const int32 I2 = static_cast<int32>(HelmetGeom->Indices[t + 2]);
 									if (!HelmetGeom->WorldPositions.IsValidIndex(I0) || !HelmetGeom->WorldPositions.IsValidIndex(I1) || !HelmetGeom->WorldPositions.IsValidIndex(I2)) continue;
+									if ((HelmetGeom->ValidSectionVertexMask.IsValidIndex(I0) && !HelmetGeom->ValidSectionVertexMask[I0]) ||
+										(HelmetGeom->ValidSectionVertexMask.IsValidIndex(I1) && !HelmetGeom->ValidSectionVertexMask[I1]) ||
+										(HelmetGeom->ValidSectionVertexMask.IsValidIndex(I2) && !HelmetGeom->ValidSectionVertexMask[I2]))
+									{
+										continue;
+									}
 									const FVector& P0 = HelmetGeom->WorldPositions[I0];
 									const FVector& P1 = HelmetGeom->WorldPositions[I1];
 									const FVector& P2 = HelmetGeom->WorldPositions[I2];
+									if (P0.ContainsNaN() || P1.ContainsNaN() || P2.ContainsNaN()) continue;
 									const FVector Closest = FMath::ClosestPointOnTriangleToPoint(SP, P0, P1, P2);
 									const double D2 = FVector::DistSquared(SP, Closest);
 									if (D2 < BestD2)
@@ -498,7 +528,7 @@ namespace ADO_NS
 			return Report;
 		}
 
-		static bool InspectGroomAssetImpl(
+		inline bool InspectGroomAssetImpl(
 			UObject* TargetAsset,
 			int32& OutStrandCount,
 			int32& OutVertexCount,

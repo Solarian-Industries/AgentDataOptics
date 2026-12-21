@@ -44,12 +44,6 @@ namespace ADO_NS
 		return true;
 	}
 
-	const FGroomBackendHooks* GetGroomBackend()
-	{
-		FReadScopeLock Lock(OptionalBackendsInternal::GBackendLock);
-		return OptionalBackendsInternal::bHasGroomHooks ? &OptionalBackendsInternal::GGroomHooks : nullptr;
-	}
-
 	bool IsGroomBackendAvailable()
 	{
 #if ADO_WITH_GROOM
@@ -84,12 +78,6 @@ namespace ADO_NS
 		}
 		OutHooks = OptionalBackendsInternal::GGeoCacheHooks;
 		return true;
-	}
-
-	const FGeoCacheBackendHooks* GetGeoCacheBackend()
-	{
-		FReadScopeLock Lock(OptionalBackendsInternal::GBackendLock);
-		return OptionalBackendsInternal::bHasGeoCacheHooks ? &OptionalBackendsInternal::GGeoCacheHooks : nullptr;
 	}
 
 	bool IsGeoCacheBackendAvailable()

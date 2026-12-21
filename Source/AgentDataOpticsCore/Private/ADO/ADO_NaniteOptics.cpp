@@ -6,14 +6,22 @@
 #if ADO_WITH_NANITE_OPTICS
 
 #include "Components/PrimitiveComponent.h"
+#include "Components/SkinnedMeshComponent.h"
 #include "Components/StaticMeshComponent.h"
 #include "Editor.h"
 #include "Engine/NaniteAssemblyData.h"
+#include "Engine/SkeletalMesh.h"
 #include "Engine/StaticMesh.h"
 #include "Engine/World.h"
 #include "EngineUtils.h"
 #include "GameFramework/Actor.h"
 #include "HAL/IConsoleManager.h"
+#include "PrimitiveSceneProxy.h"
+
+#if ADO_WITH_GEOMETRY_COLLECTION
+	#include "GeometryCollection/GeometryCollectionComponent.h"
+	#include "GeometryCollection/GeometryCollectionObject.h"
+#endif
 
 namespace ADO_NS
 {
@@ -24,25 +32,57 @@ namespace ADO_NS
 		const IConsoleVariable* CVarVsm = IConsoleManager::Get().FindConsoleVariable(TEXT("r.Shadow.Virtual.Enable"));
 		Report.bVirtualShadowMapsEnabled = CVarVsm ? (CVarVsm->GetInt() != 0) : true;
 
-		TSet<const UStaticMesh*> AuditedMeshes;
+		TSet<const UObject*> AuditedMeshes;
 		TSet<const UPrimitiveComponent*> AuditedPrims;
 
-		auto AuditStaticMesh = [&](const UStaticMesh* SM, const FString& ContextActor, const FString& ContextComp)
+		auto AuditNaniteAssemblyData = [&](
+			const UObject* MeshAsset,
+			const FMeshNaniteSettings& NS,
+			bool bMeshNaniteEnabled,
+			const FReferenceSkeleton* OptionalRefSkel,
+			const FString& ContextActor,
+			const FString& ContextComp)
 		{
-			if (!SM || AuditedMeshes.Contains(SM)) return;
-			AuditedMeshes.Add(SM);
-			++Report.InspectedStaticMeshCount;
-
-			const FMeshNaniteSettings& NS = SM->GetNaniteSettings();
-			if (!NS.bEnabled || !NS.NaniteAssemblyData.IsValid())
+			if (!MeshAsset || !bMeshNaniteEnabled || !NS.NaniteAssemblyData.IsValid())
 			{
 				return;
 			}
 
+			auto ComputeBoneRefDeterminant = [&](int32 BoneIndex) -> float
+			{
+				if (!OptionalRefSkel || !OptionalRefSkel->IsValidIndex(BoneIndex)) return 1.0f;
+				const TArray<FTransform>& RefPose = OptionalRefSkel->GetRefBonePose();
+				float DetProd = 1.0f;
+				int32 Cur = BoneIndex;
+				int32 Safety = 0;
+				while (Cur != INDEX_NONE && RefPose.IsValidIndex(Cur) && Safety++ < 512)
+				{
+					DetProd *= static_cast<float>(RefPose[Cur].GetDeterminant());
+					const int32 Parent = OptionalRefSkel->GetParentIndex(Cur);
+					if (Parent == Cur) break;
+					Cur = Parent;
+				}
+				return DetProd;
+			};
+
 			for (int32 NodeIdx = 0; NodeIdx < NS.NaniteAssemblyData.Nodes.Num(); ++NodeIdx)
 			{
 				const FNaniteAssemblyNode& Node = NS.NaniteAssemblyData.Nodes[NodeIdx];
-				const float Det = Node.Transform.GetDeterminant();
+				float Det = Node.Transform.GetDeterminant();
+				if (Node.TransformSpace == ENaniteAssemblyNodeTransformSpace::BoneRelative && OptionalRefSkel && Node.BoneInfluences.Num() > 0)
+				{
+					int32 BestBone = Node.BoneInfluences[0].BoneIndex;
+					float BestWeight = Node.BoneInfluences[0].BoneWeight;
+					for (int32 b = 1; b < Node.BoneInfluences.Num(); ++b)
+					{
+						if (Node.BoneInfluences[b].BoneWeight > BestWeight)
+						{
+							BestWeight = Node.BoneInfluences[b].BoneWeight;
+							BestBone = Node.BoneInfluences[b].BoneIndex;
+						}
+					}
+					Det *= ComputeBoneRefDeterminant(BestBone);
+				}
 				if (Det < 0.0f)
 				{
 					++Report.NegativeScaleAssemblyPartCount;
@@ -56,16 +96,34 @@ namespace ADO_NS
 					}
 
 					FNaniteDefectEntry Entry;
-					Entry.ActorOrAssetName = ContextActor.IsEmpty() ? SM->GetPathName() : ContextActor;
-					Entry.ComponentName = ContextComp.IsEmpty() ? SM->GetName() : ContextComp;
+					Entry.ActorOrAssetName = ContextActor.IsEmpty() ? MeshAsset->GetPathName() : ContextActor;
+					Entry.ComponentName = ContextComp.IsEmpty() ? MeshAsset->GetName() : ContextComp;
 					Entry.IssueCode = TEXT("NANITE_ASSEMBLY_NEGATIVE_SCALE_INVERTED_WINDING");
 					Entry.Detail = FString::Printf(
 						TEXT("Nanite Assembly '%s' Node[%d] (%s) has negative determinant (det=%.3f, scale=(%.2f, %.2f, %.2f)): renders inside-out back-faces and corrupted normals in stock UE 5.9."),
-						*SM->GetName(), NodeIdx, *PartName, Det, S.X, S.Y, S.Z);
-					Entry.StockUE59Workaround = TEXT("Pre-mirror the part StaticMesh offline (baking positive scale (1,1,1) with outward normals) instead of negative-scaling the Nanite Assembly node, or apply upstream UE PR #15583.");
+						*MeshAsset->GetName(), NodeIdx, *PartName, Det, S.X, S.Y, S.Z);
+					Entry.StockUE59Workaround = TEXT("Pre-mirror the part mesh offline (baking positive scale (1,1,1) with outward normals) instead of negative-scaling the Nanite Assembly node, or apply upstream UE PR #15583.");
 					Report.Defects.Add(MoveTemp(Entry));
 				}
 			}
+		};
+
+		auto AuditStaticMesh = [&](const UStaticMesh* SM, const FString& ContextActor, const FString& ContextComp)
+		{
+			if (!SM || AuditedMeshes.Contains(SM)) return;
+			AuditedMeshes.Add(SM);
+			++Report.InspectedStaticMeshCount;
+			const FMeshNaniteSettings& NS = SM->GetNaniteSettings();
+			AuditNaniteAssemblyData(SM, NS, SM->IsNaniteEnabled() || NS.bEnabled, nullptr, ContextActor, ContextComp);
+		};
+
+		auto AuditSkeletalMesh = [&](const USkeletalMesh* SkelMesh, const FString& ContextActor, const FString& ContextComp)
+		{
+			if (!SkelMesh || AuditedMeshes.Contains(SkelMesh)) return;
+			AuditedMeshes.Add(SkelMesh);
+			++Report.InspectedStaticMeshCount;
+			const FMeshNaniteSettings& NS = SkelMesh->GetNaniteSettings();
+			AuditNaniteAssemblyData(SkelMesh, NS, SkelMesh->IsNaniteEnabled() || NS.bEnabled, &SkelMesh->GetRefSkeleton(), ContextActor, ContextComp);
 		};
 
 		auto AuditPrimitive = [&](const UPrimitiveComponent* Prim)
@@ -78,13 +136,37 @@ namespace ADO_NS
 			const FString CompName = Prim->GetName();
 
 			bool bIsNanitePrim = false;
+			bool bExplicitlyDisallowed = false;
 			if (const UStaticMeshComponent* SMC = Cast<UStaticMeshComponent>(Prim))
 			{
+				bExplicitlyDisallowed = (SMC->bDisallowNanite != 0) || SMC->IsForceDisableNanite();
 				if (const UStaticMesh* SM = SMC->GetStaticMesh())
 				{
 					AuditStaticMesh(SM, ActorName, CompName);
-					bIsNanitePrim = SM->GetNaniteSettings().bEnabled && !SMC->bDisallowNanite;
+					bIsNanitePrim = (SM->IsNaniteEnabled() || SM->GetNaniteSettings().bEnabled) && !bExplicitlyDisallowed;
 				}
+			}
+			else if (const USkinnedMeshComponent* Skinned = Cast<USkinnedMeshComponent>(Prim))
+			{
+				bExplicitlyDisallowed = Skinned->IsDisallowNanite() || Skinned->IsForceDisableNanite();
+				if (const USkeletalMesh* SkelMesh = Cast<USkeletalMesh>(Skinned->GetSkinnedAsset()))
+				{
+					AuditSkeletalMesh(SkelMesh, ActorName, CompName);
+					bIsNanitePrim = (SkelMesh->IsNaniteEnabled() || SkelMesh->GetNaniteSettings().bEnabled) && !bExplicitlyDisallowed;
+				}
+			}
+#if ADO_WITH_GEOMETRY_COLLECTION
+			else if (const UGeometryCollectionComponent* GCComp = Cast<UGeometryCollectionComponent>(Prim))
+			{
+				if (const UGeometryCollection* RestCol = GCComp->GetRestCollection())
+				{
+					bIsNanitePrim = RestCol->EnableNanite;
+				}
+			}
+#endif
+			if (!bExplicitlyDisallowed && !bIsNanitePrim && Prim->SceneProxy != nullptr && Prim->SceneProxy->IsNaniteMesh())
+			{
+				bIsNanitePrim = true;
 			}
 
 			if (bIsNanitePrim && Prim->CastShadow && Prim->bCastHiddenShadow && (Prim->bOwnerNoSee || Prim->bOnlyOwnerSee))
@@ -117,6 +199,10 @@ namespace ADO_NS
 		{
 			AuditStaticMesh(SM, SM->GetPathName(), SM->GetName());
 		}
+		else if (const USkeletalMesh* SkelMesh = Cast<USkeletalMesh>(ResolvedTarget))
+		{
+			AuditSkeletalMesh(SkelMesh, SkelMesh->GetPathName(), SkelMesh->GetName());
+		}
 		else if (const UPrimitiveComponent* Prim = Cast<UPrimitiveComponent>(ResolvedTarget))
 		{
 			AuditPrimitive(Prim);
@@ -147,7 +233,7 @@ namespace ADO_NS
 		else
 		{
 			Report.FailureCodes.AddUnique(TEXT("NANITE_OPTICS_INVALID_TARGET"));
-			Report.SummaryLog = TEXT("[AgentDataOptics — NaniteOptics] FAIL: Target must be UStaticMesh, UPrimitiveComponent, AActor, UWorld, or null (active Editor world).");
+			Report.SummaryLog = TEXT("[AgentDataOptics — NaniteOptics] FAIL: Target must be UStaticMesh, USkeletalMesh, UPrimitiveComponent, AActor, UWorld, or null (active Editor world).");
 			return Report;
 		}
 

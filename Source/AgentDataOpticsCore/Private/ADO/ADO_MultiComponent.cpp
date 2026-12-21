@@ -108,6 +108,7 @@ namespace ADO_NS
 		// Determine canonical anatomical front & lateral axes (humanoid USkeletalMesh faces +Y, Lateral = +X)
 		FVector CanonicalSideDir = TargetActor->GetActorForwardVector().GetSafeNormal();
 		FVector CanonicalFrontDir = TargetActor->GetActorRightVector().GetSafeNormal();
+		bool bResolvedFallbackSkel = false;
 		for (UPrimitiveComponent* Comp : VisibleComps)
 		{
 			if (USkeletalMeshComponent* SkelC = Cast<USkeletalMeshComponent>(Comp))
@@ -123,15 +124,16 @@ namespace ADO_NS
 					{
 						CanonicalSideDir = Lat;
 						CanonicalFrontDir = FVector::CrossProduct(FVector::UpVector, CanonicalSideDir).GetSafeNormal();
+						break;
 					}
 				}
-				else
+				if (!bResolvedFallbackSkel)
 				{
 					const FQuat Rot = SkelC->GetComponentQuat();
 					CanonicalSideDir = Rot.RotateVector(FVector::ForwardVector).GetSafeNormal();
 					CanonicalFrontDir = Rot.RotateVector(FVector::RightVector).GetSafeNormal();
+					bResolvedFallbackSkel = true;
 				}
-				break;
 			}
 		}
 
@@ -182,6 +184,7 @@ namespace ADO_NS
 
 		int32 WorstViewIdx = INDEX_NONE;
 		int32 WorstViewDefectScore = 0;
+		bool bHasWorstViewDefectWorld = false;
 		FVector WorstViewCamLoc = FVector::ZeroVector;
 		FRotator WorstViewCamRot = FRotator::ZeroRotator;
 		FVector WorstViewDefectWorld = FVector::ZeroVector;
@@ -224,6 +227,7 @@ namespace ADO_NS
 			int32 ViewCrackCount = 0;
 			int32 ViewSeamStepDefectCount = 0;
 			float ViewWorstSeverity = -1.0f;
+			bool bHasViewWorstWorld = false;
 			FVector ViewWorstWorld = FVector::ZeroVector;
 
 			const int32 TotalPx = SafeRes * SafeRes;
@@ -301,7 +305,7 @@ namespace ADO_NS
 						else
 						{
 							int32 AClearVotes = 0, BClearVotes = 0;
-							for (int32 i = 0; i < TotalPx; i += 4)
+							for (int32 i = 0; i < TotalPx; ++i)
 							{
 								const float Da = PerCompAov[a].DepthPixels[i].R;
 								const float Db = PerCompAov[b].DepthPixels[i].R;
@@ -311,11 +315,12 @@ namespace ADO_NS
 									else ++BClearVotes;
 								}
 							}
-							if (AClearVotes > BClearVotes) { OuterIdx = a; InnerIdx = b; }
-							if (AClearVotes + BClearVotes > 0)
+							if (AClearVotes + BClearVotes == 0)
 							{
-								SameRankOrderCache.Add(UnorderedKey, TPair<int32, int32>(InnerIdx, OuterIdx));
+								continue; // No overlap in this view — defer order lock until an overlapping view is seen
 							}
+							if (AClearVotes > BClearVotes) { OuterIdx = a; InnerIdx = b; }
+							SameRankOrderCache.Add(UnorderedKey, TPair<int32, int32>(InnerIdx, OuterIdx));
 						}
 					}
 
@@ -403,6 +408,7 @@ namespace ADO_NS
 								{
 									ViewWorstSeverity = Sev;
 									ViewWorstWorld = UnprojOrtho(x, y, InD);
+									bHasViewWorstWorld = true;
 								}
 							}
 							else if (FMath::Abs(ClearanceMm) <= 0.25f)
@@ -410,6 +416,13 @@ namespace ADO_NS
 								++Metric.CoplanarZFightPixelCount;
 								++ViewZFightCount;
 								ViewDefectMask[Idx] = true;
+								const float Sev = 2.0f;
+								if (Sev > ViewWorstSeverity)
+								{
+									ViewWorstSeverity = Sev;
+									ViewWorstWorld = UnprojOrtho(x, y, 0.5 * (InD + OutD));
+									bHasViewWorstWorld = true;
+								}
 							}
 							else if (ClearanceMm > SafeHoverThresholdMm)
 							{
@@ -421,6 +434,7 @@ namespace ADO_NS
 								{
 									ViewWorstSeverity = Sev;
 									ViewWorstWorld = UnprojOrtho(x, y, OutD);
+									bHasViewWorstWorld = true;
 								}
 							}
 						}
@@ -477,6 +491,7 @@ namespace ADO_NS
 							{
 								ViewWorstSeverity = Sev;
 								ViewWorstWorld = UnprojOrtho(x, y, 0.5 * (Da + Db));
+								bHasViewWorstWorld = true;
 							}
 						}
 
@@ -488,34 +503,101 @@ namespace ADO_NS
 							SeamNormSumMap.FindOrAdd(SeamKey) += Ang;
 							SM.MaxNormalDiscontinuityDeg = FMath::Max(SM.MaxNormalDiscontinuityDeg, Ang);
 						}
+					}
+				}
+			}
 
-						// Detect 1px background slit sandwiched between foreground pixels on opposite sides
-						// (ignores exterior sky pixels at outer silhouette endpoints of watertight seams!)
-						const int32 Adj[4] = { Idx - 1, Idx + 1, Idx - SafeRes, Idx + SafeRes };
-						for (int32 k = 0; k < 4; ++k)
+			// 2b. Dedicated background-pixel pass: detects BOTH partial AND full-width 1px seam cracks sandwiched
+			// between two DIFFERENT rank-0 modular skin components (no double-counting and no false single-mesh pinholes).
+			for (int32 y = 1; y < SafeRes - 1; ++y)
+			{
+				for (int32 x = 1; x < SafeRes - 1; ++x)
+				{
+					const int32 BgIdx = y * SafeRes + x;
+					if (OwnerId[BgIdx] != INDEX_NONE) continue;
+
+					int32 CrackOwnA = INDEX_NONE;
+					int32 CrackOwnB = INDEX_NONE;
+					double CrackDepthCm = 0.0;
+
+					auto TrySpanAxis = [&](int32 StepX, int32 StepY) -> bool
+					{
+						int32 IdxNeg = INDEX_NONE;
+						int32 OwnNeg = INDEX_NONE;
+						int32 DistNeg = 0;
+						for (int32 d = 1; d <= 2; ++d)
 						{
-							const int32 BgIdx = Adj[k];
-							if (!OwnerId.IsValidIndex(BgIdx) || OwnerId[BgIdx] != INDEX_NONE) continue;
-							const int32 BgX = BgIdx % SafeRes;
-							const int32 BgY = BgIdx / SafeRes;
-							const bool bHorizSandwiched = (BgX > 0 && BgX < SafeRes - 1) &&
-								OwnerId[BgIdx - 1] != INDEX_NONE && OwnerId[BgIdx + 1] != INDEX_NONE;
-							const bool bVertSandwiched = (BgY > 0 && BgY < SafeRes - 1) &&
-								OwnerId[BgIdx - SafeRes] != INDEX_NONE && OwnerId[BgIdx + SafeRes] != INDEX_NONE;
-							if (bHorizSandwiched || bVertSandwiched)
+							const int32 nx = x - StepX * d;
+							const int32 ny = y - StepY * d;
+							if (nx < 0 || nx >= SafeRes || ny < 0 || ny >= SafeRes) break;
+							const int32 candIdx = ny * SafeRes + nx;
+							if (OwnerId[candIdx] != INDEX_NONE)
 							{
-								++SM.BackgroundCrackPixelCount;
-								++ViewCrackCount;
-								ViewDefectMask[BgIdx] = true;
-								const float Sev = 250.0f;
-								if (Sev > ViewWorstSeverity)
-								{
-									ViewWorstSeverity = Sev;
-									ViewWorstWorld = UnprojOrtho(x, y, 0.5 * (Da + Db));
-								}
+								IdxNeg = candIdx;
+								OwnNeg = OwnerId[candIdx];
+								DistNeg = d;
 								break;
 							}
 						}
+						if (OwnNeg == INDEX_NONE || LayerRanks[OwnNeg] != 0) return false;
+
+						int32 IdxPos = INDEX_NONE;
+						int32 OwnPos = INDEX_NONE;
+						int32 DistPos = 0;
+						for (int32 d = 1; d <= 2; ++d)
+						{
+							const int32 px = x + StepX * d;
+							const int32 py = y + StepY * d;
+							if (px < 0 || px >= SafeRes || py < 0 || py >= SafeRes) break;
+							const int32 candIdx = py * SafeRes + px;
+							if (OwnerId[candIdx] != INDEX_NONE)
+							{
+								IdxPos = candIdx;
+								OwnPos = OwnerId[candIdx];
+								DistPos = d;
+								break;
+							}
+						}
+						if (OwnPos == INDEX_NONE || OwnPos == OwnNeg || LayerRanks[OwnPos] != 0) return false;
+						if (DistNeg + DistPos > 4) return false;
+
+						const float DL = PerCompAov[OwnNeg].DepthPixels[IdxNeg].R;
+						const float DR = PerCompAov[OwnPos].DepthPixels[IdxPos].R;
+						if (!IsValidFgDepth(DL) || !IsValidFgDepth(DR)) return false;
+						if (FMath::Abs(DL - DR) * 10.0f > 60.0f) return false;
+						CrackOwnA = FMath::Min(OwnNeg, OwnPos);
+						CrackOwnB = FMath::Max(OwnNeg, OwnPos);
+						CrackDepthCm = 0.5 * (static_cast<double>(DL) + static_cast<double>(DR));
+						return true;
+					};
+
+					if (!TrySpanAxis(1, 0))
+					{
+						TrySpanAxis(0, 1);
+					}
+					if (CrackOwnA == INDEX_NONE) continue;
+
+					const TPair<int32, int32> SeamKey(CrackOwnA, CrackOwnB);
+					FModularSeamMetric& SM = SeamMetricMap.FindOrAdd(SeamKey);
+					if (SM.ComponentA.IsEmpty())
+					{
+						SM.ComponentA = VisibleComps[CrackOwnA]->GetName();
+						SM.ComponentB = VisibleComps[CrackOwnB]->GetName();
+					}
+					++SM.BackgroundCrackPixelCount;
+					++ViewCrackCount;
+					ViewDefectMask[BgIdx] = true;
+					const FVector CrackWorld = UnprojOrtho(x, y, CrackDepthCm);
+					if (SM.WorstSeamWorldLocation.IsNearlyZero())
+					{
+						SM.WorstSeamWorldLocation = CrackWorld;
+					}
+					const float Sev = 250.0f;
+					if (Sev > ViewWorstSeverity)
+					{
+						ViewWorstSeverity = Sev;
+						ViewWorstWorld = CrackWorld;
+						bHasViewWorstWorld = true;
 					}
 				}
 			}
@@ -528,6 +610,7 @@ namespace ADO_NS
 				WorstViewCamLoc = CamLoc;
 				WorstViewCamRot = CamRot;
 				WorstViewDefectWorld = ViewWorstWorld;
+				bHasWorstViewDefectWorld = bHasViewWorstWorld;
 				WorstCompositeAov = CompAllAov;
 				WorstDefectMask = ViewDefectMask;
 				WorstHoverMask = ViewHoverMask;
@@ -577,15 +660,18 @@ namespace ADO_NS
 		for (auto& KV : SeamMetricMap)
 		{
 			FModularSeamMetric& SM = KV.Value;
-			if (SM.BoundaryPixelCount <= 0) continue;
+			if (SM.BoundaryPixelCount <= 0 && SM.BackgroundCrackPixelCount <= 0) continue;
 			if (TArray<float>* Steps = SeamStepSamplesMap.Find(KV.Key))
 			{
 				Steps->Sort();
 				SM.P95DepthStepMm = QuantileSorted(*Steps, 0.95f);
 			}
-			if (const double* NormSum = SeamNormSumMap.Find(KV.Key))
+			if (SM.BoundaryPixelCount > 0)
 			{
-				SM.MeanNormalDiscontinuityDeg = static_cast<float>(*NormSum / static_cast<double>(SM.BoundaryPixelCount));
+				if (const double* NormSum = SeamNormSumMap.Find(KV.Key))
+				{
+					SM.MeanNormalDiscontinuityDeg = static_cast<float>(*NormSum / static_cast<double>(SM.BoundaryPixelCount));
+				}
 			}
 			Report.TotalModularSeamCrackPixels += SM.BackgroundCrackPixelCount;
 			Report.WorstModularSeamStepMm = FMath::Max(Report.WorstModularSeamStepMm, SM.P95DepthStepMm);
@@ -657,7 +743,7 @@ namespace ADO_NS
 					Report.WorstDefectStripPngPath = FPaths::ConvertRelativePathToFull(WorstPngPath);
 				}
 
-				if (!WorstViewDefectWorld.IsNearlyZero())
+				if (bHasWorstViewDefectWorld)
 				{
 					const FString ZoomPngPath = FPaths::Combine(BaseDir, FString::Printf(TEXT("%s_worst_zoom_%s.png"), *BaseStem, SphereViews[WorstViewIdx].Name));
 					const FVector ZoomOutDir = SphereViews[WorstViewIdx].OutDir;

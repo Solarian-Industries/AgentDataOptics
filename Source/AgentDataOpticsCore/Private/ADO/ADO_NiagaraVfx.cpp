@@ -69,7 +69,7 @@ namespace ADO_NS
 			{
 				return;
 			}
-			FScopedIntCVarOverrides ScopedNiagaraCVars(/*bInFlushBeforeAndAfter=*/false);
+			FScopedIntCVarOverrides ScopedNiagaraCVars(/*bInFlushBeforeAndAfter=*/true);
 			ScopedNiagaraCVars.OverrideIntIf(TEXT("fx.Niagara.ForceWaitForCompilationOnActivate"), 0, 1);
 			ScopedNiagaraCVars.OverrideIntIfNotEqual(TEXT("r.PSOPrecaching"), 0);
 			const bool bPrevAutoActivate = Comp->bAutoActivate;
@@ -101,7 +101,7 @@ namespace ADO_NS
 
 			if (bInitialWarmup)
 			{
-				FScopedIntCVarOverrides ScopedWarmupCVars(/*bInFlushBeforeAndAfter=*/false);
+				FScopedIntCVarOverrides ScopedWarmupCVars(/*bInFlushBeforeAndAfter=*/true);
 				ScopedWarmupCVars.OverrideIntIf(TEXT("fx.Niagara.ForceWaitForCompilationOnActivate"), 0, 1);
 				ScopedWarmupCVars.OverrideIntIfNotEqual(TEXT("r.PSOPrecaching"), 0);
 
@@ -163,12 +163,25 @@ namespace ADO_NS
 
 		bool bSavedForceSolo = false;
 		const bool bHasForceSoloState = bIsNiagaraLike && NiagaraVfxInternal::TryReflectiveBoolGetter(VfxComponent, TEXT("GetForceSolo"), bSavedForceSolo);
+		bool bSavedPaused = false;
+		const bool bHasPausedState = bIsNiagaraLike && NiagaraVfxInternal::TryReflectiveBoolGetter(VfxComponent, TEXT("IsPaused"), bSavedPaused);
+		const bool bSavedTickEnabled = VfxComponent->IsComponentTickEnabled();
 		ON_SCOPE_EXIT
 		{
 			if (bHasForceSoloState && !bSavedForceSolo)
 			{
 				NiagaraVfxInternal::TryReflectiveBoolCall(VfxComponent, TEXT("SetForceSolo"), false);
 			}
+			if (bHasPausedState && bSavedPaused)
+			{
+				NiagaraVfxInternal::TryReflectiveBoolCall(VfxComponent, TEXT("SetPaused"), true);
+			}
+			VfxComponent->SetComponentTickEnabled(bSavedTickEnabled);
+			if (UWorld* RestoreW = VfxComponent->GetWorld())
+			{
+				RestoreW->SendAllEndOfFrameUpdates();
+			}
+			FlushRenderingCommands();
 		};
 
 		// Warm up live Niagara simulation (~0.33s across 10 ticks so both looping fountains and short bursts peak cleanly)
@@ -184,18 +197,20 @@ namespace ADO_NS
 			? Bounds.GetSize().Size()
 			: 0.0;
 		const bool bFiniteBounds = Bounds.IsValid && !Bounds.Min.ContainsNaN() && !Bounds.Max.ContainsNaN() &&
-			FMath::IsFinite(RawSpanD) && !Bounds.GetCenter().ContainsNaN() &&
+			FMath::IsFinite(RawSpanD) && RawSpanD <= static_cast<double>(FLT_MAX * 0.5f) && !Bounds.GetCenter().ContainsNaN() &&
 			FMath::IsFinite(Bounds.GetCenter().X) && FMath::IsFinite(Bounds.GetCenter().Y) && FMath::IsFinite(Bounds.GetCenter().Z);
-		Report.BoundsSpanCm = bFiniteBounds ? static_cast<float>(RawSpanD) : (Bounds.IsValid ? static_cast<float>(RawSpanD) : 0.0f);
-		Report.bDetectedBoundsExplosion = (!FMath::IsFinite(Report.BoundsSpanCm) || !bFiniteBounds || Report.BoundsSpanCm > MaxAllowedBoundsSpanCm);
+		// Report finite sentinel (-1.0f) when bounds contain NaN/Inf so BoundsSpanCm is never misleadingly 0.0 or unserializable +Inf
+		Report.BoundsSpanCm = bFiniteBounds ? static_cast<float>(RawSpanD) : (Bounds.IsValid ? -1.0f : 0.0f);
+		Report.bDetectedBoundsExplosion = (!bFiniteBounds || !FMath::IsFinite(Report.BoundsSpanCm) || Report.BoundsSpanCm < 0.0f || Report.BoundsSpanCm > MaxAllowedBoundsSpanCm);
 
 		const FVector CompLoc = VfxComponent->GetComponentLocation();
 		const FVector SafeFallbackCenter = (!CompLoc.ContainsNaN() && FMath::IsFinite(CompLoc.X) && FMath::IsFinite(CompLoc.Y) && FMath::IsFinite(CompLoc.Z))
 			? CompLoc
 			: FVector::ZeroVector;
 		const FVector Center = (bFiniteBounds && RawSpanD > 1.0 && RawSpanD <= MaxAllowedBoundsSpanCm) ? Bounds.GetCenter() : SafeFallbackCenter;
-		const float SafeSpan = (bFiniteBounds && FMath::IsFinite(Report.BoundsSpanCm))
-			? FMath::Clamp(Report.BoundsSpanCm, 80.0f, 1500.0f)
+		const float MaxFrameSpan = FMath::Max(1500.0f, MaxAllowedBoundsSpanCm);
+		const float SafeSpan = (bFiniteBounds && FMath::IsFinite(Report.BoundsSpanCm) && Report.BoundsSpanCm > 0.0f)
+			? FMath::Clamp(Report.BoundsSpanCm, 80.0f, MaxFrameSpan)
 			: 200.0f;
 		const FVector CamLoc = Center + FVector(0.0, SafeSpan * 1.9, SafeSpan * 0.25);
 		const FRotator CamRot = (Center - CamLoc).Rotation();
@@ -203,10 +218,11 @@ namespace ADO_NS
 		// UE 5.9 Stateless/Lightweight Niagara emitters defer GPU compute dispatch until main-viewport OnPreInitViews,
 		// which USceneCaptureComponent2D skips. Temporarily raising CPUThreshold forces synchronous CPU-to-GPU buffer
 		// population inside GetDataBuffer so Stateless emitters render identically in offscreen SceneCaptures!
-		FScopedIntCVarOverrides ScopedStatelessCVars(/*bInFlushBeforeAndAfter=*/false);
+		FScopedIntCVarOverrides ScopedStatelessCVars(/*bInFlushBeforeAndAfter=*/true);
 		ScopedStatelessCVars.OverrideIntIfLess(TEXT("fx.NiagaraStateless.ComputeManager.CPUThreshold"), 100000);
 
 		FAovFrame BgAov, VfxAov0, VfxAov1;
+		bool bGpuCaptureFailed = false;
 		if (Session.HasHardwareRhi())
 		{
 			// Flush sprite/ribbon/mesh material shader compilation & PSOs on cold-start first Niagara capture
@@ -216,9 +232,12 @@ namespace ADO_NS
 			HdrFlags.bWarmupVirtualTextures = false;
 
 			// Capture background with empty ShowOnlyList (never toggle SetVisibility(false), which can cull/reset Niagara!)
-			Session.CaptureHdrPassWithShowFlags({}, CamLoc, CamRot, /*bOrtho=*/false, 45.0f, HdrFlags, BgAov.HdrColorPixels);
-
-			if (bEmitterActiveAndVisible)
+			const bool bGotBg = Session.CaptureHdrPassWithShowFlags({}, CamLoc, CamRot, /*bOrtho=*/false, 45.0f, HdrFlags, BgAov.HdrColorPixels);
+			if (!bGotBg)
+			{
+				bGpuCaptureFailed = true;
+			}
+			else if (bEmitterActiveAndVisible)
 			{
 				// Warm up 2 frames so GPU compute sim emitters & sprite PSOs dispatch before reading VfxAov0
 				Session.WarmupVirtualTextures({ VfxComponent }, CamLoc, CamRot, /*bOrtho=*/false, 45.0f, 2);
@@ -227,7 +246,7 @@ namespace ADO_NS
 					NiagaraVfxInternal::TryAdvanceNiagaraSimulation(VfxComponent, 2, 0.033f, /*bInitialWarmup=*/false);
 				}
 				Session.PrepareFrameForComponents({ VfxComponent });
-				Session.CaptureHdrPassWithShowFlags({ VfxComponent }, CamLoc, CamRot, /*bOrtho=*/false, 45.0f, HdrFlags, VfxAov0.HdrColorPixels);
+				const bool bGot0 = Session.CaptureHdrPassWithShowFlags({ VfxComponent }, CamLoc, CamRot, /*bOrtho=*/false, 45.0f, HdrFlags, VfxAov0.HdrColorPixels);
 
 				if (bIsNiagaraLike)
 				{
@@ -237,7 +256,11 @@ namespace ADO_NS
 				{
 					VfxComponent->TickComponent(0.05f, LEVELTICK_All, nullptr);
 				}
-				Session.CaptureHdrPassWithShowFlags({ VfxComponent }, CamLoc, CamRot, /*bOrtho=*/false, 45.0f, HdrFlags, VfxAov1.HdrColorPixels);
+				const bool bGot1 = Session.CaptureHdrPassWithShowFlags({ VfxComponent }, CamLoc, CamRot, /*bOrtho=*/false, 45.0f, HdrFlags, VfxAov1.HdrColorPixels);
+				if (!bGot0 || !bGot1)
+				{
+					bGpuCaptureFailed = true;
+				}
 			}
 			else
 			{
@@ -262,41 +285,44 @@ namespace ADO_NS
 		double TemporalSqSum = 0.0;
 		int32 TemporalCount = 0;
 
-		if (VfxAov0.HdrColorPixels.Num() == TotalPx)
+		if (!bGpuCaptureFailed && bEmitterActiveAndVisible && VfxAov0.HdrColorPixels.Num() == TotalPx)
 		{
+			const bool bHasBg = (BgAov.HdrColorPixels.Num() == TotalPx);
+			const bool bHasAov1 = (VfxAov1.HdrColorPixels.Num() == TotalPx);
 			for (int32 i = 0; i < TotalPx; ++i)
 			{
-				const bool bHasC1 = VfxAov1.HdrColorPixels.IsValidIndex(i);
-				bool bC1Finite = true;
-				if (bHasC1)
-				{
-					const FLinearColor& C1 = VfxAov1.HdrColorPixels[i];
-					if (!FMath::IsFinite(C1.R) || !FMath::IsFinite(C1.G) || !FMath::IsFinite(C1.B))
-					{
-						++Report.NanOrInfPixelCount;
-						bC1Finite = false;
-					}
-				}
+				const FLinearColor Bg = bHasBg ? BgAov.HdrColorPixels[i] : FLinearColor::Black;
+				const bool bBgFinite = FMath::IsFinite(Bg.R) && FMath::IsFinite(Bg.G) && FMath::IsFinite(Bg.B);
+				const FLinearColor SafeBg = bBgFinite ? Bg : FLinearColor::Black;
+
 				const FLinearColor& C0 = VfxAov0.HdrColorPixels[i];
-				if (!FMath::IsFinite(C0.R) || !FMath::IsFinite(C0.G) || !FMath::IsFinite(C0.B))
+				const bool bC0Finite = FMath::IsFinite(C0.R) && FMath::IsFinite(C0.G) && FMath::IsFinite(C0.B);
+				const FLinearColor C1 = bHasAov1 ? VfxAov1.HdrColorPixels[i] : C0;
+				const bool bC1Finite = !bHasAov1 || (FMath::IsFinite(C1.R) && FMath::IsFinite(C1.G) && FMath::IsFinite(C1.B));
+
+				// Count at most 1 NaN/Inf per pixel across the two passes (and ignore NaNs already present in empty background sky)
+				if ((!bC0Finite || !bC1Finite) && bBgFinite)
 				{
 					++Report.NanOrInfPixelCount;
 					continue;
 				}
-				const FLinearColor Bg = BgAov.HdrColorPixels.IsValidIndex(i) ? BgAov.HdrColorPixels[i] : FLinearColor::Black;
-				const float Diff = FMath::Abs(C0.R - Bg.R) + FMath::Abs(C0.G - Bg.G) + FMath::Abs(C0.B - Bg.B);
-				if (Diff > 0.03f)
+				if (!bC0Finite && !bC1Finite) continue;
+
+				const float Diff0 = bC0Finite ? (FMath::Abs(C0.R - SafeBg.R) + FMath::Abs(C0.G - SafeBg.G) + FMath::Abs(C0.B - SafeBg.B)) : 0.0f;
+				const float Diff1 = (bHasAov1 && bC1Finite) ? (FMath::Abs(C1.R - SafeBg.R) + FMath::Abs(C1.G - SafeBg.G) + FMath::Abs(C1.B - SafeBg.B)) : 0.0f;
+				if (Diff0 > 0.03f || Diff1 > 0.03f)
 				{
 					++ActivePx;
-					const float Lum = LinearLuminance(C0);
-					Report.PeakHdrLuminance = FMath::Max(Report.PeakHdrLuminance, Lum);
-					if (Lum > MaxAllowedPeakHdrLuminance * 0.5f)
+					const float Lum0 = bC0Finite ? LinearLuminance(C0) : 0.0f;
+					const float Lum1 = (bHasAov1 && bC1Finite) ? LinearLuminance(C1) : 0.0f;
+					const float PeakPxLum = FMath::Max(Lum0, Lum1);
+					Report.PeakHdrLuminance = FMath::Max(Report.PeakHdrLuminance, PeakPxLum);
+					if (PeakPxLum > MaxAllowedPeakHdrLuminance * 0.5f)
 					{
 						++OverbrightPx;
 					}
-					if (bHasC1 && bC1Finite)
+					if (bHasAov1 && bC0Finite && bC1Finite)
 					{
-						const FLinearColor& C1 = VfxAov1.HdrColorPixels[i];
 						const double dR = C1.R - C0.R, dG = C1.G - C0.G, dB = C1.B - C0.B;
 						TemporalSqSum += (dR * dR + dG * dG + dB * dB) / 3.0;
 						++TemporalCount;
@@ -304,7 +330,7 @@ namespace ADO_NS
 				}
 			}
 		}
-		else if (VfxAov0.DepthPixels.Num() == TotalPx)
+		else if (!bGpuCaptureFailed && VfxAov0.DepthPixels.Num() == TotalPx)
 		{
 			const float MaxFg = SafeSpan * 6.0f;
 			for (int32 i = 0; i < TotalPx; ++i)
@@ -326,7 +352,8 @@ namespace ADO_NS
 		Report.bDetectedOverbrightBlowout = (Report.PeakHdrLuminance > MaxAllowedPeakHdrLuminance || Report.OverbrightPixelRatio > MaxAllowedOverbrightRatio);
 		Report.bDetectedInvisibleOrDeadEmitter = (Report.bUsedHardwareRhi && ActivePx == 0) || (!Report.bUsedHardwareRhi && Report.BoundsSpanCm < 0.1f && ActivePx == 0);
 
-		if (Report.bDetectedNanOrInfPixels) Report.FailureCode = TEXT("VFX_NAN_OR_INF_SHADER_EXPLOSION");
+		if (bGpuCaptureFailed) Report.FailureCode = TEXT("VFX_CAPTURE_FAILED");
+		else if (Report.bDetectedNanOrInfPixels) Report.FailureCode = TEXT("VFX_NAN_OR_INF_SHADER_EXPLOSION");
 		else if (Report.bDetectedBoundsExplosion) Report.FailureCode = TEXT("VFX_BOUNDS_EXPLOSION");
 		else if (Report.bDetectedInvisibleOrDeadEmitter) Report.FailureCode = TEXT("VFX_INVISIBLE_OR_DEAD_EMITTER");
 		else if (Report.bDetectedOverbrightBlowout) Report.FailureCode = TEXT("VFX_HDR_BLOOM_BLOWOUT");

@@ -97,10 +97,10 @@ bool FADOGeometryCacheRmseTest::RunTest(const FString& Parameters)
 		BaseComp->NotifyMeshUpdated();
 	}
 
-	TStrongObjectPtr<UGeometryCache> Cache(NewObject<UGeometryCache>(GetTransientPackage(), TEXT("ADO_TestGeoCache"), RF_Transient));
-	UGeometryCacheCodecV1* Codec = NewObject<UGeometryCacheCodecV1>(Cache.Get(), TEXT("ADO_TestCodecV1"), RF_Transient);
+	TStrongObjectPtr<UGeometryCache> Cache(NewObject<UGeometryCache>(GetTransientPackage(), NAME_None, RF_Transient));
+	UGeometryCacheCodecV1* Codec = NewObject<UGeometryCacheCodecV1>(Cache.Get(), NAME_None, RF_Transient);
 	Codec->InitializeEncoder(0.001f, 16);
-	UGeometryCacheTrackStreamable* Track = NewObject<UGeometryCacheTrackStreamable>(Cache.Get(), TEXT("Track0"), RF_Transient);
+	UGeometryCacheTrackStreamable* Track = NewObject<UGeometryCacheTrackStreamable>(Cache.Get(), NAME_None, RF_Transient);
 	Track->BeginCoding(Codec, false, false, false);
 
 	FGeometryCacheMeshData SampleData;

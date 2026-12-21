@@ -182,8 +182,11 @@ def run_suite() -> None:
             generated_pngs.append(str(p_mesh))
         record(
             "02_mesh_gpu_gbuffer_and_strip",
-            bool(mstamp.captured_gbuffer_aovs) and mstamp.gbuffer_target_foreground_pixel_count > 500 and _png_ok(p_mesh),
-            f"gbuf={mstamp.captured_gbuffer_aovs} fg_px={mstamp.gbuffer_target_foreground_pixel_count} baseLum={mstamp.gbuffer_base_color_mean_luminance:.3f} png={_png_ok(p_mesh)}",
+            bool(mstamp.captured_gbuffer_aovs)
+            and (not bool(mstamp.gbuffer_fallback_material_detected))
+            and mstamp.gbuffer_target_foreground_pixel_count > 500
+            and _png_ok(p_mesh),
+            f"gbuf={mstamp.captured_gbuffer_aovs} fallback={mstamp.gbuffer_fallback_material_detected} fg_px={mstamp.gbuffer_target_foreground_pixel_count} baseLum={mstamp.gbuffer_base_color_mean_luminance:.3f} png={_png_ok(p_mesh)}",
         )
 
         # 3. Garment Fit (Snug PASS, Floating FAIL, Multi-Layer Coat over Inner Tunic) + Tailor's Cutaway PNGs
@@ -223,9 +226,11 @@ def run_suite() -> None:
         record(
             "03c_garment_fit_multilayer_support",
             (rep_coat_multi.support_surface_component_count == 2)
+            and (not bool(rep_coat_alone.passed))
+            and bool(rep_coat_multi.passed)
             and (rep_coat_multi.shoulder_support_p90_mm + 5.0 < rep_coat_alone.shoulder_support_p90_mm)
             and _png_ok(p_multi),
-            f"supportComps={rep_coat_multi.support_surface_component_count} aloneShP90={rep_coat_alone.shoulder_support_p90_mm:.1f}mm vs multiShP90={rep_coat_multi.shoulder_support_p90_mm:.1f}mm passed={rep_coat_multi.passed}",
+            f"supportComps={rep_coat_multi.support_surface_component_count} alonePassed={rep_coat_alone.passed}(shP90={rep_coat_alone.shoulder_support_p90_mm:.1f}mm) vs multiPassed={rep_coat_multi.passed}(shP90={rep_coat_multi.shoulder_support_p90_mm:.1f}mm)",
         )
 
         # 4. 3D Mirrored Surface Symmetry + 512px 4-view Glossy Face ROI Matcap PNG
@@ -261,7 +266,7 @@ def run_suite() -> None:
         coal_s = _spawn_static_mesh(actor_sub, "/Engine/BasicShapes/Sphere.Sphere", base + unreal.Vector(0.0, 900.0, 120.0), unreal.Vector(1.0, 1.0, 1.0), "ADO_CoalTrap")
         snow_s = _spawn_static_mesh(actor_sub, "/Engine/BasicShapes/Sphere.Sphere", base + unreal.Vector(0.0, 1250.0, 120.0), unreal.Vector(1.0, 1.0, 1.0), "ADO_SnowTrap")
         spawned.extend([coal_s, snow_s])
-        coal_mat = unreal.new_object(unreal.Material, outer=world, name="M_ADO_LiveCoalTrap_Transient")
+        coal_mat = unreal.new_object(unreal.Material)
         c_const = unreal.MaterialEditingLibrary.create_material_expression(coal_mat, unreal.MaterialExpressionConstant3Vector, -250, 0)
         c_const.set_editor_property("constant", unreal.LinearColor(0.002, 0.002, 0.002, 1.0))
         unreal.MaterialEditingLibrary.connect_material_property(c_const, "", unreal.MaterialProperty.MP_BASE_COLOR)
@@ -348,7 +353,7 @@ def run_suite() -> None:
         )
 
         # 7b. Live UCanvasPanel -> UBorder -> UTextBlock via FWidgetRenderer (passes in Editor mode, safe-guards in Commandlet mode)
-        w_canvas = unreal.new_object(unreal.CanvasPanel, outer=world)
+        w_canvas = unreal.new_object(unreal.CanvasPanel)
         w_border = unreal.new_object(unreal.Border, outer=w_canvas)
         w_border.set_brush_color(unreal.LinearColor(0.015, 0.018, 0.028, 0.96))
         w_border.set_padding(unreal.Margin(12.0, 8.0, 12.0, 8.0))
@@ -366,10 +371,13 @@ def run_suite() -> None:
         hrep_live = ado.run_umg_widget_data_optics(w_canvas, 1920, 540, 0.005, 3.0, p_hud_live.as_posix())
         if _png_ok(p_hud_live):
             generated_pngs.append(str(p_hud_live))
-        is_commandlet_mode = (os.environ.get("ADO_LIVE_TEST_MODE", "").lower() == "commandlet") or (
-            os.environ.get("ADO_LIVE_TEST_QUIT_EDITOR") != "1"
-        )
-        live_widget_ok = (bool(hrep_live.passed) and hrep_live.active_ui_pixel_count > 1000 and _png_ok(p_hud_live)) or (
+        is_commandlet_mode = os.environ.get("ADO_LIVE_TEST_MODE", "").lower() == "commandlet"
+        live_widget_ok = (
+            bool(hrep_live.passed)
+            and hrep_live.active_ui_pixel_count > 1000
+            and hrep_live.internal_text_wcag_contrast_p10 >= 3.0
+            and _png_ok(p_hud_live)
+        ) or (
             is_commandlet_mode and hrep_live.failure_code == "HUD_REQUIRES_SLATE_APPLICATION"
         )
         record(
@@ -441,7 +449,7 @@ def run_suite() -> None:
                 generated_pngs.append(str(p_vfx))
             record(
                 "08_niagara_vfx_gpu_differential",
-                bool(vrep.used_hardware_rhi) and (not bool(vrep.detected_nan_or_inf_pixels)) and vrep.differential_active_pixel_count > 100 and _png_ok(p_vfx),
+                bool(vrep.used_hardware_rhi) and bool(vrep.passed) and (not bool(vrep.detected_nan_or_inf_pixels)) and vrep.differential_active_pixel_count > 100 and _png_ok(p_vfx),
                 f"hwRHI={vrep.used_hardware_rhi} diffPx={vrep.differential_active_pixel_count} peakHdr={vrep.peak_hdr_luminance:.2f} passed={vrep.passed} code={vrep.failure_code}",
             )
 
@@ -469,7 +477,7 @@ def run_suite() -> None:
                 generated_pngs.append(str(fp))
         record(
             "09_mesh_four_angle_gpu",
-            bool(four_rep.used_hardware_rhi) and four_rep.evaluated_view_count == 4 and all(_png_ok(fp) for fp in four_paths),
+            bool(four_rep.used_hardware_rhi) and bool(four_rep.passed) and four_rep.evaluated_view_count == 4 and all(_png_ok(fp) for fp in four_paths),
             f"hwRHI={four_rep.used_hardware_rhi} views={four_rep.evaluated_view_count} worst={four_rep.worst_view_name} passed={four_rep.passed}",
         )
 

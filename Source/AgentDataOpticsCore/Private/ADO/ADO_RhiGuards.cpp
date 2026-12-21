@@ -367,9 +367,21 @@ namespace ADO_NS
 								{
 									Req.IdxRhiBuffer = IdxBuf;
 									Req.IdxBufferBytes = IdxBuf->GetSize();
-									Req.IdxElemBytes = (IdxBuf->GetStride() == 4u || (Sec.TotalIndexCount > 0 && IdxBuf->GetSize() >= Sec.TotalIndexCount * 4u))
-										? 4u
-										: ContainerElemBytes;
+									const uint32 BufStride = IdxBuf->GetStride();
+									if (BufStride == 2u)
+									{
+										Req.IdxElemBytes = 2u;
+									}
+									else if (BufStride == 4u)
+									{
+										Req.IdxElemBytes = 4u;
+									}
+									else
+									{
+										Req.IdxElemBytes = (ContainerElemBytes == 4u || (ContainerElemBytes == 0u && Sec.TotalIndexCount > 0 && IdxBuf->GetSize() >= Sec.TotalIndexCount * 4u))
+											? 4u
+											: 2u;
+									}
 								}
 							}
 							SectionRequests.Add(Req);
@@ -391,8 +403,8 @@ namespace ADO_NS
 
 				for (const FSectionReadbackRequest& Req : SectionRequests)
 				{
-					QueueUniqueBufferCopy(Req.PosRhiBuffer, Req.PosBufferBytes, TEXT("ADO_SkinPosRB"), ERHIAccess::SRVMask);
-					QueueUniqueBufferCopy(Req.TanRhiBuffer, Req.TanBufferBytes, TEXT("ADO_SkinTanRB"), ERHIAccess::SRVMask);
+					QueueUniqueBufferCopy(Req.PosRhiBuffer, Req.PosBufferBytes, TEXT("ADO_SkinPosRB"), ERHIAccess::VertexOrIndexBuffer | ERHIAccess::SRVMask);
+					QueueUniqueBufferCopy(Req.TanRhiBuffer, Req.TanBufferBytes, TEXT("ADO_SkinTanRB"), ERHIAccess::VertexOrIndexBuffer | ERHIAccess::SRVMask);
 					QueueUniqueBufferCopy(Req.IdxRhiBuffer, Req.IdxBufferBytes, TEXT("ADO_SkinIdxRB"), ERHIAccess::VertexOrIndexBuffer | ERHIAccess::SRVMask);
 				}
 
@@ -525,10 +537,20 @@ namespace ADO_NS
 		}
 		else
 		{
+			TSet<FRHIBuffer*> BuffersWithValidSectionRanges;
+			for (const FSectionReadbackRequest& Req : SectionRequests)
+			{
+				if (Req.IdxRhiBuffer && Req.NumPrimitives > 0)
+				{
+					BuffersWithValidSectionRanges.Add(Req.IdxRhiBuffer);
+				}
+			}
+
 			TSet<FRHIBuffer*> UnpackedFullBuffers;
 			for (const FSectionReadbackRequest& Req : SectionRequests)
 			{
 				if (!Req.IdxRhiBuffer) continue;
+				if (UnpackedFullBuffers.Contains(Req.IdxRhiBuffer)) continue;
 				const TArray<uint8>* RawIdxBytes = CopiedBufferBytes.Find(Req.IdxRhiBuffer);
 				if (!RawIdxBytes || RawIdxBytes->Num() < static_cast<int32>(Req.IdxElemBytes * 3u)) continue;
 				const uint32 MaxIndicesInBuf = static_cast<uint32>(RawIdxBytes->Num()) / FMath::Max(Req.IdxElemBytes, 2u);
@@ -539,8 +561,9 @@ namespace ADO_NS
 					FirstIdx = Req.IndexBaseIndex;
 					EndIdx = Req.IndexBaseIndex + Req.NumPrimitives * 3u;
 				}
-				else if (UnpackedFullBuffers.Contains(Req.IdxRhiBuffer))
+				else if (Req.NumPrimitives == 0 && BuffersWithValidSectionRanges.Contains(Req.IdxRhiBuffer))
 				{
+					// Empty/disabled section sharing a buffer with populated sections: do not re-unpack the entire buffer.
 					continue;
 				}
 				else
@@ -1031,6 +1054,68 @@ namespace ADO_NS
 		return 0;
 	}
 
+	void ExpandShowOnlyComponentsForGeometryCollections(
+		UWorld* World,
+		const TArray<UPrimitiveComponent*>& InComps,
+		TArray<UPrimitiveComponent*>& OutExpandedComps,
+		bool bIncludeTransientGcActors)
+	{
+		OutExpandedComps.Reset(InComps.Num());
+		bool bHasGeometryCollection = false;
+		TSet<ULevel*> GcLevels;
+		for (UPrimitiveComponent* C : InComps)
+		{
+			if (!C) continue;
+			OutExpandedComps.AddUnique(C);
+#if ADO_WITH_GEOMETRY_COLLECTION
+			if (UGeometryCollectionComponent* GCComp = Cast<UGeometryCollectionComponent>(C))
+			{
+				bHasGeometryCollection = true;
+				if (ULevel* Lvl = GCComp->GetComponentLevel())
+				{
+					GcLevels.Add(Lvl);
+				}
+				TArray<USceneComponent*> AttachedChildren;
+				GCComp->GetChildrenComponents(true, AttachedChildren);
+				for (USceneComponent* Child : AttachedChildren)
+				{
+					if (UPrimitiveComponent* ChildPrim = Cast<UPrimitiveComponent>(Child))
+					{
+						if (ChildPrim->IsVisible())
+						{
+							OutExpandedComps.AddUnique(ChildPrim);
+						}
+					}
+				}
+			}
+#endif
+		}
+#if ADO_WITH_GEOMETRY_COLLECTION
+		if (bHasGeometryCollection && World)
+		{
+			for (TActorIterator<AActor> It(World); It; ++It)
+			{
+				AActor* Act = *It;
+				if (!Act) continue;
+				const FString ClsName = Act->GetClass()->GetName();
+				const bool bIsIsmPool = ClsName.Contains(TEXT("ISMPool")) && (GcLevels.IsEmpty() || GcLevels.Contains(Act->GetLevel()));
+				const bool bIsTransientGc = bIncludeTransientGcActors && ClsName.Contains(TEXT("GeometryCollection"));
+				if (bIsIsmPool || bIsTransientGc)
+				{
+					TInlineComponentArray<UPrimitiveComponent*> PoolPrims(Act);
+					for (UPrimitiveComponent* Prim : PoolPrims)
+					{
+						if (Prim && Prim->IsVisible())
+						{
+							OutExpandedComps.AddUnique(Prim);
+						}
+					}
+				}
+			}
+		}
+#endif
+	}
+
 	namespace ScopedCVarInternal
 	{
 		static volatile int32 GNextScopeTagId = 0;
@@ -1040,7 +1125,11 @@ namespace ADO_NS
 		: bFlushBeforeAndAfter(bInFlushBeforeAndAfter)
 	{
 		const int32 TagId = FPlatformAtomics::InterlockedIncrement(&ScopedCVarInternal::GNextScopeTagId);
-		ScopeTag = FName(*FString::Printf(TEXT("ADO_ScopedCVar_%d"), TagId));
+#define ADO_STRINGIZE_ANSI_INNER(X) #X
+#define ADO_STRINGIZE_ANSI(X) ADO_STRINGIZE_ANSI_INNER(X)
+		ScopeTag = FName(*FString::Printf(TEXT("ADO_ScopedCVar_%s_%d"), ANSI_TO_TCHAR(ADO_STRINGIZE_ANSI(ADO_NS)), TagId));
+#undef ADO_STRINGIZE_ANSI
+#undef ADO_STRINGIZE_ANSI_INNER
 	}
 
 	FScopedIntCVarOverrides::~FScopedIntCVarOverrides()
@@ -1330,8 +1419,17 @@ namespace ADO_NS
 			return false;
 		}
 
+		TArray<UPrimitiveComponent*> ExpandedComps;
+		ExpandShowOnlyComponentsForGeometryCollections(World, ShowOnlyComps, ExpandedComps);
+
+		const bool PrevHair = CaptureComp->ShowFlags.Hair != 0;
+		const uint32 ShowFlagsKey = (CaptureComp->ShowFlags.SubsurfaceScattering ? 1u : 0u) |
+			(CaptureComp->ShowFlags.ContactShadows ? 2u : 0u) |
+			(CaptureComp->ShowFlags.Specular ? 4u : 0u) |
+			(bEnableHairStrands ? 8u : 0u);
+
 		const float ClampedOrthoOrFov = bOrthographic ? OutFrame.OrthoWidth : OutFrame.FovDeg;
-		MarkCameraCutIfViewChanged(ShowOnlyComps, CamLoc, CamRot, bOrthographic, ClampedOrthoOrFov);
+		MarkCameraCutIfViewChanged(ExpandedComps, CamLoc, CamRot, bOrthographic, ClampedOrthoOrFov, ShowFlagsKey);
 		CaptureComp->ProjectionType = bOrthographic ? ECameraProjectionMode::Orthographic : ECameraProjectionMode::Perspective;
 		if (bOrthographic) CaptureComp->OrthoWidth = OutFrame.OrthoWidth;
 		else CaptureComp->FOVAngle = OutFrame.FovDeg;
@@ -1339,14 +1437,18 @@ namespace ADO_NS
 		CaptureComp->SetWorldLocationAndRotation(CamLoc, CamRot);
 		CaptureComp->PrimitiveRenderMode = ESceneCapturePrimitiveRenderMode::PRM_UseShowOnlyList;
 		CaptureComp->ClearShowOnlyComponents();
-		for (UPrimitiveComponent* C : ShowOnlyComps)
+		for (UPrimitiveComponent* C : ExpandedComps)
 		{
 			if (C) CaptureComp->ShowOnlyComponent(C);
 		}
 
 		const FReadSurfaceDataFlags RawFloatFlags(RCM_MinMax, CubeFace_MAX);
 		FTextureRenderTargetResource* RTRes = FloatRT->GameThread_GetRenderTargetResource();
-		if (!RTRes) return false;
+		if (!RTRes)
+		{
+			CaptureComp->ShowFlags.SetHair(PrevHair);
+			return false;
+		}
 
 		auto CapturePass = [&](ESceneCaptureSource Source, TArray<FLinearColor>& Dst) -> bool
 		{
@@ -1356,17 +1458,18 @@ namespace ADO_NS
 			return RTRes->ReadLinearColorPixels(Dst, RawFloatFlags) && Dst.Num() == Resolution * Resolution;
 		};
 
-		if (!CapturePass(ESceneCaptureSource::SCS_SceneDepth, OutFrame.DepthPixels)) return false;
-		if (!CapturePass(ESceneCaptureSource::SCS_Normal, OutFrame.NormalPixels)) return false;
-		if (bCaptureBaseColor)
+		bool bOk = CapturePass(ESceneCaptureSource::SCS_SceneDepth, OutFrame.DepthPixels)
+			&& CapturePass(ESceneCaptureSource::SCS_Normal, OutFrame.NormalPixels);
+		if (bOk && bCaptureBaseColor)
 		{
-			if (!CapturePass(ESceneCaptureSource::SCS_BaseColor, OutFrame.BaseColorPixels)) return false;
+			bOk = CapturePass(ESceneCaptureSource::SCS_BaseColor, OutFrame.BaseColorPixels);
 		}
-		if (bCaptureHdrColor)
+		if (bOk && bCaptureHdrColor)
 		{
-			if (!CapturePass(ESceneCaptureSource::SCS_SceneColorHDR, OutFrame.HdrColorPixels)) return false;
+			bOk = CapturePass(ESceneCaptureSource::SCS_SceneColorHDR, OutFrame.HdrColorPixels);
 		}
-		return true;
+		CaptureComp->ShowFlags.SetHair(PrevHair);
+		return bOk;
 	}
 
 	void FCaptureSession::WarmupVirtualTextures(
@@ -1379,15 +1482,22 @@ namespace ADO_NS
 	{
 		if (!HasHardwareRhi()) return;
 
+		TArray<UPrimitiveComponent*> ExpandedComps;
+		ExpandShowOnlyComponentsForGeometryCollections(World, ShowOnlyComps, ExpandedComps);
+
+		const uint32 ShowFlagsKey = (CaptureComp->ShowFlags.SubsurfaceScattering ? 1u : 0u) |
+			(CaptureComp->ShowFlags.ContactShadows ? 2u : 0u) |
+			(CaptureComp->ShowFlags.Specular ? 4u : 0u) |
+			(CaptureComp->ShowFlags.Hair ? 8u : 0u);
 		const float SafeOrthoOrFov = bOrthographic ? FMath::Max(OrthoWidthOrFov, 2.0f) : FMath::Clamp(OrthoWidthOrFov, 10.0f, 85.0f);
-		MarkCameraCutIfViewChanged(ShowOnlyComps, CamLoc, CamRot, bOrthographic, SafeOrthoOrFov);
+		MarkCameraCutIfViewChanged(ExpandedComps, CamLoc, CamRot, bOrthographic, SafeOrthoOrFov, ShowFlagsKey);
 		CaptureComp->ProjectionType = bOrthographic ? ECameraProjectionMode::Orthographic : ECameraProjectionMode::Perspective;
 		if (bOrthographic) CaptureComp->OrthoWidth = SafeOrthoOrFov;
 		else CaptureComp->FOVAngle = SafeOrthoOrFov;
 		CaptureComp->SetWorldLocationAndRotation(CamLoc, CamRot);
 		CaptureComp->PrimitiveRenderMode = ESceneCapturePrimitiveRenderMode::PRM_UseShowOnlyList;
 		CaptureComp->ClearShowOnlyComponents();
-		for (UPrimitiveComponent* C : ShowOnlyComps)
+		for (UPrimitiveComponent* C : ExpandedComps)
 		{
 			if (C) CaptureComp->ShowOnlyComponent(C);
 		}
@@ -1421,15 +1531,22 @@ namespace ADO_NS
 		const bool PrevSpec = CaptureComp->ShowFlags.Specular != 0;
 		const bool PrevHair = CaptureComp->ShowFlags.Hair != 0;
 
+		TArray<UPrimitiveComponent*> ExpandedComps;
+		ExpandShowOnlyComponentsForGeometryCollections(World, ShowOnlyComps, ExpandedComps);
+
+		const uint32 ShowFlagsKey = (Flags.bSubsurfaceScattering ? 1u : 0u) |
+			(Flags.bContactShadows ? 2u : 0u) |
+			(Flags.bSpecular ? 4u : 0u) |
+			(Flags.bEnableHairStrands ? 8u : 0u);
 		const float SafeOrthoOrFov = bOrthographic ? FMath::Max(OrthoWidthOrFov, 2.0f) : FMath::Clamp(OrthoWidthOrFov, 10.0f, 85.0f);
-		MarkCameraCutIfViewChanged(ShowOnlyComps, CamLoc, CamRot, bOrthographic, SafeOrthoOrFov);
+		MarkCameraCutIfViewChanged(ExpandedComps, CamLoc, CamRot, bOrthographic, SafeOrthoOrFov, ShowFlagsKey);
 		CaptureComp->ProjectionType = bOrthographic ? ECameraProjectionMode::Orthographic : ECameraProjectionMode::Perspective;
 		if (bOrthographic) CaptureComp->OrthoWidth = SafeOrthoOrFov;
 		else CaptureComp->FOVAngle = SafeOrthoOrFov;
 		CaptureComp->SetWorldLocationAndRotation(CamLoc, CamRot);
 		CaptureComp->PrimitiveRenderMode = ESceneCapturePrimitiveRenderMode::PRM_UseShowOnlyList;
 		CaptureComp->ClearShowOnlyComponents();
-		for (UPrimitiveComponent* C : ShowOnlyComps)
+		for (UPrimitiveComponent* C : ExpandedComps)
 		{
 			if (C) CaptureComp->ShowOnlyComponent(C);
 		}
@@ -1645,7 +1762,8 @@ namespace ADO_NS
 		const FVector& CamLoc,
 		const FRotator& CamRot,
 		bool bOrthographic,
-		float OrthoWidthOrFov)
+		float OrthoWidthOrFov,
+		uint32 ShowFlagsKey)
 	{
 		if (!CaptureComp.IsValid()) return;
 		bool bChanged = !bHasLastCaptureView ||
@@ -1653,6 +1771,7 @@ namespace ADO_NS
 			!FMath::IsNearlyEqual(LastOrthoOrFov, OrthoWidthOrFov, 1.0e-3f) ||
 			!LastCamLoc.Equals(CamLoc, 1.0e-2) ||
 			!LastCamRot.Equals(CamRot, 1.0e-2) ||
+			LastShowFlagsKey != ShowFlagsKey ||
 			LastShowOnlyComps.Num() != ShowOnlyComps.Num();
 		if (!bChanged)
 		{
@@ -1673,6 +1792,7 @@ namespace ADO_NS
 			LastCamRot = CamRot;
 			bLastOrthographic = bOrthographic;
 			LastOrthoOrFov = OrthoWidthOrFov;
+			LastShowFlagsKey = ShowFlagsKey;
 			LastShowOnlyComps.Reset(ShowOnlyComps.Num());
 			for (UPrimitiveComponent* C : ShowOnlyComps)
 			{

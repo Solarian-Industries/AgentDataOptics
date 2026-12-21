@@ -1,6 +1,7 @@
 // Copyright Solarian Industries LLC. MIT License.
 
 #include "Misc/AutomationTest.h"
+#include <limits>
 
 #include "AgentDataOpticsSubsystem.h"
 #include "ADO/ADO_ContourSymmetry.h"
@@ -40,6 +41,7 @@
 #include "Materials/Material.h"
 #include "MeshDescription.h"
 #include "Misc/Paths.h"
+#include "Misc/ScopeExit.h"
 #include "PreviewScene.h"
 #include "ReferenceSkeleton.h"
 #include "Rendering/SkeletalMeshLODModel.h"
@@ -187,6 +189,7 @@ bool FADOGarmentFitTwoSidedTest::RunTest(const FString& Parameters)
 	UDynamicMeshComponent* HoverDress = ADOTestHelpers::AttachCylinder(Host, TEXT("Dress_Hover"), 22.5, 40.0, 140.0, false);
 	const FString CutawayPath = FPaths::Combine(FPaths::ProjectSavedDir(), TEXT("AgentDataOpticsTests/cutaway_hover_test.png"));
 	ADOTestHelpers::CleanTestFile(CutawayPath);
+	ON_SCOPE_EXIT { ADOTestHelpers::CleanTestFile(CutawayPath); };
 	const ADO_NS::FGarmentFitReport HoverReport = ADO_NS::RunGarmentFitDataOptics(BodyComp, HoverDress, CutawayPath);
 	TestFalse(TEXT("Floating dress (+45mm) fails two-sided fit check"), HoverReport.bPassed);
 	TestTrue(TEXT("Floating dress detected as floating"), HoverReport.bDetectedFloatingGarment);
@@ -239,6 +242,7 @@ bool FADOMultiComponentHoverDetectionTest::RunTest(const FString& Parameters)
 
 	const FString StripPath = FPaths::Combine(FPaths::ProjectSavedDir(), TEXT("AgentDataOpticsTests/multicomp_hover_strip.png"));
 	ADOTestHelpers::CleanTestFile(StripPath);
+	ON_SCOPE_EXIT { ADOTestHelpers::CleanTestFile(StripPath); };
 	const ADO_NS::FActorMultiComponentReport Report = ADO_NS::RunActorMultiComponentDataOptics(
 		Host, /*Resolution=*/192, /*bIncludeFourCanonicalViews=*/false, StripPath, /*MaxLayerSearchDepthCm=*/25.0f, /*HoverAlertThresholdMm=*/22.0f);
 
@@ -289,6 +293,7 @@ bool FADOContour3DSymmetryAndFaceMatcapTest::RunTest(const FString& Parameters)
 
 	const FString FaceMatcapPath = FPaths::Combine(FPaths::ProjectSavedDir(), TEXT("AgentDataOpticsTests/face_roi_matcap_test.png"));
 	ADOTestHelpers::CleanTestFile(FaceMatcapPath);
+	ON_SCOPE_EXIT { ADOTestHelpers::CleanTestFile(FaceMatcapPath); };
 	const ADO_NS::FContourAndSymmetryReport AsymReport = ADO_NS::RunContourAndSymmetryDataOptics(
 		AsymHost, 192, FString(), FaceMatcapPath, 256);
 
@@ -319,6 +324,7 @@ bool FADOMeshStampAndStripTest::RunTest(const FString& Parameters)
 
 	const FString StripPath = FPaths::Combine(FPaths::ProjectSavedDir(), TEXT("AgentDataOpticsTests/mesh_strip_test.png"));
 	ADOTestHelpers::CleanTestFile(StripPath);
+	ON_SCOPE_EXIT { ADOTestHelpers::CleanTestFile(StripPath); };
 	const ADO_NS::FMeshValidationStamp Stamp = ADO_NS::RunMeshDataOptics(
 		MeshComp,
 		FVector(0.0, 15.0, 40.0),
@@ -379,6 +385,7 @@ bool FADOLevelGroundingSliceTest::RunTest(const FString& Parameters)
 
 	const FString StripPath = FPaths::Combine(FPaths::ProjectSavedDir(), TEXT("AgentDataOpticsTests/level_grounding_strip.png"));
 	ADOTestHelpers::CleanTestFile(StripPath);
+	ON_SCOPE_EXIT { ADOTestHelpers::CleanTestFile(StripPath); };
 	const ADO_NS::FLevelGroundingReport BadRep = ADO_NS::RunLevelGroundingDataOptics(World, { Grounded, Floating, Sunk }, 15.0f, 25.0f, 200.0f, StripPath);
 	TestFalse(TEXT("Mixed scene with floating & sunk props fails"), BadRep.bPassed);
 	TestEqual(TEXT("Detected exactly 1 floating prop"), BadRep.FloatingActorCount, 1);
@@ -432,6 +439,7 @@ bool FADOUmgHudUltrawideSafeZoneTest::RunTest(const FString& Parameters)
 	}
 	const FString HudStrip = FPaths::Combine(FPaths::ProjectSavedDir(), TEXT("AgentDataOpticsTests/umg_hud_leak_strip.png"));
 	ADOTestHelpers::CleanTestFile(HudStrip);
+	ON_SCOPE_EXIT { ADOTestHelpers::CleanTestFile(HudStrip); };
 	const ADO_NS::FUmgHudOpticsReport LeakRep = ADO_NS::RunUmgHudBufferDataOptics(LeakyHud, W, H, nullptr, 0.005f, 3.0f, 2.0f, HudStrip);
 	TestFalse(TEXT("Outer-wing pinned HUD fails"), LeakRep.bPassed);
 	TestTrue(TEXT("Outer-wing safe-zone leak detected"), LeakRep.bDetectedOuterWingSafeZoneLeak);
@@ -479,6 +487,27 @@ bool FADOUmgHudUltrawideSafeZoneTest::RunTest(const FString& Parameters)
 	const ADO_NS::FUmgHudOpticsReport HoverMissingRep = ADO_NS::RunUmgHudPngDataOptics(HudStrip, MissingHoverPng);
 	TestFalse(TEXT("Missing hover PNG fails closed"), HoverMissingRep.bPassed);
 	TestEqual(TEXT("Missing hover PNG failure code"), HoverMissingRep.FailureCode, FString(TEXT("HUD_HOVER_PNG_LOAD_FAILED")));
+
+	// Case 6: Mismatched hover buffer dimensions fail with HUD_HOVER_DIMENSION_MISMATCH
+	TArray<FColor> WrongSizeHover;
+	WrongSizeHover.Init(FColor(255, 255, 255, 255), 16);
+	const ADO_NS::FUmgHudOpticsReport HoverMismatchRep = ADO_NS::RunUmgHudBufferDataOptics(CleanHud, W, H, &WrongSizeHover);
+	TestFalse(TEXT("Mismatched hover buffer fails"), HoverMismatchRep.bPassed);
+	TestEqual(TEXT("Mismatched hover failure code"), HoverMismatchRep.FailureCode, FString(TEXT("HUD_HOVER_DIMENSION_MISMATCH")));
+
+	// Case 7: Opacity-only / highlight-only hover on identical geometry produces 0 px centroid shift and bounded HoverPixelDiffRatio <= 1.0
+	TArray<FColor> HighlightHover = CleanHud;
+	for (int32 y = 70; y < 110; ++y)
+	{
+		for (int32 x = 240; x < 300; ++x)
+		{
+			HighlightHover[y * W + x] = FColor(255, 255, 255, 180);
+		}
+	}
+	const ADO_NS::FUmgHudOpticsReport HighlightHoverRep = ADO_NS::RunUmgHudBufferDataOptics(CleanHud, W, H, &HighlightHover);
+	TestTrue(TEXT("Opacity-only hover highlight passes with zero layout jitter"), HighlightHoverRep.bPassed);
+	TestTrue(TEXT("Opacity-only hover centroid shift <= 0.05 px"), HighlightHoverRep.HoverCentroidShiftPx <= 0.05f);
+	TestTrue(TEXT("HoverPixelDiffRatio bounded in (0, 1]"), HighlightHoverRep.HoverPixelDiffRatio > 0.0f && HighlightHoverRep.HoverPixelDiffRatio <= 1.0f);
 	return true;
 }
 
@@ -503,6 +532,7 @@ bool FADOLocomotionLookdevVfxSlicesTest::RunTest(const FString& Parameters)
 	// 1. Locomotion/VAT on a static non-moving mesh must detect FROZEN_LOCOMOTION_OR_VAT
 	const FString LocoPng = FPaths::Combine(FPaths::ProjectSavedDir(), TEXT("AgentDataOpticsTests/locomotion_frozen.png"));
 	ADOTestHelpers::CleanTestFile(LocoPng);
+	ON_SCOPE_EXIT { ADOTestHelpers::CleanTestFile(LocoPng); };
 	const ADO_NS::FLocomotionVatReport LocoRep = ADO_NS::RunLocomotionVatDataOptics(Comp, nullptr, 4, 0.5f, 0.5f, 120.0f, 45.0f, LocoPng);
 	TestFalse(TEXT("Static mesh triggers frozen locomotion detection"), LocoRep.bPassed);
 	TestTrue(TEXT("Frozen motion flag set"), LocoRep.bDetectedFrozenMotion);
@@ -511,6 +541,7 @@ bool FADOLocomotionLookdevVfxSlicesTest::RunTest(const FString& Parameters)
 	// 2. LumenLookdev 4-angle polar-included orbit software path evaluates foreground pixels & writes diagnostic strip
 	const FString LookdevPng = FPaths::Combine(FPaths::ProjectSavedDir(), TEXT("AgentDataOpticsTests/lumen_lookdev.png"));
 	ADOTestHelpers::CleanTestFile(LookdevPng);
+	ON_SCOPE_EXIT { ADOTestHelpers::CleanTestFile(LookdevPng); };
 	const ADO_NS::FLumenLookdevReport LookdevRep = ADO_NS::RunLumenLookdevDataOptics(Host, 160, 0.20f, 0.15f, 0.05f, 0.12f, LookdevPng);
 	TestEqual(TEXT("LumenLookdev evaluated 4 polar-included orbit views"), LookdevRep.EvaluatedViewCount, 4);
 	TestEqual(TEXT("LumenLookdev has 0 NaN fireflies"), LookdevRep.NanOrInfPixelCount, 0);
@@ -520,6 +551,7 @@ bool FADOLocomotionLookdevVfxSlicesTest::RunTest(const FString& Parameters)
 	// 3. Niagara/VFX optics validates bounded component and catches bounds explosion when limit is exceeded
 	const FString VfxPng = FPaths::Combine(FPaths::ProjectSavedDir(), TEXT("AgentDataOpticsTests/vfx_optics.png"));
 	ADOTestHelpers::CleanTestFile(VfxPng);
+	ON_SCOPE_EXIT { ADOTestHelpers::CleanTestFile(VfxPng); };
 	const ADO_NS::FNiagaraVfxOpticsReport VfxOk = ADO_NS::RunNiagaraVfxDataOptics(Comp, 128, 5000.0f, 50.0f, 0.15f, VfxPng);
 	TestTrue(TEXT("Bounded VFX component passes finite bounds check"), VfxOk.bPassed);
 	TestTrue(TEXT("VFX diagnostic strip PNG written"), IFileManager::Get().FileExists(*VfxOk.DiagnosticStripPngPath));
@@ -620,6 +652,7 @@ bool FADOSeamDiffAndFullSphereTest::RunTest(const FString& Parameters)
 	UDynamicMeshComponent* FaceClean = ADOTestHelpers::AttachCylinder(WeldedHost, TEXT("Face"), 12.0, 60.0, 100.0, false);
 	const FString CleanSeamPng = FPaths::Combine(FPaths::ProjectSavedDir(), TEXT("AgentDataOpticsTests/seam_clean.png"));
 	ADOTestHelpers::CleanTestFile(CleanSeamPng);
+	ON_SCOPE_EXIT { ADOTestHelpers::CleanTestFile(CleanSeamPng); };
 	const ADO_NS::FModularSeamDifferentialReport CleanSeam = ADO_NS::RunModularSeamDifferentialOptics(BodyClean, FaceClean, 160, CleanSeamPng, false);
 	TestTrue(TEXT("Welded seam pairs boundary vertices"), CleanSeam.PairedSeamVertexCount >= 16);
 	TestTrue(TEXT("Welded seam has near-zero 3D gap (<= 0.2 mm)"), CleanSeam.VramPositionGapP95Mm <= 0.2f);
@@ -659,8 +692,10 @@ bool FADOSeamDiffAndFullSphereTest::RunTest(const FString& Parameters)
 	// 4. RunMeshFourAngleDataOptics -> evaluates 4 complementary views and writes all 4 strips
 	const FString FourDir = FPaths::Combine(FPaths::ProjectSavedDir(), TEXT("AgentDataOpticsTests/four_angle"));
 	ADOTestHelpers::CleanTestDir(FourDir);
+	ON_SCOPE_EXIT { ADOTestHelpers::CleanTestDir(FourDir); };
 	const ADO_NS::FFourAngleMeshReport FourRep = ADO_NS::RunMeshFourAngleDataOptics(
 		BodyClean, FVector(0.0, 0.0, 30.0), FVector(0.0, 1.0, 0.0), 16.0f, FourDir, TEXT("cyl"), 28.0f, nullptr, 160);
+	TestTrue(TEXT("FourAngleMesh passes on clean cylinder"), FourRep.bPassed);
 	TestEqual(TEXT("FourAngleMesh evaluated 4 views"), FourRep.EvaluatedViewCount, 4);
 	TestTrue(TEXT("Front strip written"), IFileManager::Get().FileExists(*FourRep.FrontStripPngPath));
 	TestTrue(TEXT("Side strip written"), IFileManager::Get().FileExists(*FourRep.SideStripPngPath));
@@ -676,6 +711,12 @@ bool FADOSeamDiffAndFullSphereTest::RunTest(const FString& Parameters)
 	const FString SpherePng = FPaths::Combine(FPaths::ProjectSavedDir(), TEXT("AgentDataOpticsTests/sphere_mc.png"));
 	ADOTestHelpers::CleanTestFile(SpherePng);
 	const ADO_NS::FActorMultiComponentReport SphereRep = ADO_NS::RunActorMultiComponentDataOptics(SphereHost, 160, true, SpherePng, 25.0f, 22.0f);
+	ON_SCOPE_EXIT
+	{
+		ADOTestHelpers::CleanTestFile(SpherePng);
+		ADOTestHelpers::CleanTestFile(SphereRep.WorstDefectStripPngPath);
+		ADOTestHelpers::CleanTestFile(SphereRep.WorstDefectZoomPngPath);
+	};
 	TestEqual(TEXT("MultiComponent evaluated full 8-angle sphere"), SphereRep.EvaluatedViewCount, 8);
 	TestTrue(TEXT("Off-axis hover detected on full sphere"), SphereRep.TotalHoveringFloatingPixels > 0);
 	TestTrue(TEXT("WorstDefectViewName populated"), !SphereRep.WorstDefectViewName.IsEmpty());
@@ -696,7 +737,7 @@ bool FADOAutoFixModularCharacterSeamsTest::RunTest(const FString& Parameters)
 
 	auto BuildOpenSkelCylinder = [](const FString& Name, USkeleton* SharedSkel, float RadiusCm, float ZMinCm, float ZMaxCm, float NormalZTilt, int32 BoneIndex) -> USkeletalMesh*
 	{
-		USkeletalMesh* Mesh = NewObject<USkeletalMesh>(GetTransientPackage(), FName(*Name), RF_Transient);
+		USkeletalMesh* Mesh = NewObject<USkeletalMesh>(GetTransientPackage(), MakeUniqueObjectName(GetTransientPackage(), USkeletalMesh::StaticClass(), FName(*Name)), RF_Transient);
 		Mesh->SetSkeleton(SharedSkel);
 		Mesh->GetRefSkeleton() = SharedSkel->GetReferenceSkeleton();
 		Mesh->CalculateInvRefMatrices();
@@ -780,7 +821,7 @@ bool FADOAutoFixModularCharacterSeamsTest::RunTest(const FString& Parameters)
 		return Mesh;
 	};
 
-	TStrongObjectPtr<USkeleton> SharedSkel(NewObject<USkeleton>(GetTransientPackage(), TEXT("ADO_SeamFixTest_Skel"), RF_Transient));
+	TStrongObjectPtr<USkeleton> SharedSkel(NewObject<USkeleton>(GetTransientPackage(), MakeUniqueObjectName(GetTransientPackage(), USkeleton::StaticClass(), TEXT("ADO_SeamFixTest_Skel")), RF_Transient));
 	{
 		FReferenceSkeletonModifier Mod(SharedSkel.Get());
 		Mod.Add(FMeshBoneInfo(TEXT("root"), TEXT("root"), INDEX_NONE), FTransform::Identity);
@@ -835,7 +876,9 @@ bool FADOAutoFixModularCharacterSeamsTest::RunTest(const FString& Parameters)
 	TestFalse(TEXT("Face LOD0 bRecomputeNormals locked false"), FaceMesh->GetLODInfo(0)->BuildSettings.bRecomputeNormals);
 
 	// Verify Body seam ring vertices actually received neck_01 (bone index 1) skin weight from Face
-	if (const FMeshDescription* BodyMD = BodyMesh->GetMeshDescription(0))
+	const FMeshDescription* BodyMD = BodyMesh->GetMeshDescription(0);
+	TestNotNull(TEXT("Body LOD0 MeshDescription exists after AutoFix"), BodyMD);
+	if (BodyMD)
 	{
 		const FSkeletalMeshConstAttributes BodyAttrs(*BodyMD);
 		const TVertexAttributesConstRef<FVector3f> BPos = BodyMD->GetVertexPositions();
@@ -881,7 +924,7 @@ bool FADOTopologyAuditInspectAndViewsTest::RunTest(const FString& Parameters)
 
 	auto BuildTestGridStaticMesh = [](const FString& Name, bool bCollapseUV, bool bInjectUnweldedSeamAndSpike) -> UStaticMesh*
 	{
-		UStaticMesh* SM = NewObject<UStaticMesh>(GetTransientPackage(), FName(*Name), RF_Transient);
+		UStaticMesh* SM = NewObject<UStaticMesh>(GetTransientPackage(), MakeUniqueObjectName(GetTransientPackage(), UStaticMesh::StaticClass(), FName(*Name)), RF_Transient);
 		SM->GetStaticMaterials().Add(FStaticMaterial(UMaterial::GetDefaultMaterial(MD_Surface), TEXT("MainMat"), TEXT("MainMat")));
 		SM->SetNumSourceModels(1);
 		FMeshDescription MD;
@@ -984,6 +1027,7 @@ bool FADOTopologyAuditInspectAndViewsTest::RunTest(const FString& Parameters)
 	// 4. Zero-spawn 4-view orthographic diagnostic views directly on raw UStaticMesh
 	const FString ViewsDir = FPaths::Combine(FPaths::ProjectSavedDir(), TEXT("AgentDataOpticsTests/DiagViews"));
 	ADOTestHelpers::CleanTestDir(ViewsDir);
+	ON_SCOPE_EXIT { ADOTestHelpers::CleanTestDir(ViewsDir); };
 	const FADODiagnosticViewsReport Views = Sub->RenderAssetDiagnosticViews(CleanSM.Get(), ViewsDir, 128);
 	TestTrue(TEXT("RenderAssetDiagnosticViews succeeded"), Views.bSuccess);
 	TestTrue(TEXT("Front.png exists"), IFileManager::Get().FileExists(*Views.FrontPngPath));
@@ -1048,6 +1092,7 @@ bool FADOSurfaceDeformationDiffTest::RunTest(const FString& Parameters)
 
 	const FString DiffPng = FPaths::Combine(FPaths::ProjectSavedDir(), TEXT("AgentDataOpticsTests/deform_diff.png"));
 	ADOTestHelpers::CleanTestFile(DiffPng);
+	ON_SCOPE_EXIT { ADOTestHelpers::CleanTestFile(DiffPng); };
 	const FADOSurfaceDeformationDiffReport GoodDiff = Sub->CompareMeshSurfaceDeformationOptics(
 		BaseComp, DentedComp, DentCenter, 22.0f, 1.0f, 2.0f, 160, DiffPng);
 	TestTrue(TEXT("Localized dent diff passes"), GoodDiff.bPassed);
@@ -1117,9 +1162,12 @@ bool FADOContourPass1BandsAndUvCreaseTest::RunTest(const FString& Parameters)
 	TestEqual(TEXT("Evaluated 5 horizontal cross-section bands"), ContourRep.CrossSectionBands.Num(), 5);
 	TestFalse(TEXT("Central 3-peak sternum ridge trips Pass-1 sanity check"), ContourRep.bPass1VisualSanityClean);
 	TestTrue(TEXT("DetectedSanityAnomalies non-empty"), ContourRep.DetectedSanityAnomalies.Num() > 0);
-	if (ContourRep.CrossSectionBands.Num() > 0)
+	const FADOContourCrossSectionBand* ChestBand = ContourRep.CrossSectionBands.FindByPredicate(
+		[](const FADOContourCrossSectionBand& B) { return B.BandName == FName(TEXT("ChestBust_72Pct")); });
+	TestNotNull(TEXT("ChestBust_72Pct band present"), ChestBand);
+	if (ChestBand)
 	{
-		TestTrue(TEXT("ChestBust_72Pct flagged bCentralRidgeAnomaly"), ContourRep.CrossSectionBands[0].bCentralRidgeAnomaly);
+		TestTrue(TEXT("ChestBust_72Pct flagged bCentralRidgeAnomaly"), ChestBand->bCentralRidgeAnomaly);
 	}
 
 	// 2. Whole-actor fallback material sweep on RunActorMultiComponentDataOptics
@@ -1280,14 +1328,14 @@ bool FADOBugHuntRegressionsTest::RunTest(const FString& Parameters)
 	TestEqual(TEXT("Origin border drift failure code"), OriginDriftRep.FailureCode, FString(TEXT("DEFORM_PINNED_BORDER_DRIFT")));
 
 	// 5. (C1) CheckComponentHasFallbackOrInvalidMaterial detects missing MATUSAGE_SkeletalMesh WITHOUT mutating the UMaterial
-	TStrongObjectPtr<UMaterial> UnflaggedMat(NewObject<UMaterial>(GetTransientPackage(), TEXT("ADO_ReadOnlyUsageTestMat"), RF_Transient));
+	TStrongObjectPtr<UMaterial> UnflaggedMat(NewObject<UMaterial>(GetTransientPackage(), MakeUniqueObjectName(GetTransientPackage(), UMaterial::StaticClass(), TEXT("ADO_ReadOnlyUsageTestMat")), RF_Transient));
 	TestFalse(TEXT("Fresh transient UMaterial starts with MATUSAGE_SkeletalMesh == false"), UnflaggedMat->GetUsageByFlag(MATUSAGE_SkeletalMesh));
-	TStrongObjectPtr<USkeleton> Skel(NewObject<USkeleton>(GetTransientPackage(), TEXT("ADO_ReadOnlyUsageSkel"), RF_Transient));
+	TStrongObjectPtr<USkeleton> Skel(NewObject<USkeleton>(GetTransientPackage(), MakeUniqueObjectName(GetTransientPackage(), USkeleton::StaticClass(), TEXT("ADO_ReadOnlyUsageSkel")), RF_Transient));
 	{
 		FReferenceSkeletonModifier Mod(Skel.Get());
 		Mod.Add(FMeshBoneInfo(TEXT("root"), TEXT("root"), INDEX_NONE), FTransform::Identity);
 	}
-	TStrongObjectPtr<USkeletalMesh> SkelMesh(NewObject<USkeletalMesh>(GetTransientPackage(), TEXT("ADO_ReadOnlyUsageMesh"), RF_Transient));
+	TStrongObjectPtr<USkeletalMesh> SkelMesh(NewObject<USkeletalMesh>(GetTransientPackage(), MakeUniqueObjectName(GetTransientPackage(), USkeletalMesh::StaticClass(), TEXT("ADO_ReadOnlyUsageMesh")), RF_Transient));
 	SkelMesh->SetSkeleton(Skel.Get());
 	SkelMesh->GetRefSkeleton() = Skel->GetReferenceSkeleton();
 	SkelMesh->GetMaterials().Add(FSkeletalMaterial(UnflaggedMat.Get(), true, false, TEXT("Body"), TEXT("Body")));
@@ -1300,6 +1348,69 @@ bool FADOBugHuntRegressionsTest::RunTest(const FString& Parameters)
 	const bool bFlaggedMissingUsage = ADO_NS::CheckComponentHasFallbackOrInvalidMaterial(SkelComp);
 	TestTrue(TEXT("Read-only usage check flags UMaterial missing MATUSAGE_SkeletalMesh"), bFlaggedMissingUsage);
 	TestFalse(TEXT("Read-only usage check did NOT mutate UMaterial's MATUSAGE_SkeletalMesh flag"), UnflaggedMat->GetUsageByFlag(MATUSAGE_SkeletalMesh));
+
+	// 6. RunMeshFourAngleDataOptics must fail closed (never PASS) on null target
+	const FADOFourAngleMeshReport NullFourRep = Sub->RunMeshFourAngleDataOptics(nullptr, FVector::ZeroVector);
+	TestFalse(TEXT("Null target fails FourAngleMesh"), NullFourRep.bPassed);
+	TestEqual(TEXT("Null target FourAngleMesh failure code"), NullFourRep.FailureCode, FString(TEXT("MESH_EMPTY_OR_NOT_VISIBLE")));
+
+	// 7. LocomotionVat must fail (never silently pass) when mesh vertices contain NaN
+	// (Use a UStaticMesh with an unbuilt FMeshDescription because FDynamicMesh3::SetVertex silently drops non-finite vertices.)
+	TStrongObjectPtr<UStaticMesh> NanSM(NewObject<UStaticMesh>(GetTransientPackage(), MakeUniqueObjectName(GetTransientPackage(), UStaticMesh::StaticClass(), TEXT("ADO_NanLocoMesh")), RF_Transient));
+	NanSM->SetNumSourceModels(1);
+	{
+		FMeshDescription NanMD;
+		FStaticMeshAttributes NanAttrs(NanMD);
+		NanAttrs.Register();
+		const FPolygonGroupID PG = NanMD.CreatePolygonGroup();
+		TVertexAttributesRef<FVector3f> VPos = NanMD.GetVertexPositions();
+		const FVertexID V0 = NanMD.CreateVertex();
+		const FVertexID V1 = NanMD.CreateVertex();
+		const FVertexID V2 = NanMD.CreateVertex();
+		VPos[V0] = FVector3f(std::numeric_limits<float>::quiet_NaN(), 0.0f, 0.0f);
+		VPos[V1] = FVector3f(10.0f, 0.0f, 0.0f);
+		VPos[V2] = FVector3f(0.0f, 10.0f, 20.0f);
+		NanMD.CreateTriangle(PG, { NanMD.CreateVertexInstance(V0), NanMD.CreateVertexInstance(V1), NanMD.CreateVertexInstance(V2) });
+		NanSM->CreateMeshDescription(0, MoveTemp(NanMD));
+		NanSM->CommitMeshDescription(0);
+	}
+	AActor* NanHost = World->SpawnActor<AActor>();
+	UStaticMeshComponent* NanComp = NewObject<UStaticMeshComponent>(NanHost, TEXT("NanStaticComp"));
+	NanComp->SetStaticMesh(NanSM.Get());
+	NanHost->SetRootComponent(NanComp);
+	NanComp->RegisterComponent();
+	const FADOLocomotionVatReport NanLocoRep = Sub->RunLocomotionVatDataOptics(NanComp, nullptr, 3, 0.25f);
+	TestFalse(TEXT("NaN vertex fails LocomotionVat"), NanLocoRep.bPassed);
+	TestTrue(TEXT("NaN vertex flags bDetectedSkinningSpike"), NanLocoRep.bDetectedSkinningSpike);
+	TestEqual(TEXT("NaN vertex failure code is SKINNING_OR_VAT_SPIKE_EXPLOSION"), NanLocoRep.FailureCode, FString(TEXT("SKINNING_OR_VAT_SPIKE_EXPLOSION")));
+
+	// 8. MultiComponent detects a full-width background seam crack between two adjacent rank-0 modular components
+	AActor* CrackHost = World->SpawnActor<AActor>();
+	ADOTestHelpers::AttachCylinder(CrackHost, TEXT("BodyLower"), 14.0, 0.0, 49.0, false);
+	ADOTestHelpers::AttachCylinder(CrackHost, TEXT("HeadUpper"), 14.0, 50.2, 100.0, false);
+	const FADOActorMultiComponentReport CrackRep = Sub->RunActorMultiComponentDataOptics(CrackHost, 192, false);
+	TestTrue(TEXT("Full-width 1.2cm horizontal gap detected as modular seam crack"), CrackRep.TotalModularSeamCrackPixels > 0);
+
+	// 9. DeformationDiff Asset-vs-Component transform alignment: identical mesh placed at offset world transform must report 0 mm displacement
+	UStaticMesh* EngineSphere = LoadObject<UStaticMesh>(nullptr, TEXT("/Engine/BasicShapes/Sphere.Sphere"));
+	UMaterialInterface* BasicMat = LoadObject<UMaterialInterface>(nullptr, TEXT("/Engine/BasicShapes/BasicShapeMaterial.BasicShapeMaterial"));
+	if (EngineSphere)
+	{
+		AActor* OffsetHost = World->SpawnActor<AActor>();
+		UStaticMeshComponent* OffsetComp = NewObject<UStaticMeshComponent>(OffsetHost, TEXT("OffsetSphereComp"));
+		OffsetComp->SetStaticMesh(EngineSphere);
+		if (BasicMat)
+		{
+			OffsetComp->SetMaterial(0, BasicMat);
+		}
+		OffsetHost->SetRootComponent(OffsetComp);
+		OffsetHost->SetActorLocationAndRotation(FVector(500.0, -300.0, 120.0), FRotator(15.0, 40.0, -10.0));
+		OffsetComp->RegisterComponent();
+		OffsetComp->UpdateComponentToWorld();
+		const FADOSurfaceDeformationDiffReport AlignedDiff = Sub->CompareMeshSurfaceDeformationOptics(EngineSphere, OffsetComp, FVector::ZeroVector, 0.0f, 1.0f, 0.0f, 128, TEXT(""));
+		TestTrue(FString::Printf(TEXT("Asset-vs-translated-Component diff passes with matched transform (%s)"), *AlignedDiff.SummaryLog), AlignedDiff.bPassed);
+		TestTrue(TEXT("Identical Asset vs offset Component has < 0.1 mm peak displacement"), AlignedDiff.PeakDisplacementMm < 0.1f);
+	}
 
 	return true;
 }
@@ -1332,7 +1443,7 @@ bool FADOUE59BountyLensesTest::RunTest(const FString& Parameters)
 	if (!World) return false;
 
 	// 2. Bounty 3: Positive vs Negative scale Nanite Assembly detection
-	TStrongObjectPtr<UStaticMesh> CleanAsm(NewObject<UStaticMesh>(GetTransientPackage(), TEXT("ADO_TestCleanNaniteAsm"), RF_Transient));
+	TStrongObjectPtr<UStaticMesh> CleanAsm(NewObject<UStaticMesh>(GetTransientPackage(), MakeUniqueObjectName(GetTransientPackage(), UStaticMesh::StaticClass(), TEXT("ADO_TestCleanNaniteAsm")), RF_Transient));
 	{
 		FMeshNaniteSettings& NS = CleanAsm->GetNaniteSettings();
 		NS.bEnabled = true;
@@ -1348,7 +1459,7 @@ bool FADOUE59BountyLensesTest::RunTest(const FString& Parameters)
 	TestTrue(TEXT("Positive-scale Nanite Assembly passes"), CleanAsmRep.bPassed);
 	TestEqual(TEXT("Positive-scale Nanite Assembly has 0 negative parts"), CleanAsmRep.NegativeScaleAssemblyPartCount, 0);
 
-	TStrongObjectPtr<UStaticMesh> NegAsm(NewObject<UStaticMesh>(GetTransientPackage(), TEXT("ADO_TestNegNaniteAsm"), RF_Transient));
+	TStrongObjectPtr<UStaticMesh> NegAsm(NewObject<UStaticMesh>(GetTransientPackage(), MakeUniqueObjectName(GetTransientPackage(), UStaticMesh::StaticClass(), TEXT("ADO_TestNegNaniteAsm")), RF_Transient));
 	{
 		FMeshNaniteSettings& NS = NegAsm->GetNaniteSettings();
 		NS.bEnabled = true;
@@ -1390,6 +1501,31 @@ bool FADOUE59BountyLensesTest::RunTest(const FString& Parameters)
 	const FADOSkeletalLodPoseParityReport NullLodRep = Sub->AuditSkeletalMeshLodPoseParity(nullptr);
 	TestFalse(TEXT("Null component fails LOD parity audit gracefully"), NullLodRep.bPassed);
 	TestTrue(TEXT("Null component reports LOD_PARITY_INVALID_COMPONENT"), NullLodRep.FailureCodes.Contains(TEXT("LOD_PARITY_INVALID_COMPONENT")));
+
+	// 5. Bounty 3b: USkeletalMesh Nanite Assembly negative-scale node detection
+	TStrongObjectPtr<USkeleton> NaniteSkel(NewObject<USkeleton>(GetTransientPackage(), MakeUniqueObjectName(GetTransientPackage(), USkeleton::StaticClass(), TEXT("ADO_TestNaniteSkel")), RF_Transient));
+	{
+		FReferenceSkeletonModifier Mod(NaniteSkel.Get());
+		Mod.Add(FMeshBoneInfo(TEXT("root"), TEXT("root"), INDEX_NONE), FTransform::Identity);
+	}
+	TStrongObjectPtr<USkeletalMesh> NegSkelAsm(NewObject<USkeletalMesh>(GetTransientPackage(), MakeUniqueObjectName(GetTransientPackage(), USkeletalMesh::StaticClass(), TEXT("ADO_TestNegSkelNaniteAsm")), RF_Transient));
+	NegSkelAsm->SetSkeleton(NaniteSkel.Get());
+	NegSkelAsm->GetRefSkeleton() = NaniteSkel->GetReferenceSkeleton();
+	{
+		FMeshNaniteSettings& NS = NegSkelAsm->NaniteSettings;
+		NS.bEnabled = true;
+		FNaniteAssemblyPart Part;
+		Part.MeshObjectPath = FSoftObjectPath(TEXT("/Engine/BasicShapes/Sphere.Sphere"));
+		NS.NaniteAssemblyData.Parts.Add(Part);
+		FNaniteAssemblyNode NodeNeg;
+		NodeNeg.PartIndex = 0;
+		NodeNeg.Transform = FTransform3f(FQuat4f::Identity, FVector3f(0.f, 0.f, 20.f), FVector3f(-1.f, 1.f, 1.f));
+		NS.NaniteAssemblyData.Nodes.Add(NodeNeg);
+	}
+	const FADONaniteOpticsAuditReport NegSkelAsmRep = Sub->AuditNaniteAssemblyAndShadowVisibility(NegSkelAsm.Get());
+	TestFalse(TEXT("Negative-scale SkeletalMesh Nanite Assembly fails"), NegSkelAsmRep.bPassed);
+	TestEqual(TEXT("Negative-scale SkeletalMesh Nanite Assembly count == 1"), NegSkelAsmRep.NegativeScaleAssemblyPartCount, 1);
+	TestTrue(TEXT("SkeletalMesh Nanite Assembly failure code reported"), NegSkelAsmRep.FailureCodes.Contains(TEXT("NANITE_ASSEMBLY_NEGATIVE_SCALE_INVERTED_WINDING")));
 
 	return true;
 }

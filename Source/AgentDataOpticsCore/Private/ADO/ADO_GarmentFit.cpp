@@ -100,24 +100,44 @@ namespace ADO_NS
 					Tri.A = BodyGeom.WorldPositions[I0];
 					Tri.B = BodyGeom.WorldPositions[I1];
 					Tri.C = BodyGeom.WorldPositions[I2];
+					if (Tri.A.ContainsNaN() || Tri.B.ContainsNaN() || Tri.C.ContainsNaN()) continue;
 					const FVector Cross = FVector::CrossProduct(Tri.C - Tri.A, Tri.B - Tri.A);
-					if (Cross.SizeSquared() < 1.0e-10) continue;
+					const double CrossSq = Cross.SizeSquared();
+					if (!FMath::IsFinite(CrossSq) || CrossSq < 1.0e-10) continue;
 					Tri.FaceNormal = Cross.GetSafeNormal();
 					// Ensure normal aligns with smoothed vertex normals so signed distance is consistent
-					const FVector AvgVN = (BodyGeom.WorldNormals[I0] + BodyGeom.WorldNormals[I1] + BodyGeom.WorldNormals[I2]).GetSafeNormal();
-					if (!AvgVN.IsNearlyZero() && FVector::DotProduct(Tri.FaceNormal, AvgVN) < 0.0)
+					if (BodyGeom.WorldNormals.IsValidIndex(I0) && BodyGeom.WorldNormals.IsValidIndex(I1) && BodyGeom.WorldNormals.IsValidIndex(I2))
 					{
-						Tri.FaceNormal = -Tri.FaceNormal;
+						const FVector AvgVN = (BodyGeom.WorldNormals[I0] + BodyGeom.WorldNormals[I1] + BodyGeom.WorldNormals[I2]).GetSafeNormal();
+						if (!AvgVN.IsNearlyZero() && FVector::DotProduct(Tri.FaceNormal, AvgVN) < 0.0)
+						{
+							Tri.FaceNormal = -Tri.FaceNormal;
+						}
 					}
 
 					Tri.Bounds = FBox(ForceInit);
 					Tri.Bounds += Tri.A;
 					Tri.Bounds += Tri.B;
 					Tri.Bounds += Tri.C;
+					// Guard against exploded/infinite vertices causing O((Span/Cell)^3) grid insertion hang/OOM
+					const FVector TriSize = Tri.Bounds.GetSize();
+					if (!FMath::IsFinite(TriSize.X) || !FMath::IsFinite(TriSize.Y) || !FMath::IsFinite(TriSize.Z) ||
+						TriSize.GetMax() > 5000.0)
+					{
+						continue;
+					}
 
-					const int32 TriIdx = Tris.Add(Tri);
 					const FIntVector MinC = ToCell(Tri.Bounds.Min);
 					const FIntVector MaxC = ToCell(Tri.Bounds.Max);
+					const int64 CellCountX = static_cast<int64>(MaxC.X) - static_cast<int64>(MinC.X) + 1;
+					const int64 CellCountY = static_cast<int64>(MaxC.Y) - static_cast<int64>(MinC.Y) + 1;
+					const int64 CellCountZ = static_cast<int64>(MaxC.Z) - static_cast<int64>(MinC.Z) + 1;
+					if (CellCountX <= 0 || CellCountY <= 0 || CellCountZ <= 0 || (CellCountX * CellCountY * CellCountZ) > 4096)
+					{
+						continue;
+					}
+
+					const int32 TriIdx = Tris.Add(Tri);
 					for (int32 cz = MinC.Z; cz <= MaxC.Z; ++cz)
 					{
 						for (int32 cy = MinC.Y; cy <= MaxC.Y; ++cy)
@@ -194,9 +214,10 @@ namespace ADO_NS
 					}
 				}
 
-				if (BestTriIdx == INDEX_NONE)
+				const double MaxBound = FMath::Max(0.0, static_cast<double>(MaxCellRadius) * CellSizeCm);
+				if (BestTriIdx == INDEX_NONE || BestDistSq > MaxBound * MaxBound)
 				{
-					// Fallback brute-force only for extreme outliers far from body
+					// Fallback brute-force whenever no hit or best hit exceeds exact search-shell sphere radius
 					for (int32 t = 0; t < Tris.Num(); ++t)
 					{
 						const double BoxDistSq = Tris[t].Bounds.ComputeSquaredDistanceToPoint(P);
@@ -304,8 +325,11 @@ namespace ADO_NS
 			const double BodyHalfWidth = FMath::Max(FMath::Max(BodySize.X, BodySize.Y) * 0.5, 15.0);
 			double UnionHalfWidth = BodyHalfWidth;
 			double UnionHeight = BodyHeight;
-			for (const FVector& GP : GarmentGeom.WorldPositions)
+			for (int32 gv = 0; gv < GarmentGeom.WorldPositions.Num(); ++gv)
 			{
+				if (GarmentGeom.ValidSectionVertexMask.IsValidIndex(gv) && !GarmentGeom.ValidSectionVertexMask[gv]) continue;
+				const FVector& GP = GarmentGeom.WorldPositions[gv];
+				if (GP.ContainsNaN()) continue;
 				const FVector Rel = GP - BodyCenter;
 				UnionHalfWidth = FMath::Max(UnionHalfWidth, FMath::Max(FMath::Abs(Rel.X), FMath::Abs(Rel.Y)));
 				UnionHeight = FMath::Max(UnionHeight, FMath::Abs(Rel.Z) * 2.0);
@@ -420,6 +444,13 @@ namespace ADO_NS
 					const int32 I1 = static_cast<int32>(Mesh.Indices[t + 1]);
 					const int32 I2 = static_cast<int32>(Mesh.Indices[t + 2]);
 					if (!Mesh.WorldPositions.IsValidIndex(I0) || !Mesh.WorldPositions.IsValidIndex(I1) || !Mesh.WorldPositions.IsValidIndex(I2)) continue;
+					if ((Mesh.ValidSectionVertexMask.IsValidIndex(I0) && !Mesh.ValidSectionVertexMask[I0]) ||
+						(Mesh.ValidSectionVertexMask.IsValidIndex(I1) && !Mesh.ValidSectionVertexMask[I1]) ||
+						(Mesh.ValidSectionVertexMask.IsValidIndex(I2) && !Mesh.ValidSectionVertexMask[I2]))
+					{
+						continue;
+					}
+					if (Mesh.WorldPositions[I0].ContainsNaN() || Mesh.WorldPositions[I1].ContainsNaN() || Mesh.WorldPositions[I2].ContainsNaN()) continue;
 					FVector S0, S1;
 					if (!IntersectTriangleWithPlane(Mesh.WorldPositions[I0], Mesh.WorldPositions[I1], Mesh.WorldPositions[I2], OverridePlaneOrigin, Spec.PlaneNormal, S0, S1))
 					{
@@ -498,6 +529,7 @@ namespace ADO_NS
 		FGarmentFitReport Report;
 		if (!BodyComponent || !GarmentComponent)
 		{
+			Report.FailureCode = TEXT("INVALID_INPUT");
 			Report.SummaryLog = TEXT("[AgentDataOptics — GarmentFit] Failed: BodyComponent or GarmentComponent is null.");
 			return Report;
 		}
@@ -561,6 +593,7 @@ namespace ADO_NS
 		const FActualGpuMeshReadbackData* GarmentGeom = Session.GetOrReadGeometry(GarmentComponent);
 		if (!BodyGeom || !GarmentGeom || BodyGeom->WorldPositions.Num() == 0 || GarmentGeom->WorldPositions.Num() == 0)
 		{
+			Report.FailureCode = TEXT("GARMENT_NO_EVALUATED_GEOMETRY");
 			Report.SummaryLog = TEXT("[AgentDataOptics — GarmentFit] Failed: Unable to read body or garment geometry.");
 			return Report;
 		}
@@ -570,11 +603,16 @@ namespace ADO_NS
 		{
 			if (!BodyGeom->ValidSectionVertexMask.IsValidIndex(i) || BodyGeom->ValidSectionVertexMask[i])
 			{
-				BodyBounds += BodyGeom->WorldPositions[i];
+				const FVector& BP = BodyGeom->WorldPositions[i];
+				if (!BP.ContainsNaN())
+				{
+					BodyBounds += BP;
+				}
 			}
 		}
 		if (!BodyBounds.IsValid)
 		{
+			Report.FailureCode = TEXT("GARMENT_NO_EVALUATED_GEOMETRY");
 			Report.SummaryLog = TEXT("[AgentDataOptics — GarmentFit] Failed: Invalid body bounds.");
 			return Report;
 		}
@@ -722,8 +760,9 @@ namespace ADO_NS
 			if (GarmentGeom->ValidSectionVertexMask.IsValidIndex(v) && !GarmentGeom->ValidSectionVertexMask[v]) continue;
 
 			const FVector& P = GarmentGeom->WorldPositions[v];
+			if (P.ContainsNaN()) continue;
 			float SignedMm = 0.0f;
-			if (!BodyGrid.QuerySignedClearanceMm(P, SignedMm)) continue;
+			if (!BodyGrid.QuerySignedClearanceMm(P, SignedMm) || !FMath::IsFinite(SignedMm)) continue;
 
 			GarmentClearanceMm[v] = SignedMm;
 			const double ZFrac = (P.Z - BodyMinZ) / BodyHeight;
@@ -928,6 +967,7 @@ namespace ADO_NS
 		FClothSettleDeltaReport Report;
 		if (!BodyComponent || !ClothComponent)
 		{
+			Report.FailureCode = TEXT("INVALID_INPUT");
 			Report.SummaryLog = TEXT("[AgentDataOptics — ClothSettle] Failed: BodyComponent or ClothComponent is null.");
 			return Report;
 		}
@@ -985,15 +1025,23 @@ namespace ADO_NS
 		{
 			USkeletalMeshComponent* SkelCloth = Cast<USkeletalMeshComponent>(ClothComponent);
 			const bool bPrevUpdateClothInEditor = SkelCloth ? SkelCloth->GetUpdateClothInEditor() : false;
+			const EVisibilityBasedAnimTickOption PrevVisTickOption = SkelCloth
+				? SkelCloth->VisibilityBasedAnimTickOption
+				: EVisibilityBasedAnimTickOption::AlwaysTickPoseAndRefreshBones;
 			if (SkelCloth)
 			{
 				SkelCloth->SetUpdateClothInEditor(true);
+				// Override VisibilityBasedAnimTickOption so offscreen/commandlet TickClothing simulates instead of calling ForceClothNextUpdateTeleportAndReset!
+				SkelCloth->VisibilityBasedAnimTickOption = EVisibilityBasedAnimTickOption::AlwaysTickPoseAndRefreshBones;
 			}
+			FScopedIntCVarOverrides ScopedClothSync(/*bInFlushBeforeAndAfter=*/false);
+			ScopedClothSync.OverrideInt(TEXT("p.ClothPhysics.WaitForParallelClothTask"), 1);
 			ON_SCOPE_EXIT
 			{
 				if (SkelCloth)
 				{
 					SkelCloth->SetUpdateClothInEditor(bPrevUpdateClothInEditor);
+					SkelCloth->VisibilityBasedAnimTickOption = PrevVisTickOption;
 				}
 			};
 
@@ -1019,8 +1067,8 @@ namespace ADO_NS
 				World->SendAllEndOfFrameUpdates();
 			}
 			FlushRenderingCommands();
+			Report.SimulatedSubsteps = SafeSteps;
 		}
-		Report.SimulatedSubsteps = SafeSteps;
 
 		const FGarmentFitReport PostFit = RunGarmentFitDataOptics(BodyComponent, ClothComponent);
 		Report.PostSimSupportClearanceP50Mm = ExtractMeanSupportP50(PostFit);
@@ -1034,7 +1082,7 @@ namespace ADO_NS
 		}
 
 		Report.bDetectedColliderInflationHover = (Report.SupportZoneClearanceDeltaMm > MaxAllowedInflationHoverDeltaMm);
-		Report.bDetectedFrozenRigidCloth = (SafeSteps > 0 && bHasPreSkirt && FMath::Abs(Report.FreeDrapeSagDeltaMm) < MinExpectedFreeDrapeSagMm);
+		Report.bDetectedFrozenRigidCloth = (Report.SimulatedSubsteps > 0 && bHasPreSkirt && FMath::Abs(Report.FreeDrapeSagDeltaMm) < MinExpectedFreeDrapeSagMm);
 
 		if (Report.bDetectedColliderInflationHover)
 		{

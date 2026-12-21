@@ -127,6 +127,11 @@ namespace ADO_NS
 		const FColor& Color,
 		int32 Scale)
 	{
+		const int64 RequiredPx = static_cast<int64>(CanvasW) * static_cast<int64>(CanvasH);
+		if (CanvasW <= 0 || CanvasH <= 0 || RequiredPx <= 0 || static_cast<int64>(Canvas.Num()) < RequiredPx)
+		{
+			return;
+		}
 		int32 CurX = StartX;
 		const int32 SafeScale = FMath::Max(1, Scale);
 		for (int32 i = 0; i < Text.Len(); ++i)
@@ -169,7 +174,8 @@ namespace ADO_NS
 		const FColor& Color,
 		int32 Thickness)
 	{
-		if (CanvasW <= 0 || CanvasH <= 0 || Canvas.Num() < CanvasW * CanvasH || MinX > MaxX || MinY > MaxY)
+		const int64 RequiredPx = static_cast<int64>(CanvasW) * static_cast<int64>(CanvasH);
+		if (CanvasW <= 0 || CanvasH <= 0 || RequiredPx <= 0 || static_cast<int64>(Canvas.Num()) < RequiredPx || MinX > MaxX || MinY > MaxY)
 		{
 			return;
 		}
@@ -222,6 +228,11 @@ namespace ADO_NS
 		const FColor& Color,
 		int32 Thickness)
 	{
+		const int64 RequiredPx = static_cast<int64>(CanvasW) * static_cast<int64>(CanvasH);
+		if (CanvasW <= 0 || CanvasH <= 0 || RequiredPx <= 0 || static_cast<int64>(Canvas.Num()) < RequiredPx)
+		{
+			return;
+		}
 		const int32 Steps = FMath::Max(1, FMath::Max(FMath::Abs(X1 - X0), FMath::Abs(Y1 - Y0)));
 		const int32 HalfT = FMath::Max(0, Thickness / 2);
 		for (int32 s = 0; s <= Steps; ++s)
@@ -247,6 +258,10 @@ namespace ADO_NS
 
 	FColor ColorFromStrainRatio(float Ratio)
 	{
+		if (!FMath::IsFinite(Ratio))
+		{
+			return FColor(255, 0, 255, 255);
+		}
 		if (Ratio < 0.72f)
 		{
 			const float T = FMath::Clamp((0.72f - Ratio) / 0.42f, 0.0f, 1.0f);
@@ -280,6 +295,10 @@ namespace ADO_NS
 
 	FColor ColorFromMillimetersRamp(float Mm, float MaxMm)
 	{
+		if (!FMath::IsFinite(Mm) || !FMath::IsFinite(MaxMm))
+		{
+			return FColor(255, 0, 255, 255);
+		}
 		const float T = FMath::Clamp(Mm / FMath::Max(MaxMm, 1.0f), 0.0f, 1.0f);
 		if (T < 0.33f)
 		{
@@ -435,8 +454,8 @@ namespace ADO_NS
 		const bool bHasHdr = (Aov.HdrColorPixels.Num() == PanelW * PanelH);
 		const bool bHasNorm = (Aov.NormalPixels.Num() == PanelW * PanelH);
 
-		int32 DefectMinX = PanelW, DefectMinY = PanelH, DefectMaxX = -1, DefectMaxY = -1;
-		int32 DefectPixelCount = 0;
+		TArray<uint8> FinalDefectPixels;
+		FinalDefectPixels.SetNumZeroed(PanelW * PanelH);
 
 		for (int32 y = 0; y < PanelH; ++y)
 		{
@@ -481,20 +500,12 @@ namespace ADO_NS
 				if (bHoverPx)
 				{
 					C3 = FColor(255, 32, 224, 255); // Electric Magenta = Floating / Hovering support gap
-					DefectMinX = FMath::Min(DefectMinX, x);
-					DefectMinY = FMath::Min(DefectMinY, y);
-					DefectMaxX = FMath::Max(DefectMaxX, x);
-					DefectMaxY = FMath::Max(DefectMaxY, y);
-					++DefectPixelCount;
+					FinalDefectPixels[PIdx] = 1u;
 				}
 				if (bDefectPx)
 				{
 					C3 = FColor(255, 42, 52, 255); // Bright Red = Poke-through / seam / fold defect
-					DefectMinX = FMath::Min(DefectMinX, x);
-					DefectMinY = FMath::Min(DefectMinY, y);
-					DefectMaxX = FMath::Max(DefectMaxX, x);
-					DefectMaxY = FMath::Max(DefectMaxY, y);
-					++DefectPixelCount;
+					FinalDefectPixels[PIdx] = 1u;
 				}
 
 				Canvas[DstY * TotalW + (OffX[0] + x)] = C1;
@@ -587,20 +598,18 @@ namespace ADO_NS
 								if (bFolded || bAlreadyDefect)
 								{
 									Canvas[DstY * TotalW + (OffX[2] + Px)] = FColor(255, 42, 52, 255);
-									DefectMinX = FMath::Min(DefectMinX, Px);
-									DefectMinY = FMath::Min(DefectMinY, Py);
-									DefectMaxX = FMath::Max(DefectMaxX, Px);
-									DefectMaxY = FMath::Max(DefectMaxY, Py);
-									++DefectPixelCount;
+									FinalDefectPixels[PIdx] = 1u;
 								}
 								else if (bAlreadyHover)
 								{
 									Canvas[DstY * TotalW + (OffX[2] + Px)] = FColor(255, 32, 224, 255);
+									FinalDefectPixels[PIdx] = 1u;
 								}
 								else
 								{
 									const float S = static_cast<float>(BW0 * V0.Strain + BW1 * V1.Strain + BW2 * V2.Strain);
 									Canvas[DstY * TotalW + (OffX[2] + Px)] = ColorFromStrainRatio(S);
+									FinalDefectPixels[PIdx] = 0u;
 								}
 							}
 							if (OptionalPerVertExcursionMm && bAllValidExc)
@@ -688,6 +697,23 @@ namespace ADO_NS
 					{
 						RasterizeStripTri(Clipped[0], Clipped[2], Clipped[3], bFolded, bAllValidExc);
 					}
+				}
+			}
+		}
+
+		int32 DefectMinX = PanelW, DefectMinY = PanelH, DefectMaxX = -1, DefectMaxY = -1;
+		int32 DefectPixelCount = 0;
+		for (int32 y = 0; y < PanelH; ++y)
+		{
+			for (int32 x = 0; x < PanelW; ++x)
+			{
+				if (FinalDefectPixels[y * PanelW + x] != 0u)
+				{
+					DefectMinX = FMath::Min(DefectMinX, x);
+					DefectMinY = FMath::Min(DefectMinY, y);
+					DefectMaxX = FMath::Max(DefectMaxX, x);
+					DefectMaxY = FMath::Max(DefectMaxY, y);
+					++DefectPixelCount;
 				}
 			}
 		}

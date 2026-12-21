@@ -57,6 +57,12 @@ namespace ADO_NS
 
 	ADO_API int32 ClassifyComponentLayerRank(UPrimitiveComponent* Prim);
 
+	ADO_API void ExpandShowOnlyComponentsForGeometryCollections(
+		UWorld* World,
+		const TArray<UPrimitiveComponent*>& InComps,
+		TArray<UPrimitiveComponent*>& OutExpandedComps,
+		bool bIncludeTransientGcActors = false);
+
 	class ADO_API FScopedIntCVarOverrides
 	{
 	public:
@@ -164,7 +170,8 @@ namespace ADO_NS
 			const FVector& CamLoc,
 			const FRotator& CamRot,
 			bool bOrthographic,
-			float OrthoWidthOrFov);
+			float OrthoWidthOrFov,
+			uint32 ShowFlagsKey = 0u);
 
 		struct FSavedSkinCacheUsage
 		{
@@ -186,6 +193,7 @@ namespace ADO_NS
 		FRotator LastCamRot = FRotator::ZeroRotator;
 		bool bLastOrthographic = false;
 		float LastOrthoOrFov = 0.0f;
+		uint32 LastShowFlagsKey = 0u;
 		TArray<TWeakObjectPtr<UPrimitiveComponent>> LastShowOnlyComps;
 	};
 

@@ -31,6 +31,7 @@
 #include "RenderingThread.h"
 #include "SkeletalMeshAttributes.h"
 #include "StaticMeshAttributes.h"
+#include "TextureCompiler.h"
 #include "UObject/GCObjectScopeGuard.h"
 #include "UObject/SavePackage.h"
 
@@ -38,6 +39,44 @@ namespace ADO_NS
 {
 	namespace SeamDiffInternal
 	{
+		static bool CanMutateAssetInMemory(const UObject* Asset)
+		{
+			if (!Asset) return false;
+			const UPackage* Pkg = Asset->GetOutermost();
+			if (!Pkg) return false;
+			if (Pkg == GetTransientPackage()) return true;
+			const FString PkgName = Pkg->GetName();
+			return PkgName.StartsWith(TEXT("/Game/")) || PkgName.StartsWith(TEXT("/Temp/"));
+		}
+
+		static bool CanSaveAssetToDisk(const UObject* Asset)
+		{
+			if (!Asset) return false;
+			const UPackage* Pkg = Asset->GetOutermost();
+			if (!Pkg || Pkg == GetTransientPackage()) return false;
+			return Pkg->GetName().StartsWith(TEXT("/Game/"));
+		}
+
+		static int32 GetRawForcedLodModel(const USkinnedMeshComponent* Comp)
+		{
+			if (!Comp) return 0;
+			PRAGMA_DISABLE_DEPRECATION_WARNINGS
+			return Comp->ForcedLodModel;
+			PRAGMA_ENABLE_DEPRECATION_WARNINGS
+		}
+
+		static void NeutralizeLodAutoReductionIfActive(USkeletalMesh* SkelMesh, int32 LodIdx)
+		{
+			if (!SkelMesh || LodIdx < 1 || !SkelMesh->IsReductionActive(LodIdx)) return;
+			if (FSkeletalMeshLODInfo* LodInfo = SkelMesh->GetLODInfo(LodIdx))
+			{
+				LodInfo->bHasBeenSimplified = false;
+				LodInfo->ReductionSettings.BaseLOD = LodIdx;
+				LodInfo->ReductionSettings.NumOfTrianglesPercentage = 1.0f;
+				LodInfo->ReductionSettings.NumOfVertPercentage = 1.0f;
+				LodInfo->ReductionSettings.MaxDeviationPercentage = 0.0f;
+			}
+		}
 		static float QuantileSorted(const TArray<float>& Sorted, float Q)
 		{
 			if (Sorted.Num() == 0) return 0.0f;
@@ -555,27 +594,31 @@ namespace ADO_NS
 		USkinnedMeshComponent* SkinnedA = Cast<USkinnedMeshComponent>(ComponentA);
 		USkinnedMeshComponent* SkinnedB = Cast<USkinnedMeshComponent>(ComponentB);
 
-		// Respect caller-requested SetForcedLOD() even when the actor owns a ULODSyncComponent (e.g. MetaHuman BP)
+		// Respect caller-requested SetForcedLOD() even when either actor owns a ULODSyncComponent (e.g. MetaHuman BP).
+		// Note: ULODSyncComponent::UpdateLOD() itself sets ForcedLodModel = LOD + 1 even when ForcedLOD == -1, so only
+		// treat the LOD as caller-forced when either no LODSync drives the components or LODSync->ForcedLOD >= 0.
 		ULODSyncComponent* TopLodSync = ComponentA->GetOwner() ? ComponentA->GetOwner()->FindComponentByClass<ULODSyncComponent>() : nullptr;
+		if (!TopLodSync && ComponentB->GetOwner())
+		{
+			TopLodSync = ComponentB->GetOwner()->FindComponentByClass<ULODSyncComponent>();
+		}
 		const int32 SavedTopLodSyncForced = TopLodSync ? TopLodSync->ForcedLOD : -1;
 		ON_SCOPE_EXIT
 		{
 			if (TopLodSync)
 			{
 				TopLodSync->ForcedLOD = SavedTopLodSyncForced;
+				TopLodSync->UpdateLOD();
 			}
 		};
 
-		const bool bCallerForcedLod = (SkinnedA && SkinnedA->GetForcedLOD() > 0) || (SkinnedB && SkinnedB->GetForcedLOD() > 0);
+		const int32 RawForcedA = SeamDiffInternal::GetRawForcedLodModel(SkinnedA);
+		const int32 RawForcedB = SeamDiffInternal::GetRawForcedLodModel(SkinnedB);
+		const bool bCallerForcedLod = (TopLodSync != nullptr)
+			? (TopLodSync->ForcedLOD >= 0)
+			: (RawForcedA > 0 || RawForcedB > 0);
 		if (bCallerForcedLod)
 		{
-			const int32 TargetLodZeroBased = FMath::Max(
-				SkinnedA && SkinnedA->GetForcedLOD() > 0 ? SkinnedA->GetForcedLOD() - 1 : 0,
-				SkinnedB && SkinnedB->GetForcedLOD() > 0 ? SkinnedB->GetForcedLOD() - 1 : 0);
-			if (TopLodSync)
-			{
-				TopLodSync->ForcedLOD = TargetLodZeroBased;
-			}
 			if (SkinnedA)
 			{
 				SkinnedA->UpdateLODStatus();
@@ -691,9 +734,9 @@ namespace ADO_NS
 			{
 				const int32 NumLodsA = RDA->LODRenderData.Num();
 				const int32 NumLodsB = RDB->LODRenderData.Num();
-				const int32 PrevForcedA = SkinnedA->GetForcedLOD();
-				const int32 PrevForcedB = SkinnedB->GetForcedLOD();
-				ULODSyncComponent* LodSync = ComponentA->GetOwner() ? ComponentA->GetOwner()->FindComponentByClass<ULODSyncComponent>() : nullptr;
+				const int32 PrevForcedA = SeamDiffInternal::GetRawForcedLodModel(SkinnedA);
+				const int32 PrevForcedB = SeamDiffInternal::GetRawForcedLodModel(SkinnedB);
+				ULODSyncComponent* LodSync = TopLodSync;
 				const int32 PrevLodSyncForced = LodSync ? LodSync->ForcedLOD : -1;
 
 				struct FLodAuditPair
@@ -797,7 +840,11 @@ namespace ADO_NS
 				}
 
 				// Restore original forced LODs and refresh cache for Stage 2
-				if (LodSync) LodSync->ForcedLOD = PrevLodSyncForced;
+				if (LodSync)
+				{
+					LodSync->ForcedLOD = PrevLodSyncForced;
+					LodSync->UpdateLOD();
+				}
 				SkinnedA->SetForcedLOD(PrevForcedA);
 				SkinnedB->SetForcedLOD(PrevForcedB);
 				SkinnedA->UpdateLODStatus();
@@ -1417,13 +1464,16 @@ namespace ADO_NS
 			{
 				if (UMaterialInstanceConstant* BodyMic = Cast<UMaterialInstanceConstant>(BodySkinMat))
 				{
-					BodyMic->Modify();
-					BodyMic->bOverrideSubsurfaceProfile = true;
-					BodyMic->SubsurfaceProfile = FaceSsp;
-					BodyMic->PostEditChange();
-					BodyMic->MarkPackageDirty();
-					ModifiedBodyMic = BodyMic;
-					Report.bUnifiedSubsurfaceProfile = true;
+					if (SeamDiffInternal::CanMutateAssetInMemory(BodyMic))
+					{
+						BodyMic->Modify();
+						BodyMic->bOverrideSubsurfaceProfile = true;
+						BodyMic->SubsurfaceProfile = FaceSsp;
+						BodyMic->PostEditChange();
+						BodyMic->MarkPackageDirty();
+						ModifiedBodyMic = BodyMic;
+						Report.bUnifiedSubsurfaceProfile = true;
+					}
 				}
 				else if (UMaterialInstanceDynamic* BodyMid = Cast<UMaterialInstanceDynamic>(BodySkinMat))
 				{
@@ -1438,9 +1488,8 @@ namespace ADO_NS
 
 		auto SaveAssetPkg = [](UObject* Asset)
 		{
-			if (!Asset) return;
+			if (!SeamDiffInternal::CanSaveAssetToDisk(Asset)) return;
 			UPackage* Pkg = Asset->GetOutermost();
-			if (!Pkg || Pkg == GetTransientPackage() || Pkg->GetName().StartsWith(TEXT("/Temp/"))) return;
 			FString Filename;
 			if (FPackageName::TryConvertLongPackageNameToFilename(Pkg->GetName(), Filename, FPackageName::GetAssetPackageExtension()))
 			{
@@ -1453,7 +1502,9 @@ namespace ADO_NS
 		// 2. Multi-LOD Cross-Mesh Seam Position + Shared Area-Weighted Smooth Normal + Skin-Weight Welding
 		USkeletalMesh* BodyMesh = BodyComponent->GetSkeletalMeshAsset();
 		USkeletalMesh* FaceMesh = FaceComponent->GetSkeletalMeshAsset();
-		if ((bWeldGeometryAndNormalsAcrossLods || bCopySeamSkinWeights) && BodyMesh && FaceMesh)
+		const bool bCanMutateBodyMesh = SeamDiffInternal::CanMutateAssetInMemory(BodyMesh);
+		const bool bCanMutateFaceMesh = SeamDiffInternal::CanMutateAssetInMemory(FaceMesh);
+		if ((bWeldGeometryAndNormalsAcrossLods || bCopySeamSkinWeights) && BodyMesh && FaceMesh && bCanMutateBodyMesh)
 		{
 			const double MaxSearchCm = static_cast<double>(FMath::Clamp(SeamPairMaxSearchMm, 2.0f, 80.0f)) * 0.1;
 			const double MaxSearchSq = MaxSearchCm * MaxSearchCm;
@@ -1764,7 +1815,7 @@ namespace ADO_NS
 
 				BodyMesh->Modify();
 				const bool bFaceUsesBakedLodNormalComp = (FaceLodIdx > 0) && DoesFaceLodUseBakedLodNormalMap(*FaceMD);
-				const bool bWillModifyFaceThisLod = bWeldGeometryAndNormalsAcrossLods && !bFaceUsesBakedLodNormalComp;
+				const bool bWillModifyFaceThisLod = bWeldGeometryAndNormalsAcrossLods && !bFaceUsesBakedLodNormalComp && bCanMutateFaceMesh;
 				if (bWillModifyFaceThisLod)
 				{
 					FaceMesh->Modify();
@@ -1789,14 +1840,17 @@ namespace ADO_NS
 					};
 					TArray<FMovedSeamAnchor> MovedAnchors;
 					TSet<int32> SeamBodyWelds;
+					TSet<int32> SnappedPrimaryBodyWelds;
 					for (const auto& Pair : BodyWeldToFaceWeld)
 					{
 						const int32 BW = Pair.Key;
 						const int32 FW = Pair.Value;
 						SeamBodyWelds.Add(BW);
-						// Only snap positions for the closest primary Body weld per Face weld to avoid collapsing distinct collar edges onto one point
+						// Only snap positions for the closest primary Body weld per Face weld to avoid collapsing distinct collar edges onto one point;
+						// non-primary boundary welds stay out of SnappedPrimaryBodyWelds so they receive smooth feathering instead of remaining frozen spikes.
 						const bool bIsPrimaryForFaceWeld = (FaceWeldToBodyWeld.FindRef(FW) == BW);
 						if (!bIsPrimaryForFaceWeld) continue;
+						SnappedPrimaryBodyWelds.Add(BW);
 
 						const FVector OrigP = BodyInfo.WeldPosBodySpace[BW];
 						const FVector TargetP = FaceInfo.WeldPosBodySpace[FW];
@@ -1816,7 +1870,7 @@ namespace ADO_NS
 						Report.TotalWeldedBoundaryVertices += BodyInfo.WeldToVerts[BW].Num();
 					}
 
-					// Smoothly feather interior Body vertices within FeatherRadCm of moved seam vertices
+					// Smoothly feather interior (and non-primary boundary) Body vertices within FeatherRadCm of moved seam anchors
 					TSet<int32> FeatheredBodyWelds;
 					if (MovedAnchors.Num() > 0 && FeatherRadCm > 0.05)
 					{
@@ -1826,7 +1880,7 @@ namespace ADO_NS
 
 						for (int32 W = 0; W < BodyInfo.WeldToVerts.Num(); ++W)
 						{
-							if (SeamBodyWelds.Contains(W)) continue;
+							if (SnappedPrimaryBodyWelds.Contains(W)) continue;
 							const FVector& PW = BodyInfo.WeldPosBodySpace[W];
 							if (!AnchorBox.IsInsideOrOn(PW)) continue;
 
@@ -1900,7 +1954,7 @@ namespace ADO_NS
 						}
 					}
 
-					if (!bFaceUsesBakedLodNormalComp)
+					if (bWillModifyFaceThisLod)
 					{
 						for (const auto& FKV : FaceWeldBodyNormSums)
 						{
@@ -1918,7 +1972,7 @@ namespace ADO_NS
 					}
 
 					// Cover any remaining Face seam welds not targeted by Body->Face (handles unequal LOD ring density)
-					if (!bFaceUsesBakedLodNormalComp)
+					if (bWillModifyFaceThisLod)
 					{
 						for (int32 FW : FaceInfo.BoundaryWeldIds)
 						{
@@ -1999,7 +2053,7 @@ namespace ADO_NS
 					}
 				}
 
-				// Lock bRecomputeNormals = false ONLY on meshes whose normals we authored
+				// Lock bRecomputeNormals = false ONLY on meshes whose normals we authored, and neutralize auto-reduction on edited LODs >= 1
 				if (bWeldGeometryAndNormalsAcrossLods)
 				{
 					if (FSkeletalMeshLODInfo* BodyLodInfo = BodyMesh->GetLODInfo(BodyLodIdx))
@@ -2008,6 +2062,7 @@ namespace ADO_NS
 						BodyLodInfo->BuildSettings.bRecomputeTangents = false;
 					}
 				}
+				SeamDiffInternal::NeutralizeLodAutoReductionIfActive(BodyMesh, BodyLodIdx);
 				BodyMesh->CommitMeshDescription(BodyLodIdx);
 				bModifiedBody = true;
 
@@ -2018,6 +2073,7 @@ namespace ADO_NS
 						FaceLodInfo->BuildSettings.bRecomputeNormals = false;
 						FaceLodInfo->BuildSettings.bRecomputeTangents = false;
 					}
+					SeamDiffInternal::NeutralizeLodAutoReductionIfActive(FaceMesh, FaceLodIdx);
 					FaceMesh->CommitMeshDescription(FaceLodIdx);
 					bModifiedFace = true;
 				}
@@ -2027,7 +2083,7 @@ namespace ADO_NS
 				}
 
 				// For 8-LOD MetaHumans (BodyLOD = FaceLOD / 2), also align the paired odd Face LOD (FaceLodIdx + 1)
-				if (bWeldGeometryAndNormalsAcrossLods && bIsMetaHumanTwoToOneLodPairing && CurrentLodSeamNormals.Num() > 0)
+				if (bWeldGeometryAndNormalsAcrossLods && bCanMutateFaceMesh && bIsMetaHumanTwoToOneLodPairing && CurrentLodSeamNormals.Num() > 0)
 				{
 					const int32 OddFaceLodIdx = FaceLodIdx + 1;
 					if (FaceMesh->HasMeshDescription(OddFaceLodIdx))
@@ -2064,6 +2120,7 @@ namespace ADO_NS
 									OddFaceLodInfo->BuildSettings.bRecomputeNormals = false;
 									OddFaceLodInfo->BuildSettings.bRecomputeTangents = false;
 								}
+								SeamDiffInternal::NeutralizeLodAutoReductionIfActive(FaceMesh, OddFaceLodIdx);
 								FaceMesh->CommitMeshDescription(OddFaceLodIdx);
 								bModifiedFace = true;
 							}
@@ -2131,18 +2188,15 @@ namespace ADO_NS
 
 	namespace BakedSkinSeamDetail
 	{
-		static bool IsEngineOrMetaHumanTemplate(const UObject* Asset)
+		static bool CanMutateUserAsset(const UObject* Asset)
 		{
-			if (!Asset) return true;
-			const FString PkgName = Asset->GetOutermost()->GetName();
-			return PkgName.StartsWith(TEXT("/Engine/")) || PkgName.StartsWith(TEXT("/MetaHumanCharacter/"));
+			return SeamDiffInternal::CanMutateAssetInMemory(Asset);
 		}
 
 		static bool SavePackageIfUserAsset(UObject* Asset)
 		{
-			if (!Asset || IsEngineOrMetaHumanTemplate(Asset)) return false;
+			if (!SeamDiffInternal::CanSaveAssetToDisk(Asset)) return false;
 			UPackage* Pkg = Asset->GetOutermost();
-			if (!Pkg || Pkg == GetTransientPackage()) return false;
 			FString Filename;
 			if (!FPackageName::TryConvertLongPackageNameToFilename(Pkg->GetName(), Filename, FPackageName::GetAssetPackageExtension()))
 			{
@@ -2158,21 +2212,36 @@ namespace ADO_NS
 			const FString Lower = SlotOrMatName.ToLower();
 			if (Lower.Contains(TEXT("eye")) || Lower.Contains(TEXT("teeth")) || Lower.Contains(TEXT("lash")) ||
 				Lower.Contains(TEXT("saliva")) || Lower.Contains(TEXT("brow")) || Lower.Contains(TEXT("hair")) ||
-				Lower.Contains(TEXT("cartilage")) || Lower.Contains(TEXT("nail")))
+				Lower.Contains(TEXT("cartilage")) || Lower.Contains(TEXT("nail")) || Lower.Contains(TEXT("lacrimal")) ||
+				Lower.Contains(TEXT("mouth")) || Lower.Contains(TEXT("hide")) || Lower.Contains(TEXT("shell")) ||
+				Lower.Contains(TEXT("underwear")) || Lower.Contains(TEXT("cloth")) || Lower.Contains(TEXT("shirt")) ||
+				Lower.Contains(TEXT("dress")) || Lower.Contains(TEXT("pants")) || Lower.Contains(TEXT("jacket")) ||
+				Lower.Contains(TEXT("shoe")) || Lower.Contains(TEXT("boot")) || Lower.Contains(TEXT("glove")))
 			{
 				return false;
 			}
 			return true;
 		}
 
+		static bool IsSupportedSkinTextureCompression(const UTexture2D* Tex)
+		{
+			return Tex && (Tex->CompressionSettings == TC_Default || Tex->CompressionSettings == TC_BC7);
+		}
+
 		static bool IsSkinColorOrScatterParam(const FName ParamName, const UTexture2D* Tex)
 		{
-			if (!Tex || Tex->CompressionSettings != TC_Default) return false;
+			if (!IsSupportedSkinTextureCompression(Tex)) return false;
 			const FString PLower = ParamName.ToString().ToLower();
 			const FString TLower = Tex->GetName().ToLower();
-			if (PLower.Contains(TEXT("normal")) || PLower.Contains(TEXT("rough")) || PLower.Contains(TEXT("cavity")) ||
-				PLower.Contains(TEXT("mask")) || PLower.Contains(TEXT("ao")) || PLower.Contains(TEXT("underwear")) ||
-				TLower.Contains(TEXT("normal")) || TLower.Contains(TEXT("_n_")) || TLower.EndsWith(TEXT("_n")))
+			auto HasExcludedKeyword = [](const FString& S) -> bool
+			{
+				return S.Contains(TEXT("normal")) || S.Contains(TEXT("rough")) || S.Contains(TEXT("cavity")) ||
+					S.Contains(TEXT("mask")) || S.Contains(TEXT("ao")) || S.Contains(TEXT("underwear")) ||
+					S.Contains(TEXT("spec")) || S.Contains(TEXT("metallic")) || S.Contains(TEXT("opacity")) ||
+					S.Contains(TEXT("makeup")) || S.Contains(TEXT("tattoo")) || S.Contains(TEXT("wrinkle")) ||
+					S.Contains(TEXT("detail")) || S.Contains(TEXT("_n_")) || S.EndsWith(TEXT("_n"));
+			};
+			if (HasExcludedKeyword(PLower) || HasExcludedKeyword(TLower))
 			{
 				return false;
 			}
@@ -2181,8 +2250,231 @@ namespace ADO_NS
 				TLower.Contains(TEXT("_bc")) || TLower.Contains(TEXT("scatter")) || TLower.Contains(TEXT("basecolor"));
 		}
 
-		static void InspectTextureBlackGutter(
+		// Rasterizes LOD 0 UV0 triangles belonging to TargetMaterialIndex (or all skin slots when INDEX_NONE)
+		// into OutUvOccupiedMask so interior dark skin/eyeliner/nostril/mouth/tattoo texels are NEVER mistaken for UV gutters.
+		static bool BuildUv0OccupancyMaskForComponent(
+			USkeletalMeshComponent* Comp,
+			int32 TargetMaterialIndex,
+			int32 Width,
+			int32 Height,
+			TArray<uint8>& OutUvOccupiedMask)
+		{
+			OutUvOccupiedMask.Reset();
+			if (!Comp || Width <= 4 || Height <= 4) return false;
+			USkeletalMesh* SkelMesh = Comp->GetSkeletalMeshAsset();
+			if (!SkelMesh) return false;
+
+			const TArray<FSkeletalMaterial>& Mats = SkelMesh->GetMaterials();
+			const FName TargetSlotName = Mats.IsValidIndex(TargetMaterialIndex) ? Mats[TargetMaterialIndex].MaterialSlotName : NAME_None;
+
+			auto RasterizeUvTri = [&](const FVector2D& U0, const FVector2D& U1, const FVector2D& U2, int64& InOutCoveredPx)
+			{
+				if (U0.ContainsNaN() || U1.ContainsNaN() || U2.ContainsNaN()) return;
+				const double X0 = U0.X * static_cast<double>(Width) - 0.5;
+				const double Y0 = U0.Y * static_cast<double>(Height) - 0.5;
+				const double X1 = U1.X * static_cast<double>(Width) - 0.5;
+				const double Y1 = U1.Y * static_cast<double>(Height) - 0.5;
+				const double X2 = U2.X * static_cast<double>(Width) - 0.5;
+				const double Y2 = U2.Y * static_cast<double>(Height) - 0.5;
+
+				const double Area = (X1 - X0) * (Y2 - Y0) - (Y1 - Y0) * (X2 - X0);
+				if (!FMath::IsFinite(Area) || FMath::Abs(Area) < 1.0e-5) return;
+				const double InvArea = 1.0 / Area;
+
+				const int32 MinX = FMath::Clamp(FMath::FloorToInt(FMath::Min3(X0, X1, X2)), 0, Width - 1);
+				const int32 MaxX = FMath::Clamp(FMath::CeilToInt(FMath::Max3(X0, X1, X2)), 0, Width - 1);
+				const int32 MinY = FMath::Clamp(FMath::FloorToInt(FMath::Min3(Y0, Y1, Y2)), 0, Height - 1);
+				const int32 MaxY = FMath::Clamp(FMath::CeilToInt(FMath::Max3(Y0, Y1, Y2)), 0, Height - 1);
+
+				for (int32 Py = MinY; Py <= MaxY; ++Py)
+				{
+					const int32 Row = Py * Width;
+					for (int32 Px = MinX; Px <= MaxX; ++Px)
+					{
+						const double W0 = ((X1 - Px) * (Y2 - Py) - (Y1 - Py) * (X2 - Px)) * InvArea;
+						const double W1 = ((X2 - Px) * (Y0 - Py) - (Y2 - Py) * (X0 - Px)) * InvArea;
+						const double W2 = 1.0 - W0 - W1;
+						if (W0 >= -1.0e-4 && W1 >= -1.0e-4 && W2 >= -1.0e-4)
+						{
+							if (OutUvOccupiedMask[Row + Px] == 0)
+							{
+								OutUvOccupiedMask[Row + Px] = 1;
+								++InOutCoveredPx;
+							}
+						}
+					}
+				}
+			};
+
+			OutUvOccupiedMask.SetNumZeroed(Width * Height);
+			int64 CoveredPx = 0;
+
+			if (SkelMesh->HasMeshDescription(0))
+			{
+				if (const FMeshDescription* MD = SkelMesh->GetMeshDescription(0))
+				{
+					FStaticMeshConstAttributes StaticAttrs(*MD);
+					TVertexInstanceAttributesConstRef<FVector2f> UVs = StaticAttrs.GetVertexInstanceUVs();
+					TPolygonGroupAttributesConstRef<FName> SlotNames = StaticAttrs.GetPolygonGroupMaterialSlotNames();
+					if (UVs.IsValid() && UVs.GetNumChannels() > 0)
+					{
+						for (const FPolygonGroupID PG : MD->PolygonGroups().GetElementIDs())
+						{
+							const FName PgSlot = SlotNames.IsValid() ? SlotNames[PG] : NAME_None;
+							if (TargetSlotName != NAME_None)
+							{
+								if (PgSlot != TargetSlotName) continue;
+							}
+							else if (!IsSkinMaterialSlotName(PgSlot.ToString()))
+							{
+								continue;
+							}
+							for (const FTriangleID TID : MD->GetPolygonGroupTriangles(PG))
+							{
+								const TArrayView<const FVertexInstanceID> Insts = MD->GetTriangleVertexInstances(TID);
+								if (Insts.Num() != 3) continue;
+								RasterizeUvTri(FVector2D(UVs.Get(Insts[0], 0)), FVector2D(UVs.Get(Insts[1], 0)), FVector2D(UVs.Get(Insts[2], 0)), CoveredPx);
+							}
+						}
+					}
+				}
+			}
+
+			// Fallback to RenderData UV0 if MeshDescription wasn't populated
+			if (CoveredPx == 0)
+			{
+				if (const FSkeletalMeshRenderData* RD = SkelMesh->GetResourceForRendering())
+				{
+					if (RD->LODRenderData.IsValidIndex(0))
+					{
+						const FSkeletalMeshLODRenderData& Lod0 = RD->LODRenderData[0];
+						const FStaticMeshVertexBuffer& SMVB = Lod0.StaticVertexBuffers.StaticMeshVertexBuffer;
+						const uint32 NumV = SMVB.GetNumVertices();
+						if (NumV > 0 && SMVB.GetNumTexCoords() > 0 && SMVB.GetTexCoordData() != nullptr && IsMultiSizeIndexContainerCPUAccessible(Lod0.MultiSizeIndexContainer))
+						{
+							TArray<uint32> Indices;
+							Lod0.MultiSizeIndexContainer.GetIndexBuffer(Indices);
+							for (const FSkelMeshRenderSection& Sec : Lod0.RenderSections)
+							{
+								if (TargetMaterialIndex != INDEX_NONE && static_cast<int32>(Sec.MaterialIndex) != TargetMaterialIndex) continue;
+								if (TargetMaterialIndex == INDEX_NONE && Mats.IsValidIndex(Sec.MaterialIndex) && !IsSkinMaterialSlotName(Mats[Sec.MaterialIndex].MaterialSlotName.ToString()))
+								{
+									continue;
+								}
+								const uint32 StartI = Sec.BaseIndex;
+								const uint32 EndI = FMath::Min<uint32>(static_cast<uint32>(Indices.Num()), StartI + Sec.NumTriangles * 3u);
+								for (uint32 i = StartI; i + 2 < EndI; i += 3)
+								{
+									const uint32 I0 = Indices[i], I1 = Indices[i + 1], I2 = Indices[i + 2];
+									if (I0 < NumV && I1 < NumV && I2 < NumV)
+									{
+										RasterizeUvTri(FVector2D(SMVB.GetVertexUV(I0, 0)), FVector2D(SMVB.GetVertexUV(I1, 0)), FVector2D(SMVB.GetVertexUV(I2, 0)), CoveredPx);
+									}
+								}
+							}
+						}
+					}
+				}
+			}
+
+			// Require meaningful UV coverage (>= 1% of image) so degenerate/zero-UV synthetic meshes fall back to image-based exterior gutter detection.
+			if (CoveredPx < static_cast<int64>(Width) * static_cast<int64>(Height) / 100)
+			{
+				OutUvOccupiedMask.Reset();
+				return false;
+			}
+			return true;
+		}
+
+		// Builds ValidMask (1 = valid/protected pixel, 0 = unpadded black UV gutter pixel) for a BGRA8 mip buffer.
+		static int32 BuildGutterValidMask(
+			const uint8* MipBytes,
+			int32 Width,
+			int32 Height,
+			const TArray<uint8>* OptionalUvOccupiedMask,
+			TArray<uint8>& OutValidMask)
+		{
+			const int32 NumPixels = Width * Height;
+			OutValidMask.SetNumUninitialized(NumPixels);
+			const bool bHasUvMask = (OptionalUvOccupiedMask && OptionalUvOccupiedMask->Num() == NumPixels);
+
+			int32 BlackCount = 0;
+			if (bHasUvMask)
+			{
+				for (int32 i = 0; i < NumPixels; ++i)
+				{
+					const uint8* Px = MipBytes + static_cast<SIZE_T>(i) * 4u;
+					const bool bIsDark = (Px[0] <= 2 && Px[1] <= 2 && Px[2] <= 2);
+					const bool bValid = (!bIsDark) || ((*OptionalUvOccupiedMask)[i] != 0);
+					OutValidMask[i] = bValid ? 1 : 0;
+					BlackCount += bValid ? 0 : 1;
+				}
+				return BlackCount;
+			}
+
+			// No UV mask available: protect isolated interior dark regions by only flagging dark pixels
+			// connected to the texture border (true exterior UV gutter), never small dark interior spots!
+			TArray<uint8> IsDarkMask;
+			IsDarkMask.SetNumUninitialized(NumPixels);
+			for (int32 i = 0; i < NumPixels; ++i)
+			{
+				const uint8* Px = MipBytes + static_cast<SIZE_T>(i) * 4u;
+				IsDarkMask[i] = (Px[0] <= 2 && Px[1] <= 2 && Px[2] <= 2) ? 1 : 0;
+				OutValidMask[i] = 1;
+			}
+
+			TArray<int32> Queue;
+			Queue.Reserve(Width * 4);
+			auto SeedBorder = [&](int32 Idx)
+			{
+				if (IsDarkMask[Idx] && OutValidMask[Idx])
+				{
+					OutValidMask[Idx] = 0;
+					++BlackCount;
+					Queue.Add(Idx);
+				}
+			};
+			for (int32 x = 0; x < Width; ++x)
+			{
+				SeedBorder(x);
+				SeedBorder((Height - 1) * Width + x);
+			}
+			for (int32 y = 1; y < Height - 1; ++y)
+			{
+				SeedBorder(y * Width);
+				SeedBorder(y * Width + (Width - 1));
+			}
+
+			int32 Head = 0;
+			while (Head < Queue.Num())
+			{
+				const int32 Cur = Queue[Head++];
+				const int32 x = Cur % Width;
+				const int32 y = Cur / Width;
+				const int32 Neigh[4] = {
+					(x > 0) ? (Cur - 1) : -1,
+					(x + 1 < Width) ? (Cur + 1) : -1,
+					(y > 0) ? (Cur - Width) : -1,
+					(y + 1 < Height) ? (Cur + Width) : -1
+				};
+				for (int32 k = 0; k < 4; ++k)
+				{
+					const int32 N = Neigh[k];
+					if (N >= 0 && IsDarkMask[N] && OutValidMask[N])
+					{
+						OutValidMask[N] = 0;
+						++BlackCount;
+						Queue.Add(N);
+					}
+				}
+			}
+			return BlackCount;
+		}
+
+		static bool InspectTextureBlackGutter(
 			UTexture2D* Tex,
+			USkeletalMeshComponent* OptionalComp,
+			int32 TargetMaterialIndex,
 			int32& OutWidth,
 			int32& OutHeight,
 			float& OutBlackPercent,
@@ -2192,42 +2484,37 @@ namespace ADO_NS
 			OutHeight = 0;
 			OutBlackPercent = 0.0f;
 			OutBorderBlackAdjacentPixels = 0;
-			if (!Tex) return;
+			if (!Tex) return false;
 
+			FTextureCompilingManager::Get().FinishCompilation({ Tex });
 			FTextureSource& Source = Tex->Source;
-			if (!Source.IsValid() || Source.GetFormat() != TSF_BGRA8 || Source.GetNumBlocks() != 1 || Source.GetNumSlices() != 1)
+			if (!Source.IsValid() || Source.GetFormat() != TSF_BGRA8 || Source.GetNumBlocks() != 1 || Source.GetNumSlices() != 1 || Source.GetNumLayers() != 1)
 			{
-				return;
+				return false;
 			}
 			const int64 SizeX64 = Source.GetSizeX();
 			const int64 SizeY64 = Source.GetSizeY();
 			if (SizeX64 <= 4 || SizeY64 <= 4 || SizeX64 > 16384 || SizeY64 > 16384)
 			{
-				return;
+				return false;
 			}
 			OutWidth = static_cast<int32>(SizeX64);
 			OutHeight = static_cast<int32>(SizeY64);
 			const int32 NumPixels = OutWidth * OutHeight;
 
 			const uint8* Mip0 = Source.LockMipReadOnly(0);
-			if (!Mip0) return;
+			if (!Mip0) return false;
 
+			TArray<uint8> UvOccupiedMask;
+			const bool bHasUv = BuildUv0OccupancyMaskForComponent(OptionalComp, TargetMaterialIndex, OutWidth, OutHeight, UvOccupiedMask);
 			TArray<uint8> ValidMask;
-			ValidMask.SetNumUninitialized(NumPixels);
-			int32 BlackCount = 0;
-			for (int32 i = 0; i < NumPixels; ++i)
-			{
-				const uint8* Px = Mip0 + static_cast<SIZE_T>(i) * 4u;
-				const bool bValid = (Px[0] > 2 || Px[1] > 2 || Px[2] > 2);
-				ValidMask[i] = bValid ? 1 : 0;
-				BlackCount += bValid ? 0 : 1;
-			}
+			const int32 BlackCount = BuildGutterValidMask(Mip0, OutWidth, OutHeight, bHasUv ? &UvOccupiedMask : nullptr, ValidMask);
 			Source.UnlockMip(0);
 
 			OutBlackPercent = 100.0f * static_cast<float>(BlackCount) / static_cast<float>(FMath::Max(1, NumPixels));
 			if (BlackCount == 0 || BlackCount == NumPixels)
 			{
-				return;
+				return true;
 			}
 
 			// Count black gutter pixels immediately 4-adjacent to valid skin pixels (the exact texels that bleed on VT mip/bilinear taps!)
@@ -2249,165 +2536,157 @@ namespace ADO_NS
 				}
 			}
 			OutBorderBlackAdjacentPixels = BorderAdjacent;
+			return true;
 		}
 
-		static int32 DilateTexture2DUVGutters(UTexture2D* Tex, int32 MaxDilationPasses)
+		static int32 DilateTexture2DUVGutters(
+			UTexture2D* Tex,
+			USkeletalMeshComponent* OptionalComp,
+			int32 TargetMaterialIndex,
+			int32 MaxDilationPasses)
 		{
-			if (!Tex || IsEngineOrMetaHumanTemplate(Tex) || Tex->CompressionSettings != TC_Default)
+			if (!Tex || !CanMutateUserAsset(Tex) || !IsSupportedSkinTextureCompression(Tex))
 			{
 				return 0;
 			}
+
+			// Skip clean textures (0 adjacent gutter pixels) so JPEG-compressed or already-padded textures are never dirtied/bloated.
+			int32 CheckW = 0, CheckH = 0, CheckBorderAdj = 0;
+			float CheckBlackPct = 0.0f;
+			if (!InspectTextureBlackGutter(Tex, OptionalComp, TargetMaterialIndex, CheckW, CheckH, CheckBlackPct, CheckBorderAdj) ||
+				CheckBorderAdj <= 0)
+			{
+				return 0;
+			}
+
 			FTextureSource& Source = Tex->Source;
-			if (!Source.IsValid() || Source.GetFormat() != TSF_BGRA8 || Source.GetNumBlocks() != 1 || Source.GetNumSlices() != 1 || Source.GetNumMips() != 1)
-			{
-				return 0;
-			}
-			const int64 SizeX64 = Source.GetSizeX();
-			const int64 SizeY64 = Source.GetSizeY();
-			if (SizeX64 <= 4 || SizeY64 <= 4 || SizeX64 > 16384 || SizeY64 > 16384)
-			{
-				return 0;
-			}
-			const int32 Width = static_cast<int32>(SizeX64);
-			const int32 Height = static_cast<int32>(SizeY64);
-			const int32 NumPixels = Width * Height;
-
-			const uint8* ReadMip0 = Source.LockMipReadOnly(0);
-			if (!ReadMip0) return 0;
-
-			TArray<uint8> ValidMask;
-			ValidMask.SetNumUninitialized(NumPixels);
-			int32 ValidCount = 0;
-			for (int32 i = 0; i < NumPixels; ++i)
-			{
-				const uint8* Px = ReadMip0 + static_cast<SIZE_T>(i) * 4u;
-				const bool bValid = (Px[0] > 2 || Px[1] > 2 || Px[2] > 2);
-				ValidMask[i] = bValid ? 1 : 0;
-				ValidCount += bValid ? 1 : 0;
-			}
-			Source.UnlockMip(0);
-
-			if (ValidCount == 0 || ValidCount == NumPixels)
-			{
-				return 0;
-			}
+			const int32 NumMips = Source.GetNumMips();
+			if (NumMips < 1) return 0;
 
 			static constexpr int32 DX[8] = { -1, 0, 1, -1, 1, -1, 0, 1 };
 			static constexpr int32 DY[8] = { -1, -1, -1, 0, 0, 1, 1, 1 };
 
-			TArray<uint8> QueuedMask;
-			QueuedMask.SetNumZeroed(NumPixels);
-			TArray<int32> CurrentFrontier;
-			TArray<int32> NextFrontier;
-			CurrentFrontier.Reserve(Width * 8);
-			NextFrontier.Reserve(Width * 8);
-
-			for (int32 y = 0; y < Height; ++y)
-			{
-				const int32 Row = y * Width;
-				for (int32 x = 0; x < Width; ++x)
-				{
-					const int32 Idx = Row + x;
-					if (ValidMask[Idx]) continue;
-					for (int32 d = 0; d < 8; ++d)
-					{
-						const int32 nx = x + DX[d];
-						const int32 ny = y + DY[d];
-						if (nx >= 0 && nx < Width && ny >= 0 && ny < Height && ValidMask[ny * Width + nx])
-						{
-							QueuedMask[Idx] = 1;
-							CurrentFrontier.Add(Idx);
-							break;
-						}
-					}
-				}
-			}
-
-			if (CurrentFrontier.IsEmpty())
-			{
-				return 0;
-			}
-
 			Tex->Modify();
 			Tex->PreEditChange(nullptr);
-			uint8* Mip0 = Source.LockMip(0);
-			if (!Mip0)
-			{
-				Tex->PostEditChange();
-				return 0;
-			}
 
 			int32 TotalDilated = 0;
-			TArray<uint32> PendingColors;
-			// MaxDilationPasses <= 0 means full-gutter BFS flood-fill (each empty pixel visited at most once: O(W*H) total),
-			// eliminating #000000 bleed at every mip level all the way down to 1x1!
-			const int32 SafePasses = (MaxDilationPasses <= 0) ? (Width + Height) : FMath::Clamp(MaxDilationPasses, 1, 4096);
-			for (int32 Pass = 0; Pass < SafePasses && !CurrentFrontier.IsEmpty(); ++Pass)
+			for (int32 MipIdx = 0; MipIdx < NumMips; ++MipIdx)
 			{
-				PendingColors.SetNumUninitialized(CurrentFrontier.Num(), EAllowShrinking::No);
-				for (int32 f = 0; f < CurrentFrontier.Num(); ++f)
+				const int32 Width = FMath::Max(1, CheckW >> MipIdx);
+				const int32 Height = FMath::Max(1, CheckH >> MipIdx);
+				const int32 NumPixels = Width * Height;
+				if (Width <= 2 || Height <= 2) continue;
+
+				uint8* MipData = Source.LockMip(MipIdx);
+				if (!MipData) continue;
+
+				TArray<uint8> UvOccupiedMask;
+				const bool bHasUv = (MipIdx == 0) && BuildUv0OccupancyMaskForComponent(OptionalComp, TargetMaterialIndex, Width, Height, UvOccupiedMask);
+				TArray<uint8> ValidMask;
+				const int32 BlackCount = BuildGutterValidMask(MipData, Width, Height, bHasUv ? &UvOccupiedMask : nullptr, ValidMask);
+				if (BlackCount == 0 || BlackCount == NumPixels)
 				{
-					const int32 Idx = CurrentFrontier[f];
-					const int32 x = Idx % Width;
-					const int32 y = Idx / Width;
-					uint32 SumB = 0, SumG = 0, SumR = 0, SumA = 0, Cnt = 0;
-					for (int32 d = 0; d < 8; ++d)
-					{
-						const int32 nx = x + DX[d];
-						const int32 ny = y + DY[d];
-						if (nx >= 0 && nx < Width && ny >= 0 && ny < Height)
-						{
-							const int32 nIdx = ny * Width + nx;
-							if (ValidMask[nIdx])
-							{
-								const uint8* NPx = Mip0 + static_cast<SIZE_T>(nIdx) * 4u;
-								SumB += NPx[0]; SumG += NPx[1]; SumR += NPx[2]; SumA += NPx[3];
-								++Cnt;
-							}
-						}
-					}
-					const uint32 B = Cnt ? (SumB / Cnt) : 0u;
-					const uint32 G = Cnt ? (SumG / Cnt) : 0u;
-					const uint32 R = Cnt ? (SumR / Cnt) : 0u;
-					const uint32 A = Cnt ? (SumA / Cnt) : 255u;
-					PendingColors[f] = B | (G << 8) | (R << 16) | (A << 24);
+					Source.UnlockMip(MipIdx);
+					continue;
 				}
 
-				NextFrontier.Reset();
-				for (int32 f = 0; f < CurrentFrontier.Num(); ++f)
-				{
-					const int32 Idx = CurrentFrontier[f];
-					uint8* Px = Mip0 + static_cast<SIZE_T>(Idx) * 4u;
-					const uint32 Packed = PendingColors[f];
-					Px[0] = static_cast<uint8>(Packed & 0xFFu);
-					Px[1] = static_cast<uint8>((Packed >> 8) & 0xFFu);
-					Px[2] = static_cast<uint8>((Packed >> 16) & 0xFFu);
-					Px[3] = static_cast<uint8>((Packed >> 24) & 0xFFu);
-					ValidMask[Idx] = 1;
-					++TotalDilated;
+				TArray<uint8> QueuedMask;
+				QueuedMask.SetNumZeroed(NumPixels);
+				TArray<int32> CurrentFrontier;
+				TArray<int32> NextFrontier;
+				CurrentFrontier.Reserve(Width * 8);
+				NextFrontier.Reserve(Width * 8);
 
-					const int32 x = Idx % Width;
-					const int32 y = Idx / Width;
-					for (int32 d = 0; d < 8; ++d)
+				for (int32 y = 0; y < Height; ++y)
+				{
+					const int32 Row = y * Width;
+					for (int32 x = 0; x < Width; ++x)
 					{
-						const int32 nx = x + DX[d];
-						const int32 ny = y + DY[d];
-						if (nx >= 0 && nx < Width && ny >= 0 && ny < Height)
+						const int32 Idx = Row + x;
+						if (ValidMask[Idx]) continue;
+						for (int32 d = 0; d < 8; ++d)
 						{
-							const int32 nIdx = ny * Width + nx;
-							if (!ValidMask[nIdx] && !QueuedMask[nIdx])
+							const int32 nx = x + DX[d];
+							const int32 ny = y + DY[d];
+							if (nx >= 0 && nx < Width && ny >= 0 && ny < Height && ValidMask[ny * Width + nx])
 							{
-								QueuedMask[nIdx] = 1;
-								NextFrontier.Add(nIdx);
+								QueuedMask[Idx] = 1;
+								CurrentFrontier.Add(Idx);
+								break;
 							}
 						}
 					}
 				}
-				Swap(CurrentFrontier, NextFrontier);
+
+				TArray<uint32> PendingColors;
+				const int32 SafePasses = (MaxDilationPasses <= 0) ? (Width + Height) : FMath::Clamp(MaxDilationPasses, 1, 4096);
+				for (int32 Pass = 0; Pass < SafePasses && !CurrentFrontier.IsEmpty(); ++Pass)
+				{
+					PendingColors.SetNumUninitialized(CurrentFrontier.Num(), EAllowShrinking::No);
+					for (int32 f = 0; f < CurrentFrontier.Num(); ++f)
+					{
+						const int32 Idx = CurrentFrontier[f];
+						const int32 x = Idx % Width;
+						const int32 y = Idx / Width;
+						uint32 SumB = 0, SumG = 0, SumR = 0, SumA = 0, Cnt = 0;
+						for (int32 d = 0; d < 8; ++d)
+						{
+							const int32 nx = x + DX[d];
+							const int32 ny = y + DY[d];
+							if (nx >= 0 && nx < Width && ny >= 0 && ny < Height)
+							{
+								const int32 nIdx = ny * Width + nx;
+								if (ValidMask[nIdx])
+								{
+									const uint8* NPx = MipData + static_cast<SIZE_T>(nIdx) * 4u;
+									SumB += NPx[0]; SumG += NPx[1]; SumR += NPx[2]; SumA += NPx[3];
+									++Cnt;
+								}
+							}
+						}
+						const uint32 B = Cnt ? (SumB / Cnt) : 0u;
+						const uint32 G = Cnt ? (SumG / Cnt) : 0u;
+						const uint32 R = Cnt ? (SumR / Cnt) : 0u;
+						const uint32 A = Cnt ? (SumA / Cnt) : 255u;
+						PendingColors[f] = B | (G << 8) | (R << 16) | (A << 24);
+					}
+
+					NextFrontier.Reset();
+					for (int32 f = 0; f < CurrentFrontier.Num(); ++f)
+					{
+						const int32 Idx = CurrentFrontier[f];
+						uint8* Px = MipData + static_cast<SIZE_T>(Idx) * 4u;
+						const uint32 Packed = PendingColors[f];
+						Px[0] = static_cast<uint8>(Packed & 0xFFu);
+						Px[1] = static_cast<uint8>((Packed >> 8) & 0xFFu);
+						Px[2] = static_cast<uint8>((Packed >> 16) & 0xFFu);
+						Px[3] = static_cast<uint8>((Packed >> 24) & 0xFFu);
+						ValidMask[Idx] = 1;
+						++TotalDilated;
+
+						const int32 x = Idx % Width;
+						const int32 y = Idx / Width;
+						for (int32 d = 0; d < 8; ++d)
+						{
+							const int32 nx = x + DX[d];
+							const int32 ny = y + DY[d];
+							if (nx >= 0 && nx < Width && ny >= 0 && ny < Height)
+							{
+								const int32 nIdx = ny * Width + nx;
+								if (!ValidMask[nIdx] && !QueuedMask[nIdx])
+								{
+									QueuedMask[nIdx] = 1;
+									NextFrontier.Add(nIdx);
+								}
+							}
+						}
+					}
+					Swap(CurrentFrontier, NextFrontier);
+				}
+
+				Source.UnlockMip(MipIdx);
 			}
 
-			Source.UnlockMip(0);
-			Tex->UpdateResource();
 			Tex->PostEditChange();
 			Tex->MarkPackageDirty();
 			return TotalDilated;
@@ -2420,7 +2699,7 @@ namespace ADO_NS
 			{
 				if (UMaterialInstanceConstant* Mic = Cast<UMaterialInstanceConstant>(Cur))
 				{
-					return IsEngineOrMetaHumanTemplate(Mic) ? nullptr : Mic;
+					return CanMutateUserAsset(Mic) ? Mic : nullptr;
 				}
 				if (UMaterialInstanceDynamic* Mid = Cast<UMaterialInstanceDynamic>(Cur))
 				{
@@ -2465,17 +2744,32 @@ namespace ADO_NS
 		{
 			if (!Comp) return nullptr;
 			const int32 NumMats = Comp->GetNumMaterials();
+			const TArray<FName> SlotNames = Comp->GetMaterialSlotNames();
+			UMaterialInterface* BestMat = nullptr;
+			int32 BestScore = -1000;
 			for (int32 i = 0; i < NumMats; ++i)
 			{
 				UMaterialInterface* Mat = Comp->GetMaterial(i);
 				if (!Mat) continue;
-				const FName SlotName = Comp->GetMaterialSlotNames().IsValidIndex(i) ? Comp->GetMaterialSlotNames()[i] : NAME_None;
-				if (IsSkinMaterialSlotName(SlotName.ToString()) && IsSkinMaterialSlotName(Mat->GetName()))
+				const FString SlotStr = SlotNames.IsValidIndex(i) ? SlotNames[i].ToString() : FString();
+				const FString MatStr = Mat->GetName();
+				int32 Score = 0;
+				if (!IsSkinMaterialSlotName(SlotStr) || !IsSkinMaterialSlotName(MatStr)) Score -= 100;
+				const FString CombinedLower = (SlotStr + TEXT("_") + MatStr).ToLower();
+				if (CombinedLower.Contains(TEXT("skin")) || CombinedLower.Contains(TEXT("head")) ||
+					CombinedLower.Contains(TEXT("body")) || CombinedLower.Contains(TEXT("face")))
 				{
-					return Mat;
+					Score += 20;
+				}
+				if (CombinedLower.Contains(TEXT("lod0")) || CombinedLower.Contains(TEXT("lod1"))) Score += 5;
+				if (Mat->GetSubsurfaceProfile_Internal() != nullptr) Score += 10;
+				if (Score > BestScore)
+				{
+					BestScore = Score;
+					BestMat = Mat;
 				}
 			}
-			return NumMats > 0 ? Comp->GetMaterial(0) : nullptr;
+			return BestMat;
 		}
 	} // namespace BakedSkinSeamDetail
 
@@ -2576,9 +2870,13 @@ namespace ADO_NS
 					Metric.ParameterName = ParamInfo.Name.ToString();
 					Metric.TexturePath = Tex2D->GetPathName();
 					Metric.bVirtualTextured = Tex2D->VirtualTextureStreaming != 0;
-					BakedSkinSeamDetail::InspectTextureBlackGutter(
-						Tex2D, Metric.Width, Metric.Height, Metric.BlackGutterPercent, Metric.BorderBlackAdjacentPixels);
-					Metric.bNeedsDilation = (Metric.BorderBlackAdjacentPixels > 0 && Metric.BlackGutterPercent > MaxAllowedBlackGutterPercent);
+					const bool bInspected = BakedSkinSeamDetail::InspectTextureBlackGutter(
+						Tex2D, Comp, m, Metric.Width, Metric.Height, Metric.BlackGutterPercent, Metric.BorderBlackAdjacentPixels);
+					if (!bInspected)
+					{
+						Metric.ParameterName += TEXT(" [UNINSPECTED_FORMAT]");
+					}
+					Metric.bNeedsDilation = (bInspected && Metric.BorderBlackAdjacentPixels > 0 && Metric.BlackGutterPercent > MaxAllowedBlackGutterPercent);
 
 					if (Metric.BlackGutterPercent > Report.MaxBlackGutterPercent)
 					{
@@ -2631,6 +2929,7 @@ namespace ADO_NS
 		}
 
 		TArray<UObject*> ModifiedAssets;
+		TArray<UTexture*> DilatedTextures;
 
 		// 1. Dilate unpadded #000000 UV gutters on user-owned (/Game/) baked skin textures
 		if (bDilateBakedSkinTextures)
@@ -2662,12 +2961,13 @@ namespace ADO_NS
 						if (!BakedSkinSeamDetail::IsSkinColorOrScatterParam(ParamInfo.Name, Tex2D)) continue;
 						ProcessedTextures.Add(Tex2D);
 
-						const int32 DilatedPx = BakedSkinSeamDetail::DilateTexture2DUVGutters(Tex2D, MaxDilationPasses);
+						const int32 DilatedPx = BakedSkinSeamDetail::DilateTexture2DUVGutters(Tex2D, Comp, m, MaxDilationPasses);
 						if (DilatedPx > 0)
 						{
 							++Report.DilatedTextureCount;
 							Report.TotalDilatedPixels += DilatedPx;
 							ModifiedAssets.AddUnique(Tex2D);
+							DilatedTextures.AddUnique(Tex2D);
 						}
 					}
 				}
@@ -2686,7 +2986,8 @@ namespace ADO_NS
 
 			// Align Head skin MICs' BentNormal/MaterialAO to Body (since Body lacks a BentNormal texture map).
 			// Unwraps UMaterialInstanceDynamic wrappers (created by MetaHuman Face RigLogic) to their underlying
-			// character-owned UMaterialInstanceConstant across all Face LOD slots (LOD0/1/3/5-7).
+			// character-owned UMaterialInstanceConstant across all Face LOD slots (LOD0/1/3/5-7), only mutating
+			// MICs that actually expose the switch parameter.
 			if (bHarmonizeIndirectLightingSwitches && PreAudit.bIndirectLightingSwitchMismatch && FaceComponent)
 			{
 				TArray<UMaterialInstanceConstant*> FaceSkinMics;
@@ -2696,15 +2997,25 @@ namespace ADO_NS
 					bool bChangedMic = false;
 					if (PreAudit.bFoundHeadBentNormalSwitch && PreAudit.bFoundBodyBentNormalSwitch && PreAudit.bHeadUseBentNormal != PreAudit.bBodyUseBentNormal)
 					{
-						FaceMic->Modify();
-						FaceMic->SetStaticSwitchParameterValueEditorOnly(FMaterialParameterInfo(FName(TEXT("Use Bent Normal"))), PreAudit.bBodyUseBentNormal);
-						bChangedMic = true;
+						bool bCurVal = false;
+						FGuid ExprGuid;
+						if (FaceMic->GetStaticSwitchParameterValue(FMaterialParameterInfo(FName(TEXT("Use Bent Normal"))), bCurVal, ExprGuid) && bCurVal != PreAudit.bBodyUseBentNormal)
+						{
+							FaceMic->Modify();
+							FaceMic->SetStaticSwitchParameterValueEditorOnly(FMaterialParameterInfo(FName(TEXT("Use Bent Normal"))), PreAudit.bBodyUseBentNormal);
+							bChangedMic = true;
+						}
 					}
 					if (PreAudit.bFoundHeadMaterialAOSwitch && PreAudit.bFoundBodyMaterialAOSwitch && PreAudit.bHeadUseMaterialAO != PreAudit.bBodyUseMaterialAO)
 					{
-						FaceMic->Modify();
-						FaceMic->SetStaticSwitchParameterValueEditorOnly(FMaterialParameterInfo(FName(TEXT("Use Material AO"))), PreAudit.bBodyUseMaterialAO);
-						bChangedMic = true;
+						bool bCurVal = false;
+						FGuid ExprGuid;
+						if (FaceMic->GetStaticSwitchParameterValue(FMaterialParameterInfo(FName(TEXT("Use Material AO"))), bCurVal, ExprGuid) && bCurVal != PreAudit.bBodyUseMaterialAO)
+						{
+							FaceMic->Modify();
+							FaceMic->SetStaticSwitchParameterValueEditorOnly(FMaterialParameterInfo(FName(TEXT("Use Material AO"))), PreAudit.bBodyUseMaterialAO);
+							bChangedMic = true;
+						}
 					}
 					if (bChangedMic)
 					{
@@ -2717,22 +3028,48 @@ namespace ADO_NS
 				}
 			}
 
-			// Align Body Micro Skin Tiling to Head Micro Skin Tiling (so pore scale matches across collar!)
+			// Align Body Micro Skin Tiling (or MicroNormalTiling) to Head Micro Skin Tiling (so pore scale matches across collar!)
 			if (bHarmonizeMicroSkinTiling && PreAudit.bMicroTilingMismatch && PreAudit.HeadMicroSkinTiling > 0.0f && BodyComponent)
 			{
+				static const FName TilingParamNames[2] = { FName(TEXT("Micro Skin Tiling")), FName(TEXT("MicroNormalTiling")) };
 				TArray<UMaterialInstanceConstant*> BodySkinMics;
 				BakedSkinSeamDetail::CollectEditableSkinMics(BodyComponent, BodySkinMics);
 				for (UMaterialInstanceConstant* BodyMic : BodySkinMics)
 				{
-					float DummyVal = 0.0f;
-					if (BodyMic->GetScalarParameterValue(FMaterialParameterInfo(FName(TEXT("Micro Skin Tiling"))), DummyVal))
+					bool bChangedMic = false;
+					for (const FName& TilingParam : TilingParamNames)
 					{
-						BodyMic->Modify();
-						BodyMic->SetScalarParameterValueEditorOnly(FMaterialParameterInfo(FName(TEXT("Micro Skin Tiling"))), PreAudit.HeadMicroSkinTiling);
+						float DummyVal = 0.0f;
+						if (BodyMic->GetScalarParameterValue(FMaterialParameterInfo(TilingParam), DummyVal))
+						{
+							BodyMic->Modify();
+							BodyMic->SetScalarParameterValueEditorOnly(FMaterialParameterInfo(TilingParam), PreAudit.HeadMicroSkinTiling);
+							bChangedMic = true;
+						}
+					}
+					if (bChangedMic)
+					{
 						BodyMic->PostEditChange();
 						BodyMic->MarkPackageDirty();
 						ModifiedAssets.AddUnique(BodyMic);
 						Report.bHarmonizedMicroSkinTiling = true;
+					}
+				}
+				// Also update any runtime UMaterialInstanceDynamic wrapper on BodyComponent so local MID overrides don't shadow the MIC fix
+				const int32 NumBodyMats = BodyComponent->GetNumMaterials();
+				for (int32 m = 0; m < NumBodyMats; ++m)
+				{
+					if (UMaterialInstanceDynamic* BodyMid = Cast<UMaterialInstanceDynamic>(BodyComponent->GetMaterial(m)))
+					{
+						for (const FName& TilingParam : TilingParamNames)
+						{
+							float DummyVal = 0.0f;
+							if (BodyMid->GetScalarParameterValue(FMaterialParameterInfo(TilingParam), DummyVal))
+							{
+								BodyMid->SetScalarParameterValue(TilingParam, PreAudit.HeadMicroSkinTiling);
+								Report.bHarmonizedMicroSkinTiling = true;
+							}
+						}
 					}
 				}
 			}
@@ -2746,6 +3083,10 @@ namespace ADO_NS
 			Report.bRanGeometrySeamWeld = GeomFix.bSuccess;
 		}
 
+		if (DilatedTextures.Num() > 0)
+		{
+			FTextureCompilingManager::Get().FinishCompilation(DilatedTextures);
+		}
 		if (ModifiedAssets.Num() > 0)
 		{
 			if (BodyComponent) { BodyComponent->MarkRenderStateDirty(); }

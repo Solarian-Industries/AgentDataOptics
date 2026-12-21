@@ -32,6 +32,8 @@ When you vendor Layer A into your own plugin under a private namespace (e.g. `AD
 | `groom` | `ADO_Groom.h`, `ADO_GroomImpl.inl`, `ADO_Groom.cpp` | `HairStrandsCore` *(optional; disable with `--no-groom`)* |
 | `destructible` | `ADO_Destructible.h/.cpp` | `GeometryCollectionEngine`, `Chaos` *(core UE Engine modules — zero UE plugin required)* |
 | `seam_diff` | `ADO_SeamDiff.h/.cpp` | `AnimationCore` |
+| `lod_pose_parity` | `ADO_LodPoseParity.h/.cpp` | `AnimationCore` |
+| `nanite_optics` | `ADO_NaniteOptics.h/.cpp` | *(none beyond `core`)* |
 | `topology_audit` | `ADO_TopologyAudit.h/.cpp` | *(none beyond `core`)* |
 | `deformation_diff` | `ADO_DeformationDiff.h`, `ADO_GeoCacheImpl.inl`, `ADO_DeformationDiff.cpp` | `GeometryCache` *(optional; disable with `--no-geometry-cache`)* |
 | `level_grounding` | `ADO_LevelGrounding.h/.cpp` | *(none beyond `core`)* |

@@ -210,7 +210,7 @@ namespace ADO_NS
 			{
 				for (int32 i = 0; i < G->WorldPositions.Num(); ++i)
 				{
-					if (!G->ValidSectionVertexMask.IsValidIndex(i) || G->ValidSectionVertexMask[i])
+					if ((!G->ValidSectionVertexMask.IsValidIndex(i) || G->ValidSectionVertexMask[i]) && !G->WorldPositions[i].ContainsNaN())
 					{
 						Bounds += G->WorldPositions[i];
 					}
@@ -229,8 +229,11 @@ namespace ADO_NS
 		}
 
 		FVector UpAxis = FVector::UpVector;
-		FVector LateralAxis = FVector::ForwardVector;
-		FVector ForwardAxis = FVector::RightVector;
+		const FQuat InitRot = Comps[0]->GetComponentQuat();
+		FVector LateralAxis = InitRot.RotateVector(FVector::ForwardVector).GetSafeNormal();
+		FVector ForwardAxis = InitRot.RotateVector(FVector::RightVector).GetSafeNormal();
+		if (LateralAxis.IsNearlyZero()) LateralAxis = FVector::ForwardVector;
+		if (ForwardAxis.IsNearlyZero()) ForwardAxis = FVector::RightVector;
 		FVector HeadWorldLocation = FVector::ZeroVector;
 		bool bHasHeadBone = false;
 		bool bResolvedClavicles = false;
@@ -401,7 +404,9 @@ namespace ADO_NS
 				{
 					CentroidX = FMath::Clamp(SumX / static_cast<double>(CntX), 1.0, static_cast<double>(SafeRes) - 2.0);
 				}
-				const int32 MaxLeftX = FMath::FloorToInt(CentroidX);
+				// Exact integer involution (MirrorX = TwoCentroidInt - x) guarantees no centerline column is ever skipped!
+				const int32 TwoCentroidInt = FMath::RoundToInt(2.0 * CentroidX);
+				const int32 MaxLeftX = TwoCentroidInt / 2;
 
 				for (int32 y = MinFgRow; y <= MaxFgRow; ++y)
 				{
@@ -439,7 +444,7 @@ namespace ADO_NS
 					VisitedRight.Init(false, SafeRes);
 					for (int32 x = 0; x <= MaxLeftX; ++x)
 					{
-						const int32 MirrorX = FMath::RoundToInt(2.0 * CentroidX - static_cast<double>(x));
+						const int32 MirrorX = TwoCentroidInt - x;
 						const int32 IdxL = y * SafeRes + x;
 						const bool bL = IsValidFg(FrontAov.DepthPixels[IdxL].R);
 						if (MirrorX < 0 || MirrorX >= SafeRes)
@@ -718,6 +723,7 @@ namespace ADO_NS
 			{
 				if (G->ValidSectionVertexMask.IsValidIndex(v) && !G->ValidSectionVertexMask[v]) continue;
 				const FVector& P = G->WorldPositions[v];
+				if (P.ContainsNaN()) continue;
 				AllReferencePoints.Add(P);
 				const bool bIsFace = bHasHeadBone
 					? (FVector::DistSquared(P, HeadWorldLocation) <= FMath::Square(TotalHeightCm * 0.14))
@@ -794,6 +800,13 @@ namespace ADO_NS
 					static_cast<int32>(G->Indices[t + 2])
 				};
 				if (!G->WorldPositions.IsValidIndex(V[0]) || !G->WorldPositions.IsValidIndex(V[1]) || !G->WorldPositions.IsValidIndex(V[2])) continue;
+				if ((G->ValidSectionVertexMask.IsValidIndex(V[0]) && !G->ValidSectionVertexMask[V[0]]) ||
+					(G->ValidSectionVertexMask.IsValidIndex(V[1]) && !G->ValidSectionVertexMask[V[1]]) ||
+					(G->ValidSectionVertexMask.IsValidIndex(V[2]) && !G->ValidSectionVertexMask[V[2]]))
+				{
+					continue;
+				}
+				if (G->WorldPositions[V[0]].ContainsNaN() || G->WorldPositions[V[1]].ContainsNaN() || G->WorldPositions[V[2]].ContainsNaN()) continue;
 				if (!IsFaceVert(V[0]) && !IsFaceVert(V[1]) && !IsFaceVert(V[2])) continue;
 				for (int32 e = 0; e < 3; ++e)
 				{

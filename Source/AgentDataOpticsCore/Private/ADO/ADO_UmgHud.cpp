@@ -41,17 +41,28 @@ namespace ADO_NS
 		float MaxAllowedOuterWingLeakRatio,
 		float MinWcagContrastRatio,
 		float MaxAllowedHoverJitterPx,
-		const FString& OptionalDiagnosticStripPngPath)
+		const FString& OptionalDiagnosticStripPngPath,
+		bool bPremultipliedAlpha)
 	{
 		FUmgHudOpticsReport Report;
 		Report.Width = Width;
 		Report.Height = Height;
 
-		if (Width <= 0 || Height <= 0 || RgbaPixels.Num() != Width * Height)
+		const int64 PixelCount64 = static_cast<int64>(Width) * static_cast<int64>(Height);
+		constexpr int64 MaxSafeHudPixels = (1LL << 28); // 268M px cap prevents 32-bit int overflow / heap OOB
+		if (Width <= 0 || Height <= 0 || PixelCount64 <= 0 || PixelCount64 > MaxSafeHudPixels || static_cast<int64>(RgbaPixels.Num()) != PixelCount64)
 		{
+			Report.FailureCode = TEXT("HUD_INVALID_BUFFER");
 			Report.SummaryLog = TEXT("[AgentDataOptics — UmgHud] Failed: Invalid RGBA buffer dimensions.");
 			return Report;
 		}
+		if (OptionalHoverPixels != nullptr && static_cast<int64>(OptionalHoverPixels->Num()) != PixelCount64)
+		{
+			Report.FailureCode = TEXT("HUD_HOVER_DIMENSION_MISMATCH");
+			Report.SummaryLog = TEXT("[AgentDataOptics — UmgHud] Failed: OptionalHoverPixels length does not match base RGBA buffer.");
+			return Report;
+		}
+		const int32 TotalPixels = static_cast<int32>(PixelCount64);
 
 		Report.AspectRatio = static_cast<float>(Width) / static_cast<float>(Height);
 		Report.bIsUltrawideCanvas = (Report.AspectRatio >= 2.2f);
@@ -71,7 +82,7 @@ namespace ADO_NS
 		double DungeonContrastSum = 0.0;
 		double BaseCx = 0.0, BaseCy = 0.0, BaseWeight = 0.0;
 		TArray<float> PixLum;
-		PixLum.Init(-1.0f, Width * Height);
+		PixLum.Init(-1.0f, TotalPixels);
 
 		for (int32 y = 0; y < Height; ++y)
 		{
@@ -83,26 +94,53 @@ namespace ADO_NS
 
 				++Report.ActiveUiPixelCount;
 				const float Alpha = static_cast<float>(Px.A) / 255.0f;
-				BaseCx += static_cast<double>(x) * Alpha;
-				BaseCy += static_cast<double>(y) * Alpha;
-				BaseWeight += Alpha;
+				// Use binary visibility mask weight (1.0) so hover opacity/glow changes never create fake layout jitter shifts!
+				BaseCx += static_cast<double>(x);
+				BaseCy += static_cast<double>(y);
+				BaseWeight += 1.0;
 
 				if (Report.bIsUltrawideCanvas && (x < SafeMinX || x >= SafeMaxX))
 				{
 					++Report.OuterWingLeakPixelCount;
 				}
 
-				const FLinearColor Fg(
+				const FLinearColor RawLin(
 					UmgHudInternal::SrgbByteToLinear(Px.R),
 					UmgHudInternal::SrgbByteToLinear(Px.G),
 					UmgHudInternal::SrgbByteToLinear(Px.B),
 					1.0f);
-				if (Px.A >= 180)
+				FLinearColor StraightFg = RawLin;
+				FLinearColor CompSnow;
+				FLinearColor CompDungeon;
+				if (bPremultipliedAlpha)
 				{
-					PixLum[Idx] = UmgHudInternal::WcagRelativeLuminance(Fg);
+					const float InvA = (Alpha > 1.0e-4f) ? (1.0f / Alpha) : 1.0f;
+					StraightFg = FLinearColor(
+						FMath::Clamp(RawLin.R * InvA, 0.0f, 1.0f),
+						FMath::Clamp(RawLin.G * InvA, 0.0f, 1.0f),
+						FMath::Clamp(RawLin.B * InvA, 0.0f, 1.0f),
+						1.0f);
+					CompSnow = FLinearColor(
+						FMath::Clamp(RawLin.R + SnowBg.R * (1.0f - Alpha), 0.0f, 1.0f),
+						FMath::Clamp(RawLin.G + SnowBg.G * (1.0f - Alpha), 0.0f, 1.0f),
+						FMath::Clamp(RawLin.B + SnowBg.B * (1.0f - Alpha), 0.0f, 1.0f),
+						1.0f);
+					CompDungeon = FLinearColor(
+						FMath::Clamp(RawLin.R + DungeonBg.R * (1.0f - Alpha), 0.0f, 1.0f),
+						FMath::Clamp(RawLin.G + DungeonBg.G * (1.0f - Alpha), 0.0f, 1.0f),
+						FMath::Clamp(RawLin.B + DungeonBg.B * (1.0f - Alpha), 0.0f, 1.0f),
+						1.0f);
 				}
-				const FLinearColor CompSnow = Fg * Alpha + SnowBg * (1.0f - Alpha);
-				const FLinearColor CompDungeon = Fg * Alpha + DungeonBg * (1.0f - Alpha);
+				else
+				{
+					CompSnow = StraightFg * Alpha + SnowBg * (1.0f - Alpha);
+					CompDungeon = StraightFg * Alpha + DungeonBg * (1.0f - Alpha);
+				}
+
+				if (Px.A >= 200)
+				{
+					PixLum[Idx] = UmgHudInternal::WcagRelativeLuminance(StraightFg);
+				}
 				SnowContrastSum += UmgHudInternal::WcagContrast(UmgHudInternal::WcagRelativeLuminance(CompSnow), SnowLum);
 				DungeonContrastSum += UmgHudInternal::WcagContrast(UmgHudInternal::WcagRelativeLuminance(CompDungeon), DungeonLum);
 			}
@@ -131,7 +169,7 @@ namespace ADO_NS
 					const float C = PixLum[y * Width + x];
 					if (C < 0.0f) continue;
 
-					// Require the pixel itself to sit directly on an internal edge (3x3 contrast >= 1.04)
+					// Require a true high-frequency stroke edge (3x3 contrast >= 1.10 AND sharper than a smooth linear panel gradient)
 					bool bAllOpaque3 = true;
 					float Min3 = C, Max3 = C;
 					for (int32 dy = -1; dy <= 1 && bAllOpaque3; ++dy)
@@ -145,7 +183,15 @@ namespace ADO_NS
 							Max3 = FMath::Max(Max3, L);
 						}
 					}
-					if (!bAllOpaque3 || UmgHudInternal::WcagContrast(Max3, Min3) < 1.04f) continue;
+					if (!bAllOpaque3 || UmgHudInternal::WcagContrast(Max3, Min3) < 1.10f) continue;
+
+					// Reject gentle monotonic background gradients (where 2nd derivative / Laplacian is near zero)
+					const float LLeft = PixLum[y * Width + (x - 1)];
+					const float LRight = PixLum[y * Width + (x + 1)];
+					const float LUp = PixLum[(y - 1) * Width + x];
+					const float LDown = PixLum[(y + 1) * Width + x];
+					const float LapMag = FMath::Abs(4.0f * C - LLeft - LRight - LUp - LDown);
+					if (LapMag < 0.008f) continue;
 
 					bool bAllOpaque7 = true;
 					float MinL = C, MaxL = C;
@@ -178,9 +224,10 @@ namespace ADO_NS
 			Report.InternalTextWcagContrastP10 = InternalEdgeContrasts[InternalEdgeContrasts.Num() / 10];
 		}
 
-		if (OptionalHoverPixels && OptionalHoverPixels->Num() == RgbaPixels.Num())
+		if (OptionalHoverPixels)
 		{
 			int32 DiffPx = 0;
+			int32 UnionActivePx = 0;
 			double HovCx = 0.0, HovCy = 0.0, HovWeight = 0.0;
 			for (int32 y = 0; y < Height; ++y)
 			{
@@ -189,19 +236,19 @@ namespace ADO_NS
 					const int32 Idx = y * Width + x;
 					const FColor& A = RgbaPixels[Idx];
 					const FColor& B = (*OptionalHoverPixels)[Idx];
+					if (A.A >= 20 || B.A >= 20) ++UnionActivePx;
 					if (B.A >= 20)
 					{
-						const float Alpha = static_cast<float>(B.A) / 255.0f;
-						HovCx += static_cast<double>(x) * Alpha;
-						HovCy += static_cast<double>(y) * Alpha;
-						HovWeight += Alpha;
+						HovCx += static_cast<double>(x);
+						HovCy += static_cast<double>(y);
+						HovWeight += 1.0;
 					}
 					const int32 Delta = FMath::Abs(int32(A.R) - int32(B.R)) + FMath::Abs(int32(A.G) - int32(B.G)) +
 						FMath::Abs(int32(A.B) - int32(B.B)) + FMath::Abs(int32(A.A) - int32(B.A));
 					if (Delta > 24) ++DiffPx;
 				}
 			}
-			Report.HoverPixelDiffRatio = (Report.ActiveUiPixelCount > 0) ? static_cast<float>(DiffPx) / static_cast<float>(Report.ActiveUiPixelCount) : 0.0f;
+			Report.HoverPixelDiffRatio = (UnionActivePx > 0) ? FMath::Clamp(static_cast<float>(DiffPx) / static_cast<float>(UnionActivePx), 0.0f, 1.0f) : 0.0f;
 			if (BaseWeight > 1.0 && HovWeight > 1.0)
 			{
 				const double Dx = (HovCx / HovWeight) - (BaseCx / BaseWeight);
@@ -227,7 +274,7 @@ namespace ADO_NS
 		if (!OptionalDiagnosticStripPngPath.IsEmpty())
 		{
 			TArray<FColor> Canvas;
-			Canvas.SetNum(Width * Height);
+			Canvas.SetNum(TotalPixels);
 			for (int32 y = 0; y < Height; ++y)
 			{
 				for (int32 x = 0; x < Width; ++x)
@@ -237,11 +284,23 @@ namespace ADO_NS
 					const bool bOuter = Report.bIsUltrawideCanvas && (x < SafeMinX || x >= SafeMaxX);
 					const FColor Bg = bOuter ? FColor(42, 16, 22, 255) : FColor(26, 28, 34, 255);
 					const float A = static_cast<float>(Px.A) / 255.0f;
-					FColor Out(
-						static_cast<uint8>(FMath::Clamp(Px.R * A + Bg.R * (1.0f - A), 0.0f, 255.0f)),
-						static_cast<uint8>(FMath::Clamp(Px.G * A + Bg.G * (1.0f - A), 0.0f, 255.0f)),
-						static_cast<uint8>(FMath::Clamp(Px.B * A + Bg.B * (1.0f - A), 0.0f, 255.0f)),
-						255);
+					FColor Out;
+					if (bPremultipliedAlpha)
+					{
+						Out = FColor(
+							static_cast<uint8>(FMath::Clamp(Px.R + Bg.R * (1.0f - A), 0.0f, 255.0f)),
+							static_cast<uint8>(FMath::Clamp(Px.G + Bg.G * (1.0f - A), 0.0f, 255.0f)),
+							static_cast<uint8>(FMath::Clamp(Px.B + Bg.B * (1.0f - A), 0.0f, 255.0f)),
+							255);
+					}
+					else
+					{
+						Out = FColor(
+							static_cast<uint8>(FMath::Clamp(Px.R * A + Bg.R * (1.0f - A), 0.0f, 255.0f)),
+							static_cast<uint8>(FMath::Clamp(Px.G * A + Bg.G * (1.0f - A), 0.0f, 255.0f)),
+							static_cast<uint8>(FMath::Clamp(Px.B * A + Bg.B * (1.0f - A), 0.0f, 255.0f)),
+							255);
+					}
 					if (bOuter && Px.A >= 20)
 					{
 						Out = FColor(255, 50, 190, 255); // highlight outer-wing leak pixels in magenta
@@ -296,8 +355,10 @@ namespace ADO_NS
 		Img.ChangeFormat(ERawImageFormat::BGRA8, EGammaSpace::sRGB);
 		const int32 W = Img.SizeX;
 		const int32 H = Img.SizeY;
-		const int64 ExpectedBytes = static_cast<int64>(W) * static_cast<int64>(H) * static_cast<int64>(sizeof(FColor));
-		if (W <= 0 || H <= 0 || Img.RawData.Num() < ExpectedBytes)
+		const int64 PixelCount64 = static_cast<int64>(W) * static_cast<int64>(H);
+		constexpr int64 MaxSafePngPixels = (1LL << 28);
+		const int64 ExpectedBytes = PixelCount64 * static_cast<int64>(sizeof(FColor));
+		if (W <= 0 || H <= 0 || PixelCount64 <= 0 || PixelCount64 > MaxSafePngPixels || Img.RawData.Num() < ExpectedBytes)
 		{
 			Report.FailureCode = TEXT("HUD_PNG_LOAD_FAILED");
 			Report.SummaryLog = FString::Printf(TEXT("[AgentDataOptics — UmgHud] Invalid decoded image dimensions (%dx%d, bytes=%lld): %s"),
@@ -305,7 +366,7 @@ namespace ADO_NS
 			return Report;
 		}
 		TArray<FColor> Pixels;
-		Pixels.SetNumUninitialized(W * H);
+		Pixels.SetNumUninitialized(static_cast<int32>(PixelCount64));
 		FMemory::Memcpy(Pixels.GetData(), Img.RawData.GetData(), static_cast<SIZE_T>(ExpectedBytes));
 
 		TArray<FColor> HoverPixels;
@@ -327,7 +388,7 @@ namespace ADO_NS
 					HovImg.SizeX, HovImg.SizeY, W, H);
 				return Report;
 			}
-			HoverPixels.SetNumUninitialized(W * H);
+			HoverPixels.SetNumUninitialized(static_cast<int32>(PixelCount64));
 			FMemory::Memcpy(HoverPixels.GetData(), HovImg.RawData.GetData(), static_cast<SIZE_T>(ExpectedBytes));
 			HoverPtr = &HoverPixels;
 		}

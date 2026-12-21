@@ -57,7 +57,8 @@ namespace ADO_NS
 		float MaxAllowedOuterWingLeakRatio = 0.005f,
 		float MinWcagContrastRatio = 3.0f,
 		float MaxAllowedHoverJitterPx = 2.0f,
-		const FString& OptionalDiagnosticStripPngPath = TEXT(""));
+		const FString& OptionalDiagnosticStripPngPath = TEXT(""),
+		bool bPremultipliedAlpha = false);
 
 	/**
 	 * Loads a HUD PNG (and optional hover-state PNG) from disk and evaluates UMG/HUD Data Optics.

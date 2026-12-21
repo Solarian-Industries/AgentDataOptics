@@ -30,7 +30,8 @@ from pathlib import Path
 
 DEFAULT_UE_CMDS = [
     r"C:\Program Files\Epic Games\UE_5.9\Engine\Binaries\Win64\UnrealEditor-Cmd.exe",
-    r"C:\Program Files\Epic Games\UE_5.8\Engine\Binaries\Win64\UnrealEditor-Cmd.exe",
+    "/Users/Shared/Epic Games/UE_5.9/Engine/Binaries/Mac/UnrealEditor-Cmd",
+    "/opt/UnrealEngine/UE_5.9/Engine/Binaries/Linux/UnrealEditor-Cmd",
 ]
 
 
@@ -67,12 +68,15 @@ def main() -> int:
 
     ue_cmd = resolve_ue_cmd(args.ue_cmd)
     use_editor_mode = not args.commandlet
-    if use_editor_mode and ue_cmd.name.lower() == "unrealeditor-cmd.exe":
-        gui_exe = ue_cmd.with_name("UnrealEditor.exe")
+    cmd_name_lower = ue_cmd.name.lower()
+    if use_editor_mode and cmd_name_lower in ("unrealeditor-cmd.exe", "unrealeditor-cmd"):
+        gui_name = "UnrealEditor.exe" if cmd_name_lower.endswith(".exe") else "UnrealEditor"
+        gui_exe = ue_cmd.with_name(gui_name)
         if gui_exe.is_file():
             ue_cmd = gui_exe
-    elif (not use_editor_mode) and ue_cmd.name.lower() == "unrealeditor.exe":
-        cmd_exe = ue_cmd.with_name("UnrealEditor-Cmd.exe")
+    elif (not use_editor_mode) and cmd_name_lower in ("unrealeditor.exe", "unrealeditor"):
+        cmd_name = "UnrealEditor-Cmd.exe" if cmd_name_lower.endswith(".exe") else "UnrealEditor-Cmd"
+        cmd_exe = ue_cmd.with_name(cmd_name)
         if cmd_exe.is_file():
             ue_cmd = cmd_exe
     suite_script = (Path(__file__).resolve().parent / "ue_live_d3d12_optics_suite.py").resolve()
@@ -85,8 +89,8 @@ def main() -> int:
     report_path = out_dir / "live_d3d12_report.json"
     if report_path.exists():
         report_path.unlink()
-    # Remove stale PNGs from previous runs so _png_ok() cannot pass on leftover files
-    for stale_png in out_dir.glob("*.png"):
+    # Remove stale PNGs (including subdirectories like 08_four_angle_mesh) so _png_ok() cannot pass on leftover files
+    for stale_png in out_dir.rglob("*.png"):
         stale_png.unlink()
 
     # Forward slashes avoid UE -script="\u..." Unicode escape bug on Windows paths.

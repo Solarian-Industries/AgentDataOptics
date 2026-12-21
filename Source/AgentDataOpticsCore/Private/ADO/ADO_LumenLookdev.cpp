@@ -61,24 +61,37 @@ namespace ADO_NS
 		Report.bUsedHardwareRhi = Session.HasHardwareRhi();
 		Session.PrepareFrameForComponents(Comps);
 
-		// Refine bounds from extracted valid geometry if available (skip invalid/hidden-section (0,0,0) vertices!)
+		// Build per-component bounds using extracted finite geometry when available, keeping CalcBounds fallback
+		// for non-extractable components (Groom, Niagara, ISM, procedural meshes) so they are never cropped!
 		TArray<const FActualGpuMeshReadbackData*> Geoms;
-		FBox GeomBounds(ForceInit);
+		FBox CombinedRefinedBounds(ForceInit);
 		for (UPrimitiveComponent* P : Comps)
 		{
 			if (const FActualGpuMeshReadbackData* G = Session.GetOrReadGeometry(P))
 			{
 				Geoms.Add(G);
+				FBox CompGeomBounds(ForceInit);
 				for (int32 vi = 0; vi < G->WorldPositions.Num(); ++vi)
 				{
 					if (G->ValidSectionVertexMask.IsValidIndex(vi) && !G->ValidSectionVertexMask[vi]) continue;
-					GeomBounds += G->WorldPositions[vi];
+					const FVector& WP = G->WorldPositions[vi];
+					if (!WP.ContainsNaN()) CompGeomBounds += WP;
+				}
+				if (CompGeomBounds.IsValid)
+				{
+					CombinedRefinedBounds += CompGeomBounds;
+					continue;
 				}
 			}
+			const FBox FallbackB = P->CalcBounds(P->GetComponentTransform()).GetBox();
+			if (FallbackB.IsValid && !FallbackB.Min.ContainsNaN() && !FallbackB.Max.ContainsNaN())
+			{
+				CombinedRefinedBounds += FallbackB;
+			}
 		}
-		if (GeomBounds.IsValid)
+		if (CombinedRefinedBounds.IsValid)
 		{
-			Bounds = GeomBounds;
+			Bounds = CombinedRefinedBounds;
 		}
 
 		const FVector Center = Bounds.IsValid ? Bounds.GetCenter() : TargetActor->GetActorLocation();
@@ -115,21 +128,33 @@ namespace ADO_NS
 		double BaseLumWeightedSum = 0.0;
 		TArray<float> AllHdrLums;
 
+		int32 CaptureFailureCount = 0;
 		for (int32 v = 0; v < 4; ++v)
 		{
 			const FVector CamLoc = Views[v].CamLoc;
 			const FVector LookDir = (Center - CamLoc).GetSafeNormal();
 			const FRotator CamRot = FRotationMatrix::MakeFromXZ(LookDir, Views[v].UpHint).Rotator();
-			const FVector ViewDir = (CamLoc - Center).GetSafeNormal();
+			const FRotationMatrix CamBasis(CamRot);
+			const FVector CamFwd = CamBasis.GetScaledAxis(EAxis::X);
+			const FVector CamRight = CamBasis.GetScaledAxis(EAxis::Y);
+			const FVector CamUp = CamBasis.GetScaledAxis(EAxis::Z);
+			const double TanHalfFov = FMath::Tan(FMath::DegreesToRadians(35.0 * 0.5));
 
 			FAovFrame Aov;
+			bool bCapturedView = false;
 			if (Session.HasHardwareRhi())
 			{
-				Session.CaptureAovFrame(Comps, CamLoc, CamRot, /*bOrtho=*/false, 35.0f, /*bBase=*/true, /*bHdr=*/true, Aov);
+				bCapturedView = Session.CaptureAovFrame(Comps, CamLoc, CamRot, /*bOrtho=*/false, 35.0f, /*bBase=*/true, /*bHdr=*/true, Aov);
 			}
 			else
 			{
 				FCaptureSession::SoftwareRasterizeAovFrame(Geoms, CamLoc, CamRot, /*bOrtho=*/false, 35.0f, SafeRes, Aov);
+				bCapturedView = (Aov.Width > 0 && Aov.Height > 0 && Aov.DepthPixels.Num() == Aov.Width * Aov.Height);
+			}
+			if (!bCapturedView)
+			{
+				++CaptureFailureCount;
+				continue;
 			}
 
 			const int32 NumPx = Aov.Width * Aov.Height;
@@ -138,29 +163,55 @@ namespace ADO_NS
 
 			int32 ViewFgCount = 0;
 			int32 ViewNanCount = 0;
+			int32 ViewInfClipCount = 0;
 			int32 CrushedCount = 0;
 			int32 GrazingCount = 0;
 			int32 GrazingGlareCount = 0;
 
 			for (int32 i = 0; i < NumPx; ++i)
 			{
-				if (Aov.HdrColorPixels.IsValidIndex(i))
-				{
-					const FLinearColor& Hc = Aov.HdrColorPixels[i];
-					if (!FMath::IsFinite(Hc.R) || !FMath::IsFinite(Hc.G) || !FMath::IsFinite(Hc.B))
-					{
-						++Report.NanOrInfPixelCount;
-						++ViewNanCount;
-					}
-				}
 				const float D = Aov.DepthPixels.IsValidIndex(i) ? Aov.DepthPixels[i].R : 0.0f;
 				if (!FMath::IsFinite(D) || D <= 0.5f || D >= MaxFgDepth) continue;
 				IsFg[i] = true;
 				++ViewFgCount;
 
-				const float BaseLum = Aov.BaseColorPixels.IsValidIndex(i) ? LinearLuminance(Aov.BaseColorPixels[i]) : 0.25f;
-				const float HdrLum = Aov.HdrColorPixels.IsValidIndex(i) ? LinearLuminance(Aov.HdrColorPixels[i]) : BaseLum;
-				if (FMath::IsFinite(HdrLum))
+				bool bBaseFinite = true;
+				if (Aov.BaseColorPixels.IsValidIndex(i))
+				{
+					const FLinearColor& Bc = Aov.BaseColorPixels[i];
+					if (!FMath::IsFinite(Bc.R) || !FMath::IsFinite(Bc.G) || !FMath::IsFinite(Bc.B))
+					{
+						bBaseFinite = false;
+						++Report.NanOrInfPixelCount;
+						++ViewNanCount;
+					}
+				}
+				bool bHdrFinite = true;
+				bool bHdrPositiveInf = false;
+				if (Aov.HdrColorPixels.IsValidIndex(i))
+				{
+					const FLinearColor& Hc = Aov.HdrColorPixels[i];
+					if (!FMath::IsFinite(Hc.R) || !FMath::IsFinite(Hc.G) || !FMath::IsFinite(Hc.B))
+					{
+						bHdrFinite = false;
+						if (bBaseFinite)
+						{
+							++Report.NanOrInfPixelCount;
+							++ViewNanCount;
+						}
+						if ((!FMath::IsNaN(Hc.R) && Hc.R > 0.0f && !FMath::IsFinite(Hc.R)) ||
+							(!FMath::IsNaN(Hc.G) && Hc.G > 0.0f && !FMath::IsFinite(Hc.G)) ||
+							(!FMath::IsNaN(Hc.B) && Hc.B > 0.0f && !FMath::IsFinite(Hc.B)))
+						{
+							bHdrPositiveInf = true;
+							++ViewInfClipCount;
+						}
+					}
+				}
+
+				const float BaseLum = (bBaseFinite && Aov.BaseColorPixels.IsValidIndex(i)) ? LinearLuminance(Aov.BaseColorPixels[i]) : 0.25f;
+				const float HdrLum = (bHdrFinite && Aov.HdrColorPixels.IsValidIndex(i)) ? LinearLuminance(Aov.HdrColorPixels[i]) : BaseLum;
+				if (bHdrFinite && FMath::IsFinite(HdrLum))
 				{
 					AllHdrLums.Add(HdrLum);
 					if (HdrLum < 0.005f) ++CrushedCount;
@@ -169,13 +220,19 @@ namespace ADO_NS
 				{
 					const FVector N(Aov.NormalPixels[i].R, Aov.NormalPixels[i].G, Aov.NormalPixels[i].B);
 					const double NLen = N.Size();
-					if (NLen > 0.1)
+					if (FMath::IsFinite(NLen) && NLen > 0.1)
 					{
-						const double NdotV = FMath::Abs(FVector::DotProduct(N / NLen, ViewDir));
+						// True per-pixel perspective ray direction across the 35-deg frustum
+						const int32 Px = i % Aov.Width;
+						const int32 Py = i / Aov.Width;
+						const double UNdc = ((static_cast<double>(Px) + 0.5) / static_cast<double>(Aov.Width)) * 2.0 - 1.0;
+						const double VNdc = 1.0 - ((static_cast<double>(Py) + 0.5) / static_cast<double>(Aov.Height)) * 2.0;
+						const FVector PixelRayDir = (CamFwd + CamRight * (UNdc * TanHalfFov) + CamUp * (VNdc * TanHalfFov)).GetSafeNormal();
+						const double NdotV = FMath::Abs(FVector::DotProduct(N / NLen, -PixelRayDir));
 						if (NdotV < 0.35)
 						{
 							++GrazingCount;
-							if (HdrLum > FMath::Max(BaseLum * 3.5f, 0.85f))
+							if (bHdrPositiveInf || (bHdrFinite && HdrLum > FMath::Max(BaseLum * 3.5f, 0.85f)))
 							{
 								++GrazingGlareCount;
 							}
@@ -189,7 +246,8 @@ namespace ADO_NS
 			BaseLumWeightedSum += static_cast<double>(Stats.MeanLuminance) * static_cast<double>(ViewFgCount);
 			Report.DarkCoalRatio = FMath::Max(Report.DarkCoalRatio, Stats.DarkCoalRatio);
 			Report.BlownSnowRatio = FMath::Max(Report.BlownSnowRatio, Stats.BlownWhiteRatio);
-			Report.HdrClippedHighlightRatio = FMath::Max(Report.HdrClippedHighlightRatio, Stats.HdrClippedRatio);
+			const float ViewInfClipRatio = (ViewFgCount > 0) ? (static_cast<float>(ViewInfClipCount) / static_cast<float>(ViewFgCount)) : 0.0f;
+			Report.HdrClippedHighlightRatio = FMath::Max(Report.HdrClippedHighlightRatio, FMath::Max(Stats.HdrClippedRatio, ViewInfClipRatio));
 			Report.CheckerboardScore = FMath::Max(Report.CheckerboardScore, Stats.CheckerboardScore);
 			Report.bFallbackMaterialDetected = Report.bFallbackMaterialDetected || Stats.bFallbackDetected;
 			const float ViewCrushed = (ViewFgCount > 0) ? static_cast<float>(CrushedCount) / static_cast<float>(ViewFgCount) : 0.0f;
@@ -234,7 +292,8 @@ namespace ADO_NS
 		Report.bDetectedHdrClipping = (Report.bUsedHardwareRhi && Report.HdrClippedHighlightRatio > MaxAllowedHdrClipRatio);
 		Report.bDetectedGrazingFresnelGlare = (Report.bUsedHardwareRhi && Report.GrazingFresnelGlareRatio > MaxAllowedGrazingGlareRatio);
 
-		if (Report.bDetectedNanOrInfFireflies) Report.FailureCode = TEXT("LUMEN_NAN_OR_INF_FIREFLIES");
+		if (CaptureFailureCount > 0 || Report.EvaluatedViewCount < 4) Report.FailureCode = TEXT("LUMEN_CAPTURE_FAILED");
+		else if (Report.bDetectedNanOrInfFireflies) Report.FailureCode = TEXT("LUMEN_NAN_OR_INF_FIREFLIES");
 		else if (Report.bFallbackMaterialDetected) Report.FailureCode = TEXT("WORLD_GRID_FALLBACK_MATERIAL");
 		else if (Report.bDetectedGrazingFresnelGlare) Report.FailureCode = TEXT("LUMEN_GRAZING_FRESNEL_GLARE");
 		else if (Report.bDetectedHdrClipping) Report.FailureCode = TEXT("LUMEN_HDR_HIGHLIGHT_CLIPPING");
@@ -242,7 +301,7 @@ namespace ADO_NS
 		else if (Report.bDetectedSnowAlbedoTrap) Report.FailureCode = TEXT("LUMEN_SNOW_ALBEDO_TRAP");
 		else if (TotalFgCount == 0) Report.FailureCode = TEXT("LUMEN_NO_FOREGROUND_PIXELS");
 
-		Report.bPassed = (TotalFgCount > 0 && Report.FailureCode.IsEmpty());
+		Report.bPassed = (Report.EvaluatedViewCount == 4 && TotalFgCount > 0 && Report.FailureCode.IsEmpty());
 
 		if (!OptionalDiagnosticStripPngPath.IsEmpty() && StripAov.Width > 0)
 		{

@@ -20,11 +20,14 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import re
 import shutil
 import subprocess
 import sys
 from pathlib import Path
 from typing import Dict, List, Set
+
+VALID_NAMESPACE_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 CORE_PUBLIC = REPO_ROOT / "Source" / "AgentDataOpticsCore" / "Public" / "ADO"
@@ -163,13 +166,25 @@ def render_vendored_config_h(
 """
 
 
-def collect_files(selected_slices: Set[str]) -> Dict[str, Path]:
+def _norm_newlines(raw: bytes) -> bytes:
+    return raw.replace(b"\r\n", b"\n")
+
+
+def collect_files(
+    selected_slices: Set[str],
+    with_groom: bool = True,
+    with_geometry_cache: bool = True,
+) -> Dict[str, Path]:
     ordered_slices = ["core"] + sorted(s for s in selected_slices if s != "core")
     files: Dict[str, Path] = {}
     for sl in ordered_slices:
         if sl not in SLICE_FILES:
             raise ValueError(f"Unknown slice '{sl}'. Valid slices: {', '.join(SLICE_FILES.keys())}")
         for fname in SLICE_FILES[sl]:
+            if fname == "ADO_GroomImpl.inl" and not with_groom:
+                continue
+            if fname == "ADO_GeoCacheImpl.inl" and not with_geometry_cache:
+                continue
             is_public = fname.endswith((".h", ".inl"))
             src = (CORE_PUBLIC / fname) if is_public else (CORE_PRIVATE / fname)
             if not src.exists():
@@ -186,7 +201,11 @@ def build_target_tree(
     with_geometry_collection: bool,
     with_geometry_cache: bool,
 ) -> Dict[str, bytes]:
-    source_files = collect_files(selected_slices)
+    source_files = collect_files(
+        selected_slices,
+        with_groom=with_groom,
+        with_geometry_cache=with_geometry_cache,
+    )
     out: Dict[str, bytes] = {}
     out["ADO/ADO_Config.h"] = render_vendored_config_h(
         namespace=namespace,
@@ -200,7 +219,7 @@ def build_target_tree(
         rel = f"ADO/{fname}" if fname.endswith((".h", ".inl")) else fname
         out[rel] = src_path.read_bytes()
 
-    file_hashes = {k: sha256_bytes(v) for k, v in sorted(out.items())}
+    file_hashes = {k: sha256_bytes(_norm_newlines(v)) for k, v in sorted(out.items())}
     stamp = {
         "upstream_repo": "Solarian-Industries/AgentDataOptics",
         "upstream_commit": git_head_sha(),
@@ -234,7 +253,21 @@ def main() -> int:
     parser.add_argument("--check", action="store_true", help="Verify destination matches upstream without modifying files.")
     args = parser.parse_args()
 
+    if not VALID_NAMESPACE_RE.match(args.namespace):
+        print(
+            f"ERROR: Invalid C++ namespace '{args.namespace}'. Must match ^[A-Za-z_][A-Za-z0-9_]*$.",
+            file=sys.stderr,
+        )
+        return 2
+
     raw_slices = {s.strip().lower() for s in args.slices.split(",") if s.strip()}
+    unknown_slices = sorted(s for s in raw_slices if s != "all" and s not in SLICE_FILES)
+    if unknown_slices:
+        print(
+            f"ERROR: Unknown slice(s): {', '.join(unknown_slices)}. Valid slices: all, {', '.join(SLICE_FILES.keys())}",
+            file=sys.stderr,
+        )
+        return 2
     if "all" in raw_slices:
         selected = set(SLICE_FILES.keys())
     else:
@@ -253,9 +286,6 @@ def main() -> int:
         with_geometry_cache=with_geocache,
     )
 
-    def _norm_newlines(raw: bytes) -> bytes:
-        return raw.replace(b"\r\n", b"\n")
-
     dest: Path = args.dest.resolve()
     if args.check:
         mismatches: List[str] = []
@@ -268,6 +298,18 @@ def main() -> int:
                 mismatches.append(f"MISSING: {rel}")
             elif _norm_newlines(target.read_bytes()) != _norm_newlines(content):
                 mismatches.append(f"MODIFIED: {rel}")
+        stamp_target = dest / "ADO_VENDOR_STAMP.json"
+        if not stamp_target.exists():
+            mismatches.append("MISSING: ADO_VENDOR_STAMP.json")
+        else:
+            try:
+                actual_stamp = json.loads(stamp_target.read_text(encoding="utf-8"))
+                expected_stamp = json.loads(expected["ADO_VENDOR_STAMP.json"].decode("utf-8"))
+                for key in ("namespace", "slices", "flags", "files"):
+                    if actual_stamp.get(key) != expected_stamp.get(key):
+                        mismatches.append(f"STAMP_MISMATCH: ADO_VENDOR_STAMP.json[{key}]")
+            except Exception as exc:
+                mismatches.append(f"INVALID_STAMP: ADO_VENDOR_STAMP.json ({exc})")
         if dest.exists():
             for existing_cpp in sorted(dest.glob("ADO_*.cpp")):
                 rel = existing_cpp.name

@@ -5,6 +5,7 @@
 #include "ADO/ADO_RhiGuards.h"
 
 #include "Animation/AnimSequenceBase.h"
+#include "Animation/AnimSingleNodeInstance.h"
 #include "Animation/MorphTarget.h"
 #include "Components/PrimitiveComponent.h"
 #include "Components/SkeletalMeshComponent.h"
@@ -155,52 +156,56 @@ namespace ADO_NS
 
 					const FTransform CompXf = TargetComponent->GetComponentTransform();
 					const int32 MaxInf = static_cast<int32>(SWBuf->GetMaxBoneInfluences());
-					for (int32 v = 0; v < CpuBoneLocalPos.Num(); ++v)
+					if (CpuBoneLocalPos.Num() == TargetGpu.WorldPositions.Num() &&
+						TargetGpu.ValidSectionVertexMask.Num() == TargetGpu.WorldPositions.Num())
 					{
-						if (!TargetGpu.ValidSectionVertexMask[v]) continue;
-						const FVector GpuW = TargetGpu.WorldPositions[v];
-						if (FVector::DistSquared(GpuW, WorldFocusPoint) > FMath::Square(SafeFocusRad)) continue;
-
-						const FVector CpuBoneW = CompXf.TransformPosition(FVector(CpuBoneLocalPos[v]));
-						Stamp.MaxCpuBoneOnlyVsGpuMm = FMath::Max(Stamp.MaxCpuBoneOnlyVsGpuMm, static_cast<float>(FVector::Distance(GpuW, CpuBoneW)) * 10.0f);
-
-						FVector3f FullLocal = CpuBoneLocalPos[v];
-						if (!PreSkinMorphDelta[v].IsNearlyZero(1.0e-5f))
+						for (int32 v = 0; v < CpuBoneLocalPos.Num(); ++v)
 						{
-							int32 FoundSec = INDEX_NONE;
-							for (int32 s = 0; s < LODData.RenderSections.Num(); ++s)
+							if (!TargetGpu.ValidSectionVertexMask[v]) continue;
+							const FVector GpuW = TargetGpu.WorldPositions[v];
+							if (FVector::DistSquared(GpuW, WorldFocusPoint) > FMath::Square(SafeFocusRad)) continue;
+
+							const FVector CpuBoneW = CompXf.TransformPosition(FVector(CpuBoneLocalPos[v]));
+							Stamp.MaxCpuBoneOnlyVsGpuMm = FMath::Max(Stamp.MaxCpuBoneOnlyVsGpuMm, static_cast<float>(FVector::Distance(GpuW, CpuBoneW)) * 10.0f);
+
+							FVector3f FullLocal = CpuBoneLocalPos[v];
+							if (!PreSkinMorphDelta[v].IsNearlyZero(1.0e-5f))
 							{
-								const FSkelMeshRenderSection& Sec = LODData.RenderSections[s];
-								if (v >= static_cast<int32>(Sec.BaseVertexIndex) && v < static_cast<int32>(Sec.BaseVertexIndex + Sec.NumVertices))
+								int32 FoundSec = INDEX_NONE;
+								for (int32 s = 0; s < LODData.RenderSections.Num(); ++s)
 								{
-									FoundSec = s;
-									break;
-								}
-							}
-							if (FoundSec != INDEX_NONE)
-							{
-								const FSkelMeshRenderSection& Sec = LODData.RenderSections[FoundSec];
-								FVector3f SkinnedDelta = FVector3f::ZeroVector;
-								for (int32 inf = 0; inf < MaxInf; ++inf)
-								{
-									const uint16 RawW = SWBuf->GetBoneWeight(v, inf);
-									if (RawW == 0) continue;
-									const float W = static_cast<float>(RawW) / 65535.0f;
-									const uint16 LocBone = SWBuf->GetBoneIndex(v, inf);
-									if (Sec.BoneMap.IsValidIndex(LocBone))
+									const FSkelMeshRenderSection& Sec = LODData.RenderSections[s];
+									if (v >= static_cast<int32>(Sec.BaseVertexIndex) && v < static_cast<int32>(Sec.BaseVertexIndex + Sec.NumVertices))
 									{
-										const FBoneIndexType RefBone = Sec.BoneMap[LocBone];
-										if (RefToLocals.IsValidIndex(RefBone))
-										{
-											SkinnedDelta += RefToLocals[RefBone].TransformVector(PreSkinMorphDelta[v]) * W;
-										}
+										FoundSec = s;
+										break;
 									}
 								}
-								FullLocal += SkinnedDelta;
+								if (FoundSec != INDEX_NONE)
+								{
+									const FSkelMeshRenderSection& Sec = LODData.RenderSections[FoundSec];
+									FVector3f SkinnedDelta = FVector3f::ZeroVector;
+									for (int32 inf = 0; inf < MaxInf; ++inf)
+									{
+										const uint16 RawW = SWBuf->GetBoneWeight(v, inf);
+										if (RawW == 0) continue;
+										const float W = static_cast<float>(RawW) / 65535.0f;
+										const uint16 LocBone = SWBuf->GetBoneIndex(v, inf);
+										if (Sec.BoneMap.IsValidIndex(LocBone))
+										{
+											const FBoneIndexType RefBone = Sec.BoneMap[LocBone];
+											if (RefToLocals.IsValidIndex(RefBone))
+											{
+												SkinnedDelta += RefToLocals[RefBone].TransformVector(PreSkinMorphDelta[v]) * W;
+											}
+										}
+									}
+									FullLocal += SkinnedDelta;
+								}
 							}
+							const FVector CpuFullW = CompXf.TransformPosition(FVector(FullLocal));
+							Stamp.MaxCpuFullVsGpuMm = FMath::Max(Stamp.MaxCpuFullVsGpuMm, static_cast<float>(FVector::Distance(GpuW, CpuFullW)) * 10.0f);
 						}
-						const FVector CpuFullW = CompXf.TransformPosition(FVector(FullLocal));
-						Stamp.MaxCpuFullVsGpuMm = FMath::Max(Stamp.MaxCpuFullVsGpuMm, static_cast<float>(FVector::Distance(GpuW, CpuFullW)) * 10.0f);
 					}
 				}
 			}
@@ -765,8 +770,19 @@ namespace ADO_NS
 		FFourAngleMeshReport Report;
 		if (!TargetComponent)
 		{
+			Report.FailureCode = TEXT("MESH_EMPTY_OR_NOT_VISIBLE");
 			Report.SummaryLog = TEXT("[AgentDataOptics — FourAngleMesh] Failed: TargetComponent is null.");
 			return Report;
+		}
+		if (const USkinnedMeshComponent* TargetSkinnedCheck = Cast<USkinnedMeshComponent>(TargetComponent))
+		{
+			if (!TargetSkinnedCheck->GetSkinnedAsset())
+			{
+				Report.ComponentName = TargetComponent->GetName();
+				Report.FailureCode = TEXT("MESH_EMPTY_OR_NOT_VISIBLE");
+				Report.SummaryLog = TEXT("[AgentDataOptics — FourAngleMesh] Failed: TargetComponent SkinnedAsset is null.");
+				return Report;
+			}
 		}
 
 		FGCObjectScopeGuard TargetGuard(TargetComponent);
@@ -842,6 +858,8 @@ namespace ADO_NS
 		Session.PrepareFrameForComponents(Comps);
 
 		double WorstScore = -1.0;
+		bool bAnyViewRenderedVerts = false;
+		bool bAnyViewForegroundPixels = false;
 		for (int32 i = 0; i < 4; ++i)
 		{
 			const FVector CamLoc = WorldFocusPoint + Angles[i].OffsetDir * CamDist;
@@ -864,6 +882,8 @@ namespace ADO_NS
 				OptionalUnderlyingBodyComponent);
 
 			Report.EvaluatedViewCount++;
+			if (Stamp.RenderedVertexCount > 0) bAnyViewRenderedVerts = true;
+			if (Stamp.bCapturedGbufferAovs && Stamp.GbufferTargetForegroundPixelCount > 0) bAnyViewForegroundPixels = true;
 			Report.WorstFoldedTriangleCount = FMath::Max(Report.WorstFoldedTriangleCount, Stamp.GpuFoldedOrDegenerateTriangleCount);
 			Report.WorstDihedralCreaseDeg = FMath::Max(Report.WorstDihedralCreaseDeg, Stamp.GpuMaxDihedralCreaseDeg);
 			Report.WorstEdgeStretchRatio = FMath::Max(Report.WorstEdgeStretchRatio, Stamp.GpuMaxEdgeStretchRatio);
@@ -896,7 +916,8 @@ namespace ADO_NS
 			Report.ViewStamps.Add(MoveTemp(Stamp));
 		}
 
-		if (Report.bFallbackMaterialDetected) Report.FailureCode = TEXT("WORLD_GRID_FALLBACK_MATERIAL");
+		if (!bAnyViewRenderedVerts || !bAnyViewForegroundPixels) Report.FailureCode = TEXT("MESH_EMPTY_OR_NOT_VISIBLE");
+		else if (Report.bFallbackMaterialDetected) Report.FailureCode = TEXT("WORLD_GRID_FALLBACK_MATERIAL");
 		else if (Report.TotalPokeThroughVertexCount > 0) Report.FailureCode = TEXT("MESH_GARMENT_POKE_THROUGH");
 		else if (Report.WorstFoldedTriangleCount > 0) Report.FailureCode = TEXT("MESH_FOLDED_OR_DEGENERATE_TRIANGLES");
 		else if (Report.TotalBackgroundPinholePixels > 8) Report.FailureCode = TEXT("MESH_SURFACE_PINHOLES");
@@ -981,6 +1002,14 @@ namespace ADO_NS
 		const FSingleAnimationPlayData PrevAnimData = AnimDriver->AnimationData;
 		const bool bPrevDriverUpdateInEditor = AnimDriver->GetUpdateAnimationInEditor();
 		const bool bPrevTargetClothInEditor = TargetComponent->GetUpdateClothInEditor();
+		UAnimSingleNodeInstance* PrevSNI = (PrevAnimMode == EAnimationMode::AnimationSingleNode) ? AnimDriver->GetSingleNodeInstance() : nullptr;
+		const bool bHadPrevSNI = (PrevSNI != nullptr);
+		TWeakObjectPtr<UAnimationAsset> PrevSNIAsset = PrevSNI ? PrevSNI->GetCurrentAsset() : PrevAnimData.AnimToPlay.Get();
+		const float PrevSNITime = PrevSNI ? PrevSNI->GetCurrentTime() : PrevAnimData.SavedPosition;
+		const bool bPrevSNIPlaying = PrevSNI ? PrevSNI->IsPlaying() : PrevAnimData.bSavedPlaying;
+		const bool bPrevSNILooping = PrevSNI ? PrevSNI->IsLooping() : PrevAnimData.bSavedLooping;
+		const float PrevSNIPlayRate = PrevSNI ? PrevSNI->GetPlayRate() : PrevAnimData.SavedPlayRate;
+
 		TArray<TPair<USkeletalMeshComponent*, bool>> SavedSibClothEditor;
 		for (USkeletalMeshComponent* Sib : SiblingSkelComps)
 		{
@@ -990,15 +1019,42 @@ namespace ADO_NS
 			}
 		}
 
+		// Ensure follower UChaosClothComponent parallel simulation tasks complete synchronously on every substep
+		FScopedIntCVarOverrides ScopedClothSync(/*bInFlushBeforeAndAfter=*/false);
+		ScopedClothSync.OverrideInt(TEXT("p.ClothPhysics.WaitForParallelClothTask"), 1);
+
 		ON_SCOPE_EXIT
 		{
-			AnimDriver->SetAnimationMode(PrevAnimMode);
-			AnimDriver->AnimationData = PrevAnimData;
-			AnimDriver->SetUpdateAnimationInEditor(bPrevDriverUpdateInEditor);
-			if (PrevAnimMode == EAnimationMode::AnimationSingleNode && PrevAnimData.AnimToPlay)
+			if (PrevAnimMode == EAnimationMode::AnimationSingleNode)
 			{
-				AnimDriver->SetPosition(PrevAnimData.SavedPosition, /*bFireNotifies=*/false);
+				if (AnimDriver->GetAnimationMode() != EAnimationMode::AnimationSingleNode)
+				{
+					AnimDriver->SetAnimationMode(EAnimationMode::AnimationSingleNode);
+				}
+				AnimDriver->AnimationData = PrevAnimData;
+				UAnimationAsset* RestoreAsset = bHadPrevSNI ? PrevSNIAsset.Get() : PrevAnimData.AnimToPlay.Get();
+				AnimDriver->SetAnimation(RestoreAsset);
+				AnimDriver->SetPlayRate(PrevSNIPlayRate);
+				AnimDriver->SetPosition(PrevSNITime, /*bFireNotifies=*/false);
+				if (bPrevSNIPlaying)
+				{
+					AnimDriver->Play(bPrevSNILooping);
+				}
+				else
+				{
+					AnimDriver->Stop();
+					if (UAnimSingleNodeInstance* RestoredSNI = AnimDriver->GetSingleNodeInstance())
+					{
+						RestoredSNI->SetLooping(bPrevSNILooping);
+					}
+				}
 			}
+			else
+			{
+				AnimDriver->AnimationData = PrevAnimData;
+				AnimDriver->SetAnimationMode(PrevAnimMode);
+			}
+			AnimDriver->SetUpdateAnimationInEditor(bPrevDriverUpdateInEditor);
 			AnimDriver->TickAnimation(0.0f, false);
 			AnimDriver->RefreshBoneTransforms(nullptr);
 			AnimDriver->RefreshFollowerComponents();

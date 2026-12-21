@@ -54,7 +54,12 @@ namespace ADO_NS
 			CV.SetCreatePhysicsScene(false);
 			TransientScene = MakeUnique<FPreviewScene>(CV);
 			EvalWorld = TransientScene->GetWorld();
-			AActor* Host = EvalWorld->SpawnActor<AActor>();
+			AActor* Host = EvalWorld ? EvalWorld->SpawnActor<AActor>() : nullptr;
+			if (!Host)
+			{
+				Report.SummaryLog = TEXT("[AgentDataOptics — Destructible] Failed: Could not spawn transient preview actor.");
+				return Report;
+			}
 			GCComp = NewObject<UGeometryCollectionComponent>(Host);
 			GCComp->SetRestCollection(GCAsset);
 			Host->SetRootComponent(GCComp);
@@ -154,35 +159,46 @@ namespace ADO_NS
 		};
 
 		FAovFrame IntactAov, WokenAov;
+		bool bCapturedBothAovs = false;
 		if (Session.HasHardwareRhi())
 		{
 			const bool bPrevForceBroken = GCComp->IsForceBrokenForCustomRenderer();
+			const bool bPrevTickEnabled = GCComp->PrimaryComponentTick.IsTickFunctionEnabled();
 			ON_SCOPE_EXIT
 			{
 				GCComp->ForceBrokenForCustomRenderer(bPrevForceBroken);
+				GCComp->PrimaryComponentTick.SetTickFunctionEnable(bPrevTickEnabled);
 				if (EvalWorld) EvalWorld->SendAllEndOfFrameUpdates();
 				FlushRenderingCommands();
 			};
 
 			GCComp->ForceBrokenForCustomRenderer(false);
-			GCComp->TickComponent(0.016f, LEVELTICK_All, nullptr);
+			if (TransientScene.IsValid())
+			{
+				GCComp->TickComponent(0.016f, LEVELTICK_All, nullptr);
+			}
 			if (EvalWorld) EvalWorld->SendAllEndOfFrameUpdates();
 			FlushRenderingCommands();
 			const TArray<UPrimitiveComponent*> IntactComps = CollectGcRenderComponents();
 			Session.WarmupVirtualTextures(IntactComps, CamLoc, CamRot, /*bOrtho=*/false, FovDeg, 2);
-			Session.CaptureAovFrame(IntactComps, CamLoc, CamRot, /*bOrtho=*/false, FovDeg, /*bBase=*/true, /*bHdr=*/true, IntactAov);
+			const bool bGotIntact = Session.CaptureAovFrame(IntactComps, CamLoc, CamRot, /*bOrtho=*/false, FovDeg, /*bBase=*/true, /*bHdr=*/true, IntactAov);
 
 			GCComp->ForceBrokenForCustomRenderer(true);
-			GCComp->TickComponent(0.016f, LEVELTICK_All, nullptr);
+			if (TransientScene.IsValid())
+			{
+				GCComp->TickComponent(0.016f, LEVELTICK_All, nullptr);
+			}
 			if (EvalWorld) EvalWorld->SendAllEndOfFrameUpdates();
 			FlushRenderingCommands();
 			const TArray<UPrimitiveComponent*> BrokenComps = CollectGcRenderComponents();
-			Session.CaptureAovFrame(BrokenComps, CamLoc, CamRot, /*bOrtho=*/false, FovDeg, /*bBase=*/true, /*bHdr=*/true, WokenAov);
+			const bool bGotWoken = Session.CaptureAovFrame(BrokenComps, CamLoc, CamRot, /*bOrtho=*/false, FovDeg, /*bBase=*/true, /*bHdr=*/true, WokenAov);
+			bCapturedBothAovs = bGotIntact && bGotWoken;
 		}
 		else
 		{
 			FCaptureSession::SoftwareRasterizeAovFrame({ &IntactGeom }, CamLoc, CamRot, /*bOrtho=*/false, FovDeg, SafeRes, IntactAov);
 			WokenAov = IntactAov;
+			bCapturedBothAovs = (IntactAov.DepthPixels.Num() == SafeRes * SafeRes);
 		}
 
 		const float MaxFgD = Dist * 3.5f;
@@ -250,7 +266,7 @@ namespace ADO_NS
 			}
 		}
 
-		Report.bSuccess = (IntactGeom.WorldPositions.Num() > 0);
+		Report.bSuccess = (IntactGeom.WorldPositions.Num() > 0 && bCapturedBothAovs);
 		Report.SummaryLog = FString::Printf(
 			TEXT("[AgentDataOptics — Destructible] %s (RHI=%s) | IntactPinholes=%d ProxyToGCPop=%.2fmm InternalFaceFallback=%s DispersionSpan=%.1fcm"),
 			*TargetGeometryCollectionOrComponent->GetName(),

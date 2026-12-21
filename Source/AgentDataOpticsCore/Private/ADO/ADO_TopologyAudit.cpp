@@ -252,11 +252,11 @@ namespace ADO_NS
 			}
 		}
 
-		if (!MD || MD->IsEmpty())
+		if (!MD || MD->IsEmpty() || MD->Triangles().Num() == 0)
 		{
 			Report.OverallGrade = TEXT("Invalid");
 			Report.FailureCode = TEXT("TOPO_MISSING_MESH_DESCRIPTION");
-			Report.Findings.Add(TEXT("TargetAsset is neither a USkeletalMesh nor UStaticMesh with a populated LOD0 FMeshDescription."));
+			Report.Findings.Add(TEXT("TargetAsset is neither a USkeletalMesh nor UStaticMesh with a populated LOD0 FMeshDescription containing triangles."));
 			Report.SummaryLog = FString::Printf(TEXT("[AgentDataOptics — TopologyAudit] %s: Missing or empty LOD0 FMeshDescription."), *TargetAsset->GetName());
 			return Report;
 		}
@@ -338,10 +338,12 @@ namespace ADO_NS
 			}
 		}
 
-		// Compute smooth per-vertex normals & local bounds
+		// Compute smooth per-vertex normals & local bounds (falling back to area-weighted geometric face normals when VertexInstanceNormals are absent/zero)
+		const float BuildScaleDet = BuildScale.X * BuildScale.Y * BuildScale.Z;
 		TArray<FVector3f> VertNorms;
 		VertNorms.Init(FVector3f::ZeroVector, MaxVID);
 		FBox3f MeshBounds(ForceInit);
+		int32 PopulatedVertNorms = 0;
 		for (const FVertexID VID : MD->Vertices().GetElementIDs())
 		{
 			const int32 VIdx = VID.GetValue();
@@ -353,7 +355,36 @@ namespace ADO_NS
 				{
 					N += (InstNorm[VIID] * InvSafeBuildScale);
 				}
-				if (N.Normalize()) VertNorms[VIdx] = N;
+				if (N.Normalize())
+				{
+					VertNorms[VIdx] = N;
+					++PopulatedVertNorms;
+				}
+			}
+		}
+		if (PopulatedVertNorms == 0)
+		{
+			TArray<FVector3f> GeomNormSums;
+			GeomNormSums.Init(FVector3f::ZeroVector, MaxVID);
+			for (const FTriangleID TID : MD->Triangles().GetElementIDs())
+			{
+				const TArrayView<const FVertexInstanceID> TI = MD->GetTriangleVertexInstances(TID);
+				if (TI.Num() < 3) continue;
+				const int32 V0 = MD->GetVertexInstanceVertex(TI[0]).GetValue();
+				const int32 V1 = MD->GetVertexInstanceVertex(TI[1]).GetValue();
+				const int32 V2 = MD->GetVertexInstanceVertex(TI[2]).GetValue();
+				FVector3f AreaN = FVector3f::CrossProduct(GetScaledPos(FVertexID(V2)) - GetScaledPos(FVertexID(V0)), GetScaledPos(FVertexID(V1)) - GetScaledPos(FVertexID(V0)));
+				if (BuildScaleDet < 0.0f) AreaN = -AreaN;
+				if (GeomNormSums.IsValidIndex(V0)) GeomNormSums[V0] += AreaN;
+				if (GeomNormSums.IsValidIndex(V1)) GeomNormSums[V1] += AreaN;
+				if (GeomNormSums.IsValidIndex(V2)) GeomNormSums[V2] += AreaN;
+			}
+			for (int32 vi = 0; vi < MaxVID; ++vi)
+			{
+				if (GeomNormSums[vi].Normalize())
+				{
+					VertNorms[vi] = GeomNormSums[vi];
+				}
 			}
 		}
 
@@ -479,6 +510,11 @@ namespace ADO_NS
 		}
 		Report.DoubleWallInnerVertCount = InnerToOuterVid.Num();
 		Report.bIsDoubleWalledMesh = (Report.DoubleWallInnerVertCount >= FMath::Max(16, Report.TotalVertices / 20));
+		if (!Report.bIsDoubleWalledMesh)
+		{
+			// Never strip inner-lining candidate triangles on single-walled meshes (prevents fake holes at tight pleats/creases!)
+			InnerToOuterVid.Reset();
+		}
 		if (WallThicknessSamples.Num() > 0)
 		{
 			WallThicknessSamples.Sort();
@@ -521,7 +557,9 @@ namespace ADO_NS
 			const float E12 = FVector3f::Dist(P1, P2);
 			const float E20 = FVector3f::Dist(P2, P0);
 			const float MaxE = FMath::Max3(E01, E12, E20);
-			const FVector3f Cross = FVector3f::CrossProduct(P1 - P0, P2 - P0);
+			// True UE outward geometric normal (respects winding so 180-deg inverted-winding folds remain exposed!)
+			FVector3f Cross = FVector3f::CrossProduct(P2 - P0, P1 - P0);
+			if (BuildScaleDet < 0.0f) Cross = -Cross;
 			const float TwiceArea = Cross.Size();
 			const float Altitude = (MaxE > 1.0e-5f) ? (TwiceArea / MaxE) : 0.0f;
 			if (TwiceArea < 1.0e-4f || MaxE > 25.0f * Altitude)
@@ -532,12 +570,7 @@ namespace ADO_NS
 			if (E12 > 1.0e-4f) OuterEdgeLengths.Add(E12);
 			if (E20 > 1.0e-4f) OuterEdgeLengths.Add(E20);
 
-			FVector3f TriN = Cross.GetSafeNormal();
-			if (InstNorm.IsValid() && !TriN.IsNearlyZero())
-			{
-				const FVector3f AvgIN = (InstNorm[TI[0]] + InstNorm[TI[1]] + InstNorm[TI[2]]) * InvSafeBuildScale;
-				if (FVector3f::DotProduct(TriN, AvgIN) < 0.0f) TriN = -TriN;
-			}
+			const FVector3f TriN = Cross.GetSafeNormal();
 
 			const int32 Pairs[3][2] = { { C0, C1 }, { C1, C2 }, { C2, C0 } };
 			for (int32 p = 0; p < 3; ++p)
@@ -687,6 +720,7 @@ namespace ADO_NS
 						BEdgeMidOpp.FindOrAdd(EK).Add(Pts[p][2]);
 					}
 				}
+				int32 PopulatedBNorms = 0;
 				for (const FVertexID BVID : BodyMD->Vertices().GetElementIDs())
 				{
 					const int32 BIdx = BVID.GetValue();
@@ -694,8 +728,37 @@ namespace ADO_NS
 					{
 						FVector3f N = FVector3f::ZeroVector;
 						for (const FVertexInstanceID BI : BodyMD->GetVertexVertexInstanceIDs(BVID)) N += BInstN[BI];
-						if (N.Normalize()) BNorm[BIdx] = N;
+						if (N.Normalize())
+						{
+							BNorm[BIdx] = N;
+							++PopulatedBNorms;
+						}
 					}
+				}
+				if (PopulatedBNorms == 0)
+				{
+					TArray<FVector3f> BGeomSums;
+					BGeomSums.Init(FVector3f::ZeroVector, MaxBVID);
+					for (const FTriangleID BTID : BodyMD->Triangles().GetElementIDs())
+					{
+						const TArrayView<const FVertexInstanceID> BTI = BodyMD->GetTriangleVertexInstances(BTID);
+						if (BTI.Num() < 3) continue;
+						const int32 B0 = BodyMD->GetVertexInstanceVertex(BTI[0]).GetValue();
+						const int32 B1 = BodyMD->GetVertexInstanceVertex(BTI[1]).GetValue();
+						const int32 B2 = BodyMD->GetVertexInstanceVertex(BTI[2]).GetValue();
+						const FVector3f AreaN = FVector3f::CrossProduct(BPos[FVertexID(B2)] - BPos[FVertexID(B0)], BPos[FVertexID(B1)] - BPos[FVertexID(B0)]);
+						if (BGeomSums.IsValidIndex(B0)) BGeomSums[B0] += AreaN;
+						if (BGeomSums.IsValidIndex(B1)) BGeomSums[B1] += AreaN;
+						if (BGeomSums.IsValidIndex(B2)) BGeomSums[B2] += AreaN;
+					}
+					for (int32 bi = 0; bi < MaxBVID; ++bi)
+					{
+						if (BGeomSums[bi].Normalize()) BNorm[bi] = BGeomSums[bi];
+					}
+				}
+				for (const FVertexID BVID : BodyMD->Vertices().GetElementIDs())
+				{
+					const int32 BIdx = BVID.GetValue();
 					if (!BNorm[BIdx].IsNearlyZero())
 					{
 						const int32 OIdx = BodyObs.Add({ BPos[BVID], BNorm[BIdx], BMaxE[BIdx] });
@@ -771,11 +834,11 @@ namespace ADO_NS
 						const FIntVector OC = TopologyAuditInternal::Quantize3DCell(P, 2.0f);
 						float BestED2 = 4.5f * 4.5f;
 						int32 BestOE = INDEX_NONE;
-						for (int32 dx = -2; dx <= 2; ++dx)
+						for (int32 dx = -3; dx <= 3; ++dx)
 						{
-							for (int32 dy = -2; dy <= 2; ++dy)
+							for (int32 dy = -3; dy <= 3; ++dy)
 							{
-								for (int32 dz = -2; dz <= 2; ++dz)
+								for (int32 dz = -3; dz <= 3; ++dz)
 								{
 									if (const TArray<int32>* OB = OpenBodyEdgeGrid.Find(OC + FIntVector(dx, dy, dz)))
 									{
@@ -799,11 +862,11 @@ namespace ADO_NS
 					const FIntVector BC = TopologyAuditInternal::Quantize3DCell(P, AuditBodyCell);
 					float BestD2 = 4.5f * 4.5f;
 					int32 BestBO = INDEX_NONE;
-					for (int32 dx = -2; dx <= 2; ++dx)
+					for (int32 dx = -3; dx <= 3; ++dx)
 					{
-						for (int32 dy = -2; dy <= 2; ++dy)
+						for (int32 dy = -3; dy <= 3; ++dy)
 						{
-							for (int32 dz = -2; dz <= 2; ++dz)
+							for (int32 dz = -3; dz <= 3; ++dz)
 							{
 								if (const TArray<int32>* BB = BodyObsGrid.Find(BC + FIntVector(dx, dy, dz)))
 								{
@@ -978,17 +1041,17 @@ namespace ADO_NS
 			Out.BoundClothingAssetCount = SkelMesh->GetMeshClothingAssets().Num();
 			Out.LocalBoundsCm = SkelMesh->GetImportedBounds().GetBox();
 
-			if (SkelMesh->IsValidLODIndex(0) && SkelMesh->HasMeshDescription(0))
+			const FMeshDescription* SkelMD = (SkelMesh->IsValidLODIndex(0) && SkelMesh->HasMeshDescription(0))
+				? SkelMesh->GetMeshDescription(0)
+				: nullptr;
+			if (SkelMD && !SkelMD->IsEmpty())
 			{
-				if (const FMeshDescription* MD = SkelMesh->GetMeshDescription(0))
-				{
-					Out.VertexCount = MD->Vertices().Num();
-					Out.TriangleCount = MD->Triangles().Num();
-					FBox ComputedBox(ForceInit);
-					const TVertexAttributesConstRef<FVector3f> Pos = MD->GetVertexPositions();
-					for (const FVertexID VID : MD->Vertices().GetElementIDs()) ComputedBox += FVector(Pos[VID]);
-					if (ComputedBox.IsValid) Out.LocalBoundsCm = ComputedBox;
-				}
+				Out.VertexCount = SkelMD->Vertices().Num();
+				Out.TriangleCount = SkelMD->Triangles().Num();
+				FBox ComputedBox(ForceInit);
+				const TVertexAttributesConstRef<FVector3f> Pos = SkelMD->GetVertexPositions();
+				for (const FVertexID VID : SkelMD->Vertices().GetElementIDs()) ComputedBox += FVector(Pos[VID]);
+				if (ComputedBox.IsValid) Out.LocalBoundsCm = ComputedBox;
 			}
 			else if (const FSkeletalMeshRenderData* RD = SkelMesh->GetResourceForRendering(); RD && RD->LODRenderData.Num() > 0)
 			{
@@ -1301,9 +1364,11 @@ namespace ADO_NS
 		}
 
 		FVector UpAxis = FVector::UpVector;
-		FVector LateralAxis = FVector::ForwardVector;
-		FVector ForwardAxis = FVector::RightVector;
-		bool bResolvedClavicles = false;
+		const FQuat InitRot = Comps[0]->GetComponentQuat();
+		FVector LateralAxis = InitRot.RotateVector(FVector::ForwardVector).GetSafeNormal();
+		FVector ForwardAxis = InitRot.RotateVector(FVector::RightVector).GetSafeNormal();
+		if (LateralAxis.IsNearlyZero()) LateralAxis = FVector::ForwardVector;
+		if (ForwardAxis.IsNearlyZero()) ForwardAxis = FVector::RightVector;
 		bool bResolvedFallbackSkel = false;
 		for (UPrimitiveComponent* C : Comps)
 		{
@@ -1320,7 +1385,6 @@ namespace ADO_NS
 					{
 						LateralAxis = Lat;
 						ForwardAxis = FVector::CrossProduct(UpAxis, LateralAxis).GetSafeNormal();
-						bResolvedClavicles = true;
 						break;
 					}
 				}
@@ -1371,13 +1435,18 @@ namespace ADO_NS
 			const FRotator CamRot = FRotationMatrix::MakeFromXZ(-V.OutDir, UpAxis).Rotator();
 
 			FAovFrame Frame;
+			bool bUsedGpuForView = false;
+			bool bCapturedFrame = false;
 			if (Session.HasHardwareRhi())
 			{
-				Session.CaptureAovFrame(Comps, CamLoc, CamRot, /*bOrtho=*/true, OrthoWidth, /*bBase=*/true, /*bHdr=*/true, Frame);
+				bCapturedFrame = Session.CaptureAovFrame(Comps, CamLoc, CamRot, /*bOrtho=*/true, OrthoWidth, /*bBase=*/true, /*bHdr=*/true, Frame);
+				bUsedGpuForView = bCapturedFrame;
 			}
-			else
+			if (!bCapturedFrame)
 			{
 				FCaptureSession::SoftwareRasterizeAovFrame(Geoms, CamLoc, CamRot, /*bOrtho=*/true, OrthoWidth, EffectiveRes, Frame);
+				bCapturedFrame = (Frame.Width > 0 && Frame.Height > 0 && Frame.DepthPixels.Num() == Frame.Width * Frame.Height);
+				bUsedGpuForView = false;
 			}
 
 			const FRotationMatrix Basis(CamRot);
@@ -1387,11 +1456,11 @@ namespace ADO_NS
 				Basis.GetScaledAxis(EAxis::X),
 				Basis.GetScaledAxis(EAxis::Y),
 				Basis.GetScaledAxis(EAxis::Z),
-				Session.HasHardwareRhi(),
+				bUsedGpuForView,
 				Pixels);
 
 			const FString FilePath = FPaths::ConvertRelativePathToFull(FPaths::Combine(BaseDir, FString::Printf(TEXT("%s.png"), V.Name)));
-			if (Frame.Width > 0 && Frame.Height > 0 && SaveColorBufferToPng(FilePath, Frame.Width, Frame.Height, Pixels))
+			if (bCapturedFrame && Frame.Width > 0 && Frame.Height > 0 && SaveColorBufferToPng(FilePath, Frame.Width, Frame.Height, Pixels))
 			{
 				*V.OutPath = FilePath;
 			}

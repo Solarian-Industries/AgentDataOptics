@@ -15,6 +15,7 @@
 #include "GeometryCache.h"
 #include "GeometryCacheMeshData.h"
 #include "GeometryCacheTrack.h"
+#include "GeometryCacheTrackStreamable.h"
 #include "Misc/Paths.h"
 #include "Rendering/SkeletalMeshLODModel.h"
 #include "Rendering/SkeletalMeshModel.h"
@@ -104,14 +105,14 @@ namespace ADO_NS
 			}
 		};
 
-		static float QuantileSorted(const TArray<float>& Sorted, float Q)
+		inline float QuantileSorted(const TArray<float>& Sorted, float Q)
 		{
 			if (Sorted.Num() == 0) return 0.0f;
 			const int32 Idx = FMath::Clamp(FMath::FloorToInt(Q * static_cast<float>(Sorted.Num() - 1)), 0, Sorted.Num() - 1);
 			return Sorted[Idx];
 		}
 
-		static FGeometryCacheRmseReport CompareMeshToGeometryCacheImpl(
+		inline FGeometryCacheRmseReport CompareMeshToGeometryCacheImpl(
 			UPrimitiveComponent* TargetComponent,
 			UObject* InGroundTruthCache,
 			int32 SampleIndex,
@@ -188,14 +189,31 @@ namespace ADO_NS
 				if (MatrixResSize.GetDedicatedSystemMemoryBytes() >= static_cast<SIZE_T>(sizeof(FMatrix)))
 				{
 					float MatrixQueryTime = SampleTimeSec;
-					if (SampleIndex >= 0 && SampleTimeSec <= 0.0f)
+					if (SampleIndex >= 0)
 					{
-						const int32 StartF = GroundTruthCache->GetStartFrame();
-						const int32 EndF = GroundTruthCache->GetEndFrame();
-						const float Dur = Track->GetDuration();
-						if (EndF > StartF && Dur > 0.0f)
+						bool bResolvedFromStreamable = false;
+						if (const UGeometryCacheTrackStreamable* StreamableTrack = Cast<UGeometryCacheTrackStreamable>(Track))
 						{
-							MatrixQueryTime = Dur * static_cast<float>(SampleIndex - StartF) / static_cast<float>(EndF - StartF);
+							const FGeometryCacheTrackStreamableSampleInfo& Info = StreamableTrack->GetSampleInfo(SampleIndex);
+							if (FMath::IsFinite(Info.SampleTime))
+							{
+								MatrixQueryTime = Info.SampleTime;
+								bResolvedFromStreamable = true;
+							}
+						}
+						if (!bResolvedFromStreamable)
+						{
+							const int32 StartF = GroundTruthCache->GetStartFrame();
+							const int32 EndF = GroundTruthCache->GetEndFrame();
+							const float Dur = Track->GetDuration();
+							if (EndF > StartF && Dur > 0.0f)
+							{
+								MatrixQueryTime = Dur * static_cast<float>(SampleIndex) / static_cast<float>(EndF - StartF);
+							}
+							else
+							{
+								MatrixQueryTime = 0.0f;
+							}
 						}
 					}
 					int32 MatrixSampleIdx = INDEX_NONE;
@@ -318,7 +336,13 @@ namespace ADO_NS
 			double SumMm = 0.0;
 			double NormErrSumDeg = 0.0;
 			int32 NormErrCount = 0;
+			int32 NonFiniteVertexCount = 0;
 			FBox Bounds(ForceInit);
+
+			auto IsFiniteVec = [](const FVector& V) -> bool
+			{
+				return !V.ContainsNaN() && FMath::IsFinite(V.X) && FMath::IsFinite(V.Y) && FMath::IsFinite(V.Z);
+			};
 
 			if (bUseIndexedMapping)
 			{
@@ -328,6 +352,11 @@ namespace ADO_NS
 					const auto& Cands = TargetToCacheCandidates[v];
 					if (Cands.Num() == 0) continue;
 					const FVector& TP = TargetGeom->WorldPositions[v];
+					if (!IsFiniteVec(TP))
+					{
+						++NonFiniteVertexCount;
+						continue;
+					}
 					Bounds += TP;
 
 					const FVector TN = (bHasCacheNormals && TargetGeom->WorldNormals.IsValidIndex(v))
@@ -336,10 +365,14 @@ namespace ADO_NS
 					int32 BestCacheIdx = INDEX_NONE;
 					double BestDistSq = DBL_MAX;
 					double BestNormDot = -2.0;
+					bool bAnyCandFinite = false;
 					for (int32 CandIdx : Cands)
 					{
 						if (!CacheWorldPos.IsValidIndex(CandIdx)) continue;
+						if (!IsFiniteVec(CacheWorldPos[CandIdx])) continue;
+						bAnyCandFinite = true;
 						const double D2 = FVector::DistSquared(TP, CacheWorldPos[CandIdx]);
+						if (!FMath::IsFinite(D2)) continue;
 						const double NDot = (!TN.IsNearlyZero() && bHasCacheNormals) ? FVector::DotProduct(TN, CacheWorldNorm[CandIdx]) : 0.0;
 						if (BestCacheIdx == INDEX_NONE || D2 < BestDistSq - 1.0e-6 || (FMath::Abs(D2 - BestDistSq) <= 1.0e-6 && NDot > BestNormDot))
 						{
@@ -348,8 +381,18 @@ namespace ADO_NS
 							BestNormDot = NDot;
 						}
 					}
+					if (!bAnyCandFinite)
+					{
+						++NonFiniteVertexCount;
+						continue;
+					}
 					if (BestCacheIdx == INDEX_NONE) continue;
 					const float ErrMm = static_cast<float>(FMath::Sqrt(BestDistSq) * 10.0);
+					if (!FMath::IsFinite(ErrMm))
+					{
+						++NonFiniteVertexCount;
+						continue;
+					}
 					PerVertErrMm[v] = ErrMm;
 					ErrSamplesMm.Add(ErrMm);
 					SqSumMm += static_cast<double>(ErrMm) * static_cast<double>(ErrMm);
@@ -374,21 +417,45 @@ namespace ADO_NS
 			}
 			else
 			{
+				TArray<FVector> FiniteCachePos;
+				TArray<FVector> FiniteCacheNorm;
+				FiniteCachePos.Reserve(NumCacheV);
+				if (bHasCacheNormals) FiniteCacheNorm.Reserve(NumCacheV);
 				FBox CacheBox(ForceInit);
-				for (const FVector& CP : CacheWorldPos) CacheBox += CP;
-				const double CellCm = FMath::Clamp(CacheBox.GetSize().GetMax() / 40.0, 0.8, 5.0);
+				for (int32 ci = 0; ci < NumCacheV; ++ci)
+				{
+					if (!IsFiniteVec(CacheWorldPos[ci]))
+					{
+						++NonFiniteVertexCount;
+						continue;
+					}
+					FiniteCachePos.Add(CacheWorldPos[ci]);
+					if (bHasCacheNormals) FiniteCacheNorm.Add(CacheWorldNorm[ci]);
+					CacheBox += CacheWorldPos[ci];
+				}
+				const double CellCm = CacheBox.IsValid ? FMath::Clamp(CacheBox.GetSize().GetMax() / 40.0, 0.8, 5.0) : 2.0;
 				FSpatialPointCloud Cloud;
-				Cloud.Build(CacheWorldPos, CacheWorldNorm, CellCm);
+				Cloud.Build(FiniteCachePos, FiniteCacheNorm, CellCm);
 
 				for (int32 v = 0; v < NumTargetV; ++v)
 				{
 					if (TargetGeom->ValidSectionVertexMask.IsValidIndex(v) && !TargetGeom->ValidSectionVertexMask[v]) continue;
 					const FVector& TP = TargetGeom->WorldPositions[v];
+					if (!IsFiniteVec(TP))
+					{
+						++NonFiniteVertexCount;
+						continue;
+					}
 					Bounds += TP;
 					double DistCm = 0.0;
 					const int32 NearIdx = Cloud.QueryNearestIndex(TP, DistCm);
 					if (NearIdx == INDEX_NONE) continue;
 					const float ErrMm = static_cast<float>(DistCm * 10.0);
+					if (!FMath::IsFinite(ErrMm))
+					{
+						++NonFiniteVertexCount;
+						continue;
+					}
 					PerVertErrMm[v] = ErrMm;
 					ErrSamplesMm.Add(ErrMm);
 					SqSumMm += static_cast<double>(ErrMm) * static_cast<double>(ErrMm);
@@ -426,12 +493,16 @@ namespace ADO_NS
 				Report.MeanNormalErrorDeg = static_cast<float>(NormErrSumDeg / static_cast<double>(NormErrCount));
 			}
 
-			if (Report.ComparedVertexCount == 0) Report.FailureCode = TEXT("GEOCACHE_INVALID_OR_EMPTY");
+			if (NonFiniteVertexCount > 0 || !FMath::IsFinite(Report.RmseMm) || !FMath::IsFinite(Report.MaxErrorMm))
+			{
+				Report.FailureCode = TEXT("GEOCACHE_NON_FINITE_VERTICES");
+			}
+			else if (Report.ComparedVertexCount == 0) Report.FailureCode = TEXT("GEOCACHE_INVALID_OR_EMPTY");
 			else if (MaxAllowedRmseMm > 0.0f && Report.RmseMm > MaxAllowedRmseMm) Report.FailureCode = TEXT("GEOCACHE_RMSE_EXCEEDED");
 			else if (MaxAllowedErrorMm > 0.0f && Report.MaxErrorMm > MaxAllowedErrorMm) Report.FailureCode = TEXT("GEOCACHE_MAX_ERROR_EXCEEDED");
 			else Report.FailureCode = TEXT("NONE");
 
-			Report.bPassed = (Report.ComparedVertexCount > 0 && Report.FailureCode == TEXT("NONE"));
+			Report.bPassed = (NonFiniteVertexCount == 0 && Report.ComparedVertexCount > 0 && Report.FailureCode == TEXT("NONE"));
 
 			if (!OptionalDiagnosticStripPngPath.IsEmpty() && Bounds.IsValid)
 			{

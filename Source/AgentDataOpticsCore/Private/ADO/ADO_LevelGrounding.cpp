@@ -8,6 +8,7 @@
 #include "ADO/ADO_RhiGuards.h"
 
 #include "Components/DynamicMeshComponent.h"
+#include "Components/InstancedStaticMeshComponent.h"
 #include "Components/PrimitiveComponent.h"
 #include "Components/ShapeComponent.h"
 #include "Components/SkinnedMeshComponent.h"
@@ -78,8 +79,19 @@ namespace ADO_NS
 		{
 			if (!P || !P->IsVisible() || !P->IsRegistered() || P->bHiddenInGame || P->IsEditorOnly()) return false;
 			if (Cast<UShapeComponent>(P) != nullptr) return false;
+			// Exclude ISM/HISM/Foliage components whose per-instance transforms are not represented by a single ComponentTransform
+			if (Cast<UInstancedStaticMeshComponent>(P) != nullptr) return false;
 			if (P->ComponentHasTag(TEXT("ADO_Ignore")) || P->ComponentHasTag(TEXT("PP_Internal_IKRetargetSource"))) return false;
 			return true;
+		};
+
+		auto IsActorHiddenForAudit = [](const AActor* Act) -> bool
+		{
+			if (!Act || Act->IsHidden()) return true;
+#if WITH_EDITOR
+			if (Act->IsHiddenEd()) return true;
+#endif
+			return false;
 		};
 
 		TArray<AActor*> ActorsToAudit;
@@ -95,16 +107,16 @@ namespace ADO_NS
 		}
 		else
 		{
-			// Auto-discover visible mesh prop actors (excluding floor/terrain/sky/backdrop planes)
+			// Auto-discover visible mesh prop actors (excluding floor/terrain/sky/backdrop planes & editor-hidden actors)
 			for (TActorIterator<AActor> It(World); It; ++It)
 			{
 				AActor* Act = *It;
-				if (!Act || Act->IsHidden()) continue;
+				if (IsActorHiddenForAudit(Act)) continue;
 				const FString NameL = Act->GetName().ToLower();
 				const FString ClsL = Act->GetClass()->GetName().ToLower();
 				if (NameL.Contains(TEXT("floor")) || NameL.Contains(TEXT("ground")) || NameL.Contains(TEXT("sky")) ||
 					ClsL.Contains(TEXT("landscape")) || ClsL.Contains(TEXT("sky")) || ClsL.Contains(TEXT("brush")) ||
-					ClsL.Contains(TEXT("worldsettings")) || ClsL.Contains(TEXT("light")))
+					ClsL.Contains(TEXT("worldsettings")) || ClsL.Contains(TEXT("light")) || ClsL.Contains(TEXT("foliage")))
 				{
 					continue;
 				}
@@ -122,40 +134,45 @@ namespace ADO_NS
 			}
 		}
 
-		// Pre-extract ALL visible world meshes tagged by owner so software fallback supports empty TargetActors
-		// AND stacked target actors (e.g. Mug resting on Table), excluding only the currently audited actor itself!
-		TArray<FActualGpuMeshReadbackData> SupportMeshes;
-		TArray<FBox> SupportBounds;
-		TArray<AActor*> SupportOwners;
-		for (TActorIterator<AActor> It(World); It; ++It)
+		// Lazily cache extracted world support meshes ONLY if a Chaos physics trace misses (prevents whole-level OOM/stalls!)
+		struct FLazySupportPrim
 		{
-			AActor* Act = *It;
-			if (!Act || Act->IsHidden()) continue;
-			TArray<UPrimitiveComponent*> Prims;
-			Act->GetComponents<UPrimitiveComponent>(Prims);
-			for (UPrimitiveComponent* P : Prims)
+			UPrimitiveComponent* Prim = nullptr;
+			AActor* Owner = nullptr;
+			FBox CoarseBounds = FBox(ForceInit);
+			bool bExtracted = false;
+			bool bValidGeom = false;
+			FActualGpuMeshReadbackData Geom;
+			FBox ExactBounds = FBox(ForceInit);
+		};
+		TArray<FLazySupportPrim> LazySupportPrims;
+		bool bScannedWorldSupportPrims = false;
+		auto EnsureWorldSupportPrimsScanned = [&]()
+		{
+			if (bScannedWorldSupportPrims) return;
+			bScannedWorldSupportPrims = true;
+			for (TActorIterator<AActor> It(World); It; ++It)
 			{
-				if (!IsRenderableMeshPrim(P)) continue;
-				FActualGpuMeshReadbackData Geom;
-				if (ExtractActualWorldGeometryForPrimitive(P, Geom) && Geom.WorldPositions.Num() > 0)
+				AActor* Act = *It;
+				if (IsActorHiddenForAudit(Act)) continue;
+				TArray<UPrimitiveComponent*> Prims;
+				Act->GetComponents<UPrimitiveComponent>(Prims);
+				for (UPrimitiveComponent* P : Prims)
 				{
-					FBox B(ForceInit);
-					for (int32 vi = 0; vi < Geom.WorldPositions.Num(); ++vi)
-					{
-						if (Geom.ValidSectionVertexMask.IsValidIndex(vi) && !Geom.ValidSectionVertexMask[vi]) continue;
-						B += Geom.WorldPositions[vi];
-					}
-					if (B.IsValid)
-					{
-						SupportMeshes.Add(MoveTemp(Geom));
-						SupportBounds.Add(B);
-						SupportOwners.Add(Act);
-					}
+					if (!IsRenderableMeshPrim(P)) continue;
+					const FBox CoarseB = P->CalcBounds(P->GetComponentTransform()).GetBox();
+					if (!CoarseB.IsValid) continue;
+					FLazySupportPrim Entry;
+					Entry.Prim = P;
+					Entry.Owner = Act;
+					Entry.CoarseBounds = CoarseB;
+					LazySupportPrims.Add(MoveTemp(Entry));
 				}
 			}
-		}
+		};
 
 		const float SafeSearchCm = FMath::Max(TraceSearchDistanceCm, 20.0f);
+		const float UpwardSearchCm = FMath::Clamp(FMath::Max(40.0f, (MaxAllowedSinkMm * 0.1f) + 20.0f), 20.0f, SafeSearchCm);
 		float WorstOverallSeverityMm = -1.0f;
 
 		for (AActor* Act : ActorsToAudit)
@@ -175,6 +192,7 @@ namespace ADO_NS
 					{
 						if (Geom.ValidSectionVertexMask.IsValidIndex(i) && !Geom.ValidSectionVertexMask[i]) continue;
 						const FVector& Pos = Geom.WorldPositions[i];
+						if (Pos.ContainsNaN()) continue;
 						Bounds += Pos;
 						AllVerts.Add(Pos);
 					}
@@ -224,101 +242,192 @@ namespace ADO_NS
 
 			for (const FVector& Pt : FootprintPts)
 			{
-				// Start above the bottom vertex by 40 cm so sunk/buried footprints still hit the floor above them
-				const FVector Start(Pt.X, Pt.Y, Pt.Z + FMath::Min(SafeSearchCm * 0.5f, 40.0f));
-				const FVector End(Pt.X, Pt.Y, Pt.Z - SafeSearchCm);
+				// Start above the bottom vertex by UpwardSearchCm (capped at actor top + 20 cm for burial checks)
+				// and step iteratively past blocking hits so overhead shelves/tables never mask the real floor below!
+				const double StartZ = Pt.Z + static_cast<double>(UpwardSearchCm);
+				const double EndZ = Pt.Z - static_cast<double>(SafeSearchCm);
+
+				bool bGotDownwardHit = false;
+				double BestDownwardDist = 1e12;
+				double BestDownwardZ = -1e12;
+				FVector BestDownwardN = FVector::UpVector;
+
+				bool bGotUpwardBurialHit = false;
+				double BestUpwardBurialDist = 1e12;
+				double BestUpwardBurialZ = -1e12;
+				FVector BestUpwardBurialN = FVector::UpVector;
+
+				auto ConsiderSupportHit = [&](double HitZ, const FVector& Normal)
+				{
+					// Prefer floor surfaces at or below the footprint (allowing 0.5 cm micro-tolerance),
+					// and only consider surfaces above Pt.Z when they intersect the actor's vertical body (HitZ <= Bounds.Max.Z),
+					// distinguishing genuine terrain burial from overhead shelves/awnings!
+					if (HitZ <= Pt.Z + 0.5)
+					{
+						const double Dist = FMath::Abs(Pt.Z - HitZ);
+						if (!bGotDownwardHit || Dist < BestDownwardDist)
+						{
+							bGotDownwardHit = true;
+							BestDownwardDist = Dist;
+							BestDownwardZ = HitZ;
+							BestDownwardN = Normal;
+						}
+					}
+					else if (HitZ <= Bounds.Max.Z + 0.5)
+					{
+						const double Dist = HitZ - Pt.Z;
+						if (!bGotUpwardBurialHit || Dist < BestUpwardBurialDist)
+						{
+							bGotUpwardBurialHit = true;
+							BestUpwardBurialDist = Dist;
+							BestUpwardBurialZ = HitZ;
+							BestUpwardBurialN = Normal;
+						}
+					}
+				};
+
+				// Iteratively step downward past blocking hits (LineTraceMultiByChannel stops at the FIRST ECR_Block hit in UE 5.9!)
+				double CurZ = StartZ;
+				for (int32 StepIter = 0; StepIter < 12 && CurZ > EndZ + 0.5; ++StepIter)
+				{
+					FHitResult Hit;
+					const FVector StepStart(Pt.X, Pt.Y, CurZ);
+					const FVector StepEnd(Pt.X, Pt.Y, EndZ);
+					if (!World->LineTraceSingleByChannel(Hit, StepStart, StepEnd, ECC_Visibility, QueryParams) || !Hit.bBlockingHit)
+					{
+						break;
+					}
+					if (!Hit.bStartPenetrating)
+					{
+						const FVector N = Hit.ImpactNormal.GetSafeNormal();
+						if (N.Z > 0.1)
+						{
+							ConsiderSupportHit(Hit.ImpactPoint.Z, N);
+						}
+						CurZ = Hit.ImpactPoint.Z - 0.5;
+					}
+					else
+					{
+						// Advance past the penetrating surface thickness
+						CurZ -= 5.0;
+					}
+				}
 
 				bool bGotHit = false;
 				double BestSurfaceZ = -1e12;
 				FVector BestNormal = FVector::UpVector;
-
-				// Use LineTraceMultiByChannel and select the closest non-penetrating upward-facing support hit
-				// (avoids hitting overhead shelves, tables, or ceilings above a grounded prop!)
-				TArray<FHitResult> Hits;
-				if (World->LineTraceMultiByChannel(Hits, Start, End, ECC_Visibility, QueryParams))
+				// If a surface intersects the actor's buried bottom (upward burial hit) AND is closer than any sub-floor below, choose burial;
+				// otherwise prefer the closest downward floor hit!
+				if (bGotDownwardHit && (!bGotUpwardBurialHit || BestDownwardDist <= BestUpwardBurialDist))
 				{
-					double BestPhysDist = 1e12;
-					for (const FHitResult& H : Hits)
-					{
-						if (!H.bBlockingHit || H.bStartPenetrating) continue;
-						const FVector N = H.ImpactNormal.GetSafeNormal();
-						if (N.Z <= 0.1) continue;
-						const double Dist = FMath::Abs(Pt.Z - H.ImpactPoint.Z);
-						if (!bGotHit || Dist < BestPhysDist)
-						{
-							bGotHit = true;
-							BestPhysDist = Dist;
-							BestSurfaceZ = H.ImpactPoint.Z;
-							BestNormal = N;
-						}
-					}
+					bGotHit = true;
+					BestSurfaceZ = BestDownwardZ;
+					BestNormal = BestDownwardN;
+				}
+				else if (bGotUpwardBurialHit)
+				{
+					bGotHit = true;
+					BestSurfaceZ = BestUpwardBurialZ;
+					BestNormal = BestUpwardBurialN;
 				}
 
 				if (!bGotHit)
 				{
-					// Software geometry fallback against all other world meshes:
-					// Prefer upward-facing support surfaces closest to Pt.Z (avoids overhead ceilings/shelves
-					// and ignores closed floor-slab underside faces).
-					bool bGotUpward = false;
-					double BestUpwardDist = 1e12;
-					double BestUpwardZ = -1e12;
-					FVector BestUpwardN = FVector::UpVector;
-
+					// Software geometry fallback (lazily extracted only for spatially overlapping world meshes):
+					EnsureWorldSupportPrimsScanned();
 					bool bGotAny = false;
 					double BestAnyDist = 1e12;
 					double BestAnyZ = -1e12;
 					FVector BestAnyN = FVector::UpVector;
 
-					for (int32 m = 0; m < SupportMeshes.Num(); ++m)
+					for (FLazySupportPrim& Entry : LazySupportPrims)
 					{
-						if (SupportOwners[m] == Act) continue;
-						const FBox& SB = SupportBounds[m];
+						if (Entry.Owner == Act) continue;
+						const FBox& CB = Entry.CoarseBounds;
+						if (Pt.X < CB.Min.X - 1.0 || Pt.X > CB.Max.X + 1.0 || Pt.Y < CB.Min.Y - 1.0 || Pt.Y > CB.Max.Y + 1.0)
+						{
+							continue;
+						}
+						if (!Entry.bExtracted)
+						{
+							Entry.bExtracted = true;
+							if (ExtractActualWorldGeometryForPrimitive(Entry.Prim, Entry.Geom) && Entry.Geom.WorldPositions.Num() > 0)
+							{
+								FBox ExactB(ForceInit);
+								for (int32 vi = 0; vi < Entry.Geom.WorldPositions.Num(); ++vi)
+								{
+									if (Entry.Geom.ValidSectionVertexMask.IsValidIndex(vi) && !Entry.Geom.ValidSectionVertexMask[vi]) continue;
+									const FVector& WP = Entry.Geom.WorldPositions[vi];
+									if (!WP.ContainsNaN()) ExactB += WP;
+								}
+								if (ExactB.IsValid)
+								{
+									Entry.ExactBounds = ExactB;
+									Entry.bValidGeom = true;
+								}
+							}
+						}
+						if (!Entry.bValidGeom) continue;
+						const FBox& SB = Entry.ExactBounds;
 						if (Pt.X < SB.Min.X - 1.0 || Pt.X > SB.Max.X + 1.0 || Pt.Y < SB.Min.Y - 1.0 || Pt.Y > SB.Max.Y + 1.0)
 						{
 							continue;
 						}
-						const FActualGpuMeshReadbackData& SM = SupportMeshes[m];
+						const FActualGpuMeshReadbackData& SM = Entry.Geom;
 						const int32 NumTris = SM.Indices.Num() / 3;
 						for (int32 t = 0; t < NumTris; ++t)
 						{
-							const uint32 I0 = SM.Indices[t * 3 + 0];
-							const uint32 I1 = SM.Indices[t * 3 + 1];
-							const uint32 I2 = SM.Indices[t * 3 + 2];
+							const int32 I0 = static_cast<int32>(SM.Indices[t * 3 + 0]);
+							const int32 I1 = static_cast<int32>(SM.Indices[t * 3 + 1]);
+							const int32 I2 = static_cast<int32>(SM.Indices[t * 3 + 2]);
 							if (!SM.WorldPositions.IsValidIndex(I0) || !SM.WorldPositions.IsValidIndex(I1) || !SM.WorldPositions.IsValidIndex(I2)) continue;
+							if ((SM.ValidSectionVertexMask.IsValidIndex(I0) && !SM.ValidSectionVertexMask[I0]) ||
+								(SM.ValidSectionVertexMask.IsValidIndex(I1) && !SM.ValidSectionVertexMask[I1]) ||
+								(SM.ValidSectionVertexMask.IsValidIndex(I2) && !SM.ValidSectionVertexMask[I2]))
+							{
+								continue;
+							}
+							const FVector& V0 = SM.WorldPositions[I0];
+							const FVector& V1 = SM.WorldPositions[I1];
+							const FVector& V2 = SM.WorldPositions[I2];
+							if (V0.ContainsNaN() || V1.ContainsNaN() || V2.ContainsNaN()) continue;
 							double HitZ = 0.0;
 							FVector HitN;
-							if (LevelGroundingInternal::RayTriangleDownZ(Pt, SM.WorldPositions[I0], SM.WorldPositions[I1], SM.WorldPositions[I2], HitZ, HitN))
+							if (LevelGroundingInternal::RayTriangleDownZ(Pt, V0, V1, V2, HitZ, HitN))
 							{
-								if (HitZ <= Start.Z && HitZ >= End.Z)
+								if (HitZ <= StartZ && HitZ >= EndZ)
 								{
-									const double Dist = FMath::Abs(Pt.Z - HitZ);
 									if (HitN.Z > 0.1)
 									{
-										if (!bGotUpward || Dist < BestUpwardDist)
-										{
-											bGotUpward = true;
-											BestUpwardDist = Dist;
-											BestUpwardZ = HitZ;
-											BestUpwardN = HitN;
-										}
+										ConsiderSupportHit(HitZ, HitN);
 									}
-									else if (!bGotAny || Dist < BestAnyDist)
+									else if (HitZ <= Bounds.Max.Z + 0.5)
 									{
-										bGotAny = true;
-										BestAnyDist = Dist;
-										BestAnyZ = HitZ;
-										BestAnyN = (HitN.Z < 0.0) ? -HitN : HitN;
+										const double Dist = FMath::Abs(Pt.Z - HitZ);
+										if (!bGotAny || Dist < BestAnyDist)
+										{
+											bGotAny = true;
+											BestAnyDist = Dist;
+											BestAnyZ = HitZ;
+											BestAnyN = (HitN.Z < 0.0) ? -HitN : HitN;
+										}
 									}
 								}
 							}
 						}
 					}
 
-					if (bGotUpward)
+					if (bGotDownwardHit && (!bGotUpwardBurialHit || BestDownwardDist <= BestUpwardBurialDist))
 					{
 						bGotHit = true;
-						BestSurfaceZ = BestUpwardZ;
-						BestNormal = BestUpwardN;
+						BestSurfaceZ = BestDownwardZ;
+						BestNormal = BestDownwardN;
+					}
+					else if (bGotUpwardBurialHit)
+					{
+						bGotHit = true;
+						BestSurfaceZ = BestUpwardBurialZ;
+						BestNormal = BestUpwardBurialN;
 					}
 					else if (bGotAny)
 					{
