@@ -2,7 +2,12 @@ name: Vendor slice docs parity
 
 on:
   push:
+    branches:
+      - main
   pull_request:
+
+permissions:
+  contents: read
 
 jobs:
   check:
