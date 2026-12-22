@@ -27,20 +27,28 @@
 #include "Animation/Skeleton.h"
 #include "BoneWeights.h"
 #include "Components/DynamicMeshComponent.h"
+#include "Components/PointLightComponent.h"
 #include "Components/SkeletalMeshComponent.h"
 #include "Components/SphereComponent.h"
+#include "Components/SpotLightComponent.h"
 #include "Components/StaticMeshComponent.h"
 #include "Dom/JsonObject.h"
 #include "DynamicMesh/DynamicMesh3.h"
 #include "Editor.h"
+#include "Engine/PostProcessVolume.h"
 #include "Engine/SkeletalMesh.h"
 #include "Engine/SkinnedAssetCommon.h"
 #include "Engine/StaticMesh.h"
 #include "Engine/World.h"
 #include "GameFramework/Actor.h"
 #include "HAL/FileManager.h"
+#include "MaterialCachedData.h"
 #include "Materials/Material.h"
+#include "Materials/MaterialExpressionConstant.h"
+#include "Materials/MaterialExpressionConstant3Vector.h"
+#include "Materials/MaterialExpressionVectorParameter.h"
 #include "Materials/MaterialInstanceDynamic.h"
+#include "PrimitiveSceneProxy.h"
 #include "MeshDescription.h"
 #include "Misc/Paths.h"
 #include "Misc/ScopeExit.h"
@@ -2327,6 +2335,259 @@ bool FADOBugHunt2RegressionsTest::RunTest(const FString& Parameters)
 		TestTrue(FString::Printf(TEXT("Virtual-bone skeleton passes bone stretch audit (%s)"), *VbRep.SummaryLog), VbRep.bPassed);
 		TestTrue(TEXT("Virtual-bone skeleton evaluated >= 3 limb bones"), VbRep.EvaluatedBoneCount >= 3);
 		TestTrue(TEXT("Virtual-bone skeleton FailureCode empty"), VbRep.FailureCode.IsEmpty());
+	}
+
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+	FADOLumenCardSharingCpdAndHazardsTest,
+	"AgentDataOptics.Lumen.CardSharingCpdAndLightingHazards",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FADOLumenCardSharingCpdAndHazardsTest::RunTest(const FString& Parameters)
+{
+	UAgentDataOpticsSubsystem* Sub = GEditor ? GEditor->GetEditorSubsystem<UAgentDataOpticsSubsystem>() : nullptr;
+	TestNotNull(TEXT("AgentDataOpticsSubsystem is available"), Sub);
+	if (!Sub) return false;
+
+	// 1. Build a Nanite-enabled UStaticMesh and a Custom Primitive Data UMaterial (UE-313528)
+	TStrongObjectPtr<UStaticMesh> NaniteMesh(NewObject<UStaticMesh>(
+		GetTransientPackage(),
+		MakeUniqueObjectName(GetTransientPackage(), UStaticMesh::StaticClass(), TEXT("ADO_Test_NaniteCpdCube")),
+		RF_Transient));
+	NaniteMesh->GetStaticMaterials().Add(FStaticMaterial(UMaterial::GetDefaultMaterial(MD_Surface), TEXT("MainMat"), TEXT("MainMat")));
+	NaniteMesh->SetNumSourceModels(1);
+	FMeshDescription* MD = NaniteMesh->CreateMeshDescription(0);
+	FStaticMeshAttributes Attrs(*MD);
+	Attrs.Register();
+	auto VPos = MD->GetVertexPositions();
+	auto INorm = Attrs.GetVertexInstanceNormals();
+	auto IUV = Attrs.GetVertexInstanceUVs();
+	IUV.SetNumChannels(1);
+	const FPolygonGroupID PG = MD->CreatePolygonGroup();
+	Attrs.GetPolygonGroupMaterialSlotNames()[PG] = TEXT("MainMat");
+	FVertexID V[4];
+	V[0] = MD->CreateVertex(); VPos[V[0]] = FVector3f(-50.f, -50.f, 0.f);
+	V[1] = MD->CreateVertex(); VPos[V[1]] = FVector3f( 50.f, -50.f, 0.f);
+	V[2] = MD->CreateVertex(); VPos[V[2]] = FVector3f( 50.f,  50.f, 0.f);
+	V[3] = MD->CreateVertex(); VPos[V[3]] = FVector3f(-50.f,  50.f, 0.f);
+	auto AddTri = [&](int32 A, int32 B, int32 C)
+	{
+		TArray<FVertexInstanceID> VIs;
+		for (int32 Idx : { A, B, C })
+		{
+			const FVertexInstanceID VI = MD->CreateVertexInstance(V[Idx]);
+			INorm[VI] = FVector3f(0.f, 0.f, 1.f);
+			IUV.Set(VI, 0, FVector2f(Idx == 1 || Idx == 2 ? 1.f : 0.f, Idx >= 2 ? 1.f : 0.f));
+			VIs.Add(VI);
+		}
+		MD->CreatePolygon(PG, VIs);
+	};
+	AddTri(0, 1, 2);
+	AddTri(0, 2, 3);
+	NaniteMesh->CommitMeshDescription(0);
+	NaniteMesh->GetNaniteSettings().bEnabled = true;
+	NaniteMesh->Build(true);
+	TestTrue(TEXT("Test UStaticMesh has Nanite enabled"), NaniteMesh->IsNaniteEnabled());
+
+	// Material 1: Uses Custom Primitive Data (affected by UE-313528)
+	TStrongObjectPtr<UMaterial> CpdMat(NewObject<UMaterial>(GetTransientPackage(), TEXT("ADO_Test_CpdMat")));
+	{
+		UMaterialExpressionVectorParameter* VP = NewObject<UMaterialExpressionVectorParameter>(CpdMat.Get());
+		VP->ParameterName = TEXT("TestCPDColor");
+		VP->bUseCustomPrimitiveData = true;
+		VP->PrimitiveDataIndex = 0;
+		VP->DefaultValue = FLinearColor(1.f, 0.f, 0.f, 1.f);
+		CpdMat->GetExpressionCollection().AddExpression(VP);
+		CpdMat->GetEditorOnlyData()->BaseColor.Connect(0, VP);
+		CpdMat->GetEditorOnlyData()->EmissiveColor.Connect(0, VP);
+		CpdMat->UpdateCachedExpressionData();
+		CpdMat->PostEditChange();
+	}
+
+	// Material 2: Plain non-CPD material (must NOT be touched or flagged)
+	TStrongObjectPtr<UMaterial> PlainMat(NewObject<UMaterial>(GetTransientPackage(), TEXT("ADO_Test_PlainMat")));
+	{
+		UMaterialExpressionConstant3Vector* C = NewObject<UMaterialExpressionConstant3Vector>(PlainMat.Get());
+		C->Constant = FLinearColor(0.5f, 0.5f, 0.5f, 1.f);
+		PlainMat->GetExpressionCollection().AddExpression(C);
+		PlainMat->GetEditorOnlyData()->BaseColor.Connect(0, C);
+		PlainMat->UpdateCachedExpressionData();
+		PlainMat->PostEditChange();
+	}
+
+	// Material 3: Masked material + TwoSidedFoliage material for HWRT & RT Shadows hazard checks
+	TStrongObjectPtr<UMaterial> MaskedFoliageMat(NewObject<UMaterial>(GetTransientPackage(), TEXT("ADO_Test_MaskedFoliageMat")));
+	{
+		MaskedFoliageMat->BlendMode = BLEND_Masked;
+		MaskedFoliageMat->SetShadingModel(MSM_TwoSidedFoliage);
+		MaskedFoliageMat->UpdateCachedExpressionData();
+		MaskedFoliageMat->PostEditChange();
+	}
+
+	// Direct material-only audit
+	{
+		ADO_NS::FScopedIntCVarOverrides ScopedCardShare(false);
+		ScopedCardShare.OverrideInt(TEXT("r.LumenScene.SurfaceCache.AllowCardSharing"), 1);
+		ScopedCardShare.OverrideInt(TEXT("r.LumenScene.SurfaceCache.DetectCardSharingCompatibility"), 1);
+		ScopedCardShare.OverrideInt(TEXT("r.LumenScene.SurfaceCache.CullUndergroundTexels"), 0);
+
+		const FADOLumenLightingHazardsReport MatBefore = Sub->AuditLumenAndRayTracingSceneHazards(CpdMat.Get());
+		TestFalse(TEXT("Direct CPD material fails card-sharing audit on stock UE 5.9"), MatBefore.bPassed);
+		TestEqual(TEXT("Direct CPD material reports LUMEN_CARD_SHARING_CPD_COLLISION"),
+			MatBefore.FailureCode, FString(TEXT("LUMEN_CARD_SHARING_CPD_COLLISION")));
+
+		const FADOLumenLightingHazardsReport PlainRep = Sub->AuditLumenAndRayTracingSceneHazards(PlainMat.Get());
+		TestTrue(TEXT("Plain non-CPD material passes card-sharing audit"), PlainRep.bPassed);
+	}
+
+	// Full PreviewScene audit + stock UE 5.9 AutoFix verification
+	FPreviewScene::ConstructionValues CV;
+	CV.SetTransactional(false);
+	CV.SetCreatePhysicsScene(false);
+	FPreviewScene Scene(CV);
+	UWorld* World = Scene.GetWorld();
+	TestNotNull(TEXT("PreviewScene World valid"), World);
+	if (!World) return false;
+
+	AActor* CpdActor = World->SpawnActor<AActor>();
+	UStaticMeshComponent* CpdComp = NewObject<UStaticMeshComponent>(CpdActor, TEXT("NaniteCpdComp"));
+	CpdComp->SetStaticMesh(NaniteMesh.Get());
+	CpdComp->SetMaterial(0, CpdMat.Get());
+	CpdActor->SetRootComponent(CpdComp);
+	CpdComp->RegisterComponent();
+
+	AActor* PlainActor = World->SpawnActor<AActor>();
+	UStaticMeshComponent* PlainComp = NewObject<UStaticMeshComponent>(PlainActor, TEXT("NanitePlainComp"));
+	PlainComp->SetStaticMesh(NaniteMesh.Get());
+	PlainComp->SetMaterial(0, PlainMat.Get());
+	PlainActor->SetRootComponent(PlainComp);
+	PlainComp->RegisterComponent();
+
+	World->SendAllEndOfFrameUpdates();
+	FlushRenderingCommands();
+
+	{
+		ADO_NS::FScopedIntCVarOverrides ScopedCardShare(false);
+		ScopedCardShare.OverrideInt(TEXT("r.LumenScene.SurfaceCache.AllowCardSharing"), 1);
+		ScopedCardShare.OverrideInt(TEXT("r.LumenScene.SurfaceCache.DetectCardSharingCompatibility"), 1);
+		ScopedCardShare.OverrideInt(TEXT("r.LumenScene.SurfaceCache.CullUndergroundTexels"), 0);
+
+		const FADOLumenLightingHazardsReport BeforeWorld = Sub->AuditLumenAndRayTracingSceneHazards(World);
+		TestFalse(TEXT("World with Nanite CPD mesh fails UE-313528 audit before AutoFix"), BeforeWorld.bPassed);
+		TestEqual(TEXT("Exactly 1 Nanite CPD collision detected before AutoFix"), BeforeWorld.CardSharingCpdCollisionCount, 1);
+		TestTrue(TEXT("FailureCodes contains LUMEN_CARD_SHARING_CPD_COLLISION"),
+			BeforeWorld.FailureCodes.Contains(TEXT("LUMEN_CARD_SHARING_CPD_COLLISION")));
+
+		// Apply zero-shader-cost per-material AutoFix
+		const FADOLumenCardSharingAutoFixReport FixRep = Sub->AutoFixLumenCardSharingForCustomPrimitiveData(World, false, false);
+		TestTrue(FString::Printf(TEXT("AutoFixLumenCardSharingForCustomPrimitiveData succeeds (%s)"), *FixRep.SummaryLog), FixRep.bSuccess);
+		TestEqual(TEXT("AutoFix BeforeCollisionCount == 1"), FixRep.BeforeCollisionCount, 1);
+		TestEqual(TEXT("AutoFix AfterCollisionCount == 0"), FixRep.AfterCollisionCount, 0);
+		TestEqual(TEXT("AutoFix FixedMaterialCount == 1"), FixRep.FixedMaterialCount, 1);
+		TestTrue(TEXT("CPD material CachedExpressionData.bHasWorldPosition is now true"),
+			CpdMat->GetCachedExpressionData().bHasWorldPosition);
+		TestFalse(TEXT("Plain material CachedExpressionData.bHasWorldPosition remains false"),
+			PlainMat->GetCachedExpressionData().bHasWorldPosition);
+
+		// Verify live SceneProxy on stock UE 5.9 flipped IsCompatibleWithLumenCardSharing to false for CPD only!
+		if (const FPrimitiveSceneProxy* CpdProxy = CpdComp->GetSceneProxy())
+		{
+			TestFalse(TEXT("Live CpdComp SceneProxy is no longer compatible with Lumen Card Sharing"),
+				CpdProxy->IsCompatibleWithLumenCardSharing());
+		}
+
+		// Re-running AutoFix is idempotent
+		const FADOLumenCardSharingAutoFixReport IdemRep = Sub->AutoFixLumenCardSharingForCustomPrimitiveData(World, false, false);
+		TestTrue(TEXT("Second AutoFix call is idempotent no-op"), IdemRep.bSuccess && IdemRep.BeforeCollisionCount == 0 && IdemRep.FixedMaterialCount == 0);
+	}
+
+	// 2. Verify HWRT Masked Refraction Phantom Ray + Classic RT Shadows Capsule Leak hazard detectors
+	{
+		AActor* MaskedActor = World->SpawnActor<AActor>();
+		UStaticMeshComponent* MaskedComp = NewObject<UStaticMeshComponent>(MaskedActor, TEXT("MaskedFoliageComp"));
+		MaskedComp->SetStaticMesh(NaniteMesh.Get());
+		MaskedComp->SetMaterial(0, MaskedFoliageMat.Get());
+		MaskedActor->SetRootComponent(MaskedComp);
+		MaskedComp->RegisterComponent();
+
+		AActor* SpotActor = World->SpawnActor<AActor>();
+		USpotLightComponent* SpotComp = NewObject<USpotLightComponent>(SpotActor, TEXT("ClassicRtCapsuleSpot"));
+		SpotComp->SourceLength = 80.0f;
+		SpotComp->CastShadows = true;
+		SpotComp->bAllowMegaLights = false;
+		SpotComp->CastRaytracedShadow = ECastRayTracedShadow::Enabled;
+		SpotActor->SetRootComponent(SpotComp);
+		SpotComp->RegisterComponent();
+
+		ADO_NS::FScopedIntCVarOverrides ScopedHwrt(false);
+		ScopedHwrt.OverrideInt(TEXT("r.RayTracing"), 1);
+		ScopedHwrt.OverrideInt(TEXT("r.Lumen.HardwareRayTracing"), 1);
+		ScopedHwrt.OverrideInt(TEXT("r.Lumen.HardwareRayTracing.LightingMode"), 2);
+		ScopedHwrt.OverrideInt(TEXT("r.Lumen.Reflections.HardwareRayTracing.Translucent.Refraction.EnableForProject"), 1);
+		ScopedHwrt.OverrideInt(TEXT("r.Lumen.Reflections.HardwareRayTracing.Translucent.MaxRefractionBounces"), 1);
+		ScopedHwrt.OverrideInt(TEXT("r.RayTracing.Shadows"), 1);
+		ScopedHwrt.OverrideInt(TEXT("r.MegaLights.Allowed"), 0);
+
+		const FADOLumenLightingHazardsReport HazardRep = Sub->AuditLumenAndRayTracingSceneHazards(World);
+		TestFalse(TEXT("World with HWRT Masked Refraction + Classic RT Capsule Spot fails hazard audit"), HazardRep.bPassed);
+		TestTrue(FString::Printf(TEXT("Flags LUMEN_HWRT_MASKED_REFRACTION_PHANTOM_RAY_RISK (%s)"), *HazardRep.SummaryLog),
+			HazardRep.bHwrtMaskedRefractionPhantomRayRisk && HazardRep.FailureCodes.Contains(TEXT("LUMEN_HWRT_MASKED_REFRACTION_PHANTOM_RAY_RISK")));
+		TestTrue(FString::Printf(TEXT("Flags RT_SHADOWS_CAPSULE_SOURCE_LENGTH_LEAK_RISK (%s)"), *HazardRep.SummaryLog),
+			HazardRep.RtShadowCapsuleLeakLightCount == 1 && HazardRep.FailureCodes.Contains(TEXT("RT_SHADOWS_CAPSULE_SOURCE_LENGTH_LEAK_RISK")));
+	}
+
+	// 3. Verify RunLumenLookdevDataOptics detects UE-350323 negative NoV (dot(N, V) < -0.02) on extreme-normal chrome sphere
+	//    while cleanly reporting 0.0 on a normal sphere (Hardware RHI exercises real G-Buffer WorldNormal).
+	if (!GUsingNullRHI && GDynamicRHI != nullptr && FApp::CanEverRender())
+	{
+		UStaticMesh* EngineSphere = LoadObject<UStaticMesh>(nullptr, TEXT("/Engine/BasicShapes/Sphere.Sphere"));
+		if (EngineSphere)
+		{
+			TStrongObjectPtr<UMaterial> ExtremeNormalChrome(NewObject<UMaterial>(GetTransientPackage(), TEXT("ADO_Test_ExtremeNormalChrome")));
+			UMaterialExpressionConstant3Vector* BaseC = NewObject<UMaterialExpressionConstant3Vector>(ExtremeNormalChrome.Get());
+			BaseC->Constant = FLinearColor(0.5f, 0.5f, 0.5f, 1.f);
+			UMaterialExpressionConstant* MetC = NewObject<UMaterialExpressionConstant>(ExtremeNormalChrome.Get());
+			MetC->R = 1.0f;
+			UMaterialExpressionConstant* RghC = NewObject<UMaterialExpressionConstant>(ExtremeNormalChrome.Get());
+			RghC->R = 0.05f;
+			UMaterialExpressionConstant3Vector* NrmC = NewObject<UMaterialExpressionConstant3Vector>(ExtremeNormalChrome.Get());
+			NrmC->Constant = FLinearColor(0.98f, 0.0f, 0.2f, 1.f);
+			ExtremeNormalChrome->GetExpressionCollection().AddExpression(BaseC);
+			ExtremeNormalChrome->GetExpressionCollection().AddExpression(MetC);
+			ExtremeNormalChrome->GetExpressionCollection().AddExpression(RghC);
+			ExtremeNormalChrome->GetExpressionCollection().AddExpression(NrmC);
+			ExtremeNormalChrome->GetEditorOnlyData()->BaseColor.Connect(0, BaseC);
+			ExtremeNormalChrome->GetEditorOnlyData()->Metallic.Connect(0, MetC);
+			ExtremeNormalChrome->GetEditorOnlyData()->Roughness.Connect(0, RghC);
+			ExtremeNormalChrome->GetEditorOnlyData()->Normal.Connect(0, NrmC);
+			ExtremeNormalChrome->UpdateCachedExpressionData();
+			ExtremeNormalChrome->PostEditChange();
+			ExtremeNormalChrome->ForceRecompileForRendering(EMaterialShaderPrecompileMode::Synchronous);
+			FAssetCompilingManager::Get().FinishAllCompilation();
+
+			FPreviewScene::ConstructionValues ChromeCV;
+			ChromeCV.SetTransactional(false);
+			ChromeCV.SetCreatePhysicsScene(false);
+			FPreviewScene ChromeScene(ChromeCV);
+			UWorld* ChromeWorld = ChromeScene.GetWorld();
+			AActor* ChromeActor = ChromeWorld->SpawnActor<AActor>();
+			UStaticMeshComponent* ChromeComp = NewObject<UStaticMeshComponent>(ChromeActor, TEXT("ExtremeChromeSphere"));
+			ChromeComp->SetStaticMesh(EngineSphere);
+			ChromeComp->SetMaterial(0, ExtremeNormalChrome.Get());
+			ChromeActor->SetRootComponent(ChromeComp);
+			ChromeComp->RegisterComponent();
+
+			const FADOLumenLookdevReport ChromeRep = Sub->RunLumenLookdevDataOptics(
+				ChromeActor, 256, 0.20f, 0.15f, 0.05f, 0.12f, TEXT(""), 1.0f, 0.05f, 0.05f);
+			TestTrue(FString::Printf(TEXT("Extreme-normal chrome sphere reports NegativeNoVRatio > 0.05 (%s)"), *ChromeRep.SummaryLog),
+				ChromeRep.NegativeNoVRatio > 0.05f);
+			TestTrue(TEXT("Extreme-normal chrome sphere sets bDetectedNegativeNoVReflectionRisk"),
+				ChromeRep.bDetectedNegativeNoVReflectionRisk);
+			TestEqual(TEXT("Extreme-normal chrome sphere FailureCode == LUMEN_REFLECTION_NEGATIVE_NOV_NAN_RISK"),
+				ChromeRep.FailureCode, FString(TEXT("LUMEN_REFLECTION_NEGATIVE_NOV_NAN_RISK")));
+		}
 	}
 
 	return true;

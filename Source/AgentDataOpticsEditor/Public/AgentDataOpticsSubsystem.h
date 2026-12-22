@@ -150,7 +150,7 @@ public:
 	 * mip-0 Laplacian sharpness convergence (prevents blurry VT mips & uncompiled shader captures).
 	 * OptionalWorldContext defaults to the active Editor world when omitted or null.
 	 */
-	UFUNCTION(BlueprintCallable, Category = "AgentDataOptics|Visual", meta = (AICallable, AIAccessMode = "Read", WorldContext = "OptionalWorldContext"))
+	UFUNCTION(BlueprintCallable, Category = "AgentDataOptics|Visual", meta = (AICallable, AIAccessMode = "Read"))
 	bool CaptureFullDetailShowcaseScreenshot(
 		UObject* OptionalWorldContext = nullptr,
 		const FString& OutputPngPath = TEXT(""),
@@ -567,12 +567,14 @@ public:
 
 	/**
 	 * 4-angle polar-included orbit (0 deg Front Key, 120 deg Rim, 240 deg Shadow, Overhead -65 deg)
-	 * Lumen/Substrate lookdev audit + nearby unlit/image-plane backdrop CastShadow/DFAO leak scan (UE 5.9 Known Issue #5).
+	 * Lumen/Substrate lookdev audit + nearby unlit/image-plane backdrop CastShadow/DFAO leak scan (UE 5.9 Known Issue #5)
+	 * + normal-vs-depth reflection black-spot detection (UE-350323: NegativeNoVRatio & SubGeometricReflectionBlackSpotRatio).
 	 * Pass MaxAllowedCrushedBlackRatio < 1.0 to enforce crushed-shadow darkening bounds on Hardware RHI.
 	 * Auto-emits WorstViewStripPngPath when a non-Front angle fails.
 	 * Failure codes: LUMEN_CAPTURE_FAILED, LUMEN_NO_FOREGROUND_PIXELS, LUMEN_NAN_OR_INF_FIREFLIES, WORLD_GRID_FALLBACK_MATERIAL,
-	 * LOOKDEV_UNLIT_BACKDROP_CASTS_SHADOW_OR_DFAO, LUMEN_CRUSHED_SHADOWS_DARKENING,
-	 * LUMEN_GRAZING_FRESNEL_GLARE, LUMEN_HDR_HIGHLIGHT_CLIPPING, LUMEN_COAL_ALBEDO_TRAP, LUMEN_SNOW_ALBEDO_TRAP.
+	 * LOOKDEV_UNLIT_BACKDROP_CASTS_SHADOW_OR_DFAO, LUMEN_CRUSHED_SHADOWS_DARKENING, LUMEN_REFLECTION_NEGATIVE_NOV_NAN_RISK,
+	 * LUMEN_REFLECTION_SUBGEOMETRIC_BLACK_SPOTS, LUMEN_GRAZING_FRESNEL_GLARE, LUMEN_HDR_HIGHLIGHT_CLIPPING,
+	 * LUMEN_COAL_ALBEDO_TRAP, LUMEN_SNOW_ALBEDO_TRAP.
 	 */
 	UFUNCTION(BlueprintCallable, Category = "AgentDataOptics|LumenLookdev", meta = (AICallable, AIAccessMode = "Read"))
 	FADOLumenLookdevReport RunLumenLookdevDataOptics(
@@ -583,7 +585,35 @@ public:
 		float MaxAllowedHdrClipRatio = 0.05f,
 		float MaxAllowedGrazingGlareRatio = 0.12f,
 		const FString& OptionalDiagnosticStripPngPath = TEXT(""),
-		float MaxAllowedCrushedBlackRatio = 1.0f);
+		float MaxAllowedCrushedBlackRatio = 1.0f,
+		float MaxAllowedNegativeNoVRatio = 1.0f,
+		float MaxAllowedSubGeoBlackSpotRatio = 1.0f);
+
+	/**
+	 * Scene-wide Light Director / Lumen / Hardware Ray Tracing / Classic RT Shadows hazard audit.
+	 * Accepts a UWorld, AActor, UPrimitiveComponent, or UMaterialInterface (defaults to active Editor world when null).
+	 * Works under both Hardware RHI and -NullRHI with zero extra UE plugin dependencies.
+	 * Failure codes: LUMEN_HAZARDS_INVALID_TARGET, LUMEN_CARD_SHARING_CPD_COLLISION (UE-313528),
+	 * LUMEN_HWRT_MASKED_REFRACTION_PHANTOM_RAY_RISK, RT_SHADOWS_CAPSULE_SOURCE_LENGTH_LEAK_RISK,
+	 * LUMEN_HWRT_MASKED_LANDSCAPE_SHADOW_BLOCK (UE-347428), LUMEN_DYNAMIC_RT_NIAGARA_MESHCARDS_ALIAS_RISK,
+	 * LOOKDEV_UNLIT_BACKDROP_CASTS_SHADOW_OR_DFAO.
+	 */
+	UFUNCTION(BlueprintCallable, Category = "AgentDataOptics|LumenLookdev", meta = (AICallable, AIAccessMode = "Read"))
+	FADOLumenLightingHazardsReport AuditLumenAndRayTracingSceneHazards(
+		UObject* TargetWorldOrActorOrMaterial = nullptr);
+
+	/**
+	 * Stock-UE-5.9 one-call AutoFix for UE-313528 (Lumen Card Sharing corrupting emissive/albedo on Nanite
+	 * materials using Custom Primitive Data). Default mode adds an idempotent, zero-shader-cost disconnected
+	 * ActorPositionWS node to each offending user base material (dead-code-eliminated by HLSL compiler while
+	 * disabling card sharing ONLY for CPD materials). Pass bUseGlobalCVarFallback=true to instead toggle
+	 * r.LumenScene.SurfaceCache.DetectCardSharingCompatibility 0.
+	 */
+	UFUNCTION(BlueprintCallable, Category = "AgentDataOptics|LumenLookdev", meta = (AICallable, AIAccessMode = "Write"))
+	FADOLumenCardSharingAutoFixReport AutoFixLumenCardSharingForCustomPrimitiveData(
+		UObject* TargetWorldOrActorOrMaterial = nullptr,
+		bool bUseGlobalCVarFallback = false,
+		bool bSaveModifiedAssets = false);
 
 	/**
 	 * Audits a HUD/UI PNG capture (and optional hover-state PNG) for ultrawide (32:9 -> centered 16:9)

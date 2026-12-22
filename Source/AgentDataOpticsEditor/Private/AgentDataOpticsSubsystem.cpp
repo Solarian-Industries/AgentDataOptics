@@ -1086,13 +1086,16 @@ FADOLumenLookdevReport UAgentDataOpticsSubsystem::RunLumenLookdevDataOptics(
 	float MaxAllowedHdrClipRatio,
 	float MaxAllowedGrazingGlareRatio,
 	const FString& OptionalDiagnosticStripPngPath,
-	float MaxAllowedCrushedBlackRatio)
+	float MaxAllowedCrushedBlackRatio,
+	float MaxAllowedNegativeNoVRatio,
+	float MaxAllowedSubGeoBlackSpotRatio)
 {
 	FADOLumenLookdevReport Out;
 #if ADO_WITH_LUMEN_LOOKDEV
 	const ADO_NS::FLumenLookdevReport In = ADO_NS::RunLumenLookdevDataOptics(
 		TargetActor, Resolution, MaxAllowedCoalRatio, MaxAllowedSnowRatio,
-		MaxAllowedHdrClipRatio, MaxAllowedGrazingGlareRatio, OptionalDiagnosticStripPngPath, MaxAllowedCrushedBlackRatio);
+		MaxAllowedHdrClipRatio, MaxAllowedGrazingGlareRatio, OptionalDiagnosticStripPngPath,
+		MaxAllowedCrushedBlackRatio, MaxAllowedNegativeNoVRatio, MaxAllowedSubGeoBlackSpotRatio);
 	Out.TargetName = In.TargetName;
 	Out.bPassed = In.bPassed;
 	Out.bUsedHardwareRhi = In.bUsedHardwareRhi;
@@ -1103,6 +1106,8 @@ FADOLumenLookdevReport UAgentDataOpticsSubsystem::RunLumenLookdevDataOptics(
 	Out.bDetectedGrazingFresnelGlare = In.bDetectedGrazingFresnelGlare;
 	Out.bDetectedNanOrInfFireflies = In.bDetectedNanOrInfFireflies;
 	Out.bDetectedCrushedShadows = In.bDetectedCrushedShadows;
+	Out.bDetectedNegativeNoVReflectionRisk = In.bDetectedNegativeNoVReflectionRisk;
+	Out.bDetectedSubGeometricReflectionBlackSpots = In.bDetectedSubGeometricReflectionBlackSpots;
 	Out.FailureCode = In.FailureCode;
 	Out.EvaluatedViewCount = In.EvaluatedViewCount;
 	Out.NanOrInfPixelCount = In.NanOrInfPixelCount;
@@ -1115,6 +1120,8 @@ FADOLumenLookdevReport UAgentDataOpticsSubsystem::RunLumenLookdevDataOptics(
 	Out.HdrClippedHighlightRatio = In.HdrClippedHighlightRatio;
 	Out.CrushedBlackRatio = In.CrushedBlackRatio;
 	Out.GrazingFresnelGlareRatio = In.GrazingFresnelGlareRatio;
+	Out.NegativeNoVRatio = In.NegativeNoVRatio;
+	Out.SubGeometricReflectionBlackSpotRatio = In.SubGeometricReflectionBlackSpotRatio;
 	Out.EstimatedDynamicRangeStops = In.EstimatedDynamicRangeStops;
 	Out.CheckerboardScore = In.CheckerboardScore;
 	Out.WorstViewName = In.WorstViewName;
@@ -1124,6 +1131,70 @@ FADOLumenLookdevReport UAgentDataOpticsSubsystem::RunLumenLookdevDataOptics(
 #else
 	Out.FailureCode = TEXT("LUMEN_LOOKDEV_DISABLED");
 	Out.SummaryLog = TEXT("[AgentDataOptics — LumenLookdev] Disabled (ADO_WITH_LUMEN_LOOKDEV=0).");
+#endif
+	return Out;
+}
+
+FADOLumenLightingHazardsReport UAgentDataOpticsSubsystem::AuditLumenAndRayTracingSceneHazards(
+	UObject* TargetWorldOrActorOrMaterial)
+{
+	FADOLumenLightingHazardsReport Out;
+#if ADO_WITH_LUMEN_LOOKDEV
+	const ADO_NS::FLumenLightingHazardsReport In = ADO_NS::AuditLumenAndRayTracingSceneHazards(TargetWorldOrActorOrMaterial);
+	Out.TargetName = In.TargetName;
+	Out.bPassed = In.bPassed;
+	Out.bLumenCardSharingActive = In.bLumenCardSharingActive;
+	Out.bLumenHardwareRayTracingActive = In.bLumenHardwareRayTracingActive;
+	Out.bLumenHitLightingActive = In.bLumenHitLightingActive;
+	Out.bRayTracedShadowsEnabled = In.bRayTracedShadowsEnabled;
+	Out.InspectedPrimitiveCount = In.InspectedPrimitiveCount;
+	Out.InspectedMaterialCount = In.InspectedMaterialCount;
+	Out.InspectedLightCount = In.InspectedLightCount;
+	Out.CardSharingCpdCollisionCount = In.CardSharingCpdCollisionCount;
+	Out.MaskedRefractionHazardMaterialCount = In.MaskedRefractionHazardMaterialCount;
+	Out.RtShadowCapsuleLeakLightCount = In.RtShadowCapsuleLeakLightCount;
+	Out.MaskedLandscapeBlockingLumenCount = In.MaskedLandscapeBlockingLumenCount;
+	Out.NiagaraHwrtShadowAliasComponentCount = In.NiagaraHwrtShadowAliasComponentCount;
+	Out.ShadowCastingBackdropCount = In.ShadowCastingBackdropCount;
+	Out.bHwrtMaskedRefractionPhantomRayRisk = In.bHwrtMaskedRefractionPhantomRayRisk;
+	Out.CardSharingCpdOffendingComponents = In.CardSharingCpdOffendingComponents;
+	Out.CardSharingCpdOffendingMaterials = In.CardSharingCpdOffendingMaterials;
+	Out.MaskedRefractionHazardNames = In.MaskedRefractionHazardNames;
+	Out.RtShadowCapsuleLeakLightNames = In.RtShadowCapsuleLeakLightNames;
+	Out.MaskedLandscapeNames = In.MaskedLandscapeNames;
+	Out.NiagaraHwrtShadowAliasNames = In.NiagaraHwrtShadowAliasNames;
+	Out.ShadowCastingBackdropNames = In.ShadowCastingBackdropNames;
+	Out.FailureCodes = In.FailureCodes;
+	Out.RecommendedActions = In.RecommendedActions;
+	Out.FailureCode = In.FailureCode;
+	Out.SummaryLog = In.SummaryLog;
+#else
+	Out.FailureCode = TEXT("LUMEN_LOOKDEV_DISABLED");
+	Out.SummaryLog = TEXT("[AgentDataOptics — LumenLightingHazards] Disabled (ADO_WITH_LUMEN_LOOKDEV=0).");
+#endif
+	return Out;
+}
+
+FADOLumenCardSharingAutoFixReport UAgentDataOpticsSubsystem::AutoFixLumenCardSharingForCustomPrimitiveData(
+	UObject* TargetWorldOrActorOrMaterial,
+	bool bUseGlobalCVarFallback,
+	bool bSaveModifiedAssets)
+{
+	FADOLumenCardSharingAutoFixReport Out;
+#if ADO_WITH_LUMEN_LOOKDEV
+	const ADO_NS::FLumenCardSharingAutoFixReport In = ADO_NS::AutoFixLumenCardSharingForCustomPrimitiveData(
+		TargetWorldOrActorOrMaterial, bUseGlobalCVarFallback, bSaveModifiedAssets);
+	Out.bSuccess = In.bSuccess;
+	Out.bAppliedGlobalCVarFallback = In.bAppliedGlobalCVarFallback;
+	Out.BeforeCollisionCount = In.BeforeCollisionCount;
+	Out.AfterCollisionCount = In.AfterCollisionCount;
+	Out.FixedMaterialCount = In.FixedMaterialCount;
+	Out.SkippedReadOnlyEngineMaterialCount = In.SkippedReadOnlyEngineMaterialCount;
+	Out.FixedMaterialNames = In.FixedMaterialNames;
+	Out.SkippedMaterialNames = In.SkippedMaterialNames;
+	Out.SummaryLog = In.SummaryLog;
+#else
+	Out.SummaryLog = TEXT("[AgentDataOptics — AutoFixLumenCardSharingCPD] Disabled (ADO_WITH_LUMEN_LOOKDEV=0).");
 #endif
 	return Out;
 }
@@ -2220,7 +2291,9 @@ FString UAgentDataOpticsSubsystem::GetAgentCapabilitiesJson() const
 	Lenses.Add(MakeLens(TEXT("inspect_destructible_data_optics"), TEXT("GeometryCollection intact RootProxy pinhole, depth pop & internal fracture fallback material check"), TEXT("mm pop, cm dispersion"), TEXT("Check success, intact_root_proxy_pinhole_pixels, root_proxy_to_collection_surface_pop_mm, internal_fracture_face_fallback_detected, fallback_material_detected")));
 	Lenses.Add(MakeLens(TEXT("run_level_grounding_data_optics"), TEXT("Multi-footprint raycast + software triangle fallback detecting floating, sunk, or unsupported props (trailing optional_world_context defaults to None, resolving from target_actors or active Editor world)"), TEXT("mm gap (+ floating, - sunk), deg slope"), TEXT("Check passed, floating_actor_count, sunk_actor_count, unsupported_actor_count, worst_floating_gap_mm, worst_sunk_depth_mm, worst_actor_name")));
 	Lenses.Add(MakeLens(TEXT("run_locomotion_vat_data_optics"), TEXT("Per-foot planted stance skate (foot_l/foot_r bones or L/R clusters), frozen motion & skinning/VAT spikes"), TEXT("cm disp, mm jump, cm/s foot slide"), TEXT("SKINNING_OR_VAT_SPIKE_EXPLOSION, FROZEN_LOCOMOTION_OR_VAT, FOOT_SKATE_SLIP")));
-	Lenses.Add(MakeLens(TEXT("run_lumen_lookdev_data_optics"), TEXT("4-angle polar-included orbit (0/120/240 deg + Overhead -65 deg) HDR NaN fireflies, coal/snow albedo traps, HDR clipping, grazing Fresnel glare, optional crushed-shadow darkening bound, and nearby unlit/image-plane backdrop CastShadow/DFAO audit (UE 5.9 Known Issue #5)"), TEXT("0..1 ratios, EV dynamic range, backdrop count"), TEXT("LUMEN_CAPTURE_FAILED, LUMEN_NO_FOREGROUND_PIXELS, LUMEN_NAN_OR_INF_FIREFLIES, WORLD_GRID_FALLBACK_MATERIAL, LOOKDEV_UNLIT_BACKDROP_CASTS_SHADOW_OR_DFAO, LUMEN_CRUSHED_SHADOWS_DARKENING, LUMEN_GRAZING_FRESNEL_GLARE, LUMEN_HDR_HIGHLIGHT_CLIPPING, LUMEN_COAL_ALBEDO_TRAP, LUMEN_SNOW_ALBEDO_TRAP")));
+	Lenses.Add(MakeLens(TEXT("run_lumen_lookdev_data_optics"), TEXT("4-angle polar-included orbit (0/120/240 deg + Overhead -65 deg) HDR NaN fireflies, coal/snow albedo traps, HDR clipping, grazing Fresnel glare, normal-vs-depth reflection black spots (UE-350323: NegativeNoVRatio & SubGeometricReflectionBlackSpotRatio), optional crushed-shadow darkening bound, and nearby unlit/image-plane backdrop CastShadow/DFAO audit (UE 5.9 Known Issue #5)"), TEXT("0..1 ratios, EV dynamic range, backdrop count"), TEXT("LUMEN_CAPTURE_FAILED, LUMEN_NO_FOREGROUND_PIXELS, LUMEN_NAN_OR_INF_FIREFLIES, WORLD_GRID_FALLBACK_MATERIAL, LOOKDEV_UNLIT_BACKDROP_CASTS_SHADOW_OR_DFAO, LUMEN_CRUSHED_SHADOWS_DARKENING, LUMEN_REFLECTION_NEGATIVE_NOV_NAN_RISK, LUMEN_REFLECTION_SUBGEOMETRIC_BLACK_SPOTS, LUMEN_GRAZING_FRESNEL_GLARE, LUMEN_HDR_HIGHLIGHT_CLIPPING, LUMEN_COAL_ALBEDO_TRAP, LUMEN_SNOW_ALBEDO_TRAP")));
+	Lenses.Add(MakeLens(TEXT("audit_lumen_and_ray_tracing_scene_hazards"), TEXT("Scene-wide Light Director / Lumen / HWRT / Classic RT Shadows hazard audit (works under GPU & -NullRHI, zero extra UE plugin deps): UE-313528 Nanite Custom Primitive Data Lumen Card Sharing collisions, HWRT HitLighting + MaxRefractionBounces > 0 masked phantom camera-origin ray / 2x sky, Classic RT Shadows capsule SourceLength > 0 shadow leaks, UE-347428 masked Landscape VertexMask=0 shadow block, Niagara CastShadow HWRT MeshCards aliasing, and unlit shadow-casting backdrops"), TEXT("counts, lists, recommended actions"), TEXT("LUMEN_HAZARDS_INVALID_TARGET, LUMEN_CARD_SHARING_CPD_COLLISION, LUMEN_HWRT_MASKED_REFRACTION_PHANTOM_RAY_RISK, RT_SHADOWS_CAPSULE_SOURCE_LENGTH_LEAK_RISK, LUMEN_HWRT_MASKED_LANDSCAPE_SHADOW_BLOCK, LUMEN_DYNAMIC_RT_NIAGARA_MESHCARDS_ALIAS_RISK, LOOKDEV_UNLIT_BACKDROP_CASTS_SHADOW_OR_DFAO")));
+	Lenses.Add(MakeLens(TEXT("auto_fix_lumen_card_sharing_for_custom_primitive_data"), TEXT("Stock-UE-5.9 one-call AutoFix for UE-313528 (Nanite Custom Primitive Data Lumen Card Sharing collisions): injects an idempotent zero-shader-cost disconnected ActorPositionWS node into offending user materials (dead-code-eliminated by HLSL compiler while disabling card sharing ONLY for CPD materials), or toggles r.LumenScene.SurfaceCache.DetectCardSharingCompatibility=0 when use_global_cvar_fallback=True"), TEXT("before/after collision counts, fixed materials"), TEXT("Returns success, before_collision_count, after_collision_count, fixed_material_count, skipped_read_only_engine_material_count")));
 	Lenses.Add(MakeLens(TEXT("run_umg_hud_png_data_optics"), TEXT("Ultrawide 32:9 centered 16:9 safe-zone, Snow/Dungeon WCAG, local internal panel-vs-text WCAG p10 & hover jitter"), TEXT("px shift, 0..1 leak ratio, WCAG ratio"), TEXT("HUD_PNG_LOAD_FAILED, HUD_HOVER_PNG_LOAD_FAILED, HUD_HOVER_DIMENSION_MISMATCH, HUD_INVALID_BUFFER, HUD_EMPTY_TRANSPARENT_CANVAS, ULTRAWIDE_OUTER_WING_SAFEZONE_LEAK, HUD_HOVER_LAYOUT_JITTER, HUD_LOW_INTERNAL_TEXT_CONTRAST, HUD_LOW_WCAG_CONTRAST")));
 	Lenses.Add(MakeLens(TEXT("run_umg_widget_data_optics"), TEXT("Live offscreen FWidgetRenderer capture of any UWidget (UUserWidget, UCanvasPanel, UBorder, etc.) -> full UMG/HUD optics check (requires hardware RHI + initialized Slate)"), TEXT("px width/height, WCAG ratio"), TEXT("HUD_NULL_WIDGET, HUD_REQUIRES_HARDWARE_RHI, HUD_REQUIRES_SLATE_APPLICATION, HUD_RENDER_TARGET_FAILED, HUD_READBACK_FAILED, HUD_INVALID_BUFFER, HUD_EMPTY_TRANSPARENT_CANVAS, ULTRAWIDE_OUTER_WING_SAFEZONE_LEAK, HUD_LOW_INTERNAL_TEXT_CONTRAST, HUD_LOW_WCAG_CONTRAST")));
 	Lenses.Add(MakeLens(TEXT("run_niagara_vfx_data_optics"), TEXT("Differential HDR VFX visible vs hidden audit (NaN shader explosions, bounds blowouts, dead emitters, bloom)"), TEXT("cm bounds, linear HDR lum"), TEXT("VFX_CAPTURE_FAILED, VFX_NAN_OR_INF_SHADER_EXPLOSION, VFX_BOUNDS_EXPLOSION, VFX_INVISIBLE_OR_DEAD_EMITTER, VFX_HDR_BLOOM_BLOWOUT, VFX_NIAGARA_DISABLED_IN_COMMANDLET")));
@@ -2266,7 +2339,8 @@ FString UAgentDataOpticsSubsystem::GetAgentQuickstartGuide() const
 		TEXT("   - `ado.audit_uaf_meta_human_editor_pose(actor)` & `ado.auto_fix_uaf_meta_human_editor_pose(actor)` (UAF MetaHuman Face editor-drop pose & bone-transform finalization fix; UE 5.9 Known Issue #2)\n")
 		TEXT("   - `ado.audit_skeletal_bone_stretch_and_proportions(skel_comp, 1.05, 0.95)` (ControlRig/Preview stretched limb detector; UE 5.9 Known Issue #4)\n")
 		TEXT("   - `ado.run_locomotion_vat_data_optics(skel_comp, anim_seq)`\n")
-		TEXT("   - `ado.run_lumen_lookdev_data_optics(actor)` (4-angle polar orbit + NaN firefly + unlit backdrop CastShadow/DFAO leak + optional crushed-shadow darkening bound; UE 5.9 Known Issue #5)\n")
+		TEXT("   - `ado.run_lumen_lookdev_data_optics(actor)` (4-angle polar orbit + NaN firefly + UE-350323 negative-NoV/sub-geo reflection black-spot detector + unlit backdrop CastShadow/DFAO leak + optional crushed-shadow darkening bound; UE 5.9 Known Issue #5)\n")
+		TEXT("   - `ado.audit_lumen_and_ray_tracing_scene_hazards(world_or_actor_or_mat)` & `ado.auto_fix_lumen_card_sharing_for_custom_primitive_data(world_or_actor_or_mat)` (UE-313528 CPD Card Sharing audit & zero-shader-cost AutoFix + HWRT masked refraction phantom ray + RT capsule shadow leak + UE-347428 masked landscape + Niagara HWRT alias audit)\n")
 		TEXT("   - `ado.run_umg_widget_data_optics(widget, 3840, 1080)` or `ado.run_umg_hud_png_data_optics(png_path)`\n")
 		TEXT("   - `ado.run_niagara_vfx_data_optics(vfx_comp)`\n")
 		TEXT("Note: UE Python strips leading 'b' from BOTH C++ bool properties (`bPassed` -> `passed`) and bool parameters (`bSaveModifiedAssets` -> `save_modified_assets`). Always pass forward slashes in `-script=\"C:/.../script.py\"`."),

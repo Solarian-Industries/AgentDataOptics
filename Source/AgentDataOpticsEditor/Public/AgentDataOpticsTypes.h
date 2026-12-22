@@ -973,6 +973,14 @@ struct AGENTDATAOPTICSEDITOR_API FADOLumenLookdevReport
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
 	bool bDetectedCrushedShadows = false;
 
+	/** True when interior pixels have shading normal facing away from camera (dot(N, V) < -0.02; triggers UE-350323 GGX NaN black spots). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	bool bDetectedNegativeNoVReflectionRisk = false;
+
+	/** True when interior non-silhouette dark HDR pixels have mirror reflection vector pointing below depth-reconstructed geometry (UE-350323). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	bool bDetectedSubGeometricReflectionBlackSpots = false;
+
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
 	FString FailureCode;
 
@@ -1013,6 +1021,14 @@ struct AGENTDATAOPTICSEDITOR_API FADOLumenLookdevReport
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
 	float GrazingFresnelGlareRatio = 0.0f;
 
+	/** Fraction (0..1) of interior foreground pixels with dot(WorldNormal, V) < -0.02 (UE-350323 GGX NaN black-spot risk). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	float NegativeNoVRatio = 0.0f;
+
+	/** Fraction (0..1) of interior non-silhouette foreground pixels with dot(reflect(I, N), GeoN_from_Depth) < -0.05 and dark HDR (< 0.015). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	float SubGeometricReflectionBlackSpotRatio = 0.0f;
+
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
 	float EstimatedDynamicRangeStops = 0.0f;
 
@@ -1029,6 +1045,132 @@ struct AGENTDATAOPTICSEDITOR_API FADOLumenLookdevReport
 	/** Auto-emitted extra strip when a non-Front orbit view (e.g. Overhead_65deg) fails lookdev checks. */
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
 	FString WorstViewStripPngPath;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	FString SummaryLog;
+};
+
+USTRUCT(BlueprintType)
+struct AGENTDATAOPTICSEDITOR_API FADOLumenLightingHazardsReport
+{
+	GENERATED_BODY()
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	FString TargetName;
+
+	/** True when zero UE 5.9 Lumen / HWRT / Classic RT Shadow lighting hazards were detected. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	bool bPassed = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	bool bLumenCardSharingActive = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	bool bLumenHardwareRayTracingActive = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	bool bLumenHitLightingActive = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	bool bRayTracedShadowsEnabled = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	int32 InspectedPrimitiveCount = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	int32 InspectedMaterialCount = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	int32 InspectedLightCount = 0;
+
+	/** Count of Nanite components with Custom Primitive Data materials colliding in Lumen Card Sharing (UE-313528). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	int32 CardSharingCpdCollisionCount = 0;
+
+	/** Count of BLEND_Masked material bindings exposed to HWRT HitLighting + MaxRefractionBounces > 0 phantom camera-origin rays / 2x sky. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	int32 MaskedRefractionHazardMaterialCount = 0;
+
+	/** Count of classic ray-traced Point/Spot lights with SourceLength > 0 risking shadow light leaks (RayTracingOcclusionRGS.usf). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	int32 RtShadowCapsuleLeakLightCount = 0;
+
+	/** Count of masked/hole-material Landscapes blocking HWRT Lumen direct lighting while r.RayTracing.Geometry.Landscape.VertexMask == 0 (UE-347428). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	int32 MaskedLandscapeBlockingLumenCount = 0;
+
+	/** Count of CastShadow Niagara components allocating dynamic GPUScene RT instances under HWRT (MeshCards index aliasing & shadow trails). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	int32 NiagaraHwrtShadowAliasComponentCount = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	int32 ShadowCastingBackdropCount = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	bool bHwrtMaskedRefractionPhantomRayRisk = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	TArray<FString> CardSharingCpdOffendingComponents;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	TArray<FString> CardSharingCpdOffendingMaterials;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	TArray<FString> MaskedRefractionHazardNames;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	TArray<FString> RtShadowCapsuleLeakLightNames;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	TArray<FString> MaskedLandscapeNames;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	TArray<FString> NiagaraHwrtShadowAliasNames;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	TArray<FString> ShadowCastingBackdropNames;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	TArray<FString> FailureCodes;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	TArray<FString> RecommendedActions;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	FString FailureCode;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	FString SummaryLog;
+};
+
+USTRUCT(BlueprintType)
+struct AGENTDATAOPTICSEDITOR_API FADOLumenCardSharingAutoFixReport
+{
+	GENERATED_BODY()
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	bool bSuccess = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	bool bAppliedGlobalCVarFallback = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	int32 BeforeCollisionCount = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	int32 AfterCollisionCount = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	int32 FixedMaterialCount = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	int32 SkippedReadOnlyEngineMaterialCount = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	TArray<FString> FixedMaterialNames;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	TArray<FString> SkippedMaterialNames;
 
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
 	FString SummaryLog;
