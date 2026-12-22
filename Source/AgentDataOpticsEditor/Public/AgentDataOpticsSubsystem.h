@@ -453,10 +453,15 @@ public:
 		int32 Resolution = 384);
 
 	/**
-	 * Stock-UE-5.9 one-call native C++ AutoFix for Whole-Rig MetaHuman Head Pose Driven by Unmatched Body:
-	 * detaches/re-parents FaceComponent off BodyComponent to BodyComponent->GetAttachParent() (keeping child Grooms
-	 * attached to FaceComponent), clears CopyPoseFromMesh main AnimClass when bClearCopyPoseMainAnimBp = true,
-	 * re-initializes Face animation back to neutral DNA RefPose, and returns before/after head shift & neck shear (mm).
+	 * Stock-UE-5.9 one-call native C++ static-pose / lookdev workaround for Whole-Rig MetaHuman Head Pose Driven
+	 * by Unmatched Body: detaches/re-parents FaceComponent off BodyComponent to BodyComponent->GetAttachParent()
+	 * matching BodyComponent's world transform (keeping child Grooms attached to FaceComponent), clears
+	 * CopyPoseFromMesh main AnimClass when bClearCopyPoseMainAnimBp = true, forces FaceComponent->InitAnim(true)
+	 * to flush FAnimNode_CopyPoseFromMesh caches back to neutral DNA RefPose, and returns before/after head shift
+	 * & neck shear (mm).
+	 * Caveat: detaching FaceComponent also stops ABP_Face_PostProcess's CopyPoseFromMesh(bCopyCurves=true) from
+	 * copying animated Body head movement and Body-sourced facial preview curves/Live Link (use for static head
+	 * lookdev / neutral DNA inspection or when driving Face RigLogic directly).
 	 */
 	UFUNCTION(BlueprintCallable, Category = "AgentDataOptics|PoseIntegrity", meta = (AICallable, AIAccessMode = "Write"))
 	FADOMetaHumanWholeRigHeadPoseFixReport AutoFixMetaHumanWholeRigHeadPose(

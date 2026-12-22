@@ -651,21 +651,25 @@ namespace ADO_NS
 		Report.BeforeNeckShearMm = Before.LiveNeckShearMm;
 
 		// 1. Detach / re-parent FaceComponent off BodyComponent to BodyComponent->GetAttachParent()
-		//    (child Grooms remain attached to FaceComponent cleanly!)
+		//    preserving BodyComponent's exact world transform (works for both BP_MetaHuman and offset ACharacter meshes)
+		//    and keeping child Grooms attached to FaceComponent cleanly.
+		//    Note: This is a static-pose / lookdev workaround — detaching FaceComponent stops ABP_Face_PostProcess's
+		//    CopyPoseFromMesh(bUseAttachedParent=true, bCopyCurves=true) from copying both unmatched Body bones
+		//    and Body-sourced facial preview curves/Live Link.
 		if (FaceComponent->GetAttachParent() == BodyComponent)
 		{
 			FaceComponent->Modify();
+			const FTransform BodyWorldTransform = BodyComponent->GetComponentTransform();
 			USceneComponent* BodyParent = BodyComponent->GetAttachParent();
 			if (BodyParent)
 			{
-				FaceComponent->AttachToComponent(BodyParent, FAttachmentTransformRules::SnapToTargetIncludingScale);
-				FaceComponent->SetRelativeTransform(FTransform::Identity);
+				FaceComponent->AttachToComponent(BodyParent, FAttachmentTransformRules::KeepWorldTransform);
 			}
 			else
 			{
 				FaceComponent->DetachFromComponent(FDetachmentTransformRules::KeepWorldTransform);
-				FaceComponent->SetWorldTransform(BodyComponent->GetComponentTransform());
 			}
+			FaceComponent->SetWorldTransform(BodyWorldTransform);
 			FaceComponent->UpdateComponentToWorld();
 			FaceComponent->MarkRenderTransformDirty();
 			Report.bDetachedFaceFromBody = true;
