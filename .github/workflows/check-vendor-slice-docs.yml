@@ -1,0 +1,18 @@
+name: Vendor slice docs parity
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check vendor slices against Core sources and docs
+        run: python3 tools/checks/check_vendor_slice_docs.py
+      - name: Vendor all slices and verify --check
+        run: |
+          dest="$(mktemp -d)/ado"
+          python3 tools/vendor_ado.py --dest "$dest" --namespace GardenADO --slices all
+          python3 tools/vendor_ado.py --dest "$dest" --namespace GardenADO --slices all --check
