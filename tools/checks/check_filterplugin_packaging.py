@@ -88,12 +88,11 @@ def match_segments(pattern_segs: list[str], pi: int, path_segs: list[str], ti: i
 
 def parse_filterplugin_rules(
     ini_text: str,
-) -> tuple[bool, list[tuple[bool, list[str]]], list[list[str]]]:
-    """Return (found_section, unconditional_rules, conditional_excludes)."""
+) -> tuple[bool, list[tuple[frozenset[str] | None, bool, list[str]]]]:
+    """Return (found_section, rules) where each rule is (tags_or_None, is_include, normalized_segments)."""
     in_section = False
     found_section = False
-    rules: list[tuple[bool, list[str]]] = []
-    conditional_excludes: list[list[str]] = []
+    rules: list[tuple[frozenset[str] | None, bool, list[str]]] = []
 
     for raw_line in ini_text.splitlines():
         line = raw_line.strip()
@@ -106,38 +105,39 @@ def parse_filterplugin_rules(
             continue
         if not in_section:
             continue
+        tags: frozenset[str] | None = None
         if line.startswith("{"):
-            # Conditional includes do not guarantee cross-platform packaging; conditional excludes can drop files.
             brace_end = line.find("}")
-            if brace_end != -1:
-                body = line[brace_end + 1 :].strip()
-                if body.startswith("-"):
-                    pattern = body[1:].lstrip()
-                    if pattern:
-                        conditional_excludes.append(normalize_ue_filter_pattern(pattern))
-            continue
+            if brace_end == -1:
+                continue
+            raw_tags = {t.strip() for t in line[1:brace_end].split(",") if t.strip()}
+            tags = frozenset(raw_tags)
+            line = line[brace_end + 1 :].strip()
+            if not line:
+                continue
         if line.startswith("-"):
             pattern = line[1:].lstrip()
             if pattern:
-                rules.append((False, normalize_ue_filter_pattern(pattern)))
+                rules.append((tags, False, normalize_ue_filter_pattern(pattern)))
         else:
-            rules.append((True, normalize_ue_filter_pattern(line)))
+            rules.append((tags, True, normalize_ue_filter_pattern(line)))
 
-    return found_section, rules, conditional_excludes
+    return found_section, rules
 
 
-def evaluate_path(rules: list[tuple[bool, list[str]]], rel_path: str) -> bool:
+def evaluate_path(
+    rules: list[tuple[frozenset[str] | None, bool, list[str]]],
+    rel_path: str,
+    active_tag: str | None = None,
+) -> bool:
     tokens = rel_path.replace("\\", "/").lstrip("/").split("/")
     included = False
-    for is_include, segs in rules:
+    for tags, is_include, segs in rules:
+        if tags is not None and (active_tag is None or active_tag not in tags):
+            continue
         if match_segments(segs, 0, tokens, 0):
             included = is_include
     return included
-
-
-def matches_any_pattern(patterns: list[list[str]], rel_path: str) -> bool:
-    tokens = rel_path.replace("\\", "/").lstrip("/").split("/")
-    return any(match_segments(segs, 0, tokens, 0) for segs in patterns)
 
 
 def main() -> int:
@@ -150,11 +150,9 @@ def main() -> int:
     errors: list[str] = []
     if not ini_path.is_file():
         errors.append("Config/FilterPlugin.ini is missing.")
-        found_section, rules, conditional_excludes = False, [], []
+        found_section, rules = False, []
     else:
-        found_section, rules, conditional_excludes = parse_filterplugin_rules(
-            ini_path.read_text(encoding="utf-8")
-        )
+        found_section, rules = parse_filterplugin_rules(ini_path.read_text(encoding="utf-8"))
 
     if not found_section:
         errors.append(
@@ -162,12 +160,20 @@ def main() -> int:
             "Fix: place packaging rules under [FilterPlugin]."
         )
 
-    missing_includes = [
-        p
-        for p in REQUIRED_INCLUDED_PROBES
-        if not evaluate_path(rules, p) or matches_any_pattern(conditional_excludes, p)
-    ]
-    leaked_caches = [p for p in REQUIRED_EXCLUDED_PROBES if evaluate_path(rules, p)]
+    all_tags = sorted({tag for tags, _, _ in rules if tags is not None for tag in tags})
+    tag_scenarios: list[str | None] = [None, *all_tags]
+
+    missing_includes: list[str] = []
+    leaked_caches: list[str] = []
+    for tag in tag_scenarios:
+        suffix = f" (tag {{{tag}}})" if tag is not None else ""
+        for p in REQUIRED_INCLUDED_PROBES:
+            if not evaluate_path(rules, p, active_tag=tag):
+                missing_includes.append(f"{p}{suffix}")
+        for p in REQUIRED_EXCLUDED_PROBES:
+            if evaluate_path(rules, p, active_tag=tag):
+                leaked_caches.append(f"{p}{suffix}")
+
     if missing_includes:
         errors.append(
             "Config/FilterPlugin.ini does not effectively package required paths: "
@@ -180,7 +186,7 @@ def main() -> int:
             "Config/FilterPlugin.ini effectively includes Python cache files: "
             + ", ".join(leaked_caches)
             + ". Fix: place -/tools/__pycache__/..., -/tools/.../__pycache__/..., and "
-            "-/tools/.../*.pyc after any /tools/... include rule."
+            "-/tools/.../*.pyc after any /tools/... include rule (including tagged includes)."
         )
 
     for rel in REQUIRED_DISK_FILES:
