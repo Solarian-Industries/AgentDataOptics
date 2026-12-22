@@ -1,0 +1,13 @@
+name: Skill mirror parity
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check skill copies stay identical
+        run: python3 tools/checks/check_skill_mirrors.py
