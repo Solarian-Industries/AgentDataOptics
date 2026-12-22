@@ -17,14 +17,31 @@ import sys
 from pathlib import Path
 
 FORBIDDEN = re.compile(r"\b(CheckMaterialUsage(?:_Concurrent)?|SetMaterialUsage)\s*\(")
-SOURCE_GLOBS = ("*.h", "*.hpp", "*.inl", "*.cpp")
+SOURCE_SUFFIXES = {".h", ".hpp", ".inl", ".cpp"}
 
 
-def strip_comments(text: str) -> str:
+def strip_comments_and_strings(text: str) -> str:
+    """Strip C/C++ comments and string-literal contents while keeping line numbers aligned."""
     out: list[str] = []
     i = 0
     n = len(text)
     while i < n:
+        ch = text[i]
+        if ch in ('"', "'"):
+            quote = ch
+            start = i
+            i += 1
+            while i < n:
+                c = text[i]
+                if c == "\\":
+                    i += 2
+                    continue
+                if c == quote:
+                    i += 1
+                    break
+                i += 1
+            out.append(quote + ("\n" * text[start:i].count("\n")) + quote)
+            continue
         if text.startswith("//", i):
             while i < n and text[i] != "\n":
                 i += 1
@@ -33,11 +50,10 @@ def strip_comments(text: str) -> str:
             end = text.find("*/", i + 2)
             if end == -1:
                 break
-            # Keep newlines so reported line numbers stay aligned.
-            out.append("\n" * text[i:end + 2].count("\n"))
+            out.append("\n" * text[i : end + 2].count("\n"))
             i = end + 2
             continue
-        out.append(text[i])
+        out.append(ch)
         i += 1
     return "".join(out)
 
@@ -50,19 +66,23 @@ def main() -> int:
     source = root / "Source"
     hits: list[str] = []
     files = 0
-    for pattern in SOURCE_GLOBS:
-        for path in sorted(source.rglob(pattern)):
+
+    if source.is_dir():
+        for path in sorted(source.rglob("*")):
+            if not path.is_file() or path.suffix not in SOURCE_SUFFIXES:
+                continue
             files += 1
             original = path.read_text(encoding="utf-8", errors="ignore")
-            stripped = strip_comments(original)
-            for lineno, line in enumerate(stripped.splitlines(), 1):
-                match = FORBIDDEN.search(line)
-                if match:
-                    rel = path.relative_to(root).as_posix()
-                    hits.append(f"{rel}:{lineno}: {match.group(1)}")
+            stripped = strip_comments_and_strings(original)
+            for match in FORBIDDEN.finditer(stripped):
+                lineno = stripped.count("\n", 0, match.start()) + 1
+                rel = path.relative_to(root).as_posix()
+                hits.append(f"{rel}:{lineno}: {match.group(1)}")
 
-    if hits:
+    if hits or files == 0:
         print("Read-only material usage check failed:", file=sys.stderr)
+        if files == 0:
+            print("  - no Source C++ files found under Source/", file=sys.stderr)
         for hit in hits:
             print(f"  - {hit}", file=sys.stderr)
         print(
