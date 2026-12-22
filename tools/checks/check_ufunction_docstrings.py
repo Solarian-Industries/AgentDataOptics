@@ -27,7 +27,42 @@ class ParsedUFunction:
     line: int
 
 
+def _match_raw_string(text: str, i: int) -> int:
+    if i > 0 and (text[i - 1].isalnum() or text[i - 1] == "_"):
+        return -1
+    if text.startswith('R"', i):
+        r_pos = i
+    elif text.startswith(('LR"', 'uR"', 'UR"'), i):
+        r_pos = i + 1
+    elif text.startswith('u8R"', i):
+        r_pos = i + 2
+    else:
+        return -1
+    open_paren = text.find("(", r_pos + 2)
+    if open_paren == -1:
+        return -1
+    delim = text[r_pos + 2 : open_paren]
+    if len(delim) > 16 or any(c.isspace() or c in ("\\", "(", ")") for c in delim):
+        return -1
+    closing = ")" + delim + '"'
+    end = text.find(closing, open_paren + 1)
+    return len(text) if end == -1 else end + len(closing)
+
+
+def _is_digit_separator(text: str, i: int) -> bool:
+    if i <= 0 or i + 1 >= len(text) or text[i] != "'":
+        return False
+    if not (text[i - 1].isalnum() and text[i + 1].isalnum()):
+        return False
+    j = i - 1
+    while j > 0 and (text[j - 1].isalnum() or text[j - 1] in ("_", "'")):
+        j -= 1
+    return text[j].isdigit()
+
+
 def _skip_string(text: str, i: int) -> int:
+    if text[i] == "'" and _is_digit_separator(text, i):
+        return i + 1
     quote = text[i]
     i += 1
     n = len(text)
@@ -40,6 +75,17 @@ def _skip_string(text: str, i: int) -> int:
             return i + 1
         i += 1
     return n
+
+
+def _try_skip_literal(text: str, i: int) -> int:
+    ch = text[i]
+    if ch in ("R", "L", "u", "U"):
+        return _match_raw_string(text, i)
+    if ch == "'" and _is_digit_separator(text, i):
+        return -1
+    if ch in ('"', "'"):
+        return _skip_string(text, i)
+    return -1
 
 
 def _skip_ws_and_comments(text: str, i: int) -> int:
@@ -66,8 +112,9 @@ def _match_balanced(text: str, open_idx: int, open_ch: str = "(", close_ch: str 
     n = len(text)
     while i < n:
         ch = text[i]
-        if ch in ('"', "'"):
-            i = _skip_string(text, i)
+        lit_end = _try_skip_literal(text, i)
+        if lit_end != -1:
+            i = lit_end
             continue
         if text.startswith("//", i):
             nl = text.find("\n", i + 2)
@@ -101,9 +148,10 @@ def parse_header_ufunctions(header_text: str) -> tuple[list[ParsedUFunction], li
         if ch.isspace():
             i += 1
             continue
-        if ch in ('"', "'"):
+        lit_end = _try_skip_literal(header_text, i)
+        if lit_end != -1:
             last_block_comment = None
-            i = _skip_string(header_text, i)
+            i = lit_end
             continue
         if header_text.startswith("//", i):
             last_block_comment = None
@@ -161,8 +209,9 @@ def parse_header_ufunctions(header_text: str) -> tuple[list[ParsedUFunction], li
                     if c.isspace():
                         scan += 1
                         continue
-                    if c in ('"', "'"):
-                        scan = _skip_string(header_text, scan)
+                    lit_end = _try_skip_literal(header_text, scan)
+                    if lit_end != -1:
+                        scan = lit_end
                         continue
                     if header_text.startswith("//", scan):
                         nl = header_text.find("\n", scan + 2)
