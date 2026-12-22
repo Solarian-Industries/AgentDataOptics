@@ -31,10 +31,13 @@ namespace ADO_NS
 		bool bDetectedHdrClipping = false;
 		bool bDetectedGrazingFresnelGlare = false;
 		bool bDetectedNanOrInfFireflies = false;
+		bool bDetectedCrushedShadows = false;
 		FString FailureCode;
 		int32 EvaluatedViewCount = 0;
 		int32 NanOrInfPixelCount = 0;
 		int32 ForegroundPixelCount = 0;
+		int32 ShadowCastingBackdropCount = 0;
+		TArray<FString> ShadowCastingBackdropNames;
 		float MeanBaseColorLuminance = 0.0f;
 		float DarkCoalRatio = 0.0f;
 		float BlownSnowRatio = 0.0f;
@@ -60,7 +63,8 @@ namespace ADO_NS
 		float MaxAllowedSnowRatio = 0.15f,
 		float MaxAllowedHdrClipRatio = 0.05f,
 		float MaxAllowedGrazingGlareRatio = 0.12f,
-		const FString& OptionalDiagnosticStripPngPath = TEXT(""));
+		const FString& OptionalDiagnosticStripPngPath = TEXT(""),
+		float MaxAllowedCrushedBlackRatio = 1.0f);
 }
 
 #endif // ADO_WITH_LUMEN_LOOKDEV

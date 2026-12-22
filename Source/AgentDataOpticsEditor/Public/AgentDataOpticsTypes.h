@@ -963,9 +963,13 @@ struct AGENTDATAOPTICSEDITOR_API FADOLumenLookdevReport
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
 	bool bDetectedGrazingFresnelGlare = false;
 
-	/** True when any HDR pixel across the 3 orbit views contains NaN or Inf (shader firefly explosion). */
+	/** True when any HDR pixel across the 4 orbit views contains NaN or Inf (shader firefly explosion). */
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
 	bool bDetectedNanOrInfFireflies = false;
+
+	/** True when Hardware RHI CrushedBlackRatio exceeds MaxAllowedCrushedBlackRatio (< 1.0). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	bool bDetectedCrushedShadows = false;
 
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
 	FString FailureCode;
@@ -980,6 +984,14 @@ struct AGENTDATAOPTICSEDITOR_API FADOLumenLookdevReport
 
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
 	int32 ForegroundPixelCount = 0;
+
+	/** Count of unlit/image-plane backdrop static meshes casting shadows or affecting DFAO (UE 5.9 Known Issue #5). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	int32 ShadowCastingBackdropCount = 0;
+
+	/** Component names & flag diagnostics for shadow/DFAO-casting unlit backdrops. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	TArray<FString> ShadowCastingBackdropNames;
 
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
 	float MeanBaseColorLuminance = 0.0f;
@@ -2174,5 +2186,405 @@ struct AGENTDATAOPTICSEDITOR_API FADONaniteOpticsAuditReport
 	TArray<FADONaniteDefectEntry> Defects;
 
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Nanite")
+	FString SummaryLog;
+};
+
+// =============================================================================
+// Medium-Quality MetaHuman Groom Card Binding & RBF Health (UE 5.9 Known Issue #1)
+// =============================================================================
+
+USTRUCT(BlueprintType)
+struct AGENTDATAOPTICSEDITOR_API FADOGroomGroupBindingHealth
+{
+	GENERATED_BODY()
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Groom")
+	int32 GroupIndex = 0;
+
+	/** Guide authoring mode ("Imported", "Generated", or "Rigged"). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Groom")
+	FString GuideTypeName;
+
+	/** Initial curve decimation factor [0..1]; <= 0.01 on Generated guides collapses sim guides to 1 curve. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Groom")
+	float CurveDecimation = 1.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Groom")
+	float VertexDecimation = 1.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Groom")
+	int32 SourceStrandCurveCount = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Groom")
+	int32 SimGuideCurveCount = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Groom")
+	int32 SimGuideVertexCount = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Groom")
+	bool bHasVisibleCardsLod = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Groom")
+	bool bGlobalInterpolationEnabled = false;
+
+	/** Minimum RBF sample count across bound mesh LODs (< 4 is always coplanar / singular). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Groom")
+	int32 MinRbfSampleCount = 0;
+
+	/** Minimum 3D geometric thickness (cm) along the minor principal axis of RBF sample positions via 3x3 Jacobi eigensolver (< 0.5 cm = coplanar degenerate RBF). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Groom")
+	float MinRbfThicknessCm = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Groom")
+	int32 CardGuideCount = 0;
+
+	/** Distinct simulation guide indices referenced by Card guides (1 when >= 16 card guides = single-guide bottleneck). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Groom")
+	int32 DistinctCardSimCurveCount = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Groom")
+	bool bCollapsedByDecimation = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Groom")
+	bool bDegenerateRbf = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Groom")
+	bool bSingleGuideBottleneck = false;
+};
+
+USTRUCT(BlueprintType)
+struct AGENTDATAOPTICSEDITOR_API FADOGroomBindingAuditReport
+{
+	GENERATED_BODY()
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Groom")
+	FString GroomName;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Groom")
+	FString BindingName;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Groom")
+	int32 GroupCount = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Groom")
+	bool bPassed = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Groom")
+	bool bUsedHardwareRhi = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Groom")
+	int32 AffectedGroupCount = 0;
+
+	/** Failure codes: GROOM_PLUGIN_NOT_ENABLED, GROOM_BINDING_INVALID_COMPONENT, GROOM_GENERATED_GUIDES_COLLAPSED_BY_DECIMATION, GROOM_RBF_INSUFFICIENT_OR_COPLANAR_SAMPLES, GROOM_CARDS_SINGLE_GUIDE_BOTTLENECK. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Groom")
+	TArray<FString> FailureCodes;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Groom")
+	TArray<FADOGroomGroupBindingHealth> Groups;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Groom")
+	FString DiagnosticStripPngPath;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Groom")
+	FString SummaryLog;
+};
+
+USTRUCT(BlueprintType)
+struct AGENTDATAOPTICSEDITOR_API FADOGroomBindingAutoFixReport
+{
+	GENERATED_BODY()
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Groom")
+	bool bSuccess = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Groom")
+	int32 FixedGroupCount = 0;
+
+	/** True when HairDescription was unavailable and GlobalInterpolation was disabled on affected Card/Mesh LODs as a safe per-triangle fallback. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Groom")
+	bool bDisabledGlobalInterpFallback = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Groom")
+	bool bRebuiltBinding = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Groom")
+	bool bSavedAssets = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Groom")
+	int32 BeforeMinSimGuides = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Groom")
+	int32 AfterMinSimGuides = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Groom")
+	int32 BeforeMinRbfSamples = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Groom")
+	int32 AfterMinRbfSamples = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Groom")
+	FString SummaryLog;
+};
+
+// =============================================================================
+// Pose Integrity: MetaHuman Whole-Rig Head Drift, UAF Editor Pose & Bone Stretch
+// (UE 5.9 Known Issues #2, #3, #4)
+// =============================================================================
+
+USTRUCT(BlueprintType)
+struct AGENTDATAOPTICSEDITOR_API FADOMetaHumanFaceBodyPoseDriftReport
+{
+	GENERATED_BODY()
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|PoseIntegrity")
+	FString BodyName;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|PoseIntegrity")
+	FString FaceName;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|PoseIntegrity")
+	bool bPassed = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|PoseIntegrity")
+	bool bUsedHardwareRhi = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|PoseIntegrity")
+	bool bFaceAttachedToBody = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|PoseIntegrity")
+	bool bFaceRunsCopyPoseFromParent = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|PoseIntegrity")
+	bool bFaceRunsRigLogic = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|PoseIntegrity")
+	int32 SharedStructuralBoneCount = 0;
+
+	/** Component-space RefSkeleton head position delta (mm) between BodyMesh and FaceMesh. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|PoseIntegrity")
+	float RefSkeletonHeadDeltaMm = 0.0f;
+
+	/** Component-space RefSkeleton head rotation delta (deg) between BodyMesh and FaceMesh. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|PoseIntegrity")
+	float RefSkeletonHeadRotDeltaDeg = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|PoseIntegrity")
+	float MaxSharedRefBoneDeltaMm = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|PoseIntegrity")
+	FString WorstSharedRefBoneName;
+
+	/** Peak neutral local-rotation offset (deg) across neck_01/neck_02/head/clavicle_l/clavicle_r vs Face DNA RefPose. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|PoseIntegrity")
+	float MaxRbfDriverNeutralRotDeltaDeg = 0.0f;
+
+	/** Live Face head shift (mm) relative to Face DNA RefSkeleton neutral head pose. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|PoseIntegrity")
+	float LiveHeadShiftFromDnaRefMm = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|PoseIntegrity")
+	float LiveHeadRotShiftFromDnaRefDeg = 0.0f;
+
+	/** World-space distance (mm) between live Body head and live Face head. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|PoseIntegrity")
+	float LiveHeadMatchToBodyMm = 0.0f;
+
+	/** Live neck-segment stretch/shear (mm) relative to Face DNA RefSkeleton. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|PoseIntegrity")
+	float LiveNeckShearMm = 0.0f;
+
+	/** Failure codes: HEAD_POSE_INVALID_COMPONENTS, METAHUMAN_WHOLE_RIG_HEAD_DRIVEN_BY_UNMATCHED_BODY, METAHUMAN_HEAD_BODY_REFSKELETON_MISMATCH, METAHUMAN_FACE_NECK_STRETCH_FROM_BODY_COPY, METAHUMAN_FACE_SPURIOUS_RBF_DRIVER_OFFSET. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|PoseIntegrity")
+	TArray<FString> FailureCodes;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|PoseIntegrity")
+	FString DiagnosticStripPngPath;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|PoseIntegrity")
+	FString SummaryLog;
+};
+
+USTRUCT(BlueprintType)
+struct AGENTDATAOPTICSEDITOR_API FADOMetaHumanWholeRigHeadPoseFixReport
+{
+	GENERATED_BODY()
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|PoseIntegrity")
+	bool bSuccess = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|PoseIntegrity")
+	bool bDetachedFaceFromBody = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|PoseIntegrity")
+	bool bClearedCopyPoseMainAnimBp = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|PoseIntegrity")
+	bool bReinitializedFaceAnim = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|PoseIntegrity")
+	float BeforeHeadShiftMm = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|PoseIntegrity")
+	float AfterHeadShiftMm = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|PoseIntegrity")
+	float BeforeNeckShearMm = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|PoseIntegrity")
+	float AfterNeckShearMm = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|PoseIntegrity")
+	FString SummaryLog;
+};
+
+USTRUCT(BlueprintType)
+struct AGENTDATAOPTICSEDITOR_API FADOUafMetaHumanEditorPoseReport
+{
+	GENERATED_BODY()
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|PoseIntegrity")
+	FString ActorName;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|PoseIntegrity")
+	FString BodyComponentName;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|PoseIntegrity")
+	FString FaceComponentName;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|PoseIntegrity")
+	FString UafComponentName;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|PoseIntegrity")
+	bool bPassed = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|PoseIntegrity")
+	bool bUsedHardwareRhi = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|PoseIntegrity")
+	bool bHasUafComponent = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|PoseIntegrity")
+	bool bFaceEnableAnimation = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|PoseIntegrity")
+	bool bFaceHasLegacyPostProcessAnimBp = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|PoseIntegrity")
+	bool bFaceHasUafPostProcessUserData = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|PoseIntegrity")
+	bool bFaceHasValidBoneTransform = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|PoseIntegrity")
+	bool bBodyHasValidBoneTransform = false;
+
+	/** Maximum neutral facial bone displacement (mm) relative to Face DNA RefSkeleton. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|PoseIntegrity")
+	float FaceNeutralMaxDriftMm = 0.0f;
+
+	/** Peak world-space desync (mm) between Body and Face on shared neck_01/neck_02/head joints. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|PoseIntegrity")
+	float HeadNeckDesyncMm = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|PoseIntegrity")
+	bool bHasUnboundEditorMeshVars = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|PoseIntegrity")
+	bool bHasStaleOverrideVariablesPath = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|PoseIntegrity")
+	bool bHasMissingControlRigRefPoseSync = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|PoseIntegrity")
+	TArray<FString> DiagnosticNotes;
+
+	/** Failure codes: UAF_METAHUMAN_INVALID_ACTOR, UAF_FACE_INVALID_BONE_TRANSFORM_FLAG, UAF_METAHUMAN_FACE_EDITOR_POSE_DEFORMED, UAF_METAHUMAN_BODY_FACE_NECK_DESYNC, UAF_METAHUMAN_UNBOUND_EDITOR_MESH_VARS, UAF_METAHUMAN_STALE_OVERRIDE_VARIABLES_PATH, UAF_CONTROLRIG_MISSING_REFPOSE_SYNC. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|PoseIntegrity")
+	TArray<FString> FailureCodes;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|PoseIntegrity")
+	FString SummaryLog;
+};
+
+USTRUCT(BlueprintType)
+struct AGENTDATAOPTICSEDITOR_API FADOUafMetaHumanEditorPoseFixReport
+{
+	GENERATED_BODY()
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|PoseIntegrity")
+	bool bSuccess = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|PoseIntegrity")
+	bool bFinalizedFaceBoneTransforms = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|PoseIntegrity")
+	bool bFinalizedBodyBoneTransforms = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|PoseIntegrity")
+	bool bAlignedFaceStructuralBones = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|PoseIntegrity")
+	bool bBoundUafVariables = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|PoseIntegrity")
+	float BeforeFaceNeutralMaxDriftMm = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|PoseIntegrity")
+	float AfterFaceNeutralMaxDriftMm = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|PoseIntegrity")
+	float BeforeHeadNeckDesyncMm = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|PoseIntegrity")
+	float AfterHeadNeckDesyncMm = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|PoseIntegrity")
+	FString SummaryLog;
+};
+
+USTRUCT(BlueprintType)
+struct AGENTDATAOPTICSEDITOR_API FADOSkeletalBoneStretchReport
+{
+	GENERATED_BODY()
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|PoseIntegrity")
+	FString ComponentName;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|PoseIntegrity")
+	FString MeshName;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|PoseIntegrity")
+	bool bPassed = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|PoseIntegrity")
+	int32 EvaluatedBoneCount = 0;
+
+	/** Peak evaluated-to-rest segment length ratio (1.00 = exact bind length; > MaxAllowedStretchRatio fails). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|PoseIntegrity")
+	float MaxBoneStretchRatio = 1.0f;
+
+	/** Minimum evaluated-to-rest segment length ratio (1.00 = exact bind length; < MinAllowedCompressionRatio fails). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|PoseIntegrity")
+	float MinBoneCompressionRatio = 1.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|PoseIntegrity")
+	FString WorstBoneName;
+
+	/** Bind-pose segment length (cm) of WorstBoneName to its parent. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|PoseIntegrity")
+	float WorstRestLengthCm = 0.0f;
+
+	/** Live evaluated segment length (cm) of WorstBoneName to its parent. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|PoseIntegrity")
+	float WorstEvaluatedLengthCm = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|PoseIntegrity")
+	TArray<FString> StretchedBoneSummaries;
+
+	/** Failure codes: SKELETAL_BONE_STRETCH_INVALID_COMPONENT, SKELETAL_POSE_BONE_STRETCH_DETECTED, SKELETAL_POSE_BONE_COMPRESSION_DETECTED, or empty on pass. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|PoseIntegrity")
+	FString FailureCode;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|PoseIntegrity")
 	FString SummaryLog;
 };

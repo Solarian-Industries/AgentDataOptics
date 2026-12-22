@@ -18,8 +18,12 @@ public class AgentDataOpticsGroom : ModuleRules
 		PrivateDependencyModuleNames.AddRange(new string[]
 		{
 			"AgentDataOpticsCore",
+			"AnimationCore",
+			"MeshDescription",
 			"RenderCore",
 			"RHI",
+			"SkeletalMeshDescription",
+			"StaticMeshDescription",
 			"UnrealEd",
 			"HairStrandsCore"
 		});

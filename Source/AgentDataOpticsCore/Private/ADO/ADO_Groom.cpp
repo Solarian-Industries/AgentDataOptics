@@ -54,4 +54,71 @@ namespace ADO_NS
 		return Report;
 #endif
 	}
+
+	FGroomBindingAuditReport AuditGroomCardBindingAndRbfHealth(
+		UPrimitiveComponent* GroomComponent,
+		float MinRequiredRbfSamples,
+		float MinRbfNonCoplanarThicknessCm,
+		const FString& OptionalDiagnosticStripPngPath,
+		int32 Resolution)
+	{
+#if ADO_WITH_GROOM
+		return GroomImpl::AuditGroomCardBindingAndRbfHealthImpl(
+			GroomComponent,
+			MinRequiredRbfSamples,
+			MinRbfNonCoplanarThicknessCm,
+			OptionalDiagnosticStripPngPath,
+			Resolution);
+#else
+		FGroomBackendHooks Backend;
+		if (TryGetGroomBackend(Backend) && Backend.AuditGroomCardBindingAndRbfHealth)
+		{
+			return Backend.AuditGroomCardBindingAndRbfHealth(
+				GroomComponent,
+				MinRequiredRbfSamples,
+				MinRbfNonCoplanarThicknessCm,
+				OptionalDiagnosticStripPngPath,
+				Resolution);
+		}
+
+		FGroomBindingAuditReport Report;
+		Report.bPassed = false;
+		Report.FailureCodes.AddUnique(TEXT("GROOM_PLUGIN_NOT_ENABLED"));
+		Report.SummaryLog = TEXT("[AgentDataOptics — GroomBinding] GROOM_PLUGIN_NOT_ENABLED: Enable Unreal Engine's built-in 'HairStrands' plugin (and restart Editor) to audit Groom Card Binding & RBF health.");
+		return Report;
+#endif
+	}
+
+	FGroomBindingAutoFixReport AutoFixMetaHumanMediumGroomCardBinding(
+		UPrimitiveComponent* GroomComponent,
+		bool bRestoreDecimationOnGeneratedGuideGroups,
+		bool bDisableGlobalInterpFallbackIfNoHairDesc,
+		bool bRebuildBindingSynchronously,
+		bool bSaveModifiedAssets)
+	{
+#if ADO_WITH_GROOM
+		return GroomImpl::AutoFixMetaHumanMediumGroomCardBindingImpl(
+			GroomComponent,
+			bRestoreDecimationOnGeneratedGuideGroups,
+			bDisableGlobalInterpFallbackIfNoHairDesc,
+			bRebuildBindingSynchronously,
+			bSaveModifiedAssets);
+#else
+		FGroomBackendHooks Backend;
+		if (TryGetGroomBackend(Backend) && Backend.AutoFixMetaHumanMediumGroomCardBinding)
+		{
+			return Backend.AutoFixMetaHumanMediumGroomCardBinding(
+				GroomComponent,
+				bRestoreDecimationOnGeneratedGuideGroups,
+				bDisableGlobalInterpFallbackIfNoHairDesc,
+				bRebuildBindingSynchronously,
+				bSaveModifiedAssets);
+		}
+
+		FGroomBindingAutoFixReport Report;
+		Report.bSuccess = false;
+		Report.SummaryLog = TEXT("[AgentDataOptics — GroomBindingFix] GROOM_PLUGIN_NOT_ENABLED: Enable Unreal Engine's built-in 'HairStrands' plugin (and restart Editor) to run Groom Card Binding AutoFix.");
+		return Report;
+#endif
+	}
 }

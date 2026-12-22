@@ -400,6 +400,116 @@ public:
 		const FString& OptionalDiagnosticStripPngPath = TEXT(""));
 
 	/**
+	 * Audits Medium-Quality MetaHuman Hair Cards & Groom Binding RBF health (UE 5.9 Known Issue #1:
+	 * "Long Messy Hair Groom Does Not Follow Head During Animation on Medium Quality MetaHumans").
+	 * Detects Generated/Rigged guides collapsed by CurveDecimation <= 0.01 (1 guide -> 3 coplanar RBF samples),
+	 * degenerate RBF sample counts (< MinRequiredRbfSamples) or coplanar 3D extent (< MinRbfNonCoplanarThicknessCm, cm,
+	 * solved via exact 3x3 Jacobi eigensolver), and >= 16 Card guides bottlenecked onto 1 sim guide.
+	 * Canonical call order: audit_groom_card_binding_and_rbf_health -> auto_fix_meta_human_medium_groom_card_binding -> re-audit.
+	 * Failure codes: GROOM_PLUGIN_NOT_ENABLED, GROOM_BINDING_INVALID_COMPONENT,
+	 * GROOM_GENERATED_GUIDES_COLLAPSED_BY_DECIMATION, GROOM_RBF_INSUFFICIENT_OR_COPLANAR_SAMPLES,
+	 * GROOM_CARDS_SINGLE_GUIDE_BOTTLENECK.
+	 */
+	UFUNCTION(BlueprintCallable, Category = "AgentDataOptics|Groom", meta = (AICallable, AIAccessMode = "Read"))
+	FADOGroomBindingAuditReport AuditGroomCardBindingAndRbfHealth(
+		UPrimitiveComponent* GroomComponent,
+		float MinRequiredRbfSamples = 4.0f,
+		float MinRbfNonCoplanarThicknessCm = 0.5f,
+		const FString& OptionalDiagnosticStripPngPath = TEXT(""),
+		int32 Resolution = 384);
+
+	/**
+	 * Stock-UE-5.9 one-call native C++ AutoFix for Medium-Quality MetaHuman Hair Cards not following the head:
+	 *   - Path 1 (HairDescription present): restores CurveDecimation (>= 0.25) & VertexDecimation (1.0) on collapsed
+	 *     Generated guide groups, rebuilds derived groom data, and synchronously rebuilds UGroomBindingAsset.
+	 *   - Path 2 (stripped asset without HairDescription): disables GlobalInterpolation on affected Card/Mesh LODs
+	 *     so cards fall back cleanly to per-triangle skinning instead of degenerate 3-vertex RBF.
+	 * Only mutates /Game/, /Temp/, or Transient assets; only saves /Game/ packages when bSaveModifiedAssets = true.
+	 */
+	UFUNCTION(BlueprintCallable, Category = "AgentDataOptics|Groom", meta = (AICallable, AIAccessMode = "Write"))
+	FADOGroomBindingAutoFixReport AutoFixMetaHumanMediumGroomCardBinding(
+		UPrimitiveComponent* GroomComponent,
+		bool bRestoreDecimationOnGeneratedGuideGroups = true,
+		bool bDisableGlobalInterpFallbackIfNoHairDesc = true,
+		bool bRebuildBindingSynchronously = true,
+		bool bSaveModifiedAssets = false);
+
+	/**
+	 * Audits MetaHuman Body vs. Face RefSkeleton & live pose drift (UE 5.9 Known Issue #3:
+	 * Whole-Rig Head Pose Driven by Unmatched Body via CopyPoseFromMesh). Zero RigLogic link dependency.
+	 * Units: mm (head shift, RefSkeleton delta, neck shear), deg (head & RBF driver rotation offset).
+	 * Canonical call order: audit_meta_human_face_body_pose_drift -> auto_fix_meta_human_whole_rig_head_pose -> re-audit.
+	 * Failure codes: HEAD_POSE_INVALID_COMPONENTS, METAHUMAN_WHOLE_RIG_HEAD_DRIVEN_BY_UNMATCHED_BODY,
+	 * METAHUMAN_HEAD_BODY_REFSKELETON_MISMATCH, METAHUMAN_FACE_NECK_STRETCH_FROM_BODY_COPY,
+	 * METAHUMAN_FACE_SPURIOUS_RBF_DRIVER_OFFSET.
+	 */
+	UFUNCTION(BlueprintCallable, Category = "AgentDataOptics|PoseIntegrity", meta = (AICallable, AIAccessMode = "Read"))
+	FADOMetaHumanFaceBodyPoseDriftReport AuditMetaHumanFaceBodyPoseDrift(
+		USkeletalMeshComponent* BodyComponent,
+		USkeletalMeshComponent* FaceComponent,
+		float MaxAllowedHeadShiftMm = 1.0f,
+		float MaxAllowedHeadRotDriftDeg = 1.0f,
+		const FString& OptionalDiagnosticStripPngPath = TEXT(""),
+		int32 Resolution = 384);
+
+	/**
+	 * Stock-UE-5.9 one-call native C++ AutoFix for Whole-Rig MetaHuman Head Pose Driven by Unmatched Body:
+	 * detaches/re-parents FaceComponent off BodyComponent to BodyComponent->GetAttachParent() (keeping child Grooms
+	 * attached to FaceComponent), clears CopyPoseFromMesh main AnimClass when bClearCopyPoseMainAnimBp = true,
+	 * re-initializes Face animation back to neutral DNA RefPose, and returns before/after head shift & neck shear (mm).
+	 */
+	UFUNCTION(BlueprintCallable, Category = "AgentDataOptics|PoseIntegrity", meta = (AICallable, AIAccessMode = "Write"))
+	FADOMetaHumanWholeRigHeadPoseFixReport AutoFixMetaHumanWholeRigHeadPose(
+		USkeletalMeshComponent* BodyComponent,
+		USkeletalMeshComponent* FaceComponent,
+		bool bClearCopyPoseMainAnimBp = true,
+		bool bReinitFaceAnimation = true);
+
+	/**
+	 * Zero-link reflection audit for UE 5.9 UAF / AnimNext MetaHuman Face deformation on Editor drop (Known Issue #2).
+	 * Checks Face bEnableAnimation, PostProcessAnimBP vs UAF UAssetUserData, bHasValidBoneTransform flag, neutral
+	 * FACIAL_* drift (mm), Body<->Face neck/head desync (mm), unbound editor mesh vars, stale
+	 * /MetaHumanCharacter/Animation/UAF/ override variable paths, and ControlRig RefPose sync flags.
+	 * Failure codes: UAF_METAHUMAN_INVALID_ACTOR, UAF_FACE_INVALID_BONE_TRANSFORM_FLAG,
+	 * UAF_METAHUMAN_FACE_EDITOR_POSE_DEFORMED, UAF_METAHUMAN_BODY_FACE_NECK_DESYNC,
+	 * UAF_METAHUMAN_UNBOUND_EDITOR_MESH_VARS, UAF_METAHUMAN_STALE_OVERRIDE_VARIABLES_PATH,
+	 * UAF_CONTROLRIG_MISSING_REFPOSE_SYNC.
+	 */
+	UFUNCTION(BlueprintCallable, Category = "AgentDataOptics|PoseIntegrity", meta = (AICallable, AIAccessMode = "Read"))
+	FADOUafMetaHumanEditorPoseReport AuditUafMetaHumanEditorPose(
+		AActor* TargetActor,
+		float MaxAllowedFaceDriftMm = 1.5f,
+		float MaxAllowedHeadNeckDesyncMm = 1.5f);
+
+	/**
+	 * Stock-UE-5.9 one-call native C++ AutoFix for UAF MetaHuman Editor pose deformation:
+	 * finalizes Face & Body bone transforms (restoring bHasValidBoneTransform=true), aligns Face structural
+	 * bones to Body while preserving neutral DNA FACIAL_* joints, and safely binds unbound UAF mesh properties
+	 * when discoverable via reflection.
+	 */
+	UFUNCTION(BlueprintCallable, Category = "AgentDataOptics|PoseIntegrity", meta = (AICallable, AIAccessMode = "Write"))
+	FADOUafMetaHumanEditorPoseFixReport AutoFixUafMetaHumanEditorPose(
+		AActor* TargetActor,
+		bool bAlignFaceStructuralBonesToBody = true,
+		bool bTryBindUafMeshVariables = true);
+
+	/**
+	 * Audits live evaluated bone-to-parent segment lengths vs RefSkeleton bind lengths on any USkeletalMeshComponent
+	 * to detect ControlRig / Preview stretched or compressed limbs (UE 5.9 Known Issue #4).
+	 * Units: ratio (1.0 = exact rest length; > MaxAllowedStretchRatio or < MinAllowedCompressionRatio fails), cm (lengths).
+	 * Skips root, pelvis, and ik_/vb_/target helper bones by default plus any comma-separated OptionalIgnoreBoneSubstringsCsv.
+	 * Failure codes: SKELETAL_BONE_STRETCH_INVALID_COMPONENT, SKELETAL_POSE_BONE_STRETCH_DETECTED,
+	 * SKELETAL_POSE_BONE_COMPRESSION_DETECTED.
+	 */
+	UFUNCTION(BlueprintCallable, Category = "AgentDataOptics|PoseIntegrity", meta = (AICallable, AIAccessMode = "Read"))
+	FADOSkeletalBoneStretchReport AuditSkeletalBoneStretchAndProportions(
+		USkeletalMeshComponent* TargetComponent,
+		float MaxAllowedStretchRatio = 1.05f,
+		float MinAllowedCompressionRatio = 0.95f,
+		float MinBoneLengthCm = 1.0f,
+		const FString& OptionalIgnoreBoneSubstringsCsv = TEXT(""));
+
+	/**
 	 * Audits Chaos GeometryCollection intact RootProxy UV-seam pinholes, proxy-to-collection depth pop (mm),
 	 * internal fracture-face fallback materials, and fractured shard dispersion span (cm).
 	 */
@@ -442,8 +552,11 @@ public:
 
 	/**
 	 * 4-angle polar-included orbit (0 deg Front Key, 120 deg Rim, 240 deg Shadow, Overhead -65 deg)
-	 * Lumen/Substrate lookdev audit. Auto-emits WorstViewStripPngPath when a non-Front angle fails.
+	 * Lumen/Substrate lookdev audit + nearby unlit/image-plane backdrop CastShadow/DFAO leak scan (UE 5.9 Known Issue #5).
+	 * Pass MaxAllowedCrushedBlackRatio < 1.0 to enforce crushed-shadow darkening bounds on Hardware RHI.
+	 * Auto-emits WorstViewStripPngPath when a non-Front angle fails.
 	 * Failure codes: LUMEN_CAPTURE_FAILED, LUMEN_NO_FOREGROUND_PIXELS, LUMEN_NAN_OR_INF_FIREFLIES, WORLD_GRID_FALLBACK_MATERIAL,
+	 * LOOKDEV_UNLIT_BACKDROP_CASTS_SHADOW_OR_DFAO, LUMEN_CRUSHED_SHADOWS_DARKENING,
 	 * LUMEN_GRAZING_FRESNEL_GLARE, LUMEN_HDR_HIGHLIGHT_CLIPPING, LUMEN_COAL_ALBEDO_TRAP, LUMEN_SNOW_ALBEDO_TRAP.
 	 */
 	UFUNCTION(BlueprintCallable, Category = "AgentDataOptics|LumenLookdev", meta = (AICallable, AIAccessMode = "Read"))
@@ -454,7 +567,8 @@ public:
 		float MaxAllowedSnowRatio = 0.15f,
 		float MaxAllowedHdrClipRatio = 0.05f,
 		float MaxAllowedGrazingGlareRatio = 0.12f,
-		const FString& OptionalDiagnosticStripPngPath = TEXT(""));
+		const FString& OptionalDiagnosticStripPngPath = TEXT(""),
+		float MaxAllowedCrushedBlackRatio = 1.0f);
 
 	/**
 	 * Audits a HUD/UI PNG capture (and optional hover-state PNG) for ultrawide (32:9 -> centered 16:9)

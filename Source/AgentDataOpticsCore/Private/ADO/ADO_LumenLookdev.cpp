@@ -9,12 +9,129 @@
 
 #include "Components/PrimitiveComponent.h"
 #include "Components/ShapeComponent.h"
+#include "Components/StaticMeshComponent.h"
+#include "Engine/StaticMesh.h"
 #include "Engine/World.h"
+#include "EngineUtils.h"
 #include "GameFramework/Actor.h"
+#include "Materials/MaterialInterface.h"
 #include "Misc/Paths.h"
 
 namespace ADO_NS
 {
+	namespace LumenLookdevDetail
+	{
+		static bool IsBackdropNameMatch(const FString& Name)
+		{
+			return Name.Contains(TEXT("Footage"), ESearchCase::IgnoreCase) ||
+				Name.Contains(TEXT("ImagePlane"), ESearchCase::IgnoreCase) ||
+				Name.Contains(TEXT("MediaPlate"), ESearchCase::IgnoreCase) ||
+				Name.Contains(TEXT("Backdrop"), ESearchCase::IgnoreCase);
+		}
+
+		static bool IsUnlitFlatPlaneComponent(UStaticMeshComponent* SMC)
+		{
+			if (!SMC) return false;
+			UStaticMesh* SM = SMC->GetStaticMesh();
+			if (!SM) return false;
+
+			bool bHasUnlitMaterial = false;
+			const int32 NumMats = FMath::Max(SMC->GetNumMaterials(), SM->GetStaticMaterials().Num());
+			for (int32 i = 0; i < NumMats; ++i)
+			{
+				UMaterialInterface* Mat = SMC->GetMaterial(i);
+				if (!Mat && SM->GetStaticMaterials().IsValidIndex(i))
+				{
+					Mat = SM->GetMaterial(i);
+				}
+				if (Mat && Mat->GetShadingModels().HasShadingModel(MSM_Unlit))
+				{
+					bHasUnlitMaterial = true;
+					break;
+				}
+			}
+			if (!bHasUnlitMaterial) return false;
+
+			const FVector LocalExt = SM->GetBoundingBox().GetExtent() * SMC->GetComponentScale().GetAbs();
+			double E[3] = { LocalExt.X, LocalExt.Y, LocalExt.Z };
+			if (E[0] > E[1]) Swap(E[0], E[1]);
+			if (E[1] > E[2]) Swap(E[1], E[2]);
+			if (E[0] > E[1]) Swap(E[0], E[1]);
+			return (E[2] >= 1.0 && E[1] >= 1.0 && (E[0] <= 2.0 || E[0] <= E[2] * 0.05));
+		}
+
+		static void AuditUnlitBackdropsForShadowAndDfao(
+			AActor* TargetActor,
+			const FVector& SubjectCenter,
+			float SubjectSpanCm,
+			FLumenLookdevReport& Report)
+		{
+			if (!TargetActor || !TargetActor->GetWorld()) return;
+			const double MaxSearchDistCm = FMath::Max(static_cast<double>(SubjectSpanCm) * 15.0, 5000.0);
+
+			auto InspectStaticMeshComp = [&](UStaticMeshComponent* SMC, const FString& OwnerLabel, bool bIsOnTargetActor)
+			{
+				if (!SMC || !SMC->IsRegistered() || !SMC->IsVisible() || SMC->bHiddenInGame || SMC->IsEditorOnly()) return;
+				if (SMC->ComponentHasTag(TEXT("ADO_Ignore"))) return;
+
+				if (!bIsOnTargetActor)
+				{
+					const FBox CompBox = SMC->CalcBounds(SMC->GetComponentTransform()).GetBox();
+					if (CompBox.IsValid && FVector::Distance(SubjectCenter, CompBox.GetCenter()) > MaxSearchDistCm)
+					{
+						return;
+					}
+				}
+
+				const FString MeshName = SMC->GetStaticMesh() ? SMC->GetStaticMesh()->GetName() : FString();
+				const bool bIsBackdrop =
+					IsBackdropNameMatch(SMC->GetName()) ||
+					IsBackdropNameMatch(OwnerLabel) ||
+					IsBackdropNameMatch(MeshName) ||
+					IsUnlitFlatPlaneComponent(SMC);
+
+				if (bIsBackdrop && (SMC->CastShadow || SMC->bAffectDistanceFieldLighting))
+				{
+					++Report.ShadowCastingBackdropCount;
+					Report.ShadowCastingBackdropNames.AddUnique(FString::Printf(
+						TEXT("%s.%s (CastShadow=%d, DFAO=%d)"),
+						*OwnerLabel,
+						*SMC->GetName(),
+						SMC->CastShadow ? 1 : 0,
+						SMC->bAffectDistanceFieldLighting ? 1 : 0));
+				}
+			};
+
+			TSet<UStaticMeshComponent*> Inspected;
+			TArray<UStaticMeshComponent*> TargetStaticComps;
+			TargetActor->GetComponents<UStaticMeshComponent>(TargetStaticComps);
+			for (UStaticMeshComponent* SMC : TargetStaticComps)
+			{
+				if (SMC && !Inspected.Contains(SMC))
+				{
+					Inspected.Add(SMC);
+					InspectStaticMeshComp(SMC, TargetActor->GetName(), true);
+				}
+			}
+
+			for (TActorIterator<AActor> It(TargetActor->GetWorld()); It; ++It)
+			{
+				AActor* Other = *It;
+				if (!Other || Other == TargetActor || Other->IsHiddenEd()) continue;
+				TArray<UStaticMeshComponent*> OtherComps;
+				Other->GetComponents<UStaticMeshComponent>(OtherComps);
+				for (UStaticMeshComponent* SMC : OtherComps)
+				{
+					if (SMC && !Inspected.Contains(SMC))
+					{
+						Inspected.Add(SMC);
+						InspectStaticMeshComp(SMC, Other->GetName(), false);
+					}
+				}
+			}
+		}
+	} // namespace LumenLookdevDetail
+
 	FLumenLookdevReport RunLumenLookdevDataOptics(
 		AActor* TargetActor,
 		int32 Resolution,
@@ -22,7 +139,8 @@ namespace ADO_NS
 		float MaxAllowedSnowRatio,
 		float MaxAllowedHdrClipRatio,
 		float MaxAllowedGrazingGlareRatio,
-		const FString& OptionalDiagnosticStripPngPath)
+		const FString& OptionalDiagnosticStripPngPath,
+		float MaxAllowedCrushedBlackRatio)
 	{
 		FLumenLookdevReport Report;
 		if (!TargetActor || !TargetActor->GetWorld())
@@ -97,6 +215,9 @@ namespace ADO_NS
 		const FVector Center = Bounds.IsValid ? Bounds.GetCenter() : TargetActor->GetActorLocation();
 		const float Span = Bounds.IsValid ? FMath::Max(static_cast<float>(Bounds.GetSize().GetMax()), 25.0f) : 100.0f;
 		const float MaxFgDepth = Span * 6.0f;
+
+		// Audit TargetActor and nearby scene for unlit/image-plane backdrops casting shadow or DFAO (UE 5.9 Known Issue #5)
+		LumenLookdevDetail::AuditUnlitBackdropsForShadowAndDfao(TargetActor, Center, Span, Report);
 
 		// 4-angle polar-included orbit: 0 deg Front Key, 120 deg 3/4 Rim, 240 deg Rear Shadow, Overhead (-65 deg pitch)
 		struct FLookdevViewSpec
@@ -291,10 +412,13 @@ namespace ADO_NS
 		Report.bDetectedSnowAlbedoTrap = (Report.bUsedHardwareRhi && Report.BlownSnowRatio > MaxAllowedSnowRatio);
 		Report.bDetectedHdrClipping = (Report.bUsedHardwareRhi && Report.HdrClippedHighlightRatio > MaxAllowedHdrClipRatio);
 		Report.bDetectedGrazingFresnelGlare = (Report.bUsedHardwareRhi && Report.GrazingFresnelGlareRatio > MaxAllowedGrazingGlareRatio);
+		Report.bDetectedCrushedShadows = (MaxAllowedCrushedBlackRatio < 1.0f && Report.bUsedHardwareRhi && Report.CrushedBlackRatio > MaxAllowedCrushedBlackRatio);
 
 		if (CaptureFailureCount > 0 || Report.EvaluatedViewCount < 4) Report.FailureCode = TEXT("LUMEN_CAPTURE_FAILED");
 		else if (Report.bDetectedNanOrInfFireflies) Report.FailureCode = TEXT("LUMEN_NAN_OR_INF_FIREFLIES");
 		else if (Report.bFallbackMaterialDetected) Report.FailureCode = TEXT("WORLD_GRID_FALLBACK_MATERIAL");
+		else if (Report.ShadowCastingBackdropCount > 0) Report.FailureCode = TEXT("LOOKDEV_UNLIT_BACKDROP_CASTS_SHADOW_OR_DFAO");
+		else if (Report.bDetectedCrushedShadows) Report.FailureCode = TEXT("LUMEN_CRUSHED_SHADOWS_DARKENING");
 		else if (Report.bDetectedGrazingFresnelGlare) Report.FailureCode = TEXT("LUMEN_GRAZING_FRESNEL_GLARE");
 		else if (Report.bDetectedHdrClipping) Report.FailureCode = TEXT("LUMEN_HDR_HIGHLIGHT_CLIPPING");
 		else if (Report.bDetectedCoalAlbedoTrap) Report.FailureCode = TEXT("LUMEN_COAL_ALBEDO_TRAP");
@@ -338,12 +462,12 @@ namespace ADO_NS
 		}
 
 		Report.SummaryLog = FString::Printf(
-			TEXT("[AgentDataOptics — LumenLookdev] %s (%s, %d views, Worst=%s, RHI=%s, FgPx=%d) | Lum=%.2f Coal=%.1f%% Snow=%.1f%% HdrClip=%.1f%% GrazingGlare=%.1f%% NanPx=%d DR=%.1fEV"),
+			TEXT("[AgentDataOptics — LumenLookdev] %s (%s, %d views, Worst=%s, RHI=%s, FgPx=%d) | Lum=%.2f Coal=%.1f%% Snow=%.1f%% Crushed=%.1f%% HdrClip=%.1f%% GrazingGlare=%.1f%% NanPx=%d BackdropsShadow=%d DR=%.1fEV"),
 			*Report.TargetName, Report.bPassed ? TEXT("PASS") : *Report.FailureCode,
 			Report.EvaluatedViewCount, *Report.WorstViewName, Report.bUsedHardwareRhi ? TEXT("GPU") : TEXT("CPU"), TotalFgCount,
 			Report.MeanBaseColorLuminance, Report.DarkCoalRatio * 100.0f, Report.BlownSnowRatio * 100.0f,
-			Report.HdrClippedHighlightRatio * 100.0f, Report.GrazingFresnelGlareRatio * 100.0f,
-			Report.NanOrInfPixelCount, Report.EstimatedDynamicRangeStops);
+			Report.CrushedBlackRatio * 100.0f, Report.HdrClippedHighlightRatio * 100.0f, Report.GrazingFresnelGlareRatio * 100.0f,
+			Report.NanOrInfPixelCount, Report.ShadowCastingBackdropCount, Report.EstimatedDynamicRangeStops);
 		return Report;
 	}
 }

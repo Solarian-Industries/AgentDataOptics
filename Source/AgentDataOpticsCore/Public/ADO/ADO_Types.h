@@ -320,6 +320,54 @@ namespace ADO_NS
 		FString SummaryLog;
 	};
 
+	struct FGroomGroupBindingHealth
+	{
+		int32 GroupIndex = 0;
+		FString GuideTypeName;
+		float CurveDecimation = 1.0f;
+		float VertexDecimation = 1.0f;
+		int32 SourceStrandCurveCount = 0;
+		int32 SimGuideCurveCount = 0;
+		int32 SimGuideVertexCount = 0;
+		bool bHasVisibleCardsLod = false;
+		bool bGlobalInterpolationEnabled = false;
+		int32 MinRbfSampleCount = 0;
+		float MinRbfThicknessCm = 0.0f;
+		int32 CardGuideCount = 0;
+		int32 DistinctCardSimCurveCount = 0;
+		bool bCollapsedByDecimation = false;
+		bool bDegenerateRbf = false;
+		bool bSingleGuideBottleneck = false;
+	};
+
+	struct FGroomBindingAuditReport
+	{
+		FString GroomName;
+		FString BindingName;
+		int32 GroupCount = 0;
+		bool bPassed = false;
+		bool bUsedHardwareRhi = false;
+		int32 AffectedGroupCount = 0;
+		TArray<FString> FailureCodes;
+		TArray<FGroomGroupBindingHealth> Groups;
+		FString DiagnosticStripPngPath;
+		FString SummaryLog;
+	};
+
+	struct FGroomBindingAutoFixReport
+	{
+		bool bSuccess = false;
+		int32 FixedGroupCount = 0;
+		bool bDisabledGlobalInterpFallback = false;
+		bool bRebuiltBinding = false;
+		bool bSavedAssets = false;
+		int32 BeforeMinSimGuides = 0;
+		int32 AfterMinSimGuides = 0;
+		int32 BeforeMinRbfSamples = 0;
+		int32 AfterMinRbfSamples = 0;
+		FString SummaryLog;
+	};
+
 	struct FDestructibleValidationReport
 	{
 		bool bSuccess = false;

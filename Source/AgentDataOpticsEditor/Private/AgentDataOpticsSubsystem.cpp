@@ -15,6 +15,7 @@
 #include "ADO/ADO_NaniteOptics.h"
 #include "ADO/ADO_NiagaraVfx.h"
 #include "ADO/ADO_OptionalBackends.h"
+#include "ADO/ADO_PoseIntegrity.h"
 #include "ADO/ADO_RhiGuards.h"
 #include "ADO/ADO_SeamDiff.h"
 #include "ADO/ADO_SkinCache.h"
@@ -586,6 +587,264 @@ FADOGroomValidationReport UAgentDataOpticsSubsystem::InspectGroomDataOptics(
 	return Out;
 }
 
+FADOGroomBindingAuditReport UAgentDataOpticsSubsystem::AuditGroomCardBindingAndRbfHealth(
+	UPrimitiveComponent* GroomComponent,
+	float MinRequiredRbfSamples,
+	float MinRbfNonCoplanarThicknessCm,
+	const FString& OptionalDiagnosticStripPngPath,
+	int32 Resolution)
+{
+	FADOGroomBindingAuditReport Out;
+	const ADO_NS::FGroomBindingAuditReport In = ADO_NS::AuditGroomCardBindingAndRbfHealth(
+		GroomComponent,
+		MinRequiredRbfSamples,
+		MinRbfNonCoplanarThicknessCm,
+		OptionalDiagnosticStripPngPath,
+		Resolution);
+	Out.GroomName = In.GroomName;
+	Out.BindingName = In.BindingName;
+	Out.GroupCount = In.GroupCount;
+	Out.bPassed = In.bPassed;
+	Out.bUsedHardwareRhi = In.bUsedHardwareRhi;
+	Out.AffectedGroupCount = In.AffectedGroupCount;
+	Out.FailureCodes = In.FailureCodes;
+	Out.Groups.Reserve(In.Groups.Num());
+	for (const ADO_NS::FGroomGroupBindingHealth& G : In.Groups)
+	{
+		FADOGroomGroupBindingHealth OG;
+		OG.GroupIndex = G.GroupIndex;
+		OG.GuideTypeName = G.GuideTypeName;
+		OG.CurveDecimation = G.CurveDecimation;
+		OG.VertexDecimation = G.VertexDecimation;
+		OG.SourceStrandCurveCount = G.SourceStrandCurveCount;
+		OG.SimGuideCurveCount = G.SimGuideCurveCount;
+		OG.SimGuideVertexCount = G.SimGuideVertexCount;
+		OG.bHasVisibleCardsLod = G.bHasVisibleCardsLod;
+		OG.bGlobalInterpolationEnabled = G.bGlobalInterpolationEnabled;
+		OG.MinRbfSampleCount = G.MinRbfSampleCount;
+		OG.MinRbfThicknessCm = G.MinRbfThicknessCm;
+		OG.CardGuideCount = G.CardGuideCount;
+		OG.DistinctCardSimCurveCount = G.DistinctCardSimCurveCount;
+		OG.bCollapsedByDecimation = G.bCollapsedByDecimation;
+		OG.bDegenerateRbf = G.bDegenerateRbf;
+		OG.bSingleGuideBottleneck = G.bSingleGuideBottleneck;
+		Out.Groups.Add(MoveTemp(OG));
+	}
+	Out.DiagnosticStripPngPath = In.DiagnosticStripPngPath;
+	Out.SummaryLog = In.SummaryLog;
+	return Out;
+}
+
+FADOGroomBindingAutoFixReport UAgentDataOpticsSubsystem::AutoFixMetaHumanMediumGroomCardBinding(
+	UPrimitiveComponent* GroomComponent,
+	bool bRestoreDecimationOnGeneratedGuideGroups,
+	bool bDisableGlobalInterpFallbackIfNoHairDesc,
+	bool bRebuildBindingSynchronously,
+	bool bSaveModifiedAssets)
+{
+	FADOGroomBindingAutoFixReport Out;
+	const ADO_NS::FGroomBindingAutoFixReport In = ADO_NS::AutoFixMetaHumanMediumGroomCardBinding(
+		GroomComponent,
+		bRestoreDecimationOnGeneratedGuideGroups,
+		bDisableGlobalInterpFallbackIfNoHairDesc,
+		bRebuildBindingSynchronously,
+		bSaveModifiedAssets);
+	Out.bSuccess = In.bSuccess;
+	Out.FixedGroupCount = In.FixedGroupCount;
+	Out.bDisabledGlobalInterpFallback = In.bDisabledGlobalInterpFallback;
+	Out.bRebuiltBinding = In.bRebuiltBinding;
+	Out.bSavedAssets = In.bSavedAssets;
+	Out.BeforeMinSimGuides = In.BeforeMinSimGuides;
+	Out.AfterMinSimGuides = In.AfterMinSimGuides;
+	Out.BeforeMinRbfSamples = In.BeforeMinRbfSamples;
+	Out.AfterMinRbfSamples = In.AfterMinRbfSamples;
+	Out.SummaryLog = In.SummaryLog;
+	return Out;
+}
+
+FADOMetaHumanFaceBodyPoseDriftReport UAgentDataOpticsSubsystem::AuditMetaHumanFaceBodyPoseDrift(
+	USkeletalMeshComponent* BodyComponent,
+	USkeletalMeshComponent* FaceComponent,
+	float MaxAllowedHeadShiftMm,
+	float MaxAllowedHeadRotDriftDeg,
+	const FString& OptionalDiagnosticStripPngPath,
+	int32 Resolution)
+{
+	FADOMetaHumanFaceBodyPoseDriftReport Out;
+#if ADO_WITH_POSE_INTEGRITY
+	const ADO_NS::FMetaHumanFaceBodyPoseDriftReport In = ADO_NS::AuditMetaHumanFaceBodyPoseDrift(
+		BodyComponent,
+		FaceComponent,
+		MaxAllowedHeadShiftMm,
+		MaxAllowedHeadRotDriftDeg,
+		OptionalDiagnosticStripPngPath,
+		Resolution);
+	Out.BodyName = In.BodyName;
+	Out.FaceName = In.FaceName;
+	Out.bPassed = In.bPassed;
+	Out.bUsedHardwareRhi = In.bUsedHardwareRhi;
+	Out.bFaceAttachedToBody = In.bFaceAttachedToBody;
+	Out.bFaceRunsCopyPoseFromParent = In.bFaceRunsCopyPoseFromParent;
+	Out.bFaceRunsRigLogic = In.bFaceRunsRigLogic;
+	Out.SharedStructuralBoneCount = In.SharedStructuralBoneCount;
+	Out.RefSkeletonHeadDeltaMm = In.RefSkeletonHeadDeltaMm;
+	Out.RefSkeletonHeadRotDeltaDeg = In.RefSkeletonHeadRotDeltaDeg;
+	Out.MaxSharedRefBoneDeltaMm = In.MaxSharedRefBoneDeltaMm;
+	Out.WorstSharedRefBoneName = In.WorstSharedRefBoneName;
+	Out.MaxRbfDriverNeutralRotDeltaDeg = In.MaxRbfDriverNeutralRotDeltaDeg;
+	Out.LiveHeadShiftFromDnaRefMm = In.LiveHeadShiftFromDnaRefMm;
+	Out.LiveHeadRotShiftFromDnaRefDeg = In.LiveHeadRotShiftFromDnaRefDeg;
+	Out.LiveHeadMatchToBodyMm = In.LiveHeadMatchToBodyMm;
+	Out.LiveNeckShearMm = In.LiveNeckShearMm;
+	Out.FailureCodes = In.FailureCodes;
+	Out.DiagnosticStripPngPath = In.DiagnosticStripPngPath;
+	Out.SummaryLog = In.SummaryLog;
+#else
+	Out.SummaryLog = TEXT("[AgentDataOptics — FaceBodyPoseDrift] Disabled (ADO_WITH_POSE_INTEGRITY=0).");
+#endif
+	return Out;
+}
+
+FADOMetaHumanWholeRigHeadPoseFixReport UAgentDataOpticsSubsystem::AutoFixMetaHumanWholeRigHeadPose(
+	USkeletalMeshComponent* BodyComponent,
+	USkeletalMeshComponent* FaceComponent,
+	bool bClearCopyPoseMainAnimBp,
+	bool bReinitFaceAnimation)
+{
+	FADOMetaHumanWholeRigHeadPoseFixReport Out;
+#if ADO_WITH_POSE_INTEGRITY
+	const ADO_NS::FMetaHumanWholeRigHeadPoseFixReport In = ADO_NS::AutoFixMetaHumanWholeRigHeadPose(
+		BodyComponent,
+		FaceComponent,
+		bClearCopyPoseMainAnimBp,
+		bReinitFaceAnimation);
+	Out.bSuccess = In.bSuccess;
+	Out.bDetachedFaceFromBody = In.bDetachedFaceFromBody;
+	Out.bClearedCopyPoseMainAnimBp = In.bClearedCopyPoseMainAnimBp;
+	Out.bReinitializedFaceAnim = In.bReinitializedFaceAnim;
+	Out.BeforeHeadShiftMm = In.BeforeHeadShiftMm;
+	Out.AfterHeadShiftMm = In.AfterHeadShiftMm;
+	Out.BeforeNeckShearMm = In.BeforeNeckShearMm;
+	Out.AfterNeckShearMm = In.AfterNeckShearMm;
+	Out.SummaryLog = In.SummaryLog;
+#else
+	Out.SummaryLog = TEXT("[AgentDataOptics — WholeRigHeadPoseFix] Disabled (ADO_WITH_POSE_INTEGRITY=0).");
+#endif
+	return Out;
+}
+
+FADOUafMetaHumanEditorPoseReport UAgentDataOpticsSubsystem::AuditUafMetaHumanEditorPose(
+	AActor* TargetActor,
+	float MaxAllowedFaceDriftMm,
+	float MaxAllowedHeadNeckDesyncMm)
+{
+	FADOUafMetaHumanEditorPoseReport Out;
+#if ADO_WITH_POSE_INTEGRITY
+	const ADO_NS::FUafMetaHumanEditorPoseReport In = ADO_NS::AuditUafMetaHumanEditorPose(
+		TargetActor,
+		MaxAllowedFaceDriftMm,
+		MaxAllowedHeadNeckDesyncMm);
+	Out.ActorName = In.ActorName;
+	Out.BodyComponentName = In.BodyComponentName;
+	Out.FaceComponentName = In.FaceComponentName;
+	Out.UafComponentName = In.UafComponentName;
+	Out.bPassed = In.bPassed;
+	Out.bUsedHardwareRhi = In.bUsedHardwareRhi;
+	Out.bHasUafComponent = In.bHasUafComponent;
+	Out.bFaceEnableAnimation = In.bFaceEnableAnimation;
+	Out.bFaceHasLegacyPostProcessAnimBp = In.bFaceHasLegacyPostProcessAnimBp;
+	Out.bFaceHasUafPostProcessUserData = In.bFaceHasUafPostProcessUserData;
+	Out.bFaceHasValidBoneTransform = In.bFaceHasValidBoneTransform;
+	Out.bBodyHasValidBoneTransform = In.bBodyHasValidBoneTransform;
+	Out.FaceNeutralMaxDriftMm = In.FaceNeutralMaxDriftMm;
+	Out.HeadNeckDesyncMm = In.HeadNeckDesyncMm;
+	Out.bHasUnboundEditorMeshVars = In.bHasUnboundEditorMeshVars;
+	Out.bHasStaleOverrideVariablesPath = In.bHasStaleOverrideVariablesPath;
+	Out.bHasMissingControlRigRefPoseSync = In.bHasMissingControlRigRefPoseSync;
+	Out.DiagnosticNotes = In.DiagnosticNotes;
+	Out.FailureCodes = In.FailureCodes;
+	Out.SummaryLog = In.SummaryLog;
+#else
+	Out.SummaryLog = TEXT("[AgentDataOptics — UafEditorPose] Disabled (ADO_WITH_POSE_INTEGRITY=0).");
+#endif
+	return Out;
+}
+
+FADOUafMetaHumanEditorPoseFixReport UAgentDataOpticsSubsystem::AutoFixUafMetaHumanEditorPose(
+	AActor* TargetActor,
+	bool bAlignFaceStructuralBonesToBody,
+	bool bTryBindUafMeshVariables)
+{
+	FADOUafMetaHumanEditorPoseFixReport Out;
+#if ADO_WITH_POSE_INTEGRITY
+	const ADO_NS::FUafMetaHumanEditorPoseFixReport In = ADO_NS::AutoFixUafMetaHumanEditorPose(
+		TargetActor,
+		bAlignFaceStructuralBonesToBody,
+		bTryBindUafMeshVariables);
+	Out.bSuccess = In.bSuccess;
+	Out.bFinalizedFaceBoneTransforms = In.bFinalizedFaceBoneTransforms;
+	Out.bFinalizedBodyBoneTransforms = In.bFinalizedBodyBoneTransforms;
+	Out.bAlignedFaceStructuralBones = In.bAlignedFaceStructuralBones;
+	Out.bBoundUafVariables = In.bBoundUafVariables;
+	Out.BeforeFaceNeutralMaxDriftMm = In.BeforeFaceNeutralMaxDriftMm;
+	Out.AfterFaceNeutralMaxDriftMm = In.AfterFaceNeutralMaxDriftMm;
+	Out.BeforeHeadNeckDesyncMm = In.BeforeHeadNeckDesyncMm;
+	Out.AfterHeadNeckDesyncMm = In.AfterHeadNeckDesyncMm;
+	Out.SummaryLog = In.SummaryLog;
+#else
+	Out.SummaryLog = TEXT("[AgentDataOptics — UafEditorPoseFix] Disabled (ADO_WITH_POSE_INTEGRITY=0).");
+#endif
+	return Out;
+}
+
+FADOSkeletalBoneStretchReport UAgentDataOpticsSubsystem::AuditSkeletalBoneStretchAndProportions(
+	USkeletalMeshComponent* TargetComponent,
+	float MaxAllowedStretchRatio,
+	float MinAllowedCompressionRatio,
+	float MinBoneLengthCm,
+	const FString& OptionalIgnoreBoneSubstringsCsv)
+{
+	FADOSkeletalBoneStretchReport Out;
+#if ADO_WITH_POSE_INTEGRITY
+	TArray<FName> ParsedIgnoreSubstrings;
+	if (!OptionalIgnoreBoneSubstringsCsv.IsEmpty())
+	{
+		TArray<FString> Tokens;
+		OptionalIgnoreBoneSubstringsCsv.ParseIntoArray(Tokens, TEXT(","), true);
+		for (FString& Tok : Tokens)
+		{
+			Tok.TrimStartAndEndInline();
+			if (!Tok.IsEmpty())
+			{
+				ParsedIgnoreSubstrings.AddUnique(FName(*Tok));
+			}
+		}
+	}
+	const ADO_NS::FSkeletalBoneStretchReport In = ADO_NS::AuditSkeletalBoneStretchAndProportions(
+		TargetComponent,
+		MaxAllowedStretchRatio,
+		MinAllowedCompressionRatio,
+		MinBoneLengthCm,
+		ParsedIgnoreSubstrings);
+	Out.ComponentName = In.ComponentName;
+	Out.MeshName = In.MeshName;
+	Out.bPassed = In.bPassed;
+	Out.EvaluatedBoneCount = In.EvaluatedBoneCount;
+	Out.MaxBoneStretchRatio = In.MaxBoneStretchRatio;
+	Out.MinBoneCompressionRatio = In.MinBoneCompressionRatio;
+	Out.WorstBoneName = In.WorstBoneName;
+	Out.WorstRestLengthCm = In.WorstRestLengthCm;
+	Out.WorstEvaluatedLengthCm = In.WorstEvaluatedLengthCm;
+	Out.StretchedBoneSummaries = In.StretchedBoneSummaries;
+	Out.FailureCode = In.FailureCode;
+	Out.SummaryLog = In.SummaryLog;
+#else
+	Out.FailureCode = TEXT("POSE_INTEGRITY_DISABLED");
+	Out.SummaryLog = TEXT("[AgentDataOptics — BoneStretch] Disabled (ADO_WITH_POSE_INTEGRITY=0).");
+#endif
+	return Out;
+}
+
 FADODestructibleValidationReport UAgentDataOpticsSubsystem::InspectDestructibleDataOptics(
 	UObject* TargetGeometryCollectionOrComponent,
 	int32 Resolution,
@@ -813,13 +1072,14 @@ FADOLumenLookdevReport UAgentDataOpticsSubsystem::RunLumenLookdevDataOptics(
 	float MaxAllowedSnowRatio,
 	float MaxAllowedHdrClipRatio,
 	float MaxAllowedGrazingGlareRatio,
-	const FString& OptionalDiagnosticStripPngPath)
+	const FString& OptionalDiagnosticStripPngPath,
+	float MaxAllowedCrushedBlackRatio)
 {
 	FADOLumenLookdevReport Out;
 #if ADO_WITH_LUMEN_LOOKDEV
 	const ADO_NS::FLumenLookdevReport In = ADO_NS::RunLumenLookdevDataOptics(
 		TargetActor, Resolution, MaxAllowedCoalRatio, MaxAllowedSnowRatio,
-		MaxAllowedHdrClipRatio, MaxAllowedGrazingGlareRatio, OptionalDiagnosticStripPngPath);
+		MaxAllowedHdrClipRatio, MaxAllowedGrazingGlareRatio, OptionalDiagnosticStripPngPath, MaxAllowedCrushedBlackRatio);
 	Out.TargetName = In.TargetName;
 	Out.bPassed = In.bPassed;
 	Out.bUsedHardwareRhi = In.bUsedHardwareRhi;
@@ -829,10 +1089,13 @@ FADOLumenLookdevReport UAgentDataOpticsSubsystem::RunLumenLookdevDataOptics(
 	Out.bDetectedHdrClipping = In.bDetectedHdrClipping;
 	Out.bDetectedGrazingFresnelGlare = In.bDetectedGrazingFresnelGlare;
 	Out.bDetectedNanOrInfFireflies = In.bDetectedNanOrInfFireflies;
+	Out.bDetectedCrushedShadows = In.bDetectedCrushedShadows;
 	Out.FailureCode = In.FailureCode;
 	Out.EvaluatedViewCount = In.EvaluatedViewCount;
 	Out.NanOrInfPixelCount = In.NanOrInfPixelCount;
 	Out.ForegroundPixelCount = In.ForegroundPixelCount;
+	Out.ShadowCastingBackdropCount = In.ShadowCastingBackdropCount;
+	Out.ShadowCastingBackdropNames = In.ShadowCastingBackdropNames;
 	Out.MeanBaseColorLuminance = In.MeanBaseColorLuminance;
 	Out.DarkCoalRatio = In.DarkCoalRatio;
 	Out.BlownSnowRatio = In.BlownSnowRatio;
@@ -1857,6 +2120,7 @@ FString UAgentDataOpticsSubsystem::GetAgentCapabilitiesJson() const
 	Slices->SetBoolField(TEXT("seam_diff"), ADO_WITH_SEAM_DIFF != 0);
 	Slices->SetBoolField(TEXT("lod_pose_parity"), ADO_WITH_LOD_POSE_PARITY != 0);
 	Slices->SetBoolField(TEXT("nanite_optics"), ADO_WITH_NANITE_OPTICS != 0);
+	Slices->SetBoolField(TEXT("pose_integrity"), ADO_WITH_POSE_INTEGRITY != 0);
 	Slices->SetBoolField(TEXT("topology_audit"), ADO_WITH_TOPOLOGY_AUDIT != 0);
 	Slices->SetBoolField(TEXT("deformation_diff"), ADO_WITH_DEFORMATION_DIFF != 0);
 	Slices->SetBoolField(TEXT("geometry_cache"), bGeoCacheActive);
@@ -1917,10 +2181,17 @@ FString UAgentDataOpticsSubsystem::GetAgentCapabilitiesJson() const
 	Lenses.Add(MakeLens(TEXT("compare_mesh_to_geometry_cache_optics"), TEXT("Live GPU mesh vs ground-truth UGeometryCache RMSE, P95, Max error (mm) & normal error (deg) for ML Deformer, MorphTarget, LOD bake & Alembic parity (opt-in: auto-activates when GeometryCache plugin is enabled)"), TEXT("mm RMSE/Max, deg normal error"), TEXT("GEOCACHE_PLUGIN_NOT_ENABLED, GEOCACHE_INVALID_OR_EMPTY, GEOCACHE_NON_FINITE_VERTICES, GEOCACHE_RMSE_EXCEEDED, GEOCACHE_MAX_ERROR_EXCEEDED")));
 	Lenses.Add(MakeLens(TEXT("compare_mesh_surface_deformation_optics"), TEXT("Pre-vs-Post surface deformation diff (denting, muscle bulge, morph sculpt): peak/P95 displacement (mm), area-weighted displaced volume (cm^3), rim normal tilt gain (deg), folded tris & pinned-border drift (mm)"), TEXT("mm displacement/drift, cm^3 volume, deg rim tilt"), TEXT("DEFORM_INVALID_INPUT, WORLD_GRID_FALLBACK_MATERIAL, DEFORM_PINNED_BORDER_DRIFT, DEFORM_FOLDED_TRIANGLES, DEFORM_NO_DISPLACEMENT_DETECTED")));
 	Lenses.Add(MakeLens(TEXT("inspect_groom_data_optics"), TEXT("Niagara HairStrands VRAM control points + differential hair pass + headgear poke-through (opt-in: auto-activates when HairStrands plugin is enabled)"), TEXT("cm step, mm poke/compression"), TEXT("Check exploded_strand_segment_count, headgear_exterior_poke_through_point_count, hair_material_valid (summary_log reports GROOM_PLUGIN_NOT_ENABLED if disabled)")));
+	Lenses.Add(MakeLens(TEXT("audit_groom_card_binding_and_rbf_health"), TEXT("Audits Medium-Quality MetaHuman Hair Cards & Groom Binding RBF health (UE 5.9 Known Issue #1): collapsed Generated guides via CurveDecimation<=0.01, degenerate/coplanar RBF samples (<4 or <0.5 cm via 3x3 Jacobi eigensolver), and >=16 Card guides bottlenecked onto 1 sim guide"), TEXT("0..1 decimation, cm RBF thickness, sample counts"), TEXT("GROOM_PLUGIN_NOT_ENABLED, GROOM_BINDING_INVALID_COMPONENT, GROOM_GENERATED_GUIDES_COLLAPSED_BY_DECIMATION, GROOM_RBF_INSUFFICIENT_OR_COPLANAR_SAMPLES, GROOM_CARDS_SINGLE_GUIDE_BOTTLENECK")));
+	Lenses.Add(MakeLens(TEXT("auto_fix_meta_human_medium_groom_card_binding"), TEXT("Stock-UE-5.9 one-call AutoFix for Medium-Quality MetaHuman Hair Cards not following head: restores CurveDecimation>=0.25 & VertexDecimation=1.0 + rebuilds binding (Path 1), or disables GlobalInterpolation on Card/Mesh LODs when HairDescription is stripped (Path 2)"), TEXT("guide & RBF sample counts"), TEXT("Returns success, fixed_group_count, disabled_global_interp_fallback, rebuilt_binding, before_min_sim_guides, after_min_sim_guides, before_min_rbf_samples, after_min_rbf_samples")));
+	Lenses.Add(MakeLens(TEXT("audit_meta_human_face_body_pose_drift"), TEXT("Audits MetaHuman Body vs Face RefSkeleton & live head/neck pose drift + CopyPoseFromMesh / RigLogic reflection wiring (UE 5.9 Known Issue #3; zero RigLogic dep)"), TEXT("mm head/bone shift & neck shear, deg rotation drift"), TEXT("HEAD_POSE_INVALID_COMPONENTS, METAHUMAN_WHOLE_RIG_HEAD_DRIVEN_BY_UNMATCHED_BODY, METAHUMAN_HEAD_BODY_REFSKELETON_MISMATCH, METAHUMAN_FACE_NECK_STRETCH_FROM_BODY_COPY, METAHUMAN_FACE_SPURIOUS_RBF_DRIVER_OFFSET")));
+	Lenses.Add(MakeLens(TEXT("auto_fix_meta_human_whole_rig_head_pose"), TEXT("Stock-UE-5.9 one-call AutoFix for Whole-Rig MetaHuman Head Pose driven by unmatched Body: detaches/re-parents Face off Body (preserving child Grooms), clears CopyPoseFromMesh main AnimBP, re-initializes Face back to neutral DNA RefPose"), TEXT("mm before/after head shift & neck shear"), TEXT("Returns success, detached_face_from_body, cleared_copy_pose_main_anim_bp, reinitialized_face_anim, before_head_shift_mm, after_head_shift_mm")));
+	Lenses.Add(MakeLens(TEXT("audit_uaf_meta_human_editor_pose"), TEXT("Zero-link reflection audit for UE 5.9 UAF / AnimNext MetaHuman Face deformation on Editor drop (Known Issue #2): bEnableAnimation, UAF UAssetUserData, bHasValidBoneTransform flag, neutral FACIAL_* drift, Body<->Face neck desync, unbound mesh vars, stale /MetaHumanCharacter/Animation/UAF/ override paths & ControlRig RefPose sync"), TEXT("mm face drift & head/neck desync"), TEXT("UAF_METAHUMAN_INVALID_ACTOR, UAF_FACE_INVALID_BONE_TRANSFORM_FLAG, UAF_METAHUMAN_FACE_EDITOR_POSE_DEFORMED, UAF_METAHUMAN_BODY_FACE_NECK_DESYNC, UAF_METAHUMAN_UNBOUND_EDITOR_MESH_VARS, UAF_METAHUMAN_STALE_OVERRIDE_VARIABLES_PATH, UAF_CONTROLRIG_MISSING_REFPOSE_SYNC")));
+	Lenses.Add(MakeLens(TEXT("auto_fix_uaf_meta_human_editor_pose"), TEXT("Stock-UE-5.9 one-call AutoFix for UAF MetaHuman Editor pose deformation: finalizes Face & Body bone transforms, aligns Face structural bones to Body while preserving neutral DNA FACIAL_* joints, and safely binds unbound UAF mesh vars via reflection"), TEXT("mm before/after face drift & desync"), TEXT("Returns success, finalized_face_bone_transforms, finalized_body_bone_transforms, aligned_face_structural_bones, bound_uaf_variables")));
+	Lenses.Add(MakeLens(TEXT("audit_skeletal_bone_stretch_and_proportions"), TEXT("Compares live evaluated bone-to-parent segment lengths vs RefSkeleton bind lengths to catch ControlRig / Preview stretched or compressed limbs (UE 5.9 Known Issue #4)"), TEXT("length ratio (1.0=bind), cm segment lengths"), TEXT("SKELETAL_BONE_STRETCH_INVALID_COMPONENT, SKELETAL_POSE_BONE_STRETCH_DETECTED, SKELETAL_POSE_BONE_COMPRESSION_DETECTED")));
 	Lenses.Add(MakeLens(TEXT("inspect_destructible_data_optics"), TEXT("GeometryCollection intact RootProxy pinhole, depth pop & internal fracture fallback material check"), TEXT("mm pop, cm dispersion"), TEXT("Check success, intact_root_proxy_pinhole_pixels, root_proxy_to_collection_surface_pop_mm, internal_fracture_face_fallback_detected, fallback_material_detected")));
 	Lenses.Add(MakeLens(TEXT("run_level_grounding_data_optics"), TEXT("Multi-footprint raycast + software triangle fallback detecting floating, sunk, or unsupported props"), TEXT("mm gap (+ floating, - sunk), deg slope"), TEXT("Check passed, floating_actor_count, sunk_actor_count, unsupported_actor_count, worst_floating_gap_mm, worst_sunk_depth_mm, worst_actor_name")));
 	Lenses.Add(MakeLens(TEXT("run_locomotion_vat_data_optics"), TEXT("Per-foot planted stance skate (foot_l/foot_r bones or L/R clusters), frozen motion & skinning/VAT spikes"), TEXT("cm disp, mm jump, cm/s foot slide"), TEXT("SKINNING_OR_VAT_SPIKE_EXPLOSION, FROZEN_LOCOMOTION_OR_VAT, FOOT_SKATE_SLIP")));
-	Lenses.Add(MakeLens(TEXT("run_lumen_lookdev_data_optics"), TEXT("4-angle polar-included orbit (0/120/240 deg + Overhead -65 deg) HDR NaN fireflies, coal/snow albedo traps, HDR clipping & grazing Fresnel glare with worst-view surfacing"), TEXT("0..1 ratios, EV dynamic range"), TEXT("LUMEN_CAPTURE_FAILED, LUMEN_NO_FOREGROUND_PIXELS, LUMEN_NAN_OR_INF_FIREFLIES, WORLD_GRID_FALLBACK_MATERIAL, LUMEN_GRAZING_FRESNEL_GLARE, LUMEN_HDR_HIGHLIGHT_CLIPPING, LUMEN_COAL_ALBEDO_TRAP, LUMEN_SNOW_ALBEDO_TRAP")));
+	Lenses.Add(MakeLens(TEXT("run_lumen_lookdev_data_optics"), TEXT("4-angle polar-included orbit (0/120/240 deg + Overhead -65 deg) HDR NaN fireflies, coal/snow albedo traps, HDR clipping, grazing Fresnel glare, optional crushed-shadow darkening bound, and nearby unlit/image-plane backdrop CastShadow/DFAO audit (UE 5.9 Known Issue #5)"), TEXT("0..1 ratios, EV dynamic range, backdrop count"), TEXT("LUMEN_CAPTURE_FAILED, LUMEN_NO_FOREGROUND_PIXELS, LUMEN_NAN_OR_INF_FIREFLIES, WORLD_GRID_FALLBACK_MATERIAL, LOOKDEV_UNLIT_BACKDROP_CASTS_SHADOW_OR_DFAO, LUMEN_CRUSHED_SHADOWS_DARKENING, LUMEN_GRAZING_FRESNEL_GLARE, LUMEN_HDR_HIGHLIGHT_CLIPPING, LUMEN_COAL_ALBEDO_TRAP, LUMEN_SNOW_ALBEDO_TRAP")));
 	Lenses.Add(MakeLens(TEXT("run_umg_hud_png_data_optics"), TEXT("Ultrawide 32:9 centered 16:9 safe-zone, Snow/Dungeon WCAG, local internal panel-vs-text WCAG p10 & hover jitter"), TEXT("px shift, 0..1 leak ratio, WCAG ratio"), TEXT("HUD_PNG_LOAD_FAILED, HUD_HOVER_PNG_LOAD_FAILED, HUD_HOVER_DIMENSION_MISMATCH, HUD_EMPTY_TRANSPARENT_CANVAS, ULTRAWIDE_OUTER_WING_SAFEZONE_LEAK, HUD_HOVER_LAYOUT_JITTER, HUD_LOW_INTERNAL_TEXT_CONTRAST, HUD_LOW_WCAG_CONTRAST")));
 	Lenses.Add(MakeLens(TEXT("run_umg_widget_data_optics"), TEXT("Live offscreen FWidgetRenderer capture of any UWidget (UUserWidget, UCanvasPanel, UBorder, etc.) -> full UMG/HUD optics check (requires hardware RHI + initialized Slate)"), TEXT("px width/height, WCAG ratio"), TEXT("HUD_NULL_WIDGET, HUD_REQUIRES_HARDWARE_RHI, HUD_REQUIRES_SLATE_APPLICATION, HUD_RENDER_TARGET_FAILED, HUD_READBACK_FAILED, HUD_EMPTY_TRANSPARENT_CANVAS, ULTRAWIDE_OUTER_WING_SAFEZONE_LEAK, HUD_LOW_INTERNAL_TEXT_CONTRAST, HUD_LOW_WCAG_CONTRAST")));
 	Lenses.Add(MakeLens(TEXT("run_niagara_vfx_data_optics"), TEXT("Differential HDR VFX visible vs hidden audit (NaN shader explosions, bounds blowouts, dead emitters, bloom)"), TEXT("cm bounds, linear HDR lum"), TEXT("VFX_CAPTURE_FAILED, VFX_NAN_OR_INF_SHADER_EXPLOSION, VFX_BOUNDS_EXPLOSION, VFX_INVISIBLE_OR_DEAD_EMITTER, VFX_HDR_BLOOM_BLOWOUT, VFX_NIAGARA_DISABLED_IN_COMMANDLET")));
@@ -1961,8 +2232,12 @@ FString UAgentDataOpticsSubsystem::GetAgentQuickstartGuide() const
 		TEXT("   - `ado.audit_meta_human_baked_texture_seams(body_comp, face_comp)` & `ado.auto_fix_meta_human_baked_texture_seams(body_comp, face_comp)` (UV-gutter dilation + BentNormal/MaterialAO/MicroSkinTiling parity; PR #15584)\n")
 		TEXT("   - `ado.audit_skeletal_mesh_lod_pose_parity(body_comp, anim_seq, 0.0)` & `ado.auto_fix_meta_human_breast_lod_parity(body_comp)` (MetaHuman breast LOD drift fix; PR #15585)\n")
 		TEXT("   - `ado.audit_nanite_assembly_and_shadow_visibility(world_or_actor_or_mesh)` (negative-scale Nanite Assembly PR #15583 + hidden-shadow VSM drop PR #15582)\n")
+		TEXT("   - `ado.audit_groom_card_binding_and_rbf_health(groom_comp)` & `ado.auto_fix_meta_human_medium_groom_card_binding(groom_comp)` (Medium-quality MetaHuman card groom RBF & decimation fix; UE 5.9 Known Issue #1)\n")
+		TEXT("   - `ado.audit_meta_human_face_body_pose_drift(body_comp, face_comp)` & `ado.auto_fix_meta_human_whole_rig_head_pose(body_comp, face_comp)` (Whole-rig head pose driven by unmatched body fix; UE 5.9 Known Issue #3)\n")
+		TEXT("   - `ado.audit_uaf_meta_human_editor_pose(actor)` & `ado.auto_fix_uaf_meta_human_editor_pose(actor)` (UAF MetaHuman Face editor-drop pose & bone-transform finalization fix; UE 5.9 Known Issue #2)\n")
+		TEXT("   - `ado.audit_skeletal_bone_stretch_and_proportions(skel_comp, 1.05, 0.95)` (ControlRig/Preview stretched limb detector; UE 5.9 Known Issue #4)\n")
 		TEXT("   - `ado.run_locomotion_vat_data_optics(skel_comp, anim_seq)`\n")
-		TEXT("   - `ado.run_lumen_lookdev_data_optics(actor)` (4-angle polar orbit incl. Overhead -65 deg + NaN firefly check)\n")
+		TEXT("   - `ado.run_lumen_lookdev_data_optics(actor)` (4-angle polar orbit + NaN firefly + unlit backdrop CastShadow/DFAO leak + optional crushed-shadow darkening bound; UE 5.9 Known Issue #5)\n")
 		TEXT("   - `ado.run_umg_widget_data_optics(widget, 3840, 1080)` or `ado.run_umg_hud_png_data_optics(png_path)`\n")
 		TEXT("   - `ado.run_niagara_vfx_data_optics(vfx_comp)`\n")
 		TEXT("Note: UE Python strips leading 'b' from BOTH C++ bool properties (`bPassed` -> `passed`) and bool parameters (`bSaveModifiedAssets` -> `save_modified_assets`). Always pass forward slashes in `-script=\"C:/.../script.py\"`."),

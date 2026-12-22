@@ -23,4 +23,18 @@ namespace ADO_NS
 		UPrimitiveComponent* OptionalHeadgearComponent = nullptr,
 		int32 Resolution = 384,
 		const FString& OptionalDiagnosticStripPngPath = TEXT(""));
+
+	ADO_API FGroomBindingAuditReport AuditGroomCardBindingAndRbfHealth(
+		UPrimitiveComponent* GroomComponent,
+		float MinRequiredRbfSamples = 4.0f,
+		float MinRbfNonCoplanarThicknessCm = 0.5f,
+		const FString& OptionalDiagnosticStripPngPath = TEXT(""),
+		int32 Resolution = 384);
+
+	ADO_API FGroomBindingAutoFixReport AutoFixMetaHumanMediumGroomCardBinding(
+		UPrimitiveComponent* GroomComponent,
+		bool bRestoreDecimationOnGeneratedGuideGroups = true,
+		bool bDisableGlobalInterpFallbackIfNoHairDesc = true,
+		bool bRebuildBindingSynchronously = true,
+		bool bSaveModifiedAssets = false);
 }

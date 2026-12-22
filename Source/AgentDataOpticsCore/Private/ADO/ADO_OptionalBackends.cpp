@@ -22,7 +22,11 @@ namespace ADO_NS
 		FWriteScopeLock Lock(OptionalBackendsInternal::GBackendLock);
 		OptionalBackendsInternal::GGroomHooks = Hooks;
 		OptionalBackendsInternal::bHasGroomHooks =
-			(Hooks.InspectGroom != nullptr || Hooks.ReadStrands != nullptr || Hooks.InspectGroomAsset != nullptr);
+			(Hooks.InspectGroom != nullptr ||
+			 Hooks.ReadStrands != nullptr ||
+			 Hooks.InspectGroomAsset != nullptr ||
+			 Hooks.AuditGroomCardBindingAndRbfHealth != nullptr ||
+			 Hooks.AutoFixMetaHumanMediumGroomCardBinding != nullptr);
 	}
 
 	void UnregisterGroomBackend()

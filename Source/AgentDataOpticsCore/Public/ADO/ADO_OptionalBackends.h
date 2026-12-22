@@ -35,9 +35,25 @@ namespace ADO_NS
 			TArray<FName>& OutMaterialSlotNames,
 			TArray<FString>& OutFallbackMaterialSlotNames);
 
+		using FAuditGroomBindingFn = FGroomBindingAuditReport(*)(
+			UPrimitiveComponent* GroomComponent,
+			float MinRequiredRbfSamples,
+			float MinRbfNonCoplanarThicknessCm,
+			const FString& OptionalDiagnosticStripPngPath,
+			int32 Resolution);
+
+		using FAutoFixGroomBindingFn = FGroomBindingAutoFixReport(*)(
+			UPrimitiveComponent* GroomComponent,
+			bool bRestoreDecimationOnGeneratedGuideGroups,
+			bool bDisableGlobalInterpFallbackIfNoHairDesc,
+			bool bRebuildBindingSynchronously,
+			bool bSaveModifiedAssets);
+
 		FInspectGroomFn InspectGroom = nullptr;
 		FReadGroomStrandsFn ReadStrands = nullptr;
 		FInspectGroomAssetFn InspectGroomAsset = nullptr;
+		FAuditGroomBindingFn AuditGroomCardBindingAndRbfHealth = nullptr;
+		FAutoFixGroomBindingFn AutoFixMetaHumanMediumGroomCardBinding = nullptr;
 	};
 
 	struct FGeoCacheBackendHooks
