@@ -14,10 +14,15 @@ namespace ADO_NS
 {
 	namespace UmgHudInternal
 	{
+		float SrgbFloatToLinear(float V)
+		{
+			const float Clamped = FMath::Clamp(V, 0.0f, 1.0f);
+			return (Clamped <= 0.04045f) ? (Clamped / 12.92f) : FMath::Pow((Clamped + 0.055f) / 1.055f, 2.4f);
+		}
+
 		float SrgbByteToLinear(uint8 C)
 		{
-			const float V = static_cast<float>(C) / 255.0f;
-			return (V <= 0.04045f) ? (V / 12.92f) : FMath::Pow((V + 0.055f) / 1.055f, 2.4f);
+			return SrgbFloatToLinear(static_cast<float>(C) / 255.0f);
 		}
 
 		float WcagRelativeLuminance(const FLinearColor& Lin)
@@ -104,38 +109,29 @@ namespace ADO_NS
 					++Report.OuterWingLeakPixelCount;
 				}
 
-				const FLinearColor RawLin(
-					UmgHudInternal::SrgbByteToLinear(Px.R),
-					UmgHudInternal::SrgbByteToLinear(Px.G),
-					UmgHudInternal::SrgbByteToLinear(Px.B),
-					1.0f);
-				FLinearColor StraightFg = RawLin;
-				FLinearColor CompSnow;
-				FLinearColor CompDungeon;
+				FLinearColor StraightFg;
 				if (bPremultipliedAlpha)
 				{
 					const float InvA = (Alpha > 1.0e-4f) ? (1.0f / Alpha) : 1.0f;
+					const float StraightSrgbR = FMath::Clamp((static_cast<float>(Px.R) / 255.0f) * InvA, 0.0f, 1.0f);
+					const float StraightSrgbG = FMath::Clamp((static_cast<float>(Px.G) / 255.0f) * InvA, 0.0f, 1.0f);
+					const float StraightSrgbB = FMath::Clamp((static_cast<float>(Px.B) / 255.0f) * InvA, 0.0f, 1.0f);
 					StraightFg = FLinearColor(
-						FMath::Clamp(RawLin.R * InvA, 0.0f, 1.0f),
-						FMath::Clamp(RawLin.G * InvA, 0.0f, 1.0f),
-						FMath::Clamp(RawLin.B * InvA, 0.0f, 1.0f),
-						1.0f);
-					CompSnow = FLinearColor(
-						FMath::Clamp(RawLin.R + SnowBg.R * (1.0f - Alpha), 0.0f, 1.0f),
-						FMath::Clamp(RawLin.G + SnowBg.G * (1.0f - Alpha), 0.0f, 1.0f),
-						FMath::Clamp(RawLin.B + SnowBg.B * (1.0f - Alpha), 0.0f, 1.0f),
-						1.0f);
-					CompDungeon = FLinearColor(
-						FMath::Clamp(RawLin.R + DungeonBg.R * (1.0f - Alpha), 0.0f, 1.0f),
-						FMath::Clamp(RawLin.G + DungeonBg.G * (1.0f - Alpha), 0.0f, 1.0f),
-						FMath::Clamp(RawLin.B + DungeonBg.B * (1.0f - Alpha), 0.0f, 1.0f),
+						UmgHudInternal::SrgbFloatToLinear(StraightSrgbR),
+						UmgHudInternal::SrgbFloatToLinear(StraightSrgbG),
+						UmgHudInternal::SrgbFloatToLinear(StraightSrgbB),
 						1.0f);
 				}
 				else
 				{
-					CompSnow = StraightFg * Alpha + SnowBg * (1.0f - Alpha);
-					CompDungeon = StraightFg * Alpha + DungeonBg * (1.0f - Alpha);
+					StraightFg = FLinearColor(
+						UmgHudInternal::SrgbByteToLinear(Px.R),
+						UmgHudInternal::SrgbByteToLinear(Px.G),
+						UmgHudInternal::SrgbByteToLinear(Px.B),
+						1.0f);
 				}
+				const FLinearColor CompSnow = StraightFg * Alpha + SnowBg * (1.0f - Alpha);
+				const FLinearColor CompDungeon = StraightFg * Alpha + DungeonBg * (1.0f - Alpha);
 
 				if (Px.A >= 200)
 				{
@@ -191,7 +187,8 @@ namespace ADO_NS
 					const float LUp = PixLum[(y - 1) * Width + x];
 					const float LDown = PixLum[(y + 1) * Width + x];
 					const float LapMag = FMath::Abs(4.0f * C - LLeft - LRight - LUp - LDown);
-					if (LapMag < 0.008f) continue;
+					const float RelLap = LapMag / (C + 0.05f);
+					if (RelLap < 0.04f) continue;
 
 					bool bAllOpaque7 = true;
 					float MinL = C, MaxL = C;
@@ -236,16 +233,19 @@ namespace ADO_NS
 					const int32 Idx = y * Width + x;
 					const FColor& A = RgbaPixels[Idx];
 					const FColor& B = (*OptionalHoverPixels)[Idx];
-					if (A.A >= 20 || B.A >= 20) ++UnionActivePx;
+					if (A.A >= 20 || B.A >= 20)
+					{
+						++UnionActivePx;
+						const int32 Delta = FMath::Abs(int32(A.R) - int32(B.R)) + FMath::Abs(int32(A.G) - int32(B.G)) +
+							FMath::Abs(int32(A.B) - int32(B.B)) + FMath::Abs(int32(A.A) - int32(B.A));
+						if (Delta > 24) ++DiffPx;
+					}
 					if (B.A >= 20)
 					{
 						HovCx += static_cast<double>(x);
 						HovCy += static_cast<double>(y);
 						HovWeight += 1.0;
 					}
-					const int32 Delta = FMath::Abs(int32(A.R) - int32(B.R)) + FMath::Abs(int32(A.G) - int32(B.G)) +
-						FMath::Abs(int32(A.B) - int32(B.B)) + FMath::Abs(int32(A.A) - int32(B.A));
-					if (Delta > 24) ++DiffPx;
 				}
 			}
 			Report.HoverPixelDiffRatio = (UnionActivePx > 0) ? FMath::Clamp(static_cast<float>(DiffPx) / static_cast<float>(UnionActivePx), 0.0f, 1.0f) : 0.0f;

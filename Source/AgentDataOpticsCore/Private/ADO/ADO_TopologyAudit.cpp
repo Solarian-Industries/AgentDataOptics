@@ -52,13 +52,34 @@ namespace ADO_NS
 {
 	namespace TopologyAuditInternal
 	{
+		static bool IsIsmPoolManagedComponent(const UPrimitiveComponent* Prim)
+		{
+			if (!Prim) return false;
+			static const FName NameIsmPoolComp(TEXT("ISMPoolComponent"));
+			static const FName NameGcIsmPoolComp(TEXT("GeometryCollectionISMPoolComponent"));
+			static const FName NameGcIsmPoolRenderer(TEXT("GeometryCollectionISMPoolRenderer"));
+			for (const UObject* CurOuter = Prim->GetOuter(); CurOuter != nullptr; CurOuter = CurOuter->GetOuter())
+			{
+				for (const UStruct* Cls = CurOuter->GetClass(); Cls != nullptr; Cls = Cls->GetSuperStruct())
+				{
+					const FName ClsName = Cls->GetFName();
+					if (ClsName == NameIsmPoolComp || ClsName == NameGcIsmPoolComp || ClsName == NameGcIsmPoolRenderer)
+					{
+						return true;
+					}
+				}
+			}
+			return false;
+		}
+
 		static FIntVector Quantize3DCell(const FVector3f& P, float CellSizeCm)
 		{
+			if (P.ContainsNaN()) return FIntVector::ZeroValue;
 			const float Inv = 1.0f / FMath::Max(CellSizeCm, 1.0e-4f);
 			return FIntVector(
-				FMath::FloorToInt(P.X * Inv),
-				FMath::FloorToInt(P.Y * Inv),
-				FMath::FloorToInt(P.Z * Inv));
+				FMath::FloorToInt32(P.X * Inv),
+				FMath::FloorToInt32(P.Y * Inv),
+				FMath::FloorToInt32(P.Z * Inv));
 		}
 
 		static void BuildPositionWeldedVertexEquivalence(
@@ -76,29 +97,109 @@ namespace ADO_NS
 			const float SafeTol = FMath::Max(WeldToleranceCm, 0.005f);
 			const float TolSq = SafeTol * SafeTol;
 
-			TMap<FIntVector, TArray<int32>> Grid;
+			// Restrict position welding & unwelded-seam counting to vertices on topological open borders
+			// (< 2 incident triangles/polygons; using triangles avoids internal quad diagonals counting as open borders)
+			// and cap weld radius by 35% of the shortest incident edge length so fine open-border corners
+			// (e.g., 0.3 mm grid/hem corners whose diagonal is 0.424 mm < 0.45 mm) are never falsely welded.
+			TBitArray<> IsOpenBorderVert(false, MaxVID);
+			TArray<float> MinIncidentEdgeLenSq;
+			MinIncidentEdgeLenSq.Init(FLT_MAX, MaxVID);
+			for (const FEdgeID EID : MD.Edges().GetElementIDs())
+			{
+				const TArrayView<const FVertexID> EdgeVerts = MD.GetEdgeVertices(EID);
+				if (EdgeVerts.Num() >= 2)
+				{
+					const int32 V0Idx = EdgeVerts[0].GetValue();
+					const int32 V1Idx = EdgeVerts[1].GetValue();
+					const FVector3f P0 = Pos[EdgeVerts[0]] * PositionScale;
+					const FVector3f P1 = Pos[EdgeVerts[1]] * PositionScale;
+					if (!P0.ContainsNaN() && !P1.ContainsNaN())
+					{
+						const float EdgeLenSq = FVector3f::DistSquared(P0, P1);
+						if (EdgeLenSq > 1.0e-10f)
+						{
+							if (MinIncidentEdgeLenSq.IsValidIndex(V0Idx))
+							{
+								MinIncidentEdgeLenSq[V0Idx] = FMath::Min(MinIncidentEdgeLenSq[V0Idx], EdgeLenSq);
+							}
+							if (MinIncidentEdgeLenSq.IsValidIndex(V1Idx))
+							{
+								MinIncidentEdgeLenSq[V1Idx] = FMath::Min(MinIncidentEdgeLenSq[V1Idx], EdgeLenSq);
+							}
+						}
+					}
+				}
+				if (MD.GetNumEdgeConnectedTriangles(EID) < 2)
+				{
+					for (const FVertexID EV : EdgeVerts)
+					{
+						const int32 EVIdx = EV.GetValue();
+						if (IsOpenBorderVert.IsValidIndex(EVIdx))
+						{
+							IsOpenBorderVert[EVIdx] = true;
+						}
+					}
+				}
+			}
+
+			TMap<FIntVector, TArray<int32>> BorderGrid;
 			TArray<FVector3f> CanonPos;
 			for (const FVertexID VID : MD.Vertices().GetElementIDs())
 			{
 				const int32 VIdx = VID.GetValue();
 				const FVector3f P = Pos[VID] * PositionScale;
-				const FIntVector BaseCell = Quantize3DCell(P, SafeTol);
+				if (P.ContainsNaN())
+				{
+					continue;
+				}
 
 				int32 FoundCanon = INDEX_NONE;
-				for (int32 dx = -1; dx <= 1 && FoundCanon == INDEX_NONE; ++dx)
+				const bool bIsBorder = IsOpenBorderVert.IsValidIndex(VIdx) && IsOpenBorderVert[VIdx];
+				if (bIsBorder)
 				{
-					for (int32 dy = -1; dy <= 1 && FoundCanon == INDEX_NONE; ++dy)
+					const FIntVector BaseCell = Quantize3DCell(P, SafeTol);
+					for (int32 dx = -1; dx <= 1 && FoundCanon == INDEX_NONE; ++dx)
 					{
-						for (int32 dz = -1; dz <= 1 && FoundCanon == INDEX_NONE; ++dz)
+						for (int32 dy = -1; dy <= 1 && FoundCanon == INDEX_NONE; ++dy)
 						{
-							if (const TArray<int32>* Bucket = Grid.Find(BaseCell + FIntVector(dx, dy, dz)))
+							for (int32 dz = -1; dz <= 1 && FoundCanon == INDEX_NONE; ++dz)
 							{
-								for (int32 CandCanon : *Bucket)
+								if (const TArray<int32>* Bucket = BorderGrid.Find(BaseCell + FIntVector(dx, dy, dz)))
 								{
-									if (FVector3f::DistSquared(P, CanonPos[CandCanon]) <= TolSq)
+									for (int32 CandCanon : *Bucket)
 									{
-										FoundCanon = CandCanon;
-										break;
+										const float DistSq = FVector3f::DistSquared(P, CanonPos[CandCanon]);
+										if (DistSq > TolSq)
+										{
+											continue;
+										}
+										// Never merge two FVertexIDs that already share a mesh edge in MD,
+										// nor distinct corner vertices separated by > 35% of their incident edge length.
+										bool bRejectMerge = false;
+										if (const TArray<int32>* GroupVerts = OutCanonGroups.Find(CandCanon))
+										{
+											const float VMinEdgeSq = MinIncidentEdgeLenSq.IsValidIndex(VIdx) ? MinIncidentEdgeLenSq[VIdx] : FLT_MAX;
+											for (const int32 ExistingVIdx : *GroupVerts)
+											{
+												if (MD.GetVertexPairEdge(VID, FVertexID(ExistingVIdx)) != INDEX_NONE)
+												{
+													bRejectMerge = true;
+													break;
+												}
+												const float EMinEdgeSq = MinIncidentEdgeLenSq.IsValidIndex(ExistingVIdx) ? MinIncidentEdgeLenSq[ExistingVIdx] : FLT_MAX;
+												const float PairMinEdgeSq = FMath::Min(VMinEdgeSq, EMinEdgeSq);
+												if (PairMinEdgeSq < FLT_MAX * 0.5f && DistSq > (0.35f * 0.35f) * PairMinEdgeSq)
+												{
+													bRejectMerge = true;
+													break;
+												}
+											}
+										}
+										if (!bRejectMerge)
+										{
+											FoundCanon = CandCanon;
+											break;
+										}
 									}
 								}
 							}
@@ -109,7 +210,10 @@ namespace ADO_NS
 				if (FoundCanon == INDEX_NONE)
 				{
 					FoundCanon = CanonPos.Add(P);
-					Grid.FindOrAdd(BaseCell).Add(FoundCanon);
+					if (bIsBorder)
+					{
+						BorderGrid.FindOrAdd(Quantize3DCell(P, SafeTol)).Add(FoundCanon);
+					}
 				}
 				OutCanon[VIdx] = FoundCanon;
 				OutCanonGroups.FindOrAdd(FoundCanon).Add(VIdx);
@@ -242,9 +346,17 @@ namespace ADO_NS
 			MD = StaticMesh->GetMeshDescription(0);
 			Report.LodCount = StaticMesh->GetNumLODs();
 			Report.bNaniteEnabled = StaticMesh->IsNaniteEnabled();
-			for (int32 LodI = 1; LodI < StaticMesh->GetNumSourceModels(); ++LodI)
+			const bool bAutoScreenSize = StaticMesh->IsLODScreenSizeAutoComputed();
+			const FStaticMeshRenderData* RenderData = bAutoScreenSize ? StaticMesh->GetRenderData() : nullptr;
+			const int32 NumLodsToCheck = (bAutoScreenSize && RenderData)
+				? FMath::Min(StaticMesh->GetNumLODs(), MAX_STATIC_MESH_LODS)
+				: StaticMesh->GetNumSourceModels();
+			for (int32 LodI = 1; LodI < NumLodsToCheck; ++LodI)
 			{
-				if (StaticMesh->GetSourceModel(LodI).ScreenSize.Default > 0.35f)
+				const float LodScreenSize = (bAutoScreenSize && RenderData)
+					? RenderData->ScreenSize[LodI].Default
+					: StaticMesh->GetSourceModel(LodI).ScreenSize.Default;
+				if (LodScreenSize > 0.35f)
 				{
 					Report.bHasAggressiveHigherLodScreenSize = true;
 					break;
@@ -285,21 +397,29 @@ namespace ADO_NS
 		const TVertexInstanceAttributesConstRef<FVector3f> InstNorm = ConstAttrs.GetVertexInstanceNormals();
 		const TVertexInstanceAttributesConstRef<FVector2f> InstUV0 = ConstAttrs.GetVertexInstanceUVs();
 
-		// 1. UV0 morph-remap / lightmap / texture readiness check
+		// 1. UV0 morph-remap / lightmap / texture readiness check (explicitly catching NaN/Inf UVs)
+		int32 NonFiniteUV0Count = 0;
 		if (MD->Triangles().Num() > 0 && (!InstUV0.IsValid() || InstUV0.GetNumChannels() < 1))
 		{
 			Report.bHasConstantOrCollapsedUV0 = true;
 		}
 		else if (InstUV0.IsValid() && InstUV0.GetNumChannels() >= 1 && MD->Triangles().Num() > 0)
 		{
+			int32 FiniteUVCount = 0;
 			FVector2f MinUV(1.0e9f, 1.0e9f), MaxUV(-1.0e9f, -1.0e9f);
 			for (const FVertexInstanceID VIID : MD->VertexInstances().GetElementIDs())
 			{
 				const FVector2f UV = InstUV0.Get(VIID, 0);
+				if (UV.ContainsNaN())
+				{
+					++NonFiniteUV0Count;
+					continue;
+				}
+				++FiniteUVCount;
 				MinUV = MinUV.ComponentMin(UV);
 				MaxUV = MaxUV.ComponentMax(UV);
 			}
-			if ((MaxUV.X - MinUV.X) < 1.0e-4f && (MaxUV.Y - MinUV.Y) < 1.0e-4f)
+			if (NonFiniteUV0Count > 0 || FiniteUVCount == 0 || ((MaxUV.X - MinUV.X) < 1.0e-4f && (MaxUV.Y - MinUV.Y) < 1.0e-4f))
 			{
 				Report.bHasConstantOrCollapsedUV0 = true;
 			}
@@ -313,8 +433,17 @@ namespace ADO_NS
 					if ((Counter++ % Step) != 0) continue;
 					const TArrayView<const FVertexInstanceID> TI = MD->GetTriangleVertexInstances(TID);
 					if (TI.Num() < 3) continue;
-					const FVector2f A = InstUV0.Get(TI[1], 0) - InstUV0.Get(TI[0], 0);
-					const FVector2f B = InstUV0.Get(TI[2], 0) - InstUV0.Get(TI[0], 0);
+					const FVector2f UV0 = InstUV0.Get(TI[0], 0);
+					const FVector2f UV1 = InstUV0.Get(TI[1], 0);
+					const FVector2f UV2 = InstUV0.Get(TI[2], 0);
+					if (UV0.ContainsNaN() || UV1.ContainsNaN() || UV2.ContainsNaN())
+					{
+						++ZeroAreaUV;
+						++Sampled;
+						continue;
+					}
+					const FVector2f A = UV1 - UV0;
+					const FVector2f B = UV2 - UV0;
 					if (FMath::Abs(A.X * B.Y - A.Y * B.X) < 1.0e-9f) ++ZeroAreaUV;
 					++Sampled;
 				}
@@ -344,16 +473,27 @@ namespace ADO_NS
 		VertNorms.Init(FVector3f::ZeroVector, MaxVID);
 		FBox3f MeshBounds(ForceInit);
 		int32 PopulatedVertNorms = 0;
+		int32 NonFiniteVertCount = 0;
 		for (const FVertexID VID : MD->Vertices().GetElementIDs())
 		{
 			const int32 VIdx = VID.GetValue();
-			MeshBounds += GetScaledPos(VID);
+			const FVector3f P = GetScaledPos(VID);
+			if (P.ContainsNaN())
+			{
+				++NonFiniteVertCount;
+				continue;
+			}
+			MeshBounds += P;
 			if (InstNorm.IsValid())
 			{
 				FVector3f N = FVector3f::ZeroVector;
 				for (const FVertexInstanceID VIID : MD->GetVertexVertexInstanceIDs(VID))
 				{
-					N += (InstNorm[VIID] * InvSafeBuildScale);
+					const FVector3f INorm = InstNorm[VIID] * InvSafeBuildScale;
+					if (!INorm.ContainsNaN())
+					{
+						N += INorm;
+					}
 				}
 				if (N.Normalize())
 				{
@@ -373,8 +513,13 @@ namespace ADO_NS
 				const int32 V0 = MD->GetVertexInstanceVertex(TI[0]).GetValue();
 				const int32 V1 = MD->GetVertexInstanceVertex(TI[1]).GetValue();
 				const int32 V2 = MD->GetVertexInstanceVertex(TI[2]).GetValue();
-				FVector3f AreaN = FVector3f::CrossProduct(GetScaledPos(FVertexID(V2)) - GetScaledPos(FVertexID(V0)), GetScaledPos(FVertexID(V1)) - GetScaledPos(FVertexID(V0)));
+				const FVector3f P0 = GetScaledPos(FVertexID(V0));
+				const FVector3f P1 = GetScaledPos(FVertexID(V1));
+				const FVector3f P2 = GetScaledPos(FVertexID(V2));
+				if (P0.ContainsNaN() || P1.ContainsNaN() || P2.ContainsNaN()) continue;
+				FVector3f AreaN = FVector3f::CrossProduct(P2 - P0, P1 - P0);
 				if (BuildScaleDet < 0.0f) AreaN = -AreaN;
+				if (AreaN.ContainsNaN()) continue;
 				if (GeomNormSums.IsValidIndex(V0)) GeomNormSums[V0] += AreaN;
 				if (GeomNormSums.IsValidIndex(V1)) GeomNormSums[V1] += AreaN;
 				if (GeomNormSums.IsValidIndex(V2)) GeomNormSums[V2] += AreaN;
@@ -389,7 +534,7 @@ namespace ADO_NS
 		}
 
 		// Determine anatomical Up & Lateral axes from skeleton if available, else mesh bounds
-		FVector SpineOrigin = FVector(MeshBounds.GetCenter());
+		FVector SpineOrigin = MeshBounds.IsValid ? FVector(MeshBounds.GetCenter()) : FVector::ZeroVector;
 		FVector UpAx = FVector::UpVector;
 		FVector LatAx = FVector(1.0, 0.0, 0.0);
 		USkeletalMesh* RefSkelMesh = OptionalReferenceBodyMesh ? OptionalReferenceBodyMesh : SkelMesh;
@@ -444,9 +589,10 @@ namespace ADO_NS
 		for (const FVertexID VID : MD->Vertices().GetElementIDs())
 		{
 			const int32 VIdx = VID.GetValue();
-			if (!VertNorms[VIdx].IsNearlyZero())
+			const FVector3f P = GetScaledPos(VID);
+			if (!P.ContainsNaN() && !VertNorms[VIdx].IsNearlyZero())
 			{
-				WallGrid.FindOrAdd(TopologyAuditInternal::Quantize3DCell(GetScaledPos(VID), AuditWallCell)).Add(VIdx);
+				WallGrid.FindOrAdd(TopologyAuditInternal::Quantize3DCell(P, AuditWallCell)).Add(VIdx);
 			}
 		}
 		TMap<int32, int32> InnerToOuterVid;
@@ -457,6 +603,7 @@ namespace ADO_NS
 			const FVector3f NIn = VertNorms[VIdx];
 			if (NIn.IsNearlyZero()) continue;
 			const FVector3f PIn = GetScaledPos(VID);
+			if (PIn.ContainsNaN()) continue;
 			const FVector RelS = FVector(PIn) - SpineOrigin;
 			const FVector3f RadialOut((RelS - UpAx * FVector::DotProduct(RelS, UpAx)).GetSafeNormal());
 			const float InRadialDot = !RadialOut.IsNearlyZero() ? FVector3f::DotProduct(NIn, RadialOut) : -1.0f;
@@ -483,7 +630,9 @@ namespace ADO_NS
 									const float CandDot = FVector3f::DotProduct(VertNorms[Cand], RadialOut);
 									if (CandDot <= 0.20f || CandDot < InRadialDot + 0.22f) continue;
 								}
-								const FVector3f Delta = GetScaledPos(FVertexID(Cand)) - PIn;
+								const FVector3f PCand = GetScaledPos(FVertexID(Cand));
+								if (PCand.ContainsNaN()) continue;
+								const FVector3f Delta = PCand - PIn;
 								const bool bAntiPar = (InRadialDot <= -0.15f) && (FVector3f::DotProduct(VertNorms[Cand], OutDir) >= 0.55f);
 								const FVector3f Axis = (bAntiPar || RadialOut.IsNearlyZero()) ? OutDir : RadialOut;
 								const float Along = FVector3f::DotProduct(Delta, Axis);
@@ -531,6 +680,7 @@ namespace ADO_NS
 
 		TMap<int32, TArray<int32>> OuterAdj;
 		TMap<int32, FVector3f> CanonPos;
+		TMap<uint64, int32> EdgeTopoIncidence;
 		TMap<uint64, TArray<FVector3f, TInlineAllocator<2>>> EdgeTriNormals;
 		TArray<float> OuterEdgeLengths;
 		OuterEdgeLengths.Reserve(Report.TotalTriangles * 3);
@@ -549,6 +699,11 @@ namespace ADO_NS
 			const FVector3f P1 = GetScaledPos(FVertexID(V1));
 			const FVector3f P2 = GetScaledPos(FVertexID(V2));
 			const int32 C0 = Canon[V0], C1 = Canon[V1], C2 = Canon[V2];
+			if (P0.ContainsNaN() || P1.ContainsNaN() || P2.ContainsNaN() || C0 == INDEX_NONE || C1 == INDEX_NONE || C2 == INDEX_NONE)
+			{
+				++Report.DegenerateOrSliverTriCount;
+				continue;
+			}
 			CanonPos.FindOrAdd(C0) = P0;
 			CanonPos.FindOrAdd(C1) = P1;
 			CanonPos.FindOrAdd(C2) = P2;
@@ -562,13 +717,13 @@ namespace ADO_NS
 			if (BuildScaleDet < 0.0f) Cross = -Cross;
 			const float TwiceArea = Cross.Size();
 			const float Altitude = (MaxE > 1.0e-5f) ? (TwiceArea / MaxE) : 0.0f;
-			if (TwiceArea < 1.0e-4f || MaxE > 25.0f * Altitude)
+			if (!FMath::IsFinite(TwiceArea) || TwiceArea < 1.0e-4f || MaxE > 25.0f * Altitude)
 			{
 				++Report.DegenerateOrSliverTriCount;
 			}
-			if (E01 > 1.0e-4f) OuterEdgeLengths.Add(E01);
-			if (E12 > 1.0e-4f) OuterEdgeLengths.Add(E12);
-			if (E20 > 1.0e-4f) OuterEdgeLengths.Add(E20);
+			if (FMath::IsFinite(E01) && E01 > 1.0e-4f) OuterEdgeLengths.Add(E01);
+			if (FMath::IsFinite(E12) && E12 > 1.0e-4f) OuterEdgeLengths.Add(E12);
+			if (FMath::IsFinite(E20) && E20 > 1.0e-4f) OuterEdgeLengths.Add(E20);
 
 			const FVector3f TriN = Cross.GetSafeNormal();
 
@@ -579,11 +734,18 @@ namespace ADO_NS
 				if (A == B) continue;
 				OuterAdj.FindOrAdd(A).AddUnique(B);
 				OuterAdj.FindOrAdd(B).AddUnique(A);
-				if (!TriN.IsNearlyZero())
+				const uint64 EKey = MakeEKey(A, B);
+				// Always increment topological incidence even for degenerate tris so adjacent interior edges aren't fabricated as open borders
+				++EdgeTopoIncidence.FindOrAdd(EKey);
+				if (!TriN.IsNearlyZero() && !TriN.ContainsNaN())
 				{
-					EdgeTriNormals.FindOrAdd(MakeEKey(A, B)).Add(TriN);
+					EdgeTriNormals.FindOrAdd(EKey).Add(TriN);
 				}
 			}
+		}
+		if (NonFiniteVertCount > 0 && Report.DegenerateOrSliverTriCount == 0)
+		{
+			Report.DegenerateOrSliverTriCount = NonFiniteVertCount;
 		}
 
 		if (OuterEdgeLengths.Num() > 0)
@@ -595,9 +757,9 @@ namespace ADO_NS
 		}
 
 		TSet<int32> OpenBorderCanon;
-		for (const auto& EKV : EdgeTriNormals)
+		for (const auto& EKV : EdgeTopoIncidence)
 		{
-			if (EKV.Value.Num() < 2)
+			if (EKV.Value < 2)
 			{
 				OpenBorderCanon.Add(static_cast<int32>(EKV.Key & 0xFFFFFFFFull));
 				OpenBorderCanon.Add(static_cast<int32>(EKV.Key >> 32));
@@ -608,6 +770,7 @@ namespace ADO_NS
 		int32 InteriorCount = 0, NonRegularValenceCount = 0;
 		for (const auto& CKV : CanonPos)
 		{
+			if (CKV.Value.ContainsNaN()) continue;
 			const double Lat = FVector::DotProduct(FVector(CKV.Value) - SpineOrigin, LatAx);
 			if (Lat > 0.5) ++LeftOuterCount;
 			else if (Lat < -0.5) ++RightOuterCount;
@@ -634,16 +797,28 @@ namespace ADO_NS
 		TMap<int32, float> VertMaxDihedralDeg;
 		for (const auto& EKV : EdgeTriNormals)
 		{
-			if (EKV.Value.Num() != 2) continue;
+			const auto& Normals = EKV.Value;
+			if (Normals.Num() < 2) continue;
 			const int32 EA = static_cast<int32>(EKV.Key & 0xFFFFFFFFull);
 			const int32 EB = static_cast<int32>(EKV.Key >> 32);
 			if (OpenBorderCanon.Contains(EA) || OpenBorderCanon.Contains(EB)) continue;
-			const float DotN = FMath::Clamp(FVector3f::DotProduct(EKV.Value[0], EKV.Value[1]), -1.0f, 1.0f);
-			const float Deg = FMath::RadiansToDegrees(FMath::Acos(DotN));
-			Report.MaxOuterDihedralDeg = FMath::Max(Report.MaxOuterDihedralDeg, Deg);
-			VertMaxDihedralDeg.FindOrAdd(EA) = FMath::Max(VertMaxDihedralDeg.FindRef(EA), Deg);
-			VertMaxDihedralDeg.FindOrAdd(EB) = FMath::Max(VertMaxDihedralDeg.FindRef(EB), Deg);
-			if (Deg > 48.0f)
+			// Evaluate worst pairwise dihedral across all incident normals (catches 2-face creases,
+			// non-manifold >= 3-face edges, and 180-deg back-to-back duplicate inverted-winding folds).
+			float WorstDeg = 0.0f;
+			const int32 MaxPairN = FMath::Min(Normals.Num(), 16);
+			for (int32 ni = 0; ni < MaxPairN; ++ni)
+			{
+				for (int32 nj = ni + 1; nj < MaxPairN; ++nj)
+				{
+					const float DotN = FMath::Clamp(FVector3f::DotProduct(Normals[ni], Normals[nj]), -1.0f, 1.0f);
+					const float PairDeg = FMath::RadiansToDegrees(FMath::Acos(DotN));
+					WorstDeg = FMath::Max(WorstDeg, PairDeg);
+				}
+			}
+			Report.MaxOuterDihedralDeg = FMath::Max(Report.MaxOuterDihedralDeg, WorstDeg);
+			VertMaxDihedralDeg.FindOrAdd(EA) = FMath::Max(VertMaxDihedralDeg.FindRef(EA), WorstDeg);
+			VertMaxDihedralDeg.FindOrAdd(EB) = FMath::Max(VertMaxDihedralDeg.FindRef(EB), WorstDeg);
+			if (WorstDeg > 48.0f)
 			{
 				++Report.SharpOuterCreaseEdgeCount;
 			}
@@ -702,13 +877,16 @@ namespace ADO_NS
 					const int32 B0 = BodyMD->GetVertexInstanceVertex(BTI[0]).GetValue();
 					const int32 B1 = BodyMD->GetVertexInstanceVertex(BTI[1]).GetValue();
 					const int32 B2 = BodyMD->GetVertexInstanceVertex(BTI[2]).GetValue();
+					if (!BCanon.IsValidIndex(B0) || !BCanon.IsValidIndex(B1) || !BCanon.IsValidIndex(B2)) continue;
 					const FVector3f P0 = BPos[FVertexID(B0)], P1 = BPos[FVertexID(B1)], P2 = BPos[FVertexID(B2)];
+					if (P0.ContainsNaN() || P1.ContainsNaN() || P2.ContainsNaN()) continue;
 					const float E01 = FVector3f::Dist(P0, P1), E12 = FVector3f::Dist(P1, P2), E20 = FVector3f::Dist(P2, P0);
 					BMaxE[B0] = FMath::Clamp(FMath::Max3(BMaxE[B0], E01, E20), 0.45f, 2.85f);
 					BMaxE[B1] = FMath::Clamp(FMath::Max3(BMaxE[B1], E01, E12), 0.45f, 2.85f);
 					BMaxE[B2] = FMath::Clamp(FMath::Max3(BMaxE[B2], E12, E20), 0.45f, 2.85f);
 
 					const int32 C0 = BCanon[B0], C1 = BCanon[B1], C2 = BCanon[B2];
+					if (C0 == INDEX_NONE || C1 == INDEX_NONE || C2 == INDEX_NONE) continue;
 					const int32 Pairs[3][2] = { { C0, C1 }, { C1, C2 }, { C2, C0 } };
 					const FVector3f Pts[3][3] = { { P0, P1, P2 }, { P1, P2, P0 }, { P2, P0, P1 } };
 					for (int32 p = 0; p < 3; ++p)
@@ -724,10 +902,14 @@ namespace ADO_NS
 				for (const FVertexID BVID : BodyMD->Vertices().GetElementIDs())
 				{
 					const int32 BIdx = BVID.GetValue();
+					if (BPos[BVID].ContainsNaN()) continue;
 					if (BInstN.IsValid())
 					{
 						FVector3f N = FVector3f::ZeroVector;
-						for (const FVertexInstanceID BI : BodyMD->GetVertexVertexInstanceIDs(BVID)) N += BInstN[BI];
+						for (const FVertexInstanceID BI : BodyMD->GetVertexVertexInstanceIDs(BVID))
+						{
+							if (!BInstN[BI].ContainsNaN()) N += BInstN[BI];
+						}
 						if (N.Normalize())
 						{
 							BNorm[BIdx] = N;
@@ -746,7 +928,10 @@ namespace ADO_NS
 						const int32 B0 = BodyMD->GetVertexInstanceVertex(BTI[0]).GetValue();
 						const int32 B1 = BodyMD->GetVertexInstanceVertex(BTI[1]).GetValue();
 						const int32 B2 = BodyMD->GetVertexInstanceVertex(BTI[2]).GetValue();
-						const FVector3f AreaN = FVector3f::CrossProduct(BPos[FVertexID(B2)] - BPos[FVertexID(B0)], BPos[FVertexID(B1)] - BPos[FVertexID(B0)]);
+						const FVector3f BP0 = BPos[FVertexID(B0)], BP1 = BPos[FVertexID(B1)], BP2 = BPos[FVertexID(B2)];
+						if (BP0.ContainsNaN() || BP1.ContainsNaN() || BP2.ContainsNaN()) continue;
+						const FVector3f AreaN = FVector3f::CrossProduct(BP2 - BP0, BP1 - BP0);
+						if (AreaN.ContainsNaN()) continue;
 						if (BGeomSums.IsValidIndex(B0)) BGeomSums[B0] += AreaN;
 						if (BGeomSums.IsValidIndex(B1)) BGeomSums[B1] += AreaN;
 						if (BGeomSums.IsValidIndex(B2)) BGeomSums[B2] += AreaN;
@@ -759,10 +944,11 @@ namespace ADO_NS
 				for (const FVertexID BVID : BodyMD->Vertices().GetElementIDs())
 				{
 					const int32 BIdx = BVID.GetValue();
-					if (!BNorm[BIdx].IsNearlyZero())
+					const FVector3f BP = BPos[BVID];
+					if (!BP.ContainsNaN() && !BNorm[BIdx].IsNearlyZero())
 					{
-						const int32 OIdx = BodyObs.Add({ BPos[BVID], BNorm[BIdx], BMaxE[BIdx] });
-						BodyObsGrid.FindOrAdd(TopologyAuditInternal::Quantize3DCell(BPos[BVID], AuditBodyCell)).Add(OIdx);
+						const int32 OIdx = BodyObs.Add({ BP, BNorm[BIdx], BMaxE[BIdx] });
+						BodyObsGrid.FindOrAdd(TopologyAuditInternal::Quantize3DCell(BP, AuditBodyCell)).Add(OIdx);
 					}
 				}
 
@@ -774,7 +960,8 @@ namespace ADO_NS
 					const FString BL = BodyRefSkel.GetBoneName(BI).ToString().ToLower();
 					if (BL.Contains(TEXT("breast")) || BL.Contains(TEXT("pectoral")) || BL.Contains(TEXT("nipple")))
 					{
-						ApexSites.Add(FVector3f(FAnimationRuntime::GetComponentSpaceTransformRefPose(BodyRefSkel, BI).GetLocation()));
+						const FVector3f Loc(FAnimationRuntime::GetComponentSpaceTransformRefPose(BodyRefSkel, BI).GetLocation());
+						if (!Loc.ContainsNaN()) ApexSites.Add(Loc);
 					}
 				}
 				if (ApexSites.Num() > 0)
@@ -788,6 +975,7 @@ namespace ADO_NS
 						const int32 V2 = MD->GetVertexInstanceVertex(TI[2]).GetValue();
 						if (InnerToOuterVid.Contains(V0) || InnerToOuterVid.Contains(V1) || InnerToOuterVid.Contains(V2)) continue;
 						const FVector3f P0 = GetScaledPos(FVertexID(V0)), P1 = GetScaledPos(FVertexID(V1)), P2 = GetScaledPos(FVertexID(V2));
+						if (P0.ContainsNaN() || P1.ContainsNaN() || P2.ContainsNaN()) continue;
 						const FVector3f Cent = (P0 + P1 + P2) * (1.0f / 3.0f);
 						bool bNearApex = false;
 						for (const FVector3f& AS : ApexSites)
@@ -806,6 +994,7 @@ namespace ADO_NS
 				struct FAuditOpenEdge { FVector3f Mid; FVector3f HoleDir; };
 				TArray<FAuditOpenEdge> OpenBodyEdges;
 				TMap<FIntVector, TArray<int32>> OpenBodyEdgeGrid;
+				constexpr float OpenEdgeCell = 2.0f;
 				if (!Report.bHasCompanionHeadMesh)
 				{
 					for (const auto& EKV : BEdgeCnt)
@@ -815,12 +1004,13 @@ namespace ADO_NS
 						const TArray<FVector3f, TInlineAllocator<2>>* Opps = BEdgeMidOpp.Find(EKV.Key);
 						if (!Ends || !Opps || Opps->Num() == 0) continue;
 						const FVector3f Mid = 0.5f * (Ends->Key + Ends->Value);
+						if (Mid.ContainsNaN()) continue;
 						const FVector3f EDir = (Ends->Value - Ends->Key).GetSafeNormal();
 						FVector3f OutHole = (Mid - (*Opps)[0]) - EDir * FVector3f::DotProduct(Mid - (*Opps)[0], EDir);
 						if (OutHole.Normalize())
 						{
 							const int32 OEIdx = OpenBodyEdges.Add({ Mid, OutHole });
-							OpenBodyEdgeGrid.FindOrAdd(TopologyAuditInternal::Quantize3DCell(Mid, 2.0f)).Add(OEIdx);
+							OpenBodyEdgeGrid.FindOrAdd(TopologyAuditInternal::Quantize3DCell(Mid, OpenEdgeCell)).Add(OEIdx);
 						}
 					}
 				}
@@ -828,27 +1018,37 @@ namespace ADO_NS
 				for (const auto& CKV : CanonPos)
 				{
 					const FVector3f P = CKV.Value;
+					if (P.ContainsNaN()) continue;
 					bool bExposedToOpenSplit = false;
 					if (OpenBodyEdges.Num() > 0)
 					{
-						const FIntVector OC = TopologyAuditInternal::Quantize3DCell(P, 2.0f);
+						const FIntVector OC = TopologyAuditInternal::Quantize3DCell(P, OpenEdgeCell);
 						float BestED2 = 4.5f * 4.5f;
 						int32 BestOE = INDEX_NONE;
-						for (int32 dx = -3; dx <= 3; ++dx)
+						for (int32 r = 0; r <= 3; ++r)
 						{
-							for (int32 dy = -3; dy <= 3; ++dy)
+							for (int32 dx = -r; dx <= r; ++dx)
 							{
-								for (int32 dz = -3; dz <= 3; ++dz)
+								for (int32 dy = -r; dy <= r; ++dy)
 								{
-									if (const TArray<int32>* OB = OpenBodyEdgeGrid.Find(OC + FIntVector(dx, dy, dz)))
+									for (int32 dz = -r; dz <= r; ++dz)
 									{
-										for (const int32 OE : *OB)
+										if (r > 0 && FMath::Abs(dx) != r && FMath::Abs(dy) != r && FMath::Abs(dz) != r) continue;
+										if (const TArray<int32>* OB = OpenBodyEdgeGrid.Find(OC + FIntVector(dx, dy, dz)))
 										{
-											const float D2 = FVector3f::DistSquared(P, OpenBodyEdges[OE].Mid);
-											if (D2 < BestED2) { BestED2 = D2; BestOE = OE; }
+											for (const int32 OE : *OB)
+											{
+												const float D2 = FVector3f::DistSquared(P, OpenBodyEdges[OE].Mid);
+												if (D2 < BestED2) { BestED2 = D2; BestOE = OE; }
+											}
 										}
 									}
 								}
+							}
+							const float ShellBound = static_cast<float>(r) * OpenEdgeCell;
+							if (BestOE != INDEX_NONE && BestED2 <= ShellBound * ShellBound)
+							{
+								break;
 							}
 						}
 						if (BestOE != INDEX_NONE && FVector3f::DotProduct(P - OpenBodyEdges[BestOE].Mid, OpenBodyEdges[BestOE].HoleDir) >= 0.15f)
@@ -862,27 +1062,36 @@ namespace ADO_NS
 					const FIntVector BC = TopologyAuditInternal::Quantize3DCell(P, AuditBodyCell);
 					float BestD2 = 4.5f * 4.5f;
 					int32 BestBO = INDEX_NONE;
-					for (int32 dx = -3; dx <= 3; ++dx)
+					for (int32 r = 0; r <= 3; ++r)
 					{
-						for (int32 dy = -3; dy <= 3; ++dy)
+						for (int32 dx = -r; dx <= r; ++dx)
 						{
-							for (int32 dz = -3; dz <= 3; ++dz)
+							for (int32 dy = -r; dy <= r; ++dy)
 							{
-								if (const TArray<int32>* BB = BodyObsGrid.Find(BC + FIntVector(dx, dy, dz)))
+								for (int32 dz = -r; dz <= r; ++dz)
 								{
-									for (const int32 BO : *BB)
+									if (r > 0 && FMath::Abs(dx) != r && FMath::Abs(dy) != r && FMath::Abs(dz) != r) continue;
+									if (const TArray<int32>* BB = BodyObsGrid.Find(BC + FIntVector(dx, dy, dz)))
 									{
-										const FVector3f Delta = P - BodyObs[BO].Pos;
-										const float SG = FVector3f::DotProduct(Delta, BodyObs[BO].Norm);
-										if (SG < -1.15f) continue;
-										const float TSq = (Delta - BodyObs[BO].Norm * SG).SizeSquared();
-										const float MT = FMath::Max(1.45f, BodyObs[BO].MaxEdgeCm * 1.30f);
-										if (TSq > MT * MT) continue;
-										const float D2 = TSq + SG * SG;
-										if (D2 < BestD2) { BestD2 = D2; BestBO = BO; }
+										for (const int32 BO : *BB)
+										{
+											const FVector3f Delta = P - BodyObs[BO].Pos;
+											const float SG = FVector3f::DotProduct(Delta, BodyObs[BO].Norm);
+											if (SG < -4.5f) continue;
+											const float TSq = (Delta - BodyObs[BO].Norm * SG).SizeSquared();
+											const float MT = FMath::Max(1.45f, BodyObs[BO].MaxEdgeCm * 1.30f);
+											if (TSq > MT * MT) continue;
+											const float D2 = TSq + SG * SG;
+											if (D2 < BestD2) { BestD2 = D2; BestBO = BO; }
+										}
 									}
 								}
 							}
+						}
+						const float ShellBound = static_cast<float>(r) * AuditBodyCell;
+						if (BestBO != INDEX_NONE && BestD2 <= ShellBound * ShellBound)
+						{
+							break;
 						}
 					}
 					if (BestBO != INDEX_NONE)
@@ -922,7 +1131,11 @@ namespace ADO_NS
 		}
 		if (Report.DegenerateOrSliverTriCount > 0)
 		{
-			Report.Findings.Add(FString::Printf(TEXT("%d sliver or near-zero-area outer triangles (aspect ratio > 25:1)."), Report.DegenerateOrSliverTriCount));
+			Report.Findings.Add(FString::Printf(TEXT("%d sliver, near-zero-area, or non-finite outer triangles (aspect ratio > 25:1)."), Report.DegenerateOrSliverTriCount));
+		}
+		if (NonFiniteVertCount > 0)
+		{
+			Report.Findings.Add(FString::Printf(TEXT("%d non-finite (NaN/Inf) vertex positions detected in LOD0 FMeshDescription."), NonFiniteVertCount));
 		}
 		if (Report.bCoarseBustOrApexMesh)
 		{
@@ -938,7 +1151,14 @@ namespace ADO_NS
 		}
 		if (Report.bHasConstantOrCollapsedUV0)
 		{
-			Report.Findings.Add(TEXT("Constant or >=20% zero-area UV0 detected; UE reduced-LOD morph remapping and lightmaps require unwrapped UV0."));
+			if (NonFiniteUV0Count > 0)
+			{
+				Report.Findings.Add(FString::Printf(TEXT("Non-finite (NaN/Inf) UV0 detected on %d vertex instances; UE reduced-LOD morph remapping and lightmaps require valid unwrapped UV0."), NonFiniteUV0Count));
+			}
+			else
+			{
+				Report.Findings.Add(TEXT("Constant or >=20% zero-area UV0 detected; UE reduced-LOD morph remapping and lightmaps require unwrapped UV0."));
+			}
 		}
 		if (Report.bNaniteEnabled && SkelMesh != nullptr)
 		{
@@ -963,7 +1183,7 @@ namespace ADO_NS
 		else if (Report.bHasAggressiveHigherLodScreenSize) Report.FailureCode = TEXT("TOPO_AGGRESSIVE_LOD_SCREENSIZE");
 		else Report.FailureCode = TEXT("NONE");
 
-		const bool bNeedsRepair = (Report.bHasBoxyAuthoredCreases || Report.IsolatedSpikeVertCount > 0 || Report.bHasConstantOrCollapsedUV0 || Report.bCrossesOpenBodySplitBoundary);
+		const bool bNeedsRepair = (Report.bHasBoxyAuthoredCreases || Report.IsolatedSpikeVertCount > 0 || Report.bHasConstantOrCollapsedUV0 || Report.bCrossesOpenBodySplitBoundary || NonFiniteVertCount > 0);
 		Report.OverallGrade = bNeedsRepair ? TEXT("NeedsRepair") : (Report.Findings.Num() > 0 ? TEXT("AuditWarnings") : TEXT("Clean"));
 		Report.bPassed = (Report.OverallGrade == TEXT("Clean"));
 
@@ -1050,7 +1270,11 @@ namespace ADO_NS
 				Out.TriangleCount = SkelMD->Triangles().Num();
 				FBox ComputedBox(ForceInit);
 				const TVertexAttributesConstRef<FVector3f> Pos = SkelMD->GetVertexPositions();
-				for (const FVertexID VID : SkelMD->Vertices().GetElementIDs()) ComputedBox += FVector(Pos[VID]);
+				for (const FVertexID VID : SkelMD->Vertices().GetElementIDs())
+				{
+					const FVector3f P = Pos[VID];
+					if (!P.ContainsNaN()) ComputedBox += FVector(P);
+				}
 				if (ComputedBox.IsValid) Out.LocalBoundsCm = ComputedBox;
 			}
 			else if (const FSkeletalMeshRenderData* RD = SkelMesh->GetResourceForRendering(); RD && RD->LODRenderData.Num() > 0)
@@ -1086,7 +1310,11 @@ namespace ADO_NS
 					: FVector3f::OneVector;
 				FBox ComputedBox(ForceInit);
 				const TVertexAttributesConstRef<FVector3f> Pos = MD->GetVertexPositions();
-				for (const FVertexID VID : MD->Vertices().GetElementIDs()) ComputedBox += FVector(Pos[VID] * BuildScale3f);
+				for (const FVertexID VID : MD->Vertices().GetElementIDs())
+				{
+					const FVector3f P = Pos[VID] * BuildScale3f;
+					if (!P.ContainsNaN()) ComputedBox += FVector(P);
+				}
 				if (ComputedBox.IsValid) Out.LocalBoundsCm = ComputedBox;
 			}
 			else if (const FStaticMeshRenderData* RD = StaticMesh->GetRenderData(); RD && RD->LODResources.Num() > 0)
@@ -1152,7 +1380,10 @@ namespace ADO_NS
 				else
 				{
 					FBox RawBox(ForceInit);
-					for (int32 i = 0; i < Col->Vertex.Num(); ++i) RawBox += FVector(Col->Vertex[i]);
+					for (int32 i = 0; i < Col->Vertex.Num(); ++i)
+					{
+						if (!Col->Vertex[i].ContainsNaN()) RawBox += FVector(Col->Vertex[i]);
+					}
 					if (RawBox.IsValid) Out.LocalBoundsCm = RawBox;
 				}
 			}
@@ -1267,6 +1498,7 @@ namespace ADO_NS
 			{
 				if (!Prim || !Prim->IsRegistered() || !static_cast<const USceneComponent*>(Prim)->IsVisible()) continue;
 				if (Prim->ComponentHasTag(TEXT("ADO_Ignore")) || Prim->ComponentHasTag(TEXT("PP_Internal_IKRetargetSource"))) continue;
+				if (TopologyAuditInternal::IsIsmPoolManagedComponent(Prim)) continue;
 				bool bSupported = (Cast<USkinnedMeshComponent>(Prim) != nullptr)
 					|| (Cast<UStaticMeshComponent>(Prim) != nullptr)
 					|| (Cast<UDynamicMeshComponent>(Prim) != nullptr);
@@ -1319,10 +1551,14 @@ namespace ADO_NS
 			FPreviewScene::ConstructionValues CV; CV.SetTransactional(false); CV.SetCreatePhysicsScene(false);
 			TransientScene = MakeUnique<FPreviewScene>(CV);
 			EvalWorld = TransientScene->GetWorld();
-			UGeometryCollectionComponent* Comp = NewObject<UGeometryCollectionComponent>(GetTransientPackage(), NAME_None, RF_Transient);
-			Comp->SetRestCollection(GCAsset);
-			TransientScene->AddComponent(Comp, FTransform::Identity);
-			Comps.Add(Comp);
+			if (AActor* Host = EvalWorld ? EvalWorld->SpawnActor<AActor>() : nullptr)
+			{
+				UGeometryCollectionComponent* Comp = NewObject<UGeometryCollectionComponent>(Host);
+				Comp->SetRestCollection(GCAsset);
+				Host->SetRootComponent(Comp);
+				Comp->RegisterComponent();
+				Comps.Add(Comp);
+			}
 		}
 #endif
 
@@ -1346,7 +1582,7 @@ namespace ADO_NS
 			{
 				for (int32 i = 0; i < G->WorldPositions.Num(); ++i)
 				{
-					if (!G->ValidSectionVertexMask.IsValidIndex(i) || G->ValidSectionVertexMask[i])
+					if ((!G->ValidSectionVertexMask.IsValidIndex(i) || G->ValidSectionVertexMask[i]) && !G->WorldPositions[i].ContainsNaN())
 					{
 						Bounds += G->WorldPositions[i];
 					}

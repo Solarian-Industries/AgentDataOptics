@@ -29,7 +29,8 @@ namespace ADO_NS
 		{
 			TArray<FVector> Points;
 			TArray<FVector> Normals;
-			TMap<FIntVector, TArray<int32>> Cells;
+			TMap<FInt64Vector, TArray<int32>> Cells;
+			FVector Origin = FVector::ZeroVector;
 			double CellSizeCm = 2.0;
 
 			void Build(const TArray<FVector>& InPoints, const TArray<FVector>& InNormals, double InCellSizeCm)
@@ -37,6 +38,7 @@ namespace ADO_NS
 				Points = InPoints;
 				Normals = InNormals;
 				CellSizeCm = FMath::Max(InCellSizeCm, 0.5);
+				Origin = (Points.Num() > 0) ? Points[0] : FVector::ZeroVector;
 				Cells.Reset();
 				for (int32 i = 0; i < Points.Num(); ++i)
 				{
@@ -44,20 +46,20 @@ namespace ADO_NS
 				}
 			}
 
-			FIntVector ToCell(const FVector& P) const
+			FInt64Vector ToCell(const FVector& P) const
 			{
-				return FIntVector(
-					FMath::FloorToInt(P.X / CellSizeCm),
-					FMath::FloorToInt(P.Y / CellSizeCm),
-					FMath::FloorToInt(P.Z / CellSizeCm));
+				return FInt64Vector(
+					FMath::FloorToInt64((P.X - Origin.X) / CellSizeCm),
+					FMath::FloorToInt64((P.Y - Origin.Y) / CellSizeCm),
+					FMath::FloorToInt64((P.Z - Origin.Z) / CellSizeCm));
 			}
 
 			int32 QueryNearestIndex(const FVector& Q, double& OutDistCm, int32 MaxRadius = 4) const
 			{
 				OutDistCm = 0.0;
 				if (Points.Num() == 0) return INDEX_NONE;
-				const FIntVector Base = ToCell(Q);
-				double BestD2 = 1.0e18;
+				const FInt64Vector Base = ToCell(Q);
+				double BestD2 = DBL_MAX;
 				int32 BestIdx = INDEX_NONE;
 
 				for (int32 r = 0; r <= MaxRadius; ++r)
@@ -69,7 +71,7 @@ namespace ADO_NS
 							for (int32 dx = -r; dx <= r; ++dx)
 							{
 								if (r > 0 && FMath::Abs(dx) != r && FMath::Abs(dy) != r && FMath::Abs(dz) != r) continue;
-								if (const TArray<int32>* Bucket = Cells.Find(FIntVector(Base.X + dx, Base.Y + dy, Base.Z + dz)))
+								if (const TArray<int32>* Bucket = Cells.Find(FInt64Vector(Base.X + dx, Base.Y + dy, Base.Z + dz)))
 								{
 									for (int32 Idx : *Bucket)
 									{
@@ -151,6 +153,14 @@ namespace ADO_NS
 			}
 
 			UGeometryCacheTrack* Track = GroundTruthCache->Tracks[TrackIndex];
+			if (SampleIndex < 0 && !FMath::IsFinite(SampleTimeSec))
+			{
+				Report.FailureCode = TEXT("GEOCACHE_INVALID_OR_EMPTY");
+				Report.SummaryLog = FString::Printf(
+					TEXT("[AgentDataOptics — GeometryCacheRMSE] %s vs %s: Non-finite SampleTimeSec with SampleIndex=%d."),
+					*Report.ComponentName, *Report.GeometryCacheName, SampleIndex);
+				return Report;
+			}
 			FGeometryCacheMeshData CacheData;
 			const bool bGotCache = (SampleIndex >= 0)
 				? Track->GetMeshDataAtSampleIndex(SampleIndex, CacheData)
@@ -188,7 +198,7 @@ namespace ADO_NS
 				Track->UGeometryCacheTrack::GetResourceSizeEx(MatrixResSize);
 				if (MatrixResSize.GetDedicatedSystemMemoryBytes() >= static_cast<SIZE_T>(sizeof(FMatrix)))
 				{
-					float MatrixQueryTime = SampleTimeSec;
+					float MatrixQueryTime = FMath::IsFinite(SampleTimeSec) ? SampleTimeSec : 0.0f;
 					if (SampleIndex >= 0)
 					{
 						bool bResolvedFromStreamable = false;
@@ -248,20 +258,16 @@ namespace ADO_NS
 				}
 			}
 
-			// Map through ImportedVertexNumbers (and SkeletalMesh MeshToImportVertexMap when present)
-			// to invert UE 5.9 FOptimizeGeometryCachePreprocessor vertex reordering.
+			// Map through ImportedVertexNumbers ONLY when the target supplies an actual render-to-DCC
+			// import vertex map (SkeletalMesh MeshToImportVertexMap) to invert UE 5.9
+			// FOptimizeGeometryCachePreprocessor vertex reordering. Without a render-to-import map,
+			// fall back to FSpatialPointCloud nearest-neighbor matching rather than equating render
+			// vertex index v with DCC ImportedVertexNumbers.
 			// Store all split copies per DCC vertex ID so hard-edge / UV-split vertices match their best normal!
 			TArray<TArray<int32, TInlineAllocator<4>>> TargetToCacheCandidates;
 			bool bUseIndexedMapping = false;
 			if (CacheData.ImportedVertexNumbers.Num() == NumCacheV)
 			{
-				TMap<uint32, TArray<int32, TInlineAllocator<4>>> ImportNumToCacheIndices;
-				ImportNumToCacheIndices.Reserve(NumCacheV);
-				for (int32 ci = 0; ci < NumCacheV; ++ci)
-				{
-					ImportNumToCacheIndices.FindOrAdd(CacheData.ImportedVertexNumbers[ci]).Add(ci);
-				}
-
 				const TArray<int32>* SkelRenderToImport = nullptr;
 				if (const USkeletalMeshComponent* SkelComp = Cast<USkeletalMeshComponent>(TargetComponent))
 				{
@@ -278,46 +284,41 @@ namespace ADO_NS
 					}
 				}
 
-				int32 DirectMatches = 0;
-				int32 SkelMappedMatches = 0;
-				for (int32 v = 0; v < NumTargetV; ++v)
+				if (SkelRenderToImport != nullptr)
 				{
-					if (!Report.bVertexCountMismatch && ImportNumToCacheIndices.Contains(static_cast<uint32>(v))) ++DirectMatches;
-					if (SkelRenderToImport && (*SkelRenderToImport)[v] >= 0 &&
-						ImportNumToCacheIndices.Contains(static_cast<uint32>((*SkelRenderToImport)[v])))
+					TMap<uint32, TArray<int32, TInlineAllocator<4>>> ImportNumToCacheIndices;
+					ImportNumToCacheIndices.Reserve(NumCacheV);
+					for (int32 ci = 0; ci < NumCacheV; ++ci)
 					{
-						++SkelMappedMatches;
+						ImportNumToCacheIndices.FindOrAdd(CacheData.ImportedVertexNumbers[ci]).Add(ci);
 					}
-				}
 
-				const bool bUseSkelImportMap = (SkelRenderToImport != nullptr) && (SkelMappedMatches >= DirectMatches) && (SkelMappedMatches >= FMath::Max(1, (NumTargetV * 3) / 4));
-				if (bUseSkelImportMap)
-				{
-					TargetToCacheCandidates.SetNum(NumTargetV);
+					int32 SkelMappedMatches = 0;
 					for (int32 v = 0; v < NumTargetV; ++v)
 					{
-						const int32 ImpId = (*SkelRenderToImport)[v];
-						if (ImpId >= 0)
+						if ((*SkelRenderToImport)[v] >= 0 &&
+							ImportNumToCacheIndices.Contains(static_cast<uint32>((*SkelRenderToImport)[v])))
 						{
-							if (const auto* Found = ImportNumToCacheIndices.Find(static_cast<uint32>(ImpId)))
+							++SkelMappedMatches;
+						}
+					}
+
+					if (SkelMappedMatches >= FMath::Max(1, (NumTargetV * 3) / 4))
+					{
+						TargetToCacheCandidates.SetNum(NumTargetV);
+						for (int32 v = 0; v < NumTargetV; ++v)
+						{
+							const int32 ImpId = (*SkelRenderToImport)[v];
+							if (ImpId >= 0)
 							{
-								TargetToCacheCandidates[v] = *Found;
+								if (const auto* Found = ImportNumToCacheIndices.Find(static_cast<uint32>(ImpId)))
+								{
+									TargetToCacheCandidates[v] = *Found;
+								}
 							}
 						}
+						bUseIndexedMapping = true;
 					}
-					bUseIndexedMapping = true;
-				}
-				else if (!Report.bVertexCountMismatch && DirectMatches >= FMath::Max(1, (NumTargetV * 3) / 4))
-				{
-					TargetToCacheCandidates.SetNum(NumTargetV);
-					for (int32 v = 0; v < NumTargetV; ++v)
-					{
-						if (const auto* Found = ImportNumToCacheIndices.Find(static_cast<uint32>(v)))
-						{
-							TargetToCacheCandidates[v] = *Found;
-						}
-					}
-					bUseIndexedMapping = true;
 				}
 			}
 			else if (!Report.bVertexCountMismatch)

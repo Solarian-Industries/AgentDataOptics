@@ -5,6 +5,7 @@
 #include "ADO/ADO_RhiGuards.h"
 
 #include "Components/DynamicMeshComponent.h"
+#include "Components/MeshComponent.h"
 #include "Components/PrimitiveComponent.h"
 #include "Components/SkeletalMeshComponent.h"
 #include "Components/SkinnedMeshComponent.h"
@@ -19,6 +20,29 @@
 
 namespace ADO_NS
 {
+	namespace MultiComponentInternal
+	{
+		static bool IsIsmPoolManagedComponent(const UPrimitiveComponent* Prim)
+		{
+			if (!Prim) return false;
+			static const FName NameIsmPoolComp(TEXT("ISMPoolComponent"));
+			static const FName NameGcIsmPoolComp(TEXT("GeometryCollectionISMPoolComponent"));
+			static const FName NameGcIsmPoolRenderer(TEXT("GeometryCollectionISMPoolRenderer"));
+			for (const UObject* CurOuter = Prim->GetOuter(); CurOuter != nullptr; CurOuter = CurOuter->GetOuter())
+			{
+				for (const UStruct* Cls = CurOuter->GetClass(); Cls != nullptr; Cls = Cls->GetSuperStruct())
+				{
+					const FName ClsName = Cls->GetFName();
+					if (ClsName == NameIsmPoolComp || ClsName == NameGcIsmPoolComp || ClsName == NameGcIsmPoolRenderer)
+					{
+						return true;
+					}
+				}
+			}
+			return false;
+		}
+	}
+
 	FActorMultiComponentReport RunActorMultiComponentDataOptics(
 		AActor* TargetActor,
 		int32 Resolution,
@@ -47,6 +71,7 @@ namespace ADO_NS
 		{
 			if (!Prim || !Prim->IsRegistered() || !static_cast<const USceneComponent*>(Prim)->IsVisible()) continue;
 			if (Prim->ComponentHasTag(TEXT("ADO_Ignore")) || Prim->ComponentHasTag(TEXT("PP_Internal_IKRetargetSource"))) continue;
+			if (MultiComponentInternal::IsIsmPoolManagedComponent(Prim)) continue;
 			bool bSupported = (Cast<USkinnedMeshComponent>(Prim) != nullptr)
 				|| (Cast<UStaticMeshComponent>(Prim) != nullptr)
 				|| (Cast<UDynamicMeshComponent>(Prim) != nullptr);
@@ -56,11 +81,16 @@ namespace ADO_NS
 			if (bSupported)
 			{
 				VisibleComps.Add(Prim);
-				if (CheckComponentHasFallbackOrInvalidMaterial(Prim))
-				{
-					++Report.FallbackMaterialComponentCount;
-					Report.FallbackMaterialComponentNames.Add(Prim->GetName());
-				}
+			}
+			// Whole-actor fallback material scan includes UGroomComponent and any other visible UMeshComponent
+			// outside the Z-stack filter so missing/default hair or accessory materials are caught.
+			const bool bCheckFallbackMat = bSupported
+				|| (Cast<UMeshComponent>(Prim) != nullptr)
+				|| Prim->GetClass()->GetName().Contains(TEXT("GroomComponent"));
+			if (bCheckFallbackMat && CheckComponentHasFallbackOrInvalidMaterial(Prim))
+			{
+				++Report.FallbackMaterialComponentCount;
+				Report.FallbackMaterialComponentNames.Add(Prim->GetName());
 			}
 		}
 
@@ -79,6 +109,8 @@ namespace ADO_NS
 
 		TArray<const FActualGpuMeshReadbackData*> CompGeoms;
 		CompGeoms.SetNum(VisibleComps.Num());
+		TArray<FBox> CompBounds;
+		CompBounds.Init(FBox(ForceInit), VisibleComps.Num());
 		FBox CombinedBounds(ForceInit);
 		for (int32 i = 0; i < VisibleComps.Num(); ++i)
 		{
@@ -89,13 +121,23 @@ namespace ADO_NS
 				{
 					if (!CompGeoms[i]->ValidSectionVertexMask.IsValidIndex(v) || CompGeoms[i]->ValidSectionVertexMask[v])
 					{
-						CombinedBounds += CompGeoms[i]->WorldPositions[v];
+						const FVector& WP = CompGeoms[i]->WorldPositions[v];
+						if (!WP.ContainsNaN())
+						{
+							CompBounds[i] += WP;
+							CombinedBounds += WP;
+						}
 					}
 				}
 			}
-			else
+			if (!CompBounds[i].IsValid)
 			{
-				CombinedBounds += VisibleComps[i]->Bounds.GetBox();
+				const FBox FallbackBox = VisibleComps[i]->Bounds.GetBox();
+				if (FallbackBox.IsValid && !FallbackBox.Min.ContainsNaN() && !FallbackBox.Max.ContainsNaN())
+				{
+					CompBounds[i] = FallbackBox;
+					CombinedBounds += FallbackBox;
+				}
 			}
 		}
 
@@ -296,6 +338,12 @@ namespace ADO_NS
 					if (LayerRanks[a] > LayerRanks[b]) { InnerIdx = b; OuterIdx = a; }
 					else if (LayerRanks[a] == LayerRanks[b])
 					{
+						// Require genuine 3D AABB overlap (expanded by 3 cm margin) before pairing two same-rank
+						// components as concentric Inner/Outer layers so separated sibling props don't falsely pair in side views.
+						if (!CompBounds[a].IsValid || !CompBounds[b].IsValid || !CompBounds[a].ExpandBy(3.0).Intersect(CompBounds[b]))
+						{
+							continue;
+						}
 						const TPair<int32, int32> UnorderedKey(a, b);
 						if (const TPair<int32, int32>* CachedOrder = SameRankOrderCache.Find(UnorderedKey))
 						{
@@ -634,7 +682,7 @@ namespace ADO_NS
 		auto QuantileSorted = [](const TArray<float>& Sorted, float Q) -> float
 		{
 			if (Sorted.Num() == 0) return 0.0f;
-			const int32 Idx = FMath::Clamp(FMath::FloorToInt(Q * static_cast<float>(Sorted.Num() - 1)), 0, Sorted.Num() - 1);
+			const int32 Idx = FMath::Clamp(FMath::FloorToInt32(Q * static_cast<float>(Sorted.Num() - 1)), 0, Sorted.Num() - 1);
 			return Sorted[Idx];
 		};
 
@@ -708,56 +756,68 @@ namespace ADO_NS
 				Report.DiagnosticStripPngPath = FPaths::ConvertRelativePathToFull(OptionalDiagnosticStripPngPath);
 			}
 
-			// Auto-surface the worst off-axis view + tight 1:1 zoomed evidence whenever a non-Front angle trips a defect
-			if (WorstViewIdx > 0 && WorstViewDefectScore > 0 && SphereViews.IsValidIndex(WorstViewIdx))
+			// Auto-surface the worst off-axis view (when non-Front) + tight 1:1 orthographic zoom (for ANY worst view, including Front)
+			if (WorstViewIdx >= 0 && WorstViewDefectScore > 0 && SphereViews.IsValidIndex(WorstViewIdx))
 			{
 				const FString BaseDir = FPaths::GetPath(OptionalDiagnosticStripPngPath);
 				const FString BaseStem = FPaths::GetBaseFilename(OptionalDiagnosticStripPngPath);
-				const FString WorstPngPath = FPaths::Combine(BaseDir, FString::Printf(TEXT("%s_worst_%s.png"), *BaseStem, SphereViews[WorstViewIdx].Name));
 
-				if (Session.HasHardwareRhi())
+				if (WorstViewIdx > 0)
 				{
-					Session.CaptureAovFrame(VisibleComps, WorstViewCamLoc, WorstViewCamRot, /*bOrtho=*/true, OrthoWidth, /*bBase=*/true, /*bHdr=*/true, WorstCompositeAov);
-				}
+					const FString WorstPngPath = FPaths::Combine(BaseDir, FString::Printf(TEXT("%s_worst_%s.png"), *BaseStem, SphereViews[WorstViewIdx].Name));
 
-				const FString WorstFooter = FString::Printf(
-					TEXT("AUTO WORST VIEW [%s] | Score=%d | %s | Poke=%d Hover=%d Cracks=%d"),
-					SphereViews[WorstViewIdx].Name,
-					WorstViewDefectScore,
-					*TargetActor->GetName(),
-					Report.TotalPokeThroughPixels,
-					Report.TotalHoveringFloatingPixels,
-					Report.TotalModularSeamCrackPixels);
+					if (Session.HasHardwareRhi())
+					{
+						Session.CaptureAovFrame(VisibleComps, WorstViewCamLoc, WorstViewCamRot, /*bOrtho=*/true, OrthoWidth, /*bBase=*/true, /*bHdr=*/true, WorstCompositeAov);
+					}
 
-				if (WorstCompositeAov.DepthPixels.Num() == SafeRes * SafeRes && ComposeDiagnosticStripPng(
-					WorstPngPath,
-					WorstCompositeAov,
-					nullptr,
-					nullptr,
-					nullptr,
-					&WorstDefectMask,
-					&WorstHoverMask,
-					false,
-					WorstFooter))
-				{
-					Report.WorstDefectStripPngPath = FPaths::ConvertRelativePathToFull(WorstPngPath);
+					const FString WorstFooter = FString::Printf(
+						TEXT("AUTO WORST VIEW [%s] | Score=%d | %s | Poke=%d Hover=%d Cracks=%d"),
+						SphereViews[WorstViewIdx].Name,
+						WorstViewDefectScore,
+						*TargetActor->GetName(),
+						Report.TotalPokeThroughPixels,
+						Report.TotalHoveringFloatingPixels,
+						Report.TotalModularSeamCrackPixels);
+
+					if (WorstCompositeAov.DepthPixels.Num() == SafeRes * SafeRes && ComposeDiagnosticStripPng(
+						WorstPngPath,
+						WorstCompositeAov,
+						nullptr,
+						nullptr,
+						nullptr,
+						&WorstDefectMask,
+						&WorstHoverMask,
+						false,
+						WorstFooter))
+					{
+						Report.WorstDefectStripPngPath = FPaths::ConvertRelativePathToFull(WorstPngPath);
+					}
 				}
 
 				if (bHasWorstViewDefectWorld)
 				{
 					const FString ZoomPngPath = FPaths::Combine(BaseDir, FString::Printf(TEXT("%s_worst_zoom_%s.png"), *BaseStem, SphereViews[WorstViewIdx].Name));
 					const FVector ZoomOutDir = SphereViews[WorstViewIdx].OutDir;
-					const FVector ZoomCamLoc = WorstViewDefectWorld + ZoomOutDir * 42.0;
+					// Place orthographic zoom camera strictly outside CombinedBounds along ZoomOutDir so it never clips inside foreground limbs
+					const FVector BoundsExt = CombinedBounds.GetExtent();
+					const double BoundsHalfProj =
+						FMath::Abs(ZoomOutDir.X) * BoundsExt.X +
+						FMath::Abs(ZoomOutDir.Y) * BoundsExt.Y +
+						FMath::Abs(ZoomOutDir.Z) * BoundsExt.Z;
+					const double DefectProj = FVector::DotProduct(WorstViewDefectWorld - Center, ZoomOutDir);
+					const double ZoomDist = FMath::Max(static_cast<double>(CamDist), (BoundsHalfProj - DefectProj) + 60.0);
+					const FVector ZoomCamLoc = WorstViewDefectWorld + ZoomOutDir * ZoomDist;
 					const FRotator ZoomCamRot = FRotationMatrix::MakeFromXZ(-ZoomOutDir, SphereViews[WorstViewIdx].UpHint).Rotator();
 
 					FAovFrame ZoomAov;
 					if (Session.HasHardwareRhi())
 					{
-						Session.CaptureAovFrame(VisibleComps, ZoomCamLoc, ZoomCamRot, /*bOrtho=*/false, 24.0f, /*bBase=*/true, /*bHdr=*/true, ZoomAov);
+						Session.CaptureAovFrame(VisibleComps, ZoomCamLoc, ZoomCamRot, /*bOrtho=*/true, 24.0f, /*bBase=*/true, /*bHdr=*/true, ZoomAov);
 					}
 					else
 					{
-						FCaptureSession::SoftwareRasterizeAovFrame(CompGeoms, ZoomCamLoc, ZoomCamRot, /*bOrtho=*/false, 24.0f, SafeRes, ZoomAov);
+						FCaptureSession::SoftwareRasterizeAovFrame(CompGeoms, ZoomCamLoc, ZoomCamRot, /*bOrtho=*/true, 24.0f, SafeRes, ZoomAov);
 					}
 
 					const FString ZoomFooter = FString::Printf(

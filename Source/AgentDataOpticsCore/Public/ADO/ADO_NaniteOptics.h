@@ -47,8 +47,9 @@ namespace ADO_NS
 	 * when TargetWorldOrActorOrAsset is null) for known UE 5.9 Nanite rendering bugs:
 	 *   1. NANITE_ASSEMBLY_NEGATIVE_SCALE_INVERTED_WINDING: detects FNaniteAssemblyData nodes with
 	 *      det(Transform) < 0 (renders inside-out back-faces and corrupted normals in stock UE 5.9; PR #15583).
-	 *   2. NANITE_OWNERSHIP_HIDDEN_SHADOW_DROPPED: detects Nanite-enabled primitives with
-	 *      (bOwnerNoSee || bOnlyOwnerSee) && bCastHiddenShadow && CastShadow (drops VSM shadows in stock UE 5.9; PR #15582).
+	 *   2. NANITE_OWNERSHIP_HIDDEN_SHADOW_DROPPED: detects VSM-active Nanite primitives with
+	 *      CastShadow && bCastDynamicShadow && !GetShadowIndirectOnly() && bCastHiddenShadow &&
+	 *      (bOwnerNoSee || bOnlyOwnerSee) && FirstPersonPrimitiveType == None (drops VSM shadows in stock UE 5.9; PR #15582).
 	 * Works under both hardware RHI and -NullRHI headless CI.
 	 */
 	ADO_API FNaniteOpticsAuditReport AuditNaniteAssemblyAndShadowVisibility(

@@ -17,6 +17,7 @@
 #include "GameFramework/Actor.h"
 #include "HAL/IConsoleManager.h"
 #include "PrimitiveSceneProxy.h"
+#include "RHI.h"
 
 #if ADO_WITH_GEOMETRY_COLLECTION
 	#include "GeometryCollection/GeometryCollectionComponent.h"
@@ -31,6 +32,10 @@ namespace ADO_NS
 
 		const IConsoleVariable* CVarVsm = IConsoleManager::Get().FindConsoleVariable(TEXT("r.Shadow.Virtual.Enable"));
 		Report.bVirtualShadowMapsEnabled = CVarVsm ? (CVarVsm->GetInt() != 0) : true;
+#if ADO_WITH_GEOMETRY_COLLECTION
+		const IConsoleVariable* CVarGcNanite = IConsoleManager::Get().FindConsoleVariable(TEXT("r.GeometryCollection.Nanite"));
+		const bool bGcNaniteCVarEnabled = CVarGcNanite ? (CVarGcNanite->GetInt() != 0) : true;
+#endif
 
 		TSet<const UObject*> AuditedMeshes;
 		TSet<const UPrimitiveComponent*> AuditedPrims;
@@ -48,41 +53,79 @@ namespace ADO_NS
 				return;
 			}
 
-			auto ComputeBoneRefDeterminant = [&](int32 BoneIndex) -> float
+			// Precompute exact composed mesh-space reference-pose 4x4 matrices matching UE 5.9 NaniteAssemblyBuild.cpp
+			TArray<FMatrix44f> ComposedRefPose;
+			if (OptionalRefSkel)
 			{
-				if (!OptionalRefSkel || !OptionalRefSkel->IsValidIndex(BoneIndex)) return 1.0f;
 				const TArray<FTransform>& RefPose = OptionalRefSkel->GetRefBonePose();
-				float DetProd = 1.0f;
-				int32 Cur = BoneIndex;
-				int32 Safety = 0;
-				while (Cur != INDEX_NONE && RefPose.IsValidIndex(Cur) && Safety++ < 512)
+				const int32 NumBones = RefPose.Num();
+				ComposedRefPose.SetNum(NumBones);
+				TArray<uint8> Computed;
+				Computed.SetNumZeroed(NumBones);
+				for (int32 b = 0; b < NumBones; ++b)
 				{
-					DetProd *= static_cast<float>(RefPose[Cur].GetDeterminant());
-					const int32 Parent = OptionalRefSkel->GetParentIndex(Cur);
-					if (Parent == Cur) break;
-					Cur = Parent;
+					if (Computed[b]) continue;
+					TArray<int32, TInlineAllocator<32>> Chain;
+					int32 Cur = b;
+					int32 Safety = 0;
+					while (Cur != INDEX_NONE && RefPose.IsValidIndex(Cur) && !Computed[Cur] && Safety++ < 512)
+					{
+						Chain.Add(Cur);
+						const int32 Parent = OptionalRefSkel->GetParentIndex(Cur);
+						if (Parent == Cur) break;
+						Cur = Parent;
+					}
+					for (int32 k = Chain.Num() - 1; k >= 0; --k)
+					{
+						const int32 Idx = Chain[k];
+						const FMatrix44f LocalM = FMatrix44f(RefPose[Idx].ToMatrixWithScale());
+						const int32 Parent = OptionalRefSkel->GetParentIndex(Idx);
+						if (Parent != INDEX_NONE && Parent != Idx && ComposedRefPose.IsValidIndex(Parent) && Computed[Parent])
+						{
+							ComposedRefPose[Idx] = LocalM * ComposedRefPose[Parent];
+						}
+						else
+						{
+							ComposedRefPose[Idx] = LocalM;
+						}
+						Computed[Idx] = 1;
+					}
 				}
-				return DetProd;
-			};
+			}
 
 			for (int32 NodeIdx = 0; NodeIdx < NS.NaniteAssemblyData.Nodes.Num(); ++NodeIdx)
 			{
 				const FNaniteAssemblyNode& Node = NS.NaniteAssemblyData.Nodes[NodeIdx];
-				float Det = Node.Transform.GetDeterminant();
+				FMatrix44f NodeTransform = Node.Transform.ToMatrixWithScale();
 				if (Node.TransformSpace == ENaniteAssemblyNodeTransformSpace::BoneRelative && OptionalRefSkel && Node.BoneInfluences.Num() > 0)
 				{
-					int32 BestBone = Node.BoneInfluences[0].BoneIndex;
-					float BestWeight = Node.BoneInfluences[0].BoneWeight;
-					for (int32 b = 1; b < Node.BoneInfluences.Num(); ++b)
+					float TotalWeight = 0.0f;
+					for (const FNaniteAssemblyBoneInfluence& Inf : Node.BoneInfluences)
 					{
-						if (Node.BoneInfluences[b].BoneWeight > BestWeight)
+						if (FMath::IsFinite(Inf.BoneWeight) && !FMath::IsNearlyZero(Inf.BoneWeight))
 						{
-							BestWeight = Node.BoneInfluences[b].BoneWeight;
-							BestBone = Node.BoneInfluences[b].BoneIndex;
+							TotalWeight += Inf.BoneWeight;
 						}
 					}
-					Det *= ComputeBoneRefDeterminant(BestBone);
+					if (!FMath::IsNearlyZero(TotalWeight))
+					{
+						const float InvTotalWeight = 1.0f / TotalWeight;
+						FMatrix44f BindPose(ForceInitToZero);
+						for (const FNaniteAssemblyBoneInfluence& Inf : Node.BoneInfluences)
+						{
+							if (FMath::IsFinite(Inf.BoneWeight) && !FMath::IsNearlyZero(Inf.BoneWeight))
+							{
+								const float NormWeight = Inf.BoneWeight * InvTotalWeight;
+								const FMatrix44f BoneMat = ComposedRefPose.IsValidIndex(Inf.BoneIndex)
+									? ComposedRefPose[Inf.BoneIndex]
+									: FMatrix44f::Identity;
+								BindPose += BoneMat * NormWeight;
+							}
+						}
+						NodeTransform = NodeTransform * BindPose;
+					}
 				}
+				const float Det = NodeTransform.Determinant();
 				if (Det < 0.0f)
 				{
 					++Report.NegativeScaleAssemblyPartCount;
@@ -137,6 +180,7 @@ namespace ADO_NS
 
 			bool bIsNanitePrim = false;
 			bool bExplicitlyDisallowed = false;
+			bool bIsGeometryCollection = false;
 			if (const UStaticMeshComponent* SMC = Cast<UStaticMeshComponent>(Prim))
 			{
 				bExplicitlyDisallowed = (SMC->bDisallowNanite != 0) || SMC->IsForceDisableNanite();
@@ -158,18 +202,34 @@ namespace ADO_NS
 #if ADO_WITH_GEOMETRY_COLLECTION
 			else if (const UGeometryCollectionComponent* GCComp = Cast<UGeometryCollectionComponent>(Prim))
 			{
+				bIsGeometryCollection = true;
 				if (const UGeometryCollection* RestCol = GCComp->GetRestCollection())
 				{
-					bIsNanitePrim = RestCol->EnableNanite;
+					bIsNanitePrim = bGcNaniteCVarEnabled && RestCol->EnableNanite && RestCol->HasNaniteData();
 				}
 			}
 #endif
-			if (!bExplicitlyDisallowed && !bIsNanitePrim && Prim->SceneProxy != nullptr && Prim->SceneProxy->IsNaniteMesh())
+			if (bExplicitlyDisallowed)
+			{
+				bIsNanitePrim = false;
+			}
+			else if (!GUsingNullRHI && Prim->SceneProxy != nullptr)
+			{
+				bIsNanitePrim = Prim->SceneProxy->IsNaniteMesh();
+			}
+			else if (!bIsNanitePrim && Prim->SceneProxy != nullptr && Prim->SceneProxy->IsNaniteMesh())
 			{
 				bIsNanitePrim = true;
 			}
 
-			if (bIsNanitePrim && Prim->CastShadow && Prim->bCastHiddenShadow && (Prim->bOwnerNoSee || Prim->bOnlyOwnerSee))
+			if (Report.bVirtualShadowMapsEnabled &&
+				bIsNanitePrim &&
+				Prim->CastShadow &&
+				Prim->bCastDynamicShadow &&
+				!Prim->GetShadowIndirectOnly() &&
+				Prim->bCastHiddenShadow &&
+				(Prim->bOwnerNoSee || Prim->bOnlyOwnerSee) &&
+				Prim->FirstPersonPrimitiveType == EFirstPersonPrimitiveType::None)
 			{
 				++Report.DroppedHiddenShadowPrimitiveCount;
 				Report.FailureCodes.AddUnique(TEXT("NANITE_OWNERSHIP_HIDDEN_SHADOW_DROPPED"));
@@ -184,7 +244,9 @@ namespace ADO_NS
 					*CompName,
 					Prim->bOwnerNoSee ? TEXT("bOwnerNoSee=true") : TEXT("bOnlyOwnerSee=true"),
 					Report.bVirtualShadowMapsEnabled ? TEXT("ON") : TEXT("OFF"));
-				Entry.StockUE59Workaround = TEXT("Set bDisallowNanite=true on this component (or disable Nanite on a dedicated shadow-proxy copy) on stock UE 5.9, or apply the 2-line shader fix in upstream UE PR #15582.");
+				Entry.StockUE59Workaround = bIsGeometryCollection
+					? TEXT("Disable EnableNanite on the UGeometryCollection asset (or set r.GeometryCollection.Nanite 0 / use a non-Nanite shadow proxy) on stock UE 5.9, or apply the 2-line shader fix in upstream UE PR #15582.")
+					: TEXT("Set bDisallowNanite=true on this component (or disable Nanite on a dedicated shadow-proxy copy) on stock UE 5.9, or apply the 2-line shader fix in upstream UE PR #15582.");
 				Report.Defects.Add(MoveTemp(Entry));
 			}
 		};

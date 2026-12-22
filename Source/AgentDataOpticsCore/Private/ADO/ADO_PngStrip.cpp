@@ -76,7 +76,8 @@ namespace ADO_NS
 
 	bool SaveColorBufferToPng(const FString& FilePath, int32 Width, int32 Height, const TArray<FColor>& Pixels)
 	{
-		if (FilePath.IsEmpty() || Width <= 0 || Height <= 0 || Pixels.Num() != Width * Height)
+		if (FilePath.IsEmpty() || Width <= 0 || Height <= 0 ||
+			static_cast<int64>(Pixels.Num()) != static_cast<int64>(Width) * static_cast<int64>(Height))
 		{
 			return false;
 		}
@@ -550,10 +551,18 @@ namespace ADO_NS
 				if (!FMath::IsFinite(Area) || FMath::Abs(Area) < 1.0e-5) return;
 				const double InvArea = 1.0 / Area;
 
-				const int32 MinX = FMath::Clamp(FMath::FloorToInt(FMath::Min3(X0, X1, X2)), 0, PanelW - 1);
-				const int32 MaxX = FMath::Clamp(FMath::CeilToInt(FMath::Max3(X0, X1, X2)), 0, PanelW - 1);
-				const int32 MinY = FMath::Clamp(FMath::FloorToInt(FMath::Min3(Y0, Y1, Y2)), 0, PanelH - 1);
-				const int32 MaxY = FMath::Clamp(FMath::CeilToInt(FMath::Max3(Y0, Y1, Y2)), 0, PanelH - 1);
+				const double MaxCoordX = static_cast<double>(PanelW - 1);
+				const double MaxCoordY = static_cast<double>(PanelH - 1);
+				const double MinXd = FMath::Min3(X0, X1, X2);
+				const double MaxXd = FMath::Max3(X0, X1, X2);
+				const double MinYd = FMath::Min3(Y0, Y1, Y2);
+				const double MaxYd = FMath::Max3(Y0, Y1, Y2);
+				if (MaxXd < 0.0 || MinXd > MaxCoordX || MaxYd < 0.0 || MinYd > MaxCoordY) return;
+
+				const int32 MinX = FMath::FloorToInt32(FMath::Clamp(MinXd, 0.0, MaxCoordX));
+				const int32 MaxX = FMath::CeilToInt32(FMath::Clamp(MaxXd, 0.0, MaxCoordX));
+				const int32 MinY = FMath::FloorToInt32(FMath::Clamp(MinYd, 0.0, MaxCoordY));
+				const int32 MaxY = FMath::CeilToInt32(FMath::Clamp(MaxYd, 0.0, MaxCoordY));
 
 				const double InvZ0 = 1.0 / V0.Depth;
 				const double InvZ1 = 1.0 / V1.Depth;

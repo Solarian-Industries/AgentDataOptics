@@ -209,9 +209,11 @@ namespace ADO_NS
 	 * and UV-gutter texture seam issues (back of shoulders, waist, and head/body collar):
 	 *   1. METAHUMAN_BAKED_UV_GUTTER_BLACK_BLEED: pure #000000 UV-gutter pixels immediately bordering valid
 	 *      skin pixels on baked BaseColor/Scatter Virtual Textures (bleeds dark lines across VT mips).
-	 *   2. METAHUMAN_HEAD_BODY_INDIRECT_AO_MISMATCH: Head enables "Use Bent Normal" / "Use Material AO"
+	 *   2. METAHUMAN_BAKED_SKIN_TEXTURES_UNINSPECTABLE: skin textures were discovered, but 0 had an inspectable
+	 *      single-block TSF_BGRA8 source (e.g. TSF_RGBA16 or multi-tile UDIM).
+	 *   3. METAHUMAN_HEAD_BODY_INDIRECT_AO_MISMATCH: Head enables "Use Bent Normal" / "Use Material AO"
 	 *      while Body disables them, creating a sharp indirect-lighting brightness step across the collar.
-	 *   3. METAHUMAN_HEAD_BODY_MICRO_TILING_MISMATCH: Head vs Body "Micro Skin Tiling" mismatch (e.g. 44 vs 70).
+	 *   4. METAHUMAN_HEAD_BODY_MICRO_TILING_MISMATCH: Head vs Body "Micro Skin Tiling" mismatch (e.g. 44 vs 70).
 	 * Works under both hardware RHI and -NullRHI headless CI.
 	 */
 	ADO_API FMetaHumanBakedTextureSeamReport AuditMetaHumanBakedTextureSeams(
@@ -222,10 +224,11 @@ namespace ADO_NS
 
 	/**
 	 * Stock-UE-5.9 Native C++ One-Call Fix for MetaHuman Baked Skin Texture Seams (PR #15584):
-	 *   1. Runs fast O(N) 8-neighbor frontier-BFS UV-gutter dilation directly on unpadded TC_Default
-	 *      TSF_BGRA8 baked skin textures referenced by Body & Face (skipping engine /Engine/ & /MetaHumanCharacter/
-	 *      templates so only character-owned assets in /Game/ are modified). MaxDilationPasses <= 0 flood-fills
-	 *      100% of the empty gutter across every mip level (including 1x1); positive N caps the dilation radius to N px.
+	 *   1. Runs fast O(N) 8-neighbor frontier-BFS RGB-only UV-gutter dilation (preserving Alpha verbatim) directly on
+	 *      unpadded TC_Default/TC_BC7 TSF_BGRA8 baked skin textures referenced by Body & Face (skipping engine
+	 *      /Engine/ & /MetaHumanCharacter/ templates so only character-owned assets in /Game/ are modified).
+	 *      MaxDilationPasses <= 0 flood-fills 100% of the empty gutter across every mip level down to 2x2/1x2;
+	 *      positive N caps the dilation radius to N px.
 	 *   2. Harmonizes Head/Body indirect-lighting switches ("Use Bent Normal", "Use Material AO") and
 	 *      "Micro Skin Tiling" scalar across all character-owned MaterialInstanceConstants (unwrapping runtime
 	 *      UMaterialInstanceDynamic wrappers created by MetaHuman Face RigLogic) so indirect lighting

@@ -10,6 +10,7 @@
 #include "AssetCompilingManager.h"
 #include "Components/PrimitiveComponent.h"
 #include "Engine/World.h"
+#include "GameFramework/Actor.h"
 #include "HAL/IConsoleManager.h"
 #include "Misc/Paths.h"
 #include "Misc/ScopeExit.h"
@@ -47,6 +48,16 @@ namespace ADO_NS
 					OutVal = R.bRet;
 					return true;
 				}
+			}
+			return false;
+		}
+
+		static bool HasNullNiagaraAssetProperty(const UPrimitiveComponent* Comp)
+		{
+			if (!Comp) return false;
+			if (const FObjectPropertyBase* AssetProp = FindFProperty<FObjectPropertyBase>(Comp->GetClass(), TEXT("Asset")))
+			{
+				return AssetProp->GetObjectPropertyValue_InContainer(Comp) == nullptr;
 			}
 			return false;
 		}
@@ -159,7 +170,9 @@ namespace ADO_NS
 		{
 			NiagaraVfxInternal::FlushPendingNiagaraActivation(VfxComponent);
 		}
-		const bool bEmitterActiveAndVisible = VfxComponent->IsVisible() && (!bIsNiagaraLike || VfxComponent->IsActive());
+		const bool bOwnerHidden = (VfxComponent->GetOwner() != nullptr) && VfxComponent->GetOwner()->IsHidden();
+		const bool bEmitterActiveAndVisible = VfxComponent->IsVisible() && !VfxComponent->bHiddenInGame && !bOwnerHidden && (!bIsNiagaraLike || VfxComponent->IsActive());
+		const bool bHasNullNiagaraAsset = bIsNiagaraLike && NiagaraVfxInternal::HasNullNiagaraAssetProperty(VfxComponent);
 
 		bool bSavedForceSolo = false;
 		const bool bHasForceSoloState = bIsNiagaraLike && NiagaraVfxInternal::TryReflectiveBoolGetter(VfxComponent, TEXT("GetForceSolo"), bSavedForceSolo);
@@ -193,15 +206,19 @@ namespace ADO_NS
 
 		const FBoxSphereBounds BSB = VfxComponent->CalcBounds(VfxComponent->GetComponentTransform());
 		const FBox Bounds = BSB.GetBox();
-		const double RawSpanD = (Bounds.IsValid && !Bounds.Min.ContainsNaN() && !Bounds.Max.ContainsNaN())
-			? Bounds.GetSize().Size()
-			: 0.0;
-		const bool bFiniteBounds = Bounds.IsValid && !Bounds.Min.ContainsNaN() && !Bounds.Max.ContainsNaN() &&
-			FMath::IsFinite(RawSpanD) && RawSpanD <= static_cast<double>(FLT_MAX * 0.5f) && !Bounds.GetCenter().ContainsNaN() &&
-			FMath::IsFinite(Bounds.GetCenter().X) && FMath::IsFinite(Bounds.GetCenter().Y) && FMath::IsFinite(Bounds.GetCenter().Z);
-		// Report finite sentinel (-1.0f) when bounds contain NaN/Inf so BoundsSpanCm is never misleadingly 0.0 or unserializable +Inf
-		Report.BoundsSpanCm = bFiniteBounds ? static_cast<float>(RawSpanD) : (Bounds.IsValid ? -1.0f : 0.0f);
-		Report.bDetectedBoundsExplosion = (!bFiniteBounds || !FMath::IsFinite(Report.BoundsSpanCm) || Report.BoundsSpanCm < 0.0f || Report.BoundsSpanCm > MaxAllowedBoundsSpanCm);
+		const bool bFiniteCoords = Bounds.IsValid &&
+			!Bounds.Min.ContainsNaN() && !Bounds.Max.ContainsNaN() &&
+			FMath::IsFinite(Bounds.Min.X) && FMath::IsFinite(Bounds.Min.Y) && FMath::IsFinite(Bounds.Min.Z) &&
+			FMath::IsFinite(Bounds.Max.X) && FMath::IsFinite(Bounds.Max.Y) && FMath::IsFinite(Bounds.Max.Z);
+		const double RawSpanD = bFiniteCoords ? Bounds.GetSize().Size() : 0.0;
+		const FVector RawCenter = bFiniteCoords ? Bounds.GetCenter() : FVector::ZeroVector;
+		const bool bFiniteCenter = bFiniteCoords && !RawCenter.ContainsNaN() &&
+			FMath::IsFinite(RawCenter.X) && FMath::IsFinite(RawCenter.Y) && FMath::IsFinite(RawCenter.Z);
+		const bool bBoundsHasNonFinite = Bounds.IsValid && (!bFiniteCoords || !bFiniteCenter || !FMath::IsFinite(RawSpanD) || RawSpanD > static_cast<double>(FLT_MAX) * 0.5);
+		const bool bFiniteBounds = Bounds.IsValid && !bBoundsHasNonFinite;
+		// Report finite sentinel (-1.0f) when valid bounds contain NaN/Inf so BoundsSpanCm is never misleadingly 0.0 or unserializable +Inf
+		Report.BoundsSpanCm = bFiniteBounds ? static_cast<float>(RawSpanD) : (bBoundsHasNonFinite ? -1.0f : 0.0f);
+		Report.bDetectedBoundsExplosion = bBoundsHasNonFinite || !FMath::IsFinite(Report.BoundsSpanCm) || Report.BoundsSpanCm < 0.0f || Report.BoundsSpanCm > MaxAllowedBoundsSpanCm;
 
 		const FVector CompLoc = VfxComponent->GetComponentLocation();
 		const FVector SafeFallbackCenter = (!CompLoc.ContainsNaN() && FMath::IsFinite(CompLoc.X) && FMath::IsFinite(CompLoc.Y) && FMath::IsFinite(CompLoc.Z))
@@ -268,7 +285,7 @@ namespace ADO_NS
 				VfxAov1 = BgAov;
 			}
 		}
-		else
+		else if (bEmitterActiveAndVisible && !bHasNullNiagaraAsset)
 		{
 			// Software fallback (-NullRHI): rasterize extracted primitive geometry if present, else rely on finite bounds check
 			FActualGpuMeshReadbackData Geom;
@@ -313,9 +330,10 @@ namespace ADO_NS
 				if (Diff0 > 0.03f || Diff1 > 0.03f)
 				{
 					++ActivePx;
-					const float Lum0 = bC0Finite ? LinearLuminance(C0) : 0.0f;
-					const float Lum1 = (bHasAov1 && bC1Finite) ? LinearLuminance(C1) : 0.0f;
-					const float PeakPxLum = FMath::Max(Lum0, Lum1);
+					const float BgLum = LinearLuminance(SafeBg);
+					const float ExcessLum0 = (Diff0 > 0.03f && bC0Finite) ? FMath::Max(0.0f, LinearLuminance(C0) - BgLum) : 0.0f;
+					const float ExcessLum1 = (Diff1 > 0.03f && bHasAov1 && bC1Finite) ? FMath::Max(0.0f, LinearLuminance(C1) - BgLum) : 0.0f;
+					const float PeakPxLum = FMath::Max(ExcessLum0, ExcessLum1);
 					Report.PeakHdrLuminance = FMath::Max(Report.PeakHdrLuminance, PeakPxLum);
 					if (PeakPxLum > MaxAllowedPeakHdrLuminance * 0.5f)
 					{
@@ -330,7 +348,7 @@ namespace ADO_NS
 				}
 			}
 		}
-		else if (!bGpuCaptureFailed && VfxAov0.DepthPixels.Num() == TotalPx)
+		else if (!bGpuCaptureFailed && bEmitterActiveAndVisible && VfxAov0.DepthPixels.Num() == TotalPx)
 		{
 			const float MaxFg = SafeSpan * 6.0f;
 			for (int32 i = 0; i < TotalPx; ++i)
@@ -350,7 +368,11 @@ namespace ADO_NS
 
 		Report.bDetectedNanOrInfPixels = (Report.NanOrInfPixelCount > 0);
 		Report.bDetectedOverbrightBlowout = (Report.PeakHdrLuminance > MaxAllowedPeakHdrLuminance || Report.OverbrightPixelRatio > MaxAllowedOverbrightRatio);
-		Report.bDetectedInvisibleOrDeadEmitter = (Report.bUsedHardwareRhi && ActivePx == 0) || (!Report.bUsedHardwareRhi && Report.BoundsSpanCm < 0.1f && ActivePx == 0);
+		Report.bDetectedInvisibleOrDeadEmitter = !Report.bDetectedNanOrInfPixels && (
+			!bEmitterActiveAndVisible ||
+			(!Report.bUsedHardwareRhi && bHasNullNiagaraAsset) ||
+			(Report.bUsedHardwareRhi && ActivePx == 0) ||
+			(!Report.bUsedHardwareRhi && Report.BoundsSpanCm < 0.1f && ActivePx == 0));
 
 		if (bGpuCaptureFailed) Report.FailureCode = TEXT("VFX_CAPTURE_FAILED");
 		else if (Report.bDetectedNanOrInfPixels) Report.FailureCode = TEXT("VFX_NAN_OR_INF_SHADER_EXPLOSION");
@@ -372,10 +394,19 @@ namespace ADO_NS
 				{
 					const int32 Idx = y * SafeRes + x;
 					const FLinearColor C0 = VfxAov0.HdrColorPixels.IsValidIndex(Idx) ? VfxAov0.HdrColorPixels[Idx] : FLinearColor::Black;
+					const bool bC0Finite = FMath::IsFinite(C0.R) && FMath::IsFinite(C0.G) && FMath::IsFinite(C0.B);
+					const FLinearColor C1 = VfxAov1.HdrColorPixels.IsValidIndex(Idx) ? VfxAov1.HdrColorPixels[Idx] : C0;
+					const bool bC1Finite = FMath::IsFinite(C1.R) && FMath::IsFinite(C1.G) && FMath::IsFinite(C1.B);
 					const FLinearColor Bg = BgAov.HdrColorPixels.IsValidIndex(Idx) ? BgAov.HdrColorPixels[Idx] : FLinearColor::Black;
-					const bool bNan = !FMath::IsFinite(C0.R) || !FMath::IsFinite(C0.G) || !FMath::IsFinite(C0.B);
+					const bool bBgFinite = FMath::IsFinite(Bg.R) && FMath::IsFinite(Bg.G) && FMath::IsFinite(Bg.B);
+					const FLinearColor SafeBg = bBgFinite ? Bg : FLinearColor::Black;
+					const bool bNan = !bC0Finite || !bC1Finite;
 					Canvas[y * W + x] = bNan ? FColor(255, 0, 255, 255) : TonemapAcesToSrgb(C0);
-					const float Diff = bNan ? 1.0f : FMath::Clamp((FMath::Abs(C0.R - Bg.R) + FMath::Abs(C0.G - Bg.G) + FMath::Abs(C0.B - Bg.B)) * 0.5f, 0.0f, 1.0f);
+					const float Diff = bNan ? 1.0f : FMath::Clamp(
+						FMath::Max(
+							FMath::Abs(C0.R - SafeBg.R) + FMath::Abs(C0.G - SafeBg.G) + FMath::Abs(C0.B - SafeBg.B),
+							FMath::Abs(C1.R - SafeBg.R) + FMath::Abs(C1.G - SafeBg.G) + FMath::Abs(C1.B - SafeBg.B)) * 0.5f,
+						0.0f, 1.0f);
 					Canvas[y * W + (SafeRes + x)] = bNan
 						? FColor(255, 0, 255, 255)
 						: FColor(static_cast<uint8>(Diff * 255.0f), static_cast<uint8>(Diff * 180.0f), static_cast<uint8>(Diff * 40.0f), 255);

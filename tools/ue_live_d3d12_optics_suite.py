@@ -1,6 +1,7 @@
 """Unreal Engine Python GPU test suite invoked by tools/run_live_d3d12_tests.py.
 
-Runs inside UnrealEditor-Cmd.exe with `-AllowCommandletRendering` (live D3D12/Vulkan/Metal GPU RHI).
+Runs inside offscreen UnrealEditor.exe (-RenderOffscreen -ExecutePythonScript=...) by default, or headless
+UnrealEditor-Cmd.exe (-run=pythonscript -AllowCommandletRendering) with --commandlet (live D3D12/Vulkan/Metal GPU RHI).
 Never modifies or saves user maps: spawns isolated transient test actors, runs AgentDataOptics lenses,
 writes diagnostic PNGs + live_d3d12_report.json into `ADO_LIVE_TEST_OUT_DIR`, and cleans up all actors.
 """
@@ -312,8 +313,8 @@ def run_suite() -> None:
 
         spawned.extend([ramp, grounded, floating_prop, sunk_prop])
         p_ground = out_dir / "05_level_grounding.png"
-        grep_flush = ado.run_level_grounding_data_optics(world, [grounded], 15.0, 25.0, 200.0, "")
-        grep = ado.run_level_grounding_data_optics(world, [grounded, floating_prop, sunk_prop], 15.0, 25.0, 200.0, p_ground.as_posix())
+        grep_flush = ado.run_level_grounding_data_optics([grounded], 15.0, 25.0, 200.0, "")
+        grep = ado.run_level_grounding_data_optics([grounded, floating_prop, sunk_prop], 15.0, 25.0, 200.0, p_ground.as_posix(), world)
         if _png_ok(p_ground):
             generated_pngs.append(str(p_ground))
         flush_slope = grep_flush.actor_metrics[0].surface_slope_deg if len(grep_flush.actor_metrics) > 0 else -1.0
@@ -407,10 +408,20 @@ def run_suite() -> None:
                     bool(vrep_mesh.used_hardware_rhi) and (not bool(vrep_mesh.detected_nan_or_inf_pixels)) and vrep_mesh.differential_active_pixel_count > 100 and _png_ok(p_vfx),
                     f"commandletGuard={vrep.failure_code} fallbackMeshDiffPx={vrep_mesh.differential_active_pixel_count} peakHdr={vrep_mesh.peak_hdr_luminance:.2f}",
                 )
+                hero_smc = hero_sphere.static_mesh_component
+                hero_smc.set_visibility(False, True)
+                try:
+                    vrep_dead = ado.run_niagara_vfx_data_optics(hero_smc, 256, 5000.0, 50.0, 0.25, "")
+                finally:
+                    hero_smc.set_visibility(True, True)
+                vrep_blow = ado.run_niagara_vfx_data_optics(hero_smc, 256, 5000.0, 0.01, 0.01, "")
                 record(
                     "08b_niagara_explosion_dead_and_blowout",
-                    True,
-                    "commandletGuard=VFX_NIAGARA_DISABLED_IN_COMMANDLET (use default offscreen Editor mode for full Niagara sim)",
+                    (not bool(vrep_dead.passed))
+                    and vrep_dead.failure_code == "VFX_INVISIBLE_OR_DEAD_EMITTER"
+                    and (not bool(vrep_blow.passed))
+                    and vrep_blow.failure_code == "VFX_HDR_BLOOM_BLOWOUT",
+                    f"commandletGuard={vrep.failure_code} deadCode={vrep_dead.failure_code} blowCode={vrep_blow.failure_code}(peak={vrep_blow.peak_hdr_luminance:.2f})",
                 )
             else:
                 if _png_ok(p_vfx):

@@ -30,13 +30,15 @@ namespace ADO_NS
 		{
 			TArray<FVector> Points;
 			TArray<FVector> Normals;
-			TMap<FIntVector, TArray<int32>> Cells;
+			TMap<FInt64Vector, TArray<int32>> Cells;
+			FVector Origin = FVector::ZeroVector;
 			double CellSizeCm = 2.0;
 
 			void Build(const TArray<FVector>& InPoints, const TArray<FVector>& InNormals, double InCellSizeCm)
 			{
 				Points = InPoints;
 				Normals = InNormals;
+				Origin = (Points.Num() > 0) ? Points[0] : FVector::ZeroVector;
 				CellSizeCm = FMath::Max(InCellSizeCm, 0.5);
 				Cells.Reset();
 				for (int32 i = 0; i < Points.Num(); ++i)
@@ -45,20 +47,20 @@ namespace ADO_NS
 				}
 			}
 
-			FIntVector ToCell(const FVector& P) const
+			FInt64Vector ToCell(const FVector& P) const
 			{
-				return FIntVector(
-					FMath::FloorToInt(P.X / CellSizeCm),
-					FMath::FloorToInt(P.Y / CellSizeCm),
-					FMath::FloorToInt(P.Z / CellSizeCm));
+				return FInt64Vector(
+					FMath::FloorToInt64((P.X - Origin.X) / CellSizeCm),
+					FMath::FloorToInt64((P.Y - Origin.Y) / CellSizeCm),
+					FMath::FloorToInt64((P.Z - Origin.Z) / CellSizeCm));
 			}
 
 			int32 QueryNearestIndex(const FVector& Q, double& OutDistCm, int32 MaxRadius = 4) const
 			{
 				OutDistCm = 0.0;
 				if (Points.Num() == 0) return INDEX_NONE;
-				const FIntVector Base = ToCell(Q);
-				double BestD2 = 1.0e18;
+				const FInt64Vector Base = ToCell(Q);
+				double BestD2 = DBL_MAX;
 				int32 BestIdx = INDEX_NONE;
 
 				for (int32 r = 0; r <= MaxRadius; ++r)
@@ -70,7 +72,7 @@ namespace ADO_NS
 							for (int32 dx = -r; dx <= r; ++dx)
 							{
 								if (r > 0 && FMath::Abs(dx) != r && FMath::Abs(dy) != r && FMath::Abs(dz) != r) continue;
-								if (const TArray<int32>* Bucket = Cells.Find(FIntVector(Base.X + dx, Base.Y + dy, Base.Z + dz)))
+								if (const TArray<int32>* Bucket = Cells.Find(FInt64Vector(Base.X + dx, Base.Y + dy, Base.Z + dz)))
 								{
 									for (int32 Idx : *Bucket)
 									{
@@ -109,7 +111,7 @@ namespace ADO_NS
 		static float QuantileSorted(const TArray<float>& Sorted, float Q)
 		{
 			if (Sorted.Num() == 0) return 0.0f;
-			const int32 Idx = FMath::Clamp(FMath::FloorToInt(Q * static_cast<float>(Sorted.Num() - 1)), 0, Sorted.Num() - 1);
+			const int32 Idx = FMath::Clamp(FMath::FloorToInt32(Q * static_cast<float>(Sorted.Num() - 1)), 0, Sorted.Num() - 1);
 			return Sorted[Idx];
 		}
 

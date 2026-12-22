@@ -20,6 +20,7 @@ class USceneCaptureComponent2D;
 class FMultiSizeIndexContainer;
 class FStaticMeshVertexBuffer;
 class FSkinWeightVertexBuffer;
+struct FSkelMeshRenderSection;
 class IConsoleVariable;
 
 namespace ADO_NS
@@ -31,11 +32,37 @@ namespace ADO_NS
 	ADO_API bool CheckComponentHasFallbackOrInvalidMaterial(UPrimitiveComponent* Comp);
 
 	/**
+	 * Returns true if Comp is a UChaosClothComponent (or subclass) via zero-link reflection.
+	 * Returns false when ADO_WITH_CHAOS_CLOTH == 0.
+	 */
+	ADO_API bool IsChaosClothComponent(const UPrimitiveComponent* Comp);
+
+	/**
 	 * Spawns a transient UChaosClothComponent (if ChaosClothAsset plugin is enabled) or generic
 	 * USkinnedMeshComponent inside Scene for a non-USkeletalMesh USkinnedAsset (e.g. UChaosClothAssetBase)
 	 * via UE reflection — zero link dependency on ChaosClothAssetEngine!
 	 */
 	ADO_API USkinnedMeshComponent* SpawnTransientChaosClothComponent(UObject* SkinnedClothAsset, FPreviewScene& Scene);
+
+	/**
+	 * Accumulates active MorphTarget local-space pre-skin position deltas for LodIndex into OutPreSkinDeltas.
+	 * Returns true if at least one non-zero morph delta was accumulated.
+	 */
+	ADO_API bool AccumulateActiveMorphTargetPositionDeltas(
+		const USkinnedMeshComponent* SkinnedComp,
+		int32 LodIndex,
+		int32 NumVerts,
+		TArray<FVector3f>& OutPreSkinDeltas);
+
+	/**
+	 * Skins a pre-skin local-space morph delta vector using the vertex's Section BoneMap and RefToLocals.
+	 */
+	ADO_API FVector3f ComputeSkinnedMorphPositionDelta(
+		uint32 VertexIndex,
+		const FVector3f& PreSkinDelta,
+		const FSkelMeshRenderSection& Section,
+		const FSkinWeightVertexBuffer& SkinWeightBuffer,
+		const TArray<FMatrix44f>& RefToLocals);
 
 	ADO_API FBaseColorStats EvaluateBaseColorAndHdrOptics(
 		const TArray<FLinearColor>& BaseColorPixels,

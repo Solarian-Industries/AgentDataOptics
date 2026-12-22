@@ -40,6 +40,7 @@
 #include "GameFramework/Actor.h"
 #include "HAL/FileManager.h"
 #include "Materials/Material.h"
+#include "Materials/MaterialInstanceDynamic.h"
 #include "MeshDescription.h"
 #include "Misc/Paths.h"
 #include "Misc/ScopeExit.h"
@@ -542,8 +543,12 @@ bool FADOLocomotionLookdevVfxSlicesTest::RunTest(const FString& Parameters)
 	// 2. LumenLookdev 4-angle polar-included orbit software path evaluates foreground pixels & writes diagnostic strip
 	const FString LookdevPng = FPaths::Combine(FPaths::ProjectSavedDir(), TEXT("AgentDataOpticsTests/lumen_lookdev.png"));
 	ADOTestHelpers::CleanTestFile(LookdevPng);
-	ON_SCOPE_EXIT { ADOTestHelpers::CleanTestFile(LookdevPng); };
 	const ADO_NS::FLumenLookdevReport LookdevRep = ADO_NS::RunLumenLookdevDataOptics(Host, 160, 0.20f, 0.15f, 0.05f, 0.12f, LookdevPng);
+	ON_SCOPE_EXIT
+	{
+		ADOTestHelpers::CleanTestFile(LookdevPng);
+		ADOTestHelpers::CleanTestFile(LookdevRep.WorstViewStripPngPath);
+	};
 	TestEqual(TEXT("LumenLookdev evaluated 4 polar-included orbit views"), LookdevRep.EvaluatedViewCount, 4);
 	TestEqual(TEXT("LumenLookdev has 0 NaN fireflies"), LookdevRep.NanOrInfPixelCount, 0);
 	TestTrue(TEXT("LumenLookdev captured > 0 foreground pixels"), LookdevRep.ForegroundPixelCount > 0);
@@ -1306,11 +1311,11 @@ bool FADOBugHuntRegressionsTest::RunTest(const FString& Parameters)
 	TriggerSphere->SetupAttachment(GroundedProp->GetRootComponent());
 	TriggerSphere->RegisterComponent();
 
-	const FADOLevelGroundingReport NullWorldRep = Sub->RunLevelGroundingDataOptics(nullptr, { GroundedProp }, 15.0f, 25.0f, 200.0f, TEXT(""));
+	const FADOLevelGroundingReport NullWorldRep = Sub->RunLevelGroundingDataOptics({ GroundedProp }, 15.0f, 25.0f, 200.0f, TEXT(""), nullptr);
 	TestTrue(TEXT("Null OptionalWorldContext resolves actor world & ignores hidden USphereComponent"), NullWorldRep.bPassed);
 	TestEqual(TEXT("Evaluated 1 grounded actor"), NullWorldRep.AuditedActorCount, 1);
 
-	const FADOLevelGroundingReport AutoDiscRep = Sub->RunLevelGroundingDataOptics(World, {}, 15.0f, 25.0f, 200.0f, TEXT(""));
+	const FADOLevelGroundingReport AutoDiscRep = Sub->RunLevelGroundingDataOptics({}, 15.0f, 25.0f, 200.0f, TEXT(""), World);
 	TestTrue(TEXT("Empty TargetActors auto-discovers props while excluding FloorSlab"), AutoDiscRep.AuditedActorCount >= 1);
 	for (const FADOLevelGroundedActorMetric& Entry : AutoDiscRep.ActorMetrics)
 	{
@@ -1406,6 +1411,7 @@ bool FADOBugHuntRegressionsTest::RunTest(const FString& Parameters)
 	// 9. DeformationDiff Asset-vs-Component transform alignment: identical mesh placed at offset world transform must report 0 mm displacement
 	UStaticMesh* EngineSphere = LoadObject<UStaticMesh>(nullptr, TEXT("/Engine/BasicShapes/Sphere.Sphere"));
 	UMaterialInterface* BasicMat = LoadObject<UMaterialInterface>(nullptr, TEXT("/Engine/BasicShapes/BasicShapeMaterial.BasicShapeMaterial"));
+	TestNotNull(TEXT("Engine Sphere StaticMesh loaded"), EngineSphere);
 	if (EngineSphere)
 	{
 		AActor* OffsetHost = World->SpawnActor<AActor>();
@@ -1551,7 +1557,7 @@ namespace ADOPoseTestHelpers
 		FTransform LocalRefPose;
 	};
 
-	USkeletalMesh* BuildSkeletonOnlyMesh(const FString& Name, const TArray<FBoneDef>& Bones)
+	USkeletalMesh* BuildSkeletonOnlyMesh(const FString& Name, const TArray<FBoneDef>& Bones, int32 NumLods = 1)
 	{
 		USkeleton* Skel = NewObject<USkeleton>(
 			GetTransientPackage(),
@@ -1572,65 +1578,76 @@ namespace ADOPoseTestHelpers
 		Mesh->GetRefSkeleton() = Skel->GetReferenceSkeleton();
 		Mesh->CalculateInvRefMatrices();
 		Mesh->GetMaterials().Add(FSkeletalMaterial(UMaterial::GetDefaultMaterial(MD_Surface), true, false, TEXT("Default"), TEXT("Default")));
-		FSkeletalMeshLODInfo& LodInfo = Mesh->AddLODInfo();
-		LodInfo.BuildSettings.bRecomputeNormals = false;
-		LodInfo.BuildSettings.bRecomputeTangents = false;
-		if (FSkeletalMeshModel* ImportedModel = Mesh->GetImportedModel())
+
+		const int32 SafeLodCount = FMath::Max(1, NumLods);
+		for (int32 LodIdx = 0; LodIdx < SafeLodCount; ++LodIdx)
 		{
-			if (ImportedModel->LODModels.Num() == 0)
+			FSkeletalMeshLODInfo& LodInfo = Mesh->AddLODInfo();
+			LodInfo.BuildSettings.bRecomputeNormals = false;
+			LodInfo.BuildSettings.bRecomputeTangents = false;
+			LodInfo.ScreenSize.Default = (LodIdx == 0) ? 1.0f : (0.5f / static_cast<float>(LodIdx));
+			if (FSkeletalMeshModel* ImportedModel = Mesh->GetImportedModel())
 			{
-				ImportedModel->LODModels.Add(new FSkeletalMeshLODModel());
+				while (ImportedModel->LODModels.Num() <= LodIdx)
+				{
+					ImportedModel->LODModels.Add(new FSkeletalMeshLODModel());
+				}
 			}
+
+			// Attach a minimal single triangle so USkeletalMesh::Build() creates valid FSkeletalMeshRenderData
+			// and USkeletalMeshComponent::RefreshBoneTransforms() evaluates real CS transforms with zero warnings.
+			FMeshDescription MD;
+			FSkeletalMeshAttributes Attrs(MD);
+			Attrs.Register();
+			{
+				const FReferenceSkeleton& Ref = Mesh->GetRefSkeleton();
+				auto BNames = Attrs.GetBoneNames();
+				auto BParents = Attrs.GetBoneParentIndices();
+				auto BPoses = Attrs.GetBonePoses();
+				for (int32 b = 0; b < Ref.GetRawBoneNum(); ++b)
+				{
+					const FBoneID BID = Attrs.CreateBone();
+					BNames[BID] = Ref.GetBoneName(b);
+					BParents[BID] = Ref.GetRawParentIndex(b);
+					BPoses[BID] = Ref.GetRawRefBonePose()[b];
+				}
+			}
+			const FPolygonGroupID PG = MD.CreatePolygonGroup();
+			Attrs.GetPolygonGroupMaterialSlotNames()[PG] = TEXT("Default");
+			TVertexAttributesRef<FVector3f> VPos = MD.GetVertexPositions();
+			FSkinWeightsVertexAttributesRef VSW = Attrs.GetVertexSkinWeights();
+			TVertexInstanceAttributesRef<FVector3f> INorm = Attrs.GetVertexInstanceNormals();
+			TVertexInstanceAttributesRef<FVector3f> ITan = Attrs.GetVertexInstanceTangents();
+			TVertexInstanceAttributesRef<FVector2f> IUV = Attrs.GetVertexInstanceUVs();
+			IUV.SetNumChannels(1);
+			const UE::AnimationCore::FBoneWeights RootW = UE::AnimationCore::FBoneWeights::Create({ UE::AnimationCore::FBoneWeight(0, 1.0f) });
+			const int32 LastBoneIdx = FMath::Max(0, Bones.Num() - 1);
+			const int32 MidBoneIdx = FMath::Clamp(Bones.Num() - 2, 0, LastBoneIdx);
+			const UE::AnimationCore::FBoneWeights MidW = UE::AnimationCore::FBoneWeights::Create({ UE::AnimationCore::FBoneWeight(static_cast<FBoneIndexType>(MidBoneIdx), 1.0f) });
+			const UE::AnimationCore::FBoneWeights LastW = UE::AnimationCore::FBoneWeights::Create({ UE::AnimationCore::FBoneWeight(static_cast<FBoneIndexType>(LastBoneIdx), 1.0f) });
+			const FVertexID V0 = MD.CreateVertex();
+			const FVertexID V1 = MD.CreateVertex();
+			const FVertexID V2 = MD.CreateVertex();
+			VPos[V0] = FVector3f(0.0f, 0.0f, 0.0f);
+			VPos[V1] = FVector3f(10.0f, 0.0f, 0.0f);
+			VPos[V2] = FVector3f(0.0f, 10.0f, 0.0f);
+			VSW.Set(V0, RootW);
+			VSW.Set(V1, (SafeLodCount > 1) ? MidW : RootW);
+			VSW.Set(V2, (SafeLodCount > 1) ? LastW : RootW);
+			auto MkI = [&](FVertexID V, FVector2f UV)
+			{
+				const FVertexInstanceID I = MD.CreateVertexInstance(V);
+				INorm[I] = FVector3f(0.0f, 0.0f, 1.0f);
+				ITan[I] = FVector3f(1.0f, 0.0f, 0.0f);
+				IUV.Set(I, 0, UV);
+				return I;
+			};
+			MD.CreateTriangle(PG, { MkI(V0, FVector2f(0.0f, 0.0f)), MkI(V1, FVector2f(1.0f, 0.0f)), MkI(V2, FVector2f(0.0f, 1.0f)) });
+
+			Mesh->CreateMeshDescription(LodIdx, MoveTemp(MD));
+			Mesh->CommitMeshDescription(LodIdx);
 		}
 
-		// Attach a minimal single triangle so USkeletalMesh::Build() creates valid FSkeletalMeshRenderData
-		// and USkeletalMeshComponent::RefreshBoneTransforms() evaluates real CS transforms with zero warnings.
-		FMeshDescription MD;
-		FSkeletalMeshAttributes Attrs(MD);
-		Attrs.Register();
-		{
-			const FReferenceSkeleton& Ref = Mesh->GetRefSkeleton();
-			auto BNames = Attrs.GetBoneNames();
-			auto BParents = Attrs.GetBoneParentIndices();
-			auto BPoses = Attrs.GetBonePoses();
-			for (int32 b = 0; b < Ref.GetRawBoneNum(); ++b)
-			{
-				const FBoneID BID = Attrs.CreateBone();
-				BNames[BID] = Ref.GetBoneName(b);
-				BParents[BID] = Ref.GetRawParentIndex(b);
-				BPoses[BID] = Ref.GetRawRefBonePose()[b];
-			}
-		}
-		const FPolygonGroupID PG = MD.CreatePolygonGroup();
-		Attrs.GetPolygonGroupMaterialSlotNames()[PG] = TEXT("Default");
-		TVertexAttributesRef<FVector3f> VPos = MD.GetVertexPositions();
-		FSkinWeightsVertexAttributesRef VSW = Attrs.GetVertexSkinWeights();
-		TVertexInstanceAttributesRef<FVector3f> INorm = Attrs.GetVertexInstanceNormals();
-		TVertexInstanceAttributesRef<FVector3f> ITan = Attrs.GetVertexInstanceTangents();
-		TVertexInstanceAttributesRef<FVector2f> IUV = Attrs.GetVertexInstanceUVs();
-		IUV.SetNumChannels(1);
-		const UE::AnimationCore::FBoneWeights RootW = UE::AnimationCore::FBoneWeights::Create({ UE::AnimationCore::FBoneWeight(0, 1.0f) });
-		const FVertexID V0 = MD.CreateVertex();
-		const FVertexID V1 = MD.CreateVertex();
-		const FVertexID V2 = MD.CreateVertex();
-		VPos[V0] = FVector3f(0.0f, 0.0f, 0.0f);
-		VPos[V1] = FVector3f(10.0f, 0.0f, 0.0f);
-		VPos[V2] = FVector3f(0.0f, 10.0f, 0.0f);
-		VSW.Set(V0, RootW);
-		VSW.Set(V1, RootW);
-		VSW.Set(V2, RootW);
-		auto MkI = [&](FVertexID V, FVector2f UV)
-		{
-			const FVertexInstanceID I = MD.CreateVertexInstance(V);
-			INorm[I] = FVector3f(0.0f, 0.0f, 1.0f);
-			ITan[I] = FVector3f(1.0f, 0.0f, 0.0f);
-			IUV.Set(I, 0, UV);
-			return I;
-		};
-		MD.CreateTriangle(PG, { MkI(V0, FVector2f(0.0f, 0.0f)), MkI(V1, FVector2f(1.0f, 0.0f)), MkI(V2, FVector2f(0.0f, 1.0f)) });
-
-		Mesh->CreateMeshDescription(0, MoveTemp(MD));
-		Mesh->CommitMeshDescription(0);
 		Mesh->Build();
 		FAssetCompilingManager::Get().FinishAllCompilation();
 		return Mesh;
@@ -1919,11 +1936,15 @@ bool FADOLumenLookdevUnlitBackdropAuditTest::RunTest(const FString& Parameters)
 	TestNotNull(TEXT("Preview world valid"), World);
 	if (!World) return false;
 
-	// Build a valid non-fallback lit material for the subject and an MSM_Unlit material for the backdrop plane
-	TStrongObjectPtr<UMaterial> SubjectMat(NewObject<UMaterial>(
-		GetTransientPackage(),
-		MakeUniqueObjectName(GetTransientPackage(), UMaterial::StaticClass(), TEXT("ADO_LookdevSubjectMat")),
-		RF_Transient));
+	// Build a compiled non-fallback lit BasicShapeMaterial MID for the subject (passes both Hardware RHI and -NullRHI)
+	// and an MSM_Unlit material for the backdrop plane
+	UMaterialInterface* BasicShapeMat = LoadObject<UMaterialInterface>(nullptr, TEXT("/Engine/BasicShapes/BasicShapeMaterial.BasicShapeMaterial"));
+	TestNotNull(TEXT("BasicShapeMaterial loaded"), BasicShapeMat);
+	if (!BasicShapeMat) return false;
+	TStrongObjectPtr<UMaterialInstanceDynamic> SubjectMat(UMaterialInstanceDynamic::Create(BasicShapeMat, GetTransientPackage()));
+	TestNotNull(TEXT("Subject MID created"), SubjectMat.Get());
+	if (!SubjectMat.IsValid()) return false;
+	SubjectMat->SetVectorParameterValue(TEXT("Color"), FLinearColor(0.35f, 0.38f, 0.42f, 1.0f));
 	TStrongObjectPtr<UMaterial> UnlitBackdropMat(NewObject<UMaterial>(
 		GetTransientPackage(),
 		MakeUniqueObjectName(GetTransientPackage(), UMaterial::StaticClass(), TEXT("ADO_UnlitBackdropMat")),
@@ -1964,6 +1985,329 @@ bool FADOLumenLookdevUnlitBackdropAuditTest::RunTest(const FString& Parameters)
 	const FADOLumenLookdevReport PassRep = Sub->RunLumenLookdevDataOptics(SubjectActor, 128);
 	TestTrue(FString::Printf(TEXT("Disabling CastShadow & DFAO passes LumenLookdev audit (%s)"), *PassRep.SummaryLog), PassRep.bPassed);
 	TestEqual(TEXT("ShadowCastingBackdropCount == 0 after fix"), PassRep.ShadowCastingBackdropCount, 0);
+
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+	FADOBugHunt2RegressionsTest,
+	"AgentDataOptics.Core.BugHunt2Regressions",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FADOBugHunt2RegressionsTest::RunTest(const FString& Parameters)
+{
+	UAgentDataOpticsSubsystem* Sub = GEditor ? GEditor->GetEditorSubsystem<UAgentDataOpticsSubsystem>() : nullptr;
+	TestNotNull(TEXT("AgentDataOpticsSubsystem available"), Sub);
+	if (!Sub) return false;
+
+	// (a) UMG premultiplied sRGB alpha contrast (25% white over Dark Dungeon passes WCAG > 4.5:1
+	//     instead of A^1.2 darkening fail; transparent-pixel RGB diff ignored in HoverPixelDiffRatio)
+	{
+		constexpr int32 W = 160;
+		constexpr int32 H = 90;
+		TArray<FColor> PremulHud;
+		PremulHud.Init(FColor(0, 0, 0, 0), W * H);
+		for (int32 y = 25; y < 65; ++y)
+		{
+			for (int32 x = 60; x < 100; ++x)
+			{
+				// 25% white premultiplied in sRGB: R=G=B=A=64 -> straight white (1.0) at 25% alpha
+				// Linear composite over Dark Dungeon (~0.0052) gives ~0.255 -> WCAG ~5.5:1 (> 4.5:1).
+				PremulHud[y * W + x] = FColor(64, 64, 64, 64);
+			}
+		}
+		TArray<FColor> HoverHud = PremulHud;
+		for (int32 y = 0; y < 50; ++y)
+		{
+			for (int32 x = 0; x < 50; ++x)
+			{
+				// Fully transparent (A == 0) RGB garbage must NOT inflate HoverPixelDiffRatio
+				HoverHud[y * W + x] = FColor(255, 128, 64, 0);
+			}
+		}
+		const ADO_NS::FUmgHudOpticsReport PremulRep = ADO_NS::RunUmgHudBufferDataOptics(
+			PremulHud, W, H, &HoverHud, 0.005f, 4.5f, 2.0f, TEXT(""), /*bPremultipliedAlpha=*/true);
+		TestTrue(FString::Printf(TEXT("25%% premultiplied sRGB white over Dark Dungeon passes WCAG > 4.5:1 (Dungeon=%.2f, %s)"),
+			PremulRep.MeanWcagContrastOnDungeon, *PremulRep.SummaryLog),
+			PremulRep.bPassed && PremulRep.MeanWcagContrastOnDungeon > 4.5f);
+		TestTrue(FString::Printf(TEXT("Transparent-pixel RGB diff ignored in HoverPixelDiffRatio (got %.4f)"),
+			PremulRep.HoverPixelDiffRatio),
+			PremulRep.HoverPixelDiffRatio <= 0.001f);
+	}
+
+	// (b) LevelGrounding: buried 60 cm actor detected as bSunk (not Unsupported),
+	//     and attached child actor ignored (does not mask a floating parent)
+	{
+		FPreviewScene::ConstructionValues CV;
+		CV.SetTransactional(false);
+		CV.SetCreatePhysicsScene(false);
+		FPreviewScene Scene(CV);
+		UWorld* World = Scene.GetWorld();
+		TestNotNull(TEXT("LevelGrounding regression preview world valid"), World);
+		if (!World) return false;
+
+		AActor* Floor = World->SpawnActor<AActor>();
+		ADOTestHelpers::AttachCylinder(Floor, TEXT("FloorSlab"), 400.0, -10.0, 0.0, true);
+
+		// Actor buried 60 cm below floor (bottom Z = -60 cm, top Z = +40 cm)
+		AActor* BuriedProp = World->SpawnActor<AActor>();
+		ADOTestHelpers::AttachCylinder(BuriedProp, TEXT("BuriedProp60cm"), 20.0, -60.0, 40.0, true);
+		BuriedProp->SetActorLocation(FVector(-120.0, 0.0, 0.0));
+
+		const FADOLevelGroundingReport BuriedRep = Sub->RunLevelGroundingDataOptics(
+			{ BuriedProp }, 15.0f, 25.0f, 200.0f, TEXT(""), World);
+		TestFalse(TEXT("60 cm buried actor fails grounding"), BuriedRep.bPassed);
+		TestEqual(TEXT("60 cm buried actor counted as sunk"), BuriedRep.SunkActorCount, 1);
+		TestEqual(TEXT("60 cm buried actor NOT misclassified as unsupported"), BuriedRep.UnsupportedActorCount, 0);
+		TestTrue(TEXT("60 cm buried actor metric bSunk == true"),
+			BuriedRep.ActorMetrics.Num() == 1 && BuriedRep.ActorMetrics[0].bSunk);
+
+		// Floating parent (+30 cm above floor) with an attached child directly underneath its bottom face
+		AActor* ParentFloating = World->SpawnActor<AActor>();
+		ADOTestHelpers::AttachCylinder(ParentFloating, TEXT("ParentFloating"), 20.0, 30.0, 80.0, true);
+		ParentFloating->SetActorLocation(FVector(120.0, 0.0, 0.0));
+
+		AActor* AttachedChild = World->SpawnActor<AActor>();
+		ADOTestHelpers::AttachCylinder(AttachedChild, TEXT("AttachedChildUnder"), 25.0, 20.0, 30.0, true);
+		AttachedChild->SetActorLocation(FVector(120.0, 0.0, 0.0));
+		AttachedChild->AttachToActor(ParentFloating, FAttachmentTransformRules::KeepWorldTransform);
+
+		const FADOLevelGroundingReport ParentFloatRep = Sub->RunLevelGroundingDataOptics(
+			{ ParentFloating }, 15.0f, 25.0f, 200.0f, TEXT(""), World);
+		TestFalse(TEXT("Floating parent with attached child underneath fails grounding"), ParentFloatRep.bPassed);
+		TestEqual(TEXT("Floating parent counted as floating (attached child ignored)"), ParentFloatRep.FloatingActorCount, 1);
+		TestTrue(FString::Printf(TEXT("Floating parent gap > 250 mm to real floor (got %.1f mm)"), ParentFloatRep.WorstFloatingGapMm),
+			ParentFloatRep.WorstFloatingGapMm > 250.0f);
+	}
+
+	// (c) LumenLookdev: hidden-in-game and null-mesh "Backdrop" components NOT falsely flagged
+	{
+		FPreviewScene::ConstructionValues CV;
+		CV.SetTransactional(false);
+		CV.SetCreatePhysicsScene(false);
+		FPreviewScene Scene(CV);
+		UWorld* World = Scene.GetWorld();
+		TestNotNull(TEXT("LumenLookdev regression preview world valid"), World);
+		if (!World) return false;
+
+		UMaterialInterface* BasicShapeMat = LoadObject<UMaterialInterface>(nullptr, TEXT("/Engine/BasicShapes/BasicShapeMaterial.BasicShapeMaterial"));
+		UStaticMesh* PlaneMesh = LoadObject<UStaticMesh>(nullptr, TEXT("/Engine/BasicShapes/Plane.Plane"));
+		TestNotNull(TEXT("BasicShapeMaterial loaded for BugHunt2"), BasicShapeMat);
+		TestNotNull(TEXT("Engine Plane loaded for BugHunt2"), PlaneMesh);
+		if (!BasicShapeMat || !PlaneMesh) return false;
+
+		TStrongObjectPtr<UMaterialInstanceDynamic> SubjectMat(UMaterialInstanceDynamic::Create(BasicShapeMat, GetTransientPackage()));
+		SubjectMat->SetVectorParameterValue(TEXT("Color"), FLinearColor(0.35f, 0.38f, 0.42f, 1.0f));
+		TStrongObjectPtr<UMaterial> UnlitMat(NewObject<UMaterial>(
+			GetTransientPackage(),
+			MakeUniqueObjectName(GetTransientPackage(), UMaterial::StaticClass(), TEXT("ADO_BugHunt2_UnlitBackdrop")),
+			RF_Transient));
+		UnlitMat->SetShadingModel(MSM_Unlit);
+
+		AActor* SubjectActor = World->SpawnActor<AActor>();
+		UDynamicMeshComponent* SubjectComp = ADOTestHelpers::AttachCylinder(SubjectActor, TEXT("HeroMesh"), 25.0, 0.0, 120.0, true);
+		SubjectComp->SetMaterial(0, SubjectMat.Get());
+
+		// Actor hidden in game with a backdrop plane casting shadow/DFAO -> must be ignored
+		AActor* HiddenActorBackdrop = World->SpawnActor<AActor>();
+		UStaticMeshComponent* HiddenActorComp = NewObject<UStaticMeshComponent>(HiddenActorBackdrop, TEXT("BackdropHiddenActorPlane"));
+		HiddenActorComp->SetStaticMesh(PlaneMesh);
+		HiddenActorComp->SetMaterial(0, UnlitMat.Get());
+		HiddenActorComp->CastShadow = true;
+		HiddenActorComp->bAffectDistanceFieldLighting = true;
+		HiddenActorBackdrop->SetRootComponent(HiddenActorComp);
+		HiddenActorBackdrop->SetActorLocationAndRotation(FVector(0.0, -180.0, 60.0), FRotator(90.0, 0.0, 0.0));
+		HiddenActorBackdrop->SetActorHiddenInGame(true);
+		HiddenActorComp->RegisterComponent();
+
+		// Component hidden in game -> must be ignored
+		AActor* HiddenCompActor = World->SpawnActor<AActor>();
+		UStaticMeshComponent* HiddenComp = NewObject<UStaticMeshComponent>(HiddenCompActor, TEXT("BackdropHiddenCompPlane"));
+		HiddenComp->SetStaticMesh(PlaneMesh);
+		HiddenComp->SetMaterial(0, UnlitMat.Get());
+		HiddenComp->CastShadow = true;
+		HiddenComp->bAffectDistanceFieldLighting = true;
+		HiddenComp->SetHiddenInGame(true);
+		HiddenCompActor->SetRootComponent(HiddenComp);
+		HiddenCompActor->SetActorLocationAndRotation(FVector(0.0, -180.0, 60.0), FRotator(90.0, 0.0, 0.0));
+		HiddenComp->RegisterComponent();
+
+		// Visible "Backdrop" UStaticMeshComponent with null StaticMesh -> renders nothing, must NOT be flagged
+		AActor* NullMeshBackdropActor = World->SpawnActor<AActor>();
+		UStaticMeshComponent* NullMeshComp = NewObject<UStaticMeshComponent>(NullMeshBackdropActor, TEXT("BackdropNullMeshPlaceholder"));
+		NullMeshComp->SetStaticMesh(nullptr);
+		NullMeshComp->CastShadow = true;
+		NullMeshComp->bAffectDistanceFieldLighting = true;
+		NullMeshBackdropActor->SetRootComponent(NullMeshComp);
+		NullMeshBackdropActor->SetActorLocation(FVector(0.0, -180.0, 60.0));
+		NullMeshComp->RegisterComponent();
+
+		const FADOLumenLookdevReport BackdropRep = Sub->RunLumenLookdevDataOptics(SubjectActor, 128);
+		TestTrue(FString::Printf(TEXT("Hidden-in-game & null-mesh Backdrop components pass LumenLookdev (%s)"), *BackdropRep.SummaryLog),
+			BackdropRep.bPassed);
+		TestEqual(TEXT("ShadowCastingBackdropCount == 0 for hidden/null-mesh backdrops"), BackdropRep.ShadowCastingBackdropCount, 0);
+		TestNotEqual(TEXT("FailureCode is not LOOKDEV_UNLIT_BACKDROP_CASTS_SHADOW_OR_DFAO"),
+			BackdropRep.FailureCode, FString(TEXT("LOOKDEV_UNLIT_BACKDROP_CASTS_SHADOW_OR_DFAO")));
+	}
+
+	// (d) TopologyAudit: fine watertight mesh (0.3 mm edges) NOT falsely flagged as TOPO_UNWELDED_SEAMS,
+	//     AND mesh with a NaN vertex rejected (!bPassed)
+	{
+		auto BuildGridMesh = [](const FString& Name, int32 N, float StepCm, bool bInjectNaN, bool bRunBuild) -> UStaticMesh*
+		{
+			UStaticMesh* SM = NewObject<UStaticMesh>(
+				GetTransientPackage(),
+				MakeUniqueObjectName(GetTransientPackage(), UStaticMesh::StaticClass(), FName(*Name)),
+				RF_Transient);
+			SM->GetStaticMaterials().Add(FStaticMaterial(UMaterial::GetDefaultMaterial(MD_Surface), TEXT("MainMat"), TEXT("MainMat")));
+			SM->SetNumSourceModels(1);
+			FMeshDescription MD;
+			FStaticMeshAttributes Attrs(MD);
+			Attrs.Register();
+			const FPolygonGroupID PG = MD.CreatePolygonGroup();
+			Attrs.GetPolygonGroupMaterialSlotNames()[PG] = TEXT("MainMat");
+			TVertexAttributesRef<FVector3f> VPos = MD.GetVertexPositions();
+			TVertexInstanceAttributesRef<FVector3f> INorm = Attrs.GetVertexInstanceNormals();
+			TVertexInstanceAttributesRef<FVector2f> IUV = Attrs.GetVertexInstanceUVs();
+			IUV.SetNumChannels(1);
+
+			TArray<FVertexID> Grid;
+			Grid.SetNum((N + 1) * (N + 1));
+			for (int32 y = 0; y <= N; ++y)
+			{
+				for (int32 x = 0; x <= N; ++x)
+				{
+					const FVertexID V = MD.CreateVertex();
+					if (bInjectNaN && x == 0 && y == 0)
+					{
+						VPos[V] = FVector3f(std::numeric_limits<float>::quiet_NaN(), 0.0f, 0.0f);
+					}
+					else
+					{
+						VPos[V] = FVector3f((x - N * 0.5f) * StepCm, (y - N * 0.5f) * StepCm, 0.0f);
+					}
+					Grid[y * (N + 1) + x] = V;
+				}
+			}
+			auto MkI = [&](FVertexID V, int32 gx, int32 gy)
+			{
+				const FVertexInstanceID I = MD.CreateVertexInstance(V);
+				INorm[I] = FVector3f(0.0f, 0.0f, 1.0f);
+				IUV.Set(I, 0, FVector2f(static_cast<float>(gx) / static_cast<float>(N), static_cast<float>(gy) / static_cast<float>(N)));
+				return I;
+			};
+			for (int32 y = 0; y < N; ++y)
+			{
+				for (int32 x = 0; x < N; ++x)
+				{
+					const FVertexID V00 = Grid[y * (N + 1) + x];
+					const FVertexID V10 = Grid[y * (N + 1) + (x + 1)];
+					const FVertexID V01 = Grid[(y + 1) * (N + 1) + x];
+					const FVertexID V11 = Grid[(y + 1) * (N + 1) + (x + 1)];
+					MD.CreateTriangle(PG, { MkI(V00, x, y), MkI(V10, x + 1, y), MkI(V11, x + 1, y + 1) });
+					MD.CreateTriangle(PG, { MkI(V00, x, y), MkI(V11, x + 1, y + 1), MkI(V01, x, y + 1) });
+				}
+			}
+			SM->CreateMeshDescription(0, MoveTemp(MD));
+			SM->CommitMeshDescription(0);
+			if (bRunBuild)
+			{
+				SM->Build(true);
+			}
+			return SM;
+		};
+
+		// 0.03 cm = 0.3 mm edges (< 0.45 mm weld tolerance), fully watertight
+		TStrongObjectPtr<UStaticMesh> FineSM(BuildGridMesh(TEXT("ADO_BugHunt2_FineWatertight"), 8, 0.03f, false, true));
+		const FADOMeshTopologyAuditReport FineAudit = Sub->AuditMeshOrGarmentTopology(FineSM.Get());
+		TestTrue(TEXT("Fine 0.3 mm watertight mesh audit succeeds"), FineAudit.bSuccess);
+		TestEqual(TEXT("Fine 0.3 mm watertight mesh has 0 unwelded seam verts"), FineAudit.UnweldedPanelSeamVertCount, 0);
+		TestNotEqual(TEXT("Fine 0.3 mm watertight mesh not flagged TOPO_UNWELDED_SEAMS"),
+			FineAudit.FailureCode, FString(TEXT("TOPO_UNWELDED_SEAMS")));
+		TestTrue(FString::Printf(TEXT("Fine 0.3 mm watertight mesh passes clean (%s)"), *FineAudit.SummaryLog), FineAudit.bPassed);
+
+		// Mesh containing a NaN vertex position -> must fail (!bPassed)
+		TStrongObjectPtr<UStaticMesh> NanSM(BuildGridMesh(TEXT("ADO_BugHunt2_NanVertMesh"), 2, 2.0f, true, false));
+		const FADOMeshTopologyAuditReport NanAudit = Sub->AuditMeshOrGarmentTopology(NanSM.Get());
+		TestFalse(FString::Printf(TEXT("Mesh with NaN vertex rejected (!bPassed) (%s)"), *NanAudit.SummaryLog), NanAudit.bPassed);
+		TestNotEqual(TEXT("Mesh with NaN vertex FailureCode is not NONE"), NanAudit.FailureCode, FString(TEXT("NONE")));
+	}
+
+	// (e) LodPoseParity: unknown bone in OptionalBonesToAuditCsv fails with LOD_PARITY_NO_AUDITED_BONES
+	{
+		const TArray<ADOPoseTestHelpers::FBoneDef> LodBones = {
+			{ TEXT("root"),       INDEX_NONE, FTransform::Identity },
+			{ TEXT("pelvis"),     0, FTransform(FVector(0.0, 0.0, 90.0)) },
+			{ TEXT("spine_04"),   1, FTransform(FVector(0.0, 0.0, 30.0)) },
+			{ TEXT("clavicle_l"), 2, FTransform(FVector(8.0, 0.0, 15.0)) }
+		};
+		TStrongObjectPtr<USkeletalMesh> TwoLodMesh(ADOPoseTestHelpers::BuildSkeletonOnlyMesh(TEXT("ADO_BugHunt2_2Lod"), LodBones, 2));
+		TestEqual(TEXT("2-LOD test SkeletalMesh has 2 LODs"), TwoLodMesh->GetLODNum(), 2);
+
+		FPreviewScene::ConstructionValues CV;
+		CV.SetTransactional(false);
+		CV.SetCreatePhysicsScene(false);
+		FPreviewScene Scene(CV);
+		AActor* Host = Scene.GetWorld()->SpawnActor<AActor>();
+		USkeletalMeshComponent* Comp = NewObject<USkeletalMeshComponent>(Host, TEXT("TwoLodComp"));
+		Comp->SetSkeletalMesh(TwoLodMesh.Get());
+		Host->SetRootComponent(Comp);
+		Comp->RegisterComponent();
+		Comp->InitAnim(true);
+		Comp->RefreshBoneTransforms();
+
+		const FADOSkeletalLodPoseParityReport NoBonesRep = Sub->AuditSkeletalMeshLodPoseParity(
+			Comp, nullptr, 0.0f, TEXT("definitely_unknown_bone_xyz"));
+		TestFalse(TEXT("Unknown bone name in OptionalBonesToAuditCsv fails LOD parity"), NoBonesRep.bPassed);
+		TestTrue(FString::Printf(TEXT("Reports LOD_PARITY_NO_AUDITED_BONES (%s)"), *NoBonesRep.SummaryLog),
+			NoBonesRep.FailureCodes.Contains(TEXT("LOD_PARITY_NO_AUDITED_BONES")));
+
+		const FADOSkeletalLodPoseParityReport ValidBoneRep = Sub->AuditSkeletalMeshLodPoseParity(
+			Comp, nullptr, 0.0f, TEXT("clavicle_l"));
+		TestTrue(FString::Printf(TEXT("Valid bone on same 2-LOD mesh passes LOD parity (%s)"), *ValidBoneRep.SummaryLog),
+			ValidBoneRep.bPassed);
+	}
+
+	// (f) PoseIntegrity: virtual-bone skeleton ("VB ik_foot_root" added to USkeleton) passes
+	//     AuditSkeletalBoneStretchAndProportions instead of failing with live != ref
+	{
+		const TArray<ADOPoseTestHelpers::FBoneDef> VbBones = {
+			{ TEXT("root"),    INDEX_NONE, FTransform::Identity },
+			{ TEXT("pelvis"),  0, FTransform(FVector(0.0, 0.0, 90.0)) },
+			{ TEXT("thigh_l"), 1, FTransform(FVector(10.0, 0.0, -5.0)) },
+			{ TEXT("calf_l"),  2, FTransform(FVector(0.0, 0.0, -40.0)) },
+			{ TEXT("foot_l"),  3, FTransform(FVector(0.0, 0.0, -40.0)) }
+		};
+		TStrongObjectPtr<USkeletalMesh> VbMesh(ADOPoseTestHelpers::BuildSkeletonOnlyMesh(TEXT("ADO_BugHunt2_VirtualBone"), VbBones));
+		USkeleton* VbSkel = VbMesh->GetSkeleton();
+		TestNotNull(TEXT("Virtual-bone USkeleton valid"), VbSkel);
+		if (VbSkel)
+		{
+			const bool bAddedVb = VbSkel->AddNewNamedVirtualBone(TEXT("root"), TEXT("foot_l"), TEXT("VB ik_foot_root"));
+			TestTrue(TEXT("Added virtual bone 'VB ik_foot_root' to USkeleton"), bAddedVb);
+			VbMesh->GetRefSkeleton().RebuildRefSkeleton(VbSkel, true);
+			VbMesh->CalculateInvRefMatrices();
+		}
+		TestTrue(TEXT("RefSkeleton includes virtual bone (GetNum > GetRawBoneNum)"),
+			VbMesh->GetRefSkeleton().GetNum() > VbMesh->GetRefSkeleton().GetRawBoneNum());
+
+		FPreviewScene::ConstructionValues CV;
+		CV.SetTransactional(false);
+		CV.SetCreatePhysicsScene(false);
+		FPreviewScene Scene(CV);
+		AActor* Host = Scene.GetWorld()->SpawnActor<AActor>();
+		USkeletalMeshComponent* VbComp = NewObject<USkeletalMeshComponent>(Host, TEXT("VbComp"));
+		VbComp->SetSkeletalMesh(VbMesh.Get());
+		Host->SetRootComponent(VbComp);
+		VbComp->RegisterComponent();
+		VbComp->InitAnim(true);
+		VbComp->RefreshBoneTransforms();
+
+		const FADOSkeletalBoneStretchReport VbRep = Sub->AuditSkeletalBoneStretchAndProportions(VbComp, 1.05f, 0.95f, 1.0f);
+		TestTrue(FString::Printf(TEXT("Virtual-bone skeleton passes bone stretch audit (%s)"), *VbRep.SummaryLog), VbRep.bPassed);
+		TestTrue(TEXT("Virtual-bone skeleton evaluated >= 3 limb bones"), VbRep.EvaluatedBoneCount >= 3);
+		TestTrue(TEXT("Virtual-bone skeleton FailureCode empty"), VbRep.FailureCode.IsEmpty());
+	}
 
 	return true;
 }

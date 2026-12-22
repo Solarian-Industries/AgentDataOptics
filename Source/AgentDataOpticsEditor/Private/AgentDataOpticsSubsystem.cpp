@@ -891,6 +891,7 @@ namespace
 
 	FString QuoteArg(const FString& Value)
 	{
+#if PLATFORM_WINDOWS
 		// Full Windows CommandLineToArgvW / MSVCRT escaping:
 		// double every run of backslashes preceding a quote AND all trailing backslashes before the closing quote.
 		FString Out;
@@ -920,6 +921,13 @@ namespace
 		for (int32 b = 0; b < PendingBackslashes * 2; ++b) Out.AppendChar(TEXT('\\'));
 		Out.AppendChar(TEXT('"'));
 		return Out;
+#else
+		// FMacPlatformProcess / FUnixPlatformProcess split Parms on whitespace/double-quotes without
+		// MSVCRT backslash-quote rules, so sanitize embedded double quotes inside quoted args.
+		FString Safe = Value;
+		Safe.ReplaceInline(TEXT("\""), TEXT("'"));
+		return FString::Printf(TEXT("\"%s\""), *Safe);
+#endif
 	}
 
 	FString ResolvePythonExe(const FString& Requested)
@@ -963,12 +971,12 @@ namespace
 }
 
 FADOLevelGroundingReport UAgentDataOpticsSubsystem::RunLevelGroundingDataOptics(
-	UObject* OptionalWorldContext,
 	const TArray<AActor*>& TargetActors,
 	float MaxAllowedHoverMm,
 	float MaxAllowedSinkMm,
 	float TraceSearchDistanceCm,
-	const FString& OptionalDiagnosticStripPngPath)
+	const FString& OptionalDiagnosticStripPngPath,
+	UObject* OptionalWorldContext)
 {
 	FADOLevelGroundingReport Out;
 	UWorld* World = Cast<UWorld>(OptionalWorldContext);
@@ -1018,6 +1026,8 @@ FADOLevelGroundingReport UAgentDataOpticsSubsystem::RunLevelGroundingDataOptics(
 	}
 	Out.DiagnosticStripPngPath = In.DiagnosticStripPngPath;
 	Out.SummaryLog = In.SummaryLog;
+#else
+	Out.SummaryLog = TEXT("[AgentDataOptics — LevelGrounding] Disabled (ADO_WITH_LEVEL_GROUNDING=0).");
 #endif
 	return Out;
 }
@@ -1061,6 +1071,9 @@ FADOLocomotionVatReport UAgentDataOpticsSubsystem::RunLocomotionVatDataOptics(
 	}
 	Out.DiagnosticStripPngPath = In.DiagnosticStripPngPath;
 	Out.SummaryLog = In.SummaryLog;
+#else
+	Out.FailureCode = TEXT("LOCOMOTION_VAT_DISABLED");
+	Out.SummaryLog = TEXT("[AgentDataOptics — LocomotionVat] Disabled (ADO_WITH_LOCOMOTION_VAT=0).");
 #endif
 	return Out;
 }
@@ -1108,6 +1121,9 @@ FADOLumenLookdevReport UAgentDataOpticsSubsystem::RunLumenLookdevDataOptics(
 	Out.DiagnosticStripPngPath = In.DiagnosticStripPngPath;
 	Out.WorstViewStripPngPath = In.WorstViewStripPngPath;
 	Out.SummaryLog = In.SummaryLog;
+#else
+	Out.FailureCode = TEXT("LUMEN_LOOKDEV_DISABLED");
+	Out.SummaryLog = TEXT("[AgentDataOptics — LumenLookdev] Disabled (ADO_WITH_LUMEN_LOOKDEV=0).");
 #endif
 	return Out;
 }
@@ -1197,6 +1213,10 @@ FADOModularSeamDifferentialReport UAgentDataOpticsSubsystem::RunModularSeamDiffe
 	Out.WorstSeamViewName = In.WorstSeamViewName;
 	Out.DiagnosticStripPngPath = In.DiagnosticStripPngPath;
 	Out.SummaryLog = In.SummaryLog;
+#else
+	Out.PrimarySeamCause = TEXT("SEAM_DIFF_DISABLED");
+	Out.FailureCodes.Add(TEXT("SEAM_DIFF_DISABLED"));
+	Out.SummaryLog = TEXT("[AgentDataOptics — SeamDiff] Disabled (ADO_WITH_SEAM_DIFF=0).");
 #endif
 	return Out;
 }
@@ -1474,6 +1494,9 @@ FADOUmgHudOpticsReport UAgentDataOpticsSubsystem::RunUmgHudPngDataOptics(
 	Out.HoverCentroidShiftPx = In.HoverCentroidShiftPx;
 	Out.DiagnosticStripPngPath = In.DiagnosticStripPngPath;
 	Out.SummaryLog = In.SummaryLog;
+#else
+	Out.FailureCode = TEXT("UMG_HUD_DISABLED");
+	Out.SummaryLog = TEXT("[AgentDataOptics — UmgHud] Disabled (ADO_WITH_UMG_HUD=0).");
 #endif
 	return Out;
 }
@@ -1568,6 +1591,9 @@ FADOUmgHudOpticsReport UAgentDataOpticsSubsystem::RunUmgWidgetDataOptics(
 	Out.HoverCentroidShiftPx = In.HoverCentroidShiftPx;
 	Out.DiagnosticStripPngPath = In.DiagnosticStripPngPath;
 	Out.SummaryLog = In.SummaryLog;
+#else
+	Out.FailureCode = TEXT("UMG_HUD_DISABLED");
+	Out.SummaryLog = TEXT("[AgentDataOptics — UmgHud] Disabled (ADO_WITH_UMG_HUD=0).");
 #endif
 	return Out;
 }
@@ -1602,6 +1628,9 @@ FADONiagaraVfxOpticsReport UAgentDataOpticsSubsystem::RunNiagaraVfxDataOptics(
 	Out.TemporalDeltaRms = In.TemporalDeltaRms;
 	Out.DiagnosticStripPngPath = In.DiagnosticStripPngPath;
 	Out.SummaryLog = In.SummaryLog;
+#else
+	Out.FailureCode = TEXT("NIAGARA_VFX_DISABLED");
+	Out.SummaryLog = TEXT("[AgentDataOptics — NiagaraVfx] Disabled (ADO_WITH_NIAGARA_VFX=0).");
 #endif
 	return Out;
 }
@@ -2161,21 +2190,21 @@ FString UAgentDataOpticsSubsystem::GetAgentCapabilitiesJson() const
 	Lenses.Add(MakeLens(TEXT("run_mesh_data_optics"), TEXT("Single-component GPU SkinCache VRAM + G-Buffer fold/divergence/UV-welded dihedral crease/unprojected G-Buffer prominence/micro-normal roughness/WorldGrid check"), TEXT("cm focus, mm divergence/prominence, deg creases/micro-normals"), TEXT("Check gbuffer_fallback_material_detected, gpu_folded_or_degenerate_triangle_count, gpu_poke_through_vertex_count, gbuffer_background_pinhole_pixel_count")));
 	Lenses.Add(MakeLens(TEXT("render_data_optics_diagnostic_strip"), TEXT("Renders a standalone 4-panel diagnostic PNG strip (Lit, Unlit G-Buffer Clay, GPU Strain/Fold/Poke, Excursion/Relief mm) for a single component from an explicit camera"), TEXT("cm focus, px resolution"), TEXT("Returns true if PNG written")));
 	Lenses.Add(MakeLens(TEXT("capture_full_detail_showcase_screenshot"), TEXT("Captures a full-detail showcase PNG after synchronous PSO/shader compilation flush and measured Virtual Texture Laplacian sharpness convergence"), TEXT("deg FOV, px width/height, EV bias"), TEXT("Returns true if PNG written")));
-	Lenses.Add(MakeLens(TEXT("run_mesh_four_angle_data_optics"), TEXT("One-call 4-angle (Front, Side, Overhead -75 deg, UnderView +60 deg) 4-panel Lit/Clay/Strain/Relief strips eliminating shadow camouflage"), TEXT("cm focus, mm clearance, deg creases"), TEXT("MESH_EMPTY_OR_NOT_VISIBLE, WORLD_GRID_FALLBACK_MATERIAL, MESH_GARMENT_POKE_THROUGH, MESH_FOLDED_OR_DEGENERATE_TRIANGLES, MESH_SURFACE_PINHOLES")));
+	Lenses.Add(MakeLens(TEXT("run_mesh_four_angle_data_optics"), TEXT("One-call 4-angle (Front, Side, Overhead -75 deg, UnderView +60 deg) 4-panel Lit/Clay/Strain/Relief strips eliminating shadow camouflage"), TEXT("cm focus, mm clearance, deg creases"), TEXT("MESH_EMPTY_OR_NOT_VISIBLE, WORLD_GRID_FALLBACK_MATERIAL, MESH_GARMENT_POKE_THROUGH, MESH_FOLDED_OR_DEGENERATE_TRIANGLES, MESH_NON_FINITE_METRICS, MESH_SURFACE_PINHOLES")));
 	Lenses.Add(MakeLens(TEXT("run_animation_data_optics"), TEXT("Time-sweep GPU SkinCache validation with 120 Hz physics sub-stepping, follower/sibling refresh, bone-local vertex jump/speed (mm, cm/s), worst-keyframe strips & full-detail showcase captures"), TEXT("sec time, mm local jump, cm/s speed"), TEXT("Check total_folded_triangle_frames, total_poke_through_frames, peak_local_vertex_jump_mm, peak_dihedral_crease_deg")));
 	Lenses.Add(MakeLens(TEXT("run_actor_multi_component_data_optics"), TEXT("8-angle full sphere (Front/45L/45R/Left/Right/Back/Overhead/UnderView) deep 25cm Z-stack poke-through + hover + seam + whole-actor WorldGridMaterial fallback sweep with automatic worst-offender strip & zoom PNG surfacing"), TEXT("cm search depth, mm signed clearance"), TEXT("Check total_poke_through_pixels, total_hovering_floating_pixels, total_modular_seam_crack_pixels, fallback_material_component_count, fallback_material_component_names")));
-	Lenses.Add(MakeLens(TEXT("run_modular_seam_differential_optics"), TEXT("MetaHuman/modular seam differential kit: 3D VRAM open-boundary pairing across paired LODs (incl. 8-LOD Face / 4-LOD Body) + 4-angle zoomed AOV shading-stage toggle matrix (BaseColor, Normal, ContactShadows ON/OFF, SSS ON/OFF, Specular ON/OFF)"), TEXT("mm gap/bone delta, deg normal/tangent, 0..1 RGB shading step"), TEXT("SEAM_POSE_OR_BONE_DESYNC, SEAM_GEOMETRY_CRACK, SEAM_LOD_TOPOLOGY_DIVERGENCE, SEAM_NORMAL_DISCONTINUITY, SEAM_TANGENT_FRAME_TWIST, SEAM_NO_VISIBLE_BOUNDARY_PIXELS, SEAM_NO_PAIRED_BOUNDARY_VERTICES, SEAM_BASECOLOR_OR_VT_MISMATCH, SEAM_CONTACT_SHADOW_LINE, SEAM_SSS_PROFILE_OR_BLEED, SEAM_SPECULAR_ROUGHNESS_STEP")));
+	Lenses.Add(MakeLens(TEXT("run_modular_seam_differential_optics"), TEXT("MetaHuman/modular seam differential kit: 3D VRAM open-boundary pairing across paired LODs (incl. 8-LOD Face / 4-LOD Body) + 4-angle zoomed AOV shading-stage toggle matrix (BaseColor, Normal, ContactShadows ON/OFF, SSS ON/OFF, Specular ON/OFF)"), TEXT("mm gap/bone delta, deg normal/tangent, 0..1 RGB shading step"), TEXT("INVALID_INPUT, GEOMETRY_READBACK_FAILED, SEAM_NO_PAIRED_BOUNDARY_VERTICES, SEAM_NO_VISIBLE_BOUNDARY_PIXELS, SEAM_POSE_OR_BONE_DESYNC, SEAM_GEOMETRY_CRACK, SEAM_LOD_TOPOLOGY_DIVERGENCE, SEAM_NORMAL_DISCONTINUITY, SEAM_TANGENT_FRAME_TWIST, SEAM_BASECOLOR_OR_VT_MISMATCH, SEAM_CONTACT_SHADOW_LINE, SEAM_SSS_PROFILE_OR_BLEED, SEAM_SPECULAR_ROUGHNESS_STEP")));
 	Lenses.Add(MakeLens(TEXT("auto_fix_modular_character_seams"), TEXT("One-call MetaHuman/modular Body<->Face seam repair: welds open-boundary positions + cross-mesh area-weighted smooth normals across LODs (incl. 8-LOD Face / 4-LOD Body), locks bRecomputeNormals=false, copies seam skin weights, disables Contact Shadows, syncs TickGroup/URO, and unifies SubsurfaceProfile"), TEXT("mm search/gap, cm feather radius, deg pre-weld divergence"), TEXT("Returns success, welded_lod_count, max_closed_position_gap_mm, max_pre_weld_normal_divergence_deg")));
-	Lenses.Add(MakeLens(TEXT("audit_meta_human_baked_texture_seams"), TEXT("Audits MetaHuman baked skin textures and MICs for UE 5.9 indirect-lighting / UV-gutter seams (PR #15584): #000000 UV-gutter bleed on Virtual Textures, Head vs Body Use Bent Normal / Use Material AO mismatch, and Micro Skin Tiling mismatch"), TEXT("% black gutter, tiling ratio"), TEXT("BAKED_SEAM_INVALID_COMPONENTS, METAHUMAN_BAKED_UV_GUTTER_BLACK_BLEED, METAHUMAN_HEAD_BODY_INDIRECT_AO_MISMATCH, METAHUMAN_HEAD_BODY_MICRO_TILING_MISMATCH")));
+	Lenses.Add(MakeLens(TEXT("audit_meta_human_baked_texture_seams"), TEXT("Audits MetaHuman baked skin textures and MICs for UE 5.9 indirect-lighting / UV-gutter seams (PR #15584): #000000 UV-gutter bleed on Virtual Textures, Head vs Body Use Bent Normal / Use Material AO mismatch, and Micro Skin Tiling mismatch"), TEXT("% black gutter, tiling ratio"), TEXT("BAKED_SEAM_INVALID_COMPONENTS, METAHUMAN_BAKED_UV_GUTTER_BLACK_BLEED, METAHUMAN_BAKED_SKIN_TEXTURES_UNINSPECTABLE, METAHUMAN_HEAD_BODY_INDIRECT_AO_MISMATCH, METAHUMAN_HEAD_BODY_MICRO_TILING_MISMATCH")));
 	Lenses.Add(MakeLens(TEXT("auto_fix_meta_human_baked_texture_seams"), TEXT("Stock-UE-5.9 one-call fix for MetaHuman baked skin texture seams (PR #15584): O(N) UV0-masked frontier-BFS UV-gutter dilation on character-owned /Game/ baked skin textures (max_dilation_passes=0 flood-fills all mips while preserving interior dark features), Head/Body BentNormal/MaterialAO & Micro Skin Tiling harmonization, optional geometry weld"), TEXT("px dilated, passes"), TEXT("Returns success, dilated_texture_count, total_dilated_pixels, harmonized_indirect_switches, harmonized_micro_skin_tiling")));
-	Lenses.Add(MakeLens(TEXT("audit_skeletal_mesh_lod_pose_parity"), TEXT("Audits SkeletalMesh corrective-bone pose & skin-weight parity across LOD 0..N-1 (detects UE 5.9 MetaHuman breast LOD height drift & stripped clavicle_pec_l/r; PR #15585)"), TEXT("mm drift, sec sample time"), TEXT("LOD_PARITY_INVALID_COMPONENT, METAHUMAN_BREAST_LOD_POSE_DRIFT, METAHUMAN_BREAST_LOD_WEIGHTS_DROPPED, SKELETAL_LOD_BONE_STRIPPED, SKELETAL_LOD_CORRECTIVE_DRIFT")));
+	Lenses.Add(MakeLens(TEXT("audit_skeletal_mesh_lod_pose_parity"), TEXT("Audits SkeletalMesh corrective-bone pose & skin-weight parity across LOD 0..N-1 (detects UE 5.9 MetaHuman breast LOD height drift & stripped clavicle_pec_l/r; PR #15585)"), TEXT("mm drift, sec sample time"), TEXT("LOD_PARITY_INVALID_COMPONENT, LOD_PARITY_NO_AUDITED_BONES, METAHUMAN_BREAST_LOD_POSE_DRIFT, METAHUMAN_BREAST_LOD_WEIGHTS_DROPPED, SKELETAL_LOD_BONE_STRIPPED, SKELETAL_LOD_CORRECTIVE_DRIFT")));
 	Lenses.Add(MakeLens(TEXT("auto_fix_meta_human_breast_lod_parity"), TEXT("Stock-UE-5.9 one-call workaround for MetaHuman breast LOD drift (PR #15585): clones local LODSettings preserving clavicle_pec_l/r & latissimus, transfers LOD0 pectoral skin weights to LOD1..N-1, and clamps owner ULODSyncComponent Body mapping <= LOD1"), TEXT("cm transfer radius, LOD indices"), TEXT("Returns success, cloned_local_lod_settings, restored_bones_in_lod_info_count, transferred_skin_weight_vertex_count, patched_lod_sync_mapping")));
 	Lenses.Add(MakeLens(TEXT("audit_nanite_assembly_and_shadow_visibility"), TEXT("Audits UStaticMesh/USkeletalMesh/UPrimitiveComponent/AActor/UWorld for UE 5.9 Nanite bugs: negative-scale Nanite Assembly inverted back-faces (PR #15583) and Nanite bOwnerNoSee/bOnlyOwnerSee + bCastHiddenShadow VSM shadow drops (PR #15582)"), TEXT("determinant, counts"), TEXT("NANITE_ASSEMBLY_NEGATIVE_SCALE_INVERTED_WINDING, NANITE_OWNERSHIP_HIDDEN_SHADOW_DROPPED, NANITE_OPTICS_INVALID_TARGET")));
-	Lenses.Add(MakeLens(TEXT("run_garment_fit_data_optics"), TEXT("Two-sided 7-zone 3D garment clearance + open collar-rim loop + GarmentStyle presets (fitted|tunic|robe|cape|custom) + underbust/lampshade checks + 4-panel Tailor's Cutaway PNG"), TEXT("mm signed clearance"), TEXT("GARMENT_INVALID_INPUT, GARMENT_NO_EVALUATED_GEOMETRY, GARMENT_FLOATING_AND_POKE_THROUGH, COLLAR_RING_HOVER, GARMENT_FLOATING_SHOULDERS, GARMENT_FLOATING_SUPPORT_ZONE, GARMENT_BODY_POKE_THROUGH, GARMENT_SKIRT_LAMPSHADE_BALLOON")));
-	Lenses.Add(MakeLens(TEXT("run_multi_layer_garment_fit_data_optics"), TEXT("Multi-layer 3D garment clearance measuring an outer garment (coat/bodice/armor) against the union of body + inner garment support components"), TEXT("mm signed clearance"), TEXT("GARMENT_INVALID_INPUT, GARMENT_NO_EVALUATED_GEOMETRY, GARMENT_FLOATING_AND_POKE_THROUGH, COLLAR_RING_HOVER, GARMENT_FLOATING_SHOULDERS, GARMENT_FLOATING_SUPPORT_ZONE, GARMENT_BODY_POKE_THROUGH, GARMENT_SKIRT_LAMPSHADE_BALLOON")));
-	Lenses.Add(MakeLens(TEXT("run_cloth_settle_delta_optics"), TEXT("Pre-sim vs post-sim Chaos Cloth collider inflation hover & frozen cloth check"), TEXT("mm delta, substeps"), TEXT("GARMENT_INVALID_INPUT, GARMENT_INVALID_CLOTH_COMPONENT, GARMENT_UNREADABLE_PRE_SIM, GARMENT_UNREADABLE_POST_SIM, GARMENT_EMPTY_GEOMETRY, COLLIDER_CAPSULE_INFLATION_HOVER, FROZEN_RIGID_CLOTH_SIM")));
+	Lenses.Add(MakeLens(TEXT("run_garment_fit_data_optics"), TEXT("Two-sided 7-zone 3D garment clearance + open collar-rim loop + GarmentStyle presets (fitted|tunic|robe|cape|custom) + underbust/lampshade checks + 4-panel Tailor's Cutaway PNG"), TEXT("mm signed clearance"), TEXT("INVALID_INPUT, GARMENT_NO_EVALUATED_GEOMETRY, GARMENT_FLOATING_AND_POKE_THROUGH, COLLAR_RING_HOVER, GARMENT_FLOATING_SHOULDERS, GARMENT_FLOATING_SUPPORT_ZONE, GARMENT_BODY_POKE_THROUGH, GARMENT_SKIRT_LAMPSHADE_BALLOON, PASS")));
+	Lenses.Add(MakeLens(TEXT("run_multi_layer_garment_fit_data_optics"), TEXT("Multi-layer 3D garment clearance measuring an outer garment (coat/bodice/armor) against the union of body + inner garment support components"), TEXT("mm signed clearance"), TEXT("INVALID_INPUT, GARMENT_NO_EVALUATED_GEOMETRY, GARMENT_FLOATING_AND_POKE_THROUGH, COLLAR_RING_HOVER, GARMENT_FLOATING_SHOULDERS, GARMENT_FLOATING_SUPPORT_ZONE, GARMENT_BODY_POKE_THROUGH, GARMENT_SKIRT_LAMPSHADE_BALLOON, PASS")));
+	Lenses.Add(MakeLens(TEXT("run_cloth_settle_delta_optics"), TEXT("Pre-sim vs post-sim Chaos Cloth collider inflation hover & frozen cloth check"), TEXT("mm delta, substeps"), TEXT("INVALID_INPUT, COLLIDER_CAPSULE_INFLATION_HOVER, FROZEN_RIGID_CLOTH_SIM, GARMENT_NO_EVALUATED_GEOMETRY, COLLAR_RING_HOVER, GARMENT_FLOATING_SHOULDERS, GARMENT_FLOATING_SUPPORT_ZONE, GARMENT_BODY_POKE_THROUGH, GARMENT_SKIRT_LAMPSHADE_BALLOON, GARMENT_FLOATING_AND_POKE_THROUGH, PASS")));
 	Lenses.Add(MakeLens(TEXT("run_contour_and_symmetry_data_optics"), TEXT("Horizontal Z-slice cross-section peak/central-ridge/flat-shelf Pass-1 sanity bands, vertical weight-cliff step, silhouette peaks, true 3D mirrored-surface asymmetry, Face Laplacian lumpiness & 512px Face ROI Glossy Matcap strip"), TEXT("cm heights/widths, mm 3D asymmetry/cliff/roughness"), TEXT("Check pass1_visual_sanity_clean, detected_sanity_anomalies, face3d_mirror_asymmetry_p95_mm, face_laplacian_roughness_p90_mm, bilateral_silhouette_overlap_iou")));
-	Lenses.Add(MakeLens(TEXT("audit_mesh_or_garment_topology"), TEXT("Read-only Stage-0 onboarding topology audit on raw USkeletalMesh/UStaticMesh: double walls, unwelded seams, slivers, Delaunay asymmetry, sharp boxy creases, isolated spikes, UV0 collapse, Nanite/LODs, initial body penetration & open split-body voids"), TEXT("cm edges/thickness, mm penetration, deg dihedral"), TEXT("TOPO_INVALID_TARGET, TOPO_MISSING_MESH_DESCRIPTION, TOPO_EMPTY_MESH, TOPO_COLLAPSED_UV0, TOPO_ISOLATED_SPIKES, TOPO_BOXY_CREASES, TOPO_OPEN_BODY_SPLIT_VOID, TOPO_INITIAL_PENETRATION, TOPO_SLIVER_TRIANGLES, TOPO_NANITE_ENABLED_ON_SKELMESH, TOPO_UNWELDED_SEAMS, TOPO_DOUBLE_WALLED, TOPO_UNSTRUCTURED_DELAUNAY, TOPO_COARSE_APEX_MESH, TOPO_AGGRESSIVE_LOD_SCREENSIZE")));
+	Lenses.Add(MakeLens(TEXT("audit_mesh_or_garment_topology"), TEXT("Read-only Stage-0 onboarding topology audit on raw USkeletalMesh/UStaticMesh: double walls, unwelded seams, slivers, Delaunay asymmetry, sharp boxy creases, isolated spikes, UV0 collapse, Nanite/LODs, initial body penetration & open split-body voids"), TEXT("cm edges/thickness, mm penetration, deg dihedral"), TEXT("TOPO_INVALID_TARGET, TOPO_MISSING_MESH_DESCRIPTION, TOPO_COLLAPSED_UV0, TOPO_ISOLATED_SPIKES, TOPO_BOXY_CREASES, TOPO_OPEN_BODY_SPLIT_VOID, TOPO_INITIAL_PENETRATION, TOPO_SLIVER_TRIANGLES, TOPO_NANITE_ENABLED_ON_SKELMESH, TOPO_UNWELDED_SEAMS, TOPO_DOUBLE_WALLED, TOPO_UNSTRUCTURED_DELAUNAY, TOPO_COARSE_APEX_MESH, TOPO_AGGRESSIVE_LOD_SCREENSIZE")));
 	Lenses.Add(MakeLens(TEXT("inspect_asset_topology"), TEXT("Zero-spawn raw asset metadata & fallback-material-slot inspector for USkeletalMesh, UStaticMesh, UGroomAsset, UGeometryCollection & UChaosClothAssetBase"), TEXT("cm bounds, counts, JSON"), TEXT("Check fallback_material_slot_names, valid")));
 	Lenses.Add(MakeLens(TEXT("render_asset_diagnostic_views"), TEXT("Zero-spawn 4-view orthographic diagnostic PNG renderer (Front, Right, Back, ThreeQuarter + camera JSON) directly from a raw asset, component, or actor"), TEXT("px resolution, cm ortho width"), TEXT("Returns success + 4 PNG paths")));
 	Lenses.Add(MakeLens(TEXT("compare_mesh_to_geometry_cache_optics"), TEXT("Live GPU mesh vs ground-truth UGeometryCache RMSE, P95, Max error (mm) & normal error (deg) for ML Deformer, MorphTarget, LOD bake & Alembic parity (opt-in: auto-activates when GeometryCache plugin is enabled)"), TEXT("mm RMSE/Max, deg normal error"), TEXT("GEOCACHE_PLUGIN_NOT_ENABLED, GEOCACHE_INVALID_OR_EMPTY, GEOCACHE_NON_FINITE_VERTICES, GEOCACHE_RMSE_EXCEEDED, GEOCACHE_MAX_ERROR_EXCEEDED")));
@@ -2189,11 +2218,11 @@ FString UAgentDataOpticsSubsystem::GetAgentCapabilitiesJson() const
 	Lenses.Add(MakeLens(TEXT("auto_fix_uaf_meta_human_editor_pose"), TEXT("Stock-UE-5.9 one-call AutoFix for UAF MetaHuman Editor pose deformation: finalizes Face & Body bone transforms, aligns Face structural bones to Body while preserving neutral DNA FACIAL_* joints, and safely binds unbound UAF mesh vars via reflection"), TEXT("mm before/after face drift & desync"), TEXT("Returns success, finalized_face_bone_transforms, finalized_body_bone_transforms, aligned_face_structural_bones, bound_uaf_variables")));
 	Lenses.Add(MakeLens(TEXT("audit_skeletal_bone_stretch_and_proportions"), TEXT("Compares live evaluated bone-to-parent segment lengths vs RefSkeleton bind lengths to catch ControlRig / Preview stretched or compressed limbs (UE 5.9 Known Issue #4)"), TEXT("length ratio (1.0=bind), cm segment lengths"), TEXT("SKELETAL_BONE_STRETCH_INVALID_COMPONENT, SKELETAL_POSE_BONE_STRETCH_DETECTED, SKELETAL_POSE_BONE_COMPRESSION_DETECTED")));
 	Lenses.Add(MakeLens(TEXT("inspect_destructible_data_optics"), TEXT("GeometryCollection intact RootProxy pinhole, depth pop & internal fracture fallback material check"), TEXT("mm pop, cm dispersion"), TEXT("Check success, intact_root_proxy_pinhole_pixels, root_proxy_to_collection_surface_pop_mm, internal_fracture_face_fallback_detected, fallback_material_detected")));
-	Lenses.Add(MakeLens(TEXT("run_level_grounding_data_optics"), TEXT("Multi-footprint raycast + software triangle fallback detecting floating, sunk, or unsupported props"), TEXT("mm gap (+ floating, - sunk), deg slope"), TEXT("Check passed, floating_actor_count, sunk_actor_count, unsupported_actor_count, worst_floating_gap_mm, worst_sunk_depth_mm, worst_actor_name")));
+	Lenses.Add(MakeLens(TEXT("run_level_grounding_data_optics"), TEXT("Multi-footprint raycast + software triangle fallback detecting floating, sunk, or unsupported props (trailing optional_world_context defaults to None, resolving from target_actors or active Editor world)"), TEXT("mm gap (+ floating, - sunk), deg slope"), TEXT("Check passed, floating_actor_count, sunk_actor_count, unsupported_actor_count, worst_floating_gap_mm, worst_sunk_depth_mm, worst_actor_name")));
 	Lenses.Add(MakeLens(TEXT("run_locomotion_vat_data_optics"), TEXT("Per-foot planted stance skate (foot_l/foot_r bones or L/R clusters), frozen motion & skinning/VAT spikes"), TEXT("cm disp, mm jump, cm/s foot slide"), TEXT("SKINNING_OR_VAT_SPIKE_EXPLOSION, FROZEN_LOCOMOTION_OR_VAT, FOOT_SKATE_SLIP")));
 	Lenses.Add(MakeLens(TEXT("run_lumen_lookdev_data_optics"), TEXT("4-angle polar-included orbit (0/120/240 deg + Overhead -65 deg) HDR NaN fireflies, coal/snow albedo traps, HDR clipping, grazing Fresnel glare, optional crushed-shadow darkening bound, and nearby unlit/image-plane backdrop CastShadow/DFAO audit (UE 5.9 Known Issue #5)"), TEXT("0..1 ratios, EV dynamic range, backdrop count"), TEXT("LUMEN_CAPTURE_FAILED, LUMEN_NO_FOREGROUND_PIXELS, LUMEN_NAN_OR_INF_FIREFLIES, WORLD_GRID_FALLBACK_MATERIAL, LOOKDEV_UNLIT_BACKDROP_CASTS_SHADOW_OR_DFAO, LUMEN_CRUSHED_SHADOWS_DARKENING, LUMEN_GRAZING_FRESNEL_GLARE, LUMEN_HDR_HIGHLIGHT_CLIPPING, LUMEN_COAL_ALBEDO_TRAP, LUMEN_SNOW_ALBEDO_TRAP")));
-	Lenses.Add(MakeLens(TEXT("run_umg_hud_png_data_optics"), TEXT("Ultrawide 32:9 centered 16:9 safe-zone, Snow/Dungeon WCAG, local internal panel-vs-text WCAG p10 & hover jitter"), TEXT("px shift, 0..1 leak ratio, WCAG ratio"), TEXT("HUD_PNG_LOAD_FAILED, HUD_HOVER_PNG_LOAD_FAILED, HUD_HOVER_DIMENSION_MISMATCH, HUD_EMPTY_TRANSPARENT_CANVAS, ULTRAWIDE_OUTER_WING_SAFEZONE_LEAK, HUD_HOVER_LAYOUT_JITTER, HUD_LOW_INTERNAL_TEXT_CONTRAST, HUD_LOW_WCAG_CONTRAST")));
-	Lenses.Add(MakeLens(TEXT("run_umg_widget_data_optics"), TEXT("Live offscreen FWidgetRenderer capture of any UWidget (UUserWidget, UCanvasPanel, UBorder, etc.) -> full UMG/HUD optics check (requires hardware RHI + initialized Slate)"), TEXT("px width/height, WCAG ratio"), TEXT("HUD_NULL_WIDGET, HUD_REQUIRES_HARDWARE_RHI, HUD_REQUIRES_SLATE_APPLICATION, HUD_RENDER_TARGET_FAILED, HUD_READBACK_FAILED, HUD_EMPTY_TRANSPARENT_CANVAS, ULTRAWIDE_OUTER_WING_SAFEZONE_LEAK, HUD_LOW_INTERNAL_TEXT_CONTRAST, HUD_LOW_WCAG_CONTRAST")));
+	Lenses.Add(MakeLens(TEXT("run_umg_hud_png_data_optics"), TEXT("Ultrawide 32:9 centered 16:9 safe-zone, Snow/Dungeon WCAG, local internal panel-vs-text WCAG p10 & hover jitter"), TEXT("px shift, 0..1 leak ratio, WCAG ratio"), TEXT("HUD_PNG_LOAD_FAILED, HUD_HOVER_PNG_LOAD_FAILED, HUD_HOVER_DIMENSION_MISMATCH, HUD_INVALID_BUFFER, HUD_EMPTY_TRANSPARENT_CANVAS, ULTRAWIDE_OUTER_WING_SAFEZONE_LEAK, HUD_HOVER_LAYOUT_JITTER, HUD_LOW_INTERNAL_TEXT_CONTRAST, HUD_LOW_WCAG_CONTRAST")));
+	Lenses.Add(MakeLens(TEXT("run_umg_widget_data_optics"), TEXT("Live offscreen FWidgetRenderer capture of any UWidget (UUserWidget, UCanvasPanel, UBorder, etc.) -> full UMG/HUD optics check (requires hardware RHI + initialized Slate)"), TEXT("px width/height, WCAG ratio"), TEXT("HUD_NULL_WIDGET, HUD_REQUIRES_HARDWARE_RHI, HUD_REQUIRES_SLATE_APPLICATION, HUD_RENDER_TARGET_FAILED, HUD_READBACK_FAILED, HUD_INVALID_BUFFER, HUD_EMPTY_TRANSPARENT_CANVAS, ULTRAWIDE_OUTER_WING_SAFEZONE_LEAK, HUD_LOW_INTERNAL_TEXT_CONTRAST, HUD_LOW_WCAG_CONTRAST")));
 	Lenses.Add(MakeLens(TEXT("run_niagara_vfx_data_optics"), TEXT("Differential HDR VFX visible vs hidden audit (NaN shader explosions, bounds blowouts, dead emitters, bloom)"), TEXT("cm bounds, linear HDR lum"), TEXT("VFX_CAPTURE_FAILED, VFX_NAN_OR_INF_SHADER_EXPLOSION, VFX_BOUNDS_EXPLOSION, VFX_INVISIBLE_OR_DEAD_EMITTER, VFX_HDR_BLOOM_BLOWOUT, VFX_NIAGARA_DISABLED_IN_COMMANDLET")));
 	Lenses.Add(MakeLens(TEXT("run_external_learned_character_optics"), TEXT("Optional GameAssetPipeline Tier-2 bridge (InsightFace + DINOv2 + LPIPS + DSINE + MediaPipe Hands)"), TEXT("cosine, deg, ratios"), TEXT("FACE_DETECTION_COLLAPSE, FACE_IDENTITY_DRIFT, FACE_NORMAL_RELIEF_CAMOUFLAGE, HAND_ANATOMY_COLLAPSE")));
 	Lenses.Add(MakeLens(TEXT("build_blind_critic_packet"), TEXT("Optional GameAssetPipeline Tier-3 sanitized neutral packet builder (zero filename/verdict leaks)"), TEXT("max 4 strips <= 2048px"), TEXT("Returns success, packet_id, packet_directory, prompt_file_path, verdict_schema_path")));
@@ -2224,7 +2253,7 @@ FString UAgentDataOpticsSubsystem::GetAgentQuickstartGuide() const
 		TEXT("7. Ground-Truth GeometryCache RMSE & Pre-vs-Post Surface Deformation Diff:\n")
 		TEXT("   - `ado.compare_mesh_to_geometry_cache_optics(skel_comp, geocache_asset, 0, 0.0, 0, True, 3.0, 12.0, 384, 'C:/out/gc_rmse.png')`\n")
 		TEXT("   - `ado.compare_mesh_surface_deformation_optics(base_mesh_or_comp, deformed_mesh_or_comp, focus_world, pinned_rad_cm, 1.0, 0.0, 384, 'C:/out/deform.png')`\n")
-		TEXT("8. Level Grounding: `ado.run_level_grounding_data_optics(world, actors, 15.0, 25.0, 200.0, 'C:/out/ground.png')`\n")
+		TEXT("8. Level Grounding: `ado.run_level_grounding_data_optics(actors, 15.0, 25.0, 200.0, 'C:/out/ground.png')` (optional trailing `optional_world_context=None` resolves from `actors` or active Editor world)\n")
 		TEXT("9. Locomotion / Lookdev / HUD / VFX / SeamDiff / 4-Angle Mesh:\n")
 		TEXT("   - `ado.run_mesh_four_angle_data_optics(comp, focus_pt, fwd, 16.0, 'C:/out', 'hero')` (Front/Side/Overhead/UnderView clay+strain strips)\n")
 		TEXT("   - `ado.run_modular_seam_differential_optics(body_comp, face_comp, 384, 'C:/out/seam_diff.png', True)` (VRAM LOD0..3 + ContactShadow/SSS/Spec/BC/Normal attribution)\n")

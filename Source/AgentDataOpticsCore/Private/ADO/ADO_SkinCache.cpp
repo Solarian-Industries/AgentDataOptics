@@ -6,7 +6,6 @@
 
 #include "Animation/AnimSequenceBase.h"
 #include "Animation/AnimSingleNodeInstance.h"
-#include "Animation/MorphTarget.h"
 #include "Components/PrimitiveComponent.h"
 #include "Components/SkeletalMeshComponent.h"
 #include "Components/SkinnedMeshComponent.h"
@@ -94,7 +93,14 @@ namespace ADO_NS
 				PerVertExcursionMm.SetNumZeroed(TargetGpu.WorldPositions.Num());
 				for (int32 v = 0; v < TargetGpu.WorldPositions.Num(); ++v)
 				{
-					PerVertExcursionMm[v] = static_cast<float>(FVector::Distance(TargetGpu.WorldPositions[v], (*OptionalPrevPositionsForExcursion)[v]) * 10.0);
+					const FVector& CurP = TargetGpu.WorldPositions[v];
+					const FVector& PrevP = (*OptionalPrevPositionsForExcursion)[v];
+					if (CurP.ContainsNaN() || PrevP.ContainsNaN()) continue;
+					const float ExcMm = static_cast<float>(FVector::Distance(CurP, PrevP) * 10.0);
+					if (FMath::IsFinite(ExcMm))
+					{
+						PerVertExcursionMm[v] = ExcMm;
+					}
 				}
 			}
 
@@ -103,8 +109,13 @@ namespace ADO_NS
 			if (TargetSkinned && SkelRD && SkelRD->LODRenderData.IsValidIndex(TargetGpu.ActiveLOD))
 			{
 				const FSkeletalMeshLODRenderData& LODData = SkelRD->LODRenderData[TargetGpu.ActiveLOD];
+				const FPositionVertexBuffer& PosVB = LODData.StaticVertexBuffers.PositionVertexBuffer;
 				const FSkinWeightVertexBuffer* SWBuf = TargetSkinned->GetSkinWeightBuffer(TargetGpu.ActiveLOD);
-				if (SWBuf && IsSkinWeightsCPUAccessible(SWBuf, static_cast<uint32>(TargetGpu.WorldPositions.Num())))
+				const bool bPosCpuAccessible =
+					PosVB.GetNumVertices() == static_cast<uint32>(TargetGpu.WorldPositions.Num()) &&
+					PosVB.GetVertexData() != nullptr &&
+					(!FPlatformProperties::RequiresCookedData() || PosVB.GetAllowCPUAccess());
+				if (SWBuf && bPosCpuAccessible && IsSkinWeightsCPUAccessible(SWBuf, static_cast<uint32>(TargetGpu.WorldPositions.Num())))
 				{
 					TArray<FMatrix44f> RefToLocals;
 					TargetSkinned->GetCurrentRefToLocalMatrices(RefToLocals, TargetGpu.ActiveLOD);
@@ -115,47 +126,25 @@ namespace ADO_NS
 					}
 
 					TArray<FVector3f> PreSkinMorphDelta;
-					PreSkinMorphDelta.SetNumZeroed(CpuBoneLocalPos.Num());
-					if (CpuBoneLocalPos.Num() > 0)
-					{
-						auto AccumulateMorph = [&](const UMorphTarget* MT, float Weight)
-						{
-							if (!MT || FMath::IsNearlyZero(Weight, 1.0e-4f) || !MT->GetMorphLODModels().IsValidIndex(TargetGpu.ActiveLOD)) return;
-							for (const FMorphTargetDelta& DeltaItem : MT->GetMorphTargetDeltas(TargetGpu.ActiveLOD))
-							{
-								const uint32 SrcV = DeltaItem.SourceIdx;
-								if (PreSkinMorphDelta.IsValidIndex(static_cast<int32>(SrcV)))
-								{
-									PreSkinMorphDelta[SrcV] += DeltaItem.PositionDelta * Weight;
-								}
-							}
-						};
+					const bool bHasMorphDeltas = (CpuBoneLocalPos.Num() > 0) &&
+						AccumulateActiveMorphTargetPositionDeltas(TargetSkinned, TargetGpu.ActiveLOD, CpuBoneLocalPos.Num(), PreSkinMorphDelta);
 
-						if (TargetSkinned->ActiveMorphTargets.Num() > 0)
+					TArray<int32> VertToSectionIdx;
+					if (bHasMorphDeltas)
+					{
+						VertToSectionIdx.Init(INDEX_NONE, CpuBoneLocalPos.Num());
+						for (int32 s = 0; s < LODData.RenderSections.Num(); ++s)
 						{
-							for (const auto& ActiveKV : TargetSkinned->ActiveMorphTargets)
+							const FSkelMeshRenderSection& Sec = LODData.RenderSections[s];
+							const int32 EndV = FMath::Min<int32>(static_cast<int32>(Sec.BaseVertexIndex + Sec.NumVertices), CpuBoneLocalPos.Num());
+							for (int32 vi = static_cast<int32>(Sec.BaseVertexIndex); vi < EndV; ++vi)
 							{
-								const int32 WeightIdx = ActiveKV.Value;
-								if (TargetSkinned->MorphTargetWeights.IsValidIndex(WeightIdx))
-								{
-									AccumulateMorph(ActiveKV.Key, TargetSkinned->MorphTargetWeights[WeightIdx]);
-								}
-							}
-						}
-						else if (USkeletalMeshComponent* TargetSkelComp = Cast<USkeletalMeshComponent>(TargetSkinned))
-						{
-							if (USkeletalMesh* MeshAsset = TargetSkelComp->GetSkeletalMeshAsset())
-							{
-								for (const auto& CurveKV : TargetSkelComp->GetMorphTargetCurves())
-								{
-									AccumulateMorph(MeshAsset->FindMorphTarget(CurveKV.Key), CurveKV.Value);
-								}
+								VertToSectionIdx[vi] = s;
 							}
 						}
 					}
 
 					const FTransform CompXf = TargetComponent->GetComponentTransform();
-					const int32 MaxInf = static_cast<int32>(SWBuf->GetMaxBoneInfluences());
 					if (CpuBoneLocalPos.Num() == TargetGpu.WorldPositions.Num() &&
 						TargetGpu.ValidSectionVertexMask.Num() == TargetGpu.WorldPositions.Num())
 					{
@@ -163,48 +152,41 @@ namespace ADO_NS
 						{
 							if (!TargetGpu.ValidSectionVertexMask[v]) continue;
 							const FVector GpuW = TargetGpu.WorldPositions[v];
-							if (FVector::DistSquared(GpuW, WorldFocusPoint) > FMath::Square(SafeFocusRad)) continue;
+							if (GpuW.ContainsNaN() || FVector::DistSquared(GpuW, WorldFocusPoint) > FMath::Square(SafeFocusRad)) continue;
 
 							const FVector CpuBoneW = CompXf.TransformPosition(FVector(CpuBoneLocalPos[v]));
-							Stamp.MaxCpuBoneOnlyVsGpuMm = FMath::Max(Stamp.MaxCpuBoneOnlyVsGpuMm, static_cast<float>(FVector::Distance(GpuW, CpuBoneW)) * 10.0f);
+							if (!CpuBoneW.ContainsNaN())
+							{
+								const float BoneDiffMm = static_cast<float>(FVector::Distance(GpuW, CpuBoneW)) * 10.0f;
+								if (FMath::IsFinite(BoneDiffMm))
+								{
+									Stamp.MaxCpuBoneOnlyVsGpuMm = FMath::Max(Stamp.MaxCpuBoneOnlyVsGpuMm, BoneDiffMm);
+								}
+							}
 
 							FVector3f FullLocal = CpuBoneLocalPos[v];
-							if (!PreSkinMorphDelta[v].IsNearlyZero(1.0e-5f))
+							if (bHasMorphDeltas && !PreSkinMorphDelta[v].IsNearlyZero(1.0e-5f))
 							{
-								int32 FoundSec = INDEX_NONE;
-								for (int32 s = 0; s < LODData.RenderSections.Num(); ++s)
-								{
-									const FSkelMeshRenderSection& Sec = LODData.RenderSections[s];
-									if (v >= static_cast<int32>(Sec.BaseVertexIndex) && v < static_cast<int32>(Sec.BaseVertexIndex + Sec.NumVertices))
-									{
-										FoundSec = s;
-										break;
-									}
-								}
+								const int32 FoundSec = VertToSectionIdx.IsValidIndex(v) ? VertToSectionIdx[v] : INDEX_NONE;
 								if (FoundSec != INDEX_NONE)
 								{
-									const FSkelMeshRenderSection& Sec = LODData.RenderSections[FoundSec];
-									FVector3f SkinnedDelta = FVector3f::ZeroVector;
-									for (int32 inf = 0; inf < MaxInf; ++inf)
-									{
-										const uint16 RawW = SWBuf->GetBoneWeight(v, inf);
-										if (RawW == 0) continue;
-										const float W = static_cast<float>(RawW) / 65535.0f;
-										const uint16 LocBone = SWBuf->GetBoneIndex(v, inf);
-										if (Sec.BoneMap.IsValidIndex(LocBone))
-										{
-											const FBoneIndexType RefBone = Sec.BoneMap[LocBone];
-											if (RefToLocals.IsValidIndex(RefBone))
-											{
-												SkinnedDelta += RefToLocals[RefBone].TransformVector(PreSkinMorphDelta[v]) * W;
-											}
-										}
-									}
-									FullLocal += SkinnedDelta;
+									FullLocal += ComputeSkinnedMorphPositionDelta(
+										static_cast<uint32>(v),
+										PreSkinMorphDelta[v],
+										LODData.RenderSections[FoundSec],
+										*SWBuf,
+										RefToLocals);
 								}
 							}
 							const FVector CpuFullW = CompXf.TransformPosition(FVector(FullLocal));
-							Stamp.MaxCpuFullVsGpuMm = FMath::Max(Stamp.MaxCpuFullVsGpuMm, static_cast<float>(FVector::Distance(GpuW, CpuFullW)) * 10.0f);
+							if (!CpuFullW.ContainsNaN())
+							{
+								const float FullDiffMm = static_cast<float>(FVector::Distance(GpuW, CpuFullW)) * 10.0f;
+								if (FMath::IsFinite(FullDiffMm))
+								{
+									Stamp.MaxCpuFullVsGpuMm = FMath::Max(Stamp.MaxCpuFullVsGpuMm, FullDiffMm);
+								}
+							}
 						}
 					}
 				}
@@ -215,7 +197,9 @@ namespace ADO_NS
 			if (TargetSkinned && SkelRD && SkelRD->LODRenderData.IsValidIndex(TargetGpu.ActiveLOD))
 			{
 				const FPositionVertexBuffer& RefPosVB = SkelRD->LODRenderData[TargetGpu.ActiveLOD].StaticVertexBuffers.PositionVertexBuffer;
-				if (RefPosVB.GetNumVertices() == static_cast<uint32>(TargetGpu.WorldPositions.Num()) && RefPosVB.GetVertexData() != nullptr)
+				if (RefPosVB.GetNumVertices() == static_cast<uint32>(TargetGpu.WorldPositions.Num()) &&
+					RefPosVB.GetVertexData() != nullptr &&
+					(!FPlatformProperties::RequiresCookedData() || RefPosVB.GetAllowCPUAccess()))
 				{
 					RefLocalPos.SetNumUninitialized(TargetGpu.WorldPositions.Num());
 					for (int32 v = 0; v < TargetGpu.WorldPositions.Num(); ++v)
@@ -251,14 +235,19 @@ namespace ADO_NS
 			{
 				if (!TargetGpu.ValidSectionVertexMask[v]) continue;
 				const FVector& P = TargetGpu.WorldPositions[v];
+				if (P.ContainsNaN()) continue;
 				const double DistSq = FVector::DistSquared(P, WorldFocusPoint);
+				if (!FMath::IsFinite(DistSq)) continue;
 				if (DistSq <= FocusRadSq)
 				{
 					FocusVertIndices.Add(v);
 					LocalFocusPoints.Add(P);
-					LocalAvgNormal += TargetGpu.WorldNormals[v];
+					if (TargetGpu.WorldNormals.IsValidIndex(v) && !TargetGpu.WorldNormals[v].ContainsNaN())
+					{
+						LocalAvgNormal += TargetGpu.WorldNormals[v];
+					}
 					const double ProjOut = FVector::DotProduct(P - WorldFocusPoint, SafeOutAxis);
-					if (ProjOut > MaxOutwardProjCm)
+					if (FMath::IsFinite(ProjOut) && ProjOut > MaxOutwardProjCm)
 					{
 						MaxOutwardProjCm = ProjOut;
 						ApexWorldPos = P;
@@ -294,11 +283,15 @@ namespace ADO_NS
 
 			for (int32 v : FocusVertIndices)
 			{
+				if (!TargetGpu.WorldNormals.IsValidIndex(v)) continue;
 				const FVector& NW = TargetGpu.WorldNormals[v];
-				if (FVector::DotProduct(NW, EvalOutAxis) < -0.10) continue;
+				if (NW.ContainsNaN() || FVector::DotProduct(NW, EvalOutAxis) < -0.10) continue;
 				const float TiltDeg = static_cast<float>(FMath::RadiansToDegrees(FMath::Acos(
 					FMath::Clamp(FVector::DotProduct(NW.GetSafeNormal(), LocalAvgNormal), -1.0, 1.0))));
-				Stamp.GpuMaxShadingNormalTiltDeg = FMath::Max(Stamp.GpuMaxShadingNormalTiltDeg, TiltDeg);
+				if (FMath::IsFinite(TiltDeg))
+				{
+					Stamp.GpuMaxShadingNormalTiltDeg = FMath::Max(Stamp.GpuMaxShadingNormalTiltDeg, TiltDeg);
+				}
 			}
 
 			if (LocalFocusPoints.Num() > 0 && AnnularSamplesUVW.Num() > 0)
@@ -310,12 +303,12 @@ namespace ADO_NS
 			// UV-seam-safe position-welded edge-to-triangle adjacency for dihedral crease & edge stretch/compression
 			const double TriCheckRadSq = FMath::Square(static_cast<double>(SafeFocusRad * 1.45f));
 			TMap<FIntVector, uint32> CellToCanonVert;
-			auto GetCanonVertId = [&CellToCanonVert](const FVector& P) -> uint32
+			auto GetCanonVertId = [&CellToCanonVert, &WorldFocusPoint](const FVector& P) -> uint32
 			{
 				const FIntVector Cell(
-					FMath::RoundToInt(P.X * 50.0),
-					FMath::RoundToInt(P.Y * 50.0),
-					FMath::RoundToInt(P.Z * 50.0));
+					FMath::RoundToInt32((P.X - WorldFocusPoint.X) * 50.0),
+					FMath::RoundToInt32((P.Y - WorldFocusPoint.Y) * 50.0),
+					FMath::RoundToInt32((P.Z - WorldFocusPoint.Z) * 50.0));
 				if (const uint32* Found = CellToCanonVert.Find(Cell)) return *Found;
 				const uint32 NewId = static_cast<uint32>(CellToCanonVert.Num());
 				CellToCanonVert.Add(Cell, NewId);
@@ -342,18 +335,34 @@ namespace ADO_NS
 				const FVector& P0 = TargetGpu.WorldPositions[I0];
 				const FVector& P1 = TargetGpu.WorldPositions[I1];
 				const FVector& P2 = TargetGpu.WorldPositions[I2];
+				if (P0.ContainsNaN() || P1.ContainsNaN() || P2.ContainsNaN())
+				{
+					++Stamp.GpuFoldedOrDegenerateTriangleCount;
+					continue;
+				}
 				const FVector Centroid = (P0 + P1 + P2) / 3.0;
-				if (FVector::DistSquared(Centroid, WorldFocusPoint) > TriCheckRadSq) continue;
+				const double CentroidDistSq = FVector::DistSquared(Centroid, WorldFocusPoint);
+				if (!FMath::IsFinite(CentroidDistSq) || CentroidDistSq > TriCheckRadSq) continue;
 
 				const FVector RawCross = FVector::CrossProduct(P2 - P0, P1 - P0);
 				const double CrossLen = RawCross.Size();
-				const FVector AvgVN = (TargetGpu.WorldNormals[I0] + TargetGpu.WorldNormals[I1] + TargetGpu.WorldNormals[I2]).GetSafeNormal();
-				if (CrossLen < 1.0e-7)
+				if (!FMath::IsFinite(CrossLen) || CrossLen < 1.0e-7)
 				{
 					++Stamp.GpuFoldedOrDegenerateTriangleCount;
 					continue;
 				}
 				const FVector GeoN = RawCross / CrossLen;
+				FVector AvgVN = FVector::ZeroVector;
+				if (TargetGpu.WorldNormals.IsValidIndex(I0) && TargetGpu.WorldNormals.IsValidIndex(I1) && TargetGpu.WorldNormals.IsValidIndex(I2))
+				{
+					const FVector& N0 = TargetGpu.WorldNormals[I0];
+					const FVector& N1 = TargetGpu.WorldNormals[I1];
+					const FVector& N2 = TargetGpu.WorldNormals[I2];
+					if (!N0.ContainsNaN() && !N1.ContainsNaN() && !N2.ContainsNaN())
+					{
+						AvgVN = (N0 + N1 + N2).GetSafeNormal();
+					}
+				}
 				if (!AvgVN.IsNearlyZero() && FVector::DotProduct(GeoN, AvgVN) < -0.20)
 				{
 					++Stamp.GpuFoldedOrDegenerateTriangleCount;
@@ -416,7 +425,9 @@ namespace ADO_NS
 					for (int32 bv = 0; bv < BodyGpu->WorldPositions.Num(); ++bv)
 					{
 						if (BodyGpu->ValidSectionVertexMask.IsValidIndex(bv) && !BodyGpu->ValidSectionVertexMask[bv]) continue;
-						if (FVector::DistSquared(BodyGpu->WorldPositions[bv], WorldFocusPoint) <= BodySearchSq)
+						const FVector& BP = BodyGpu->WorldPositions[bv];
+						if (BP.ContainsNaN()) continue;
+						if (FVector::DistSquared(BP, WorldFocusPoint) <= BodySearchSq)
 						{
 							BodyVertsInRange.Add(bv);
 						}
@@ -429,9 +440,9 @@ namespace ADO_NS
 						{
 							if (!TargetGpu.ValidSectionVertexMask[gv]) continue;
 							const FVector& GP = TargetGpu.WorldPositions[gv];
-							if (FVector::DistSquared(GP, WorldFocusPoint) > FocusRadSq) continue;
+							if (GP.ContainsNaN() || FVector::DistSquared(GP, WorldFocusPoint) > FocusRadSq) continue;
 
-							double BestDistSq = 1.0e12;
+							double BestDistSq = DBL_MAX;
 							int32 BestB = INDEX_NONE;
 							for (int32 bv : BodyVertsInRange)
 							{
@@ -442,15 +453,21 @@ namespace ADO_NS
 									BestB = bv;
 								}
 							}
-							if (BestB != INDEX_NONE)
+							if (BestB != INDEX_NONE && BodyGpu->WorldNormals.IsValidIndex(BestB))
 							{
 								const FVector& BP = BodyGpu->WorldPositions[BestB];
 								const FVector& BN = BodyGpu->WorldNormals[BestB];
-								const float SignedMm = static_cast<float>(FVector::DotProduct(GP - BP, BN) * 10.0);
-								MinClearMm = FMath::Min(MinClearMm, SignedMm);
-								if (SignedMm < -0.5f)
+								if (!BN.ContainsNaN())
 								{
-									++PokeCount;
+									const float SignedMm = static_cast<float>(FVector::DotProduct(GP - BP, BN) * 10.0);
+									if (FMath::IsFinite(SignedMm))
+									{
+										MinClearMm = FMath::Min(MinClearMm, SignedMm);
+										if (SignedMm < -0.5f)
+										{
+											++PokeCount;
+										}
+									}
 								}
 							}
 						}
@@ -739,6 +756,7 @@ namespace ADO_NS
 			return Stamp;
 		}
 		FGCObjectScopeGuard TargetGuard(TargetComponent);
+		FGCObjectScopeGuard BodyGuard(OptionalUnderlyingBodyComponent);
 		FCaptureSession Session(TargetComponent->GetWorld(), Resolution);
 		TArray<UPrimitiveComponent*> Comps = { TargetComponent };
 		if (OptionalUnderlyingBodyComponent) Comps.Add(OptionalUnderlyingBodyComponent);
@@ -786,6 +804,7 @@ namespace ADO_NS
 		}
 
 		FGCObjectScopeGuard TargetGuard(TargetComponent);
+		FGCObjectScopeGuard BodyGuard(OptionalUnderlyingBodyComponent);
 		Report.ComponentName = TargetComponent->GetName();
 
 		const int32 SafeRes = FMath::Clamp(Resolution, 128, 1024);
@@ -860,6 +879,7 @@ namespace ADO_NS
 		double WorstScore = -1.0;
 		bool bAnyViewRenderedVerts = false;
 		bool bAnyViewForegroundPixels = false;
+		bool bAnyNonFiniteMetric = false;
 		for (int32 i = 0; i < 4; ++i)
 		{
 			const FVector CamLoc = WorldFocusPoint + Angles[i].OffsetDir * CamDist;
@@ -884,6 +904,14 @@ namespace ADO_NS
 			Report.EvaluatedViewCount++;
 			if (Stamp.RenderedVertexCount > 0) bAnyViewRenderedVerts = true;
 			if (Stamp.bCapturedGbufferAovs && Stamp.GbufferTargetForegroundPixelCount > 0) bAnyViewForegroundPixels = true;
+			if (!FMath::IsFinite(Stamp.GpuMaxDihedralCreaseDeg) ||
+				!FMath::IsFinite(Stamp.GpuMaxGeometricFaceSlopeDeg) ||
+				!FMath::IsFinite(Stamp.GpuMaxShadingNormalTiltDeg) ||
+				!FMath::IsFinite(Stamp.GpuMaxEdgeStretchRatio) ||
+				!FMath::IsFinite(Stamp.GpuMinEdgeCompressionRatio))
+			{
+				bAnyNonFiniteMetric = true;
+			}
 			Report.WorstFoldedTriangleCount = FMath::Max(Report.WorstFoldedTriangleCount, Stamp.GpuFoldedOrDegenerateTriangleCount);
 			Report.WorstDihedralCreaseDeg = FMath::Max(Report.WorstDihedralCreaseDeg, Stamp.GpuMaxDihedralCreaseDeg);
 			Report.WorstEdgeStretchRatio = FMath::Max(Report.WorstEdgeStretchRatio, Stamp.GpuMaxEdgeStretchRatio);
@@ -896,11 +924,14 @@ namespace ADO_NS
 			Report.TotalBackgroundPinholePixels += Stamp.GbufferBackgroundPinholePixelCount;
 			Report.bFallbackMaterialDetected = Report.bFallbackMaterialDetected || Stamp.bGbufferFallbackMaterialDetected;
 
+			const double SafeNormalStep = FMath::IsFinite(Stamp.GbufferMaxAdjacentNormalStepDeg)
+				? static_cast<double>(Stamp.GbufferMaxAdjacentNormalStepDeg)
+				: 0.0;
 			const double ViewScore =
 				static_cast<double>(Stamp.GpuFoldedOrDegenerateTriangleCount) * 50.0 +
 				static_cast<double>(Stamp.GpuPokeThroughVertexCount) * 20.0 +
 				static_cast<double>(Stamp.GbufferBackgroundPinholePixelCount) * 10.0 +
-				static_cast<double>(Stamp.GbufferMaxAdjacentNormalStepDeg) +
+				SafeNormalStep +
 				(Stamp.bGbufferFallbackMaterialDetected ? 500.0 : 0.0);
 			if (ViewScore > WorstScore)
 			{
@@ -916,13 +947,19 @@ namespace ADO_NS
 			Report.ViewStamps.Add(MoveTemp(Stamp));
 		}
 
+		const bool bHasNonFiniteMetric = bAnyNonFiniteMetric ||
+			!FMath::IsFinite(Report.WorstDihedralCreaseDeg) ||
+			!FMath::IsFinite(Report.WorstEdgeStretchRatio) ||
+			!FMath::IsFinite(Report.MinEdgeCompressionRatio);
+
 		if (!bAnyViewRenderedVerts || !bAnyViewForegroundPixels) Report.FailureCode = TEXT("MESH_EMPTY_OR_NOT_VISIBLE");
 		else if (Report.bFallbackMaterialDetected) Report.FailureCode = TEXT("WORLD_GRID_FALLBACK_MATERIAL");
 		else if (Report.TotalPokeThroughVertexCount > 0) Report.FailureCode = TEXT("MESH_GARMENT_POKE_THROUGH");
 		else if (Report.WorstFoldedTriangleCount > 0) Report.FailureCode = TEXT("MESH_FOLDED_OR_DEGENERATE_TRIANGLES");
 		else if (Report.TotalBackgroundPinholePixels > 8) Report.FailureCode = TEXT("MESH_SURFACE_PINHOLES");
+		else if (bHasNonFiniteMetric) Report.FailureCode = TEXT("MESH_NON_FINITE_METRICS");
 
-		Report.bPassed = (Report.EvaluatedViewCount == 4 && Report.FailureCode.IsEmpty());
+		Report.bPassed = (Report.EvaluatedViewCount == 4 && Report.FailureCode.IsEmpty() && !bHasNonFiniteMetric);
 		Report.SummaryLog = FString::Printf(
 			TEXT("[AgentDataOptics — FourAngleMesh] %s (%s, 4V: Front/Side/Overhead/UnderView, RHI=%s) | WorstView=%s Folded=%d Dihedral=%.1fdeg Strain=[%.2fx..%.2fx] PokeVerts=%d Pinholes=%d Fallback=%s"),
 			*Report.ComponentName,
@@ -965,6 +1002,7 @@ namespace ADO_NS
 
 		FGCObjectScopeGuard TargetGuard(TargetComponent);
 		FGCObjectScopeGuard AnimGuard(AnimationAsset);
+		FGCObjectScopeGuard BodyGuard(OptionalUnderlyingBodyComponent);
 		Report.ComponentName = TargetComponent->GetName();
 		Report.AnimationAssetName = AnimationAsset->GetName();
 
@@ -976,8 +1014,8 @@ namespace ADO_NS
 		const FVector SafeLocalOut = LocalOutwardAxis.IsNearlyZero() ? FVector(0.0, 1.0, 0.0) : LocalOutwardAxis.GetSafeNormal();
 		const float SafeSubstepHz = FMath::Clamp(SubstepHz, 0.0f, 240.0f);
 
-		TArray<USkinnedMeshComponent*> FollowerSkinnedComps;
-		TArray<USkeletalMeshComponent*> SiblingSkelComps;
+		TArray<TWeakObjectPtr<USkinnedMeshComponent>> FollowerSkinnedComps;
+		TArray<TWeakObjectPtr<USkeletalMeshComponent>> SiblingSkelComps;
 		if (AActor* OwnerActor = TargetComponent->GetOwner())
 		{
 			TInlineComponentArray<USkinnedMeshComponent*> AllSkinned(OwnerActor);
@@ -997,6 +1035,10 @@ namespace ADO_NS
 
 		USkeletalMeshComponent* AnimDriver = OptionalRetargetDriverResolver(TargetComponent, AnimationAsset);
 		if (!AnimDriver) AnimDriver = TargetComponent;
+		FGCObjectScopeGuard AnimDriverGuard(AnimDriver);
+		TWeakObjectPtr<USkeletalMeshComponent> WeakAnimDriver(AnimDriver);
+		TWeakObjectPtr<USkeletalMeshComponent> WeakTargetComponent(TargetComponent);
+		TWeakObjectPtr<UWorld> WeakTargetWorld(TargetComponent->GetWorld());
 
 		const EAnimationMode::Type PrevAnimMode = AnimDriver->GetAnimationMode();
 		const FSingleAnimationPlayData PrevAnimData = AnimDriver->AnimationData;
@@ -1010,12 +1052,12 @@ namespace ADO_NS
 		const bool bPrevSNILooping = PrevSNI ? PrevSNI->IsLooping() : PrevAnimData.bSavedLooping;
 		const float PrevSNIPlayRate = PrevSNI ? PrevSNI->GetPlayRate() : PrevAnimData.SavedPlayRate;
 
-		TArray<TPair<USkeletalMeshComponent*, bool>> SavedSibClothEditor;
-		for (USkeletalMeshComponent* Sib : SiblingSkelComps)
+		TArray<TPair<TWeakObjectPtr<USkeletalMeshComponent>, bool>> SavedSibClothEditor;
+		for (const TWeakObjectPtr<USkeletalMeshComponent>& SibWeak : SiblingSkelComps)
 		{
-			if (Sib)
+			if (USkeletalMeshComponent* Sib = SibWeak.Get())
 			{
-				SavedSibClothEditor.Add(TPair<USkeletalMeshComponent*, bool>(Sib, Sib->GetUpdateClothInEditor()));
+				SavedSibClothEditor.Add(TPair<TWeakObjectPtr<USkeletalMeshComponent>, bool>(SibWeak, Sib->GetUpdateClothInEditor()));
 			}
 		}
 
@@ -1025,51 +1067,91 @@ namespace ADO_NS
 
 		ON_SCOPE_EXIT
 		{
-			if (PrevAnimMode == EAnimationMode::AnimationSingleNode)
+			USkeletalMeshComponent* Driver = WeakAnimDriver.Get();
+			USkeletalMeshComponent* Target = WeakTargetComponent.Get();
+			if (Driver)
 			{
-				if (AnimDriver->GetAnimationMode() != EAnimationMode::AnimationSingleNode)
+				if (PrevAnimMode == EAnimationMode::AnimationSingleNode)
 				{
-					AnimDriver->SetAnimationMode(EAnimationMode::AnimationSingleNode);
-				}
-				AnimDriver->AnimationData = PrevAnimData;
-				UAnimationAsset* RestoreAsset = bHadPrevSNI ? PrevSNIAsset.Get() : PrevAnimData.AnimToPlay.Get();
-				AnimDriver->SetAnimation(RestoreAsset);
-				AnimDriver->SetPlayRate(PrevSNIPlayRate);
-				AnimDriver->SetPosition(PrevSNITime, /*bFireNotifies=*/false);
-				if (bPrevSNIPlaying)
-				{
-					AnimDriver->Play(bPrevSNILooping);
+					if (Driver->GetAnimationMode() != EAnimationMode::AnimationSingleNode)
+					{
+						Driver->SetAnimationMode(EAnimationMode::AnimationSingleNode);
+					}
+					Driver->AnimationData = PrevAnimData;
+					UAnimationAsset* RestoreAsset = bHadPrevSNI ? PrevSNIAsset.Get() : PrevAnimData.AnimToPlay.Get();
+					Driver->SetAnimation(RestoreAsset);
+					Driver->SetPlayRate(PrevSNIPlayRate);
+					Driver->SetPosition(PrevSNITime, /*bFireNotifies=*/false);
+					if (bPrevSNIPlaying)
+					{
+						Driver->Play(bPrevSNILooping);
+					}
+					else
+					{
+						Driver->Stop();
+						if (UAnimSingleNodeInstance* RestoredSNI = Driver->GetSingleNodeInstance())
+						{
+							RestoredSNI->SetLooping(bPrevSNILooping);
+						}
+					}
 				}
 				else
 				{
-					AnimDriver->Stop();
-					if (UAnimSingleNodeInstance* RestoredSNI = AnimDriver->GetSingleNodeInstance())
+					Driver->AnimationData = PrevAnimData;
+					Driver->SetAnimationMode(PrevAnimMode);
+				}
+				Driver->SetUpdateAnimationInEditor(bPrevDriverUpdateInEditor);
+				Driver->TickAnimation(0.0f, false);
+				Driver->RefreshBoneTransforms(nullptr);
+				Driver->RefreshFollowerComponents();
+				Driver->UpdateComponentToWorld();
+				Driver->FinalizeBoneTransform();
+				Driver->MarkRenderTransformDirty();
+				Driver->MarkRenderDynamicDataDirty();
+			}
+			if (Target)
+			{
+				if (Target != Driver)
+				{
+					Target->TickAnimation(0.0f, false);
+					Target->RefreshBoneTransforms(nullptr);
+					Target->RefreshFollowerComponents();
+					Target->UpdateComponentToWorld();
+					Target->FinalizeBoneTransform();
+					Target->MarkRenderTransformDirty();
+					Target->MarkRenderDynamicDataDirty();
+				}
+				Target->SetUpdateClothInEditor(bPrevTargetClothInEditor);
+			}
+			for (const TWeakObjectPtr<USkinnedMeshComponent>& FolWeak : FollowerSkinnedComps)
+			{
+				if (USkinnedMeshComponent* Fol = FolWeak.Get(); Fol && Fol->IsRegistered())
+				{
+					Fol->UpdateComponentToWorld();
+					Fol->MarkRenderTransformDirty();
+					Fol->MarkRenderDynamicDataDirty();
+				}
+			}
+			for (const auto& KV : SavedSibClothEditor)
+			{
+				if (USkeletalMeshComponent* Sib = KV.Key.Get())
+				{
+					Sib->SetUpdateClothInEditor(KV.Value);
+					if (Sib->IsRegistered() && Sib->GetSkeletalMeshAsset())
 					{
-						RestoredSNI->SetLooping(bPrevSNILooping);
+						Sib->TickAnimation(0.0f, false);
+						Sib->RefreshBoneTransforms(nullptr);
+						Sib->RefreshFollowerComponents();
+						Sib->UpdateComponentToWorld();
+						Sib->FinalizeBoneTransform();
+						Sib->MarkRenderTransformDirty();
+						Sib->MarkRenderDynamicDataDirty();
 					}
 				}
 			}
-			else
+			if (UWorld* RestoreWorld = WeakTargetWorld.Get())
 			{
-				AnimDriver->AnimationData = PrevAnimData;
-				AnimDriver->SetAnimationMode(PrevAnimMode);
-			}
-			AnimDriver->SetUpdateAnimationInEditor(bPrevDriverUpdateInEditor);
-			AnimDriver->TickAnimation(0.0f, false);
-			AnimDriver->RefreshBoneTransforms(nullptr);
-			AnimDriver->RefreshFollowerComponents();
-			AnimDriver->MarkRenderDynamicDataDirty();
-			if (TargetComponent != AnimDriver)
-			{
-				TargetComponent->TickAnimation(0.0f, false);
-				TargetComponent->RefreshBoneTransforms(nullptr);
-				TargetComponent->RefreshFollowerComponents();
-				TargetComponent->MarkRenderDynamicDataDirty();
-			}
-			TargetComponent->SetUpdateClothInEditor(bPrevTargetClothInEditor);
-			for (const auto& KV : SavedSibClothEditor)
-			{
-				if (KV.Key) KV.Key->SetUpdateClothInEditor(KV.Value);
+				RestoreWorld->SendAllEndOfFrameUpdates();
 			}
 		};
 
@@ -1080,9 +1162,9 @@ namespace ADO_NS
 
 		UWorld* TargetWorld = TargetComponent->GetWorld();
 		bool bAnyFollowerHasCloth = false;
-		for (USkinnedMeshComponent* Fol : FollowerSkinnedComps)
+		for (const TWeakObjectPtr<USkinnedMeshComponent>& FolWeak : FollowerSkinnedComps)
 		{
-			if (Fol && Fol->GetClass()->GetName().Contains(TEXT("ChaosCloth")))
+			if (USkinnedMeshComponent* Fol = FolWeak.Get(); IsChaosClothComponent(Fol))
 			{
 				bAnyFollowerHasCloth = true;
 				break;
@@ -1100,9 +1182,9 @@ namespace ADO_NS
 			{
 				TargetComponent->SetUpdateClothInEditor(true);
 			}
-			for (USkeletalMeshComponent* Sib : SiblingSkelComps)
+			for (const TWeakObjectPtr<USkeletalMeshComponent>& SibWeak : SiblingSkelComps)
 			{
-				if (Sib && Sib->GetClothingSimulationInteractor() != nullptr)
+				if (USkeletalMeshComponent* Sib = SibWeak.Get(); Sib && Sib->GetClothingSimulationInteractor() != nullptr)
 				{
 					Sib->SetUpdateClothInEditor(true);
 				}
@@ -1127,7 +1209,7 @@ namespace ADO_NS
 				? (bNeedsPhysicsSettle ? 0.15f : 0.0f)
 				: FMath::Max(TargetTime - PrevTime, 0.0f);
 			const int32 SubSteps = (SafeSubstepHz > 0.0f && SpanDt > 1.0e-4f)
-				? FMath::Clamp(FMath::CeilToInt(SpanDt * SafeSubstepHz), 1, 360)
+				? FMath::Clamp(FMath::CeilToInt32(SpanDt * SafeSubstepHz), 1, 360)
 				: 1;
 			const float SubDt = (SubSteps > 0 && SpanDt > 0.0f) ? (SpanDt / static_cast<float>(SubSteps)) : 0.0f;
 
@@ -1150,11 +1232,11 @@ namespace ADO_NS
 				TargetComponent->MarkRenderTransformDirty();
 				TargetComponent->MarkRenderDynamicDataDirty();
 
-				for (USkinnedMeshComponent* Fol : FollowerSkinnedComps)
+				for (const TWeakObjectPtr<USkinnedMeshComponent>& FolWeak : FollowerSkinnedComps)
 				{
-					if (Fol && Fol->IsRegistered())
+					if (USkinnedMeshComponent* Fol = FolWeak.Get(); Fol && Fol->IsRegistered())
 					{
-						if (SubDt > 0.0f && Fol->GetClass()->GetName().Contains(TEXT("ChaosCloth")))
+						if (SubDt > 0.0f && IsChaosClothComponent(Fol))
 						{
 							static_cast<UActorComponent*>(Fol)->TickComponent(SubDt, LEVELTICK_All, nullptr);
 						}
@@ -1163,9 +1245,9 @@ namespace ADO_NS
 						Fol->MarkRenderDynamicDataDirty();
 					}
 				}
-				for (USkeletalMeshComponent* Sib : SiblingSkelComps)
+				for (const TWeakObjectPtr<USkeletalMeshComponent>& SibWeak : SiblingSkelComps)
 				{
-					if (Sib && Sib->IsRegistered() && Sib->GetSkeletalMeshAsset())
+					if (USkeletalMeshComponent* Sib = SibWeak.Get(); Sib && Sib->IsRegistered() && Sib->GetSkeletalMeshAsset())
 					{
 						Sib->TickAnimation(SubDt, false);
 						Sib->RefreshBoneTransforms(nullptr);
@@ -1277,14 +1359,18 @@ namespace ADO_NS
 				{
 					if (!CurGeom->ValidSectionVertexMask[v]) continue;
 					const FVector& PW = CurGeom->WorldPositions[v];
-					if (FVector::DistSquared(PW, FocusPt) > FMath::Square(SafeRadiusCm)) continue;
-					CurLocalPos[v] = FocusXf.InverseTransformPosition(PW);
+					if (PW.ContainsNaN() || FVector::DistSquared(PW, FocusPt) > FMath::Square(SafeRadiusCm)) continue;
+					CurLocalPos[v] = FocusXf.InverseTransformPositionNoScale(PW);
+					if (CurLocalPos[v].ContainsNaN()) continue;
 					CurValidFocus[v] = true;
 					if (s > 0 && PrevLocalPositions.Num() == NumV && PrevValidFocusVerts[v])
 					{
 						const float JumpCm = static_cast<float>(FVector::Distance(CurLocalPos[v], PrevLocalPositions[v]));
-						MaxJumpMm = FMath::Max(MaxJumpMm, JumpCm * 10.0f);
-						MaxSpeedCmS = FMath::Max(MaxSpeedCmS, JumpCm / FrameDt);
+						if (FMath::IsFinite(JumpCm))
+						{
+							MaxJumpMm = FMath::Max(MaxJumpMm, JumpCm * 10.0f);
+							MaxSpeedCmS = FMath::Max(MaxSpeedCmS, JumpCm / FrameDt);
+						}
 					}
 				}
 				FS.LocalMaxVertexJumpMm = MaxJumpMm;

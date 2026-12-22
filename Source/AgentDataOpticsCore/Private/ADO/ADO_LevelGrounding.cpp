@@ -7,6 +7,7 @@
 #include "ADO/ADO_PngStrip.h"
 #include "ADO/ADO_RhiGuards.h"
 
+#include "Components/ChildActorComponent.h"
 #include "Components/DynamicMeshComponent.h"
 #include "Components/InstancedStaticMeshComponent.h"
 #include "Components/PrimitiveComponent.h"
@@ -233,8 +234,46 @@ namespace ADO_NS
 				FootprintPts = MoveTemp(Sub);
 			}
 
+			TSet<const AActor*> IgnoredSelfActors;
+			TArray<AActor*> ActorQueue;
+			IgnoredSelfActors.Add(Act);
+			ActorQueue.Add(Act);
+			for (int32 qi = 0; qi < ActorQueue.Num(); ++qi)
+			{
+				AActor* CurAct = ActorQueue[qi];
+				if (!CurAct) continue;
+
+				TArray<AActor*> AttachedChildren;
+				CurAct->GetAttachedActors(AttachedChildren, /*bResetArray=*/true, /*bRecursivelyIncludeAttachedActors=*/true);
+				for (AActor* Child : AttachedChildren)
+				{
+					if (Child && !IgnoredSelfActors.Contains(Child))
+					{
+						IgnoredSelfActors.Add(Child);
+						ActorQueue.Add(Child);
+					}
+				}
+
+				TArray<UChildActorComponent*> ChildActorComps;
+				CurAct->GetComponents<UChildActorComponent>(ChildActorComps);
+				for (UChildActorComponent* CAC : ChildActorComps)
+				{
+					if (AActor* ChildAct = CAC ? CAC->GetChildActor() : nullptr)
+					{
+						if (!IgnoredSelfActors.Contains(ChildAct))
+						{
+							IgnoredSelfActors.Add(ChildAct);
+							ActorQueue.Add(ChildAct);
+						}
+					}
+				}
+			}
+
 			FCollisionQueryParams QueryParams(SCENE_QUERY_STAT(ADOLevelGrounding), true);
-			QueryParams.AddIgnoredActor(Act);
+			for (const AActor* IgnAct : IgnoredSelfActors)
+			{
+				QueryParams.AddIgnoredActor(IgnAct);
+			}
 
 			TArray<float> SignedGapsMm;
 			double SlopeSumDeg = 0.0;
@@ -242,9 +281,10 @@ namespace ADO_NS
 
 			for (const FVector& Pt : FootprintPts)
 			{
-				// Start above the bottom vertex by UpwardSearchCm (capped at actor top + 20 cm for burial checks)
-				// and step iteratively past blocking hits so overhead shelves/tables never mask the real floor below!
-				const double StartZ = Pt.Z + static_cast<double>(UpwardSearchCm);
+				// Start above the bottom vertex by at least UpwardSearchCm and up to actor top + 5 cm (capped by SafeSearchCm)
+				// so deeply buried tall actors still detect the intersecting ground plane while overhead shelves are stepped past!
+				const double ActorTopSearchZ = FMath::Min(Bounds.Max.Z + 5.0, Pt.Z + static_cast<double>(SafeSearchCm));
+				const double StartZ = FMath::Max(Pt.Z + static_cast<double>(UpwardSearchCm), ActorTopSearchZ);
 				const double EndZ = Pt.Z - static_cast<double>(SafeSearchCm);
 
 				bool bGotDownwardHit = false;
@@ -287,13 +327,14 @@ namespace ADO_NS
 				};
 
 				// Iteratively step downward past blocking hits (LineTraceMultiByChannel stops at the FIRST ECR_Block hit in UE 5.9!)
+				FCollisionQueryParams StepParams = QueryParams;
 				double CurZ = StartZ;
 				for (int32 StepIter = 0; StepIter < 12 && CurZ > EndZ + 0.5; ++StepIter)
 				{
 					FHitResult Hit;
 					const FVector StepStart(Pt.X, Pt.Y, CurZ);
 					const FVector StepEnd(Pt.X, Pt.Y, EndZ);
-					if (!World->LineTraceSingleByChannel(Hit, StepStart, StepEnd, ECC_Visibility, QueryParams) || !Hit.bBlockingHit)
+					if (!World->LineTraceSingleByChannel(Hit, StepStart, StepEnd, ECC_Visibility, StepParams) || !Hit.bBlockingHit)
 					{
 						break;
 					}
@@ -305,6 +346,16 @@ namespace ADO_NS
 							ConsiderSupportHit(Hit.ImpactPoint.Z, N);
 						}
 						CurZ = Hit.ImpactPoint.Z - 0.5;
+					}
+					else if (UPrimitiveComponent* HitComp = Hit.GetComponent())
+					{
+						// Ignore the penetrating overhang component so arbitrarily thick ceilings exit in 1 iteration
+						StepParams.AddIgnoredComponent(HitComp);
+						const FBox HitBox = HitComp->Bounds.GetBox();
+						if (HitBox.IsValid && HitBox.Min.Z < CurZ && HitBox.Min.Z > Pt.Z + 0.5)
+						{
+							CurZ = HitBox.Min.Z - 0.5;
+						}
 					}
 					else
 					{
@@ -342,7 +393,7 @@ namespace ADO_NS
 
 					for (FLazySupportPrim& Entry : LazySupportPrims)
 					{
-						if (Entry.Owner == Act) continue;
+						if (IgnoredSelfActors.Contains(Entry.Owner)) continue;
 						const FBox& CB = Entry.CoarseBounds;
 						if (Pt.X < CB.Min.X - 1.0 || Pt.X > CB.Max.X + 1.0 || Pt.Y < CB.Min.Y - 1.0 || Pt.Y > CB.Max.Y + 1.0)
 						{

@@ -132,9 +132,10 @@ namespace ADO_NS
 
 	/**
 	 * Stock-UE-5.9 native C++ AutoFix for Whole-Rig MetaHuman Head Pose Driven by Unmatched Body:
-	 * detaches/re-parents FaceComponent off BodyComponent to BodyComponent->GetAttachParent()
-	 * (keeping child Grooms attached to FaceComponent), clears CopyPoseFromMesh main AnimClass
-	 * when requested, re-initializes Face animation, and re-measures before/after drift (mm).
+	 * detaches/re-parents FaceComponent off BodyComponent (including intermediate attach ancestors)
+	 * to BodyComponent->GetAttachParent() preserving BodyComponent->GetAttachSocketName() and
+	 * keeping child Grooms attached to FaceComponent, clears CopyPoseFromMesh main AnimClass
+	 * targeting Body when requested, re-initializes Face animation, and re-measures before/after drift (mm).
 	 */
 	ADO_API FMetaHumanWholeRigHeadPoseFixReport AutoFixMetaHumanWholeRigHeadPose(
 		USkeletalMeshComponent* BodyComponent,
@@ -170,10 +171,11 @@ namespace ADO_NS
 		bool bTryBindUafMeshVariables = true);
 
 	/**
-	 * Compares live evaluated component-space bone-to-parent segment lengths against RefSkeleton
-	 * bind lengths to catch ControlRig / Preview stretched or compressed limbs (UE 5.9 Known Issue #4).
-	 * Units: ratio (1.0 = exact rest length), cm (lengths). Skips root, pelvis, and ik_/vb_/target
-	 * helper bones by default.
+	 * Compares live evaluated component-space bone-to-parent segment lengths (resolving LeaderPoseComponent
+	 * followers automatically) against RefSkeleton bind lengths to catch ControlRig / Preview stretched
+	 * or compressed limbs (UE 5.9 Known Issue #4).
+	 * Units: ratio (1.0 = exact rest length), cm (lengths). Skips virtual bones, root, pelvis, and
+	 * ik_/vb_/VB /target helper bones by default.
 	 * Failure codes: SKELETAL_BONE_STRETCH_INVALID_COMPONENT, SKELETAL_POSE_BONE_STRETCH_DETECTED,
 	 * SKELETAL_POSE_BONE_COMPRESSION_DETECTED.
 	 */

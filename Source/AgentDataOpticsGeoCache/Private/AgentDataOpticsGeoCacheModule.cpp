@@ -36,8 +36,10 @@ IMPLEMENT_MODULE(FAgentDataOpticsGeoCacheModule, AgentDataOpticsGeoCache)
 #include "HAL/FileManager.h"
 #include "Misc/AutomationTest.h"
 #include "Misc/Paths.h"
+#include "Misc/ScopeExit.h"
 #include "PreviewScene.h"
 #include "UObject/StrongObjectPtr.h"
+#include <limits>
 
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(
 	FADOGeometryCacheRmseTest,
@@ -162,10 +164,16 @@ bool FADOGeometryCacheRmseTest::RunTest(const FString& Parameters)
 	Cache->SetFrameStartEnd(0, 1);
 
 	const FString GcPng = FPaths::Combine(FPaths::ProjectSavedDir(), TEXT("AgentDataOpticsTests/geocache_rmse.png"));
+	IFileManager::Get().Delete(*GcPng, /*RequireExists=*/false, /*EvenReadOnly=*/true, /*Quiet=*/true);
+	ON_SCOPE_EXIT
+	{
+		IFileManager::Get().Delete(*GcPng, /*RequireExists=*/false, /*EvenReadOnly=*/true, /*Quiet=*/true);
+	};
+
 	const ADO_NS::FGeometryCacheRmseReport ExactRep = ADO_NS::CompareMeshToGeometryCacheOptics(
 		BaseComp, Cache.Get(), 0, 0.0f, 0, true, 1.0f, 2.0f, 160, GcPng);
 	TestTrue(TEXT("Exact match GeometryCache RMSE passes"), ExactRep.bPassed);
-	TestTrue(TEXT("Exact match used 1:1 vertex index pairing"), ExactRep.bUsedExactVertexIndexMatch);
+	TestFalse(TEXT("DynamicMesh without render-to-DCC import vertex map falls back to spatial nearest-neighbor matching"), ExactRep.bUsedExactVertexIndexMatch);
 	TestTrue(TEXT("Exact match RMSE <= 0.1 mm"), ExactRep.RmseMm <= 0.1f);
 	TestTrue(TEXT("GeometryCache heatmap PNG emitted"), IFileManager::Get().FileExists(*ExactRep.DiagnosticStripPngPath));
 
@@ -174,6 +182,11 @@ bool FADOGeometryCacheRmseTest::RunTest(const FString& Parameters)
 	TestFalse(TEXT("10 mm shifted GeometryCache fails"), FailRep.bPassed);
 	TestEqual(TEXT("Failure code is GEOCACHE_RMSE_EXCEEDED"), FailRep.FailureCode, FString(TEXT("GEOCACHE_RMSE_EXCEEDED")));
 	TestTrue(TEXT("Measured RMSE ~10 mm (9.5..10.5 mm)"), FailRep.RmseMm >= 9.5f && FailRep.RmseMm <= 10.5f);
+
+	const ADO_NS::FGeometryCacheRmseReport NanTimeRep = ADO_NS::CompareMeshToGeometryCacheOptics(
+		BaseComp, Cache.Get(), -1, std::numeric_limits<float>::quiet_NaN(), 0, true, 3.0f, 12.0f, 128, TEXT(""));
+	TestFalse(TEXT("Non-finite SampleTimeSec with SampleIndex < 0 fails safely"), NanTimeRep.bPassed);
+	TestEqual(TEXT("Non-finite SampleTimeSec emits GEOCACHE_INVALID_OR_EMPTY"), NanTimeRep.FailureCode, FString(TEXT("GEOCACHE_INVALID_OR_EMPTY")));
 	return true;
 }
 

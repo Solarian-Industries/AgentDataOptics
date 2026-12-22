@@ -73,6 +73,7 @@ namespace ADO_NS
 	 *
 	 * Failure codes:
 	 *   - LOD_PARITY_INVALID_COMPONENT
+	 *   - LOD_PARITY_NO_AUDITED_BONES (no requested or fallback corrective bones exist on the skeleton)
 	 *   - METAHUMAN_BREAST_LOD_POSE_DRIFT (clavicle_pec_l/r drift > MaxAllowedDriftMm across LODs)
 	 *   - METAHUMAN_BREAST_LOD_WEIGHTS_DROPPED (clavicle_pec_l/r skin weights missing on LOD >= 2)
 	 *   - SKELETAL_LOD_BONE_STRIPPED (audited bone present in LOD0 but stripped at a higher LOD)

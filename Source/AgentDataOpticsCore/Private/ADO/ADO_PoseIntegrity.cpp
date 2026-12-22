@@ -16,11 +16,14 @@
 #include "Components/SkinnedMeshComponent.h"
 #include "Engine/AssetUserData.h"
 #include "Engine/SkeletalMesh.h"
+#include "Engine/SkinnedAsset.h"
 #include "GameFramework/Actor.h"
+#include "GameFramework/Character.h"
 #include "Misc/App.h"
 #include "Misc/Paths.h"
 #include "RHI.h"
 #include "ReferenceSkeleton.h"
+#include "StructUtils/InstancedStruct.h"
 #include "UObject/SoftObjectPath.h"
 #include "UObject/TextProperty.h"
 #include "UObject/UnrealType.h"
@@ -32,10 +35,24 @@ namespace ADO_NS
 		// Zero-data-member accessor to read USkinnedMeshComponent's protected bHasValidBoneTransform bitfield.
 		struct FSkinnedMeshProtectedAccessor : public USkinnedMeshComponent
 		{
-			static bool ReadHasValidBoneTransform(const USkinnedMeshComponent* Comp)
+			static bool ReadOwnHasValidBoneTransform(const USkinnedMeshComponent* Comp)
 			{
 				if (!Comp) return false;
 				return static_cast<const FSkinnedMeshProtectedAccessor*>(Comp)->bHasValidBoneTransform != 0;
+			}
+
+			static bool ReadHasValidBoneTransform(const USkinnedMeshComponent* Comp)
+			{
+				if (!Comp) return false;
+				const USkinnedMeshComponent* Cur = Comp;
+				int32 Guard = 0;
+				while (Cur && Cur->LeaderPoseComponent.IsValid() && Guard++ < 8)
+				{
+					const USkinnedMeshComponent* Leader = Cur->LeaderPoseComponent.Get();
+					if (!Leader || Leader == Cur) break;
+					Cur = Leader;
+				}
+				return ReadOwnHasValidBoneTransform(Cur);
 			}
 
 			static void MarkNeedFlipAndFinalize(USkinnedMeshComponent* Comp)
@@ -49,12 +66,12 @@ namespace ADO_NS
 
 		static void ComputeRefSkeletonComponentSpace(const FReferenceSkeleton& RefSkel, TArray<FTransform>& OutCS)
 		{
-			const int32 NumBones = RefSkel.GetRawBoneNum();
+			const int32 NumBones = RefSkel.GetNum();
 			OutCS.SetNum(NumBones);
-			const TArray<FTransform>& LocalPoses = RefSkel.GetRawRefBonePose();
+			const TArray<FTransform>& LocalPoses = RefSkel.GetRefBonePose();
 			for (int32 i = 0; i < NumBones; ++i)
 			{
-				const int32 ParentIdx = RefSkel.GetRawParentIndex(i);
+				const int32 ParentIdx = RefSkel.GetParentIndex(i);
 				const FTransform Local = LocalPoses.IsValidIndex(i) ? LocalPoses[i] : FTransform::Identity;
 				if (ParentIdx != INDEX_NONE && ParentIdx < i && OutCS.IsValidIndex(ParentIdx))
 				{
@@ -65,6 +82,84 @@ namespace ADO_NS
 					OutCS[i] = Local;
 				}
 			}
+		}
+
+		static bool ResolveComponentSpaceTransforms(const USkinnedMeshComponent* Comp, TArray<FTransform>& OutCS, int32 Depth = 0)
+		{
+			OutCS.Reset();
+			if (!Comp || Depth > 8) return false;
+
+			if (const USkinnedMeshComponent* Leader = Comp->LeaderPoseComponent.Get())
+			{
+				if (Leader != Comp)
+				{
+					const USkinnedAsset* FollowerAsset = Comp->GetSkinnedAsset();
+					if (!FollowerAsset) return false;
+
+					TArray<FTransform> LeaderCS;
+					if (!ResolveComponentSpaceTransforms(Leader, LeaderCS, Depth + 1))
+					{
+						return false;
+					}
+
+					const FReferenceSkeleton& FollowerRef = FollowerAsset->GetRefSkeleton();
+					const int32 NumFollowerBones = FollowerRef.GetNum();
+					if (NumFollowerBones <= 0) return false;
+
+					const TArray<int32>& LeaderBoneMap = Comp->GetLeaderBoneMap();
+					const USkinnedAsset* LeaderAsset = Leader->GetSkinnedAsset();
+					const FReferenceSkeleton* LeaderRefPtr = LeaderAsset ? &LeaderAsset->GetRefSkeleton() : nullptr;
+					const TArray<FTransform>& FollowerRefLocal = FollowerRef.GetRefBonePose();
+
+					OutCS.SetNum(NumFollowerBones);
+					for (int32 i = 0; i < NumFollowerBones; ++i)
+					{
+						int32 LeaderBoneIdx = INDEX_NONE;
+						if (LeaderBoneMap.IsValidIndex(i))
+						{
+							LeaderBoneIdx = LeaderBoneMap[i];
+						}
+						else if (LeaderBoneMap.IsEmpty() && LeaderRefPtr)
+						{
+							LeaderBoneIdx = LeaderRefPtr->FindBoneIndex(FollowerRef.GetBoneName(i));
+						}
+
+						if (LeaderBoneIdx != INDEX_NONE && LeaderCS.IsValidIndex(LeaderBoneIdx))
+						{
+							OutCS[i] = LeaderCS[LeaderBoneIdx];
+						}
+						else
+						{
+							const int32 ParentIdx = FollowerRef.GetParentIndex(i);
+							const FTransform Local = FollowerRefLocal.IsValidIndex(i) ? FollowerRefLocal[i] : FTransform::Identity;
+							if (ParentIdx != INDEX_NONE && ParentIdx < i && OutCS.IsValidIndex(ParentIdx))
+							{
+								OutCS[i] = Local * OutCS[ParentIdx];
+							}
+							else
+							{
+								OutCS[i] = Local;
+							}
+						}
+					}
+					return true;
+				}
+			}
+
+			OutCS = Comp->GetComponentSpaceTransforms();
+			return OutCS.Num() > 0;
+		}
+
+		static bool HasNonZeroBoneTranslation(const TArray<FTransform>& Transforms)
+		{
+			for (const FTransform& T : Transforms)
+			{
+				if (!T.GetLocation().IsNearlyZero(1.0e-3))
+				{
+					return true;
+				}
+			}
+			return false;
 		}
 
 		static bool IsFiniteTransform(const FTransform& T)
@@ -89,8 +184,10 @@ namespace ADO_NS
 		static void InspectAnimClassForCopyPoseAndRigLogic(
 			UClass* AnimClass,
 			UAnimInstance* OptionalInstance,
+			const USkeletalMeshComponent* BodyComponent,
+			bool bFaceAttachedToBody,
 			bool& bOutHasCopyPoseNode,
-			bool& bOutCopyPoseUsesAttachedParent,
+			bool& bOutCopyPoseTargetsBody,
 			bool& bOutHasRigLogicNode)
 		{
 			if (!AnimClass) return;
@@ -109,12 +206,31 @@ namespace ADO_NS
 					{
 						if (const void* NodePtr = NodeProp->ContainerPtrToValuePtr<void>(ContainerObj))
 						{
+							bool bUseAttachedParent = false;
 							if (const FBoolProperty* UseParentProp = CastField<FBoolProperty>(NodeProp->Struct->FindPropertyByName(TEXT("bUseAttachedParent"))))
 							{
-								if (UseParentProp->GetPropertyValue_InContainer(NodePtr))
-								{
-									bOutCopyPoseUsesAttachedParent = true;
-								}
+								bUseAttachedParent = UseParentProp->GetPropertyValue_InContainer(NodePtr);
+							}
+
+							bool bSourceValid = false;
+							const UObject* SourceObj = nullptr;
+							if (const FWeakObjectProperty* SourceWeakProp = CastField<FWeakObjectProperty>(NodeProp->Struct->FindPropertyByName(TEXT("SourceMeshComponent"))))
+							{
+								const FWeakObjectPtr SourceWeak = SourceWeakProp->GetPropertyValue_InContainer(NodePtr);
+								bSourceValid = SourceWeak.IsValid();
+								SourceObj = SourceWeak.Get();
+							}
+							else if (const FObjectPropertyBase* SourceObjProp = CastField<FObjectPropertyBase>(NodeProp->Struct->FindPropertyByName(TEXT("SourceMeshComponent"))))
+							{
+								SourceObj = SourceObjProp->GetObjectPropertyValue_InContainer(NodePtr);
+								bSourceValid = (SourceObj != nullptr);
+							}
+
+							const bool bExplicitBodyTarget = (BodyComponent != nullptr && SourceObj == BodyComponent);
+							const bool bAttachedParentBodyTarget = (!bSourceValid && bUseAttachedParent && bFaceAttachedToBody);
+							if (bExplicitBodyTarget || bAttachedParentBodyTarget)
+							{
+								bOutCopyPoseTargetsBody = true;
 							}
 						}
 					}
@@ -129,12 +245,12 @@ namespace ADO_NS
 		static bool IsBoneDescendantOf(const FReferenceSkeleton& RefSkel, int32 BoneIdx, int32 AncestorIdx)
 		{
 			if (BoneIdx == INDEX_NONE || AncestorIdx == INDEX_NONE || BoneIdx == AncestorIdx) return false;
-			int32 Cur = RefSkel.GetRawParentIndex(BoneIdx);
+			int32 Cur = RefSkel.GetParentIndex(BoneIdx);
 			int32 Guard = 0;
 			while (Cur != INDEX_NONE && Guard++ < 256)
 			{
 				if (Cur == AncestorIdx) return true;
-				const int32 Next = RefSkel.GetRawParentIndex(Cur);
+				const int32 Next = RefSkel.GetParentIndex(Cur);
 				if (Next == Cur) break;
 				Cur = Next;
 			}
@@ -150,6 +266,21 @@ namespace ADO_NS
 				S.Contains(TEXT("lip"), ESearchCase::IgnoreCase);
 		}
 
+		static bool HasFacialBones(const USkeletalMeshComponent* Skel)
+		{
+			if (!Skel || !Skel->GetSkeletalMeshAsset()) return false;
+			const FReferenceSkeleton& Ref = Skel->GetSkeletalMeshAsset()->GetRefSkeleton();
+			const int32 NumBones = Ref.GetNum();
+			for (int32 b = 0; b < NumBones; ++b)
+			{
+				if (Ref.GetBoneName(b).ToString().StartsWith(TEXT("FACIAL_"), ESearchCase::IgnoreCase))
+				{
+					return true;
+				}
+			}
+			return false;
+		}
+
 		static void DiscoverMetaHumanComponents(
 			AActor* TargetActor,
 			USkeletalMeshComponent*& OutBody,
@@ -162,15 +293,16 @@ namespace ADO_NS
 			if (!TargetActor) return;
 
 			TArray<USkeletalMeshComponent*> SkelComps;
+			TArray<UActorComponent*> UafCandidates;
 			TArray<UActorComponent*> AllComps;
 			TargetActor->GetComponents<UActorComponent>(AllComps);
 			for (UActorComponent* Comp : AllComps)
 			{
 				if (!Comp) continue;
 				const FString ClassName = Comp->GetClass() ? Comp->GetClass()->GetName() : FString();
-				if (!OutUafComp && (ClassName.Contains(TEXT("UAF")) || ClassName.Contains(TEXT("AnimNext"))))
+				if (ClassName.Contains(TEXT("UAF")) || ClassName.Contains(TEXT("AnimNext")))
 				{
-					OutUafComp = Comp;
+					UafCandidates.Add(Comp);
 				}
 				if (USkeletalMeshComponent* Skel = Cast<USkeletalMeshComponent>(Comp))
 				{
@@ -178,64 +310,118 @@ namespace ADO_NS
 				}
 			}
 
+			// Sort candidates deterministically by component name so TSet iteration order never causes nondeterminism
+			UafCandidates.Sort([](const UActorComponent& A, const UActorComponent& B)
+			{
+				return A.GetName() < B.GetName();
+			});
+			if (UafCandidates.Num() > 0)
+			{
+				OutUafComp = UafCandidates[0];
+			}
+
+			SkelComps.Sort([](const USkeletalMeshComponent& A, const USkeletalMeshComponent& B)
+			{
+				return A.GetName() < B.GetName();
+			});
+
+			const ACharacter* AsChar = Cast<ACharacter>(TargetActor);
+			const USkeletalMeshComponent* CharMesh = AsChar ? AsChar->GetMesh() : nullptr;
+
+			// Pass 1: Deterministically score Face candidates:
+			// (1) exact "Face" name, (3) non-follower FACIAL_* skeleton, (4) non-follower substring match, then follower fallback.
+			int32 BestFaceScore = 0;
 			for (USkeletalMeshComponent* Skel : SkelComps)
 			{
+				const bool bIsFollower = Skel->LeaderPoseComponent.IsValid();
 				const FString CompName = Skel->GetName();
 				const FString MeshName = Skel->GetSkeletalMeshAsset() ? Skel->GetSkeletalMeshAsset()->GetName() : FString();
-				const bool bLooksFace =
-					CompName.Equals(TEXT("Face"), ESearchCase::IgnoreCase) ||
-					CompName.Contains(TEXT("Face"), ESearchCase::IgnoreCase) ||
-					MeshName.Contains(TEXT("Face"), ESearchCase::IgnoreCase);
-				const bool bLooksBody =
-					CompName.Equals(TEXT("Body"), ESearchCase::IgnoreCase) ||
-					CompName.Contains(TEXT("Body"), ESearchCase::IgnoreCase) ||
-					MeshName.Contains(TEXT("Body"), ESearchCase::IgnoreCase);
+				const bool bExactFace = CompName.Equals(TEXT("Face"), ESearchCase::IgnoreCase);
+				const bool bNameHasFace = CompName.Contains(TEXT("Face"), ESearchCase::IgnoreCase);
+				const bool bMeshHasFace = MeshName.Contains(TEXT("Face"), ESearchCase::IgnoreCase);
+				const bool bFacialSkel = HasFacialBones(Skel);
 
-				if (bLooksFace && !OutFace)
+				int32 Score = 0;
+				if (bExactFace)
 				{
+					Score = bIsFollower ? 400 : 450;
+				}
+				else if (!bIsFollower && bFacialSkel)
+				{
+					Score = (bNameHasFace || bMeshHasFace) ? 320 : 300;
+				}
+				else if (!bIsFollower && (bNameHasFace || bMeshHasFace))
+				{
+					Score = bNameHasFace ? 220 : 200;
+				}
+				else if (bIsFollower && bFacialSkel)
+				{
+					Score = 120;
+				}
+				else if (bIsFollower && (bNameHasFace || bMeshHasFace))
+				{
+					Score = 100;
+				}
+
+				if (Score > BestFaceScore)
+				{
+					BestFaceScore = Score;
 					OutFace = Skel;
 				}
-				else if (bLooksBody && !OutBody)
+			}
+
+			// Pass 2: Deterministically score Body candidates (excluding OutFace):
+			// (1) exact "Body" name, (2) ACharacter::GetMesh(), (3) non-follower attach-parent/ancestor of Face,
+			// (4) non-follower substring match, then non-follower / follower fallbacks.
+			int32 BestBodyScore = 0;
+			for (USkeletalMeshComponent* Skel : SkelComps)
+			{
+				if (Skel == OutFace) continue;
+
+				const bool bIsFollower = Skel->LeaderPoseComponent.IsValid();
+				const FString CompName = Skel->GetName();
+				const FString MeshName = Skel->GetSkeletalMeshAsset() ? Skel->GetSkeletalMeshAsset()->GetName() : FString();
+				const bool bExactBody = CompName.Equals(TEXT("Body"), ESearchCase::IgnoreCase);
+				const bool bIsCharMesh = (CharMesh != nullptr && Skel == CharMesh);
+				const bool bDirectFaceParent = (OutFace != nullptr && OutFace->GetAttachParent() == Skel);
+				const bool bFaceAttachAncestor = (OutFace != nullptr && OutFace->IsAttachedTo(Skel));
+				const bool bNameHasBody = CompName.Contains(TEXT("Body"), ESearchCase::IgnoreCase);
+				const bool bMeshHasBody = MeshName.Contains(TEXT("Body"), ESearchCase::IgnoreCase);
+
+				int32 Score = 0;
+				if (bExactBody)
 				{
+					Score = bIsFollower ? 400 : 450;
+				}
+				else if (bIsCharMesh)
+				{
+					Score = 350;
+				}
+				else if (!bIsFollower && bFaceAttachAncestor)
+				{
+					Score = bDirectFaceParent ? 320 : 300;
+				}
+				else if (!bIsFollower && (bNameHasBody || bMeshHasBody))
+				{
+					Score = bNameHasBody ? 220 : 200;
+				}
+				else if (!bIsFollower)
+				{
+					Score = 100;
+				}
+				else if (bFaceAttachAncestor || bNameHasBody || bMeshHasBody)
+				{
+					Score = 60;
+				}
+				else
+				{
+					Score = 50;
+				}
+
+				if (Score > BestBodyScore)
+				{
+					BestBodyScore = Score;
 					OutBody = Skel;
-				}
-			}
-
-			// Fallback by skeleton FACIAL_* bone presence if names are non-standard
-			if (!OutFace)
-			{
-				for (USkeletalMeshComponent* Skel : SkelComps)
-				{
-					if (Skel == OutBody || !Skel->GetSkeletalMeshAsset()) continue;
-					const FReferenceSkeleton& Ref = Skel->GetSkeletalMeshAsset()->GetRefSkeleton();
-					for (int32 b = 0; b < Ref.GetRawBoneNum(); ++b)
-					{
-						if (Ref.GetBoneName(b).ToString().StartsWith(TEXT("FACIAL_"), ESearchCase::IgnoreCase))
-						{
-							OutFace = Skel;
-							break;
-						}
-					}
-					if (OutFace) break;
-				}
-			}
-
-			if (!OutBody && OutFace)
-			{
-				if (USkeletalMeshComponent* ParentSkel = Cast<USkeletalMeshComponent>(OutFace->GetAttachParent()))
-				{
-					OutBody = ParentSkel;
-				}
-			}
-			if (!OutBody)
-			{
-				for (USkeletalMeshComponent* Skel : SkelComps)
-				{
-					if (Skel != OutFace)
-					{
-						OutBody = Skel;
-						break;
-					}
 				}
 			}
 		}
@@ -257,6 +443,16 @@ namespace ADO_NS
 				State.bFoundStaleOverridePath = true;
 				State.Notes.AddUnique(FString::Printf(TEXT("Stale UAF path in %s: %s"), *ContextLabel, *Value));
 			}
+		}
+
+		static bool IsEditableNonTransientObjectProperty(const FProperty* Prop)
+		{
+			const FObjectProperty* ObjProp = CastField<FObjectProperty>(Prop);
+			if (!ObjProp) return false; // excludes FSoftObjectProperty, FWeakObjectProperty, FLazyObjectProperty
+			if (CastField<FClassProperty>(Prop) != nullptr) return false; // FClassProperty inherits from FObjectProperty
+			if (ObjProp->HasAnyPropertyFlags(CPF_Transient)) return false;
+			if (!ObjProp->HasAnyPropertyFlags(CPF_Edit | CPF_BlueprintVisible)) return false;
+			return true;
 		}
 
 		static void ScanStructPropertiesForUafIssues(const UStruct* Struct, const void* ContainerPtr, const FString& Prefix, int32 Depth, FUafReflectionScanState& State);
@@ -316,6 +512,22 @@ namespace ADO_NS
 					const FSoftObjectPath* PathPtr = static_cast<const FSoftObjectPath*>(ValuePtr);
 					InspectStringValueForUafIssues(PathPtr->ToString(), ContextLabel, State);
 				}
+				else if (StructProp->Struct &&
+					(StructProp->Struct == FInstancedStruct::StaticStruct() ||
+					 StructProp->Struct->IsChildOf(FInstancedStruct::StaticStruct()) ||
+					 StructProp->Struct->GetName().Equals(TEXT("InstancedStruct"), ESearchCase::IgnoreCase)))
+				{
+					const FInstancedStruct* InstStruct = static_cast<const FInstancedStruct*>(ValuePtr);
+					if (InstStruct && InstStruct->IsValid() && InstStruct->GetScriptStruct() && InstStruct->GetMemory())
+					{
+						ScanStructPropertiesForUafIssues(
+							InstStruct->GetScriptStruct(),
+							InstStruct->GetMemory(),
+							FString::Printf(TEXT("%s<%s>"), *ContextLabel, *InstStruct->GetScriptStruct()->GetName()),
+							Depth + 1,
+							State);
+					}
+				}
 				else if (StructProp->Struct)
 				{
 					ScanStructPropertiesForUafIssues(StructProp->Struct, ValuePtr, ContextLabel, Depth + 1, State);
@@ -325,16 +537,17 @@ namespace ADO_NS
 			{
 				const UObject* SubObj = ObjProp->GetObjectPropertyValue(ValuePtr);
 				const bool bLooksLikeMeshVar =
-					PropName.Contains(TEXT("BodyMesh"), ESearchCase::IgnoreCase) ||
-					PropName.Contains(TEXT("FaceMesh"), ESearchCase::IgnoreCase) ||
-					PropName.Contains(TEXT("TargetMesh"), ESearchCase::IgnoreCase) ||
-					PropName.Contains(TEXT("SkeletalMeshComponent"), ESearchCase::IgnoreCase);
+					IsEditableNonTransientObjectProperty(Prop) &&
+					(PropName.Contains(TEXT("BodyMesh"), ESearchCase::IgnoreCase) ||
+					 PropName.Contains(TEXT("FaceMesh"), ESearchCase::IgnoreCase) ||
+					 PropName.Contains(TEXT("TargetMesh"), ESearchCase::IgnoreCase) ||
+					 PropName.Contains(TEXT("SkeletalMeshComponent"), ESearchCase::IgnoreCase));
 				if (bLooksLikeMeshVar && SubObj == nullptr && Depth <= 1)
 				{
 					State.bFoundUnboundEditorMeshVars = true;
 					State.Notes.AddUnique(FString::Printf(TEXT("Unbound null mesh var %s"), *ContextLabel));
 				}
-				if (SubObj)
+				if (SubObj && CastField<FClassProperty>(Prop) == nullptr && !SubObj->IsA<UClass>())
 				{
 					const FString SubClassName = SubObj->GetClass() ? SubObj->GetClass()->GetName() : FString();
 					const bool bFollow =
@@ -374,27 +587,29 @@ namespace ADO_NS
 			}
 		}
 
-		static void WriteComponentSpaceTransformsAndFinalize(USkeletalMeshComponent* Comp, const TArray<FTransform>& NewCS)
+		static bool WriteComponentSpaceTransformsAndFinalize(USkeletalMeshComponent* Comp, const TArray<FTransform>& NewCS)
 		{
-			if (!Comp || !Comp->GetSkeletalMeshAsset()) return;
+			if (!Comp || !Comp->GetSkeletalMeshAsset() || NewCS.IsEmpty()) return false;
 			if (Comp->GetNumComponentSpaceTransforms() != NewCS.Num())
 			{
 				Comp->AllocateTransformData();
 			}
 			TArray<FTransform>& EditableCS = Comp->GetEditableComponentSpaceTransforms();
-			if (EditableCS.Num() == NewCS.Num())
+			if (EditableCS.Num() != NewCS.Num())
 			{
-				EditableCS = NewCS;
-#if WITH_EDITOR
-				Comp->ApplyEditedComponentSpaceTransforms();
-#else
-				FSkinnedMeshProtectedAccessor::MarkNeedFlipAndFinalize(Comp);
-				Comp->InvalidateCachedBounds();
-				Comp->UpdateBounds();
-				Comp->MarkRenderTransformDirty();
-				Comp->MarkRenderDynamicDataDirty();
-#endif
+				return false;
 			}
+			EditableCS = NewCS;
+#if WITH_EDITOR
+			Comp->ApplyEditedComponentSpaceTransforms();
+#else
+			FSkinnedMeshProtectedAccessor::MarkNeedFlipAndFinalize(Comp);
+			Comp->InvalidateCachedBounds();
+			Comp->UpdateBounds();
+			Comp->MarkRenderTransformDirty();
+			Comp->MarkRenderDynamicDataDirty();
+#endif
+			return FSkinnedMeshProtectedAccessor::ReadOwnHasValidBoneTransform(Comp);
 		}
 	} // namespace PoseIntegrityDetail
 
@@ -423,33 +638,42 @@ namespace ADO_NS
 		Report.BodyName = FString::Printf(TEXT("%s (%s)"), *BodyComponent->GetName(), *BodyMesh->GetName());
 		Report.FaceName = FString::Printf(TEXT("%s (%s)"), *FaceComponent->GetName(), *FaceMesh->GetName());
 
-		Report.bFaceAttachedToBody = (FaceComponent->GetAttachParent() == BodyComponent);
+		Report.bFaceAttachedToBody = FaceComponent->IsAttachedTo(BodyComponent);
 
 		// Reflection-inspect main AnimClass & PostProcessInstance for CopyPoseFromMesh and RigLogic
 		bool bMainCopyPose = false;
-		bool bMainCopyPoseParent = false;
+		bool bMainCopyPoseTargetsBody = false;
 		bool bMainRigLogic = false;
-		PoseIntegrityDetail::InspectAnimClassForCopyPoseAndRigLogic(
-			FaceComponent->AnimClass, FaceComponent->GetAnimInstance(),
-			bMainCopyPose, bMainCopyPoseParent, bMainRigLogic);
+		if (FaceComponent->bEnableAnimation && FaceComponent->AnimClass != nullptr)
+		{
+			PoseIntegrityDetail::InspectAnimClassForCopyPoseAndRigLogic(
+				FaceComponent->AnimClass, FaceComponent->GetAnimInstance(),
+				BodyComponent, Report.bFaceAttachedToBody,
+				bMainCopyPose, bMainCopyPoseTargetsBody, bMainRigLogic);
+		}
 
 		bool bPpCopyPose = false;
-		bool bPpCopyPoseParent = false;
+		bool bPpCopyPoseTargetsBody = false;
 		bool bPpRigLogic = false;
-		if (UAnimInstance* PostInst = FaceComponent->GetPostProcessInstance())
+		if (FaceComponent->bEnableAnimation && !FaceComponent->GetDisablePostProcessBlueprint())
 		{
-			PoseIntegrityDetail::InspectAnimClassForCopyPoseAndRigLogic(
-				PostInst->GetClass(), PostInst,
-				bPpCopyPose, bPpCopyPoseParent, bPpRigLogic);
-		}
-		else if (UClass* PostBpClass = FaceMesh->GetPostProcessAnimBlueprint().Get())
-		{
-			PoseIntegrityDetail::InspectAnimClassForCopyPoseAndRigLogic(
-				PostBpClass, nullptr,
-				bPpCopyPose, bPpCopyPoseParent, bPpRigLogic);
+			if (UAnimInstance* PostInst = FaceComponent->GetPostProcessInstance())
+			{
+				PoseIntegrityDetail::InspectAnimClassForCopyPoseAndRigLogic(
+					PostInst->GetClass(), PostInst,
+					BodyComponent, Report.bFaceAttachedToBody,
+					bPpCopyPose, bPpCopyPoseTargetsBody, bPpRigLogic);
+			}
+			else if (UClass* PostBpClass = FaceMesh->GetPostProcessAnimBlueprint().Get())
+			{
+				PoseIntegrityDetail::InspectAnimClassForCopyPoseAndRigLogic(
+					PostBpClass, nullptr,
+					BodyComponent, Report.bFaceAttachedToBody,
+					bPpCopyPose, bPpCopyPoseTargetsBody, bPpRigLogic);
+			}
 		}
 
-		Report.bFaceRunsCopyPoseFromParent = (bMainCopyPose && bMainCopyPoseParent) || (bPpCopyPose && bPpCopyPoseParent);
+		Report.bFaceRunsCopyPoseFromParent = bMainCopyPoseTargetsBody || bPpCopyPoseTargetsBody;
 		Report.bFaceRunsRigLogic = bMainRigLogic || bPpRigLogic;
 
 		const FReferenceSkeleton& BodyRef = BodyMesh->GetRefSkeleton();
@@ -459,10 +683,12 @@ namespace ADO_NS
 		PoseIntegrityDetail::ComputeRefSkeletonComponentSpace(BodyRef, BodyRefCS);
 		PoseIntegrityDetail::ComputeRefSkeletonComponentSpace(FaceRef, FaceRefCS);
 
-		const TArray<FTransform>& BodyLiveCS = BodyComponent->GetComponentSpaceTransforms();
-		const TArray<FTransform>& FaceLiveCS = FaceComponent->GetComponentSpaceTransforms();
-		const bool bHasBodyLive = (BodyLiveCS.Num() == BodyRefCS.Num() && BodyLiveCS.Num() > 0);
-		const bool bHasFaceLive = (FaceLiveCS.Num() == FaceRefCS.Num() && FaceLiveCS.Num() > 0);
+		TArray<FTransform> BodyLiveCS;
+		TArray<FTransform> FaceLiveCS;
+		const bool bHasBodyLive = PoseIntegrityDetail::ResolveComponentSpaceTransforms(BodyComponent, BodyLiveCS) &&
+			(BodyLiveCS.Num() == BodyRefCS.Num() && BodyLiveCS.Num() > 0);
+		const bool bHasFaceLive = PoseIntegrityDetail::ResolveComponentSpaceTransforms(FaceComponent, FaceLiveCS) &&
+			(FaceLiveCS.Num() == FaceRefCS.Num() && FaceLiveCS.Num() > 0);
 
 		static const TCHAR* StructuralBoneNames[] = {
 			TEXT("pelvis"),
@@ -474,7 +700,7 @@ namespace ADO_NS
 			TEXT("neck_01"), TEXT("neck_02"), TEXT("head"), TEXT("clavicle_l"), TEXT("clavicle_r")
 		};
 
-		const TArray<FTransform>& FaceRefLocal = FaceRef.GetRawRefBonePose();
+		const TArray<FTransform>& FaceRefLocal = FaceRef.GetRefBonePose();
 
 		for (const TCHAR* NameStr : StructuralBoneNames)
 		{
@@ -508,7 +734,7 @@ namespace ADO_NS
 				const int32 FaceIdx = FaceRef.FindBoneIndex(BName);
 				if (FaceIdx == INDEX_NONE || !FaceLiveCS.IsValidIndex(FaceIdx) || !FaceRefLocal.IsValidIndex(FaceIdx)) continue;
 
-				const int32 ParentIdx = FaceRef.GetRawParentIndex(FaceIdx);
+				const int32 ParentIdx = FaceRef.GetParentIndex(FaceIdx);
 				const FTransform LiveLocal = (ParentIdx != INDEX_NONE && FaceLiveCS.IsValidIndex(ParentIdx))
 					? FaceLiveCS[FaceIdx].GetRelativeTransform(FaceLiveCS[ParentIdx])
 					: FaceLiveCS[FaceIdx];
@@ -541,7 +767,7 @@ namespace ADO_NS
 				int32 AnchorIdx = FaceRef.FindBoneIndex(FName(TEXT("spine_05")));
 				if (AnchorIdx == INDEX_NONE) AnchorIdx = FaceRef.FindBoneIndex(FName(TEXT("spine_04")));
 				if (AnchorIdx == INDEX_NONE) AnchorIdx = FaceRef.FindBoneIndex(FName(TEXT("pelvis")));
-				if (AnchorIdx == INDEX_NONE) AnchorIdx = FaceRef.GetRawParentIndex(FaceNeckIdx);
+				if (AnchorIdx == INDEX_NONE) AnchorIdx = FaceRef.GetParentIndex(FaceNeckIdx);
 				if (AnchorIdx != INDEX_NONE && FaceLiveCS.IsValidIndex(AnchorIdx) && FaceRefCS.IsValidIndex(AnchorIdx))
 				{
 					const FVector LiveNeckSpine = FaceLiveCS[FaceNeckIdx].GetLocation() - FaceLiveCS[AnchorIdx].GetLocation();
@@ -650,20 +876,22 @@ namespace ADO_NS
 		Report.BeforeHeadShiftMm = Before.LiveHeadShiftFromDnaRefMm;
 		Report.BeforeNeckShearMm = Before.LiveNeckShearMm;
 
-		// 1. Detach / re-parent FaceComponent off BodyComponent to BodyComponent->GetAttachParent()
-		//    preserving BodyComponent's exact world transform (works for both BP_MetaHuman and offset ACharacter meshes)
-		//    and keeping child Grooms attached to FaceComponent cleanly.
+		// 1. Detach / re-parent FaceComponent off BodyComponent (including intermediate attach ancestors)
+		//    to BodyComponent->GetAttachParent() preserving BodyComponent's exact world transform & socket
+		//    (works for both BP_MetaHuman and offset ACharacter meshes) and keeping child Grooms attached
+		//    to FaceComponent cleanly.
 		//    Note: This is a static-pose / lookdev workaround — detaching FaceComponent stops ABP_Face_PostProcess's
 		//    CopyPoseFromMesh(bUseAttachedParent=true, bCopyCurves=true) from copying both unmatched Body bones
 		//    and Body-sourced facial preview curves/Live Link.
-		if (FaceComponent->GetAttachParent() == BodyComponent)
+		const bool bWasAttachedToBody = FaceComponent->IsAttachedTo(BodyComponent);
+		if (bWasAttachedToBody)
 		{
 			FaceComponent->Modify();
 			const FTransform BodyWorldTransform = BodyComponent->GetComponentTransform();
 			USceneComponent* BodyParent = BodyComponent->GetAttachParent();
 			if (BodyParent)
 			{
-				FaceComponent->AttachToComponent(BodyParent, FAttachmentTransformRules::KeepWorldTransform);
+				FaceComponent->AttachToComponent(BodyParent, FAttachmentTransformRules::KeepWorldTransform, BodyComponent->GetAttachSocketName());
 			}
 			else
 			{
@@ -675,16 +903,17 @@ namespace ADO_NS
 			Report.bDetachedFaceFromBody = true;
 		}
 
-		// 2. Clear main AnimBP if it runs CopyPoseFromMesh
-		if (bClearCopyPoseMainAnimBp && FaceComponent->AnimClass != nullptr)
+		// 2. Clear main AnimBP if it actively runs CopyPoseFromMesh targeting Body
+		if (bClearCopyPoseMainAnimBp && FaceComponent->bEnableAnimation && FaceComponent->AnimClass != nullptr)
 		{
 			bool bHasCopyPose = false;
-			bool bUsesParent = false;
+			bool bTargetsBody = false;
 			bool bHasRigLogic = false;
 			PoseIntegrityDetail::InspectAnimClassForCopyPoseAndRigLogic(
 				FaceComponent->AnimClass, FaceComponent->GetAnimInstance(),
-				bHasCopyPose, bUsesParent, bHasRigLogic);
-			if (bHasCopyPose)
+				BodyComponent, bWasAttachedToBody,
+				bHasCopyPose, bTargetsBody, bHasRigLogic);
+			if (bTargetsBody)
 			{
 				FaceComponent->Modify();
 				FaceComponent->SetAnimInstanceClass(nullptr);
@@ -813,7 +1042,8 @@ namespace ADO_NS
 			const FReferenceSkeleton& FaceRef = FaceMesh->GetRefSkeleton();
 			TArray<FTransform> FaceRefCS;
 			PoseIntegrityDetail::ComputeRefSkeletonComponentSpace(FaceRef, FaceRefCS);
-			const TArray<FTransform>& FaceLiveCS = FaceComp->GetComponentSpaceTransforms();
+			TArray<FTransform> FaceLiveCS;
+			PoseIntegrityDetail::ResolveComponentSpaceTransforms(FaceComp, FaceLiveCS);
 
 			if (FaceLiveCS.Num() != FaceRefCS.Num() || FaceLiveCS.IsEmpty())
 			{
@@ -878,8 +1108,10 @@ namespace ADO_NS
 		{
 			const FReferenceSkeleton& BodyRef = BodyMesh->GetRefSkeleton();
 			const FReferenceSkeleton& FaceRef = FaceMesh->GetRefSkeleton();
-			const TArray<FTransform>& BodyLiveCS = BodyComp->GetComponentSpaceTransforms();
-			const TArray<FTransform>& FaceLiveCS = FaceComp->GetComponentSpaceTransforms();
+			TArray<FTransform> BodyLiveCS;
+			TArray<FTransform> FaceLiveCS;
+			PoseIntegrityDetail::ResolveComponentSpaceTransforms(BodyComp, BodyLiveCS);
+			PoseIntegrityDetail::ResolveComponentSpaceTransforms(FaceComp, FaceLiveCS);
 
 			static const TCHAR* SyncBones[] = { TEXT("neck_01"), TEXT("neck_02"), TEXT("head") };
 			for (const TCHAR* NameStr : SyncBones)
@@ -1000,23 +1232,41 @@ namespace ADO_NS
 		// 1. Ensure Body bone transforms are initialized & finalized
 		if (BodyComp && BodyComp->GetSkeletalMeshAsset())
 		{
+			const FReferenceSkeleton& BodyRef = BodyComp->GetSkeletalMeshAsset()->GetRefSkeleton();
+			const int32 BodyBoneNum = BodyRef.GetNum();
+			TArray<FTransform> BodyRefCS;
+			PoseIntegrityDetail::ComputeRefSkeletonComponentSpace(BodyRef, BodyRefCS);
+			const bool bBodyRefHasOffsets = PoseIntegrityDetail::HasNonZeroBoneTranslation(BodyRefCS);
+
+			TArray<FTransform> BodyLiveCS;
 			const bool bBodyFlagValid = PoseIntegrityDetail::FSkinnedMeshProtectedAccessor::ReadHasValidBoneTransform(BodyComp);
-			const int32 BodyBoneNum = BodyComp->GetSkeletalMeshAsset()->GetRefSkeleton().GetRawBoneNum();
-			if (!bBodyFlagValid || BodyComp->GetComponentSpaceTransforms().Num() != BodyBoneNum)
+			const bool bBodyResolved = PoseIntegrityDetail::ResolveComponentSpaceTransforms(BodyComp, BodyLiveCS);
+			const bool bBodyCollapsedZero = (bBodyRefHasOffsets && bBodyResolved && !PoseIntegrityDetail::HasNonZeroBoneTranslation(BodyLiveCS));
+
+			if (!bBodyFlagValid || !bBodyResolved || BodyLiveCS.Num() != BodyBoneNum || bBodyCollapsedZero)
 			{
-				if (BodyComp->bEnableAnimation)
+				bool bDidFinalizeBody = false;
+				if (!BodyComp->LeaderPoseComponent.IsValid())
 				{
-					BodyComp->RefreshBoneTransforms();
-					BodyComp->FinalizeBoneTransform();
+					if (BodyComp->bEnableAnimation)
+					{
+						BodyComp->RefreshBoneTransforms();
+					}
+
+					const bool bNowFlagValid = PoseIntegrityDetail::FSkinnedMeshProtectedAccessor::ReadOwnHasValidBoneTransform(BodyComp);
+					const TArray<FTransform>& NowBodyCS = BodyComp->GetComponentSpaceTransforms();
+					const bool bNowCollapsedZero = (bBodyRefHasOffsets && !PoseIntegrityDetail::HasNonZeroBoneTranslation(NowBodyCS));
+
+					if (bNowFlagValid && NowBodyCS.Num() == BodyBoneNum && !bNowCollapsedZero)
+					{
+						bDidFinalizeBody = true;
+					}
+					else
+					{
+						bDidFinalizeBody = PoseIntegrityDetail::WriteComponentSpaceTransformsAndFinalize(BodyComp, BodyRefCS);
+					}
 				}
-				if (!PoseIntegrityDetail::FSkinnedMeshProtectedAccessor::ReadHasValidBoneTransform(BodyComp) ||
-					BodyComp->GetComponentSpaceTransforms().Num() != BodyBoneNum)
-				{
-					TArray<FTransform> BodyRefCS;
-					PoseIntegrityDetail::ComputeRefSkeletonComponentSpace(BodyComp->GetSkeletalMeshAsset()->GetRefSkeleton(), BodyRefCS);
-					PoseIntegrityDetail::WriteComponentSpaceTransformsAndFinalize(BodyComp, BodyRefCS);
-				}
-				Report.bFinalizedBodyBoneTransforms = true;
+				Report.bFinalizedBodyBoneTransforms = bDidFinalizeBody;
 			}
 		}
 
@@ -1024,28 +1274,30 @@ namespace ADO_NS
 		if (FaceComp && FaceComp->GetSkeletalMeshAsset())
 		{
 			const FReferenceSkeleton& FaceRef = FaceComp->GetSkeletalMeshAsset()->GetRefSkeleton();
-			const TArray<FTransform>& FaceRefLocal = FaceRef.GetRawRefBonePose();
+			const TArray<FTransform>& FaceRefLocal = FaceRef.GetRefBonePose();
 			TArray<FTransform> TargetFaceCS;
 			PoseIntegrityDetail::ComputeRefSkeletonComponentSpace(FaceRef, TargetFaceCS);
 
 			const int32 FaceHeadIdx = FaceRef.FindBoneIndex(FName(TEXT("head")));
-			const bool bCanAlignToBody =
+			TArray<FTransform> BodyLiveCS;
+			const bool bHasBodyAlignedCS =
 				bAlignFaceStructuralBonesToBody &&
 				BodyComp != nullptr &&
 				BodyComp->GetSkeletalMeshAsset() != nullptr &&
-				BodyComp->GetComponentSpaceTransforms().Num() == BodyComp->GetSkeletalMeshAsset()->GetRefSkeleton().GetRawBoneNum();
+				PoseIntegrityDetail::ResolveComponentSpaceTransforms(BodyComp, BodyLiveCS) &&
+				BodyLiveCS.Num() == BodyComp->GetSkeletalMeshAsset()->GetRefSkeleton().GetNum();
 
-			if (bCanAlignToBody)
+			if (bHasBodyAlignedCS)
 			{
 				const FReferenceSkeleton& BodyRef = BodyComp->GetSkeletalMeshAsset()->GetRefSkeleton();
-				const TArray<FTransform>& BodyLiveCS = BodyComp->GetComponentSpaceTransforms();
 				const FTransform BodyCompToWorld = BodyComp->GetComponentTransform();
 				const FTransform FaceCompToWorld = FaceComp->GetComponentTransform();
+				const int32 FaceBoneNum = FaceRef.GetNum();
 
-				for (int32 i = 0; i < FaceRef.GetRawBoneNum(); ++i)
+				for (int32 i = 0; i < FaceBoneNum; ++i)
 				{
 					const FName BName = FaceRef.GetBoneName(i);
-					const int32 ParentIdx = FaceRef.GetRawParentIndex(i);
+					const int32 ParentIdx = FaceRef.GetParentIndex(i);
 					const bool bIsFacialOrHeadChild =
 						PoseIntegrityDetail::IsFacialBoneName(BName) ||
 						(FaceHeadIdx != INDEX_NONE && PoseIntegrityDetail::IsBoneDescendantOf(FaceRef, i, FaceHeadIdx));
@@ -1074,17 +1326,16 @@ namespace ADO_NS
 				}
 			}
 
-			PoseIntegrityDetail::WriteComponentSpaceTransformsAndFinalize(FaceComp, TargetFaceCS);
-			Report.bFinalizedFaceBoneTransforms = true;
+			Report.bFinalizedFaceBoneTransforms = PoseIntegrityDetail::WriteComponentSpaceTransformsAndFinalize(FaceComp, TargetFaceCS);
 		}
 
-		// 3. Safe reflection variable binding for null Body/Face mesh properties on UAF component (zero UAF link dep)
+		// 3. Safe reflection variable binding for null editable non-transient Body/Face mesh properties on UAF component (zero UAF link dep)
 		if (bTryBindUafMeshVariables && UafComp)
 		{
-			for (TFieldIterator<FObjectPropertyBase> It(UafComp->GetClass()); It; ++It)
+			for (TFieldIterator<FObjectProperty> It(UafComp->GetClass()); It; ++It)
 			{
-				FObjectPropertyBase* ObjProp = *It;
-				if (!ObjProp || !ObjProp->PropertyClass) continue;
+				FObjectProperty* ObjProp = *It;
+				if (!PoseIntegrityDetail::IsEditableNonTransientObjectProperty(ObjProp) || !ObjProp->PropertyClass) continue;
 				if (ObjProp->GetObjectPropertyValue_InContainer(UafComp) != nullptr) continue;
 
 				const FString PName = ObjProp->GetName();
@@ -1153,24 +1404,26 @@ namespace ADO_NS
 		const FReferenceSkeleton& RefSkel = SkelMesh->GetRefSkeleton();
 		TArray<FTransform> RefCS;
 		PoseIntegrityDetail::ComputeRefSkeletonComponentSpace(RefSkel, RefCS);
-		const TArray<FTransform>& LiveCS = TargetComponent->GetComponentSpaceTransforms();
+		TArray<FTransform> LiveCS;
+		PoseIntegrityDetail::ResolveComponentSpaceTransforms(TargetComponent, LiveCS);
 
-		if (LiveCS.Num() != RefCS.Num() || LiveCS.IsEmpty())
+		if (LiveCS.Num() != RefSkel.GetNum() || LiveCS.IsEmpty())
 		{
 			Report.bPassed = false;
 			Report.FailureCode = TEXT("SKELETAL_BONE_STRETCH_INVALID_COMPONENT");
 			Report.SummaryLog = FString::Printf(
 				TEXT("[AgentDataOptics — BoneStretch] FAIL: %s has uninitialized ComponentSpaceTransforms (live=%d, ref=%d)."),
-				*Report.ComponentName, LiveCS.Num(), RefCS.Num());
+				*Report.ComponentName, LiveCS.Num(), RefSkel.GetNum());
 			return Report;
 		}
 
 		const double MinLenCm = static_cast<double>(FMath::Max(MinBoneLengthCm, 0.01f));
 		float WorstLogDeviation = -1.0f;
+		const int32 RawBoneNum = FMath::Min(RefSkel.GetRawBoneNum(), RefCS.Num());
 
-		for (int32 i = 0; i < RefCS.Num(); ++i)
+		for (int32 i = 0; i < RawBoneNum; ++i)
 		{
-			const int32 ParentIdx = RefSkel.GetRawParentIndex(i);
+			const int32 ParentIdx = RefSkel.GetParentIndex(i);
 			if (ParentIdx == INDEX_NONE || !RefCS.IsValidIndex(ParentIdx) || !LiveCS.IsValidIndex(ParentIdx))
 			{
 				continue;
@@ -1179,7 +1432,8 @@ namespace ADO_NS
 			const FName BoneName = RefSkel.GetBoneName(i);
 			const FString LowerName = BoneName.ToString().ToLower();
 			if (LowerName == TEXT("root") || LowerName == TEXT("pelvis") ||
-				LowerName.Contains(TEXT("ik_")) || LowerName.Contains(TEXT("vb_")) || LowerName.Contains(TEXT("target")))
+				LowerName.Contains(TEXT("ik_")) || LowerName.Contains(TEXT("vb_")) ||
+				LowerName.Contains(TEXT("vb ")) || LowerName.Contains(TEXT("target")))
 			{
 				continue;
 			}

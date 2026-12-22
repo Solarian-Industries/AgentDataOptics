@@ -4,6 +4,7 @@
 #include "ADO/ADO_PngStrip.h"
 #include "ADO/ADO_RhiGuards.h"
 
+#include "AnimationRuntime.h"
 #include "Components/DynamicMeshComponent.h"
 #include "Components/PrimitiveComponent.h"
 #include "Components/SkeletalMeshComponent.h"
@@ -26,34 +27,99 @@ namespace ADO_NS
 {
 	namespace ContourInternal
 	{
+		static bool IsIsmPoolManagedComponent(const UPrimitiveComponent* Prim)
+		{
+			if (!Prim) return false;
+			static const FName NameIsmPoolComp(TEXT("ISMPoolComponent"));
+			static const FName NameGcIsmPoolComp(TEXT("GeometryCollectionISMPoolComponent"));
+			static const FName NameGcIsmPoolRenderer(TEXT("GeometryCollectionISMPoolRenderer"));
+			for (const UObject* CurOuter = Prim->GetOuter(); CurOuter != nullptr; CurOuter = CurOuter->GetOuter())
+			{
+				for (const UStruct* Cls = CurOuter->GetClass(); Cls != nullptr; Cls = Cls->GetSuperStruct())
+				{
+					const FName ClsName = Cls->GetFName();
+					if (ClsName == NameIsmPoolComp || ClsName == NameGcIsmPoolComp || ClsName == NameGcIsmPoolRenderer)
+					{
+						return true;
+					}
+				}
+			}
+			return false;
+		}
+
 		struct FPointHashGrid
 		{
+			struct FCoarseBucket
+			{
+				FBox Bounds = FBox(ForceInit);
+				TArray<int32> Indices;
+			};
+
 			TArray<FVector> Points;
 			TMap<FIntVector, TArray<int32>> Cells;
+			TMap<FIntVector, int32> CoarseCellToBucket;
+			TArray<FCoarseBucket> CoarseBuckets;
 			double CellSizeCm = 2.0;
+			double CoarseCellSizeCm = 8.0;
 
 			void Build(const TArray<FVector>& InPoints, double InCellSizeCm)
 			{
-				Points = InPoints;
+				Points.Reset(InPoints.Num());
+				FBox CloudBounds(ForceInit);
+				for (const FVector& P : InPoints)
+				{
+					if (!P.ContainsNaN())
+					{
+						Points.Add(P);
+						CloudBounds += P;
+					}
+				}
 				CellSizeCm = FMath::Max(InCellSizeCm, 0.5);
+				const double CloudSpan = CloudBounds.IsValid ? CloudBounds.GetSize().GetMax() : (CellSizeCm * 16.0);
+				CoarseCellSizeCm = FMath::Max(CellSizeCm * 4.0, CloudSpan / 12.0);
 				Cells.Reset();
+				CoarseCellToBucket.Reset();
+				CoarseBuckets.Reset();
 				for (int32 i = 0; i < Points.Num(); ++i)
 				{
-					Cells.FindOrAdd(ToCell(Points[i])).Add(i);
+					const FVector& P = Points[i];
+					Cells.FindOrAdd(ToCell(P)).Add(i);
+					const FIntVector CKey = ToCoarseCell(P);
+					int32* FoundB = CoarseCellToBucket.Find(CKey);
+					int32 BucketIdx = INDEX_NONE;
+					if (!FoundB)
+					{
+						BucketIdx = CoarseBuckets.AddDefaulted();
+						CoarseCellToBucket.Add(CKey, BucketIdx);
+					}
+					else
+					{
+						BucketIdx = *FoundB;
+					}
+					CoarseBuckets[BucketIdx].Bounds += P;
+					CoarseBuckets[BucketIdx].Indices.Add(i);
 				}
 			}
 
 			FIntVector ToCell(const FVector& P) const
 			{
 				return FIntVector(
-					FMath::FloorToInt(P.X / CellSizeCm),
-					FMath::FloorToInt(P.Y / CellSizeCm),
-					FMath::FloorToInt(P.Z / CellSizeCm));
+					FMath::FloorToInt32(P.X / CellSizeCm),
+					FMath::FloorToInt32(P.Y / CellSizeCm),
+					FMath::FloorToInt32(P.Z / CellSizeCm));
+			}
+
+			FIntVector ToCoarseCell(const FVector& P) const
+			{
+				return FIntVector(
+					FMath::FloorToInt32(P.X / CoarseCellSizeCm),
+					FMath::FloorToInt32(P.Y / CoarseCellSizeCm),
+					FMath::FloorToInt32(P.Z / CoarseCellSizeCm));
 			}
 
 			double QueryNearestDistCm(const FVector& Q, int32 MaxRadius = 4) const
 			{
-				if (Points.Num() == 0) return 0.0;
+				if (Points.Num() == 0 || Q.ContainsNaN()) return 0.0;
 				const FIntVector Base = ToCell(Q);
 				double BestD2 = 1.0e18;
 				for (int32 r = 0; r <= MaxRadius; ++r)
@@ -76,24 +142,69 @@ namespace ADO_NS
 						}
 					}
 					const double Bound = FMath::Max(0.0, static_cast<double>(r) * CellSizeCm);
-					if (BestD2 <= Bound * Bound) break;
+					if (BestD2 <= Bound * Bound) return FMath::Sqrt(BestD2);
 				}
-				const double MaxBound = FMath::Max(0.0, static_cast<double>(MaxRadius) * CellSizeCm);
-				if (BestD2 > MaxBound * MaxBound)
+
+				// Stage 2: Bounded progressive shells on coarse secondary grid with AABB culling
+				const FIntVector CoarseBase = ToCoarseCell(Q);
+				constexpr int32 MaxCoarseRadius = 3;
+				for (int32 cr = 0; cr <= MaxCoarseRadius; ++cr)
 				{
-					for (const FVector& P : Points)
+					for (int32 dz = -cr; dz <= cr; ++dz)
 					{
-						BestD2 = FMath::Min(BestD2, FVector::DistSquared(Q, P));
+						for (int32 dy = -cr; dy <= cr; ++dy)
+						{
+							for (int32 dx = -cr; dx <= cr; ++dx)
+							{
+								if (cr > 0 && FMath::Abs(dx) != cr && FMath::Abs(dy) != cr && FMath::Abs(dz) != cr) continue;
+								if (const int32* BucketIdx = CoarseCellToBucket.Find(FIntVector(CoarseBase.X + dx, CoarseBase.Y + dy, CoarseBase.Z + dz)))
+								{
+									const FCoarseBucket& CB = CoarseBuckets[*BucketIdx];
+									if (CB.Bounds.ComputeSquaredDistanceToPoint(Q) >= BestD2) continue;
+									for (int32 Idx : CB.Indices)
+									{
+										BestD2 = FMath::Min(BestD2, FVector::DistSquared(Q, Points[Idx]));
+									}
+								}
+							}
+						}
+					}
+					const double CoarseBound = FMath::Max(0.0, static_cast<double>(cr) * CoarseCellSizeCm);
+					if (BestD2 <= CoarseBound * CoarseBound) return FMath::Sqrt(BestD2);
+				}
+
+				// Stage 3: Extreme-outlier exact AABB-ordered coarse-bucket scan (never scans full O(N) cloud blindly)
+				const double MaxCoarseBound = static_cast<double>(MaxCoarseRadius) * CoarseCellSizeCm;
+				if (BestD2 > MaxCoarseBound * MaxCoarseBound && CoarseBuckets.Num() > 0)
+				{
+					TArray<TPair<double, int32>> OrderedBuckets;
+					OrderedBuckets.Reserve(CoarseBuckets.Num());
+					for (int32 bi = 0; bi < CoarseBuckets.Num(); ++bi)
+					{
+						const double BoxD2 = CoarseBuckets[bi].Bounds.ComputeSquaredDistanceToPoint(Q);
+						if (BoxD2 < BestD2)
+						{
+							OrderedBuckets.Add(TPair<double, int32>(BoxD2, bi));
+						}
+					}
+					OrderedBuckets.Sort([](const TPair<double, int32>& A, const TPair<double, int32>& B) { return A.Key < B.Key; });
+					for (const TPair<double, int32>& Entry : OrderedBuckets)
+					{
+						if (Entry.Key >= BestD2) break;
+						for (int32 Idx : CoarseBuckets[Entry.Value].Indices)
+						{
+							BestD2 = FMath::Min(BestD2, FVector::DistSquared(Q, Points[Idx]));
+						}
 					}
 				}
-				return FMath::Sqrt(BestD2);
+				return (BestD2 < 1.0e17) ? FMath::Sqrt(BestD2) : 0.0;
 			}
 		};
 
 		float QuantileSorted(const TArray<float>& Sorted, float Q)
 		{
 			if (Sorted.Num() == 0) return 0.0f;
-			const int32 Idx = FMath::Clamp(FMath::FloorToInt(Q * static_cast<float>(Sorted.Num() - 1)), 0, Sorted.Num() - 1);
+			const int32 Idx = FMath::Clamp(FMath::FloorToInt32(Q * static_cast<float>(Sorted.Num() - 1)), 0, Sorted.Num() - 1);
 			return Sorted[Idx];
 		}
 	}
@@ -130,6 +241,7 @@ namespace ADO_NS
 			{
 				if (!Prim || !Prim->IsRegistered() || !static_cast<const USceneComponent*>(Prim)->IsVisible()) continue;
 				if (Prim->ComponentHasTag(TEXT("ADO_Ignore")) || Prim->ComponentHasTag(TEXT("PP_Internal_IKRetargetSource"))) continue;
+				if (ContourInternal::IsIsmPoolManagedComponent(Prim)) continue;
 				bool bSupported = (Cast<USkinnedMeshComponent>(Prim) != nullptr)
 					|| (Cast<UStaticMeshComponent>(Prim) != nullptr)
 					|| (Cast<UDynamicMeshComponent>(Prim) != nullptr);
@@ -182,10 +294,14 @@ namespace ADO_NS
 			FPreviewScene::ConstructionValues CV; CV.SetTransactional(false); CV.SetCreatePhysicsScene(false);
 			TransientScene = MakeUnique<FPreviewScene>(CV);
 			EvalWorld = TransientScene->GetWorld();
-			UGeometryCollectionComponent* Comp = NewObject<UGeometryCollectionComponent>(GetTransientPackage(), NAME_None, RF_Transient);
-			Comp->SetRestCollection(GCAsset);
-			TransientScene->AddComponent(Comp, FTransform::Identity);
-			Comps.Add(Comp);
+			if (AActor* Host = EvalWorld ? EvalWorld->SpawnActor<AActor>() : nullptr)
+			{
+				UGeometryCollectionComponent* Comp = NewObject<UGeometryCollectionComponent>(Host);
+				Comp->SetRestCollection(GCAsset);
+				Host->SetRootComponent(Comp);
+				Comp->RegisterComponent();
+				Comps.Add(Comp);
+			}
 		}
 #endif
 
@@ -235,7 +351,13 @@ namespace ADO_NS
 		if (LateralAxis.IsNearlyZero()) LateralAxis = FVector::ForwardVector;
 		if (ForwardAxis.IsNearlyZero()) ForwardAxis = FVector::RightVector;
 		FVector HeadWorldLocation = FVector::ZeroVector;
+		FVector HeadLateralAxis = LateralAxis;
+		FVector ClavicleMidWorld = FVector::ZeroVector;
+		FVector PelvisWorldLocation = FVector::ZeroVector;
 		bool bHasHeadBone = false;
+		bool bHasHeadLateralAxis = false;
+		bool bHasClavicleMid = false;
+		bool bHasPelvisBone = false;
 		bool bResolvedClavicles = false;
 		bool bResolvedFallbackSkel = false;
 
@@ -249,14 +371,20 @@ namespace ADO_NS
 					const int32 RIdx = SkelC->GetBoneIndex(TEXT("clavicle_r"));
 					if (LIdx != INDEX_NONE && RIdx != INDEX_NONE)
 					{
-						FVector Lat = SkelC->GetBoneLocation(TEXT("clavicle_l"), EBoneSpaces::WorldSpace)
-							- SkelC->GetBoneLocation(TEXT("clavicle_r"), EBoneSpaces::WorldSpace);
-						Lat.Z = 0.0;
-						if (Lat.Normalize())
+						const FVector ClavL = SkelC->GetBoneLocation(TEXT("clavicle_l"), EBoneSpaces::WorldSpace);
+						const FVector ClavR = SkelC->GetBoneLocation(TEXT("clavicle_r"), EBoneSpaces::WorldSpace);
+						if (!ClavL.ContainsNaN() && !ClavR.ContainsNaN())
 						{
-							LateralAxis = Lat;
-							ForwardAxis = FVector::CrossProduct(UpAxis, LateralAxis).GetSafeNormal();
-							bResolvedClavicles = true;
+							ClavicleMidWorld = 0.5 * (ClavL + ClavR);
+							bHasClavicleMid = true;
+							FVector Lat = ClavL - ClavR;
+							Lat.Z = 0.0;
+							if (Lat.Normalize())
+							{
+								LateralAxis = Lat;
+								ForwardAxis = FVector::CrossProduct(UpAxis, LateralAxis).GetSafeNormal();
+								bResolvedClavicles = true;
+							}
 						}
 					}
 					else if (!bResolvedFallbackSkel)
@@ -267,20 +395,90 @@ namespace ADO_NS
 						bResolvedFallbackSkel = true;
 					}
 				}
+				if (!bHasPelvisBone)
+				{
+					const TCHAR* PelvisCandidates[2] = { TEXT("pelvis"), TEXT("hips") };
+					for (const TCHAR* PName : PelvisCandidates)
+					{
+						if (SkelC->GetBoneIndex(PName) != INDEX_NONE)
+						{
+							const FVector PLoc = SkelC->GetBoneLocation(PName, EBoneSpaces::WorldSpace);
+							if (!PLoc.ContainsNaN())
+							{
+								PelvisWorldLocation = PLoc;
+								bHasPelvisBone = true;
+								break;
+							}
+						}
+					}
+				}
 				if (!bHasHeadBone)
 				{
 					const int32 HeadIdx = SkelC->GetBoneIndex(TEXT("head"));
 					if (HeadIdx != INDEX_NONE)
 					{
-						HeadWorldLocation = SkelC->GetBoneLocation(TEXT("head"), EBoneSpaces::WorldSpace);
-						bHasHeadBone = true;
+						const FVector HLoc = SkelC->GetBoneLocation(TEXT("head"), EBoneSpaces::WorldSpace);
+						if (!HLoc.ContainsNaN())
+						{
+							HeadWorldLocation = HLoc;
+							bHasHeadBone = true;
+
+							// Derive head local lateral axis from symmetric eye landmarks if available,
+							// else rotate component rest lateral axis by the head bone's live-vs-refpose delta rotation.
+							const TCHAR* EyePairs[3][2] = {
+								{ TEXT("FACIAL_L_Eye"), TEXT("FACIAL_R_Eye") },
+								{ TEXT("eye_l"), TEXT("eye_r") },
+								{ TEXT("eyeball_l"), TEXT("eyeball_r") }
+							};
+							for (int32 ep = 0; ep < 3 && !bHasHeadLateralAxis; ++ep)
+							{
+								if (SkelC->GetBoneIndex(EyePairs[ep][0]) != INDEX_NONE && SkelC->GetBoneIndex(EyePairs[ep][1]) != INDEX_NONE)
+								{
+									const FVector EL = SkelC->GetBoneLocation(EyePairs[ep][0], EBoneSpaces::WorldSpace);
+									const FVector ER = SkelC->GetBoneLocation(EyePairs[ep][1], EBoneSpaces::WorldSpace);
+									if (!EL.ContainsNaN() && !ER.ContainsNaN())
+									{
+										const FVector EyeLat = (EL - ER).GetSafeNormal();
+										if (!EyeLat.IsNearlyZero())
+										{
+											HeadLateralAxis = EyeLat;
+											bHasHeadLateralAxis = true;
+										}
+									}
+								}
+							}
+							if (!bHasHeadLateralAxis)
+							{
+								if (const USkinnedAsset* SkelAsset = SkelC->GetSkinnedAsset())
+								{
+									const FReferenceSkeleton& RefSkel = SkelAsset->GetRefSkeleton();
+									if (HeadIdx >= 0 && HeadIdx < RefSkel.GetRawBoneNum())
+									{
+										const FTransform HeadRefWorld = FAnimationRuntime::GetComponentSpaceTransformRefPose(RefSkel, HeadIdx) * SkelC->GetComponentTransform();
+										const FTransform HeadCurWorld = SkelC->GetBoneTransform(HeadIdx);
+										const FQuat HeadDeltaWorld = HeadCurWorld.GetRotation() * HeadRefWorld.GetRotation().Inverse();
+										const FVector RestLat = SkelC->GetComponentQuat().RotateVector(FVector::ForwardVector).GetSafeNormal();
+										const FVector RotLat = HeadDeltaWorld.RotateVector(RestLat).GetSafeNormal();
+										if (!RotLat.ContainsNaN() && !RotLat.IsNearlyZero())
+										{
+											HeadLateralAxis = RotLat;
+											bHasHeadLateralAxis = true;
+										}
+									}
+								}
+							}
+						}
 					}
 				}
-				if (bResolvedClavicles && bHasHeadBone)
+				if (bResolvedClavicles && bHasHeadBone && bHasPelvisBone)
 				{
 					break;
 				}
 			}
+		}
+		if (!bHasHeadLateralAxis)
+		{
+			HeadLateralAxis = LateralAxis;
 		}
 
 		const FVector Center = Bounds.GetCenter();
@@ -341,7 +539,7 @@ namespace ADO_NS
 				{
 					const float Frac = (static_cast<float>(b) + 0.5f) / static_cast<float>(NumBins);
 					// b=0 => bottom (MaxFgRow), b=31 => top (MinFgRow)
-					const int32 Row = FMath::Clamp(FMath::RoundToInt(static_cast<float>(MaxFgRow) - Frac * FgSpanRows), 0, SafeRes - 1);
+					const int32 Row = FMath::Clamp(FMath::RoundToInt32(static_cast<float>(MaxFgRow) - Frac * FgSpanRows), 0, SafeRes - 1);
 
 					int32 FL = SafeRes, FR = -1;
 					int32 SL = SafeRes, SR = -1;
@@ -389,6 +587,9 @@ namespace ADO_NS
 				// Center CentroidX continuously on foreground X centroid (avoids 1px rounding shift on even resolutions!)
 				double SumX = 0.0;
 				int32 CntX = 0;
+				const FVector FrontCamRight = FRotationMatrix(FrontCamRot).GetScaledAxis(EAxis::Y).GetSafeNormal();
+				const FVector MirrorNormalAxis = FrontCamRight.IsNearlyZero() ? LateralAxis : FrontCamRight;
+
 				for (int32 y = MinFgRow; y <= MaxFgRow; ++y)
 				{
 					for (int32 x = 0; x < SafeRes; ++x)
@@ -405,7 +606,7 @@ namespace ADO_NS
 					CentroidX = FMath::Clamp(SumX / static_cast<double>(CntX), 1.0, static_cast<double>(SafeRes) - 2.0);
 				}
 				// Exact integer involution (MirrorX = TwoCentroidInt - x) guarantees no centerline column is ever skipped!
-				const int32 TwoCentroidInt = FMath::RoundToInt(2.0 * CentroidX);
+				const int32 TwoCentroidInt = FMath::RoundToInt32(2.0 * CentroidX);
 				const int32 MaxLeftX = TwoCentroidInt / 2;
 
 				for (int32 y = MinFgRow; y <= MaxFgRow; ++y)
@@ -475,8 +676,8 @@ namespace ADO_NS
 							const FVector NR = FVector(FrontAov.NormalPixels[IdxR].R, FrontAov.NormalPixels[IdxR].G, FrontAov.NormalPixels[IdxR].B).GetSafeNormal();
 							if (!NL.IsNearlyZero() && !NR.IsNearlyZero())
 							{
-								// Reflect NR across LateralAxis
-								const FVector NRMirrored = (NR - 2.0 * FVector::DotProduct(NR, LateralAxis) * LateralAxis).GetSafeNormal();
+								// Reflect NR across FrontCamRight (actual 2D orthographic image horizontal axis)
+								const FVector NRMirrored = (NR - 2.0 * FVector::DotProduct(NR, MirrorNormalAxis) * MirrorNormalAxis).GetSafeNormal();
 								const double Ang = FMath::RadiansToDegrees(FMath::Acos(FMath::Clamp(FVector::DotProduct(NL, NRMirrored), -1.0, 1.0)));
 								NormAngSum += Ang;
 							}
@@ -519,7 +720,7 @@ namespace ADO_NS
 					Band.WorldZCm = static_cast<float>(Bounds.Min.Z + Size.Z * BD.HeightPct);
 
 					const double VNdc = (static_cast<double>(Band.WorldZCm) - Center.Z) / FMath::Max(HalfOrtho, 1.0e-4);
-					const int32 TargetRow = FMath::Clamp(FMath::RoundToInt((0.5 - VNdc * 0.5) * static_cast<double>(SafeRes) - 0.5), 2, SafeRes - 3);
+					const int32 TargetRow = FMath::Clamp(FMath::RoundToInt32((0.5 - VNdc * 0.5) * static_cast<double>(SafeRes) - 0.5), 2, SafeRes - 3);
 
 					TArray<float> ProfileMm;
 					TArray<bool> ValidCol;
@@ -566,7 +767,7 @@ namespace ADO_NS
 
 						TArray<int32> PeakCols;
 						// Isolate the central contiguous torso segment around CentroidX so separated A/T-pose arms don't count as extra chest peaks
-						const int32 RawMidX = FMath::Clamp(FMath::RoundToInt(CentroidX), MinFgX, MaxFgX);
+						const int32 RawMidX = FMath::Clamp(FMath::RoundToInt32(CentroidX), MinFgX, MaxFgX);
 						int32 TorsoMinX = MinFgX;
 						int32 TorsoMaxX = MaxFgX;
 						if (ValidCol[RawMidX])
@@ -577,8 +778,8 @@ namespace ADO_NS
 							while (TorsoMaxX < MaxFgX && ValidCol[TorsoMaxX + 1]) ++TorsoMaxX;
 						}
 						const int32 SpanW = TorsoMaxX - TorsoMinX;
-						const int32 CoreMinX = TorsoMinX + FMath::Max(2, FMath::RoundToInt(SpanW * 0.10f));
-						const int32 CoreMaxX = TorsoMaxX - FMath::Max(2, FMath::RoundToInt(SpanW * 0.10f));
+						const int32 CoreMinX = TorsoMinX + FMath::Max(2, FMath::RoundToInt32(SpanW * 0.10f));
+						const int32 CoreMaxX = TorsoMaxX - FMath::Max(2, FMath::RoundToInt32(SpanW * 0.10f));
 
 						for (int32 x = CoreMinX + 2; x <= CoreMaxX - 2; ++x)
 						{
@@ -622,8 +823,8 @@ namespace ADO_NS
 							Band.CentralValleyDepthMm = FMath::Min(LeftPeakVal, RightPeakVal) - Smooth[BandMidX];
 						}
 
-						const int32 FlatMinX = FMath::Max(2, TorsoMinX + FMath::RoundToInt(SpanW * 0.20f));
-						const int32 FlatMaxX = FMath::Min(SafeRes - 3, TorsoMaxX - FMath::RoundToInt(SpanW * 0.20f));
+						const int32 FlatMinX = FMath::Max(2, TorsoMinX + FMath::RoundToInt32(SpanW * 0.20f));
+						const int32 FlatMaxX = FMath::Min(SafeRes - 3, TorsoMaxX - FMath::RoundToInt32(SpanW * 0.20f));
 						int32 FlatCount = 0, FlatTotal = 0;
 						float PeakBandVal = -1.0e9f, MinBandVal = 1.0e9f;
 						for (int32 x = FlatMinX; x <= FlatMaxX; ++x)
@@ -645,7 +846,7 @@ namespace ADO_NS
 							}
 							else if (Band.CentralValleyDepthMm < -2.0f && PeakCols.Num() >= 1)
 							{
-								const int32 CentralTol = FMath::Max(3, FMath::RoundToInt(SpanW * 0.12f));
+								const int32 CentralTol = FMath::Max(3, FMath::RoundToInt32(SpanW * 0.12f));
 								for (int32 PX : PeakCols)
 								{
 									if (FMath::Abs(PX - BandMidX) <= CentralTol)
@@ -708,15 +909,51 @@ namespace ADO_NS
 		// 2. True 3D Mirrored-Surface Symmetry + Face Laplacian Roughness
 		// Build the reference spatial hash over ALL valid vertices (never decimate the reference cloud!),
 		// and stride only the query loop so perfectly symmetric high-poly meshes never suffer stride error.
+		auto IsDedicatedFaceOrHeadComponent = [](const UPrimitiveComponent* Comp) -> bool
+		{
+			if (!Comp) return false;
+			const FString N = Comp->GetName().ToLower();
+			if (!N.Contains(TEXT("face")) && !N.Contains(TEXT("head"))) return false;
+			const bool bExcluded = N.Contains(TEXT("hair")) || N.Contains(TEXT("groom")) ||
+				N.Contains(TEXT("hat")) || N.Contains(TEXT("helmet")) || N.Contains(TEXT("headgear")) ||
+				N.Contains(TEXT("headband")) || N.Contains(TEXT("eyebrow")) || N.Contains(TEXT("eyelash")) ||
+				N.Contains(TEXT("beard")) || N.Contains(TEXT("mustache")) || N.Contains(TEXT("fuzz")) ||
+				N.Contains(TEXT("teeth")) || N.Contains(TEXT("eye")) || N.Contains(TEXT("saliva")) ||
+				N.Contains(TEXT("glasses")) || N.Contains(TEXT("mask"));
+			return !bExcluded;
+		};
+		TArray<bool> CompIsDedicatedFace;
+		CompIsDedicatedFace.Init(false, Comps.Num());
+		bool bHasDedicatedFaceComp = false;
+		for (int32 ci = 0; ci < Comps.Num(); ++ci)
+		{
+			if (Geoms.IsValidIndex(ci) && Geoms[ci] && Geoms[ci]->WorldPositions.Num() > 0 && IsDedicatedFaceOrHeadComponent(Comps[ci]))
+			{
+				CompIsDedicatedFace[ci] = true;
+				bHasDedicatedFaceComp = true;
+			}
+		}
+
 		TArray<FVector> AllReferencePoints;
 		TArray<bool> AllReferenceIsFace;
 		FBox FaceBounds(ForceInit);
 		const double TotalHeightCm = FMath::Max(Size.Z, 20.0);
 		const double FaceMinZ = Bounds.Min.Z + TotalHeightCm * 0.82;
-
-		for (const FActualGpuMeshReadbackData* G : Geoms)
+		// Tight ~13 cm head ROI radius prevents collar, chest, and long hair from blowing up FaceBounds or Face roughness
+		const double HeadRoiRadiusCm = FMath::Clamp(TotalHeightCm * 0.075, 10.0, 14.0);
+		const double HeadRoiRadiusSq = HeadRoiRadiusCm * HeadRoiRadiusCm;
+		auto IsFacePosition = [&](const FVector& P) -> bool
 		{
+			return bHasHeadBone
+				? (FVector::DistSquared(P, HeadWorldLocation) <= HeadRoiRadiusSq)
+				: (P.Z >= FaceMinZ);
+		};
+
+		for (int32 gi = 0; gi < Geoms.Num(); ++gi)
+		{
+			const FActualGpuMeshReadbackData* G = Geoms[gi];
 			if (!G || G->WorldPositions.Num() == 0) continue;
+			const bool bCompEligibleForFace = !bHasDedicatedFaceComp || CompIsDedicatedFace[gi];
 			AllReferencePoints.Reserve(AllReferencePoints.Num() + G->WorldPositions.Num());
 			AllReferenceIsFace.Reserve(AllReferenceIsFace.Num() + G->WorldPositions.Num());
 			for (int32 v = 0; v < G->WorldPositions.Num(); ++v)
@@ -725,22 +962,43 @@ namespace ADO_NS
 				const FVector& P = G->WorldPositions[v];
 				if (P.ContainsNaN()) continue;
 				AllReferencePoints.Add(P);
-				const bool bIsFace = bHasHeadBone
-					? (FVector::DistSquared(P, HeadWorldLocation) <= FMath::Square(TotalHeightCm * 0.14))
-					: (P.Z >= FaceMinZ);
+				const bool bIsFace = bCompEligibleForFace && IsFacePosition(P);
 				AllReferenceIsFace.Add(bIsFace);
 				if (bIsFace) FaceBounds += P;
+			}
+		}
+		// If dedicated face component had no points within HeadRoiRadiusCm (e.g. non-standard head bone offset), fall back to full dedicated face component
+		bool bFaceFallbackAllDedicatedVerts = false;
+		if (bHasDedicatedFaceComp && !FaceBounds.IsValid)
+		{
+			bFaceFallbackAllDedicatedVerts = true;
+			int32 RefCursor = 0;
+			for (int32 gi = 0; gi < Geoms.Num(); ++gi)
+			{
+				const FActualGpuMeshReadbackData* G = Geoms[gi];
+				if (!G || G->WorldPositions.Num() == 0) continue;
+				for (int32 v = 0; v < G->WorldPositions.Num(); ++v)
+				{
+					if (G->ValidSectionVertexMask.IsValidIndex(v) && !G->ValidSectionVertexMask[v]) continue;
+					const FVector& P = G->WorldPositions[v];
+					if (P.ContainsNaN()) continue;
+					if (CompIsDedicatedFace[gi] && AllReferenceIsFace.IsValidIndex(RefCursor))
+					{
+						AllReferenceIsFace[RefCursor] = true;
+						FaceBounds += P;
+					}
+					++RefCursor;
+				}
 			}
 		}
 
 		if (AllReferencePoints.Num() >= 16)
 		{
-			double SumLat = 0.0;
-			for (const FVector& P : AllReferencePoints)
-			{
-				SumLat += FVector::DotProduct(P - Center, LateralAxis);
-			}
-			const FVector SymOrigin = Center + LateralAxis * (SumLat / static_cast<double>(AllReferencePoints.Num()));
+			// Anchor body symmetry midline to skeletal landmarks (clavicle midpoint or pelvis) or bounding-box Center
+			// instead of unweighted vertex mean (which drifts toward high-poly unilateral props/hair).
+			const FVector SymOrigin = bHasClavicleMid
+				? ClavicleMidWorld
+				: (bHasPelvisBone ? PelvisWorldLocation : Center);
 
 			ContourInternal::FPointHashGrid Grid;
 			Grid.Build(AllReferencePoints, FMath::Clamp(MaxSpan / 48.0, 1.0, 5.0));
@@ -761,7 +1019,17 @@ namespace ADO_NS
 				SqSum += static_cast<double>(DistMm) * static_cast<double>(DistMm);
 				if (AllReferenceIsFace[i])
 				{
-					FaceDistsMm.Add(DistMm);
+					if (bHasHeadBone)
+					{
+						const double FaceLat = FVector::DotProduct(P - HeadWorldLocation, HeadLateralAxis);
+						const FVector FaceMirrored = P - 2.0 * FaceLat * HeadLateralAxis;
+						const float FaceDistMm = static_cast<float>(Grid.QueryNearestDistCm(FaceMirrored) * 10.0);
+						FaceDistsMm.Add(FaceDistMm);
+					}
+					else
+					{
+						FaceDistsMm.Add(DistMm);
+					}
 				}
 			}
 
@@ -776,21 +1044,82 @@ namespace ADO_NS
 			}
 		}
 
-		// Face Laplacian surface lumpiness (1-ring umbrella operator magnitude on head/face region)
+		// Face Laplacian surface lumpiness: position-welded (~0.1 mm), interior-only (excluding open boundaries),
+		// normal-projected |Dot(P - Avg, N)| so UV seams and tangential quad spacing don't create false roughness.
 		TArray<float> FaceLaplacianMm;
-		for (const FActualGpuMeshReadbackData* G : Geoms)
+		auto QuantizeWeld01Mm = [](const FVector& P) -> FIntVector
 		{
+			return FIntVector(
+				FMath::RoundToInt32(P.X * 100.0),
+				FMath::RoundToInt32(P.Y * 100.0),
+				FMath::RoundToInt32(P.Z * 100.0));
+		};
+		auto MakeLapEdgeKey = [](int32 A, int32 B) -> uint64
+		{
+			const uint32 Lo = static_cast<uint32>(FMath::Min(A, B));
+			const uint32 Hi = static_cast<uint32>(FMath::Max(A, B));
+			return (static_cast<uint64>(Hi) << 32) | static_cast<uint64>(Lo);
+		};
+
+		for (int32 gi = 0; gi < Geoms.Num(); ++gi)
+		{
+			if (bHasDedicatedFaceComp && !CompIsDedicatedFace[gi]) continue;
+			const FActualGpuMeshReadbackData* G = Geoms[gi];
 			if (!G || G->WorldPositions.Num() == 0 || G->Indices.Num() < 3) continue;
-			TMap<int32, TArray<int32, TInlineAllocator<8>>> FaceNeighbors;
-			auto IsFaceVert = [&](int32 VIdx) -> bool
+
+			TMap<FIntVector, int32> KeyToWeld;
+			TArray<int32> OrigToWeld;
+			OrigToWeld.Init(INDEX_NONE, G->WorldPositions.Num());
+			TArray<FVector> WeldPosSum;
+			TArray<int32> WeldPosCount;
+			TArray<FVector> WeldNormSum;
+			TArray<bool> WeldIsFace;
+
+			for (int32 v = 0; v < G->WorldPositions.Num(); ++v)
 			{
-				if (!G->WorldPositions.IsValidIndex(VIdx)) return false;
-				if (G->ValidSectionVertexMask.IsValidIndex(VIdx) && !G->ValidSectionVertexMask[VIdx]) return false;
-				const FVector& P = G->WorldPositions[VIdx];
-				return bHasHeadBone
-					? (FVector::DistSquared(P, HeadWorldLocation) <= FMath::Square(TotalHeightCm * 0.14))
-					: (P.Z >= FaceMinZ);
-			};
+				if (G->ValidSectionVertexMask.IsValidIndex(v) && !G->ValidSectionVertexMask[v]) continue;
+				const FVector& P = G->WorldPositions[v];
+				if (P.ContainsNaN()) continue;
+				const FIntVector Key = QuantizeWeld01Mm(P);
+				int32* FoundW = KeyToWeld.Find(Key);
+				int32 WId = INDEX_NONE;
+				if (!FoundW)
+				{
+					const bool bVertInFaceRoi = bFaceFallbackAllDedicatedVerts || IsFacePosition(P);
+					WId = WeldPosSum.Add(P);
+					WeldPosCount.Add(1);
+					WeldNormSum.Add(FVector::ZeroVector);
+					WeldIsFace.Add(bVertInFaceRoi);
+					KeyToWeld.Add(Key, WId);
+				}
+				else
+				{
+					WId = *FoundW;
+					WeldPosSum[WId] += P;
+					++WeldPosCount[WId];
+					if (bFaceFallbackAllDedicatedVerts || IsFacePosition(P)) WeldIsFace[WId] = true;
+				}
+				OrigToWeld[v] = WId;
+				if (G->WorldNormals.IsValidIndex(v) && !G->WorldNormals[v].ContainsNaN())
+				{
+					WeldNormSum[WId] += G->WorldNormals[v];
+				}
+			}
+
+			const int32 NumWelded = WeldPosSum.Num();
+			if (NumWelded < 4) continue;
+
+			TArray<FVector> WeldPos;
+			WeldPos.SetNumUninitialized(NumWelded);
+			for (int32 w = 0; w < NumWelded; ++w)
+			{
+				WeldPos[w] = WeldPosSum[w] / static_cast<double>(WeldPosCount[w]);
+			}
+
+			TMap<uint64, int32> EdgeTriCount;
+			TMap<int32, TArray<int32, TInlineAllocator<8>>> FaceNeighbors;
+			TArray<FVector> WeldGeomNormSum;
+			WeldGeomNormSum.Init(FVector::ZeroVector, NumWelded);
 
 			for (int32 t = 0; t + 2 < G->Indices.Num(); t += 3)
 			{
@@ -799,32 +1128,61 @@ namespace ADO_NS
 					static_cast<int32>(G->Indices[t + 1]),
 					static_cast<int32>(G->Indices[t + 2])
 				};
-				if (!G->WorldPositions.IsValidIndex(V[0]) || !G->WorldPositions.IsValidIndex(V[1]) || !G->WorldPositions.IsValidIndex(V[2])) continue;
-				if ((G->ValidSectionVertexMask.IsValidIndex(V[0]) && !G->ValidSectionVertexMask[V[0]]) ||
-					(G->ValidSectionVertexMask.IsValidIndex(V[1]) && !G->ValidSectionVertexMask[V[1]]) ||
-					(G->ValidSectionVertexMask.IsValidIndex(V[2]) && !G->ValidSectionVertexMask[V[2]]))
+				if (!OrigToWeld.IsValidIndex(V[0]) || !OrigToWeld.IsValidIndex(V[1]) || !OrigToWeld.IsValidIndex(V[2])) continue;
+				const int32 W[3] = { OrigToWeld[V[0]], OrigToWeld[V[1]], OrigToWeld[V[2]] };
+				if (W[0] == INDEX_NONE || W[1] == INDEX_NONE || W[2] == INDEX_NONE) continue;
+				if (W[0] == W[1] || W[1] == W[2] || W[2] == W[0]) continue;
+
+				const FVector AreaN = FVector::CrossProduct(WeldPos[W[2]] - WeldPos[W[0]], WeldPos[W[1]] - WeldPos[W[0]]);
+				if (!AreaN.ContainsNaN())
 				{
-					continue;
+					WeldGeomNormSum[W[0]] += AreaN;
+					WeldGeomNormSum[W[1]] += AreaN;
+					WeldGeomNormSum[W[2]] += AreaN;
 				}
-				if (G->WorldPositions[V[0]].ContainsNaN() || G->WorldPositions[V[1]].ContainsNaN() || G->WorldPositions[V[2]].ContainsNaN()) continue;
-				if (!IsFaceVert(V[0]) && !IsFaceVert(V[1]) && !IsFaceVert(V[2])) continue;
+
+				const bool bTriTouchesFace = WeldIsFace[W[0]] || WeldIsFace[W[1]] || WeldIsFace[W[2]];
 				for (int32 e = 0; e < 3; ++e)
 				{
-					const int32 A = V[e];
-					const int32 B = V[(e + 1) % 3];
-					if (IsFaceVert(A)) FaceNeighbors.FindOrAdd(A).AddUnique(B);
-					if (IsFaceVert(B)) FaceNeighbors.FindOrAdd(B).AddUnique(A);
+					const int32 A = W[e];
+					const int32 B = W[(e + 1) % 3];
+					if (A == B) continue;
+					++EdgeTriCount.FindOrAdd(MakeLapEdgeKey(A, B));
+					if (bTriTouchesFace)
+					{
+						if (WeldIsFace[A]) FaceNeighbors.FindOrAdd(A).AddUnique(B);
+						if (WeldIsFace[B]) FaceNeighbors.FindOrAdd(B).AddUnique(A);
+					}
+				}
+			}
+
+			TSet<int32> OpenBoundaryWelded;
+			for (const auto& EKV : EdgeTriCount)
+			{
+				if (EKV.Value == 1)
+				{
+					OpenBoundaryWelded.Add(static_cast<int32>(EKV.Key & 0xFFFFFFFFull));
+					OpenBoundaryWelded.Add(static_cast<int32>(EKV.Key >> 32));
 				}
 			}
 
 			for (const auto& KV : FaceNeighbors)
 			{
+				const int32 WId = KV.Key;
+				if (OpenBoundaryWelded.Contains(WId)) continue;
 				if (KV.Value.Num() < 3) continue;
 				FVector Avg = FVector::ZeroVector;
-				for (int32 NB : KV.Value) Avg += G->WorldPositions[NB];
+				for (int32 NB : KV.Value) Avg += WeldPos[NB];
 				Avg /= static_cast<double>(KV.Value.Num());
-				const float LapMm = static_cast<float>(FVector::Distance(G->WorldPositions[KV.Key], Avg) * 10.0);
-				FaceLaplacianMm.Add(LapMm);
+				FVector N = WeldNormSum[WId];
+				if (!N.Normalize())
+				{
+					N = WeldGeomNormSum[WId];
+					N.Normalize();
+				}
+				const FVector Disp = WeldPos[WId] - Avg;
+				const double LapCm = !N.IsNearlyZero() ? FMath::Abs(FVector::DotProduct(Disp, N)) : Disp.Size();
+				FaceLaplacianMm.Add(static_cast<float>(LapCm * 10.0));
 			}
 		}
 		if (FaceLaplacianMm.Num() > 0)

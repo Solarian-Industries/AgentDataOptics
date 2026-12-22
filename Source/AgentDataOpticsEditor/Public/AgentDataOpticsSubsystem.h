@@ -93,7 +93,7 @@ public:
 	 * and UnderView (+60 deg up). Eliminates shadow/albedo camouflage and catches flat shelves, lateral creases,
 	 * underbust bridge gaps, and underside poke-through.
 	 * Failure codes: MESH_EMPTY_OR_NOT_VISIBLE, WORLD_GRID_FALLBACK_MATERIAL, MESH_GARMENT_POKE_THROUGH,
-	 * MESH_FOLDED_OR_DEGENERATE_TRIANGLES, MESH_SURFACE_PINHOLES.
+	 * MESH_FOLDED_OR_DEGENERATE_TRIANGLES, MESH_NON_FINITE_METRICS, MESH_SURFACE_PINHOLES.
 	 */
 	UFUNCTION(BlueprintCallable, Category = "AgentDataOptics|Mesh", meta = (AICallable, AIAccessMode = "Read"))
 	FADOFourAngleMeshReport RunMeshFourAngleDataOptics(
@@ -184,9 +184,11 @@ public:
 	 * (position gap mm, normal divergence deg, tangent twist deg, shared bone delta mm), then runs a 4-angle
 	 * zoomed differential AOV matrix (BaseColor, WorldNormal, ContactShadows ON/OFF, SubsurfaceScattering ON/OFF,
 	 * Specular ON/OFF) to fingerprint the exact GPU stage causing any visible or 0.000mm shading seam.
-	 * Failure codes: SEAM_POSE_OR_BONE_DESYNC, SEAM_GEOMETRY_CRACK, SEAM_LOD_TOPOLOGY_DIVERGENCE,
-	 * SEAM_NORMAL_DISCONTINUITY, SEAM_TANGENT_FRAME_TWIST, SEAM_BASECOLOR_OR_VT_MISMATCH,
-	 * SEAM_CONTACT_SHADOW_LINE, SEAM_SSS_PROFILE_OR_BLEED, SEAM_SPECULAR_ROUGHNESS_STEP.
+	 * Failure codes: INVALID_INPUT, GEOMETRY_READBACK_FAILED, SEAM_NO_PAIRED_BOUNDARY_VERTICES,
+	 * SEAM_NO_VISIBLE_BOUNDARY_PIXELS, SEAM_POSE_OR_BONE_DESYNC, SEAM_GEOMETRY_CRACK,
+	 * SEAM_LOD_TOPOLOGY_DIVERGENCE, SEAM_NORMAL_DISCONTINUITY, SEAM_TANGENT_FRAME_TWIST,
+	 * SEAM_BASECOLOR_OR_VT_MISMATCH, SEAM_CONTACT_SHADOW_LINE, SEAM_SSS_PROFILE_OR_BLEED,
+	 * SEAM_SPECULAR_ROUGHNESS_STEP, or NONE.
 	 */
 	UFUNCTION(BlueprintCallable, Category = "AgentDataOptics|Seam", meta = (AICallable, AIAccessMode = "Read"))
 	FADOModularSeamDifferentialReport RunModularSeamDifferentialOptics(
@@ -235,7 +237,8 @@ public:
 	 * "Use Bent Normal" / "Use Material AO" mismatch, and "Micro Skin Tiling" mismatch.
 	 * Units: % black gutter (0..100), tiling ratio (> 1.20 fails). Works under hardware RHI and -NullRHI.
 	 * Failure codes: BAKED_SEAM_INVALID_COMPONENTS, METAHUMAN_BAKED_UV_GUTTER_BLACK_BLEED,
-	 * METAHUMAN_HEAD_BODY_INDIRECT_AO_MISMATCH, METAHUMAN_HEAD_BODY_MICRO_TILING_MISMATCH.
+	 * METAHUMAN_BAKED_SKIN_TEXTURES_UNINSPECTABLE, METAHUMAN_HEAD_BODY_INDIRECT_AO_MISMATCH,
+	 * METAHUMAN_HEAD_BODY_MICRO_TILING_MISMATCH.
 	 */
 	UFUNCTION(BlueprintCallable, Category = "AgentDataOptics|Seam", meta = (AICallable, AIAccessMode = "Read"))
 	FADOMetaHumanBakedTextureSeamReport AuditMetaHumanBakedTextureSeams(
@@ -272,10 +275,11 @@ public:
 	 * MetaHuman Known Issue: "Breast Geometry Level Differs Across LODs During Animation"; upstream PR #15585).
 	 * Sweeps LOD 0..N-1 with optional animation evaluation at SampleTimeSec and measures bone drift (mm) relative
 	 * to ReferenceBoneName (default "spine_04") plus LOD BonesToRemove and per-LOD skin-weight presence for
-	 * clavicle_pec_l/r and spine_04_latissimus_l/r (or OptionalBonesToAudit).
+	 * clavicle_pec_l/r and spine_04_latissimus_l/r (or OptionalBonesToAuditCsv).
 	 * Units: mm drift (+ vertical = upward snap), sec time.
-	 * Failure codes: LOD_PARITY_INVALID_COMPONENT, METAHUMAN_BREAST_LOD_POSE_DRIFT,
-	 * METAHUMAN_BREAST_LOD_WEIGHTS_DROPPED, SKELETAL_LOD_BONE_STRIPPED, SKELETAL_LOD_CORRECTIVE_DRIFT.
+	 * Failure codes: LOD_PARITY_INVALID_COMPONENT, LOD_PARITY_NO_AUDITED_BONES,
+	 * METAHUMAN_BREAST_LOD_POSE_DRIFT, METAHUMAN_BREAST_LOD_WEIGHTS_DROPPED,
+	 * SKELETAL_LOD_BONE_STRIPPED, SKELETAL_LOD_CORRECTIVE_DRIFT.
 	 */
 	UFUNCTION(BlueprintCallable, Category = "AgentDataOptics|LodParity", meta = (AICallable, AIAccessMode = "Read"))
 	FADOSkeletalLodPoseParityReport AuditSkeletalMeshLodPoseParity(
@@ -328,8 +332,9 @@ public:
 	 * support surfaces (inner shirt + body union).
 	 * GarmentStyle: "custom" (uses explicit mm args) | "fitted" | "tunic" | "robe" | "cape".
 	 * Sign convention (mm): < PokeThroughFloorMm = skin poke-through; support zone P90 > bound = floating garment.
-	 * Failure codes: GARMENT_FLOATING_AND_POKE_THROUGH, COLLAR_RING_HOVER, GARMENT_FLOATING_SHOULDERS,
-	 * GARMENT_FLOATING_SUPPORT_ZONE, GARMENT_BODY_POKE_THROUGH, GARMENT_SKIRT_LAMPSHADE_BALLOON.
+	 * Failure codes: INVALID_INPUT, GARMENT_NO_EVALUATED_GEOMETRY, GARMENT_FLOATING_AND_POKE_THROUGH,
+	 * COLLAR_RING_HOVER, GARMENT_FLOATING_SHOULDERS, GARMENT_FLOATING_SUPPORT_ZONE,
+	 * GARMENT_BODY_POKE_THROUGH, GARMENT_SKIRT_LAMPSHADE_BALLOON, or PASS.
 	 */
 	UFUNCTION(BlueprintCallable, Category = "AgentDataOptics|Garment", meta = (AICallable, AIAccessMode = "Read"))
 	FADOGarmentFitReport RunGarmentFitDataOptics(
@@ -348,6 +353,9 @@ public:
 	 * Multi-layer variant of RunGarmentFitDataOptics measuring an outer garment (coat, bodice, armor)
 	 * against the union of BodyComponent + AdditionalSupportComponents (inner shirt/under-tunic/body).
 	 * GarmentStyle: "fitted" | "tunic" | "robe" | "cape" | "custom".
+	 * Failure codes: INVALID_INPUT, GARMENT_NO_EVALUATED_GEOMETRY, GARMENT_FLOATING_AND_POKE_THROUGH,
+	 * COLLAR_RING_HOVER, GARMENT_FLOATING_SHOULDERS, GARMENT_FLOATING_SUPPORT_ZONE,
+	 * GARMENT_BODY_POKE_THROUGH, GARMENT_SKIRT_LAMPSHADE_BALLOON, or PASS.
 	 */
 	UFUNCTION(BlueprintCallable, Category = "AgentDataOptics|Garment", meta = (AICallable, AIAccessMode = "Read"))
 	FADOGarmentFitReport RunMultiLayerGarmentFitDataOptics(
@@ -361,8 +369,10 @@ public:
 
 	/**
 	 * Compares pre-sim vs post-sim Chaos Cloth geometry after PreSettleSubsteps physics steps.
-	 * Failure codes: COLLIDER_CAPSULE_INFLATION_HOVER (support clearance inflated > MaxAllowedInflationHoverDeltaMm)
-	 * and FROZEN_RIGID_CLOTH_SIM (free drape failed to sag >= MinExpectedFreeDrapeSagMm).
+	 * Failure codes: INVALID_INPUT, COLLIDER_CAPSULE_INFLATION_HOVER (support clearance inflated > MaxAllowedInflationHoverDeltaMm),
+	 * FROZEN_RIGID_CLOTH_SIM (free drape failed to sag >= MinExpectedFreeDrapeSagMm), plus forwarded PostFit codes
+	 * (GARMENT_NO_EVALUATED_GEOMETRY, COLLAR_RING_HOVER, GARMENT_FLOATING_SHOULDERS, GARMENT_FLOATING_SUPPORT_ZONE,
+	 * GARMENT_BODY_POKE_THROUGH, GARMENT_SKIRT_LAMPSHADE_BALLOON, GARMENT_FLOATING_AND_POKE_THROUGH, PASS).
 	 */
 	UFUNCTION(BlueprintCallable, Category = "AgentDataOptics|Garment", meta = (AICallable, AIAccessMode = "Read"))
 	FADOClothSettleDeltaReport RunClothSettleDeltaOptics(
@@ -530,14 +540,14 @@ public:
 	 * above floor (> MaxAllowedHoverMm fails); negative = sunk below floor (< -MaxAllowedSinkMm fails).
 	 * OptionalWorldContext defaults to TargetActors' world or the active Editor world when omitted or null.
 	 */
-	UFUNCTION(BlueprintCallable, Category = "AgentDataOptics|LevelGrounding", meta = (AICallable, AIAccessMode = "Read", WorldContext = "OptionalWorldContext", AutoCreateRefTerm = "TargetActors"))
+	UFUNCTION(BlueprintCallable, Category = "AgentDataOptics|LevelGrounding", meta = (AICallable, AIAccessMode = "Read", AutoCreateRefTerm = "TargetActors"))
 	FADOLevelGroundingReport RunLevelGroundingDataOptics(
-		UObject* OptionalWorldContext,
 		const TArray<AActor*>& TargetActors,
 		float MaxAllowedHoverMm = 15.0f,
 		float MaxAllowedSinkMm = 25.0f,
 		float TraceSearchDistanceCm = 200.0f,
-		const FString& OptionalDiagnosticStripPngPath = TEXT(""));
+		const FString& OptionalDiagnosticStripPngPath = TEXT(""),
+		UObject* OptionalWorldContext = nullptr);
 
 	/**
 	 * Sweeps locomotion/VAT phases across NumPhases, tracking left & right feet independently on planted
@@ -580,8 +590,8 @@ public:
 	 * outer-wing safe-zone leaks, Snow/Dungeon backdrop WCAG contrast, local panel-vs-text WCAG contrast
 	 * (InternalTextWcagContrastP10), and hover layout centroid jitter (px).
 	 * Failure codes: HUD_PNG_LOAD_FAILED, HUD_HOVER_PNG_LOAD_FAILED, HUD_HOVER_DIMENSION_MISMATCH,
-	 * HUD_EMPTY_TRANSPARENT_CANVAS, ULTRAWIDE_OUTER_WING_SAFEZONE_LEAK, HUD_HOVER_LAYOUT_JITTER,
-	 * HUD_LOW_INTERNAL_TEXT_CONTRAST, HUD_LOW_WCAG_CONTRAST.
+	 * HUD_INVALID_BUFFER, HUD_EMPTY_TRANSPARENT_CANVAS, ULTRAWIDE_OUTER_WING_SAFEZONE_LEAK,
+	 * HUD_HOVER_LAYOUT_JITTER, HUD_LOW_INTERNAL_TEXT_CONTRAST, HUD_LOW_WCAG_CONTRAST.
 	 */
 	UFUNCTION(BlueprintCallable, Category = "AgentDataOptics|UmgHud", meta = (AICallable, AIAccessMode = "Read"))
 	FADOUmgHudOpticsReport RunUmgHudPngDataOptics(
@@ -596,6 +606,9 @@ public:
 	 * Renders any live UMG UWidget (UUserWidget, UCanvasPanel, UBorder, etc.) offscreen at Width x Height
 	 * (e.g. 3840x1080 for 32:9 ultrawide) via FWidgetRenderer and runs the full UMG/HUD safe-zone + WCAG
 	 * contrast optics check. Requires hardware RHI (returns HUD_REQUIRES_HARDWARE_RHI under -NullRHI).
+	 * Failure codes: HUD_NULL_WIDGET, HUD_REQUIRES_HARDWARE_RHI, HUD_REQUIRES_SLATE_APPLICATION,
+	 * HUD_RENDER_TARGET_FAILED, HUD_READBACK_FAILED, HUD_INVALID_BUFFER, HUD_EMPTY_TRANSPARENT_CANVAS,
+	 * ULTRAWIDE_OUTER_WING_SAFEZONE_LEAK, HUD_LOW_INTERNAL_TEXT_CONTRAST, HUD_LOW_WCAG_CONTRAST.
 	 */
 	UFUNCTION(BlueprintCallable, Category = "AgentDataOptics|UmgHud", meta = (AICallable, AIAccessMode = "Read"))
 	FADOUmgHudOpticsReport RunUmgWidgetDataOptics(
@@ -627,9 +640,10 @@ public:
 	 * boxy sharp creases (> 48 deg), isolated spikes, coarse apex density, initial penetration vs OptionalReferenceBodyMesh,
 	 * open split-body collar voids, collapsed UV0, Nanite flags, and aggressive higher-LOD ScreenSize.
 	 * Units: cm edges/thickness, mm penetration, deg dihedral. Failure codes: TOPO_INVALID_TARGET,
-	 * TOPO_MISSING_MESH_DESCRIPTION, TOPO_EMPTY_MESH, TOPO_COLLAPSED_UV0, TOPO_ISOLATED_SPIKES, TOPO_BOXY_CREASES,
+	 * TOPO_MISSING_MESH_DESCRIPTION, TOPO_COLLAPSED_UV0, TOPO_ISOLATED_SPIKES, TOPO_BOXY_CREASES,
 	 * TOPO_OPEN_BODY_SPLIT_VOID, TOPO_INITIAL_PENETRATION, TOPO_SLIVER_TRIANGLES, TOPO_NANITE_ENABLED_ON_SKELMESH,
-	 * TOPO_UNWELDED_SEAMS, TOPO_DOUBLE_WALLED, or NONE.
+	 * TOPO_UNWELDED_SEAMS, TOPO_DOUBLE_WALLED, TOPO_UNSTRUCTURED_DELAUNAY, TOPO_COARSE_APEX_MESH,
+	 * TOPO_AGGRESSIVE_LOD_SCREENSIZE, or NONE.
 	 */
 	UFUNCTION(BlueprintCallable, Category = "AgentDataOptics|Topology", meta = (AICallable, AIAccessMode = "Read"))
 	FADOMeshTopologyAuditReport AuditMeshOrGarmentTopology(

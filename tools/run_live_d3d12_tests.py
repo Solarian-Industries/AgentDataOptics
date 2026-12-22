@@ -1,17 +1,19 @@
 #!/usr/bin/env python3
 """Repeatable live-D3D12 / Hardware-RHI GPU test runner for AgentDataOptics.
 
-Runs `tools/ue_live_d3d12_optics_suite.py` inside Unreal Editor Commandlet mode with
-`-AllowCommandletRendering` (real D3D12/Vulkan/Metal GPU RHI — NOT `-NullRHI`), exercising:
+Runs `tools/ue_live_d3d12_optics_suite.py` inside offscreen `UnrealEditor.exe -RenderOffscreen -ExecutePythonScript=...`
+by default (or headless `UnrealEditor-Cmd.exe -run=pythonscript -AllowCommandletRendering` with `--commandlet`) on real
+D3D12/Vulkan/Metal GPU RHI (NOT `-NullRHI`), exercising:
   - Runtime self-discovery (`GetAgentCapabilitiesJson` / `GetAgentQuickstartGuide`)
-  - Real GPU `RTF_RGBA32f` G-Buffer AOVs (`RunMeshDataOptics`)
+  - Real GPU `RTF_RGBA32f` G-Buffer AOVs (`RunMeshDataOptics`) & 4-Angle Mesh Optics (`RunMeshFourAngleDataOptics`)
+  - 8-Angle Full-Sphere Multi-Component Sweep (`RunActorMultiComponentDataOptics`) & Modular Seam Differential (`RunModularSeamDifferentialOptics`)
   - Two-sided 3D Garment Fit + `GarmentStyle` presets + Multi-Layer Support (`RunMultiLayerGarmentFitDataOptics`)
     + 4-panel Tailor's Cutaway PNG generation
   - 3D Mirrored Surface Symmetry + 512px 4-view Glossy Face ROI Matcap PNG (`RunContourAndSymmetryDataOptics`)
-  - 3-Angle Orbit Lumen Lookdev GPU Audit + NaN Firefly Guard (`RunLumenLookdevDataOptics`)
-  - Multi-Footprint Level Grounding (`RunLevelGroundingDataOptics`)
-  - Ultrawide 32:9 Safe-Zone & Local Panel-vs-Text WCAG HUD Check (`RunUmgHudPngDataOptics`)
-  - Differential HDR VFX GPU Audit (`RunNiagaraVfxDataOptics`)
+  - 4-Angle Polar-Included Orbit Lumen Lookdev GPU Audit + NaN Firefly Guard & WorldGrid/Coal/Snow traps (`RunLumenLookdevDataOptics`)
+  - Multi-Footprint Level Grounding on 25-deg Sloped Ramp (`RunLevelGroundingDataOptics`)
+  - Live Slate UMG `FWidgetRenderer` + Ultrawide 32:9 Safe-Zone & Local Panel-vs-Text WCAG HUD Check (`RunUmgWidgetDataOptics` / `RunUmgHudPngDataOptics`)
+  - Real Built-In Niagara Differential HDR VFX GPU Audit (`RunNiagaraVfxDataOptics`)
 
 Example:
   python tools/run_live_d3d12_tests.py --uproject "C:/Path/To/MyProject.uproject" --out-dir "C:/tmp/ado_live_gpu"
@@ -30,8 +32,8 @@ from pathlib import Path
 
 DEFAULT_UE_CMDS = [
     r"C:\Program Files\Epic Games\UE_5.9\Engine\Binaries\Win64\UnrealEditor-Cmd.exe",
-    "/Users/Shared/Epic Games/UE_5.9/Engine/Binaries/Mac/UnrealEditor-Cmd",
-    "/opt/UnrealEngine/UE_5.9/Engine/Binaries/Linux/UnrealEditor-Cmd",
+    "/Users/Shared/Epic Games/UE_5.9/Engine/Binaries/Mac/UnrealEditor.app/Contents/MacOS/UnrealEditor",
+    "/opt/UnrealEngine/UE_5.9/Engine/Binaries/Linux/UnrealEditor",
 ]
 
 
@@ -48,7 +50,7 @@ def resolve_ue_cmd(explicit: str | None) -> Path:
         if Path(cand).is_file():
             return Path(cand)
     raise FileNotFoundError(
-        "Could not locate UnrealEditor-Cmd.exe; pass --ue-cmd or set UE_EDITOR_CMD."
+        "Could not locate UnrealEditor; pass --ue-cmd or set UE_EDITOR_CMD."
     )
 
 
@@ -69,14 +71,12 @@ def main() -> int:
     ue_cmd = resolve_ue_cmd(args.ue_cmd)
     use_editor_mode = not args.commandlet
     cmd_name_lower = ue_cmd.name.lower()
-    if use_editor_mode and cmd_name_lower in ("unrealeditor-cmd.exe", "unrealeditor-cmd"):
-        gui_name = "UnrealEditor.exe" if cmd_name_lower.endswith(".exe") else "UnrealEditor"
-        gui_exe = ue_cmd.with_name(gui_name)
+    if use_editor_mode and cmd_name_lower == "unrealeditor-cmd.exe":
+        gui_exe = ue_cmd.with_name("UnrealEditor.exe")
         if gui_exe.is_file():
             ue_cmd = gui_exe
-    elif (not use_editor_mode) and cmd_name_lower in ("unrealeditor.exe", "unrealeditor"):
-        cmd_name = "UnrealEditor-Cmd.exe" if cmd_name_lower.endswith(".exe") else "UnrealEditor-Cmd"
-        cmd_exe = ue_cmd.with_name(cmd_name)
+    elif (not use_editor_mode) and cmd_name_lower == "unrealeditor.exe":
+        cmd_exe = ue_cmd.with_name("UnrealEditor-Cmd.exe")
         if cmd_exe.is_file():
             ue_cmd = cmd_exe
     suite_script = (Path(__file__).resolve().parent / "ue_live_d3d12_optics_suite.py").resolve()

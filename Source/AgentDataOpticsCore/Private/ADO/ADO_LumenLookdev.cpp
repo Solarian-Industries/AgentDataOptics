@@ -71,7 +71,7 @@ namespace ADO_NS
 
 			auto InspectStaticMeshComp = [&](UStaticMeshComponent* SMC, const FString& OwnerLabel, bool bIsOnTargetActor)
 			{
-				if (!SMC || !SMC->IsRegistered() || !SMC->IsVisible() || SMC->bHiddenInGame || SMC->IsEditorOnly()) return;
+				if (!SMC || !SMC->GetStaticMesh() || !SMC->IsRegistered() || !SMC->IsVisible() || SMC->bHiddenInGame || SMC->IsEditorOnly()) return;
 				if (SMC->ComponentHasTag(TEXT("ADO_Ignore"))) return;
 
 				if (!bIsOnTargetActor)
@@ -117,7 +117,10 @@ namespace ADO_NS
 			for (TActorIterator<AActor> It(TargetActor->GetWorld()); It; ++It)
 			{
 				AActor* Other = *It;
-				if (!Other || Other == TargetActor || Other->IsHiddenEd()) continue;
+				if (!Other || Other == TargetActor || Other->IsHidden()) continue;
+#if WITH_EDITOR
+				if (Other->IsHiddenEd()) continue;
+#endif
 				TArray<UStaticMeshComponent*> OtherComps;
 				Other->GetComponents<UStaticMeshComponent>(OtherComps);
 				for (UStaticMeshComponent* SMC : OtherComps)
@@ -243,6 +246,7 @@ namespace ADO_NS
 
 		FAovFrame StripAov;
 		FAovFrame WorstAov;
+		int32 StripViewIdx = INDEX_NONE;
 		int32 WorstViewIdx = 0;
 		float WorstViewScore = -1.0f;
 		int32 TotalFgCount = 0;
@@ -377,22 +381,24 @@ namespace ADO_NS
 			Report.GrazingFresnelGlareRatio = FMath::Max(Report.GrazingFresnelGlareRatio, ViewGlare);
 			++Report.EvaluatedViewCount;
 
-			const float ViewScore = ViewGlare * 2.0f + Stats.HdrClippedRatio * 3.0f + Stats.DarkCoalRatio + Stats.BlownWhiteRatio +
+			const float ViewScore = ViewGlare * 2.0f + Stats.HdrClippedRatio * 3.0f + ViewInfClipRatio * 3.0f +
+				(MaxAllowedCrushedBlackRatio < 1.0f ? ViewCrushed * 3.0f : 0.0f) +
+				Stats.DarkCoalRatio + Stats.BlownWhiteRatio +
 				(Stats.bFallbackDetected ? 10.0f : 0.0f) + (ViewNanCount > 0 ? (20.0f + static_cast<float>(ViewNanCount) * 0.01f) : 0.0f);
+			if (StripAov.Width == 0)
+			{
+				StripAov = Aov;
+				StripViewIdx = v;
+			}
 			if (ViewScore > WorstViewScore)
 			{
 				WorstViewScore = ViewScore;
 				WorstViewIdx = v;
 				Report.WorstViewName = Views[v].Name;
-				if (v > 0)
+				if (v != StripViewIdx)
 				{
-					WorstAov = Aov;
+					WorstAov = MoveTemp(Aov);
 				}
-			}
-
-			if (v == 0)
-			{
-				StripAov = MoveTemp(Aov);
 			}
 		}
 
@@ -427,22 +433,25 @@ namespace ADO_NS
 
 		Report.bPassed = (Report.EvaluatedViewCount == 4 && TotalFgCount > 0 && Report.FailureCode.IsEmpty());
 
-		if (!OptionalDiagnosticStripPngPath.IsEmpty() && StripAov.Width > 0)
+		if (!OptionalDiagnosticStripPngPath.IsEmpty())
 		{
-			const FString Footer = FString::Printf(
-				TEXT("LUMEN LOOKDEV (%dV, WORST=%s): %s | LUM=%.2f COAL=%.1f%% SNOW=%.1f%% CLIP=%.1f%% GLARE=%.1f%% NAN=%d DR=%.1fEV"),
-				Report.EvaluatedViewCount, *Report.WorstViewName, Report.bPassed ? TEXT("PASS") : *Report.FailureCode,
-				Report.MeanBaseColorLuminance, Report.DarkCoalRatio * 100.0f, Report.BlownSnowRatio * 100.0f,
-				Report.HdrClippedHighlightRatio * 100.0f, Report.GrazingFresnelGlareRatio * 100.0f,
-				Report.NanOrInfPixelCount, Report.EstimatedDynamicRangeStops);
-			if (ComposeDiagnosticStripPng(
-				OptionalDiagnosticStripPngPath, StripAov, Geoms.Num() > 0 ? Geoms[0] : nullptr,
-				nullptr, nullptr, nullptr, nullptr, Report.bFallbackMaterialDetected, Footer))
+			if (StripAov.Width > 0)
 			{
-				Report.DiagnosticStripPngPath = FPaths::ConvertRelativePathToFull(OptionalDiagnosticStripPngPath);
+				const FString Footer = FString::Printf(
+					TEXT("LUMEN LOOKDEV (%dV, WORST=%s): %s | LUM=%.2f COAL=%.1f%% SNOW=%.1f%% CLIP=%.1f%% GLARE=%.1f%% NAN=%d DR=%.1fEV"),
+					Report.EvaluatedViewCount, *Report.WorstViewName, Report.bPassed ? TEXT("PASS") : *Report.FailureCode,
+					Report.MeanBaseColorLuminance, Report.DarkCoalRatio * 100.0f, Report.BlownSnowRatio * 100.0f,
+					Report.HdrClippedHighlightRatio * 100.0f, Report.GrazingFresnelGlareRatio * 100.0f,
+					Report.NanOrInfPixelCount, Report.EstimatedDynamicRangeStops);
+				if (ComposeDiagnosticStripPng(
+					OptionalDiagnosticStripPngPath, StripAov, Geoms.Num() > 0 ? Geoms[0] : nullptr,
+					nullptr, nullptr, nullptr, nullptr, Report.bFallbackMaterialDetected, Footer))
+				{
+					Report.DiagnosticStripPngPath = FPaths::ConvertRelativePathToFull(OptionalDiagnosticStripPngPath);
+				}
 			}
 
-			if (!Report.bPassed && WorstViewIdx > 0 && WorstAov.Width > 0)
+			if (!Report.bPassed && WorstViewIdx != StripViewIdx && WorstAov.Width > 0)
 			{
 				const FString BaseDir = FPaths::GetPath(OptionalDiagnosticStripPngPath);
 				const FString BaseStem = FPaths::GetBaseFilename(OptionalDiagnosticStripPngPath);

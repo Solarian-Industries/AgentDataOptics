@@ -7,10 +7,12 @@
 #include "ADO/ADO_PngStrip.h"
 #include "ADO/ADO_RhiGuards.h"
 
+#include "Components/InstancedStaticMeshComponent.h"
 #include "Engine/World.h"
 #include "EngineUtils.h"
 #include "GameFramework/Actor.h"
 #include "GeometryCollection/GeometryCollectionComponent.h"
+#include "GeometryCollection/GeometryCollectionExternalRenderInterface.h"
 #include "GeometryCollection/GeometryCollectionObject.h"
 #include "Materials/Material.h"
 #include "Materials/MaterialInterface.h"
@@ -98,7 +100,11 @@ namespace ADO_NS
 		{
 			if (!IntactGeom.ValidSectionVertexMask.IsValidIndex(iv) || IntactGeom.ValidSectionVertexMask[iv])
 			{
-				Bounds += IntactGeom.WorldPositions[iv];
+				const FVector& WP = IntactGeom.WorldPositions[iv];
+				if (!WP.ContainsNaN())
+				{
+					Bounds += WP;
+				}
 			}
 		}
 		const FVector Center = Bounds.IsValid ? Bounds.GetCenter() : GCComp->GetComponentLocation();
@@ -109,8 +115,9 @@ namespace ADO_NS
 		const FRotator CamRot = (Center - CamLoc).Rotation();
 
 		// UE 5.9 UGeometryCollectionComponent renders RootProxy & intact/broken meshes through
-		// UGeometryCollectionISMPoolRenderer -> child UISMPoolComponent -> UInstancedStaticMeshComponents (or ISMPoolActor).
-		// Include all child/pool primitive components in ShowOnlyList so the custom renderer is never hidden!
+		// UGeometryCollectionISMPoolRenderer -> UISMPoolComponent -> UInstancedStaticMeshComponents (or AISMPoolActor).
+		// Include only GCComp, its attached children, and UInstancedStaticMeshComponents belonging to GCComp's ISMPool
+		// renderer / per-level AISMPoolActor so unrelated sibling components on Owner never pollute the capture!
 		auto CollectGcRenderComponents = [&]() -> TArray<UPrimitiveComponent*>
 		{
 			TArray<UPrimitiveComponent*> Comps;
@@ -124,19 +131,24 @@ namespace ADO_NS
 					Comps.AddUnique(Prim);
 				}
 			}
+			UObject* CustomRendererObj = Cast<UObject>(GCComp->GetCustomRenderer());
 			if (AActor* Owner = GCComp->GetOwner())
 			{
-				TInlineComponentArray<UPrimitiveComponent*> OwnerPrims(Owner);
-				for (UPrimitiveComponent* Prim : OwnerPrims)
+				TInlineComponentArray<UInstancedStaticMeshComponent*> OwnerIsms(Owner);
+				for (UInstancedStaticMeshComponent* Ism : OwnerIsms)
 				{
-					if (Prim && Prim->IsVisible()) Comps.AddUnique(Prim);
+					if (!Ism || !Ism->IsVisible()) continue;
+					if (Ism->IsIn(GCComp) || (CustomRendererObj && Ism->IsIn(CustomRendererObj)))
+					{
+						Comps.AddUnique(Ism);
+					}
 				}
 			}
 			if (EvalWorld)
 			{
-				// UE 5.9 UGeometryCollectionISMPoolRenderer hosts its ISMCs on a per-level AISMPoolActor (both in
-				// transient PreviewScenes and in live Editor/PIE levels!). Always include ISMPool actors in the
-				// component's level; restrict the broader GeometryCollection actor match to isolated TransientScene.
+				// UE 5.9 UGeometryCollectionISMPoolRenderer hosts game-world ISMCs on a per-level AISMPoolActor.
+				// Include visible UInstancedStaticMeshComponents from ISMPool actors in GCComp's level;
+				// restrict broader GeometryCollection actor match to isolated TransientScene.
 				ULevel* CompLevel = GCComp->GetComponentLevel();
 				for (TActorIterator<AActor> It(EvalWorld); It; ++It)
 				{
@@ -145,7 +157,15 @@ namespace ADO_NS
 					const FString ClsName = Act->GetClass()->GetName();
 					const bool bIsIsmPool = ClsName.Contains(TEXT("ISMPool")) && (!CompLevel || Act->GetLevel() == CompLevel);
 					const bool bIsTransientGc = TransientScene.IsValid() && ClsName.Contains(TEXT("GeometryCollection"));
-					if (bIsIsmPool || bIsTransientGc)
+					if (bIsIsmPool)
+					{
+						TInlineComponentArray<UInstancedStaticMeshComponent*> PoolIsms(Act);
+						for (UInstancedStaticMeshComponent* Ism : PoolIsms)
+						{
+							if (Ism && Ism->IsVisible()) Comps.AddUnique(Ism);
+						}
+					}
+					else if (bIsTransientGc)
 					{
 						TInlineComponentArray<UPrimitiveComponent*> PoolPrims(Act);
 						for (UPrimitiveComponent* Prim : PoolPrims)
@@ -206,10 +226,18 @@ namespace ADO_NS
 		{
 			return FMath::IsFinite(Val) && Val > 0.5f && Val < MaxFgD;
 		};
+		int32 IntactFgCount = 0;
+		int32 WokenFgCount = 0;
 		int32 PopSamples = 0;
 		double PopSumMm = 0.0;
 		if (IntactAov.DepthPixels.Num() == SafeRes * SafeRes && WokenAov.DepthPixels.Num() == SafeRes * SafeRes)
 		{
+			const int32 TotalPx = SafeRes * SafeRes;
+			for (int32 i = 0; i < TotalPx; ++i)
+			{
+				if (IsValidGcFg(IntactAov.DepthPixels[i].R)) ++IntactFgCount;
+				if (IsValidGcFg(WokenAov.DepthPixels[i].R)) ++WokenFgCount;
+			}
 			for (int32 y = 2; y < SafeRes - 2; ++y)
 			{
 				for (int32 x = 2; x < SafeRes - 2; ++x)
@@ -266,15 +294,34 @@ namespace ADO_NS
 			}
 		}
 
-		Report.bSuccess = (IntactGeom.WorldPositions.Num() > 0 && bCapturedBothAovs);
-		Report.SummaryLog = FString::Printf(
-			TEXT("[AgentDataOptics — Destructible] %s (RHI=%s) | IntactPinholes=%d ProxyToGCPop=%.2fmm InternalFaceFallback=%s DispersionSpan=%.1fcm"),
-			*TargetGeometryCollectionOrComponent->GetName(),
-			Report.bUsedHardwareRhi ? TEXT("GPU") : TEXT("CPU"),
-			Report.IntactRootProxyPinholePixels,
-			Report.RootProxyToCollectionSurfacePopMm,
-			Report.bInternalFractureFaceFallbackDetected ? TEXT("YES") : TEXT("NO"),
-			Report.FracturedShardDispersionSpanCm);
+		const bool bHasBothFg = (IntactFgCount > 0 && WokenFgCount > 0);
+		Report.bSuccess = (IntactGeom.WorldPositions.Num() > 0 && bCapturedBothAovs && bHasBothFg);
+		if (bCapturedBothAovs && !bHasBothFg)
+		{
+			Report.SummaryLog = FString::Printf(
+				TEXT("[AgentDataOptics — Destructible] %s (RHI=%s) FAILED: Pass rendered zero foreground pixels (IntactFgPx=%d, WokenFgPx=%d) | IntactPinholes=%d ProxyToGCPop=%.2fmm InternalFaceFallback=%s DispersionSpan=%.1fcm"),
+				*TargetGeometryCollectionOrComponent->GetName(),
+				Report.bUsedHardwareRhi ? TEXT("GPU") : TEXT("CPU"),
+				IntactFgCount,
+				WokenFgCount,
+				Report.IntactRootProxyPinholePixels,
+				Report.RootProxyToCollectionSurfacePopMm,
+				Report.bInternalFractureFaceFallbackDetected ? TEXT("YES") : TEXT("NO"),
+				Report.FracturedShardDispersionSpanCm);
+		}
+		else
+		{
+			Report.SummaryLog = FString::Printf(
+				TEXT("[AgentDataOptics — Destructible] %s (RHI=%s) | IntactFgPx=%d WokenFgPx=%d | IntactPinholes=%d ProxyToGCPop=%.2fmm InternalFaceFallback=%s DispersionSpan=%.1fcm"),
+				*TargetGeometryCollectionOrComponent->GetName(),
+				Report.bUsedHardwareRhi ? TEXT("GPU") : TEXT("CPU"),
+				IntactFgCount,
+				WokenFgCount,
+				Report.IntactRootProxyPinholePixels,
+				Report.RootProxyToCollectionSurfacePopMm,
+				Report.bInternalFractureFaceFallbackDetected ? TEXT("YES") : TEXT("NO"),
+				Report.FracturedShardDispersionSpanCm);
+		}
 
 		return Report;
 	}

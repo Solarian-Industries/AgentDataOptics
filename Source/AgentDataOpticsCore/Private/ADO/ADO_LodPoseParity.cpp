@@ -80,17 +80,26 @@ namespace ADO_NS
 			PRAGMA_ENABLE_DEPRECATION_WARNINGS
 		}
 
-		static void NeutralizeLodAutoReductionIfActive(USkeletalMesh* SkelMesh, int32 LodIdx)
+		static bool NeutralizeLodAutoReductionIfActive(USkeletalMesh* SkelMesh, int32 LodIdx)
 		{
-			if (!SkelMesh || LodIdx < 1 || !SkelMesh->IsReductionActive(LodIdx)) return;
+			if (!SkelMesh || LodIdx < 0 || !SkelMesh->IsReductionActive(LodIdx)) return false;
 			if (FSkeletalMeshLODInfo* LodInfo = SkelMesh->GetLODInfo(LodIdx))
 			{
 				LodInfo->bHasBeenSimplified = false;
 				LodInfo->ReductionSettings.BaseLOD = LodIdx;
+				LodInfo->ReductionSettings.TerminationCriterion = SMTC_NumOfTriangles;
 				LodInfo->ReductionSettings.NumOfTrianglesPercentage = 1.0f;
 				LodInfo->ReductionSettings.NumOfVertPercentage = 1.0f;
+				LodInfo->ReductionSettings.MaxNumOfTriangles = MAX_uint32;
+				LodInfo->ReductionSettings.MaxNumOfVerts = MAX_uint32;
+#if WITH_EDITORONLY_DATA
+				LodInfo->ReductionSettings.MaxNumOfTrianglesPercentage = MAX_uint32;
+				LodInfo->ReductionSettings.MaxNumOfVertsPercentage = MAX_uint32;
+#endif
 				LodInfo->ReductionSettings.MaxDeviationPercentage = 0.0f;
+				return true;
 			}
+			return false;
 		}
 
 		static int32 CountBoneWeightedVerticesInLod(USkeletalMesh* SkelMesh, int32 LodIdx, int32 BoneIndex)
@@ -177,7 +186,8 @@ namespace ADO_NS
 			// Collect self + ancestor bone names (removing any ancestor strips all descendants in UE)
 			TArray<FName, TInlineAllocator<16>> ChainNames;
 			ChainNames.Add(BoneName);
-			int32 CurIdx = RefSkel.FindBoneIndex(BoneName);
+			const int32 TargetBoneIdx = RefSkel.FindBoneIndex(BoneName);
+			int32 CurIdx = TargetBoneIdx;
 			while (CurIdx != INDEX_NONE)
 			{
 				const int32 ParentIdx = RefSkel.GetParentIndex(CurIdx);
@@ -220,9 +230,15 @@ namespace ADO_NS
 							}
 						}
 					}
-					else if (Group.BoneFilterActionOption == EBoneFilterActionOption::Keep && Group.BoneList.Num() > 0)
+					else if (Group.BoneFilterActionOption == EBoneFilterActionOption::Keep)
 					{
-						// Keep mode: bone survives only if self (with !bExcludeSelf) or an ancestor is kept, or a descendant is kept
+						// Root bone (index 0) is never stripped.
+						if (TargetBoneIdx == 0)
+						{
+							return false;
+						}
+						// Keep mode: BoneName survives iff directly listed with !bExcludeSelf OR it is an ancestor of a kept Filter.BoneName
+						// (matches USkeletalMeshLODSettings::SetLODSettingsToMesh in UE 5.9).
 						bool bKept = false;
 						for (const FBoneFilter& Filter : Group.BoneList)
 						{
@@ -231,18 +247,10 @@ namespace ADO_NS
 								bKept = true;
 								break;
 							}
-							for (int32 c = 1; c < ChainNames.Num(); ++c)
-							{
-								if (Filter.BoneName == ChainNames[c])
-								{
-									bKept = true;
-									break;
-								}
-							}
-							if (bKept) break;
-							// Keeping a descendant also keeps its required ancestor chain
+							// Keeping a descendant (even with bExcludeSelf) keeps its required ancestor chain
 							int32 DescIdx = RefSkel.FindBoneIndex(Filter.BoneName);
-							while (DescIdx != INDEX_NONE)
+							int32 Safety = 0;
+							while (DescIdx != INDEX_NONE && Safety++ < 1024)
 							{
 								const int32 PIdx = RefSkel.GetParentIndex(DescIdx);
 								if (PIdx == INDEX_NONE || PIdx == DescIdx) break;
@@ -349,6 +357,16 @@ namespace ADO_NS
 			}
 		}
 
+		if (AuditBones.IsEmpty())
+		{
+			Report.bPassed = false;
+			Report.FailureCodes.AddUnique(TEXT("LOD_PARITY_NO_AUDITED_BONES"));
+			Report.SummaryLog = FString::Printf(
+				TEXT("[AgentDataOptics — LodPoseParity] FAIL (%s): No requested or fallback corrective bones exist on skeleton."),
+				*Report.MeshName);
+			return Report;
+		}
+
 		// Save original component state (and owner LODSync state) so audit is 100% read-only and non-destructive
 		const int32 OrigRawForcedLod = LodParityDetail::GetRawForcedLodModel(TargetComponent);
 		const int32 OrigPredictedLod = TargetComponent->GetPredictedLODLevel();
@@ -366,6 +384,7 @@ namespace ADO_NS
 		const EVisibilityBasedAnimTickOption OrigVisTick = TargetComponent->VisibilityBasedAnimTickOption;
 		const bool bOrigUpdateAnimInEditor = TargetComponent->GetUpdateAnimationInEditor();
 		const bool bOrigDisablePostProcess = TargetComponent->GetDisablePostProcessBlueprint();
+		const bool bOrigEnableURO = TargetComponent->bEnableUpdateRateOptimizations;
 		ULODSyncComponent* OwnerLodSync = TargetComponent->GetOwner() ? TargetComponent->GetOwner()->FindComponentByClass<ULODSyncComponent>() : nullptr;
 		const int32 OrigLodSyncForced = OwnerLodSync ? OwnerLodSync->ForcedLOD : -1;
 
@@ -378,6 +397,7 @@ namespace ADO_NS
 			TargetComponent->VisibilityBasedAnimTickOption = OrigVisTick;
 			TargetComponent->SetUpdateAnimationInEditor(bOrigUpdateAnimInEditor);
 			TargetComponent->SetDisablePostProcessBlueprint(bOrigDisablePostProcess);
+			TargetComponent->bEnableUpdateRateOptimizations = bOrigEnableURO;
 			if (OptionalAnimationAsset)
 			{
 				if (OrigAnimMode == EAnimationMode::AnimationSingleNode)
@@ -433,6 +453,7 @@ namespace ADO_NS
 		TargetComponent->VisibilityBasedAnimTickOption = EVisibilityBasedAnimTickOption::AlwaysTickPoseAndRefreshBones;
 		TargetComponent->SetUpdateAnimationInEditor(true);
 		TargetComponent->SetDisablePostProcessBlueprint(false);
+		TargetComponent->bEnableUpdateRateOptimizations = false;
 
 		auto EvaluateAtLod = [&](int32 LodIdx)
 		{
@@ -464,6 +485,7 @@ namespace ADO_NS
 		// Warm up LOD 0 first so LOD 0 isn't stale from any prior frame
 		EvaluateAtLod(0);
 
+		TMap<FName, bool> Lod0Present;
 		TMap<FName, FVector> Lod0RelPosCm;
 		TMap<FName, int32> Lod0WeightCounts;
 
@@ -494,29 +516,34 @@ namespace ADO_NS
 
 				if (LodIdx == 0)
 				{
+					Lod0Present.Add(BoneName, Sample.bBonePresentInLod);
 					Lod0RelPosCm.Add(BoneName, Sample.RelativePosToRefBoneCm);
 					Lod0WeightCounts.Add(BoneName, Sample.WeightedVertexCountInLod);
 				}
 				else
 				{
+					const bool bPresentAtLod0 = Lod0Present.FindRef(BoneName);
 					const FVector BaseRel = Lod0RelPosCm.FindRef(BoneName);
 					const int32 Lod0Weights = Lod0WeightCounts.FindRef(BoneName);
 
 					if (!Sample.bBonePresentInLod)
 					{
-						Report.StrippedBoneNames.AddUnique(FString::Printf(TEXT("%s@LOD%d"), *Sample.BoneName, LodIdx));
-						Report.FailureCodes.AddUnique(TEXT("SKELETAL_LOD_BONE_STRIPPED"));
-						if (LodParityDetail::IsPectoralBoneName(BoneName))
+						if (bPresentAtLod0)
 						{
-							Report.FailureCodes.AddUnique(TEXT("METAHUMAN_BREAST_LOD_WEIGHTS_DROPPED"));
-						}
-						if (Report.WorstLodIndex == 0)
-						{
-							Report.WorstLodIndex = LodIdx;
-							Report.WorstBoneName = Sample.BoneName;
+							Report.StrippedBoneNames.AddUnique(FString::Printf(TEXT("%s@LOD%d"), *Sample.BoneName, LodIdx));
+							Report.FailureCodes.AddUnique(TEXT("SKELETAL_LOD_BONE_STRIPPED"));
+							if (LodParityDetail::IsPectoralBoneName(BoneName))
+							{
+								Report.FailureCodes.AddUnique(TEXT("METAHUMAN_BREAST_LOD_WEIGHTS_DROPPED"));
+							}
+							if (Report.WorstLodIndex == 0)
+							{
+								Report.WorstLodIndex = LodIdx;
+								Report.WorstBoneName = Sample.BoneName;
+							}
 						}
 					}
-					else
+					else if (bPresentAtLod0)
 					{
 						const FVector DiffCm = Sample.RelativePosToRefBoneCm - BaseRel;
 						Sample.DeltaVsLod0Mm = static_cast<float>(DiffCm.Size() * 10.0);
@@ -695,8 +722,16 @@ namespace ADO_NS
 						}
 					}
 
-					LodSync->Modify();
 					bool bPatchedThisSync = false;
+					bool bCalledLodSyncModify = false;
+					auto EnsureLodSyncModify = [&]()
+					{
+						if (!bCalledLodSyncModify)
+						{
+							LodSync->Modify();
+							bCalledLodSyncModify = true;
+						}
+					};
 					FLODMappingData* ExistingMapping = LodSync->CustomLODMapping.Find(BodySyncKey);
 					if (ExistingMapping && ExistingMapping->Mapping.Num() > 0)
 					{
@@ -704,6 +739,7 @@ namespace ADO_NS
 						{
 							if (Elem > 1)
 							{
+								EnsureLodSyncModify();
 								Elem = 1;
 								bPatchedThisSync = true;
 							}
@@ -711,6 +747,7 @@ namespace ADO_NS
 					}
 					else
 					{
+						EnsureLodSyncModify();
 						FLODMappingData NewData;
 						const int32 TotalGlobalLods = (LodSync->NumLODs > 0) ? LodSync->NumLODs : FMath::Max(8, NumLods * 2);
 						NewData.Mapping.SetNum(TotalGlobalLods);
@@ -722,6 +759,47 @@ namespace ADO_NS
 						LodSync->CustomLODMapping.Add(BodySyncKey, MoveTemp(NewData));
 						bPatchedThisSync = true;
 					}
+
+					// When Body's mapping is clamped to <= 1 (e.g. [0,0,1,1,1,1,1,1]), ULODSyncComponent builds
+					// InverseMapping[1] = 7. If Body remains ESyncOption::Drive while another Drive component (e.g., Face)
+					// exists, Body hitting LOD 1 would hijack global LOD straight to 7! Demote Body to Passive.
+					bool bBodyMappingClamped = bPatchedThisSync;
+					if (!bBodyMappingClamped && ExistingMapping && ExistingMapping->Mapping.Num() > 2)
+					{
+						int32 CountOfOne = 0;
+						bool bAllLeOne = true;
+						for (int32 Elem : ExistingMapping->Mapping)
+						{
+							if (Elem > 1) { bAllLeOne = false; break; }
+							if (Elem == 1) ++CountOfOne;
+						}
+						bBodyMappingClamped = (bAllLeOne && CountOfOne >= 2);
+					}
+					if (bBodyMappingClamped)
+					{
+						bool bHasOtherDriver = false;
+						for (const FComponentSync& CS : LodSync->ComponentsToSync)
+						{
+							if (CS.Name != BodySyncKey && CS.SyncOption == ESyncOption::Drive)
+							{
+								bHasOtherDriver = true;
+								break;
+							}
+						}
+						if (bHasOtherDriver)
+						{
+							for (FComponentSync& CS : LodSync->ComponentsToSync)
+							{
+								if (CS.Name == BodySyncKey && CS.SyncOption == ESyncOption::Drive)
+								{
+									EnsureLodSyncModify();
+									CS.SyncOption = ESyncOption::Passive;
+									bPatchedThisSync = true;
+								}
+							}
+						}
+					}
+
 					if (bPatchedThisSync)
 					{
 						Report.bPatchedLodSyncMapping = true;
@@ -751,15 +829,28 @@ namespace ADO_NS
 			}
 		}
 
-		// 2. Remove pectoral / latissimus corrective bones from BonesToRemove across LOD 1..N-1 on a clean local LODSettings subobject.
-		//    NOTE: USkeletalMesh::SetLODSettings() overwrites LODInfo->BonesToRemove from LODSettings->BoneList AND wipes BakePose,
-		//    and UE 5.9's SetLODSettingsFromMesh() appends without resetting — so we strip LODInfo->BonesToRemove first, snapshot
-		//    BakePose/BakePoseOverride, populate a fresh subobject NewObject<USkeletalMeshLODSettings>(SkelMesh), call SetLODSettings,
-		//    and restore BakePose/BakePoseOverride!
+		// 2. Remove pectoral / latissimus corrective bones AND their full ancestor chains from BonesToRemove across LOD 1..N-1.
+		//    NOTE: Local LODSettings cloning/syncing runs AFTER Step 3 so ReductionSettings neutralized during weight transfer
+		//    are never stale inside FreshSettings->LODGroups!
+		bool bAnyProtectedRemovedInSettings = false;
 		if (bRestorePectoralBonesInLodSettings && bCanMutateMesh)
 		{
-			SkelMesh->Modify();
-			bool bAnyProtectedRemovedInSettings = false;
+			TSet<FName> ProtectedBonesAndAncestors;
+			for (const FName& Protected : ProtectedBones)
+			{
+				ProtectedBonesAndAncestors.Add(Protected);
+				int32 CurIdx = RefSkel.FindBoneIndex(Protected);
+				int32 Safety = 0;
+				while (CurIdx != INDEX_NONE && Safety++ < 1024)
+				{
+					ProtectedBonesAndAncestors.Add(RefSkel.GetBoneName(CurIdx));
+					const int32 ParentIdx = RefSkel.GetParentIndex(CurIdx);
+					if (ParentIdx == INDEX_NONE || ParentIdx == CurIdx) break;
+					CurIdx = ParentIdx;
+				}
+			}
+
+			bool bCalledStep2Modify = false;
 			for (int32 LodIdx = 1; LodIdx < NumLods; ++LodIdx)
 			{
 				for (const FName& Protected : ProtectedBones)
@@ -772,58 +863,26 @@ namespace ADO_NS
 				}
 				if (FSkeletalMeshLODInfo* LodInfo = SkelMesh->GetLODInfo(LodIdx))
 				{
-					const int32 Removed = LodInfo->BonesToRemove.RemoveAll([&](const FBoneReference& Ref)
+					const bool bHasAnyToRemove = LodInfo->BonesToRemove.ContainsByPredicate([&](const FBoneReference& Ref)
 					{
-						for (const FName& Protected : ProtectedBones)
-						{
-							if (Ref.BoneName == Protected) return true;
-						}
-						return false;
+						return ProtectedBonesAndAncestors.Contains(Ref.BoneName);
 					});
-					if (Removed > 0)
+					if (bHasAnyToRemove)
 					{
-						Report.RestoredBonesInLodInfoCount += Removed;
-						bModifiedMesh = true;
-					}
-				}
-			}
-
-			// Never mutate shared /MetaHumanCharacter/ or /Engine/ LODSettings templates; construct a fresh local
-			// subobject USkeletalMeshLODSettings owned by SkelMesh (avoids multi-asset .uasset pollution & double save).
-			if (SkelMesh->GetLODSettings() != nullptr)
-			{
-				if (bAnyProtectedRemovedInSettings || Report.RestoredBonesInLodInfoCount > 0 || Report.bClampedHigherLodScreenSizes)
-				{
-					TArray<TObjectPtr<UAnimSequence>> SavedBakePoses;
-					TArray<TObjectPtr<UAnimSequence>> SavedBakePoseOverrides;
-					SavedBakePoses.SetNum(NumLods);
-					SavedBakePoseOverrides.SetNum(NumLods);
-					for (int32 LodIdx = 0; LodIdx < NumLods; ++LodIdx)
-					{
-						if (const FSkeletalMeshLODInfo* LI = SkelMesh->GetLODInfo(LodIdx))
+						if (!bCalledStep2Modify)
 						{
-							SavedBakePoses[LodIdx] = LI->BakePose;
-							SavedBakePoseOverrides[LodIdx] = LI->BakePoseOverride;
+							SkelMesh->Modify();
+							bCalledStep2Modify = true;
 						}
-					}
-
-					const FName LocalName = MakeUniqueObjectName(SkelMesh, USkeletalMeshLODSettings::StaticClass(), FName(*(SkelMesh->GetName() + TEXT("_LODSettings_ADOPecParity"))));
-					USkeletalMeshLODSettings* FreshSettings = NewObject<USkeletalMeshLODSettings>(SkelMesh, LocalName, RF_Transactional);
-					if (FreshSettings)
-					{
-						FreshSettings->Modify();
-						FreshSettings->SetLODSettingsFromMesh(SkelMesh);
-						SkelMesh->SetLODSettings(FreshSettings);
-						for (int32 LodIdx = 0; LodIdx < NumLods; ++LodIdx)
+						const int32 Removed = LodInfo->BonesToRemove.RemoveAll([&](const FBoneReference& Ref)
 						{
-							if (FSkeletalMeshLODInfo* LI = SkelMesh->GetLODInfo(LodIdx))
-							{
-								LI->BakePose = SavedBakePoses[LodIdx];
-								LI->BakePoseOverride = SavedBakePoseOverrides[LodIdx];
-							}
+							return ProtectedBonesAndAncestors.Contains(Ref.BoneName);
+						});
+						if (Removed > 0)
+						{
+							Report.RestoredBonesInLodInfoCount += Removed;
+							bModifiedMesh = true;
 						}
-						Report.bClonedLocalLodSettings = true;
-						bModifiedMesh = true;
 					}
 				}
 			}
@@ -832,6 +891,7 @@ namespace ADO_NS
 		// 3. Transfer LOD 0 pectoral skin weights onto LOD 1..N-1 FMeshDescription vertices
 		//    Matches against ALL LOD 0 vertices (spatial hash + normal alignment) and transfers ONLY when the
 		//    true nearest LOD 0 vertex carries pectoral/latissimus weight — preventing arm/armpit/ribcage webbing!
+		bool bAnyReductionNeutralized = false;
 		if (bTransferLod0PectoralSkinWeights && bCanMutateMesh && !PectoralBoneIndices.IsEmpty() && SkelMesh->HasMeshDescription(0))
 		{
 			const FMeshDescription* Lod0MD = SkelMesh->GetMeshDescription(0);
@@ -939,6 +999,7 @@ namespace ADO_NS
 						if (!LodPos.IsValid() || !LodVSW.IsValid()) continue;
 
 						int32 UpdatedThisLod = 0;
+						bool bCalledLodModify = false;
 						for (const FVertexID VID : LodMD->Vertices().GetElementIDs())
 						{
 							const FVector P(LodPos[VID]);
@@ -991,6 +1052,11 @@ namespace ADO_NS
 							}
 							if (BestSrcIdx != INDEX_NONE && AllLod0Verts[BestSrcIdx].bHasPec)
 							{
+								if (!bCalledLodModify)
+								{
+									SkelMesh->Modify();
+									bCalledLodModify = true;
+								}
 								LodVSW.Set(VID, AllLod0Verts[BestSrcIdx].Weights);
 								++UpdatedThisLod;
 							}
@@ -998,14 +1064,58 @@ namespace ADO_NS
 
 						if (UpdatedThisLod > 0)
 						{
-							SkelMesh->Modify();
-							LodParityDetail::NeutralizeLodAutoReductionIfActive(SkelMesh, LodIdx);
+							if (LodParityDetail::NeutralizeLodAutoReductionIfActive(SkelMesh, LodIdx))
+							{
+								bAnyReductionNeutralized = true;
+							}
 							SkelMesh->CommitMeshDescription(LodIdx);
 							++Report.TransferredSkinWeightLodCount;
 							Report.TransferredSkinWeightVertexCount += UpdatedThisLod;
 							bModifiedMesh = true;
 						}
 					}
+				}
+			}
+		}
+
+		// 4. Clone/sync a mesh-local USkeletalMeshLODSettings subobject AFTER Step 3 so cleaned BonesToRemove,
+		//    clamped ScreenSize thresholds, AND neutralized ReductionSettings are all captured cleanly without
+		//    mutating shared /MetaHumanCharacter/ or /Engine/ LODSettings templates.
+		if (bCanMutateMesh && SkelMesh->GetLODSettings() != nullptr)
+		{
+			if (bAnyProtectedRemovedInSettings || Report.RestoredBonesInLodInfoCount > 0 || Report.bClampedHigherLodScreenSizes || bAnyReductionNeutralized)
+			{
+				TArray<TObjectPtr<UAnimSequence>> SavedBakePoses;
+				TArray<TObjectPtr<UAnimSequence>> SavedBakePoseOverrides;
+				SavedBakePoses.SetNum(NumLods);
+				SavedBakePoseOverrides.SetNum(NumLods);
+				for (int32 LodIdx = 0; LodIdx < NumLods; ++LodIdx)
+				{
+					if (const FSkeletalMeshLODInfo* LI = SkelMesh->GetLODInfo(LodIdx))
+					{
+						SavedBakePoses[LodIdx] = LI->BakePose;
+						SavedBakePoseOverrides[LodIdx] = LI->BakePoseOverride;
+					}
+				}
+
+				SkelMesh->Modify();
+				const FName LocalName = MakeUniqueObjectName(SkelMesh, USkeletalMeshLODSettings::StaticClass(), FName(*(SkelMesh->GetName() + TEXT("_LODSettings_ADOPecParity"))));
+				USkeletalMeshLODSettings* FreshSettings = NewObject<USkeletalMeshLODSettings>(SkelMesh, LocalName, RF_Transactional);
+				if (FreshSettings)
+				{
+					FreshSettings->Modify();
+					FreshSettings->SetLODSettingsFromMesh(SkelMesh);
+					SkelMesh->SetLODSettings(FreshSettings);
+					for (int32 LodIdx = 0; LodIdx < NumLods; ++LodIdx)
+					{
+						if (FSkeletalMeshLODInfo* LI = SkelMesh->GetLODInfo(LodIdx))
+						{
+							LI->BakePose = SavedBakePoses[LodIdx];
+							LI->BakePoseOverride = SavedBakePoseOverrides[LodIdx];
+						}
+					}
+					Report.bClonedLocalLodSettings = true;
+					bModifiedMesh = true;
 				}
 			}
 		}

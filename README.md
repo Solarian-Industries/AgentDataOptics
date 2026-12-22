@@ -87,7 +87,7 @@ An AI agent connecting through **Unreal Engine 5.9's native MCP server (`Toolset
 While `AgentDataOptics` has **zero** runtime Python or ML dependencies, `UAgentDataOpticsSubsystem` also exposes three optional Editor bridge `UFUNCTION`s for teams pairing UE with [GameAssetPipeline](https://github.com/BrianCLowe/GameAssetPipeline):
 - `RunExternalLearnedCharacterOptics(...)` — invokes `scripts/data_optics.py character` (optional Tier-2 InsightFace + MediaPipe + DSINE + DINOv2 + Aesthetic) and parses the structured JSON report.
 - `BuildBlindCriticPacket(...)` — invokes `scripts/blind_critic.py --backend packet` to strip all pass/fail banners and build a zero-bias inspection packet.
-- `RouteDataOpticsEscalation(...)` — invokes `scripts/blind_critic.py route` to enforce the `SHIP` / `FIX` / `REGEN` / `BLIND_CRITIC_REQUIRED` decision router (including the 2-iteration "Stop Polishing Garbage" cap).
+- `RouteDataOpticsEscalation(...)` — invokes `scripts/blind_critic.py route` to enforce the `SHIP` / `FIX_DOWNSTREAM` / `REJECT_UPSTREAM_REROLL` / `ESCALATE_BLIND_CRITIC` decision router (including the 2-iteration "Stop Polishing Garbage" cap).
 
 ---
 
