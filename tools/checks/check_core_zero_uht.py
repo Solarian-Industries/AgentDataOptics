@@ -16,12 +16,63 @@ import re
 import sys
 from pathlib import Path
 
-FORBIDDEN = re.compile(r"\b(UCLASS|USTRUCT|UENUM|GENERATED_BODY)\b|#include\s+\".*\.generated\.h\"")
+FORBIDDEN = re.compile(
+    r"\b("
+    r"UCLASS|USTRUCT|UENUM|UINTERFACE|UFUNCTION|UPROPERTY|"
+    r"GENERATED_BODY|GENERATED_UCLASS_BODY|GENERATED_USTRUCT_BODY|GENERATED_IINTERFACE_BODY"
+    r")\b|"
+    r"#\s*include\s+[<\"][^>\"]*\.generated\.h[>\"]"
+)
 MODULES = (
     "Source/AgentDataOpticsCore",
     "Source/AgentDataOpticsGroom",
     "Source/AgentDataOpticsGeoCache",
 )
+
+
+def strip_comments_and_strings(text: str) -> str:
+    """Strip C/C++ comments and string-literal contents while preserving line numbers."""
+    out: list[str] = []
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if text.startswith("//", i):
+            while i < n and text[i] != "\n":
+                i += 1
+            continue
+        if text.startswith("/*", i):
+            end = text.find("*/", i + 2)
+            if end == -1:
+                break
+            out.append("\n" * text[i : end + 2].count("\n"))
+            i = end + 2
+            continue
+        if ch in ('"', "'"):
+            quote = ch
+            # Preserve #include "...generated.h" string literals so generated.h includes still match!
+            line_start = text.rfind("\n", 0, i) + 1
+            prefix = text[line_start:i].lstrip()
+            keep_literal = quote == '"' and re.match(r"^#\s*include\b", prefix) is not None
+            start = i
+            i += 1
+            while i < n:
+                c = text[i]
+                if c == "\\":
+                    i += 2
+                    continue
+                if c == quote:
+                    i += 1
+                    break
+                i += 1
+            if keep_literal:
+                out.append(text[start:i])
+            else:
+                out.append(quote + ("\n" * text[start:i].count("\n")) + quote)
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
 
 
 def main() -> int:
@@ -30,36 +81,51 @@ def main() -> int:
     args = parser.parse_args()
     root: Path = args.root.resolve()
     hits: list[str] = []
+    missing_modules: list[str] = []
     files = 0
     scanned_modules = 0
+
     for module in MODULES:
         module_dir = root / module
-        if not module_dir.exists():
+        if not module_dir.is_dir():
+            missing_modules.append(f"{module} directory is missing")
+            continue
+        module_files = [
+            path
+            for path in sorted(module_dir.rglob("*"))
+            if path.is_file() and path.suffix in {".h", ".hpp", ".inl", ".cpp"}
+        ]
+        if not module_files:
+            missing_modules.append(f"{module} contains zero C++ source files")
             continue
         scanned_modules += 1
-        for path in sorted(module_dir.rglob("*")):
-            if path.suffix not in {".h", ".hpp", ".inl", ".cpp"}:
-                continue
+        for path in module_files:
             files += 1
-            for lineno, line in enumerate(path.read_text(encoding="utf-8", errors="ignore").splitlines(), 1):
+            original = path.read_text(encoding="utf-8", errors="ignore")
+            stripped = strip_comments_and_strings(original)
+            orig_lines = original.splitlines()
+            for lineno, line in enumerate(stripped.splitlines(), 1):
                 if FORBIDDEN.search(line):
                     rel = path.relative_to(root).as_posix()
-                    hits.append(f"{rel}:{lineno}: {line.strip()}")
+                    display = orig_lines[lineno - 1].strip() if lineno <= len(orig_lines) else line.strip()
+                    hits.append(f"{rel}:{lineno}: {display}")
 
-    if hits or files == 0:
+    if hits or missing_modules or files == 0:
         print("Zero-UHT module check failed:", file=sys.stderr)
+        for msg in missing_modules:
+            print(f"  - {msg}", file=sys.stderr)
         if files == 0:
             print("  - no Core/adapter source files found", file=sys.stderr)
         for hit in hits:
             print(f"  - {hit}", file=sys.stderr)
         print(
-            "Fix: remove UCLASS/USTRUCT/UENUM/GENERATED_BODY/.generated.h from "
-            "AgentDataOpticsCore, AgentDataOpticsGroom, and AgentDataOpticsGeoCache. "
+            "Fix: keep AgentDataOpticsCore, AgentDataOpticsGroom, and AgentDataOpticsGeoCache "
+            "present and free of UCLASS/USTRUCT/UENUM/UINTERFACE/UFUNCTION/UPROPERTY/GENERATED_BODY/.generated.h. "
             "Keep reflection types in AgentDataOpticsEditor.",
             file=sys.stderr,
         )
         print(
-            f"Counts: modules={scanned_modules} files={files} uht_hits={len(hits)}",
+            f"Counts: modules={scanned_modules}/{len(MODULES)} files={files} uht_hits={len(hits)}",
             file=sys.stderr,
         )
         return 1
