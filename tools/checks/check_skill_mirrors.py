@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Fail when the three AgentDataOptics skill copies are missing or not byte-identical.
 
-UE 5.9 MCP reads Skills/SKILL.md, IDE agents read AgentSkills/ and .agents/skills/.
+UE 5.9 MCP reads Skills/SKILL.md (/Skills/AgentDataOptics), while IDE agents read
+AgentSkills/ and .agents/skills/.
 Fix: copy the updated skill to all three paths in the same change:
   Skills/SKILL.md
   AgentSkills/agent-data-optics/SKILL.md
@@ -33,6 +34,12 @@ def main() -> int:
     missing = 0
     for rel in COPIES:
         path = root / rel
+        if path.is_symlink():
+            errors.append(
+                f"{rel} is a symlink. Fix: store a regular file copy so RunUAT BuildPlugin "
+                "and Windows checkouts stage the skill reliably."
+            )
+            continue
         if not path.is_file():
             missing += 1
             errors.append(
@@ -41,7 +48,11 @@ def main() -> int:
                 ".agents/skills/agent-data-optics/SKILL.md byte-identical."
             )
             continue
-        hashes[rel] = hashlib.sha256(path.read_bytes()).hexdigest()
+        data = path.read_bytes()
+        if not data.strip():
+            errors.append(f"{rel} is empty. Fix: restore the AgentDataOptics skill content.")
+            continue
+        hashes[rel] = hashlib.sha256(data).hexdigest()
 
     unique = set(hashes.values())
     if hashes and len(unique) != 1:
