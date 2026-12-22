@@ -53,6 +53,7 @@
 #include "SkeletalMeshAttributes.h"
 #include "StaticMeshAttributes.h"
 #include "UObject/StrongObjectPtr.h"
+#include "UObject/UnrealType.h"
 
 #if WITH_DEV_AUTOMATION_TESTS
 
@@ -588,7 +589,26 @@ bool FADODiscoveryCapabilitiesTest::RunTest(const FString& Parameters)
 	if (Root.IsValid())
 	{
 		const TArray<TSharedPtr<FJsonValue>>* Lenses = nullptr;
-		TestTrue(TEXT("Capabilities JSON lists every non-discovery UFUNCTION (python3 tools/checks/check_agent_surface_parity.py)"), Root->TryGetArrayField(TEXT("lenses"), Lenses) && Lenses && Lenses->Num() == 40);
+		int32 ReflectedNonDiscoveryCount = 0;
+		for (TFieldIterator<UFunction> FuncIt(Sub->GetClass(), EFieldIteratorFlags::ExcludeSuper); FuncIt; ++FuncIt)
+		{
+			const UFunction* Func = *FuncIt;
+			if (!Func || !Func->HasAnyFunctionFlags(FUNC_BlueprintCallable))
+			{
+				continue;
+			}
+			const FName FuncName = Func->GetFName();
+			if (FuncName == TEXT("GetAgentCapabilitiesJson") || FuncName == TEXT("GetAgentQuickstartGuide"))
+			{
+				continue;
+			}
+			++ReflectedNonDiscoveryCount;
+		}
+		TestTrue(TEXT("Capabilities JSON lists >= 40 lenses"), Root->TryGetArrayField(TEXT("lenses"), Lenses) && Lenses && Lenses->Num() >= 40);
+		if (Lenses)
+		{
+			TestEqual(TEXT("Capabilities JSON lens count matches reflected non-discovery UFUNCTION count"), Lenses->Num(), ReflectedNonDiscoveryCount);
+		}
 		TestTrue(TEXT("Capabilities JSON includes audit_mesh_or_garment_topology"), CapsJson.Contains(TEXT("audit_mesh_or_garment_topology")));
 		TestTrue(TEXT("Capabilities JSON includes inspect_asset_topology"), CapsJson.Contains(TEXT("inspect_asset_topology")));
 		TestTrue(TEXT("Capabilities JSON includes render_asset_diagnostic_views"), CapsJson.Contains(TEXT("render_asset_diagnostic_views")));
