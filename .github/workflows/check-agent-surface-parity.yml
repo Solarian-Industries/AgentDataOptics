@@ -1,0 +1,13 @@
+name: Agent surface parity
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check UFUNCTION / capabilities / SKILL / README parity
+        run: python3 tools/checks/check_agent_surface_parity.py

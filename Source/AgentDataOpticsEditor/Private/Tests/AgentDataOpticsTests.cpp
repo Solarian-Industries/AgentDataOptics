@@ -588,7 +588,7 @@ bool FADODiscoveryCapabilitiesTest::RunTest(const FString& Parameters)
 	if (Root.IsValid())
 	{
 		const TArray<TSharedPtr<FJsonValue>>* Lenses = nullptr;
-		TestTrue(TEXT("Capabilities JSON lists >= 20 lenses"), Root->TryGetArrayField(TEXT("lenses"), Lenses) && Lenses && Lenses->Num() >= 20);
+		TestTrue(TEXT("Capabilities JSON lists every non-discovery UFUNCTION (python3 tools/checks/check_agent_surface_parity.py)"), Root->TryGetArrayField(TEXT("lenses"), Lenses) && Lenses && Lenses->Num() == 40);
 		TestTrue(TEXT("Capabilities JSON includes audit_mesh_or_garment_topology"), CapsJson.Contains(TEXT("audit_mesh_or_garment_topology")));
 		TestTrue(TEXT("Capabilities JSON includes inspect_asset_topology"), CapsJson.Contains(TEXT("inspect_asset_topology")));
 		TestTrue(TEXT("Capabilities JSON includes render_asset_diagnostic_views"), CapsJson.Contains(TEXT("render_asset_diagnostic_views")));
