@@ -29,6 +29,85 @@ ALLOWLIST = {
 }
 
 
+def _skip_string(text: str, i: int) -> int:
+    quote = text[i]
+    i += 1
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if ch == "\\":
+            i += 2
+            continue
+        if ch == quote:
+            return i + 1
+        i += 1
+    return n
+
+
+def strip_cpp_comments(text: str) -> str:
+    out: list[str] = []
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if ch in ('"', "'"):
+            end = _skip_string(text, i)
+            out.append(text[i:end])
+            i = end
+            continue
+        if text.startswith("//", i):
+            while i < n and text[i] != "\n":
+                i += 1
+            continue
+        if text.startswith("/*", i):
+            end = text.find("*/", i + 2)
+            if end == -1:
+                break
+            out.append("\n" * text[i : end + 2].count("\n"))
+            i = end + 2
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def strip_makelens_calls(text: str) -> str:
+    out: list[str] = []
+    i = 0
+    n = len(text)
+    while i < n:
+        if text[i] in ('"', "'"):
+            end = _skip_string(text, i)
+            out.append(text[i:end])
+            i = end
+            continue
+        if text.startswith("MakeLens", i) and (i == 0 or not (text[i - 1].isalnum() or text[i - 1] == "_")):
+            j = i + len("MakeLens")
+            while j < n and text[j].isspace():
+                j += 1
+            if j < n and text[j] == "(":
+                depth = 0
+                k = j
+                while k < n:
+                    ch = text[k]
+                    if ch in ('"', "'"):
+                        k = _skip_string(text, k)
+                        continue
+                    if ch == "(":
+                        depth += 1
+                    elif ch == ")":
+                        depth -= 1
+                        if depth == 0:
+                            k += 1
+                            break
+                    k += 1
+                i = k
+                continue
+        out.append(text[i])
+        i += 1
+    return "".join(out)
+
+
 def collect_codes(text: str) -> set[str]:
     return {code for code in CODE_RE.findall(text) if code not in ALLOWLIST}
 
@@ -40,19 +119,44 @@ def collect_skill_codes(text: str) -> set[str]:
 
 
 def collect_capability_codes(text: str) -> set[str]:
+    stripped = strip_cpp_comments(text)
     codes: set[str] = set()
-    for failure_field in re.findall(r'MakeLens\(TEXT\("[^"]+"\).*?TEXT\("([^"]*)"\)\)', text):
-        codes.update(collect_codes(failure_field))
+    pattern = re.compile(
+        r'MakeLens\s*\(\s*TEXT\(\s*"[^"]*"\s*\)\s*,\s*TEXT\(\s*"[^"]*"\s*\)\s*,'
+        r'\s*TEXT\(\s*"[^"]*"\s*\)\s*,\s*TEXT\(\s*"([^"]*)"\s*\)\s*\)',
+        re.S,
+    )
+    for match in pattern.finditer(stripped):
+        codes.update(collect_codes(match.group(1)))
     return codes
 
 
 def collect_header_codes(text: str) -> set[str]:
     codes: set[str] = set()
+
+    # Scan full block comments (/* ... */ and /** ... */) so wrapped Failure codes: / failure code (...) lists stay intact.
+    for match in re.finditer(r"/\*.*?\*/", text, re.S):
+        block = match.group(0)
+        fm = re.search(r"[Ff]ailure codes?\s*(?::|\()", block)
+        if fm:
+            codes.update(collect_codes(block[fm.end() :]))
+
+    # Also scan consecutive // comment blocks containing Failure code(s): or failure code (...)
     lines = text.splitlines()
-    for i, line in enumerate(lines):
-        window = " ".join(lines[i : i + 4])
-        if re.search(r"[Ff]ailure codes?", window):
-            codes.update(collect_codes(line))
+    i = 0
+    while i < len(lines):
+        if lines[i].lstrip().startswith("//"):
+            block_lines: list[str] = []
+            while i < len(lines) and lines[i].lstrip().startswith("//"):
+                block_lines.append(lines[i])
+                i += 1
+            block = "\n".join(block_lines)
+            fm = re.search(r"[Ff]ailure codes?\s*(?::|\()", block)
+            if fm:
+                codes.update(collect_codes(block[fm.end() :]))
+        else:
+            i += 1
+
     return codes
 
 
@@ -61,10 +165,12 @@ def implemented_codes(root: Path) -> set[str]:
     for path in (root / "Source").rglob("*"):
         if path.suffix not in {".cpp", ".inl"}:
             continue
-        text = path.read_text(encoding="utf-8", errors="ignore")
-        # Capabilities JSON advertises codes; it does not implement them.
-        text = re.sub(r'MakeLens\(TEXT\("[^"]+"\).*?TEXT\("[^"]*"\)\)', "", text)
-        found.update(re.findall(r'TEXT\("([A-Z][A-Z0-9_]+)"\)', text))
+        if "Tests" in path.parts:
+            continue
+        text = strip_cpp_comments(path.read_text(encoding="utf-8", errors="ignore"))
+        # Capabilities JSON advertises codes via MakeLens(); it does not implement them.
+        text = strip_makelens_calls(text)
+        found.update(re.findall(r'TEXT\(\s*"([A-Z][A-Z0-9_]+)"\s*\)', text))
     return found
 
 
