@@ -1,0 +1,81 @@
+#!/usr/bin/env python3
+"""Fail when Editor GameThread code calls mutating material-usage APIs.
+
+CheckMaterialUsage_Concurrent() and SetMaterialUsage() dirty UMaterial assets,
+trigger shader compiles, and can return true after mutating usage flags. Fallback
+material audits must stay read-only via GetUsageByFlag().
+
+Fix: replace CheckMaterialUsage_Concurrent / SetMaterialUsage calls with
+GetUsageByFlag(...) and leave the explanatory comment in ADO_RhiGuards.cpp.
+"""
+
+from __future__ import annotations
+
+import argparse
+import re
+import sys
+from pathlib import Path
+
+FORBIDDEN = re.compile(r"\b(CheckMaterialUsage(?:_Concurrent)?|SetMaterialUsage)\s*\(")
+SOURCE_GLOBS = ("*.h", "*.hpp", "*.inl", "*.cpp")
+
+
+def strip_comments(text: str) -> str:
+    out: list[str] = []
+    i = 0
+    n = len(text)
+    while i < n:
+        if text.startswith("//", i):
+            while i < n and text[i] != "\n":
+                i += 1
+            continue
+        if text.startswith("/*", i):
+            end = text.find("*/", i + 2)
+            if end == -1:
+                break
+            # Keep newlines so reported line numbers stay aligned.
+            out.append("\n" * text[i:end + 2].count("\n"))
+            i = end + 2
+            continue
+        out.append(text[i])
+        i += 1
+    return "".join(out)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--root", type=Path, default=Path(__file__).resolve().parents[2])
+    args = parser.parse_args()
+    root: Path = args.root.resolve()
+    source = root / "Source"
+    hits: list[str] = []
+    files = 0
+    for pattern in SOURCE_GLOBS:
+        for path in sorted(source.rglob(pattern)):
+            files += 1
+            original = path.read_text(encoding="utf-8", errors="ignore")
+            stripped = strip_comments(original)
+            for lineno, line in enumerate(stripped.splitlines(), 1):
+                match = FORBIDDEN.search(line)
+                if match:
+                    rel = path.relative_to(root).as_posix()
+                    hits.append(f"{rel}:{lineno}: {match.group(1)}")
+
+    if hits:
+        print("Read-only material usage check failed:", file=sys.stderr)
+        for hit in hits:
+            print(f"  - {hit}", file=sys.stderr)
+        print(
+            "Fix: use UMaterial::GetUsageByFlag(...) for fallback-material audits. "
+            "Do not call CheckMaterialUsage_Concurrent() or SetMaterialUsage() on the Editor GameThread.",
+            file=sys.stderr,
+        )
+        print(f"Counts: source_files={files} mutating_calls={len(hits)}", file=sys.stderr)
+        return 1
+
+    print(f"OK: {files} Source files contain zero CheckMaterialUsage/SetMaterialUsage calls.")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
