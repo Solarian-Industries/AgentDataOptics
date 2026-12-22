@@ -29,7 +29,42 @@ ALLOWLIST = {
 }
 
 
+def _match_raw_string(text: str, i: int) -> int:
+    if i > 0 and (text[i - 1].isalnum() or text[i - 1] == "_"):
+        return -1
+    if text.startswith('R"', i):
+        r_pos = i
+    elif text.startswith(('LR"', 'uR"', 'UR"'), i):
+        r_pos = i + 1
+    elif text.startswith('u8R"', i):
+        r_pos = i + 2
+    else:
+        return -1
+    open_paren = text.find("(", r_pos + 2)
+    if open_paren == -1:
+        return -1
+    delim = text[r_pos + 2 : open_paren]
+    if len(delim) > 16 or any(c.isspace() or c in ("\\", "(", ")") for c in delim):
+        return -1
+    closing = ")" + delim + '"'
+    end = text.find(closing, open_paren + 1)
+    return len(text) if end == -1 else end + len(closing)
+
+
+def _is_digit_separator(text: str, i: int) -> bool:
+    if i <= 0 or i + 1 >= len(text) or text[i] != "'":
+        return False
+    if not (text[i - 1].isalnum() and text[i + 1].isalnum()):
+        return False
+    j = i - 1
+    while j > 0 and (text[j - 1].isalnum() or text[j - 1] in ("_", "'")):
+        j -= 1
+    return text[j].isdigit()
+
+
 def _skip_string(text: str, i: int) -> int:
+    if text[i] == "'" and _is_digit_separator(text, i):
+        return i + 1
     quote = text[i]
     i += 1
     n = len(text)
@@ -44,16 +79,27 @@ def _skip_string(text: str, i: int) -> int:
     return n
 
 
+def _try_skip_literal(text: str, i: int) -> int:
+    ch = text[i]
+    if ch in ("R", "L", "u", "U"):
+        return _match_raw_string(text, i)
+    if ch == "'" and _is_digit_separator(text, i):
+        return -1
+    if ch in ('"', "'"):
+        return _skip_string(text, i)
+    return -1
+
+
 def strip_cpp_comments(text: str) -> str:
     out: list[str] = []
     i = 0
     n = len(text)
     while i < n:
         ch = text[i]
-        if ch in ('"', "'"):
-            end = _skip_string(text, i)
-            out.append(text[i:end])
-            i = end
+        lit_end = _try_skip_literal(text, i)
+        if lit_end != -1:
+            out.append(text[i:lit_end])
+            i = lit_end
             continue
         if text.startswith("//", i):
             while i < n and text[i] != "\n":
@@ -76,10 +122,10 @@ def strip_makelens_calls(text: str) -> str:
     i = 0
     n = len(text)
     while i < n:
-        if text[i] in ('"', "'"):
-            end = _skip_string(text, i)
-            out.append(text[i:end])
-            i = end
+        lit_end = _try_skip_literal(text, i)
+        if lit_end != -1:
+            out.append(text[i:lit_end])
+            i = lit_end
             continue
         if text.startswith("MakeLens", i) and (i == 0 or not (text[i - 1].isalnum() or text[i - 1] == "_")):
             j = i + len("MakeLens")
@@ -90,8 +136,9 @@ def strip_makelens_calls(text: str) -> str:
                 k = j
                 while k < n:
                     ch = text[k]
-                    if ch in ('"', "'"):
-                        k = _skip_string(text, k)
+                    lit_end = _try_skip_literal(text, k)
+                    if lit_end != -1:
+                        k = lit_end
                         continue
                     if ch == "(":
                         depth += 1
