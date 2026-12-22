@@ -20,13 +20,56 @@ FORBIDDEN = re.compile(r"\b(CheckMaterialUsage(?:_Concurrent)?|SetMaterialUsage)
 SOURCE_SUFFIXES = {".h", ".hpp", ".inl", ".cpp"}
 
 
+def _match_raw_string(text: str, i: int) -> int:
+    if i > 0 and (text[i - 1].isalnum() or text[i - 1] == "_"):
+        return -1
+    if text.startswith('R"', i):
+        r_pos = i
+    elif text.startswith(('LR"', 'uR"', 'UR"'), i):
+        r_pos = i + 1
+    elif text.startswith('u8R"', i):
+        r_pos = i + 2
+    else:
+        return -1
+    open_paren = text.find("(", r_pos + 2)
+    if open_paren == -1:
+        return -1
+    delim = text[r_pos + 2 : open_paren]
+    if len(delim) > 16 or any(c.isspace() or c in ("\\", "(", ")") for c in delim):
+        return -1
+    closing = ")" + delim + '"'
+    end = text.find(closing, open_paren + 1)
+    return len(text) if end == -1 else end + len(closing)
+
+
+def _is_digit_separator(text: str, i: int) -> bool:
+    if i <= 0 or i + 1 >= len(text) or text[i] != "'":
+        return False
+    if not (text[i - 1].isalnum() and text[i + 1].isalnum()):
+        return False
+    j = i - 1
+    while j > 0 and (text[j - 1].isalnum() or text[j - 1] in ("_", "'")):
+        j -= 1
+    return text[j].isdigit()
+
+
 def strip_comments_and_strings(text: str) -> str:
-    """Strip C/C++ comments and string-literal contents while keeping line numbers aligned."""
+    """Strip C/C++ comments and string/char literal contents while keeping line numbers aligned."""
     out: list[str] = []
     i = 0
     n = len(text)
     while i < n:
         ch = text[i]
+        if ch in ("R", "L", "u", "U"):
+            raw_end = _match_raw_string(text, i)
+            if raw_end != -1:
+                out.append('"' + ("\n" * text[i:raw_end].count("\n")) + '"')
+                i = raw_end
+                continue
+        if ch == "'" and _is_digit_separator(text, i):
+            out.append(ch)
+            i += 1
+            continue
         if ch in ('"', "'"):
             quote = ch
             start = i
