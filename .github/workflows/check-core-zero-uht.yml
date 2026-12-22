@@ -1,0 +1,13 @@
+name: Core zero UHT
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check Core and adapter modules stay UHT-free
+        run: python3 tools/checks/check_core_zero_uht.py
