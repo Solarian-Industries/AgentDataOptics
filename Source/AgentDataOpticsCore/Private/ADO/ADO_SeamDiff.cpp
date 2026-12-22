@@ -2270,21 +2270,25 @@ namespace ADO_NS
 			auto RasterizeUvTri = [&](const FVector2D& U0, const FVector2D& U1, const FVector2D& U2, int64& InOutCoveredPx)
 			{
 				if (U0.ContainsNaN() || U1.ContainsNaN() || U2.ContainsNaN()) return;
-				const double X0 = U0.X * static_cast<double>(Width) - 0.5;
-				const double Y0 = U0.Y * static_cast<double>(Height) - 0.5;
-				const double X1 = U1.X * static_cast<double>(Width) - 0.5;
-				const double Y1 = U1.Y * static_cast<double>(Height) - 0.5;
-				const double X2 = U2.X * static_cast<double>(Width) - 0.5;
-				const double Y2 = U2.Y * static_cast<double>(Height) - 0.5;
+				// Wrap triangle as a unit by its centroid UDIM tile so multi-tile meshes (e.g. MetaHuman Body U in [1,2])
+				// map cleanly into [0,1] without tearing triangles across tile boundaries.
+				const double TileU = FMath::FloorToDouble((U0.X + U1.X + U2.X) / 3.0);
+				const double TileV = FMath::FloorToDouble((U0.Y + U1.Y + U2.Y) / 3.0);
+				const double X0 = (U0.X - TileU) * static_cast<double>(Width) - 0.5;
+				const double Y0 = (U0.Y - TileV) * static_cast<double>(Height) - 0.5;
+				const double X1 = (U1.X - TileU) * static_cast<double>(Width) - 0.5;
+				const double Y1 = (U1.Y - TileV) * static_cast<double>(Height) - 0.5;
+				const double X2 = (U2.X - TileU) * static_cast<double>(Width) - 0.5;
+				const double Y2 = (U2.Y - TileV) * static_cast<double>(Height) - 0.5;
 
 				const double Area = (X1 - X0) * (Y2 - Y0) - (Y1 - Y0) * (X2 - X0);
 				if (!FMath::IsFinite(Area) || FMath::Abs(Area) < 1.0e-5) return;
 				const double InvArea = 1.0 / Area;
 
-				const int32 MinX = FMath::Clamp(FMath::FloorToInt(FMath::Min3(X0, X1, X2)), 0, Width - 1);
-				const int32 MaxX = FMath::Clamp(FMath::CeilToInt(FMath::Max3(X0, X1, X2)), 0, Width - 1);
-				const int32 MinY = FMath::Clamp(FMath::FloorToInt(FMath::Min3(Y0, Y1, Y2)), 0, Height - 1);
-				const int32 MaxY = FMath::Clamp(FMath::CeilToInt(FMath::Max3(Y0, Y1, Y2)), 0, Height - 1);
+				const int32 MinX = FMath::Clamp(FMath::FloorToInt32(FMath::Min3(X0, X1, X2)), 0, Width - 1);
+				const int32 MaxX = FMath::Clamp(FMath::CeilToInt32(FMath::Max3(X0, X1, X2)), 0, Width - 1);
+				const int32 MinY = FMath::Clamp(FMath::FloorToInt32(FMath::Min3(Y0, Y1, Y2)), 0, Height - 1);
+				const int32 MaxY = FMath::Clamp(FMath::CeilToInt32(FMath::Max3(Y0, Y1, Y2)), 0, Height - 1);
 
 				for (int32 Py = MinY; Py <= MaxY; ++Py)
 				{
@@ -2309,9 +2313,16 @@ namespace ADO_NS
 			OutUvOccupiedMask.SetNumZeroed(Width * Height);
 			int64 CoveredPx = 0;
 
-			if (SkelMesh->HasMeshDescription(0))
+			// Scan LODs from finest to coarsest until the target material slot is found
+			// (e.g. MetaHuman head_LOD1_shader_shader / head_LOD3_shader_shader live on LOD 1 / LOD 3).
+			const int32 NumLODs = SkelMesh->GetLODNum();
+			for (int32 LODIndex = 0; LODIndex < NumLODs && CoveredPx == 0; ++LODIndex)
 			{
-				if (const FMeshDescription* MD = SkelMesh->GetMeshDescription(0))
+				if (!SkelMesh->HasMeshDescription(LODIndex))
+				{
+					continue;
+				}
+				if (const FMeshDescription* MD = SkelMesh->GetMeshDescription(LODIndex))
 				{
 					FStaticMeshConstAttributes StaticAttrs(*MD);
 					TVertexInstanceAttributesConstRef<FVector2f> UVs = StaticAttrs.GetVertexInstanceUVs();
@@ -2340,21 +2351,21 @@ namespace ADO_NS
 				}
 			}
 
-			// Fallback to RenderData UV0 if MeshDescription wasn't populated
+			// Fallback to RenderData UV0 across LODs if MeshDescription wasn't populated
 			if (CoveredPx == 0)
 			{
 				if (const FSkeletalMeshRenderData* RD = SkelMesh->GetResourceForRendering())
 				{
-					if (RD->LODRenderData.IsValidIndex(0))
+					for (int32 LODIndex = 0; LODIndex < RD->LODRenderData.Num() && CoveredPx == 0; ++LODIndex)
 					{
-						const FSkeletalMeshLODRenderData& Lod0 = RD->LODRenderData[0];
-						const FStaticMeshVertexBuffer& SMVB = Lod0.StaticVertexBuffers.StaticMeshVertexBuffer;
+						const FSkeletalMeshLODRenderData& LodData = RD->LODRenderData[LODIndex];
+						const FStaticMeshVertexBuffer& SMVB = LodData.StaticVertexBuffers.StaticMeshVertexBuffer;
 						const uint32 NumV = SMVB.GetNumVertices();
-						if (NumV > 0 && SMVB.GetNumTexCoords() > 0 && SMVB.GetTexCoordData() != nullptr && IsMultiSizeIndexContainerCPUAccessible(Lod0.MultiSizeIndexContainer))
+						if (NumV > 0 && SMVB.GetNumTexCoords() > 0 && SMVB.GetTexCoordData() != nullptr && IsMultiSizeIndexContainerCPUAccessible(LodData.MultiSizeIndexContainer))
 						{
 							TArray<uint32> Indices;
-							Lod0.MultiSizeIndexContainer.GetIndexBuffer(Indices);
-							for (const FSkelMeshRenderSection& Sec : Lod0.RenderSections)
+							LodData.MultiSizeIndexContainer.GetIndexBuffer(Indices);
+							for (const FSkelMeshRenderSection& Sec : LodData.RenderSections)
 							{
 								if (TargetMaterialIndex != INDEX_NONE && static_cast<int32>(Sec.MaterialIndex) != TargetMaterialIndex) continue;
 								if (TargetMaterialIndex == INDEX_NONE && Mats.IsValidIndex(Sec.MaterialIndex) && !IsSkinMaterialSlotName(Mats[Sec.MaterialIndex].MaterialSlotName.ToString()))
