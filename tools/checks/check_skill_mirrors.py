@@ -23,6 +23,15 @@ COPIES = (
 )
 
 
+def find_symlink_component(root: Path, rel: str) -> Path | None:
+    cur = root
+    for part in Path(rel).parts:
+        cur = cur / part
+        if cur.is_symlink():
+            return cur
+    return None
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", type=Path, default=Path(__file__).resolve().parents[2])
@@ -33,13 +42,15 @@ def main() -> int:
     hashes: dict[str, str] = {}
     missing = 0
     for rel in COPIES:
-        path = root / rel
-        if path.is_symlink():
+        sym = find_symlink_component(root, rel)
+        if sym is not None:
+            sym_rel = sym.relative_to(root).as_posix()
             errors.append(
-                f"{rel} is a symlink. Fix: store a regular file copy so RunUAT BuildPlugin "
-                "and Windows checkouts stage the skill reliably."
+                f"{rel} traverses symlink {sym_rel}. Fix: store independent regular directories "
+                "and file copies so RunUAT BuildPlugin and Windows checkouts stage the skill reliably."
             )
             continue
+        path = root / rel
         if not path.is_file():
             missing += 1
             errors.append(
