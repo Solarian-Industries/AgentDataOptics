@@ -19,6 +19,7 @@ public:
 		Hooks.InspectGroomAsset = &ADO_NS::GroomImpl::InspectGroomAssetImpl;
 		Hooks.AuditGroomCardBindingAndRbfHealth = &ADO_NS::GroomImpl::AuditGroomCardBindingAndRbfHealthImpl;
 		Hooks.AutoFixMetaHumanMediumGroomCardBinding = &ADO_NS::GroomImpl::AutoFixMetaHumanMediumGroomCardBindingImpl;
+		Hooks.DoesMaterialSlotRequireHairStrandsUsage = &ADO_NS::GroomImpl::DoesGroomMaterialSlotRequireHairStrandsUsageImpl;
 		ADO_NS::RegisterGroomBackend(Hooks);
 	}
 
@@ -382,10 +383,13 @@ bool FADOGroomMediumCardBindingCollapseAndAutoFixTest::RunTest(const FString& Pa
 		TestTrue(FString::Printf(TEXT("Degenerate binding emits GROOM_RBF_INSUFFICIENT_OR_COPLANAR_SAMPLES (%s)"), *BeforeDeg.SummaryLog),
 			BeforeDeg.FailureCodes.Contains(TEXT("GROOM_RBF_INSUFFICIENT_OR_COPLANAR_SAMPLES")));
 
+		// Pass default bRebuildBindingSynchronously=true to verify Path 2 never wipes DegenerateBinding on stripped grooms
 		const ADO_NS::FGroomBindingAutoFixReport FixDeg = ADO_NS::AutoFixMetaHumanMediumGroomCardBinding(
-			GroomComp2, true, true, false, false);
+			GroomComp2, true, true, true, false);
 		TestTrue(FString::Printf(TEXT("AutoFix Path 2 fallback succeeds when HairDescription is stripped (%s)"), *FixDeg.SummaryLog), FixDeg.bSuccess);
 		TestTrue(TEXT("AutoFix Path 2 flagged bDisabledGlobalInterpFallback"), FixDeg.bDisabledGlobalInterpFallback);
+		TestFalse(TEXT("AutoFix Path 2 did NOT call BindingAsset->Build() on stripped groom"), FixDeg.bRebuiltBinding);
+		TestTrue(TEXT("Stripped groom's DegenerateBinding remains valid (not wiped by Build()->Reset())"), DegenerateBinding->IsValid());
 		TestEqual(TEXT("Card LOD GlobalInterpolation set to Disable"),
 			StrippedGroom->GetHairGroupsLOD()[0].LODs[0].GlobalInterpolation,
 			EGroomOverrideType::Disable);

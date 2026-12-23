@@ -99,13 +99,14 @@ def match_segments(pattern_segs: list[str], pi: int, path_segs: list[str], ti: i
 
 def parse_filterplugin_rules(
     ini_text: str,
+    parse_errors: list[str] | None = None,
 ) -> tuple[bool, list[tuple[frozenset[str] | None, bool, list[str]]]]:
     """Return (found_section, rules) where each rule is (tags_or_None, is_include, normalized_segments)."""
     in_section = False
     found_section = False
     rules: list[tuple[frozenset[str] | None, bool, list[str]]] = []
 
-    for raw_line in ini_text.splitlines():
+    for line_num, raw_line in enumerate(ini_text.splitlines(), start=1):
         line = raw_line.strip()
         if not line or line.startswith(";"):
             continue
@@ -120,6 +121,11 @@ def parse_filterplugin_rules(
         if line.startswith("{"):
             brace_end = line.find("}")
             if brace_end == -1:
+                if parse_errors is not None:
+                    parse_errors.append(
+                        f"Config/FilterPlugin.ini line {line_num}: malformed unclosed '{{' tag rule "
+                        f"({line!r}) — UE 5.9 RunUAT BuildPlugin throws on unclosed tags."
+                    )
                 continue
             raw_tags = {t.strip() for t in line[1:brace_end].split(",") if t.strip()}
             tags = frozenset(raw_tags)
@@ -163,7 +169,10 @@ def main() -> int:
         errors.append("Config/FilterPlugin.ini is missing.")
         found_section, rules = False, []
     else:
-        found_section, rules = parse_filterplugin_rules(ini_path.read_text(encoding="utf-8-sig"))
+        found_section, rules = parse_filterplugin_rules(
+            ini_path.read_text(encoding="utf-8-sig"),
+            parse_errors=errors,
+        )
 
     if not found_section:
         errors.append(

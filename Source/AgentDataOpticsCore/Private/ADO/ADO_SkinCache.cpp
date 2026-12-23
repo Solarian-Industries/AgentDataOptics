@@ -64,7 +64,10 @@ namespace ADO_NS
 		FVector EvalCamLoc = OptionalCameraLocation.IsNearlyZero()
 			? (WorldFocusPoint + EvalOutAxis * FMath::Max(SafeFocusRad * 4.5f, 18.0f))
 			: OptionalCameraLocation;
-		FRotator EvalCamRot = bAutoGbufferCamera ? (-EvalOutAxis).Rotation() : OptionalCameraRotation;
+		const FVector AutoLookDir = (WorldFocusPoint - EvalCamLoc).GetSafeNormal();
+		FRotator EvalCamRot = OptionalCameraRotation.IsNearlyZero()
+			? (AutoLookDir.IsNearlyZero() ? (-EvalOutAxis).Rotation() : AutoLookDir.Rotation())
+			: OptionalCameraRotation;
 
 		const bool bHasHardwareRhi = Session.HasHardwareRhi();
 		if (bHasHardwareRhi)
@@ -402,8 +405,18 @@ namespace ADO_NS
 							const float Ratio = static_cast<float>(FVector::Distance(TargetGpu.WorldPositions[A], TargetGpu.WorldPositions[B]) / RefLen);
 							MinCompress = FMath::Min(MinCompress, Ratio);
 							MaxStretch = FMath::Max(MaxStretch, Ratio);
-							PerVertStrain[A] = FMath::Max(PerVertStrain[A], Ratio);
-							PerVertStrain[B] = FMath::Max(PerVertStrain[B], Ratio);
+							auto UpdateWorstStrain = [&PerVertStrain](int32 VertIdx, float R)
+							{
+								const float Cur = PerVertStrain[VertIdx];
+								const float CurDev = FMath::Abs(FMath::Loge(FMath::Max(Cur, 1.0e-3f)));
+								const float NewDev = FMath::Abs(FMath::Loge(FMath::Max(R, 1.0e-3f)));
+								if (NewDev > CurDev)
+								{
+									PerVertStrain[VertIdx] = R;
+								}
+							};
+							UpdateWorstStrain(A, Ratio);
+							UpdateWorstStrain(B, Ratio);
 						}
 					}
 				}
@@ -1014,6 +1027,13 @@ namespace ADO_NS
 		const FVector SafeLocalOut = LocalOutwardAxis.IsNearlyZero() ? FVector(0.0, 1.0, 0.0) : LocalOutwardAxis.GetSafeNormal();
 		const float SafeSubstepHz = FMath::Clamp(SubstepHz, 0.0f, 240.0f);
 
+		USkeletalMeshComponent* AnimDriver = OptionalRetargetDriverResolver(TargetComponent, AnimationAsset);
+		if (!AnimDriver) AnimDriver = TargetComponent;
+		FGCObjectScopeGuard AnimDriverGuard(AnimDriver);
+		TWeakObjectPtr<USkeletalMeshComponent> WeakAnimDriver(AnimDriver);
+		TWeakObjectPtr<USkeletalMeshComponent> WeakTargetComponent(TargetComponent);
+		TWeakObjectPtr<UWorld> WeakTargetWorld(TargetComponent->GetWorld());
+
 		TArray<TWeakObjectPtr<USkinnedMeshComponent>> FollowerSkinnedComps;
 		TArray<TWeakObjectPtr<USkeletalMeshComponent>> SiblingSkelComps;
 		if (AActor* OwnerActor = TargetComponent->GetOwner())
@@ -1021,7 +1041,7 @@ namespace ADO_NS
 			TInlineComponentArray<USkinnedMeshComponent*> AllSkinned(OwnerActor);
 			for (USkinnedMeshComponent* Skinned : AllSkinned)
 			{
-				if (!Skinned || Skinned == TargetComponent || Skinned->ComponentHasTag(TEXT("PP_Internal_IKRetargetSource"))) continue;
+				if (!Skinned || Skinned == TargetComponent || Skinned == AnimDriver || Skinned->ComponentHasTag(TEXT("PP_Internal_IKRetargetSource"))) continue;
 				if (Skinned->LeaderPoseComponent.Get() == TargetComponent)
 				{
 					FollowerSkinnedComps.Add(Skinned);
@@ -1033,16 +1053,10 @@ namespace ADO_NS
 			}
 		}
 
-		USkeletalMeshComponent* AnimDriver = OptionalRetargetDriverResolver(TargetComponent, AnimationAsset);
-		if (!AnimDriver) AnimDriver = TargetComponent;
-		FGCObjectScopeGuard AnimDriverGuard(AnimDriver);
-		TWeakObjectPtr<USkeletalMeshComponent> WeakAnimDriver(AnimDriver);
-		TWeakObjectPtr<USkeletalMeshComponent> WeakTargetComponent(TargetComponent);
-		TWeakObjectPtr<UWorld> WeakTargetWorld(TargetComponent->GetWorld());
-
 		const EAnimationMode::Type PrevAnimMode = AnimDriver->GetAnimationMode();
 		const FSingleAnimationPlayData PrevAnimData = AnimDriver->AnimationData;
 		const bool bPrevDriverUpdateInEditor = AnimDriver->GetUpdateAnimationInEditor();
+		const bool bPrevTargetUpdateInEditor = TargetComponent->GetUpdateAnimationInEditor();
 		const bool bPrevTargetClothInEditor = TargetComponent->GetUpdateClothInEditor();
 		UAnimSingleNodeInstance* PrevSNI = (PrevAnimMode == EAnimationMode::AnimationSingleNode) ? AnimDriver->GetSingleNodeInstance() : nullptr;
 		const bool bHadPrevSNI = (PrevSNI != nullptr);
@@ -1113,6 +1127,7 @@ namespace ADO_NS
 			{
 				if (Target != Driver)
 				{
+					Target->SetUpdateAnimationInEditor(bPrevTargetUpdateInEditor);
 					Target->TickAnimation(0.0f, false);
 					Target->RefreshBoneTransforms(nullptr);
 					Target->RefreshFollowerComponents();
@@ -1156,6 +1171,10 @@ namespace ADO_NS
 		};
 
 		AnimDriver->SetUpdateAnimationInEditor(true);
+		if (AnimDriver != TargetComponent)
+		{
+			TargetComponent->SetUpdateAnimationInEditor(true);
+		}
 		AnimDriver->SetAnimationMode(EAnimationMode::AnimationSingleNode);
 		AnimDriver->SetAnimation(AnimationAsset);
 		AnimDriver->Stop();

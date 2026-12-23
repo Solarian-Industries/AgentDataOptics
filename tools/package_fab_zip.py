@@ -51,6 +51,12 @@ def build_fab_zip(root: Path, out_zip: Path) -> tuple[int, list[str]]:
         return 0, [f"Expected exactly 1 .uplugin in {root}, found {len(uplugins)}."]
     plugin_name = uplugins[0].stem
 
+    # Run full repository Fab compliance check first (including all FilterPlugin.ini tag scenarios
+    # so tagged disallowed rules like {Win64} /tools/... cannot silently slip into a packaged zip).
+    repo_errors, _ = fab_check.check_repo(root)
+    if repo_errors:
+        return 0, repo_errors
+
     errors: list[str] = []
     packaged = fab_check.collect_repo_packaged_files(root, plugin_name, errors, include_all_tags=False)
     if errors:

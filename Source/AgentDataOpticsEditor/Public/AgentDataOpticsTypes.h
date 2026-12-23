@@ -1201,7 +1201,7 @@ struct AGENTDATAOPTICSEDITOR_API FADOLumenCardSharingAutoFixReport
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
 	bool bSuccess = false;
 
-	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics", meta = (ScriptName = "AppliedGlobalCvarFallback;AppliedGlobalCVarFallback"))
 	bool bAppliedGlobalCVarFallback = false;
 
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")

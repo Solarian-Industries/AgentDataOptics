@@ -187,6 +187,41 @@ bool FADOGeometryCacheRmseTest::RunTest(const FString& Parameters)
 		BaseComp, Cache.Get(), -1, std::numeric_limits<float>::quiet_NaN(), 0, true, 3.0f, 12.0f, 128, TEXT(""));
 	TestFalse(TEXT("Non-finite SampleTimeSec with SampleIndex < 0 fails safely"), NanTimeRep.bPassed);
 	TestEqual(TEXT("Non-finite SampleTimeSec emits GEOCACHE_INVALID_OR_EMPTY"), NanTimeRep.FailureCode, FString(TEXT("GEOCACHE_INVALID_OR_EMPTY")));
+
+	// Default UE 5.9 GeometryCache import (bStoreImportedVertexNumbers=false) with reordered vertices but matching count:
+	// must fall back to FSpatialPointCloud instead of blind 1:1 raw index pairing.
+	TStrongObjectPtr<UGeometryCache> ReorderedCache(NewObject<UGeometryCache>(GetTransientPackage(), NAME_None, RF_Transient));
+	UGeometryCacheCodecV1* ReorderedCodec = NewObject<UGeometryCacheCodecV1>(ReorderedCache.Get(), NAME_None, RF_Transient);
+	ReorderedCodec->InitializeEncoder(0.001f, 16);
+	UGeometryCacheTrackStreamable* ReorderedTrack = NewObject<UGeometryCacheTrackStreamable>(ReorderedCache.Get(), NAME_None, RF_Transient);
+	ReorderedTrack->BeginCoding(ReorderedCodec, false, false, false);
+	{
+		FGeometryCacheMeshData ReorderedData = SampleData;
+		const int32 N = ReorderedData.Positions.Num();
+		for (int32 i = 0; i < N / 2; ++i)
+		{
+			Swap(ReorderedData.Positions[i], ReorderedData.Positions[N - 1 - i]);
+			Swap(ReorderedData.TangentsX[i], ReorderedData.TangentsX[N - 1 - i]);
+			Swap(ReorderedData.TangentsZ[i], ReorderedData.TangentsZ[N - 1 - i]);
+			Swap(ReorderedData.TextureCoordinates[i], ReorderedData.TextureCoordinates[N - 1 - i]);
+		}
+		for (uint32& Idx : ReorderedData.Indices)
+		{
+			Idx = static_cast<uint32>(N - 1) - Idx;
+		}
+		ReorderedData.ImportedVertexNumbers.Reset();
+		ReorderedData.VertexInfo.bHasImportedVertexNumbers = false;
+		ReorderedTrack->AddMeshSample(ReorderedData, 0.0f, false);
+	}
+	ReorderedTrack->EndCoding();
+	ReorderedCache->AddTrack(ReorderedTrack);
+	ReorderedCache->SetFrameStartEnd(0, 0);
+
+	const ADO_NS::FGeometryCacheRmseReport ReorderedRep = ADO_NS::CompareMeshToGeometryCacheOptics(
+		BaseComp, ReorderedCache.Get(), 0, 0.0f, 0, true, 1.0f, 2.0f, 128, TEXT(""));
+	TestTrue(TEXT("Reordered GeometryCache without ImportedVertexNumbers still passes via spatial point cloud"), ReorderedRep.bPassed);
+	TestFalse(TEXT("Reordered GeometryCache without ImportedVertexNumbers does not assume raw 1:1 index match"), ReorderedRep.bUsedExactVertexIndexMatch);
+	TestTrue(TEXT("Reordered GeometryCache RMSE <= 0.1 mm"), ReorderedRep.RmseMm <= 0.1f);
 	return true;
 }
 

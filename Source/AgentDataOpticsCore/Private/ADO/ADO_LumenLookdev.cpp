@@ -1344,6 +1344,30 @@ namespace ADO_NS
 			return false;
 		}
 
+		static bool IsComponentEligibleForLumenHazardAudit(const UPrimitiveComponent* P)
+		{
+			return P != nullptr &&
+				P->IsRegistered() &&
+				P->IsVisible() &&
+				!P->bHiddenInGame &&
+				!P->IsEditorOnly() &&
+				Cast<UShapeComponent>(P) == nullptr &&
+				!P->ComponentHasTag(TEXT("ADO_Ignore"));
+		}
+
+		static bool DoesLiveProxyConfirmCardSharingCollision(const UPrimitiveComponent* P)
+		{
+			if (!P) return false;
+			if (const FPrimitiveSceneProxy* Proxy = P->GetSceneProxy())
+			{
+				if (Proxy->IsNaniteMesh())
+				{
+					return Proxy->IsCompatibleWithLumenCardSharing();
+				}
+			}
+			return true;
+		}
+
 		static bool CanModifyMaterialAsset(const UMaterial* Mat)
 		{
 			if (!Mat) return false;
@@ -1354,16 +1378,34 @@ namespace ADO_NS
 			{
 				return true;
 			}
+#if WITH_EDITORONLY_DATA
+			if (Pkg->bIsCookedForEditor)
+			{
+				return false;
+			}
+#endif
 			if (PkgName.StartsWith(TEXT("/Engine/")) || PkgName.StartsWith(TEXT("/Script/")))
 			{
 				return false;
+			}
+			// Protect built-in Engine plugin materials (e.g., /Niagara/, /MetaHuman/, /Water/, /ControlRig/)
+			// which live under Engine/Plugins/ and are read-only install assets.
+			FString Filename;
+			if (FPackageName::TryConvertLongPackageNameToFilename(PkgName, Filename, FPackageName::GetAssetPackageExtension()))
+			{
+				const FString FullFilename = FPaths::ConvertRelativePathToFull(Filename);
+				const FString FullEngineDir = FPaths::ConvertRelativePathToFull(FPaths::EngineDir());
+				if (FPaths::IsUnderDirectory(FullFilename, FullEngineDir))
+				{
+					return false;
+				}
 			}
 			return true;
 		}
 
 		static bool SaveUserMaterialPackage(UMaterial* Mat)
 		{
-			if (!Mat) return false;
+			if (!CanModifyMaterialAsset(Mat)) return false;
 			UPackage* Pkg = Mat->GetOutermost();
 			if (!Pkg) return false;
 			const FString PkgName = Pkg->GetName();
@@ -1394,14 +1436,21 @@ namespace ADO_NS
 		const bool bRayTracingEnabled = LumenHazardsDetail::GetCVarIntOrDefault(TEXT("r.RayTracing"), 0) != 0;
 		const bool bLumenHwrt = bRayTracingEnabled && (LumenHazardsDetail::GetCVarIntOrDefault(TEXT("r.Lumen.HardwareRayTracing"), 0) != 0);
 		const int32 HwrtLightingMode = LumenHazardsDetail::GetCVarIntOrDefault(TEXT("r.Lumen.HardwareRayTracing.LightingMode"), 0);
+		const bool bHitLightingAllowed = LumenHazardsDetail::GetCVarIntOrDefault(TEXT("r.Lumen.HardwareRayTracing.HitLighting.Allowed"), 1) != 0;
 		Report.bLumenHardwareRayTracingActive = bLumenHwrt;
-		Report.bLumenHitLightingActive = (bLumenHwrt && HwrtLightingMode > 0);
-		Report.bRayTracedShadowsEnabled = bRayTracingEnabled && (LumenHazardsDetail::GetCVarIntOrDefault(TEXT("r.RayTracing.Shadows"), 1) != 0);
+		Report.bLumenHitLightingActive = (bLumenHwrt && bHitLightingAllowed && HwrtLightingMode > 0);
+		const bool bRtShadowsSupported = bRayTracingEnabled && (LumenHazardsDetail::GetCVarIntOrDefault(TEXT("r.RayTracing.Shadows.Supported"), 1) != 0);
+		// UE 5.9 r.RayTracing.Shadows defaults to 0 (per-light ECastRayTracedShadow::Enabled still overrides when Supported==1).
+		Report.bRayTracedShadowsEnabled = bRtShadowsSupported && (LumenHazardsDetail::GetCVarIntOrDefault(TEXT("r.RayTracing.Shadows"), 0) != 0);
 
 		const bool bRefractionEnabledForProject = LumenHazardsDetail::GetCVarIntOrDefault(TEXT("r.Lumen.Reflections.HardwareRayTracing.Translucent.Refraction.EnableForProject"), 1) != 0;
 		int32 EffectiveMaxRefractionBounces = LumenHazardsDetail::GetCVarIntOrDefault(TEXT("r.Lumen.Reflections.HardwareRayTracing.Translucent.MaxRefractionBounces"), 0);
 		const bool bLandscapeVertexMask = LumenHazardsDetail::GetCVarIntOrDefault(TEXT("r.RayTracing.Geometry.Landscape.VertexMask"), 0) != 0;
-		const bool bMegaLightsAllowed = LumenHazardsDetail::GetCVarIntOrDefault(TEXT("r.MegaLights.Allowed"), 0) != 0;
+		// UE 5.9 MegaLights::IsEnabled requires r.MegaLights.Supported!=0 (default 1), r.MegaLights.Allowed!=0 (default 1,
+		// scalability kill-switch), and r.MegaLights.EnableForProject!=0 (default 0) or a PPV bOverride_bMegaLights override.
+		const bool bMegaLightsSupported = bRayTracingEnabled && (LumenHazardsDetail::GetCVarIntOrDefault(TEXT("r.MegaLights.Supported"), 1) != 0);
+		const bool bMegaLightsAllowed = LumenHazardsDetail::GetCVarIntOrDefault(TEXT("r.MegaLights.Allowed"), 1) != 0;
+		const bool bMegaLightsProjectEnabled = LumenHazardsDetail::GetCVarIntOrDefault(TEXT("r.MegaLights.EnableForProject"), 0) != 0;
 		const bool bVsmEnabled = LumenHazardsDetail::GetCVarIntOrDefault(TEXT("r.Shadow.Virtual.Enable"), 1) != 0;
 		const bool bVsmCacheEnabled = LumenHazardsDetail::GetCVarIntOrDefault(TEXT("r.Shadow.Virtual.Cache"), 1) != 0;
 		const bool bVsmNonNaniteCoarse = LumenHazardsDetail::GetCVarIntOrDefault(TEXT("r.Shadow.Virtual.NonNanite.IncludeInCoarsePages"), 1) != 0;
@@ -1472,11 +1521,30 @@ namespace ADO_NS
 
 		AActor* SingleActor = Cast<AActor>(TargetWorldOrActorOrMaterial);
 		UPrimitiveComponent* SingleComp = Cast<UPrimitiveComponent>(TargetWorldOrActorOrMaterial);
-		Report.TargetName = SingleComp ? SingleComp->GetName() : (SingleActor ? SingleActor->GetName() : World->GetName());
+		ULightComponent* SingleLight = Cast<ULightComponent>(TargetWorldOrActorOrMaterial);
+		USkyLightComponent* SingleSkyLight = Cast<USkyLightComponent>(TargetWorldOrActorOrMaterial);
+		const bool bIsWholeWorldTarget = (TargetWorldOrActorOrMaterial == nullptr || Cast<UWorld>(TargetWorldOrActorOrMaterial) != nullptr);
+		if (!bIsWholeWorldTarget && !SingleActor && !SingleComp && !SingleLight && !SingleSkyLight)
+		{
+			Report.FailureCode = TEXT("LUMEN_HAZARDS_INVALID_TARGET");
+			Report.FailureCodes.Add(Report.FailureCode);
+			Report.SummaryLog = FString::Printf(
+				TEXT("[AgentDataOptics — LumenLightingHazards] Failed: unsupported target object '%s' (expected UWorld, AActor, UPrimitiveComponent, ULightComponent, USkyLightComponent, or UMaterialInterface)."),
+				*TargetWorldOrActorOrMaterial->GetName());
+			return Report;
+		}
+		Report.TargetName = SingleComp
+			? SingleComp->GetName()
+			: (SingleLight ? SingleLight->GetName() : (SingleSkyLight ? SingleSkyLight->GetName() : (SingleActor ? SingleActor->GetName() : World->GetName())));
 
-		// Check PostProcessVolumes in world for LumenMaxRefractionBounces > 0 and UE-327117 Local Exposure PreExposure swings
+		// Check PostProcessVolumes in world for LumenMaxRefractionBounces > 0, LumenRayLightingMode HitLighting overrides,
+		// MegaLights PPV overrides, and UE-327117 Local Exposure PreExposure swings.
 		const APostProcessVolume* SinglePpv = Cast<APostProcessVolume>(SingleActor);
-		const bool bAuditAllWorldPpvs = (SingleActor == nullptr && SingleComp == nullptr);
+		const bool bAuditAllWorldPpvs = bIsWholeWorldTarget;
+		bool bPpvEnablesHitLighting = false;
+		bool bHasPpvMegaLightsOverride = false;
+		bool bPpvMegaLightsValue = false;
+		float BestMegaLightsPpvPriority = -FLT_MAX;
 		for (TActorIterator<APostProcessVolume> It(World); It; ++It)
 		{
 			const APostProcessVolume* PPV = *It;
@@ -1485,6 +1553,18 @@ namespace ADO_NS
 			if (S.bOverride_LumenMaxRefractionBounces && S.LumenMaxRefractionBounces > EffectiveMaxRefractionBounces)
 			{
 				EffectiveMaxRefractionBounces = S.LumenMaxRefractionBounces;
+			}
+			if (S.bOverride_LumenRayLightingMode &&
+				(S.LumenRayLightingMode == ELumenRayLightingModeOverride::HitLighting ||
+				 S.LumenRayLightingMode == ELumenRayLightingModeOverride::HitLightingForReflections))
+			{
+				bPpvEnablesHitLighting = true;
+			}
+			if (S.bOverride_bMegaLights && (!bHasPpvMegaLightsOverride || PPV->Priority >= BestMegaLightsPpvPriority))
+			{
+				bHasPpvMegaLightsOverride = true;
+				bPpvMegaLightsValue = (S.bMegaLights != 0);
+				BestMegaLightsPpvPriority = PPV->Priority;
 			}
 
 			// Scope Local Exposure PPV reporting to full-world audits or when the caller explicitly targeted this PPV.
@@ -1521,6 +1601,10 @@ namespace ADO_NS
 			}
 		}
 
+		Report.bLumenHitLightingActive = (bLumenHwrt && bHitLightingAllowed && (HwrtLightingMode > 0 || bPpvEnablesHitLighting));
+		const bool bMegaLightsActive = bMegaLightsSupported && bMegaLightsAllowed &&
+			(bHasPpvMegaLightsOverride ? bPpvMegaLightsValue : bMegaLightsProjectEnabled);
+
 		TArray<UPrimitiveComponent*> Prims;
 		TArray<ULightComponent*> Lights;
 		TArray<USkyLightComponent*> SkyLights;
@@ -1541,9 +1625,7 @@ namespace ADO_NS
 			Actor->GetComponents<UPrimitiveComponent>(ActorPrims);
 			for (UPrimitiveComponent* P : ActorPrims)
 			{
-				if (!P || !P->IsRegistered() || !P->IsVisible() || P->bHiddenInGame || P->IsEditorOnly()) continue;
-				if (Cast<UShapeComponent>(P) != nullptr) continue;
-				if (P->ComponentHasTag(TEXT("ADO_Ignore"))) continue;
+				if (!LumenHazardsDetail::IsComponentEligibleForLumenHazardAudit(P)) continue;
 				Prims.AddUnique(P);
 			}
 			TArray<ULightComponent*> ActorLights;
@@ -1564,9 +1646,23 @@ namespace ADO_NS
 
 		if (SingleComp)
 		{
-			if (SingleComp->IsRegistered() && SingleComp->IsVisible() && !SingleComp->bHiddenInGame)
+			if (LumenHazardsDetail::IsComponentEligibleForLumenHazardAudit(SingleComp))
 			{
 				Prims.Add(SingleComp);
+			}
+		}
+		else if (SingleLight)
+		{
+			if (SingleLight->IsRegistered() && SingleLight->IsVisible() && !SingleLight->bHiddenInGame && !SingleLight->IsEditorOnly())
+			{
+				Lights.Add(SingleLight);
+			}
+		}
+		else if (SingleSkyLight)
+		{
+			if (SingleSkyLight->IsRegistered() && SingleSkyLight->IsVisible() && !SingleSkyLight->bHiddenInGame && !SingleSkyLight->IsEditorOnly())
+			{
+				SkyLights.Add(SingleSkyLight);
 			}
 		}
 		else if (SingleActor)
@@ -1691,16 +1787,7 @@ namespace ADO_NS
 				{
 					// Cross-check live Nanite SceneProxy when present: if upstream UE-313528 PR is already patched in the engine,
 					// SceneProxy->IsCompatibleWithLumenCardSharing() will be false and we won't false-positive!
-					// Ignore temporary non-Nanite fallback proxies (where bCompatibleWithLumenCardSharing is always false).
-					bool bProxyConfirmsCollision = true;
-					if (const FPrimitiveSceneProxy* Proxy = P->GetSceneProxy())
-					{
-						if (Proxy->IsNaniteMesh())
-						{
-							bProxyConfirmsCollision = Proxy->IsCompatibleWithLumenCardSharing();
-						}
-					}
-					if (bProxyConfirmsCollision)
+					if (LumenHazardsDetail::DoesLiveProxyConfirmCardSharingCollision(P))
 					{
 						bCompHitCpdCollision = true;
 						Report.CardSharingCpdOffendingMaterials.AddUnique(Mat->GetPathName());
@@ -1739,9 +1826,9 @@ namespace ADO_NS
 		Report.MaskedRefractionHazardMaterialCount = Report.MaskedRefractionHazardNames.Num();
 		Report.HwrtCubeArrayOpcodeMaterialCount = Report.HwrtCubeArrayOpcodeMaterialNames.Num();
 
-		// When auditing a single light actor (including composite mesh+light blueprints), compute scene reach
-		// across the world's primitives so UE-351204 reach isn't truncated to the lamp fixture's own bounds.
-		if (!Lights.IsEmpty() && (SingleActor != nullptr || SingleComp != nullptr))
+		// When auditing a single light actor or light component, compute scene reach across the world's
+		// primitives so UE-351204 reach isn't truncated to the lamp fixture's own bounds.
+		if (!Lights.IsEmpty() && !bIsWholeWorldTarget)
 		{
 			for (TActorIterator<AActor> It(World); It; ++It)
 			{
@@ -1754,8 +1841,7 @@ namespace ADO_NS
 				A->GetComponents<UPrimitiveComponent>(WorldPrims);
 				for (UPrimitiveComponent* WP : WorldPrims)
 				{
-					if (!WP || !WP->IsRegistered() || !WP->IsVisible() || WP->bHiddenInGame || WP->IsEditorOnly()) continue;
-					if (Cast<UShapeComponent>(WP) != nullptr || WP->ComponentHasTag(TEXT("ADO_Ignore"))) continue;
+					if (!LumenHazardsDetail::IsComponentEligibleForLumenHazardAudit(WP)) continue;
 					AccumulateSceneBounds(WP);
 				}
 			}
@@ -1767,10 +1853,17 @@ namespace ADO_NS
 			const ULocalLightComponent* LocalLight = Cast<ULocalLightComponent>(Light);
 			if (!LocalLight || !LocalLight->CastShadows) continue;
 
-			const bool bLightUsesMegaLights = bMegaLightsAllowed && LocalLight->bAllowMegaLights;
+			// Match UE 5.9 LightRendering.cpp GetLightOcclusionType & ShouldRenderRayTracingShadowsForLight:
+			// - MegaLights only activates when MegaLights is enabled for the project/PPV AND allowed & supported.
+			// - MegaLights lights with MegaLightsShadowMethod == VirtualShadowMap still use VSM (ELightOcclusionType::MegaLightsVSM).
+			// - Per-light ECastRayTracedShadow::Enabled forces classic RT shadows even when r.RayTracing.Shadows == 0;
+			//   UseProjectSetting uses classic RT shadows when r.RayTracing.Shadows > 0 (taking precedence OVER VSM!).
+			const bool bLightUsesMegaLights = bMegaLightsActive && LocalLight->bAllowMegaLights;
+			const bool bLightUsesMegaLightsVsm = bLightUsesMegaLights && (LocalLight->MegaLightsShadowMethod == EMegaLightsShadowMethod::VirtualShadowMap);
 			const ECastRayTracedShadow::Type RtMode = LocalLight->GetCastRaytracedShadow();
-			const bool bUsesClassicRtShadows = Report.bRayTracedShadowsEnabled && !bLightUsesMegaLights &&
-				(RtMode == ECastRayTracedShadow::Enabled || (RtMode == ECastRayTracedShadow::UseProjectSetting && !bVsmEnabled));
+			const bool bUsesClassicRtShadows = bRtShadowsSupported && !bLightUsesMegaLights &&
+				(RtMode == ECastRayTracedShadow::Enabled ||
+				 (RtMode == ECastRayTracedShadow::UseProjectSetting && Report.bRayTracedShadowsEnabled));
 
 			if (const UPointLightComponent* PointOrSpot = Cast<UPointLightComponent>(LocalLight))
 			{
@@ -1786,7 +1879,8 @@ namespace ADO_NS
 			// UE-351204: VSM distant local light mode unconditionally invalidates clean lights every frame when
 			// camera/scene reach crosses mip-7 distant threshold ((Dist - R) / R >= 4.0) or DistantLightMode == 2 (Force All).
 			// Note: MaxDistantUpdatePerFrame < 0 means unlimited in UE 5.9 ShadowSceneRenderer.cpp:220; MipModeLocal == 1 (Even) never hits mip 7.
-			const bool bLightUsesVsm = bVsmEnabled && bVsmCacheEnabled && !bUsesClassicRtShadows && !bLightUsesMegaLights &&
+			const bool bLightUsesVsm = bVsmEnabled && bVsmCacheEnabled && !bUsesClassicRtShadows &&
+				(!bLightUsesMegaLights || bLightUsesMegaLightsVsm) &&
 				LocalLight->CastDynamicShadows && LocalLight->Mobility != EComponentMobility::Static;
 			if (bLightUsesVsm && (VsmDistantLightMode == 1 || VsmDistantLightMode == 2) && VsmMaxDistantUpdatePerFrame != 0 && LocalLight->AttenuationRadius > 0.0f)
 			{
@@ -1966,6 +2060,19 @@ namespace ADO_NS
 	{
 		FLumenCardSharingAutoFixReport Report;
 
+		if (TargetWorldOrActorOrMaterial != nullptr &&
+			Cast<UWorld>(TargetWorldOrActorOrMaterial) == nullptr &&
+			Cast<AActor>(TargetWorldOrActorOrMaterial) == nullptr &&
+			Cast<UPrimitiveComponent>(TargetWorldOrActorOrMaterial) == nullptr &&
+			Cast<UMaterialInterface>(TargetWorldOrActorOrMaterial) == nullptr)
+		{
+			Report.bSuccess = false;
+			Report.SummaryLog = FString::Printf(
+				TEXT("[AgentDataOptics — AutoFixLumenCardSharingCPD] Failed: unsupported target object '%s' (expected UWorld, AActor, UPrimitiveComponent, or UMaterialInterface)."),
+				*TargetWorldOrActorOrMaterial->GetName());
+			return Report;
+		}
+
 		const FLumenLightingHazardsReport BeforeAudit = AuditLumenAndRayTracingSceneHazards(TargetWorldOrActorOrMaterial);
 		Report.BeforeCollisionCount = BeforeAudit.CardSharingCpdCollisionCount;
 
@@ -2017,19 +2124,24 @@ namespace ADO_NS
 			}
 		};
 
+		auto CollectFromEligiblePrim = [&](UPrimitiveComponent* P)
+		{
+			if (!LumenHazardsDetail::IsComponentEligibleForLumenHazardAudit(P)) return;
+			if (!LumenHazardsDetail::IsPrimitiveNaniteEnabled(P)) return;
+			if (!LumenHazardsDetail::DoesLiveProxyConfirmCardSharingCollision(P)) return;
+			for (int32 i = 0; i < P->GetNumMaterials(); ++i)
+			{
+				CollectMaterial(P->GetMaterial(i), P);
+			}
+		};
+
 		if (UMaterialInterface* DirectMat = Cast<UMaterialInterface>(TargetWorldOrActorOrMaterial))
 		{
 			CollectMaterial(DirectMat, nullptr);
 		}
 		else if (UPrimitiveComponent* SingleComp = Cast<UPrimitiveComponent>(TargetWorldOrActorOrMaterial))
 		{
-			if (LumenHazardsDetail::IsPrimitiveNaniteEnabled(SingleComp))
-			{
-				for (int32 i = 0; i < SingleComp->GetNumMaterials(); ++i)
-				{
-					CollectMaterial(SingleComp->GetMaterial(i), SingleComp);
-				}
-			}
+			CollectFromEligiblePrim(SingleComp);
 		}
 		else if (AActor* SingleActor = Cast<AActor>(TargetWorldOrActorOrMaterial))
 		{
@@ -2037,33 +2149,36 @@ namespace ADO_NS
 			SingleActor->GetComponents<UPrimitiveComponent>(Comps);
 			for (UPrimitiveComponent* P : Comps)
 			{
-				if (!P || !LumenHazardsDetail::IsPrimitiveNaniteEnabled(P)) continue;
-				for (int32 i = 0; i < P->GetNumMaterials(); ++i)
-				{
-					CollectMaterial(P->GetMaterial(i), P);
-				}
+				CollectFromEligiblePrim(P);
 			}
 		}
-		else if (UWorld* World = LumenHazardsDetail::ResolveTargetWorld(TargetWorldOrActorOrMaterial))
+		else if (TargetWorldOrActorOrMaterial == nullptr || Cast<UWorld>(TargetWorldOrActorOrMaterial) != nullptr)
 		{
-			for (TActorIterator<AActor> It(World); It; ++It)
+			if (UWorld* World = LumenHazardsDetail::ResolveTargetWorld(TargetWorldOrActorOrMaterial))
 			{
-				AActor* Actor = *It;
-				if (!Actor || Actor->IsHidden()) continue;
-#if WITH_EDITOR
-				if (Actor->IsHiddenEd()) continue;
-#endif
-				TArray<UPrimitiveComponent*> Comps;
-				Actor->GetComponents<UPrimitiveComponent>(Comps);
-				for (UPrimitiveComponent* P : Comps)
+				for (TActorIterator<AActor> It(World); It; ++It)
 				{
-					if (!P || !P->IsRegistered() || !P->IsVisible() || P->bHiddenInGame || !LumenHazardsDetail::IsPrimitiveNaniteEnabled(P)) continue;
-					for (int32 i = 0; i < P->GetNumMaterials(); ++i)
+					AActor* Actor = *It;
+					if (!Actor || Actor->IsHidden()) continue;
+#if WITH_EDITOR
+					if (Actor->IsHiddenEd()) continue;
+#endif
+					TArray<UPrimitiveComponent*> Comps;
+					Actor->GetComponents<UPrimitiveComponent>(Comps);
+					for (UPrimitiveComponent* P : Comps)
 					{
-						CollectMaterial(P->GetMaterial(i), P);
+						CollectFromEligiblePrim(P);
 					}
 				}
 			}
+		}
+		else
+		{
+			Report.bSuccess = false;
+			Report.SummaryLog = FString::Printf(
+				TEXT("[AgentDataOptics — LumenCardSharingAutoFix] Failed: unsupported target object '%s' (expected UWorld, AActor, UPrimitiveComponent, or UMaterialInterface)."),
+				*TargetWorldOrActorOrMaterial->GetName());
+			return Report;
 		}
 
 #if WITH_EDITOR

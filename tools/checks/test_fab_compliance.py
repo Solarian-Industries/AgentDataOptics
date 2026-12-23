@@ -310,6 +310,73 @@ class FabComplianceTests(unittest.TestCase):
             self.assertEqual(zip_errors, [], f"Packaged real Fab zip failed: {zip_errors}")
             self.assertGreaterEqual(count, 60)
 
+    def test_tagged_disallowed_rules_unclosed_tags_and_file_dir_collisions_fail(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = _make_clean_plugin_tree(Path(tmp) / "SamplePlugin")
+            ini = root / "Config" / "FilterPlugin.ini"
+
+            # 1. Tagged disallowed rule ({Win64} /tools/...) must fail packager AND check_zip
+            orig_ini = ini.read_text(encoding="utf-8")
+            ini.write_text(orig_ini + "{Win64} /tools/...\n", encoding="utf-8")
+            _, pkg_errors = package_fab_zip.build_fab_zip(root, Path(tmp) / "TaggedBad.zip")
+            self.assertTrue(any("tools/" in e or "disallowed" in e.lower() for e in pkg_errors), pkg_errors)
+
+            # Craft a zip directly containing that tagged FilterPlugin.ini and verify check_zip catches it
+            bad_zip = Path(tmp) / "CraftedTagged.zip"
+            with zipfile.ZipFile(bad_zip, "w") as zf:
+                zf.write(root / "SamplePlugin.uplugin", "SamplePlugin/SamplePlugin.uplugin")
+                zf.write(ini, "SamplePlugin/Config/FilterPlugin.ini")
+                zf.write(root / "README.md", "SamplePlugin/README.md")
+                zf.write(root / "Source/SamplePluginEditor/Public/Sample.h", "SamplePlugin/Source/SamplePluginEditor/Public/Sample.h")
+                # Also inject an IMPLICIT file-vs-dir collision (docs file vs docs/guide.md without explicit docs/ entry)
+                zf.writestr("SamplePlugin/docs", "collision\n")
+                zf.writestr("SamplePlugin/docs/guide.md", "# guide\n")
+            zip_errors, _ = fab_check.check_zip(bad_zip)
+            joined = "\n".join(zip_errors)
+            self.assertIn("disallowed", joined.lower(), joined)
+            self.assertIn("collision", joined.lower(), joined)
+
+            # check_staged_dir must also catch tagged disallowed rules in staged Config/FilterPlugin.ini
+            staged_errs, _ = fab_check.check_staged_dir(root)
+            self.assertTrue(any("disallowed" in e.lower() or "tools/" in e for e in staged_errs), staged_errs)
+
+            # 2. Malformed unclosed {Tag rule must fail parse_filterplugin_rules & check_repo
+            ini.write_text(orig_ini + "{Win64 /README.md\n", encoding="utf-8")
+            parse_errs: list[str] = []
+            filter_check.parse_filterplugin_rules(ini.read_text(encoding="utf-8"), parse_errors=parse_errs)
+            self.assertTrue(any("unclosed" in e.lower() for e in parse_errs), parse_errs)
+            repo_errs, _ = fab_check.check_repo(root)
+            self.assertTrue(any("unclosed" in e.lower() for e in repo_errs), repo_errs)
+
+    def test_windows_ntfs_junction_rejected(self) -> None:
+        import os
+        import subprocess
+
+        if os.name != "nt":
+            return
+        with tempfile.TemporaryDirectory() as tmp:
+            root = _make_clean_plugin_tree(Path(tmp) / "SamplePlugin")
+            ext_target = Path(tmp) / "ExternalTarget"
+            ext_target.mkdir()
+            (ext_target / "secret.txt").write_text("hi\n", encoding="utf-8")
+            junc_path = root / "docs" / "linked_dir"
+            res = subprocess.run(
+                ["cmd", "/c", "mklink", "/J", str(junc_path), str(ext_target)],
+                capture_output=True,
+                text=True,
+            )
+            if res.returncode != 0:
+                self.skipTest(f"mklink /J unavailable: {res.stderr}")
+            try:
+                repo_errs, _ = fab_check.check_repo(root)
+                self.assertTrue(
+                    any("junction" in e.lower() or "symlink" in e.lower() for e in repo_errs),
+                    f"Expected junction rejection, got: {repo_errs}",
+                )
+            finally:
+                if junc_path.exists():
+                    subprocess.run(["cmd", "/c", "rmdir", str(junc_path)], capture_output=True)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -30,6 +30,7 @@
 #include "Rendering/SkeletalMeshRenderData.h"
 #include "RenderingThread.h"
 #include "SkeletalMeshAttributes.h"
+#include "SkinnedAssetCompiler.h"
 #include "StaticMeshAttributes.h"
 #include "TextureCompiler.h"
 #include "UObject/GCObjectScopeGuard.h"
@@ -417,15 +418,20 @@ namespace ADO_NS
 			OutUsesVt = false;
 			if (!Comp) return;
 
-			// Prefer actual skin/head/body material slots over non-skin slots (teeth, eyes, eyelashes, hide, lacrimal)
+			// Prefer actual skin/head/body material slots over non-skin slots (teeth, eyes, eyelashes, hide, lacrimal).
+			// Combine slot name, material name, AND MID parent name so runtime RigLogic MaterialInstanceDynamic_N slots resolve accurately!
 			const int32 NumMats = Comp->GetNumMaterials();
+			const TArray<FName> SlotNames = Comp->GetMaterialSlotNames();
 			UMaterialInterface* BestSkinMat = nullptr;
 			int32 BestScore = -100;
 			for (int32 m = 0; m < NumMats; ++m)
 			{
 				UMaterialInterface* Mat = Comp->GetMaterial(m);
 				if (!Mat) continue;
-				const FString N = Mat->GetName().ToLower();
+				const FString SlotStr = SlotNames.IsValidIndex(m) ? SlotNames[m].ToString() : FString();
+				const UMaterialInstanceDynamic* AsMid = Cast<UMaterialInstanceDynamic>(Mat);
+				const FString ParentStr = (AsMid && AsMid->Parent) ? AsMid->Parent->GetName() : FString();
+				const FString N = (SlotStr + TEXT("_") + Mat->GetName() + TEXT("_") + ParentStr).ToLower();
 				int32 Score = 0;
 				if (N.Contains(TEXT("hide")) || N.Contains(TEXT("teeth")) || N.Contains(TEXT("eye")) ||
 					N.Contains(TEXT("lash")) || N.Contains(TEXT("lacrimal")) || N.Contains(TEXT("saliva")) ||
@@ -647,17 +653,22 @@ namespace ADO_NS
 			TopLodSync = ComponentB->GetOwner()->FindComponentByClass<ULODSyncComponent>();
 		}
 		const int32 SavedTopLodSyncForced = TopLodSync ? TopLodSync->ForcedLOD : -1;
+		const int32 RawForcedA = SeamDiffInternal::GetRawForcedLodModel(SkinnedA);
+		const int32 RawForcedB = SeamDiffInternal::GetRawForcedLodModel(SkinnedB);
+		bool bModifiedTopLodSync = false;
 		ON_SCOPE_EXIT
 		{
-			if (TopLodSync)
+			if (TopLodSync && bModifiedTopLodSync)
 			{
 				TopLodSync->ForcedLOD = SavedTopLodSyncForced;
 				TopLodSync->UpdateLOD();
+				if (SavedTopLodSyncForced < 0)
+				{
+					if (SkinnedA && RawForcedA > 0) SkinnedA->SetForcedLOD(RawForcedA);
+					if (SkinnedB && RawForcedB > 0) SkinnedB->SetForcedLOD(RawForcedB);
+				}
 			}
 		};
-
-		const int32 RawForcedA = SeamDiffInternal::GetRawForcedLodModel(SkinnedA);
-		const int32 RawForcedB = SeamDiffInternal::GetRawForcedLodModel(SkinnedB);
 		const bool bCallerForcedLod = (TopLodSync != nullptr)
 			? (TopLodSync->ForcedLOD >= 0)
 			: (RawForcedA > 0 || RawForcedB > 0);
@@ -770,6 +781,7 @@ namespace ADO_NS
 		}
 
 		// Optional LOD cross-LOD seam audit (respecting ULODSyncComponent CustomLODMapping & 8-LOD Face / 4-LOD Body 2:1 pairing!)
+		bool bAnyLodLostPairs = false;
 		if (bAuditLods0To3 && SkinnedA && SkinnedB)
 		{
 			const FSkeletalMeshRenderData* RDA = SkinnedA->GetSkeletalMeshRenderData();
@@ -857,7 +869,11 @@ namespace ADO_NS
 				for (int32 PairIdx = 0; PairIdx < Pairs.Num(); ++PairIdx)
 				{
 					const FLodAuditPair& Pair = Pairs[PairIdx];
-					if (LodSync) LodSync->ForcedLOD = Pair.SyncLod;
+					if (LodSync)
+					{
+						LodSync->ForcedLOD = Pair.SyncLod;
+						bModifiedTopLodSync = true;
+					}
 					SkinnedA->SetForcedLOD(Pair.LodA + 1);
 					SkinnedB->SetForcedLOD(Pair.LodB + 1);
 					SkinnedA->UpdateLODStatus();
@@ -901,10 +917,18 @@ namespace ADO_NS
 						LM.TangentDivergenceP95Deg = LodAudit.TanP95Deg;
 						Report.LodMetrics.Add(LM);
 
-						// Track worst gap and worst normal independently so a passing normal on another LOD can never mask a failing gap
+						// Track worst gap and worst normal independently so a passing normal on another LOD can never mask a failing gap.
+						// Also catch catastrophic coarser-LOD separation where all paired boundary vertices disappear (PairedVertexCount == 0).
+						const bool bLodLostAllPairs = (Report.PairedSeamVertexCount > 0 && LM.PairedVertexCount == 0);
+						if (bLodLostAllPairs)
+						{
+							bAnyLodLostPairs = true;
+						}
 						Report.WorstLodPositionGapP95Mm = FMath::Max(Report.WorstLodPositionGapP95Mm, LM.PositionGapP95Mm);
 						Report.WorstLodNormalDivergenceP95Deg = FMath::Max(Report.WorstLodNormalDivergenceP95Deg, LM.NormalDivergenceP95Deg);
-						const float LodSev = LM.PositionGapP95Mm * 10.0f + LM.NormalDivergenceP95Deg;
+						const float LodSev = bLodLostAllPairs
+							? 1.0e6f
+							: (LM.PositionGapP95Mm * 10.0f + LM.NormalDivergenceP95Deg);
 						if (PairIdx == 0 || LodSev > WorstLodSevScore)
 						{
 							WorstLodSevScore = LodSev;
@@ -1355,7 +1379,7 @@ namespace ADO_NS
 		const bool bHasLodNormDivergence = (Report.LodMetrics.Num() > 1 &&
 			Report.WorstLodNormalDivergenceP95Deg > FMath::Max(MaxAllowedNormalStepP95Deg, 12.0f) &&
 			(!Report.bUsedHardwareRhi || Report.WorstLodNormalDivergenceP95Deg > 30.0f || Report.AovNormalStepP95Deg > MaxAllowedNormalStepP95Deg));
-		if (bHasLodGapDivergence || bHasLodNormDivergence)
+		if (bHasLodGapDivergence || bHasLodNormDivergence || bAnyLodLostPairs)
 		{
 			Report.FailureCodes.Add(TEXT("SEAM_LOD_TOPOLOGY_DIVERGENCE"));
 		}
@@ -1513,11 +1537,15 @@ namespace ADO_NS
 				OutSlot = INDEX_NONE;
 				UMaterialInterface* Best = nullptr;
 				int32 BestScore = -100;
+				const TArray<FName> SlotNames = Comp->GetMaterialSlotNames();
 				for (int32 m = 0; m < Comp->GetNumMaterials(); ++m)
 				{
 					UMaterialInterface* Mat = Comp->GetMaterial(m);
 					if (!Mat) continue;
-					const FString N = Mat->GetName().ToLower();
+					const FString SlotStr = SlotNames.IsValidIndex(m) ? SlotNames[m].ToString() : FString();
+					const UMaterialInstanceDynamic* AsMid = Cast<UMaterialInstanceDynamic>(Mat);
+					const FString ParentStr = (AsMid && AsMid->Parent) ? AsMid->Parent->GetName() : FString();
+					const FString N = (SlotStr + TEXT("_") + Mat->GetName() + TEXT("_") + ParentStr).ToLower();
 					int32 Score = 0;
 					if (N.Contains(TEXT("hide")) || N.Contains(TEXT("teeth")) || N.Contains(TEXT("eye")) ||
 						N.Contains(TEXT("lash")) || N.Contains(TEXT("lacrimal")) || N.Contains(TEXT("saliva")) ||
@@ -2036,6 +2064,7 @@ namespace ADO_NS
 					if (!bCalledBodyModifyThisLod)
 					{
 						BodyMesh->Modify();
+						BodyMesh->ModifyMeshDescription(BodyLodIdx);
 						bCalledBodyModifyThisLod = true;
 					}
 				};
@@ -2045,6 +2074,7 @@ namespace ADO_NS
 					if (!bCalledFaceModifyThisLod)
 					{
 						FaceMesh->Modify();
+						FaceMesh->ModifyMeshDescription(FaceLodIdx);
 						bCalledFaceModifyThisLod = true;
 					}
 				};
@@ -2379,6 +2409,7 @@ namespace ADO_NS
 											if (!bCalledOddModify)
 											{
 												FaceMesh->Modify();
+												FaceMesh->ModifyMeshDescription(OddFaceLodIdx);
 												bCalledOddModify = true;
 											}
 											if (WriteWeldNormalAndOrthonormalizeTangent(*OddFaceMD, OddFaceInfo.WeldToVerts[FW], FVector3f(SharedFaceSpace), OddNorms, OddTans))
@@ -2404,19 +2435,27 @@ namespace ADO_NS
 				}
 			}
 
+			TArray<USkinnedAsset*> ModifiedSkinnedAssets;
 			if (bModifiedBody)
 			{
 				BodyMesh->PostEditChange();
 				BodyMesh->MarkPackageDirty();
+				ModifiedSkinnedAssets.Add(BodyMesh);
 			}
 			if (bModifiedFace)
 			{
 				FaceMesh->PostEditChange();
 				FaceMesh->MarkPackageDirty();
+				ModifiedSkinnedAssets.Add(FaceMesh);
 			}
 
-			if (bModifiedBody || bModifiedFace)
+			if (ModifiedSkinnedAssets.Num() > 0)
 			{
+				// Wait for UE 5.9 async SkeletalMesh compilation to finish before recreating component render
+				// states; otherwise CreateRenderState_Concurrent re-enters via ~FSkinnedMeshComponentRecreateRenderStateContext
+				// and trips check(!bRenderStateCreated) on GPU RHI (or races worker threads under -NullRHI).
+				FSkinnedAssetCompilingManager::Get().FinishCompilation(ModifiedSkinnedAssets);
+
 				BodyComponent->MarkRenderStateDirty();
 				FaceComponent->MarkRenderStateDirty();
 				if (BodyComponent->IsRegistered()) BodyComponent->RecreateRenderState_Concurrent();
@@ -2812,117 +2851,148 @@ namespace ADO_NS
 
 				bool bUserRasterizedAnyTri = false;
 
-				// Scan LODs from finest to coarsest until this user's material slot is matched & rasterized
-				const int32 NumLODs = SkelMesh->GetLODNum();
-				for (int32 LODIndex = 0; LODIndex < NumLODs && !bUserRasterizedAnyTri; ++LODIndex)
-				{
-					if (!SkelMesh->HasMeshDescription(LODIndex)) continue;
-					const FMeshDescription* MD = SkelMesh->GetMeshDescription(LODIndex);
-					if (!MD) continue;
+				// Scan LODs from finest to coarsest until this user's material slot is matched & rasterized.
+				// Note: LODMaterialMap is indexed by built RenderSection (including chunked sections), NEVER by
+				// FMeshDescription PolygonGroup ordinal. Evaluate each LOD completely before advancing to coarser
+				// LODs: prefer section-indexed RenderData for that LOD when LODMaterialMap is populated, and fall
+				// back to FMeshDescription / RenderData for that same LOD so LOD 0 is never skipped for LOD 1!
+				const FSkeletalMeshRenderData* RD = SkelMesh->GetResourceForRendering();
+				const int32 NumLODs = FMath::Max(SkelMesh->GetLODNum(), RD ? RD->LODRenderData.Num() : 0);
 
+				auto TryRasterizeRenderDataLod = [&](int32 LODIndex, bool& bOutRenderDataReadable) -> bool
+				{
+					bOutRenderDataReadable = false;
+					if (!RD || !RD->LODRenderData.IsValidIndex(LODIndex)) return false;
+					const FSkeletalMeshLODRenderData& LodData = RD->LODRenderData[LODIndex];
 					const FSkeletalMeshLODInfo* LodInfo = SkelMesh->GetLODInfo(LODIndex);
 					const TArray<int32>* LodMaterialMap = LodInfo ? &LodInfo->LODMaterialMap : nullptr;
 
-					FStaticMeshConstAttributes StaticAttrs(*MD);
-					TVertexInstanceAttributesConstRef<FVector2f> UVs = StaticAttrs.GetVertexInstanceUVs();
-					TPolygonGroupAttributesConstRef<FName> SlotNames = StaticAttrs.GetPolygonGroupMaterialSlotNames();
-					if (!UVs.IsValid() || UVs.GetNumChannels() == 0) continue;
-
-					int32 PgIdx = 0;
-					for (const FPolygonGroupID PG : MD->PolygonGroups().GetElementIDs())
+					const FStaticMeshVertexBuffer& SMVB = LodData.StaticVertexBuffers.StaticMeshVertexBuffer;
+					const uint32 NumV = SMVB.GetNumVertices();
+					if (NumV == 0 || SMVB.GetNumTexCoords() == 0 || SMVB.GetTexCoordData() == nullptr ||
+						!IsMultiSizeIndexContainerCPUAccessible(LodData.MultiSizeIndexContainer))
 					{
-						const FName PgSlot = SlotNames.IsValid() ? SlotNames[PG] : NAME_None;
-						int32 EffectiveMatIdx = INDEX_NONE;
-						if (LodMaterialMap && LodMaterialMap->IsValidIndex(PgIdx) && Mats.IsValidIndex((*LodMaterialMap)[PgIdx]))
-						{
-							EffectiveMatIdx = (*LodMaterialMap)[PgIdx];
-						}
-						else if (!PgSlot.IsNone())
-						{
-							for (int32 m = 0; m < Mats.Num(); ++m)
-							{
-								if (Mats[m].MaterialSlotName == PgSlot || Mats[m].ImportedMaterialSlotName == PgSlot)
-								{
-									EffectiveMatIdx = m;
-									break;
-								}
-							}
-						}
-						++PgIdx;
+						return false;
+					}
 
-						bool bMatchesTarget = false;
-						if (TargetMaterialIndex != INDEX_NONE)
-						{
-							if (EffectiveMatIdx != INDEX_NONE)
-							{
-								bMatchesTarget = (EffectiveMatIdx == TargetMaterialIndex);
-							}
-							else if (Mats.IsValidIndex(TargetMaterialIndex) && !PgSlot.IsNone())
-							{
-								bMatchesTarget = (PgSlot == Mats[TargetMaterialIndex].MaterialSlotName ||
-									PgSlot == Mats[TargetMaterialIndex].ImportedMaterialSlotName);
-							}
-						}
-						else
-						{
-							bMatchesTarget = (EffectiveMatIdx != INDEX_NONE)
-								? IsSkinMatEntry(EffectiveMatIdx)
-								: IsSkinMaterialSlotName(PgSlot.ToString());
-						}
+					bOutRenderDataReadable = true;
+					TArray<uint32> Indices;
+					LodData.MultiSizeIndexContainer.GetIndexBuffer(Indices);
+					bool bMatchedThisLod = false;
+					for (int32 SectionIndex = 0; SectionIndex < LodData.RenderSections.Num(); ++SectionIndex)
+					{
+						const FSkelMeshRenderSection& Sec = LodData.RenderSections[SectionIndex];
+						const int32 EffectiveMatIdx =
+							(LodMaterialMap && LodMaterialMap->IsValidIndex(SectionIndex) && Mats.IsValidIndex((*LodMaterialMap)[SectionIndex]))
+							? (*LodMaterialMap)[SectionIndex]
+							: static_cast<int32>(Sec.MaterialIndex);
 
-						if (!bMatchesTarget) continue;
+						if (TargetMaterialIndex != INDEX_NONE && EffectiveMatIdx != TargetMaterialIndex) continue;
+						if (TargetMaterialIndex == INDEX_NONE && !IsSkinMatEntry(EffectiveMatIdx)) continue;
 
-						for (const FTriangleID TID : MD->GetPolygonGroupTriangles(PG))
+						const uint32 StartI = Sec.BaseIndex;
+						const uint32 EndI = FMath::Min<uint32>(static_cast<uint32>(Indices.Num()), StartI + Sec.NumTriangles * 3u);
+						for (uint32 i = StartI; i + 2 < EndI; i += 3)
 						{
-							const TArrayView<const FVertexInstanceID> Insts = MD->GetTriangleVertexInstances(TID);
-							if (Insts.Num() != 3) continue;
-							RasterizeUvTri(FVector2D(UVs.Get(Insts[0], 0)), FVector2D(UVs.Get(Insts[1], 0)), FVector2D(UVs.Get(Insts[2], 0)));
-							bUserRasterizedAnyTri = true;
+							const uint32 I0 = Indices[i], I1 = Indices[i + 1], I2 = Indices[i + 2];
+							if (I0 < NumV && I1 < NumV && I2 < NumV)
+							{
+								RasterizeUvTri(FVector2D(SMVB.GetVertexUV(I0, 0)), FVector2D(SMVB.GetVertexUV(I1, 0)), FVector2D(SMVB.GetVertexUV(I2, 0)));
+								bMatchedThisLod = true;
+							}
 						}
 					}
-				}
+					return bMatchedThisLod;
+				};
 
-				// Fallback to RenderData UV0 across LODs (resolving LODMaterialMap per UE 5.9 SkeletalMesh.cpp:6781-6790)
-				if (!bUserRasterizedAnyTri)
+				for (int32 LODIndex = 0; LODIndex < NumLODs && !bUserRasterizedAnyTri; ++LODIndex)
 				{
-					if (const FSkeletalMeshRenderData* RD = SkelMesh->GetResourceForRendering())
+					const FSkeletalMeshLODInfo* LodInfo = SkelMesh->GetLODInfo(LODIndex);
+					const TArray<int32>* LodMaterialMap = LodInfo ? &LodInfo->LODMaterialMap : nullptr;
+					const bool bHasLodMaterialMap = (LodMaterialMap && LodMaterialMap->Num() > 0);
+
+					if (bHasLodMaterialMap)
 					{
-						for (int32 LODIndex = 0; LODIndex < RD->LODRenderData.Num() && !bUserRasterizedAnyTri; ++LODIndex)
+						bool bRenderDataReadable = false;
+						if (TryRasterizeRenderDataLod(LODIndex, bRenderDataReadable))
 						{
-							const FSkeletalMeshLODRenderData& LodData = RD->LODRenderData[LODIndex];
-							const FSkeletalMeshLODInfo* LodInfo = SkelMesh->GetLODInfo(LODIndex);
-							const TArray<int32>* LodMaterialMap = LodInfo ? &LodInfo->LODMaterialMap : nullptr;
+							bUserRasterizedAnyTri = true;
+							break;
+						}
+						// When LODMaterialMap is populated and RenderData is CPU-readable, RenderData is
+						// authoritative for this LOD's post-remap slot assignments; do NOT fall through to
+						// pre-remap FMeshDescription slot names on this same LOD!
+						if (bRenderDataReadable)
+						{
+							continue;
+						}
+					}
 
-							const FStaticMeshVertexBuffer& SMVB = LodData.StaticVertexBuffers.StaticMeshVertexBuffer;
-							const uint32 NumV = SMVB.GetNumVertices();
-							if (NumV > 0 && SMVB.GetNumTexCoords() > 0 && SMVB.GetTexCoordData() != nullptr && IsMultiSizeIndexContainerCPUAccessible(LodData.MultiSizeIndexContainer))
+					if (SkelMesh->HasMeshDescription(LODIndex))
+					{
+						if (const FMeshDescription* MD = SkelMesh->GetMeshDescription(LODIndex))
+						{
+							FStaticMeshConstAttributes StaticAttrs(*MD);
+							TVertexInstanceAttributesConstRef<FVector2f> UVs = StaticAttrs.GetVertexInstanceUVs();
+							TPolygonGroupAttributesConstRef<FName> SlotNames = StaticAttrs.GetPolygonGroupMaterialSlotNames();
+							if (UVs.IsValid() && UVs.GetNumChannels() > 0)
 							{
-								TArray<uint32> Indices;
-								LodData.MultiSizeIndexContainer.GetIndexBuffer(Indices);
-								for (int32 SectionIndex = 0; SectionIndex < LodData.RenderSections.Num(); ++SectionIndex)
+								for (const FPolygonGroupID PG : MD->PolygonGroups().GetElementIDs())
 								{
-									const FSkelMeshRenderSection& Sec = LodData.RenderSections[SectionIndex];
-									const int32 EffectiveMatIdx =
-										(LodMaterialMap && LodMaterialMap->IsValidIndex(SectionIndex) && Mats.IsValidIndex((*LodMaterialMap)[SectionIndex]))
-										? (*LodMaterialMap)[SectionIndex]
-										: static_cast<int32>(Sec.MaterialIndex);
-
-									if (TargetMaterialIndex != INDEX_NONE && EffectiveMatIdx != TargetMaterialIndex) continue;
-									if (TargetMaterialIndex == INDEX_NONE && !IsSkinMatEntry(EffectiveMatIdx)) continue;
-
-									const uint32 StartI = Sec.BaseIndex;
-									const uint32 EndI = FMath::Min<uint32>(static_cast<uint32>(Indices.Num()), StartI + Sec.NumTriangles * 3u);
-									for (uint32 i = StartI; i + 2 < EndI; i += 3)
+									const FName PgSlot = SlotNames.IsValid() ? SlotNames[PG] : NAME_None;
+									int32 EffectiveMatIdx = INDEX_NONE;
+									if (!PgSlot.IsNone())
 									{
-										const uint32 I0 = Indices[i], I1 = Indices[i + 1], I2 = Indices[i + 2];
-										if (I0 < NumV && I1 < NumV && I2 < NumV)
+										for (int32 m = 0; m < Mats.Num(); ++m)
 										{
-											RasterizeUvTri(FVector2D(SMVB.GetVertexUV(I0, 0)), FVector2D(SMVB.GetVertexUV(I1, 0)), FVector2D(SMVB.GetVertexUV(I2, 0)));
-											bUserRasterizedAnyTri = true;
+											if (Mats[m].MaterialSlotName == PgSlot || Mats[m].ImportedMaterialSlotName == PgSlot)
+											{
+												EffectiveMatIdx = m;
+												break;
+											}
 										}
+									}
+
+									bool bMatchesTarget = false;
+									if (TargetMaterialIndex != INDEX_NONE)
+									{
+										if (EffectiveMatIdx != INDEX_NONE)
+										{
+											bMatchesTarget = (EffectiveMatIdx == TargetMaterialIndex);
+										}
+										else if (Mats.IsValidIndex(TargetMaterialIndex) && !PgSlot.IsNone())
+										{
+											bMatchesTarget = (PgSlot == Mats[TargetMaterialIndex].MaterialSlotName ||
+												PgSlot == Mats[TargetMaterialIndex].ImportedMaterialSlotName);
+										}
+									}
+									else
+									{
+										bMatchesTarget = (EffectiveMatIdx != INDEX_NONE)
+											? IsSkinMatEntry(EffectiveMatIdx)
+											: IsSkinMaterialSlotName(PgSlot.ToString());
+									}
+
+									if (!bMatchesTarget) continue;
+
+									for (const FTriangleID TID : MD->GetPolygonGroupTriangles(PG))
+									{
+										const TArrayView<const FVertexInstanceID> Insts = MD->GetTriangleVertexInstances(TID);
+										if (Insts.Num() != 3) continue;
+										RasterizeUvTri(FVector2D(UVs.Get(Insts[0], 0)), FVector2D(UVs.Get(Insts[1], 0)), FVector2D(UVs.Get(Insts[2], 0)));
+										bUserRasterizedAnyTri = true;
 									}
 								}
 							}
+						}
+					}
+
+					if (!bUserRasterizedAnyTri && !bHasLodMaterialMap)
+					{
+						bool bUnusedReadable = false;
+						if (TryRasterizeRenderDataLod(LODIndex, bUnusedReadable))
+						{
+							bUserRasterizedAnyTri = true;
 						}
 					}
 				}
@@ -3322,9 +3392,15 @@ namespace ADO_NS
 				if (!Mat) continue;
 				const FString SlotStr = SlotNames.IsValidIndex(i) ? SlotNames[i].ToString() : FString();
 				const FString MatStr = Mat->GetName();
+				const UMaterialInstanceDynamic* AsMid = Cast<UMaterialInstanceDynamic>(Mat);
+				const FString ParentStr = (AsMid && AsMid->Parent) ? AsMid->Parent->GetName() : FString();
 				int32 Score = 0;
-				if (!IsSkinMaterialSlotName(SlotStr) || !IsSkinMaterialSlotName(MatStr)) Score -= 100;
-				const FString CombinedLower = (SlotStr + TEXT("_") + MatStr).ToLower();
+				if (!IsSkinMaterialSlotName(SlotStr) || !IsSkinMaterialSlotName(MatStr) ||
+					(!ParentStr.IsEmpty() && !IsSkinMaterialSlotName(ParentStr)))
+				{
+					Score -= 100;
+				}
+				const FString CombinedLower = (SlotStr + TEXT("_") + MatStr + TEXT("_") + ParentStr).ToLower();
 				if (CombinedLower.Contains(TEXT("skin")) || CombinedLower.Contains(TEXT("head")) ||
 					CombinedLower.Contains(TEXT("body")) || CombinedLower.Contains(TEXT("face")))
 				{

@@ -72,7 +72,9 @@ namespace ADO_NS
 		struct FBodyTriGrid
 		{
 			TArray<FBodyTri> Tris;
-			TMap<FIntVector, TArray<int32>> Cells;
+			TMap<FInt64Vector, TArray<int32>> Cells;
+			FVector Origin = FVector::ZeroVector;
+			bool bHasOrigin = false;
 			double CellSizeCm = 5.0;
 
 			void Reset(double InCellSizeCm = 5.0)
@@ -80,6 +82,8 @@ namespace ADO_NS
 				CellSizeCm = FMath::Max(InCellSizeCm, 1.0);
 				Tris.Reset();
 				Cells.Reset();
+				Origin = FVector::ZeroVector;
+				bHasOrigin = false;
 			}
 
 			void AddMesh(const FActualGpuMeshReadbackData& BodyGeom)
@@ -127,24 +131,31 @@ namespace ADO_NS
 						continue;
 					}
 
-					const FIntVector MinC = ToCell(Tri.Bounds.Min);
-					const FIntVector MaxC = ToCell(Tri.Bounds.Max);
-					const int64 CellCountX = static_cast<int64>(MaxC.X) - static_cast<int64>(MinC.X) + 1;
-					const int64 CellCountY = static_cast<int64>(MaxC.Y) - static_cast<int64>(MinC.Y) + 1;
-					const int64 CellCountZ = static_cast<int64>(MaxC.Z) - static_cast<int64>(MinC.Z) + 1;
-					if (CellCountX <= 0 || CellCountY <= 0 || CellCountZ <= 0 || (CellCountX * CellCountY * CellCountZ) > 4096)
+					if (!bHasOrigin)
+					{
+						Origin = Tri.A;
+						bHasOrigin = true;
+					}
+					const FInt64Vector MinC = ToCell(Tri.Bounds.Min);
+					const FInt64Vector MaxC = ToCell(Tri.Bounds.Max);
+					const int64 CellCountX = MaxC.X - MinC.X + 1;
+					const int64 CellCountY = MaxC.Y - MinC.Y + 1;
+					const int64 CellCountZ = MaxC.Z - MinC.Z + 1;
+					if (CellCountX <= 0 || CellCountY <= 0 || CellCountZ <= 0 ||
+						CellCountX > 4096 || CellCountY > 4096 || CellCountZ > 4096 ||
+						(CellCountX * CellCountY) > 4096 || (CellCountX * CellCountY * CellCountZ) > 4096)
 					{
 						continue;
 					}
 
 					const int32 TriIdx = Tris.Add(Tri);
-					for (int32 cz = MinC.Z; cz <= MaxC.Z; ++cz)
+					for (int64 cz = MinC.Z; cz <= MaxC.Z; ++cz)
 					{
-						for (int32 cy = MinC.Y; cy <= MaxC.Y; ++cy)
+						for (int64 cy = MinC.Y; cy <= MaxC.Y; ++cy)
 						{
-							for (int32 cx = MinC.X; cx <= MaxC.X; ++cx)
+							for (int64 cx = MinC.X; cx <= MaxC.X; ++cx)
 							{
-								Cells.FindOrAdd(FIntVector(cx, cy, cz)).Add(TriIdx);
+								Cells.FindOrAdd(FInt64Vector(cx, cy, cz)).Add(TriIdx);
 							}
 						}
 					}
@@ -157,12 +168,12 @@ namespace ADO_NS
 				AddMesh(BodyGeom);
 			}
 
-			FIntVector ToCell(const FVector& P) const
+			FInt64Vector ToCell(const FVector& P) const
 			{
-				return FIntVector(
-					FMath::FloorToInt32(P.X / CellSizeCm),
-					FMath::FloorToInt32(P.Y / CellSizeCm),
-					FMath::FloorToInt32(P.Z / CellSizeCm));
+				return FInt64Vector(
+					FMath::FloorToInt64((P.X - Origin.X) / CellSizeCm),
+					FMath::FloorToInt64((P.Y - Origin.Y) / CellSizeCm),
+					FMath::FloorToInt64((P.Z - Origin.Z) / CellSizeCm));
 			}
 
 			bool QuerySignedClearanceMm(const FVector& P, float& OutSignedClearanceMm, int32 MaxCellRadius = 4) const
@@ -176,7 +187,7 @@ namespace ADO_NS
 					double DistSq;
 				};
 
-				const FIntVector BaseC = ToCell(P);
+				const FInt64Vector BaseC = ToCell(P);
 				double BestDistSq = 1.0e18;
 				int32 BestTriIdx = INDEX_NONE;
 				FVector BestClosest = P;
@@ -228,7 +239,7 @@ namespace ADO_NS
 								{
 									continue;
 								}
-								const TArray<int32>* Bucket = Cells.Find(FIntVector(BaseC.X + dx, BaseC.Y + dy, BaseC.Z + dz));
+								const TArray<int32>* Bucket = Cells.Find(FInt64Vector(BaseC.X + dx, BaseC.Y + dy, BaseC.Z + dz));
 								if (!Bucket) continue;
 								for (int32 TIdx : *Bucket)
 								{
@@ -715,12 +726,14 @@ namespace ADO_NS
 		}
 
 		// Determine orthonormal anatomical basis {LateralAxis, ForwardAxis, UpAxis} from component/skeleton Up vector
-		// (humanoid skeletal mesh faces +Y, Lateral = +X, Up = +Z)
-		const FQuat BodyQuat = BodyComponent->GetComponentQuat();
-		FVector UpAxis = BodyQuat.RotateVector(FVector::UpVector).GetSafeNormal();
+		// (humanoid skeletal mesh faces +Y, Lateral = +X, Up = +Z). Use full ComponentTransform (with scale signs)
+		// and transform determinant handedness so negatively-scaled/mirrored components never invert ForwardAxis 180 deg.
+		const FTransform BodyXf = BodyComponent->GetComponentTransform();
+		const double BodyHandedness = (BodyXf.GetDeterminant() < 0.0) ? -1.0 : 1.0;
+		FVector UpAxis = BodyXf.TransformVector(FVector::UpVector).GetSafeNormal();
 		if (UpAxis.IsNearlyZero()) UpAxis = FVector::UpVector;
-		FVector LateralAxis = BodyQuat.RotateVector(FVector::ForwardVector).GetSafeNormal();
-		FVector ForwardAxis = BodyQuat.RotateVector(FVector::RightVector).GetSafeNormal();
+		FVector LateralAxis = BodyXf.TransformVector(FVector::ForwardVector).GetSafeNormal();
+		FVector ForwardAxis = BodyXf.TransformVector(FVector::RightVector).GetSafeNormal();
 		bool bHasSkelTorsoHalfWidth = false;
 		double SkelTorsoHalfWidth = 18.0;
 		if (USkeletalMeshComponent* SkelBody = Cast<USkeletalMeshComponent>(BodyComponent))
@@ -793,7 +806,7 @@ namespace ADO_NS
 			const FVector FallbackRef = (FMath::Abs(UpAxis.Z) < 0.9) ? FVector::UpVector : FVector::ForwardVector;
 			LateralAxis = FVector::CrossProduct(UpAxis, FallbackRef).GetSafeNormal();
 		}
-		ForwardAxis = FVector::CrossProduct(UpAxis, LateralAxis).GetSafeNormal();
+		ForwardAxis = (FVector::CrossProduct(UpAxis, LateralAxis) * BodyHandedness).GetSafeNormal();
 
 		// Build 3D uniform grid over body + optional inner-garment support triangles (multi-layer outfits)
 		GarmentFitInternal::FBodyTriGrid BodyGrid;
@@ -812,12 +825,16 @@ namespace ADO_NS
 			}
 		}
 
-		// Identify 3D open-boundary rim vertices on the garment (edges referenced by only 1 triangle using welded position keys)
-		auto QuantizePosKey = [](const FVector& P) -> FIntVector
+		// Identify 3D open-boundary rim vertices on the garment (edges referenced by only 1 triangle using LWC-safe welded position keys)
+		const FVector WeldOrigin = BodyBounds.GetCenter();
+		auto QuantizePosKey = [WeldOrigin](const FVector& P) -> FInt64Vector
 		{
-			return FIntVector(FMath::RoundToInt32(P.X * 10.0), FMath::RoundToInt32(P.Y * 10.0), FMath::RoundToInt32(P.Z * 10.0));
+			return FInt64Vector(
+				FMath::RoundToInt64((P.X - WeldOrigin.X) * 10.0),
+				FMath::RoundToInt64((P.Y - WeldOrigin.Y) * 10.0),
+				FMath::RoundToInt64((P.Z - WeldOrigin.Z) * 10.0));
 		};
-		TMap<FIntVector, int32> WeldedVertId;
+		TMap<FInt64Vector, int32> WeldedVertId;
 		TArray<int32> OrigToWelded;
 		OrigToWelded.Init(INDEX_NONE, GarmentGeom->WorldPositions.Num());
 		int32 NextWeldId = 0;
@@ -826,7 +843,7 @@ namespace ADO_NS
 			if (GarmentGeom->ValidSectionVertexMask.IsValidIndex(v) && !GarmentGeom->ValidSectionVertexMask[v]) continue;
 			const FVector& GP = GarmentGeom->WorldPositions[v];
 			if (GP.ContainsNaN()) continue;
-			const FIntVector Key = QuantizePosKey(GP);
+			const FInt64Vector Key = QuantizePosKey(GP);
 			int32* Found = WeldedVertId.Find(Key);
 			if (!Found)
 			{
@@ -1290,15 +1307,28 @@ namespace ADO_NS
 			}
 		};
 
+		if (SafeSteps > 0 && !ClothWorld)
+		{
+			Report.bPassed = false;
+			Report.FailureCode = TEXT("INVALID_INPUT");
+			Report.SummaryLog = TEXT("[AgentDataOptics — ClothSettle] Failed: ClothComponent has no World for requested simulation substeps.");
+			return Report;
+		}
+
 		if (ClothWorld)
 		{
 			for (int32 s = 0; s < SafeSteps; ++s)
 			{
-				if (SkelCloth && SkelCloth->GetClothingSimulationInteractor() != nullptr)
+				if (SkelCloth)
 				{
-					SkelCloth->TickClothing(SafeDt, SkelCloth->ClothTickFunction);
-					SkelCloth->WaitForExistingParallelClothSimulation_GameThread();
-					SkelCloth->MarkRenderDynamicDataDirty();
+					// Only tick clothing when an active ClothingSimulationInteractor exists; never call
+					// TickComponent() on a USkeletalMeshComponent here, which would advance & leak animation pose!
+					if (SkelCloth->GetClothingSimulationInteractor() != nullptr)
+					{
+						SkelCloth->TickClothing(SafeDt, SkelCloth->ClothTickFunction);
+						SkelCloth->WaitForExistingParallelClothSimulation_GameThread();
+						SkelCloth->MarkRenderDynamicDataDirty();
+					}
 				}
 				else
 				{

@@ -279,19 +279,78 @@ namespace ADO_NS
 		const bool bExactMatch = (NumBaseV == NumDefV);
 		const bool bExactTriTopology = bExactMatch && (BaseGeom->Indices.Num() == DefGeom->Indices.Num());
 
-		// Check whether DefGeom->WorldNormals are real varied normals (vs. dummy uniform UpVector fallback when CPU tangents are stripped)
+		// Check whether DefGeom->WorldNormals are real varied normals across valid unmasked vertices
+		// (vs. dummy uniform UpVector fallback when CPU tangents are stripped).
 		bool bDefNormalsNonUniform = false;
 		if (DefGeom->WorldNormals.Num() == NumDefV && NumDefV > 1)
 		{
-			const FVector FirstN = DefGeom->WorldNormals[0].GetSafeNormal();
-			for (int32 vi = 1; vi < NumDefV; ++vi)
+			bool bHaveFirstN = false;
+			FVector FirstN = FVector::ZeroVector;
+			for (int32 vi = 0; vi < NumDefV; ++vi)
 			{
-				if (FVector::DotProduct(FirstN, DefGeom->WorldNormals[vi].GetSafeNormal()) < 0.999)
+				if (DefGeom->ValidSectionVertexMask.IsValidIndex(vi) && !DefGeom->ValidSectionVertexMask[vi]) continue;
+				const FVector& RawN = DefGeom->WorldNormals[vi];
+				if (RawN.ContainsNaN()) continue;
+				const FVector N = RawN.GetSafeNormal();
+				if (N.IsNearlyZero()) continue;
+				if (!bHaveFirstN)
+				{
+					FirstN = N;
+					bHaveFirstN = true;
+				}
+				else if (FVector::DotProduct(FirstN, N) < 0.999)
 				{
 					bDefNormalsNonUniform = true;
 					break;
 				}
 			}
+		}
+
+		// Build baseline spatial point cloud before triangle fold evaluation so non-matching / subdivided
+		// meshes (including planar sheets with uniform vertex normals) can still verify winding against baseline normals.
+		DeformationDiffInternal::FSpatialPointCloud BaseCloud;
+		bool bBaseNormalsConsistentWithFaces = false;
+		if (!bExactMatch)
+		{
+			FBox BaseBox(ForceInit);
+			TArray<FVector> ValidBasePos;
+			TArray<FVector> ValidBaseNorm;
+			ValidBasePos.Reserve(NumBaseV);
+			ValidBaseNorm.Reserve(NumBaseV);
+			for (int32 v = 0; v < NumBaseV; ++v)
+			{
+				if (BaseGeom->ValidSectionVertexMask.IsValidIndex(v) && !BaseGeom->ValidSectionVertexMask[v]) continue;
+				const FVector& BP = BaseGeom->WorldPositions[v];
+				if (BP.ContainsNaN()) continue;
+				BaseBox += BP;
+				ValidBasePos.Add(BP);
+				const FVector RawBN = BaseGeom->WorldNormals.IsValidIndex(v) ? BaseGeom->WorldNormals[v] : FVector::ZeroVector;
+				ValidBaseNorm.Add(RawBN.ContainsNaN() ? FVector::ZeroVector : RawBN.GetSafeNormal());
+			}
+			if (ValidBasePos.Num() > 0 && BaseBox.IsValid)
+			{
+				BaseCloud.Build(ValidBasePos, ValidBaseNorm, FMath::Clamp(BaseBox.GetSize().GetMax() / 40.0, 0.8, 5.0));
+			}
+			// Verify baseline normals agree with baseline triangle winding (distinguishes real planar normals from dummy UpVector)
+			int32 BaseAgree = 0, BaseChecked = 0;
+			for (int32 bt = 0; bt + 2 < BaseGeom->Indices.Num(); bt += 3)
+			{
+				const int32 BI0 = static_cast<int32>(BaseGeom->Indices[bt]);
+				const int32 BI1 = static_cast<int32>(BaseGeom->Indices[bt + 1]);
+				const int32 BI2 = static_cast<int32>(BaseGeom->Indices[bt + 2]);
+				if (!BaseGeom->WorldPositions.IsValidIndex(BI0) || !BaseGeom->WorldPositions.IsValidIndex(BI1) || !BaseGeom->WorldPositions.IsValidIndex(BI2)) continue;
+				if (!BaseGeom->WorldNormals.IsValidIndex(BI0) || !BaseGeom->WorldNormals.IsValidIndex(BI1) || !BaseGeom->WorldNormals.IsValidIndex(BI2)) continue;
+				if ((BaseGeom->ValidSectionVertexMask.IsValidIndex(BI0) && !BaseGeom->ValidSectionVertexMask[BI0]) ||
+					(BaseGeom->ValidSectionVertexMask.IsValidIndex(BI1) && !BaseGeom->ValidSectionVertexMask[BI1]) ||
+					(BaseGeom->ValidSectionVertexMask.IsValidIndex(BI2) && !BaseGeom->ValidSectionVertexMask[BI2])) continue;
+				const FVector BCross = FVector::CrossProduct(BaseGeom->WorldPositions[BI2] - BaseGeom->WorldPositions[BI0], BaseGeom->WorldPositions[BI1] - BaseGeom->WorldPositions[BI0]);
+				if (BCross.ContainsNaN() || BCross.SizeSquared() < 1.0e-12) continue;
+				const FVector BAvgN = BaseGeom->WorldNormals[BI0] + BaseGeom->WorldNormals[BI1] + BaseGeom->WorldNormals[BI2];
+				if (BAvgN.ContainsNaN() || BAvgN.IsNearlyZero()) continue;
+				++BaseChecked;
+				if (FVector::DotProduct(BCross.GetSafeNormal(), BAvgN.GetSafeNormal()) > 0.25) ++BaseAgree;
+			}
+			bBaseNormalsConsistentWithFaces = (BaseChecked > 0 && BaseAgree * 4 >= BaseChecked * 3);
 		}
 
 		// Precompute per-vertex incident triangle area (cm^2) on deformed mesh for accurate volume integral
@@ -322,8 +381,16 @@ namespace ADO_NS
 			bool bBaselineAlreadyDegenerate = false;
 			FVector BaseCross = FVector::ZeroVector;
 			bool bHasValidBaseTri = false;
-			if (bExactTriTopology &&
-				BaseGeom->WorldPositions.IsValidIndex(I0) && BaseGeom->WorldPositions.IsValidIndex(I1) && BaseGeom->WorldPositions.IsValidIndex(I2))
+			const bool bSameTriIndices = bExactTriTopology &&
+				static_cast<int32>(BaseGeom->Indices[t]) == I0 &&
+				static_cast<int32>(BaseGeom->Indices[t + 1]) == I1 &&
+				static_cast<int32>(BaseGeom->Indices[t + 2]) == I2;
+			const bool bBaseTriVerticesValid = bSameTriIndices &&
+				BaseGeom->WorldPositions.IsValidIndex(I0) && BaseGeom->WorldPositions.IsValidIndex(I1) && BaseGeom->WorldPositions.IsValidIndex(I2) &&
+				(!BaseGeom->ValidSectionVertexMask.IsValidIndex(I0) || BaseGeom->ValidSectionVertexMask[I0]) &&
+				(!BaseGeom->ValidSectionVertexMask.IsValidIndex(I1) || BaseGeom->ValidSectionVertexMask[I1]) &&
+				(!BaseGeom->ValidSectionVertexMask.IsValidIndex(I2) || BaseGeom->ValidSectionVertexMask[I2]);
+			if (bBaseTriVerticesValid)
 			{
 				const FVector& B0 = BaseGeom->WorldPositions[I0];
 				const FVector& B1 = BaseGeom->WorldPositions[I1];
@@ -346,7 +413,7 @@ namespace ADO_NS
 			}
 			const FVector FaceN = RawCross / TwiceArea;
 			bool bTriangleFolded = false;
-			if (bExactTriTopology && bHasValidBaseTri)
+			if (bHasValidBaseTri)
 			{
 				if (FVector::DotProduct(FaceN, BaseCross.GetSafeNormal()) < -0.25)
 				{
@@ -356,10 +423,27 @@ namespace ADO_NS
 			else if (bDefNormalsNonUniform &&
 				DefGeom->WorldNormals.IsValidIndex(I0) && DefGeom->WorldNormals.IsValidIndex(I1) && DefGeom->WorldNormals.IsValidIndex(I2))
 			{
-				const FVector AvgVN = (DefGeom->WorldNormals[I0] + DefGeom->WorldNormals[I1] + DefGeom->WorldNormals[I2]).GetSafeNormal();
-				if (!AvgVN.IsNearlyZero() && FVector::DotProduct(FaceN, AvgVN) < -0.25)
+				const FVector RawAvgVN = DefGeom->WorldNormals[I0] + DefGeom->WorldNormals[I1] + DefGeom->WorldNormals[I2];
+				if (!RawAvgVN.ContainsNaN())
 				{
-					bTriangleFolded = true;
+					const FVector AvgVN = RawAvgVN.GetSafeNormal();
+					if (!AvgVN.IsNearlyZero() && FVector::DotProduct(FaceN, AvgVN) < -0.25)
+					{
+						bTriangleFolded = true;
+					}
+				}
+			}
+			else if (bBaseNormalsConsistentWithFaces && BaseCloud.Points.Num() > 0)
+			{
+				double CentroidDistCm = 0.0;
+				const int32 NearB = BaseCloud.QueryNearestIndex((P0 + P1 + P2) / 3.0, CentroidDistCm);
+				if (NearB != INDEX_NONE && BaseCloud.Normals.IsValidIndex(NearB))
+				{
+					const FVector& RefBN = BaseCloud.Normals[NearB];
+					if (!RefBN.ContainsNaN() && !RefBN.IsNearlyZero() && FVector::DotProduct(FaceN, RefBN) < -0.25)
+					{
+						bTriangleFolded = true;
+					}
 				}
 			}
 			if (bTriangleFolded)
@@ -370,29 +454,6 @@ namespace ADO_NS
 			PerVertAreaCm2[I0] += ThirdArea;
 			PerVertAreaCm2[I1] += ThirdArea;
 			PerVertAreaCm2[I2] += ThirdArea;
-		}
-
-		DeformationDiffInternal::FSpatialPointCloud BaseCloud;
-		if (!bExactMatch)
-		{
-			FBox BaseBox(ForceInit);
-			TArray<FVector> ValidBasePos;
-			TArray<FVector> ValidBaseNorm;
-			ValidBasePos.Reserve(NumBaseV);
-			ValidBaseNorm.Reserve(NumBaseV);
-			for (int32 v = 0; v < NumBaseV; ++v)
-			{
-				if (BaseGeom->ValidSectionVertexMask.IsValidIndex(v) && !BaseGeom->ValidSectionVertexMask[v]) continue;
-				const FVector& BP = BaseGeom->WorldPositions[v];
-				if (BP.ContainsNaN()) continue;
-				BaseBox += BP;
-				ValidBasePos.Add(BP);
-				ValidBaseNorm.Add(BaseGeom->WorldNormals.IsValidIndex(v) ? BaseGeom->WorldNormals[v] : FVector::UpVector);
-			}
-			if (ValidBasePos.Num() > 0 && BaseBox.IsValid)
-			{
-				BaseCloud.Build(ValidBasePos, ValidBaseNorm, FMath::Clamp(BaseBox.GetSize().GetMax() / 40.0, 0.8, 5.0));
-			}
 		}
 
 		const bool bCheckPinnedBorder = (PinnedBorderOutsideRadiusCm > 0.1f);
@@ -462,15 +523,28 @@ namespace ADO_NS
 				if (DispMm > 0.1f)
 				{
 					++Report.DisplacedVertexCount;
-					VolSumCm3 += DispCm * PerVertAreaCm2[v];
+					const FVector BNN = BN.ContainsNaN() ? FVector::ZeroVector : BN.GetSafeNormal();
+					const double NormalDispCm = !BNN.IsNearlyZero()
+						? FMath::Abs(FVector::DotProduct(DP - BP, BNN))
+						: DispCm;
+					if (FMath::IsFinite(NormalDispCm))
+					{
+						VolSumCm3 += NormalDispCm * PerVertAreaCm2[v];
+					}
 					if (DefGeom->WorldNormals.IsValidIndex(v))
 					{
-						const FVector DN = DefGeom->WorldNormals[v].GetSafeNormal();
-						const FVector BNN = BN.GetSafeNormal();
-						if (!DN.IsNearlyZero() && !BNN.IsNearlyZero())
+						const FVector& RawDN = DefGeom->WorldNormals[v];
+						if (!RawDN.ContainsNaN() && !BNN.IsNearlyZero())
 						{
-							const float TiltDeg = static_cast<float>(FMath::RadiansToDegrees(FMath::Acos(FMath::Clamp(FVector::DotProduct(BNN, DN), -1.0, 1.0))));
-							Report.RimNormalTiltGainDeg = FMath::Max(Report.RimNormalTiltGainDeg, TiltDeg);
+							const FVector DN = RawDN.GetSafeNormal();
+							if (!DN.IsNearlyZero())
+							{
+								const float TiltDeg = static_cast<float>(FMath::RadiansToDegrees(FMath::Acos(FMath::Clamp(FVector::DotProduct(BNN, DN), -1.0, 1.0))));
+								if (FMath::IsFinite(TiltDeg))
+								{
+									Report.RimNormalTiltGainDeg = FMath::Max(Report.RimNormalTiltGainDeg, TiltDeg);
+								}
+							}
 						}
 					}
 				}
