@@ -47,6 +47,7 @@
 #include "HAL/IConsoleManager.h"
 #include "MaterialCachedData.h"
 #include "Materials/Material.h"
+#include "Materials/MaterialExpressionAdd.h"
 #include "Materials/MaterialExpressionConstant.h"
 #include "Materials/MaterialExpressionConstant3Vector.h"
 #include "Materials/MaterialExpressionFunctionInput.h"
@@ -2822,6 +2823,27 @@ bool FADO_Wave2VsmExposureAndRtHazardsTest::RunTest(const FString& Parameters)
 		CallerSample->MipValueMode = TMVM_MipLevel;
 		const FADOLumenLightingHazardsReport FnOutPassRep = Sub->AuditLumenAndRayTracingSceneHazards(CallerOutMat.Get());
 		TestTrue(TEXT("CubeArray returned via MaterialFunctionCall into TMVM_MipLevel sample passes UE-263190 audit"), FnOutPassRep.bPassed);
+
+		// Deep graph (> 64 expression hops) must NOT be truncated by recursion depth limits
+		TStrongObjectPtr<UMaterial> DeepChainMat(NewObject<UMaterial>(GetTransientPackage(), TEXT("ADO_Test_DeepChainCubeArrayMat")));
+		UMaterialExpressionTextureSampleParameterCubeArray* DeepSample =
+			NewObject<UMaterialExpressionTextureSampleParameterCubeArray>(DeepChainMat.Get());
+		DeepSample->MipValueMode = TMVM_None;
+		DeepChainMat->GetExpressionCollection().AddExpression(DeepSample);
+		UMaterialExpression* ChainTail = DeepSample;
+		for (int32 Hop = 0; Hop < 75; ++Hop)
+		{
+			UMaterialExpressionAdd* AddNode = NewObject<UMaterialExpressionAdd>(DeepChainMat.Get());
+			AddNode->A.Connect(0, ChainTail);
+			DeepChainMat->GetExpressionCollection().AddExpression(AddNode);
+			ChainTail = AddNode;
+		}
+		DeepChainMat->GetEditorOnlyData()->BaseColor.Connect(0, ChainTail);
+		DeepChainMat->UpdateCachedExpressionData();
+
+		const FADOLumenLightingHazardsReport DeepFailRep = Sub->AuditLumenAndRayTracingSceneHazards(DeepChainMat.Get());
+		TestFalse(TEXT("Deep 75-hop CubeArray(TMVM_None) chain is still detected without depth truncation"), DeepFailRep.bPassed);
+		TestEqual(TEXT("Deep 75-hop CubeArray count == 1"), DeepFailRep.HwrtCubeArrayOpcodeMaterialCount, 1);
 	}
 
 	// 2. Scene-wide check: UE-384626 Non-Nanite VSM ghost shadow, UE-351204 distant PointLight VSM thrash,
