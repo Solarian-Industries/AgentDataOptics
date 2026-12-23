@@ -1557,20 +1557,24 @@ namespace ADO_NS
 			bHasTargetBounds = true;
 			TargetBoundsCenter = SingleSkyLight->GetComponentLocation();
 		}
-		else if (SingleActor && !Cast<APostProcessVolume>(SingleActor))
+		else if (SingleActor)
 		{
-			FVector Origin = FVector::ZeroVector;
-			FVector Extent = FVector::ZeroVector;
-			SingleActor->GetActorBounds(/*bOnlyCollidingComponents=*/false, Origin, Extent);
-			bHasTargetBounds = true;
-			if (!Extent.IsNearlyZero())
+			const APostProcessVolume* TargetAsPpv = Cast<APostProcessVolume>(SingleActor);
+			if (!TargetAsPpv || TargetAsPpv->bUnbound == 0)
 			{
-				TargetBoundsCenter = Origin;
-				TargetBoundsRadius = static_cast<float>(Extent.Size());
-			}
-			else
-			{
-				TargetBoundsCenter = SingleActor->GetActorLocation();
+				FVector Origin = FVector::ZeroVector;
+				FVector Extent = FVector::ZeroVector;
+				SingleActor->GetActorBounds(/*bOnlyCollidingComponents=*/false, Origin, Extent);
+				bHasTargetBounds = true;
+				if (!Extent.IsNearlyZero())
+				{
+					TargetBoundsCenter = Origin;
+					TargetBoundsRadius = static_cast<float>(Extent.Size());
+				}
+				else
+				{
+					TargetBoundsCenter = SingleActor->GetActorLocation();
+				}
 			}
 		}
 
@@ -1594,19 +1598,11 @@ namespace ADO_NS
 			const FPostProcessSettings& S = PPV->Settings;
 
 			bool bPpvAppliesToRenderScope = false;
-			if (SinglePpv != nullptr)
-			{
-				bPpvAppliesToRenderScope = (PPV == SinglePpv || PPV->bUnbound != 0);
-			}
-			else if (bIsWholeWorldTarget)
-			{
-				bPpvAppliesToRenderScope = (PPV->bUnbound != 0);
-			}
-			else if (PPV->bUnbound != 0)
+			if (PPV == SinglePpv || PPV->bUnbound != 0)
 			{
 				bPpvAppliesToRenderScope = true;
 			}
-			else if (bHasTargetBounds)
+			else if (!bIsWholeWorldTarget && bHasTargetBounds)
 			{
 				// UE 5.9 AVolume::EncompassesPoint writes -1.0f when the volume has no collision/brush geometry
 				// (see World.cpp DistanceToPoint >= 0 guard), so require DistToPpv >= 0.0f before checking BlendRadius.
