@@ -214,6 +214,9 @@ namespace ADO_NS
 		TStrongObjectPtr<UTextureRenderTarget2D> FloatRT;
 		TStrongObjectPtr<USceneCaptureComponent2D> CaptureComp;
 		TMap<TWeakObjectPtr<UPrimitiveComponent>, TUniquePtr<FActualGpuMeshReadbackData>> CachedGeometry;
+		TSet<TWeakObjectPtr<UPrimitiveComponent>> PendingGpuSkinDispatchComps;
+		TSet<TWeakObjectPtr<UPrimitiveComponent>> DispatchedSinceInvalidateAll;
+		bool bAllPendingGpuSkinDispatch = false;
 
 		bool bHasLastCaptureView = false;
 		FVector LastCamLoc = FVector::ZeroVector;

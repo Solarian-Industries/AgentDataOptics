@@ -6,6 +6,7 @@
 
 #include "Animation/AnimSequenceBase.h"
 #include "Animation/AnimSingleNodeInstance.h"
+#include "ClothingSystemRuntimeTypes.h"
 #include "Components/PrimitiveComponent.h"
 #include "Components/SkeletalMeshComponent.h"
 #include "Components/SkinnedMeshComponent.h"
@@ -132,17 +133,38 @@ namespace ADO_NS
 					const bool bHasMorphDeltas = (CpuBoneLocalPos.Num() > 0) &&
 						AccumulateActiveMorphTargetPositionDeltas(TargetSkinned, TargetGpu.ActiveLOD, CpuBoneLocalPos.Num(), PreSkinMorphDelta);
 
+					// Detect active Chaos Cloth sections and active MeshDeformer LODs so CPU bone+morph divergence
+					// (MaxCpuFullVsGpuMm) does not report expected cloth drape or deformer offsets as skinning bugs.
+					const bool bHasActiveMeshDeformer = (TargetSkinned->GetMeshDeformerInstanceForLOD(TargetGpu.ActiveLOD) != nullptr);
+					TMap<int32, FClothSimulData> ActiveClothData;
+					FMatrix UnusedClothXform = FMatrix::Identity;
+					float ActiveClothBlendWeight = 0.0f;
+					TargetSkinned->GetUpdateClothSimulationData_AnyThread(ActiveClothData, UnusedClothXform, ActiveClothBlendWeight);
+					const bool bHasActiveCloth = (ActiveClothBlendWeight > KINDA_SMALL_NUMBER && ActiveClothData.Num() > 0);
+
 					TArray<int32> VertToSectionIdx;
-					if (bHasMorphDeltas)
+					TArray<bool> VertDrivenByCloth;
+					if (bHasMorphDeltas || bHasActiveCloth)
 					{
 						VertToSectionIdx.Init(INDEX_NONE, CpuBoneLocalPos.Num());
+						if (bHasActiveCloth)
+						{
+							VertDrivenByCloth.Init(false, CpuBoneLocalPos.Num());
+						}
 						for (int32 s = 0; s < LODData.RenderSections.Num(); ++s)
 						{
 							const FSkelMeshRenderSection& Sec = LODData.RenderSections[s];
 							const int32 EndV = FMath::Min<int32>(static_cast<int32>(Sec.BaseVertexIndex + Sec.NumVertices), CpuBoneLocalPos.Num());
+							const bool bSecHasActiveCloth = bHasActiveCloth &&
+								Sec.HasClothingData() &&
+								ActiveClothData.Contains(Sec.CorrespondClothAssetIndex);
 							for (int32 vi = static_cast<int32>(Sec.BaseVertexIndex); vi < EndV; ++vi)
 							{
 								VertToSectionIdx[vi] = s;
+								if (bSecHasActiveCloth)
+								{
+									VertDrivenByCloth[vi] = true;
+								}
 							}
 						}
 					}
@@ -165,6 +187,11 @@ namespace ADO_NS
 								{
 									Stamp.MaxCpuBoneOnlyVsGpuMm = FMath::Max(Stamp.MaxCpuBoneOnlyVsGpuMm, BoneDiffMm);
 								}
+							}
+
+							if (bHasActiveMeshDeformer || (VertDrivenByCloth.IsValidIndex(v) && VertDrivenByCloth[v]))
+							{
+								continue;
 							}
 
 							FVector3f FullLocal = CpuBoneLocalPos[v];
@@ -227,6 +254,7 @@ namespace ADO_NS
 			TArray<FVector> LocalFocusPoints;
 			FVector LocalAvgNormal = FVector::ZeroVector;
 			double MaxOutwardProjCm = -1.0e9;
+			bool bFoundFrontApex = false;
 			FVector ApexWorldPos = WorldFocusPoint;
 
 			const double FocusRadSq = FMath::Square(static_cast<double>(SafeFocusRad));
@@ -241,22 +269,31 @@ namespace ADO_NS
 				if (P.ContainsNaN()) continue;
 				const double DistSq = FVector::DistSquared(P, WorldFocusPoint);
 				if (!FMath::IsFinite(DistSq)) continue;
+
+				const bool bHasValidNormal = TargetGpu.WorldNormals.IsValidIndex(v) && !TargetGpu.WorldNormals[v].ContainsNaN() && !TargetGpu.WorldNormals[v].IsNearlyZero();
+				// Reject opposite back-wall torso/double-wall vertices so they never cancel LocalAvgNormal or pollute annular prominence baselines
+				const bool bFacesOutward = !bHasValidNormal || (FVector::DotProduct(TargetGpu.WorldNormals[v], SafeOutAxis) > 0.15);
+
 				if (DistSq <= FocusRadSq)
 				{
 					FocusVertIndices.Add(v);
 					LocalFocusPoints.Add(P);
-					if (TargetGpu.WorldNormals.IsValidIndex(v) && !TargetGpu.WorldNormals[v].ContainsNaN())
+					if (bHasValidNormal && bFacesOutward)
 					{
 						LocalAvgNormal += TargetGpu.WorldNormals[v];
 					}
-					const double ProjOut = FVector::DotProduct(P - WorldFocusPoint, SafeOutAxis);
-					if (FMath::IsFinite(ProjOut) && ProjOut > MaxOutwardProjCm)
+					if (bFacesOutward)
 					{
-						MaxOutwardProjCm = ProjOut;
-						ApexWorldPos = P;
+						const double ProjOut = FVector::DotProduct(P - WorldFocusPoint, SafeOutAxis);
+						if (FMath::IsFinite(ProjOut) && ProjOut > MaxOutwardProjCm)
+						{
+							MaxOutwardProjCm = ProjOut;
+							ApexWorldPos = P;
+							bFoundFrontApex = true;
+						}
 					}
 				}
-				if (DistSq >= RingInnerSq && DistSq <= RingOuterSq)
+				if (DistSq >= RingInnerSq && DistSq <= RingOuterSq && bFacesOutward)
 				{
 					const FVector D = P - WorldFocusPoint;
 					AnnularSamplesUVW.Add(FVector(
@@ -297,7 +334,7 @@ namespace ADO_NS
 				}
 			}
 
-			if (LocalFocusPoints.Num() > 0 && AnnularSamplesUVW.Num() > 0)
+			if (bFoundFrontApex && AnnularSamplesUVW.Num() > 0)
 			{
 				const double BaselineCm = EvaluateTiltInvariantAnnularBaselineCm(AnnularSamplesUVW);
 				Stamp.GpuLocalApexProminenceMm = static_cast<float>((MaxOutwardProjCm - BaselineCm) * 10.0);
@@ -428,51 +465,200 @@ namespace ADO_NS
 				Stamp.GpuMinEdgeCompressionRatio = (MinCompress < 998.0f) ? MinCompress : 1.0f;
 			}
 
-			// Optional underlying body poke-through check in 3D focus region
+			// Optional underlying body poke-through check in 3D focus region (closest-triangle projection + proximity/normal guards)
 			if (OptionalUnderlyingBodyComponent)
 			{
 				if (const FActualGpuMeshReadbackData* BodyGpu = Session.GetOrReadGeometry(OptionalUnderlyingBodyComponent))
 				{
-					TArray<int32> BodyVertsInRange;
-					const double BodySearchSq = FMath::Square(static_cast<double>(SafeFocusRad * 1.6f));
-					for (int32 bv = 0; bv < BodyGpu->WorldPositions.Num(); ++bv)
+					struct FLocalBodyTri
 					{
-						if (BodyGpu->ValidSectionVertexMask.IsValidIndex(bv) && !BodyGpu->ValidSectionVertexMask[bv]) continue;
-						const FVector& BP = BodyGpu->WorldPositions[bv];
-						if (BP.ContainsNaN()) continue;
-						if (FVector::DistSquared(BP, WorldFocusPoint) <= BodySearchSq)
+						FVector A, B, C;
+						FVector OutNormal;
+						FVector NA, NB, NC;
+						bool bHasVertNormals = false;
+					};
+					constexpr double BodyGridCellCm = 2.5;
+					constexpr double MaxBodyProxCm = 4.0;
+					constexpr double MaxBodyProxSq = MaxBodyProxCm * MaxBodyProxCm;
+					const double BodySearchSq = FMath::Square(static_cast<double>(SafeFocusRad * 1.6f) + MaxBodyProxCm);
+
+					TArray<FLocalBodyTri> LocalBodyTris;
+					TMap<FIntVector, TArray<int32>> BodyTriGrid;
+					// Shift coordinates relative to WorldFocusPoint before cell quantization (LWC int32 overflow safety)
+					// and clamp to the focus ROI box so a single giant/exploded triangle cannot OOM BodyTriGrid.
+					const int32 MaxRoiCellRadius = FMath::CeilToInt32((static_cast<double>(SafeFocusRad * 1.6f) + MaxBodyProxCm) / BodyGridCellCm) + 2;
+					auto ToBodyCell = [BodyGridCellCm, &WorldFocusPoint](const FVector& P) -> FIntVector
+					{
+						const FVector Rel = P - WorldFocusPoint;
+						return FIntVector(
+							FMath::FloorToInt32(Rel.X / BodyGridCellCm),
+							FMath::FloorToInt32(Rel.Y / BodyGridCellCm),
+							FMath::FloorToInt32(Rel.Z / BodyGridCellCm));
+					};
+
+					for (int32 t = 0; t + 2 < BodyGpu->Indices.Num(); t += 3)
+					{
+						const int32 B0 = static_cast<int32>(BodyGpu->Indices[t]);
+						const int32 B1 = static_cast<int32>(BodyGpu->Indices[t + 1]);
+						const int32 B2 = static_cast<int32>(BodyGpu->Indices[t + 2]);
+						if (!BodyGpu->WorldPositions.IsValidIndex(B0) || !BodyGpu->WorldPositions.IsValidIndex(B1) || !BodyGpu->WorldPositions.IsValidIndex(B2)) continue;
+						if (BodyGpu->ValidSectionVertexMask.IsValidIndex(B0) && !BodyGpu->ValidSectionVertexMask[B0]) continue;
+						if (BodyGpu->ValidSectionVertexMask.IsValidIndex(B1) && !BodyGpu->ValidSectionVertexMask[B1]) continue;
+						if (BodyGpu->ValidSectionVertexMask.IsValidIndex(B2) && !BodyGpu->ValidSectionVertexMask[B2]) continue;
+
+						const FVector& PA = BodyGpu->WorldPositions[B0];
+						const FVector& PB = BodyGpu->WorldPositions[B1];
+						const FVector& PC = BodyGpu->WorldPositions[B2];
+						if (PA.ContainsNaN() || PB.ContainsNaN() || PC.ContainsNaN()) continue;
+						const FVector Cent = (PA + PB + PC) / 3.0;
+						if (FVector::DistSquared(Cent, WorldFocusPoint) > BodySearchSq) continue;
+
+						FVector GeoN = FVector::CrossProduct(PC - PA, PB - PA).GetSafeNormal();
+						if (GeoN.IsNearlyZero()) continue;
+
+						FLocalBodyTri Tri;
+						Tri.A = PA; Tri.B = PB; Tri.C = PC;
+						if (BodyGpu->WorldNormals.IsValidIndex(B0) && BodyGpu->WorldNormals.IsValidIndex(B1) && BodyGpu->WorldNormals.IsValidIndex(B2) &&
+							!BodyGpu->WorldNormals[B0].ContainsNaN() && !BodyGpu->WorldNormals[B1].ContainsNaN() && !BodyGpu->WorldNormals[B2].ContainsNaN())
 						{
-							BodyVertsInRange.Add(bv);
+							Tri.NA = BodyGpu->WorldNormals[B0].GetSafeNormal();
+							Tri.NB = BodyGpu->WorldNormals[B1].GetSafeNormal();
+							Tri.NC = BodyGpu->WorldNormals[B2].GetSafeNormal();
+							const FVector AvgVN = (Tri.NA + Tri.NB + Tri.NC).GetSafeNormal();
+							if (!AvgVN.IsNearlyZero())
+							{
+								if (FVector::DotProduct(GeoN, AvgVN) < 0.0) GeoN = -GeoN;
+								Tri.bHasVertNormals = true;
+							}
+						}
+						Tri.OutNormal = GeoN;
+
+						FIntVector CMin = ToBodyCell(PA.ComponentMin(PB).ComponentMin(PC));
+						FIntVector CMax = ToBodyCell(PA.ComponentMax(PB).ComponentMax(PC));
+						CMin.X = FMath::Max(CMin.X, -MaxRoiCellRadius);
+						CMin.Y = FMath::Max(CMin.Y, -MaxRoiCellRadius);
+						CMin.Z = FMath::Max(CMin.Z, -MaxRoiCellRadius);
+						CMax.X = FMath::Min(CMax.X, MaxRoiCellRadius);
+						CMax.Y = FMath::Min(CMax.Y, MaxRoiCellRadius);
+						CMax.Z = FMath::Min(CMax.Z, MaxRoiCellRadius);
+						if (CMin.X > CMax.X || CMin.Y > CMax.Y || CMin.Z > CMax.Z) continue;
+						const int64 CellCount = static_cast<int64>(CMax.X - CMin.X + 1) * static_cast<int64>(CMax.Y - CMin.Y + 1) * static_cast<int64>(CMax.Z - CMin.Z + 1);
+						if (CellCount > 4096) continue;
+
+						const int32 TriIdx = LocalBodyTris.Add(Tri);
+						for (int32 cz = CMin.Z; cz <= CMax.Z; ++cz)
+						{
+							for (int32 cy = CMin.Y; cy <= CMax.Y; ++cy)
+							{
+								for (int32 cx = CMin.X; cx <= CMax.X; ++cx)
+								{
+									BodyTriGrid.FindOrAdd(FIntVector(cx, cy, cz)).Add(TriIdx);
+								}
+							}
 						}
 					}
-					if (BodyVertsInRange.Num() > 0)
+
+					if (LocalBodyTris.Num() > 0)
 					{
 						float MinClearMm = 9999.0f;
 						int32 PokeCount = 0;
-						for (int32 gv = 0; gv < TargetGpu.WorldPositions.Num(); ++gv)
+						TSet<int32> VisitedTris;
+						for (int32 gv : FocusVertIndices)
 						{
-							if (!TargetGpu.ValidSectionVertexMask[gv]) continue;
 							const FVector& GP = TargetGpu.WorldPositions[gv];
-							if (GP.ContainsNaN() || FVector::DistSquared(GP, WorldFocusPoint) > FocusRadSq) continue;
+							const bool bHasGN = TargetGpu.WorldNormals.IsValidIndex(gv) && !TargetGpu.WorldNormals[gv].ContainsNaN();
+							const FVector GN = bHasGN ? TargetGpu.WorldNormals[gv].GetSafeNormal() : FVector::ZeroVector;
+							const FIntVector BaseCell = ToBodyCell(GP);
 
-							double BestDistSq = DBL_MAX;
-							int32 BestB = INDEX_NONE;
-							for (int32 bv : BodyVertsInRange)
+							double BestDistSq = MaxBodyProxSq;
+							FVector BestQ = FVector::ZeroVector;
+							FVector BestNormalSum = FVector::ZeroVector;
+							bool bFoundHit = false;
+							VisitedTris.Reset();
+
+							for (int32 dz = -2; dz <= 2; ++dz)
 							{
-								const double D2 = FVector::DistSquared(GP, BodyGpu->WorldPositions[bv]);
-								if (D2 < BestDistSq)
+								for (int32 dy = -2; dy <= 2; ++dy)
 								{
-									BestDistSq = D2;
-									BestB = bv;
+									for (int32 dx = -2; dx <= 2; ++dx)
+									{
+										const TArray<int32>* Bucket = BodyTriGrid.Find(BaseCell + FIntVector(dx, dy, dz));
+										if (!Bucket) continue;
+										for (int32 TriIdx : *Bucket)
+										{
+											bool bAlready = false;
+											VisitedTris.Add(TriIdx, &bAlready);
+											if (bAlready) continue;
+
+											const FLocalBodyTri& Tri = LocalBodyTris[TriIdx];
+											// Reject opposite back-wall body triangles
+											if (bHasGN && !GN.IsNearlyZero() && FVector::DotProduct(GN, Tri.OutNormal) < -0.15)
+											{
+												continue;
+											}
+
+											const FVector Q = FMath::ClosestPointOnTriangleToPoint(GP, Tri.A, Tri.B, Tri.C);
+											const double D2 = FVector::DistSquared(GP, Q);
+											const double TieEpsSq = FMath::Max(1.0e-4, BestDistSq * 2.0e-3 + 1.0e-4);
+											if (D2 > BestDistSq + TieEpsSq) continue;
+
+											FVector UseN = Tri.OutNormal;
+											if (Tri.bHasVertNormals)
+											{
+												// Direct silent 3D barycentric solve (avoids FMath::ComputeBaryCentric2D LogUnrealMath warning spam on sliver tris)
+												const FVector V0 = Tri.B - Tri.A;
+												const FVector V1 = Tri.C - Tri.A;
+												const FVector V2 = Q - Tri.A;
+												const double D00 = FVector::DotProduct(V0, V0);
+												const double D01 = FVector::DotProduct(V0, V1);
+												const double D11 = FVector::DotProduct(V1, V1);
+												const double D20 = FVector::DotProduct(V2, V0);
+												const double D21 = FVector::DotProduct(V2, V1);
+												const double Denom = D00 * D11 - D01 * D01;
+												if (FMath::Abs(Denom) > 1.0e-12)
+												{
+													const double BaryV = (D11 * D20 - D01 * D21) / Denom;
+													const double BaryW = (D00 * D21 - D01 * D20) / Denom;
+													const double BaryU = 1.0 - BaryV - BaryW;
+													if (FMath::IsFinite(BaryU) && FMath::IsFinite(BaryV) && FMath::IsFinite(BaryW) &&
+														BaryU >= -0.02 && BaryV >= -0.02 && BaryW >= -0.02)
+													{
+														const FVector InterpN = (Tri.NA * BaryU + Tri.NB * BaryV + Tri.NC * BaryW).GetSafeNormal();
+														if (!InterpN.IsNearlyZero() && FVector::DotProduct(InterpN, Tri.OutNormal) > 0.25)
+														{
+															UseN = InterpN;
+														}
+													}
+												}
+											}
+
+											if (!bFoundHit || D2 + TieEpsSq < BestDistSq)
+											{
+												BestDistSq = D2;
+												BestQ = Q;
+												BestNormalSum = UseN;
+												bFoundHit = true;
+											}
+											else
+											{
+												BestNormalSum += UseN;
+												if (D2 < BestDistSq)
+												{
+													BestDistSq = D2;
+													BestQ = Q;
+												}
+											}
+										}
+									}
 								}
 							}
-							if (BestB != INDEX_NONE && BodyGpu->WorldNormals.IsValidIndex(BestB))
+
+							if (bFoundHit && BestDistSq <= MaxBodyProxSq)
 							{
-								const FVector& BP = BodyGpu->WorldPositions[BestB];
-								const FVector& BN = BodyGpu->WorldNormals[BestB];
-								if (!BN.ContainsNaN())
+								const FVector FinalN = BestNormalSum.GetSafeNormal();
+								if (!FinalN.IsNearlyZero())
 								{
-									const float SignedMm = static_cast<float>(FVector::DotProduct(GP - BP, BN) * 10.0);
+									const float SignedMm = static_cast<float>(FVector::DotProduct(GP - BestQ, FinalN) * 10.0);
 									if (FMath::IsFinite(SignedMm))
 									{
 										MinClearMm = FMath::Min(MinClearMm, SignedMm);
@@ -496,8 +682,13 @@ namespace ADO_NS
 		}
 
 		// Stage 2: G-Buffer AOV capture (hardware GPU RHI or software fallback)
+		// When OptionalUnderlyingBodyComponent is supplied, capture TargetOnlyAov for pinhole/relief/BaseColor
+		// metrology so underlying skin pixels cannot hide garment tears or contaminate garment material stats,
+		// while still rendering Target + Body together in Aov for the visual diagnostic strip.
 		FAovFrame Aov;
+		FAovFrame TargetOnlyAov;
 		const bool bWantStrip = !OptionalDiagnosticStripPngPath.IsEmpty();
+		bool bCapturedTargetOnly = false;
 		if (bHasHardwareRhi)
 		{
 			TArray<UPrimitiveComponent*> CompsToDraw;
@@ -512,6 +703,19 @@ namespace ADO_NS
 				/*bBase=*/true,
 				/*bHdr=*/true,
 				Aov);
+			if (OptionalUnderlyingBodyComponent && Stamp.bCapturedGbufferAovs)
+			{
+				TArray<UPrimitiveComponent*> TargetOnlyComps = { TargetComponent };
+				bCapturedTargetOnly = Session.CaptureAovFrame(
+					TargetOnlyComps,
+					EvalCamLoc,
+					EvalCamRot,
+					/*bOrtho=*/false,
+					SafeFov,
+					/*bBase=*/true,
+					/*bHdr=*/true,
+					TargetOnlyAov);
+			}
 		}
 		else if (TargetGpuPtr)
 		{
@@ -525,17 +729,24 @@ namespace ADO_NS
 			}
 			FCaptureSession::SoftwareRasterizeAovFrame(Geoms, EvalCamLoc, EvalCamRot, /*bOrtho=*/false, SafeFov, Session.GetResolution(), Aov);
 			Stamp.bCapturedGbufferAovs = true;
+			if (OptionalUnderlyingBodyComponent)
+			{
+				TArray<const FActualGpuMeshReadbackData*> TargetOnlyGeoms = { TargetGpuPtr };
+				FCaptureSession::SoftwareRasterizeAovFrame(TargetOnlyGeoms, EvalCamLoc, EvalCamRot, /*bOrtho=*/false, SafeFov, Session.GetResolution(), TargetOnlyAov);
+				bCapturedTargetOnly = true;
+			}
 		}
 
-		if (Stamp.bCapturedGbufferAovs && Aov.DepthPixels.Num() == Aov.Width * Aov.Height)
+		const FAovFrame& MetricsAov = bCapturedTargetOnly ? TargetOnlyAov : Aov;
+		if (Stamp.bCapturedGbufferAovs && MetricsAov.DepthPixels.Num() == MetricsAov.Width * MetricsAov.Height)
 		{
-			const int32 W = Aov.Width;
-			const int32 H = Aov.Height;
+			const int32 W = MetricsAov.Width;
+			const int32 H = MetricsAov.Height;
 			const int32 TotalPx = W * H;
 
-			const float DepthCeiling = Aov.bOrthographic ? 65000.0f : 5.0e5f;
+			const float DepthCeiling = MetricsAov.bOrthographic ? 65000.0f : 5.0e5f;
 			double MinD = 1.0e12;
-			for (const FLinearColor& D : Aov.DepthPixels)
+			for (const FLinearColor& D : MetricsAov.DepthPixels)
 			{
 				if (FMath::IsFinite(D.R) && D.R > 0.5f && D.R < DepthCeiling)
 				{
@@ -578,15 +789,15 @@ namespace ADO_NS
 				for (int32 x = 0; x < W; ++x)
 				{
 					const int32 Idx = y * W + x;
-					const float D = Aov.DepthPixels[Idx].R;
+					const float D = MetricsAov.DepthPixels[Idx].R;
 					if (!FMath::IsFinite(D) || D <= 0.5f || D >= MaxFgD) continue;
 					IsFg[Idx] = true;
 					++FgPixels;
 
 					FVector PixN = EvalOutAxis;
-					if (Aov.NormalPixels.Num() == TotalPx)
+					if (MetricsAov.NormalPixels.Num() == TotalPx)
 					{
-						PixN = FVector(Aov.NormalPixels[Idx].R, Aov.NormalPixels[Idx].G, Aov.NormalPixels[Idx].B);
+						PixN = FVector(MetricsAov.NormalPixels[Idx].R, MetricsAov.NormalPixels[Idx].G, MetricsAov.NormalPixels[Idx].B);
 						if (!PixN.Normalize()) PixN = EvalOutAxis;
 					}
 					PixWorldNormals[Idx] = PixN;
@@ -620,6 +831,85 @@ namespace ADO_NS
 			}
 			const FVector GbufRefNormal = GbufRingNormalAccum.IsNearlyZero() ? EvalOutAxis : GbufRingNormalAccum.GetSafeNormal();
 
+			// Detect both 1-px pinholes and small multi-pixel interior micro-tears via border-seeded exterior BFS
+			// (ignores large anatomical openings such as arm-to-torso gaps whose enclosed area exceeds MaxHoleAreaPx).
+			{
+				TArray<uint8> BgVisited;
+				BgVisited.SetNumZeroed(TotalPx);
+				TArray<int32> BfsQueue;
+				BfsQueue.Reserve(TotalPx / 4);
+				auto PushExterior = [&](int32 Idx)
+				{
+					if (!IsFg[Idx] && !BgVisited[Idx])
+					{
+						BgVisited[Idx] = 1;
+						BfsQueue.Add(Idx);
+					}
+				};
+				for (int32 x = 0; x < W; ++x)
+				{
+					PushExterior(x);
+					PushExterior((H - 1) * W + x);
+				}
+				for (int32 y = 1; y < H - 1; ++y)
+				{
+					PushExterior(y * W);
+					PushExterior(y * W + (W - 1));
+				}
+				for (int32 q = 0; q < BfsQueue.Num(); ++q)
+				{
+					const int32 Cur = BfsQueue[q];
+					const int32 cx = Cur % W;
+					const int32 cy = Cur / W;
+					if (cx > 0) PushExterior(Cur - 1);
+					if (cx + 1 < W) PushExterior(Cur + 1);
+					if (cy > 0) PushExterior(Cur - W);
+					if (cy + 1 < H) PushExterior(Cur + W);
+				}
+
+				const int32 MaxHoleAreaPx = FMath::Clamp((W * H) / 1024, 16, 128);
+				TArray<int32> CompPixels;
+				for (int32 y = 1; y < H - 1; ++y)
+				{
+					for (int32 x = 1; x < W - 1; ++x)
+					{
+						const int32 StartIdx = y * W + x;
+						if (IsFg[StartIdx] || BgVisited[StartIdx]) continue;
+						CompPixels.Reset();
+						BgVisited[StartIdx] = 2;
+						CompPixels.Add(StartIdx);
+						for (int32 q = 0; q < CompPixels.Num(); ++q)
+						{
+							const int32 Cur = CompPixels[q];
+							const int32 cx = Cur % W;
+							const int32 cy = Cur / W;
+							const int32 Nbrs[4] = {
+								(cx > 0) ? (Cur - 1) : -1,
+								(cx + 1 < W) ? (Cur + 1) : -1,
+								(cy > 0) ? (Cur - W) : -1,
+								(cy + 1 < H) ? (Cur + W) : -1
+							};
+							for (int32 n : Nbrs)
+							{
+								if (n >= 0 && !IsFg[n] && !BgVisited[n])
+								{
+									BgVisited[n] = 2;
+									CompPixels.Add(n);
+								}
+							}
+						}
+						if (CompPixels.Num() <= MaxHoleAreaPx)
+						{
+							PinholeCount += CompPixels.Num();
+							for (int32 p : CompPixels)
+							{
+								DefectMaskPixels[p] = true;
+							}
+						}
+					}
+				}
+			}
+
 			double MicroAngleSumDeg = 0.0;
 			int32 MicroPairCount = 0;
 			for (int32 y = 1; y < H - 1; ++y)
@@ -628,15 +918,7 @@ namespace ADO_NS
 				for (int32 x = 1; x < W - 1; ++x)
 				{
 					const int32 Idx = y * W + x;
-					if (!IsFg[Idx])
-					{
-						if (IsFg[Idx - 1] && IsFg[Idx + 1] && IsFg[Idx - W] && IsFg[Idx + W])
-						{
-							++PinholeCount;
-							DefectMaskPixels[Idx] = true;
-						}
-					}
-					else if (Aov.NormalPixels.Num() == TotalPx)
+					if (IsFg[Idx] && MetricsAov.NormalPixels.Num() == TotalPx)
 					{
 						const FVector& N0 = PixWorldNormals[Idx];
 						if (IsFg[Idx + 1])
@@ -653,7 +935,7 @@ namespace ADO_NS
 						if (PixInMicroPatch[Idx])
 						{
 							const double U_ndc = ((static_cast<double>(x) + 0.5) / static_cast<double>(W)) * 2.0 - 1.0;
-							const FVector UnprojWorld = EvalCamLoc + static_cast<double>(Aov.DepthPixels[Idx].R) * (CamFwd + CamRight * (U_ndc * TanHalfFov) + CamUp * (V_ndc * TanHalfFov));
+							const FVector UnprojWorld = EvalCamLoc + static_cast<double>(MetricsAov.DepthPixels[Idx].R) * (CamFwd + CamRight * (U_ndc * TanHalfFov) + CamUp * (V_ndc * TanHalfFov));
 							const FVector Rel = UnprojWorld - WorldFocusPoint;
 							const double RPerp = (Rel - EvalOutAxis * FVector::DotProduct(Rel, EvalOutAxis)).Size();
 							if (RPerp <= FMath::Min(1.25, static_cast<double>(SafeFocusRad) * 0.45))
@@ -661,12 +943,12 @@ namespace ADO_NS
 								const float PixTiltDeg = static_cast<float>(FMath::RadiansToDegrees(FMath::Acos(FMath::Clamp(FVector::DotProduct(N0, GbufRefNormal), -1.0, 1.0))));
 								Stamp.GbufferMaxWorldNormalTiltDeg = FMath::Max(Stamp.GbufferMaxWorldNormalTiltDeg, PixTiltDeg);
 							}
-							if (PixInMicroPatch[Idx + 1] && FMath::Abs(Aov.DepthPixels[Idx].R - Aov.DepthPixels[Idx + 1].R) < 0.25f)
+							if (PixInMicroPatch[Idx + 1] && FMath::Abs(MetricsAov.DepthPixels[Idx].R - MetricsAov.DepthPixels[Idx + 1].R) < 0.25f)
 							{
 								MicroAngleSumDeg += FMath::RadiansToDegrees(FMath::Acos(FMath::Clamp(FVector::DotProduct(N0, PixWorldNormals[Idx + 1]), -1.0, 1.0)));
 								++MicroPairCount;
 							}
-							if (PixInMicroPatch[Idx + W] && FMath::Abs(Aov.DepthPixels[Idx].R - Aov.DepthPixels[Idx + W].R) < 0.25f)
+							if (PixInMicroPatch[Idx + W] && FMath::Abs(MetricsAov.DepthPixels[Idx].R - MetricsAov.DepthPixels[Idx + W].R) < 0.25f)
 							{
 								MicroAngleSumDeg += FMath::RadiansToDegrees(FMath::Acos(FMath::Clamp(FVector::DotProduct(N0, PixWorldNormals[Idx + W]), -1.0, 1.0)));
 								++MicroPairCount;
@@ -684,7 +966,7 @@ namespace ADO_NS
 			Stamp.GbufferBackgroundPinholePixelCount = PinholeCount;
 			Stamp.GbufferMaxAdjacentNormalStepDeg = MaxNormalStep;
 
-			const FBaseColorStats BCStats = EvaluateBaseColorAndHdrOptics(Aov.BaseColorPixels, Aov.HdrColorPixels, IsFg, W, H, TargetComponent);
+			const FBaseColorStats BCStats = EvaluateBaseColorAndHdrOptics(MetricsAov.BaseColorPixels, MetricsAov.HdrColorPixels, IsFg, W, H, TargetComponent);
 			Stamp.GbufferBaseColorMeanLuminance = BCStats.MeanLuminance;
 			Stamp.GbufferBaseColorDarkCoalRatio = BCStats.DarkCoalRatio;
 			Stamp.GbufferBaseColorBlownWhiteRatio = BCStats.BlownWhiteRatio;
@@ -1058,6 +1340,8 @@ namespace ADO_NS
 		const bool bPrevDriverUpdateInEditor = AnimDriver->GetUpdateAnimationInEditor();
 		const bool bPrevTargetUpdateInEditor = TargetComponent->GetUpdateAnimationInEditor();
 		const bool bPrevTargetClothInEditor = TargetComponent->GetUpdateClothInEditor();
+		const EVisibilityBasedAnimTickOption PrevTargetVisTick = TargetComponent->VisibilityBasedAnimTickOption;
+		const bool bPrevTargetWaitParallelCloth = TargetComponent->bWaitForParallelClothTask;
 		UAnimSingleNodeInstance* PrevSNI = (PrevAnimMode == EAnimationMode::AnimationSingleNode) ? AnimDriver->GetSingleNodeInstance() : nullptr;
 		const bool bHadPrevSNI = (PrevSNI != nullptr);
 		TWeakObjectPtr<UAnimationAsset> PrevSNIAsset = PrevSNI ? PrevSNI->GetCurrentAsset() : PrevAnimData.AnimToPlay.Get();
@@ -1066,18 +1350,36 @@ namespace ADO_NS
 		const bool bPrevSNILooping = PrevSNI ? PrevSNI->IsLooping() : PrevAnimData.bSavedLooping;
 		const float PrevSNIPlayRate = PrevSNI ? PrevSNI->GetPlayRate() : PrevAnimData.SavedPlayRate;
 
-		TArray<TPair<TWeakObjectPtr<USkeletalMeshComponent>, bool>> SavedSibClothEditor;
+		struct FSavedSibClothState
+		{
+			TWeakObjectPtr<USkeletalMeshComponent> Comp;
+			bool bUpdateClothInEditor = false;
+			EVisibilityBasedAnimTickOption VisTickOption = EVisibilityBasedAnimTickOption::AlwaysTickPoseAndRefreshBones;
+			bool bWaitForParallelClothTask = false;
+			bool bCreatedTempClothActors = false;
+		};
+		bool bCreatedTempTargetClothActors = false;
+		TArray<FSavedSibClothState> SavedSibClothStates;
 		for (const TWeakObjectPtr<USkeletalMeshComponent>& SibWeak : SiblingSkelComps)
 		{
 			if (USkeletalMeshComponent* Sib = SibWeak.Get())
 			{
-				SavedSibClothEditor.Add(TPair<TWeakObjectPtr<USkeletalMeshComponent>, bool>(SibWeak, Sib->GetUpdateClothInEditor()));
+				FSavedSibClothState State;
+				State.Comp = SibWeak;
+				State.bUpdateClothInEditor = Sib->GetUpdateClothInEditor();
+				State.VisTickOption = Sib->VisibilityBasedAnimTickOption;
+				State.bWaitForParallelClothTask = Sib->bWaitForParallelClothTask;
+				SavedSibClothStates.Add(State);
 			}
 		}
 
-		// Ensure follower UChaosClothComponent parallel simulation tasks complete synchronously on every substep
+		// Keep p.ClothPhysics.WaitForParallelClothTask = 0 during USkeletalMeshComponent::TickClothing so UE 5.9
+		// does not hit fatal check(Task) on ThisTickFunction.GetCompletionHandle()->DontCompleteUntil(...), and
+		// disable dt smoothing so deterministic substeps advance by exact SubDt.
+		// Follower UChaosClothComponent ticks override WaitForParallelClothTask = 1 strictly inside their TickComponent scope.
 		FScopedIntCVarOverrides ScopedClothSync(/*bInFlushBeforeAndAfter=*/false);
-		ScopedClothSync.OverrideInt(TEXT("p.ClothPhysics.WaitForParallelClothTask"), 1);
+		ScopedClothSync.OverrideInt(TEXT("p.ChaosCloth.UseTimeStepSmoothing"), 0);
+		ScopedClothSync.OverrideInt(TEXT("p.ClothPhysics.WaitForParallelClothTask"), 0);
 
 		ON_SCOPE_EXIT
 		{
@@ -1137,6 +1439,13 @@ namespace ADO_NS
 					Target->MarkRenderDynamicDataDirty();
 				}
 				Target->SetUpdateClothInEditor(bPrevTargetClothInEditor);
+				Target->VisibilityBasedAnimTickOption = PrevTargetVisTick;
+				Target->bWaitForParallelClothTask = bPrevTargetWaitParallelCloth;
+				if (bCreatedTempTargetClothActors)
+				{
+					// RecreateClothingActors() releases temporary Editor cloth instances when bUpdateClothInEditor is restored to false
+					Target->RecreateClothingActors();
+				}
 			}
 			for (const TWeakObjectPtr<USkinnedMeshComponent>& FolWeak : FollowerSkinnedComps)
 			{
@@ -1147,11 +1456,17 @@ namespace ADO_NS
 					Fol->MarkRenderDynamicDataDirty();
 				}
 			}
-			for (const auto& KV : SavedSibClothEditor)
+			for (const FSavedSibClothState& Saved : SavedSibClothStates)
 			{
-				if (USkeletalMeshComponent* Sib = KV.Key.Get())
+				if (USkeletalMeshComponent* Sib = Saved.Comp.Get())
 				{
-					Sib->SetUpdateClothInEditor(KV.Value);
+					Sib->SetUpdateClothInEditor(Saved.bUpdateClothInEditor);
+					Sib->VisibilityBasedAnimTickOption = Saved.VisTickOption;
+					Sib->bWaitForParallelClothTask = Saved.bWaitForParallelClothTask;
+					if (Saved.bCreatedTempClothActors)
+					{
+						Sib->RecreateClothingActors();
+					}
 					if (Sib->IsRegistered() && Sib->GetSkeletalMeshAsset())
 					{
 						Sib->TickAnimation(0.0f, false);
@@ -1189,30 +1504,52 @@ namespace ADO_NS
 				break;
 			}
 		}
+		auto HasSkelClothAssets = [](const USkeletalMeshComponent* SkelC) -> bool
+		{
+			if (!SkelC || SkelC->bDisableClothSimulation) return false;
+			if (SkelC->GetClothingSimulationInteractor() != nullptr) return true;
+			const USkeletalMesh* SM = SkelC->GetSkeletalMeshAsset();
+			return SM != nullptr && SM->GetMeshClothingAssets().Num() > 0;
+		};
 		const bool bNeedsPhysicsSettle = (SafeSubstepHz > 0.0f) &&
 			(TargetComponent->GetPostProcessInstance() != nullptr ||
-			 TargetComponent->GetClothingSimulationInteractor() != nullptr ||
+			 HasSkelClothAssets(TargetComponent) ||
 			 bAnyFollowerHasCloth ||
 			 SiblingSkelComps.Num() > 0);
 
 		if (bNeedsPhysicsSettle)
 		{
-			if (TargetComponent->GetClothingSimulationInteractor() != nullptr)
+			if (HasSkelClothAssets(TargetComponent))
 			{
+				TargetComponent->bWaitForParallelClothTask = false;
+				TargetComponent->VisibilityBasedAnimTickOption = EVisibilityBasedAnimTickOption::AlwaysTickPoseAndRefreshBones;
 				TargetComponent->SetUpdateClothInEditor(true);
-			}
-			for (const TWeakObjectPtr<USkeletalMeshComponent>& SibWeak : SiblingSkelComps)
-			{
-				if (USkeletalMeshComponent* Sib = SibWeak.Get(); Sib && Sib->GetClothingSimulationInteractor() != nullptr)
+				if (TargetComponent->GetClothingSimulationInteractor() == nullptr)
 				{
+					TargetComponent->RecreateClothingActors();
+					bCreatedTempTargetClothActors = (TargetComponent->GetClothingSimulationInteractor() != nullptr);
+				}
+			}
+			for (FSavedSibClothState& Saved : SavedSibClothStates)
+			{
+				if (USkeletalMeshComponent* Sib = Saved.Comp.Get(); HasSkelClothAssets(Sib))
+				{
+					Sib->bWaitForParallelClothTask = false;
+					Sib->VisibilityBasedAnimTickOption = EVisibilityBasedAnimTickOption::AlwaysTickPoseAndRefreshBones;
 					Sib->SetUpdateClothInEditor(true);
+					if (Sib->GetClothingSimulationInteractor() == nullptr)
+					{
+						Sib->RecreateClothingActors();
+						Saved.bCreatedTempClothActors = (Sib->GetClothingSimulationInteractor() != nullptr);
+					}
 				}
 			}
 		}
 
 		auto StepSkelClothIfActive = [](USkeletalMeshComponent* SkelC, float Dt)
 		{
-			if (!SkelC || Dt <= 0.0f || SkelC->GetClothingSimulationInteractor() == nullptr) return;
+			if (!SkelC || Dt <= 0.0f || SkelC->bDisableClothSimulation || SkelC->GetClothingSimulationInteractor() == nullptr) return;
+			SkelC->bWaitForParallelClothTask = false;
 			SkelC->TickClothing(Dt, SkelC->ClothTickFunction);
 			SkelC->WaitForExistingParallelClothSimulation_GameThread();
 		};
@@ -1257,6 +1594,9 @@ namespace ADO_NS
 					{
 						if (SubDt > 0.0f && IsChaosClothComponent(Fol))
 						{
+							// UChaosClothComponent waits synchronously inside TickComponent only when WaitForParallelClothTask=1
+							FScopedIntCVarOverrides LocalChaosWait(/*bInFlushBeforeAndAfter=*/false);
+							LocalChaosWait.OverrideInt(TEXT("p.ClothPhysics.WaitForParallelClothTask"), 1);
 							static_cast<UActorComponent*>(Fol)->TickComponent(SubDt, LEVELTICK_All, nullptr);
 						}
 						Fol->UpdateComponentToWorld();

@@ -31,5 +31,7 @@ namespace ADO_NS
 		int32 PreSettleSubsteps = 30,
 		float StepDeltaSec = 0.0166667f,
 		float MaxAllowedInflationHoverDeltaMm = 8.0f,
-		float MinExpectedFreeDrapeSagMm = 2.0f);
+		float MinExpectedFreeDrapeSagMm = 2.0f,
+		const FString& GarmentStyle = TEXT("custom"),
+		const TArray<UPrimitiveComponent*>& OptionalAdditionalSupportComponents = TArray<UPrimitiveComponent*>());
 }
