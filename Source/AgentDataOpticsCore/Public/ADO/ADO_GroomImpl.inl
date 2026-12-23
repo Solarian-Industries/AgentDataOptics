@@ -778,33 +778,30 @@ namespace ADO_NS
 			{
 				return false;
 			}
-			// Inspect HairGroupsRendering / Cards / Meshes slot bindings directly to avoid both:
+			// Inspect HairGroupsRendering / Cards / Meshes slot bindings directly using UE 5.9
+			// UGroomAsset::GetMaterialIndex first-match semantics (including NAME_None == NAME_None) to avoid both:
 			// (1) OOB crash inside UGroomComponent::GetMaterialGeometryType when HairGroupsPlatformData is unbuilt, and
-			// (2) false-positive Strands fallback when Cards LODs are stripped or r.HairStrands.Cards is off.
+			// (2) false-positive Strands fallback on unused slots or when Cards/Meshes LODs are stripped.
 			for (const FHairGroupsRendering& Ren : GroomAsset->GetHairGroupsRendering())
 			{
-				if (!Ren.MaterialSlotName.IsNone() && GroomAsset->GetMaterialIndex(Ren.MaterialSlotName) == MaterialSlotIndex)
+				if (GroomAsset->GetMaterialIndex(Ren.MaterialSlotName) == MaterialSlotIndex)
 				{
 					return true;
 				}
 			}
 			for (const FHairGroupsCardsSourceDescription& Card : GroomAsset->GetHairGroupsCards())
 			{
-				if (!Card.MaterialSlotName.IsNone() && GroomAsset->GetMaterialIndex(Card.MaterialSlotName) == MaterialSlotIndex)
+				if (GroomAsset->GetMaterialIndex(Card.MaterialSlotName) == MaterialSlotIndex)
 				{
 					return false;
 				}
 			}
 			for (const FHairGroupsMeshesSourceDescription& MeshDesc : GroomAsset->GetHairGroupsMeshes())
 			{
-				if (!MeshDesc.MaterialSlotName.IsNone() && GroomAsset->GetMaterialIndex(MeshDesc.MaterialSlotName) == MaterialSlotIndex)
+				if (GroomAsset->GetMaterialIndex(MeshDesc.MaterialSlotName) == MaterialSlotIndex)
 				{
 					return false;
 				}
-			}
-			if (GroomAsset->GetHairGroupsPlatformData().Num() >= GroomAsset->GetHairGroupsRendering().Num())
-			{
-				return GroomComp->GetMaterialGeometryType(MaterialSlotIndex) == EHairGeometryType::Strands;
 			}
 			return false;
 		}

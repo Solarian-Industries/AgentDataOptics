@@ -213,10 +213,11 @@ namespace ADO_NS
 			return false;
 		}
 
-		static bool ArrayStructPropertyContainsMaterialSlotName(
+		static bool ArrayStructPropertyMatchesMaterialSlotIndex(
 			const UObject* Obj,
 			const TCHAR* ArrayPropName,
-			FName TargetSlotName,
+			const TArray<FName>& SlotNames,
+			int32 TargetSlotIndex,
 			bool* OutFoundProperty = nullptr)
 		{
 			if (OutFoundProperty)
@@ -240,7 +241,7 @@ namespace ADO_NS
 			{
 				*OutFoundProperty = true;
 			}
-			if (TargetSlotName.IsNone())
+			if (!SlotNames.IsValidIndex(TargetSlotIndex))
 			{
 				return false;
 			}
@@ -248,7 +249,10 @@ namespace ADO_NS
 			for (int32 Idx = 0; Idx < ArrayHelper.Num(); ++Idx)
 			{
 				const void* ElemPtr = ArrayHelper.GetRawPtr(Idx);
-				if (ElemPtr && SlotNameProp->GetPropertyValue_InContainer(ElemPtr) == TargetSlotName)
+				if (!ElemPtr) continue;
+				const FName ElemSlotName = SlotNameProp->GetPropertyValue_InContainer(ElemPtr);
+				// Match UE 5.9 UGroomAsset::GetMaterialIndex first-match semantics (including NAME_None == NAME_None).
+				if (SlotNames.Find(ElemSlotName) == TargetSlotIndex)
 				{
 					return true;
 				}
@@ -396,21 +400,21 @@ namespace ADO_NS
 					}
 					else
 					{
-						const FName SlotName = SlotNames.IsValidIndex(i) ? SlotNames[i] : NAME_None;
 						bool bHasHairGroupsRenderingProp = false;
-						const bool bInRenderingStrands = RhiGuardsInternal::ArrayStructPropertyContainsMaterialSlotName(
-							GroomAssetObj, TEXT("HairGroupsRendering"), SlotName, &bHasHairGroupsRenderingProp);
+						const bool bInRenderingStrands = RhiGuardsInternal::ArrayStructPropertyMatchesMaterialSlotIndex(
+							GroomAssetObj, TEXT("HairGroupsRendering"), SlotNames, i, &bHasHairGroupsRenderingProp);
 						if (bHasHairGroupsRenderingProp)
 						{
-							// Authoritative UE 5.9 UGroomAsset reflection (exact parity with HairStrandsCore
-							// InternalIsMaterialUsed / DoesGroomMaterialSlotRequireHairStrandsUsageImpl): only slots
-							// bound in HairGroupsRendering render as Strands; Cards, Meshes, and unused slots do not.
+							// Authoritative UE 5.9 UGroomAsset reflection (exact parity with UGroomAsset::GetMaterialIndex
+							// and DoesGroomMaterialSlotRequireHairStrandsUsageImpl, including NAME_None bindings):
+							// only slots bound in HairGroupsRendering render as Strands; Cards, Meshes, and unused slots do not.
 							bSlotRequiresStrandsUsage = bInRenderingStrands;
 						}
 						else
 						{
 							// Non-UGroomAsset custom/mock fallback: only require Strands usage when explicitly
 							// named as strands or using MSM_Hair on a non-card/mesh/helmet slot.
+							const FName SlotName = SlotNames.IsValidIndex(i) ? SlotNames[i] : NAME_None;
 							TArray<FString> SlotTokens;
 							if (!SlotName.IsNone())
 							{
