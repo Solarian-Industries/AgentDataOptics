@@ -747,12 +747,18 @@ namespace ADO_NS
 			const UMaterialFunctionInterface* ActiveLayerFunc = nullptr;
 			EMaterialParameterAssociation ParamAssoc = EMaterialParameterAssociation::GlobalParameter;
 			int32 ParamIndex = INDEX_NONE;
+			// Exact FunctionInput node(s) wired by UMaterialExpressionMaterialAttributeLayers::RebuildLayerGraph
+			// (Layers: FunctionInputs[0] when LayersExpr->Input is connected; Blends: resolved Bottom/Top MA slots).
+			const UMaterialExpressionFunctionInput* BoundStackInput0 = nullptr;
+			const UMaterialExpressionFunctionInput* BoundStackInput1 = nullptr;
 
 			bool operator==(const FCubeArrayLayerContext& Other) const
 			{
 				return ActiveLayerFunc == Other.ActiveLayerFunc &&
 					ParamAssoc == Other.ParamAssoc &&
-					ParamIndex == Other.ParamIndex;
+					ParamIndex == Other.ParamIndex &&
+					BoundStackInput0 == Other.BoundStackInput0 &&
+					BoundStackInput1 == Other.BoundStackInput1;
 			}
 		};
 
@@ -778,6 +784,8 @@ namespace ADO_NS
 			H = HashCombine(H, ::GetTypeHash(K.LayerCtx.ActiveLayerFunc));
 			H = HashCombine(H, ::GetTypeHash(static_cast<int32>(K.LayerCtx.ParamAssoc)));
 			H = HashCombine(H, ::GetTypeHash(K.LayerCtx.ParamIndex));
+			H = HashCombine(H, ::GetTypeHash(K.LayerCtx.BoundStackInput0));
+			H = HashCombine(H, ::GetTypeHash(K.LayerCtx.BoundStackInput1));
 			for (const UMaterialExpressionMaterialFunctionCall* Call : K.CallStack)
 			{
 				H = HashCombine(H, ::GetTypeHash(Call));
@@ -978,12 +986,11 @@ namespace ADO_NS
 							}
 						}
 					}
-					const bool bIsLayerStackAttrSlot =
+					const bool bIsLayerStackBoundInput =
 						Item.CallStack.IsEmpty() &&
-						Item.LayerCtx.ActiveLayerFunc != nullptr &&
-						FuncInput->InputType == FunctionInput_MaterialAttributes;
+						(FuncInput == Item.LayerCtx.BoundStackInput0 || FuncInput == Item.LayerCtx.BoundStackInput1);
 					if (!bResolvedCaller &&
-						!bIsLayerStackAttrSlot &&
+						!bIsLayerStackBoundInput &&
 						FuncInput->bUsePreviewValueAsDefault &&
 						FuncInput->Preview.GetTracedInput().Expression != nullptr)
 					{
@@ -1183,11 +1190,10 @@ namespace ADO_NS
 								}
 							}
 						}
-						const bool bIsLayerStackAttrSlot =
+						const bool bIsLayerStackBoundInput =
 							Item.CallStack.IsEmpty() &&
-							Item.LayerCtx.ActiveLayerFunc != nullptr &&
-							FuncInput->InputType == FunctionInput_MaterialAttributes;
-						if (!bResolvedCaller && !bIsLayerStackAttrSlot && FuncInput->bUsePreviewValueAsDefault)
+							(FuncInput == Item.LayerCtx.BoundStackInput0 || FuncInput == Item.LayerCtx.BoundStackInput1);
+						if (!bResolvedCaller && !bIsLayerStackBoundInput && FuncInput->bUsePreviewValueAsDefault)
 						{
 							EnqueueInput(FuncInput->Preview, Item.LayerCtx, Item.CallStack);
 						}
@@ -1203,13 +1209,83 @@ namespace ADO_NS
 						const TArray<bool>& LayerStates = bHasInstanceLayers
 							? LayersData.EditorOnly.LayerStates
 							: LayersExpr->GetLayerStates();
+						const bool bHasConnectedBaseInput = (LayersExpr->Input.GetTracedInput().Expression != nullptr);
+
+						int32 NumActiveLayers = 0;
+						auto IsLayerActiveAt = [&](int32 LayerIdx) -> bool
+						{
+							if (LayerStates.IsValidIndex(LayerIdx) && !LayerStates[LayerIdx]) return false;
+							if (bHasInstanceLayers)
+							{
+								return LayersData.Layers.IsValidIndex(LayerIdx) && LayersData.Layers[LayerIdx].Get() != nullptr;
+							}
+							const TArray<UMaterialFunctionInterface*>& DefLayers = LayersExpr->GetLayers();
+							return DefLayers.IsValidIndex(LayerIdx) && DefLayers[LayerIdx] != nullptr;
+						};
+						const int32 TotalLayerSlots = bHasInstanceLayers
+							? LayersData.Layers.Num()
+							: LayersExpr->GetLayers().Num();
+						for (int32 LayerIdx = 0; LayerIdx < TotalLayerSlots; ++LayerIdx)
+						{
+							if (IsLayerActiveAt(LayerIdx)) ++NumActiveLayers;
+						}
+
 						auto EnqueueLayerFunction = [&](
 							const UMaterialFunctionInterface* LayerFunc,
 							EMaterialParameterAssociation Assoc,
 							int32 AssocIdx)
 						{
 							if (!LayerFunc) return;
-							const FCubeArrayLayerContext SubLayerCtx{ LayerFunc, Assoc, AssocIdx };
+							FCubeArrayLayerContext SubLayerCtx{ LayerFunc, Assoc, AssocIdx, nullptr, nullptr };
+
+							// Match UMaterialExpressionMaterialAttributeLayers::RebuildLayerGraph (MaterialExpressions.cpp:7467-7640)
+							// so only the exact compiler-bound stack input(s) skip Preview fallback while non-stack MA inputs still walk Preview.
+							TArray<FFunctionExpressionInput> FnInputs;
+							TArray<FFunctionExpressionOutput> FnOutputs;
+							LayerFunc->GetInputsAndOutputs(FnInputs, FnOutputs);
+							if (Assoc == EMaterialParameterAssociation::LayerParameter)
+							{
+								if (bHasConnectedBaseInput && FnInputs.Num() > 0)
+								{
+									SubLayerCtx.BoundStackInput0 = FnInputs[0].ExpressionInput;
+								}
+							}
+							else if (Assoc == EMaterialParameterAssociation::BlendParameter && NumActiveLayers >= 2)
+							{
+								const UMaterialExpressionFunctionInput* BottomSlot = nullptr;
+								const UMaterialExpressionFunctionInput* TopSlot = nullptr;
+								for (const FFunctionExpressionInput& InSlot : FnInputs)
+								{
+									const UMaterialExpressionFunctionInput* FI = InSlot.ExpressionInput;
+									if (!FI || FI->InputType != FunctionInput_MaterialAttributes) continue;
+									if (!BottomSlot && FI->BlendInputRelevance == EBlendInputRelevance::Bottom)
+									{
+										BottomSlot = FI;
+									}
+									else if (!TopSlot && FI->BlendInputRelevance == EBlendInputRelevance::Top)
+									{
+										TopSlot = FI;
+									}
+								}
+								if (!BottomSlot || !TopSlot)
+								{
+									for (const FFunctionExpressionInput& InSlot : FnInputs)
+									{
+										const UMaterialExpressionFunctionInput* FI = InSlot.ExpressionInput;
+										if (!FI || FI->InputType != FunctionInput_MaterialAttributes) continue;
+										if (FI->BlendInputRelevance == EBlendInputRelevance::Bottom ||
+											FI->BlendInputRelevance == EBlendInputRelevance::Top)
+										{
+											continue;
+										}
+										if (!BottomSlot) { BottomSlot = FI; }
+										else if (!TopSlot) { TopSlot = FI; break; }
+									}
+								}
+								SubLayerCtx.BoundStackInput0 = BottomSlot;
+								SubLayerCtx.BoundStackInput1 = TopSlot;
+							}
+
 							const FCubeArrayCallStack EmptyStack;
 							for (const TObjectPtr<UMaterialExpression>& LayerExpr : LayerFunc->GetExpressions())
 							{
@@ -1223,13 +1299,16 @@ namespace ADO_NS
 						{
 							for (int32 LayerIdx = 0; LayerIdx < LayersData.Layers.Num(); ++LayerIdx)
 							{
-								if (LayerStates.IsValidIndex(LayerIdx) && !LayerStates[LayerIdx]) continue;
+								if (!IsLayerActiveAt(LayerIdx)) continue;
 								EnqueueLayerFunction(LayersData.Layers[LayerIdx].Get(), EMaterialParameterAssociation::LayerParameter, LayerIdx);
 							}
-							for (int32 BlendIdx = 0; BlendIdx < LayersData.Blends.Num(); ++BlendIdx)
+							if (NumActiveLayers >= 2)
 							{
-								if (LayerStates.IsValidIndex(BlendIdx + 1) && !LayerStates[BlendIdx + 1]) continue;
-								EnqueueLayerFunction(LayersData.Blends[BlendIdx].Get(), EMaterialParameterAssociation::BlendParameter, BlendIdx);
+								for (int32 BlendIdx = 0; BlendIdx < LayersData.Blends.Num(); ++BlendIdx)
+								{
+									if (!IsLayerActiveAt(BlendIdx + 1)) continue;
+									EnqueueLayerFunction(LayersData.Blends[BlendIdx].Get(), EMaterialParameterAssociation::BlendParameter, BlendIdx);
+								}
 							}
 						}
 						else
@@ -1237,14 +1316,17 @@ namespace ADO_NS
 							const TArray<UMaterialFunctionInterface*>& DefLayers = LayersExpr->GetLayers();
 							for (int32 LayerIdx = 0; LayerIdx < DefLayers.Num(); ++LayerIdx)
 							{
-								if (LayerStates.IsValidIndex(LayerIdx) && !LayerStates[LayerIdx]) continue;
+								if (!IsLayerActiveAt(LayerIdx)) continue;
 								EnqueueLayerFunction(DefLayers[LayerIdx], EMaterialParameterAssociation::LayerParameter, LayerIdx);
 							}
-							const TArray<UMaterialFunctionInterface*>& DefBlends = LayersExpr->GetBlends();
-							for (int32 BlendIdx = 0; BlendIdx < DefBlends.Num(); ++BlendIdx)
+							if (NumActiveLayers >= 2)
 							{
-								if (LayerStates.IsValidIndex(BlendIdx + 1) && !LayerStates[BlendIdx + 1]) continue;
-								EnqueueLayerFunction(DefBlends[BlendIdx], EMaterialParameterAssociation::BlendParameter, BlendIdx);
+								const TArray<UMaterialFunctionInterface*>& DefBlends = LayersExpr->GetBlends();
+								for (int32 BlendIdx = 0; BlendIdx < DefBlends.Num(); ++BlendIdx)
+								{
+									if (!IsLayerActiveAt(BlendIdx + 1)) continue;
+									EnqueueLayerFunction(DefBlends[BlendIdx], EMaterialParameterAssociation::BlendParameter, BlendIdx);
+								}
 							}
 						}
 						continue;
