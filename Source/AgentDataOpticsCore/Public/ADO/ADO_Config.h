@@ -1,4 +1,4 @@
-// Copyright Solarian Industries LLC. MIT License.
+// Copyright 2026 Solarian Industries LLC. All Rights Reserved.
 // Zero-UHT configuration header for AgentDataOpticsCore.
 // Consumer plugins vendoring slices via tools/vendor_ado.py override ADO_NS and ADO_WITH_*
 // so multiple plugins can coexist in the same UE project with zero UHT or linker collisions.

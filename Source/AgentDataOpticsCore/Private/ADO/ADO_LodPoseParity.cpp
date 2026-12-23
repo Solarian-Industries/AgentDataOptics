@@ -1,4 +1,4 @@
-// Copyright Solarian Industries LLC. MIT License.
+// Copyright 2026 Solarian Industries LLC. All Rights Reserved.
 // Pure-C++ Skeletal LOD Pose Parity & MetaHuman Breast/Pectoral LOD AutoFix implementation (ZERO UHT macros).
 
 #include "ADO/ADO_LodPoseParity.h"

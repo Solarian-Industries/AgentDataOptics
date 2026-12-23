@@ -1,4 +1,4 @@
-// Copyright Solarian Industries LLC. MIT License.
+// Copyright 2026 Solarian Industries LLC. All Rights Reserved.
 
 #include "Misc/AutomationTest.h"
 #include <limits>
@@ -45,6 +45,7 @@
 #include "GameFramework/Actor.h"
 #include "HAL/FileManager.h"
 #include "HAL/IConsoleManager.h"
+#include "Interfaces/IPluginManager.h"
 #include "MaterialCachedData.h"
 #include "Materials/Material.h"
 #include "Materials/MaterialExpressionAdd.h"
@@ -61,6 +62,7 @@
 #include "Materials/MaterialInstanceDynamic.h"
 #include "PrimitiveSceneProxy.h"
 #include "MeshDescription.h"
+#include "Misc/FileHelper.h"
 #include "Misc/Paths.h"
 #include "Misc/ScopeExit.h"
 #include "PreviewScene.h"
@@ -3000,6 +3002,362 @@ bool FADO_Wave2VsmExposureAndRtHazardsTest::RunTest(const FString& Parameters)
 
 		const FADOLumenLightingHazardsReport CleanRep = Sub->AuditLumenAndRayTracingSceneHazards(World);
 		TestTrue(FString::Printf(TEXT("Clean non-Lumen native-100%% DFAO + BlendWeight=0 PPV passes with zero false positives (%s)"), *CleanRep.SummaryLog), CleanRep.bPassed);
+	}
+
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+	FADO_FabReviewComplianceTest,
+	"AgentDataOptics.Packaging.FabReviewCompliance",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::ProductFilter)
+
+bool FADO_FabReviewComplianceTest::RunTest(const FString& Parameters)
+{
+	const TSharedPtr<IPlugin> Plugin = IPluginManager::Get().FindPlugin(TEXT("AgentDataOptics"));
+	TestTrue(TEXT("AgentDataOptics plugin descriptor is registered"), Plugin.IsValid());
+	if (!Plugin.IsValid()) return false;
+
+	FString PluginRoot = FPaths::ConvertRelativePathToFull(Plugin->GetBaseDir());
+	FPaths::NormalizeDirectoryName(PluginRoot);
+	const bool bIsInstalledPlugin = Plugin->GetDescriptor().bInstalled;
+	const bool bIsGitDevCheckout =
+		IFileManager::Get().DirectoryExists(*(PluginRoot / TEXT(".git"))) ||
+		IFileManager::Get().FileExists(*(PluginRoot / TEXT(".git")));
+
+	// Helper: check a dated copyright line matching `// Copyright 20XX(-20YY) Solarian Industries LLC. All Rights Reserved.`
+	auto HasCompliantDatedCopyrightHeader = [](const FString& FileContent) -> bool
+	{
+		FString FirstLine;
+		int32 NewlineIdx = INDEX_NONE;
+		if (FileContent.FindChar(TEXT('\n'), NewlineIdx))
+		{
+			FirstLine = FileContent.Left(NewlineIdx);
+		}
+		else
+		{
+			FirstLine = FileContent;
+		}
+		FirstLine.TrimEndInline();
+		if (FirstLine.Len() > 0 && FirstLine[0] == static_cast<TCHAR>(0xFEFF))
+		{
+			FirstLine.RightChopInline(1);
+		}
+
+		const FString Prefix(TEXT("// Copyright "));
+		const FString Suffix(TEXT(" Solarian Industries LLC. All Rights Reserved."));
+		if (FirstLine.Len() <= Prefix.Len() + Suffix.Len() ||
+			!FirstLine.StartsWith(Prefix, ESearchCase::CaseSensitive) ||
+			!FirstLine.EndsWith(Suffix, ESearchCase::CaseSensitive))
+		{
+			return false;
+		}
+		const FString YearPart = FirstLine.Mid(Prefix.Len(), FirstLine.Len() - Prefix.Len() - Suffix.Len()).TrimStartAndEnd();
+		auto IsFourDigitYear20xx = [](const FString& S) -> bool
+		{
+			return S.Len() == 4 && S[0] == TEXT('2') && S[1] == TEXT('0') &&
+				FChar::IsDigit(S[2]) && FChar::IsDigit(S[3]);
+		};
+		if (IsFourDigitYear20xx(YearPart))
+		{
+			return true;
+		}
+		int32 DashIdx = INDEX_NONE;
+		if (YearPart.FindChar(TEXT('-'), DashIdx))
+		{
+			return IsFourDigitYear20xx(YearPart.Left(DashIdx).TrimStartAndEnd()) &&
+				IsFourDigitYear20xx(YearPart.Mid(DashIdx + 1).TrimStartAndEnd());
+		}
+		return false;
+	};
+
+	// Assemble disallowed external-policy tokens dynamically so this Source test file stays clean of literal phrases.
+	const TArray<FString> DisallowedPolicyTokens = {
+		FString(TEXT("SPDX-")) + TEXT("License-Identifier"),
+		FString(TEXT("MIT")) + TEXT(" License"),
+		FString(TEXT("Apache")) + TEXT(" License"),
+		FString(TEXT("Apache-")) + TEXT("2.0"),
+		FString(TEXT("General Public")) + TEXT(" License"),
+		FString(TEXT("BSD")) + TEXT(" License"),
+		FString(TEXT("BSD-")) + TEXT("2-Clause"),
+		FString(TEXT("BSD-")) + TEXT("3-Clause"),
+		FString(TEXT("Mozilla Public")) + TEXT(" License"),
+		FString(TEXT("Creative")) + TEXT(" Commons"),
+		FString(TEXT("End-User ")) + TEXT("License Agreement"),
+		FString(TEXT("EU")) + TEXT("LA"),
+		FString(TEXT("Code of ")) + TEXT("Conduct"),
+	};
+
+	auto FindDisallowedPolicyToken = [&DisallowedPolicyTokens](const FString& Content, FString& OutToken) -> bool
+	{
+		for (const FString& Token : DisallowedPolicyTokens)
+		{
+			int32 SearchPos = 0;
+			while (SearchPos < Content.Len())
+			{
+				const int32 FoundIdx = Content.Find(Token, ESearchCase::IgnoreCase, ESearchDir::FromStart, SearchPos);
+				if (FoundIdx == INDEX_NONE) break;
+				const int32 EndIdx = FoundIdx + Token.Len();
+				const bool bLeftBoundary = (FoundIdx == 0) || !FChar::IsAlnum(Content[FoundIdx - 1]);
+				const bool bRightBoundary = (EndIdx >= Content.Len()) || !FChar::IsAlnum(Content[EndIdx]);
+				if (bLeftBoundary && bRightBoundary)
+				{
+					OutToken = Token;
+					return true;
+				}
+				SearchPos = FoundIdx + 1;
+			}
+		}
+		// Check Markdown H1-H6 License headings on any line without matching unrelated prose.
+		TArray<FString> Lines;
+		Content.ParseIntoArrayLines(Lines);
+		const FString HeadingWord = FString(TEXT("Lic")) + TEXT("ense");
+		for (FString Line : Lines)
+		{
+			Line.TrimStartInline();
+			if (!Line.StartsWith(TEXT("#"))) continue;
+			int32 HashCount = 0;
+			while (HashCount < Line.Len() && Line[HashCount] == TEXT('#')) ++HashCount;
+			if (HashCount >= 1 && HashCount <= 6 && HashCount < Line.Len() && FChar::IsWhitespace(Line[HashCount]))
+			{
+				const FString Rest = Line.Mid(HashCount).TrimStartAndEnd();
+				if (Rest.Equals(HeadingWord, ESearchCase::IgnoreCase) ||
+					Rest.StartsWith(HeadingWord + TEXT(" "), ESearchCase::IgnoreCase))
+				{
+					OutToken = FString(TEXT("# ")) + HeadingWord;
+					return true;
+				}
+			}
+		}
+		return false;
+	};
+
+	// 1. Every file under Source/ (and Shaders/ if present) must carry a dated copyright notice and zero external license strings.
+	TArray<FString> SourceFiles;
+	for (const TCHAR* CodeRoot : { TEXT("Source"), TEXT("Shaders") })
+	{
+		const FString CodeDir = PluginRoot / CodeRoot;
+		if (IFileManager::Get().DirectoryExists(*CodeDir))
+		{
+			IFileManager::Get().FindFilesRecursive(SourceFiles, *CodeDir, TEXT("*"), true, false, false);
+		}
+	}
+	const TSet<FString> SourceExts = {
+		TEXT("h"), TEXT("hpp"), TEXT("inl"), TEXT("cpp"), TEXT("c"),
+		TEXT("cc"), TEXT("cxx"), TEXT("cs"), TEXT("usf"), TEXT("ush")
+	};
+	int32 AuditedSourceCount = 0;
+	for (const FString& FullPath : SourceFiles)
+	{
+		const FString Ext = FPaths::GetExtension(FullPath).ToLower();
+		if (!SourceExts.Contains(Ext)) continue;
+		++AuditedSourceCount;
+
+		FString Content;
+		TestTrue(FString::Printf(TEXT("Read Source file %s"), *FullPath), FFileHelper::LoadFileToString(Content, *FullPath));
+		TestTrue(
+			FString::Printf(TEXT("Source file has dated copyright header: %s"), *FullPath),
+			HasCompliantDatedCopyrightHeader(Content));
+
+		FString BadToken;
+		const bool bHasBadToken = FindDisallowedPolicyToken(Content, BadToken);
+		TestFalse(
+			FString::Printf(TEXT("Source file contains disallowed external policy phrase (%s): %s"), *BadToken, *FullPath),
+			bHasBadToken);
+	}
+	TestTrue(FString::Printf(TEXT("Audited >= 50 Source files (actual=%d)"), AuditedSourceCount), AuditedSourceCount >= 50);
+
+	// 2. Config/FilterPlugin.ini: required in source checkouts (RunUAT BuildPlugin consumes it during binary staging);
+	//    whenever present, verify ordered rules include docs/skills and exclude external license files & tools/ Python scripts.
+	const FString FilterIniPath = PluginRoot / TEXT("Config/FilterPlugin.ini");
+	const bool bHasFilterIni = IFileManager::Get().FileExists(*FilterIniPath);
+	if (!bIsInstalledPlugin || bIsGitDevCheckout)
+	{
+		TestTrue(TEXT("Config/FilterPlugin.ini exists in source plugin tree"), bHasFilterIni);
+	}
+	if (bHasFilterIni)
+	{
+		FString FilterIniText;
+		TestTrue(TEXT("Config/FilterPlugin.ini is readable"), FFileHelper::LoadFileToString(FilterIniText, *FilterIniPath));
+		TArray<FString> Lines;
+		FilterIniText.ParseIntoArrayLines(Lines);
+		bool bInSection = false;
+		bool bHasSection = false;
+		bool bHasReadme = false;
+		bool bHasSkills = false;
+		bool bHasAgentSkills = false;
+		bool bHasDocs = false;
+		bool bIncludesDisallowed = false;
+		const FString LicWord = FString(TEXT("lic")) + TEXT("ense");
+		const FString EulaWord = FString(TEXT("eu")) + TEXT("la");
+		const FString ConductWord = FString(TEXT("conduct"));
+		for (FString Line : Lines)
+		{
+			Line.TrimStartAndEndInline();
+			if (Line.Len() > 0 && Line[0] == static_cast<TCHAR>(0xFEFF))
+			{
+				Line.RightChopInline(1);
+			}
+			if (Line.IsEmpty() || Line.StartsWith(TEXT(";"))) continue;
+			if (Line.StartsWith(TEXT("[")) && Line.EndsWith(TEXT("]")))
+			{
+				bInSection = Line.Equals(TEXT("[FilterPlugin]"), ESearchCase::CaseSensitive);
+				bHasSection |= bInSection;
+				continue;
+			}
+			if (!bInSection) continue;
+			// Strip optional {Tag} prefix so tagged rules are audited identically to untagged rules.
+			if (Line.StartsWith(TEXT("{")))
+			{
+				int32 CloseBrace = INDEX_NONE;
+				if (Line.FindChar(TEXT('}'), CloseBrace))
+				{
+					Line = Line.Mid(CloseBrace + 1).TrimStart();
+				}
+			}
+			const bool bIsExclude = Line.StartsWith(TEXT("-"));
+			FString Pattern = bIsExclude ? Line.Mid(1).TrimStart() : Line;
+			Pattern.ReplaceInline(TEXT("\\"), TEXT("/"));
+			if (Pattern.StartsWith(TEXT("/")))
+			{
+				Pattern.RightChopInline(1);
+			}
+
+			if (Pattern.Equals(TEXT("README.md"), ESearchCase::IgnoreCase)) bHasReadme = !bIsExclude;
+			if (Pattern.Equals(TEXT("Skills/..."), ESearchCase::IgnoreCase)) bHasSkills = !bIsExclude;
+			if (Pattern.Equals(TEXT("AgentSkills/..."), ESearchCase::IgnoreCase)) bHasAgentSkills = !bIsExclude;
+			if (Pattern.Equals(TEXT("docs/..."), ESearchCase::IgnoreCase)) bHasDocs = !bIsExclude;
+
+			if (!bIsExclude)
+			{
+				const FString PatLower = Pattern.ToLower();
+				if (PatLower == TEXT("tools") || PatLower.StartsWith(TEXT("tools/")) ||
+					PatLower.EndsWith(TEXT(".py")) ||
+					PatLower.StartsWith(LicWord) || PatLower.Contains(EulaWord) ||
+					PatLower.StartsWith(TEXT("copying")) || PatLower.Contains(ConductWord))
+				{
+					bIncludesDisallowed = true;
+				}
+			}
+		}
+		TestTrue(TEXT("FilterPlugin.ini contains [FilterPlugin] section"), bHasSection);
+		TestTrue(TEXT("FilterPlugin.ini includes /README.md"), bHasReadme);
+		TestTrue(TEXT("FilterPlugin.ini includes /Skills/..."), bHasSkills);
+		TestTrue(TEXT("FilterPlugin.ini includes /AgentSkills/..."), bHasAgentSkills);
+		TestTrue(TEXT("FilterPlugin.ini includes /docs/..."), bHasDocs);
+		TestFalse(TEXT("FilterPlugin.ini does not include /tools, .py, or external license/policy files"), bIncludesDisallowed);
+	}
+
+	// 3. Packaged docs, skills, README, .uplugin, and Config/*.ini must be clean of external license/policy notices.
+	TArray<FString> DocFilesToScan;
+	for (const TCHAR* RootTextFile : { TEXT("README.md"), TEXT("AgentDataOptics.uplugin") })
+	{
+		const FString Path = PluginRoot / RootTextFile;
+		if (IFileManager::Get().FileExists(*Path))
+		{
+			DocFilesToScan.Add(Path);
+		}
+	}
+	for (const TCHAR* DocSubdir : { TEXT("Skills"), TEXT("AgentSkills"), TEXT("docs"), TEXT("Config") })
+	{
+		const FString SubDir = PluginRoot / DocSubdir;
+		if (IFileManager::Get().DirectoryExists(*SubDir))
+		{
+			IFileManager::Get().FindFilesRecursive(DocFilesToScan, *SubDir, TEXT("*"), true, false, false);
+		}
+	}
+	TestTrue(FString::Printf(TEXT("Found >= 5 packaged README/uplugin/Skills/docs files to audit (actual=%d)"), DocFilesToScan.Num()),
+		DocFilesToScan.Num() >= 5);
+	for (const FString& DocPath : DocFilesToScan)
+	{
+		FString Content;
+		TestTrue(FString::Printf(TEXT("Read packaged doc/config %s"), *DocPath), FFileHelper::LoadFileToString(Content, *DocPath));
+		FString BadToken;
+		const bool bHasBadToken = FindDisallowedPolicyToken(Content, BadToken);
+		TestFalse(
+			FString::Printf(TEXT("Packaged doc/config clean of external policy phrase (%s): %s"), *BadToken, *DocPath),
+			bHasBadToken);
+	}
+
+	// 4. Audit top-level plugin entries (pruning build/VCS dirs before recursion so large .git/Intermediate trees are never scanned):
+	//    verify zero .py outside Content/Python/, zero external license/conduct files on disk in packaged builds,
+	//    and all packaged paths <= 170 chars (<= 140 under Content/).
+	const TSet<FString> SkippedBuildTopDirs = {
+		TEXT("binaries"), TEXT("build"), TEXT("intermediate"), TEXT("saved"), TEXT("hostproject"), TEXT("deriveddatacache")
+	};
+	const TSet<FString> DevOnlyTopDirs = {
+		TEXT("tools"), TEXT("fabmedia")
+	};
+	const FString DisallowedLicenseBase = FString(TEXT("lic")) + TEXT("ense");
+	const FString DisallowedLicenceBase = FString(TEXT("lic")) + TEXT("ence");
+	const FString DisallowedEulaWord = FString(TEXT("eu")) + TEXT("la");
+	const FString DisallowedConductWord = FString(TEXT("conduct"));
+
+	auto AuditSinglePackagedFile = [&](const FString& FullPath)
+	{
+		FString Rel = FullPath;
+		const bool bMadeRel = FPaths::MakePathRelativeTo(Rel, *(PluginRoot + TEXT("/")));
+		Rel.ReplaceInline(TEXT("\\"), TEXT("/"));
+		TestTrue(FString::Printf(TEXT("Path resolves inside plugin root: %s"), *FullPath),
+			bMadeRel && !Rel.StartsWith(TEXT("..")));
+
+		const FString PluginRelPath = FString(TEXT("AgentDataOptics/")) + Rel;
+		TestTrue(
+			FString::Printf(TEXT("Packaged path <= 170 chars (%d): %s"), PluginRelPath.Len(), *PluginRelPath),
+			PluginRelPath.Len() <= 170);
+		if (Rel.StartsWith(TEXT("Content/"), ESearchCase::IgnoreCase))
+		{
+			TestTrue(
+				FString::Printf(TEXT("Content path <= 140 chars (%d): %s"), PluginRelPath.Len(), *PluginRelPath),
+				PluginRelPath.Len() <= 140);
+		}
+
+		const FString Ext = FPaths::GetExtension(Rel).ToLower();
+		const FString BaseLower = FPaths::GetBaseFilename(Rel).ToLower();
+		if (Ext == TEXT("py"))
+		{
+			TestTrue(
+				FString::Printf(TEXT("Packaged Python script must live under Content/Python/: %s"), *Rel),
+				Rel.StartsWith(TEXT("Content/Python/"), ESearchCase::IgnoreCase));
+		}
+		TestFalse(
+			FString::Printf(TEXT("Packaged plugin must not contain Python cache artifacts: %s"), *Rel),
+			Ext == TEXT("pyc") || Ext == TEXT("pyo") || Rel.Contains(TEXT("__pycache__"), ESearchCase::IgnoreCase));
+		TestFalse(
+			FString::Printf(TEXT("Packaged plugin must not ship external license/conduct file: %s"), *Rel),
+			BaseLower == DisallowedLicenseBase || BaseLower.StartsWith(DisallowedLicenseBase + TEXT("_")) ||
+			BaseLower.StartsWith(DisallowedLicenseBase + TEXT("-")) ||
+			BaseLower == DisallowedLicenceBase || BaseLower == TEXT("copying") ||
+			BaseLower.Contains(DisallowedEulaWord) || BaseLower.Contains(DisallowedConductWord) ||
+			BaseLower == TEXT("notice"));
+	};
+
+	TArray<FString> RootFiles;
+	IFileManager::Get().FindFiles(RootFiles, *(PluginRoot / TEXT("*")), true, false);
+	for (const FString& FileName : RootFiles)
+	{
+		if (bIsGitDevCheckout &&
+			(FileName.StartsWith(TEXT(".")) || FileName.Equals(DisallowedLicenseBase, ESearchCase::IgnoreCase)))
+		{
+			continue;
+		}
+		AuditSinglePackagedFile(PluginRoot / FileName);
+	}
+
+	TArray<FString> RootDirs;
+	IFileManager::Get().FindFiles(RootDirs, *(PluginRoot / TEXT("*")), false, true);
+	for (const FString& DirName : RootDirs)
+	{
+		const FString DirLower = DirName.ToLower();
+		if (SkippedBuildTopDirs.Contains(DirLower)) continue;
+		if (bIsGitDevCheckout && (DirLower.StartsWith(TEXT(".")) || DevOnlyTopDirs.Contains(DirLower))) continue;
+
+		TArray<FString> SubFiles;
+		IFileManager::Get().FindFilesRecursive(SubFiles, *(PluginRoot / DirName), TEXT("*"), true, false, false);
+		for (const FString& FullPath : SubFiles)
+		{
+			AuditSinglePackagedFile(FullPath);
+		}
 	}
 
 	return true;

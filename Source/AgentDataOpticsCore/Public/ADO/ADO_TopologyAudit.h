@@ -1,4 +1,4 @@
-// Copyright Solarian Industries LLC. MIT License.
+// Copyright 2026 Solarian Industries LLC. All Rights Reserved.
 // Pure-C++ Stage-0 Mesh & Garment Topology Onboarding Audit, Raw Asset Topology Inspector,
 // and 4-View Orthographic Asset Diagnostic Renderer (ZERO UHT macros, vendor-safe).
 

@@ -1,4 +1,4 @@
-// Copyright Solarian Industries LLC. MIT License.
+// Copyright 2026 Solarian Industries LLC. All Rights Reserved.
 // Pure-C++ lossless PNG writer, 5x7 bitmap font, color ramps, 4-panel diagnostic strip,
 // glossy specular Matcap shader, and 2D Tailor's Cutaway strip composer (zero UMG/font asset deps).
 

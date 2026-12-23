@@ -1,4 +1,4 @@
-// Copyright Solarian Industries LLC. MIT License.
+// Copyright 2026 Solarian Industries LLC. All Rights Reserved.
 // Pure C++ Data Optics data structures (ZERO UHT macros, ZERO UObject types).
 // Safe to vendor directly into any UE plugin under a custom ADO_NS namespace.
 

@@ -1,4 +1,4 @@
-// Copyright Solarian Industries LLC. MIT License.
+// Copyright 2026 Solarian Industries LLC. All Rights Reserved.
 // Pure-C++ MetaHuman / Modular Character Seam Differential Optics slice (ZERO UHT macros).
 // Combines:
 //   1. 3D paired open-boundary vertex audit from live GPU SkinCache VRAM (position gap mm,

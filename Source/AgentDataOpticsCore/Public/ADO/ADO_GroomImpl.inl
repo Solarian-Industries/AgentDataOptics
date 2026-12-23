@@ -1,4 +1,4 @@
-// Copyright Solarian Industries LLC. MIT License.
+// Copyright 2026 Solarian Industries LLC. All Rights Reserved.
 // Shared HairStrands Groom GPU VRAM readback & differential hair visibility implementation.
 // Compiled either inline in ADO_Groom.cpp (when ADO_WITH_GROOM=1, e.g., vendored builds)
 // or inside the optional LoadingPhase=None AgentDataOpticsGroom adapter module.

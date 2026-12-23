@@ -1,4 +1,4 @@
-// Copyright Solarian Industries LLC. MIT License.
+// Copyright 2026 Solarian Industries LLC. All Rights Reserved.
 // Two-sided zone-stratified 3D garment fit metrology (poke-through + hovering/floating),
 // open boundary rim (collar/cuff/hem) 3D clearance, Tailor's Cutaway 2D orthographic slice PNG strip,
 // and pre-sim vs post-sim Chaos Cloth VRAM settle delta (catching collider inflation & frozen cloth).

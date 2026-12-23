@@ -1,4 +1,4 @@
-// Copyright Solarian Industries LLC. MIT License.
+// Copyright 2026 Solarian Industries LLC. All Rights Reserved.
 // Pure-C++ Level Grounding Data Optics slice (ZERO UHT macros).
 // Detects floating props, buried/sunk footprints, and severe floor-slope mismatch
 // by sampling actual bottom-footprint vertices against scene collision/geometry.

@@ -1,4 +1,4 @@
-// Copyright Solarian Industries LLC. MIT License.
+// Copyright 2026 Solarian Industries LLC. All Rights Reserved.
 // Stage 1 GPUSkinCache VRAM + Stage 2 float32 G-Buffer single-mesh & full-clip animation Data Optics.
 
 #pragma once

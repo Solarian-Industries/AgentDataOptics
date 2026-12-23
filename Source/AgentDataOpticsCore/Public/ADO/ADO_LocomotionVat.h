@@ -1,4 +1,4 @@
-// Copyright Solarian Industries LLC. MIT License.
+// Copyright 2026 Solarian Industries LLC. All Rights Reserved.
 // Pure-C++ Locomotion & VAT (AnimToTexture) Data Optics slice (ZERO UHT macros).
 // Verifies real multi-phase GPU/VRAM vertex motion, foot-skate velocity on stance frames,
 // and absence of cross-limb skinning/VAT spike explosions.

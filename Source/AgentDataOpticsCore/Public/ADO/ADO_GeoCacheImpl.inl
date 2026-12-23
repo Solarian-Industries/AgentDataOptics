@@ -1,4 +1,4 @@
-// Copyright Solarian Industries LLC. MIT License.
+// Copyright 2026 Solarian Industries LLC. All Rights Reserved.
 // Shared Ground-Truth UGeometryCache Surface RMSE implementation.
 // Compiled either inline in ADO_DeformationDiff.cpp (when ADO_WITH_GEOMETRY_CACHE=1, e.g., vendored builds)
 // or inside the optional LoadingPhase=None AgentDataOpticsGeoCache adapter module.

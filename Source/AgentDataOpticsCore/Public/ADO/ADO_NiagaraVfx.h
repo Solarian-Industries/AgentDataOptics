@@ -1,4 +1,4 @@
-// Copyright Solarian Industries LLC. MIT License.
+// Copyright 2026 Solarian Industries LLC. All Rights Reserved.
 // Pure-C++ Niagara / FX System VFX Data Optics slice (ZERO UHT macros, zero Niagara plugin link dep).
 // Evaluates differential VFX HDR visibility, NaN/Inf shader guard, overbright bloom blowout,
 // bounds explosion, and temporal evolution across warmup ticks.

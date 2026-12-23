@@ -1,0 +1,20 @@
+name: Fab review compliance
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check Epic Fab Technical Review compliance
+        run: python3 tools/checks/check_fab_compliance.py
+      - name: Run Fab compliance unit tests
+        run: python3 tools/checks/test_fab_compliance.py

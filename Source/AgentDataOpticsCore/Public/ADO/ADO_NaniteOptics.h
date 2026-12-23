@@ -1,4 +1,4 @@
-// Copyright Solarian Industries LLC. MIT License.
+// Copyright 2026 Solarian Industries LLC. All Rights Reserved.
 // Pure-C++ Nanite Assembly Negative-Scale & Ownership Hidden-Shadow Optics slice (ZERO UHT macros).
 // Diagnoses two UE 5.9 Known Issues (no official workaround):
 //   - Nanite Assembly negative (mirrored) scale inverted back-faces (upstream PR #15583)
