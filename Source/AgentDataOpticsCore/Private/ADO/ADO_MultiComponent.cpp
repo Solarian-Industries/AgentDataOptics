@@ -517,10 +517,13 @@ namespace ADO_NS
 					const bool bBothModularSkin = (LayerRanks[a] == 0 && LayerRanks[b] == 0);
 					if (bBothModularSkin) continue;
 
-					// Require genuine 3D AABB proximity within SafeMaxSearchCm for cross-rank and same-rank pairs
-					// so spatially disjoint distant props (> SafeMaxSearchCm apart) never generate false cross-rank
-					// defects while floating panels/hats/accessories up to SafeMaxSearchCm off the body are still caught.
-					if (!CompBounds[a].IsValid || !CompBounds[b].IsValid || !CompBounds[a].ExpandBy(static_cast<double>(SafeMaxSearchCm)).Intersect(CompBounds[b]))
+					// Same-rank siblings (e.g. left/right boots or gloves 10-25 cm apart) are concentric garment layers only
+					// when their 3D AABBs actually overlap (3 cm contact margin); cross-rank pairs (e.g. Body vs floating
+					// hat/armor panel) expand by SafeMaxSearchCm so floating accessories up to MaxLayerSearchDepthCm are caught.
+					const double PairAabbExpandCm = (LayerRanks[a] == LayerRanks[b])
+						? 3.0
+						: static_cast<double>(SafeMaxSearchCm);
+					if (!CompBounds[a].IsValid || !CompBounds[b].IsValid || !CompBounds[a].ExpandBy(PairAabbExpandCm).Intersect(CompBounds[b]))
 					{
 						continue;
 					}

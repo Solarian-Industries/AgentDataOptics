@@ -4002,6 +4002,34 @@ bool FADOClothGarmentAndMultiCompBugHuntTest::RunTest(const FString& Parameters)
 				HoverRep.TotalHoveringFloatingPixels > 0);
 		}
 
+		// Separated same-rank siblings (LeftBoot & RightBoot, Rank 2, 12 cm apart < SafeMaxSearchCm=25 cm):
+		// MUST NOT be paired as concentric layers in Side view!
+		{
+			TStrongObjectPtr<UStaticMesh> BootCyl(BuildCylinderMesh(TEXT("ADO_BugHunt_BootCyl"), 4.0f, 0.0f, 25.0f, 12, 4, OpaqueMat.Get()));
+			AActor* BootsActor = World->SpawnActor<AActor>();
+			BootsActor->SetActorLocation(FVector(875.0, 0.0, 0.0));
+			UStaticMeshComponent* LBoot = NewObject<UStaticMeshComponent>(BootsActor, TEXT("LeftBoot"));
+			LBoot->SetStaticMesh(BootCyl.Get());
+			BootsActor->SetRootComponent(LBoot);
+			LBoot->RegisterComponent();
+
+			UStaticMeshComponent* RBoot = NewObject<UStaticMeshComponent>(BootsActor, TEXT("RightBoot"));
+			RBoot->SetStaticMesh(BootCyl.Get());
+			RBoot->SetupAttachment(LBoot);
+			RBoot->SetRelativeLocation(FVector(16.0, 0.0, 0.0)); // 8 cm AABB gap (> 3 cm same-rank margin, < 25 cm cross-rank search)
+			RBoot->RegisterComponent();
+
+			World->SendAllEndOfFrameUpdates();
+			FlushRenderingCommands();
+
+			const FADOActorMultiComponentReport BootsRep = Sub->RunActorMultiComponentDataOptics(
+				BootsActor, 128, /*bIncludeFourCanonicalViews=*/true, TEXT(""), 25.0f, 22.0f);
+			TestEqual(FString::Printf(TEXT("Separated same-rank LeftBoot/RightBoot produce 0 false hover pixels across all 8 views (%s)"), *BootsRep.SummaryLog),
+				BootsRep.TotalHoveringFloatingPixels, 0);
+			TestEqual(FString::Printf(TEXT("Separated same-rank LeftBoot/RightBoot produce 0 false poke pixels across all 8 views (%s)"), *BootsRep.SummaryLog),
+				BootsRep.TotalPokeThroughPixels, 0);
+		}
+
 		// 4. GarmentFit multi-layer support: headless Body (0..130 cm) + Face (130..155 cm) + fitted Tunic (60..124 cm, 4 mm clearance)
 		TStrongObjectPtr<UStaticMesh> FaceCyl(BuildCylinderMesh(TEXT("ADO_BugHunt_FaceCyl"), 9.5f, 130.0f, 155.0f, 18, 6, OpaqueMat.Get()));
 		AActor* MultiLayerActor = World->SpawnActor<AActor>();
