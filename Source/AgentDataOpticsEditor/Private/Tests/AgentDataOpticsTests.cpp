@@ -3024,6 +3024,13 @@ bool FADO_FabReviewComplianceTest::RunTest(const FString& Parameters)
 	const bool bIsGitDevCheckout =
 		IFileManager::Get().DirectoryExists(*(PluginRoot / TEXT(".git"))) ||
 		IFileManager::Get().FileExists(*(PluginRoot / TEXT(".git")));
+	// Treat both git clones and GitHub / `git archive` source exports (which omit .git but keep .github/
+	// and tools/checks/check_fab_compliance.py) as source repo trees, while installed/staged/Fab builds are audited strictly.
+	const bool bIsSourceRepoTree =
+		!bIsInstalledPlugin &&
+		(bIsGitDevCheckout ||
+		 IFileManager::Get().DirectoryExists(*(PluginRoot / TEXT(".github"))) ||
+		 IFileManager::Get().FileExists(*(PluginRoot / TEXT("tools/checks/check_fab_compliance.py"))));
 
 	// Helper: check a dated copyright line matching `// Copyright 20XX(-20YY) Solarian Industries LLC. All Rights Reserved.`
 	auto HasCompliantDatedCopyrightHeader = [](const FString& FileContent) -> bool
@@ -3171,7 +3178,7 @@ bool FADO_FabReviewComplianceTest::RunTest(const FString& Parameters)
 	//    whenever present, verify ordered rules include docs/skills and exclude external license files & tools/ Python scripts.
 	const FString FilterIniPath = PluginRoot / TEXT("Config/FilterPlugin.ini");
 	const bool bHasFilterIni = IFileManager::Get().FileExists(*FilterIniPath);
-	if (!bIsInstalledPlugin || bIsGitDevCheckout)
+	if (!bIsInstalledPlugin || bIsSourceRepoTree)
 	{
 		TestTrue(TEXT("Config/FilterPlugin.ini exists in source plugin tree"), bHasFilterIni);
 	}
@@ -3336,7 +3343,7 @@ bool FADO_FabReviewComplianceTest::RunTest(const FString& Parameters)
 	IFileManager::Get().FindFiles(RootFiles, *(PluginRoot / TEXT("*")), true, false);
 	for (const FString& FileName : RootFiles)
 	{
-		if (bIsGitDevCheckout &&
+		if (bIsSourceRepoTree &&
 			(FileName.StartsWith(TEXT(".")) || FileName.Equals(DisallowedLicenseBase, ESearchCase::IgnoreCase)))
 		{
 			continue;
@@ -3350,7 +3357,7 @@ bool FADO_FabReviewComplianceTest::RunTest(const FString& Parameters)
 	{
 		const FString DirLower = DirName.ToLower();
 		if (SkippedBuildTopDirs.Contains(DirLower)) continue;
-		if (bIsGitDevCheckout && (DirLower.StartsWith(TEXT(".")) || DevOnlyTopDirs.Contains(DirLower))) continue;
+		if (bIsSourceRepoTree && (DirLower.StartsWith(TEXT(".")) || DevOnlyTopDirs.Contains(DirLower))) continue;
 
 		TArray<FString> SubFiles;
 		IFileManager::Get().FindFilesRecursive(SubFiles, *(PluginRoot / DirName), TEXT("*"), true, false, false);

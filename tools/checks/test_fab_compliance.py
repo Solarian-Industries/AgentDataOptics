@@ -112,6 +112,36 @@ class FabComplianceTests(unittest.TestCase):
                 f"Expected Python location error on tagged rule, got: {errors}",
             )
 
+    def test_rejects_explicit_local_folder_include_in_filterplugin(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = _make_clean_plugin_tree(Path(tmp) / "SamplePlugin")
+            (root / "FabMedia").mkdir()
+            (root / "FabMedia" / "hero.png").write_bytes(b"\x89PNG\r\n\x1a\n")
+            ini = root / "Config" / "FilterPlugin.ini"
+            ini.write_text(ini.read_text(encoding="utf-8") + "/FabMedia/...\n", encoding="utf-8")
+
+            errors, _ = fab_check.check_repo(root)
+            self.assertTrue(
+                any("forbidden local/dev folder 'fabmedia/'" in e for e in errors),
+                f"Expected FabMedia FilterPlugin rejection, got: {errors}",
+            )
+            _, zip_errors = package_fab_zip.build_fab_zip(root, Path(tmp) / "Out.zip")
+            self.assertTrue(
+                any("forbidden local/dev folder 'fabmedia/'" in e for e in zip_errors),
+                f"Expected packager to reject FabMedia include, got: {zip_errors}",
+            )
+
+            # Single-file explicit include inside a local folder (e.g. /FabMedia/hero.png) must also fail.
+            ini.write_text(
+                "[FilterPlugin]\n/README.md\n/Skills/...\n/AgentSkills/...\n/docs/...\n/FabMedia/hero.png\n",
+                encoding="utf-8",
+            )
+            single_errors, _ = fab_check.check_repo(root)
+            self.assertTrue(
+                any("FabMedia/hero.png" in e for e in single_errors),
+                f"Expected single-file FabMedia include rejection, got: {single_errors}",
+            )
+
     def test_allows_python_script_inside_content_python(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = _make_clean_plugin_tree(Path(tmp) / "SamplePlugin")

@@ -365,12 +365,36 @@ def collect_repo_packaged_files(
     rules = _build_ue_effective_rules(plugin_name, fp_rules)
     all_tags = sorted({tag for tags, _, _ in fp_rules if tags is not None for tag in tags})
     tag_scenarios: list[str | None] = [None, *all_tags] if include_all_tags else [None]
+    all_tag_scenarios: list[str | None] = [None, *all_tags]
+
+    # Before pruning local/dev roots for directory-walk speed, check whether FilterPlugin.ini
+    # targets any forbidden local/dev folder (either wildcard /FabMedia/... or single file /FabMedia/hero.png).
+    explicitly_targeted_local_roots: set[str] = set()
+    for _tags, is_include, segs in fp_rules:
+        if not is_include or not segs:
+            continue
+        first_seg = segs[0].lower()
+        if first_seg in LOCAL_NON_PACKAGE_ROOTS_LOWER:
+            explicitly_targeted_local_roots.add(first_seg)
+        elif first_seg == "..." or "*" in first_seg or "?" in first_seg:
+            explicitly_targeted_local_roots.update(LOCAL_NON_PACKAGE_ROOTS_LOWER)
+
+    for local_root in sorted(LOCAL_NON_PACKAGE_ROOTS_LOWER):
+        probes = (f"{local_root}/probe.bin", f"{local_root}/sub/probe.bin")
+        for tag in all_tag_scenarios:
+            if any(filter_check.evaluate_path(rules, probe, active_tag=tag) for probe in probes):
+                tag_suffix = f" (under tag {{{tag}}})" if tag is not None else ""
+                errors.append(
+                    f"Config/FilterPlugin.ini includes forbidden local/dev folder '{local_root}/'"
+                    f"{tag_suffix}. Remove /{local_root}/... from [FilterPlugin]."
+                )
+                break
 
     packaged: list[tuple[str, Path]] = []
     for p in sorted(root.rglob("*")):
         rel_raw = str(p.relative_to(root)).replace("\\", "/")
         top_lower = rel_raw.split("/", 1)[0].lower()
-        if top_lower in LOCAL_NON_PACKAGE_ROOTS_LOWER:
+        if top_lower in LOCAL_NON_PACKAGE_ROOTS_LOWER and top_lower not in explicitly_targeted_local_roots:
             continue
 
         # Never follow symlinks (matches UE FileFilter ApplyToDirectory bIgnoreSymlinks=true)
