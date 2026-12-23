@@ -590,13 +590,17 @@ public:
 		float MaxAllowedSubGeoBlackSpotRatio = 1.0f);
 
 	/**
-	 * Scene-wide Light Director / Lumen / Hardware Ray Tracing / Classic RT Shadows hazard audit.
+	 * Scene-wide Light Director / Lumen / VSM / Local Exposure / Hardware Ray Tracing / Classic RT Shadows / DFAO / HZB hazard audit.
 	 * Accepts a UWorld, AActor, UPrimitiveComponent, or UMaterialInterface (defaults to active Editor world when null).
 	 * Works under both Hardware RHI and -NullRHI with zero extra UE plugin dependencies.
 	 * Failure codes: LUMEN_HAZARDS_INVALID_TARGET, LUMEN_CARD_SHARING_CPD_COLLISION (UE-313528),
 	 * LUMEN_HWRT_MASKED_REFRACTION_PHANTOM_RAY_RISK, RT_SHADOWS_CAPSULE_SOURCE_LENGTH_LEAK_RISK,
 	 * LUMEN_HWRT_MASKED_LANDSCAPE_SHADOW_BLOCK (UE-347428), LUMEN_DYNAMIC_RT_NIAGARA_MESHCARDS_ALIAS_RISK,
-	 * LOOKDEV_UNLIT_BACKDROP_CASTS_SHADOW_OR_DFAO.
+	 * LOOKDEV_UNLIT_BACKDROP_CASTS_SHADOW_OR_DFAO, VSM_NANITE_SKINNED_RIGID_INVALIDATION_RISK (UE-328823),
+	 * VSM_NONNANITE_UNREFERENCED_GHOST_SHADOW_RISK (UE-384626), VSM_DISTANT_POINT_LIGHT_CACHE_THRASH_RISK (UE-351204),
+	 * LOCAL_EXPOSURE_PREEXPOSURE_SWING_RISK (UE-327117), HWRT_TEXTURE_CUBE_ARRAY_SAMPLE_OPCODE_ERROR (UE-263190),
+	 * WATER_BODY_STATIC_SHADOW_BAKE_RISK (UE-238815), DFAO_HISTORY_VELOCITY_UV_OFFSET_RISK (UE-261854),
+	 * HZB_OCCLUSION_FLUSH_OR_STEREO_RISK (UE-347709 / UE-347065).
 	 */
 	UFUNCTION(BlueprintCallable, Category = "AgentDataOptics|LumenLookdev", meta = (AICallable, AIAccessMode = "Read"))
 	FADOLumenLightingHazardsReport AuditLumenAndRayTracingSceneHazards(
