@@ -1942,7 +1942,8 @@ namespace ADO_NS
 			}
 			else
 			{
-				S.Var->Set(S.PrevVal, ECVF_SetByTemp, ScopeTag);
+				// UE 5.9 IConsoleVariable::Unset restores the previous priority value and fires OnChanged once
+				// (ConsoleManager.cpp:1226-1241); avoid calling Set() first, which would double-fire change delegates.
 				S.Var->Unset(ECVF_SetByTemp, ScopeTag);
 			}
 		}
@@ -2025,6 +2026,51 @@ namespace ADO_NS
 	bool FCaptureSession::HasHardwareRhi() const
 	{
 		return bHardwareRhi && CaptureComp.IsValid() && FloatRT.IsValid();
+	}
+
+	void FCaptureSession::ConfigureLookdevLightingFromProjectSettings()
+	{
+		if (!HasHardwareRhi()) return;
+
+		auto GetCVarInt = [](const TCHAR* Name, int32 DefaultVal) -> int32
+		{
+			const IConsoleVariable* Var = IConsoleManager::Get().FindConsoleVariable(Name);
+			return Var ? Var->GetInt() : DefaultVal;
+		};
+
+		const int32 GiMethodInt = GetCVarInt(TEXT("r.DynamicGlobalIlluminationMethod"), static_cast<int32>(EDynamicGlobalIlluminationMethod::Lumen));
+		const int32 ReflMethodInt = GetCVarInt(TEXT("r.ReflectionMethod"), static_cast<int32>(EReflectionMethod::Lumen));
+		const bool bRtProject = GetCVarInt(TEXT("r.RayTracing"), 0) != 0;
+		const bool bRtRuntime = bRtProject && (GetCVarInt(TEXT("r.RayTracing.Enable"), 1) != 0);
+		const bool bLumenHwrt = GetCVarInt(TEXT("r.Lumen.HardwareRayTracing"), 1) != 0;
+
+		EDynamicGlobalIlluminationMethod::Type GiMethod = EDynamicGlobalIlluminationMethod::None;
+		switch (GiMethodInt)
+		{
+		case static_cast<int32>(EDynamicGlobalIlluminationMethod::Lumen):       GiMethod = EDynamicGlobalIlluminationMethod::Lumen; break;
+		case static_cast<int32>(EDynamicGlobalIlluminationMethod::ScreenSpace): GiMethod = EDynamicGlobalIlluminationMethod::ScreenSpace; break;
+		case static_cast<int32>(EDynamicGlobalIlluminationMethod::Plugin):      GiMethod = EDynamicGlobalIlluminationMethod::Plugin; break;
+		default:                                                                 GiMethod = EDynamicGlobalIlluminationMethod::None; break;
+		}
+
+		EReflectionMethod::Type ReflMethod = EReflectionMethod::None;
+		switch (ReflMethodInt)
+		{
+		case static_cast<int32>(EReflectionMethod::Lumen):       ReflMethod = EReflectionMethod::Lumen; break;
+		case static_cast<int32>(EReflectionMethod::ScreenSpace): ReflMethod = EReflectionMethod::ScreenSpace; break;
+		default:                                                  ReflMethod = EReflectionMethod::None; break;
+		}
+
+		CaptureComp->PostProcessSettings.bOverride_DynamicGlobalIlluminationMethod = true;
+		CaptureComp->PostProcessSettings.DynamicGlobalIlluminationMethod = GiMethod;
+		CaptureComp->PostProcessSettings.bOverride_ReflectionMethod = true;
+		CaptureComp->PostProcessSettings.ReflectionMethod = ReflMethod;
+		if (GiMethod == EDynamicGlobalIlluminationMethod::Lumen || ReflMethod == EReflectionMethod::Lumen)
+		{
+			CaptureComp->PostProcessSettings.bOverride_LumenSurfaceCacheResolution = true;
+			CaptureComp->PostProcessSettings.LumenSurfaceCacheResolution = 1.0f;
+		}
+		CaptureComp->bUseRayTracingIfEnabled = (bRtRuntime && bLumenHwrt);
 	}
 
 	void FCaptureSession::PrepareFrameForComponents(const TArray<UPrimitiveComponent*>& Components)
@@ -2796,7 +2842,8 @@ namespace ADO_NS
 		ScopedSyncPSOGuard.OverrideInt(TEXT("r.RayTracing.NonBlockingPipelineCreation"), 0);
 		ScopedSyncPSOGuard.OverrideInt(TEXT("r.PSOPrecaching"), 0);
 		ScopedSyncPSOGuard.OverrideInt(TEXT("r.RDG.ParallelExecute"), 0);
-		ScopedSyncPSOGuard.OverrideInt(TEXT("r.ParallelMeshDrawCommands"), 0);
+		ScopedSyncPSOGuard.OverrideInt(TEXT("r.MeshDrawCommands.ParallelPassSetup"), 0);
+		ScopedSyncPSOGuard.OverrideInt(TEXT("r.MeshDrawCommands.AllowOnDemandShaderCreation"), 0);
 		ScopedSyncPSOGuard.OverrideInt(TEXT("r.vt.FeedbackLatency"), 1);
 		ScopedSyncPSOGuard.OverrideInt(TEXT("r.VT.AsyncPageRequestTask"), 0);
 		ScopedSyncPSOGuard.OverrideInt(TEXT("r.Streaming.FullyLoadUsedTextures"), 1);
@@ -2921,10 +2968,14 @@ namespace ADO_NS
 		PP.ReflectionMethod = EReflectionMethod::Lumen;
 		PP.bOverride_AutoExposureMethod = true;
 		PP.AutoExposureMethod = EAutoExposureMethod::AEM_Basic;
+		// UE 5.9 PostProcessEyeAdaptation.cpp:661-670: when r.DefaultFeature.AutoExposure.ExtendDefaultLuminanceRange != 0
+		// (default in UE5 templates), Min/MaxBrightness are EV100 (0.0 = neutral 1.0x luminance, whereas 1.0 = 1 f-stop darker!).
+		const IConsoleVariable* ExtendLumCVar = IConsoleManager::Get().FindConsoleVariable(TEXT("r.DefaultFeature.AutoExposure.ExtendDefaultLuminanceRange"));
+		const float NeutralExposureLock = (ExtendLumCVar && ExtendLumCVar->GetInt() != 0) ? 0.0f : 1.0f;
 		PP.bOverride_AutoExposureMinBrightness = true;
-		PP.AutoExposureMinBrightness = 1.0f;
+		PP.AutoExposureMinBrightness = NeutralExposureLock;
 		PP.bOverride_AutoExposureMaxBrightness = true;
-		PP.AutoExposureMaxBrightness = 1.0f;
+		PP.AutoExposureMaxBrightness = NeutralExposureLock;
 		PP.bOverride_AutoExposureBias = true;
 		PP.AutoExposureBias = ExposureBias;
 		PP.bOverride_MotionBlurAmount = true;

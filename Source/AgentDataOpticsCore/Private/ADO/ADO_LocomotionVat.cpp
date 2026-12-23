@@ -46,12 +46,18 @@ namespace ADO_NS
 		bool bMutatedWorldTime = false;
 
 		USkinnedMeshComponent* SkinnedComp = Cast<USkinnedMeshComponent>(TargetComponent);
-		USkeletalMeshComponent* SkelComp = Cast<USkeletalMeshComponent>(TargetComponent);
+		USkeletalMeshComponent* TargetSkelComp = Cast<USkeletalMeshComponent>(TargetComponent);
+		// Follower components (USkeletalMeshComponent AND UChaosClothComponent, which inherits USkinnedMeshComponent)
+		// copy bones from LeaderPoseComponent; drive animation on the leader while reading back TargetComponent's geometry!
+		USkeletalMeshComponent* SkelComp = (SkinnedComp && Cast<USkeletalMeshComponent>(SkinnedComp->LeaderPoseComponent.Get()))
+			? Cast<USkeletalMeshComponent>(SkinnedComp->LeaderPoseComponent.Get())
+			: TargetSkelComp;
 		const EAnimationMode::Type SavedAnimMode = SkelComp ? SkelComp->GetAnimationMode() : EAnimationMode::AnimationBlueprint;
 		const FSingleAnimationPlayData SavedAnimData = SkelComp ? SkelComp->AnimationData : FSingleAnimationPlayData();
 #if WITH_EDITOR
 		const bool bSavedUpdateInEditor = SkelComp ? SkelComp->GetUpdateAnimationInEditor() : false;
 #endif
+		const bool bSavedEnableAnimation = SkelComp ? static_cast<bool>(SkelComp->bEnableAnimation) : true;
 		const bool bSavedEnableURO = SkelComp ? static_cast<bool>(SkelComp->bEnableUpdateRateOptimizations) : false;
 		const bool bSavedPauseAnims = SkelComp ? static_cast<bool>(SkelComp->bPauseAnims) : false;
 		const float SavedGlobalAnimRateScale = SkelComp ? SkelComp->GlobalAnimRateScale : 1.0f;
@@ -111,9 +117,14 @@ namespace ADO_NS
 				SkelComp->RefreshBoneTransforms();
 				SkelComp->RefreshFollowerComponents();
 				SkelComp->MarkRenderDynamicDataDirty();
+				if (SkinnedComp && SkinnedComp != SkelComp)
+				{
+					SkinnedComp->MarkRenderDynamicDataDirty();
+				}
 #if WITH_EDITOR
 				SkelComp->SetUpdateAnimationInEditor(bSavedUpdateInEditor);
 #endif
+				SkelComp->bEnableAnimation = bSavedEnableAnimation;
 				SkelComp->bEnableUpdateRateOptimizations = bSavedEnableURO;
 				SkelComp->bPauseAnims = bSavedPauseAnims;
 				SkelComp->GlobalAnimRateScale = SavedGlobalAnimRateScale;
@@ -124,10 +135,13 @@ namespace ADO_NS
 			}
 		};
 
+		float ExplicitAnimEffRate = 1.0f;
 		if (SkelComp)
 		{
 			bAdvancedSkelAnim = true;
+#if WITH_EDITOR
 			SkelComp->SetUpdateAnimationInEditor(true);
+#endif
 			SkelComp->bEnableUpdateRateOptimizations = false;
 			SkelComp->bPauseAnims = false;
 			if (SkelComp->GlobalAnimRateScale <= 0.0f)
@@ -136,7 +150,11 @@ namespace ADO_NS
 			}
 			if (bModifiedSkelAnim)
 			{
+				// Temporarily enable bEnableAnimation when an explicit animation asset is supplied (otherwise
+				// SetAnimationMode/PlayAnimation/SetPosition/TickAnimation all silently no-op in UE 5.9!).
+				SkelComp->bEnableAnimation = true;
 				SafeDuration = FMath::Max(OptionalAnimationAsset->GetPlayLength(), 0.05f);
+				ExplicitAnimEffRate = FMath::Max(FMath::Abs(OptionalAnimationAsset->RateScale) * FMath::Max(SkelComp->GlobalAnimRateScale, 1.0e-3f), 1.0e-3f);
 				SkelComp->SetAnimationMode(EAnimationMode::AnimationSingleNode);
 				SkelComp->PlayAnimation(OptionalAnimationAsset, false);
 			}
@@ -158,6 +176,8 @@ namespace ADO_NS
 		int32 FirstVatFgCount = 0;
 		double FirstVatCx = 0.0;
 		double FirstVatCy = 0.0;
+		int32 PrevVatFgCount = 0;
+		int32 PrevVatMinX = 0, PrevVatMaxX = 0, PrevVatMinY = 0, PrevVatMaxY = 0;
 		// Fix VAT capture camera once from initial bounds so bounds shifts across phases never inject fake camera motion
 		const FBox InitVatBounds = TargetComponent->Bounds.GetBox();
 		const FVector FixedVatCenter = InitVatBounds.IsValid ? InitVatBounds.GetCenter() : TargetComponent->GetComponentLocation();
@@ -225,6 +245,7 @@ namespace ADO_NS
 		for (int32 p = 0; p < SafePhases; ++p)
 		{
 			const float T = static_cast<float>(p) * StepSec;
+			const float PlaybackTimeSec = bModifiedSkelAnim ? (T / ExplicitAnimEffRate) : T;
 			if (SkelComp && OptionalAnimationAsset)
 			{
 				SkelComp->SetPosition(T, false);
@@ -233,6 +254,10 @@ namespace ADO_NS
 				SkelComp->RefreshFollowerComponents();
 				SkelComp->UpdateComponentToWorld();
 				SkelComp->MarkRenderDynamicDataDirty();
+				if (SkinnedComp && SkinnedComp != SkelComp)
+				{
+					SkinnedComp->MarkRenderDynamicDataDirty();
+				}
 			}
 			else if (SkelComp)
 			{
@@ -262,6 +287,10 @@ namespace ADO_NS
 				SkelComp->RefreshFollowerComponents();
 				SkelComp->UpdateComponentToWorld();
 				SkelComp->MarkRenderDynamicDataDirty();
+				if (SkinnedComp && SkinnedComp != SkelComp)
+				{
+					SkinnedComp->MarkRenderDynamicDataDirty();
+				}
 				if (p > 0)
 				{
 					if (UWorld* W = TargetComponent->GetWorld())
@@ -312,15 +341,33 @@ namespace ADO_NS
 					Report.bUsedHardwareRhi = true;
 					const int32 VW = VatAov.Width;
 					const int32 VH = VatAov.Height;
-					const float ActualStepSec = (PrevValidTimeSec >= 0.0f) ? FMath::Max(T - PrevValidTimeSec, 1.0f / 60.0f) : FMath::Max(StepSec, 1.0f / 60.0f);
+					const float ActualStepSec = (PrevValidTimeSec >= 0.0f) ? FMath::Max(PlaybackTimeSec - PrevValidTimeSec, 1.0f / 60.0f) : FMath::Max(StepSec, 1.0f / 60.0f);
 					const float LocalFrameNorm = FMath::Min(1.0f, (1.0f / 30.0f) / ActualStepSec);
+					const double CmPerPx = static_cast<double>(VatAov.OrthoWidth) / static_cast<double>(FMath::Max(1, VW));
+					const double HalfOrtho = static_cast<double>(VatAov.OrthoWidth) * 0.5;
+					const FRotationMatrix VatCamBasis(FixedVatRot);
+					const FVector VatCamFwd = VatCamBasis.GetScaledAxis(EAxis::X);
+					const FVector VatCamRight = VatCamBasis.GetScaledAxis(EAxis::Y);
+					const FVector VatCamUp = VatCamBasis.GetScaledAxis(EAxis::Z);
+					auto UnprojectVatPixel = [&](int32 Px, int32 Py, float DepthCm) -> FVector
+					{
+						const double UNdc = ((static_cast<double>(Px) + 0.5) / static_cast<double>(VW)) * 2.0 - 1.0;
+						const double VNdc = 1.0 - ((static_cast<double>(Py) + 0.5) / static_cast<double>(VH)) * 2.0;
+						return FixedVatCam + VatCamFwd * static_cast<double>(DepthCm) +
+							VatCamRight * (UNdc * HalfOrtho) + VatCamUp * (VNdc * HalfOrtho);
+					};
+
 					double DepthDispSumCm = 0.0;
 					int32 DepthDispCount = 0;
 					int32 CurFgCount = 0;
 					double CurSumX = 0.0;
 					double CurSumY = 0.0;
+					int32 CurMinX = VW, CurMaxX = -1, CurMinY = VH, CurMaxY = -1;
+					double CurMinWorldZ = 1e12;
+					double CurLatSum = 0.0;
 					int32 XorPxCount = 0;
 					int32 UnionFgCount = 0;
+					float PeakIsolatedSpikeJumpMm = 0.0f;
 					TArray<float> InteriorDepthJumpsMm;
 					InteriorDepthJumpsMm.Reserve(VW * VH / 4);
 					auto IsValidVatFg = [VatMaxDepthFg](float D) -> bool { return FMath::IsFinite(D) && D > 0.5f && D < VatMaxDepthFg; };
@@ -337,6 +384,13 @@ namespace ADO_NS
 								++CurFgCount;
 								CurSumX += static_cast<double>(x);
 								CurSumY += static_cast<double>(y);
+								CurMinX = FMath::Min(CurMinX, x);
+								CurMaxX = FMath::Max(CurMaxX, x);
+								CurMinY = FMath::Min(CurMinY, y);
+								CurMaxY = FMath::Max(CurMaxY, y);
+								const FVector WP = UnprojectVatPixel(x, y, D);
+								CurMinWorldZ = FMath::Min(CurMinWorldZ, WP.Z);
+								CurLatSum += FVector::DotProduct(WP, CompLateralAxis);
 							}
 							if (bHasFirstVat)
 							{
@@ -360,8 +414,6 @@ namespace ADO_NS
 									const float DP = PrevVatDepth[i].R;
 									if (bCurFg && IsValidVatFg(DP))
 									{
-										// Exclude silhouette & self-occlusion depth-discontinuity edges (spatial gradient > 5 cm)
-										// so swinging limbs crossing in front of torso do not trigger false VAT vertex-spike failures!
 										const float DL = VatAov.DepthPixels[i - 1].R;
 										const float DR = VatAov.DepthPixels[i + 1].R;
 										const float DU = VatAov.DepthPixels[i - VW].R;
@@ -370,18 +422,78 @@ namespace ADO_NS
 										const float PR = PrevVatDepth[i + 1].R;
 										const float PU = PrevVatDepth[i - VW].R;
 										const float PD = PrevVatDepth[i + VW].R;
-										const bool bSmoothCur = IsValidVatFg(DL) && IsValidVatFg(DR) && IsValidVatFg(DU) && IsValidVatFg(DD) &&
-											FMath::Abs(D - DL) < 5.0f && FMath::Abs(D - DR) < 5.0f && FMath::Abs(D - DU) < 5.0f && FMath::Abs(D - DD) < 5.0f;
+										const bool bAllCurNbFg = IsValidVatFg(DL) && IsValidVatFg(DR) && IsValidVatFg(DU) && IsValidVatFg(DD);
+										const float dL = bAllCurNbFg ? FMath::Abs(D - DL) : 0.0f;
+										const float dR = bAllCurNbFg ? FMath::Abs(D - DR) : 0.0f;
+										const float dU = bAllCurNbFg ? FMath::Abs(D - DU) : 0.0f;
+										const float dD = bAllCurNbFg ? FMath::Abs(D - DD) : 0.0f;
+										// Exclude silhouette & occluding limb edges (where at least 1 neighbor lies on the same limb),
+										// while catching isolated VAT vertex spikes erupting sharply out of a smooth previous surface
+										// (all 4 neighbors differ by > 10 cm with a huge temporal jump).
+										const bool bSmoothCur = bAllCurNbFg && dL < 5.0f && dR < 5.0f && dU < 5.0f && dD < 5.0f;
 										const bool bSmoothPrev = IsValidVatFg(PL) && IsValidVatFg(PR) && IsValidVatFg(PU) && IsValidVatFg(PD) &&
 											FMath::Abs(DP - PL) < 5.0f && FMath::Abs(DP - PR) < 5.0f && FMath::Abs(DP - PU) < 5.0f && FMath::Abs(DP - PD) < 5.0f;
 										if (bSmoothCur && bSmoothPrev)
 										{
 											InteriorDepthJumpsMm.Add(FMath::Abs(D - DP) * 10.0f);
 										}
+										else if (bSmoothPrev && bAllCurNbFg)
+										{
+											const float MinNbDiffCm = FMath::Min(FMath::Min(dL, dR), FMath::Min(dU, dD));
+											const float TemporalJumpMm = FMath::Abs(D - DP) * 10.0f;
+											if (MinNbDiffCm > 10.0f && TemporalJumpMm > 100.0f)
+											{
+												PeakIsolatedSpikeJumpMm = FMath::Max(PeakIsolatedSpikeJumpMm, TemporalJumpMm);
+											}
+										}
 									}
 								}
 							}
 						}
+					}
+
+					// Populate lowest-4cm left/right foot clusters on GPU VAT depth pass so FOOT_SKATE_SLIP works on VAT meshes!
+					FFootPairPhase VatFP;
+					if (CurFgCount > 0 && CurMinWorldZ < 1e11)
+					{
+						const double MidLat = CurLatSum / static_cast<double>(CurFgCount);
+						FVector LeftSum = FVector::ZeroVector, RightSum = FVector::ZeroVector;
+						int32 LeftN = 0, RightN = 0;
+						for (int32 y = CurMinY; y <= CurMaxY; ++y)
+						{
+							for (int32 x = CurMinX; x <= CurMaxX; ++x)
+							{
+								const float D = VatAov.DepthPixels[y * VW + x].R;
+								if (!IsValidVatFg(D)) continue;
+								const FVector WP = UnprojectVatPixel(x, y, D);
+								if (WP.Z <= CurMinWorldZ + 4.0)
+								{
+									if (FVector::DotProduct(WP, CompLateralAxis) < MidLat) { LeftSum += WP; ++LeftN; }
+									else { RightSum += WP; ++RightN; }
+								}
+							}
+						}
+						if (LeftN > 0)
+						{
+							VatFP.LeftPos = LeftSum / static_cast<double>(LeftN);
+							VatFP.bHasLeft = true;
+							GlobalFloorRefZ = FMath::Min(GlobalFloorRefZ, VatFP.LeftPos.Z);
+						}
+						if (RightN > 0)
+						{
+							VatFP.RightPos = RightSum / static_cast<double>(RightN);
+							VatFP.bHasRight = true;
+							GlobalFloorRefZ = FMath::Min(GlobalFloorRefZ, VatFP.RightPos.Z);
+						}
+					}
+
+					float SilhouetteBBoxJumpMm = 0.0f;
+					if (PrevVatFgCount > 0 && CurFgCount > 0)
+					{
+						const int32 MaxEdgeShiftPx = FMath::Max(
+							FMath::Max(FMath::Abs(CurMinX - PrevVatMinX), FMath::Abs(CurMaxX - PrevVatMaxX)),
+							FMath::Max(FMath::Abs(CurMinY - PrevVatMinY), FMath::Abs(CurMaxY - PrevVatMaxY)));
+						SilhouetteBBoxJumpMm = static_cast<float>(static_cast<double>(MaxEdgeShiftPx) * CmPerPx * 10.0);
 					}
 					if (!bHasFirstVat)
 					{
@@ -390,6 +502,11 @@ namespace ADO_NS
 						FirstVatCx = (CurFgCount > 0) ? (CurSumX / static_cast<double>(CurFgCount)) : 0.0;
 						FirstVatCy = (CurFgCount > 0) ? (CurSumY / static_cast<double>(CurFgCount)) : 0.0;
 					}
+					PrevVatFgCount = CurFgCount;
+					PrevVatMinX = CurMinX;
+					PrevVatMaxX = CurMaxX;
+					PrevVatMinY = CurMinY;
+					PrevVatMaxY = CurMaxY;
 					PrevVatDepth = MoveTemp(VatAov.DepthPixels);
 
 					double CombinedDispCm = 0.0;
@@ -399,7 +516,6 @@ namespace ADO_NS
 						double PlanarDispCm = 0.0;
 						if (FirstVatFgCount > 0 && CurFgCount > 0)
 						{
-							const double CmPerPx = static_cast<double>(VatAov.OrthoWidth) / static_cast<double>(FMath::Max(1, VW));
 							const double CurCx = CurSumX / static_cast<double>(CurFgCount);
 							const double CurCy = CurSumY / static_cast<double>(CurFgCount);
 							const double CentroidShiftCm = FMath::Sqrt(FMath::Square(CurCx - FirstVatCx) + FMath::Square(CurCy - FirstVatCy)) * CmPerPx;
@@ -417,18 +533,19 @@ namespace ADO_NS
 						InteriorDepthJumpsMm.Sort();
 						SmoothJumpP99Mm = InteriorDepthJumpsMm[FMath::Clamp((InteriorDepthJumpsMm.Num() * 99) / 100, 0, InteriorDepthJumpsMm.Num() - 1)];
 					}
+					const float EffectiveVatJumpMm = FMath::Max3(SmoothJumpP99Mm, PeakIsolatedSpikeJumpMm, SilhouetteBBoxJumpMm);
 
 					FLocomotionPhaseSample Sample;
-					Sample.TimeSec = T;
+					Sample.TimeSec = PlaybackTimeSec;
 					Sample.MeanVertexDisplacementCm = static_cast<float>(CombinedDispCm);
-					Sample.MaxVertexJumpMm = SmoothJumpP99Mm * LocalFrameNorm;
-					Sample.MinFootZCm = B.IsValid ? static_cast<float>(B.Min.Z) : 0.0f;
+					Sample.MaxVertexJumpMm = EffectiveVatJumpMm * LocalFrameNorm;
+					Sample.MinFootZCm = (CurFgCount > 0 && CurMinWorldZ < 1e11) ? static_cast<float>(CurMinWorldZ) : (B.IsValid ? static_cast<float>(B.Min.Z) : 0.0f);
 					Sample.FootHorizontalSlideCmPerSec = 0.0f;
 					Report.PeakMeanDisplacementCm = FMath::Max(Report.PeakMeanDisplacementCm, Sample.MeanVertexDisplacementCm);
 					Report.PeakVertexJumpMm = FMath::Max(Report.PeakVertexJumpMm, Sample.MaxVertexJumpMm);
 					Report.PhaseSamples.Add(Sample);
-					FootPhases.Add(FFootPairPhase());
-					PrevValidTimeSec = T;
+					FootPhases.Add(VatFP);
+					PrevValidTimeSec = PlaybackTimeSec;
 					continue;
 				}
 			}
@@ -560,11 +677,13 @@ namespace ADO_NS
 			FFootPairPhase FP;
 			if (Report.bUsedSkeletalFootBones && SkelComp)
 			{
-				if (LeftFootBone != NAME_None)
+				const FTransform EvalCompToWorld = bApplyPhaseRootMotion ? RootMotionNewCompToWorld : SkelComp->GetComponentTransform();
+				const int32 LeftBoneIdx = (LeftFootBone != NAME_None) ? SkelComp->GetBoneIndex(LeftFootBone) : INDEX_NONE;
+				if (LeftBoneIdx != INDEX_NONE && LeftBoneIdx < SkelComp->GetNumComponentSpaceTransforms())
 				{
-					const FVector LeftPos = bApplyPhaseRootMotion
-						? RootMotionNewCompToWorld.TransformPosition(SkelComp->GetBoneLocation(LeftFootBone, EBoneSpaces::ComponentSpace))
-						: SkelComp->GetBoneLocation(LeftFootBone);
+					// Use GetBoneTransform(BoneIdx, Transform) instead of GetBoneLocation(..., ComponentSpace) which
+					// indexes ComponentSpaceTransforms without AreBoneTransformsValid()/bounds guards (SkinnedMeshComponent.cpp:3977).
+					const FVector LeftPos = SkelComp->GetBoneTransform(LeftBoneIdx, EvalCompToWorld).GetLocation();
 					if (!LeftPos.ContainsNaN())
 					{
 						FP.LeftPos = LeftPos;
@@ -572,11 +691,10 @@ namespace ADO_NS
 						GlobalFloorRefZ = FMath::Min(GlobalFloorRefZ, FP.LeftPos.Z);
 					}
 				}
-				if (RightFootBone != NAME_None)
+				const int32 RightBoneIdx = (RightFootBone != NAME_None) ? SkelComp->GetBoneIndex(RightFootBone) : INDEX_NONE;
+				if (RightBoneIdx != INDEX_NONE && RightBoneIdx < SkelComp->GetNumComponentSpaceTransforms())
 				{
-					const FVector RightPos = bApplyPhaseRootMotion
-						? RootMotionNewCompToWorld.TransformPosition(SkelComp->GetBoneLocation(RightFootBone, EBoneSpaces::ComponentSpace))
-						: SkelComp->GetBoneLocation(RightFootBone);
+					const FVector RightPos = SkelComp->GetBoneTransform(RightBoneIdx, EvalCompToWorld).GetLocation();
 					if (!RightPos.ContainsNaN())
 					{
 						FP.RightPos = RightPos;
@@ -633,11 +751,11 @@ namespace ADO_NS
 			}
 			FootPhases.Add(FP);
 
-			const float ActualDt = (PrevValidTimeSec >= 0.0f) ? FMath::Max(T - PrevValidTimeSec, 1.0f / 60.0f) : FMath::Max(StepSec, 1.0f / 60.0f);
+			const float ActualDt = (PrevValidTimeSec >= 0.0f) ? FMath::Max(PlaybackTimeSec - PrevValidTimeSec, 1.0f / 60.0f) : FMath::Max(StepSec / ExplicitAnimEffRate, 1.0f / 60.0f);
 			const float LocalFrameNorm = FMath::Min(1.0f, (1.0f / 30.0f) / ActualDt);
 
 			FLocomotionPhaseSample Sample;
-			Sample.TimeSec = T;
+			Sample.TimeSec = PlaybackTimeSec;
 			Sample.MeanVertexDisplacementCm = (DispCount > 0) ? static_cast<float>(DispSumCm / static_cast<double>(DispCount)) : 0.0f;
 			Sample.MaxVertexJumpMm = static_cast<float>(MaxJumpMm) * LocalFrameNorm;
 			Sample.MinFootZCm = (ValidVertCount > 0) ? static_cast<float>(MinZ) : 0.0f;
@@ -648,7 +766,7 @@ namespace ADO_NS
 			Report.PhaseSamples.Add(Sample);
 
 			PrevPositions = MoveTemp(Geom.WorldPositions);
-			PrevValidTimeSec = T;
+			PrevValidTimeSec = PlaybackTimeSec;
 		}
 
 		// Measure per-foot planted horizontal skate speed using actual elapsed phase Dt

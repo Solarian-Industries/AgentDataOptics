@@ -52,6 +52,28 @@ namespace ADO_NS
 			return false;
 		}
 
+		static bool TryReflectiveBoolPropertyGet(const UPrimitiveComponent* Comp, const TCHAR* PropName, bool& OutVal)
+		{
+			if (!Comp) return false;
+			if (const FBoolProperty* Prop = FindFProperty<FBoolProperty>(Comp->GetClass(), PropName))
+			{
+				OutVal = Prop->GetPropertyValue_InContainer(Comp);
+				return true;
+			}
+			return false;
+		}
+
+		static bool TryReflectiveBoolPropertySet(UPrimitiveComponent* Comp, const TCHAR* PropName, bool bNewVal)
+		{
+			if (!Comp) return false;
+			if (const FBoolProperty* Prop = FindFProperty<FBoolProperty>(Comp->GetClass(), PropName))
+			{
+				Prop->SetPropertyValue_InContainer(Comp, bNewVal);
+				return true;
+			}
+			return false;
+		}
+
 		static bool HasNullNiagaraAssetProperty(const UPrimitiveComponent* Comp)
 		{
 			if (!Comp) return false;
@@ -76,10 +98,11 @@ namespace ADO_NS
 
 		static void FlushPendingNiagaraActivation(UPrimitiveComponent* Comp)
 		{
-			if (!Comp || !Comp->IsVisible() || Comp->IsActive() || !Comp->IsComponentTickEnabled())
+			if (!IsValid(Comp) || !Comp->IsVisible() || Comp->IsActive() || !Comp->IsComponentTickEnabled())
 			{
 				return;
 			}
+			TWeakObjectPtr<UPrimitiveComponent> WeakComp(Comp);
 			FScopedIntCVarOverrides ScopedNiagaraCVars(/*bInFlushBeforeAndAfter=*/true);
 			ScopedNiagaraCVars.OverrideIntIf(TEXT("fx.Niagara.ForceWaitForCompilationOnActivate"), 0, 1);
 			ScopedNiagaraCVars.OverrideIntIfNotEqual(TEXT("r.PSOPrecaching"), 0);
@@ -87,21 +110,27 @@ namespace ADO_NS
 			Comp->bAutoActivate = false;
 			ON_SCOPE_EXIT
 			{
-				Comp->bAutoActivate = bPrevAutoActivate;
+				if (UPrimitiveComponent* LiveComp = WeakComp.Get(); IsValid(LiveComp))
+				{
+					LiveComp->bAutoActivate = bPrevAutoActivate;
+				}
 			};
 
 			FAssetCompilingManager::Get().FinishAllCompilation();
 			Comp->TickComponent(0.033f, LEVELTICK_All, nullptr);
-			if (UWorld* W = Comp->GetWorld())
+			if (UPrimitiveComponent* LiveComp = WeakComp.Get(); IsValid(LiveComp))
 			{
-				W->SendAllEndOfFrameUpdates();
+				if (UWorld* W = LiveComp->GetWorld())
+				{
+					W->SendAllEndOfFrameUpdates();
+				}
 			}
 			FlushRenderingCommands();
 		}
 
 		static bool TryAdvanceNiagaraSimulation(UPrimitiveComponent* Comp, int32 TickCount, float TickDeltaSeconds, bool bInitialWarmup)
 		{
-			if (!Comp || TickCount <= 0) return false;
+			if (!IsValid(Comp) || TickCount <= 0) return false;
 			UFunction* AdvFn = Comp->FindFunction(TEXT("AdvanceSimulation"));
 			struct FAdvanceSimParams
 			{
@@ -110,6 +139,7 @@ namespace ADO_NS
 			};
 			if (!AdvFn || AdvFn->ParmsSize != sizeof(FAdvanceSimParams) || AdvFn->GetReturnProperty() != nullptr) return false;
 
+			TWeakObjectPtr<UPrimitiveComponent> WeakComp(Comp);
 			if (bInitialWarmup)
 			{
 				FScopedIntCVarOverrides ScopedWarmupCVars(/*bInFlushBeforeAndAfter=*/true);
@@ -121,18 +151,21 @@ namespace ADO_NS
 				// even in single-frame Python/Editor worlds without waiting for FNiagaraWorldManager::Tick!
 				TryReflectiveBoolCall(Comp, TEXT("SetForceSolo"), true);
 				TryReflectiveVoidCall(Comp, TEXT("ReinitializeSystem"));
+				if (!WeakComp.IsValid()) return false;
 			}
 
+			// Do NOT call Comp->TickComponent() after AdvanceSimulation(): UE 5.9 UNiagaraComponent::TickComponent
+			// resets DesiredAge / DesiredAgeNoSeek (Sequencer-driven) systems back to DesiredAge (NiagaraComponent.cpp:1013-1025).
 			FAdvanceSimParams Params{ TickCount, TickDeltaSeconds };
 			Comp->ProcessEvent(AdvFn, &Params);
-			Comp->TickComponent(TickDeltaSeconds, LEVELTICK_All, nullptr);
+			if (!WeakComp.IsValid()) return false;
 			Comp->MarkRenderDynamicDataDirty();
 			if (UWorld* W = Comp->GetWorld())
 			{
 				W->SendAllEndOfFrameUpdates();
 			}
 			FlushRenderingCommands();
-			return true;
+			return WeakComp.IsValid();
 		}
 	}
 
@@ -145,12 +178,13 @@ namespace ADO_NS
 		const FString& OptionalDiagnosticStripPngPath)
 	{
 		FNiagaraVfxOpticsReport Report;
-		if (!VfxComponent || !VfxComponent->GetWorld())
+		if (!IsValid(VfxComponent) || !VfxComponent->GetWorld())
 		{
 			Report.SummaryLog = TEXT("[AgentDataOptics — NiagaraVfx] Failed: VfxComponent or World is null.");
 			return Report;
 		}
 
+		TWeakObjectPtr<UPrimitiveComponent> WeakVfxComp(VfxComponent);
 		Report.ComponentName = VfxComponent->GetName();
 		const int32 SafeRes = FMath::Clamp(Resolution, 128, 1024);
 
@@ -166,41 +200,76 @@ namespace ADO_NS
 			Report.SummaryLog = TEXT("[AgentDataOptics — NiagaraVfx] UE 5.9 FNiagaraWorldManager does not activate Niagara simulations inside commandlet worlds; run via UnrealEditor.exe -RenderOffscreen -ExecutePythonScript=... or inside Editor/MCP.");
 			return Report;
 		}
-		if (bIsNiagaraLike)
-		{
-			NiagaraVfxInternal::FlushPendingNiagaraActivation(VfxComponent);
-		}
-		const bool bOwnerHidden = (VfxComponent->GetOwner() != nullptr) && VfxComponent->GetOwner()->IsHidden();
-		const bool bEmitterActiveAndVisible = VfxComponent->IsVisible() && !VfxComponent->bHiddenInGame && !bOwnerHidden && (!bIsNiagaraLike || VfxComponent->IsActive());
-		const bool bHasNullNiagaraAsset = bIsNiagaraLike && NiagaraVfxInternal::HasNullNiagaraAssetProperty(VfxComponent);
 
+		// Save & suppress bAutoDestroy BEFORE any activation/simulation tick so short one-shot bursts
+		// (< 0.46s) or non-renderable ticks never call DestroyComponent() on the caller's UNiagaraComponent
+		// mid-audit (NiagaraComponent.cpp:1343-1350, 1897-1903).
+		bool bSavedAutoDestroy = false;
+		const bool bHasAutoDestroyProp = bIsNiagaraLike && NiagaraVfxInternal::TryReflectiveBoolPropertyGet(VfxComponent, TEXT("bAutoDestroy"), bSavedAutoDestroy);
 		bool bSavedForceSolo = false;
 		const bool bHasForceSoloState = bIsNiagaraLike && NiagaraVfxInternal::TryReflectiveBoolGetter(VfxComponent, TEXT("GetForceSolo"), bSavedForceSolo);
 		bool bSavedPaused = false;
 		const bool bHasPausedState = bIsNiagaraLike && NiagaraVfxInternal::TryReflectiveBoolGetter(VfxComponent, TEXT("IsPaused"), bSavedPaused);
 		const bool bSavedTickEnabled = VfxComponent->IsComponentTickEnabled();
+
+		if (bHasAutoDestroyProp && bSavedAutoDestroy)
+		{
+			NiagaraVfxInternal::TryReflectiveBoolPropertySet(VfxComponent, TEXT("bAutoDestroy"), false);
+		}
+
 		ON_SCOPE_EXIT
 		{
+			UPrimitiveComponent* LiveComp = WeakVfxComp.Get();
+			if (!IsValid(LiveComp))
+			{
+				FlushRenderingCommands();
+				return;
+			}
+			if (bHasAutoDestroyProp && bSavedAutoDestroy)
+			{
+				NiagaraVfxInternal::TryReflectiveBoolPropertySet(LiveComp, TEXT("bAutoDestroy"), true);
+			}
 			if (bHasForceSoloState && !bSavedForceSolo)
 			{
-				NiagaraVfxInternal::TryReflectiveBoolCall(VfxComponent, TEXT("SetForceSolo"), false);
+				NiagaraVfxInternal::TryReflectiveBoolCall(LiveComp, TEXT("SetForceSolo"), false);
 			}
 			if (bHasPausedState && bSavedPaused)
 			{
-				NiagaraVfxInternal::TryReflectiveBoolCall(VfxComponent, TEXT("SetPaused"), true);
+				NiagaraVfxInternal::TryReflectiveBoolCall(LiveComp, TEXT("SetPaused"), true);
 			}
-			VfxComponent->SetComponentTickEnabled(bSavedTickEnabled);
-			if (UWorld* RestoreW = VfxComponent->GetWorld())
+			LiveComp->SetComponentTickEnabled(bSavedTickEnabled);
+			if (UWorld* RestoreW = LiveComp->GetWorld())
 			{
 				RestoreW->SendAllEndOfFrameUpdates();
 			}
 			FlushRenderingCommands();
 		};
 
-		// Warm up live Niagara simulation (~0.33s across 10 ticks so both looping fountains and short bursts peak cleanly)
-		if (bIsNiagaraLike && bEmitterActiveAndVisible)
+		// Skip Niagara activation & simulation ticks under -NullRHI (!HasHardwareRhi): UE 5.9
+		// UNiagaraComponent::ActivateInternal() immediately destroys or refuses activation when !FApp::CanEverRender().
+		if (bIsNiagaraLike && Report.bUsedHardwareRhi)
 		{
-			NiagaraVfxInternal::TryAdvanceNiagaraSimulation(VfxComponent, 10, 0.033f, /*bInitialWarmup=*/true);
+			NiagaraVfxInternal::FlushPendingNiagaraActivation(VfxComponent);
+			if (!WeakVfxComp.IsValid())
+			{
+				Report.FailureCode = TEXT("VFX_CAPTURE_FAILED");
+				Report.SummaryLog = FString::Printf(TEXT("[AgentDataOptics — NiagaraVfx] %s was destroyed during pending activation."), *Report.ComponentName);
+				return Report;
+			}
+		}
+		const bool bOwnerHidden = (VfxComponent->GetOwner() != nullptr) && VfxComponent->GetOwner()->IsHidden();
+		const bool bEmitterActiveAndVisible = VfxComponent->IsVisible() && !VfxComponent->bHiddenInGame && !bOwnerHidden && (!bIsNiagaraLike || VfxComponent->IsActive());
+		const bool bHasNullNiagaraAsset = bIsNiagaraLike && NiagaraVfxInternal::HasNullNiagaraAssetProperty(VfxComponent);
+
+		// Warm up live Niagara simulation (~0.33s across 10 ticks so both looping fountains and short bursts peak cleanly)
+		if (bIsNiagaraLike && bEmitterActiveAndVisible && Report.bUsedHardwareRhi)
+		{
+			if (!NiagaraVfxInternal::TryAdvanceNiagaraSimulation(VfxComponent, 10, 0.033f, /*bInitialWarmup=*/true) || !WeakVfxComp.IsValid())
+			{
+				Report.FailureCode = TEXT("VFX_CAPTURE_FAILED");
+				Report.SummaryLog = FString::Printf(TEXT("[AgentDataOptics — NiagaraVfx] %s was destroyed during initial warmup."), *Report.ComponentName);
+				return Report;
+			}
 			VfxComponent->UpdateBounds();
 		}
 
@@ -262,21 +331,29 @@ namespace ADO_NS
 				{
 					NiagaraVfxInternal::TryAdvanceNiagaraSimulation(VfxComponent, 2, 0.033f, /*bInitialWarmup=*/false);
 				}
-				Session.PrepareFrameForComponents({ VfxComponent });
-				const bool bGot0 = Session.CaptureHdrPassWithShowFlags({ VfxComponent }, CamLoc, CamRot, /*bOrtho=*/false, 45.0f, HdrFlags, VfxAov0.HdrColorPixels);
-
-				if (bIsNiagaraLike)
+				if (!WeakVfxComp.IsValid())
 				{
-					NiagaraVfxInternal::TryAdvanceNiagaraSimulation(VfxComponent, 4, 0.033f, /*bInitialWarmup=*/false);
+					bGpuCaptureFailed = true;
 				}
 				else
 				{
-					VfxComponent->TickComponent(0.05f, LEVELTICK_All, nullptr);
-				}
-				const bool bGot1 = Session.CaptureHdrPassWithShowFlags({ VfxComponent }, CamLoc, CamRot, /*bOrtho=*/false, 45.0f, HdrFlags, VfxAov1.HdrColorPixels);
-				if (!bGot0 || !bGot1)
-				{
-					bGpuCaptureFailed = true;
+					Session.PrepareFrameForComponents({ VfxComponent });
+					const bool bGot0 = Session.CaptureHdrPassWithShowFlags({ VfxComponent }, CamLoc, CamRot, /*bOrtho=*/false, 45.0f, HdrFlags, VfxAov0.HdrColorPixels);
+
+					if (bIsNiagaraLike)
+					{
+						NiagaraVfxInternal::TryAdvanceNiagaraSimulation(VfxComponent, 4, 0.033f, /*bInitialWarmup=*/false);
+					}
+					else
+					{
+						VfxComponent->TickComponent(0.05f, LEVELTICK_All, nullptr);
+					}
+					const bool bGot1 = WeakVfxComp.IsValid() &&
+						Session.CaptureHdrPassWithShowFlags({ VfxComponent }, CamLoc, CamRot, /*bOrtho=*/false, 45.0f, HdrFlags, VfxAov1.HdrColorPixels);
+					if (!bGot0 || !bGot1)
+					{
+						bGpuCaptureFailed = true;
+					}
 				}
 			}
 			else

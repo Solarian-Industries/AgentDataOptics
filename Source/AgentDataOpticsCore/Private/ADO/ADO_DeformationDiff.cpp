@@ -332,6 +332,12 @@ namespace ADO_NS
 				const int32 I0 = static_cast<int32>(DefGeom->Indices[t]);
 				const int32 I1 = static_cast<int32>(DefGeom->Indices[t + 1]);
 				const int32 I2 = static_cast<int32>(DefGeom->Indices[t + 2]);
+				if ((DefGeom->ValidSectionVertexMask.IsValidIndex(I0) && !DefGeom->ValidSectionVertexMask[I0]) ||
+					(DefGeom->ValidSectionVertexMask.IsValidIndex(I1) && !DefGeom->ValidSectionVertexMask[I1]) ||
+					(DefGeom->ValidSectionVertexMask.IsValidIndex(I2) && !DefGeom->ValidSectionVertexMask[I2]))
+				{
+					continue;
+				}
 				if (static_cast<int32>(BaseGeom->Indices[t]) != I0 ||
 					static_cast<int32>(BaseGeom->Indices[t + 1]) != I1 ||
 					static_cast<int32>(BaseGeom->Indices[t + 2]) != I2 ||
@@ -518,7 +524,7 @@ namespace ADO_NS
 			FVector BP = DP;
 			FVector BN = DefGeom->WorldNormals.IsValidIndex(v) ? DefGeom->WorldNormals[v] : FVector::UpVector;
 			double DispCm = 0.0;
-			if (bExactMatch)
+			if (bAllTrisMatchBaseExact)
 			{
 				if (BaseGeom->ValidSectionVertexMask.IsValidIndex(v) && !BaseGeom->ValidSectionVertexMask[v]) continue;
 				BP = BaseGeom->WorldPositions[v];

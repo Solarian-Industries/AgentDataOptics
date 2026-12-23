@@ -140,6 +140,13 @@ namespace ADO_NS
 		bool HasHardwareRhi() const;
 		int32 GetResolution() const { return Resolution; }
 
+		/**
+		 * Enables project DynamicGlobalIlluminationMethod, ReflectionMethod (e.g. Lumen GI & Reflections),
+		 * full LumenSurfaceCacheResolution, and bUseRayTracingIfEnabled on this session's SceneCaptureComponent2D
+		 * (UE 5.9 defaults SceneCaptureComponent2D to None/None and bUseRayTracingIfEnabled=false).
+		 */
+		void ConfigureLookdevLightingFromProjectSettings();
+
 		void PrepareFrameForComponents(const TArray<UPrimitiveComponent*>& Components);
 		void InvalidateComponentCache(UPrimitiveComponent* Comp = nullptr);
 		const FActualGpuMeshReadbackData* GetOrReadGeometry(UPrimitiveComponent* Comp);

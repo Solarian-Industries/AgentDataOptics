@@ -116,7 +116,13 @@ namespace ADO_NS
 				if (IsActorHiddenForAudit(Act)) continue;
 				const FString NameL = Act->GetName().ToLower();
 				const FString ClsL = Act->GetClass()->GetName().ToLower();
+#if WITH_EDITOR
+				const FString LabelL = Act->GetActorLabel().ToLower();
+#else
+				const FString LabelL;
+#endif
 				if (NameL.Contains(TEXT("floor")) || NameL.Contains(TEXT("ground")) || NameL.Contains(TEXT("sky")) ||
+					LabelL.Contains(TEXT("floor")) || LabelL.Contains(TEXT("ground")) || LabelL.Contains(TEXT("sky")) ||
 					ClsL.Contains(TEXT("landscape")) || ClsL.Contains(TEXT("sky")) || ClsL.Contains(TEXT("brush")) ||
 					ClsL.Contains(TEXT("worldsettings")) || ClsL.Contains(TEXT("light")) || ClsL.Contains(TEXT("foliage")))
 				{
@@ -173,6 +179,25 @@ namespace ADO_NS
 			}
 		};
 
+		auto IsMeshPrimWithValidAsset = [](const UPrimitiveComponent* P) -> bool
+		{
+			if (const UStaticMeshComponent* SMC = Cast<UStaticMeshComponent>(P))
+			{
+				return SMC->GetStaticMesh() != nullptr;
+			}
+			if (const USkinnedMeshComponent* SkC = Cast<USkinnedMeshComponent>(P))
+			{
+				return SkC->GetSkinnedAsset() != nullptr;
+			}
+			if (const UDynamicMeshComponent* DMC = Cast<UDynamicMeshComponent>(P))
+			{
+				return DMC->GetMesh() != nullptr && DMC->GetMesh()->VertexCount() > 0;
+			}
+			// Support GeometryCollection / ProceduralMesh components without hard module link dependencies
+			const FString ClsName = P->GetClass() ? P->GetClass()->GetName() : FString();
+			return ClsName.Contains(TEXT("GeometryCollectionComponent")) || ClsName.Contains(TEXT("ProceduralMeshComponent"));
+		};
+
 		const float SafeSearchCm = FMath::Max(TraceSearchDistanceCm, 20.0f);
 		const float UpwardSearchCm = FMath::Clamp(FMath::Max(40.0f, (MaxAllowedSinkMm * 0.1f) + 20.0f), 20.0f, SafeSearchCm);
 		float WorstOverallSeverityMm = -1.0f;
@@ -184,9 +209,10 @@ namespace ADO_NS
 
 			TArray<FVector> AllVerts;
 			FBox Bounds(ForceInit);
+			FBox FallbackBounds(ForceInit);
 			for (UPrimitiveComponent* P : Prims)
 			{
-				if (!IsRenderableMeshPrim(P)) continue;
+				if (!IsRenderableMeshPrim(P) || !IsMeshPrimWithValidAsset(P)) continue;
 				FActualGpuMeshReadbackData Geom;
 				if (ExtractActualWorldGeometryForPrimitive(P, Geom) && Geom.WorldPositions.Num() > 0)
 				{
@@ -202,8 +228,17 @@ namespace ADO_NS
 				else
 				{
 					const FBoxSphereBounds BSB = P->CalcBounds(P->GetComponentTransform());
-					Bounds += BSB.GetBox();
+					if (BSB.GetBox().IsValid && !BSB.Origin.ContainsNaN() && !BSB.BoxExtent.ContainsNaN())
+					{
+						FallbackBounds += BSB.GetBox();
+					}
 				}
+			}
+			// Only use coarse CalcBounds when no mesh vertices could be extracted (prevents non-mesh
+			// or empty components from pulling Bounds.Min.Z down and discarding real mesh footprint verts!).
+			if (AllVerts.IsEmpty())
+			{
+				Bounds = FallbackBounds;
 			}
 			if (!Bounds.IsValid) continue;
 
@@ -342,9 +377,13 @@ namespace ADO_NS
 						break;
 					}
 					UPrimitiveComponent* HitComp = Hit.GetComponent();
-					AActor* HitAct = Hit.GetActor();
-					// Filter hidden/editor-only/ADO_Ignore/UShapeComponent blockers while keeping ISM/HISM/PCG physics floors
-					if (IsActorHiddenForAudit(HitAct) || (HitComp && !IsRenderableMeshPrim(HitComp, /*bAllowInstancedMesh=*/true)))
+					// Read HitComp->GetOwner() instead of Hit.GetActor():
+					// 1) Avoids hydrating Lightweight Instances (PCG/Foliage) via UActorInstanceManagerInterface::FindOrCreateActor
+					//    during a read-only audit (ActorInstanceHandle.cpp:332-335).
+					// 2) Allows actor-less floors such as BSP UModelComponent (owned by ULevel, GetOwner()==nullptr)
+					//    and PreviewScene floors instead of discarding them via IsActorHiddenForAudit(nullptr).
+					AActor* HitAct = HitComp ? HitComp->GetOwner() : nullptr;
+					if ((HitAct && IsActorHiddenForAudit(HitAct)) || (HitComp && !IsRenderableMeshPrim(HitComp, /*bAllowInstancedMesh=*/true)))
 					{
 						if (HitComp)
 						{
@@ -378,11 +417,12 @@ namespace ADO_NS
 						const FBox HitBox = HitComp->Bounds.GetBox();
 						if (HitBox.IsValid && HitBox.Min.Z > Pt.Z + 0.5)
 						{
-							// Strictly overhead component that cannot contain the floor under Pt: ignore it and jump beneath it
+							// Strictly overhead component that cannot contain the floor under Pt: ignore it without
+							// jumping CurZ downward so we never leap past another component's supporting surface inside its AABB.
 							StepParams.AddIgnoredComponent(HitComp);
-							if (HitBox.Min.Z < CurZ)
+							if (HiddenSkipBudget-- > 0)
 							{
-								CurZ = HitBox.Min.Z - 0.5;
+								--StepIter;
 							}
 						}
 						else

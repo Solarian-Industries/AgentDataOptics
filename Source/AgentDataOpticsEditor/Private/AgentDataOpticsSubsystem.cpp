@@ -27,6 +27,7 @@
 #include "Editor.h"
 #include "Engine/Engine.h"
 #include "Engine/TextureRenderTarget2D.h"
+#include "Engine/UserInterfaceSettings.h"
 #include "Engine/World.h"
 #include "Framework/Application/SlateApplication.h"
 #include "HAL/FileManager.h"
@@ -1771,10 +1772,10 @@ FADOUmgHudOpticsReport UAgentDataOpticsSubsystem::RunUmgWidgetDataOptics(
 {
 	FADOUmgHudOpticsReport Out;
 #if ADO_WITH_UMG_HUD
-	if (!TargetWidget)
+	if (!IsValid(TargetWidget) || TargetWidget->HasAnyFlags(RF_ClassDefaultObject | RF_ArchetypeObject))
 	{
 		Out.FailureCode = TEXT("HUD_NULL_WIDGET");
-		Out.SummaryLog = TEXT("[AgentDataOptics — UmgHud] Failed: TargetWidget is null.");
+		Out.SummaryLog = TEXT("[AgentDataOptics — UmgHud] Failed: TargetWidget is null, invalid, or a CDO/archetype.");
 		return Out;
 	}
 	if (GUsingNullRHI || GDynamicRHI == nullptr || !FApp::CanEverRender())
@@ -1794,10 +1795,14 @@ FADOUmgHudOpticsReport UAgentDataOpticsSubsystem::RunUmgWidgetDataOptics(
 	const int32 SafeH = FMath::Clamp(Height, 64, 4320);
 	TSharedRef<SWidget> SlateWidget = TargetWidget->TakeWidget();
 
-	// FWidgetRenderer(true) + CreateTargetFor(..., true) renders Slate with sRGB gamma matching the swapchain.
-	// Passing SetLinearToGamma(false) on ReadPixels prevents ReadPixels from applying a second gamma curve!
+	// FWidgetRenderer(true) applies sRGB gamma in SlateElementPixelShader.usf (SOURCE_IN_LINEAR_SPACE==1).
+	// Create a UNORM render target (bInForceLinearGamma=true -> UTextureRenderTarget2D::IsSRGB()==false)
+	// so the GPU ROP does NOT apply a second hardware Linear->sRGB curve (which FWidgetRenderer::CreateTargetFor(..., true)
+	// triggers via DXGI_FORMAT_B8G8R8A8_UNORM_SRGB, corrupting pixels by x^(1/4.84)!).
+	// Passing SetLinearToGamma(false) on ReadPixels then reads exact single-gamma sRGB premultiplied bytes.
 	FWidgetRenderer* Renderer = new FWidgetRenderer(/*bUseGammaCorrection=*/true, /*bInClearTarget=*/true);
-	TStrongObjectPtr<UTextureRenderTarget2D> RT(FWidgetRenderer::CreateTargetFor(FVector2D(SafeW, SafeH), TF_Bilinear, /*bUseGammaCorrection=*/true));
+	const EPixelFormat SlateFormat = FSlateApplication::Get().GetRenderer()->GetSlateRecommendedColorFormat();
+	TStrongObjectPtr<UTextureRenderTarget2D> RT(NewObject<UTextureRenderTarget2D>(GetTransientPackage(), NAME_None, RF_Transient));
 	if (!RT.IsValid())
 	{
 		BeginCleanup(Renderer);
@@ -1805,9 +1810,15 @@ FADOUmgHudOpticsReport UAgentDataOpticsSubsystem::RunUmgWidgetDataOptics(
 		Out.SummaryLog = TEXT("[AgentDataOptics — UmgHud] Failed to allocate UTextureRenderTarget2D.");
 		return Out;
 	}
+	RT->Filter = TF_Bilinear;
 	RT->ClearColor = FLinearColor(0.0f, 0.0f, 0.0f, 0.0f);
+	RT->SRGB = false;
+	RT->TargetGamma = 1.0f;
+	RT->InitCustomFormat(SafeW, SafeH, SlateFormat, /*bInForceLinearGamma=*/true);
 	RT->UpdateResourceImmediate(true);
-	Renderer->DrawWidget(RT.Get(), SlateWidget, FVector2D(SafeW, SafeH), 0.0f, false);
+	const UUserInterfaceSettings* UISettings = GetDefault<UUserInterfaceSettings>();
+	const float DpiScale = UISettings ? FMath::Max(UISettings->GetDPIScaleBasedOnSize(FIntPoint(SafeW, SafeH)), 0.1f) : 1.0f;
+	Renderer->DrawWidget(RT.Get(), SlateWidget, DpiScale, FVector2D(SafeW, SafeH), 0.0f, false);
 	FlushRenderingCommands();
 
 	TArray<FColor> Pixels;
@@ -1942,6 +1953,7 @@ FADOMeshTopologyAuditReport UAgentDataOpticsSubsystem::AuditMeshOrGarmentTopolog
 	Out.SummaryJson = In.SummaryJson;
 	Out.SummaryLog = In.SummaryLog;
 #else
+	Out.FailureCode = TEXT("TOPOLOGY_AUDIT_DISABLED");
 	Out.OverallGrade = TEXT("Invalid");
 	Out.Findings.Add(TEXT("TOPOLOGY_AUDIT_DISABLED"));
 	Out.SummaryLog = TEXT("[AgentDataOptics — TopologyAudit] Disabled (ADO_WITH_TOPOLOGY_AUDIT=0).");

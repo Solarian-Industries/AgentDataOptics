@@ -19,6 +19,7 @@
 #include "Misc/Paths.h"
 #include "Rendering/SkeletalMeshLODModel.h"
 #include "Rendering/SkeletalMeshModel.h"
+#include "SkeletalMeshAttributes.h"
 #include "UObject/GCObjectScopeGuard.h"
 
 namespace ADO_NS
@@ -258,66 +259,173 @@ namespace ADO_NS
 				}
 			}
 
-			// Map through ImportedVertexNumbers ONLY when the target supplies an actual render-to-DCC
-			// import vertex map (SkeletalMesh MeshToImportVertexMap) to invert UE 5.9
-			// FOptimizeGeometryCachePreprocessor vertex reordering. Without a render-to-import map,
-			// fall back to FSpatialPointCloud nearest-neighbor matching rather than equating render
-			// vertex index v with DCC ImportedVertexNumbers.
+			// Map through LOD 0 ImportedVertexNumbers ONLY when the target is at LOD 0 and supplies a verified
+			// render-to-DCC import vertex map (SkeletalMesh LODModels[0].MeshToImportVertexMap) matching the
+			// track's source geometry part offset & imported vertex count (mirroring UE 5.9 MLDeformerGeomCacheHelpers.cpp:146-248).
+			// LOD > 0 builds MeshToImportVertexMap in its own reduced vertex ID space (SkeletalMeshReductionPlugin.cpp:1730-1760),
+			// and multi-track Alembic caches store per-track 0-based ImportedVertexNumbers while MeshToImportVertexMap is global.
 			// Store all split copies per DCC vertex ID so hard-edge / UV-split vertices match their best normal!
 			TArray<TArray<int32, TInlineAllocator<4>>> TargetToCacheCandidates;
 			bool bUseIndexedMapping = false;
-			if (CacheData.ImportedVertexNumbers.Num() == NumCacheV)
+			if (TargetGeom->ActiveLOD == 0 && CacheData.ImportedVertexNumbers.Num() == NumCacheV && NumCacheV > 0)
 			{
+				const USkeletalMesh* SkelMesh = nullptr;
 				const TArray<int32>* SkelRenderToImport = nullptr;
 				if (const USkeletalMeshComponent* SkelComp = Cast<USkeletalMeshComponent>(TargetComponent))
 				{
-					if (const USkeletalMesh* SkelMesh = SkelComp->GetSkeletalMeshAsset())
+					SkelMesh = SkelComp->GetSkeletalMeshAsset();
+					if (SkelMesh)
 					{
 						if (const FSkeletalMeshModel* ImpModel = SkelMesh->GetImportedModel())
 						{
-							if (ImpModel->LODModels.IsValidIndex(TargetGeom->ActiveLOD) &&
-								ImpModel->LODModels[TargetGeom->ActiveLOD].MeshToImportVertexMap.Num() == NumTargetV)
+							if (ImpModel->LODModels.IsValidIndex(0) &&
+								ImpModel->LODModels[0].MeshToImportVertexMap.Num() == NumTargetV)
 							{
-								SkelRenderToImport = &ImpModel->LODModels[TargetGeom->ActiveLOD].MeshToImportVertexMap;
+								SkelRenderToImport = &ImpModel->LODModels[0].MeshToImportVertexMap;
 							}
 						}
 					}
 				}
 
-				if (SkelRenderToImport != nullptr)
+				if (SkelMesh != nullptr && SkelRenderToImport != nullptr)
 				{
-					TMap<uint32, TArray<int32, TInlineAllocator<4>>> ImportNumToCacheIndices;
-					ImportNumToCacheIndices.Reserve(NumCacheV);
+					uint64 MaxCacheImportId = 0;
 					for (int32 ci = 0; ci < NumCacheV; ++ci)
 					{
-						ImportNumToCacheIndices.FindOrAdd(CacheData.ImportedVertexNumbers[ci]).Add(ci);
+						MaxCacheImportId = FMath::Max<uint64>(MaxCacheImportId, static_cast<uint64>(CacheData.ImportedVertexNumbers[ci]));
 					}
+					const uint64 NumGeomMeshVerts = MaxCacheImportId + 1ULL;
 
-					int32 SkelMappedMatches = 0;
-					for (int32 v = 0; v < NumTargetV; ++v)
+					bool bPartMatched = false;
+					int32 PartStartImportVertex = 0;
+					int32 PartNumImportVerts = 0;
+					bool bHasSourceGeoParts = false;
+
+					if (const FMeshDescription* Lod0Desc = SkelMesh->GetMeshDescription(0); Lod0Desc && !Lod0Desc->IsEmpty())
 					{
-						if ((*SkelRenderToImport)[v] >= 0 &&
-							ImportNumToCacheIndices.Contains(static_cast<uint32>((*SkelRenderToImport)[v])))
+						FSkeletalMeshConstAttributes MeshAttrs(*Lod0Desc);
+						if (MeshAttrs.HasSourceGeometryParts() && MeshAttrs.GetNumSourceGeometryParts() > 0)
 						{
-							++SkelMappedMatches;
+							bHasSourceGeoParts = true;
+							const int32 NumParts = MeshAttrs.GetNumSourceGeometryParts();
+							const auto PartNames = MeshAttrs.GetSourceGeometryPartNames();
+							const auto PartOffsetsAndCounts = MeshAttrs.GetSourceGeometryPartVertexOffsetAndCounts();
+							const FString TrackName = Track->GetName();
+							const bool bIsSolo = (GroundTruthCache->Tracks.Num() == 1 && NumParts == 1);
+
+							int32 BestPartIdx = INDEX_NONE;
+							int32 BestMatchRank = 0; // 3 = exact name, 2 = substring/solo, 1 = unique count match
+							int32 BestRankMatchCount = 0;
+							int32 CountOnlyMatches = 0;
+							int32 UniqueCountPartIdx = INDEX_NONE;
+
+							for (int32 PartIdx = 0; PartIdx < NumParts; ++PartIdx)
+							{
+								TArrayView<const int32> PartInfo = PartOffsetsAndCounts.Get(PartIdx);
+								if (PartInfo.Num() < 2 || PartInfo[0] < 0 || PartInfo[1] <= 0) continue;
+								if (static_cast<uint64>(PartInfo[1]) != NumGeomMeshVerts) continue;
+
+								++CountOnlyMatches;
+								UniqueCountPartIdx = PartIdx;
+
+								const FString PartName = PartNames[FSourceGeometryPartID(PartIdx)].ToString();
+								int32 Rank = 0;
+								if (TrackName.Equals(PartName, ESearchCase::IgnoreCase))
+								{
+									Rank = 3;
+								}
+								else if (bIsSolo ||
+									(!PartName.IsEmpty() && (TrackName.Contains(PartName, ESearchCase::IgnoreCase) || PartName.Contains(TrackName, ESearchCase::IgnoreCase))))
+								{
+									Rank = 2;
+								}
+								if (Rank > BestMatchRank)
+								{
+									BestMatchRank = Rank;
+									BestPartIdx = PartIdx;
+									BestRankMatchCount = 1;
+								}
+								else if (Rank > 0 && Rank == BestMatchRank)
+								{
+									++BestRankMatchCount;
+								}
+							}
+							if (BestRankMatchCount > 1)
+							{
+								// Ambiguous part-name tie (e.g. Track "Shoe" matching both "Shoe_L" and "Shoe_R"):
+								// fall back to FSpatialPointCloud rather than silently pairing Part 0.
+								BestPartIdx = INDEX_NONE;
+							}
+							else if (BestPartIdx == INDEX_NONE && CountOnlyMatches == 1)
+							{
+								BestPartIdx = UniqueCountPartIdx;
+							}
+							if (BestPartIdx != INDEX_NONE)
+							{
+								TArrayView<const int32> PartInfo = PartOffsetsAndCounts.Get(BestPartIdx);
+								PartStartImportVertex = PartInfo[0];
+								PartNumImportVerts = PartInfo[1];
+								bPartMatched = true;
+							}
 						}
 					}
 
-					if (SkelMappedMatches >= FMath::Max(1, (NumTargetV * 3) / 4))
+					if (!bHasSourceGeoParts && GroundTruthCache->Tracks.Num() == 1)
 					{
-						TargetToCacheCandidates.SetNum(NumTargetV);
+						int32 MaxActiveImportId = -1;
 						for (int32 v = 0; v < NumTargetV; ++v)
 						{
-							const int32 ImpId = (*SkelRenderToImport)[v];
-							if (ImpId >= 0)
+							if (TargetGeom->ValidSectionVertexMask.IsValidIndex(v) && !TargetGeom->ValidSectionVertexMask[v]) continue;
+							MaxActiveImportId = FMath::Max(MaxActiveImportId, (*SkelRenderToImport)[v]);
+						}
+						if (MaxActiveImportId >= 0 && (static_cast<uint64>(MaxActiveImportId) + 1ULL) == NumGeomMeshVerts)
+						{
+							PartStartImportVertex = 0;
+							PartNumImportVerts = MaxActiveImportId + 1;
+							bPartMatched = true;
+						}
+					}
+
+					if (bPartMatched && PartNumImportVerts > 0)
+					{
+						TMap<uint32, TArray<int32, TInlineAllocator<4>>> ImportNumToCacheIndices;
+						ImportNumToCacheIndices.Reserve(NumCacheV);
+						for (int32 ci = 0; ci < NumCacheV; ++ci)
+						{
+							ImportNumToCacheIndices.FindOrAdd(CacheData.ImportedVertexNumbers[ci]).Add(ci);
+						}
+
+						int32 ActiveVertsInPart = 0;
+						int32 SkelMappedMatches = 0;
+						for (int32 v = 0; v < NumTargetV; ++v)
+						{
+							if (TargetGeom->ValidSectionVertexMask.IsValidIndex(v) && !TargetGeom->ValidSectionVertexMask[v]) continue;
+							const int32 GlobalImpId = (*SkelRenderToImport)[v];
+							if (GlobalImpId < PartStartImportVertex || GlobalImpId >= PartStartImportVertex + PartNumImportVerts) continue;
+							++ActiveVertsInPart;
+							const uint32 LocalImpId = static_cast<uint32>(GlobalImpId - PartStartImportVertex);
+							if (ImportNumToCacheIndices.Contains(LocalImpId))
 							{
-								if (const auto* Found = ImportNumToCacheIndices.Find(static_cast<uint32>(ImpId)))
+								++SkelMappedMatches;
+							}
+						}
+
+						if (ActiveVertsInPart > 0 && SkelMappedMatches >= FMath::Max(1, (ActiveVertsInPart * 3) / 4))
+						{
+							TargetToCacheCandidates.SetNum(NumTargetV);
+							for (int32 v = 0; v < NumTargetV; ++v)
+							{
+								if (TargetGeom->ValidSectionVertexMask.IsValidIndex(v) && !TargetGeom->ValidSectionVertexMask[v]) continue;
+								const int32 GlobalImpId = (*SkelRenderToImport)[v];
+								if (GlobalImpId < PartStartImportVertex || GlobalImpId >= PartStartImportVertex + PartNumImportVerts) continue;
+								const uint32 LocalImpId = static_cast<uint32>(GlobalImpId - PartStartImportVertex);
+								if (const auto* Found = ImportNumToCacheIndices.Find(LocalImpId))
 								{
 									TargetToCacheCandidates[v] = *Found;
 								}
 							}
+							bUseIndexedMapping = true;
 						}
-						bUseIndexedMapping = true;
 					}
 				}
 			}

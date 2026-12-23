@@ -1938,7 +1938,7 @@ struct AGENTDATAOPTICSEDITOR_API FADOGeometryCacheRmseReport
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|GeometryCache")
 	bool bPassed = false;
 
-	/** True when vertex counts matched 1:1 for exact index pairing; false when spatial nearest-point fallback was used. */
+	/** True when vertices were paired via USkeletalMesh LOD0 MeshToImportVertexMap <-> UGeometryCache ImportedVertexNumbers; false when spatial nearest-point fallback was used. */
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|GeometryCache")
 	bool bUsedExactVertexIndexMatch = false;
 
