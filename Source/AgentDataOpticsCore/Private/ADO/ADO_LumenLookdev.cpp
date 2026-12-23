@@ -8,16 +8,19 @@
 #include "ADO/ADO_RhiGuards.h"
 
 #include "Components/LightComponent.h"
+#include "Components/LocalLightComponent.h"
 #include "Components/PointLightComponent.h"
 #include "Components/PrimitiveComponent.h"
 #include "Components/ShapeComponent.h"
 #include "Components/SkinnedMeshComponent.h"
+#include "Components/SkyLightComponent.h"
 #include "Components/SpotLightComponent.h"
 #include "Components/StaticMeshComponent.h"
 #include "Editor.h"
 #include "Engine/PostProcessVolume.h"
 #include "Engine/SkeletalMesh.h"
 #include "Engine/StaticMesh.h"
+#include "Engine/TextureCubeArray.h"
 #include "Engine/World.h"
 #include "EngineUtils.h"
 #include "GameFramework/Actor.h"
@@ -26,6 +29,11 @@
 #include "Materials/Material.h"
 #include "Materials/MaterialExpressionActorPositionWS.h"
 #include "Materials/MaterialExpressionCurveAtlasRowParameter.h"
+#include "Materials/MaterialExpressionTextureBase.h"
+#include "Materials/MaterialExpressionTextureObjectParameter.h"
+#include "Materials/MaterialExpressionTextureSample.h"
+#include "Materials/MaterialExpressionTextureSampleParameterCubeArray.h"
+#include "Materials/MaterialFunctionInterface.h"
 #include "Materials/MaterialInstance.h"
 #include "Materials/MaterialInterface.h"
 #include "Misc/PackageName.h"
@@ -665,8 +673,17 @@ namespace ADO_NS
 
 		static bool IsPrimitiveNaniteEnabled(const UPrimitiveComponent* Prim)
 		{
+			if (GetCVarIntOrDefault(TEXT("r.Nanite"), 1) == 0 ||
+				GetCVarIntOrDefault(TEXT("r.Nanite.ProjectEnabled"), 1) == 0)
+			{
+				return false;
+			}
 			if (const UStaticMeshComponent* SMC = Cast<UStaticMeshComponent>(Prim))
 			{
+				if (SMC->IsDisallowNanite() || SMC->IsForceDisableNanite())
+				{
+					return false;
+				}
 				if (const UStaticMesh* SM = SMC->GetStaticMesh())
 				{
 					return SM->IsNaniteEnabled();
@@ -674,12 +691,29 @@ namespace ADO_NS
 			}
 			if (const USkinnedMeshComponent* SkC = Cast<USkinnedMeshComponent>(Prim))
 			{
+				if (GetCVarIntOrDefault(TEXT("r.Nanite.AllowSkinnedMeshes"), 1) == 0 ||
+					GetCVarIntOrDefault(TEXT("r.SkinnedMesh.RenderNanite"), 1) == 0)
+				{
+					return false;
+				}
+				if (SkC->IsDisallowNanite() || SkC->IsForceDisableNanite())
+				{
+					return false;
+				}
 				if (const USkeletalMesh* SkM = Cast<USkeletalMesh>(SkC->GetSkinnedAsset()))
 				{
 					return SkM->IsNaniteEnabled();
 				}
 			}
 			return false;
+		}
+
+		static bool IsSkyOrBackdropDomeName(const FString& Name)
+		{
+			return LumenLookdevDetail::IsBackdropNameMatch(Name) ||
+				Name.Contains(TEXT("SkySphere"), ESearchCase::IgnoreCase) ||
+				Name.Contains(TEXT("Sky_Sphere"), ESearchCase::IgnoreCase) ||
+				Name.Contains(TEXT("SkyDome"), ESearchCase::IgnoreCase);
 		}
 
 		static bool IsShadingModelNonBackfaceCulledInRtShadows(const UMaterialInterface* Mat)
@@ -690,6 +724,56 @@ namespace ADO_NS
 				SM.HasShadingModel(MSM_TwoSidedFoliage) ||
 				SM.HasShadingModel(MSM_Eye) ||
 				SM.HasShadingModel(MSM_Hair);
+		}
+
+		static bool MaterialHasCubeArraySampleWithoutExplicitMip(const UMaterialInterface* Mat)
+		{
+			if (!Mat) return false;
+#if WITH_EDITORONLY_DATA
+			if (const UMaterial* BaseMat = Mat->GetMaterial())
+			{
+				// DXR closesthit (TMaterialCHS) only compiles for MD_Surface materials (RayTracingMaterialHitShaders.cpp:162).
+				if (BaseMat->MaterialDomain != MD_Surface)
+				{
+					return false;
+				}
+
+				TArray<UMaterialExpressionTextureSample*> AllTexSamples;
+				BaseMat->GetAllExpressionsInMaterialAndFunctionsOfType<UMaterialExpressionTextureSample>(AllTexSamples);
+				for (const UMaterialExpressionTextureSample* TexSample : AllTexSamples)
+				{
+					if (!TexSample || TexSample->MipValueMode != TMVM_None || TexSample->GatherMode != TGM_None)
+					{
+						continue;
+					}
+					// UMaterialExpressionTextureObjectParameter inherits from UMaterialExpressionTextureSampleParameter
+					// without emitting a Sample opcode (it outputs MCT_Texture and hides MipValueMode).
+					if (Cast<UMaterialExpressionTextureObjectParameter>(TexSample) != nullptr)
+					{
+						continue;
+					}
+					if (TexSample->TextureObject.IsConnected())
+					{
+						if (const UMaterialExpression* ObjExpr = TexSample->TextureObject.GetTracedInput().Expression)
+						{
+							if (const UMaterialExpressionTextureBase* TexBase = Cast<UMaterialExpressionTextureBase>(ObjExpr))
+							{
+								if (Cast<UTextureCubeArray>(TexBase->Texture) != nullptr)
+								{
+									return true;
+								}
+							}
+						}
+					}
+					else if (Cast<UMaterialExpressionTextureSampleParameterCubeArray>(TexSample) != nullptr ||
+						Cast<UTextureCubeArray>(TexSample->Texture) != nullptr)
+					{
+						return true;
+					}
+				}
+			}
+#endif
+			return false;
 		}
 
 		static bool CanModifyMaterialAsset(const UMaterial* Mat)
@@ -751,6 +835,34 @@ namespace ADO_NS
 		const bool bLandscapeVertexMask = LumenHazardsDetail::GetCVarIntOrDefault(TEXT("r.RayTracing.Geometry.Landscape.VertexMask"), 0) != 0;
 		const bool bMegaLightsAllowed = LumenHazardsDetail::GetCVarIntOrDefault(TEXT("r.MegaLights.Allowed"), 0) != 0;
 		const bool bVsmEnabled = LumenHazardsDetail::GetCVarIntOrDefault(TEXT("r.Shadow.Virtual.Enable"), 1) != 0;
+		const bool bVsmCacheEnabled = LumenHazardsDetail::GetCVarIntOrDefault(TEXT("r.Shadow.Virtual.Cache"), 1) != 0;
+		const bool bVsmNonNaniteCoarse = LumenHazardsDetail::GetCVarIntOrDefault(TEXT("r.Shadow.Virtual.NonNanite.IncludeInCoarsePages"), 1) != 0;
+		const int32 VsmDistantLightMode = LumenHazardsDetail::GetCVarIntOrDefault(TEXT("r.Shadow.Virtual.DistantLightMode"), 1);
+		const int32 VsmMaxDistantUpdatePerFrame = LumenHazardsDetail::GetCVarIntOrDefault(TEXT("r.Shadow.Virtual.MaxDistantUpdatePerFrame"), 1);
+		const int32 VsmMipModeLocal = LumenHazardsDetail::GetCVarIntOrDefault(TEXT("r.Shadow.Virtual.MarkPixelPagesMipModeLocal"), 0);
+		const int32 DynamicGiMethod = LumenHazardsDetail::GetCVarIntOrDefault(TEXT("r.DynamicGlobalIlluminationMethod"), 1);
+		const bool bMeshDistanceFields = LumenHazardsDetail::GetCVarIntOrDefault(TEXT("r.GenerateMeshDistanceFields"), 0) != 0;
+		const bool bDistanceFieldAo = LumenHazardsDetail::GetCVarIntOrDefault(TEXT("r.DistanceFieldAO"), 1) != 0;
+		const bool bAoUseHistory = LumenHazardsDetail::GetCVarIntOrDefault(TEXT("r.AOUseHistory"), 1) != 0;
+		const int32 AoQuality = LumenHazardsDetail::GetCVarIntOrDefault(TEXT("r.AOQuality"), 2);
+		const bool bAllowStaticLighting = LumenHazardsDetail::GetCVarIntOrDefault(TEXT("r.AllowStaticLighting"), 1) != 0;
+		const bool bLocalExposureEnabled = LumenHazardsDetail::GetCVarIntOrDefault(TEXT("r.LocalExposure"), 1) != 0;
+		const bool bDefaultAutoExposureEnabled = LumenHazardsDetail::GetCVarIntOrDefault(TEXT("r.DefaultFeature.AutoExposure"), 1) != 0;
+		const int32 DefaultAutoExposureMethod = LumenHazardsDetail::GetCVarIntOrDefault(TEXT("r.DefaultFeature.AutoExposure.Method"), 0);
+		const float DefaultLocalExposureShadowContrast = FMath::Clamp(
+			LumenHazardsDetail::GetCVarFloatOrDefault(TEXT("r.DefaultFeature.LocalExposure.ShadowContrastScale"), 1.0f), 0.0f, 1.0f);
+		const float DefaultLocalExposureHighlightContrast = FMath::Clamp(
+			LumenHazardsDetail::GetCVarFloatOrDefault(TEXT("r.DefaultFeature.LocalExposure.HighlightContrastScale"), 1.0f), 0.0f, 1.0f);
+		const float PreExposureOverride = LumenHazardsDetail::GetCVarFloatOrDefault(TEXT("r.EyeAdaptation.PreExposureOverride"), 0.0f);
+		// UE 5.9 r.ScreenPercentage defaults to 0.0f ("use r.ScreenPercentage.Default", which defaults to 100.0f).
+		const float RawScreenPercentage = LumenHazardsDetail::GetCVarFloatOrDefault(TEXT("r.ScreenPercentage"), 0.0f);
+		const float EffectiveScreenPercentage = (RawScreenPercentage > 0.0f)
+			? RawScreenPercentage
+			: LumenHazardsDetail::GetCVarFloatOrDefault(TEXT("r.ScreenPercentage.Default"), 100.0f);
+		const bool bDynamicResEnabled = LumenHazardsDetail::GetCVarIntOrDefault(TEXT("r.DynamicRes.OperationMode"), 0) != 0;
+		const bool bAllowOcclusionQueries = LumenHazardsDetail::GetCVarIntOrDefault(TEXT("r.AllowOcclusionQueries"), 1) != 0;
+		const int32 HzbOcclusionMode = LumenHazardsDetail::GetCVarIntOrDefault(TEXT("r.HZBOcclusion"), 0);
+		const bool bInstancedStereo = LumenHazardsDetail::GetCVarIntOrDefault(TEXT("vr.InstancedStereo"), 0) != 0;
 		const float AvoidSelfIntersectDist = LumenHazardsDetail::GetCVarFloatOrDefault(TEXT("r.RayTracing.Shadows.AvoidSelfIntersectionTraceDistance"), 1.0f);
 
 		// Direct UMaterialInterface* audit path (no world required)
@@ -765,12 +877,19 @@ namespace ADO_NS
 				Report.FailureCodes.AddUnique(TEXT("LUMEN_CARD_SHARING_CPD_COLLISION"));
 				Report.RecommendedActions.Add(TEXT("Run auto_fix_lumen_card_sharing_for_custom_primitive_data (zero-shader-cost per-material workaround) or set r.LumenScene.SurfaceCache.DetectCardSharingCompatibility 0."));
 			}
+			if (bRayTracingEnabled && LumenHazardsDetail::MaterialHasCubeArraySampleWithoutExplicitMip(DirectMat))
+			{
+				Report.HwrtCubeArrayOpcodeMaterialCount = 1;
+				Report.HwrtCubeArrayOpcodeMaterialNames.AddUnique(DirectMat->GetPathName());
+				Report.FailureCodes.AddUnique(TEXT("HWRT_TEXTURE_CUBE_ARRAY_SAMPLE_OPCODE_ERROR"));
+				Report.RecommendedActions.Add(TEXT("UE-263190: TextureCubeArraySample omits USE_FORCE_TEXTURE_MIP in UE 5.9, failing DXR closesthit compile with 'Opcode Sample not valid in shader model lib_6_6(closesthit)'. Set MipValueMode=MipLevel (ConstMipValue=0) on the CubeArray sample node."));
+			}
 			Report.FailureCode = Report.FailureCodes.Num() > 0 ? Report.FailureCodes[0] : FString();
 			Report.bPassed = Report.FailureCodes.IsEmpty();
 			Report.SummaryLog = FString::Printf(
-				TEXT("[AgentDataOptics — LumenLightingHazards] Material %s (%s) | CardSharingActive=%d CpdCollisions=%d"),
+				TEXT("[AgentDataOptics — LumenLightingHazards] Material %s (%s) | CardSharingActive=%d CpdCollisions=%d CubeArrayOpcode=%d"),
 				*Report.TargetName, Report.bPassed ? TEXT("PASS") : *Report.FailureCode,
-				Report.bLumenCardSharingActive ? 1 : 0, Report.CardSharingCpdCollisionCount);
+				Report.bLumenCardSharingActive ? 1 : 0, Report.CardSharingCpdCollisionCount, Report.HwrtCubeArrayOpcodeMaterialCount);
 			return Report;
 		}
 
@@ -787,19 +906,56 @@ namespace ADO_NS
 		UPrimitiveComponent* SingleComp = Cast<UPrimitiveComponent>(TargetWorldOrActorOrMaterial);
 		Report.TargetName = SingleComp ? SingleComp->GetName() : (SingleActor ? SingleActor->GetName() : World->GetName());
 
-		// Check PostProcessVolumes in world for LumenMaxRefractionBounces > 0 overrides
+		// Check PostProcessVolumes in world for LumenMaxRefractionBounces > 0 and UE-327117 Local Exposure PreExposure swings
+		const APostProcessVolume* SinglePpv = Cast<APostProcessVolume>(SingleActor);
+		const bool bAuditAllWorldPpvs = (SingleActor == nullptr && SingleComp == nullptr);
 		for (TActorIterator<APostProcessVolume> It(World); It; ++It)
 		{
 			const APostProcessVolume* PPV = *It;
-			if (!PPV || !PPV->bEnabled) continue;
-			if (PPV->Settings.bOverride_LumenMaxRefractionBounces && PPV->Settings.LumenMaxRefractionBounces > EffectiveMaxRefractionBounces)
+			if (!PPV || !PPV->GetProperties().bIsEnabled || PPV->BlendWeight <= KINDA_SMALL_NUMBER) continue;
+			const FPostProcessSettings& S = PPV->Settings;
+			if (S.bOverride_LumenMaxRefractionBounces && S.LumenMaxRefractionBounces > EffectiveMaxRefractionBounces)
 			{
-				EffectiveMaxRefractionBounces = PPV->Settings.LumenMaxRefractionBounces;
+				EffectiveMaxRefractionBounces = S.LumenMaxRefractionBounces;
+			}
+
+			// Scope Local Exposure PPV reporting to full-world audits or when the caller explicitly targeted this PPV.
+			if (!bAuditAllWorldPpvs && PPV != SinglePpv) continue;
+			if (!bLocalExposureEnabled || PreExposureOverride > 0.0f) continue;
+
+			// UE-327117: Bilateral Local Exposure with aggressive contrast scales or paired with AEM_Manual causes
+			// extreme PreExposure jumps (90x-177,000x) in dark scenes or when toggling ShowFlag.VisualizeHDR.
+			const ELocalExposureMethod EffectiveLocalMethod = S.bOverride_LocalExposureMethod
+				? S.LocalExposureMethod
+				: ELocalExposureMethod::Bilateral;
+			const float EffShadowContrast = S.bOverride_LocalExposureShadowContrastScale
+				? S.LocalExposureShadowContrastScale
+				: DefaultLocalExposureShadowContrast;
+			const float EffHighlightContrast = S.bOverride_LocalExposureHighlightContrastScale
+				? S.LocalExposureHighlightContrastScale
+				: DefaultLocalExposureHighlightContrast;
+			const bool bContrastModified =
+				!FMath::IsNearlyEqual(EffShadowContrast, 1.0f) ||
+				!FMath::IsNearlyEqual(EffHighlightContrast, 1.0f) ||
+				(S.bOverride_LocalExposureShadowContrastCurve && S.LocalExposureShadowContrastCurve != nullptr) ||
+				(S.bOverride_LocalExposureHighlightContrastCurve && S.LocalExposureHighlightContrastCurve != nullptr);
+			const bool bExtremeContrast = (EffShadowContrast <= 0.25f) || (EffHighlightContrast <= 0.25f);
+			const bool bManualExposure = S.bOverride_AutoExposureMethod
+				? (S.AutoExposureMethod == EAutoExposureMethod::AEM_Manual)
+				: (bDefaultAutoExposureEnabled && DefaultAutoExposureMethod == static_cast<int32>(EAutoExposureMethod::AEM_Manual));
+
+			if (EffectiveLocalMethod == ELocalExposureMethod::Bilateral && (bExtremeContrast || (bManualExposure && bContrastModified)))
+			{
+				++Report.LocalExposurePreExposureHazardVolumeCount;
+				Report.LocalExposurePreExposureHazardNames.AddUnique(FString::Printf(
+					TEXT("%s (Manual=%d, HighlightContrast=%.2f, ShadowContrast=%.2f)"),
+					*PPV->GetName(), bManualExposure ? 1 : 0, EffHighlightContrast, EffShadowContrast));
 			}
 		}
 
 		TArray<UPrimitiveComponent*> Prims;
 		TArray<ULightComponent*> Lights;
+		TArray<USkyLightComponent*> SkyLights;
 		TArray<AActor*> LandscapeActors;
 
 		auto CollectFromActor = [&](AActor* Actor)
@@ -829,6 +985,13 @@ namespace ADO_NS
 				if (!L || !L->IsRegistered() || !L->IsVisible() || L->bHiddenInGame || L->IsEditorOnly()) continue;
 				Lights.AddUnique(L);
 			}
+			TArray<USkyLightComponent*> ActorSkyLights;
+			Actor->GetComponents<USkyLightComponent>(ActorSkyLights);
+			for (USkyLightComponent* SL : ActorSkyLights)
+			{
+				if (!SL || !SL->IsRegistered() || !SL->IsVisible() || SL->bHiddenInGame || SL->IsEditorOnly()) continue;
+				SkyLights.AddUnique(SL);
+			}
 		};
 
 		if (SingleComp)
@@ -855,11 +1018,38 @@ namespace ADO_NS
 
 		TSet<const UMaterialInterface*> UniqueMaterials;
 		bool bHasNonBackfaceCulledRtMaterial = false;
+		FBox ScenePrimBounds(ForceInit);
+		auto AccumulateSceneBounds = [&](const UPrimitiveComponent* P)
+		{
+			if (!P) return;
+			const FBoxSphereBounds& B = P->Bounds;
+			if (B.SphereRadius <= KINDA_SMALL_NUMBER || B.Origin.ContainsNaN() || B.BoxExtent.ContainsNaN()) return;
+			const FString OwnerName = P->GetOwner() ? P->GetOwner()->GetName() : FString();
+			if (LumenHazardsDetail::IsSkyOrBackdropDomeName(P->GetName()) ||
+				LumenHazardsDetail::IsSkyOrBackdropDomeName(OwnerName))
+			{
+				return;
+			}
+			if (const UStaticMeshComponent* SMC = Cast<UStaticMeshComponent>(P))
+			{
+				if (SMC->GetStaticMesh() && LumenHazardsDetail::IsSkyOrBackdropDomeName(SMC->GetStaticMesh()->GetName()))
+				{
+					return;
+				}
+			}
+			// Exclude giant non-shadow-casting sky domes/enclosures that would inflate scene reach artificially.
+			if (!P->CastShadow && B.SphereRadius > 20000.0)
+			{
+				return;
+			}
+			ScenePrimBounds += B.GetBox();
+		};
 
 		for (UPrimitiveComponent* P : Prims)
 		{
 			const FString OwnerName = P->GetOwner() ? P->GetOwner()->GetName() : TEXT("Component");
 			const FString CompLabel = FString::Printf(TEXT("%s.%s"), *OwnerName, *P->GetName());
+			AccumulateSceneBounds(P);
 
 			// 5. Niagara Mesh Particles + CastShadow under HWRT (SceneInstanceIndexToMeshCardsIndexBuffer aliasing)
 			const FString CompClassName = P->GetClass() ? P->GetClass()->GetName() : FString();
@@ -867,6 +1057,36 @@ namespace ADO_NS
 			{
 				++Report.NiagaraHwrtShadowAliasComponentCount;
 				Report.NiagaraHwrtShadowAliasNames.AddUnique(CompLabel);
+			}
+
+			// 7. UE-238815: WaterBodyInfoMeshComponent / WaterBodyStaticMeshComponent casting static shadows
+			if (bAllowStaticLighting && P->Mobility != EComponentMobility::Movable &&
+				(CompClassName.Contains(TEXT("WaterBodyInfoMeshComponent"), ESearchCase::IgnoreCase) ||
+				 CompClassName.Contains(TEXT("WaterBodyStaticMeshComponent"), ESearchCase::IgnoreCase)) &&
+				P->CastShadow && P->bCastStaticShadow)
+			{
+				++Report.WaterBodyStaticShadowComponentCount;
+				Report.WaterBodyStaticShadowNames.AddUnique(CompLabel);
+			}
+
+			const bool bIsNanite = LumenHazardsDetail::IsPrimitiveNaniteEnabled(P);
+
+			// 8. UE-328823: Nanite Skeletal Mesh with ShadowCacheInvalidationBehavior = Rigid or Static under VSM
+			if (bVsmEnabled && bVsmCacheEnabled && bIsNanite && P->CastShadow && P->bCastDynamicShadow &&
+				Cast<USkinnedMeshComponent>(P) != nullptr &&
+				(P->ShadowCacheInvalidationBehavior == EShadowCacheInvalidationBehavior::Rigid ||
+				 P->ShadowCacheInvalidationBehavior == EShadowCacheInvalidationBehavior::Static))
+			{
+				++Report.VsmNaniteSkinnedRigidComponentCount;
+				Report.VsmNaniteSkinnedRigidNames.AddUnique(CompLabel);
+			}
+
+			// 9. UE-384626: Non-Nanite shadow casters while r.Shadow.Virtual.NonNanite.IncludeInCoarsePages == 0
+			if (bVsmEnabled && bVsmCacheEnabled && !bVsmNonNaniteCoarse && !bIsNanite && P->CastShadow && P->bCastDynamicShadow &&
+				Cast<UMeshComponent>(P) != nullptr)
+			{
+				++Report.VsmNonNaniteGhostShadowComponentCount;
+				Report.VsmNonNaniteGhostShadowNames.AddUnique(CompLabel);
 			}
 
 			// 6. Unlit backdrop casting shadow or DFAO
@@ -890,7 +1110,6 @@ namespace ADO_NS
 				}
 			}
 
-			const bool bIsNanite = LumenHazardsDetail::IsPrimitiveNaniteEnabled(P);
 			const int32 NumMats = P->GetNumMaterials();
 			bool bCompHitCpdCollision = false;
 			for (int32 SlotIdx = 0; SlotIdx < NumMats; ++SlotIdx)
@@ -926,6 +1145,12 @@ namespace ADO_NS
 					}
 				}
 
+				// 10. UE-263190: TextureSampleParameterCubeArray with MipValueMode=None under HWRT fails DXR closesthit compile
+				if (bRayTracingEnabled && LumenHazardsDetail::MaterialHasCubeArraySampleWithoutExplicitMip(Mat))
+				{
+					Report.HwrtCubeArrayOpcodeMaterialNames.AddUnique(Mat->GetPathName());
+				}
+
 				if (LumenHazardsDetail::IsShadingModelNonBackfaceCulledInRtShadows(Mat))
 				{
 					bHasNonBackfaceCulledRtMaterial = true;
@@ -940,21 +1165,44 @@ namespace ADO_NS
 
 		Report.InspectedMaterialCount = UniqueMaterials.Num();
 		Report.MaskedRefractionHazardMaterialCount = Report.MaskedRefractionHazardNames.Num();
+		Report.HwrtCubeArrayOpcodeMaterialCount = Report.HwrtCubeArrayOpcodeMaterialNames.Num();
 
-		// 3. Classic RT Shadows: Point/Spot lights with SourceLength > 0 (RayTracingOcclusionRGS.usf uninit MinimalPayload & zero-ray leak)
-		if (Report.bRayTracedShadowsEnabled)
+		// When auditing a single light actor (including composite mesh+light blueprints), compute scene reach
+		// across the world's primitives so UE-351204 reach isn't truncated to the lamp fixture's own bounds.
+		if (!Lights.IsEmpty() && (SingleActor != nullptr || SingleComp != nullptr))
 		{
-			for (ULightComponent* Light : Lights)
+			for (TActorIterator<AActor> It(World); It; ++It)
 			{
-				const UPointLightComponent* PointOrSpot = Cast<UPointLightComponent>(Light);
-				if (!PointOrSpot || !PointOrSpot->CastShadows || PointOrSpot->SourceLength <= 0.0f) continue;
+				AActor* A = *It;
+				if (!A || A->IsHidden()) continue;
+#if WITH_EDITOR
+				if (A->IsHiddenEd()) continue;
+#endif
+				TArray<UPrimitiveComponent*> WorldPrims;
+				A->GetComponents<UPrimitiveComponent>(WorldPrims);
+				for (UPrimitiveComponent* WP : WorldPrims)
+				{
+					if (!WP || !WP->IsRegistered() || !WP->IsVisible() || WP->bHiddenInGame || WP->IsEditorOnly()) continue;
+					if (Cast<UShapeComponent>(WP) != nullptr || WP->ComponentHasTag(TEXT("ADO_Ignore"))) continue;
+					AccumulateSceneBounds(WP);
+				}
+			}
+		}
 
-				const bool bLightUsesMegaLights = bMegaLightsAllowed && PointOrSpot->bAllowMegaLights;
-				const ECastRayTracedShadow::Type RtMode = PointOrSpot->GetCastRaytracedShadow();
-				const bool bUsesClassicRtShadows = !bLightUsesMegaLights &&
-					(RtMode == ECastRayTracedShadow::Enabled || (RtMode == ECastRayTracedShadow::UseProjectSetting && !bVsmEnabled));
+		// 3. Classic RT Shadows capsule leak (UE-262054 sibling) + 11. UE-351204 Distant Local Light VSM cache thrash
+		for (ULightComponent* Light : Lights)
+		{
+			const ULocalLightComponent* LocalLight = Cast<ULocalLightComponent>(Light);
+			if (!LocalLight || !LocalLight->CastShadows) continue;
 
-				if (bUsesClassicRtShadows && (bHasNonBackfaceCulledRtMaterial || AvoidSelfIntersectDist > 0.0f))
+			const bool bLightUsesMegaLights = bMegaLightsAllowed && LocalLight->bAllowMegaLights;
+			const ECastRayTracedShadow::Type RtMode = LocalLight->GetCastRaytracedShadow();
+			const bool bUsesClassicRtShadows = Report.bRayTracedShadowsEnabled && !bLightUsesMegaLights &&
+				(RtMode == ECastRayTracedShadow::Enabled || (RtMode == ECastRayTracedShadow::UseProjectSetting && !bVsmEnabled));
+
+			if (const UPointLightComponent* PointOrSpot = Cast<UPointLightComponent>(LocalLight))
+			{
+				if (bUsesClassicRtShadows && PointOrSpot->SourceLength > 0.0f && (bHasNonBackfaceCulledRtMaterial || AvoidSelfIntersectDist > 0.0f))
 				{
 					++Report.RtShadowCapsuleLeakLightCount;
 					const FString LightOwner = PointOrSpot->GetOwner() ? PointOrSpot->GetOwner()->GetName() : TEXT("Light");
@@ -962,6 +1210,58 @@ namespace ADO_NS
 						TEXT("%s.%s (SourceLength=%.1fcm)"), *LightOwner, *PointOrSpot->GetName(), PointOrSpot->SourceLength));
 				}
 			}
+
+			// UE-351204: VSM distant local light mode unconditionally invalidates clean lights every frame when
+			// camera/scene reach crosses mip-7 distant threshold ((Dist - R) / R >= 4.0) or DistantLightMode == 2 (Force All).
+			// Note: MaxDistantUpdatePerFrame < 0 means unlimited in UE 5.9 ShadowSceneRenderer.cpp:220; MipModeLocal == 1 (Even) never hits mip 7.
+			const bool bLightUsesVsm = bVsmEnabled && bVsmCacheEnabled && !bUsesClassicRtShadows && !bLightUsesMegaLights &&
+				LocalLight->CastDynamicShadows && LocalLight->Mobility != EComponentMobility::Static;
+			if (bLightUsesVsm && (VsmDistantLightMode == 1 || VsmDistantLightMode == 2) && VsmMaxDistantUpdatePerFrame != 0 && LocalLight->AttenuationRadius > 0.0f)
+			{
+				const FVector LightPos = LocalLight->GetComponentLocation();
+				// Derive max scene reach from actual geometry bounds instead of a hardwired radius cutoff.
+				double MaxReachCm = 0.0;
+				if (ScenePrimBounds.IsValid)
+				{
+					const FVector FarthestCorner(
+						FMath::Max(FMath::Abs(ScenePrimBounds.Min.X - LightPos.X), FMath::Abs(ScenePrimBounds.Max.X - LightPos.X)),
+						FMath::Max(FMath::Abs(ScenePrimBounds.Min.Y - LightPos.Y), FMath::Abs(ScenePrimBounds.Max.Y - LightPos.Y)),
+						FMath::Max(FMath::Abs(ScenePrimBounds.Min.Z - LightPos.Z), FMath::Abs(ScenePrimBounds.Max.Z - LightPos.Z)));
+					MaxReachCm = FarthestCorner.Size();
+				}
+				// Matches UE ShadowSceneRenderer.cpp GetConservativeMipLevelLocal mip-7 threshold (~5x attenuation radius).
+				const bool bEntersDistantMode = (VsmDistantLightMode == 2) ||
+					(VsmMipModeLocal != 1 && MaxReachCm >= 5.0 * double(LocalLight->AttenuationRadius));
+				if (bEntersDistantMode)
+				{
+					++Report.VsmDistantPointLightThrashCount;
+					const FString LightOwner = LocalLight->GetOwner() ? LocalLight->GetOwner()->GetName() : TEXT("Light");
+					Report.VsmDistantPointLightThrashNames.AddUnique(FString::Printf(
+						TEXT("%s.%s (AttenuationRadius=%.0fcm, SceneReach=%.0fcm)"),
+						*LightOwner, *LocalLight->GetName(), LocalLight->AttenuationRadius, MaxReachCm));
+				}
+			}
+		}
+
+		// 12. UE-261854: Non-Lumen Movable SkyLight DFAO history double-scaled velocity UV offset when ScreenPercentage < 100% / DynRes
+		if (DynamicGiMethod != 1 && bMeshDistanceFields && bDistanceFieldAo && bAoUseHistory && AoQuality > 0 &&
+			((EffectiveScreenPercentage > 0.0f && EffectiveScreenPercentage < 99.5f) || bDynamicResEnabled))
+		{
+			for (const USkyLightComponent* SL : SkyLights)
+			{
+				if (SL && SL->Mobility == EComponentMobility::Movable && SL->CastShadows)
+				{
+					Report.bDfaoHistoryVelocityOffsetRisk = true;
+					break;
+				}
+			}
+		}
+
+		// 13. UE-347709 / UE-347065: r.HZBOcclusion != 0 causes per-frame FlushRHIThread stalls (and stereo right-eye false culling under Instanced Stereo)
+		// Scope to world-wide audits so single-actor/component audits are not polluted by global occlusion CVars.
+		if (bAuditAllWorldPpvs && bAllowOcclusionQueries && HzbOcclusionMode != 0)
+		{
+			Report.bHzbOcclusionFlushOrStereoRisk = true;
 		}
 
 		// 4. UE-347428 opt-in reminder: Masked Landscape with HWRT Lumen when r.RayTracing.Geometry.Landscape.VertexMask == 0
@@ -1028,16 +1328,62 @@ namespace ADO_NS
 			Report.FailureCodes.AddUnique(TEXT("LOOKDEV_UNLIT_BACKDROP_CASTS_SHADOW_OR_DFAO"));
 			Report.RecommendedActions.Add(TEXT("Disable CastShadow and bAffectDistanceFieldLighting on unlit backdrop/footage plane components."));
 		}
+		if (Report.VsmNaniteSkinnedRigidComponentCount > 0)
+		{
+			Report.FailureCodes.AddUnique(TEXT("VSM_NANITE_SKINNED_RIGID_INVALIDATION_RISK"));
+			Report.RecommendedActions.Add(TEXT("UE-328823: Stock UE 5.9 Nanite skinned meshes ignore ShadowCacheInvalidationBehavior=Rigid/Static in NaniteClusterCulling.usf & VSMUpdateViewInstanceStateCS, thrashing VSM pages every frame. Apply upstream PR or disable Nanite on static/rigid skeletal meshes."));
+		}
+		if (Report.VsmNonNaniteGhostShadowComponentCount > 0)
+		{
+			Report.FailureCodes.AddUnique(TEXT("VSM_NONNANITE_UNREFERENCED_GHOST_SHADOW_RISK"));
+			Report.RecommendedActions.Add(TEXT("UE-384626: With r.Shadow.Virtual.NonNanite.IncludeInCoarsePages=0, destroying Non-Nanite shadow casters leaves permanent stale ghost shadows in unreferenced VSM clipmap pages (VirtualShadowMapPhysicalPageManagement.usf strips VSM_FLAG_DETAIL_GEOMETRY). Keep IncludeInCoarsePages=1 in stock UE 5.9 or enable Nanite."));
+		}
+		if (Report.VsmDistantPointLightThrashCount > 0)
+		{
+			Report.FailureCodes.AddUnique(TEXT("VSM_DISTANT_POINT_LIGHT_CACHE_THRASH_RISK"));
+			Report.RecommendedActions.Add(TEXT("UE-351204: Clean distant VSM local lights (Point/Spot/Rect) continuously evict & re-render their shadow map(s) every frame once camera distance exceeds ~5x AttenuationRadius (ShadowSceneRenderer.cpp round-robin lacks dirty check). Set r.Shadow.Virtual.DistantLightMode=0 or MaxDistantUpdatePerFrame=0 for static distant lights in stock UE 5.9."));
+		}
+		if (Report.LocalExposurePreExposureHazardVolumeCount > 0)
+		{
+			Report.FailureCodes.AddUnique(TEXT("LOCAL_EXPOSURE_PREEXPOSURE_SWING_RISK"));
+			Report.RecommendedActions.Add(TEXT("UE-327117: Bilateral Local Exposure with low Shadow/Highlight Contrast or paired with AEM_Manual causes 90x-177,000x PreExposure jumps in dark scenes or when toggling ShowFlag.VisualizeHDR. Avoid ShadowContrastScale<=0.25 or Manual+Bilateral mismatch in stock UE 5.9."));
+		}
+		if (Report.HwrtCubeArrayOpcodeMaterialCount > 0)
+		{
+			Report.FailureCodes.AddUnique(TEXT("HWRT_TEXTURE_CUBE_ARRAY_SAMPLE_OPCODE_ERROR"));
+			Report.RecommendedActions.Add(TEXT("UE-263190: TextureSampleParameterCubeArray with MipValueMode=None fails DXR closesthit compilation ('Opcode Sample not valid in shader model lib_6_6(closesthit)'). Set MipValueMode=MipLevel (ConstMipValue=0) as a stock UE 5.9 workaround."));
+		}
+		if (Report.WaterBodyStaticShadowComponentCount > 0)
+		{
+			Report.FailureCodes.AddUnique(TEXT("WATER_BODY_STATIC_SHADOW_BAKE_RISK"));
+			Report.RecommendedActions.Add(TEXT("UE-238815: Internal WaterBodyInfoMeshComponent / WaterBodyStaticMeshComponent defaults to CastShadow=true & bCastStaticShadow=true, baking opaque black static shadows onto lakebeds/riverbeds. Disable CastShadow and bCastStaticShadow on those components before baking."));
+		}
+		if (Report.bDfaoHistoryVelocityOffsetRisk)
+		{
+			Report.FailureCodes.AddUnique(TEXT("DFAO_HISTORY_VELOCITY_UV_OFFSET_RISK"));
+			Report.RecommendedActions.Add(TEXT("UE-261854: Non-Lumen Movable SkyLight DFAO double-scales velocity UV when ScreenPercentage < 100% or DynamicRes is active (DistanceFieldLightingPost.usf:197), causing right-shifted AO invalidation on moving objects. Keep ScreenPercentage=100 or use Lumen in stock UE 5.9."));
+		}
+		if (Report.bHzbOcclusionFlushOrStereoRisk)
+		{
+			Report.FailureCodes.AddUnique(TEXT("HZB_OCCLUSION_FLUSH_OR_STEREO_RISK"));
+			Report.RecommendedActions.Add(bInstancedStereo
+				? TEXT("UE-347709 / UE-347065: r.HZBOcclusion != 0 triggers per-frame FlushRHIThread stalls in FHZBOcclusionTester::MapResults AND falsely culls right-eye objects under vr.InstancedStereo=1 (left-eye-only HZB test). Keep r.HZBOcclusion=0 in stock UE 5.9.")
+				: TEXT("UE-347709: r.HZBOcclusion != 0 triggers synchronous FlushRHIThread stalls in FHZBOcclusionTester::MapResults (single unbuffered readback without IsReady check). Keep r.HZBOcclusion=0 in stock UE 5.9."));
+		}
 
 		Report.FailureCode = Report.FailureCodes.Num() > 0 ? Report.FailureCodes[0] : FString();
 		Report.bPassed = Report.FailureCodes.IsEmpty();
 		Report.SummaryLog = FString::Printf(
-			TEXT("[AgentDataOptics — LumenLightingHazards] %s (%s) | Prims=%d Mats=%d Lights=%d | CpdCardShare=%d HwrtMaskedRefract=%d RtCapsuleLeak=%d MaskedLand=%d NiagaraHwrt=%d Backdrops=%d"),
+			TEXT("[AgentDataOptics — LumenLightingHazards] %s (%s) | Prims=%d Mats=%d Lights=%d | CpdCardShare=%d HwrtMaskedRefract=%d RtCapsuleLeak=%d MaskedLand=%d NiagaraHwrt=%d Backdrops=%d VsmNaniteRigid=%d VsmNonNaniteGhost=%d VsmDistantPL=%d LocalExp=%d CubeArrRT=%d WaterShadow=%d DfaoOff=%d HzbRisk=%d"),
 			*Report.TargetName, Report.bPassed ? TEXT("PASS") : *Report.FailureCode,
 			Report.InspectedPrimitiveCount, Report.InspectedMaterialCount, Report.InspectedLightCount,
 			Report.CardSharingCpdCollisionCount, Report.MaskedRefractionHazardMaterialCount,
 			Report.RtShadowCapsuleLeakLightCount, Report.MaskedLandscapeBlockingLumenCount,
-			Report.NiagaraHwrtShadowAliasComponentCount, Report.ShadowCastingBackdropCount);
+			Report.NiagaraHwrtShadowAliasComponentCount, Report.ShadowCastingBackdropCount,
+			Report.VsmNaniteSkinnedRigidComponentCount, Report.VsmNonNaniteGhostShadowComponentCount,
+			Report.VsmDistantPointLightThrashCount, Report.LocalExposurePreExposureHazardVolumeCount,
+			Report.HwrtCubeArrayOpcodeMaterialCount, Report.WaterBodyStaticShadowComponentCount,
+			Report.bDfaoHistoryVelocityOffsetRisk ? 1 : 0, Report.bHzbOcclusionFlushOrStereoRisk ? 1 : 0);
 		return Report;
 	}
 

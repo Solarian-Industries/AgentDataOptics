@@ -29,6 +29,7 @@
 #include "Components/DynamicMeshComponent.h"
 #include "Components/PointLightComponent.h"
 #include "Components/SkeletalMeshComponent.h"
+#include "Components/SkyLightComponent.h"
 #include "Components/SphereComponent.h"
 #include "Components/SpotLightComponent.h"
 #include "Components/StaticMeshComponent.h"
@@ -39,13 +40,18 @@
 #include "Engine/SkeletalMesh.h"
 #include "Engine/SkinnedAssetCommon.h"
 #include "Engine/StaticMesh.h"
+#include "Engine/TextureCubeArray.h"
 #include "Engine/World.h"
 #include "GameFramework/Actor.h"
 #include "HAL/FileManager.h"
+#include "HAL/IConsoleManager.h"
 #include "MaterialCachedData.h"
 #include "Materials/Material.h"
 #include "Materials/MaterialExpressionConstant.h"
 #include "Materials/MaterialExpressionConstant3Vector.h"
+#include "Materials/MaterialExpressionTextureObjectParameter.h"
+#include "Materials/MaterialExpressionTextureSample.h"
+#include "Materials/MaterialExpressionTextureSampleParameterCubeArray.h"
 #include "Materials/MaterialExpressionVectorParameter.h"
 #include "Materials/MaterialInstanceDynamic.h"
 #include "PrimitiveSceneProxy.h"
@@ -74,6 +80,69 @@ namespace ADOTestHelpers
 			IFileManager::Get().Delete(*FilePath, false, true, true);
 		}
 	}
+
+	struct FScopedFloatCVarOverrides
+	{
+		struct FSavedEntry
+		{
+			IConsoleVariable* Var = nullptr;
+			float PrevVal = 0.0f;
+			bool bWasConsolePriority = false;
+		};
+
+		FName ScopeTag;
+		TArray<FSavedEntry, TInlineAllocator<8>> Saved;
+
+		FScopedFloatCVarOverrides()
+		{
+			static volatile int32 GNextFloatScopeId = 0;
+			const int32 TagId = FPlatformAtomics::InterlockedIncrement(&GNextFloatScopeId);
+			ScopeTag = FName(*FString::Printf(TEXT("ADO_TestFloatCVar_%d"), TagId));
+		}
+
+		~FScopedFloatCVarOverrides()
+		{
+			RestoreAll();
+		}
+
+		void OverrideFloat(const TCHAR* Name, float TempVal)
+		{
+			if (!Name) return;
+			IConsoleVariable* V = IConsoleManager::Get().FindConsoleVariable(Name);
+			if (!V) return;
+			const float PrevVal = V->GetFloat();
+			const EConsoleVariableFlags PrevSetBy = static_cast<EConsoleVariableFlags>(V->GetFlags() & ECVF_SetByMask);
+			const bool bWasConsole = (PrevSetBy >= ECVF_SetByConsole);
+			Saved.Add({ V, PrevVal, bWasConsole });
+			if (bWasConsole)
+			{
+				V->Set(TempVal, ECVF_SetByConsole);
+			}
+			else
+			{
+				V->Set(TempVal, ECVF_SetByTemp, ScopeTag);
+			}
+		}
+
+		void RestoreAll()
+		{
+			for (int32 i = Saved.Num() - 1; i >= 0; --i)
+			{
+				const FSavedEntry& S = Saved[i];
+				if (!S.Var) continue;
+				if (S.bWasConsolePriority)
+				{
+					S.Var->Set(S.PrevVal, ECVF_SetByConsole);
+				}
+				else
+				{
+					S.Var->Set(S.PrevVal, ECVF_SetByTemp, ScopeTag);
+					S.Var->Unset(ECVF_SetByTemp, ScopeTag);
+				}
+			}
+			Saved.Reset();
+		}
+	};
 
 	void CleanTestDir(const FString& DirPath)
 	{
@@ -2429,6 +2498,7 @@ bool FADOLumenCardSharingCpdAndHazardsTest::RunTest(const FString& Parameters)
 	// Direct material-only audit
 	{
 		ADO_NS::FScopedIntCVarOverrides ScopedCardShare(false);
+		ScopedCardShare.OverrideInt(TEXT("r.Nanite"), 1);
 		ScopedCardShare.OverrideInt(TEXT("r.LumenScene.SurfaceCache.AllowCardSharing"), 1);
 		ScopedCardShare.OverrideInt(TEXT("r.LumenScene.SurfaceCache.DetectCardSharingCompatibility"), 1);
 		ScopedCardShare.OverrideInt(TEXT("r.LumenScene.SurfaceCache.CullUndergroundTexels"), 0);
@@ -2470,6 +2540,7 @@ bool FADOLumenCardSharingCpdAndHazardsTest::RunTest(const FString& Parameters)
 
 	{
 		ADO_NS::FScopedIntCVarOverrides ScopedCardShare(false);
+		ScopedCardShare.OverrideInt(TEXT("r.Nanite"), 1);
 		ScopedCardShare.OverrideInt(TEXT("r.LumenScene.SurfaceCache.AllowCardSharing"), 1);
 		ScopedCardShare.OverrideInt(TEXT("r.LumenScene.SurfaceCache.DetectCardSharingCompatibility"), 1);
 		ScopedCardShare.OverrideInt(TEXT("r.LumenScene.SurfaceCache.CullUndergroundTexels"), 0);
@@ -2588,6 +2659,234 @@ bool FADOLumenCardSharingCpdAndHazardsTest::RunTest(const FString& Parameters)
 			TestEqual(TEXT("Extreme-normal chrome sphere FailureCode == LUMEN_REFLECTION_NEGATIVE_NOV_NAN_RISK"),
 				ChromeRep.FailureCode, FString(TEXT("LUMEN_REFLECTION_NEGATIVE_NOV_NAN_RISK")));
 		}
+	}
+
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+	FADO_Wave2VsmExposureAndRtHazardsTest,
+	"AgentDataOptics.Lumen.Wave2VsmExposureAndRtHazards",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::ProductFilter)
+
+bool FADO_Wave2VsmExposureAndRtHazardsTest::RunTest(const FString& Parameters)
+{
+	UAgentDataOpticsSubsystem* Sub = GEditor ? GEditor->GetEditorSubsystem<UAgentDataOpticsSubsystem>() : nullptr;
+	TestNotNull(TEXT("AgentDataOpticsSubsystem valid"), Sub);
+	if (!Sub) return false;
+
+	// 1. UE-263190: Direct material check for TextureSampleParameterCubeArray with MipValueMode=None vs MipLevel under HWRT
+	TStrongObjectPtr<UMaterial> CubeArrayMat(NewObject<UMaterial>(GetTransientPackage(), TEXT("ADO_Test_CubeArrayMat")));
+	UMaterialExpressionTextureSampleParameterCubeArray* CubeArrayExpr =
+		NewObject<UMaterialExpressionTextureSampleParameterCubeArray>(CubeArrayMat.Get());
+	CubeArrayExpr->MipValueMode = TMVM_None;
+	CubeArrayMat->GetExpressionCollection().AddExpression(CubeArrayExpr);
+	CubeArrayMat->GetEditorOnlyData()->BaseColor.Connect(0, CubeArrayExpr);
+	CubeArrayMat->UpdateCachedExpressionData();
+
+	{
+		ADO_NS::FScopedIntCVarOverrides ScopedRt(false);
+		ScopedRt.OverrideInt(TEXT("r.RayTracing"), 1);
+
+		const FADOLumenLightingHazardsReport FailRep = Sub->AuditLumenAndRayTracingSceneHazards(CubeArrayMat.Get());
+		TestFalse(TEXT("CubeArray MipValueMode=None under HWRT fails UE-263190 audit"), FailRep.bPassed);
+		TestEqual(TEXT("HwrtCubeArrayOpcodeMaterialCount == 1"), FailRep.HwrtCubeArrayOpcodeMaterialCount, 1);
+		TestTrue(TEXT("FailureCodes contains HWRT_TEXTURE_CUBE_ARRAY_SAMPLE_OPCODE_ERROR"),
+			FailRep.FailureCodes.Contains(TEXT("HWRT_TEXTURE_CUBE_ARRAY_SAMPLE_OPCODE_ERROR")));
+
+		// Apply stock UE 5.9 workaround (TMVM_MipLevel)
+		CubeArrayExpr->MipValueMode = TMVM_MipLevel;
+		const FADOLumenLightingHazardsReport PassRep = Sub->AuditLumenAndRayTracingSceneHazards(CubeArrayMat.Get());
+		TestTrue(TEXT("CubeArray MipValueMode=MipLevel passes UE-263190 audit"), PassRep.bPassed);
+		TestEqual(TEXT("HwrtCubeArrayOpcodeMaterialCount == 0 after workaround"), PassRep.HwrtCubeArrayOpcodeMaterialCount, 0);
+
+		// PostProcess domain never compiles DXR closesthit -> must not false-positive even with TMVM_None
+		CubeArrayExpr->MipValueMode = TMVM_None;
+		CubeArrayMat->MaterialDomain = MD_PostProcess;
+		const FADOLumenLightingHazardsReport PostProcRep = Sub->AuditLumenAndRayTracingSceneHazards(CubeArrayMat.Get());
+		TestTrue(TEXT("Non-surface (MD_PostProcess) CubeArray material does not false-positive UE-263190"), PostProcRep.bPassed);
+		CubeArrayMat->MaterialDomain = MD_Surface;
+
+		// TextureObjectParameter holding a CubeArray wired to a TMVM_MipLevel TextureSample must NOT false-positive
+		TStrongObjectPtr<UTextureCubeArray> DummyCubeArray(NewObject<UTextureCubeArray>(GetTransientPackage(), TEXT("ADO_Test_DummyCubeArray")));
+		TStrongObjectPtr<UMaterial> TexObjParamMat(NewObject<UMaterial>(GetTransientPackage(), TEXT("ADO_Test_TexObjParamCubeArrayMat")));
+		UMaterialExpressionTextureObjectParameter* TexObjParam =
+			NewObject<UMaterialExpressionTextureObjectParameter>(TexObjParamMat.Get());
+		TexObjParam->Texture = DummyCubeArray.Get();
+		UMaterialExpressionTextureSample* DownstreamSample =
+			NewObject<UMaterialExpressionTextureSample>(TexObjParamMat.Get());
+		DownstreamSample->MipValueMode = TMVM_MipLevel;
+		DownstreamSample->TextureObject.Connect(0, TexObjParam);
+		TexObjParamMat->GetExpressionCollection().AddExpression(TexObjParam);
+		TexObjParamMat->GetExpressionCollection().AddExpression(DownstreamSample);
+		TexObjParamMat->GetEditorOnlyData()->BaseColor.Connect(0, DownstreamSample);
+		TexObjParamMat->UpdateCachedExpressionData();
+
+		const FADOLumenLightingHazardsReport TexObjPassRep = Sub->AuditLumenAndRayTracingSceneHazards(TexObjParamMat.Get());
+		TestTrue(TEXT("TextureObjectParameter(CubeArray) -> TextureSample(TMVM_MipLevel) passes UE-263190 audit"), TexObjPassRep.bPassed);
+		TestEqual(TEXT("TextureObjectParameter does not self-flag CubeArray count"), TexObjPassRep.HwrtCubeArrayOpcodeMaterialCount, 0);
+
+		// Flipping the downstream sample to TMVM_None MUST flag UE-263190 via traced TextureObject input
+		DownstreamSample->MipValueMode = TMVM_None;
+		const FADOLumenLightingHazardsReport TexObjFailRep = Sub->AuditLumenAndRayTracingSceneHazards(TexObjParamMat.Get());
+		TestFalse(TEXT("TextureObjectParameter(CubeArray) -> TextureSample(TMVM_None) fails UE-263190 audit"), TexObjFailRep.bPassed);
+		TestEqual(TEXT("Traced TextureObjectParameter(CubeArray) fails with count == 1"), TexObjFailRep.HwrtCubeArrayOpcodeMaterialCount, 1);
+	}
+
+	// 2. Scene-wide check: UE-384626 Non-Nanite VSM ghost shadow, UE-351204 distant PointLight VSM thrash,
+	//    UE-327117 LocalExposure PreExposure swing, UE-261854 DFAO ScreenPercentage offset, UE-347709/UE-347065 HZB
+	FPreviewScene::ConstructionValues CV;
+	CV.SetTransactional(false);
+	CV.SetCreatePhysicsScene(false);
+	FPreviewScene Scene(CV);
+	UWorld* World = Scene.GetWorld();
+	TestNotNull(TEXT("PreviewScene World valid"), World);
+	if (!World) return false;
+
+	UStaticMesh* EngineCube = LoadObject<UStaticMesh>(nullptr, TEXT("/Engine/BasicShapes/Cube.Cube"));
+	TestNotNull(TEXT("Engine Cube loaded"), EngineCube);
+	if (!EngineCube) return false;
+
+	// Duplicate non-Nanite static mesh at two far-apart locations (reach >= 5x PointLight attenuation radius)
+	TStrongObjectPtr<UStaticMesh> NonNaniteMesh(DuplicateObject<UStaticMesh>(EngineCube, GetTransientPackage(), TEXT("ADO_Test_NonNaniteCube")));
+	NonNaniteMesh->GetNaniteSettings().bEnabled = false;
+
+	AActor* FloorActor = World->SpawnActor<AActor>();
+	UStaticMeshComponent* FloorComp = NewObject<UStaticMeshComponent>(FloorActor, TEXT("NonNaniteFloor"));
+	FloorComp->SetStaticMesh(NonNaniteMesh.Get());
+	FloorComp->CastShadow = true;
+	FloorComp->SetWorldLocation(FVector(3000.0, 0.0, 0.0));
+	FloorActor->SetRootComponent(FloorComp);
+	FloorComp->RegisterComponent();
+
+	// Composite fixture+light actor (mesh + point light) to verify single-actor audit still uses world reach bounds!
+	AActor* PointActor = World->SpawnActor<AActor>();
+	UPointLightComponent* PointComp = NewObject<UPointLightComponent>(PointActor, TEXT("DistantVsmPointLight"));
+	PointComp->SetMobility(EComponentMobility::Movable);
+	PointComp->CastShadows = true;
+	PointComp->bAllowMegaLights = false;
+	PointComp->CastRaytracedShadow = ECastRayTracedShadow::Disabled;
+	PointComp->AttenuationRadius = 300.0f; // SceneReach ~3000cm >= 5 * 300cm
+	PointActor->SetRootComponent(PointComp);
+	PointComp->RegisterComponent();
+
+	UStaticMeshComponent* LampFixtureComp = NewObject<UStaticMeshComponent>(PointActor, TEXT("LampFixtureMesh"));
+	LampFixtureComp->SetStaticMesh(NonNaniteMesh.Get());
+	LampFixtureComp->CastShadow = false; // does not affect UE-384626 shadow-caster count, but gives PointActor valid local bounds
+	LampFixtureComp->SetWorldScale3D(FVector(0.25, 0.25, 0.25));
+	LampFixtureComp->SetupAttachment(PointComp);
+	LampFixtureComp->RegisterComponent();
+
+	APostProcessVolume* Ppv = World->SpawnActor<APostProcessVolume>();
+	Ppv->bEnabled = true;
+	Ppv->bUnbound = true;
+	Ppv->Settings.bOverride_AutoExposureMethod = true;
+	Ppv->Settings.AutoExposureMethod = EAutoExposureMethod::AEM_Manual;
+	Ppv->Settings.bOverride_LocalExposureMethod = true;
+	Ppv->Settings.LocalExposureMethod = ELocalExposureMethod::Bilateral;
+	Ppv->Settings.bOverride_LocalExposureShadowContrastScale = true;
+	Ppv->Settings.LocalExposureShadowContrastScale = 0.0f;
+
+	AActor* SkyActor = World->SpawnActor<AActor>();
+	USkyLightComponent* SkyComp = NewObject<USkyLightComponent>(SkyActor, TEXT("MovableDfaoSkyLight"));
+	SkyComp->SetMobility(EComponentMobility::Movable);
+	SkyComp->CastShadows = true;
+	SkyActor->SetRootComponent(SkyComp);
+	SkyComp->RegisterComponent();
+
+	World->SendAllEndOfFrameUpdates();
+	FlushRenderingCommands();
+
+	{
+		ADO_NS::FScopedIntCVarOverrides ScopedInt(false);
+		ADOTestHelpers::FScopedFloatCVarOverrides ScopedFloat;
+		ScopedInt.OverrideInt(TEXT("r.Nanite"), 1);
+		ScopedInt.OverrideInt(TEXT("r.SkinnedMesh.RenderNanite"), 1);
+		ScopedInt.OverrideInt(TEXT("r.Shadow.Virtual.Enable"), 1);
+		ScopedInt.OverrideInt(TEXT("r.Shadow.Virtual.Cache"), 1);
+		ScopedInt.OverrideInt(TEXT("r.Shadow.Virtual.NonNanite.IncludeInCoarsePages"), 0);
+		ScopedInt.OverrideInt(TEXT("r.Shadow.Virtual.DistantLightMode"), 1);
+		ScopedInt.OverrideInt(TEXT("r.Shadow.Virtual.MaxDistantUpdatePerFrame"), -1); // negative = unlimited thrash
+		ScopedInt.OverrideInt(TEXT("r.Shadow.Virtual.MarkPixelPagesMipModeLocal"), 0);
+		ScopedInt.OverrideInt(TEXT("r.LocalExposure"), 1);
+		ScopedInt.OverrideInt(TEXT("r.DefaultFeature.AutoExposure"), 1);
+		ScopedInt.OverrideInt(TEXT("r.DynamicGlobalIlluminationMethod"), 0);
+		ScopedInt.OverrideInt(TEXT("r.GenerateMeshDistanceFields"), 1);
+		ScopedInt.OverrideInt(TEXT("r.DistanceFieldAO"), 1);
+		ScopedInt.OverrideInt(TEXT("r.AOUseHistory"), 1);
+		ScopedInt.OverrideInt(TEXT("r.AOQuality"), 2);
+		ScopedInt.OverrideInt(TEXT("r.DynamicRes.OperationMode"), 1);
+		ScopedInt.OverrideInt(TEXT("r.AllowOcclusionQueries"), 1);
+		ScopedInt.OverrideInt(TEXT("r.HZBOcclusion"), 1);
+		ScopedInt.OverrideInt(TEXT("vr.InstancedStereo"), 1);
+		ScopedFloat.OverrideFloat(TEXT("r.EyeAdaptation.PreExposureOverride"), 0.0f);
+		ScopedFloat.OverrideFloat(TEXT("r.ScreenPercentage"), 0.0f);
+		ScopedFloat.OverrideFloat(TEXT("r.ScreenPercentage.Default"), 100.0f);
+		ScopedFloat.OverrideFloat(TEXT("r.DefaultFeature.LocalExposure.ShadowContrastScale"), 1.0f);
+		ScopedFloat.OverrideFloat(TEXT("r.DefaultFeature.LocalExposure.HighlightContrastScale"), 1.0f);
+
+		const FADOLumenLightingHazardsReport Rep = Sub->AuditLumenAndRayTracingSceneHazards(World);
+		TestFalse(TEXT("Wave2 hazard scene fails audit"), Rep.bPassed);
+		TestEqual(TEXT("UE-384626 Non-Nanite ghost shadow count == 1"), Rep.VsmNonNaniteGhostShadowComponentCount, 1);
+		TestTrue(TEXT("Flags VSM_NONNANITE_UNREFERENCED_GHOST_SHADOW_RISK"),
+			Rep.FailureCodes.Contains(TEXT("VSM_NONNANITE_UNREFERENCED_GHOST_SHADOW_RISK")));
+		TestEqual(TEXT("UE-351204 Distant PointLight VSM thrash count == 1 (including negative MaxDistantUpdatePerFrame)"), Rep.VsmDistantPointLightThrashCount, 1);
+		TestTrue(TEXT("Flags VSM_DISTANT_POINT_LIGHT_CACHE_THRASH_RISK"),
+			Rep.FailureCodes.Contains(TEXT("VSM_DISTANT_POINT_LIGHT_CACHE_THRASH_RISK")));
+		TestEqual(TEXT("UE-327117 LocalExposure PreExposure PPV count == 1"), Rep.LocalExposurePreExposureHazardVolumeCount, 1);
+		TestTrue(TEXT("Flags LOCAL_EXPOSURE_PREEXPOSURE_SWING_RISK"),
+			Rep.FailureCodes.Contains(TEXT("LOCAL_EXPOSURE_PREEXPOSURE_SWING_RISK")));
+		TestTrue(TEXT("UE-261854 flags DFAO_HISTORY_VELOCITY_UV_OFFSET_RISK"),
+			Rep.bDfaoHistoryVelocityOffsetRisk && Rep.FailureCodes.Contains(TEXT("DFAO_HISTORY_VELOCITY_UV_OFFSET_RISK")));
+		TestTrue(TEXT("UE-347709 / UE-347065 flags HZB_OCCLUSION_FLUSH_OR_STEREO_RISK"),
+			Rep.bHzbOcclusionFlushOrStereoRisk && Rep.FailureCodes.Contains(TEXT("HZB_OCCLUSION_FLUSH_OR_STEREO_RISK")));
+
+		// Single-actor composite fixture+light audit resolves world bounds cleanly (and skips global-only PPV/HZB leakage)
+		const FADOLumenLightingHazardsReport SingleLightRep = Sub->AuditLumenAndRayTracingSceneHazards(PointActor);
+		TestEqual(TEXT("Single-actor composite mesh+PointLight audit detects UE-351204 via world bounds"), SingleLightRep.VsmDistantPointLightThrashCount, 1);
+		TestEqual(TEXT("Single-actor PointLight audit does not leak world PPV hazards"), SingleLightRep.LocalExposurePreExposureHazardVolumeCount, 0);
+		TestFalse(TEXT("Single-actor PointLight audit does not leak global HZB flag"), SingleLightRep.bHzbOcclusionFlushOrStereoRisk);
+
+		// Verify feature-disable CVars suppress their corresponding hazards cleanly (r.LocalExposure=0, r.AOUseHistory=0,
+		// r.AllowOcclusionQueries=0, out-of-range DistantLightMode=3)
+		ScopedInt.OverrideInt(TEXT("r.Shadow.Virtual.NonNanite.IncludeInCoarsePages"), 1);
+		ScopedInt.OverrideInt(TEXT("r.Shadow.Virtual.DistantLightMode"), 3);
+		ScopedInt.OverrideInt(TEXT("r.LocalExposure"), 0);
+		ScopedInt.OverrideInt(TEXT("r.AOUseHistory"), 0);
+		ScopedInt.OverrideInt(TEXT("r.AllowOcclusionQueries"), 0);
+		const FADOLumenLightingHazardsReport GatedRep = Sub->AuditLumenAndRayTracingSceneHazards(World);
+		TestTrue(FString::Printf(TEXT("Disabled LocalExposure/AOUseHistory/AllowOcclusionQueries + out-of-range DistantLightMode=3 pass cleanly (%s)"), *GatedRep.SummaryLog), GatedRep.bPassed);
+	}
+
+	// Verify clean settings produce ZERO false positives — INCLUDING non-Lumen DFAO at native 100% (r.ScreenPercentage=0 -> default 100%)
+	// and BlendWeight == 0 disabled PPV!
+	{
+		Ppv->BlendWeight = 0.0f;
+		ADO_NS::FScopedIntCVarOverrides ScopedClean(false);
+		ADOTestHelpers::FScopedFloatCVarOverrides ScopedCleanFloat;
+		ScopedClean.OverrideInt(TEXT("r.Nanite"), 1);
+		ScopedClean.OverrideInt(TEXT("r.Shadow.Virtual.Enable"), 1);
+		ScopedClean.OverrideInt(TEXT("r.Shadow.Virtual.Cache"), 1);
+		ScopedClean.OverrideInt(TEXT("r.Shadow.Virtual.NonNanite.IncludeInCoarsePages"), 1);
+		ScopedClean.OverrideInt(TEXT("r.Shadow.Virtual.DistantLightMode"), 0);
+		ScopedClean.OverrideInt(TEXT("r.LocalExposure"), 1);
+		ScopedClean.OverrideInt(TEXT("r.DefaultFeature.AutoExposure"), 1);
+		ScopedClean.OverrideInt(TEXT("r.DynamicGlobalIlluminationMethod"), 0);
+		ScopedClean.OverrideInt(TEXT("r.GenerateMeshDistanceFields"), 1);
+		ScopedClean.OverrideInt(TEXT("r.DistanceFieldAO"), 1);
+		ScopedClean.OverrideInt(TEXT("r.AOUseHistory"), 1);
+		ScopedClean.OverrideInt(TEXT("r.AOQuality"), 2);
+		ScopedClean.OverrideInt(TEXT("r.DynamicRes.OperationMode"), 0);
+		ScopedClean.OverrideInt(TEXT("r.AllowOcclusionQueries"), 1);
+		ScopedClean.OverrideInt(TEXT("r.HZBOcclusion"), 0);
+		ScopedCleanFloat.OverrideFloat(TEXT("r.ScreenPercentage"), 0.0f);
+		ScopedCleanFloat.OverrideFloat(TEXT("r.ScreenPercentage.Default"), 100.0f);
+		ScopedCleanFloat.OverrideFloat(TEXT("r.EyeAdaptation.PreExposureOverride"), 0.0f);
+		ScopedCleanFloat.OverrideFloat(TEXT("r.DefaultFeature.LocalExposure.ShadowContrastScale"), 1.0f);
+		ScopedCleanFloat.OverrideFloat(TEXT("r.DefaultFeature.LocalExposure.HighlightContrastScale"), 1.0f);
+
+		const FADOLumenLightingHazardsReport CleanRep = Sub->AuditLumenAndRayTracingSceneHazards(World);
+		TestTrue(FString::Printf(TEXT("Clean non-Lumen native-100%% DFAO + BlendWeight=0 PPV passes with zero false positives (%s)"), *CleanRep.SummaryLog), CleanRep.bPassed);
 	}
 
 	return true;

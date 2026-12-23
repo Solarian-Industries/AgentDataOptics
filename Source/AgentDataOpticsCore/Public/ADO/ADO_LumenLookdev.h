@@ -74,7 +74,15 @@ namespace ADO_NS
 		int32 MaskedLandscapeBlockingLumenCount = 0;
 		int32 NiagaraHwrtShadowAliasComponentCount = 0;
 		int32 ShadowCastingBackdropCount = 0;
+		int32 VsmNaniteSkinnedRigidComponentCount = 0;
+		int32 VsmNonNaniteGhostShadowComponentCount = 0;
+		int32 VsmDistantPointLightThrashCount = 0;
+		int32 LocalExposurePreExposureHazardVolumeCount = 0;
+		int32 HwrtCubeArrayOpcodeMaterialCount = 0;
+		int32 WaterBodyStaticShadowComponentCount = 0;
 		bool bHwrtMaskedRefractionPhantomRayRisk = false;
+		bool bDfaoHistoryVelocityOffsetRisk = false;
+		bool bHzbOcclusionFlushOrStereoRisk = false;
 		TArray<FString> CardSharingCpdOffendingComponents;
 		TArray<FString> CardSharingCpdOffendingMaterials;
 		TArray<FString> MaskedRefractionHazardNames;
@@ -82,6 +90,12 @@ namespace ADO_NS
 		TArray<FString> MaskedLandscapeNames;
 		TArray<FString> NiagaraHwrtShadowAliasNames;
 		TArray<FString> ShadowCastingBackdropNames;
+		TArray<FString> VsmNaniteSkinnedRigidNames;
+		TArray<FString> VsmNonNaniteGhostShadowNames;
+		TArray<FString> VsmDistantPointLightThrashNames;
+		TArray<FString> LocalExposurePreExposureHazardNames;
+		TArray<FString> HwrtCubeArrayOpcodeMaterialNames;
+		TArray<FString> WaterBodyStaticShadowNames;
 		TArray<FString> FailureCodes;
 		TArray<FString> RecommendedActions;
 		FString FailureCode;
@@ -120,13 +134,21 @@ namespace ADO_NS
 
 	/**
 	 * Audits a UWorld, AActor, UPrimitiveComponent, or UMaterialInterface (defaults to active Editor world when null)
-	 * for deterministic UE 5.9 Lumen / Hardware Ray Tracing / Classic RT Shadows lighting hazards:
+	 * for deterministic UE 5.9 Lumen / VSM / Local Exposure / HWRT / Classic RT Shadows / DFAO / HZB lighting hazards:
 	 *   - LUMEN_CARD_SHARING_CPD_COLLISION (UE-313528: Nanite Custom Primitive Data shared surface cache cards)
 	 *   - LUMEN_HWRT_MASKED_REFRACTION_PHANTOM_RAY_RISK (HitLighting + MaxRefractionBounces > 0 + BLEND_Masked)
 	 *   - RT_SHADOWS_CAPSULE_SOURCE_LENGTH_LEAK_RISK (Classic RT Shadows SourceLength > 0 on SSS/TwoSidedFoliage/Eye/Hair)
 	 *   - LUMEN_HWRT_MASKED_LANDSCAPE_SHADOW_BLOCK (UE-347428: HWRT + masked landscape with Landscape.VertexMask=0)
 	 *   - LUMEN_DYNAMIC_RT_NIAGARA_MESHCARDS_ALIAS_RISK (HWRT + CastShadow Niagara mesh particle GPUScene slot aliasing)
 	 *   - LOOKDEV_UNLIT_BACKDROP_CASTS_SHADOW_OR_DFAO (unlit image planes casting shadows/DFAO)
+	 *   - VSM_NANITE_SKINNED_RIGID_INVALIDATION_RISK (UE-328823: Nanite skinned meshes ignoring Rigid/Static VSM behavior)
+	 *   - VSM_NONNANITE_UNREFERENCED_GHOST_SHADOW_RISK (UE-384626: Non-Nanite ghost shadows with IncludeInCoarsePages=0)
+	 *   - VSM_DISTANT_POINT_LIGHT_CACHE_THRASH_RISK (UE-351204: clean distant VSM local lights evicted every frame)
+	 *   - LOCAL_EXPOSURE_PREEXPOSURE_SWING_RISK (UE-327117: Bilateral Local Exposure / Manual PreExposure swings)
+	 *   - HWRT_TEXTURE_CUBE_ARRAY_SAMPLE_OPCODE_ERROR (UE-263190: TextureCubeArray Sample() failing DXR closesthit compile)
+	 *   - WATER_BODY_STATIC_SHADOW_BAKE_RISK (UE-238815: internal WaterBodyInfoMeshComponent baking static shadows)
+	 *   - DFAO_HISTORY_VELOCITY_UV_OFFSET_RISK (UE-261854: Non-Lumen DFAO double-scaled velocity UV offset)
+	 *   - HZB_OCCLUSION_FLUSH_OR_STEREO_RISK (UE-347709 FlushRHIThread stall & UE-347065 Instanced Stereo left-eye culling)
 	 * Works under both Hardware RHI and -NullRHI with zero extra UE plugin dependencies.
 	 */
 	ADO_API FLumenLightingHazardsReport AuditLumenAndRayTracingSceneHazards(

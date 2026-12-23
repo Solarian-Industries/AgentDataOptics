@@ -1106,8 +1106,40 @@ struct AGENTDATAOPTICSEDITOR_API FADOLumenLightingHazardsReport
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
 	int32 ShadowCastingBackdropCount = 0;
 
+	/** Count of Nanite SkinnedMesh components set to Rigid/Static VSM invalidation behavior (UE-328823: ignored by GPU deformation path in stock UE 5.9). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	int32 VsmNaniteSkinnedRigidComponentCount = 0;
+
+	/** Count of Non-Nanite shadow casters exposed to stale VSM ghost shadows on destruction while r.Shadow.Virtual.NonNanite.IncludeInCoarsePages == 0 (UE-384626). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	int32 VsmNonNaniteGhostShadowComponentCount = 0;
+
+	/** Count of VSM local Point/Spot lights risking continuous every-frame distant-light cache eviction/re-render (UE-351204). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	int32 VsmDistantPointLightThrashCount = 0;
+
+	/** Count of enabled PostProcessVolumes risking extreme Bilateral Local Exposure PreExposure swings (UE-327117). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	int32 LocalExposurePreExposureHazardVolumeCount = 0;
+
+	/** Count of materials sampling TextureCubeArray with MipValueMode=None while HWRT is enabled (UE-263190 DXR closesthit compile error). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	int32 HwrtCubeArrayOpcodeMaterialCount = 0;
+
+	/** Count of internal WaterBodyInfoMeshComponent / WaterBodyStaticMeshComponent instances with CastShadow & bCastStaticShadow enabled (UE-238815). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	int32 WaterBodyStaticShadowComponentCount = 0;
+
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
 	bool bHwrtMaskedRefractionPhantomRayRisk = false;
+
+	/** True when Non-Lumen Movable SkyLight DFAO runs with ScreenPercentage < 100% or DynamicRes (UE-261854 double-scaled velocity UV offset). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	bool bDfaoHistoryVelocityOffsetRisk = false;
+
+	/** True when r.HZBOcclusion != 0 (UE-347709 per-frame FlushRHIThread stall, plus UE-347065 left-eye-only culling when vr.InstancedStereo != 0). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	bool bHzbOcclusionFlushOrStereoRisk = false;
 
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
 	TArray<FString> CardSharingCpdOffendingComponents;
@@ -1129,6 +1161,24 @@ struct AGENTDATAOPTICSEDITOR_API FADOLumenLightingHazardsReport
 
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
 	TArray<FString> ShadowCastingBackdropNames;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	TArray<FString> VsmNaniteSkinnedRigidNames;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	TArray<FString> VsmNonNaniteGhostShadowNames;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	TArray<FString> VsmDistantPointLightThrashNames;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	TArray<FString> LocalExposurePreExposureHazardNames;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	TArray<FString> HwrtCubeArrayOpcodeMaterialNames;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	TArray<FString> WaterBodyStaticShadowNames;
 
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
 	TArray<FString> FailureCodes;
