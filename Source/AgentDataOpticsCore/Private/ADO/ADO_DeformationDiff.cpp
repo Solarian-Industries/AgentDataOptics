@@ -1,4 +1,4 @@
-// Copyright Solarian Industries LLC. MIT License.
+// Copyright 2026 Solarian Industries LLC. All Rights Reserved.
 
 #include "ADO/ADO_DeformationDiff.h"
 

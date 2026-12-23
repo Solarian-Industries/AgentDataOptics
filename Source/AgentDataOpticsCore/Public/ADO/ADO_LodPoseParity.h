@@ -1,4 +1,4 @@
-// Copyright Solarian Industries LLC. MIT License.
+// Copyright 2026 Solarian Industries LLC. All Rights Reserved.
 // Pure-C++ Skeletal LOD Pose Parity & MetaHuman Breast/Pectoral LOD AutoFix slice (ZERO UHT macros).
 // Diagnoses and fixes UE 5.9 MetaHuman Known Issue:
 //   "Breast Geometry Level Differs Across LODs During Animation" (companion to upstream PR #15585).

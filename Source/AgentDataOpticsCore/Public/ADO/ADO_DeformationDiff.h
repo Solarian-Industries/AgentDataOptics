@@ -1,4 +1,4 @@
-// Copyright Solarian Industries LLC. MIT License.
+// Copyright 2026 Solarian Industries LLC. All Rights Reserved.
 // Pure-C++ Ground-Truth UGeometryCache Surface RMSE (ML Deformer / Morph / Alembic validation)
 // and Pre-vs-Post Surface Deformation Diff Optics (ZERO UHT macros, vendor-safe).
 

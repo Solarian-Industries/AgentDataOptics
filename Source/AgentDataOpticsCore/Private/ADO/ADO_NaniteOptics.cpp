@@ -1,4 +1,4 @@
-// Copyright Solarian Industries LLC. MIT License.
+// Copyright 2026 Solarian Industries LLC. All Rights Reserved.
 // Pure-C++ Nanite Assembly Negative-Scale & Ownership Hidden-Shadow Optics implementation (ZERO UHT macros).
 
 #include "ADO/ADO_NaniteOptics.h"

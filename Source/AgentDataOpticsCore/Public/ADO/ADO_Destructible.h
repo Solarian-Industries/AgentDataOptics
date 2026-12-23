@@ -1,4 +1,4 @@
-// Copyright Solarian Industries LLC. MIT License.
+// Copyright 2026 Solarian Industries LLC. All Rights Reserved.
 // Engine-native Destructible (UGeometryCollection / UGeometryCollectionComponent) Data Optics:
 // intact RootProxy pinholes, RootProxy -> Collection depth pop, and internal fracture face fallback checks.
 

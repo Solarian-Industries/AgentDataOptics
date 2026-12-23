@@ -1,0 +1,315 @@
+#!/usr/bin/env python3
+"""Unit tests for Epic Fab Technical Review compliance checks and packaging.
+
+Verifies both positive (compliant) and negative (every rejection reason from Fab review
+plus security/bypass edge cases) cases against check_fab_compliance.py,
+check_filterplugin_packaging.py, and package_fab_zip.py.
+"""
+
+from __future__ import annotations
+
+import json
+import stat
+import sys
+import tempfile
+import unittest
+import zipfile
+from pathlib import Path
+
+_CHECKS_DIR = Path(__file__).resolve().parent
+_TOOLS_DIR = _CHECKS_DIR.parent
+_REPO_ROOT = _TOOLS_DIR.parent
+for _p in (str(_CHECKS_DIR), str(_TOOLS_DIR)):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+
+import check_fab_compliance as fab_check  # noqa: E402
+import check_filterplugin_packaging as filter_check  # noqa: E402
+import package_fab_zip  # noqa: E402
+
+
+def _make_clean_plugin_tree(root: Path, *, plugin_name: str = "SamplePlugin") -> Path:
+    (root / "Config").mkdir(parents=True)
+    (root / "Resources").mkdir(parents=True)
+    (root / "Skills").mkdir(parents=True)
+    (root / "AgentSkills" / "sample").mkdir(parents=True)
+    (root / "docs").mkdir(parents=True)
+    (root / "Source" / f"{plugin_name}Editor" / "Public").mkdir(parents=True)
+    (root / "Source" / f"{plugin_name}Editor" / "Private").mkdir(parents=True)
+
+    uplugin = {
+        "FileVersion": 3,
+        "Version": 1,
+        "VersionName": "1.0.0",
+        "FriendlyName": plugin_name,
+        "EngineVersion": "5.9.0",
+        "CanContainContent": False,
+        "Modules": [
+            {
+                "Name": f"{plugin_name}Editor",
+                "Type": "Editor",
+                "LoadingPhase": "Default",
+                "PlatformAllowList": ["Win64", "Mac", "Linux"],
+            }
+        ],
+    }
+    (root / f"{plugin_name}.uplugin").write_text(json.dumps(uplugin, indent=2), encoding="utf-8")
+    (root / "Config" / "FilterPlugin.ini").write_text(
+        "[FilterPlugin]\n/README.md\n/Skills/...\n/AgentSkills/...\n/docs/...\n",
+        encoding="utf-8",
+    )
+    (root / "Resources" / "Icon128.png").write_bytes(b"\x89PNG\r\n\x1a\n")
+    (root / "README.md").write_text(
+        "# SamplePlugin\n\nCopyright 2026 Solarian Industries LLC. All Rights Reserved.\n",
+        encoding="utf-8",
+    )
+    (root / "Skills" / "SKILL.md").write_text("# Sample Skill\n", encoding="utf-8")
+    (root / "AgentSkills" / "sample" / "SKILL.md").write_text("# Sample Skill\n", encoding="utf-8")
+    (root / "docs" / "vendoring-guide.md").write_text("# Vendoring\n", encoding="utf-8")
+    (root / "Source" / f"{plugin_name}Editor" / f"{plugin_name}Editor.Build.cs").write_text(
+        "// Copyright 2026 Solarian Industries LLC. All Rights Reserved.\n\nusing UnrealBuildTool;\n",
+        encoding="utf-8",
+    )
+    (root / "Source" / f"{plugin_name}Editor" / "Public" / "Sample.h").write_text(
+        "// Copyright 2026 Solarian Industries LLC. All Rights Reserved.\n\n#pragma once\n",
+        encoding="utf-8",
+    )
+    (root / "Source" / f"{plugin_name}Editor" / "Private" / "Sample.cpp").write_text(
+        "// Copyright 2026 Solarian Industries LLC. All Rights Reserved.\n\n#include \"Sample.h\"\n",
+        encoding="utf-8",
+    )
+    # Dev-only repo files excluded by FilterPlugin.ini (must NOT trigger failures when excluded)
+    (root / "LICENSE").write_text("MIT License\n", encoding="utf-8")
+    (root / "tools").mkdir()
+    (root / "tools" / "dev_helper.py").write_text("print('dev only')\n", encoding="utf-8")
+    return root
+
+
+class FabComplianceTests(unittest.TestCase):
+    def test_clean_tree_and_packaged_zip_pass(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = _make_clean_plugin_tree(Path(tmp) / "SamplePlugin")
+            errors, stats = fab_check.check_repo(root)
+            self.assertEqual(errors, [])
+            self.assertEqual(stats["source_files"], 3)
+            self.assertEqual(stats["py_files_in_content_python"], 0)
+
+            out_zip = Path(tmp) / "SamplePlugin_Fab.zip"
+            count, zip_errors = package_fab_zip.build_fab_zip(root, out_zip)
+            self.assertEqual(zip_errors, [])
+            self.assertGreater(count, 0)
+            self.assertTrue(out_zip.is_file())
+
+    def test_rejects_python_script_outside_content_python_including_tagged_rules(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = _make_clean_plugin_tree(Path(tmp) / "SamplePlugin")
+            ini = root / "Config" / "FilterPlugin.ini"
+            # Even platform-tagged rules like {Win64} /tools/... must be caught!
+            ini.write_text(ini.read_text(encoding="utf-8") + "{Win64} /tools/...\n", encoding="utf-8")
+            errors, _ = fab_check.check_repo(root)
+            self.assertTrue(
+                any("Python script outside Content/Python/" in e and "tools/dev_helper.py" in e for e in errors),
+                f"Expected Python location error on tagged rule, got: {errors}",
+            )
+
+    def test_rejects_explicit_local_folder_include_in_filterplugin(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = _make_clean_plugin_tree(Path(tmp) / "SamplePlugin")
+            (root / "FabMedia").mkdir()
+            (root / "FabMedia" / "hero.png").write_bytes(b"\x89PNG\r\n\x1a\n")
+            ini = root / "Config" / "FilterPlugin.ini"
+            ini.write_text(ini.read_text(encoding="utf-8") + "/FabMedia/...\n", encoding="utf-8")
+
+            errors, _ = fab_check.check_repo(root)
+            self.assertTrue(
+                any("forbidden local/dev folder 'fabmedia/'" in e for e in errors),
+                f"Expected FabMedia FilterPlugin rejection, got: {errors}",
+            )
+            _, zip_errors = package_fab_zip.build_fab_zip(root, Path(tmp) / "Out.zip")
+            self.assertTrue(
+                any("forbidden local/dev folder 'fabmedia/'" in e for e in zip_errors),
+                f"Expected packager to reject FabMedia include, got: {zip_errors}",
+            )
+
+            # Single-file explicit include inside a local folder (e.g. /FabMedia/hero.png) must also fail.
+            ini.write_text(
+                "[FilterPlugin]\n/README.md\n/Skills/...\n/AgentSkills/...\n/docs/...\n/FabMedia/hero.png\n",
+                encoding="utf-8",
+            )
+            single_errors, _ = fab_check.check_repo(root)
+            self.assertTrue(
+                any("FabMedia/hero.png" in e for e in single_errors),
+                f"Expected single-file FabMedia include rejection, got: {single_errors}",
+            )
+
+    def test_allows_python_script_inside_content_python(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = _make_clean_plugin_tree(Path(tmp) / "SamplePlugin")
+            (root / "Content" / "Python").mkdir(parents=True)
+            (root / "Content" / "Python" / "editor_tool.py").write_text("print('ok')\n", encoding="utf-8")
+            errors, stats = fab_check.check_repo(root)
+            self.assertEqual(errors, [])
+            self.assertEqual(stats["py_files_in_content_python"], 1)
+
+    def test_rejects_license_file_in_filterplugin_or_zip(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = _make_clean_plugin_tree(Path(tmp) / "SamplePlugin")
+            ini = root / "Config" / "FilterPlugin.ini"
+            ini.write_text(ini.read_text(encoding="utf-8") + "/LICENSE\n", encoding="utf-8")
+            errors, _ = fab_check.check_repo(root)
+            self.assertTrue(
+                any("Forbidden external license/EULA/conduct file" in e and "LICENSE" in e for e in errors),
+                f"Expected LICENSE file rejection, got: {errors}",
+            )
+
+    def test_rejects_mit_spdx_and_extensionless_license_text(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = _make_clean_plugin_tree(Path(tmp) / "SamplePlugin")
+            (root / "README.md").write_text(
+                "# SamplePlugin\n\n## License\n\nMIT License — Copyright Solarian Industries LLC.\n",
+                encoding="utf-8",
+            )
+            (root / "docs" / "NOTES").write_text("SPDX-License-Identifier: Apache-2.0\n", encoding="utf-8")
+            errors, _ = fab_check.check_repo(root)
+            self.assertTrue(
+                any("README.md:5:" in e and "MIT license reference" in e for e in errors),
+                f"Expected README line 5 MIT license rejection, got: {errors}",
+            )
+            self.assertTrue(
+                any("README.md:3:" in e and "Markdown License heading" in e for e in errors),
+                f"Expected exact line 3 License heading rejection, got: {errors}",
+            )
+            self.assertTrue(
+                any("docs/NOTES:1:" in e and "SPDX license identifier" in e for e in errors),
+                f"Expected extensionless SPDX rejection, got: {errors}",
+            )
+            self.assertTrue(
+                any("docs/NOTES:1:" in e and "Apache license reference" in e for e in errors),
+                f"Expected extensionless Apache-2.0 rejection, got: {errors}",
+            )
+
+    def test_rejects_source_and_shader_header_missing_year_or_external_license(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = _make_clean_plugin_tree(Path(tmp) / "SamplePlugin")
+            hdr = root / "Source" / "SamplePluginEditor" / "Public" / "Sample.h"
+            hdr.write_text(
+                "// Copyright Solarian Industries LLC. All Rights Reserved.\n\n#pragma once\n",
+                encoding="utf-8",
+            )
+            cs = root / "Source" / "SamplePluginEditor" / "SamplePluginEditor.Build.cs"
+            cs.write_text(
+                "// Copyright 2026 Solarian Industries LLC. MIT License.\n\nusing UnrealBuildTool;\n",
+                encoding="utf-8",
+            )
+            (root / "Shaders" / "Private").mkdir(parents=True)
+            (root / "Shaders" / "Private" / "Test.usf").write_text("void Main() {}\n", encoding="utf-8")
+
+            errors, _ = fab_check.check_repo(root)
+            self.assertTrue(any("Sample.h" in e and "dated copyright" in e for e in errors), errors)
+            self.assertTrue(any("Build.cs" in e and "MIT license" in e for e in errors), errors)
+            self.assertTrue(any("Shaders/Private/Test.usf" in e and "dated copyright" in e for e in errors), errors)
+
+    def test_rejects_zip_slip_mixed_case_dirs_empty_dirs_and_symlinks(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            bad_zip = Path(tmp) / "Bypass_Fab.zip"
+            with zipfile.ZipFile(bad_zip, "w") as zf:
+                zf.writestr(
+                    "SamplePlugin/SamplePlugin.uplugin",
+                    json.dumps({"FileVersion": 3, "Modules": [{"Name": "Mod", "Type": "Editor"}]}),
+                )
+                zf.writestr("SamplePlugin/LICENSE", "MIT License\n")
+                zf.writestr("SamplePlugin/Content/Python/../../evil.py", "print('escape')\n")
+                zf.writestr("SamplePlugin/back/win.py", "print('backslash')\n")
+                zf.writestr("SamplePlugin/tools/outside.py", "print('outside')\n")
+                zf.writestr("SamplePlugin/binaries/Win64/leak.dll", b"MZ")
+                zf.writestr("SamplePlugin/INTERMEDIATE/", b"")
+                zf.writestr(
+                    "SamplePlugin/Source/Mod/Public/A.h",
+                    "// Copyright Solarian Industries LLC. MIT License.\n#pragma once\n",
+                )
+                zf.writestr("SamplePlugin/docs/" + ("a" * 165) + ".txt", "too long\n")
+                sym = zipfile.ZipInfo("SamplePlugin/docs/link.md")
+                sym.external_attr = (stat.S_IFLNK | 0o777) << 16
+                zf.writestr(sym, "../README.md")
+
+            # Patch a real literal backslash member name into the finished zip bytes (same byte length).
+            raw_zip = bad_zip.read_bytes().replace(
+                b"SamplePlugin/back/win.py",
+                b"SamplePlugin\\back\\win.py",
+            )
+            bad_zip.write_bytes(raw_zip)
+
+            errors, _ = fab_check.check_zip(bad_zip)
+            joined = "\n".join(errors)
+            self.assertIn("EngineVersion", joined)
+            self.assertIn("PlatformAllowList", joined)
+            self.assertIn("LICENSE", joined)
+            self.assertIn("Unsafe or malformed path segment", joined)
+            self.assertIn("Non-POSIX backslash", joined)
+            self.assertIn("binaries/Win64/leak.dll", joined)
+            self.assertIn("INTERMEDIATE/", joined)
+            self.assertIn("Symlink entry", joined)
+            self.assertIn("missing compliant dated copyright notice", joined)
+            self.assertIn("170-character", joined)
+
+    def test_staged_dir_catches_leaked_dev_dirs_while_allowing_uat_binaries(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            staged = _make_clean_plugin_tree(Path(tmp) / "Staged")
+            # Remove dev files not in staged output and add UAT-compiled Binaries/Intermediate
+            (staged / "LICENSE").unlink()
+            (staged / "tools" / "dev_helper.py").unlink()
+            (staged / "tools").rmdir()
+            (staged / "Binaries" / "Win64").mkdir(parents=True)
+            (staged / "Binaries" / "Win64" / "Sample.dll").write_bytes(b"MZ")
+            errors, _ = fab_check.check_staged_dir(staged)
+            self.assertEqual(errors, [])
+
+            # Leaking Saved/ or .git/ into StagedPlugin must fail
+            (staged / "Saved").mkdir()
+            (staged / "Saved" / "leak.log").write_text("oops\n", encoding="utf-8")
+            errors2, _ = fab_check.check_staged_dir(staged)
+            self.assertTrue(any("Saved" in e for e in errors2), f"Expected Saved leak error, got: {errors2}")
+
+    def test_packager_preserves_existing_zip_on_failure_and_blocks_in_tree_output(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = _make_clean_plugin_tree(Path(tmp) / "SamplePlugin")
+
+            # Refuses to write inside a packaged plugin directory
+            _, in_tree_errors = package_fab_zip.build_fab_zip(root, root / "docs" / "self.zip")
+            self.assertTrue(any("Refusing to write" in e for e in in_tree_errors), in_tree_errors)
+
+            # Build a valid archive first
+            out_zip = Path(tmp) / "Release.zip"
+            _, ok_errors = package_fab_zip.build_fab_zip(root, out_zip)
+            self.assertEqual(ok_errors, [])
+            orig_bytes = out_zip.read_bytes()
+
+            # Break compliance and re-run packager: must fail WITHOUT deleting or corrupting existing archive
+            (root / "README.md").write_text("# Broken\n\nMIT License\n", encoding="utf-8")
+            _, fail_errors = package_fab_zip.build_fab_zip(root, out_zip)
+            self.assertTrue(fail_errors)
+            self.assertEqual(out_zip.read_bytes(), orig_bytes)
+
+    def test_real_agentdataoptics_repo_and_temp_fab_zip_pass(self) -> None:
+        errors, stats = fab_check.check_repo(_REPO_ROOT)
+        self.assertEqual(errors, [], f"Real repo failed Fab compliance: {errors}")
+        self.assertGreaterEqual(stats["source_files"], 50)
+        self.assertEqual(stats["py_files_in_content_python"], 0)
+
+        ini_text = (_REPO_ROOT / "Config" / "FilterPlugin.ini").read_text(encoding="utf-8-sig")
+        found, rules = filter_check.parse_filterplugin_rules(ini_text)
+        self.assertTrue(found)
+        for p in filter_check.REQUIRED_INCLUDED_PROBES:
+            self.assertTrue(filter_check.evaluate_path(rules, p), f"Expected included: {p}")
+        for p in filter_check.REQUIRED_EXCLUDED_PROBES:
+            self.assertFalse(filter_check.evaluate_path(rules, p), f"Expected excluded: {p}")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_zip = Path(tmp) / "AgentDataOptics_Test_Fab.zip"
+            count, zip_errors = package_fab_zip.build_fab_zip(_REPO_ROOT, out_zip)
+            self.assertEqual(zip_errors, [], f"Packaged real Fab zip failed: {zip_errors}")
+            self.assertGreaterEqual(count, 60)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

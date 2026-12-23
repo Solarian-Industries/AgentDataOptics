@@ -1,4 +1,4 @@
-// Copyright Solarian Industries LLC. MIT License.
+// Copyright 2026 Solarian Industries LLC. All Rights Reserved.
 // Zero-UHT runtime registry for optional UE plugin backends (HairStrands Groom & GeometryCache).
 // Allows standalone AgentDataOptics to ship with ZERO required non-default UE plugins while
 // dynamically loading AgentDataOpticsGroom / AgentDataOpticsGeoCache when those UE plugins are enabled.

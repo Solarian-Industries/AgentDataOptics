@@ -120,7 +120,7 @@ Run the built-in UE Automation Test suite (`AgentDataOptics.*`) inside any UE 5.
     -NullRHI -Unattended -NoSplash -NoSound -Log
 ```
 
-Run the repeatable **live hardware-RHI (D3D12) GPU test suite** (default offscreen `UnrealEditor.exe -RenderOffscreen -ExecutePythonScript=...`, or pass `--commandlet` for headless `-AllowCommandletRendering`) to exercise real GPU `RTF_RGBA32f` G-Buffers, 4-angle Mesh Optics, 8-angle full-sphere MultiComponent sweep, Modular Seam Differential attribution, multi-layer garment fit + Tailor's Cutaway PNGs, 512 px Glossy Face ROI Matcap, 4-angle polar Lumen Lookdev (+ coal/snow traps), 25° sloped-ramp Level Grounding, live Slate UMG `FWidgetRenderer` + 32:9 HUD WCAG, and real built-in Niagara VFX (`DefaultSystem` + `SimpleExplosion`):
+Run the repeatable **live hardware-RHI (D3D12) GPU test suite** (optional developer harness available in the GitHub repository at `tools/run_live_d3d12_tests.py`; not bundled in Fab packages — default offscreen `UnrealEditor.exe -RenderOffscreen -ExecutePythonScript=...`, or pass `--commandlet` for headless `-AllowCommandletRendering`) to exercise real GPU `RTF_RGBA32f` G-Buffers, 4-angle Mesh Optics, 8-angle full-sphere MultiComponent sweep, Modular Seam Differential attribution, multi-layer garment fit + Tailor's Cutaway PNGs, 512 px Glossy Face ROI Matcap, 4-angle polar Lumen Lookdev (+ coal/snow traps), 25° sloped-ramp Level Grounding, live Slate UMG `FWidgetRenderer` + 32:9 HUD WCAG, and real built-in Niagara VFX (`DefaultSystem` + `SimpleExplosion`):
 
 ```powershell
 python tools/run_live_d3d12_tests.py `
@@ -132,7 +132,7 @@ python tools/run_live_d3d12_tests.py `
 
 ## Vendoring into a Host Plugin (Zero External Dependencies)
 
-See **[docs/vendoring-guide.md](docs/vendoring-guide.md)** for the full step-by-step vendoring guide, feature-flag matrix, slice reference (`core`, `multicomp`, `garment`, `contour`, `groom`, `destructible`, `seam_diff`, `lod_pose_parity`, `nanite_optics`, `pose_integrity`, `topology_audit`, `deformation_diff`, `level_grounding`, `locomotion_vat`, `lumen_lookdev`, `umg_hud`, `niagara_vfx`), and side-by-side coexistence checklist.
+See **[docs/vendoring-guide.md](docs/vendoring-guide.md)** for the full step-by-step vendoring guide, feature-flag matrix, slice reference (`core`, `multicomp`, `garment`, `contour`, `groom`, `destructible`, `seam_diff`, `lod_pose_parity`, `nanite_optics`, `pose_integrity`, `topology_audit`, `deformation_diff`, `level_grounding`, `locomotion_vat`, `lumen_lookdev`, `umg_hud`, `niagara_vfx`), and side-by-side coexistence checklist. The optional `tools/vendor_ado.py` CLI lives in the GitHub repository (`https://github.com/Solarian-Industries/AgentDataOptics`).
 
 ```bash
 python tools/vendor_ado.py \
@@ -151,6 +151,6 @@ python tools/vendor_ado.py \
     --check
 ```
 
-## License
+---
 
-MIT License — Copyright Solarian Industries LLC.
+Copyright 2026 Solarian Industries LLC. All Rights Reserved.

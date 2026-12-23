@@ -1,4 +1,4 @@
-// Copyright Solarian Industries LLC. MIT License.
+// Copyright 2026 Solarian Industries LLC. All Rights Reserved.
 // Niagara Strand Groom (UGroomComponent) GPU VRAM readback & differential hair visibility Data Optics.
 // Accepts UPrimitiveComponent* (any UGroomComponent*) so AgentDataOpticsCore has zero link dependency
 // on HairStrandsCore when standalone; delegates to AgentDataOpticsGroom when HairStrands is enabled,

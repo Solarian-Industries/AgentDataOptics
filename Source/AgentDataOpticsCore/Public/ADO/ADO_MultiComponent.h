@@ -1,4 +1,4 @@
-// Copyright Solarian Industries LLC. MIT License.
+// Copyright 2026 Solarian Industries LLC. All Rights Reserved.
 // Multi-component pixel-owner deep Z-stack, TWO-SIDED clearance (poke-through AND hovering/floating),
 // coplanar Z-fighting (<= 0.25 mm), modular same-layer seam metrology, and fallback material detection.
 

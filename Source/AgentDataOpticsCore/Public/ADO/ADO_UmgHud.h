@@ -1,4 +1,4 @@
-// Copyright Solarian Industries LLC. MIT License.
+// Copyright 2026 Solarian Industries LLC. All Rights Reserved.
 // Pure-C++ UMG / HUD Data Optics slice (ZERO UHT macros).
 // Audits captured HUD / UI RGBA buffers (or PNG files on disk) for:
 //   - Ultrawide (e.g. 32:9 Dual-4K) centered 16:9 safe-zone leaks

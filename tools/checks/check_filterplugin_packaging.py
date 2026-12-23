@@ -1,15 +1,13 @@
 #!/usr/bin/env python3
-"""Fail when Fab/plugin packaging omits agent skills/docs or ships Python cache files.
+"""Fail when Fab/plugin packaging omits agent skills/docs or ships disallowed files.
 
 Evaluates Config/FilterPlugin.ini [FilterPlugin] rules in order using Unreal Engine's
 FileFilter semantics (last matching rule wins, '...' matches zero or more path segments)
 so later excludes or re-includes cannot silently defeat packaging invariants.
 
 Fix Config/FilterPlugin.ini [FilterPlugin] so it includes /README.md, /Skills/...,
-/AgentSkills/..., /docs/... and excludes Python caches after any /tools/... include:
-  -/tools/__pycache__/...
-  -/tools/.../__pycache__/...
-  -/tools/.../*.pyc
+/AgentSkills/..., /docs/... and excludes external license files (/LICENSE), Python
+scripts outside Content/Python/ (/tools/...), and Python caches.
 """
 
 from __future__ import annotations
@@ -35,6 +33,19 @@ REQUIRED_INCLUDED_PROBES = (
 )
 
 REQUIRED_EXCLUDED_PROBES = (
+    # Fab rejects external license/EULA/conduct files inside distributed products.
+    "LICENSE",
+    "LICENSE.md",
+    "LICENSE.txt",
+    "EULA.txt",
+    "CODE_OF_CONDUCT.md",
+    "COPYING",
+    # Fab requires all packaged Python scripts to live under Content/Python/.
+    "tools/vendor_ado.py",
+    "tools/run_live_d3d12_tests.py",
+    "tools/ue_live_d3d12_optics_suite.py",
+    "tools/package_fab_zip.py",
+    "tools/checks/check_filterplugin_packaging.py",
     "tools/__pycache__/vendor_ado.cpython-312.pyc",
     "tools/__pycache__/cache.tmp",
     "tools/vendor_ado.pyc",
@@ -152,7 +163,7 @@ def main() -> int:
         errors.append("Config/FilterPlugin.ini is missing.")
         found_section, rules = False, []
     else:
-        found_section, rules = parse_filterplugin_rules(ini_path.read_text(encoding="utf-8"))
+        found_section, rules = parse_filterplugin_rules(ini_path.read_text(encoding="utf-8-sig"))
 
     if not found_section:
         errors.append(
@@ -183,10 +194,11 @@ def main() -> int:
         )
     if leaked_caches:
         errors.append(
-            "Config/FilterPlugin.ini effectively includes Python cache files: "
+            "Config/FilterPlugin.ini effectively includes Fab-disallowed paths (external licenses, "
+            "Python scripts outside Content/Python/, or Python caches): "
             + ", ".join(leaked_caches)
-            + ". Fix: place -/tools/__pycache__/..., -/tools/.../__pycache__/..., and "
-            "-/tools/.../*.pyc after any /tools/... include rule (including tagged includes)."
+            + ". Fix: remove /LICENSE and /tools/... from [FilterPlugin] (and never package .py "
+            "files outside Content/Python/ or __pycache__/*.pyc files)."
         )
 
     for rel in REQUIRED_DISK_FILES:
@@ -205,7 +217,7 @@ def main() -> int:
 
     print(
         "OK: [FilterPlugin] effectively packages Skills, AgentSkills, docs, README "
-        "and excludes all tools Python caches."
+        "and excludes LICENSE, tools/ Python scripts, and Python caches."
     )
     return 0
 

@@ -1,4 +1,4 @@
-// Copyright Solarian Industries LLC. MIT License.
+// Copyright 2026 Solarian Industries LLC. All Rights Reserved.
 // Pure-C++ Skeletal Pose Integrity, MetaHuman Whole-Rig Head/Body Drift, UAF Editor Pose,
 // and Bone Stretch Metrology + Stock-UE-5.9 AutoFix implementation (ZERO UHT macros, ZERO extra plugin deps).
 

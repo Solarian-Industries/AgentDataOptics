@@ -1,4 +1,4 @@
-// Copyright Solarian Industries LLC. MIT License.
+// Copyright 2026 Solarian Industries LLC. All Rights Reserved.
 // Optional LoadingPhase=None adapter module for Unreal Engine's built-in HairStrands plugin.
 // Dynamically loaded by AgentDataOpticsEditor ONLY when HairStrands is enabled in the project.
 

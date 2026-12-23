@@ -1,4 +1,4 @@
-// Copyright Solarian Industries LLC. MIT License.
+// Copyright 2026 Solarian Industries LLC. All Rights Reserved.
 // Whole-silhouette cross-section contour peaks, bilateral depth/normal symmetry,
 // TRUE 3D mirrored-surface vertex symmetry, Face Laplacian surface lumpiness,
 // and tight 512px Face ROI Glossy Matcap strip.

@@ -1,4 +1,4 @@
-// Copyright Solarian Industries LLC. MIT License.
+// Copyright 2026 Solarian Industries LLC. All Rights Reserved.
 // UE 5.9 RHI CPU-accessibility guards, material fallback/BaseColor optics,
 // persistent batched GPU RHI capture session (with deterministic -NullRHI software rasterizer),
 // and full-detail VT-converged showcase screenshot capture.

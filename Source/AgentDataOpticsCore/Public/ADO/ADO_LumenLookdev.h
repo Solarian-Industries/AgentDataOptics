@@ -1,4 +1,4 @@
-// Copyright Solarian Industries LLC. MIT License.
+// Copyright 2026 Solarian Industries LLC. All Rights Reserved.
 // Pure-C++ Lumen / Substrate Lookdev Data Optics slice (ZERO UHT macros).
 // Audits float32 BaseColor, WorldNormal, and SceneColorHDR buffers for Lumen coal/snow
 // albedo bounds, HDR highlight clipping, crushed blacks, and grazing-angle Fresnel glare.
