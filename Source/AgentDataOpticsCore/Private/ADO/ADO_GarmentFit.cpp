@@ -1315,36 +1315,50 @@ namespace ADO_NS
 			return Report;
 		}
 
+		bool bMissingSkelClothInteractor = false;
 		if (ClothWorld)
 		{
-			for (int32 s = 0; s < SafeSteps; ++s)
+			if (SkelCloth && SafeSteps > 0 && SkelCloth->GetClothingSimulationInteractor() == nullptr)
 			{
-				if (SkelCloth)
+				// Never silently report SafeSteps simulated when no active ClothingSimulationInteractor exists!
+				bMissingSkelClothInteractor = true;
+				Report.SimulatedSubsteps = 0;
+			}
+			else
+			{
+				int32 ExecutedSubsteps = 0;
+				for (int32 s = 0; s < SafeSteps; ++s)
 				{
-					// Only tick clothing when an active ClothingSimulationInteractor exists; never call
-					// TickComponent() on a USkeletalMeshComponent here, which would advance & leak animation pose!
-					if (SkelCloth->GetClothingSimulationInteractor() != nullptr)
+					if (SkelCloth)
 					{
+						// Only tick clothing when an active ClothingSimulationInteractor exists; never call
+						// TickComponent() on a USkeletalMeshComponent here, which would advance & leak animation pose!
+						if (SkelCloth->GetClothingSimulationInteractor() == nullptr)
+						{
+							bMissingSkelClothInteractor = true;
+							break;
+						}
 						SkelCloth->TickClothing(SafeDt, SkelCloth->ClothTickFunction);
 						SkelCloth->WaitForExistingParallelClothSimulation_GameThread();
 						SkelCloth->MarkRenderDynamicDataDirty();
 					}
+					else
+					{
+						ClothComponent->TickComponent(SafeDt, LEVELTICK_All, nullptr);
+						ClothComponent->MarkRenderDynamicDataDirty();
+					}
+					++ExecutedSubsteps;
+					ClothWorld->SendAllEndOfFrameUpdates();
 				}
-				else
+				// Ensure any async ChaosClothComponent simulation task completes before readback
+				if (!SkelCloth && ExecutedSubsteps > 0)
 				{
-					ClothComponent->TickComponent(SafeDt, LEVELTICK_All, nullptr);
-					ClothComponent->MarkRenderDynamicDataDirty();
+					ClothComponent->TickComponent(0.0f, LEVELTICK_All, nullptr);
+					ClothWorld->SendAllEndOfFrameUpdates();
 				}
-				ClothWorld->SendAllEndOfFrameUpdates();
+				FlushRenderingCommands();
+				Report.SimulatedSubsteps = ExecutedSubsteps;
 			}
-			// Ensure any async ChaosClothComponent simulation task completes before readback
-			if (!SkelCloth && SafeSteps > 0)
-			{
-				ClothComponent->TickComponent(0.0f, LEVELTICK_All, nullptr);
-				ClothWorld->SendAllEndOfFrameUpdates();
-			}
-			FlushRenderingCommands();
-			Report.SimulatedSubsteps = SafeSteps;
 		}
 
 		const FGarmentFitReport PostFit = RunGarmentFitDataOptics(BodyComponent, ClothComponent);
@@ -1379,7 +1393,8 @@ namespace ADO_NS
 		}
 
 		Report.bDetectedColliderInflationHover = (Report.SupportZoneClearanceDeltaMm > MaxAllowedInflationHoverDeltaMm);
-		Report.bDetectedFrozenRigidCloth = (Report.SimulatedSubsteps > 0 && bHasPreSkirt && Report.FreeDrapeSagDeltaMm < MinExpectedFreeDrapeSagMm);
+		Report.bDetectedFrozenRigidCloth = bMissingSkelClothInteractor ||
+			(Report.SimulatedSubsteps > 0 && bHasPreSkirt && Report.FreeDrapeSagDeltaMm < MinExpectedFreeDrapeSagMm);
 
 		if (Report.bDetectedColliderInflationHover)
 		{
@@ -1398,9 +1413,10 @@ namespace ADO_NS
 		}
 
 		Report.SummaryLog = FString::Printf(
-			TEXT("[AgentDataOptics — ClothSettle] %s (%d substeps) | Verdict=%s (%s) | SupportP50: %.1fmm -> %.1fmm (Delta=%+.1fmm) | SkirtSag=%.2fmm"),
+			TEXT("[AgentDataOptics — ClothSettle] %s (%d substeps%s) | Verdict=%s (%s) | SupportP50: %.1fmm -> %.1fmm (Delta=%+.1fmm) | SkirtSag=%.2fmm"),
 			*Report.ClothComponentName,
 			Report.SimulatedSubsteps,
+			bMissingSkelClothInteractor ? TEXT(", no ClothingSimulationInteractor") : TEXT(""),
 			Report.bPassed ? TEXT("PASS") : TEXT("FAIL"),
 			*Report.FailureCode,
 			Report.PreSimSupportClearanceP50Mm,

@@ -1490,6 +1490,92 @@ bool FADOBugHuntRegressionsTest::RunTest(const FString& Parameters)
 	TestTrue(TEXT("Read-only usage check flags UMaterial missing MATUSAGE_SkeletalMesh"), bFlaggedMissingUsage);
 	TestFalse(TEXT("Read-only usage check did NOT mutate UMaterial's MATUSAGE_SkeletalMesh flag"), UnflaggedMat->GetUsageByFlag(MATUSAGE_SkeletalMesh));
 
+	// 5b. ClassifyComponentLayerRank matches modular skin followers on whole tokens (never mislabeling Leggings/Armour/Armband/Charm)
+	{
+		USkeletalMeshComponent* LeaderBody = NewObject<USkeletalMeshComponent>(SkelHost, TEXT("BodyMesh"));
+		USkeletalMeshComponent* LeftArmSkin = NewObject<USkeletalMeshComponent>(SkelHost, TEXT("SK_LeftArm"));
+		LeftArmSkin->SetLeaderPoseComponent(LeaderBody);
+		USkeletalMeshComponent* MetaLegsSkin = NewObject<USkeletalMeshComponent>(SkelHost, TEXT("MetaHuman_Legs"));
+		MetaLegsSkin->SetLeaderPoseComponent(LeaderBody);
+		USkeletalMeshComponent* LeggingsGarment = NewObject<USkeletalMeshComponent>(SkelHost, TEXT("SK_Leggings_01"));
+		LeggingsGarment->SetLeaderPoseComponent(LeaderBody);
+		USkeletalMeshComponent* ArmourGarment = NewObject<USkeletalMeshComponent>(SkelHost, TEXT("SK_Armour_Chest"));
+		ArmourGarment->SetLeaderPoseComponent(LeaderBody);
+		USkeletalMeshComponent* CharmGarment = NewObject<USkeletalMeshComponent>(SkelHost, TEXT("SK_Charm_01"));
+		CharmGarment->SetLeaderPoseComponent(LeaderBody);
+		USkeletalMeshComponent* HoodieGarment = NewObject<USkeletalMeshComponent>(SkelHost, TEXT("SK_Hoodie_01"));
+		HoodieGarment->SetLeaderPoseComponent(LeaderBody);
+		USkeletalMeshComponent* BriefsGarment = NewObject<USkeletalMeshComponent>(SkelHost, TEXT("SK_Briefs_01"));
+		BriefsGarment->SetLeaderPoseComponent(LeaderBody);
+		USkeletalMeshComponent* SocksGarment = NewObject<USkeletalMeshComponent>(SkelHost, TEXT("SK_Socks_01"));
+		SocksGarment->SetLeaderPoseComponent(LeaderBody);
+		USkeletalMeshComponent* EyeSocketComp = NewObject<USkeletalMeshComponent>(SkelHost, TEXT("EyeSocket"));
+
+		TestEqual(TEXT("BodyMesh classified as skin rank 0"), ADO_NS::ClassifyComponentLayerRank(LeaderBody), 0);
+		TestEqual(TEXT("SK_LeftArm follower classified as skin rank 0"), ADO_NS::ClassifyComponentLayerRank(LeftArmSkin), 0);
+		TestEqual(TEXT("MetaHuman_Legs follower classified as skin rank 0"), ADO_NS::ClassifyComponentLayerRank(MetaLegsSkin), 0);
+		TestEqual(TEXT("SK_Leggings_01 classified as outer garment rank 2"), ADO_NS::ClassifyComponentLayerRank(LeggingsGarment), 2);
+		TestEqual(TEXT("SK_Armour_Chest classified as armor rank 3"), ADO_NS::ClassifyComponentLayerRank(ArmourGarment), 3);
+		TestEqual(TEXT("SK_Charm_01 follower falls through to garment rank 2 (not substring 'arm')"), ADO_NS::ClassifyComponentLayerRank(CharmGarment), 2);
+		TestEqual(TEXT("SK_Hoodie_01 classified as outer garment rank 2 (not 'hood' rank 3)"), ADO_NS::ClassifyComponentLayerRank(HoodieGarment), 2);
+		TestEqual(TEXT("SK_Briefs_01 classified as inner layer rank 1"), ADO_NS::ClassifyComponentLayerRank(BriefsGarment), 1);
+		TestEqual(TEXT("SK_Socks_01 classified as garment rank 2"), ADO_NS::ClassifyComponentLayerRank(SocksGarment), 2);
+		TestEqual(TEXT("EyeSocket stays rank 0 (not substring 'sock')"), ADO_NS::ClassifyComponentLayerRank(EyeSocketComp), 0);
+	}
+
+	// 5c. RunClothSettleDeltaOptics fails closed with FROZEN_RIGID_CLOTH_SIM & 0 substeps when USkeletalMeshComponent has no cloth interactor
+	{
+		USkeletalMeshComponent* NoClothSkelComp = NewObject<USkeletalMeshComponent>(SkelHost, TEXT("NoClothSkelComp"));
+		NoClothSkelComp->RegisterComponent();
+		const FADOClothSettleDeltaReport MissingInteractorRep = Sub->RunClothSettleDeltaOptics(OriginBase, NoClothSkelComp, 5);
+		TestFalse(TEXT("USkeletalMeshComponent with no cloth interactor fails ClothSettle when substeps > 0"), MissingInteractorRep.bPassed);
+		TestEqual(TEXT("Missing cloth interactor reports 0 simulated substeps"), MissingInteractorRep.SimulatedSubsteps, 0);
+		TestTrue(TEXT("Missing cloth interactor flags bDetectedFrozenRigidCloth"), MissingInteractorRep.bDetectedFrozenRigidCloth);
+		TestEqual(TEXT("Missing cloth interactor failure code"), MissingInteractorRep.FailureCode, FString(TEXT("FROZEN_RIGID_CLOTH_SIM")));
+	}
+
+	// 5d. CompareMeshSurfaceDeformationOptics detects flipped triangles on reindexed planar meshes with identical vertex count
+	{
+		auto MakePlanarSheet = [&](const TCHAR* Name, bool bReverseWinding) -> UDynamicMeshComponent*
+		{
+			AActor* SheetAct = World->SpawnActor<AActor>();
+			UDynamicMeshComponent* Comp = NewObject<UDynamicMeshComponent>(SheetAct, Name);
+			SheetAct->SetRootComponent(Comp);
+			Comp->RegisterComponent();
+			Comp->SetMaterial(0, LoadObject<UMaterialInterface>(nullptr, TEXT("/Engine/BasicShapes/BasicShapeMaterial.BasicShapeMaterial")));
+			UE::Geometry::FDynamicMesh3 Mesh;
+			Mesh.EnableVertexNormals(FVector3f(0.0f, 0.0f, 1.0f));
+			const int32 V0 = Mesh.AppendVertex(FVector3d(0.0, 0.0, 0.0));
+			const int32 V1 = Mesh.AppendVertex(FVector3d(20.0, 0.0, 0.0));
+			const int32 V2 = Mesh.AppendVertex(FVector3d(20.0, 20.0, 0.0));
+			const int32 V3 = Mesh.AppendVertex(FVector3d(0.0, 20.0, 0.0));
+			// Keep uniform vertex normals (+Z) on both meshes so fold detection relies on baseline face winding!
+			for (int32 V : { V0, V1, V2, V3 })
+			{
+				Mesh.SetVertexNormal(V, FVector3f(0.0f, 0.0f, 1.0f));
+			}
+			if (!bReverseWinding)
+			{
+				Mesh.AppendTriangle(V0, V2, V1);
+				Mesh.AppendTriangle(V0, V3, V2);
+			}
+			else
+			{
+				Mesh.AppendTriangle(V0, V1, V2);
+				Mesh.AppendTriangle(V0, V2, V3);
+			}
+			Comp->SetMesh(MoveTemp(Mesh));
+			return Comp;
+		};
+		UDynamicMeshComponent* BaseSheet = MakePlanarSheet(TEXT("ReindexBaseSheet"), false);
+		UDynamicMeshComponent* FlippedSheet = MakePlanarSheet(TEXT("ReindexFlippedSheet"), true);
+		const FADOSurfaceDeformationDiffReport ReindexFlipRep = Sub->CompareMeshSurfaceDeformationOptics(
+			BaseSheet, FlippedSheet, FVector::ZeroVector, 0.0f, 5.0f, 0.0f, 128, TEXT(""));
+		TestTrue(TEXT("Reindexed planar mesh with same vertex count detects flipped triangles"),
+			ReindexFlipRep.FoldedOrDegenerateTriangleCount >= 2);
+		TestFalse(TEXT("Reindexed planar mesh with flipped triangles fails deformation diff"), ReindexFlipRep.bPassed);
+	}
+
 	// 6. RunMeshFourAngleDataOptics must fail closed (never PASS) on null target
 	const FADOFourAngleMeshReport NullFourRep = Sub->RunMeshFourAngleDataOptics(nullptr, FVector::ZeroVector);
 	TestFalse(TEXT("Null target fails FourAngleMesh"), NullFourRep.bPassed);
@@ -2650,16 +2736,66 @@ bool FADOLumenCardSharingCpdAndHazardsTest::RunTest(const FString& Parameters)
 		TestFalse(TEXT("AutoFix rejects ULightComponent* target instead of mutating whole world"), LightAutoFix.bSuccess);
 		TestEqual(TEXT("AutoFix on ULightComponent* modifies 0 materials"), LightAutoFix.FixedMaterialCount, 0);
 
-		// Verify PPV bOverride_LumenRayLightingMode = HitLighting activates bLumenHitLightingActive even when LightingMode CVar == 0
+		// Verify local (bUnbound == false) PPV does NOT flip whole-world HitLighting or MegaLights,
+		// while unbound PPVs honor Priority (higher-priority SurfaceCache overrides lower-priority HitLighting).
 		ScopedHwrt.OverrideInt(TEXT("r.Lumen.HardwareRayTracing.LightingMode"), 0);
+		APostProcessVolume* LocalPpv = World->SpawnActor<APostProcessVolume>();
+		LocalPpv->bEnabled = true;
+		LocalPpv->bUnbound = false;
+		LocalPpv->Priority = 100.0f;
+		LocalPpv->Settings.bOverride_LumenRayLightingMode = true;
+		LocalPpv->Settings.LumenRayLightingMode = ELumenRayLightingModeOverride::HitLighting;
+		LocalPpv->Settings.bOverride_bMegaLights = true;
+		LocalPpv->Settings.bMegaLights = true;
+		const FADOLumenLightingHazardsReport LocalPpvRep = Sub->AuditLumenAndRayTracingSceneHazards(World);
+		TestFalse(TEXT("Local bounded PPV does not globally activate bLumenHitLightingActive for whole-world audit"),
+			LocalPpvRep.bLumenHitLightingActive);
+		TestEqual(TEXT("Local bounded PPV does not globally suppress classic RT capsule leak via MegaLights"),
+			LocalPpvRep.RtShadowCapsuleLeakLightCount, 1);
+
+		// Verify collisionless/empty bounded PPV (EncompassesPoint sets Dist=-1) does not match single-target audits either
+		const FADOLumenLightingHazardsReport LocalSingleLightRep = Sub->AuditLumenAndRayTracingSceneHazards(SpotComp);
+		TestFalse(TEXT("Unbuilt bounded PPV does not activate bLumenHitLightingActive for single-light audit"),
+			LocalSingleLightRep.bLumenHitLightingActive);
+		TestEqual(TEXT("Unbuilt bounded PPV does not suppress classic RT capsule leak for single-light audit"),
+			LocalSingleLightRep.RtShadowCapsuleLeakLightCount, 1);
+
+		// Verify unbound PPV bOverride_LumenRayLightingMode = HitLighting activates bLumenHitLightingActive when LightingMode CVar == 0
 		APostProcessVolume* HitLightingPpv = World->SpawnActor<APostProcessVolume>();
 		HitLightingPpv->bEnabled = true;
 		HitLightingPpv->bUnbound = true;
+		HitLightingPpv->Priority = 1.0f;
 		HitLightingPpv->Settings.bOverride_LumenRayLightingMode = true;
 		HitLightingPpv->Settings.LumenRayLightingMode = ELumenRayLightingModeOverride::HitLighting;
 		const FADOLumenLightingHazardsReport PpvHitLightRep = Sub->AuditLumenAndRayTracingSceneHazards(World);
-		TestTrue(TEXT("PPV HitLighting override activates bLumenHitLightingActive when CVar LightingMode==0"),
+		TestTrue(TEXT("Unbound PPV HitLighting override activates bLumenHitLightingActive when CVar LightingMode==0"),
 			PpvHitLightRep.bLumenHitLightingActive && PpvHitLightRep.bHwrtMaskedRefractionPhantomRayRisk);
+
+		// Verify higher-priority unbound PPV setting SurfaceCache overrides lower-priority HitLighting PPV
+		APostProcessVolume* SurfaceCachePpv = World->SpawnActor<APostProcessVolume>();
+		SurfaceCachePpv->bEnabled = true;
+		SurfaceCachePpv->bUnbound = true;
+		SurfaceCachePpv->Priority = 10.0f;
+		SurfaceCachePpv->Settings.bOverride_LumenRayLightingMode = true;
+		SurfaceCachePpv->Settings.LumenRayLightingMode = ELumenRayLightingModeOverride::SurfaceCache;
+		const FADOLumenLightingHazardsReport SurfaceCacheOverrideRep = Sub->AuditLumenAndRayTracingSceneHazards(World);
+		TestFalse(TEXT("Higher-priority unbound SurfaceCache PPV overrides lower-priority HitLighting PPV"),
+			SurfaceCacheOverrideRep.bLumenHitLightingActive);
+
+		// Verify CVar MaxRefractionBounces > 0 is NOT suppressed by an unbound PPV setting LumenMaxRefractionBounces = 0,
+		// and equal-priority Default PPV wins conservatively over SurfaceCache when CVar LightingMode > 0.
+		ScopedHwrt.OverrideInt(TEXT("r.Lumen.HardwareRayTracing.LightingMode"), 2);
+		APostProcessVolume* DefaultModePpv = World->SpawnActor<APostProcessVolume>();
+		DefaultModePpv->bEnabled = true;
+		DefaultModePpv->bUnbound = true;
+		DefaultModePpv->Priority = 10.0f;
+		DefaultModePpv->Settings.bOverride_LumenRayLightingMode = true;
+		DefaultModePpv->Settings.LumenRayLightingMode = ELumenRayLightingModeOverride::Default;
+		DefaultModePpv->Settings.bOverride_LumenMaxRefractionBounces = true;
+		DefaultModePpv->Settings.LumenMaxRefractionBounces = 0;
+		const FADOLumenLightingHazardsReport EqualPrioRefractionRep = Sub->AuditLumenAndRayTracingSceneHazards(World);
+		TestTrue(TEXT("Equal-priority Default PPV stays deterministic/conservative when CVar LightingMode > 0 and CVar MaxRefractionBounces > 0 ignores PPV 0"),
+			EqualPrioRefractionRep.bLumenHitLightingActive && EqualPrioRefractionRep.bHwrtMaskedRefractionPhantomRayRisk);
 	}
 
 	// 3. Verify RunLumenLookdevDataOptics detects UE-350323 negative NoV (dot(N, V) < -0.02) on extreme-normal chrome sphere

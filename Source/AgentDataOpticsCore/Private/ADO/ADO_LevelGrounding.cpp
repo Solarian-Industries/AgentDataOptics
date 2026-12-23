@@ -331,6 +331,7 @@ namespace ADO_NS
 				FCollisionQueryParams StepParams = QueryParams;
 				double CurZ = StartZ;
 				int32 HiddenSkipBudget = 32;
+				int32 PenetrationSkipBudget = 128;
 				for (int32 StepIter = 0; StepIter < 24 && CurZ > EndZ + 0.5; ++StepIter)
 				{
 					FHitResult Hit;
@@ -388,10 +389,17 @@ namespace ADO_NS
 						{
 							// Component extends to or below Pt.Z (e.g. single-mesh room/building with both roof and floor,
 							// or deeply buried solid floor): do NOT ignore HitComp or we will fall straight through its floor!
-							// Step downward past the penetrating slab (jumping toward Pt.Z + 0.5 when well above the footprint).
-							if (CurZ > Pt.Z + 5.5)
+							// Step downward in fixed 5 cm increments with a dedicated penetration-exit budget so thick roofs
+							// exit cleanly without leaping past intermediate floors inside the same mesh.
+							if (PenetrationSkipBudget > 0)
 							{
-								CurZ = FMath::Max(Pt.Z + 0.5, CurZ - FMath::Max(5.0, (CurZ - Pt.Z) * 0.35));
+								--PenetrationSkipBudget;
+								--StepIter;
+								CurZ -= 5.0;
+							}
+							else if (CurZ > Pt.Z + 5.5)
+							{
+								CurZ = Pt.Z + 0.5;
 							}
 							else
 							{

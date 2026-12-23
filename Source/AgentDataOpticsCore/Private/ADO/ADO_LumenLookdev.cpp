@@ -1537,34 +1537,120 @@ namespace ADO_NS
 			? SingleComp->GetName()
 			: (SingleLight ? SingleLight->GetName() : (SingleSkyLight ? SingleSkyLight->GetName() : (SingleActor ? SingleActor->GetName() : World->GetName())));
 
+		// Compute target spatial bounds so local (bUnbound == false) PostProcessVolumes only affect targets they encompass.
+		bool bHasTargetBounds = false;
+		FVector TargetBoundsCenter = FVector::ZeroVector;
+		float TargetBoundsRadius = 0.0f;
+		if (SingleComp)
+		{
+			bHasTargetBounds = true;
+			TargetBoundsCenter = SingleComp->Bounds.Origin;
+			TargetBoundsRadius = static_cast<float>(SingleComp->Bounds.SphereRadius);
+		}
+		else if (SingleLight)
+		{
+			bHasTargetBounds = true;
+			TargetBoundsCenter = SingleLight->GetComponentLocation();
+		}
+		else if (SingleSkyLight)
+		{
+			bHasTargetBounds = true;
+			TargetBoundsCenter = SingleSkyLight->GetComponentLocation();
+		}
+		else if (SingleActor && !Cast<APostProcessVolume>(SingleActor))
+		{
+			FVector Origin = FVector::ZeroVector;
+			FVector Extent = FVector::ZeroVector;
+			SingleActor->GetActorBounds(/*bOnlyCollidingComponents=*/false, Origin, Extent);
+			bHasTargetBounds = true;
+			if (!Extent.IsNearlyZero())
+			{
+				TargetBoundsCenter = Origin;
+				TargetBoundsRadius = static_cast<float>(Extent.Size());
+			}
+			else
+			{
+				TargetBoundsCenter = SingleActor->GetActorLocation();
+			}
+		}
+
 		// Check PostProcessVolumes in world for LumenMaxRefractionBounces > 0, LumenRayLightingMode HitLighting overrides,
 		// MegaLights PPV overrides, and UE-327117 Local Exposure PreExposure swings.
 		const APostProcessVolume* SinglePpv = Cast<APostProcessVolume>(SingleActor);
 		const bool bAuditAllWorldPpvs = bIsWholeWorldTarget;
-		bool bPpvEnablesHitLighting = false;
+		bool bHasPpvRefractionBouncesOverride = false;
+		int32 PpvRefractionBouncesValue = EffectiveMaxRefractionBounces;
+		float BestRefractionBouncesPpvPriority = -FLT_MAX;
+		bool bHasPpvHitLightingOverride = false;
+		ELumenRayLightingModeOverride PpvHitLightingMode = ELumenRayLightingModeOverride::Default;
+		float BestHitLightingPpvPriority = -FLT_MAX;
 		bool bHasPpvMegaLightsOverride = false;
 		bool bPpvMegaLightsValue = false;
 		float BestMegaLightsPpvPriority = -FLT_MAX;
 		for (TActorIterator<APostProcessVolume> It(World); It; ++It)
 		{
-			const APostProcessVolume* PPV = *It;
+			APostProcessVolume* PPV = *It;
 			if (!PPV || !PPV->GetProperties().bIsEnabled || PPV->BlendWeight <= KINDA_SMALL_NUMBER) continue;
 			const FPostProcessSettings& S = PPV->Settings;
-			if (S.bOverride_LumenMaxRefractionBounces && S.LumenMaxRefractionBounces > EffectiveMaxRefractionBounces)
+
+			bool bPpvAppliesToRenderScope = false;
+			if (SinglePpv != nullptr)
 			{
-				EffectiveMaxRefractionBounces = S.LumenMaxRefractionBounces;
+				bPpvAppliesToRenderScope = (PPV == SinglePpv || PPV->bUnbound != 0);
 			}
-			if (S.bOverride_LumenRayLightingMode &&
-				(S.LumenRayLightingMode == ELumenRayLightingModeOverride::HitLighting ||
-				 S.LumenRayLightingMode == ELumenRayLightingModeOverride::HitLightingForReflections))
+			else if (bIsWholeWorldTarget)
 			{
-				bPpvEnablesHitLighting = true;
+				bPpvAppliesToRenderScope = (PPV->bUnbound != 0);
 			}
-			if (S.bOverride_bMegaLights && (!bHasPpvMegaLightsOverride || PPV->Priority >= BestMegaLightsPpvPriority))
+			else if (PPV->bUnbound != 0)
 			{
-				bHasPpvMegaLightsOverride = true;
-				bPpvMegaLightsValue = (S.bMegaLights != 0);
-				BestMegaLightsPpvPriority = PPV->Priority;
+				bPpvAppliesToRenderScope = true;
+			}
+			else if (bHasTargetBounds)
+			{
+				// UE 5.9 AVolume::EncompassesPoint writes -1.0f when the volume has no collision/brush geometry
+				// (see World.cpp DistanceToPoint >= 0 guard), so require DistToPpv >= 0.0f before checking BlendRadius.
+				float DistToPpv = -1.0f;
+				bPpvAppliesToRenderScope =
+					PPV->EncompassesPoint(TargetBoundsCenter, TargetBoundsRadius, &DistToPpv) ||
+					(DistToPpv >= 0.0f && PPV->BlendRadius > 0.0f && DistToPpv < TargetBoundsRadius + PPV->BlendRadius);
+			}
+
+			if (bPpvAppliesToRenderScope)
+			{
+				if (S.bOverride_LumenMaxRefractionBounces &&
+					(!bHasPpvRefractionBouncesOverride ||
+					 PPV->Priority > BestRefractionBouncesPpvPriority ||
+					 (PPV->Priority == BestRefractionBouncesPpvPriority && S.LumenMaxRefractionBounces > PpvRefractionBouncesValue)))
+				{
+					bHasPpvRefractionBouncesOverride = true;
+					PpvRefractionBouncesValue = S.LumenMaxRefractionBounces;
+					BestRefractionBouncesPpvPriority = PPV->Priority;
+				}
+				if (S.bOverride_LumenRayLightingMode)
+				{
+					const bool bThisPpvEnablesHitLighting =
+						(S.LumenRayLightingMode == ELumenRayLightingModeOverride::HitLighting ||
+						 S.LumenRayLightingMode == ELumenRayLightingModeOverride::HitLightingForReflections ||
+						 (S.LumenRayLightingMode == ELumenRayLightingModeOverride::Default && HwrtLightingMode > 0));
+					if (!bHasPpvHitLightingOverride ||
+						PPV->Priority > BestHitLightingPpvPriority ||
+						(PPV->Priority == BestHitLightingPpvPriority && bThisPpvEnablesHitLighting))
+					{
+						bHasPpvHitLightingOverride = true;
+						PpvHitLightingMode = S.LumenRayLightingMode;
+						BestHitLightingPpvPriority = PPV->Priority;
+					}
+				}
+				if (S.bOverride_bMegaLights &&
+					(!bHasPpvMegaLightsOverride ||
+					 PPV->Priority > BestMegaLightsPpvPriority ||
+					 (PPV->Priority == BestMegaLightsPpvPriority && S.bMegaLights == 0)))
+				{
+					bHasPpvMegaLightsOverride = true;
+					bPpvMegaLightsValue = (S.bMegaLights != 0);
+					BestMegaLightsPpvPriority = PPV->Priority;
+				}
 			}
 
 			// Scope Local Exposure PPV reporting to full-world audits or when the caller explicitly targeted this PPV.
@@ -1601,7 +1687,25 @@ namespace ADO_NS
 			}
 		}
 
-		Report.bLumenHitLightingActive = (bLumenHwrt && bHitLightingAllowed && (HwrtLightingMode > 0 || bPpvEnablesHitLighting));
+		// Match UE 5.9 LumenReflections::GetMaxRefractionBounces: PPV only applies when the CVar is <= 0.
+		if (EffectiveMaxRefractionBounces <= 0 && bHasPpvRefractionBouncesOverride)
+		{
+			EffectiveMaxRefractionBounces = PpvRefractionBouncesValue;
+		}
+		bool bEffectiveHitLightingMode = (HwrtLightingMode > 0);
+		if (bHasPpvHitLightingOverride)
+		{
+			if (PpvHitLightingMode == ELumenRayLightingModeOverride::SurfaceCache)
+			{
+				bEffectiveHitLightingMode = false;
+			}
+			else if (PpvHitLightingMode == ELumenRayLightingModeOverride::HitLighting ||
+					 PpvHitLightingMode == ELumenRayLightingModeOverride::HitLightingForReflections)
+			{
+				bEffectiveHitLightingMode = true;
+			}
+		}
+		Report.bLumenHitLightingActive = (bLumenHwrt && bHitLightingAllowed && bEffectiveHitLightingMode);
 		const bool bMegaLightsActive = bMegaLightsSupported && bMegaLightsAllowed &&
 			(bHasPpvMegaLightsOverride ? bPpvMegaLightsValue : bMegaLightsProjectEnabled);
 

@@ -306,11 +306,33 @@ namespace ADO_NS
 			}
 		}
 
-		// Build baseline spatial point cloud before triangle fold evaluation so non-matching / subdivided
-		// meshes (including planar sheets with uniform vertex normals) can still verify winding against baseline normals.
+		// Build baseline spatial point cloud before triangle fold evaluation whenever any triangle cannot be
+		// matched 1:1 by exact triplet & active baseline vertex mask (non-matching, subdivided, or reindexed
+		// same-vertex-count meshes — including planar sheets with uniform deformed vertex normals).
+		bool bAllTrisMatchBaseExact = bExactMatch && bExactTriTopology;
+		if (bAllTrisMatchBaseExact)
+		{
+			for (int32 t = 0; t + 2 < DefGeom->Indices.Num(); t += 3)
+			{
+				const int32 I0 = static_cast<int32>(DefGeom->Indices[t]);
+				const int32 I1 = static_cast<int32>(DefGeom->Indices[t + 1]);
+				const int32 I2 = static_cast<int32>(DefGeom->Indices[t + 2]);
+				if (static_cast<int32>(BaseGeom->Indices[t]) != I0 ||
+					static_cast<int32>(BaseGeom->Indices[t + 1]) != I1 ||
+					static_cast<int32>(BaseGeom->Indices[t + 2]) != I2 ||
+					(BaseGeom->ValidSectionVertexMask.IsValidIndex(I0) && !BaseGeom->ValidSectionVertexMask[I0]) ||
+					(BaseGeom->ValidSectionVertexMask.IsValidIndex(I1) && !BaseGeom->ValidSectionVertexMask[I1]) ||
+					(BaseGeom->ValidSectionVertexMask.IsValidIndex(I2) && !BaseGeom->ValidSectionVertexMask[I2]))
+				{
+					bAllTrisMatchBaseExact = false;
+					break;
+				}
+			}
+		}
+
 		DeformationDiffInternal::FSpatialPointCloud BaseCloud;
 		bool bBaseNormalsConsistentWithFaces = false;
-		if (!bExactMatch)
+		if (!bAllTrisMatchBaseExact)
 		{
 			FBox BaseBox(ForceInit);
 			TArray<FVector> ValidBasePos;

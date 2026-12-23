@@ -161,9 +161,91 @@ namespace ADO_NS
 		}
 	}
 
+	namespace RhiGuardsInternal
+	{
+		static void ExtractIdentifierTokens(const FString& InName, TArray<FString>& OutTokens)
+		{
+			OutTokens.Reset();
+			FString Current;
+			for (int32 i = 0; i < InName.Len(); ++i)
+			{
+				const TCHAR Ch = InName[i];
+				if (!FChar::IsAlpha(Ch))
+				{
+					if (!Current.IsEmpty())
+					{
+						OutTokens.Add(MoveTemp(Current));
+						Current.Reset();
+					}
+					continue;
+				}
+				const bool bUpper = FChar::IsUpper(Ch);
+				if (bUpper && !Current.IsEmpty())
+				{
+					const bool bPrevLower = (i > 0 && FChar::IsLower(InName[i - 1]));
+					const bool bNextLower = (i + 1 < InName.Len() && FChar::IsLower(InName[i + 1]));
+					if (bPrevLower || bNextLower)
+					{
+						OutTokens.Add(MoveTemp(Current));
+						Current.Reset();
+					}
+				}
+				Current.AppendChar(FChar::ToLower(Ch));
+			}
+			if (!Current.IsEmpty())
+			{
+				OutTokens.Add(MoveTemp(Current));
+			}
+		}
+
+		static bool HasAnyIdentifierToken(const TArray<FString>& Tokens, std::initializer_list<const TCHAR*> Candidates)
+		{
+			for (const FString& Tok : Tokens)
+			{
+				for (const TCHAR* Cand : Candidates)
+				{
+					if (Tok.Equals(Cand, ESearchCase::CaseSensitive))
+					{
+						return true;
+					}
+				}
+			}
+			return false;
+		}
+
+		static bool ArrayStructPropertyContainsMaterialSlotName(const UObject* Obj, const TCHAR* ArrayPropName, FName TargetSlotName)
+		{
+			if (!Obj || !Obj->GetClass() || TargetSlotName.IsNone())
+			{
+				return false;
+			}
+			const FArrayProperty* ArrayProp = CastField<FArrayProperty>(Obj->GetClass()->FindPropertyByName(ArrayPropName));
+			const FStructProperty* ElemStructProp = ArrayProp ? CastField<FStructProperty>(ArrayProp->Inner) : nullptr;
+			const FNameProperty* SlotNameProp = (ElemStructProp && ElemStructProp->Struct)
+				? CastField<FNameProperty>(ElemStructProp->Struct->FindPropertyByName(TEXT("MaterialSlotName")))
+				: nullptr;
+			if (!ArrayProp || !ElemStructProp || !SlotNameProp)
+			{
+				return false;
+			}
+			FScriptArrayHelper ArrayHelper(ArrayProp, ArrayProp->ContainerPtrToValuePtr<void>(Obj));
+			for (int32 Idx = 0; Idx < ArrayHelper.Num(); ++Idx)
+			{
+				const void* ElemPtr = ArrayHelper.GetRawPtr(Idx);
+				if (ElemPtr && SlotNameProp->GetPropertyValue_InContainer(ElemPtr) == TargetSlotName)
+				{
+					return true;
+				}
+			}
+			return false;
+		}
+	}
+
 	bool IsStaticMeshTangentsCPUAccessible(const FStaticMeshVertexBuffer& SMVB, uint32 ExpectedVerts)
 	{
-		const bool bCpuRetained = ((GIsEditor || IsRunningCommandlet()) && !FPlatformProperties::RequiresCookedData()) || SMVB.GetAllowCPUAccess();
+		// Match UE 5.9 TResourceArray::Discard(): CPU copy is discarded only when
+		// !bNeedsCPUAccess && FPlatformProperties::RequiresCookedData() && !IsRunningCommandlet().
+		const bool bCpuRetained = !FPlatformProperties::RequiresCookedData() || IsRunningCommandlet() || SMVB.GetAllowCPUAccess();
 		return ExpectedVerts > 0 &&
 			SMVB.GetNumVertices() == ExpectedVerts &&
 			SMVB.GetTangentData() != nullptr &&
@@ -176,8 +258,8 @@ namespace ADO_NS
 		{
 			return false;
 		}
-		const bool bEditorUnbaked = (GIsEditor || IsRunningCommandlet()) && !FPlatformProperties::RequiresCookedData();
-		if (!bEditorUnbaked && !SW->GetNeedsCPUAccess())
+		const bool bUncookedOrCommandlet = !FPlatformProperties::RequiresCookedData() || IsRunningCommandlet();
+		if (!bUncookedOrCommandlet && !SW->GetNeedsCPUAccess())
 		{
 			return false;
 		}
@@ -205,7 +287,7 @@ namespace ADO_NS
 			{
 				return false;
 			}
-			if (!bEditorUnbaked && !LookupVB->GetNeedsCPUAccess())
+			if (!bUncookedOrCommandlet && !LookupVB->GetNeedsCPUAccess())
 			{
 				return false;
 			}
@@ -239,6 +321,7 @@ namespace ADO_NS
 
 		// Reflection-based GroomComponent check (zero HairStrandsCore link dependency!)
 		bool bIsGroom = false;
+		UObject* GroomAssetObj = nullptr;
 		FGroomBackendHooks GroomHooks;
 		bool bHasGroomSlotHook = false;
 		TArray<FName> SlotNames;
@@ -248,7 +331,8 @@ namespace ADO_NS
 			// Skip empty GroomComponents (e.g. unassigned Mustache/Beard slots on female MetaHumans)
 			if (const FObjectPropertyBase* GroomAssetProp = CastField<FObjectPropertyBase>(Comp->GetClass()->FindPropertyByName(TEXT("GroomAsset"))))
 			{
-				if (GroomAssetProp->GetObjectPropertyValue_InContainer(Comp) == nullptr)
+				GroomAssetObj = GroomAssetProp->GetObjectPropertyValue_InContainer(Comp);
+				if (GroomAssetObj == nullptr)
 				{
 					return false;
 				}
@@ -296,9 +380,30 @@ namespace ADO_NS
 					}
 					else
 					{
-						const FString SlotLower = SlotNames.IsValidIndex(i) ? SlotNames[i].ToString().ToLower() : FString();
-						const bool bNamedCardOrMesh = SlotLower.Contains(TEXT("card")) || SlotLower.Contains(TEXT("mesh")) || SlotLower.Contains(TEXT("helmet"));
-						bSlotRequiresStrandsUsage = !bNamedCardOrMesh && BaseMat->GetShadingModels().HasShadingModel(MSM_Hair);
+						const FName SlotName = SlotNames.IsValidIndex(i) ? SlotNames[i] : NAME_None;
+						if (RhiGuardsInternal::ArrayStructPropertyContainsMaterialSlotName(GroomAssetObj, TEXT("HairGroupsRendering"), SlotName))
+						{
+							bSlotRequiresStrandsUsage = true;
+						}
+						else if (RhiGuardsInternal::ArrayStructPropertyContainsMaterialSlotName(GroomAssetObj, TEXT("HairGroupsCards"), SlotName) ||
+								 RhiGuardsInternal::ArrayStructPropertyContainsMaterialSlotName(GroomAssetObj, TEXT("HairGroupsMeshes"), SlotName))
+						{
+							bSlotRequiresStrandsUsage = false;
+						}
+						else
+						{
+							TArray<FString> SlotTokens;
+							if (!SlotName.IsNone())
+							{
+								RhiGuardsInternal::ExtractIdentifierTokens(SlotName.ToString(), SlotTokens);
+							}
+							const bool bExplicitStrands = RhiGuardsInternal::HasAnyIdentifierToken(SlotTokens, { TEXT("strand"), TEXT("strands") });
+							const bool bNamedCardOrMesh = !bExplicitStrands && RhiGuardsInternal::HasAnyIdentifierToken(
+								SlotTokens, { TEXT("card"), TEXT("cards"), TEXT("mesh"), TEXT("meshes"), TEXT("helmet") });
+							// Default to requiring MATUSAGE_HairStrands unless explicitly classified as Cards/Meshes,
+							// even if the assigned material uses a non-MSM_Hair shading model.
+							bSlotRequiresStrandsUsage = !bNamedCardOrMesh;
+						}
 					}
 					if (bSlotRequiresStrandsUsage && !BaseMat->GetUsageByFlag(MATUSAGE_HairStrands))
 					{
@@ -955,7 +1060,8 @@ namespace ADO_NS
 				const uint32 NumV = LODData.StaticVertexBuffers.PositionVertexBuffer.GetNumVertices();
 				const bool bHasCPUIdx = IsMultiSizeIndexContainerCPUAccessible(LODData.MultiSizeIndexContainer);
 				const bool bPosCpuRetained =
-					((GIsEditor || IsRunningCommandlet()) && !FPlatformProperties::RequiresCookedData()) ||
+					!FPlatformProperties::RequiresCookedData() ||
+					IsRunningCommandlet() ||
 					LODData.StaticVertexBuffers.PositionVertexBuffer.GetAllowCPUAccess();
 				if (NumV > 0 &&
 					LODData.StaticVertexBuffers.PositionVertexBuffer.GetVertexData() != nullptr &&
@@ -1194,7 +1300,7 @@ namespace ADO_NS
 			if (RD && RD->LODResources.Num() > 0 &&
 				RD->LODResources[0].VertexBuffers.PositionVertexBuffer.GetNumVertices() > 0 &&
 				RD->LODResources[0].VertexBuffers.PositionVertexBuffer.GetVertexData() != nullptr &&
-				(!FPlatformProperties::RequiresCookedData() || RD->LODResources[0].VertexBuffers.PositionVertexBuffer.GetAllowCPUAccess()) &&
+				(!FPlatformProperties::RequiresCookedData() || IsRunningCommandlet() || RD->LODResources[0].VertexBuffers.PositionVertexBuffer.GetAllowCPUAccess()) &&
 				(RD->LODResources[0].IndexBuffer.GetArrayView().Num() >= 3 || !bHasValidSource0))
 			{
 				const FStaticMeshLODResources& LOD0 = RD->LODResources[0];
@@ -1383,13 +1489,25 @@ namespace ADO_NS
 	int32 ClassifyComponentLayerRank(UPrimitiveComponent* Comp)
 	{
 		if (!Comp) return 0;
-		const FString Name = Comp->GetName().ToLower();
-		if (Name.Contains(TEXT("helmet")) || Name.Contains(TEXT("headgear")) || Name.Contains(TEXT("hood")) ||
-			Name.Contains(TEXT("armor")) || Name.Contains(TEXT("plate")) || Name.Contains(TEXT("pauldron")) || Name.Contains(TEXT("belt")))
+		const FString RawName = Comp->GetName();
+		const FString Name = RawName.ToLower();
+		TArray<FString> NameTokens;
+		RhiGuardsInternal::ExtractIdentifierTokens(RawName, NameTokens);
+
+		if (Name.Contains(TEXT("helmet")) || Name.Contains(TEXT("headgear")) ||
+			RhiGuardsInternal::HasAnyIdentifierToken(NameTokens, { TEXT("hood"), TEXT("hoods") }) ||
+			Name.Contains(TEXT("armor")) || Name.Contains(TEXT("armour")) || Name.Contains(TEXT("plate")) ||
+			Name.Contains(TEXT("pauldron")) || Name.Contains(TEXT("gauntlet")) || Name.Contains(TEXT("greave")) ||
+			Name.Contains(TEXT("bracer")) || Name.Contains(TEXT("vambrace")) || Name.Contains(TEXT("cuirass")) ||
+			Name.Contains(TEXT("belt")) || Name.Contains(TEXT("shield")))
 		{
 			return 3;
 		}
-		if (Name.Contains(TEXT("bra")) || Name.Contains(TEXT("under")) || Name.Contains(TEXT("lingerie")) || Name.Contains(TEXT("bikini")))
+		if (Name.Contains(TEXT("bra")) || Name.Contains(TEXT("under")) || Name.Contains(TEXT("lingerie")) ||
+			Name.Contains(TEXT("bikini")) || Name.Contains(TEXT("thong")) ||
+			RhiGuardsInternal::HasAnyIdentifierToken(NameTokens, {
+				TEXT("brief"), TEXT("briefs"), TEXT("panty"), TEXT("panties"),
+				TEXT("boxer"), TEXT("boxers") }))
 		{
 			return 1;
 		}
@@ -1398,17 +1516,28 @@ namespace ADO_NS
 			Name.Contains(TEXT("outfit")) || Name.Contains(TEXT("garment")) || Name.Contains(TEXT("cloth")) ||
 			Name.Contains(TEXT("pants")) || Name.Contains(TEXT("shorts")) || Name.Contains(TEXT("corset")) ||
 			Name.Contains(TEXT("tunic")) || Name.Contains(TEXT("robe")) || Name.Contains(TEXT("suit")) ||
-			Name.Contains(TEXT("glove")) || Name.Contains(TEXT("boot")) || Name.Contains(TEXT("shoe")))
+			Name.Contains(TEXT("glove")) || Name.Contains(TEXT("boot")) || Name.Contains(TEXT("shoe")) ||
+			Name.Contains(TEXT("legging")) || Name.Contains(TEXT("tights")) || Name.Contains(TEXT("stocking")) ||
+			RhiGuardsInternal::HasAnyIdentifierToken(NameTokens, { TEXT("sock"), TEXT("socks") }) ||
+			Name.Contains(TEXT("footwear")) || Name.Contains(TEXT("sleeve")) ||
+			Name.Contains(TEXT("warmer")) || Name.Contains(TEXT("armband")) || Name.Contains(TEXT("legwrap")) ||
+			Name.Contains(TEXT("handwrap")) || Name.Contains(TEXT("headband")) || Name.Contains(TEXT("necklace")) ||
+			Name.Contains(TEXT("choker")) || Name.Contains(TEXT("scarf")) || Name.Contains(TEXT("cape")) ||
+			Name.Contains(TEXT("cloak")) || Name.Contains(TEXT("mantle")) || Name.Contains(TEXT("vest")) ||
+			Name.Contains(TEXT("hoodie")) || Name.Contains(TEXT("sweater")) || Name.Contains(TEXT("jeans")) ||
+			Name.Contains(TEXT("trouser")) || Name.Contains(TEXT("beanie")) || Name.Contains(TEXT("mask")) ||
+			Name.Contains(TEXT("glasses")))
 		{
 			return 2;
 		}
-		// Modular body-part skin followers (Head/Face/Hands/Arms/Neck/Torso/Legs/Feet) stay rank 0 so
-		// multi-component audits evaluate them as modular skin seams rather than concentric outer garments.
-		if (Name.Contains(TEXT("body")) || Name.Contains(TEXT("head")) || Name.Contains(TEXT("face")) ||
-			Name.Contains(TEXT("neck")) || Name.Contains(TEXT("hand")) || Name.Contains(TEXT("arm")) ||
-			Name.Contains(TEXT("torso")) || Name.Contains(TEXT("leg")) || Name.Contains(TEXT("feet")) ||
-			Name.Contains(TEXT("foot")) || Name.Contains(TEXT("skin")) || Name.Contains(TEXT("nude")) ||
-			Name.Contains(TEXT("flesh")))
+		// Match modular body-part skin followers on whole identifier/CamelCase tokens only so outer garments
+		// (e.g. Leggings, Armour, Armband, Charm) are never misclassified as rank-0 skin.
+		if (RhiGuardsInternal::HasAnyIdentifierToken(NameTokens, {
+			TEXT("body"), TEXT("head"), TEXT("face"), TEXT("neck"),
+			TEXT("hand"), TEXT("hands"), TEXT("arm"), TEXT("arms"),
+			TEXT("forearm"), TEXT("forearms"), TEXT("torso"), TEXT("chest"),
+			TEXT("leg"), TEXT("legs"), TEXT("thigh"), TEXT("thighs"),
+			TEXT("feet"), TEXT("foot"), TEXT("skin"), TEXT("nude"), TEXT("flesh") }))
 		{
 			return 0;
 		}
