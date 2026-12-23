@@ -458,7 +458,17 @@ namespace ADO_NS
 			TargetComponent->RecalcRequiredBones(LodIdx);
 			if (OptionalAnimationAsset)
 			{
-				TargetComponent->OverrideAnimationData(OptionalAnimationAsset, /*bIsLooping=*/false, /*bIsPlaying=*/false, SampleTimeSec, 0.0f);
+				// Explicit setup (instead of OverrideAnimationData) because SetAnimationMode is a no-op when
+				// TargetComponent is already in AnimationSingleNode, which otherwise ignores OptionalAnimationAsset/SampleTimeSec
+				// and advances any playing clip by 32 ms per LOD!
+				if (TargetComponent->GetAnimationMode() != EAnimationMode::AnimationSingleNode)
+				{
+					TargetComponent->SetAnimationMode(EAnimationMode::AnimationSingleNode);
+				}
+				TargetComponent->SetAnimation(OptionalAnimationAsset);
+				TargetComponent->SetPlayRate(0.0f);
+				TargetComponent->Stop();
+				TargetComponent->SetPosition(SampleTimeSec, /*bFireNotifies=*/false);
 			}
 			// Visibility pulse + TickPose forces SkinnedMeshComponent & PostProcessAnimInstance (RigLogic)
 			// to re-evaluate RequiredBones and DNA variable joints at this exact LodIdx (instead of caching LOD 0)!
@@ -716,8 +726,8 @@ namespace ADO_NS
 				{
 					if (!LodSync) continue;
 
-					// Only patch a ULODSyncComponent that actively syncs TargetComponent (matching its FName, or
-					// "Body" when TargetComponent/SkelMesh is the Body component) with SyncOption != Disabled.
+					// Only patch a ULODSyncComponent that actively syncs TargetComponent by exact FName match
+					// (matching UE 5.9 ULODSyncComponent::InitializeSyncComponents at LODSyncComponent.cpp:76-89).
 					FName BodySyncKey = NAME_None;
 					for (const FComponentSync& CS : LodSync->ComponentsToSync)
 					{
@@ -725,23 +735,6 @@ namespace ADO_NS
 						{
 							BodySyncKey = CS.Name;
 							break;
-						}
-					}
-					if (BodySyncKey.IsNone())
-					{
-						const bool bTargetLooksLikeBody =
-							TargetComponent->GetName().Contains(TEXT("Body"), ESearchCase::IgnoreCase) ||
-							SkelMesh->GetName().Contains(TEXT("Body"), ESearchCase::IgnoreCase);
-						if (bTargetLooksLikeBody)
-						{
-							for (const FComponentSync& CS : LodSync->ComponentsToSync)
-							{
-								if (CS.SyncOption != ESyncOption::Disabled && CS.Name.ToString().Equals(TEXT("Body"), ESearchCase::IgnoreCase))
-								{
-									BodySyncKey = CS.Name;
-									break;
-								}
-							}
 						}
 					}
 					if (BodySyncKey.IsNone())
@@ -837,18 +830,35 @@ namespace ADO_NS
 				}
 			}
 
-			// For standalone body meshes without a LODSyncComponent, tighten LOD 2+ ScreenSize so normal camera
-			// distances stay on LOD 0..1 (where stock UE 5.9 RigLogic still drives clavicle_pec_l/r).
+			// For standalone body meshes without a LODSyncComponent, tighten LOD 2+ ScreenSize (Default + PerPlatform)
+			// so normal camera distances stay on LOD 0..1 (where stock UE 5.9 RigLogic still drives clavicle_pec_l/r).
 			if (!bFoundLodSync && bCanMutateMesh)
 			{
 				for (int32 LodIdx = 2; LodIdx < NumLods; ++LodIdx)
 				{
 					if (FSkeletalMeshLODInfo* LodInfo = SkelMesh->GetLODInfo(LodIdx))
 					{
+						const float TargetScreenSize = 0.002f / static_cast<float>(LodIdx);
+						bool bClampedLod = false;
 						if (LodInfo->ScreenSize.Default > 0.005f)
 						{
 							SkelMesh->Modify();
-							LodInfo->ScreenSize.Default = 0.002f / static_cast<float>(LodIdx);
+							LodInfo->ScreenSize.Default = TargetScreenSize;
+							bClampedLod = true;
+						}
+#if WITH_EDITORONLY_DATA || WITH_PREVIEW_PPX_DATA
+						for (TPair<FName, float>& PlatKV : LodInfo->ScreenSize.PerPlatform)
+						{
+							if (PlatKV.Value > 0.005f)
+							{
+								if (!bClampedLod) SkelMesh->Modify();
+								PlatKV.Value = TargetScreenSize;
+								bClampedLod = true;
+							}
+						}
+#endif
+						if (bClampedLod)
+						{
 							Report.bClampedHigherLodScreenSizes = true;
 							bModifiedMesh = true;
 						}
@@ -1016,6 +1026,26 @@ namespace ADO_NS
 					for (int32 LodIdx = 1; LodIdx < NumLods; ++LodIdx)
 					{
 						if (!SkelMesh->HasMeshDescription(LodIdx)) continue;
+						// Guard against transferring weights for bones that remain stripped by BonesToRemove when
+						// bRestorePectoralBonesInLodSettings == false (otherwise PostEditChange()/Build() immediately
+						// strips them back out while reporting a false-positive bSuccess = true!).
+						TSet<int32> SurvivingPecIndices = PectoralBoneIndices;
+						if (!bRestorePectoralBonesInLodSettings)
+						{
+							SurvivingPecIndices.Reset();
+							for (const FName& Protected : ProtectedBones)
+							{
+								const int32 BIdx = RefSkel.FindBoneIndex(Protected);
+								if (BIdx != INDEX_NONE && !LodParityDetail::IsBoneListedInBonesToRemove(SkelMesh, LodIdx, Protected))
+								{
+									SurvivingPecIndices.Add(BIdx);
+								}
+							}
+							if (SurvivingPecIndices.IsEmpty())
+							{
+								continue;
+							}
+						}
 						FMeshDescription* LodMD = SkelMesh->GetMeshDescription(LodIdx);
 						if (!LodMD) continue;
 
@@ -1080,14 +1110,29 @@ namespace ADO_NS
 							}
 							if (BestSrcIdx != INDEX_NONE && AllLod0Verts[BestSrcIdx].bHasPec)
 							{
-								if (!bCalledLodModify)
+								bool bSrcHasSurvivingPec = bRestorePectoralBonesInLodSettings;
+								if (!bSrcHasSurvivingPec)
 								{
-									SkelMesh->Modify();
-									SkelMesh->ModifyMeshDescription(LodIdx);
-									bCalledLodModify = true;
+									for (const UE::AnimationCore::FBoneWeight& BW : AllLod0Verts[BestSrcIdx].Weights)
+									{
+										if (SurvivingPecIndices.Contains(BW.GetBoneIndex()) && BW.GetWeight() > 0.01f)
+										{
+											bSrcHasSurvivingPec = true;
+											break;
+										}
+									}
 								}
-								LodVSW.Set(VID, AllLod0Verts[BestSrcIdx].Weights);
-								++UpdatedThisLod;
+								if (bSrcHasSurvivingPec)
+								{
+									if (!bCalledLodModify)
+									{
+										SkelMesh->Modify();
+										SkelMesh->ModifyMeshDescription(LodIdx);
+										bCalledLodModify = true;
+									}
+									LodVSW.Set(VID, AllLod0Verts[BestSrcIdx].Weights);
+									++UpdatedThisLod;
+								}
 							}
 						}
 

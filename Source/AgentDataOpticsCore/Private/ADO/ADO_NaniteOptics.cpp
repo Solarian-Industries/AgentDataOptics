@@ -5,10 +5,14 @@
 
 #if ADO_WITH_NANITE_OPTICS
 
+#include "Components/ChildActorComponent.h"
+#include "Components/InstancedStaticMeshComponent.h"
 #include "Components/PrimitiveComponent.h"
 #include "Components/SkinnedMeshComponent.h"
+#include "Components/SplineMeshComponent.h"
 #include "Components/StaticMeshComponent.h"
 #include "Editor.h"
+#include "Engine/Level.h"
 #include "Engine/NaniteAssemblyData.h"
 #include "Engine/SkeletalMesh.h"
 #include "Engine/StaticMesh.h"
@@ -21,6 +25,7 @@
 
 #if ADO_WITH_GEOMETRY_COLLECTION
 	#include "GeometryCollection/GeometryCollectionComponent.h"
+	#include "GeometryCollection/GeometryCollectionExternalRenderInterface.h"
 	#include "GeometryCollection/GeometryCollectionObject.h"
 #endif
 
@@ -30,19 +35,27 @@ namespace ADO_NS
 	{
 		FNaniteOpticsAuditReport Report;
 
-		const IConsoleVariable* CVarVsm = IConsoleManager::Get().FindConsoleVariable(TEXT("r.Shadow.Virtual.Enable"));
-		Report.bVirtualShadowMapsEnabled = CVarVsm ? (CVarVsm->GetInt() != 0) : true;
+		const IConsoleVariable* CVarForwardShading = IConsoleManager::Get().FindConsoleVariable(TEXT("r.ForwardShading"));
+		const bool bForwardShadingEnabled = CVarForwardShading ? (CVarForwardShading->GetInt() != 0) : false;
 		const IConsoleVariable* CVarNanite = IConsoleManager::Get().FindConsoleVariable(TEXT("r.Nanite"));
 		const IConsoleVariable* CVarNaniteProject = IConsoleManager::Get().FindConsoleVariable(TEXT("r.Nanite.ProjectEnabled"));
 		const IConsoleVariable* CVarNaniteAllowSkinned = IConsoleManager::Get().FindConsoleVariable(TEXT("r.Nanite.AllowSkinnedMeshes"));
 		const IConsoleVariable* CVarSkinnedRenderNanite = IConsoleManager::Get().FindConsoleVariable(TEXT("r.SkinnedMesh.RenderNanite"));
 		const bool bGlobalNaniteEnabled =
+			!bForwardShadingEnabled &&
 			(!CVarNanite || CVarNanite->GetInt() != 0) &&
 			(!CVarNaniteProject || CVarNaniteProject->GetInt() != 0);
 		const bool bSkinnedNaniteEnabled =
 			bGlobalNaniteEnabled &&
 			(!CVarNaniteAllowSkinned || CVarNaniteAllowSkinned->GetInt() != 0) &&
 			(!CVarSkinnedRenderNanite || CVarSkinnedRenderNanite->GetInt() != 0);
+		const IConsoleVariable* CVarVsm = IConsoleManager::Get().FindConsoleVariable(TEXT("r.Shadow.Virtual.Enable"));
+		const IConsoleVariable* CVarVsmProject = IConsoleManager::Get().FindConsoleVariable(TEXT("r.Shadow.Virtual.ProjectEnabled"));
+		// Matches UE 5.9 RenderUtils.cpp:1694-1715 (UseVirtualShadowMaps): requires Nanite + ProjectEnabled + Enable != 0
+		Report.bVirtualShadowMapsEnabled =
+			bGlobalNaniteEnabled &&
+			(CVarVsm ? (CVarVsm->GetInt() != 0) : false) &&
+			(!CVarVsmProject || CVarVsmProject->GetInt() != 0);
 #if ADO_WITH_GEOMETRY_COLLECTION
 		const IConsoleVariable* CVarGcNanite = IConsoleManager::Get().FindConsoleVariable(TEXT("r.GeometryCollection.Nanite"));
 		const bool bGcNaniteCVarEnabled = CVarGcNanite ? (CVarGcNanite->GetInt() != 0) : true;
@@ -64,12 +77,13 @@ namespace ADO_NS
 				return;
 			}
 
-			// Precompute exact composed mesh-space reference-pose 4x4 matrices matching UE 5.9 NaniteAssemblyBuild.cpp
+			// Precompute exact composed mesh-space reference-pose 4x4 matrices matching UE 5.9 SkeletalMeshBuilder.cpp:678
+			// (raw bones only — excludes virtual bones) and NaniteAssemblyBuild.cpp
 			TArray<FMatrix44f> ComposedRefPose;
 			if (OptionalRefSkel)
 			{
 				const TArray<FTransform>& RefPose = OptionalRefSkel->GetRefBonePose();
-				const int32 NumBones = RefPose.Num();
+				const int32 NumBones = FMath::Min(OptionalRefSkel->GetRawBoneNum(), RefPose.Num());
 				ComposedRefPose.SetNum(NumBones);
 				TArray<uint8> Computed;
 				Computed.SetNumZeroed(NumBones);
@@ -79,11 +93,11 @@ namespace ADO_NS
 					TArray<int32, TInlineAllocator<32>> Chain;
 					int32 Cur = b;
 					int32 Safety = 0;
-					while (Cur != INDEX_NONE && RefPose.IsValidIndex(Cur) && !Computed[Cur] && Safety++ < 512)
+					while (Cur != INDEX_NONE && Cur < NumBones && !Computed[Cur] && Safety++ < 512)
 					{
 						Chain.Add(Cur);
 						const int32 Parent = OptionalRefSkel->GetParentIndex(Cur);
-						if (Parent == Cur) break;
+						if (Parent == Cur || Parent >= NumBones) break;
 						Cur = Parent;
 					}
 					for (int32 k = Chain.Num() - 1; k >= 0; --k)
@@ -104,17 +118,21 @@ namespace ADO_NS
 				}
 			}
 
+			static constexpr int32 MaxClusterBoneInfluences = 16; // UE 5.9 NaniteDefinitions.h:34 NANITE_MAX_CLUSTER_BONE_INFLUENCES
 			for (int32 NodeIdx = 0; NodeIdx < NS.NaniteAssemblyData.Nodes.Num(); ++NodeIdx)
 			{
 				const FNaniteAssemblyNode& Node = NS.NaniteAssemblyData.Nodes[NodeIdx];
 				FMatrix44f NodeTransform = Node.Transform.ToMatrixWithScale();
 				if (Node.TransformSpace == ENaniteAssemblyNodeTransformSpace::BoneRelative && OptionalRefSkel && Node.BoneInfluences.Num() > 0)
 				{
+					TArray<FNaniteAssemblyBoneInfluence, TInlineAllocator<16>> CappedInfluences;
 					float TotalWeight = 0.0f;
 					for (const FNaniteAssemblyBoneInfluence& Inf : Node.BoneInfluences)
 					{
+						if (CappedInfluences.Num() >= MaxClusterBoneInfluences) break;
 						if (FMath::IsFinite(Inf.BoneWeight) && !FMath::IsNearlyZero(Inf.BoneWeight))
 						{
+							CappedInfluences.Add(Inf);
 							TotalWeight += Inf.BoneWeight;
 						}
 					}
@@ -122,22 +140,19 @@ namespace ADO_NS
 					{
 						const float InvTotalWeight = 1.0f / TotalWeight;
 						FMatrix44f BindPose(ForceInitToZero);
-						for (const FNaniteAssemblyBoneInfluence& Inf : Node.BoneInfluences)
+						for (const FNaniteAssemblyBoneInfluence& Inf : CappedInfluences)
 						{
-							if (FMath::IsFinite(Inf.BoneWeight) && !FMath::IsNearlyZero(Inf.BoneWeight))
-							{
-								const float NormWeight = Inf.BoneWeight * InvTotalWeight;
-								const FMatrix44f BoneMat = ComposedRefPose.IsValidIndex(Inf.BoneIndex)
-									? ComposedRefPose[Inf.BoneIndex]
-									: FMatrix44f::Identity;
-								BindPose += BoneMat * NormWeight;
-							}
+							const float NormWeight = Inf.BoneWeight * InvTotalWeight;
+							const FMatrix44f BoneMat = ComposedRefPose.IsValidIndex(Inf.BoneIndex)
+								? ComposedRefPose[Inf.BoneIndex]
+								: FMatrix44f::Identity;
+							BindPose += BoneMat * NormWeight;
 						}
 						NodeTransform = NodeTransform * BindPose;
 					}
 				}
 				const float Det = NodeTransform.Determinant();
-				if (Det < 0.0f)
+				if (!FMath::IsFinite(Det) || Det < 0.0f)
 				{
 					++Report.NegativeScaleAssemblyPartCount;
 					Report.FailureCodes.AddUnique(TEXT("NANITE_ASSEMBLY_NEGATIVE_SCALE_INVERTED_WINDING"));
@@ -175,7 +190,6 @@ namespace ADO_NS
 		{
 			if (!SkelMesh || AuditedMeshes.Contains(SkelMesh)) return;
 			AuditedMeshes.Add(SkelMesh);
-			++Report.InspectedStaticMeshCount;
 			const FMeshNaniteSettings& NS = SkelMesh->GetNaniteSettings();
 			AuditNaniteAssemblyData(SkelMesh, NS, SkelMesh->IsNaniteEnabled() || NS.bEnabled, &SkelMesh->GetRefSkeleton(), ContextActor, ContextComp);
 		};
@@ -192,21 +206,37 @@ namespace ADO_NS
 			bool bIsNanitePrim = false;
 			bool bExplicitlyDisallowed = false;
 			bool bIsGeometryCollection = false;
+			bool bUncompiledSyntheticMesh = false;
 			if (const UStaticMeshComponent* SMC = Cast<UStaticMeshComponent>(Prim))
 			{
-				bExplicitlyDisallowed = (SMC->bDisallowNanite != 0) || SMC->IsForceDisableNanite();
+				bExplicitlyDisallowed = (SMC->bDisallowNanite != 0) || SMC->IsForceDisableNanite()
+#if WITH_EDITORONLY_DATA
+					|| SMC->IsDisplayNaniteFallbackMesh()
+#endif
+					;
+				if (Cast<USplineMeshComponent>(SMC) && !USplineMeshComponent::ShouldRenderNaniteSplineMeshes())
+				{
+					bExplicitlyDisallowed = true;
+				}
+				bool bHasInstances = true;
+				if (const UInstancedStaticMeshComponent* ISM = Cast<UInstancedStaticMeshComponent>(SMC))
+				{
+					bHasInstances = (ISM->GetInstanceCount() > 0);
+				}
 				if (const UStaticMesh* SM = SMC->GetStaticMesh())
 				{
 					AuditStaticMesh(SM, ActorName, CompName);
-					bIsNanitePrim = bGlobalNaniteEnabled && (SM->IsNaniteEnabled() || SM->GetNaniteSettings().bEnabled) && !bExplicitlyDisallowed;
+					bUncompiledSyntheticMesh = (SM->GetRenderData() == nullptr);
+					bIsNanitePrim = bGlobalNaniteEnabled && bHasInstances && (SM->IsNaniteEnabled() || SM->GetNaniteSettings().bEnabled) && !bExplicitlyDisallowed;
 				}
 			}
 			else if (const USkinnedMeshComponent* Skinned = Cast<USkinnedMeshComponent>(Prim))
 			{
-				bExplicitlyDisallowed = Skinned->IsDisallowNanite() || Skinned->IsForceDisableNanite();
+				bExplicitlyDisallowed = Skinned->IsDisallowNanite() || Skinned->IsForceDisableNanite() || Skinned->ShouldCPUSkin();
 				if (const USkeletalMesh* SkelMesh = Cast<USkeletalMesh>(Skinned->GetSkinnedAsset()))
 				{
 					AuditSkeletalMesh(SkelMesh, ActorName, CompName);
+					bUncompiledSyntheticMesh = (SkelMesh->GetResourceForRendering() == nullptr);
 					bIsNanitePrim = bSkinnedNaniteEnabled && (SkelMesh->IsNaniteEnabled() || SkelMesh->GetNaniteSettings().bEnabled) && !bExplicitlyDisallowed;
 				}
 			}
@@ -216,7 +246,12 @@ namespace ADO_NS
 				bIsGeometryCollection = true;
 				if (const UGeometryCollection* RestCol = GCComp->GetRestCollection())
 				{
-					bIsNanitePrim = bGlobalNaniteEnabled && bGcNaniteCVarEnabled && RestCol->EnableNanite && RestCol->HasNaniteData();
+					// UE 5.9 GeometryCollectionComponent.cpp:1158: custom-renderer GCs (ISMPool / RootProxy) return nullptr from CreateSceneProxy()
+					// unless p.Chaos.GC.UseCustomRenderer == 0 (when native fallback renderer is forced).
+					const IConsoleVariable* CVarGcCustomRenderer = IConsoleManager::Get().FindConsoleVariable(TEXT("p.Chaos.GC.UseCustomRenderer"));
+					const bool bCustomRendererCVarOn = !CVarGcCustomRenderer || (CVarGcCustomRenderer->GetInt() != 0);
+					const bool bHasCustomRenderer = bCustomRendererCVarOn && (const_cast<UGeometryCollectionComponent*>(GCComp)->GetCustomRenderer() != nullptr);
+					bIsNanitePrim = bGlobalNaniteEnabled && bGcNaniteCVarEnabled && !bHasCustomRenderer && RestCol->EnableNanite && RestCol->HasNaniteData();
 				}
 			}
 #endif
@@ -224,17 +259,29 @@ namespace ADO_NS
 			{
 				bIsNanitePrim = false;
 			}
-			else if (!GUsingNullRHI && Prim->SceneProxy != nullptr)
+			else if (!GUsingNullRHI)
 			{
-				bIsNanitePrim = Prim->SceneProxy->IsNaniteMesh();
+				if (Prim->SceneProxy != nullptr)
+				{
+					bIsNanitePrim = Prim->SceneProxy->IsNaniteMesh();
+				}
+				else if (Prim->IsRegistered() && !bUncompiledSyntheticMesh)
+				{
+					bIsNanitePrim = false;
+				}
 			}
 			else if (!bIsNanitePrim && Prim->SceneProxy != nullptr && Prim->SceneProxy->IsNaniteMesh())
 			{
 				bIsNanitePrim = true;
 			}
 
+			// Exclude bVisibleInSceneCaptureOnly (NaniteInstanceCulling.usf:107-113 culls before bCastHiddenShadow)
+			// and Editor-only primitives (NaniteOwnershipVisibilitySceneExtension.cpp:109 disables ownership hiding in Editor views).
+			const bool bIsEditorOnlyPrim = Prim->IsEditorOnly() || (Prim->GetOwner() && Prim->GetOwner()->IsEditorOnly());
 			if (Report.bVirtualShadowMapsEnabled &&
 				bIsNanitePrim &&
+				!bIsEditorOnlyPrim &&
+				!Prim->bVisibleInSceneCaptureOnly &&
 				Prim->CastShadow &&
 				Prim->bCastDynamicShadow &&
 				!Prim->GetShadowIndirectOnly() &&
@@ -245,6 +292,10 @@ namespace ADO_NS
 				++Report.DroppedHiddenShadowPrimitiveCount;
 				Report.FailureCodes.AddUnique(TEXT("NANITE_OWNERSHIP_HIDDEN_SHADOW_DROPPED"));
 
+				const TCHAR* OwnerFlagDesc = (Prim->bOwnerNoSee && Prim->bOnlyOwnerSee)
+					? TEXT("bOwnerNoSee=true + bOnlyOwnerSee=true")
+					: (Prim->bOwnerNoSee ? TEXT("bOwnerNoSee=true") : TEXT("bOnlyOwnerSee=true"));
+
 				FNaniteDefectEntry Entry;
 				Entry.ActorOrAssetName = ActorName;
 				Entry.ComponentName = CompName;
@@ -253,12 +304,34 @@ namespace ADO_NS
 					TEXT("Nanite primitive '%s.%s' has %s + bCastHiddenShadow=true (VSM=%s): NaniteInstanceCulling.usf culls ownership-hidden primitives during VSM shadow passes in stock UE 5.9, dropping shadows completely."),
 					*ActorName,
 					*CompName,
-					Prim->bOwnerNoSee ? TEXT("bOwnerNoSee=true") : TEXT("bOnlyOwnerSee=true"),
+					OwnerFlagDesc,
 					Report.bVirtualShadowMapsEnabled ? TEXT("ON") : TEXT("OFF"));
 				Entry.StockUE59Workaround = bIsGeometryCollection
 					? TEXT("Disable EnableNanite on the UGeometryCollection asset (or set r.GeometryCollection.Nanite 0 / use a non-Nanite shadow proxy) on stock UE 5.9, or apply the 2-line shader fix in upstream UE PR #15582.")
 					: TEXT("Set bDisallowNanite=true on this component (or disable Nanite on a dedicated shadow-proxy copy) on stock UE 5.9, or apply the 2-line shader fix in upstream UE PR #15582.");
 				Report.Defects.Add(MoveTemp(Entry));
+			}
+		};
+
+		TSet<const AActor*> AuditedActors;
+		auto AuditActorRecursive = [&](const AActor* Actor, auto&& SelfRef) -> void
+		{
+			if (!Actor || AuditedActors.Contains(Actor)) return;
+			AuditedActors.Add(Actor);
+			TArray<UPrimitiveComponent*> Prims;
+			Actor->GetComponents<UPrimitiveComponent>(Prims);
+			for (const UPrimitiveComponent* P : Prims)
+			{
+				AuditPrimitive(P);
+			}
+			TArray<UChildActorComponent*> ChildActorComps;
+			Actor->GetComponents<UChildActorComponent>(ChildActorComps);
+			for (const UChildActorComponent* CAC : ChildActorComps)
+			{
+				if (CAC && CAC->GetChildActor())
+				{
+					SelfRef(CAC->GetChildActor(), SelfRef);
+				}
 			}
 		};
 
@@ -282,31 +355,32 @@ namespace ADO_NS
 		}
 		else if (const AActor* Actor = Cast<AActor>(ResolvedTarget))
 		{
-			TArray<UPrimitiveComponent*> Prims;
-			Actor->GetComponents<UPrimitiveComponent>(Prims);
-			for (const UPrimitiveComponent* P : Prims)
+			AuditActorRecursive(Actor, AuditActorRecursive);
+		}
+		else if (const ULevel* Level = Cast<ULevel>(ResolvedTarget))
+		{
+			for (const AActor* LevelActor : Level->Actors)
 			{
-				AuditPrimitive(P);
+				if (LevelActor)
+				{
+					AuditActorRecursive(LevelActor, AuditActorRecursive);
+				}
 			}
 		}
 		else if (UWorld* World = Cast<UWorld>(ResolvedTarget))
 		{
 			for (TActorIterator<AActor> It(World); It; ++It)
 			{
-				const AActor* WorldActor = *It;
-				if (!WorldActor) continue;
-				TArray<UPrimitiveComponent*> Prims;
-				WorldActor->GetComponents<UPrimitiveComponent>(Prims);
-				for (const UPrimitiveComponent* P : Prims)
+				if (const AActor* WorldActor = *It)
 				{
-					AuditPrimitive(P);
+					AuditActorRecursive(WorldActor, AuditActorRecursive);
 				}
 			}
 		}
 		else
 		{
 			Report.FailureCodes.AddUnique(TEXT("NANITE_OPTICS_INVALID_TARGET"));
-			Report.SummaryLog = TEXT("[AgentDataOptics — NaniteOptics] FAIL: Target must be UStaticMesh, USkeletalMesh, UPrimitiveComponent, AActor, UWorld, or null (active Editor world).");
+			Report.SummaryLog = TEXT("[AgentDataOptics — NaniteOptics] FAIL: Target must be UStaticMesh, USkeletalMesh, UPrimitiveComponent, AActor, ULevel, UWorld, or null (active Editor world).");
 			return Report;
 		}
 

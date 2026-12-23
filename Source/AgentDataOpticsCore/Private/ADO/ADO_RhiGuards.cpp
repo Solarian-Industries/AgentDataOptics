@@ -10,6 +10,7 @@
 #include "CachedGeometry.h"
 #include "ClothingSystemRuntimeTypes.h"
 #include "Components/DynamicMeshComponent.h"
+#include "Components/InstancedStaticMeshComponent.h"
 #include "Components/PrimitiveComponent.h"
 #include "Components/SceneCaptureComponent2D.h"
 #include "Components/SkeletalMeshComponent.h"
@@ -26,12 +27,14 @@
 #include "EngineUtils.h"
 #include "HAL/IConsoleManager.h"
 #include "HAL/PlatformProcess.h"
+#include "MaterialShared.h"
 #include "Materials/Material.h"
 #include "Materials/MaterialInterface.h"
 #include "Materials/MaterialRenderProxy.h"
 #include "MeshDescription.h"
 #include "Misc/App.h"
 #include "Misc/Paths.h"
+#include "Misc/ScopeExit.h"
 #include "PackedNormal.h"
 #include "PipelineStateCache.h"
 #include "PreviewScene.h"
@@ -43,6 +46,8 @@
 #include "Rendering/SkeletalMeshRenderData.h"
 #include "RenderingThread.h"
 #include "SceneInterface.h"
+#include "SceneView.h"
+#include "SceneViewExtension.h"
 #include "SkeletalRenderPublic.h"
 #include "StaticMeshAttributes.h"
 #include "StaticMeshResources.h"
@@ -53,6 +58,7 @@
 	#include "GeometryCollection/GeometryCollection.h"
 	#include "GeometryCollection/GeometryCollectionAlgo.h"
 	#include "GeometryCollection/GeometryCollectionComponent.h"
+	#include "GeometryCollection/GeometryCollectionExternalRenderInterface.h"
 	#include "GeometryCollection/GeometryCollectionObject.h"
 #endif
 
@@ -428,7 +434,12 @@ namespace ADO_NS
 								(!bNamedCardOrMesh && BaseMat->GetShadingModels().HasShadingModel(MSM_Hair));
 						}
 					}
-					if (bSlotRequiresStrandsUsage && !BaseMat->GetUsageByFlag(MATUSAGE_HairStrands))
+					// UE 5.9 GroomComponent.cpp:386-411 (IsHairMaterialCompatible): Strands slots require
+					// MATUSAGE_HairStrands, MSM_Hair shading model, and Opaque/Masked blend mode evaluated on MatIf (honoring MIC overrides).
+					if (bSlotRequiresStrandsUsage &&
+						(!BaseMat->GetUsageByFlag(MATUSAGE_HairStrands) ||
+						 !MatIf->GetShadingModels().HasShadingModel(MSM_Hair) ||
+						 !IsOpaqueOrMaskedBlendMode(*MatIf)))
 					{
 						return true;
 					}
@@ -890,9 +901,11 @@ namespace ADO_NS
 		OutData.WorldPositions.Init(FVector::ZeroVector, TotalVerts);
 		OutData.WorldNormals.Init(FVector::ForwardVector, TotalVerts);
 		OutData.WorldTangents.Init(FVector::RightVector, TotalVerts);
+		OutData.WorldBinormalSigns.Init(1.0f, TotalVerts);
 		OutData.ValidSectionVertexMask.Init(false, TotalVerts);
 
 		const FTransform CompToWorld = Comp->GetComponentTransform();
+		const float MirrorSign = (CompToWorld.GetDeterminant() < 0.0) ? -1.0f : 1.0f;
 		const FVector CompScale = CompToWorld.GetScale3D();
 		const FVector InvSafeScale(
 			FMath::Abs(CompScale.X) > 1.0e-5 ? (1.0 / CompScale.X) : 1.0,
@@ -926,7 +939,8 @@ namespace ADO_NS
 				{
 					const FPackedRGBA16N* Pair16 = reinterpret_cast<const FPackedRGBA16N*>(RawTan->GetData() + v * 16u);
 					const FVector LocalTanX = Pair16[0].ToFVector().GetSafeNormal();
-					const FVector LocalNorm = Pair16[1].ToFVector().GetSafeNormal();
+					const FVector4f LocalNorm4 = Pair16[1].ToFVector4f();
+					const FVector LocalNorm = FVector(LocalNorm4.X, LocalNorm4.Y, LocalNorm4.Z).GetSafeNormal();
 					if (!LocalNorm.IsNearlyZero())
 					{
 						OutData.WorldNormals[v] = CompRot.RotateVector(LocalNorm * InvSafeScale).GetSafeNormal();
@@ -936,12 +950,14 @@ namespace ADO_NS
 					{
 						OutData.WorldTangents[v] = CompRot.RotateVector(LocalTanX * CompScale).GetSafeNormal();
 					}
+					OutData.WorldBinormalSigns[v] = ((LocalNorm4.W < 0.0f) ? -1.0f : 1.0f) * MirrorSign;
 				}
 				else if (RawTan && !bUse16ByteTangents && static_cast<uint32>(RawTan->Num()) >= (v + 1u) * 8u)
 				{
 					const FPackedNormal* Pair8 = reinterpret_cast<const FPackedNormal*>(RawTan->GetData() + v * 8u);
 					const FVector LocalTanX = Pair8[0].ToFVector().GetSafeNormal();
-					const FVector LocalNorm = Pair8[1].ToFVector().GetSafeNormal();
+					const FVector4f LocalNorm4 = Pair8[1].ToFVector4f();
+					const FVector LocalNorm = FVector(LocalNorm4.X, LocalNorm4.Y, LocalNorm4.Z).GetSafeNormal();
 					if (!LocalNorm.IsNearlyZero())
 					{
 						OutData.WorldNormals[v] = CompRot.RotateVector(LocalNorm * InvSafeScale).GetSafeNormal();
@@ -951,6 +967,7 @@ namespace ADO_NS
 					{
 						OutData.WorldTangents[v] = CompRot.RotateVector(LocalTanX * CompScale).GetSafeNormal();
 					}
+					OutData.WorldBinormalSigns[v] = ((LocalNorm4.W < 0.0f) ? -1.0f : 1.0f) * MirrorSign;
 				}
 				if (!OutData.ValidSectionVertexMask[v])
 				{
@@ -1095,6 +1112,7 @@ namespace ADO_NS
 					OutData.WorldPositions.SetNumUninitialized(NumV);
 					OutData.WorldNormals.Init(FVector::UpVector, NumV);
 					OutData.WorldTangents.Init(FVector::RightVector, NumV);
+					OutData.WorldBinormalSigns.Init(bCompMirrored ? -1.0f : 1.0f, NumV);
 
 					TArray<int32> VertToSectionIdx;
 					VertToSectionIdx.Init(INDEX_NONE, NumV);
@@ -1194,7 +1212,9 @@ namespace ADO_NS
 						FVector WorldT = OutData.WorldTangents[v];
 						if (bHasTan)
 						{
-							FVector3f LocalN3f = LODData.StaticVertexBuffers.StaticMeshVertexBuffer.VertexTangentZ(v);
+							const FVector4f RawTanZ4 = LODData.StaticVertexBuffers.StaticMeshVertexBuffer.VertexTangentZ(v);
+							OutData.WorldBinormalSigns[v] = ((RawTanZ4.W < 0.0f) ? -1.0f : 1.0f) * (bCompMirrored ? -1.0f : 1.0f);
+							FVector3f LocalN3f(RawTanZ4.X, RawTanZ4.Y, RawTanZ4.Z);
 							FVector3f LocalT3f = LODData.StaticVertexBuffers.StaticMeshVertexBuffer.VertexTangentX(v);
 							if (bUsedSkinned && bVertInActiveSection)
 							{
@@ -1482,6 +1502,8 @@ namespace ADO_NS
 				const bool bHasTan = IsStaticMeshTangentsCPUAccessible(SMVB, NumV);
 				OutData.WorldPositions.SetNumUninitialized(NumV);
 				OutData.WorldNormals.Init(FVector::UpVector, NumV);
+				OutData.WorldTangents.Init(FVector::RightVector, NumV);
+				OutData.WorldBinormalSigns.Init(bCompMirrored ? -1.0f : 1.0f, NumV);
 				OutData.ValidSectionVertexMask.Init(true, NumV);
 				TArray<bool> HasValidNormal;
 				HasValidNormal.Init(false, NumV);
@@ -1490,12 +1512,19 @@ namespace ADO_NS
 					OutData.WorldPositions[v] = CompToWorld.TransformPosition(FVector(LOD0.VertexBuffers.PositionVertexBuffer.VertexPosition(v)));
 					if (bHasTan)
 					{
-						const FVector LocalN = FVector(SMVB.VertexTangentZ(v)).GetSafeNormal();
+						const FVector4f RawTanZ4 = SMVB.VertexTangentZ(v);
+						const FVector LocalN = FVector(RawTanZ4.X, RawTanZ4.Y, RawTanZ4.Z).GetSafeNormal();
 						if (!LocalN.IsNearlyZero())
 						{
 							OutData.WorldNormals[v] = CompRot.RotateVector(LocalN * InvSafeScale).GetSafeNormal();
 							HasValidNormal[v] = true;
 						}
+						const FVector LocalT = FVector(SMVB.VertexTangentX(v)).GetSafeNormal();
+						if (!LocalT.IsNearlyZero())
+						{
+							OutData.WorldTangents[v] = CompRot.RotateVector(LocalT * CompScale).GetSafeNormal();
+						}
+						OutData.WorldBinormalSigns[v] = ((RawTanZ4.W < 0.0f) ? -1.0f : 1.0f) * (bCompMirrored ? -1.0f : 1.0f);
 					}
 				}
 				FIndexArrayView IdxView = LOD0.IndexBuffer.GetArrayView();
@@ -1769,6 +1798,20 @@ namespace ADO_NS
 						}
 					}
 				}
+				// UE 5.9 ISMPoolComponent.cpp:133-143 attaches Editor ISMPool ISMComponents to OwningActor->GetRootComponent()
+				// (not GCComp), while their Outer chain belongs to GCComp / GCComp->GetCustomRenderer().
+				UObject* CustomRendererObj = Cast<UObject>(GCComp->GetCustomRenderer());
+				if (AActor* Owner = GCComp->GetOwner())
+				{
+					TInlineComponentArray<UInstancedStaticMeshComponent*> OwnerIsms(Owner);
+					for (UInstancedStaticMeshComponent* Ism : OwnerIsms)
+					{
+						if (Ism && Ism->IsVisible() && (Ism->IsIn(GCComp) || (CustomRendererObj && Ism->IsIn(CustomRendererObj))))
+						{
+							OutExpandedComps.AddUnique(Ism);
+						}
+					}
+				}
 			}
 #endif
 		}
@@ -1919,6 +1962,8 @@ namespace ADO_NS
 			ScopedCVars.OverrideInt(TEXT("r.RayTracing.NonBlockingPipelineCreation"), 0);
 			ScopedCVars.OverrideInt(TEXT("r.PSOPrecaching"), 0);
 			ScopedCVars.OverrideIntIf(TEXT("r.SkinCache.Mode"), 0, 1);
+			// Ensure SCS_SceneDepth runs the full deferred path instead of DepthPrepassOnly (which skips HairStrands).
+			ScopedCVars.OverrideInt(TEXT("r.SceneCapture.DepthPrepassOptimization"), 0);
 
 			FloatRT.Reset(NewObject<UTextureRenderTarget2D>(GetTransientPackage(), NAME_None, RF_Transient));
 			FloatRT->RenderTargetFormat = ETextureRenderTargetFormat::RTF_RGBA32f;
@@ -2204,6 +2249,13 @@ namespace ADO_NS
 			CaptureComp->FOVAngle = OutFrame.FovDeg;
 			CaptureComp->MaxViewDistanceOverride = -1.0f;
 		}
+		FScopedIntCVarOverrides ScopedHairGBuf(/*bInFlushBeforeAndAfter=*/false);
+		if (bEnableHairStrands)
+		{
+			// UE 5.9 HairStrandsComposition.cpp:746-750 only populates GBufferA (Normal) and GBufferC (BaseColor)
+			// for SceneCapture when r.HairStrands.WriteGBufferData == 3.
+			ScopedHairGBuf.OverrideInt(TEXT("r.HairStrands.WriteGBufferData"), 3);
+		}
 		CaptureComp->ShowFlags.SetHair(bEnableHairStrands);
 		CaptureComp->SetWorldLocationAndRotation(CamLoc, CamRot);
 		CaptureComp->PrimitiveRenderMode = ESceneCapturePrimitiveRenderMode::PRM_UseShowOnlyList;
@@ -2342,9 +2394,42 @@ namespace ADO_NS
 		const float SafeOrthoOrFov = bOrthographic ? FMath::Max(OrthoWidthOrFov, 2.0f) : FMath::Clamp(OrthoWidthOrFov, 10.0f, 85.0f);
 		MarkCameraCutIfViewChanged(ExpandedComps, CamLoc, CamRot, bOrthographic, SafeOrthoOrFov, ShowFlagsKey);
 		CaptureComp->ProjectionType = bOrthographic ? ECameraProjectionMode::Orthographic : ECameraProjectionMode::Perspective;
-		if (bOrthographic) CaptureComp->OrthoWidth = SafeOrthoOrFov;
-		else CaptureComp->FOVAngle = SafeOrthoOrFov;
-		CaptureComp->MaxViewDistanceOverride = -1.0f;
+		if (bOrthographic)
+		{
+			CaptureComp->OrthoWidth = SafeOrthoOrFov;
+			// Match CaptureAovFrame's tight OrthoFarPlane so reverse-Z depth precision stays sharp during ContactShadows raymarching
+			const FVector CamFwd = FRotationMatrix(CamRot).GetScaledAxis(EAxis::X);
+			FBox CompsUnionBox(ForceInit);
+			for (UPrimitiveComponent* C : ExpandedComps)
+			{
+				if (!C) continue;
+				const FBox CB = C->Bounds.GetBox();
+				if (CB.IsValid && !CB.Min.ContainsNaN() && !CB.Max.ContainsNaN())
+				{
+					CompsUnionBox += CB;
+				}
+			}
+			float ActiveOrthoFar = -1.0f;
+			if (CompsUnionBox.IsValid)
+			{
+				const FVector BoxCenter = CompsUnionBox.GetCenter();
+				const FVector BoxExt = CompsUnionBox.GetExtent();
+				const double CenterDepth = FVector::DotProduct(BoxCenter - CamLoc, CamFwd);
+				const double HalfProj =
+					FMath::Abs(CamFwd.X) * BoxExt.X +
+					FMath::Abs(CamFwd.Y) * BoxExt.Y +
+					FMath::Abs(CamFwd.Z) * BoxExt.Z;
+				const double MaxSpan = FMath::Max(CompsUnionBox.GetSize().GetMax(), static_cast<double>(SafeOrthoOrFov));
+				const double TightFar = FMath::Max(CenterDepth + HalfProj + FMath::Max(MaxSpan * 2.0, 250.0), 400.0);
+				ActiveOrthoFar = (TightFar < 100000.0) ? static_cast<float>(TightFar) : -1.0f;
+			}
+			CaptureComp->MaxViewDistanceOverride = ActiveOrthoFar;
+		}
+		else
+		{
+			CaptureComp->FOVAngle = SafeOrthoOrFov;
+			CaptureComp->MaxViewDistanceOverride = -1.0f;
+		}
 		CaptureComp->SetWorldLocationAndRotation(CamLoc, CamRot);
 		CaptureComp->PrimitiveRenderMode = ESceneCapturePrimitiveRenderMode::PRM_UseShowOnlyList;
 		CaptureComp->ClearShowOnlyComponents();
@@ -2352,6 +2437,36 @@ namespace ADO_NS
 		{
 			if (C) CaptureComp->ShowOnlyComponent(C);
 		}
+
+		// UE 5.9 SceneCaptureRendering.cpp never translates EngineShowFlags.Specular=false into
+		// FSceneView::SpecularOverrideParameter (only UGameViewportClient::Draw does). Inject a scoped
+		// view extension on CaptureComp->SceneViewExtensions so Specular=false genuinely zeroes specular!
+		class FDisableSpecularCaptureViewExtension final : public ISceneViewExtension
+		{
+		public:
+			virtual void SetupView(FSceneViewFamily& InViewFamily, FSceneView& InView) override
+			{
+				InView.SpecularOverrideParameter = FVector4f(0.0f, 0.0f, 0.0f, 0.0f);
+			}
+			virtual bool IsActiveThisFrame(const FSceneViewExtensionContext& Context) const override { return true; }
+		};
+		TSharedPtr<ISceneViewExtension, ESPMode::ThreadSafe> SpecularDisableExt;
+		if (!Flags.bSpecular)
+		{
+			SpecularDisableExt = MakeShared<FDisableSpecularCaptureViewExtension, ESPMode::ThreadSafe>();
+			CaptureComp->SceneViewExtensions.Add(SpecularDisableExt);
+		}
+		ON_SCOPE_EXIT
+		{
+			if (SpecularDisableExt.IsValid() && CaptureComp.IsValid())
+			{
+				CaptureComp->SceneViewExtensions.RemoveAll([&SpecularDisableExt](const TWeakPtr<ISceneViewExtension, ESPMode::ThreadSafe>& WeakExt)
+				{
+					TSharedPtr<ISceneViewExtension, ESPMode::ThreadSafe> Pinned = WeakExt.Pin();
+					return !Pinned.IsValid() || Pinned.Get() == SpecularDisableExt.Get();
+				});
+			}
+		};
 
 		CaptureComp->bOverrideVirtualTextureThrottle = true;
 		CaptureComp->ShowFlags.SetSubsurfaceScattering(Flags.bSubsurfaceScattering);

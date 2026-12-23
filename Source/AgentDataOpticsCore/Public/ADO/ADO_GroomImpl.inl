@@ -15,8 +15,10 @@
 #include "GroomBindingAsset.h"
 #include "GroomBindingBuilder.h"
 #include "GroomComponent.h"
+#include "GroomDeformerBuilder.h"
 #include "GroomInstance.h"
 #include "GroomResources.h"
+#include "HAL/IConsoleManager.h"
 #include "HairAttributes.h"
 #include "HairDescription.h"
 #include "HairStrandsDatas.h"
@@ -25,6 +27,7 @@
 #include "Misc/App.h"
 #include "Misc/PackageName.h"
 #include "Misc/Paths.h"
+#include "Modules/ModuleManager.h"
 #include "RHI.h"
 #include "RHIGPUReadback.h"
 #include "RenderingThread.h"
@@ -33,6 +36,9 @@
 #include "UObject/SavePackage.h"
 #include "UObject/UnrealType.h"
 
+#include <cmath>
+#include <limits>
+
 namespace ADO_NS
 {
 	namespace GroomImpl
@@ -40,10 +46,12 @@ namespace ADO_NS
 		inline bool ReadActualGpuGroomStrandsInternal(
 			UPrimitiveComponent* InComp,
 			FActualGpuGroomReadbackData& OutData,
-			bool* OutReadFromDeformedVram = nullptr)
+			bool* OutReadFromDeformedVram = nullptr,
+			TArray<float>* OutPointGroupLengthScales = nullptr)
 		{
 			OutData = FActualGpuGroomReadbackData();
 			if (OutReadFromDeformedVram) *OutReadFromDeformedVram = false;
+			if (OutPointGroupLengthScales) OutPointGroupLengthScales->Reset();
 			UGroomComponent* GroomComp = Cast<UGroomComponent>(InComp);
 			if (!GroomComp) return false;
 
@@ -60,40 +68,63 @@ namespace ADO_NS
 					FRHIBuffer* OffsetRhiBuffer = nullptr;
 					FVector FallbackOffset = FVector::ZeroVector;
 					FTransform LocalToWorld = FTransform::Identity;
+					float HairLengthScale = 1.0f;
 					bool bFromDeformedVram = false;
 				};
 
 				// Synchronize with render thread before inspecting RT-owned FHairStrandsDeformedResource buffers
 				FlushRenderingCommands();
 
+				const IConsoleVariable* SwapTypeCVar = IConsoleManager::Get().FindConsoleVariable(TEXT("r.HairStrands.SwapType"));
+				const int32 HairSwapType = SwapTypeCVar ? SwapTypeCVar->GetInt() : 2;
+				const bool bWorldPaused = GroomComp->GetWorld() ? GroomComp->GetWorld()->IsPaused() : false;
+				// UE 5.9 GroomManager.cpp:3495-3500: when SwapType==1 (EndOfFrame) and !bWorldPaused, RunHairBufferSwap
+				// swaps Current<->Previous after interpolation without changing ContinuousLODPointCount, so the freshly
+				// interpolated ContinuousLODPointCount points live in EFrameType::Previous (including on Frame 1!).
+				const bool bSwappedAtEndOfFrame = (HairSwapType == 1 && !bWorldPaused);
+
 				TArray<FGroomGroupReadbackReq> Reqs;
 				for (uint32 g = 0; g < NumGroups; ++g)
 				{
 					const FHairGroupInstance* Inst = GroomComp->GetGroupInstance(static_cast<int32>(g));
 					if (!Inst || !Inst->Strands.IsValid() || !Inst->Strands.RestResource) continue;
-					const uint32 PtCount = Inst->Strands.RestResource->GetPointCount();
-					if (PtCount == 0) continue;
+					const uint32 RestPtCount = Inst->Strands.RestResource->GetPointCount();
+					if (RestPtCount == 0) continue;
 
 					FGroomGroupReadbackReq Req;
 					Req.GroupIndex = static_cast<int32>(g);
-					Req.PointCount = PtCount;
+					Req.PointCount = RestPtCount;
 					Req.LocalToWorld = GroomComp->GetComponentTransform();
+					Req.HairLengthScale = Inst->Strands.Modifier.HairLengthScale;
 
-					if (Inst->Strands.DeformedResource)
+					// Only read Strands.DeformedResource when this group actually rendered as Strands and has active
+					// points written by RunHairStrandsInterpolation_Strands (prevents reading uninitialized VRAM tails
+					// or stale Cards/Meshes deformed buffers; honors r.HairStrands.SwapType==1 EndOfFrame ping-pong swap).
+					const bool bCanUseDeformed =
+						(Inst->Strands.DeformedResource != nullptr) &&
+						(Inst->GeometryType == EHairGeometryType::Strands) &&
+						(Inst->HairGroupPublicData != nullptr);
+					if (bCanUseDeformed)
 					{
-						const FRDGExternalBuffer& DefBuf = Inst->Strands.DeformedResource->GetBuffer(FHairStrandsDeformedResource::EFrameType::Current);
-						if (DefBuf.Buffer.IsValid() && DefBuf.Buffer->GetRHI() != nullptr)
+						const FHairStrandsDeformedResource::EFrameType DefFrame = bSwappedAtEndOfFrame
+							? FHairStrandsDeformedResource::EFrameType::Previous
+							: FHairStrandsDeformedResource::EFrameType::Current;
+						const uint32 ActivePts = Inst->HairGroupPublicData->ContinuousLODPointCount;
+						const uint32 EffectivePtCount = (ActivePts > 0) ? FMath::Min(ActivePts, RestPtCount) : 0u;
+						const FRDGExternalBuffer& DefBuf = Inst->Strands.DeformedResource->GetBuffer(DefFrame);
+						if (EffectivePtCount > 0 && DefBuf.Buffer.IsValid() && DefBuf.Buffer->GetRHI() != nullptr)
 						{
+							Req.PointCount = EffectivePtCount;
 							Req.PosRhiBuffer = DefBuf.Buffer->GetRHI();
-							Req.PosBufferBytes = FMath::Min<uint32>(Req.PosRhiBuffer->GetSize(), PtCount * static_cast<uint32>(sizeof(FPackedHairVertex)));
-							Req.FallbackOffset = Inst->Strands.DeformedResource->GetPositionOffset(FHairStrandsDeformedResource::EFrameType::Current);
+							Req.PosBufferBytes = FMath::Min<uint32>(Req.PosRhiBuffer->GetSize(), EffectivePtCount * static_cast<uint32>(sizeof(FPackedHairVertex)));
+							Req.FallbackOffset = Inst->Strands.DeformedResource->GetPositionOffset(DefFrame);
 							Req.bFromDeformedVram = true;
 							if (Inst->BindingType == EHairBindingType::Skinning)
 							{
 								// SkinningCurrentLocalToWorld is always maintained from the bound mesh (including valid Identity at world origin!)
 								Req.LocalToWorld = Inst->GetCurrentLocalToWorld();
 							}
-							const FRDGExternalBuffer& OffBuf = Inst->Strands.DeformedResource->GetPositionOffsetBuffer(FHairStrandsDeformedResource::EFrameType::Current);
+							const FRDGExternalBuffer& OffBuf = Inst->Strands.DeformedResource->GetPositionOffsetBuffer(DefFrame);
 							if (OffBuf.Buffer.IsValid() && OffBuf.Buffer->GetRHI() != nullptr && OffBuf.Buffer->GetRHI()->GetSize() >= sizeof(FVector4f))
 							{
 								Req.OffsetRhiBuffer = OffBuf.Buffer->GetRHI();
@@ -105,7 +136,7 @@ namespace ADO_NS
 						Req.PosRhiBuffer = Inst->Strands.RestResource->PositionBuffer.Buffer->GetRHI();
 						if (Req.PosRhiBuffer)
 						{
-							Req.PosBufferBytes = FMath::Min<uint32>(Req.PosRhiBuffer->GetSize(), PtCount * static_cast<uint32>(sizeof(FPackedHairVertex)));
+							Req.PosBufferBytes = FMath::Min<uint32>(Req.PosRhiBuffer->GetSize(), RestPtCount * static_cast<uint32>(sizeof(FPackedHairVertex)));
 							Req.FallbackOffset = Inst->Strands.RestResource->GetPositionOffset();
 							Req.bFromDeformedVram = false;
 							if (Inst->Strands.RestResource->PositionOffsetBuffer.Buffer.IsValid() &&
@@ -146,7 +177,7 @@ namespace ADO_NS
 							}
 							if (ToCopy.Num() > 0)
 							{
-								RHICmdList.Transition(ToCopy);
+								RHICmdList.Transition(ToCopy, ERHITransitionCreateFlags::AllowDecayPipelines);
 								for (auto& Pair : Readbacks)
 								{
 									const uint32 Bytes = ReadbackSizes.FindRef(Pair.Key);
@@ -155,7 +186,7 @@ namespace ADO_NS
 										Pair.Value->EnqueueCopy(RHICmdList, Pair.Key, Bytes);
 									}
 								}
-								RHICmdList.Transition(Restore);
+								RHICmdList.Transition(Restore, ERHIPipeline::Graphics, ERHIPipeline::All);
 							}
 						});
 					FlushRenderingCommands();
@@ -211,17 +242,41 @@ namespace ADO_NS
 						OutData.WorldPoints.Reserve(OutData.WorldPoints.Num() + UnpackCount);
 						OutData.PointTypes.Reserve(OutData.PointTypes.Num() + UnpackCount);
 						OutData.PointUCoords.Reserve(OutData.PointUCoords.Num() + UnpackCount);
+						if (OutPointGroupLengthScales)
+						{
+							OutPointGroupLengthScales->Reserve(OutPointGroupLengthScales->Num() + UnpackCount);
+						}
 
 						for (int32 i = 0; i < UnpackCount; ++i)
 						{
 							const FPackedHairVertex& V = Verts[i];
-							const FVector LocalPos(
-								static_cast<double>(static_cast<float>(V.X)) + OffsetVec.X,
-								static_cast<double>(static_cast<float>(V.Y)) + OffsetVec.Y,
-								static_cast<double>(static_cast<float>(V.Z)) + OffsetVec.Z);
-							OutData.WorldPoints.Add(Req.LocalToWorld.TransformPosition(LocalPos));
+							const float RawX = static_cast<float>(V.X);
+							const float RawY = static_cast<float>(V.Y);
+							const float RawZ = static_cast<float>(V.Z);
+							const bool bRawPosInfTrim = Req.bFromDeformedVram &&
+								(std::isinf(RawX) && RawX > 0.0f) &&
+								(std::isinf(RawY) && RawY > 0.0f) &&
+								(std::isinf(RawZ) && RawZ > 0.0f);
+							if (bRawPosInfTrim)
+							{
+								// Bypass LocalToWorld.TransformPosition: quaternion rotation computes 0 * (+Inf) = NaN even for Identity!
+								const double PosInf = std::numeric_limits<double>::infinity();
+								OutData.WorldPoints.Add(FVector(PosInf, PosInf, PosInf));
+							}
+							else
+							{
+								const FVector LocalPos(
+									static_cast<double>(RawX) + OffsetVec.X,
+									static_cast<double>(RawY) + OffsetVec.Y,
+									static_cast<double>(RawZ) + OffsetVec.Z);
+								OutData.WorldPoints.Add(Req.LocalToWorld.TransformPosition(LocalPos));
+							}
 							OutData.PointTypes.Add(V.Type);
 							OutData.PointUCoords.Add(V.UCoord);
+							if (OutPointGroupLengthScales)
+							{
+								OutPointGroupLengthScales->Add(Req.HairLengthScale);
+							}
 						}
 						bAnyDeformed = bAnyDeformed || Req.bFromDeformedVram;
 						bAllDeformed = bAllDeformed && Req.bFromDeformedVram;
@@ -326,8 +381,9 @@ namespace ADO_NS
 			}
 
 			FActualGpuGroomReadbackData GroomData;
+			TArray<float> PointGroupLengthScales;
 			bool bReadFromDeformedVram = false;
-			const bool bReadGroomInitial = ReadActualGpuGroomStrandsInternal(GroomComponent, GroomData, &bReadFromDeformedVram);
+			const bool bReadGroomInitial = ReadActualGpuGroomStrandsInternal(GroomComponent, GroomData, &bReadFromDeformedVram, &PointGroupLengthScales);
 			FBox StrandBounds(ForceInit);
 			if (bReadGroomInitial)
 			{
@@ -342,7 +398,12 @@ namespace ADO_NS
 
 			if (Session.HasHardwareRhi())
 			{
-				FBox Bounds = StrandBounds.IsValid ? StrandBounds : GroomComponent->Bounds.GetBox();
+				// Prefer live component bounds when pre-render readback was static RestResource (so animated/crouched
+				// characters do not aim the camera at bind T-pose and frustum-cull the live groom!).
+				const FBox CompBox = GroomComponent->Bounds.GetBox();
+				FBox Bounds = (bReadFromDeformedVram && StrandBounds.IsValid)
+					? StrandBounds
+					: (CompBox.IsValid && CompBox.GetSize().Size() >= 1.0 ? CompBox : StrandBounds);
 				if (!Bounds.IsValid || Bounds.GetSize().Size() < 1.0)
 				{
 					Bounds = FBox(GroomComponent->GetComponentLocation() - FVector(25.0), GroomComponent->GetComponentLocation() + FVector(25.0));
@@ -355,28 +416,60 @@ namespace ADO_NS
 						Bounds += HelmB;
 					}
 				}
-				const FVector Center = Bounds.GetCenter();
-				const float Span = FMath::Max(static_cast<float>(Bounds.GetSize().GetMax()), 22.0f);
-				const float FovDeg = 32.0f;
-				const float Dist = (Span * 0.68f) / FMath::Max(FMath::Tan(FMath::DegreesToRadians(FovDeg * 0.5f)), 0.1f);
-				const FVector CamLoc = Center + FVector(Dist * 0.45, Dist * 0.92, Span * 0.12);
-				const FRotator CamRot = (Center - CamLoc).Rotation();
+				auto ComputeGroomCam = [](const FBox& InBounds, FVector& OutCamLoc, FRotator& OutCamRot, float& OutDist, float& OutFov)
+				{
+					const FVector C = InBounds.GetCenter();
+					const float S = FMath::Max(static_cast<float>(InBounds.GetSize().GetMax()), 22.0f);
+					OutFov = 32.0f;
+					OutDist = (S * 0.68f) / FMath::Max(FMath::Tan(FMath::DegreesToRadians(OutFov * 0.5f)), 0.1f);
+					OutCamLoc = C + FVector(OutDist * 0.45, OutDist * 0.92, S * 0.12);
+					OutCamRot = (C - OutCamLoc).Rotation();
+				};
+
+				FVector CamLoc = FVector::ZeroVector;
+				FRotator CamRot = FRotator::ZeroRotator;
+				float Dist = 50.0f;
+				float FovDeg = 32.0f;
+				ComputeGroomCam(Bounds, CamLoc, CamRot, Dist, FovDeg);
 
 				Session.WarmupVirtualTextures(ShowComps, CamLoc, CamRot, /*bOrtho=*/false, FovDeg, 2);
 
-				const bool bGotWithHair = Session.CaptureAovFrame(ShowComps, CamLoc, CamRot, /*bOrtho=*/false, FovDeg, /*bBase=*/true, /*bHdr=*/true, WithHairAov, /*bEnableHair=*/true);
+				bool bGotWithHair = Session.CaptureAovFrame(ShowComps, CamLoc, CamRot, /*bOrtho=*/false, FovDeg, /*bBase=*/true, /*bHdr=*/true, WithHairAov, /*bEnableHair=*/true);
 
 				// Always re-read GPU strand VRAM after HairStrands render so live DeformedResource
 				// (skinning / simulation / RBF deformation) supersedes any pre-render static RestResource read.
 				{
 					FActualGpuGroomReadbackData PostRenderData;
+					TArray<float> PostPointGroupLengthScales;
 					bool bPostFromDeformedVram = false;
-					if (ReadActualGpuGroomStrandsInternal(GroomComponent, PostRenderData, &bPostFromDeformedVram) &&
+					if (ReadActualGpuGroomStrandsInternal(GroomComponent, PostRenderData, &bPostFromDeformedVram, &PostPointGroupLengthScales) &&
 						PostRenderData.WorldPoints.Num() > 0 &&
 						(bPostFromDeformedVram || !bReadFromDeformedVram))
 					{
 						GroomData = MoveTemp(PostRenderData);
+						PointGroupLengthScales = MoveTemp(PostPointGroupLengthScales);
 						bReadFromDeformedVram = bPostFromDeformedVram;
+
+						// If live deformed strands shifted significantly from pre-render camera bounds, re-frame once!
+						FBox LiveBounds(ForceInit);
+						for (const FVector& Pt : GroomData.WorldPoints)
+						{
+							if (!Pt.ContainsNaN() && FMath::IsFinite(Pt.X) && FMath::IsFinite(Pt.Y) && FMath::IsFinite(Pt.Z))
+							{
+								LiveBounds += Pt;
+							}
+						}
+						if (LiveBounds.IsValid && FVector::Distance(LiveBounds.GetCenter(), Bounds.GetCenter()) > FMath::Max(Bounds.GetSize().GetMax() * 0.35, 10.0))
+						{
+							if (OptionalHeadgearComponent && OptionalHeadgearComponent->Bounds.GetBox().IsValid &&
+								FVector::Distance(OptionalHeadgearComponent->Bounds.GetBox().GetCenter(), LiveBounds.GetCenter()) < 80.0)
+							{
+								LiveBounds += OptionalHeadgearComponent->Bounds.GetBox();
+							}
+							Bounds = LiveBounds;
+							ComputeGroomCam(Bounds, CamLoc, CamRot, Dist, FovDeg);
+							bGotWithHair = Session.CaptureAovFrame(ShowComps, CamLoc, CamRot, /*bOrtho=*/false, FovDeg, /*bBase=*/true, /*bHdr=*/true, WithHairAov, /*bEnableHair=*/true);
+						}
 					}
 				}
 
@@ -415,6 +508,22 @@ namespace ADO_NS
 				Report.EvaluatedGroupCount = GroomData.GroupCount;
 				Report.TotalGpuControlPointCount = GroomData.WorldPoints.Num();
 
+				// UE 5.9 HairStrandsInterpolation.usf:586, 809 intentionally writes +Inf on all 3 components for points
+				// trimmed by that group's HairLengthScale < 1.0 (check per-point group scale so untrimmed groups never mask real explosions!).
+				auto IsIntentionalLengthTrim = [&PointGroupLengthScales, &GroomData](int32 Idx, const FVector& P) -> bool
+				{
+					if (P.ContainsNaN() || !GroomData.PointUCoords.IsValidIndex(Idx)) return false;
+					const float GroupLenScale = PointGroupLengthScales.IsValidIndex(Idx) ? PointGroupLengthScales[Idx] : 1.0f;
+					if (GroupLenScale >= 0.999f) return false;
+					const bool bAllPosInf =
+						(std::isinf(P.X) && P.X > 0.0) &&
+						(std::isinf(P.Y) && P.Y > 0.0) &&
+						(std::isinf(P.Z) && P.Z > 0.0);
+					if (!bAllPosInf) return false;
+					const float U = static_cast<float>(GroomData.PointUCoords[Idx]) / 255.0f;
+					return (U >= GroupLenScale - (1.0f / 255.0f));
+				};
+
 				FBox WorldBounds(ForceInit);
 				for (int32 i = 0; i < GroomData.WorldPoints.Num(); ++i)
 				{
@@ -426,7 +535,10 @@ namespace ADO_NS
 					}
 					else
 					{
-						++Report.ExplodedStrandSegmentCount;
+						if (!IsIntentionalLengthTrim(i, Pt))
+						{
+							++Report.ExplodedStrandSegmentCount;
+						}
 						continue;
 					}
 					const bool bIsCurveStart = (i == 0) || (GroomData.PointTypes[i] == 1u) || (GroomData.PointUCoords[i] < GroomData.PointUCoords[i - 1]);
@@ -436,7 +548,10 @@ namespace ADO_NS
 						const bool bPrevFinite = !PrevPt.ContainsNaN() && FMath::IsFinite(PrevPt.X) && FMath::IsFinite(PrevPt.Y) && FMath::IsFinite(PrevPt.Z);
 						if (!bPrevFinite)
 						{
-							++Report.ExplodedStrandSegmentCount;
+							if (!IsIntentionalLengthTrim(i - 1, PrevPt))
+							{
+								++Report.ExplodedStrandSegmentCount;
+							}
 							continue;
 						}
 						const float StepCm = static_cast<float>(FVector::Distance(Pt, PrevPt));
@@ -461,7 +576,12 @@ namespace ADO_NS
 							return !V.ContainsNaN() && FMath::IsFinite(V.X) && FMath::IsFinite(V.Y) && FMath::IsFinite(V.Z);
 						};
 
+						// Use headgear's local Up axis (not hardcoded world Z) so tilted/prone characters evaluate accurately!
+						FVector HelmetUpAxis = OptionalHeadgearComponent->GetComponentTransform().TransformVector(FVector::UpVector).GetSafeNormal();
+						if (HelmetUpAxis.IsNearlyZero()) HelmetUpAxis = FVector::UpVector;
+
 						FBox HelmetBox(ForceInit);
+						double HelmetMinUp = DBL_MAX, HelmetMaxUp = -DBL_MAX;
 						for (int32 hv = 0; hv < HelmetGeom->WorldPositions.Num(); ++hv)
 						{
 							if (!HelmetGeom->ValidSectionVertexMask.IsValidIndex(hv) || HelmetGeom->ValidSectionVertexMask[hv])
@@ -470,6 +590,9 @@ namespace ADO_NS
 								if (IsFiniteHelmetVec(HP))
 								{
 									HelmetBox += HP;
+									const double UVal = FVector::DotProduct(HP, HelmetUpAxis);
+									HelmetMinUp = FMath::Min(HelmetMinUp, UVal);
+									HelmetMaxUp = FMath::Max(HelmetMaxUp, UVal);
 								}
 							}
 						}
@@ -477,34 +600,59 @@ namespace ADO_NS
 						{
 							const FVector HelmetCenter = HelmetBox.GetCenter();
 							const double HelmetMaxRad = HelmetBox.GetExtent().Size();
-							const double CrownMinZ = HelmetBox.Min.Z + HelmetBox.GetSize().Z * 0.25;
+							const double CrownMinUp = HelmetMinUp + (HelmetMaxUp - HelmetMinUp) * 0.25;
 
-							// Weld finite helmet vertices (0.5 mm tolerance) so UV seams aren't mistaken for open rim edges
+							// 27-neighbor spatial vertex weld (0.5 mm tolerance) so centerline UV seams at X==HelmetCenter.X never split!
 							constexpr double WeldGridCm = 0.05;
+							constexpr double WeldTolSq = WeldGridCm * WeldGridCm;
 							TArray<int32> VertToWeldId;
 							VertToWeldId.Init(INDEX_NONE, HelmetGeom->WorldPositions.Num());
-							TMap<FInt64Vector, int32> WeldKeyToId;
-							WeldKeyToId.Reserve(HelmetGeom->WorldPositions.Num());
-							int32 NextWeldId = 0;
+							TArray<FVector> WeldRepPos;
+							WeldRepPos.Reserve(HelmetGeom->WorldPositions.Num());
+							TMap<FInt64Vector, TArray<int32>> WeldCellToIds;
+							WeldCellToIds.Reserve(HelmetGeom->WorldPositions.Num());
 							for (int32 hv = 0; hv < HelmetGeom->WorldPositions.Num(); ++hv)
 							{
 								if (HelmetGeom->ValidSectionVertexMask.IsValidIndex(hv) && !HelmetGeom->ValidSectionVertexMask[hv]) continue;
 								const FVector& HP = HelmetGeom->WorldPositions[hv];
 								if (!IsFiniteHelmetVec(HP)) continue;
-								const FInt64Vector WKey(
+								const FInt64Vector BaseKey(
 									FMath::FloorToInt64((HP.X - HelmetCenter.X) / WeldGridCm),
 									FMath::FloorToInt64((HP.Y - HelmetCenter.Y) / WeldGridCm),
 									FMath::FloorToInt64((HP.Z - HelmetCenter.Z) / WeldGridCm));
-								if (const int32* Existing = WeldKeyToId.Find(WKey))
+								int32 FoundId = INDEX_NONE;
+								for (int64 dz = -1; dz <= 1 && FoundId == INDEX_NONE; ++dz)
 								{
-									VertToWeldId[hv] = *Existing;
+									for (int64 dy = -1; dy <= 1 && FoundId == INDEX_NONE; ++dy)
+									{
+										for (int64 dx = -1; dx <= 1 && FoundId == INDEX_NONE; ++dx)
+										{
+											if (const TArray<int32>* Bucket = WeldCellToIds.Find(BaseKey + FInt64Vector(dx, dy, dz)))
+											{
+												for (int32 CandId : *Bucket)
+												{
+													if (FVector::DistSquared(HP, WeldRepPos[CandId]) <= WeldTolSq)
+													{
+														FoundId = CandId;
+														break;
+													}
+												}
+											}
+										}
+									}
+								}
+								if (FoundId != INDEX_NONE)
+								{
+									VertToWeldId[hv] = FoundId;
 								}
 								else
 								{
-									WeldKeyToId.Add(WKey, NextWeldId);
-									VertToWeldId[hv] = NextWeldId++;
+									const int32 NewId = WeldRepPos.Add(HP);
+									WeldCellToIds.FindOrAdd(BaseKey).Add(NewId);
+									VertToWeldId[hv] = NewId;
 								}
 							}
+							const int32 NextWeldId = WeldRepPos.Num();
 
 							struct FHelmetTri
 							{
@@ -621,19 +769,63 @@ namespace ADO_NS
 								}
 							}
 
+							// Detect whether helmet is an open single-sided shell vs closed/thickened double-walled mesh
+							// (never flip FaceNormal radially on closed/double-walled helmets, which would invert inner cavity normals!).
+							int32 OpenBoundaryEdgeCount = 0;
+							for (const TPair<uint64, int32>& EdgePair : EdgeUseCount)
+							{
+								if (EdgePair.Value == 1) ++OpenBoundaryEdgeCount;
+							}
+							const bool bIsOpenSingleWalledHelmet = (OpenBoundaryEdgeCount > 0);
+							int32 OutwardNormalVotes = 0, InwardNormalVotes = 0;
+							if (bIsOpenSingleWalledHelmet)
+							{
+								for (const FHelmetTri& Tri : HelmetTris)
+								{
+									const FVector TriCenter = (Tri.P0 + Tri.P1 + Tri.P2) / 3.0;
+									if (FVector::DotProduct(Tri.FaceNormal, TriCenter - HelmetCenter) >= 0.0) ++OutwardNormalVotes;
+									else ++InwardNormalVotes;
+								}
+							}
+							const bool bFlipOpenShellGlobally = bIsOpenSingleWalledHelmet && (InwardNormalVotes > OutwardNormalVotes);
+
 							TArray<uint32> TriVisitStamp;
 							TriVisitStamp.Init(0u, HelmetTris.Num());
 							uint32 CurrentStamp = 0u;
 
-							constexpr int32 MaxStrandSamplesForHelmetQuery = 32768;
+							// Sample whole strands (rather than fixed point stride) so uniform-length strands (e.g. 16 verts/strand)
+							// never alias onto vertex 0 (scalp roots) and skip all strand tips!
+							TArray<TPair<int32, int32>> StrandRanges;
 							const int32 TotalStrandPts = GroomData.WorldPoints.Num();
-							const int32 SampleStride = FMath::Max(1, (TotalStrandPts + MaxStrandSamplesForHelmetQuery - 1) / MaxStrandSamplesForHelmetQuery);
-
-							for (int32 i = 0; i < TotalStrandPts; i += SampleStride)
 							{
+								int32 CurStart = 0;
+								for (int32 i = 1; i < TotalStrandPts; ++i)
+								{
+									const bool bStart = (GroomData.PointTypes[i] == 1u) || (GroomData.PointUCoords[i] < GroomData.PointUCoords[i - 1]);
+									if (bStart)
+									{
+										StrandRanges.Add(TPair<int32, int32>(CurStart, i));
+										CurStart = i;
+									}
+								}
+								if (CurStart < TotalStrandPts)
+								{
+									StrandRanges.Add(TPair<int32, int32>(CurStart, TotalStrandPts));
+								}
+							}
+							constexpr int32 MaxStrandSamplesForHelmetQuery = 32768;
+							const int32 StrandStride = FMath::Max(1, (TotalStrandPts + MaxStrandSamplesForHelmetQuery - 1) / MaxStrandSamplesForHelmetQuery);
+
+							for (int32 sIdx = 0; sIdx < StrandRanges.Num(); sIdx += StrandStride)
+							{
+								const int32 RangeStart = StrandRanges[sIdx].Key;
+								const int32 RangeEnd = StrandRanges[sIdx].Value;
+								for (int32 i = RangeStart; i < RangeEnd; ++i)
+								{
 								const FVector& SP = GroomData.WorldPoints[i];
 								if (!IsFiniteHelmetVec(SP)) continue;
-								if (SP.Z < CrownMinZ || FVector::Distance(SP, HelmetCenter) > HelmetMaxRad * 1.45) continue;
+								const double PtUp = FVector::DotProduct(SP, HelmetUpAxis);
+								if (PtUp < CrownMinUp || FVector::Distance(SP, HelmetCenter) > HelmetMaxRad * 1.45) continue;
 
 								++CurrentStamp;
 								if (CurrentStamp == 0u)
@@ -703,8 +895,10 @@ namespace ADO_NS
 
 									if (!bOnOpenBoundary)
 									{
-										FVector OutN = BestTri.FaceNormal;
-										if (FVector::DotProduct(OutN, BestClosest - HelmetCenter) < 0.0) OutN = -OutN;
+										// Closed/double-walled helmets already have reliable UE outward normals from
+										// ExtractActualWorldGeometryForPrimitive; only flip open single-walled shells
+										// whose global winding consensus faces inward!
+										const FVector OutN = bFlipOpenShellGlobally ? -BestTri.FaceNormal : BestTri.FaceNormal;
 										const double SignedOutCm = FVector::DotProduct(SP - BestClosest, OutN);
 										if (SignedOutCm > 0.05)
 										{
@@ -713,10 +907,20 @@ namespace ADO_NS
 										}
 									}
 								}
+								}
 							}
 							if (WorldBounds.IsValid)
 							{
-								Report.HairCrownCompressionMm = static_cast<float>(FMath::Max(0.0, (HelmetBox.Max.Z - WorldBounds.Max.Z) * 10.0));
+								// Consistent crown clearance along headgear local HelmetUpAxis (immune to posed-vs-T-pose world height offsets)
+								double LiveMaxUp = -DBL_MAX;
+								for (const FVector& Pt : GroomData.WorldPoints)
+								{
+									if (IsFiniteHelmetVec(Pt)) LiveMaxUp = FMath::Max(LiveMaxUp, FVector::DotProduct(Pt, HelmetUpAxis));
+								}
+								if (LiveMaxUp > -DBL_MAX * 0.5 && HelmetMaxUp > -DBL_MAX * 0.5)
+								{
+									Report.HairCrownCompressionMm = static_cast<float>(FMath::Max(0.0, (HelmetMaxUp - LiveMaxUp) * 10.0));
+								}
 							}
 						}
 					}
@@ -1211,7 +1415,8 @@ namespace ADO_NS
 							MinThicknessCm = 0.0f;
 							bMeasuredAnyThickness = true;
 						}
-						else if (SimRoot.Data.RestSamplePositionsBuffer.IsBulkDataLoaded())
+						else if (SimRoot.Data.RestSamplePositionsBuffer.GetBulkDataSize() > 0 &&
+							(SimRoot.Data.RestSamplePositionsBuffer.IsBulkDataLoaded() || SimRoot.Data.RestSamplePositionsBuffer.Data.CanLoadFromDisk()))
 						{
 							const int64 ByteSize = SimRoot.Data.RestSamplePositionsBuffer.GetBulkDataSize();
 							const int32 AvailableCount = static_cast<int32>(ByteSize / static_cast<int64>(sizeof(FVector4f)));
@@ -1229,9 +1434,12 @@ namespace ADO_NS
 									}
 								}
 								SimRoot.Data.RestSamplePositionsBuffer.Data.Unlock();
-								const float LodThickness = ComputeRbfSmallestPrincipalExtentCm(Pts);
-								MinThicknessCm = FMath::Min(MinThicknessCm, LodThickness);
-								bMeasuredAnyThickness = true;
+								if (Pts.Num() >= 4)
+								{
+									const float LodThickness = ComputeRbfSmallestPrincipalExtentCm(Pts);
+									MinThicknessCm = FMath::Min(MinThicknessCm, LodThickness);
+									bMeasuredAnyThickness = true;
+								}
 							}
 						}
 					}
@@ -1239,9 +1447,7 @@ namespace ADO_NS
 					if (bFoundAnySimRootLod)
 					{
 						H.MinRbfSampleCount = (MinSamples == INT32_MAX) ? 0 : MinSamples;
-						H.MinRbfThicknessCm = bMeasuredAnyThickness
-							? MinThicknessCm
-							: (H.MinRbfSampleCount >= 4 ? 999.0f : 0.0f);
+						H.MinRbfThicknessCm = bMeasuredAnyThickness ? MinThicknessCm : 0.0f;
 					}
 					else
 					{
@@ -1282,7 +1488,7 @@ namespace ADO_NS
 						const bool bSingleGuide = (InterpBulk.Header.Flags & FHairStrandsInterpolationBulkData::DataFlags_HasSingleGuideData) != 0;
 						const uint32 KCount = bSingleGuide ? 1u : 2u;
 
-						if (InterpBulk.Data.CurveInterpolation.IsBulkDataLoaded() &&
+						if ((InterpBulk.Data.CurveInterpolation.IsBulkDataLoaded() || InterpBulk.Data.CurveInterpolation.Data.CanLoadFromDisk()) &&
 							InterpCurves > 0 &&
 							Stride >= sizeof(FPackedCurveInterp) * KCount &&
 							InterpBulk.Data.CurveInterpolation.GetBulkDataSize() >= static_cast<int64>(InterpCurves) * static_cast<int64>(Stride))
@@ -1340,18 +1546,19 @@ namespace ADO_NS
 				}
 
 				// Evaluate failure flags for this group
-				// UE 5.9 GroomBuilder falls back to generated guides whenever GuideType==Imported has 0 imported guides.
-				const bool bUsesGeneratedOrUnimportedRigged =
+				// UE 5.9 GroomBuilder falls back to generated guides whenever GuideType==Imported has 0 imported guides,
+				// AND decimates imported guides down to RiggedGuideNumCurves whenever GuideType==Rigged (GroomBuilder.cpp:2592).
+				const bool bUsesGeneratedOrRigged =
 					(GuideType == EGroomGuideType::Generated) ||
 					(DescGroupsPtr != nullptr && GuideType == EGroomGuideType::Imported && ImportedGuideCount == 0) ||
-					(GuideType == EGroomGuideType::Rigged && ImportedGuideCount == 0);
+					(GuideType == EGroomGuideType::Rigged);
 
 				const bool bGuidesActuallyCollapsed =
 					(H.SimGuideCurveCount < 4) ||
 					(H.SimGuideCurveCount < MinSamplesReq && H.CurveDecimation <= 0.01f);
 
 				H.bCollapsedByDecimation =
-					bUsesGeneratedOrUnimportedRigged &&
+					bUsesGeneratedOrRigged &&
 					bGuidesActuallyCollapsed &&
 					bVisibleCardsOrMeshesUsesGlobalOrSim;
 
@@ -1524,6 +1731,8 @@ namespace ADO_NS
 			}
 
 			bool bModifiedGroom = false;
+			bool bModifiedRiggedGuides = false;
+			bool bDeferredRiggedMeshRebuild = false;
 			const bool bCanRebuildDesc = GroomAsset->CanRebuildFromDescription();
 
 			bool bBeforeHadDegenerateRbfWithValidGuides = false;
@@ -1536,7 +1745,7 @@ namespace ADO_NS
 				}
 			}
 
-			// Path 1: Restore collapsed CurveDecimation / VertexDecimation (and RiggedGuideNumCurves for unimported Rigged groups)
+			// Path 1: Restore collapsed CurveDecimation / VertexDecimation (and RiggedGuideNumCurves for all Rigged groups)
 			// when source HairDescription is available
 			if (bCanRebuildDesc && bRestoreDecimationOnGeneratedGuideGroups)
 			{
@@ -1559,26 +1768,25 @@ namespace ADO_NS
 					const int32 ImportedGuideCount = (FixDescGroupsPtr && FixDescGroupsPtr->HairGroups.IsValidIndex(H.GroupIndex))
 						? static_cast<int32>(FixDescGroupsPtr->HairGroups[H.GroupIndex].Guides.GetNumCurves())
 						: 0;
-					const bool bUnimportedRigged =
-						(GI.InterpolationSettings.GuideType == EGroomGuideType::Rigged && ImportedGuideCount == 0);
+					const bool bIsRigged = (GI.InterpolationSettings.GuideType == EGroomGuideType::Rigged);
 					const bool bGeneratedGuideFallback =
 						(GI.InterpolationSettings.GuideType == EGroomGuideType::Generated) ||
 						(FixDescGroupsPtr != nullptr && GI.InterpolationSettings.GuideType == EGroomGuideType::Imported && ImportedGuideCount == 0);
 					const bool bEligible =
 						bGeneratedGuideFallback ||
-						bUnimportedRigged ||
+						bIsRigged ||
 						(H.SimGuideCurveCount < 4);
 
 					const int32 MinDesiredGuides = FMath::Min(FMath::Max(H.SourceStrandCurveCount, 1), 16);
 					const float CurDensity = FMath::Max(GI.InterpolationSettings.HairToGuideDensity, 0.0f);
-					const float EstimatedGuides = bUnimportedRigged
+					const float EstimatedGuides = bIsRigged
 						? static_cast<float>(GI.InterpolationSettings.RiggedGuideNumCurves)
 						: static_cast<float>(H.SourceStrandCurveCount) * GI.DecimationSettings.CurveDecimation * CurDensity;
 					const bool bNeedsDecimationOrDensityRestore =
 						(GI.DecimationSettings.CurveDecimation < 0.05f) ||
-						(!bUnimportedRigged && H.SourceStrandCurveCount >= 4 && (H.SimGuideCurveCount < 4 || EstimatedGuides < static_cast<float>(MinDesiredGuides)) &&
+						(!bIsRigged && H.SourceStrandCurveCount >= 4 && (H.SimGuideCurveCount < 4 || EstimatedGuides < static_cast<float>(MinDesiredGuides)) &&
 							(GI.DecimationSettings.CurveDecimation < 1.0f || CurDensity < 1.0f));
-					const bool bNeedsRiggedGuideRestore = (bUnimportedRigged && GI.InterpolationSettings.RiggedGuideNumCurves < 4);
+					const bool bNeedsRiggedGuideRestore = (bIsRigged && GI.InterpolationSettings.RiggedGuideNumCurves < 4);
 					if (bEligible && (bNeedsDecimationOrDensityRestore || bNeedsRiggedGuideRestore))
 					{
 						if (!bModifiedGroom)
@@ -1587,7 +1795,7 @@ namespace ADO_NS
 						}
 						if (bNeedsDecimationOrDensityRestore)
 						{
-							const float Density = bUnimportedRigged
+							const float Density = bIsRigged
 								? 1.0f
 								: FMath::Max(GI.InterpolationSettings.HairToGuideDensity, 0.01f);
 							const float TargetGuides = FMath::Min(150.0f, static_cast<float>(FMath::Max(H.SourceStrandCurveCount, MinDesiredGuides)));
@@ -1597,7 +1805,7 @@ namespace ADO_NS
 								1.0f);
 							GI.DecimationSettings.CurveDecimation = FMath::Max(GI.DecimationSettings.CurveDecimation, FMath::Max(0.25f, TargetDecimation));
 							GI.DecimationSettings.VertexDecimation = 1.0f;
-							if (!bUnimportedRigged && H.SourceStrandCurveCount >= 4)
+							if (!bIsRigged && H.SourceStrandCurveCount >= 4)
 							{
 								const float PostRenCurves = static_cast<float>(H.SourceStrandCurveCount) * GI.DecimationSettings.CurveDecimation;
 								if (PostRenCurves * GI.InterpolationSettings.HairToGuideDensity < static_cast<float>(MinDesiredGuides))
@@ -1616,6 +1824,7 @@ namespace ADO_NS
 								FMath::Max(16, H.SourceStrandCurveCount),
 								4,
 								100);
+							bModifiedRiggedGuides = true;
 						}
 						++Report.FixedGroupCount;
 						bModifiedGroom = true;
@@ -1627,18 +1836,78 @@ namespace ADO_NS
 #if WITH_EDITORONLY_DATA
 					GroomAsset->CacheDerivedDatas();
 #endif
+					// FGroomDeformerBuilder::CreateSkeletalMesh unconditionally invokes HairStrandsEditor AssetHelper
+					// (null-pointer crash if HairStrandsEditor is unloaded) AND saves 3 .uasset packages to disk, so only
+					// invoke it for persisted /Game/ rigged grooms when bSaveModifiedAssets == true and HairStrandsEditor is loaded.
+					if (bModifiedRiggedGuides)
+					{
+						if (bSaveModifiedAssets &&
+							CanSaveGroomAssetToDisk(GroomAsset) &&
+							FModuleManager::Get().IsModuleLoaded(TEXT("HairStrandsEditor")) &&
+							GroomAsset->GetRiggedSkeletalMesh() != nullptr)
+						{
+							if (USkeletalMesh* NewRiggedMesh = FGroomDeformerBuilder::CreateSkeletalMesh(GroomAsset))
+							{
+								GroomAsset->SetRiggedSkeletalMesh(NewRiggedMesh);
+							}
+						}
+						else
+						{
+							bDeferredRiggedMeshRebuild = true;
+						}
+					}
 					GroomAsset->UpdateHairGroupsInfo();
+					GroomAsset->UpdateCachedSettings();
 					GroomAsset->MarkPackageDirty();
 				}
 			}
 
-			// Path 2: Fallback when HairDescription was stripped (cooked/imported-cards-only):
-			// disable GlobalInterpolation on all visible LODs using it when RBF is degenerate
-			// (or asset-wide if LODs is empty), and on visible Card/Mesh LODs for bottleneck/collapse.
-			if (!bCanRebuildDesc && bDisableGlobalInterpFallbackIfNoHairDesc)
+			// Rebuild UGroomBindingAsset synchronously after Path 1 when HairDescription is present (bCanRebuildDesc)
+			// BEFORE checking whether Path 2 fallback is needed (so valid Path 1 guide repairs keep RBF active, while
+			// unrepairable coplanar imported guides or disabled Path 1 cleanly fall through to Path 2!).
+			BindingAsset = ResolveGroomBindingAssetFromComponent(GroomComp);
+			bool bBindingRebuildFailed = false;
+			if (bCanRebuildDesc &&
+				bRebuildBindingSynchronously && (bModifiedGroom || bBeforeHadDegenerateRbfWithValidGuides) &&
+				BindingAsset && CanMutateGroomAssetInMemory(BindingAsset))
 			{
+				if (BindingAsset->GetGroom() == GroomAsset && BindingAsset->HasValidTarget())
+				{
+					BindingAsset->Modify();
+					BindingAsset->Build();
+					FAssetCompilingManager::Get().FinishCompilationForObjects({ BindingAsset });
+					if (BindingAsset->IsValid())
+					{
+						BindingAsset->MarkPackageDirty();
+						Report.bRebuiltBinding = true;
+					}
+					else
+					{
+						bBindingRebuildFailed = true;
+					}
+				}
+			}
+
+			// Check if Path 1 + Binding rebuild already resolved all defects (avoids redundant Path 2 or double audit)
+			FGroomBindingAuditReport MidAudit;
+			bool bHasMidAudit = false;
+			bool bNeedPath2Fallback = !bCanRebuildDesc;
+			if (bCanRebuildDesc && bDisableGlobalInterpFallbackIfNoHairDesc)
+			{
+				MidAudit = AuditGroomCardBindingAndRbfHealthImpl(GroomComp, 4.0f, 0.5f, TEXT(""), 128);
+				bHasMidAudit = true;
+				bNeedPath2Fallback = !MidAudit.bPassed;
+			}
+
+			// Path 2: Fallback when HairDescription was stripped (cooked/imported-cards-only) OR when Path 1 + Binding
+			// rebuild could not repair a degenerate RBF / bottleneck group (e.g., coplanar imported guides or caller
+			// disabled decimation restore): disable GlobalInterpolation in-place without calling UpdateResource()!
+			if (bNeedPath2Fallback && bDisableGlobalInterpFallbackIfNoHairDesc)
+			{
+				const FGroomBindingAuditReport& Path2SourceAudit = bHasMidAudit ? MidAudit : BeforeAudit;
+				bool bPath2Modified = false;
 				TArray<FHairGroupsLOD>& LodGroups = GroomAsset->GetHairGroupsLOD();
-				for (const FGroomGroupBindingHealth& H : BeforeAudit.Groups)
+				for (const FGroomGroupBindingHealth& H : Path2SourceAudit.Groups)
 				{
 					if (!H.bCollapsedByDecimation && !H.bDegenerateRbf && !H.bSingleGuideBottleneck)
 					{
@@ -1668,6 +1937,7 @@ namespace ADO_NS
 								LodSet.GlobalInterpolation = EGroomOverrideType::Disable;
 								bPatchedGroup = true;
 								bModifiedGroom = true;
+								bPath2Modified = true;
 							}
 						}
 					}
@@ -1680,6 +1950,7 @@ namespace ADO_NS
 						GroomAsset->SetEnableGlobalInterpolation(false);
 						bPatchedGroup = true;
 						bModifiedGroom = true;
+						bPath2Modified = true;
 					}
 
 					if (bPatchedGroup)
@@ -1689,41 +1960,16 @@ namespace ADO_NS
 					}
 				}
 
-				if (bModifiedGroom)
+				if (bPath2Modified)
 				{
-#if WITH_EDITOR
-					// Do NOT call UpdateCachedSettings() before UpdateResource(): UpdateResource() diffs
-					// CachedHairGroupsLOD against GetHairGroupsLOD() to broadcast OnGroomAssetResourcesChanged
-					// and refreshes cached settings itself at the end.
-					GroomAsset->UpdateResource();
-#endif
+					// Safe in-place metadata refresh: never call GroomAsset->UpdateResource() on stripped grooms
+					// (crashes on empty CachedHairGroupsLOD and wipes baked Cards.LODs via BuildCardsData()), and
+					// never broadcast OnGroomAssetResourcesChanged (which invokes UGroomBindingAsset::InvalidateBinding
+					// and wipes bulk data on stripped grooms' bindings). GroomComp->InvalidateAndRecreate() below updates the scene.
+					GroomAsset->UpdateHairGroupsInfo();
+					GroomAsset->UpdateCachedSettings();
 					GroomAsset->MarkPackageDirty();
-				}
-			}
-
-			// Rebuild UGroomBindingAsset synchronously ONLY when HairDescription is present (bCanRebuildDesc)
-			// and Path 2 stripped-groom fallback did not run; calling BindingAsset->Build() on a stripped groom
-			// calls Reset() and wipes all binding bulk data because GetHairStrandsDatas() returns false!
-			BindingAsset = ResolveGroomBindingAssetFromComponent(GroomComp);
-			bool bBindingRebuildFailed = false;
-			if (bCanRebuildDesc && !Report.bDisabledGlobalInterpFallback &&
-				bRebuildBindingSynchronously && (bModifiedGroom || bBeforeHadDegenerateRbfWithValidGuides) &&
-				BindingAsset && CanMutateGroomAssetInMemory(BindingAsset))
-			{
-				if (BindingAsset->GetGroom() == GroomAsset && BindingAsset->HasValidTarget())
-				{
-					BindingAsset->Modify();
-					BindingAsset->Build();
-					FAssetCompilingManager::Get().FinishCompilationForObjects({ BindingAsset });
-					if (BindingAsset->IsValid())
-					{
-						BindingAsset->MarkPackageDirty();
-						Report.bRebuiltBinding = true;
-					}
-					else
-					{
-						bBindingRebuildFailed = true;
-					}
+					bHasMidAudit = false; // Force fresh post-Path-2 audit below
 				}
 			}
 
@@ -1759,12 +2005,14 @@ namespace ADO_NS
 				Report.bSavedAssets = bAnySaved && bAllSavesOk;
 			}
 
-			const FGroomBindingAuditReport AfterAudit = AuditGroomCardBindingAndRbfHealthImpl(GroomComp, 4.0f, 0.5f, TEXT(""), 128);
+			const FGroomBindingAuditReport AfterAudit = bHasMidAudit
+				? MidAudit
+				: AuditGroomCardBindingAndRbfHealthImpl(GroomComp, 4.0f, 0.5f, TEXT(""), 128);
 			ExtractMinStats(AfterAudit, Report.AfterMinSimGuides, Report.AfterMinRbfSamples);
 			Report.bSuccess = AfterAudit.bPassed && !bBindingRebuildFailed;
 
 			Report.SummaryLog = FString::Printf(
-				TEXT("[AgentDataOptics — GroomBindingFix] %s (%s) | FixedGroups=%d FallbackDisableRbf=%s RebuiltBinding=%s%s Saved=%s | SimGuides: %d->%d | RbfSamples: %d->%d | AfterFailures=[%s]"),
+				TEXT("[AgentDataOptics — GroomBindingFix] %s (%s) | FixedGroups=%d FallbackDisableRbf=%s RebuiltBinding=%s%s Saved=%s | SimGuides: %d->%d | RbfSamples: %d->%d | AfterFailures=[%s]%s"),
 				*GroomAsset->GetName(),
 				Report.bSuccess ? TEXT("SUCCESS") : TEXT("PARTIAL_OR_FAILED"),
 				Report.FixedGroupCount,
@@ -1776,7 +2024,8 @@ namespace ADO_NS
 				Report.AfterMinSimGuides,
 				Report.BeforeMinRbfSamples,
 				Report.AfterMinRbfSamples,
-				*FString::Join(AfterAudit.FailureCodes, TEXT(", ")));
+				*FString::Join(AfterAudit.FailureCodes, TEXT(", ")),
+				bDeferredRiggedMeshRebuild ? TEXT(" [Note: RiggedSkeletalMesh rebuild deferred; requires persisted /Game/ groom + HairStrandsEditor + bSaveModifiedAssets=true]") : TEXT(""));
 
 			return Report;
 		}

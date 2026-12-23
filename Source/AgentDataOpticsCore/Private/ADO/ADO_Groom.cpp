@@ -9,6 +9,26 @@
 
 namespace ADO_NS
 {
+#if ADO_WITH_GROOM
+	namespace GroomStaticRegistrarInternal
+	{
+		struct FStaticGroomBackendRegistrar
+		{
+			FStaticGroomBackendRegistrar()
+			{
+				FGroomBackendHooks Hooks;
+				Hooks.InspectGroom = &GroomImpl::InspectGroomDataOpticsImpl;
+				Hooks.ReadStrands = &GroomImpl::ReadActualGpuGroomStrandsImpl;
+				Hooks.InspectGroomAsset = &GroomImpl::InspectGroomAssetImpl;
+				Hooks.AuditGroomCardBindingAndRbfHealth = &GroomImpl::AuditGroomCardBindingAndRbfHealthImpl;
+				Hooks.AutoFixMetaHumanMediumGroomCardBinding = &GroomImpl::AutoFixMetaHumanMediumGroomCardBindingImpl;
+				Hooks.DoesMaterialSlotRequireHairStrandsUsage = &GroomImpl::DoesGroomMaterialSlotRequireHairStrandsUsageImpl;
+				RegisterGroomBackend(Hooks);
+			}
+		};
+		static FStaticGroomBackendRegistrar GStaticGroomBackendRegistrar;
+	}
+#endif
 	bool ReadActualGpuGroomStrandsForComponent(
 		UPrimitiveComponent* GroomComp,
 		FActualGpuGroomReadbackData& OutData)
