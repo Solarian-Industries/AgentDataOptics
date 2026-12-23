@@ -517,10 +517,10 @@ namespace ADO_NS
 					const bool bBothModularSkin = (LayerRanks[a] == 0 && LayerRanks[b] == 0);
 					if (bBothModularSkin) continue;
 
-					// Require genuine 3D AABB overlap (expanded by 3 cm) for BOTH cross-rank and same-rank pairs
-					// so spatially disjoint components (e.g. Face vs Tunic in UnderView/Overhead, or separated props)
-					// do not generate false hover or poke-through when projecting along oblique spherical views.
-					if (!CompBounds[a].IsValid || !CompBounds[b].IsValid || !CompBounds[a].ExpandBy(3.0).Intersect(CompBounds[b]))
+					// Require genuine 3D AABB proximity within SafeMaxSearchCm for cross-rank and same-rank pairs
+					// so spatially disjoint distant props (> SafeMaxSearchCm apart) never generate false cross-rank
+					// defects while floating panels/hats/accessories up to SafeMaxSearchCm off the body are still caught.
+					if (!CompBounds[a].IsValid || !CompBounds[b].IsValid || !CompBounds[a].ExpandBy(static_cast<double>(SafeMaxSearchCm)).Intersect(CompBounds[b]))
 					{
 						continue;
 					}

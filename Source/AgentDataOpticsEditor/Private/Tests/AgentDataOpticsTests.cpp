@@ -3724,38 +3724,57 @@ bool FADOClothGarmentAndMultiCompBugHuntTest::RunTest(const FString& Parameters)
 		TestEqual(TEXT("Gown -> Rank 2"), CheckRank(TEXT("Gown")), 2);
 	}
 
-	// 2. TopologyAudit: valence-6 radial needle spike (all lateral dihedrals < 60 deg) MUST be caught,
-	//    and single-walled meshes MUST report DoubleWallInnerVertCount == 0 & EstimatedWallThicknessCm == 0
+	// 2. TopologyAudit: true regular valence-6 hexagonal needle spike (all apex lateral dihedrals < 60 deg!) MUST be caught,
+	//    single-walled meshes MUST report DoubleWallInnerVertCount == 0 & EstimatedWallThicknessCm == 0,
+	//    and neither flat graded-density panels nor concave inward pits may false-flag radial cone spikes.
 	{
-		const int32 N = 8;
-		const float Step = 1.0f;
-		TArray<FVector3f> Pos;
-		TArray<FIntVector> Tris;
-		for (int32 y = 0; y <= N; ++y)
+		auto BuildHexPatch = [&](const FString& Name, float CenterZ) -> UStaticMesh*
 		{
-			for (int32 x = 0; x <= N; ++x)
+			// 3-ring triangular hex lattice (radius 1, 2, 3 cm; exact 60 deg sectors so every apex lateral dihedral < 60 deg!)
+			TArray<FVector3f> Pos;
+			TArray<FIntVector> Tris;
+			Pos.Add(FVector3f(0.0f, 0.0f, CenterZ)); // idx 0 = center apex
+			const int32 Rings = 3;
+			// Simple concentric 6-sector fan rings (6 vertices per ring at exact 60-deg increments, r = 1, 2, 3 cm)
+			for (int32 r = 1; r <= Rings; ++r)
 			{
-				const bool bCenter = (x == N / 2 && y == N / 2);
-				Pos.Add(FVector3f((x - N * 0.5f) * Step, (y - N * 0.5f) * Step, bCenter ? 4.0f : 0.0f));
+				const float Rad = static_cast<float>(r);
+				for (int32 k = 0; k < 6; ++k)
+				{
+					const float Ang = (2.0f * PI * static_cast<float>(k)) / 6.0f;
+					Pos.Add(FVector3f(FMath::Cos(Ang) * Rad, FMath::Sin(Ang) * Rad, 0.0f));
+				}
 			}
-		}
-		for (int32 y = 0; y < N; ++y)
-		{
-			for (int32 x = 0; x < N; ++x)
+			// Inner fan around apex (idx 0 -> ring 1 indices 1..6), CW winding in LH so Cross(P2-P0, P1-P0) = +Z
+			for (int32 k = 0; k < 6; ++k)
 			{
-				const int32 V00 = y * (N + 1) + x;
-				const int32 V10 = V00 + 1;
-				const int32 V01 = V00 + (N + 1);
-				const int32 V11 = V01 + 1;
-				// Consistent diagonal gives interior vertices valence 6
-				Tris.Add(FIntVector(V00, V11, V10));
-				Tris.Add(FIntVector(V00, V01, V11));
+				const int32 A = 1 + k;
+				const int32 B = 1 + ((k + 1) % 6);
+				Tris.Add(FIntVector(0, B, A));
 			}
-		}
-		TStrongObjectPtr<UStaticMesh> Valence6SpikeSM(CreateIndexedStaticMesh(TEXT("ADO_BugHunt_Valence6Spike"), Pos, Tris));
+			// Outer rings (r=1..2 -> r+1)
+			for (int32 r = 1; r < Rings; ++r)
+			{
+				const int32 Base0 = 1 + (r - 1) * 6;
+				const int32 Base1 = 1 + r * 6;
+				for (int32 k = 0; k < 6; ++k)
+				{
+					const int32 kn = (k + 1) % 6;
+					const int32 A0 = Base0 + k, B0 = Base0 + kn;
+					const int32 A1 = Base1 + k, B1 = Base1 + kn;
+					Tris.Add(FIntVector(A0, B0, B1));
+					Tris.Add(FIntVector(A0, B1, A1));
+				}
+			}
+			return CreateIndexedStaticMesh(Name, Pos, Tris);
+		};
+
+		// Outward regular valence-6 needle (+4.5 cm along +Z): apex lateral dihedrals are ~59 deg (< 70 deg),
+		// proving bRadialConeSpike catches true valence-6+ needles!
+		TStrongObjectPtr<UStaticMesh> Valence6SpikeSM(BuildHexPatch(TEXT("ADO_BugHunt_Valence6Spike"), 4.5f));
 		const FADOMeshTopologyAuditReport SpikeAudit = Sub->AuditMeshOrGarmentTopology(Valence6SpikeSM.Get());
 		TestTrue(TEXT("Valence-6 spike mesh audit succeeds"), SpikeAudit.bSuccess);
-		TestTrue(FString::Printf(TEXT("Valence-6 radial needle spike caught even when dihedrals < 60 deg (%s)"), *SpikeAudit.SummaryLog),
+		TestTrue(FString::Printf(TEXT("Valence-6 radial needle spike caught even when apex dihedrals < 60 deg (%s)"), *SpikeAudit.SummaryLog),
 			SpikeAudit.IsolatedSpikeVertCount >= 1);
 		TestFalse(TEXT("Single-walled spike mesh is not double-walled"), SpikeAudit.bIsDoubleWalledMesh);
 		TestEqual(TEXT("Single-walled mesh reports DoubleWallInnerVertCount == 0"), SpikeAudit.DoubleWallInnerVertCount, 0);
@@ -3791,6 +3810,16 @@ bool FADOClothGarmentAndMultiCompBugHuntTest::RunTest(const FString& Parameters)
 			TestTrue(TEXT("Flat graded-density panel audit succeeds"), FlatAudit.bSuccess);
 			TestEqual(FString::Printf(TEXT("Flat graded-density panel has 0 false spikes (%s)"), *FlatAudit.SummaryLog),
 				FlatAudit.IsolatedSpikeVertCount, 0);
+		}
+
+		// Concave inward regular valence-6 dimple/pit (-4.5 cm along -Z, opposite to +Z outward normals, apex dihedrals ~59 deg < 70 deg):
+		// MUST NOT false-flag outward radial cone spike!
+		{
+			TStrongObjectPtr<UStaticMesh> ConcavePitSM(BuildHexPatch(TEXT("ADO_BugHunt_ConcavePit"), -4.5f));
+			const FADOMeshTopologyAuditReport PitAudit = Sub->AuditMeshOrGarmentTopology(ConcavePitSM.Get());
+			TestTrue(TEXT("Concave pit mesh audit succeeds"), PitAudit.bSuccess);
+			TestEqual(FString::Printf(TEXT("Concave inward pit has 0 false outward radial spikes (%s)"), *PitAudit.SummaryLog),
+				PitAudit.IsolatedSpikeVertCount, 0);
 		}
 	}
 
@@ -3946,6 +3975,32 @@ bool FADOClothGarmentAndMultiCompBugHuntTest::RunTest(const FString& Parameters)
 			DisjointRep.TotalPokeThroughPixels, 0);
 		TestEqual(FString::Printf(TEXT("Clean Tunic + disjoint far ArmorShield causes 0 false hover pixels (%s)"), *DisjointRep.SummaryLog),
 			DisjointRep.TotalHoveringFloatingPixels, 0);
+
+		// Floating ArmorPanel separated 4.5 cm AABB gap (> 3 cm, front-surface gap 9.5 cm <= SafeMaxSearchCm=14 cm) in front of Body: MUST be measured and catch hover!
+		{
+			TStrongObjectPtr<UStaticMesh> HoverPanelCyl(BuildCylinderMesh(TEXT("ADO_BugHunt_HoverPanel"), 2.5f, 70.0f, 100.0f, 16, 4, OpaqueMat.Get()));
+			AActor* HoverActor = World->SpawnActor<AActor>();
+			HoverActor->SetActorLocation(FVector(750.0, 0.0, 0.0));
+			UStaticMeshComponent* HBody = NewObject<UStaticMeshComponent>(HoverActor, TEXT("Body"));
+			HBody->SetStaticMesh(BodyCyl.Get());
+			HoverActor->SetRootComponent(HBody);
+			HBody->RegisterComponent();
+
+			UStaticMeshComponent* HArmor = NewObject<UStaticMeshComponent>(HoverActor, TEXT("ArmorPanel"));
+			HArmor->SetStaticMesh(HoverPanelCyl.Get());
+			HArmor->SetupAttachment(HBody);
+			// Body front surface at Y=+15 cm; ArmorPanel spans Y=[19.5, 24.5] cm (4.5 cm AABB gap > 3 cm; 9.5 cm surface gap <= 14 cm)
+			HArmor->SetRelativeLocation(FVector(0.0, 22.0, 0.0));
+			HArmor->RegisterComponent();
+
+			World->SendAllEndOfFrameUpdates();
+			FlushRenderingCommands();
+
+			const FADOActorMultiComponentReport HoverRep = Sub->RunActorMultiComponentDataOptics(
+				HoverActor, 128, /*bIncludeFourCanonicalViews=*/false, TEXT(""), 14.0f, 22.0f);
+			TestTrue(FString::Printf(TEXT("Floating ArmorPanel (4.5 cm AABB / 9.5 cm surface gap) is caught by cross-rank hover check (%s)"), *HoverRep.SummaryLog),
+				HoverRep.TotalHoveringFloatingPixels > 0);
+		}
 
 		// 4. GarmentFit multi-layer support: headless Body (0..130 cm) + Face (130..155 cm) + fitted Tunic (60..124 cm, 4 mm clearance)
 		TStrongObjectPtr<UStaticMesh> FaceCyl(BuildCylinderMesh(TEXT("ADO_BugHunt_FaceCyl"), 9.5f, 130.0f, 155.0f, 18, 6, OpaqueMat.Get()));

@@ -701,6 +701,7 @@ namespace ADO_NS
 
 		TMap<int32, TArray<int32>> OuterAdj;
 		TMap<int32, FVector3f> CanonPos;
+		TMap<int32, FVector3f> CanonOutwardNormalSum;
 		TMap<uint64, int32> EdgeTopoIncidence;
 		TMap<uint64, TArray<FVector3f, TInlineAllocator<2>>> EdgeTriNormals;
 		TArray<float> OuterEdgeLengths;
@@ -747,6 +748,12 @@ namespace ADO_NS
 			if (FMath::IsFinite(E20) && E20 > 1.0e-4f) OuterEdgeLengths.Add(E20);
 
 			const FVector3f TriN = Cross.GetSafeNormal();
+			if (!TriN.IsNearlyZero() && !TriN.ContainsNaN())
+			{
+				CanonOutwardNormalSum.FindOrAdd(C0) += TriN;
+				CanonOutwardNormalSum.FindOrAdd(C1) += TriN;
+				CanonOutwardNormalSum.FindOrAdd(C2) += TriN;
+			}
 
 			const int32 Pairs[3][2] = { { C0, C1 }, { C1, C2 }, { C2, C0 } };
 			for (int32 p = 0; p < 3; ++p)
@@ -876,22 +883,26 @@ namespace ADO_NS
 				const float PeakRatio = DistToAvg / FMath::Max(MeanIncidentEdge, 1.0e-4f);
 				const float VertDihed = VertMaxDihedralDeg.FindRef(CK);
 
-				// Classic sharp-dihedral spike OR true 3D out-of-plane radial needle/cone spike
+				// Classic sharp-dihedral spike OR true 3D outward-protruding radial needle/cone spike
 				// (on a valence-6+ cone, lateral dihedrals are mathematically bounded < 60 deg even for an arbitrarily tall needle;
-				// requiring VertDihed >= 20 deg AND MinNeighborConeDot > 0.45 proves every neighbor sits below the cone apex,
-				// preventing false flags on flat coplanar graded-density quads!).
+				// requiring VertDihed >= 20 deg, MinNeighborConeDot > 0.45, AND outward protrusion along the surrounding
+				// 1-ring surface normal prevents false flags on flat coplanar graded-density quads and concave pits/dimples!).
 				const bool bSharpDihedralSpike = (VertDihed >= 70.0f) && (DistToAvg > SpikeDistFloor);
 				bool bRadialConeSpike = false;
 				if (!bSharpDihedralSpike && VertDihed >= 20.0f && DistToAvg > SpikeDistFloor && MaxIncidentEdge > SpikeEdgeFloor && PeakRatio > 0.65f)
 				{
 					const FVector3f ConeAxis = (CKV.Value - AvgP) / DistToAvg;
 					float MinNeighborConeDot = 1.0f;
+					FVector3f AvgNbrNormal = FVector3f::ZeroVector;
 					for (const int32 NC : *Nbrs)
 					{
 						const FVector3f EdgeFromNbr = (CKV.Value - CanonPos.FindRef(NC)).GetSafeNormal();
 						MinNeighborConeDot = FMath::Min(MinNeighborConeDot, FVector3f::DotProduct(EdgeFromNbr, ConeAxis));
+						AvgNbrNormal += CanonOutwardNormalSum.FindRef(NC);
 					}
-					bRadialConeSpike = (MinNeighborConeDot > 0.45f);
+					const bool bProtrudesOutward = AvgNbrNormal.IsNearlyZero() ||
+						(FVector3f::DotProduct(ConeAxis, AvgNbrNormal.GetSafeNormal()) > 0.20f);
+					bRadialConeSpike = (MinNeighborConeDot > 0.45f) && bProtrudesOutward;
 				}
 				if (bSharpDihedralSpike || bRadialConeSpike)
 				{
