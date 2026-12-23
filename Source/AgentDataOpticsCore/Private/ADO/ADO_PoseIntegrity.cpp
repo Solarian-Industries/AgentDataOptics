@@ -194,7 +194,9 @@ namespace ADO_NS
 			const IAnimClassInterface* AnimIface = IAnimClassInterface::GetFromClass(AnimClass);
 			if (!AnimIface) return;
 
-			const UObject* ContainerObj = OptionalInstance ? static_cast<const UObject*>(OptionalInstance) : static_cast<const UObject*>(AnimClass->GetDefaultObject());
+			const UObject* ContainerObj = (OptionalInstance && OptionalInstance->IsA(AnimClass))
+				? static_cast<const UObject*>(OptionalInstance)
+				: static_cast<const UObject*>(AnimClass->GetDefaultObject());
 			for (FStructProperty* NodeProp : AnimIface->GetAnimNodeProperties())
 			{
 				if (!NodeProp || !NodeProp->Struct) continue;
@@ -644,7 +646,8 @@ namespace ADO_NS
 		bool bMainCopyPose = false;
 		bool bMainCopyPoseTargetsBody = false;
 		bool bMainRigLogic = false;
-		if (FaceComponent->bEnableAnimation && FaceComponent->AnimClass != nullptr)
+		if (FaceComponent->GetAnimationMode() == EAnimationMode::AnimationBlueprint &&
+			FaceComponent->bEnableAnimation && FaceComponent->AnimClass != nullptr)
 		{
 			PoseIntegrityDetail::InspectAnimClassForCopyPoseAndRigLogic(
 				FaceComponent->AnimClass, FaceComponent->GetAnimInstance(),
@@ -726,6 +729,7 @@ namespace ADO_NS
 		}
 
 		// Live RBF driver bone neutral local-rotation offset vs Face DNA RefPose
+		bool bHasNonFiniteLiveFaceTransform = false;
 		if (bHasFaceLive)
 		{
 			for (const TCHAR* NameStr : RbfDriverBoneNames)
@@ -735,6 +739,14 @@ namespace ADO_NS
 				if (FaceIdx == INDEX_NONE || !FaceLiveCS.IsValidIndex(FaceIdx) || !FaceRefLocal.IsValidIndex(FaceIdx)) continue;
 
 				const int32 ParentIdx = FaceRef.GetParentIndex(FaceIdx);
+				const bool bSelfFinite = PoseIntegrityDetail::IsFiniteTransform(FaceLiveCS[FaceIdx]);
+				const bool bParentFinite = (ParentIdx == INDEX_NONE || !FaceLiveCS.IsValidIndex(ParentIdx) || PoseIntegrityDetail::IsFiniteTransform(FaceLiveCS[ParentIdx]));
+				if (!bSelfFinite || !bParentFinite)
+				{
+					bHasNonFiniteLiveFaceTransform = true;
+					Report.MaxRbfDriverNeutralRotDeltaDeg = 180.0f;
+					continue;
+				}
 				const FTransform LiveLocal = (ParentIdx != INDEX_NONE && FaceLiveCS.IsValidIndex(ParentIdx))
 					? FaceLiveCS[FaceIdx].GetRelativeTransform(FaceLiveCS[ParentIdx])
 					: FaceLiveCS[FaceIdx];
@@ -748,44 +760,76 @@ namespace ADO_NS
 
 		if (bHasFaceLive && FaceHeadIdx != INDEX_NONE && FaceRefCS.IsValidIndex(FaceHeadIdx))
 		{
-			Report.LiveHeadShiftFromDnaRefMm = static_cast<float>(
-				FVector::Distance(FaceLiveCS[FaceHeadIdx].GetLocation(), FaceRefCS[FaceHeadIdx].GetLocation()) * 10.0);
-			Report.LiveHeadRotShiftFromDnaRefDeg = PoseIntegrityDetail::QuatAngularDistanceDeg(
-				FaceLiveCS[FaceHeadIdx].GetRotation(), FaceRefCS[FaceHeadIdx].GetRotation());
-
-			// Neck shear: change in relative bone vector across head<->neck_01 and neck_01<->spine/pelvis vs DNA RefPose
-			const int32 FaceNeckIdx = (FaceRef.FindBoneIndex(FName(TEXT("neck_01"))) != INDEX_NONE)
-				? FaceRef.FindBoneIndex(FName(TEXT("neck_01")))
-				: FaceRef.FindBoneIndex(FName(TEXT("neck_02")));
-			if (FaceNeckIdx != INDEX_NONE && FaceLiveCS.IsValidIndex(FaceNeckIdx) && FaceRefCS.IsValidIndex(FaceNeckIdx))
+			if (!PoseIntegrityDetail::IsFiniteTransform(FaceLiveCS[FaceHeadIdx]))
 			{
-				const FVector LiveHeadNeck = FaceLiveCS[FaceHeadIdx].GetLocation() - FaceLiveCS[FaceNeckIdx].GetLocation();
-				const FVector RefHeadNeck = FaceRefCS[FaceHeadIdx].GetLocation() - FaceRefCS[FaceNeckIdx].GetLocation();
-				const float HeadNeckShearMm = static_cast<float>(FVector::Distance(LiveHeadNeck, RefHeadNeck) * 10.0);
-				Report.LiveNeckShearMm = FMath::Max(Report.LiveNeckShearMm, HeadNeckShearMm);
-
-				int32 AnchorIdx = FaceRef.FindBoneIndex(FName(TEXT("spine_05")));
-				if (AnchorIdx == INDEX_NONE) AnchorIdx = FaceRef.FindBoneIndex(FName(TEXT("spine_04")));
-				if (AnchorIdx == INDEX_NONE) AnchorIdx = FaceRef.FindBoneIndex(FName(TEXT("pelvis")));
-				if (AnchorIdx == INDEX_NONE) AnchorIdx = FaceRef.GetParentIndex(FaceNeckIdx);
-				if (AnchorIdx != INDEX_NONE && FaceLiveCS.IsValidIndex(AnchorIdx) && FaceRefCS.IsValidIndex(AnchorIdx))
-				{
-					const FVector LiveNeckSpine = FaceLiveCS[FaceNeckIdx].GetLocation() - FaceLiveCS[AnchorIdx].GetLocation();
-					const FVector RefNeckSpine = FaceRefCS[FaceNeckIdx].GetLocation() - FaceRefCS[AnchorIdx].GetLocation();
-					const float NeckSpineShearMm = static_cast<float>(FVector::Distance(LiveNeckSpine, RefNeckSpine) * 10.0);
-					Report.LiveNeckShearMm = FMath::Max(Report.LiveNeckShearMm, NeckSpineShearMm);
-				}
+				bHasNonFiniteLiveFaceTransform = true;
+				Report.LiveHeadShiftFromDnaRefMm = 9999.0f;
+				Report.LiveHeadRotShiftFromDnaRefDeg = 180.0f;
+				Report.LiveNeckShearMm = 9999.0f;
 			}
-
-			if (bHasBodyLive && BodyHeadIdx != INDEX_NONE && BodyLiveCS.IsValidIndex(BodyHeadIdx))
+			else
 			{
-				const FVector FaceHeadWorld = FaceComponent->GetComponentTransform().TransformPosition(FaceLiveCS[FaceHeadIdx].GetLocation());
-				const FVector BodyHeadWorld = BodyComponent->GetComponentTransform().TransformPosition(BodyLiveCS[BodyHeadIdx].GetLocation());
-				Report.LiveHeadMatchToBodyMm = static_cast<float>(FVector::Distance(FaceHeadWorld, BodyHeadWorld) * 10.0);
+				const double HeadDistMm = FVector::Distance(FaceLiveCS[FaceHeadIdx].GetLocation(), FaceRefCS[FaceHeadIdx].GetLocation()) * 10.0;
+				Report.LiveHeadShiftFromDnaRefMm = FMath::IsFinite(HeadDistMm) ? static_cast<float>(HeadDistMm) : 9999.0f;
+				Report.LiveHeadRotShiftFromDnaRefDeg = PoseIntegrityDetail::QuatAngularDistanceDeg(
+					FaceLiveCS[FaceHeadIdx].GetRotation(), FaceRefCS[FaceHeadIdx].GetRotation());
+
+				// Neck shear: change in relative bone vector across head<->neck_01 and neck_01<->spine/pelvis vs DNA RefPose
+				const int32 FaceNeckIdx = (FaceRef.FindBoneIndex(FName(TEXT("neck_01"))) != INDEX_NONE)
+					? FaceRef.FindBoneIndex(FName(TEXT("neck_01")))
+					: FaceRef.FindBoneIndex(FName(TEXT("neck_02")));
+				if (FaceNeckIdx != INDEX_NONE && FaceLiveCS.IsValidIndex(FaceNeckIdx) && FaceRefCS.IsValidIndex(FaceNeckIdx))
+				{
+					if (!PoseIntegrityDetail::IsFiniteTransform(FaceLiveCS[FaceNeckIdx]))
+					{
+						bHasNonFiniteLiveFaceTransform = true;
+						Report.LiveNeckShearMm = 9999.0f;
+					}
+					else
+					{
+						const FVector LiveHeadNeck = FaceLiveCS[FaceHeadIdx].GetLocation() - FaceLiveCS[FaceNeckIdx].GetLocation();
+						const FVector RefHeadNeck = FaceRefCS[FaceHeadIdx].GetLocation() - FaceRefCS[FaceNeckIdx].GetLocation();
+						const double HeadNeckShearMm = FVector::Distance(LiveHeadNeck, RefHeadNeck) * 10.0;
+						Report.LiveNeckShearMm = FMath::Max(Report.LiveNeckShearMm, FMath::IsFinite(HeadNeckShearMm) ? static_cast<float>(HeadNeckShearMm) : 9999.0f);
+
+						int32 AnchorIdx = FaceRef.FindBoneIndex(FName(TEXT("spine_05")));
+						if (AnchorIdx == INDEX_NONE) AnchorIdx = FaceRef.FindBoneIndex(FName(TEXT("spine_04")));
+						if (AnchorIdx == INDEX_NONE) AnchorIdx = FaceRef.FindBoneIndex(FName(TEXT("pelvis")));
+						if (AnchorIdx == INDEX_NONE) AnchorIdx = FaceRef.GetParentIndex(FaceNeckIdx);
+						if (AnchorIdx != INDEX_NONE && FaceLiveCS.IsValidIndex(AnchorIdx) && FaceRefCS.IsValidIndex(AnchorIdx))
+						{
+							if (!PoseIntegrityDetail::IsFiniteTransform(FaceLiveCS[AnchorIdx]))
+							{
+								bHasNonFiniteLiveFaceTransform = true;
+								Report.LiveNeckShearMm = 9999.0f;
+							}
+							else
+							{
+								const FVector LiveNeckSpine = FaceLiveCS[FaceNeckIdx].GetLocation() - FaceLiveCS[AnchorIdx].GetLocation();
+								const FVector RefNeckSpine = FaceRefCS[FaceNeckIdx].GetLocation() - FaceRefCS[AnchorIdx].GetLocation();
+								const double NeckSpineShearMm = FVector::Distance(LiveNeckSpine, RefNeckSpine) * 10.0;
+								Report.LiveNeckShearMm = FMath::Max(Report.LiveNeckShearMm, FMath::IsFinite(NeckSpineShearMm) ? static_cast<float>(NeckSpineShearMm) : 9999.0f);
+							}
+						}
+					}
+				}
+
+				if (bHasBodyLive && BodyHeadIdx != INDEX_NONE && BodyLiveCS.IsValidIndex(BodyHeadIdx) &&
+					PoseIntegrityDetail::IsFiniteTransform(BodyLiveCS[BodyHeadIdx]))
+				{
+					const FVector FaceHeadWorld = FaceComponent->GetComponentTransform().TransformPosition(FaceLiveCS[FaceHeadIdx].GetLocation());
+					const FVector BodyHeadWorld = BodyComponent->GetComponentTransform().TransformPosition(BodyLiveCS[BodyHeadIdx].GetLocation());
+					const double MatchMm = FVector::Distance(FaceHeadWorld, BodyHeadWorld) * 10.0;
+					Report.LiveHeadMatchToBodyMm = FMath::IsFinite(MatchMm) ? static_cast<float>(MatchMm) : 9999.0f;
+				}
 			}
 		}
 
 		// Evaluate failure codes
+		if (!bHasFaceLive || bHasNonFiniteLiveFaceTransform)
+		{
+			Report.FailureCodes.AddUnique(TEXT("HEAD_POSE_INVALID_COMPONENTS"));
+		}
 		const bool bRefSkeletonMismatch =
 			(Report.RefSkeletonHeadDeltaMm > MaxAllowedHeadShiftMm) ||
 			(Report.RefSkeletonHeadRotDeltaDeg > MaxAllowedHeadRotDriftDeg) ||
@@ -904,7 +948,9 @@ namespace ADO_NS
 		}
 
 		// 2. Clear main AnimBP if it actively runs CopyPoseFromMesh targeting Body
-		if (bClearCopyPoseMainAnimBp && FaceComponent->bEnableAnimation && FaceComponent->AnimClass != nullptr)
+		if (bClearCopyPoseMainAnimBp &&
+			FaceComponent->GetAnimationMode() == EAnimationMode::AnimationBlueprint &&
+			FaceComponent->bEnableAnimation && FaceComponent->AnimClass != nullptr)
 		{
 			bool bHasCopyPose = false;
 			bool bTargetsBody = false;
@@ -922,6 +968,8 @@ namespace ADO_NS
 		}
 
 		// 3. Re-initialize Face animation & snap ComponentSpaceTransforms cleanly to Face DNA RefPose
+		//    ONLY when no active AnimInstance/PostProcessInstance produced valid bone transforms (avoiding
+		//    clobbering live RigLogic PostProcessInstance or AnimationSingleNode facial playback).
 		if (bReinitFaceAnimation)
 		{
 			if (FaceComponent->bEnableAnimation)
@@ -930,8 +978,10 @@ namespace ADO_NS
 				FaceComponent->RefreshBoneTransforms();
 			}
 
-			// Ensure ComponentSpaceTransforms reflect clean DNA RefPose even when AnimClass is null or bEnableAnimation is false
-			if (FaceComponent->AnimClass == nullptr || !FaceComponent->bEnableAnimation)
+			const bool bHasActiveEvaluator = FaceComponent->bEnableAnimation &&
+				(FaceComponent->GetAnimInstance() != nullptr || FaceComponent->GetPostProcessInstance() != nullptr);
+			const bool bHasValidOwnTransforms = PoseIntegrityDetail::FSkinnedMeshProtectedAccessor::ReadOwnHasValidBoneTransform(FaceComponent);
+			if (!bHasActiveEvaluator || !bHasValidOwnTransforms)
 			{
 				TArray<FTransform> FaceRefCS;
 				PoseIntegrityDetail::ComputeRefSkeletonComponentSpace(FaceComponent->GetSkeletalMeshAsset()->GetRefSkeleton(), FaceRefCS);
@@ -1065,22 +1115,46 @@ namespace ADO_NS
 						break;
 					}
 					const FName BName = FaceRef.GetBoneName(i);
-					const bool bIsFacialOrHeadChild =
-						PoseIntegrityDetail::IsFacialBoneName(BName) ||
-						(bHasHead && PoseIntegrityDetail::IsBoneDescendantOf(FaceRef, i, FaceHeadIdx));
+					const bool bIsHeadDesc = bHasHead && PoseIntegrityDetail::IsBoneDescendantOf(FaceRef, i, FaceHeadIdx);
+					const bool bIsFacialOrHeadChild = PoseIntegrityDetail::IsFacialBoneName(BName) || bIsHeadDesc;
 
-					if (bHasHead && bIsFacialOrHeadChild)
+					if (bIsFacialOrHeadChild)
 					{
-						bCheckedAnyDescendant = true;
-						const FVector LiveRel = FaceLiveCS[i].GetRelativeTransform(FaceLiveCS[FaceHeadIdx]).GetLocation();
-						const FVector RefRel = FaceRefCS[i].GetRelativeTransform(FaceRefCS[FaceHeadIdx]).GetLocation();
-						const float DriftMm = static_cast<float>(FVector::Distance(LiveRel, RefRel) * 10.0);
-						Report.FaceNeutralMaxDriftMm = FMath::Max(Report.FaceNeutralMaxDriftMm, DriftMm);
+						// Evaluate head-descendant facial bones relative to head, and neck-parented FACIAL_* bones
+						// (e.g., MetaHuman FACIAL_C_Neck2Root under neck_02) relative to their actual non-facial
+						// structural ancestor so natural head-vs-neck tilt never triggers false facial deformation.
+						int32 AnchorIdx = bIsHeadDesc ? FaceHeadIdx : INDEX_NONE;
+						if (AnchorIdx == INDEX_NONE)
+						{
+							int32 CurParent = FaceRef.GetParentIndex(i);
+							int32 DepthGuard = 0;
+							while (CurParent != INDEX_NONE && DepthGuard++ < 64)
+							{
+								if (!PoseIntegrityDetail::IsFacialBoneName(FaceRef.GetBoneName(CurParent)))
+								{
+									AnchorIdx = CurParent;
+									break;
+								}
+								CurParent = FaceRef.GetParentIndex(CurParent);
+							}
+							if (AnchorIdx == INDEX_NONE && bHasHead)
+							{
+								AnchorIdx = FaceHeadIdx;
+							}
+						}
+						if (AnchorIdx != INDEX_NONE && FaceLiveCS.IsValidIndex(AnchorIdx) && FaceRefCS.IsValidIndex(AnchorIdx))
+						{
+							bCheckedAnyDescendant = true;
+							const FVector LiveRel = FaceLiveCS[i].GetRelativeTransform(FaceLiveCS[AnchorIdx]).GetLocation();
+							const FVector RefRel = FaceRefCS[i].GetRelativeTransform(FaceRefCS[AnchorIdx]).GetLocation();
+							const float DriftMm = static_cast<float>(FVector::Distance(LiveRel, RefRel) * 10.0);
+							Report.FaceNeutralMaxDriftMm = FMath::Max(Report.FaceNeutralMaxDriftMm, FMath::IsFinite(DriftMm) ? DriftMm : 9999.0f);
+						}
 					}
 					else if (!BodyComp)
 					{
 						const float DriftMm = static_cast<float>(FVector::Distance(FaceLiveCS[i].GetLocation(), FaceRefCS[i].GetLocation()) * 10.0);
-						Report.FaceNeutralMaxDriftMm = FMath::Max(Report.FaceNeutralMaxDriftMm, DriftMm);
+						Report.FaceNeutralMaxDriftMm = FMath::Max(Report.FaceNeutralMaxDriftMm, FMath::IsFinite(DriftMm) ? DriftMm : 9999.0f);
 					}
 				}
 
@@ -1114,26 +1188,40 @@ namespace ADO_NS
 			PoseIntegrityDetail::ResolveComponentSpaceTransforms(FaceComp, FaceLiveCS);
 
 			static const TCHAR* SyncBones[] = { TEXT("neck_01"), TEXT("neck_02"), TEXT("head") };
-			for (const TCHAR* NameStr : SyncBones)
+			if (BodyLiveCS.Num() != BodyRef.GetNum() || BodyLiveCS.IsEmpty() ||
+				FaceLiveCS.Num() != FaceRef.GetNum() || FaceLiveCS.IsEmpty())
 			{
-				const FName BName(NameStr);
-				const int32 BIdx = BodyRef.FindBoneIndex(BName);
-				const int32 FIdx = FaceRef.FindBoneIndex(BName);
-				if (BIdx != INDEX_NONE && FIdx != INDEX_NONE &&
-					BodyLiveCS.IsValidIndex(BIdx) && FaceLiveCS.IsValidIndex(FIdx) &&
-					PoseIntegrityDetail::IsFiniteTransform(BodyLiveCS[BIdx]) &&
-					PoseIntegrityDetail::IsFiniteTransform(FaceLiveCS[FIdx]))
+				Report.HeadNeckDesyncMm = 9999.0f;
+				Report.FailureCodes.AddUnique(TEXT("UAF_METAHUMAN_BODY_FACE_NECK_DESYNC"));
+				Report.DiagnosticNotes.Add(FString::Printf(
+					TEXT("Body/Face ComponentSpaceTransforms missing or mismatched for sync check (body=%d/%d, face=%d/%d)."),
+					BodyLiveCS.Num(), BodyRef.GetNum(), FaceLiveCS.Num(), FaceRef.GetNum()));
+			}
+			else
+			{
+				for (const TCHAR* NameStr : SyncBones)
 				{
+					const FName BName(NameStr);
+					const int32 BIdx = BodyRef.FindBoneIndex(BName);
+					const int32 FIdx = FaceRef.FindBoneIndex(BName);
+					if (BIdx == INDEX_NONE || FIdx == INDEX_NONE) continue;
+					if (!BodyLiveCS.IsValidIndex(BIdx) || !FaceLiveCS.IsValidIndex(FIdx) ||
+						!PoseIntegrityDetail::IsFiniteTransform(BodyLiveCS[BIdx]) ||
+						!PoseIntegrityDetail::IsFiniteTransform(FaceLiveCS[FIdx]))
+					{
+						Report.HeadNeckDesyncMm = 9999.0f;
+						break;
+					}
 					const FVector BodyW = BodyComp->GetComponentTransform().TransformPosition(BodyLiveCS[BIdx].GetLocation());
 					const FVector FaceW = FaceComp->GetComponentTransform().TransformPosition(FaceLiveCS[FIdx].GetLocation());
-					const float DesyncMm = static_cast<float>(FVector::Distance(BodyW, FaceW) * 10.0);
-					Report.HeadNeckDesyncMm = FMath::Max(Report.HeadNeckDesyncMm, DesyncMm);
+					const double DesyncMm = FVector::Distance(BodyW, FaceW) * 10.0;
+					Report.HeadNeckDesyncMm = FMath::Max(Report.HeadNeckDesyncMm, FMath::IsFinite(DesyncMm) ? static_cast<float>(DesyncMm) : 9999.0f);
 				}
-			}
 
-			if (Report.HeadNeckDesyncMm > MaxAllowedHeadNeckDesyncMm)
-			{
-				Report.FailureCodes.AddUnique(TEXT("UAF_METAHUMAN_BODY_FACE_NECK_DESYNC"));
+				if (Report.HeadNeckDesyncMm > MaxAllowedHeadNeckDesyncMm)
+				{
+					Report.FailureCodes.AddUnique(TEXT("UAF_METAHUMAN_BODY_FACE_NECK_DESYNC"));
+				}
 			}
 		}
 
@@ -1339,16 +1427,29 @@ namespace ADO_NS
 				if (ObjProp->GetObjectPropertyValue_InContainer(UafComp) != nullptr) continue;
 
 				const FString PName = ObjProp->GetName();
+				const bool bIsSkinnedCompProp = ObjProp->PropertyClass->IsChildOf(USkinnedMeshComponent::StaticClass());
+				const bool bIsSkinnedAssetProp = ObjProp->PropertyClass->IsChildOf(USkinnedAsset::StaticClass());
+				if (!bIsSkinnedCompProp && !bIsSkinnedAssetProp) continue;
+
+				const bool bHasMeshHint =
+					PName.Contains(TEXT("Mesh"), ESearchCase::IgnoreCase) ||
+					PName.Contains(TEXT("Skeletal"), ESearchCase::IgnoreCase) ||
+					PName.Contains(TEXT("Skinned"), ESearchCase::IgnoreCase) ||
+					PName.Equals(TEXT("Body"), ESearchCase::IgnoreCase) ||
+					PName.Equals(TEXT("Face"), ESearchCase::IgnoreCase) ||
+					PName.Equals(TEXT("Head"), ESearchCase::IgnoreCase);
+				if (!bHasMeshHint) continue;
+
 				UObject* Candidate = nullptr;
 				if (PName.Contains(TEXT("Body"), ESearchCase::IgnoreCase) && BodyComp)
 				{
-					if (BodyComp->IsA(ObjProp->PropertyClass)) Candidate = BodyComp;
-					else if (BodyComp->GetSkeletalMeshAsset() && BodyComp->GetSkeletalMeshAsset()->IsA(ObjProp->PropertyClass)) Candidate = BodyComp->GetSkeletalMeshAsset();
+					if (bIsSkinnedCompProp && BodyComp->IsA(ObjProp->PropertyClass)) Candidate = BodyComp;
+					else if (bIsSkinnedAssetProp && BodyComp->GetSkeletalMeshAsset() && BodyComp->GetSkeletalMeshAsset()->IsA(ObjProp->PropertyClass)) Candidate = BodyComp->GetSkeletalMeshAsset();
 				}
 				else if ((PName.Contains(TEXT("Face"), ESearchCase::IgnoreCase) || PName.Contains(TEXT("Head"), ESearchCase::IgnoreCase)) && FaceComp)
 				{
-					if (FaceComp->IsA(ObjProp->PropertyClass)) Candidate = FaceComp;
-					else if (FaceComp->GetSkeletalMeshAsset() && FaceComp->GetSkeletalMeshAsset()->IsA(ObjProp->PropertyClass)) Candidate = FaceComp->GetSkeletalMeshAsset();
+					if (bIsSkinnedCompProp && FaceComp->IsA(ObjProp->PropertyClass)) Candidate = FaceComp;
+					else if (bIsSkinnedAssetProp && FaceComp->GetSkeletalMeshAsset() && FaceComp->GetSkeletalMeshAsset()->IsA(ObjProp->PropertyClass)) Candidate = FaceComp->GetSkeletalMeshAsset();
 				}
 				if (Candidate)
 				{
@@ -1483,7 +1584,11 @@ namespace ADO_NS
 			}
 		}
 
-		if (Report.MaxBoneStretchRatio > MaxAllowedStretchRatio)
+		if (Report.EvaluatedBoneCount == 0)
+		{
+			Report.FailureCode = TEXT("SKELETAL_BONE_STRETCH_INVALID_COMPONENT");
+		}
+		else if (Report.MaxBoneStretchRatio > MaxAllowedStretchRatio)
 		{
 			Report.FailureCode = TEXT("SKELETAL_POSE_BONE_STRETCH_DETECTED");
 		}

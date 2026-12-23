@@ -431,11 +431,9 @@ def run_suite() -> None:
                     bool(vrep.used_hardware_rhi) and bool(vrep.passed) and (not bool(vrep.detected_nan_or_inf_pixels)) and vrep.differential_active_pixel_count > 50 and _png_ok(p_vfx),
                     f"hwRHI={vrep.used_hardware_rhi} diffPx={vrep.differential_active_pixel_count} peakHdr={vrep.peak_hdr_luminance:.2f} tempRms={vrep.temporal_delta_rms:.3f} bounds={vrep.bounds_span_cm:.1f}cm",
                 )
-                nc_def.deactivate()
-                nc_def.set_visibility(False, True)
-                vrep_dead = ado.run_niagara_vfx_data_optics(nc_def, 256, 5000.0, 80.0, 0.35, "")
-                vrep_blowout_ok = True
-                blow_detail = "skipped"
+                # Run blowout threshold check BEFORE deactivating nc_def if SimpleExplosion asset is unavailable
+                vrep_blowout_ok = False
+                blow_detail = "untested"
                 if ns_explode is not None:
                     na_exp = actor_sub.spawn_actor_from_class(unreal.NiagaraActor, base + unreal.Vector(0.0, -900.0, 150.0), unreal.Rotator(0.0, 0.0, 0.0))
                     spawned.append(na_exp)
@@ -449,19 +447,41 @@ def run_suite() -> None:
                     vrep_blow = ado.run_niagara_vfx_data_optics(nc_exp, 256, 5000.0, 0.15, 0.05, "")
                     vrep_blowout_ok = bool(vrep_exp.passed) and vrep_exp.differential_active_pixel_count > 50 and (not bool(vrep_blow.passed)) and vrep_blow.failure_code == "VFX_HDR_BLOOM_BLOWOUT"
                     blow_detail = f"expPx={vrep_exp.differential_active_pixel_count}(peak={vrep_exp.peak_hdr_luminance:.2f}) blowCode={vrep_blow.failure_code}"
+                else:
+                    vrep_blow = ado.run_niagara_vfx_data_optics(nc_def, 256, 5000.0, 0.01, 0.01, "")
+                    vrep_blowout_ok = (not bool(vrep_blow.passed)) and vrep_blow.failure_code == "VFX_HDR_BLOOM_BLOWOUT"
+                    blow_detail = f"fallbackDefBlowCode={vrep_blow.failure_code}(peak={vrep_blow.peak_hdr_luminance:.2f})"
+                nc_def.deactivate()
+                nc_def.set_visibility(False, True)
+                vrep_dead = ado.run_niagara_vfx_data_optics(nc_def, 256, 5000.0, 80.0, 0.35, "")
                 record(
                     "08b_niagara_explosion_dead_and_blowout",
                     (not bool(vrep_dead.passed)) and vrep_dead.failure_code == "VFX_INVISIBLE_OR_DEAD_EMITTER" and vrep_blowout_ok,
                     f"deadCode={vrep_dead.failure_code} {blow_detail}",
                 )
         else:
-            vrep = ado.run_niagara_vfx_data_optics(hero_sphere.static_mesh_component, 256, 5000.0, 50.0, 0.25, p_vfx.as_posix())
+            hero_smc = hero_sphere.static_mesh_component
+            vrep = ado.run_niagara_vfx_data_optics(hero_smc, 256, 5000.0, 50.0, 0.25, p_vfx.as_posix())
             if _png_ok(p_vfx):
                 generated_pngs.append(str(p_vfx))
             record(
-                "08_niagara_vfx_gpu_differential",
+                "08a_niagara_vfx_gpu_differential",
                 bool(vrep.used_hardware_rhi) and bool(vrep.passed) and (not bool(vrep.detected_nan_or_inf_pixels)) and vrep.differential_active_pixel_count > 100 and _png_ok(p_vfx),
                 f"hwRHI={vrep.used_hardware_rhi} diffPx={vrep.differential_active_pixel_count} peakHdr={vrep.peak_hdr_luminance:.2f} passed={vrep.passed} code={vrep.failure_code}",
+            )
+            hero_smc.set_visibility(False, True)
+            try:
+                vrep_dead = ado.run_niagara_vfx_data_optics(hero_smc, 256, 5000.0, 50.0, 0.25, "")
+            finally:
+                hero_smc.set_visibility(True, True)
+            vrep_blow = ado.run_niagara_vfx_data_optics(hero_smc, 256, 5000.0, 0.01, 0.01, "")
+            record(
+                "08b_niagara_explosion_dead_and_blowout",
+                (not bool(vrep_dead.passed))
+                and vrep_dead.failure_code == "VFX_INVISIBLE_OR_DEAD_EMITTER"
+                and (not bool(vrep_blow.passed))
+                and vrep_blow.failure_code == "VFX_HDR_BLOOM_BLOWOUT",
+                f"fallbackMesh deadCode={vrep_dead.failure_code} blowCode={vrep_blow.failure_code}(peak={vrep_blow.peak_hdr_luminance:.2f})",
             )
 
         # 9. Four-Angle Mesh Strips (Front / Side / Overhead -75 deg / UnderView +60 deg) on live GPU

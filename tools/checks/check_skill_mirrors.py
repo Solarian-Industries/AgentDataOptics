@@ -13,6 +13,8 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import os
+import stat
 import sys
 from pathlib import Path
 
@@ -29,6 +31,17 @@ def find_symlink_component(root: Path, rel: str) -> Path | None:
         cur = cur / part
         if cur.is_symlink():
             return cur
+        is_junc = getattr(cur, "is_junction", None)
+        if callable(is_junc):
+            if is_junc():
+                return cur
+        elif os.name == "nt":
+            try:
+                st = os.lstat(cur)
+                if getattr(st, "st_reparse_tag", 0) == getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", 0xA0000003):
+                    return cur
+            except OSError:
+                pass
     return None
 
 

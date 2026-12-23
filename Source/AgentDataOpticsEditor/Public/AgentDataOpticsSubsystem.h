@@ -313,13 +313,15 @@ public:
 		bool bSaveModifiedAssets = false);
 
 	/**
-	 * Audits any UStaticMesh, UPrimitiveComponent, AActor, or UWorld (defaults to active Editor world when null)
+	 * Audits any UStaticMesh, USkeletalMesh, UPrimitiveComponent, AActor, or UWorld (defaults to active Editor world when null)
 	 * for two UE 5.9 Nanite Known Issues (no official workaround):
 	 *   1. NANITE_ASSEMBLY_NEGATIVE_SCALE_INVERTED_WINDING: negative-determinant Nanite Assembly nodes rendering
 	 *      inside-out back-faces and corrupted normals (upstream PR #15583).
 	 *   2. NANITE_OWNERSHIP_HIDDEN_SHADOW_DROPPED: Nanite primitives with (bOwnerNoSee || bOnlyOwnerSee) &&
 	 *      bCastHiddenShadow dropping Virtual Shadow Map shadows completely (upstream PR #15582).
 	 * Works under both hardware RHI and -NullRHI headless CI.
+	 * Failure codes: NANITE_ASSEMBLY_NEGATIVE_SCALE_INVERTED_WINDING, NANITE_OWNERSHIP_HIDDEN_SHADOW_DROPPED,
+	 * NANITE_OPTICS_INVALID_TARGET.
 	 */
 	UFUNCTION(BlueprintCallable, Category = "AgentDataOptics|Nanite", meta = (AICallable, AIAccessMode = "Read"))
 	FADONaniteOpticsAuditReport AuditNaniteAssemblyAndShadowVisibility(
@@ -610,13 +612,13 @@ public:
 	 * Stock-UE-5.9 one-call AutoFix for UE-313528 (Lumen Card Sharing corrupting emissive/albedo on Nanite
 	 * materials using Custom Primitive Data). Default mode adds an idempotent, zero-shader-cost disconnected
 	 * ActorPositionWS node to each offending user base material (dead-code-eliminated by HLSL compiler while
-	 * disabling card sharing ONLY for CPD materials). Pass bUseGlobalCVarFallback=true to instead toggle
-	 * r.LumenScene.SurfaceCache.DetectCardSharingCompatibility 0.
+	 * disabling card sharing ONLY for CPD materials). Pass bUseGlobalCvarFallback=true (Python: use_global_cvar_fallback=True)
+	 * to instead toggle r.LumenScene.SurfaceCache.DetectCardSharingCompatibility 0.
 	 */
 	UFUNCTION(BlueprintCallable, Category = "AgentDataOptics|LumenLookdev", meta = (AICallable, AIAccessMode = "Write"))
 	FADOLumenCardSharingAutoFixReport AutoFixLumenCardSharingForCustomPrimitiveData(
 		UObject* TargetWorldOrActorOrMaterial = nullptr,
-		bool bUseGlobalCVarFallback = false,
+		bool bUseGlobalCvarFallback = false,
 		bool bSaveModifiedAssets = false);
 
 	/**

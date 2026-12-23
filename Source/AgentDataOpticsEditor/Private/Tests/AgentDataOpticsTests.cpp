@@ -233,6 +233,12 @@ namespace ADOTestHelpers
 		UE::Geometry::FDynamicMesh3 Mesh;
 		BuildCylinderMesh(Mesh, RadiusCm, ZMinCm, ZMaxCm, 32, 24, bCloseCaps, Perturb);
 		Comp->SetMesh(MoveTemp(Mesh));
+		// Assign a valid non-WorldGrid material by default so clean procedural test meshes don't trip
+		// CheckComponentHasFallbackOrInvalidMaterial (which now catches unassigned UDynamicMeshComponents).
+		if (UMaterialInterface* ValidMat = LoadObject<UMaterialInterface>(nullptr, TEXT("/Engine/BasicShapes/BasicShapeMaterial.BasicShapeMaterial")))
+		{
+			Comp->SetMaterial(0, ValidMat);
+		}
 		if (!Host->GetRootComponent())
 		{
 			Host->SetRootComponent(Comp);
@@ -1389,6 +1395,20 @@ bool FADOBugHuntRegressionsTest::RunTest(const FString& Parameters)
 	TestEqual(TEXT("Mirrored (-1,1,1) deformation diff reports 0 false folded triangles"), MirrorDiff.FoldedOrDegenerateTriangleCount, 0);
 	TestTrue(TEXT("Mirrored deformation diff passes"), MirrorDiff.bPassed);
 
+	// 1b. Verify unassigned UDynamicMeshComponent (0 assigned materials, >0 triangles) is caught as WorldGridMaterial fallback
+	{
+		AActor* UnmatHost = World->SpawnActor<AActor>();
+		UDynamicMeshComponent* UnmatComp = NewObject<UDynamicMeshComponent>(UnmatHost, TEXT("UnmaterializedDynMesh"));
+		UE::Geometry::FDynamicMesh3 UnmatMesh;
+		ADOTestHelpers::BuildCylinderMesh(UnmatMesh, 10.0, 0.0, 20.0, 12, 4, true);
+		UnmatComp->SetMesh(MoveTemp(UnmatMesh));
+		UnmatHost->SetRootComponent(UnmatComp);
+		UnmatComp->RegisterComponent();
+		TestEqual(TEXT("Fresh UDynamicMeshComponent has 0 materials"), UnmatComp->GetNumMaterials(), 0);
+		TestTrue(TEXT("Unassigned UDynamicMeshComponent with triangles triggers fallback material detection"),
+			ADO_NS::CheckComponentHasFallbackOrInvalidMaterial(UnmatComp));
+	}
+
 	// 2. (H12 + H13) ContourSymmetry fails closed on null target & achieves near-1.0 IoU at even resolution
 	const FADOContourAndSymmetryReport NullContour = Sub->RunContourAndSymmetryDataOptics(nullptr, 128);
 	TestFalse(TEXT("Null target fails closed (bPass1VisualSanityClean == false)"), NullContour.bPass1VisualSanityClean);
@@ -1469,6 +1489,92 @@ bool FADOBugHuntRegressionsTest::RunTest(const FString& Parameters)
 	const bool bFlaggedMissingUsage = ADO_NS::CheckComponentHasFallbackOrInvalidMaterial(SkelComp);
 	TestTrue(TEXT("Read-only usage check flags UMaterial missing MATUSAGE_SkeletalMesh"), bFlaggedMissingUsage);
 	TestFalse(TEXT("Read-only usage check did NOT mutate UMaterial's MATUSAGE_SkeletalMesh flag"), UnflaggedMat->GetUsageByFlag(MATUSAGE_SkeletalMesh));
+
+	// 5b. ClassifyComponentLayerRank matches modular skin followers on whole tokens (never mislabeling Leggings/Armour/Armband/Charm)
+	{
+		USkeletalMeshComponent* LeaderBody = NewObject<USkeletalMeshComponent>(SkelHost, TEXT("BodyMesh"));
+		USkeletalMeshComponent* LeftArmSkin = NewObject<USkeletalMeshComponent>(SkelHost, TEXT("SK_LeftArm"));
+		LeftArmSkin->SetLeaderPoseComponent(LeaderBody);
+		USkeletalMeshComponent* MetaLegsSkin = NewObject<USkeletalMeshComponent>(SkelHost, TEXT("MetaHuman_Legs"));
+		MetaLegsSkin->SetLeaderPoseComponent(LeaderBody);
+		USkeletalMeshComponent* LeggingsGarment = NewObject<USkeletalMeshComponent>(SkelHost, TEXT("SK_Leggings_01"));
+		LeggingsGarment->SetLeaderPoseComponent(LeaderBody);
+		USkeletalMeshComponent* ArmourGarment = NewObject<USkeletalMeshComponent>(SkelHost, TEXT("SK_Armour_Chest"));
+		ArmourGarment->SetLeaderPoseComponent(LeaderBody);
+		USkeletalMeshComponent* CharmGarment = NewObject<USkeletalMeshComponent>(SkelHost, TEXT("SK_Charm_01"));
+		CharmGarment->SetLeaderPoseComponent(LeaderBody);
+		USkeletalMeshComponent* HoodieGarment = NewObject<USkeletalMeshComponent>(SkelHost, TEXT("SK_Hoodie_01"));
+		HoodieGarment->SetLeaderPoseComponent(LeaderBody);
+		USkeletalMeshComponent* BriefsGarment = NewObject<USkeletalMeshComponent>(SkelHost, TEXT("SK_Briefs_01"));
+		BriefsGarment->SetLeaderPoseComponent(LeaderBody);
+		USkeletalMeshComponent* SocksGarment = NewObject<USkeletalMeshComponent>(SkelHost, TEXT("SK_Socks_01"));
+		SocksGarment->SetLeaderPoseComponent(LeaderBody);
+		USkeletalMeshComponent* EyeSocketComp = NewObject<USkeletalMeshComponent>(SkelHost, TEXT("EyeSocket"));
+
+		TestEqual(TEXT("BodyMesh classified as skin rank 0"), ADO_NS::ClassifyComponentLayerRank(LeaderBody), 0);
+		TestEqual(TEXT("SK_LeftArm follower classified as skin rank 0"), ADO_NS::ClassifyComponentLayerRank(LeftArmSkin), 0);
+		TestEqual(TEXT("MetaHuman_Legs follower classified as skin rank 0"), ADO_NS::ClassifyComponentLayerRank(MetaLegsSkin), 0);
+		TestEqual(TEXT("SK_Leggings_01 classified as outer garment rank 2"), ADO_NS::ClassifyComponentLayerRank(LeggingsGarment), 2);
+		TestEqual(TEXT("SK_Armour_Chest classified as armor rank 3"), ADO_NS::ClassifyComponentLayerRank(ArmourGarment), 3);
+		TestEqual(TEXT("SK_Charm_01 follower falls through to garment rank 2 (not substring 'arm')"), ADO_NS::ClassifyComponentLayerRank(CharmGarment), 2);
+		TestEqual(TEXT("SK_Hoodie_01 classified as outer garment rank 2 (not 'hood' rank 3)"), ADO_NS::ClassifyComponentLayerRank(HoodieGarment), 2);
+		TestEqual(TEXT("SK_Briefs_01 classified as inner layer rank 1"), ADO_NS::ClassifyComponentLayerRank(BriefsGarment), 1);
+		TestEqual(TEXT("SK_Socks_01 classified as garment rank 2"), ADO_NS::ClassifyComponentLayerRank(SocksGarment), 2);
+		TestEqual(TEXT("EyeSocket stays rank 0 (not substring 'sock')"), ADO_NS::ClassifyComponentLayerRank(EyeSocketComp), 0);
+	}
+
+	// 5c. RunClothSettleDeltaOptics fails closed with FROZEN_RIGID_CLOTH_SIM & 0 substeps when USkeletalMeshComponent has no cloth interactor
+	{
+		USkeletalMeshComponent* NoClothSkelComp = NewObject<USkeletalMeshComponent>(SkelHost, TEXT("NoClothSkelComp"));
+		NoClothSkelComp->RegisterComponent();
+		const FADOClothSettleDeltaReport MissingInteractorRep = Sub->RunClothSettleDeltaOptics(OriginBase, NoClothSkelComp, 5);
+		TestFalse(TEXT("USkeletalMeshComponent with no cloth interactor fails ClothSettle when substeps > 0"), MissingInteractorRep.bPassed);
+		TestEqual(TEXT("Missing cloth interactor reports 0 simulated substeps"), MissingInteractorRep.SimulatedSubsteps, 0);
+		TestTrue(TEXT("Missing cloth interactor flags bDetectedFrozenRigidCloth"), MissingInteractorRep.bDetectedFrozenRigidCloth);
+		TestEqual(TEXT("Missing cloth interactor failure code"), MissingInteractorRep.FailureCode, FString(TEXT("FROZEN_RIGID_CLOTH_SIM")));
+	}
+
+	// 5d. CompareMeshSurfaceDeformationOptics detects flipped triangles on reindexed planar meshes with identical vertex count
+	{
+		auto MakePlanarSheet = [&](const TCHAR* Name, bool bReverseWinding) -> UDynamicMeshComponent*
+		{
+			AActor* SheetAct = World->SpawnActor<AActor>();
+			UDynamicMeshComponent* Comp = NewObject<UDynamicMeshComponent>(SheetAct, Name);
+			SheetAct->SetRootComponent(Comp);
+			Comp->RegisterComponent();
+			Comp->SetMaterial(0, LoadObject<UMaterialInterface>(nullptr, TEXT("/Engine/BasicShapes/BasicShapeMaterial.BasicShapeMaterial")));
+			UE::Geometry::FDynamicMesh3 Mesh;
+			Mesh.EnableVertexNormals(FVector3f(0.0f, 0.0f, 1.0f));
+			const int32 V0 = Mesh.AppendVertex(FVector3d(0.0, 0.0, 0.0));
+			const int32 V1 = Mesh.AppendVertex(FVector3d(20.0, 0.0, 0.0));
+			const int32 V2 = Mesh.AppendVertex(FVector3d(20.0, 20.0, 0.0));
+			const int32 V3 = Mesh.AppendVertex(FVector3d(0.0, 20.0, 0.0));
+			// Keep uniform vertex normals (+Z) on both meshes so fold detection relies on baseline face winding!
+			for (int32 V : { V0, V1, V2, V3 })
+			{
+				Mesh.SetVertexNormal(V, FVector3f(0.0f, 0.0f, 1.0f));
+			}
+			if (!bReverseWinding)
+			{
+				Mesh.AppendTriangle(V0, V2, V1);
+				Mesh.AppendTriangle(V0, V3, V2);
+			}
+			else
+			{
+				Mesh.AppendTriangle(V0, V1, V2);
+				Mesh.AppendTriangle(V0, V2, V3);
+			}
+			Comp->SetMesh(MoveTemp(Mesh));
+			return Comp;
+		};
+		UDynamicMeshComponent* BaseSheet = MakePlanarSheet(TEXT("ReindexBaseSheet"), false);
+		UDynamicMeshComponent* FlippedSheet = MakePlanarSheet(TEXT("ReindexFlippedSheet"), true);
+		const FADOSurfaceDeformationDiffReport ReindexFlipRep = Sub->CompareMeshSurfaceDeformationOptics(
+			BaseSheet, FlippedSheet, FVector::ZeroVector, 0.0f, 5.0f, 0.0f, 128, TEXT(""));
+		TestTrue(TEXT("Reindexed planar mesh with same vertex count detects flipped triangles"),
+			ReindexFlipRep.FoldedOrDegenerateTriangleCount >= 2);
+		TestFalse(TEXT("Reindexed planar mesh with flipped triangles fails deformation diff"), ReindexFlipRep.bPassed);
+	}
 
 	// 6. RunMeshFourAngleDataOptics must fail closed (never PASS) on null target
 	const FADOFourAngleMeshReport NullFourRep = Sub->RunMeshFourAngleDataOptics(nullptr, FVector::ZeroVector);
@@ -2468,7 +2574,8 @@ bool FADOLumenCardSharingCpdAndHazardsTest::RunTest(const FString& Parameters)
 	TestTrue(TEXT("Test UStaticMesh has Nanite enabled"), NaniteMesh->IsNaniteEnabled());
 
 	// Material 1: Uses Custom Primitive Data (affected by UE-313528)
-	TStrongObjectPtr<UMaterial> CpdMat(NewObject<UMaterial>(GetTransientPackage(), TEXT("ADO_Test_CpdMat")));
+	TStrongObjectPtr<UMaterial> CpdMat(NewObject<UMaterial>(
+		GetTransientPackage(), MakeUniqueObjectName(GetTransientPackage(), UMaterial::StaticClass(), TEXT("ADO_Test_CpdMat")), RF_Transient));
 	{
 		UMaterialExpressionVectorParameter* VP = NewObject<UMaterialExpressionVectorParameter>(CpdMat.Get());
 		VP->ParameterName = TEXT("TestCPDColor");
@@ -2484,7 +2591,8 @@ bool FADOLumenCardSharingCpdAndHazardsTest::RunTest(const FString& Parameters)
 	}
 
 	// Material 2: Plain non-CPD material (must NOT be touched or flagged)
-	TStrongObjectPtr<UMaterial> PlainMat(NewObject<UMaterial>(GetTransientPackage(), TEXT("ADO_Test_PlainMat")));
+	TStrongObjectPtr<UMaterial> PlainMat(NewObject<UMaterial>(
+		GetTransientPackage(), MakeUniqueObjectName(GetTransientPackage(), UMaterial::StaticClass(), TEXT("ADO_Test_PlainMat")), RF_Transient));
 	{
 		UMaterialExpressionConstant3Vector* C = NewObject<UMaterialExpressionConstant3Vector>(PlainMat.Get());
 		C->Constant = FLinearColor(0.5f, 0.5f, 0.5f, 1.f);
@@ -2496,7 +2604,8 @@ bool FADOLumenCardSharingCpdAndHazardsTest::RunTest(const FString& Parameters)
 	}
 
 	// Material 3: Masked material + TwoSidedFoliage material for HWRT & RT Shadows hazard checks
-	TStrongObjectPtr<UMaterial> MaskedFoliageMat(NewObject<UMaterial>(GetTransientPackage(), TEXT("ADO_Test_MaskedFoliageMat")));
+	TStrongObjectPtr<UMaterial> MaskedFoliageMat(NewObject<UMaterial>(
+		GetTransientPackage(), MakeUniqueObjectName(GetTransientPackage(), UMaterial::StaticClass(), TEXT("ADO_Test_MaskedFoliageMat")), RF_Transient));
 	{
 		MaskedFoliageMat->bUsedWithNanite = true;
 		MaskedFoliageMat->BlendMode = BLEND_Masked;
@@ -2597,7 +2706,7 @@ bool FADOLumenCardSharingCpdAndHazardsTest::RunTest(const FString& Parameters)
 		USpotLightComponent* SpotComp = NewObject<USpotLightComponent>(SpotActor, TEXT("ClassicRtCapsuleSpot"));
 		SpotComp->SourceLength = 80.0f;
 		SpotComp->CastShadows = true;
-		SpotComp->bAllowMegaLights = false;
+		SpotComp->bAllowMegaLights = true; // Verify default bAllowMegaLights=true still detects classic RT shadows on default UE 5.9 (EnableForProject=0, Allowed=1)!
 		SpotComp->CastRaytracedShadow = ECastRayTracedShadow::Enabled;
 		SpotActor->SetRootComponent(SpotComp);
 		SpotComp->RegisterComponent();
@@ -2608,15 +2717,85 @@ bool FADOLumenCardSharingCpdAndHazardsTest::RunTest(const FString& Parameters)
 		ScopedHwrt.OverrideInt(TEXT("r.Lumen.HardwareRayTracing.LightingMode"), 2);
 		ScopedHwrt.OverrideInt(TEXT("r.Lumen.Reflections.HardwareRayTracing.Translucent.Refraction.EnableForProject"), 1);
 		ScopedHwrt.OverrideInt(TEXT("r.Lumen.Reflections.HardwareRayTracing.Translucent.MaxRefractionBounces"), 1);
-		ScopedHwrt.OverrideInt(TEXT("r.RayTracing.Shadows"), 1);
-		ScopedHwrt.OverrideInt(TEXT("r.MegaLights.Allowed"), 0);
+		ScopedHwrt.OverrideInt(TEXT("r.RayTracing.Shadows"), 0); // Per-light Enabled still forces classic RT shadows when project CVar is 0!
+		ScopedHwrt.OverrideInt(TEXT("r.MegaLights.Allowed"), 1);
+		ScopedHwrt.OverrideInt(TEXT("r.MegaLights.EnableForProject"), 0);
 
 		const FADOLumenLightingHazardsReport HazardRep = Sub->AuditLumenAndRayTracingSceneHazards(World);
 		TestFalse(TEXT("World with HWRT Masked Refraction + Classic RT Capsule Spot fails hazard audit"), HazardRep.bPassed);
 		TestTrue(FString::Printf(TEXT("Flags LUMEN_HWRT_MASKED_REFRACTION_PHANTOM_RAY_RISK (%s)"), *HazardRep.SummaryLog),
 			HazardRep.bHwrtMaskedRefractionPhantomRayRisk && HazardRep.FailureCodes.Contains(TEXT("LUMEN_HWRT_MASKED_REFRACTION_PHANTOM_RAY_RISK")));
-		TestTrue(FString::Printf(TEXT("Flags RT_SHADOWS_CAPSULE_SOURCE_LENGTH_LEAK_RISK (%s)"), *HazardRep.SummaryLog),
+		TestTrue(FString::Printf(TEXT("Flags RT_SHADOWS_CAPSULE_SOURCE_LENGTH_LEAK_RISK on stock MegaLights defaults + per-light RT Enabled (%s)"), *HazardRep.SummaryLog),
 			HazardRep.RtShadowCapsuleLeakLightCount == 1 && HazardRep.FailureCodes.Contains(TEXT("RT_SHADOWS_CAPSULE_SOURCE_LENGTH_LEAK_RISK")));
+
+		// Verify passing a ULightComponent* scopes strictly to that light (not whole-world) and fails safely in AutoFix
+		const FADOLumenLightingHazardsReport SingleLightRep = Sub->AuditLumenAndRayTracingSceneHazards(SpotComp);
+		TestEqual(TEXT("Single ULightComponent* audit flags capsule leak on SpotComp"), SingleLightRep.RtShadowCapsuleLeakLightCount, 1);
+		TestEqual(TEXT("Single ULightComponent* audit does not scan whole-world primitives"), SingleLightRep.InspectedPrimitiveCount, 0);
+		const FADOLumenCardSharingAutoFixReport LightAutoFix = Sub->AutoFixLumenCardSharingForCustomPrimitiveData(SpotComp, false, false);
+		TestFalse(TEXT("AutoFix rejects ULightComponent* target instead of mutating whole world"), LightAutoFix.bSuccess);
+		TestEqual(TEXT("AutoFix on ULightComponent* modifies 0 materials"), LightAutoFix.FixedMaterialCount, 0);
+
+		// Verify local (bUnbound == false) PPV does NOT flip whole-world HitLighting or MegaLights,
+		// while unbound PPVs honor Priority (higher-priority SurfaceCache overrides lower-priority HitLighting).
+		ScopedHwrt.OverrideInt(TEXT("r.Lumen.HardwareRayTracing.LightingMode"), 0);
+		APostProcessVolume* LocalPpv = World->SpawnActor<APostProcessVolume>();
+		LocalPpv->bEnabled = true;
+		LocalPpv->bUnbound = false;
+		LocalPpv->Priority = 100.0f;
+		LocalPpv->Settings.bOverride_LumenRayLightingMode = true;
+		LocalPpv->Settings.LumenRayLightingMode = ELumenRayLightingModeOverride::HitLighting;
+		LocalPpv->Settings.bOverride_bMegaLights = true;
+		LocalPpv->Settings.bMegaLights = true;
+		const FADOLumenLightingHazardsReport LocalPpvRep = Sub->AuditLumenAndRayTracingSceneHazards(World);
+		TestFalse(TEXT("Local bounded PPV does not globally activate bLumenHitLightingActive for whole-world audit"),
+			LocalPpvRep.bLumenHitLightingActive);
+		TestEqual(TEXT("Local bounded PPV does not globally suppress classic RT capsule leak via MegaLights"),
+			LocalPpvRep.RtShadowCapsuleLeakLightCount, 1);
+
+		// Verify collisionless/empty bounded PPV (EncompassesPoint sets Dist=-1) does not match single-target audits either
+		const FADOLumenLightingHazardsReport LocalSingleLightRep = Sub->AuditLumenAndRayTracingSceneHazards(SpotComp);
+		TestFalse(TEXT("Unbuilt bounded PPV does not activate bLumenHitLightingActive for single-light audit"),
+			LocalSingleLightRep.bLumenHitLightingActive);
+		TestEqual(TEXT("Unbuilt bounded PPV does not suppress classic RT capsule leak for single-light audit"),
+			LocalSingleLightRep.RtShadowCapsuleLeakLightCount, 1);
+
+		// Verify unbound PPV bOverride_LumenRayLightingMode = HitLighting activates bLumenHitLightingActive when LightingMode CVar == 0
+		APostProcessVolume* HitLightingPpv = World->SpawnActor<APostProcessVolume>();
+		HitLightingPpv->bEnabled = true;
+		HitLightingPpv->bUnbound = true;
+		HitLightingPpv->Priority = 1.0f;
+		HitLightingPpv->Settings.bOverride_LumenRayLightingMode = true;
+		HitLightingPpv->Settings.LumenRayLightingMode = ELumenRayLightingModeOverride::HitLighting;
+		const FADOLumenLightingHazardsReport PpvHitLightRep = Sub->AuditLumenAndRayTracingSceneHazards(World);
+		TestTrue(TEXT("Unbound PPV HitLighting override activates bLumenHitLightingActive when CVar LightingMode==0"),
+			PpvHitLightRep.bLumenHitLightingActive && PpvHitLightRep.bHwrtMaskedRefractionPhantomRayRisk);
+
+		// Verify higher-priority unbound PPV setting SurfaceCache overrides lower-priority HitLighting PPV
+		APostProcessVolume* SurfaceCachePpv = World->SpawnActor<APostProcessVolume>();
+		SurfaceCachePpv->bEnabled = true;
+		SurfaceCachePpv->bUnbound = true;
+		SurfaceCachePpv->Priority = 10.0f;
+		SurfaceCachePpv->Settings.bOverride_LumenRayLightingMode = true;
+		SurfaceCachePpv->Settings.LumenRayLightingMode = ELumenRayLightingModeOverride::SurfaceCache;
+		const FADOLumenLightingHazardsReport SurfaceCacheOverrideRep = Sub->AuditLumenAndRayTracingSceneHazards(World);
+		TestFalse(TEXT("Higher-priority unbound SurfaceCache PPV overrides lower-priority HitLighting PPV"),
+			SurfaceCacheOverrideRep.bLumenHitLightingActive);
+
+		// Verify CVar MaxRefractionBounces > 0 is NOT suppressed by an unbound PPV setting LumenMaxRefractionBounces = 0,
+		// and equal-priority Default PPV wins conservatively over SurfaceCache when CVar LightingMode > 0.
+		ScopedHwrt.OverrideInt(TEXT("r.Lumen.HardwareRayTracing.LightingMode"), 2);
+		APostProcessVolume* DefaultModePpv = World->SpawnActor<APostProcessVolume>();
+		DefaultModePpv->bEnabled = true;
+		DefaultModePpv->bUnbound = true;
+		DefaultModePpv->Priority = 10.0f;
+		DefaultModePpv->Settings.bOverride_LumenRayLightingMode = true;
+		DefaultModePpv->Settings.LumenRayLightingMode = ELumenRayLightingModeOverride::Default;
+		DefaultModePpv->Settings.bOverride_LumenMaxRefractionBounces = true;
+		DefaultModePpv->Settings.LumenMaxRefractionBounces = 0;
+		const FADOLumenLightingHazardsReport EqualPrioRefractionRep = Sub->AuditLumenAndRayTracingSceneHazards(World);
+		TestTrue(TEXT("Equal-priority Default PPV stays deterministic/conservative when CVar LightingMode > 0 and CVar MaxRefractionBounces > 0 ignores PPV 0"),
+			EqualPrioRefractionRep.bLumenHitLightingActive && EqualPrioRefractionRep.bHwrtMaskedRefractionPhantomRayRisk);
 	}
 
 	// 3. Verify RunLumenLookdevDataOptics detects UE-350323 negative NoV (dot(N, V) < -0.02) on extreme-normal chrome sphere
@@ -2626,7 +2805,8 @@ bool FADOLumenCardSharingCpdAndHazardsTest::RunTest(const FString& Parameters)
 		UStaticMesh* EngineSphere = LoadObject<UStaticMesh>(nullptr, TEXT("/Engine/BasicShapes/Sphere.Sphere"));
 		if (EngineSphere)
 		{
-			TStrongObjectPtr<UMaterial> ExtremeNormalChrome(NewObject<UMaterial>(GetTransientPackage(), TEXT("ADO_Test_ExtremeNormalChrome")));
+			TStrongObjectPtr<UMaterial> ExtremeNormalChrome(NewObject<UMaterial>(
+				GetTransientPackage(), MakeUniqueObjectName(GetTransientPackage(), UMaterial::StaticClass(), TEXT("ADO_Test_ExtremeNormalChrome")), RF_Transient));
 			UMaterialExpressionConstant3Vector* BaseC = NewObject<UMaterialExpressionConstant3Vector>(ExtremeNormalChrome.Get());
 			BaseC->Constant = FLinearColor(0.5f, 0.5f, 0.5f, 1.f);
 			UMaterialExpressionConstant* MetC = NewObject<UMaterialExpressionConstant>(ExtremeNormalChrome.Get());
@@ -2686,7 +2866,8 @@ bool FADO_Wave2VsmExposureAndRtHazardsTest::RunTest(const FString& Parameters)
 	if (!Sub) return false;
 
 	// 1. UE-263190: Direct material check for TextureSampleParameterCubeArray with MipValueMode=None vs MipLevel under HWRT
-	TStrongObjectPtr<UMaterial> CubeArrayMat(NewObject<UMaterial>(GetTransientPackage(), TEXT("ADO_Test_CubeArrayMat")));
+	TStrongObjectPtr<UMaterial> CubeArrayMat(NewObject<UMaterial>(
+		GetTransientPackage(), MakeUniqueObjectName(GetTransientPackage(), UMaterial::StaticClass(), TEXT("ADO_Test_CubeArrayMat")), RF_Transient));
 	UMaterialExpressionTextureSampleParameterCubeArray* CubeArrayExpr =
 		NewObject<UMaterialExpressionTextureSampleParameterCubeArray>(CubeArrayMat.Get());
 	CubeArrayExpr->MipValueMode = TMVM_None;
@@ -2718,8 +2899,10 @@ bool FADO_Wave2VsmExposureAndRtHazardsTest::RunTest(const FString& Parameters)
 		CubeArrayMat->MaterialDomain = MD_Surface;
 
 		// TextureObjectParameter holding a CubeArray wired to a TMVM_MipLevel TextureSample must NOT false-positive
-		TStrongObjectPtr<UTextureCubeArray> DummyCubeArray(NewObject<UTextureCubeArray>(GetTransientPackage(), TEXT("ADO_Test_DummyCubeArray")));
-		TStrongObjectPtr<UMaterial> TexObjParamMat(NewObject<UMaterial>(GetTransientPackage(), TEXT("ADO_Test_TexObjParamCubeArrayMat")));
+		TStrongObjectPtr<UTextureCubeArray> DummyCubeArray(NewObject<UTextureCubeArray>(
+			GetTransientPackage(), MakeUniqueObjectName(GetTransientPackage(), UTextureCubeArray::StaticClass(), TEXT("ADO_Test_DummyCubeArray")), RF_Transient));
+		TStrongObjectPtr<UMaterial> TexObjParamMat(NewObject<UMaterial>(
+			GetTransientPackage(), MakeUniqueObjectName(GetTransientPackage(), UMaterial::StaticClass(), TEXT("ADO_Test_TexObjParamCubeArrayMat")), RF_Transient));
 		UMaterialExpressionTextureObjectParameter* TexObjParam =
 			NewObject<UMaterialExpressionTextureObjectParameter>(TexObjParamMat.Get());
 		TexObjParam->Texture = DummyCubeArray.Get();
@@ -2743,7 +2926,8 @@ bool FADO_Wave2VsmExposureAndRtHazardsTest::RunTest(const FString& Parameters)
 		TestEqual(TEXT("Traced TextureObjectParameter(CubeArray) fails with count == 1"), TexObjFailRep.HwrtCubeArrayOpcodeMaterialCount, 1);
 
 		// Unused/disconnected CubeArray sample must NOT false-positive (not reachable from any compiled output)
-		TStrongObjectPtr<UMaterial> UnusedCubeArrayMat(NewObject<UMaterial>(GetTransientPackage(), TEXT("ADO_Test_UnusedCubeArrayMat")));
+		TStrongObjectPtr<UMaterial> UnusedCubeArrayMat(NewObject<UMaterial>(
+			GetTransientPackage(), MakeUniqueObjectName(GetTransientPackage(), UMaterial::StaticClass(), TEXT("ADO_Test_UnusedCubeArrayMat")), RF_Transient));
 		UMaterialExpressionConstant3Vector* CleanColor = NewObject<UMaterialExpressionConstant3Vector>(UnusedCubeArrayMat.Get());
 		CleanColor->Constant = FLinearColor(0.25f, 0.25f, 0.25f, 1.0f);
 		UMaterialExpressionTextureSampleParameterCubeArray* UnusedSample =
@@ -2758,7 +2942,8 @@ bool FADO_Wave2VsmExposureAndRtHazardsTest::RunTest(const FString& Parameters)
 		TestEqual(TEXT("Unused CubeArray sample count == 0"), UnusedRep.HwrtCubeArrayOpcodeMaterialCount, 0);
 
 		// CubeArray supplied INTO a MaterialFunction across a FunctionInput boundary MUST be detected
-		TStrongObjectPtr<UMaterialFunction> SampleFunc(NewObject<UMaterialFunction>(GetTransientPackage(), TEXT("ADO_Test_CubeArraySampleFunc")));
+		TStrongObjectPtr<UMaterialFunction> SampleFunc(NewObject<UMaterialFunction>(
+			GetTransientPackage(), MakeUniqueObjectName(GetTransientPackage(), UMaterialFunction::StaticClass(), TEXT("ADO_Test_CubeArraySampleFunc")), RF_Transient));
 		UMaterialExpressionFunctionInput* FnIn = NewObject<UMaterialExpressionFunctionInput>(SampleFunc.Get());
 		FnIn->InputName = TEXT("CubeTex");
 		FnIn->InputType = FunctionInput_TextureCube;
@@ -2774,7 +2959,8 @@ bool FADO_Wave2VsmExposureAndRtHazardsTest::RunTest(const FString& Parameters)
 		SampleFunc->GetExpressionCollection().AddExpression(FnSample);
 		SampleFunc->GetExpressionCollection().AddExpression(FnOut);
 
-		TStrongObjectPtr<UMaterial> CallerInMat(NewObject<UMaterial>(GetTransientPackage(), TEXT("ADO_Test_FuncInputCubeArrayMat")));
+		TStrongObjectPtr<UMaterial> CallerInMat(NewObject<UMaterial>(
+			GetTransientPackage(), MakeUniqueObjectName(GetTransientPackage(), UMaterial::StaticClass(), TEXT("ADO_Test_FuncInputCubeArrayMat")), RF_Transient));
 		UMaterialExpressionTextureObjectParameter* CallerCubeParam = NewObject<UMaterialExpressionTextureObjectParameter>(CallerInMat.Get());
 		CallerCubeParam->Texture = DummyCubeArray.Get();
 		UMaterialExpressionMaterialFunctionCall* FnCallIn = NewObject<UMaterialExpressionMaterialFunctionCall>(CallerInMat.Get());
@@ -2797,7 +2983,8 @@ bool FADO_Wave2VsmExposureAndRtHazardsTest::RunTest(const FString& Parameters)
 		TestTrue(TEXT("CubeArray passed via FunctionInput into TMVM_MipLevel sample passes UE-263190 audit"), FnInPassRep.bPassed);
 
 		// CubeArray returned OUT OF a MaterialFunction into caller's TMVM_None TextureSample MUST be detected
-		TStrongObjectPtr<UMaterialFunction> ProviderFunc(NewObject<UMaterialFunction>(GetTransientPackage(), TEXT("ADO_Test_CubeArrayProviderFunc")));
+		TStrongObjectPtr<UMaterialFunction> ProviderFunc(NewObject<UMaterialFunction>(
+			GetTransientPackage(), MakeUniqueObjectName(GetTransientPackage(), UMaterialFunction::StaticClass(), TEXT("ADO_Test_CubeArrayProviderFunc")), RF_Transient));
 		UMaterialExpressionTextureObjectParameter* FnCubeObj = NewObject<UMaterialExpressionTextureObjectParameter>(ProviderFunc.Get());
 		FnCubeObj->Texture = DummyCubeArray.Get();
 		UMaterialExpressionFunctionOutput* ProviderOut = NewObject<UMaterialExpressionFunctionOutput>(ProviderFunc.Get());
@@ -2807,7 +2994,8 @@ bool FADO_Wave2VsmExposureAndRtHazardsTest::RunTest(const FString& Parameters)
 		ProviderFunc->GetExpressionCollection().AddExpression(FnCubeObj);
 		ProviderFunc->GetExpressionCollection().AddExpression(ProviderOut);
 
-		TStrongObjectPtr<UMaterial> CallerOutMat(NewObject<UMaterial>(GetTransientPackage(), TEXT("ADO_Test_FuncOutputCubeArrayMat")));
+		TStrongObjectPtr<UMaterial> CallerOutMat(NewObject<UMaterial>(
+			GetTransientPackage(), MakeUniqueObjectName(GetTransientPackage(), UMaterial::StaticClass(), TEXT("ADO_Test_FuncOutputCubeArrayMat")), RF_Transient));
 		UMaterialExpressionMaterialFunctionCall* FnCallOut = NewObject<UMaterialExpressionMaterialFunctionCall>(CallerOutMat.Get());
 		FnCallOut->SetMaterialFunction(ProviderFunc.Get());
 		UMaterialExpressionTextureSample* CallerSample = NewObject<UMaterialExpressionTextureSample>(CallerOutMat.Get());
@@ -2827,7 +3015,8 @@ bool FADO_Wave2VsmExposureAndRtHazardsTest::RunTest(const FString& Parameters)
 		TestTrue(TEXT("CubeArray returned via MaterialFunctionCall into TMVM_MipLevel sample passes UE-263190 audit"), FnOutPassRep.bPassed);
 
 		// Deep graph (> 64 expression hops) must NOT be truncated by recursion depth limits
-		TStrongObjectPtr<UMaterial> DeepChainMat(NewObject<UMaterial>(GetTransientPackage(), TEXT("ADO_Test_DeepChainCubeArrayMat")));
+		TStrongObjectPtr<UMaterial> DeepChainMat(NewObject<UMaterial>(
+			GetTransientPackage(), MakeUniqueObjectName(GetTransientPackage(), UMaterial::StaticClass(), TEXT("ADO_Test_DeepChainCubeArrayMat")), RF_Transient));
 		UMaterialExpressionTextureSampleParameterCubeArray* DeepSample =
 			NewObject<UMaterialExpressionTextureSampleParameterCubeArray>(DeepChainMat.Get());
 		DeepSample->MipValueMode = TMVM_None;
@@ -2862,8 +3051,16 @@ bool FADO_Wave2VsmExposureAndRtHazardsTest::RunTest(const FString& Parameters)
 	TestNotNull(TEXT("Engine Cube loaded"), EngineCube);
 	if (!EngineCube) return false;
 
-	// Duplicate non-Nanite static mesh at two far-apart locations (reach >= 5x PointLight attenuation radius)
-	TStrongObjectPtr<UStaticMesh> NonNaniteMesh(DuplicateObject<UStaticMesh>(EngineCube, GetTransientPackage(), TEXT("ADO_Test_NonNaniteCube")));
+	// Duplicate non-Nanite static mesh at two far-apart locations (reach >= 5x PointLight attenuation radius).
+	// Strip RF_Public|RF_Standalone and mark RF_Transient so the duplicate never leaks across GC cycles!
+	TStrongObjectPtr<UStaticMesh> NonNaniteMesh(Cast<UStaticMesh>(StaticDuplicateObject(
+		EngineCube,
+		GetTransientPackage(),
+		MakeUniqueObjectName(GetTransientPackage(), UStaticMesh::StaticClass(), TEXT("ADO_Test_NonNaniteCube")),
+		RF_AllFlags & ~(RF_Public | RF_Standalone))));
+	TestNotNull(TEXT("NonNaniteMesh duplicate created"), NonNaniteMesh.Get());
+	if (!NonNaniteMesh.IsValid()) return false;
+	NonNaniteMesh->SetFlags(RF_Transient);
 	NonNaniteMesh->GetNaniteSettings().bEnabled = false;
 
 	AActor* FloorActor = World->SpawnActor<AActor>();
@@ -2879,7 +3076,7 @@ bool FADO_Wave2VsmExposureAndRtHazardsTest::RunTest(const FString& Parameters)
 	UPointLightComponent* PointComp = NewObject<UPointLightComponent>(PointActor, TEXT("DistantVsmPointLight"));
 	PointComp->SetMobility(EComponentMobility::Movable);
 	PointComp->CastShadows = true;
-	PointComp->bAllowMegaLights = false;
+	PointComp->bAllowMegaLights = true; // Verify default bAllowMegaLights=true still flags VSM distant thrash when MegaLights is off for project!
 	PointComp->CastRaytracedShadow = ECastRayTracedShadow::Disabled;
 	PointComp->AttenuationRadius = 300.0f; // SceneReach ~3000cm >= 5 * 300cm
 	PointActor->SetRootComponent(PointComp);
@@ -3195,7 +3392,9 @@ bool FADO_FabReviewComplianceTest::RunTest(const FString& Parameters)
 		bool bHasAgentSkills = false;
 		bool bHasDocs = false;
 		bool bIncludesDisallowed = false;
+		bool bMalformedTagRule = false;
 		const FString LicWord = FString(TEXT("lic")) + TEXT("ense");
+		const FString LicenceWord = FString(TEXT("lic")) + TEXT("ence");
 		const FString EulaWord = FString(TEXT("eu")) + TEXT("la");
 		const FString ConductWord = FString(TEXT("conduct"));
 		for (FString Line : Lines)
@@ -3213,13 +3412,19 @@ bool FADO_FabReviewComplianceTest::RunTest(const FString& Parameters)
 				continue;
 			}
 			if (!bInSection) continue;
-			// Strip optional {Tag} prefix so tagged rules are audited identically to untagged rules.
+			bool bHasTagPrefix = false;
 			if (Line.StartsWith(TEXT("{")))
 			{
 				int32 CloseBrace = INDEX_NONE;
 				if (Line.FindChar(TEXT('}'), CloseBrace))
 				{
+					bHasTagPrefix = true;
 					Line = Line.Mid(CloseBrace + 1).TrimStart();
+				}
+				else
+				{
+					bMalformedTagRule = true;
+					continue;
 				}
 			}
 			const bool bIsExclude = Line.StartsWith(TEXT("-"));
@@ -3229,30 +3434,59 @@ bool FADO_FabReviewComplianceTest::RunTest(const FString& Parameters)
 			{
 				Pattern.RightChopInline(1);
 			}
+			const FString PatLower = Pattern.ToLower();
 
-			if (Pattern.Equals(TEXT("README.md"), ESearchCase::IgnoreCase)) bHasReadme = !bIsExclude;
-			if (Pattern.Equals(TEXT("Skills/..."), ESearchCase::IgnoreCase)) bHasSkills = !bIsExclude;
-			if (Pattern.Equals(TEXT("AgentSkills/..."), ESearchCase::IgnoreCase)) bHasAgentSkills = !bIsExclude;
-			if (Pattern.Equals(TEXT("docs/..."), ESearchCase::IgnoreCase)) bHasDocs = !bIsExclude;
+			// Required packaged paths must be satisfied by UNTAGGED rules (not platform-restricted {Win64} rules);
+			// later untagged wildcard excludes clear them.
+			if (!bHasTagPrefix)
+			{
+				if (bIsExclude && (PatLower == TEXT("...") || PatLower == TEXT("*") || PatLower == TEXT("*.md")))
+				{
+					bHasReadme = false;
+					if (PatLower != TEXT("*.md"))
+					{
+						bHasSkills = false;
+						bHasAgentSkills = false;
+						bHasDocs = false;
+					}
+				}
+				if (PatLower == TEXT("readme.md")) bHasReadme = !bIsExclude;
+				if (PatLower == TEXT("skills/...")) bHasSkills = !bIsExclude;
+				if (PatLower == TEXT("agentskills/...")) bHasAgentSkills = !bIsExclude;
+				if (PatLower == TEXT("docs/...")) bHasDocs = !bIsExclude;
+			}
+			else if (bIsExclude)
+			{
+				if (PatLower == TEXT("readme.md") || PatLower == TEXT("...") || PatLower == TEXT("*.md")) bHasReadme = false;
+				if (PatLower == TEXT("skills/...") || PatLower == TEXT("...")) bHasSkills = false;
+				if (PatLower == TEXT("agentskills/...") || PatLower == TEXT("...")) bHasAgentSkills = false;
+				if (PatLower == TEXT("docs/...") || PatLower == TEXT("...")) bHasDocs = false;
+			}
 
 			if (!bIsExclude)
 			{
-				const FString PatLower = Pattern.ToLower();
 				if (PatLower == TEXT("tools") || PatLower.StartsWith(TEXT("tools/")) ||
 					PatLower.EndsWith(TEXT(".py")) ||
-					PatLower.StartsWith(LicWord) || PatLower.Contains(EulaWord) ||
-					PatLower.StartsWith(TEXT("copying")) || PatLower.Contains(ConductWord))
+					PatLower.StartsWith(LicWord) || PatLower.StartsWith(LicenceWord) ||
+					PatLower.Contains(EulaWord) ||
+					PatLower.StartsWith(TEXT("copying")) || PatLower.Contains(ConductWord) ||
+					PatLower == TEXT("fabmedia") || PatLower.StartsWith(TEXT("fabmedia/")) ||
+					PatLower == TEXT("saved") || PatLower.StartsWith(TEXT("saved/")) ||
+					PatLower == TEXT("binaries") || PatLower.StartsWith(TEXT("binaries/")) ||
+					PatLower == TEXT("intermediate") || PatLower.StartsWith(TEXT("intermediate/")) ||
+					PatLower == TEXT(".git") || PatLower.StartsWith(TEXT(".git/")))
 				{
 					bIncludesDisallowed = true;
 				}
 			}
 		}
 		TestTrue(TEXT("FilterPlugin.ini contains [FilterPlugin] section"), bHasSection);
+		TestFalse(TEXT("FilterPlugin.ini contains no malformed unclosed {Tag rules"), bMalformedTagRule);
 		TestTrue(TEXT("FilterPlugin.ini includes /README.md"), bHasReadme);
 		TestTrue(TEXT("FilterPlugin.ini includes /Skills/..."), bHasSkills);
 		TestTrue(TEXT("FilterPlugin.ini includes /AgentSkills/..."), bHasAgentSkills);
 		TestTrue(TEXT("FilterPlugin.ini includes /docs/..."), bHasDocs);
-		TestFalse(TEXT("FilterPlugin.ini does not include /tools, .py, or external license/policy files"), bIncludesDisallowed);
+		TestFalse(TEXT("FilterPlugin.ini does not include /tools, .py, local dev folders, or external license/policy files"), bIncludesDisallowed);
 	}
 
 	// 3. Packaged docs, skills, README, .uplugin, and Config/*.ini must be clean of external license/policy notices.

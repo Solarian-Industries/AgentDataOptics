@@ -25,6 +25,7 @@
 #include "Rendering/SkeletalMeshRenderData.h"
 #include "RenderingThread.h"
 #include "SkeletalMeshAttributes.h"
+#include "SkinnedAssetCompiler.h"
 #include "StaticMeshAttributes.h"
 #include "UObject/Package.h"
 #include "UObject/SavePackage.h"
@@ -385,8 +386,6 @@ namespace ADO_NS
 		const bool bOrigUpdateAnimInEditor = TargetComponent->GetUpdateAnimationInEditor();
 		const bool bOrigDisablePostProcess = TargetComponent->GetDisablePostProcessBlueprint();
 		const bool bOrigEnableURO = TargetComponent->bEnableUpdateRateOptimizations;
-		ULODSyncComponent* OwnerLodSync = TargetComponent->GetOwner() ? TargetComponent->GetOwner()->FindComponentByClass<ULODSyncComponent>() : nullptr;
-		const int32 OrigLodSyncForced = OwnerLodSync ? OwnerLodSync->ForcedLOD : -1;
 
 		ON_SCOPE_EXIT
 		{
@@ -433,11 +432,6 @@ namespace ADO_NS
 					}
 				}
 			}
-			if (OwnerLodSync)
-			{
-				OwnerLodSync->ForcedLOD = OrigLodSyncForced;
-				OwnerLodSync->UpdateLOD();
-			}
 			const int32 RestoreLod = (OrigRawForcedLod > 0) ? (OrigRawForcedLod - 1) : FMath::Max(0, OrigPredictedLod);
 			TargetComponent->RecalcRequiredBones(RestoreLod);
 			TargetComponent->TickPose(0.0f, /*bNeedsValidRootMotion=*/false);
@@ -468,11 +462,12 @@ namespace ADO_NS
 			}
 			// Visibility pulse + TickPose forces SkinnedMeshComponent & PostProcessAnimInstance (RigLogic)
 			// to re-evaluate RequiredBones and DNA variable joints at this exact LodIdx (instead of caching LOD 0)!
+			// Read GetVisibleFlag() (not IsVisible()) so bHiddenInGame components do not have their bVisible flag clobbered.
 			if (TargetComponent->IsRegistered())
 			{
-				const bool bWasVis = TargetComponent->IsVisible();
+				const bool bWasVisFlag = TargetComponent->GetVisibleFlag();
 				TargetComponent->SetVisibility(false, false);
-				TargetComponent->SetVisibility(bWasVis, false);
+				TargetComponent->SetVisibility(bWasVisFlag, false);
 			}
 			// Use zero dt when sampling the live animation so LOD 0..N-1 compare the exact same timestamp!
 			const float EvalDt = OptionalAnimationAsset ? 0.016f : 0.0f;
@@ -488,6 +483,7 @@ namespace ADO_NS
 		TMap<FName, bool> Lod0Present;
 		TMap<FName, FVector> Lod0RelPosCm;
 		TMap<FName, int32> Lod0WeightCounts;
+		int32 Lod0PresentCount = 0;
 
 		for (int32 LodIdx = 0; LodIdx < Report.NumLods; ++LodIdx)
 		{
@@ -519,6 +515,23 @@ namespace ADO_NS
 					Lod0Present.Add(BoneName, Sample.bBonePresentInLod);
 					Lod0RelPosCm.Add(BoneName, Sample.RelativePosToRefBoneCm);
 					Lod0WeightCounts.Add(BoneName, Sample.WeightedVertexCountInLod);
+					if (Sample.bBonePresentInLod)
+					{
+						++Lod0PresentCount;
+					}
+					else if (Sample.bListedInBonesToRemove)
+					{
+						Report.StrippedBoneNames.AddUnique(FString::Printf(TEXT("%s@LOD0"), *Sample.BoneName));
+						Report.FailureCodes.AddUnique(TEXT("SKELETAL_LOD_BONE_STRIPPED"));
+						if (LodParityDetail::IsPectoralBoneName(BoneName))
+						{
+							Report.FailureCodes.AddUnique(TEXT("METAHUMAN_BREAST_LOD_WEIGHTS_DROPPED"));
+						}
+						if (Report.WorstBoneName.IsEmpty())
+						{
+							Report.WorstBoneName = Sample.BoneName;
+						}
+					}
 				}
 				else
 				{
@@ -585,6 +598,12 @@ namespace ADO_NS
 
 				Report.Samples.Add(MoveTemp(Sample));
 			}
+		}
+
+		// Never silently pass if zero audited bones were present/valid at LOD 0
+		if (Lod0PresentCount == 0 && AuditBones.Num() > 0)
+		{
+			Report.FailureCodes.AddUnique(TEXT("SKELETAL_LOD_BONE_STRIPPED"));
 		}
 
 		// Optional 4-panel diagnostic strip on the worst drifting LOD around the pectoral/worst bone!
@@ -696,31 +715,40 @@ namespace ADO_NS
 				for (ULODSyncComponent* LodSync : LodSyncComps)
 				{
 					if (!LodSync) continue;
-					bFoundLodSync = true;
 
-					// Prefer exact TargetComponent FName match in ComponentsToSync before falling back to "Body"
-					FName BodySyncKey = TargetComponent->GetFName();
-					bool bFoundExactKey = false;
+					// Only patch a ULODSyncComponent that actively syncs TargetComponent (matching its FName, or
+					// "Body" when TargetComponent/SkelMesh is the Body component) with SyncOption != Disabled.
+					FName BodySyncKey = NAME_None;
 					for (const FComponentSync& CS : LodSync->ComponentsToSync)
 					{
-						if (CS.Name == TargetComponent->GetFName())
+						if (CS.SyncOption != ESyncOption::Disabled && CS.Name == TargetComponent->GetFName())
 						{
 							BodySyncKey = CS.Name;
-							bFoundExactKey = true;
 							break;
 						}
 					}
-					if (!bFoundExactKey)
+					if (BodySyncKey.IsNone())
 					{
-						for (const FComponentSync& CS : LodSync->ComponentsToSync)
+						const bool bTargetLooksLikeBody =
+							TargetComponent->GetName().Contains(TEXT("Body"), ESearchCase::IgnoreCase) ||
+							SkelMesh->GetName().Contains(TEXT("Body"), ESearchCase::IgnoreCase);
+						if (bTargetLooksLikeBody)
 						{
-							if (CS.Name.ToString().Equals(TEXT("Body"), ESearchCase::IgnoreCase))
+							for (const FComponentSync& CS : LodSync->ComponentsToSync)
 							{
-								BodySyncKey = CS.Name;
-								break;
+								if (CS.SyncOption != ESyncOption::Disabled && CS.Name.ToString().Equals(TEXT("Body"), ESearchCase::IgnoreCase))
+								{
+									BodySyncKey = CS.Name;
+									break;
+								}
 							}
 						}
 					}
+					if (BodySyncKey.IsNone())
+					{
+						continue;
+					}
+					bFoundLodSync = true;
 
 					bool bPatchedThisSync = false;
 					bool bCalledLodSyncModify = false;
@@ -1055,6 +1083,7 @@ namespace ADO_NS
 								if (!bCalledLodModify)
 								{
 									SkelMesh->Modify();
+									SkelMesh->ModifyMeshDescription(LodIdx);
 									bCalledLodModify = true;
 								}
 								LodVSW.Set(VID, AllLod0Verts[BestSrcIdx].Weights);
@@ -1124,6 +1153,9 @@ namespace ADO_NS
 		{
 			SkelMesh->PostEditChange();
 			SkelMesh->MarkPackageDirty();
+			// Finish async SkeletalMesh compilation before recreating component render state so
+			// CreateRenderState_Concurrent does not re-enter and trip check(!bRenderStateCreated).
+			FSkinnedAssetCompilingManager::Get().FinishCompilation(TArray<USkinnedAsset*>{ SkelMesh });
 			TargetComponent->MarkRenderStateDirty();
 			if (TargetComponent->IsRegistered())
 			{

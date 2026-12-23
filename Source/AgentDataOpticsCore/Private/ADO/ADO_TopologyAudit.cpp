@@ -32,7 +32,6 @@
 #include "Rendering/SkeletalMeshRenderData.h"
 #include "Serialization/JsonSerializer.h"
 #include "Serialization/JsonWriter.h"
-#include "SkeletalMeshAttributes.h"
 #include "StaticMeshAttributes.h"
 #include "StaticMeshResources.h"
 #include "UObject/GCObjectScopeGuard.h"
@@ -237,7 +236,8 @@ namespace ADO_NS
 			const FVector& CamRight,
 			const FVector& CamUp,
 			bool bPreferHdrLit,
-			TArray<FColor>& OutPixels)
+			TArray<FColor>& OutPixels,
+			float MaxValidDepthCm = 65000.0f)
 		{
 			const int32 W = Frame.Width;
 			const int32 H = Frame.Height;
@@ -245,7 +245,9 @@ namespace ADO_NS
 			OutPixels.Init(FColor(28, 30, 36, 255), Total);
 			if (Total <= 0 || Frame.DepthPixels.Num() != Total) return;
 
-			const float DepthCeiling = Frame.bOrthographic ? 65000.0f : 5.0e5f;
+			const float DepthCeiling = Frame.bOrthographic
+				? FMath::Max(MaxValidDepthCm, 65000.0f)
+				: FMath::Max(MaxValidDepthCm, 5.0e5f);
 			double MinD = 1.0e12;
 			for (int32 i = 0; i < Total; ++i)
 			{
@@ -255,7 +257,9 @@ namespace ADO_NS
 					MinD = FMath::Min(MinD, static_cast<double>(D));
 				}
 			}
-			const double MaxFgD = (MinD < 1.0e11) ? (MinD + 1.0e4) : 1.0e4;
+			const double MaxFgD = (MinD < 1.0e11)
+				? FMath::Max(MinD + 1.0e4, static_cast<double>(MaxValidDepthCm))
+				: static_cast<double>(MaxValidDepthCm);
 
 			bool bUseHdr = bPreferHdrLit && (Frame.HdrColorPixels.Num() == Total);
 			if (bUseHdr)
@@ -543,21 +547,36 @@ namespace ADO_NS
 			const FReferenceSkeleton& RefSkel = RefSkelMesh->GetRefSkeleton();
 			FVector PelvisP = FVector::ZeroVector, SpineTopP = FVector::ZeroVector, ArmL = FVector::ZeroVector, ArmR = FVector::ZeroVector;
 			bool bHasPelvis = false, bHasSpineTop = false, bHasArmL = false, bHasArmR = false;
+			int32 SpineTopPriority = 0;
 			for (int32 BI = 0; BI < RefSkel.GetRawBoneNum(); ++BI)
 			{
 				const FString BL = RefSkel.GetBoneName(BI).ToString().ToLower();
-				if (BL.StartsWith(TEXT("pp_")) || BL.Contains(TEXT("twist"))) continue;
+				if (BL.StartsWith(TEXT("pp_")) || BL.Contains(TEXT("twist")) ||
+					BL.Contains(TEXT("facial")) || BL.Contains(TEXT("corr")) || BL.Contains(TEXT("drv")))
+				{
+					continue;
+				}
 				if (!bHasPelvis && (BL == TEXT("pelvis") || BL == TEXT("hips")))
 				{
 					PelvisP = FAnimationRuntime::GetComponentSpaceTransformRefPose(RefSkel, BI).GetLocation();
 					bHasPelvis = true;
 				}
-				else if (BL.Contains(TEXT("neck")) || BL == TEXT("spine_05") || BL == TEXT("spine_04") || BL == TEXT("spine_03") || BL == TEXT("chest"))
+				else if (!BL.EndsWith(TEXT("_l")) && !BL.EndsWith(TEXT("_r")) &&
+					!BL.Contains(TEXT("left")) && !BL.Contains(TEXT("right")))
 				{
-					SpineTopP = FAnimationRuntime::GetComponentSpaceTransformRefPose(RefSkel, BI).GetLocation();
-					bHasSpineTop = true;
+					int32 CandPrio = 0;
+					if (BL == TEXT("neck_01") || BL == TEXT("neck")) CandPrio = 4;
+					else if (BL == TEXT("spine_05") || BL == TEXT("spine_04")) CandPrio = 3;
+					else if (BL == TEXT("spine_03") || BL == TEXT("chest")) CandPrio = 2;
+					else if (BL.Contains(TEXT("neck"))) CandPrio = 1;
+					if (CandPrio > SpineTopPriority)
+					{
+						SpineTopP = FAnimationRuntime::GetComponentSpaceTransformRefPose(RefSkel, BI).GetLocation();
+						bHasSpineTop = true;
+						SpineTopPriority = CandPrio;
+					}
 				}
-				else if (BL.Contains(TEXT("upperarm")))
+				if (BL.Contains(TEXT("upperarm")))
 				{
 					if ((BL.EndsWith(TEXT("_l")) || BL.Contains(TEXT("left"))) && !bHasArmL)
 					{
@@ -752,7 +771,11 @@ namespace ADO_NS
 		{
 			OuterEdgeLengths.Sort();
 			Report.OuterMedianEdgeLengthCm = OuterEdgeLengths[OuterEdgeLengths.Num() / 2];
-			Report.OuterP95EdgeLengthCm = OuterEdgeLengths[FMath::Min(OuterEdgeLengths.Num() - 1, (OuterEdgeLengths.Num() * 95) / 100)];
+			const int32 P95Idx = FMath::Clamp(
+				static_cast<int32>((static_cast<int64>(OuterEdgeLengths.Num()) * 95) / 100),
+				0,
+				OuterEdgeLengths.Num() - 1);
+			Report.OuterP95EdgeLengthCm = OuterEdgeLengths[P95Idx];
 			Report.OuterMaxEdgeLengthCm = OuterEdgeLengths.Last();
 		}
 
@@ -1600,16 +1623,37 @@ namespace ADO_NS
 		}
 
 		FVector UpAxis = FVector::UpVector;
-		const FQuat InitRot = Comps[0]->GetComponentQuat();
-		FVector LateralAxis = InitRot.RotateVector(FVector::ForwardVector).GetSafeNormal();
-		FVector ForwardAxis = InitRot.RotateVector(FVector::RightVector).GetSafeNormal();
-		if (LateralAxis.IsNearlyZero()) LateralAxis = FVector::ForwardVector;
-		if (ForwardAxis.IsNearlyZero()) ForwardAxis = FVector::RightVector;
+		auto ComputeHorizHandedness = [](const FTransform& Xf) -> double
+		{
+			const double DetSign = (Xf.GetDeterminant() < 0.0) ? -1.0 : 1.0;
+			const double UpSign = (Xf.TransformVector(FVector::UpVector).Z < 0.0) ? -1.0 : 1.0;
+			return DetSign * UpSign;
+		};
+		auto ResolveHorizontalBasis = [&UpAxis, &ComputeHorizHandedness](const FTransform& Xf, FVector& OutLat, FVector& OutFwd)
+		{
+			const double Handedness = ComputeHorizHandedness(Xf);
+			FVector Lat = Xf.TransformVector(FVector::ForwardVector);
+			Lat.Z = 0.0;
+			if (!Lat.Normalize())
+			{
+				FVector Fwd = Xf.TransformVector(FVector::RightVector);
+				Fwd.Z = 0.0;
+				Lat = Fwd.Normalize() ? (FVector::CrossProduct(Fwd, UpAxis) * Handedness).GetSafeNormal() : FVector::ForwardVector;
+			}
+			OutLat = Lat;
+			OutFwd = (FVector::CrossProduct(UpAxis, OutLat) * Handedness).GetSafeNormal();
+			if (OutFwd.IsNearlyZero()) OutFwd = FVector::RightVector;
+		};
+		FVector LateralAxis = FVector::ForwardVector;
+		FVector ForwardAxis = FVector::RightVector;
+		ResolveHorizontalBasis(Comps[0]->GetComponentTransform(), LateralAxis, ForwardAxis);
 		bool bResolvedFallbackSkel = false;
 		for (UPrimitiveComponent* C : Comps)
 		{
 			if (USkeletalMeshComponent* SkelC = Cast<USkeletalMeshComponent>(C))
 			{
+				const FTransform SkelXf = SkelC->GetComponentTransform();
+				const double SkelHandedness = ComputeHorizHandedness(SkelXf);
 				const int32 LIdx = SkelC->GetBoneIndex(TEXT("clavicle_l"));
 				const int32 RIdx = SkelC->GetBoneIndex(TEXT("clavicle_r"));
 				if (LIdx != INDEX_NONE && RIdx != INDEX_NONE)
@@ -1620,15 +1664,13 @@ namespace ADO_NS
 					if (Lat.Normalize())
 					{
 						LateralAxis = Lat;
-						ForwardAxis = FVector::CrossProduct(UpAxis, LateralAxis).GetSafeNormal();
+						ForwardAxis = (FVector::CrossProduct(UpAxis, LateralAxis) * SkelHandedness).GetSafeNormal();
 						break;
 					}
 				}
 				else if (!bResolvedFallbackSkel)
 				{
-					const FQuat Rot = SkelC->GetComponentQuat();
-					LateralAxis = Rot.RotateVector(FVector::ForwardVector).GetSafeNormal();
-					ForwardAxis = Rot.RotateVector(FVector::RightVector).GetSafeNormal();
+					ResolveHorizontalBasis(SkelXf, LateralAxis, ForwardAxis);
 					bResolvedFallbackSkel = true;
 				}
 			}
@@ -1693,7 +1735,8 @@ namespace ADO_NS
 				Basis.GetScaledAxis(EAxis::Y),
 				Basis.GetScaledAxis(EAxis::Z),
 				bUsedGpuForView,
-				Pixels);
+				Pixels,
+				CamDist + MaxSpan * 2.0f);
 
 			const FString FilePath = FPaths::ConvertRelativePathToFull(FPaths::Combine(BaseDir, FString::Printf(TEXT("%s.png"), V.Name)));
 			if (bCapturedFrame && Frame.Width > 0 && Frame.Height > 0 && SaveColorBufferToPng(FilePath, Frame.Width, Frame.Height, Pixels))

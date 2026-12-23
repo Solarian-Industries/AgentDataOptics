@@ -76,12 +76,13 @@ namespace ADO_NS
 			return Report;
 		}
 
-		auto IsRenderableMeshPrim = [](const UPrimitiveComponent* P) -> bool
+		auto IsRenderableMeshPrim = [](const UPrimitiveComponent* P, bool bAllowInstancedMesh = false) -> bool
 		{
 			if (!P || !P->IsVisible() || !P->IsRegistered() || P->bHiddenInGame || P->IsEditorOnly()) return false;
 			if (Cast<UShapeComponent>(P) != nullptr) return false;
-			// Exclude ISM/HISM/Foliage components whose per-instance transforms are not represented by a single ComponentTransform
-			if (Cast<UInstancedStaticMeshComponent>(P) != nullptr) return false;
+			// Exclude ISM/HISM/Foliage components ONLY from single-transform CPU software extraction;
+			// Chaos physics line traces handle per-instance ISM/HISM/PCG floor collision accurately!
+			if (!bAllowInstancedMesh && Cast<UInstancedStaticMeshComponent>(P) != nullptr) return false;
 			if (P->ComponentHasTag(TEXT("ADO_Ignore")) || P->ComponentHasTag(TEXT("PP_Internal_IKRetargetSource"))) return false;
 			return true;
 		};
@@ -329,7 +330,9 @@ namespace ADO_NS
 				// Iteratively step downward past blocking hits (LineTraceMultiByChannel stops at the FIRST ECR_Block hit in UE 5.9!)
 				FCollisionQueryParams StepParams = QueryParams;
 				double CurZ = StartZ;
-				for (int32 StepIter = 0; StepIter < 12 && CurZ > EndZ + 0.5; ++StepIter)
+				int32 HiddenSkipBudget = 32;
+				int32 PenetrationSkipBudget = 128;
+				for (int32 StepIter = 0; StepIter < 24 && CurZ > EndZ + 0.5; ++StepIter)
 				{
 					FHitResult Hit;
 					const FVector StepStart(Pt.X, Pt.Y, CurZ);
@@ -337,6 +340,29 @@ namespace ADO_NS
 					if (!World->LineTraceSingleByChannel(Hit, StepStart, StepEnd, ECC_Visibility, StepParams) || !Hit.bBlockingHit)
 					{
 						break;
+					}
+					UPrimitiveComponent* HitComp = Hit.GetComponent();
+					AActor* HitAct = Hit.GetActor();
+					// Filter hidden/editor-only/ADO_Ignore/UShapeComponent blockers while keeping ISM/HISM/PCG physics floors
+					if (IsActorHiddenForAudit(HitAct) || (HitComp && !IsRenderableMeshPrim(HitComp, /*bAllowInstancedMesh=*/true)))
+					{
+						if (HitComp)
+						{
+							StepParams.AddIgnoredComponent(HitComp);
+						}
+						else if (HitAct)
+						{
+							StepParams.AddIgnoredActor(HitAct);
+						}
+						else
+						{
+							CurZ -= 5.0;
+						}
+						if (HiddenSkipBudget-- > 0)
+						{
+							--StepIter;
+						}
+						continue;
 					}
 					if (!Hit.bStartPenetrating)
 					{
@@ -347,14 +373,38 @@ namespace ADO_NS
 						}
 						CurZ = Hit.ImpactPoint.Z - 0.5;
 					}
-					else if (UPrimitiveComponent* HitComp = Hit.GetComponent())
+					else if (HitComp)
 					{
-						// Ignore the penetrating overhang component so arbitrarily thick ceilings exit in 1 iteration
-						StepParams.AddIgnoredComponent(HitComp);
 						const FBox HitBox = HitComp->Bounds.GetBox();
-						if (HitBox.IsValid && HitBox.Min.Z < CurZ && HitBox.Min.Z > Pt.Z + 0.5)
+						if (HitBox.IsValid && HitBox.Min.Z > Pt.Z + 0.5)
 						{
-							CurZ = HitBox.Min.Z - 0.5;
+							// Strictly overhead component that cannot contain the floor under Pt: ignore it and jump beneath it
+							StepParams.AddIgnoredComponent(HitComp);
+							if (HitBox.Min.Z < CurZ)
+							{
+								CurZ = HitBox.Min.Z - 0.5;
+							}
+						}
+						else
+						{
+							// Component extends to or below Pt.Z (e.g. single-mesh room/building with both roof and floor,
+							// or deeply buried solid floor): do NOT ignore HitComp or we will fall straight through its floor!
+							// Step downward in fixed 5 cm increments with a dedicated penetration-exit budget so thick roofs
+							// exit cleanly without leaping past intermediate floors inside the same mesh.
+							if (PenetrationSkipBudget > 0)
+							{
+								--PenetrationSkipBudget;
+								--StepIter;
+								CurZ -= 5.0;
+							}
+							else if (CurZ > Pt.Z + 5.5)
+							{
+								CurZ = Pt.Z + 0.5;
+							}
+							else
+							{
+								CurZ -= 5.0;
+							}
 						}
 					}
 					else

@@ -49,11 +49,16 @@ namespace ADO_NS
 			bool bRebuildBindingSynchronously,
 			bool bSaveModifiedAssets);
 
+		using FDoesGroomMaterialSlotRequireHairStrandsUsageFn = bool(*)(
+			UPrimitiveComponent* GroomComponent,
+			int32 MaterialSlotIndex);
+
 		FInspectGroomFn InspectGroom = nullptr;
 		FReadGroomStrandsFn ReadStrands = nullptr;
 		FInspectGroomAssetFn InspectGroomAsset = nullptr;
 		FAuditGroomBindingFn AuditGroomCardBindingAndRbfHealth = nullptr;
 		FAutoFixGroomBindingFn AutoFixMetaHumanMediumGroomCardBinding = nullptr;
+		FDoesGroomMaterialSlotRequireHairStrandsUsageFn DoesMaterialSlotRequireHairStrandsUsage = nullptr;
 	};
 
 	struct FGeoCacheBackendHooks

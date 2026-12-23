@@ -32,6 +32,7 @@
 #include "HAL/FileManager.h"
 #include "HAL/PlatformMisc.h"
 #include "HAL/PlatformProcess.h"
+#include "HAL/PlatformTime.h"
 #include "Interfaces/IPluginManager.h"
 #include "Misc/App.h"
 #include "Misc/EngineVersion.h"
@@ -700,6 +701,7 @@ FADOMetaHumanFaceBodyPoseDriftReport UAgentDataOpticsSubsystem::AuditMetaHumanFa
 	Out.DiagnosticStripPngPath = In.DiagnosticStripPngPath;
 	Out.SummaryLog = In.SummaryLog;
 #else
+	Out.FailureCodes.AddUnique(TEXT("POSE_INTEGRITY_DISABLED"));
 	Out.SummaryLog = TEXT("[AgentDataOptics — FaceBodyPoseDrift] Disabled (ADO_WITH_POSE_INTEGRITY=0).");
 #endif
 	return Out;
@@ -765,6 +767,7 @@ FADOUafMetaHumanEditorPoseReport UAgentDataOpticsSubsystem::AuditUafMetaHumanEdi
 	Out.FailureCodes = In.FailureCodes;
 	Out.SummaryLog = In.SummaryLog;
 #else
+	Out.FailureCodes.AddUnique(TEXT("POSE_INTEGRITY_DISABLED"));
 	Out.SummaryLog = TEXT("[AgentDataOptics — UafEditorPose] Disabled (ADO_WITH_POSE_INTEGRITY=0).");
 #endif
 	return Out;
@@ -932,7 +935,24 @@ namespace
 
 	FString ResolvePythonExe(const FString& Requested)
 	{
-		const FString EffectiveReq = Requested.IsEmpty() ? TEXT("python") : Requested;
+		FString EffectiveReq = Requested;
+		EffectiveReq.TrimStartAndEndInline();
+		while (EffectiveReq.StartsWith(TEXT("\"")) || EffectiveReq.EndsWith(TEXT("\"")))
+		{
+			const int32 PrevLen = EffectiveReq.Len();
+			EffectiveReq.TrimQuotesInline();
+			EffectiveReq.TrimStartAndEndInline();
+			if (EffectiveReq.Len() == PrevLen)
+			{
+				EffectiveReq.ReplaceInline(TEXT("\""), TEXT(""));
+				EffectiveReq.TrimStartAndEndInline();
+				break;
+			}
+		}
+		if (EffectiveReq.IsEmpty())
+		{
+			EffectiveReq = TEXT("python");
+		}
 		if (FPaths::FileExists(EffectiveReq))
 		{
 			return EffectiveReq;
@@ -967,6 +987,158 @@ namespace
 			}
 		}
 		return EffectiveReq;
+	}
+
+	bool ExecProcessWithTimeout(
+		const FString& Url,
+		const FString& Parms,
+		int32* OutReturnCode,
+		FString* OutStdOut,
+		FString* OutStdErr,
+		double TimeoutSec = 120.0)
+	{
+		if (OutReturnCode) *OutReturnCode = -1;
+		if (OutStdOut) OutStdOut->Reset();
+		if (OutStdErr) OutStdErr->Reset();
+
+		if (Url.IsEmpty() || Url.StartsWith(TEXT("\"")))
+		{
+			if (OutStdErr) *OutStdErr = TEXT("Invalid executable URL (empty or starts with quote).");
+			return false;
+		}
+
+		void* ReadStdOut = nullptr;
+		void* WriteStdOut = nullptr;
+		void* ReadStdErr = nullptr;
+		void* WriteStdErr = nullptr;
+		if (!FPlatformProcess::CreatePipe(ReadStdOut, WriteStdOut, /*bWritePipeLocal=*/false))
+		{
+			if (OutStdErr) *OutStdErr = TEXT("Failed to create stdout pipe.");
+			return false;
+		}
+		if (!FPlatformProcess::CreatePipe(ReadStdErr, WriteStdErr, /*bWritePipeLocal=*/false))
+		{
+			FPlatformProcess::ClosePipe(ReadStdOut, WriteStdOut);
+			if (OutStdErr) *OutStdErr = TEXT("Failed to create stderr pipe.");
+			return false;
+		}
+
+		// Use bLaunchDetached=true (matching UE's FWindows/FMac/FUnixPlatformProcess::ExecProcess):
+		// sets CREATE_NO_WINDOW on Windows and prevents Linux CloseProc() from blocking forever on a wedged child.
+		FProcHandle Proc = FPlatformProcess::CreateProc(
+			*Url,
+			*Parms,
+			/*bLaunchDetached=*/true,
+			/*bLaunchHidden=*/true,
+			/*bLaunchReallyHidden=*/true,
+			nullptr,
+			0,
+			nullptr,
+			WriteStdOut,
+			nullptr,
+			WriteStdErr);
+
+		if (!Proc.IsValid())
+		{
+			FPlatformProcess::ClosePipe(ReadStdOut, WriteStdOut);
+			FPlatformProcess::ClosePipe(ReadStdErr, WriteStdErr);
+			if (OutStdErr) *OutStdErr = FString::Printf(TEXT("Failed to launch process: %s"), *Url);
+			return false;
+		}
+
+		// Accumulate raw pipe bytes with bounded chunk/time/memory budgets (avoids Linux 4095-byte
+		// truncation, split UTF-8 corruption, timeout bypass on chatty children, and unbounded OOM).
+		constexpr int32 MaxRetainedPipeBytes = 16 * 1024 * 1024;
+		TArray<uint8> StdOutBytes;
+		TArray<uint8> StdErrBytes;
+		TArray<uint8> ScratchChunk;
+		auto DrainPipeBounded = [&ScratchChunk](void* ReadPipe, TArray<uint8>& DestBytes, bool bKeep, double StopTime, int32 MaxChunks)
+		{
+			for (int32 ChunkIdx = 0; ChunkIdx < MaxChunks; ++ChunkIdx)
+			{
+				if (FPlatformTime::Seconds() >= StopTime)
+				{
+					break;
+				}
+				ScratchChunk.Reset();
+				if (!FPlatformProcess::ReadPipeToArray(ReadPipe, ScratchChunk) || ScratchChunk.Num() == 0)
+				{
+					break;
+				}
+				if (bKeep && DestBytes.Num() < MaxRetainedPipeBytes)
+				{
+					const int32 SpaceLeft = MaxRetainedPipeBytes - DestBytes.Num();
+					const int32 CopyCount = FMath::Min(ScratchChunk.Num(), SpaceLeft);
+					DestBytes.Append(ScratchChunk.GetData(), CopyCount);
+				}
+			}
+		};
+		auto DrainPipes = [&](double StopTime, int32 MaxChunks)
+		{
+			DrainPipeBounded(ReadStdOut, StdOutBytes, OutStdOut != nullptr, StopTime, MaxChunks);
+			DrainPipeBounded(ReadStdErr, StdErrBytes, OutStdErr != nullptr, StopTime, MaxChunks);
+		};
+
+		const double Deadline = FPlatformTime::Seconds() + FMath::Max(TimeoutSec, 1.0);
+		bool bTimedOut = false;
+		while (FPlatformProcess::IsProcRunning(Proc))
+		{
+			DrainPipes(Deadline, 64);
+			if (FPlatformTime::Seconds() > Deadline)
+			{
+				bTimedOut = true;
+				FPlatformProcess::TerminateProc(Proc, /*bKillTree=*/true);
+				const double GraceDeadline = FPlatformTime::Seconds() + 0.25;
+				while (FPlatformProcess::IsProcRunning(Proc) && FPlatformTime::Seconds() < GraceDeadline)
+				{
+					DrainPipes(GraceDeadline, 16);
+					FPlatformProcess::Sleep(0.01f);
+				}
+				break;
+			}
+			FPlatformProcess::Sleep(0.01f);
+		}
+		const double FinalDrainDeadline = FPlatformTime::Seconds() + (bTimedOut ? 0.05 : 1.0);
+		DrainPipes(FinalDrainDeadline, bTimedOut ? 16 : 4096);
+
+		int32 Rc = -1;
+		const bool bGotReturnCode = !bTimedOut && FPlatformProcess::GetProcReturnCode(Proc, &Rc);
+		FPlatformProcess::CloseProc(Proc);
+		FPlatformProcess::ClosePipe(ReadStdOut, WriteStdOut);
+		FPlatformProcess::ClosePipe(ReadStdErr, WriteStdErr);
+
+		if (OutStdOut && StdOutBytes.Num() > 0)
+		{
+			const FUTF8ToTCHAR Conv(reinterpret_cast<const ANSICHAR*>(StdOutBytes.GetData()), StdOutBytes.Num());
+			*OutStdOut = FString::ConstructFromPtrSize(Conv.Get(), Conv.Length());
+		}
+		if (OutStdErr && StdErrBytes.Num() > 0)
+		{
+			const FUTF8ToTCHAR Conv(reinterpret_cast<const ANSICHAR*>(StdErrBytes.GetData()), StdErrBytes.Num());
+			*OutStdErr = FString::ConstructFromPtrSize(Conv.Get(), Conv.Length());
+		}
+
+		if (bTimedOut)
+		{
+			if (OutStdErr)
+			{
+				if (!OutStdErr->IsEmpty()) *OutStdErr += TEXT("\n");
+				*OutStdErr += FString::Printf(TEXT("Subprocess timed out after %.0fs."), TimeoutSec);
+			}
+			if (OutReturnCode) *OutReturnCode = -1;
+			return false;
+		}
+		if (!bGotReturnCode)
+		{
+			if (OutStdErr && OutStdErr->IsEmpty())
+			{
+				*OutStdErr = TEXT("Subprocess terminated abnormally (no exit code returned).");
+			}
+			if (OutReturnCode) *OutReturnCode = -1;
+			return false;
+		}
+		if (OutReturnCode) *OutReturnCode = Rc;
+		return true;
 	}
 }
 
@@ -1191,13 +1363,13 @@ FADOLumenLightingHazardsReport UAgentDataOpticsSubsystem::AuditLumenAndRayTracin
 
 FADOLumenCardSharingAutoFixReport UAgentDataOpticsSubsystem::AutoFixLumenCardSharingForCustomPrimitiveData(
 	UObject* TargetWorldOrActorOrMaterial,
-	bool bUseGlobalCVarFallback,
+	bool bUseGlobalCvarFallback,
 	bool bSaveModifiedAssets)
 {
 	FADOLumenCardSharingAutoFixReport Out;
 #if ADO_WITH_LUMEN_LOOKDEV
 	const ADO_NS::FLumenCardSharingAutoFixReport In = ADO_NS::AutoFixLumenCardSharingForCustomPrimitiveData(
-		TargetWorldOrActorOrMaterial, bUseGlobalCVarFallback, bSaveModifiedAssets);
+		TargetWorldOrActorOrMaterial, bUseGlobalCvarFallback, bSaveModifiedAssets);
 	Out.bSuccess = In.bSuccess;
 	Out.bAppliedGlobalCVarFallback = In.bAppliedGlobalCVarFallback;
 	Out.BeforeCollisionCount = In.BeforeCollisionCount;
@@ -1391,6 +1563,7 @@ FADOMetaHumanBakedTextureSeamReport UAgentDataOpticsSubsystem::AuditMetaHumanBak
 	}
 	Out.SummaryLog = In.SummaryLog;
 #else
+	Out.FailureCodes.AddUnique(TEXT("SEAM_DIFF_DISABLED"));
 	Out.SummaryLog = TEXT("[AgentDataOptics — BakedSkinSeams] Disabled (ADO_WITH_SEAM_DIFF=0).");
 #endif
 	return Out;
@@ -1481,6 +1654,7 @@ FADOSkeletalLodPoseParityReport UAgentDataOpticsSubsystem::AuditSkeletalMeshLodP
 	Out.DiagnosticStripPngPath = In.DiagnosticStripPngPath;
 	Out.SummaryLog = In.SummaryLog;
 #else
+	Out.FailureCodes.AddUnique(TEXT("LOD_POSE_PARITY_DISABLED"));
 	Out.SummaryLog = TEXT("[AgentDataOptics — LodPoseParity] Disabled (ADO_WITH_LOD_POSE_PARITY=0).");
 #endif
 	return Out;
@@ -1539,6 +1713,7 @@ FADONaniteOpticsAuditReport UAgentDataOpticsSubsystem::AuditNaniteAssemblyAndSha
 	}
 	Out.SummaryLog = In.SummaryLog;
 #else
+	Out.FailureCodes.AddUnique(TEXT("NANITE_OPTICS_DISABLED"));
 	Out.SummaryLog = TEXT("[AgentDataOptics — NaniteOptics] Disabled (ADO_WITH_NANITE_OPTICS=0).");
 #endif
 	return Out;
@@ -1767,6 +1942,8 @@ FADOMeshTopologyAuditReport UAgentDataOpticsSubsystem::AuditMeshOrGarmentTopolog
 	Out.SummaryJson = In.SummaryJson;
 	Out.SummaryLog = In.SummaryLog;
 #else
+	Out.OverallGrade = TEXT("Invalid");
+	Out.Findings.Add(TEXT("TOPOLOGY_AUDIT_DISABLED"));
 	Out.SummaryLog = TEXT("[AgentDataOptics — TopologyAudit] Disabled (ADO_WITH_TOPOLOGY_AUDIT=0).");
 #endif
 	return Out;
@@ -1952,20 +2129,20 @@ FADOExternalLearnedOpticsReport UAgentDataOpticsSubsystem::RunExternalLearnedCha
 	}
 
 	FString Params = FString::Printf(
-		TEXT("%s character --roi-dir %s --style %s --out-dir %s"),
+		TEXT("%s character --roi-dir=%s --style=%s --out-dir=%s"),
 		*QuoteArg(ScriptPath), *QuoteArg(CleanRoiDir), *QuoteArg(Style.IsEmpty() ? TEXT("realistic") : Style), *QuoteArg(OutDir));
 	if (!ReferenceFaceImagePath.IsEmpty())
 	{
-		Params += FString::Printf(TEXT(" --ref-face %s"), *QuoteArg(ReferenceFaceImagePath));
+		Params += FString::Printf(TEXT(" --ref-face=%s"), *QuoteArg(ReferenceFaceImagePath));
 	}
 	if (!OptionalServerUrl.IsEmpty())
 	{
-		Params += FString::Printf(TEXT(" --server %s"), *QuoteArg(OptionalServerUrl));
+		Params += FString::Printf(TEXT(" --server=%s"), *QuoteArg(OptionalServerUrl));
 	}
 
 	int32 ReturnCode = -1;
 	FString StdOut, StdErr;
-	const bool bRan = FPlatformProcess::ExecProcess(*ResolvePythonExe(PythonExecutable), *Params, &ReturnCode, &StdOut, &StdErr);
+	const bool bRan = ExecProcessWithTimeout(ResolvePythonExe(PythonExecutable), Params, &ReturnCode, &StdOut, &StdErr, 180.0);
 	Out.bExecuted = bRan;
 
 	if (!bRan || (ReturnCode != 0 && ReturnCode != 1))
@@ -2079,20 +2256,22 @@ FADOBlindCriticPacketReport UAgentDataOpticsSubsystem::BuildBlindCriticPacket(
 		IFileManager::Get().Delete(*ManifestPath, false, true);
 	}
 
+	FString TrimmedBrief = ArtBrief;
+	TrimmedBrief.TrimStartAndEndInline();
 	FString Params = FString::Printf(
-		TEXT("%s --brief %s --ref-image %s --out-dir %s --backend packet"),
-		*QuoteArg(ScriptPath), *QuoteArg(ArtBrief), *QuoteArg(ReferenceImagePath), *QuoteArg(CleanOutDir));
+		TEXT("%s --brief=%s --ref-image=%s --out-dir=%s --backend=packet"),
+		*QuoteArg(ScriptPath), *QuoteArg(TrimmedBrief), *QuoteArg(ReferenceImagePath), *QuoteArg(CleanOutDir));
 	for (const FString& Strip : StripPngPaths)
 	{
 		if (!Strip.IsEmpty())
 		{
-			Params += FString::Printf(TEXT(" --strip %s"), *QuoteArg(Strip));
+			Params += FString::Printf(TEXT(" --strip=%s"), *QuoteArg(Strip));
 		}
 	}
 
 	int32 ReturnCode = -1;
 	FString StdOut, StdErr;
-	const bool bRan = FPlatformProcess::ExecProcess(*ResolvePythonExe(PythonExecutable), *Params, &ReturnCode, &StdOut, &StdErr);
+	const bool bRan = ExecProcessWithTimeout(ResolvePythonExe(PythonExecutable), Params, &ReturnCode, &StdOut, &StdErr, 120.0);
 
 	FString ManifestStr;
 	if (bRan && ReturnCode == 0 && FFileHelper::LoadFileToString(ManifestStr, *ManifestPath))
@@ -2102,12 +2281,17 @@ FADOBlindCriticPacketReport UAgentDataOpticsSubsystem::BuildBlindCriticPacket(
 		if (FJsonSerializer::Deserialize(Reader, RootObj) && RootObj.IsValid())
 		{
 			RootObj->TryGetStringField(TEXT("packet_id"), Out.PacketId);
+			Out.bSuccess = true;
+			Out.PacketDirectory = FPaths::ConvertRelativePathToFull(PacketDir);
+			Out.PromptFilePath = FPaths::Combine(Out.PacketDirectory, TEXT("prompt.md"));
+			Out.VerdictSchemaPath = FPaths::Combine(Out.PacketDirectory, TEXT("verdict_schema.json"));
+			Out.SummaryLog = FString::Printf(TEXT("[AgentDataOptics — Bridge CriticPacket] OK id=%s -> %s"), *Out.PacketId, *Out.PacketDirectory);
 		}
-		Out.bSuccess = true;
-		Out.PacketDirectory = FPaths::ConvertRelativePathToFull(PacketDir);
-		Out.PromptFilePath = FPaths::Combine(Out.PacketDirectory, TEXT("prompt.md"));
-		Out.VerdictSchemaPath = FPaths::Combine(Out.PacketDirectory, TEXT("verdict_schema.json"));
-		Out.SummaryLog = FString::Printf(TEXT("[AgentDataOptics — Bridge CriticPacket] OK id=%s -> %s"), *Out.PacketId, *Out.PacketDirectory);
+		else
+		{
+			Out.bSuccess = false;
+			Out.SummaryLog = FString::Printf(TEXT("[AgentDataOptics — Bridge CriticPacket] Failed to parse JSON manifest: %s"), *ManifestPath);
+		}
 	}
 	else
 	{
@@ -2138,15 +2322,15 @@ FADOEscalationRouteReport UAgentDataOpticsSubsystem::RouteDataOpticsEscalation(
 	FString Params = FString::Printf(TEXT("%s route"), *QuoteArg(ScriptPath));
 	for (const FString& Mp : MeshReportPaths)
 	{
-		if (!Mp.IsEmpty()) Params += FString::Printf(TEXT(" --mesh-report %s"), *QuoteArg(Mp));
+		if (!Mp.IsEmpty()) Params += FString::Printf(TEXT(" --mesh-report=%s"), *QuoteArg(Mp));
 	}
-	if (!UeReportPath.IsEmpty()) Params += FString::Printf(TEXT(" --ue-report %s"), *QuoteArg(UeReportPath));
-	if (!LearnedReportPath.IsEmpty()) Params += FString::Printf(TEXT(" --learned-report %s"), *QuoteArg(LearnedReportPath));
-	if (!CriticVerdictPath.IsEmpty()) Params += FString::Printf(TEXT(" --verdict %s"), *QuoteArg(CriticVerdictPath));
-	if (!OutputJsonPath.IsEmpty()) Params += FString::Printf(TEXT(" --out %s"), *QuoteArg(OutputJsonPath));
+	if (!UeReportPath.IsEmpty()) Params += FString::Printf(TEXT(" --ue-report=%s"), *QuoteArg(UeReportPath));
+	if (!LearnedReportPath.IsEmpty()) Params += FString::Printf(TEXT(" --learned-report=%s"), *QuoteArg(LearnedReportPath));
+	if (!CriticVerdictPath.IsEmpty()) Params += FString::Printf(TEXT(" --verdict=%s"), *QuoteArg(CriticVerdictPath));
+	if (!OutputJsonPath.IsEmpty()) Params += FString::Printf(TEXT(" --out=%s"), *QuoteArg(OutputJsonPath));
 	if (!StateFilePath.IsEmpty())
 	{
-		Params += FString::Printf(TEXT(" --state-file %s --max-fix-iterations %d"), *QuoteArg(StateFilePath), FMath::Max(1, MaxFixIterations));
+		Params += FString::Printf(TEXT(" --state-file=%s --max-fix-iterations=%d"), *QuoteArg(StateFilePath), FMath::Max(1, MaxFixIterations));
 	}
 
 	if (!OutputJsonPath.IsEmpty() && IFileManager::Get().FileExists(*OutputJsonPath))
@@ -2156,7 +2340,7 @@ FADOEscalationRouteReport UAgentDataOpticsSubsystem::RouteDataOpticsEscalation(
 
 	int32 ReturnCode = -1;
 	FString StdOut, StdErr;
-	Out.bExecuted = FPlatformProcess::ExecProcess(*ResolvePythonExe(PythonExecutable), *Params, &ReturnCode, &StdOut, &StdErr);
+	Out.bExecuted = ExecProcessWithTimeout(ResolvePythonExe(PythonExecutable), Params, &ReturnCode, &StdOut, &StdErr, 120.0);
 	Out.ExitCode = ReturnCode;
 
 	const bool bValidRouteExitCode = Out.bExecuted && (ReturnCode == 0 || ReturnCode == 1 || ReturnCode == 3 || ReturnCode == 4);

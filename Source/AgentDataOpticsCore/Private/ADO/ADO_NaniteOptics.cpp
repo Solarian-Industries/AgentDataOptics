@@ -32,6 +32,17 @@ namespace ADO_NS
 
 		const IConsoleVariable* CVarVsm = IConsoleManager::Get().FindConsoleVariable(TEXT("r.Shadow.Virtual.Enable"));
 		Report.bVirtualShadowMapsEnabled = CVarVsm ? (CVarVsm->GetInt() != 0) : true;
+		const IConsoleVariable* CVarNanite = IConsoleManager::Get().FindConsoleVariable(TEXT("r.Nanite"));
+		const IConsoleVariable* CVarNaniteProject = IConsoleManager::Get().FindConsoleVariable(TEXT("r.Nanite.ProjectEnabled"));
+		const IConsoleVariable* CVarNaniteAllowSkinned = IConsoleManager::Get().FindConsoleVariable(TEXT("r.Nanite.AllowSkinnedMeshes"));
+		const IConsoleVariable* CVarSkinnedRenderNanite = IConsoleManager::Get().FindConsoleVariable(TEXT("r.SkinnedMesh.RenderNanite"));
+		const bool bGlobalNaniteEnabled =
+			(!CVarNanite || CVarNanite->GetInt() != 0) &&
+			(!CVarNaniteProject || CVarNaniteProject->GetInt() != 0);
+		const bool bSkinnedNaniteEnabled =
+			bGlobalNaniteEnabled &&
+			(!CVarNaniteAllowSkinned || CVarNaniteAllowSkinned->GetInt() != 0) &&
+			(!CVarSkinnedRenderNanite || CVarSkinnedRenderNanite->GetInt() != 0);
 #if ADO_WITH_GEOMETRY_COLLECTION
 		const IConsoleVariable* CVarGcNanite = IConsoleManager::Get().FindConsoleVariable(TEXT("r.GeometryCollection.Nanite"));
 		const bool bGcNaniteCVarEnabled = CVarGcNanite ? (CVarGcNanite->GetInt() != 0) : true;
@@ -187,7 +198,7 @@ namespace ADO_NS
 				if (const UStaticMesh* SM = SMC->GetStaticMesh())
 				{
 					AuditStaticMesh(SM, ActorName, CompName);
-					bIsNanitePrim = (SM->IsNaniteEnabled() || SM->GetNaniteSettings().bEnabled) && !bExplicitlyDisallowed;
+					bIsNanitePrim = bGlobalNaniteEnabled && (SM->IsNaniteEnabled() || SM->GetNaniteSettings().bEnabled) && !bExplicitlyDisallowed;
 				}
 			}
 			else if (const USkinnedMeshComponent* Skinned = Cast<USkinnedMeshComponent>(Prim))
@@ -196,7 +207,7 @@ namespace ADO_NS
 				if (const USkeletalMesh* SkelMesh = Cast<USkeletalMesh>(Skinned->GetSkinnedAsset()))
 				{
 					AuditSkeletalMesh(SkelMesh, ActorName, CompName);
-					bIsNanitePrim = (SkelMesh->IsNaniteEnabled() || SkelMesh->GetNaniteSettings().bEnabled) && !bExplicitlyDisallowed;
+					bIsNanitePrim = bSkinnedNaniteEnabled && (SkelMesh->IsNaniteEnabled() || SkelMesh->GetNaniteSettings().bEnabled) && !bExplicitlyDisallowed;
 				}
 			}
 #if ADO_WITH_GEOMETRY_COLLECTION
@@ -205,11 +216,11 @@ namespace ADO_NS
 				bIsGeometryCollection = true;
 				if (const UGeometryCollection* RestCol = GCComp->GetRestCollection())
 				{
-					bIsNanitePrim = bGcNaniteCVarEnabled && RestCol->EnableNanite && RestCol->HasNaniteData();
+					bIsNanitePrim = bGlobalNaniteEnabled && bGcNaniteCVarEnabled && RestCol->EnableNanite && RestCol->HasNaniteData();
 				}
 			}
 #endif
-			if (bExplicitlyDisallowed)
+			if (bExplicitlyDisallowed || !bGlobalNaniteEnabled)
 			{
 				bIsNanitePrim = false;
 			}

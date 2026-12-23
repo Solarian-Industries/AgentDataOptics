@@ -321,12 +321,9 @@ namespace ADO_NS
 					}
 				}
 			}
-			else if (!Report.bVertexCountMismatch)
-			{
-				TargetToCacheCandidates.SetNum(NumTargetV);
-				for (int32 v = 0; v < NumTargetV; ++v) TargetToCacheCandidates[v].Add(v);
-				bUseIndexedMapping = true;
-			}
+			// Never assume raw 1:1 render index correspondence when ImportedVertexNumbers is absent:
+			// UE 5.9 defaults bStoreImportedVertexNumbers=false while FOptimizeGeometryCachePreprocessor
+			// always reorders vertices in face-encounter order; fall back to FSpatialPointCloud instead.
 			Report.bUsedExactVertexIndexMatch = bUseIndexedMapping;
 
 			TArray<float> PerVertErrMm;
@@ -360,9 +357,10 @@ namespace ADO_NS
 					}
 					Bounds += TP;
 
-					const FVector TN = (bHasCacheNormals && TargetGeom->WorldNormals.IsValidIndex(v))
-						? TargetGeom->WorldNormals[v].GetSafeNormal()
+					const FVector RawTN = (bHasCacheNormals && TargetGeom->WorldNormals.IsValidIndex(v))
+						? TargetGeom->WorldNormals[v]
 						: FVector::ZeroVector;
+					const FVector TN = IsFiniteVec(RawTN) ? RawTN.GetSafeNormal() : FVector::ZeroVector;
 					int32 BestCacheIdx = INDEX_NONE;
 					double BestDistSq = DBL_MAX;
 					double BestNormDot = -2.0;
@@ -374,7 +372,8 @@ namespace ADO_NS
 						bAnyCandFinite = true;
 						const double D2 = FVector::DistSquared(TP, CacheWorldPos[CandIdx]);
 						if (!FMath::IsFinite(D2)) continue;
-						const double NDot = (!TN.IsNearlyZero() && bHasCacheNormals) ? FVector::DotProduct(TN, CacheWorldNorm[CandIdx]) : 0.0;
+						const bool bCandNormValid = bHasCacheNormals && CacheWorldNorm.IsValidIndex(CandIdx) && IsFiniteVec(CacheWorldNorm[CandIdx]);
+						const double NDot = (!TN.IsNearlyZero() && bCandNormValid) ? FVector::DotProduct(TN, CacheWorldNorm[CandIdx]) : 0.0;
 						if (BestCacheIdx == INDEX_NONE || D2 < BestDistSq - 1.0e-6 || (FMath::Abs(D2 - BestDistSq) <= 1.0e-6 && NDot > BestNormDot))
 						{
 							BestCacheIdx = CandIdx;
@@ -403,15 +402,18 @@ namespace ADO_NS
 						Report.MaxErrorMm = ErrMm;
 						Report.WorstErrorWorldLocation = TP;
 					}
-					if (bHasCacheNormals && !TN.IsNearlyZero())
+					if (bHasCacheNormals && !TN.IsNearlyZero() && CacheWorldNorm.IsValidIndex(BestCacheIdx))
 					{
 						const FVector& CN = CacheWorldNorm[BestCacheIdx];
-						if (!CN.IsNearlyZero())
+						if (IsFiniteVec(CN) && !CN.IsNearlyZero())
 						{
 							const float Ang = static_cast<float>(FMath::RadiansToDegrees(FMath::Acos(FMath::Clamp(FVector::DotProduct(TN, CN), -1.0, 1.0))));
-							NormErrSumDeg += Ang;
-							++NormErrCount;
-							Report.MaxNormalErrorDeg = FMath::Max(Report.MaxNormalErrorDeg, Ang);
+							if (FMath::IsFinite(Ang))
+							{
+								NormErrSumDeg += Ang;
+								++NormErrCount;
+								Report.MaxNormalErrorDeg = FMath::Max(Report.MaxNormalErrorDeg, Ang);
+							}
 						}
 					}
 				}
@@ -468,14 +470,21 @@ namespace ADO_NS
 					}
 					if (bHasCacheNormals && TargetGeom->WorldNormals.IsValidIndex(v) && Cloud.Normals.IsValidIndex(NearIdx))
 					{
-						const FVector TN = TargetGeom->WorldNormals[v].GetSafeNormal();
+						const FVector RawTN = TargetGeom->WorldNormals[v];
 						const FVector& CN = Cloud.Normals[NearIdx];
-						if (!TN.IsNearlyZero() && !CN.IsNearlyZero())
+						if (IsFiniteVec(RawTN) && IsFiniteVec(CN))
 						{
-							const float Ang = static_cast<float>(FMath::RadiansToDegrees(FMath::Acos(FMath::Clamp(FVector::DotProduct(TN, CN), -1.0, 1.0))));
-							NormErrSumDeg += Ang;
-							++NormErrCount;
-							Report.MaxNormalErrorDeg = FMath::Max(Report.MaxNormalErrorDeg, Ang);
+							const FVector TN = RawTN.GetSafeNormal();
+							if (!TN.IsNearlyZero() && !CN.IsNearlyZero())
+							{
+								const float Ang = static_cast<float>(FMath::RadiansToDegrees(FMath::Acos(FMath::Clamp(FVector::DotProduct(TN, CN), -1.0, 1.0))));
+								if (FMath::IsFinite(Ang))
+								{
+									NormErrSumDeg += Ang;
+									++NormErrCount;
+									Report.MaxNormalErrorDeg = FMath::Max(Report.MaxNormalErrorDeg, Ang);
+								}
+							}
 						}
 					}
 				}

@@ -766,6 +766,46 @@ namespace ADO_NS
 			return Report;
 		}
 
+		inline bool DoesGroomMaterialSlotRequireHairStrandsUsageImpl(UPrimitiveComponent* InComp, int32 MaterialSlotIndex)
+		{
+			const UGroomComponent* GroomComp = Cast<UGroomComponent>(InComp);
+			if (!GroomComp || MaterialSlotIndex < 0)
+			{
+				return false;
+			}
+			const UGroomAsset* GroomAsset = GroomComp->GroomAsset.Get();
+			if (!GroomAsset)
+			{
+				return false;
+			}
+			// Inspect HairGroupsRendering / Cards / Meshes slot bindings directly using UE 5.9
+			// UGroomAsset::GetMaterialIndex first-match semantics (including NAME_None == NAME_None) to avoid both:
+			// (1) OOB crash inside UGroomComponent::GetMaterialGeometryType when HairGroupsPlatformData is unbuilt, and
+			// (2) false-positive Strands fallback on unused slots or when Cards/Meshes LODs are stripped.
+			for (const FHairGroupsRendering& Ren : GroomAsset->GetHairGroupsRendering())
+			{
+				if (GroomAsset->GetMaterialIndex(Ren.MaterialSlotName) == MaterialSlotIndex)
+				{
+					return true;
+				}
+			}
+			for (const FHairGroupsCardsSourceDescription& Card : GroomAsset->GetHairGroupsCards())
+			{
+				if (GroomAsset->GetMaterialIndex(Card.MaterialSlotName) == MaterialSlotIndex)
+				{
+					return false;
+				}
+			}
+			for (const FHairGroupsMeshesSourceDescription& MeshDesc : GroomAsset->GetHairGroupsMeshes())
+			{
+				if (GroomAsset->GetMaterialIndex(MeshDesc.MaterialSlotName) == MaterialSlotIndex)
+				{
+					return false;
+				}
+			}
+			return false;
+		}
+
 		inline bool InspectGroomAssetImpl(
 			UObject* TargetAsset,
 			int32& OutStrandCount,
@@ -773,22 +813,29 @@ namespace ADO_NS
 			TArray<FName>& OutMaterialSlotNames,
 			TArray<FString>& OutFallbackMaterialSlotNames)
 		{
+			OutStrandCount = 0;
+			OutVertexCount = 0;
+			OutMaterialSlotNames.Reset();
+			OutFallbackMaterialSlotNames.Reset();
 			UGroomAsset* Groom = Cast<UGroomAsset>(TargetAsset);
 			if (!Groom) return false;
 
 #if WITH_EDITORONLY_DATA
-			const FHairDescription& Desc = Groom->GetHairDescription();
-			OutStrandCount = Desc.GetNumStrands();
-			OutVertexCount = Desc.GetNumVertices();
-#else
-			OutStrandCount = 0;
-			OutVertexCount = 0;
-			for (const FHairGroupInfoWithVisibility& Info : Groom->GetHairGroupsInfo())
+			if (Groom->CanRebuildFromDescription())
 			{
-				OutStrandCount += Info.NumCurves;
-				OutVertexCount += Info.NumCurveVertices;
+				const FHairDescription& Desc = Groom->GetHairDescription();
+				OutStrandCount = Desc.GetNumStrands();
+				OutVertexCount = Desc.GetNumVertices();
 			}
 #endif
+			if (OutStrandCount == 0 && OutVertexCount == 0)
+			{
+				for (const FHairGroupInfoWithVisibility& Info : Groom->GetHairGroupsInfo())
+				{
+					OutStrandCount += Info.NumCurves;
+					OutVertexCount += Info.NumCurveVertices;
+				}
+			}
 			OutMaterialSlotNames = Groom->GetMaterialSlotNames();
 
 			const UMaterial* DefaultSurf = UMaterial::GetDefaultMaterial(MD_Surface);
@@ -965,6 +1012,45 @@ namespace ADO_NS
 			return nullptr;
 		}
 
+		inline UGroomBindingAsset* ResolveGroomBindingAssetFromComponent(UGroomComponent* GroomComp)
+		{
+			if (!GroomComp) return nullptr;
+			if (UGroomBindingAsset* Binding = GroomComp->BindingAsset.Get())
+			{
+				return Binding;
+			}
+			if (const FObjectPropertyBase* PendingProp = CastField<FObjectPropertyBase>(UGroomComponent::StaticClass()->FindPropertyByName(TEXT("BindingAssetBeingLoaded"))))
+			{
+				return Cast<UGroomBindingAsset>(PendingProp->GetObjectPropertyValue_InContainer(GroomComp));
+			}
+			return nullptr;
+		}
+
+		inline void WaitForPendingGroomCompilation(UGroomComponent* GroomComp, UGroomAsset*& InOutGroomAsset, UGroomBindingAsset*& InOutBindingAsset)
+		{
+			TArray<UObject*> PendingAssets;
+			if (InOutGroomAsset && (!InOutGroomAsset->IsValid() || (GroomComp && GroomComp->GroomAsset.Get() == nullptr)))
+			{
+				PendingAssets.Add(InOutGroomAsset);
+			}
+			if (InOutBindingAsset && (InOutBindingAsset->IsCompiling() || (GroomComp && GroomComp->BindingAsset.Get() == nullptr)))
+			{
+				PendingAssets.Add(InOutBindingAsset);
+			}
+			if (PendingAssets.Num() > 0)
+			{
+				FAssetCompilingManager::Get().FinishCompilationForObjects(PendingAssets);
+				if (UGroomAsset* RefreshedGroom = ResolveGroomAssetFromComponent(GroomComp))
+				{
+					InOutGroomAsset = RefreshedGroom;
+				}
+				if (UGroomBindingAsset* RefreshedBinding = ResolveGroomBindingAssetFromComponent(GroomComp))
+				{
+					InOutBindingAsset = RefreshedBinding;
+				}
+			}
+		}
+
 		inline FGroomBindingAuditReport AuditGroomCardBindingAndRbfHealthImpl(
 			UPrimitiveComponent* InGroomComp,
 			float MinRequiredRbfSamples,
@@ -987,15 +1073,13 @@ namespace ADO_NS
 				return Report;
 			}
 
+			UGroomBindingAsset* BindingAsset = ResolveGroomBindingAssetFromComponent(GroomComp);
 			FGCObjectScopeGuard GroomGuard(GroomComp);
+			FGCObjectScopeGuard AssetGuard(GroomAsset);
+			FGCObjectScopeGuard BindingGuard(BindingAsset);
+			WaitForPendingGroomCompilation(GroomComp, GroomAsset, BindingAsset);
 			Report.GroomName = GroomAsset->GetName();
-
-			UGroomBindingAsset* BindingAsset = GroomComp->BindingAsset.Get();
 			Report.BindingName = BindingAsset ? BindingAsset->GetName() : TEXT("None");
-			if (BindingAsset && BindingAsset->IsCompiling())
-			{
-				FAssetCompilingManager::Get().FinishCompilationForObjects({ BindingAsset });
-			}
 
 			const int32 NumGroups = GroomAsset->GetNumHairGroups();
 			Report.GroupCount = NumGroups;
@@ -1256,8 +1340,10 @@ namespace ADO_NS
 				}
 
 				// Evaluate failure flags for this group
+				// UE 5.9 GroomBuilder falls back to generated guides whenever GuideType==Imported has 0 imported guides.
 				const bool bUsesGeneratedOrUnimportedRigged =
 					(GuideType == EGroomGuideType::Generated) ||
+					(DescGroupsPtr != nullptr && GuideType == EGroomGuideType::Imported && ImportedGuideCount == 0) ||
 					(GuideType == EGroomGuideType::Rigged && ImportedGuideCount == 0);
 
 				const bool bGuidesActuallyCollapsed =
@@ -1389,7 +1475,11 @@ namespace ADO_NS
 				return Report;
 			}
 
+			UGroomBindingAsset* BindingAsset = ResolveGroomBindingAssetFromComponent(GroomComp);
 			FGCObjectScopeGuard GroomGuard(GroomComp);
+			FGCObjectScopeGuard AssetGuard(GroomAsset);
+			FGCObjectScopeGuard BindingGuard(BindingAsset);
+			WaitForPendingGroomCompilation(GroomComp, GroomAsset, BindingAsset);
 			const FGroomBindingAuditReport BeforeAudit = AuditGroomCardBindingAndRbfHealthImpl(GroomComp, 4.0f, 0.5f, TEXT(""), 128);
 
 			auto ExtractMinStats = [](const FGroomBindingAuditReport& Audit, int32& OutMinGuides, int32& OutMinRbf)
@@ -1471,30 +1561,54 @@ namespace ADO_NS
 						: 0;
 					const bool bUnimportedRigged =
 						(GI.InterpolationSettings.GuideType == EGroomGuideType::Rigged && ImportedGuideCount == 0);
-					const bool bEligible =
+					const bool bGeneratedGuideFallback =
 						(GI.InterpolationSettings.GuideType == EGroomGuideType::Generated) ||
+						(FixDescGroupsPtr != nullptr && GI.InterpolationSettings.GuideType == EGroomGuideType::Imported && ImportedGuideCount == 0);
+					const bool bEligible =
+						bGeneratedGuideFallback ||
 						bUnimportedRigged ||
 						(H.SimGuideCurveCount < 4);
 
-					const bool bNeedsDecimationRestore = (GI.DecimationSettings.CurveDecimation < 0.05f);
+					const int32 MinDesiredGuides = FMath::Min(FMath::Max(H.SourceStrandCurveCount, 1), 16);
+					const float CurDensity = FMath::Max(GI.InterpolationSettings.HairToGuideDensity, 0.0f);
+					const float EstimatedGuides = bUnimportedRigged
+						? static_cast<float>(GI.InterpolationSettings.RiggedGuideNumCurves)
+						: static_cast<float>(H.SourceStrandCurveCount) * GI.DecimationSettings.CurveDecimation * CurDensity;
+					const bool bNeedsDecimationOrDensityRestore =
+						(GI.DecimationSettings.CurveDecimation < 0.05f) ||
+						(!bUnimportedRigged && H.SourceStrandCurveCount >= 4 && (H.SimGuideCurveCount < 4 || EstimatedGuides < static_cast<float>(MinDesiredGuides)) &&
+							(GI.DecimationSettings.CurveDecimation < 1.0f || CurDensity < 1.0f));
 					const bool bNeedsRiggedGuideRestore = (bUnimportedRigged && GI.InterpolationSettings.RiggedGuideNumCurves < 4);
-					if (bEligible && (bNeedsDecimationRestore || bNeedsRiggedGuideRestore))
+					if (bEligible && (bNeedsDecimationOrDensityRestore || bNeedsRiggedGuideRestore))
 					{
 						if (!bModifiedGroom)
 						{
 							GroomAsset->Modify();
 						}
-						if (bNeedsDecimationRestore)
+						if (bNeedsDecimationOrDensityRestore)
 						{
 							const float Density = bUnimportedRigged
 								? 1.0f
 								: FMath::Max(GI.InterpolationSettings.HairToGuideDensity, 0.01f);
+							const float TargetGuides = FMath::Min(150.0f, static_cast<float>(FMath::Max(H.SourceStrandCurveCount, MinDesiredGuides)));
 							const float TargetDecimation = FMath::Clamp(
-								150.0f / FMath::Max(1.0f, static_cast<float>(H.SourceStrandCurveCount) * Density),
+								TargetGuides / FMath::Max(1.0f, static_cast<float>(H.SourceStrandCurveCount) * Density),
 								0.25f,
 								1.0f);
-							GI.DecimationSettings.CurveDecimation = FMath::Max(0.25f, TargetDecimation);
+							GI.DecimationSettings.CurveDecimation = FMath::Max(GI.DecimationSettings.CurveDecimation, FMath::Max(0.25f, TargetDecimation));
 							GI.DecimationSettings.VertexDecimation = 1.0f;
+							if (!bUnimportedRigged && H.SourceStrandCurveCount >= 4)
+							{
+								const float PostRenCurves = static_cast<float>(H.SourceStrandCurveCount) * GI.DecimationSettings.CurveDecimation;
+								if (PostRenCurves * GI.InterpolationSettings.HairToGuideDensity < static_cast<float>(MinDesiredGuides))
+								{
+									const float MinDensityNeeded = FMath::Clamp(
+										static_cast<float>(MinDesiredGuides) / FMath::Max(1.0f, PostRenCurves),
+										0.01f,
+										1.0f);
+									GI.InterpolationSettings.HairToGuideDensity = FMath::Max(GI.InterpolationSettings.HairToGuideDensity, MinDensityNeeded);
+								}
+							}
 						}
 						if (bNeedsRiggedGuideRestore)
 						{
@@ -1587,17 +1701,29 @@ namespace ADO_NS
 				}
 			}
 
-			// Rebuild UGroomBindingAsset synchronously when GroomAsset was modified OR a stale BindingAsset had degenerate RBF despite valid guides
-			UGroomBindingAsset* BindingAsset = GroomComp->BindingAsset.Get();
-			if (bRebuildBindingSynchronously && (bModifiedGroom || bBeforeHadDegenerateRbfWithValidGuides) && BindingAsset && CanMutateGroomAssetInMemory(BindingAsset))
+			// Rebuild UGroomBindingAsset synchronously ONLY when HairDescription is present (bCanRebuildDesc)
+			// and Path 2 stripped-groom fallback did not run; calling BindingAsset->Build() on a stripped groom
+			// calls Reset() and wipes all binding bulk data because GetHairStrandsDatas() returns false!
+			BindingAsset = ResolveGroomBindingAssetFromComponent(GroomComp);
+			bool bBindingRebuildFailed = false;
+			if (bCanRebuildDesc && !Report.bDisabledGlobalInterpFallback &&
+				bRebuildBindingSynchronously && (bModifiedGroom || bBeforeHadDegenerateRbfWithValidGuides) &&
+				BindingAsset && CanMutateGroomAssetInMemory(BindingAsset))
 			{
 				if (BindingAsset->GetGroom() == GroomAsset && BindingAsset->HasValidTarget())
 				{
 					BindingAsset->Modify();
 					BindingAsset->Build();
 					FAssetCompilingManager::Get().FinishCompilationForObjects({ BindingAsset });
-					BindingAsset->MarkPackageDirty();
-					Report.bRebuiltBinding = true;
+					if (BindingAsset->IsValid())
+					{
+						BindingAsset->MarkPackageDirty();
+						Report.bRebuiltBinding = true;
+					}
+					else
+					{
+						bBindingRebuildFailed = true;
+					}
 				}
 			}
 
@@ -1624,7 +1750,7 @@ namespace ADO_NS
 					bAnySaved = bAnySaved || bOk;
 					bAllSavesOk = bAllSavesOk && bOk;
 				}
-				if (Report.bRebuiltBinding && BindingAsset && CanSaveGroomAssetToDisk(BindingAsset))
+				if (Report.bRebuiltBinding && !bBindingRebuildFailed && BindingAsset && BindingAsset->IsValid() && CanSaveGroomAssetToDisk(BindingAsset))
 				{
 					const bool bOk = SaveGroomAssetPackage(BindingAsset);
 					bAnySaved = bAnySaved || bOk;
@@ -1635,15 +1761,16 @@ namespace ADO_NS
 
 			const FGroomBindingAuditReport AfterAudit = AuditGroomCardBindingAndRbfHealthImpl(GroomComp, 4.0f, 0.5f, TEXT(""), 128);
 			ExtractMinStats(AfterAudit, Report.AfterMinSimGuides, Report.AfterMinRbfSamples);
-			Report.bSuccess = AfterAudit.bPassed;
+			Report.bSuccess = AfterAudit.bPassed && !bBindingRebuildFailed;
 
 			Report.SummaryLog = FString::Printf(
-				TEXT("[AgentDataOptics — GroomBindingFix] %s (%s) | FixedGroups=%d FallbackDisableRbf=%s RebuiltBinding=%s Saved=%s | SimGuides: %d->%d | RbfSamples: %d->%d | AfterFailures=[%s]"),
+				TEXT("[AgentDataOptics — GroomBindingFix] %s (%s) | FixedGroups=%d FallbackDisableRbf=%s RebuiltBinding=%s%s Saved=%s | SimGuides: %d->%d | RbfSamples: %d->%d | AfterFailures=[%s]"),
 				*GroomAsset->GetName(),
 				Report.bSuccess ? TEXT("SUCCESS") : TEXT("PARTIAL_OR_FAILED"),
 				Report.FixedGroupCount,
 				Report.bDisabledGlobalInterpFallback ? TEXT("YES") : TEXT("NO"),
 				Report.bRebuiltBinding ? TEXT("YES") : TEXT("NO"),
+				bBindingRebuildFailed ? TEXT(" (REBUILD_FAILED_INVALID_BINDING)") : TEXT(""),
 				Report.bSavedAssets ? TEXT("YES") : TEXT("NO"),
 				Report.BeforeMinSimGuides,
 				Report.AfterMinSimGuides,

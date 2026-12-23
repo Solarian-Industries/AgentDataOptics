@@ -31,6 +31,7 @@ from __future__ import annotations
 import argparse
 import importlib.util
 import json
+import os
 import re
 import stat
 import struct
@@ -337,6 +338,60 @@ def _build_ue_effective_rules(
     return combined
 
 
+def _is_symlink_or_junction(path: Path) -> bool:
+    if path.is_symlink():
+        return True
+    is_junc = getattr(path, "is_junction", None)
+    if callable(is_junc):
+        return bool(is_junc())
+    # Fallback for Windows Python < 3.12 (including UE 5.9's bundled Python 3.11)
+    if os.name == "nt":
+        try:
+            st = os.lstat(path)
+            return getattr(st, "st_reparse_tag", 0) == getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", 0xA0000003)
+        except OSError:
+            return False
+    return False
+
+
+def _audit_filterplugin_ini_text(
+    plugin_name: str,
+    ini_text: str,
+    errors: list[str],
+) -> tuple[bool, list[tuple[frozenset[str] | None, bool, list[str]]], list[tuple[frozenset[str] | None, bool, list[str]]], list[str]]:
+    found_section, fp_rules = filter_check.parse_filterplugin_rules(ini_text, parse_errors=errors)
+    if not found_section:
+        errors.append("Config/FilterPlugin.ini is missing [FilterPlugin] section.")
+        return False, [], [], []
+
+    rules = _build_ue_effective_rules(plugin_name, fp_rules)
+    all_tags = sorted({tag for tags, _, _ in fp_rules if tags is not None for tag in tags})
+    all_tag_scenarios: list[str | None] = [None, *all_tags]
+
+    for local_root in sorted(LOCAL_NON_PACKAGE_ROOTS_LOWER):
+        probes = (f"{local_root}/probe.bin", f"{local_root}/sub/probe.bin")
+        for tag in all_tag_scenarios:
+            if any(filter_check.evaluate_path(rules, probe, active_tag=tag) for probe in probes):
+                tag_suffix = f" (under tag {{{tag}}})" if tag is not None else ""
+                errors.append(
+                    f"Config/FilterPlugin.ini includes forbidden local/dev folder '{local_root}/'"
+                    f"{tag_suffix}. Remove /{local_root}/... from [FilterPlugin]."
+                )
+                break
+
+    for probe in filter_check.REQUIRED_EXCLUDED_PROBES:
+        for tag in all_tag_scenarios:
+            if filter_check.evaluate_path(rules, probe, active_tag=tag):
+                tag_suffix = f" (under tag {{{tag}}})" if tag is not None else ""
+                errors.append(
+                    f"Config/FilterPlugin.ini includes Fab-disallowed path '{probe}'"
+                    f"{tag_suffix}."
+                )
+                break
+
+    return True, fp_rules, rules, all_tags
+
+
 def collect_repo_packaged_files(
     root: Path,
     plugin_name: str,
@@ -355,17 +410,15 @@ def collect_repo_packaged_files(
         errors.append("Config/FilterPlugin.ini is missing.")
         return []
 
-    found_section, fp_rules = filter_check.parse_filterplugin_rules(
-        ini_path.read_text(encoding="utf-8-sig")
+    ok, fp_rules, rules, all_tags = _audit_filterplugin_ini_text(
+        plugin_name,
+        ini_path.read_text(encoding="utf-8-sig"),
+        errors,
     )
-    if not found_section:
-        errors.append("Config/FilterPlugin.ini is missing [FilterPlugin] section.")
+    if not ok:
         return []
 
-    rules = _build_ue_effective_rules(plugin_name, fp_rules)
-    all_tags = sorted({tag for tags, _, _ in fp_rules if tags is not None for tag in tags})
     tag_scenarios: list[str | None] = [None, *all_tags] if include_all_tags else [None]
-    all_tag_scenarios: list[str | None] = [None, *all_tags]
 
     # Before pruning local/dev roots for directory-walk speed, check whether FilterPlugin.ini
     # targets any forbidden local/dev folder (either wildcard /FabMedia/... or single file /FabMedia/hero.png).
@@ -379,35 +432,43 @@ def collect_repo_packaged_files(
         elif first_seg == "..." or "*" in first_seg or "?" in first_seg:
             explicitly_targeted_local_roots.update(LOCAL_NON_PACKAGE_ROOTS_LOWER)
 
-    for local_root in sorted(LOCAL_NON_PACKAGE_ROOTS_LOWER):
-        probes = (f"{local_root}/probe.bin", f"{local_root}/sub/probe.bin")
-        for tag in all_tag_scenarios:
-            if any(filter_check.evaluate_path(rules, probe, active_tag=tag) for probe in probes):
-                tag_suffix = f" (under tag {{{tag}}})" if tag is not None else ""
-                errors.append(
-                    f"Config/FilterPlugin.ini includes forbidden local/dev folder '{local_root}/'"
-                    f"{tag_suffix}. Remove /{local_root}/... from [FilterPlugin]."
-                )
-                break
-
     packaged: list[tuple[str, Path]] = []
-    for p in sorted(root.rglob("*")):
-        rel_raw = str(p.relative_to(root)).replace("\\", "/")
-        top_lower = rel_raw.split("/", 1)[0].lower()
-        if top_lower in LOCAL_NON_PACKAGE_ROOTS_LOWER and top_lower not in explicitly_targeted_local_roots:
-            continue
+    for dirpath, dirnames, filenames in os.walk(root, topdown=True, followlinks=False):
+        cur_dir = Path(dirpath)
+        dirnames.sort()
+        filenames.sort()
 
-        # Never follow symlinks (matches UE FileFilter ApplyToDirectory bIgnoreSymlinks=true)
-        if p.is_symlink():
+        kept_dirs: list[str] = []
+        for dname in dirnames:
+            dpath = cur_dir / dname
+            rel_dir = str(dpath.relative_to(root)).replace("\\", "/")
+            top_lower = rel_dir.split("/", 1)[0].lower()
+            if top_lower in LOCAL_NON_PACKAGE_ROOTS_LOWER and top_lower not in explicitly_targeted_local_roots:
+                continue
+            if _is_symlink_or_junction(dpath):
+                probes = (rel_dir, f"{rel_dir}/probe.bin")
+                if any(filter_check.evaluate_path(rules, pr, active_tag=t) for pr in probes for t in tag_scenarios):
+                    errors.append(f"Symlink or directory junction inside packaged plugin path is not allowed: {rel_dir}")
+                continue
+            kept_dirs.append(dname)
+        dirnames[:] = kept_dirs
+
+        for fname in filenames:
+            fpath = cur_dir / fname
+            rel_raw = str(fpath.relative_to(root)).replace("\\", "/")
+            top_lower = rel_raw.split("/", 1)[0].lower()
+            if top_lower in LOCAL_NON_PACKAGE_ROOTS_LOWER and top_lower not in explicitly_targeted_local_roots:
+                continue
+            if _is_symlink_or_junction(fpath):
+                if any(filter_check.evaluate_path(rules, rel_raw, active_tag=t) for t in tag_scenarios):
+                    errors.append(f"Symlink inside packaged plugin path is not allowed: {rel_raw}")
+                continue
+            if not fpath.is_file():
+                continue
             if any(filter_check.evaluate_path(rules, rel_raw, active_tag=t) for t in tag_scenarios):
-                errors.append(f"Symlink inside packaged plugin path is not allowed: {rel_raw}")
-            continue
-        if not p.is_file():
-            continue
+                packaged.append((rel_raw, fpath))
 
-        if any(filter_check.evaluate_path(rules, rel_raw, active_tag=t) for t in tag_scenarios):
-            packaged.append((rel_raw, p))
-
+    packaged.sort(key=lambda item: item[0])
     return packaged
 
 
@@ -460,23 +521,51 @@ def check_staged_dir(staged_dir: Path) -> tuple[list[str], dict[str, int]]:
     plugin_name = uplugins[0].stem
 
     entries: list[tuple[str, Callable[[], bytes]]] = []
-    for p in sorted(staged_dir.rglob("*")):
-        rel = str(p.relative_to(staged_dir)).replace("\\", "/")
-        top_lower = rel.split("/", 1)[0].lower()
-        # RunUAT BuildPlugin emits compiled Binaries/, Intermediate/, and HostProject/ inside Saved/StagedPlugin.
-        if top_lower in STAGED_BUILD_OUTPUT_ROOTS_LOWER:
-            continue
-        if p.is_symlink():
-            errors.append(f"Symlink found in staged plugin directory: {rel}")
-            continue
-        if p.is_dir():
+    for dirpath, dirnames, filenames in os.walk(staged_dir, topdown=True, followlinks=False):
+        cur_dir = Path(dirpath)
+        dirnames.sort()
+        filenames.sort()
+
+        kept_dirs: list[str] = []
+        for dname in dirnames:
+            dpath = cur_dir / dname
+            rel = str(dpath.relative_to(staged_dir)).replace("\\", "/")
+            top_lower = rel.split("/", 1)[0].lower()
+            # RunUAT BuildPlugin emits compiled Binaries/, Intermediate/, and HostProject/ inside Saved/StagedPlugin.
+            if top_lower in STAGED_BUILD_OUTPUT_ROOTS_LOWER:
+                continue
+            if _is_symlink_or_junction(dpath):
+                errors.append(f"Symlink or directory junction found in staged plugin directory: {rel}")
+                continue
             if top_lower in LOCAL_NON_PACKAGE_ROOTS_LOWER and "/" not in rel:
                 errors.append(
                     f"Forbidden local/dev directory leaked into staged plugin: {rel}"
                 )
-            continue
-        if p.is_file():
-            entries.append((rel, p.read_bytes))
+            kept_dirs.append(dname)
+        dirnames[:] = kept_dirs
+
+        for fname in filenames:
+            fpath = cur_dir / fname
+            rel = str(fpath.relative_to(staged_dir)).replace("\\", "/")
+            top_lower = rel.split("/", 1)[0].lower()
+            if top_lower in STAGED_BUILD_OUTPUT_ROOTS_LOWER:
+                continue
+            if _is_symlink_or_junction(fpath):
+                errors.append(f"Symlink found in staged plugin directory: {rel}")
+                continue
+            if fpath.is_file():
+                entries.append((rel, fpath.read_bytes))
+
+    entries.sort(key=lambda item: item[0])
+
+    for rel, reader in entries:
+        if rel.lower() == "config/filterplugin.ini":
+            _audit_filterplugin_ini_text(
+                plugin_name,
+                reader().decode("utf-8-sig", errors="replace"),
+                errors,
+            )
+            break
 
     stats = _check_packaged_entries(
         plugin_name,
@@ -505,6 +594,8 @@ def check_zip(zip_path: Path) -> tuple[list[str], dict[str, int]]:
         top_dirs: set[str] = set()
         validated_entries: list[tuple[zipfile.ZipInfo, str, bool]] = []
         seen_paths_lower: set[str] = set()
+        seen_files_lower: set[str] = set()
+        seen_dirs_lower: set[str] = set()
 
         with zip_path.open("rb") as raw_fp:
             for info in all_infos:
@@ -535,13 +626,21 @@ def check_zip(zip_path: Path) -> tuple[list[str], dict[str, int]]:
                     errors.append(f"Symlink entry is not allowed in Fab zip: {raw_name}")
                     continue
 
-                dedup_key = norm.lower() + ("/" if is_dir else "")
+                # Reject case-insensitive duplicate paths AND explicit or implicit file-vs-directory collisions
+                dedup_key = norm.lower()
                 if dedup_key in seen_paths_lower:
-                    errors.append(f"Duplicate zip entry (case-insensitive collision): {raw_name}")
+                    errors.append(f"Duplicate zip entry (case-insensitive or file/dir collision): {raw_name}")
                     continue
                 seen_paths_lower.add(dedup_key)
 
                 parts = norm.split("/")
+                if is_dir:
+                    seen_dirs_lower.add(dedup_key)
+                else:
+                    seen_files_lower.add(dedup_key)
+                for k in range(1, len(parts)):
+                    seen_dirs_lower.add("/".join(parts[:k]).lower())
+
                 top_dirs.add(parts[0])
                 if not is_dir and len(parts) < 2:
                     errors.append(
@@ -550,6 +649,11 @@ def check_zip(zip_path: Path) -> tuple[list[str], dict[str, int]]:
                     continue
 
                 validated_entries.append((info, norm, is_dir))
+
+        for collision_path in sorted(seen_files_lower & seen_dirs_lower):
+            errors.append(
+                f"Zip file-vs-directory collision (file conflicts with implicit or explicit directory): {collision_path}"
+            )
 
         if len(top_dirs) != 1:
             errors.append(
@@ -582,6 +686,15 @@ def check_zip(zip_path: Path) -> tuple[list[str], dict[str, int]]:
     if not file_blobs:
         errors.append(f"Zip archive contains no files inside {plugin_name}/.")
         return errors, {}
+
+    for rel, blob in file_blobs:
+        if rel.lower() == "config/filterplugin.ini":
+            _audit_filterplugin_ini_text(
+                plugin_name,
+                blob.decode("utf-8-sig", errors="replace"),
+                errors,
+            )
+            break
 
     stats = _check_packaged_entries(
         plugin_name,

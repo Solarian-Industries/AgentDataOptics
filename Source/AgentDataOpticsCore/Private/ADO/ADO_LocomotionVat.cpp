@@ -142,8 +142,11 @@ namespace ADO_NS
 			}
 		}
 
-		const UAnimSequence* RootMotionAnimSeq = Cast<UAnimSequence>(OptionalAnimationAsset);
+		const UAnimSequence* RootMotionAnimSeq = OptionalAnimationAsset
+			? Cast<UAnimSequence>(OptionalAnimationAsset)
+			: ((SavedAnimMode == EAnimationMode::AnimationSingleNode) ? Cast<UAnimSequence>(SavedSNIAsset.Get()) : nullptr);
 		const bool bCompensateRootMotion = (SkelComp != nullptr && RootMotionAnimSeq != nullptr && RootMotionAnimSeq->bEnableRootMotion);
+		FRootMotionMovementParams AccumulatedLiveRootMotion;
 
 		const float StepSec = SafeDuration / static_cast<float>(SafePhases - 1);
 
@@ -235,6 +238,24 @@ namespace ADO_NS
 			{
 				if (p > 0)
 				{
+					// Extract step-wise root motion via UAnimSequence::ExtractRootMotion BEFORE ticking so
+					// looping single-node sequences accumulate smoothly across loop wraps instead of teleporting backwards.
+					if (bCompensateRootMotion && SkelComp->bEnableAnimation)
+					{
+						if (const UAnimSingleNodeInstance* PreSNI = SkelComp->GetSingleNodeInstance(); PreSNI && PreSNI->IsPlaying())
+						{
+							const float EffDelta = StepSec * PreSNI->GetPlayRate() * RootMotionAnimSeq->RateScale * SkelComp->GlobalAnimRateScale;
+							FAnimExtractContext RmCtx;
+							RmCtx.CurrentTime = static_cast<double>(PreSNI->GetCurrentTime());
+							RmCtx.DeltaTimeRecord.Set(PreSNI->GetCurrentTime(), EffDelta);
+							RmCtx.bLooping = PreSNI->IsLooping();
+							const FTransform StepRM = RootMotionAnimSeq->ExtractRootMotion(RmCtx);
+							if (!StepRM.ContainsNaN())
+							{
+								AccumulatedLiveRootMotion.Accumulate(StepRM);
+							}
+						}
+					}
 					SkelComp->TickAnimation(StepSec, false);
 				}
 				SkelComp->RefreshBoneTransforms();
@@ -525,7 +546,9 @@ namespace ADO_NS
 			bool bApplyPhaseRootMotion = false;
 			if (bCompensateRootMotion)
 			{
-				const FTransform RootMotionCS = RootMotionAnimSeq->ExtractRootMotionFromRange(0.0, static_cast<double>(T), FAnimExtractContext());
+				const FTransform RootMotionCS = OptionalAnimationAsset
+					? RootMotionAnimSeq->ExtractRootMotionFromRange(0.0, static_cast<double>(T), FAnimExtractContext())
+					: AccumulatedLiveRootMotion.GetRootMotionTransform();
 				if (!RootMotionCS.ContainsNaN())
 				{
 					RootMotionOrigCompToWorld = SkelComp->GetComponentTransform();

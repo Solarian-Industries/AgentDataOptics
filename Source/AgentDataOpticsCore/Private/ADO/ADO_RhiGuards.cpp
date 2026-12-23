@@ -1,6 +1,7 @@
 // Copyright 2026 Solarian Industries LLC. All Rights Reserved.
 
 #include "ADO/ADO_RhiGuards.h"
+#include "ADO/ADO_OptionalBackends.h"
 #include "ADO/ADO_PngStrip.h"
 
 #include "Animation/MorphTarget.h"
@@ -160,12 +161,115 @@ namespace ADO_NS
 		}
 	}
 
+	namespace RhiGuardsInternal
+	{
+		static void ExtractIdentifierTokens(const FString& InName, TArray<FString>& OutTokens)
+		{
+			OutTokens.Reset();
+			FString Current;
+			for (int32 i = 0; i < InName.Len(); ++i)
+			{
+				const TCHAR Ch = InName[i];
+				if (!FChar::IsAlpha(Ch))
+				{
+					if (!Current.IsEmpty())
+					{
+						OutTokens.Add(MoveTemp(Current));
+						Current.Reset();
+					}
+					continue;
+				}
+				const bool bUpper = FChar::IsUpper(Ch);
+				if (bUpper && !Current.IsEmpty())
+				{
+					const bool bPrevLower = (i > 0 && FChar::IsLower(InName[i - 1]));
+					const bool bNextLower = (i + 1 < InName.Len() && FChar::IsLower(InName[i + 1]));
+					if (bPrevLower || bNextLower)
+					{
+						OutTokens.Add(MoveTemp(Current));
+						Current.Reset();
+					}
+				}
+				Current.AppendChar(FChar::ToLower(Ch));
+			}
+			if (!Current.IsEmpty())
+			{
+				OutTokens.Add(MoveTemp(Current));
+			}
+		}
+
+		static bool HasAnyIdentifierToken(const TArray<FString>& Tokens, std::initializer_list<const TCHAR*> Candidates)
+		{
+			for (const FString& Tok : Tokens)
+			{
+				for (const TCHAR* Cand : Candidates)
+				{
+					if (Tok.Equals(Cand, ESearchCase::CaseSensitive))
+					{
+						return true;
+					}
+				}
+			}
+			return false;
+		}
+
+		static bool ArrayStructPropertyMatchesMaterialSlotIndex(
+			const UObject* Obj,
+			const TCHAR* ArrayPropName,
+			const TArray<FName>& SlotNames,
+			int32 TargetSlotIndex,
+			bool* OutFoundProperty = nullptr)
+		{
+			if (OutFoundProperty)
+			{
+				*OutFoundProperty = false;
+			}
+			if (!Obj || !Obj->GetClass())
+			{
+				return false;
+			}
+			const FArrayProperty* ArrayProp = CastField<FArrayProperty>(Obj->GetClass()->FindPropertyByName(ArrayPropName));
+			const FStructProperty* ElemStructProp = ArrayProp ? CastField<FStructProperty>(ArrayProp->Inner) : nullptr;
+			const FNameProperty* SlotNameProp = (ElemStructProp && ElemStructProp->Struct)
+				? CastField<FNameProperty>(ElemStructProp->Struct->FindPropertyByName(TEXT("MaterialSlotName")))
+				: nullptr;
+			if (!ArrayProp || !ElemStructProp || !SlotNameProp)
+			{
+				return false;
+			}
+			if (OutFoundProperty)
+			{
+				*OutFoundProperty = true;
+			}
+			if (!SlotNames.IsValidIndex(TargetSlotIndex))
+			{
+				return false;
+			}
+			FScriptArrayHelper ArrayHelper(ArrayProp, ArrayProp->ContainerPtrToValuePtr<void>(Obj));
+			for (int32 Idx = 0; Idx < ArrayHelper.Num(); ++Idx)
+			{
+				const void* ElemPtr = ArrayHelper.GetRawPtr(Idx);
+				if (!ElemPtr) continue;
+				const FName ElemSlotName = SlotNameProp->GetPropertyValue_InContainer(ElemPtr);
+				// Match UE 5.9 UGroomAsset::GetMaterialIndex first-match semantics (including NAME_None == NAME_None).
+				if (SlotNames.Find(ElemSlotName) == TargetSlotIndex)
+				{
+					return true;
+				}
+			}
+			return false;
+		}
+	}
+
 	bool IsStaticMeshTangentsCPUAccessible(const FStaticMeshVertexBuffer& SMVB, uint32 ExpectedVerts)
 	{
+		// Match UE 5.9 TResourceArray::Discard(): CPU copy is discarded only when
+		// !bNeedsCPUAccess && FPlatformProperties::RequiresCookedData() && !IsRunningCommandlet().
+		const bool bCpuRetained = !FPlatformProperties::RequiresCookedData() || IsRunningCommandlet() || SMVB.GetAllowCPUAccess();
 		return ExpectedVerts > 0 &&
 			SMVB.GetNumVertices() == ExpectedVerts &&
 			SMVB.GetTangentData() != nullptr &&
-			(!FPlatformProperties::RequiresCookedData() || SMVB.GetAllowCPUAccess());
+			bCpuRetained;
 	}
 
 	bool IsSkinWeightsCPUAccessible(const FSkinWeightVertexBuffer* SW, uint32 ExpectedVerts)
@@ -174,12 +278,10 @@ namespace ADO_NS
 		{
 			return false;
 		}
-		if constexpr (FPlatformProperties::RequiresCookedData())
+		const bool bUncookedOrCommandlet = !FPlatformProperties::RequiresCookedData() || IsRunningCommandlet();
+		if (!bUncookedOrCommandlet && !SW->GetNeedsCPUAccess())
 		{
-			if (!SW->GetNeedsCPUAccess())
-			{
-				return false;
-			}
+			return false;
 		}
 		const FSkinWeightDataVertexBuffer* DataVB = SW->GetDataVertexBuffer();
 		if (DataVB == nullptr ||
@@ -205,12 +307,9 @@ namespace ADO_NS
 			{
 				return false;
 			}
-			if constexpr (FPlatformProperties::RequiresCookedData())
+			if (!bUncookedOrCommandlet && !LookupVB->GetNeedsCPUAccess())
 			{
-				if (!LookupVB->GetNeedsCPUAccess())
-				{
-					return false;
-				}
+				return false;
 			}
 #if IS_MONOLITHIC
 			if (!LookupVB->IsLookupDataValid())
@@ -226,23 +325,42 @@ namespace ADO_NS
 	{
 		if (!Comp) return false;
 		const int32 NumMats = Comp->GetNumMaterials();
-		if (NumMats <= 0) return false;
+		if (NumMats <= 0)
+		{
+			if (const UDynamicMeshComponent* DynComp = Cast<UDynamicMeshComponent>(Comp))
+			{
+				return DynComp->GetMesh() != nullptr && DynComp->GetMesh()->TriangleCount() > 0;
+			}
+			return false;
+		}
 
 		const UMaterial* DefaultSurfMat = UMaterial::GetDefaultMaterial(MD_Surface);
-		const bool bIsSkinned = (Cast<USkinnedMeshComponent>(Comp) != nullptr);
+		const USkinnedMeshComponent* SkinnedComp = Cast<USkinnedMeshComponent>(Comp);
+		const bool bIsSkinned = (SkinnedComp != nullptr);
+		const bool bUsesMeshDeformer = (SkinnedComp != nullptr && SkinnedComp->GetMeshDeformerInstance() != nullptr);
 
 		// Reflection-based GroomComponent check (zero HairStrandsCore link dependency!)
 		bool bIsGroom = false;
+		UObject* GroomAssetObj = nullptr;
+		FGroomBackendHooks GroomHooks;
+		bool bHasGroomSlotHook = false;
+		TArray<FName> SlotNames;
 		if (Comp->GetClass()->GetName().Contains(TEXT("GroomComponent")))
 		{
 			bIsGroom = true;
 			// Skip empty GroomComponents (e.g. unassigned Mustache/Beard slots on female MetaHumans)
 			if (const FObjectPropertyBase* GroomAssetProp = CastField<FObjectPropertyBase>(Comp->GetClass()->FindPropertyByName(TEXT("GroomAsset"))))
 			{
-				if (GroomAssetProp->GetObjectPropertyValue_InContainer(Comp) == nullptr)
+				GroomAssetObj = GroomAssetProp->GetObjectPropertyValue_InContainer(Comp);
+				if (GroomAssetObj == nullptr)
 				{
 					return false;
 				}
+			}
+			bHasGroomSlotHook = TryGetGroomBackend(GroomHooks) && (GroomHooks.DoesMaterialSlotRequireHairStrandsUsage != nullptr);
+			if (!bHasGroomSlotHook)
+			{
+				SlotNames = Comp->GetMaterialSlotNames();
 			}
 		}
 #if ADO_WITH_GEOMETRY_COLLECTION
@@ -265,8 +383,55 @@ namespace ADO_NS
 			// which mutates UMaterial assets via SetMaterialUsage(), triggers shader compiles, and returns true!).
 			if (!BaseMat->bUsedAsSpecialEngineMaterial)
 			{
-				if (bIsSkinned && !BaseMat->GetUsageByFlag(MATUSAGE_SkeletalMesh)) return true;
-				if (bIsGroom && !BaseMat->GetUsageByFlag(MATUSAGE_HairStrands)) return true;
+				if (bIsSkinned)
+				{
+					const bool bValidSkinnedUsage = BaseMat->GetUsageByFlag(MATUSAGE_SkeletalMesh) ||
+						(bUsesMeshDeformer && BaseMat->GetUsageByFlag(MATUSAGE_MeshDeformer));
+					if (!bValidSkinnedUsage) return true;
+				}
+				if (bIsGroom)
+				{
+					// UE 5.9 IsHairMaterialCompatible only requires MATUSAGE_HairStrands on Strands geometry slots,
+					// NOT on Cards or Meshes LOD material slots (which are standard on MetaHuman grooms).
+					bool bSlotRequiresStrandsUsage = false;
+					if (bHasGroomSlotHook)
+					{
+						bSlotRequiresStrandsUsage = GroomHooks.DoesMaterialSlotRequireHairStrandsUsage(Comp, i);
+					}
+					else
+					{
+						bool bHasHairGroupsRenderingProp = false;
+						const bool bInRenderingStrands = RhiGuardsInternal::ArrayStructPropertyMatchesMaterialSlotIndex(
+							GroomAssetObj, TEXT("HairGroupsRendering"), SlotNames, i, &bHasHairGroupsRenderingProp);
+						if (bHasHairGroupsRenderingProp)
+						{
+							// Authoritative UE 5.9 UGroomAsset reflection (exact parity with UGroomAsset::GetMaterialIndex
+							// and DoesGroomMaterialSlotRequireHairStrandsUsageImpl, including NAME_None bindings):
+							// only slots bound in HairGroupsRendering render as Strands; Cards, Meshes, and unused slots do not.
+							bSlotRequiresStrandsUsage = bInRenderingStrands;
+						}
+						else
+						{
+							// Non-UGroomAsset custom/mock fallback: only require Strands usage when explicitly
+							// named as strands or using MSM_Hair on a non-card/mesh/helmet slot.
+							const FName SlotName = SlotNames.IsValidIndex(i) ? SlotNames[i] : NAME_None;
+							TArray<FString> SlotTokens;
+							if (!SlotName.IsNone())
+							{
+								RhiGuardsInternal::ExtractIdentifierTokens(SlotName.ToString(), SlotTokens);
+							}
+							const bool bExplicitStrands = RhiGuardsInternal::HasAnyIdentifierToken(SlotTokens, { TEXT("strand"), TEXT("strands") });
+							const bool bNamedCardOrMesh = !bExplicitStrands && RhiGuardsInternal::HasAnyIdentifierToken(
+								SlotTokens, { TEXT("card"), TEXT("cards"), TEXT("mesh"), TEXT("meshes"), TEXT("helmet") });
+							bSlotRequiresStrandsUsage = bExplicitStrands ||
+								(!bNamedCardOrMesh && BaseMat->GetShadingModels().HasShadingModel(MSM_Hair));
+						}
+					}
+					if (bSlotRequiresStrandsUsage && !BaseMat->GetUsageByFlag(MATUSAGE_HairStrands))
+					{
+						return true;
+					}
+				}
 #if ADO_WITH_GEOMETRY_COLLECTION
 				if (bIsGC && !BaseMat->GetUsageByFlag(MATUSAGE_GeometryCollections)) return true;
 #endif
@@ -532,9 +697,16 @@ namespace ADO_NS
 		TMap<FRHIBuffer*, uint32> UniqueBufferSizes;
 		bool bGotCachedGeom = false;
 		int32 ActiveLod = 0;
+		const bool bHasAnyMeshDeformer = (Comp->GetMeshDeformerInstance() != nullptr);
+		TArray<bool> LodUsesMeshDeformer;
+		LodUsesMeshDeformer.SetNum(SkelRenderData->LODRenderData.Num());
+		for (int32 LodIdx = 0; LodIdx < SkelRenderData->LODRenderData.Num(); ++LodIdx)
+		{
+			LodUsesMeshDeformer[LodIdx] = (Comp->GetMeshDeformerInstanceForLOD(LodIdx) != nullptr);
+		}
 
 		ENQUEUE_RENDER_COMMAND(ADOEnqueueActualGpuSkinCacheReadback)(
-			[SkelRenderData, MeshObj, &SectionRequests, &UniqueBufferReadbacks, &UniqueBufferSizes, &bGotCachedGeom, &ActiveLod](FRHICommandListImmediate& RHICmdList)
+			[SkelRenderData, MeshObj, bHasAnyMeshDeformer, LodUsesMeshDeformer = MoveTemp(LodUsesMeshDeformer), &SectionRequests, &UniqueBufferReadbacks, &UniqueBufferSizes, &bGotCachedGeom, &ActiveLod](FRHICommandListImmediate& RHICmdList)
 			{
 				FCachedGeometry CachedGeom;
 				{
@@ -615,26 +787,41 @@ namespace ADO_NS
 				}
 
 				TArray<FRHITransitionInfo> ToCopyTransitions;
-				TArray<FRHITransitionInfo> RestoreTransitions;
-				auto QueueUniqueBufferCopy = [&](FRHIBuffer* Buf, uint32 NumBytes, const TCHAR* Name, ERHIAccess RestoreAccess)
+				TArray<FRHITransitionInfo> RestoreAllPipeTransitions;
+				TArray<FRHITransitionInfo> RestoreGraphicsTransitions;
+				auto QueueUniqueBufferCopy = [&](FRHIBuffer* Buf, uint32 NumBytes, const TCHAR* Name, ERHIAccess RestoreAccess, bool bRestoreToAllPipelines)
 				{
 					if (!Buf || NumBytes == 0 || UniqueBufferReadbacks.Contains(Buf)) return;
 					ToCopyTransitions.Add(FRHITransitionInfo(Buf, ERHIAccess::Unknown, ERHIAccess::CopySrc));
-					RestoreTransitions.Add(FRHITransitionInfo(Buf, ERHIAccess::CopySrc, RestoreAccess));
+					if (bRestoreToAllPipelines)
+					{
+						RestoreAllPipeTransitions.Add(FRHITransitionInfo(Buf, ERHIAccess::CopySrc, RestoreAccess));
+					}
+					else
+					{
+						RestoreGraphicsTransitions.Add(FRHITransitionInfo(Buf, ERHIAccess::CopySrc, RestoreAccess));
+					}
 					UniqueBufferReadbacks.Add(Buf, MakeUnique<FRHIGPUBufferReadback>(Name));
 					UniqueBufferSizes.Add(Buf, NumBytes);
 				};
 
+				// Only restore FGPUSkinCache position/tangent buffers to ERHIPipeline::All (HWRT/AsyncCompute);
+				// MeshDeformer RDG external buffers (checked per ActiveLod to respect MeshDeformerMaxLOD!)
+				// and static index buffers live on ERHIPipeline::Graphics.
+				const bool bActiveLodUsesDeformer = LodUsesMeshDeformer.IsValidIndex(ActiveLod)
+					? LodUsesMeshDeformer[ActiveLod]
+					: bHasAnyMeshDeformer;
+				const bool bSkinCacheAllPipes = !bActiveLodUsesDeformer;
 				for (const FSectionReadbackRequest& Req : SectionRequests)
 				{
-					QueueUniqueBufferCopy(Req.PosRhiBuffer, Req.PosBufferBytes, TEXT("ADO_SkinPosRB"), ERHIAccess::VertexOrIndexBuffer | ERHIAccess::SRVMask);
-					QueueUniqueBufferCopy(Req.TanRhiBuffer, Req.TanBufferBytes, TEXT("ADO_SkinTanRB"), ERHIAccess::VertexOrIndexBuffer | ERHIAccess::SRVMask);
-					QueueUniqueBufferCopy(Req.IdxRhiBuffer, Req.IdxBufferBytes, TEXT("ADO_SkinIdxRB"), ERHIAccess::VertexOrIndexBuffer | ERHIAccess::SRVMask);
+					QueueUniqueBufferCopy(Req.PosRhiBuffer, Req.PosBufferBytes, TEXT("ADO_SkinPosRB"), ERHIAccess::VertexOrIndexBuffer | ERHIAccess::SRVMask, bSkinCacheAllPipes);
+					QueueUniqueBufferCopy(Req.TanRhiBuffer, Req.TanBufferBytes, TEXT("ADO_SkinTanRB"), ERHIAccess::VertexOrIndexBuffer | ERHIAccess::SRVMask, bSkinCacheAllPipes);
+					QueueUniqueBufferCopy(Req.IdxRhiBuffer, Req.IdxBufferBytes, TEXT("ADO_SkinIdxRB"), ERHIAccess::VertexOrIndexBuffer | ERHIAccess::SRVMask, /*bRestoreToAllPipelines=*/false);
 				}
 
 				if (ToCopyTransitions.Num() > 0)
 				{
-					RHICmdList.Transition(ToCopyTransitions);
+					RHICmdList.Transition(ToCopyTransitions, ERHITransitionCreateFlags::AllowDecayPipelines);
 					for (auto& Pair : UniqueBufferReadbacks)
 					{
 						if (FRHIBuffer* Buf = Pair.Key; Buf && Pair.Value.IsValid())
@@ -646,7 +833,14 @@ namespace ADO_NS
 							}
 						}
 					}
-					RHICmdList.Transition(RestoreTransitions);
+					if (RestoreAllPipeTransitions.Num() > 0)
+					{
+						RHICmdList.Transition(RestoreAllPipeTransitions, ERHIPipeline::Graphics, ERHIPipeline::All);
+					}
+					if (RestoreGraphicsTransitions.Num() > 0)
+					{
+						RHICmdList.Transition(RestoreGraphicsTransitions);
+					}
 				}
 			});
 		FlushRenderingCommands();
@@ -887,42 +1081,54 @@ namespace ADO_NS
 				const FSkeletalMeshLODRenderData& LODData = RD->LODRenderData[RenderLod];
 				const uint32 NumV = LODData.StaticVertexBuffers.PositionVertexBuffer.GetNumVertices();
 				const bool bHasCPUIdx = IsMultiSizeIndexContainerCPUAccessible(LODData.MultiSizeIndexContainer);
+				const bool bPosCpuRetained =
+					!FPlatformProperties::RequiresCookedData() ||
+					IsRunningCommandlet() ||
+					LODData.StaticVertexBuffers.PositionVertexBuffer.GetAllowCPUAccess();
 				if (NumV > 0 &&
 					LODData.StaticVertexBuffers.PositionVertexBuffer.GetVertexData() != nullptr &&
-					(!FPlatformProperties::RequiresCookedData() || LODData.StaticVertexBuffers.PositionVertexBuffer.GetAllowCPUAccess()) &&
+					bPosCpuRetained &&
 					(bHasCPUIdx || !bHasFallbackMD))
 				{
 					OutData.ActiveLOD = RenderLod;
 					OutData.WorldPositions.SetNumUninitialized(NumV);
 					OutData.WorldNormals.Init(FVector::UpVector, NumV);
 					OutData.WorldTangents.Init(FVector::RightVector, NumV);
-					OutData.ValidSectionVertexMask.Init(true, NumV);
+
+					TArray<int32> VertToSectionIdx;
+					VertToSectionIdx.Init(INDEX_NONE, NumV);
+					const bool bHasRenderSections = (LODData.RenderSections.Num() > 0);
+					if (bHasRenderSections)
+					{
+						OutData.ValidSectionVertexMask.Init(false, NumV);
+						for (int32 s = 0; s < LODData.RenderSections.Num(); ++s)
+						{
+							const FSkelMeshRenderSection& Sec = LODData.RenderSections[s];
+							if (Sec.bDisabled) continue;
+							const uint32 EndV = FMath::Min<uint32>(Sec.BaseVertexIndex + Sec.NumVertices, NumV);
+							for (uint32 v = Sec.BaseVertexIndex; v < EndV; ++v)
+							{
+								VertToSectionIdx[v] = s;
+								OutData.ValidSectionVertexMask[v] = true;
+							}
+						}
+					}
+					else
+					{
+						OutData.ValidSectionVertexMask.Init(true, NumV);
+					}
 
 					TArray<FVector3f> SkinnedLocal;
 					TArray<FMatrix44f> RefToLocals;
 					const FSkinWeightVertexBuffer* SW = SkinnedComp->GetSkinWeightBuffer(RenderLod);
 					bool bUsedSkinned = false;
-					if (SW && IsSkinWeightsCPUAccessible(SW, NumV))
+					if (bHasRenderSections && SW && IsSkinWeightsCPUAccessible(SW, NumV))
 					{
 						SkinnedComp->GetCurrentRefToLocalMatrices(RefToLocals, RenderLod);
 						if (RefToLocals.Num() > 0)
 						{
 							USkinnedMeshComponent::ComputeSkinnedPositions(SkinnedComp, SkinnedLocal, RefToLocals, LODData, *SW);
 							bUsedSkinned = (SkinnedLocal.Num() == static_cast<int32>(NumV));
-						}
-					}
-					TArray<int32> VertToSectionIdx;
-					if (bUsedSkinned)
-					{
-						VertToSectionIdx.Init(INDEX_NONE, NumV);
-						for (int32 s = 0; s < LODData.RenderSections.Num(); ++s)
-						{
-							const FSkelMeshRenderSection& Sec = LODData.RenderSections[s];
-							const uint32 EndV = FMath::Min<uint32>(Sec.BaseVertexIndex + Sec.NumVertices, NumV);
-							for (uint32 v = Sec.BaseVertexIndex; v < EndV; ++v)
-							{
-								VertToSectionIdx[v] = s;
-							}
 						}
 					}
 
@@ -956,10 +1162,11 @@ namespace ADO_NS
 					HasValidNormal.Init(false, NumV);
 					for (uint32 v = 0; v < NumV; ++v)
 					{
-						FVector3f LP = bUsedSkinned
+						const bool bVertInActiveSection = VertToSectionIdx.IsValidIndex(static_cast<int32>(v)) && VertToSectionIdx[v] != INDEX_NONE;
+						FVector3f LP = (bUsedSkinned && bVertInActiveSection)
 							? SkinnedLocal[v]
 							: LODData.StaticVertexBuffers.PositionVertexBuffer.VertexPosition(v);
-						if (!bUsedSkinned && bHasMorphDeltas)
+						if (!(bUsedSkinned && bVertInActiveSection) && bHasMorphDeltas)
 						{
 							LP += PreSkinMorphDelta[v];
 						}
@@ -1115,7 +1322,7 @@ namespace ADO_NS
 			if (RD && RD->LODResources.Num() > 0 &&
 				RD->LODResources[0].VertexBuffers.PositionVertexBuffer.GetNumVertices() > 0 &&
 				RD->LODResources[0].VertexBuffers.PositionVertexBuffer.GetVertexData() != nullptr &&
-				(!FPlatformProperties::RequiresCookedData() || RD->LODResources[0].VertexBuffers.PositionVertexBuffer.GetAllowCPUAccess()) &&
+				(!FPlatformProperties::RequiresCookedData() || IsRunningCommandlet() || RD->LODResources[0].VertexBuffers.PositionVertexBuffer.GetAllowCPUAccess()) &&
 				(RD->LODResources[0].IndexBuffer.GetArrayView().Num() >= 3 || !bHasValidSource0))
 			{
 				const FStaticMeshLODResources& LOD0 = RD->LODResources[0];
@@ -1304,13 +1511,25 @@ namespace ADO_NS
 	int32 ClassifyComponentLayerRank(UPrimitiveComponent* Comp)
 	{
 		if (!Comp) return 0;
-		const FString Name = Comp->GetName().ToLower();
-		if (Name.Contains(TEXT("helmet")) || Name.Contains(TEXT("headgear")) || Name.Contains(TEXT("hood")) ||
-			Name.Contains(TEXT("armor")) || Name.Contains(TEXT("plate")) || Name.Contains(TEXT("pauldron")) || Name.Contains(TEXT("belt")))
+		const FString RawName = Comp->GetName();
+		const FString Name = RawName.ToLower();
+		TArray<FString> NameTokens;
+		RhiGuardsInternal::ExtractIdentifierTokens(RawName, NameTokens);
+
+		if (Name.Contains(TEXT("helmet")) || Name.Contains(TEXT("headgear")) ||
+			RhiGuardsInternal::HasAnyIdentifierToken(NameTokens, { TEXT("hood"), TEXT("hoods") }) ||
+			Name.Contains(TEXT("armor")) || Name.Contains(TEXT("armour")) || Name.Contains(TEXT("plate")) ||
+			Name.Contains(TEXT("pauldron")) || Name.Contains(TEXT("gauntlet")) || Name.Contains(TEXT("greave")) ||
+			Name.Contains(TEXT("bracer")) || Name.Contains(TEXT("vambrace")) || Name.Contains(TEXT("cuirass")) ||
+			Name.Contains(TEXT("belt")) || Name.Contains(TEXT("shield")))
 		{
 			return 3;
 		}
-		if (Name.Contains(TEXT("bra")) || Name.Contains(TEXT("under")) || Name.Contains(TEXT("lingerie")) || Name.Contains(TEXT("bikini")))
+		if (Name.Contains(TEXT("bra")) || Name.Contains(TEXT("under")) || Name.Contains(TEXT("lingerie")) ||
+			Name.Contains(TEXT("bikini")) || Name.Contains(TEXT("thong")) ||
+			RhiGuardsInternal::HasAnyIdentifierToken(NameTokens, {
+				TEXT("brief"), TEXT("briefs"), TEXT("panty"), TEXT("panties"),
+				TEXT("boxer"), TEXT("boxers") }))
 		{
 			return 1;
 		}
@@ -1318,9 +1537,31 @@ namespace ADO_NS
 			Name.Contains(TEXT("skirt")) || Name.Contains(TEXT("jacket")) || Name.Contains(TEXT("coat")) ||
 			Name.Contains(TEXT("outfit")) || Name.Contains(TEXT("garment")) || Name.Contains(TEXT("cloth")) ||
 			Name.Contains(TEXT("pants")) || Name.Contains(TEXT("shorts")) || Name.Contains(TEXT("corset")) ||
-			Name.Contains(TEXT("tunic")) || Name.Contains(TEXT("robe")))
+			Name.Contains(TEXT("tunic")) || Name.Contains(TEXT("robe")) || Name.Contains(TEXT("suit")) ||
+			Name.Contains(TEXT("glove")) || Name.Contains(TEXT("boot")) || Name.Contains(TEXT("shoe")) ||
+			Name.Contains(TEXT("legging")) || Name.Contains(TEXT("tights")) || Name.Contains(TEXT("stocking")) ||
+			RhiGuardsInternal::HasAnyIdentifierToken(NameTokens, { TEXT("sock"), TEXT("socks") }) ||
+			Name.Contains(TEXT("footwear")) || Name.Contains(TEXT("sleeve")) ||
+			Name.Contains(TEXT("warmer")) || Name.Contains(TEXT("armband")) || Name.Contains(TEXT("legwrap")) ||
+			Name.Contains(TEXT("handwrap")) || Name.Contains(TEXT("headband")) || Name.Contains(TEXT("necklace")) ||
+			Name.Contains(TEXT("choker")) || Name.Contains(TEXT("scarf")) || Name.Contains(TEXT("cape")) ||
+			Name.Contains(TEXT("cloak")) || Name.Contains(TEXT("mantle")) || Name.Contains(TEXT("vest")) ||
+			Name.Contains(TEXT("hoodie")) || Name.Contains(TEXT("sweater")) || Name.Contains(TEXT("jeans")) ||
+			Name.Contains(TEXT("trouser")) || Name.Contains(TEXT("beanie")) || Name.Contains(TEXT("mask")) ||
+			Name.Contains(TEXT("glasses")))
 		{
 			return 2;
+		}
+		// Match modular body-part skin followers on whole identifier/CamelCase tokens only so outer garments
+		// (e.g. Leggings, Armour, Armband, Charm) are never misclassified as rank-0 skin.
+		if (RhiGuardsInternal::HasAnyIdentifierToken(NameTokens, {
+			TEXT("body"), TEXT("head"), TEXT("face"), TEXT("neck"),
+			TEXT("hand"), TEXT("hands"), TEXT("arm"), TEXT("arms"),
+			TEXT("forearm"), TEXT("forearms"), TEXT("torso"), TEXT("chest"),
+			TEXT("leg"), TEXT("legs"), TEXT("thigh"), TEXT("thighs"),
+			TEXT("feet"), TEXT("foot"), TEXT("skin"), TEXT("nude"), TEXT("flesh") }))
+		{
+			return 0;
 		}
 		if (USkinnedMeshComponent* Skinned = Cast<USkinnedMeshComponent>(Comp))
 		{

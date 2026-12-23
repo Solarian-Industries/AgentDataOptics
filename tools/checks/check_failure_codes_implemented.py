@@ -168,13 +168,21 @@ def collect_skill_codes(text: str) -> set[str]:
 def collect_capability_codes(text: str) -> set[str]:
     stripped = strip_cpp_comments(text)
     codes: set[str] = set()
+    str_lit = r'"(?:[^"\\]|\\.)*"'
     pattern = re.compile(
-        r'MakeLens\s*\(\s*TEXT\(\s*"[^"]*"\s*\)\s*,\s*TEXT\(\s*"[^"]*"\s*\)\s*,'
-        r'\s*TEXT\(\s*"[^"]*"\s*\)\s*,\s*TEXT\(\s*"([^"]*)"\s*\)\s*\)',
+        rf'MakeLens\s*\(\s*TEXT\(\s*{str_lit}\s*\)\s*,\s*TEXT\(\s*{str_lit}\s*\)\s*,'
+        rf'\s*TEXT\(\s*{str_lit}\s*\)\s*,\s*TEXT\(\s*"((?:[^"\\]|\\.)*)"\s*\)\s*\)',
         re.S,
     )
-    for match in pattern.finditer(stripped):
+    matches = list(pattern.finditer(stripped))
+    for match in matches:
         codes.update(collect_codes(match.group(1)))
+    # Ensure no MakeLens(...) call was silently skipped due to formatting/escaping drift
+    total_calls = len(re.findall(r"(?<!auto\s)\bMakeLens\s*\(", stripped))
+    if total_calls != len(matches):
+        raise ValueError(
+            f"MakeLens parser matched {len(matches)}/{total_calls} MakeLens(...) calls in GetAgentCapabilitiesJson()"
+        )
     return codes
 
 

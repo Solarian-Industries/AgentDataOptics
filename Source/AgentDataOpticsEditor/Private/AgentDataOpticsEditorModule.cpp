@@ -11,18 +11,19 @@ public:
 		// Dynamically load optional LoadingPhase=None adapter modules ONLY when the user's
 		// project actually has the corresponding built-in UE plugin enabled.
 		IPluginManager& PM = IPluginManager::Get();
+		FModuleManager& MM = FModuleManager::Get();
 		if (const TSharedPtr<IPlugin> HairPlugin = PM.FindEnabledPlugin(TEXT("HairStrands")); HairPlugin.IsValid())
 		{
-			if (!FModuleManager::Get().IsModuleLoaded(TEXT("AgentDataOpticsGroom")))
+			if (!MM.IsModuleLoaded(TEXT("AgentDataOpticsGroom")) && MM.ModuleExists(TEXT("AgentDataOpticsGroom")))
 			{
-				FModuleManager::Get().LoadModule(TEXT("AgentDataOpticsGroom"));
+				MM.LoadModule(TEXT("AgentDataOpticsGroom"));
 			}
 		}
 		if (const TSharedPtr<IPlugin> GeoCachePlugin = PM.FindEnabledPlugin(TEXT("GeometryCache")); GeoCachePlugin.IsValid())
 		{
-			if (!FModuleManager::Get().IsModuleLoaded(TEXT("AgentDataOpticsGeoCache")))
+			if (!MM.IsModuleLoaded(TEXT("AgentDataOpticsGeoCache")) && MM.ModuleExists(TEXT("AgentDataOpticsGeoCache")))
 			{
-				FModuleManager::Get().LoadModule(TEXT("AgentDataOpticsGeoCache"));
+				MM.LoadModule(TEXT("AgentDataOpticsGeoCache"));
 			}
 		}
 	}

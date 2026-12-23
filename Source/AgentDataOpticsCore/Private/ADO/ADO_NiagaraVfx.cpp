@@ -372,7 +372,7 @@ namespace ADO_NS
 			!bEmitterActiveAndVisible ||
 			(!Report.bUsedHardwareRhi && bHasNullNiagaraAsset) ||
 			(Report.bUsedHardwareRhi && ActivePx == 0) ||
-			(!Report.bUsedHardwareRhi && Report.BoundsSpanCm < 0.1f && ActivePx == 0));
+			(!Report.bUsedHardwareRhi && !Report.bDetectedBoundsExplosion && Report.BoundsSpanCm < 0.1f && ActivePx == 0));
 
 		if (bGpuCaptureFailed) Report.FailureCode = TEXT("VFX_CAPTURE_FAILED");
 		else if (Report.bDetectedNanOrInfPixels) Report.FailureCode = TEXT("VFX_NAN_OR_INF_SHADER_EXPLOSION");
