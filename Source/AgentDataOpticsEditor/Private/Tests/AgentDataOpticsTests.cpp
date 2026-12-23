@@ -49,10 +49,14 @@
 #include "Materials/Material.h"
 #include "Materials/MaterialExpressionConstant.h"
 #include "Materials/MaterialExpressionConstant3Vector.h"
+#include "Materials/MaterialExpressionFunctionInput.h"
+#include "Materials/MaterialExpressionFunctionOutput.h"
+#include "Materials/MaterialExpressionMaterialFunctionCall.h"
 #include "Materials/MaterialExpressionTextureObjectParameter.h"
 #include "Materials/MaterialExpressionTextureSample.h"
 #include "Materials/MaterialExpressionTextureSampleParameterCubeArray.h"
 #include "Materials/MaterialExpressionVectorParameter.h"
+#include "Materials/MaterialFunction.h"
 #include "Materials/MaterialInstanceDynamic.h"
 #include "PrimitiveSceneProxy.h"
 #include "MeshDescription.h"
@@ -2468,6 +2472,7 @@ bool FADOLumenCardSharingCpdAndHazardsTest::RunTest(const FString& Parameters)
 		VP->bUseCustomPrimitiveData = true;
 		VP->PrimitiveDataIndex = 0;
 		VP->DefaultValue = FLinearColor(1.f, 0.f, 0.f, 1.f);
+		CpdMat->bUsedWithNanite = true;
 		CpdMat->GetExpressionCollection().AddExpression(VP);
 		CpdMat->GetEditorOnlyData()->BaseColor.Connect(0, VP);
 		CpdMat->GetEditorOnlyData()->EmissiveColor.Connect(0, VP);
@@ -2480,6 +2485,7 @@ bool FADOLumenCardSharingCpdAndHazardsTest::RunTest(const FString& Parameters)
 	{
 		UMaterialExpressionConstant3Vector* C = NewObject<UMaterialExpressionConstant3Vector>(PlainMat.Get());
 		C->Constant = FLinearColor(0.5f, 0.5f, 0.5f, 1.f);
+		PlainMat->bUsedWithNanite = true;
 		PlainMat->GetExpressionCollection().AddExpression(C);
 		PlainMat->GetEditorOnlyData()->BaseColor.Connect(0, C);
 		PlainMat->UpdateCachedExpressionData();
@@ -2489,6 +2495,7 @@ bool FADOLumenCardSharingCpdAndHazardsTest::RunTest(const FString& Parameters)
 	// Material 3: Masked material + TwoSidedFoliage material for HWRT & RT Shadows hazard checks
 	TStrongObjectPtr<UMaterial> MaskedFoliageMat(NewObject<UMaterial>(GetTransientPackage(), TEXT("ADO_Test_MaskedFoliageMat")));
 	{
+		MaskedFoliageMat->bUsedWithNanite = true;
 		MaskedFoliageMat->BlendMode = BLEND_Masked;
 		MaskedFoliageMat->SetShadingModel(MSM_TwoSidedFoliage);
 		MaskedFoliageMat->UpdateCachedExpressionData();
@@ -2521,29 +2528,29 @@ bool FADOLumenCardSharingCpdAndHazardsTest::RunTest(const FString& Parameters)
 	TestNotNull(TEXT("PreviewScene World valid"), World);
 	if (!World) return false;
 
-	AActor* CpdActor = World->SpawnActor<AActor>();
-	UStaticMeshComponent* CpdComp = NewObject<UStaticMeshComponent>(CpdActor, TEXT("NaniteCpdComp"));
-	CpdComp->SetStaticMesh(NaniteMesh.Get());
-	CpdComp->SetMaterial(0, CpdMat.Get());
-	CpdActor->SetRootComponent(CpdComp);
-	CpdComp->RegisterComponent();
-
-	AActor* PlainActor = World->SpawnActor<AActor>();
-	UStaticMeshComponent* PlainComp = NewObject<UStaticMeshComponent>(PlainActor, TEXT("NanitePlainComp"));
-	PlainComp->SetStaticMesh(NaniteMesh.Get());
-	PlainComp->SetMaterial(0, PlainMat.Get());
-	PlainActor->SetRootComponent(PlainComp);
-	PlainComp->RegisterComponent();
-
-	World->SendAllEndOfFrameUpdates();
-	FlushRenderingCommands();
-
 	{
 		ADO_NS::FScopedIntCVarOverrides ScopedCardShare(false);
 		ScopedCardShare.OverrideInt(TEXT("r.Nanite"), 1);
 		ScopedCardShare.OverrideInt(TEXT("r.LumenScene.SurfaceCache.AllowCardSharing"), 1);
 		ScopedCardShare.OverrideInt(TEXT("r.LumenScene.SurfaceCache.DetectCardSharingCompatibility"), 1);
 		ScopedCardShare.OverrideInt(TEXT("r.LumenScene.SurfaceCache.CullUndergroundTexels"), 0);
+
+		AActor* CpdActor = World->SpawnActor<AActor>();
+		UStaticMeshComponent* CpdComp = NewObject<UStaticMeshComponent>(CpdActor, TEXT("NaniteCpdComp"));
+		CpdComp->SetStaticMesh(NaniteMesh.Get());
+		CpdComp->SetMaterial(0, CpdMat.Get());
+		CpdActor->SetRootComponent(CpdComp);
+		CpdComp->RegisterComponent();
+
+		AActor* PlainActor = World->SpawnActor<AActor>();
+		UStaticMeshComponent* PlainComp = NewObject<UStaticMeshComponent>(PlainActor, TEXT("NanitePlainComp"));
+		PlainComp->SetStaticMesh(NaniteMesh.Get());
+		PlainComp->SetMaterial(0, PlainMat.Get());
+		PlainActor->SetRootComponent(PlainComp);
+		PlainComp->RegisterComponent();
+
+		World->SendAllEndOfFrameUpdates();
+		FlushRenderingCommands();
 
 		const FADOLumenLightingHazardsReport BeforeWorld = Sub->AuditLumenAndRayTracingSceneHazards(World);
 		TestFalse(TEXT("World with Nanite CPD mesh fails UE-313528 audit before AutoFix"), BeforeWorld.bPassed);
@@ -2731,6 +2738,90 @@ bool FADO_Wave2VsmExposureAndRtHazardsTest::RunTest(const FString& Parameters)
 		const FADOLumenLightingHazardsReport TexObjFailRep = Sub->AuditLumenAndRayTracingSceneHazards(TexObjParamMat.Get());
 		TestFalse(TEXT("TextureObjectParameter(CubeArray) -> TextureSample(TMVM_None) fails UE-263190 audit"), TexObjFailRep.bPassed);
 		TestEqual(TEXT("Traced TextureObjectParameter(CubeArray) fails with count == 1"), TexObjFailRep.HwrtCubeArrayOpcodeMaterialCount, 1);
+
+		// Unused/disconnected CubeArray sample must NOT false-positive (not reachable from any compiled output)
+		TStrongObjectPtr<UMaterial> UnusedCubeArrayMat(NewObject<UMaterial>(GetTransientPackage(), TEXT("ADO_Test_UnusedCubeArrayMat")));
+		UMaterialExpressionConstant3Vector* CleanColor = NewObject<UMaterialExpressionConstant3Vector>(UnusedCubeArrayMat.Get());
+		CleanColor->Constant = FLinearColor(0.25f, 0.25f, 0.25f, 1.0f);
+		UMaterialExpressionTextureSampleParameterCubeArray* UnusedSample =
+			NewObject<UMaterialExpressionTextureSampleParameterCubeArray>(UnusedCubeArrayMat.Get());
+		UnusedSample->MipValueMode = TMVM_None;
+		UnusedCubeArrayMat->GetExpressionCollection().AddExpression(CleanColor);
+		UnusedCubeArrayMat->GetExpressionCollection().AddExpression(UnusedSample);
+		UnusedCubeArrayMat->GetEditorOnlyData()->BaseColor.Connect(0, CleanColor);
+		UnusedCubeArrayMat->UpdateCachedExpressionData();
+		const FADOLumenLightingHazardsReport UnusedRep = Sub->AuditLumenAndRayTracingSceneHazards(UnusedCubeArrayMat.Get());
+		TestTrue(TEXT("Unused/disconnected CubeArray sample does not false-positive UE-263190"), UnusedRep.bPassed);
+		TestEqual(TEXT("Unused CubeArray sample count == 0"), UnusedRep.HwrtCubeArrayOpcodeMaterialCount, 0);
+
+		// CubeArray supplied INTO a MaterialFunction across a FunctionInput boundary MUST be detected
+		TStrongObjectPtr<UMaterialFunction> SampleFunc(NewObject<UMaterialFunction>(GetTransientPackage(), TEXT("ADO_Test_CubeArraySampleFunc")));
+		UMaterialExpressionFunctionInput* FnIn = NewObject<UMaterialExpressionFunctionInput>(SampleFunc.Get());
+		FnIn->InputName = TEXT("CubeTex");
+		FnIn->InputType = FunctionInput_TextureCube;
+		FnIn->Id = FGuid::NewGuid();
+		UMaterialExpressionTextureSample* FnSample = NewObject<UMaterialExpressionTextureSample>(SampleFunc.Get());
+		FnSample->MipValueMode = TMVM_None;
+		FnSample->TextureObject.Connect(0, FnIn);
+		UMaterialExpressionFunctionOutput* FnOut = NewObject<UMaterialExpressionFunctionOutput>(SampleFunc.Get());
+		FnOut->OutputName = TEXT("Result");
+		FnOut->Id = FGuid::NewGuid();
+		FnOut->A.Connect(0, FnSample);
+		SampleFunc->GetExpressionCollection().AddExpression(FnIn);
+		SampleFunc->GetExpressionCollection().AddExpression(FnSample);
+		SampleFunc->GetExpressionCollection().AddExpression(FnOut);
+
+		TStrongObjectPtr<UMaterial> CallerInMat(NewObject<UMaterial>(GetTransientPackage(), TEXT("ADO_Test_FuncInputCubeArrayMat")));
+		UMaterialExpressionTextureObjectParameter* CallerCubeParam = NewObject<UMaterialExpressionTextureObjectParameter>(CallerInMat.Get());
+		CallerCubeParam->Texture = DummyCubeArray.Get();
+		UMaterialExpressionMaterialFunctionCall* FnCallIn = NewObject<UMaterialExpressionMaterialFunctionCall>(CallerInMat.Get());
+		FnCallIn->SetMaterialFunction(SampleFunc.Get());
+		if (FnCallIn->FunctionInputs.Num() > 0)
+		{
+			FnCallIn->FunctionInputs[0].Input.Connect(0, CallerCubeParam);
+		}
+		CallerInMat->GetExpressionCollection().AddExpression(CallerCubeParam);
+		CallerInMat->GetExpressionCollection().AddExpression(FnCallIn);
+		CallerInMat->GetEditorOnlyData()->BaseColor.Connect(0, FnCallIn);
+		CallerInMat->UpdateCachedExpressionData();
+
+		const FADOLumenLightingHazardsReport FnInFailRep = Sub->AuditLumenAndRayTracingSceneHazards(CallerInMat.Get());
+		TestFalse(TEXT("CubeArray passed via FunctionInput into TMVM_None sample fails UE-263190 audit"), FnInFailRep.bPassed);
+		TestEqual(TEXT("Cross-function FunctionInput CubeArray count == 1"), FnInFailRep.HwrtCubeArrayOpcodeMaterialCount, 1);
+
+		FnSample->MipValueMode = TMVM_MipLevel;
+		const FADOLumenLightingHazardsReport FnInPassRep = Sub->AuditLumenAndRayTracingSceneHazards(CallerInMat.Get());
+		TestTrue(TEXT("CubeArray passed via FunctionInput into TMVM_MipLevel sample passes UE-263190 audit"), FnInPassRep.bPassed);
+
+		// CubeArray returned OUT OF a MaterialFunction into caller's TMVM_None TextureSample MUST be detected
+		TStrongObjectPtr<UMaterialFunction> ProviderFunc(NewObject<UMaterialFunction>(GetTransientPackage(), TEXT("ADO_Test_CubeArrayProviderFunc")));
+		UMaterialExpressionTextureObjectParameter* FnCubeObj = NewObject<UMaterialExpressionTextureObjectParameter>(ProviderFunc.Get());
+		FnCubeObj->Texture = DummyCubeArray.Get();
+		UMaterialExpressionFunctionOutput* ProviderOut = NewObject<UMaterialExpressionFunctionOutput>(ProviderFunc.Get());
+		ProviderOut->OutputName = TEXT("CubeObj");
+		ProviderOut->Id = FGuid::NewGuid();
+		ProviderOut->A.Connect(0, FnCubeObj);
+		ProviderFunc->GetExpressionCollection().AddExpression(FnCubeObj);
+		ProviderFunc->GetExpressionCollection().AddExpression(ProviderOut);
+
+		TStrongObjectPtr<UMaterial> CallerOutMat(NewObject<UMaterial>(GetTransientPackage(), TEXT("ADO_Test_FuncOutputCubeArrayMat")));
+		UMaterialExpressionMaterialFunctionCall* FnCallOut = NewObject<UMaterialExpressionMaterialFunctionCall>(CallerOutMat.Get());
+		FnCallOut->SetMaterialFunction(ProviderFunc.Get());
+		UMaterialExpressionTextureSample* CallerSample = NewObject<UMaterialExpressionTextureSample>(CallerOutMat.Get());
+		CallerSample->MipValueMode = TMVM_None;
+		CallerSample->TextureObject.Connect(0, FnCallOut);
+		CallerOutMat->GetExpressionCollection().AddExpression(FnCallOut);
+		CallerOutMat->GetExpressionCollection().AddExpression(CallerSample);
+		CallerOutMat->GetEditorOnlyData()->BaseColor.Connect(0, CallerSample);
+		CallerOutMat->UpdateCachedExpressionData();
+
+		const FADOLumenLightingHazardsReport FnOutFailRep = Sub->AuditLumenAndRayTracingSceneHazards(CallerOutMat.Get());
+		TestFalse(TEXT("CubeArray returned via MaterialFunctionCall into TMVM_None sample fails UE-263190 audit"), FnOutFailRep.bPassed);
+		TestEqual(TEXT("Cross-function FunctionOutput CubeArray count == 1"), FnOutFailRep.HwrtCubeArrayOpcodeMaterialCount, 1);
+
+		CallerSample->MipValueMode = TMVM_MipLevel;
+		const FADOLumenLightingHazardsReport FnOutPassRep = Sub->AuditLumenAndRayTracingSceneHazards(CallerOutMat.Get());
+		TestTrue(TEXT("CubeArray returned via MaterialFunctionCall into TMVM_MipLevel sample passes UE-263190 audit"), FnOutPassRep.bPassed);
 	}
 
 	// 2. Scene-wide check: UE-384626 Non-Nanite VSM ghost shadow, UE-351204 distant PointLight VSM thrash,

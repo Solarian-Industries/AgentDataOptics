@@ -29,10 +29,24 @@
 #include "Materials/Material.h"
 #include "Materials/MaterialExpressionActorPositionWS.h"
 #include "Materials/MaterialExpressionCurveAtlasRowParameter.h"
+#include "Materials/MaterialExpressionCustomOutput.h"
+#include "Materials/MaterialExpressionFeatureLevelSwitch.h"
+#include "Materials/MaterialExpressionFunctionInput.h"
+#include "Materials/MaterialExpressionFunctionOutput.h"
+#include "Materials/MaterialExpressionMaterialAttributeLayers.h"
+#include "Materials/MaterialExpressionMaterialFunctionCall.h"
+#include "Materials/MaterialExpressionQualitySwitch.h"
+#include "Materials/MaterialExpressionShadingPathSwitch.h"
+#include "Materials/MaterialExpressionStaticSwitch.h"
+#include "Materials/MaterialExpressionStaticSwitchParameter.h"
+#include "Materials/MaterialExpressionSwitch.h"
 #include "Materials/MaterialExpressionTextureBase.h"
 #include "Materials/MaterialExpressionTextureObjectParameter.h"
 #include "Materials/MaterialExpressionTextureSample.h"
+#include "Materials/MaterialExpressionTextureSampleParameter.h"
 #include "Materials/MaterialExpressionTextureSampleParameterCubeArray.h"
+#include "Materials/MaterialFunction.h"
+#include "Materials/MaterialFunctionInstance.h"
 #include "Materials/MaterialFunctionInterface.h"
 #include "Materials/MaterialInstance.h"
 #include "Materials/MaterialInterface.h"
@@ -726,47 +740,502 @@ namespace ADO_NS
 				SM.HasShadingModel(MSM_Hair);
 		}
 
-		static bool MaterialHasCubeArraySampleWithoutExplicitMip(const UMaterialInterface* Mat)
-		{
-			if (!Mat) return false;
-#if WITH_EDITORONLY_DATA
-			if (const UMaterial* BaseMat = Mat->GetMaterial())
-			{
-				// DXR closesthit (TMaterialCHS) only compiles for MD_Surface materials (RayTracingMaterialHitShaders.cpp:162).
-				if (BaseMat->MaterialDomain != MD_Surface)
-				{
-					return false;
-				}
+		using FCubeArrayCallStack = TArray<const UMaterialExpressionMaterialFunctionCall*, TInlineAllocator<4>>;
 
-				TArray<UMaterialExpressionTextureSample*> AllTexSamples;
-				BaseMat->GetAllExpressionsInMaterialAndFunctionsOfType<UMaterialExpressionTextureSample>(AllTexSamples);
-				for (const UMaterialExpressionTextureSample* TexSample : AllTexSamples)
+		struct FCubeArrayLayerContext
+		{
+			const UMaterialFunctionInterface* ActiveLayerFunc = nullptr;
+			EMaterialParameterAssociation ParamAssoc = EMaterialParameterAssociation::GlobalParameter;
+			int32 ParamIndex = INDEX_NONE;
+
+			bool operator==(const FCubeArrayLayerContext& Other) const
+			{
+				return ActiveLayerFunc == Other.ActiveLayerFunc &&
+					ParamAssoc == Other.ParamAssoc &&
+					ParamIndex == Other.ParamIndex;
+			}
+		};
+
+		struct FCubeArrayVisitKey
+		{
+			const UMaterialExpression* Expr = nullptr;
+			int32 OutputIndex = INDEX_NONE;
+			FCubeArrayLayerContext LayerCtx;
+			FCubeArrayCallStack CallStack;
+
+			bool operator==(const FCubeArrayVisitKey& Other) const
+			{
+				return Expr == Other.Expr &&
+					OutputIndex == Other.OutputIndex &&
+					LayerCtx == Other.LayerCtx &&
+					CallStack == Other.CallStack;
+			}
+		};
+
+		FORCEINLINE uint32 GetTypeHash(const FCubeArrayVisitKey& K)
+		{
+			uint32 H = HashCombine(::GetTypeHash(K.Expr), ::GetTypeHash(K.OutputIndex));
+			H = HashCombine(H, ::GetTypeHash(K.LayerCtx.ActiveLayerFunc));
+			H = HashCombine(H, ::GetTypeHash(static_cast<int32>(K.LayerCtx.ParamAssoc)));
+			H = HashCombine(H, ::GetTypeHash(K.LayerCtx.ParamIndex));
+			for (const UMaterialExpressionMaterialFunctionCall* Call : K.CallStack)
+			{
+				H = HashCombine(H, ::GetTypeHash(Call));
+			}
+			return H;
+		}
+
+		static void ResolveFunctionCallOutputs(
+			const UMaterialExpressionMaterialFunctionCall* FuncCall,
+			int32 RequestedOutputIndex,
+			TArray<const UMaterialExpressionFunctionOutput*, TInlineAllocator<4>>& OutOutputs)
+		{
+			if (!FuncCall || !FuncCall->MaterialFunction) return;
+
+			if (FuncCall->FunctionOutputs.IsValidIndex(RequestedOutputIndex))
+			{
+				const FFunctionExpressionOutput& FuncOut = FuncCall->FunctionOutputs[RequestedOutputIndex];
+				if (FuncOut.ExpressionOutput)
 				{
-					if (!TexSample || TexSample->MipValueMode != TMVM_None || TexSample->GatherMode != TGM_None)
+					OutOutputs.Add(FuncOut.ExpressionOutput);
+					return;
+				}
+				if (FuncOut.ExpressionOutputId.IsValid())
+				{
+					for (const TObjectPtr<UMaterialExpression>& Expr : FuncCall->MaterialFunction->GetExpressions())
 					{
-						continue;
-					}
-					// UMaterialExpressionTextureObjectParameter inherits from UMaterialExpressionTextureSampleParameter
-					// without emitting a Sample opcode (it outputs MCT_Texture and hides MipValueMode).
-					if (Cast<UMaterialExpressionTextureObjectParameter>(TexSample) != nullptr)
-					{
-						continue;
-					}
-					if (TexSample->TextureObject.IsConnected())
-					{
-						if (const UMaterialExpression* ObjExpr = TexSample->TextureObject.GetTracedInput().Expression)
+						if (const UMaterialExpressionFunctionOutput* Candidate = Cast<UMaterialExpressionFunctionOutput>(Expr.Get()))
 						{
-							if (const UMaterialExpressionTextureBase* TexBase = Cast<UMaterialExpressionTextureBase>(ObjExpr))
+							if (Candidate->Id == FuncOut.ExpressionOutputId)
 							{
-								if (Cast<UTextureCubeArray>(TexBase->Texture) != nullptr)
+								OutOutputs.Add(Candidate);
+								return;
+							}
+						}
+					}
+				}
+			}
+
+			// Fallback when FunctionOutputs was not populated or OutputIndex is unmapped: inspect all function outputs.
+			for (const TObjectPtr<UMaterialExpression>& Expr : FuncCall->MaterialFunction->GetExpressions())
+			{
+				if (const UMaterialExpressionFunctionOutput* Candidate = Cast<UMaterialExpressionFunctionOutput>(Expr.Get()))
+				{
+					OutOutputs.Add(Candidate);
+				}
+			}
+		}
+
+		static const FExpressionInput* ResolveFunctionCallInput(
+			const UMaterialExpressionMaterialFunctionCall* FuncCall,
+			const UMaterialExpressionFunctionInput* FuncInput)
+		{
+			if (!FuncCall || !FuncInput) return nullptr;
+			for (const FFunctionExpressionInput& Entry : FuncCall->FunctionInputs)
+			{
+				if (Entry.ExpressionInput == FuncInput ||
+					(FuncInput->Id.IsValid() && Entry.ExpressionInputId == FuncInput->Id))
+				{
+					return &Entry.Input;
+				}
+			}
+			return nullptr;
+		}
+
+		static const UTexture* FindTextureOverrideInMfiChain(
+			const UMaterialFunctionInterface* FuncInterface,
+			FName ParameterName)
+		{
+			const UMaterialFunctionInstance* CurMfi = Cast<UMaterialFunctionInstance>(FuncInterface);
+			for (int32 MfiDepth = 0; CurMfi != nullptr && MfiDepth < 16; ++MfiDepth)
+			{
+				for (const FTextureParameterValue& TPV : CurMfi->TextureParameterValues)
+				{
+					if (TPV.ParameterInfo.Name == ParameterName && TPV.ParameterValue != nullptr)
+					{
+						return TPV.ParameterValue;
+					}
+				}
+				CurMfi = Cast<UMaterialFunctionInstance>(CurMfi->Parent);
+			}
+			return nullptr;
+		}
+
+		static const UTexture* ResolveEffectiveTextureForBaseExpr(
+			const UMaterialInterface* Mat,
+			const UMaterialExpressionTextureBase* TexBase,
+			const FCubeArrayLayerContext& LayerCtx,
+			const FCubeArrayCallStack& CallStack)
+		{
+			if (!TexBase) return nullptr;
+			if (const UMaterialExpressionTextureSampleParameter* Param = Cast<UMaterialExpressionTextureSampleParameter>(TexBase))
+			{
+				if (!Param->ParameterName.IsNone())
+				{
+					// 1. MaterialInstance explicit overrides (including Layer/Blend associations) take highest priority.
+					if (Mat)
+					{
+						UTexture* OverrideTex = nullptr;
+						if (Mat->GetTextureParameterValue(
+							FHashedMaterialParameterInfo(Param->ParameterName, LayerCtx.ParamAssoc, LayerCtx.ParamIndex),
+							OverrideTex,
+							/*bOveriddenOnly=*/true) && OverrideTex != nullptr)
+						{
+							return OverrideTex;
+						}
+					}
+
+					// 2. Active Material Layer / Blend FunctionInstance is outermost relative to inner calls.
+					if (const UTexture* LayerMfiTex = FindTextureOverrideInMfiChain(LayerCtx.ActiveLayerFunc, Param->ParameterName))
+					{
+						return LayerMfiTex;
+					}
+
+					// 3. Outer MaterialFunctionInstance calls override inner calls (HLSLMaterialTranslator.cpp:5212).
+					for (int32 i = 0; i < CallStack.Num(); ++i)
+					{
+						if (const UTexture* CallMfiTex = FindTextureOverrideInMfiChain(CallStack[i]->MaterialFunction, Param->ParameterName))
+						{
+							return CallMfiTex;
+						}
+					}
+				}
+			}
+			return TexBase->Texture;
+		}
+
+		static bool DoesTextureObjectInputResolveToCubeArray(
+			const UMaterialInterface* Mat,
+			const FExpressionInput& Input,
+			const FCubeArrayLayerContext& LayerCtx,
+			const FCubeArrayCallStack& CallStack,
+			int32 Depth,
+			TSet<FCubeArrayVisitKey>& TraceVisited)
+		{
+			if (Depth > 16 || !Input.IsConnected()) return false;
+			const FExpressionInput Traced = Input.GetTracedInput();
+			const UMaterialExpression* Expr = Traced.Expression;
+			if (!Expr) return false;
+
+			const int32 KeyOutIdx = Cast<UMaterialExpressionMaterialFunctionCall>(Expr) ? Traced.OutputIndex : INDEX_NONE;
+			FCubeArrayVisitKey Key{ Expr, KeyOutIdx, LayerCtx, CallStack };
+			if (TraceVisited.Contains(Key) || TraceVisited.Num() >= 1024) return false;
+			TraceVisited.Add(Key);
+
+			if (const UMaterialExpressionTextureBase* TexBase = Cast<UMaterialExpressionTextureBase>(Expr))
+			{
+				return Cast<UTextureCubeArray>(ResolveEffectiveTextureForBaseExpr(Mat, TexBase, LayerCtx, CallStack)) != nullptr;
+			}
+
+			if (const UMaterialExpressionFunctionInput* FuncInput = Cast<UMaterialExpressionFunctionInput>(Expr))
+			{
+				if (!CallStack.IsEmpty())
+				{
+					const UMaterialExpressionMaterialFunctionCall* TopCall = CallStack.Last();
+					FCubeArrayCallStack ParentStack = CallStack;
+					ParentStack.Pop();
+					if (const FExpressionInput* CallerInput = ResolveFunctionCallInput(TopCall, FuncInput))
+					{
+						const FExpressionInput TracedCaller = CallerInput->GetTracedInput();
+						if (TracedCaller.Expression != nullptr)
+						{
+							return DoesTextureObjectInputResolveToCubeArray(Mat, TracedCaller, LayerCtx, ParentStack, Depth + 1, TraceVisited);
+						}
+					}
+				}
+				if ((CallStack.IsEmpty() || FuncInput->bUsePreviewValueAsDefault) &&
+					FuncInput->Preview.GetTracedInput().Expression != nullptr)
+				{
+					return DoesTextureObjectInputResolveToCubeArray(Mat, FuncInput->Preview, LayerCtx, CallStack, Depth + 1, TraceVisited);
+				}
+				return false;
+			}
+
+			if (const UMaterialExpressionMaterialFunctionCall* InnerCall = Cast<UMaterialExpressionMaterialFunctionCall>(Expr))
+			{
+				if (InnerCall->MaterialFunction && CallStack.Num() < 16 && !CallStack.Contains(InnerCall))
+				{
+					FCubeArrayCallStack ChildStack = CallStack;
+					ChildStack.Add(InnerCall);
+					TArray<const UMaterialExpressionFunctionOutput*, TInlineAllocator<4>> FuncOutputs;
+					ResolveFunctionCallOutputs(InnerCall, Traced.OutputIndex, FuncOutputs);
+					for (const UMaterialExpressionFunctionOutput* FuncOut : FuncOutputs)
+					{
+						if (FuncOut && FuncOut->A.IsConnected() &&
+							DoesTextureObjectInputResolveToCubeArray(Mat, FuncOut->A, LayerCtx, ChildStack, Depth + 1, TraceVisited))
+						{
+							return true;
+						}
+					}
+				}
+				return false;
+			}
+
+			// Handle compile-time switches that pass MCT_Texture objects through.
+			if (Expr->IsA<UMaterialExpressionStaticSwitch>() ||
+				Expr->IsA<UMaterialExpressionStaticSwitchParameter>() ||
+				Expr->IsA<UMaterialExpressionQualitySwitch>() ||
+				Expr->IsA<UMaterialExpressionFeatureLevelSwitch>() ||
+				Expr->IsA<UMaterialExpressionShadingPathSwitch>() ||
+				Expr->IsA<UMaterialExpressionSwitch>())
+			{
+				for (int32 InputIdx = 0; ; ++InputIdx)
+				{
+					const FExpressionInput* SubIn = Expr->GetInput(InputIdx);
+					if (!SubIn) break;
+					if (SubIn->IsConnected() &&
+						DoesTextureObjectInputResolveToCubeArray(Mat, *SubIn, LayerCtx, CallStack, Depth + 1, TraceVisited))
+					{
+						return true;
+					}
+				}
+			}
+
+			return false;
+		}
+
+		static bool WalkReachableExpressionsForCubeArrayBug(
+			const UMaterialInterface* Mat,
+			const UMaterialExpression* Expr,
+			int32 RequestedOutputIndex,
+			const FCubeArrayLayerContext& LayerCtx,
+			const FCubeArrayCallStack& CallStack,
+			int32 Depth,
+			TSet<FCubeArrayVisitKey>& Visited)
+		{
+			if (!Expr || Depth > 64 || Visited.Num() >= 8192) return false;
+
+			const int32 KeyOutIdx = Cast<UMaterialExpressionMaterialFunctionCall>(Expr) ? RequestedOutputIndex : INDEX_NONE;
+			FCubeArrayVisitKey Key{ Expr, KeyOutIdx, LayerCtx, CallStack };
+			if (Visited.Contains(Key)) return false;
+			Visited.Add(Key);
+
+			if (const UMaterialExpressionTextureSample* TexSample = Cast<UMaterialExpressionTextureSample>(Expr))
+			{
+				// UMaterialExpressionTextureObjectParameter inherits from UMaterialExpressionTextureSampleParameter
+				// without emitting a Sample opcode (it outputs MCT_Texture and hides MipValueMode).
+				if (TexSample->MipValueMode == TMVM_None &&
+					TexSample->GatherMode == TGM_None &&
+					Cast<UMaterialExpressionTextureObjectParameter>(TexSample) == nullptr)
+				{
+					if (TexSample->TextureObject.GetTracedInput().Expression != nullptr)
+					{
+						TSet<FCubeArrayVisitKey> TraceVisited;
+						if (DoesTextureObjectInputResolveToCubeArray(Mat, TexSample->TextureObject, LayerCtx, CallStack, 0, TraceVisited))
+						{
+							return true;
+						}
+					}
+					else
+					{
+						const UTexture* EffectiveTex = ResolveEffectiveTextureForBaseExpr(Mat, TexSample, LayerCtx, CallStack);
+						if (Cast<UMaterialExpressionTextureSampleParameterCubeArray>(TexSample) != nullptr ||
+							Cast<UTextureCubeArray>(EffectiveTex) != nullptr)
+						{
+							return true;
+						}
+					}
+				}
+			}
+
+			if (const UMaterialExpressionMaterialFunctionCall* FuncCall = Cast<UMaterialExpressionMaterialFunctionCall>(Expr))
+			{
+				if (FuncCall->MaterialFunction && CallStack.Num() < 16 && !CallStack.Contains(FuncCall))
+				{
+					FCubeArrayCallStack ChildStack = CallStack;
+					ChildStack.Add(FuncCall);
+					TArray<const UMaterialExpressionFunctionOutput*, TInlineAllocator<4>> FuncOutputs;
+					ResolveFunctionCallOutputs(FuncCall, RequestedOutputIndex, FuncOutputs);
+					for (const UMaterialExpressionFunctionOutput* FuncOut : FuncOutputs)
+					{
+						if (FuncOut && FuncOut->A.IsConnected())
+						{
+							const FExpressionInput Traced = FuncOut->A.GetTracedInput();
+							if (WalkReachableExpressionsForCubeArrayBug(Mat, Traced.Expression, Traced.OutputIndex, LayerCtx, ChildStack, Depth + 1, Visited))
+							{
+								return true;
+							}
+						}
+					}
+				}
+				// Only caller inputs actually consumed by reachable FunctionInput nodes inside the function are walked.
+				return false;
+			}
+
+			if (const UMaterialExpressionFunctionInput* FuncInput = Cast<UMaterialExpressionFunctionInput>(Expr))
+			{
+				if (!CallStack.IsEmpty())
+				{
+					const UMaterialExpressionMaterialFunctionCall* TopCall = CallStack.Last();
+					FCubeArrayCallStack ParentStack = CallStack;
+					ParentStack.Pop();
+					if (const FExpressionInput* CallerInput = ResolveFunctionCallInput(TopCall, FuncInput))
+					{
+						const FExpressionInput TracedCaller = CallerInput->GetTracedInput();
+						if (TracedCaller.Expression != nullptr)
+						{
+							return WalkReachableExpressionsForCubeArrayBug(Mat, TracedCaller.Expression, TracedCaller.OutputIndex, LayerCtx, ParentStack, Depth + 1, Visited);
+						}
+					}
+				}
+				if ((CallStack.IsEmpty() || FuncInput->bUsePreviewValueAsDefault) &&
+					FuncInput->Preview.GetTracedInput().Expression != nullptr)
+				{
+					const FExpressionInput Traced = FuncInput->Preview.GetTracedInput();
+					return WalkReachableExpressionsForCubeArrayBug(Mat, Traced.Expression, Traced.OutputIndex, LayerCtx, CallStack, Depth + 1, Visited);
+				}
+				return false;
+			}
+
+			if (const UMaterialExpressionMaterialAttributeLayers* LayersExpr = Cast<UMaterialExpressionMaterialAttributeLayers>(Expr))
+			{
+				if (LayersExpr->Input.IsConnected())
+				{
+					const FExpressionInput Traced = LayersExpr->Input.GetTracedInput();
+					if (WalkReachableExpressionsForCubeArrayBug(Mat, Traced.Expression, Traced.OutputIndex, LayerCtx, CallStack, Depth + 1, Visited))
+					{
+						return true;
+					}
+				}
+				FMaterialLayersFunctions LayersData;
+				const bool bHasInstanceLayers = Mat && Mat->GetMaterialLayers(LayersData);
+				const TArray<bool>& LayerStates = bHasInstanceLayers
+					? LayersData.EditorOnly.LayerStates
+					: LayersExpr->GetLayerStates();
+				auto WalkLayerFunction = [&](
+					const UMaterialFunctionInterface* LayerFunc,
+					EMaterialParameterAssociation Assoc,
+					int32 AssocIdx) -> bool
+				{
+					if (!LayerFunc) return false;
+					FCubeArrayLayerContext SubLayerCtx{ LayerFunc, Assoc, AssocIdx };
+					FCubeArrayCallStack EmptyStack;
+					for (const TObjectPtr<UMaterialExpression>& LayerExpr : LayerFunc->GetExpressions())
+					{
+						if (const UMaterialExpressionFunctionOutput* FuncOut = Cast<UMaterialExpressionFunctionOutput>(LayerExpr.Get()))
+						{
+							if (FuncOut->A.IsConnected())
+							{
+								const FExpressionInput Traced = FuncOut->A.GetTracedInput();
+								if (WalkReachableExpressionsForCubeArrayBug(Mat, Traced.Expression, Traced.OutputIndex, SubLayerCtx, EmptyStack, Depth + 1, Visited))
 								{
 									return true;
 								}
 							}
 						}
 					}
-					else if (Cast<UMaterialExpressionTextureSampleParameterCubeArray>(TexSample) != nullptr ||
-						Cast<UTextureCubeArray>(TexSample->Texture) != nullptr)
+					return false;
+				};
+				if (bHasInstanceLayers)
+				{
+					for (int32 LayerIdx = 0; LayerIdx < LayersData.Layers.Num(); ++LayerIdx)
+					{
+						if (LayerStates.IsValidIndex(LayerIdx) && !LayerStates[LayerIdx]) continue;
+						if (WalkLayerFunction(LayersData.Layers[LayerIdx].Get(), EMaterialParameterAssociation::LayerParameter, LayerIdx)) return true;
+					}
+					for (int32 BlendIdx = 0; BlendIdx < LayersData.Blends.Num(); ++BlendIdx)
+					{
+						if (LayerStates.IsValidIndex(BlendIdx + 1) && !LayerStates[BlendIdx + 1]) continue;
+						if (WalkLayerFunction(LayersData.Blends[BlendIdx].Get(), EMaterialParameterAssociation::BlendParameter, BlendIdx)) return true;
+					}
+				}
+				else
+				{
+					const TArray<UMaterialFunctionInterface*>& DefLayers = LayersExpr->GetLayers();
+					for (int32 LayerIdx = 0; LayerIdx < DefLayers.Num(); ++LayerIdx)
+					{
+						if (LayerStates.IsValidIndex(LayerIdx) && !LayerStates[LayerIdx]) continue;
+						if (WalkLayerFunction(DefLayers[LayerIdx], EMaterialParameterAssociation::LayerParameter, LayerIdx)) return true;
+					}
+					const TArray<UMaterialFunctionInterface*>& DefBlends = LayersExpr->GetBlends();
+					for (int32 BlendIdx = 0; BlendIdx < DefBlends.Num(); ++BlendIdx)
+					{
+						if (LayerStates.IsValidIndex(BlendIdx + 1) && !LayerStates[BlendIdx + 1]) continue;
+						if (WalkLayerFunction(DefBlends[BlendIdx], EMaterialParameterAssociation::BlendParameter, BlendIdx)) return true;
+					}
+				}
+				return false;
+			}
+
+			for (int32 InputIdx = 0; ; ++InputIdx)
+			{
+				const FExpressionInput* SubIn = Expr->GetInput(InputIdx);
+				if (!SubIn) break;
+				if (SubIn->IsConnected())
+				{
+					const FExpressionInput Traced = SubIn->GetTracedInput();
+					if (WalkReachableExpressionsForCubeArrayBug(Mat, Traced.Expression, Traced.OutputIndex, LayerCtx, CallStack, Depth + 1, Visited))
+					{
+						return true;
+					}
+				}
+			}
+
+			return false;
+		}
+
+		static bool MaterialHasCubeArraySampleWithoutExplicitMip(const UMaterialInterface* Mat)
+		{
+			if (!Mat) return false;
+#if WITH_EDITOR
+			if (UMaterial* BaseMat = const_cast<UMaterial*>(Mat->GetMaterial()))
+			{
+				// DXR closesthit (TMaterialCHS) only compiles for MD_Surface materials (RayTracingMaterialHitShaders.cpp:162).
+				if (BaseMat->MaterialDomain != MD_Surface)
+				{
+					return false;
+				}
+				// UMaterial::GetExpressionInputForProperty dereferences GetEditorOnlyData() without a null check.
+				if (!BaseMat->GetEditorOnlyData())
+				{
+					return false;
+				}
+
+				// Walk only expressions reachable from active compiled material outputs (including MaterialAttributes,
+				// Substrate FrontMaterial, and CustomOutputs), preserving the live MaterialFunctionCall stack so
+				// TextureObject pins supplied across function boundaries are resolved accurately and unused nodes are ignored.
+				TSet<FCubeArrayVisitKey> Visited;
+				FCubeArrayLayerContext RootLayerCtx;
+				FCubeArrayCallStack RootStack;
+				if (BaseMat->bUseMaterialAttributes)
+				{
+					if (const FExpressionInput* AttrIn = BaseMat->GetExpressionInputForProperty(MP_MaterialAttributes))
+					{
+						if (AttrIn->IsConnected())
+						{
+							const FExpressionInput Traced = AttrIn->GetTracedInput();
+							if (WalkReachableExpressionsForCubeArrayBug(Mat, Traced.Expression, Traced.OutputIndex, RootLayerCtx, RootStack, 0, Visited))
+							{
+								return true;
+							}
+						}
+					}
+				}
+				else
+				{
+					for (int32 MPIdx = 0; MPIdx < MP_MAX; ++MPIdx)
+					{
+						const EMaterialProperty Prop = static_cast<EMaterialProperty>(MPIdx);
+						if (Prop == MP_MaterialAttributes) continue;
+						if (const FExpressionInput* PropIn = BaseMat->GetExpressionInputForProperty(Prop))
+						{
+							if (PropIn->IsConnected())
+							{
+								const FExpressionInput Traced = PropIn->GetTracedInput();
+								if (WalkReachableExpressionsForCubeArrayBug(Mat, Traced.Expression, Traced.OutputIndex, RootLayerCtx, RootStack, 0, Visited))
+								{
+									return true;
+								}
+							}
+						}
+					}
+				}
+
+				TArray<UMaterialExpressionCustomOutput*> CustomOutputs;
+				BaseMat->GetAllCustomOutputExpressions(CustomOutputs);
+				for (const UMaterialExpressionCustomOutput* CustomOut : CustomOutputs)
+				{
+					if (WalkReachableExpressionsForCubeArrayBug(Mat, CustomOut, INDEX_NONE, RootLayerCtx, RootStack, 0, Visited))
 					{
 						return true;
 					}
@@ -846,7 +1315,7 @@ namespace ADO_NS
 		const bool bAoUseHistory = LumenHazardsDetail::GetCVarIntOrDefault(TEXT("r.AOUseHistory"), 1) != 0;
 		const int32 AoQuality = LumenHazardsDetail::GetCVarIntOrDefault(TEXT("r.AOQuality"), 2);
 		const bool bAllowStaticLighting = LumenHazardsDetail::GetCVarIntOrDefault(TEXT("r.AllowStaticLighting"), 1) != 0;
-		const bool bLocalExposureEnabled = LumenHazardsDetail::GetCVarIntOrDefault(TEXT("r.LocalExposure"), 1) != 0;
+		const bool bLocalExposureEnabled = LumenHazardsDetail::GetCVarIntOrDefault(TEXT("r.LocalExposure"), 1) > 0;
 		const bool bDefaultAutoExposureEnabled = LumenHazardsDetail::GetCVarIntOrDefault(TEXT("r.DefaultFeature.AutoExposure"), 1) != 0;
 		const int32 DefaultAutoExposureMethod = LumenHazardsDetail::GetCVarIntOrDefault(TEXT("r.DefaultFeature.AutoExposure.Method"), 0);
 		const float DefaultLocalExposureShadowContrast = FMath::Clamp(
@@ -1121,12 +1590,16 @@ namespace ADO_NS
 				// 1. UE-313528: Nanite + Lumen Card Sharing + Custom Primitive Data
 				if (bIsNanite && Report.bLumenCardSharingActive && LumenHazardsDetail::IsMaterialAffectedByCardSharingCpdBug(Mat))
 				{
-					// Cross-check live SceneProxy when present: if upstream UE-313528 PR is already patched in the engine,
+					// Cross-check live Nanite SceneProxy when present: if upstream UE-313528 PR is already patched in the engine,
 					// SceneProxy->IsCompatibleWithLumenCardSharing() will be false and we won't false-positive!
+					// Ignore temporary non-Nanite fallback proxies (where bCompatibleWithLumenCardSharing is always false).
 					bool bProxyConfirmsCollision = true;
 					if (const FPrimitiveSceneProxy* Proxy = P->GetSceneProxy())
 					{
-						bProxyConfirmsCollision = Proxy->IsCompatibleWithLumenCardSharing();
+						if (Proxy->IsNaniteMesh())
+						{
+							bProxyConfirmsCollision = Proxy->IsCompatibleWithLumenCardSharing();
+						}
 					}
 					if (bProxyConfirmsCollision)
 					{
