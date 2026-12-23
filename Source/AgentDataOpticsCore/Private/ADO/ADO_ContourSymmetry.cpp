@@ -659,9 +659,11 @@ namespace ADO_NS
 				int32 IntersectFg = 0;
 				double CentroidX = (static_cast<double>(SafeRes) - 1.0) * 0.5;
 
-				// Center CentroidX continuously on foreground X centroid (avoids 1px rounding shift on even resolutions!)
+				// Center CentroidX on the projected skeletal midline (clavicle/pelvis) when available so
+				// asymmetric limbs/drape do not shift the 2D bilateral mirror plane; fallback to foreground X centroid.
 				double SumX = 0.0;
 				int32 CntX = 0;
+				int32 GlobalMinFgX = SafeRes, GlobalMaxFgX = -1;
 				const FVector FrontCamRight = FRotationMatrix(FrontCamRot).GetScaledAxis(EAxis::Y).GetSafeNormal();
 				const FVector MirrorNormalAxis = FrontCamRight.IsNearlyZero() ? LateralAxis : FrontCamRight;
 
@@ -673,6 +675,8 @@ namespace ADO_NS
 						{
 							SumX += static_cast<double>(x);
 							++CntX;
+							GlobalMinFgX = FMath::Min(GlobalMinFgX, x);
+							GlobalMaxFgX = FMath::Max(GlobalMaxFgX, x);
 						}
 					}
 				}
@@ -680,16 +684,50 @@ namespace ADO_NS
 				{
 					CentroidX = FMath::Clamp(SumX / static_cast<double>(CntX), 1.0, static_cast<double>(SafeRes) - 2.0);
 				}
+				if ((bHasClavicleMid || bHasPelvisBone) && GlobalMaxFgX > GlobalMinFgX)
+				{
+					const FVector SkelMidW = (bHasClavicleMid && bHasPelvisBone)
+						? (0.5 * (ClavicleMidWorld + PelvisWorldLocation))
+						: (bHasClavicleMid ? ClavicleMidWorld : PelvisWorldLocation);
+					const double HalfOrthoX = FMath::Max(static_cast<double>(OrthoWidth) * 0.5, 1.0e-4);
+					const double UNdc = FVector::DotProduct(SkelMidW - Center, MirrorNormalAxis) / HalfOrthoX;
+					const double SkelPixX = (UNdc * 0.5 + 0.5) * static_cast<double>(SafeRes) - 0.5;
+					if (FMath::IsFinite(SkelPixX) &&
+						SkelPixX >= static_cast<double>(GlobalMinFgX) &&
+						SkelPixX <= static_cast<double>(GlobalMaxFgX))
+					{
+						CentroidX = FMath::Clamp(SkelPixX, 1.0, static_cast<double>(SafeRes) - 2.0);
+					}
+				}
 				// Exact integer involution (MirrorX = TwoCentroidInt - x) guarantees no centerline column is ever skipped!
 				const int32 TwoCentroidInt = FMath::RoundToInt32(2.0 * CentroidX);
 				const int32 MaxLeftX = TwoCentroidInt / 2;
 
+				// Restrict vertical single-ring weight-cliff check to the interior torso band (excludes chin/nose/collar/cuff/hem overhangs)
+				int32 CliffMinRow = FMath::Clamp(MinFgRow + FMath::RoundToInt32(FgSpanRows * 0.18f), 3, SafeRes - 4);
+				int32 CliffMaxRow = FMath::Clamp(MinFgRow + FMath::RoundToInt32(FgSpanRows * 0.55f), CliffMinRow, SafeRes - 4);
+				if (bHasClavicleMid && bHasPelvisBone && ClavicleMidWorld.Z > PelvisWorldLocation.Z + 5.0)
+				{
+					const double HalfOrthoZ = FMath::Max(static_cast<double>(OrthoWidth) * 0.5, 1.0e-4);
+					const double TorsoSpanZ = ClavicleMidWorld.Z - PelvisWorldLocation.Z;
+					const double TopZ = ClavicleMidWorld.Z - TorsoSpanZ * 0.08;
+					const double BotZ = PelvisWorldLocation.Z + TorsoSpanZ * 0.08;
+					const int32 RowTop = FMath::RoundToInt32((0.5 - ((TopZ - Center.Z) / HalfOrthoZ) * 0.5) * static_cast<double>(SafeRes) - 0.5);
+					const int32 RowBot = FMath::RoundToInt32((0.5 - ((BotZ - Center.Z) / HalfOrthoZ) * 0.5) * static_cast<double>(SafeRes) - 0.5);
+					if (RowBot > RowTop + 4)
+					{
+						CliffMinRow = FMath::Clamp(RowTop, FMath::Max(MinFgRow + 3, 3), SafeRes - 4);
+						CliffMaxRow = FMath::Clamp(RowBot, CliffMinRow, FMath::Min(MaxFgRow - 3, SafeRes - 4));
+					}
+				}
+
 				for (int32 y = MinFgRow; y <= MaxFgRow; ++y)
 				{
-					// Vertical weight-cliff check on front-facing interior torso pixels (ignores grazing silhouettes & limb occlusions >= 45 mm)
-					if (y >= 3 && y < SafeRes - 3)
+					// Vertical weight-cliff check on front-facing interior torso pixels with normal continuity
+					// (ignores grazing silhouettes, anatomical overhangs such as chin/underbust/collar/hem where normals flip, and limb occlusions >= 45 mm)
+					if (y >= CliffMinRow && y <= CliffMaxRow)
 					{
-						for (int32 x = 2; x < SafeRes - 2; ++x)
+						for (int32 x = 4; x < SafeRes - 4; ++x)
 						{
 							const int32 PIdx = y * SafeRes + x;
 							const float D = FrontAov.DepthPixels[PIdx].R;
@@ -698,13 +736,15 @@ namespace ADO_NS
 							const float DDn = FrontAov.DepthPixels[(y + 1) * SafeRes + x].R;
 							const float DUp3 = FrontAov.DepthPixels[(y - 3) * SafeRes + x].R;
 							const float DDn3 = FrontAov.DepthPixels[(y + 3) * SafeRes + x].R;
-							const float DLf2 = FrontAov.DepthPixels[y * SafeRes + (x - 2)].R;
-							const float DRt2 = FrontAov.DepthPixels[y * SafeRes + (x + 2)].R;
-							if (IsValidFg(DUp) && IsValidFg(DDn) && IsValidFg(DUp3) && IsValidFg(DDn3) && IsValidFg(DLf2) && IsValidFg(DRt2))
+							const float DLf4 = FrontAov.DepthPixels[y * SafeRes + (x - 4)].R;
+							const float DRt4 = FrontAov.DepthPixels[y * SafeRes + (x + 4)].R;
+							if (IsValidFg(DUp) && IsValidFg(DDn) && IsValidFg(DUp3) && IsValidFg(DDn3) && IsValidFg(DLf4) && IsValidFg(DRt4))
 							{
 								const FVector CurN = FVector(FrontAov.NormalPixels[PIdx].R, FrontAov.NormalPixels[PIdx].G, FrontAov.NormalPixels[PIdx].B).GetSafeNormal();
 								const FVector UpN = FVector(FrontAov.NormalPixels[(y - 1) * SafeRes + x].R, FrontAov.NormalPixels[(y - 1) * SafeRes + x].G, FrontAov.NormalPixels[(y - 1) * SafeRes + x].B).GetSafeNormal();
-								if (FVector::DotProduct(CurN, ForwardAxis) > 0.35 && FVector::DotProduct(UpN, ForwardAxis) > 0.35)
+								if (FVector::DotProduct(CurN, ForwardAxis) > 0.35 &&
+									FVector::DotProduct(UpN, ForwardAxis) > 0.35 &&
+									FVector::DotProduct(CurN, UpN) > 0.70)
 								{
 									const float StepMm = FMath::Abs(D - DUp) * 10.0f;
 									if (StepMm < 45.0f)
@@ -898,9 +938,13 @@ namespace ADO_NS
 						Band.DetectedProminentPeakCount = PeakCols.Num();
 
 						const int32 BandMidX = (TorsoMinX + TorsoMaxX) / 2;
+						// Exclude the central sternum corridor when finding lateral left/right bust peaks so a wide
+						// smooth central sternum ridge cannot act as its own left/right peak and mask CentralValleyDepthMm.
+						const int32 MaxExclusion = FMath::Max(1, FMath::Min(BandMidX - CoreMinX, CoreMaxX - BandMidX));
+						const int32 CentralExclusion = FMath::Min(FMath::Max(3, FMath::RoundToInt32(SpanW * 0.12f)), MaxExclusion);
 						float LeftPeakVal = -1.0e9f, RightPeakVal = -1.0e9f;
-						for (int32 x = CoreMinX; x < BandMidX; ++x) if (ValidCol[x]) LeftPeakVal = FMath::Max(LeftPeakVal, Smooth[x]);
-						for (int32 x = BandMidX + 1; x <= CoreMaxX; ++x) if (ValidCol[x]) RightPeakVal = FMath::Max(RightPeakVal, Smooth[x]);
+						for (int32 x = CoreMinX; x <= BandMidX - CentralExclusion; ++x) if (ValidCol[x]) LeftPeakVal = FMath::Max(LeftPeakVal, Smooth[x]);
+						for (int32 x = BandMidX + CentralExclusion; x <= CoreMaxX; ++x) if (ValidCol[x]) RightPeakVal = FMath::Max(RightPeakVal, Smooth[x]);
 						if (ValidCol[BandMidX] && LeftPeakVal > -1.0e8f && RightPeakVal > -1.0e8f)
 						{
 							Band.CentralValleyDepthMm = FMath::Min(LeftPeakVal, RightPeakVal) - Smooth[BandMidX];
@@ -930,12 +974,40 @@ namespace ADO_NS
 							else if (Band.CentralValleyDepthMm < -2.0f && PeakCols.Num() >= 1)
 							{
 								const int32 CentralTol = FMath::Max(3, FMath::RoundToInt32(SpanW * 0.12f));
+								bool bHasCentralPeak = false;
 								for (int32 PX : PeakCols)
 								{
 									if (FMath::Abs(PX - BandMidX) <= CentralTol)
 									{
-										Band.bCentralRidgeAnomaly = true;
+										bHasCentralPeak = true;
 										break;
+									}
+								}
+								if (bHasCentralPeak && ValidCol[BandMidX])
+								{
+									// Scale- & aspect-invariant ellipse test: for ANY smooth circular/elliptical cylinder or barrel chest
+									// y(x) = B*sqrt(1-(x/A)^2), (Y0 - Y(0.24A)) / (Y0 - Y(0.60A)) == 0.1461 identically (0.1600 for a parabola).
+									// A localized central sternum ridge concentrates drop near x=0, yielding ratio > 0.23.
+									const int32 D1 = CentralExclusion;
+									const int32 D2 = FMath::Min(FMath::Max(D1 + 2, FMath::RoundToInt32(SpanW * 0.30f)), FMath::Min(BandMidX - TorsoMinX, TorsoMaxX - BandMidX));
+									if (D2 > D1 &&
+										BandMidX - D2 >= 0 && BandMidX + D2 < SafeRes &&
+										ValidCol[BandMidX - D1] && ValidCol[BandMidX + D1] &&
+										ValidCol[BandMidX - D2] && ValidCol[BandMidX + D2])
+									{
+										const float Y0 = Smooth[BandMidX];
+										const float Y1 = 0.5f * (Smooth[BandMidX - D1] + Smooth[BandMidX + D1]);
+										const float Y2 = 0.5f * (Smooth[BandMidX - D2] + Smooth[BandMidX + D2]);
+										const float DropInner = Y0 - Y1;
+										const float DropOuter = Y0 - Y2;
+										if (DropInner > 1.5f && (DropOuter <= 1.0f || (DropInner / FMath::Max(DropOuter, 1.0e-3f)) > 0.23f))
+										{
+											Band.bCentralRidgeAnomaly = true;
+										}
+									}
+									else
+									{
+										Band.bCentralRidgeAnomaly = true;
 									}
 								}
 							}

@@ -10,7 +10,10 @@
 #include "Components/SkeletalMeshComponent.h"
 #include "Components/SkinnedMeshComponent.h"
 #include "Components/StaticMeshComponent.h"
+#include "Engine/EngineTypes.h"
 #include "GameFramework/Actor.h"
+#include "MaterialShared.h"
+#include "Materials/MaterialInterface.h"
 #include "Misc/Paths.h"
 #include "UObject/GCObjectScopeGuard.h"
 
@@ -41,6 +44,133 @@ namespace ADO_NS
 			}
 			return false;
 		}
+
+		static bool DoesComponentUseTranslucentMaterial(const UPrimitiveComponent* Prim)
+		{
+			if (!Prim) return false;
+			const int32 NumMats = Prim->GetNumMaterials();
+			for (int32 i = 0; i < NumMats; ++i)
+			{
+				if (const UMaterialInterface* Mat = Prim->GetMaterial(i))
+				{
+					if (IsTranslucentBlendMode(Mat->GetBlendMode()))
+					{
+						return true;
+					}
+				}
+			}
+			return false;
+		}
+
+		// Rasterize TRUE unflipped geometric triangle face normals for an outer garment into an orthographic view grid.
+		// Because UE 5.9's TwoSided base pass flips G-Buffer backface normals toward the camera (TwoSidedSign),
+		// G-Buffer normals alone cannot distinguish a front-facing shell being poked through from the INSIDE of a
+		// garment's rear wall seen through an intentional opening (V-neck, armhole, cuff, skirt hem).
+		// Output: OutFaceNormals[Idx] = nearest triangle's unflipped outward geometric normal (ZeroVector if background).
+		static void RasterizeUnflippedGeoNormalsOrtho(
+			const FActualGpuMeshReadbackData* Mesh,
+			const FVector& CamLoc,
+			const FRotator& CamRot,
+			float OrthoWidth,
+			int32 Res,
+			TArray<FVector3f>& OutFaceNormals)
+		{
+			const int32 TotalPx = Res * Res;
+			OutFaceNormals.Init(FVector3f::ZeroVector, TotalPx);
+			if (!Mesh || Mesh->WorldPositions.Num() == 0 || Mesh->Indices.Num() < 3 || Res <= 0)
+			{
+				return;
+			}
+
+			TArray<float> BestDepth;
+			BestDepth.Init(1.0e8f, TotalPx);
+
+			const FRotationMatrix CamBasis(CamRot);
+			const FVector CamFwd = CamBasis.GetScaledAxis(EAxis::X);
+			const FVector CamRight = CamBasis.GetScaledAxis(EAxis::Y);
+			const FVector CamUp = CamBasis.GetScaledAxis(EAxis::Z);
+			const double HalfOrtho = FMath::Max(static_cast<double>(OrthoWidth) * 0.5, 1.0e-4);
+			const double MaxCoord = static_cast<double>(Res - 1);
+
+			for (int32 t = 0; t + 2 < Mesh->Indices.Num(); t += 3)
+			{
+				const int32 I0 = static_cast<int32>(Mesh->Indices[t]);
+				const int32 I1 = static_cast<int32>(Mesh->Indices[t + 1]);
+				const int32 I2 = static_cast<int32>(Mesh->Indices[t + 2]);
+				if (!Mesh->WorldPositions.IsValidIndex(I0) || !Mesh->WorldPositions.IsValidIndex(I1) || !Mesh->WorldPositions.IsValidIndex(I2)) continue;
+				if ((Mesh->ValidSectionVertexMask.IsValidIndex(I0) && !Mesh->ValidSectionVertexMask[I0]) ||
+					(Mesh->ValidSectionVertexMask.IsValidIndex(I1) && !Mesh->ValidSectionVertexMask[I1]) ||
+					(Mesh->ValidSectionVertexMask.IsValidIndex(I2) && !Mesh->ValidSectionVertexMask[I2])) continue;
+
+				const FVector& P0 = Mesh->WorldPositions[I0];
+				const FVector& P1 = Mesh->WorldPositions[I1];
+				const FVector& P2 = Mesh->WorldPositions[I2];
+				if (P0.ContainsNaN() || P1.ContainsNaN() || P2.ContainsNaN()) continue;
+
+				// UE left-handed CW outward geometric normal (never flipped by TwoSidedSign!)
+				FVector GeoN = FVector::CrossProduct(P2 - P0, P1 - P0);
+				if (!GeoN.Normalize()) continue;
+				// Align with authored/readback vertex normals only if winding was inverted on import
+				if (Mesh->WorldNormals.IsValidIndex(I0) && Mesh->WorldNormals.IsValidIndex(I1) && Mesh->WorldNormals.IsValidIndex(I2))
+				{
+					const FVector AvgVN = Mesh->WorldNormals[I0] + Mesh->WorldNormals[I1] + Mesh->WorldNormals[I2];
+					if (!AvgVN.ContainsNaN() && FVector::DotProduct(GeoN, AvgVN) < 0.0)
+					{
+						GeoN = -GeoN;
+					}
+				}
+				const FVector3f GeoN3f(GeoN);
+
+				auto ProjectVert = [&](const FVector& P, double& OutX, double& OutY, double& OutD) -> bool
+				{
+					const FVector Rel = P - CamLoc;
+					OutD = FVector::DotProduct(Rel, CamFwd);
+					if (!FMath::IsFinite(OutD) || OutD <= 0.5) return false;
+					const double UNdc = FVector::DotProduct(Rel, CamRight) / HalfOrtho;
+					const double VNdc = FVector::DotProduct(Rel, CamUp) / HalfOrtho;
+					OutX = (UNdc * 0.5 + 0.5) * static_cast<double>(Res) - 0.5;
+					OutY = (0.5 - VNdc * 0.5) * static_cast<double>(Res) - 0.5;
+					return FMath::IsFinite(OutX) && FMath::IsFinite(OutY);
+				};
+
+				double X0, Y0, D0, X1, Y1, D1, X2, Y2, D2;
+				if (!ProjectVert(P0, X0, Y0, D0) || !ProjectVert(P1, X1, Y1, D1) || !ProjectVert(P2, X2, Y2, D2)) continue;
+
+				const double Area = (X1 - X0) * (Y2 - Y0) - (Y1 - Y0) * (X2 - X0);
+				if (!FMath::IsFinite(Area) || FMath::Abs(Area) < 1.0e-5) continue;
+				const double InvArea = 1.0 / Area;
+
+				const double MinXd = FMath::Min3(X0, X1, X2);
+				const double MaxXd = FMath::Max3(X0, X1, X2);
+				const double MinYd = FMath::Min3(Y0, Y1, Y2);
+				const double MaxYd = FMath::Max3(Y0, Y1, Y2);
+				if (MaxXd < 0.0 || MinXd > MaxCoord || MaxYd < 0.0 || MinYd > MaxCoord) continue;
+
+				const int32 MinX = FMath::FloorToInt32(FMath::Clamp(MinXd, 0.0, MaxCoord));
+				const int32 MaxX = FMath::CeilToInt32(FMath::Clamp(MaxXd, 0.0, MaxCoord));
+				const int32 MinY = FMath::FloorToInt32(FMath::Clamp(MinYd, 0.0, MaxCoord));
+				const int32 MaxY = FMath::CeilToInt32(FMath::Clamp(MaxYd, 0.0, MaxCoord));
+
+				for (int32 Py = MinY; Py <= MaxY; ++Py)
+				{
+					for (int32 Px = MinX; Px <= MaxX; ++Px)
+					{
+						const double W0 = ((X1 - Px) * (Y2 - Py) - (Y1 - Py) * (X2 - Px)) * InvArea;
+						const double W1 = ((X2 - Px) * (Y0 - Py) - (Y2 - Py) * (X0 - Px)) * InvArea;
+						const double W2 = 1.0 - W0 - W1;
+						if (W0 < -1.0e-4 || W1 < -1.0e-4 || W2 < -1.0e-4) continue;
+						const float DepthCm = static_cast<float>(W0 * D0 + W1 * D1 + W2 * D2);
+						if (!FMath::IsFinite(DepthCm) || DepthCm <= 0.5f) continue;
+						const int32 PIdx = Py * Res + Px;
+						if (DepthCm < BestDepth[PIdx])
+						{
+							BestDepth[PIdx] = DepthCm;
+							OutFaceNormals[PIdx] = GeoN3f;
+						}
+					}
+				}
+			}
+		}
 	}
 
 	FActorMultiComponentReport RunActorMultiComponentDataOptics(
@@ -70,6 +200,7 @@ namespace ADO_NS
 		for (UPrimitiveComponent* Prim : AllPrims)
 		{
 			if (!Prim || !Prim->IsRegistered() || !static_cast<const USceneComponent*>(Prim)->IsVisible()) continue;
+			if (Prim->bHiddenInSceneCapture || !Prim->bRenderInMainPass) continue;
 			if (Prim->ComponentHasTag(TEXT("ADO_Ignore")) || Prim->ComponentHasTag(TEXT("PP_Internal_IKRetargetSource"))) continue;
 			if (MultiComponentInternal::IsIsmPoolManagedComponent(Prim)) continue;
 			bool bSupported = (Cast<USkinnedMeshComponent>(Prim) != nullptr)
@@ -208,9 +339,12 @@ namespace ADO_NS
 
 		TArray<int32> LayerRanks;
 		LayerRanks.SetNum(VisibleComps.Num());
+		TArray<bool> CompUsesTranslucent;
+		CompUsesTranslucent.SetNum(VisibleComps.Num());
 		for (int32 i = 0; i < VisibleComps.Num(); ++i)
 		{
 			LayerRanks[i] = ClassifyComponentLayerRank(VisibleComps[i]);
+			CompUsesTranslucent[i] = MultiComponentInternal::DoesComponentUseTranslucentMaterial(VisibleComps[i]);
 		}
 
 		TMap<TPair<int32, int32>, FLayerPairMetric> PairMetricMap;
@@ -243,19 +377,60 @@ namespace ADO_NS
 			FAovFrame CompAllAov;
 			TArray<FAovFrame> PerCompAov;
 			PerCompAov.SetNum(VisibleComps.Num());
+			const int32 TotalPx = SafeRes * SafeRes;
+			const float MaxValidDepth = CamDist + MaxSpan * 2.0f;
+			auto IsValidFgDepth = [MaxValidDepth](float D) -> bool
+			{
+				return FMath::IsFinite(D) && D > 0.5f && D < MaxValidDepth;
+			};
 
 			if (Session.HasHardwareRhi())
 			{
-				Session.CaptureAovFrame(VisibleComps, CamLoc, CamRot, /*bOrtho=*/true, OrthoWidth, /*bBase=*/(vIdx == 0), /*bHdr=*/(vIdx == 0 && !OptionalDiagnosticStripPngPath.IsEmpty()), CompAllAov);
+				// Only capture composite CompAllAov on view 0; off-axis worst views are recaptured with BaseColor+HDR below!
+				if (vIdx == 0)
+				{
+					Session.CaptureAovFrame(VisibleComps, CamLoc, CamRot, /*bOrtho=*/true, OrthoWidth, /*bBase=*/true, /*bHdr=*/!OptionalDiagnosticStripPngPath.IsEmpty(), CompAllAov);
+				}
 				for (int32 c = 0; c < VisibleComps.Num(); ++c)
 				{
-					TArray<UPrimitiveComponent*> Single = { VisibleComps[c] };
-					Session.CaptureAovFrame(Single, CamLoc, CamRot, /*bOrtho=*/true, OrthoWidth, /*bBase=*/false, /*bHdr=*/false, PerCompAov[c]);
+					// UE 5.9 excludes translucent/sheer blend modes (e.g. BLEND_Translucent) from opaque SCS_SceneDepth /
+					// G-Buffer passes! Rasterize GPU-deformed CompGeoms[c] directly so sheer outfits are accurately audited
+					// instead of silently vanishing into a false PASS (Pairs=0, PokePx=0).
+					bool bUseSoftwareForComp = CompUsesTranslucent[c] && CompGeoms[c] != nullptr && CompGeoms[c]->Indices.Num() >= 3;
+					if (!bUseSoftwareForComp)
+					{
+						TArray<UPrimitiveComponent*> Single = { VisibleComps[c] };
+						Session.CaptureAovFrame(Single, CamLoc, CamRot, /*bOrtho=*/true, OrthoWidth, /*bBase=*/false, /*bHdr=*/false, PerCompAov[c]);
+						if (CompGeoms[c] && CompGeoms[c]->Indices.Num() >= 3 && PerCompAov[c].DepthPixels.Num() == TotalPx)
+						{
+							bool bAnyFg = false;
+							for (int32 pi = 0; pi < TotalPx; ++pi)
+							{
+								if (IsValidFgDepth(PerCompAov[c].DepthPixels[pi].R))
+								{
+									bAnyFg = true;
+									break;
+								}
+							}
+							if (!bAnyFg)
+							{
+								bUseSoftwareForComp = true;
+							}
+						}
+					}
+					if (bUseSoftwareForComp)
+					{
+						TArray<const FActualGpuMeshReadbackData*> SingleGeom = { CompGeoms[c] };
+						FCaptureSession::SoftwareRasterizeAovFrame(SingleGeom, CamLoc, CamRot, /*bOrtho=*/true, OrthoWidth, SafeRes, PerCompAov[c]);
+					}
 				}
 			}
 			else
 			{
-				FCaptureSession::SoftwareRasterizeAovFrame(CompGeoms, CamLoc, CamRot, /*bOrtho=*/true, OrthoWidth, SafeRes, CompAllAov);
+				if (vIdx == 0 || !OptionalDiagnosticStripPngPath.IsEmpty())
+				{
+					FCaptureSession::SoftwareRasterizeAovFrame(CompGeoms, CamLoc, CamRot, /*bOrtho=*/true, OrthoWidth, SafeRes, CompAllAov);
+				}
 				for (int32 c = 0; c < VisibleComps.Num(); ++c)
 				{
 					TArray<const FActualGpuMeshReadbackData*> SingleGeom = { CompGeoms[c] };
@@ -272,14 +447,7 @@ namespace ADO_NS
 			bool bHasViewWorstWorld = false;
 			FVector ViewWorstWorld = FVector::ZeroVector;
 
-			const int32 TotalPx = SafeRes * SafeRes;
-			const float MaxValidDepth = CamDist + MaxSpan * 2.0f;
-			auto IsValidFgDepth = [MaxValidDepth](float D) -> bool
-			{
-				return FMath::IsFinite(D) && D > 0.5f && D < MaxValidDepth;
-			};
-
-			bool bAllCompAovsValid = (CompAllAov.DepthPixels.Num() == TotalPx);
+			bool bAllCompAovsValid = (vIdx != 0 || CompAllAov.DepthPixels.Num() == TotalPx);
 			for (int32 c = 0; c < VisibleComps.Num(); ++c)
 			{
 				if (PerCompAov[c].DepthPixels.Num() != TotalPx || PerCompAov[c].NormalPixels.Num() != TotalPx)
@@ -289,6 +457,21 @@ namespace ADO_NS
 				}
 			}
 			if (!bAllCompAovsValid) continue;
+
+			// Lazily rasterize true unflipped geometric face normals for Outer components so TwoSided back-wall
+			// pixels seen through intentional garment openings (necklines, armholes, cuffs, skirt hems) are never
+			// misclassified as skin poke-through!
+			TArray<TArray<FVector3f>> PerCompUnflippedGeoNormals;
+			PerCompUnflippedGeoNormals.SetNum(VisibleComps.Num());
+			auto GetUnflippedGeoNormals = [&](int32 CompIdx) -> const TArray<FVector3f>&
+			{
+				if (PerCompUnflippedGeoNormals[CompIdx].Num() != TotalPx && CompGeoms[CompIdx] != nullptr)
+				{
+					MultiComponentInternal::RasterizeUnflippedGeoNormalsOrtho(
+						CompGeoms[CompIdx], CamLoc, CamRot, OrthoWidth, SafeRes, PerCompUnflippedGeoNormals[CompIdx]);
+				}
+				return PerCompUnflippedGeoNormals[CompIdx];
+			};
 
 			TArray<int32> OwnerId;
 			OwnerId.Init(INDEX_NONE, TotalPx);
@@ -334,16 +517,18 @@ namespace ADO_NS
 					const bool bBothModularSkin = (LayerRanks[a] == 0 && LayerRanks[b] == 0);
 					if (bBothModularSkin) continue;
 
+					// Require genuine 3D AABB overlap (expanded by 3 cm) for BOTH cross-rank and same-rank pairs
+					// so spatially disjoint components (e.g. Face vs Tunic in UnderView/Overhead, or separated props)
+					// do not generate false hover or poke-through when projecting along oblique spherical views.
+					if (!CompBounds[a].IsValid || !CompBounds[b].IsValid || !CompBounds[a].ExpandBy(3.0).Intersect(CompBounds[b]))
+					{
+						continue;
+					}
+
 					int32 InnerIdx = a, OuterIdx = b;
 					if (LayerRanks[a] > LayerRanks[b]) { InnerIdx = b; OuterIdx = a; }
 					else if (LayerRanks[a] == LayerRanks[b])
 					{
-						// Require genuine 3D AABB overlap (expanded by 3 cm margin) before pairing two same-rank
-						// components as concentric Inner/Outer layers so separated sibling props don't falsely pair in side views.
-						if (!CompBounds[a].IsValid || !CompBounds[b].IsValid || !CompBounds[a].ExpandBy(3.0).Intersect(CompBounds[b]))
-						{
-							continue;
-						}
 						const TPair<int32, int32> UnorderedKey(a, b);
 						if (const TPair<int32, int32>* CachedOrder = SameRankOrderCache.Find(UnorderedKey))
 						{
@@ -387,6 +572,8 @@ namespace ADO_NS
 					const TArray<FLinearColor>& DOut = PerCompAov[OuterIdx].DepthPixels;
 					const TArray<FLinearColor>& NIn = PerCompAov[InnerIdx].NormalPixels;
 					const TArray<FLinearColor>& NOut = PerCompAov[OuterIdx].NormalPixels;
+					const TArray<FVector3f>& UnflippedOuterGeoN = GetUnflippedGeoNormals(OuterIdx);
+					const bool bHasUnflippedOuterGeoN = (UnflippedOuterGeoN.Num() == TotalPx);
 
 					// Erode only 1 px instead of 2 px so narrow collar rims are still sampled
 					for (int32 y = 1; y < SafeRes - 1; ++y)
@@ -406,19 +593,50 @@ namespace ADO_NS
 							}
 
 							const float DepthDiffCm = InD - OutD; // > 0 => Outer closer to camera (clearance); < 0 => Inner pokes through Outer
-							// Positive clearance searches up to SafeMaxSearchCm (catches 2-25 cm hovering garments), while negative
-							// penetration caps at -3.5 cm so foreground bare limbs (arms/hands/legs 6-25 cm closer to camera in
-							// side views) passing in front of a sleeveless garment are not false-flagged as skin poke-through.
 							if (DepthDiffCm > SafeMaxSearchCm || DepthDiffCm < -3.5f) continue;
 
-							// Reject pairing front-of-outer with opposite/back-facing surfaces when gap > 3.5cm
 							const FVector NormIn = FVector(NIn[Idx].R, NIn[Idx].G, NIn[Idx].B).GetSafeNormal();
 							const FVector NormOut = FVector(NOut[Idx].R, NOut[Idx].G, NOut[Idx].B).GetSafeNormal();
-							if (FMath::Abs(DepthDiffCm) > 3.5f)
+
+							// Check true unflipped Outer geometric normal whenever available:
+							// if Outer is back-facing toward the camera (Dot(GeoN, -CamFwd) < 0.15), this pixel is looking
+							// at the INSIDE of the garment's back wall through an intentional opening (V-neck, armhole, cuff,
+							// skirt hem) — NEVER a front-facing garment surface being poked through!
+							FVector EffectiveGeoNOut = NormOut;
+							if (bHasUnflippedOuterGeoN)
 							{
-								if (!NormIn.IsNearlyZero() && !NormOut.IsNearlyZero())
+								const FVector GeoNOut = FVector(UnflippedOuterGeoN[Idx]);
+								if (!GeoNOut.IsNearlyZero())
 								{
-									if (FVector::DotProduct(NormIn, NormOut) < 0.25 || FVector::DotProduct(NormOut, -CamFwd) < 0.15)
+									const double OutFaceDotCam = FVector::DotProduct(GeoNOut, -CamFwd);
+									if (DepthDiffCm < -0.025f && OutFaceDotCam < 0.15)
+									{
+										continue; // Exposed skin in front of back-wall opening — not poke-through!
+									}
+									if (DepthDiffCm > 2.0f && OutFaceDotCam < 0.15)
+									{
+										continue; // Back-facing inner lining of far hem/collar — not hover!
+									}
+									EffectiveGeoNOut = GeoNOut;
+								}
+							}
+
+							// Active normal-agreement & grazing guard for BOTH negative poke-through and positive hover > 2 cm
+							// (previously dead for all negative clearances due to DepthDiffCm < -3.5f + Abs > 3.5f!).
+							if (!NormIn.IsNearlyZero() && !EffectiveGeoNOut.IsNearlyZero())
+							{
+								const double AlignDot = FVector::DotProduct(NormIn, EffectiveGeoNOut);
+								const double InCamDot = FVector::DotProduct(NormIn, -CamFwd);
+								if (DepthDiffCm < -0.025f)
+								{
+									if (AlignDot < 0.15 || InCamDot < 0.15)
+									{
+										continue;
+									}
+								}
+								else if (DepthDiffCm > 2.0f)
+								{
+									if (AlignDot < 0.25 || FVector::DotProduct(EffectiveGeoNOut, -CamFwd) < 0.15)
 									{
 										continue;
 									}
@@ -446,12 +664,14 @@ namespace ADO_NS
 								}
 							}
 
+							// Tiered severity ensures real poke-through/Z-fighting ALWAYS outranks loose-skirt hover
+							// when choosing WorstViewDefectWorld / WorstDefectZoom!
 							if (ClearanceMm < -0.25f)
 							{
 								++Metric.PokeThroughPixelCount;
 								++ViewPokeCount;
 								ViewDefectMask[Idx] = true;
-								const float Sev = FMath::Abs(ClearanceMm) * 4.0f;
+								const float Sev = 1000.0f + FMath::Abs(ClearanceMm) * 4.0f;
 								if (Sev > ViewWorstSeverity)
 								{
 									ViewWorstSeverity = Sev;
@@ -464,7 +684,7 @@ namespace ADO_NS
 								++Metric.CoplanarZFightPixelCount;
 								++ViewZFightCount;
 								ViewDefectMask[Idx] = true;
-								const float Sev = 2.0f;
+								const float Sev = 600.0f;
 								if (Sev > ViewWorstSeverity)
 								{
 									ViewWorstSeverity = Sev;
@@ -477,7 +697,7 @@ namespace ADO_NS
 								++Metric.HoveringFloatingPixelCount;
 								++ViewHoverCount;
 								ViewHoverMask[Idx] = true;
-								const float Sev = (ClearanceMm - SafeHoverThresholdMm) * 1.5f;
+								const float Sev = FMath::Min((ClearanceMm - SafeHoverThresholdMm) * 1.5f, 350.0f);
 								if (Sev > ViewWorstSeverity)
 								{
 									ViewWorstSeverity = Sev;
@@ -510,7 +730,17 @@ namespace ADO_NS
 						const float Db = PerCompAov[OwnB].DepthPixels[NIdx].R;
 						if (!IsValidFgDepth(Da) || !IsValidFgDepth(Db)) continue;
 						const float StepMm = FMath::Abs(Da - Db) * 10.0f;
-						if (StepMm > 60.0f) continue; // Genuine occlusion silhouette, not a seam
+						// Reject normal anatomical occlusion silhouettes (e.g. chin/jaw occluding neck by 15-60 mm)
+						if (StepMm > 15.0f) continue;
+
+						const FVector Na = FVector(PerCompAov[OwnA].NormalPixels[Idx].R, PerCompAov[OwnA].NormalPixels[Idx].G, PerCompAov[OwnA].NormalPixels[Idx].B).GetSafeNormal();
+						const FVector Nb = FVector(PerCompAov[OwnB].NormalPixels[NIdx].R, PerCompAov[OwnB].NormalPixels[NIdx].G, PerCompAov[OwnB].NormalPixels[NIdx].B).GetSafeNormal();
+						// Adjacent pixels across a genuine skin seam share compatible outward orientation;
+						// orthogonal/opposite normals indicate an overhanging occlusion edge (chin underside vs neck).
+						if (StepMm > 2.0f && !Na.IsNearlyZero() && !Nb.IsNearlyZero() && FVector::DotProduct(Na, Nb) < 0.25)
+						{
+							continue;
+						}
 
 						const int32 KeyA = FMath::Min(OwnA, OwnB);
 						const int32 KeyB = FMath::Max(OwnA, OwnB);
@@ -534,7 +764,7 @@ namespace ADO_NS
 						{
 							ViewDefectMask[Idx] = true;
 							++ViewSeamStepDefectCount;
-							const float Sev = StepMm * 3.0f;
+							const float Sev = 500.0f + StepMm * 3.0f;
 							if (Sev > ViewWorstSeverity)
 							{
 								ViewWorstSeverity = Sev;
@@ -543,8 +773,6 @@ namespace ADO_NS
 							}
 						}
 
-						const FVector Na = FVector(PerCompAov[OwnA].NormalPixels[Idx].R, PerCompAov[OwnA].NormalPixels[Idx].G, PerCompAov[OwnA].NormalPixels[Idx].B).GetSafeNormal();
-						const FVector Nb = FVector(PerCompAov[OwnB].NormalPixels[NIdx].R, PerCompAov[OwnB].NormalPixels[NIdx].G, PerCompAov[OwnB].NormalPixels[NIdx].B).GetSafeNormal();
 						if (!Na.IsNearlyZero() && !Nb.IsNearlyZero())
 						{
 							const float Ang = static_cast<float>(FMath::RadiansToDegrees(FMath::Acos(FMath::Clamp(FVector::DotProduct(Na, Nb), -1.0, 1.0))));
@@ -612,7 +840,10 @@ namespace ADO_NS
 						const float DL = PerCompAov[OwnNeg].DepthPixels[IdxNeg].R;
 						const float DR = PerCompAov[OwnPos].DepthPixels[IdxPos].R;
 						if (!IsValidFgDepth(DL) || !IsValidFgDepth(DR)) return false;
-						if (FMath::Abs(DL - DR) * 10.0f > 60.0f) return false;
+						if (FMath::Abs(DL - DR) * 10.0f > 15.0f) return false;
+						const FVector NL = FVector(PerCompAov[OwnNeg].NormalPixels[IdxNeg].R, PerCompAov[OwnNeg].NormalPixels[IdxNeg].G, PerCompAov[OwnNeg].NormalPixels[IdxNeg].B).GetSafeNormal();
+						const FVector NR = FVector(PerCompAov[OwnPos].NormalPixels[IdxPos].R, PerCompAov[OwnPos].NormalPixels[IdxPos].G, PerCompAov[OwnPos].NormalPixels[IdxPos].B).GetSafeNormal();
+						if (!NL.IsNearlyZero() && !NR.IsNearlyZero() && FVector::DotProduct(NL, NR) < 0.25) return false;
 						CrackOwnA = FMath::Min(OwnNeg, OwnPos);
 						CrackOwnB = FMath::Max(OwnNeg, OwnPos);
 						CrackDepthCm = 0.5 * (static_cast<double>(DL) + static_cast<double>(DR));
@@ -640,7 +871,7 @@ namespace ADO_NS
 					{
 						SM.WorstSeamWorldLocation = CrackWorld;
 					}
-					const float Sev = 250.0f;
+					const float Sev = 1500.0f;
 					if (Sev > ViewWorstSeverity)
 					{
 						ViewWorstSeverity = Sev;
@@ -650,7 +881,8 @@ namespace ADO_NS
 				}
 			}
 
-			const int32 ViewScore = ViewPokeCount * 4 + ViewCrackCount * 8 + ViewZFightCount * 2 + ViewSeamStepDefectCount * 3 + ViewHoverCount;
+			// Cap loose-skirt hover contribution so real poke-through, cracks, and Z-fights always win WorstDefectView!
+			const int32 ViewScore = ViewPokeCount * 40 + ViewCrackCount * 80 + ViewZFightCount * 20 + ViewSeamStepDefectCount * 30 + FMath::Min(ViewHoverCount, 500);
 			if (ViewScore > WorstViewDefectScore)
 			{
 				WorstViewDefectScore = ViewScore;
@@ -826,14 +1058,54 @@ namespace ADO_NS
 						WorstViewDefectWorld.X, WorstViewDefectWorld.Y, WorstViewDefectWorld.Z,
 						*TargetActor->GetName());
 
-					if (ZoomAov.DepthPixels.Num() == SafeRes * SafeRes && ComposeDiagnosticStripPng(
+					// Project WorstDefectMask / WorstHoverMask from the parent ortho view onto the 24 cm zoom grid
+					// so Panel 3 of WorstDefectZoom actually highlights the defect instead of drawing flat green!
+					TArray<bool> ZoomDefectMask;
+					TArray<bool> ZoomHoverMask;
+					const int32 ZoomPxCount = SafeRes * SafeRes;
+					if (WorstDefectMask.Num() == ZoomPxCount && WorstHoverMask.Num() == ZoomPxCount)
+					{
+						ZoomDefectMask.Init(false, ZoomPxCount);
+						ZoomHoverMask.Init(false, ZoomPxCount);
+						const FRotationMatrix ZoomBasis(ZoomCamRot);
+						const FVector ZRight = ZoomBasis.GetScaledAxis(EAxis::Y);
+						const FVector ZUp = ZoomBasis.GetScaledAxis(EAxis::Z);
+						const double ParentHalfOrtho = static_cast<double>(OrthoWidth) * 0.5;
+						const double ZoomHalfOrtho = 12.0;
+						const FVector DefectRelToParent = WorstViewDefectWorld - WorstViewCamLoc;
+						const double DefectU = FVector::DotProduct(DefectRelToParent, ZRight);
+						const double DefectV = FVector::DotProduct(DefectRelToParent, ZUp);
+
+						for (int32 zy = 0; zy < SafeRes; ++zy)
+						{
+							const double ZVNdc = 1.0 - ((static_cast<double>(zy) + 0.5) / static_cast<double>(SafeRes)) * 2.0;
+							const double WorldV = DefectV + ZVNdc * ZoomHalfOrtho;
+							const double ParentVNdc = WorldV / FMath::Max(ParentHalfOrtho, 1.0e-4);
+							const int32 Py = FMath::RoundToInt32((1.0 - ParentVNdc) * 0.5 * static_cast<double>(SafeRes) - 0.5);
+							if (Py < 0 || Py >= SafeRes) continue;
+							for (int32 zx = 0; zx < SafeRes; ++zx)
+							{
+								const double ZUNdc = ((static_cast<double>(zx) + 0.5) / static_cast<double>(SafeRes)) * 2.0 - 1.0;
+								const double WorldU = DefectU + ZUNdc * ZoomHalfOrtho;
+								const double ParentUNdc = WorldU / FMath::Max(ParentHalfOrtho, 1.0e-4);
+								const int32 Px = FMath::RoundToInt32((ParentUNdc + 1.0) * 0.5 * static_cast<double>(SafeRes) - 0.5);
+								if (Px < 0 || Px >= SafeRes) continue;
+								const int32 PIdx = Py * SafeRes + Px;
+								const int32 ZIdx = zy * SafeRes + zx;
+								ZoomDefectMask[ZIdx] = WorstDefectMask[PIdx];
+								ZoomHoverMask[ZIdx] = WorstHoverMask[PIdx];
+							}
+						}
+					}
+
+					if (ZoomAov.DepthPixels.Num() == ZoomPxCount && ComposeDiagnosticStripPng(
 						ZoomPngPath,
 						ZoomAov,
 						nullptr,
 						nullptr,
 						nullptr,
-						nullptr,
-						nullptr,
+						ZoomDefectMask.Num() == ZoomPxCount ? &ZoomDefectMask : nullptr,
+						ZoomHoverMask.Num() == ZoomPxCount ? &ZoomHoverMask : nullptr,
 						false,
 						ZoomFooter))
 					{

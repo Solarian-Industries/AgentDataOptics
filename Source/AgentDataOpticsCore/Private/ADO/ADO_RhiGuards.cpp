@@ -8,6 +8,7 @@
 #include "AssetCompilingManager.h"
 #include "Async/TaskGraphInterfaces.h"
 #include "CachedGeometry.h"
+#include "ClothingSystemRuntimeTypes.h"
 #include "Components/DynamicMeshComponent.h"
 #include "Components/PrimitiveComponent.h"
 #include "Components/SceneCaptureComponent2D.h"
@@ -1158,11 +1159,29 @@ namespace ADO_NS
 
 					const int32 MaxInf = (bUsedSkinned && SW) ? static_cast<int32>(SW->GetMaxBoneInfluences()) : 0;
 					const bool bHasTan = IsStaticMeshTangentsCPUAccessible(LODData.StaticVertexBuffers.StaticMeshVertexBuffer, NumV);
+
+					// Query active Chaos Cloth simulation data (covers BOTH USkeletalMeshComponent and UChaosClothComponent
+					// via USkinnedMeshComponent::GetUpdateClothSimulationData_AnyThread) so -NullRHI and
+					// r.SkinCache.CompileShaders=0 read back real simulated cloth rather than rigid LBS skinning!
+					TMap<int32, FClothSimulData> ClothSimulDataMap;
+					FMatrix ClothLocalToWorld = FMatrix::Identity;
+					float ClothBlendWeight = 0.0f;
+					if (LODData.HasClothData())
+					{
+						SkinnedComp->GetUpdateClothSimulationData_AnyThread(ClothSimulDataMap, ClothLocalToWorld, ClothBlendWeight);
+					}
+					const bool bHasActiveClothSim = (ClothBlendWeight > KINDA_SMALL_NUMBER && ClothSimulDataMap.Num() > 0);
+					const FVector WorldScaleAbs(
+						FMath::Max(FMath::Abs(CompScale.X), 1.0e-5),
+						FMath::Max(FMath::Abs(CompScale.Y), 1.0e-5),
+						FMath::Max(FMath::Abs(CompScale.Z), 1.0e-5));
+
 					TArray<bool> HasValidNormal;
 					HasValidNormal.Init(false, NumV);
 					for (uint32 v = 0; v < NumV; ++v)
 					{
-						const bool bVertInActiveSection = VertToSectionIdx.IsValidIndex(static_cast<int32>(v)) && VertToSectionIdx[v] != INDEX_NONE;
+						const int32 SecIdx = VertToSectionIdx.IsValidIndex(static_cast<int32>(v)) ? VertToSectionIdx[v] : INDEX_NONE;
+						const bool bVertInActiveSection = (SecIdx != INDEX_NONE);
 						FVector3f LP = (bUsedSkinned && bVertInActiveSection)
 							? SkinnedLocal[v]
 							: LODData.StaticVertexBuffers.PositionVertexBuffer.VertexPosition(v);
@@ -1170,14 +1189,16 @@ namespace ADO_NS
 						{
 							LP += PreSkinMorphDelta[v];
 						}
-						OutData.WorldPositions[v] = CompToWorld.TransformPosition(FVector(LP));
+						FVector WorldP = CompToWorld.TransformPosition(FVector(LP));
+						FVector WorldN = OutData.WorldNormals[v];
+						FVector WorldT = OutData.WorldTangents[v];
 						if (bHasTan)
 						{
 							FVector3f LocalN3f = LODData.StaticVertexBuffers.StaticMeshVertexBuffer.VertexTangentZ(v);
 							FVector3f LocalT3f = LODData.StaticVertexBuffers.StaticMeshVertexBuffer.VertexTangentX(v);
-							if (bUsedSkinned && VertToSectionIdx.IsValidIndex(static_cast<int32>(v)) && VertToSectionIdx[v] != INDEX_NONE)
+							if (bUsedSkinned && bVertInActiveSection)
 							{
-								const FSkelMeshRenderSection& Sec = LODData.RenderSections[VertToSectionIdx[v]];
+								const FSkelMeshRenderSection& Sec = LODData.RenderSections[SecIdx];
 								FVector3f SkinnedN = FVector3f::ZeroVector;
 								FVector3f SkinnedT = FVector3f::ZeroVector;
 								for (int32 inf = 0; inf < MaxInf; ++inf)
@@ -1202,15 +1223,145 @@ namespace ADO_NS
 							const FVector LocalN = FVector(LocalN3f).GetSafeNormal();
 							if (!LocalN.IsNearlyZero())
 							{
-								OutData.WorldNormals[v] = CompRot.RotateVector(LocalN * InvSafeScale).GetSafeNormal();
+								WorldN = CompRot.RotateVector(LocalN * InvSafeScale).GetSafeNormal();
 								HasValidNormal[v] = true;
 							}
 							const FVector LocalT = FVector(LocalT3f).GetSafeNormal();
 							if (!LocalT.IsNearlyZero())
 							{
-								OutData.WorldTangents[v] = CompRot.RotateVector(LocalT * CompScale).GetSafeNormal();
+								WorldT = CompRot.RotateVector(LocalT * CompScale).GetSafeNormal();
 							}
 						}
+
+						// Apply UE 5.9 barycentric cloth wrap matching GpuSkinCacheComputeShader.usf:271-355
+						// and SkeletalRenderGPUSkin.cpp:1160-1176 (cloth space -> ComponentRelativeTransform -> CompToWorld).
+						if (bHasActiveClothSim && bVertInActiveSection)
+						{
+							const FSkelMeshRenderSection& Sec = LODData.RenderSections[SecIdx];
+							if (Sec.HasClothingData() && Sec.NumVertices > 0)
+							{
+								if (const FClothSimulData* ClothSimData = ClothSimulDataMap.Find(Sec.CorrespondClothAssetIndex);
+									ClothSimData &&
+									!ClothSimData->Positions.IsEmpty() &&
+									ClothSimData->Positions.Num() == ClothSimData->Normals.Num() &&
+									ClothSimData->LODIndex != INDEX_NONE &&
+									ClothSimData->LODIndex <= RenderLod)
+								{
+									const int32 ClothLODBias = RenderLod - ClothSimData->LODIndex;
+									if (Sec.ClothMappingDataLODs.IsValidIndex(ClothLODBias))
+									{
+										const TArray<FMeshToMeshVertData>& Mapping = Sec.ClothMappingDataLODs[ClothLODBias];
+										const uint32 NumMapWeights = static_cast<uint32>(Mapping.Num());
+										const uint32 SecLocalV = v - Sec.BaseVertexIndex;
+										if (SecLocalV < Sec.NumVertices && NumMapWeights >= Sec.NumVertices && (NumMapWeights % Sec.NumVertices) == 0)
+										{
+											const uint32 NumClothInf = NumMapWeights / Sec.NumVertices;
+											FVector AccSimPos = FVector::ZeroVector;
+											FVector AccNormPos = FVector::ZeroVector;
+											FVector AccTanPos = FVector::ZeroVector;
+											double SumWeights = 0.0;
+											double ClothWeightSum = 0.0;
+											int32 ValidClothInf = 0;
+
+											for (uint32 ci = 0; ci < NumClothInf; ++ci)
+											{
+												const FMeshToMeshVertData& Entry = Mapping[SecLocalV * NumClothInf + ci];
+												if (Entry.SourceMeshVertIndices[3] >= 0xFFFF) continue;
+												const int32 I0 = static_cast<int32>(Entry.SourceMeshVertIndices[0]);
+												const int32 I1 = static_cast<int32>(Entry.SourceMeshVertIndices[1]);
+												const int32 I2 = static_cast<int32>(Entry.SourceMeshVertIndices[2]);
+												if (!ClothSimData->Positions.IsValidIndex(I0) ||
+													!ClothSimData->Positions.IsValidIndex(I1) ||
+													!ClothSimData->Positions.IsValidIndex(I2))
+												{
+													continue;
+												}
+
+												const FVector A(ClothSimData->Positions[I0]);
+												const FVector B(ClothSimData->Positions[I1]);
+												const FVector C(ClothSimData->Positions[I2]);
+												const FVector NA(ClothSimData->Normals[I0]);
+												const FVector NB(ClothSimData->Normals[I1]);
+												const FVector NC(ClothSimData->Normals[I2]);
+
+												const double W = (NumClothInf > 1) ? static_cast<double>(Entry.Weight) : 1.0;
+												const double VertBlend = static_cast<double>(ClothBlendWeight) *
+													(1.0 - (static_cast<double>(Entry.SourceMeshVertIndices[3]) / 65535.0));
+												ClothWeightSum += VertBlend;
+												SumWeights += W;
+												++ValidClothInf;
+
+												const double PosW = static_cast<double>(Entry.PositionBaryCoordsAndDist.W);
+												const double BaryX = static_cast<double>(Entry.PositionBaryCoordsAndDist.X);
+												const double BaryY = static_cast<double>(Entry.PositionBaryCoordsAndDist.Y);
+												const double BaryZ = 1.0 - BaryX - BaryY;
+												const FVector SimP =
+													BaryX * (A + NA * (PosW * WorldScaleAbs.X)) +
+													BaryY * (B + NB * (PosW * WorldScaleAbs.Y)) +
+													BaryZ * (C + NC * (PosW * WorldScaleAbs.Z));
+												AccSimPos += W * SimP;
+
+												const double NormW = static_cast<double>(Entry.NormalBaryCoordsAndDist.W);
+												const FVector NormP =
+													static_cast<double>(Entry.NormalBaryCoordsAndDist.X) * (A + NA * (NormW * WorldScaleAbs.X)) +
+													static_cast<double>(Entry.NormalBaryCoordsAndDist.Y) * (B + NB * (NormW * WorldScaleAbs.Y)) +
+													static_cast<double>(Entry.NormalBaryCoordsAndDist.Z) * (C + NC * (NormW * WorldScaleAbs.Z));
+												AccNormPos += W * NormP;
+
+												const double TanW = static_cast<double>(Entry.TangentBaryCoordsAndDist.W);
+												const FVector TanP =
+													static_cast<double>(Entry.TangentBaryCoordsAndDist.X) * (A + NA * (TanW * WorldScaleAbs.X)) +
+													static_cast<double>(Entry.TangentBaryCoordsAndDist.Y) * (B + NB * (TanW * WorldScaleAbs.Y)) +
+													static_cast<double>(Entry.TangentBaryCoordsAndDist.Z) * (C + NC * (TanW * WorldScaleAbs.Z));
+												AccTanPos += W * TanP;
+											}
+
+											if (ValidClothInf > 0 && SumWeights > 1.0e-4)
+											{
+												const double InvW = 1.0 / SumWeights;
+												const FVector SimPosCloth = AccSimPos * InvW;
+												const FVector SimPosLocal = ClothSimData->ComponentRelativeTransform.TransformPosition(SimPosCloth);
+												const FVector SimPosW = CompToWorld.TransformPosition(SimPosLocal);
+												const double Alpha = FMath::Clamp(
+													(NumClothInf > 1) ? (ClothWeightSum / static_cast<double>(NumClothInf)) : ClothWeightSum,
+													0.0, 1.0);
+												if (!SimPosW.ContainsNaN() && Alpha > 1.0e-4)
+												{
+													WorldP = FMath::Lerp(WorldP, SimPosW, Alpha);
+													const FVector ClothSpaceN = ((AccNormPos * InvW) - SimPosCloth).GetSafeNormal();
+													if (!ClothSpaceN.IsNearlyZero() && !ClothSpaceN.ContainsNaN())
+													{
+														const FVector LocalClothN = ClothSimData->ComponentRelativeTransform.TransformVector(ClothSpaceN).GetSafeNormal();
+														const FVector ClothN = CompRot.RotateVector(LocalClothN * InvSafeScale).GetSafeNormal();
+														if (!ClothN.IsNearlyZero() && !ClothN.ContainsNaN())
+														{
+															WorldN = HasValidNormal[v]
+																? FMath::Lerp(WorldN, ClothN, Alpha).GetSafeNormal()
+																: ClothN;
+															HasValidNormal[v] = true;
+														}
+													}
+													const FVector ClothSpaceT = ((AccTanPos * InvW) - SimPosCloth).GetSafeNormal();
+													if (!ClothSpaceT.IsNearlyZero() && !ClothSpaceT.ContainsNaN())
+													{
+														const FVector LocalClothT = ClothSimData->ComponentRelativeTransform.TransformVector(ClothSpaceT).GetSafeNormal();
+														const FVector ClothT = CompRot.RotateVector(LocalClothT * CompScale).GetSafeNormal();
+														if (!ClothT.IsNearlyZero() && !ClothT.ContainsNaN())
+														{
+															WorldT = FMath::Lerp(WorldT, ClothT, Alpha).GetSafeNormal();
+														}
+													}
+												}
+											}
+										}
+									}
+								}
+							}
+						}
+
+						OutData.WorldPositions[v] = WorldP;
+						OutData.WorldNormals[v] = WorldN;
+						OutData.WorldTangents[v] = WorldT;
 					}
 					if (bHasCPUIdx)
 					{
@@ -1517,49 +1668,59 @@ namespace ADO_NS
 		RhiGuardsInternal::ExtractIdentifierTokens(RawName, NameTokens);
 
 		if (Name.Contains(TEXT("helmet")) || Name.Contains(TEXT("headgear")) ||
-			RhiGuardsInternal::HasAnyIdentifierToken(NameTokens, { TEXT("hood"), TEXT("hoods") }) ||
-			Name.Contains(TEXT("armor")) || Name.Contains(TEXT("armour")) || Name.Contains(TEXT("plate")) ||
+			RhiGuardsInternal::HasAnyIdentifierToken(NameTokens, { TEXT("hood"), TEXT("hoods"), TEXT("plate"), TEXT("plates"), TEXT("breastplate"), TEXT("backplate") }) ||
+			Name.Contains(TEXT("armor")) || Name.Contains(TEXT("armour")) ||
 			Name.Contains(TEXT("pauldron")) || Name.Contains(TEXT("gauntlet")) || Name.Contains(TEXT("greave")) ||
 			Name.Contains(TEXT("bracer")) || Name.Contains(TEXT("vambrace")) || Name.Contains(TEXT("cuirass")) ||
 			Name.Contains(TEXT("belt")) || Name.Contains(TEXT("shield")))
 		{
 			return 3;
 		}
-		if (Name.Contains(TEXT("bra")) || Name.Contains(TEXT("under")) || Name.Contains(TEXT("lingerie")) ||
-			Name.Contains(TEXT("bikini")) || Name.Contains(TEXT("thong")) ||
-			RhiGuardsInternal::HasAnyIdentifierToken(NameTokens, {
+		if (RhiGuardsInternal::HasAnyIdentifierToken(NameTokens, {
+				TEXT("bra"), TEXT("bras"), TEXT("bralette"), TEXT("under"), TEXT("underwear"), TEXT("undershirt"), TEXT("underlayer"),
 				TEXT("brief"), TEXT("briefs"), TEXT("panty"), TEXT("panties"),
-				TEXT("boxer"), TEXT("boxers") }))
+				TEXT("boxer"), TEXT("boxers"), TEXT("thong") }) ||
+			Name.Contains(TEXT("lingerie")) || Name.Contains(TEXT("bikini")))
 		{
 			return 1;
 		}
-		if (Name.Contains(TEXT("shirt")) || Name.Contains(TEXT("top")) || Name.Contains(TEXT("dress")) ||
-			Name.Contains(TEXT("skirt")) || Name.Contains(TEXT("jacket")) || Name.Contains(TEXT("coat")) ||
-			Name.Contains(TEXT("outfit")) || Name.Contains(TEXT("garment")) || Name.Contains(TEXT("cloth")) ||
-			Name.Contains(TEXT("pants")) || Name.Contains(TEXT("shorts")) || Name.Contains(TEXT("corset")) ||
-			Name.Contains(TEXT("tunic")) || Name.Contains(TEXT("robe")) || Name.Contains(TEXT("suit")) ||
-			Name.Contains(TEXT("glove")) || Name.Contains(TEXT("boot")) || Name.Contains(TEXT("shoe")) ||
-			Name.Contains(TEXT("legging")) || Name.Contains(TEXT("tights")) || Name.Contains(TEXT("stocking")) ||
-			RhiGuardsInternal::HasAnyIdentifierToken(NameTokens, { TEXT("sock"), TEXT("socks") }) ||
-			Name.Contains(TEXT("footwear")) || Name.Contains(TEXT("sleeve")) ||
+		if (Name.Contains(TEXT("shirt")) ||
+			RhiGuardsInternal::HasAnyIdentifierToken(NameTokens, { TEXT("top"), TEXT("tops"), TEXT("sock"), TEXT("socks"), TEXT("hat"), TEXT("hats") }) ||
+			Name.Contains(TEXT("dress")) || Name.Contains(TEXT("skirt")) || Name.Contains(TEXT("jacket")) ||
+			Name.Contains(TEXT("coat")) || Name.Contains(TEXT("outfit")) || Name.Contains(TEXT("garment")) ||
+			Name.Contains(TEXT("cloth")) || Name.Contains(TEXT("pants")) || Name.Contains(TEXT("shorts")) ||
+			Name.Contains(TEXT("corset")) || Name.Contains(TEXT("tunic")) || Name.Contains(TEXT("robe")) ||
+			Name.Contains(TEXT("suit")) || Name.Contains(TEXT("glove")) || Name.Contains(TEXT("boot")) ||
+			Name.Contains(TEXT("shoe")) || Name.Contains(TEXT("legging")) || Name.Contains(TEXT("tights")) ||
+			Name.Contains(TEXT("stocking")) || Name.Contains(TEXT("footwear")) || Name.Contains(TEXT("sleeve")) ||
 			Name.Contains(TEXT("warmer")) || Name.Contains(TEXT("armband")) || Name.Contains(TEXT("legwrap")) ||
 			Name.Contains(TEXT("handwrap")) || Name.Contains(TEXT("headband")) || Name.Contains(TEXT("necklace")) ||
 			Name.Contains(TEXT("choker")) || Name.Contains(TEXT("scarf")) || Name.Contains(TEXT("cape")) ||
 			Name.Contains(TEXT("cloak")) || Name.Contains(TEXT("mantle")) || Name.Contains(TEXT("vest")) ||
 			Name.Contains(TEXT("hoodie")) || Name.Contains(TEXT("sweater")) || Name.Contains(TEXT("jeans")) ||
 			Name.Contains(TEXT("trouser")) || Name.Contains(TEXT("beanie")) || Name.Contains(TEXT("mask")) ||
-			Name.Contains(TEXT("glasses")))
+			Name.Contains(TEXT("glasses")) || Name.Contains(TEXT("bodice")) || Name.Contains(TEXT("gown")) ||
+			Name.Contains(TEXT("tabard")) || Name.Contains(TEXT("chemise")) || Name.Contains(TEXT("doublet")) ||
+			Name.Contains(TEXT("apron")) || Name.Contains(TEXT("kilt")) || Name.Contains(TEXT("shawl")) ||
+			Name.Contains(TEXT("blouse")) || Name.Contains(TEXT("cardigan")) || Name.Contains(TEXT("poncho")) ||
+			Name.Contains(TEXT("kimono")) || Name.Contains(TEXT("sarong")) || Name.Contains(TEXT("leotard")) ||
+			Name.Contains(TEXT("jumpsuit")) || Name.Contains(TEXT("overalls")))
 		{
 			return 2;
 		}
-		// Match modular body-part skin followers on whole identifier/CamelCase tokens only so outer garments
-		// (e.g. Leggings, Armour, Armband, Charm) are never misclassified as rank-0 skin.
+		// Match modular body-part skin & interior anatomy followers (Head/Face/Eyes/Teeth/Tongue/etc.) on whole
+		// identifier/CamelCase tokens only so outer garments (Leggings, Armour, Armband, Charm) never misclassify as skin
+		// and interior MetaHuman anatomy followers never misclassify as outer garments via LeaderPose fallback.
 		if (RhiGuardsInternal::HasAnyIdentifierToken(NameTokens, {
 			TEXT("body"), TEXT("head"), TEXT("face"), TEXT("neck"),
 			TEXT("hand"), TEXT("hands"), TEXT("arm"), TEXT("arms"),
 			TEXT("forearm"), TEXT("forearms"), TEXT("torso"), TEXT("chest"),
 			TEXT("leg"), TEXT("legs"), TEXT("thigh"), TEXT("thighs"),
-			TEXT("feet"), TEXT("foot"), TEXT("skin"), TEXT("nude"), TEXT("flesh") }))
+			TEXT("feet"), TEXT("foot"), TEXT("skin"), TEXT("nude"), TEXT("flesh"),
+			TEXT("eye"), TEXT("eyes"), TEXT("eyelash"), TEXT("eyelashes"),
+			TEXT("eyebrow"), TEXT("eyebrows"), TEXT("teeth"), TEXT("tooth"),
+			TEXT("tongue"), TEXT("cartilage"), TEXT("scalp"), TEXT("pelvis"),
+			TEXT("saliva"), TEXT("tearline"), TEXT("caruncle"), TEXT("lacrimal") }))
 		{
 			return 0;
 		}
@@ -1824,9 +1985,12 @@ namespace ADO_NS
 	void FCaptureSession::PrepareFrameForComponents(const TArray<UPrimitiveComponent*>& Components)
 	{
 		CachedGeometry.Reset();
+		PendingGpuSkinDispatchComps.Reset();
+		DispatchedSinceInvalidateAll.Reset();
+		bAllPendingGpuSkinDispatch = false;
 		if (!bHardwareRhi || !World) return;
 
-		if (!World->IsGameWorld())
+		if (!World->IsGameWorld() || World->IsPaused())
 		{
 			++GFrameCounter;
 			if (World->Scene)
@@ -1840,6 +2004,10 @@ namespace ADO_NS
 			if (USkinnedMeshComponent* Skinned = Cast<USkinnedMeshComponent>(Prim))
 			{
 				EnsureComponentSkinCacheReady(Skinned);
+				// UE 5.9 SendAllEndOfFrameUpdates() only enqueues into FScene::SkeletalMeshUpdater;
+				// FGPUSkinCache::Dispatch() executes strictly inside FScene::Update() (CaptureScene()).
+				// Mark every prepared skinned component as needing a fresh GPU dispatch before VRAM readback!
+				PendingGpuSkinDispatchComps.Add(Skinned);
 			}
 		}
 		World->SendAllEndOfFrameUpdates();
@@ -1854,10 +2022,28 @@ namespace ADO_NS
 		if (Comp)
 		{
 			CachedGeometry.Remove(Comp);
+			if (USkinnedMeshComponent* Skinned = Cast<USkinnedMeshComponent>(Comp))
+			{
+				Skinned->ClearMotionVector();
+				Skinned->MarkRenderDynamicDataDirty();
+				PendingGpuSkinDispatchComps.Add(Skinned);
+				DispatchedSinceInvalidateAll.Remove(Skinned);
+			}
 		}
 		else
 		{
+			for (const auto& KV : CachedGeometry)
+			{
+				if (USkinnedMeshComponent* Skinned = Cast<USkinnedMeshComponent>(KV.Key.Get()))
+				{
+					Skinned->ClearMotionVector();
+					Skinned->MarkRenderDynamicDataDirty();
+				}
+			}
 			CachedGeometry.Reset();
+			PendingGpuSkinDispatchComps.Reset();
+			DispatchedSinceInvalidateAll.Reset();
+			bAllPendingGpuSkinDispatch = true;
 		}
 	}
 
@@ -1875,13 +2061,14 @@ namespace ADO_NS
 		{
 			if (bHardwareRhi)
 			{
-				bOk = ReadActualGpuSkinCacheGeometryForComponent(Skinned, *Data);
-				if (!bOk && CaptureComp.IsValid() && World)
+				auto DispatchSkinCacheCapture = [&]()
 				{
+					if (!CaptureComp.IsValid() || !World) return;
 					const FBox CompBox = Skinned->Bounds.GetBox();
 					const FVector Center = CompBox.IsValid ? CompBox.GetCenter() : Skinned->GetComponentLocation();
 					const float Span = CompBox.IsValid ? FMath::Max(static_cast<float>(CompBox.GetSize().GetMax()), 25.0f) : 120.0f;
-					const FVector FrameCamLoc = Center + FVector(0.0, Span * 2.5, 0.0);
+					const float FrameCamDist = Span * 2.5f;
+					const FVector FrameCamLoc = Center + FVector(0.0, FrameCamDist, 0.0);
 					const FRotator FrameCamRot = (Center - FrameCamLoc).Rotation();
 					const float FrameOrthoW = FMath::Max(Span * 1.4f, 40.0f);
 
@@ -1889,6 +2076,8 @@ namespace ADO_NS
 					MarkCameraCutIfViewChanged(SingleComp, FrameCamLoc, FrameCamRot, /*bOrthographic=*/true, FrameOrthoW);
 					CaptureComp->ProjectionType = ECameraProjectionMode::Orthographic;
 					CaptureComp->OrthoWidth = FrameOrthoW;
+					const float DispatchFar = FMath::Max(FrameCamDist + Span * 2.5f, 400.0f);
+					CaptureComp->MaxViewDistanceOverride = (DispatchFar < 100000.0f) ? DispatchFar : -1.0f;
 					CaptureComp->SetWorldLocationAndRotation(FrameCamLoc, FrameCamRot);
 					CaptureComp->PrimitiveRenderMode = ESceneCapturePrimitiveRenderMode::PRM_UseShowOnlyList;
 					CaptureComp->ClearShowOnlyComponents();
@@ -1897,7 +2086,31 @@ namespace ADO_NS
 					World->SendAllEndOfFrameUpdates();
 					CaptureComp->CaptureScene();
 					FlushRenderingCommands();
+				};
+
+				const bool bNeedsFreshDispatch =
+					PendingGpuSkinDispatchComps.Contains(Skinned) ||
+					(bAllPendingGpuSkinDispatch && !DispatchedSinceInvalidateAll.Contains(Skinned));
+				if (bNeedsFreshDispatch)
+				{
+					// Execute FScene::Update() -> SkeletalMeshUpdater->Submit() -> FGPUSkinCache::Dispatch() BEFORE
+					// reading VRAM so already-enabled SkinCache components never return stale previous-frame positions!
+					EnsureComponentSkinCacheReady(Skinned);
+					DispatchSkinCacheCapture();
+					PendingGpuSkinDispatchComps.Remove(Skinned);
+					DispatchedSinceInvalidateAll.Add(Skinned);
 					bOk = ReadActualGpuSkinCacheGeometryForComponent(Skinned, *Data);
+				}
+				else
+				{
+					bOk = ReadActualGpuSkinCacheGeometryForComponent(Skinned, *Data);
+					if (!bOk)
+					{
+						DispatchSkinCacheCapture();
+						PendingGpuSkinDispatchComps.Remove(Skinned);
+						DispatchedSinceInvalidateAll.Add(Skinned);
+						bOk = ReadActualGpuSkinCacheGeometryForComponent(Skinned, *Data);
+					}
 				}
 			}
 			if (!bOk)
@@ -1952,8 +2165,45 @@ namespace ADO_NS
 		const float ClampedOrthoOrFov = bOrthographic ? OutFrame.OrthoWidth : OutFrame.FovDeg;
 		MarkCameraCutIfViewChanged(ExpandedComps, CamLoc, CamRot, bOrthographic, ClampedOrthoOrFov, ShowFlagsKey);
 		CaptureComp->ProjectionType = bOrthographic ? ECameraProjectionMode::Orthographic : ECameraProjectionMode::Perspective;
-		if (bOrthographic) CaptureComp->OrthoWidth = OutFrame.OrthoWidth;
-		else CaptureComp->FOVAngle = OutFrame.FovDeg;
+		float ActiveOrthoFar = -1.0f;
+		if (bOrthographic)
+		{
+			CaptureComp->OrthoWidth = OutFrame.OrthoWidth;
+			// Bound OrthoFarPlane tightly around ShowOnlyComps so UE 5.9's default 262,144 cm far plane
+			// does not quantize float32 SCS_SceneDepth to ~0.16-0.31 mm (right on the 0.25 mm Z-fight threshold!).
+			// Far-plane background pixels (DeviceZ == 0 -> ActiveOrthoFar) are remapped to 1.0e8f right after
+			// SCS_SceneDepth readback so all downstream foreground/background depth gates stay 100% exact.
+			const FVector CamFwd = FRotationMatrix(CamRot).GetScaledAxis(EAxis::X);
+			FBox CompsUnionBox(ForceInit);
+			for (UPrimitiveComponent* C : ExpandedComps)
+			{
+				if (!C) continue;
+				const FBox CB = C->Bounds.GetBox();
+				if (CB.IsValid && !CB.Min.ContainsNaN() && !CB.Max.ContainsNaN())
+				{
+					CompsUnionBox += CB;
+				}
+			}
+			if (CompsUnionBox.IsValid)
+			{
+				const FVector BoxCenter = CompsUnionBox.GetCenter();
+				const FVector BoxExt = CompsUnionBox.GetExtent();
+				const double CenterDepth = FVector::DotProduct(BoxCenter - CamLoc, CamFwd);
+				const double HalfProj =
+					FMath::Abs(CamFwd.X) * BoxExt.X +
+					FMath::Abs(CamFwd.Y) * BoxExt.Y +
+					FMath::Abs(CamFwd.Z) * BoxExt.Z;
+				const double MaxSpan = FMath::Max(CompsUnionBox.GetSize().GetMax(), static_cast<double>(OutFrame.OrthoWidth));
+				const double TightFar = FMath::Max(CenterDepth + HalfProj + FMath::Max(MaxSpan * 2.0, 250.0), 400.0);
+				ActiveOrthoFar = (TightFar < 100000.0) ? static_cast<float>(TightFar) : -1.0f;
+			}
+			CaptureComp->MaxViewDistanceOverride = ActiveOrthoFar;
+		}
+		else
+		{
+			CaptureComp->FOVAngle = OutFrame.FovDeg;
+			CaptureComp->MaxViewDistanceOverride = -1.0f;
+		}
 		CaptureComp->ShowFlags.SetHair(bEnableHairStrands);
 		CaptureComp->SetWorldLocationAndRotation(CamLoc, CamRot);
 		CaptureComp->PrimitiveRenderMode = ESceneCapturePrimitiveRenderMode::PRM_UseShowOnlyList;
@@ -1979,8 +2229,37 @@ namespace ADO_NS
 			return RTRes->ReadLinearColorPixels(Dst, RawFloatFlags) && Dst.Num() == Resolution * Resolution;
 		};
 
-		bool bOk = CapturePass(ESceneCaptureSource::SCS_SceneDepth, OutFrame.DepthPixels)
-			&& CapturePass(ESceneCaptureSource::SCS_Normal, OutFrame.NormalPixels);
+		bool bOk = CapturePass(ESceneCaptureSource::SCS_SceneDepth, OutFrame.DepthPixels);
+		if (bOk && bOrthographic && ActiveOrthoFar > 0.0f)
+		{
+			// UE 5.9 FReversedZOrthoMatrix maps cleared background DeviceZ=0 to ActiveOrthoFar;
+			// remap background pixels to 1.0e8f (matching SoftwareRasterizeAovFrame) so callers never mistake far-plane sky for foreground!
+			const float BgThreshold = ActiveOrthoFar * 0.999f;
+			for (FLinearColor& D : OutFrame.DepthPixels)
+			{
+				if (!FMath::IsFinite(D.R) || D.R >= BgThreshold)
+				{
+					D.R = 1.0e8f;
+				}
+			}
+		}
+		if (bOk)
+		{
+			bOk = CapturePass(ESceneCaptureSource::SCS_Normal, OutFrame.NormalPixels);
+		}
+		if (bOk)
+		{
+			// CaptureScene() executed FScene::Update() -> SkeletalMeshUpdater->Submit() -> FGPUSkinCache::Dispatch()
+			// for all rendered components, so they no longer need an extra dispatch pass before VRAM readback.
+			for (UPrimitiveComponent* C : ExpandedComps)
+			{
+				if (C)
+				{
+					PendingGpuSkinDispatchComps.Remove(C);
+					DispatchedSinceInvalidateAll.Add(C);
+				}
+			}
+		}
 		if (bOk && bCaptureBaseColor)
 		{
 			bOk = CapturePass(ESceneCaptureSource::SCS_BaseColor, OutFrame.BaseColorPixels);
@@ -2015,6 +2294,7 @@ namespace ADO_NS
 		CaptureComp->ProjectionType = bOrthographic ? ECameraProjectionMode::Orthographic : ECameraProjectionMode::Perspective;
 		if (bOrthographic) CaptureComp->OrthoWidth = SafeOrthoOrFov;
 		else CaptureComp->FOVAngle = SafeOrthoOrFov;
+		CaptureComp->MaxViewDistanceOverride = -1.0f;
 		CaptureComp->SetWorldLocationAndRotation(CamLoc, CamRot);
 		CaptureComp->PrimitiveRenderMode = ESceneCapturePrimitiveRenderMode::PRM_UseShowOnlyList;
 		CaptureComp->ClearShowOnlyComponents();
@@ -2064,6 +2344,7 @@ namespace ADO_NS
 		CaptureComp->ProjectionType = bOrthographic ? ECameraProjectionMode::Orthographic : ECameraProjectionMode::Perspective;
 		if (bOrthographic) CaptureComp->OrthoWidth = SafeOrthoOrFov;
 		else CaptureComp->FOVAngle = SafeOrthoOrFov;
+		CaptureComp->MaxViewDistanceOverride = -1.0f;
 		CaptureComp->SetWorldLocationAndRotation(CamLoc, CamRot);
 		CaptureComp->PrimitiveRenderMode = ESceneCapturePrimitiveRenderMode::PRM_UseShowOnlyList;
 		CaptureComp->ClearShowOnlyComponents();
@@ -2442,27 +2723,29 @@ namespace ADO_NS
 		FTextureCompilingManager::Get().FinishAllCompilation();
 		IStreamingManager::Get().StreamAllResources(2.0f);
 		FlushRenderingCommands();
-		if (!World->IsGameWorld())
+		if (!World->IsGameWorld() || World->IsPaused())
 		{
 			++GFrameCounter;
 			if (World->Scene) World->Scene->IncrementFrameNumber();
-			for (TActorIterator<AActor> It(World); It; ++It)
+		}
+		// Always bump bone/cloth motion-vector revision on visible skinned components (including PIE/GameWorld)
+		// so FGPUSkinCache::PositionTracker does not cache-hit stale static-pose Chaos Cloth positions!
+		for (TActorIterator<AActor> It(World); It; ++It)
+		{
+			if (AActor* Act = *It)
 			{
-				if (AActor* Act = *It)
+				TInlineComponentArray<USkinnedMeshComponent*> SkinnedComps(Act);
+				for (USkinnedMeshComponent* Skinned : SkinnedComps)
 				{
-					TInlineComponentArray<USkinnedMeshComponent*> SkinnedComps(Act);
-					for (USkinnedMeshComponent* Skinned : SkinnedComps)
+					if (Skinned && Skinned->IsRegistered() && Skinned->IsVisible())
 					{
-						if (Skinned && Skinned->IsRegistered() && Skinned->IsVisible())
+						if (USkinnedMeshComponent* Leader = Skinned->LeaderPoseComponent.Get())
 						{
-							if (USkinnedMeshComponent* Leader = Skinned->LeaderPoseComponent.Get())
-							{
-								Leader->RefreshFollowerComponents();
-								Leader->ClearMotionVector();
-							}
-							Skinned->ClearMotionVector();
-							Skinned->MarkRenderDynamicDataDirty();
+							Leader->RefreshFollowerComponents();
+							Leader->ClearMotionVector();
 						}
+						Skinned->ClearMotionVector();
+						Skinned->MarkRenderDynamicDataDirty();
 					}
 				}
 			}
@@ -2556,7 +2839,7 @@ namespace ADO_NS
 		for (int32 Frame = 0; Frame < MaxWarmup; ++Frame)
 		{
 			ExecutedFrames = Frame + 1;
-			if (!World->IsGameWorld())
+			if (!World->IsGameWorld() || World->IsPaused())
 			{
 				++GFrameCounter;
 				if (World->Scene) World->Scene->IncrementFrameNumber();

@@ -48,7 +48,7 @@ namespace ADO_NS
 
 	ADO_API FColor ColorFromStrainRatio(float Ratio);
 	ADO_API FColor ColorFromMillimetersRamp(float Mm, float MaxMm = 35.0f);
-	ADO_API FColor ColorFromSignedClearanceMm(float ClearanceMm, bool bIsSupportZone, float UpperLimitMm);
+	ADO_API FColor ColorFromSignedClearanceMm(float ClearanceMm, bool bIsSupportZone, float UpperLimitMm, float PokeFloorMm = 0.0f);
 	ADO_API FColor ShadeClayNormal(const FVector& WorldNormal, const FVector& CamFwd, const FVector& CamRight, const FVector& CamUp);
 	ADO_API FColor ShadeGlossyMatcapNormal(const FVector& WorldNormal, const FVector& CamFwd, const FVector& CamRight, const FVector& CamUp);
 

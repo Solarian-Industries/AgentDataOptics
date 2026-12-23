@@ -3604,4 +3604,495 @@ bool FADO_FabReviewComplianceTest::RunTest(const FString& Parameters)
 	return true;
 }
 
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+	FADOClothGarmentAndMultiCompBugHuntTest,
+	"AgentDataOptics.Core.ClothGarmentMultiCompBugHunt",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FADOClothGarmentAndMultiCompBugHuntTest::RunTest(const FString& Parameters)
+{
+	UAgentDataOpticsSubsystem* Sub = GEditor ? GEditor->GetEditorSubsystem<UAgentDataOpticsSubsystem>() : nullptr;
+	TestNotNull(TEXT("AgentDataOpticsSubsystem is available"), Sub);
+	if (!Sub) return false;
+
+	auto CreateIndexedStaticMesh = [](const FString& Name, const TArray<FVector3f>& Positions, const TArray<FIntVector>& Tris, UMaterialInterface* Mat = nullptr) -> UStaticMesh*
+	{
+		UStaticMesh* SM = NewObject<UStaticMesh>(
+			GetTransientPackage(),
+			MakeUniqueObjectName(GetTransientPackage(), UStaticMesh::StaticClass(), FName(*Name)),
+			RF_Transient);
+		UMaterialInterface* UseMat = Mat ? Mat : UMaterial::GetDefaultMaterial(MD_Surface);
+		SM->GetStaticMaterials().Add(FStaticMaterial(UseMat, TEXT("MainMat"), TEXT("MainMat")));
+		SM->SetNumSourceModels(1);
+		FMeshDescription MD;
+		FStaticMeshAttributes Attrs(MD);
+		Attrs.Register();
+		const FPolygonGroupID PG = MD.CreatePolygonGroup();
+		Attrs.GetPolygonGroupMaterialSlotNames()[PG] = TEXT("MainMat");
+		TVertexAttributesRef<FVector3f> VPos = MD.GetVertexPositions();
+		TVertexInstanceAttributesRef<FVector3f> INorm = Attrs.GetVertexInstanceNormals();
+		TVertexInstanceAttributesRef<FVector2f> IUV = Attrs.GetVertexInstanceUVs();
+		IUV.SetNumChannels(1);
+
+		TArray<FVertexID> VIds;
+		VIds.SetNum(Positions.Num());
+		TArray<FVector3f> SmoothN;
+		SmoothN.Init(FVector3f::ZeroVector, Positions.Num());
+		for (int32 i = 0; i < Positions.Num(); ++i)
+		{
+			VIds[i] = MD.CreateVertex();
+			VPos[VIds[i]] = Positions[i];
+		}
+		for (const FIntVector& T : Tris)
+		{
+			// UE uses clockwise front-face winding in LH space: Cross(P2 - P0, P1 - P0) points outward.
+			const FVector3f N = FVector3f::CrossProduct(Positions[T.Z] - Positions[T.X], Positions[T.Y] - Positions[T.X]).GetSafeNormal();
+			SmoothN[T.X] += N;
+			SmoothN[T.Y] += N;
+			SmoothN[T.Z] += N;
+		}
+		for (FVector3f& N : SmoothN)
+		{
+			if (!N.Normalize()) N = FVector3f(0.0f, 0.0f, 1.0f);
+		}
+		for (const FIntVector& T : Tris)
+		{
+			TArray<FVertexInstanceID> VIs;
+			const int32 IdxArr[3] = { T.X, T.Y, T.Z };
+			for (int32 k = 0; k < 3; ++k)
+			{
+				const FVertexInstanceID VI = MD.CreateVertexInstance(VIds[IdxArr[k]]);
+				INorm[VI] = SmoothN[IdxArr[k]];
+				IUV.Set(VI, 0, FVector2f(Positions[IdxArr[k]].X * 0.02f, Positions[IdxArr[k]].Z * 0.02f));
+				VIs.Add(VI);
+			}
+			MD.CreateTriangle(PG, VIs);
+		}
+		SM->CreateMeshDescription(0, MoveTemp(MD));
+		SM->CommitMeshDescription(0);
+		SM->Build(true);
+		return SM;
+	};
+
+	auto BuildCylinderMesh = [&](const FString& Name, float RadiusCm, float ZMin, float ZMax, int32 Segs, int32 Rings, UMaterialInterface* Mat = nullptr) -> UStaticMesh*
+	{
+		TArray<FVector3f> Pos;
+		TArray<FIntVector> Tris;
+		for (int32 r = 0; r <= Rings; ++r)
+		{
+			const float Z = FMath::Lerp(ZMin, ZMax, static_cast<float>(r) / static_cast<float>(Rings));
+			for (int32 s = 0; s < Segs; ++s)
+			{
+				const float Ang = (2.0f * PI * static_cast<float>(s)) / static_cast<float>(Segs);
+				Pos.Add(FVector3f(FMath::Cos(Ang) * RadiusCm, FMath::Sin(Ang) * RadiusCm, Z));
+			}
+		}
+		for (int32 r = 0; r < Rings; ++r)
+		{
+			for (int32 s = 0; s < Segs; ++s)
+			{
+				const int32 NextS = (s + 1) % Segs;
+				const int32 A = r * Segs + s;
+				const int32 B = r * Segs + NextS;
+				const int32 C = (r + 1) * Segs + NextS;
+				const int32 D = (r + 1) * Segs + s;
+				Tris.Add(FIntVector(A, D, C));
+				Tris.Add(FIntVector(A, C, B));
+			}
+		}
+		return CreateIndexedStaticMesh(Name, Pos, Tris, Mat);
+	};
+
+	// 1. ClassifyComponentLayerRank: interior facial anatomy (Rank 0), exact tokenization (Template/Desktop), and garment tokens (Bodice/Gown)
+	{
+		auto CheckRank = [](const TCHAR* CompName) -> int32
+		{
+			UStaticMeshComponent* Tmp = NewObject<UStaticMeshComponent>(GetTransientPackage(), FName(CompName), RF_Transient);
+			return ADO_NS::ClassifyComponentLayerRank(Tmp);
+		};
+		TestEqual(TEXT("Eyes -> Rank 0"), CheckRank(TEXT("Eyes")), 0);
+		TestEqual(TEXT("Teeth -> Rank 0"), CheckRank(TEXT("Teeth")), 0);
+		TestEqual(TEXT("Tongue -> Rank 0"), CheckRank(TEXT("Tongue")), 0);
+		TestEqual(TEXT("Eyelashes -> Rank 0"), CheckRank(TEXT("Eyelashes")), 0);
+		TestEqual(TEXT("TemplateMesh does not false-match plate (falls back to Rank 0)"), CheckRank(TEXT("TemplateMesh")), 0);
+		TestEqual(TEXT("DesktopProp does not false-match top (falls back to Rank 0)"), CheckRank(TEXT("DesktopProp")), 0);
+		TestEqual(TEXT("KneeCap does not false-match cap (falls back to Rank 0)"), CheckRank(TEXT("KneeCap")), 0);
+		TestEqual(TEXT("EndCap does not false-match cap (falls back to Rank 0)"), CheckRank(TEXT("EndCap")), 0);
+		TestEqual(TEXT("Breastplate -> Rank 3 armor"), CheckRank(TEXT("Breastplate")), 3);
+		TestEqual(TEXT("Underwear -> Rank 1"), CheckRank(TEXT("Underwear")), 1);
+		TestEqual(TEXT("Bodice -> Rank 2"), CheckRank(TEXT("Bodice")), 2);
+		TestEqual(TEXT("Gown -> Rank 2"), CheckRank(TEXT("Gown")), 2);
+	}
+
+	// 2. TopologyAudit: valence-6 radial needle spike (all lateral dihedrals < 60 deg) MUST be caught,
+	//    and single-walled meshes MUST report DoubleWallInnerVertCount == 0 & EstimatedWallThicknessCm == 0
+	{
+		const int32 N = 8;
+		const float Step = 1.0f;
+		TArray<FVector3f> Pos;
+		TArray<FIntVector> Tris;
+		for (int32 y = 0; y <= N; ++y)
+		{
+			for (int32 x = 0; x <= N; ++x)
+			{
+				const bool bCenter = (x == N / 2 && y == N / 2);
+				Pos.Add(FVector3f((x - N * 0.5f) * Step, (y - N * 0.5f) * Step, bCenter ? 4.0f : 0.0f));
+			}
+		}
+		for (int32 y = 0; y < N; ++y)
+		{
+			for (int32 x = 0; x < N; ++x)
+			{
+				const int32 V00 = y * (N + 1) + x;
+				const int32 V10 = V00 + 1;
+				const int32 V01 = V00 + (N + 1);
+				const int32 V11 = V01 + 1;
+				// Consistent diagonal gives interior vertices valence 6
+				Tris.Add(FIntVector(V00, V11, V10));
+				Tris.Add(FIntVector(V00, V01, V11));
+			}
+		}
+		TStrongObjectPtr<UStaticMesh> Valence6SpikeSM(CreateIndexedStaticMesh(TEXT("ADO_BugHunt_Valence6Spike"), Pos, Tris));
+		const FADOMeshTopologyAuditReport SpikeAudit = Sub->AuditMeshOrGarmentTopology(Valence6SpikeSM.Get());
+		TestTrue(TEXT("Valence-6 spike mesh audit succeeds"), SpikeAudit.bSuccess);
+		TestTrue(FString::Printf(TEXT("Valence-6 radial needle spike caught even when dihedrals < 60 deg (%s)"), *SpikeAudit.SummaryLog),
+			SpikeAudit.IsolatedSpikeVertCount >= 1);
+		TestFalse(TEXT("Single-walled spike mesh is not double-walled"), SpikeAudit.bIsDoubleWalledMesh);
+		TestEqual(TEXT("Single-walled mesh reports DoubleWallInnerVertCount == 0"), SpikeAudit.DoubleWallInnerVertCount, 0);
+		TestEqual(TEXT("Single-walled mesh reports EstimatedWallThicknessCm == 0"), SpikeAudit.EstimatedWallThicknessCm, 0.0f);
+
+		// Flat graded-density coplanar panel (0 deg dihedral, transitioning 1 cm -> 12 cm quads): MUST NOT false-flag TOPO_ISOLATED_SPIKES!
+		{
+			TArray<FVector3f> FlatPos;
+			TArray<FIntVector> FlatTris;
+			const float YCoords[6] = { -3.0f, -2.0f, -1.0f, 0.0f, 12.0f, 24.0f };
+			const float XCoords[5] = { -2.0f, -1.0f, 0.0f, 1.0f, 2.0f };
+			for (int32 iy = 0; iy < 6; ++iy)
+			{
+				for (int32 ix = 0; ix < 5; ++ix)
+				{
+					FlatPos.Add(FVector3f(XCoords[ix], YCoords[iy], 0.0f));
+				}
+			}
+			for (int32 iy = 0; iy < 5; ++iy)
+			{
+				for (int32 ix = 0; ix < 4; ++ix)
+				{
+					const int32 V00 = iy * 5 + ix;
+					const int32 V10 = V00 + 1;
+					const int32 V01 = V00 + 5;
+					const int32 V11 = V01 + 1;
+					FlatTris.Add(FIntVector(V00, V11, V10));
+					FlatTris.Add(FIntVector(V00, V01, V11));
+				}
+			}
+			TStrongObjectPtr<UStaticMesh> FlatGradedSM(CreateIndexedStaticMesh(TEXT("ADO_BugHunt_FlatGraded"), FlatPos, FlatTris));
+			const FADOMeshTopologyAuditReport FlatAudit = Sub->AuditMeshOrGarmentTopology(FlatGradedSM.Get());
+			TestTrue(TEXT("Flat graded-density panel audit succeeds"), FlatAudit.bSuccess);
+			TestEqual(FString::Printf(TEXT("Flat graded-density panel has 0 false spikes (%s)"), *FlatAudit.SummaryLog),
+				FlatAudit.IsolatedSpikeVertCount, 0);
+		}
+	}
+
+	// 3. MultiComponent: translucent outer garment fallback catches real poke-through,
+	//    disjoint cross-rank AABB component does NOT fabricate cross-rank defects,
+	//    and open-front back-wall garment does NOT false-flag back-wall poke-through.
+	{
+		FPreviewScene::ConstructionValues CV;
+		CV.SetTransactional(false);
+		CV.SetCreatePhysicsScene(false);
+		FPreviewScene Scene(CV);
+		UWorld* World = Scene.GetWorld();
+		TestNotNull(TEXT("PreviewScene World valid"), World);
+
+		// Opaque gray material & translucent sheer material
+		TStrongObjectPtr<UMaterial> OpaqueMat(NewObject<UMaterial>(
+			GetTransientPackage(), MakeUniqueObjectName(GetTransientPackage(), UMaterial::StaticClass(), TEXT("ADO_Test_OpaqueMat")), RF_Transient));
+		{
+			UMaterialExpressionConstant3Vector* C = NewObject<UMaterialExpressionConstant3Vector>(OpaqueMat.Get());
+			C->Constant = FLinearColor(0.55f, 0.45f, 0.40f, 1.0f);
+			OpaqueMat->GetExpressionCollection().AddExpression(C);
+			OpaqueMat->GetEditorOnlyData()->BaseColor.Connect(0, C);
+			OpaqueMat->PostEditChange();
+		}
+		TStrongObjectPtr<UMaterial> SheerMat(NewObject<UMaterial>(
+			GetTransientPackage(), MakeUniqueObjectName(GetTransientPackage(), UMaterial::StaticClass(), TEXT("ADO_Test_SheerMat")), RF_Transient));
+		{
+			SheerMat->BlendMode = BLEND_Translucent;
+			UMaterialExpressionConstant3Vector* C = NewObject<UMaterialExpressionConstant3Vector>(SheerMat.Get());
+			C->Constant = FLinearColor(0.75f, 0.78f, 0.85f, 1.0f);
+			UMaterialExpressionConstant* Op = NewObject<UMaterialExpressionConstant>(SheerMat.Get());
+			Op->R = 0.35f;
+			SheerMat->GetExpressionCollection().AddExpression(C);
+			SheerMat->GetExpressionCollection().AddExpression(Op);
+			SheerMat->GetEditorOnlyData()->BaseColor.Connect(0, C);
+			SheerMat->GetEditorOnlyData()->Opacity.Connect(0, Op);
+			SheerMat->PostEditChange();
+		}
+
+		// Translucent garment (radius 14.4 cm) poking inside Body cylinder (radius 15.0 cm) by 6 mm -> must detect poke!
+		TStrongObjectPtr<UStaticMesh> BodyCyl(BuildCylinderMesh(TEXT("ADO_BugHunt_BodyCyl"), 15.0f, 0.0f, 130.0f, 24, 10, OpaqueMat.Get()));
+		TStrongObjectPtr<UStaticMesh> SheerPokeCyl(BuildCylinderMesh(TEXT("ADO_BugHunt_SheerPokeCyl"), 14.4f, 55.0f, 115.0f, 24, 8, SheerMat.Get()));
+
+		AActor* SheerActor = World->SpawnActor<AActor>();
+		UStaticMeshComponent* BodyComp = NewObject<UStaticMeshComponent>(SheerActor, TEXT("Body"));
+		BodyComp->SetStaticMesh(BodyCyl.Get());
+		SheerActor->SetRootComponent(BodyComp);
+		BodyComp->RegisterComponent();
+
+		UStaticMeshComponent* SheerComp = NewObject<UStaticMeshComponent>(SheerActor, TEXT("TunicSheer"));
+		SheerComp->SetStaticMesh(SheerPokeCyl.Get());
+		SheerComp->SetupAttachment(BodyComp);
+		SheerComp->RegisterComponent();
+
+		World->SendAllEndOfFrameUpdates();
+		FlushRenderingCommands();
+
+		const FADOActorMultiComponentReport SheerRep = Sub->RunActorMultiComponentDataOptics(
+			SheerActor, 128, /*bIncludeFourCanonicalViews=*/false, TEXT(""), 14.0f, 22.0f);
+		int32 SheerOverlapPx = 0;
+		for (const FADOLayerPairMetric& PM : SheerRep.LayerPairMetrics) SheerOverlapPx += PM.OverlappingPixelCount;
+		TestTrue(FString::Printf(TEXT("Translucent TunicSheer evaluated via GPU-deformed fallback (%s)"), *SheerRep.SummaryLog),
+			SheerOverlapPx > 0 && SheerRep.TotalPokeThroughPixels > 0);
+
+		// Open-front back-wall garment behind Body (only back hemisphere of cylinder, outward normals facing -Y away from +Y Front camera):
+		// must NOT false-flag back-wall poke-through!
+		{
+			TArray<FVector3f> BackPos;
+			TArray<FIntVector> BackTris;
+			const int32 Segs = 12;
+			const int32 Rings = 8;
+			for (int32 r = 0; r <= Rings; ++r)
+			{
+				const float Z = FMath::Lerp(55.0f, 115.0f, static_cast<float>(r) / static_cast<float>(Rings));
+				for (int32 s = 0; s <= Segs; ++s)
+				{
+					// Angles in [PI, 2*PI] => Y <= 0 (back wall behind Body when viewed from +Y)
+					const float Ang = FMath::Lerp(PI, 2.0f * PI, static_cast<float>(s) / static_cast<float>(Segs));
+					BackPos.Add(FVector3f(FMath::Cos(Ang) * 15.8f, FMath::Sin(Ang) * 15.8f, Z));
+				}
+			}
+			for (int32 r = 0; r < Rings; ++r)
+			{
+				for (int32 s = 0; s < Segs; ++s)
+				{
+					const int32 A = r * (Segs + 1) + s;
+					const int32 B = A + 1;
+					const int32 C = (r + 1) * (Segs + 1) + s + 1;
+					const int32 D = (r + 1) * (Segs + 1) + s;
+					BackTris.Add(FIntVector(A, D, C));
+					BackTris.Add(FIntVector(A, C, B));
+				}
+			}
+			TStrongObjectPtr<UMaterial> TwoSidedMat(NewObject<UMaterial>(
+				GetTransientPackage(), MakeUniqueObjectName(GetTransientPackage(), UMaterial::StaticClass(), TEXT("ADO_Test_TwoSidedMat")), RF_Transient));
+			{
+				TwoSidedMat->TwoSided = true;
+				UMaterialExpressionConstant3Vector* C = NewObject<UMaterialExpressionConstant3Vector>(TwoSidedMat.Get());
+				C->Constant = FLinearColor(0.45f, 0.55f, 0.70f, 1.0f);
+				TwoSidedMat->GetExpressionCollection().AddExpression(C);
+				TwoSidedMat->GetEditorOnlyData()->BaseColor.Connect(0, C);
+				TwoSidedMat->PostEditChange();
+			}
+			TStrongObjectPtr<UStaticMesh> BackWallTunic(CreateIndexedStaticMesh(TEXT("ADO_BugHunt_BackWallTunic"), BackPos, BackTris, TwoSidedMat.Get()));
+			AActor* BackWallActor = World->SpawnActor<AActor>();
+			BackWallActor->SetActorLocation(FVector(250.0, 0.0, 0.0));
+			UStaticMeshComponent* BWBody = NewObject<UStaticMeshComponent>(BackWallActor, TEXT("Body"));
+			BWBody->SetStaticMesh(BodyCyl.Get());
+			BackWallActor->SetRootComponent(BWBody);
+			BWBody->RegisterComponent();
+			UStaticMeshComponent* BWTunic = NewObject<UStaticMeshComponent>(BackWallActor, TEXT("TunicOpenFront"));
+			BWTunic->SetStaticMesh(BackWallTunic.Get());
+			BWTunic->SetupAttachment(BWBody);
+			BWTunic->RegisterComponent();
+
+			World->SendAllEndOfFrameUpdates();
+			FlushRenderingCommands();
+
+			const FADOActorMultiComponentReport BWRep = Sub->RunActorMultiComponentDataOptics(
+				BackWallActor, 128, /*bIncludeFourCanonicalViews=*/false, TEXT(""), 25.0f, 22.0f);
+			TestEqual(FString::Printf(TEXT("Open-front back-wall garment behind Body triggers 0 false poke-through pixels (%s)"), *BWRep.SummaryLog),
+				BWRep.TotalPokeThroughPixels, 0);
+		}
+
+		// Disjoint cross-rank prop 90 cm away from Body: clean garment (radius 15.6 cm outside 15.0 cm Body) + far ArmorProp (Rank 3)
+		TStrongObjectPtr<UStaticMesh> CleanTunicCyl(BuildCylinderMesh(TEXT("ADO_BugHunt_CleanTunicCyl"), 15.6f, 55.0f, 115.0f, 24, 8, OpaqueMat.Get()));
+		TStrongObjectPtr<UStaticMesh> FarArmorCyl(BuildCylinderMesh(TEXT("ADO_BugHunt_FarArmorCyl"), 5.0f, 60.0f, 90.0f, 12, 4, OpaqueMat.Get()));
+
+		AActor* DisjointActor = World->SpawnActor<AActor>();
+		DisjointActor->SetActorLocation(FVector(500.0, 0.0, 0.0));
+		UStaticMeshComponent* DBody = NewObject<UStaticMeshComponent>(DisjointActor, TEXT("Body"));
+		DBody->SetStaticMesh(BodyCyl.Get());
+		DisjointActor->SetRootComponent(DBody);
+		DBody->RegisterComponent();
+
+		UStaticMeshComponent* DTunic = NewObject<UStaticMeshComponent>(DisjointActor, TEXT("TunicOuter"));
+		DTunic->SetStaticMesh(CleanTunicCyl.Get());
+		DTunic->SetupAttachment(DBody);
+		DTunic->RegisterComponent();
+
+		UStaticMeshComponent* DFarArmor = NewObject<UStaticMeshComponent>(DisjointActor, TEXT("ArmorShield"));
+		DFarArmor->SetStaticMesh(FarArmorCyl.Get());
+		DFarArmor->SetupAttachment(DBody);
+		DFarArmor->SetRelativeLocation(FVector(90.0, 0.0, 0.0));
+		DFarArmor->RegisterComponent();
+
+		World->SendAllEndOfFrameUpdates();
+		FlushRenderingCommands();
+
+		const FADOActorMultiComponentReport DisjointRep = Sub->RunActorMultiComponentDataOptics(
+			DisjointActor, 128, /*bIncludeFourCanonicalViews=*/false, TEXT(""), 14.0f, 22.0f);
+		TestEqual(FString::Printf(TEXT("Disjoint ArmorShield causes 0 false poke-through pixels (%s)"), *DisjointRep.SummaryLog),
+			DisjointRep.TotalPokeThroughPixels, 0);
+		TestEqual(FString::Printf(TEXT("Clean Tunic + disjoint far ArmorShield causes 0 false hover pixels (%s)"), *DisjointRep.SummaryLog),
+			DisjointRep.TotalHoveringFloatingPixels, 0);
+
+		// 4. GarmentFit multi-layer support: headless Body (0..130 cm) + Face (130..155 cm) + fitted Tunic (60..124 cm, 4 mm clearance)
+		TStrongObjectPtr<UStaticMesh> FaceCyl(BuildCylinderMesh(TEXT("ADO_BugHunt_FaceCyl"), 9.5f, 130.0f, 155.0f, 18, 6, OpaqueMat.Get()));
+		AActor* MultiLayerActor = World->SpawnActor<AActor>();
+		MultiLayerActor->SetActorLocation(FVector(1000.0, 0.0, 0.0));
+		UStaticMeshComponent* MLBody = NewObject<UStaticMeshComponent>(MultiLayerActor, TEXT("Body"));
+		MLBody->SetStaticMesh(BodyCyl.Get());
+		MultiLayerActor->SetRootComponent(MLBody);
+		MLBody->RegisterComponent();
+
+		UStaticMeshComponent* MLFace = NewObject<UStaticMeshComponent>(MultiLayerActor, TEXT("Face"));
+		MLFace->SetStaticMesh(FaceCyl.Get());
+		MLFace->SetupAttachment(MLBody);
+		MLFace->RegisterComponent();
+
+		UStaticMeshComponent* MLTunic = NewObject<UStaticMeshComponent>(MultiLayerActor, TEXT("Tunic"));
+		MLTunic->SetStaticMesh(CleanTunicCyl.Get());
+		MLTunic->SetupAttachment(MLBody);
+		MLTunic->RegisterComponent();
+
+		World->SendAllEndOfFrameUpdates();
+		FlushRenderingCommands();
+
+		TArray<UPrimitiveComponent*> ExtraSupports = { MLFace };
+		const FADOGarmentFitReport MLRep = Sub->RunMultiLayerGarmentFitDataOptics(
+			MLBody, MLTunic, ExtraSupports, TEXT(""), 128, TEXT("tunic"), -1.0f);
+		TestTrue(FString::Printf(TEXT("Headless Body + Face multi-layer Tunic passes GarmentFit (%s)"), *MLRep.SummaryLog),
+			MLRep.bPassed);
+		TestEqual(TEXT("Multi-layer fitted Tunic has 0 poke-through vertices"), MLRep.TotalPokeThroughVertexCount, 0);
+
+		// 5. ClothSettle: bDisableClothSimulation == true MUST fail closed with FROZEN_RIGID_CLOTH_SIM & SimulatedSubsteps == 0
+		const TArray<ADOPoseTestHelpers::FBoneDef> ClothBones = {
+			{ TEXT("root"), INDEX_NONE, FTransform::Identity },
+			{ TEXT("pelvis"), 0, FTransform(FVector(0.0, 0.0, 80.0)) }
+		};
+		TStrongObjectPtr<USkeletalMesh> ClothSkelMesh(ADOPoseTestHelpers::BuildSkeletonOnlyMesh(TEXT("ADO_BugHunt_DisabledCloth"), ClothBones));
+		AActor* ClothActor = World->SpawnActor<AActor>();
+		ClothActor->SetActorLocation(FVector(1500.0, 0.0, 0.0));
+		UStaticMeshComponent* ClothBody = NewObject<UStaticMeshComponent>(ClothActor, TEXT("Body"));
+		ClothBody->SetStaticMesh(BodyCyl.Get());
+		ClothActor->SetRootComponent(ClothBody);
+		ClothBody->RegisterComponent();
+
+		USkeletalMeshComponent* DisabledClothComp = NewObject<USkeletalMeshComponent>(ClothActor, TEXT("DisabledCloth"));
+		DisabledClothComp->SetSkeletalMesh(ClothSkelMesh.Get());
+		DisabledClothComp->bDisableClothSimulation = true;
+		DisabledClothComp->SetupAttachment(ClothBody);
+		DisabledClothComp->RegisterComponent();
+		DisabledClothComp->InitAnim(true);
+		DisabledClothComp->RefreshBoneTransforms();
+
+		const FADOClothSettleDeltaReport FrozenRep = Sub->RunClothSettleDeltaOptics(
+			ClothBody, DisabledClothComp, 10, 1.0f / 60.0f, 8.0f, 2.0f);
+		TestFalse(FString::Printf(TEXT("bDisableClothSimulation=true fails closed (%s)"), *FrozenRep.SummaryLog), FrozenRep.bPassed);
+		TestEqual(TEXT("bDisableClothSimulation=true reports SimulatedSubsteps == 0"), FrozenRep.SimulatedSubsteps, 0);
+		TestEqual(TEXT("bDisableClothSimulation=true reports FROZEN_RIGID_CLOTH_SIM"),
+			FrozenRep.FailureCode, FString(TEXT("FROZEN_RIGID_CLOTH_SIM")));
+
+		// 6. ContourSymmetry: smooth wide central sternum ridge (+14 mm at X=0) MUST yield negative CentralValleyDepthMm < -2 mm
+		//    and flag bCentralRidgeAnomaly == true (previously masked by scanning LeftPeak/RightPeak right up to BandMidX +/- 1).
+		{
+			const int32 GridX = 24;
+			const int32 GridZ = 24;
+			TArray<FVector3f> RidgePos;
+			TArray<FIntVector> RidgeTris;
+			// Torso slab facing +Y (forward), width X in [-18, +18], height Z in [0, 160]
+			for (int32 iz = 0; iz <= GridZ; ++iz)
+			{
+				const float Z = (160.0f * static_cast<float>(iz)) / static_cast<float>(GridZ);
+				for (int32 ix = 0; ix <= GridX; ++ix)
+				{
+					const float X = FMath::Lerp(-18.0f, 18.0f, static_cast<float>(ix) / static_cast<float>(GridX));
+					// Smooth wide central sternum ridge at chest height (Z ~ 115 cm = 72% of 160 cm): +1.6 cm (+16 mm) at X=0
+					const float Gx = FMath::Exp(-(X * X) / (2.0f * 6.0f * 6.0f));
+					const float Gz = FMath::Exp(-FMath::Square(Z - 115.2f) / (2.0f * 14.0f * 14.0f));
+					const float Y = 10.0f + 1.6f * Gx * Gz;
+					RidgePos.Add(FVector3f(X, Y, Z));
+				}
+			}
+			for (int32 iz = 0; iz < GridZ; ++iz)
+			{
+				for (int32 ix = 0; ix < GridX; ++ix)
+				{
+					const int32 V00 = iz * (GridX + 1) + ix;
+					const int32 V10 = V00 + 1;
+					const int32 V01 = V00 + (GridX + 1);
+					const int32 V11 = V01 + 1;
+					RidgeTris.Add(FIntVector(V00, V10, V11));
+					RidgeTris.Add(FIntVector(V00, V11, V01));
+				}
+			}
+			TStrongObjectPtr<UStaticMesh> RidgeSM(CreateIndexedStaticMesh(TEXT("ADO_BugHunt_CentralRidge"), RidgePos, RidgeTris, OpaqueMat.Get()));
+			AActor* RidgeActor = World->SpawnActor<AActor>();
+			RidgeActor->SetActorLocation(FVector(2000.0, 0.0, 0.0));
+			UStaticMeshComponent* RidgeComp = NewObject<UStaticMeshComponent>(RidgeActor, TEXT("ChestRidge"));
+			RidgeComp->SetStaticMesh(RidgeSM.Get());
+			RidgeActor->SetRootComponent(RidgeComp);
+			RidgeComp->RegisterComponent();
+
+			World->SendAllEndOfFrameUpdates();
+			FlushRenderingCommands();
+
+			const FADOContourAndSymmetryReport RidgeRep = Sub->RunContourAndSymmetryDataOptics(RidgeActor, 256);
+			bool bFoundChestBand = false;
+			bool bCaughtCentralRidge = false;
+			float ChestValleyMm = 999.0f;
+			for (const FADOContourCrossSectionBand& Band : RidgeRep.CrossSectionBands)
+			{
+				if (Band.BandName == FName(TEXT("ChestBust_72Pct")))
+				{
+					bFoundChestBand = true;
+					bCaughtCentralRidge = Band.bCentralRidgeAnomaly;
+					ChestValleyMm = Band.CentralValleyDepthMm;
+				}
+			}
+			TestTrue(TEXT("ContourSymmetry evaluated ChestBust_72Pct band"), bFoundChestBand);
+			TestTrue(FString::Printf(TEXT("Wide central sternum ridge yields CentralValleyDepthMm < -2 mm (actual=%.2f mm)"), ChestValleyMm),
+				ChestValleyMm < -2.0f);
+			TestTrue(FString::Printf(TEXT("Wide central sternum ridge flags bCentralRidgeAnomaly (%s)"), *RidgeRep.SummaryLog),
+				bCaughtCentralRidge);
+
+			// Smooth circular cylinder (R=16 cm) MUST NOT false-flag bCentralRidgeAnomaly under the ellipse-invariant ratio!
+			TStrongObjectPtr<UStaticMesh> SmoothCyl(BuildCylinderMesh(TEXT("ADO_BugHunt_SmoothCyl"), 16.0f, 0.0f, 160.0f, 32, 16, OpaqueMat.Get()));
+			AActor* SmoothActor = World->SpawnActor<AActor>();
+			SmoothActor->SetActorLocation(FVector(2500.0, 0.0, 0.0));
+			UStaticMeshComponent* SmoothComp = NewObject<UStaticMeshComponent>(SmoothActor, TEXT("SmoothTorso"));
+			SmoothComp->SetStaticMesh(SmoothCyl.Get());
+			SmoothActor->SetRootComponent(SmoothComp);
+			SmoothComp->RegisterComponent();
+			World->SendAllEndOfFrameUpdates();
+			FlushRenderingCommands();
+
+			const FADOContourAndSymmetryReport SmoothRep = Sub->RunContourAndSymmetryDataOptics(SmoothActor, 256);
+			bool bSmoothFalseRidge = false;
+			for (const FADOContourCrossSectionBand& Band : SmoothRep.CrossSectionBands)
+			{
+				if (Band.BandName == FName(TEXT("ChestBust_72Pct")) && Band.bCentralRidgeAnomaly)
+				{
+					bSmoothFalseRidge = true;
+				}
+			}
+			TestFalse(FString::Printf(TEXT("Smooth circular cylinder does NOT false-flag bCentralRidgeAnomaly (%s)"), *SmoothRep.SummaryLog),
+				bSmoothFalseRidge);
+		}
+	}
+
+	return true;
+}
+
 #endif // WITH_DEV_AUTOMATION_TESTS

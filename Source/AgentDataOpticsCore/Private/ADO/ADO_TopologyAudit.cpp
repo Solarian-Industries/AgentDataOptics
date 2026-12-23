@@ -680,8 +680,10 @@ namespace ADO_NS
 		Report.bIsDoubleWalledMesh = (Report.DoubleWallInnerVertCount >= FMath::Max(16, Report.TotalVertices / 20));
 		if (!Report.bIsDoubleWalledMesh)
 		{
-			// Never strip inner-lining candidate triangles on single-walled meshes (prevents fake holes at tight pleats/creases!)
+			// Never strip inner-lining candidate triangles or report fake wall thickness on single-walled meshes (prevents fake holes at tight pleats/creases!)
 			InnerToOuterVid.Reset();
+			Report.DoubleWallInnerVertCount = 0;
+			WallThicknessSamples.Reset();
 		}
 		if (WallThicknessSamples.Num() > 0)
 		{
@@ -849,18 +851,49 @@ namespace ADO_NS
 		Report.bHasBoxyAuthoredCreases = (Report.SharpOuterCreaseEdgeCount >= 4 && Report.MaxOuterDihedralDeg > 52.0f);
 
 		const float SpikeDistFloor = FMath::Max(0.45f, Report.OuterMedianEdgeLengthCm * 2.5f);
+		const float SpikeEdgeFloor = FMath::Max(0.45f, Report.OuterMedianEdgeLengthCm * 2.2f);
 		for (const auto& CKV : CanonPos)
 		{
 			const int32 CK = CKV.Key;
 			if (OpenBorderCanon.Contains(CK)) continue;
-			if (VertMaxDihedralDeg.FindRef(CK) < 70.0f) continue;
 			if (const TArray<int32>* Nbrs = OuterAdj.Find(CK))
 			{
 				if (Nbrs->Num() < 3) continue;
 				FVector3f AvgP = FVector3f::ZeroVector;
-				for (const int32 NC : *Nbrs) AvgP += CanonPos.FindRef(NC);
+				float MaxIncidentEdge = 0.0f;
+				float SumIncidentEdge = 0.0f;
+				for (const int32 NC : *Nbrs)
+				{
+					const FVector3f NP = CanonPos.FindRef(NC);
+					AvgP += NP;
+					const float EdgeLen = FVector3f::Dist(CKV.Value, NP);
+					MaxIncidentEdge = FMath::Max(MaxIncidentEdge, EdgeLen);
+					SumIncidentEdge += EdgeLen;
+				}
 				AvgP /= static_cast<float>(Nbrs->Num());
-				if (FVector3f::Dist(CKV.Value, AvgP) > SpikeDistFloor)
+				const float DistToAvg = FVector3f::Dist(CKV.Value, AvgP);
+				const float MeanIncidentEdge = SumIncidentEdge / static_cast<float>(Nbrs->Num());
+				const float PeakRatio = DistToAvg / FMath::Max(MeanIncidentEdge, 1.0e-4f);
+				const float VertDihed = VertMaxDihedralDeg.FindRef(CK);
+
+				// Classic sharp-dihedral spike OR true 3D out-of-plane radial needle/cone spike
+				// (on a valence-6+ cone, lateral dihedrals are mathematically bounded < 60 deg even for an arbitrarily tall needle;
+				// requiring VertDihed >= 20 deg AND MinNeighborConeDot > 0.45 proves every neighbor sits below the cone apex,
+				// preventing false flags on flat coplanar graded-density quads!).
+				const bool bSharpDihedralSpike = (VertDihed >= 70.0f) && (DistToAvg > SpikeDistFloor);
+				bool bRadialConeSpike = false;
+				if (!bSharpDihedralSpike && VertDihed >= 20.0f && DistToAvg > SpikeDistFloor && MaxIncidentEdge > SpikeEdgeFloor && PeakRatio > 0.65f)
+				{
+					const FVector3f ConeAxis = (CKV.Value - AvgP) / DistToAvg;
+					float MinNeighborConeDot = 1.0f;
+					for (const int32 NC : *Nbrs)
+					{
+						const FVector3f EdgeFromNbr = (CKV.Value - CanonPos.FindRef(NC)).GetSafeNormal();
+						MinNeighborConeDot = FMath::Min(MinNeighborConeDot, FVector3f::DotProduct(EdgeFromNbr, ConeAxis));
+					}
+					bRadialConeSpike = (MinNeighborConeDot > 0.45f);
+				}
+				if (bSharpDihedralSpike || bRadialConeSpike)
 				{
 					++Report.IsolatedSpikeVertCount;
 				}
@@ -1138,7 +1171,7 @@ namespace ADO_NS
 		}
 		if (Report.IsolatedSpikeVertCount > 0)
 		{
-			Report.Findings.Add(FString::Printf(TEXT("Isolated outer mesh spikes detected (%d vertices > 2.5x median edge with > 70 deg dihedral)."), Report.IsolatedSpikeVertCount));
+			Report.Findings.Add(FString::Printf(TEXT("Isolated outer mesh spikes detected (%d vertices > 2.5x median edge forming sharp dihedral or radial cone needles)."), Report.IsolatedSpikeVertCount));
 		}
 		if (Report.bIsDoubleWalledMesh)
 		{

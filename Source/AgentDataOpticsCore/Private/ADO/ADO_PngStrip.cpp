@@ -327,13 +327,13 @@ namespace ADO_NS
 			255);
 	}
 
-	FColor ColorFromSignedClearanceMm(float ClearanceMm, bool bIsSupportZone, float UpperLimitMm)
+	FColor ColorFromSignedClearanceMm(float ClearanceMm, bool bIsSupportZone, float UpperLimitMm, float PokeFloorMm)
 	{
 		if (!FMath::IsFinite(ClearanceMm))
 		{
 			return FColor(255, 0, 255, 255); // Magenta error sentinel for NaN/Inf
 		}
-		if (ClearanceMm < 0.0f)
+		if (ClearanceMm < PokeFloorMm)
 		{
 			return FColor(245, 36, 48, 255); // Red = Poke-through
 		}
