@@ -5,31 +5,53 @@
 #include "HAL/CriticalSection.h"
 #include "Misc/ScopeRWLock.h"
 #include "Modules/ModuleManager.h"
+#include <atomic>
 
 namespace ADO_NS
 {
 	namespace OptionalBackendsInternal
 	{
-		static FRWLock GBackendLock;
-		static FGroomBackendHooks GGroomHooks;
-		static bool bHasGroomHooks = false;
-
-		static FGeoCacheBackendHooks GGeoCacheHooks;
-		static bool bHasGeoCacheHooks = false;
+		// Function-local Meyer's singletons guarantee safe cross-TU initialization order
+		// when vendored builds (ADO_WITH_GROOM=1 / ADO_WITH_GEOMETRY_CACHE=1) self-register at static init.
+		static FRWLock& GetBackendLock()
+		{
+			static FRWLock Lock;
+			return Lock;
+		}
+		static FGroomBackendHooks& GetGroomHooks()
+		{
+			static FGroomBackendHooks Hooks;
+			return Hooks;
+		}
+		static bool& GetHasGroomHooks()
+		{
+			static bool bHas = false;
+			return bHas;
+		}
+		static FGeoCacheBackendHooks& GetGeoCacheHooks()
+		{
+			static FGeoCacheBackendHooks Hooks;
+			return Hooks;
+		}
+		static bool& GetHasGeoCacheHooks()
+		{
+			static bool bHas = false;
+			return bHas;
+		}
 
 #if !defined(ADO_VENDORED) || !ADO_VENDORED
-		static bool bAttemptedLazyGroomLoad = false;
-		static bool bAttemptedLazyGeoCacheLoad = false;
+		static std::atomic<bool> GAttemptedLazyGroomLoad{ false };
+		static std::atomic<bool> GAttemptedLazyGeoCacheLoad{ false };
 
 		static void TryEnsureGroomBackendLoaded()
 		{
-			if (!IsInGameThread() || IsEngineExitRequested() || bAttemptedLazyGroomLoad)
+			if (!IsInGameThread() || IsEngineExitRequested() || GAttemptedLazyGroomLoad.load(std::memory_order_acquire))
 			{
 				return;
 			}
 			{
-				FReadScopeLock Lock(GBackendLock);
-				if (bHasGroomHooks)
+				FReadScopeLock Lock(GetBackendLock());
+				if (GetHasGroomHooks())
 				{
 					return;
 				}
@@ -39,7 +61,7 @@ namespace ADO_NS
 			{
 				return;
 			}
-			bAttemptedLazyGroomLoad = true;
+			GAttemptedLazyGroomLoad.store(true, std::memory_order_release);
 			if (!MM.IsModuleLoaded(TEXT("AgentDataOpticsGroom")) && MM.ModuleExists(TEXT("AgentDataOpticsGroom")))
 			{
 				MM.LoadModule(TEXT("AgentDataOpticsGroom"));
@@ -48,13 +70,13 @@ namespace ADO_NS
 
 		static void TryEnsureGeoCacheBackendLoaded()
 		{
-			if (!IsInGameThread() || IsEngineExitRequested() || bAttemptedLazyGeoCacheLoad)
+			if (!IsInGameThread() || IsEngineExitRequested() || GAttemptedLazyGeoCacheLoad.load(std::memory_order_acquire))
 			{
 				return;
 			}
 			{
-				FReadScopeLock Lock(GBackendLock);
-				if (bHasGeoCacheHooks)
+				FReadScopeLock Lock(GetBackendLock());
+				if (GetHasGeoCacheHooks())
 				{
 					return;
 				}
@@ -64,7 +86,7 @@ namespace ADO_NS
 			{
 				return;
 			}
-			bAttemptedLazyGeoCacheLoad = true;
+			GAttemptedLazyGeoCacheLoad.store(true, std::memory_order_release);
 			if (!MM.IsModuleLoaded(TEXT("AgentDataOpticsGeoCache")) && MM.ModuleExists(TEXT("AgentDataOpticsGeoCache")))
 			{
 				MM.LoadModule(TEXT("AgentDataOpticsGeoCache"));
@@ -75,24 +97,28 @@ namespace ADO_NS
 
 	void RegisterGroomBackend(const FGroomBackendHooks& Hooks)
 	{
-		FWriteScopeLock Lock(OptionalBackendsInternal::GBackendLock);
-		OptionalBackendsInternal::GGroomHooks = Hooks;
-		OptionalBackendsInternal::bHasGroomHooks =
+		FWriteScopeLock Lock(OptionalBackendsInternal::GetBackendLock());
+		OptionalBackendsInternal::GetGroomHooks() = Hooks;
+		OptionalBackendsInternal::GetHasGroomHooks() =
 			(Hooks.InspectGroom != nullptr ||
 			 Hooks.ReadStrands != nullptr ||
 			 Hooks.InspectGroomAsset != nullptr ||
 			 Hooks.AuditGroomCardBindingAndRbfHealth != nullptr ||
 			 Hooks.AutoFixMetaHumanMediumGroomCardBinding != nullptr ||
 			 Hooks.DoesMaterialSlotRequireHairStrandsUsage != nullptr);
+#if !defined(ADO_VENDORED) || !ADO_VENDORED
+		OptionalBackendsInternal::GAttemptedLazyGroomLoad.store(false, std::memory_order_release);
+#endif
 	}
 
 	void UnregisterGroomBackend()
 	{
-		FWriteScopeLock Lock(OptionalBackendsInternal::GBackendLock);
-		OptionalBackendsInternal::GGroomHooks = FGroomBackendHooks();
-		OptionalBackendsInternal::bHasGroomHooks = false;
+		FWriteScopeLock Lock(OptionalBackendsInternal::GetBackendLock());
+		OptionalBackendsInternal::GetGroomHooks() = FGroomBackendHooks();
+		OptionalBackendsInternal::GetHasGroomHooks() = false;
 #if !defined(ADO_VENDORED) || !ADO_VENDORED
-		OptionalBackendsInternal::bAttemptedLazyGroomLoad = true;
+		// Only lock out future lazy loads during engine shutdown (allow Live Coding / hot-reload recovery!)
+		OptionalBackendsInternal::GAttemptedLazyGroomLoad.store(IsEngineExitRequested(), std::memory_order_release);
 #endif
 	}
 
@@ -101,13 +127,13 @@ namespace ADO_NS
 #if !defined(ADO_VENDORED) || !ADO_VENDORED
 		OptionalBackendsInternal::TryEnsureGroomBackendLoaded();
 #endif
-		FReadScopeLock Lock(OptionalBackendsInternal::GBackendLock);
-		if (!OptionalBackendsInternal::bHasGroomHooks)
+		FReadScopeLock Lock(OptionalBackendsInternal::GetBackendLock());
+		if (!OptionalBackendsInternal::GetHasGroomHooks())
 		{
 			OutHooks = FGroomBackendHooks();
 			return false;
 		}
-		OutHooks = OptionalBackendsInternal::GGroomHooks;
+		OutHooks = OptionalBackendsInternal::GetGroomHooks();
 		return true;
 	}
 
@@ -119,25 +145,28 @@ namespace ADO_NS
 #if !defined(ADO_VENDORED) || !ADO_VENDORED
 		OptionalBackendsInternal::TryEnsureGroomBackendLoaded();
 #endif
-		FReadScopeLock Lock(OptionalBackendsInternal::GBackendLock);
-		return OptionalBackendsInternal::bHasGroomHooks;
+		FReadScopeLock Lock(OptionalBackendsInternal::GetBackendLock());
+		return OptionalBackendsInternal::GetHasGroomHooks();
 #endif
 	}
 
 	void RegisterGeoCacheBackend(const FGeoCacheBackendHooks& Hooks)
 	{
-		FWriteScopeLock Lock(OptionalBackendsInternal::GBackendLock);
-		OptionalBackendsInternal::GGeoCacheHooks = Hooks;
-		OptionalBackendsInternal::bHasGeoCacheHooks = (Hooks.CompareMeshToGeometryCache != nullptr);
+		FWriteScopeLock Lock(OptionalBackendsInternal::GetBackendLock());
+		OptionalBackendsInternal::GetGeoCacheHooks() = Hooks;
+		OptionalBackendsInternal::GetHasGeoCacheHooks() = (Hooks.CompareMeshToGeometryCache != nullptr);
+#if !defined(ADO_VENDORED) || !ADO_VENDORED
+		OptionalBackendsInternal::GAttemptedLazyGeoCacheLoad.store(false, std::memory_order_release);
+#endif
 	}
 
 	void UnregisterGeoCacheBackend()
 	{
-		FWriteScopeLock Lock(OptionalBackendsInternal::GBackendLock);
-		OptionalBackendsInternal::GGeoCacheHooks = FGeoCacheBackendHooks();
-		OptionalBackendsInternal::bHasGeoCacheHooks = false;
+		FWriteScopeLock Lock(OptionalBackendsInternal::GetBackendLock());
+		OptionalBackendsInternal::GetGeoCacheHooks() = FGeoCacheBackendHooks();
+		OptionalBackendsInternal::GetHasGeoCacheHooks() = false;
 #if !defined(ADO_VENDORED) || !ADO_VENDORED
-		OptionalBackendsInternal::bAttemptedLazyGeoCacheLoad = true;
+		OptionalBackendsInternal::GAttemptedLazyGeoCacheLoad.store(IsEngineExitRequested(), std::memory_order_release);
 #endif
 	}
 
@@ -146,13 +175,13 @@ namespace ADO_NS
 #if !defined(ADO_VENDORED) || !ADO_VENDORED
 		OptionalBackendsInternal::TryEnsureGeoCacheBackendLoaded();
 #endif
-		FReadScopeLock Lock(OptionalBackendsInternal::GBackendLock);
-		if (!OptionalBackendsInternal::bHasGeoCacheHooks)
+		FReadScopeLock Lock(OptionalBackendsInternal::GetBackendLock());
+		if (!OptionalBackendsInternal::GetHasGeoCacheHooks())
 		{
 			OutHooks = FGeoCacheBackendHooks();
 			return false;
 		}
-		OutHooks = OptionalBackendsInternal::GGeoCacheHooks;
+		OutHooks = OptionalBackendsInternal::GetGeoCacheHooks();
 		return true;
 	}
 
@@ -164,8 +193,8 @@ namespace ADO_NS
 #if !defined(ADO_VENDORED) || !ADO_VENDORED
 		OptionalBackendsInternal::TryEnsureGeoCacheBackendLoaded();
 #endif
-		FReadScopeLock Lock(OptionalBackendsInternal::GBackendLock);
-		return OptionalBackendsInternal::bHasGeoCacheHooks;
+		FReadScopeLock Lock(OptionalBackendsInternal::GetBackendLock());
+		return OptionalBackendsInternal::GetHasGeoCacheHooks();
 #endif
 	}
 }

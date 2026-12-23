@@ -24,8 +24,12 @@
 #include "ADO/ADO_UmgHud.h"
 
 #include "AssetCompilingManager.h"
+#include "Animation/AnimData/IAnimationDataController.h"
+#include "Animation/AnimSequence.h"
 #include "Animation/Skeleton.h"
+#include "AnimationUtils.h"
 #include "BoneWeights.h"
+#include "Components/ChildActorComponent.h"
 #include "Components/DynamicMeshComponent.h"
 #include "Components/PointLightComponent.h"
 #include "Components/SkeletalMeshComponent.h"
@@ -36,6 +40,7 @@
 #include "Dom/JsonObject.h"
 #include "DynamicMesh/DynamicMesh3.h"
 #include "Editor.h"
+#include "Engine/Level.h"
 #include "Engine/PostProcessVolume.h"
 #include "Engine/SkeletalMesh.h"
 #include "Engine/SkinnedAssetCommon.h"
@@ -4173,6 +4178,468 @@ bool FADOClothGarmentAndMultiCompBugHuntTest::RunTest(const FString& Parameters)
 			TestFalse(FString::Printf(TEXT("Smooth circular cylinder does NOT false-flag bCentralRidgeAnomaly (%s)"), *SmoothRep.SummaryLog),
 				bSmoothFalseRidge);
 		}
+	}
+
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+	FADOStarshipTroopersPdVendoredLensesTest,
+	"AgentDataOptics.Core.StarshipTroopersPdVendoredLenses",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FADOStarshipTroopersPdVendoredLensesTest::RunTest(const FString& Parameters)
+{
+	UAgentDataOpticsSubsystem* Sub = GEditor ? GEditor->GetEditorSubsystem<UAgentDataOpticsSubsystem>() : nullptr;
+	TestNotNull(TEXT("AgentDataOpticsSubsystem available"), Sub);
+	if (!Sub) return false;
+
+	FPreviewScene::ConstructionValues CV;
+	CV.SetTransactional(false);
+	CV.SetCreatePhysicsScene(false);
+	FPreviewScene Scene(CV);
+	UWorld* World = Scene.GetWorld();
+	TestNotNull(TEXT("Preview world valid"), World);
+	if (!World) return false;
+
+	// 1. SeamDiff: AccumulateAreaWeightedNormals zero-authored-normal winding MUST produce outward (+Y) normals,
+	//    NOT 180-deg inverted (-Y) normals (UE 5.9 front-face winding is (P2 - P0) x (P1 - P0)).
+	{
+		auto BuildOpenQuadSkelMesh = [](const FString& Name, float ZMin, float ZMax) -> USkeletalMesh*
+		{
+			USkeleton* Skel = NewObject<USkeleton>(GetTransientPackage(),
+				MakeUniqueObjectName(GetTransientPackage(), USkeleton::StaticClass(), FName(*(Name + TEXT("_Skel")))), RF_Transient);
+			{
+				FReferenceSkeletonModifier Mod(Skel);
+				Mod.Add(FMeshBoneInfo(TEXT("root"), TEXT("root"), INDEX_NONE), FTransform::Identity);
+			}
+			USkeletalMesh* Mesh = NewObject<USkeletalMesh>(GetTransientPackage(),
+				MakeUniqueObjectName(GetTransientPackage(), USkeletalMesh::StaticClass(), FName(*Name)), RF_Transient);
+			Mesh->SetSkeleton(Skel);
+			Mesh->GetRefSkeleton() = Skel->GetReferenceSkeleton();
+			Mesh->CalculateInvRefMatrices();
+			Mesh->GetMaterials().Add(FSkeletalMaterial(UMaterial::GetDefaultMaterial(MD_Surface), true, false, TEXT("Skin"), TEXT("Skin")));
+
+			FSkeletalMeshLODInfo& LodInfo = Mesh->AddLODInfo();
+			LodInfo.BuildSettings.bRecomputeNormals = true;
+			LodInfo.BuildSettings.bRecomputeTangents = true;
+			if (FSkeletalMeshModel* ImportedModel = Mesh->GetImportedModel())
+			{
+				ImportedModel->LODModels.Add(new FSkeletalMeshLODModel());
+			}
+
+			FMeshDescription MD;
+			FSkeletalMeshAttributes Attrs(MD);
+			Attrs.Register();
+			{
+				const FBoneID BID = Attrs.CreateBone();
+				Attrs.GetBoneNames()[BID] = TEXT("root");
+				Attrs.GetBoneParentIndices()[BID] = INDEX_NONE;
+				Attrs.GetBonePoses()[BID] = FTransform::Identity;
+			}
+			const FPolygonGroupID PG = MD.CreatePolygonGroup();
+			Attrs.GetPolygonGroupMaterialSlotNames()[PG] = TEXT("Skin");
+			TVertexAttributesRef<FVector3f> VPos = MD.GetVertexPositions();
+			FSkinWeightsVertexAttributesRef VSW = Attrs.GetVertexSkinWeights();
+			TVertexInstanceAttributesRef<FVector3f> INorm = Attrs.GetVertexInstanceNormals();
+			TVertexInstanceAttributesRef<FVector3f> ITan = Attrs.GetVertexInstanceTangents();
+			TVertexInstanceAttributesRef<FVector2f> IUV = Attrs.GetVertexInstanceUVs();
+			IUV.SetNumChannels(1);
+
+			const UE::AnimationCore::FBoneWeights RootW = UE::AnimationCore::FBoneWeights::Create({ UE::AnimationCore::FBoneWeight(0, 1.0f) });
+			const FVertexID V0 = MD.CreateVertex();
+			const FVertexID V1 = MD.CreateVertex();
+			const FVertexID V2 = MD.CreateVertex();
+			const FVertexID V3 = MD.CreateVertex();
+			// Quad on Y=0 plane: P0=(-5,0,ZMin), P1=(+5,0,ZMin), P2=(+5,0,ZMax), P3=(-5,0,ZMax)
+			// UE front-face normal (P2-P0) x (P1-P0) = (10,0,dZ) x (10,0,0) = (0, +10*dZ, 0) -> +Y!
+			VPos[V0] = FVector3f(-5.f, 0.f, ZMin);
+			VPos[V1] = FVector3f(5.f, 0.f, ZMin);
+			VPos[V2] = FVector3f(5.f, 0.f, ZMax);
+			VPos[V3] = FVector3f(-5.f, 0.f, ZMax);
+			VSW.Set(V0, RootW); VSW.Set(V1, RootW); VSW.Set(V2, RootW); VSW.Set(V3, RootW);
+			auto MkZeroNormInst = [&](FVertexID V, FVector2f UV)
+			{
+				const FVertexInstanceID I = MD.CreateVertexInstance(V);
+				INorm[I] = FVector3f::ZeroVector; // Simulates bRecomputeNormals=true import with zero authored normals!
+				ITan[I] = FVector3f(1.f, 0.f, 0.f);
+				IUV.Set(I, 0, UV);
+				return I;
+			};
+			MD.CreateTriangle(PG, { MkZeroNormInst(V0, FVector2f(0.f, 0.f)), MkZeroNormInst(V1, FVector2f(1.f, 0.f)), MkZeroNormInst(V2, FVector2f(1.f, 1.f)) });
+			MD.CreateTriangle(PG, { MkZeroNormInst(V0, FVector2f(0.f, 0.f)), MkZeroNormInst(V2, FVector2f(1.f, 1.f)), MkZeroNormInst(V3, FVector2f(0.f, 1.f)) });
+
+			Mesh->CreateMeshDescription(0, MoveTemp(MD));
+			Mesh->CommitMeshDescription(0);
+			Mesh->Build();
+			FAssetCompilingManager::Get().FinishAllCompilation();
+			return Mesh;
+		};
+
+		TStrongObjectPtr<USkeletalMesh> BodyQuad(BuildOpenQuadSkelMesh(TEXT("ADO_ST_ZeroNormBody"), 0.f, 10.f));
+		TStrongObjectPtr<USkeletalMesh> FaceQuad(BuildOpenQuadSkelMesh(TEXT("ADO_ST_ZeroNormFace"), 10.f, 20.f));
+		AActor* SeamActor = World->SpawnActor<AActor>();
+		USkeletalMeshComponent* BodyComp = NewObject<USkeletalMeshComponent>(SeamActor, TEXT("Body"));
+		BodyComp->SetSkeletalMesh(BodyQuad.Get());
+		SeamActor->SetRootComponent(BodyComp);
+		BodyComp->RegisterComponent();
+		USkeletalMeshComponent* FaceComp = NewObject<USkeletalMeshComponent>(SeamActor, TEXT("Face"));
+		FaceComp->SetSkeletalMesh(FaceQuad.Get());
+		FaceComp->SetupAttachment(BodyComp);
+		FaceComp->RegisterComponent();
+
+		const FADOModularSeamFixReport FixRep = Sub->AutoFixModularCharacterSeams(
+			BodyComp, FaceComp, true, false, false, false, false, 25.0f, 1.0f, false);
+		TestTrue(FString::Printf(TEXT("Zero-authored-normal seam weld succeeded (%s)"), *FixRep.SummaryLog), FixRep.bSuccess);
+		const FMeshDescription* PostBodyMD = BodyQuad->GetMeshDescription(0);
+		TestNotNull(TEXT("Post-weld Body MeshDescription valid"), PostBodyMD);
+		if (PostBodyMD)
+		{
+			FStaticMeshConstAttributes PostAttrs(*PostBodyMD);
+			TVertexAttributesConstRef<FVector3f> PAttr = PostBodyMD->GetVertexPositions();
+			TVertexInstanceAttributesConstRef<FVector3f> NAttr = PostAttrs.GetVertexInstanceNormals();
+			int32 CheckedSeamVerts = 0;
+			for (const FVertexID VID : PostBodyMD->Vertices().GetElementIDs())
+			{
+				if (FMath::IsNearlyEqual(PAttr[VID].Z, 10.0f, 0.1f))
+				{
+					for (const FVertexInstanceID Inst : PostBodyMD->GetVertexVertexInstanceIDs(VID))
+					{
+						TestTrue(FString::Printf(TEXT("Welded zero-authored-normal points outward +Y (actual Y=%.3f)"), NAttr[Inst].Y),
+							NAttr[Inst].Y > 0.8f);
+						++CheckedSeamVerts;
+					}
+				}
+			}
+			TestTrue(TEXT("Checked >= 2 welded seam vertices"), CheckedSeamVerts >= 2);
+		}
+	}
+
+	// 2. SeamDiff: Mirrored UV binormal handedness flip (WorldBinormalSigns) detected as 180 deg tangent divergence!
+	{
+		auto BuildUvHandedStaticMesh = [](const FString& Name, float ZMin, float ZMax, bool bFlipU) -> UStaticMesh*
+		{
+			UStaticMesh* SM = NewObject<UStaticMesh>(GetTransientPackage(),
+				MakeUniqueObjectName(GetTransientPackage(), UStaticMesh::StaticClass(), FName(*Name)), RF_Transient);
+			SM->GetStaticMaterials().Add(FStaticMaterial(UMaterial::GetDefaultMaterial(MD_Surface), TEXT("Skin")));
+			SM->SetNumSourceModels(1);
+			FStaticMeshSourceModel& Src = SM->GetSourceModel(0);
+			Src.BuildSettings.bRecomputeNormals = false;
+			Src.BuildSettings.bRecomputeTangents = false;
+			FMeshDescription* MD = SM->CreateMeshDescription(0);
+			FStaticMeshAttributes Attrs(*MD);
+			Attrs.Register();
+			const FPolygonGroupID PG = MD->CreatePolygonGroup();
+			Attrs.GetPolygonGroupMaterialSlotNames()[PG] = TEXT("Skin");
+			TVertexAttributesRef<FVector3f> VPos = MD->GetVertexPositions();
+			TVertexInstanceAttributesRef<FVector3f> INorm = Attrs.GetVertexInstanceNormals();
+			TVertexInstanceAttributesRef<FVector3f> ITan = Attrs.GetVertexInstanceTangents();
+			TVertexInstanceAttributesRef<float> IBinSign = Attrs.GetVertexInstanceBinormalSigns();
+			TVertexInstanceAttributesRef<FVector2f> IUV = Attrs.GetVertexInstanceUVs();
+			IUV.SetNumChannels(1);
+			const FVertexID V0 = MD->CreateVertex();
+			const FVertexID V1 = MD->CreateVertex();
+			const FVertexID V2 = MD->CreateVertex();
+			const FVertexID V3 = MD->CreateVertex();
+			VPos[V0] = FVector3f(-5.f, 0.f, ZMin);
+			VPos[V1] = FVector3f(5.f, 0.f, ZMin);
+			VPos[V2] = FVector3f(5.f, 0.f, ZMax);
+			VPos[V3] = FVector3f(-5.f, 0.f, ZMax);
+			auto MkInst = [&](FVertexID V, float U, float VCoord)
+			{
+				const FVertexInstanceID I = MD->CreateVertexInstance(V);
+				INorm[I] = FVector3f(0.f, 1.f, 0.f);
+				ITan[I] = FVector3f(1.f, 0.f, 0.f); // Identical TangentX & Normal, ONLY BinormalSign flips!
+				IBinSign[I] = bFlipU ? -1.0f : 1.0f;
+				IUV.Set(I, 0, FVector2f(bFlipU ? (1.0f - U) : U, VCoord));
+				return I;
+			};
+			MD->CreateTriangle(PG, { MkInst(V0, 0.f, 0.f), MkInst(V1, 1.f, 0.f), MkInst(V2, 1.f, 1.f) });
+			MD->CreateTriangle(PG, { MkInst(V0, 0.f, 0.f), MkInst(V2, 1.f, 1.f), MkInst(V3, 0.f, 1.f) });
+			SM->CommitMeshDescription(0);
+			SM->Build(true);
+			return SM;
+		};
+
+		TStrongObjectPtr<UStaticMesh> MeshPos(BuildUvHandedStaticMesh(TEXT("ADO_ST_HandPos"), 0.f, 10.f, false));
+		TStrongObjectPtr<UStaticMesh> MeshNeg(BuildUvHandedStaticMesh(TEXT("ADO_ST_HandNeg"), 10.f, 20.f, true));
+		AActor* HandActor = World->SpawnActor<AActor>();
+		HandActor->SetActorLocation(FVector(500.0, 0.0, 0.0));
+		UStaticMeshComponent* CompA = NewObject<UStaticMeshComponent>(HandActor, TEXT("PartA"));
+		CompA->SetStaticMesh(MeshPos.Get());
+		HandActor->SetRootComponent(CompA);
+		CompA->RegisterComponent();
+		UStaticMeshComponent* CompB = NewObject<UStaticMeshComponent>(HandActor, TEXT("PartB"));
+		CompB->SetStaticMesh(MeshNeg.Get());
+		CompB->SetupAttachment(CompA);
+		CompB->RegisterComponent();
+
+		const FADOModularSeamDifferentialReport HandRep = Sub->RunModularSeamDifferentialOptics(
+			CompA, CompB, 128, TEXT(""), false);
+		TestTrue(FString::Printf(TEXT("Opposite binormal handedness reports VramTangentDivergenceP95Deg >= 179 deg (actual=%.1f)"),
+			HandRep.VramTangentDivergenceP95Deg), HandRep.VramTangentDivergenceP95Deg >= 179.0f);
+	}
+
+	// 3. PoseIntegrity: Unticked bHasValidBoneTransform == false MUST fail SKELETAL_BONE_STRETCH_INVALID_COMPONENT,
+	//    NOT false 0.000x SKELETAL_POSE_BONE_COMPRESSION_DETECTED!
+	{
+		const TArray<ADOPoseTestHelpers::FBoneDef> LimbBones = {
+			{ TEXT("root"),       INDEX_NONE, FTransform::Identity },
+			{ TEXT("pelvis"),     0, FTransform(FVector(0.0, 0.0, 90.0)) },
+			{ TEXT("upperarm_l"), 1, FTransform(FVector(14.0, 0.0, 40.0)) },
+			{ TEXT("lowerarm_l"), 2, FTransform(FVector(24.0, 0.0, 0.0)) },
+			{ TEXT("hand_l"),     3, FTransform(FVector(22.0, 0.0, 0.0)) }
+		};
+		TStrongObjectPtr<USkeletalMesh> LimbMesh(ADOPoseTestHelpers::BuildSkeletonOnlyMesh(TEXT("ADO_ST_PoseLimb"), LimbBones));
+		AActor* PoseActor = World->SpawnActor<AActor>();
+		PoseActor->SetActorLocation(FVector(1000.0, 0.0, 0.0));
+		USkeletalMeshComponent* UntickedComp = NewObject<USkeletalMeshComponent>(PoseActor, TEXT("UntickedBody"));
+		UntickedComp->bEnableAnimation = false;
+		UntickedComp->SetSkeletalMesh(LimbMesh.Get());
+		PoseActor->SetRootComponent(UntickedComp);
+		UntickedComp->RegisterComponent();
+
+		const FADOSkeletalBoneStretchReport UntickedRep = Sub->AuditSkeletalBoneStretchAndProportions(UntickedComp, 1.05f, 0.95f, 1.0f);
+		TestFalse(TEXT("Unticked component fails bone stretch audit"), UntickedRep.bPassed);
+		TestEqual(TEXT("Unticked component returns SKELETAL_BONE_STRETCH_INVALID_COMPONENT (not false compression)"),
+			UntickedRep.FailureCode, FString(TEXT("SKELETAL_BONE_STRETCH_INVALID_COMPONENT")));
+
+		// Body-only unfinalized actor in AuditUafMetaHumanEditorPose MUST fail UAF_BODY_INVALID_BONE_TRANSFORM_FLAG!
+		const FADOUafMetaHumanEditorPoseReport BodyOnlyUaf = Sub->AuditUafMetaHumanEditorPose(PoseActor, 1.5f, 1.5f);
+		TestFalse(TEXT("Body-only unfinalized actor fails UAF editor pose audit"), BodyOnlyUaf.bPassed);
+		TestTrue(TEXT("Body-only unfinalized actor emits UAF_BODY_INVALID_BONE_TRANSFORM_FLAG"),
+			BodyOnlyUaf.FailureCodes.Contains(TEXT("UAF_BODY_INVALID_BONE_TRANSFORM_FLAG")));
+
+		// Now finalize transforms, test unevaluated LOD bone at (0,0,0) -> skipped cleanly!
+		struct FTestValidPoseAccessor : public USkinnedMeshComponent
+		{
+			static TBitArray<>& MutableValid(USkinnedMeshComponent* C)
+			{
+				return static_cast<FTestValidPoseAccessor*>(C)->GetMutableValidMeshPoseTransforms();
+			}
+		};
+		UntickedComp->bEnableAnimation = true;
+		UntickedComp->InitAnim(true);
+		UntickedComp->RefreshBoneTransforms();
+		{
+			TArray<FTransform>& CS = UntickedComp->GetEditableComponentSpaceTransforms();
+			CS = UntickedComp->GetComponentSpaceTransforms();
+			CS[4] = FTransform::Identity; // Unevaluated hand_l left at (0,0,0)
+			UntickedComp->ApplyEditedComponentSpaceTransforms();
+			TBitArray<>& ValidMask = FTestValidPoseAccessor::MutableValid(UntickedComp);
+			ValidMask.Init(true, CS.Num());
+			ValidMask[4] = false; // hand_l excluded at this LOD
+		}
+		const FADOSkeletalBoneStretchReport LodSkipRep = Sub->AuditSkeletalBoneStretchAndProportions(UntickedComp, 1.05f, 0.95f, 1.0f);
+		TestTrue(FString::Printf(TEXT("Unevaluated LOD bone at (0,0,0) is skipped cleanly (%s)"), *LodSkipRep.SummaryLog), LodSkipRep.bPassed);
+
+		// Uniform root-bone scale 1.3x -> PASSES cleanly!
+		{
+			UntickedComp->InitAnim(true);
+			UntickedComp->RefreshBoneTransforms();
+			TArray<FTransform>& CS = UntickedComp->GetEditableComponentSpaceTransforms();
+			CS = UntickedComp->GetComponentSpaceTransforms();
+			for (FTransform& T : CS)
+			{
+				T.SetLocation(T.GetLocation() * 1.3);
+				T.SetScale3D(FVector(1.3, 1.3, 1.3));
+			}
+			UntickedComp->ApplyEditedComponentSpaceTransforms();
+			FTestValidPoseAccessor::MutableValid(UntickedComp).Init(true, CS.Num());
+		}
+		const FADOSkeletalBoneStretchReport UniformScaleRep = Sub->AuditSkeletalBoneStretchAndProportions(UntickedComp, 1.05f, 0.95f, 1.0f);
+		TestTrue(FString::Printf(TEXT("Uniform 1.3x root scale passes bone stretch (%s)"), *UniformScaleRep.SummaryLog), UniformScaleRep.bPassed);
+
+		// Minor stretch on lowerarm_l (1.08x) + major compression on hand_l (0.50x) -> WorstBoneName == hand_l AND FailureCode == COMPRESSION!
+		{
+			UntickedComp->InitAnim(true);
+			UntickedComp->RefreshBoneTransforms();
+			TArray<FTransform>& CS = UntickedComp->GetEditableComponentSpaceTransforms();
+			CS = UntickedComp->GetComponentSpaceTransforms();
+			CS[3].AddToTranslation(FVector(1.92, 0.0, 0.0));     // lowerarm_l 24 -> 25.92 cm (1.08x)
+			CS[4].SetLocation(CS[3].GetLocation() + FVector(11.0, 0.0, 0.0)); // hand_l 22 -> 11 cm (0.50x)
+			UntickedComp->ApplyEditedComponentSpaceTransforms();
+			FTestValidPoseAccessor::MutableValid(UntickedComp).Init(true, CS.Num());
+		}
+		const FADOSkeletalBoneStretchReport WorstDomRep = Sub->AuditSkeletalBoneStretchAndProportions(UntickedComp, 1.05f, 0.95f, 1.0f);
+		TestFalse(TEXT("Mixed stretch+compression fails audit"), WorstDomRep.bPassed);
+		TestEqual(TEXT("WorstBoneName is hand_l"), WorstDomRep.WorstBoneName, FString(TEXT("hand_l")));
+		TestEqual(TEXT("FailureCode matches dominant compression violation"),
+			WorstDomRep.FailureCode, FString(TEXT("SKELETAL_POSE_BONE_COMPRESSION_DETECTED")));
+	}
+
+	// 4. PoseIntegrity: Healthy matched ANIMATED MetaHuman (full spine_05 -> neck_01 -> neck_02 -> head chain
+	//    with rigid 15-deg rotation on BOTH neck_01 and neck_02) PASSES FaceBodyPoseDrift with 0 mm direct-parent neck shear,
+	//    AND NaN in neck_01 on non-FACIAL Face NEVER silently passes UAF audit!
+	{
+		const TArray<ADOPoseTestHelpers::FBoneDef> MatchedBones = {
+			{ TEXT("root"),     INDEX_NONE, FTransform::Identity },
+			{ TEXT("pelvis"),   0, FTransform(FVector(0.0, 0.0, 90.0)) },
+			{ TEXT("spine_05"), 1, FTransform(FVector(0.0, 0.0, 50.0)) },
+			{ TEXT("neck_01"),  2, FTransform(FVector(0.0, 0.0, 10.0)) },
+			{ TEXT("neck_02"),  3, FTransform(FVector(0.0, 0.0, 6.0)) },
+			{ TEXT("head"),     4, FTransform(FVector(0.0, 0.0, 6.0)) }
+		};
+		TStrongObjectPtr<USkeletalMesh> BodyMesh(ADOPoseTestHelpers::BuildSkeletonOnlyMesh(TEXT("ADO_ST_AnimBody"), MatchedBones));
+		TStrongObjectPtr<USkeletalMesh> FaceMesh(ADOPoseTestHelpers::BuildSkeletonOnlyMesh(TEXT("ADO_ST_AnimFace"), MatchedBones));
+
+		AActor* AnimActor = World->SpawnActor<AActor>();
+		AnimActor->SetActorLocation(FVector(1500.0, 0.0, 0.0));
+		USkeletalMeshComponent* BodyComp = NewObject<USkeletalMeshComponent>(AnimActor, TEXT("Body"));
+		BodyComp->SetSkeletalMesh(BodyMesh.Get());
+		AnimActor->SetRootComponent(BodyComp);
+		BodyComp->RegisterComponent();
+		BodyComp->InitAnim(true);
+		BodyComp->RefreshBoneTransforms();
+
+		USkeletalMeshComponent* FaceComp = NewObject<USkeletalMeshComponent>(AnimActor, TEXT("Face"));
+		FaceComp->SetSkeletalMesh(FaceMesh.Get());
+		FaceComp->SetupAttachment(BodyComp);
+		FaceComp->RegisterComponent();
+		FaceComp->InitAnim(true);
+		FaceComp->RefreshBoneTransforms();
+
+		// Apply identical rigid 15-deg neck_01 + 15-deg neck_02 rotation to both Body and Face (healthy animated turn!)
+		const FQuat Neck1Turn(FVector(1.0, 0.0, 0.0), FMath::DegreesToRadians(15.0));
+		const FQuat Neck2Turn(FVector(0.0, 1.0, 0.0), FMath::DegreesToRadians(15.0));
+		auto ApplyNeckTurn = [&](USkeletalMeshComponent* C)
+		{
+			TArray<FTransform>& CS = C->GetEditableComponentSpaceTransforms();
+			CS = C->GetComponentSpaceTransforms();
+			CS[3].SetRotation(Neck1Turn * CS[3].GetRotation());
+			CS[4] = FTransform(Neck2Turn, FVector(0.0, 0.0, 6.0)) * CS[3];
+			CS[5] = FTransform(FVector(0.0, 0.0, 6.0)) * CS[4];
+			C->ApplyEditedComponentSpaceTransforms();
+		};
+		ApplyNeckTurn(BodyComp);
+		ApplyNeckTurn(FaceComp);
+
+		const FADOMetaHumanFaceBodyPoseDriftReport AnimRep = Sub->AuditMetaHumanFaceBodyPoseDrift(BodyComp, FaceComp, 1.0f, 1.0f);
+		TestTrue(FString::Printf(TEXT("Healthy matched animated MetaHuman passes FaceBodyPoseDrift (%s)"), *AnimRep.SummaryLog), AnimRep.bPassed);
+		TestTrue(FString::Printf(TEXT("Rotation-invariant LiveNeckShearMm <= 0.1 mm (actual=%.3f)"), AnimRep.LiveNeckShearMm),
+			AnimRep.LiveNeckShearMm <= 0.1f);
+
+		// Inject NaN into Face neck_01 on non-FACIAL mesh -> AuditUafMetaHumanEditorPose MUST fail with finite 9999.0f (never NaN pass!)
+		{
+			TArray<FTransform>& FaceCS = FaceComp->GetEditableComponentSpaceTransforms();
+			FaceCS = FaceComp->GetComponentSpaceTransforms();
+			const double QuietNan = std::numeric_limits<double>::quiet_NaN();
+			FaceCS[3].SetLocation(FVector(QuietNan, 0.0, 150.0));
+			FaceComp->ApplyEditedComponentSpaceTransforms();
+		}
+		const FADOUafMetaHumanEditorPoseReport NanUafRep = Sub->AuditUafMetaHumanEditorPose(AnimActor, 1.5f, 1.5f);
+		TestFalse(TEXT("NaN in Face neck_01 fails UAF editor pose audit (no FMath::Max(9999, NaN) silent pass)"), NanUafRep.bPassed);
+		TestTrue(TEXT("NaN drift reports finite FaceNeutralMaxDriftMm >= 9999.0f"),
+			FMath::IsFinite(NanUafRep.FaceNeutralMaxDriftMm) && NanUafRep.FaceNeutralMaxDriftMm >= 9999.0f);
+		TestTrue(TEXT("NaN drift emits UAF_METAHUMAN_FACE_EDITOR_POSE_DEFORMED"),
+			NanUafRep.FailureCodes.Contains(TEXT("UAF_METAHUMAN_FACE_EDITOR_POSE_DEFORMED")));
+	}
+
+	// 5. NaniteOptics: bVisibleInSceneCaptureOnly exclusion, ULevel* + UChildActorComponent traversal, and NaN assembly scale!
+	{
+		TStrongObjectPtr<UStaticMesh> CleanNaniteSM(NewObject<UStaticMesh>(GetTransientPackage(),
+			MakeUniqueObjectName(GetTransientPackage(), UStaticMesh::StaticClass(), TEXT("ADO_ST_CleanNanite")), RF_Transient));
+		CleanNaniteSM->GetNaniteSettings().bEnabled = true;
+
+		AActor* ScActor = World->SpawnActor<AActor>();
+		UStaticMeshComponent* ScComp = NewObject<UStaticMeshComponent>(ScActor, TEXT("SceneCaptureOnlyComp"));
+		ScComp->SetStaticMesh(CleanNaniteSM.Get());
+		ScComp->CastShadow = true;
+		ScComp->bOnlyOwnerSee = true;
+		ScComp->bCastHiddenShadow = true;
+		ScComp->bVisibleInSceneCaptureOnly = true;
+		ScActor->SetRootComponent(ScComp);
+		ScComp->RegisterComponent();
+
+		const FADONaniteOpticsAuditReport ScRep = Sub->AuditNaniteAssemblyAndShadowVisibility(ScActor);
+		TestTrue(FString::Printf(TEXT("bVisibleInSceneCaptureOnly Nanite primitive does not false-fail (%s)"), *ScRep.SummaryLog), ScRep.bPassed);
+
+		// NaN assembly scale node MUST fail NANITE_ASSEMBLY_NEGATIVE_SCALE_INVERTED_WINDING
+		TStrongObjectPtr<UStaticMesh> NanAsmSM(NewObject<UStaticMesh>(GetTransientPackage(),
+			MakeUniqueObjectName(GetTransientPackage(), UStaticMesh::StaticClass(), TEXT("ADO_ST_NanNaniteAsm")), RF_Transient));
+		{
+			FMeshNaniteSettings& NS = NanAsmSM->GetNaniteSettings();
+			NS.bEnabled = true;
+			FNaniteAssemblyPart Part;
+			Part.MeshObjectPath = FSoftObjectPath(TEXT("/Engine/BasicShapes/Sphere.Sphere"));
+			NS.NaniteAssemblyData.Parts.Add(Part);
+			FNaniteAssemblyNode NodeNan;
+			NodeNan.PartIndex = 0;
+			const float QuietNanF = std::numeric_limits<float>::quiet_NaN();
+			NodeNan.Transform = FTransform3f(FQuat4f::Identity, FVector3f::ZeroVector, FVector3f(QuietNanF, 1.f, 1.f));
+			NS.NaniteAssemblyData.Nodes.Add(NodeNan);
+		}
+		const FADONaniteOpticsAuditReport NanAsmRep = Sub->AuditNaniteAssemblyAndShadowVisibility(NanAsmSM.Get());
+		TestFalse(TEXT("NaN scale Nanite Assembly node fails audit"), NanAsmRep.bPassed);
+		TestTrue(TEXT("NaN scale Nanite Assembly emits NANITE_ASSEMBLY_NEGATIVE_SCALE_INVERTED_WINDING"),
+			NanAsmRep.FailureCodes.Contains(TEXT("NANITE_ASSEMBLY_NEGATIVE_SCALE_INVERTED_WINDING")));
+
+		// ULevel* target succeeds (not NANITE_OPTICS_INVALID_TARGET)
+		if (World->PersistentLevel)
+		{
+			const FADONaniteOpticsAuditReport LevelRep = Sub->AuditNaniteAssemblyAndShadowVisibility(World->PersistentLevel);
+			TestFalse(TEXT("ULevel* target is accepted by AuditNaniteAssemblyAndShadowVisibility"),
+				LevelRep.FailureCodes.Contains(TEXT("NANITE_OPTICS_INVALID_TARGET")));
+		}
+	}
+
+	// 6. LodPoseParity: component ALREADY in AnimationSingleNode playing a moving clip at PlayRate=1.0
+	//    MUST evaluate at exact SampleTimeSec across all LODs (0.00 mm drift, not advancing 32 ms/LOD!).
+	{
+		const TArray<ADOPoseTestHelpers::FBoneDef> LodBones = {
+			{ TEXT("root"),       INDEX_NONE, FTransform::Identity },
+			{ TEXT("pelvis"),     0, FTransform(FVector(0.0, 0.0, 90.0)) },
+			{ TEXT("spine_04"),   1, FTransform(FVector(0.0, 0.0, 40.0)) },
+			{ TEXT("clavicle_l"), 2, FTransform(FVector(10.0, 0.0, 15.0)) }
+		};
+		TStrongObjectPtr<USkeletalMesh> TwoLodMesh(ADOPoseTestHelpers::BuildSkeletonOnlyMesh(TEXT("ADO_ST_SingleNodeLod"), LodBones, 2));
+		TStrongObjectPtr<UAnimSequence> MovingAnim(NewObject<UAnimSequence>(GetTransientPackage(),
+			MakeUniqueObjectName(GetTransientPackage(), UAnimSequence::StaticClass(), TEXT("ADO_ST_MovingAnim")), RF_Transient));
+		MovingAnim->SetSkeleton(TwoLodMesh->GetSkeleton());
+		MovingAnim->BoneCompressionSettings = FAnimationUtils::GetDefaultAnimationBoneCompressionSettings();
+		MovingAnim->CurveCompressionSettings = FAnimationUtils::GetDefaultAnimationCurveCompressionSettings();
+		MovingAnim->VariableFrameStrippingSettings = FAnimationUtils::GetDefaultVariableFrameStrippingSettings();
+		{
+			IAnimationDataController& Ctrl = MovingAnim->GetController();
+			Ctrl.OpenBracket(FText::FromString(TEXT("ADO_ST_InitMovingAnim")), false);
+			Ctrl.InitializeModel();
+			Ctrl.SetFrameRate(FFrameRate(30, 1), false);
+			Ctrl.SetNumberOfFrames(FFrameNumber(15), false);
+			Ctrl.AddBoneCurve(FName(TEXT("clavicle_l")), false);
+			TArray<FVector3f> PosKeys;
+			TArray<FQuat4f> RotKeys;
+			TArray<FVector3f> SclKeys;
+			PosKeys.Reserve(16);
+			RotKeys.Reserve(16);
+			SclKeys.Reserve(16);
+			for (int32 f = 0; f <= 15; ++f)
+			{
+				const float Alpha = static_cast<float>(f) / 15.0f;
+				PosKeys.Add(FVector3f(10.0f, 0.0f, 15.0f + 30.0f * Alpha)); // 60 cm/s (~19 mm per 32 ms!)
+				RotKeys.Add(FQuat4f::Identity);
+				SclKeys.Add(FVector3f::OneVector);
+			}
+			Ctrl.SetBoneTrackKeys(FName(TEXT("clavicle_l")), PosKeys, RotKeys, SclKeys, false);
+			Ctrl.NotifyPopulated();
+			Ctrl.CloseBracket(false);
+			FAssetCompilingManager::Get().FinishAllCompilation();
+		}
+
+		AActor* LodActor = World->SpawnActor<AActor>();
+		LodActor->SetActorLocation(FVector(2000.0, 0.0, 0.0));
+		USkeletalMeshComponent* LodComp = NewObject<USkeletalMeshComponent>(LodActor, TEXT("LodBody"));
+		LodComp->SetSkeletalMesh(TwoLodMesh.Get());
+		LodActor->SetRootComponent(LodComp);
+		LodComp->RegisterComponent();
+		LodComp->SetAnimationMode(EAnimationMode::AnimationSingleNode);
+		LodComp->SetAnimation(MovingAnim.Get());
+		LodComp->SetPlayRate(1.0f);
+		LodComp->Play(true);
+
+		const FADOSkeletalLodPoseParityReport LodRep = Sub->AuditSkeletalMeshLodPoseParity(
+			LodComp, MovingAnim.Get(), 0.25f, TEXT("clavicle_l"));
+		TestTrue(FString::Printf(TEXT("Already-in-AnimationSingleNode moving-clip LOD parity audit passes cleanly (%s)"), *LodRep.SummaryLog), LodRep.bPassed);
+		TestTrue(FString::Printf(TEXT("MaxBoneDriftMm <= 0.1 mm (actual=%.3f)"), LodRep.MaxBoneDriftMm), LodRep.MaxBoneDriftMm <= 0.1f);
 	}
 
 	return true;

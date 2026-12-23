@@ -16,6 +16,7 @@ namespace ADO_NS
 		TArray<FVector> WorldPositions;
 		TArray<FVector> WorldNormals;
 		TArray<FVector> WorldTangents;
+		TArray<float> WorldBinormalSigns; // +1.0 or -1.0 tangent-basis handedness (flipped when component determinant < 0)
 		TArray<uint32> Indices;
 		TArray<bool> ValidSectionVertexMask;
 	};

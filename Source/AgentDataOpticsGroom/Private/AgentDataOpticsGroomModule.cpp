@@ -364,8 +364,10 @@ bool FADOGroomMediumCardBindingCollapseAndAutoFixTest::RunTest(const FString& Pa
 			CardLod.GeometryType = EGroomGeometryType::Cards;
 			CardLod.GlobalInterpolation = EGroomOverrideType::Auto;
 			GL.LODs.Add(CardLod);
+			// Populate a baked Card LOD entry (and deliberately do NOT call UpdateCachedSettings() beforehand!)
+			// to verify Path 2 neither crashes on empty CachedHairGroupsLOD nor wipes baked Cards.LODs!
+			StrippedGroom->GetHairGroupsPlatformData()[0].Cards.LODs.AddDefaulted();
 		}
-		StrippedGroom->UpdateCachedSettings();
 		TestFalse(TEXT("StrippedGroom reports CanRebuildFromDescription() == false"), StrippedGroom->CanRebuildFromDescription());
 
 		// Point the already-built 3-sample degenerate binding at StrippedGroom (preserves built SimRootBulkDatas!)
@@ -383,13 +385,15 @@ bool FADOGroomMediumCardBindingCollapseAndAutoFixTest::RunTest(const FString& Pa
 		TestTrue(FString::Printf(TEXT("Degenerate binding emits GROOM_RBF_INSUFFICIENT_OR_COPLANAR_SAMPLES (%s)"), *BeforeDeg.SummaryLog),
 			BeforeDeg.FailureCodes.Contains(TEXT("GROOM_RBF_INSUFFICIENT_OR_COPLANAR_SAMPLES")));
 
-		// Pass default bRebuildBindingSynchronously=true to verify Path 2 never wipes DegenerateBinding on stripped grooms
+		// Pass default bRebuildBindingSynchronously=true to verify Path 2 never wipes DegenerateBinding or baked Cards.LODs on stripped grooms
 		const ADO_NS::FGroomBindingAutoFixReport FixDeg = ADO_NS::AutoFixMetaHumanMediumGroomCardBinding(
 			GroomComp2, true, true, true, false);
 		TestTrue(FString::Printf(TEXT("AutoFix Path 2 fallback succeeds when HairDescription is stripped (%s)"), *FixDeg.SummaryLog), FixDeg.bSuccess);
 		TestTrue(TEXT("AutoFix Path 2 flagged bDisabledGlobalInterpFallback"), FixDeg.bDisabledGlobalInterpFallback);
 		TestFalse(TEXT("AutoFix Path 2 did NOT call BindingAsset->Build() on stripped groom"), FixDeg.bRebuiltBinding);
 		TestTrue(TEXT("Stripped groom's DegenerateBinding remains valid (not wiped by Build()->Reset())"), DegenerateBinding->IsValid());
+		TestEqual(TEXT("Stripped groom's baked Cards.LODs preserved intact by Path 2"),
+			StrippedGroom->GetHairGroupsPlatformData()[0].Cards.LODs.Num(), 1);
 		TestEqual(TEXT("Card LOD GlobalInterpolation set to Disable"),
 			StrippedGroom->GetHairGroupsLOD()[0].LODs[0].GlobalInterpolation,
 			EGroomOverrideType::Disable);

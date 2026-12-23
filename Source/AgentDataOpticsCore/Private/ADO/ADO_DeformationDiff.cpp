@@ -24,6 +24,21 @@
 
 namespace ADO_NS
 {
+#if ADO_WITH_GEOMETRY_CACHE
+	namespace GeoCacheStaticRegistrarInternal
+	{
+		struct FStaticGeoCacheBackendRegistrar
+		{
+			FStaticGeoCacheBackendRegistrar()
+			{
+				FGeoCacheBackendHooks Hooks;
+				Hooks.CompareMeshToGeometryCache = &GeoCacheImpl::CompareMeshToGeometryCacheImpl;
+				RegisterGeoCacheBackend(Hooks);
+			}
+		};
+		static FStaticGeoCacheBackendRegistrar GStaticGeoCacheBackendRegistrar;
+	}
+#endif
 	namespace DeformationDiffInternal
 	{
 		struct FSpatialPointCloud
