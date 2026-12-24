@@ -2512,7 +2512,7 @@ namespace ADO_NS
 			OutLandmarks.SpineTopLoc);
 
 		OutLandmarks.bHasSpineMid = TryAnyBoneLoc(
-			{ TEXT("spine_03"), TEXT("spine_02"), TEXT("mixamorig:Spine1"), TEXT("mixamorig:Spine"), TEXT("Chest"), TEXT("Spine"), TEXT("spine.002"), TEXT("spine.001"), TEXT("Bip01_Spine1") },
+			{ TEXT("spine_03"), TEXT("spine_02"), TEXT("mixamorig:Spine1"), TEXT("mixamorig:Spine"), TEXT("spine.002"), TEXT("spine.001"), TEXT("Bip01_Spine1"), TEXT("Spine"), TEXT("Chest") },
 			OutLandmarks.SpineMidLoc);
 
 		OutLandmarks.bHasHead = TryAnyBoneXf(

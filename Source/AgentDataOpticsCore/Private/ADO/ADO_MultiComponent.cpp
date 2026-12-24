@@ -771,6 +771,7 @@ namespace ADO_NS
 					}
 
 					int32 InnerIdx = a, OuterIdx = b;
+					bool bProvisionalCoplanarOnly = false;
 					if (LayerRanks[a] > LayerRanks[b]) { InnerIdx = b; OuterIdx = a; }
 					else if (LayerRanks[a] == LayerRanks[b])
 					{
@@ -792,7 +793,7 @@ namespace ADO_NS
 							const TArray<float>& GeoDb = PerCompUnflippedGeoDepths[b];
 							const bool bHasGeoA = (GeoNa.Num() == TotalPx && GeoDa.Num() == TotalPx);
 							const bool bHasGeoB = (GeoNb.Num() == TotalPx && GeoDb.Num() == TotalPx);
-							int32 AClearVotes = 0, BClearVotes = 0;
+							int32 AClearVotes = 0, BClearVotes = 0, CoplanarVotes = 0;
 							for (int32 i = 0; i < TotalPx; ++i)
 							{
 								const float Da = PerCompAov[a].DepthPixels[i].R;
@@ -811,15 +812,55 @@ namespace ADO_NS
 								if (Na.IsNearlyZero() || Nb.IsNearlyZero()) continue;
 								if (FVector::DotProduct(Na, -CamFwd) < 0.15 || FVector::DotProduct(Nb, -CamFwd) < 0.15) continue;
 								if (FVector::DotProduct(Na, Nb) < 0.25) continue;
-								if (Da < Db) ++AClearVotes;
-								else if (Db < Da) ++BClearVotes;
+								if (FMath::Abs(Da - Db) <= 0.025f) ++CoplanarVotes;
+								else if (Da < Db) ++AClearVotes;
+								else ++BClearVotes;
 							}
 							if (AClearVotes == BClearVotes)
 							{
-								continue; // No decisive same-side overlap in this view — defer order lock without silent tie-break
+								if (CoplanarVotes == 0)
+								{
+									continue; // No decisive same-side overlap in this view — defer order lock without silent tie-break
+								}
+								// Coplanar Z-fighting overlap: audit ONLY symmetric coplanar pixels while order is undecided
+								bProvisionalCoplanarOnly = true;
 							}
-							if (AClearVotes > BClearVotes) { OuterIdx = a; InnerIdx = b; }
-							SameRankOrderCache.Add(UnorderedKey, TPair<int32, int32>(InnerIdx, OuterIdx));
+							else
+							{
+								if (AClearVotes > BClearVotes) { OuterIdx = a; InnerIdx = b; }
+								SameRankOrderCache.Add(UnorderedKey, TPair<int32, int32>(InnerIdx, OuterIdx));
+								// Merge any earlier provisional coplanar-only entry stored under the reversed key (OuterIdx, InnerIdx)
+								const TPair<int32, int32> RevKey(OuterIdx, InnerIdx);
+								FLayerPairMetric RevMetric;
+								if (PairMetricMap.RemoveAndCopyValue(RevKey, RevMetric))
+								{
+									FLayerPairMetric& DestMetric = PairMetricMap.FindOrAdd(TPair<int32, int32>(InnerIdx, OuterIdx));
+									if (DestMetric.InnerComponentName.IsEmpty())
+									{
+										DestMetric.InnerComponentName = FormatCompLabel(VisibleComps[InnerIdx]);
+										DestMetric.OuterComponentName = FormatCompLabel(VisibleComps[OuterIdx]);
+										DestMetric.MinScreenSpaceClearanceMm = 9999.0f;
+										DestMetric.MaxScreenSpaceClearanceMm = -9999.0f;
+									}
+									DestMetric.OverlappingPixelCount += RevMetric.OverlappingPixelCount;
+									DestMetric.CoplanarZFightPixelCount += RevMetric.CoplanarZFightPixelCount;
+									if (RevMetric.OverlappingPixelCount > 0)
+									{
+										DestMetric.MinScreenSpaceClearanceMm = FMath::Min(DestMetric.MinScreenSpaceClearanceMm, -RevMetric.MaxScreenSpaceClearanceMm);
+										DestMetric.MaxScreenSpaceClearanceMm = FMath::Max(DestMetric.MaxScreenSpaceClearanceMm, -RevMetric.MinScreenSpaceClearanceMm);
+									}
+									TArray<float> RevSamples;
+									if (PairClearanceSamplesMap.RemoveAndCopyValue(RevKey, RevSamples))
+									{
+										TArray<float>& DestSamples = PairClearanceSamplesMap.FindOrAdd(TPair<int32, int32>(InnerIdx, OuterIdx));
+										DestSamples.Reserve(DestSamples.Num() + RevSamples.Num());
+										for (float S : RevSamples)
+										{
+											DestSamples.Add(-S);
+										}
+									}
+								}
+							}
 						}
 					}
 
@@ -863,6 +904,7 @@ namespace ADO_NS
 
 							const float DepthDiffCm = InD - OutD; // > 0 => Outer closer to camera (clearance); < 0 => Inner pokes through Outer
 							if (DepthDiffCm > SafeMaxSearchCm || DepthDiffCm < -3.5f) continue;
+							if (bProvisionalCoplanarOnly && FMath::Abs(DepthDiffCm) > 0.025f) continue;
 
 							const FVector NormIn = FVector(NIn[Idx].R, NIn[Idx].G, NIn[Idx].B).GetSafeNormal();
 							const FVector NormOut = FVector(NOut[Idx].R, NOut[Idx].G, NOut[Idx].B).GetSafeNormal();

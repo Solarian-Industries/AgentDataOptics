@@ -1423,6 +1423,7 @@ namespace ADO_NS
 		UAnimSingleNodeInstance* PrevSNI = (PrevAnimMode == EAnimationMode::AnimationSingleNode) ? AnimDriver->GetSingleNodeInstance() : nullptr;
 		const bool bHadPrevSNI = (PrevSNI != nullptr);
 		const bool bHadPrevDriverAnimInstance = (AnimDriver->GetAnimInstance() != nullptr);
+		const bool bHadPrevDriverPostProc = (AnimDriver->GetPostProcessInstance() != nullptr);
 		const bool bHadPrevTargetAnimInstance = (TargetComponent->GetAnimInstance() != nullptr);
 		const bool bHadPrevTargetPostProc = (TargetComponent->GetPostProcessInstance() != nullptr);
 		TWeakObjectPtr<UAnimationAsset> PrevSNIAsset = PrevSNI ? PrevSNI->GetCurrentAsset() : PrevAnimData.AnimToPlay.Get();
@@ -1517,6 +1518,18 @@ namespace ADO_NS
 				if (!bPrevDriverEnableAnim && !bHadPrevDriverAnimInstance)
 				{
 					Driver->ClearAnimScriptInstance();
+				}
+				if (!bPrevDriverEnableAnim && !bHadPrevDriverPostProc)
+				{
+					if (UAnimInstance* TempDriverPostProc = Driver->GetPostProcessInstance())
+					{
+						TempDriverPostProc->UninitializeAnimation();
+						if (const FObjectPropertyBase* PostProcProp = CastField<FObjectPropertyBase>(
+							USkeletalMeshComponent::StaticClass()->FindPropertyByName(TEXT("PostProcessAnimInstance"))))
+						{
+							PostProcProp->SetObjectPropertyValue_InContainer(Driver, nullptr);
+						}
+					}
 				}
 				if (Driver != Target)
 				{
