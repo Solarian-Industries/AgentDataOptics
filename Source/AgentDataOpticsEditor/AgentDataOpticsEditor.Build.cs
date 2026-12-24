@@ -16,8 +16,7 @@ public class AgentDataOpticsEditor : ModuleRules
 			"EditorSubsystem",
 			"UnrealEd",
 			"ToolsetCore",
-			"AgentDataOpticsCore",
-			"GeometryCollectionEngine"
+			"AgentDataOpticsCore"
 		});
 
 		PrivateDependencyModuleNames.AddRange(new string[]

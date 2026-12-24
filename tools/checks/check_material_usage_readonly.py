@@ -16,7 +16,7 @@ import re
 import sys
 from pathlib import Path
 
-FORBIDDEN = re.compile(r"\b(CheckMaterialUsage(?:_Concurrent)?|SetMaterialUsage)\s*\(")
+FORBIDDEN = re.compile(r"\b(CheckMaterialUsage(?:_Concurrent)?|SetMaterialUsage|SetUsageByFlag)\s*\(")
 SOURCE_SUFFIXES = {".h", ".hpp", ".inl", ".cpp"}
 
 
@@ -93,7 +93,8 @@ def strip_comments_and_strings(text: str) -> str:
             end = text.find("*/", i + 2)
             if end == -1:
                 break
-            out.append("\n" * text[i : end + 2].count("\n"))
+            nl_count = text[i : end + 2].count("\n")
+            out.append("\n" * nl_count if nl_count > 0 else " ")
             i = end + 2
             continue
         out.append(ch)

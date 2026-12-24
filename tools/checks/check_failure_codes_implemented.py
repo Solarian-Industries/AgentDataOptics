@@ -528,7 +528,7 @@ def implemented_codes(root: Path) -> set[str]:
     for path in (root / "Source").rglob("*"):
         if path.suffix.lower() not in {".cpp", ".inl"}:
             continue
-        if "Tests" in path.parts:
+        if "Tests" in path.relative_to(root).parts:
             continue
         text = strip_cpp_comments(path.read_text(encoding="utf-8", errors="ignore"))
         text = strip_dev_automation_test_blocks(text)

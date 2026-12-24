@@ -246,7 +246,11 @@ namespace ADO_NS
 			if (Cast<UShapeComponent>(P) != nullptr) continue;
 			if (P->ComponentHasTag(TEXT("ADO_Ignore")) || P->ComponentHasTag(TEXT("PP_Internal_IKRetargetSource"))) continue;
 			Comps.Add(P);
-			Bounds += P->CalcBounds(P->GetComponentTransform()).GetBox();
+			const FBoxSphereBounds BSB = P->CalcBounds(P->GetComponentTransform());
+			if (BSB.SphereRadius > KINDA_SMALL_NUMBER && !BSB.Origin.ContainsNaN() && !BSB.BoxExtent.ContainsNaN())
+			{
+				Bounds += BSB.GetBox();
+			}
 		}
 		if (Comps.Num() == 0)
 		{
@@ -294,8 +298,9 @@ namespace ADO_NS
 					continue;
 				}
 			}
-			const FBox FallbackB = P->CalcBounds(P->GetComponentTransform()).GetBox();
-			if (FallbackB.IsValid && !FallbackB.Min.ContainsNaN() && !FallbackB.Max.ContainsNaN())
+			const FBoxSphereBounds FallbackBSB = P->CalcBounds(P->GetComponentTransform());
+			const FBox FallbackB = FallbackBSB.GetBox();
+			if (FallbackBSB.SphereRadius > KINDA_SMALL_NUMBER && FallbackB.IsValid && !FallbackB.Min.ContainsNaN() && !FallbackB.Max.ContainsNaN())
 			{
 				const FString ClsName = P->GetClass()->GetName();
 				const bool bIsFxComp = ClsName.Contains(TEXT("ParticleSystemComponent")) || ClsName.Contains(TEXT("NiagaraComponent"));
@@ -711,10 +716,46 @@ namespace ADO_NS
 #if WITH_EDITORONLY_DATA
 				// UE 5.9 bug companion: UMaterialExpressionCurveAtlasRowParameter::GetParameterValue omits OutMeta.PrimitiveDataIndex.
 				// Guard GetEditorOnlyData() != nullptr because UMaterial::GetExpressions() dereferences it unchecked (Material.cpp:1615).
-				if (BaseMat->GetEditorOnlyData() != nullptr)
+				// Recurse into UMaterialExpressionMaterialFunctionCall and UMaterialExpressionMaterialAttributeLayers
+				// (plus Mat->GetMaterialLayers for UMaterialInstance layer overrides) with a cycle guard.
+				FMaterialLayersFunctions MatLayers;
+				const bool bHasMatLayers = Mat->GetMaterialLayers(MatLayers);
+				TSet<const UMaterialFunction*> VisitedFns;
+				auto ScanFuncInterfaceForCurveAtlasCpd = [&](const UMaterialFunctionInterface* FnIface, auto& ScanExprsRef) -> bool
 				{
-					for (const UMaterialExpression* Expr : BaseMat->GetExpressions())
+					if (!FnIface) return false;
+					const UMaterialFunction* BaseFn = FnIface->GetBaseFunction();
+					if (!BaseFn || BaseFn->GetEditorOnlyData() == nullptr || VisitedFns.Contains(BaseFn)) return false;
+					VisitedFns.Add(BaseFn);
+					return ScanExprsRef(BaseFn->GetEditorOnlyData()->ExpressionCollection.Expressions, ScanExprsRef);
+				};
+				auto ScanMaterialLayersForCurveAtlasCpd = [&](const FMaterialLayersFunctions& LayersData, auto& ScanExprsRef) -> bool
+				{
+					for (int32 LayerIdx = 0; LayerIdx < LayersData.Layers.Num(); ++LayerIdx)
 					{
+						if (LayersData.EditorOnly.LayerStates.IsValidIndex(LayerIdx) && !LayersData.EditorOnly.LayerStates[LayerIdx])
+						{
+							continue;
+						}
+						if (ScanFuncInterfaceForCurveAtlasCpd(LayersData.Layers[LayerIdx], ScanExprsRef))
+						{
+							return true;
+						}
+						if (LayerIdx > 0 && LayersData.Blends.IsValidIndex(LayerIdx - 1))
+						{
+							if (ScanFuncInterfaceForCurveAtlasCpd(LayersData.Blends[LayerIdx - 1], ScanExprsRef))
+							{
+								return true;
+							}
+						}
+					}
+					return false;
+				};
+				auto ScanExprsForCurveAtlasCpd = [&](TConstArrayView<TObjectPtr<UMaterialExpression>> Exprs, auto& SelfRef) -> bool
+				{
+					for (const UMaterialExpression* Expr : Exprs)
+					{
+						if (!Expr) continue;
 						if (const UMaterialExpressionCurveAtlasRowParameter* CurveParam = Cast<UMaterialExpressionCurveAtlasRowParameter>(Expr))
 						{
 							if (CurveParam->bUseCustomPrimitiveData)
@@ -722,7 +763,36 @@ namespace ADO_NS
 								return true;
 							}
 						}
+						else if (const UMaterialExpressionMaterialFunctionCall* FnCall = Cast<UMaterialExpressionMaterialFunctionCall>(Expr))
+						{
+							if (ScanFuncInterfaceForCurveAtlasCpd(FnCall->MaterialFunction, SelfRef))
+							{
+								return true;
+							}
+						}
+						else if (!bHasMatLayers)
+						{
+							// Only fall back to BaseMat's DefaultLayers when Mat->GetMaterialLayers() returned false
+							// (e.g. uncompiled base UMaterial); otherwise MatLayers is the authoritative resolved stack.
+							if (const UMaterialExpressionMaterialAttributeLayers* LayersExpr = Cast<UMaterialExpressionMaterialAttributeLayers>(Expr))
+							{
+								if (ScanMaterialLayersForCurveAtlasCpd(LayersExpr->DefaultLayers, SelfRef))
+								{
+									return true;
+								}
+							}
+						}
 					}
+					return false;
+				};
+				if (bHasMatLayers && ScanMaterialLayersForCurveAtlasCpd(MatLayers, ScanExprsForCurveAtlasCpd))
+				{
+					return true;
+				}
+				if (BaseMat->GetEditorOnlyData() != nullptr &&
+					ScanExprsForCurveAtlasCpd(BaseMat->GetExpressions(), ScanExprsForCurveAtlasCpd))
+				{
+					return true;
 				}
 #endif
 			}
@@ -1699,7 +1769,9 @@ namespace ADO_NS
 		const bool bProjectStandaloneLumenRefl = !bProjectLumenGi && bProjectLumenRefl &&
 			bRayTracingRuntimeEnabled && bLumenHwrtCVar && bHitLightingAllowed;
 		const bool bProjectLumenActive = (bProjectLumenGi || bProjectStandaloneLumenRefl);
-		Report.bLumenCardSharingActive = (bCardSharingCvarsActive && bProjectLumenActive);
+		// UE 5.9 LumenSceneRendering.cpp:2185-2191: Lumen Surface Cache (AllowSurfaceCacheCardSharing) only runs
+		// when Lumen Diffuse GI is active, NOT under Standalone Lumen Reflections (which uses HWRT HitLighting).
+		Report.bLumenCardSharingActive = (bCardSharingCvarsActive && bProjectLumenGi);
 		const bool bLumenHwrt = bRayTracingRuntimeEnabled && bProjectLumenActive && bLumenHwrtCVar;
 		Report.bLumenHardwareRayTracingActive = bLumenHwrt;
 		const bool bProjectGiHitLighting = bLumenHwrt && bProjectLumenGi && bHitLightingAllowed && (HwrtLightingMode == 1);
@@ -1718,9 +1790,12 @@ namespace ADO_NS
 		const bool bRefractionEnabledForProject = LumenHazardsDetail::GetCVarIntOrDefault(TEXT("r.Lumen.Reflections.HardwareRayTracing.Translucent.Refraction.EnableForProject"), 1) != 0;
 		int32 EffectiveMaxRefractionBounces = LumenHazardsDetail::GetCVarIntOrDefault(TEXT("r.Lumen.Reflections.HardwareRayTracing.Translucent.MaxRefractionBounces"), 0);
 		const bool bLandscapeVertexMask = LumenHazardsDetail::GetCVarIntOrDefault(TEXT("r.RayTracing.Geometry.Landscape.VertexMask"), 0) != 0;
-		// UE 5.9 MegaLights::IsEnabled requires r.MegaLights.Supported!=0 (default 1), r.MegaLights.Allowed!=0 (default 1,
-		// scalability kill-switch), and r.MegaLights.EnableForProject!=0 (default 0) or a PPV bOverride_bMegaLights override.
-		const bool bMegaLightsSupported = bRayTracingRuntimeEnabled && (LumenHazardsDetail::GetCVarIntOrDefault(TEXT("r.MegaLights.Supported"), 1) != 0);
+		// UE 5.9 MegaLights::IsEnabled requires r.MegaLights.Supported!=0 (default 1), r.MegaLights.HardwareRayTracing!=0
+		// (default 1, MegaLightsRayTracing.cpp:150,355-359), r.MegaLights.Allowed!=0 (default 1, scalability kill-switch),
+		// and r.MegaLights.EnableForProject!=0 (default 0) or a PPV bOverride_bMegaLights override.
+		const bool bMegaLightsSupported = bRayTracingRuntimeEnabled &&
+			(LumenHazardsDetail::GetCVarIntOrDefault(TEXT("r.MegaLights.Supported"), 1) != 0) &&
+			(LumenHazardsDetail::GetCVarIntOrDefault(TEXT("r.MegaLights.HardwareRayTracing"), 1) != 0);
 		const bool bMegaLightsAllowed = LumenHazardsDetail::GetCVarIntOrDefault(TEXT("r.MegaLights.Allowed"), 1) != 0;
 		const bool bMegaLightsProjectEnabled = LumenHazardsDetail::GetCVarIntOrDefault(TEXT("r.MegaLights.EnableForProject"), 0) != 0;
 		const int32 MegaLightsDefaultShadowMethod = LumenHazardsDetail::GetCVarIntOrDefault(TEXT("r.MegaLights.DefaultShadowMethod"), 0);
@@ -1997,7 +2072,8 @@ namespace ADO_NS
 		const bool bStandaloneLumenReflections = !bEffectiveLumenGi && bEffectiveLumenReflections &&
 			bRayTracingRuntimeEnabled && bLumenHwrtCVar && bHitLightingAllowed;
 		const bool bEffectiveAnyLumen = (bEffectiveLumenGi || bStandaloneLumenReflections);
-		Report.bLumenCardSharingActive = (bCardSharingCvarsActive && bEffectiveAnyLumen);
+		// UE 5.9 LumenSceneRendering.cpp:2185-2191: Surface Cache card sharing requires Lumen Diffuse GI.
+		Report.bLumenCardSharingActive = (bCardSharingCvarsActive && bEffectiveLumenGi);
 		Report.bLumenHardwareRayTracingActive = (bRayTracingRuntimeEnabled && bEffectiveAnyLumen && bLumenHwrtCVar);
 
 		// Match UE 5.9 LumenReflections::GetMaxRefractionBounces: PPV only applies when the CVar is <= 0.
@@ -2040,6 +2116,7 @@ namespace ADO_NS
 		TArray<ULightComponent*> Lights;
 		TArray<USkyLightComponent*> SkyLights;
 		TArray<AActor*> LandscapeActors;
+		TArray<UPrimitiveComponent*> LandscapeComponents;
 
 		auto CollectFromActor = [&](AActor* Actor)
 		{
@@ -2058,6 +2135,10 @@ namespace ADO_NS
 			{
 				if (!LumenHazardsDetail::IsComponentEligibleForLumenHazardAudit(P)) continue;
 				Prims.AddUnique(P);
+				if (P->GetClass() && P->GetClass()->GetName().Contains(TEXT("LandscapeComponent"), ESearchCase::IgnoreCase))
+				{
+					LandscapeComponents.AddUnique(P);
+				}
 			}
 			TArray<ULightComponent*> ActorLights;
 			Actor->GetComponents<ULightComponent>(ActorLights);
@@ -2080,6 +2161,21 @@ namespace ADO_NS
 			if (LumenHazardsDetail::IsComponentEligibleForLumenHazardAudit(SingleComp))
 			{
 				Prims.Add(SingleComp);
+				const FString CompCls = SingleComp->GetClass() ? SingleComp->GetClass()->GetName() : FString();
+				AActor* CompOwner = SingleComp->GetOwner();
+				const FString OwnerCls = (CompOwner && CompOwner->GetClass()) ? CompOwner->GetClass()->GetName() : FString();
+				if (CompCls.Contains(TEXT("LandscapeComponent"), ESearchCase::IgnoreCase))
+				{
+					LandscapeComponents.AddUnique(SingleComp);
+					if (CompOwner && OwnerCls.Contains(TEXT("Landscape"), ESearchCase::IgnoreCase))
+					{
+						LandscapeActors.AddUnique(CompOwner);
+					}
+				}
+				else if (CompOwner && OwnerCls.Contains(TEXT("Landscape"), ESearchCase::IgnoreCase))
+				{
+					LandscapeActors.AddUnique(CompOwner);
+				}
 			}
 		}
 		else if (SingleLight)
@@ -2375,7 +2471,8 @@ namespace ADO_NS
 		}
 
 		// 12. UE-261854: Non-Lumen Movable SkyLight DFAO history double-scaled velocity UV offset when ScreenPercentage < 100% / DynRes
-		if (DynamicGiMethod != 1 && bMeshDistanceFields && bDistanceFieldAo && bAoUseHistory && AoQuality > 0 &&
+		// Gate on !bEffectiveLumenGi (not DynamicGiMethod != 1) so r.Lumen.DiffuseIndirect.Allow == 0 scalability fallback is caught.
+		if (!bEffectiveLumenGi && bMeshDistanceFields && bDistanceFieldAo && bAoUseHistory && AoQuality > 0 &&
 			((EffectiveScreenPercentage > 0.0f && EffectiveScreenPercentage < 99.5f) || bDynamicResEnabled))
 		{
 			for (const USkyLightComponent* SL : SkyLights)
@@ -2398,8 +2495,54 @@ namespace ADO_NS
 		// 4. UE-347428 opt-in reminder: Masked Landscape with HWRT Lumen when r.RayTracing.Geometry.Landscape.VertexMask == 0
 		if (Report.bLumenHardwareRayTracingActive && !bLandscapeVertexMask)
 		{
+			TSet<const AActor*> FlaggedLandscapeActors;
+			auto CheckLandscapeComponentOverride = [](const UPrimitiveComponent* LandComp) -> bool
+			{
+				if (!LandComp || !LandComp->GetClass()) return false;
+				if (FObjectPropertyBase* OverHoleProp = FindFProperty<FObjectPropertyBase>(LandComp->GetClass(), TEXT("OverrideHoleMaterial")))
+				{
+					if (OverHoleProp->GetObjectPropertyValue_InContainer(LandComp) != nullptr)
+					{
+						return true;
+					}
+				}
+				if (FObjectPropertyBase* OverMatProp = FindFProperty<FObjectPropertyBase>(LandComp->GetClass(), TEXT("OverrideMaterial")))
+				{
+					if (UMaterialInterface* OverMat = Cast<UMaterialInterface>(OverMatProp->GetObjectPropertyValue_InContainer(LandComp)))
+					{
+						if (OverMat->GetBlendMode() == BLEND_Masked)
+						{
+							return true;
+						}
+					}
+				}
+				return false;
+			};
+
+			// Check direct/per-component ULandscapeComponent overrides first (supports direct SingleComp audits too)
+			for (UPrimitiveComponent* LandComp : LandscapeComponents)
+			{
+				if (!CheckLandscapeComponentOverride(LandComp)) continue;
+				const AActor* OwnerLand = LandComp->GetOwner();
+				if (SingleComp != nullptr)
+				{
+					++Report.MaskedLandscapeBlockingLumenCount;
+					Report.MaskedLandscapeNames.AddUnique(OwnerLand
+						? FString::Printf(TEXT("%s.%s"), *OwnerLand->GetName(), *LandComp->GetName())
+						: LandComp->GetName());
+					if (OwnerLand) FlaggedLandscapeActors.Add(OwnerLand);
+				}
+				else if (!OwnerLand || !FlaggedLandscapeActors.Contains(OwnerLand))
+				{
+					if (OwnerLand) FlaggedLandscapeActors.Add(OwnerLand);
+					++Report.MaskedLandscapeBlockingLumenCount;
+					Report.MaskedLandscapeNames.AddUnique(OwnerLand ? OwnerLand->GetName() : LandComp->GetName());
+				}
+			}
+
 			for (AActor* Land : LandscapeActors)
 			{
+				if (!Land || FlaggedLandscapeActors.Contains(Land)) continue;
 				bool bHasMaskOrHoleMat = false;
 				if (FObjectPropertyBase* HoleProp = FindFProperty<FObjectPropertyBase>(Land->GetClass(), TEXT("LandscapeHoleMaterial")))
 				{
@@ -2423,6 +2566,7 @@ namespace ADO_NS
 				}
 				if (bHasMaskOrHoleMat)
 				{
+					FlaggedLandscapeActors.Add(Land);
 					++Report.MaskedLandscapeBlockingLumenCount;
 					Report.MaskedLandscapeNames.AddUnique(Land->GetName());
 				}

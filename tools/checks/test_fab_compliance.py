@@ -404,6 +404,13 @@ class FabComplianceTests(unittest.TestCase):
         self.assertTrue(found)
         self.assertTrue(filter_check.evaluate_path(rules, "README.md"))
         self.assertFalse(filter_check.evaluate_path(rules, "LICENSE"))
+        # UE 5.9 FileFilter.cs:584-618: trailing '...' NEVER matches zero trailing segments,
+        # while non-trailing '...' can match zero intermediate segments.
+        self.assertFalse(filter_check.match_segments(["docs", "..."], 0, ["docs"], 0))
+        self.assertTrue(filter_check.match_segments(["docs", "..."], 0, ["docs", "a.md"], 0))
+        self.assertTrue(filter_check.match_segments(["docs", "..."], 0, ["docs", "sub", "a.md"], 0))
+        self.assertTrue(filter_check.match_segments(["docs", "...", "a.md"], 0, ["docs", "a.md"], 0))
+        self.assertFalse(filter_check.match_segments(["docs", "...", "sub", "..."], 0, ["docs", "sub"], 0))
 
     def test_rejects_platform_filterplugin_overlays_os_junk_nested_dev_dirs_and_single_file_includes(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

@@ -27,7 +27,7 @@ When you vendor Layer A into your own plugin under a private namespace (e.g. `AD
 | :--- | :--- | :--- |
 | `core` *(always included)* | `ADO_Types.h`, `ADO_OptionalBackends.h/.cpp`, `ADO_PngStrip`, `ADO_RhiGuards`, `ADO_SkinCache` | `Core`, `CoreUObject`, `Engine`, `RenderCore`, `RHI`, `UnrealEd`, `ImageCore`, `ImageWrapper`, `Json`, `MeshDescription`, `StaticMeshDescription`, `SkeletalMeshDescription`, `GeometryFramework`, `GeometryCore` |
 | `multicomp` | `ADO_MultiComponent.h/.cpp` | *(none beyond `core`)* |
-| `garment` | `ADO_GarmentFit.h/.cpp` | *(none beyond `core` — ChaosClothAsset handled via USkinnedAsset reflection)* |
+| `garment` | `ADO_GarmentFit.h/.cpp` | *(none beyond `core` — `ClothingSystemRuntimeInterface` is exported by core `Engine`; optional `ChaosClothAsset` reflection is toggled by `--no-chaos-cloth` / `ADO_WITH_CHAOS_CLOTH`)* |
 | `contour` | `ADO_ContourSymmetry.h/.cpp` | *(none beyond `core`)* |
 | `groom` | `ADO_Groom.h`, `ADO_GroomImpl.inl`, `ADO_Groom.cpp` | `HairStrandsCore` *(optional; disable with `--no-groom`)* |
 | `destructible` | `ADO_Destructible.h/.cpp` | `GeometryCollectionEngine`, `Chaos` *(core UE Engine modules — zero UE plugin required)* |

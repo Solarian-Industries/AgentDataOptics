@@ -198,15 +198,19 @@ def match_ue_segment(token: str, seg: str) -> bool:
 
 
 def match_segments(pattern_segs: list[str], pi: int, path_segs: list[str], ti: int) -> bool:
+    # Mirror UE 5.9 EpicGames.Core.FileFilter.FindMatchingNode (FileFilter.cs:584-618):
+    # tokenIdx == tokens.Length is checked BEFORE descending into '...' branches, so a trailing '...'
+    # NEVER matches zero trailing segments (e.g. '/docs/...' matches 'docs/a.md' but NOT 'docs'),
+    # while a non-trailing '...' (e.g. '.../LICENSE.') still matches zero segments when ti < len(path_segs).
+    if ti == len(path_segs):
+        return pi == len(pattern_segs)
     if pi == len(pattern_segs):
-        return ti == len(path_segs)
+        return False
     seg = pattern_segs[pi]
     if seg == "...":
         for next_ti in range(len(path_segs), ti - 1, -1):
             if match_segments(pattern_segs, pi + 1, path_segs, next_ti):
                 return True
-        return False
-    if ti >= len(path_segs):
         return False
     if not match_ue_segment(path_segs[ti], seg):
         return False

@@ -203,7 +203,8 @@ namespace ADO_NS
 					// (e.g. subtle full-width button/menu dividers drawn over a uniform backing) from internal text
 					// contrast sampling so crisp high-contrast menus (like white text on black separated by a 1 px
 					// grey rule) do not false-fail HUD_LOW_INTERNAL_TEXT_CONTRAST, while still enforcing WCAG 2.1
-					// SC 1.4.11 (>= 3:1) on filled low-contrast UI blocks/slots/buttons and short text strokes.
+					// SC 1.4.11 (>= 3:1) on filled low-contrast UI blocks/slots/buttons, hollow outlined UI box borders,
+					// and short text strokes.
 					{
 						const float Gx = LRight - LLeft;
 						const float Gy = LDown - LUp;
@@ -216,51 +217,115 @@ namespace ADO_NS
 						const int32 Nx = -Ty;
 						const int32 Ny = Tx;
 
-						const int32 Pos4X = x + Nx * 4;
-						const int32 Pos4Y = y + Ny * 4;
-						const int32 Neg4X = x - Nx * 4;
-						const int32 Neg4Y = y - Ny * 4;
-						if (Pos4X >= 0 && Pos4X < Width && Pos4Y >= 0 && Pos4Y < Height &&
-							Neg4X >= 0 && Neg4X < Width && Neg4Y >= 0 && Neg4Y < Height)
+						// Test backing uniformity at +/-3 px (strictly inside the 7x7 sampling window since
+						// 3 <= x < Width-3 and 3 <= y < Height-3, and safely covers 1-3 px hairline strokes
+						// without reaching past the 7x7 window into neighboring text/widgets).
+						const float LPos3 = PixLumStraight[(y + Ny * 3) * Width + (x + Nx * 3)];
+						const float LNeg3 = PixLumStraight[(y - Ny * 3) * Width + (x - Nx * 3)];
+						const float LPos2 = PixLumStraight[(y + Ny * 2) * Width + (x + Nx * 2)];
+						const float LNeg2 = PixLumStraight[(y - Ny * 2) * Width + (x - Nx * 2)];
+						// Scale tolerances relative to the local 3x3 edge step so dark-mode UIs (where linear
+						// luminance compresses sRGB 0..43 into [0.000, 0.025]) never swallow illegible dark-on-dark
+						// text strokes or filled low-contrast UI cards/slots.
+						const float EdgeDelta = FMath::Max(0.0f, Max3 - Min3);
+						const float BackingTol = FMath::Min(0.02f, EdgeDelta * 0.25f);
+						const float RunTol = FMath::Min(0.01f, EdgeDelta * 0.25f);
+						const bool bUniformBacking3 = (LPos3 >= 0.0f && LNeg3 >= 0.0f && FMath::Abs(LPos3 - LNeg3) <= BackingTol);
+						const bool bUniformBacking2 = (LPos2 >= 0.0f && LNeg2 >= 0.0f && FMath::Abs(LPos2 - LNeg2) <= BackingTol);
+						if (bUniformBacking3 || bUniformBacking2)
 						{
-							const float LPos4 = PixLumStraight[Pos4Y * Width + Pos4X];
-							const float LNeg4 = PixLumStraight[Neg4Y * Width + Neg4X];
-							// Scale tolerances relative to the local 3x3 edge step so dark-mode UIs (where linear
-							// luminance compresses sRGB 0..43 into [0.000, 0.025]) never swallow illegible dark-on-dark
-							// text strokes or filled low-contrast UI cards/slots.
-							const float EdgeDelta = FMath::Max(0.0f, Max3 - Min3);
-							const float BackingTol = FMath::Min(0.02f, EdgeDelta * 0.25f);
-							const float RunTol = FMath::Min(0.01f, EdgeDelta * 0.25f);
-							// Same uniform backing on BOTH sides at +/-4 px proves a thin (1-3 px) hairline rule
-							// rather than the edge of a filled UI card/slot/block.
-							if (LPos4 >= 0.0f && LNeg4 >= 0.0f && FMath::Abs(LPos4 - LNeg4) <= BackingTol)
+							const float BgLum = bUniformBacking3 ? (0.5f * (LPos3 + LNeg3)) : (0.5f * (LPos2 + LNeg2));
+							const float LNextN = PixLumStraight[(y + Ny) * Width + (x + Nx)];
+							const float LPrevN = PixLumStraight[(y - Ny) * Width + (x - Nx)];
+							// Identify the hairline's own stroke luminance (farthest from BgLum among {C, LNextN, LPrevN})
+							float LineLum = C;
+							if (FMath::Abs(LNextN - BgLum) > FMath::Abs(LineLum - BgLum)) LineLum = LNextN;
+							if (FMath::Abs(LPrevN - BgLum) > FMath::Abs(LineLum - BgLum)) LineLum = LPrevN;
+
+							// On ultrawide canvases (e.g. 3840x1080), measure horizontal divider proportion against
+							// the 16:9 safe-zone width (SafeMaxX - SafeMinX) rather than full monitor width.
+							const int32 SafeZoneW = FMath::Max(1, SafeMaxX - SafeMinX);
+							const int32 AxisLen = bHorizRule ? SafeZoneW : Height;
+							const int32 MinDividerRulePx = FMath::Max(200, AxisLen / 4);
+							const int32 MaxScanPx = FMath::Max(MinDividerRulePx + 1, AxisLen);
+							int32 StraightRun = 1;
+							int32 EndX[2] = { x, x };
+							int32 EndY[2] = { y, y };
+							bool bHitTerm[2] = { false, false };
+							for (int32 Side = 0; Side < 2; ++Side)
 							{
-								const float LNextN = PixLumStraight[(y + Ny) * Width + (x + Nx)];
-								const float LPrevN = PixLumStraight[(y - Ny) * Width + (x - Nx)];
-								const int32 AxisLen = bHorizRule ? Width : Height;
-								const int32 MinDividerRulePx = FMath::Max(200, AxisLen / 4);
-								int32 StraightRun = 1;
-								for (int32 Sign : { -1, 1 })
+								const int32 Sign = (Side == 0) ? -1 : 1;
+								for (int32 ts = 1; ts <= MaxScanPx; ++ts)
 								{
-									for (int32 ts = 1; ts < MinDividerRulePx && StraightRun < MinDividerRulePx; ++ts)
+									const int32 Rx = x + Tx * Sign * ts;
+									const int32 Ry = y + Ty * Sign * ts;
+									if (Rx < 1 || Rx >= Width - 1 || Ry < 1 || Ry >= Height - 1)
 									{
-										const int32 Rx = x + Tx * Sign * ts;
-										const int32 Ry = y + Ty * Sign * ts;
-										if (Rx < 1 || Rx >= Width - 1 || Ry < 1 || Ry >= Height - 1) break;
-										const float RL = PixLumStraight[Ry * Width + Rx];
-										const float RNext = PixLumStraight[(Ry + Ny) * Width + (Rx + Nx)];
-										const float RPrev = PixLumStraight[(Ry - Ny) * Width + (Rx - Nx)];
-										if (RL < 0.0f || RNext < 0.0f || RPrev < 0.0f ||
-											FMath::Abs(RL - C) > RunTol ||
-											FMath::Abs(RNext - LNextN) > RunTol ||
-											FMath::Abs(RPrev - LPrevN) > RunTol)
+										break;
+									}
+									const float RL = PixLumStraight[Ry * Width + Rx];
+									const float RNext = PixLumStraight[(Ry + Ny) * Width + (Rx + Nx)];
+									const float RPrev = PixLumStraight[(Ry - Ny) * Width + (Rx - Nx)];
+									if (RL < 0.0f || RNext < 0.0f || RPrev < 0.0f ||
+										FMath::Abs(RL - C) > RunTol ||
+										FMath::Abs(RNext - LNextN) > RunTol ||
+										FMath::Abs(RPrev - LPrevN) > RunTol)
+									{
+										EndX[Side] = Rx;
+										EndY[Side] = Ry;
+										bHitTerm[Side] = true;
+										break;
+									}
+									EndX[Side] = Rx;
+									EndY[Side] = Ry;
+									++StraightRun;
+								}
+							}
+							if (StraightRun >= MinDividerRulePx)
+							{
+								// Reject hollow outlined UI box borders: if a straight-run endpoint turns 90 deg
+								// into a perpendicular stroke of the same LineLum (distinct from BgLum) for >= 6 px
+								// along +N or -N, it is a rectangular box/button border (subject to WCAG 1.4.11),
+								// NOT a standalone decorative divider rule!
+								bool bFormsBoxCorner = false;
+								if (FMath::Abs(LineLum - BgLum) > BackingTol)
+								{
+									auto HasPerpCornerAt = [&](int32 Cx, int32 Cy, int32 SignT) -> bool
+									{
+										for (int32 Shift = 0; Shift >= -1; --Shift)
 										{
-											break;
+											const int32 Bx = Cx + Tx * SignT * Shift;
+											const int32 By = Cy + Ty * SignT * Shift;
+											for (int32 NSign : { -1, 1 })
+											{
+												int32 PerpMatch = 0;
+												for (int32 k = 2; k <= 8; ++k)
+												{
+													const int32 Px = Bx + Nx * NSign * k;
+													const int32 Py = By + Ny * NSign * k;
+													if (Px < 0 || Px >= Width || Py < 0 || Py >= Height) break;
+													const float PL = PixLumStraight[Py * Width + Px];
+													if (PL >= 0.0f && FMath::Abs(PL - LineLum) <= FMath::Max(RunTol, BackingTol))
+													{
+														++PerpMatch;
+													}
+													else
+													{
+														break;
+													}
+												}
+												if (PerpMatch >= 6) return true;
+											}
 										}
-										++StraightRun;
+										return false;
+									};
+									if ((bHitTerm[0] && HasPerpCornerAt(EndX[0], EndY[0], -1)) ||
+										(bHitTerm[1] && HasPerpCornerAt(EndX[1], EndY[1], 1)))
+									{
+										bFormsBoxCorner = true;
 									}
 								}
-								if (StraightRun >= MinDividerRulePx) continue;
+								if (!bFormsBoxCorner) continue;
 							}
 						}
 					}

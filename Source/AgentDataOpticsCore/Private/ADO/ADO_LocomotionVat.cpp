@@ -1000,6 +1000,41 @@ namespace ADO_NS
 		};
 		TArray<FPlantedIntervalVel> PlantedIntervals;
 		const double PlantBandZ = GlobalFloorRefZ + 3.0;
+		// Persistent 2-cluster track memory for unlabeled VAT/custom-rig mode so single-stance Left->Right
+		// handovers (both in-place marching and striding walks) never cross-match opposite feet into a fake skate spike.
+		FVector2D TrackXY[2] = { FVector2D::ZeroVector, FVector2D::ZeroVector };
+		FVector2D TrackRelXY[2] = { FVector2D::ZeroVector, FVector2D::ZeroVector };
+		FVector2D PrevTrackRelStep[2] = { FVector2D::ZeroVector, FVector2D::ZeroVector };
+		bool bTrackValid[2] = { false, false };
+		bool bTrackRelValid[2] = { false, false };
+		bool bHasPrevTrackRelStep[2] = { false, false };
+		int32 PrevSingleTrackIdx = INDEX_NONE;
+		if (!Report.bUsedSkeletalFootBones && FootPhases.Num() > 0)
+		{
+			const FFootPairPhase& P0 = FootPhases[0];
+			if (P0.bHasLeft)
+			{
+				TrackXY[0] = FVector2D(P0.LeftPos.X, P0.LeftPos.Y);
+				bTrackValid[0] = true;
+				if (P0.bHasPelvis)
+				{
+					TrackRelXY[0] = TrackXY[0] - P0.PelvisXY;
+					bTrackRelValid[0] = true;
+				}
+			}
+			if (P0.bHasRight)
+			{
+				TrackXY[1] = FVector2D(P0.RightPos.X, P0.RightPos.Y);
+				bTrackValid[1] = true;
+				if (P0.bHasPelvis)
+				{
+					TrackRelXY[1] = TrackXY[1] - P0.PelvisXY;
+					bTrackRelValid[1] = true;
+				}
+			}
+			if (P0.bHasLeft && !P0.bHasRight) PrevSingleTrackIdx = 0;
+			else if (!P0.bHasLeft && P0.bHasRight) PrevSingleTrackIdx = 1;
+		}
 		for (int32 p = 1; p < FootPhases.Num() && p < Report.PhaseSamples.Num(); ++p)
 		{
 			const float PhaseDt = Report.PhaseSamples[p].TimeSec - Report.PhaseSamples[p - 1].TimeSec;
@@ -1022,51 +1057,201 @@ namespace ADO_NS
 			}
 			else
 			{
-				// Unlabeled 2-cluster footprint mode: minimal-distance correspondence across planted clusters
-				TArray<FVector2D, TInlineAllocator<2>> PrevPlanted;
-				TArray<FVector2D, TInlineAllocator<2>> CurPlanted;
-				if (PrevFP.bHasLeft && PrevFP.LeftPos.Z <= PlantBandZ) PrevPlanted.Add(FVector2D(PrevFP.LeftPos.X, PrevFP.LeftPos.Y));
-				if (PrevFP.bHasRight && PrevFP.RightPos.Z <= PlantBandZ) PrevPlanted.Add(FVector2D(PrevFP.RightPos.X, PrevFP.RightPos.Y));
-				if (CurFP.bHasLeft && CurFP.LeftPos.Z <= PlantBandZ) CurPlanted.Add(FVector2D(CurFP.LeftPos.X, CurFP.LeftPos.Y));
-				if (CurFP.bHasRight && CurFP.RightPos.Z <= PlantBandZ) CurPlanted.Add(FVector2D(CurFP.RightPos.X, CurFP.RightPos.Y));
+				// Unlabeled 2-cluster footprint mode: establish temporal cluster identity across ALL extracted
+				// clusters BEFORE filtering by PlantBandZ so single-stance L(planted)+R(lifted) -> L(lifted)+R(planted)
+				// handovers never pair opposite feet together.
+				TArray<FVector, TInlineAllocator<2>> PrevAll;
+				TArray<FVector, TInlineAllocator<2>> CurAll;
+				if (PrevFP.bHasLeft) PrevAll.Add(PrevFP.LeftPos);
+				if (PrevFP.bHasRight) PrevAll.Add(PrevFP.RightPos);
+				if (CurFP.bHasLeft) CurAll.Add(CurFP.LeftPos);
+				if (CurFP.bHasRight) CurAll.Add(CurFP.RightPos);
 
-				if (PrevPlanted.Num() == 2 && CurPlanted.Num() == 2)
+				auto ToXY = [](const FVector& V) { return FVector2D(V.X, V.Y); };
+				auto UpdateTrackState = [&](int32 TIdx, const FVector2D& NewXY, bool bRecordRelStepFromPrev)
 				{
-					const double D00 = FVector2D::Distance(PrevPlanted[0], CurPlanted[0]);
-					const double D11 = FVector2D::Distance(PrevPlanted[1], CurPlanted[1]);
-					const double D01 = FVector2D::Distance(PrevPlanted[0], CurPlanted[1]);
-					const double D10 = FVector2D::Distance(PrevPlanted[1], CurPlanted[0]);
-					if (D00 + D11 <= D01 + D10)
+					TrackXY[TIdx] = NewXY;
+					bTrackValid[TIdx] = true;
+					if (CurFP.bHasPelvis)
 					{
-						PlantedIntervals.Add({ p, (CurPlanted[0] - PrevPlanted[0]) * InvDt });
-						PlantedIntervals.Add({ p, (CurPlanted[1] - PrevPlanted[1]) * InvDt });
+						const FVector2D NewRel = NewXY - CurFP.PelvisXY;
+						if (bRecordRelStepFromPrev && bTrackRelValid[TIdx])
+						{
+							const FVector2D Step = NewRel - TrackRelXY[TIdx];
+							if (Step.SizeSquared() > 1.0)
+							{
+								PrevTrackRelStep[TIdx] = Step;
+								bHasPrevTrackRelStep[TIdx] = true;
+							}
+						}
+						else if (!bRecordRelStepFromPrev)
+						{
+							bHasPrevTrackRelStep[TIdx] = false;
+						}
+						TrackRelXY[TIdx] = NewRel;
+						bTrackRelValid[TIdx] = true;
 					}
 					else
 					{
-						PlantedIntervals.Add({ p, (CurPlanted[1] - PrevPlanted[0]) * InvDt });
-						PlantedIntervals.Add({ p, (CurPlanted[0] - PrevPlanted[1]) * InvDt });
+						bHasPrevTrackRelStep[TIdx] = false;
+					}
+				};
+
+				if (PrevAll.Num() == 2 && CurAll.Num() == 2)
+				{
+					const FVector2D P0 = ToXY(PrevAll[0]), P1 = ToXY(PrevAll[1]);
+					const FVector2D C0 = ToXY(CurAll[0]), C1 = ToXY(CurAll[1]);
+					const bool bDirect = (FVector2D::Distance(P0, C0) + FVector2D::Distance(P1, C1)) <=
+						(FVector2D::Distance(P0, C1) + FVector2D::Distance(P1, C0));
+					const FVector& Match0 = bDirect ? CurAll[0] : CurAll[1];
+					const FVector& Match1 = bDirect ? CurAll[1] : CurAll[0];
+					if (PrevAll[0].Z <= PlantBandZ && Match0.Z <= PlantBandZ)
+					{
+						PlantedIntervals.Add({ p, (ToXY(Match0) - P0) * InvDt });
+					}
+					if (PrevAll[1].Z <= PlantBandZ && Match1.Z <= PlantBandZ)
+					{
+						PlantedIntervals.Add({ p, (ToXY(Match1) - P1) * InvDt });
+					}
+					// Update persistent 2-foot track memory aligned to existing tracks when initialized
+					const FVector2D M0 = ToXY(Match0), M1 = ToXY(Match1);
+					if (bTrackValid[0] && bTrackValid[1])
+					{
+						const bool bKeepTrackOrder = (FVector2D::Distance(TrackXY[0], M0) + FVector2D::Distance(TrackXY[1], M1)) <=
+							(FVector2D::Distance(TrackXY[0], M1) + FVector2D::Distance(TrackXY[1], M0));
+						UpdateTrackState(0, bKeepTrackOrder ? M0 : M1, /*bRecordRelStepFromPrev=*/true);
+						UpdateTrackState(1, bKeepTrackOrder ? M1 : M0, /*bRecordRelStepFromPrev=*/true);
+					}
+					else
+					{
+						UpdateTrackState(0, M0, /*bRecordRelStepFromPrev=*/false);
+						UpdateTrackState(1, M1, /*bRecordRelStepFromPrev=*/false);
+					}
+					PrevSingleTrackIdx = INDEX_NONE;
+				}
+				else if (PrevAll.Num() == 2 && CurAll.Num() == 1)
+				{
+					const FVector2D P0 = ToXY(PrevAll[0]), P1 = ToXY(PrevAll[1]), C0 = ToXY(CurAll[0]);
+					const int32 BestPrev = (FVector2D::Distance(P0, C0) <= FVector2D::Distance(P1, C0)) ? 0 : 1;
+					if (PrevAll[BestPrev].Z <= PlantBandZ && CurAll[0].Z <= PlantBandZ)
+					{
+						PlantedIntervals.Add({ p, (C0 - ToXY(PrevAll[BestPrev])) * InvDt });
+					}
+					if (bTrackValid[0] && bTrackValid[1])
+					{
+						const int32 TIdx = (FVector2D::Distance(TrackXY[0], C0) <= FVector2D::Distance(TrackXY[1], C0)) ? 0 : 1;
+						UpdateTrackState(TIdx, C0, /*bRecordRelStepFromPrev=*/true);
+						PrevSingleTrackIdx = TIdx;
+					}
+					else
+					{
+						UpdateTrackState(0, C0, /*bRecordRelStepFromPrev=*/false);
+						TrackXY[1] = ToXY(PrevAll[1 - BestPrev]);
+						bTrackValid[1] = true;
+						if (PrevFP.bHasPelvis)
+						{
+							TrackRelXY[1] = TrackXY[1] - PrevFP.PelvisXY;
+							bTrackRelValid[1] = true;
+						}
+						bHasPrevTrackRelStep[1] = false;
+						PrevSingleTrackIdx = 0;
 					}
 				}
-				else if (PrevPlanted.Num() >= 1 && CurPlanted.Num() >= 1)
+				else if (PrevAll.Num() == 1 && CurAll.Num() == 2)
 				{
-					double MinDist = DBL_MAX;
-					FVector2D BestDelta = FVector2D::ZeroVector;
-					for (const FVector2D& A : PrevPlanted)
+					const FVector2D P0 = ToXY(PrevAll[0]), C0 = ToXY(CurAll[0]), C1 = ToXY(CurAll[1]);
+					const int32 BestCur = (FVector2D::Distance(P0, C0) <= FVector2D::Distance(P0, C1)) ? 0 : 1;
+					if (PrevAll[0].Z <= PlantBandZ && CurAll[BestCur].Z <= PlantBandZ)
 					{
-						for (const FVector2D& B : CurPlanted)
+						PlantedIntervals.Add({ p, (ToXY(CurAll[BestCur]) - P0) * InvDt });
+					}
+					if (bTrackValid[0] && bTrackValid[1])
+					{
+						const bool bKeepOrder = (FVector2D::Distance(TrackXY[0], C0) + FVector2D::Distance(TrackXY[1], C1)) <=
+							(FVector2D::Distance(TrackXY[0], C1) + FVector2D::Distance(TrackXY[1], C0));
+						UpdateTrackState(0, bKeepOrder ? C0 : C1, /*bRecordRelStepFromPrev=*/true);
+						UpdateTrackState(1, bKeepOrder ? C1 : C0, /*bRecordRelStepFromPrev=*/true);
+					}
+					else
+					{
+						UpdateTrackState(0, C0, /*bRecordRelStepFromPrev=*/false);
+						UpdateTrackState(1, C1, /*bRecordRelStepFromPrev=*/false);
+					}
+					PrevSingleTrackIdx = INDEX_NONE;
+				}
+				else if (PrevAll.Num() == 1 && CurAll.Num() == 1)
+				{
+					const FVector2D P0 = ToXY(PrevAll[0]), C0 = ToXY(CurAll[0]);
+					bool bOppositeFootHandover = false;
+					if (bTrackValid[0] && bTrackValid[1])
+					{
+						const int32 PrevTrack = (PrevSingleTrackIdx == 0 || PrevSingleTrackIdx == 1)
+							? PrevSingleTrackIdx
+							: ((FVector2D::Distance(TrackXY[0], P0) <= FVector2D::Distance(TrackXY[1], P0)) ? 0 : 1);
+						const int32 OtherTrack = 1 - PrevTrack;
+						const double SameDist = FVector2D::Distance(P0, C0);
+						const double OtherDist = FVector2D::Distance(TrackXY[OtherTrack], C0);
+						bool bPelvisRelHandover = false;
+						if (PrevFP.bHasPelvis && CurFP.bHasPelvis && bTrackRelValid[0] && bTrackRelValid[1])
 						{
-							const double D = FVector2D::Distance(A, B);
-							if (D < MinDist)
+							const FVector2D PrevRel = P0 - PrevFP.PelvisXY;
+							const FVector2D CurRel = C0 - CurFP.PelvisXY;
+							const double RelSameDist = FVector2D::Distance(PrevRel, CurRel);
+							const double RelOtherDist = FVector2D::Distance(TrackRelXY[OtherTrack], CurRel);
+							if (RelSameDist > 8.0)
 							{
-								MinDist = D;
-								BestDelta = B - A;
+								if (RelOtherDist < 0.75 * RelSameDist)
+								{
+									bPelvisRelHandover = true;
+								}
+								else if (bHasPrevTrackRelStep[PrevTrack])
+								{
+									// Striding handover: newly planted opposite foot jumps across the pelvis-relative
+									// foot separation midline AND reverses the prior stance-sweep direction (toe-off -> heel-strike).
+									const FVector2D TrackSep = TrackRelXY[OtherTrack] - TrackRelXY[PrevTrack];
+									const double SepLen = TrackSep.Size();
+									if (SepLen >= 8.0 && FVector2D::DotProduct(CurRel - PrevRel, PrevTrackRelStep[PrevTrack]) < 0.0)
+									{
+										const FVector2D SepDir = TrackSep / SepLen;
+										const FVector2D MidRel = 0.5 * (TrackRelXY[PrevTrack] + TrackRelXY[OtherTrack]);
+										const double PrevProj = FVector2D::DotProduct(PrevRel - MidRel, SepDir);
+										const double CurProj = FVector2D::DotProduct(CurRel - MidRel, SepDir);
+										if (PrevProj < -0.20 * SepLen && CurProj > 0.20 * SepLen)
+										{
+											bPelvisRelHandover = true;
+										}
+									}
+								}
 							}
 						}
+						if ((SameDist > 8.0 && OtherDist < 0.75 * SameDist) || bPelvisRelHandover)
+						{
+							bOppositeFootHandover = true;
+							UpdateTrackState(OtherTrack, C0, /*bRecordRelStepFromPrev=*/false);
+							PrevSingleTrackIdx = OtherTrack;
+						}
+						else
+						{
+							UpdateTrackState(PrevTrack, C0, /*bRecordRelStepFromPrev=*/true);
+							PrevSingleTrackIdx = PrevTrack;
+						}
 					}
-					if (MinDist < DBL_MAX * 0.5)
+					else
 					{
-						PlantedIntervals.Add({ p, BestDelta * InvDt });
+						UpdateTrackState(0, C0, /*bRecordRelStepFromPrev=*/false);
+						PrevSingleTrackIdx = 0;
 					}
+					if (!bOppositeFootHandover && PrevAll[0].Z <= PlantBandZ && CurAll[0].Z <= PlantBandZ)
+					{
+						PlantedIntervals.Add({ p, (C0 - P0) * InvDt });
+					}
+				}
+				else
+				{
+					// Airborne / empty cluster gap: reset single-track state so landing never aliases stale foot IDs.
+					PrevSingleTrackIdx = INDEX_NONE;
+					bHasPrevTrackRelStep[0] = false;
+					bHasPrevTrackRelStep[1] = false;
 				}
 			}
 		}
@@ -1119,16 +1304,45 @@ namespace ADO_NS
 				};
 				TreadmillBeltVel = FVector2D(ComputeMedian(VxList), ComputeMedian(VyList));
 
-				// Reject rigid whole-character sliding by measuring pelvis velocity across the EXACT same planted
-				// stance intervals (immune to half-clip slides or end-of-loop origin wraps).
+				// Reject translating characters (including backward/lateral foot skate where Dot(Belt, Pelvis) <= 0)
+				// AND rigid whole-character sliding by requiring a genuinely stationary pelvis across the exact same
+				// planted stance intervals before applying virtual treadmill subtraction.
+				const bool bHasPelvisSamples = (PelvisVxList.Num() > 0 && PelvisVyList.Num() > 0);
 				FVector2D StancePelvisVel = FVector2D::ZeroVector;
-				if (PelvisVxList.Num() > 0 && PelvisVyList.Num() > 0)
+				if (bHasPelvisSamples)
 				{
 					StancePelvisVel = FVector2D(ComputeMedian(PelvisVxList), ComputeMedian(PelvisVyList));
 				}
 				const double BeltSq = TreadmillBeltVel.SizeSquared();
+				const double BeltLen = FMath::Sqrt(BeltSq);
+				// Compute net clip-wide pelvis drift so translating walks can never masquerade as in-place treadmill cycles
+				// even when severe backward/lateral foot skate yields a large BeltLen.
+				double NetPelvisSpeed = 0.0;
+				bool bHasNetPelvis = false;
+				int32 FirstPelvisIdx = INDEX_NONE;
+				int32 LastPelvisIdx = INDEX_NONE;
+				for (int32 pi = 0; pi < FootPhases.Num() && pi < Report.PhaseSamples.Num(); ++pi)
+				{
+					if (FootPhases[pi].bHasPelvis && FMath::IsFinite(FootPhases[pi].PelvisXY.X) && FMath::IsFinite(FootPhases[pi].PelvisXY.Y))
+					{
+						if (FirstPelvisIdx == INDEX_NONE) FirstPelvisIdx = pi;
+						LastPelvisIdx = pi;
+					}
+				}
+				if (FirstPelvisIdx != INDEX_NONE && LastPelvisIdx > FirstPelvisIdx)
+				{
+					const double NetDt = static_cast<double>(Report.PhaseSamples[LastPelvisIdx].TimeSec - Report.PhaseSamples[FirstPelvisIdx].TimeSec);
+					if (NetDt > 1e-4)
+					{
+						NetPelvisSpeed = FVector2D::Distance(FootPhases[LastPelvisIdx].PelvisXY, FootPhases[FirstPelvisIdx].PelvisXY) / NetDt;
+						bHasNetPelvis = FMath::IsFinite(NetPelvisSpeed);
+					}
+				}
+				const bool bPelvisStationary = bHasPelvisSamples &&
+					(StancePelvisVel.Size() <= FMath::Min(30.0, FMath::Max(15.0, 0.20 * BeltLen))) &&
+					(!bHasNetPelvis || NetPelvisSpeed <= 25.0);
 				const bool bWholeCharacterSliding = (BeltSq > 1.0) && (FVector2D::DotProduct(TreadmillBeltVel, StancePelvisVel) > 0.5 * BeltSq);
-				bApplyInPlaceTreadmillBelt = !bWholeCharacterSliding;
+				bApplyInPlaceTreadmillBelt = bPelvisStationary && !bWholeCharacterSliding;
 			}
 		}
 

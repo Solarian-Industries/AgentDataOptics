@@ -35,6 +35,7 @@
 #include "Components/Border.h"
 #include "Components/ChildActorComponent.h"
 #include "Components/DynamicMeshComponent.h"
+#include "Components/InstancedStaticMeshComponent.h"
 #include "Components/PointLightComponent.h"
 #include "Components/SkeletalMeshComponent.h"
 #include "Components/SkyLightComponent.h"
@@ -66,6 +67,7 @@
 #include "Materials/MaterialExpressionAdd.h"
 #include "Materials/MaterialExpressionConstant.h"
 #include "Materials/MaterialExpressionConstant3Vector.h"
+#include "Materials/MaterialExpressionCurveAtlasRowParameter.h"
 #include "Materials/MaterialExpressionFunctionInput.h"
 #include "Materials/MaterialExpressionFunctionOutput.h"
 #include "Materials/MaterialExpressionMaterialFunctionCall.h"
@@ -116,6 +118,7 @@ namespace ADOTestHelpers
 		};
 
 		FName ScopeTag;
+		bool bUsedScopeTag = false;
 		TArray<FSavedEntry, TInlineAllocator<8>> Saved;
 
 		FScopedFloatCVarOverrides()
@@ -124,6 +127,9 @@ namespace ADOTestHelpers
 			const int32 TagId = FPlatformAtomics::InterlockedIncrement(&GNextFloatScopeId);
 			ScopeTag = FName(*FString::Printf(TEXT("ADO_TestFloatCVar_%d"), TagId));
 		}
+
+		FScopedFloatCVarOverrides(const FScopedFloatCVarOverrides&) = delete;
+		FScopedFloatCVarOverrides& operator=(const FScopedFloatCVarOverrides&) = delete;
 
 		~FScopedFloatCVarOverrides()
 		{
@@ -145,6 +151,7 @@ namespace ADOTestHelpers
 			}
 			else
 			{
+				bUsedScopeTag = true;
 				V->Set(TempVal, ECVF_SetByTemp, ScopeTag);
 			}
 		}
@@ -161,9 +168,15 @@ namespace ADOTestHelpers
 				}
 				else
 				{
-					S.Var->Set(S.PrevVal, ECVF_SetByTemp, ScopeTag);
+					// Unset restores previous priority value once (avoid Set() beforehand which double-fires OnChanged).
 					S.Var->Unset(ECVF_SetByTemp, ScopeTag);
 				}
+			}
+			if (bUsedScopeTag && !ScopeTag.IsNone())
+			{
+				// Free the TaggedCVars[ScopeTag] bucket inside IConsoleManager (ConsoleManager.cpp:1141, 3593-3608).
+				IConsoleManager::Get().UnsetAllConsoleVariablesWithTag(ScopeTag, ECVF_SetByTemp);
+				bUsedScopeTag = false;
 			}
 			Saved.Reset();
 		}
@@ -964,8 +977,9 @@ bool FADOAutoFixModularCharacterSeamsTest::RunTest(const FString& Parameters)
 					IUV.Set(Inst, 0, FVector2f(0.5f, 0.5f));
 					return Inst;
 				};
-				MD.CreateTriangle(PG, { MkI(Grid[r * Segs + s]), MkI(Grid[r * Segs + NextS]), MkI(Grid[(r + 1) * Segs + NextS]) });
-				MD.CreateTriangle(PG, { MkI(Grid[r * Segs + s]), MkI(Grid[(r + 1) * Segs + NextS]), MkI(Grid[(r + 1) * Segs + s]) });
+				// UE LH front-face winding: Cross(P2 - P0, P1 - P0) points radially outward (+R).
+				MD.CreateTriangle(PG, { MkI(Grid[r * Segs + s]), MkI(Grid[(r + 1) * Segs + NextS]), MkI(Grid[r * Segs + NextS]) });
+				MD.CreateTriangle(PG, { MkI(Grid[r * Segs + s]), MkI(Grid[(r + 1) * Segs + s]), MkI(Grid[(r + 1) * Segs + NextS]) });
 			}
 		}
 		Mesh->CreateMeshDescription(0, MoveTemp(MD));
@@ -1139,8 +1153,9 @@ bool FADOTopologyAuditInspectAndViewsTest::RunTest(const FString& Parameters)
 				const FVertexID V10 = Grid[y * (N + 1) + (x + 1)];
 				const FVertexID V01 = (bInjectUnweldedSeamAndSpike && x == N / 2) ? RightColDup[y + 1] : Grid[(y + 1) * (N + 1) + x];
 				const FVertexID V11 = Grid[(y + 1) * (N + 1) + (x + 1)];
-				MD.CreateTriangle(PG, { MkI(V00, x, y), MkI(V10, x + 1, y), MkI(V11, x + 1, y + 1) });
-				MD.CreateTriangle(PG, { MkI(V00, x, y), MkI(V11, x + 1, y + 1), MkI(V01, x, y + 1) });
+				// UE LH front-face winding: Cross(P2 - P0, P1 - P0) points along +Z matching INorm.
+				MD.CreateTriangle(PG, { MkI(V00, x, y), MkI(V11, x + 1, y + 1), MkI(V10, x + 1, y) });
+				MD.CreateTriangle(PG, { MkI(V00, x, y), MkI(V01, x, y + 1), MkI(V11, x + 1, y + 1) });
 			}
 		}
 
@@ -1354,14 +1369,16 @@ bool FADOContourPass1BandsAndUvCreaseTest::RunTest(const FString& Parameters)
 		const int32 B3 = DM->AppendVertex(FVector3d(  0.0, 0.0,  10.0)); // Separate index, identical 3D position!
 		for (int32 V : { A0, A1, A2, A3 }) DM->SetVertexNormal(V, FVector3f(0.0f, 1.0f, 0.0f));
 		for (int32 V : { B0, B1, B2, B3 }) DM->SetVertexNormal(V, FVector3f(1.0f, 0.0f, 0.0f));
-		DM->AppendTriangle(A0, A2, A1);
-		DM->AppendTriangle(A0, A3, A2);
-		DM->AppendTriangle(B0, B2, B1);
-		DM->AppendTriangle(B0, B3, B2);
+		// UE LH front-face winding: Cross(P2 - P0, P1 - P0) points along +Y (Panel A) and +X (Panel B).
+		DM->AppendTriangle(A0, A1, A2);
+		DM->AppendTriangle(A0, A2, A3);
+		DM->AppendTriangle(B0, B1, B2);
+		DM->AppendTriangle(B0, B2, B3);
 		BentComp->NotifyMeshUpdated();
 	}
 	const FADOMeshValidationStamp CreaseStamp = Sub->RunMeshDataOptics(
 		BentComp, FVector::ZeroVector, FVector(0.707, 0.707, 0.0), 20.0f, TEXT(""), FVector::ZeroVector, FRotator::ZeroRotator, 28.0f, nullptr, 128);
+	TestEqual(TEXT("Outward-wound UV-split panels have 0 folded/inverted triangles"), CreaseStamp.GpuFoldedOrDegenerateTriangleCount, 0);
 	TestTrue(TEXT("UV-split 90 deg corner caught by position-welded dihedral crease (>= 85 deg)"), CreaseStamp.GpuMaxDihedralCreaseDeg >= 85.0f);
 	TestTrue(TEXT("FocusRegionVertexCount populated"), CreaseStamp.FocusRegionVertexCount >= 4);
 
@@ -2452,8 +2469,9 @@ bool FADOBugHunt2RegressionsTest::RunTest(const FString& Parameters)
 					const FVertexID V10 = Grid[y * (N + 1) + (x + 1)];
 					const FVertexID V01 = Grid[(y + 1) * (N + 1) + x];
 					const FVertexID V11 = Grid[(y + 1) * (N + 1) + (x + 1)];
-					MD.CreateTriangle(PG, { MkI(V00, x, y), MkI(V10, x + 1, y), MkI(V11, x + 1, y + 1) });
-					MD.CreateTriangle(PG, { MkI(V00, x, y), MkI(V11, x + 1, y + 1), MkI(V01, x, y + 1) });
+					// UE LH front-face winding: Cross(P2 - P0, P1 - P0) points along +Z matching INorm.
+					MD.CreateTriangle(PG, { MkI(V00, x, y), MkI(V11, x + 1, y + 1), MkI(V10, x + 1, y) });
+					MD.CreateTriangle(PG, { MkI(V00, x, y), MkI(V01, x, y + 1), MkI(V11, x + 1, y + 1) });
 				}
 			}
 			SM->CreateMeshDescription(0, MoveTemp(MD));
@@ -2863,10 +2881,11 @@ PRAGMA_ENABLE_DEPRECATION_WARNINGS
 	}
 
 	// 3. Verify RunLumenLookdevDataOptics detects UE-350323 negative NoV (dot(N, V) < -0.02) on extreme-normal chrome sphere
-	//    while cleanly reporting 0.0 on a normal sphere (Hardware RHI exercises real G-Buffer WorldNormal).
+	//    while cleanly reporting <= 0.01 on a normal sphere (Hardware RHI exercises real G-Buffer WorldNormal).
 	if (!GUsingNullRHI && GDynamicRHI != nullptr && FApp::CanEverRender())
 	{
 		UStaticMesh* EngineSphere = LoadObject<UStaticMesh>(nullptr, TEXT("/Engine/BasicShapes/Sphere.Sphere"));
+		TestNotNull(TEXT("Built-in /Engine/BasicShapes/Sphere loaded for NegativeNoV GPU calibration"), EngineSphere);
 		if (EngineSphere)
 		{
 			TStrongObjectPtr<UMaterial> ExtremeNormalChrome(NewObject<UMaterial>(
@@ -2890,6 +2909,25 @@ PRAGMA_ENABLE_DEPRECATION_WARNINGS
 			ExtremeNormalChrome->UpdateCachedExpressionData();
 			ExtremeNormalChrome->PostEditChange();
 			ExtremeNormalChrome->ForceRecompileForRendering(EMaterialShaderPrecompileMode::Synchronous);
+
+			// Negative control: identical smooth chrome sphere with neutral (0, 0, 1) tangent-space normal
+			TStrongObjectPtr<UMaterial> NormalChrome(NewObject<UMaterial>(
+				GetTransientPackage(), MakeUniqueObjectName(GetTransientPackage(), UMaterial::StaticClass(), TEXT("ADO_Test_NormalChrome")), RF_Transient));
+			UMaterialExpressionConstant3Vector* NBaseC = NewObject<UMaterialExpressionConstant3Vector>(NormalChrome.Get());
+			NBaseC->Constant = FLinearColor(0.5f, 0.5f, 0.5f, 1.f);
+			UMaterialExpressionConstant* NMetC = NewObject<UMaterialExpressionConstant>(NormalChrome.Get());
+			NMetC->R = 1.0f;
+			UMaterialExpressionConstant* NRghC = NewObject<UMaterialExpressionConstant>(NormalChrome.Get());
+			NRghC->R = 0.05f;
+			NormalChrome->GetExpressionCollection().AddExpression(NBaseC);
+			NormalChrome->GetExpressionCollection().AddExpression(NMetC);
+			NormalChrome->GetExpressionCollection().AddExpression(NRghC);
+			NormalChrome->GetEditorOnlyData()->BaseColor.Connect(0, NBaseC);
+			NormalChrome->GetEditorOnlyData()->Metallic.Connect(0, NMetC);
+			NormalChrome->GetEditorOnlyData()->Roughness.Connect(0, NRghC);
+			NormalChrome->UpdateCachedExpressionData();
+			NormalChrome->PostEditChange();
+			NormalChrome->ForceRecompileForRendering(EMaterialShaderPrecompileMode::Synchronous);
 			FAssetCompilingManager::Get().FinishAllCompilation();
 
 			FPreviewScene::ConstructionValues ChromeCV;
@@ -2914,6 +2952,14 @@ PRAGMA_ENABLE_DEPRECATION_WARNINGS
 				ChromeRep.bDetectedNegativeNoVReflectionRisk);
 			TestEqual(TEXT("Extreme-normal chrome sphere FailureCode == LUMEN_REFLECTION_NEGATIVE_NOV_NAN_RISK"),
 				ChromeRep.FailureCode, FString(TEXT("LUMEN_REFLECTION_NEGATIVE_NOV_NAN_RISK")));
+
+			ChromeComp->SetMaterial(0, NormalChrome.Get());
+			const FADOLumenLookdevReport NormalRep = Sub->RunLumenLookdevDataOptics(
+				ChromeActor, 256, 0.20f, 0.15f, 0.05f, 0.12f, TEXT(""), 1.0f, 0.05f, 0.05f);
+			TestTrue(FString::Printf(TEXT("Normal smooth chrome sphere reports NegativeNoVRatio <= 0.01 (%s)"), *NormalRep.SummaryLog),
+				NormalRep.NegativeNoVRatio <= 0.01f);
+			TestFalse(TEXT("Normal smooth chrome sphere does NOT set bDetectedNegativeNoVReflectionRisk"),
+				NormalRep.bDetectedNegativeNoVReflectionRisk);
 		}
 	}
 
@@ -3485,7 +3531,8 @@ bool FADO_FabReviewComplianceTest::RunTest(const FString& Parameters)
 				Line.RightChopInline(1);
 			}
 			if (Line.IsEmpty() || Line.StartsWith(TEXT(";"))) continue;
-			if (Line.StartsWith(TEXT("[")) && Line.EndsWith(TEXT("]")))
+			// Mirror UE 5.9 FileFilter.cs:245-248: section header switches on StartsWith('[') with exact match (no ';' comment stripping).
+			if (Line.StartsWith(TEXT("[")))
 			{
 				bInSection = Line.Equals(TEXT("[FilterPlugin]"), ESearchCase::CaseSensitive);
 				bHasSection |= bInSection;
@@ -3517,30 +3564,32 @@ bool FADO_FabReviewComplianceTest::RunTest(const FString& Parameters)
 			const FString PatLower = Pattern.ToLower();
 
 			// Required packaged paths must be satisfied by UNTAGGED rules (not platform-restricted {Win64} rules);
-			// later untagged wildcard excludes clear them.
-			if (!bHasTagPrefix)
+			// later wildcard excludes (tagged or untagged) clear any affected required path.
+			if (bIsExclude)
 			{
-				if (bIsExclude && (PatLower == TEXT("...") || PatLower == TEXT("*") || PatLower == TEXT("*.md")))
+				if (PatLower == TEXT("...") || PatLower == TEXT("*") || PatLower == TEXT("*.md") || PatLower == TEXT(".../*.md") || PatLower == TEXT("readme.md"))
 				{
 					bHasReadme = false;
-					if (PatLower != TEXT("*.md"))
-					{
-						bHasSkills = false;
-						bHasAgentSkills = false;
-						bHasDocs = false;
-					}
 				}
-				if (PatLower == TEXT("readme.md")) bHasReadme = !bIsExclude;
-				if (PatLower == TEXT("skills/...")) bHasSkills = !bIsExclude;
-				if (PatLower == TEXT("agentskills/...")) bHasAgentSkills = !bIsExclude;
-				if (PatLower == TEXT("docs/...")) bHasDocs = !bIsExclude;
+				if (PatLower == TEXT("...") || PatLower == TEXT(".../*.md") || PatLower == TEXT("skills/...") || PatLower == TEXT("skills/*") || PatLower == TEXT("skills/*.md"))
+				{
+					bHasSkills = false;
+				}
+				if (PatLower == TEXT("...") || PatLower == TEXT(".../*.md") || PatLower == TEXT("agentskills/...") || PatLower == TEXT("agentskills/*") || PatLower == TEXT("agentskills/.../*.md"))
+				{
+					bHasAgentSkills = false;
+				}
+				if (PatLower == TEXT("...") || PatLower == TEXT(".../*.md") || PatLower == TEXT("docs/...") || PatLower == TEXT("docs/*") || PatLower == TEXT("docs/*.md"))
+				{
+					bHasDocs = false;
+				}
 			}
-			else if (bIsExclude)
+			else if (!bHasTagPrefix)
 			{
-				if (PatLower == TEXT("readme.md") || PatLower == TEXT("...") || PatLower == TEXT("*.md")) bHasReadme = false;
-				if (PatLower == TEXT("skills/...") || PatLower == TEXT("...")) bHasSkills = false;
-				if (PatLower == TEXT("agentskills/...") || PatLower == TEXT("...")) bHasAgentSkills = false;
-				if (PatLower == TEXT("docs/...") || PatLower == TEXT("...")) bHasDocs = false;
+				if (PatLower == TEXT("readme.md")) bHasReadme = true;
+				if (PatLower == TEXT("skills/...")) bHasSkills = true;
+				if (PatLower == TEXT("agentskills/...")) bHasAgentSkills = true;
+				if (PatLower == TEXT("docs/...")) bHasDocs = true;
 			}
 
 			if (!bIsExclude)
@@ -3600,14 +3649,17 @@ bool FADO_FabReviewComplianceTest::RunTest(const FString& Parameters)
 			bHasBadToken);
 	}
 
-	// 4. Audit top-level plugin entries (pruning build/VCS dirs before recursion so large .git/Intermediate trees are never scanned):
-	//    verify zero .py outside Content/Python/, zero external license/conduct files on disk in packaged builds,
-	//    and all packaged paths <= 170 chars (<= 140 under Content/).
-	const TSet<FString> SkippedBuildTopDirs = {
-		TEXT("binaries"), TEXT("build"), TEXT("intermediate"), TEXT("saved"), TEXT("hostproject"), TEXT("deriveddatacache")
+	// 4. Audit top-level plugin entries (pruning build/VCS dirs before recursion on source repo trees,
+	//    while FAILING leaked Saved/Build/DerivedDataCache/HostProject/tools/FabMedia/.git on staged builds!).
+	const TSet<FString> AllowedStagedBuildDirs = {
+		TEXT("binaries"), TEXT("intermediate")
 	};
-	const TSet<FString> DevOnlyTopDirs = {
+	const TSet<FString> SourceOnlySkippedTopDirs = {
+		TEXT("binaries"), TEXT("build"), TEXT("intermediate"), TEXT("saved"), TEXT("hostproject"), TEXT("deriveddatacache"),
 		TEXT("tools"), TEXT("fabmedia")
+	};
+	const TSet<FString> ForbiddenStagedTopDirs = {
+		TEXT("build"), TEXT("saved"), TEXT("hostproject"), TEXT("deriveddatacache"), TEXT("tools"), TEXT("fabmedia")
 	};
 	const FString DisallowedLicenseBase = FString(TEXT("lic")) + TEXT("ense");
 	const FString DisallowedLicenceBase = FString(TEXT("lic")) + TEXT("ence");
@@ -3670,8 +3722,18 @@ bool FADO_FabReviewComplianceTest::RunTest(const FString& Parameters)
 	for (const FString& DirName : RootDirs)
 	{
 		const FString DirLower = DirName.ToLower();
-		if (SkippedBuildTopDirs.Contains(DirLower)) continue;
-		if (bIsSourceRepoTree && (DirLower.StartsWith(TEXT(".")) || DevOnlyTopDirs.Contains(DirLower))) continue;
+		if (bIsSourceRepoTree)
+		{
+			if (DirLower.StartsWith(TEXT(".")) || SourceOnlySkippedTopDirs.Contains(DirLower)) continue;
+		}
+		else
+		{
+			if (AllowedStagedBuildDirs.Contains(DirLower)) continue;
+			TestFalse(
+				FString::Printf(TEXT("Staged plugin must not leak dev/cache/hidden top-level directory: %s"), *DirName),
+				DirLower.StartsWith(TEXT(".")) || ForbiddenStagedTopDirs.Contains(DirLower));
+			if (DirLower.StartsWith(TEXT(".")) || ForbiddenStagedTopDirs.Contains(DirLower)) continue;
+		}
 
 		TArray<FString> SubFiles;
 		IFileManager::Get().FindFilesRecursive(SubFiles, *(PluginRoot / DirName), TEXT("*"), true, false, false);
@@ -5195,13 +5257,16 @@ bool FADOStarshipTroopersWaveBRegressionsTest::RunTest(const FString& Parameters
 			TestFalse(TEXT("Non-Lumen GI/Reflections disables bLumenHardwareRayTracingActive"), NonLumenRep.bLumenHardwareRayTracingActive);
 
 			// Standalone Lumen Reflections (GI==0, Reflections==1, HWRT==1, HitLighting.Allowed==1) forces HitLighting ON even when LightingMode==0
+			// while Surface Cache card sharing stays OFF (LumenSceneRendering.cpp:2185-2191 requires Lumen Diffuse GI).
 			ScopedRt.OverrideInt(TEXT("r.ReflectionMethod"), 1);
 			ScopedRt.OverrideInt(TEXT("r.Lumen.HardwareRayTracing.LightingMode"), 0);
 			ScopedRt.OverrideInt(TEXT("r.Lumen.Reflections.HardwareRayTracing.HitLighting"), 0);
 			ScopedRt.OverrideInt(TEXT("r.Lumen.HardwareRayTracing.HitLighting.Allowed"), 1);
 			const FADOLumenLightingHazardsReport StandaloneReflRep = Sub->AuditLumenAndRayTracingSceneHazards(World);
-			TestTrue(TEXT("Standalone Lumen Reflections forces bLumenHitLightingActive ON even when LightingMode==0"),
-				StandaloneReflRep.bLumenHitLightingActive && StandaloneReflRep.bLumenCardSharingActive);
+			TestTrue(TEXT("Standalone Lumen Reflections forces bLumenHitLightingActive & bLumenHardwareRayTracingActive ON even when LightingMode==0"),
+				StandaloneReflRep.bLumenHitLightingActive && StandaloneReflRep.bLumenHardwareRayTracingActive);
+			TestFalse(TEXT("Standalone Lumen Reflections keeps bLumenCardSharingActive OFF (requires Lumen Diffuse GI)"),
+				StandaloneReflRep.bLumenCardSharingActive);
 
 			// Standalone Lumen Reflections with HitLighting.Allowed==0 disables standalone Lumen entirely in UE 5.9
 			ScopedRt.OverrideInt(TEXT("r.Lumen.HardwareRayTracing.HitLighting.Allowed"), 0);
@@ -6876,6 +6941,383 @@ bool FADOBugHunt4Wave2RegressionsTest::RunTest(const FString& Parameters)
 		const FADONaniteOpticsAuditReport VsmRep = Sub->AuditNaniteAssemblyAndShadowVisibility(HideActor);
 		TestTrue(TEXT("Bug #57: bVirtualShadowMapsEnabled remains true when runtime r.Nanite=0 and r.Nanite.ProjectEnabled=1"),
 			VsmRep.bVirtualShadowMapsEnabled);
+	}
+
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+	FADO_BugHunt4Wave3RegressionsTest,
+	"AgentDataOptics.BugHunt4.Wave3Regressions",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FADO_BugHunt4Wave3RegressionsTest::RunTest(const FString& Parameters)
+{
+	UAgentDataOpticsSubsystem* Sub = GEditor ? GEditor->GetEditorSubsystem<UAgentDataOpticsSubsystem>() : nullptr;
+	TestNotNull(TEXT("UAgentDataOpticsSubsystem registered"), Sub);
+	if (!Sub) return false;
+
+	FPreviewScene::ConstructionValues CV;
+	CV.SetTransactional(false);
+	CV.SetCreatePhysicsScene(false);
+	FPreviewScene Scene(CV);
+	UWorld* World = Scene.GetWorld();
+	TestNotNull(TEXT("Preview world valid"), World);
+	if (!World) return false;
+
+	// 1. Bug #66 & #67 & #70: Standalone Lumen Reflections must NOT set bLumenCardSharingActive;
+	//    r.Lumen.DiffuseIndirect.Allow=0 must trigger DFAO_HISTORY_VELOCITY_UV_OFFSET_RISK even when DynamicGiMethod==1;
+	//    r.MegaLights.HardwareRayTracing=0 must disable MegaLights so classic RT Shadows capsule leak is caught.
+	{
+		ADO_NS::FScopedIntCVarOverrides ScopedInt(false);
+		ADOTestHelpers::FScopedFloatCVarOverrides ScopedFlt;
+
+		// #66: Standalone Lumen Reflections (GI = None (0), Reflections = Lumen (1), HWRT + HitLighting allowed)
+		ScopedInt.OverrideInt(TEXT("r.DynamicGlobalIlluminationMethod"), 0);
+		ScopedInt.OverrideInt(TEXT("r.ReflectionMethod"), 1);
+		ScopedInt.OverrideInt(TEXT("r.Lumen.DiffuseIndirect.Allow"), 1);
+		ScopedInt.OverrideInt(TEXT("r.Lumen.Reflections.Allow"), 1);
+		ScopedInt.OverrideInt(TEXT("r.RayTracing"), 1);
+		ScopedInt.OverrideInt(TEXT("r.RayTracing.Enable"), 1);
+		ScopedInt.OverrideInt(TEXT("r.Lumen.HardwareRayTracing"), 1);
+		ScopedInt.OverrideInt(TEXT("r.Lumen.HardwareRayTracing.HitLighting.Allowed"), 1);
+		ScopedInt.OverrideInt(TEXT("r.Nanite"), 1);
+		ScopedInt.OverrideInt(TEXT("r.Nanite.ProjectEnabled"), 1);
+		ScopedInt.OverrideInt(TEXT("r.LumenScene.SurfaceCache.AllowCardSharing"), 1);
+		ScopedInt.OverrideInt(TEXT("r.LumenScene.SurfaceCache.DetectCardSharingCompatibility"), 1);
+		ScopedInt.OverrideInt(TEXT("r.LumenScene.SurfaceCache.CullUndergroundTexels"), 0);
+
+		const FADOLumenLightingHazardsReport StandaloneReflRep = Sub->AuditLumenAndRayTracingSceneHazards(World);
+		TestTrue(TEXT("Bug #66: Standalone Lumen Reflections activates bLumenHardwareRayTracingActive"),
+			StandaloneReflRep.bLumenHardwareRayTracingActive);
+		TestFalse(TEXT("Bug #66: Standalone Lumen Reflections does NOT activate bLumenCardSharingActive (requires Lumen Diffuse GI)"),
+			StandaloneReflRep.bLumenCardSharingActive);
+
+		// #67: DynamicGiMethod == 1 with r.Lumen.DiffuseIndirect.Allow == 0 falls back to DFAO
+		AActor* SkyActor = World->SpawnActor<AActor>();
+		ON_SCOPE_EXIT { if (IsValid(SkyActor)) SkyActor->Destroy(); };
+		USkyLightComponent* SkyComp = NewObject<USkyLightComponent>(SkyActor, TEXT("BH4_MovableSky"));
+		SkyComp->Mobility = EComponentMobility::Movable;
+		SkyComp->CastShadows = true;
+		SkyActor->SetRootComponent(SkyComp);
+		SkyComp->RegisterComponent();
+
+		ScopedInt.OverrideInt(TEXT("r.DynamicGlobalIlluminationMethod"), 1);
+		ScopedInt.OverrideInt(TEXT("r.Lumen.DiffuseIndirect.Allow"), 0);
+		ScopedInt.OverrideInt(TEXT("r.GenerateMeshDistanceFields"), 1);
+		ScopedInt.OverrideInt(TEXT("r.DistanceFieldAO"), 1);
+		ScopedInt.OverrideInt(TEXT("r.AOUseHistory"), 1);
+		ScopedInt.OverrideInt(TEXT("r.AOQuality"), 2);
+		ScopedFlt.OverrideFloat(TEXT("r.ScreenPercentage"), 75.0f);
+
+		const FADOLumenLightingHazardsReport DfaoRep = Sub->AuditLumenAndRayTracingSceneHazards(World);
+		TestTrue(FString::Printf(TEXT("Bug #67: r.Lumen.DiffuseIndirect.Allow=0 trips DFAO_HISTORY_VELOCITY_UV_OFFSET_RISK (%s)"), *DfaoRep.SummaryLog),
+			DfaoRep.bDfaoHistoryVelocityOffsetRisk && DfaoRep.FailureCodes.Contains(TEXT("DFAO_HISTORY_VELOCITY_UV_OFFSET_RISK")));
+
+		// #70: r.MegaLights.HardwareRayTracing == 0 disables MegaLights even when EnableForProject == 1
+		AActor* SpotActor = World->SpawnActor<AActor>();
+		ON_SCOPE_EXIT { if (IsValid(SpotActor)) SpotActor->Destroy(); };
+		USpotLightComponent* SpotComp = NewObject<USpotLightComponent>(SpotActor, TEXT("BH4_MegaHwrtSpot"));
+		SpotComp->SourceLength = 60.0f;
+		SpotComp->CastShadows = true;
+		SpotComp->bAllowMegaLights = true;
+		SpotComp->CastRaytracedShadow = ECastRayTracedShadow::Enabled;
+		SpotActor->SetRootComponent(SpotComp);
+		SpotComp->RegisterComponent();
+
+		ScopedInt.OverrideInt(TEXT("r.RayTracing.Shadows.Supported"), 1);
+		ScopedInt.OverrideInt(TEXT("r.RayTracing.Shadows.Lights.Spot"), 1);
+		ScopedInt.OverrideInt(TEXT("r.MegaLights.Supported"), 1);
+		ScopedInt.OverrideInt(TEXT("r.MegaLights.Allowed"), 1);
+		ScopedInt.OverrideInt(TEXT("r.MegaLights.EnableForProject"), 1);
+		ScopedInt.OverrideInt(TEXT("r.MegaLights.HardwareRayTracing"), 0);
+		ScopedFlt.OverrideFloat(TEXT("r.RayTracing.Shadows.AvoidSelfIntersectionTraceDistance"), 1.0f);
+
+		const FADOLumenLightingHazardsReport MegaOffRep = Sub->AuditLumenAndRayTracingSceneHazards(SpotComp);
+		TestEqual(TEXT("Bug #70: r.MegaLights.HardwareRayTracing=0 falls back to classic RT shadows and flags capsule leak"),
+			MegaOffRep.RtShadowCapsuleLeakLightCount, 1);
+	}
+
+	// 2. Bug #75: CurveAtlasRowParameter (bUseCustomPrimitiveData=true) inside a UMaterialFunction detected
+	{
+		ADO_NS::FScopedIntCVarOverrides ScopedCard(false);
+		ScopedCard.OverrideInt(TEXT("r.DynamicGlobalIlluminationMethod"), 1);
+		ScopedCard.OverrideInt(TEXT("r.ReflectionMethod"), 1);
+		ScopedCard.OverrideInt(TEXT("r.Lumen.DiffuseIndirect.Allow"), 1);
+		ScopedCard.OverrideInt(TEXT("r.Nanite"), 1);
+		ScopedCard.OverrideInt(TEXT("r.Nanite.ProjectEnabled"), 1);
+		ScopedCard.OverrideInt(TEXT("r.LumenScene.SurfaceCache.AllowCardSharing"), 1);
+		ScopedCard.OverrideInt(TEXT("r.LumenScene.SurfaceCache.DetectCardSharingCompatibility"), 1);
+		ScopedCard.OverrideInt(TEXT("r.LumenScene.SurfaceCache.CullUndergroundTexels"), 0);
+
+		TStrongObjectPtr<UMaterialFunction> CurveFn(NewObject<UMaterialFunction>(
+			GetTransientPackage(), MakeUniqueObjectName(GetTransientPackage(), UMaterialFunction::StaticClass(), TEXT("BH4_CurveCpdFn")), RF_Transient));
+		UMaterialExpressionCurveAtlasRowParameter* CurveParam = NewObject<UMaterialExpressionCurveAtlasRowParameter>(CurveFn.Get());
+		CurveParam->bUseCustomPrimitiveData = true;
+		CurveParam->PrimitiveDataIndex = 0;
+		CurveFn->GetExpressionCollection().AddExpression(CurveParam);
+
+		TStrongObjectPtr<UMaterial> MatWithFn(NewObject<UMaterial>(
+			GetTransientPackage(), MakeUniqueObjectName(GetTransientPackage(), UMaterial::StaticClass(), TEXT("BH4_MatCallingCurveFn")), RF_Transient));
+		UMaterialExpressionMaterialFunctionCall* FnCall = NewObject<UMaterialExpressionMaterialFunctionCall>(MatWithFn.Get());
+		FnCall->MaterialFunction = CurveFn.Get();
+		MatWithFn->GetExpressionCollection().AddExpression(FnCall);
+
+		const FADOLumenLightingHazardsReport CurveFnRep = Sub->AuditLumenAndRayTracingSceneHazards(MatWithFn.Get());
+		TestFalse(TEXT("Bug #75: CurveAtlasRowParameter(CPD=true) inside UMaterialFunction fails card-sharing audit"), CurveFnRep.bPassed);
+		TestEqual(TEXT("Bug #75: Reports LUMEN_CARD_SHARING_CPD_COLLISION"),
+			CurveFnRep.FailureCode, FString(TEXT("LUMEN_CARD_SHARING_CPD_COLLISION")));
+	}
+
+	// 3. Bug #71: Explicit UInstancedStaticMeshComponent actor is audited by RunLevelGroundingDataOptics
+	{
+		UStaticMesh* EngineCube = LoadObject<UStaticMesh>(nullptr, TEXT("/Engine/BasicShapes/Cube.Cube"));
+		TestNotNull(TEXT("Built-in /Engine/BasicShapes/Cube loaded"), EngineCube);
+		if (EngineCube)
+		{
+			AActor* FloorActor = World->SpawnActor<AActor>();
+			AActor* IsmActor = World->SpawnActor<AActor>();
+			ON_SCOPE_EXIT
+			{
+				if (IsValid(IsmActor)) IsmActor->Destroy();
+				if (IsValid(FloorActor)) FloorActor->Destroy();
+			};
+			UStaticMeshComponent* FloorSMC = NewObject<UStaticMeshComponent>(FloorActor, TEXT("BH4_Floor"));
+			FloorSMC->SetStaticMesh(EngineCube);
+			FloorSMC->SetWorldLocation(FVector(0.0, 0.0, -50.0));
+			FloorSMC->SetWorldScale3D(FVector(10.0, 10.0, 1.0));
+			FloorActor->SetRootComponent(FloorSMC);
+			FloorSMC->RegisterComponent();
+
+			UInstancedStaticMeshComponent* ISM = NewObject<UInstancedStaticMeshComponent>(IsmActor, TEXT("BH4_ISMProp"));
+			ISM->SetStaticMesh(EngineCube);
+			IsmActor->SetRootComponent(ISM);
+			ISM->RegisterComponent();
+			ISM->AddInstance(FTransform(FVector(0.0, 0.0, 60.0)), true); // Hovering +10 cm above Z=0 floor
+
+			const FADOLevelGroundingReport IsmRep = Sub->RunLevelGroundingDataOptics({ IsmActor }, 15.0f, 25.0f, 200.0f, TEXT(""), World);
+			TestEqual(TEXT("Bug #71: Explicit ISM actor is audited (not silently skipped)"), IsmRep.AuditedActorCount, 1);
+		}
+	}
+
+	// 4. Bug #68: Translating skeletal character with backward foot skate MUST fail FOOT_SKATE_SLIP
+	{
+		const TArray<ADOPoseTestHelpers::FBoneDef> WalkBones = {
+			{ TEXT("root"),   INDEX_NONE, FTransform::Identity },
+			{ TEXT("pelvis"), 0, FTransform(FVector(0.0, 0.0, 90.0)) },
+			{ TEXT("foot_l"), 1, FTransform(FVector(0.0, -12.0, -90.0)) },
+			{ TEXT("foot_r"), 1, FTransform(FVector(0.0,  12.0, -90.0)) }
+		};
+		TStrongObjectPtr<USkeletalMesh> WalkSkel(ADOPoseTestHelpers::BuildSkeletonOnlyMesh(TEXT("BH4_SkateSkel"), WalkBones));
+		TStrongObjectPtr<UAnimSequence> SkateAnim(NewObject<UAnimSequence>(
+			GetTransientPackage(), MakeUniqueObjectName(GetTransientPackage(), UAnimSequence::StaticClass(), TEXT("BH4_BackSkateAnim")), RF_Transient));
+		SkateAnim->SetSkeleton(WalkSkel->GetSkeleton());
+		{
+			IAnimationDataController& Ctrl = SkateAnim->GetController();
+			Ctrl.OpenBracket(FText::FromString(TEXT("BuildBackSkateAnim")));
+			Ctrl.InitializeModel();
+			Ctrl.SetFrameRate(FFrameRate(30, 1));
+			Ctrl.SetNumberOfFrames(30); // 1.0 s
+
+			// Pelvis translates forward (+X at +200 cm/s) while BOTH planted feet skate backward (-X at -80 cm/s in world)!
+			constexpr int32 NumKeys = 31;
+			TArray<FVector3f> PelvisPos, FootLPos, FootRPos;
+			TArray<FQuat4f> IdentRot;
+			TArray<FVector3f> UnitScale;
+			PelvisPos.SetNum(NumKeys);
+			FootLPos.SetNum(NumKeys);
+			FootRPos.SetNum(NumKeys);
+			IdentRot.Init(FQuat4f::Identity, NumKeys);
+			UnitScale.Init(FVector3f::OneVector, NumKeys);
+			for (int32 k = 0; k < NumKeys; ++k)
+			{
+				const float t = static_cast<float>(k) / 30.0f;
+				const float Px = 200.0f * t;       // +200 cm/s forward
+				const float FxWorld = -80.0f * t;  // -80 cm/s backward foot skate
+				PelvisPos[k] = FVector3f(Px, 0.0f, 90.0f);
+				// Foot local relative to pelvis: FxWorld - Px
+				FootLPos[k] = FVector3f(FxWorld - Px, -12.0f, -90.0f);
+				FootRPos[k] = FVector3f(FxWorld - Px,  12.0f, -90.0f);
+			}
+			Ctrl.AddBoneCurve(TEXT("pelvis"));
+			Ctrl.SetBoneTrackKeys(TEXT("pelvis"), PelvisPos, IdentRot, UnitScale);
+			Ctrl.AddBoneCurve(TEXT("foot_l"));
+			Ctrl.SetBoneTrackKeys(TEXT("foot_l"), FootLPos, IdentRot, UnitScale);
+			Ctrl.AddBoneCurve(TEXT("foot_r"));
+			Ctrl.SetBoneTrackKeys(TEXT("foot_r"), FootRPos, IdentRot, UnitScale);
+			Ctrl.NotifyPopulated();
+			Ctrl.CloseBracket();
+		}
+
+		AActor* SkateActor = World->SpawnActor<AActor>();
+		ON_SCOPE_EXIT { if (IsValid(SkateActor)) SkateActor->Destroy(); };
+		USkeletalMeshComponent* SkateComp = NewObject<USkeletalMeshComponent>(SkateActor, TEXT("BH4_SkateComp"));
+		SkateComp->SetSkeletalMesh(WalkSkel.Get());
+		SkateActor->SetRootComponent(SkateComp);
+		SkateComp->RegisterComponent();
+		SkateComp->InitAnim(true);
+
+		const FADOLocomotionVatReport SkateRep = Sub->RunLocomotionVatDataOptics(
+			SkateComp, SkateAnim.Get(), 8, 1.0f, 0.01f, 5000.0f, 25.0f, TEXT(""));
+		TestFalse(FString::Printf(TEXT("Bug #68: Translating character with -80 cm/s backward foot skate fails (slide=%.1f cm/s, %s)"),
+			SkateRep.PeakFootSlideCmPerSec, *SkateRep.SummaryLog), SkateRep.bPassed);
+		TestTrue(TEXT("Bug #68: Detects foot skate (not masked by treadmill belt)"), SkateRep.bDetectedFootSkate);
+		TestTrue(TEXT("Bug #68: Measured skate speed >= 60 cm/s"), SkateRep.PeakFootSlideCmPerSec >= 60.0f);
+
+		// Severe skate guard: +100 cm/s forward pelvis with -300 cm/s backward foot skate must NOT loosen bPelvisStationary
+		TStrongObjectPtr<UAnimSequence> SevereSkateAnim(NewObject<UAnimSequence>(
+			GetTransientPackage(), MakeUniqueObjectName(GetTransientPackage(), UAnimSequence::StaticClass(), TEXT("BH4_SevereBackSkateAnim")), RF_Transient));
+		SevereSkateAnim->SetSkeleton(WalkSkel->GetSkeleton());
+		{
+			IAnimationDataController& Ctrl = SevereSkateAnim->GetController();
+			Ctrl.OpenBracket(FText::FromString(TEXT("BuildSevereBackSkateAnim")));
+			Ctrl.InitializeModel();
+			Ctrl.SetFrameRate(FFrameRate(30, 1));
+			Ctrl.SetNumberOfFrames(30);
+			constexpr int32 NumKeys = 31;
+			TArray<FVector3f> PelvisPos, FootLPos, FootRPos;
+			TArray<FQuat4f> IdentRot;
+			TArray<FVector3f> UnitScale;
+			PelvisPos.SetNum(NumKeys);
+			FootLPos.SetNum(NumKeys);
+			FootRPos.SetNum(NumKeys);
+			IdentRot.Init(FQuat4f::Identity, NumKeys);
+			UnitScale.Init(FVector3f::OneVector, NumKeys);
+			for (int32 k = 0; k < NumKeys; ++k)
+			{
+				const float t = static_cast<float>(k) / 30.0f;
+				const float Px = 100.0f * t;        // +100 cm/s forward
+				const float FxWorld = -300.0f * t;  // -300 cm/s severe backward skate
+				PelvisPos[k] = FVector3f(Px, 0.0f, 90.0f);
+				FootLPos[k] = FVector3f(FxWorld - Px, -12.0f, -90.0f);
+				FootRPos[k] = FVector3f(FxWorld - Px,  12.0f, -90.0f);
+			}
+			Ctrl.AddBoneCurve(TEXT("pelvis"));
+			Ctrl.SetBoneTrackKeys(TEXT("pelvis"), PelvisPos, IdentRot, UnitScale);
+			Ctrl.AddBoneCurve(TEXT("foot_l"));
+			Ctrl.SetBoneTrackKeys(TEXT("foot_l"), FootLPos, IdentRot, UnitScale);
+			Ctrl.AddBoneCurve(TEXT("foot_r"));
+			Ctrl.SetBoneTrackKeys(TEXT("foot_r"), FootRPos, IdentRot, UnitScale);
+			Ctrl.NotifyPopulated();
+			Ctrl.CloseBracket();
+		}
+		const FADOLocomotionVatReport SevereSkateRep = Sub->RunLocomotionVatDataOptics(
+			SkateComp, SevereSkateAnim.Get(), 8, 1.0f, 0.01f, 5000.0f, 25.0f, TEXT(""));
+		TestFalse(FString::Printf(TEXT("Bug #68 severe skate (+100 pelvis, -300 foot) MUST fail FOOT_SKATE_SLIP (slide=%.1f cm/s)"),
+			SevereSkateRep.PeakFootSlideCmPerSec), SevereSkateRep.bPassed);
+		TestTrue(TEXT("Bug #68 severe skate detects foot skate >= 250 cm/s"),
+			SevereSkateRep.bDetectedFootSkate && SevereSkateRep.PeakFootSlideCmPerSec >= 250.0f);
+	}
+
+	// 5. Bug #79 & #86: CDO / template objects are rejected cleanly across subsystem entry points
+	{
+		UStaticMeshComponent* SmcCdo = GetMutableDefault<UStaticMeshComponent>();
+		AActor* ActorCdo = GetMutableDefault<AActor>();
+		UBorder* WidgetCdo = GetMutableDefault<UBorder>();
+
+		const FADONiagaraVfxOpticsReport VfxCdoRep = Sub->RunNiagaraVfxDataOptics(SmcCdo);
+		TestFalse(TEXT("Bug #79/#86: RunNiagaraVfxDataOptics rejects CDO component"), VfxCdoRep.bPassed);
+		TestEqual(TEXT("Bug #86: RunNiagaraVfxDataOptics sets FailureCode=VFX_CAPTURE_FAILED on template"),
+			VfxCdoRep.FailureCode, FString(TEXT("VFX_CAPTURE_FAILED")));
+
+		const FADONiagaraVfxOpticsReport VfxNullRep = Sub->RunNiagaraVfxDataOptics(nullptr);
+		TestEqual(TEXT("Bug #86: RunNiagaraVfxDataOptics sets FailureCode=VFX_CAPTURE_FAILED on nullptr"),
+			VfxNullRep.FailureCode, FString(TEXT("VFX_CAPTURE_FAILED")));
+
+		const FADOUmgHudOpticsReport UmgCdoRep = Sub->RunUmgWidgetDataOptics(WidgetCdo);
+		TestFalse(TEXT("Bug #79: RunUmgWidgetDataOptics rejects CDO widget"), UmgCdoRep.bPassed);
+		TestEqual(TEXT("Bug #79: RunUmgWidgetDataOptics sets HUD_NULL_WIDGET on CDO"),
+			UmgCdoRep.FailureCode, FString(TEXT("HUD_NULL_WIDGET")));
+
+		const FADOLumenLookdevReport LookCdoRep = Sub->RunLumenLookdevDataOptics(ActorCdo);
+		TestFalse(TEXT("Bug #79: RunLumenLookdevDataOptics rejects CDO actor"), LookCdoRep.bPassed);
+		TestEqual(TEXT("Bug #79: RunLumenLookdevDataOptics sets LUMEN_NO_FOREGROUND_PIXELS on CDO"),
+			LookCdoRep.FailureCode, FString(TEXT("LUMEN_NO_FOREGROUND_PIXELS")));
+	}
+
+	// 6. Bug #83: Ultrawide 3840x1080 hairline divider inside 16:9 safe-zone PASSES,
+	//    while a hollow low-contrast outlined UI box border (240x80) FAILS WCAG!
+	{
+		const FString Dir = FPaths::Combine(FPaths::ProjectSavedDir(), TEXT("AgentDataOpticsTests/Wave3Umg"));
+		ADOTestHelpers::CleanTestDir(Dir);
+		ON_SCOPE_EXIT { ADOTestHelpers::CleanTestDir(Dir); };
+		IFileManager::Get().MakeDirectory(*Dir, true);
+
+		// 6a: 3840x1080 ultrawide canvas (16:9 safe zone = X in [960, 2880), width 1920 -> min divider = 480 px).
+		// Draw a dark panel (600x200) centered inside the 16:9 safe zone with crisp white text-like bars + a 560 px subtle 1px grey divider.
+		{
+			constexpr int32 W = 3840, H = 1080;
+			TArray<FColor> Px;
+			Px.Init(FColor(0, 0, 0, 0), W * H);
+			const int32 PanX0 = 1620, PanX1 = 2220, PanY0 = 440, PanY1 = 640;
+			for (int32 y = PanY0; y < PanY1; ++y)
+			{
+				for (int32 x = PanX0; x < PanX1; ++x)
+				{
+					Px[y * W + x] = FColor(20, 22, 26, 255);
+				}
+			}
+			// Crisp white text strokes (6px tall bars, plenty of edge pixels)
+			for (int32 y = 470; y < 482; ++y)
+			{
+				for (int32 x = 1660; x < 1900; x += 24)
+				{
+					for (int32 gx = 0; gx < 14; ++gx) Px[y * W + (x + gx)] = FColor(245, 245, 245, 255);
+				}
+			}
+			// 560 px subtle 1px grey divider (> 1920/4 = 480, < 3840/4 = 960!) with NO vertical box corners
+			for (int32 x = 1640; x < 2200; ++x)
+			{
+				Px[540 * W + x] = FColor(62, 65, 72, 255);
+			}
+			const FString PngPath = Dir / TEXT("uw_hairline.png");
+			TestTrue(TEXT("Saved 3840x1080 hairline PNG"), ADO_NS::SaveColorBufferToPng(PngPath, W, H, Px));
+			const FADOUmgHudOpticsReport UwRep = Sub->RunUmgHudPngDataOptics(PngPath, TEXT(""), 0.01f, 3.0f, 3.0f, TEXT(""));
+			TestTrue(FString::Printf(TEXT("Bug #83: 560px hairline divider inside 3840x1080 16:9 safe zone passes (%s)"), *UwRep.SummaryLog),
+				UwRep.bPassed);
+		}
+
+		// 6b: 640x360 dark panel containing a 260x80 HOLLOW low-contrast outlined box (1px dark-grey outline on black, ~1.4:1 WCAG)
+		{
+			constexpr int32 W = 640, H = 360;
+			TArray<FColor> Px;
+			Px.Init(FColor(18, 20, 24, 255), W * H);
+			const int32 Bx0 = 190, Bx1 = 450, By0 = 140, By1 = 220;
+			const FColor LowOutline(56, 58, 64, 255);
+			for (int32 x = Bx0; x <= Bx1; ++x)
+			{
+				Px[By0 * W + x] = LowOutline;
+				Px[By1 * W + x] = LowOutline;
+			}
+			for (int32 y = By0; y <= By1; ++y)
+			{
+				Px[y * W + Bx0] = LowOutline;
+				Px[y * W + Bx1] = LowOutline;
+			}
+			const FString BoxPath = Dir / TEXT("hollow_low_contrast_box.png");
+			TestTrue(TEXT("Saved hollow box PNG"), ADO_NS::SaveColorBufferToPng(BoxPath, W, H, Px));
+			const FADOUmgHudOpticsReport BoxRep = Sub->RunUmgHudPngDataOptics(BoxPath, TEXT(""), 0.01f, 3.0f, 3.0f, TEXT(""));
+			TestFalse(FString::Printf(TEXT("Bug #83: Hollow low-contrast 260x80 outlined UI box border MUST fail WCAG (%s)"), *BoxRep.SummaryLog),
+				BoxRep.bPassed);
+			TestEqual(TEXT("Bug #83: Hollow box reports HUD_LOW_INTERNAL_TEXT_CONTRAST"),
+				BoxRep.FailureCode, FString(TEXT("HUD_LOW_INTERNAL_TEXT_CONTRAST")));
+		}
+	}
+
+	// 7. Bug #87: RunExternalLearnedCharacterOptics with empty RoiDirectory does NOT delete files
+	{
+		const FString SentinelDir = FPaths::Combine(FPaths::ProjectSavedDir(), TEXT("AgentDataOpticsTests/Wave3Bridge"));
+		ADOTestHelpers::CleanTestDir(SentinelDir);
+		ON_SCOPE_EXIT { ADOTestHelpers::CleanTestDir(SentinelDir); };
+		IFileManager::Get().MakeDirectory(*SentinelDir, true);
+		const FString SentinelJson = SentinelDir / TEXT("learned_optics_report.json");
+		FFileHelper::SaveStringToFile(TEXT("{\"sentinel\":true}"), *SentinelJson);
+
+		const FADOExternalLearnedOpticsReport EmptyRoiRep = Sub->RunExternalLearnedCharacterOptics(
+			TEXT(""), TEXT(""), TEXT("realistic"), SentinelDir);
+		TestFalse(TEXT("Bug #87: Empty RoiDirectory fails cleanly"), EmptyRoiRep.bPassed);
+		TestTrue(TEXT("Bug #87: Existing report JSON was NOT deleted when RoiDirectory was empty"),
+			IFileManager::Get().FileExists(*SentinelJson));
 	}
 
 	return true;

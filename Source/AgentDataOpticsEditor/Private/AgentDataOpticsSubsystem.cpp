@@ -25,9 +25,15 @@
 #include "Blueprint/UserWidget.h"
 #include "Blueprint/WidgetBlueprintGeneratedClass.h"
 #include "Blueprint/WidgetTree.h"
+#include "Components/DynamicEntryBoxBase.h"
+#include "Components/ListViewBase.h"
+#include "Components/NamedSlot.h"
+#include "Components/NamedSlotInterface.h"
+#include "Components/NativeWidgetHost.h"
 #include "Components/PanelWidget.h"
 #include "Dom/JsonObject.h"
 #include "Editor.h"
+#include "Engine/Blueprint.h"
 #include "Engine/Engine.h"
 #include "Engine/TextureRenderTarget2D.h"
 #include "Engine/UserInterfaceSettings.h"
@@ -77,6 +83,24 @@ UObject* UAgentDataOpticsSubsystem::ResolveToolDispatchTarget() const
 
 namespace
 {
+	// Reject CDOs, archetypes, Blueprint SCS component templates, and saved UWidgetBlueprint::WidgetTree
+	// widgets (whose RF_ArchetypeObject flag is stripped on PostLoad in UE 5.9 WidgetBlueprint.cpp:1075),
+	// while still permitting genuine raw assets (UStaticMesh/USkeletalMesh/UMaterialInterface/UGeometryCollection)
+	// and UWorld targets on asset-accepting APIs.
+	bool IsRejectedTemplateObject(const UObject* Obj)
+	{
+		// Let nullptr pass through so each Core lens produces its canonical null-input FailureCode / anomaly.
+		if (Obj == nullptr) return false;
+		if (!IsValid(Obj)) return true;
+		if (Obj->IsTemplate()) return true;
+		if ((Obj->GetTypedOuter<UBlueprint>() != nullptr || Obj->GetTypedOuter<UClass>() != nullptr) &&
+			(Obj->IsA<AActor>() || Obj->IsA<UActorComponent>() || Obj->IsA<UWidget>()))
+		{
+			return true;
+		}
+		return false;
+	}
+
 	FADOMeshValidationStamp ConvertMeshStamp(const ADO_NS::FMeshValidationStamp& In)
 	{
 		FADOMeshValidationStamp Out;
@@ -129,6 +153,13 @@ FADOMeshValidationStamp UAgentDataOpticsSubsystem::RunMeshDataOptics(
 	UPrimitiveComponent* OptionalUnderlyingBodyComponent,
 	int32 Resolution)
 {
+	if (IsRejectedTemplateObject(TargetComponent) ||
+		(OptionalUnderlyingBodyComponent != nullptr && IsRejectedTemplateObject(OptionalUnderlyingBodyComponent)))
+	{
+		FADOMeshValidationStamp Out;
+		Out.SummaryLog = TEXT("[AgentDataOptics — Mesh] Rejected invalid or CDO/Blueprint template component.");
+		return Out;
+	}
 	return ConvertMeshStamp(ADO_NS::RunMeshDataOptics(
 		TargetComponent,
 		WorldFocusPoint,
@@ -153,6 +184,14 @@ FADOFourAngleMeshReport UAgentDataOpticsSubsystem::RunMeshFourAngleDataOptics(
 	UPrimitiveComponent* OptionalUnderlyingBodyComponent,
 	int32 Resolution)
 {
+	if (IsRejectedTemplateObject(TargetComponent) ||
+		(OptionalUnderlyingBodyComponent != nullptr && IsRejectedTemplateObject(OptionalUnderlyingBodyComponent)))
+	{
+		FADOFourAngleMeshReport Out;
+		Out.FailureCode = TEXT("GEOMETRY_READBACK_FAILED");
+		Out.SummaryLog = TEXT("[AgentDataOptics — MeshFourAngle] Rejected invalid or CDO/Blueprint template component.");
+		return Out;
+	}
 	const ADO_NS::FFourAngleMeshReport In = ADO_NS::RunMeshFourAngleDataOptics(
 		TargetComponent,
 		WorldFocusPoint,
@@ -207,6 +246,13 @@ FADOAnimationValidationReport UAgentDataOpticsSubsystem::RunAnimationDataOptics(
 	FVector LocalOutwardAxis,
 	float SubstepHz)
 {
+	if (IsRejectedTemplateObject(TargetComponent) ||
+		(OptionalUnderlyingBodyComponent != nullptr && IsRejectedTemplateObject(OptionalUnderlyingBodyComponent)))
+	{
+		FADOAnimationValidationReport Out;
+		Out.SummaryLog = TEXT("[AgentDataOptics — Animation] Rejected invalid or CDO/Blueprint template component.");
+		return Out;
+	}
 	const ADO_NS::FAnimationValidationReport In = ADO_NS::RunAnimationDataOptics(
 		TargetComponent,
 		AnimationAsset,
@@ -220,14 +266,20 @@ FADOAnimationValidationReport UAgentDataOpticsSubsystem::RunAnimationDataOptics(
 		OptionalUnderlyingBodyComponent,
 		[](USkeletalMeshComponent* Comp, UAnimSequenceBase*) -> USkeletalMeshComponent*
 		{
-			if (Comp)
+			// Walk multi-hop LeaderPoseComponent chains iteratively with cycle & null-mesh guards.
+			USkeletalMeshComponent* Cur = Comp;
+			TSet<const USkeletalMeshComponent*> Visited;
+			while (IsValid(Cur) && !Visited.Contains(Cur))
 			{
-				if (USkeletalMeshComponent* Leader = Cast<USkeletalMeshComponent>(Comp->LeaderPoseComponent.Get()))
+				Visited.Add(Cur);
+				USkeletalMeshComponent* Next = Cast<USkeletalMeshComponent>(Cur->LeaderPoseComponent.Get());
+				if (!IsValid(Next) || Next->IsTemplate() || Next->GetSkeletalMeshAsset() == nullptr || Visited.Contains(Next))
 				{
-					return Leader;
+					break;
 				}
+				Cur = Next;
 			}
-			return Comp;
+			return Cur;
 		},
 		LocalFocusOffset,
 		LocalOutwardAxis,
@@ -277,6 +329,11 @@ bool UAgentDataOpticsSubsystem::RenderDataOpticsDiagnosticStrip(
 	UPrimitiveComponent* OptionalUnderlyingBodyComponent,
 	int32 Resolution)
 {
+	if (IsRejectedTemplateObject(TargetComponent) ||
+		(OptionalUnderlyingBodyComponent != nullptr && IsRejectedTemplateObject(OptionalUnderlyingBodyComponent)))
+	{
+		return false;
+	}
 	return ADO_NS::RenderDiagnosticStrip(
 		TargetComponent,
 		OutputPngPath,
@@ -330,6 +387,12 @@ FADOActorMultiComponentReport UAgentDataOpticsSubsystem::RunActorMultiComponentD
 	float MaxLayerSearchDepthCm,
 	float HoverAlertThresholdMm)
 {
+	if (IsRejectedTemplateObject(TargetActor))
+	{
+		FADOActorMultiComponentReport Out;
+		Out.SummaryLog = TEXT("[AgentDataOptics — MultiComponent] Rejected invalid or CDO/Blueprint template actor.");
+		return Out;
+	}
 	const ADO_NS::FActorMultiComponentReport In = ADO_NS::RunActorMultiComponentDataOptics(
 		TargetActor,
 		Resolution,
@@ -455,6 +518,13 @@ FADOGarmentFitReport UAgentDataOpticsSubsystem::RunGarmentFitDataOptics(
 	float PokeThroughFloorMm,
 	const FString& GarmentStyle)
 {
+	if (IsRejectedTemplateObject(BodyComponent) || IsRejectedTemplateObject(GarmentComponent))
+	{
+		FADOGarmentFitReport Out;
+		Out.FailureCode = TEXT("GEOMETRY_READBACK_FAILED");
+		Out.SummaryLog = TEXT("[AgentDataOptics — GarmentFit] Rejected invalid or CDO/Blueprint template component.");
+		return Out;
+	}
 	return ConvertGarmentFitReport(ADO_NS::RunGarmentFitDataOptics(
 		BodyComponent, GarmentComponent, OptionalCutawayStripPngPath, Resolution,
 		CollarMaxP90Mm, ShoulderMaxP90Mm, UpperBackMaxP90Mm, UpperChestMaxP90Mm,
@@ -470,9 +540,25 @@ FADOGarmentFitReport UAgentDataOpticsSubsystem::RunMultiLayerGarmentFitDataOptic
 	const FString& GarmentStyle,
 	float PokeThroughFloorMm)
 {
+	if (IsRejectedTemplateObject(BodyComponent) || IsRejectedTemplateObject(OuterGarmentComponent))
+	{
+		FADOGarmentFitReport Out;
+		Out.FailureCode = TEXT("GEOMETRY_READBACK_FAILED");
+		Out.SummaryLog = TEXT("[AgentDataOptics — MultiLayerGarmentFit] Rejected invalid or CDO/Blueprint template component.");
+		return Out;
+	}
+	TArray<UPrimitiveComponent*> ValidAdditional;
+	ValidAdditional.Reserve(AdditionalSupportComponents.Num());
+	for (UPrimitiveComponent* Sup : AdditionalSupportComponents)
+	{
+		if (IsValid(Sup) && !IsRejectedTemplateObject(Sup))
+		{
+			ValidAdditional.Add(Sup);
+		}
+	}
 	return ConvertGarmentFitReport(ADO_NS::RunGarmentFitDataOptics(
 		BodyComponent, OuterGarmentComponent, OptionalCutawayStripPngPath, Resolution,
-		18.0f, 14.0f, 22.0f, 28.0f, PokeThroughFloorMm, GarmentStyle, AdditionalSupportComponents));
+		18.0f, 14.0f, 22.0f, 28.0f, PokeThroughFloorMm, GarmentStyle, ValidAdditional));
 }
 
 FADOClothSettleDeltaReport UAgentDataOpticsSubsystem::RunClothSettleDeltaOptics(
@@ -483,6 +569,13 @@ FADOClothSettleDeltaReport UAgentDataOpticsSubsystem::RunClothSettleDeltaOptics(
 	float MaxAllowedInflationHoverDeltaMm,
 	float MinExpectedFreeDrapeSagMm)
 {
+	if (IsRejectedTemplateObject(BodyComponent) || IsRejectedTemplateObject(ClothComponent))
+	{
+		FADOClothSettleDeltaReport Out;
+		Out.FailureCode = TEXT("CLOTH_SETTLE_INVALID_INPUT");
+		Out.SummaryLog = TEXT("[AgentDataOptics — ClothSettleDelta] Rejected invalid or CDO/Blueprint template component.");
+		return Out;
+	}
 	const ADO_NS::FClothSettleDeltaReport In = ADO_NS::RunClothSettleDeltaOptics(
 		BodyComponent,
 		ClothComponent,
@@ -513,6 +606,12 @@ FADOContourAndSymmetryReport UAgentDataOpticsSubsystem::RunContourAndSymmetryDat
 	const FString& OptionalFaceRoiMatcapPngPath,
 	int32 FaceRoiResolution)
 {
+	if (IsRejectedTemplateObject(TargetActorOrComponentOrAsset))
+	{
+		FADOContourAndSymmetryReport Out;
+		Out.SummaryLog = TEXT("[AgentDataOptics — ContourSymmetry] Rejected invalid or CDO/Blueprint template target.");
+		return Out;
+	}
 	const ADO_NS::FContourAndSymmetryReport In = ADO_NS::RunContourAndSymmetryDataOptics(
 		TargetActorOrComponentOrAsset,
 		Resolution,
@@ -570,6 +669,12 @@ FADOGroomValidationReport UAgentDataOpticsSubsystem::InspectGroomDataOptics(
 	const FString& OptionalDiagnosticStripPngPath)
 {
 	FADOGroomValidationReport Out;
+	if (IsRejectedTemplateObject(GroomComponent) ||
+		(OptionalHeadgearComponent != nullptr && IsRejectedTemplateObject(OptionalHeadgearComponent)))
+	{
+		Out.SummaryLog = TEXT("[AgentDataOptics — Groom] Rejected invalid or CDO/Blueprint template component.");
+		return Out;
+	}
 	const ADO_NS::FGroomValidationReport In = ADO_NS::InspectGroomDataOptics(
 		GroomComponent,
 		OptionalHeadgearComponent,
@@ -600,6 +705,12 @@ FADOGroomBindingAuditReport UAgentDataOpticsSubsystem::AuditGroomCardBindingAndR
 	int32 Resolution)
 {
 	FADOGroomBindingAuditReport Out;
+	if (IsRejectedTemplateObject(GroomComponent))
+	{
+		Out.FailureCodes.AddUnique(TEXT("GROOM_BINDING_INVALID_INPUT"));
+		Out.SummaryLog = TEXT("[AgentDataOptics — GroomBindingAudit] Rejected invalid or CDO/Blueprint template component.");
+		return Out;
+	}
 	const ADO_NS::FGroomBindingAuditReport In = ADO_NS::AuditGroomCardBindingAndRbfHealth(
 		GroomComponent,
 		MinRequiredRbfSamples,
@@ -648,6 +759,11 @@ FADOGroomBindingAutoFixReport UAgentDataOpticsSubsystem::AutoFixMetaHumanMediumG
 	bool bSaveModifiedAssets)
 {
 	FADOGroomBindingAutoFixReport Out;
+	if (IsRejectedTemplateObject(GroomComponent))
+	{
+		Out.SummaryLog = TEXT("[AgentDataOptics — GroomBindingAutoFix] Rejected invalid or CDO/Blueprint template component.");
+		return Out;
+	}
 	const ADO_NS::FGroomBindingAutoFixReport In = ADO_NS::AutoFixMetaHumanMediumGroomCardBinding(
 		GroomComponent,
 		bRestoreDecimationOnGeneratedGuideGroups,
@@ -676,6 +792,12 @@ FADOMetaHumanFaceBodyPoseDriftReport UAgentDataOpticsSubsystem::AuditMetaHumanFa
 	int32 Resolution)
 {
 	FADOMetaHumanFaceBodyPoseDriftReport Out;
+	if (IsRejectedTemplateObject(BodyComponent) || IsRejectedTemplateObject(FaceComponent))
+	{
+		Out.FailureCodes.AddUnique(TEXT("POSE_INTEGRITY_INVALID_INPUT"));
+		Out.SummaryLog = TEXT("[AgentDataOptics — FaceBodyPoseDrift] Rejected invalid or CDO/Blueprint template component.");
+		return Out;
+	}
 #if ADO_WITH_POSE_INTEGRITY
 	const ADO_NS::FMetaHumanFaceBodyPoseDriftReport In = ADO_NS::AuditMetaHumanFaceBodyPoseDrift(
 		BodyComponent,
@@ -718,6 +840,11 @@ FADOMetaHumanWholeRigHeadPoseFixReport UAgentDataOpticsSubsystem::AutoFixMetaHum
 	bool bReinitFaceAnimation)
 {
 	FADOMetaHumanWholeRigHeadPoseFixReport Out;
+	if (IsRejectedTemplateObject(BodyComponent) || IsRejectedTemplateObject(FaceComponent))
+	{
+		Out.SummaryLog = TEXT("[AgentDataOptics — WholeRigHeadPoseFix] Rejected invalid or CDO/Blueprint template component.");
+		return Out;
+	}
 #if ADO_WITH_POSE_INTEGRITY
 	const ADO_NS::FMetaHumanWholeRigHeadPoseFixReport In = ADO_NS::AutoFixMetaHumanWholeRigHeadPose(
 		BodyComponent,
@@ -745,6 +872,12 @@ FADOUafMetaHumanEditorPoseReport UAgentDataOpticsSubsystem::AuditUafMetaHumanEdi
 	float MaxAllowedHeadNeckDesyncMm)
 {
 	FADOUafMetaHumanEditorPoseReport Out;
+	if (IsRejectedTemplateObject(TargetActor))
+	{
+		Out.FailureCodes.AddUnique(TEXT("POSE_INTEGRITY_INVALID_INPUT"));
+		Out.SummaryLog = TEXT("[AgentDataOptics — UafEditorPose] Rejected invalid or CDO/Blueprint template actor.");
+		return Out;
+	}
 #if ADO_WITH_POSE_INTEGRITY
 	const ADO_NS::FUafMetaHumanEditorPoseReport In = ADO_NS::AuditUafMetaHumanEditorPose(
 		TargetActor,
@@ -783,6 +916,11 @@ FADOUafMetaHumanEditorPoseFixReport UAgentDataOpticsSubsystem::AutoFixUafMetaHum
 	bool bTryBindUafMeshVariables)
 {
 	FADOUafMetaHumanEditorPoseFixReport Out;
+	if (IsRejectedTemplateObject(TargetActor))
+	{
+		Out.SummaryLog = TEXT("[AgentDataOptics — UafEditorPoseFix] Rejected invalid or CDO/Blueprint template actor.");
+		return Out;
+	}
 #if ADO_WITH_POSE_INTEGRITY
 	const ADO_NS::FUafMetaHumanEditorPoseFixReport In = ADO_NS::AutoFixUafMetaHumanEditorPose(
 		TargetActor,
@@ -812,6 +950,12 @@ FADOSkeletalBoneStretchReport UAgentDataOpticsSubsystem::AuditSkeletalBoneStretc
 	const FString& OptionalIgnoreBoneSubstringsCsv)
 {
 	FADOSkeletalBoneStretchReport Out;
+	if (IsRejectedTemplateObject(TargetComponent))
+	{
+		Out.FailureCode = TEXT("POSE_INTEGRITY_INVALID_INPUT");
+		Out.SummaryLog = TEXT("[AgentDataOptics — BoneStretch] Rejected invalid or CDO/Blueprint template component.");
+		return Out;
+	}
 #if ADO_WITH_POSE_INTEGRITY
 	TArray<FName> ParsedIgnoreSubstrings;
 	if (!OptionalIgnoreBoneSubstringsCsv.IsEmpty())
@@ -858,6 +1002,11 @@ FADODestructibleValidationReport UAgentDataOpticsSubsystem::InspectDestructibleD
 	const FString& OptionalDiagnosticStripPngPath)
 {
 	FADODestructibleValidationReport Out;
+	if (IsRejectedTemplateObject(TargetGeometryCollectionOrComponent))
+	{
+		Out.SummaryLog = TEXT("[AgentDataOptics — Destructible] Rejected invalid or CDO/Blueprint template target.");
+		return Out;
+	}
 #if ADO_WITH_GEOMETRY_COLLECTION
 	const ADO_NS::FDestructibleValidationReport In = ADO_NS::InspectDestructibleDataOptics(
 		TargetGeometryCollectionOrComponent,
@@ -1170,6 +1319,23 @@ FADOLevelGroundingReport UAgentDataOpticsSubsystem::RunLevelGroundingDataOptics(
 	UObject* OptionalWorldContext)
 {
 	FADOLevelGroundingReport Out;
+	TArray<AActor*> FilteredActors;
+	if (TargetActors.Num() > 0)
+	{
+		FilteredActors.Reserve(TargetActors.Num());
+		for (AActor* Act : TargetActors)
+		{
+			if (IsValid(Act) && !IsRejectedTemplateObject(Act))
+			{
+				FilteredActors.Add(Act);
+			}
+		}
+		if (FilteredActors.IsEmpty())
+		{
+			Out.SummaryLog = TEXT("[AgentDataOptics — LevelGrounding] Rejected: all supplied TargetActors were invalid or CDO/Blueprint templates.");
+			return Out;
+		}
+	}
 	UWorld* World = IsValid(OptionalWorldContext) ? Cast<UWorld>(OptionalWorldContext) : nullptr;
 	if (!IsValid(World) && IsValid(OptionalWorldContext) && GEngine)
 	{
@@ -1177,7 +1343,7 @@ FADOLevelGroundingReport UAgentDataOpticsSubsystem::RunLevelGroundingDataOptics(
 	}
 	if (!IsValid(World))
 	{
-		for (AActor* Act : TargetActors)
+		for (AActor* Act : FilteredActors)
 		{
 			if (IsValid(Act) && IsValid(Act->GetWorld()))
 			{
@@ -1196,7 +1362,7 @@ FADOLevelGroundingReport UAgentDataOpticsSubsystem::RunLevelGroundingDataOptics(
 	}
 #if ADO_WITH_LEVEL_GROUNDING
 	const ADO_NS::FLevelGroundingReport In = ADO_NS::RunLevelGroundingDataOptics(
-		World, TargetActors, MaxAllowedHoverMm, MaxAllowedSinkMm, TraceSearchDistanceCm, OptionalDiagnosticStripPngPath);
+		World, FilteredActors, MaxAllowedHoverMm, MaxAllowedSinkMm, TraceSearchDistanceCm, OptionalDiagnosticStripPngPath);
 	Out.bPassed = In.bPassed;
 	Out.AuditedActorCount = In.AuditedActorCount;
 	Out.FloatingActorCount = In.FloatingActorCount;
@@ -1238,6 +1404,12 @@ FADOLocomotionVatReport UAgentDataOpticsSubsystem::RunLocomotionVatDataOptics(
 	const FString& OptionalDiagnosticStripPngPath)
 {
 	FADOLocomotionVatReport Out;
+	if (IsRejectedTemplateObject(TargetComponent))
+	{
+		Out.FailureCode = TEXT("FROZEN_LOCOMOTION_OR_VAT");
+		Out.SummaryLog = TEXT("[AgentDataOptics — LocomotionVat] Rejected invalid or CDO/Blueprint template component.");
+		return Out;
+	}
 #if ADO_WITH_LOCOMOTION_VAT
 	const ADO_NS::FLocomotionVatReport In = ADO_NS::RunLocomotionVatDataOptics(
 		TargetComponent, OptionalAnimationAsset, NumPhases, DurationSec,
@@ -1286,6 +1458,12 @@ FADOLumenLookdevReport UAgentDataOpticsSubsystem::RunLumenLookdevDataOptics(
 	float MaxAllowedSubGeoBlackSpotRatio)
 {
 	FADOLumenLookdevReport Out;
+	if (IsRejectedTemplateObject(TargetActor))
+	{
+		Out.FailureCode = TEXT("LUMEN_NO_FOREGROUND_PIXELS");
+		Out.SummaryLog = TEXT("[AgentDataOptics — LumenLookdev] Rejected invalid or CDO/Blueprint template actor.");
+		return Out;
+	}
 #if ADO_WITH_LUMEN_LOOKDEV
 	const ADO_NS::FLumenLookdevReport In = ADO_NS::RunLumenLookdevDataOptics(
 		TargetActor, Resolution, MaxAllowedCoalRatio, MaxAllowedSnowRatio,
@@ -1334,6 +1512,11 @@ FADOLumenLightingHazardsReport UAgentDataOpticsSubsystem::AuditLumenAndRayTracin
 	UObject* TargetWorldOrActorOrMaterial)
 {
 	FADOLumenLightingHazardsReport Out;
+	if (TargetWorldOrActorOrMaterial != nullptr && IsRejectedTemplateObject(TargetWorldOrActorOrMaterial))
+	{
+		Out.SummaryLog = TEXT("[AgentDataOptics — LumenLightingHazards] Rejected invalid or CDO/Blueprint template target.");
+		return Out;
+	}
 #if ADO_WITH_LUMEN_LOOKDEV
 	const ADO_NS::FLumenLightingHazardsReport In = ADO_NS::AuditLumenAndRayTracingSceneHazards(TargetWorldOrActorOrMaterial);
 	Out.TargetName = In.TargetName;
@@ -1390,6 +1573,11 @@ FADOLumenCardSharingAutoFixReport UAgentDataOpticsSubsystem::AutoFixLumenCardSha
 	bool bSaveModifiedAssets)
 {
 	FADOLumenCardSharingAutoFixReport Out;
+	if (TargetWorldOrActorOrMaterial != nullptr && IsRejectedTemplateObject(TargetWorldOrActorOrMaterial))
+	{
+		Out.SummaryLog = TEXT("[AgentDataOptics — AutoFixLumenCardSharingCPD] Rejected invalid or CDO/Blueprint template target.");
+		return Out;
+	}
 #if ADO_WITH_LUMEN_LOOKDEV
 	const ADO_NS::FLumenCardSharingAutoFixReport In = ADO_NS::AutoFixLumenCardSharingForCustomPrimitiveData(
 		TargetWorldOrActorOrMaterial, bUseGlobalCvarFallback, bSaveModifiedAssets);
@@ -1421,6 +1609,13 @@ FADOModularSeamDifferentialReport UAgentDataOpticsSubsystem::RunModularSeamDiffe
 	float MaxAllowedShadingStageStepP95)
 {
 	FADOModularSeamDifferentialReport Out;
+	if (IsRejectedTemplateObject(ComponentA) || IsRejectedTemplateObject(ComponentB))
+	{
+		Out.PrimarySeamCause = TEXT("GEOMETRY_READBACK_FAILED");
+		Out.FailureCodes.Add(TEXT("GEOMETRY_READBACK_FAILED"));
+		Out.SummaryLog = TEXT("[AgentDataOptics — SeamDiff] Rejected invalid or CDO/Blueprint template component.");
+		return Out;
+	}
 #if ADO_WITH_SEAM_DIFF
 	const ADO_NS::FModularSeamDifferentialReport In = ADO_NS::RunModularSeamDifferentialOptics(
 		ComponentA,
@@ -1514,6 +1709,11 @@ FADOModularSeamFixReport UAgentDataOpticsSubsystem::AutoFixModularCharacterSeams
 	bool bSaveModifiedAssets)
 {
 	FADOModularSeamFixReport Out;
+	if (IsRejectedTemplateObject(BodyComponent) || IsRejectedTemplateObject(FaceComponent))
+	{
+		Out.SummaryLog = TEXT("[AgentDataOptics — SeamFix] Rejected invalid or CDO/Blueprint template component.");
+		return Out;
+	}
 #if ADO_WITH_SEAM_DIFF
 	const ADO_NS::FModularSeamFixReport In = ADO_NS::AutoFixModularCharacterSeams(
 		BodyComponent,
@@ -1550,6 +1750,11 @@ FADOMetaHumanBakedTextureSeamReport UAgentDataOpticsSubsystem::AuditMetaHumanBak
 	float MaxAllowedMicroTilingRatio)
 {
 	FADOMetaHumanBakedTextureSeamReport Out;
+	if (IsRejectedTemplateObject(BodyComponent) || IsRejectedTemplateObject(FaceComponent))
+	{
+		Out.SummaryLog = TEXT("[AgentDataOptics — BakedSkinSeams] Rejected invalid or CDO/Blueprint template component.");
+		return Out;
+	}
 #if ADO_WITH_SEAM_DIFF
 	const ADO_NS::FMetaHumanBakedTextureSeamReport In = ADO_NS::AuditMetaHumanBakedTextureSeams(
 		BodyComponent, FaceComponent, MaxAllowedBlackGutterPercent, MaxAllowedMicroTilingRatio);
@@ -1603,6 +1808,11 @@ FADOMetaHumanBakedTextureSeamFixReport UAgentDataOpticsSubsystem::AutoFixMetaHum
 	bool bSaveModifiedAssets)
 {
 	FADOMetaHumanBakedTextureSeamFixReport Out;
+	if (IsRejectedTemplateObject(BodyComponent) || IsRejectedTemplateObject(FaceComponent))
+	{
+		Out.SummaryLog = TEXT("[AgentDataOptics — BakedSkinSeamFix] Rejected invalid or CDO/Blueprint template component.");
+		return Out;
+	}
 #if ADO_WITH_SEAM_DIFF
 	const ADO_NS::FMetaHumanBakedTextureSeamFixReport In = ADO_NS::AutoFixMetaHumanBakedTextureSeams(
 		BodyComponent, FaceComponent, bDilateBakedSkinTextures, MaxDilationPasses,
@@ -1631,6 +1841,12 @@ FADOSkeletalLodPoseParityReport UAgentDataOpticsSubsystem::AuditSkeletalMeshLodP
 	int32 Resolution)
 {
 	FADOSkeletalLodPoseParityReport Out;
+	if (IsRejectedTemplateObject(TargetComponent))
+	{
+		Out.FailureCodes.AddUnique(TEXT("LOD_PARITY_INVALID_COMPONENT"));
+		Out.SummaryLog = TEXT("[AgentDataOptics — LodPoseParity] Rejected invalid or CDO/Blueprint template component.");
+		return Out;
+	}
 #if ADO_WITH_LOD_POSE_PARITY
 	TArray<FName> ParsedBones;
 	if (!OptionalBonesToAuditCsv.IsEmpty())
@@ -1692,6 +1908,11 @@ FADOMetaHumanBreastLodFixReport UAgentDataOpticsSubsystem::AutoFixMetaHumanBreas
 	bool bSaveModifiedAssets)
 {
 	FADOMetaHumanBreastLodFixReport Out;
+	if (IsRejectedTemplateObject(TargetComponent))
+	{
+		Out.SummaryLog = TEXT("[AgentDataOptics — BreastLodFix] Rejected invalid or CDO/Blueprint template component.");
+		return Out;
+	}
 #if ADO_WITH_LOD_POSE_PARITY
 	const ADO_NS::FMetaHumanBreastLodFixReport In = ADO_NS::AutoFixMetaHumanBreastLodParity(
 		TargetComponent, bRestorePectoralBonesInLodSettings, bTransferLod0PectoralSkinWeights,
@@ -1715,6 +1936,11 @@ FADONaniteOpticsAuditReport UAgentDataOpticsSubsystem::AuditNaniteAssemblyAndSha
 	UObject* TargetWorldOrActorOrAsset)
 {
 	FADONaniteOpticsAuditReport Out;
+	if (TargetWorldOrActorOrAsset != nullptr && IsRejectedTemplateObject(TargetWorldOrActorOrAsset))
+	{
+		Out.SummaryLog = TEXT("[AgentDataOptics — NaniteOptics] Rejected invalid or CDO/Blueprint template target.");
+		return Out;
+	}
 #if ADO_WITH_NANITE_OPTICS
 	const ADO_NS::FNaniteOpticsAuditReport In = ADO_NS::AuditNaniteAssemblyAndShadowVisibility(TargetWorldOrActorOrAsset);
 	Out.bPassed = In.bPassed;
@@ -1794,10 +2020,10 @@ FADOUmgHudOpticsReport UAgentDataOpticsSubsystem::RunUmgWidgetDataOptics(
 {
 	FADOUmgHudOpticsReport Out;
 #if ADO_WITH_UMG_HUD
-	if (!IsValid(TargetWidget) || TargetWidget->IsTemplate())
+	if (!IsValid(TargetWidget) || IsRejectedTemplateObject(TargetWidget))
 	{
 		Out.FailureCode = TEXT("HUD_NULL_WIDGET");
-		Out.SummaryLog = TEXT("[AgentDataOptics — UmgHud] Failed: TargetWidget is null, invalid, or a CDO/archetype/template.");
+		Out.SummaryLog = TEXT("[AgentDataOptics — UmgHud] Failed: TargetWidget is null, invalid, a CDO/archetype/template, or owned by a UBlueprint/UClass WidgetTree asset.");
 		return Out;
 	}
 	if (GUsingNullRHI || GDynamicRHI == nullptr || !FApp::CanEverRender())
@@ -1815,88 +2041,321 @@ FADOUmgHudOpticsReport UAgentDataOpticsSubsystem::RunUmgWidgetDataOptics(
 
 	const int32 SafeW = FMath::Clamp(Width, 64, 7680);
 	const int32 SafeH = FMath::Clamp(Height, 64, 4320);
+	UWidget* WidgetToRender = TargetWidget;
 #if WITH_EDITOR
 	// When auditing unconstructed Blueprint UUserWidgets outside a live PIE/game world with no OwningPlayer,
-	// enable design-time preview flags (WITHOUT ShowOutline) ONLY on uncached, non-EditorUtility Blueprint
-	// UUserWidgets (never plain C++ UWidgets, UEditorUtilityWidgets, or already-cached widgets) so TakeWidget()
-	// runs PreConstruct(true) and skips gameplay NativeConstruct()/NativeOnInitialized()/runtime delegates that
-	// dereference runtime PlayerControllers/Components (UserWidget.cpp:1244-1265). After TakeWidget(), re-apply
-	// each widget's authored runtime Visibility & IsEnabled onto its Slate widget because IsDesignTime() forces
-	// SynchronizeProperties() to show Hidden/Collapsed widgets (Widget.cpp:1310-1313, 1469-1474).
+	// audit a transient preview clone instead of mutating TargetWidget's DesignerFlags irreversibly (preserving
+	// AIAccessMode="Read" and repeat audits!). Enable design-time preview flags (WITHOUT ShowOutline) ONLY on
+	// uncached, non-EditorUtility Blueprint UUserWidgets in the clone so TakeWidget() runs PreConstruct(true) and
+	// skips gameplay NativeConstruct()/runtime delegates. After TakeWidget(), re-apply each cloned widget's authored
+	// backing UPROPERTY Visibility & bIsEnabled (NOT GetVisibility()/GetIsEnabled(), which UE 5.9 Widget.cpp:316-320,
+	// 408-416 hijack to return SafeWidget's designer-forced values!), and collapse empty UNamedSlot / UNativeWidgetHost
+	// designer placeholder chrome.
+	TStrongObjectPtr<UWidget> TransientPreviewClone;
 	TArray<TWeakObjectPtr<UUserWidget>> FlaggedBlueprintWidgets;
+	TWeakObjectPtr<UWidget> WeakTargetWidget(TargetWidget);
+	FByteProperty* DesignerFlagsProp = FindFProperty<FByteProperty>(UWidget::StaticClass(), TEXT("DesignerFlags"));
+	bool bUsedInPlaceDesignPreview = false;
+	TArray<TPair<TWeakObjectPtr<UWidget>, uint8>> SavedDesignerFlags;
+	TMap<const UWidget*, uint8> SavedDesignerFlagsLookup;
+	TSet<const UWidget*> PreCachedWidgets;
+	auto EnqueueWidgetChildren = [](UWidget* Cur, TArray<UWidget*>& OutQueue, bool bIncludeDynamicEntries)
+	{
+		if (!IsValid(Cur)) return;
+		if (UUserWidget* UW = Cast<UUserWidget>(Cur))
+		{
+			if (UW->WidgetTree)
+			{
+				UW->WidgetTree->ForEachWidget([&](UWidget* Child)
+				{
+					if (Child && Child != UW) OutQueue.Add(Child);
+				});
+			}
+		}
+		if (UPanelWidget* Panel = Cast<UPanelWidget>(Cur))
+		{
+			const int32 ChildCount = Panel->GetChildrenCount();
+			for (int32 ci = 0; ci < ChildCount; ++ci)
+			{
+				if (UWidget* Child = Panel->GetChildAt(ci)) OutQueue.Add(Child);
+			}
+		}
+		if (INamedSlotInterface* NamedIface = Cast<INamedSlotInterface>(Cur))
+		{
+			TArray<FName> SlotNames;
+			NamedIface->GetSlotNames(SlotNames);
+			for (FName SlotName : SlotNames)
+			{
+				if (UWidget* SlotContent = NamedIface->GetContentForSlot(SlotName))
+				{
+					OutQueue.Add(SlotContent);
+				}
+			}
+		}
+		if (bIncludeDynamicEntries)
+		{
+			if (UDynamicEntryBoxBase* EntryBox = Cast<UDynamicEntryBoxBase>(Cur))
+			{
+				for (UUserWidget* Entry : EntryBox->GetAllEntries())
+				{
+					if (Entry) OutQueue.Add(Entry);
+				}
+			}
+			if (UListViewBase* ListView = Cast<UListViewBase>(Cur))
+			{
+				for (UUserWidget* Entry : ListView->GetDisplayedEntryWidgets())
+				{
+					if (Entry) OutQueue.Add(Entry);
+				}
+			}
+		}
+	};
+
 	{
 		const UWorld* RootWorld = TargetWidget->GetWorld();
 		const bool bRootInGameWorld = (RootWorld != nullptr) && RootWorld->IsGameWorld();
 		if (!bRootInGameWorld)
 		{
-			TSet<UWidget*> Visited;
-			TArray<UWidget*> Queue;
-			Queue.Add(TargetWidget);
-			while (Queue.Num() > 0)
+			// Pass 1 (Read-only scan on TargetWidget): detect whether any uncached non-EditorUtility Blueprint UUserWidget exists.
+			bool bNeedsDesignPreview = false;
 			{
-				UWidget* Cur = Queue.Pop(EAllowShrinking::No);
-				if (!IsValid(Cur) || Visited.Contains(Cur)) continue;
-				Visited.Add(Cur);
-				if (Cur->GetCachedWidget().IsValid()) continue;
+				TSet<UWidget*> Visited;
+				TArray<UWidget*> Queue;
+				Queue.Add(TargetWidget);
+				while (Queue.Num() > 0 && !bNeedsDesignPreview)
+				{
+					UWidget* Cur = Queue.Pop(EAllowShrinking::No);
+					if (!IsValid(Cur) || Visited.Contains(Cur)) continue;
+					Visited.Add(Cur);
+					if (Cur->GetCachedWidget().IsValid()) continue;
 
-				if (UUserWidget* UW = Cast<UUserWidget>(Cur))
-				{
-					const UWorld* WWorld = UW->GetWorld();
-					const bool bInGame = (WWorld != nullptr) && WWorld->IsGameWorld();
-					const bool bIsBpUserWidget = (Cast<UWidgetBlueprintGeneratedClass>(UW->GetClass()) != nullptr);
-					if (bIsBpUserWidget && !UW->IsEditorUtility() && !bInGame &&
-						UW->GetOwningPlayer() == nullptr && !UW->IsDesignTime())
+					if (UUserWidget* UW = Cast<UUserWidget>(Cur))
 					{
-						UW->SetDesignerFlags(EWidgetDesignFlags::Designing | EWidgetDesignFlags::ExecutePreConstruct);
-						FlaggedBlueprintWidgets.Add(UW);
-					}
-					else if (!UW->IsEditorUtility() && !bInGame && UW->GetOwningPlayer() == nullptr && UW->WidgetTree)
-					{
-						// Continue into non-Blueprint UUserWidget trees so nested Blueprint UUserWidgets still get preview flags.
-						UW->WidgetTree->ForEachWidget([&](UWidget* Child)
+						const UWorld* WWorld = UW->GetWorld();
+						const bool bInGame = (WWorld != nullptr) && WWorld->IsGameWorld();
+						const bool bIsBpUserWidget = (Cast<UWidgetBlueprintGeneratedClass>(UW->GetClass()) != nullptr);
+						if (bIsBpUserWidget && !UW->IsEditorUtility() && !bInGame &&
+							UW->GetOwningPlayer() == nullptr && !UW->IsDesignTime())
 						{
-							if (Child && Child != UW)
-							{
-								Queue.Add(Child);
-							}
-						});
-					}
-					continue;
-				}
-				if (UPanelWidget* Panel = Cast<UPanelWidget>(Cur))
-				{
-					const int32 ChildCount = Panel->GetChildrenCount();
-					for (int32 ci = 0; ci < ChildCount; ++ci)
-					{
-						if (UWidget* Child = Panel->GetChildAt(ci))
-						{
-							Queue.Add(Child);
+							bNeedsDesignPreview = true;
+							break;
 						}
+						if (!UW->IsEditorUtility() && !bInGame && UW->GetOwningPlayer() == nullptr)
+						{
+							EnqueueWidgetChildren(UW, Queue, /*bIncludeDynamicEntries=*/false);
+						}
+						continue;
+					}
+					EnqueueWidgetChildren(Cur, Queue, /*bIncludeDynamicEntries=*/false);
+				}
+			}
+
+			// Pass 2: Isolate design-time preview cleanly without wiping UUserWidget::WidgetTree (DuplicateTransient)
+			// or leaking DesignerFlags onto external-outer child widgets.
+			//  - Case A: Virgin uninitialized root Blueprint UUserWidget with no NamedSlot content -> DuplicateObject clone
+			//    leaves TargetWidget 100% untouched (failing cleanly if DuplicateObject returns nullptr).
+			//  - Case B: Initialized UUserWidget (WidgetTree != nullptr), UPanelWidget hosting external-outer Blueprint
+			//    UUserWidgets, or NamedSlotBindings -> snapshot exact DesignerFlags + uncached state across the entire
+			//    subtree and restore both (including newly instantiated WidgetTree children) + ReleaseSlateResources in ON_SCOPE_EXIT.
+			if (bNeedsDesignPreview)
+			{
+				UUserWidget* RootUW = Cast<UUserWidget>(TargetWidget);
+				bool bRootHasNamedSlotContent = false;
+				if (INamedSlotInterface* RootNamedIface = Cast<INamedSlotInterface>(TargetWidget))
+				{
+					TArray<FName> RootSlots;
+					RootNamedIface->GetSlotNames(RootSlots);
+					for (FName SlotName : RootSlots)
+					{
+						if (RootNamedIface->GetContentForSlot(SlotName) != nullptr)
+						{
+							bRootHasNamedSlotContent = true;
+							break;
+						}
+					}
+				}
+				const bool bCanPureCloneRoot =
+					(RootUW != nullptr) &&
+					(Cast<UWidgetBlueprintGeneratedClass>(RootUW->GetClass()) != nullptr) &&
+					!RootUW->IsEditorUtility() &&
+					(RootUW->WidgetTree == nullptr) &&
+					!RootUW->GetCachedWidget().IsValid() &&
+					(RootUW->GetOwningPlayer() == nullptr) &&
+					!RootUW->IsDesignTime() &&
+					!bRootHasNamedSlotContent;
+
+				if (bCanPureCloneRoot)
+				{
+					if (UWidget* ClonedRoot = DuplicateObject<UWidget>(TargetWidget, GetTransientPackage()))
+					{
+						TransientPreviewClone.Reset(ClonedRoot);
+						WidgetToRender = ClonedRoot;
+					}
+				}
+				if (!TransientPreviewClone.IsValid() && DesignerFlagsProp != nullptr)
+				{
+					bUsedInPlaceDesignPreview = true;
+					// Snapshot every reachable widget's original DesignerFlags & pre-cached status BEFORE modifying any flag.
+					TSet<UWidget*> SnapVisited;
+					TArray<UWidget*> SnapQueue;
+					SnapQueue.Add(TargetWidget);
+					while (SnapQueue.Num() > 0)
+					{
+						UWidget* Cur = SnapQueue.Pop(EAllowShrinking::No);
+						if (!IsValid(Cur) || SnapVisited.Contains(Cur)) continue;
+						SnapVisited.Add(Cur);
+						const uint8 OrigFlags = DesignerFlagsProp->GetPropertyValue_InContainer(Cur);
+						SavedDesignerFlags.Emplace(Cur, OrigFlags);
+						SavedDesignerFlagsLookup.Add(Cur, OrigFlags);
+						if (Cur->GetCachedWidget().IsValid())
+						{
+							PreCachedWidgets.Add(Cur);
+						}
+						EnqueueWidgetChildren(Cur, SnapQueue, /*bIncludeDynamicEntries=*/true);
+					}
+				}
+
+				if (TransientPreviewClone.IsValid() || bUsedInPlaceDesignPreview)
+				{
+					TSet<UWidget*> Visited;
+					TArray<UWidget*> Queue;
+					Queue.Add(WidgetToRender);
+					while (Queue.Num() > 0)
+					{
+						UWidget* Cur = Queue.Pop(EAllowShrinking::No);
+						if (!IsValid(Cur) || Visited.Contains(Cur)) continue;
+						Visited.Add(Cur);
+						if (Cur->GetCachedWidget().IsValid()) continue;
+
+						if (UUserWidget* UW = Cast<UUserWidget>(Cur))
+						{
+							const UWorld* WWorld = UW->GetWorld();
+							const bool bInGame = (WWorld != nullptr) && WWorld->IsGameWorld();
+							const bool bIsBpUserWidget = (Cast<UWidgetBlueprintGeneratedClass>(UW->GetClass()) != nullptr);
+							if (bIsBpUserWidget && !UW->IsEditorUtility() && !bInGame &&
+								UW->GetOwningPlayer() == nullptr && !UW->IsDesignTime())
+							{
+								UW->SetDesignerFlags(EWidgetDesignFlags::Designing | EWidgetDesignFlags::ExecutePreConstruct);
+								FlaggedBlueprintWidgets.Add(UW);
+								// Also traverse NamedSlotBindings content widgets in case they are nested Blueprint UUserWidgets
+								if (INamedSlotInterface* NamedIface = Cast<INamedSlotInterface>(UW))
+								{
+									TArray<FName> SlotNames;
+									NamedIface->GetSlotNames(SlotNames);
+									for (FName SlotName : SlotNames)
+									{
+										if (UWidget* SlotContent = NamedIface->GetContentForSlot(SlotName))
+										{
+											Queue.Add(SlotContent);
+										}
+									}
+								}
+							}
+							else if (!UW->IsEditorUtility() && !bInGame && UW->GetOwningPlayer() == nullptr)
+							{
+								EnqueueWidgetChildren(UW, Queue, /*bIncludeDynamicEntries=*/false);
+							}
+							continue;
+						}
+						EnqueueWidgetChildren(Cur, Queue, /*bIncludeDynamicEntries=*/false);
 					}
 				}
 			}
 		}
 	}
+	ON_SCOPE_EXIT
+	{
+		if (TransientPreviewClone.IsValid())
+		{
+			TransientPreviewClone->ReleaseSlateResources(true);
+		}
+		else if (bUsedInPlaceDesignPreview && DesignerFlagsProp != nullptr)
+		{
+			// Restore exact DesignerFlags (note: UWidget::SetDesignerFlags bitwise-ORs, so calling it with None is a no-op!)
+			// across both post-render reachable widgets (including newly instantiated WidgetTree children) and all snapshotted widgets.
+			TSet<UWidget*> RestoredFlagSet;
+			TArray<UWidget*> FlagQueue;
+			if (UWidget* LiveRoot = WeakTargetWidget.Get(); IsValid(LiveRoot))
+			{
+				FlagQueue.Add(LiveRoot);
+			}
+			for (const TWeakObjectPtr<UUserWidget>& WeakUW : FlaggedBlueprintWidgets)
+			{
+				if (UUserWidget* UW = WeakUW.Get(); IsValid(UW))
+				{
+					FlagQueue.Add(UW);
+				}
+			}
+			while (FlagQueue.Num() > 0)
+			{
+				UWidget* Cur = FlagQueue.Pop(EAllowShrinking::No);
+				if (!IsValid(Cur) || RestoredFlagSet.Contains(Cur)) continue;
+				RestoredFlagSet.Add(Cur);
+				const uint8* OrigPtr = SavedDesignerFlagsLookup.Find(Cur);
+				DesignerFlagsProp->SetPropertyValue_InContainer(Cur, OrigPtr ? *OrigPtr : static_cast<uint8>(0));
+				EnqueueWidgetChildren(Cur, FlagQueue, /*bIncludeDynamicEntries=*/true);
+			}
+			for (const TPair<TWeakObjectPtr<UWidget>, uint8>& SavedEntry : SavedDesignerFlags)
+			{
+				if (UWidget* W = SavedEntry.Key.Get(); IsValid(W) && !RestoredFlagSet.Contains(W))
+				{
+					RestoredFlagSet.Add(W);
+					DesignerFlagsProp->SetPropertyValue_InContainer(W, SavedEntry.Value);
+				}
+			}
+			for (UWidget* W : RestoredFlagSet)
+			{
+				if (IsValid(W) && !PreCachedWidgets.Contains(W))
+				{
+					// Must pass bReleaseChildren=true so UPanelWidget::ReleaseSlateResources nulls raw FSlot*
+					// pointers inside UCanvasPanelSlot / UVerticalBoxSlot / UWrapBoxSlot before SlateWidget frees them.
+					W->ReleaseSlateResources(true);
+				}
+			}
+		}
+	};
 #endif
-	TSharedRef<SWidget> SlateWidget = TargetWidget->TakeWidget();
+	TSharedRef<SWidget> SlateWidget = WidgetToRender->TakeWidget();
 #if WITH_EDITOR
 	if (FlaggedBlueprintWidgets.Num() > 0)
 	{
 		TSet<UWidget*> RestoredWidgets;
-		TArray<UUserWidget*> TreeQueue;
+		TArray<UWidget*> RestoreQueue;
 		for (const TWeakObjectPtr<UUserWidget>& WeakUW : FlaggedBlueprintWidgets)
 		{
 			if (UUserWidget* UW = WeakUW.Get(); IsValid(UW))
 			{
-				TreeQueue.Add(UW);
+				RestoreQueue.Add(UW);
 			}
 		}
 		auto RestoreRuntimeVisAndEnabled = [&](UWidget* W)
 		{
 			if (!IsValid(W) || RestoredWidgets.Contains(W)) return;
 			RestoredWidgets.Add(W);
-			const EVisibility RuntimeVis = UWidget::ConvertSerializedVisibilityToRuntime(W->GetVisibility());
-			const bool bRuntimeEnabled = W->GetIsEnabled();
+			// Read backing UPROPERTY Visibility & bIsEnabled directly — after TakeWidget(), GetVisibility() and
+			// GetIsEnabled() read SafeWidget's designer-forced Slate values (Widget.cpp:316-320, 408-416)!
+			PRAGMA_DISABLE_DEPRECATION_WARNINGS
+			EVisibility RuntimeVis = UWidget::ConvertSerializedVisibilityToRuntime(W->Visibility);
+			const bool bRuntimeEnabled = (W->bIsEnabled != 0);
+			PRAGMA_ENABLE_DEPRECATION_WARNINGS
+
+			// Collapse designer-only placeholder chrome emitted by empty UNamedSlot (NamedSlot.cpp:35-48)
+			// and unpopulated UNativeWidgetHost (NativeWidgetHost.cpp:54-68) under IsDesignTime().
+			if (UNamedSlot* NamedSlot = Cast<UNamedSlot>(W))
+			{
+				if (NamedSlot->GetChildrenCount() == 0 || !NamedSlot->GetContentSlot() || !NamedSlot->GetContentSlot()->Content)
+				{
+					RuntimeVis = EVisibility::Collapsed;
+				}
+			}
+			else if (UNativeWidgetHost* NativeHost = Cast<UNativeWidgetHost>(W))
+			{
+				if (!NativeHost->GetContent().IsValid())
+				{
+					RuntimeVis = EVisibility::Collapsed;
+				}
+			}
+
 			TSharedPtr<SWidget> Cached = W->GetCachedWidget();
 			if (Cached.IsValid())
 			{
@@ -1912,22 +2371,12 @@ FADOUmgHudOpticsReport UAgentDataOpticsSubsystem::RunUmgWidgetDataOptics(
 				Wrapped->SetEnabled(bRuntimeEnabled);
 			}
 		};
-		while (TreeQueue.Num() > 0)
+		while (RestoreQueue.Num() > 0)
 		{
-			UUserWidget* UW = TreeQueue.Pop(EAllowShrinking::No);
-			if (!IsValid(UW)) continue;
-			RestoreRuntimeVisAndEnabled(UW);
-			if (UW->WidgetTree)
-			{
-				UW->WidgetTree->ForEachWidget([&](UWidget* Child)
-				{
-					RestoreRuntimeVisAndEnabled(Child);
-					if (UUserWidget* NestedUW = Cast<UUserWidget>(Child); IsValid(NestedUW) && NestedUW != UW)
-					{
-						TreeQueue.Add(NestedUW);
-					}
-				});
-			}
+			UWidget* Cur = RestoreQueue.Pop(EAllowShrinking::No);
+			if (!IsValid(Cur) || RestoredWidgets.Contains(Cur)) continue;
+			RestoreRuntimeVisAndEnabled(Cur);
+			EnqueueWidgetChildren(Cur, RestoreQueue, /*bIncludeDynamicEntries=*/true);
 		}
 	}
 #endif
@@ -2029,6 +2478,12 @@ FADONiagaraVfxOpticsReport UAgentDataOpticsSubsystem::RunNiagaraVfxDataOptics(
 	const FString& OptionalDiagnosticStripPngPath)
 {
 	FADONiagaraVfxOpticsReport Out;
+	if (IsRejectedTemplateObject(VfxComponent))
+	{
+		Out.FailureCode = TEXT("VFX_CAPTURE_FAILED");
+		Out.SummaryLog = TEXT("[AgentDataOptics — NiagaraVfx] Rejected invalid or CDO/Blueprint template component.");
+		return Out;
+	}
 #if ADO_WITH_NIAGARA_VFX
 	const ADO_NS::FNiagaraVfxOpticsReport In = ADO_NS::RunNiagaraVfxDataOptics(
 		VfxComponent, Resolution, MaxAllowedBoundsSpanCm, MaxAllowedPeakHdrLuminance,
@@ -2063,6 +2518,13 @@ FADOMeshTopologyAuditReport UAgentDataOpticsSubsystem::AuditMeshOrGarmentTopolog
 	USkeletalMesh* OptionalCompanionHeadOrBodyMesh)
 {
 	FADOMeshTopologyAuditReport Out;
+	if (IsRejectedTemplateObject(TargetAsset))
+	{
+		Out.FailureCode = TEXT("TOPO_INVALID_INPUT");
+		Out.OverallGrade = TEXT("Invalid");
+		Out.SummaryLog = TEXT("[AgentDataOptics — TopologyAudit] Rejected invalid or CDO/Blueprint template target.");
+		return Out;
+	}
 #if ADO_WITH_TOPOLOGY_AUDIT
 	const ADO_NS::FMeshTopologyAuditReport In = ADO_NS::AuditMeshOrGarmentTopology(
 		TargetAsset,
@@ -2115,6 +2577,11 @@ FADOMeshTopologyAuditReport UAgentDataOpticsSubsystem::AuditMeshOrGarmentTopolog
 FADOAssetTopologyInspection UAgentDataOpticsSubsystem::InspectAssetTopology(UObject* TargetAsset)
 {
 	FADOAssetTopologyInspection Out;
+	if (IsRejectedTemplateObject(TargetAsset))
+	{
+		Out.SummaryLog = TEXT("[AgentDataOptics — AssetInspect] Rejected invalid or CDO/Blueprint template target.");
+		return Out;
+	}
 #if ADO_WITH_TOPOLOGY_AUDIT
 	const ADO_NS::FAssetTopologyInspection In = ADO_NS::InspectAssetTopology(TargetAsset);
 	Out.bValid = In.bValid;
@@ -2146,6 +2613,11 @@ FADODiagnosticViewsReport UAgentDataOpticsSubsystem::RenderAssetDiagnosticViews(
 	int32 Resolution)
 {
 	FADODiagnosticViewsReport Out;
+	if (IsRejectedTemplateObject(TargetAssetOrActor))
+	{
+		Out.SummaryLog = TEXT("[AgentDataOptics — DiagnosticViews] Rejected invalid or CDO/Blueprint template target.");
+		return Out;
+	}
 #if ADO_WITH_TOPOLOGY_AUDIT
 	const ADO_NS::FDiagnosticViewsReport In = ADO_NS::RenderAssetDiagnosticViews(TargetAssetOrActor, OutputDirectory, Resolution);
 	Out.bSuccess = In.bSuccess;
@@ -2175,6 +2647,12 @@ FADOGeometryCacheRmseReport UAgentDataOpticsSubsystem::CompareMeshToGeometryCach
 	const FString& OptionalDiagnosticStripPngPath)
 {
 	FADOGeometryCacheRmseReport Out;
+	if (IsRejectedTemplateObject(TargetComponent))
+	{
+		Out.FailureCode = TEXT("GEOCACHE_INVALID_INPUT");
+		Out.SummaryLog = TEXT("[AgentDataOptics — GeometryCacheRMSE] Rejected invalid or CDO/Blueprint template component.");
+		return Out;
+	}
 #if ADO_WITH_DEFORMATION_DIFF
 	const ADO_NS::FGeometryCacheRmseReport In = ADO_NS::CompareMeshToGeometryCacheOptics(
 		TargetComponent,
@@ -2226,6 +2704,12 @@ FADOSurfaceDeformationDiffReport UAgentDataOpticsSubsystem::CompareMeshSurfaceDe
 	const FString& OptionalDiagnosticStripPngPath)
 {
 	FADOSurfaceDeformationDiffReport Out;
+	if (IsRejectedTemplateObject(BaselineMeshOrComponent) || IsRejectedTemplateObject(DeformedMeshOrComponent))
+	{
+		Out.FailureCode = TEXT("DEFORM_INVALID_INPUT");
+		Out.SummaryLog = TEXT("[AgentDataOptics — SurfaceDeformationDiff] Rejected invalid or CDO/Blueprint template target.");
+		return Out;
+	}
 #if ADO_WITH_DEFORMATION_DIFF
 	const ADO_NS::FSurfaceDeformationDiffReport In = ADO_NS::CompareMeshSurfaceDeformationOptics(
 		BaselineMeshOrComponent,
@@ -2281,6 +2765,13 @@ FADOExternalLearnedOpticsReport UAgentDataOpticsSubsystem::RunExternalLearnedCha
 	}
 
 	const FString CleanRoiDir = CanonicalizeBridgePath(RoiDirectory, /*bIsDirectory=*/true);
+	if (RoiDirectory.TrimStartAndEnd().IsEmpty() || !IFileManager::Get().DirectoryExists(*CleanRoiDir))
+	{
+		Out.Status = TEXT("ERROR");
+		Out.bPassed = false;
+		Out.SummaryLog = FString::Printf(TEXT("[AgentDataOptics — Bridge] RoiDirectory is empty or does not exist: %s"), *CleanRoiDir);
+		return Out;
+	}
 	const FString OutDir = OutputDirectory.IsEmpty()
 		? CanonicalizeBridgePath(FPaths::Combine(CleanRoiDir, TEXT("learned_optics")), /*bIsDirectory=*/true)
 		: CanonicalizeBridgePath(OutputDirectory, /*bIsDirectory=*/true);

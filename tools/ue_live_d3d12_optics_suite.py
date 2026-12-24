@@ -139,8 +139,9 @@ def run_suite() -> None:
         # Spawn lighting so live D3D12 HDR/Lumen/BaseColor captures are cleanly illuminated
         # Note: UE Python unreal.Rotator positional order is (roll, pitch, yaw) — always use explicit kwargs!
         sun = actor_sub.spawn_actor_from_class(unreal.DirectionalLight, base + unreal.Vector(0.0, 0.0, 400.0), unreal.Rotator(roll=0.0, pitch=-45.0, yaw=35.0))
+        spawned.append(sun)
         sky = actor_sub.spawn_actor_from_class(unreal.SkyLight, base + unreal.Vector(0.0, 0.0, 450.0), unreal.Rotator(roll=0.0, pitch=0.0, yaw=0.0))
-        spawned.extend([sun, sky])
+        spawned.append(sky)
 
         # 2. Live D3D12 G-Buffer AOVs + 4-Panel Mesh Diagnostic Strip (clean non-WorldGrid BasicShapeMaterial)
         hero_sphere = _spawn_static_mesh(
@@ -150,6 +151,7 @@ def run_suite() -> None:
             unreal.Vector(1.0, 1.0, 1.0),
             "ADO_LiveGPU_Sphere",
         )
+        spawned.append(hero_sphere)
         basic_mat = unreal.EditorAssetLibrary.load_asset("/Engine/BasicShapes/BasicShapeMaterial.BasicShapeMaterial")
         if basic_mat is not None:
             mid_mat = hero_sphere.static_mesh_component.create_dynamic_material_instance(0, basic_mat)
@@ -162,10 +164,10 @@ def run_suite() -> None:
             unreal.Vector(1.0, 1.0, 1.0),
             "ADO_LiveGPU_WorldGridSphere",
         )
+        spawned.append(worldgrid_sphere)
         wg_mat = unreal.EditorAssetLibrary.load_asset("/Engine/EngineMaterials/WorldGridMaterial.WorldGridMaterial")
         if wg_mat is not None:
             worldgrid_sphere.static_mesh_component.set_material(0, wg_mat)
-        spawned.extend([hero_sphere, worldgrid_sphere])
         p_mesh = out_dir / "01_mesh_gbuffer_strip.png"
         mstamp = ado.run_mesh_data_optics(
             hero_sphere.static_mesh_component,
@@ -194,11 +196,15 @@ def run_suite() -> None:
         # Note: Cylinder endcaps sit at +-50*scaleZ; give snug/outer shells ~7.5mm radial + 6mm Z margin (~9.6mm corner < 14mm fitted bound).
         g_origin = base + unreal.Vector(600.0, 0.0, 100.0)
         body = _spawn_static_mesh(actor_sub, "/Engine/BasicShapes/Cylinder.Cylinder", g_origin, unreal.Vector(0.32, 0.24, 1.40), "ADO_Body")
+        spawned.append(body)
         snug = _spawn_static_mesh(actor_sub, "/Engine/BasicShapes/Cylinder.Cylinder", g_origin, unreal.Vector(0.335, 0.255, 1.412), "ADO_SnugGarment")
+        spawned.append(snug)
         floating = _spawn_static_mesh(actor_sub, "/Engine/BasicShapes/Cylinder.Cylinder", g_origin, unreal.Vector(0.60, 0.52, 1.44), "ADO_FloatingGarment")
+        spawned.append(floating)
         inner_tunic = _spawn_static_mesh(actor_sub, "/Engine/BasicShapes/Cylinder.Cylinder", g_origin, unreal.Vector(0.42, 0.34, 1.42), "ADO_InnerTunic")
+        spawned.append(inner_tunic)
         outer_coat = _spawn_static_mesh(actor_sub, "/Engine/BasicShapes/Cylinder.Cylinder", g_origin, unreal.Vector(0.435, 0.355, 1.432), "ADO_OuterCoat")
-        spawned.extend([body, snug, floating, inner_tunic, outer_coat])
+        spawned.append(outer_coat)
 
         p_snug = out_dir / "02a_garment_snug_cutaway.png"
         p_float = out_dir / "02b_garment_floating_cutaway.png"
@@ -265,8 +271,9 @@ def run_suite() -> None:
         )
         # 5c. Genuine transient coal-black (0.002) and blown-snow (0.98) PBR albedo traps
         coal_s = _spawn_static_mesh(actor_sub, "/Engine/BasicShapes/Sphere.Sphere", base + unreal.Vector(0.0, 900.0, 120.0), unreal.Vector(1.0, 1.0, 1.0), "ADO_CoalTrap")
+        spawned.append(coal_s)
         snow_s = _spawn_static_mesh(actor_sub, "/Engine/BasicShapes/Sphere.Sphere", base + unreal.Vector(0.0, 1250.0, 120.0), unreal.Vector(1.0, 1.0, 1.0), "ADO_SnowTrap")
-        spawned.extend([coal_s, snow_s])
+        spawned.append(snow_s)
         coal_mat = unreal.new_object(unreal.Material)
         c_const = unreal.MaterialEditingLibrary.create_material_expression(coal_mat, unreal.MaterialExpressionConstant3Vector, -250, 0)
         c_const.set_editor_property("constant", unreal.LinearColor(0.002, 0.002, 0.002, 1.0))
@@ -290,6 +297,7 @@ def run_suite() -> None:
         lg_origin = base + unreal.Vector(1400.0, 0.0, 0.0)
         cube_asset = unreal.EditorAssetLibrary.load_asset("/Engine/BasicShapes/Cube.Cube")
         ramp = actor_sub.spawn_actor_from_class(unreal.StaticMeshActor, lg_origin, unreal.Rotator(roll=0.0, pitch=25.0, yaw=0.0))
+        spawned.append(ramp)
         ramp.static_mesh_component.set_static_mesh(cube_asset)
         ramp.set_actor_scale3d(unreal.Vector(8.0, 6.0, 0.4))
         ramp.set_actor_label("ADO_SlopedRamp25")
@@ -297,21 +305,22 @@ def run_suite() -> None:
         ramp_fwd = ramp.get_actor_forward_vector()
 
         grounded = actor_sub.spawn_actor_from_class(unreal.StaticMeshActor, lg_origin + ramp_fwd * (-120.0) + ramp_up * 50.0, unreal.Rotator(roll=0.0, pitch=25.0, yaw=0.0))
+        spawned.append(grounded)
         grounded.static_mesh_component.set_static_mesh(cube_asset)
         grounded.set_actor_scale3d(unreal.Vector(0.6, 0.6, 0.6))
         grounded.set_actor_label("ADO_GroundedProp")
 
         floating_prop = actor_sub.spawn_actor_from_class(unreal.StaticMeshActor, lg_origin + ramp_up * 54.5, unreal.Rotator(roll=0.0, pitch=25.0, yaw=0.0))
+        spawned.append(floating_prop)
         floating_prop.static_mesh_component.set_static_mesh(cube_asset)
         floating_prop.set_actor_scale3d(unreal.Vector(0.6, 0.6, 0.6))
         floating_prop.set_actor_label("ADO_FloatingProp")
 
         sunk_prop = actor_sub.spawn_actor_from_class(unreal.StaticMeshActor, lg_origin + ramp_fwd * 120.0 + ramp_up * 45.0, unreal.Rotator(roll=0.0, pitch=25.0, yaw=0.0))
+        spawned.append(sunk_prop)
         sunk_prop.static_mesh_component.set_static_mesh(cube_asset)
         sunk_prop.set_actor_scale3d(unreal.Vector(0.6, 0.6, 0.6))
         sunk_prop.set_actor_label("ADO_SunkProp")
-
-        spawned.extend([ramp, grounded, floating_prop, sunk_prop])
         p_ground = out_dir / "05_level_grounding.png"
         grep_flush = ado.run_level_grounding_data_optics([grounded], 15.0, 25.0, 200.0, "")
         grep = ado.run_level_grounding_data_optics([grounded, floating_prop, sunk_prop], 15.0, 25.0, 200.0, p_ground.as_posix(), world)
@@ -560,8 +569,9 @@ def run_suite() -> None:
         # 11. Modular Seam Differential GPU Audit (+6 mm gap -> SEAM_GEOMETRY_CRACK + 4-panel Seam Diff PNG)
         s_origin = base + unreal.Vector(2800.0, 0.0, 100.0)
         s_a = _spawn_static_mesh(actor_sub, "/Engine/BasicShapes/Cylinder.Cylinder", s_origin, unreal.Vector(0.28, 0.28, 1.0), "ADO_SeamA")
+        spawned.append(s_a)
         s_b = _spawn_static_mesh(actor_sub, "/Engine/BasicShapes/Cylinder.Cylinder", s_origin + unreal.Vector(0.0, 0.0, 100.6), unreal.Vector(0.28, 0.28, 1.0), "ADO_SeamB")
-        spawned.extend([s_a, s_b])
+        spawned.append(s_b)
         p_seam = out_dir / "10_modular_seam_diff_gpu.png"
         srep = ado.run_modular_seam_differential_optics(s_a.static_mesh_component, s_b.static_mesh_component, 256, p_seam.as_posix(), False)
         if _png_ok(p_seam):
@@ -579,14 +589,15 @@ def run_suite() -> None:
         # 12. Attached Child-Actor Hierarchy MultiComponent (8-angle) & LumenLookdev (4-angle) Live GPU Test
         ca_origin = base + unreal.Vector(3400.0, 0.0, 100.0)
         ca_parent = _spawn_static_mesh(actor_sub, "/Engine/BasicShapes/Cylinder.Cylinder", ca_origin, unreal.Vector(0.32, 0.24, 1.40), "ADO_ChildHier_Parent")
+        spawned.append(ca_parent)
         ca_child = _spawn_static_mesh(actor_sub, "/Engine/BasicShapes/Cylinder.Cylinder", ca_origin + unreal.Vector(0.0, -14.0, 0.0), unreal.Vector(0.38, 0.30, 1.25), "ADO_ChildHier_Armor")
+        spawned.append(ca_child)
         if basic_mat is not None:
             for a_item in (ca_parent, ca_child):
                 mi = a_item.static_mesh_component.create_dynamic_material_instance(0, basic_mat)
                 if mi is not None:
                     mi.set_vector_parameter_value("Color", unreal.LinearColor(0.32, 0.35, 0.38, 1.0))
         ca_child.attach_to_actor(ca_parent, unreal.Name(), unreal.AttachmentRule.KEEP_WORLD, unreal.AttachmentRule.KEEP_WORLD, unreal.AttachmentRule.KEEP_WORLD, False)
-        spawned.extend([ca_child, ca_parent])
         p_child_mc = out_dir / "11_child_actor_multicomp.png"
         ca_mc = ado.run_actor_multi_component_data_optics(ca_parent, 256, True, p_child_mc.as_posix(), 25.0, 22.0)
         ca_look = ado.run_lumen_lookdev_data_optics(ca_parent, 256, 0.25, 0.25, 0.10, 0.20, "")
@@ -627,7 +638,9 @@ def run_suite() -> None:
         # 14. GPUComputeSim Niagara Emitter (AttributeReaderTrails) via FFXSystemInterface::Tick flush
         if not is_commandlet_mode:
             ns_trails = unreal.load_object(None, "/Niagara/DefaultAssets/Templates/Systems/AttributeReaderTrails.AttributeReaderTrails")
-            if ns_trails is not None:
+            if ns_trails is None:
+                record("14_niagara_gpu_compute_trails", False, "Required built-in Niagara template AttributeReaderTrails failed to load")
+            else:
                 na_tr = actor_sub.spawn_actor_from_class(unreal.NiagaraActor, base + unreal.Vector(0.0, -1300.0, 150.0), unreal.Rotator(0.0, 0.0, 0.0))
                 spawned.append(na_tr)
                 nc_tr = na_tr.niagara_component
@@ -641,9 +654,10 @@ def run_suite() -> None:
                     "14_niagara_gpu_compute_trails",
                     bool(vrep_tr.used_hardware_rhi)
                     and (not bool(vrep_tr.detected_nan_or_inf_pixels))
+                    and (not bool(vrep_tr.detected_bounds_explosion))
                     and vrep_tr.differential_active_pixel_count > 0
                     and _png_ok(p_tr),
-                    f"passed={vrep_tr.passed} diffPx={vrep_tr.differential_active_pixel_count} peakHdr={vrep_tr.peak_hdr_luminance:.2f} bounds={vrep_tr.bounds_span_cm:.1f}cm code={vrep_tr.failure_code}",
+                    f"passed={vrep_tr.passed} diffPx={vrep_tr.differential_active_pixel_count} peakHdr={vrep_tr.peak_hdr_luminance:.2f} bounds={vrep_tr.bounds_span_cm:.1f}cm exploded={vrep_tr.detected_bounds_explosion} code={vrep_tr.failure_code}",
                 )
 
     except Exception as exc:

@@ -161,7 +161,8 @@ def strip_cpp_comments(text: str) -> str:
             end = text.find("*/", i + 2)
             if end == -1:
                 break
-            out.append("\n" * text[i : end + 2].count("\n"))
+            nl_count = text[i : end + 2].count("\n")
+            out.append("\n" * nl_count if nl_count > 0 else " ")
             i = end + 2
             continue
         out.append(ch)
