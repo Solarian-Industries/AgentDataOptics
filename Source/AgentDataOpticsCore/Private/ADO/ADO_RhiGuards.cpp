@@ -25,6 +25,7 @@
 #include "Engine/Texture2D.h"
 #include "Engine/TextureRenderTarget2D.h"
 #include "EngineUtils.h"
+#include "GameFramework/Actor.h"
 #include "HAL/IConsoleManager.h"
 #include "HAL/PlatformProcess.h"
 #include "MaterialShared.h"
@@ -328,7 +329,48 @@ namespace ADO_NS
 		return true;
 	}
 
-	bool CheckComponentHasFallbackOrInvalidMaterial(UPrimitiveComponent* Comp)
+	void CollectActorHierarchyPrimitiveComponents(
+		AActor* RootActor,
+		TArray<UPrimitiveComponent*>& OutPrimitives,
+		bool bIncludeAttachedChildActors)
+	{
+		OutPrimitives.Reset();
+		if (!RootActor)
+		{
+			return;
+		}
+		TSet<UPrimitiveComponent*> Seen;
+		auto AppendActorPrims = [&](AActor* Act)
+		{
+			if (!Act) return;
+			TInlineComponentArray<UPrimitiveComponent*> ActorPrims(Act);
+			for (UPrimitiveComponent* P : ActorPrims)
+			{
+				if (P && !Seen.Contains(P))
+				{
+					Seen.Add(P);
+					OutPrimitives.Add(P);
+				}
+			}
+		};
+
+		AppendActorPrims(RootActor);
+		if (bIncludeAttachedChildActors)
+		{
+			TArray<AActor*> AttachedActors;
+			RootActor->GetAttachedActors(AttachedActors, /*bResetArray=*/false, /*bRecursivelyIncludeAttachedActors=*/true);
+			for (AActor* Child : AttachedActors)
+			{
+				if (!Child || Child == RootActor || Child->IsHidden()) continue;
+#if WITH_EDITOR
+				if (Child->IsHiddenEd()) continue;
+#endif
+				AppendActorPrims(Child);
+			}
+		}
+	}
+
+	bool CheckComponentHasFallbackOrInvalidMaterial(UPrimitiveComponent* Comp, bool bVerifyRuntimeShaderMap)
 	{
 		if (!Comp) return false;
 		const int32 NumMats = Comp->GetNumMaterials();
@@ -483,6 +525,26 @@ namespace ADO_NS
 #if ADO_WITH_GEOMETRY_COLLECTION
 				if (bIsGC && !BaseMat->GetUsageByFlag(MATUSAGE_GeometryCollections)) return true;
 #endif
+			}
+			// Optional runtime GPU shader-map completeness check (used after PrepareFrameForComponents):
+			// if compilation failed or left an incomplete shader map on hardware RHI, UE renders WorldGridMaterial fallback.
+			// Query the component's active World feature level (matches MaterialRenderProxy.cpp:871 for Preview Feature Level parity).
+			if (bVerifyRuntimeShaderMap && !GUsingNullRHI && GDynamicRHI != nullptr && FApp::CanEverRender())
+			{
+				EShaderPlatform QuerySP = GMaxRHIShaderPlatform;
+				if (const UWorld* CompWorld = Comp->GetWorld())
+				{
+					const EShaderPlatform WorldSP = GetFeatureLevelShaderPlatform(CompWorld->GetFeatureLevel());
+					if (WorldSP != SP_NumPlatforms)
+					{
+						QuerySP = WorldSP;
+					}
+				}
+				const FMaterialResource* MatRes = MatIf->GetMaterialResource(QuerySP);
+				if (!MatRes || !MatRes->IsGameThreadShaderMapComplete())
+				{
+					return true;
+				}
 			}
 		}
 		return false;
@@ -662,21 +724,36 @@ namespace ADO_NS
 				if (!PixelIsForeground[Idx]) continue;
 				++FgCount;
 				const FLinearColor& BC = BaseColorPixels[Idx];
-				const float Lum = LinearLuminance(BC);
+				auto IsNeutralGreyPixel = [](const FLinearColor& C, float& OutLum) -> bool
+				{
+					OutLum = LinearLuminance(C);
+					const float MaxV = FMath::Max3(C.R, C.G, C.B);
+					const float MinV = FMath::Min3(C.R, C.G, C.B);
+					return ((MaxV - MinV) < 0.035f) && (OutLum >= 0.06f && OutLum <= 0.62f);
+				};
+				float Lum = 0.0f;
+				const bool bNeutralGrey = IsNeutralGreyPixel(BC, Lum);
 				LumSum += Lum;
 				if (Lum < 0.015f) ++DarkCoalCount;
 				if (Lum > 0.85f) ++BlownWhiteCount;
-
-				const float MaxC = FMath::Max3(BC.R, BC.G, BC.B);
-				const float MinC = FMath::Min3(BC.R, BC.G, BC.B);
-				const bool bNeutralGrey = ((MaxC - MinC) < 0.035f) && (Lum >= 0.06f && Lum <= 0.62f);
 				if (bNeutralGrey) ++NeutralGreyCount;
 
 				if (x + 1 < ResW && PixelIsForeground[Idx + 1])
 				{
 					++CheckedPairs;
-					const float NextLum = LinearLuminance(BaseColorPixels[Idx + 1]);
-					if (bNeutralGrey && FMath::Abs(Lum - NextLum) > 0.06f && FMath::Abs(Lum - NextLum) < 0.42f)
+					float NextLum = 0.0f;
+					if (bNeutralGrey && IsNeutralGreyPixel(BaseColorPixels[Idx + 1], NextLum) &&
+						FMath::Abs(Lum - NextLum) > 0.06f && FMath::Abs(Lum - NextLum) < 0.42f)
+					{
+						++GreyStepPairs;
+					}
+				}
+				if (y + 1 < ResH && PixelIsForeground[Idx + ResW])
+				{
+					++CheckedPairs;
+					float DownLum = 0.0f;
+					if (bNeutralGrey && IsNeutralGreyPixel(BaseColorPixels[Idx + ResW], DownLum) &&
+						FMath::Abs(Lum - DownLum) > 0.06f && FMath::Abs(Lum - DownLum) < 0.42f)
 					{
 						++GreyStepPairs;
 					}
@@ -1834,68 +1911,110 @@ namespace ADO_NS
 	int32 ClassifyComponentLayerRank(UPrimitiveComponent* Comp)
 	{
 		if (!Comp) return 0;
-		const FString RawName = Comp->GetName();
-		const FString Name = RawName.ToLower();
-		TArray<FString> NameTokens;
-		RhiGuardsInternal::ExtractIdentifierTokens(RawName, NameTokens);
 
-		if (Name.Contains(TEXT("helmet")) || Name.Contains(TEXT("headgear")) ||
-			RhiGuardsInternal::HasAnyIdentifierToken(NameTokens, { TEXT("hood"), TEXT("hoods"), TEXT("plate"), TEXT("plates"), TEXT("breastplate"), TEXT("backplate") }) ||
-			Name.Contains(TEXT("armor")) || Name.Contains(TEXT("armour")) ||
-			Name.Contains(TEXT("pauldron")) || Name.Contains(TEXT("gauntlet")) || Name.Contains(TEXT("greave")) ||
-			Name.Contains(TEXT("bracer")) || Name.Contains(TEXT("vambrace")) || Name.Contains(TEXT("cuirass")) ||
-			Name.Contains(TEXT("belt")) || Name.Contains(TEXT("shield")))
+		auto ClassifyNameString = [](const FString& RawName) -> int32
 		{
-			return 3;
-		}
-		if (RhiGuardsInternal::HasAnyIdentifierToken(NameTokens, {
-				TEXT("bra"), TEXT("bras"), TEXT("bralette"), TEXT("under"), TEXT("underwear"), TEXT("undershirt"), TEXT("underlayer"),
-				TEXT("brief"), TEXT("briefs"), TEXT("panty"), TEXT("panties"),
-				TEXT("boxer"), TEXT("boxers"), TEXT("thong") }) ||
-			Name.Contains(TEXT("lingerie")) || Name.Contains(TEXT("bikini")))
+			if (RawName.IsEmpty()) return INDEX_NONE;
+			const FString Name = RawName.ToLower();
+			TArray<FString> NameTokens;
+			RhiGuardsInternal::ExtractIdentifierTokens(RawName, NameTokens);
+
+			if (Name.Contains(TEXT("helmet")) || Name.Contains(TEXT("headgear")) ||
+				RhiGuardsInternal::HasAnyIdentifierToken(NameTokens, { TEXT("hood"), TEXT("hoods"), TEXT("plate"), TEXT("plates"), TEXT("breastplate"), TEXT("backplate") }) ||
+				Name.Contains(TEXT("armor")) || Name.Contains(TEXT("armour")) ||
+				Name.Contains(TEXT("pauldron")) || Name.Contains(TEXT("gauntlet")) || Name.Contains(TEXT("greave")) ||
+				Name.Contains(TEXT("bracer")) || Name.Contains(TEXT("vambrace")) || Name.Contains(TEXT("cuirass")) ||
+				Name.Contains(TEXT("belt")) || Name.Contains(TEXT("shield")))
+			{
+				return 3;
+			}
+			if (RhiGuardsInternal::HasAnyIdentifierToken(NameTokens, {
+					TEXT("bra"), TEXT("bras"), TEXT("bralette"), TEXT("under"), TEXT("underwear"), TEXT("undershirt"), TEXT("underlayer"),
+					TEXT("brief"), TEXT("briefs"), TEXT("panty"), TEXT("panties"),
+					TEXT("boxer"), TEXT("boxers"), TEXT("thong") }) ||
+				Name.Contains(TEXT("lingerie")) || Name.Contains(TEXT("bikini")))
+			{
+				return 1;
+			}
+			if (Name.Contains(TEXT("shirt")) ||
+				RhiGuardsInternal::HasAnyIdentifierToken(NameTokens, { TEXT("top"), TEXT("tops"), TEXT("sock"), TEXT("socks"), TEXT("hat"), TEXT("hats") }) ||
+				Name.Contains(TEXT("dress")) || Name.Contains(TEXT("skirt")) || Name.Contains(TEXT("jacket")) ||
+				Name.Contains(TEXT("coat")) || Name.Contains(TEXT("outfit")) || Name.Contains(TEXT("garment")) ||
+				Name.Contains(TEXT("cloth")) || Name.Contains(TEXT("pants")) || Name.Contains(TEXT("shorts")) ||
+				Name.Contains(TEXT("corset")) || Name.Contains(TEXT("tunic")) || Name.Contains(TEXT("robe")) ||
+				Name.Contains(TEXT("suit")) || Name.Contains(TEXT("glove")) || Name.Contains(TEXT("boot")) ||
+				Name.Contains(TEXT("shoe")) || Name.Contains(TEXT("legging")) || Name.Contains(TEXT("tights")) ||
+				Name.Contains(TEXT("stocking")) || Name.Contains(TEXT("footwear")) || Name.Contains(TEXT("sleeve")) ||
+				Name.Contains(TEXT("warmer")) || Name.Contains(TEXT("armband")) || Name.Contains(TEXT("legwrap")) ||
+				Name.Contains(TEXT("handwrap")) || Name.Contains(TEXT("headband")) || Name.Contains(TEXT("necklace")) ||
+				Name.Contains(TEXT("choker")) || Name.Contains(TEXT("scarf")) || Name.Contains(TEXT("cape")) ||
+				Name.Contains(TEXT("cloak")) || Name.Contains(TEXT("mantle")) || Name.Contains(TEXT("vest")) ||
+				Name.Contains(TEXT("hoodie")) || Name.Contains(TEXT("sweater")) || Name.Contains(TEXT("jeans")) ||
+				Name.Contains(TEXT("trouser")) || Name.Contains(TEXT("beanie")) || Name.Contains(TEXT("mask")) ||
+				Name.Contains(TEXT("glasses")) || Name.Contains(TEXT("bodice")) || Name.Contains(TEXT("gown")) ||
+				Name.Contains(TEXT("tabard")) || Name.Contains(TEXT("chemise")) || Name.Contains(TEXT("doublet")) ||
+				Name.Contains(TEXT("apron")) || Name.Contains(TEXT("kilt")) || Name.Contains(TEXT("shawl")) ||
+				Name.Contains(TEXT("blouse")) || Name.Contains(TEXT("cardigan")) || Name.Contains(TEXT("poncho")) ||
+				Name.Contains(TEXT("kimono")) || Name.Contains(TEXT("sarong")) || Name.Contains(TEXT("leotard")) ||
+				Name.Contains(TEXT("jumpsuit")) || Name.Contains(TEXT("overalls")))
+			{
+				return 2;
+			}
+			// Match modular body-part skin & interior anatomy followers (Head/Face/Eyes/Teeth/Tongue/etc.) on whole
+			// identifier/CamelCase tokens only so outer garments (Leggings, Armour, Armband, Charm) never misclassify as skin
+			// and interior MetaHuman anatomy followers never misclassify as outer garments via LeaderPose fallback.
+			if (RhiGuardsInternal::HasAnyIdentifierToken(NameTokens, {
+				TEXT("body"), TEXT("head"), TEXT("face"), TEXT("neck"),
+				TEXT("hand"), TEXT("hands"), TEXT("arm"), TEXT("arms"),
+				TEXT("forearm"), TEXT("forearms"), TEXT("torso"), TEXT("chest"),
+				TEXT("leg"), TEXT("legs"), TEXT("thigh"), TEXT("thighs"),
+				TEXT("feet"), TEXT("foot"), TEXT("skin"), TEXT("nude"), TEXT("flesh"),
+				TEXT("eye"), TEXT("eyes"), TEXT("eyelash"), TEXT("eyelashes"),
+				TEXT("eyebrow"), TEXT("eyebrows"), TEXT("teeth"), TEXT("tooth"),
+				TEXT("tongue"), TEXT("cartilage"), TEXT("scalp"), TEXT("pelvis"),
+				TEXT("saliva"), TEXT("tearline"), TEXT("caruncle"), TEXT("lacrimal") }))
+			{
+				return 0;
+			}
+			return INDEX_NONE;
+		};
+
+		// Priority 1: Explicit component name (preserves multi-component single-actor hierarchy overrides)
+		const int32 CompRank = ClassifyNameString(Comp->GetName());
+		if (CompRank != INDEX_NONE) return CompRank;
+
+		// Priority 2: Underlying mesh asset name (e.g. SKM_StoneGolem_ChestArmor / SM_Helmet on StaticMeshActor/SkeletalMeshActor)
+		if (const USkinnedMeshComponent* Skinned = Cast<USkinnedMeshComponent>(Comp))
 		{
-			return 1;
+			if (const USkinnedAsset* SkAsset = Skinned->GetSkinnedAsset())
+			{
+				const int32 AssetRank = ClassifyNameString(SkAsset->GetName());
+				if (AssetRank != INDEX_NONE) return AssetRank;
+			}
 		}
-		if (Name.Contains(TEXT("shirt")) ||
-			RhiGuardsInternal::HasAnyIdentifierToken(NameTokens, { TEXT("top"), TEXT("tops"), TEXT("sock"), TEXT("socks"), TEXT("hat"), TEXT("hats") }) ||
-			Name.Contains(TEXT("dress")) || Name.Contains(TEXT("skirt")) || Name.Contains(TEXT("jacket")) ||
-			Name.Contains(TEXT("coat")) || Name.Contains(TEXT("outfit")) || Name.Contains(TEXT("garment")) ||
-			Name.Contains(TEXT("cloth")) || Name.Contains(TEXT("pants")) || Name.Contains(TEXT("shorts")) ||
-			Name.Contains(TEXT("corset")) || Name.Contains(TEXT("tunic")) || Name.Contains(TEXT("robe")) ||
-			Name.Contains(TEXT("suit")) || Name.Contains(TEXT("glove")) || Name.Contains(TEXT("boot")) ||
-			Name.Contains(TEXT("shoe")) || Name.Contains(TEXT("legging")) || Name.Contains(TEXT("tights")) ||
-			Name.Contains(TEXT("stocking")) || Name.Contains(TEXT("footwear")) || Name.Contains(TEXT("sleeve")) ||
-			Name.Contains(TEXT("warmer")) || Name.Contains(TEXT("armband")) || Name.Contains(TEXT("legwrap")) ||
-			Name.Contains(TEXT("handwrap")) || Name.Contains(TEXT("headband")) || Name.Contains(TEXT("necklace")) ||
-			Name.Contains(TEXT("choker")) || Name.Contains(TEXT("scarf")) || Name.Contains(TEXT("cape")) ||
-			Name.Contains(TEXT("cloak")) || Name.Contains(TEXT("mantle")) || Name.Contains(TEXT("vest")) ||
-			Name.Contains(TEXT("hoodie")) || Name.Contains(TEXT("sweater")) || Name.Contains(TEXT("jeans")) ||
-			Name.Contains(TEXT("trouser")) || Name.Contains(TEXT("beanie")) || Name.Contains(TEXT("mask")) ||
-			Name.Contains(TEXT("glasses")) || Name.Contains(TEXT("bodice")) || Name.Contains(TEXT("gown")) ||
-			Name.Contains(TEXT("tabard")) || Name.Contains(TEXT("chemise")) || Name.Contains(TEXT("doublet")) ||
-			Name.Contains(TEXT("apron")) || Name.Contains(TEXT("kilt")) || Name.Contains(TEXT("shawl")) ||
-			Name.Contains(TEXT("blouse")) || Name.Contains(TEXT("cardigan")) || Name.Contains(TEXT("poncho")) ||
-			Name.Contains(TEXT("kimono")) || Name.Contains(TEXT("sarong")) || Name.Contains(TEXT("leotard")) ||
-			Name.Contains(TEXT("jumpsuit")) || Name.Contains(TEXT("overalls")))
+		else if (const UStaticMeshComponent* StaticC = Cast<UStaticMeshComponent>(Comp))
 		{
-			return 2;
+			if (const UStaticMesh* SM = StaticC->GetStaticMesh())
+			{
+				const int32 AssetRank = ClassifyNameString(SM->GetName());
+				if (AssetRank != INDEX_NONE) return AssetRank;
+			}
 		}
-		// Match modular body-part skin & interior anatomy followers (Head/Face/Eyes/Teeth/Tongue/etc.) on whole
-		// identifier/CamelCase tokens only so outer garments (Leggings, Armour, Armband, Charm) never misclassify as skin
-		// and interior MetaHuman anatomy followers never misclassify as outer garments via LeaderPose fallback.
-		if (RhiGuardsInternal::HasAnyIdentifierToken(NameTokens, {
-			TEXT("body"), TEXT("head"), TEXT("face"), TEXT("neck"),
-			TEXT("hand"), TEXT("hands"), TEXT("arm"), TEXT("arms"),
-			TEXT("forearm"), TEXT("forearms"), TEXT("torso"), TEXT("chest"),
-			TEXT("leg"), TEXT("legs"), TEXT("thigh"), TEXT("thighs"),
-			TEXT("feet"), TEXT("foot"), TEXT("skin"), TEXT("nude"), TEXT("flesh"),
-			TEXT("eye"), TEXT("eyes"), TEXT("eyelash"), TEXT("eyelashes"),
-			TEXT("eyebrow"), TEXT("eyebrows"), TEXT("teeth"), TEXT("tooth"),
-			TEXT("tongue"), TEXT("cartilage"), TEXT("scalp"), TEXT("pelvis"),
-			TEXT("saliva"), TEXT("tearline"), TEXT("caruncle"), TEXT("lacrimal") }))
+
+		// Priority 3: Attached child actor label/name ONLY (e.g. StaticMeshActor/SkeletalMeshActor modular child
+		// attachments whose default component name is generic "StaticMeshComponent0" / "SkeletalMeshComponent0").
+		// Never classify a root multi-component actor's components from the root actor's own name (e.g. "BP_ArmorKnight"
+		// would falsely promote base CharacterMesh0 to rank 3, or "BP_FemaleBody" would demote LeaderPose garments to rank 0!).
+		if (AActor* Owner = Comp->GetOwner(); Owner && Owner->GetAttachParentActor() != nullptr)
 		{
-			return 0;
+#if WITH_EDITOR
+			const int32 LabelRank = ClassifyNameString(Owner->GetActorLabel());
+			if (LabelRank != INDEX_NONE) return LabelRank;
+#endif
+			const int32 OwnerRank = ClassifyNameString(Owner->GetName());
+			if (OwnerRank != INDEX_NONE) return OwnerRank;
 		}
+
 		if (USkinnedMeshComponent* Skinned = Cast<USkinnedMeshComponent>(Comp))
 		{
 			if (Skinned->LeaderPoseComponent.IsValid()) return 2;
@@ -2445,8 +2564,12 @@ namespace ADO_NS
 			}
 		}
 
+#if WITH_EDITOR
+		TSet<UMaterialInterface*> UniqueMaterials;
+#endif
 		for (UPrimitiveComponent* Prim : Components)
 		{
+			if (!Prim) continue;
 			if (USkinnedMeshComponent* Skinned = Cast<USkinnedMeshComponent>(Prim))
 			{
 				EnsureComponentSkinCacheReady(Skinned);
@@ -2455,11 +2578,28 @@ namespace ADO_NS
 				// Mark every prepared skinned component as needing a fresh GPU dispatch before VRAM readback!
 				PendingGpuSkinDispatchComps.Add(Skinned);
 			}
+#if WITH_EDITOR
+			const int32 NumMats = Prim->GetNumMaterials();
+			for (int32 MatIdx = 0; MatIdx < NumMats; ++MatIdx)
+			{
+				if (UMaterialInterface* MatIf = Prim->GetMaterial(MatIdx))
+				{
+					UniqueMaterials.Add(MatIf);
+				}
+			}
+#endif
 		}
-		World->SendAllEndOfFrameUpdates();
-		FlushRenderingCommands();
+#if WITH_EDITOR
+		// Synchronously submit and finish any pending on-demand shaders BEFORE SendAllEndOfFrameUpdates()
+		// so freshly loaded materials never render WorldGridMaterial fallback on View 0 (MaterialInterface.cpp:2622).
+		for (UMaterialInterface* MatIf : UniqueMaterials)
+		{
+			MatIf->EnsureIsComplete();
+		}
+#endif
 		FAssetCompilingManager::Get().FinishAllCompilation();
 		PipelineStateCache::WaitForAllTasks();
+		World->SendAllEndOfFrameUpdates();
 		FlushRenderingCommands();
 	}
 
@@ -2683,7 +2823,40 @@ namespace ADO_NS
 			return RTRes->ReadLinearColorPixels(Dst, RawFloatFlags) && Dst.Num() == Resolution * Resolution;
 		};
 
-		bool bOk = CapturePass(ESceneCaptureSource::SCS_SceneDepth, OutFrame.DepthPixels);
+		bool bOk = false;
+		bool bAlreadyCapturedHdrFromColorDepth = false;
+		if (bEnableHairStrands)
+		{
+			// UE 5.9 SceneRendering.cpp:3502 selects ERendererOutput::DepthPrepassOnly for SCS_SceneDepth, causing
+			// DeferredShadingRenderer.cpp:2297 to skip HairStrands composition (RendererOutput != FinalSceneColor).
+			// SCS_SceneColorSceneDepth runs FinalSceneColor (SceneCapturePixelShader.usf:46) and outputs
+			// RGB=SceneColorHDR, A=SceneDepth WITH composited HairStrands in a single pass!
+			TArray<FLinearColor> ColorAndDepth;
+			bOk = CapturePass(ESceneCaptureSource::SCS_SceneColorSceneDepth, ColorAndDepth);
+			if (bOk)
+			{
+				const int32 NumPx = ColorAndDepth.Num();
+				OutFrame.DepthPixels.SetNumUninitialized(NumPx);
+				if (bCaptureHdrColor)
+				{
+					OutFrame.HdrColorPixels.SetNumUninitialized(NumPx);
+					bAlreadyCapturedHdrFromColorDepth = true;
+				}
+				for (int32 i = 0; i < NumPx; ++i)
+				{
+					const FLinearColor& CD = ColorAndDepth[i];
+					OutFrame.DepthPixels[i] = FLinearColor(CD.A, 0.0f, 0.0f, 0.0f);
+					if (bCaptureHdrColor)
+					{
+						OutFrame.HdrColorPixels[i] = FLinearColor(CD.R, CD.G, CD.B, 1.0f);
+					}
+				}
+			}
+		}
+		else
+		{
+			bOk = CapturePass(ESceneCaptureSource::SCS_SceneDepth, OutFrame.DepthPixels);
+		}
 		if (bOk && bOrthographic && ActiveOrthoFar > 0.0f)
 		{
 			// UE 5.9 FReversedZOrthoMatrix maps cleared background DeviceZ=0 to ActiveOrthoFar;
@@ -2718,7 +2891,7 @@ namespace ADO_NS
 		{
 			bOk = CapturePass(ESceneCaptureSource::SCS_BaseColor, OutFrame.BaseColorPixels);
 		}
-		if (bOk && bCaptureHdrColor)
+		if (bOk && bCaptureHdrColor && !bAlreadyCapturedHdrFromColorDepth)
 		{
 			bOk = CapturePass(ESceneCaptureSource::SCS_SceneColorHDR, OutFrame.HdrColorPixels);
 		}
@@ -2732,23 +2905,26 @@ namespace ADO_NS
 		const FRotator& CamRot,
 		bool bOrthographic,
 		float OrthoWidthOrFov,
-		int32 WarmupTicks)
+		int32 WarmupTicks,
+		bool bEnableHairStrands)
 	{
 		if (!HasHardwareRhi()) return;
 
 		TArray<UPrimitiveComponent*> ExpandedComps;
 		ExpandShowOnlyComponentsForGeometryCollections(World, ShowOnlyComps, ExpandedComps);
 
+		const bool PrevHair = CaptureComp->ShowFlags.Hair != 0;
 		const uint32 ShowFlagsKey = (CaptureComp->ShowFlags.SubsurfaceScattering ? 1u : 0u) |
 			(CaptureComp->ShowFlags.ContactShadows ? 2u : 0u) |
 			(CaptureComp->ShowFlags.Specular ? 4u : 0u) |
-			(CaptureComp->ShowFlags.Hair ? 8u : 0u);
+			(bEnableHairStrands ? 8u : 0u);
 		const float SafeOrthoOrFov = bOrthographic ? FMath::Max(OrthoWidthOrFov, 2.0f) : FMath::Clamp(OrthoWidthOrFov, 10.0f, 85.0f);
 		MarkCameraCutIfViewChanged(ExpandedComps, CamLoc, CamRot, bOrthographic, SafeOrthoOrFov, ShowFlagsKey);
 		CaptureComp->ProjectionType = bOrthographic ? ECameraProjectionMode::Orthographic : ECameraProjectionMode::Perspective;
 		if (bOrthographic) CaptureComp->OrthoWidth = SafeOrthoOrFov;
 		else CaptureComp->FOVAngle = SafeOrthoOrFov;
 		CaptureComp->MaxViewDistanceOverride = -1.0f;
+		CaptureComp->ShowFlags.SetHair(bEnableHairStrands);
 		CaptureComp->SetWorldLocationAndRotation(CamLoc, CamRot);
 		CaptureComp->PrimitiveRenderMode = ESceneCapturePrimitiveRenderMode::PRM_UseShowOnlyList;
 		CaptureComp->ClearShowOnlyComponents();
@@ -2764,6 +2940,7 @@ namespace ADO_NS
 			CaptureComp->CaptureScene();
 			FlushRenderingCommands();
 		}
+		CaptureComp->ShowFlags.SetHair(PrevHair);
 	}
 
 	bool FCaptureSession::CaptureHdrPassWithShowFlags(

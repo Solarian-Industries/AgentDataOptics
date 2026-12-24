@@ -976,7 +976,8 @@ namespace ADO_NS
 			Stamp.GbufferBaseColorBlownWhiteRatio = BCStats.BlownWhiteRatio;
 			Stamp.GbufferHdrClippedPixelRatio = BCStats.HdrClippedRatio;
 			Stamp.GbufferFallbackCheckerboardScore = BCStats.CheckerboardScore;
-			Stamp.bGbufferFallbackMaterialDetected = BCStats.bFallbackDetected;
+			Stamp.bGbufferFallbackMaterialDetected = BCStats.bFallbackDetected ||
+				CheckComponentHasFallbackOrInvalidMaterial(TargetComponent, Session.HasHardwareRhi());
 
 			if (bWantStrip)
 			{
@@ -1344,17 +1345,22 @@ namespace ADO_NS
 		TArray<TWeakObjectPtr<USkeletalMeshComponent>> SiblingSkelComps;
 		if (AActor* OwnerActor = TargetComponent->GetOwner())
 		{
-			TInlineComponentArray<USkinnedMeshComponent*> AllSkinned(OwnerActor);
-			for (USkinnedMeshComponent* Skinned : AllSkinned)
+			TArray<UPrimitiveComponent*> HierarchyPrims;
+			CollectActorHierarchyPrimitiveComponents(OwnerActor, HierarchyPrims, /*bIncludeAttachedChildActors=*/true);
+			for (UPrimitiveComponent* Prim : HierarchyPrims)
 			{
+				USkinnedMeshComponent* Skinned = Cast<USkinnedMeshComponent>(Prim);
 				if (!Skinned || Skinned == TargetComponent || Skinned == AnimDriver || Skinned->ComponentHasTag(TEXT("PP_Internal_IKRetargetSource"))) continue;
 				if (Skinned->LeaderPoseComponent.Get() == TargetComponent || Skinned->LeaderPoseComponent.Get() == AnimDriver)
 				{
 					FollowerSkinnedComps.Add(Skinned);
 				}
-				else if (USkeletalMeshComponent* SibSkel = Cast<USkeletalMeshComponent>(Skinned))
+				else if (Skinned->GetOwner() == OwnerActor)
 				{
-					SiblingSkelComps.Add(SibSkel);
+					if (USkeletalMeshComponent* SibSkel = Cast<USkeletalMeshComponent>(Skinned))
+					{
+						SiblingSkelComps.Add(SibSkel);
+					}
 				}
 			}
 		}
@@ -1363,6 +1369,8 @@ namespace ADO_NS
 		const FSingleAnimationPlayData PrevAnimData = AnimDriver->AnimationData;
 		const bool bPrevDriverEnableAnim = AnimDriver->bEnableAnimation;
 		const bool bPrevTargetEnableAnim = TargetComponent->bEnableAnimation;
+		const bool bPrevDriverSuppressNotifies = static_cast<bool>(AnimDriver->bSuppressNotifyEventDispatch);
+		const bool bPrevTargetSuppressNotifies = static_cast<bool>(TargetComponent->bSuppressNotifyEventDispatch);
 		const bool bPrevDriverUpdateInEditor = AnimDriver->GetUpdateAnimationInEditor();
 		const bool bPrevTargetUpdateInEditor = TargetComponent->GetUpdateAnimationInEditor();
 		const bool bPrevTargetClothInEditor = TargetComponent->GetUpdateClothInEditor();
@@ -1380,6 +1388,7 @@ namespace ADO_NS
 		{
 			TWeakObjectPtr<USkeletalMeshComponent> Comp;
 			bool bUpdateClothInEditor = false;
+			bool bSuppressNotifies = false;
 			EVisibilityBasedAnimTickOption VisTickOption = EVisibilityBasedAnimTickOption::AlwaysTickPoseAndRefreshBones;
 			bool bWaitForParallelClothTask = false;
 			bool bCreatedTempClothActors = false;
@@ -1393,6 +1402,7 @@ namespace ADO_NS
 				FSavedSibClothState State;
 				State.Comp = SibWeak;
 				State.bUpdateClothInEditor = Sib->GetUpdateClothInEditor();
+				State.bSuppressNotifies = static_cast<bool>(Sib->bSuppressNotifyEventDispatch);
 				State.VisTickOption = Sib->VisibilityBasedAnimTickOption;
 				State.bWaitForParallelClothTask = Sib->bWaitForParallelClothTask;
 				SavedSibClothStates.Add(State);
@@ -1450,6 +1460,7 @@ namespace ADO_NS
 				Driver->FinalizeBoneTransform();
 				Driver->MarkRenderTransformDirty();
 				Driver->MarkRenderDynamicDataDirty();
+				Driver->bSuppressNotifyEventDispatch = bPrevDriverSuppressNotifies;
 				Driver->bEnableAnimation = bPrevDriverEnableAnim;
 			}
 			if (Target)
@@ -1464,6 +1475,7 @@ namespace ADO_NS
 					Target->FinalizeBoneTransform();
 					Target->MarkRenderTransformDirty();
 					Target->MarkRenderDynamicDataDirty();
+					Target->bSuppressNotifyEventDispatch = bPrevTargetSuppressNotifies;
 					Target->bEnableAnimation = bPrevTargetEnableAnim;
 				}
 				Target->SetUpdateClothInEditor(bPrevTargetClothInEditor);
@@ -1505,6 +1517,7 @@ namespace ADO_NS
 						Sib->MarkRenderTransformDirty();
 						Sib->MarkRenderDynamicDataDirty();
 					}
+					Sib->bSuppressNotifyEventDispatch = Saved.bSuppressNotifies;
 				}
 			}
 			if (UWorld* RestoreWorld = WeakTargetWorld.Get())
@@ -1512,6 +1525,18 @@ namespace ADO_NS
 				RestoreWorld->SendAllEndOfFrameUpdates();
 			}
 		};
+
+		// Suppress AnimNotify dispatch (VFX/Audio/Gameplay notifies) during read-only diagnostic scrubbing
+		// so animations like Ability_Dash never leak permanent ParticleSystemComponents onto the audited actor!
+		AnimDriver->bSuppressNotifyEventDispatch = true;
+		TargetComponent->bSuppressNotifyEventDispatch = true;
+		for (const TWeakObjectPtr<USkeletalMeshComponent>& SibWeak : SiblingSkelComps)
+		{
+			if (USkeletalMeshComponent* Sib = SibWeak.Get())
+			{
+				Sib->bSuppressNotifyEventDispatch = true;
+			}
+		}
 
 		// Synchronously enable bEnableAnimation (SetEnableAnimation(true) defers via FTSTicker on registered components;
 		// UE 5.9 SetAnimationMode/SetAnimation/SetPosition/TickAnimation/RefreshBoneTransforms all early-return when false).

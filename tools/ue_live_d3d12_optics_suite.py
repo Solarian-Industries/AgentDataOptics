@@ -576,6 +576,76 @@ def run_suite() -> None:
             f"hwRHI={srep.used_hardware_rhi} primary={srep.primary_seam_cause} gapP95={srep.vram_position_gap_p95_mm:.2f}mm cs={srep.contact_shadow_contribution_p95:.3f} png={_png_ok(p_seam)}",
         )
 
+        # 12. Attached Child-Actor Hierarchy MultiComponent (8-angle) & LumenLookdev (4-angle) Live GPU Test
+        ca_origin = base + unreal.Vector(3400.0, 0.0, 100.0)
+        ca_parent = _spawn_static_mesh(actor_sub, "/Engine/BasicShapes/Cylinder.Cylinder", ca_origin, unreal.Vector(0.32, 0.24, 1.40), "ADO_ChildHier_Parent")
+        ca_child = _spawn_static_mesh(actor_sub, "/Engine/BasicShapes/Cylinder.Cylinder", ca_origin + unreal.Vector(0.0, -14.0, 0.0), unreal.Vector(0.38, 0.30, 1.25), "ADO_ChildHier_Armor")
+        if basic_mat is not None:
+            for a_item in (ca_parent, ca_child):
+                mi = a_item.static_mesh_component.create_dynamic_material_instance(0, basic_mat)
+                if mi is not None:
+                    mi.set_vector_parameter_value("Color", unreal.LinearColor(0.32, 0.35, 0.38, 1.0))
+        ca_child.attach_to_actor(ca_parent, unreal.Name(), unreal.AttachmentRule.KEEP_WORLD, unreal.AttachmentRule.KEEP_WORLD, unreal.AttachmentRule.KEEP_WORLD, False)
+        spawned.extend([ca_child, ca_parent])
+        p_child_mc = out_dir / "11_child_actor_multicomp.png"
+        ca_mc = ado.run_actor_multi_component_data_optics(ca_parent, 256, True, p_child_mc.as_posix(), 25.0, 22.0)
+        ca_look = ado.run_lumen_lookdev_data_optics(ca_parent, 256, 0.25, 0.25, 0.10, 0.20, "")
+        if _png_ok(p_child_mc):
+            generated_pngs.append(str(p_child_mc))
+        record(
+            "12_attached_child_actor_hierarchy_gpu",
+            bool(ca_mc.used_hardware_rhi)
+            and ca_mc.visible_component_count == 2
+            and ca_mc.evaluated_view_count == 8
+            and (ca_mc.total_poke_through_pixels > 0 or ca_mc.total_hovering_floating_pixels > 0)
+            and bool(ca_look.passed)
+            and ca_look.evaluated_view_count == 4
+            and _png_ok(p_child_mc),
+            f"visComps={ca_mc.visible_component_count} views={ca_mc.evaluated_view_count} poke={ca_mc.total_poke_through_pixels} hover={ca_mc.total_hovering_floating_pixels} lookdevPassed={ca_look.passed}",
+        )
+
+        # 13. Fresh Transient Material Analytical Calibration (PrepareFrameForComponents EnsureIsComplete before View 0!)
+        fresh_s = _spawn_static_mesh(actor_sub, "/Engine/BasicShapes/Sphere.Sphere", base + unreal.Vector(0.0, 1600.0, 120.0), unreal.Vector(1.0, 1.0, 1.0), "ADO_FreshTransientMatSphere")
+        spawned.append(fresh_s)
+        fresh_mat = unreal.new_object(unreal.Material)
+        f_const = unreal.MaterialEditingLibrary.create_material_expression(fresh_mat, unreal.MaterialExpressionConstant3Vector, -250, 0)
+        # Analytical linear luminance = 0.2126*0.40 + 0.7152*0.20 + 0.0722*0.10 = 0.2353
+        f_const.set_editor_property("constant", unreal.LinearColor(0.40, 0.20, 0.10, 1.0))
+        unreal.MaterialEditingLibrary.connect_material_property(f_const, "", unreal.MaterialProperty.MP_BASE_COLOR)
+        unreal.MaterialEditingLibrary.recompile_material(fresh_mat)
+        fresh_s.static_mesh_component.set_material(0, fresh_mat)
+        lrep_fresh = ado.run_lumen_lookdev_data_optics(fresh_s, 256, 0.20, 0.15, 0.10, 0.25, "")
+        record(
+            "13_fresh_material_compile_calibration",
+            bool(lrep_fresh.used_hardware_rhi)
+            and bool(lrep_fresh.passed)
+            and (not bool(lrep_fresh.fallback_material_detected))
+            and (0.16 <= lrep_fresh.mean_base_color_luminance <= 0.30),
+            f"passed={lrep_fresh.passed} fallback={lrep_fresh.fallback_material_detected} meanLum={lrep_fresh.mean_base_color_luminance:.4f} (expected ~0.2353) code={lrep_fresh.failure_code}",
+        )
+
+        # 14. GPUComputeSim Niagara Emitter (AttributeReaderTrails) via FFXSystemInterface::Tick flush
+        if not is_commandlet_mode:
+            ns_trails = unreal.load_object(None, "/Niagara/DefaultAssets/Templates/Systems/AttributeReaderTrails.AttributeReaderTrails")
+            if ns_trails is not None:
+                na_tr = actor_sub.spawn_actor_from_class(unreal.NiagaraActor, base + unreal.Vector(0.0, -1300.0, 150.0), unreal.Rotator(0.0, 0.0, 0.0))
+                spawned.append(na_tr)
+                nc_tr = na_tr.niagara_component
+                nc_tr.set_asset(ns_trails, True)
+                nc_tr.activate(True)
+                p_tr = out_dir / "12_niagara_gpu_trails.png"
+                vrep_tr = ado.run_niagara_vfx_data_optics(nc_tr, 256, 5000.0, 80.0, 0.35, p_tr.as_posix())
+                if _png_ok(p_tr):
+                    generated_pngs.append(str(p_tr))
+                record(
+                    "14_niagara_gpu_compute_trails",
+                    bool(vrep_tr.used_hardware_rhi)
+                    and (not bool(vrep_tr.detected_nan_or_inf_pixels))
+                    and vrep_tr.differential_active_pixel_count > 0
+                    and _png_ok(p_tr),
+                    f"passed={vrep_tr.passed} diffPx={vrep_tr.differential_active_pixel_count} peakHdr={vrep_tr.peak_hdr_luminance:.2f} bounds={vrep_tr.bounds_span_cm:.1f}cm code={vrep_tr.failure_code}",
+                )
+
     except Exception as exc:
         record("unhandled_exception", False, f"{type(exc).__name__}: {exc}\n{traceback.format_exc()}")
     finally:

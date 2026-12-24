@@ -234,8 +234,18 @@ namespace ADO_NS
 		const float SafeMaxSearchCm = FMath::Clamp(MaxLayerSearchDepthCm, 3.5f, 80.0f);
 		const float SafeHoverThresholdMm = FMath::Clamp(HoverAlertThresholdMm, 4.0f, 150.0f);
 
+		auto FormatCompLabel = [TargetActor](const UPrimitiveComponent* Prim) -> FString
+		{
+			if (!Prim) return FString();
+			return (Prim->GetOwner() && Prim->GetOwner() != TargetActor)
+				? FString::Printf(TEXT("%s.%s"), *Prim->GetOwner()->GetName(), *Prim->GetName())
+				: Prim->GetName();
+		};
+
 		TArray<UPrimitiveComponent*> VisibleComps;
-		TInlineComponentArray<UPrimitiveComponent*> AllPrims(TargetActor);
+		TArray<UPrimitiveComponent*> FallbackCheckComps;
+		TArray<UPrimitiveComponent*> AllPrims;
+		CollectActorHierarchyPrimitiveComponents(TargetActor, AllPrims, /*bIncludeAttachedChildActors=*/true);
 		for (UPrimitiveComponent* Prim : AllPrims)
 		{
 			if (!Prim || !Prim->IsRegistered() || !static_cast<const USceneComponent*>(Prim)->IsVisible()) continue;
@@ -252,10 +262,18 @@ namespace ADO_NS
 			const bool bCheckFallbackMat = bSupported
 				|| (Cast<UMeshComponent>(Prim) != nullptr)
 				|| Prim->GetClass()->GetName().Contains(TEXT("GroomComponent"));
-			if (bCheckFallbackMat && CheckComponentHasFallbackOrInvalidMaterial(Prim))
+			if (bCheckFallbackMat)
 			{
-				++Report.FallbackMaterialComponentCount;
-				Report.FallbackMaterialComponentNames.Add(Prim->GetName());
+				FallbackCheckComps.Add(Prim);
+				if (CheckComponentHasFallbackOrInvalidMaterial(Prim))
+				{
+					const FString CompLabel = FormatCompLabel(Prim);
+					if (!Report.FallbackMaterialComponentNames.Contains(CompLabel))
+					{
+						Report.FallbackMaterialComponentNames.Add(CompLabel);
+						++Report.FallbackMaterialComponentCount;
+					}
+				}
 			}
 		}
 
@@ -270,7 +288,22 @@ namespace ADO_NS
 
 		FCaptureSession Session(TargetActor->GetWorld(), SafeRes);
 		Report.bUsedHardwareRhi = Session.HasHardwareRhi();
-		Session.PrepareFrameForComponents(VisibleComps);
+		Session.PrepareFrameForComponents(FallbackCheckComps);
+		if (Session.HasHardwareRhi())
+		{
+			for (UPrimitiveComponent* Prim : FallbackCheckComps)
+			{
+				if (CheckComponentHasFallbackOrInvalidMaterial(Prim, /*bVerifyRuntimeShaderMap=*/true))
+				{
+					const FString CompLabel = FormatCompLabel(Prim);
+					if (!Report.FallbackMaterialComponentNames.Contains(CompLabel))
+					{
+						Report.FallbackMaterialComponentNames.Add(CompLabel);
+						++Report.FallbackMaterialComponentCount;
+					}
+				}
+			}
+		}
 
 		TArray<const FActualGpuMeshReadbackData*> CompGeoms;
 		CompGeoms.SetNum(VisibleComps.Num());
@@ -626,8 +659,8 @@ namespace ADO_NS
 					TArray<float>& Samples = PairClearanceSamplesMap.FindOrAdd(PairKey);
 					if (Metric.InnerComponentName.IsEmpty())
 					{
-						Metric.InnerComponentName = VisibleComps[InnerIdx]->GetName();
-						Metric.OuterComponentName = VisibleComps[OuterIdx]->GetName();
+						Metric.InnerComponentName = FormatCompLabel(VisibleComps[InnerIdx]);
+						Metric.OuterComponentName = FormatCompLabel(VisibleComps[OuterIdx]);
 						Metric.MinScreenSpaceClearanceMm = 9999.0f;
 						Metric.MaxScreenSpaceClearanceMm = -9999.0f;
 					}
@@ -811,8 +844,8 @@ namespace ADO_NS
 						FModularSeamMetric& SM = SeamMetricMap.FindOrAdd(SeamKey);
 						if (SM.ComponentA.IsEmpty())
 						{
-							SM.ComponentA = VisibleComps[KeyA]->GetName();
-							SM.ComponentB = VisibleComps[KeyB]->GetName();
+							SM.ComponentA = FormatCompLabel(VisibleComps[KeyA]);
+							SM.ComponentB = FormatCompLabel(VisibleComps[KeyB]);
 						}
 						++SM.BoundaryPixelCount;
 						SeamStepSamplesMap.FindOrAdd(SeamKey).Add(StepMm);
@@ -922,8 +955,8 @@ namespace ADO_NS
 					FModularSeamMetric& SM = SeamMetricMap.FindOrAdd(SeamKey);
 					if (SM.ComponentA.IsEmpty())
 					{
-						SM.ComponentA = VisibleComps[CrackOwnA]->GetName();
-						SM.ComponentB = VisibleComps[CrackOwnB]->GetName();
+						SM.ComponentA = FormatCompLabel(VisibleComps[CrackOwnA]);
+						SM.ComponentB = FormatCompLabel(VisibleComps[CrackOwnB]);
 					}
 					++SM.BackgroundCrackPixelCount;
 					++ViewCrackCount;
@@ -1023,7 +1056,7 @@ namespace ADO_NS
 		if (!OptionalDiagnosticStripPngPath.IsEmpty() && FirstCompositeAov.DepthPixels.Num() == SafeRes * SafeRes)
 		{
 			const FString Footer = FString::Printf(
-				TEXT("%s | Comps=%d Views=%d Worst=%s | PokePx=%d ZFightPx=%d HoverPx=%d (P95=%.1fmm) | SeamCracks=%d StepP95=%.2fmm | Fallback=%d"),
+				TEXT("%s | C=%d V=%d W=%s | Poke=%d ZF=%d Hov=%d(P95=%.1fmm) | Crk=%d Stp=%.2fmm | FB=%d"),
 				*TargetActor->GetName(),
 				Report.VisibleComponentCount,
 				Report.EvaluatedViewCount,

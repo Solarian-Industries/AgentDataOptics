@@ -368,6 +368,34 @@ namespace ADO_NS
 			return ReadActualGpuGroomStrandsInternal(InComp, OutData, nullptr);
 		}
 
+		inline void ResolveBoundParentSkinnedComponents(
+			UGroomComponent* GroomComp,
+			TArray<USkinnedMeshComponent*>& OutParents)
+		{
+			OutParents.Reset();
+			if (!GroomComp) return;
+			// Match UE 5.9 GroomComponent.cpp:2832-2869: walk attachment ancestry to find bound
+			// USkinnedMeshComponent (and any LeaderPoseComponent driving it) so FGPUSkinCache::Dispatch()
+			// populates SceneProxy->GetCachedGeometry() BEFORE RunHairBindingSurfaceUpdate reads it!
+			for (USceneComponent* Curr = GroomComp->GetAttachParent(); Curr != nullptr; Curr = Curr->GetAttachParent())
+			{
+				if (USkinnedMeshComponent* Skinned = Cast<USkinnedMeshComponent>(Curr))
+				{
+					if (Skinned->GetSkinnedAsset() != nullptr)
+					{
+						OutParents.AddUnique(Skinned);
+						if (USkinnedMeshComponent* Leader = Cast<USkinnedMeshComponent>(Skinned->LeaderPoseComponent.Get()))
+						{
+							if (Leader->GetSkinnedAsset() != nullptr)
+							{
+								OutParents.AddUnique(Leader);
+							}
+						}
+					}
+				}
+			}
+		}
+
 		inline FGroomValidationReport InspectGroomDataOpticsImpl(
 			UPrimitiveComponent* InGroomComp,
 			UPrimitiveComponent* OptionalHeadgearComponent,
@@ -386,21 +414,37 @@ namespace ADO_NS
 
 			FGCObjectScopeGuard GroomGuard(GroomComponent);
 			const int32 SafeRes = FMath::Clamp(Resolution, 128, 1024);
-			Report.bHairMaterialValid = !CheckComponentHasFallbackOrInvalidMaterial(GroomComponent);
 
 			FCaptureSession Session(GroomComponent->GetWorld(), SafeRes);
 			FAovFrame WithHairAov, WithoutHairAov;
+
+			TArray<USkinnedMeshComponent*> BoundParentSkinnedComps;
+			ResolveBoundParentSkinnedComponents(GroomComponent, BoundParentSkinnedComps);
 
 			TArray<UPrimitiveComponent*> ShowComps;
 			ShowComps.Add(GroomComponent);
 			if (OptionalHeadgearComponent) ShowComps.Add(OptionalHeadgearComponent);
 
+			TArray<UPrimitiveComponent*> PrepComps = ShowComps;
+			for (USkinnedMeshComponent* ParentSkinned : BoundParentSkinnedComps)
+			{
+				PrepComps.AddUnique(ParentSkinned);
+			}
+
 			if (Session.HasHardwareRhi())
 			{
 				FAssetCompilingManager::Get().FinishAllCompilation();
 				GroomComponent->UpdateBounds();
-				Session.PrepareFrameForComponents(ShowComps);
+				Session.PrepareFrameForComponents(PrepComps);
+				// Pre-dispatch FGPUSkinCache on bound parent skeletal meshes BEFORE HairStrands capture;
+				// otherwise GroomManager.cpp:736 reads an undispatched all-zero SkinCache vertex buffer
+				// and HairStrandsInterpolation.usf writes NaN to 100% of deformed strand points!
+				for (USkinnedMeshComponent* ParentSkinned : BoundParentSkinnedComps)
+				{
+					Session.GetOrReadGeometry(ParentSkinned);
+				}
 			}
+			Report.bHairMaterialValid = !CheckComponentHasFallbackOrInvalidMaterial(GroomComponent, Session.HasHardwareRhi());
 
 			FActualGpuGroomReadbackData GroomData;
 			TArray<float> PointGroupLengthScales;
@@ -454,7 +498,7 @@ namespace ADO_NS
 				float FovDeg = 32.0f;
 				ComputeGroomCam(Bounds, CamLoc, CamRot, Dist, FovDeg);
 
-				Session.WarmupVirtualTextures(ShowComps, CamLoc, CamRot, /*bOrtho=*/false, FovDeg, 2);
+				Session.WarmupVirtualTextures(ShowComps, CamLoc, CamRot, /*bOrtho=*/false, FovDeg, 2, /*bEnableHairStrands=*/true);
 
 				bool bGotWithHair = Session.CaptureAovFrame(ShowComps, CamLoc, CamRot, /*bOrtho=*/false, FovDeg, /*bBase=*/true, /*bHdr=*/true, WithHairAov, /*bEnableHair=*/true);
 
@@ -2868,9 +2912,22 @@ namespace ADO_NS
 				FCaptureSession Session(GroomComp->GetWorld(), SafeRes);
 				if (Session.HasHardwareRhi())
 				{
+					TArray<USkinnedMeshComponent*> BoundParentSkinnedComps;
+					ResolveBoundParentSkinnedComponents(GroomComp, BoundParentSkinnedComps);
+
 					TArray<UPrimitiveComponent*> ShowComps;
 					ShowComps.Add(GroomComp);
-					Session.PrepareFrameForComponents(ShowComps);
+					TArray<UPrimitiveComponent*> PrepComps = ShowComps;
+					for (USkinnedMeshComponent* ParentSkinned : BoundParentSkinnedComps)
+					{
+						PrepComps.AddUnique(ParentSkinned);
+					}
+					Session.PrepareFrameForComponents(PrepComps);
+					// Populate bound parent FGPUSkinCache BEFORE rendering bound groom so strands don't evaluate to NaN!
+					for (USkinnedMeshComponent* ParentSkinned : BoundParentSkinnedComps)
+					{
+						Session.GetOrReadGeometry(ParentSkinned);
+					}
 					FBox Bounds = GroomComp->Bounds.GetBox();
 					if (!Bounds.IsValid || Bounds.GetSize().Size() < 1.0)
 					{
@@ -2882,9 +2939,11 @@ namespace ADO_NS
 					const float Dist = (Span * 0.68f) / FMath::Max(FMath::Tan(FMath::DegreesToRadians(FovDeg * 0.5f)), 0.1f);
 					const FVector CamLoc = Center + FVector(Dist * 0.45, Dist * 0.92, Span * 0.12);
 					const FRotator CamRot = (Center - CamLoc).Rotation();
+					Session.WarmupVirtualTextures(ShowComps, CamLoc, CamRot, /*bOrtho=*/false, FovDeg, 2, /*bEnableHairStrands=*/true);
 					FAovFrame Frame;
 					if (Session.CaptureAovFrame(ShowComps, CamLoc, CamRot, /*bOrtho=*/false, FovDeg, /*bBase=*/true, /*bHdr=*/true, Frame, /*bEnableHair=*/true) && Frame.Width > 0)
 					{
+						const bool bHasFallbackMat = CheckComponentHasFallbackOrInvalidMaterial(GroomComp, /*bVerifyRuntimeShaderMap=*/true);
 						const FString Footer = FString::Printf(
 							TEXT("GROOM BINDING: %s (%s) | GROUPS=%d AFFECTED=%d | %s"),
 							*Report.GroomName,
@@ -2892,7 +2951,7 @@ namespace ADO_NS
 							Report.GroupCount,
 							Report.AffectedGroupCount,
 							*FString::Join(Report.FailureCodes, TEXT(", ")));
-						if (ComposeDiagnosticStripPng(OptionalDiagnosticStripPngPath, Frame, nullptr, nullptr, nullptr, nullptr, nullptr, !Report.bPassed, Footer))
+						if (ComposeDiagnosticStripPng(OptionalDiagnosticStripPngPath, Frame, nullptr, nullptr, nullptr, nullptr, nullptr, bHasFallbackMat, Footer))
 						{
 							Report.DiagnosticStripPngPath = FPaths::ConvertRelativePathToFull(OptionalDiagnosticStripPngPath);
 						}

@@ -29,7 +29,16 @@ namespace ADO_NS
 	ADO_API bool IsStaticMeshTangentsCPUAccessible(const FStaticMeshVertexBuffer& SMVB, uint32 ExpectedVerts);
 	ADO_API bool IsSkinWeightsCPUAccessible(const FSkinWeightVertexBuffer* SW, uint32 ExpectedVerts);
 
-	ADO_API bool CheckComponentHasFallbackOrInvalidMaterial(UPrimitiveComponent* Comp);
+	ADO_API bool CheckComponentHasFallbackOrInvalidMaterial(UPrimitiveComponent* Comp, bool bVerifyRuntimeShaderMap = false);
+
+	/**
+	 * Collects all UPrimitiveComponent instances on RootActor and (when bIncludeAttachedChildActors is true)
+	 * recursively across all non-hidden attached child actors via AActor::GetAttachedActors.
+	 */
+	ADO_API void CollectActorHierarchyPrimitiveComponents(
+		AActor* RootActor,
+		TArray<UPrimitiveComponent*>& OutPrimitives,
+		bool bIncludeAttachedChildActors = true);
 
 	/**
 	 * Returns true if Comp is a UChaosClothComponent (or subclass) via zero-link reflection.
@@ -206,7 +215,8 @@ namespace ADO_NS
 			const FRotator& CamRot,
 			bool bOrthographic,
 			float OrthoWidthOrFov,
-			int32 WarmupTicks = 4);
+			int32 WarmupTicks = 4,
+			bool bEnableHairStrands = false);
 
 		static void SoftwareRasterizeAovFrame(
 			const TArray<const FActualGpuMeshReadbackData*>& Meshes,
