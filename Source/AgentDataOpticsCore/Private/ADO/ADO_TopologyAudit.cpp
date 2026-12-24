@@ -812,7 +812,9 @@ namespace ADO_NS
 				if (const TArray<int32>* Nbrs = OuterAdj.Find(CKV.Key))
 				{
 					++InteriorCount;
-					if (Nbrs->Num() != 6 && Nbrs->Num() != 4)
+					// Structured triangulated quad grids exhibit valence 6 (uniform diagonal) or {4, 8}
+					// (alternating/checkerboard diagonal); unstructured Delaunay meshes are dominated by 5 & 7.
+					if (Nbrs->Num() != 6 && Nbrs->Num() != 4 && Nbrs->Num() != 8)
 					{
 						++NonRegularValenceCount;
 					}

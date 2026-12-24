@@ -107,6 +107,43 @@ namespace ADO_NS
 		FVector& OutWorldLocation,
 		bool bAllowRefPoseFallback = true);
 
+	/**
+	 * Cross-DCC humanoid skeleton landmarks resolved across UE5 Mannequin/MetaHuman, Mixamo (mixamorig:*),
+	 * Unity Humanoid, Blender Rigify (*.L/*.R), and 3dsMax Biped naming conventions.
+	 */
+	struct FHumanoidSkeletonLandmarks
+	{
+		bool bHasPelvis = false;
+		FVector PelvisLoc = FVector::ZeroVector;
+		bool bHasNeck = false;
+		FVector NeckLoc = FVector::ZeroVector;
+		bool bHasSpineTop = false;
+		FVector SpineTopLoc = FVector::ZeroVector;
+		bool bHasSpineMid = false;
+		FVector SpineMidLoc = FVector::ZeroVector;
+		bool bHasHead = false;
+		int32 HeadBoneIndex = INDEX_NONE;
+		FTransform HeadWorldTransform = FTransform::Identity;
+		bool bHasClavicles = false;
+		int32 ClavicleLBoneIndex = INDEX_NONE;
+		int32 ClavicleRBoneIndex = INDEX_NONE;
+		FVector ClavicleLLoc = FVector::ZeroVector;
+		FVector ClavicleRLoc = FVector::ZeroVector;
+		bool bHasUpperArms = false;
+		int32 UpperArmLBoneIndex = INDEX_NONE;
+		int32 UpperArmRBoneIndex = INDEX_NONE;
+		FVector UpperArmLLoc = FVector::ZeroVector;
+		FVector UpperArmRLoc = FVector::ZeroVector;
+		bool bHasEyes = false;
+		FVector EyeLLoc = FVector::ZeroVector;
+		FVector EyeRLoc = FVector::ZeroVector;
+	};
+
+	ADO_API void ResolveHumanoidSkeletonLandmarks(
+		const USkinnedMeshComponent* SkinnedComp,
+		FHumanoidSkeletonLandmarks& OutLandmarks,
+		bool bAllowRefPoseFallback = true);
+
 	ADO_API double EvaluateTiltInvariantAnnularBaselineCm(const TArray<FVector>& SamplesUVW);
 
 	ADO_API int32 ClassifyComponentLayerRank(UPrimitiveComponent* Prim);
@@ -235,7 +272,8 @@ namespace ADO_NS
 			const FRotator& CamRot,
 			bool bOrthographic,
 			float OrthoWidthOrFov,
-			uint32 ShowFlagsKey = 0u);
+			uint32 ShowFlagsKey = 0u,
+			float MaxViewDistanceOverride = -1.0f);
 
 		struct FSavedSkinCacheUsage
 		{
@@ -260,6 +298,7 @@ namespace ADO_NS
 		FRotator LastCamRot = FRotator::ZeroRotator;
 		bool bLastOrthographic = false;
 		float LastOrthoOrFov = 0.0f;
+		float LastMaxViewDistanceOverride = -1.0f;
 		uint32 LastShowFlagsKey = 0u;
 		TArray<TWeakObjectPtr<UPrimitiveComponent>> LastShowOnlyComps;
 	};

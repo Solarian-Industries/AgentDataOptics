@@ -12,6 +12,7 @@
 #include "Components/SkinnedMeshComponent.h"
 #include "Dom/JsonObject.h"
 #include "Engine/SkeletalMesh.h"
+#include "Engine/SkeletalMeshSocket.h"
 #include "Engine/World.h"
 #include "GameFramework/Actor.h"
 #include "HAL/FileManager.h"
@@ -228,12 +229,12 @@ namespace ADO_NS
 
 			// Reference positions for edge-strain computation
 			TArray<FVector> RefLocalPos;
-			if (TargetSkinned && SkelRD && SkelRD->LODRenderData.IsValidIndex(TargetGpu.ActiveLOD))
+			if (TargetSkinned && TargetGpu.bVerticesInRenderOrder && SkelRD && SkelRD->LODRenderData.IsValidIndex(TargetGpu.ActiveLOD))
 			{
 				const FPositionVertexBuffer& RefPosVB = SkelRD->LODRenderData[TargetGpu.ActiveLOD].StaticVertexBuffers.PositionVertexBuffer;
 				if (RefPosVB.GetNumVertices() == static_cast<uint32>(TargetGpu.WorldPositions.Num()) &&
 					RefPosVB.GetVertexData() != nullptr &&
-					(!FPlatformProperties::RequiresCookedData() || RefPosVB.GetAllowCPUAccess()))
+					(!FPlatformProperties::RequiresCookedData() || IsRunningCommandlet() || RefPosVB.GetAllowCPUAccess()))
 				{
 					RefLocalPos.SetNumUninitialized(TargetGpu.WorldPositions.Num());
 					for (int32 v = 0; v < TargetGpu.WorldPositions.Num(); ++v)
@@ -344,18 +345,53 @@ namespace ADO_NS
 				Stamp.GpuLocalApexProminenceMm = static_cast<float>((MaxOutwardProjCm - BaselineCm) * 10.0);
 			}
 
-			// UV-seam-safe position-welded edge-to-triangle adjacency for dihedral crease & edge stretch/compression
+			// UV-seam-safe 27-neighbor distance-verified position-welded edge-to-triangle adjacency
 			const double TriCheckRadSq = FMath::Square(static_cast<double>(SafeFocusRad * 1.45f));
-			TMap<FIntVector, uint32> CellToCanonVert;
-			auto GetCanonVertId = [&CellToCanonVert, &WorldFocusPoint](const FVector& P) -> uint32
+			constexpr double WeldCellSizeCm = 0.02; // 0.2 mm spatial hash cell
+			constexpr double WeldTolSqCm = 0.01 * 0.01; // 0.1 mm exact Euclidean weld tolerance
+			TMap<FInt64Vector, TArray<uint32, TInlineAllocator<4>>> CellToCanonVerts;
+			TArray<FVector> CanonVertPositions;
+			auto GetCanonVertId = [&CellToCanonVerts, &CanonVertPositions, &WorldFocusPoint](const FVector& P) -> uint32
 			{
-				const FIntVector Cell(
-					FMath::RoundToInt32((P.X - WorldFocusPoint.X) * 50.0),
-					FMath::RoundToInt32((P.Y - WorldFocusPoint.Y) * 50.0),
-					FMath::RoundToInt32((P.Z - WorldFocusPoint.Z) * 50.0));
-				if (const uint32* Found = CellToCanonVert.Find(Cell)) return *Found;
-				const uint32 NewId = static_cast<uint32>(CellToCanonVert.Num());
-				CellToCanonVert.Add(Cell, NewId);
+				const FVector Rel = P - WorldFocusPoint;
+				if (!FMath::IsFinite(Rel.X) || !FMath::IsFinite(Rel.Y) || !FMath::IsFinite(Rel.Z) ||
+					FMath::Abs(Rel.X) > 1.0e12 || FMath::Abs(Rel.Y) > 1.0e12 || FMath::Abs(Rel.Z) > 1.0e12)
+				{
+					const uint32 UnweldedId = static_cast<uint32>(CanonVertPositions.Num());
+					CanonVertPositions.Add(P);
+					return UnweldedId;
+				}
+				const FInt64Vector BaseCell(
+					FMath::FloorToInt64(Rel.X / WeldCellSizeCm),
+					FMath::FloorToInt64(Rel.Y / WeldCellSizeCm),
+					FMath::FloorToInt64(Rel.Z / WeldCellSizeCm));
+				uint32 BestId = UINT32_MAX;
+				double BestD2 = WeldTolSqCm;
+				for (int64 dz = -1; dz <= 1; ++dz)
+				{
+					for (int64 dy = -1; dy <= 1; ++dy)
+					{
+						for (int64 dx = -1; dx <= 1; ++dx)
+						{
+							if (const auto* Bucket = CellToCanonVerts.Find(FInt64Vector(BaseCell.X + dx, BaseCell.Y + dy, BaseCell.Z + dz)))
+							{
+								for (uint32 CandId : *Bucket)
+								{
+									const double D2 = FVector::DistSquared(P, CanonVertPositions[CandId]);
+									if (D2 <= BestD2)
+									{
+										BestD2 = D2;
+										BestId = CandId;
+									}
+								}
+							}
+						}
+					}
+				}
+				if (BestId != UINT32_MAX) return BestId;
+				const uint32 NewId = static_cast<uint32>(CanonVertPositions.Num());
+				CanonVertPositions.Add(P);
+				CellToCanonVerts.FindOrAdd(BaseCell).Add(NewId);
 				return NewId;
 			};
 
@@ -444,20 +480,23 @@ namespace ADO_NS
 						if (RefLen > 0.05)
 						{
 							const float Ratio = static_cast<float>(FVector::Distance(TargetGpu.WorldPositions[A], TargetGpu.WorldPositions[B]) / RefLen);
-							MinCompress = FMath::Min(MinCompress, Ratio);
-							MaxStretch = FMath::Max(MaxStretch, Ratio);
-							auto UpdateWorstStrain = [&PerVertStrain](int32 VertIdx, float R)
+							if (FMath::IsFinite(Ratio))
 							{
-								const float Cur = PerVertStrain[VertIdx];
-								const float CurDev = FMath::Abs(FMath::Loge(FMath::Max(Cur, 1.0e-3f)));
-								const float NewDev = FMath::Abs(FMath::Loge(FMath::Max(R, 1.0e-3f)));
-								if (NewDev > CurDev)
+								MinCompress = FMath::Min(MinCompress, Ratio);
+								MaxStretch = FMath::Max(MaxStretch, Ratio);
+								auto UpdateWorstStrain = [&PerVertStrain](int32 VertIdx, float R)
 								{
-									PerVertStrain[VertIdx] = R;
-								}
-							};
-							UpdateWorstStrain(A, Ratio);
-							UpdateWorstStrain(B, Ratio);
+									const float Cur = PerVertStrain[VertIdx];
+									const float CurDev = FMath::Abs(FMath::Loge(FMath::Max(Cur, 1.0e-3f)));
+									const float NewDev = FMath::Abs(FMath::Loge(FMath::Max(R, 1.0e-3f)));
+									if (NewDev > CurDev)
+									{
+										PerVertStrain[VertIdx] = R;
+									}
+								};
+								UpdateWorstStrain(A, Ratio);
+								UpdateWorstStrain(B, Ratio);
+							}
 						}
 					}
 				}
@@ -1371,13 +1410,21 @@ namespace ADO_NS
 		const bool bPrevTargetEnableAnim = TargetComponent->bEnableAnimation;
 		const bool bPrevDriverSuppressNotifies = static_cast<bool>(AnimDriver->bSuppressNotifyEventDispatch);
 		const bool bPrevTargetSuppressNotifies = static_cast<bool>(TargetComponent->bSuppressNotifyEventDispatch);
+#if WITH_EDITOR
 		const bool bPrevDriverUpdateInEditor = AnimDriver->GetUpdateAnimationInEditor();
 		const bool bPrevTargetUpdateInEditor = TargetComponent->GetUpdateAnimationInEditor();
+		const bool bPrevDriverClothInEditor = AnimDriver->GetUpdateClothInEditor();
 		const bool bPrevTargetClothInEditor = TargetComponent->GetUpdateClothInEditor();
+#endif
+		const EVisibilityBasedAnimTickOption PrevDriverVisTick = AnimDriver->VisibilityBasedAnimTickOption;
+		const bool bPrevDriverWaitParallelCloth = AnimDriver->bWaitForParallelClothTask;
 		const EVisibilityBasedAnimTickOption PrevTargetVisTick = TargetComponent->VisibilityBasedAnimTickOption;
 		const bool bPrevTargetWaitParallelCloth = TargetComponent->bWaitForParallelClothTask;
 		UAnimSingleNodeInstance* PrevSNI = (PrevAnimMode == EAnimationMode::AnimationSingleNode) ? AnimDriver->GetSingleNodeInstance() : nullptr;
 		const bool bHadPrevSNI = (PrevSNI != nullptr);
+		const bool bHadPrevDriverAnimInstance = (AnimDriver->GetAnimInstance() != nullptr);
+		const bool bHadPrevTargetAnimInstance = (TargetComponent->GetAnimInstance() != nullptr);
+		const bool bHadPrevTargetPostProc = (TargetComponent->GetPostProcessInstance() != nullptr);
 		TWeakObjectPtr<UAnimationAsset> PrevSNIAsset = PrevSNI ? PrevSNI->GetCurrentAsset() : PrevAnimData.AnimToPlay.Get();
 		const float PrevSNITime = PrevSNI ? PrevSNI->GetCurrentTime() : PrevAnimData.SavedPosition;
 		const bool bPrevSNIPlaying = PrevSNI ? PrevSNI->IsPlaying() : PrevAnimData.bSavedPlaying;
@@ -1393,6 +1440,7 @@ namespace ADO_NS
 			bool bWaitForParallelClothTask = false;
 			bool bCreatedTempClothActors = false;
 		};
+		bool bCreatedTempDriverClothActors = false;
 		bool bCreatedTempTargetClothActors = false;
 		TArray<FSavedSibClothState> SavedSibClothStates;
 		for (const TWeakObjectPtr<USkeletalMeshComponent>& SibWeak : SiblingSkelComps)
@@ -1401,7 +1449,9 @@ namespace ADO_NS
 			{
 				FSavedSibClothState State;
 				State.Comp = SibWeak;
+#if WITH_EDITOR
 				State.bUpdateClothInEditor = Sib->GetUpdateClothInEditor();
+#endif
 				State.bSuppressNotifies = static_cast<bool>(Sib->bSuppressNotifyEventDispatch);
 				State.VisTickOption = Sib->VisibilityBasedAnimTickOption;
 				State.bWaitForParallelClothTask = Sib->bWaitForParallelClothTask;
@@ -1452,7 +1502,9 @@ namespace ADO_NS
 					Driver->AnimationData = PrevAnimData;
 					Driver->SetAnimationMode(PrevAnimMode);
 				}
+#if WITH_EDITOR
 				Driver->SetUpdateAnimationInEditor(bPrevDriverUpdateInEditor);
+#endif
 				Driver->TickAnimation(0.0f, false);
 				Driver->RefreshBoneTransforms(nullptr);
 				Driver->RefreshFollowerComponents();
@@ -1462,12 +1514,30 @@ namespace ADO_NS
 				Driver->MarkRenderDynamicDataDirty();
 				Driver->bSuppressNotifyEventDispatch = bPrevDriverSuppressNotifies;
 				Driver->bEnableAnimation = bPrevDriverEnableAnim;
+				if (!bPrevDriverEnableAnim && !bHadPrevDriverAnimInstance)
+				{
+					Driver->ClearAnimScriptInstance();
+				}
+				if (Driver != Target)
+				{
+#if WITH_EDITOR
+					Driver->SetUpdateClothInEditor(bPrevDriverClothInEditor);
+#endif
+					Driver->VisibilityBasedAnimTickOption = PrevDriverVisTick;
+					Driver->bWaitForParallelClothTask = bPrevDriverWaitParallelCloth;
+					if (bCreatedTempDriverClothActors)
+					{
+						Driver->RecreateClothingActors();
+					}
+				}
 			}
 			if (Target)
 			{
 				if (Target != Driver)
 				{
+#if WITH_EDITOR
 					Target->SetUpdateAnimationInEditor(bPrevTargetUpdateInEditor);
+#endif
 					Target->TickAnimation(0.0f, false);
 					Target->RefreshBoneTransforms(nullptr);
 					Target->RefreshFollowerComponents();
@@ -1477,8 +1547,28 @@ namespace ADO_NS
 					Target->MarkRenderDynamicDataDirty();
 					Target->bSuppressNotifyEventDispatch = bPrevTargetSuppressNotifies;
 					Target->bEnableAnimation = bPrevTargetEnableAnim;
+					if (!bPrevTargetEnableAnim && !bHadPrevTargetAnimInstance)
+					{
+						Target->ClearAnimScriptInstance();
+					}
+					if (!bPrevTargetEnableAnim && !bHadPrevTargetPostProc)
+					{
+						if (UAnimInstance* TempPostProc = Target->GetPostProcessInstance())
+						{
+							// ClearAnimScriptInstance does not clear PostProcessAnimInstance (SkeletalMeshComponent.cpp:1424-1441),
+							// and SetDisablePostProcessBlueprint only toggles a flag without destroying it.
+							TempPostProc->UninitializeAnimation();
+							if (const FObjectPropertyBase* PostProcProp = CastField<FObjectPropertyBase>(
+								USkeletalMeshComponent::StaticClass()->FindPropertyByName(TEXT("PostProcessAnimInstance"))))
+							{
+								PostProcProp->SetObjectPropertyValue_InContainer(Target, nullptr);
+							}
+						}
+					}
 				}
+#if WITH_EDITOR
 				Target->SetUpdateClothInEditor(bPrevTargetClothInEditor);
+#endif
 				Target->VisibilityBasedAnimTickOption = PrevTargetVisTick;
 				Target->bWaitForParallelClothTask = bPrevTargetWaitParallelCloth;
 				if (bCreatedTempTargetClothActors)
@@ -1500,7 +1590,9 @@ namespace ADO_NS
 			{
 				if (USkeletalMeshComponent* Sib = Saved.Comp.Get())
 				{
+#if WITH_EDITOR
 					Sib->SetUpdateClothInEditor(Saved.bUpdateClothInEditor);
+#endif
 					Sib->VisibilityBasedAnimTickOption = Saved.VisTickOption;
 					Sib->bWaitForParallelClothTask = Saved.bWaitForParallelClothTask;
 					if (Saved.bCreatedTempClothActors)
@@ -1541,13 +1633,28 @@ namespace ADO_NS
 		// Synchronously enable bEnableAnimation (SetEnableAnimation(true) defers via FTSTicker on registered components;
 		// UE 5.9 SetAnimationMode/SetAnimation/SetPosition/TickAnimation/RefreshBoneTransforms all early-return when false).
 		AnimDriver->bEnableAnimation = true;
+#if WITH_EDITOR
 		AnimDriver->SetUpdateAnimationInEditor(true);
+#endif
 		if (AnimDriver != TargetComponent)
 		{
 			TargetComponent->bEnableAnimation = true;
+#if WITH_EDITOR
 			TargetComponent->SetUpdateAnimationInEditor(true);
+#endif
+			if (!bPrevTargetEnableAnim && TargetComponent->GetSkeletalMeshAsset() != nullptr &&
+				TargetComponent->GetAnimInstance() == nullptr && TargetComponent->GetPostProcessInstance() == nullptr)
+			{
+				TargetComponent->InitAnim(/*bForceReinit=*/false);
+			}
 		}
 		AnimDriver->SetAnimationMode(EAnimationMode::AnimationSingleNode);
+		// UE 5.9 SkeletalMeshComponent.cpp:4258-4274: SetAnimationMode is a no-op when AnimationMode was already
+		// AnimationSingleNode (e.g., bEnableAnimation==false skipped OnRegister()->InitAnim), leaving SingleNodeInstance null.
+		if (AnimDriver->GetSingleNodeInstance() == nullptr && AnimDriver->GetSkeletalMeshAsset() != nullptr)
+		{
+			AnimDriver->InitAnim(/*bForceReinit=*/true);
+		}
 		AnimDriver->SetAnimation(AnimationAsset);
 		AnimDriver->Stop();
 
@@ -1571,16 +1678,32 @@ namespace ADO_NS
 		const bool bNeedsPhysicsSettle = (SafeSubstepHz > 0.0f) &&
 			(TargetComponent->GetPostProcessInstance() != nullptr ||
 			 HasSkelClothAssets(TargetComponent) ||
+			 (AnimDriver != TargetComponent && HasSkelClothAssets(AnimDriver)) ||
 			 bAnyFollowerHasCloth ||
 			 SiblingSkelComps.Num() > 0);
 
 		if (bNeedsPhysicsSettle)
 		{
+			if (AnimDriver != TargetComponent && HasSkelClothAssets(AnimDriver))
+			{
+				AnimDriver->bWaitForParallelClothTask = false;
+				AnimDriver->VisibilityBasedAnimTickOption = EVisibilityBasedAnimTickOption::AlwaysTickPoseAndRefreshBones;
+#if WITH_EDITOR
+				AnimDriver->SetUpdateClothInEditor(true);
+#endif
+				if (AnimDriver->GetClothingSimulationInteractor() == nullptr)
+				{
+					AnimDriver->RecreateClothingActors();
+					bCreatedTempDriverClothActors = (AnimDriver->GetClothingSimulationInteractor() != nullptr);
+				}
+			}
 			if (HasSkelClothAssets(TargetComponent))
 			{
 				TargetComponent->bWaitForParallelClothTask = false;
 				TargetComponent->VisibilityBasedAnimTickOption = EVisibilityBasedAnimTickOption::AlwaysTickPoseAndRefreshBones;
+#if WITH_EDITOR
 				TargetComponent->SetUpdateClothInEditor(true);
+#endif
 				if (TargetComponent->GetClothingSimulationInteractor() == nullptr)
 				{
 					TargetComponent->RecreateClothingActors();
@@ -1593,7 +1716,9 @@ namespace ADO_NS
 				{
 					Sib->bWaitForParallelClothTask = false;
 					Sib->VisibilityBasedAnimTickOption = EVisibilityBasedAnimTickOption::AlwaysTickPoseAndRefreshBones;
+#if WITH_EDITOR
 					Sib->SetUpdateClothInEditor(true);
+#endif
 					if (Sib->GetClothingSimulationInteractor() == nullptr)
 					{
 						Sib->RecreateClothingActors();
@@ -1638,6 +1763,7 @@ namespace ADO_NS
 					AnimDriver->RefreshFollowerComponents();
 					AnimDriver->UpdateComponentToWorld();
 					AnimDriver->FinalizeBoneTransform();
+					StepSkelClothIfActive(AnimDriver, SubDt);
 					AnimDriver->MarkRenderTransformDirty();
 					AnimDriver->MarkRenderDynamicDataDirty();
 				}
@@ -1690,17 +1816,29 @@ namespace ADO_NS
 
 		auto ResolveTrackedFocusFrame = [&](FTransform& OutFocusXf, FVector& OutFocusWorld, FVector& OutNormalWorld)
 		{
-			if (!FocusSocketOrBoneName.IsNone() && TargetComponent->DoesSocketExist(FocusSocketOrBoneName))
+			OutFocusXf = TargetComponent->GetComponentTransform();
+			if (!FocusSocketOrBoneName.IsNone())
 			{
-				OutFocusXf = TargetComponent->GetSocketTransform(FocusSocketOrBoneName, RTS_World);
-			}
-			else if (!FocusSocketOrBoneName.IsNone() && TargetComponent->GetBoneIndex(FocusSocketOrBoneName) != INDEX_NONE)
-			{
-				OutFocusXf = TargetComponent->GetBoneTransform(TargetComponent->GetBoneIndex(FocusSocketOrBoneName));
-			}
-			else
-			{
-				OutFocusXf = TargetComponent->GetComponentTransform();
+				if (const USkeletalMeshSocket* Sock = TargetComponent->GetSocketByName(FocusSocketOrBoneName))
+				{
+					FTransform BoneWorldXf;
+					const int32 SockBoneIdx = TargetComponent->GetBoneIndex(Sock->BoneName);
+					if (SockBoneIdx != INDEX_NONE &&
+						TryGetValidBoneWorldTransform(TargetComponent, SockBoneIdx, BoneWorldXf, /*bAllowRefPoseFallback=*/true))
+					{
+						OutFocusXf = Sock->GetSocketLocalTransform() * BoneWorldXf;
+					}
+				}
+				else
+				{
+					const int32 BoneIdx = TargetComponent->GetBoneIndex(FocusSocketOrBoneName);
+					FTransform BoneWorldXf;
+					if (BoneIdx != INDEX_NONE &&
+						TryGetValidBoneWorldTransform(TargetComponent, BoneIdx, BoneWorldXf, /*bAllowRefPoseFallback=*/true))
+					{
+						OutFocusXf = BoneWorldXf;
+					}
+				}
 			}
 			OutFocusWorld = LocalFocusOffset.IsNearlyZero() && FocusSocketOrBoneName.IsNone()
 				? TargetComponent->Bounds.Origin

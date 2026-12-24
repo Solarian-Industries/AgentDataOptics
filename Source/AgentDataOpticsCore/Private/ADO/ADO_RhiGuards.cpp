@@ -386,6 +386,28 @@ namespace ADO_NS
 		const UMaterial* DefaultSurfMat = UMaterial::GetDefaultMaterial(MD_Surface);
 		const USkinnedMeshComponent* SkinnedComp = Cast<USkinnedMeshComponent>(Comp);
 		const bool bIsSkinned = (SkinnedComp != nullptr);
+		const UStaticMeshComponent* StaticComp = Cast<UStaticMeshComponent>(Comp);
+		const bool bIsStaticMesh = (StaticComp != nullptr);
+		bool bIsNaniteStaticMesh = false;
+		if (StaticComp)
+		{
+			if (StaticComp->SceneProxy != nullptr)
+			{
+				bIsNaniteStaticMesh = StaticComp->SceneProxy->IsNaniteMesh();
+			}
+			else if (const UStaticMesh* SM = StaticComp->GetStaticMesh())
+			{
+				const IConsoleVariable* NaniteCVar = IConsoleManager::Get().FindConsoleVariable(TEXT("r.Nanite"));
+				const IConsoleVariable* NaniteProjCVar = IConsoleManager::Get().FindConsoleVariable(TEXT("r.Nanite.ProjectEnabled"));
+				const bool bNaniteEnabled = (!NaniteCVar || NaniteCVar->GetInt() != 0) && (!NaniteProjCVar || NaniteProjCVar->GetInt() != 0);
+				bool bDisplayNaniteFallback = false;
+#if WITH_EDITORONLY_DATA
+				bDisplayNaniteFallback = StaticComp->IsDisplayNaniteFallbackMesh();
+#endif
+				bIsNaniteStaticMesh = bNaniteEnabled && SM->HasValidNaniteData() &&
+					!StaticComp->bDisallowNanite && !StaticComp->IsForceDisableNanite() && !bDisplayNaniteFallback;
+			}
+		}
 		const bool bIsInstancedStaticMesh = (Cast<UInstancedStaticMeshComponent>(Comp) != nullptr);
 		int32 SkinnedActiveLod = 0;
 		bool bUsesMeshDeformerOnActiveLod = false;
@@ -395,7 +417,11 @@ namespace ADO_NS
 			const FSkeletalMeshRenderData* SkelRD = SkinnedComp->GetSkeletalMeshRenderData();
 			if (SkelRD && SkelRD->LODRenderData.Num() > 0)
 			{
-				SkinnedActiveLod = FMath::Clamp(SkinnedComp->GetPredictedLODLevel(), 0, SkelRD->LODRenderData.Num() - 1);
+				const int32 MaxLod = SkelRD->LODRenderData.Num() - 1;
+				const int32 ForcedLodOneBased = SkinnedComp->GetForcedLOD();
+				SkinnedActiveLod = (ForcedLodOneBased > 0)
+					? FMath::Clamp(ForcedLodOneBased - 1, 0, MaxLod)
+					: FMath::Clamp(SkinnedComp->GetPredictedLODLevel(), 0, MaxLod);
 				const FSkeletalMeshLODRenderData& ActiveLodData = SkelRD->LODRenderData[SkinnedActiveLod];
 				const USkinnedAsset* SkinnedAsset = SkinnedComp->GetSkinnedAsset();
 				const FSkeletalMeshLODInfo* ActiveLodInfo = SkinnedAsset ? SkinnedAsset->GetLODInfo(SkinnedActiveLod) : nullptr;
@@ -422,7 +448,10 @@ namespace ADO_NS
 		FGroomBackendHooks GroomHooks;
 		bool bHasGroomSlotHook = false;
 		TArray<FName> SlotNames;
-		if (Comp->GetClass()->GetName().Contains(TEXT("GroomComponent")))
+		const UClass* NativeGroomClass = FindFirstObject<UClass>(TEXT("GroomComponent"), EFindFirstObjectOptions::NativeFirst);
+		const bool bMatchesGroomClass = (NativeGroomClass && Comp->IsA(NativeGroomClass)) ||
+			Comp->GetClass()->GetName().Contains(TEXT("GroomComponent"));
+		if (bMatchesGroomClass)
 		{
 			bIsGroom = true;
 			// Skip empty GroomComponents (e.g. unassigned Mustache/Beard slots on female MetaHumans)
@@ -441,7 +470,43 @@ namespace ADO_NS
 			}
 		}
 #if ADO_WITH_GEOMETRY_COLLECTION
-		const bool bIsGC = (Cast<UGeometryCollectionComponent>(Comp) != nullptr);
+		const UGeometryCollectionComponent* GCComp = Cast<UGeometryCollectionComponent>(Comp);
+		const bool bIsGC = (GCComp != nullptr);
+		bool bIsNaniteGC = false;
+		if (bIsGC)
+		{
+			if (GCComp->SceneProxy != nullptr)
+			{
+				bIsNaniteGC = GCComp->SceneProxy->IsNaniteMesh();
+			}
+			else if (const UGeometryCollection* RestCol = GCComp->GetRestCollection())
+			{
+				const IConsoleVariable* NaniteCVar = IConsoleManager::Get().FindConsoleVariable(TEXT("r.Nanite"));
+				const IConsoleVariable* GcNaniteCVar = IConsoleManager::Get().FindConsoleVariable(TEXT("r.GeometryCollection.Nanite"));
+				const bool bGcNaniteOn = (!NaniteCVar || NaniteCVar->GetInt() != 0) && (!GcNaniteCVar || GcNaniteCVar->GetInt() != 0);
+				bool bHasActiveCustomRenderer = (const_cast<UGeometryCollectionComponent*>(GCComp)->GetCustomRenderer() != nullptr);
+				if (!bHasActiveCustomRenderer)
+				{
+					bool bOverrideCustom = false;
+					if (const FBoolProperty* OverProp = FindFProperty<FBoolProperty>(UGeometryCollectionComponent::StaticClass(), TEXT("bOverrideCustomRenderer")))
+					{
+						bOverrideCustom = OverProp->GetPropertyValue_InContainer(GCComp);
+					}
+					if (bOverrideCustom)
+					{
+						if (const FObjectPropertyBase* TypeProp = CastField<FObjectPropertyBase>(UGeometryCollectionComponent::StaticClass()->FindPropertyByName(TEXT("CustomRendererType"))))
+						{
+							bHasActiveCustomRenderer = (TypeProp->GetObjectPropertyValue_InContainer(GCComp) != nullptr);
+						}
+					}
+					else if (const FObjectPropertyBase* RestTypeProp = CastField<FObjectPropertyBase>(UGeometryCollection::StaticClass()->FindPropertyByName(TEXT("CustomRendererType"))))
+					{
+						bHasActiveCustomRenderer = (RestTypeProp->GetObjectPropertyValue_InContainer(RestCol) != nullptr);
+					}
+				}
+				bIsNaniteGC = bGcNaniteOn && !bHasActiveCustomRenderer && RestCol->EnableNanite && RestCol->HasNaniteData();
+			}
+		}
 #endif
 
 		for (int32 i = 0; i < NumMats; ++i)
@@ -469,6 +534,13 @@ namespace ADO_NS
 						: MATUSAGE_SkeletalMesh;
 					if (!BaseMat->GetUsageByFlag(RequiredSkinnedUsage)) return true;
 					if (ClothMaterialSlots.Contains(i) && !BaseMat->GetUsageByFlag(MATUSAGE_Clothing)) return true;
+				}
+				// UE 5.9 StaticMeshSceneProxy.cpp:2652 requires MATUSAGE_StaticMesh on non-Nanite static meshes;
+				// Nanite::FSceneProxy (NaniteResourcesHelper.h:276) checks MATUSAGE_Nanite and never requires MATUSAGE_StaticMesh.
+				if (bIsStaticMesh && !BaseMat->GetUsageByFlag(MATUSAGE_StaticMesh) &&
+					!(bIsNaniteStaticMesh && BaseMat->GetUsageByFlag(MATUSAGE_Nanite)))
+				{
+					return true;
 				}
 				if (bIsInstancedStaticMesh && !BaseMat->GetUsageByFlag(MATUSAGE_InstancedStaticMeshes))
 				{
@@ -526,6 +598,14 @@ namespace ADO_NS
 				if (bIsGC && !BaseMat->GetUsageByFlag(MATUSAGE_GeometryCollections)) return true;
 #endif
 			}
+#if ADO_WITH_GEOMETRY_COLLECTION
+			// UE 5.9 GeometryCollectionSceneProxy.cpp:1339-1358: FNaniteGeometryCollectionSceneProxy replaces
+			// any non-opaque/masked or SingleLayerWater material with WorldGridMaterial regardless of usage flags.
+			if (bIsNaniteGC && (!IsOpaqueOrMaskedBlendMode(*MatIf) || MatIf->GetShadingModels().HasShadingModel(MSM_SingleLayerWater)))
+			{
+				return true;
+			}
+#endif
 			// Optional runtime GPU shader-map completeness check (used after PrepareFrameForComponents):
 			// if compilation failed or left an incomplete shader map on hardware RHI, UE renders WorldGridMaterial fallback.
 			// Query the component's active World feature level (matches MaterialRenderProxy.cpp:871 for Preview Feature Level parity).
@@ -553,7 +633,15 @@ namespace ADO_NS
 	bool IsChaosClothComponent(const UPrimitiveComponent* Comp)
 	{
 #if ADO_WITH_CHAOS_CLOTH
-		return Comp != nullptr && Comp->GetClass()->GetName().Contains(TEXT("ChaosCloth"));
+		if (!Comp) return false;
+		if (const UClass* NativeClothClass = FindFirstObject<UClass>(TEXT("ChaosClothComponent"), EFindFirstObjectOptions::NativeFirst))
+		{
+			if (Comp->IsA(NativeClothClass))
+			{
+				return true;
+			}
+		}
+		return Comp->GetClass()->GetName().Contains(TEXT("ChaosCloth"));
 #else
 		(void)Comp;
 		return false;
@@ -1979,9 +2067,39 @@ namespace ADO_NS
 			return INDEX_NONE;
 		};
 
-		// Priority 1: Explicit component name (preserves multi-component single-actor hierarchy overrides)
-		const int32 CompRank = ClassifyNameString(Comp->GetName());
-		if (CompRank != INDEX_NONE) return CompRank;
+		// Priority 1: Explicit component name (preserves multi-component single-actor hierarchy overrides),
+		// skipping generic UE default UChaosClothComponent class names (e.g. ChaosClothComponent0 / ChaosCloth_0)
+		// so they fall through to Priority 2 (asset name, e.g. CA_LaceBra vs CA_PlateArmor) and Priority 3 (child actor).
+		auto IsGenericChaosClothCompName = [](const FString& CompName) -> bool
+		{
+			const FString Lower = CompName.ToLower();
+			FString Tail;
+			if (Lower.StartsWith(TEXT("chaosclothcomponent")))
+			{
+				Tail = Lower.Mid(19);
+			}
+			else if (Lower.StartsWith(TEXT("chaoscloth")))
+			{
+				Tail = Lower.Mid(10);
+			}
+			else
+			{
+				return false;
+			}
+			for (TCHAR Ch : Tail)
+			{
+				if (Ch != TEXT('_') && !FChar::IsDigit(Ch))
+				{
+					return false;
+				}
+			}
+			return true;
+		};
+		if (!IsGenericChaosClothCompName(Comp->GetName()))
+		{
+			const int32 CompRank = ClassifyNameString(Comp->GetName());
+			if (CompRank != INDEX_NONE) return CompRank;
+		}
 
 		// Priority 2: Underlying mesh asset name (e.g. SKM_StoneGolem_ChestArmor / SM_Helmet on StaticMeshActor/SkeletalMeshActor)
 		if (const USkinnedMeshComponent* Skinned = Cast<USkinnedMeshComponent>(Comp))
@@ -2015,6 +2133,10 @@ namespace ADO_NS
 			if (OwnerRank != INDEX_NONE) return OwnerRank;
 		}
 
+		if (IsChaosClothComponent(Comp))
+		{
+			return 2;
+		}
 		if (USkinnedMeshComponent* Skinned = Cast<USkinnedMeshComponent>(Comp))
 		{
 			if (Skinned->LeaderPoseComponent.IsValid()) return 2;
@@ -2308,6 +2430,136 @@ namespace ADO_NS
 		return true;
 	}
 
+	void ResolveHumanoidSkeletonLandmarks(
+		const USkinnedMeshComponent* SkinnedComp,
+		FHumanoidSkeletonLandmarks& OutLandmarks,
+		bool bAllowRefPoseFallback)
+	{
+		OutLandmarks = FHumanoidSkeletonLandmarks();
+		if (!SkinnedComp) return;
+
+		auto TryAnyBoneLoc = [&](std::initializer_list<const TCHAR*> Candidates, FVector& OutLoc, int32* OutIdx = nullptr) -> bool
+		{
+			for (const TCHAR* Name : Candidates)
+			{
+				const int32 Idx = SkinnedComp->GetBoneIndex(FName(Name));
+				if (Idx == INDEX_NONE) continue;
+				FTransform Xf;
+				if (TryGetValidBoneWorldTransform(SkinnedComp, Idx, Xf, bAllowRefPoseFallback))
+				{
+					const FVector Loc = Xf.GetLocation();
+					if (!Loc.ContainsNaN())
+					{
+						OutLoc = Loc;
+						if (OutIdx) *OutIdx = Idx;
+						return true;
+					}
+				}
+			}
+			return false;
+		};
+
+		auto TryAnyBoneXf = [&](std::initializer_list<const TCHAR*> Candidates, FTransform& OutXf, int32& OutIdx) -> bool
+		{
+			for (const TCHAR* Name : Candidates)
+			{
+				const int32 Idx = SkinnedComp->GetBoneIndex(FName(Name));
+				if (Idx == INDEX_NONE) continue;
+				FTransform Xf;
+				if (TryGetValidBoneWorldTransform(SkinnedComp, Idx, Xf, bAllowRefPoseFallback) && !Xf.GetLocation().ContainsNaN())
+				{
+					OutXf = Xf;
+					OutIdx = Idx;
+					return true;
+				}
+			}
+			return false;
+		};
+
+		auto TryAnyPair = [&](std::initializer_list<TPair<const TCHAR*, const TCHAR*>> Pairs,
+			FVector& OutL, FVector& OutR, int32* OutLIdx = nullptr, int32* OutRIdx = nullptr) -> bool
+		{
+			for (const auto& P : Pairs)
+			{
+				const int32 LIdx = SkinnedComp->GetBoneIndex(FName(P.Key));
+				const int32 RIdx = SkinnedComp->GetBoneIndex(FName(P.Value));
+				if (LIdx == INDEX_NONE || RIdx == INDEX_NONE) continue;
+				FTransform LXf, RXf;
+				if (TryGetValidBoneWorldTransform(SkinnedComp, LIdx, LXf, bAllowRefPoseFallback) &&
+					TryGetValidBoneWorldTransform(SkinnedComp, RIdx, RXf, bAllowRefPoseFallback) &&
+					!LXf.GetLocation().ContainsNaN() && !RXf.GetLocation().ContainsNaN())
+				{
+					OutL = LXf.GetLocation();
+					OutR = RXf.GetLocation();
+					if (OutLIdx) *OutLIdx = LIdx;
+					if (OutRIdx) *OutRIdx = RIdx;
+					return true;
+				}
+			}
+			return false;
+		};
+
+		OutLandmarks.bHasPelvis = TryAnyBoneLoc(
+			{ TEXT("pelvis"), TEXT("hips"), TEXT("mixamorig:Hips"), TEXT("Hips"), TEXT("Pelvis"), TEXT("Bip01_Pelvis"), TEXT("hip") },
+			OutLandmarks.PelvisLoc);
+
+		OutLandmarks.bHasNeck = TryAnyBoneLoc(
+			{ TEXT("neck_01"), TEXT("neck"), TEXT("mixamorig:Neck"), TEXT("Neck"), TEXT("neck_02"), TEXT("Bip01_Neck") },
+			OutLandmarks.NeckLoc);
+
+		OutLandmarks.bHasSpineTop = TryAnyBoneLoc(
+			{ TEXT("spine_05"), TEXT("spine_04"), TEXT("spine_03"), TEXT("mixamorig:Spine2"), TEXT("UpperChest"), TEXT("Chest"), TEXT("spine.003"), TEXT("spine.002"), TEXT("Bip01_Spine2") },
+			OutLandmarks.SpineTopLoc);
+
+		OutLandmarks.bHasSpineMid = TryAnyBoneLoc(
+			{ TEXT("spine_03"), TEXT("spine_02"), TEXT("mixamorig:Spine1"), TEXT("mixamorig:Spine"), TEXT("Chest"), TEXT("Spine"), TEXT("spine.002"), TEXT("spine.001"), TEXT("Bip01_Spine1") },
+			OutLandmarks.SpineMidLoc);
+
+		OutLandmarks.bHasHead = TryAnyBoneXf(
+			{ TEXT("head"), TEXT("mixamorig:Head"), TEXT("Head"), TEXT("Bip01_Head") },
+			OutLandmarks.HeadWorldTransform, OutLandmarks.HeadBoneIndex);
+
+		OutLandmarks.bHasClavicles = TryAnyPair(
+			{
+				{ TEXT("clavicle_l"), TEXT("clavicle_r") },
+				{ TEXT("mixamorig:LeftShoulder"), TEXT("mixamorig:RightShoulder") },
+				{ TEXT("LeftShoulder"), TEXT("RightShoulder") },
+				{ TEXT("shoulder_l"), TEXT("shoulder_r") },
+				{ TEXT("shoulder.L"), TEXT("shoulder.R") },
+				{ TEXT("clavicle.L"), TEXT("clavicle.R") },
+				{ TEXT("L_Clavicle"), TEXT("R_Clavicle") },
+				{ TEXT("Bip01_L_Clavicle"), TEXT("Bip01_R_Clavicle") }
+			},
+			OutLandmarks.ClavicleLLoc, OutLandmarks.ClavicleRLoc,
+			&OutLandmarks.ClavicleLBoneIndex, &OutLandmarks.ClavicleRBoneIndex);
+
+		OutLandmarks.bHasUpperArms = TryAnyPair(
+			{
+				{ TEXT("upperarm_l"), TEXT("upperarm_r") },
+				{ TEXT("mixamorig:LeftArm"), TEXT("mixamorig:RightArm") },
+				{ TEXT("LeftUpperArm"), TEXT("RightUpperArm") },
+				{ TEXT("LeftArm"), TEXT("RightArm") },
+				{ TEXT("upper_arm.L"), TEXT("upper_arm.R") },
+				{ TEXT("upperarm.L"), TEXT("upperarm.R") },
+				{ TEXT("arm_l"), TEXT("arm_r") },
+				{ TEXT("L_UpperArm"), TEXT("R_UpperArm") },
+				{ TEXT("Bip01_L_UpperArm"), TEXT("Bip01_R_UpperArm") }
+			},
+			OutLandmarks.UpperArmLLoc, OutLandmarks.UpperArmRLoc,
+			&OutLandmarks.UpperArmLBoneIndex, &OutLandmarks.UpperArmRBoneIndex);
+
+		OutLandmarks.bHasEyes = TryAnyPair(
+			{
+				{ TEXT("FACIAL_L_Eye"), TEXT("FACIAL_R_Eye") },
+				{ TEXT("eye_l"), TEXT("eye_r") },
+				{ TEXT("eyeball_l"), TEXT("eyeball_r") },
+				{ TEXT("mixamorig:LeftEye"), TEXT("mixamorig:RightEye") },
+				{ TEXT("LeftEye"), TEXT("RightEye") },
+				{ TEXT("eye.L"), TEXT("eye.R") }
+			},
+			OutLandmarks.EyeLLoc, OutLandmarks.EyeRLoc);
+	}
+
 	FScopedIntCVarOverrides::FScopedIntCVarOverrides(bool bInFlushBeforeAndAfter)
 		: bFlushBeforeAndAfter(bInFlushBeforeAndAfter)
 	{
@@ -2516,7 +2768,6 @@ namespace ADO_NS
 		const int32 ReflMethodInt = GetCVarInt(TEXT("r.ReflectionMethod"), static_cast<int32>(EReflectionMethod::Lumen));
 		const bool bRtProject = GetCVarInt(TEXT("r.RayTracing"), 0) != 0;
 		const bool bRtRuntime = bRtProject && (GetCVarInt(TEXT("r.RayTracing.Enable"), 1) != 0);
-		const bool bLumenHwrt = GetCVarInt(TEXT("r.Lumen.HardwareRayTracing"), 1) != 0;
 
 		EDynamicGlobalIlluminationMethod::Type GiMethod = EDynamicGlobalIlluminationMethod::None;
 		switch (GiMethodInt)
@@ -2544,7 +2795,9 @@ namespace ADO_NS
 			CaptureComp->PostProcessSettings.bOverride_LumenSurfaceCacheResolution = true;
 			CaptureComp->PostProcessSettings.LumenSurfaceCacheResolution = 1.0f;
 		}
-		CaptureComp->bUseRayTracingIfEnabled = (bRtRuntime && bLumenHwrt);
+		// UE 5.9 SceneCaptureRendering.cpp:781: bUseRayTracingIfEnabled gates ALL SceneCapture ray tracing
+		// (RT Shadows, MegaLights RT, RT Translucency, standalone RT reflections), not only Lumen HWRT.
+		CaptureComp->bUseRayTracingIfEnabled = bRtRuntime;
 	}
 
 	void FCaptureSession::PrepareFrameForComponents(const TArray<UPrimitiveComponent*>& Components)
@@ -2659,11 +2912,12 @@ namespace ADO_NS
 					const float FrameOrthoW = FMath::Max(Span * 1.4f, 40.0f);
 
 					TArray<UPrimitiveComponent*> SingleComp = { Skinned };
-					MarkCameraCutIfViewChanged(SingleComp, FrameCamLoc, FrameCamRot, /*bOrthographic=*/true, FrameOrthoW);
+					const float DispatchFar = FMath::Max(FrameCamDist + Span * 2.5f, 400.0f);
+					const float EffectiveDispatchFar = (DispatchFar < 100000.0f) ? DispatchFar : -1.0f;
+					MarkCameraCutIfViewChanged(SingleComp, FrameCamLoc, FrameCamRot, /*bOrthographic=*/true, FrameOrthoW, 0u, EffectiveDispatchFar);
 					CaptureComp->ProjectionType = ECameraProjectionMode::Orthographic;
 					CaptureComp->OrthoWidth = FrameOrthoW;
-					const float DispatchFar = FMath::Max(FrameCamDist + Span * 2.5f, 400.0f);
-					CaptureComp->MaxViewDistanceOverride = (DispatchFar < 100000.0f) ? DispatchFar : -1.0f;
+					CaptureComp->MaxViewDistanceOverride = EffectiveDispatchFar;
 					CaptureComp->SetWorldLocationAndRotation(FrameCamLoc, FrameCamRot);
 					CaptureComp->PrimitiveRenderMode = ESceneCapturePrimitiveRenderMode::PRM_UseShowOnlyList;
 					CaptureComp->ClearShowOnlyComponents();
@@ -2750,16 +3004,9 @@ namespace ADO_NS
 			(bEnableHairStrands ? 8u : 0u);
 
 		const float ClampedOrthoOrFov = bOrthographic ? OutFrame.OrthoWidth : OutFrame.FovDeg;
-		MarkCameraCutIfViewChanged(ExpandedComps, CamLoc, CamRot, bOrthographic, ClampedOrthoOrFov, ShowFlagsKey);
-		CaptureComp->ProjectionType = bOrthographic ? ECameraProjectionMode::Orthographic : ECameraProjectionMode::Perspective;
-		float ActiveOrthoFar = -1.0f;
-		if (bOrthographic)
+		auto ComputeTightOrthoFar = [&]() -> float
 		{
-			CaptureComp->OrthoWidth = OutFrame.OrthoWidth;
-			// Bound OrthoFarPlane tightly around ShowOnlyComps so UE 5.9's default 262,144 cm far plane
-			// does not quantize float32 SCS_SceneDepth to ~0.16-0.31 mm (right on the 0.25 mm Z-fight threshold!).
-			// Far-plane background pixels (DeviceZ == 0 -> ActiveOrthoFar) are remapped to 1.0e8f right after
-			// SCS_SceneDepth readback so all downstream foreground/background depth gates stay 100% exact.
+			if (!bOrthographic) return -1.0f;
 			const FVector CamFwd = FRotationMatrix(CamRot).GetScaledAxis(EAxis::X);
 			FBox CompsUnionBox(ForceInit);
 			for (UPrimitiveComponent* C : ExpandedComps)
@@ -2771,19 +3018,24 @@ namespace ADO_NS
 					CompsUnionBox += CB;
 				}
 			}
-			if (CompsUnionBox.IsValid)
-			{
-				const FVector BoxCenter = CompsUnionBox.GetCenter();
-				const FVector BoxExt = CompsUnionBox.GetExtent();
-				const double CenterDepth = FVector::DotProduct(BoxCenter - CamLoc, CamFwd);
-				const double HalfProj =
-					FMath::Abs(CamFwd.X) * BoxExt.X +
-					FMath::Abs(CamFwd.Y) * BoxExt.Y +
-					FMath::Abs(CamFwd.Z) * BoxExt.Z;
-				const double MaxSpan = FMath::Max(CompsUnionBox.GetSize().GetMax(), static_cast<double>(OutFrame.OrthoWidth));
-				const double TightFar = FMath::Max(CenterDepth + HalfProj + FMath::Max(MaxSpan * 2.0, 250.0), 400.0);
-				ActiveOrthoFar = (TightFar < 100000.0) ? static_cast<float>(TightFar) : -1.0f;
-			}
+			if (!CompsUnionBox.IsValid) return -1.0f;
+			const FVector BoxCenter = CompsUnionBox.GetCenter();
+			const FVector BoxExt = CompsUnionBox.GetExtent();
+			const double CenterDepth = FVector::DotProduct(BoxCenter - CamLoc, CamFwd);
+			const double HalfProj =
+				FMath::Abs(CamFwd.X) * BoxExt.X +
+				FMath::Abs(CamFwd.Y) * BoxExt.Y +
+				FMath::Abs(CamFwd.Z) * BoxExt.Z;
+			const double MaxSpan = FMath::Max(CompsUnionBox.GetSize().GetMax(), static_cast<double>(OutFrame.OrthoWidth));
+			const double TightFar = FMath::Max(CenterDepth + HalfProj + FMath::Max(MaxSpan * 2.0, 250.0), 400.0);
+			return (TightFar < 100000.0) ? static_cast<float>(TightFar) : -1.0f;
+		};
+		const float ActiveOrthoFar = ComputeTightOrthoFar();
+		MarkCameraCutIfViewChanged(ExpandedComps, CamLoc, CamRot, bOrthographic, ClampedOrthoOrFov, ShowFlagsKey, ActiveOrthoFar);
+		CaptureComp->ProjectionType = bOrthographic ? ECameraProjectionMode::Orthographic : ECameraProjectionMode::Perspective;
+		if (bOrthographic)
+		{
+			CaptureComp->OrthoWidth = OutFrame.OrthoWidth;
 			CaptureComp->MaxViewDistanceOverride = ActiveOrthoFar;
 		}
 		else
@@ -2857,11 +3109,13 @@ namespace ADO_NS
 		{
 			bOk = CapturePass(ESceneCaptureSource::SCS_SceneDepth, OutFrame.DepthPixels);
 		}
-		if (bOk && bOrthographic && ActiveOrthoFar > 0.0f)
+		if (bOk && bOrthographic)
 		{
-			// UE 5.9 FReversedZOrthoMatrix maps cleared background DeviceZ=0 to ActiveOrthoFar;
-			// remap background pixels to 1.0e8f (matching SoftwareRasterizeAovFrame) so callers never mistake far-plane sky for foreground!
-			const float BgThreshold = ActiveOrthoFar * 0.999f;
+			// UE 5.9 SceneCaptureRendering.cpp:1238: when MaxViewDistanceOverride <= 0, OrthoFarPlane defaults to
+			// UE_FLOAT_HUGE_DISTANCE / 4.0 (262,144 cm). Remap cleared far-plane background pixels unconditionally
+			// to 1.0e8f (matching SoftwareRasterizeAovFrame) so downstream foreground/background gates stay exact.
+			const float EffectiveOrthoFar = (ActiveOrthoFar > 0.0f) ? ActiveOrthoFar : static_cast<float>(UE_FLOAT_HUGE_DISTANCE / 4.0);
+			const float BgThreshold = EffectiveOrthoFar * 0.999f;
 			for (FLinearColor& D : OutFrame.DepthPixels)
 			{
 				if (!FMath::IsFinite(D.R) || D.R >= BgThreshold)
@@ -2919,11 +3173,39 @@ namespace ADO_NS
 			(CaptureComp->ShowFlags.Specular ? 4u : 0u) |
 			(bEnableHairStrands ? 8u : 0u);
 		const float SafeOrthoOrFov = bOrthographic ? FMath::Max(OrthoWidthOrFov, 2.0f) : FMath::Clamp(OrthoWidthOrFov, 10.0f, 85.0f);
-		MarkCameraCutIfViewChanged(ExpandedComps, CamLoc, CamRot, bOrthographic, SafeOrthoOrFov, ShowFlagsKey);
+		float WarmupOrthoFar = -1.0f;
+		if (bOrthographic)
+		{
+			const FVector CamFwd = FRotationMatrix(CamRot).GetScaledAxis(EAxis::X);
+			FBox CompsUnionBox(ForceInit);
+			for (UPrimitiveComponent* C : ExpandedComps)
+			{
+				if (!C) continue;
+				const FBox CB = C->Bounds.GetBox();
+				if (CB.IsValid && !CB.Min.ContainsNaN() && !CB.Max.ContainsNaN())
+				{
+					CompsUnionBox += CB;
+				}
+			}
+			if (CompsUnionBox.IsValid)
+			{
+				const FVector BoxCenter = CompsUnionBox.GetCenter();
+				const FVector BoxExt = CompsUnionBox.GetExtent();
+				const double CenterDepth = FVector::DotProduct(BoxCenter - CamLoc, CamFwd);
+				const double HalfProj =
+					FMath::Abs(CamFwd.X) * BoxExt.X +
+					FMath::Abs(CamFwd.Y) * BoxExt.Y +
+					FMath::Abs(CamFwd.Z) * BoxExt.Z;
+				const double MaxSpan = FMath::Max(CompsUnionBox.GetSize().GetMax(), static_cast<double>(SafeOrthoOrFov));
+				const double TightFar = FMath::Max(CenterDepth + HalfProj + FMath::Max(MaxSpan * 2.0, 250.0), 400.0);
+				WarmupOrthoFar = (TightFar < 100000.0) ? static_cast<float>(TightFar) : -1.0f;
+			}
+		}
+		MarkCameraCutIfViewChanged(ExpandedComps, CamLoc, CamRot, bOrthographic, SafeOrthoOrFov, ShowFlagsKey, WarmupOrthoFar);
 		CaptureComp->ProjectionType = bOrthographic ? ECameraProjectionMode::Orthographic : ECameraProjectionMode::Perspective;
 		if (bOrthographic) CaptureComp->OrthoWidth = SafeOrthoOrFov;
 		else CaptureComp->FOVAngle = SafeOrthoOrFov;
-		CaptureComp->MaxViewDistanceOverride = -1.0f;
+		CaptureComp->MaxViewDistanceOverride = WarmupOrthoFar;
 		CaptureComp->ShowFlags.SetHair(bEnableHairStrands);
 		CaptureComp->SetWorldLocationAndRotation(CamLoc, CamRot);
 		CaptureComp->PrimitiveRenderMode = ESceneCapturePrimitiveRenderMode::PRM_UseShowOnlyList;
@@ -2971,11 +3253,9 @@ namespace ADO_NS
 			(Flags.bSpecular ? 4u : 0u) |
 			(Flags.bEnableHairStrands ? 8u : 0u);
 		const float SafeOrthoOrFov = bOrthographic ? FMath::Max(OrthoWidthOrFov, 2.0f) : FMath::Clamp(OrthoWidthOrFov, 10.0f, 85.0f);
-		MarkCameraCutIfViewChanged(ExpandedComps, CamLoc, CamRot, bOrthographic, SafeOrthoOrFov, ShowFlagsKey);
-		CaptureComp->ProjectionType = bOrthographic ? ECameraProjectionMode::Orthographic : ECameraProjectionMode::Perspective;
+		float ActiveOrthoFar = -1.0f;
 		if (bOrthographic)
 		{
-			CaptureComp->OrthoWidth = SafeOrthoOrFov;
 			// Match CaptureAovFrame's tight OrthoFarPlane so reverse-Z depth precision stays sharp during ContactShadows raymarching
 			const FVector CamFwd = FRotationMatrix(CamRot).GetScaledAxis(EAxis::X);
 			FBox CompsUnionBox(ForceInit);
@@ -2988,7 +3268,6 @@ namespace ADO_NS
 					CompsUnionBox += CB;
 				}
 			}
-			float ActiveOrthoFar = -1.0f;
 			if (CompsUnionBox.IsValid)
 			{
 				const FVector BoxCenter = CompsUnionBox.GetCenter();
@@ -3002,6 +3281,12 @@ namespace ADO_NS
 				const double TightFar = FMath::Max(CenterDepth + HalfProj + FMath::Max(MaxSpan * 2.0, 250.0), 400.0);
 				ActiveOrthoFar = (TightFar < 100000.0) ? static_cast<float>(TightFar) : -1.0f;
 			}
+		}
+		MarkCameraCutIfViewChanged(ExpandedComps, CamLoc, CamRot, bOrthographic, SafeOrthoOrFov, ShowFlagsKey, ActiveOrthoFar);
+		CaptureComp->ProjectionType = bOrthographic ? ECameraProjectionMode::Orthographic : ECameraProjectionMode::Perspective;
+		if (bOrthographic)
+		{
+			CaptureComp->OrthoWidth = SafeOrthoOrFov;
 			CaptureComp->MaxViewDistanceOverride = ActiveOrthoFar;
 		}
 		else
@@ -3266,12 +3551,14 @@ namespace ADO_NS
 		const FRotator& CamRot,
 		bool bOrthographic,
 		float OrthoWidthOrFov,
-		uint32 ShowFlagsKey)
+		uint32 ShowFlagsKey,
+		float MaxViewDistanceOverride)
 	{
 		if (!CaptureComp.IsValid()) return;
 		bool bChanged = !bHasLastCaptureView ||
 			bLastOrthographic != bOrthographic ||
 			!FMath::IsNearlyEqual(LastOrthoOrFov, OrthoWidthOrFov, 1.0e-3f) ||
+			!FMath::IsNearlyEqual(LastMaxViewDistanceOverride, MaxViewDistanceOverride, 1.0e-2f) ||
 			!LastCamLoc.Equals(CamLoc, 1.0e-2) ||
 			!LastCamRot.Equals(CamRot, 1.0e-2) ||
 			LastShowFlagsKey != ShowFlagsKey ||
@@ -3295,6 +3582,7 @@ namespace ADO_NS
 			LastCamRot = CamRot;
 			bLastOrthographic = bOrthographic;
 			LastOrthoOrFov = OrthoWidthOrFov;
+			LastMaxViewDistanceOverride = MaxViewDistanceOverride;
 			LastShowFlagsKey = ShowFlagsKey;
 			LastShowOnlyComps.Reset(ShowOnlyComps.Num());
 			for (UPrimitiveComponent* C : ShowOnlyComps)
@@ -3499,6 +3787,8 @@ namespace ADO_NS
 		PP.DynamicGlobalIlluminationMethod = EDynamicGlobalIlluminationMethod::Lumen;
 		PP.bOverride_ReflectionMethod = true;
 		PP.ReflectionMethod = EReflectionMethod::Lumen;
+		PP.bOverride_LumenSurfaceCacheResolution = true;
+		PP.LumenSurfaceCacheResolution = 1.0f;
 		PP.bOverride_AutoExposureMethod = true;
 		PP.AutoExposureMethod = EAutoExposureMethod::AEM_Basic;
 		// UE 5.9 PostProcessEyeAdaptation.cpp:661-670: when r.DefaultFeature.AutoExposure.ExtendDefaultLuminanceRange != 0
