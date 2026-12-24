@@ -238,6 +238,7 @@ namespace ADO_NS
 		const bool bHasAutoDestroyProp = bIsNiagaraLike && NiagaraVfxInternal::TryReflectiveBoolPropertyGet(VfxComponent, TEXT("bAutoDestroy"), bSavedAutoDestroy);
 		bool bSavedForceSolo = false;
 		const bool bHasForceSoloState = bIsNiagaraLike && NiagaraVfxInternal::TryReflectiveBoolGetter(VfxComponent, TEXT("GetForceSolo"), bSavedForceSolo);
+		bool bForcedSoloForAudit = false;
 		bool bSavedPaused = false;
 		const bool bHasPausedState = bIsNiagaraLike && NiagaraVfxInternal::TryReflectiveBoolGetter(VfxComponent, TEXT("IsPaused"), bSavedPaused);
 		const bool bSavedTickEnabled = VfxComponent->IsComponentTickEnabled();
@@ -259,7 +260,7 @@ namespace ADO_NS
 			{
 				NiagaraVfxInternal::TryReflectiveBoolPropertySet(LiveComp, TEXT("bAutoDestroy"), true);
 			}
-			if (bHasForceSoloState && !bSavedForceSolo)
+			if (bForcedSoloForAudit)
 			{
 				NiagaraVfxInternal::TryReflectiveBoolCall(LiveComp, TEXT("SetForceSolo"), false);
 			}
@@ -267,9 +268,11 @@ namespace ADO_NS
 			{
 				NiagaraVfxInternal::TryReflectiveBoolCall(LiveComp, TEXT("SetPaused"), true);
 			}
-			// UNiagaraComponent::SetForceSolo(false) manages tick enablement internally; calling
-			// SetComponentTickEnabled directly afterward trips UNiagaraComponent's solo/tick ensure().
-			if (!(bIsNiagaraLike && bHasForceSoloState))
+			// UNiagaraComponent strictly owns its own ComponentTickEnabled state (NiagaraComponent.cpp:945-952,
+			// 1491, 1845, 4792: ensure(SystemInstanceController->IsSolo() == IsComponentTickEnabled())) across
+			// activation, SetForceSolo(), and OnSystemComplete(), and this audit never toggles tick on Niagara.
+			// Restore ComponentTickEnabled only on non-Niagara components (e.g. Cascade UParticleSystemComponent).
+			if (!bIsNiagaraLike)
 			{
 				LiveComp->SetComponentTickEnabled(bSavedTickEnabled);
 			}
@@ -312,6 +315,10 @@ namespace ADO_NS
 		// are still alive when VfxAov0 is captured, while looping emitters have spawned initial particles.
 		if (bIsNiagaraLike && bEmitterActiveAndVisible && Report.bUsedHardwareRhi)
 		{
+			if (bHasForceSoloState && !bSavedForceSolo)
+			{
+				bForcedSoloForAudit = true;
+			}
 			if (!NiagaraVfxInternal::TryAdvanceNiagaraSimulation(VfxComponent, 2, 0.033f, /*bInitialWarmup=*/true) || !WeakVfxComp.IsValid())
 			{
 				Report.FailureCode = TEXT("VFX_CAPTURE_FAILED");

@@ -243,15 +243,15 @@ namespace ADO_NS
 							if (FMath::Abs(LPrevN - BgLum) > FMath::Abs(LineLum - BgLum)) LineLum = LPrevN;
 
 							// On ultrawide canvases (e.g. 3840x1080), measure horizontal divider proportion against
-							// the 16:9 safe-zone width (SafeMaxX - SafeMinX) rather than full monitor width.
+							// the 16:9 safe-zone width (SafeMaxX - SafeMinX) rather than full monitor width,
+							// while scanning up to the full canvas dimension so wide outlined box borders always reach their corners.
 							const int32 SafeZoneW = FMath::Max(1, SafeMaxX - SafeMinX);
 							const int32 AxisLen = bHorizRule ? SafeZoneW : Height;
 							const int32 MinDividerRulePx = FMath::Max(200, AxisLen / 4);
-							const int32 MaxScanPx = FMath::Max(MinDividerRulePx + 1, AxisLen);
+							const int32 MaxScanPx = bHorizRule ? Width : Height;
 							int32 StraightRun = 1;
 							int32 EndX[2] = { x, x };
 							int32 EndY[2] = { y, y };
-							bool bHitTerm[2] = { false, false };
 							for (int32 Side = 0; Side < 2; ++Side)
 							{
 								const int32 Sign = (Side == 0) ? -1 : 1;
@@ -273,7 +273,6 @@ namespace ADO_NS
 									{
 										EndX[Side] = Rx;
 										EndY[Side] = Ry;
-										bHitTerm[Side] = true;
 										break;
 									}
 									EndX[Side] = Rx;
@@ -283,19 +282,21 @@ namespace ADO_NS
 							}
 							if (StraightRun >= MinDividerRulePx)
 							{
-								// Reject hollow outlined UI box borders: if a straight-run endpoint turns 90 deg
-								// into a perpendicular stroke of the same LineLum (distinct from BgLum) for >= 6 px
-								// along +N or -N, it is a rectangular box/button border (subject to WCAG 1.4.11),
-								// NOT a standalone decorative divider rule!
+								// Reject hollow outlined UI box borders: if either straight-run endpoint (including
+								// canvas-margin endpoints at x=0/Width-1 or y=0/Height-1) turns 90 deg into a
+								// perpendicular stroke of the same LineLum (distinct from BgLum) for >= 6 px along
+								// +N or -N, it is a rectangular box/button border (subject to WCAG 1.4.11), NOT a
+								// standalone decorative divider rule!
 								bool bFormsBoxCorner = false;
 								if (FMath::Abs(LineLum - BgLum) > BackingTol)
 								{
 									auto HasPerpCornerAt = [&](int32 Cx, int32 Cy, int32 SignT) -> bool
 									{
-										for (int32 Shift = 0; Shift >= -1; --Shift)
+										for (int32 Shift = 1; Shift >= -1; --Shift)
 										{
 											const int32 Bx = Cx + Tx * SignT * Shift;
 											const int32 By = Cy + Ty * SignT * Shift;
+											if (Bx < 0 || Bx >= Width || By < 0 || By >= Height) continue;
 											for (int32 NSign : { -1, 1 })
 											{
 												int32 PerpMatch = 0;
@@ -319,8 +320,8 @@ namespace ADO_NS
 										}
 										return false;
 									};
-									if ((bHitTerm[0] && HasPerpCornerAt(EndX[0], EndY[0], -1)) ||
-										(bHitTerm[1] && HasPerpCornerAt(EndX[1], EndY[1], 1)))
+									if (HasPerpCornerAt(EndX[0], EndY[0], -1) ||
+										HasPerpCornerAt(EndX[1], EndY[1], 1))
 									{
 										bFormsBoxCorner = true;
 									}

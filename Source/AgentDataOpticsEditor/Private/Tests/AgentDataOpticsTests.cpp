@@ -7302,6 +7302,32 @@ bool FADO_BugHunt4Wave3RegressionsTest::RunTest(const FString& Parameters)
 			TestEqual(TEXT("Bug #83: Hollow box reports HUD_LOW_INTERNAL_TEXT_CONTRAST"),
 				BoxRep.FailureCode, FString(TEXT("HUD_LOW_INTERNAL_TEXT_CONTRAST")));
 		}
+
+		// 6c: Full-width hollow low-contrast outlined box touching canvas edges (x=0..W-1) MUST also fail WCAG
+		{
+			constexpr int32 W = 640, H = 360;
+			TArray<FColor> Px;
+			Px.Init(FColor(18, 20, 24, 255), W * H);
+			const int32 Bx0 = 0, Bx1 = W - 1, By0 = 120, By1 = 240;
+			const FColor LowOutline(56, 58, 64, 255);
+			for (int32 x = Bx0; x <= Bx1; ++x)
+			{
+				Px[By0 * W + x] = LowOutline;
+				Px[By1 * W + x] = LowOutline;
+			}
+			for (int32 y = By0; y <= By1; ++y)
+			{
+				Px[y * W + Bx0] = LowOutline;
+				Px[y * W + Bx1] = LowOutline;
+			}
+			const FString EdgeBoxPath = Dir / TEXT("edge_hollow_low_contrast_box.png");
+			TestTrue(TEXT("Saved edge-touching hollow box PNG"), ADO_NS::SaveColorBufferToPng(EdgeBoxPath, W, H, Px));
+			const FADOUmgHudOpticsReport EdgeBoxRep = Sub->RunUmgHudPngDataOptics(EdgeBoxPath, TEXT(""), 0.01f, 3.0f, 3.0f, TEXT(""));
+			TestFalse(FString::Printf(TEXT("Bug #83 edge-touching full-width hollow box MUST fail WCAG (%s)"), *EdgeBoxRep.SummaryLog),
+				EdgeBoxRep.bPassed);
+			TestEqual(TEXT("Bug #83 edge-touching hollow box reports HUD_LOW_INTERNAL_TEXT_CONTRAST"),
+				EdgeBoxRep.FailureCode, FString(TEXT("HUD_LOW_INTERNAL_TEXT_CONTRAST")));
+		}
 	}
 
 	// 7. Bug #87: RunExternalLearnedCharacterOptics with empty RoiDirectory does NOT delete files

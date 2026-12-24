@@ -1191,40 +1191,65 @@ namespace ADO_NS
 						const int32 OtherTrack = 1 - PrevTrack;
 						const double SameDist = FVector2D::Distance(P0, C0);
 						const double OtherDist = FVector2D::Distance(TrackXY[OtherTrack], C0);
-						bool bPelvisRelHandover = false;
+						const double TrackSepWorld = FVector2D::Distance(TrackXY[PrevTrack], TrackXY[OtherTrack]);
+
+						// Reject handover if C0 continues along PrevTrack's ongoing stance/skate motion so a coarse
+						// phase step on a skating foot sliding past OtherTrack's old position is never misclassified!
+						bool bContinuingSameMotion = false;
+						bool bHandoverDetected = false;
 						if (PrevFP.bHasPelvis && CurFP.bHasPelvis && bTrackRelValid[0] && bTrackRelValid[1])
 						{
 							const FVector2D PrevRel = P0 - PrevFP.PelvisXY;
 							const FVector2D CurRel = C0 - CurFP.PelvisXY;
-							const double RelSameDist = FVector2D::Distance(PrevRel, CurRel);
+							const FVector2D RelStep = CurRel - PrevRel;
+							const double RelSameDist = RelStep.Size();
 							const double RelOtherDist = FVector2D::Distance(TrackRelXY[OtherTrack], CurRel);
-							if (RelSameDist > 8.0)
+							const double TrackSepRel = FVector2D::Distance(TrackRelXY[PrevTrack], TrackRelXY[OtherTrack]);
+							if (bHasPrevTrackRelStep[PrevTrack])
 							{
-								if (RelOtherDist < 0.75 * RelSameDist)
+								const double PrevStepLen = PrevTrackRelStep[PrevTrack].Size();
+								if (RelSameDist > 1e-3 && PrevStepLen > 1e-3 &&
+									FVector2D::DotProduct(RelStep, PrevTrackRelStep[PrevTrack]) > 0.5 * RelSameDist * PrevStepLen)
 								{
-									bPelvisRelHandover = true;
+									bContinuingSameMotion = true;
 								}
-								else if (bHasPrevTrackRelStep[PrevTrack])
+							}
+							if (!bContinuingSameMotion && RelSameDist > 8.0)
+							{
+								// Case 1 (Marching / stationary-footprint handover): landed tightly on OtherTrack's
+								// pelvis-relative footprint (<= Min(8 cm, 50% of inter-foot spacing), never a 20+ cm miss).
+								if (TrackSepRel >= 8.0 && RelOtherDist <= FMath::Min(8.0, 0.50 * TrackSepRel))
 								{
-									// Striding handover: newly planted opposite foot jumps across the pelvis-relative
-									// foot separation midline AND reverses the prior stance-sweep direction (toe-off -> heel-strike).
-									const FVector2D TrackSep = TrackRelXY[OtherTrack] - TrackRelXY[PrevTrack];
-									const double SepLen = TrackSep.Size();
-									if (SepLen >= 8.0 && FVector2D::DotProduct(CurRel - PrevRel, PrevTrackRelStep[PrevTrack]) < 0.0)
+									bHandoverDetected = true;
+								}
+								else if (bHasPrevTrackRelStep[PrevTrack] &&
+									FVector2D::DotProduct(RelStep, PrevTrackRelStep[PrevTrack]) < 0.0)
+								{
+									// Case 2 (Striding Left<->Right handover): reverses prior backward stance sweep
+									// (toe-off -> heel-strike) AND shifts laterally perpendicular to the stride axis
+									// onto OtherTrack's side (preventing same-foot forward/backward skate oscillations).
+									const FVector2D StrideDir = PrevTrackRelStep[PrevTrack].GetSafeNormal();
+									if (!StrideDir.IsNearlyZero())
 									{
-										const FVector2D SepDir = TrackSep / SepLen;
-										const FVector2D MidRel = 0.5 * (TrackRelXY[PrevTrack] + TrackRelXY[OtherTrack]);
-										const double PrevProj = FVector2D::DotProduct(PrevRel - MidRel, SepDir);
-										const double CurProj = FVector2D::DotProduct(CurRel - MidRel, SepDir);
-										if (PrevProj < -0.20 * SepLen && CurProj > 0.20 * SepLen)
+										const FVector2D LatDir(-StrideDir.Y, StrideDir.X);
+										const double PrevLat = FVector2D::DotProduct(PrevRel, LatDir);
+										const double OtherLat = FVector2D::DotProduct(TrackRelXY[OtherTrack], LatDir);
+										const double CurLat = FVector2D::DotProduct(CurRel, LatDir);
+										const double LatSep = FMath::Abs(OtherLat - PrevLat);
+										if (LatSep >= 6.0 && FMath::Abs(CurLat - OtherLat) <= 0.45 * LatSep)
 										{
-											bPelvisRelHandover = true;
+											bHandoverDetected = true;
 										}
 									}
 								}
 							}
 						}
-						if ((SameDist > 8.0 && OtherDist < 0.75 * SameDist) || bPelvisRelHandover)
+						else if (SameDist > 8.0 && TrackSepWorld >= 8.0 && OtherDist <= FMath::Min(8.0, 0.50 * TrackSepWorld))
+						{
+							bHandoverDetected = true;
+						}
+
+						if (bHandoverDetected)
 						{
 							bOppositeFootHandover = true;
 							UpdateTrackState(OtherTrack, C0, /*bRecordRelStepFromPrev=*/false);
