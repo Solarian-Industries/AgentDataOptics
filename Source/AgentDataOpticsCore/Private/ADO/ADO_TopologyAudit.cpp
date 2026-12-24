@@ -833,7 +833,6 @@ namespace ADO_NS
 			if (Normals.Num() < 2) continue;
 			const int32 EA = static_cast<int32>(EKV.Key & 0xFFFFFFFFull);
 			const int32 EB = static_cast<int32>(EKV.Key >> 32);
-			if (OpenBorderCanon.Contains(EA) || OpenBorderCanon.Contains(EB)) continue;
 			// Evaluate worst pairwise dihedral across all incident normals (catches 2-face creases,
 			// non-manifold >= 3-face edges, and 180-deg back-to-back duplicate inverted-winding folds).
 			float WorstDeg = 0.0f;
@@ -916,10 +915,18 @@ namespace ADO_NS
 		{
 			if (const FMeshDescription* BodyMD = OptionalReferenceBodyMesh->GetMeshDescription(0); BodyMD && !BodyMD->IsEmpty())
 			{
-				struct FAuditBodyObs { FVector3f Pos; FVector3f Norm; float MaxEdgeCm; };
-				TArray<FAuditBodyObs> BodyObs;
-				TMap<FIntVector, TArray<int32>> BodyObsGrid;
-				constexpr float AuditBodyCell = 1.6f;
+				// Build a triangle spatial grid on BodyMD (instead of nearest-vertex tangent planes) so convex curved
+				// limbs/necks/wrists never false-fail TOPO_INITIAL_PENETRATION from vertex-plane sagitta!
+				struct FAuditBodyTri
+				{
+					FVector P0, P1, P2;
+					FVector N0, N1, N2;
+					FVector FaceNorm;
+				};
+				TArray<FAuditBodyTri> BodyTris;
+				TMap<FIntVector, TArray<int32>> BodyTriGrid;
+				TArray<int32> OversizedBodyTris;
+				constexpr float AuditBodyCell = 2.0f;
 
 				const FStaticMeshConstAttributes BAttrs(*BodyMD);
 				const TVertexAttributesConstRef<FVector3f> BPos = BodyMD->GetVertexPositions();
@@ -927,8 +934,6 @@ namespace ADO_NS
 				const int32 MaxBVID = BodyMD->Vertices().GetArraySize();
 				TArray<FVector3f> BNorm;
 				BNorm.Init(FVector3f::ZeroVector, MaxBVID);
-				TArray<float> BMaxE;
-				BMaxE.Init(0.90f, MaxBVID);
 
 				TArray<int32> BCanon;
 				TMap<int32, TArray<int32>> BGroups;
@@ -947,10 +952,6 @@ namespace ADO_NS
 					if (!BCanon.IsValidIndex(B0) || !BCanon.IsValidIndex(B1) || !BCanon.IsValidIndex(B2)) continue;
 					const FVector3f P0 = BPos[FVertexID(B0)], P1 = BPos[FVertexID(B1)], P2 = BPos[FVertexID(B2)];
 					if (P0.ContainsNaN() || P1.ContainsNaN() || P2.ContainsNaN()) continue;
-					const float E01 = FVector3f::Dist(P0, P1), E12 = FVector3f::Dist(P1, P2), E20 = FVector3f::Dist(P2, P0);
-					BMaxE[B0] = FMath::Clamp(FMath::Max3(BMaxE[B0], E01, E20), 0.45f, 2.85f);
-					BMaxE[B1] = FMath::Clamp(FMath::Max3(BMaxE[B1], E01, E12), 0.45f, 2.85f);
-					BMaxE[B2] = FMath::Clamp(FMath::Max3(BMaxE[B2], E12, E20), 0.45f, 2.85f);
 
 					const int32 C0 = BCanon[B0], C1 = BCanon[B1], C2 = BCanon[B2];
 					if (C0 == INDEX_NONE || C1 == INDEX_NONE || C2 == INDEX_NONE) continue;
@@ -1008,14 +1009,52 @@ namespace ADO_NS
 						if (BGeomSums[bi].Normalize()) BNorm[bi] = BGeomSums[bi];
 					}
 				}
-				for (const FVertexID BVID : BodyMD->Vertices().GetElementIDs())
+				BodyTris.Reserve(BodyMD->Triangles().Num());
+				for (const FTriangleID BTID : BodyMD->Triangles().GetElementIDs())
 				{
-					const int32 BIdx = BVID.GetValue();
-					const FVector3f BP = BPos[BVID];
-					if (!BP.ContainsNaN() && !BNorm[BIdx].IsNearlyZero())
+					const TArrayView<const FVertexInstanceID> BTI = BodyMD->GetTriangleVertexInstances(BTID);
+					if (BTI.Num() < 3) continue;
+					const int32 B0 = BodyMD->GetVertexInstanceVertex(BTI[0]).GetValue();
+					const int32 B1 = BodyMD->GetVertexInstanceVertex(BTI[1]).GetValue();
+					const int32 B2 = BodyMD->GetVertexInstanceVertex(BTI[2]).GetValue();
+					if (!BNorm.IsValidIndex(B0) || !BNorm.IsValidIndex(B1) || !BNorm.IsValidIndex(B2)) continue;
+					const FVector3f P0f = BPos[FVertexID(B0)], P1f = BPos[FVertexID(B1)], P2f = BPos[FVertexID(B2)];
+					if (P0f.ContainsNaN() || P1f.ContainsNaN() || P2f.ContainsNaN()) continue;
+					const FVector P0(P0f), P1(P1f), P2(P2f);
+					FVector FaceN = FVector::CrossProduct(P2 - P0, P1 - P0);
+					if (!FaceN.Normalize()) continue;
+					const FVector N0 = BNorm[B0].IsNearlyZero() ? FaceN : FVector(BNorm[B0]).GetSafeNormal();
+					const FVector N1 = BNorm[B1].IsNearlyZero() ? FaceN : FVector(BNorm[B1]).GetSafeNormal();
+					const FVector N2 = BNorm[B2].IsNearlyZero() ? FaceN : FVector(BNorm[B2]).GetSafeNormal();
+					const FVector AvgVN = N0 + N1 + N2;
+					if (!AvgVN.IsNearlyZero() && FVector::DotProduct(FaceN, AvgVN) < 0.0)
 					{
-						const int32 OIdx = BodyObs.Add({ BP, BNorm[BIdx], BMaxE[BIdx] });
-						BodyObsGrid.FindOrAdd(TopologyAuditInternal::Quantize3DCell(BP, AuditBodyCell)).Add(OIdx);
+						FaceN = -FaceN;
+					}
+					const int32 TIdx = BodyTris.Add({ P0, P1, P2, N0, N1, N2, FaceN });
+					const FVector3f MinP(FMath::Min3(P0f.X, P1f.X, P2f.X), FMath::Min3(P0f.Y, P1f.Y, P2f.Y), FMath::Min3(P0f.Z, P1f.Z, P2f.Z));
+					const FVector3f MaxP(FMath::Max3(P0f.X, P1f.X, P2f.X), FMath::Max3(P0f.Y, P1f.Y, P2f.Y), FMath::Max3(P0f.Z, P1f.Z, P2f.Z));
+					const FIntVector CMin = TopologyAuditInternal::Quantize3DCell(MinP, AuditBodyCell);
+					const FIntVector CMax = TopologyAuditInternal::Quantize3DCell(MaxP, AuditBodyCell);
+					const int64 SpanX = static_cast<int64>(CMax.X) - static_cast<int64>(CMin.X) + 1;
+					const int64 SpanY = static_cast<int64>(CMax.Y) - static_cast<int64>(CMin.Y) + 1;
+					const int64 SpanZ = static_cast<int64>(CMax.Z) - static_cast<int64>(CMin.Z) + 1;
+					if (SpanX <= 0 || SpanY <= 0 || SpanZ <= 0 || SpanX > 64 || SpanY > 64 || SpanZ > 64 || (SpanX * SpanY * SpanZ) > 64)
+					{
+						OversizedBodyTris.Add(TIdx);
+					}
+					else
+					{
+						for (int32 gx = CMin.X; gx <= CMax.X; ++gx)
+						{
+							for (int32 gy = CMin.Y; gy <= CMax.Y; ++gy)
+							{
+								for (int32 gz = CMin.Z; gz <= CMax.Z; ++gz)
+								{
+									BodyTriGrid.FindOrAdd(FIntVector(gx, gy, gz)).Add(TIdx);
+								}
+							}
+						}
 					}
 				}
 
@@ -1082,6 +1121,10 @@ namespace ADO_NS
 					}
 				}
 
+				TArray<uint32> TriVisitStamp;
+				TriVisitStamp.Init(0u, BodyTris.Num());
+				uint32 CurVisitStamp = 0u;
+
 				for (const auto& CKV : CanonPos)
 				{
 					const FVector3f P = CKV.Value;
@@ -1126,9 +1169,36 @@ namespace ADO_NS
 					}
 					if (bExposedToOpenSplit) continue;
 
+					++CurVisitStamp;
+					if (CurVisitStamp == 0u)
+					{
+						if (TriVisitStamp.Num() > 0)
+						{
+							FMemory::Memzero(TriVisitStamp.GetData(), static_cast<SIZE_T>(TriVisitStamp.Num()) * sizeof(uint32));
+						}
+						CurVisitStamp = 1u;
+					}
+
+					const FVector Pd(P);
 					const FIntVector BC = TopologyAuditInternal::Quantize3DCell(P, AuditBodyCell);
-					float BestD2 = 4.5f * 4.5f;
-					int32 BestBO = INDEX_NONE;
+					double BestD2 = 4.5 * 4.5;
+					int32 BestTriIdx = INDEX_NONE;
+					FVector BestClosest = FVector::ZeroVector;
+					auto TestBodyTri = [&](int32 TIdx)
+					{
+						if (TriVisitStamp[TIdx] == CurVisitStamp) return;
+						TriVisitStamp[TIdx] = CurVisitStamp;
+						const FAuditBodyTri& T = BodyTris[TIdx];
+						const FVector C = FMath::ClosestPointOnTriangleToPoint(Pd, T.P0, T.P1, T.P2);
+						const double D2 = FVector::DistSquared(Pd, C);
+						if (D2 < BestD2)
+						{
+							BestD2 = D2;
+							BestTriIdx = TIdx;
+							BestClosest = C;
+						}
+					};
+
 					for (int32 r = 0; r <= 3; ++r)
 					{
 						for (int32 dx = -r; dx <= r; ++dx)
@@ -1138,36 +1208,63 @@ namespace ADO_NS
 								for (int32 dz = -r; dz <= r; ++dz)
 								{
 									if (r > 0 && FMath::Abs(dx) != r && FMath::Abs(dy) != r && FMath::Abs(dz) != r) continue;
-									if (const TArray<int32>* BB = BodyObsGrid.Find(BC + FIntVector(dx, dy, dz)))
+									if (const TArray<int32>* BB = BodyTriGrid.Find(BC + FIntVector(dx, dy, dz)))
 									{
-										for (const int32 BO : *BB)
+										for (const int32 TIdx : *BB)
 										{
-											const FVector3f Delta = P - BodyObs[BO].Pos;
-											const float SG = FVector3f::DotProduct(Delta, BodyObs[BO].Norm);
-											if (SG < -4.5f) continue;
-											const float TSq = (Delta - BodyObs[BO].Norm * SG).SizeSquared();
-											const float MT = FMath::Max(1.45f, BodyObs[BO].MaxEdgeCm * 1.30f);
-											if (TSq > MT * MT) continue;
-											const float D2 = TSq + SG * SG;
-											if (D2 < BestD2) { BestD2 = D2; BestBO = BO; }
+											TestBodyTri(TIdx);
 										}
 									}
 								}
 							}
 						}
-						const float ShellBound = static_cast<float>(r) * AuditBodyCell;
-						if (BestBO != INDEX_NONE && BestD2 <= ShellBound * ShellBound)
+						const double ShellBound = static_cast<double>(r) * static_cast<double>(AuditBodyCell);
+						if (BestTriIdx != INDEX_NONE && BestD2 <= ShellBound * ShellBound)
 						{
 							break;
 						}
 					}
-					if (BestBO != INDEX_NONE)
+					for (const int32 TIdx : OversizedBodyTris)
 					{
-						const float SGap = FVector3f::DotProduct(P - BodyObs[BestBO].Pos, BodyObs[BestBO].Norm);
-						if (SGap < -0.05f)
+						TestBodyTri(TIdx);
+					}
+					if (BestTriIdx != INDEX_NONE)
+					{
+						const FAuditBodyTri& T = BodyTris[BestTriIdx];
+						// Silent Christer Ericson barycentrics (avoids UE 5.9 FMath::ComputeBaryCentric2D LogUnrealMath warning spam on sliver tris)
+						const FVector V0 = T.P1 - T.P0;
+						const FVector V1 = T.P2 - T.P0;
+						const FVector V2 = BestClosest - T.P0;
+						const double D00 = FVector::DotProduct(V0, V0);
+						const double D01 = FVector::DotProduct(V0, V1);
+						const double D11 = FVector::DotProduct(V1, V1);
+						const double D20 = FVector::DotProduct(V2, V0);
+						const double D21 = FVector::DotProduct(V2, V1);
+						const double Denom = D00 * D11 - D01 * D01;
+						FVector SurfN = T.FaceNorm;
+						if (FMath::Abs(Denom) > 1.0e-12)
+						{
+							const double InvDenom = 1.0 / Denom;
+							const double BaryV = (D11 * D20 - D01 * D21) * InvDenom;
+							const double BaryW = (D00 * D21 - D01 * D20) * InvDenom;
+							const double BaryU = 1.0 - BaryV - BaryW;
+							const bool bStrictInterior = (BaryU > 1.0e-3 && BaryV > 1.0e-3 && BaryW > 1.0e-3);
+							if (!bStrictInterior)
+							{
+								const FVector SmoothN = (T.N0 * FMath::Clamp(BaryU, 0.0, 1.0) +
+									T.N1 * FMath::Clamp(BaryV, 0.0, 1.0) +
+									T.N2 * FMath::Clamp(BaryW, 0.0, 1.0)).GetSafeNormal();
+								if (!SmoothN.IsNearlyZero())
+								{
+									SurfN = SmoothN;
+								}
+							}
+						}
+						const double SGap = FVector::DotProduct(Pd - BestClosest, SurfN);
+						if (SGap < -0.05)
 						{
 							++Report.InitialPenetrationVertCount;
-							Report.WorstInitialPenetrationMm = FMath::Max(Report.WorstInitialPenetrationMm, -SGap * 10.0f);
+							Report.WorstInitialPenetrationMm = FMath::Max(Report.WorstInitialPenetrationMm, static_cast<float>(-SGap * 10.0));
 						}
 					}
 				}
@@ -1403,9 +1500,20 @@ namespace ADO_NS
 		else if (UGroomAsset* Groom = Cast<UGroomAsset>(TargetAsset))
 		{
 			Out.bValid = true;
-			const FHairDescription& Desc = Groom->GetHairDescription();
-			Out.StrandCount = Desc.GetNumStrands();
-			Out.VertexCount = Desc.GetNumVertices();
+			if (Groom->CanRebuildFromDescription())
+			{
+				const FHairDescription& Desc = Groom->GetHairDescription();
+				Out.StrandCount = Desc.GetNumStrands();
+				Out.VertexCount = Desc.GetNumVertices();
+			}
+			if (Out.StrandCount == 0 && Out.VertexCount == 0)
+			{
+				for (const FHairGroupInfo& Info : Groom->GetHairGroupsInfo())
+				{
+					Out.StrandCount += Info.NumCurves;
+					Out.VertexCount += Info.NumCurveVertices;
+				}
+			}
 			Out.MaterialSlotNames = Groom->GetMaterialSlotNames();
 			for (int32 m = 0; m < Groom->GetHairGroupsMaterials().Num(); ++m)
 			{
@@ -1439,10 +1547,12 @@ namespace ADO_NS
 			{
 				Out.VertexCount = Col->NumElements(FGeometryCollection::VerticesGroup);
 				Out.TriangleCount = Col->NumElements(FGeometryCollection::FacesGroup);
-				const FBox GCBox = Col->GetBoundingBox().GetBox();
-				if (GCBox.IsValid)
+				const FBoxSphereBounds GCBounds = Col->GetBoundingBox();
+				if (Col->NumElements(FGeometryCollection::GeometryGroup) > 0 &&
+					GCBounds.SphereRadius > UE_SMALL_NUMBER &&
+					!GCBounds.ContainsNaN())
 				{
-					Out.LocalBoundsCm = GCBox;
+					Out.LocalBoundsCm = GCBounds.GetBox();
 				}
 				else
 				{
@@ -1564,13 +1674,15 @@ namespace ADO_NS
 			for (UPrimitiveComponent* Prim : AllPrims)
 			{
 				if (!Prim || !Prim->IsRegistered() || !static_cast<const USceneComponent*>(Prim)->IsVisible()) continue;
+				if (Prim->bHiddenInSceneCapture || !Prim->bRenderInMainPass) continue;
 				if (Prim->ComponentHasTag(TEXT("ADO_Ignore")) || Prim->ComponentHasTag(TEXT("PP_Internal_IKRetargetSource"))) continue;
 				if (TopologyAuditInternal::IsIsmPoolManagedComponent(Prim)) continue;
-				bool bSupported = (Cast<USkinnedMeshComponent>(Prim) != nullptr)
-					|| (Cast<UStaticMeshComponent>(Prim) != nullptr)
-					|| (Cast<UDynamicMeshComponent>(Prim) != nullptr);
+				bool bSupported = false;
+				if (const USkinnedMeshComponent* Sk = Cast<USkinnedMeshComponent>(Prim)) bSupported = (Sk->GetSkinnedAsset() != nullptr);
+				else if (const UStaticMeshComponent* SM = Cast<UStaticMeshComponent>(Prim)) bSupported = (SM->GetStaticMesh() != nullptr);
+				else if (const UDynamicMeshComponent* DM = Cast<UDynamicMeshComponent>(Prim)) bSupported = (DM->GetMesh() != nullptr && DM->GetMesh()->TriangleCount() > 0);
 #if ADO_WITH_GEOMETRY_COLLECTION
-				bSupported = bSupported || (Cast<UGeometryCollectionComponent>(Prim) != nullptr);
+				else if (const UGeometryCollectionComponent* GC = Cast<UGeometryCollectionComponent>(Prim)) bSupported = (GC->GetRestCollection() != nullptr);
 #endif
 				if (bSupported) Comps.Add(Prim);
 			}
@@ -1655,7 +1767,7 @@ namespace ADO_NS
 					}
 				}
 			}
-			else
+			else if (C->Bounds.SphereRadius > UE_SMALL_NUMBER && !C->Bounds.ContainsNaN())
 			{
 				Bounds += C->Bounds.GetBox();
 			}
@@ -1694,16 +1806,15 @@ namespace ADO_NS
 		bool bResolvedFallbackSkel = false;
 		for (UPrimitiveComponent* C : Comps)
 		{
-			if (USkeletalMeshComponent* SkelC = Cast<USkeletalMeshComponent>(C))
+			if (const USkinnedMeshComponent* SkelC = Cast<USkinnedMeshComponent>(C))
 			{
 				const FTransform SkelXf = SkelC->GetComponentTransform();
 				const double SkelHandedness = ComputeHorizHandedness(SkelXf);
-				const int32 LIdx = SkelC->GetBoneIndex(TEXT("clavicle_l"));
-				const int32 RIdx = SkelC->GetBoneIndex(TEXT("clavicle_r"));
-				if (LIdx != INDEX_NONE && RIdx != INDEX_NONE)
+				FVector ClavL = FVector::ZeroVector, ClavR = FVector::ZeroVector;
+				if (TryGetValidBoneWorldLocation(SkelC, FName(TEXT("clavicle_l")), ClavL, /*bAllowRefPoseFallback=*/true) &&
+					TryGetValidBoneWorldLocation(SkelC, FName(TEXT("clavicle_r")), ClavR, /*bAllowRefPoseFallback=*/true))
 				{
-					FVector Lat = SkelC->GetBoneLocation(TEXT("clavicle_l"), EBoneSpaces::WorldSpace) -
-						SkelC->GetBoneLocation(TEXT("clavicle_r"), EBoneSpaces::WorldSpace);
+					FVector Lat = ClavL - ClavR;
 					Lat.Z = 0.0;
 					if (Lat.Normalize())
 					{

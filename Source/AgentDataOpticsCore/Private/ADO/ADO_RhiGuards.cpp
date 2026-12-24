@@ -344,7 +344,35 @@ namespace ADO_NS
 		const UMaterial* DefaultSurfMat = UMaterial::GetDefaultMaterial(MD_Surface);
 		const USkinnedMeshComponent* SkinnedComp = Cast<USkinnedMeshComponent>(Comp);
 		const bool bIsSkinned = (SkinnedComp != nullptr);
-		const bool bUsesMeshDeformer = (SkinnedComp != nullptr && SkinnedComp->GetMeshDeformerInstance() != nullptr);
+		const bool bIsInstancedStaticMesh = (Cast<UInstancedStaticMeshComponent>(Comp) != nullptr);
+		int32 SkinnedActiveLod = 0;
+		bool bUsesMeshDeformerOnActiveLod = false;
+		TSet<int32> ClothMaterialSlots;
+		if (SkinnedComp)
+		{
+			const FSkeletalMeshRenderData* SkelRD = SkinnedComp->GetSkeletalMeshRenderData();
+			if (SkelRD && SkelRD->LODRenderData.Num() > 0)
+			{
+				SkinnedActiveLod = FMath::Clamp(SkinnedComp->GetPredictedLODLevel(), 0, SkelRD->LODRenderData.Num() - 1);
+				const FSkeletalMeshLODRenderData& ActiveLodData = SkelRD->LODRenderData[SkinnedActiveLod];
+				const USkinnedAsset* SkinnedAsset = SkinnedComp->GetSkinnedAsset();
+				const FSkeletalMeshLODInfo* ActiveLodInfo = SkinnedAsset ? SkinnedAsset->GetLODInfo(SkinnedActiveLod) : nullptr;
+				for (int32 SecIdx = 0; SecIdx < ActiveLodData.RenderSections.Num(); ++SecIdx)
+				{
+					const FSkelMeshRenderSection& Sec = ActiveLodData.RenderSections[SecIdx];
+					if (!Sec.bDisabled && Sec.HasClothingData())
+					{
+						int32 MappedMatIdx = Sec.MaterialIndex;
+						if (ActiveLodInfo && ActiveLodInfo->LODMaterialMap.IsValidIndex(SecIdx) && ActiveLodInfo->LODMaterialMap[SecIdx] != INDEX_NONE)
+						{
+							MappedMatIdx = ActiveLodInfo->LODMaterialMap[SecIdx];
+						}
+						ClothMaterialSlots.Add(MappedMatIdx);
+					}
+				}
+			}
+			bUsesMeshDeformerOnActiveLod = (SkinnedComp->GetMeshDeformerInstanceForLOD(SkinnedActiveLod) != nullptr);
+		}
 
 		// Reflection-based GroomComponent check (zero HairStrandsCore link dependency!)
 		bool bIsGroom = false;
@@ -392,9 +420,17 @@ namespace ADO_NS
 			{
 				if (bIsSkinned)
 				{
-					const bool bValidSkinnedUsage = BaseMat->GetUsageByFlag(MATUSAGE_SkeletalMesh) ||
-						(bUsesMeshDeformer && BaseMat->GetUsageByFlag(MATUSAGE_MeshDeformer));
-					if (!bValidSkinnedUsage) return true;
+					// UE 5.9 SkeletalMeshSceneProxy.cpp:245-269: active MeshDeformer LOD requires MATUSAGE_MeshDeformer
+					// strictly (not MATUSAGE_SkeletalMesh); clothing sections additionally require MATUSAGE_Clothing.
+					const EMaterialUsage RequiredSkinnedUsage = bUsesMeshDeformerOnActiveLod
+						? MATUSAGE_MeshDeformer
+						: MATUSAGE_SkeletalMesh;
+					if (!BaseMat->GetUsageByFlag(RequiredSkinnedUsage)) return true;
+					if (ClothMaterialSlots.Contains(i) && !BaseMat->GetUsageByFlag(MATUSAGE_Clothing)) return true;
+				}
+				if (bIsInstancedStaticMesh && !BaseMat->GetUsageByFlag(MATUSAGE_InstancedStaticMeshes))
+				{
+					return true;
 				}
 				if (bIsGroom)
 				{
@@ -740,6 +776,10 @@ namespace ADO_NS
 
 						for (const FCachedGeometry::Section& Sec : CachedGeom.Sections)
 						{
+							if (LodRD && LodRD->RenderSections.IsValidIndex(Sec.SectionIndex) && !LodRD->RenderSections[Sec.SectionIndex].IsValid())
+							{
+								continue;
+							}
 							if (!Sec.PositionBuffer || !Sec.PositionBuffer->IsBuffer() || Sec.NumVertices == 0 || Sec.TotalVertexCount == 0)
 							{
 								continue;
@@ -1141,7 +1181,13 @@ namespace ADO_NS
 					TArray<FMatrix44f> RefToLocals;
 					const FSkinWeightVertexBuffer* SW = SkinnedComp->GetSkinWeightBuffer(RenderLod);
 					bool bUsedSkinned = false;
-					if (bHasRenderSections && SW && IsSkinWeightsCPUAccessible(SW, NumV))
+					// UE 5.9 SkinnedMeshComponent.cpp:6428-6433 fatally checks LeaderBoneMap.Num() == RefSkeleton.GetNum()
+					// inside ComputeSkinnedPositions even when bCachedMatrices==true; guard before calling!
+					const bool bLeaderMapValidForComputeSkinned =
+						!SkinnedComp->LeaderPoseComponent.IsValid() ||
+						(SkinnedComp->GetSkinnedAsset() != nullptr &&
+						 SkinnedComp->GetLeaderBoneMap().Num() == SkinnedComp->GetSkinnedAsset()->GetRefSkeleton().GetNum());
+					if (bHasRenderSections && SW && bLeaderMapValidForComputeSkinned && IsSkinWeightsCPUAccessible(SW, NumV))
 					{
 						SkinnedComp->GetCurrentRefToLocalMatrices(RefToLocals, RenderLod);
 						if (RefToLocals.Num() > 0)
@@ -1403,6 +1449,7 @@ namespace ADO_NS
 					if (const FMeshDescription* MD = SkelMesh->GetMeshDescription(FallbackLod))
 					{
 						OutData.ActiveLOD = FallbackLod;
+						OutData.bVerticesInRenderOrder = false;
 						const TVertexAttributesConstRef<FVector3f> DescPos = MD->GetVertexPositions();
 						FStaticMeshConstAttributes ConstAttribs(*MD);
 						const TVertexInstanceAttributesConstRef<FVector3f> InstNormals = ConstAttribs.GetVertexInstanceNormals();
@@ -1488,6 +1535,32 @@ namespace ADO_NS
 		{
 			UStaticMesh* StaticMesh = SMComp->GetStaticMesh();
 			if (!StaticMesh) return false;
+
+			// Handle UInstancedStaticMeshComponent (and HISM/Foliage subclasses) via per-instance world transforms
+			// so 0-instance ISMs don't emit a phantom origin mesh and populated ISMs match rendered instance placement.
+			TArray<FTransform> InstanceWorldTransforms;
+			if (const UInstancedStaticMeshComponent* ISMComp = Cast<UInstancedStaticMeshComponent>(SMComp))
+			{
+				const int32 NumInst = ISMComp->GetInstanceCount();
+				if (NumInst <= 0) return false;
+				constexpr int32 MaxExtractedIsmInstances = 4096;
+				const int32 CapInst = FMath::Min(NumInst, MaxExtractedIsmInstances);
+				InstanceWorldTransforms.Reserve(CapInst);
+				for (int32 InstIdx = 0; InstIdx < CapInst; ++InstIdx)
+				{
+					FTransform InstXf = FTransform::Identity;
+					if (ISMComp->GetInstanceTransform(InstIdx, InstXf, /*bWorldSpace=*/true) && !InstXf.ContainsNaN())
+					{
+						InstanceWorldTransforms.Add(InstXf);
+					}
+				}
+				if (InstanceWorldTransforms.IsEmpty()) return false;
+			}
+			else
+			{
+				InstanceWorldTransforms.Add(CompToWorld);
+			}
+
 			const bool bHasValidSource0 = (StaticMesh->GetNumSourceModels() > 0 && StaticMesh->IsSourceModelValid(0));
 			const FStaticMeshRenderData* RD = StaticMesh->GetRenderData();
 			if (RD && RD->LODResources.Num() > 0 &&
@@ -1500,37 +1573,75 @@ namespace ADO_NS
 				const uint32 NumV = LOD0.VertexBuffers.PositionVertexBuffer.GetNumVertices();
 				const FStaticMeshVertexBuffer& SMVB = LOD0.VertexBuffers.StaticMeshVertexBuffer;
 				const bool bHasTan = IsStaticMeshTangentsCPUAccessible(SMVB, NumV);
-				OutData.WorldPositions.SetNumUninitialized(NumV);
-				OutData.WorldNormals.Init(FVector::UpVector, NumV);
-				OutData.WorldTangents.Init(FVector::RightVector, NumV);
-				OutData.WorldBinormalSigns.Init(bCompMirrored ? -1.0f : 1.0f, NumV);
-				OutData.ValidSectionVertexMask.Init(true, NumV);
+				FIndexArrayView IdxView = LOD0.IndexBuffer.GetArrayView();
+				const int32 NumIdx = IdxView.Num();
+
+				constexpr uint64 MaxTotalReplicatedVerts = 4000000ull;
+				constexpr uint64 MaxTotalReplicatedIndices = 12000000ull;
+				const uint64 MaxByVerts = MaxTotalReplicatedVerts / FMath::Max<uint64>(NumV, 1ull);
+				const uint64 MaxByIdx = MaxTotalReplicatedIndices / FMath::Max<uint64>(static_cast<uint64>(FMath::Max(NumIdx, 1)), 1ull);
+				const int32 EmitInstances = FMath::Clamp(
+					static_cast<int32>(FMath::Min<uint64>(FMath::Min(MaxByVerts, MaxByIdx), static_cast<uint64>(MAX_int32))),
+					1,
+					InstanceWorldTransforms.Num());
+				const uint32 TotalV = NumV * static_cast<uint32>(EmitInstances);
+				OutData.WorldPositions.SetNumUninitialized(TotalV);
+				OutData.WorldNormals.Init(FVector::UpVector, TotalV);
+				OutData.WorldTangents.Init(FVector::RightVector, TotalV);
+				OutData.WorldBinormalSigns.Init(1.0f, TotalV);
+				OutData.ValidSectionVertexMask.Init(true, TotalV);
+				const int64 ReserveIdxCount = static_cast<int64>(FMath::Max(NumIdx, 0)) * static_cast<int64>(EmitInstances);
+				OutData.Indices.Reserve(static_cast<int32>(FMath::Min<int64>(ReserveIdxCount, static_cast<int64>(MAX_int32))));
 				TArray<bool> HasValidNormal;
-				HasValidNormal.Init(false, NumV);
-				for (uint32 v = 0; v < NumV; ++v)
+				HasValidNormal.Init(false, TotalV);
+
+				for (int32 InstIdx = 0; InstIdx < EmitInstances; ++InstIdx)
 				{
-					OutData.WorldPositions[v] = CompToWorld.TransformPosition(FVector(LOD0.VertexBuffers.PositionVertexBuffer.VertexPosition(v)));
-					if (bHasTan)
+					const FTransform& InstXf = InstanceWorldTransforms[InstIdx];
+					const FVector InstScale = InstXf.GetScale3D();
+					const FQuat InstRot = InstXf.GetRotation();
+					const FVector InvInstScale(
+						FMath::Abs(InstScale.X) > 1.0e-5 ? (1.0 / InstScale.X) : 1.0,
+						FMath::Abs(InstScale.Y) > 1.0e-5 ? (1.0 / InstScale.Y) : 1.0,
+						FMath::Abs(InstScale.Z) > 1.0e-5 ? (1.0 / InstScale.Z) : 1.0);
+					const bool bInstMirrored = ((InstScale.X * InstScale.Y * InstScale.Z) < 0.0);
+					const uint32 BaseV = static_cast<uint32>(InstIdx) * NumV;
+
+					for (uint32 v = 0; v < NumV; ++v)
 					{
-						const FVector4f RawTanZ4 = SMVB.VertexTangentZ(v);
-						const FVector LocalN = FVector(RawTanZ4.X, RawTanZ4.Y, RawTanZ4.Z).GetSafeNormal();
-						if (!LocalN.IsNearlyZero())
+						const uint32 DstV = BaseV + v;
+						OutData.WorldPositions[DstV] = InstXf.TransformPosition(FVector(LOD0.VertexBuffers.PositionVertexBuffer.VertexPosition(v)));
+						OutData.WorldBinormalSigns[DstV] = bInstMirrored ? -1.0f : 1.0f;
+						if (bHasTan)
 						{
-							OutData.WorldNormals[v] = CompRot.RotateVector(LocalN * InvSafeScale).GetSafeNormal();
-							HasValidNormal[v] = true;
+							const FVector4f RawTanZ4 = SMVB.VertexTangentZ(v);
+							const FVector LocalN = FVector(RawTanZ4.X, RawTanZ4.Y, RawTanZ4.Z).GetSafeNormal();
+							if (!LocalN.IsNearlyZero())
+							{
+								OutData.WorldNormals[DstV] = InstRot.RotateVector(LocalN * InvInstScale).GetSafeNormal();
+								HasValidNormal[DstV] = true;
+							}
+							const FVector LocalT = FVector(SMVB.VertexTangentX(v)).GetSafeNormal();
+							if (!LocalT.IsNearlyZero())
+							{
+								OutData.WorldTangents[DstV] = InstRot.RotateVector(LocalT * InstScale).GetSafeNormal();
+							}
+							OutData.WorldBinormalSigns[DstV] = ((RawTanZ4.W < 0.0f) ? -1.0f : 1.0f) * (bInstMirrored ? -1.0f : 1.0f);
 						}
-						const FVector LocalT = FVector(SMVB.VertexTangentX(v)).GetSafeNormal();
-						if (!LocalT.IsNearlyZero())
+					}
+					const int32 TriBaseIdx = OutData.Indices.Num();
+					for (int32 i = 0; i < NumIdx; ++i)
+					{
+						OutData.Indices.Add(BaseV + IdxView[i]);
+					}
+					if (bInstMirrored)
+					{
+						for (int32 i = TriBaseIdx; i + 2 < OutData.Indices.Num(); i += 3)
 						{
-							OutData.WorldTangents[v] = CompRot.RotateVector(LocalT * CompScale).GetSafeNormal();
+							Swap(OutData.Indices[i + 1], OutData.Indices[i + 2]);
 						}
-						OutData.WorldBinormalSigns[v] = ((RawTanZ4.W < 0.0f) ? -1.0f : 1.0f) * (bCompMirrored ? -1.0f : 1.0f);
 					}
 				}
-				FIndexArrayView IdxView = LOD0.IndexBuffer.GetArrayView();
-				OutData.Indices.SetNumUninitialized(IdxView.Num());
-				for (int32 i = 0; i < IdxView.Num(); ++i) OutData.Indices[i] = IdxView[i];
-				FixWindingIfMirrored(OutData.Indices, bCompMirrored);
 				RhiGuardsInternal::SynthesizeSmoothNormalsForMissingVertices(OutData, &HasValidNormal);
 				return OutData.WorldPositions.Num() > 0;
 			}
@@ -1540,50 +1651,82 @@ namespace ADO_NS
 				{
 					if (!MD->IsEmpty())
 					{
+						OutData.bVerticesInRenderOrder = false;
 						const FVector BuildScaleD(StaticMesh->GetSourceModel(0).BuildSettings.BuildScale3D);
 						const FVector3f BuildScale3f(BuildScaleD);
-						const FVector CombinedScale = CompScale * BuildScaleD;
-						const FVector InvCombinedScale(
-							FMath::Abs(CombinedScale.X) > 1.0e-5 ? (1.0 / CombinedScale.X) : 1.0,
-							FMath::Abs(CombinedScale.Y) > 1.0e-5 ? (1.0 / CombinedScale.Y) : 1.0,
-							FMath::Abs(CombinedScale.Z) > 1.0e-5 ? (1.0 / CombinedScale.Z) : 1.0);
-						const bool bCombinedMirrored = ((CombinedScale.X * CombinedScale.Y * CombinedScale.Z) < 0.0);
 						const TVertexAttributesConstRef<FVector3f> DescPos = MD->GetVertexPositions();
 						FStaticMeshConstAttributes ConstAttribs(*MD);
 						const TVertexInstanceAttributesConstRef<FVector3f> InstNormals = ConstAttribs.GetVertexInstanceNormals();
 						const int32 MaxVID = MD->Vertices().GetArraySize();
-						OutData.WorldPositions.Init(FVector::ZeroVector, MaxVID);
-						OutData.WorldNormals.Init(FVector::UpVector, MaxVID);
-						OutData.ValidSectionVertexMask.Init(false, MaxVID);
+						if (MaxVID <= 0) return false;
+
+						constexpr uint64 MaxTotalReplicatedVerts = 4000000ull;
+						constexpr uint64 MaxTotalReplicatedIndices = 12000000ull;
+						const uint64 PerInstIdx = static_cast<uint64>(FMath::Max<int32>(MD->Triangles().Num(), 1)) * 3ull;
+						const uint64 MaxByVerts = MaxTotalReplicatedVerts / FMath::Max<uint64>(static_cast<uint64>(MaxVID), 1ull);
+						const uint64 MaxByIdx = MaxTotalReplicatedIndices / FMath::Max<uint64>(PerInstIdx, 1ull);
+						const int32 EmitInstances = FMath::Clamp(
+							static_cast<int32>(FMath::Min<uint64>(FMath::Min(MaxByVerts, MaxByIdx), static_cast<uint64>(MAX_int32))),
+							1,
+							InstanceWorldTransforms.Num());
+						const int32 TotalV = MaxVID * EmitInstances;
+						OutData.WorldPositions.Init(FVector::ZeroVector, TotalV);
+						OutData.WorldNormals.Init(FVector::UpVector, TotalV);
+						OutData.ValidSectionVertexMask.Init(false, TotalV);
+						const int64 ReserveMdIdxCount = static_cast<int64>(PerInstIdx) * static_cast<int64>(EmitInstances);
+						OutData.Indices.Reserve(static_cast<int32>(FMath::Min<int64>(ReserveMdIdxCount, static_cast<int64>(MAX_int32))));
 						TArray<bool> HasValidNormal;
-						HasValidNormal.Init(false, MaxVID);
-						for (const FVertexID VID : MD->Vertices().GetElementIDs())
+						HasValidNormal.Init(false, TotalV);
+
+						for (int32 InstIdx = 0; InstIdx < EmitInstances; ++InstIdx)
 						{
-							OutData.WorldPositions[VID.GetValue()] = CompToWorld.TransformPosition(FVector(DescPos[VID] * BuildScale3f));
-							OutData.ValidSectionVertexMask[VID.GetValue()] = true;
-						}
-						for (const FTriangleID TID : MD->Triangles().GetElementIDs())
-						{
-							const TArrayView<const FVertexInstanceID> TriInsts = MD->GetTriangleVertexInstances(TID);
-							if (TriInsts.Num() == 3)
+							const FTransform& InstXf = InstanceWorldTransforms[InstIdx];
+							const FVector InstScale = InstXf.GetScale3D();
+							const FQuat InstRot = InstXf.GetRotation();
+							const FVector CombinedScale = InstScale * BuildScaleD;
+							const FVector InvCombinedScale(
+								FMath::Abs(CombinedScale.X) > 1.0e-5 ? (1.0 / CombinedScale.X) : 1.0,
+								FMath::Abs(CombinedScale.Y) > 1.0e-5 ? (1.0 / CombinedScale.Y) : 1.0,
+								FMath::Abs(CombinedScale.Z) > 1.0e-5 ? (1.0 / CombinedScale.Z) : 1.0);
+							const bool bCombinedMirrored = ((CombinedScale.X * CombinedScale.Y * CombinedScale.Z) < 0.0);
+							const int32 BaseV = InstIdx * MaxVID;
+
+							for (const FVertexID VID : MD->Vertices().GetElementIDs())
 							{
-								for (int32 c = 0; c < 3; ++c)
+								const int32 DstV = BaseV + VID.GetValue();
+								OutData.WorldPositions[DstV] = InstXf.TransformPosition(FVector(DescPos[VID] * BuildScale3f));
+								OutData.ValidSectionVertexMask[DstV] = true;
+							}
+							const int32 TriBaseIdx = OutData.Indices.Num();
+							for (const FTriangleID TID : MD->Triangles().GetElementIDs())
+							{
+								const TArrayView<const FVertexInstanceID> TriInsts = MD->GetTriangleVertexInstances(TID);
+								if (TriInsts.Num() == 3)
 								{
-									const int32 VIdx = MD->GetVertexInstanceVertex(TriInsts[c]).GetValue();
-									if (InstNormals.IsValid() && OutData.WorldNormals.IsValidIndex(VIdx))
+									for (int32 c = 0; c < 3; ++c)
 									{
-										const FVector LocalN = FVector(InstNormals[TriInsts[c]]).GetSafeNormal();
-										if (!LocalN.IsNearlyZero())
+										const int32 DstV = BaseV + MD->GetVertexInstanceVertex(TriInsts[c]).GetValue();
+										if (InstNormals.IsValid() && OutData.WorldNormals.IsValidIndex(DstV))
 										{
-											OutData.WorldNormals[VIdx] = CompRot.RotateVector(LocalN * InvCombinedScale).GetSafeNormal();
-											HasValidNormal[VIdx] = true;
+											const FVector LocalN = FVector(InstNormals[TriInsts[c]]).GetSafeNormal();
+											if (!LocalN.IsNearlyZero())
+											{
+												OutData.WorldNormals[DstV] = InstRot.RotateVector(LocalN * InvCombinedScale).GetSafeNormal();
+												HasValidNormal[DstV] = true;
+											}
 										}
+										OutData.Indices.Add(static_cast<uint32>(DstV));
 									}
-									OutData.Indices.Add(static_cast<uint32>(VIdx));
+								}
+							}
+							if (bCombinedMirrored)
+							{
+								for (int32 i = TriBaseIdx; i + 2 < OutData.Indices.Num(); i += 3)
+								{
+									Swap(OutData.Indices[i + 1], OutData.Indices[i + 2]);
 								}
 							}
 						}
-						FixWindingIfMirrored(OutData.Indices, bCombinedMirrored);
 						RhiGuardsInternal::SynthesizeSmoothNormalsForMissingVertices(OutData, &HasValidNormal);
 						return OutData.WorldPositions.Num() > 0;
 					}
@@ -1843,18 +1986,212 @@ namespace ADO_NS
 
 	namespace ScopedCVarInternal
 	{
-		static volatile int32 GNextScopeTagId = 0;
+		static FCriticalSection GScopeTagPoolMutex;
+		static TArray<int32> GFreeScopeTagSlots;
+		static int32 GAllocatedScopeTagSlots = 0;
+
+		static int32 AcquireScopeTagSlot(FName& OutTag)
+		{
+			FScopeLock Lock(&GScopeTagPoolMutex);
+			int32 Slot = INDEX_NONE;
+			if (GFreeScopeTagSlots.Num() > 0)
+			{
+				Slot = GFreeScopeTagSlots.Pop(EAllowShrinking::No);
+			}
+			else
+			{
+				Slot = GAllocatedScopeTagSlots++;
+			}
+#define ADO_STRINGIZE_ANSI_INNER(X) #X
+#define ADO_STRINGIZE_ANSI(X) ADO_STRINGIZE_ANSI_INNER(X)
+			OutTag = FName(*FString::Printf(TEXT("ADO_ScopedCVar_%s_%d"), ANSI_TO_TCHAR(ADO_STRINGIZE_ANSI(ADO_NS)), Slot));
+#undef ADO_STRINGIZE_ANSI
+#undef ADO_STRINGIZE_ANSI_INNER
+			return Slot;
+		}
+
+		static void ReleaseScopeTagSlot(int32 Slot)
+		{
+			if (Slot == INDEX_NONE) return;
+			FScopeLock Lock(&GScopeTagPoolMutex);
+			GFreeScopeTagSlots.Add(Slot);
+		}
+	}
+
+	bool TryGetValidBoneWorldTransform(
+		const USkinnedMeshComponent* SkinnedComp,
+		int32 BoneIndex,
+		FTransform& OutWorldTransform,
+		bool bAllowRefPoseFallback)
+	{
+		if (!SkinnedComp || BoneIndex == INDEX_NONE) return false;
+		const USkinnedAsset* SkinnedAsset = SkinnedComp->GetSkinnedAsset();
+		const FReferenceSkeleton* RefSkel = SkinnedAsset ? &SkinnedAsset->GetRefSkeleton() : nullptr;
+		if (RefSkel && (BoneIndex < 0 || BoneIndex >= RefSkel->GetNum())) return false;
+
+		const FTransform CompToWorld = SkinnedComp->GetComponentTransform();
+		if (CompToWorld.ContainsNaN()) return false;
+
+		auto EvalRefPoseBoneCS = [&](const FReferenceSkeleton& InRef, int32 InIdx, FTransform& OutCS) -> bool
+		{
+			const TArray<FTransform>& RefPose = InRef.GetRefBonePose();
+			if (!RefPose.IsValidIndex(InIdx)) return false;
+			FTransform Acc = FTransform::Identity;
+			int32 Cur = InIdx;
+			int32 Guard = 0;
+			while (Cur != INDEX_NONE && RefPose.IsValidIndex(Cur) && Guard++ < 512)
+			{
+				if (RefPose[Cur].ContainsNaN()) return false;
+				Acc = Acc * RefPose[Cur];
+				const int32 Parent = InRef.GetParentIndex(Cur);
+				if (Parent == Cur) break;
+				Cur = Parent;
+			}
+			if (Acc.ContainsNaN()) return false;
+			OutCS = Acc;
+			return true;
+		};
+
+		const USkinnedMeshComponent* Leader = SkinnedComp->LeaderPoseComponent.Get();
+		if (Leader)
+		{
+			const USkeletalMeshComponent* LeaderSkel = Cast<USkeletalMeshComponent>(Leader);
+			auto IsLeaderBoneEvaluated = [LeaderSkel](int32 InLeaderBoneIdx) -> bool
+			{
+				return !LeaderSkel || LeaderSkel->RequiredBones.IsEmpty() ||
+					LeaderSkel->RequiredBones.Contains(static_cast<FBoneIndexType>(InLeaderBoneIdx));
+			};
+			const int32 NumLeaderTransforms = Leader->GetNumComponentSpaceTransforms();
+			const TArray<int32>& LeaderBoneMap = SkinnedComp->GetLeaderBoneMap();
+			if (NumLeaderTransforms > 0 && LeaderBoneMap.IsValidIndex(BoneIndex))
+			{
+				const int32 LeaderBoneIdx = LeaderBoneMap[BoneIndex];
+				if (LeaderBoneIdx >= 0 && LeaderBoneIdx < NumLeaderTransforms && IsLeaderBoneEvaluated(LeaderBoneIdx))
+				{
+					const FTransform& LeaderCS = Leader->GetComponentSpaceTransforms()[LeaderBoneIdx];
+					if (!LeaderCS.ContainsNaN())
+					{
+						const FTransform WorldXf = LeaderCS * CompToWorld;
+						if (!WorldXf.ContainsNaN())
+						{
+							OutWorldTransform = WorldXf;
+							return true;
+						}
+					}
+				}
+				else if (RefSkel)
+				{
+					// Bone missing or LOD-culled on leader: walk up follower hierarchy to nearest evaluated ancestor on leader
+					const TArray<FTransform>& RefPose = RefSkel->GetRefBonePose();
+					FTransform RelToAncestor = FTransform::Identity;
+					int32 Cur = BoneIndex;
+					int32 Guard = 0;
+					while (Cur != INDEX_NONE && RefPose.IsValidIndex(Cur) && Guard++ < 512)
+					{
+						if (LeaderBoneMap.IsValidIndex(Cur))
+						{
+							const int32 AncLeaderIdx = LeaderBoneMap[Cur];
+							if (AncLeaderIdx >= 0 && AncLeaderIdx < NumLeaderTransforms && IsLeaderBoneEvaluated(AncLeaderIdx))
+							{
+								const FTransform& AncCS = Leader->GetComponentSpaceTransforms()[AncLeaderIdx];
+								if (!AncCS.ContainsNaN())
+								{
+									const FTransform WorldXf = (RelToAncestor * AncCS) * CompToWorld;
+									if (!WorldXf.ContainsNaN())
+									{
+										OutWorldTransform = WorldXf;
+										return true;
+									}
+								}
+								break;
+							}
+						}
+						if (RefPose[Cur].ContainsNaN()) break;
+						RelToAncestor = RelToAncestor * RefPose[Cur];
+						const int32 Parent = RefSkel->GetParentIndex(Cur);
+						if (Parent == Cur) break;
+						Cur = Parent;
+					}
+				}
+			}
+			if (bAllowRefPoseFallback && RefSkel && (NumLeaderTransforms == 0 || LeaderBoneMap.IsEmpty()))
+			{
+				FTransform RefCS;
+				if (EvalRefPoseBoneCS(*RefSkel, BoneIndex, RefCS))
+				{
+					const FTransform WorldXf = RefCS * CompToWorld;
+					if (!WorldXf.ContainsNaN())
+					{
+						OutWorldTransform = WorldXf;
+						return true;
+					}
+				}
+			}
+			return false;
+		}
+
+		const int32 NumTransforms = SkinnedComp->GetNumComponentSpaceTransforms();
+		if (BoneIndex >= 0 && BoneIndex < NumTransforms)
+		{
+			const USkeletalMeshComponent* SkelComp = Cast<USkeletalMeshComponent>(SkinnedComp);
+			if (SkelComp && SkelComp->RequiredBones.Num() > 0 &&
+				!SkelComp->RequiredBones.Contains(static_cast<FBoneIndexType>(BoneIndex)))
+			{
+				// Unevaluated LOD bone is left at Identity by UE 5.9; reject as invalid live transform
+				return false;
+			}
+			const FTransform& BoneCS = SkinnedComp->GetComponentSpaceTransforms()[BoneIndex];
+			if (!BoneCS.ContainsNaN())
+			{
+				const FTransform WorldXf = BoneCS * CompToWorld;
+				if (!WorldXf.ContainsNaN())
+				{
+					OutWorldTransform = WorldXf;
+					return true;
+				}
+			}
+			return false;
+		}
+
+		if (bAllowRefPoseFallback && RefSkel && NumTransforms == 0)
+		{
+			FTransform RefCS;
+			if (EvalRefPoseBoneCS(*RefSkel, BoneIndex, RefCS))
+			{
+				const FTransform WorldXf = RefCS * CompToWorld;
+				if (!WorldXf.ContainsNaN())
+				{
+					OutWorldTransform = WorldXf;
+					return true;
+				}
+			}
+		}
+		return false;
+	}
+
+	bool TryGetValidBoneWorldLocation(
+		const USkinnedMeshComponent* SkinnedComp,
+		FName BoneName,
+		FVector& OutWorldLocation,
+		bool bAllowRefPoseFallback)
+	{
+		if (!SkinnedComp || BoneName.IsNone()) return false;
+		const int32 BoneIdx = SkinnedComp->GetBoneIndex(BoneName);
+		if (BoneIdx == INDEX_NONE) return false;
+		FTransform WorldXf;
+		if (!TryGetValidBoneWorldTransform(SkinnedComp, BoneIdx, WorldXf, bAllowRefPoseFallback))
+		{
+			return false;
+		}
+		const FVector Loc = WorldXf.GetLocation();
+		if (Loc.ContainsNaN()) return false;
+		OutWorldLocation = Loc;
+		return true;
 	}
 
 	FScopedIntCVarOverrides::FScopedIntCVarOverrides(bool bInFlushBeforeAndAfter)
 		: bFlushBeforeAndAfter(bInFlushBeforeAndAfter)
 	{
-		const int32 TagId = FPlatformAtomics::InterlockedIncrement(&ScopedCVarInternal::GNextScopeTagId);
-#define ADO_STRINGIZE_ANSI_INNER(X) #X
-#define ADO_STRINGIZE_ANSI(X) ADO_STRINGIZE_ANSI_INNER(X)
-		ScopeTag = FName(*FString::Printf(TEXT("ADO_ScopedCVar_%s_%d"), ANSI_TO_TCHAR(ADO_STRINGIZE_ANSI(ADO_NS)), TagId));
-#undef ADO_STRINGIZE_ANSI
-#undef ADO_STRINGIZE_ANSI_INNER
 	}
 
 	FScopedIntCVarOverrides::~FScopedIntCVarOverrides()
@@ -1884,6 +2221,11 @@ namespace ADO_NS
 		}
 		else
 		{
+			if (ScopeTagSlot == INDEX_NONE)
+			{
+				ScopeTagSlot = ScopedCVarInternal::AcquireScopeTagSlot(ScopeTag);
+			}
+			bUsedScopeTag = true;
 			V->Set(TempVal, ECVF_SetByTemp, ScopeTag);
 		}
 	}
@@ -1946,6 +2288,19 @@ namespace ADO_NS
 				// (ConsoleManager.cpp:1226-1241); avoid calling Set() first, which would double-fire change delegates.
 				S.Var->Unset(ECVF_SetByTemp, ScopeTag);
 			}
+		}
+		if (bUsedScopeTag && !ScopeTag.IsNone())
+		{
+			// UE 5.9 ConsoleManager.cpp:1141, 3593-3608: Var->Unset() leaves TaggedCVars[ScopeTag] heap-allocated;
+			// UnsetAllConsoleVariablesWithTag frees and removes the bucket (fast no-op for already-unset vars).
+			IConsoleManager::Get().UnsetAllConsoleVariablesWithTag(ScopeTag, ECVF_SetByTemp);
+			bUsedScopeTag = false;
+		}
+		if (ScopeTagSlot != INDEX_NONE)
+		{
+			ScopedCVarInternal::ReleaseScopeTagSlot(ScopeTagSlot);
+			ScopeTagSlot = INDEX_NONE;
+			ScopeTag = NAME_None;
 		}
 		Saved.Reset();
 		bFlushedBeforeOverride = false;
@@ -2197,6 +2552,7 @@ namespace ADO_NS
 					bOk = ReadActualGpuSkinCacheGeometryForComponent(Skinned, *Data);
 					if (!bOk)
 					{
+						EnsureComponentSkinCacheReady(Skinned);
 						DispatchSkinCacheCapture();
 						PendingGpuSkinDispatchComps.Remove(Skinned);
 						DispatchedSinceInvalidateAll.Add(Skinned);

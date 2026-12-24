@@ -67,23 +67,60 @@ namespace ADO_NS
 		// G-Buffer normals alone cannot distinguish a front-facing shell being poked through from the INSIDE of a
 		// garment's rear wall seen through an intentional opening (V-neck, armhole, cuff, skirt hem).
 		// Output: OutFaceNormals[Idx] = nearest triangle's unflipped outward geometric normal (ZeroVector if background).
+		static bool DoesComponentUseAnyTwoSidedMaterial(const UPrimitiveComponent* Comp)
+		{
+			if (!Comp) return false;
+			const int32 NumMats = Comp->GetNumMaterials();
+			for (int32 i = 0; i < NumMats; ++i)
+			{
+				if (const UMaterialInterface* Mat = Comp->GetMaterial(i); Mat && Mat->IsTwoSided())
+				{
+					return true;
+				}
+			}
+			return false;
+		}
+
+		static bool HasValidSupportedMeshAsset(const UPrimitiveComponent* Prim)
+		{
+			if (const USkinnedMeshComponent* Skinned = Cast<USkinnedMeshComponent>(Prim))
+			{
+				return Skinned->GetSkinnedAsset() != nullptr;
+			}
+			if (const UStaticMeshComponent* SM = Cast<UStaticMeshComponent>(Prim))
+			{
+				return SM->GetStaticMesh() != nullptr;
+			}
+			if (const UDynamicMeshComponent* Dyn = Cast<UDynamicMeshComponent>(Prim))
+			{
+				return Dyn->GetMesh() != nullptr && Dyn->GetMesh()->TriangleCount() > 0;
+			}
+#if ADO_WITH_GEOMETRY_COLLECTION
+			if (const UGeometryCollectionComponent* GC = Cast<UGeometryCollectionComponent>(Prim))
+			{
+				return GC->GetRestCollection() != nullptr;
+			}
+#endif
+			return false;
+		}
+
 		static void RasterizeUnflippedGeoNormalsOrtho(
 			const FActualGpuMeshReadbackData* Mesh,
 			const FVector& CamLoc,
 			const FRotator& CamRot,
 			float OrthoWidth,
 			int32 Res,
-			TArray<FVector3f>& OutFaceNormals)
+			bool bAllowBackFaces,
+			TArray<FVector3f>& OutFaceNormals,
+			TArray<float>& OutBestDepth)
 		{
 			const int32 TotalPx = Res * Res;
 			OutFaceNormals.Init(FVector3f::ZeroVector, TotalPx);
+			OutBestDepth.Init(1.0e8f, TotalPx);
 			if (!Mesh || Mesh->WorldPositions.Num() == 0 || Mesh->Indices.Num() < 3 || Res <= 0)
 			{
 				return;
 			}
-
-			TArray<float> BestDepth;
-			BestDepth.Init(1.0e8f, TotalPx);
 
 			const FRotationMatrix CamBasis(CamRot);
 			const FVector CamFwd = CamBasis.GetScaledAxis(EAxis::X);
@@ -110,6 +147,8 @@ namespace ADO_NS
 				// UE left-handed CW outward geometric normal (never flipped by TwoSidedSign!)
 				FVector GeoN = FVector::CrossProduct(P2 - P0, P1 - P0);
 				if (!GeoN.Normalize()) continue;
+				// Match hardware backface culling for single-sided meshes so culled inverted flaps never occlude front walls
+				if (!bAllowBackFaces && FVector::DotProduct(GeoN, -CamFwd) <= 0.0) continue;
 				// Align with authored/readback vertex normals only if winding was inverted on import
 				if (Mesh->WorldNormals.IsValidIndex(I0) && Mesh->WorldNormals.IsValidIndex(I1) && Mesh->WorldNormals.IsValidIndex(I2))
 				{
@@ -162,9 +201,9 @@ namespace ADO_NS
 						const float DepthCm = static_cast<float>(W0 * D0 + W1 * D1 + W2 * D2);
 						if (!FMath::IsFinite(DepthCm) || DepthCm <= 0.5f) continue;
 						const int32 PIdx = Py * Res + Px;
-						if (DepthCm < BestDepth[PIdx])
+						if (DepthCm < OutBestDepth[PIdx])
 						{
-							BestDepth[PIdx] = DepthCm;
+							OutBestDepth[PIdx] = DepthCm;
 							OutFaceNormals[PIdx] = GeoN3f;
 						}
 					}
@@ -203,12 +242,7 @@ namespace ADO_NS
 			if (Prim->bHiddenInSceneCapture || !Prim->bRenderInMainPass) continue;
 			if (Prim->ComponentHasTag(TEXT("ADO_Ignore")) || Prim->ComponentHasTag(TEXT("PP_Internal_IKRetargetSource"))) continue;
 			if (MultiComponentInternal::IsIsmPoolManagedComponent(Prim)) continue;
-			bool bSupported = (Cast<USkinnedMeshComponent>(Prim) != nullptr)
-				|| (Cast<UStaticMeshComponent>(Prim) != nullptr)
-				|| (Cast<UDynamicMeshComponent>(Prim) != nullptr);
-#if ADO_WITH_GEOMETRY_COLLECTION
-			bSupported = bSupported || (Cast<UGeometryCollectionComponent>(Prim) != nullptr);
-#endif
+			bool bSupported = MultiComponentInternal::HasValidSupportedMeshAsset(Prim);
 			if (bSupported)
 			{
 				VisibleComps.Add(Prim);
@@ -263,11 +297,14 @@ namespace ADO_NS
 			}
 			if (!CompBounds[i].IsValid)
 			{
-				const FBox FallbackBox = VisibleComps[i]->Bounds.GetBox();
-				if (FallbackBox.IsValid && !FallbackBox.Min.ContainsNaN() && !FallbackBox.Max.ContainsNaN())
+				if (VisibleComps[i]->Bounds.SphereRadius > UE_SMALL_NUMBER && !VisibleComps[i]->Bounds.ContainsNaN())
 				{
-					CompBounds[i] = FallbackBox;
-					CombinedBounds += FallbackBox;
+					const FBox FallbackBox = VisibleComps[i]->Bounds.GetBox();
+					if (FallbackBox.IsValid && !FallbackBox.Min.ContainsNaN() && !FallbackBox.Max.ContainsNaN())
+					{
+						CompBounds[i] = FallbackBox;
+						CombinedBounds += FallbackBox;
+					}
 				}
 			}
 		}
@@ -278,33 +315,54 @@ namespace ADO_NS
 			return Report;
 		}
 
-		// Determine canonical anatomical front & lateral axes (humanoid USkeletalMesh faces +Y, Lateral = +X)
-		FVector CanonicalSideDir = TargetActor->GetActorForwardVector().GetSafeNormal();
-		FVector CanonicalFrontDir = TargetActor->GetActorRightVector().GetSafeNormal();
+		// Determine canonical horizontal anatomical front & lateral axes with negative-scale handedness parity
+		auto ComputeHorizHandedness = [](const FTransform& Xf) -> double
+		{
+			const double DetSign = (Xf.GetDeterminant() < 0.0) ? -1.0 : 1.0;
+			const double UpSign = (Xf.TransformVector(FVector::UpVector).Z < 0.0) ? -1.0 : 1.0;
+			return DetSign * UpSign;
+		};
+		auto ResolveHorizontalBasis = [&ComputeHorizHandedness](const FTransform& Xf, FVector& OutSide, FVector& OutFront)
+		{
+			const double Handedness = ComputeHorizHandedness(Xf);
+			FVector Lat = Xf.TransformVector(FVector::ForwardVector);
+			Lat.Z = 0.0;
+			if (!Lat.Normalize())
+			{
+				FVector Fwd = Xf.TransformVector(FVector::RightVector);
+				Fwd.Z = 0.0;
+				Lat = Fwd.Normalize() ? (FVector::CrossProduct(Fwd, FVector::UpVector) * Handedness).GetSafeNormal() : FVector::ForwardVector;
+			}
+			OutSide = Lat;
+			OutFront = (FVector::CrossProduct(FVector::UpVector, OutSide) * Handedness).GetSafeNormal();
+			if (OutFront.IsNearlyZero()) OutFront = FVector::RightVector;
+		};
+		FVector CanonicalSideDir = FVector::ForwardVector;
+		FVector CanonicalFrontDir = FVector::RightVector;
+		ResolveHorizontalBasis(TargetActor->GetActorTransform(), CanonicalSideDir, CanonicalFrontDir);
 		bool bResolvedFallbackSkel = false;
 		for (UPrimitiveComponent* Comp : VisibleComps)
 		{
-			if (USkeletalMeshComponent* SkelC = Cast<USkeletalMeshComponent>(Comp))
+			if (const USkinnedMeshComponent* SkelC = Cast<USkinnedMeshComponent>(Comp))
 			{
-				const int32 LIdx = SkelC->GetBoneIndex(TEXT("clavicle_l"));
-				const int32 RIdx = SkelC->GetBoneIndex(TEXT("clavicle_r"));
-				if (LIdx != INDEX_NONE && RIdx != INDEX_NONE)
+				const FTransform SkelXf = SkelC->GetComponentTransform();
+				const double SkelHandedness = ComputeHorizHandedness(SkelXf);
+				FVector ClavL = FVector::ZeroVector, ClavR = FVector::ZeroVector;
+				if (TryGetValidBoneWorldLocation(SkelC, FName(TEXT("clavicle_l")), ClavL, /*bAllowRefPoseFallback=*/true) &&
+					TryGetValidBoneWorldLocation(SkelC, FName(TEXT("clavicle_r")), ClavR, /*bAllowRefPoseFallback=*/true))
 				{
-					FVector Lat = SkelC->GetBoneLocation(TEXT("clavicle_l"), EBoneSpaces::WorldSpace)
-						- SkelC->GetBoneLocation(TEXT("clavicle_r"), EBoneSpaces::WorldSpace);
+					FVector Lat = ClavL - ClavR;
 					Lat.Z = 0.0;
 					if (Lat.Normalize())
 					{
 						CanonicalSideDir = Lat;
-						CanonicalFrontDir = FVector::CrossProduct(FVector::UpVector, CanonicalSideDir).GetSafeNormal();
+						CanonicalFrontDir = (FVector::CrossProduct(FVector::UpVector, CanonicalSideDir) * SkelHandedness).GetSafeNormal();
 						break;
 					}
 				}
 				if (!bResolvedFallbackSkel)
 				{
-					const FQuat Rot = SkelC->GetComponentQuat();
-					CanonicalSideDir = Rot.RotateVector(FVector::ForwardVector).GetSafeNormal();
-					CanonicalFrontDir = Rot.RotateVector(FVector::RightVector).GetSafeNormal();
+					ResolveHorizontalBasis(SkelXf, CanonicalSideDir, CanonicalFrontDir);
 					bResolvedFallbackSkel = true;
 				}
 			}
@@ -463,14 +521,17 @@ namespace ADO_NS
 			// misclassified as skin poke-through!
 			TArray<TArray<FVector3f>> PerCompUnflippedGeoNormals;
 			PerCompUnflippedGeoNormals.SetNum(VisibleComps.Num());
-			auto GetUnflippedGeoNormals = [&](int32 CompIdx) -> const TArray<FVector3f>&
+			TArray<TArray<float>> PerCompUnflippedGeoDepths;
+			PerCompUnflippedGeoDepths.SetNum(VisibleComps.Num());
+			auto EnsureUnflippedGeoNormals = [&](int32 CompIdx)
 			{
 				if (PerCompUnflippedGeoNormals[CompIdx].Num() != TotalPx && CompGeoms[CompIdx] != nullptr)
 				{
+					const bool bTwoSided = MultiComponentInternal::DoesComponentUseAnyTwoSidedMaterial(VisibleComps[CompIdx]);
 					MultiComponentInternal::RasterizeUnflippedGeoNormalsOrtho(
-						CompGeoms[CompIdx], CamLoc, CamRot, OrthoWidth, SafeRes, PerCompUnflippedGeoNormals[CompIdx]);
+						CompGeoms[CompIdx], CamLoc, CamRot, OrthoWidth, SafeRes, bTwoSided,
+						PerCompUnflippedGeoNormals[CompIdx], PerCompUnflippedGeoDepths[CompIdx]);
 				}
-				return PerCompUnflippedGeoNormals[CompIdx];
 			};
 
 			TArray<int32> OwnerId;
@@ -575,8 +636,11 @@ namespace ADO_NS
 					const TArray<FLinearColor>& DOut = PerCompAov[OuterIdx].DepthPixels;
 					const TArray<FLinearColor>& NIn = PerCompAov[InnerIdx].NormalPixels;
 					const TArray<FLinearColor>& NOut = PerCompAov[OuterIdx].NormalPixels;
-					const TArray<FVector3f>& UnflippedOuterGeoN = GetUnflippedGeoNormals(OuterIdx);
-					const bool bHasUnflippedOuterGeoN = (UnflippedOuterGeoN.Num() == TotalPx);
+					EnsureUnflippedGeoNormals(OuterIdx);
+					const TArray<FVector3f>& UnflippedOuterGeoN = PerCompUnflippedGeoNormals[OuterIdx];
+					const TArray<float>& UnflippedOuterGeoD = PerCompUnflippedGeoDepths[OuterIdx];
+					const bool bHasUnflippedOuterGeoN = (UnflippedOuterGeoN.Num() == TotalPx && UnflippedOuterGeoD.Num() == TotalPx);
+					const float HoverGuardCm = FMath::Min(2.0f, SafeHoverThresholdMm * 0.1f);
 
 					// Erode only 1 px instead of 2 px so narrow collar rims are still sampled
 					for (int32 y = 1; y < SafeRes - 1; ++y)
@@ -601,31 +665,26 @@ namespace ADO_NS
 							const FVector NormIn = FVector(NIn[Idx].R, NIn[Idx].G, NIn[Idx].B).GetSafeNormal();
 							const FVector NormOut = FVector(NOut[Idx].R, NOut[Idx].G, NOut[Idx].B).GetSafeNormal();
 
-							// Check true unflipped Outer geometric normal whenever available:
+							// Check true unflipped Outer geometric normal whenever depth matches the rendered outer wall:
 							// if Outer is back-facing toward the camera (Dot(GeoN, -CamFwd) < 0.15), this pixel is looking
 							// at the INSIDE of the garment's back wall through an intentional opening (V-neck, armhole, cuff,
-							// skirt hem) — NEVER a front-facing garment surface being poked through!
+							// skirt hem) — NEVER a front-facing garment surface being poked through or hovering!
 							FVector EffectiveGeoNOut = NormOut;
-							if (bHasUnflippedOuterGeoN)
+							if (bHasUnflippedOuterGeoN && FMath::Abs(UnflippedOuterGeoD[Idx] - OutD) <= 0.5f)
 							{
 								const FVector GeoNOut = FVector(UnflippedOuterGeoN[Idx]);
 								if (!GeoNOut.IsNearlyZero())
 								{
 									const double OutFaceDotCam = FVector::DotProduct(GeoNOut, -CamFwd);
-									if (DepthDiffCm < -0.025f && OutFaceDotCam < 0.15)
+									if (FMath::Abs(DepthDiffCm) > 0.025f && OutFaceDotCam < 0.15)
 									{
-										continue; // Exposed skin in front of back-wall opening — not poke-through!
-									}
-									if (DepthDiffCm > 2.0f && OutFaceDotCam < 0.15)
-									{
-										continue; // Back-facing inner lining of far hem/collar — not hover!
+										continue; // Back-facing inner lining of far hem/collar/opening — neither poke nor hover!
 									}
 									EffectiveGeoNOut = GeoNOut;
 								}
 							}
 
-							// Active normal-agreement & grazing guard for BOTH negative poke-through and positive hover > 2 cm
-							// (previously dead for all negative clearances due to DepthDiffCm < -3.5f + Abs > 3.5f!).
+							// Active normal-agreement & grazing guard for BOTH negative poke-through and positive hover > HoverGuardCm
 							if (!NormIn.IsNearlyZero() && !EffectiveGeoNOut.IsNearlyZero())
 							{
 								const double AlignDot = FVector::DotProduct(NormIn, EffectiveGeoNOut);
@@ -637,7 +696,7 @@ namespace ADO_NS
 										continue;
 									}
 								}
-								else if (DepthDiffCm > 2.0f)
+								else if (DepthDiffCm > HoverGuardCm)
 								{
 									if (AlignDot < 0.25 || FVector::DotProduct(EffectiveGeoNOut, -CamFwd) < 0.15)
 									{

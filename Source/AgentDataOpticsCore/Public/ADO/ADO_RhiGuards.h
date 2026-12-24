@@ -80,6 +80,24 @@ namespace ADO_NS
 		UPrimitiveComponent* PrimComp,
 		FActualGpuMeshReadbackData& OutData);
 
+	/**
+	 * Resolves a bone's world-space transform safely without UE 5.9's silent FMatrix::Identity (0,0,0) fallback
+	 * on unregistered components, empty ComponentSpaceTransforms, or missing LeaderPoseComponent bones.
+	 * When bAllowRefPoseFallback is true and live ComponentSpaceTransforms is empty (e.g. un-ticked -NullRHI),
+	 * evaluates the bone from the RefSkeleton bind pose multiplied by ComponentTransform.
+	 */
+	ADO_API bool TryGetValidBoneWorldTransform(
+		const USkinnedMeshComponent* SkinnedComp,
+		int32 BoneIndex,
+		FTransform& OutWorldTransform,
+		bool bAllowRefPoseFallback = false);
+
+	ADO_API bool TryGetValidBoneWorldLocation(
+		const USkinnedMeshComponent* SkinnedComp,
+		FName BoneName,
+		FVector& OutWorldLocation,
+		bool bAllowRefPoseFallback = true);
+
 	ADO_API double EvaluateTiltInvariantAnnularBaselineCm(const TArray<FVector>& SamplesUVW);
 
 	ADO_API int32 ClassifyComponentLayerRank(UPrimitiveComponent* Prim);
@@ -114,6 +132,8 @@ namespace ADO_NS
 		};
 
 		FName ScopeTag;
+		int32 ScopeTagSlot = INDEX_NONE;
+		bool bUsedScopeTag = false;
 		bool bFlushBeforeAndAfter = false;
 		bool bFlushedBeforeOverride = false;
 		TArray<FSavedEntry, TInlineAllocator<8>> Saved;

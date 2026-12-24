@@ -242,13 +242,15 @@ namespace ADO_NS
 			for (UPrimitiveComponent* Prim : AllPrims)
 			{
 				if (!Prim || !Prim->IsRegistered() || !static_cast<const USceneComponent*>(Prim)->IsVisible()) continue;
+				if (Prim->bHiddenInSceneCapture || !Prim->bRenderInMainPass) continue;
 				if (Prim->ComponentHasTag(TEXT("ADO_Ignore")) || Prim->ComponentHasTag(TEXT("PP_Internal_IKRetargetSource"))) continue;
 				if (ContourInternal::IsIsmPoolManagedComponent(Prim)) continue;
-				bool bSupported = (Cast<USkinnedMeshComponent>(Prim) != nullptr)
-					|| (Cast<UStaticMeshComponent>(Prim) != nullptr)
-					|| (Cast<UDynamicMeshComponent>(Prim) != nullptr);
+				bool bSupported = false;
+				if (const USkinnedMeshComponent* Sk = Cast<USkinnedMeshComponent>(Prim)) bSupported = (Sk->GetSkinnedAsset() != nullptr);
+				else if (const UStaticMeshComponent* SM = Cast<UStaticMeshComponent>(Prim)) bSupported = (SM->GetStaticMesh() != nullptr);
+				else if (const UDynamicMeshComponent* DM = Cast<UDynamicMeshComponent>(Prim)) bSupported = (DM->GetMesh() != nullptr && DM->GetMesh()->TriangleCount() > 0);
 #if ADO_WITH_GEOMETRY_COLLECTION
-				bSupported = bSupported || (Cast<UGeometryCollectionComponent>(Prim) != nullptr);
+				else if (const UGeometryCollectionComponent* GC = Cast<UGeometryCollectionComponent>(Prim)) bSupported = (GC->GetRestCollection() != nullptr);
 #endif
 				if (bSupported) Comps.Add(Prim);
 			}
@@ -334,7 +336,7 @@ namespace ADO_NS
 					}
 				}
 			}
-			else
+			else if (C->Bounds.SphereRadius > UE_SMALL_NUMBER && !C->Bounds.ContainsNaN())
 			{
 				Bounds += C->Bounds.GetBox();
 			}
@@ -395,7 +397,7 @@ namespace ADO_NS
 
 		for (UPrimitiveComponent* C : Comps)
 		{
-			if (USkeletalMeshComponent* SkelC = Cast<USkeletalMeshComponent>(C))
+			if (const USkinnedMeshComponent* SkelC = Cast<USkinnedMeshComponent>(C))
 			{
 				const FTransform SkelXf = SkelC->GetComponentTransform();
 				const double SkelHandedness = ComputeHorizHandedness(SkelXf);
@@ -404,35 +406,33 @@ namespace ADO_NS
 				{
 					const int32 LIdx = SkelC->GetBoneIndex(TEXT("clavicle_l"));
 					const int32 RIdx = SkelC->GetBoneIndex(TEXT("clavicle_r"));
-					if (LIdx != INDEX_NONE && RIdx != INDEX_NONE)
+					FVector ClavL = FVector::ZeroVector, ClavR = FVector::ZeroVector;
+					if (LIdx != INDEX_NONE && RIdx != INDEX_NONE &&
+						TryGetValidBoneWorldLocation(SkelC, FName(TEXT("clavicle_l")), ClavL, /*bAllowRefPoseFallback=*/true) &&
+						TryGetValidBoneWorldLocation(SkelC, FName(TEXT("clavicle_r")), ClavR, /*bAllowRefPoseFallback=*/true))
 					{
-						const FVector ClavL = SkelC->GetBoneLocation(TEXT("clavicle_l"), EBoneSpaces::WorldSpace);
-						const FVector ClavR = SkelC->GetBoneLocation(TEXT("clavicle_r"), EBoneSpaces::WorldSpace);
-						if (!ClavL.ContainsNaN() && !ClavR.ContainsNaN())
+						ClavicleMidWorld = 0.5 * (ClavL + ClavR);
+						bHasClavicleMid = true;
+						FVector Lat = ClavL - ClavR;
+						Lat.Z = 0.0;
+						if (Lat.Normalize())
 						{
-							ClavicleMidWorld = 0.5 * (ClavL + ClavR);
-							bHasClavicleMid = true;
-							FVector Lat = ClavL - ClavR;
-							Lat.Z = 0.0;
-							if (Lat.Normalize())
+							LateralAxis = Lat;
+							ForwardAxis = (FVector::CrossProduct(UpAxis, LateralAxis) * SkelHandedness).GetSafeNormal();
+							bResolvedClavicles = true;
+						}
+						if (const USkinnedAsset* ClavAsset = SkelC->GetSkinnedAsset())
+						{
+							const FReferenceSkeleton& ClavRef = ClavAsset->GetRefSkeleton();
+							if (LIdx < ClavRef.GetRawBoneNum() && RIdx < ClavRef.GetRawBoneNum())
 							{
-								LateralAxis = Lat;
-								ForwardAxis = (FVector::CrossProduct(UpAxis, LateralAxis) * SkelHandedness).GetSafeNormal();
-								bResolvedClavicles = true;
-							}
-							if (const USkinnedAsset* ClavAsset = SkelC->GetSkinnedAsset())
-							{
-								const FReferenceSkeleton& ClavRef = ClavAsset->GetRefSkeleton();
-								if (LIdx < ClavRef.GetRawBoneNum() && RIdx < ClavRef.GetRawBoneNum())
+								const FVector RefCL = FAnimationRuntime::GetComponentSpaceTransformRefPose(ClavRef, LIdx).GetLocation();
+								const FVector RefCR = FAnimationRuntime::GetComponentSpaceTransformRefPose(ClavRef, RIdx).GetLocation();
+								const FVector RefLatW = SkelXf.TransformVector(RefCL - RefCR).GetSafeNormal();
+								if (!RefLatW.ContainsNaN() && !RefLatW.IsNearlyZero())
 								{
-									const FVector RefCL = FAnimationRuntime::GetComponentSpaceTransformRefPose(ClavRef, LIdx).GetLocation();
-									const FVector RefCR = FAnimationRuntime::GetComponentSpaceTransformRefPose(ClavRef, RIdx).GetLocation();
-									const FVector RefLatW = SkelXf.TransformVector(RefCL - RefCR).GetSafeNormal();
-									if (!RefLatW.ContainsNaN() && !RefLatW.IsNearlyZero())
-									{
-										RefClavicleLateralAxis = RefLatW;
-										bHasRefClavicleLateralAxis = true;
-									}
+									RefClavicleLateralAxis = RefLatW;
+									bHasRefClavicleLateralAxis = true;
 								}
 							}
 						}
@@ -448,15 +448,12 @@ namespace ADO_NS
 					const TCHAR* PelvisCandidates[2] = { TEXT("pelvis"), TEXT("hips") };
 					for (const TCHAR* PName : PelvisCandidates)
 					{
-						if (SkelC->GetBoneIndex(PName) != INDEX_NONE)
+						FVector PLoc = FVector::ZeroVector;
+						if (TryGetValidBoneWorldLocation(SkelC, FName(PName), PLoc, /*bAllowRefPoseFallback=*/true))
 						{
-							const FVector PLoc = SkelC->GetBoneLocation(PName, EBoneSpaces::WorldSpace);
-							if (!PLoc.ContainsNaN())
-							{
-								PelvisWorldLocation = PLoc;
-								bHasPelvisBone = true;
-								break;
-							}
+							PelvisWorldLocation = PLoc;
+							bHasPelvisBone = true;
+							break;
 						}
 					}
 				}
@@ -465,9 +462,11 @@ namespace ADO_NS
 				if (!bHasExactEyeHeadAxis)
 				{
 					const int32 HeadIdx = SkelC->GetBoneIndex(TEXT("head"));
-					if (HeadIdx != INDEX_NONE)
+					FTransform HeadCurWorld = FTransform::Identity;
+					if (HeadIdx != INDEX_NONE &&
+						TryGetValidBoneWorldTransform(SkelC, HeadIdx, HeadCurWorld, /*bAllowRefPoseFallback=*/true))
 					{
-						const FVector HLoc = SkelC->GetBoneLocation(TEXT("head"), EBoneSpaces::WorldSpace);
+						const FVector HLoc = HeadCurWorld.GetLocation();
 						if (!HLoc.ContainsNaN())
 						{
 							const bool bIsDedicatedFaceComp = C->GetName().Contains(TEXT("Face"), ESearchCase::IgnoreCase) ||
@@ -483,23 +482,20 @@ namespace ADO_NS
 							bool bFoundEyesOnThisComp = false;
 							for (int32 ep = 0; ep < 3; ++ep)
 							{
-								if (SkelC->GetBoneIndex(EyePairs[ep][0]) != INDEX_NONE && SkelC->GetBoneIndex(EyePairs[ep][1]) != INDEX_NONE)
+								FVector EL = FVector::ZeroVector, ER = FVector::ZeroVector;
+								if (TryGetValidBoneWorldLocation(SkelC, FName(EyePairs[ep][0]), EL, /*bAllowRefPoseFallback=*/true) &&
+									TryGetValidBoneWorldLocation(SkelC, FName(EyePairs[ep][1]), ER, /*bAllowRefPoseFallback=*/true))
 								{
-									const FVector EL = SkelC->GetBoneLocation(EyePairs[ep][0], EBoneSpaces::WorldSpace);
-									const FVector ER = SkelC->GetBoneLocation(EyePairs[ep][1], EBoneSpaces::WorldSpace);
-									if (!EL.ContainsNaN() && !ER.ContainsNaN())
+									const FVector EyeLat = (EL - ER).GetSafeNormal();
+									if (!EyeLat.IsNearlyZero())
 									{
-										const FVector EyeLat = (EL - ER).GetSafeNormal();
-										if (!EyeLat.IsNearlyZero())
-										{
-											HeadWorldLocation = HLoc;
-											HeadLateralAxis = EyeLat;
-											bHasHeadBone = true;
-											bHasHeadLateralAxis = true;
-											bHasExactEyeHeadAxis = true;
-											bFoundEyesOnThisComp = true;
-											break;
-										}
+										HeadWorldLocation = HLoc;
+										HeadLateralAxis = EyeLat;
+										bHasHeadBone = true;
+										bHasHeadLateralAxis = true;
+										bHasExactEyeHeadAxis = true;
+										bFoundEyesOnThisComp = true;
+										break;
 									}
 								}
 							}
@@ -513,7 +509,6 @@ namespace ADO_NS
 									if (HeadIdx >= 0 && HeadIdx < RefSkel.GetRawBoneNum())
 									{
 										const FTransform HeadRefWorld = FAnimationRuntime::GetComponentSpaceTransformRefPose(RefSkel, HeadIdx) * SkelXf;
-										const FTransform HeadCurWorld = SkelC->GetBoneTransform(HeadIdx);
 										const FQuat HeadDeltaWorld = HeadCurWorld.GetRotation() * HeadRefWorld.GetRotation().Inverse();
 										// Derive ref-pose lateral axis from clavicle_l - clavicle_r (handles both +Y and +X facing rigs)
 										FVector RestLat = SkelXf.TransformVector(FVector::ForwardVector).GetSafeNormal();
@@ -749,7 +744,14 @@ namespace ADO_NS
 									const float StepMm = FMath::Abs(D - DUp) * 10.0f;
 									if (StepMm < 45.0f)
 									{
-										Report.MaxVerticalWeightCliffStepMm = FMath::Max(Report.MaxVerticalWeightCliffStepMm, StepMm);
+										// Subtract expected smooth tangent-plane depth change across 1 vertical pixel so
+										// smooth curved torso/bust slopes never false-flag as single-ring weight cliffs!
+										const double CliffCmPerPx = static_cast<double>(OrthoWidth) / static_cast<double>(SafeRes);
+										const FVector AvgN = (CurN + UpN).GetSafeNormal();
+										const double NProjFwd = FMath::Max(FVector::DotProduct(AvgN, ForwardAxis), 0.35);
+										const float ExpectedSlopeStepMm = static_cast<float>((CliffCmPerPx * 10.0 * FMath::Abs(AvgN.Z)) / NProjFwd);
+										const float ResidualStepMm = FMath::Max(0.0f, StepMm - ExpectedSlopeStepMm);
+										Report.MaxVerticalWeightCliffStepMm = FMath::Max(Report.MaxVerticalWeightCliffStepMm, ResidualStepMm);
 									}
 								}
 							}
@@ -826,21 +828,35 @@ namespace ADO_NS
 				Report.BilateralSilhouetteOverlapIoU = (UnionFg > 0) ? (static_cast<float>(IntersectFg) / static_cast<float>(UnionFg)) : 1.0f;
 
 				// Horizontal Z-slice cross-section contour solver (counts prominent peaks, flags central sternum ridge & flat box-shelf)
-				struct FBandDef { const TCHAR* Name; float HeightPct; bool bCheckChestAnomalies; };
+				struct FBandDef { const TCHAR* Name; float HeightPct; float TorsoSpanFracFromPelvis; bool bCheckChestAnomalies; };
 				const FBandDef BandDefs[5] = {
-					{ TEXT("ChestBust_72Pct"),     0.72f, true  },
-					{ TEXT("UnderbustRibs_64Pct"), 0.64f, false },
-					{ TEXT("Waist_58Pct"),         0.58f, false },
-					{ TEXT("HipsGlutes_50Pct"),    0.50f, false },
-					{ TEXT("UpperThighs_42Pct"),   0.42f, false }
+					{ TEXT("ChestBust_72Pct"),     0.72f,  0.62f, true  },
+					{ TEXT("UnderbustRibs_64Pct"), 0.64f,  0.44f, false },
+					{ TEXT("Waist_58Pct"),         0.58f,  0.22f, false },
+					{ TEXT("HipsGlutes_50Pct"),    0.50f, -0.05f, false },
+					{ TEXT("UpperThighs_42Pct"),   0.42f, -0.30f, false }
 				};
+				const bool bUseAnatomicalBandZ = (bHasClavicleMid && bHasPelvisBone && ClavicleMidWorld.Z > PelvisWorldLocation.Z + 10.0);
+				const double TorsoBandSpanZ = bUseAnatomicalBandZ ? (ClavicleMidWorld.Z - PelvisWorldLocation.Z) : 0.0;
 				const double HalfOrtho = static_cast<double>(OrthoWidth) * 0.5;
 				for (const FBandDef& BD : BandDefs)
 				{
 					FContourCrossSectionBand Band;
 					Band.BandName = FName(BD.Name);
 					Band.NormalizedHeightPct = BD.HeightPct * 100.0f;
-					Band.WorldZCm = static_cast<float>(Bounds.Min.Z + Size.Z * BD.HeightPct);
+					if (bUseAnatomicalBandZ)
+					{
+						const double AnatZ = PelvisWorldLocation.Z + TorsoBandSpanZ * static_cast<double>(BD.TorsoSpanFracFromPelvis);
+						Band.WorldZCm = static_cast<float>(FMath::Clamp(AnatZ, Bounds.Min.Z + 2.0, Bounds.Max.Z - 2.0));
+						if (Size.Z > 1.0)
+						{
+							Band.NormalizedHeightPct = static_cast<float>(FMath::Clamp((static_cast<double>(Band.WorldZCm) - Bounds.Min.Z) / Size.Z, 0.0, 1.0) * 100.0);
+						}
+					}
+					else
+					{
+						Band.WorldZCm = static_cast<float>(Bounds.Min.Z + Size.Z * BD.HeightPct);
+					}
 
 					const double VNdc = (static_cast<double>(Band.WorldZCm) - Center.Z) / FMath::Max(HalfOrtho, 1.0e-4);
 					const int32 TargetRow = FMath::Clamp(FMath::RoundToInt32((0.5 - VNdc * 0.5) * static_cast<double>(SafeRes) - 0.5), 2, SafeRes - 3);
