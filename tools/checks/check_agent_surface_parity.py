@@ -191,6 +191,8 @@ def parse_header_ufunctions(header_text: str) -> tuple[list[ParsedUFunction], li
         if header_text.startswith("/*", i):
             end = header_text.find("*/", i + 2)
             if end == -1:
+                line_no = header_text.count("\n", 0, i) + 1
+                parse_errors.append(f"line {line_no}: unterminated block comment '/*'")
                 break
             i = end + 2
             continue
@@ -349,8 +351,68 @@ def parse_header_ufunctions(header_text: str) -> tuple[list[ParsedUFunction], li
     return parsed, parse_errors
 
 
+# Exact UE 5.9 PyGenUtil::PythonizeName ReservedKeywords table (PyGenUtil.cpp:2492-2526).
+PYTHON_RESERVED_KEYWORDS = frozenset(
+    {
+        "and", "as", "assert", "async", "break", "class", "continue", "def", "del",
+        "elif", "else", "except", "finally", "for", "from", "global", "if", "import",
+        "in", "is", "lambda", "nonlocal", "not", "or", "pass", "raise", "return",
+        "try", "while", "with", "yield", "property",
+    }
+)
+
+
 def to_python_name(cpp_name: str) -> str:
-    return re.sub(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])", "_", cpp_name).lower()
+    """Mirror UE 5.9 PyGenUtil::PythonizeName + FCamelCaseBreakIterator (CamelCaseBreakIterator.cpp:97-158)."""
+    if not cpp_name:
+        return ""
+    tokens: list[tuple[int, str]] = []
+    for idx, ch in enumerate(cpp_name):
+        if ch.isupper():
+            ttype = "U"
+        elif ch.islower():
+            ttype = "L"
+        elif ch.isdigit():
+            ttype = "D"
+        else:
+            ttype = "O"
+        tokens.append((idx, ttype))
+    tokens.append((len(cpp_name), "N"))
+
+    breaks: list[int] = [0]
+    run_type = "O"
+    for tidx, (str_idx, ttype) in enumerate(tokens):
+        if ttype == "N":
+            if str_idx > breaks[-1]:
+                breaks.append(str_idx)
+            break
+        if run_type in ("D", "U", "L") and (ttype == "D") != (run_type == "D"):
+            run_type = ttype
+        if run_type != ttype:
+            break_tok = tidx - (1 if (run_type == "U" and ttype == "L") else 0)
+            if break_tok > 0:
+                bpos = tokens[break_tok][0]
+                if bpos > breaks[-1]:
+                    breaks.append(bpos)
+        if ttype == "O" and str_idx > breaks[-1]:
+            breaks.append(str_idx)
+        run_type = ttype
+
+    out: list[str] = []
+    for a, b in zip(breaks[:-1], breaks[1:]):
+        part = cpp_name[a:b]
+        if not part:
+            continue
+        orig_len = len(out)
+        if orig_len > 0 and out[-1] != "_":
+            out.append("_")
+        out.extend(part)
+        while len(out) > orig_len and out[-1] == "_":
+            out.pop()
+    result = "".join(out).lower()
+    if result in PYTHON_RESERVED_KEYWORDS:
+        result += "_"
+    return result
 
 
 def parse_capability_lenses(cpp_text: str) -> list[str]:

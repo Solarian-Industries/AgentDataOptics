@@ -57,6 +57,7 @@
 #include "Interfaces/IPluginManager.h"
 #include "MaterialCachedData.h"
 #include "Materials/Material.h"
+#include "Materials/MaterialExpressionActorPositionWS.h"
 #include "Materials/MaterialExpressionAdd.h"
 #include "Materials/MaterialExpressionConstant.h"
 #include "Materials/MaterialExpressionConstant3Vector.h"
@@ -344,10 +345,19 @@ bool FADOMultiComponentHoverDetectionTest::RunTest(const FString& Parameters)
 	ADOTestHelpers::AttachCylinder(Host, TEXT("Dress_Floating"), 22.5, 40.0, 140.0, false);
 
 	const FString StripPath = FPaths::Combine(FPaths::ProjectSavedDir(), TEXT("AgentDataOpticsTests/multicomp_hover_strip.png"));
+	FString WorstStripPath;
+	FString WorstZoomPath;
 	ADOTestHelpers::CleanTestFile(StripPath);
-	ON_SCOPE_EXIT { ADOTestHelpers::CleanTestFile(StripPath); };
+	ON_SCOPE_EXIT
+	{
+		ADOTestHelpers::CleanTestFile(StripPath);
+		ADOTestHelpers::CleanTestFile(WorstStripPath);
+		ADOTestHelpers::CleanTestFile(WorstZoomPath);
+	};
 	const ADO_NS::FActorMultiComponentReport Report = ADO_NS::RunActorMultiComponentDataOptics(
 		Host, /*Resolution=*/192, /*bIncludeFourCanonicalViews=*/false, StripPath, /*MaxLayerSearchDepthCm=*/25.0f, /*HoverAlertThresholdMm=*/22.0f);
+	WorstStripPath = Report.WorstDefectStripPngPath;
+	WorstZoomPath = Report.WorstDefectZoomPngPath;
 
 	TestEqual(TEXT("Detected 2 visible components"), Report.VisibleComponentCount, 2);
 	TestTrue(TEXT("Widened Z-stack detects hovering floating pixels (> 45mm gap)"), Report.TotalHoveringFloatingPixels > 0);
@@ -1715,25 +1725,36 @@ bool FADOUE59BountyLensesTest::RunTest(const FString& Parameters)
 	TestTrue(TEXT("Negative-scale failure code reported"), NegAsmRep.FailureCodes.Contains(TEXT("NANITE_ASSEMBLY_NEGATIVE_SCALE_INVERTED_WINDING")));
 
 	// 3. Bounty 4: Nanite bOnlyOwnerSee + bCastHiddenShadow VSM shadow drop detection
-	AActor* ShadowActor = World->SpawnActor<AActor>();
-	UStaticMeshComponent* NaniteHiddenComp = NewObject<UStaticMeshComponent>(ShadowActor, TEXT("NaniteHiddenShadowComp"));
-	NaniteHiddenComp->SetStaticMesh(CleanAsm.Get());
-	NaniteHiddenComp->CastShadow = true;
-	NaniteHiddenComp->bOnlyOwnerSee = true;
-	NaniteHiddenComp->bCastHiddenShadow = true;
-	NaniteHiddenComp->bDisallowNanite = false;
-	ShadowActor->SetRootComponent(NaniteHiddenComp);
-	NaniteHiddenComp->RegisterComponent();
+	{
+		ADO_NS::FScopedIntCVarOverrides ScopedNaniteVsm(false);
+		ScopedNaniteVsm.OverrideInt(TEXT("r.ForwardShading"), 0);
+		ScopedNaniteVsm.OverrideInt(TEXT("r.Nanite"), 1);
+		ScopedNaniteVsm.OverrideInt(TEXT("r.Nanite.ProjectEnabled"), 1);
+		ScopedNaniteVsm.OverrideInt(TEXT("r.Nanite.AllowSkinnedMeshes"), 1);
+		ScopedNaniteVsm.OverrideInt(TEXT("r.SkinnedMesh.RenderNanite"), 1);
+		ScopedNaniteVsm.OverrideInt(TEXT("r.Shadow.Virtual.Enable"), 1);
+		ScopedNaniteVsm.OverrideInt(TEXT("r.Shadow.Virtual.ProjectEnabled"), 1);
 
-	const FADONaniteOpticsAuditReport HiddenShadowRep = Sub->AuditNaniteAssemblyAndShadowVisibility(ShadowActor);
-	TestFalse(TEXT("Nanite bOnlyOwnerSee+bCastHiddenShadow fails audit"), HiddenShadowRep.bPassed);
-	TestEqual(TEXT("Dropped hidden shadow primitive count == 1"), HiddenShadowRep.DroppedHiddenShadowPrimitiveCount, 1);
-	TestTrue(TEXT("Hidden shadow failure code reported"), HiddenShadowRep.FailureCodes.Contains(TEXT("NANITE_OWNERSHIP_HIDDEN_SHADOW_DROPPED")));
+		AActor* ShadowActor = World->SpawnActor<AActor>();
+		UStaticMeshComponent* NaniteHiddenComp = NewObject<UStaticMeshComponent>(ShadowActor, TEXT("NaniteHiddenShadowComp"));
+		NaniteHiddenComp->SetStaticMesh(CleanAsm.Get());
+		NaniteHiddenComp->CastShadow = true;
+		NaniteHiddenComp->bOnlyOwnerSee = true;
+		NaniteHiddenComp->bCastHiddenShadow = true;
+		NaniteHiddenComp->bDisallowNanite = false;
+		ShadowActor->SetRootComponent(NaniteHiddenComp);
+		NaniteHiddenComp->RegisterComponent();
 
-	// Disabling Nanite on the component satisfies stock-UE-5.9 workaround
-	NaniteHiddenComp->bDisallowNanite = true;
-	const FADONaniteOpticsAuditReport WorkaroundShadowRep = Sub->AuditNaniteAssemblyAndShadowVisibility(ShadowActor);
-	TestTrue(TEXT("bDisallowNanite=true passes hidden-shadow audit"), WorkaroundShadowRep.bPassed);
+		const FADONaniteOpticsAuditReport HiddenShadowRep = Sub->AuditNaniteAssemblyAndShadowVisibility(ShadowActor);
+		TestFalse(TEXT("Nanite bOnlyOwnerSee+bCastHiddenShadow fails audit"), HiddenShadowRep.bPassed);
+		TestEqual(TEXT("Dropped hidden shadow primitive count == 1"), HiddenShadowRep.DroppedHiddenShadowPrimitiveCount, 1);
+		TestTrue(TEXT("Hidden shadow failure code reported"), HiddenShadowRep.FailureCodes.Contains(TEXT("NANITE_OWNERSHIP_HIDDEN_SHADOW_DROPPED")));
+
+		// Disabling Nanite on the component satisfies stock-UE-5.9 workaround
+		NaniteHiddenComp->bDisallowNanite = true;
+		const FADONaniteOpticsAuditReport WorkaroundShadowRep = Sub->AuditNaniteAssemblyAndShadowVisibility(ShadowActor);
+		TestTrue(TEXT("bDisallowNanite=true passes hidden-shadow audit"), WorkaroundShadowRep.bPassed);
+	}
 
 	// 4. Bounty 2: Null-guard on AuditSkeletalMeshLodPoseParity
 	const FADOSkeletalLodPoseParityReport NullLodRep = Sub->AuditSkeletalMeshLodPoseParity(nullptr);
@@ -2592,7 +2613,9 @@ bool FADOLumenCardSharingCpdAndHazardsTest::RunTest(const FString& Parameters)
 		VP->bUseCustomPrimitiveData = true;
 		VP->PrimitiveDataIndex = 0;
 		VP->DefaultValue = FLinearColor(1.f, 0.f, 0.f, 1.f);
+PRAGMA_DISABLE_DEPRECATION_WARNINGS
 		CpdMat->bUsedWithNanite = true;
+PRAGMA_ENABLE_DEPRECATION_WARNINGS
 		CpdMat->GetExpressionCollection().AddExpression(VP);
 		CpdMat->GetEditorOnlyData()->BaseColor.Connect(0, VP);
 		CpdMat->GetEditorOnlyData()->EmissiveColor.Connect(0, VP);
@@ -2606,7 +2629,9 @@ bool FADOLumenCardSharingCpdAndHazardsTest::RunTest(const FString& Parameters)
 	{
 		UMaterialExpressionConstant3Vector* C = NewObject<UMaterialExpressionConstant3Vector>(PlainMat.Get());
 		C->Constant = FLinearColor(0.5f, 0.5f, 0.5f, 1.f);
+PRAGMA_DISABLE_DEPRECATION_WARNINGS
 		PlainMat->bUsedWithNanite = true;
+PRAGMA_ENABLE_DEPRECATION_WARNINGS
 		PlainMat->GetExpressionCollection().AddExpression(C);
 		PlainMat->GetEditorOnlyData()->BaseColor.Connect(0, C);
 		PlainMat->UpdateCachedExpressionData();
@@ -2617,7 +2642,9 @@ bool FADOLumenCardSharingCpdAndHazardsTest::RunTest(const FString& Parameters)
 	TStrongObjectPtr<UMaterial> MaskedFoliageMat(NewObject<UMaterial>(
 		GetTransientPackage(), MakeUniqueObjectName(GetTransientPackage(), UMaterial::StaticClass(), TEXT("ADO_Test_MaskedFoliageMat")), RF_Transient));
 	{
+PRAGMA_DISABLE_DEPRECATION_WARNINGS
 		MaskedFoliageMat->bUsedWithNanite = true;
+PRAGMA_ENABLE_DEPRECATION_WARNINGS
 		MaskedFoliageMat->BlendMode = BLEND_Masked;
 		MaskedFoliageMat->SetShadingModel(MSM_TwoSidedFoliage);
 		MaskedFoliageMat->UpdateCachedExpressionData();
@@ -2627,7 +2654,12 @@ bool FADOLumenCardSharingCpdAndHazardsTest::RunTest(const FString& Parameters)
 	// Direct material-only audit
 	{
 		ADO_NS::FScopedIntCVarOverrides ScopedCardShare(false);
+		ScopedCardShare.OverrideInt(TEXT("r.DynamicGlobalIlluminationMethod"), 1);
+		ScopedCardShare.OverrideInt(TEXT("r.ReflectionMethod"), 1);
+		ScopedCardShare.OverrideInt(TEXT("r.Lumen.DiffuseIndirect.Allow"), 1);
+		ScopedCardShare.OverrideInt(TEXT("r.Lumen.Reflections.Allow"), 1);
 		ScopedCardShare.OverrideInt(TEXT("r.Nanite"), 1);
+		ScopedCardShare.OverrideInt(TEXT("r.Nanite.ProjectEnabled"), 1);
 		ScopedCardShare.OverrideInt(TEXT("r.LumenScene.SurfaceCache.AllowCardSharing"), 1);
 		ScopedCardShare.OverrideInt(TEXT("r.LumenScene.SurfaceCache.DetectCardSharingCompatibility"), 1);
 		ScopedCardShare.OverrideInt(TEXT("r.LumenScene.SurfaceCache.CullUndergroundTexels"), 0);
@@ -2652,7 +2684,12 @@ bool FADOLumenCardSharingCpdAndHazardsTest::RunTest(const FString& Parameters)
 
 	{
 		ADO_NS::FScopedIntCVarOverrides ScopedCardShare(false);
+		ScopedCardShare.OverrideInt(TEXT("r.DynamicGlobalIlluminationMethod"), 1);
+		ScopedCardShare.OverrideInt(TEXT("r.ReflectionMethod"), 1);
+		ScopedCardShare.OverrideInt(TEXT("r.Lumen.DiffuseIndirect.Allow"), 1);
+		ScopedCardShare.OverrideInt(TEXT("r.Lumen.Reflections.Allow"), 1);
 		ScopedCardShare.OverrideInt(TEXT("r.Nanite"), 1);
+		ScopedCardShare.OverrideInt(TEXT("r.Nanite.ProjectEnabled"), 1);
 		ScopedCardShare.OverrideInt(TEXT("r.LumenScene.SurfaceCache.AllowCardSharing"), 1);
 		ScopedCardShare.OverrideInt(TEXT("r.LumenScene.SurfaceCache.DetectCardSharingCompatibility"), 1);
 		ScopedCardShare.OverrideInt(TEXT("r.LumenScene.SurfaceCache.CullUndergroundTexels"), 0);
@@ -2722,12 +2759,22 @@ bool FADOLumenCardSharingCpdAndHazardsTest::RunTest(const FString& Parameters)
 		SpotComp->RegisterComponent();
 
 		ADO_NS::FScopedIntCVarOverrides ScopedHwrt(false);
+		ScopedHwrt.OverrideInt(TEXT("r.DynamicGlobalIlluminationMethod"), 1);
+		ScopedHwrt.OverrideInt(TEXT("r.ReflectionMethod"), 1);
+		ScopedHwrt.OverrideInt(TEXT("r.Lumen.DiffuseIndirect.Allow"), 1);
+		ScopedHwrt.OverrideInt(TEXT("r.Lumen.Reflections.Allow"), 1);
 		ScopedHwrt.OverrideInt(TEXT("r.RayTracing"), 1);
+		ScopedHwrt.OverrideInt(TEXT("r.RayTracing.Enable"), 1);
 		ScopedHwrt.OverrideInt(TEXT("r.Lumen.HardwareRayTracing"), 1);
+		ScopedHwrt.OverrideInt(TEXT("r.Lumen.HardwareRayTracing.HitLighting.Allowed"), 1);
 		ScopedHwrt.OverrideInt(TEXT("r.Lumen.HardwareRayTracing.LightingMode"), 2);
+		ScopedHwrt.OverrideInt(TEXT("r.Lumen.Reflections.HardwareRayTracing.HitLighting"), 0);
 		ScopedHwrt.OverrideInt(TEXT("r.Lumen.Reflections.HardwareRayTracing.Translucent.Refraction.EnableForProject"), 1);
 		ScopedHwrt.OverrideInt(TEXT("r.Lumen.Reflections.HardwareRayTracing.Translucent.MaxRefractionBounces"), 1);
 		ScopedHwrt.OverrideInt(TEXT("r.RayTracing.Shadows"), 0); // Per-light Enabled still forces classic RT shadows when project CVar is 0!
+		ScopedHwrt.OverrideInt(TEXT("r.RayTracing.Shadows.Supported"), 1);
+		ScopedHwrt.OverrideInt(TEXT("r.RayTracing.Shadows.Lights.Spot"), 1);
+		ScopedHwrt.OverrideInt(TEXT("r.MegaLights.Supported"), 1);
 		ScopedHwrt.OverrideInt(TEXT("r.MegaLights.Allowed"), 1);
 		ScopedHwrt.OverrideInt(TEXT("r.MegaLights.EnableForProject"), 0);
 
@@ -2843,6 +2890,8 @@ bool FADOLumenCardSharingCpdAndHazardsTest::RunTest(const FString& Parameters)
 			ChromeCV.SetCreatePhysicsScene(false);
 			FPreviewScene ChromeScene(ChromeCV);
 			UWorld* ChromeWorld = ChromeScene.GetWorld();
+			TestNotNull(TEXT("Chrome preview world valid"), ChromeWorld);
+			if (!ChromeWorld) return false;
 			AActor* ChromeActor = ChromeWorld->SpawnActor<AActor>();
 			UStaticMeshComponent* ChromeComp = NewObject<UStaticMeshComponent>(ChromeActor, TEXT("ExtremeChromeSphere"));
 			ChromeComp->SetStaticMesh(EngineSphere);
@@ -2867,7 +2916,7 @@ bool FADOLumenCardSharingCpdAndHazardsTest::RunTest(const FString& Parameters)
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(
 	FADO_Wave2VsmExposureAndRtHazardsTest,
 	"AgentDataOptics.Lumen.Wave2VsmExposureAndRtHazards",
-	EAutomationTestFlags::EditorContext | EAutomationTestFlags::ProductFilter)
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
 
 bool FADO_Wave2VsmExposureAndRtHazardsTest::RunTest(const FString& Parameters)
 {
@@ -2888,6 +2937,7 @@ bool FADO_Wave2VsmExposureAndRtHazardsTest::RunTest(const FString& Parameters)
 	{
 		ADO_NS::FScopedIntCVarOverrides ScopedRt(false);
 		ScopedRt.OverrideInt(TEXT("r.RayTracing"), 1);
+		ScopedRt.OverrideInt(TEXT("r.RayTracing.Enable"), 1);
 
 		const FADOLumenLightingHazardsReport FailRep = Sub->AuditLumenAndRayTracingSceneHazards(CubeArrayMat.Get());
 		TestFalse(TEXT("CubeArray MipValueMode=None under HWRT fails UE-263190 audit"), FailRep.bPassed);
@@ -3123,16 +3173,22 @@ bool FADO_Wave2VsmExposureAndRtHazardsTest::RunTest(const FString& Parameters)
 		ADO_NS::FScopedIntCVarOverrides ScopedInt(false);
 		ADOTestHelpers::FScopedFloatCVarOverrides ScopedFloat;
 		ScopedInt.OverrideInt(TEXT("r.Nanite"), 1);
+		ScopedInt.OverrideInt(TEXT("r.Nanite.ProjectEnabled"), 1);
+		ScopedInt.OverrideInt(TEXT("r.Nanite.AllowSkinnedMeshes"), 1);
 		ScopedInt.OverrideInt(TEXT("r.SkinnedMesh.RenderNanite"), 1);
 		ScopedInt.OverrideInt(TEXT("r.Shadow.Virtual.Enable"), 1);
+		ScopedInt.OverrideInt(TEXT("r.Shadow.Virtual.ProjectEnabled"), 1);
 		ScopedInt.OverrideInt(TEXT("r.Shadow.Virtual.Cache"), 1);
 		ScopedInt.OverrideInt(TEXT("r.Shadow.Virtual.NonNanite.IncludeInCoarsePages"), 0);
 		ScopedInt.OverrideInt(TEXT("r.Shadow.Virtual.DistantLightMode"), 1);
 		ScopedInt.OverrideInt(TEXT("r.Shadow.Virtual.MaxDistantUpdatePerFrame"), -1); // negative = unlimited thrash
 		ScopedInt.OverrideInt(TEXT("r.Shadow.Virtual.MarkPixelPagesMipModeLocal"), 0);
+		ScopedInt.OverrideInt(TEXT("r.MegaLights.Allowed"), 1);
+		ScopedInt.OverrideInt(TEXT("r.MegaLights.EnableForProject"), 0);
 		ScopedInt.OverrideInt(TEXT("r.LocalExposure"), 1);
 		ScopedInt.OverrideInt(TEXT("r.DefaultFeature.AutoExposure"), 1);
 		ScopedInt.OverrideInt(TEXT("r.DynamicGlobalIlluminationMethod"), 0);
+		ScopedInt.OverrideInt(TEXT("r.ReflectionMethod"), 0);
 		ScopedInt.OverrideInt(TEXT("r.GenerateMeshDistanceFields"), 1);
 		ScopedInt.OverrideInt(TEXT("r.DistanceFieldAO"), 1);
 		ScopedInt.OverrideInt(TEXT("r.AOUseHistory"), 1);
@@ -3187,13 +3243,20 @@ bool FADO_Wave2VsmExposureAndRtHazardsTest::RunTest(const FString& Parameters)
 		ADO_NS::FScopedIntCVarOverrides ScopedClean(false);
 		ADOTestHelpers::FScopedFloatCVarOverrides ScopedCleanFloat;
 		ScopedClean.OverrideInt(TEXT("r.Nanite"), 1);
+		ScopedClean.OverrideInt(TEXT("r.Nanite.ProjectEnabled"), 1);
+		ScopedClean.OverrideInt(TEXT("r.Nanite.AllowSkinnedMeshes"), 1);
+		ScopedClean.OverrideInt(TEXT("r.SkinnedMesh.RenderNanite"), 1);
 		ScopedClean.OverrideInt(TEXT("r.Shadow.Virtual.Enable"), 1);
+		ScopedClean.OverrideInt(TEXT("r.Shadow.Virtual.ProjectEnabled"), 1);
 		ScopedClean.OverrideInt(TEXT("r.Shadow.Virtual.Cache"), 1);
 		ScopedClean.OverrideInt(TEXT("r.Shadow.Virtual.NonNanite.IncludeInCoarsePages"), 1);
 		ScopedClean.OverrideInt(TEXT("r.Shadow.Virtual.DistantLightMode"), 0);
+		ScopedClean.OverrideInt(TEXT("r.Shadow.Virtual.MarkPixelPagesMipModeLocal"), 0);
+		ScopedClean.OverrideInt(TEXT("r.MegaLights.EnableForProject"), 0);
 		ScopedClean.OverrideInt(TEXT("r.LocalExposure"), 1);
 		ScopedClean.OverrideInt(TEXT("r.DefaultFeature.AutoExposure"), 1);
 		ScopedClean.OverrideInt(TEXT("r.DynamicGlobalIlluminationMethod"), 0);
+		ScopedClean.OverrideInt(TEXT("r.ReflectionMethod"), 0);
 		ScopedClean.OverrideInt(TEXT("r.GenerateMeshDistanceFields"), 1);
 		ScopedClean.OverrideInt(TEXT("r.DistanceFieldAO"), 1);
 		ScopedClean.OverrideInt(TEXT("r.AOUseHistory"), 1);
@@ -3217,7 +3280,7 @@ bool FADO_Wave2VsmExposureAndRtHazardsTest::RunTest(const FString& Parameters)
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(
 	FADO_FabReviewComplianceTest,
 	"AgentDataOptics.Packaging.FabReviewCompliance",
-	EAutomationTestFlags::EditorContext | EAutomationTestFlags::ProductFilter)
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
 
 bool FADO_FabReviewComplianceTest::RunTest(const FString& Parameters)
 {
@@ -3715,9 +3778,11 @@ bool FADOClothGarmentAndMultiCompBugHuntTest::RunTest(const FString& Parameters)
 
 	// 1. ClassifyComponentLayerRank: interior facial anatomy (Rank 0), exact tokenization (Template/Desktop), and garment tokens (Bodice/Gown)
 	{
-		auto CheckRank = [](const TCHAR* CompName) -> int32
+		TStrongObjectPtr<AActor> RankOuter(NewObject<AActor>(
+			GetTransientPackage(), MakeUniqueObjectName(GetTransientPackage(), AActor::StaticClass(), TEXT("ADO_Test_RankOuter")), RF_Transient));
+		auto CheckRank = [&RankOuter](const TCHAR* CompName) -> int32
 		{
-			UStaticMeshComponent* Tmp = NewObject<UStaticMeshComponent>(GetTransientPackage(), FName(CompName), RF_Transient);
+			UStaticMeshComponent* Tmp = NewObject<UStaticMeshComponent>(RankOuter.Get(), FName(CompName), RF_Transient);
 			return ADO_NS::ClassifyComponentLayerRank(Tmp);
 		};
 		TestEqual(TEXT("Eyes -> Rank 0"), CheckRank(TEXT("Eyes")), 0);
@@ -3843,6 +3908,7 @@ bool FADOClothGarmentAndMultiCompBugHuntTest::RunTest(const FString& Parameters)
 		FPreviewScene Scene(CV);
 		UWorld* World = Scene.GetWorld();
 		TestNotNull(TEXT("PreviewScene World valid"), World);
+		if (!World) return false;
 
 		// Opaque gray material & translucent sheer material
 		TStrongObjectPtr<UMaterial> OpaqueMat(NewObject<UMaterial>(
@@ -4542,6 +4608,15 @@ bool FADOStarshipTroopersPdVendoredLensesTest::RunTest(const FString& Parameters
 
 	// 5. NaniteOptics: bVisibleInSceneCaptureOnly exclusion, ULevel* + UChildActorComponent traversal, and NaN assembly scale!
 	{
+		ADO_NS::FScopedIntCVarOverrides ScopedNaniteVsm(false);
+		ScopedNaniteVsm.OverrideInt(TEXT("r.ForwardShading"), 0);
+		ScopedNaniteVsm.OverrideInt(TEXT("r.Nanite"), 1);
+		ScopedNaniteVsm.OverrideInt(TEXT("r.Nanite.ProjectEnabled"), 1);
+		ScopedNaniteVsm.OverrideInt(TEXT("r.Nanite.AllowSkinnedMeshes"), 1);
+		ScopedNaniteVsm.OverrideInt(TEXT("r.SkinnedMesh.RenderNanite"), 1);
+		ScopedNaniteVsm.OverrideInt(TEXT("r.Shadow.Virtual.Enable"), 1);
+		ScopedNaniteVsm.OverrideInt(TEXT("r.Shadow.Virtual.ProjectEnabled"), 1);
+
 		TStrongObjectPtr<UStaticMesh> CleanNaniteSM(NewObject<UStaticMesh>(GetTransientPackage(),
 			MakeUniqueObjectName(GetTransientPackage(), UStaticMesh::StaticClass(), TEXT("ADO_ST_CleanNanite")), RF_Transient));
 		CleanNaniteSM->GetNaniteSettings().bEnabled = true;
@@ -4552,10 +4627,17 @@ bool FADOStarshipTroopersPdVendoredLensesTest::RunTest(const FString& Parameters
 		ScComp->CastShadow = true;
 		ScComp->bOnlyOwnerSee = true;
 		ScComp->bCastHiddenShadow = true;
-		ScComp->bVisibleInSceneCaptureOnly = true;
+		ScComp->bVisibleInSceneCaptureOnly = false;
 		ScActor->SetRootComponent(ScComp);
 		ScComp->RegisterComponent();
 
+		// Negative control: before flipping bVisibleInSceneCaptureOnly=true, this Nanite hidden-shadow primitive MUST fail!
+		const FADONaniteOpticsAuditReport ScNegRep = Sub->AuditNaniteAssemblyAndShadowVisibility(ScActor);
+		TestFalse(TEXT("Negative control: non-SceneCaptureOnly Nanite bOnlyOwnerSee+bCastHiddenShadow fails audit"), ScNegRep.bPassed);
+		TestTrue(TEXT("Negative control reports NANITE_OWNERSHIP_HIDDEN_SHADOW_DROPPED"),
+			ScNegRep.FailureCodes.Contains(TEXT("NANITE_OWNERSHIP_HIDDEN_SHADOW_DROPPED")));
+
+		ScComp->bVisibleInSceneCaptureOnly = true;
 		const FADONaniteOpticsAuditReport ScRep = Sub->AuditNaniteAssemblyAndShadowVisibility(ScActor);
 		TestTrue(FString::Printf(TEXT("bVisibleInSceneCaptureOnly Nanite primitive does not false-fail (%s)"), *ScRep.SummaryLog), ScRep.bPassed);
 
@@ -4579,12 +4661,13 @@ bool FADOStarshipTroopersPdVendoredLensesTest::RunTest(const FString& Parameters
 		TestTrue(TEXT("NaN scale Nanite Assembly emits NANITE_ASSEMBLY_NEGATIVE_SCALE_INVERTED_WINDING"),
 			NanAsmRep.FailureCodes.Contains(TEXT("NANITE_ASSEMBLY_NEGATIVE_SCALE_INVERTED_WINDING")));
 
-		// ULevel* target succeeds (not NANITE_OPTICS_INVALID_TARGET)
+		// ULevel* target succeeds and actually inspects level primitives (not NANITE_OPTICS_INVALID_TARGET)
 		if (World->PersistentLevel)
 		{
 			const FADONaniteOpticsAuditReport LevelRep = Sub->AuditNaniteAssemblyAndShadowVisibility(World->PersistentLevel);
 			TestFalse(TEXT("ULevel* target is accepted by AuditNaniteAssemblyAndShadowVisibility"),
 				LevelRep.FailureCodes.Contains(TEXT("NANITE_OPTICS_INVALID_TARGET")));
+			TestTrue(TEXT("ULevel* target inspected > 0 primitives"), LevelRep.InspectedPrimitiveCount > 0);
 		}
 	}
 
@@ -4825,7 +4908,14 @@ bool FADOStarshipTroopersWaveBRegressionsTest::RunTest(const FString& Parameters
 			ScopedRt.OverrideInt(TEXT("r.RayTracing.Enable"), 0);
 			ScopedRt.OverrideInt(TEXT("r.DynamicGlobalIlluminationMethod"), 1);
 			ScopedRt.OverrideInt(TEXT("r.ReflectionMethod"), 1);
+			ScopedRt.OverrideInt(TEXT("r.Lumen.DiffuseIndirect.Allow"), 1);
+			ScopedRt.OverrideInt(TEXT("r.Lumen.Reflections.Allow"), 1);
 			ScopedRt.OverrideInt(TEXT("r.Lumen.HardwareRayTracing"), 1);
+			ScopedRt.OverrideInt(TEXT("r.Nanite"), 1);
+			ScopedRt.OverrideInt(TEXT("r.Nanite.ProjectEnabled"), 1);
+			ScopedRt.OverrideInt(TEXT("r.LumenScene.SurfaceCache.AllowCardSharing"), 1);
+			ScopedRt.OverrideInt(TEXT("r.LumenScene.SurfaceCache.DetectCardSharingCompatibility"), 1);
+			ScopedRt.OverrideInt(TEXT("r.LumenScene.SurfaceCache.CullUndergroundTexels"), 0);
 
 			const FADOLumenLightingHazardsReport WpoRep = Sub->AuditLumenAndRayTracingSceneHazards(WpoCubeMat.Get());
 			TestTrue(TEXT("Vertex-only WPO CubeArray sample does not false-positive UE-263190"), WpoRep.bPassed);
@@ -4924,7 +5014,9 @@ bool FADOStarshipTroopersWaveBRegressionsTest::RunTest(const FString& Parameters
 			ScopedLt.OverrideInt(TEXT("r.MegaLights.EnableForProject"), 1);
 			ScopedLt.OverrideInt(TEXT("r.MegaLights.DefaultShadowMethod"), 1);
 			ScopedLt.OverrideInt(TEXT("r.Shadow.Virtual.Enable"), 1);
+			ScopedLt.OverrideInt(TEXT("r.Shadow.Virtual.ProjectEnabled"), 1);
 			ScopedLt.OverrideInt(TEXT("r.Shadow.Virtual.Cache"), 1);
+			ScopedLt.OverrideInt(TEXT("r.Shadow.Virtual.MarkPixelPagesMipModeLocal"), 0);
 			ScopedLt.OverrideInt(TEXT("r.Shadow.Virtual.DistantLightMode"), 1);
 			ScopedLt.OverrideInt(TEXT("r.Shadow.Virtual.MaxDistantUpdatePerFrame"), 1);
 			const FADOLumenLightingHazardsReport MlVsmRep = Sub->AuditLumenAndRayTracingSceneHazards(SpotComp);
@@ -4951,7 +5043,10 @@ bool FADOStarshipTroopersWaveBRegressionsTest::RunTest(const FString& Parameters
 		if (!CubeMesh) return false;
 
 		// Actor-less floor registered directly in GroundWorld (GetOwner() == nullptr, simulating BSP UModelComponent!)
-		UStaticMeshComponent* ActorlessFloor = NewObject<UStaticMeshComponent>(GetTransientPackage(), TEXT("ActorlessBspLikeFloor"), RF_Transient);
+		UStaticMeshComponent* ActorlessFloor = NewObject<UStaticMeshComponent>(
+			GetTransientPackage(),
+			MakeUniqueObjectName(GetTransientPackage(), UStaticMeshComponent::StaticClass(), TEXT("ActorlessBspLikeFloor")),
+			RF_Transient);
 		ActorlessFloor->SetStaticMesh(CubeMesh);
 		ActorlessFloor->SetCollisionEnabled(ECollisionEnabled::QueryOnly);
 		ActorlessFloor->SetCollisionResponseToAllChannels(ECR_Block);
@@ -5173,6 +5268,231 @@ bool FADOStarshipTroopersWaveBRegressionsTest::RunTest(const FString& Parameters
 		TestTrue(FString::Printf(TEXT("Reindexed same-vertex-count identical cylinder passes with ~0 mm displacement (peak=%.3f mm, %s)"),
 			ReidxRep.PeakDisplacementMm, *ReidxRep.SummaryLog),
 			ReidxRep.bPassed && ReidxRep.PeakDisplacementMm <= 0.25f);
+	}
+
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+	FADO_FullBugHuntWave1And2RegressionsTest,
+	"AgentDataOptics.Regressions.FullBugHuntWave1And2",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FADO_FullBugHuntWave1And2RegressionsTest::RunTest(const FString& Parameters)
+{
+	UAgentDataOpticsSubsystem* Sub = GEditor ? GEditor->GetEditorSubsystem<UAgentDataOpticsSubsystem>() : nullptr;
+	TestNotNull(TEXT("AgentDataOpticsSubsystem valid"), Sub);
+	if (!Sub) return false;
+
+	// 1. Wave 2 #66: Every FVector/FRotator UFUNCTION parameter with CPP_Default_* metadata on
+	//    UAgentDataOpticsSubsystem must have a non-empty default string (so UE 5.9 Native MCP JSON Schema
+	//    never promotes optional FVector::ZeroVector / FRotator::ZeroRotator params into required args!).
+	{
+		int32 CheckedVectorRotatorDefaults = 0;
+		for (TFieldIterator<UFunction> FuncIt(UAgentDataOpticsSubsystem::StaticClass(), EFieldIteratorFlags::ExcludeSuper); FuncIt; ++FuncIt)
+		{
+			const UFunction* Fn = *FuncIt;
+			if (!Fn || !Fn->HasAnyFunctionFlags(FUNC_BlueprintCallable)) continue;
+			for (TFieldIterator<FStructProperty> PropIt(Fn); PropIt; ++PropIt)
+			{
+				const FStructProperty* SP = *PropIt;
+				if (!SP || SP->HasAnyPropertyFlags(CPF_ReturnParm | CPF_OutParm)) continue;
+				const FName StructName = SP->Struct ? SP->Struct->GetFName() : NAME_None;
+				if (StructName != NAME_Vector && StructName != NAME_Rotator && StructName != NAME_Vector2D) continue;
+				const FName MetaKey(*FString::Printf(TEXT("CPP_Default_%s"), *SP->GetName()));
+				if (Fn->HasMetaData(MetaKey))
+				{
+					const FString DefaultStr = Fn->GetMetaData(MetaKey);
+					TestFalse(
+						FString::Printf(TEXT("%s::%s CPP_Default metadata must be non-empty (avoids UE 5.9 MCP required-param bug)"), *Fn->GetName(), *SP->GetName()),
+						DefaultStr.IsEmpty());
+					++CheckedVectorRotatorDefaults;
+				}
+			}
+		}
+		TestTrue(TEXT("Verified >= 9 FVector/FRotator CPP_Default_* metadata entries on UAgentDataOpticsSubsystem"),
+			CheckedVectorRotatorDefaults >= 9);
+	}
+
+	// 2. Wave 2 #40: DisplacedVolumeCm3 exact analytical pyramid volume (10x10 cm square base lifted +6 cm at center = 200.0 cm^3)
+	{
+		FPreviewScene::ConstructionValues CV;
+		CV.SetTransactional(false);
+		CV.SetCreatePhysicsScene(false);
+		FPreviewScene Scene(CV);
+		UWorld* World = Scene.GetWorld();
+		TestNotNull(TEXT("Deform pyramid preview world valid"), World);
+		if (!World) return false;
+
+		auto SpawnPyramidMesh = [&](const TCHAR* CompName, float CenterZ) -> UDynamicMeshComponent*
+		{
+			AActor* Act = World->SpawnActor<AActor>();
+			UDynamicMeshComponent* DMC = NewObject<UDynamicMeshComponent>(Act, CompName);
+			if (UMaterialInterface* BasicMat = LoadObject<UMaterialInterface>(nullptr, TEXT("/Engine/BasicShapes/BasicShapeMaterial.BasicShapeMaterial")))
+			{
+				DMC->SetMaterial(0, BasicMat);
+			}
+			Act->SetRootComponent(DMC);
+			DMC->RegisterComponent();
+			if (UE::Geometry::FDynamicMesh3* DM = DMC->GetMesh())
+			{
+				DM->Clear();
+				DM->EnableVertexNormals(FVector3f::UnitZ());
+				const int32 V0 = DM->AppendVertex(FVector3d(-5.0, -5.0, 0.0));
+				const int32 V1 = DM->AppendVertex(FVector3d(+5.0, -5.0, 0.0));
+				const int32 V2 = DM->AppendVertex(FVector3d(+5.0, +5.0, 0.0));
+				const int32 V3 = DM->AppendVertex(FVector3d(-5.0, +5.0, 0.0));
+				const int32 VC = DM->AppendVertex(FVector3d(0.0, 0.0, CenterZ));
+				// CW winding in UE LH so Cross(P2-P0, P1-P0) points +Z
+				DM->AppendTriangle(V0, VC, V1);
+				DM->AppendTriangle(V1, VC, V2);
+				DM->AppendTriangle(V2, VC, V3);
+				DM->AppendTriangle(V3, VC, V0);
+				for (int32 Vid : DM->VertexIndicesItr())
+				{
+					DM->SetVertexNormal(Vid, FVector3f::UnitZ());
+				}
+			}
+			DMC->NotifyMeshUpdated();
+			return DMC;
+		};
+
+		UDynamicMeshComponent* FlatBase = SpawnPyramidMesh(TEXT("PyramidFlatBase"), 0.0f);
+		UDynamicMeshComponent* RaisedApex = SpawnPyramidMesh(TEXT("PyramidRaisedApex"), 6.0f);
+		const FADOSurfaceDeformationDiffReport VolRep = Sub->CompareMeshSurfaceDeformationOptics(
+			FlatBase, RaisedApex, FVector(0.0, 0.0, 3.0), 0.0f, 1.0f, 0.0f, 128);
+		TestTrue(FString::Printf(TEXT("Analytical pyramid DisplacedVolumeCm3 within [195, 205] cm^3 (actual=%.2f, %s)"),
+			VolRep.DisplacedVolumeCm3, *VolRep.SummaryLog),
+			VolRep.DisplacedVolumeCm3 >= 195.0f && VolRep.DisplacedVolumeCm3 <= 205.0f);
+	}
+
+	// 3. Wave 2 #57 & #60: Lumen Reflections.Allow=0 suppresses Hazard 2 & multi-slot -NullRHI card-sharing opt-out!
+	{
+		FPreviewScene::ConstructionValues CV;
+		CV.SetTransactional(false);
+		CV.SetCreatePhysicsScene(false);
+		FPreviewScene Scene(CV);
+		UWorld* World = Scene.GetWorld();
+		TestNotNull(TEXT("Lumen regression preview world valid"), World);
+		if (!World) return false;
+
+		TStrongObjectPtr<UStaticMesh> TwoSlotNaniteSM(NewObject<UStaticMesh>(
+			GetTransientPackage(), MakeUniqueObjectName(GetTransientPackage(), UStaticMesh::StaticClass(), TEXT("ADO_W2Reg_TwoSlotNanite")), RF_Transient));
+		TwoSlotNaniteSM->GetNaniteSettings().bEnabled = true;
+
+		TStrongObjectPtr<UMaterial> CpdOnlyMat(NewObject<UMaterial>(
+			GetTransientPackage(), MakeUniqueObjectName(GetTransientPackage(), UMaterial::StaticClass(), TEXT("ADO_W2Reg_CpdOnlyMat")), RF_Transient));
+		{
+			UMaterialExpressionVectorParameter* VP = NewObject<UMaterialExpressionVectorParameter>(CpdOnlyMat.Get());
+			VP->bUseCustomPrimitiveData = true;
+			VP->PrimitiveDataIndex = 0;
+			CpdOnlyMat->GetExpressionCollection().AddExpression(VP);
+			CpdOnlyMat->GetEditorOnlyData()->BaseColor.Connect(0, VP);
+			CpdOnlyMat->UpdateCachedExpressionData();
+		}
+
+		TStrongObjectPtr<UMaterial> OptOutWpMat(NewObject<UMaterial>(
+			GetTransientPackage(), MakeUniqueObjectName(GetTransientPackage(), UMaterial::StaticClass(), TEXT("ADO_W2Reg_OptOutWpMat")), RF_Transient));
+		{
+			UMaterialExpressionActorPositionWS* AP = NewObject<UMaterialExpressionActorPositionWS>(OptOutWpMat.Get());
+			OptOutWpMat->GetExpressionCollection().AddExpression(AP);
+			OptOutWpMat->GetEditorOnlyData()->BaseColor.Connect(0, AP);
+			OptOutWpMat->UpdateCachedExpressionData();
+		}
+
+		TStrongObjectPtr<UMaterial> MaskedMat(NewObject<UMaterial>(
+			GetTransientPackage(), MakeUniqueObjectName(GetTransientPackage(), UMaterial::StaticClass(), TEXT("ADO_W2Reg_MaskedMat")), RF_Transient));
+		MaskedMat->BlendMode = BLEND_Masked;
+		MaskedMat->UpdateCachedExpressionData();
+
+		TwoSlotNaniteSM->GetStaticMaterials().Add(FStaticMaterial(CpdOnlyMat.Get(), TEXT("Slot0_CPD")));
+		TwoSlotNaniteSM->GetStaticMaterials().Add(FStaticMaterial(OptOutWpMat.Get(), TEXT("Slot1_ActorPosOptOut")));
+
+		AActor* MultiSlotActor = World->SpawnActor<AActor>();
+		UStaticMeshComponent* MultiSlotComp = NewObject<UStaticMeshComponent>(MultiSlotActor, TEXT("MultiSlotNaniteComp"));
+		MultiSlotComp->SetStaticMesh(TwoSlotNaniteSM.Get());
+		MultiSlotComp->SetMaterial(0, CpdOnlyMat.Get());
+		MultiSlotComp->SetMaterial(1, OptOutWpMat.Get());
+		MultiSlotActor->SetRootComponent(MultiSlotComp);
+		MultiSlotComp->RegisterComponent();
+
+		AActor* MaskedActor = World->SpawnActor<AActor>();
+		UStaticMeshComponent* MaskedComp = NewObject<UStaticMeshComponent>(MaskedActor, TEXT("MaskedRefractionComp"));
+		MaskedComp->SetStaticMesh(TwoSlotNaniteSM.Get());
+		MaskedComp->SetMaterial(0, MaskedMat.Get());
+		MaskedComp->SetMaterial(1, MaskedMat.Get());
+		MaskedActor->SetRootComponent(MaskedComp);
+		MaskedComp->RegisterComponent();
+
+		ADO_NS::FScopedIntCVarOverrides ScopedLumen(false);
+		ScopedLumen.OverrideInt(TEXT("r.DynamicGlobalIlluminationMethod"), 1);
+		ScopedLumen.OverrideInt(TEXT("r.ReflectionMethod"), 1);
+		ScopedLumen.OverrideInt(TEXT("r.Lumen.DiffuseIndirect.Allow"), 1);
+		ScopedLumen.OverrideInt(TEXT("r.Lumen.Reflections.Allow"), 0);
+		ScopedLumen.OverrideInt(TEXT("r.RayTracing"), 1);
+		ScopedLumen.OverrideInt(TEXT("r.RayTracing.Enable"), 1);
+		ScopedLumen.OverrideInt(TEXT("r.Lumen.HardwareRayTracing"), 1);
+		ScopedLumen.OverrideInt(TEXT("r.Lumen.HardwareRayTracing.HitLighting.Allowed"), 1);
+		ScopedLumen.OverrideInt(TEXT("r.Lumen.HardwareRayTracing.LightingMode"), 2);
+		ScopedLumen.OverrideInt(TEXT("r.Lumen.Reflections.HardwareRayTracing.Translucent.Refraction.EnableForProject"), 1);
+		ScopedLumen.OverrideInt(TEXT("r.Lumen.Reflections.HardwareRayTracing.Translucent.MaxRefractionBounces"), 1);
+		ScopedLumen.OverrideInt(TEXT("r.Nanite"), 1);
+		ScopedLumen.OverrideInt(TEXT("r.Nanite.ProjectEnabled"), 1);
+		ScopedLumen.OverrideInt(TEXT("r.LumenScene.SurfaceCache.AllowCardSharing"), 1);
+		ScopedLumen.OverrideInt(TEXT("r.LumenScene.SurfaceCache.DetectCardSharingCompatibility"), 1);
+		ScopedLumen.OverrideInt(TEXT("r.LumenScene.SurfaceCache.CullUndergroundTexels"), 0);
+
+		const FADOLumenLightingHazardsReport ReflOffRep = Sub->AuditLumenAndRayTracingSceneHazards(World);
+		TestFalse(TEXT("r.Lumen.Reflections.Allow==0 suppresses LUMEN_HWRT_MASKED_REFRACTION_PHANTOM_RAY_RISK"),
+			ReflOffRep.bHwrtMaskedRefractionPhantomRayRisk);
+		TestEqual(TEXT("Multi-slot Nanite component with Slot 1 ActorPositionWS opt-out does not false-flag UE-313528 under -NullRHI"),
+			ReflOffRep.CardSharingCpdCollisionCount, 0);
+
+		// Positive control on the exact same two-slot Nanite fixture: replacing Slot 1 with non-opt-out CpdOnlyMat MUST flag UE-313528!
+		MultiSlotComp->SetMaterial(1, CpdOnlyMat.Get());
+		const FADOLumenLightingHazardsReport PosCtrlRep = Sub->AuditLumenAndRayTracingSceneHazards(World);
+		TestEqual(TEXT("Positive control: same two-slot Nanite component without Slot 1 opt-out flags UE-313528"),
+			PosCtrlRep.CardSharingCpdCollisionCount, 1);
+		MultiSlotComp->SetMaterial(1, OptOutWpMat.Get());
+
+		ScopedLumen.OverrideInt(TEXT("r.Lumen.Reflections.Allow"), 1);
+		const FADOLumenLightingHazardsReport ReflOnRep = Sub->AuditLumenAndRayTracingSceneHazards(World);
+		TestTrue(TEXT("r.Lumen.Reflections.Allow==1 enables LUMEN_HWRT_MASKED_REFRACTION_PHANTOM_RAY_RISK"),
+			ReflOnRep.bHwrtMaskedRefractionPhantomRayRisk);
+	}
+
+	// 4. Wave 2 #64: UMG/HUD contrast audit catches low-contrast text on semi-translucent (A=90) dark panels!
+	{
+		const int32 W = 320;
+		const int32 H = 180;
+		TArray<FColor> Pixels;
+		Pixels.Init(FColor(0, 0, 0, 0), W * H);
+		auto FillRect = [&](int32 X0, int32 Y0, int32 X1, int32 Y1, FColor Col)
+		{
+			for (int32 y = Y0; y < Y1; ++y)
+			{
+				for (int32 x = X0; x < X1; ++x)
+				{
+					Pixels[y * W + x] = Col;
+				}
+			}
+		};
+		// Semi-translucent dark panel (A = 90 in [64, 120)) with low-contrast dark-gray text bars
+		FillRect(60, 40, 260, 140, FColor(28, 30, 36, 90));
+		for (int32 Row = 0; Row < 3; ++Row)
+		{
+			const int32 Y0 = 56 + Row * 24;
+			for (int32 ColIdx = 0; ColIdx < 4; ++ColIdx)
+			{
+				const int32 X0 = 80 + ColIdx * 42;
+				FillRect(X0, Y0, X0 + 28, Y0 + 10, FColor(44, 46, 52, 255));
+			}
+		}
+		const ADO_NS::FUmgHudOpticsReport HudRep = ADO_NS::RunUmgHudBufferDataOptics(
+			Pixels, W, H, nullptr, 0.005f, 3.0f, 2.0f, TEXT(""), false);
+		TestFalse(TEXT("Low-contrast text on A=90 semi-translucent panel fails HUD audit"), HudRep.bPassed);
+		TestTrue(FString::Printf(TEXT("Low-contrast text on A=90 semi-translucent panel sets bDetectedLowInternalTextContrast (%s)"), *HudRep.SummaryLog),
+			HudRep.bDetectedLowInternalTextContrast);
 	}
 
 	return true;

@@ -58,7 +58,7 @@ def build_fab_zip(root: Path, out_zip: Path) -> tuple[int, list[str]]:
         return 0, repo_errors
 
     errors: list[str] = []
-    packaged = fab_check.collect_repo_packaged_files(root, plugin_name, errors, include_all_tags=False)
+    packaged = fab_check.collect_repo_packaged_files(root, plugin_name, errors, include_all_tags=True)
     if errors:
         return 0, errors
 

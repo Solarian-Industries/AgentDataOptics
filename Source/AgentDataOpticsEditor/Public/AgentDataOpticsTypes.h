@@ -418,7 +418,7 @@ struct AGENTDATAOPTICSEDITOR_API FADOActorMultiComponentReport
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
 	FString WorstDefectStripPngPath;
 
-	/** Auto-emitted tight 1:1 perspective zoom strip centered on WorstDefectWorldLocation when an off-axis defect trips. */
+	/** Auto-emitted tight 1:1 orthographic zoom strip centered on WorstDefectWorldLocation whenever any view trips a localized defect. */
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
 	FString WorstDefectZoomPngPath;
 
@@ -2693,7 +2693,7 @@ struct AGENTDATAOPTICSEDITOR_API FADOUafMetaHumanEditorPoseReport
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|PoseIntegrity")
 	TArray<FString> DiagnosticNotes;
 
-	/** Failure codes: UAF_METAHUMAN_INVALID_ACTOR, UAF_FACE_INVALID_BONE_TRANSFORM_FLAG, UAF_METAHUMAN_FACE_EDITOR_POSE_DEFORMED, UAF_METAHUMAN_BODY_FACE_NECK_DESYNC, UAF_METAHUMAN_UNBOUND_EDITOR_MESH_VARS, UAF_METAHUMAN_STALE_OVERRIDE_VARIABLES_PATH, UAF_CONTROLRIG_MISSING_REFPOSE_SYNC. */
+	/** Failure codes: UAF_METAHUMAN_INVALID_ACTOR, UAF_FACE_INVALID_BONE_TRANSFORM_FLAG, UAF_BODY_INVALID_BONE_TRANSFORM_FLAG, UAF_METAHUMAN_FACE_EDITOR_POSE_DEFORMED, UAF_METAHUMAN_BODY_FACE_NECK_DESYNC, UAF_METAHUMAN_UNBOUND_EDITOR_MESH_VARS, UAF_METAHUMAN_STALE_OVERRIDE_VARIABLES_PATH, UAF_CONTROLRIG_MISSING_REFPOSE_SYNC. */
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|PoseIntegrity")
 	TArray<FString> FailureCodes;
 

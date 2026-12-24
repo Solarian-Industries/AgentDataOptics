@@ -14,6 +14,7 @@
 #include "HAL/IConsoleManager.h"
 #include "Misc/Paths.h"
 #include "Misc/ScopeExit.h"
+#include "PipelineStateCache.h"
 #include "RenderingThread.h"
 #include "UObject/UnrealType.h"
 
@@ -117,9 +118,16 @@ namespace ADO_NS
 			};
 
 			FAssetCompilingManager::Get().FinishAllCompilation();
+			PipelineStateCache::WaitForAllTasks();
 			Comp->TickComponent(0.033f, LEVELTICK_All, nullptr);
+			FAssetCompilingManager::Get().FinishAllCompilation();
+			PipelineStateCache::WaitForAllTasks();
 			if (UPrimitiveComponent* LiveComp = WeakComp.Get(); IsValid(LiveComp))
 			{
+				if (LiveComp->SceneProxy == nullptr && LiveComp->IsVisible() && LiveComp->IsActive())
+				{
+					LiveComp->MarkRenderStateDirty();
+				}
 				if (UWorld* W = LiveComp->GetWorld())
 				{
 					W->SendAllEndOfFrameUpdates();
@@ -147,11 +155,14 @@ namespace ADO_NS
 				ScopedWarmupCVars.OverrideIntIfNotEqual(TEXT("r.PSOPrecaching"), 0);
 
 				FAssetCompilingManager::Get().FinishAllCompilation();
+				PipelineStateCache::WaitForAllTasks();
 				// Solo mode + synchronous ReinitializeSystem guarantees SystemInstanceController initializes immediately
 				// even in single-frame Python/Editor worlds without waiting for FNiagaraWorldManager::Tick!
 				TryReflectiveBoolCall(Comp, TEXT("SetForceSolo"), true);
 				TryReflectiveVoidCall(Comp, TEXT("ReinitializeSystem"));
 				if (!WeakComp.IsValid()) return false;
+				FAssetCompilingManager::Get().FinishAllCompilation();
+				PipelineStateCache::WaitForAllTasks();
 			}
 
 			// Do NOT call Comp->TickComponent() after AdvanceSimulation(): UE 5.9 UNiagaraComponent::TickComponent
@@ -160,6 +171,10 @@ namespace ADO_NS
 			Comp->ProcessEvent(AdvFn, &Params);
 			if (!WeakComp.IsValid()) return false;
 			Comp->MarkRenderDynamicDataDirty();
+			if (Comp->SceneProxy == nullptr && Comp->IsVisible() && Comp->IsActive())
+			{
+				Comp->MarkRenderStateDirty();
+			}
 			if (UWorld* W = Comp->GetWorld())
 			{
 				W->SendAllEndOfFrameUpdates();
@@ -245,6 +260,15 @@ namespace ADO_NS
 			FlushRenderingCommands();
 		};
 
+		// UE 5.9 Stateless/Lightweight Niagara emitters defer GPU compute dispatch until main-viewport OnPreInitViews,
+		// which USceneCaptureComponent2D skips. Raise CPUThreshold BEFORE initial activation/warmup so Stateless emitters
+		// populate CPU-to-GPU buffers synchronously from tick 0!
+		FScopedIntCVarOverrides ScopedStatelessCVars(/*bInFlushBeforeAndAfter=*/true);
+		if (Report.bUsedHardwareRhi)
+		{
+			ScopedStatelessCVars.OverrideIntIfLess(TEXT("fx.NiagaraStateless.ComputeManager.CPUThreshold"), 100000);
+		}
+
 		// Skip Niagara activation & simulation ticks under -NullRHI (!HasHardwareRhi): UE 5.9
 		// UNiagaraComponent::ActivateInternal() immediately destroys or refuses activation when !FApp::CanEverRender().
 		if (bIsNiagaraLike && Report.bUsedHardwareRhi)
@@ -302,12 +326,6 @@ namespace ADO_NS
 		const FVector CamLoc = Center + FVector(0.0, SafeSpan * 1.9, SafeSpan * 0.25);
 		const FRotator CamRot = (Center - CamLoc).Rotation();
 
-		// UE 5.9 Stateless/Lightweight Niagara emitters defer GPU compute dispatch until main-viewport OnPreInitViews,
-		// which USceneCaptureComponent2D skips. Temporarily raising CPUThreshold forces synchronous CPU-to-GPU buffer
-		// population inside GetDataBuffer so Stateless emitters render identically in offscreen SceneCaptures!
-		FScopedIntCVarOverrides ScopedStatelessCVars(/*bInFlushBeforeAndAfter=*/true);
-		ScopedStatelessCVars.OverrideIntIfLess(TEXT("fx.NiagaraStateless.ComputeManager.CPUThreshold"), 100000);
-
 		FAovFrame BgAov, BgAov1, VfxAov0, VfxAov1, VfxAov1Next;
 		bool bReframedMidLife = false;
 		bool bGpuCaptureFailed = false;
@@ -315,6 +333,11 @@ namespace ADO_NS
 		{
 			// Flush sprite/ribbon/mesh material shader compilation & PSOs on cold-start first Niagara capture
 			Session.PrepareFrameForComponents({ VfxComponent });
+			if (bIsNiagaraLike && bEmitterActiveAndVisible && WeakVfxComp.IsValid() && VfxComponent->SceneProxy == nullptr)
+			{
+				VfxComponent->MarkRenderStateDirty();
+				Session.PrepareFrameForComponents({ VfxComponent });
+			}
 
 			FCaptureShowFlagOverrides HdrFlags;
 			HdrFlags.bWarmupVirtualTextures = false;
@@ -327,8 +350,8 @@ namespace ADO_NS
 			}
 			else if (bEmitterActiveAndVisible)
 			{
-				// Warm up 1 frame so GPU compute sim emitters & sprite PSOs dispatch before reading early VfxAov0 (~0.066s)
-				Session.WarmupVirtualTextures({ VfxComponent }, CamLoc, CamRot, /*bOrtho=*/false, 45.0f, 1);
+				// Warm up 2 frames so GPU compute sim emitters & first-time sprite/mesh/ribbon PSOs dispatch before reading VfxAov0
+				Session.WarmupVirtualTextures({ VfxComponent }, CamLoc, CamRot, /*bOrtho=*/false, 45.0f, 2);
 				if (!WeakVfxComp.IsValid())
 				{
 					bGpuCaptureFailed = true;
@@ -337,6 +360,27 @@ namespace ADO_NS
 				{
 					Session.PrepareFrameForComponents({ VfxComponent });
 					const bool bGot0 = Session.CaptureHdrPassWithShowFlags({ VfxComponent }, CamLoc, CamRot, /*bOrtho=*/false, 45.0f, HdrFlags, VfxAov0.HdrColorPixels);
+
+					bool bHadEarlyActivePixels = false;
+					if (bGot0 && VfxAov0.HdrColorPixels.Num() == SafeRes * SafeRes && BgAov.HdrColorPixels.Num() == SafeRes * SafeRes)
+					{
+						for (int32 EarlyIdx = 0; EarlyIdx < SafeRes * SafeRes; ++EarlyIdx)
+						{
+							const FLinearColor& C0 = VfxAov0.HdrColorPixels[EarlyIdx];
+							const FLinearColor& B0 = BgAov.HdrColorPixels[EarlyIdx];
+							if (!FMath::IsFinite(C0.R) || !FMath::IsFinite(C0.G) || !FMath::IsFinite(C0.B))
+							{
+								bHadEarlyActivePixels = true;
+								break;
+							}
+							const FLinearColor SafeB0 = (FMath::IsFinite(B0.R) && FMath::IsFinite(B0.G) && FMath::IsFinite(B0.B)) ? B0 : FLinearColor::Black;
+							if (FMath::Abs(C0.R - SafeB0.R) + FMath::Abs(C0.G - SafeB0.G) + FMath::Abs(C0.B - SafeB0.B) > 0.03f)
+							{
+								bHadEarlyActivePixels = true;
+								break;
+							}
+						}
+					}
 
 					FVector CamLoc1 = CamLoc;
 					FRotator CamRot1 = CamRot;
@@ -348,6 +392,16 @@ namespace ADO_NS
 						if (WeakVfxComp.IsValid())
 						{
 							VfxComponent->UpdateBounds();
+							VfxComponent->MarkRenderTransformDirty();
+							Session.PrepareFrameForComponents({ VfxComponent });
+							if (WeakVfxComp.IsValid() && VfxComponent->SceneProxy == nullptr)
+							{
+								VfxComponent->MarkRenderStateDirty();
+								Session.PrepareFrameForComponents({ VfxComponent });
+							}
+						}
+						if (WeakVfxComp.IsValid())
+						{
 							const FBox MidBounds = VfxComponent->CalcBounds(VfxComponent->GetComponentTransform()).GetBox();
 							const bool bMidFinite = MidBounds.IsValid &&
 								!MidBounds.Min.ContainsNaN() && !MidBounds.Max.ContainsNaN() &&
@@ -391,29 +445,43 @@ namespace ADO_NS
 					bool bGot1 = false;
 					if (WeakVfxComp.IsValid())
 					{
-						if (bReframedMidLife)
+						// When an emitter spawned zero particles during the early 2-tick warmup (e.g. SpawnRate fountains
+						// or delayed emitters), its vertex-factory PSOs/shaders were never exercised during early warmup.
+						// Warm up 2 frames + flush PSOs/frame counter now that mid-life particles actually exist!
+						if (bIsNiagaraLike && (!bHadEarlyActivePixels || bReframedMidLife))
 						{
-							const bool bGotBg1 = Session.CaptureHdrPassWithShowFlags({}, CamLoc1, CamRot1, /*bOrtho=*/false, 45.0f, HdrFlags, BgAov1.HdrColorPixels);
-							const bool bGotMid1 = bGotBg1 && WeakVfxComp.IsValid() &&
-								Session.CaptureHdrPassWithShowFlags({ VfxComponent }, CamLoc1, CamRot1, /*bOrtho=*/false, 45.0f, HdrFlags, VfxAov1.HdrColorPixels);
-							bool bGotNext1 = true;
-							if (bGotMid1 && bIsNiagaraLike)
+							Session.WarmupVirtualTextures({ VfxComponent }, CamLoc1, CamRot1, /*bOrtho=*/false, 45.0f, 2);
+							if (WeakVfxComp.IsValid())
 							{
-								// 1-tick follow-up from the exact same reframed camera so TemporalDeltaRms stays camera-invariant
-								const bool bAdvOk = WeakVfxComp.IsValid() &&
-									NiagaraVfxInternal::TryAdvanceNiagaraSimulation(VfxComponent, 1, 0.033f, /*bInitialWarmup=*/false);
-								bGotNext1 = bAdvOk && WeakVfxComp.IsValid() &&
-									Session.CaptureHdrPassWithShowFlags({ VfxComponent }, CamLoc1, CamRot1, /*bOrtho=*/false, 45.0f, HdrFlags, VfxAov1Next.HdrColorPixels);
-								if (!bGotNext1)
-								{
-									VfxAov1Next.HdrColorPixels.Reset();
-								}
+								Session.PrepareFrameForComponents({ VfxComponent });
 							}
-							bGot1 = bGotMid1 && bGotNext1;
 						}
-						else
+						if (WeakVfxComp.IsValid())
 						{
-							bGot1 = Session.CaptureHdrPassWithShowFlags({ VfxComponent }, CamLoc, CamRot, /*bOrtho=*/false, 45.0f, HdrFlags, VfxAov1.HdrColorPixels);
+							if (bReframedMidLife)
+							{
+								const bool bGotBg1 = Session.CaptureHdrPassWithShowFlags({}, CamLoc1, CamRot1, /*bOrtho=*/false, 45.0f, HdrFlags, BgAov1.HdrColorPixels);
+								const bool bGotMid1 = bGotBg1 && WeakVfxComp.IsValid() &&
+									Session.CaptureHdrPassWithShowFlags({ VfxComponent }, CamLoc1, CamRot1, /*bOrtho=*/false, 45.0f, HdrFlags, VfxAov1.HdrColorPixels);
+								bool bGotNext1 = true;
+								if (bGotMid1 && bIsNiagaraLike)
+								{
+									// 1-tick follow-up from the exact same reframed camera so TemporalDeltaRms stays camera-invariant
+									const bool bAdvOk = WeakVfxComp.IsValid() &&
+										NiagaraVfxInternal::TryAdvanceNiagaraSimulation(VfxComponent, 1, 0.033f, /*bInitialWarmup=*/false);
+									bGotNext1 = bAdvOk && WeakVfxComp.IsValid() &&
+										Session.CaptureHdrPassWithShowFlags({ VfxComponent }, CamLoc1, CamRot1, /*bOrtho=*/false, 45.0f, HdrFlags, VfxAov1Next.HdrColorPixels);
+									if (!bGotNext1)
+									{
+										VfxAov1Next.HdrColorPixels.Reset();
+									}
+								}
+								bGot1 = bGotMid1 && bGotNext1;
+							}
+							else
+							{
+								bGot1 = Session.CaptureHdrPassWithShowFlags({ VfxComponent }, CamLoc, CamRot, /*bOrtho=*/false, 45.0f, HdrFlags, VfxAov1.HdrColorPixels);
+							}
 						}
 					}
 					if (!bGot0 || !bGot1)

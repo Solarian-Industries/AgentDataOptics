@@ -109,7 +109,9 @@ def strip_cpp_comments(text: str) -> str:
             end = text.find("*/", i + 2)
             if end == -1:
                 break
-            out.append("\n" * text[i : end + 2].count("\n"))
+            # C++ translation phase 3 replaces each comment with whitespace (never pastes adjacent tokens!)
+            nl_count = text[i : end + 2].count("\n")
+            out.append("\n" * nl_count if nl_count else " ")
             i = end + 2
             continue
         out.append(ch)
@@ -215,17 +217,324 @@ def collect_header_codes(text: str) -> set[str]:
     return codes
 
 
+_PP_TOKEN_RE = re.compile(
+    r"\s*(?:"
+    r"(?P<op>\|\||&&|==|!=|<=|>=|[!()<>+\-~])"
+    r"|(?P<num>0[xX][0-9a-fA-F]+|0[bB][01]+|\d+)(?:[uUlL]+)?"
+    r"|(?P<ident>[A-Za-z_][A-Za-z0-9_]*)"
+    r"|(?P<other>\S)"
+    r")"
+)
+
+
+def _eval_pp_condition_without_automation_tests(expr: str) -> bool | None:
+    """3-valued Kleene evaluator for C++ #if/#elif conditions with WITH_DEV_AUTOMATION_TESTS=0.
+
+    Returns True (definitely taken), False (definitely dead), or None (unknown/depends on other macros).
+    """
+    tokens: list[tuple[str, str]] = []
+    pos = 0
+    n = len(expr)
+    while pos < n:
+        m = _PP_TOKEN_RE.match(expr, pos)
+        if not m:
+            break
+        pos = m.end()
+        kind = m.lastgroup
+        if kind:
+            tokens.append((kind, m.group(kind)))
+    idx = 0
+
+    def peek() -> tuple[str, str] | None:
+        return tokens[idx] if idx < len(tokens) else None
+
+    def advance() -> tuple[str, str]:
+        nonlocal idx
+        tok = tokens[idx]
+        idx += 1
+        return tok
+
+    LOWER_OR_END_TOKS = {
+        ("op", "&&"),
+        ("op", "||"),
+        ("op", ")"),
+        ("other", "?"),
+        ("other", ":"),
+        ("other", ","),
+    }
+
+    def skip_balanced_until(stop_toks: set[tuple[str, str]]) -> None:
+        """Advance past unparsed tokens (e.g. arithmetic/bitwise) at depth 0 until a stop token or unmatched ')'."""
+        depth = 0
+        while (tok := peek()) is not None:
+            if tok == ("op", "("):
+                depth += 1
+                advance()
+            elif tok == ("op", ")"):
+                if depth == 0:
+                    return
+                depth -= 1
+                advance()
+            elif depth == 0 and tok in stop_toks:
+                return
+            else:
+                advance()
+
+    def parse_or() -> int | None:
+        left = parse_and()
+        while peek() == ("op", "||"):
+            advance()
+            right = parse_and()
+            if (left is not None and left != 0) or (right is not None and right != 0):
+                left = 1
+            elif left == 0 and right == 0:
+                left = 0
+            else:
+                left = None
+        return left
+
+    def parse_and() -> int | None:
+        left = parse_and_operand()
+        while peek() == ("op", "&&"):
+            advance()
+            right = parse_and_operand()
+            if left == 0 or right == 0:
+                left = 0
+            elif left is not None and right is not None:
+                left = 1
+            else:
+                left = None
+        return left
+
+    def parse_and_operand() -> int | None:
+        val = parse_eq()
+        tok = peek()
+        if tok is not None and tok not in LOWER_OR_END_TOKS:
+            # Unparsed higher-precedence continuation (arithmetic/bitwise/shift) inside this &&/|| operand:
+            # skip cleanly to the next top-level && / || / ? / : / , / ) and treat this operand as Unknown (None).
+            # Stopping at lower-precedence ? / : / , ensures ternary/comma expressions bail to None instead of inverting!
+            skip_balanced_until(LOWER_OR_END_TOKS)
+            return None
+        return val
+
+    def parse_eq() -> int | None:
+        left = parse_rel()
+        while (tok := peek()) is not None and tok[0] == "op" and tok[1] in ("==", "!="):
+            op = advance()[1]
+            right = parse_rel()
+            if left is None or right is None:
+                left = None
+            elif op == "==":
+                left = 1 if left == right else 0
+            else:
+                left = 1 if left != right else 0
+        return left
+
+    def parse_rel() -> int | None:
+        left = parse_unary()
+        while (tok := peek()) is not None and tok[0] == "op" and tok[1] in ("<", "<=", ">", ">="):
+            op = advance()[1]
+            right = parse_unary()
+            if left is None or right is None:
+                left = None
+            elif op == "<":
+                left = 1 if left < right else 0
+            elif op == "<=":
+                left = 1 if left <= right else 0
+            elif op == ">":
+                left = 1 if left > right else 0
+            else:
+                left = 1 if left >= right else 0
+        return left
+
+    def parse_unary() -> int | None:
+        tok = peek()
+        if tok is not None and tok[0] == "op" and tok[1] in ("!", "+", "-", "~"):
+            op = advance()[1]
+            val = parse_unary()
+            if val is None:
+                return None
+            if op == "!":
+                return 1 if val == 0 else 0
+            if op == "+":
+                return +val
+            if op == "-":
+                return -val
+            return ~val
+        return parse_primary()
+
+    def parse_primary() -> int | None:
+        tok = peek()
+        if tok is None:
+            return None
+        if tok == ("op", "("):
+            advance()
+            val = parse_or()
+            if peek() == ("op", ")"):
+                advance()
+                return val
+            # Consume remainder of unknown parenthesized expression through its matching ')'
+            skip_balanced_until(set())
+            if peek() == ("op", ")"):
+                advance()
+            return None
+        if tok == ("ident", "defined"):
+            advance()
+            has_paren = False
+            if peek() == ("op", "("):
+                advance()
+                has_paren = True
+            name_tok = peek()
+            if name_tok is None or name_tok[0] != "ident":
+                return None
+            name = advance()[1]
+            if has_paren:
+                if peek() != ("op", ")"):
+                    return None
+                advance()
+            return 0 if name == "WITH_DEV_AUTOMATION_TESTS" else None
+        if tok[0] == "num":
+            raw = advance()[1]
+            try:
+                return int(raw, 0)
+            except ValueError:
+                return None
+        if tok[0] == "ident":
+            name = advance()[1]
+            # Skip function-like macro arguments e.g. MY_MACRO(a, b) cleanly as unknown
+            if peek() == ("op", "("):
+                depth = 0
+                while (t := peek()) is not None:
+                    advance()
+                    if t == ("op", "("):
+                        depth += 1
+                    elif t == ("op", ")"):
+                        depth -= 1
+                        if depth == 0:
+                            break
+                return None
+            return 0 if name == "WITH_DEV_AUTOMATION_TESTS" else None
+        # Unknown operator/token: bail safely to unknown
+        return None
+
+    val = parse_or()
+    if idx != len(tokens) or val is None:
+        return None
+    return val != 0
+
+
+def strip_dev_automation_test_blocks(text: str) -> str:
+    """Blank out lines inside `#if WITH_DEV_AUTOMATION_TESTS` preprocessor blocks (preserves line count)."""
+    raw_lines = text.splitlines(keepends=True)
+    out_lines: list[str] = []
+    # Stack entries: (any_prior_branch_definitely_true, current_branch_definitely_dead)
+    stack: list[tuple[bool, bool]] = []
+    i = 0
+    n = len(raw_lines)
+    while i < n:
+        raw_line = raw_lines[i]
+        s = raw_line.lstrip()
+        if s.startswith("#"):
+            # Join backslash-continued preprocessor lines while preserving exact line count in output
+            logical_parts = [s]
+            group_lines = [raw_line]
+            while logical_parts[-1].rstrip("\r\n").endswith("\\") and (i + 1) < n:
+                logical_parts[-1] = logical_parts[-1].rstrip("\r\n")[:-1]
+                i += 1
+                group_lines.append(raw_lines[i])
+                logical_parts.append(raw_lines[i])
+            directive = "".join(logical_parts)[1:].lstrip()
+
+            m_ifdef = re.match(r"ifdef\s+([A-Za-z_][A-Za-z0-9_]*)\b", directive)
+            m_ifndef = re.match(r"ifndef\s+([A-Za-z_][A-Za-z0-9_]*)\b", directive)
+            m_elifdef = re.match(r"elifdef\s+([A-Za-z_][A-Za-z0-9_]*)\b", directive)
+            m_elifndef = re.match(r"elifndef\s+([A-Za-z_][A-Za-z0-9_]*)\b", directive)
+            m_if = re.match(r"if\b(.*)", directive, re.DOTALL)
+            m_elif = re.match(r"elif\b(.*)", directive, re.DOTALL)
+            if m_ifdef:
+                cond: bool | None = False if m_ifdef.group(1) == "WITH_DEV_AUTOMATION_TESTS" else None
+                stack.append((cond is True, cond is False))
+                out_lines.extend(group_lines)
+                i += 1
+                continue
+            if m_ifndef:
+                cond = True if m_ifndef.group(1) == "WITH_DEV_AUTOMATION_TESTS" else None
+                stack.append((cond is True, cond is False))
+                out_lines.extend(group_lines)
+                i += 1
+                continue
+            if m_elifdef or m_elifndef:
+                if stack:
+                    any_prior_true, _ = stack[-1]
+                    if any_prior_true:
+                        stack[-1] = (True, True)
+                    elif m_elifdef:
+                        cond = False if m_elifdef.group(1) == "WITH_DEV_AUTOMATION_TESTS" else None
+                        stack[-1] = (cond is True, cond is False)
+                    else:
+                        cond = True if m_elifndef.group(1) == "WITH_DEV_AUTOMATION_TESTS" else None
+                        stack[-1] = (cond is True, cond is False)
+                out_lines.extend(group_lines)
+                i += 1
+                continue
+            if m_if:
+                cond = _eval_pp_condition_without_automation_tests(m_if.group(1))
+                stack.append((cond is True, cond is False))
+                out_lines.extend(group_lines)
+                i += 1
+                continue
+            if m_elif:
+                if stack:
+                    any_prior_true, _ = stack[-1]
+                    if any_prior_true:
+                        stack[-1] = (True, True)
+                    else:
+                        cond = _eval_pp_condition_without_automation_tests(m_elif.group(1))
+                        stack[-1] = (cond is True, cond is False)
+                out_lines.extend(group_lines)
+                i += 1
+                continue
+            if re.match(r"else\b", directive):
+                if stack:
+                    any_prior_true, _ = stack[-1]
+                    stack[-1] = (any_prior_true, any_prior_true)
+                out_lines.extend(group_lines)
+                i += 1
+                continue
+            if re.match(r"endif\b", directive):
+                if stack:
+                    stack.pop()
+                out_lines.extend(group_lines)
+                i += 1
+                continue
+            # Non-branch directives (#define, #pragma, etc.) inside a dead block must also be blanked!
+            if any(dead for _, dead in stack):
+                out_lines.extend("\n" if ln.endswith("\n") else " " for ln in group_lines)
+            else:
+                out_lines.extend(group_lines)
+            i += 1
+            continue
+
+        if any(dead for _, dead in stack):
+            out_lines.append("\n" if raw_line.endswith("\n") else " ")
+        else:
+            out_lines.append(raw_line)
+        i += 1
+    return "".join(out_lines)
+
+
 def implemented_codes(root: Path) -> set[str]:
     found: set[str] = set()
     for path in (root / "Source").rglob("*"):
-        if path.suffix not in {".cpp", ".inl"}:
+        if path.suffix.lower() not in {".cpp", ".inl"}:
             continue
         if "Tests" in path.parts:
             continue
         text = strip_cpp_comments(path.read_text(encoding="utf-8", errors="ignore"))
+        text = strip_dev_automation_test_blocks(text)
         # Capabilities JSON advertises codes via MakeLens(); it does not implement them.
         text = strip_makelens_calls(text)
-        found.update(re.findall(r'TEXT\(\s*"([A-Z][A-Z0-9_]+)"\s*\)', text))
+        found.update(re.findall(r'TEXT\s*\(\s*"([A-Z][A-Z0-9_]+)"\s*\)', text))
     return found
 
 
