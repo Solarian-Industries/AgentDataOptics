@@ -388,18 +388,48 @@ namespace ADO_NS
 						AffectedComps.Add(*It);
 					}
 				}
+				// Pass 1: Drain ALL in-flight parallel animation tasks across affected components, their leaders,
+				// and their followers before mutating any MorphTargetWeights so a later leader completion can never
+				// overwrite an already-repaired follower with stale pre-reset morph weights.
+				auto DrainParallelEvalIfRunning = [](USkeletalMeshComponent* SkelComp)
+				{
+					if (IsValid(SkelComp) && SkelComp->IsRunningParallelEvaluation())
+					{
+						SkelComp->HandleExistingParallelEvaluationTask(/*bBlockOnTask=*/true, /*bPerformPostAnimEvaluation=*/true);
+					}
+				};
 				for (const TWeakObjectPtr<USkeletalMeshComponent>& WeakComp : AffectedComps)
 				{
 					if (USkeletalMeshComponent* Comp = WeakComp.Get(); IsValid(Comp))
 					{
-						if (Comp->IsRunningParallelEvaluation())
+						DrainParallelEvalIfRunning(Comp);
+						if (USkeletalMeshComponent* LiveComp = WeakComp.Get(); IsValid(LiveComp))
 						{
-							Comp->HandleExistingParallelEvaluationTask(/*bBlockOnTask=*/true, /*bPerformPostAnimEvaluation=*/true);
-							Comp = WeakComp.Get();
-							if (!IsValid(Comp) || Comp->GetSkeletalMeshAsset() != Mesh)
+							DrainParallelEvalIfRunning(Cast<USkeletalMeshComponent>(LiveComp->LeaderPoseComponent.Get()));
+							LiveComp = WeakComp.Get();
+							if (!IsValid(LiveComp))
 							{
 								continue;
 							}
+							TArray<TWeakObjectPtr<USkinnedMeshComponent>> FollowerSnapshot = LiveComp->GetFollowerPoseComponents();
+							for (const TWeakObjectPtr<USkinnedMeshComponent>& WeakFollower : FollowerSnapshot)
+							{
+								DrainParallelEvalIfRunning(Cast<USkeletalMeshComponent>(WeakFollower.Get()));
+							}
+						}
+					}
+				}
+
+				// Pass 2a: Repair standalone/leader components first and collect all followers needing morph push.
+				TArray<TWeakObjectPtr<USkinnedMeshComponent>> FollowersToUpdate;
+				for (const TWeakObjectPtr<USkeletalMeshComponent>& WeakComp : AffectedComps)
+				{
+					if (USkeletalMeshComponent* Comp = WeakComp.Get(); IsValid(Comp) && Comp->GetSkeletalMeshAsset() == Mesh)
+					{
+						if (Comp->LeaderPoseComponent.IsValid())
+						{
+							FollowersToUpdate.AddUnique(Comp);
+							continue;
 						}
 						if (!Comp->IsRunningParallelEvaluation())
 						{
@@ -420,19 +450,33 @@ namespace ADO_NS
 									PostInst->RefreshCurves(Comp);
 								}
 							}
-							else if (USkeletalMeshComponent* LeaderSMC = Cast<USkeletalMeshComponent>(Comp->LeaderPoseComponent.Get()))
-							{
-								if (UAnimInstance* LeaderAnim = LeaderSMC->GetAnimInstance())
-								{
-									LeaderAnim->RefreshCurves(Comp);
-								}
-							}
 							if (Comp->GetMorphTargetCurves().Num() > 0)
 							{
 								FAnimationRuntime::AppendActiveMorphTargets(Mesh, Comp->GetMorphTargetCurves(), Comp->ActiveMorphTargets, Comp->MorphTargetWeights);
 							}
 						}
 						Comp->MarkRenderDynamicDataDirty();
+						for (const TWeakObjectPtr<USkinnedMeshComponent>& WeakFollower : Comp->GetFollowerPoseComponents())
+						{
+							if (WeakFollower.IsValid())
+							{
+								FollowersToUpdate.AddUnique(WeakFollower);
+							}
+						}
+					}
+				}
+
+				// Pass 2b: Push repaired leader morph state to every follower via UE 5.9's UpdateFollowerComponent()
+				// (which runs ResetMorphTargetCurves + Leader RefreshCurves + Leader/Follower AppendActiveMorphTargets).
+				for (const TWeakObjectPtr<USkinnedMeshComponent>& WeakFollower : FollowersToUpdate)
+				{
+					if (USkinnedMeshComponent* Follower = WeakFollower.Get(); IsValid(Follower) && Follower->LeaderPoseComponent.IsValid())
+					{
+						const USkeletalMeshComponent* FollowerSkel = Cast<USkeletalMeshComponent>(Follower);
+						if (!FollowerSkel || !FollowerSkel->IsRunningParallelEvaluation())
+						{
+							Follower->UpdateFollowerComponent();
+						}
 					}
 				}
 			}
