@@ -377,6 +377,17 @@ class FabComplianceTests(unittest.TestCase):
                 if junc_path.exists():
                     subprocess.run(["cmd", "/c", "rmdir", str(junc_path)], capture_output=True)
 
+    def test_filterplugin_ue59_trailing_dot_and_literal_brackets(self) -> None:
+        # UE 5.9 FileFilterNode.IsMatch: trailing '.' matches extensionless tokens only
+        self.assertTrue(filter_check.match_ue_segment("LICENSE", "LICENSE."))
+        self.assertFalse(filter_check.match_ue_segment("LICENSE.txt", "LICENSE."))
+        self.assertTrue(filter_check.match_segments(["...", "LICENSE."], 0, ["LICENSE"], 0))
+        self.assertFalse(filter_check.match_segments(["...", "LICENSE."], 0, ["LICENSE.md"], 0))
+        # '[' and ']' are literal characters in UE FileFilterNode (unlike Python fnmatch character classes)
+        self.assertTrue(filter_check.match_ue_segment("Doc[1].md", "Doc[1].md"))
+        self.assertFalse(filter_check.match_ue_segment("Doc1.md", "Doc[1].md"))
+        self.assertTrue(filter_check.match_ue_segment("Doc[1].md", "Doc[?].*"))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

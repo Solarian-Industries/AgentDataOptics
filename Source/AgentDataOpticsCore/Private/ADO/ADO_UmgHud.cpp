@@ -86,8 +86,12 @@ namespace ADO_NS
 		double SnowContrastSum = 0.0;
 		double DungeonContrastSum = 0.0;
 		double BaseCx = 0.0, BaseCy = 0.0, BaseWeight = 0.0;
-		TArray<float> PixLum;
-		PixLum.Init(-1.0f, TotalPixels);
+		TArray<float> PixLumStraight;
+		TArray<float> PixLumSnow;
+		TArray<float> PixLumDungeon;
+		PixLumStraight.Init(-1.0f, TotalPixels);
+		PixLumSnow.Init(-1.0f, TotalPixels);
+		PixLumDungeon.Init(-1.0f, TotalPixels);
 
 		for (int32 y = 0; y < Height; ++y)
 		{
@@ -133,12 +137,18 @@ namespace ADO_NS
 				const FLinearColor CompSnow = StraightFg * Alpha + SnowBg * (1.0f - Alpha);
 				const FLinearColor CompDungeon = StraightFg * Alpha + DungeonBg * (1.0f - Alpha);
 
-				if (Px.A >= 200)
+				const float CompSnowLum = UmgHudInternal::WcagRelativeLuminance(CompSnow);
+				const float CompDungeonLum = UmgHudInternal::WcagRelativeLuminance(CompDungeon);
+				if (Px.A >= 120)
 				{
-					PixLum[Idx] = UmgHudInternal::WcagRelativeLuminance(StraightFg);
+					PixLumStraight[Idx] = UmgHudInternal::WcagRelativeLuminance(StraightFg);
+					// Use composited Snow & Dungeon luminances continuously across all A >= 120 (identically equal to
+					// StraightLum at A == 255, with no discontinuous binary cliff at A == 200).
+					PixLumSnow[Idx] = CompSnowLum;
+					PixLumDungeon[Idx] = CompDungeonLum;
 				}
-				SnowContrastSum += UmgHudInternal::WcagContrast(UmgHudInternal::WcagRelativeLuminance(CompSnow), SnowLum);
-				DungeonContrastSum += UmgHudInternal::WcagContrast(UmgHudInternal::WcagRelativeLuminance(CompDungeon), DungeonLum);
+				SnowContrastSum += UmgHudInternal::WcagContrast(CompSnowLum, SnowLum);
+				DungeonContrastSum += UmgHudInternal::WcagContrast(CompDungeonLum, DungeonLum);
 			}
 		}
 
@@ -149,11 +159,10 @@ namespace ADO_NS
 			Report.MeanWcagContrastOnDungeon = static_cast<float>(DungeonContrastSum / static_cast<double>(Report.ActiveUiPixelCount));
 		}
 
-		// Local foreground-vs-panel contrast (catches low-contrast text drawn inside high-contrast opaque panels).
-		// Filter to actual on-edge stroke pixels (3x3 contrast >= 1.04) so outer AA halos in empty panel space
-		// are excluded, measure full stroke-to-panel contrast across a 7x7 window (±3 px reaches full glyph core
-		// and solid panel background), and take the true 10th percentile (P10) so bright borders cannot mask
-		// illegible body text!
+		// Local foreground-vs-panel contrast (catches low-contrast text drawn inside opaque AND translucent panels, A >= 120).
+		// Filter to actual on-edge color-contrast stroke pixels via PixLumStraight (3x3 contrast >= 1.10 and non-gradient
+		// Laplacian) so uniform-color alpha drop shadows and AA halos are excluded, then measure full stroke-to-panel
+		// contrast across a 7x7 window (min across Snow & Dungeon for translucent panels) and take P10.
 		TArray<float> InternalEdgeContrasts;
 		if (Width >= 7 && Height >= 7)
 		{
@@ -162,53 +171,158 @@ namespace ADO_NS
 			{
 				for (int32 x = 3; x < Width - 3; ++x)
 				{
-					const float C = PixLum[y * Width + x];
+					const float C = PixLumStraight[y * Width + x];
 					if (C < 0.0f) continue;
 
-					// Require a true high-frequency stroke edge (3x3 contrast >= 1.10 AND sharper than a smooth linear panel gradient)
-					bool bAllOpaque3 = true;
+					// Require a true high-frequency stroke edge (3x3 straight-color contrast >= 1.10 AND sharper than a linear gradient)
+					bool bAllValid3 = true;
 					float Min3 = C, Max3 = C;
-					for (int32 dy = -1; dy <= 1 && bAllOpaque3; ++dy)
+					for (int32 dy = -1; dy <= 1 && bAllValid3; ++dy)
 					{
 						const int32 Row = (y + dy) * Width;
 						for (int32 dx = -1; dx <= 1; ++dx)
 						{
-							const float L = PixLum[Row + (x + dx)];
-							if (L < 0.0f) { bAllOpaque3 = false; break; }
+							const float L = PixLumStraight[Row + (x + dx)];
+							if (L < 0.0f) { bAllValid3 = false; break; }
 							Min3 = FMath::Min(Min3, L);
 							Max3 = FMath::Max(Max3, L);
 						}
 					}
-					if (!bAllOpaque3 || UmgHudInternal::WcagContrast(Max3, Min3) < 1.10f) continue;
+					if (!bAllValid3 || UmgHudInternal::WcagContrast(Max3, Min3) < 1.10f) continue;
 
 					// Reject gentle monotonic background gradients (where 2nd derivative / Laplacian is near zero)
-					const float LLeft = PixLum[y * Width + (x - 1)];
-					const float LRight = PixLum[y * Width + (x + 1)];
-					const float LUp = PixLum[(y - 1) * Width + x];
-					const float LDown = PixLum[(y + 1) * Width + x];
+					const float LLeft = PixLumStraight[y * Width + (x - 1)];
+					const float LRight = PixLumStraight[y * Width + (x + 1)];
+					const float LUp = PixLumStraight[(y - 1) * Width + x];
+					const float LDown = PixLumStraight[(y + 1) * Width + x];
 					const float LapMag = FMath::Abs(4.0f * C - LLeft - LRight - LUp - LDown);
 					const float RelLap = LapMag / (C + 0.05f);
 					if (RelLap < 0.04f) continue;
 
-					bool bAllOpaque7 = true;
-					float MinL = C, MaxL = C;
-					for (int32 dy = -3; dy <= 3 && bAllOpaque7; ++dy)
+					bool bAllValid7 = true;
+					bool bHasOpaque7 = false;
+					bool bHasTranslucent7 = false;
+					float MinSnow = PixLumSnow[y * Width + x], MaxSnow = MinSnow;
+					float MinDung = PixLumDungeon[y * Width + x], MaxDung = MinDung;
+					for (int32 dy = -3; dy <= 3 && bAllValid7; ++dy)
 					{
 						const int32 Row = (y + dy) * Width;
 						for (int32 dx = -3; dx <= 3; ++dx)
 						{
-							const float L = PixLum[Row + (x + dx)];
-							if (L < 0.0f) { bAllOpaque7 = false; break; }
-							MinL = FMath::Min(MinL, L);
-							MaxL = FMath::Max(MaxL, L);
+							const int32 NIdx = Row + (x + dx);
+							const float LS = PixLumSnow[NIdx];
+							const float LD = PixLumDungeon[NIdx];
+							if (LS < 0.0f || LD < 0.0f) { bAllValid7 = false; break; }
+							const uint8 NA = RgbaPixels[NIdx].A;
+							if (NA >= 200) bHasOpaque7 = true;
+							else bHasTranslucent7 = true;
+							MinSnow = FMath::Min(MinSnow, LS);
+							MaxSnow = FMath::Max(MaxSnow, LS);
+							MinDung = FMath::Min(MinDung, LD);
+							MaxDung = FMath::Max(MaxDung, LD);
 						}
 					}
-					if (bAllOpaque7)
+					if (bAllValid7)
 					{
-						const float LocalContrast = UmgHudInternal::WcagContrast(MaxL, MinL);
-						if (LocalContrast >= 1.04f)
+						// When a 7x7 window straddles opaque (A >= 200) and translucent (120 <= A < 200) pixels,
+						// distinguish exterior panel drop shadows (including rounded/sharp corners) from foreground
+						// glyphs inside translucent panels: an exterior drop shadow steps outward along an 8-way ray
+						// through translucent pixels to exterior transparency (A < 120) while the opposite ray enters
+						// a solid opaque panel slab (>= 6 px deep and >= 3 px wide perpendicular to the ray).
+						bool bIsExteriorPanelShadow = false;
+						if (bHasOpaque7 && bHasTranslucent7)
 						{
-							InternalEdgeContrasts.Add(LocalContrast);
+							constexpr int32 RayDirs[8][2] = {
+								{ 1, 0 }, { -1, 0 }, { 0, 1 }, { 0, -1 },
+								{ 1, 1 }, { -1, 1 }, { 1, -1 }, { -1, -1 }
+							};
+							constexpr int32 MaxShadowRayPx = 24;
+							constexpr int32 SolidPanelRayPx = 10;
+							for (int32 DirIdx = 0; DirIdx < 8; ++DirIdx)
+							{
+								const int32 StepX = RayDirs[DirIdx][0];
+								const int32 StepY = RayDirs[DirIdx][1];
+
+								bool bSawTranslucentOnRay = false;
+								bool bHitExteriorTransparent = false;
+								for (int32 s = 1; s <= MaxShadowRayPx; ++s)
+								{
+									const int32 Rx = x + StepX * s;
+									const int32 Ry = y + StepY * s;
+									if (Rx < 0 || Rx >= Width || Ry < 0 || Ry >= Height)
+									{
+										if (bSawTranslucentOnRay) bHitExteriorTransparent = true;
+										break;
+									}
+									const uint8 RA = RgbaPixels[Ry * Width + Rx].A;
+									if (RA < 120)
+									{
+										if (bSawTranslucentOnRay) bHitExteriorTransparent = true;
+										break;
+									}
+									if (RA < 200)
+									{
+										bSawTranslucentOnRay = true;
+									}
+									else if (bSawTranslucentOnRay)
+									{
+										// Re-entered opaque region before reaching exterior transparency
+										break;
+									}
+								}
+								if (!bHitExteriorTransparent) continue;
+
+								// Opposite side must enter & remain inside a solid 2D opaque panel slab (not a thin glyph stroke)
+								int32 OpaqueSteps = 0;
+								int32 FirstOpaqueStep = 0;
+								bool bOppLeftOpaque = false;
+								for (int32 s = 1; s <= SolidPanelRayPx; ++s)
+								{
+									const int32 Ox = x - StepX * s;
+									const int32 Oy = y - StepY * s;
+									if (Ox < 0 || Ox >= Width || Oy < 0 || Oy >= Height) break;
+									const uint8 OA = RgbaPixels[Oy * Width + Ox].A;
+									if (OA >= 200)
+									{
+										if (FirstOpaqueStep == 0) FirstOpaqueStep = s;
+										++OpaqueSteps;
+									}
+									else if (OpaqueSteps > 0)
+									{
+										bOppLeftOpaque = true;
+										break;
+									}
+								}
+								if (OpaqueSteps >= 6 && !bOppLeftOpaque)
+								{
+									const int32 ProbeS = FirstOpaqueStep + 3;
+									const int32 PxIn = x - StepX * ProbeS;
+									const int32 PyIn = y - StepY * ProbeS;
+									const int32 PerpX = -StepY;
+									const int32 PerpY = StepX;
+									const int32 P1x = PxIn + PerpX, P1y = PyIn + PerpY;
+									const int32 P2x = PxIn - PerpX, P2y = PyIn - PerpY;
+									const bool bWideOpaqueSlab =
+										(P1x >= 0 && P1x < Width && P1y >= 0 && P1y < Height && RgbaPixels[P1y * Width + P1x].A >= 200) &&
+										(P2x >= 0 && P2x < Width && P2y >= 0 && P2y < Height && RgbaPixels[P2y * Width + P2x].A >= 200);
+									if (bWideOpaqueSlab)
+									{
+										bIsExteriorPanelShadow = true;
+										break;
+									}
+								}
+							}
+						}
+
+						if (!bIsExteriorPanelShadow)
+						{
+							const float LocalContrast = FMath::Min(
+								UmgHudInternal::WcagContrast(MaxSnow, MinSnow),
+								UmgHudInternal::WcagContrast(MaxDung, MinDung));
+							if (LocalContrast >= 1.04f)
+							{
+								InternalEdgeContrasts.Add(LocalContrast);
+							}
 						}
 					}
 				}

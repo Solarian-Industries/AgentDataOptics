@@ -28,13 +28,16 @@
 #include "Animation/AnimSequence.h"
 #include "Animation/Skeleton.h"
 #include "AnimationUtils.h"
+#include "Blueprint/UserWidget.h"
 #include "BoneWeights.h"
+#include "Components/Border.h"
 #include "Components/ChildActorComponent.h"
 #include "Components/DynamicMeshComponent.h"
 #include "Components/PointLightComponent.h"
 #include "Components/SkeletalMeshComponent.h"
 #include "Components/SkyLightComponent.h"
 #include "Components/SphereComponent.h"
+#include "Components/SplineComponent.h"
 #include "Components/SpotLightComponent.h"
 #include "Components/StaticMeshComponent.h"
 #include "Dom/JsonObject.h"
@@ -47,6 +50,7 @@
 #include "Engine/StaticMesh.h"
 #include "Engine/TextureCubeArray.h"
 #include "Engine/World.h"
+#include "Framework/Application/SlateApplication.h"
 #include "GameFramework/Actor.h"
 #include "HAL/FileManager.h"
 #include "HAL/IConsoleManager.h"
@@ -59,6 +63,7 @@
 #include "Materials/MaterialExpressionFunctionInput.h"
 #include "Materials/MaterialExpressionFunctionOutput.h"
 #include "Materials/MaterialExpressionMaterialFunctionCall.h"
+#include "Materials/MaterialExpressionStaticSwitch.h"
 #include "Materials/MaterialExpressionTextureObjectParameter.h"
 #include "Materials/MaterialExpressionTextureSample.h"
 #include "Materials/MaterialExpressionTextureSampleParameterCubeArray.h"
@@ -4640,6 +4645,534 @@ bool FADOStarshipTroopersPdVendoredLensesTest::RunTest(const FString& Parameters
 			LodComp, MovingAnim.Get(), 0.25f, TEXT("clavicle_l"));
 		TestTrue(FString::Printf(TEXT("Already-in-AnimationSingleNode moving-clip LOD parity audit passes cleanly (%s)"), *LodRep.SummaryLog), LodRep.bPassed);
 		TestTrue(FString::Printf(TEXT("MaxBoneDriftMm <= 0.1 mm (actual=%.3f)"), LodRep.MaxBoneDriftMm), LodRep.MaxBoneDriftMm <= 0.1f);
+	}
+
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+	FADOStarshipTroopersWaveBRegressionsTest,
+	"AgentDataOptics.Core.StarshipTroopersWaveBRegressions",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FADOStarshipTroopersWaveBRegressionsTest::RunTest(const FString& Parameters)
+{
+	UAgentDataOpticsSubsystem* Sub = GEditor ? GEditor->GetEditorSubsystem<UAgentDataOpticsSubsystem>() : nullptr;
+	TestNotNull(TEXT("AgentDataOpticsSubsystem available"), Sub);
+	if (!Sub) return false;
+
+	FPreviewScene::ConstructionValues CV;
+	CV.SetTransactional(false);
+	CV.SetCreatePhysicsScene(true);
+	FPreviewScene Scene(CV);
+	UWorld* World = Scene.GetWorld();
+	TestNotNull(TEXT("Preview world valid"), World);
+	if (!World) return false;
+
+	// 1. UMG CDO guard (must return HUD_NULL_WIDGET cleanly without crashing in UUserWidget::RebuildWidget)
+	{
+		UUserWidget* CdoWidget = GetMutableDefault<UUserWidget>();
+		const FADOUmgHudOpticsReport CdoRep = Sub->RunUmgWidgetDataOptics(CdoWidget, 160, 90);
+		TestFalse(TEXT("RunUmgWidgetDataOptics rejects CDO widget safely"), CdoRep.bPassed);
+		TestEqual(TEXT("CDO widget FailureCode is HUD_NULL_WIDGET"), CdoRep.FailureCode, FString(TEXT("HUD_NULL_WIDGET")));
+	}
+
+	// 2. UMG live GPU double-gamma regression: solid #404040 UBorder must render at true single-gamma sRGB
+	//    (Snow WCAG ~8.9:1 > 7.0, Dungeon WCAG ~1.8:1 < 2.6; double-gamma previously corrupted it to Snow ~3.0 / Dungeon ~5.4!)
+	if (!GUsingNullRHI && GDynamicRHI != nullptr && FApp::CanEverRender() &&
+		FSlateApplication::IsInitialized() && FSlateApplication::Get().GetRenderer())
+	{
+		TStrongObjectPtr<UBorder> DarkBorder(NewObject<UBorder>(GetTransientPackage(), NAME_None, RF_Transient));
+		// sRGB (64,64,64) = linear ~0.05127
+		DarkBorder->SetBrushColor(FLinearColor::FromSRGBColor(FColor(64, 64, 64, 255)));
+		const FADOUmgHudOpticsReport GammaRep = Sub->RunUmgWidgetDataOptics(DarkBorder.Get(), 160, 90, 0.005f, 4.5f);
+		TestTrue(FString::Printf(TEXT("Single-gamma #404040 UBorder Snow WCAG > 7.0 (actual=%.2f, %s)"),
+			GammaRep.MeanWcagContrastOnSnow, *GammaRep.SummaryLog),
+			GammaRep.MeanWcagContrastOnSnow > 7.0f);
+		TestTrue(FString::Printf(TEXT("Single-gamma #404040 UBorder Dungeon WCAG < 2.6 (actual=%.2f, %s)"),
+			GammaRep.MeanWcagContrastOnDungeon, *GammaRep.SummaryLog),
+			GammaRep.MeanWcagContrastOnDungeon < 2.6f);
+	}
+
+	// 3. UMG translucent HUD panel internal text contrast (A = 160 dark panel with illegible dark-grey text fails
+	//    HUD_LOW_INTERNAL_TEXT_CONTRAST, while uniform-color outer drop shadow does not false-positive!)
+	{
+		constexpr int32 W = 160;
+		constexpr int32 H = 90;
+		TArray<FColor> TranslucentBad;
+		TranslucentBad.Init(FColor(0, 0, 0, 0), W * H);
+		for (int32 y = 15; y < 75; ++y)
+		{
+			for (int32 x = 20; x < 140; ++x)
+			{
+				// 63% opaque dark panel (#181C24, A=160)
+				TranslucentBad[y * W + x] = FColor(24, 28, 36, 160);
+			}
+		}
+		// Draw illegible dark-grey text strokes (#383C44, A=160) inside translucent panel
+		for (int32 y = 30; y < 60; y += 6)
+		{
+			for (int32 x = 35; x < 125; ++x)
+			{
+				TranslucentBad[y * W + x] = FColor(56, 60, 68, 160);
+				TranslucentBad[(y + 1) * W + x] = FColor(56, 60, 68, 160);
+			}
+		}
+		const ADO_NS::FUmgHudOpticsReport TransBadRep = ADO_NS::RunUmgHudBufferDataOptics(
+			TranslucentBad, W, H, nullptr, 0.005f, 4.5f, 2.0f, TEXT(""), /*bPremultipliedAlpha=*/false);
+		TestFalse(FString::Printf(TEXT("Illegible text inside 63%% translucent panel fails (%s)"), *TransBadRep.SummaryLog), TransBadRep.bPassed);
+		TestEqual(TEXT("Translucent panel illegible text FailureCode is HUD_LOW_INTERNAL_TEXT_CONTRAST"),
+			TransBadRep.FailureCode, FString(TEXT("HUD_LOW_INTERNAL_TEXT_CONTRAST")));
+
+		// Opaque dark-slate panel (#20242C, A=255) with crisp white text (#FFFFFF, A=255) AND a standard
+		// #000000 translucent 6 px exterior drop shadow (A=140) -> must PASS (drop shadow must NOT trigger
+		// HUD_LOW_INTERNAL_TEXT_CONTRAST despite differing RGB from panel!).
+		TArray<FColor> DropShadowOk;
+		DropShadowOk.Init(FColor(0, 0, 0, 0), W * H);
+		for (int32 y = 12; y < 78; ++y)
+		{
+			for (int32 x = 17; x < 143; ++x)
+			{
+				const bool bCore = (y >= 18 && y < 72 && x >= 23 && x < 137);
+				DropShadowOk[y * W + x] = bCore ? FColor(32, 36, 44, 255) : FColor(0, 0, 0, 140);
+			}
+		}
+		for (int32 y = 30; y < 60; y += 8)
+		{
+			for (int32 x = 35; x < 125; ++x)
+			{
+				DropShadowOk[y * W + x] = FColor(255, 255, 255, 255);
+				DropShadowOk[(y + 1) * W + x] = FColor(255, 255, 255, 255);
+			}
+		}
+		const ADO_NS::FUmgHudOpticsReport ShadowRep = ADO_NS::RunUmgHudBufferDataOptics(
+			DropShadowOk, W, H, nullptr, 0.005f, 4.5f, 2.0f, TEXT(""), /*bPremultipliedAlpha=*/false);
+		TestTrue(FString::Printf(TEXT("Opaque #20242C panel with white text + #000000 (A=140) 6px drop shadow passes (%s)"), *ShadowRep.SummaryLog),
+			ShadowRep.bPassed);
+	}
+
+	// 4. LumenHazards CVar/Material/Light fixes:
+	//    (a) r.GenerateMeshDistanceFields==0 gates unlit-backdrop DFAO-only false positive
+	//    (b) r.RayTracing.Enable==0 suppresses runtime HWRT while keeping compile-time UE-263190 active
+	//    (c) r.DynamicGlobalIlluminationMethod==0 && r.ReflectionMethod==0 suppresses Lumen card-sharing & HWRT
+	//    (d) r.Lumen.Reflections.HardwareRayTracing.HitLighting==1 activates bLumenHitLightingActive
+	//    (e) Vertex-only MP_WorldPositionOffset CubeArray & inactive StaticSwitch branch do not false-positive UE-263190
+	//    (f) Single-light audit detects UE-262054 capsule leak even when AvoidSelfIntersectionTraceDistance==0.0f,
+	//        r.RayTracing.Shadows.Lights.Spot==0 suppresses SpotLight RT shadows, and r.MegaLights.DefaultShadowMethod==1 resolves to VSM
+	{
+		UStaticMesh* PlaneMesh = LoadObject<UStaticMesh>(nullptr, TEXT("/Engine/BasicShapes/Plane.Plane"));
+		UStaticMesh* CubeMesh = LoadObject<UStaticMesh>(nullptr, TEXT("/Engine/BasicShapes/Cube.Cube"));
+		TestNotNull(TEXT("Engine Plane loaded"), PlaneMesh);
+		TestNotNull(TEXT("Engine Cube loaded"), CubeMesh);
+		if (!PlaneMesh || !CubeMesh) return false;
+
+		TStrongObjectPtr<UMaterial> UnlitMat(NewObject<UMaterial>(GetTransientPackage(),
+			MakeUniqueObjectName(GetTransientPackage(), UMaterial::StaticClass(), TEXT("ADO_WB_UnlitMat")), RF_Transient));
+		UnlitMat->SetShadingModel(MSM_Unlit);
+
+		AActor* BackdropActor = World->SpawnActor<AActor>();
+		UStaticMeshComponent* BackdropComp = NewObject<UStaticMeshComponent>(BackdropActor, TEXT("BackdropDfaoOnly"));
+		BackdropComp->SetStaticMesh(PlaneMesh);
+		BackdropComp->SetMaterial(0, UnlitMat.Get());
+		BackdropComp->CastShadow = false;
+		BackdropComp->bAffectDistanceFieldLighting = true;
+		BackdropActor->SetRootComponent(BackdropComp);
+		BackdropComp->RegisterComponent();
+
+		{
+			ADO_NS::FScopedIntCVarOverrides ScopedMdf(false);
+			ScopedMdf.OverrideInt(TEXT("r.GenerateMeshDistanceFields"), 0);
+			const FADOLumenLightingHazardsReport NoMdfRep = Sub->AuditLumenAndRayTracingSceneHazards(BackdropActor);
+			TestEqual(TEXT("Backdrop with CastShadow=false, DFAO=true does not false-positive when r.GenerateMeshDistanceFields==0"),
+				NoMdfRep.ShadowCastingBackdropCount, 0);
+
+			ScopedMdf.OverrideInt(TEXT("r.GenerateMeshDistanceFields"), 1);
+			const FADOLumenLightingHazardsReport WithMdfRep = Sub->AuditLumenAndRayTracingSceneHazards(BackdropActor);
+			TestEqual(TEXT("Backdrop with CastShadow=false, DFAO=true IS flagged when r.GenerateMeshDistanceFields==1"),
+				WithMdfRep.ShadowCastingBackdropCount, 1);
+		}
+
+		// Vertex-only WPO CubeArray & statically inactive StaticSwitch branch must NOT false-positive UE-263190
+		TStrongObjectPtr<UMaterial> WpoCubeMat(NewObject<UMaterial>(GetTransientPackage(),
+			MakeUniqueObjectName(GetTransientPackage(), UMaterial::StaticClass(), TEXT("ADO_WB_WpoCubeMat")), RF_Transient));
+		UMaterialExpressionTextureSampleParameterCubeArray* WpoCubeSample =
+			NewObject<UMaterialExpressionTextureSampleParameterCubeArray>(WpoCubeMat.Get());
+		WpoCubeSample->MipValueMode = TMVM_None;
+		WpoCubeMat->GetExpressionCollection().AddExpression(WpoCubeSample);
+		WpoCubeMat->GetEditorOnlyData()->WorldPositionOffset.Connect(0, WpoCubeSample);
+		WpoCubeMat->UpdateCachedExpressionData();
+
+		TStrongObjectPtr<UMaterial> SwitchOffCubeMat(NewObject<UMaterial>(GetTransientPackage(),
+			MakeUniqueObjectName(GetTransientPackage(), UMaterial::StaticClass(), TEXT("ADO_WB_SwitchOffCubeMat")), RF_Transient));
+		UMaterialExpressionTextureSampleParameterCubeArray* InactiveCubeSample =
+			NewObject<UMaterialExpressionTextureSampleParameterCubeArray>(SwitchOffCubeMat.Get());
+		InactiveCubeSample->MipValueMode = TMVM_None;
+		UMaterialExpressionConstant3Vector* SafeColor = NewObject<UMaterialExpressionConstant3Vector>(SwitchOffCubeMat.Get());
+		SafeColor->Constant = FLinearColor(0.3f, 0.3f, 0.3f, 1.0f);
+		UMaterialExpressionStaticSwitch* StaticSw = NewObject<UMaterialExpressionStaticSwitch>(SwitchOffCubeMat.Get());
+		StaticSw->DefaultValue = false; // selects B (SafeColor), pruning A (InactiveCubeSample)
+		StaticSw->A.Connect(0, InactiveCubeSample);
+		StaticSw->B.Connect(0, SafeColor);
+		SwitchOffCubeMat->GetExpressionCollection().AddExpression(InactiveCubeSample);
+		SwitchOffCubeMat->GetExpressionCollection().AddExpression(SafeColor);
+		SwitchOffCubeMat->GetExpressionCollection().AddExpression(StaticSw);
+		SwitchOffCubeMat->GetEditorOnlyData()->BaseColor.Connect(0, StaticSw);
+		SwitchOffCubeMat->UpdateCachedExpressionData();
+
+		{
+			ADO_NS::FScopedIntCVarOverrides ScopedRt(false);
+			ScopedRt.OverrideInt(TEXT("r.RayTracing"), 1);
+			ScopedRt.OverrideInt(TEXT("r.RayTracing.Enable"), 0);
+			ScopedRt.OverrideInt(TEXT("r.DynamicGlobalIlluminationMethod"), 1);
+			ScopedRt.OverrideInt(TEXT("r.ReflectionMethod"), 1);
+			ScopedRt.OverrideInt(TEXT("r.Lumen.HardwareRayTracing"), 1);
+
+			const FADOLumenLightingHazardsReport WpoRep = Sub->AuditLumenAndRayTracingSceneHazards(WpoCubeMat.Get());
+			TestTrue(TEXT("Vertex-only WPO CubeArray sample does not false-positive UE-263190"), WpoRep.bPassed);
+			TestFalse(TEXT("r.RayTracing.Enable==0 disables runtime bLumenHardwareRayTracingActive"), WpoRep.bLumenHardwareRayTracingActive);
+
+			const FADOLumenLightingHazardsReport SwOffRep = Sub->AuditLumenAndRayTracingSceneHazards(SwitchOffCubeMat.Get());
+			TestTrue(TEXT("Statically inactive StaticSwitch CubeArray branch does not false-positive UE-263190"), SwOffRep.bPassed);
+
+			// Flipping StaticSwitch DefaultValue=true MUST still catch UE-263190 even when r.RayTracing.Enable==0 (compile-time bug!)
+			StaticSw->DefaultValue = true;
+			const FADOLumenLightingHazardsReport SwOnRep = Sub->AuditLumenAndRayTracingSceneHazards(SwitchOffCubeMat.Get());
+			TestFalse(TEXT("Active StaticSwitch CubeArray branch still fails UE-263190 when r.RayTracing==1 && r.RayTracing.Enable==0"), SwOnRep.bPassed);
+			TestEqual(TEXT("Active StaticSwitch CubeArray count == 1"), SwOnRep.HwrtCubeArrayOpcodeMaterialCount, 1);
+
+			// Non-Lumen GI & Reflections disables bLumenCardSharingActive & bLumenHardwareRayTracingActive
+			ScopedRt.OverrideInt(TEXT("r.RayTracing.Enable"), 1);
+			ScopedRt.OverrideInt(TEXT("r.DynamicGlobalIlluminationMethod"), 0);
+			ScopedRt.OverrideInt(TEXT("r.ReflectionMethod"), 0);
+			const FADOLumenLightingHazardsReport NonLumenRep = Sub->AuditLumenAndRayTracingSceneHazards(World);
+			TestFalse(TEXT("Non-Lumen GI/Reflections disables bLumenCardSharingActive"), NonLumenRep.bLumenCardSharingActive);
+			TestFalse(TEXT("Non-Lumen GI/Reflections disables bLumenHardwareRayTracingActive"), NonLumenRep.bLumenHardwareRayTracingActive);
+
+			// Standalone Lumen Reflections (GI==0, Reflections==1, HWRT==1, HitLighting.Allowed==1) forces HitLighting ON even when LightingMode==0
+			ScopedRt.OverrideInt(TEXT("r.ReflectionMethod"), 1);
+			ScopedRt.OverrideInt(TEXT("r.Lumen.HardwareRayTracing.LightingMode"), 0);
+			ScopedRt.OverrideInt(TEXT("r.Lumen.Reflections.HardwareRayTracing.HitLighting"), 0);
+			ScopedRt.OverrideInt(TEXT("r.Lumen.HardwareRayTracing.HitLighting.Allowed"), 1);
+			const FADOLumenLightingHazardsReport StandaloneReflRep = Sub->AuditLumenAndRayTracingSceneHazards(World);
+			TestTrue(TEXT("Standalone Lumen Reflections forces bLumenHitLightingActive ON even when LightingMode==0"),
+				StandaloneReflRep.bLumenHitLightingActive && StandaloneReflRep.bLumenCardSharingActive);
+
+			// Standalone Lumen Reflections with HitLighting.Allowed==0 disables standalone Lumen entirely in UE 5.9
+			ScopedRt.OverrideInt(TEXT("r.Lumen.HardwareRayTracing.HitLighting.Allowed"), 0);
+			const FADOLumenLightingHazardsReport StandaloneBlockedRep = Sub->AuditLumenAndRayTracingSceneHazards(World);
+			TestFalse(TEXT("Standalone Lumen Reflections with HitLighting.Allowed==0 disables bLumenCardSharingActive"),
+				StandaloneBlockedRep.bLumenCardSharingActive);
+			TestFalse(TEXT("Standalone Lumen Reflections with HitLighting.Allowed==0 disables bLumenHardwareRayTracingActive"),
+				StandaloneBlockedRep.bLumenHardwareRayTracingActive);
+
+			// With Lumen GI==1 && Reflections==1 && LightingMode==0, r.Lumen.Reflections.HardwareRayTracing.HitLighting==1 isolates the CVar cleanly!
+			ScopedRt.OverrideInt(TEXT("r.DynamicGlobalIlluminationMethod"), 1);
+			ScopedRt.OverrideInt(TEXT("r.Lumen.HardwareRayTracing.HitLighting.Allowed"), 1);
+			ScopedRt.OverrideInt(TEXT("r.Lumen.Reflections.HardwareRayTracing.HitLighting"), 1);
+			const FADOLumenLightingHazardsReport ReflHitLightRep = Sub->AuditLumenAndRayTracingSceneHazards(World);
+			TestTrue(TEXT("r.Lumen.Reflections.HardwareRayTracing.HitLighting==1 activates bLumenHitLightingActive under Lumen GI"),
+				ReflHitLightRep.bLumenHitLightingActive);
+		}
+
+		// Single-light capsule leak scan with AvoidSelfIntersectionTraceDistance==0 + Spot RT CVar + MegaLights DefaultShadowMethod=VSM
+		TStrongObjectPtr<UMaterial> SssMat(NewObject<UMaterial>(GetTransientPackage(),
+			MakeUniqueObjectName(GetTransientPackage(), UMaterial::StaticClass(), TEXT("ADO_WB_SssMat")), RF_Transient));
+		SssMat->SetShadingModel(MSM_TwoSidedFoliage);
+
+		AActor* FoliageActor = World->SpawnActor<AActor>();
+		UStaticMeshComponent* FoliageComp = NewObject<UStaticMeshComponent>(FoliageActor, TEXT("WorldFoliage"));
+		FoliageComp->SetStaticMesh(CubeMesh);
+		FoliageComp->SetMaterial(0, SssMat.Get());
+		FoliageComp->SetWorldLocation(FVector(3000.0, 0.0, 0.0));
+		FoliageActor->SetRootComponent(FoliageComp);
+		FoliageComp->RegisterComponent();
+
+		AActor* SpotActor = World->SpawnActor<AActor>();
+		USpotLightComponent* SpotComp = NewObject<USpotLightComponent>(SpotActor, TEXT("WaveBSpot"));
+		SpotComp->SourceLength = 60.0f;
+		SpotComp->AttenuationRadius = 300.0f;
+		SpotComp->CastShadows = true;
+		SpotComp->bAllowMegaLights = true;
+		SpotComp->MegaLightsShadowMethod = EMegaLightsShadowMethod::Default;
+		SpotComp->CastRaytracedShadow = ECastRayTracedShadow::Enabled;
+		SpotActor->SetRootComponent(SpotComp);
+		SpotComp->RegisterComponent();
+		World->SendAllEndOfFrameUpdates();
+
+		{
+			ADO_NS::FScopedIntCVarOverrides ScopedLt(false);
+			ADOTestHelpers::FScopedFloatCVarOverrides ScopedLtFloat;
+			ScopedLt.OverrideInt(TEXT("r.RayTracing"), 1);
+			ScopedLt.OverrideInt(TEXT("r.RayTracing.Enable"), 1);
+			ScopedLt.OverrideInt(TEXT("r.RayTracing.Shadows.Supported"), 1);
+			ScopedLt.OverrideInt(TEXT("r.RayTracing.Shadows.Lights.Spot"), 1);
+			ScopedLt.OverrideInt(TEXT("r.MegaLights.EnableForProject"), 0);
+			ScopedLtFloat.OverrideFloat(TEXT("r.RayTracing.Shadows.AvoidSelfIntersectionTraceDistance"), 0.0f);
+
+			const FADOLumenLightingHazardsReport SpotLeakRep = Sub->AuditLumenAndRayTracingSceneHazards(SpotComp);
+			TestEqual(TEXT("Single-light audit detects capsule leak via world SSS material even when AvoidSelfIntersect==0"),
+				SpotLeakRep.RtShadowCapsuleLeakLightCount, 1);
+
+			ScopedLt.OverrideInt(TEXT("r.RayTracing.Shadows.Lights.Spot"), 0);
+			const FADOLumenLightingHazardsReport SpotOffRep = Sub->AuditLumenAndRayTracingSceneHazards(SpotComp);
+			TestEqual(TEXT("r.RayTracing.Shadows.Lights.Spot==0 suppresses classic RT shadows on SpotLight"),
+				SpotOffRep.RtShadowCapsuleLeakLightCount, 0);
+
+			// MegaLights active + r.MegaLights.DefaultShadowMethod==1 (VSM) -> EMegaLightsShadowMethod::Default uses VSM -> distant thrash detected!
+			ScopedLt.OverrideInt(TEXT("r.MegaLights.Supported"), 1);
+			ScopedLt.OverrideInt(TEXT("r.MegaLights.Allowed"), 1);
+			ScopedLt.OverrideInt(TEXT("r.MegaLights.EnableForProject"), 1);
+			ScopedLt.OverrideInt(TEXT("r.MegaLights.DefaultShadowMethod"), 1);
+			ScopedLt.OverrideInt(TEXT("r.Shadow.Virtual.Enable"), 1);
+			ScopedLt.OverrideInt(TEXT("r.Shadow.Virtual.Cache"), 1);
+			ScopedLt.OverrideInt(TEXT("r.Shadow.Virtual.DistantLightMode"), 1);
+			ScopedLt.OverrideInt(TEXT("r.Shadow.Virtual.MaxDistantUpdatePerFrame"), 1);
+			const FADOLumenLightingHazardsReport MlVsmRep = Sub->AuditLumenAndRayTracingSceneHazards(SpotComp);
+			TestEqual(TEXT("MegaLights DefaultShadowMethod==1 resolves Default light to VSM (catches distant thrash)"),
+				MlVsmRep.VsmDistantPointLightThrashCount, 1);
+		}
+	}
+
+	// 5. LevelGrounding fixes:
+	//    (a) Non-mesh USplineComponent extending to Z=-50 & unassigned UStaticMeshComponent do NOT corrupt Bounds.Min.Z
+	//    (b) Actor-less floor component (GetOwner()==nullptr, like BSP UModelComponent) is accepted as a valid support floor
+	//    (c) Auto-discovery excludes Editor-labeled "Floor" actor whose internal GetName() has no "floor"
+	{
+		FPreviewScene::ConstructionValues GroundCV;
+		GroundCV.SetTransactional(false);
+		GroundCV.SetCreatePhysicsScene(true);
+		FPreviewScene GroundScene(GroundCV);
+		UWorld* GroundWorld = GroundScene.GetWorld();
+		TestNotNull(TEXT("LevelGrounding preview world valid"), GroundWorld);
+		if (!GroundWorld) return false;
+
+		UStaticMesh* CubeMesh = LoadObject<UStaticMesh>(nullptr, TEXT("/Engine/BasicShapes/Cube.Cube"));
+		TestNotNull(TEXT("Engine Cube loaded for LevelGrounding"), CubeMesh);
+		if (!CubeMesh) return false;
+
+		// Actor-less floor registered directly in GroundWorld (GetOwner() == nullptr, simulating BSP UModelComponent!)
+		UStaticMeshComponent* ActorlessFloor = NewObject<UStaticMeshComponent>(GetTransientPackage(), TEXT("ActorlessBspLikeFloor"), RF_Transient);
+		ActorlessFloor->SetStaticMesh(CubeMesh);
+		ActorlessFloor->SetCollisionEnabled(ECollisionEnabled::QueryOnly);
+		ActorlessFloor->SetCollisionResponseToAllChannels(ECR_Block);
+		GroundScene.AddComponent(ActorlessFloor, FTransform(FQuat::Identity, FVector(0.0, 0.0, -50.0), FVector(20.0, 20.0, 1.0))); // top face at Z = 0
+
+		// Grounded prop at Z=0 carrying a USplineComponent extending down to Z=-60 cm -> MUST PASS (not false-sunk!)
+		AActor* GroundedWithSpline = GroundWorld->SpawnActor<AActor>();
+		UDynamicMeshComponent* MeshComp = ADOTestHelpers::AttachCylinder(GroundedWithSpline, TEXT("CampfireMesh"), 20.0, 0.0, 50.0, true);
+		USplineComponent* SplineComp = NewObject<USplineComponent>(GroundedWithSpline, TEXT("FxPathSpline"));
+		SplineComp->ClearSplinePoints(false);
+		SplineComp->AddSplinePoint(FVector(0.0, 0.0, -60.0), ESplineCoordinateSpace::Local, false);
+		SplineComp->AddSplinePoint(FVector(0.0, 0.0, 40.0), ESplineCoordinateSpace::Local, true);
+		SplineComp->SetupAttachment(MeshComp);
+		SplineComp->RegisterComponent();
+
+		const FADOLevelGroundingReport GroundedRep = Sub->RunLevelGroundingDataOptics(
+			{ GroundedWithSpline }, 15.0f, 25.0f, 200.0f, TEXT(""), GroundWorld);
+		TestTrue(FString::Printf(TEXT("Grounded actor with deep USplineComponent over actor-less floor passes (%s)"), *GroundedRep.SummaryLog),
+			GroundedRep.bPassed);
+		TestEqual(TEXT("Actor-less floor accepted (UnsupportedActorCount == 0)"), GroundedRep.UnsupportedActorCount, 0);
+		TestEqual(TEXT("Deep USplineComponent does not cause false SunkActorCount"), GroundedRep.SunkActorCount, 0);
+
+		// Floating prop at Z=+50 cm carrying an unassigned empty UStaticMeshComponent at Z=0 -> MUST FAIL as floating!
+		AActor* FloatingWithEmptySmc = GroundWorld->SpawnActor<AActor>();
+		UDynamicMeshComponent* FloatMesh = ADOTestHelpers::AttachCylinder(FloatingWithEmptySmc, TEXT("FloatingCrate"), 20.0, 50.0, 100.0, true);
+		UStaticMeshComponent* EmptySmc = NewObject<UStaticMeshComponent>(FloatingWithEmptySmc, TEXT("EmptySlotComp"));
+		EmptySmc->SetStaticMesh(nullptr);
+		EmptySmc->SetWorldLocation(FVector(0.0, 0.0, 0.0));
+		EmptySmc->SetupAttachment(FloatMesh);
+		EmptySmc->RegisterComponent();
+
+		const FADOLevelGroundingReport FloatRep = Sub->RunLevelGroundingDataOptics(
+			{ FloatingWithEmptySmc }, 15.0f, 25.0f, 200.0f, TEXT(""), GroundWorld);
+		TestFalse(FString::Printf(TEXT("Floating actor with empty UStaticMeshComponent at Z=0 fails grounding (%s)"), *FloatRep.SummaryLog),
+			FloatRep.bPassed);
+		TestEqual(TEXT("Floating actor with empty UStaticMeshComponent counted as floating"), FloatRep.FloatingActorCount, 1);
+		TestTrue(FString::Printf(TEXT("Floating gap > 400 mm (actual=%.1f mm)"), FloatRep.WorstFloatingGapMm),
+			FloatRep.WorstFloatingGapMm > 400.0f);
+
+		// Auto-discovery excludes OFPA/Editor-labeled "MainLevel_Floor" while STILL auditing normal props
+		// whose labels merely contain "ground"/"floor" as substrings ("Background_Rock", "FloorLamp").
+#if WITH_EDITOR
+		AActor* LabeledFloorActor = GroundWorld->SpawnActor<AActor>();
+		LabeledFloorActor->SetActorLabel(TEXT("MainLevel_Floor"));
+		UStaticMeshComponent* LabeledFloorSmc = NewObject<UStaticMeshComponent>(LabeledFloorActor, TEXT("PlaneMesh"));
+		LabeledFloorSmc->SetStaticMesh(CubeMesh);
+		LabeledFloorActor->SetRootComponent(LabeledFloorSmc);
+		LabeledFloorActor->SetActorLocation(FVector(0.0, 5000.0, -500.0));
+		LabeledFloorSmc->RegisterComponent();
+
+		AActor* NumberedFloorActor = GroundWorld->SpawnActor<AActor>();
+		NumberedFloorActor->SetActorLabel(TEXT("Floor2"));
+		UStaticMeshComponent* NumberedFloorSmc = NewObject<UStaticMeshComponent>(NumberedFloorActor, TEXT("PlaneMesh2"));
+		NumberedFloorSmc->SetStaticMesh(CubeMesh);
+		NumberedFloorActor->SetRootComponent(NumberedFloorSmc);
+		NumberedFloorActor->SetActorLocation(FVector(0.0, 6000.0, -500.0));
+		NumberedFloorSmc->RegisterComponent();
+
+		AActor* BackgroundRockActor = GroundWorld->SpawnActor<AActor>();
+		BackgroundRockActor->SetActorLabel(TEXT("Background_Rock"));
+		UStaticMeshComponent* BgRockSmc = NewObject<UStaticMeshComponent>(BackgroundRockActor, TEXT("RockMesh"));
+		BgRockSmc->SetStaticMesh(CubeMesh);
+		BackgroundRockActor->SetRootComponent(BgRockSmc);
+		BackgroundRockActor->SetActorLocation(FVector(50.0, 50.0, 50.0));
+		BgRockSmc->RegisterComponent();
+
+		AActor* FloorLampActor = GroundWorld->SpawnActor<AActor>();
+		FloorLampActor->SetActorLabel(TEXT("FloorLamp2"));
+		UStaticMeshComponent* LampSmc = NewObject<UStaticMeshComponent>(FloorLampActor, TEXT("LampMesh"));
+		LampSmc->SetStaticMesh(CubeMesh);
+		FloorLampActor->SetRootComponent(LampSmc);
+		FloorLampActor->SetActorLocation(FVector(-50.0, 50.0, 50.0));
+		LampSmc->RegisterComponent();
+
+		const FADOLevelGroundingReport AutoRep = Sub->RunLevelGroundingDataOptics(
+			{}, 15.0f, 25.0f, 200.0f, TEXT(""), GroundWorld);
+		bool bAuditedLabeledFloor = false;
+		bool bAuditedNumberedFloor = false;
+		bool bAuditedBgRock = false;
+		bool bAuditedFloorLamp = false;
+		for (const FADOLevelGroundedActorMetric& M : AutoRep.ActorMetrics)
+		{
+			if (M.ActorName == LabeledFloorActor->GetName()) bAuditedLabeledFloor = true;
+			if (M.ActorName == NumberedFloorActor->GetName()) bAuditedNumberedFloor = true;
+			if (M.ActorName == BackgroundRockActor->GetName()) bAuditedBgRock = true;
+			if (M.ActorName == FloorLampActor->GetName()) bAuditedFloorLamp = true;
+		}
+		TestFalse(TEXT("Auto-discovery excludes Editor-labeled 'MainLevel_Floor' actor"), bAuditedLabeledFloor);
+		TestFalse(TEXT("Auto-discovery excludes UE-duplicated 'Floor2' actor"), bAuditedNumberedFloor);
+		TestTrue(TEXT("Auto-discovery still audits 'Background_Rock' prop"), bAuditedBgRock);
+		TestTrue(TEXT("Auto-discovery still audits 'FloorLamp2' prop"), bAuditedFloorLamp);
+#endif
+	}
+
+	// 6. LocomotionVat fixes:
+	//    (a) LeaderPoseComponent follower drives leader cleanly (no false FROZEN_LOCOMOTION_OR_VAT)
+	//    (b) bEnableAnimation==false temporarily animates & restores bEnableAnimation==false
+	//    (c) OptionalAnimationAsset->RateScale scales PhaseDt (2.0x RateScale doubles FootHorizontalSlideCmPerSec!)
+	{
+		const TArray<ADOPoseTestHelpers::FBoneDef> FootBones = {
+			{ TEXT("root"),   INDEX_NONE, FTransform::Identity },
+			{ TEXT("foot_l"), 0,          FTransform(FVector(0.0, 0.0, 0.0)) }
+		};
+		TStrongObjectPtr<USkeletalMesh> FootMesh(ADOPoseTestHelpers::BuildSkeletonOnlyMesh(TEXT("ADO_WB_FootSkel"), FootBones, 1));
+		TStrongObjectPtr<UAnimSequence> SlideAnim(NewObject<UAnimSequence>(GetTransientPackage(),
+			MakeUniqueObjectName(GetTransientPackage(), UAnimSequence::StaticClass(), TEXT("ADO_WB_FootSlideAnim")), RF_Transient));
+		SlideAnim->SetSkeleton(FootMesh->GetSkeleton());
+		SlideAnim->BoneCompressionSettings = FAnimationUtils::GetDefaultAnimationBoneCompressionSettings();
+		SlideAnim->CurveCompressionSettings = FAnimationUtils::GetDefaultAnimationCurveCompressionSettings();
+		SlideAnim->VariableFrameStrippingSettings = FAnimationUtils::GetDefaultVariableFrameStrippingSettings();
+		{
+			IAnimationDataController& Ctrl = SlideAnim->GetController();
+			Ctrl.OpenBracket(FText::FromString(TEXT("ADO_WB_InitSlideAnim")), false);
+			Ctrl.InitializeModel();
+			Ctrl.SetFrameRate(FFrameRate(30, 1), false);
+			Ctrl.SetNumberOfFrames(FFrameNumber(30), false); // 1.0s sequence
+			Ctrl.AddBoneCurve(FName(TEXT("root")), false);
+			Ctrl.AddBoneCurve(FName(TEXT("foot_l")), false);
+			TArray<FVector3f> RootPos, FootPos;
+			TArray<FQuat4f> Rots;
+			TArray<FVector3f> Scls;
+			for (int32 f = 0; f <= 30; ++f)
+			{
+				const float Alpha = static_cast<float>(f) / 30.0f;
+				// Move both root (triangle is skinned to root in BuildSkeletonOnlyMesh) & foot_l laterally 30 cm over 1.0s -> 30 cm/s at RateScale=1, 60 cm/s at RateScale=2!
+				RootPos.Add(FVector3f(30.0f * Alpha, 0.0f, 0.0f));
+				FootPos.Add(FVector3f(0.0f, 0.0f, 0.0f));
+				Rots.Add(FQuat4f::Identity);
+				Scls.Add(FVector3f::OneVector);
+			}
+			Ctrl.SetBoneTrackKeys(FName(TEXT("root")), RootPos, Rots, Scls, false);
+			Ctrl.SetBoneTrackKeys(FName(TEXT("foot_l")), FootPos, Rots, Scls, false);
+			Ctrl.NotifyPopulated();
+			Ctrl.CloseBracket(false);
+			FAssetCompilingManager::Get().FinishAllCompilation();
+		}
+
+		AActor* CharActor = World->SpawnActor<AActor>();
+		USkeletalMeshComponent* LeaderComp = NewObject<USkeletalMeshComponent>(CharActor, TEXT("LeaderBody"));
+		LeaderComp->SetSkeletalMesh(FootMesh.Get());
+		LeaderComp->bEnableAnimation = false; // Verify bEnableAnimation==false is temporarily enabled & restored!
+		CharActor->SetRootComponent(LeaderComp);
+		LeaderComp->RegisterComponent();
+
+		USkeletalMeshComponent* FollowerComp = NewObject<USkeletalMeshComponent>(CharActor, TEXT("FollowerOutfit"));
+		FollowerComp->SetSkeletalMesh(FootMesh.Get());
+		FollowerComp->SetLeaderPoseComponent(LeaderComp);
+		FollowerComp->SetupAttachment(LeaderComp);
+		FollowerComp->RegisterComponent();
+
+		SlideAnim->RateScale = 1.0f;
+		const FADOLocomotionVatReport Rate1Rep = Sub->RunLocomotionVatDataOptics(
+			FollowerComp, SlideAnim.Get(), 8, 1.0f, 2.0f, 250.0f, 45.0f);
+		TestFalse(TEXT("Follower component with bEnableAnimation=false leader detects real motion (not frozen)"),
+			Rate1Rep.bDetectedFrozenMotion);
+		TestFalse(TEXT("LeaderComp->bEnableAnimation restored to false after audit"),
+			static_cast<bool>(LeaderComp->bEnableAnimation));
+		TestTrue(FString::Printf(TEXT("RateScale=1.0 foot slide ~30 cm/s (actual=%.1f, %s)"),
+			Rate1Rep.PeakFootSlideCmPerSec, *Rate1Rep.SummaryLog),
+			Rate1Rep.PeakFootSlideCmPerSec >= 24.0f && Rate1Rep.PeakFootSlideCmPerSec <= 36.0f);
+
+		SlideAnim->RateScale = 2.0f;
+		const FADOLocomotionVatReport Rate2Rep = Sub->RunLocomotionVatDataOptics(
+			FollowerComp, SlideAnim.Get(), 8, 1.0f, 2.0f, 250.0f, 45.0f);
+		TestTrue(FString::Printf(TEXT("RateScale=2.0 doubles foot slide to ~60 cm/s & flags FOOT_SKATE_SLIP (actual=%.1f, %s)"),
+			Rate2Rep.PeakFootSlideCmPerSec, *Rate2Rep.SummaryLog),
+			Rate2Rep.bDetectedFootSkate && Rate2Rep.PeakFootSlideCmPerSec >= 50.0f);
+
+		// RateScale == 0.0f must fall back to 1.0x scrub speed (not 1e-3 -> 1000x stretched time suppressing foot slide!)
+		SlideAnim->RateScale = 0.0f;
+		const FADOLocomotionVatReport Rate0Rep = Sub->RunLocomotionVatDataOptics(
+			FollowerComp, SlideAnim.Get(), 8, 1.0f, 2.0f, 250.0f, 45.0f);
+		TestTrue(FString::Printf(TEXT("RateScale=0.0 falls back to 1.0x scrub speed (~30 cm/s, not suppressed to ~0.03 cm/s; actual=%.1f)"),
+			Rate0Rep.PeakFootSlideCmPerSec),
+			Rate0Rep.PeakFootSlideCmPerSec >= 24.0f && Rate0Rep.PeakFootSlideCmPerSec <= 36.0f);
+	}
+
+	// 7. DeformationDiff: reindexed same-vertex-count identical meshes must use BaseCloud (0 mm, PASS), not blind 1:1 pairing!
+	{
+		AActor* BaseA = World->SpawnActor<AActor>();
+		UDynamicMeshComponent* BaseComp = ADOTestHelpers::AttachCylinder(BaseA, TEXT("BaseCylOrder"), 18.0, 0.0, 100.0, true);
+
+		AActor* ReidxA = World->SpawnActor<AActor>();
+		UDynamicMeshComponent* ReidxComp = NewObject<UDynamicMeshComponent>(ReidxA, TEXT("ReindexedCylOrder"));
+		if (UMaterialInterface* BasicMat = LoadObject<UMaterialInterface>(nullptr, TEXT("/Engine/BasicShapes/BasicShapeMaterial.BasicShapeMaterial")))
+		{
+			ReidxComp->SetMaterial(0, BasicMat);
+		}
+		ReidxA->SetRootComponent(ReidxComp);
+		ReidxComp->RegisterComponent();
+
+		if (const UE::Geometry::FDynamicMesh3* SrcDM = BaseComp->GetMesh())
+		{
+			if (UE::Geometry::FDynamicMesh3* DstDM = ReidxComp->GetMesh())
+			{
+				DstDM->Clear();
+				DstDM->EnableVertexNormals(FVector3f::UnitZ());
+				TArray<int32> SrcVids;
+				for (int32 Vid : SrcDM->VertexIndicesItr()) SrcVids.Add(Vid);
+				TMap<int32, int32> SrcToDst;
+				for (int32 i = SrcVids.Num() - 1; i >= 0; --i)
+				{
+					const int32 SV = SrcVids[i];
+					const int32 DV = DstDM->AppendVertex(SrcDM->GetVertex(SV));
+					if (SrcDM->HasVertexNormals()) DstDM->SetVertexNormal(DV, SrcDM->GetVertexNormal(SV));
+					SrcToDst.Add(SV, DV);
+				}
+				for (int32 Tid : SrcDM->TriangleIndicesItr())
+				{
+					const UE::Geometry::FIndex3i Tri = SrcDM->GetTriangle(Tid);
+					DstDM->AppendTriangle(SrcToDst[Tri.A], SrcToDst[Tri.B], SrcToDst[Tri.C]);
+				}
+				ReidxComp->NotifyMeshUpdated();
+			}
+		}
+
+		const FADOSurfaceDeformationDiffReport ReidxRep = Sub->CompareMeshSurfaceDeformationOptics(
+			BaseComp, ReidxComp, FVector::ZeroVector, 0.0f, 1.0f, 0.0f, 128);
+		TestTrue(FString::Printf(TEXT("Reindexed same-vertex-count identical cylinder passes with ~0 mm displacement (peak=%.3f mm, %s)"),
+			ReidxRep.PeakDisplacementMm, *ReidxRep.SummaryLog),
+			ReidxRep.bPassed && ReidxRep.PeakDisplacementMm <= 0.25f);
 	}
 
 	return true;

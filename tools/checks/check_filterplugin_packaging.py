@@ -13,7 +13,6 @@ scripts outside Content/Python/ (/tools/...), and Python caches.
 from __future__ import annotations
 
 import argparse
-from fnmatch import fnmatchcase
 import sys
 from pathlib import Path
 
@@ -81,6 +80,40 @@ def normalize_ue_filter_pattern(pattern: str) -> list[str]:
     return norm.split("/")
 
 
+def _match_ue_wildcard(token: str, pattern: str) -> bool:
+    """Case-insensitive '*' / '?' matcher mirroring UE 5.9 FileFilterNode.IsMatch (literal '[' and ']')."""
+    t = token.lower()
+    p = pattern.lower()
+    ti = 0
+    pi = 0
+    star_pi = -1
+    star_ti = 0
+    while ti < len(t):
+        if pi < len(p) and (p[pi] == "?" or p[pi] == t[ti]):
+            ti += 1
+            pi += 1
+        elif pi < len(p) and p[pi] == "*":
+            star_pi = pi
+            star_ti = ti
+            pi += 1
+        elif star_pi != -1:
+            pi = star_pi + 1
+            star_ti += 1
+            ti = star_ti
+        else:
+            return False
+    while pi < len(p) and p[pi] == "*":
+        pi += 1
+    return pi == len(p)
+
+
+def match_ue_segment(token: str, seg: str) -> bool:
+    """Mirror UE 5.9 EpicGames.Core.FileFilterNode.IsMatch (trailing '.' matches extensionless tokens only)."""
+    if seg.endswith("."):
+        return "." not in token and _match_ue_wildcard(token, seg[:-1])
+    return _match_ue_wildcard(token, seg)
+
+
 def match_segments(pattern_segs: list[str], pi: int, path_segs: list[str], ti: int) -> bool:
     if pi == len(pattern_segs):
         return ti == len(path_segs)
@@ -92,7 +125,7 @@ def match_segments(pattern_segs: list[str], pi: int, path_segs: list[str], ti: i
         return False
     if ti >= len(path_segs):
         return False
-    if not fnmatchcase(path_segs[ti].lower(), seg.lower()):
+    if not match_ue_segment(path_segs[ti], seg):
         return False
     return match_segments(pattern_segs, pi + 1, path_segs, ti + 1)
 

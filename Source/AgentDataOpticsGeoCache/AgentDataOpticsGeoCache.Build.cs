@@ -21,6 +21,8 @@ public class AgentDataOpticsGeoCache : ModuleRules
 			"RenderCore",
 			"RHI",
 			"UnrealEd",
+			"MeshDescription",
+			"SkeletalMeshDescription",
 			"GeometryCache",
 			"GeometryFramework",
 			"GeometryCore"
