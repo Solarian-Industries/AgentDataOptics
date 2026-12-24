@@ -405,13 +405,19 @@ namespace ADO_NS
 			bool bHasLeft = false;
 			FVector RightPos = FVector::ZeroVector;
 			bool bHasRight = false;
-			FVector PrevLeftExactPos = FVector::ZeroVector;
-			bool bHasPrevLeftExact = false;
-			FVector PrevRightExactPos = FVector::ZeroVector;
-			bool bHasPrevRightExact = false;
+			FVector LeftSharedCurPos = FVector::ZeroVector;
+			FVector LeftSharedPrevPos = FVector::ZeroVector;
+			bool bHasLeftSharedContact = false;
+			FVector RightSharedCurPos = FVector::ZeroVector;
+			FVector RightSharedPrevPos = FVector::ZeroVector;
+			bool bHasRightSharedContact = false;
+			bool bUsedExactMeshContactTracking = false;
 			FVector2D PelvisXY = FVector2D::ZeroVector;
 			bool bHasPelvis = false;
 		};
+		int32 PrevActiveLod = INDEX_NONE;
+		double PrevMeshMinZ = 1e12;
+		bool bHasPrevMeshMinZ = false;
 		FTransform PrevPhaseRootMotionOrig = FTransform::Identity;
 		FTransform PrevPhaseRootMotionNew = FTransform::Identity;
 		bool bPrevPhaseAppliedRootMotion = false;
@@ -784,6 +790,10 @@ namespace ADO_NS
 					Report.PeakVertexJumpMm = FMath::Max(Report.PeakVertexJumpMm, Sample.MaxVertexJumpMm);
 					Report.PhaseSamples.Add(Sample);
 					FootPhases.Add(VatFP);
+					// Clear mesh-geometry PrevPositions so a later fallback phase never diffs against stale vertices!
+					PrevPositions.Reset();
+					PrevActiveLod = INDEX_NONE;
+					bHasPrevMeshMinZ = false;
 					PrevValidTimeSec = PlaybackTimeSec;
 					continue;
 				}
@@ -854,8 +864,9 @@ namespace ADO_NS
 				}
 			}
 
-			// Compute mean displacement vs phase 0 and max frame-to-frame jump (valid finite vertices only!)
-			const bool bSameAsPrev = (PrevPositions.Num() == Geom.WorldPositions.Num());
+			// Compute mean displacement vs phase 0 and max frame-to-frame jump (valid finite vertices only!).
+			// Require matching ActiveLOD in addition to vertex count so LOD transitions with equal vertex counts never alias.
+			const bool bSameAsPrev = (PrevActiveLod == Geom.ActiveLOD && PrevPositions.Num() == Geom.WorldPositions.Num());
 			double DispSumCm = 0.0;
 			int32 DispCount = 0;
 			double MaxJumpMm = 0.0;
@@ -996,34 +1007,51 @@ namespace ADO_NS
 				bool bHasA = false, bHasB = false;
 				TArray<int32> LocalIdxA, LocalIdxB;
 				ExtractTwoFootClusters(LowFootPts, ClusterA, bHasA, ClusterB, bHasB, &LocalIdxA, &LocalIdxB);
-				auto ComputePrevClusterExactPos = [&](const TArray<int32>& LocalIndices, FVector& OutPrevPos) -> bool
+				const bool bCanTrackExactMeshContact = bSameAsPrev && bHasPrevMeshMinZ && (PrevPositions.Num() == Geom.WorldPositions.Num());
+				FP.bUsedExactMeshContactTracking = bCanTrackExactMeshContact;
+				// Compute exact displacement ONLY over vertices that remained inside the lowest-4cm ground-contact band
+				// on BOTH phase p-1 and phase p: this rejects opposite-foot handovers (forward, marching, or strafing)
+				// cleanly AND prevents rolling-contact centroid shifts (heel-to-toe) from inventing or masking foot slide.
+				auto ComputeSharedGroundContact = [&](const TArray<int32>& LocalIndices, FVector& OutCurShared, FVector& OutPrevShared) -> bool
 				{
-					if (!bSameAsPrev || PrevPositions.Num() != Geom.WorldPositions.Num() || LocalIndices.IsEmpty())
+					if (!bCanTrackExactMeshContact || LocalIndices.IsEmpty())
 					{
 						return false;
 					}
+					FVector SumCur = FVector::ZeroVector;
 					FVector SumPrev = FVector::ZeroVector;
-					int32 CntPrev = 0;
+					int32 SharedCnt = 0;
+					const double PrevLowBandZ = PrevMeshMinZ + 4.0;
 					for (int32 li : LocalIndices)
 					{
 						if (!LowFootVertIndices.IsValidIndex(li)) continue;
 						const int32 VIdx = LowFootVertIndices[li];
-						if (!PrevPositions.IsValidIndex(VIdx)) continue;
+						if (!PrevPositions.IsValidIndex(VIdx) || !Geom.WorldPositions.IsValidIndex(VIdx)) continue;
 						const FVector& PP = PrevPositions[VIdx];
-						if (!PP.ContainsNaN() && FMath::IsFinite(PP.X) && FMath::IsFinite(PP.Y) && FMath::IsFinite(PP.Z))
+						const FVector& CP = Geom.WorldPositions[VIdx];
+						if (!PP.ContainsNaN() && FMath::IsFinite(PP.X) && FMath::IsFinite(PP.Y) && FMath::IsFinite(PP.Z) &&
+							!CP.ContainsNaN() && FMath::IsFinite(CP.X) && FMath::IsFinite(CP.Y) && FMath::IsFinite(CP.Z) &&
+							PP.Z <= PrevLowBandZ)
 						{
+							SumCur += CP;
 							SumPrev += PP;
-							++CntPrev;
+							++SharedCnt;
 						}
 					}
-					if (CntPrev <= 0) return false;
-					FVector AvgPrev = SumPrev / static_cast<double>(CntPrev);
+					if (SharedCnt <= 0) return false;
+					FVector AvgCur = SumCur / static_cast<double>(SharedCnt);
+					FVector AvgPrev = SumPrev / static_cast<double>(SharedCnt);
+					if (bApplyPhaseRootMotion)
+					{
+						AvgCur = RootMotionNewCompToWorld.TransformPosition(RootMotionOrigCompToWorld.InverseTransformPosition(AvgCur));
+					}
 					if (bPrevPhaseAppliedRootMotion)
 					{
 						AvgPrev = PrevPhaseRootMotionNew.TransformPosition(PrevPhaseRootMotionOrig.InverseTransformPosition(AvgPrev));
 					}
-					if (AvgPrev.ContainsNaN()) return false;
-					OutPrevPos = AvgPrev;
+					if (AvgCur.ContainsNaN() || AvgPrev.ContainsNaN()) return false;
+					OutCurShared = AvgCur;
+					OutPrevShared = AvgPrev;
 					return true;
 				};
 				if (bHasA)
@@ -1037,7 +1065,7 @@ namespace ADO_NS
 						FP.LeftPos = ClusterA;
 						FP.bHasLeft = true;
 						GlobalFloorRefZ = FMath::Min(GlobalFloorRefZ, FP.LeftPos.Z);
-						FP.bHasPrevLeftExact = ComputePrevClusterExactPos(LocalIdxA, FP.PrevLeftExactPos);
+						FP.bHasLeftSharedContact = ComputeSharedGroundContact(LocalIdxA, FP.LeftSharedCurPos, FP.LeftSharedPrevPos);
 					}
 				}
 				if (bHasB)
@@ -1051,7 +1079,7 @@ namespace ADO_NS
 						FP.RightPos = ClusterB;
 						FP.bHasRight = true;
 						GlobalFloorRefZ = FMath::Min(GlobalFloorRefZ, FP.RightPos.Z);
-						FP.bHasPrevRightExact = ComputePrevClusterExactPos(LocalIdxB, FP.PrevRightExactPos);
+						FP.bHasRightSharedContact = ComputeSharedGroundContact(LocalIdxB, FP.RightSharedCurPos, FP.RightSharedPrevPos);
 					}
 				}
 			}
@@ -1072,6 +1100,9 @@ namespace ADO_NS
 			Report.PhaseSamples.Add(Sample);
 
 			PrevPositions = MoveTemp(Geom.WorldPositions);
+			PrevActiveLod = Geom.ActiveLOD;
+			PrevMeshMinZ = MinZ;
+			bHasPrevMeshMinZ = (ValidVertCount > 0 && FMath::IsFinite(MinZ) && MinZ < 1e11);
 			PrevPhaseRootMotionOrig = RootMotionOrigCompToWorld;
 			PrevPhaseRootMotionNew = RootMotionNewCompToWorld;
 			bPrevPhaseAppliedRootMotion = bApplyPhaseRootMotion;
@@ -1090,13 +1121,15 @@ namespace ADO_NS
 		};
 		TArray<FPlantedIntervalVel> PlantedIntervals;
 		const double PlantBandZ = GlobalFloorRefZ + 3.0;
-		// Persistent 2-cluster track memory for unlabeled VAT/custom-rig mode so single-stance Left->Right
-		// handovers (both in-place marching and striding walks) never cross-match opposite feet into a fake skate spike.
+		// Persistent 2-cluster track memory for unlabeled GPU-VAT pixel mode (where vertices lack indices),
+		// storing both current footprint position (TrackRelXY) and per-track strike-onset spot (TrackStrikeRelXY).
 		FVector2D TrackXY[2] = { FVector2D::ZeroVector, FVector2D::ZeroVector };
 		FVector2D TrackRelXY[2] = { FVector2D::ZeroVector, FVector2D::ZeroVector };
+		FVector2D TrackStrikeRelXY[2] = { FVector2D::ZeroVector, FVector2D::ZeroVector };
 		FVector2D PrevTrackRelStep[2] = { FVector2D::ZeroVector, FVector2D::ZeroVector };
 		bool bTrackValid[2] = { false, false };
 		bool bTrackRelValid[2] = { false, false };
+		bool bTrackStrikeRelValid[2] = { false, false };
 		bool bHasPrevTrackRelStep[2] = { false, false };
 		int32 PrevSingleTrackIdx = INDEX_NONE;
 		if (!Report.bUsedSkeletalFootBones && FootPhases.Num() > 0)
@@ -1109,7 +1142,9 @@ namespace ADO_NS
 				if (P0.bHasPelvis)
 				{
 					TrackRelXY[0] = TrackXY[0] - P0.PelvisXY;
+					TrackStrikeRelXY[0] = TrackRelXY[0];
 					bTrackRelValid[0] = true;
+					bTrackStrikeRelValid[0] = true;
 				}
 			}
 			if (P0.bHasRight)
@@ -1119,7 +1154,9 @@ namespace ADO_NS
 				if (P0.bHasPelvis)
 				{
 					TrackRelXY[1] = TrackXY[1] - P0.PelvisXY;
+					TrackStrikeRelXY[1] = TrackRelXY[1];
 					bTrackRelValid[1] = true;
+					bTrackStrikeRelValid[1] = true;
 				}
 			}
 			if (P0.bHasLeft && !P0.bHasRight) PrevSingleTrackIdx = 0;
@@ -1145,29 +1182,29 @@ namespace ADO_NS
 					PlantedIntervals.Add({ p, V });
 				}
 			}
-			else if (CurFP.bHasPrevLeftExact || CurFP.bHasPrevRightExact)
+			else if (CurFP.bUsedExactMeshContactTracking)
 			{
-				// Constant-topology unlabeled mesh/custom-rig mode: track the exact same footprint vertex indices
-				// back to phase p-1. Opposite-foot handovers (forward, marching, or sideways strafe) naturally have
-				// PrevExactPos.Z > PlantBandZ (that foot was lifted at p-1), while same-foot skating is measured exactly!
-				if (CurFP.bHasLeft && CurFP.bHasPrevLeftExact &&
-					CurFP.LeftPos.Z <= PlantBandZ && CurFP.PrevLeftExactPos.Z <= PlantBandZ)
+				// Constant-topology unlabeled mesh/custom-rig mode: measure horizontal slide strictly across the
+				// exact same vertex subset that remained within the ground-contact band on BOTH p-1 and p.
+				if (CurFP.bHasLeftSharedContact &&
+					CurFP.LeftSharedCurPos.Z <= PlantBandZ && CurFP.LeftSharedPrevPos.Z <= PlantBandZ)
 				{
-					const FVector2D V = (FVector2D(CurFP.LeftPos.X, CurFP.LeftPos.Y) - FVector2D(CurFP.PrevLeftExactPos.X, CurFP.PrevLeftExactPos.Y)) * InvDt;
+					const FVector2D V = (FVector2D(CurFP.LeftSharedCurPos.X, CurFP.LeftSharedCurPos.Y) -
+						FVector2D(CurFP.LeftSharedPrevPos.X, CurFP.LeftSharedPrevPos.Y)) * InvDt;
 					PlantedIntervals.Add({ p, V });
 				}
-				if (CurFP.bHasRight && CurFP.bHasPrevRightExact &&
-					CurFP.RightPos.Z <= PlantBandZ && CurFP.PrevRightExactPos.Z <= PlantBandZ)
+				if (CurFP.bHasRightSharedContact &&
+					CurFP.RightSharedCurPos.Z <= PlantBandZ && CurFP.RightSharedPrevPos.Z <= PlantBandZ)
 				{
-					const FVector2D V = (FVector2D(CurFP.RightPos.X, CurFP.RightPos.Y) - FVector2D(CurFP.PrevRightExactPos.X, CurFP.PrevRightExactPos.Y)) * InvDt;
+					const FVector2D V = (FVector2D(CurFP.RightSharedCurPos.X, CurFP.RightSharedCurPos.Y) -
+						FVector2D(CurFP.RightSharedPrevPos.X, CurFP.RightSharedPrevPos.Y)) * InvDt;
 					PlantedIntervals.Add({ p, V });
 				}
 			}
 			else
 			{
-				// Unlabeled 2-cluster footprint mode: establish temporal cluster identity across ALL extracted
-				// clusters BEFORE filtering by PlantBandZ so single-stance L(planted)+R(lifted) -> L(lifted)+R(planted)
-				// handovers never pair opposite feet together.
+				// Unlabeled 2-cluster footprint mode (GPU Depth VAT / LOD-transition fallback): establish temporal
+				// cluster identity across ALL extracted clusters BEFORE filtering by PlantBandZ.
 				TArray<FVector, TInlineAllocator<2>> PrevAll;
 				TArray<FVector, TInlineAllocator<2>> CurAll;
 				if (PrevFP.bHasLeft) PrevAll.Add(PrevFP.LeftPos);
@@ -1176,7 +1213,7 @@ namespace ADO_NS
 				if (CurFP.bHasRight) CurAll.Add(CurFP.RightPos);
 
 				auto ToXY = [](const FVector& V) { return FVector2D(V.X, V.Y); };
-				auto UpdateTrackState = [&](int32 TIdx, const FVector2D& NewXY, bool bRecordRelStepFromPrev)
+				auto UpdateTrackState = [&](int32 TIdx, const FVector2D& NewXY, bool bRecordRelStepFromPrev, bool bRecordStrikeOnset)
 				{
 					TrackXY[TIdx] = NewXY;
 					bTrackValid[TIdx] = true;
@@ -1198,6 +1235,11 @@ namespace ADO_NS
 						}
 						TrackRelXY[TIdx] = NewRel;
 						bTrackRelValid[TIdx] = true;
+						if (bRecordStrikeOnset || !bTrackStrikeRelValid[TIdx])
+						{
+							TrackStrikeRelXY[TIdx] = NewRel;
+							bTrackStrikeRelValid[TIdx] = true;
+						}
 					}
 					else
 					{
@@ -1227,13 +1269,13 @@ namespace ADO_NS
 					{
 						const bool bKeepTrackOrder = (FVector2D::Distance(TrackXY[0], M0) + FVector2D::Distance(TrackXY[1], M1)) <=
 							(FVector2D::Distance(TrackXY[0], M1) + FVector2D::Distance(TrackXY[1], M0));
-						UpdateTrackState(0, bKeepTrackOrder ? M0 : M1, /*bRecordRelStepFromPrev=*/true);
-						UpdateTrackState(1, bKeepTrackOrder ? M1 : M0, /*bRecordRelStepFromPrev=*/true);
+						UpdateTrackState(0, bKeepTrackOrder ? M0 : M1, /*bRecordRelStepFromPrev=*/true, /*bRecordStrikeOnset=*/false);
+						UpdateTrackState(1, bKeepTrackOrder ? M1 : M0, /*bRecordRelStepFromPrev=*/true, /*bRecordStrikeOnset=*/false);
 					}
 					else
 					{
-						UpdateTrackState(0, M0, /*bRecordRelStepFromPrev=*/false);
-						UpdateTrackState(1, M1, /*bRecordRelStepFromPrev=*/false);
+						UpdateTrackState(0, M0, /*bRecordRelStepFromPrev=*/false, /*bRecordStrikeOnset=*/true);
+						UpdateTrackState(1, M1, /*bRecordRelStepFromPrev=*/false, /*bRecordStrikeOnset=*/true);
 					}
 					PrevSingleTrackIdx = INDEX_NONE;
 				}
@@ -1248,18 +1290,20 @@ namespace ADO_NS
 					if (bTrackValid[0] && bTrackValid[1])
 					{
 						const int32 TIdx = (FVector2D::Distance(TrackXY[0], C0) <= FVector2D::Distance(TrackXY[1], C0)) ? 0 : 1;
-						UpdateTrackState(TIdx, C0, /*bRecordRelStepFromPrev=*/true);
+						UpdateTrackState(TIdx, C0, /*bRecordRelStepFromPrev=*/true, /*bRecordStrikeOnset=*/false);
 						PrevSingleTrackIdx = TIdx;
 					}
 					else
 					{
-						UpdateTrackState(0, C0, /*bRecordRelStepFromPrev=*/false);
+						UpdateTrackState(0, C0, /*bRecordRelStepFromPrev=*/false, /*bRecordStrikeOnset=*/true);
 						TrackXY[1] = ToXY(PrevAll[1 - BestPrev]);
 						bTrackValid[1] = true;
 						if (PrevFP.bHasPelvis)
 						{
 							TrackRelXY[1] = TrackXY[1] - PrevFP.PelvisXY;
+							TrackStrikeRelXY[1] = TrackRelXY[1];
 							bTrackRelValid[1] = true;
+							bTrackStrikeRelValid[1] = true;
 						}
 						bHasPrevTrackRelStep[1] = false;
 						PrevSingleTrackIdx = 0;
@@ -1275,15 +1319,17 @@ namespace ADO_NS
 					}
 					if (bTrackValid[0] && bTrackValid[1])
 					{
-						const bool bKeepOrder = (FVector2D::Distance(TrackXY[0], C0) + FVector2D::Distance(TrackXY[1], C1)) <=
-							(FVector2D::Distance(TrackXY[0], C1) + FVector2D::Distance(TrackXY[1], C0));
-						UpdateTrackState(0, bKeepOrder ? C0 : C1, /*bRecordRelStepFromPrev=*/true);
-						UpdateTrackState(1, bKeepOrder ? C1 : C0, /*bRecordRelStepFromPrev=*/true);
+						const int32 StanceTrack = (PrevSingleTrackIdx == 0 || PrevSingleTrackIdx == 1)
+							? PrevSingleTrackIdx
+							: ((FVector2D::Distance(TrackXY[0], P0) <= FVector2D::Distance(TrackXY[1], P0)) ? 0 : 1);
+						const int32 LandingTrack = 1 - StanceTrack;
+						UpdateTrackState(StanceTrack, ToXY(CurAll[BestCur]), /*bRecordRelStepFromPrev=*/true, /*bRecordStrikeOnset=*/false);
+						UpdateTrackState(LandingTrack, ToXY(CurAll[1 - BestCur]), /*bRecordRelStepFromPrev=*/false, /*bRecordStrikeOnset=*/true);
 					}
 					else
 					{
-						UpdateTrackState(0, C0, /*bRecordRelStepFromPrev=*/false);
-						UpdateTrackState(1, C1, /*bRecordRelStepFromPrev=*/false);
+						UpdateTrackState(0, C0, /*bRecordRelStepFromPrev=*/false, /*bRecordStrikeOnset=*/true);
+						UpdateTrackState(1, C1, /*bRecordRelStepFromPrev=*/false, /*bRecordStrikeOnset=*/true);
 					}
 					PrevSingleTrackIdx = INDEX_NONE;
 				}
@@ -1333,32 +1379,29 @@ namespace ADO_NS
 								else if (bHasPrevTrackRelStep[PrevTrack] &&
 									FVector2D::DotProduct(RelStep, PrevTrackRelStep[PrevTrack]) < 0.0)
 								{
-									// Case 2 (Striding / Strafing Left<->Right handover): reverses prior backward stance sweep
-									// (toe-off -> heel-strike). On forward/backward gaits (LatSep >= 6 cm), require lateral
-									// shift onto OtherTrack's side (rejecting same-foot forward/backward skate oscillations).
-									// On sideways strafing gaits where both feet are collinear along StrideDir (LatSep < 6 cm),
-									// detect a clean single-frame jump across the pelvis from trailing toe-off (+StrideDir)
-									// to leading heel-strike (-StrideDir).
-									const FVector2D StrideDir = PrevTrackRelStep[PrevTrack].GetSafeNormal();
-									if (!StrideDir.IsNearlyZero())
+									// Case 2 (Striding / Strafing Left<->Right handover): reverses prior backward stance
+									// sweep (toe-off -> heel-strike) AND explicitly matches OtherTrack — either landing
+									// within 8 cm of OtherTrack's recorded strike-onset spot (handles collinear sideways
+									// strafes as well as forward walks without blindly dropping same-foot reversals) OR
+									// shifting laterally onto OtherTrack's side on forward/backward gaits (LatSep >= 6 cm).
+									const double StrikeDist = bTrackStrikeRelValid[OtherTrack]
+										? FVector2D::Distance(CurRel, TrackStrikeRelXY[OtherTrack])
+										: 1e9;
+									if (StrikeDist <= 8.0 && StrikeDist < 0.50 * RelSameDist)
 									{
-										const FVector2D LatDir(-StrideDir.Y, StrideDir.X);
-										const double PrevLat = FVector2D::DotProduct(PrevRel, LatDir);
-										const double OtherLat = FVector2D::DotProduct(TrackRelXY[OtherTrack], LatDir);
-										const double CurLat = FVector2D::DotProduct(CurRel, LatDir);
-										const double LatSep = FMath::Abs(OtherLat - PrevLat);
-										if (LatSep >= 6.0)
+										bHandoverDetected = true;
+									}
+									else
+									{
+										const FVector2D StrideDir = PrevTrackRelStep[PrevTrack].GetSafeNormal();
+										if (!StrideDir.IsNearlyZero())
 										{
-											if (FMath::Abs(CurLat - OtherLat) <= 0.45 * LatSep)
-											{
-												bHandoverDetected = true;
-											}
-										}
-										else
-										{
-											const double PrevAlong = FVector2D::DotProduct(PrevRel, StrideDir);
-											const double CurAlong = FVector2D::DotProduct(CurRel, StrideDir);
-											if (PrevAlong > 4.0 && CurAlong < -4.0)
+											const FVector2D LatDir(-StrideDir.Y, StrideDir.X);
+											const double PrevLat = FVector2D::DotProduct(PrevRel, LatDir);
+											const double OtherLat = FVector2D::DotProduct(TrackRelXY[OtherTrack], LatDir);
+											const double CurLat = FVector2D::DotProduct(CurRel, LatDir);
+											const double LatSep = FMath::Abs(OtherLat - PrevLat);
+											if (LatSep >= 6.0 && FMath::Abs(CurLat - OtherLat) <= 0.45 * LatSep)
 											{
 												bHandoverDetected = true;
 											}
@@ -1375,18 +1418,18 @@ namespace ADO_NS
 						if (bHandoverDetected)
 						{
 							bOppositeFootHandover = true;
-							UpdateTrackState(OtherTrack, C0, /*bRecordRelStepFromPrev=*/false);
+							UpdateTrackState(OtherTrack, C0, /*bRecordRelStepFromPrev=*/false, /*bRecordStrikeOnset=*/true);
 							PrevSingleTrackIdx = OtherTrack;
 						}
 						else
 						{
-							UpdateTrackState(PrevTrack, C0, /*bRecordRelStepFromPrev=*/true);
+							UpdateTrackState(PrevTrack, C0, /*bRecordRelStepFromPrev=*/true, /*bRecordStrikeOnset=*/false);
 							PrevSingleTrackIdx = PrevTrack;
 						}
 					}
 					else
 					{
-						UpdateTrackState(0, C0, /*bRecordRelStepFromPrev=*/false);
+						UpdateTrackState(0, C0, /*bRecordRelStepFromPrev=*/false, /*bRecordStrikeOnset=*/true);
 						PrevSingleTrackIdx = 0;
 					}
 					if (!bOppositeFootHandover && PrevAll[0].Z <= PlantBandZ && CurAll[0].Z <= PlantBandZ)
