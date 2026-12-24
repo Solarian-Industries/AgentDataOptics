@@ -23,6 +23,9 @@
 #include "ADO/ADO_UmgHud.h"
 
 #include "Blueprint/UserWidget.h"
+#include "Blueprint/WidgetBlueprintGeneratedClass.h"
+#include "Blueprint/WidgetTree.h"
+#include "Components/PanelWidget.h"
 #include "Dom/JsonObject.h"
 #include "Editor.h"
 #include "Engine/Engine.h"
@@ -1812,7 +1815,111 @@ FADOUmgHudOpticsReport UAgentDataOpticsSubsystem::RunUmgWidgetDataOptics(
 
 	const int32 SafeW = FMath::Clamp(Width, 64, 7680);
 	const int32 SafeH = FMath::Clamp(Height, 64, 4320);
+#if WITH_EDITOR
+	// When auditing unconstructed Blueprint UUserWidgets outside a live PIE/game world with no OwningPlayer,
+	// enable design-time preview flags (WITHOUT ShowOutline) ONLY on uncached, non-EditorUtility Blueprint
+	// UUserWidgets (never plain C++ UWidgets, UEditorUtilityWidgets, or already-cached widgets) so TakeWidget()
+	// runs PreConstruct(true) and skips gameplay NativeConstruct()/NativeOnInitialized()/runtime delegates that
+	// dereference runtime PlayerControllers/Components (UserWidget.cpp:1244-1265). After TakeWidget(), re-apply
+	// each widget's authored runtime Visibility & IsEnabled onto its Slate widget because IsDesignTime() forces
+	// SynchronizeProperties() to show Hidden/Collapsed widgets (Widget.cpp:1310-1313, 1469-1474).
+	TArray<TWeakObjectPtr<UUserWidget>> FlaggedBlueprintWidgets;
+	{
+		const UWorld* RootWorld = TargetWidget->GetWorld();
+		const bool bRootInGameWorld = (RootWorld != nullptr) && RootWorld->IsGameWorld();
+		if (!bRootInGameWorld)
+		{
+			TSet<UWidget*> Visited;
+			TArray<UWidget*> Queue;
+			Queue.Add(TargetWidget);
+			while (Queue.Num() > 0)
+			{
+				UWidget* Cur = Queue.Pop(EAllowShrinking::No);
+				if (!IsValid(Cur) || Visited.Contains(Cur)) continue;
+				Visited.Add(Cur);
+				if (Cur->GetCachedWidget().IsValid()) continue;
+
+				if (UUserWidget* UW = Cast<UUserWidget>(Cur))
+				{
+					const UWorld* WWorld = UW->GetWorld();
+					const bool bInGame = (WWorld != nullptr) && WWorld->IsGameWorld();
+					const bool bIsBpUserWidget = (Cast<UWidgetBlueprintGeneratedClass>(UW->GetClass()) != nullptr);
+					if (bIsBpUserWidget && !UW->IsEditorUtility() && !bInGame &&
+						UW->GetOwningPlayer() == nullptr && !UW->IsDesignTime())
+					{
+						UW->SetDesignerFlags(EWidgetDesignFlags::Designing | EWidgetDesignFlags::ExecutePreConstruct);
+						FlaggedBlueprintWidgets.Add(UW);
+					}
+					continue;
+				}
+				if (UPanelWidget* Panel = Cast<UPanelWidget>(Cur))
+				{
+					const int32 ChildCount = Panel->GetChildrenCount();
+					for (int32 ci = 0; ci < ChildCount; ++ci)
+					{
+						if (UWidget* Child = Panel->GetChildAt(ci))
+						{
+							Queue.Add(Child);
+						}
+					}
+				}
+			}
+		}
+	}
+#endif
 	TSharedRef<SWidget> SlateWidget = TargetWidget->TakeWidget();
+#if WITH_EDITOR
+	if (FlaggedBlueprintWidgets.Num() > 0)
+	{
+		TSet<UWidget*> RestoredWidgets;
+		TArray<UUserWidget*> TreeQueue;
+		for (const TWeakObjectPtr<UUserWidget>& WeakUW : FlaggedBlueprintWidgets)
+		{
+			if (UUserWidget* UW = WeakUW.Get(); IsValid(UW))
+			{
+				TreeQueue.Add(UW);
+			}
+		}
+		auto RestoreRuntimeVisAndEnabled = [&](UWidget* W)
+		{
+			if (!IsValid(W) || RestoredWidgets.Contains(W)) return;
+			RestoredWidgets.Add(W);
+			const EVisibility RuntimeVis = UWidget::ConvertSerializedVisibilityToRuntime(W->GetVisibility());
+			const bool bRuntimeEnabled = W->GetIsEnabled();
+			TSharedPtr<SWidget> Cached = W->GetCachedWidget();
+			if (Cached.IsValid())
+			{
+				Cached->SetVisibility(RuntimeVis);
+				Cached->SetEnabled(bRuntimeEnabled);
+			}
+			// UPanelWidget::RebuildDesignWidget wraps children in CreateDesignerOutline (SOverlay with Visible),
+			// which sits in parent SBoxPanel slots; restore visibility/enabled on the outer wrapper too so
+			// Collapsed panels release their Fill/padding layout space.
+			if (TSharedPtr<SWidget> Wrapped = W->GetCachedWrappedWidget(); Wrapped.IsValid() && Wrapped != Cached)
+			{
+				Wrapped->SetVisibility(RuntimeVis);
+				Wrapped->SetEnabled(bRuntimeEnabled);
+			}
+		};
+		while (TreeQueue.Num() > 0)
+		{
+			UUserWidget* UW = TreeQueue.Pop(EAllowShrinking::No);
+			if (!IsValid(UW)) continue;
+			RestoreRuntimeVisAndEnabled(UW);
+			if (UW->WidgetTree)
+			{
+				UW->WidgetTree->ForEachWidget([&](UWidget* Child)
+				{
+					RestoreRuntimeVisAndEnabled(Child);
+					if (UUserWidget* NestedUW = Cast<UUserWidget>(Child); IsValid(NestedUW) && NestedUW != UW)
+					{
+						TreeQueue.Add(NestedUW);
+					}
+				});
+			}
+		}
+	}
+#endif
 
 	// FWidgetRenderer(true) applies sRGB gamma in SlateElementPixelShader.usf (SOURCE_IN_LINEAR_SPACE==1).
 	// Create a UNORM render target (bInForceLinearGamma=true -> UTextureRenderTarget2D::IsSRGB()==false)

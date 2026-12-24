@@ -440,7 +440,53 @@ namespace ADO_NS
 				MinValidDepth = FMath::Min(MinValidDepth, static_cast<double>(D.R));
 			}
 		}
-		const double MaxFgDepth = (MinValidDepth < 1.0e11) ? (MinValidDepth + 800.0) : 1000.0;
+		// Scale foreground depth acceptance window from actual TargetGeom span when present so large
+		// architectural/environment/destructible meshes (> 8m deep) never clip their far half as background.
+		double MaxObjDepthExtentCm = 800.0;
+		if (TargetGeom && TargetGeom->WorldPositions.Num() > 0)
+		{
+			FBox GeomBounds(ForceInit);
+			for (int32 vi = 0; vi < TargetGeom->WorldPositions.Num(); ++vi)
+			{
+				if (TargetGeom->ValidSectionVertexMask.IsValidIndex(vi) && !TargetGeom->ValidSectionVertexMask[vi]) continue;
+				const FVector& WP = TargetGeom->WorldPositions[vi];
+				if (!WP.ContainsNaN())
+				{
+					GeomBounds += WP;
+				}
+			}
+			if (GeomBounds.IsValid)
+			{
+				MaxObjDepthExtentCm = FMath::Max(MaxObjDepthExtentCm, GeomBounds.GetSize().Size() * 1.5);
+			}
+		}
+		const double MaxFgDepth = (MinValidDepth < 1.0e11)
+			? FMath::Min(MinValidDepth + MaxObjDepthExtentCm, static_cast<double>(DepthCeiling))
+			: 1000.0;
+
+		// Derive Panel 4's depth-relief upper bound from the foreground P95 depth span (flooring at 180 mm to
+		// preserve calibrated millimeter parity on small anatomical/garment ROIs while preventing large
+		// multi-meter buildings, columns, and props from saturating solid hot magenta).
+		float AutoReliefMaxMm = 180.0f;
+		if (!OptionalPerVertExcursionMm && MinValidDepth < 1.0e11)
+		{
+			TArray<float> FgReliefMm;
+			FgReliefMm.Reserve(FMath::Min(PanelW * PanelH, 65536));
+			for (const FLinearColor& D : Aov.DepthPixels)
+			{
+				if (FMath::IsFinite(D.R) && D.R > 0.5f && D.R < MaxFgDepth)
+				{
+					FgReliefMm.Add(static_cast<float>(FMath::Max(0.0, (static_cast<double>(D.R) - MinValidDepth) * 10.0)));
+				}
+			}
+			if (FgReliefMm.Num() > 0)
+			{
+				FgReliefMm.Sort();
+				const int32 P95Idx = static_cast<int32>(FMath::Clamp<int64>((static_cast<int64>(FgReliefMm.Num()) * 95) / 100, 0, FgReliefMm.Num() - 1));
+				const float ReliefCeilingMm = FMath::Max(15000.0f, static_cast<float>(MaxObjDepthExtentCm * 10.0));
+				AutoReliefMaxMm = FMath::Clamp(FgReliefMm[P95Idx] * 1.05f, 180.0f, ReliefCeilingMm);
+			}
+		}
 
 		const int32 OffX[4] = { Pad, Pad * 2 + PanelW, Pad * 3 + PanelW * 2, Pad * 4 + PanelW * 3 };
 		const TCHAR* Titles[4] = {
@@ -497,7 +543,7 @@ namespace ADO_NS
 					C3 = FColor(44, 185, 108, 255);
 
 					const float ReliefMm = static_cast<float>(FMath::Max(0.0, (static_cast<double>(DepthCm) - MinValidDepth) * 10.0));
-					C4 = ColorFromMillimetersRamp(ReliefMm, 180.0f);
+					C4 = ColorFromMillimetersRamp(ReliefMm, AutoReliefMaxMm);
 				}
 
 				const bool bHoverPx = OptionalHoverMaskPixels && OptionalHoverMaskPixels->IsValidIndex(PIdx) && (*OptionalHoverMaskPixels)[PIdx];

@@ -34,6 +34,7 @@ public class AgentDataOpticsEditor : ModuleRules
 			"StaticMeshDescription",
 			"SkeletalMeshDescription",
 			"AnimationCore",
+			"ImageCore",
 			"Json",
 			"JsonUtilities"
 		});

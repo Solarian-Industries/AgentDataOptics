@@ -199,6 +199,72 @@ namespace ADO_NS
 					const float RelLap = LapMag / (C + 0.05f);
 					if (RelLap < 0.04f) continue;
 
+					// Exclude decorative thin (1-2 px) long straight horizontal/vertical hairline separator rules
+					// (e.g. subtle full-width button/menu dividers drawn over a uniform backing) from internal text
+					// contrast sampling so crisp high-contrast menus (like white text on black separated by a 1 px
+					// grey rule) do not false-fail HUD_LOW_INTERNAL_TEXT_CONTRAST, while still enforcing WCAG 2.1
+					// SC 1.4.11 (>= 3:1) on filled low-contrast UI blocks/slots/buttons and short text strokes.
+					{
+						const float Gx = LRight - LLeft;
+						const float Gy = LDown - LUp;
+						const float HorizLap = FMath::Abs(2.0f * C - LLeft - LRight);
+						const float VertLap = FMath::Abs(2.0f * C - LUp - LDown);
+						// A horizontal hairline has strong vertical curvature (VertLap > HorizLap) and horizontal tangent (1,0)
+						const bool bHorizRule = (VertLap > HorizLap) || (VertLap == HorizLap && FMath::Abs(Gy) >= FMath::Abs(Gx));
+						const int32 Tx = bHorizRule ? 1 : 0;
+						const int32 Ty = bHorizRule ? 0 : 1;
+						const int32 Nx = -Ty;
+						const int32 Ny = Tx;
+
+						const int32 Pos4X = x + Nx * 4;
+						const int32 Pos4Y = y + Ny * 4;
+						const int32 Neg4X = x - Nx * 4;
+						const int32 Neg4Y = y - Ny * 4;
+						if (Pos4X >= 0 && Pos4X < Width && Pos4Y >= 0 && Pos4Y < Height &&
+							Neg4X >= 0 && Neg4X < Width && Neg4Y >= 0 && Neg4Y < Height)
+						{
+							const float LPos4 = PixLumStraight[Pos4Y * Width + Pos4X];
+							const float LNeg4 = PixLumStraight[Neg4Y * Width + Neg4X];
+							// Scale tolerances relative to the local 3x3 edge step so dark-mode UIs (where linear
+							// luminance compresses sRGB 0..43 into [0.000, 0.025]) never swallow illegible dark-on-dark
+							// text strokes or filled low-contrast UI cards/slots.
+							const float EdgeDelta = FMath::Max(0.0f, Max3 - Min3);
+							const float BackingTol = FMath::Min(0.02f, EdgeDelta * 0.25f);
+							const float RunTol = FMath::Min(0.01f, EdgeDelta * 0.25f);
+							// Same uniform backing on BOTH sides at +/-4 px proves a thin (1-3 px) hairline rule
+							// rather than the edge of a filled UI card/slot/block.
+							if (LPos4 >= 0.0f && LNeg4 >= 0.0f && FMath::Abs(LPos4 - LNeg4) <= BackingTol)
+							{
+								const float LNextN = PixLumStraight[(y + Ny) * Width + (x + Nx)];
+								const float LPrevN = PixLumStraight[(y - Ny) * Width + (x - Nx)];
+								const int32 AxisLen = bHorizRule ? Width : Height;
+								const int32 MinDividerRulePx = FMath::Max(200, AxisLen / 4);
+								int32 StraightRun = 1;
+								for (int32 Sign : { -1, 1 })
+								{
+									for (int32 ts = 1; ts < MinDividerRulePx && StraightRun < MinDividerRulePx; ++ts)
+									{
+										const int32 Rx = x + Tx * Sign * ts;
+										const int32 Ry = y + Ty * Sign * ts;
+										if (Rx < 1 || Rx >= Width - 1 || Ry < 1 || Ry >= Height - 1) break;
+										const float RL = PixLumStraight[Ry * Width + Rx];
+										const float RNext = PixLumStraight[(Ry + Ny) * Width + (Rx + Nx)];
+										const float RPrev = PixLumStraight[(Ry - Ny) * Width + (Rx - Nx)];
+										if (RL < 0.0f || RNext < 0.0f || RPrev < 0.0f ||
+											FMath::Abs(RL - C) > RunTol ||
+											FMath::Abs(RNext - LNextN) > RunTol ||
+											FMath::Abs(RPrev - LPrevN) > RunTol)
+										{
+											break;
+										}
+										++StraightRun;
+									}
+								}
+								if (StraightRun >= MinDividerRulePx) continue;
+							}
+						}
+					}
+
 					bool bAllValid7 = true;
 					bool bHasOpaque7 = false;
 					bool bHasTranslucent7 = false;
@@ -413,56 +479,70 @@ namespace ADO_NS
 
 		if (!OptionalDiagnosticStripPngPath.IsEmpty())
 		{
-			TArray<FColor> Canvas;
-			Canvas.SetNum(TotalPixels);
-			for (int32 y = 0; y < Height; ++y)
+			const int32 HeaderScale = FMath::Clamp(Width / 960, 1, 3);
+			const int32 BannerH = 12 + 7 * HeaderScale + 8;
+			const int64 OutH64 = static_cast<int64>(Height) + static_cast<int64>(BannerH);
+			const int64 OutPixels64 = static_cast<int64>(Width) * OutH64;
+			if (OutH64 > 0 && OutH64 <= INT32_MAX && OutPixels64 > 0 && OutPixels64 <= MaxSafeHudPixels)
 			{
-				for (int32 x = 0; x < Width; ++x)
+				const int32 OutH = static_cast<int32>(OutH64);
+				TArray<FColor> Canvas;
+				Canvas.Init(FColor(14, 16, 22, 255), static_cast<int32>(OutPixels64));
+				for (int32 y = 0; y < Height; ++y)
 				{
-					const int32 Idx = y * Width + x;
-					const FColor& Px = RgbaPixels[Idx];
-					const bool bOuter = Report.bIsUltrawideCanvas && (x < SafeMinX || x >= SafeMaxX);
-					const FColor Bg = bOuter ? FColor(42, 16, 22, 255) : FColor(26, 28, 34, 255);
-					const float A = static_cast<float>(Px.A) / 255.0f;
-					FColor Out;
-					if (bPremultipliedAlpha)
+					for (int32 x = 0; x < Width; ++x)
 					{
-						Out = FColor(
-							static_cast<uint8>(FMath::Clamp(Px.R + Bg.R * (1.0f - A), 0.0f, 255.0f)),
-							static_cast<uint8>(FMath::Clamp(Px.G + Bg.G * (1.0f - A), 0.0f, 255.0f)),
-							static_cast<uint8>(FMath::Clamp(Px.B + Bg.B * (1.0f - A), 0.0f, 255.0f)),
-							255);
+						const int32 Idx = y * Width + x;
+						const FColor& Px = RgbaPixels[Idx];
+						const bool bOuter = Report.bIsUltrawideCanvas && (x < SafeMinX || x >= SafeMaxX);
+						const FColor Bg = bOuter ? FColor(42, 16, 22, 255) : FColor(26, 28, 34, 255);
+						const float A = static_cast<float>(Px.A) / 255.0f;
+						FColor Out;
+						if (bPremultipliedAlpha)
+						{
+							Out = FColor(
+								static_cast<uint8>(FMath::Clamp(Px.R + Bg.R * (1.0f - A), 0.0f, 255.0f)),
+								static_cast<uint8>(FMath::Clamp(Px.G + Bg.G * (1.0f - A), 0.0f, 255.0f)),
+								static_cast<uint8>(FMath::Clamp(Px.B + Bg.B * (1.0f - A), 0.0f, 255.0f)),
+								255);
+						}
+						else
+						{
+							Out = FColor(
+								static_cast<uint8>(FMath::Clamp(Px.R * A + Bg.R * (1.0f - A), 0.0f, 255.0f)),
+								static_cast<uint8>(FMath::Clamp(Px.G * A + Bg.G * (1.0f - A), 0.0f, 255.0f)),
+								static_cast<uint8>(FMath::Clamp(Px.B * A + Bg.B * (1.0f - A), 0.0f, 255.0f)),
+								255);
+						}
+						if (bOuter && Px.A >= 20)
+						{
+							// Alpha-tint outer-wing leak pixels with magenta instead of solid opaque fill so the
+							// actual leaked widgets remain visually identifiable inside the diagnostic strip.
+							Out = FColor(
+								static_cast<uint8>(FMath::Clamp(Out.R * 0.45f + 255.0f * 0.55f, 0.0f, 255.0f)),
+								static_cast<uint8>(FMath::Clamp(Out.G * 0.45f + 40.0f * 0.55f, 0.0f, 255.0f)),
+								static_cast<uint8>(FMath::Clamp(Out.B * 0.45f + 190.0f * 0.55f, 0.0f, 255.0f)),
+								255);
+						}
+						Canvas[(y + BannerH) * Width + x] = Out;
 					}
-					else
-					{
-						Out = FColor(
-							static_cast<uint8>(FMath::Clamp(Px.R * A + Bg.R * (1.0f - A), 0.0f, 255.0f)),
-							static_cast<uint8>(FMath::Clamp(Px.G * A + Bg.G * (1.0f - A), 0.0f, 255.0f)),
-							static_cast<uint8>(FMath::Clamp(Px.B * A + Bg.B * (1.0f - A), 0.0f, 255.0f)),
-							255);
-					}
-					if (bOuter && Px.A >= 20)
-					{
-						Out = FColor(255, 50, 190, 255); // highlight outer-wing leak pixels in magenta
-					}
-					Canvas[Idx] = Out;
 				}
-			}
-			if (Report.bIsUltrawideCanvas)
-			{
-				DrawRectOutline(Canvas, Width, Height, SafeMinX, 2, FMath::Max(SafeMinX + 1, SafeMaxX - 1), Height - 3, FColor(60, 225, 115, 255), 2);
-			}
-			DrawBitmapText(
-				Canvas, Width, Height,
-				FString::Printf(TEXT("UMG HUD OPTICS: %s | %dX%d (%.2f:1) | LEAK=%.2f%% | SNOW=%.1f:1 DUNG=%.1f:1"),
-					Report.bPassed ? TEXT("PASS") : *Report.FailureCode,
-					Width, Height, Report.AspectRatio, Report.OuterWingLeakRatio * 100.0f,
-					Report.MeanWcagContrastOnSnow, Report.MeanWcagContrastOnDungeon),
-				10, 10, Report.bPassed ? FColor(60, 225, 115, 255) : FColor(255, 75, 75, 255), 1);
+				if (Report.bIsUltrawideCanvas)
+				{
+					DrawRectOutline(Canvas, Width, OutH, SafeMinX, BannerH + 2, FMath::Max(SafeMinX + 1, SafeMaxX - 1), OutH - 3, FColor(60, 225, 115, 255), 2);
+				}
+				DrawBitmapText(
+					Canvas, Width, OutH,
+					FString::Printf(TEXT("UMG HUD OPTICS: %s | %dX%d (%.2f:1) | LEAK=%.2f%% | SNOW=%.1f:1 DUNG=%.1f:1"),
+						Report.bPassed ? TEXT("PASS") : *Report.FailureCode,
+						Width, Height, Report.AspectRatio, Report.OuterWingLeakRatio * 100.0f,
+						Report.MeanWcagContrastOnSnow, Report.MeanWcagContrastOnDungeon),
+					10, 10, Report.bPassed ? FColor(60, 225, 115, 255) : FColor(255, 75, 75, 255), HeaderScale);
 
-			if (SaveColorBufferToPng(OptionalDiagnosticStripPngPath, Width, Height, Canvas))
-			{
-				Report.DiagnosticStripPngPath = FPaths::ConvertRelativePathToFull(OptionalDiagnosticStripPngPath);
+				if (SaveColorBufferToPng(OptionalDiagnosticStripPngPath, Width, OutH, Canvas))
+				{
+					Report.DiagnosticStripPngPath = FPaths::ConvertRelativePathToFull(OptionalDiagnosticStripPngPath);
+				}
 			}
 		}
 

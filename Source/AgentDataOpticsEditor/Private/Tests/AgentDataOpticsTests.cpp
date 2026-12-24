@@ -56,6 +56,8 @@
 #include "GameFramework/Actor.h"
 #include "HAL/FileManager.h"
 #include "HAL/IConsoleManager.h"
+#include "ImageCore.h"
+#include "ImageUtils.h"
 #include "Interfaces/IPluginManager.h"
 #include "MaterialCachedData.h"
 #include "Materials/Material.h"
@@ -6126,6 +6128,156 @@ bool FADORealAssetFixesChildActorsTreadmillTest::RunTest(const FString& Paramete
 		const ADO_NS::FBaseColorStats VertStats = ADO_NS::EvaluateBaseColorAndHdrOptics(BaseCol, HdrCol, IsFg, W, H, nullptr);
 		TestTrue(FString::Printf(TEXT("Vertical neutral-grey grid bands produce non-zero CheckerboardScore (%.3f)"), VertStats.CheckerboardScore),
 			VertStats.CheckerboardScore > 0.42f && VertStats.bFallbackDetected);
+	}
+
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+	FADORealAssetFixesWave2Test,
+	"AgentDataOptics.RealAssetFixes.Wave2UmgAndAdaptiveRelief",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FADORealAssetFixesWave2Test::RunTest(const FString& Parameters)
+{
+	// 1. UMG dark-mode menu UI: long thin (1 px, >= 200 px) hairline separator rules (#484848 on #101010)
+	//    must NOT false-fail HUD_LOW_INTERNAL_TEXT_CONTRAST when foreground text is crisp white (#FFFFFF);
+	//    replacing text with illegible #34363A strokes MUST still fail!
+	{
+		constexpr int32 W = 320;
+		constexpr int32 H = 180;
+		auto BuildDarkMenu = [&](FColor TextColor) -> TArray<FColor>
+		{
+			TArray<FColor> Px;
+			Px.Init(FColor(16, 16, 16, 255), W * H);
+			// Full-width 240 px thin 1 px hairline divider rule (#484848) separating menu buttons
+			for (int32 x = 40; x < 280; ++x)
+			{
+				Px[76 * W + x] = FColor(72, 72, 72, 255);
+				Px[132 * W + x] = FColor(72, 72, 72, 255);
+			}
+			// Foreground text strokes (3 px tall x 40 px wide bars inside dark panel)
+			for (int32 Row = 0; Row < 3; ++Row)
+			{
+				const int32 Y0 = 88 + Row * 14;
+				for (int32 dy = 0; dy < 3; ++dy)
+				{
+					for (int32 x = 110; x < 150; ++x)
+					{
+						Px[(Y0 + dy) * W + x] = TextColor;
+					}
+				}
+			}
+			return Px;
+		};
+
+		const ADO_NS::FUmgHudOpticsReport CleanDarkRep = ADO_NS::RunUmgHudBufferDataOptics(
+			BuildDarkMenu(FColor(255, 255, 255, 255)), W, H, nullptr, 0.005f, 3.0f, 2.0f, TEXT(""), false);
+		TestTrue(FString::Printf(TEXT("Dark-mode menu with 240px 1px hairline dividers + white text PASSES (%s)"), *CleanDarkRep.SummaryLog),
+			CleanDarkRep.bPassed);
+		TestTrue(FString::Printf(TEXT("White text P10 contrast >= 10.0 (actual=%.2f)"), CleanDarkRep.InternalTextWcagContrastP10),
+			CleanDarkRep.InternalTextWcagContrastP10 >= 10.0f);
+
+		const ADO_NS::FUmgHudOpticsReport BadDarkRep = ADO_NS::RunUmgHudBufferDataOptics(
+			BuildDarkMenu(FColor(52, 54, 58, 255)), W, H, nullptr, 0.005f, 3.0f, 2.0f, TEXT(""), false);
+		TestFalse(FString::Printf(TEXT("Same dark-mode UI with illegible #34363A text FAILS (%s)"), *BadDarkRep.SummaryLog),
+			BadDarkRep.bPassed);
+		TestEqual(TEXT("Illegible text FailureCode is HUD_LOW_INTERNAL_TEXT_CONTRAST"),
+			BadDarkRep.FailureCode, FString(TEXT("HUD_LOW_INTERNAL_TEXT_CONTRAST")));
+
+		// Adversarial regression (Finding #1): ultra-dark #202020 illegible text on #101010 (linear diff 0.009 < 0.01)
+		// AND a large 240x80 filled #2A2A2A card on #101010 (WCAG 1.35:1) must BOTH fail HUD_LOW_INTERNAL_TEXT_CONTRAST!
+		const ADO_NS::FUmgHudOpticsReport UltraDarkTextRep = ADO_NS::RunUmgHudBufferDataOptics(
+			BuildDarkMenu(FColor(32, 32, 32, 255)), W, H, nullptr, 0.005f, 3.0f, 2.0f, TEXT(""), false);
+		TestFalse(FString::Printf(TEXT("Ultra-dark #202020 text on #101010 FAILS (%s)"), *UltraDarkTextRep.SummaryLog),
+			UltraDarkTextRep.bPassed);
+		TestEqual(TEXT("Ultra-dark text FailureCode is HUD_LOW_INTERNAL_TEXT_CONTRAST"),
+			UltraDarkTextRep.FailureCode, FString(TEXT("HUD_LOW_INTERNAL_TEXT_CONTRAST")));
+
+		TArray<FColor> DarkCardPx;
+		DarkCardPx.Init(FColor(16, 16, 16, 255), W * H);
+		for (int32 y = 50; y < 130; ++y)
+		{
+			for (int32 x = 40; x < 280; ++x)
+			{
+				DarkCardPx[y * W + x] = FColor(42, 42, 42, 255);
+			}
+		}
+		const ADO_NS::FUmgHudOpticsReport DarkCardRep = ADO_NS::RunUmgHudBufferDataOptics(
+			DarkCardPx, W, H, nullptr, 0.005f, 3.0f, 2.0f, TEXT(""), false);
+		TestFalse(FString::Printf(TEXT("240x80 filled #2A2A2A dark card on #101010 FAILS WCAG 1.4.11 (%s)"), *DarkCardRep.SummaryLog),
+			DarkCardRep.bPassed);
+		TestEqual(TEXT("Dark filled card FailureCode is HUD_LOW_INTERNAL_TEXT_CONTRAST"),
+			DarkCardRep.FailureCode, FString(TEXT("HUD_LOW_INTERNAL_TEXT_CONTRAST")));
+	}
+
+	// 2. ComposeDiagnosticStripPng adaptive Panel 4 relief & >8m depth window (no solid magenta saturation or far-half clip)
+	{
+		constexpr int32 Res = 128;
+		ADO_NS::FAovFrame Aov;
+		Aov.Width = Res;
+		Aov.Height = Res;
+		Aov.FovDeg = 35.0f;
+		Aov.CamLoc = FVector::ZeroVector;
+		Aov.CamRot = FRotator::ZeroRotator;
+		Aov.DepthPixels.Init(FLinearColor(1.0e6f, 0.0f, 0.0f, 1.0f), Res * Res);
+		Aov.NormalPixels.Init(FLinearColor(0.0f, 0.0f, 1.0f, 1.0f), Res * Res);
+		Aov.BaseColorPixels.Init(FLinearColor(0.3f, 0.3f, 0.3f, 1.0f), Res * Res);
+
+		// Simulate a 10 m deep architectural mesh spanning depth 400 cm .. 1400 cm across center columns
+		for (int32 y = 24; y < 104; ++y)
+		{
+			for (int32 x = 24; x < 104; ++x)
+			{
+				const float T = static_cast<float>(x - 24) / 79.0f;
+				Aov.DepthPixels[y * Res + x] = FLinearColor(400.0f + T * 1000.0f, 0.0f, 0.0f, 1.0f);
+			}
+		}
+
+		ADO_NS::FActualGpuMeshReadbackData BigGeom;
+		BigGeom.WorldPositions = { FVector(400.0, -500.0, -500.0), FVector(1400.0, 500.0, 500.0) };
+
+		const FString OutPng = FPaths::Combine(FPaths::ProjectSavedDir(), TEXT("ADO_Tests"), TEXT("Wave2_AdaptiveRelief_10m.png"));
+		ADOTestHelpers::CleanTestFile(OutPng);
+		ON_SCOPE_EXIT { ADOTestHelpers::CleanTestFile(OutPng); };
+		const bool bWrote = ADO_NS::ComposeDiagnosticStripPng(OutPng, Aov, &BigGeom, nullptr, nullptr, nullptr, nullptr, false, TEXT("ADAPTIVE RELIEF 10M"));
+		TestTrue(TEXT("ComposeDiagnosticStripPng writes 10m architectural strip"), bWrote && FPaths::FileExists(OutPng));
+
+		FImage Img;
+		TestTrue(TEXT("Load generated 10m strip PNG"), FImageUtils::LoadImage(*OutPng, Img));
+		const int32 Pad = 4;
+		const int32 HeaderH = 26;
+		const int32 Panel4OffX = Pad * 4 + Res * 3;
+		if (Img.SizeX >= Panel4OffX + 104 && Img.SizeY >= HeaderH + 104)
+		{
+			Img.ChangeFormat(ERawImageFormat::BGRA8, EGammaSpace::sRGB);
+			const int64 RequiredBytes = static_cast<int64>(Img.SizeX) * static_cast<int64>(Img.SizeY) * static_cast<int64>(sizeof(FColor));
+			TestTrue(TEXT("Decoded 10m strip RawData matches dimensions"), Img.RawData.Num() >= RequiredBytes);
+			if (Img.RawData.Num() >= RequiredBytes)
+			{
+				const FColor* Px = reinterpret_cast<const FColor*>(Img.RawData.GetData());
+				int32 NonBgCount = 0;
+				int32 SaturatedMagentaCount = 0;
+				for (int32 y = 24; y < 104; ++y)
+				{
+					for (int32 x = 24; x < 104; ++x)
+					{
+						const FColor& C = Px[(HeaderH + y) * Img.SizeX + (Panel4OffX + x)];
+						if (C.R != 24 || C.G != 27 || C.B != 34)
+						{
+							++NonBgCount;
+							if (C.R >= 250 && C.G <= 60 && C.B >= 140)
+							{
+								++SaturatedMagentaCount;
+							}
+						}
+					}
+				}
+				TestEqual(TEXT("All 80x80=6400 foreground pixels across 10m depth rendered (zero >8m far-half clipping)"), NonBgCount, 6400);
+				TestTrue(FString::Printf(TEXT("Panel 4 adaptive relief avoids magenta saturation (%d / %d max-magenta pixels)"), SaturatedMagentaCount, NonBgCount),
+					SaturatedMagentaCount < NonBgCount / 4);
+			}
+		}
 	}
 
 	return true;

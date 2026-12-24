@@ -179,6 +179,13 @@ namespace ADO_NS
 		const float Dist = (Span * 0.90f) / FMath::Max(FMath::Tan(FMath::DegreesToRadians(FovDeg * 0.5f)), 0.1f);
 		const FVector CamLoc = Center + FVector(Dist * 0.55, Dist * 0.85, Span * 0.35);
 		const FRotator CamRot = (Center - CamLoc).Rotation();
+		if (TransientScene.IsValid())
+		{
+			// Orient FPreviewScene's directional key light to illuminate the camera-facing front (default preview light
+			// rotation (-40, -67.5, 0) shines toward +X,-Y,-Z, grazing/backlighting CamLoc at Center+(+0.55,+0.85,+0.35)).
+			TransientScene->SetLightDirection(FRotator(-35.0f, static_cast<float>(CamRot.Yaw) + 25.0f, 0.0f));
+			TransientScene->SetSkyBrightness(1.2f);
+		}
 
 		TWeakObjectPtr<UGeometryCollectionComponent> WeakGCComp(GCComp);
 		TWeakObjectPtr<UWorld> WeakEvalWorld(EvalWorld);
