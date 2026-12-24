@@ -401,6 +401,8 @@ namespace ADO_NS
 
 					FVector CamLoc1 = CamLoc;
 					FRotator CamRot1 = CamRot;
+					FVector CamTarget1 = Center;
+					float FrameSpan1 = SafeSpan;
 
 					// Advance to mid-life (~0.33s) for VfxAov1 so looping fountains & expanding emitters show clear motion and bounds growth
 					if (bIsNiagaraLike)
@@ -448,6 +450,8 @@ namespace ADO_NS
 									{
 										CamLoc1 = MidCenter + FVector(0.0, MidSafeSpan * 1.9, MidSafeSpan * 0.25);
 										CamRot1 = (MidCenter - CamLoc1).Rotation();
+										CamTarget1 = MidCenter;
+										FrameSpan1 = MidSafeSpan;
 										bReframedMidLife = true;
 									}
 								}
@@ -501,6 +505,155 @@ namespace ADO_NS
 							}
 						}
 					}
+
+					// Adaptive Data-Optics Auto-Framing: production GPU Niagara systems commonly author wide
+					// FixedBounds (e.g. +/-1000..1500 cm to prevent frustum culling) around small 50-200 cm effects,
+					// pushing the initial camera 30-110 m away until active particles shrink to a tiny speck or 0 px.
+					// Measure the actual screen-space footprint of differential pixels and re-capture at the derived
+					// world diameter (or close hero range when 0 px at distant bounds) without altering BoundsSpanCm.
+					if (bGot0 && bGot1 && WeakVfxComp.IsValid() && FrameSpan1 > 400.0f && VfxAov1.HdrColorPixels.Num() == SafeRes * SafeRes)
+					{
+						const TArray<FLinearColor>& CurBg = bReframedMidLife ? BgAov1.HdrColorPixels : BgAov.HdrColorPixels;
+						const bool bScanMidNext = bReframedMidLife && (VfxAov1Next.HdrColorPixels.Num() == SafeRes * SafeRes);
+						if (CurBg.Num() == SafeRes * SafeRes)
+						{
+							int32 MidActiveCnt = 0;
+							int32 LatestFrameActiveCnt = 0;
+							bool bMidHasNan = false;
+							int32 MinX = SafeRes, MaxX = -1, MinY = SafeRes, MaxY = -1;
+							for (int32 Py = 0; Py < SafeRes; ++Py)
+							{
+								for (int32 Px = 0; Px < SafeRes; ++Px)
+								{
+									const int32 Idx = Py * SafeRes + Px;
+									const FLinearColor& C = VfxAov1.HdrColorPixels[Idx];
+									const FLinearColor& B = CurBg[Idx];
+									const bool bCFin = FMath::IsFinite(C.R) && FMath::IsFinite(C.G) && FMath::IsFinite(C.B);
+									const bool bBFin = FMath::IsFinite(B.R) && FMath::IsFinite(B.G) && FMath::IsFinite(B.B);
+									const FLinearColor CN = bScanMidNext ? VfxAov1Next.HdrColorPixels[Idx] : C;
+									const bool bCNFin = !bScanMidNext || (FMath::IsFinite(CN.R) && FMath::IsFinite(CN.G) && FMath::IsFinite(CN.B));
+									if ((!bCFin || !bCNFin) && bBFin)
+									{
+										bMidHasNan = true;
+										continue;
+									}
+									if (!bCFin && !bCNFin) continue;
+									const FLinearColor SafeB = bBFin ? B : FLinearColor::Black;
+									const float Diff = bCFin ? (FMath::Abs(C.R - SafeB.R) + FMath::Abs(C.G - SafeB.G) + FMath::Abs(C.B - SafeB.B)) : 0.0f;
+									const float DiffN = (bScanMidNext && bCNFin) ? (FMath::Abs(CN.R - SafeB.R) + FMath::Abs(CN.G - SafeB.G) + FMath::Abs(CN.B - SafeB.B)) : 0.0f;
+									if (bScanMidNext ? (DiffN > 0.03f) : (Diff > 0.03f))
+									{
+										++LatestFrameActiveCnt;
+									}
+									if (Diff > 0.03f || DiffN > 0.03f)
+									{
+										++MidActiveCnt;
+										MinX = FMath::Min(MinX, Px);
+										MaxX = FMath::Max(MaxX, Px);
+										MinY = FMath::Min(MinY, Py);
+										MaxY = FMath::Max(MaxY, Py);
+									}
+								}
+							}
+
+							const int32 BBoxSpanPx = (MidActiveCnt > 0 && MaxX >= MinX && MaxY >= MinY)
+								? FMath::Max(MaxX - MinX + 1, MaxY - MinY + 1)
+								: 0;
+							const bool bTinyFootprint = (MidActiveCnt > 0 && BBoxSpanPx < FMath::Max(16, SafeRes / 6));
+							const bool bZeroAtDistantBounds = (MidActiveCnt == 0 && !bHadEarlyActivePixels && !bMidHasNan);
+							if (!bMidHasNan && (bTinyFootprint || bZeroAtDistantBounds))
+							{
+								FVector TightCenter = SafeFallbackCenter;
+								float TightSpan = 200.0f;
+								if (bTinyFootprint)
+								{
+									const double CxNdc = ((static_cast<double>(MinX + MaxX) * 0.5 + 0.5) / static_cast<double>(SafeRes)) * 2.0 - 1.0;
+									const double CyNdc = 1.0 - ((static_cast<double>(MinY + MaxY) * 0.5 + 0.5) / static_cast<double>(SafeRes)) * 2.0;
+									const FRotationMatrix Basis1(CamRot1);
+									const double CamDist1 = FVector::Distance(CamLoc1, CamTarget1);
+									const double TanHalfFov = FMath::Tan(FMath::DegreesToRadians(45.0 * 0.5));
+									TightCenter = CamTarget1
+										+ Basis1.GetScaledAxis(EAxis::Y) * (CxNdc * CamDist1 * TanHalfFov)
+										+ Basis1.GetScaledAxis(EAxis::Z) * (CyNdc * CamDist1 * TanHalfFov);
+									const double ActiveFrac = static_cast<double>(FMath::Max(BBoxSpanPx, 4)) / static_cast<double>(SafeRes);
+									const double VisibleWorldDiam = ActiveFrac * 2.0 * CamDist1 * TanHalfFov;
+									TightSpan = FMath::Clamp(static_cast<float>(VisibleWorldDiam * 2.4), 120.0f, FrameSpan1 * 0.45f);
+								}
+								if (TightSpan < FrameSpan1 * 0.75f && !TightCenter.ContainsNaN())
+								{
+									const FVector TightCamLoc = TightCenter + FVector(0.0, TightSpan * 1.9, TightSpan * 0.25);
+									const FRotator TightCamRot = (TightCenter - TightCamLoc).Rotation();
+									if (bZeroAtDistantBounds && bIsNiagaraLike)
+									{
+										Session.WarmupVirtualTextures({ VfxComponent }, TightCamLoc, TightCamRot, /*bOrtho=*/false, 45.0f, 1);
+										if (WeakVfxComp.IsValid())
+										{
+											Session.PrepareFrameForComponents({ VfxComponent });
+										}
+									}
+									TArray<FLinearColor> ZoomBg, ZoomVfx1, ZoomVfx1Next;
+									const bool bGotZoomBg = WeakVfxComp.IsValid() &&
+										Session.CaptureHdrPassWithShowFlags({}, TightCamLoc, TightCamRot, /*bOrtho=*/false, 45.0f, HdrFlags, ZoomBg);
+									const bool bGotZoom1 = bGotZoomBg && WeakVfxComp.IsValid() &&
+										Session.CaptureHdrPassWithShowFlags({ VfxComponent }, TightCamLoc, TightCamRot, /*bOrtho=*/false, 45.0f, HdrFlags, ZoomVfx1);
+									if (bGotZoom1 && ZoomBg.Num() == SafeRes * SafeRes && ZoomVfx1.Num() == SafeRes * SafeRes)
+									{
+										int32 ZoomActiveCnt = 0;
+										bool bZoomHasNan = false;
+										for (int32 zi = 0; zi < SafeRes * SafeRes; ++zi)
+										{
+											const FLinearColor& C = ZoomVfx1[zi];
+											const FLinearColor& B = ZoomBg[zi];
+											const bool bCFin = FMath::IsFinite(C.R) && FMath::IsFinite(C.G) && FMath::IsFinite(C.B);
+											const bool bBFin = FMath::IsFinite(B.R) && FMath::IsFinite(B.G) && FMath::IsFinite(B.B);
+											if (!bCFin && bBFin) { bZoomHasNan = true; continue; }
+											if (!bCFin) continue;
+											const FLinearColor SafeB = bBFin ? B : FLinearColor::Black;
+											if (FMath::Abs(C.R - SafeB.R) + FMath::Abs(C.G - SafeB.G) + FMath::Abs(C.B - SafeB.B) > 0.03f)
+											{
+												++ZoomActiveCnt;
+											}
+										}
+										// Compare ZoomVfx1 directly against LatestFrameActiveCnt (VfxAov1Next when bScanMidNext,
+										// else VfxAov1) at the exact same frozen simulation timestamp, and require
+										// ZoomActiveCnt >= MidActiveCnt so replacing {VfxAov1, VfxAov1Next} never regresses coverage.
+										if (bZoomHasNan || (ZoomActiveCnt > LatestFrameActiveCnt && ZoomActiveCnt >= MidActiveCnt))
+										{
+											bool bGotZoomNext = false;
+											if (bIsNiagaraLike)
+											{
+												const bool bAdvOk = WeakVfxComp.IsValid() &&
+													NiagaraVfxInternal::TryAdvanceNiagaraSimulation(VfxComponent, 1, 0.033f, /*bInitialWarmup=*/false);
+												bGotZoomNext = bAdvOk && WeakVfxComp.IsValid() &&
+													Session.CaptureHdrPassWithShowFlags({ VfxComponent }, TightCamLoc, TightCamRot, /*bOrtho=*/false, 45.0f, HdrFlags, ZoomVfx1Next);
+												if (!bGotZoomNext)
+												{
+													ZoomVfx1Next.Reset();
+												}
+											}
+											else if (WeakVfxComp.IsValid())
+											{
+												VfxComponent->TickComponent(0.05f, LEVELTICK_All, nullptr);
+												bGotZoomNext = WeakVfxComp.IsValid() &&
+													Session.CaptureHdrPassWithShowFlags({ VfxComponent }, TightCamLoc, TightCamRot, /*bOrtho=*/false, 45.0f, HdrFlags, ZoomVfx1Next);
+												if (!bGotZoomNext)
+												{
+													ZoomVfx1Next.Reset();
+												}
+											}
+											if (bGotZoomNext || bZoomHasNan)
+											{
+												BgAov1.HdrColorPixels = MoveTemp(ZoomBg);
+												VfxAov1.HdrColorPixels = MoveTemp(ZoomVfx1);
+												VfxAov1Next.HdrColorPixels = bGotZoomNext ? MoveTemp(ZoomVfx1Next) : TArray<FLinearColor>();
+												bReframedMidLife = true;
+											}
+										}
+									}
+								}
+							}
+						}
+					}
 					if (!bGot0 || !bGot1)
 					{
 						bGpuCaptureFailed = true;
@@ -528,6 +681,7 @@ namespace ADO_NS
 		int32 ActivePx = 0;
 		int32 ActivePx0 = 0;
 		int32 ActivePx1 = 0;
+		int32 NanPx0 = 0;
 		int32 NanPx1 = 0;
 		int32 OverbrightPx = 0;
 		float EffectiveOverbrightRatio = 0.0f;
@@ -547,7 +701,6 @@ namespace ADO_NS
 				// viewpoints never mix pixel indices in ActiveScreenCoverageRatio or OverbrightPixelRatio!
 				int32 OverbrightPx0 = 0;
 				int32 OverbrightPx1 = 0;
-				int32 NanPx0 = 0;
 				for (int32 i = 0; i < TotalPx; ++i)
 				{
 					// Camera 0 pass (VfxAov0 vs BgAov)
@@ -706,14 +859,14 @@ namespace ADO_NS
 		if (!OptionalDiagnosticStripPngPath.IsEmpty())
 		{
 			const int32 W = SafeRes * 2;
-			const int32 H = SafeRes + 36;
+			const int32 H = SafeRes + 42;
 			TArray<FColor> Canvas;
 			Canvas.Init(FColor(16, 18, 22, 255), W * H);
 			// Choose one consistent camera for the PNG strip so Panel 1, Panel 2, and NaN overlays never mix cameras
 			const bool bUseCam1Strip = bReframedMidLife &&
 				(VfxAov1.HdrColorPixels.Num() == TotalPx) &&
 				(BgAov1.HdrColorPixels.Num() == TotalPx) &&
-				(ActivePx1 > 0 || NanPx1 > 0 || ActivePx0 == 0);
+				(NanPx1 > 0 || (NanPx0 == 0 && (ActivePx1 >= ActivePx0 || ActivePx0 == 0)));
 			const bool bStripHasNext = bUseCam1Strip && (VfxAov1Next.HdrColorPixels.Num() == TotalPx);
 			for (int32 y = 0; y < SafeRes; ++y)
 			{
@@ -759,14 +912,20 @@ namespace ADO_NS
 					}
 				}
 			}
+			const FColor FooterColor = Report.bPassed ? FColor(60, 225, 115, 255) : FColor(245, 75, 75, 255);
 			DrawBitmapText(Canvas, W, H, TEXT("1: VFX HDR"), 8, 8, FColor(235, 240, 248, 255), 1);
 			DrawBitmapText(Canvas, W, H, TEXT("2: DIFFERENTIAL MASK"), SafeRes + 8, 8, FColor(235, 240, 248, 255), 1);
 			DrawBitmapText(
 				Canvas, W, H,
-				FString::Printf(TEXT("VFX OPTICS: %s | ACTIVE=%d PX | PEAK=%.1f | BOUNDS=%.1fCM | NAN=%d"),
+				FString::Printf(TEXT("VFX OPTICS: %s | ACTIVE=%d PX"),
 					Report.bPassed ? TEXT("PASS") : *Report.FailureCode,
-					Report.DifferentialActivePixelCount, Report.PeakHdrLuminance, Report.BoundsSpanCm, Report.NanOrInfPixelCount),
-				8, SafeRes + 10, Report.bPassed ? FColor(60, 225, 115, 255) : FColor(245, 75, 75, 255), 1);
+					Report.DifferentialActivePixelCount),
+				8, SafeRes + 8, FooterColor, 1);
+			DrawBitmapText(
+				Canvas, W, H,
+				FString::Printf(TEXT("PEAK=%.1f | BOUNDS=%.1fCM | NAN=%d"),
+					Report.PeakHdrLuminance, Report.BoundsSpanCm, Report.NanOrInfPixelCount),
+				8, SafeRes + 24, FooterColor, 1);
 			if (SaveColorBufferToPng(OptionalDiagnosticStripPngPath, W, H, Canvas))
 			{
 				Report.DiagnosticStripPngPath = FPaths::ConvertRelativePathToFull(OptionalDiagnosticStripPngPath);
