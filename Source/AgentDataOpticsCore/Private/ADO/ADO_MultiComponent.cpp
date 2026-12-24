@@ -5,6 +5,7 @@
 #include "ADO/ADO_RhiGuards.h"
 
 #include "Components/DynamicMeshComponent.h"
+#include "Components/InstancedStaticMeshComponent.h"
 #include "Components/MeshComponent.h"
 #include "Components/PrimitiveComponent.h"
 #include "Components/SkeletalMeshComponent.h"
@@ -45,21 +46,75 @@ namespace ADO_NS
 			return false;
 		}
 
-		static bool DoesComponentUseTranslucentMaterial(const UPrimitiveComponent* Prim)
+		static bool IsComponentPurelyTranslucentMaterial(const UPrimitiveComponent* Prim)
 		{
 			if (!Prim) return false;
 			const int32 NumMats = Prim->GetNumMaterials();
+			if (NumMats <= 0) return false;
 			for (int32 i = 0; i < NumMats; ++i)
 			{
-				if (const UMaterialInterface* Mat = Prim->GetMaterial(i))
+				const UMaterialInterface* Mat = Prim->GetMaterial(i);
+				// A null slot renders opaque WorldGridMaterial on GPU — do not classify as purely translucent.
+				if (!Mat || !IsTranslucentBlendMode(Mat->GetBlendMode()))
 				{
-					if (IsTranslucentBlendMode(Mat->GetBlendMode()))
-					{
-						return true;
-					}
+					return false;
+				}
+			}
+			return true;
+		}
+
+		static bool IsNonSurfaceMeshComponent(const UPrimitiveComponent* Prim)
+		{
+			if (!Prim) return true;
+			static const FName NameHeterogeneousVolume(TEXT("HeterogeneousVolumeComponent"));
+			static const FName NameWidgetComp(TEXT("WidgetComponent"));
+			static const FName NameCableComp(TEXT("CableComponent"));
+			for (const UStruct* Cls = Prim->GetClass(); Cls != nullptr; Cls = Cls->GetSuperStruct())
+			{
+				const FName N = Cls->GetFName();
+				if (N == NameHeterogeneousVolume || N == NameWidgetComp || N == NameCableComp)
+				{
+					return true;
 				}
 			}
 			return false;
+		}
+
+		static void MergeSoftwareTranslucentIntoCompositeAov(
+			FAovFrame& InOutComposite,
+			const TArray<const FActualGpuMeshReadbackData*>& PurelyTranslucentGeoms,
+			const FVector& CamLoc,
+			const FRotator& CamRot,
+			float OrthoWidth,
+			int32 Res,
+			float MaxValidDepth)
+		{
+			if (PurelyTranslucentGeoms.Num() == 0) return;
+			const int32 TotalPx = Res * Res;
+			if (InOutComposite.DepthPixels.Num() != TotalPx) return;
+			FAovFrame SwOverlay;
+			FCaptureSession::SoftwareRasterizeAovFrame(PurelyTranslucentGeoms, CamLoc, CamRot, /*bOrtho=*/true, OrthoWidth, Res, SwOverlay);
+			if (SwOverlay.DepthPixels.Num() != TotalPx || SwOverlay.NormalPixels.Num() != TotalPx) return;
+			const bool bHasBase = (InOutComposite.BaseColorPixels.Num() == TotalPx);
+			const bool bHasNorm = (InOutComposite.NormalPixels.Num() == TotalPx);
+			for (int32 i = 0; i < TotalPx; ++i)
+			{
+				const float SwD = SwOverlay.DepthPixels[i].R;
+				if (!FMath::IsFinite(SwD) || SwD <= 0.5f || SwD >= MaxValidDepth) continue;
+				const float GpuD = InOutComposite.DepthPixels[i].R;
+				if (!FMath::IsFinite(GpuD) || GpuD <= 0.5f || GpuD >= MaxValidDepth || SwD < GpuD)
+				{
+					InOutComposite.DepthPixels[i].R = SwD;
+					if (bHasNorm)
+					{
+						InOutComposite.NormalPixels[i] = SwOverlay.NormalPixels[i];
+					}
+					if (bHasBase && (!FMath::IsFinite(GpuD) || GpuD >= MaxValidDepth))
+					{
+						InOutComposite.BaseColorPixels[i] = FLinearColor(0.55f, 0.58f, 0.64f, 1.0f);
+					}
+				}
+			}
 		}
 
 		// Rasterize TRUE unflipped geometric triangle face normals for an outer garment into an orthographic view grid.
@@ -87,6 +142,10 @@ namespace ADO_NS
 			{
 				return Skinned->GetSkinnedAsset() != nullptr;
 			}
+			if (const UInstancedStaticMeshComponent* ISM = Cast<UInstancedStaticMeshComponent>(Prim))
+			{
+				return ISM->GetStaticMesh() != nullptr && ISM->GetInstanceCount() > 0;
+			}
 			if (const UStaticMeshComponent* SM = Cast<UStaticMeshComponent>(Prim))
 			{
 				return SM->GetStaticMesh() != nullptr;
@@ -112,7 +171,8 @@ namespace ADO_NS
 			int32 Res,
 			bool bAllowBackFaces,
 			TArray<FVector3f>& OutFaceNormals,
-			TArray<float>& OutBestDepth)
+			TArray<float>& OutBestDepth,
+			const TArray<FLinearColor>* OptionalRefGpuDepth = nullptr)
 		{
 			const int32 TotalPx = Res * Res;
 			OutFaceNormals.Init(FVector3f::ZeroVector, TotalPx);
@@ -201,6 +261,16 @@ namespace ADO_NS
 						const float DepthCm = static_cast<float>(W0 * D0 + W1 * D1 + W2 * D2);
 						if (!FMath::IsFinite(DepthCm) || DepthCm <= 0.5f) continue;
 						const int32 PIdx = Py * Res + Px;
+						// Depth-peel past alpha-masked-out front triangles on two-sided BLEND_Masked garments
+						// so we sample the exact triangle actually rendered by the GPU at OutD.
+						if (OptionalRefGpuDepth && OptionalRefGpuDepth->IsValidIndex(PIdx))
+						{
+							const float RefD = (*OptionalRefGpuDepth)[PIdx].R;
+							if (FMath::IsFinite(RefD) && RefD > 0.5f && DepthCm < RefD - 0.5f)
+							{
+								continue;
+							}
+						}
 						if (DepthCm < OutBestDepth[PIdx])
 						{
 							OutBestDepth[PIdx] = DepthCm;
@@ -221,34 +291,40 @@ namespace ADO_NS
 		float HoverAlertThresholdMm)
 	{
 		FActorMultiComponentReport Report;
-		if (!TargetActor)
+		if (!IsValid(TargetActor))
 		{
-			Report.SummaryLog = TEXT("[AgentDataOptics — MultiComponent] Failed: TargetActor is null.");
+			Report.SummaryLog = TEXT("[AgentDataOptics — MultiComponent] Failed: TargetActor is null or invalid.");
 			return Report;
 		}
 
 		FGCObjectScopeGuard ActorGuard(TargetActor);
+		TWeakObjectPtr<AActor> WeakTargetActor(TargetActor);
 		Report.ActorName = TargetActor->GetName();
 
 		const int32 SafeRes = FMath::Clamp(Resolution, 128, 1024);
 		const float SafeMaxSearchCm = FMath::Clamp(MaxLayerSearchDepthCm, 3.5f, 80.0f);
 		const float SafeHoverThresholdMm = FMath::Clamp(HoverAlertThresholdMm, 4.0f, 150.0f);
 
-		auto FormatCompLabel = [TargetActor](const UPrimitiveComponent* Prim) -> FString
+		auto FormatCompLabel = [WeakTargetActor](const UPrimitiveComponent* Prim) -> FString
 		{
-			if (!Prim) return FString();
-			return (Prim->GetOwner() && Prim->GetOwner() != TargetActor)
+			if (!IsValid(Prim)) return FString();
+			return (Prim->GetOwner() && Prim->GetOwner() != WeakTargetActor.Get())
 				? FString::Printf(TEXT("%s.%s"), *Prim->GetOwner()->GetName(), *Prim->GetName())
 				: Prim->GetName();
 		};
 
 		TArray<UPrimitiveComponent*> VisibleComps;
+		TArray<TWeakObjectPtr<UPrimitiveComponent>> WeakVisibleComps;
 		TArray<UPrimitiveComponent*> FallbackCheckComps;
+		TArray<TWeakObjectPtr<UPrimitiveComponent>> WeakFallbackCheckComps;
+		TArray<TUniquePtr<FGCObjectScopeGuard>> ExtraObjectGuards;
+		TSet<UObject*> PinnedObjects;
+		PinnedObjects.Add(TargetActor);
 		TArray<UPrimitiveComponent*> AllPrims;
 		CollectActorHierarchyPrimitiveComponents(TargetActor, AllPrims, /*bIncludeAttachedChildActors=*/true);
 		for (UPrimitiveComponent* Prim : AllPrims)
 		{
-			if (!Prim || !Prim->IsRegistered() || !static_cast<const USceneComponent*>(Prim)->IsVisible()) continue;
+			if (!IsValid(Prim) || !Prim->IsRegistered() || !static_cast<const USceneComponent*>(Prim)->IsVisible()) continue;
 			if (Prim->bHiddenInSceneCapture || !Prim->bRenderInMainPass) continue;
 			if (Prim->ComponentHasTag(TEXT("ADO_Ignore")) || Prim->ComponentHasTag(TEXT("PP_Internal_IKRetargetSource"))) continue;
 			if (MultiComponentInternal::IsIsmPoolManagedComponent(Prim)) continue;
@@ -256,15 +332,49 @@ namespace ADO_NS
 			if (bSupported)
 			{
 				VisibleComps.Add(Prim);
+				WeakVisibleComps.Add(Prim);
+				if (!PinnedObjects.Contains(Prim))
+				{
+					PinnedObjects.Add(Prim);
+					ExtraObjectGuards.Add(MakeUnique<FGCObjectScopeGuard>(Prim));
+				}
+				if (AActor* PrimOwner = Prim->GetOwner(); IsValid(PrimOwner) && !PinnedObjects.Contains(PrimOwner))
+				{
+					PinnedObjects.Add(PrimOwner);
+					ExtraObjectGuards.Add(MakeUnique<FGCObjectScopeGuard>(PrimOwner));
+				}
 			}
-			// Whole-actor fallback material scan includes UGroomComponent and any other visible UMeshComponent
-			// outside the Z-stack filter so missing/default hair or accessory materials are caught.
-			const bool bCheckFallbackMat = bSupported
-				|| (Cast<UMeshComponent>(Prim) != nullptr)
-				|| Prim->GetClass()->GetName().Contains(TEXT("GroomComponent"));
+			// Whole-actor fallback material scan includes UGroomComponent and solid surface UMeshComponents,
+			// excluding non-surface subclasses (UHeterogeneousVolumeComponent, UWidgetComponent, UCableComponent)
+			// and empty/unassigned mesh components that render nothing.
+			const UClass* NativeGroomCls = FindFirstObject<UClass>(TEXT("GroomComponent"), EFindFirstObjectOptions::NativeFirst);
+			const bool bIsGroomComp = (NativeGroomCls && Prim->IsA(NativeGroomCls)) ||
+				Prim->GetClass()->GetName().Contains(TEXT("GroomComponent"));
+			bool bIsEmptySupportedMeshType =
+				(Cast<UStaticMeshComponent>(Prim) != nullptr) ||
+				(Cast<USkinnedMeshComponent>(Prim) != nullptr) ||
+				(Cast<UDynamicMeshComponent>(Prim) != nullptr);
+#if ADO_WITH_GEOMETRY_COLLECTION
+			bIsEmptySupportedMeshType = bIsEmptySupportedMeshType || (Cast<UGeometryCollectionComponent>(Prim) != nullptr);
+#endif
+			const bool bIsOtherValidMeshComp = !MultiComponentInternal::IsNonSurfaceMeshComponent(Prim) &&
+				(Cast<UMeshComponent>(Prim) != nullptr) &&
+				!bIsEmptySupportedMeshType;
+			const bool bCheckFallbackMat = bSupported || bIsGroomComp || bIsOtherValidMeshComp;
 			if (bCheckFallbackMat)
 			{
 				FallbackCheckComps.Add(Prim);
+				WeakFallbackCheckComps.Add(Prim);
+				if (!PinnedObjects.Contains(Prim))
+				{
+					PinnedObjects.Add(Prim);
+					ExtraObjectGuards.Add(MakeUnique<FGCObjectScopeGuard>(Prim));
+				}
+				if (AActor* PrimOwner = Prim->GetOwner(); IsValid(PrimOwner) && !PinnedObjects.Contains(PrimOwner))
+				{
+					PinnedObjects.Add(PrimOwner);
+					ExtraObjectGuards.Add(MakeUnique<FGCObjectScopeGuard>(PrimOwner));
+				}
 				if (CheckComponentHasFallbackOrInvalidMaterial(Prim))
 				{
 					const FString CompLabel = FormatCompLabel(Prim);
@@ -282,17 +392,43 @@ namespace ADO_NS
 		{
 			Report.SummaryLog = FString::Printf(
 				TEXT("[AgentDataOptics — MultiComponent] %s: Found %d visible mesh component(s); need >= 2 for layer/seam analysis."),
-				*TargetActor->GetName(), VisibleComps.Num());
+				*Report.ActorName, VisibleComps.Num());
 			return Report;
 		}
 
 		FCaptureSession Session(TargetActor->GetWorld(), SafeRes);
 		Report.bUsedHardwareRhi = Session.HasHardwareRhi();
 		Session.PrepareFrameForComponents(FallbackCheckComps);
+		// Prune any components invalidated during shader/asset compilation before continuing
+		VisibleComps.Reset(WeakVisibleComps.Num());
+		for (const TWeakObjectPtr<UPrimitiveComponent>& W : WeakVisibleComps)
+		{
+			if (UPrimitiveComponent* P = W.Get(); IsValid(P))
+			{
+				VisibleComps.Add(P);
+			}
+		}
+		auto BuildLiveVisibleComps = [&VisibleComps]() -> TArray<UPrimitiveComponent*>
+		{
+			TArray<UPrimitiveComponent*> Live;
+			Live.Reserve(VisibleComps.Num());
+			for (UPrimitiveComponent* P : VisibleComps)
+			{
+				if (IsValid(P)) Live.Add(P);
+			}
+			return Live;
+		};
+		if (VisibleComps.Num() < 2)
+		{
+			Report.SummaryLog = TEXT("[AgentDataOptics — MultiComponent] Failed: components became invalid during frame preparation.");
+			return Report;
+		}
 		if (Session.HasHardwareRhi())
 		{
-			for (UPrimitiveComponent* Prim : FallbackCheckComps)
+			for (const TWeakObjectPtr<UPrimitiveComponent>& WPrim : WeakFallbackCheckComps)
 			{
+				UPrimitiveComponent* Prim = WPrim.Get();
+				if (!IsValid(Prim)) continue;
 				if (CheckComponentHasFallbackOrInvalidMaterial(Prim, /*bVerifyRuntimeShaderMap=*/true))
 				{
 					const FString CompLabel = FormatCompLabel(Prim);
@@ -380,11 +516,13 @@ namespace ADO_NS
 			{
 				const FTransform SkelXf = SkelC->GetComponentTransform();
 				const double SkelHandedness = ComputeHorizHandedness(SkelXf);
-				FVector ClavL = FVector::ZeroVector, ClavR = FVector::ZeroVector;
-				if (TryGetValidBoneWorldLocation(SkelC, FName(TEXT("clavicle_l")), ClavL, /*bAllowRefPoseFallback=*/true) &&
-					TryGetValidBoneWorldLocation(SkelC, FName(TEXT("clavicle_r")), ClavR, /*bAllowRefPoseFallback=*/true))
+				FHumanoidSkeletonLandmarks Landmarks;
+				ResolveHumanoidSkeletonLandmarks(SkelC, Landmarks, /*bAllowRefPoseFallback=*/true);
+				if (Landmarks.bHasClavicles || Landmarks.bHasUpperArms)
 				{
-					FVector Lat = ClavL - ClavR;
+					FVector Lat = Landmarks.bHasClavicles
+						? (Landmarks.ClavicleLLoc - Landmarks.ClavicleRLoc)
+						: (Landmarks.UpperArmLLoc - Landmarks.UpperArmRLoc);
 					Lat.Z = 0.0;
 					if (Lat.Normalize())
 					{
@@ -430,12 +568,17 @@ namespace ADO_NS
 
 		TArray<int32> LayerRanks;
 		LayerRanks.SetNum(VisibleComps.Num());
-		TArray<bool> CompUsesTranslucent;
-		CompUsesTranslucent.SetNum(VisibleComps.Num());
+		TArray<bool> CompIsPurelyTranslucent;
+		CompIsPurelyTranslucent.SetNum(VisibleComps.Num());
+		TArray<const FActualGpuMeshReadbackData*> PurelyTranslucentGeoms;
 		for (int32 i = 0; i < VisibleComps.Num(); ++i)
 		{
 			LayerRanks[i] = ClassifyComponentLayerRank(VisibleComps[i]);
-			CompUsesTranslucent[i] = MultiComponentInternal::DoesComponentUseTranslucentMaterial(VisibleComps[i]);
+			CompIsPurelyTranslucent[i] = MultiComponentInternal::IsComponentPurelyTranslucentMaterial(VisibleComps[i]);
+			if (CompIsPurelyTranslucent[i] && CompGeoms[i] != nullptr && CompGeoms[i]->Indices.Num() >= 3)
+			{
+				PurelyTranslucentGeoms.Add(CompGeoms[i]);
+			}
 		}
 
 		TMap<TPair<int32, int32>, FLayerPairMetric> PairMetricMap;
@@ -480,16 +623,20 @@ namespace ADO_NS
 				// Only capture composite CompAllAov on view 0; off-axis worst views are recaptured with BaseColor+HDR below!
 				if (vIdx == 0)
 				{
-					Session.CaptureAovFrame(VisibleComps, CamLoc, CamRot, /*bOrtho=*/true, OrthoWidth, /*bBase=*/true, /*bHdr=*/!OptionalDiagnosticStripPngPath.IsEmpty(), CompAllAov);
+					Session.CaptureAovFrame(BuildLiveVisibleComps(), CamLoc, CamRot, /*bOrtho=*/true, OrthoWidth, /*bBase=*/true, /*bHdr=*/!OptionalDiagnosticStripPngPath.IsEmpty(), CompAllAov);
+					MultiComponentInternal::MergeSoftwareTranslucentIntoCompositeAov(
+						CompAllAov, PurelyTranslucentGeoms, CamLoc, CamRot, OrthoWidth, SafeRes, MaxValidDepth);
 				}
 				for (int32 c = 0; c < VisibleComps.Num(); ++c)
 				{
 					// UE 5.9 excludes translucent/sheer blend modes (e.g. BLEND_Translucent) from opaque SCS_SceneDepth /
-					// G-Buffer passes! Rasterize GPU-deformed CompGeoms[c] directly so sheer outfits are accurately audited
-					// instead of silently vanishing into a false PASS (Pairs=0, PokePx=0).
-					bool bUseSoftwareForComp = CompUsesTranslucent[c] && CompGeoms[c] != nullptr && CompGeoms[c]->Indices.Num() >= 3;
+					// G-Buffer passes! Only shunt purely translucent components upfront (so mixed opaque+translucent
+					// components like MetaHuman Face with opaque skin + translucent tearline/saliva stay on hardware GPU
+					// with full normal maps and hardware rasterization parity).
+					bool bUseSoftwareForComp = CompIsPurelyTranslucent[c] && CompGeoms[c] != nullptr && CompGeoms[c]->Indices.Num() >= 3;
 					if (!bUseSoftwareForComp)
 					{
+						if (!IsValid(VisibleComps[c])) continue;
 						TArray<UPrimitiveComponent*> Single = { VisibleComps[c] };
 						Session.CaptureAovFrame(Single, CamLoc, CamRot, /*bOrtho=*/true, OrthoWidth, /*bBase=*/false, /*bHdr=*/false, PerCompAov[c]);
 						if (CompGeoms[c] && CompGeoms[c]->Indices.Num() >= 3 && PerCompAov[c].DepthPixels.Num() == TotalPx)
@@ -560,10 +707,11 @@ namespace ADO_NS
 			{
 				if (PerCompUnflippedGeoNormals[CompIdx].Num() != TotalPx && CompGeoms[CompIdx] != nullptr)
 				{
-					const bool bTwoSided = MultiComponentInternal::DoesComponentUseAnyTwoSidedMaterial(VisibleComps[CompIdx]);
+					const bool bTwoSided = IsValid(VisibleComps[CompIdx]) && MultiComponentInternal::DoesComponentUseAnyTwoSidedMaterial(VisibleComps[CompIdx]);
 					MultiComponentInternal::RasterizeUnflippedGeoNormalsOrtho(
 						CompGeoms[CompIdx], CamLoc, CamRot, OrthoWidth, SafeRes, bTwoSided,
-						PerCompUnflippedGeoNormals[CompIdx], PerCompUnflippedGeoDepths[CompIdx]);
+						PerCompUnflippedGeoNormals[CompIdx], PerCompUnflippedGeoDepths[CompIdx],
+						&PerCompAov[CompIdx].DepthPixels);
 				}
 			};
 
@@ -623,6 +771,7 @@ namespace ADO_NS
 					}
 
 					int32 InnerIdx = a, OuterIdx = b;
+					bool bProvisionalCoplanarOnly = false;
 					if (LayerRanks[a] > LayerRanks[b]) { InnerIdx = b; OuterIdx = a; }
 					else if (LayerRanks[a] == LayerRanks[b])
 					{
@@ -634,23 +783,84 @@ namespace ADO_NS
 						}
 						else
 						{
-							int32 AClearVotes = 0, BClearVotes = 0;
+							// Vote strictly on same-side camera-facing pixels using unflipped geometric normals so the
+							// rear interior wall of an open jacket/cardigan/cape seen from Front never outvotes the shirt!
+							EnsureUnflippedGeoNormals(a);
+							EnsureUnflippedGeoNormals(b);
+							const TArray<FVector3f>& GeoNa = PerCompUnflippedGeoNormals[a];
+							const TArray<FVector3f>& GeoNb = PerCompUnflippedGeoNormals[b];
+							const TArray<float>& GeoDa = PerCompUnflippedGeoDepths[a];
+							const TArray<float>& GeoDb = PerCompUnflippedGeoDepths[b];
+							const bool bHasGeoA = (GeoNa.Num() == TotalPx && GeoDa.Num() == TotalPx);
+							const bool bHasGeoB = (GeoNb.Num() == TotalPx && GeoDb.Num() == TotalPx);
+							int32 AClearVotes = 0, BClearVotes = 0, CoplanarVotes = 0;
 							for (int32 i = 0; i < TotalPx; ++i)
 							{
 								const float Da = PerCompAov[a].DepthPixels[i].R;
 								const float Db = PerCompAov[b].DepthPixels[i].R;
-								if (IsValidFgDepth(Da) && IsValidFgDepth(Db) && FMath::Abs(Da - Db) <= SafeMaxSearchCm)
+								if (!IsValidFgDepth(Da) || !IsValidFgDepth(Db) || FMath::Abs(Da - Db) > SafeMaxSearchCm) continue;
+								FVector Na = FVector(PerCompAov[a].NormalPixels[i].R, PerCompAov[a].NormalPixels[i].G, PerCompAov[a].NormalPixels[i].B).GetSafeNormal();
+								FVector Nb = FVector(PerCompAov[b].NormalPixels[i].R, PerCompAov[b].NormalPixels[i].G, PerCompAov[b].NormalPixels[i].B).GetSafeNormal();
+								if (bHasGeoA && FMath::Abs(GeoDa[i] - Da) <= 0.5f && !GeoNa[i].IsNearlyZero())
 								{
-									if (Da < Db) ++AClearVotes;
-									else ++BClearVotes;
+									Na = FVector(GeoNa[i]);
+								}
+								if (bHasGeoB && FMath::Abs(GeoDb[i] - Db) <= 0.5f && !GeoNb[i].IsNearlyZero())
+								{
+									Nb = FVector(GeoNb[i]);
+								}
+								if (Na.IsNearlyZero() || Nb.IsNearlyZero()) continue;
+								if (FVector::DotProduct(Na, -CamFwd) < 0.15 || FVector::DotProduct(Nb, -CamFwd) < 0.15) continue;
+								if (FVector::DotProduct(Na, Nb) < 0.25) continue;
+								if (FMath::Abs(Da - Db) <= 0.025f) ++CoplanarVotes;
+								else if (Da < Db) ++AClearVotes;
+								else ++BClearVotes;
+							}
+							if (AClearVotes == BClearVotes)
+							{
+								if (CoplanarVotes == 0)
+								{
+									continue; // No decisive same-side overlap in this view — defer order lock without silent tie-break
+								}
+								// Coplanar Z-fighting overlap: audit ONLY symmetric coplanar pixels while order is undecided
+								bProvisionalCoplanarOnly = true;
+							}
+							else
+							{
+								if (AClearVotes > BClearVotes) { OuterIdx = a; InnerIdx = b; }
+								SameRankOrderCache.Add(UnorderedKey, TPair<int32, int32>(InnerIdx, OuterIdx));
+								// Merge any earlier provisional coplanar-only entry stored under the reversed key (OuterIdx, InnerIdx)
+								const TPair<int32, int32> RevKey(OuterIdx, InnerIdx);
+								FLayerPairMetric RevMetric;
+								if (PairMetricMap.RemoveAndCopyValue(RevKey, RevMetric))
+								{
+									FLayerPairMetric& DestMetric = PairMetricMap.FindOrAdd(TPair<int32, int32>(InnerIdx, OuterIdx));
+									if (DestMetric.InnerComponentName.IsEmpty())
+									{
+										DestMetric.InnerComponentName = FormatCompLabel(VisibleComps[InnerIdx]);
+										DestMetric.OuterComponentName = FormatCompLabel(VisibleComps[OuterIdx]);
+										DestMetric.MinScreenSpaceClearanceMm = 9999.0f;
+										DestMetric.MaxScreenSpaceClearanceMm = -9999.0f;
+									}
+									DestMetric.OverlappingPixelCount += RevMetric.OverlappingPixelCount;
+									DestMetric.CoplanarZFightPixelCount += RevMetric.CoplanarZFightPixelCount;
+									if (RevMetric.OverlappingPixelCount > 0)
+									{
+										DestMetric.MinScreenSpaceClearanceMm = FMath::Min(DestMetric.MinScreenSpaceClearanceMm, -RevMetric.MaxScreenSpaceClearanceMm);
+										DestMetric.MaxScreenSpaceClearanceMm = FMath::Max(DestMetric.MaxScreenSpaceClearanceMm, -RevMetric.MinScreenSpaceClearanceMm);
+									}
+									TArray<float> RevSamples;
+									if (PairClearanceSamplesMap.RemoveAndCopyValue(RevKey, RevSamples))
+									{
+										TArray<float>& DestSamples = PairClearanceSamplesMap.FindOrAdd(TPair<int32, int32>(InnerIdx, OuterIdx));
+										DestSamples.Reserve(DestSamples.Num() + RevSamples.Num());
+										for (float S : RevSamples)
+										{
+											DestSamples.Add(-S);
+										}
+									}
 								}
 							}
-							if (AClearVotes + BClearVotes == 0)
-							{
-								continue; // No overlap in this view — defer order lock until an overlapping view is seen
-							}
-							if (AClearVotes > BClearVotes) { OuterIdx = a; InnerIdx = b; }
-							SameRankOrderCache.Add(UnorderedKey, TPair<int32, int32>(InnerIdx, OuterIdx));
 						}
 					}
 
@@ -694,6 +904,7 @@ namespace ADO_NS
 
 							const float DepthDiffCm = InD - OutD; // > 0 => Outer closer to camera (clearance); < 0 => Inner pokes through Outer
 							if (DepthDiffCm > SafeMaxSearchCm || DepthDiffCm < -3.5f) continue;
+							if (bProvisionalCoplanarOnly && FMath::Abs(DepthDiffCm) > 0.025f) continue;
 
 							const FVector NormIn = FVector(NIn[Idx].R, NIn[Idx].G, NIn[Idx].B).GetSafeNormal();
 							const FVector NormOut = FVector(NOut[Idx].R, NOut[Idx].G, NOut[Idx].B).GetSafeNormal();
@@ -1095,7 +1306,9 @@ namespace ADO_NS
 
 					if (Session.HasHardwareRhi())
 					{
-						Session.CaptureAovFrame(VisibleComps, WorstViewCamLoc, WorstViewCamRot, /*bOrtho=*/true, OrthoWidth, /*bBase=*/true, /*bHdr=*/true, WorstCompositeAov);
+						Session.CaptureAovFrame(BuildLiveVisibleComps(), WorstViewCamLoc, WorstViewCamRot, /*bOrtho=*/true, OrthoWidth, /*bBase=*/true, /*bHdr=*/true, WorstCompositeAov);
+						MultiComponentInternal::MergeSoftwareTranslucentIntoCompositeAov(
+							WorstCompositeAov, PurelyTranslucentGeoms, WorstViewCamLoc, WorstViewCamRot, OrthoWidth, SafeRes, CamDist + MaxSpan * 2.0f);
 					}
 
 					const FString WorstFooter = FString::Printf(
@@ -1140,7 +1353,9 @@ namespace ADO_NS
 					FAovFrame ZoomAov;
 					if (Session.HasHardwareRhi())
 					{
-						Session.CaptureAovFrame(VisibleComps, ZoomCamLoc, ZoomCamRot, /*bOrtho=*/true, 24.0f, /*bBase=*/true, /*bHdr=*/true, ZoomAov);
+						Session.CaptureAovFrame(BuildLiveVisibleComps(), ZoomCamLoc, ZoomCamRot, /*bOrtho=*/true, 24.0f, /*bBase=*/true, /*bHdr=*/true, ZoomAov);
+						MultiComponentInternal::MergeSoftwareTranslucentIntoCompositeAov(
+							ZoomAov, PurelyTranslucentGeoms, ZoomCamLoc, ZoomCamRot, 24.0f, SafeRes, static_cast<float>(ZoomDist) + MaxSpan * 2.0f);
 					}
 					else
 					{

@@ -6283,4 +6283,265 @@ bool FADORealAssetFixesWave2Test::RunTest(const FString& Parameters)
 	return true;
 }
 
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+	FADOBugHunt4Wave1RegressionsTest,
+	"AgentDataOptics.BugHunt4.Wave1Regressions",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::ProductFilter)
+
+bool FADOBugHunt4Wave1RegressionsTest::RunTest(const FString& Parameters)
+{
+	// 1. Alternating-diagonal structured quad grid (valence 4 & 8) must NOT false-trigger TOPO_UNSTRUCTURED_DELAUNAY
+	{
+		UStaticMesh* CheckerGrid = NewObject<UStaticMesh>(GetTransientPackage(), NAME_None, RF_Transient);
+		CheckerGrid->SetNumSourceModels(1);
+		FMeshDescription* MD = CheckerGrid->CreateMeshDescription(0);
+		FStaticMeshAttributes Attrs(*MD);
+		Attrs.Register();
+		TVertexAttributesRef<FVector3f> VPos = Attrs.GetVertexPositions();
+		TVertexInstanceAttributesRef<FVector3f> INorm = Attrs.GetVertexInstanceNormals();
+		TVertexInstanceAttributesRef<FVector2f> IUV = Attrs.GetVertexInstanceUVs();
+		IUV.SetNumChannels(1);
+		const FPolygonGroupID PG = MD->CreatePolygonGroup();
+
+		constexpr int32 N = 10;
+		TArray<FVertexID> VIds;
+		VIds.SetNum((N + 1) * (N + 1));
+		for (int32 r = 0; r <= N; ++r)
+		{
+			for (int32 c = 0; c <= N; ++c)
+			{
+				const FVertexID VId = MD->CreateVertex();
+				VPos[VId] = FVector3f((static_cast<float>(c) - N * 0.5f) * 4.0f, 0.0f, static_cast<float>(r) * 4.0f);
+				VIds[r * (N + 1) + c] = VId;
+			}
+		}
+		auto AddTri = [&](FVertexID A, FVertexID B, FVertexID C)
+		{
+			TArray<FVertexInstanceID> VIs;
+			for (FVertexID VId : { A, B, C })
+			{
+				const FVertexInstanceID VI = MD->CreateVertexInstance(VId);
+				INorm[VI] = FVector3f(0.0f, 1.0f, 0.0f);
+				IUV.Set(VI, 0, FVector2f(VPos[VId].X * 0.02f + 0.5f, VPos[VId].Z * 0.02f));
+				VIs.Add(VI);
+			}
+			MD->CreatePolygon(PG, VIs);
+		};
+		for (int32 r = 0; r < N; ++r)
+		{
+			for (int32 c = 0; c < N; ++c)
+			{
+				const FVertexID V00 = VIds[r * (N + 1) + c];
+				const FVertexID V10 = VIds[r * (N + 1) + (c + 1)];
+				const FVertexID V01 = VIds[(r + 1) * (N + 1) + c];
+				const FVertexID V11 = VIds[(r + 1) * (N + 1) + (c + 1)];
+				if (((r + c) & 1) == 0)
+				{
+					AddTri(V00, V11, V10);
+					AddTri(V00, V01, V11);
+				}
+				else
+				{
+					AddTri(V00, V01, V10);
+					AddTri(V10, V01, V11);
+				}
+			}
+		}
+		CheckerGrid->CommitMeshDescription(0);
+		CheckerGrid->Build(true);
+
+		const ADO_NS::FMeshTopologyAuditReport TopoRep = ADO_NS::AuditMeshOrGarmentTopology(CheckerGrid, nullptr);
+		TestFalse(FString::Printf(TEXT("Checkerboard structured quad grid must NOT flag bIsUnstructuredDelaunay (%s)"), *TopoRep.SummaryLog),
+			TopoRep.bIsUnstructuredDelaunay);
+	}
+
+	// 2. ComposeDiagnosticStripPng with TargetGeom == nullptr renders >8m multi-component foreground without clipping
+	//    AND Panel 4 excursion occlusion is independent of triangle order when non-ROI sentinel (-1) triangles occlude ROI.
+	{
+		constexpr int32 Res = 128;
+		ADO_NS::FAovFrame Aov;
+		Aov.Width = Res;
+		Aov.Height = Res;
+		Aov.bOrthographic = true;
+		Aov.OrthoWidth = 200.0f;
+		Aov.CamLoc = FVector(-500.0, 0.0, 0.0);
+		Aov.CamRot = FRotator::ZeroRotator;
+		Aov.DepthPixels.Init(FLinearColor(1.0e8f, 0.0f, 0.0f, 1.0f), Res * Res);
+		Aov.NormalPixels.Init(FLinearColor(-1.0f, 0.0f, 0.0f, 1.0f), Res * Res);
+		Aov.BaseColorPixels.Init(FLinearColor(0.35f, 0.35f, 0.35f, 1.0f), Res * Res);
+		for (int32 y = 32; y < 96; ++y)
+		{
+			for (int32 x = 32; x < 96; ++x)
+			{
+				const float T = static_cast<float>(x - 32) / 63.0f;
+				Aov.DepthPixels[y * Res + x] = FLinearColor(300.0f + T * 1200.0f, 0.0f, 0.0f, 1.0f);
+			}
+		}
+		const FString NullGeomPng = FPaths::Combine(FPaths::ProjectSavedDir(), TEXT("ADO_Tests"), TEXT("BH4_NullGeom_12m.png"));
+		ADOTestHelpers::CleanTestFile(NullGeomPng);
+		ON_SCOPE_EXIT { ADOTestHelpers::CleanTestFile(NullGeomPng); };
+		TestTrue(TEXT("ComposeDiagnosticStripPng writes TargetGeom=nullptr 12m strip"),
+			ADO_NS::ComposeDiagnosticStripPng(NullGeomPng, Aov, nullptr, nullptr, nullptr, nullptr, nullptr, false, TEXT("NULLGEOM 12M")));
+		FImage NullImg;
+		TestTrue(TEXT("Load TargetGeom=nullptr 12m strip"), FImageUtils::LoadImage(*NullGeomPng, NullImg));
+		if (NullImg.SizeX >= 4 * Res && NullImg.SizeY >= 26 + Res)
+		{
+			NullImg.ChangeFormat(ERawImageFormat::BGRA8, EGammaSpace::sRGB);
+			const FColor* Px = reinterpret_cast<const FColor*>(NullImg.RawData.GetData());
+			const int32 Panel4OffX = 4 * 4 + Res * 3;
+			int32 FgCount = 0;
+			for (int32 y = 32; y < 96; ++y)
+			{
+				for (int32 x = 32; x < 96; ++x)
+				{
+					const FColor& C = Px[(26 + y) * NullImg.SizeX + (Panel4OffX + x)];
+					if (C.R != 24 || C.G != 27 || C.B != 34) ++FgCount;
+				}
+			}
+			TestEqual(TEXT("TargetGeom=nullptr renders all 64x64=4096 pixels across 12m depth"), FgCount, 4096);
+		}
+
+		// Panel 4 occlusion independence: farther ROI quad (Exc=40mm magenta) first, closer sentinel quad (Exc=-1) second
+		ADO_NS::FActualGpuMeshReadbackData OcclGeom;
+		OcclGeom.WorldPositions = {
+			// Far ROI quad at X = +100 (Depth = 600 cm), Exc = 40mm
+			FVector(100.0, -50.0, -50.0), FVector(100.0, 50.0, -50.0), FVector(100.0, 50.0, 50.0), FVector(100.0, -50.0, 50.0),
+			// Near non-ROI sentinel quad at X = -200 (Depth = 300 cm), Exc = -1
+			FVector(-200.0, -30.0, -30.0), FVector(-200.0, 30.0, -30.0), FVector(-200.0, 30.0, 30.0), FVector(-200.0, -30.0, 30.0)
+		};
+		OcclGeom.WorldNormals.Init(FVector(-1.0, 0.0, 0.0), 8);
+		OcclGeom.ValidSectionVertexMask.Init(true, 8);
+		OcclGeom.Indices = { 0, 2, 1, 0, 3, 2, 4, 6, 5, 4, 7, 6 };
+		const TArray<float> PerVertExc = { 40.0f, 40.0f, 40.0f, 40.0f, -1.0f, -1.0f, -1.0f, -1.0f };
+
+		ADO_NS::FAovFrame FlatAov = Aov;
+		FlatAov.DepthPixels.Init(FLinearColor(300.0f, 0.0f, 0.0f, 1.0f), Res * Res);
+		const FString OcclPng = FPaths::Combine(FPaths::ProjectSavedDir(), TEXT("ADO_Tests"), TEXT("BH4_Panel4_Occl.png"));
+		ADOTestHelpers::CleanTestFile(OcclPng);
+		ON_SCOPE_EXIT { ADOTestHelpers::CleanTestFile(OcclPng); };
+		TestTrue(TEXT("ComposeDiagnosticStripPng writes Panel 4 occlusion strip"),
+			ADO_NS::ComposeDiagnosticStripPng(OcclPng, FlatAov, &OcclGeom, nullptr, &PerVertExc, nullptr, nullptr, false, TEXT("OCCL")));
+		FImage OcclImg;
+		TestTrue(TEXT("Load Panel 4 occlusion strip"), FImageUtils::LoadImage(*OcclPng, OcclImg));
+		if (OcclImg.SizeX >= 4 * Res && OcclImg.SizeY >= 26 + Res)
+		{
+			OcclImg.ChangeFormat(ERawImageFormat::BGRA8, EGammaSpace::sRGB);
+			const FColor* Px = reinterpret_cast<const FColor*>(OcclImg.RawData.GetData());
+			const int32 Panel4OffX = 4 * 4 + Res * 3;
+			const FColor& CenterPx = Px[(26 + Res / 2) * OcclImg.SizeX + (Panel4OffX + Res / 2)];
+			// Center pixel is covered by the closer sentinel (-1) quad -> must NOT show magenta (40mm excursion)!
+			const bool bIsMagentaBleed = (CenterPx.R >= 240 && CenterPx.G <= 80 && CenterPx.B >= 140);
+			TestFalse(FString::Printf(TEXT("Closer sentinel triangle occludes farther excursion heatmap (center RGB=%d,%d,%d)"),
+				CenterPx.R, CenterPx.G, CenterPx.B), bIsMagentaBleed);
+		}
+	}
+
+	// 3. DeformationDiff coincident hard-edge normal tie-breaking (shifted hard-edged cube must NOT report 90 deg tilt)
+	{
+		auto MakeHardCube = [](const FVector3f& Offset, float SubdivScale) -> UStaticMesh*
+		{
+			UStaticMesh* SM = NewObject<UStaticMesh>(GetTransientPackage(), NAME_None, RF_Transient);
+			SM->SetNumSourceModels(1);
+			FMeshDescription* MD = SM->CreateMeshDescription(0);
+			FStaticMeshAttributes Attrs(*MD);
+			Attrs.Register();
+			TVertexAttributesRef<FVector3f> VPos = Attrs.GetVertexPositions();
+			TVertexInstanceAttributesRef<FVector3f> INorm = Attrs.GetVertexInstanceNormals();
+			TVertexInstanceAttributesRef<FVector2f> IUV = Attrs.GetVertexInstanceUVs();
+			IUV.SetNumChannels(1);
+			const FPolygonGroupID PG = MD->CreatePolygonGroup();
+
+			const float H = 10.0f * SubdivScale;
+			const FVector3f FaceNormals[6] = {
+				{1,0,0}, {-1,0,0}, {0,1,0}, {0,-1,0}, {0,0,1}, {0,0,-1}
+			};
+			const FVector3f FaceU[6] = {
+				{0,1,0}, {0,-1,0}, {-1,0,0}, {1,0,0}, {1,0,0}, {1,0,0}
+			};
+			const FVector3f FaceV[6] = {
+				{0,0,1}, {0,0,1}, {0,0,1}, {0,0,1}, {0,1,0}, {0,-1,0}
+			};
+			for (int32 f = 0; f < 6; ++f)
+			{
+				const FVector3f C = Offset + FaceNormals[f] * H;
+				FVertexID V[4];
+				const FVector3f Corners[4] = {
+					C - FaceU[f] * H - FaceV[f] * H,
+					C + FaceU[f] * H - FaceV[f] * H,
+					C + FaceU[f] * H + FaceV[f] * H,
+					C - FaceU[f] * H + FaceV[f] * H
+				};
+				for (int32 k = 0; k < 4; ++k)
+				{
+					V[k] = MD->CreateVertex();
+					VPos[V[k]] = Corners[k];
+				}
+				auto EmitFaceTri = [&](int32 A, int32 B, int32 D)
+				{
+					TArray<FVertexInstanceID> VIs;
+					for (int32 Idx : { A, B, D })
+					{
+						const FVertexInstanceID VI = MD->CreateVertexInstance(V[Idx]);
+						INorm[VI] = FaceNormals[f];
+						IUV.Set(VI, 0, FVector2f((Idx == 1 || Idx == 2) ? 1.0f : 0.0f, (Idx >= 2) ? 1.0f : 0.0f));
+						VIs.Add(VI);
+					}
+					MD->CreatePolygon(PG, VIs);
+				};
+				// UE left-handed front-face winding Cross(P2-P0, P1-P0) aligned with FaceNormals[f]
+				const FVector3f TestCross = FVector3f::CrossProduct(Corners[2] - Corners[0], Corners[1] - Corners[0]);
+				if (FVector3f::DotProduct(TestCross, FaceNormals[f]) > 0.0f)
+				{
+					EmitFaceTri(0, 1, 2);
+					EmitFaceTri(0, 2, 3);
+				}
+				else
+				{
+					EmitFaceTri(0, 2, 1);
+					EmitFaceTri(0, 3, 2);
+				}
+			}
+			SM->CommitMeshDescription(0);
+			SM->Build(true);
+			return SM;
+		};
+
+		UStaticMesh* BaseCube = MakeHardCube(FVector3f::ZeroVector, 1.0f);
+		// Shift slightly (0.3 cm) with reversed triangle count difference (add 1 extra tiny face or scale 1.01 -> force non-exact path)
+		UStaticMesh* DefCube = MakeHardCube(FVector3f(0.3f, 0.0f, 0.0f), 1.02f);
+		// Force non-exact topology pairing by duplicating the last polygon on DefCube
+		if (FMeshDescription* DefMD = DefCube->GetMeshDescription(0))
+		{
+			FStaticMeshAttributes Attrs(*DefMD);
+			TVertexAttributesRef<FVector3f> VPos = Attrs.GetVertexPositions();
+			TVertexInstanceAttributesRef<FVector3f> INorm = Attrs.GetVertexInstanceNormals();
+			TVertexInstanceAttributesRef<FVector2f> IUV = Attrs.GetVertexInstanceUVs();
+			const FPolygonGroupID PG = *DefMD->PolygonGroups().GetElementIDs().begin();
+			FVertexID ExtraV[3];
+			const FVector3f EP[3] = { FVector3f(10.5f, -1.0f, -1.0f), FVector3f(10.5f, 1.0f, 1.0f), FVector3f(10.5f, 1.0f, -1.0f) };
+			TArray<FVertexInstanceID> VIs;
+			for (int32 k = 0; k < 3; ++k)
+			{
+				ExtraV[k] = DefMD->CreateVertex();
+				VPos[ExtraV[k]] = EP[k];
+				const FVertexInstanceID VI = DefMD->CreateVertexInstance(ExtraV[k]);
+				INorm[VI] = FVector3f(1, 0, 0);
+				IUV.Set(VI, 0, FVector2f(0.5f, 0.5f));
+				VIs.Add(VI);
+			}
+			DefMD->CreatePolygon(PG, VIs);
+			DefCube->CommitMeshDescription(0);
+			DefCube->Build(true);
+		}
+		const ADO_NS::FSurfaceDeformationDiffReport DiffRep = ADO_NS::CompareMeshSurfaceDeformationOptics(
+			BaseCube, DefCube, FVector::ZeroVector, 0.0f, 0.0f, 100.0f, 128, TEXT(""));
+		TestTrue(FString::Printf(TEXT("Hard-edged shifted cube with coincident corner splits must not report fake 90 deg tilt (got %.2f deg, %s)"),
+			DiffRep.RimNormalTiltGainDeg, *DiffRep.SummaryLog),
+			DiffRep.RimNormalTiltGainDeg < 5.0f);
+		TestEqual(TEXT("Hard-edged shifted cube reports zero folded triangles"), DiffRep.FoldedOrDegenerateTriangleCount, 0);
+	}
+
+	return true;
+}
+
 #endif // WITH_DEV_AUTOMATION_TESTS

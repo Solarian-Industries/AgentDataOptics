@@ -408,7 +408,12 @@ namespace ADO_NS
 		bool bFallbackMaterialWarning,
 		const FString& FooterSummaryText)
 	{
-		if (OutputPngPath.IsEmpty() || Aov.Width <= 0 || Aov.Height <= 0 || Aov.DepthPixels.Num() != Aov.Width * Aov.Height)
+		if (OutputPngPath.IsEmpty() || Aov.Width <= 0 || Aov.Height <= 0)
+		{
+			return false;
+		}
+		const int64 PanelPixelCount64 = static_cast<int64>(Aov.Width) * static_cast<int64>(Aov.Height);
+		if (PanelPixelCount64 <= 0 || PanelPixelCount64 > MAX_int32 || Aov.DepthPixels.Num() != static_cast<int32>(PanelPixelCount64))
 		{
 			return false;
 		}
@@ -418,8 +423,14 @@ namespace ADO_NS
 		const int32 HeaderH = 26;
 		const int32 FooterH = 26;
 		const int32 Pad = 4;
-		const int32 TotalW = PanelW * 4 + Pad * 5;
-		const int32 TotalH = HeaderH + PanelH + FooterH;
+		const int64 TotalW64 = static_cast<int64>(PanelW) * 4 + static_cast<int64>(Pad) * 5;
+		const int64 TotalH64 = static_cast<int64>(HeaderH) + static_cast<int64>(PanelH) + static_cast<int64>(FooterH);
+		if (TotalW64 <= 0 || TotalH64 <= 0 || TotalW64 > MAX_int32 || TotalH64 > MAX_int32 || (TotalW64 * TotalH64) > MAX_int32)
+		{
+			return false;
+		}
+		const int32 TotalW = static_cast<int32>(TotalW64);
+		const int32 TotalH = static_cast<int32>(TotalH64);
 
 		TArray<FColor> Canvas;
 		Canvas.Init(FColor(18, 20, 26, 255), TotalW * TotalH);
@@ -431,17 +442,20 @@ namespace ADO_NS
 		const double HalfOrtho = static_cast<double>(Aov.OrthoWidth) * 0.5;
 		const double TanHalfFov = FMath::Tan(FMath::DegreesToRadians(static_cast<double>(Aov.FovDeg) * 0.5));
 
-		const float DepthCeiling = Aov.bOrthographic ? 65000.0f : 5.0e5f;
+		const float DepthCeiling = 5.0e5f;
 		double MinValidDepth = 1.0e12;
+		double MaxValidDepth = 0.0;
 		for (const FLinearColor& D : Aov.DepthPixels)
 		{
 			if (FMath::IsFinite(D.R) && D.R > 0.5f && D.R < DepthCeiling)
 			{
-				MinValidDepth = FMath::Min(MinValidDepth, static_cast<double>(D.R));
+				const double Dv = static_cast<double>(D.R);
+				MinValidDepth = FMath::Min(MinValidDepth, Dv);
+				MaxValidDepth = FMath::Max(MaxValidDepth, Dv);
 			}
 		}
-		// Scale foreground depth acceptance window from actual TargetGeom span when present so large
-		// architectural/environment/destructible meshes (> 8m deep) never clip their far half as background.
+		// Scale foreground depth acceptance window from actual TargetGeom span (or observed show-only depth span
+		// when TargetGeom == nullptr) so large architectural/environment/destructible meshes (> 8m deep) never clip.
 		double MaxObjDepthExtentCm = 800.0;
 		if (TargetGeom && TargetGeom->WorldPositions.Num() > 0)
 		{
@@ -459,6 +473,10 @@ namespace ADO_NS
 			{
 				MaxObjDepthExtentCm = FMath::Max(MaxObjDepthExtentCm, GeomBounds.GetSize().Size() * 1.5);
 			}
+		}
+		else if (MinValidDepth < 1.0e11 && MaxValidDepth > MinValidDepth)
+		{
+			MaxObjDepthExtentCm = FMath::Clamp((MaxValidDepth - MinValidDepth) * 1.05 + 10.0, 800.0, 50000.0);
 		}
 		const double MaxFgDepth = (MinValidDepth < 1.0e11)
 			? FMath::Min(MinValidDepth + MaxObjDepthExtentCm, static_cast<double>(DepthCeiling))
@@ -489,12 +507,19 @@ namespace ADO_NS
 		}
 
 		const int32 OffX[4] = { Pad, Pad * 2 + PanelW, Pad * 3 + PanelW * 2, Pad * 4 + PanelW * 3 };
-		const TCHAR* Titles[4] = {
+		const TCHAR* FullTitles[4] = {
 			TEXT("1: LIT / ALBEDO OPTICS"),
 			TEXT("2: UNLIT G-BUFFER CLAY"),
 			TEXT("3: STRAIN / POKE / HOVER"),
 			TEXT("4: EXCURSION / RELIEF MM")
 		};
+		const TCHAR* CompactTitles[4] = {
+			TEXT("1: LIT"),
+			TEXT("2: CLAY"),
+			TEXT("3: DEFECTS"),
+			TEXT("4: RELIEF")
+		};
+		const TCHAR** Titles = (PanelW >= 160) ? FullTitles : CompactTitles;
 		const int32 TitleScale = (PanelW >= 320) ? 2 : 1;
 		for (int32 p = 0; p < 4; ++p)
 		{
@@ -507,6 +532,11 @@ namespace ADO_NS
 
 		TArray<uint8> FinalDefectPixels;
 		FinalDefectPixels.SetNumZeroed(PanelW * PanelH);
+		TArray<FColor> BasePanel4;
+		if (OptionalPerVertExcursionMm != nullptr)
+		{
+			BasePanel4.SetNumUninitialized(PanelW * PanelH);
+		}
 
 		for (int32 y = 0; y < PanelH; ++y)
 		{
@@ -563,6 +593,10 @@ namespace ADO_NS
 				Canvas[DstY * TotalW + (OffX[1] + x)] = C2;
 				Canvas[DstY * TotalW + (OffX[2] + x)] = C3;
 				Canvas[DstY * TotalW + (OffX[3] + x)] = C4;
+				if (BasePanel4.IsValidIndex(PIdx))
+				{
+					BasePanel4[PIdx] = C4;
+				}
 			}
 		}
 
@@ -671,10 +705,22 @@ namespace ADO_NS
 									FinalDefectPixels[PIdx] = 0u;
 								}
 							}
-							if (OptionalPerVertExcursionMm && bAllValidExc)
+							if (OptionalPerVertExcursionMm)
 							{
-								const float E = static_cast<float>(BW0 * V0.ExcMm + BW1 * V1.ExcMm + BW2 * V2.ExcMm);
-								Canvas[DstY * TotalW + (OffX[3] + Px)] = ColorFromMillimetersRamp(E, 40.0f);
+								if (bAllValidExc)
+								{
+									const float E = static_cast<float>(BW0 * V0.ExcMm + BW1 * V1.ExcMm + BW2 * V2.ExcMm);
+									Canvas[DstY * TotalW + (OffX[3] + Px)] = ColorFromMillimetersRamp(E, 40.0f);
+								}
+								else
+								{
+									// Closer non-ROI / sentinel triangle must occlude any farther excursion pixel
+									// previously written in triangle order.
+									const FColor BaseRelief = BasePanel4.IsValidIndex(PIdx)
+										? BasePanel4[PIdx]
+										: ColorFromMillimetersRamp(FMath::Max(0.0f, static_cast<float>((static_cast<double>(D) - MinValidDepth) * 10.0)), AutoReliefMaxMm);
+									Canvas[DstY * TotalW + (OffX[3] + Px)] = BaseRelief;
+								}
 							}
 						}
 					}
@@ -822,13 +868,24 @@ namespace ADO_NS
 		{
 			return false;
 		}
+		const int64 PanelPixels64 = static_cast<int64>(PanelW) * static_cast<int64>(PanelH);
+		if (PanelPixels64 <= 0 || PanelPixels64 > MAX_int32)
+		{
+			return false;
+		}
 
 		const int32 HeaderH = 26;
 		const int32 RowHdrH = 22;
 		const int32 FooterH = 26;
 		const int32 Pad = 4;
-		const int32 TotalW = NumCols * PanelW + (NumCols + 1) * Pad;
-		const int32 TotalH = HeaderH + 2 * (RowHdrH + PanelH) + Pad + FooterH;
+		const int64 TotalW64 = static_cast<int64>(NumCols) * static_cast<int64>(PanelW) + static_cast<int64>(NumCols + 1) * static_cast<int64>(Pad);
+		const int64 TotalH64 = static_cast<int64>(HeaderH) + 2 * (static_cast<int64>(RowHdrH) + static_cast<int64>(PanelH)) + static_cast<int64>(Pad) + static_cast<int64>(FooterH);
+		if (TotalW64 <= 0 || TotalH64 <= 0 || TotalW64 > MAX_int32 || TotalH64 > MAX_int32 || (TotalW64 * TotalH64) > MAX_int32)
+		{
+			return false;
+		}
+		const int32 TotalW = static_cast<int32>(TotalW64);
+		const int32 TotalH = static_cast<int32>(TotalH64);
 
 		TArray<FColor> Canvas;
 		Canvas.Init(FColor(16, 18, 24, 255), TotalW * TotalH);
@@ -862,7 +919,7 @@ namespace ADO_NS
 			const FVector CamRight = CamBasis.GetScaledAxis(EAxis::Y);
 			const FVector CamUp = CamBasis.GetScaledAxis(EAxis::Z);
 
-			const float DepthCeiling = F.bOrthographic ? 65000.0f : 5.0e5f;
+			const float DepthCeiling = 5.0e5f;
 			double MinD = 1.0e12;
 			for (const FLinearColor& D : F.DepthPixels)
 			{
