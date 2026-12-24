@@ -1575,9 +1575,13 @@ namespace ADO_NS
 			: EVisibilityBasedAnimTickOption::AlwaysTickPoseAndRefreshBones;
 		const bool bPrevWaitForParallelClothTask = SkelCloth ? SkelCloth->bWaitForParallelClothTask : false;
 		int32 PrevForcedLodModel = 0;
+		int32 PrevPredictedLod = 0;
+		float PrevMaxDistanceFactor = 0.0f;
 		bool bLockedClothLod = false;
 		if (SkinnedCloth)
 		{
+			PrevPredictedLod = SkinnedCloth->GetPredictedLODLevel();
+			PrevMaxDistanceFactor = SkinnedCloth->MaxDistanceFactor;
 			if (const FIntProperty* ForcedLodProp = FindFProperty<FIntProperty>(USkinnedMeshComponent::StaticClass(), TEXT("ForcedLodModel")))
 			{
 				PrevForcedLodModel = ForcedLodProp->GetPropertyValue_InContainer(SkinnedCloth);
@@ -1587,11 +1591,12 @@ namespace ADO_NS
 				PrevForcedLodModel = SkinnedCloth->GetForcedLOD();
 			}
 			// Preserve caller-forced LOD (SetForcedLOD does not update PredictedLODLevel until next tick);
-			// only lock when LOD is currently auto (PrevForcedLodModel <= 0).
+			// only lock rendered LOD when LOD is currently auto (PrevForcedLodModel <= 0).
 			if (PrevForcedLodModel <= 0)
 			{
-				const int32 LockLod = FMath::Max(0, SkinnedCloth->GetPredictedLODLevel());
-				SkinnedCloth->SetForcedLOD(LockLod + 1);
+				const int32 LockLod = FMath::Max(0, PrevPredictedLod);
+				static_cast<ILODSyncInterface*>(SkinnedCloth)->SetForceRenderedLOD(LockLod);
+				SkinnedCloth->UpdateLODStatus();
 				bLockedClothLod = true;
 			}
 		}
@@ -1741,7 +1746,14 @@ namespace ADO_NS
 				{
 					if (USkinnedMeshComponent* LiveSkinned = Cast<USkinnedMeshComponent>(LiveCloth))
 					{
-						LiveSkinned->SetForcedLOD(PrevForcedLodModel);
+						// Restore rendered-LOD override, PredictedLODLevel, and MaxDistanceFactor directly without
+						// calling UpdateLODStatus(), which would overwrite PredictedLODLevel with the close-up capture
+						// LOD from MeshObject->MinDesiredLODLevel or double-apply r.SkeletalMeshLODBias.
+						// MarkRenderStateDirty() + SendAllEndOfFrameUpdates() rebuilds MeshObject from these restored values.
+						static_cast<ILODSyncInterface*>(LiveSkinned)->SetForceRenderedLOD(PrevForcedLodModel - 1);
+						LiveSkinned->SetPredictedLODLevel(PrevPredictedLod);
+						LiveSkinned->MaxDistanceFactor = PrevMaxDistanceFactor;
+						LiveSkinned->MarkRenderStateDirty();
 					}
 				}
 				if (USkeletalMeshComponent* LiveSkelCloth = Cast<USkeletalMeshComponent>(LiveCloth))
@@ -1753,6 +1765,13 @@ namespace ADO_NS
 					{
 						// Releases temporary Editor cloth simulation instances when bUpdateClothInEditor is restored to false
 						LiveSkelCloth->RecreateClothingActors();
+					}
+				}
+				if (bLockedClothLod || bCreatedTempClothActors)
+				{
+					if (UWorld* EndWorld = WeakClothWorld.Get(); IsValid(EndWorld))
+					{
+						EndWorld->SendAllEndOfFrameUpdates();
 					}
 				}
 			}

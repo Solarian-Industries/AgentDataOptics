@@ -1112,14 +1112,27 @@ namespace ADO_NS
 						}
 						if (CopiedWeights.Num() == 0) continue;
 
-						const bool bHasPec = (ProtMask != 0u);
 						FLod0SourceVert Src;
 						Src.Pos = P;
 						Src.Normal = ComputeVertexAvgNormal(*Lod0MD, Lod0InstNorm, VID);
-						Src.bHasPec = bHasPec;
-						if (bHasPec)
+						if (ProtMask != 0u)
 						{
 							Src.Weights = UE::AnimationCore::FBoneWeights::Create(CopiedWeights);
+							ProtMask = 0u;
+							for (const UE::AnimationCore::FBoneWeight& NormalizedBW : Src.Weights)
+							{
+								if (NormalizedBW.GetWeight() > 0.01f)
+								{
+									if (const uint8* Bit = ProtectedBoneToBit.Find(NormalizedBW.GetBoneIndex()))
+									{
+										ProtMask |= *Bit;
+									}
+								}
+							}
+						}
+						Src.bHasPec = (ProtMask != 0u);
+						if (Src.bHasPec)
+						{
 							PecBounds += P;
 							bAnyLod0Pec = true;
 						}
@@ -1237,8 +1250,11 @@ namespace ADO_NS
 							}
 							if (BestSrcIdx != INDEX_NONE && AllLod0Verts[BestSrcIdx].bHasPec)
 							{
-								const uint8 MissingSurvivingMask = static_cast<uint8>((AllLod0ProtectedMasks[BestSrcIdx] & SurvivingMask) & ~ExistingMask);
-								if (MissingSurvivingMask != 0u)
+								const uint8 SrcSurvivingMask = static_cast<uint8>(AllLod0ProtectedMasks[BestSrcIdx] & SurvivingMask);
+								const uint8 ExistingSurvivingMask = static_cast<uint8>(ExistingMask & SurvivingMask);
+								const uint8 MissingSurvivingMask = static_cast<uint8>(SrcSurvivingMask & ~ExistingSurvivingMask);
+								const bool bPreservesExistingProtected = ((ExistingSurvivingMask & ~SrcSurvivingMask) == 0u);
+								if (MissingSurvivingMask != 0u && bPreservesExistingProtected)
 								{
 									if (!bCalledLodModify)
 									{
