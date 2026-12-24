@@ -518,6 +518,7 @@ namespace ADO_NS
 						if (CurBg.Num() == SafeRes * SafeRes)
 						{
 							int32 MidActiveCnt = 0;
+							int32 LatestFrameActiveCnt = 0;
 							bool bMidHasNan = false;
 							int32 MinX = SafeRes, MaxX = -1, MinY = SafeRes, MaxY = -1;
 							for (int32 Py = 0; Py < SafeRes; ++Py)
@@ -540,6 +541,10 @@ namespace ADO_NS
 									const FLinearColor SafeB = bBFin ? B : FLinearColor::Black;
 									const float Diff = bCFin ? (FMath::Abs(C.R - SafeB.R) + FMath::Abs(C.G - SafeB.G) + FMath::Abs(C.B - SafeB.B)) : 0.0f;
 									const float DiffN = (bScanMidNext && bCNFin) ? (FMath::Abs(CN.R - SafeB.R) + FMath::Abs(CN.G - SafeB.G) + FMath::Abs(CN.B - SafeB.B)) : 0.0f;
+									if (bScanMidNext ? (DiffN > 0.03f) : (Diff > 0.03f))
+									{
+										++LatestFrameActiveCnt;
+									}
 									if (Diff > 0.03f || DiffN > 0.03f)
 									{
 										++MidActiveCnt;
@@ -609,7 +614,10 @@ namespace ADO_NS
 												++ZoomActiveCnt;
 											}
 										}
-										if (bZoomHasNan || ZoomActiveCnt > MidActiveCnt || (bScanMidNext && ZoomActiveCnt > 0))
+										// Compare ZoomVfx1 directly against LatestFrameActiveCnt (VfxAov1Next when bScanMidNext,
+										// else VfxAov1) at the exact same frozen simulation timestamp, and require
+										// ZoomActiveCnt >= MidActiveCnt so replacing {VfxAov1, VfxAov1Next} never regresses coverage.
+										if (bZoomHasNan || (ZoomActiveCnt > LatestFrameActiveCnt && ZoomActiveCnt >= MidActiveCnt))
 										{
 											bool bGotZoomNext = false;
 											if (bIsNiagaraLike)
@@ -633,38 +641,7 @@ namespace ADO_NS
 													ZoomVfx1Next.Reset();
 												}
 											}
-
-											// Compare apples-to-apples: 2-frame union vs 2-frame union when bScanMidNext was active,
-											// or single-frame vs single-frame otherwise, and never drop a NaN caught in ZoomVfx1/ZoomVfx1Next.
-											int32 ZoomCompareCnt = ZoomActiveCnt;
-											if (bGotZoomNext && ZoomVfx1Next.Num() == SafeRes * SafeRes)
-											{
-												int32 ZoomUnionCnt = 0;
-												for (int32 zi = 0; zi < SafeRes * SafeRes; ++zi)
-												{
-													const FLinearColor& C = ZoomVfx1[zi];
-													const FLinearColor& CN = ZoomVfx1Next[zi];
-													const FLinearColor& B = ZoomBg[zi];
-													const bool bCFin = FMath::IsFinite(C.R) && FMath::IsFinite(C.G) && FMath::IsFinite(C.B);
-													const bool bCNFin = FMath::IsFinite(CN.R) && FMath::IsFinite(CN.G) && FMath::IsFinite(CN.B);
-													const bool bBFin = FMath::IsFinite(B.R) && FMath::IsFinite(B.G) && FMath::IsFinite(B.B);
-													if ((!bCFin || !bCNFin) && bBFin) { bZoomHasNan = true; continue; }
-													if (!bCFin && !bCNFin) continue;
-													const FLinearColor SafeB = bBFin ? B : FLinearColor::Black;
-													const float D0 = bCFin ? (FMath::Abs(C.R - SafeB.R) + FMath::Abs(C.G - SafeB.G) + FMath::Abs(C.B - SafeB.B)) : 0.0f;
-													const float D1 = bCNFin ? (FMath::Abs(CN.R - SafeB.R) + FMath::Abs(CN.G - SafeB.G) + FMath::Abs(CN.B - SafeB.B)) : 0.0f;
-													if (D0 > 0.03f || D1 > 0.03f)
-													{
-														++ZoomUnionCnt;
-													}
-												}
-												if (bScanMidNext)
-												{
-													ZoomCompareCnt = ZoomUnionCnt;
-												}
-											}
-
-											if (bZoomHasNan || (bGotZoomNext && ZoomCompareCnt > MidActiveCnt))
+											if (bGotZoomNext || bZoomHasNan)
 											{
 												BgAov1.HdrColorPixels = MoveTemp(ZoomBg);
 												VfxAov1.HdrColorPixels = MoveTemp(ZoomVfx1);
