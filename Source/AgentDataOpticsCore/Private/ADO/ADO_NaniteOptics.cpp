@@ -62,19 +62,21 @@ namespace ADO_NS
 		const IConsoleVariable* CVarNaniteProject = IConsoleManager::Get().FindConsoleVariable(TEXT("r.Nanite.ProjectEnabled"));
 		const IConsoleVariable* CVarNaniteAllowSkinned = IConsoleManager::Get().FindConsoleVariable(TEXT("r.Nanite.AllowSkinnedMeshes"));
 		const IConsoleVariable* CVarSkinnedRenderNanite = IConsoleManager::Get().FindConsoleVariable(TEXT("r.SkinnedMesh.RenderNanite"));
-		const bool bGlobalNaniteEnabled =
+		const bool bNaniteProjectEnabled =
 			!bForwardShadingEnabled &&
-			(!CVarNanite || CVarNanite->GetInt() != 0) &&
 			(!CVarNaniteProject || CVarNaniteProject->GetInt() != 0);
+		const bool bGlobalNaniteEnabled =
+			bNaniteProjectEnabled &&
+			(!CVarNanite || CVarNanite->GetInt() != 0);
 		const bool bSkinnedNaniteEnabled =
 			bGlobalNaniteEnabled &&
 			(!CVarNaniteAllowSkinned || CVarNaniteAllowSkinned->GetInt() != 0) &&
 			(!CVarSkinnedRenderNanite || CVarSkinnedRenderNanite->GetInt() != 0);
 		const IConsoleVariable* CVarVsm = IConsoleManager::Get().FindConsoleVariable(TEXT("r.Shadow.Virtual.Enable"));
 		const IConsoleVariable* CVarVsmProject = IConsoleManager::Get().FindConsoleVariable(TEXT("r.Shadow.Virtual.ProjectEnabled"));
-		// Matches UE 5.9 RenderUtils.cpp:1694-1715 (UseVirtualShadowMaps): requires Nanite + ProjectEnabled + Enable != 0
+		// Matches UE 5.9 RenderUtils.cpp:1694-1715 (UseVirtualShadowMaps): requires Nanite.ProjectEnabled (NOT runtime r.Nanite) + VSM ProjectEnabled + Enable != 0
 		Report.bVirtualShadowMapsEnabled =
-			bGlobalNaniteEnabled &&
+			bNaniteProjectEnabled &&
 			(CVarVsm ? (CVarVsm->GetInt() != 0) : false) &&
 			(!CVarVsmProject || CVarVsmProject->GetInt() != 0);
 #if ADO_WITH_GEOMETRY_COLLECTION
@@ -270,7 +272,7 @@ namespace ADO_NS
 			}
 			else if (const USkinnedMeshComponent* Skinned = Cast<USkinnedMeshComponent>(Prim))
 			{
-				bExplicitlyDisallowed = Skinned->IsDisallowNanite() || Skinned->IsForceDisableNanite() || Skinned->ShouldCPUSkin();
+				bExplicitlyDisallowed = Skinned->IsDisallowNanite() || Skinned->IsForceDisableNanite() || Skinned->ShouldCPUSkin() || (Skinned->bHideSkin != 0);
 				if (const USkeletalMesh* SkelMesh = Cast<USkeletalMesh>(Skinned->GetSkinnedAsset()))
 				{
 					AuditSkeletalMesh(SkelMesh, ActorName, CompName);
@@ -374,6 +376,15 @@ namespace ADO_NS
 				if (CAC && CAC->GetChildActor())
 				{
 					SelfRef(CAC->GetChildActor(), SelfRef);
+				}
+			}
+			TArray<AActor*> AttachedActors;
+			Actor->GetAttachedActors(AttachedActors, /*bResetArray=*/true, /*bRecursivelyIncludeAttachedActors=*/false);
+			for (const AActor* Attached : AttachedActors)
+			{
+				if (Attached)
+				{
+					SelfRef(Attached, SelfRef);
 				}
 			}
 		};

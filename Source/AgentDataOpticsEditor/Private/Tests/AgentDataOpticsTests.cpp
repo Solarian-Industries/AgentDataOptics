@@ -48,6 +48,7 @@
 #include "Engine/Level.h"
 #include "Engine/PostProcessVolume.h"
 #include "Engine/SkeletalMesh.h"
+#include "Engine/SkeletalMeshLODSettings.h"
 #include "Engine/SkinnedAssetCommon.h"
 #include "Engine/StaticMesh.h"
 #include "Engine/TextureCubeArray.h"
@@ -75,6 +76,7 @@
 #include "Materials/MaterialExpressionTextureSampleParameterCubeArray.h"
 #include "Materials/MaterialExpressionVectorParameter.h"
 #include "Materials/MaterialFunction.h"
+#include "Materials/MaterialInstanceConstant.h"
 #include "Materials/MaterialInstanceDynamic.h"
 #include "PrimitiveSceneProxy.h"
 #include "MeshDescription.h"
@@ -6539,6 +6541,341 @@ bool FADOBugHunt4Wave1RegressionsTest::RunTest(const FString& Parameters)
 			DiffRep.RimNormalTiltGainDeg, *DiffRep.SummaryLog),
 			DiffRep.RimNormalTiltGainDeg < 5.0f);
 		TestEqual(TEXT("Hard-edged shifted cube reports zero folded triangles"), DiffRep.FoldedOrDegenerateTriangleCount, 0);
+	}
+
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+	FADOBugHunt4Wave2RegressionsTest,
+	"AgentDataOptics.BugHunt4.Wave2Regressions",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FADOBugHunt4Wave2RegressionsTest::RunTest(const FString& Parameters)
+{
+	FPreviewScene PreviewScene;
+	UWorld* World = PreviewScene.GetWorld();
+	UAgentDataOpticsSubsystem* Sub = GEditor ? GEditor->GetEditorSubsystem<UAgentDataOpticsSubsystem>() : nullptr;
+	if (!TestNotNull(TEXT("Test world available"), World) || !TestNotNull(TEXT("AgentDataOpticsSubsystem available"), Sub))
+	{
+		return false;
+	}
+
+	// 1. Bug #34 & #38: AutoFixModularCharacterSeams rejects BodyComponent == FaceComponent AND preserves external UMorphTargets on CommitMeshDescription
+	{
+		auto MakeOpenCollarSkelMesh = [](const TCHAR* Name, float GapOffsetZ) -> USkeletalMesh*
+		{
+			USkeletalMesh* Mesh = NewObject<USkeletalMesh>(GetTransientPackage(),
+				MakeUniqueObjectName(GetTransientPackage(), USkeletalMesh::StaticClass(), Name), RF_Transient);
+			USkeleton* Skel = NewObject<USkeleton>(GetTransientPackage(),
+				MakeUniqueObjectName(GetTransientPackage(), USkeleton::StaticClass(), *(FString(Name) + TEXT("_Skel"))), RF_Transient);
+			{
+				FReferenceSkeletonModifier Mod(Mesh->GetRefSkeleton(), Skel);
+				Mod.Add(FMeshBoneInfo(TEXT("root"), TEXT("root"), INDEX_NONE), FTransform::Identity);
+				Mod.Add(FMeshBoneInfo(TEXT("neck_01"), TEXT("neck_01"), 0), FTransform(FVector(0.0, 0.0, 10.0)));
+			}
+			Skel->RecreateBoneTree(Mesh);
+			Mesh->SetSkeleton(Skel);
+
+			FSkeletalMeshLODInfo& Lod0 = Mesh->AddLODInfo();
+			Lod0.BuildSettings.bRecomputeNormals = false;
+			Lod0.BuildSettings.bRecomputeTangents = true;
+			if (FSkeletalMeshModel* ImportedModel = Mesh->GetImportedModel())
+			{
+				if (ImportedModel->LODModels.Num() == 0)
+				{
+					ImportedModel->LODModels.Add(new FSkeletalMeshLODModel());
+				}
+			}
+
+			FMeshDescription MD;
+			FSkeletalMeshAttributes Attrs(MD);
+			Attrs.Register();
+			TVertexAttributesRef<FVector3f> VPos = Attrs.GetVertexPositions();
+			TVertexInstanceAttributesRef<FVector3f> INorm = Attrs.GetVertexInstanceNormals();
+			TVertexInstanceAttributesRef<FVector2f> IUV = Attrs.GetVertexInstanceUVs();
+			IUV.SetNumChannels(1);
+			FSkinWeightsVertexAttributesRef VSW = Attrs.GetVertexSkinWeights();
+			const FPolygonGroupID PG = MD.CreatePolygonGroup();
+
+			// Open quad ring around Z = 10 + GapOffsetZ
+			const FVector3f P[4] = {
+				FVector3f(-5.0f, 0.0f, 5.0f + GapOffsetZ),
+				FVector3f( 5.0f, 0.0f, 5.0f + GapOffsetZ),
+				FVector3f( 5.0f, 0.0f, 10.0f + GapOffsetZ),
+				FVector3f(-5.0f, 0.0f, 10.0f + GapOffsetZ)
+			};
+			FVertexID V[4];
+			UE::AnimationCore::FBoneWeight W0(0, 1.0f);
+			const UE::AnimationCore::FBoneWeights UnitW = UE::AnimationCore::FBoneWeights::Create({ W0 });
+			for (int32 i = 0; i < 4; ++i)
+			{
+				V[i] = MD.CreateVertex();
+				VPos[V[i]] = P[i];
+				VSW.Set(V[i], UnitW);
+			}
+			auto EmitTri = [&](int32 A, int32 B, int32 C)
+			{
+				TArray<FVertexInstanceID> VIs;
+				for (int32 Idx : { A, B, C })
+				{
+					const FVertexInstanceID VI = MD.CreateVertexInstance(V[Idx]);
+					INorm[VI] = FVector3f(0.0f, -1.0f, 0.0f);
+					IUV.Set(VI, 0, FVector2f((Idx == 1 || Idx == 2) ? 1.0f : 0.0f, (Idx >= 2) ? 1.0f : 0.0f));
+					VIs.Add(VI);
+				}
+				MD.CreatePolygon(PG, VIs);
+			};
+			EmitTri(0, 2, 1);
+			EmitTri(0, 3, 2);
+
+			Mesh->CreateMeshDescription(0, MoveTemp(MD));
+			Mesh->CommitMeshDescription(0);
+			Mesh->PostEditChange();
+			return Mesh;
+		};
+
+		TStrongObjectPtr<USkeletalMesh> BodyMesh(MakeOpenCollarSkelMesh(TEXT("BH4_SeamBody"), 0.0f));
+		TStrongObjectPtr<USkeletalMesh> FaceMesh(MakeOpenCollarSkelMesh(TEXT("BH4_SeamFace"), 0.25f));
+
+		// Register an external/procedural UMorphTarget NOT stored in FMeshDescription
+		UMorphTarget* ExternalMorph = NewObject<UMorphTarget>(BodyMesh.Get(), FName(TEXT("ADO_BH4_ExternalMorph")));
+		ExternalMorph->BaseSkelMesh = BodyMesh.Get();
+		ExternalMorph->GetMorphLODModels().SetNum(1);
+		FMorphTargetDelta MD0;
+		MD0.SourceIdx = 0;
+		MD0.PositionDelta = FVector3f(0.0f, 0.0f, 2.0f);
+		ExternalMorph->GetMorphLODModels()[0].Vertices.Add(MD0);
+		ExternalMorph->GetMorphLODModels()[0].NumVertices = 1;
+		ExternalMorph->GetMorphLODModels()[0].NumBaseMeshVerts = 4;
+		ExternalMorph->GetMorphLODModels()[0].SectionIndices.Add(0);
+		BodyMesh->RegisterMorphTarget(ExternalMorph, /*bInvalidateRenderData=*/false);
+		BodyMesh->InitMorphTargets(/*bInKeepEmptyMorphTargets=*/false);
+		TestNotNull(TEXT("Pre-condition: External UMorphTarget registered on BodyMesh"),
+			BodyMesh->FindMorphTarget(FName(TEXT("ADO_BH4_ExternalMorph"))));
+
+		AActor* SeamActor = World->SpawnActor<AActor>();
+		ON_SCOPE_EXIT { if (IsValid(SeamActor)) SeamActor->Destroy(); };
+		USkeletalMeshComponent* BodyComp = NewObject<USkeletalMeshComponent>(SeamActor, TEXT("Body"));
+		BodyComp->SetSkeletalMesh(BodyMesh.Get());
+		SeamActor->SetRootComponent(BodyComp);
+		BodyComp->RegisterComponent();
+
+		USkeletalMeshComponent* FaceComp = NewObject<USkeletalMeshComponent>(SeamActor, TEXT("Face"));
+		FaceComp->SetSkeletalMesh(FaceMesh.Get());
+		FaceComp->SetupAttachment(BodyComp);
+		FaceComp->RegisterComponent();
+
+		// Bug #38: BodyComponent == FaceComponent must be rejected cleanly (no self-prerequisite tick cycle!)
+		const FADOModularSeamFixReport SelfFix = Sub->AutoFixModularCharacterSeams(
+			BodyComp, BodyComp, true, false, false, true, false, 25.0f, 2.5f, false);
+		TestFalse(TEXT("AutoFixModularCharacterSeams rejects BodyComponent == FaceComponent"), SelfFix.bSuccess);
+
+		// Bug #34: Welding Body<->Face must preserve external UMorphTarget on BodyMesh
+		const FADOModularSeamFixReport WeldFix = Sub->AutoFixModularCharacterSeams(
+			BodyComp, FaceComp, true, false, false, false, false, 25.0f, 2.5f, false);
+		TestTrue(FString::Printf(TEXT("AutoFixModularCharacterSeams succeeds on distinct Body/Face (%s)"), *WeldFix.SummaryLog), WeldFix.bSuccess);
+		TestNotNull(TEXT("Bug #34: External UMorphTarget survives CommitMeshDescription during seam weld"),
+			BodyMesh->FindMorphTarget(FName(TEXT("ADO_BH4_ExternalMorph"))));
+	}
+
+	// 2. Bug #43: Token-aware IsSkinMaterialSlotName allows MI_Brown_Skin & MI_Skye_Head while still excluding MI_EyeLeft
+	{
+		UMaterial* BaseSkinMat = NewObject<UMaterial>(GetTransientPackage(),
+			MakeUniqueObjectName(GetTransientPackage(), UMaterial::StaticClass(), TEXT("BH4_SkinBase")), RF_Transient);
+		UMaterialExpressionScalarParameter* TilingParam = NewObject<UMaterialExpressionScalarParameter>(BaseSkinMat);
+		TilingParam->ParameterName = FName(TEXT("Micro Skin Tiling"));
+		TilingParam->DefaultValue = 1.0f;
+		BaseSkinMat->GetExpressionCollection().AddExpression(TilingParam);
+		BaseSkinMat->GetEditorOnlyData()->EmissiveColor.Connect(0, TilingParam);
+		BaseSkinMat->PostEditChange();
+
+		UMaterialInstanceConstant* EyeMic = NewObject<UMaterialInstanceConstant>(GetTransientPackage(),
+			MakeUniqueObjectName(GetTransientPackage(), UMaterialInstanceConstant::StaticClass(), TEXT("MI_EyeLeft")), RF_Transient);
+		EyeMic->SetParentEditorOnly(BaseSkinMat);
+		EyeMic->SetScalarParameterValueEditorOnly(FMaterialParameterInfo(FName(TEXT("Micro Skin Tiling"))), 1.0f);
+		EyeMic->PostEditChange();
+
+		UMaterialInstanceConstant* BrownSkinMic = NewObject<UMaterialInstanceConstant>(GetTransientPackage(),
+			MakeUniqueObjectName(GetTransientPackage(), UMaterialInstanceConstant::StaticClass(), TEXT("MI_Brown_Skin")), RF_Transient);
+		BrownSkinMic->SetParentEditorOnly(BaseSkinMat);
+		BrownSkinMic->SetScalarParameterValueEditorOnly(FMaterialParameterInfo(FName(TEXT("Micro Skin Tiling"))), 10.0f);
+		BrownSkinMic->PostEditChange();
+
+		UMaterialInstanceConstant* SkyeHeadMic = NewObject<UMaterialInstanceConstant>(GetTransientPackage(),
+			MakeUniqueObjectName(GetTransientPackage(), UMaterialInstanceConstant::StaticClass(), TEXT("MI_Skye_Head")), RF_Transient);
+		SkyeHeadMic->SetParentEditorOnly(BaseSkinMat);
+		SkyeHeadMic->SetScalarParameterValueEditorOnly(FMaterialParameterInfo(FName(TEXT("Micro Skin Tiling"))), 2.0f);
+		SkyeHeadMic->PostEditChange();
+
+		const TArray<ADOPoseTestHelpers::FBoneDef> SimpleBones = { { TEXT("root"), INDEX_NONE, FTransform::Identity } };
+		TStrongObjectPtr<USkeletalMesh> DummySkel(ADOPoseTestHelpers::BuildSkeletonOnlyMesh(TEXT("BH4_SkinMatMesh"), SimpleBones));
+		DummySkel->GetMaterials().Reset();
+		DummySkel->GetMaterials().Add(FSkeletalMaterial(EyeMic, FName(TEXT("EyeSlot"))));
+		DummySkel->GetMaterials().Add(FSkeletalMaterial(BrownSkinMic, FName(TEXT("SkinSlot"))));
+
+		AActor* SkinActor = World->SpawnActor<AActor>();
+		ON_SCOPE_EXIT { if (IsValid(SkinActor)) SkinActor->Destroy(); };
+		USkeletalMeshComponent* BodyComp = NewObject<USkeletalMeshComponent>(SkinActor, TEXT("Body"));
+		BodyComp->SetSkeletalMesh(DummySkel.Get());
+		BodyComp->SetMaterial(0, EyeMic);
+		BodyComp->SetMaterial(1, BrownSkinMic);
+		SkinActor->SetRootComponent(BodyComp);
+		BodyComp->RegisterComponent();
+
+		USkeletalMeshComponent* FaceComp = NewObject<USkeletalMeshComponent>(SkinActor, TEXT("Face"));
+		FaceComp->SetSkeletalMesh(DummySkel.Get());
+		FaceComp->SetMaterial(0, EyeMic);
+		FaceComp->SetMaterial(1, SkyeHeadMic);
+		FaceComp->SetupAttachment(BodyComp);
+		FaceComp->RegisterComponent();
+
+		const FADOMetaHumanBakedTextureSeamReport SkinRep = Sub->AuditMetaHumanBakedTextureSeams(BodyComp, FaceComp, 0.5f, 1.2f);
+		TestTrue(FString::Printf(TEXT("MI_Brown_Skin selected over MI_EyeLeft (BodyMicroSkinTiling=%.1f)"), SkinRep.BodyMicroSkinTiling),
+			FMath::IsNearlyEqual(SkinRep.BodyMicroSkinTiling, 10.0f, 0.1f));
+		TestTrue(FString::Printf(TEXT("MI_Skye_Head selected over MI_EyeLeft (HeadMicroSkinTiling=%.1f)"), SkinRep.HeadMicroSkinTiling),
+			FMath::IsNearlyEqual(SkinRep.HeadMicroSkinTiling, 2.0f, 0.1f));
+		TestTrue(TEXT("Token-aware skin selection detects micro-tiling mismatch between MI_Brown_Skin and MI_Skye_Head"),
+			SkinRep.bMicroTilingMismatch);
+	}
+
+	// 3. Bug #44 & #49: AutoFixMetaHumanBreastLodParity survives short/missing ImportedModel LODModels AND cleans BonesToRemove on LOD 0
+	{
+		const TArray<ADOPoseTestHelpers::FBoneDef> PecBones = {
+			{ TEXT("root"),           INDEX_NONE, FTransform::Identity },
+			{ TEXT("spine_04"),       0, FTransform(FVector(0.0, 0.0, 120.0)) },
+			{ TEXT("clavicle_l"),     1, FTransform(FVector(10.0, 0.0, 15.0)) },
+			{ TEXT("clavicle_pec_l"), 2, FTransform(FVector(5.0, 12.0, -4.0)) }
+		};
+		TStrongObjectPtr<USkeletalMesh> TwoLodPecMesh(ADOPoseTestHelpers::BuildSkeletonOnlyMesh(TEXT("BH4_ShortImportedModel"), PecBones, 2));
+		// BuildSkeletonOnlyMesh populates LODInfo for 2 LODs without populating ImportedModel->LODModels[0..1] -> reproduces Bug #44 crash!
+		USkeletalMeshLODSettings* SharedSettings = NewObject<USkeletalMeshLODSettings>(GetTransientPackage(), NAME_None, RF_Transient);
+		TwoLodPecMesh->SetLODSettings(SharedSettings);
+		for (int32 LodIdx = 0; LodIdx < 2; ++LodIdx)
+		{
+			if (FSkeletalMeshLODInfo* LI = TwoLodPecMesh->GetLODInfo(LodIdx))
+			{
+				FBoneReference BR;
+				BR.BoneName = FName(TEXT("clavicle_pec_l"));
+				LI->BonesToRemove.Add(BR);
+			}
+		}
+
+		AActor* PecActor = World->SpawnActor<AActor>();
+		ON_SCOPE_EXIT { if (IsValid(PecActor)) PecActor->Destroy(); };
+		USkeletalMeshComponent* PecComp = NewObject<USkeletalMeshComponent>(PecActor, TEXT("Body"));
+		PecComp->SetSkeletalMesh(TwoLodPecMesh.Get());
+		PecActor->SetRootComponent(PecComp);
+		PecComp->RegisterComponent();
+
+		const FADOMetaHumanBreastLodFixReport PecFix = Sub->AutoFixMetaHumanBreastLodParity(PecComp, true, false, false, 3.0f, false);
+		TestTrue(FString::Printf(TEXT("Bug #44: AutoFixMetaHumanBreastLodParity succeeds safely with missing ImportedModel LODModels (%s)"), *PecFix.SummaryLog), PecFix.bSuccess);
+		TestTrue(TEXT("Bug #44: Cloned mesh-local LODSettings without crashing"), PecFix.bClonedLocalLodSettings);
+		TestEqual(TEXT("Bug #49: Restored clavicle_pec_l from BonesToRemove on BOTH LOD 0 and LOD 1"), PecFix.RestoredBonesInLodInfoCount, 2);
+		TestEqual(TEXT("Bug #49: LOD 0 BonesToRemove is now empty"), TwoLodPecMesh->GetLODInfo(0)->BonesToRemove.Num(), 0);
+	}
+
+	// 4. Bug #55: AuditSkeletalBoneStretchAndProportions reports violating bone (not passing bone with larger |ln(ratio)|) under asymmetric bounds
+	{
+		const TArray<ADOPoseTestHelpers::FBoneDef> AsymBones = {
+			{ TEXT("root"),       INDEX_NONE, FTransform::Identity },
+			{ TEXT("spine_03"),   0, FTransform(FVector(0.0, 0.0, 100.0)) },
+			{ TEXT("upperarm_l"), 1, FTransform(FVector(20.0, 0.0, 0.0)) },
+			{ TEXT("hand_l"),     2, FTransform(FVector(20.0, 0.0, 0.0)) }
+		};
+		TStrongObjectPtr<USkeletalMesh> AsymMesh(ADOPoseTestHelpers::BuildSkeletonOnlyMesh(TEXT("BH4_AsymStretch"), AsymBones));
+		AActor* AsymActor = World->SpawnActor<AActor>();
+		ON_SCOPE_EXIT { if (IsValid(AsymActor)) AsymActor->Destroy(); };
+		USkeletalMeshComponent* AsymComp = NewObject<USkeletalMeshComponent>(AsymActor, TEXT("Body"));
+		AsymComp->SetSkeletalMesh(AsymMesh.Get());
+		AsymActor->SetRootComponent(AsymComp);
+		AsymComp->RegisterComponent();
+		AsymComp->InitAnim(true);
+		AsymComp->RefreshBoneTransforms();
+		{
+			TArray<FTransform>& CS = AsymComp->GetEditableComponentSpaceTransforms();
+			CS = AsymComp->GetComponentSpaceTransforms();
+			// upperarm_l: 20 -> 26 cm (1.30x, |ln|=0.262, PASSES MaxAllowed=1.50)
+			// hand_l: 20 -> 17 cm (0.85x, |ln|=0.163, FAILS MinAllowed=0.90)
+			CS[2].SetLocation(CS[1].GetLocation() + FVector(26.0, 0.0, 0.0));
+			CS[3].SetLocation(CS[2].GetLocation() + FVector(17.0, 0.0, 0.0));
+			AsymComp->ApplyEditedComponentSpaceTransforms();
+		}
+		const FADOSkeletalBoneStretchReport AsymRep = Sub->AuditSkeletalBoneStretchAndProportions(AsymComp, 1.50f, 0.90f, 1.0f);
+		TestFalse(TEXT("Asymmetric stretch/compression fails audit"), AsymRep.bPassed);
+		TestEqual(TEXT("Bug #55: WorstBoneName reports threshold-violating hand_l instead of passing upperarm_l"),
+			AsymRep.WorstBoneName, FString(TEXT("hand_l")));
+		TestEqual(TEXT("Bug #55: FailureCode is SKELETAL_POSE_BONE_COMPRESSION_DETECTED"),
+			AsymRep.FailureCode, FString(TEXT("SKELETAL_POSE_BONE_COMPRESSION_DETECTED")));
+	}
+
+	// 5. Bug #56 & #57: NaniteOptics recurses into GetAttachedActors, excludes bHideSkin, and keeps bVirtualShadowMapsEnabled when r.Nanite=0
+	{
+		ADO_NS::FScopedIntCVarOverrides ScopedNanite(false);
+		ScopedNanite.OverrideInt(TEXT("r.ForwardShading"), 0);
+		ScopedNanite.OverrideInt(TEXT("r.Nanite"), 1);
+		ScopedNanite.OverrideInt(TEXT("r.Nanite.ProjectEnabled"), 1);
+		ScopedNanite.OverrideInt(TEXT("r.Nanite.AllowSkinnedMeshes"), 1);
+		ScopedNanite.OverrideInt(TEXT("r.SkinnedMesh.RenderNanite"), 1);
+		ScopedNanite.OverrideInt(TEXT("r.Shadow.Virtual.Enable"), 1);
+		ScopedNanite.OverrideInt(TEXT("r.Shadow.Virtual.ProjectEnabled"), 1);
+
+		TStrongObjectPtr<UStaticMesh> NaniteSM(NewObject<UStaticMesh>(GetTransientPackage(),
+			MakeUniqueObjectName(GetTransientPackage(), UStaticMesh::StaticClass(), TEXT("BH4_AttachedNaniteSM")), RF_Transient));
+		NaniteSM->GetNaniteSettings().bEnabled = true;
+
+		AActor* ParentActor = World->SpawnActor<AActor>();
+		AActor* ChildActor = World->SpawnActor<AActor>();
+		ON_SCOPE_EXIT
+		{
+			if (IsValid(ChildActor)) ChildActor->Destroy();
+			if (IsValid(ParentActor)) ParentActor->Destroy();
+		};
+		USceneComponent* ParentRoot = NewObject<USceneComponent>(ParentActor, TEXT("Root"));
+		ParentActor->SetRootComponent(ParentRoot);
+		ParentRoot->RegisterComponent();
+
+		UStaticMeshComponent* ChildSMC = NewObject<UStaticMeshComponent>(ChildActor, TEXT("AttachedNaniteWeapon"));
+		ChildSMC->SetStaticMesh(NaniteSM.Get());
+		ChildSMC->CastShadow = true;
+		ChildSMC->bOwnerNoSee = true;
+		ChildSMC->bCastHiddenShadow = true;
+		ChildActor->SetRootComponent(ChildSMC);
+		ChildSMC->RegisterComponent();
+		ChildActor->AttachToActor(ParentActor, FAttachmentTransformRules::KeepWorldTransform);
+
+		const FADONaniteOpticsAuditReport AttachRep = Sub->AuditNaniteAssemblyAndShadowVisibility(ParentActor);
+		TestFalse(TEXT("Bug #56: AuditNaniteAssemblyAndShadowVisibility recurses into GetAttachedActors"), AttachRep.bPassed);
+		TestTrue(TEXT("Bug #56: Detects NANITE_OWNERSHIP_HIDDEN_SHADOW_DROPPED on attached child actor"),
+			AttachRep.FailureCodes.Contains(TEXT("NANITE_OWNERSHIP_HIDDEN_SHADOW_DROPPED")));
+
+		// Bug #57a: bHideSkin=1 skinned Nanite mesh does not false-flag under -NullRHI
+		const TArray<ADOPoseTestHelpers::FBoneDef> HideBones = { { TEXT("root"), INDEX_NONE, FTransform::Identity } };
+		TStrongObjectPtr<USkeletalMesh> NaniteSkel(ADOPoseTestHelpers::BuildSkeletonOnlyMesh(TEXT("BH4_HideSkinNanite"), HideBones));
+		{
+			FMeshNaniteSettings HideNS = NaniteSkel->GetNaniteSettings();
+			HideNS.bEnabled = true;
+			NaniteSkel->SetNaniteSettings(HideNS);
+		}
+		AActor* HideActor = World->SpawnActor<AActor>();
+		ON_SCOPE_EXIT { if (IsValid(HideActor)) HideActor->Destroy(); };
+		USkeletalMeshComponent* HideComp = NewObject<USkeletalMeshComponent>(HideActor, TEXT("HiddenSkin"));
+		HideComp->SetSkeletalMesh(NaniteSkel.Get());
+		HideComp->CastShadow = true;
+		HideComp->bOwnerNoSee = true;
+		HideComp->bCastHiddenShadow = true;
+		HideComp->bHideSkin = true;
+		HideActor->SetRootComponent(HideComp);
+		HideComp->RegisterComponent();
+		const FADONaniteOpticsAuditReport HideRep = Sub->AuditNaniteAssemblyAndShadowVisibility(HideActor);
+		TestTrue(FString::Printf(TEXT("Bug #57: bHideSkin=1 skinned primitive is excluded from Nanite hidden-shadow defect (%s)"), *HideRep.SummaryLog),
+			HideRep.bPassed);
+
+		// Bug #57b: bVirtualShadowMapsEnabled stays true when runtime r.Nanite=0 as long as r.Nanite.ProjectEnabled=1
+		ScopedNanite.OverrideInt(TEXT("r.Nanite"), 0);
+		const FADONaniteOpticsAuditReport VsmRep = Sub->AuditNaniteAssemblyAndShadowVisibility(HideActor);
+		TestTrue(TEXT("Bug #57: bVirtualShadowMapsEnabled remains true when runtime r.Nanite=0 and r.Nanite.ProjectEnabled=1"),
+			VsmRep.bVirtualShadowMapsEnabled);
 	}
 
 	return true;
