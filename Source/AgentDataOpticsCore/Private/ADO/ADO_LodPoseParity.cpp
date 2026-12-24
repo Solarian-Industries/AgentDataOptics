@@ -7,15 +7,19 @@
 
 #include "ADO/ADO_RhiGuards.h"
 #include "ADO/ADO_SkinCache.h"
+#include "Animation/AnimInstance.h"
 #include "Animation/AnimSequence.h"
 #include "Animation/AnimSequenceBase.h"
 #include "Animation/AnimSingleNodeInstance.h"
+#include "Animation/MorphTarget.h"
+#include "AnimationRuntime.h"
 #include "BoneWeights.h"
 #include "Components/LODSyncComponent.h"
 #include "Components/SkeletalMeshComponent.h"
 #include "Engine/SkeletalMesh.h"
 #include "Engine/SkeletalMeshLODSettings.h"
 #include "GameFramework/Actor.h"
+#include "LODSyncInterface.h"
 #include "Materials/MaterialInstanceDynamic.h"
 #include "MeshDescription.h"
 #include "Misc/App.h"
@@ -26,22 +30,161 @@
 #include "Rendering/SkeletalMeshRenderData.h"
 #include "RenderingThread.h"
 #include "SkeletalMeshAttributes.h"
-#include "SkinnedAssetCompiler.h"
 #include "StaticMeshAttributes.h"
 #include "UObject/Package.h"
-#include "UObject/SavePackage.h"
 #include "UObject/UnrealType.h"
+#if WITH_EDITOR
+#include "SkinnedAssetCompiler.h"
+#include "UObject/SavePackage.h"
+#include "UObject/UObjectIterator.h"
+#endif
 
 namespace ADO_NS
 {
 	namespace LodParityDetail
 	{
+		struct FSkeletalMeshProtectedAccessor : public USkeletalMeshComponent
+		{
+			void RestoreAnimationModeSilently(EAnimationMode::Type InOrigAnimMode)
+			{
+				// Direct protected AnimationMode assignment avoids SetAnimationMode() -> InitializeAnimScriptInstance(true),
+				// which in UE 5.9 (SkeletalMeshComponent.cpp:1371, 5243) still spawns PostProcessAnimInstance, fires BeginPlay,
+				// and broadcasts OnAnimInitialized even when bDisablePostProcessBlueprint == true.
+				AnimationMode = InOrigAnimMode;
+				ClearAnimScriptInstance();
+			}
+		};
+
+		// Zero-data-member protected accessors for UE 5.9 USkinnedMeshComponent & USkeletalMeshLODSettings internals
+		struct FSkinnedMeshProtectedAccessor : public USkinnedMeshComponent
+		{
+			static bool ReadAreBoneTransformsValid(const USkinnedMeshComponent* Comp)
+			{
+				return Comp != nullptr && static_cast<const FSkinnedMeshProtectedAccessor*>(Comp)->AreBoneTransformsValid();
+			}
+
+			void SnapshotBoneTransformValidity(TBitArray<>& OutValidMask, bool& bOutMaskUpToDate, bool& bOutHasValid) const
+			{
+				OutValidMask = GetValidMeshPoseTransforms();
+				bOutMaskUpToDate = (bValidMeshPoseTransformsUpToDate != 0);
+				bOutHasValid = (bHasValidBoneTransform != 0);
+			}
+
+			void RestoreBoneTransformValidity(const TBitArray<>& InValidMask, bool bInMaskUpToDate, bool bInHasValid)
+			{
+				GetMutableValidMeshPoseTransforms() = InValidMask;
+				bValidMeshPoseTransformsUpToDate = bInMaskUpToDate ? 1 : 0;
+				bHasValidBoneTransform = bInHasValid ? 1 : 0;
+			}
+
+#if !WITH_EDITOR
+			void ApplySavedComponentSpaceTransformsNonEditor(
+				const TArray<FTransform>& SavedCS,
+				const TBitArray<>& InValidMask,
+				bool bInMaskUpToDate,
+				bool bInHasValid)
+			{
+				if (!LeaderPoseComponent.IsValid() && SavedCS.Num() > 0 && GetEditableComponentSpaceTransforms().Num() == SavedCS.Num())
+				{
+					GetEditableComponentSpaceTransforms() = SavedCS;
+					bNeedToFlipSpaceBaseBuffers = true;
+					bHasValidBoneTransform = false;
+					FlipEditableSpaceBases();
+				}
+				RestoreBoneTransformValidity(InValidMask, bInMaskUpToDate, bInHasValid);
+				InvalidateCachedBounds();
+				UpdateBounds();
+				MarkRenderTransformDirty();
+				MarkRenderDynamicDataDirty();
+			}
+#endif
+		};
+
+#if WITH_EDITOR
+		struct FSkeletalMeshLODSettingsProtectedAccessor : public USkeletalMeshLODSettings
+		{
+			void PopulateFromMeshSafe(USkeletalMesh* InMesh)
+			{
+				if (!InMesh) return;
+				const int32 NumSettings = InMesh->GetLODNum();
+				const FSkeletalMeshModel* ImportedModel = InMesh->GetImportedModel();
+				if (ImportedModel != nullptr && ImportedModel->LODModels.Num() >= NumSettings)
+				{
+					SetLODSettingsFromMesh(InMesh);
+					return;
+				}
+
+				// Safe mirror of UE 5.9 USkeletalMeshLODSettings::SetLODSettingsFromMesh (SkeletalMeshLODSettings.cpp:240-310)
+				// guarding against null ImportedModel or LODModels.Num() < GetLODNum() on transient/runtime/partially-imported meshes.
+				MinLod = InMesh->GetMinLod();
+				MinQualityLevelLod = InMesh->GetQualityLevelMinLod();
+				DisableBelowMinLodStripping = InMesh->GetDisableBelowMinLodStripping();
+				NoRefStreamingLODBias = InMesh->GetNoRefStreamingLODBias();
+#if WITH_EDITORONLY_DATA
+				bOverrideLODStreamingSettings = InMesh->GetOverrideLODStreamingSettings();
+				bSupportLODStreaming = InMesh->GetSupportLODStreaming();
+				MaxNumStreamedLODs = InMesh->GetMaxNumStreamedLODs();
+				MaxNumOptionalLODs = InMesh->GetMaxNumOptionalLODs();
+#endif
+				LODGroups.Reset(NumSettings);
+				LODGroups.AddDefaulted(NumSettings);
+
+				for (int32 Index = 0; Index < NumSettings; ++Index)
+				{
+					const FSkeletalMeshLODInfo* LODInfo = InMesh->GetLODInfo(Index);
+					if (!LODInfo) continue;
+					FSkeletalMeshLODGroupSettings& Setting = LODGroups[Index];
+					Setting.ReductionSettings = LODInfo->ReductionSettings;
+					Setting.ScreenSize = LODInfo->ScreenSize;
+					Setting.LODHysteresis = LODInfo->LODHysteresis;
+
+					Setting.BonesToPrioritize.Reset();
+					for (const FBoneReference& Bone : LODInfo->BonesToPrioritize)
+					{
+						Setting.BonesToPrioritize.Add(Bone.BoneName);
+					}
+
+					const FSkeletalMeshLODModel* LodModel = (ImportedModel && ImportedModel->LODModels.IsValidIndex(Index))
+						? &ImportedModel->LODModels[Index]
+						: nullptr;
+					Setting.SectionsToPrioritize.Reset();
+					for (const FSectionReference& SectionReference : LODInfo->SectionsToPrioritize)
+					{
+						int32 FinalSettingSectionIndex = SectionReference.SectionIndex;
+						if (LodModel && !SectionReference.IsValidToEvaluate(*LodModel))
+						{
+							FinalSettingSectionIndex = INDEX_NONE;
+						}
+						if (FinalSettingSectionIndex != INDEX_NONE)
+						{
+							Setting.SectionsToPrioritize.AddUnique(FinalSettingSectionIndex);
+						}
+					}
+
+					Setting.WeightOfPrioritization = LODInfo->WeightOfPrioritization;
+					Setting.BakePose = LODInfo->BakePose;
+					Setting.BoneFilterActionOption = EBoneFilterActionOption::Remove;
+					Setting.BoneList.Reset();
+					for (int32 BoneIndex = 0; BoneIndex < LODInfo->BonesToRemove.Num(); ++BoneIndex)
+					{
+						FBoneFilter NewFilter;
+						NewFilter.bExcludeSelf = false;
+						NewFilter.BoneName = LODInfo->BonesToRemove[BoneIndex].BoneName;
+						Setting.BoneList.Add(NewFilter);
+					}
+					Setting.bAllowMeshDeformer = LODInfo->bAllowMeshDeformer;
+				}
+			}
+		};
+#endif // WITH_EDITOR
+
 		static bool IsPectoralBoneName(const FName BoneName)
 		{
 			const FString Lower = BoneName.ToString().ToLower();
 			return Lower.Contains(TEXT("clavicle_pec")) || Lower.Contains(TEXT("breast")) || Lower.Contains(TEXT("pec_"));
 		}
 
+#if WITH_EDITOR
 		static bool CanMutateAssetInMemory(const UObject* Asset)
 		{
 			if (!Asset) return false;
@@ -54,9 +197,9 @@ namespace ADO_NS
 
 		static bool CanSaveAssetToDisk(const UObject* Asset)
 		{
-			if (!Asset) return false;
+			if (!Asset || !Asset->IsAsset()) return false;
 			const UPackage* Pkg = Asset->GetOutermost();
-			if (!Pkg || Pkg == GetTransientPackage()) return false;
+			if (!Pkg || Pkg == GetTransientPackage() || Asset->GetOuter() != Pkg || Pkg->ContainsMap()) return false;
 			return Pkg->GetName().StartsWith(TEXT("/Game/"));
 		}
 
@@ -73,6 +216,7 @@ namespace ADO_NS
 			SaveArgs.TopLevelFlags = RF_Public | RF_Standalone;
 			return UPackage::SavePackage(Pkg, Asset, *PackageFilename, SaveArgs);
 		}
+#endif // WITH_EDITOR
 
 		static int32 GetRawForcedLodModel(const USkinnedMeshComponent* Comp)
 		{
@@ -80,6 +224,292 @@ namespace ADO_NS
 			PRAGMA_DISABLE_DEPRECATION_WARNINGS
 			return Comp->ForcedLodModel;
 			PRAGMA_ENABLE_DEPRECATION_WARNINGS
+		}
+
+#if WITH_EDITOR
+		struct FExternalMorphTargetBackup
+		{
+			FName Name;
+			TWeakObjectPtr<UMorphTarget> OrigObject;
+			TArray<FMorphTargetLODModel> LodModels;
+			TArray<uint32> PreLodBaseVertCounts;
+		};
+
+		static void SnapshotExternalMorphTargets(USkeletalMesh* Mesh, TArray<FExternalMorphTargetBackup>& OutBackups)
+		{
+			OutBackups.Reset();
+			if (!Mesh) return;
+			const FSkeletalMeshRenderData* PreRD = Mesh->GetResourceForRendering();
+			for (UMorphTarget* MT : Mesh->GetMorphTargets())
+			{
+				if (!IsValid(MT) || !MT->HasValidData()) continue;
+				FExternalMorphTargetBackup B;
+				B.Name = MT->GetFName();
+				B.OrigObject = MT;
+				B.LodModels = MT->GetMorphLODModels();
+				B.PreLodBaseVertCounts.SetNumZeroed(B.LodModels.Num());
+				for (int32 LodIdx = 0; LodIdx < B.LodModels.Num(); ++LodIdx)
+				{
+					const int32 DeclaredBaseVerts = B.LodModels[LodIdx].NumBaseMeshVerts;
+					if (DeclaredBaseVerts > 0)
+					{
+						B.PreLodBaseVertCounts[LodIdx] = static_cast<uint32>(DeclaredBaseVerts);
+					}
+					else if (PreRD && PreRD->LODRenderData.IsValidIndex(LodIdx))
+					{
+						B.PreLodBaseVertCounts[LodIdx] = PreRD->LODRenderData[LodIdx].GetNumVertices();
+					}
+				}
+				OutBackups.Add(MoveTemp(B));
+			}
+		}
+
+		static void RestoreMissingExternalMorphTargets(USkeletalMesh* Mesh, const TArray<FExternalMorphTargetBackup>& Backups)
+		{
+			if (!Mesh || Backups.IsEmpty()) return;
+			const FSkeletalMeshRenderData* PostRD = Mesh->GetResourceForRendering();
+			bool bRestoredAny = false;
+			for (const FExternalMorphTargetBackup& Backup : Backups)
+			{
+				if (Mesh->FindMorphTarget(Backup.Name) != nullptr)
+				{
+					continue;
+				}
+				TArray<FMorphTargetLODModel> ValidatedLods = Backup.LodModels;
+				bool bHasValidLodData = false;
+				for (int32 LodIdx = 0; LodIdx < ValidatedLods.Num(); ++LodIdx)
+				{
+					FMorphTargetLODModel& ML = ValidatedLods[LodIdx];
+					if (PostRD && PostRD->LODRenderData.IsValidIndex(LodIdx))
+					{
+						const FSkeletalMeshLODRenderData& PostLodRD = PostRD->LODRenderData[LodIdx];
+						const uint32 NumLodVerts = PostLodRD.GetNumVertices();
+						const uint32 ExpectedBaseVerts = Backup.PreLodBaseVertCounts.IsValidIndex(LodIdx)
+							? Backup.PreLodBaseVertCounts[LodIdx]
+							: 0u;
+						bool bTopologyCompatible = (NumLodVerts > 0) && (ExpectedBaseVerts == 0u || ExpectedBaseVerts == NumLodVerts);
+						if (bTopologyCompatible)
+						{
+							for (const FMorphTargetDelta& Delta : ML.Vertices)
+							{
+								if (Delta.SourceIdx >= NumLodVerts)
+								{
+									bTopologyCompatible = false;
+									break;
+								}
+							}
+						}
+						if (!bTopologyCompatible)
+						{
+							ML.Reset();
+						}
+						else if (ML.Vertices.Num() > 0)
+						{
+							ML.NumBaseMeshVerts = static_cast<int32>(NumLodVerts);
+							ML.NumVertices = ML.Vertices.Num();
+							ML.SectionIndices.Reset();
+							for (const FMorphTargetDelta& Delta : ML.Vertices)
+							{
+								for (int32 SecIdx = 0; SecIdx < PostLodRD.RenderSections.Num(); ++SecIdx)
+								{
+									const FSkelMeshRenderSection& Sec = PostLodRD.RenderSections[SecIdx];
+									if (Delta.SourceIdx >= Sec.BaseVertexIndex &&
+										Delta.SourceIdx < Sec.BaseVertexIndex + Sec.NumVertices)
+									{
+										ML.SectionIndices.AddUnique(SecIdx);
+										break;
+									}
+								}
+							}
+							bHasValidLodData = true;
+						}
+					}
+					else if (ML.Vertices.Num() > 0)
+					{
+						ML.NumVertices = ML.Vertices.Num();
+						bHasValidLodData = true;
+					}
+				}
+				if (!bHasValidLodData)
+				{
+					continue;
+				}
+				UMorphTarget* TargetMT = nullptr;
+				if (UMorphTarget* Reused = Backup.OrigObject.Get(/*bEvenIfPendingKill=*/true))
+				{
+					if (!Reused->HasAnyFlags(RF_BeginDestroyed | RF_FinishDestroyed) &&
+						Reused->GetOuter() == Mesh &&
+						Reused->GetFName() == Backup.Name)
+					{
+						Reused->ClearGarbage();
+						Reused->ClearInternalFlags(EInternalObjectFlags::Async);
+						TargetMT = Reused;
+					}
+				}
+				if (!TargetMT)
+				{
+					TargetMT = NewObject<UMorphTarget>(Mesh, Backup.Name);
+				}
+				if (TargetMT)
+				{
+					TargetMT->BaseSkelMesh = Mesh;
+					TargetMT->GetMorphLODModels() = MoveTemp(ValidatedLods);
+					Mesh->RegisterMorphTarget(TargetMT, /*bInvalidateRenderData=*/false);
+					bRestoredAny = true;
+				}
+			}
+			if (bRestoredAny)
+			{
+				Mesh->InitMorphTargets(/*bInKeepEmptyMorphTargets=*/false);
+				if (FApp::CanEverRender())
+				{
+					FSkeletalMeshRenderData* RD = Mesh->GetResourceForRendering();
+					if (RD && RD->IsInitialized())
+					{
+						FSkinnedMeshComponentRecreateRenderStateContext RecreateCtx(Mesh);
+						Mesh->ReleaseResources();
+						Mesh->ReleaseResourcesFence.Wait();
+						struct FMorphVertexInfoBuffersAccessor : public FMorphTargetVertexInfoBuffers
+						{
+							void ResetCpuDataPublic() { ResetCPUData(); }
+						};
+						for (FSkeletalMeshLODRenderData& LodRD : RD->LODRenderData)
+						{
+							static_cast<FMorphVertexInfoBuffersAccessor*>(&LodRD.MorphTargetVertexInfoBuffers)->ResetCpuDataPublic();
+						}
+						Mesh->InitResources();
+					}
+				}
+				TArray<TWeakObjectPtr<USkeletalMeshComponent>> AffectedComps;
+				for (TObjectIterator<USkeletalMeshComponent> It; It; ++It)
+				{
+					if (IsValid(*It) && !It->IsTemplate() && It->GetSkeletalMeshAsset() == Mesh)
+					{
+						AffectedComps.Add(*It);
+					}
+				}
+				// Discover all leader/follower components connected to AffectedComps (expanding BOTH upward via
+				// LeaderPoseComponent and downward via GetFollowerPoseComponents so even unregistered/desynced
+				// links are captured), then sort by ascending LeaderPose chain depth so:
+				//   Pass 1 (reverse = deepest leaves first): drains follower parallel tasks BEFORE any ancestor completes.
+				//   Pass 2 (forward = roots first): repairs roots on Mesh, then pushes UpdateFollowerComponent()
+				//          strictly parent-before-child down all follower chains.
+				TArray<USkinnedMeshComponent*> DiscoveredNodes;
+				TSet<const USkinnedMeshComponent*> VisitedNodes;
+				for (const TWeakObjectPtr<USkeletalMeshComponent>& WeakComp : AffectedComps)
+				{
+					if (USkinnedMeshComponent* Seed = WeakComp.Get(); IsValid(Seed) && !VisitedNodes.Contains(Seed))
+					{
+						VisitedNodes.Add(Seed);
+						DiscoveredNodes.Add(Seed);
+					}
+				}
+				for (int32 qi = 0; qi < DiscoveredNodes.Num(); ++qi)
+				{
+					USkinnedMeshComponent* Cur = DiscoveredNodes[qi];
+					if (!IsValid(Cur)) continue;
+					if (USkinnedMeshComponent* Leader = Cur->LeaderPoseComponent.Get(); IsValid(Leader) && !VisitedNodes.Contains(Leader))
+					{
+						VisitedNodes.Add(Leader);
+						DiscoveredNodes.Add(Leader);
+					}
+					for (const TWeakObjectPtr<USkinnedMeshComponent>& WeakChild : Cur->GetFollowerPoseComponents())
+					{
+						if (USkinnedMeshComponent* Child = WeakChild.Get(); IsValid(Child) && !VisitedNodes.Contains(Child))
+						{
+							VisitedNodes.Add(Child);
+							DiscoveredNodes.Add(Child);
+						}
+					}
+				}
+				struct FOrderedMorphNode
+				{
+					TWeakObjectPtr<USkinnedMeshComponent> Comp;
+					int32 Depth = 0;
+				};
+				TArray<FOrderedMorphNode> OrderedNodes;
+				OrderedNodes.Reserve(DiscoveredNodes.Num());
+				for (USkinnedMeshComponent* Node : DiscoveredNodes)
+				{
+					int32 Depth = 0;
+					TSet<const USkinnedMeshComponent*> ChainVisited;
+					const USkinnedMeshComponent* Walk = Node;
+					while (IsValid(Walk) && !ChainVisited.Contains(Walk))
+					{
+						ChainVisited.Add(Walk);
+						const USkinnedMeshComponent* NextLeader = Walk->LeaderPoseComponent.Get();
+						if (!IsValid(NextLeader) || ChainVisited.Contains(NextLeader)) break;
+						++Depth;
+						Walk = NextLeader;
+					}
+					OrderedNodes.Add({ Node, Depth });
+				}
+				OrderedNodes.StableSort([](const FOrderedMorphNode& A, const FOrderedMorphNode& B)
+				{
+					return A.Depth < B.Depth;
+				});
+
+				// Pass 1 (Leaves -> Roots): drain all parallel animation evaluation tasks safely.
+				for (int32 i = OrderedNodes.Num() - 1; i >= 0; --i)
+				{
+					if (USkeletalMeshComponent* SkelNode = Cast<USkeletalMeshComponent>(OrderedNodes[i].Comp.Get());
+						IsValid(SkelNode) && SkelNode->IsRunningParallelEvaluation())
+					{
+						SkelNode->HandleExistingParallelEvaluationTask(/*bBlockOnTask=*/true, /*bPerformPostAnimEvaluation=*/true);
+					}
+				}
+
+				// Pass 2 (Roots -> Leaves): repair roots on Mesh and push updated morphs down follower chains.
+				TSet<const USkinnedMeshComponent*> NeedsFollowerPush;
+				for (const FOrderedMorphNode& Entry : OrderedNodes)
+				{
+					USkinnedMeshComponent* Node = Entry.Comp.Get();
+					if (!IsValid(Node)) continue;
+					USkeletalMeshComponent* SkelNode = Cast<USkeletalMeshComponent>(Node);
+					const bool bOnMesh = (SkelNode != nullptr && SkelNode->GetSkeletalMeshAsset() == Mesh);
+					const USkinnedMeshComponent* LiveLeader = Node->LeaderPoseComponent.Get();
+					if (!IsValid(LiveLeader))
+					{
+						if (bOnMesh)
+						{
+							if (!SkelNode->IsRunningParallelEvaluation())
+							{
+								// Mirror private USkeletalMeshComponent::ResetMorphTargetCurves() (SkeletalMeshComponent.cpp:1994-2008)
+								// so MorphTargetWeights.Num() always equals Mesh->GetMorphTargets().Num() (zeroed) even when no curves are active.
+								SkelNode->ActiveMorphTargets.Reset();
+								SkelNode->MorphTargetWeights.Reset();
+								SkelNode->MorphTargetWeights.SetNumZeroed(Mesh->GetMorphTargets().Num());
+								if (UAnimInstance* AnimInst = SkelNode->GetAnimInstance())
+								{
+									AnimInst->RefreshCurves(SkelNode);
+									for (UAnimInstance* LinkedInst : static_cast<const USkeletalMeshComponent*>(SkelNode)->GetLinkedAnimInstances())
+									{
+										if (LinkedInst) LinkedInst->RefreshCurves(SkelNode);
+									}
+									if (UAnimInstance* PostInst = SkelNode->GetPostProcessInstance())
+									{
+										PostInst->RefreshCurves(SkelNode);
+									}
+								}
+								if (SkelNode->GetMorphTargetCurves().Num() > 0)
+								{
+									FAnimationRuntime::AppendActiveMorphTargets(Mesh, SkelNode->GetMorphTargetCurves(), SkelNode->ActiveMorphTargets, SkelNode->MorphTargetWeights);
+								}
+							}
+							SkelNode->MarkRenderDynamicDataDirty();
+							NeedsFollowerPush.Add(Node);
+						}
+					}
+					else if (bOnMesh || NeedsFollowerPush.Contains(LiveLeader))
+					{
+						if (!SkelNode || !SkelNode->IsRunningParallelEvaluation())
+						{
+							Node->UpdateFollowerComponent();
+							NeedsFollowerPush.Add(Node);
+						}
+					}
+				}
+			}
 		}
 
 		static bool NeutralizeLodAutoReductionIfActive(USkeletalMesh* SkelMesh, int32 LodIdx)
@@ -103,6 +533,7 @@ namespace ADO_NS
 			}
 			return false;
 		}
+#endif // WITH_EDITOR
 
 		static int32 CountBoneWeightedVerticesInLod(USkeletalMesh* SkelMesh, int32 LodIdx, int32 BoneIndex)
 		{
@@ -151,6 +582,7 @@ namespace ADO_NS
 				}
 			}
 
+#if WITH_EDITOR
 			// Fallback to MeshDescription when RenderData is unavailable or GPU-only.
 			if (SkelMesh->HasMeshDescription(LodIdx))
 			{
@@ -176,6 +608,7 @@ namespace ADO_NS
 					}
 				}
 			}
+#endif // WITH_EDITOR
 
 			return 0;
 		}
@@ -390,7 +823,9 @@ namespace ADO_NS
 		const bool bOrigSNILooping = OrigSNI ? OrigSNI->IsLooping() : OrigAnimData.bSavedLooping;
 		const float OrigSNIPlayRate = OrigSNI ? OrigSNI->GetPlayRate() : OrigAnimData.SavedPlayRate;
 		const EVisibilityBasedAnimTickOption OrigVisTick = TargetComponent->VisibilityBasedAnimTickOption;
+#if WITH_EDITOR
 		const bool bOrigUpdateAnimInEditor = TargetComponent->GetUpdateAnimationInEditor();
+#endif
 		const bool bOrigDisablePostProcess = TargetComponent->GetDisablePostProcessBlueprint();
 		const bool bOrigEnableURO = TargetComponent->bEnableUpdateRateOptimizations;
 		const bool bOrigEnableAnim = TargetComponent->bEnableAnimation;
@@ -398,12 +833,15 @@ namespace ADO_NS
 		const bool bOrigHadAnimScriptInstance = (TargetComponent->GetAnimInstance() != nullptr);
 		const bool bOrigHadPostProcessInstance = (TargetComponent->PostProcessAnimInstance != nullptr);
 		const bool bTemporarilyEnableAnim = (OptionalAnimationAsset != nullptr) && !bOrigEnableAnim;
-#if WITH_EDITOR
 		const TArray<FTransform> OrigComponentSpaceTransforms =
 			(!bOrigEnableAnim && !TargetComponent->LeaderPoseComponent.IsValid())
 				? TargetComponent->GetComponentSpaceTransforms()
 				: TArray<FTransform>();
-#endif
+		TBitArray<> OrigValidMeshPoseTransforms;
+		bool bOrigValidMeshPoseTransformsUpToDate = false;
+		bool bOrigHasValidBoneTransform = false;
+		static_cast<const LodParityDetail::FSkinnedMeshProtectedAccessor*>(static_cast<const USkinnedMeshComponent*>(TargetComponent))
+			->SnapshotBoneTransformValidity(OrigValidMeshPoseTransforms, bOrigValidMeshPoseTransformsUpToDate, bOrigHasValidBoneTransform);
 
 		struct FSavedAnimInstanceCurves
 		{
@@ -674,18 +1112,22 @@ namespace ADO_NS
 					{
 						if (LiveTarget->GetAnimationMode() != OrigAnimMode)
 						{
-							// Restore OrigAnimMode without spawning AnimClass or firing BeginPlay/OnAnimInitialized
-							// on a component that was originally disabled and had no AnimScriptInstance.
-							TSubclassOf<UAnimInstance> SavedAnimClass = LiveTarget->AnimClass;
-							LiveTarget->AnimClass = nullptr;
-							LiveTarget->SetAnimationMode(OrigAnimMode);
-							LiveTarget->AnimClass = SavedAnimClass;
+							// Restore OrigAnimMode silently without calling SetAnimationMode() -> InitializeAnimScriptInstance(true)
+							// so neither AnimClass nor PostProcessAnimInstance spawns/fires BeginPlay or OnAnimInitialized.
+							static_cast<LodParityDetail::FSkeletalMeshProtectedAccessor*>(LiveTarget)->RestoreAnimationModeSilently(OrigAnimMode);
 						}
-						LiveTarget->ClearAnimScriptInstance();
+						else
+						{
+							LiveTarget->ClearAnimScriptInstance();
+						}
 					}
 					else if (LiveTarget->GetAnimationMode() != OrigAnimMode)
 					{
 						LiveTarget->SetAnimationMode(OrigAnimMode);
+						if (!WeakTarget.IsValid())
+						{
+							return;
+						}
 					}
 				}
 				if (!bOrigEnableAnim && !bOrigHadPostProcessInstance && LiveTarget->PostProcessAnimInstance)
@@ -702,7 +1144,15 @@ namespace ADO_NS
 				LiveTarget->bForceRefpose = bOrigForceRefPose;
 				LiveTarget->SetDisablePostProcessBlueprint(bOrigDisablePostProcess);
 				LiveTarget->TickPose(0.0f, /*bNeedsValidRootMotion=*/false);
+				if (!WeakTarget.IsValid())
+				{
+					return;
+				}
 				LiveTarget->RefreshBoneTransforms();
+				if (!WeakTarget.IsValid())
+				{
+					return;
+				}
 				// Restore leader + follower morphs, override materials, slot overlays, and MID scalars AFTER
 				// RefreshBoneTransforms() so UE 5.9's MaterialParametersToClear flush does not clobber pre-audit
 				// MID overrides to parent defaults, re-create leaked MIDs, or leave stale audited morphs on followers.
@@ -721,13 +1171,13 @@ namespace ADO_NS
 				RestoreAnimCurves(LiveTarget->GetAnimInstance(), OrigMainAnimCurves);
 				RestoreAnimCurves(LiveTarget->PostProcessAnimInstance, OrigPostProcessAnimCurves);
 
-				// Restore exact pre-audit ComponentSpaceTransforms (preserving either RefPose or any frozen
-				// non-RefPose verbatim), morph targets, material curves, and follower/socket sync without calling
-				// TickPose, RefreshBoneTransforms, or toggling SetDisablePostProcessBlueprint.
+				// Restore exact pre-audit ComponentSpaceTransforms + ValidMeshPoseTransforms mask (preserving either
+				// RefPose or any frozen non-RefPose verbatim), morph targets, material curves, and follower/socket sync.
 				LiveTarget->RecalcRequiredBones(RestoreLod);
 				LiveTarget->bForceRefpose = bOrigForceRefPose;
 				LiveTarget->SetDisablePostProcessBlueprint(bOrigDisablePostProcess);
 				LiveTarget->bEnableAnimation = false;
+				auto* SkinnedAcc = static_cast<LodParityDetail::FSkinnedMeshProtectedAccessor*>(static_cast<USkinnedMeshComponent*>(LiveTarget));
 #if WITH_EDITOR
 				if (!LiveTarget->LeaderPoseComponent.IsValid() &&
 					OrigComponentSpaceTransforms.Num() > 0 &&
@@ -736,14 +1186,10 @@ namespace ADO_NS
 					LiveTarget->GetEditableComponentSpaceTransforms() = OrigComponentSpaceTransforms;
 					LiveTarget->ApplyEditedComponentSpaceTransforms();
 				}
+				SkinnedAcc->RestoreBoneTransformValidity(OrigValidMeshPoseTransforms, bOrigValidMeshPoseTransformsUpToDate, bOrigHasValidBoneTransform);
 #else
-				LiveTarget->bEnableAnimation = true;
-				LiveTarget->bForceRefpose = true;
-				LiveTarget->SetDisablePostProcessBlueprint(true);
-				LiveTarget->RefreshBoneTransforms();
-				LiveTarget->bForceRefpose = bOrigForceRefPose;
-				LiveTarget->SetDisablePostProcessBlueprint(bOrigDisablePostProcess);
-				LiveTarget->bEnableAnimation = false;
+				SkinnedAcc->ApplySavedComponentSpaceTransformsNonEditor(
+					OrigComponentSpaceTransforms, OrigValidMeshPoseTransforms, bOrigValidMeshPoseTransformsUpToDate, bOrigHasValidBoneTransform);
 #endif
 				for (const FSavedMeshSurfaceState& Saved : SavedSurfaceStates)
 				{
@@ -759,7 +1205,9 @@ namespace ADO_NS
 			}
 			LiveTarget->bEnableAnimation = bOrigEnableAnim;
 			LiveTarget->VisibilityBasedAnimTickOption = OrigVisTick;
+#if WITH_EDITOR
 			LiveTarget->SetUpdateAnimationInEditor(bOrigUpdateAnimInEditor);
+#endif
 			LiveTarget->bEnableUpdateRateOptimizations = bOrigEnableURO;
 			LiveTarget->UpdateLODStatus();
 			LiveTarget->MarkRenderStateDirty();
@@ -780,7 +1228,9 @@ namespace ADO_NS
 		if (bOrigEnableAnim || OptionalAnimationAsset != nullptr)
 		{
 			TargetComponent->VisibilityBasedAnimTickOption = EVisibilityBasedAnimTickOption::AlwaysTickPoseAndRefreshBones;
+#if WITH_EDITOR
 			TargetComponent->SetUpdateAnimationInEditor(true);
+#endif
 			TargetComponent->SetDisablePostProcessBlueprint(false);
 			TargetComponent->bEnableUpdateRateOptimizations = false;
 		}
@@ -849,13 +1299,16 @@ namespace ADO_NS
 		const USkinnedMeshComponent* TransformSource = !WeakTarget.IsValid()
 			? nullptr
 			: (TargetComponent->LeaderPoseComponent.IsValid() ? TargetComponent->LeaderPoseComponent.Get() : TargetComponent);
-		if (!WeakTarget.IsValid() || !TargetComponent->IsRegistered() || !TransformSource || TransformSource->GetNumComponentSpaceTransforms() == 0)
+		if (!WeakTarget.IsValid() || !TargetComponent->IsRegistered() || !TransformSource ||
+			!LodParityDetail::FSkinnedMeshProtectedAccessor::ReadAreBoneTransformsValid(TransformSource) ||
+			TransformSource->GetNumComponentSpaceTransforms() == 0)
 		{
 			Report.bPassed = false;
 			Report.FailureCodes.AddUnique(TEXT("LOD_PARITY_INVALID_COMPONENT"));
 			Report.SummaryLog = FString::Printf(
-				TEXT("[AgentDataOptics — LodPoseParity] FAIL (%s): TargetComponent is unregistered or has uninitialized ComponentSpaceTransforms (count=%d)."),
+				TEXT("[AgentDataOptics — LodPoseParity] FAIL (%s): TargetComponent is unregistered or has invalid/uninitialized ComponentSpaceTransforms (valid=%d count=%d)."),
 				*Report.MeshName,
+				LodParityDetail::FSkinnedMeshProtectedAccessor::ReadAreBoneTransformsValid(TransformSource) ? 1 : 0,
 				TransformSource ? TransformSource->GetNumComponentSpaceTransforms() : 0);
 			return Report;
 		}
@@ -895,8 +1348,17 @@ namespace ADO_NS
 			EvaluateAtLod(LodIdx);
 			if (!WeakTarget.IsValid()) break;
 
-			const FVector RefPos = (ResolvedRefBone != NAME_None)
-				? TargetComponent->GetSocketTransform(ResolvedRefBone, RTS_Component).GetLocation()
+			const USkinnedMeshComponent* LodTransformSource = TargetComponent->LeaderPoseComponent.IsValid()
+				? TargetComponent->LeaderPoseComponent.Get()
+				: TargetComponent;
+			if (!LodTransformSource || !LodParityDetail::FSkinnedMeshProtectedAccessor::ReadAreBoneTransformsValid(LodTransformSource))
+			{
+				Report.FailureCodes.AddUnique(TEXT("LOD_PARITY_INVALID_COMPONENT"));
+				break;
+			}
+
+			const FVector RefPos = (RefBoneIdx != INDEX_NONE)
+				? TargetComponent->GetBoneTransform(RefBoneIdx, FTransform::Identity).GetLocation()
 				: FVector::ZeroVector;
 
 			TArray<FBoneIndexType> ScratchRequiredBones;
@@ -918,7 +1380,9 @@ namespace ADO_NS
 				Sample.bListedInBonesToRemove = LodParityDetail::IsBoneListedInBonesToRemove(SkelMesh, LodIdx, BoneName);
 				Sample.WeightedVertexCountInLod = LodParityDetail::CountBoneWeightedVerticesInLod(SkelMesh, LodIdx, BoneIdx);
 
-				const FVector BonePos = TargetComponent->GetSocketTransform(BoneName, RTS_Component).GetLocation();
+				const FVector BonePos = (BoneIdx != INDEX_NONE)
+					? TargetComponent->GetBoneTransform(BoneIdx, FTransform::Identity).GetLocation()
+					: FVector::ZeroVector;
 				const bool bInRequired = (BoneIdx != INDEX_NONE) && (RequiredBones.IsEmpty() || RequiredBones.Contains(static_cast<FBoneIndexType>(BoneIdx)));
 				const bool bZeroOriginCollapsed = BonePos.IsNearlyZero(1.0e-3) && BoneNonZeroInRefPose.FindRef(BoneName);
 				Sample.bBonePresentInLod = bInRequired && !bZeroOriginCollapsed && !Sample.bListedInBonesToRemove;
@@ -1021,35 +1485,40 @@ namespace ADO_NS
 		}
 
 		// Optional 4-panel diagnostic strip on the worst drifting LOD around the pectoral/worst bone!
-		if (!OptionalDiagnosticStripPngPath.IsEmpty() && Report.bUsedHardwareRhi)
+		if (!OptionalDiagnosticStripPngPath.IsEmpty() && Report.bUsedHardwareRhi && WeakTarget.IsValid())
 		{
 			const int32 CaptureLod = (Report.WorstLodIndex > 0) ? Report.WorstLodIndex : FMath::Min(2, Report.NumLods - 1);
 			EvaluateAtLod(CaptureLod);
-			const FName FocusBone = !Report.WorstBoneName.IsEmpty() ? FName(*Report.WorstBoneName) : (AuditBones.Num() > 0 ? AuditBones[0] : ResolvedRefBone);
-			const FVector FocusWorld = (FocusBone != NAME_None)
-				? TargetComponent->GetSocketLocation(FocusBone)
-				: TargetComponent->Bounds.Origin;
-			// Side-profile camera revealing vertical breast / chest silhouette clearly without raised-arm occlusion
-			const FVector CompForward = TargetComponent->GetComponentTransform().TransformVectorNoScale(FVector(0.0, 1.0, 0.0)).GetSafeNormal();
-			const FVector CompRight = TargetComponent->GetComponentTransform().TransformVectorNoScale(FVector(1.0, 0.0, 0.0)).GetSafeNormal();
-			const FVector CamDir = (CompRight * 0.96 + CompForward * 0.28).GetSafeNormal();
-			const FVector CamLoc = FocusWorld + CamDir * 60.0;
-			const FRotator CamRot = (FocusWorld - CamLoc).Rotation();
-
-			const FMeshValidationStamp StripStamp = RunMeshDataOptics(
-				TargetComponent,
-				FocusWorld,
-				CompForward,
-				18.0f,
-				OptionalDiagnosticStripPngPath,
-				CamLoc,
-				CamRot,
-				28.0f,
-				nullptr,
-				FMath::Clamp(Resolution, 128, 1024));
-			if (!StripStamp.DiagnosticStripPngPath.IsEmpty())
+			if (WeakTarget.IsValid())
 			{
-				Report.DiagnosticStripPngPath = StripStamp.DiagnosticStripPngPath;
+				const FName FocusBone = !Report.WorstBoneName.IsEmpty() ? FName(*Report.WorstBoneName) : (AuditBones.Num() > 0 ? AuditBones[0] : ResolvedRefBone);
+				FVector FocusWorld = TargetComponent->Bounds.Origin;
+				if (FocusBone != NAME_None)
+				{
+					TryGetValidBoneWorldLocation(TargetComponent, FocusBone, FocusWorld, /*bAllowRefPoseFallback=*/true);
+				}
+				// Side-profile camera revealing vertical breast / chest silhouette clearly without raised-arm occlusion
+				const FVector CompForward = TargetComponent->GetComponentTransform().TransformVectorNoScale(FVector(0.0, 1.0, 0.0)).GetSafeNormal();
+				const FVector CompRight = TargetComponent->GetComponentTransform().TransformVectorNoScale(FVector(1.0, 0.0, 0.0)).GetSafeNormal();
+				const FVector CamDir = (CompRight * 0.96 + CompForward * 0.28).GetSafeNormal();
+				const FVector CamLoc = FocusWorld + CamDir * 60.0;
+				const FRotator CamRot = (FocusWorld - CamLoc).Rotation();
+
+				const FMeshValidationStamp StripStamp = RunMeshDataOptics(
+					TargetComponent,
+					FocusWorld,
+					CompForward,
+					18.0f,
+					OptionalDiagnosticStripPngPath,
+					CamLoc,
+					CamRot,
+					28.0f,
+					nullptr,
+					FMath::Clamp(Resolution, 128, 1024));
+				if (!StripStamp.DiagnosticStripPngPath.IsEmpty())
+				{
+					Report.DiagnosticStripPngPath = StripStamp.DiagnosticStripPngPath;
+				}
 			}
 		}
 
@@ -1097,7 +1566,12 @@ namespace ADO_NS
 			return Report;
 		}
 
+#if WITH_EDITOR
 		const bool bCanMutateMesh = LodParityDetail::CanMutateAssetInMemory(SkelMesh);
+		TWeakObjectPtr<USkeletalMeshComponent> WeakTarget(TargetComponent);
+#else
+		const bool bCanMutateMesh = false;
+#endif
 
 		static const FName ProtectedBones[] = {
 			FName(TEXT("clavicle_pec_l")),
@@ -1106,6 +1580,7 @@ namespace ADO_NS
 			FName(TEXT("spine_04_latissimus_r"))
 		};
 
+#if WITH_EDITOR
 		TSet<int32> PectoralBoneIndices;
 		for (const FName& B : ProtectedBones)
 		{
@@ -1115,6 +1590,7 @@ namespace ADO_NS
 				PectoralBoneIndices.Add(Idx);
 			}
 		}
+#endif
 
 		bool bModifiedMesh = false;
 
@@ -1124,6 +1600,18 @@ namespace ADO_NS
 			bool bFoundLodSync = false;
 			if (AActor* Owner = TargetComponent->GetOwner())
 			{
+				// Mirror ULODSyncComponent::InitializeSyncComponents (LODSyncComponent.cpp:74-96):
+				// only live UPrimitiveComponents on Owner implementing ILODSyncInterface participate in Drive/Sync.
+				TSet<FName> ValidLodSyncCompNames;
+				TInlineComponentArray<UPrimitiveComponent*, 16> OwnerPrims(Owner);
+				for (UPrimitiveComponent* Prim : OwnerPrims)
+				{
+					if (IsValid(Prim) && Cast<ILODSyncInterface>(Prim) != nullptr)
+					{
+						ValidLodSyncCompNames.Add(Prim->GetFName());
+					}
+				}
+
 				TArray<ULODSyncComponent*> LodSyncComps;
 				Owner->GetComponents<ULODSyncComponent>(LodSyncComps);
 				for (ULODSyncComponent* LodSync : LodSyncComps)
@@ -1135,7 +1623,8 @@ namespace ADO_NS
 					FName BodySyncKey = NAME_None;
 					for (const FComponentSync& CS : LodSync->ComponentsToSync)
 					{
-						if (CS.SyncOption != ESyncOption::Disabled && CS.Name == TargetComponent->GetFName())
+						if (CS.SyncOption != ESyncOption::Disabled && CS.Name == TargetComponent->GetFName() &&
+							ValidLodSyncCompNames.Contains(CS.Name))
 						{
 							BodySyncKey = CS.Name;
 							break;
@@ -1161,9 +1650,14 @@ namespace ADO_NS
 					bool bBodyIsDrive = false;
 					bool bHasOtherDriver = false;
 					int32 PromoteCandidateIdx = INDEX_NONE;
+					int32 BestPromoteScore = -1;
 					for (int32 csIdx = 0; csIdx < LodSync->ComponentsToSync.Num(); ++csIdx)
 					{
 						const FComponentSync& CS = LodSync->ComponentsToSync[csIdx];
+						if (!ValidLodSyncCompNames.Contains(CS.Name))
+						{
+							continue;
+						}
 						if (CS.Name == BodySyncKey)
 						{
 							bBodyIsDrive = (CS.SyncOption == ESyncOption::Drive);
@@ -1174,11 +1668,16 @@ namespace ADO_NS
 						}
 						else if (CS.SyncOption == ESyncOption::Passive)
 						{
-							// Prefer promoting Face/Head as replacement driver if Body is the sole driver
+							// Prefer promoting exact "Face" > exact "Head" > Face-named > any other valid ILODSyncInterface
+							// component so accessories like "Headband" never overwrite "Face".
 							const FString CSName = CS.Name.ToString();
-							const bool bIsFaceLike = CSName.Contains(TEXT("Face"), ESearchCase::IgnoreCase) || CSName.Contains(TEXT("Head"), ESearchCase::IgnoreCase);
-							if (PromoteCandidateIdx == INDEX_NONE || bIsFaceLike)
+							int32 Score = 0;
+							if (CSName.Equals(TEXT("Face"), ESearchCase::IgnoreCase)) Score = 3;
+							else if (CSName.Equals(TEXT("Head"), ESearchCase::IgnoreCase)) Score = 2;
+							else if (CSName.Contains(TEXT("Face"), ESearchCase::IgnoreCase)) Score = 1;
+							if (Score > BestPromoteScore)
 							{
+								BestPromoteScore = Score;
 								PromoteCandidateIdx = csIdx;
 							}
 						}
@@ -1307,10 +1806,12 @@ namespace ADO_NS
 			}
 		}
 
-		// 2. Remove pectoral / latissimus corrective bones AND their full ancestor chains from BonesToRemove across LOD 1..N-1.
+		// 2. Remove pectoral / latissimus corrective bones AND their full ancestor chains from BonesToRemove across ALL LODs (0..N-1).
 		//    NOTE: Local LODSettings cloning/syncing runs AFTER Step 3 so ReductionSettings neutralized during weight transfer
 		//    are never stale inside FreshSettings->LODGroups!
+#if WITH_EDITOR
 		bool bAnyProtectedRemovedInSettings = false;
+#endif
 		if (bRestorePectoralBonesInLodSettings && bCanMutateMesh)
 		{
 			TSet<FName> ProtectedBonesAndAncestors;
@@ -1329,8 +1830,9 @@ namespace ADO_NS
 			}
 
 			bool bCalledStep2Modify = false;
-			for (int32 LodIdx = 1; LodIdx < NumLods; ++LodIdx)
+			for (int32 LodIdx = 0; LodIdx < NumLods; ++LodIdx)
 			{
+#if WITH_EDITOR
 				for (const FName& Protected : ProtectedBones)
 				{
 					if (LodParityDetail::IsBoneListedInBonesToRemove(SkelMesh, LodIdx, Protected))
@@ -1339,6 +1841,7 @@ namespace ADO_NS
 						break;
 					}
 				}
+#endif
 				if (FSkeletalMeshLODInfo* LodInfo = SkelMesh->GetLODInfo(LodIdx))
 				{
 					const bool bHasAnyToRemove = LodInfo->BonesToRemove.ContainsByPredicate([&](const FBoneReference& Ref)
@@ -1369,6 +1872,7 @@ namespace ADO_NS
 		// 3. Transfer LOD 0 pectoral skin weights onto LOD 1..N-1 FMeshDescription vertices
 		//    Matches against ALL LOD 0 vertices (spatial hash + normal alignment) and transfers ONLY when the
 		//    true nearest LOD 0 vertex carries pectoral/latissimus weight — preventing arm/armpit/ribcage webbing!
+#if WITH_EDITOR
 		bool bAnyReductionNeutralized = false;
 		if (bTransferLod0PectoralSkinWeights && bCanMutateMesh && !PectoralBoneIndices.IsEmpty() && SkelMesh->HasMeshDescription(0))
 		{
@@ -1604,7 +2108,12 @@ namespace ADO_NS
 							{
 								bAnyReductionNeutralized = true;
 							}
-							SkelMesh->CommitMeshDescription(LodIdx);
+							USkeletalMesh::FCommitMeshDescriptionParams PreserveMetadataCommitParams;
+							PreserveMetadataCommitParams.bUpdateMorphTargets = false;
+							PreserveMetadataCommitParams.bUpdateSkinWeightProfiles = false;
+							PreserveMetadataCommitParams.bUpdateVertexAttributes = false;
+							PreserveMetadataCommitParams.bUpdateVertexColors = false;
+							SkelMesh->CommitMeshDescription(LodIdx, PreserveMetadataCommitParams);
 							++Report.TransferredSkinWeightLodCount;
 							Report.TransferredSkinWeightVertexCount += UpdatedThisLod;
 							bModifiedMesh = true;
@@ -1640,7 +2149,7 @@ namespace ADO_NS
 				if (FreshSettings)
 				{
 					FreshSettings->Modify();
-					FreshSettings->SetLODSettingsFromMesh(SkelMesh);
+					static_cast<LodParityDetail::FSkeletalMeshLODSettingsProtectedAccessor*>(FreshSettings)->PopulateFromMeshSafe(SkelMesh);
 					SkelMesh->SetLODSettings(FreshSettings);
 					for (int32 LodIdx = 0; LodIdx < NumLods; ++LodIdx)
 					{
@@ -1655,21 +2164,29 @@ namespace ADO_NS
 				}
 			}
 		}
+#endif // WITH_EDITOR
 
 		bool bSaveFailed = false;
+#if WITH_EDITOR
 		if (bModifiedMesh)
 		{
+			TArray<LodParityDetail::FExternalMorphTargetBackup> MorphBackups;
+			LodParityDetail::SnapshotExternalMorphTargets(SkelMesh, MorphBackups);
 			SkelMesh->PostEditChange();
 			SkelMesh->MarkPackageDirty();
 			// Finish async SkeletalMesh compilation before recreating component render state so
 			// CreateRenderState_Concurrent does not re-enter and trip check(!bRenderStateCreated).
 			FSkinnedAssetCompilingManager::Get().FinishCompilation(TArray<USkinnedAsset*>{ SkelMesh });
-			TargetComponent->MarkRenderStateDirty();
-			if (TargetComponent->IsRegistered())
+			LodParityDetail::RestoreMissingExternalMorphTargets(SkelMesh, MorphBackups);
+			if (USkeletalMeshComponent* LiveTarget = WeakTarget.Get(); IsValid(LiveTarget))
 			{
-				TargetComponent->RecreateRenderState_Concurrent();
+				LiveTarget->MarkRenderStateDirty();
+				if (LiveTarget->IsRegistered())
+				{
+					LiveTarget->RecreateRenderState_Concurrent();
+				}
+				LiveTarget->RefreshBoneTransforms();
 			}
-			TargetComponent->RefreshBoneTransforms();
 			FlushRenderingCommands();
 
 			if (bSaveModifiedAssets && LodParityDetail::CanSaveAssetToDisk(SkelMesh))
@@ -1680,6 +2197,9 @@ namespace ADO_NS
 				}
 			}
 		}
+#else
+		(void)bModifiedMesh;
+#endif // WITH_EDITOR
 
 		const bool bDidAnyFix = (Report.RestoredBonesInLodInfoCount > 0 || Report.bClonedLocalLodSettings ||
 			Report.TransferredSkinWeightVertexCount > 0 || Report.bPatchedLodSyncMapping || Report.bClampedHigherLodScreenSizes);

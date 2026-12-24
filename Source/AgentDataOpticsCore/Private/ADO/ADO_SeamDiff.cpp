@@ -7,6 +7,10 @@
 #include "ADO/ADO_PngStrip.h"
 #include "ADO/ADO_RhiGuards.h"
 
+#include "Animation/AnimClassInterface.h"
+#include "Animation/AnimInstance.h"
+#include "Animation/MorphTarget.h"
+#include "AnimationRuntime.h"
 #include "BoneWeights.h"
 #include "Components/LODSyncComponent.h"
 #include "Components/PrimitiveComponent.h"
@@ -30,16 +34,20 @@
 #include "Rendering/SkeletalMeshRenderData.h"
 #include "RenderingThread.h"
 #include "SkeletalMeshAttributes.h"
-#include "SkinnedAssetCompiler.h"
 #include "StaticMeshAttributes.h"
-#include "TextureCompiler.h"
 #include "UObject/GCObjectScopeGuard.h"
+#if WITH_EDITOR
+#include "SkinnedAssetCompiler.h"
+#include "TextureCompiler.h"
 #include "UObject/SavePackage.h"
+#include "UObject/UObjectIterator.h"
+#endif
 
 namespace ADO_NS
 {
 	namespace SeamDiffInternal
 	{
+#if WITH_EDITOR
 		static bool CanMutateAssetInMemory(const UObject* Asset)
 		{
 			if (!Asset) return false;
@@ -52,9 +60,9 @@ namespace ADO_NS
 
 		static bool CanSaveAssetToDisk(const UObject* Asset)
 		{
-			if (!Asset) return false;
+			if (!Asset || !Asset->IsAsset()) return false;
 			const UPackage* Pkg = Asset->GetOutermost();
-			if (!Pkg || Pkg == GetTransientPackage()) return false;
+			if (!Pkg || Pkg == GetTransientPackage() || Asset->GetOuter() != Pkg || Pkg->ContainsMap()) return false;
 			if (!Pkg->GetName().StartsWith(TEXT("/Game/"))) return false;
 			FString Filename;
 			if (!FPackageName::TryConvertLongPackageNameToFilename(Pkg->GetName(), Filename, FPackageName::GetAssetPackageExtension()))
@@ -67,6 +75,7 @@ namespace ADO_NS
 			FPaths::NormalizeFilename(NormEngineDir);
 			return !NormFile.StartsWith(NormEngineDir, ESearchCase::IgnoreCase);
 		}
+#endif // WITH_EDITOR
 
 		static int32 GetRawForcedLodModel(const USkinnedMeshComponent* Comp)
 		{
@@ -74,6 +83,361 @@ namespace ADO_NS
 			PRAGMA_DISABLE_DEPRECATION_WARNINGS
 			return Comp->ForcedLodModel;
 			PRAGMA_ENABLE_DEPRECATION_WARNINGS
+		}
+
+		struct FSkinnedMeshProtectedAccessor : public USkinnedMeshComponent
+		{
+			static bool ReadAreBoneTransformsValid(const USkinnedMeshComponent* Comp)
+			{
+				return Comp != nullptr && static_cast<const FSkinnedMeshProtectedAccessor*>(Comp)->AreBoneTransformsValid();
+			}
+
+			void SnapshotBoneTransformValidity(TBitArray<>& OutValidMask, bool& bOutMaskUpToDate, bool& bOutHasValid) const
+			{
+				OutValidMask = GetValidMeshPoseTransforms();
+				bOutMaskUpToDate = (bValidMeshPoseTransformsUpToDate != 0);
+				bOutHasValid = (bHasValidBoneTransform != 0);
+			}
+
+			void RestoreBoneTransformValidity(const TBitArray<>& InValidMask, bool bInMaskUpToDate, bool bInHasValid)
+			{
+				GetMutableValidMeshPoseTransforms() = InValidMask;
+				bValidMeshPoseTransformsUpToDate = bInMaskUpToDate ? 1 : 0;
+				bHasValidBoneTransform = bInHasValid ? 1 : 0;
+			}
+
+#if !WITH_EDITOR
+			void ApplySavedComponentSpaceTransformsNonEditor(
+				const TArray<FTransform>& SavedCS,
+				const TBitArray<>& InValidMask,
+				bool bInMaskUpToDate,
+				bool bInHasValid)
+			{
+				if (!LeaderPoseComponent.IsValid() && SavedCS.Num() > 0 && GetEditableComponentSpaceTransforms().Num() == SavedCS.Num())
+				{
+					GetEditableComponentSpaceTransforms() = SavedCS;
+					bNeedToFlipSpaceBaseBuffers = true;
+					bHasValidBoneTransform = false;
+					FlipEditableSpaceBases();
+				}
+				RestoreBoneTransformValidity(InValidMask, bInMaskUpToDate, bInHasValid);
+				InvalidateCachedBounds();
+				UpdateBounds();
+				MarkRenderTransformDirty();
+				MarkRenderDynamicDataDirty();
+				RefreshFollowerComponents();
+			}
+#endif
+		};
+
+		struct FMaterialInstanceProtectedAccessor : public UMaterialInstance
+		{
+			static void ReinitRuntimeResources(UMaterialInstance* MI)
+			{
+				if (MI)
+				{
+					// Propagates SubsurfaceProfileRT and re-caches GPU uniform expressions in -game and !WITH_EDITOR builds
+					// without touching EditorOnlyData (UE 5.9 MaterialInstance.cpp:1075-1116).
+					static_cast<FMaterialInstanceProtectedAccessor*>(MI)->InitResources();
+				}
+			}
+		};
+
+#if WITH_EDITOR
+		struct FExternalMorphTargetBackup
+		{
+			FName Name;
+			TWeakObjectPtr<UMorphTarget> OrigObject;
+			TArray<FMorphTargetLODModel> LodModels;
+			TArray<uint32> PreLodBaseVertCounts;
+		};
+
+		// UE 5.9 MorphTarget.cpp:620-713 (FFinishBuildMorphTargetData::ApplyEditorData) unconditionally empties
+		// USkeletalMesh::MorphTargets and marks any UMorphTarget not stored inside FMeshDescription as Garbage
+		// during PostEditChange() -> FinishBuildInternal(), even when CommitMeshDescription receives bUpdateMorphTargets=false.
+		// Snapshot external/procedural UMorphTargets before PostEditChange() and restore any dropped topology-compatible morphs after FinishCompilation().
+		static void SnapshotExternalMorphTargets(USkeletalMesh* Mesh, TArray<FExternalMorphTargetBackup>& OutBackups)
+		{
+			OutBackups.Reset();
+			if (!Mesh) return;
+			const FSkeletalMeshRenderData* PreRD = Mesh->GetResourceForRendering();
+			for (UMorphTarget* MT : Mesh->GetMorphTargets())
+			{
+				if (!IsValid(MT) || !MT->HasValidData()) continue;
+				FExternalMorphTargetBackup B;
+				B.Name = MT->GetFName();
+				B.OrigObject = MT;
+				B.LodModels = MT->GetMorphLODModels();
+				B.PreLodBaseVertCounts.SetNumZeroed(B.LodModels.Num());
+				for (int32 LodIdx = 0; LodIdx < B.LodModels.Num(); ++LodIdx)
+				{
+					const int32 DeclaredBaseVerts = B.LodModels[LodIdx].NumBaseMeshVerts;
+					if (DeclaredBaseVerts > 0)
+					{
+						B.PreLodBaseVertCounts[LodIdx] = static_cast<uint32>(DeclaredBaseVerts);
+					}
+					else if (PreRD && PreRD->LODRenderData.IsValidIndex(LodIdx))
+					{
+						B.PreLodBaseVertCounts[LodIdx] = PreRD->LODRenderData[LodIdx].GetNumVertices();
+					}
+				}
+				OutBackups.Add(MoveTemp(B));
+			}
+		}
+
+		static void RestoreMissingExternalMorphTargets(USkeletalMesh* Mesh, const TArray<FExternalMorphTargetBackup>& Backups)
+		{
+			if (!Mesh || Backups.IsEmpty()) return;
+			const FSkeletalMeshRenderData* PostRD = Mesh->GetResourceForRendering();
+			bool bRestoredAny = false;
+			for (const FExternalMorphTargetBackup& Backup : Backups)
+			{
+				if (Mesh->FindMorphTarget(Backup.Name) != nullptr)
+				{
+					continue;
+				}
+				TArray<FMorphTargetLODModel> ValidatedLods = Backup.LodModels;
+				bool bHasValidLodData = false;
+				for (int32 LodIdx = 0; LodIdx < ValidatedLods.Num(); ++LodIdx)
+				{
+					FMorphTargetLODModel& ML = ValidatedLods[LodIdx];
+					if (PostRD && PostRD->LODRenderData.IsValidIndex(LodIdx))
+					{
+						const FSkeletalMeshLODRenderData& PostLodRD = PostRD->LODRenderData[LodIdx];
+						const uint32 NumLodVerts = PostLodRD.GetNumVertices();
+						const uint32 ExpectedBaseVerts = Backup.PreLodBaseVertCounts.IsValidIndex(LodIdx)
+							? Backup.PreLodBaseVertCounts[LodIdx]
+							: 0u;
+						// Reject restore for any LOD whose render vertex count shifted during rebuild (e.g. normal splits)
+						// so pre-rebuild SourceIdx indices can never map to shifted vertices and create spikes!
+						bool bTopologyCompatible = (NumLodVerts > 0) && (ExpectedBaseVerts == 0u || ExpectedBaseVerts == NumLodVerts);
+						if (bTopologyCompatible)
+						{
+							for (const FMorphTargetDelta& Delta : ML.Vertices)
+							{
+								if (Delta.SourceIdx >= NumLodVerts)
+								{
+									bTopologyCompatible = false;
+									break;
+								}
+							}
+						}
+						if (!bTopologyCompatible)
+						{
+							ML.Reset();
+						}
+						else if (ML.Vertices.Num() > 0)
+						{
+							ML.NumBaseMeshVerts = static_cast<int32>(NumLodVerts);
+							ML.NumVertices = ML.Vertices.Num();
+							// Rebuild SectionIndices against post-rebuild RenderSections (matches MorphTarget.cpp:521-534)
+							ML.SectionIndices.Reset();
+							for (const FMorphTargetDelta& Delta : ML.Vertices)
+							{
+								for (int32 SecIdx = 0; SecIdx < PostLodRD.RenderSections.Num(); ++SecIdx)
+								{
+									const FSkelMeshRenderSection& Sec = PostLodRD.RenderSections[SecIdx];
+									if (Delta.SourceIdx >= Sec.BaseVertexIndex &&
+										Delta.SourceIdx < Sec.BaseVertexIndex + Sec.NumVertices)
+									{
+										ML.SectionIndices.AddUnique(SecIdx);
+										break;
+									}
+								}
+							}
+							bHasValidLodData = true;
+						}
+					}
+					else if (ML.Vertices.Num() > 0)
+					{
+						ML.NumVertices = ML.Vertices.Num();
+						bHasValidLodData = true;
+					}
+				}
+				if (!bHasValidLodData)
+				{
+					continue;
+				}
+
+				UMorphTarget* TargetMT = nullptr;
+				if (UMorphTarget* Reused = Backup.OrigObject.Get(/*bEvenIfPendingKill=*/true))
+				{
+					if (!Reused->HasAnyFlags(RF_BeginDestroyed | RF_FinishDestroyed) &&
+						Reused->GetOuter() == Mesh &&
+						Reused->GetFName() == Backup.Name)
+					{
+						Reused->ClearGarbage();
+						Reused->ClearInternalFlags(EInternalObjectFlags::Async);
+						TargetMT = Reused;
+					}
+				}
+				if (!TargetMT)
+				{
+					TargetMT = NewObject<UMorphTarget>(Mesh, Backup.Name);
+				}
+				if (TargetMT)
+				{
+					TargetMT->BaseSkelMesh = Mesh;
+					TargetMT->GetMorphLODModels() = MoveTemp(ValidatedLods);
+					Mesh->RegisterMorphTarget(TargetMT, /*bInvalidateRenderData=*/false);
+					bRestoredAny = true;
+				}
+			}
+			if (bRestoredAny)
+			{
+				Mesh->InitMorphTargets(/*bInKeepEmptyMorphTargets=*/false);
+				if (FApp::CanEverRender())
+				{
+					FSkeletalMeshRenderData* RD = Mesh->GetResourceForRendering();
+					if (RD && RD->IsInitialized())
+					{
+						FSkinnedMeshComponentRecreateRenderStateContext RecreateCtx(Mesh);
+						Mesh->ReleaseResources();
+						Mesh->ReleaseResourcesFence.Wait();
+						// Reset CPU morph render buffers before InitResources() because ReleaseResources() only
+						// clears bRHIInitialized (leaving bResourcesInitialized=true), which otherwise skips
+						// InitMorphResources() and crashes check(index < BatchesPerMorph.Num()) on mixed morph meshes!
+						struct FMorphVertexInfoBuffersAccessor : public FMorphTargetVertexInfoBuffers
+						{
+							void ResetCpuDataPublic() { ResetCPUData(); }
+						};
+						for (FSkeletalMeshLODRenderData& LodRD : RD->LODRenderData)
+						{
+							static_cast<FMorphVertexInfoBuffersAccessor*>(&LodRD.MorphTargetVertexInfoBuffers)->ResetCpuDataPublic();
+						}
+						Mesh->InitResources();
+					}
+				}
+				TArray<TWeakObjectPtr<USkeletalMeshComponent>> AffectedComps;
+				for (TObjectIterator<USkeletalMeshComponent> It; It; ++It)
+				{
+					if (IsValid(*It) && !It->IsTemplate() && It->GetSkeletalMeshAsset() == Mesh)
+					{
+						AffectedComps.Add(*It);
+					}
+				}
+				// Discover all leader/follower components connected to AffectedComps (expanding BOTH upward via
+				// LeaderPoseComponent and downward via GetFollowerPoseComponents so even unregistered/desynced
+				// links are captured), then sort by ascending LeaderPose chain depth so:
+				//   Pass 1 (reverse = deepest leaves first): drains follower parallel tasks BEFORE any ancestor completes.
+				//   Pass 2 (forward = roots first): repairs roots on Mesh, then pushes UpdateFollowerComponent()
+				//          strictly parent-before-child down all follower chains.
+				TArray<USkinnedMeshComponent*> DiscoveredNodes;
+				TSet<const USkinnedMeshComponent*> VisitedNodes;
+				for (const TWeakObjectPtr<USkeletalMeshComponent>& WeakComp : AffectedComps)
+				{
+					if (USkinnedMeshComponent* Seed = WeakComp.Get(); IsValid(Seed) && !VisitedNodes.Contains(Seed))
+					{
+						VisitedNodes.Add(Seed);
+						DiscoveredNodes.Add(Seed);
+					}
+				}
+				for (int32 qi = 0; qi < DiscoveredNodes.Num(); ++qi)
+				{
+					USkinnedMeshComponent* Cur = DiscoveredNodes[qi];
+					if (!IsValid(Cur)) continue;
+					if (USkinnedMeshComponent* Leader = Cur->LeaderPoseComponent.Get(); IsValid(Leader) && !VisitedNodes.Contains(Leader))
+					{
+						VisitedNodes.Add(Leader);
+						DiscoveredNodes.Add(Leader);
+					}
+					for (const TWeakObjectPtr<USkinnedMeshComponent>& WeakChild : Cur->GetFollowerPoseComponents())
+					{
+						if (USkinnedMeshComponent* Child = WeakChild.Get(); IsValid(Child) && !VisitedNodes.Contains(Child))
+						{
+							VisitedNodes.Add(Child);
+							DiscoveredNodes.Add(Child);
+						}
+					}
+				}
+				struct FOrderedMorphNode
+				{
+					TWeakObjectPtr<USkinnedMeshComponent> Comp;
+					int32 Depth = 0;
+				};
+				TArray<FOrderedMorphNode> OrderedNodes;
+				OrderedNodes.Reserve(DiscoveredNodes.Num());
+				for (USkinnedMeshComponent* Node : DiscoveredNodes)
+				{
+					int32 Depth = 0;
+					TSet<const USkinnedMeshComponent*> ChainVisited;
+					const USkinnedMeshComponent* Walk = Node;
+					while (IsValid(Walk) && !ChainVisited.Contains(Walk))
+					{
+						ChainVisited.Add(Walk);
+						const USkinnedMeshComponent* NextLeader = Walk->LeaderPoseComponent.Get();
+						if (!IsValid(NextLeader) || ChainVisited.Contains(NextLeader)) break;
+						++Depth;
+						Walk = NextLeader;
+					}
+					OrderedNodes.Add({ Node, Depth });
+				}
+				OrderedNodes.StableSort([](const FOrderedMorphNode& A, const FOrderedMorphNode& B)
+				{
+					return A.Depth < B.Depth;
+				});
+
+				// Pass 1 (Leaves -> Roots): drain all parallel animation evaluation tasks safely.
+				for (int32 i = OrderedNodes.Num() - 1; i >= 0; --i)
+				{
+					if (USkeletalMeshComponent* SkelNode = Cast<USkeletalMeshComponent>(OrderedNodes[i].Comp.Get());
+						IsValid(SkelNode) && SkelNode->IsRunningParallelEvaluation())
+					{
+						SkelNode->HandleExistingParallelEvaluationTask(/*bBlockOnTask=*/true, /*bPerformPostAnimEvaluation=*/true);
+					}
+				}
+
+				// Pass 2 (Roots -> Leaves): repair roots on Mesh and push updated morphs down follower chains.
+				TSet<const USkinnedMeshComponent*> NeedsFollowerPush;
+				for (const FOrderedMorphNode& Entry : OrderedNodes)
+				{
+					USkinnedMeshComponent* Node = Entry.Comp.Get();
+					if (!IsValid(Node)) continue;
+					USkeletalMeshComponent* SkelNode = Cast<USkeletalMeshComponent>(Node);
+					const bool bOnMesh = (SkelNode != nullptr && SkelNode->GetSkeletalMeshAsset() == Mesh);
+					const USkinnedMeshComponent* LiveLeader = Node->LeaderPoseComponent.Get();
+					if (!IsValid(LiveLeader))
+					{
+						if (bOnMesh)
+						{
+							if (!SkelNode->IsRunningParallelEvaluation())
+							{
+								// Mirror private USkeletalMeshComponent::ResetMorphTargetCurves() (SkeletalMeshComponent.cpp:1994-2008)
+								// so MorphTargetWeights.Num() always equals Mesh->GetMorphTargets().Num() (zeroed) even when no curves are active.
+								SkelNode->ActiveMorphTargets.Reset();
+								SkelNode->MorphTargetWeights.Reset();
+								SkelNode->MorphTargetWeights.SetNumZeroed(Mesh->GetMorphTargets().Num());
+								if (UAnimInstance* AnimInst = SkelNode->GetAnimInstance())
+								{
+									AnimInst->RefreshCurves(SkelNode);
+									for (UAnimInstance* LinkedInst : static_cast<const USkeletalMeshComponent*>(SkelNode)->GetLinkedAnimInstances())
+									{
+										if (LinkedInst) LinkedInst->RefreshCurves(SkelNode);
+									}
+									if (UAnimInstance* PostInst = SkelNode->GetPostProcessInstance())
+									{
+										PostInst->RefreshCurves(SkelNode);
+									}
+								}
+								if (SkelNode->GetMorphTargetCurves().Num() > 0)
+								{
+									FAnimationRuntime::AppendActiveMorphTargets(Mesh, SkelNode->GetMorphTargetCurves(), SkelNode->ActiveMorphTargets, SkelNode->MorphTargetWeights);
+								}
+							}
+							SkelNode->MarkRenderDynamicDataDirty();
+							NeedsFollowerPush.Add(Node);
+						}
+					}
+					else if (bOnMesh || NeedsFollowerPush.Contains(LiveLeader))
+					{
+						if (!SkelNode || !SkelNode->IsRunningParallelEvaluation())
+						{
+							Node->UpdateFollowerComponent();
+							NeedsFollowerPush.Add(Node);
+						}
+					}
+				}
+			}
 		}
 
 		static void NeutralizeLodAutoReductionIfActive(USkeletalMesh* SkelMesh, int32 LodIdx)
@@ -95,23 +459,76 @@ namespace ADO_NS
 				LodInfo->ReductionSettings.MaxDeviationPercentage = 0.0f;
 			}
 		}
+#endif // WITH_EDITOR
+
+		static void TokenizeMaterialIdentifier(const FString& InName, TArray<FString, TInlineAllocator<12>>& OutTokens)
+		{
+			OutTokens.Reset();
+			const int32 Len = InName.Len();
+			int32 TokStart = INDEX_NONE;
+			for (int32 i = 0; i <= Len; ++i)
+			{
+				const bool bIsAlpha = (i < Len) && FChar::IsAlpha(InName[i]);
+				const bool bCamelSplit = bIsAlpha && TokStart != INDEX_NONE && i > TokStart &&
+					FChar::IsUpper(InName[i]) && FChar::IsLower(InName[i - 1]);
+				if (!bIsAlpha || bCamelSplit)
+				{
+					if (TokStart != INDEX_NONE && i > TokStart)
+					{
+						OutTokens.Add(InName.Mid(TokStart, i - TokStart).ToLower());
+					}
+					TokStart = bIsAlpha ? i : INDEX_NONE;
+				}
+				else if (TokStart == INDEX_NONE)
+				{
+					TokStart = i;
+				}
+			}
+		}
 
 		static bool IsSkinMaterialSlotName(const FString& SlotOrMatName)
 		{
 			const FString Lower = SlotOrMatName.ToLower();
-			if (Lower.Contains(TEXT("eye")) || Lower.Contains(TEXT("teeth")) || Lower.Contains(TEXT("lash")) ||
-				Lower.Contains(TEXT("saliva")) || Lower.Contains(TEXT("brow")) || Lower.Contains(TEXT("hair")) ||
-				Lower.Contains(TEXT("cartilage")) || Lower.Contains(TEXT("nail")) || Lower.Contains(TEXT("lacrimal")) ||
-				Lower.Contains(TEXT("mouth")) || Lower.Contains(TEXT("hide")) || Lower.Contains(TEXT("shell")) ||
-				Lower.Contains(TEXT("underwear")) || Lower.Contains(TEXT("cloth")) || Lower.Contains(TEXT("shirt")) ||
-				Lower.Contains(TEXT("dress")) || Lower.Contains(TEXT("pants")) || Lower.Contains(TEXT("jacket")) ||
-				Lower.Contains(TEXT("shoe")) || Lower.Contains(TEXT("boot")) || Lower.Contains(TEXT("glove")))
+			if (Lower.Contains(TEXT("teeth")) || Lower.Contains(TEXT("lash")) ||
+				Lower.Contains(TEXT("saliva")) || Lower.Contains(TEXT("hair")) ||
+				Lower.Contains(TEXT("cartilage")) || Lower.Contains(TEXT("lacrimal")) ||
+				Lower.Contains(TEXT("mouth")) || Lower.Contains(TEXT("underwear")) ||
+				Lower.Contains(TEXT("cloth")) || Lower.Contains(TEXT("shirt")) ||
+				Lower.Contains(TEXT("dress")) || Lower.Contains(TEXT("pants")) ||
+				Lower.Contains(TEXT("jacket")) || Lower.Contains(TEXT("shoe")) ||
+				Lower.Contains(TEXT("boot")) || Lower.Contains(TEXT("glove")))
 			{
 				return false;
+			}
+
+			// Match short/ambiguous exclusions strictly on CamelCase/identifier tokens so character/skin names
+			// like MI_Brown_Skin, MI_Skye_Head, MI_Cheyenne_Body, or MI_Snail_Skin are never misclassified.
+			TArray<FString, TInlineAllocator<12>> Tokens;
+			TokenizeMaterialIdentifier(SlotOrMatName, Tokens);
+			for (const FString& Tok : Tokens)
+			{
+				if (Tok == TEXT("eye") || Tok == TEXT("eyes") ||
+					Tok == TEXT("eyeball") || Tok == TEXT("eyeballs") ||
+					Tok == TEXT("eyelash") || Tok == TEXT("eyelashes") ||
+					Tok == TEXT("eyelid") || Tok == TEXT("eyelids") ||
+					Tok == TEXT("eyeleft") || Tok == TEXT("eyeright") ||
+					Tok == TEXT("eyeedge") || Tok == TEXT("eyeshell") ||
+					Tok == TEXT("eyeocclusion") || Tok == TEXT("eyerefractive") ||
+					Tok == TEXT("brow") || Tok == TEXT("brows") ||
+					Tok == TEXT("eyebrow") || Tok == TEXT("eyebrows") ||
+					Tok == TEXT("hide") || Tok == TEXT("hidden") ||
+					Tok == TEXT("nail") || Tok == TEXT("nails") ||
+					Tok == TEXT("fingernail") || Tok == TEXT("fingernails") ||
+					Tok == TEXT("toenail") || Tok == TEXT("toenails") ||
+					Tok == TEXT("shell") || Tok == TEXT("shells"))
+				{
+					return false;
+				}
 			}
 			return true;
 		}
 
+#if WITH_EDITOR
 		static UMaterialInstanceConstant* ResolveEditableSkinMic(UMaterialInterface* Mat)
 		{
 			UMaterialInterface* Cur = Mat;
@@ -132,6 +549,7 @@ namespace ADO_NS
 			}
 			return nullptr;
 		}
+#endif // WITH_EDITOR
 		static float QuantileSorted(const TArray<float>& Sorted, float Q)
 		{
 			if (Sorted.Num() == 0) return 0.0f;
@@ -391,9 +809,10 @@ namespace ADO_NS
 										BestVB = vb;
 										BestAlign = ComputeAlignmentScore(va, vb);
 									}
-									else if (D2 <= CoLocatedTieTolSq && BestDistSq <= CoLocatedTieTolSq)
+									else if (FVector::DistSquared(MeshB.WorldPositions[vb], MeshB.WorldPositions[BestVB]) <= CoLocatedTieTolSq)
 									{
-										// Co-located UV-split seam vertices: pair matching UV side by best tangent/binormal/normal alignment
+										// Co-located UV-split seam vertices on MeshB (even when seam gap > 0.15 mm):
+										// pair matching UV side by best tangent/binormal/normal alignment.
 										const double Align = ComputeAlignmentScore(va, vb);
 										if (Align > BestAlign + 1.0e-4 || (FMath::Abs(Align - BestAlign) <= 1.0e-4 && D2 < BestDistSq))
 										{
@@ -503,9 +922,8 @@ namespace ADO_NS
 				const FString ParentStr = (AsMid && AsMid->Parent) ? AsMid->Parent->GetName() : FString();
 				const FString N = (SlotStr + TEXT("_") + Mat->GetName() + TEXT("_") + ParentStr).ToLower();
 				int32 Score = 0;
-				if (N.Contains(TEXT("hide")) || N.Contains(TEXT("teeth")) || N.Contains(TEXT("eye")) ||
-					N.Contains(TEXT("lash")) || N.Contains(TEXT("lacrimal")) || N.Contains(TEXT("saliva")) ||
-					N.Contains(TEXT("shell")) || N.Contains(TEXT("mouth")) || N.Contains(TEXT("hair")))
+				if (!IsSkinMaterialSlotName(SlotStr) || !IsSkinMaterialSlotName(Mat->GetName()) ||
+					(!ParentStr.IsEmpty() && !IsSkinMaterialSlotName(ParentStr)))
 				{
 					Score -= 50;
 				}
@@ -667,6 +1085,46 @@ namespace ADO_NS
 			DrawBitmapText(Canvas, CanvasW, CanvasH, FooterText, Pad, HeaderH + H + (FooterScale == 2 ? 10 : 12), FColor(235, 238, 244, 255), FooterScale);
 			return SaveColorBufferToPng(OutputPngPath, CanvasW, CanvasH, Canvas);
 		}
+
+		static bool DoesSkeletalComponentCopyPoseFrom(const USkeletalMeshComponent* Follower, const USkeletalMeshComponent* CandidateDriver)
+		{
+			if (!Follower || !CandidateDriver || Follower == CandidateDriver) return false;
+			auto InstanceCopiesFromDriver = [CandidateDriver](const UAnimInstance* AnimInst) -> bool
+			{
+				if (!IsValid(AnimInst) || !AnimInst->GetClass()) return false;
+				const IAnimClassInterface* AnimIface = IAnimClassInterface::GetFromClass(AnimInst->GetClass());
+				if (!AnimIface) return false;
+				for (FStructProperty* NodeProp : AnimIface->GetAnimNodeProperties())
+				{
+					if (!NodeProp || !NodeProp->Struct || !NodeProp->Struct->GetName().Contains(TEXT("CopyPoseFromMesh"))) continue;
+					if (const void* NodePtr = NodeProp->ContainerPtrToValuePtr<void>(AnimInst))
+					{
+						if (const FWeakObjectProperty* SourceWeakProp = CastField<FWeakObjectProperty>(NodeProp->Struct->FindPropertyByName(TEXT("SourceMeshComponent"))))
+						{
+							if (SourceWeakProp->GetPropertyValue_InContainer(NodePtr).Get() == CandidateDriver)
+							{
+								return true;
+							}
+						}
+						else if (const FObjectPropertyBase* SourceObjProp = CastField<FObjectPropertyBase>(NodeProp->Struct->FindPropertyByName(TEXT("SourceMeshComponent"))))
+						{
+							if (SourceObjProp->GetObjectPropertyValue_InContainer(NodePtr) == CandidateDriver)
+							{
+								return true;
+							}
+						}
+					}
+				}
+				return false;
+			};
+			if (InstanceCopiesFromDriver(Follower->GetAnimInstance())) return true;
+			for (const UAnimInstance* LinkedInst : Follower->GetLinkedAnimInstances())
+			{
+				if (InstanceCopiesFromDriver(LinkedInst)) return true;
+			}
+			if (InstanceCopiesFromDriver(Follower->GetPostProcessInstance())) return true;
+			return false;
+		}
 	}
 
 	FModularSeamDifferentialReport RunModularSeamDifferentialOptics(
@@ -803,19 +1261,56 @@ namespace ADO_NS
 			}
 		}
 
-		// In non-game Editor worlds (single-frame Python/MCP animation evaluation), refresh A then B so attached
-		// CopyPoseFromMesh followers (e.g. ABP_Face) evaluate A's updated pose; keep PIE untouched to catch real async lag!
-		if ((!World || !World->IsGameWorld()) && SkelA && SkelB)
+		const bool bIsGameWorld = (World != nullptr && World->IsGameWorld());
+		// Determine leader/parent/CopyPoseFromMesh dependency order so attached, LeaderPose, and detached
+		// CopyPoseFromMesh followers evaluate AFTER their driver regardless of (Body, Face) vs (Face, Body) arg order.
+		const bool bADrivesB = (SkelA && SkelB) &&
+			(SkelB->IsAttachedTo(SkelA) || (SkelB->LeaderPoseComponent.Get() == SkelA));
+		const bool bBDrivesA = (SkelA && SkelB) && !bADrivesB &&
+			(SkelA->IsAttachedTo(SkelB) ||
+			 (SkelA->LeaderPoseComponent.Get() == SkelB) ||
+			 SeamDiffInternal::DoesSkeletalComponentCopyPoseFrom(SkelA, SkelB));
+		USkeletalMeshComponent* FirstSkel = bBDrivesA ? SkelB : SkelA;
+		USkeletalMeshComponent* SecondSkel = bBDrivesA ? SkelA : SkelB;
+		TWeakObjectPtr<UPrimitiveComponent> WeakCompA(ComponentA);
+		TWeakObjectPtr<UPrimitiveComponent> WeakCompB(ComponentB);
+
+		// In non-game Editor worlds (single-frame Python/MCP animation evaluation), refresh driver then follower so
+		// attached CopyPoseFromMesh followers (e.g. ABP_Face) evaluate the driver's updated pose; keep PIE untouched!
+		if (!bIsGameWorld && FirstSkel && SecondSkel)
 		{
-			SkelA->TickAnimation(0.0f, false);
-			SkelA->RefreshBoneTransforms();
-			SkelB->TickAnimation(0.0f, false);
-			SkelB->RefreshBoneTransforms();
+			FirstSkel->TickAnimation(0.0f, false);
+			FirstSkel->RefreshBoneTransforms();
+			if (WeakCompA.IsValid() && WeakCompB.IsValid() && IsValid(SecondSkel))
+			{
+				SecondSkel->TickAnimation(0.0f, false);
+				SecondSkel->RefreshBoneTransforms();
+			}
+		}
+		if (!WeakCompA.IsValid() || !WeakCompB.IsValid())
+		{
+			Report.PrimarySeamCause = TEXT("GEOMETRY_READBACK_FAILED");
+			Report.FailureCodes.Add(TEXT("GEOMETRY_READBACK_FAILED"));
+			Report.SummaryLog = TEXT("[AgentDataOptics — SeamDiff] Failed: ComponentA or ComponentB became invalid during pose refresh.");
+			return Report;
 		}
 
-		// Shared bone world-transform check when both are skeletal meshes
-		if (SkelA && SkelB)
+		// Shared bone world-transform check when both are skeletal meshes (skip bones absent from active LOD RequiredBones
+		// and guard against invalid transforms / NaN so LOD-culled bones never fabricate false SEAM_POSE_OR_BONE_DESYNC).
+		if (SkelA && SkelB && WeakCompA.IsValid() && WeakCompB.IsValid())
 		{
+			auto IsBoneActiveAtCurrentLod = [](const USkeletalMeshComponent* Skel, FName BoneName, int32 LocalBoneIdx) -> bool
+			{
+				if (!Skel) return false;
+				if (const USkeletalMeshComponent* LeaderSkel = Cast<USkeletalMeshComponent>(Skel->LeaderPoseComponent.Get()))
+				{
+					const int32 LeaderIdx = LeaderSkel->GetBoneIndex(BoneName);
+					if (LeaderIdx == INDEX_NONE) return false;
+					return LeaderSkel->RequiredBones.IsEmpty() || LeaderSkel->RequiredBones.Contains(static_cast<FBoneIndexType>(LeaderIdx));
+				}
+				return Skel->RequiredBones.IsEmpty() || Skel->RequiredBones.Contains(static_cast<FBoneIndexType>(LocalBoneIdx));
+			};
+
 			static const TCHAR* SeamBones[] = {
 				TEXT("spine_04"), TEXT("spine_05"),
 				TEXT("clavicle_l"), TEXT("clavicle_r"),
@@ -829,10 +1324,23 @@ namespace ADO_NS
 				const int32 IdxB = SkelB->GetBoneIndex(BoneName);
 				if (IdxA != INDEX_NONE && IdxB != INDEX_NONE)
 				{
-					const FTransform TA = SkelA->GetBoneTransform(IdxA);
-					const FTransform TB = SkelB->GetBoneTransform(IdxB);
-					const float DeltaMm = static_cast<float>(FVector::Distance(TA.GetLocation(), TB.GetLocation()) * 10.0);
-					const float RotDeg = static_cast<float>(FMath::RadiansToDegrees(TA.GetRotation().AngularDistance(TB.GetRotation())));
+					if (!IsBoneActiveAtCurrentLod(SkelA, BoneName, IdxA) ||
+						!IsBoneActiveAtCurrentLod(SkelB, BoneName, IdxB))
+					{
+						continue;
+					}
+					FTransform TA = FTransform::Identity;
+					FTransform TB = FTransform::Identity;
+					if (!TryGetValidBoneWorldTransform(SkelA, IdxA, TA, /*bAllowRefPoseFallback=*/false) ||
+						!TryGetValidBoneWorldTransform(SkelB, IdxB, TB, /*bAllowRefPoseFallback=*/false))
+					{
+						continue;
+					}
+					const bool bValidTransforms = !TA.ContainsNaN() && !TB.ContainsNaN();
+					const double RawDeltaMm = bValidTransforms ? (FVector::Distance(TA.GetLocation(), TB.GetLocation()) * 10.0) : 9999.0;
+					const double RawRotDeg = bValidTransforms ? FMath::RadiansToDegrees(TA.GetRotation().AngularDistance(TB.GetRotation())) : 180.0;
+					const float DeltaMm = FMath::IsFinite(RawDeltaMm) ? static_cast<float>(RawDeltaMm) : 9999.0f;
+					const float RotDeg = FMath::IsFinite(RawRotDeg) ? static_cast<float>(RawRotDeg) : 180.0f;
 					Report.MaxSharedBoneDeltaMm = FMath::Max(Report.MaxSharedBoneDeltaMm, DeltaMm);
 					Report.MaxSharedBoneRotDeltaDeg = FMath::Max(Report.MaxSharedBoneRotDeltaDeg, RotDeg);
 					const float NormErr = (DeltaMm / 0.5f) + (RotDeg / 0.5f);
@@ -896,272 +1404,28 @@ namespace ADO_NS
 			Report.SeamSpanCm = static_cast<float>(FMath::Clamp(Combined.GetSize().GetMax() * 0.35, 12.0, 45.0));
 		}
 
-		// Optional LOD cross-LOD seam audit (respecting ULODSyncComponent CustomLODMapping & 8-LOD Face / 4-LOD Body 2:1 pairing!)
-		bool bAnyLodLostPairs = false;
-		if (bAuditLods0To3 && SkinnedA && SkinnedB)
-		{
-			const FSkeletalMeshRenderData* RDA = SkinnedA->GetSkeletalMeshRenderData();
-			const FSkeletalMeshRenderData* RDB = SkinnedB->GetSkeletalMeshRenderData();
-			if (RDA && RDB && RDA->LODRenderData.Num() > 0 && RDB->LODRenderData.Num() > 0)
-			{
-				const int32 NumLodsA = RDA->LODRenderData.Num();
-				const int32 NumLodsB = RDB->LODRenderData.Num();
-				const int32 PrevForcedA = SeamDiffInternal::GetRawForcedLodModel(SkinnedA);
-				const int32 PrevForcedB = SeamDiffInternal::GetRawForcedLodModel(SkinnedB);
-				const int32 PrevPredictedA = SkinnedA->GetPredictedLODLevel();
-				const int32 PrevPredictedB = SkinnedB->GetPredictedLODLevel();
-				const bool bPrevOverrideMinLodA = SkinnedA->bOverrideMinLod;
-				const int32 PrevMinLodModelA = SkinnedA->MinLodModel;
-				const bool bPrevOverrideMinLodB = SkinnedB->bOverrideMinLod;
-				const int32 PrevMinLodModelB = SkinnedB->MinLodModel;
-				ULODSyncComponent* LodSync = TopLodSync;
-				const int32 PrevLodSyncForced = LodSync ? LodSync->ForcedLOD : -1;
-
-				bool bRestoredForStage2 = false;
-				ON_SCOPE_EXIT
-				{
-					if (bRestoredForStage2) return;
-					USkinnedMeshComponent* LiveA = WeakSkinnedA.Get();
-					USkinnedMeshComponent* LiveB = WeakSkinnedB.Get();
-					ULODSyncComponent* LiveLodSync = WeakTopLodSync.Get();
-					if (IsValid(LiveA))
-					{
-						LiveA->bOverrideMinLod = bPrevOverrideMinLodA;
-						LiveA->MinLodModel = PrevMinLodModelA;
-					}
-					if (IsValid(LiveB))
-					{
-						LiveB->bOverrideMinLod = bPrevOverrideMinLodB;
-						LiveB->MinLodModel = PrevMinLodModelB;
-					}
-					if (IsValid(LiveLodSync))
-					{
-						LiveLodSync->ForcedLOD = PrevLodSyncForced;
-						LiveLodSync->UpdateLOD();
-						bModifiedTopLodSync = false;
-					}
-					if (IsValid(LiveA))
-					{
-						LiveA->SetForcedLOD(PrevForcedA);
-						const int32 SafeLodA = FMath::Clamp((PrevForcedA > 0) ? (PrevForcedA - 1) : PrevPredictedA, 0, NumLodsA - 1);
-						LiveA->SetPredictedLODLevel(SafeLodA);
-						LiveA->UpdateLODStatus();
-						if (LiveA->IsRegistered()) LiveA->RecreateRenderState_Concurrent();
-					}
-					if (IsValid(LiveB))
-					{
-						LiveB->SetForcedLOD(PrevForcedB);
-						const int32 SafeLodB = FMath::Clamp((PrevForcedB > 0) ? (PrevForcedB - 1) : PrevPredictedB, 0, NumLodsB - 1);
-						LiveB->SetPredictedLODLevel(SafeLodB);
-						LiveB->UpdateLODStatus();
-						if (LiveB->IsRegistered()) LiveB->RecreateRenderState_Concurrent();
-					}
-				};
-
-				struct FLodAuditPair
-				{
-					int32 SyncLod = 0;
-					int32 LodA = 0;
-					int32 LodB = 0;
-				};
-				TArray<FLodAuditPair> Pairs;
-				const FLODMappingData* CustomMapA = LodSync ? LodSync->CustomLODMapping.Find(ComponentA->GetFName()) : nullptr;
-				const FLODMappingData* CustomMapB = LodSync ? LodSync->CustomLODMapping.Find(ComponentB->GetFName()) : nullptr;
-
-				if (CustomMapA || CustomMapB)
-				{
-					const int32 MaxSync = FMath::Min(8, (LodSync && LodSync->NumLODs > 0) ? LodSync->NumLODs : FMath::Max(NumLodsA, NumLodsB));
-					for (int32 s = 0; s < MaxSync; ++s)
-					{
-						const int32 LA = (CustomMapA && CustomMapA->Mapping.IsValidIndex(s))
-							? FMath::Clamp(CustomMapA->Mapping[s], 0, NumLodsA - 1)
-							: FMath::Clamp(s, 0, NumLodsA - 1);
-						const int32 LB = (CustomMapB && CustomMapB->Mapping.IsValidIndex(s))
-							? FMath::Clamp(CustomMapB->Mapping[s], 0, NumLodsB - 1)
-							: FMath::Clamp(s, 0, NumLodsB - 1);
-						Pairs.Add({ s, LA, LB });
-					}
-				}
-				else if (NumLodsA >= 2 && NumLodsB == NumLodsA * 2)
-				{
-					// MetaHuman 4-LOD Body / 8-LOD Face: BodyLOD = FaceLOD / 2
-					const int32 MaxFace = FMath::Min(8, NumLodsB);
-					for (int32 FaceL = 0; FaceL < MaxFace; ++FaceL)
-					{
-						Pairs.Add({ FaceL, FMath::Clamp(FaceL / 2, 0, NumLodsA - 1), FaceL });
-					}
-				}
-				else if (NumLodsB >= 2 && NumLodsA == NumLodsB * 2)
-				{
-					const int32 MaxFace = FMath::Min(8, NumLodsA);
-					for (int32 FaceL = 0; FaceL < MaxFace; ++FaceL)
-					{
-						Pairs.Add({ FaceL, FaceL, FMath::Clamp(FaceL / 2, 0, NumLodsB - 1) });
-					}
-				}
-				else
-				{
-					const int32 MaxLod = FMath::Min3(3, NumLodsA - 1, NumLodsB - 1);
-					for (int32 LodIdx = 0; LodIdx <= MaxLod; ++LodIdx)
-					{
-						Pairs.Add({ LodIdx, LodIdx, LodIdx });
-					}
-				}
-
-				const FVector WarmCamLoc = Report.SeamCentroidWorld + FVector(0.0, 90.0, 0.0);
-				const FRotator WarmCamRot = (Report.SeamCentroidWorld - WarmCamLoc).Rotation();
-				float WorstLodSevScore = -1.0f;
-
-				SkinnedA->bOverrideMinLod = true;
-				SkinnedA->MinLodModel = 0;
-				SkinnedB->bOverrideMinLod = true;
-				SkinnedB->MinLodModel = 0;
-
-				double Lod0SeamSpanCm = ActiveAudit.SeamBounds.IsValid ? ActiveAudit.SeamBounds.GetSize().GetMax() : 0.0;
-				for (int32 PairIdx = 0; PairIdx < Pairs.Num(); ++PairIdx)
-				{
-					const FLodAuditPair& Pair = Pairs[PairIdx];
-					if (LodSync)
-					{
-						LodSync->ForcedLOD = Pair.SyncLod;
-						bModifiedTopLodSync = true;
-					}
-					SkinnedA->SetForcedLOD(Pair.LodA + 1);
-					SkinnedB->SetForcedLOD(Pair.LodB + 1);
-					SkinnedA->SetPredictedLODLevel(Pair.LodA);
-					SkinnedB->SetPredictedLODLevel(Pair.LodB);
-					SkinnedA->UpdateLODStatus();
-					SkinnedB->UpdateLODStatus();
-					SkinnedA->RecreateRenderState_Concurrent();
-					SkinnedB->RecreateRenderState_Concurrent();
-					// Update RequiredBones + PreUpdate (so FAnimInstanceProxy::LODLevel updates for RigLogic &
-					// CopyPoseFromMesh refreshes from SkelA at dt=0 without advancing animation playback time) in both Editor & PIE.
-					if (SkelA)
-					{
-						SkelA->RecalcRequiredBones(Pair.LodA);
-						SkelA->TickAnimation(0.0f, false);
-						SkelA->RefreshBoneTransforms();
-					}
-					if (SkelB)
-					{
-						SkelB->RecalcRequiredBones(Pair.LodB);
-						SkelB->TickAnimation(0.0f, false);
-						SkelB->RefreshBoneTransforms();
-					}
-					Session.InvalidateComponentCache();
-					Session.PrepareFrameForComponents(BothComps);
-					if (Session.HasHardwareRhi())
-					{
-						FAovFrame LodWarmAov;
-						Session.CaptureAovFrame(BothComps, WarmCamLoc, WarmCamRot, true, 60.0f, false, false, LodWarmAov);
-					}
-
-					const FActualGpuMeshReadbackData* LodGA = Session.GetOrReadGeometry(ComponentA);
-					const FActualGpuMeshReadbackData* LodGB = Session.GetOrReadGeometry(ComponentB);
-					if (LodGA && LodGB)
-					{
-						const FPairedSeamAudit LodAudit = AuditPairedSeamGeometry(*LodGA, *LodGB, SeamPairMaxSearchMm);
-						if (PairIdx == 0 && LodAudit.SeamBounds.IsValid)
-						{
-							Lod0SeamSpanCm = LodAudit.SeamBounds.GetSize().GetMax();
-						}
-						FModularSeamLodMetric LM;
-						LM.LodIndex = Pair.SyncLod;
-						LM.PairedVertexCount = LodAudit.PairedCount;
-						LM.PositionGapP50Mm = LodAudit.GapP50Mm;
-						LM.PositionGapP95Mm = LodAudit.GapP95Mm;
-						LM.PositionGapMaxMm = LodAudit.GapMaxMm;
-						LM.NormalDivergenceP95Deg = LodAudit.NormP95Deg;
-						LM.NormalDivergenceMaxDeg = LodAudit.NormMaxDeg;
-						LM.TangentDivergenceP95Deg = LodAudit.TanP95Deg;
-						Report.LodMetrics.Add(LM);
-
-						// Track worst gap and worst normal independently so a passing normal on another LOD can never mask a failing gap.
-						// Catch catastrophic coarser-LOD separation where all paired boundary vertices disappear OR the paired
-						// collar ring span collapses (< 60% of LOD 0's 3D span, catching partial >25mm tears without false-failing normal LOD decimation).
-						const bool bLodSpanCollapsed = (PairIdx > 0 && Lod0SeamSpanCm > 4.0 &&
-							(!LodAudit.SeamBounds.IsValid || LodAudit.SeamBounds.GetSize().GetMax() < Lod0SeamSpanCm * 0.60));
-						const bool bLodLostAllPairs = (Report.PairedSeamVertexCount > 0 && (LM.PairedVertexCount == 0 || bLodSpanCollapsed));
-						if (bLodLostAllPairs)
-						{
-							bAnyLodLostPairs = true;
-						}
-						Report.WorstLodPositionGapP95Mm = FMath::Max(Report.WorstLodPositionGapP95Mm, LM.PositionGapP95Mm);
-						Report.WorstLodNormalDivergenceP95Deg = FMath::Max(Report.WorstLodNormalDivergenceP95Deg, LM.NormalDivergenceP95Deg);
-						const float LodSev = bLodLostAllPairs
-							? 1.0e6f
-							: (LM.PositionGapP95Mm * 10.0f + LM.NormalDivergenceP95Deg);
-						if (PairIdx == 0 || LodSev > WorstLodSevScore)
-						{
-							WorstLodSevScore = LodSev;
-							Report.WorstLodIndex = LM.LodIndex;
-						}
-					}
-				}
-
-				// Restore original forced LODs and MinLod overrides and refresh cache for Stage 2
-				SkinnedA->bOverrideMinLod = bPrevOverrideMinLodA;
-				SkinnedA->MinLodModel = PrevMinLodModelA;
-				SkinnedB->bOverrideMinLod = bPrevOverrideMinLodB;
-				SkinnedB->MinLodModel = PrevMinLodModelB;
-				if (LodSync)
-				{
-					LodSync->ForcedLOD = PrevLodSyncForced;
-					LodSync->UpdateLOD();
-					bModifiedTopLodSync = false;
-				}
-				SkinnedA->SetForcedLOD(PrevForcedA);
-				SkinnedB->SetForcedLOD(PrevForcedB);
-				const int32 RestoreLodA = FMath::Clamp((PrevForcedA > 0) ? (PrevForcedA - 1) : PrevPredictedA, 0, NumLodsA - 1);
-				const int32 RestoreLodB = FMath::Clamp((PrevForcedB > 0) ? (PrevForcedB - 1) : PrevPredictedB, 0, NumLodsB - 1);
-				SkinnedA->SetPredictedLODLevel(RestoreLodA);
-				SkinnedB->SetPredictedLODLevel(RestoreLodB);
-				SkinnedA->UpdateLODStatus();
-				SkinnedB->UpdateLODStatus();
-				SkinnedA->RecreateRenderState_Concurrent();
-				SkinnedB->RecreateRenderState_Concurrent();
-				if (SkelA)
-				{
-					SkelA->RecalcRequiredBones(RestoreLodA);
-					SkelA->TickAnimation(0.0f, false);
-					SkelA->RefreshBoneTransforms();
-				}
-				if (SkelB)
-				{
-					SkelB->RecalcRequiredBones(RestoreLodB);
-					SkelB->TickAnimation(0.0f, false);
-					SkelB->RefreshBoneTransforms();
-				}
-				Session.InvalidateComponentCache();
-				Session.PrepareFrameForComponents(BothComps);
-				if (Session.HasHardwareRhi())
-				{
-					FAovFrame RestoreWarmAov;
-					Session.CaptureAovFrame(BothComps, WarmCamLoc, WarmCamRot, true, 60.0f, false, false, RestoreWarmAov);
-				}
-				GeomA = Session.GetOrReadGeometry(ComponentA);
-				GeomB = Session.GetOrReadGeometry(ComponentB);
-				bRestoredForStage2 = true;
-			}
-		}
-
-		// Determine anatomical orientation for zoomed seam cameras
+		// Stage 2: Zoomed 4-view Differential AOV Attribution — runs BEFORE the optional LOD0..3 sweep so live PIE
+		// async lag and active-LOD rendering state are captured 100% untouched before any LOD switching occurs.
 		FVector FrontDir = ComponentA->GetComponentQuat().RotateVector(FVector::RightVector).GetSafeNormal();
 		FVector SideDir = ComponentA->GetComponentQuat().RotateVector(FVector::ForwardVector).GetSafeNormal();
 		if (SkelA)
 		{
-			const int32 LIdx = SkelA->GetBoneIndex(TEXT("clavicle_l"));
-			const int32 RIdx = SkelA->GetBoneIndex(TEXT("clavicle_r"));
-			if (LIdx != INDEX_NONE && RIdx != INDEX_NONE)
+			FHumanoidSkeletonLandmarks Landmarks;
+			ResolveHumanoidSkeletonLandmarks(SkelA, Landmarks, /*bAllowRefPoseFallback=*/true);
+			FVector Lat = FVector::ZeroVector;
+			if (Landmarks.bHasClavicles)
 			{
-				FVector Lat = SkelA->GetBoneLocation(TEXT("clavicle_l"), EBoneSpaces::WorldSpace)
-					- SkelA->GetBoneLocation(TEXT("clavicle_r"), EBoneSpaces::WorldSpace);
-				Lat.Z = 0.0;
-				if (Lat.Normalize())
-				{
-					SideDir = Lat;
-					FrontDir = FVector::CrossProduct(FVector::UpVector, SideDir).GetSafeNormal();
-				}
+				Lat = Landmarks.ClavicleLLoc - Landmarks.ClavicleRLoc;
+			}
+			else if (Landmarks.bHasUpperArms)
+			{
+				Lat = Landmarks.UpperArmLLoc - Landmarks.UpperArmRLoc;
+			}
+			Lat.Z = 0.0;
+			if (!Lat.ContainsNaN() && Lat.Normalize())
+			{
+				SideDir = Lat;
+				FrontDir = FVector::CrossProduct(FVector::UpVector, SideDir).GetSafeNormal();
 			}
 		}
 		if (FrontDir.IsNearlyZero()) FrontDir = FVector::RightVector;
@@ -1209,6 +1473,10 @@ namespace ADO_NS
 		auto IsFgDepth = [MaxValidDepth](float D) -> bool
 		{
 			return FMath::IsFinite(D) && D > 0.5f && D < MaxValidDepth;
+		};
+		auto IsFiniteColor = [](const FLinearColor& C) -> bool
+		{
+			return FMath::IsFinite(C.R) && FMath::IsFinite(C.G) && FMath::IsFinite(C.B);
 		};
 
 		for (int32 vIdx = 0; vIdx < 4; ++vIdx)
@@ -1277,9 +1545,10 @@ namespace ADO_NS
 				else if (bB) Owner[i] = 1;
 			}
 
-			// First pass: estimate interior baseline gradients so natural cylindrical lighting & depth curvature is subtracted out
+			// First pass: estimate interior baseline gradients with per-channel finite guards so a single NaN/Inf pixel
+			// can never poison interior means or enter TArray::Sort().
 			double IntDepthSum = 0.0, IntNormSum = 0.0, IntBcSum = 0.0, IntLitSum = 0.0, IntCsSum = 0.0, IntSssSum = 0.0, IntSpecSum = 0.0;
-			int32 IntCount = 0;
+			int32 IntDepthCount = 0, IntNormCount = 0, IntBcCount = 0, IntLitCount = 0, IntCsCount = 0, IntSssCount = 0, IntSpecCount = 0;
 			for (int32 y = 2; y < SafeRes - 2; y += 2)
 			{
 				for (int32 x = 2; x < SafeRes - 2; x += 2)
@@ -1294,42 +1563,64 @@ namespace ADO_NS
 					if (!IsFgDepth(D0) || !IsFgDepth(D1) || FMath::Abs(D0 - D1) > 1.5f) continue;
 
 					IntDepthSum += static_cast<double>(FMath::Abs(D0 - D1) * 10.0f);
+					++IntDepthCount;
 
-					const FVector N0 = FVector(CompAllAov.NormalPixels[Idx].R, CompAllAov.NormalPixels[Idx].G, CompAllAov.NormalPixels[Idx].B).GetSafeNormal();
-					const FVector N1 = FVector(CompAllAov.NormalPixels[NIdx].R, CompAllAov.NormalPixels[NIdx].G, CompAllAov.NormalPixels[NIdx].B).GetSafeNormal();
-					if (!N0.IsNearlyZero() && !N1.IsNearlyZero())
+					if (IsFiniteColor(CompAllAov.NormalPixels[Idx]) && IsFiniteColor(CompAllAov.NormalPixels[NIdx]))
 					{
-						IntNormSum += FMath::RadiansToDegrees(FMath::Acos(FMath::Clamp(FVector::DotProduct(N0, N1), -1.0, 1.0)));
+						const FVector N0 = FVector(CompAllAov.NormalPixels[Idx].R, CompAllAov.NormalPixels[Idx].G, CompAllAov.NormalPixels[Idx].B).GetSafeNormal();
+						const FVector N1 = FVector(CompAllAov.NormalPixels[NIdx].R, CompAllAov.NormalPixels[NIdx].G, CompAllAov.NormalPixels[NIdx].B).GetSafeNormal();
+						if (!N0.IsNearlyZero() && !N1.IsNearlyZero())
+						{
+							const double Ang = FMath::RadiansToDegrees(FMath::Acos(FMath::Clamp(FVector::DotProduct(N0, N1), -1.0, 1.0)));
+							if (FMath::IsFinite(Ang))
+							{
+								IntNormSum += Ang;
+								++IntNormCount;
+							}
+						}
 					}
-					if (bHasBaseColor)
+					if (bHasBaseColor && IsFiniteColor(CompAllAov.BaseColorPixels[Idx]) && IsFiniteColor(CompAllAov.BaseColorPixels[NIdx]))
 					{
-						IntBcSum += RgbDiffNorm(CompAllAov.BaseColorPixels[Idx], CompAllAov.BaseColorPixels[NIdx]);
+						const float BcStep = RgbDiffNorm(CompAllAov.BaseColorPixels[Idx], CompAllAov.BaseColorPixels[NIdx]);
+						if (FMath::IsFinite(BcStep))
+						{
+							IntBcSum += BcStep;
+							++IntBcCount;
+						}
 					}
-					if (bHasDiffHdr)
+					if (bHasDiffHdr && IsFiniteColor(HdrBaseline[Idx]) && IsFiniteColor(HdrBaseline[NIdx]))
 					{
-						IntLitSum += RgbDiffNorm(HdrBaseline[Idx], HdrBaseline[NIdx]);
-						const FLinearColor Cs0 = HdrBaseline[Idx] - HdrNoCs[Idx];
-						const FLinearColor Cs1 = HdrBaseline[NIdx] - HdrNoCs[NIdx];
-						IntCsSum += RgbDiffNorm(Cs0, Cs1);
-
-						const FLinearColor Sss0 = HdrBaseline[Idx] - HdrNoSss[Idx];
-						const FLinearColor Sss1 = HdrBaseline[NIdx] - HdrNoSss[NIdx];
-						IntSssSum += RgbDiffNorm(Sss0, Sss1);
-
-						const FLinearColor Sp0 = HdrBaseline[Idx] - HdrNoSpec[Idx];
-						const FLinearColor Sp1 = HdrBaseline[NIdx] - HdrNoSpec[NIdx];
-						IntSpecSum += RgbDiffNorm(Sp0, Sp1);
+						const float LitStep = RgbDiffNorm(HdrBaseline[Idx], HdrBaseline[NIdx]);
+						if (FMath::IsFinite(LitStep))
+						{
+							IntLitSum += LitStep;
+							++IntLitCount;
+						}
+						if (IsFiniteColor(HdrNoCs[Idx]) && IsFiniteColor(HdrNoCs[NIdx]))
+						{
+							const float CsStep = RgbDiffNorm(HdrBaseline[Idx] - HdrNoCs[Idx], HdrBaseline[NIdx] - HdrNoCs[NIdx]);
+							if (FMath::IsFinite(CsStep)) { IntCsSum += CsStep; ++IntCsCount; }
+						}
+						if (IsFiniteColor(HdrNoSss[Idx]) && IsFiniteColor(HdrNoSss[NIdx]))
+						{
+							const float SssStep = RgbDiffNorm(HdrBaseline[Idx] - HdrNoSss[Idx], HdrBaseline[NIdx] - HdrNoSss[NIdx]);
+							if (FMath::IsFinite(SssStep)) { IntSssSum += SssStep; ++IntSssCount; }
+						}
+						if (IsFiniteColor(HdrNoSpec[Idx]) && IsFiniteColor(HdrNoSpec[NIdx]))
+						{
+							const float SpecStep = RgbDiffNorm(HdrBaseline[Idx] - HdrNoSpec[Idx], HdrBaseline[NIdx] - HdrNoSpec[NIdx]);
+							if (FMath::IsFinite(SpecStep)) { IntSpecSum += SpecStep; ++IntSpecCount; }
+						}
 					}
-					++IntCount;
 				}
 			}
-			const float MeanIntDepthMm = (IntCount > 0) ? static_cast<float>(IntDepthSum / IntCount) : 0.0f;
-			const float MeanIntNorm = (IntCount > 0) ? static_cast<float>(IntNormSum / IntCount) : 0.0f;
-			const float MeanIntBc = (IntCount > 0) ? static_cast<float>(IntBcSum / IntCount) : 0.0f;
-			const float MeanIntLit = (IntCount > 0) ? static_cast<float>(IntLitSum / IntCount) : 0.0f;
-			const float MeanIntCs = (IntCount > 0) ? static_cast<float>(IntCsSum / IntCount) : 0.0f;
-			const float MeanIntSss = (IntCount > 0) ? static_cast<float>(IntSssSum / IntCount) : 0.0f;
-			const float MeanIntSpec = (IntCount > 0) ? static_cast<float>(IntSpecSum / IntCount) : 0.0f;
+			const float MeanIntDepthMm = (IntDepthCount > 0) ? static_cast<float>(IntDepthSum / IntDepthCount) : 0.0f;
+			const float MeanIntNorm = (IntNormCount > 0) ? static_cast<float>(IntNormSum / IntNormCount) : 0.0f;
+			const float MeanIntBc = (IntBcCount > 0) ? static_cast<float>(IntBcSum / IntBcCount) : 0.0f;
+			const float MeanIntLit = (IntLitCount > 0) ? static_cast<float>(IntLitSum / IntLitCount) : 0.0f;
+			const float MeanIntCs = (IntCsCount > 0) ? static_cast<float>(IntCsSum / IntCsCount) : 0.0f;
+			const float MeanIntSss = (IntSssCount > 0) ? static_cast<float>(IntSssSum / IntSssCount) : 0.0f;
+			const float MeanIntSpec = (IntSpecCount > 0) ? static_cast<float>(IntSpecSum / IntSpecCount) : 0.0f;
 
 			TArray<uint8> ViewAttrCode;
 			ViewAttrCode.Init(0, TotalPx);
@@ -1432,48 +1723,82 @@ namespace ADO_NS
 
 						++Report.TotalBoundaryPixelCount;
 						++ViewBoundaryCount;
-						AllDepthStepsMm.Add(DepthStepMm);
-
-						const FVector NA = FVector(CompAllAov.NormalPixels[IdxA].R, CompAllAov.NormalPixels[IdxA].G, CompAllAov.NormalPixels[IdxA].B).GetSafeNormal();
-						const FVector NB = FVector(CompAllAov.NormalPixels[IdxB].R, CompAllAov.NormalPixels[IdxB].G, CompAllAov.NormalPixels[IdxB].B).GetSafeNormal();
-						float ExcessNormDeg = 0.0f;
-						if (!NA.IsNearlyZero() && !NB.IsNearlyZero())
+						if (FMath::IsFinite(DepthStepMm))
 						{
-							const float RawNormDeg = static_cast<float>(FMath::RadiansToDegrees(FMath::Acos(FMath::Clamp(FVector::DotProduct(NA, NB), -1.0, 1.0))));
-							ExcessNormDeg = FMath::Max(0.0f, RawNormDeg - MeanIntNorm);
-							AllNormalStepsDeg.Add(ExcessNormDeg);
+							AllDepthStepsMm.Add(DepthStepMm);
+						}
+
+						float ExcessNormDeg = 0.0f;
+						if (IsFiniteColor(CompAllAov.NormalPixels[IdxA]) && IsFiniteColor(CompAllAov.NormalPixels[IdxB]))
+						{
+							const FVector NA = FVector(CompAllAov.NormalPixels[IdxA].R, CompAllAov.NormalPixels[IdxA].G, CompAllAov.NormalPixels[IdxA].B).GetSafeNormal();
+							const FVector NB = FVector(CompAllAov.NormalPixels[IdxB].R, CompAllAov.NormalPixels[IdxB].G, CompAllAov.NormalPixels[IdxB].B).GetSafeNormal();
+							if (!NA.IsNearlyZero() && !NB.IsNearlyZero())
+							{
+								const float RawNormDeg = static_cast<float>(FMath::RadiansToDegrees(FMath::Acos(FMath::Clamp(FVector::DotProduct(NA, NB), -1.0, 1.0))));
+								const float CandidateNorm = FMath::Max(0.0f, RawNormDeg - MeanIntNorm);
+								if (FMath::IsFinite(CandidateNorm))
+								{
+									ExcessNormDeg = CandidateNorm;
+									AllNormalStepsDeg.Add(ExcessNormDeg);
+								}
+							}
 						}
 
 						float ExcessBc = 0.0f;
-						if (bHasBaseColor)
+						if (bHasBaseColor && IsFiniteColor(CompAllAov.BaseColorPixels[IdxA]) && IsFiniteColor(CompAllAov.BaseColorPixels[IdxB]))
 						{
 							const float RawBc = RgbDiffNorm(CompAllAov.BaseColorPixels[IdxA], CompAllAov.BaseColorPixels[IdxB]);
-							ExcessBc = FMath::Max(0.0f, RawBc - MeanIntBc);
-							AllBaseColorSteps.Add(ExcessBc);
-							SignedLumaBiasSum += static_cast<double>(LinearLuminance(CompAllAov.BaseColorPixels[IdxA]) - LinearLuminance(CompAllAov.BaseColorPixels[IdxB]));
-							++SignedLumaBiasCount;
+							const float CandidateBc = FMath::Max(0.0f, RawBc - MeanIntBc);
+							if (FMath::IsFinite(CandidateBc))
+							{
+								ExcessBc = CandidateBc;
+								AllBaseColorSteps.Add(ExcessBc);
+							}
+							const double LumaDiff = static_cast<double>(LinearLuminance(CompAllAov.BaseColorPixels[IdxA]) - LinearLuminance(CompAllAov.BaseColorPixels[IdxB]));
+							if (FMath::IsFinite(LumaDiff))
+							{
+								SignedLumaBiasSum += LumaDiff;
+								++SignedLumaBiasCount;
+							}
 						}
 
 						float ExcessLit = 0.0f, ExcessCs = 0.0f, ExcessSss = 0.0f, ExcessSpec = 0.0f;
-						if (bHasDiffHdr)
+						if (bHasDiffHdr && IsFiniteColor(HdrBaseline[IdxA]) && IsFiniteColor(HdrBaseline[IdxB]))
 						{
-							ExcessLit = FMath::Max(0.0f, RgbDiffNorm(HdrBaseline[IdxA], HdrBaseline[IdxB]) - MeanIntLit);
-							AllLitSteps.Add(ExcessLit);
-
-							const FLinearColor CsA = HdrBaseline[IdxA] - HdrNoCs[IdxA];
-							const FLinearColor CsB = HdrBaseline[IdxB] - HdrNoCs[IdxB];
-							ExcessCs = FMath::Max(0.0f, RgbDiffNorm(CsA, CsB) - MeanIntCs);
-							AllCsContribs.Add(ExcessCs);
-
-							const FLinearColor SssA = HdrBaseline[IdxA] - HdrNoSss[IdxA];
-							const FLinearColor SssB = HdrBaseline[IdxB] - HdrNoSss[IdxB];
-							ExcessSss = FMath::Max(0.0f, RgbDiffNorm(SssA, SssB) - MeanIntSss);
-							AllSssContribs.Add(ExcessSss);
-
-							const FLinearColor SpA = HdrBaseline[IdxA] - HdrNoSpec[IdxA];
-							const FLinearColor SpB = HdrBaseline[IdxB] - HdrNoSpec[IdxB];
-							ExcessSpec = FMath::Max(0.0f, RgbDiffNorm(SpA, SpB) - MeanIntSpec);
-							AllSpecContribs.Add(ExcessSpec);
+							const float CandLit = FMath::Max(0.0f, RgbDiffNorm(HdrBaseline[IdxA], HdrBaseline[IdxB]) - MeanIntLit);
+							if (FMath::IsFinite(CandLit))
+							{
+								ExcessLit = CandLit;
+								AllLitSteps.Add(ExcessLit);
+							}
+							if (IsFiniteColor(HdrNoCs[IdxA]) && IsFiniteColor(HdrNoCs[IdxB]))
+							{
+								const float CandCs = FMath::Max(0.0f, RgbDiffNorm(HdrBaseline[IdxA] - HdrNoCs[IdxA], HdrBaseline[IdxB] - HdrNoCs[IdxB]) - MeanIntCs);
+								if (FMath::IsFinite(CandCs))
+								{
+									ExcessCs = CandCs;
+									AllCsContribs.Add(ExcessCs);
+								}
+							}
+							if (IsFiniteColor(HdrNoSss[IdxA]) && IsFiniteColor(HdrNoSss[IdxB]))
+							{
+								const float CandSss = FMath::Max(0.0f, RgbDiffNorm(HdrBaseline[IdxA] - HdrNoSss[IdxA], HdrBaseline[IdxB] - HdrNoSss[IdxB]) - MeanIntSss);
+								if (FMath::IsFinite(CandSss))
+								{
+									ExcessSss = CandSss;
+									AllSssContribs.Add(ExcessSss);
+								}
+							}
+							if (IsFiniteColor(HdrNoSpec[IdxA]) && IsFiniteColor(HdrNoSpec[IdxB]))
+							{
+								const float CandSpec = FMath::Max(0.0f, RgbDiffNorm(HdrBaseline[IdxA] - HdrNoSpec[IdxA], HdrBaseline[IdxB] - HdrNoSpec[IdxB]) - MeanIntSpec);
+								if (FMath::IsFinite(CandSpec))
+								{
+									ExcessSpec = CandSpec;
+									AllSpecContribs.Add(ExcessSpec);
+								}
+							}
 						}
 
 						// Attribute pixel on Panel 4 heatmap by its dominant exceeding stage
@@ -1534,6 +1859,274 @@ namespace ADO_NS
 				BestStripAov = MoveTemp(CompAllAov);
 				BestStripHdr = MoveTemp(HdrBaseline);
 				BestStripAttrCode = MoveTemp(ViewAttrCode);
+			}
+		}
+
+		// Optional LOD cross-LOD seam audit (runs AFTER Stage 2 so live PIE async lag is preserved untouched in Stage 2;
+		// respects ULODSyncComponent CustomLODMapping, 8-LOD Face / 4-LOD Body 2:1 pairing, and driver->follower order).
+		bool bAnyLodLostPairs = false;
+		if (bAuditLods0To3 && WeakSkinnedA.IsValid() && WeakSkinnedB.IsValid())
+		{
+			const FSkeletalMeshRenderData* RDA = SkinnedA->GetSkeletalMeshRenderData();
+			const FSkeletalMeshRenderData* RDB = SkinnedB->GetSkeletalMeshRenderData();
+			if (RDA && RDB && RDA->LODRenderData.Num() > 0 && RDB->LODRenderData.Num() > 0)
+			{
+				const int32 NumLodsA = RDA->LODRenderData.Num();
+				const int32 NumLodsB = RDB->LODRenderData.Num();
+				const int32 PrevForcedA = SeamDiffInternal::GetRawForcedLodModel(SkinnedA);
+				const int32 PrevForcedB = SeamDiffInternal::GetRawForcedLodModel(SkinnedB);
+				const int32 PrevPredictedA = SkinnedA->GetPredictedLODLevel();
+				const int32 PrevPredictedB = SkinnedB->GetPredictedLODLevel();
+				const bool bPrevOverrideMinLodA = SkinnedA->bOverrideMinLod;
+				const int32 PrevMinLodModelA = SkinnedA->MinLodModel;
+				const bool bPrevOverrideMinLodB = SkinnedB->bOverrideMinLod;
+				const int32 PrevMinLodModelB = SkinnedB->MinLodModel;
+				ULODSyncComponent* LodSync = WeakTopLodSync.Get();
+				const int32 PrevLodSyncForced = LodSync ? LodSync->ForcedLOD : -1;
+
+				// Snapshot live PIE ComponentSpaceTransforms & ValidMeshPoseTransforms masks so restoring after the
+				// LOD sweep preserves PIE's exact pose and follower bone-validity mask in both Editor and !WITH_EDITOR builds.
+				const TArray<FTransform> SavedPieTransformsA = (bIsGameWorld && SkelA && SeamDiffInternal::FSkinnedMeshProtectedAccessor::ReadAreBoneTransformsValid(SkelA))
+					? SkelA->GetComponentSpaceTransforms() : TArray<FTransform>();
+				const TArray<FTransform> SavedPieTransformsB = (bIsGameWorld && SkelB && SeamDiffInternal::FSkinnedMeshProtectedAccessor::ReadAreBoneTransformsValid(SkelB))
+					? SkelB->GetComponentSpaceTransforms() : TArray<FTransform>();
+				TBitArray<> SavedPieValidMaskA, SavedPieValidMaskB;
+				bool bSavedPieMaskUpToDateA = false, bSavedPieHasValidA = false;
+				bool bSavedPieMaskUpToDateB = false, bSavedPieHasValidB = false;
+				if (bIsGameWorld && SkelA)
+				{
+					static_cast<const SeamDiffInternal::FSkinnedMeshProtectedAccessor*>(static_cast<const USkinnedMeshComponent*>(SkelA))
+						->SnapshotBoneTransformValidity(SavedPieValidMaskA, bSavedPieMaskUpToDateA, bSavedPieHasValidA);
+				}
+				if (bIsGameWorld && SkelB)
+				{
+					static_cast<const SeamDiffInternal::FSkinnedMeshProtectedAccessor*>(static_cast<const USkinnedMeshComponent*>(SkelB))
+						->SnapshotBoneTransformValidity(SavedPieValidMaskB, bSavedPieMaskUpToDateB, bSavedPieHasValidB);
+				}
+
+				auto RefreshPairInDependencyOrder = [&](int32 LodA, int32 LodB, bool bAllowTickAnim)
+				{
+					USkeletalMeshComponent* LiveFirst = bBDrivesA ? WeakSkelB.Get() : WeakSkelA.Get();
+					USkeletalMeshComponent* LiveSecond = bBDrivesA ? WeakSkelA.Get() : WeakSkelB.Get();
+					const int32 FirstLod = bBDrivesA ? LodB : LodA;
+					const int32 SecondLod = bBDrivesA ? LodA : LodB;
+					if (IsValid(LiveFirst))
+					{
+						LiveFirst->RecalcRequiredBones(FirstLod);
+						if (bAllowTickAnim) LiveFirst->TickAnimation(0.0f, false);
+						LiveFirst->RefreshBoneTransforms();
+					}
+					if (IsValid(LiveSecond))
+					{
+						LiveSecond->RecalcRequiredBones(SecondLod);
+						if (bAllowTickAnim) LiveSecond->TickAnimation(0.0f, false);
+						LiveSecond->RefreshBoneTransforms();
+					}
+				};
+
+				ON_SCOPE_EXIT
+				{
+					USkinnedMeshComponent* LiveA = WeakSkinnedA.Get();
+					USkinnedMeshComponent* LiveB = WeakSkinnedB.Get();
+					ULODSyncComponent* LiveLodSync = WeakTopLodSync.Get();
+					if (IsValid(LiveA))
+					{
+						LiveA->bOverrideMinLod = bPrevOverrideMinLodA;
+						LiveA->MinLodModel = PrevMinLodModelA;
+					}
+					if (IsValid(LiveB))
+					{
+						LiveB->bOverrideMinLod = bPrevOverrideMinLodB;
+						LiveB->MinLodModel = PrevMinLodModelB;
+					}
+					if (IsValid(LiveLodSync))
+					{
+						LiveLodSync->ForcedLOD = PrevLodSyncForced;
+						LiveLodSync->UpdateLOD();
+						bModifiedTopLodSync = false;
+					}
+					const int32 RestoreLodA = FMath::Clamp((PrevForcedA > 0) ? (PrevForcedA - 1) : PrevPredictedA, 0, NumLodsA - 1);
+					const int32 RestoreLodB = FMath::Clamp((PrevForcedB > 0) ? (PrevForcedB - 1) : PrevPredictedB, 0, NumLodsB - 1);
+					if (IsValid(LiveA))
+					{
+						LiveA->SetForcedLOD(PrevForcedA);
+						LiveA->SetPredictedLODLevel(RestoreLodA);
+						LiveA->UpdateLODStatus();
+						if (LiveA->IsRegistered()) LiveA->RecreateRenderState_Concurrent();
+					}
+					if (IsValid(LiveB))
+					{
+						LiveB->SetForcedLOD(PrevForcedB);
+						LiveB->SetPredictedLODLevel(RestoreLodB);
+						LiveB->UpdateLODStatus();
+						if (LiveB->IsRegistered()) LiveB->RecreateRenderState_Concurrent();
+					}
+					if (!bIsGameWorld)
+					{
+						RefreshPairInDependencyOrder(RestoreLodA, RestoreLodB, /*bAllowTickAnim=*/true);
+					}
+					else
+					{
+						USkeletalMeshComponent* LiveSkelA = WeakSkelA.Get();
+						USkeletalMeshComponent* LiveSkelB = WeakSkelB.Get();
+						auto RestorePieSkelPose = [](
+							USkeletalMeshComponent* LiveSkel,
+							int32 RestoreLod,
+							const TArray<FTransform>& SavedTransforms,
+							const TBitArray<>& SavedValidMask,
+							bool bSavedMaskUpToDate,
+							bool bSavedHasValid)
+						{
+							if (!IsValid(LiveSkel)) return;
+							LiveSkel->RecalcRequiredBones(RestoreLod);
+							auto* Acc = static_cast<SeamDiffInternal::FSkinnedMeshProtectedAccessor*>(static_cast<USkinnedMeshComponent*>(LiveSkel));
+#if WITH_EDITOR
+							if (!LiveSkel->LeaderPoseComponent.IsValid() && SavedTransforms.Num() > 0 &&
+								LiveSkel->GetEditableComponentSpaceTransforms().Num() == SavedTransforms.Num())
+							{
+								LiveSkel->GetEditableComponentSpaceTransforms() = SavedTransforms;
+								LiveSkel->ApplyEditedComponentSpaceTransforms();
+							}
+							Acc->RestoreBoneTransformValidity(SavedValidMask, bSavedMaskUpToDate, bSavedHasValid);
+							LiveSkel->RefreshFollowerComponents();
+#else
+							Acc->ApplySavedComponentSpaceTransformsNonEditor(SavedTransforms, SavedValidMask, bSavedMaskUpToDate, bSavedHasValid);
+#endif
+						};
+						RestorePieSkelPose(LiveSkelA, RestoreLodA, SavedPieTransformsA, SavedPieValidMaskA, bSavedPieMaskUpToDateA, bSavedPieHasValidA);
+						RestorePieSkelPose(LiveSkelB, RestoreLodB, SavedPieTransformsB, SavedPieValidMaskB, bSavedPieMaskUpToDateB, bSavedPieHasValidB);
+					}
+				};
+
+				struct FLodAuditPair
+				{
+					int32 SyncLod = 0;
+					int32 LodA = 0;
+					int32 LodB = 0;
+				};
+				TArray<FLodAuditPair> Pairs;
+				const FLODMappingData* CustomMapA = LodSync ? LodSync->CustomLODMapping.Find(ComponentA->GetFName()) : nullptr;
+				const FLODMappingData* CustomMapB = LodSync ? LodSync->CustomLODMapping.Find(ComponentB->GetFName()) : nullptr;
+
+				if (CustomMapA || CustomMapB)
+				{
+					const int32 MaxSync = FMath::Min(8, (LodSync && LodSync->NumLODs > 0) ? LodSync->NumLODs : FMath::Max(NumLodsA, NumLodsB));
+					for (int32 s = 0; s < MaxSync; ++s)
+					{
+						const int32 LA = (CustomMapA && CustomMapA->Mapping.IsValidIndex(s))
+							? FMath::Clamp(CustomMapA->Mapping[s], 0, NumLodsA - 1)
+							: FMath::Clamp(s, 0, NumLodsA - 1);
+						const int32 LB = (CustomMapB && CustomMapB->Mapping.IsValidIndex(s))
+							? FMath::Clamp(CustomMapB->Mapping[s], 0, NumLodsB - 1)
+							: FMath::Clamp(s, 0, NumLodsB - 1);
+						Pairs.Add({ s, LA, LB });
+					}
+				}
+				else if (NumLodsA >= 2 && NumLodsB == NumLodsA * 2)
+				{
+					// MetaHuman 4-LOD Body / 8-LOD Face: BodyLOD = FaceLOD / 2
+					const int32 MaxFace = FMath::Min(8, NumLodsB);
+					for (int32 FaceL = 0; FaceL < MaxFace; ++FaceL)
+					{
+						Pairs.Add({ FaceL, FMath::Clamp(FaceL / 2, 0, NumLodsA - 1), FaceL });
+					}
+				}
+				else if (NumLodsB >= 2 && NumLodsA == NumLodsB * 2)
+				{
+					const int32 MaxFace = FMath::Min(8, NumLodsA);
+					for (int32 FaceL = 0; FaceL < MaxFace; ++FaceL)
+					{
+						Pairs.Add({ FaceL, FaceL, FMath::Clamp(FaceL / 2, 0, NumLodsB - 1) });
+					}
+				}
+				else
+				{
+					const int32 MaxLod = FMath::Min3(3, NumLodsA - 1, NumLodsB - 1);
+					for (int32 LodIdx = 0; LodIdx <= MaxLod; ++LodIdx)
+					{
+						Pairs.Add({ LodIdx, LodIdx, LodIdx });
+					}
+				}
+
+				const FVector WarmCamLoc = Report.SeamCentroidWorld + FVector(0.0, 90.0, 0.0);
+				const FRotator WarmCamRot = (Report.SeamCentroidWorld - WarmCamLoc).Rotation();
+				float WorstLodSevScore = -1.0f;
+
+				SkinnedA->bOverrideMinLod = true;
+				SkinnedA->MinLodModel = 0;
+				SkinnedB->bOverrideMinLod = true;
+				SkinnedB->MinLodModel = 0;
+
+				double Lod0SeamSpanCm = ActiveAudit.SeamBounds.IsValid ? ActiveAudit.SeamBounds.GetSize().GetMax() : 0.0;
+				for (int32 PairIdx = 0; PairIdx < Pairs.Num(); ++PairIdx)
+				{
+					if (!WeakSkinnedA.IsValid() || !WeakSkinnedB.IsValid()) break;
+					const FLodAuditPair& Pair = Pairs[PairIdx];
+					if (ULODSyncComponent* LiveLodSync = WeakTopLodSync.Get(); IsValid(LiveLodSync))
+					{
+						LiveLodSync->ForcedLOD = Pair.SyncLod;
+						bModifiedTopLodSync = true;
+					}
+					SkinnedA->SetForcedLOD(Pair.LodA + 1);
+					SkinnedB->SetForcedLOD(Pair.LodB + 1);
+					SkinnedA->SetPredictedLODLevel(Pair.LodA);
+					SkinnedB->SetPredictedLODLevel(Pair.LodB);
+					SkinnedA->UpdateLODStatus();
+					SkinnedB->UpdateLODStatus();
+					SkinnedA->RecreateRenderState_Concurrent();
+					SkinnedB->RecreateRenderState_Concurrent();
+					// Evaluate RequiredBones + RefreshBoneTransforms in driver->follower order; skip TickAnimation in PIE
+					// so live game-world AnimInstances / Blueprint updates aren't re-entered at dt=0.
+					RefreshPairInDependencyOrder(Pair.LodA, Pair.LodB, /*bAllowTickAnim=*/!bIsGameWorld);
+					if (!WeakCompA.IsValid() || !WeakCompB.IsValid()) break;
+
+					Session.InvalidateComponentCache();
+					Session.PrepareFrameForComponents(BothComps);
+					if (Session.HasHardwareRhi())
+					{
+						FAovFrame LodWarmAov;
+						Session.CaptureAovFrame(BothComps, WarmCamLoc, WarmCamRot, true, 60.0f, false, false, LodWarmAov);
+					}
+
+					const FActualGpuMeshReadbackData* LodGA = Session.GetOrReadGeometry(ComponentA);
+					const FActualGpuMeshReadbackData* LodGB = Session.GetOrReadGeometry(ComponentB);
+					if (LodGA && LodGB)
+					{
+						const FPairedSeamAudit LodAudit = AuditPairedSeamGeometry(*LodGA, *LodGB, SeamPairMaxSearchMm);
+						if (PairIdx == 0 && LodAudit.SeamBounds.IsValid)
+						{
+							Lod0SeamSpanCm = LodAudit.SeamBounds.GetSize().GetMax();
+						}
+						FModularSeamLodMetric LM;
+						LM.LodIndex = Pair.SyncLod;
+						LM.PairedVertexCount = LodAudit.PairedCount;
+						LM.PositionGapP50Mm = LodAudit.GapP50Mm;
+						LM.PositionGapP95Mm = LodAudit.GapP95Mm;
+						LM.PositionGapMaxMm = LodAudit.GapMaxMm;
+						LM.NormalDivergenceP95Deg = LodAudit.NormP95Deg;
+						LM.NormalDivergenceMaxDeg = LodAudit.NormMaxDeg;
+						LM.TangentDivergenceP95Deg = LodAudit.TanP95Deg;
+						Report.LodMetrics.Add(LM);
+
+						const bool bLodSpanCollapsed = (PairIdx > 0 && Lod0SeamSpanCm > 4.0 &&
+							(!LodAudit.SeamBounds.IsValid || LodAudit.SeamBounds.GetSize().GetMax() < Lod0SeamSpanCm * 0.60));
+						const bool bLodLostAllPairs = (Report.PairedSeamVertexCount > 0 && (LM.PairedVertexCount == 0 || bLodSpanCollapsed));
+						if (bLodLostAllPairs)
+						{
+							bAnyLodLostPairs = true;
+						}
+						Report.WorstLodPositionGapP95Mm = FMath::Max(Report.WorstLodPositionGapP95Mm, LM.PositionGapP95Mm);
+						Report.WorstLodNormalDivergenceP95Deg = FMath::Max(Report.WorstLodNormalDivergenceP95Deg, LM.NormalDivergenceP95Deg);
+						const float LodSev = bLodLostAllPairs
+							? 1.0e6f
+							: (LM.PositionGapP95Mm * 10.0f + LM.NormalDivergenceP95Deg);
+						if (PairIdx == 0 || LodSev > WorstLodSevScore)
+						{
+							WorstLodSevScore = LodSev;
+							Report.WorstLodIndex = LM.LodIndex;
+						}
+					}
+				}
 			}
 		}
 
@@ -1724,6 +2317,11 @@ namespace ADO_NS
 			Report.SummaryLog = TEXT("[AgentDataOptics — SeamFix] Failed: BodyComponent or FaceComponent is null.");
 			return Report;
 		}
+		if (BodyComponent == FaceComponent)
+		{
+			Report.SummaryLog = TEXT("[AgentDataOptics — SeamFix] Failed: BodyComponent and FaceComponent must be distinct components.");
+			return Report;
+		}
 
 		// 1. Runtime shading & synchronization hardening
 		if (bDisableContactShadows)
@@ -1744,7 +2342,9 @@ namespace ADO_NS
 			Report.bSyncedTickGroupAndDisabledURO = true;
 		}
 
+#if WITH_EDITOR
 		TArray<UMaterialInstanceConstant*> ModifiedBodyMics;
+#endif
 		if (bUnifySubsurfaceProfile)
 		{
 			auto FindSkinMatSlot = [](USkeletalMeshComponent* Comp, int32& OutSlot) -> UMaterialInterface*
@@ -1762,9 +2362,9 @@ namespace ADO_NS
 					const FString ParentStr = (AsMid && AsMid->Parent) ? AsMid->Parent->GetName() : FString();
 					const FString N = (SlotStr + TEXT("_") + Mat->GetName() + TEXT("_") + ParentStr).ToLower();
 					int32 Score = 0;
-					if (N.Contains(TEXT("hide")) || N.Contains(TEXT("teeth")) || N.Contains(TEXT("eye")) ||
-						N.Contains(TEXT("lash")) || N.Contains(TEXT("lacrimal")) || N.Contains(TEXT("saliva")) ||
-						N.Contains(TEXT("shell")) || N.Contains(TEXT("mouth")) || N.Contains(TEXT("hair")))
+					if (!SeamDiffInternal::IsSkinMaterialSlotName(SlotStr) ||
+						!SeamDiffInternal::IsSkinMaterialSlotName(Mat->GetName()) ||
+						(!ParentStr.IsEmpty() && !SeamDiffInternal::IsSkinMaterialSlotName(ParentStr)))
 					{
 						Score -= 50;
 					}
@@ -1794,7 +2394,9 @@ namespace ADO_NS
 
 			if (FaceSsp)
 			{
+#if WITH_EDITOR
 				TArray<UMaterialInstanceConstant*> BodySkinMics;
+#endif
 				TArray<UMaterialInstanceDynamic*> BodySkinMids;
 				const int32 NumBodyMats = BodyComponent->GetNumMaterials();
 				const TArray<FName> BodySlotNames = BodyComponent->GetMaterialSlotNames();
@@ -1817,6 +2419,7 @@ namespace ADO_NS
 					{
 						BodySkinMids.AddUnique(BodyMid);
 					}
+#if WITH_EDITOR
 					if (UMaterialInstanceConstant* UnwrappedMic = SeamDiffInternal::ResolveEditableSkinMic(Mat))
 					{
 						if (bIsPrimaryBodySlot || SeamDiffInternal::IsSkinMaterialSlotName(UnwrappedMic->GetName()))
@@ -1824,7 +2427,9 @@ namespace ADO_NS
 							BodySkinMics.AddUnique(UnwrappedMic);
 						}
 					}
+#endif
 				}
+#if WITH_EDITOR
 				if (USkeletalMesh* BodySkelForSss = BodyComponent->GetSkeletalMeshAsset())
 				{
 					for (const FSkeletalMaterial& SM : BodySkelForSss->GetMaterials())
@@ -1839,24 +2444,34 @@ namespace ADO_NS
 						}
 					}
 				}
+#endif
 
 				bool bAnyUpdated = false;
 				bool bAnyMatched = false;
-				for (UMaterialInstanceConstant* BodyMic : BodySkinMics)
+#if WITH_EDITOR
+				if (GIsEditor || IsRunningCommandlet())
 				{
-					if (BodyMic->GetSubsurfaceProfile_Internal() == FaceSsp)
+					for (UMaterialInstanceConstant* BodyMic : BodySkinMics)
 					{
-						bAnyMatched = true;
-						continue;
+						if (BodyMic->GetSubsurfaceProfile_Internal() == FaceSsp)
+						{
+							bAnyMatched = true;
+							continue;
+						}
+						if (BodyMic->GetEditorOnlyData() == nullptr)
+						{
+							continue;
+						}
+						BodyMic->Modify();
+						BodyMic->bOverrideSubsurfaceProfile = true;
+						BodyMic->SubsurfaceProfile = FaceSsp;
+						BodyMic->PostEditChange();
+						BodyMic->MarkPackageDirty();
+						ModifiedBodyMics.AddUnique(BodyMic);
+						bAnyUpdated = true;
 					}
-					BodyMic->Modify();
-					BodyMic->bOverrideSubsurfaceProfile = true;
-					BodyMic->SubsurfaceProfile = FaceSsp;
-					BodyMic->PostEditChange();
-					BodyMic->MarkPackageDirty();
-					ModifiedBodyMics.AddUnique(BodyMic);
-					bAnyUpdated = true;
 				}
+#endif
 				for (UMaterialInstanceDynamic* BodyMid : BodySkinMids)
 				{
 					if (BodyMid->GetSubsurfaceProfile_Internal() == FaceSsp)
@@ -1866,7 +2481,18 @@ namespace ADO_NS
 					}
 					BodyMid->bOverrideSubsurfaceProfile = true;
 					BodyMid->SubsurfaceProfile = FaceSsp;
-					BodyMid->PostEditChange();
+#if WITH_EDITOR
+					if (GIsEditor || IsRunningCommandlet())
+					{
+						BodyMid->PostEditChange();
+					}
+					else
+					{
+						SeamDiffInternal::FMaterialInstanceProtectedAccessor::ReinitRuntimeResources(BodyMid);
+					}
+#else
+					SeamDiffInternal::FMaterialInstanceProtectedAccessor::ReinitRuntimeResources(BodyMid);
+#endif
 					bAnyUpdated = true;
 				}
 				if (bAnyUpdated)
@@ -1881,6 +2507,7 @@ namespace ADO_NS
 		}
 
 		TArray<FString> FailedSaveAssets;
+#if WITH_EDITOR
 		auto SaveAssetPkg = [&FailedSaveAssets](UObject* Asset)
 		{
 			if (!SeamDiffInternal::CanSaveAssetToDisk(Asset)) return;
@@ -1904,7 +2531,7 @@ namespace ADO_NS
 		USkeletalMesh* FaceMesh = FaceComponent->GetSkeletalMeshAsset();
 		const bool bCanMutateBodyMesh = SeamDiffInternal::CanMutateAssetInMemory(BodyMesh);
 		const bool bCanMutateFaceMesh = SeamDiffInternal::CanMutateAssetInMemory(FaceMesh);
-		if ((bWeldGeometryAndNormalsAcrossLods || bCopySeamSkinWeights) && BodyMesh && FaceMesh && bCanMutateBodyMesh)
+		if ((bWeldGeometryAndNormalsAcrossLods || bCopySeamSkinWeights) && BodyMesh && FaceMesh && BodyMesh != FaceMesh && bCanMutateBodyMesh)
 		{
 			const double MaxSearchCm = static_cast<double>(FMath::Clamp(SeamPairMaxSearchMm, 2.0f, 80.0f)) * 0.1;
 			const double MaxSearchSq = MaxSearchCm * MaxSearchCm;
@@ -2522,6 +3149,36 @@ namespace ADO_NS
 						FaceWeldBodyNormSums.FindOrAdd(Pair.Value) += BodyAreaNorms[Pair.Key];
 					}
 
+					// When FaceMesh is read-only (and doesn't use a baked LOD normal map), match Body directly to Face's
+					// existing authored VertexInstanceNormals (falling back to FaceAreaNorms) so Body closes 100% of
+					// the normal split instead of stopping halfway at a 50/50 blend.
+					auto ComputeFaceAuthoredNormalInBodySpace = [&](int32 FW) -> FVector
+					{
+						// Only trust FaceMD's VertexInstanceNormals when Face builds with bRecomputeNormals == false;
+						// when bRecomputeNormals == true UE ignores stored FaceInstNormals and renders FaceAreaNorms.
+						if (!bFaceWasRecomputeNormals && FaceInstNormals.IsValid() && FaceInfo.WeldToVerts.IsValidIndex(FW))
+						{
+							FVector Sum = FVector::ZeroVector;
+							for (const FVertexID FVID : FaceInfo.WeldToVerts[FW])
+							{
+								for (const FVertexInstanceID FInstID : FaceMD->GetVertexVertexInstanceIDs(FVID))
+								{
+									const FVector N = FaceToBodyNormalMat.TransformVector(FVector(FaceInstNormals[FInstID])).GetSafeNormal();
+									if (!N.IsNearlyZero())
+									{
+										Sum += N;
+									}
+								}
+							}
+							if (!Sum.IsNearlyZero())
+							{
+								return Sum.GetSafeNormal();
+							}
+						}
+						return FaceAreaNorms.IsValidIndex(FW) ? FaceAreaNorms[FW].GetSafeNormal() : FVector::ZeroVector;
+					};
+					const bool bMatchReadOnlyFaceExactly = (!bWillModifyFaceThisLod && !bFaceUsesBakedLodNormalComp);
+
 					for (const auto& Pair : BodyWeldToFaceWeld)
 					{
 						const int32 BW = Pair.Key;
@@ -2535,9 +3192,18 @@ namespace ADO_NS
 						}
 
 						const FVector CombinedLocal = (FaceWeldBodyNormSums.FindRef(FW) + FaceAreaNorms[FW]).GetSafeNormal();
+						FVector LocalTarget = CombinedLocal;
+						if (bMatchReadOnlyFaceExactly)
+						{
+							const FVector ReadOnlyFaceN = ComputeFaceAuthoredNormalInBodySpace(FW);
+							if (!ReadOnlyFaceN.IsNearlyZero())
+							{
+								LocalTarget = ReadOnlyFaceN;
+							}
+						}
 						const FVector TargetBodyNormal = (BodyLodIdx == 0)
-							? CombinedLocal
-							: FindNearestLod0SmoothNormal(BodyInfo.WeldPosBodySpace[BW], CombinedLocal);
+							? LocalTarget
+							: FindNearestLod0SmoothNormal(BodyInfo.WeldPosBodySpace[BW], LocalTarget);
 
 						if (BodyLodIdx == 0 && !TargetBodyNormal.IsNearlyZero())
 						{
@@ -2749,6 +3415,14 @@ namespace ADO_NS
 					}
 				}
 
+				// Preserve existing external/procedural UMorphTargets, skin weight profiles, vertex attributes, and vertex colors!
+				// UE 5.9 USkeletalMesh::CommitMeshDescription defaults all 4 flags to true, which strips UMorphTargets not stored in FMeshDescription.
+				USkeletalMesh::FCommitMeshDescriptionParams PreserveMetadataCommitParams;
+				PreserveMetadataCommitParams.bUpdateMorphTargets = false;
+				PreserveMetadataCommitParams.bUpdateSkinWeightProfiles = false;
+				PreserveMetadataCommitParams.bUpdateVertexAttributes = false;
+				PreserveMetadataCommitParams.bUpdateVertexColors = false;
+
 				// Lock bRecomputeNormals = false ONLY on meshes whose normals we authored (preserving bRecomputeTangents for MikkTSpace!),
 				// and commit/dirty BodyMesh ONLY when geometry, normals, or skin weights actually mutated BodyMD.
 				if (bMutatedBodyGeomOrNormalsThisLod || CopiedWeightsThisLod > 0)
@@ -2762,7 +3436,7 @@ namespace ADO_NS
 						}
 					}
 					SeamDiffInternal::NeutralizeLodAutoReductionIfActive(BodyMesh, BodyLodIdx);
-					BodyMesh->CommitMeshDescription(BodyLodIdx);
+					BodyMesh->CommitMeshDescription(BodyLodIdx, PreserveMetadataCommitParams);
 					bModifiedBody = true;
 				}
 
@@ -2774,7 +3448,7 @@ namespace ADO_NS
 						FaceLodInfo->BuildSettings.bRecomputeNormals = false;
 					}
 					SeamDiffInternal::NeutralizeLodAutoReductionIfActive(FaceMesh, FaceLodIdx);
-					FaceMesh->CommitMeshDescription(FaceLodIdx);
+					FaceMesh->CommitMeshDescription(FaceLodIdx, PreserveMetadataCommitParams);
 					bModifiedFace = true;
 				}
 				if (bMutatedBodyGeomOrNormalsThisLod || bMutatedFaceThisLod)
@@ -2848,7 +3522,7 @@ namespace ADO_NS
 										ExtraFaceLodInfo->BuildSettings.bRecomputeNormals = false;
 									}
 									SeamDiffInternal::NeutralizeLodAutoReductionIfActive(FaceMesh, ExtraFaceLodIdx);
-									FaceMesh->CommitMeshDescription(ExtraFaceLodIdx);
+									FaceMesh->CommitMeshDescription(ExtraFaceLodIdx, PreserveMetadataCommitParams);
 									bModifiedFace = true;
 								}
 							}
@@ -2857,15 +3531,19 @@ namespace ADO_NS
 				}
 			}
 
+			TArray<SeamDiffInternal::FExternalMorphTargetBackup> BodyMorphBackups;
+			TArray<SeamDiffInternal::FExternalMorphTargetBackup> FaceMorphBackups;
 			TArray<USkinnedAsset*> ModifiedSkinnedAssets;
 			if (bModifiedBody)
 			{
+				SeamDiffInternal::SnapshotExternalMorphTargets(BodyMesh, BodyMorphBackups);
 				BodyMesh->PostEditChange();
 				BodyMesh->MarkPackageDirty();
 				ModifiedSkinnedAssets.Add(BodyMesh);
 			}
 			if (bModifiedFace)
 			{
+				SeamDiffInternal::SnapshotExternalMorphTargets(FaceMesh, FaceMorphBackups);
 				FaceMesh->PostEditChange();
 				FaceMesh->MarkPackageDirty();
 				ModifiedSkinnedAssets.Add(FaceMesh);
@@ -2877,6 +3555,14 @@ namespace ADO_NS
 				// states; otherwise CreateRenderState_Concurrent re-enters via ~FSkinnedMeshComponentRecreateRenderStateContext
 				// and trips check(!bRenderStateCreated) on GPU RHI (or races worker threads under -NullRHI).
 				FSkinnedAssetCompilingManager::Get().FinishCompilation(ModifiedSkinnedAssets);
+				if (bModifiedBody)
+				{
+					SeamDiffInternal::RestoreMissingExternalMorphTargets(BodyMesh, BodyMorphBackups);
+				}
+				if (bModifiedFace)
+				{
+					SeamDiffInternal::RestoreMissingExternalMorphTargets(FaceMesh, FaceMorphBackups);
+				}
 
 				BodyComponent->MarkRenderStateDirty();
 				FaceComponent->MarkRenderStateDirty();
@@ -2901,6 +3587,7 @@ namespace ADO_NS
 				SaveAssetPkg(Mic);
 			}
 		}
+#endif // WITH_EDITOR
 
 		const bool bDidAnyFix = (Report.WeldedLodCount > 0 || Report.TotalCopiedSkinWeightVertices > 0 ||
 			Report.bDisabledContactShadows || Report.bSyncedTickGroupAndDisabledURO || Report.bUnifiedSubsurfaceProfile);
@@ -2932,6 +3619,7 @@ namespace ADO_NS
 
 	namespace BakedSkinSeamDetail
 	{
+#if WITH_EDITOR
 		static bool CanMutateUserAsset(const UObject* Asset)
 		{
 			return SeamDiffInternal::CanMutateAssetInMemory(Asset);
@@ -2950,6 +3638,7 @@ namespace ADO_NS
 			SaveArgs.TopLevelFlags = RF_Public | RF_Standalone;
 			return UPackage::SavePackage(Pkg, Asset, *Filename, SaveArgs);
 		}
+#endif // WITH_EDITOR
 
 		static bool IsSkinMaterialSlotName(const FString& SlotOrMatName)
 		{
@@ -3094,6 +3783,7 @@ namespace ADO_NS
 			return BorderBlackAdjacentPixels >= BorderStripThresholdPx;
 		}
 
+#if WITH_EDITOR && WITH_EDITORONLY_DATA
 		// Conservative OR-box downsample of a UV occupancy mask from (SrcW, SrcH) to (DstW, DstH) for mip >= 1 protection.
 		static void DownsampleUvMask(
 			const TArray<uint8>& SrcMask,
@@ -3518,6 +4208,7 @@ namespace ADO_NS
 			}
 			return BlackCount;
 		}
+#endif // WITH_EDITOR && WITH_EDITORONLY_DATA
 
 		static bool InspectTextureBlackGutter(
 			UTexture2D* Tex,
@@ -3534,7 +4225,9 @@ namespace ADO_NS
 			OutBorderBlackAdjacentPixels = 0;
 			if (OutOptionalMip0UvMask) OutOptionalMip0UvMask->Reset();
 			if (!Tex) return false;
-
+#if !(WITH_EDITOR && WITH_EDITORONLY_DATA)
+			return false;
+#else
 			FTextureCompilingManager::Get().FinishCompilation({ Tex });
 			FTextureSource& Source = Tex->Source;
 			if (!Source.IsValid() || Source.GetFormat() != TSF_BGRA8 || Source.GetNumBlocks() != 1 || Source.GetNumSlices() != 1 || Source.GetNumLayers() != 1)
@@ -3599,8 +4292,10 @@ namespace ADO_NS
 			Source.UnlockMip(0);
 			OutBorderBlackAdjacentPixels = BorderAdjacent;
 			return true;
+#endif // WITH_EDITOR && WITH_EDITORONLY_DATA
 		}
 
+#if WITH_EDITOR && WITH_EDITORONLY_DATA
 		static int32 DilateTexture2DUVGutters(
 			UTexture2D* Tex,
 			const TArray<FTextureUvUser>& Users,
@@ -3866,7 +4561,9 @@ namespace ADO_NS
 			}
 			return TotalDilated;
 		}
+#endif // WITH_EDITOR && WITH_EDITORONLY_DATA
 
+#if WITH_EDITOR
 		static UMaterialInstanceConstant* ResolveEditableSkinMic(UMaterialInterface* Mat)
 		{
 			return SeamDiffInternal::ResolveEditableSkinMic(Mat);
@@ -3898,6 +4595,7 @@ namespace ADO_NS
 				}
 			}
 		}
+#endif // WITH_EDITOR
 
 		static UMaterialInterface* FindPrimarySkinMaterial(USkeletalMeshComponent* Comp)
 		{
@@ -4089,6 +4787,7 @@ namespace ADO_NS
 		}
 
 		TArray<UObject*> ModifiedAssets;
+#if WITH_EDITOR && WITH_EDITORONLY_DATA
 		TArray<UTexture*> DilatedTextures;
 
 		// 1. Dilate unpadded #000000 UV gutters on user-owned (/Game/) baked skin textures using the UNION UV0 mask of all users
@@ -4108,6 +4807,7 @@ namespace ADO_NS
 				}
 			}
 		}
+#endif // WITH_EDITOR && WITH_EDITORONLY_DATA
 
 		// 2. Harmonize Head & Body indirect lighting switches & Micro Skin Tiling across user-owned skin MICs
 		UMaterialInterface* BodyMat = BakedSkinSeamDetail::FindPrimarySkinMaterial(BodyComponent);
@@ -4119,16 +4819,18 @@ namespace ADO_NS
 			// Match AuditMetaHumanBakedTextureSeams default threshold (1.20f) so every failing ratio in (1.20, 1.35] gets fixed!
 			BakedSkinSeamDetail::InspectBakedSkinMaterialParams(BodyMat, FaceMat, 1.20f, PreAudit);
 
+#if WITH_EDITOR
 			// Align Head skin MICs' BentNormal/MaterialAO to Body (since Body lacks a BentNormal texture map).
 			// Unwraps UMaterialInstanceDynamic wrappers (created by MetaHuman Face RigLogic) to their underlying
 			// character-owned UMaterialInstanceConstant across all Face LOD slots (LOD0/1/3/5-7), only mutating
-			// MICs that actually expose the switch parameter.
-			if (bHarmonizeIndirectLightingSwitches && PreAudit.bIndirectLightingSwitchMismatch && FaceComponent)
+			// MICs that actually expose the switch parameter and have valid EditorOnlyData in an Editor/Commandlet session.
+			if (bHarmonizeIndirectLightingSwitches && PreAudit.bIndirectLightingSwitchMismatch && FaceComponent && (GIsEditor || IsRunningCommandlet()))
 			{
 				TArray<UMaterialInstanceConstant*> FaceSkinMics;
 				BakedSkinSeamDetail::CollectEditableSkinMics(FaceComponent, FaceSkinMics);
 				for (UMaterialInstanceConstant* FaceMic : FaceSkinMics)
 				{
+					if (FaceMic->GetEditorOnlyData() == nullptr) continue;
 					bool bChangedMic = false;
 					if (PreAudit.bFoundHeadBentNormalSwitch && PreAudit.bFoundBodyBentNormalSwitch && PreAudit.bHeadUseBentNormal != PreAudit.bBodyUseBentNormal)
 					{
@@ -4162,35 +4864,42 @@ namespace ADO_NS
 					}
 				}
 			}
+#endif // WITH_EDITOR
 
 			// Align Body Micro Skin Tiling (or MicroNormalTiling) to Head Micro Skin Tiling (so pore scale matches across collar!)
 			if (bHarmonizeMicroSkinTiling && PreAudit.bMicroTilingMismatch && PreAudit.HeadMicroSkinTiling > 0.0f && BodyComponent)
 			{
 				static const FName TilingParamNames[2] = { FName(TEXT("Micro Skin Tiling")), FName(TEXT("MicroNormalTiling")) };
-				TArray<UMaterialInstanceConstant*> BodySkinMics;
-				BakedSkinSeamDetail::CollectEditableSkinMics(BodyComponent, BodySkinMics);
-				for (UMaterialInstanceConstant* BodyMic : BodySkinMics)
+#if WITH_EDITOR
+				if (GIsEditor || IsRunningCommandlet())
 				{
-					bool bChangedMic = false;
-					for (const FName& TilingParam : TilingParamNames)
+					TArray<UMaterialInstanceConstant*> BodySkinMics;
+					BakedSkinSeamDetail::CollectEditableSkinMics(BodyComponent, BodySkinMics);
+					for (UMaterialInstanceConstant* BodyMic : BodySkinMics)
 					{
-						float DummyVal = 0.0f;
-						if (BodyMic->GetScalarParameterValue(FMaterialParameterInfo(TilingParam), DummyVal) &&
-							!FMath::IsNearlyEqual(DummyVal, PreAudit.HeadMicroSkinTiling, 1.0e-3f))
+						if (BodyMic->GetEditorOnlyData() == nullptr) continue;
+						bool bChangedMic = false;
+						for (const FName& TilingParam : TilingParamNames)
 						{
-							BodyMic->Modify();
-							BodyMic->SetScalarParameterValueEditorOnly(FMaterialParameterInfo(TilingParam), PreAudit.HeadMicroSkinTiling);
-							bChangedMic = true;
+							float DummyVal = 0.0f;
+							if (BodyMic->GetScalarParameterValue(FMaterialParameterInfo(TilingParam), DummyVal) &&
+								!FMath::IsNearlyEqual(DummyVal, PreAudit.HeadMicroSkinTiling, 1.0e-3f))
+							{
+								BodyMic->Modify();
+								BodyMic->SetScalarParameterValueEditorOnly(FMaterialParameterInfo(TilingParam), PreAudit.HeadMicroSkinTiling);
+								bChangedMic = true;
+							}
+						}
+						if (bChangedMic)
+						{
+							BodyMic->PostEditChange();
+							BodyMic->MarkPackageDirty();
+							ModifiedAssets.AddUnique(BodyMic);
+							Report.bHarmonizedMicroSkinTiling = true;
 						}
 					}
-					if (bChangedMic)
-					{
-						BodyMic->PostEditChange();
-						BodyMic->MarkPackageDirty();
-						ModifiedAssets.AddUnique(BodyMic);
-						Report.bHarmonizedMicroSkinTiling = true;
-					}
 				}
+#endif // WITH_EDITOR
 				// Also update any runtime UMaterialInstanceDynamic skin wrapper on BodyComponent so local MID overrides don't shadow the MIC fix
 				const int32 NumBodyMats = BodyComponent->GetNumMaterials();
 				const TArray<FName> BodySlotNames = BodyComponent->GetMaterialSlotNames();
@@ -4228,10 +4937,12 @@ namespace ADO_NS
 			Report.bRanGeometrySeamWeld = GeomFix.bSuccess;
 		}
 
+#if WITH_EDITOR && WITH_EDITORONLY_DATA
 		if (DilatedTextures.Num() > 0)
 		{
 			FTextureCompilingManager::Get().FinishCompilation(DilatedTextures);
 		}
+#endif
 		TArray<FString> FailedSaveAssets;
 		if (ModifiedAssets.Num() > 0)
 		{
@@ -4239,6 +4950,7 @@ namespace ADO_NS
 			if (FaceComponent) { FaceComponent->MarkRenderStateDirty(); }
 			FlushRenderingCommands();
 
+#if WITH_EDITOR
 			if (bSaveModifiedAssets)
 			{
 				for (UObject* Asset : ModifiedAssets)
@@ -4249,6 +4961,7 @@ namespace ADO_NS
 					}
 				}
 			}
+#endif
 		}
 
 		const bool bDidAnyFix = (Report.DilatedTextureCount > 0 || Report.bHarmonizedIndirectSwitches ||

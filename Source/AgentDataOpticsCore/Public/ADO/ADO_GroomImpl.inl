@@ -33,7 +33,10 @@
 #include "RenderingThread.h"
 #include "UObject/GCObjectScopeGuard.h"
 #include "UObject/Package.h"
+#if WITH_EDITOR
 #include "UObject/SavePackage.h"
+#endif
+#include "UObject/UObjectIterator.h"
 #include "UObject/UnrealType.h"
 
 #include <cmath>
@@ -119,22 +122,35 @@ namespace ADO_NS
 					Req.LocalToWorld = GroomComp->GetComponentTransform();
 					Req.HairLengthScale = Inst->Strands.Modifier.HairLengthScale;
 
-					// Only read Strands.DeformedResource when this group actually rendered as Strands and has active
-					// points written by RunHairStrandsInterpolation_Strands (prevents reading uninitialized VRAM tails
-					// or stale Cards/Meshes deformed buffers; honors r.HairStrands.SwapType==1 EndOfFrame ping-pong swap).
+					// Only read Strands.DeformedResource when this group actually rendered as Strands, has active
+					// points written by RunHairStrandsInterpolation_Strands, AND the target ping-pong frame has a
+					// non-zero UniqueViewID (under default r.HairStrands.SwapType==2, TickComponent() swaps buffers
+					// leaving Current with UniqueViewID==0 uninitialized VRAM while Frame 1's valid data is in Previous).
 					const bool bCanUseDeformed =
 						(Inst->Strands.DeformedResource != nullptr) &&
 						(Inst->GeometryType == EHairGeometryType::Strands) &&
 						(Inst->HairGroupPublicData != nullptr);
 					if (bCanUseDeformed)
 					{
-						const FHairStrandsDeformedResource::EFrameType DefFrame = bSwappedAtEndOfFrame
+						FHairStrandsDeformedResource::EFrameType DefFrame = bSwappedAtEndOfFrame
 							? FHairStrandsDeformedResource::EFrameType::Previous
 							: FHairStrandsDeformedResource::EFrameType::Current;
+						bool bUsePreviousTransform = false;
+						if (Inst->Strands.DeformedResource->GetUniqueViewID(DefFrame) == 0u &&
+							!bJustRenderedViaSceneCapture &&
+							(HairSwapType == 2 || HairSwapType == 3) &&
+							Inst->Strands.DeformedResource->GetUniqueViewID(FHairStrandsDeformedResource::EFrameType::Previous) != 0u)
+						{
+							DefFrame = FHairStrandsDeformedResource::EFrameType::Previous;
+							// Under both SwapType==2 (Tick, GroomComponent.cpp:3944) and SwapType==3 (RenderFrame,
+							// GroomComponent.cpp:3984-4001), UE swaps SkinningCurrent/PreviousLocalToWorld alongside SwapBuffer().
+							bUsePreviousTransform = true;
+						}
 						const uint32 ActivePts = Inst->HairGroupPublicData->ContinuousLODPointCount;
 						const uint32 EffectivePtCount = (ActivePts > 0) ? FMath::Min(ActivePts, RestPtCount) : 0u;
+						const bool bDefFrameInitialized = (Inst->Strands.DeformedResource->GetUniqueViewID(DefFrame) != 0u);
 						const FRDGExternalBuffer& DefBuf = Inst->Strands.DeformedResource->GetBuffer(DefFrame);
-						if (EffectivePtCount > 0 && DefBuf.Buffer.IsValid() && DefBuf.Buffer->GetRHI() != nullptr)
+						if (bDefFrameInitialized && EffectivePtCount > 0 && DefBuf.Buffer.IsValid() && DefBuf.Buffer->GetRHI() != nullptr)
 						{
 							Req.PointCount = EffectivePtCount;
 							Req.PosRhiBuffer = DefBuf.Buffer->GetRHI();
@@ -143,8 +159,8 @@ namespace ADO_NS
 							Req.bFromDeformedVram = true;
 							if (Inst->BindingType == EHairBindingType::Skinning)
 							{
-								// SkinningCurrentLocalToWorld is always maintained from the bound mesh (including valid Identity at world origin!)
-								Req.LocalToWorld = Inst->GetCurrentLocalToWorld();
+								// SkinningCurrent/PreviousLocalToWorld is always maintained from the bound mesh (including valid Identity at world origin!)
+								Req.LocalToWorld = bUsePreviousTransform ? Inst->GetPreviousLocalToWorld() : Inst->GetCurrentLocalToWorld();
 							}
 							const FRDGExternalBuffer& OffBuf = Inst->Strands.DeformedResource->GetPositionOffsetBuffer(DefFrame);
 							if (OffBuf.Buffer.IsValid() && OffBuf.Buffer->GetRHI() != nullptr && OffBuf.Buffer->GetRHI()->GetSize() >= sizeof(FVector4f))
@@ -984,18 +1000,18 @@ namespace ADO_NS
 
 							// Detect whether helmet is an open single-sided shell vs closed/thickened double-walled mesh
 							// (never flip FaceNormal radially on closed/double-walled helmets, which would invert inner cavity normals!).
-							// OpenBoundaryEdgeCount was computed over the kept primary helmet shell component(s) above.
-							const bool bIsOpenSingleWalledHelmet = (OpenBoundaryEdgeCount > 0);
+							// Vent holes or minor UV/part seams on a thickened double-walled helmet also produce OpenBoundaryEdgeCount > 0,
+							// so require one-sided radial normal consensus (<15% minority faces) before classifying as single-walled!
 							int32 OutwardNormalVotes = 0, InwardNormalVotes = 0;
-							if (bIsOpenSingleWalledHelmet)
+							for (const FHelmetTri& Tri : HelmetTris)
 							{
-								for (const FHelmetTri& Tri : HelmetTris)
-								{
-									const FVector TriCenter = (Tri.P0 + Tri.P1 + Tri.P2) / 3.0;
-									if (FVector::DotProduct(Tri.FaceNormal, TriCenter - HelmetCenter) >= 0.0) ++OutwardNormalVotes;
-									else ++InwardNormalVotes;
-								}
+								const FVector TriCenter = (Tri.P0 + Tri.P1 + Tri.P2) / 3.0;
+								if (FVector::DotProduct(Tri.FaceNormal, TriCenter - HelmetCenter) >= 0.0) ++OutwardNormalVotes;
+								else ++InwardNormalVotes;
 							}
+							const int32 MinorityNormalVotes = FMath::Min(OutwardNormalVotes, InwardNormalVotes);
+							const int32 SingleWallMaxMinorityVotes = FMath::Max(1, (HelmetTris.Num() * 15) / 100);
+							const bool bIsOpenSingleWalledHelmet = (OpenBoundaryEdgeCount > 0) && (MinorityNormalVotes < SingleWallMaxMinorityVotes);
 							const bool bFlipOpenShellGlobally = bIsOpenSingleWalledHelmet && (InwardNormalVotes > OutwardNormalVotes);
 
 							TArray<uint32> TriVisitStamp;
@@ -2371,14 +2387,15 @@ namespace ADO_NS
 
 		inline bool CanSaveGroomAssetToDisk(const UObject* Asset)
 		{
-			if (!Asset) return false;
+			if (!Asset || !Asset->IsAsset()) return false;
 			const UPackage* Pkg = Asset->GetOutermost();
-			if (!Pkg || Pkg == GetTransientPackage()) return false;
+			if (!Pkg || Pkg == GetTransientPackage() || Asset->GetOuter() != Pkg || Pkg->ContainsMap()) return false;
 			return Pkg->GetName().StartsWith(TEXT("/Game/"));
 		}
 
 		inline bool SaveGroomAssetPackage(UObject* Asset)
 		{
+#if WITH_EDITOR
 			if (!CanSaveGroomAssetToDisk(Asset)) return false;
 			UPackage* Pkg = Asset->GetOutermost();
 			FString PackageFilename;
@@ -2389,6 +2406,10 @@ namespace ADO_NS
 			FSavePackageArgs SaveArgs;
 			SaveArgs.TopLevelFlags = RF_Public | RF_Standalone;
 			return UPackage::SavePackage(Pkg, Asset, *PackageFilename, SaveArgs);
+#else
+			(void)Asset;
+			return false;
+#endif
 		}
 
 		/** Exact 3x3 symmetric Jacobi eigensolver returning peak-to-peak geometric thickness (cm) along the minor principal axis. */
@@ -2538,7 +2559,11 @@ namespace ADO_NS
 			{
 				PendingAssets.Add(InOutGroomAsset);
 			}
-			if (InOutBindingAsset && (InOutBindingAsset->IsCompiling() || (GroomComp && GroomComp->BindingAsset.Get() == nullptr)))
+			if (InOutBindingAsset &&
+				(InOutBindingAsset->IsCompiling() ||
+				 InOutBindingAsset->HasAnyDependenciesCompiling() ||
+				 !InOutBindingAsset->IsValid() ||
+				 (GroomComp && GroomComp->BindingAsset.Get() == nullptr)))
 			{
 				PendingAssets.Add(InOutBindingAsset);
 			}
@@ -3105,11 +3130,19 @@ namespace ADO_NS
 
 					const int32 MinDesiredGuides = FMath::Min(FMath::Max(H.SourceStrandCurveCount, 1), 16);
 					const float CurDensity = FMath::Max(GI.InterpolationSettings.HairToGuideDensity, 0.0f);
+					const float RiggedEffectiveGuides = (ImportedGuideCount == 0 && H.SourceStrandCurveCount > 0)
+						? FMath::Min(static_cast<float>(H.SourceStrandCurveCount) * GI.DecimationSettings.CurveDecimation, static_cast<float>(GI.InterpolationSettings.RiggedGuideNumCurves))
+						: static_cast<float>(GI.InterpolationSettings.RiggedGuideNumCurves);
 					const float EstimatedGuides = bIsRigged
-						? static_cast<float>(GI.InterpolationSettings.RiggedGuideNumCurves)
+						? RiggedEffectiveGuides
 						: static_cast<float>(H.SourceStrandCurveCount) * GI.DecimationSettings.CurveDecimation * CurDensity;
+					const bool bRiggedZeroImportedDecimationCollapse =
+						bIsRigged && ImportedGuideCount == 0 && H.SourceStrandCurveCount >= 4 &&
+						(H.SimGuideCurveCount < 4 || EstimatedGuides < static_cast<float>(MinDesiredGuides)) &&
+						GI.DecimationSettings.CurveDecimation < 1.0f;
 					const bool bNeedsDecimationOrDensityRestore =
 						(GI.DecimationSettings.CurveDecimation < 0.05f) ||
+						bRiggedZeroImportedDecimationCollapse ||
 						(!bIsRigged && H.SourceStrandCurveCount >= 4 && (H.SimGuideCurveCount < 4 || EstimatedGuides < static_cast<float>(MinDesiredGuides)) &&
 							(GI.DecimationSettings.CurveDecimation < 1.0f || CurDensity < 1.0f));
 					const bool bNeedsRiggedGuideRestore = (bIsRigged && GI.InterpolationSettings.RiggedGuideNumCurves < 4);
@@ -3131,6 +3164,10 @@ namespace ADO_NS
 								1.0f);
 							GI.DecimationSettings.CurveDecimation = FMath::Max(GI.DecimationSettings.CurveDecimation, FMath::Max(0.25f, TargetDecimation));
 							GI.DecimationSettings.VertexDecimation = 1.0f;
+							if (bIsRigged && ImportedGuideCount == 0)
+							{
+								bModifiedRiggedGuides = true;
+							}
 							if (!bIsRigged && H.SourceStrandCurveCount >= 4)
 							{
 								const float PostRenCurves = static_cast<float>(H.SourceStrandCurveCount) * GI.DecimationSettings.CurveDecimation;
@@ -3160,13 +3197,56 @@ namespace ADO_NS
 				if (bModifiedGroom)
 				{
 #if WITH_EDITORONLY_DATA
-					GroomAsset->CacheDerivedDatas();
+					// UE 5.9 GroomAsset.cpp:3224-3295: HasChanged_Cards() only compares HairGroupsCards vs CachedHairGroupsCards,
+					// so restoring HairGroupsInterpolation alone skips BuildHairGroup_Cards() and leaves Cards.LODs[i].InterpolationBulkData
+					// stale on all-Card-LOD MetaHuman Medium grooms! Release resources and clear Cards.LODs ONLY for fixed groups
+					// whose valid Card LODs all have a matching Desc->ImportedMesh != nullptr so CacheDerivedDatas() rebuilds them cleanly.
+					{
+						FGroomComponentRecreateRenderStateContext RecreateCardsContext(GroomAsset);
+						GroomAsset->ReleaseResource();
+						FlushRenderingCommands();
+
+						TArray<FHairGroupPlatformData>& PlatformData = GroomAsset->GetHairGroupsPlatformData();
+						const TArray<FHairGroupsCardsSourceDescription>& CardDescs = GroomAsset->GetHairGroupsCards();
+						for (int32 GroupIdx : FixedGroupIndices)
+						{
+							if (!PlatformData.IsValidIndex(GroupIdx)) continue;
+							TArray<FHairGroupPlatformData::FCards::FLOD>& CardLods = PlatformData[GroupIdx].Cards.LODs;
+							bool bHasAnyValidCardLod = false;
+							bool bAllValidHaveImportedMesh = true;
+							for (int32 LodIt = 0; LodIt < CardLods.Num(); ++LodIt)
+							{
+								if (!CardLods[LodIt].HasValidData()) continue;
+								bHasAnyValidCardLod = true;
+								bool bMatchedImportedMesh = false;
+								for (const FHairGroupsCardsSourceDescription& Desc : CardDescs)
+								{
+									if (Desc.GroupIndex == GroupIdx && Desc.LODIndex == LodIt && Desc.ImportedMesh != nullptr)
+									{
+										bMatchedImportedMesh = true;
+										break;
+									}
+								}
+								if (!bMatchedImportedMesh)
+								{
+									bAllValidHaveImportedMesh = false;
+									break;
+								}
+							}
+							if (bHasAnyValidCardLod && bAllValidHaveImportedMesh)
+							{
+								CardLods.Empty();
+							}
+						}
+						GroomAsset->CacheDerivedDatas();
+					}
 #endif
 					// FGroomDeformerBuilder::CreateSkeletalMesh unconditionally invokes HairStrandsEditor AssetHelper
 					// (null-pointer crash if HairStrandsEditor is unloaded) AND saves 3 .uasset packages to disk, so only
 					// invoke it for persisted /Game/ rigged grooms when bSaveModifiedAssets == true and HairStrandsEditor is loaded.
 					if (bModifiedRiggedGuides)
 					{
+#if WITH_EDITOR
 						if (bSaveModifiedAssets &&
 							CanSaveGroomAssetToDisk(GroomAsset) &&
 							FModuleManager::Get().IsModuleLoaded(TEXT("HairStrandsEditor")) &&
@@ -3178,12 +3258,15 @@ namespace ADO_NS
 							}
 						}
 						else
+#endif
 						{
 							bDeferredRiggedMeshRebuild = true;
 						}
 					}
 					GroomAsset->UpdateHairGroupsInfo();
+#if WITH_EDITOR
 					GroomAsset->UpdateCachedSettings();
+#endif
 					GroomAsset->MarkPackageDirty();
 				}
 			}
@@ -3298,7 +3381,9 @@ namespace ADO_NS
 					// never broadcast OnGroomAssetResourcesChanged (which invokes UGroomBindingAsset::InvalidateBinding
 					// and wipes bulk data on stripped grooms' bindings). GroomComp->InvalidateAndRecreate() below updates the scene.
 					GroomAsset->UpdateHairGroupsInfo();
+#if WITH_EDITOR
 					GroomAsset->UpdateCachedSettings();
+#endif
 					GroomAsset->MarkPackageDirty();
 					bHasMidAudit = false; // Force fresh post-Path-2 audit below
 				}
@@ -3306,16 +3391,36 @@ namespace ADO_NS
 
 			Report.FixedGroupCount = FixedGroupIndices.Num();
 
-			// Recreate component render state
+			// Recreate render state across ALL registered non-template UGroomComponents referencing the modified GroomAsset
+			// (or rebuilt BindingAsset), collecting weak pointers BEFORE mutating because InvalidateAndRecreate() allocates
+			// UNiagaraComponents / loads UNiagaraSystems (GroomComponent.cpp:1586-1611) and must not run inside TObjectIterator.
 			if (bModifiedGroom || Report.bRebuiltBinding)
 			{
-				if (GroomComp->IsRegistered())
+				TArray<TWeakObjectPtr<UGroomComponent>> ComponentsToRefresh;
+				for (TObjectIterator<UGroomComponent> It; It; ++It)
 				{
+					UGroomComponent* Comp = *It;
+					if (!IsValid(Comp) || Comp->IsTemplate() || !Comp->IsRegistered())
+					{
+						continue;
+					}
+					const bool bRefsGroom = (Comp->GroomAsset.Get() == GroomAsset);
+					const bool bRefsBinding = (Report.bRebuiltBinding && BindingAsset != nullptr && Comp->BindingAsset.Get() == BindingAsset);
+					if (bRefsGroom || bRefsBinding)
+					{
+						ComponentsToRefresh.Add(Comp);
+					}
+				}
+				for (const TWeakObjectPtr<UGroomComponent>& WeakComp : ComponentsToRefresh)
+				{
+					if (UGroomComponent* Comp = WeakComp.Get(); IsValid(Comp) && Comp->IsRegistered())
+					{
 #if WITH_EDITOR
-					GroomComp->InvalidateAndRecreate();
+						Comp->InvalidateAndRecreate();
 #else
-					GroomComp->RecreateRenderState_Concurrent();
+						Comp->RecreateRenderState_Concurrent();
 #endif
+					}
 				}
 			}
 

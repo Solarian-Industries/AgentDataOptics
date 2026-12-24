@@ -361,62 +361,66 @@ namespace ADO_NS
 							const int32 NumParts = MeshAttrs.GetNumSourceGeometryParts();
 							const auto PartNames = MeshAttrs.GetSourceGeometryPartNames();
 							const auto PartOffsetsAndCounts = MeshAttrs.GetSourceGeometryPartVertexOffsetAndCounts();
-							const FString TrackName = Track->GetName();
-							const bool bIsSolo = (GroundTruthCache->Tracks.Num() == 1 && NumParts == 1);
-
-							int32 BestPartIdx = INDEX_NONE;
-							int32 BestMatchRank = 0; // 3 = exact name, 2 = substring/solo, 1 = unique count match
-							int32 BestRankMatchCount = 0;
-							int32 CountOnlyMatches = 0;
-							int32 UniqueCountPartIdx = INDEX_NONE;
-
-							for (int32 PartIdx = 0; PartIdx < NumParts; ++PartIdx)
+							if (PartNames.IsValid() && PartOffsetsAndCounts.IsValid())
 							{
-								TArrayView<const int32> PartInfo = PartOffsetsAndCounts.Get(PartIdx);
-								if (PartInfo.Num() < 2 || PartInfo[0] < 0 || PartInfo[1] <= 0) continue;
-								if (static_cast<uint64>(PartInfo[1]) != NumGeomMeshVerts) continue;
+								const FString TrackName = Track->GetName();
+								const bool bIsSolo = (GroundTruthCache->Tracks.Num() == 1 && NumParts == 1);
 
-								++CountOnlyMatches;
-								UniqueCountPartIdx = PartIdx;
+								const FSourceGeometryPartID InvalidPartID(INDEX_NONE);
+								FSourceGeometryPartID BestPartID = InvalidPartID;
+								int32 BestMatchRank = 0; // 3 = exact name, 2 = substring/solo, 1 = unique count match
+								int32 BestRankMatchCount = 0;
+								int32 CountOnlyMatches = 0;
+								FSourceGeometryPartID UniqueCountPartID = InvalidPartID;
 
-								const FString PartName = PartNames[FSourceGeometryPartID(PartIdx)].ToString();
-								int32 Rank = 0;
-								if (TrackName.Equals(PartName, ESearchCase::IgnoreCase))
+								for (const FSourceGeometryPartID PartID : MeshAttrs.SourceGeometryParts().GetElementIDs())
 								{
-									Rank = 3;
+									TArrayView<const int32> PartInfo = PartOffsetsAndCounts.Get(PartID);
+									if (PartInfo.Num() < 2 || PartInfo[0] < 0 || PartInfo[1] <= 0) continue;
+									if (static_cast<uint64>(PartInfo[1]) != NumGeomMeshVerts) continue;
+
+									++CountOnlyMatches;
+									UniqueCountPartID = PartID;
+
+									const FString PartName = PartNames[PartID].ToString();
+									int32 Rank = 0;
+									if (TrackName.Equals(PartName, ESearchCase::IgnoreCase))
+									{
+										Rank = 3;
+									}
+									else if (bIsSolo ||
+										(!PartName.IsEmpty() && (TrackName.Contains(PartName, ESearchCase::IgnoreCase) || PartName.Contains(TrackName, ESearchCase::IgnoreCase))))
+									{
+										Rank = 2;
+									}
+									if (Rank > BestMatchRank)
+									{
+										BestMatchRank = Rank;
+										BestPartID = PartID;
+										BestRankMatchCount = 1;
+									}
+									else if (Rank > 0 && Rank == BestMatchRank)
+									{
+										++BestRankMatchCount;
+									}
 								}
-								else if (bIsSolo ||
-									(!PartName.IsEmpty() && (TrackName.Contains(PartName, ESearchCase::IgnoreCase) || PartName.Contains(TrackName, ESearchCase::IgnoreCase))))
+								if (BestRankMatchCount > 1)
 								{
-									Rank = 2;
+									// Ambiguous part-name tie (e.g. Track "Shoe" matching both "Shoe_L" and "Shoe_R"):
+									// fall back to FSpatialPointCloud rather than silently pairing Part 0.
+									BestPartID = InvalidPartID;
 								}
-								if (Rank > BestMatchRank)
+								else if (BestPartID == InvalidPartID && CountOnlyMatches == 1)
 								{
-									BestMatchRank = Rank;
-									BestPartIdx = PartIdx;
-									BestRankMatchCount = 1;
+									BestPartID = UniqueCountPartID;
 								}
-								else if (Rank > 0 && Rank == BestMatchRank)
+								if (BestPartID != InvalidPartID)
 								{
-									++BestRankMatchCount;
+									TArrayView<const int32> PartInfo = PartOffsetsAndCounts.Get(BestPartID);
+									PartStartImportVertex = PartInfo[0];
+									PartNumImportVerts = PartInfo[1];
+									bPartMatched = true;
 								}
-							}
-							if (BestRankMatchCount > 1)
-							{
-								// Ambiguous part-name tie (e.g. Track "Shoe" matching both "Shoe_L" and "Shoe_R"):
-								// fall back to FSpatialPointCloud rather than silently pairing Part 0.
-								BestPartIdx = INDEX_NONE;
-							}
-							else if (BestPartIdx == INDEX_NONE && CountOnlyMatches == 1)
-							{
-								BestPartIdx = UniqueCountPartIdx;
-							}
-							if (BestPartIdx != INDEX_NONE)
-							{
-								TArrayView<const int32> PartInfo = PartOffsetsAndCounts.Get(BestPartIdx);
-								PartStartImportVertex = PartInfo[0];
-								PartNumImportVerts = PartInfo[1];
-								bPartMatched = true;
 							}
 						}
 					}
