@@ -1850,6 +1850,17 @@ FADOUmgHudOpticsReport UAgentDataOpticsSubsystem::RunUmgWidgetDataOptics(
 						UW->SetDesignerFlags(EWidgetDesignFlags::Designing | EWidgetDesignFlags::ExecutePreConstruct);
 						FlaggedBlueprintWidgets.Add(UW);
 					}
+					else if (!UW->IsEditorUtility() && !bInGame && UW->GetOwningPlayer() == nullptr && UW->WidgetTree)
+					{
+						// Continue into non-Blueprint UUserWidget trees so nested Blueprint UUserWidgets still get preview flags.
+						UW->WidgetTree->ForEachWidget([&](UWidget* Child)
+						{
+							if (Child && Child != UW)
+							{
+								Queue.Add(Child);
+							}
+						});
+					}
 					continue;
 				}
 				if (UPanelWidget* Panel = Cast<UPanelWidget>(Cur))
