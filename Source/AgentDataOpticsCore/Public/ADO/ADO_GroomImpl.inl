@@ -838,6 +838,111 @@ namespace ADO_NS
 							constexpr int32 MaxStrandSamplesForHelmetQuery = 32768;
 							const int32 StrandStride = FMath::Max(1, (TotalStrandPts + MaxStrandSamplesForHelmetQuery - 1) / MaxStrandSamplesForHelmetQuery);
 
+							// Fast grid-accelerated closest-hit Möller-Trumbore ray test against the closed helmet shell.
+							// Using 5 cavity-enclosure rays (+HelmetUpAxis and 4 orthogonal horizontal directions ±HorizU, ±HorizV)
+							// distinguishes hair truly contained inside a double-walled helmet cavity (including open-face
+							// helmets, crested helmets, and points below HelmetCenter) from exterior concave dents,
+							// visor undersides, and 360-deg drooping brim undersides!
+							auto RayCastClosestHelmetHit = [&](const FVector& RayOrigin, const FVector& RayDir, double MaxDistCm, FVector& OutHitPos, FVector& OutHitNormal) -> bool
+							{
+								++CurrentStamp;
+								if (CurrentStamp == 0u)
+								{
+									if (TriVisitStamp.Num() > 0)
+									{
+										FMemory::Memzero(TriVisitStamp.GetData(), static_cast<SIZE_T>(TriVisitStamp.Num()) * sizeof(uint32));
+									}
+									CurrentStamp = 1u;
+								}
+								double BestT = MaxDistCm;
+								int32 HitTriIdx = INDEX_NONE;
+								auto TestRayTri = [&](int32 TriIdx)
+								{
+									if (TriVisitStamp[TriIdx] == CurrentStamp) return;
+									TriVisitStamp[TriIdx] = CurrentStamp;
+									const FHelmetTri& Tri = HelmetTris[TriIdx];
+									const FVector E1 = Tri.P1 - Tri.P0;
+									const FVector E2 = Tri.P2 - Tri.P0;
+									const FVector H = FVector::CrossProduct(RayDir, E2);
+									const double Det = FVector::DotProduct(E1, H);
+									if (FMath::Abs(Det) < 1.0e-9) return;
+									const double InvDet = 1.0 / Det;
+									const FVector S = RayOrigin - Tri.P0;
+									const double U = InvDet * FVector::DotProduct(S, H);
+									if (U < -1.0e-5 || U > 1.0 + 1.0e-5) return;
+									const FVector Q = FVector::CrossProduct(S, E1);
+									const double V = InvDet * FVector::DotProduct(RayDir, Q);
+									if (V < -1.0e-5 || U + V > 1.0 + 1.0e-5) return;
+									const double T = InvDet * FVector::DotProduct(E2, Q);
+									if (T > 0.02 && T < BestT)
+									{
+										BestT = T;
+										HitTriIdx = TriIdx;
+									}
+								};
+
+								for (int32 TriIdx : OversizedTris)
+								{
+									TestRayTri(TriIdx);
+								}
+
+								// 3D Amanatides-Woo grid DDA across TriGrid cells up to BestT (scales step budget with mesh size)
+								const FVector RelStart = (RayOrigin - HelmetCenter) / GridCellCm;
+								int64 Cx = FMath::FloorToInt64(RelStart.X);
+								int64 Cy = FMath::FloorToInt64(RelStart.Y);
+								int64 Cz = FMath::FloorToInt64(RelStart.Z);
+								const int64 StepX = (RayDir.X > 1.0e-9) ? 1 : ((RayDir.X < -1.0e-9) ? -1 : 0);
+								const int64 StepY = (RayDir.Y > 1.0e-9) ? 1 : ((RayDir.Y < -1.0e-9) ? -1 : 0);
+								const int64 StepZ = (RayDir.Z > 1.0e-9) ? 1 : ((RayDir.Z < -1.0e-9) ? -1 : 0);
+								const double TDeltaX = (StepX != 0) ? (GridCellCm / FMath::Abs(RayDir.X)) : DBL_MAX;
+								const double TDeltaY = (StepY != 0) ? (GridCellCm / FMath::Abs(RayDir.Y)) : DBL_MAX;
+								const double TDeltaZ = (StepZ != 0) ? (GridCellCm / FMath::Abs(RayDir.Z)) : DBL_MAX;
+								double TMaxX = (StepX > 0) ? ((static_cast<double>(Cx + 1) - RelStart.X) * TDeltaX)
+									: ((StepX < 0) ? ((RelStart.X - static_cast<double>(Cx)) * TDeltaX) : DBL_MAX);
+								double TMaxY = (StepY > 0) ? ((static_cast<double>(Cy + 1) - RelStart.Y) * TDeltaY)
+									: ((StepY < 0) ? ((RelStart.Y - static_cast<double>(Cy)) * TDeltaY) : DBL_MAX);
+								double TMaxZ = (StepZ > 0) ? ((static_cast<double>(Cz + 1) - RelStart.Z) * TDeltaZ)
+									: ((StepZ < 0) ? ((RelStart.Z - static_cast<double>(Cz)) * TDeltaZ) : DBL_MAX);
+
+								const int32 MaxDdaSteps = FMath::Clamp(FMath::CeilToInt(MaxDistCm / GridCellCm) * 3 + 16, 256, 4096);
+								double CurT = 0.0;
+								for (int32 Steps = 0; Steps < MaxDdaSteps && CurT <= BestT; ++Steps)
+								{
+									if (const TArray<int32>* Bucket = TriGrid.Find(FInt64Vector(Cx, Cy, Cz)))
+									{
+										for (int32 TriIdx : *Bucket)
+										{
+											TestRayTri(TriIdx);
+										}
+									}
+									if (TMaxX <= TMaxY && TMaxX <= TMaxZ)
+									{
+										CurT = TMaxX;
+										TMaxX += TDeltaX;
+										Cx += StepX;
+									}
+									else if (TMaxY <= TMaxZ)
+									{
+										CurT = TMaxY;
+										TMaxY += TDeltaY;
+										Cy += StepY;
+									}
+									else
+									{
+										CurT = TMaxZ;
+										TMaxZ += TDeltaZ;
+										Cz += StepZ;
+									}
+								}
+								if (HitTriIdx != INDEX_NONE)
+								{
+									OutHitPos = RayOrigin + RayDir * BestT;
+									OutHitNormal = HelmetTris[HitTriIdx].FaceNormal;
+									return true;
+								}
+								return false;
+							};
+
 							for (int32 sIdx = 0; sIdx < StrandRanges.Num(); sIdx += StrandStride)
 							{
 								const int32 RangeStart = StrandRanges[sIdx].Key;
@@ -921,14 +1026,49 @@ namespace ADO_NS
 										// ExtractActualWorldGeometryForPrimitive; only flip open single-walled shells
 										// whose global winding consensus faces inward!
 										const FVector OutN = bFlipOpenShellGlobally ? -BestTri.FaceNormal : BestTri.FaceNormal;
-										// On closed/thickened double-walled helmets, inner-cavity walls have front-face normals
-										// pointing radially inward toward HelmetCenter, so contained hair inside the cavity has
-										// Dot(SP - BestClosest, OutN) > 0 — reject inner-cavity hits to avoid false poke-through!
-										const bool bIsInnerCavityWall = (!bIsOpenSingleWalledHelmet && FVector::DotProduct(OutN, BestClosest - HelmetCenter) <= 0.0);
-										if (!bIsInnerCavityWall)
+										const double SignedOutCm = FVector::DotProduct(SP - BestClosest, OutN);
+										if (SignedOutCm > 0.05)
 										{
-											const double SignedOutCm = FVector::DotProduct(SP - BestClosest, OutN);
-											if (SignedOutCm > 0.05)
+											// On closed/thickened double-walled helmets, distinguish inner-cavity walls from
+											// concave exterior faces (dents, visor undersides, 360-deg drooping brim undersides):
+											// a point inside the helmet cavity is enclosed above (+HelmetUpAxis) AND on >= 3 of 4
+											// orthogonal horizontal directions (±HorizU, ±HorizV), and if the inward ray (-HorizU)
+											// hits the helmet it hits the far inward-facing inner wall rather than a near outer wall.
+											bool bContainedInInnerCavity = false;
+											if (!bIsOpenSingleWalledHelmet && FVector::DotProduct(OutN, BestClosest - HelmetCenter) <= 0.0)
+											{
+												const double MaxRayDist = FMath::Max(HelmetMaxRad * 2.5, 25.0);
+												FVector HitPos = FVector::ZeroVector;
+												FVector HitNormal = FVector::ZeroVector;
+												if (RayCastClosestHelmetHit(SP, HelmetUpAxis, MaxRayDist, HitPos, HitNormal))
+												{
+													const FVector RelVec = SP - HelmetCenter;
+													const FVector HorizVec = RelVec - HelmetUpAxis * FVector::DotProduct(RelVec, HelmetUpAxis);
+													FVector HorizU = (HorizVec.SizeSquared() > 1.0e-4) ? HorizVec.GetSafeNormal() : FVector::ZeroVector;
+													if (HorizU.IsNearlyZero())
+													{
+														const FVector RefAxis = (FMath::Abs(HelmetUpAxis.Z) < 0.9) ? FVector::UpVector : FVector::RightVector;
+														HorizU = FVector::CrossProduct(HelmetUpAxis, RefAxis).GetSafeNormal();
+													}
+													const FVector HorizV = FVector::CrossProduct(HelmetUpAxis, HorizU).GetSafeNormal();
+
+													int32 HorizHits = 0;
+													if (RayCastClosestHelmetHit(SP, HorizU, MaxRayDist, HitPos, HitNormal)) ++HorizHits;
+													FVector NegUHitPos = FVector::ZeroVector;
+													FVector NegUHitNormal = FVector::ZeroVector;
+													const bool bNegUHit = RayCastClosestHelmetHit(SP, -HorizU, MaxRayDist, NegUHitPos, NegUHitNormal);
+													if (bNegUHit) ++HorizHits;
+													if (RayCastClosestHelmetHit(SP, HorizV, MaxRayDist, HitPos, HitNormal)) ++HorizHits;
+													if (RayCastClosestHelmetHit(SP, -HorizV, MaxRayDist, HitPos, HitNormal)) ++HorizHits;
+
+													// Under a 360-deg drooping brim outside the crown, -HorizU hits the near OUTER crown
+													// wall whose outward normal points AWAY from HelmetCenter (Dot > 0); inside the cavity,
+													// -HorizU crosses HelmetCenter and hits the far INNER wall facing INWARD (Dot <= 0).
+													const bool bNegUHitFacesInward = !bNegUHit || (FVector::DotProduct(NegUHitNormal, NegUHitPos - HelmetCenter) <= 0.0);
+													bContainedInInnerCavity = (HorizHits >= 3) && bNegUHitFacesInward;
+												}
+											}
+											if (!bContainedInInnerCavity)
 											{
 												++Report.HeadgearExteriorPokeThroughPointCount;
 												Report.MaxHeadgearPokeThroughMm = FMath::Max(Report.MaxHeadgearPokeThroughMm, static_cast<float>(SignedOutCm * 10.0));
