@@ -238,7 +238,8 @@ namespace ADO_NS
 		if (AActor* Actor = Cast<AActor>(TargetActorOrComponentOrAsset))
 		{
 			EvalWorld = Actor->GetWorld();
-			TInlineComponentArray<UPrimitiveComponent*> AllPrims(Actor);
+			TArray<UPrimitiveComponent*> AllPrims;
+			CollectActorHierarchyPrimitiveComponents(Actor, AllPrims, /*bIncludeAttachedChildActors=*/true);
 			for (UPrimitiveComponent* Prim : AllPrims)
 			{
 				if (!Prim || !Prim->IsRegistered() || !static_cast<const USceneComponent*>(Prim)->IsVisible()) continue;

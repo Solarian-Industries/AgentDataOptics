@@ -740,8 +740,22 @@ namespace ADO_NS
 		const int32 RawForcedA = SeamDiffInternal::GetRawForcedLodModel(SkinnedA);
 		const int32 RawForcedB = SeamDiffInternal::GetRawForcedLodModel(SkinnedB);
 		bool bModifiedTopLodSync = false;
+		TWeakObjectPtr<USkeletalMeshComponent> WeakSkelA(SkelA);
+		TWeakObjectPtr<USkeletalMeshComponent> WeakSkelB(SkelB);
+		const bool bSavedSuppressNotifiesA = SkelA ? static_cast<bool>(SkelA->bSuppressNotifyEventDispatch) : false;
+		const bool bSavedSuppressNotifiesB = SkelB ? static_cast<bool>(SkelB->bSuppressNotifyEventDispatch) : false;
+		if (SkelA) SkelA->bSuppressNotifyEventDispatch = true;
+		if (SkelB) SkelB->bSuppressNotifyEventDispatch = true;
 		ON_SCOPE_EXIT
 		{
+			if (USkeletalMeshComponent* LiveSkelA = WeakSkelA.Get(); IsValid(LiveSkelA))
+			{
+				LiveSkelA->bSuppressNotifyEventDispatch = bSavedSuppressNotifiesA;
+			}
+			if (USkeletalMeshComponent* LiveSkelB = WeakSkelB.Get(); IsValid(LiveSkelB))
+			{
+				LiveSkelB->bSuppressNotifyEventDispatch = bSavedSuppressNotifiesB;
+			}
 			ULODSyncComponent* LiveLodSync = WeakTopLodSync.Get();
 			USkinnedMeshComponent* LiveA = WeakSkinnedA.Get();
 			USkinnedMeshComponent* LiveB = WeakSkinnedB.Get();

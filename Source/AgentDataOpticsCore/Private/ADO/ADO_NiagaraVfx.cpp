@@ -10,6 +10,7 @@
 #include "AssetCompilingManager.h"
 #include "Components/PrimitiveComponent.h"
 #include "Engine/World.h"
+#include "FXSystem.h"
 #include "GameFramework/Actor.h"
 #include "HAL/IConsoleManager.h"
 #include "Misc/Paths.h"
@@ -178,6 +179,14 @@ namespace ADO_NS
 			if (UWorld* W = Comp->GetWorld())
 			{
 				W->SendAllEndOfFrameUpdates();
+				// UE 5.9 SceneView.h:1971 returns AllowGPUParticleUpdate() == false for SceneCapture views, so
+				// GPUComputeSim Niagara emitters (e.g. AttributeReaderTrails, GPU ribbons/sprites) queue PendingTicks
+				// without executing during CaptureScene(). Ticking the world's FFXSystemInterface (zero Niagara link
+				// dependency!) triggers FNiagaraGpuComputeDispatch::ProcessPendingTicksFlush (NiagaraGpuComputeDispatch.cpp:345-530)!
+				if (W->FXSystem != nullptr)
+				{
+					W->FXSystem->Tick(W, TickDeltaSeconds);
+				}
 			}
 			FlushRenderingCommands();
 			return WeakComp.IsValid();
@@ -261,12 +270,15 @@ namespace ADO_NS
 		};
 
 		// UE 5.9 Stateless/Lightweight Niagara emitters defer GPU compute dispatch until main-viewport OnPreInitViews,
-		// which USceneCaptureComponent2D skips. Raise CPUThreshold BEFORE initial activation/warmup so Stateless emitters
-		// populate CPU-to-GPU buffers synchronously from tick 0!
+		// and regular GPUComputeSim emitters skip updates in SceneCapture views (SceneView.h:1971).
+		// Raise Stateless CPUThreshold AND configure TickFlush (Mode=1, MaxQueuedFrames=1) so W->FXSystem->Tick()
+		// synchronously flushes GPU-compute Niagara ticks right after AdvanceSimulation()!
 		FScopedIntCVarOverrides ScopedStatelessCVars(/*bInFlushBeforeAndAfter=*/true);
 		if (Report.bUsedHardwareRhi)
 		{
 			ScopedStatelessCVars.OverrideIntIfLess(TEXT("fx.NiagaraStateless.ComputeManager.CPUThreshold"), 100000);
+			ScopedStatelessCVars.OverrideInt(TEXT("fx.Niagara.Batcher.TickFlush.Mode"), 1);
+			ScopedStatelessCVars.OverrideInt(TEXT("fx.Niagara.Batcher.TickFlush.MaxQueuedFrames"), 1);
 		}
 
 		// Skip Niagara activation & simulation ticks under -NullRHI (!HasHardwareRhi): UE 5.9

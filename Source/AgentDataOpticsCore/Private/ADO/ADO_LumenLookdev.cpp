@@ -152,28 +152,44 @@ namespace ADO_NS
 			};
 
 			TSet<UStaticMeshComponent*> Inspected;
-			TArray<UStaticMeshComponent*> TargetStaticComps;
-			TargetActor->GetComponents<UStaticMeshComponent>(TargetStaticComps);
-			FString TargetLabel = TargetActor->GetName();
-#if WITH_EDITOR
-			if (!TargetActor->GetActorLabel().IsEmpty() && TargetActor->GetActorLabel() != TargetLabel)
+			TArray<AActor*> TargetHierarchyActors;
+			TargetHierarchyActors.Add(TargetActor);
+			TargetActor->GetAttachedActors(TargetHierarchyActors, /*bResetArray=*/false, /*bRecursivelyIncludeAttachedActors=*/true);
+			TSet<AActor*> TargetActorSet;
+			for (AActor* TAct : TargetHierarchyActors)
 			{
-				TargetLabel = FString::Printf(TEXT("%s (%s)"), *TargetActor->GetActorLabel(), *TargetLabel);
-			}
-#endif
-			for (UStaticMeshComponent* SMC : TargetStaticComps)
-			{
-				if (SMC && !Inspected.Contains(SMC))
+				if (!TAct) continue;
+				if (TAct != TargetActor)
 				{
-					Inspected.Add(SMC);
-					InspectStaticMeshComp(SMC, TargetLabel, true);
+					if (TAct->IsHidden()) continue;
+#if WITH_EDITOR
+					if (TAct->IsHiddenEd()) continue;
+#endif
+				}
+				TargetActorSet.Add(TAct);
+				TArray<UStaticMeshComponent*> TargetStaticComps;
+				TAct->GetComponents<UStaticMeshComponent>(TargetStaticComps);
+				FString TargetLabel = TAct->GetName();
+#if WITH_EDITOR
+				if (!TAct->GetActorLabel().IsEmpty() && TAct->GetActorLabel() != TargetLabel)
+				{
+					TargetLabel = FString::Printf(TEXT("%s (%s)"), *TAct->GetActorLabel(), *TargetLabel);
+				}
+#endif
+				for (UStaticMeshComponent* SMC : TargetStaticComps)
+				{
+					if (SMC && !Inspected.Contains(SMC))
+					{
+						Inspected.Add(SMC);
+						InspectStaticMeshComp(SMC, TargetLabel, true);
+					}
 				}
 			}
 
 			for (TActorIterator<AActor> It(TargetActor->GetWorld()); It; ++It)
 			{
 				AActor* Other = *It;
-				if (!Other || Other == TargetActor || Other->IsHidden()) continue;
+				if (!Other || TargetActorSet.Contains(Other) || Other->IsHidden()) continue;
 #if WITH_EDITOR
 				if (Other->IsHiddenEd()) continue;
 #endif
@@ -222,7 +238,7 @@ namespace ADO_NS
 
 		TArray<UPrimitiveComponent*> Comps;
 		TArray<UPrimitiveComponent*> RawPrims;
-		TargetActor->GetComponents<UPrimitiveComponent>(RawPrims);
+		CollectActorHierarchyPrimitiveComponents(TargetActor, RawPrims, /*bIncludeAttachedChildActors=*/true);
 		FBox Bounds(ForceInit);
 		for (UPrimitiveComponent* P : RawPrims)
 		{
@@ -230,10 +246,6 @@ namespace ADO_NS
 			if (Cast<UShapeComponent>(P) != nullptr) continue;
 			if (P->ComponentHasTag(TEXT("ADO_Ignore")) || P->ComponentHasTag(TEXT("PP_Internal_IKRetargetSource"))) continue;
 			Comps.Add(P);
-			if (CheckComponentHasFallbackOrInvalidMaterial(P))
-			{
-				Report.bFallbackMaterialDetected = true;
-			}
 			Bounds += P->CalcBounds(P->GetComponentTransform()).GetBox();
 		}
 		if (Comps.Num() == 0)
@@ -248,10 +260,22 @@ namespace ADO_NS
 		Report.bUsedHardwareRhi = Session.HasHardwareRhi();
 		Session.PrepareFrameForComponents(Comps);
 
-		// Build per-component bounds using extracted finite geometry when available, keeping CalcBounds fallback
-		// for non-extractable components (Groom, Niagara, ISM, procedural meshes) so they are never cropped!
+		// Check all components AFTER PrepareFrameForComponents (which synchronously finishes pending material shaders),
+		// verifying runtime shader-map completeness on hardware RHI so broken/uncompiled fallback materials never slip through!
+		for (UPrimitiveComponent* P : Comps)
+		{
+			if (CheckComponentHasFallbackOrInvalidMaterial(P, Session.HasHardwareRhi()))
+			{
+				Report.bFallbackMaterialDetected = true;
+			}
+		}
+
+		// Build per-component bounds using extracted finite geometry when available, keeping non-FX CalcBounds
+		// fallback (Groom/ISM/procedural meshes) while preventing huge fixed particle cubes (e.g. +-350 cm Cascade/Niagara)
+		// from zooming out solid-mesh character lookdev framing.
 		TArray<const FActualGpuMeshReadbackData*> Geoms;
-		FBox CombinedRefinedBounds(ForceInit);
+		FBox CombinedNonFxBounds(ForceInit);
+		FBox CombinedFxBounds(ForceInit);
 		for (UPrimitiveComponent* P : Comps)
 		{
 			if (const FActualGpuMeshReadbackData* G = Session.GetOrReadGeometry(P))
@@ -266,19 +290,32 @@ namespace ADO_NS
 				}
 				if (CompGeomBounds.IsValid)
 				{
-					CombinedRefinedBounds += CompGeomBounds;
+					CombinedNonFxBounds += CompGeomBounds;
 					continue;
 				}
 			}
 			const FBox FallbackB = P->CalcBounds(P->GetComponentTransform()).GetBox();
 			if (FallbackB.IsValid && !FallbackB.Min.ContainsNaN() && !FallbackB.Max.ContainsNaN())
 			{
-				CombinedRefinedBounds += FallbackB;
+				const FString ClsName = P->GetClass()->GetName();
+				const bool bIsFxComp = ClsName.Contains(TEXT("ParticleSystemComponent")) || ClsName.Contains(TEXT("NiagaraComponent"));
+				if (bIsFxComp)
+				{
+					CombinedFxBounds += FallbackB;
+				}
+				else
+				{
+					CombinedNonFxBounds += FallbackB;
+				}
 			}
 		}
-		if (CombinedRefinedBounds.IsValid)
+		if (CombinedNonFxBounds.IsValid)
 		{
-			Bounds = CombinedRefinedBounds;
+			Bounds = CombinedNonFxBounds;
+		}
+		else if (CombinedFxBounds.IsValid)
+		{
+			Bounds = CombinedFxBounds;
 		}
 
 		const FVector Center = Bounds.IsValid ? Bounds.GetCenter() : TargetActor->GetActorLocation();
@@ -488,7 +525,7 @@ namespace ADO_NS
 				}
 			}
 
-			const FBaseColorStats Stats = EvaluateBaseColorAndHdrOptics(Aov.BaseColorPixels, Aov.HdrColorPixels, IsFg, Aov.Width, Aov.Height, Comps[0]);
+			const FBaseColorStats Stats = EvaluateBaseColorAndHdrOptics(Aov.BaseColorPixels, Aov.HdrColorPixels, IsFg, Aov.Width, Aov.Height, nullptr);
 			TotalFgCount += ViewFgCount;
 			BaseLumWeightedSum += static_cast<double>(Stats.MeanLuminance) * static_cast<double>(ViewFgCount);
 			Report.DarkCoalRatio = FMath::Max(Report.DarkCoalRatio, Stats.DarkCoalRatio);

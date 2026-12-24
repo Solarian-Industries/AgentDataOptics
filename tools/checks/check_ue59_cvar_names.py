@@ -34,6 +34,8 @@ CVAR_CALL_RE = re.compile(
 
 # Maps every UE 5.9 CVar referenced in Source/ to its UE 5.9 Engine defining file.
 VERIFIED_UE59_CVARS: dict[str, str] = {
+    "fx.Niagara.Batcher.TickFlush.MaxQueuedFrames": "Plugins/FX/Niagara/Source/Niagara/Private/NiagaraGpuComputeDispatch.cpp",
+    "fx.Niagara.Batcher.TickFlush.Mode": "Plugins/FX/Niagara/Source/Niagara/Private/NiagaraGpuComputeDispatch.cpp",
     "fx.Niagara.ForceWaitForCompilationOnActivate": "Plugins/FX/Niagara/Source/Niagara/Private/NiagaraComponent.cpp",
     "fx.NiagaraStateless.ComputeManager.CPUThreshold": "Plugins/FX/Niagara/Source/Niagara/Private/Stateless/NiagaraStatelessComputeManager.cpp",
     "p.Chaos.GC.UseCustomRenderer": "Source/Runtime/Experimental/GeometryCollectionEngine/Private/GeometryCollection/GeometryCollectionComponent.cpp",

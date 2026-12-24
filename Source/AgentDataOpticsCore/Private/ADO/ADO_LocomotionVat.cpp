@@ -62,6 +62,7 @@ namespace ADO_NS
 		const bool bSavedUpdateInEditor = SkelComp ? SkelComp->GetUpdateAnimationInEditor() : false;
 #endif
 		const bool bSavedEnableAnimation = SkelComp ? static_cast<bool>(SkelComp->bEnableAnimation) : true;
+		const bool bSavedSuppressNotifies = SkelComp ? static_cast<bool>(SkelComp->bSuppressNotifyEventDispatch) : false;
 		const bool bSavedEnableURO = SkelComp ? static_cast<bool>(SkelComp->bEnableUpdateRateOptimizations) : false;
 		const bool bSavedPauseAnims = SkelComp ? static_cast<bool>(SkelComp->bPauseAnims) : false;
 		const float SavedGlobalAnimRateScale = SkelComp ? SkelComp->GlobalAnimRateScale : 1.0f;
@@ -142,6 +143,7 @@ namespace ADO_NS
 						LiveSkel->SetUpdateAnimationInEditor(bSavedUpdateInEditor);
 #endif
 						LiveSkel->bEnableAnimation = bSavedEnableAnimation;
+						LiveSkel->bSuppressNotifyEventDispatch = bSavedSuppressNotifies;
 						LiveSkel->bEnableUpdateRateOptimizations = bSavedEnableURO;
 						LiveSkel->bPauseAnims = bSavedPauseAnims;
 						LiveSkel->GlobalAnimRateScale = SavedGlobalAnimRateScale;
@@ -164,6 +166,7 @@ namespace ADO_NS
 #if WITH_EDITOR
 			SkelComp->SetUpdateAnimationInEditor(true);
 #endif
+			SkelComp->bSuppressNotifyEventDispatch = true;
 			SkelComp->bEnableUpdateRateOptimizations = false;
 			SkelComp->bPauseAnims = false;
 			if (SkelComp->GlobalAnimRateScale <= 0.0f)
@@ -369,7 +372,38 @@ namespace ADO_NS
 			bool bHasLeft = false;
 			FVector RightPos = FVector::ZeroVector;
 			bool bHasRight = false;
+			FVector2D PelvisXY = FVector2D::ZeroVector;
+			bool bHasPelvis = false;
 		};
+		FName PelvisBone = NAME_None;
+		if (SkelComp)
+		{
+			// Never include "root" here: standard pinned-origin rigs keep "root" at (0,0,0) while hips/body slide;
+			// rigs without a named pelvis/hips bone cleanly fall through to the skinned vertex centroid!
+			static const FName PelvisCandidates[] = {
+				FName("pelvis"), FName("Hips"), FName("mixamorig:Hips"), FName("Bip01_Pelvis"), FName("Bip001_Pelvis"),
+				FName("CC_Base_Pelvis"), FName("DEF-hips"), FName("J_Bip_C_Hips"), FName("hips")
+			};
+			for (const FName& N : PelvisCandidates)
+			{
+				if (SkelComp->GetBoneIndex(N) != INDEX_NONE) { PelvisBone = N; break; }
+			}
+			if (PelvisBone == NAME_None && SkelComp->GetSkeletalMeshAsset())
+			{
+				const FReferenceSkeleton& RefSkel = SkelComp->GetSkeletalMeshAsset()->GetRefSkeleton();
+				for (int32 bi = 0; bi < RefSkel.GetRawBoneNum(); ++bi)
+				{
+					const FName BName = RefSkel.GetBoneName(bi);
+					const FString Lower = BName.ToString().ToLower();
+					if (Lower.Contains(TEXT("root")) || Lower.Contains(TEXT("ik")) || Lower.Contains(TEXT("vb")) || Lower.Contains(TEXT("target"))) continue;
+					if (Lower.Contains(TEXT("pelvis")) || Lower.Contains(TEXT("hips")))
+					{
+						PelvisBone = BName;
+						break;
+					}
+				}
+			}
+		}
 		TArray<FFootPairPhase> FootPhases;
 		FootPhases.Reserve(SafePhases);
 		double GlobalFloorRefZ = 1e12;
@@ -828,6 +862,40 @@ namespace ADO_NS
 			}
 
 			FFootPairPhase FP;
+			if (WeakSkelComp.IsValid() && PelvisBone != NAME_None)
+			{
+				const FTransform EvalCompToWorld = bApplyPhaseRootMotion ? RootMotionNewCompToWorld : SkelComp->GetComponentTransform();
+				const int32 PelvisIdx = SkelComp->GetBoneIndex(PelvisBone);
+				if (PelvisIdx != INDEX_NONE && PelvisIdx < SkelComp->GetNumComponentSpaceTransforms())
+				{
+					const FVector PPos = SkelComp->GetBoneTransform(PelvisIdx, EvalCompToWorld).GetLocation();
+					if (!PPos.ContainsNaN() && FMath::IsFinite(PPos.X) && FMath::IsFinite(PPos.Y))
+					{
+						FP.PelvisXY = FVector2D(PPos.X, PPos.Y);
+						FP.bHasPelvis = true;
+					}
+				}
+			}
+			if (!FP.bHasPelvis && ValidVertCount > 0)
+			{
+				FVector2D SumXY = FVector2D::ZeroVector;
+				int32 CntXY = 0;
+				for (int32 i = 0; i < Geom.WorldPositions.Num(); ++i)
+				{
+					if (Geom.ValidSectionVertexMask.IsValidIndex(i) && !Geom.ValidSectionVertexMask[i]) continue;
+					const FVector& Cur = Geom.WorldPositions[i];
+					if (!Cur.ContainsNaN() && FMath::IsFinite(Cur.X) && FMath::IsFinite(Cur.Y))
+					{
+						SumXY += FVector2D(Cur.X, Cur.Y);
+						++CntXY;
+					}
+				}
+				if (CntXY > 0)
+				{
+					FP.PelvisXY = SumXY / static_cast<double>(CntXY);
+					FP.bHasPelvis = true;
+				}
+			}
 			if (Report.bUsedSkeletalFootBones && WeakSkelComp.IsValid())
 			{
 				const FTransform EvalCompToWorld = bApplyPhaseRootMotion ? RootMotionNewCompToWorld : SkelComp->GetComponentTransform();
@@ -920,26 +988,36 @@ namespace ADO_NS
 			PrevValidTimeSec = PlaybackTimeSec;
 		}
 
-		// Measure per-foot planted horizontal skate speed using actual elapsed phase Dt
+		// Measure per-foot planted horizontal skate speed using actual elapsed phase Dt.
+		// On standard in-place skeletal locomotion cycles (!bCompensateRootMotion && !bHasAnimBpRootMotion),
+		// planted feet sweep smoothly backward at the constant virtual treadmill velocity V_belt while the pelvis
+		// remains stationary; evaluate residual non-uniform slip ||V_k - V_belt|| so clean in-place walks pass
+		// while erratic foot skate, mid-stance pops, rigid whole-character sliding, and root-motion skate all fail!
+		struct FPlantedIntervalVel
+		{
+			int32 PhaseIndex = 0;
+			FVector2D VelCmPerSec = FVector2D::ZeroVector;
+		};
+		TArray<FPlantedIntervalVel> PlantedIntervals;
 		const double PlantBandZ = GlobalFloorRefZ + 3.0;
 		for (int32 p = 1; p < FootPhases.Num() && p < Report.PhaseSamples.Num(); ++p)
 		{
 			const float PhaseDt = Report.PhaseSamples[p].TimeSec - Report.PhaseSamples[p - 1].TimeSec;
 			if (PhaseDt <= 1e-4f) continue;
+			const double InvDt = 1.0 / static_cast<double>(PhaseDt);
 			const FFootPairPhase& PrevFP = FootPhases[p - 1];
 			const FFootPairPhase& CurFP = FootPhases[p];
-			float PhaseSlide = 0.0f;
 			if (Report.bUsedSkeletalFootBones)
 			{
 				if (PrevFP.bHasLeft && CurFP.bHasLeft && PrevFP.LeftPos.Z <= PlantBandZ && CurFP.LeftPos.Z <= PlantBandZ)
 				{
-					const double Dist = FVector2D::Distance(FVector2D(CurFP.LeftPos.X, CurFP.LeftPos.Y), FVector2D(PrevFP.LeftPos.X, PrevFP.LeftPos.Y));
-					PhaseSlide = FMath::Max(PhaseSlide, static_cast<float>(Dist / static_cast<double>(PhaseDt)));
+					const FVector2D V = (FVector2D(CurFP.LeftPos.X, CurFP.LeftPos.Y) - FVector2D(PrevFP.LeftPos.X, PrevFP.LeftPos.Y)) * InvDt;
+					PlantedIntervals.Add({ p, V });
 				}
 				if (PrevFP.bHasRight && CurFP.bHasRight && PrevFP.RightPos.Z <= PlantBandZ && CurFP.RightPos.Z <= PlantBandZ)
 				{
-					const double Dist = FVector2D::Distance(FVector2D(CurFP.RightPos.X, CurFP.RightPos.Y), FVector2D(PrevFP.RightPos.X, PrevFP.RightPos.Y));
-					PhaseSlide = FMath::Max(PhaseSlide, static_cast<float>(Dist / static_cast<double>(PhaseDt)));
+					const FVector2D V = (FVector2D(CurFP.RightPos.X, CurFP.RightPos.Y) - FVector2D(PrevFP.RightPos.X, PrevFP.RightPos.Y)) * InvDt;
+					PlantedIntervals.Add({ p, V });
 				}
 			}
 			else
@@ -958,27 +1036,111 @@ namespace ADO_NS
 					const double D11 = FVector2D::Distance(PrevPlanted[1], CurPlanted[1]);
 					const double D01 = FVector2D::Distance(PrevPlanted[0], CurPlanted[1]);
 					const double D10 = FVector2D::Distance(PrevPlanted[1], CurPlanted[0]);
-					const double BestPairMax = (D00 + D11 <= D01 + D10) ? FMath::Max(D00, D11) : FMath::Max(D01, D10);
-					PhaseSlide = static_cast<float>(BestPairMax / static_cast<double>(PhaseDt));
+					if (D00 + D11 <= D01 + D10)
+					{
+						PlantedIntervals.Add({ p, (CurPlanted[0] - PrevPlanted[0]) * InvDt });
+						PlantedIntervals.Add({ p, (CurPlanted[1] - PrevPlanted[1]) * InvDt });
+					}
+					else
+					{
+						PlantedIntervals.Add({ p, (CurPlanted[1] - PrevPlanted[0]) * InvDt });
+						PlantedIntervals.Add({ p, (CurPlanted[0] - PrevPlanted[1]) * InvDt });
+					}
 				}
 				else if (PrevPlanted.Num() >= 1 && CurPlanted.Num() >= 1)
 				{
 					double MinDist = DBL_MAX;
+					FVector2D BestDelta = FVector2D::ZeroVector;
 					for (const FVector2D& A : PrevPlanted)
 					{
 						for (const FVector2D& B : CurPlanted)
 						{
-							MinDist = FMath::Min(MinDist, FVector2D::Distance(A, B));
+							const double D = FVector2D::Distance(A, B);
+							if (D < MinDist)
+							{
+								MinDist = D;
+								BestDelta = B - A;
+							}
 						}
 					}
 					if (MinDist < DBL_MAX * 0.5)
 					{
-						PhaseSlide = static_cast<float>(MinDist / static_cast<double>(PhaseDt));
+						PlantedIntervals.Add({ p, BestDelta * InvDt });
 					}
 				}
 			}
-			Report.PhaseSamples[p].FootHorizontalSlideCmPerSec = PhaseSlide;
-			Report.PeakFootSlideCmPerSec = FMath::Max(Report.PeakFootSlideCmPerSec, PhaseSlide);
+		}
+
+		bool bApplyInPlaceTreadmillBelt = false;
+		FVector2D TreadmillBeltVel = FVector2D::ZeroVector;
+		// Require >= 3 planted intervals before fitting a virtual treadmill belt so a 2-sample pair
+		// (e.g. 0 cm/s + 85 cm/s skate) can never average to 42.5 cm/s and mask real foot skate!
+		if (SkelComp != nullptr && !bCompensateRootMotion && !bHasAnimBpRootMotion && PlantedIntervals.Num() >= 3)
+		{
+			TArray<double> VxList;
+			TArray<double> VyList;
+			TArray<double> PelvisVxList;
+			TArray<double> PelvisVyList;
+			VxList.Reserve(PlantedIntervals.Num());
+			VyList.Reserve(PlantedIntervals.Num());
+			PelvisVxList.Reserve(PlantedIntervals.Num());
+			PelvisVyList.Reserve(PlantedIntervals.Num());
+			for (const FPlantedIntervalVel& Iv : PlantedIntervals)
+			{
+				if (FMath::IsFinite(Iv.VelCmPerSec.X) && FMath::IsFinite(Iv.VelCmPerSec.Y))
+				{
+					VxList.Add(Iv.VelCmPerSec.X);
+					VyList.Add(Iv.VelCmPerSec.Y);
+					const int32 PIdx = Iv.PhaseIndex;
+					if (PIdx >= 1 && FootPhases.IsValidIndex(PIdx) && FootPhases.IsValidIndex(PIdx - 1) &&
+						FootPhases[PIdx].bHasPelvis && FootPhases[PIdx - 1].bHasPelvis &&
+						Report.PhaseSamples.IsValidIndex(PIdx) && Report.PhaseSamples.IsValidIndex(PIdx - 1))
+					{
+						const double IvDt = static_cast<double>(Report.PhaseSamples[PIdx].TimeSec - Report.PhaseSamples[PIdx - 1].TimeSec);
+						if (IvDt > 1e-4)
+						{
+							const FVector2D PVel = (FootPhases[PIdx].PelvisXY - FootPhases[PIdx - 1].PelvisXY) / IvDt;
+							if (FMath::IsFinite(PVel.X) && FMath::IsFinite(PVel.Y))
+							{
+								PelvisVxList.Add(PVel.X);
+								PelvisVyList.Add(PVel.Y);
+							}
+						}
+					}
+				}
+			}
+			if (VxList.Num() >= 3 && VyList.Num() >= 3)
+			{
+				auto ComputeMedian = [](TArray<double>& Vals) -> double
+				{
+					Vals.Sort();
+					const int32 N = Vals.Num();
+					return (N % 2 == 1) ? Vals[N / 2] : 0.5 * (Vals[N / 2 - 1] + Vals[N / 2]);
+				};
+				TreadmillBeltVel = FVector2D(ComputeMedian(VxList), ComputeMedian(VyList));
+
+				// Reject rigid whole-character sliding by measuring pelvis velocity across the EXACT same planted
+				// stance intervals (immune to half-clip slides or end-of-loop origin wraps).
+				FVector2D StancePelvisVel = FVector2D::ZeroVector;
+				if (PelvisVxList.Num() > 0 && PelvisVyList.Num() > 0)
+				{
+					StancePelvisVel = FVector2D(ComputeMedian(PelvisVxList), ComputeMedian(PelvisVyList));
+				}
+				const double BeltSq = TreadmillBeltVel.SizeSquared();
+				const bool bWholeCharacterSliding = (BeltSq > 1.0) && (FVector2D::DotProduct(TreadmillBeltVel, StancePelvisVel) > 0.5 * BeltSq);
+				bApplyInPlaceTreadmillBelt = !bWholeCharacterSliding;
+			}
+		}
+
+		for (const FPlantedIntervalVel& Iv : PlantedIntervals)
+		{
+			const FVector2D EffVel = bApplyInPlaceTreadmillBelt ? (Iv.VelCmPerSec - TreadmillBeltVel) : Iv.VelCmPerSec;
+			const float SlideSpeed = static_cast<float>(EffVel.Size());
+			if (Report.PhaseSamples.IsValidIndex(Iv.PhaseIndex))
+			{
+				Report.PhaseSamples[Iv.PhaseIndex].FootHorizontalSlideCmPerSec = FMath::Max(Report.PhaseSamples[Iv.PhaseIndex].FootHorizontalSlideCmPerSec, SlideSpeed);
+			}
+			Report.PeakFootSlideCmPerSec = FMath::Max(Report.PeakFootSlideCmPerSec, SlideSpeed);
 		}
 
 		// SkelComp animation state is restored cleanly via ON_SCOPE_EXIT above.
@@ -1001,13 +1163,18 @@ namespace ADO_NS
 			Canvas.Init(FColor(18, 20, 24, 255), W * H);
 			DrawBitmapText(
 				Canvas, W, H,
-				FString::Printf(TEXT("LOCOMOTION/VAT: %s | DISP=%.2fCM JUMP=%.1fMM SLIDE=%.1fCM/S"),
-					Report.bPassed ? TEXT("PASS") : *Report.FailureCode,
-					Report.PeakMeanDisplacementCm, Report.PeakVertexJumpMm, Report.PeakFootSlideCmPerSec),
-				12, 12, Report.bPassed ? FColor(60, 220, 110, 255) : FColor(245, 70, 70, 255), 2);
+				FString::Printf(TEXT("LOCOMOTION/VAT: %s"),
+					Report.bPassed ? TEXT("PASS") : *Report.FailureCode),
+				12, 8, Report.bPassed ? FColor(60, 220, 110, 255) : FColor(245, 70, 70, 255), 2);
+			DrawBitmapText(
+				Canvas, W, H,
+				FString::Printf(TEXT("DISP=%.2fCM | JUMP=%.1fMM | SLIDE=%.1fCM/S%s"),
+					Report.PeakMeanDisplacementCm, Report.PeakVertexJumpMm, Report.PeakFootSlideCmPerSec,
+					bApplyInPlaceTreadmillBelt ? TEXT(" (TREADMILL RESIDUAL)") : TEXT("")),
+				12, 30, FColor(205, 215, 230, 255), 1);
 
 			// Plot phase jump bars
-			const int32 PlotX0 = 24, PlotY0 = 56, PlotW = W - 48, PlotH = 136;
+			const int32 PlotX0 = 24, PlotY0 = 48, PlotW = W - 48, PlotH = 148;
 			DrawRectOutline(Canvas, W, H, PlotX0, PlotY0, PlotX0 + PlotW, PlotY0 + PlotH, FColor(70, 75, 85, 255), 1);
 			const float MaxScale = FMath::Max(MaxAllowedJumpMm * 1.25f, Report.PeakVertexJumpMm * 1.1f);
 			const int32 N = Report.PhaseSamples.Num();

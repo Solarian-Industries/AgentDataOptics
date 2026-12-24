@@ -5750,4 +5750,385 @@ bool FADO_FullBugHuntWave1And2RegressionsTest::RunTest(const FString& Parameters
 	return true;
 }
 
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+	FADORealAssetFixesChildActorsTreadmillTest,
+	"AgentDataOptics.RealAssetFixes.ChildActorsTreadmillAndNotifies",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FADORealAssetFixesChildActorsTreadmillTest::RunTest(const FString& Parameters)
+{
+	FPreviewScene::ConstructionValues CV;
+	CV.SetTransactional(false);
+	CV.SetCreatePhysicsScene(false);
+	FPreviewScene Scene(CV);
+	UWorld* World = Scene.GetWorld();
+	TestNotNull(TEXT("Preview world valid"), World);
+	if (!World) return false;
+
+	UAgentDataOpticsSubsystem* Sub = GEditor ? GEditor->GetEditorSubsystem<UAgentDataOpticsSubsystem>() : nullptr;
+	TestNotNull(TEXT("AgentDataOpticsSubsystem available"), Sub);
+	if (!Sub) return false;
+
+	// 1. Attached child actors (standard modular armor/weapon pattern) must be discovered by
+	//    CollectActorHierarchyPrimitiveComponents, MultiComponent, LumenLookdev, and ContourSymmetry,
+	//    while hidden child actors remain excluded.
+	{
+		AActor* ParentActor = World->SpawnActor<AActor>();
+		UDynamicMeshComponent* BodyComp = ADOTestHelpers::AttachCylinder(ParentActor, TEXT("BodyRoot"), 14.0, 0.0, 140.0, true);
+
+		AActor* ChildArmorActor = World->SpawnActor<AActor>();
+		UDynamicMeshComponent* ArmorComp = ADOTestHelpers::AttachCylinder(ChildArmorActor, TEXT("ArmorChild"), 16.5, 40.0, 120.0, true);
+		ChildArmorActor->AttachToActor(ParentActor, FAttachmentTransformRules::KeepRelativeTransform);
+		ChildArmorActor->SetActorRelativeLocation(FVector(0.0, -5.0, 0.0));
+
+		AActor* HiddenChildActor = World->SpawnActor<AActor>();
+		ADOTestHelpers::AttachCylinder(HiddenChildActor, TEXT("HiddenChild"), 18.0, 0.0, 140.0, true);
+		HiddenChildActor->AttachToActor(ParentActor, FAttachmentTransformRules::KeepRelativeTransform);
+		HiddenChildActor->SetActorHiddenInGame(true);
+
+		TArray<UPrimitiveComponent*> HierarchyPrims;
+		ADO_NS::CollectActorHierarchyPrimitiveComponents(ParentActor, HierarchyPrims, /*bIncludeAttachedChildActors=*/true);
+		TestEqual(TEXT("CollectActorHierarchyPrimitiveComponents finds parent + visible child (skips hidden child)"), HierarchyPrims.Num(), 2);
+		TestTrue(TEXT("Hierarchy includes BodyRoot"), HierarchyPrims.Contains(BodyComp));
+		TestTrue(TEXT("Hierarchy includes ArmorChild"), HierarchyPrims.Contains(ArmorComp));
+
+		const FADOActorMultiComponentReport MultiRep = Sub->RunActorMultiComponentDataOptics(ParentActor, 128, true);
+		TestEqual(TEXT("MultiComponent finds 2 visible components across attached child actor"), MultiRep.VisibleComponentCount, 2);
+		TestEqual(TEXT("MultiComponent evaluates full 8-angle sweep on attached child actor hierarchy"), MultiRep.EvaluatedViewCount, 8);
+
+		const FADOLumenLookdevReport LookRep = Sub->RunLumenLookdevDataOptics(ParentActor, 128);
+		TestEqual(TEXT("LumenLookdev evaluates 4 views across attached child actor hierarchy"), LookRep.EvaluatedViewCount, 4);
+		TestTrue(TEXT("LumenLookdev captures foreground pixels"), LookRep.ForegroundPixelCount > 0);
+
+		const FADOContourAndSymmetryReport ContRep = Sub->RunContourAndSymmetryDataOptics(ParentActor, 128);
+		TestTrue(TEXT("ContourAndSymmetry evaluates attached child actor hierarchy height > 100cm"), ContRep.TotalHeightCm > 100.0f);
+
+		// Verify ClassifyComponentLayerRank uses owner actor label ONLY for attached child actors
+		// (never letting a root multi-component actor name like "BP_ArmorKnight" or "BP_FemaleBody" invert ranks!)
+		AActor* GenericArmorChild = World->SpawnActor<AActor>();
+		GenericArmorChild->SetActorLabel(TEXT("Modular_ChestArmor_Child"));
+		UStaticMeshComponent* GenericSmc = NewObject<UStaticMeshComponent>(GenericArmorChild, TEXT("StaticMeshComponent0"));
+		GenericArmorChild->SetRootComponent(GenericSmc);
+		GenericSmc->RegisterComponent();
+		GenericArmorChild->AttachToActor(ParentActor, FAttachmentTransformRules::KeepRelativeTransform);
+		TestEqual(TEXT("Generic StaticMeshComponent0 on attached child actor labeled Armor classifies as rank 3"),
+			ADO_NS::ClassifyComponentLayerRank(GenericSmc), 3);
+
+		// Negative regression: root actor labeled "BP_ArmorKnight" must NOT promote base CharacterMesh0 to rank 3!
+		AActor* RootKnight = World->SpawnActor<AActor>();
+		RootKnight->SetActorLabel(TEXT("BP_ArmorKnight"));
+		UStaticMeshComponent* BaseCharMesh = NewObject<UStaticMeshComponent>(RootKnight, TEXT("CharacterMesh0"));
+		RootKnight->SetRootComponent(BaseCharMesh);
+		BaseCharMesh->RegisterComponent();
+		TestEqual(TEXT("CharacterMesh0 on root actor BP_ArmorKnight stays rank 0 (never inverted to armor)"),
+			ADO_NS::ClassifyComponentLayerRank(BaseCharMesh), 0);
+
+		// Negative regression: LeaderPoseComponent garment on root actor labeled "BP_FemaleBody" must stay rank 2 (not demoted to 0!)
+		AActor* RootBodyActor = World->SpawnActor<AActor>();
+		RootBodyActor->SetActorLabel(TEXT("BP_FemaleBody"));
+		USkeletalMeshComponent* RootSkelLeader = NewObject<USkeletalMeshComponent>(RootBodyActor, TEXT("CharacterMesh0"));
+		RootBodyActor->SetRootComponent(RootSkelLeader);
+		RootSkelLeader->RegisterComponent();
+		USkeletalMeshComponent* GenericFollower = NewObject<USkeletalMeshComponent>(RootBodyActor, TEXT("Slot01"));
+		GenericFollower->SetLeaderPoseComponent(RootSkelLeader);
+		GenericFollower->SetupAttachment(RootSkelLeader);
+		GenericFollower->RegisterComponent();
+		TestEqual(TEXT("Generic LeaderPoseComponent follower on root actor BP_FemaleBody stays rank 2"),
+			ADO_NS::ClassifyComponentLayerRank(GenericFollower), 2);
+	}
+
+	// 2. LocomotionVat: in-place treadmill walk passes residual slip, while erratic foot skate AND
+	//    rigid whole-character sliding fail FOOT_SKATE_SLIP; bSuppressNotifyEventDispatch is cleanly restored.
+	{
+		const TArray<ADOPoseTestHelpers::FBoneDef> WalkBones = {
+			{ TEXT("root"),   INDEX_NONE, FTransform::Identity },
+			{ TEXT("pelvis"), 0,          FTransform(FVector(0.0, 0.0, 90.0)) },
+			{ TEXT("foot_l"), 0,          FTransform(FVector(-10.0, 0.0, 0.0)) },
+			{ TEXT("foot_r"), 0,          FTransform(FVector(10.0, 0.0, 0.0)) },
+		};
+		TStrongObjectPtr<USkeletalMesh> WalkMesh(ADOPoseTestHelpers::BuildSkeletonOnlyMesh(TEXT("ADO_RA_WalkSkel"), WalkBones, 1));
+
+		auto BuildWalkAnim = [&](const TCHAR* AnimName, TFunctionRef<void(float Alpha, FVector3f& OutPelvis, FVector3f& OutFootL, FVector3f& OutFootR)> EvalFn) -> TStrongObjectPtr<UAnimSequence>
+		{
+			TStrongObjectPtr<UAnimSequence> Seq(NewObject<UAnimSequence>(GetTransientPackage(),
+				MakeUniqueObjectName(GetTransientPackage(), UAnimSequence::StaticClass(), FName(AnimName)), RF_Transient));
+			Seq->SetSkeleton(WalkMesh->GetSkeleton());
+			Seq->BoneCompressionSettings = FAnimationUtils::GetDefaultAnimationBoneCompressionSettings();
+			Seq->CurveCompressionSettings = FAnimationUtils::GetDefaultAnimationCurveCompressionSettings();
+			Seq->VariableFrameStrippingSettings = FAnimationUtils::GetDefaultVariableFrameStrippingSettings();
+			IAnimationDataController& Ctrl = Seq->GetController();
+			Ctrl.OpenBracket(FText::FromString(AnimName), false);
+			Ctrl.InitializeModel();
+			Ctrl.SetFrameRate(FFrameRate(30, 1), false);
+			Ctrl.SetNumberOfFrames(FFrameNumber(30), false); // 1.0s clip
+			const FName TrackNames[4] = { TEXT("root"), TEXT("pelvis"), TEXT("foot_l"), TEXT("foot_r") };
+			for (const FName& TN : TrackNames) Ctrl.AddBoneCurve(TN, false);
+			TArray<FVector3f> RootP, PelvP, FLP, FRP;
+			TArray<FQuat4f> Rots;
+			TArray<FVector3f> Scls;
+			for (int32 f = 0; f <= 30; ++f)
+			{
+				const float Alpha = static_cast<float>(f) / 30.0f;
+				FVector3f PPos(0.0f, 0.0f, 90.0f), LPos(-10.0f, 0.0f, 0.0f), RPos(10.0f, 0.0f, 0.0f);
+				EvalFn(Alpha, PPos, LPos, RPos);
+				// Give root a smooth half-sine vertical bounce (nonzero at Alpha=0.5 too!) so BuildSkeletonOnlyMesh vertices have > 0.5cm displacement even on 3-phase sweeps
+				RootP.Add(FVector3f(0.0f, 0.0f, 3.0f * FMath::Sin(Alpha * PI)));
+				PelvP.Add(PPos);
+				FLP.Add(LPos);
+				FRP.Add(RPos);
+				Rots.Add(FQuat4f::Identity);
+				Scls.Add(FVector3f::OneVector);
+			}
+			Ctrl.SetBoneTrackKeys(TEXT("root"), RootP, Rots, Scls, false);
+			Ctrl.SetBoneTrackKeys(TEXT("pelvis"), PelvP, Rots, Scls, false);
+			Ctrl.SetBoneTrackKeys(TEXT("foot_l"), FLP, Rots, Scls, false);
+			Ctrl.SetBoneTrackKeys(TEXT("foot_r"), FRP, Rots, Scls, false);
+			Ctrl.NotifyPopulated();
+			Ctrl.CloseBracket(false);
+			FAssetCompilingManager::Get().FinishAllCompilation();
+			return Seq;
+		};
+
+		// Clip A: Clean constant-velocity in-place treadmill walk (V_belt = (0, -150 cm/s)) while pelvis stays stationary
+		TStrongObjectPtr<UAnimSequence> CleanTreadmillAnim = BuildWalkAnim(TEXT("ADO_RA_CleanTreadmill"),
+			[](float Alpha, FVector3f& OutPelvis, FVector3f& OutFootL, FVector3f& OutFootR)
+			{
+				OutPelvis = FVector3f(0.0f, 0.0f, 90.0f);
+				// First half: Left planted sweeping smoothly at -150 cm/s, Right lifted (Z=18cm);
+				// Second half: Right planted sweeping smoothly at -150 cm/s, Left lifted (Z=18cm).
+				if (Alpha <= 0.5f)
+				{
+					OutFootL = FVector3f(-10.0f, 37.5f - 150.0f * Alpha, 0.0f);
+					OutFootR = FVector3f(10.0f, -37.5f + 150.0f * Alpha, 18.0f);
+				}
+				else
+				{
+					const float A2 = Alpha - 0.5f;
+					OutFootL = FVector3f(-10.0f, -37.5f + 150.0f * A2, 18.0f);
+					OutFootR = FVector3f(10.0f, 37.5f - 150.0f * A2, 0.0f);
+				}
+			});
+
+		// Clip B: Erratic in-place foot skate (planted foot oscillates +120 cm/s then -120 cm/s laterally)
+		TStrongObjectPtr<UAnimSequence> ErraticSkateAnim = BuildWalkAnim(TEXT("ADO_RA_ErraticSkate"),
+			[](float Alpha, FVector3f& OutPelvis, FVector3f& OutFootL, FVector3f& OutFootR)
+			{
+				OutPelvis = FVector3f(0.0f, 0.0f, 90.0f);
+				const float SawX = (Alpha <= 0.5f) ? (120.0f * Alpha) : (60.0f - 120.0f * (Alpha - 0.5f));
+				OutFootL = FVector3f(-10.0f + SawX, 0.0f, 0.0f);
+				OutFootR = FVector3f(10.0f - SawX, 0.0f, 0.0f);
+			});
+
+		// Clip C: Rigid whole-character sliding without bEnableRootMotion (pelvis AND planted feet move together at +120 cm/s)
+		TStrongObjectPtr<UAnimSequence> RigidSlideAnim = BuildWalkAnim(TEXT("ADO_RA_RigidSlide"),
+			[](float Alpha, FVector3f& OutPelvis, FVector3f& OutFootL, FVector3f& OutFootR)
+			{
+				const float SlideY = 120.0f * Alpha;
+				OutPelvis = FVector3f(0.0f, SlideY, 90.0f);
+				OutFootL = FVector3f(-10.0f, SlideY, 0.0f);
+				OutFootR = FVector3f(10.0f, SlideY, 0.0f);
+			});
+
+		AActor* WalkActor = World->SpawnActor<AActor>();
+		USkeletalMeshComponent* WalkComp = NewObject<USkeletalMeshComponent>(WalkActor, TEXT("WalkChar"));
+		WalkComp->SetSkeletalMesh(WalkMesh.Get());
+		WalkComp->bSuppressNotifyEventDispatch = false;
+		WalkActor->SetRootComponent(WalkComp);
+		WalkComp->RegisterComponent();
+
+		const FString TreadmillPng = FPaths::Combine(FPaths::ProjectSavedDir(), TEXT("AgentDataOpticsTests/loco_treadmill.png"));
+		ADOTestHelpers::CleanTestFile(TreadmillPng);
+		ON_SCOPE_EXIT { ADOTestHelpers::CleanTestFile(TreadmillPng); };
+
+		const FADOLocomotionVatReport CleanRep = Sub->RunLocomotionVatDataOptics(
+			WalkComp, CleanTreadmillAnim.Get(), 9, 1.0f, 0.5f, 200.0f, 45.0f, TreadmillPng);
+		TestTrue(FString::Printf(TEXT("Clean constant-velocity in-place treadmill walk PASSES (slide=%.1f, %s)"),
+			CleanRep.PeakFootSlideCmPerSec, *CleanRep.SummaryLog),
+			CleanRep.bPassed && CleanRep.PeakFootSlideCmPerSec < 5.0f);
+		TestFalse(TEXT("bSuppressNotifyEventDispatch restored to false after RunLocomotionVatDataOptics"),
+			static_cast<bool>(WalkComp->bSuppressNotifyEventDispatch));
+
+		const FADOLocomotionVatReport ErraticRep = Sub->RunLocomotionVatDataOptics(
+			WalkComp, ErraticSkateAnim.Get(), 9, 1.0f, 0.5f, 200.0f, 45.0f);
+		TestFalse(FString::Printf(TEXT("Erratic oscillating foot skate FAILS (slide=%.1f, %s)"),
+			ErraticRep.PeakFootSlideCmPerSec, *ErraticRep.SummaryLog),
+			ErraticRep.bPassed);
+		TestEqual(TEXT("Erratic foot skate failure code is FOOT_SKATE_SLIP"), ErraticRep.FailureCode, FString(TEXT("FOOT_SKATE_SLIP")));
+		TestTrue(TEXT("Erratic foot skate residual > 80 cm/s"), ErraticRep.PeakFootSlideCmPerSec > 80.0f);
+
+		const FADOLocomotionVatReport RigidRep = Sub->RunLocomotionVatDataOptics(
+			WalkComp, RigidSlideAnim.Get(), 9, 1.0f, 0.5f, 200.0f, 45.0f);
+		TestFalse(FString::Printf(TEXT("Rigid statue sliding without bEnableRootMotion FAILS (slide=%.1f, %s)"),
+			RigidRep.PeakFootSlideCmPerSec, *RigidRep.SummaryLog),
+			RigidRep.bPassed);
+		TestEqual(TEXT("Rigid statue slide failure code is FOOT_SKATE_SLIP"), RigidRep.FailureCode, FString(TEXT("FOOT_SKATE_SLIP")));
+		TestTrue(TEXT("Rigid statue slide reports >= 100 cm/s"), RigidRep.PeakFootSlideCmPerSec >= 100.0f);
+
+		// Verify RunAnimationDataOptics restores bSuppressNotifyEventDispatch cleanly as well
+		Sub->RunAnimationDataOptics(WalkComp, CleanTreadmillAnim.Get(), NAME_None, 45.0f, 3, 0.0f, -1.0f, false, TEXT(""));
+		TestFalse(TEXT("bSuppressNotifyEventDispatch restored to false after RunAnimationDataOptics"),
+			static_cast<bool>(WalkComp->bSuppressNotifyEventDispatch));
+
+		// Negative regression: rig with pinned origin "root" and non-standard "cog" bone sliding rigidly (no named pelvis)
+		// must fall back to skinned vertex centroid (never binding PelvisBone="root"!) and FAIL FOOT_SKATE_SLIP!
+		{
+			USkeleton* CogSkel = NewObject<USkeleton>(GetTransientPackage(),
+				MakeUniqueObjectName(GetTransientPackage(), USkeleton::StaticClass(), TEXT("ADO_RA_CogSkel_Skel")), RF_Transient);
+			{
+				FReferenceSkeletonModifier Mod(CogSkel);
+				Mod.Add(FMeshBoneInfo(TEXT("root"),   TEXT("root"),   INDEX_NONE), FTransform::Identity);
+				Mod.Add(FMeshBoneInfo(TEXT("cog"),    TEXT("cog"),    0),          FTransform(FVector(0.0, 0.0, 90.0)));
+				Mod.Add(FMeshBoneInfo(TEXT("foot_l"), TEXT("foot_l"), 1),          FTransform(FVector(-10.0, 0.0, -90.0)));
+				Mod.Add(FMeshBoneInfo(TEXT("foot_r"), TEXT("foot_r"), 1),          FTransform(FVector(10.0, 0.0, -90.0)));
+			}
+			TStrongObjectPtr<USkeletalMesh> CogMesh(NewObject<USkeletalMesh>(GetTransientPackage(),
+				MakeUniqueObjectName(GetTransientPackage(), USkeletalMesh::StaticClass(), TEXT("ADO_RA_CogSkel")), RF_Transient));
+			CogMesh->SetSkeleton(CogSkel);
+			CogMesh->GetRefSkeleton() = CogSkel->GetReferenceSkeleton();
+			CogMesh->CalculateInvRefMatrices();
+			CogMesh->GetMaterials().Add(FSkeletalMaterial(UMaterial::GetDefaultMaterial(MD_Surface), true, false, TEXT("Default"), TEXT("Default")));
+			CogMesh->AddLODInfo();
+			if (FSkeletalMeshModel* ImpModel = CogMesh->GetImportedModel(); ImpModel && ImpModel->LODModels.Num() == 0)
+			{
+				ImpModel->LODModels.Add(new FSkeletalMeshLODModel());
+			}
+			FMeshDescription CogMD;
+			FSkeletalMeshAttributes CogAttrs(CogMD);
+			CogAttrs.Register();
+			{
+				const FReferenceSkeleton& Ref = CogMesh->GetRefSkeleton();
+				auto BNames = CogAttrs.GetBoneNames();
+				auto BParents = CogAttrs.GetBoneParentIndices();
+				auto BPoses = CogAttrs.GetBonePoses();
+				for (int32 b = 0; b < Ref.GetRawBoneNum(); ++b)
+				{
+					const FBoneID BID = CogAttrs.CreateBone();
+					BNames[BID] = Ref.GetBoneName(b);
+					BParents[BID] = Ref.GetRawParentIndex(b);
+					BPoses[BID] = Ref.GetRawRefBonePose()[b];
+				}
+			}
+			const FPolygonGroupID PG = CogMD.CreatePolygonGroup();
+			CogAttrs.GetPolygonGroupMaterialSlotNames()[PG] = TEXT("Default");
+			auto VPos = CogMD.GetVertexPositions();
+			auto VSW = CogAttrs.GetVertexSkinWeights();
+			auto INorm = CogMD.VertexInstanceAttributes().GetAttributesRef<FVector3f>(MeshAttribute::VertexInstance::Normal);
+			auto IUV = CogAttrs.GetVertexInstanceUVs();
+			IUV.SetNumChannels(1);
+			// Skin mesh triangle strictly to bone 1 ("cog"), leaving bone 0 ("root") pinned at origin!
+			const UE::AnimationCore::FBoneWeights CogWeight = UE::AnimationCore::FBoneWeights::Create({ UE::AnimationCore::FBoneWeight(1, 1.0f) });
+			const FVertexID V0 = CogMD.CreateVertex(), V1 = CogMD.CreateVertex(), V2 = CogMD.CreateVertex();
+			VPos[V0] = FVector3f(-10.0f, 0.0f, 80.0f); VSW.Set(V0, CogWeight);
+			VPos[V1] = FVector3f(10.0f, 0.0f, 80.0f);  VSW.Set(V1, CogWeight);
+			VPos[V2] = FVector3f(0.0f, 0.0f, 110.0f);  VSW.Set(V2, CogWeight);
+			auto MkVi = [&](FVertexID V)
+			{
+				const FVertexInstanceID Vi = CogMD.CreateVertexInstance(V);
+				INorm[Vi] = FVector3f(0.0f, 1.0f, 0.0f);
+				IUV.Set(Vi, 0, FVector2f(0.5f, 0.5f));
+				return Vi;
+			};
+			CogMD.CreateTriangle(PG, { MkVi(V0), MkVi(V1), MkVi(V2) });
+			CogMesh->CreateMeshDescription(0, MoveTemp(CogMD));
+			CogMesh->CommitMeshDescription(0);
+			CogMesh->Build();
+			FAssetCompilingManager::Get().FinishAllCompilation();
+
+			TStrongObjectPtr<UAnimSequence> CogRigidSlide(NewObject<UAnimSequence>(GetTransientPackage(),
+				MakeUniqueObjectName(GetTransientPackage(), UAnimSequence::StaticClass(), TEXT("ADO_RA_CogRigidSlide")), RF_Transient));
+			CogRigidSlide->SetSkeleton(CogMesh->GetSkeleton());
+			CogRigidSlide->BoneCompressionSettings = FAnimationUtils::GetDefaultAnimationBoneCompressionSettings();
+			CogRigidSlide->CurveCompressionSettings = FAnimationUtils::GetDefaultAnimationCurveCompressionSettings();
+			CogRigidSlide->VariableFrameStrippingSettings = FAnimationUtils::GetDefaultVariableFrameStrippingSettings();
+			{
+				IAnimationDataController& Ctrl = CogRigidSlide->GetController();
+				Ctrl.OpenBracket(FText::FromString(TEXT("ADO_RA_InitCogRigidSlide")), false);
+				Ctrl.InitializeModel();
+				Ctrl.SetFrameRate(FFrameRate(30, 1), false);
+				Ctrl.SetNumberOfFrames(FFrameNumber(30), false);
+				for (const FName& TN : { FName(TEXT("root")), FName(TEXT("cog")), FName(TEXT("foot_l")), FName(TEXT("foot_r")) })
+				{
+					Ctrl.AddBoneCurve(TN, false);
+				}
+				TArray<FVector3f> RootP, CogP, FLP, FRP;
+				TArray<FQuat4f> Rots;
+				TArray<FVector3f> Scls;
+				for (int32 f = 0; f <= 30; ++f)
+				{
+					const float Alpha = static_cast<float>(f) / 30.0f;
+					// Root stays pinned at (0,0,0) while cog & feet slide rigidly at +120 cm/s!
+					RootP.Add(FVector3f::ZeroVector);
+					CogP.Add(FVector3f(0.0f, 120.0f * Alpha, 90.0f));
+					FLP.Add(FVector3f(-10.0f, 0.0f, -90.0f));
+					FRP.Add(FVector3f(10.0f, 0.0f, -90.0f));
+					Rots.Add(FQuat4f::Identity);
+					Scls.Add(FVector3f::OneVector);
+				}
+				Ctrl.SetBoneTrackKeys(TEXT("root"), RootP, Rots, Scls, false);
+				Ctrl.SetBoneTrackKeys(TEXT("cog"), CogP, Rots, Scls, false);
+				Ctrl.SetBoneTrackKeys(TEXT("foot_l"), FLP, Rots, Scls, false);
+				Ctrl.SetBoneTrackKeys(TEXT("foot_r"), FRP, Rots, Scls, false);
+				Ctrl.NotifyPopulated();
+				Ctrl.CloseBracket(false);
+				FAssetCompilingManager::Get().FinishAllCompilation();
+			}
+
+			AActor* CogActor = World->SpawnActor<AActor>();
+			USkeletalMeshComponent* CogComp = NewObject<USkeletalMeshComponent>(CogActor, TEXT("CogChar"));
+			CogComp->SetSkeletalMesh(CogMesh.Get());
+			CogActor->SetRootComponent(CogComp);
+			CogComp->RegisterComponent();
+
+			const FADOLocomotionVatReport CogRep = Sub->RunLocomotionVatDataOptics(
+				CogComp, CogRigidSlide.Get(), 9, 1.0f, 0.5f, 200.0f, 45.0f);
+			TestFalse(FString::Printf(TEXT("Pinned-root non-standard-cog rigid slide FAILS FOOT_SKATE_SLIP (slide=%.1f, %s)"),
+				CogRep.PeakFootSlideCmPerSec, *CogRep.SummaryLog), CogRep.bPassed);
+			TestEqual(TEXT("Pinned-root cog rigid slide failure code is FOOT_SKATE_SLIP"), CogRep.FailureCode, FString(TEXT("FOOT_SKATE_SLIP")));
+			TestTrue(TEXT("Pinned-root cog rigid slide reports >= 100 cm/s"), CogRep.PeakFootSlideCmPerSec >= 100.0f);
+		}
+
+		// Negative regression: 2-sample overfitting guard: 3 phases (2 intervals: 0 cm/s then 85 cm/s) must NOT halve to 42.5 cm/s!
+		TStrongObjectPtr<UAnimSequence> TwoIntervalSkate = BuildWalkAnim(TEXT("ADO_RA_TwoIntervalSkate"),
+			[](float Alpha, FVector3f& OutPelvis, FVector3f& OutFootL, FVector3f& OutFootR)
+			{
+				OutPelvis = FVector3f(0.0f, 0.0f, 90.0f);
+				const float SkateY = (Alpha <= 0.5f) ? 0.0f : (85.0f * (Alpha - 0.5f));
+				OutFootL = FVector3f(-10.0f, SkateY, 0.0f);
+				OutFootR = FVector3f(10.0f, 0.0f, 18.0f);
+			});
+		const FADOLocomotionVatReport TwoIvRep = Sub->RunLocomotionVatDataOptics(
+			WalkComp, TwoIntervalSkate.Get(), 3, 1.0f, 0.5f, 200.0f, 45.0f);
+		TestFalse(FString::Printf(TEXT("2-interval skate (0 then 85 cm/s) must NOT overfit median to 42.5 cm/s (slide=%.1f)"), TwoIvRep.PeakFootSlideCmPerSec),
+			TwoIvRep.bPassed);
+		TestEqual(TEXT("2-interval skate failure code is FOOT_SKATE_SLIP"), TwoIvRep.FailureCode, FString(TEXT("FOOT_SKATE_SLIP")));
+		TestTrue(TEXT("2-interval skate reports >= 75 cm/s"), TwoIvRep.PeakFootSlideCmPerSec >= 75.0f);
+	}
+
+	// 3. EvaluateBaseColorAndHdrOptics detects vertical neutral-grey grid steps (not just horizontal x+1 steps)
+	{
+		const int32 W = 64;
+		const int32 H = 64;
+		TArray<FLinearColor> BaseCol;
+		TArray<FLinearColor> HdrCol;
+		TArray<bool> IsFg;
+		BaseCol.SetNum(W * H);
+		HdrCol.Init(FLinearColor(0.25f, 0.25f, 0.25f, 1.0f), W * H);
+		IsFg.Init(true, W * H);
+		for (int32 y = 0; y < H; ++y)
+		{
+			// Horizontal neutral-grey bands every 16 px (0 horizontal steps, only vertical y->y+1 steps!)
+			const float V = ((y / 16) % 2 == 0) ? 0.16f : 0.36f;
+			for (int32 x = 0; x < W; ++x)
+			{
+				BaseCol[y * W + x] = FLinearColor(V, V, V, 1.0f);
+			}
+		}
+		const ADO_NS::FBaseColorStats VertStats = ADO_NS::EvaluateBaseColorAndHdrOptics(BaseCol, HdrCol, IsFg, W, H, nullptr);
+		TestTrue(FString::Printf(TEXT("Vertical neutral-grey grid bands produce non-zero CheckerboardScore (%.3f)"), VertStats.CheckerboardScore),
+			VertStats.CheckerboardScore > 0.42f && VertStats.bFallbackDetected);
+	}
+
+	return true;
+}
+
 #endif // WITH_DEV_AUTOMATION_TESTS
