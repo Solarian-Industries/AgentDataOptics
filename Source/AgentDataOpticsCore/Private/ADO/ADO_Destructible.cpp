@@ -100,6 +100,7 @@ namespace ADO_NS
 					bInspectedInternalFlags = true;
 					for (int32 f = 0; f < NumFaces; ++f)
 					{
+						if (ColData->Visible.IsValidIndex(f) && !ColData->Visible[f]) continue;
 						if (ColData->Internal[f])
 						{
 							InternalMatSlots.Add(ColData->MaterialID[f]);
@@ -179,6 +180,9 @@ namespace ADO_NS
 		const FVector CamLoc = Center + FVector(Dist * 0.55, Dist * 0.85, Span * 0.35);
 		const FRotator CamRot = (Center - CamLoc).Rotation();
 
+		TWeakObjectPtr<UGeometryCollectionComponent> WeakGCComp(GCComp);
+		TWeakObjectPtr<UWorld> WeakEvalWorld(EvalWorld);
+
 		// UE 5.9 UGeometryCollectionComponent renders RootProxy & intact/broken meshes through
 		// UGeometryCollectionISMPoolRenderer -> UISMPoolComponent -> UInstancedStaticMeshComponents (or AISMPoolActor).
 		// Include only GCComp, its attached children, and UInstancedStaticMeshComponents belonging to GCComp's ISMPool
@@ -186,9 +190,12 @@ namespace ADO_NS
 		auto CollectGcRenderComponents = [&]() -> TArray<UPrimitiveComponent*>
 		{
 			TArray<UPrimitiveComponent*> Comps;
-			Comps.Add(GCComp);
+			UGeometryCollectionComponent* LiveGC = WeakGCComp.Get();
+			UWorld* LiveWorld = WeakEvalWorld.Get();
+			if (!IsValid(LiveGC)) return Comps;
+			Comps.Add(LiveGC);
 			TArray<USceneComponent*> AttachedChildren;
-			GCComp->GetChildrenComponents(true, AttachedChildren);
+			LiveGC->GetChildrenComponents(true, AttachedChildren);
 			for (USceneComponent* Child : AttachedChildren)
 			{
 				if (UPrimitiveComponent* Prim = Cast<UPrimitiveComponent>(Child))
@@ -196,29 +203,29 @@ namespace ADO_NS
 					Comps.AddUnique(Prim);
 				}
 			}
-			UObject* CustomRendererObj = Cast<UObject>(GCComp->GetCustomRenderer());
-			if (AActor* Owner = GCComp->GetOwner())
+			UObject* CustomRendererObj = Cast<UObject>(LiveGC->GetCustomRenderer());
+			if (AActor* Owner = LiveGC->GetOwner())
 			{
 				TInlineComponentArray<UInstancedStaticMeshComponent*> OwnerIsms(Owner);
 				for (UInstancedStaticMeshComponent* Ism : OwnerIsms)
 				{
 					if (!Ism || !Ism->IsVisible()) continue;
-					if (Ism->IsIn(GCComp) || (CustomRendererObj && Ism->IsIn(CustomRendererObj)))
+					if (Ism->IsIn(LiveGC) || (CustomRendererObj && Ism->IsIn(CustomRendererObj)))
 					{
 						Comps.AddUnique(Ism);
 					}
 				}
 			}
-			if (EvalWorld)
+			if (IsValid(LiveWorld))
 			{
 				// UE 5.9 UGeometryCollectionISMPoolRenderer hosts game-world ISMCs on a per-level AISMPoolActor.
 				// Include visible UInstancedStaticMeshComponents from ISMPool actors in GCComp's level;
 				// restrict broader GeometryCollection actor match to isolated TransientScene.
-				ULevel* CompLevel = GCComp->GetComponentLevel();
-				for (TActorIterator<AActor> It(EvalWorld); It; ++It)
+				ULevel* CompLevel = LiveGC->GetComponentLevel();
+				for (TActorIterator<AActor> It(LiveWorld); It; ++It)
 				{
 					AActor* Act = *It;
-					if (!Act || Act == GCComp->GetOwner()) continue;
+					if (!Act || Act == LiveGC->GetOwner()) continue;
 					const FString ClsName = Act->GetClass()->GetName();
 					const bool bIsIsmPool = ClsName.Contains(TEXT("ISMPool")) && (!CompLevel || Act->GetLevel() == CompLevel);
 					const bool bIsTransientGc = TransientScene.IsValid() && ClsName.Contains(TEXT("GeometryCollection"));
@@ -251,9 +258,15 @@ namespace ADO_NS
 			const bool bPrevTickEnabled = GCComp->PrimaryComponentTick.IsTickFunctionEnabled();
 			ON_SCOPE_EXIT
 			{
-				GCComp->ForceBrokenForCustomRenderer(bPrevForceBroken);
-				GCComp->PrimaryComponentTick.SetTickFunctionEnable(bPrevTickEnabled);
-				if (EvalWorld) EvalWorld->SendAllEndOfFrameUpdates();
+				if (UGeometryCollectionComponent* LiveGC = WeakGCComp.Get(); IsValid(LiveGC))
+				{
+					LiveGC->ForceBrokenForCustomRenderer(bPrevForceBroken);
+					LiveGC->PrimaryComponentTick.SetTickFunctionEnable(bPrevTickEnabled);
+				}
+				if (UWorld* LiveWorld = WeakEvalWorld.Get(); IsValid(LiveWorld))
+				{
+					LiveWorld->SendAllEndOfFrameUpdates();
+				}
 				FlushRenderingCommands();
 			};
 
@@ -262,22 +275,42 @@ namespace ADO_NS
 			{
 				GCComp->TickComponent(0.016f, LEVELTICK_All, nullptr);
 			}
-			if (EvalWorld) EvalWorld->SendAllEndOfFrameUpdates();
+			if (!WeakGCComp.IsValid())
+			{
+				Report.SummaryLog = TEXT("[AgentDataOptics — Destructible] Failed: GeometryCollectionComponent was destroyed during intact tick.");
+				return Report;
+			}
+			if (UWorld* LiveWorld = WeakEvalWorld.Get(); IsValid(LiveWorld)) LiveWorld->SendAllEndOfFrameUpdates();
 			FlushRenderingCommands();
 			const TArray<UPrimitiveComponent*> IntactComps = CollectGcRenderComponents();
 			Session.WarmupVirtualTextures(IntactComps, CamLoc, CamRot, /*bOrtho=*/false, FovDeg, 2);
 			const bool bGotIntact = Session.CaptureAovFrame(IntactComps, CamLoc, CamRot, /*bOrtho=*/false, FovDeg, /*bBase=*/true, /*bHdr=*/true, IntactAov);
 
+			if (!WeakGCComp.IsValid())
+			{
+				Report.SummaryLog = TEXT("[AgentDataOptics — Destructible] Failed: GeometryCollectionComponent was destroyed during intact capture.");
+				return Report;
+			}
 			GCComp->ForceBrokenForCustomRenderer(true);
 			if (TransientScene.IsValid())
 			{
 				GCComp->TickComponent(0.016f, LEVELTICK_All, nullptr);
 			}
-			if (EvalWorld) EvalWorld->SendAllEndOfFrameUpdates();
+			if (!WeakGCComp.IsValid())
+			{
+				Report.SummaryLog = TEXT("[AgentDataOptics — Destructible] Failed: GeometryCollectionComponent was destroyed during woken tick.");
+				return Report;
+			}
+			if (UWorld* LiveWorld = WeakEvalWorld.Get(); IsValid(LiveWorld)) LiveWorld->SendAllEndOfFrameUpdates();
 			FlushRenderingCommands();
 			const TArray<UPrimitiveComponent*> BrokenComps = CollectGcRenderComponents();
 			const bool bGotWoken = Session.CaptureAovFrame(BrokenComps, CamLoc, CamRot, /*bOrtho=*/false, FovDeg, /*bBase=*/true, /*bHdr=*/true, WokenAov);
 			bCapturedBothAovs = bGotIntact && bGotWoken;
+			if (!WeakGCComp.IsValid())
+			{
+				Report.SummaryLog = TEXT("[AgentDataOptics — Destructible] Failed: GeometryCollectionComponent was destroyed during woken capture.");
+				return Report;
+			}
 		}
 		else
 		{
@@ -406,10 +439,10 @@ namespace ADO_NS
 			Report.RootProxyToCollectionSurfacePopMm = Span * 10.0f;
 		}
 
-		// Compute true fractured shard dispersion (live span minus rest collection span, clamped >= 0; 0.0 cm when intact!)
-		if (Bounds.IsValid && RestCol)
+		// Compute rotation-invariant fractured shard dispersion (2 * max centroid radius: live minus rest, clamped >= 0)
+		// over the exact same GeometryGroup vertex set so rigid rotations yield 0.0 cm instead of AABB diagonal inflation!
+		if (Bounds.IsValid && RestCol && WeakGCComp.IsValid())
 		{
-			FBox RestLocalBounds(ForceInit);
 			if (const TSharedPtr<FGeometryCollection, ESPMode::ThreadSafe> ColData = RestCol->GetGeometryCollection(); ColData.IsValid())
 			{
 				const int32 NumXfs = ColData->Transform.Num();
@@ -447,20 +480,50 @@ namespace ADO_NS
 					}
 				}
 				const FTransform GcWorldXf = GCComp->GetComponentTransform();
-				for (int32 vi = 0; vi < ColData->Vertex.Num(); ++vi)
+				const int32 NumVerts = ColData->Vertex.Num();
+				const int32 NumGeoms = ColData->NumElements(FGeometryCollection::GeometryGroup);
+				TArray<FVector> RestPts;
+				TArray<FVector> LivePts;
+				RestPts.Reserve(NumVerts);
+				LivePts.Reserve(NumVerts);
+				FVector RestSum = FVector::ZeroVector;
+				FVector LiveSum = FVector::ZeroVector;
+				for (int32 g = 0; g < NumGeoms; ++g)
 				{
-					const int32 BoneIdx = ColData->BoneMap.IsValidIndex(vi) ? ColData->BoneMap[vi] : INDEX_NONE;
-					FVector P = FVector(ColData->Vertex[vi]);
-					if (GlobalRestXfs.IsValidIndex(BoneIdx))
+					const int32 BoneIdx = ColData->TransformIndex[g];
+					if (!GlobalRestXfs.IsValidIndex(BoneIdx)) continue;
+					const FTransform BoneRestWorldXf = GlobalRestXfs[BoneIdx] * GcWorldXf;
+					const int32 VStart = FMath::Max(ColData->VertexStart[g], 0);
+					const int32 VCount = FMath::Max(ColData->VertexCount[g], 0);
+					for (int32 vi = VStart; vi < VStart + VCount && vi < NumVerts; ++vi)
 					{
-						P = GlobalRestXfs[BoneIdx].TransformPosition(P);
+						if (!IntactGeom.WorldPositions.IsValidIndex(vi)) continue;
+						if (IntactGeom.ValidSectionVertexMask.IsValidIndex(vi) && !IntactGeom.ValidSectionVertexMask[vi]) continue;
+						const FVector& LiveP = IntactGeom.WorldPositions[vi];
+						const FVector RestP = BoneRestWorldXf.TransformPosition(FVector(ColData->Vertex[vi]));
+						if (LiveP.ContainsNaN() || RestP.ContainsNaN()) continue;
+						RestPts.Add(RestP);
+						LivePts.Add(LiveP);
+						RestSum += RestP;
+						LiveSum += LiveP;
 					}
-					RestLocalBounds += GcWorldXf.TransformPosition(P);
+				}
+				if (RestPts.Num() > 0)
+				{
+					const FVector RestCentroid = RestSum / static_cast<double>(RestPts.Num());
+					const FVector LiveCentroid = LiveSum / static_cast<double>(LivePts.Num());
+					double RestMaxR2 = 0.0;
+					double LiveMaxR2 = 0.0;
+					for (int32 i = 0; i < RestPts.Num(); ++i)
+					{
+						RestMaxR2 = FMath::Max(RestMaxR2, FVector::DistSquared(RestPts[i], RestCentroid));
+						LiveMaxR2 = FMath::Max(LiveMaxR2, FVector::DistSquared(LivePts[i], LiveCentroid));
+					}
+					const double RestDiamCm = 2.0 * FMath::Sqrt(RestMaxR2);
+					const double LiveDiamCm = 2.0 * FMath::Sqrt(LiveMaxR2);
+					Report.FracturedShardDispersionSpanCm = static_cast<float>(FMath::Max(0.0, LiveDiamCm - RestDiamCm));
 				}
 			}
-			const double RestDiagCm = RestLocalBounds.IsValid ? RestLocalBounds.GetSize().Size() : Bounds.GetSize().Size();
-			const double LiveDiagCm = Bounds.GetSize().Size();
-			Report.FracturedShardDispersionSpanCm = static_cast<float>(FMath::Max(0.0, LiveDiagCm - RestDiagCm));
 		}
 
 		if (!OptionalDiagnosticStripPngPath.IsEmpty() && IntactAov.Width > 0)

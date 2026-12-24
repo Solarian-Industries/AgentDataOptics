@@ -456,36 +456,47 @@ namespace ADO_NS
 			}
 			const FVector FaceN = RawCross / TwiceArea;
 			bool bTriangleFolded = false;
+			FVector RefBaseNForArea = FVector::ZeroVector;
 			if (bHasValidBaseTri)
 			{
-				if (FVector::DotProduct(FaceN, BaseCross.GetSafeNormal()) < -0.25)
+				RefBaseNForArea = BaseCross.GetSafeNormal();
+				if (FVector::DotProduct(FaceN, RefBaseNForArea) < -0.25)
 				{
 					bTriangleFolded = true;
 				}
 			}
-			else if (bDefNormalsNonUniform &&
-				DefGeom->WorldNormals.IsValidIndex(I0) && DefGeom->WorldNormals.IsValidIndex(I1) && DefGeom->WorldNormals.IsValidIndex(I2))
+			else
 			{
-				const FVector RawAvgVN = DefGeom->WorldNormals[I0] + DefGeom->WorldNormals[I1] + DefGeom->WorldNormals[I2];
-				if (!RawAvgVN.ContainsNaN())
+				if (bDefNormalsNonUniform &&
+					DefGeom->WorldNormals.IsValidIndex(I0) && DefGeom->WorldNormals.IsValidIndex(I1) && DefGeom->WorldNormals.IsValidIndex(I2))
 				{
-					const FVector AvgVN = RawAvgVN.GetSafeNormal();
-					if (!AvgVN.IsNearlyZero() && FVector::DotProduct(FaceN, AvgVN) < -0.25)
+					const FVector RawAvgVN = DefGeom->WorldNormals[I0] + DefGeom->WorldNormals[I1] + DefGeom->WorldNormals[I2];
+					if (!RawAvgVN.ContainsNaN())
 					{
-						bTriangleFolded = true;
+						const FVector AvgVN = RawAvgVN.GetSafeNormal();
+						if (!AvgVN.IsNearlyZero() && FVector::DotProduct(FaceN, AvgVN) < -0.25)
+						{
+							bTriangleFolded = true;
+						}
 					}
 				}
-			}
-			else if (bBaseNormalsConsistentWithFaces && BaseCloud.Points.Num() > 0)
-			{
-				double CentroidDistCm = 0.0;
-				const int32 NearB = BaseCloud.QueryNearestIndex((P0 + P1 + P2) / 3.0, CentroidDistCm);
-				if (NearB != INDEX_NONE && BaseCloud.Normals.IsValidIndex(NearB))
+				if (bBaseNormalsConsistentWithFaces && BaseCloud.Points.Num() > 0)
 				{
-					const FVector& RefBN = BaseCloud.Normals[NearB];
-					if (!RefBN.ContainsNaN() && !RefBN.IsNearlyZero() && FVector::DotProduct(FaceN, RefBN) < -0.25)
+					double CentroidDistCm = 0.0;
+					const int32 NearB = BaseCloud.QueryNearestIndex((P0 + P1 + P2) / 3.0, CentroidDistCm);
+					if (NearB != INDEX_NONE && BaseCloud.Normals.IsValidIndex(NearB))
 					{
-						bTriangleFolded = true;
+						const FVector& RefBN = BaseCloud.Normals[NearB];
+						if (!RefBN.ContainsNaN() && !RefBN.IsNearlyZero())
+						{
+							RefBaseNForArea = RefBN.GetSafeNormal();
+							// Run baseline-normal flip check independently of bDefNormalsNonUniform so remeshed/dynamic
+							// meshes that recompute smooth normals from folded triangles are still caught!
+							if (!bTriangleFolded && FVector::DotProduct(FaceN, RefBaseNForArea) < -0.25)
+							{
+								bTriangleFolded = true;
+							}
+						}
 					}
 				}
 			}
@@ -493,7 +504,12 @@ namespace ADO_NS
 			{
 				++Report.FoldedOrDegenerateTriangleCount;
 			}
-			const double ThirdArea = TwiceArea / 6.0;
+			// Integrate displaced volume over baseline area (exact for matched topology; projected onto baseline normal
+			// for remeshed surfaces) so steep slopes never inflate DisplacedVolumeCm3 by 1/cos(theta)!
+			const double EffectiveTwiceBaseArea = bHasValidBaseTri
+				? BaseCross.Size()
+				: (!RefBaseNForArea.IsNearlyZero() ? FMath::Abs(FVector::DotProduct(RawCross, RefBaseNForArea)) : TwiceArea);
+			const double ThirdArea = EffectiveTwiceBaseArea / 6.0;
 			PerVertAreaCm2[I0] += ThirdArea;
 			PerVertAreaCm2[I1] += ThirdArea;
 			PerVertAreaCm2[I2] += ThirdArea;

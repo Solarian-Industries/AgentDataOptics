@@ -81,8 +81,8 @@ public:
 		FVector ExpectedOutwardNormal,
 		float FocusRadiusCm = 12.0f,
 		const FString& OptionalDiagnosticStripPngPath = TEXT(""),
-		FVector OptionalCameraLocation = FVector::ZeroVector,
-		FRotator OptionalCameraRotation = FRotator::ZeroRotator,
+		FVector OptionalCameraLocation = FVector(0.0, 0.0, 0.0),
+		FRotator OptionalCameraRotation = FRotator(0.0, 0.0, 0.0),
 		float CameraFovDeg = 28.0f,
 		UPrimitiveComponent* OptionalUnderlyingBodyComponent = nullptr,
 		int32 Resolution = 256);
@@ -99,7 +99,7 @@ public:
 	FADOFourAngleMeshReport RunMeshFourAngleDataOptics(
 		UPrimitiveComponent* TargetComponent,
 		FVector WorldFocusPoint,
-		FVector ForwardHint = FVector::ZeroVector,
+		FVector ForwardHint = FVector(0.0, 0.0, 0.0),
 		float FocusRadiusCm = 16.0f,
 		const FString& OutputDirectory = TEXT(""),
 		const FString& FilePrefix = TEXT("mesh_4angle"),
@@ -125,7 +125,7 @@ public:
 		bool bRenderWorstKeyframeScreenshots = false,
 		const FString& OutputDirectory = TEXT(""),
 		UPrimitiveComponent* OptionalUnderlyingBodyComponent = nullptr,
-		FVector LocalFocusOffset = FVector::ZeroVector,
+		FVector LocalFocusOffset = FVector(0.0, 0.0, 0.0),
 		FVector LocalOutwardAxis = FVector(0.0, 1.0, 0.0),
 		float SubstepHz = 120.0f);
 
@@ -139,8 +139,8 @@ public:
 		const FString& OutputPngPath,
 		FVector FocusPointWorld,
 		float FocusRadiusCm = 12.0f,
-		FVector CameraLocation = FVector::ZeroVector,
-		FRotator CameraRotation = FRotator::ZeroRotator,
+		FVector CameraLocation = FVector(0.0, 0.0, 0.0),
+		FRotator CameraRotation = FRotator(0.0, 0.0, 0.0),
 		float CameraFovDeg = 28.0f,
 		UPrimitiveComponent* OptionalUnderlyingBodyComponent = nullptr,
 		int32 Resolution = 256);
@@ -148,14 +148,15 @@ public:
 	/**
 	 * Captures a full-detail showcase PNG after synchronous PSO compilation and measured Virtual Texture
 	 * mip-0 Laplacian sharpness convergence (prevents blurry VT mips & uncompiled shader captures).
+	 * OutputPngPath is REQUIRED (must be a non-empty .png path even though C++ syntax gives it a trailing default).
 	 * OptionalWorldContext defaults to the active Editor world when omitted or null.
 	 */
 	UFUNCTION(BlueprintCallable, Category = "AgentDataOptics|Visual", meta = (AICallable, AIAccessMode = "Read"))
 	bool CaptureFullDetailShowcaseScreenshot(
 		UObject* OptionalWorldContext = nullptr,
 		const FString& OutputPngPath = TEXT(""),
-		FVector CameraLocation = FVector::ZeroVector,
-		FRotator CameraRotation = FRotator::ZeroRotator,
+		FVector CameraLocation = FVector(0.0, 0.0, 0.0),
+		FRotator CameraRotation = FRotator(0.0, 0.0, 0.0),
 		float FovDegrees = 35.0f,
 		int32 Width = 1920,
 		int32 Height = 1080,
@@ -741,7 +742,7 @@ public:
 	FADOSurfaceDeformationDiffReport CompareMeshSurfaceDeformationOptics(
 		UObject* BaselineMeshOrComponent,
 		UObject* DeformedMeshOrComponent,
-		FVector OptionalFocusCenterWorld = FVector::ZeroVector,
+		FVector OptionalFocusCenterWorld = FVector(0.0, 0.0, 0.0),
 		float PinnedBorderOutsideRadiusCm = 0.0f,
 		float MaxAllowedPinnedBorderDriftMm = 1.0f,
 		float MinExpectedPeakDisplacementMm = 0.0f,

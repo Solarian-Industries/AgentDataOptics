@@ -29,15 +29,18 @@
 #include "HAL/IConsoleManager.h"
 #include "MaterialCachedData.h"
 #include "Materials/Material.h"
+#include "Materials/MaterialAttributeDefinitionMap.h"
 #include "Materials/MaterialExpressionActorPositionWS.h"
 #include "Materials/MaterialExpressionCurveAtlasRowParameter.h"
 #include "Materials/MaterialExpressionCustomOutput.h"
 #include "Materials/MaterialExpressionFeatureLevelSwitch.h"
 #include "Materials/MaterialExpressionFunctionInput.h"
 #include "Materials/MaterialExpressionFunctionOutput.h"
+#include "Materials/MaterialExpressionMakeMaterialAttributes.h"
 #include "Materials/MaterialExpressionMaterialAttributeLayers.h"
 #include "Materials/MaterialExpressionMaterialFunctionCall.h"
 #include "Materials/MaterialExpressionQualitySwitch.h"
+#include "Materials/MaterialExpressionSetMaterialAttributes.h"
 #include "Materials/MaterialExpressionShadingPathSwitch.h"
 #include "Materials/MaterialExpressionStaticSwitch.h"
 #include "Materials/MaterialExpressionStaticSwitchParameter.h"
@@ -151,12 +154,19 @@ namespace ADO_NS
 			TSet<UStaticMeshComponent*> Inspected;
 			TArray<UStaticMeshComponent*> TargetStaticComps;
 			TargetActor->GetComponents<UStaticMeshComponent>(TargetStaticComps);
+			FString TargetLabel = TargetActor->GetName();
+#if WITH_EDITOR
+			if (!TargetActor->GetActorLabel().IsEmpty() && TargetActor->GetActorLabel() != TargetLabel)
+			{
+				TargetLabel = FString::Printf(TEXT("%s (%s)"), *TargetActor->GetActorLabel(), *TargetLabel);
+			}
+#endif
 			for (UStaticMeshComponent* SMC : TargetStaticComps)
 			{
 				if (SMC && !Inspected.Contains(SMC))
 				{
 					Inspected.Add(SMC);
-					InspectStaticMeshComp(SMC, TargetActor->GetName(), true);
+					InspectStaticMeshComp(SMC, TargetLabel, true);
 				}
 			}
 
@@ -167,6 +177,13 @@ namespace ADO_NS
 #if WITH_EDITOR
 				if (Other->IsHiddenEd()) continue;
 #endif
+				FString OtherLabel = Other->GetName();
+#if WITH_EDITOR
+				if (!Other->GetActorLabel().IsEmpty() && Other->GetActorLabel() != OtherLabel)
+				{
+					OtherLabel = FString::Printf(TEXT("%s (%s)"), *Other->GetActorLabel(), *OtherLabel);
+				}
+#endif
 				TArray<UStaticMeshComponent*> OtherComps;
 				Other->GetComponents<UStaticMeshComponent>(OtherComps);
 				for (UStaticMeshComponent* SMC : OtherComps)
@@ -174,7 +191,7 @@ namespace ADO_NS
 					if (SMC && !Inspected.Contains(SMC))
 					{
 						Inspected.Add(SMC);
-						InspectStaticMeshComp(SMC, Other->GetName(), false);
+						InspectStaticMeshComp(SMC, OtherLabel, false);
 					}
 				}
 			}
@@ -1420,37 +1437,54 @@ namespace ADO_NS
 								}
 							}
 						};
-						if (bHasInstanceLayers)
+						// Match UE 5.9 MaterialExpressions.cpp:7483-7548 (RebuildLayerGraph):
+						// an active layer above index 0 whose Blends[LayerIdx - 1] is nullptr is OPAQUE and overwrites
+						// all lower layers & blends in the stack — only walk from the highest opaque layer upward!
+						TArray<int32, TInlineAllocator<8>> ActiveLayerIndices;
+						for (int32 LayerIdx = 0; LayerIdx < TotalLayerSlots; ++LayerIdx)
 						{
-							for (int32 LayerIdx = 0; LayerIdx < LayersData.Layers.Num(); ++LayerIdx)
+							if (IsLayerActiveAt(LayerIdx))
 							{
-								if (!IsLayerActiveAt(LayerIdx)) continue;
-								EnqueueLayerFunction(LayersData.Layers[LayerIdx].Get(), EMaterialParameterAssociation::LayerParameter, LayerIdx);
-							}
-							if (NumActiveLayers >= 2)
-							{
-								for (int32 BlendIdx = 0; BlendIdx < LayersData.Blends.Num(); ++BlendIdx)
-								{
-									if (!IsLayerActiveAt(BlendIdx + 1)) continue;
-									EnqueueLayerFunction(LayersData.Blends[BlendIdx].Get(), EMaterialParameterAssociation::BlendParameter, BlendIdx);
-								}
+								ActiveLayerIndices.Add(LayerIdx);
 							}
 						}
-						else
+						auto GetBlendAt = [&](int32 BlendIdx) -> const UMaterialFunctionInterface*
 						{
-							const TArray<UMaterialFunctionInterface*>& DefLayers = LayersExpr->GetLayers();
-							for (int32 LayerIdx = 0; LayerIdx < DefLayers.Num(); ++LayerIdx)
+							if (bHasInstanceLayers)
 							{
-								if (!IsLayerActiveAt(LayerIdx)) continue;
-								EnqueueLayerFunction(DefLayers[LayerIdx], EMaterialParameterAssociation::LayerParameter, LayerIdx);
+								return LayersData.Blends.IsValidIndex(BlendIdx) ? LayersData.Blends[BlendIdx].Get() : nullptr;
 							}
-							if (NumActiveLayers >= 2)
+							const TArray<UMaterialFunctionInterface*>& DefBlends = LayersExpr->GetBlends();
+							return DefBlends.IsValidIndex(BlendIdx) ? DefBlends[BlendIdx] : nullptr;
+						};
+						auto GetLayerAt = [&](int32 LayerIdx) -> const UMaterialFunctionInterface*
+						{
+							if (bHasInstanceLayers)
 							{
-								const TArray<UMaterialFunctionInterface*>& DefBlends = LayersExpr->GetBlends();
-								for (int32 BlendIdx = 0; BlendIdx < DefBlends.Num(); ++BlendIdx)
+								return LayersData.Layers.IsValidIndex(LayerIdx) ? LayersData.Layers[LayerIdx].Get() : nullptr;
+							}
+							const TArray<UMaterialFunctionInterface*>& DefLayers = LayersExpr->GetLayers();
+							return DefLayers.IsValidIndex(LayerIdx) ? DefLayers[LayerIdx] : nullptr;
+						};
+						int32 StartActivePos = 0;
+						for (int32 Pos = ActiveLayerIndices.Num() - 1; Pos >= 1; --Pos)
+						{
+							const int32 LayerIdx = ActiveLayerIndices[Pos];
+							if (GetBlendAt(LayerIdx - 1) == nullptr)
+							{
+								StartActivePos = Pos;
+								break;
+							}
+						}
+						for (int32 Pos = StartActivePos; Pos < ActiveLayerIndices.Num(); ++Pos)
+						{
+							const int32 LayerIdx = ActiveLayerIndices[Pos];
+							EnqueueLayerFunction(GetLayerAt(LayerIdx), EMaterialParameterAssociation::LayerParameter, LayerIdx);
+							if (Pos > StartActivePos && LayerIdx >= 1)
+							{
+								if (const UMaterialFunctionInterface* BlendFn = GetBlendAt(LayerIdx - 1))
 								{
-									if (!IsLayerActiveAt(BlendIdx + 1)) continue;
-									EnqueueLayerFunction(DefBlends[BlendIdx], EMaterialParameterAssociation::BlendParameter, BlendIdx);
+									EnqueueLayerFunction(BlendFn, EMaterialParameterAssociation::BlendParameter, LayerIdx - 1);
 								}
 							}
 						}
@@ -1463,10 +1497,29 @@ namespace ADO_NS
 						continue;
 					}
 
+					const UMaterialExpressionMakeMaterialAttributes* MakeMA = Cast<UMaterialExpressionMakeMaterialAttributes>(Expr);
+					const UMaterialExpressionSetMaterialAttributes* SetMA = Cast<UMaterialExpressionSetMaterialAttributes>(Expr);
 					for (int32 InputIdx = 0; ; ++InputIdx)
 					{
 						const FExpressionInput* SubIn = Expr->GetInput(InputIdx);
 						if (!SubIn) break;
+						// Vertex-only pins (WPO / CustomizedUVs0..7) inside Make/SetMaterialAttributes never enter DXR closesthit (SF_Pixel).
+						if (MakeMA)
+						{
+							if (SubIn == &MakeMA->WorldPositionOffset ||
+								(SubIn >= &MakeMA->CustomizedUVs[0] && SubIn <= &MakeMA->CustomizedUVs[7]))
+							{
+								continue;
+							}
+						}
+						else if (SetMA && InputIdx >= 1 && SetMA->AttributeSetTypes.IsValidIndex(InputIdx - 1))
+						{
+							const EMaterialProperty SetProp = FMaterialAttributeDefinitionMap::GetProperty(SetMA->AttributeSetTypes[InputIdx - 1]);
+							if (SetProp == MP_WorldPositionOffset || (SetProp >= MP_CustomizedUVs0 && SetProp <= MP_CustomizedUVs7))
+							{
+								continue;
+							}
+						}
 						EnqueueInput(*SubIn, Item.LayerCtx, Item.CallStack);
 					}
 				}
@@ -1493,6 +1546,28 @@ namespace ADO_NS
 			{
 				// If a live proxy fell back to non-Nanite (unsupported material/platform), it is NOT in Nanite Lumen card sharing.
 				return Proxy->IsNaniteMesh() && Proxy->IsCompatibleWithLumenCardSharing();
+			}
+			// Match UE 5.9 NaniteResourcesHelper.h:221-222,231,296-313 logical-AND across all material slots when
+			// SceneProxy is absent (e.g. -NullRHI): requires at least one material slot, and every non-explicitly-opted-in
+			// slot must have DetectCardSharingCompatibility!=0 and no per-instance/world-position opt-out.
+			const int32 NumMats = P->GetNumMaterials();
+			if (NumMats <= 0) return false;
+			const bool bDetectCardSharing = GetCVarIntOrDefault(TEXT("r.LumenScene.SurfaceCache.DetectCardSharingCompatibility"), 1) != 0;
+			for (int32 i = 0; i < NumMats; ++i)
+			{
+				const UMaterialInterface* SlotMat = P->GetMaterial(i);
+				if (!SlotMat) continue;
+				if (SlotMat->IsCompatibleWithLumenCardSharing()) continue;
+				if (!bDetectCardSharing)
+				{
+					return false;
+				}
+				const UMaterial* BaseMat = SlotMat->GetMaterial();
+				const FMaterialCachedExpressionData& Cached = BaseMat ? BaseMat->GetCachedExpressionData() : SlotMat->GetCachedExpressionData();
+				if (Cached.bHasPerInstanceRandom || Cached.bHasPerInstanceCustomData || Cached.bHasWorldPosition)
+				{
+					return false;
+				}
 			}
 			return true;
 		}
@@ -1566,31 +1641,36 @@ namespace ADO_NS
 
 		const int32 DefaultDynamicGiMethod = LumenHazardsDetail::GetCVarIntOrDefault(TEXT("r.DynamicGlobalIlluminationMethod"), 1);
 		const int32 DefaultReflectionMethod = LumenHazardsDetail::GetCVarIntOrDefault(TEXT("r.ReflectionMethod"), 1);
+		const bool bLumenGiAllowed = LumenHazardsDetail::GetCVarIntOrDefault(TEXT("r.Lumen.DiffuseIndirect.Allow"), 1) != 0;
+		const bool bLumenReflAllowed = LumenHazardsDetail::GetCVarIntOrDefault(TEXT("r.Lumen.Reflections.Allow"), 1) != 0;
 
 		// Split project compile-time ray tracing (r.RayTracing, gates Hazard 10 DXR closesthit compilation)
 		// from runtime ray tracing (requires r.RayTracing.Enable != 0 per RenderUtils.cpp:2086-2092).
 		const bool bRayTracingProjectEnabled = LumenHazardsDetail::GetCVarIntOrDefault(TEXT("r.RayTracing"), 0) != 0;
 		const bool bRayTracingRuntimeEnabled = bRayTracingProjectEnabled && (LumenHazardsDetail::GetCVarIntOrDefault(TEXT("r.RayTracing.Enable"), 1) != 0);
 		// UE 5.9 CVarLumenUseHardwareRayTracing defaults to 1 (LumenHardwareRayTracingCommon.cpp:20-22).
+		// LightingMode: 0=SurfaceCache, 1=HitLighting (GI+Reflections), 2=HitLightingForReflections (Reflections only).
 		const bool bLumenHwrtCVar = LumenHazardsDetail::GetCVarIntOrDefault(TEXT("r.Lumen.HardwareRayTracing"), 1) != 0;
 		const int32 HwrtLightingMode = LumenHazardsDetail::GetCVarIntOrDefault(TEXT("r.Lumen.HardwareRayTracing.LightingMode"), 0);
 		const bool bHitLightingAllowed = LumenHazardsDetail::GetCVarIntOrDefault(TEXT("r.Lumen.HardwareRayTracing.HitLighting.Allowed"), 1) != 0;
 		const bool bReflHitLightingCVar = LumenHazardsDetail::GetCVarIntOrDefault(TEXT("r.Lumen.Reflections.HardwareRayTracing.HitLighting"), 0) != 0;
 		// UE 5.9 LumenReflections.cpp:790-793 & LumenHardwareRayTracingCommon.cpp:251-255:
 		// Standalone Lumen Reflections (GI != Lumen, Reflections == Lumen) ONLY activates when HWRT + HitLighting
-		// are supported & allowed, and unconditionally forces HitLightingForReflections ON.
-		const bool bProjectLumenGi = (DefaultDynamicGiMethod == static_cast<int32>(EDynamicGlobalIlluminationMethod::Lumen));
-		const bool bProjectStandaloneLumenRefl = !bProjectLumenGi &&
-			(DefaultReflectionMethod == static_cast<int32>(EReflectionMethod::Lumen)) &&
+		// are supported & allowed (and r.Lumen.Reflections.Allow != 0), and unconditionally forces HitLightingForReflections ON.
+		const bool bProjectLumenGi = bLumenGiAllowed && (DefaultDynamicGiMethod == static_cast<int32>(EDynamicGlobalIlluminationMethod::Lumen));
+		const bool bProjectLumenRefl = bLumenReflAllowed && (DefaultReflectionMethod == static_cast<int32>(EReflectionMethod::Lumen));
+		const bool bProjectStandaloneLumenRefl = !bProjectLumenGi && bProjectLumenRefl &&
 			bRayTracingRuntimeEnabled && bLumenHwrtCVar && bHitLightingAllowed;
 		const bool bProjectLumenActive = (bProjectLumenGi || bProjectStandaloneLumenRefl);
 		Report.bLumenCardSharingActive = (bCardSharingCvarsActive && bProjectLumenActive);
 		const bool bLumenHwrt = bRayTracingRuntimeEnabled && bProjectLumenActive && bLumenHwrtCVar;
 		Report.bLumenHardwareRayTracingActive = bLumenHwrt;
-		Report.bLumenHitLightingActive = bLumenHwrt && (
+		const bool bProjectGiHitLighting = bLumenHwrt && bProjectLumenGi && bHitLightingAllowed && (HwrtLightingMode == 1);
+		const bool bProjectReflHitLighting = bLumenHwrt && bProjectLumenRefl && (
 			bProjectStandaloneLumenRefl ||
-			(bHitLightingAllowed && HwrtLightingMode > 0) ||
-			(DefaultReflectionMethod == static_cast<int32>(EReflectionMethod::Lumen) && bReflHitLightingCVar));
+			(bHitLightingAllowed && (HwrtLightingMode == 1 || HwrtLightingMode == 2)) ||
+			bReflHitLightingCVar);
+		Report.bLumenHitLightingActive = (bProjectGiHitLighting || bProjectReflHitLighting);
 		const bool bRtShadowsSupported = bRayTracingRuntimeEnabled && (LumenHazardsDetail::GetCVarIntOrDefault(TEXT("r.RayTracing.Shadows.Supported"), 1) != 0);
 		// UE 5.9 r.RayTracing.Shadows defaults to 0 (per-light ECastRayTracedShadow::Enabled still overrides when Supported==1).
 		Report.bRayTracedShadowsEnabled = bRtShadowsSupported && (LumenHazardsDetail::GetCVarIntOrDefault(TEXT("r.RayTracing.Shadows"), 0) != 0);
@@ -1873,8 +1953,8 @@ namespace ADO_NS
 		{
 			ReflectionMethod = PpvReflMethodValue;
 		}
-		const bool bEffectiveLumenGi = (DynamicGiMethod == static_cast<int32>(EDynamicGlobalIlluminationMethod::Lumen));
-		const bool bEffectiveLumenReflections = (ReflectionMethod == static_cast<int32>(EReflectionMethod::Lumen));
+		const bool bEffectiveLumenGi = bLumenGiAllowed && (DynamicGiMethod == static_cast<int32>(EDynamicGlobalIlluminationMethod::Lumen));
+		const bool bEffectiveLumenReflections = bLumenReflAllowed && (ReflectionMethod == static_cast<int32>(EReflectionMethod::Lumen));
 		// UE 5.9 LumenReflections.cpp:790-793 & LumenHardwareRayTracingCommon.cpp:251-255:
 		// Standalone Lumen Reflections requires HWRT + HitLighting.Allowed and unconditionally forces HitLightingForReflections ON.
 		const bool bStandaloneLumenReflections = !bEffectiveLumenGi && bEffectiveLumenReflections &&
@@ -1888,23 +1968,34 @@ namespace ADO_NS
 		{
 			EffectiveMaxRefractionBounces = PpvRefractionBouncesValue;
 		}
-		bool bEffectiveHitLightingMode = (HwrtLightingMode > 0);
+		// Split GI vs Reflections Hit Lighting per UE 5.9 LumenHardwareRayTracingCommon.cpp:37-43:
+		// LightingMode 1 = HitLighting (GI + Reflections), LightingMode 2 = HitLightingForReflections (Reflections only).
+		bool bEffectiveGiHitLightingMode = (HwrtLightingMode == 1);
+		bool bEffectiveReflHitLightingMode = (HwrtLightingMode == 1 || HwrtLightingMode == 2);
 		if (bHasPpvHitLightingOverride)
 		{
 			if (PpvHitLightingMode == ELumenRayLightingModeOverride::SurfaceCache)
 			{
-				bEffectiveHitLightingMode = false;
+				bEffectiveGiHitLightingMode = false;
+				bEffectiveReflHitLightingMode = false;
 			}
-			else if (PpvHitLightingMode == ELumenRayLightingModeOverride::HitLighting ||
-					 PpvHitLightingMode == ELumenRayLightingModeOverride::HitLightingForReflections)
+			else if (PpvHitLightingMode == ELumenRayLightingModeOverride::HitLighting)
 			{
-				bEffectiveHitLightingMode = true;
+				bEffectiveGiHitLightingMode = true;
+				bEffectiveReflHitLightingMode = true;
+			}
+			else if (PpvHitLightingMode == ELumenRayLightingModeOverride::HitLightingForReflections)
+			{
+				bEffectiveGiHitLightingMode = false;
+				bEffectiveReflHitLightingMode = true;
 			}
 		}
-		Report.bLumenHitLightingActive = Report.bLumenHardwareRayTracingActive && (
+		const bool bEffectiveGiHitLighting = bEffectiveLumenGi && Report.bLumenHardwareRayTracingActive && bHitLightingAllowed && bEffectiveGiHitLightingMode;
+		const bool bEffectiveReflHitLighting = bEffectiveLumenReflections && Report.bLumenHardwareRayTracingActive && (
 			bStandaloneLumenReflections ||
-			(bHitLightingAllowed && bEffectiveHitLightingMode) ||
-			(bEffectiveLumenReflections && bReflHitLightingCVar));
+			(bHitLightingAllowed && bEffectiveReflHitLightingMode) ||
+			bReflHitLightingCVar);
+		Report.bLumenHitLightingActive = (bEffectiveGiHitLighting || bEffectiveReflHitLighting);
 		const bool bMegaLightsActive = bMegaLightsSupported && bMegaLightsAllowed &&
 			(bHasPpvMegaLightsOverride ? bPpvMegaLightsValue : bMegaLightsProjectEnabled);
 
@@ -1992,8 +2083,13 @@ namespace ADO_NS
 			const FBoxSphereBounds& B = P->Bounds;
 			if (B.SphereRadius <= KINDA_SMALL_NUMBER || B.Origin.ContainsNaN() || B.BoxExtent.ContainsNaN()) return;
 			const FString OwnerName = P->GetOwner() ? P->GetOwner()->GetName() : FString();
+			FString OwnerActorLabel;
+#if WITH_EDITOR
+			if (P->GetOwner()) OwnerActorLabel = P->GetOwner()->GetActorLabel();
+#endif
 			if (LumenHazardsDetail::IsSkyOrBackdropDomeName(P->GetName()) ||
-				LumenHazardsDetail::IsSkyOrBackdropDomeName(OwnerName))
+				LumenHazardsDetail::IsSkyOrBackdropDomeName(OwnerName) ||
+				(!OwnerActorLabel.IsEmpty() && LumenHazardsDetail::IsSkyOrBackdropDomeName(OwnerActorLabel)))
 			{
 				return;
 			}
@@ -2062,9 +2158,14 @@ namespace ADO_NS
 				if (SMC->GetStaticMesh())
 				{
 					const FString MeshName = SMC->GetStaticMesh()->GetName();
+					FString OwnerActorLabel;
+#if WITH_EDITOR
+					if (P->GetOwner()) OwnerActorLabel = P->GetOwner()->GetActorLabel();
+#endif
 					const bool bIsBackdrop =
 						LumenLookdevDetail::IsBackdropNameMatch(SMC->GetName()) ||
 						LumenLookdevDetail::IsBackdropNameMatch(OwnerName) ||
+						(!OwnerActorLabel.IsEmpty() && LumenLookdevDetail::IsBackdropNameMatch(OwnerActorLabel)) ||
 						LumenLookdevDetail::IsBackdropNameMatch(MeshName) ||
 						LumenLookdevDetail::IsUnlitFlatPlaneComponent(SMC);
 					const bool bEffectiveBackdropDfao = bMeshDistanceFields && SMC->bAffectDistanceFieldLighting;
@@ -2098,10 +2199,11 @@ namespace ADO_NS
 					}
 				}
 
-				// 2. HWRT HitLighting + MaxRefractionBounces > 0 + BLEND_Masked phantom camera-origin ray / 2x sky bug
+				// 2. HWRT Reflections HitLighting + MaxRefractionBounces > 0 + BLEND_Masked phantom camera-origin ray / 2x sky bug
+				//    (LumenReflectionHardwareRayTracing.cpp:536,654 only executes when Lumen Reflections uses Hit Lighting).
 				if (Mat->GetBlendMode() == BLEND_Masked)
 				{
-					if (Report.bLumenHitLightingActive && bRefractionEnabledForProject && EffectiveMaxRefractionBounces > 0)
+					if (bEffectiveReflHitLighting && bRefractionEnabledForProject && EffectiveMaxRefractionBounces > 0)
 					{
 						Report.bHwrtMaskedRefractionPhantomRayRisk = true;
 						Report.MaskedRefractionHazardNames.AddUnique(FString::Printf(TEXT("%s [%s]"), *CompLabel, *Mat->GetName()));

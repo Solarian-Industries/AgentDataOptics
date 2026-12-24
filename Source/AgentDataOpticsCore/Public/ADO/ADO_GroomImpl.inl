@@ -47,7 +47,8 @@ namespace ADO_NS
 			UPrimitiveComponent* InComp,
 			FActualGpuGroomReadbackData& OutData,
 			bool* OutReadFromDeformedVram = nullptr,
-			TArray<float>* OutPointGroupLengthScales = nullptr)
+			TArray<float>* OutPointGroupLengthScales = nullptr,
+			bool bJustRenderedViaSceneCapture = false)
 		{
 			OutData = FActualGpuGroomReadbackData();
 			if (OutReadFromDeformedVram) *OutReadFromDeformedVram = false;
@@ -77,11 +78,32 @@ namespace ADO_NS
 
 				const IConsoleVariable* SwapTypeCVar = IConsoleManager::Get().FindConsoleVariable(TEXT("r.HairStrands.SwapType"));
 				const int32 HairSwapType = SwapTypeCVar ? SwapTypeCVar->GetInt() : 2;
-				const bool bWorldPaused = GroomComp->GetWorld() ? GroomComp->GetWorld()->IsPaused() : false;
-				// UE 5.9 GroomManager.cpp:3495-3500: when SwapType==1 (EndOfFrame) and !bWorldPaused, RunHairBufferSwap
-				// swaps Current<->Previous after interpolation without changing ContinuousLODPointCount, so the freshly
-				// interpolated ContinuousLODPointCount points live in EFrameType::Previous (including on Frame 1!).
-				const bool bSwappedAtEndOfFrame = (HairSwapType == 1 && !bWorldPaused);
+				// Match UE 5.9 GroomManager.cpp:120-129 & SceneView.cpp:3131,3179-3192:
+				// SwapType==1 or out-of-range (<0 or >3) resolves to EndOfFrame.
+				// Under WITH_EDITOR, FSceneViewFamily's constructor sets bWorldIsPaused from
+				// !(World->IsCameraMoveable() || bDebugFrameStepExecutedThisFrame || bToggledBetweenPIEandSIEThisFrame),
+				// whereas in non-editor builds SceneCapture ViewFamily leaves bWorldIsPaused == false.
+				const bool bIsEndOfFrameSwap = (HairSwapType == 1 || HairSwapType < 0 || HairSwapType > 3);
+				UWorld* GroomWorld = GroomComp->GetWorld();
+				bool bWorldPaused = false;
+				if (GroomWorld)
+				{
+					if (bJustRenderedViaSceneCapture)
+					{
+#if WITH_EDITOR
+						bWorldPaused = !(GroomWorld->IsCameraMoveable() ||
+							GroomWorld->bDebugFrameStepExecutedThisFrame ||
+							GroomWorld->bToggledBetweenPIEandSIEThisFrame);
+#else
+						bWorldPaused = false;
+#endif
+					}
+					else
+					{
+						bWorldPaused = GroomWorld->IsPaused();
+					}
+				}
+				const bool bSwappedAtEndOfFrame = (bIsEndOfFrameSwap && !bWorldPaused);
 
 				TArray<FGroomGroupReadbackReq> Reqs;
 				for (uint32 g = 0; g < NumGroups; ++g)
@@ -442,7 +464,7 @@ namespace ADO_NS
 					FActualGpuGroomReadbackData PostRenderData;
 					TArray<float> PostPointGroupLengthScales;
 					bool bPostFromDeformedVram = false;
-					if (ReadActualGpuGroomStrandsInternal(GroomComponent, PostRenderData, &bPostFromDeformedVram, &PostPointGroupLengthScales) &&
+					if (ReadActualGpuGroomStrandsInternal(GroomComponent, PostRenderData, &bPostFromDeformedVram, &PostPointGroupLengthScales, /*bJustRenderedViaSceneCapture=*/true) &&
 						PostRenderData.WorldPoints.Num() > 0 &&
 						(bPostFromDeformedVram || !bReadFromDeformedVram))
 					{
@@ -514,7 +536,7 @@ namespace ADO_NS
 				{
 					if (P.ContainsNaN() || !GroomData.PointUCoords.IsValidIndex(Idx)) return false;
 					const float GroupLenScale = PointGroupLengthScales.IsValidIndex(Idx) ? PointGroupLengthScales[Idx] : 1.0f;
-					if (GroupLenScale >= 0.999f) return false;
+					if (GroupLenScale >= 1.0f) return false;
 					const bool bAllPosInf =
 						(std::isinf(P.X) && P.X > 0.0) &&
 						(std::isinf(P.Y) && P.Y > 0.0) &&
@@ -598,9 +620,9 @@ namespace ADO_NS
 						}
 						if (HelmetBox.IsValid)
 						{
-							const FVector HelmetCenter = HelmetBox.GetCenter();
-							const double HelmetMaxRad = HelmetBox.GetExtent().Size();
-							const double CrownMinUp = HelmetMinUp + (HelmetMaxUp - HelmetMinUp) * 0.25;
+							FVector HelmetCenter = HelmetBox.GetCenter();
+							double HelmetMaxRad = HelmetBox.GetExtent().Size();
+							double CrownMinUp = HelmetMinUp + (HelmetMaxUp - HelmetMinUp) * 0.25;
 
 							// 27-neighbor spatial vertex weld (0.5 mm tolerance) so centerline UV seams at X==HelmetCenter.X never split!
 							constexpr double WeldGridCm = 0.05;
@@ -711,6 +733,153 @@ namespace ADO_NS
 								++EdgeUseCount.FindOrAdd(MakeEdgeKey(W2, W0));
 							}
 
+							// Isolate the primary helmet shell component(s) via connected-component Union-Find over welded vertices.
+							// Real game helmets bundle the main double-walled Kevlar/plate dome with smaller disconnected sub-parts:
+							// open-backed interior Velcro foam pads, side screw bolts, buckles, and dangling chinstraps.
+							// Without primary-shell isolation, open-backed pads/bolts flip bIsOpenSingleWalledHelmet=true, pads
+							// block interior cavity LOS rays, and dangling chinstraps drag HelmetMinUp/CrownMinUp down to the chin!
+							int32 OpenBoundaryEdgeCount = 0;
+							{
+								TArray<int32> DsuParent;
+								DsuParent.SetNumUninitialized(NextWeldId);
+								for (int32 wi = 0; wi < NextWeldId; ++wi)
+								{
+									DsuParent[wi] = wi;
+								}
+								auto FindDsuRoot = [&DsuParent](int32 X) -> int32
+								{
+									int32 R = X;
+									while (DsuParent[R] != R) R = DsuParent[R];
+									while (DsuParent[X] != R)
+									{
+										const int32 Next = DsuParent[X];
+										DsuParent[X] = R;
+										X = Next;
+									}
+									return R;
+								};
+								auto UnionDsu = [&DsuParent, &FindDsuRoot](int32 A, int32 B)
+								{
+									const int32 RA = FindDsuRoot(A);
+									const int32 RB = FindDsuRoot(B);
+									if (RA != RB) DsuParent[RB] = RA;
+								};
+								for (const FHelmetTri& Tri : HelmetTris)
+								{
+									UnionDsu(Tri.W0, Tri.W1);
+									UnionDsu(Tri.W1, Tri.W2);
+								}
+								TMap<int32, int32> RootToComp;
+								TArray<double> CompArea;
+								TArray<int32> CompOpenEdges;
+								double TotalHelmetArea = 0.0;
+								for (const FHelmetTri& Tri : HelmetTris)
+								{
+									const int32 Root = FindDsuRoot(Tri.W0);
+									int32* FoundComp = RootToComp.Find(Root);
+									const int32 CompIdx = FoundComp ? *FoundComp : RootToComp.Add(Root, CompArea.Add(0.0));
+									if (CompOpenEdges.Num() <= CompIdx) CompOpenEdges.SetNumZeroed(CompIdx + 1);
+									const double TriArea = 0.5 * FVector::CrossProduct(Tri.P2 - Tri.P0, Tri.P1 - Tri.P0).Size();
+									CompArea[CompIdx] += TriArea;
+									TotalHelmetArea += TriArea;
+								}
+								for (const TPair<uint64, int32>& EdgePair : EdgeUseCount)
+								{
+									if (EdgePair.Value == 1)
+									{
+										const int32 A = static_cast<int32>(EdgePair.Key >> 32);
+										if (DsuParent.IsValidIndex(A))
+										{
+											if (const int32* CompIdx = RootToComp.Find(FindDsuRoot(A)))
+											{
+												++CompOpenEdges[*CompIdx];
+											}
+										}
+									}
+								}
+								int32 PrimaryCompIdx = INDEX_NONE;
+								double PrimaryCompArea = 0.0;
+								for (int32 c = 0; c < CompArea.Num(); ++c)
+								{
+									if (CompArea[c] > PrimaryCompArea)
+									{
+										PrimaryCompArea = CompArea[c];
+										PrimaryCompIdx = c;
+									}
+								}
+								if (PrimaryCompIdx != INDEX_NONE && CompArea.Num() > 1 && TotalHelmetArea > 1.0e-6)
+								{
+									const bool bPrimaryIsClosed = (CompOpenEdges[PrimaryCompIdx] == 0);
+									TBitArray<> KeepComp(false, CompArea.Num());
+									double SelectedArea = 0.0;
+									int32 SelectedOpenEdges = 0;
+									int32 KeptCompCount = 0;
+									for (int32 c = 0; c < CompArea.Num(); ++c)
+									{
+										if (CompArea[c] >= PrimaryCompArea * 0.25 && (!bPrimaryIsClosed || CompOpenEdges[c] == 0))
+										{
+											KeepComp[c] = true;
+											SelectedArea += CompArea[c];
+											SelectedOpenEdges += CompOpenEdges[c];
+											++KeptCompCount;
+										}
+									}
+									// Require a substantive primary dome shell (>= 20% of total area, selected >= 35%) and at least
+									// one dropped accessory sub-part before filtering — protects unwelded triangle-soup meshes and
+									// multi-plate lamellar helmets while still stripping tiny open-backed bolts, interior pads, and straps.
+									if (PrimaryCompArea >= TotalHelmetArea * 0.20 && SelectedArea >= TotalHelmetArea * 0.35 && KeptCompCount < CompArea.Num())
+									{
+										TArray<FHelmetTri> FilteredTris;
+										FilteredTris.Reserve(HelmetTris.Num());
+										FBox ShellBox(ForceInit);
+										double ShellMinUp = DBL_MAX;
+										double ShellMaxUp = -DBL_MAX;
+										for (const FHelmetTri& Tri : HelmetTris)
+										{
+											const int32* CompIdx = RootToComp.Find(FindDsuRoot(Tri.W0));
+											if (CompIdx && KeepComp[*CompIdx])
+											{
+												FilteredTris.Add(Tri);
+												ShellBox += Tri.P0;
+												ShellBox += Tri.P1;
+												ShellBox += Tri.P2;
+												ShellMinUp = FMath::Min(ShellMinUp, FMath::Min3(
+													FVector::DotProduct(Tri.P0, HelmetUpAxis),
+													FVector::DotProduct(Tri.P1, HelmetUpAxis),
+													FVector::DotProduct(Tri.P2, HelmetUpAxis)));
+												ShellMaxUp = FMath::Max(ShellMaxUp, FMath::Max3(
+													FVector::DotProduct(Tri.P0, HelmetUpAxis),
+													FVector::DotProduct(Tri.P1, HelmetUpAxis),
+													FVector::DotProduct(Tri.P2, HelmetUpAxis)));
+											}
+										}
+										if (FilteredTris.Num() > 0 && ShellBox.IsValid)
+										{
+											HelmetTris = MoveTemp(FilteredTris);
+											HelmetBox = ShellBox;
+											HelmetMinUp = ShellMinUp;
+											HelmetMaxUp = ShellMaxUp;
+											HelmetCenter = HelmetBox.GetCenter();
+											HelmetMaxRad = HelmetBox.GetExtent().Size();
+											CrownMinUp = HelmetMinUp + (HelmetMaxUp - HelmetMinUp) * 0.25;
+											OpenBoundaryEdgeCount = SelectedOpenEdges;
+										}
+										else
+										{
+											for (int32 Cnt : CompOpenEdges) OpenBoundaryEdgeCount += Cnt;
+										}
+									}
+									else
+									{
+										for (int32 Cnt : CompOpenEdges) OpenBoundaryEdgeCount += Cnt;
+									}
+								}
+								else
+								{
+									for (int32 Cnt : CompOpenEdges) OpenBoundaryEdgeCount += Cnt;
+								}
+							}
+
 							TBitArray<> IsBoundaryWeldVert(false, NextWeldId);
 							for (const TPair<uint64, int32>& EdgePair : EdgeUseCount)
 							{
@@ -771,11 +940,7 @@ namespace ADO_NS
 
 							// Detect whether helmet is an open single-sided shell vs closed/thickened double-walled mesh
 							// (never flip FaceNormal radially on closed/double-walled helmets, which would invert inner cavity normals!).
-							int32 OpenBoundaryEdgeCount = 0;
-							for (const TPair<uint64, int32>& EdgePair : EdgeUseCount)
-							{
-								if (EdgePair.Value == 1) ++OpenBoundaryEdgeCount;
-							}
+							// OpenBoundaryEdgeCount was computed over the kept primary helmet shell component(s) above.
 							const bool bIsOpenSingleWalledHelmet = (OpenBoundaryEdgeCount > 0);
 							int32 OutwardNormalVotes = 0, InwardNormalVotes = 0;
 							if (bIsOpenSingleWalledHelmet)
@@ -815,6 +980,973 @@ namespace ADO_NS
 							}
 							constexpr int32 MaxStrandSamplesForHelmetQuery = 32768;
 							const int32 StrandStride = FMath::Max(1, (TotalStrandPts + MaxStrandSamplesForHelmetQuery - 1) / MaxStrandSamplesForHelmetQuery);
+
+							// Helmet-local orthonormal horizontal frame (yaw-invariant, independent of HelmetBox AABB center).
+							FVector HelmetRightAxis = OptionalHeadgearComponent->GetComponentTransform().TransformVector(FVector::RightVector);
+							HelmetRightAxis -= HelmetUpAxis * FVector::DotProduct(HelmetRightAxis, HelmetUpAxis);
+							HelmetRightAxis = HelmetRightAxis.GetSafeNormal();
+							if (HelmetRightAxis.IsNearlyZero())
+							{
+								const FVector RefAxis = (FMath::Abs(HelmetUpAxis.Z) < 0.9) ? FVector::UpVector : FVector::ForwardVector;
+								HelmetRightAxis = FVector::CrossProduct(HelmetUpAxis, RefAxis).GetSafeNormal();
+							}
+							const FVector HelmetFwdAxis = FVector::CrossProduct(HelmetUpAxis, HelmetRightAxis).GetSafeNormal();
+							const FBox HelmetBoxExpanded = HelmetBox.ExpandBy(0.1);
+
+							auto ClipRayToBox = [](const FVector& Origin, const FVector& Dir, double MinTCm, double MaxTCm, const FBox& Box, double& OutT0, double& OutT1) -> bool
+							{
+								double T0 = MinTCm;
+								double T1 = MaxTCm;
+								const double Orig[3] = { Origin.X, Origin.Y, Origin.Z };
+								const double D[3] = { Dir.X, Dir.Y, Dir.Z };
+								const double BMin[3] = { Box.Min.X, Box.Min.Y, Box.Min.Z };
+								const double BMax[3] = { Box.Max.X, Box.Max.Y, Box.Max.Z };
+								for (int32 Axis = 0; Axis < 3; ++Axis)
+								{
+									if (FMath::Abs(D[Axis]) < 1.0e-12)
+									{
+										if (Orig[Axis] < BMin[Axis] || Orig[Axis] > BMax[Axis])
+										{
+											return false;
+										}
+									}
+									else
+									{
+										const double InvD = 1.0 / D[Axis];
+										double Ta = (BMin[Axis] - Orig[Axis]) * InvD;
+										double Tb = (BMax[Axis] - Orig[Axis]) * InvD;
+										if (Ta > Tb) Swap(Ta, Tb);
+										T0 = FMath::Max(T0, Ta);
+										T1 = FMath::Min(T1, Tb);
+										if (T0 > T1)
+										{
+											return false;
+										}
+									}
+								}
+								OutT0 = T0;
+								OutT1 = T1;
+								return true;
+							};
+
+							// Fast 3-slab AABB-clipped Amanatides-Woo DDA Möller-Trumbore raycast against the closed helmet shell.
+							// Supports bAnyHit early-out (for unobstructed cavity line-of-sight tests) and closest-hit with
+							// entering-normal tie-breaking at shared silhouette edges (prevents T_exit < T_enter inversions).
+							auto RayCastHelmet = [&](const FVector& RayOrigin, const FVector& RayDir, double MinTCm, double MaxTCm, bool bAnyHit, double* OutFirstNormalDotDir) -> bool
+							{
+								if (MaxTCm <= MinTCm)
+								{
+									return false;
+								}
+								double ClipT0 = MinTCm;
+								double ClipT1 = MaxTCm;
+								if (!ClipRayToBox(RayOrigin, RayDir, MinTCm, MaxTCm, HelmetBoxExpanded, ClipT0, ClipT1))
+								{
+									return false;
+								}
+
+								++CurrentStamp;
+								if (CurrentStamp == 0u)
+								{
+									if (TriVisitStamp.Num() > 0)
+									{
+										FMemory::Memzero(TriVisitStamp.GetData(), static_cast<SIZE_T>(TriVisitStamp.Num()) * sizeof(uint32));
+									}
+									CurrentStamp = 1u;
+								}
+
+								bool bFoundHit = false;
+								double BestT = ClipT1;
+								double BestNormalDotDir = 0.0;
+								constexpr double EnterTieTolCm = 1.0e-4; // 1 micron: entering front-face beats grazed back-face at shared silhouette edges
+
+								auto TestRayTri = [&](int32 TriIdx)
+								{
+									if (TriVisitStamp[TriIdx] == CurrentStamp) return;
+									TriVisitStamp[TriIdx] = CurrentStamp;
+									const FHelmetTri& Tri = HelmetTris[TriIdx];
+									const FVector E1 = Tri.P1 - Tri.P0;
+									const FVector E2 = Tri.P2 - Tri.P0;
+									const FVector H = FVector::CrossProduct(RayDir, E2);
+									const double Det = FVector::DotProduct(E1, H);
+									if (FMath::Abs(Det) < 1.0e-9) return;
+									const double InvDet = 1.0 / Det;
+									const FVector S = RayOrigin - Tri.P0;
+									const double U = InvDet * FVector::DotProduct(S, H);
+									if (U < -1.0e-7 || U > 1.0 + 1.0e-7) return;
+									const FVector Q = FVector::CrossProduct(S, E1);
+									const double V = InvDet * FVector::DotProduct(RayDir, Q);
+									if (V < -1.0e-7 || U + V > 1.0 + 1.0e-7) return;
+									const double T = InvDet * FVector::DotProduct(E2, Q);
+									if (T > MinTCm && T < MaxTCm)
+									{
+										const double DotN = FVector::DotProduct(Tri.FaceNormal, RayDir);
+										if (bAnyHit)
+										{
+											BestT = T;
+											BestNormalDotDir = DotN;
+											bFoundHit = true;
+											return;
+										}
+										const bool bStrictlyCloser = !bFoundHit || (T < BestT - EnterTieTolCm);
+										const bool bCloserSameSign = bFoundHit && (T < BestT) && !((BestNormalDotDir < -1.0e-4) && (DotN >= -1.0e-4));
+										const bool bEnteringWinsTie = bFoundHit && (FMath::Abs(T - BestT) <= EnterTieTolCm) && (DotN < -1.0e-4) && (BestNormalDotDir >= -1.0e-4);
+										if (bStrictlyCloser || bCloserSameSign || bEnteringWinsTie)
+										{
+											BestT = T;
+											BestNormalDotDir = DotN;
+											bFoundHit = true;
+										}
+									}
+								};
+
+								for (int32 TriIdx : OversizedTris)
+								{
+									TestRayTri(TriIdx);
+									if (bAnyHit && bFoundHit)
+									{
+										if (OutFirstNormalDotDir) *OutFirstNormalDotDir = BestNormalDotDir;
+										return true;
+									}
+								}
+
+								const FVector StartPos = RayOrigin + RayDir * ClipT0;
+								const FVector RelStart = (StartPos - HelmetCenter) / GridCellCm;
+								int64 Cx = FMath::FloorToInt64(RelStart.X);
+								int64 Cy = FMath::FloorToInt64(RelStart.Y);
+								int64 Cz = FMath::FloorToInt64(RelStart.Z);
+								const int64 StepX = (RayDir.X > 1.0e-12) ? 1 : ((RayDir.X < -1.0e-12) ? -1 : 0);
+								const int64 StepY = (RayDir.Y > 1.0e-12) ? 1 : ((RayDir.Y < -1.0e-12) ? -1 : 0);
+								const int64 StepZ = (RayDir.Z > 1.0e-12) ? 1 : ((RayDir.Z < -1.0e-12) ? -1 : 0);
+								const double TDeltaX = (StepX != 0) ? (GridCellCm / FMath::Abs(RayDir.X)) : DBL_MAX;
+								const double TDeltaY = (StepY != 0) ? (GridCellCm / FMath::Abs(RayDir.Y)) : DBL_MAX;
+								const double TDeltaZ = (StepZ != 0) ? (GridCellCm / FMath::Abs(RayDir.Z)) : DBL_MAX;
+								double TMaxX = (StepX > 0) ? (ClipT0 + (static_cast<double>(Cx + 1) - RelStart.X) * TDeltaX)
+									: ((StepX < 0) ? (ClipT0 + (RelStart.X - static_cast<double>(Cx)) * TDeltaX) : DBL_MAX);
+								double TMaxY = (StepY > 0) ? (ClipT0 + (static_cast<double>(Cy + 1) - RelStart.Y) * TDeltaY)
+									: ((StepY < 0) ? (ClipT0 + (RelStart.Y - static_cast<double>(Cy)) * TDeltaY) : DBL_MAX);
+								double TMaxZ = (StepZ > 0) ? (ClipT0 + (static_cast<double>(Cz + 1) - RelStart.Z) * TDeltaZ)
+									: ((StepZ < 0) ? (ClipT0 + (RelStart.Z - static_cast<double>(Cz)) * TDeltaZ) : DBL_MAX);
+
+								const double ClippedSpanCells = FMath::Min((ClipT1 - ClipT0) / GridCellCm, 2500.0);
+								const int32 MaxDdaSteps = FMath::Clamp(FMath::CeilToInt32(ClippedSpanCells) * 3 + 32, 64, 8192);
+								double CurT = ClipT0;
+								for (int32 Steps = 0; Steps < MaxDdaSteps && CurT <= BestT + EnterTieTolCm; ++Steps)
+								{
+									if (const TArray<int32>* Bucket = TriGrid.Find(FInt64Vector(Cx, Cy, Cz)))
+									{
+										for (int32 TriIdx : *Bucket)
+										{
+											TestRayTri(TriIdx);
+											if (bAnyHit && bFoundHit)
+											{
+												if (OutFirstNormalDotDir) *OutFirstNormalDotDir = BestNormalDotDir;
+												return true;
+											}
+										}
+									}
+									if (TMaxX <= TMaxY && TMaxX <= TMaxZ)
+									{
+										CurT = TMaxX;
+										TMaxX += TDeltaX;
+										Cx += StepX;
+									}
+									else if (TMaxY <= TMaxZ)
+									{
+										CurT = TMaxY;
+										TMaxY += TDeltaY;
+										Cy += StepY;
+									}
+									else
+									{
+										CurT = TMaxZ;
+										TMaxZ += TDeltaZ;
+										Cz += StepZ;
+									}
+								}
+								if (bFoundHit && OutFirstNormalDotDir)
+								{
+									*OutFirstNormalDotDir = BestNormalDotDir;
+								}
+								return bFoundHit;
+							};
+
+							// Discover and verify a single anchor strictly inside the closed helmet's hollow head cavity
+							// using the groom's actual scalp roots (immune to tall plumes/crests, long rear tails, curved
+							// bills, or asymmetric 360-deg drooping brims that shift HelmetBox.GetCenter() out of the cavity!).
+							const double CavityMaxRayDist = FMath::Max(HelmetMaxRad * 3.0, 30.0);
+							bool bHasCavityAnchor = false;
+							FVector CavityAnchor = FVector::ZeroVector;
+							struct FCavitySliceProfile
+							{
+								double UpCoord = 0.0;
+								double DirRadius[16] = {};
+							};
+							TArray<FCavitySliceProfile> CavitySlices;
+							if (!bIsOpenSingleWalledHelmet)
+							{
+								// 16 helmet-local horizontal rays (every 22.5 deg) eliminate yaw cliffs on wide open-face helmets.
+								FVector AnchorHorizDirs[16];
+								for (int32 d = 0; d < 16; ++d)
+								{
+									const double Ang = (2.0 * UE_DOUBLE_PI * static_cast<double>(d)) / 16.0;
+									AnchorHorizDirs[d] = (FMath::Cos(Ang) * HelmetRightAxis + FMath::Sin(Ang) * HelmetFwdAxis).GetSafeNormal();
+								}
+
+								// Graze-safe clustered wall-crossing counter (called ONLY during one-time anchor discovery,
+								// never in the per-vertex loop). Cancels silhouette edge grazes (enter+exit within 1 micron)
+								// while cleanly counting ultra-thin (< 0.1 mm) double-walled shells and rejecting annular
+								// pockets under 360-deg drooping brims (where rays across the crown cross >= 3 walls).
+								struct FAnchorRayHit { double T; double DotN; FVector Normal; };
+								TArray<FAnchorRayHit> AnchorHits;
+								AnchorHits.Reserve(16);
+								auto CountAnchorRayWalls = [&](const FVector& RayOrigin, const FVector& RayDir, bool& bOutStartedInSolid, double* OutFirstEnterT = nullptr, FVector* OutFirstEnterNormal = nullptr) -> int32
+								{
+									bOutStartedInSolid = false;
+									if (OutFirstEnterT) *OutFirstEnterT = 0.0;
+									if (OutFirstEnterNormal) *OutFirstEnterNormal = FVector::ZeroVector;
+									AnchorHits.Reset();
+									double ClipT0 = 1.0e-4;
+									double ClipT1 = CavityMaxRayDist;
+									if (!ClipRayToBox(RayOrigin, RayDir, 1.0e-4, CavityMaxRayDist, HelmetBoxExpanded, ClipT0, ClipT1))
+									{
+										return 0;
+									}
+									++CurrentStamp;
+									if (CurrentStamp == 0u)
+									{
+										if (TriVisitStamp.Num() > 0)
+										{
+											FMemory::Memzero(TriVisitStamp.GetData(), static_cast<SIZE_T>(TriVisitStamp.Num()) * sizeof(uint32));
+										}
+										CurrentStamp = 1u;
+									}
+									auto CollectTri = [&](int32 TriIdx)
+									{
+										if (TriVisitStamp[TriIdx] == CurrentStamp) return;
+										TriVisitStamp[TriIdx] = CurrentStamp;
+										const FHelmetTri& Tri = HelmetTris[TriIdx];
+										const FVector E1 = Tri.P1 - Tri.P0;
+										const FVector E2 = Tri.P2 - Tri.P0;
+										const FVector H = FVector::CrossProduct(RayDir, E2);
+										const double Det = FVector::DotProduct(E1, H);
+										if (FMath::Abs(Det) < 1.0e-9) return;
+										const double InvDet = 1.0 / Det;
+										const FVector S = RayOrigin - Tri.P0;
+										const double U = InvDet * FVector::DotProduct(S, H);
+										if (U < -1.0e-7 || U > 1.0 + 1.0e-7) return;
+										const FVector Q = FVector::CrossProduct(S, E1);
+										const double V = InvDet * FVector::DotProduct(RayDir, Q);
+										if (V < -1.0e-7 || U + V > 1.0 + 1.0e-7) return;
+										const double T = InvDet * FVector::DotProduct(E2, Q);
+										if (T > 1.0e-4 && T < CavityMaxRayDist)
+										{
+											AnchorHits.Add({ T, FVector::DotProduct(Tri.FaceNormal, RayDir), Tri.FaceNormal });
+										}
+									};
+									for (int32 TriIdx : OversizedTris) CollectTri(TriIdx);
+									const FVector StartPos = RayOrigin + RayDir * ClipT0;
+									const FVector RelStart = (StartPos - HelmetCenter) / GridCellCm;
+									int64 Cx = FMath::FloorToInt64(RelStart.X);
+									int64 Cy = FMath::FloorToInt64(RelStart.Y);
+									int64 Cz = FMath::FloorToInt64(RelStart.Z);
+									const int64 StepX = (RayDir.X > 1.0e-12) ? 1 : ((RayDir.X < -1.0e-12) ? -1 : 0);
+									const int64 StepY = (RayDir.Y > 1.0e-12) ? 1 : ((RayDir.Y < -1.0e-12) ? -1 : 0);
+									const int64 StepZ = (RayDir.Z > 1.0e-12) ? 1 : ((RayDir.Z < -1.0e-12) ? -1 : 0);
+									const double TDeltaX = (StepX != 0) ? (GridCellCm / FMath::Abs(RayDir.X)) : DBL_MAX;
+									const double TDeltaY = (StepY != 0) ? (GridCellCm / FMath::Abs(RayDir.Y)) : DBL_MAX;
+									const double TDeltaZ = (StepZ != 0) ? (GridCellCm / FMath::Abs(RayDir.Z)) : DBL_MAX;
+									double TMaxX = (StepX > 0) ? (ClipT0 + (static_cast<double>(Cx + 1) - RelStart.X) * TDeltaX)
+										: ((StepX < 0) ? (ClipT0 + (RelStart.X - static_cast<double>(Cx)) * TDeltaX) : DBL_MAX);
+									double TMaxY = (StepY > 0) ? (ClipT0 + (static_cast<double>(Cy + 1) - RelStart.Y) * TDeltaY)
+										: ((StepY < 0) ? (ClipT0 + (RelStart.Y - static_cast<double>(Cy)) * TDeltaY) : DBL_MAX);
+									double TMaxZ = (StepZ > 0) ? (ClipT0 + (static_cast<double>(Cz + 1) - RelStart.Z) * TDeltaZ)
+										: ((StepZ < 0) ? (ClipT0 + (RelStart.Z - static_cast<double>(Cz)) * TDeltaZ) : DBL_MAX);
+									const double ClippedSpanCells = FMath::Min((ClipT1 - ClipT0) / GridCellCm, 2500.0);
+									const int32 MaxDdaSteps = FMath::Clamp(FMath::CeilToInt32(ClippedSpanCells) * 3 + 32, 64, 8192);
+									double CurT = ClipT0;
+									for (int32 Steps = 0; Steps < MaxDdaSteps && CurT <= ClipT1; ++Steps)
+									{
+										if (const TArray<int32>* Bucket = TriGrid.Find(FInt64Vector(Cx, Cy, Cz)))
+										{
+											for (int32 TriIdx : *Bucket) CollectTri(TriIdx);
+										}
+										if (TMaxX <= TMaxY && TMaxX <= TMaxZ) { CurT = TMaxX; TMaxX += TDeltaX; Cx += StepX; }
+										else if (TMaxY <= TMaxZ) { CurT = TMaxY; TMaxY += TDeltaY; Cy += StepY; }
+										else { CurT = TMaxZ; TMaxZ += TDeltaZ; Cz += StepZ; }
+									}
+									if (AnchorHits.Num() > 1)
+									{
+										AnchorHits.Sort([](const FAnchorRayHit& A, const FAnchorRayHit& B) { return A.T < B.T; });
+									}
+									int32 Walls = 0;
+									bool bInSolid = false;
+									bool bSawAnyTransition = false;
+									int32 Idx = 0;
+									while (Idx < AnchorHits.Num())
+									{
+										const double ClusterStartT = AnchorHits[Idx].T;
+										bool bClusterEnter = false;
+										bool bClusterExit = false;
+										double MostNegDotN = 0.0;
+										FVector BestEnterNormal = FVector::ZeroVector;
+										while (Idx < AnchorHits.Num() && (AnchorHits[Idx].T - ClusterStartT) <= 1.0e-4)
+										{
+											if (AnchorHits[Idx].DotN < -1.0e-4)
+											{
+												bClusterEnter = true;
+												if (AnchorHits[Idx].DotN < MostNegDotN)
+												{
+													MostNegDotN = AnchorHits[Idx].DotN;
+													BestEnterNormal = AnchorHits[Idx].Normal;
+												}
+											}
+											else if (AnchorHits[Idx].DotN > 1.0e-4)
+											{
+												bClusterExit = true;
+											}
+											++Idx;
+										}
+										if (bClusterEnter && bClusterExit)
+										{
+											continue; // zero-thickness convex silhouette edge graze
+										}
+										if (bClusterExit)
+										{
+											if (!bSawAnyTransition)
+											{
+												bOutStartedInSolid = true;
+												return 0;
+											}
+											bInSolid = false;
+											bSawAnyTransition = true;
+										}
+										else if (bClusterEnter)
+										{
+											if (!bInSolid)
+											{
+												if (Walls == 0)
+												{
+													if (OutFirstEnterT) *OutFirstEnterT = ClusterStartT;
+													if (OutFirstEnterNormal) *OutFirstEnterNormal = BestEnterNormal;
+												}
+												++Walls;
+												bInSolid = true;
+											}
+											bSawAnyTransition = true;
+										}
+									}
+									return Walls;
+								};
+
+								// Single-pass cavity verification + visor/cheek-guard-filtered 16-azimuth horizontal slice measurement.
+								// Rejects downward-sloping visor undersides (shallow normal while surrounding dome walls are steep)
+								// and grazing forward cheek-guard hits (horizontally grazing normal beyond median cavity radius) so
+								// open-face visors and cheek guards cannot inflate CavityAnchor or CavitySlices into the face opening.
+								auto VerifyAndMeasureCavitySlice = [&](
+									const FVector& Candidate,
+									FCavitySliceProfile* OutSlice = nullptr,
+									double* OutMedianR = nullptr,
+									double* OutMinR = nullptr,
+									double* OutFilteredT16 = nullptr) -> bool
+								{
+									if (OutFilteredT16)
+									{
+										for (int32 d = 0; d < 16; ++d) OutFilteredT16[d] = 0.0;
+									}
+									if (!IsFiniteHelmetVec(Candidate) || !HelmetBox.IsInsideOrOn(Candidate))
+									{
+										return false;
+									}
+									bool bUpInSolid = false;
+									const int32 UpWalls = CountAnchorRayWalls(Candidate, HelmetUpAxis, bUpInSolid);
+									if (bUpInSolid || UpWalls < 1)
+									{
+										return false;
+									}
+
+									double RawT[16] = {};
+									FVector RawNormal[16];
+									bool bRawHit[16] = {};
+									double DotDown[16] = {};
+									int32 HorizTripleWallRays = 0;
+									TArray<double> DotDowns;
+									DotDowns.Reserve(16);
+									for (int32 d = 0; d < 16; ++d)
+									{
+										bool bHInSolid = false;
+										double FirstT = 0.0;
+										FVector FirstN = FVector::ZeroVector;
+										const int32 HWalls = CountAnchorRayWalls(Candidate, AnchorHorizDirs[d], bHInSolid, &FirstT, &FirstN);
+										if (bHInSolid)
+										{
+											return false; // inside solid helmet thickness
+										}
+										if (HWalls >= 3)
+										{
+											++HorizTripleWallRays;
+											if (HorizTripleWallRays >= 3)
+											{
+												// Reject exterior 360-deg drooping brim annulus (crown subtends ~70-120 deg = 3-6 rays
+												// crossing near crown + far crown + far brim), while tolerating 1-2 rays hitting isolated
+												// hollow side accessories (ear cups, horns) or grazing vertical inner liner ribs.
+												return false;
+											}
+										}
+										if (HWalls >= 1 && FirstT > 1.0e-4)
+										{
+											bRawHit[d] = true;
+											RawT[d] = FirstT;
+											RawNormal[d] = FirstN;
+											DotDown[d] = FVector::DotProduct(FirstN, -HelmetUpAxis);
+											DotDowns.Add(DotDown[d]);
+										}
+									}
+									if (DotDowns.Num() < 9)
+									{
+										return false;
+									}
+
+									DotDowns.Sort();
+									// Reject exterior annulus under a wide 200-360 deg drooping visor/brim: even a single ray
+									// crossing the outer crown + far brim (HorizTripleWallRays >= 1) while the majority of rays
+									// hit a shallow downward-facing brim underside (median DotDown > 0.75) proves Candidate is
+									// outside the crown at 100% of yaws.
+									if (HorizTripleWallRays >= 1 && DotDowns[DotDowns.Num() / 2] > 0.75)
+									{
+										return false;
+									}
+									// Unified, 100% shift-invariant visor/bill/brim filter: require at least one contiguous arc
+									// of 3 adjacent steep wall rays (45 deg sector, all DotDown < 0.50) before stripping shallow
+									// overhangs. Isolated vertical inner liner ribs, 4 meridian fins, or a 2-ray mohawk crest slot
+									// never form 3 contiguous steep rays, so upper dome roofs (z > 0.55*R) remain untouched, while
+									// open-face helmets (8-13 adjacent steep rays) and exterior points under 210-deg visors (3+
+									// adjacent outer-crown rays) cleanly strip flat, shallow, 45-deg, and curved baseball-cap bills.
+									bool bHasContiguousSteepWall = false;
+									double ContiguousSteepRefDot = 1.0;
+									for (int32 d = 0; d < 16; ++d)
+									{
+										const int32 Dm = (d + 15) & 15;
+										const int32 Dp = (d + 1) & 15;
+										if (bRawHit[Dm] && bRawHit[d] && bRawHit[Dp])
+										{
+											const double LocalMaxDot = FMath::Max3(DotDown[Dm], DotDown[d], DotDown[Dp]);
+											if (LocalMaxDot < 0.50)
+											{
+												bHasContiguousSteepWall = true;
+												ContiguousSteepRefDot = FMath::Min(ContiguousSteepRefDot, LocalMaxDot);
+											}
+										}
+									}
+									if (bHasContiguousSteepWall)
+									{
+										const double OverhangDotThreshold = FMath::Min(0.75, FMath::Max(0.55, ContiguousSteepRefDot + 0.25));
+										for (int32 d = 0; d < 16; ++d)
+										{
+											if (bRawHit[d] && DotDown[d] > OverhangDotThreshold)
+											{
+												bRawHit[d] = false;
+											}
+										}
+									}
+
+									bool bPreCheekHit[16] = {};
+									TArray<double> SteepRadii;
+									SteepRadii.Reserve(16);
+									for (int32 d = 0; d < 16; ++d)
+									{
+										bPreCheekHit[d] = bRawHit[d];
+										if (bRawHit[d])
+										{
+											SteepRadii.Add(RawT[d]);
+										}
+									}
+									if (SteepRadii.Num() < 9)
+									{
+										return false;
+									}
+									SteepRadii.Sort();
+									const double MedianSteepR = SteepRadii[SteepRadii.Num() / 2];
+
+									TArray<double> HitRadii;
+									HitRadii.Reserve(16);
+									for (int32 d = 0; d < 16; ++d)
+									{
+										if (!bRawHit[d]) continue;
+										// Rays within +-2 azimuth bins (+-45 deg) of an open-face cutout can hit parallel (0-deg)
+										// or inward-tapered (15-20 deg) forward cheek guards at any mesh yaw (HorizDot up to -0.806),
+										// whereas centered oval heads stay <= -0.866 wherever RawT > 1.15 * MedianSteepR; solid
+										// back/side sectors far from any cutout keep -0.55 so boxy 45-deg rear corners (-0.707) pass.
+										const bool bNearOpenCutout =
+											!bPreCheekHit[(d + 14) & 15] || !bPreCheekHit[(d + 15) & 15] ||
+											!bPreCheekHit[(d + 1) & 15] || !bPreCheekHit[(d + 2) & 15];
+										const double CheekHorizDotThreshold = bNearOpenCutout ? -0.82 : -0.55;
+										const FVector HorizN = RawNormal[d] - HelmetUpAxis * FVector::DotProduct(RawNormal[d], HelmetUpAxis);
+										const double HorizNLen = HorizN.Size();
+										const double HorizDot = (HorizNLen > 1.0e-4)
+											? (FVector::DotProduct(HorizN, AnchorHorizDirs[d]) / HorizNLen)
+											: -1.0;
+										if (HorizDot > CheekHorizDotThreshold && RawT[d] > MedianSteepR * 1.15)
+										{
+											// Reject horizontally grazing forward cheek-guard walls extending beyond the cavity radius.
+											bRawHit[d] = false;
+											continue;
+										}
+										HitRadii.Add(RawT[d]);
+										if (OutFilteredT16)
+										{
+											OutFilteredT16[d] = RawT[d];
+										}
+									}
+									if (HitRadii.Num() < 9)
+									{
+										return false; // < 202.5 deg verified steep inner-wall wrap
+									}
+
+									HitRadii.Sort();
+									const double MedianR = HitRadii[HitRadii.Num() / 2];
+									const double UpperR = HitRadii[(HitRadii.Num() * 2) / 3];
+									if (OutMedianR) *OutMedianR = MedianR;
+									if (OutMinR) *OutMinR = HitRadii[0];
+									if (OutSlice)
+									{
+										for (int32 d = 0; d < 16; ++d)
+										{
+											if (bRawHit[d])
+											{
+												OutSlice->DirRadius[d] = RawT[d];
+											}
+											else
+											{
+												const double OppR = bRawHit[(d + 8) & 15] ? RawT[(d + 8) & 15] : 0.0;
+												// Upper-tertile cap avoids pinching oval human heads (7.5x11.5 cm) while blocking rear lobster tails.
+												OutSlice->DirRadius[d] = (OppR > 0.0) ? FMath::Min(OppR, UpperR * 1.40) : (UpperR * 1.25);
+											}
+										}
+									}
+									return true;
+								};
+
+								FVector CrownRootSum = FVector::ZeroVector;
+								int32 CrownRootCount = 0;
+								FVector BoxRootSum = FVector::ZeroVector;
+								int32 BoxRootCount = 0;
+								TArray<int32> InBoxRootPtIndices;
+								for (const TPair<int32, int32>& Range : StrandRanges)
+								{
+									if (Range.Key >= Range.Value) continue;
+									const FVector& RootPt = GroomData.WorldPoints[Range.Key];
+									if (!IsFiniteHelmetVec(RootPt) || !HelmetBox.IsInsideOrOn(RootPt)) continue;
+									BoxRootSum += RootPt;
+									++BoxRootCount;
+									InBoxRootPtIndices.Add(Range.Key);
+									if (FVector::DotProduct(RootPt, HelmetUpAxis) >= CrownMinUp)
+									{
+										CrownRootSum += RootPt;
+										++CrownRootCount;
+									}
+								}
+
+								if (CrownRootCount > 0)
+								{
+									const FVector Cand = CrownRootSum / static_cast<double>(CrownRootCount);
+									if (VerifyAndMeasureCavitySlice(Cand))
+									{
+										CavityAnchor = Cand;
+										bHasCavityAnchor = true;
+									}
+								}
+								if (!bHasCavityAnchor && BoxRootCount > 0)
+								{
+									const FVector Cand = BoxRootSum / static_cast<double>(BoxRootCount);
+									if (VerifyAndMeasureCavitySlice(Cand))
+									{
+										CavityAnchor = Cand;
+										bHasCavityAnchor = true;
+									}
+								}
+								if (!bHasCavityAnchor && InBoxRootPtIndices.Num() > 0)
+								{
+									FVector VerifiedRootSum = FVector::ZeroVector;
+									TArray<FVector> VerifiedRoots;
+									VerifiedRoots.Reserve(64);
+									const int32 RootStep = FMath::Max(1, InBoxRootPtIndices.Num() / 64);
+									for (int32 r = 0; r < InBoxRootPtIndices.Num(); r += RootStep)
+									{
+										const FVector& RootPt = GroomData.WorldPoints[InBoxRootPtIndices[r]];
+										if (VerifyAndMeasureCavitySlice(RootPt))
+										{
+											VerifiedRootSum += RootPt;
+											VerifiedRoots.Add(RootPt);
+										}
+									}
+									if (VerifiedRoots.Num() > 0)
+									{
+										const FVector Cand = VerifiedRootSum / static_cast<double>(VerifiedRoots.Num());
+										if (VerifyAndMeasureCavitySlice(Cand))
+										{
+											CavityAnchor = Cand;
+											bHasCavityAnchor = true;
+										}
+										else
+										{
+											// Retain the already-verified root closest to the mean instead of discarding verified roots.
+											double BestRootD2 = DBL_MAX;
+											for (const FVector& VR : VerifiedRoots)
+											{
+												const double D2 = FVector::DistSquared(VR, Cand);
+												if (D2 < BestRootD2)
+												{
+													BestRootD2 = D2;
+													CavityAnchor = VR;
+												}
+											}
+											bHasCavityAnchor = true;
+										}
+									}
+								}
+								if (!bHasCavityAnchor && VerifyAndMeasureCavitySlice(HelmetCenter))
+								{
+									CavityAnchor = HelmetCenter;
+									bHasCavityAnchor = true;
+								}
+								if (bHasCavityAnchor)
+								{
+									// 1. Re-center CavityAnchor horizontally onto the true cavity axis via conditioned 2x2
+									//    chord-midpoint least-squares over visor/cheek-guard-filtered opposed wall pairs
+									//    (Vieta's identity: 0.5*(T[d] - T[d+8]) = Dot(TrueCenter - Anchor, Dir[d])).
+									//    When CavityAnchor sits in an open-face / cheek-guard zone (< 14 filtered hits or
+									//    LambdaMin < 0.75), probe upward along +HelmetUpAxis to find the lowest full-wrap
+									//    360-deg upper dome ring above the brow (avoiding narrow hollow crests) and run up to
+									//    2 Vieta steps so front-back + left-right centering converges cleanly even on oval heads!
+									auto ComputeVietaShiftAt = [&](
+										const FVector& ProbeOrigin,
+										double& OutShiftR,
+										double& OutShiftF,
+										double& OutLambdaMin,
+										double& OutMaxOpposedDiam,
+										int32& OutFilteredHits,
+										double& OutMedianR) -> bool
+									{
+										OutShiftR = 0.0;
+										OutShiftF = 0.0;
+										OutLambdaMin = 0.0;
+										OutMaxOpposedDiam = 0.0;
+										OutFilteredHits = 0;
+										OutMedianR = 0.0;
+										double PairT[16] = {};
+										if (!VerifyAndMeasureCavitySlice(ProbeOrigin, nullptr, &OutMedianR, nullptr, PairT))
+										{
+											return false;
+										}
+										for (int32 d = 0; d < 16; ++d)
+										{
+											if (PairT[d] > 1.0e-4) ++OutFilteredHits;
+										}
+										double A00 = 0.0, A01 = 0.0, A11 = 0.0, B0 = 0.0, B1 = 0.0;
+										int32 OpposedPairCount = 0;
+										for (int32 d = 0; d < 8; ++d)
+										{
+											if (PairT[d] > 1.0e-4 && PairT[d + 8] > 1.0e-4)
+											{
+												const double Ang = (2.0 * UE_DOUBLE_PI * static_cast<double>(d)) / 16.0;
+												const double C = FMath::Cos(Ang);
+												const double S = FMath::Sin(Ang);
+												const double M = 0.5 * (PairT[d] - PairT[d + 8]);
+												A00 += C * C;
+												A01 += C * S;
+												A11 += S * S;
+												B0 += C * M;
+												B1 += S * M;
+												OutMaxOpposedDiam = FMath::Max(OutMaxOpposedDiam, PairT[d] + PairT[d + 8]);
+												++OpposedPairCount;
+											}
+										}
+										if (OpposedPairCount == 0)
+										{
+											return false;
+										}
+										const double Trace = A00 + A11;
+										const double Diff = A00 - A11;
+										const double Disc = FMath::Sqrt(FMath::Max(0.0, Diff * Diff + 4.0 * A01 * A01));
+										const double LambdaMax = 0.5 * (Trace + Disc);
+										OutLambdaMin = 0.5 * (Trace - Disc);
+										const double Det = A00 * A11 - A01 * A01;
+										if (OutLambdaMin >= 0.75 && Det > 1.0e-4)
+										{
+											OutShiftR = (A11 * B0 - A01 * B1) / Det;
+											OutShiftF = (-A01 * B0 + A00 * B1) / Det;
+										}
+										else if (LambdaMax > 1.0e-4)
+										{
+											const double EvRawR = (A00 >= A11) ? (LambdaMax - A11) : A01;
+											const double EvRawF = (A00 >= A11) ? A01 : (LambdaMax - A00);
+											const double EvLen = FMath::Sqrt(EvRawR * EvRawR + EvRawF * EvRawF);
+											if (EvLen > 1.0e-9)
+											{
+												const double EvR = EvRawR / EvLen;
+												const double EvF = EvRawF / EvLen;
+												const double Proj = (EvR * B0 + EvF * B1) / LambdaMax;
+												OutShiftR = EvR * Proj;
+												OutShiftF = EvF * Proj;
+											}
+										}
+										return true;
+									};
+
+									double BaseShiftR = 0.0, BaseShiftF = 0.0, BaseLambdaMin = 0.0, BaseMaxDiam = 0.0, BaseMedR = 0.0;
+									int32 BaseHits = 0;
+									const bool bBaseVietaOk = ComputeVietaShiftAt(
+										CavityAnchor, BaseShiftR, BaseShiftF, BaseLambdaMin, BaseMaxDiam, BaseHits, BaseMedR);
+
+									double VietaUpOffset = 0.0;
+									bool bFoundUpperFullWrap = false;
+									if (!bBaseVietaOk || BaseHits < 16 || BaseLambdaMin < 0.75)
+									{
+										double InitUpHitT = 0.0;
+										bool bInitUpInSolid = false;
+										const int32 InitUpWalls = CountAnchorRayWalls(CavityAnchor, HelmetUpAxis, bInitUpInSolid, &InitUpHitT);
+										if (!bInitUpInSolid && InitUpWalls >= 1 && InitUpHitT > 0.5)
+										{
+											// Bound upward crown probe span by 2x cavity radius so tall hollow crests/spires
+											// (30+ cm) never stretch the probe step over the closed 360-deg upper dome!
+											const double MaxDomeProbeSpan = FMath::Min(InitUpHitT * 0.85, FMath::Max(BaseMedR * 2.0, 12.0));
+											static constexpr double CrownProbeFracs[6] = { 0.12, 0.24, 0.38, 0.52, 0.68, 0.84 };
+											int32 BestUpperHits = BaseHits;
+											for (double Frac : CrownProbeFracs)
+											{
+												const double CandOffset = MaxDomeProbeSpan * Frac;
+												double SR = 0.0, SF = 0.0, LMin = 0.0, MDiam = 0.0, CMedR = 0.0;
+												int32 CHits = 0;
+												if (ComputeVietaShiftAt(
+														CavityAnchor + HelmetUpAxis * CandOffset, SR, SF, LMin, MDiam, CHits, CMedR) &&
+													LMin >= 0.75 &&
+													(BaseMedR <= 1.0e-3 || CMedR >= 0.35 * BaseMedR))
+												{
+													if (CHits == 16)
+													{
+														VietaUpOffset = CandOffset;
+														bFoundUpperFullWrap = true;
+														break; // Lowest full 360-deg closed skull dome ring above any cutout/cheek-guard
+													}
+													if (CHits >= 14 && CHits > BestUpperHits)
+													{
+														BestUpperHits = CHits;
+														VietaUpOffset = CandOffset;
+														bFoundUpperFullWrap = true;
+													}
+												}
+											}
+										}
+									}
+
+									for (int32 VietaIter = 0; VietaIter < 2; ++VietaIter)
+									{
+										double ShiftR = 0.0, ShiftF = 0.0, MaxOpposedDiam = 0.0;
+										bool bGotShift = false;
+										if (VietaIter == 0 && !bFoundUpperFullWrap)
+										{
+											bGotShift = bBaseVietaOk;
+											ShiftR = BaseShiftR;
+											ShiftF = BaseShiftF;
+											MaxOpposedDiam = BaseMaxDiam;
+										}
+										else
+										{
+											double UnusedLambdaMin = 0.0, UnusedProbeMedR = 0.0;
+											int32 UnusedFilteredHits = 0;
+											bGotShift = ComputeVietaShiftAt(
+												CavityAnchor + HelmetUpAxis * VietaUpOffset,
+												ShiftR, ShiftF, UnusedLambdaMin, MaxOpposedDiam, UnusedFilteredHits, UnusedProbeMedR);
+										}
+										if (!bGotShift)
+										{
+											break;
+										}
+										const double ShiftLen = FMath::Sqrt(ShiftR * ShiftR + ShiftF * ShiftF);
+										const double MaxShift = (MaxOpposedDiam > 1.0e-4) ? (0.5 * MaxOpposedDiam) : (0.5 * HelmetMaxRad);
+										if (ShiftLen <= 1.0e-2 || ShiftLen > MaxShift)
+										{
+											break;
+										}
+										const FVector Recentered = CavityAnchor + HelmetRightAxis * ShiftR + HelmetFwdAxis * ShiftF;
+										if (VerifyAndMeasureCavitySlice(Recentered))
+										{
+											CavityAnchor = Recentered;
+										}
+										else if (bFoundUpperFullWrap && VerifyAndMeasureCavitySlice(Recentered + HelmetUpAxis * VietaUpOffset))
+										{
+											CavityAnchor = Recentered + HelmetUpAxis * VietaUpOffset;
+											VietaUpOffset = 0.0;
+											bFoundUpperFullWrap = false;
+										}
+										else
+										{
+											break;
+										}
+									}
+
+									// 2. Measure the 3D inner-cavity horizontal envelope across up to 10 cosine-clustered
+									//    verified height slices (dense near the curving dome ceiling where dR/dz is steep),
+									//    stopping and bisecting cleanly if a narrow hollow crest/plume channel constricts
+									//    abruptly above the true head dome.
+									const double AnchorUpCoord = FVector::DotProduct(CavityAnchor, HelmetUpAxis);
+									double AnchorUpHitT = 0.0;
+									bool bAnchorUpInSolid = false;
+									const int32 AnchorUpWalls = CountAnchorRayWalls(CavityAnchor, HelmetUpAxis, bAnchorUpInSolid, &AnchorUpHitT);
+									const double RawCeilingUpCoord = (!bAnchorUpInSolid && AnchorUpWalls >= 1 && AnchorUpHitT > 0.2)
+										? (AnchorUpCoord + FMath::Max(AnchorUpHitT - 0.35, 0.75 * AnchorUpHitT))
+										: AnchorUpCoord;
+									const double MinSliceUp = FMath::Min(CrownMinUp + 0.05, AnchorUpCoord);
+
+									// Pre-scan tall cavities (> 1.1x cavity radius above anchor) in radius-scaled steps so a
+									// 30+ cm hollow crest/spire cannot stretch MaxSliceUp and starve the mid-dome of slices.
+									// Compare against PeakMedR (never relative-step LastGoodMedR alone, which can drift into a
+									// 1.5-2.5 cm spire once a step lands on the tapering upper dome shoulder!).
+									double CeilingUpCoord = RawCeilingUpCoord;
+									double AnchorMedR = 0.0;
+									if (VerifyAndMeasureCavitySlice(CavityAnchor, nullptr, &AnchorMedR, nullptr) &&
+										AnchorMedR > 1.0e-3 &&
+										(RawCeilingUpCoord - AnchorUpCoord) > FMath::Max(AnchorMedR * 1.1, 6.0))
+									{
+										const double StepUp = FMath::Max(AnchorMedR * 0.35, 2.0);
+										double LastGoodUp = AnchorUpCoord;
+										double PeakMedR = AnchorMedR;
+										for (int32 StepIdx = 1; StepIdx <= 12; ++StepIdx)
+										{
+											const double ProbeUp = FMath::Min(AnchorUpCoord + StepUp * static_cast<double>(StepIdx), RawCeilingUpCoord);
+											double PMedR = 0.0;
+											double PMinR = 0.0;
+											const FVector ProbeOrigin = CavityAnchor + HelmetUpAxis * (ProbeUp - AnchorUpCoord);
+											const bool bProbeOk = VerifyAndMeasureCavitySlice(ProbeOrigin, nullptr, &PMedR, &PMinR);
+											if (!bProbeOk || PMedR < 0.35 * PeakMedR || PMinR < 0.25 * PeakMedR)
+											{
+												double LoUp = LastGoodUp;
+												double HiUp = ProbeUp;
+												for (int32 Bisect = 0; Bisect < 3; ++Bisect)
+												{
+													if (HiUp - LoUp <= 0.1) break;
+													const double MidUp = 0.5 * (LoUp + HiUp);
+													double MMedR = 0.0;
+													double MMinR = 0.0;
+													const FVector MidOrigin = CavityAnchor + HelmetUpAxis * (MidUp - AnchorUpCoord);
+													if (VerifyAndMeasureCavitySlice(MidOrigin, nullptr, &MMedR, &MMinR) &&
+														!(MMedR < 0.35 * PeakMedR || MMinR < 0.25 * PeakMedR))
+													{
+														LoUp = MidUp;
+													}
+													else
+													{
+														HiUp = MidUp;
+													}
+												}
+												CeilingUpCoord = LoUp;
+												break;
+											}
+											LastGoodUp = ProbeUp;
+											PeakMedR = FMath::Max(PeakMedR, PMedR);
+											if (ProbeUp >= RawCeilingUpCoord - 1.0e-3)
+											{
+												break;
+											}
+										}
+									}
+									const double MaxSliceUp = FMath::Max(CeilingUpCoord, AnchorUpCoord);
+
+									constexpr int32 NumEnvelopeSlices = 10;
+									CavitySlices.Reserve(NumEnvelopeSlices + 3);
+									auto TrySampleSlice = [&](double TargetUp, FCavitySliceProfile& OutSlice, double& OutMedR, double& OutMinR) -> bool
+									{
+										const FVector SliceOrigin = CavityAnchor + HelmetUpAxis * (TargetUp - AnchorUpCoord);
+										if (!VerifyAndMeasureCavitySlice(SliceOrigin, &OutSlice, &OutMedR, &OutMinR))
+										{
+											return false;
+										}
+										OutSlice.UpCoord = TargetUp;
+										return true;
+									};
+
+									double PrevSliceUp = -DBL_MAX;
+									double PrevMedianR = 0.0;
+									double LastTriedUp = -DBL_MAX;
+									for (int32 s = 0; s < NumEnvelopeSlices; ++s)
+									{
+										const double Alpha = (NumEnvelopeSlices > 1)
+											? FMath::Sin((0.5 * UE_DOUBLE_PI * static_cast<double>(s)) / static_cast<double>(NumEnvelopeSlices - 1))
+											: 0.0;
+										const double TargetUp = FMath::Lerp(MinSliceUp, MaxSliceUp, Alpha);
+										if (FMath::Abs(TargetUp - LastTriedUp) <= 1.0e-3)
+										{
+											continue;
+										}
+										LastTriedUp = TargetUp;
+										FCavitySliceProfile CandSlice;
+										double CandMedR = 0.0;
+										double CandMinR = 0.0;
+										if (!TrySampleSlice(TargetUp, CandSlice, CandMedR, CandMinR))
+										{
+											continue;
+										}
+										if (CavitySlices.Num() > 0 && PrevMedianR > 1.0e-3 &&
+											(CandMedR < 0.35 * PrevMedianR || CandMinR < 0.25 * PrevMedianR))
+										{
+											double LoUp = PrevSliceUp;
+											double HiUp = TargetUp;
+											double RefMedR = PrevMedianR;
+											for (int32 Bisect = 0; Bisect < 2; ++Bisect)
+											{
+												if (HiUp - LoUp <= 0.1) break;
+												const double MidUp = 0.5 * (LoUp + HiUp);
+												FCavitySliceProfile MidSlice;
+												double MidMedR = 0.0;
+												double MidMinR = 0.0;
+												if (TrySampleSlice(MidUp, MidSlice, MidMedR, MidMinR) &&
+													!(MidMedR < 0.35 * RefMedR || MidMinR < 0.25 * RefMedR))
+												{
+													CavitySlices.Add(MidSlice);
+													LoUp = MidUp;
+													RefMedR = MidMedR;
+												}
+												else
+												{
+													HiUp = MidUp;
+												}
+											}
+											break;
+										}
+										CavitySlices.Add(CandSlice);
+										PrevSliceUp = TargetUp;
+										PrevMedianR = CandMedR;
+									}
+									if (CavitySlices.Num() == 0)
+									{
+										FCavitySliceProfile AnchorSlice;
+										double FallbackMedR = 0.0;
+										double FallbackMinR = 0.0;
+										if (TrySampleSlice(AnchorUpCoord, AnchorSlice, FallbackMedR, FallbackMinR))
+										{
+											CavitySlices.Add(AnchorSlice);
+										}
+									}
+									CavitySlices.Sort([](const FCavitySliceProfile& A, const FCavitySliceProfile& B) { return A.UpCoord < B.UpCoord; });
+									// Bridge narrow inward horizontal liner ribs along each azimuth (reading from an immutable
+									// snapshot so adjacent updates never cascade) using R^2 interpolation matching spherical domes.
+									const TArray<FCavitySliceProfile> OrigSlices = CavitySlices;
+									for (int32 s = 1; s + 1 < OrigSlices.Num(); ++s)
+									{
+										const double Span = OrigSlices[s + 1].UpCoord - OrigSlices[s - 1].UpCoord;
+										if (Span <= 1.0e-6) continue;
+										const double W = FMath::Clamp((OrigSlices[s].UpCoord - OrigSlices[s - 1].UpCoord) / Span, 0.0, 1.0);
+										for (int32 d = 0; d < 16; ++d)
+										{
+											const double R0 = OrigSlices[s - 1].DirRadius[d];
+											const double R1 = OrigSlices[s + 1].DirRadius[d];
+											const double Bridged = FMath::Sqrt(FMath::Max(0.0, FMath::Lerp(R0 * R0, R1 * R1, W)));
+											CavitySlices[s].DirRadius[d] = FMath::Max(OrigSlices[s].DirRadius[d], Bridged);
+										}
+									}
+								}
+							}
 
 							for (int32 sIdx = 0; sIdx < StrandRanges.Num(); sIdx += StrandStride)
 							{
@@ -902,8 +2034,133 @@ namespace ADO_NS
 										const double SignedOutCm = FVector::DotProduct(SP - BestClosest, OutN);
 										if (SignedOutCm > 0.05)
 										{
-											++Report.HeadgearExteriorPokeThroughPointCount;
-											Report.MaxHeadgearPokeThroughMm = FMath::Max(Report.MaxHeadgearPokeThroughMm, static_cast<float>(SignedOutCm * 10.0));
+											// On closed/thickened double-walled helmets, a hair point is genuinely contained
+											// inside the head cavity iff:
+											//  1) BestTri's normal does not point strongly away from CavityAnchor (rejects outer
+											//     shell walls beside openings while preserving inner walls, rim caps, and flares),
+											//  2) SP lies inside the helmet's measured 3D per-azimuth inner-cavity envelope
+											//     CavitySlices (immediately rejects exterior hair in front of or beside an open-face
+											//     cutout under flat, sloped, or curved brows/visors or between forward cheek guards
+											//     before any LOS/dogleg path runs, while keeping forehead bangs, FAST ear sideburns,
+											//     sloped rims, eye-slits, oval heads, and hollow crests intact),
+											//  3) +HelmetUpAxis hits an entering overhead helmet surface (SP is in cavity air), AND
+											//  4) SP reaches CavityAnchor unobstructed (or via a 2-hop inward horizontal dogleg
+											//     clearing inward-protruding inner liner ribs).
+											bool bContainedInInnerCavity = false;
+											if (!bIsOpenSingleWalledHelmet && bHasCavityAnchor)
+											{
+												// Horizontal-only outward-normal check: rejects outer cheek/temple walls and flared
+												// outer skirts beside openings, while allowing predominantly downward-facing
+												// normal-extruded (Solidify/Shell) brow, FAST ear, and upper eye-slit rim caps up to
+												// ~48 deg latitude plus horizontal inner liner ribs above or below CavityAnchor.
+												const FVector RawSurfToAnchor = CavityAnchor - BestClosest;
+												const FVector HorizSurfToAnchor = RawSurfToAnchor - HelmetUpAxis * FVector::DotProduct(RawSurfToAnchor, HelmetUpAxis);
+												const double SurfHorizDist = HorizSurfToAnchor.Size();
+												const double HorizNormalDot = (SurfHorizDist > 1.0e-2)
+													? FVector::DotProduct(OutN, HorizSurfToAnchor / SurfHorizDist)
+													: 1.0;
+												const double OutNormalDotDown = FVector::DotProduct(OutN, -HelmetUpAxis);
+												const bool bNormalNotFacingAway = (SurfHorizDist <= 1.0e-2) ||
+													(HorizNormalDot >= -0.35) ||
+													(OutNormalDotDown > 0.65 && HorizNormalDot >= -0.75);
+
+												const FVector ToAnchor = CavityAnchor - SP;
+												const FVector RelFromAnchor = -ToAnchor;
+												const FVector RelHoriz = RelFromAnchor - HelmetUpAxis * FVector::DotProduct(RelFromAnchor, HelmetUpAxis);
+												const double HorizDist = RelHoriz.Size();
+
+												bool bInsideCavityEnvelope = true;
+												if (CavitySlices.Num() > 0 && HorizDist > 1.0e-2)
+												{
+													const double LocalR = FVector::DotProduct(RelHoriz, HelmetRightAxis);
+													const double LocalF = FVector::DotProduct(RelHoriz, HelmetFwdAxis);
+													double Azim = FMath::Atan2(LocalF, LocalR);
+													if (Azim < 0.0) Azim += 2.0 * UE_DOUBLE_PI;
+													const double AzimBinF = Azim * (16.0 / (2.0 * UE_DOUBLE_PI));
+													const int32 Bin0 = static_cast<int32>(FMath::FloorToDouble(AzimBinF)) & 15;
+													const int32 Bin1 = (Bin0 + 1) & 15;
+													const double BinAlpha = AzimBinF - FMath::FloorToDouble(AzimBinF);
+
+													auto EvalSliceRadius = [&](const FCavitySliceProfile& Slice) -> double
+													{
+														return FMath::Lerp(Slice.DirRadius[Bin0], Slice.DirRadius[Bin1], BinAlpha);
+													};
+
+													double AllowedR = 0.0;
+													if (PtUp <= CavitySlices[0].UpCoord)
+													{
+														AllowedR = EvalSliceRadius(CavitySlices[0]);
+													}
+													else if (PtUp >= CavitySlices.Last().UpCoord)
+													{
+														AllowedR = EvalSliceRadius(CavitySlices.Last());
+													}
+													else
+													{
+														int32 UpperIdx = 1;
+														while (UpperIdx < CavitySlices.Num() - 1 && CavitySlices[UpperIdx].UpCoord < PtUp)
+														{
+															++UpperIdx;
+														}
+														const FCavitySliceProfile& S0 = CavitySlices[UpperIdx - 1];
+														const FCavitySliceProfile& S1 = CavitySlices[UpperIdx];
+														const double Span = S1.UpCoord - S0.UpCoord;
+														const double TUp = (Span > 1.0e-6) ? FMath::Clamp((PtUp - S0.UpCoord) / Span, 0.0, 1.0) : 0.0;
+														const double R0 = EvalSliceRadius(S0);
+														const double R1 = EvalSliceRadius(S1);
+														AllowedR = FMath::Sqrt(FMath::Max(0.0, FMath::Lerp(R0 * R0, R1 * R1, TUp)));
+													}
+													double EnvelopeScale = 1.04;
+													if (PtUp < CavitySlices[0].UpCoord &&
+														FVector::DotProduct(OutN, (-RelHoriz) / HorizDist) > 0.5)
+													{
+														// Flared lower rear occiput / neck-skirt inner walls face steeply radially inward;
+														// exterior visor undersides fail this radial-inward check and keep the tight 1.04 bound.
+														EnvelopeScale = 1.15;
+													}
+													bInsideCavityEnvelope = (HorizDist <= AllowedR * EnvelopeScale + 0.15);
+												}
+
+												double UpDot = 0.0;
+												if (bNormalNotFacingAway && bInsideCavityEnvelope &&
+													RayCastHelmet(SP, HelmetUpAxis, 1.0e-4, CavityMaxRayDist, /*bAnyHit=*/false, &UpDot) && UpDot < -1.0e-4)
+												{
+													auto IsClearSegment = [&](const FVector& A, const FVector& B, double StartMinT) -> bool
+													{
+														const FVector Delta = B - A;
+														const double Dist = Delta.Size();
+														if (Dist <= 1.0e-3)
+														{
+															return true;
+														}
+														return !RayCastHelmet(A, Delta / Dist, StartMinT, Dist - 1.0e-4, /*bAnyHit=*/true, nullptr);
+													};
+
+													if (IsClearSegment(SP, CavityAnchor, 1.0e-4))
+													{
+														bContainedInInnerCavity = true;
+													}
+													else if (HorizDist > 1.0e-2)
+													{
+														// 2-hop horizontal-inward dogleg clears interior horizontal/vertical liner ribs
+														// while exterior points under projecting brows were already rejected by CavitySlices!
+														const double StepIn = FMath::Min(2.5, 0.5 * HorizDist);
+														const FVector HorizDir = (-RelHoriz) / HorizDist;
+														const FVector MidPt = SP + HorizDir * StepIn;
+														if (StepIn > 2.0e-4 &&
+															!RayCastHelmet(SP, HorizDir, 1.0e-4, StepIn + 1.0e-4, /*bAnyHit=*/true, nullptr) &&
+															IsClearSegment(MidPt, CavityAnchor, 0.0))
+														{
+															bContainedInInnerCavity = true;
+														}
+													}
+												}
+											}
+											if (!bContainedInInnerCavity)
+											{
+												++Report.HeadgearExteriorPokeThroughPointCount;
+												Report.MaxHeadgearPokeThroughMm = FMath::Max(Report.MaxHeadgearPokeThroughMm, static_cast<float>(SignedOutCm * 10.0));
+											}
 										}
 									}
 								}
@@ -1307,6 +2564,10 @@ namespace ADO_NS
 			const float SafeMinThicknessCm = FMath::Max(0.0f, MinRbfNonCoplanarThicknessCm);
 
 			Report.Groups.Reserve(NumGroups);
+			// Flush rendering commands once before any GameThread FBulkData::LockReadOnly() so we never race
+			// RenderThread GroomResources.cpp::InternalAllocate Lock(LOCK_READ_ONLY) -> check(IsUnlocked()) crash.
+			FlushRenderingCommands();
+
 			for (int32 g = 0; g < NumGroups; ++g)
 			{
 				FGroomGroupBindingHealth H;
@@ -1394,6 +2655,7 @@ namespace ADO_NS
 				if (BindingAsset && BindingAsset->GetHairGroupsPlatformData().IsValidIndex(g))
 				{
 					const UGroomBindingAsset::FHairGroupPlatformData& BindGroup = BindingAsset->GetHairGroupsPlatformData()[g];
+					const int32 MinBuiltMeshLod = FMath::Max(0, BindingAsset->GetTargetMeshUsedMinLOD());
 					bool bFoundAnySimRootLod = false;
 					int32 MinSamples = INT32_MAX;
 					float MinThicknessCm = FLT_MAX;
@@ -1401,8 +2663,10 @@ namespace ADO_NS
 
 					for (const FHairStrandsRootBulkData& SimRoot : BindGroup.SimRootBulkDatas)
 					{
-						// Skip unbuilt LOD slots below TargetMeshMinLOD
-						if (SimRoot.Header.LODIndex < 0 && SimRoot.Header.RootCount == 0 && SimRoot.Header.SampleCount == 0)
+						// Skip unbuilt LOD slots below TargetMeshUsedMinLOD (UE 5.9 GroomBindingBuilder.cpp:2542-2566
+						// stamps OutLOD.LODIndex = LODIndex++ >= 0 with RootCount=0, SampleCount=0 on skipped LODs).
+						if ((SimRoot.Header.LODIndex < 0 || SimRoot.Header.LODIndex < MinBuiltMeshLod) &&
+							SimRoot.Header.RootCount == 0 && SimRoot.Header.SampleCount == 0)
 						{
 							continue;
 						}
@@ -1416,6 +2680,7 @@ namespace ADO_NS
 							bMeasuredAnyThickness = true;
 						}
 						else if (SimRoot.Data.RestSamplePositionsBuffer.GetBulkDataSize() > 0 &&
+							!SimRoot.Data.RestSamplePositionsBuffer.Data.IsLocked() &&
 							(SimRoot.Data.RestSamplePositionsBuffer.IsBulkDataLoaded() || SimRoot.Data.RestSamplePositionsBuffer.Data.CanLoadFromDisk()))
 						{
 							const int64 ByteSize = SimRoot.Data.RestSamplePositionsBuffer.GetBulkDataSize();
@@ -1488,7 +2753,8 @@ namespace ADO_NS
 						const bool bSingleGuide = (InterpBulk.Header.Flags & FHairStrandsInterpolationBulkData::DataFlags_HasSingleGuideData) != 0;
 						const uint32 KCount = bSingleGuide ? 1u : 2u;
 
-						if ((InterpBulk.Data.CurveInterpolation.IsBulkDataLoaded() || InterpBulk.Data.CurveInterpolation.Data.CanLoadFromDisk()) &&
+						if (!InterpBulk.Data.CurveInterpolation.Data.IsLocked() &&
+							(InterpBulk.Data.CurveInterpolation.IsBulkDataLoaded() || InterpBulk.Data.CurveInterpolation.Data.CanLoadFromDisk()) &&
 							InterpCurves > 0 &&
 							Stride >= sizeof(FPackedCurveInterp) * KCount &&
 							InterpBulk.Data.CurveInterpolation.GetBulkDataSize() >= static_cast<int64>(InterpCurves) * static_cast<int64>(Stride))
@@ -1733,6 +2999,7 @@ namespace ADO_NS
 			bool bModifiedGroom = false;
 			bool bModifiedRiggedGuides = false;
 			bool bDeferredRiggedMeshRebuild = false;
+			TSet<int32> FixedGroupIndices;
 			const bool bCanRebuildDesc = GroomAsset->CanRebuildFromDescription();
 
 			bool bBeforeHadDegenerateRbfWithValidGuides = false;
@@ -1826,7 +3093,7 @@ namespace ADO_NS
 								100);
 							bModifiedRiggedGuides = true;
 						}
-						++Report.FixedGroupCount;
+						FixedGroupIndices.Add(H.GroupIndex);
 						bModifiedGroom = true;
 					}
 				}
@@ -1888,11 +3155,16 @@ namespace ADO_NS
 				}
 			}
 
-			// Check if Path 1 + Binding rebuild already resolved all defects (avoids redundant Path 2 or double audit)
+			// Check if Path 1 + Binding rebuild already resolved all defects (avoids redundant Path 2 or double audit).
+			// When Path 1 modified GroomAsset (or guides were already valid with a stale binding) and
+			// bRebuildBindingSynchronously == false, the binding asset is intentionally stale until the caller rebuilds
+			// it — skip MidAudit and Path 2 so we do not destructively disable GlobalInterpolation on valid guides!
 			FGroomBindingAuditReport MidAudit;
 			bool bHasMidAudit = false;
+			const bool bDeferredBindingRebuildAfterPath1 =
+				(bCanRebuildDesc && (bModifiedGroom || bBeforeHadDegenerateRbfWithValidGuides) && !bRebuildBindingSynchronously);
 			bool bNeedPath2Fallback = !bCanRebuildDesc;
-			if (bCanRebuildDesc && bDisableGlobalInterpFallbackIfNoHairDesc)
+			if (bCanRebuildDesc && bDisableGlobalInterpFallbackIfNoHairDesc && !bDeferredBindingRebuildAfterPath1)
 			{
 				MidAudit = AuditGroomCardBindingAndRbfHealthImpl(GroomComp, 4.0f, 0.5f, TEXT(""), 128);
 				bHasMidAudit = true;
@@ -1955,7 +3227,7 @@ namespace ADO_NS
 
 					if (bPatchedGroup)
 					{
-						++Report.FixedGroupCount;
+						FixedGroupIndices.Add(H.GroupIndex);
 						Report.bDisabledGlobalInterpFallback = true;
 					}
 				}
@@ -1972,6 +3244,8 @@ namespace ADO_NS
 					bHasMidAudit = false; // Force fresh post-Path-2 audit below
 				}
 			}
+
+			Report.FixedGroupCount = FixedGroupIndices.Num();
 
 			// Recreate component render state
 			if (bModifiedGroom || Report.bRebuiltBinding)

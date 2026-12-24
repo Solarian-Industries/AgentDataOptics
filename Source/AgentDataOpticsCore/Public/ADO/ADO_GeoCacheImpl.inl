@@ -55,13 +55,37 @@ namespace ADO_NS
 					FMath::FloorToInt64((P.Z - Origin.Z) / CellSizeCm));
 			}
 
-			int32 QueryNearestIndex(const FVector& Q, double& OutDistCm, int32 MaxRadius = 4) const
+			int32 QueryNearestIndex(const FVector& Q, double& OutDistCm, int32 MaxRadius = 4, const FVector* OptionalTargetNormal = nullptr) const
 			{
 				OutDistCm = 0.0;
 				if (Points.Num() == 0) return INDEX_NONE;
+				const bool bUseNormTieBreak =
+					(OptionalTargetNormal != nullptr && !OptionalTargetNormal->IsNearlyZero() && Normals.Num() == Points.Num());
 				const FInt64Vector Base = ToCell(Q);
 				double BestD2 = DBL_MAX;
+				double BestNormDot = -2.0;
 				int32 BestIdx = INDEX_NONE;
+
+				auto ConsiderCandidate = [&](int32 Idx)
+				{
+					const double D2 = FVector::DistSquared(Q, Points[Idx]);
+					if (bUseNormTieBreak)
+					{
+						const FVector& CN = Normals[Idx];
+						const double NDot = (!CN.ContainsNaN() && !CN.IsNearlyZero()) ? FVector::DotProduct(*OptionalTargetNormal, CN) : -2.0;
+						if (BestIdx == INDEX_NONE || D2 < BestD2 - 1.0e-6 || (FMath::Abs(D2 - BestD2) <= 1.0e-6 && NDot > BestNormDot))
+						{
+							BestD2 = D2;
+							BestNormDot = NDot;
+							BestIdx = Idx;
+						}
+					}
+					else if (D2 < BestD2)
+					{
+						BestD2 = D2;
+						BestIdx = Idx;
+					}
+				};
 
 				for (int32 r = 0; r <= MaxRadius; ++r)
 				{
@@ -76,31 +100,24 @@ namespace ADO_NS
 								{
 									for (int32 Idx : *Bucket)
 									{
-										const double D2 = FVector::DistSquared(Q, Points[Idx]);
-										if (D2 < BestD2)
-										{
-											BestD2 = D2;
-											BestIdx = Idx;
-										}
+										ConsiderCandidate(Idx);
 									}
 								}
 							}
 						}
 					}
 					const double Bound = FMath::Max(0.0, static_cast<double>(r) * CellSizeCm);
-					if (BestIdx != INDEX_NONE && BestD2 <= Bound * Bound) break;
+					// When normal tie-breaking is active, always search at least r == 1 (27 cells) so coincident
+					// hard-edge / UV-seam / two-sided split vertices straddling a cell boundary compete fairly!
+					const bool bCanEarlyExit = (!bUseNormTieBreak || r >= 1);
+					if (bCanEarlyExit && BestIdx != INDEX_NONE && BestD2 <= Bound * Bound) break;
 				}
 				const double MaxBound = FMath::Max(0.0, static_cast<double>(MaxRadius) * CellSizeCm);
 				if (BestIdx == INDEX_NONE || BestD2 > MaxBound * MaxBound)
 				{
 					for (int32 i = 0; i < Points.Num(); ++i)
 					{
-						const double D2 = FVector::DistSquared(Q, Points[i]);
-						if (D2 < BestD2)
-						{
-							BestD2 = D2;
-							BestIdx = i;
-						}
+						ConsiderCandidate(i);
 					}
 				}
 				OutDistCm = (BestIdx != INDEX_NONE) ? FMath::Sqrt(BestD2) : 0.0;
@@ -267,28 +284,62 @@ namespace ADO_NS
 			// Store all split copies per DCC vertex ID so hard-edge / UV-split vertices match their best normal!
 			TArray<TArray<int32, TInlineAllocator<4>>> TargetToCacheCandidates;
 			bool bUseIndexedMapping = false;
+#if WITH_EDITORONLY_DATA
 			if (TargetGeom->ActiveLOD == 0 && CacheData.ImportedVertexNumbers.Num() == NumCacheV && NumCacheV > 0)
 			{
 				const USkeletalMesh* SkelMesh = nullptr;
 				const TArray<int32>* SkelRenderToImport = nullptr;
+				const FMeshDescription* FallbackLod0DescPtr = nullptr;
+				TVertexAttributesConstRef<int32> FallbackImportPointIndex;
+				bool bDirectMeshDescImportIds = false;
 				if (const USkeletalMeshComponent* SkelComp = Cast<USkeletalMeshComponent>(TargetComponent))
 				{
 					SkelMesh = SkelComp->GetSkeletalMeshAsset();
 					if (SkelMesh)
 					{
-						if (const FSkeletalMeshModel* ImpModel = SkelMesh->GetImportedModel())
+						if (TargetGeom->bVerticesInRenderOrder)
 						{
-							if (ImpModel->LODModels.IsValidIndex(0) &&
-								ImpModel->LODModels[0].MeshToImportVertexMap.Num() == NumTargetV)
+							if (const FSkeletalMeshModel* ImpModel = SkelMesh->GetImportedModel())
 							{
-								SkelRenderToImport = &ImpModel->LODModels[0].MeshToImportVertexMap;
+								if (ImpModel->LODModels.IsValidIndex(0) &&
+									ImpModel->LODModels[0].MeshToImportVertexMap.Num() == NumTargetV)
+								{
+									SkelRenderToImport = &ImpModel->LODModels[0].MeshToImportVertexMap;
+								}
 							}
+						}
+						else if (const FMeshDescription* FallbackLod0Desc = SkelMesh->GetMeshDescription(0);
+							FallbackLod0Desc && !FallbackLod0Desc->IsEmpty() &&
+							FallbackLod0Desc->Vertices().GetArraySize() == NumTargetV)
+						{
+							// FMeshDescription fallback stores vertices in FVertexID order; mirror UE 5.9
+							// SkeletalMeshLODImporterData.cpp:2784,2839-2846 by honoring MeshAttribute::Vertex::ImportPointIndex when present.
+							FallbackLod0DescPtr = FallbackLod0Desc;
+							FallbackImportPointIndex = FallbackLod0Desc->VertexAttributes().GetAttributesRef<int32>(MeshAttribute::Vertex::ImportPointIndex);
+							bDirectMeshDescImportIds = true;
 						}
 					}
 				}
 
-				if (SkelMesh != nullptr && SkelRenderToImport != nullptr)
+				if (SkelMesh != nullptr && (SkelRenderToImport != nullptr || bDirectMeshDescImportIds))
 				{
+					auto ResolveTargetGlobalImportId = [SkelRenderToImport, bDirectMeshDescImportIds, FallbackLod0DescPtr, FallbackImportPointIndex](int32 v) -> int32
+					{
+						if (!bDirectMeshDescImportIds)
+						{
+							return (*SkelRenderToImport)[v];
+						}
+						const FVertexID VID(v);
+						if (FallbackImportPointIndex.IsValid() && FallbackLod0DescPtr && FallbackLod0DescPtr->Vertices().IsValid(VID))
+						{
+							const int32 RawIdx = FallbackImportPointIndex[VID];
+							if (RawIdx != INDEX_NONE)
+							{
+								return RawIdx;
+							}
+						}
+						return v;
+					};
 					uint64 MaxCacheImportId = 0;
 					for (int32 ci = 0; ci < NumCacheV; ++ci)
 					{
@@ -376,7 +427,7 @@ namespace ADO_NS
 						for (int32 v = 0; v < NumTargetV; ++v)
 						{
 							if (TargetGeom->ValidSectionVertexMask.IsValidIndex(v) && !TargetGeom->ValidSectionVertexMask[v]) continue;
-							MaxActiveImportId = FMath::Max(MaxActiveImportId, (*SkelRenderToImport)[v]);
+							MaxActiveImportId = FMath::Max(MaxActiveImportId, ResolveTargetGlobalImportId(v));
 						}
 						if (MaxActiveImportId >= 0 && (static_cast<uint64>(MaxActiveImportId) + 1ULL) == NumGeomMeshVerts)
 						{
@@ -400,7 +451,7 @@ namespace ADO_NS
 						for (int32 v = 0; v < NumTargetV; ++v)
 						{
 							if (TargetGeom->ValidSectionVertexMask.IsValidIndex(v) && !TargetGeom->ValidSectionVertexMask[v]) continue;
-							const int32 GlobalImpId = (*SkelRenderToImport)[v];
+							const int32 GlobalImpId = ResolveTargetGlobalImportId(v);
 							if (GlobalImpId < PartStartImportVertex || GlobalImpId >= PartStartImportVertex + PartNumImportVerts) continue;
 							++ActiveVertsInPart;
 							const uint32 LocalImpId = static_cast<uint32>(GlobalImpId - PartStartImportVertex);
@@ -416,7 +467,7 @@ namespace ADO_NS
 							for (int32 v = 0; v < NumTargetV; ++v)
 							{
 								if (TargetGeom->ValidSectionVertexMask.IsValidIndex(v) && !TargetGeom->ValidSectionVertexMask[v]) continue;
-								const int32 GlobalImpId = (*SkelRenderToImport)[v];
+								const int32 GlobalImpId = ResolveTargetGlobalImportId(v);
 								if (GlobalImpId < PartStartImportVertex || GlobalImpId >= PartStartImportVertex + PartNumImportVerts) continue;
 								const uint32 LocalImpId = static_cast<uint32>(GlobalImpId - PartStartImportVertex);
 								if (const auto* Found = ImportNumToCacheIndices.Find(LocalImpId))
@@ -429,6 +480,7 @@ namespace ADO_NS
 					}
 				}
 			}
+#endif // WITH_EDITORONLY_DATA
 			// Never assume raw 1:1 render index correspondence when ImportedVertexNumbers is absent:
 			// UE 5.9 defaults bStoreImportedVertexNumbers=false while FOptimizeGeometryCachePreprocessor
 			// always reorders vertices in face-encounter order; fall back to FSpatialPointCloud instead.
@@ -558,8 +610,12 @@ namespace ADO_NS
 						continue;
 					}
 					Bounds += TP;
+					const FVector QueryRawTN = (bHasCacheNormals && TargetGeom->WorldNormals.IsValidIndex(v))
+						? TargetGeom->WorldNormals[v]
+						: FVector::ZeroVector;
+					const FVector QueryTN = IsFiniteVec(QueryRawTN) ? QueryRawTN.GetSafeNormal() : FVector::ZeroVector;
 					double DistCm = 0.0;
-					const int32 NearIdx = Cloud.QueryNearestIndex(TP, DistCm);
+					const int32 NearIdx = Cloud.QueryNearestIndex(TP, DistCm, 4, !QueryTN.IsNearlyZero() ? &QueryTN : nullptr);
 					if (NearIdx == INDEX_NONE) continue;
 					const float ErrMm = static_cast<float>(DistCm * 10.0);
 					if (!FMath::IsFinite(ErrMm))

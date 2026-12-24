@@ -261,10 +261,11 @@ namespace ADO_NS
 		const bool bEmitterActiveAndVisible = VfxComponent->IsVisible() && !VfxComponent->bHiddenInGame && !bOwnerHidden && (!bIsNiagaraLike || VfxComponent->IsActive());
 		const bool bHasNullNiagaraAsset = bIsNiagaraLike && NiagaraVfxInternal::HasNullNiagaraAssetProperty(VfxComponent);
 
-		// Warm up live Niagara simulation (~0.33s across 10 ticks so both looping fountains and short bursts peak cleanly)
+		// Brief early warmup (~0.066s across 2 ticks) so short one-shot Niagara bursts (< 0.40s lifetime)
+		// are still alive when VfxAov0 is captured, while looping emitters have spawned initial particles.
 		if (bIsNiagaraLike && bEmitterActiveAndVisible && Report.bUsedHardwareRhi)
 		{
-			if (!NiagaraVfxInternal::TryAdvanceNiagaraSimulation(VfxComponent, 10, 0.033f, /*bInitialWarmup=*/true) || !WeakVfxComp.IsValid())
+			if (!NiagaraVfxInternal::TryAdvanceNiagaraSimulation(VfxComponent, 2, 0.033f, /*bInitialWarmup=*/true) || !WeakVfxComp.IsValid())
 			{
 				Report.FailureCode = TEXT("VFX_CAPTURE_FAILED");
 				Report.SummaryLog = FString::Printf(TEXT("[AgentDataOptics — NiagaraVfx] %s was destroyed during initial warmup."), *Report.ComponentName);
@@ -307,7 +308,8 @@ namespace ADO_NS
 		FScopedIntCVarOverrides ScopedStatelessCVars(/*bInFlushBeforeAndAfter=*/true);
 		ScopedStatelessCVars.OverrideIntIfLess(TEXT("fx.NiagaraStateless.ComputeManager.CPUThreshold"), 100000);
 
-		FAovFrame BgAov, VfxAov0, VfxAov1;
+		FAovFrame BgAov, BgAov1, VfxAov0, VfxAov1, VfxAov1Next;
+		bool bReframedMidLife = false;
 		bool bGpuCaptureFailed = false;
 		if (Session.HasHardwareRhi())
 		{
@@ -325,12 +327,8 @@ namespace ADO_NS
 			}
 			else if (bEmitterActiveAndVisible)
 			{
-				// Warm up 2 frames so GPU compute sim emitters & sprite PSOs dispatch before reading VfxAov0
-				Session.WarmupVirtualTextures({ VfxComponent }, CamLoc, CamRot, /*bOrtho=*/false, 45.0f, 2);
-				if (bIsNiagaraLike)
-				{
-					NiagaraVfxInternal::TryAdvanceNiagaraSimulation(VfxComponent, 2, 0.033f, /*bInitialWarmup=*/false);
-				}
+				// Warm up 1 frame so GPU compute sim emitters & sprite PSOs dispatch before reading early VfxAov0 (~0.066s)
+				Session.WarmupVirtualTextures({ VfxComponent }, CamLoc, CamRot, /*bOrtho=*/false, 45.0f, 1);
 				if (!WeakVfxComp.IsValid())
 				{
 					bGpuCaptureFailed = true;
@@ -340,16 +338,84 @@ namespace ADO_NS
 					Session.PrepareFrameForComponents({ VfxComponent });
 					const bool bGot0 = Session.CaptureHdrPassWithShowFlags({ VfxComponent }, CamLoc, CamRot, /*bOrtho=*/false, 45.0f, HdrFlags, VfxAov0.HdrColorPixels);
 
+					FVector CamLoc1 = CamLoc;
+					FRotator CamRot1 = CamRot;
+
+					// Advance to mid-life (~0.33s) for VfxAov1 so looping fountains & expanding emitters show clear motion and bounds growth
 					if (bIsNiagaraLike)
 					{
-						NiagaraVfxInternal::TryAdvanceNiagaraSimulation(VfxComponent, 4, 0.033f, /*bInitialWarmup=*/false);
+						NiagaraVfxInternal::TryAdvanceNiagaraSimulation(VfxComponent, 8, 0.033f, /*bInitialWarmup=*/false);
+						if (WeakVfxComp.IsValid())
+						{
+							VfxComponent->UpdateBounds();
+							const FBox MidBounds = VfxComponent->CalcBounds(VfxComponent->GetComponentTransform()).GetBox();
+							const bool bMidFinite = MidBounds.IsValid &&
+								!MidBounds.Min.ContainsNaN() && !MidBounds.Max.ContainsNaN() &&
+								FMath::IsFinite(MidBounds.Min.X) && FMath::IsFinite(MidBounds.Min.Y) && FMath::IsFinite(MidBounds.Min.Z) &&
+								FMath::IsFinite(MidBounds.Max.X) && FMath::IsFinite(MidBounds.Max.Y) && FMath::IsFinite(MidBounds.Max.Z);
+							const double MidSpanD = bMidFinite ? MidBounds.GetSize().Size() : 0.0;
+							const FVector MidCenter = bMidFinite ? MidBounds.GetCenter() : FVector::ZeroVector;
+							const bool bMidFiniteCenter = bMidFinite && !MidCenter.ContainsNaN() &&
+								FMath::IsFinite(MidCenter.X) && FMath::IsFinite(MidCenter.Y) && FMath::IsFinite(MidCenter.Z);
+							if (MidBounds.IsValid && (!bMidFinite || !bMidFiniteCenter || !FMath::IsFinite(MidSpanD) || MidSpanD > static_cast<double>(FLT_MAX) * 0.5))
+							{
+								Report.BoundsSpanCm = -1.0f;
+								Report.bDetectedBoundsExplosion = true;
+							}
+							else if (bMidFinite && bMidFiniteCenter && Report.BoundsSpanCm >= 0.0f)
+							{
+								Report.BoundsSpanCm = FMath::Max(Report.BoundsSpanCm, static_cast<float>(MidSpanD));
+								if (Report.BoundsSpanCm > MaxAllowedBoundsSpanCm)
+								{
+									Report.bDetectedBoundsExplosion = true;
+								}
+								// Reframe VfxAov1 when an expanding or traveling emitter grows past the early 2-tick framing
+								if (MidSpanD > 1.0 && MidSpanD <= MaxAllowedBoundsSpanCm)
+								{
+									const float MidSafeSpan = FMath::Clamp(static_cast<float>(MidSpanD), 80.0f, MaxFrameSpan);
+									if (MidSafeSpan > SafeSpan * 1.25f || FVector::Distance(MidCenter, Center) > SafeSpan * 0.25f)
+									{
+										CamLoc1 = MidCenter + FVector(0.0, MidSafeSpan * 1.9, MidSafeSpan * 0.25);
+										CamRot1 = (MidCenter - CamLoc1).Rotation();
+										bReframedMidLife = true;
+									}
+								}
+							}
+						}
 					}
 					else
 					{
 						VfxComponent->TickComponent(0.05f, LEVELTICK_All, nullptr);
 					}
-					const bool bGot1 = WeakVfxComp.IsValid() &&
-						Session.CaptureHdrPassWithShowFlags({ VfxComponent }, CamLoc, CamRot, /*bOrtho=*/false, 45.0f, HdrFlags, VfxAov1.HdrColorPixels);
+
+					bool bGot1 = false;
+					if (WeakVfxComp.IsValid())
+					{
+						if (bReframedMidLife)
+						{
+							const bool bGotBg1 = Session.CaptureHdrPassWithShowFlags({}, CamLoc1, CamRot1, /*bOrtho=*/false, 45.0f, HdrFlags, BgAov1.HdrColorPixels);
+							const bool bGotMid1 = bGotBg1 && WeakVfxComp.IsValid() &&
+								Session.CaptureHdrPassWithShowFlags({ VfxComponent }, CamLoc1, CamRot1, /*bOrtho=*/false, 45.0f, HdrFlags, VfxAov1.HdrColorPixels);
+							bool bGotNext1 = true;
+							if (bGotMid1 && bIsNiagaraLike)
+							{
+								// 1-tick follow-up from the exact same reframed camera so TemporalDeltaRms stays camera-invariant
+								const bool bAdvOk = WeakVfxComp.IsValid() &&
+									NiagaraVfxInternal::TryAdvanceNiagaraSimulation(VfxComponent, 1, 0.033f, /*bInitialWarmup=*/false);
+								bGotNext1 = bAdvOk && WeakVfxComp.IsValid() &&
+									Session.CaptureHdrPassWithShowFlags({ VfxComponent }, CamLoc1, CamRot1, /*bOrtho=*/false, 45.0f, HdrFlags, VfxAov1Next.HdrColorPixels);
+								if (!bGotNext1)
+								{
+									VfxAov1Next.HdrColorPixels.Reset();
+								}
+							}
+							bGot1 = bGotMid1 && bGotNext1;
+						}
+						else
+						{
+							bGot1 = Session.CaptureHdrPassWithShowFlags({ VfxComponent }, CamLoc, CamRot, /*bOrtho=*/false, 45.0f, HdrFlags, VfxAov1.HdrColorPixels);
+						}
+					}
 					if (!bGot0 || !bGot1)
 					{
 						bGpuCaptureFailed = true;
@@ -375,54 +441,147 @@ namespace ADO_NS
 
 		const int32 TotalPx = SafeRes * SafeRes;
 		int32 ActivePx = 0;
+		int32 ActivePx0 = 0;
+		int32 ActivePx1 = 0;
+		int32 NanPx1 = 0;
 		int32 OverbrightPx = 0;
+		float EffectiveOverbrightRatio = 0.0f;
 		double TemporalSqSum = 0.0;
 		int32 TemporalCount = 0;
 
 		if (!bGpuCaptureFailed && bEmitterActiveAndVisible && VfxAov0.HdrColorPixels.Num() == TotalPx)
 		{
-			const bool bHasBg = (BgAov.HdrColorPixels.Num() == TotalPx);
+			const bool bHasBg0 = (BgAov.HdrColorPixels.Num() == TotalPx);
+			const bool bHasBg1 = bReframedMidLife ? (BgAov1.HdrColorPixels.Num() == TotalPx) : bHasBg0;
 			const bool bHasAov1 = (VfxAov1.HdrColorPixels.Num() == TotalPx);
-			for (int32 i = 0; i < TotalPx; ++i)
+			const bool bHasAov1Next = bReframedMidLife && (VfxAov1Next.HdrColorPixels.Num() == TotalPx);
+
+			if (bReframedMidLife)
 			{
-				const FLinearColor Bg = bHasBg ? BgAov.HdrColorPixels[i] : FLinearColor::Black;
-				const bool bBgFinite = FMath::IsFinite(Bg.R) && FMath::IsFinite(Bg.G) && FMath::IsFinite(Bg.B);
-				const FLinearColor SafeBg = bBgFinite ? Bg : FLinearColor::Black;
-
-				const FLinearColor& C0 = VfxAov0.HdrColorPixels[i];
-				const bool bC0Finite = FMath::IsFinite(C0.R) && FMath::IsFinite(C0.G) && FMath::IsFinite(C0.B);
-				const FLinearColor C1 = bHasAov1 ? VfxAov1.HdrColorPixels[i] : C0;
-				const bool bC1Finite = !bHasAov1 || (FMath::IsFinite(C1.R) && FMath::IsFinite(C1.G) && FMath::IsFinite(C1.B));
-
-				// Count at most 1 NaN/Inf per pixel across the two passes (and ignore NaNs already present in empty background sky)
-				if ((!bC0Finite || !bC1Finite) && bBgFinite)
+				// Evaluate Camera 0 (early) and Camera 1 (reframed mid-life) independently so distinct camera
+				// viewpoints never mix pixel indices in ActiveScreenCoverageRatio or OverbrightPixelRatio!
+				int32 OverbrightPx0 = 0;
+				int32 OverbrightPx1 = 0;
+				int32 NanPx0 = 0;
+				for (int32 i = 0; i < TotalPx; ++i)
 				{
-					++Report.NanOrInfPixelCount;
-					continue;
-				}
-				if (!bC0Finite && !bC1Finite) continue;
+					// Camera 0 pass (VfxAov0 vs BgAov)
+					{
+						const FLinearColor Bg0 = bHasBg0 ? BgAov.HdrColorPixels[i] : FLinearColor::Black;
+						const bool bBg0Finite = FMath::IsFinite(Bg0.R) && FMath::IsFinite(Bg0.G) && FMath::IsFinite(Bg0.B);
+						const FLinearColor SafeBg0 = bBg0Finite ? Bg0 : FLinearColor::Black;
+						const FLinearColor& C0 = VfxAov0.HdrColorPixels[i];
+						const bool bC0Finite = FMath::IsFinite(C0.R) && FMath::IsFinite(C0.G) && FMath::IsFinite(C0.B);
+						if (!bC0Finite && bBg0Finite)
+						{
+							++NanPx0;
+						}
+						else if (bC0Finite)
+						{
+							const float Diff0 = FMath::Abs(C0.R - SafeBg0.R) + FMath::Abs(C0.G - SafeBg0.G) + FMath::Abs(C0.B - SafeBg0.B);
+							if (Diff0 > 0.03f)
+							{
+								++ActivePx0;
+								const float ExcessLum0 = FMath::Max(0.0f, LinearLuminance(C0) - LinearLuminance(SafeBg0));
+								Report.PeakHdrLuminance = FMath::Max(Report.PeakHdrLuminance, ExcessLum0);
+								if (ExcessLum0 > MaxAllowedPeakHdrLuminance * 0.5f)
+								{
+									++OverbrightPx0;
+								}
+							}
+						}
+					}
 
-				const float Diff0 = bC0Finite ? (FMath::Abs(C0.R - SafeBg.R) + FMath::Abs(C0.G - SafeBg.G) + FMath::Abs(C0.B - SafeBg.B)) : 0.0f;
-				const float Diff1 = (bHasAov1 && bC1Finite) ? (FMath::Abs(C1.R - SafeBg.R) + FMath::Abs(C1.G - SafeBg.G) + FMath::Abs(C1.B - SafeBg.B)) : 0.0f;
-				if (Diff0 > 0.03f || Diff1 > 0.03f)
-				{
-					++ActivePx;
-					const float BgLum = LinearLuminance(SafeBg);
-					const float ExcessLum0 = (Diff0 > 0.03f && bC0Finite) ? FMath::Max(0.0f, LinearLuminance(C0) - BgLum) : 0.0f;
-					const float ExcessLum1 = (Diff1 > 0.03f && bHasAov1 && bC1Finite) ? FMath::Max(0.0f, LinearLuminance(C1) - BgLum) : 0.0f;
-					const float PeakPxLum = FMath::Max(ExcessLum0, ExcessLum1);
-					Report.PeakHdrLuminance = FMath::Max(Report.PeakHdrLuminance, PeakPxLum);
-					if (PeakPxLum > MaxAllowedPeakHdrLuminance * 0.5f)
+					// Camera 1 pass (VfxAov1 + VfxAov1Next vs BgAov1)
+					if (bHasAov1)
 					{
-						++OverbrightPx;
-					}
-					if (bHasAov1 && bC0Finite && bC1Finite)
-					{
-						const double dR = C1.R - C0.R, dG = C1.G - C0.G, dB = C1.B - C0.B;
-						TemporalSqSum += (dR * dR + dG * dG + dB * dB) / 3.0;
-						++TemporalCount;
+						const FLinearColor Bg1 = bHasBg1 ? BgAov1.HdrColorPixels[i] : FLinearColor::Black;
+						const bool bBg1Finite = FMath::IsFinite(Bg1.R) && FMath::IsFinite(Bg1.G) && FMath::IsFinite(Bg1.B);
+						const FLinearColor SafeBg1 = bBg1Finite ? Bg1 : FLinearColor::Black;
+						const FLinearColor& C1 = VfxAov1.HdrColorPixels[i];
+						const bool bC1Finite = FMath::IsFinite(C1.R) && FMath::IsFinite(C1.G) && FMath::IsFinite(C1.B);
+						const FLinearColor C1Next = bHasAov1Next ? VfxAov1Next.HdrColorPixels[i] : C1;
+						const bool bC1NextFinite = !bHasAov1Next || (FMath::IsFinite(C1Next.R) && FMath::IsFinite(C1Next.G) && FMath::IsFinite(C1Next.B));
+						if ((!bC1Finite || !bC1NextFinite) && bBg1Finite)
+						{
+							++NanPx1;
+						}
+						else if (bC1Finite || bC1NextFinite)
+						{
+							const float Diff1 = bC1Finite ? (FMath::Abs(C1.R - SafeBg1.R) + FMath::Abs(C1.G - SafeBg1.G) + FMath::Abs(C1.B - SafeBg1.B)) : 0.0f;
+							const float Diff1Next = (bHasAov1Next && bC1NextFinite) ? (FMath::Abs(C1Next.R - SafeBg1.R) + FMath::Abs(C1Next.G - SafeBg1.G) + FMath::Abs(C1Next.B - SafeBg1.B)) : 0.0f;
+							if (Diff1 > 0.03f || Diff1Next > 0.03f)
+							{
+								++ActivePx1;
+								const float Bg1Lum = LinearLuminance(SafeBg1);
+								const float ExcessLum1 = (Diff1 > 0.03f && bC1Finite) ? FMath::Max(0.0f, LinearLuminance(C1) - Bg1Lum) : 0.0f;
+								const float ExcessLum1Next = (Diff1Next > 0.03f && bHasAov1Next && bC1NextFinite) ? FMath::Max(0.0f, LinearLuminance(C1Next) - Bg1Lum) : 0.0f;
+								const float PeakPxLum1 = FMath::Max(ExcessLum1, ExcessLum1Next);
+								Report.PeakHdrLuminance = FMath::Max(Report.PeakHdrLuminance, PeakPxLum1);
+								if (PeakPxLum1 > MaxAllowedPeakHdrLuminance * 0.5f)
+								{
+									++OverbrightPx1;
+								}
+								if (bHasAov1Next && bC1Finite && bC1NextFinite)
+								{
+									const double dR = C1Next.R - C1.R, dG = C1Next.G - C1.G, dB = C1Next.B - C1.B;
+									TemporalSqSum += (dR * dR + dG * dG + dB * dB) / 3.0;
+									++TemporalCount;
+								}
+							}
+						}
 					}
 				}
+				Report.NanOrInfPixelCount = NanPx0 + NanPx1;
+				ActivePx = FMath::Max(ActivePx0, ActivePx1);
+				const float Ratio0 = (ActivePx0 > 0) ? (static_cast<float>(OverbrightPx0) / static_cast<float>(ActivePx0)) : 0.0f;
+				const float Ratio1 = (ActivePx1 > 0) ? (static_cast<float>(OverbrightPx1) / static_cast<float>(ActivePx1)) : 0.0f;
+				EffectiveOverbrightRatio = FMath::Max(Ratio0, Ratio1);
+			}
+			else
+			{
+				for (int32 i = 0; i < TotalPx; ++i)
+				{
+					const FLinearColor Bg = bHasBg0 ? BgAov.HdrColorPixels[i] : FLinearColor::Black;
+					const bool bBgFinite = FMath::IsFinite(Bg.R) && FMath::IsFinite(Bg.G) && FMath::IsFinite(Bg.B);
+					const FLinearColor SafeBg = bBgFinite ? Bg : FLinearColor::Black;
+
+					const FLinearColor& C0 = VfxAov0.HdrColorPixels[i];
+					const bool bC0Finite = FMath::IsFinite(C0.R) && FMath::IsFinite(C0.G) && FMath::IsFinite(C0.B);
+					const FLinearColor C1 = bHasAov1 ? VfxAov1.HdrColorPixels[i] : C0;
+					const bool bC1Finite = !bHasAov1 || (FMath::IsFinite(C1.R) && FMath::IsFinite(C1.G) && FMath::IsFinite(C1.B));
+
+					// Count at most 1 NaN/Inf per pixel across the two passes (ignoring NaNs already present in empty background sky)
+					if ((!bC0Finite || !bC1Finite) && bBgFinite)
+					{
+						++Report.NanOrInfPixelCount;
+						continue;
+					}
+					if (!bC0Finite && !bC1Finite) continue;
+
+					const float Diff0 = bC0Finite ? (FMath::Abs(C0.R - SafeBg.R) + FMath::Abs(C0.G - SafeBg.G) + FMath::Abs(C0.B - SafeBg.B)) : 0.0f;
+					const float Diff1 = (bHasAov1 && bC1Finite) ? (FMath::Abs(C1.R - SafeBg.R) + FMath::Abs(C1.G - SafeBg.G) + FMath::Abs(C1.B - SafeBg.B)) : 0.0f;
+					if (Diff0 > 0.03f || Diff1 > 0.03f)
+					{
+						++ActivePx;
+						const float BgLum = LinearLuminance(SafeBg);
+						const float ExcessLum0 = (Diff0 > 0.03f && bC0Finite) ? FMath::Max(0.0f, LinearLuminance(C0) - BgLum) : 0.0f;
+						const float ExcessLum1 = (Diff1 > 0.03f && bHasAov1 && bC1Finite) ? FMath::Max(0.0f, LinearLuminance(C1) - BgLum) : 0.0f;
+						const float PeakPxLum = FMath::Max(ExcessLum0, ExcessLum1);
+						Report.PeakHdrLuminance = FMath::Max(Report.PeakHdrLuminance, PeakPxLum);
+						if (PeakPxLum > MaxAllowedPeakHdrLuminance * 0.5f)
+						{
+							++OverbrightPx;
+						}
+						if (bHasAov1 && bC0Finite && bC1Finite)
+						{
+							const double dR = C1.R - C0.R, dG = C1.G - C0.G, dB = C1.B - C0.B;
+							TemporalSqSum += (dR * dR + dG * dG + dB * dB) / 3.0;
+							++TemporalCount;
+						}
+					}
+				}
+				EffectiveOverbrightRatio = (ActivePx > 0) ? (static_cast<float>(OverbrightPx) / static_cast<float>(ActivePx)) : 0.0f;
 			}
 		}
 		else if (!bGpuCaptureFailed && bEmitterActiveAndVisible && VfxAov0.DepthPixels.Num() == TotalPx)
@@ -440,7 +599,7 @@ namespace ADO_NS
 
 		Report.DifferentialActivePixelCount = ActivePx;
 		Report.ActiveScreenCoverageRatio = static_cast<float>(ActivePx) / static_cast<float>(FMath::Max(1, TotalPx));
-		Report.OverbrightPixelRatio = (ActivePx > 0) ? static_cast<float>(OverbrightPx) / static_cast<float>(ActivePx) : 0.0f;
+		Report.OverbrightPixelRatio = EffectiveOverbrightRatio;
 		Report.TemporalDeltaRms = (TemporalCount > 0) ? static_cast<float>(FMath::Sqrt(TemporalSqSum / static_cast<double>(TemporalCount))) : 0.0f;
 
 		Report.bDetectedNanOrInfPixels = (Report.NanOrInfPixelCount > 0);
@@ -465,28 +624,54 @@ namespace ADO_NS
 			const int32 H = SafeRes + 36;
 			TArray<FColor> Canvas;
 			Canvas.Init(FColor(16, 18, 22, 255), W * H);
+			// Choose one consistent camera for the PNG strip so Panel 1, Panel 2, and NaN overlays never mix cameras
+			const bool bUseCam1Strip = bReframedMidLife &&
+				(VfxAov1.HdrColorPixels.Num() == TotalPx) &&
+				(BgAov1.HdrColorPixels.Num() == TotalPx) &&
+				(ActivePx1 > 0 || NanPx1 > 0 || ActivePx0 == 0);
+			const bool bStripHasNext = bUseCam1Strip && (VfxAov1Next.HdrColorPixels.Num() == TotalPx);
 			for (int32 y = 0; y < SafeRes; ++y)
 			{
 				for (int32 x = 0; x < SafeRes; ++x)
 				{
 					const int32 Idx = y * SafeRes + x;
-					const FLinearColor C0 = VfxAov0.HdrColorPixels.IsValidIndex(Idx) ? VfxAov0.HdrColorPixels[Idx] : FLinearColor::Black;
-					const bool bC0Finite = FMath::IsFinite(C0.R) && FMath::IsFinite(C0.G) && FMath::IsFinite(C0.B);
-					const FLinearColor C1 = VfxAov1.HdrColorPixels.IsValidIndex(Idx) ? VfxAov1.HdrColorPixels[Idx] : C0;
-					const bool bC1Finite = FMath::IsFinite(C1.R) && FMath::IsFinite(C1.G) && FMath::IsFinite(C1.B);
-					const FLinearColor Bg = BgAov.HdrColorPixels.IsValidIndex(Idx) ? BgAov.HdrColorPixels[Idx] : FLinearColor::Black;
-					const bool bBgFinite = FMath::IsFinite(Bg.R) && FMath::IsFinite(Bg.G) && FMath::IsFinite(Bg.B);
-					const FLinearColor SafeBg = bBgFinite ? Bg : FLinearColor::Black;
-					const bool bNan = !bC0Finite || !bC1Finite;
-					Canvas[y * W + x] = bNan ? FColor(255, 0, 255, 255) : TonemapAcesToSrgb(C0);
-					const float Diff = bNan ? 1.0f : FMath::Clamp(
-						FMath::Max(
-							FMath::Abs(C0.R - SafeBg.R) + FMath::Abs(C0.G - SafeBg.G) + FMath::Abs(C0.B - SafeBg.B),
-							FMath::Abs(C1.R - SafeBg.R) + FMath::Abs(C1.G - SafeBg.G) + FMath::Abs(C1.B - SafeBg.B)) * 0.5f,
-						0.0f, 1.0f);
-					Canvas[y * W + (SafeRes + x)] = bNan
-						? FColor(255, 0, 255, 255)
-						: FColor(static_cast<uint8>(Diff * 255.0f), static_cast<uint8>(Diff * 180.0f), static_cast<uint8>(Diff * 40.0f), 255);
+					if (bUseCam1Strip)
+					{
+						const FLinearColor C1 = VfxAov1.HdrColorPixels[Idx];
+						const bool bC1Finite = FMath::IsFinite(C1.R) && FMath::IsFinite(C1.G) && FMath::IsFinite(C1.B);
+						const FLinearColor C1N = bStripHasNext ? VfxAov1Next.HdrColorPixels[Idx] : C1;
+						const bool bC1NFinite = !bStripHasNext || (FMath::IsFinite(C1N.R) && FMath::IsFinite(C1N.G) && FMath::IsFinite(C1N.B));
+						const FLinearColor Bg1 = BgAov1.HdrColorPixels[Idx];
+						const bool bBg1Finite = FMath::IsFinite(Bg1.R) && FMath::IsFinite(Bg1.G) && FMath::IsFinite(Bg1.B);
+						const FLinearColor SafeBg1 = bBg1Finite ? Bg1 : FLinearColor::Black;
+						const bool bNan = (!bC1Finite || !bC1NFinite) && bBg1Finite;
+						Canvas[y * W + x] = bNan ? FColor(255, 0, 255, 255) : TonemapAcesToSrgb(bC1Finite ? C1 : FLinearColor::Black);
+						const float Diff1Px = bC1Finite ? (FMath::Abs(C1.R - SafeBg1.R) + FMath::Abs(C1.G - SafeBg1.G) + FMath::Abs(C1.B - SafeBg1.B)) : 0.0f;
+						const float Diff1NPx = (bStripHasNext && bC1NFinite) ? (FMath::Abs(C1N.R - SafeBg1.R) + FMath::Abs(C1N.G - SafeBg1.G) + FMath::Abs(C1N.B - SafeBg1.B)) : 0.0f;
+						const float Diff = bNan ? 1.0f : FMath::Clamp(FMath::Max(Diff1Px, Diff1NPx) * 0.5f, 0.0f, 1.0f);
+						Canvas[y * W + (SafeRes + x)] = bNan
+							? FColor(255, 0, 255, 255)
+							: FColor(static_cast<uint8>(Diff * 255.0f), static_cast<uint8>(Diff * 180.0f), static_cast<uint8>(Diff * 40.0f), 255);
+					}
+					else
+					{
+						const FLinearColor C0 = VfxAov0.HdrColorPixels.IsValidIndex(Idx) ? VfxAov0.HdrColorPixels[Idx] : FLinearColor::Black;
+						const bool bC0Finite = FMath::IsFinite(C0.R) && FMath::IsFinite(C0.G) && FMath::IsFinite(C0.B);
+						const bool bSameCam1 = !bReframedMidLife && VfxAov1.HdrColorPixels.IsValidIndex(Idx);
+						const FLinearColor C1 = bSameCam1 ? VfxAov1.HdrColorPixels[Idx] : C0;
+						const bool bC1Finite = !bSameCam1 || (FMath::IsFinite(C1.R) && FMath::IsFinite(C1.G) && FMath::IsFinite(C1.B));
+						const FLinearColor Bg0 = BgAov.HdrColorPixels.IsValidIndex(Idx) ? BgAov.HdrColorPixels[Idx] : FLinearColor::Black;
+						const bool bBg0Finite = FMath::IsFinite(Bg0.R) && FMath::IsFinite(Bg0.G) && FMath::IsFinite(Bg0.B);
+						const FLinearColor SafeBg0 = bBg0Finite ? Bg0 : FLinearColor::Black;
+						const bool bNan = (!bC0Finite || !bC1Finite) && bBg0Finite;
+						Canvas[y * W + x] = bNan ? FColor(255, 0, 255, 255) : TonemapAcesToSrgb(bC0Finite ? C0 : FLinearColor::Black);
+						const float Diff0Px = bC0Finite ? (FMath::Abs(C0.R - SafeBg0.R) + FMath::Abs(C0.G - SafeBg0.G) + FMath::Abs(C0.B - SafeBg0.B)) : 0.0f;
+						const float Diff1Px = (bSameCam1 && bC1Finite) ? (FMath::Abs(C1.R - SafeBg0.R) + FMath::Abs(C1.G - SafeBg0.G) + FMath::Abs(C1.B - SafeBg0.B)) : 0.0f;
+						const float Diff = bNan ? 1.0f : FMath::Clamp(FMath::Max(Diff0Px, Diff1Px) * 0.5f, 0.0f, 1.0f);
+						Canvas[y * W + (SafeRes + x)] = bNan
+							? FColor(255, 0, 255, 255)
+							: FColor(static_cast<uint8>(Diff * 255.0f), static_cast<uint8>(Diff * 180.0f), static_cast<uint8>(Diff * 40.0f), 255);
+					}
 				}
 			}
 			DrawBitmapText(Canvas, W, H, TEXT("1: VFX HDR"), 8, 8, FColor(235, 240, 248, 255), 1);
