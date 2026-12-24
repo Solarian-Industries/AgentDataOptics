@@ -181,11 +181,16 @@ namespace ADO_NS
 				W->SendAllEndOfFrameUpdates();
 				// UE 5.9 SceneView.h:1971 returns AllowGPUParticleUpdate() == false for SceneCapture views, so
 				// GPUComputeSim Niagara emitters (e.g. AttributeReaderTrails, GPU ribbons/sprites) queue PendingTicks
-				// without executing during CaptureScene(). Ticking the world's FFXSystemInterface (zero Niagara link
-				// dependency!) triggers FNiagaraGpuComputeDispatch::ProcessPendingTicksFlush (NiagaraGpuComputeDispatch.cpp:345-530)!
+				// without executing during CaptureScene(). Resolve ONLY Niagara's FNiagaraGpuComputeDispatch interface
+				// from FFXSystemSet (zero Niagara link dependency, never ticks Cascade's FFXSystem!) and pass dt=0.0f
+				// to flush queued PendingTicks via ProcessPendingTicksFlush (NiagaraGpuComputeDispatch.cpp:101,189,345-530).
 				if (W->FXSystem != nullptr)
 				{
-					W->FXSystem->Tick(W, TickDeltaSeconds);
+					static const FName NiagaraBatcherName(TEXT("FNiagaraGpuComputeDispatch"));
+					if (FFXSystemInterface* NiagaraBatcher = W->FXSystem->GetInterface(NiagaraBatcherName))
+					{
+						NiagaraBatcher->Tick(W, 0.0f);
+					}
 				}
 			}
 			FlushRenderingCommands();
