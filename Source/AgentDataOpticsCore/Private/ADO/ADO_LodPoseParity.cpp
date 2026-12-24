@@ -16,6 +16,7 @@
 #include "Engine/SkeletalMesh.h"
 #include "Engine/SkeletalMeshLODSettings.h"
 #include "GameFramework/Actor.h"
+#include "Materials/MaterialInstanceDynamic.h"
 #include "MeshDescription.h"
 #include "Misc/App.h"
 #include "Misc/PackageName.h"
@@ -394,6 +395,226 @@ namespace ADO_NS
 		const bool bOrigEnableURO = TargetComponent->bEnableUpdateRateOptimizations;
 		const bool bOrigEnableAnim = TargetComponent->bEnableAnimation;
 		const bool bOrigForceRefPose = TargetComponent->bForceRefpose;
+		const bool bOrigHadAnimScriptInstance = (TargetComponent->GetAnimInstance() != nullptr);
+		const bool bOrigHadPostProcessInstance = (TargetComponent->PostProcessAnimInstance != nullptr);
+		const bool bTemporarilyEnableAnim = (OptionalAnimationAsset != nullptr) && !bOrigEnableAnim;
+#if WITH_EDITOR
+		const TArray<FTransform> OrigComponentSpaceTransforms =
+			(!bOrigEnableAnim && !TargetComponent->LeaderPoseComponent.IsValid())
+				? TargetComponent->GetComponentSpaceTransforms()
+				: TArray<FTransform>();
+#endif
+
+		struct FSavedAnimInstanceCurves
+		{
+			TMap<FName, float> Attr;
+			TMap<FName, float> Morph;
+			TMap<FName, float> Material;
+		};
+		auto CaptureAnimCurves = [](UAnimInstance* AnimInst) -> FSavedAnimInstanceCurves
+		{
+			FSavedAnimInstanceCurves C;
+			if (AnimInst)
+			{
+				C.Attr = AnimInst->GetAnimationCurveList(EAnimCurveType::AttributeCurve);
+				C.Morph = AnimInst->GetAnimationCurveList(EAnimCurveType::MorphTargetCurve);
+				C.Material = AnimInst->GetAnimationCurveList(EAnimCurveType::MaterialCurve);
+			}
+			return C;
+		};
+		auto RestoreAnimCurves = [](UAnimInstance* AnimInst, const FSavedAnimInstanceCurves& C)
+		{
+			if (!AnimInst) return;
+			FAnimationEvaluationContext EmptyEvalCtx;
+			// Two passes: pass 1 clears AnimationCurves (moving old material keys to MaterialParametersToClear),
+			// pass 2 clears MaterialParametersToClear.
+			AnimInst->UpdateCurvesToEvaluationContext(EmptyEvalCtx);
+			AnimInst->UpdateCurvesToEvaluationContext(EmptyEvalCtx);
+			TSet<FName> RestoredKeys;
+			for (const TPair<FName, float>& Pair : C.Attr)
+			{
+				RestoredKeys.Add(Pair.Key);
+				AnimInst->AddCurveValue(Pair.Key, Pair.Value, C.Morph.Contains(Pair.Key), C.Material.Contains(Pair.Key));
+			}
+			for (const TPair<FName, float>& Pair : C.Morph)
+			{
+				if (!RestoredKeys.Contains(Pair.Key))
+				{
+					RestoredKeys.Add(Pair.Key);
+					AnimInst->AddCurveValue(Pair.Key, Pair.Value, true, C.Material.Contains(Pair.Key));
+				}
+			}
+			for (const TPair<FName, float>& Pair : C.Material)
+			{
+				if (!RestoredKeys.Contains(Pair.Key))
+				{
+					AnimInst->AddCurveValue(Pair.Key, Pair.Value, false, true);
+				}
+			}
+		};
+		const FSavedAnimInstanceCurves OrigMainAnimCurves = bTemporarilyEnableAnim
+			? CaptureAnimCurves(TargetComponent->GetAnimInstance())
+			: FSavedAnimInstanceCurves();
+		const FSavedAnimInstanceCurves OrigPostProcessAnimCurves = bTemporarilyEnableAnim
+			? CaptureAnimCurves(TargetComponent->PostProcessAnimInstance)
+			: FSavedAnimInstanceCurves();
+
+		struct FSavedMeshSurfaceState
+		{
+			TWeakObjectPtr<USkinnedMeshComponent> Comp;
+			FMorphTargetWeightMap ActiveMorphTargets;
+			TArray<float> MorphTargetWeights;
+			TArray<TWeakObjectPtr<UMaterialInterface>> OverrideMaterials;
+			TArray<TWeakObjectPtr<UMaterialInterface>> MaterialSlotsOverlayMaterial;
+			TArray<TPair<TWeakObjectPtr<UMaterialInstanceDynamic>, TArray<FScalarParameterValue>>> SavedMidScalars;
+		};
+		auto CaptureSurfaceState = [](USkinnedMeshComponent* InComp) -> FSavedMeshSurfaceState
+		{
+			FSavedMeshSurfaceState S;
+			S.Comp = InComp;
+			S.ActiveMorphTargets = InComp->ActiveMorphTargets;
+			S.MorphTargetWeights = InComp->MorphTargetWeights;
+			S.OverrideMaterials.Reserve(InComp->OverrideMaterials.Num());
+			S.MaterialSlotsOverlayMaterial.Reserve(InComp->MaterialSlotsOverlayMaterial.Num());
+			TSet<UMaterialInstanceDynamic*> SeenMids;
+			for (UMaterialInterface* Mat : InComp->OverrideMaterials)
+			{
+				S.OverrideMaterials.Add(Mat);
+				if (UMaterialInstanceDynamic* Mid = Cast<UMaterialInstanceDynamic>(Mat); Mid && !SeenMids.Contains(Mid))
+				{
+					SeenMids.Add(Mid);
+					S.SavedMidScalars.Emplace(Mid, Mid->ScalarParameterValues);
+				}
+			}
+			for (UMaterialInterface* OverlayMat : InComp->MaterialSlotsOverlayMaterial)
+			{
+				S.MaterialSlotsOverlayMaterial.Add(OverlayMat);
+				if (UMaterialInstanceDynamic* Mid = Cast<UMaterialInstanceDynamic>(OverlayMat); Mid && !SeenMids.Contains(Mid))
+				{
+					SeenMids.Add(Mid);
+					S.SavedMidScalars.Emplace(Mid, Mid->ScalarParameterValues);
+				}
+			}
+			return S;
+		};
+		auto RestoreSurfaceState = [](const FSavedMeshSurfaceState& S, bool bRestoreMorphs)
+		{
+			USkinnedMeshComponent* Comp = S.Comp.Get();
+			if (!IsValid(Comp)) return;
+			if (bRestoreMorphs)
+			{
+				Comp->ActiveMorphTargets = S.ActiveMorphTargets;
+				Comp->MorphTargetWeights = S.MorphTargetWeights;
+			}
+			// Never call EmptyOverrideMaterials() because UE 5.9's EmptyOverrideMaterials() also wipes
+			// MaterialSlotsOverlayMaterial! Restore OverrideMaterials and MaterialSlotsOverlayMaterial independently.
+			const int32 OrigMatCount = S.OverrideMaterials.Num();
+			const bool bOverrideSizeChanged = (Comp->OverrideMaterials.Num() != OrigMatCount);
+			for (int32 m = 0; m < OrigMatCount; ++m)
+			{
+				UMaterialInterface* OrigMat = S.OverrideMaterials[m].Get();
+				if (!Comp->OverrideMaterials.IsValidIndex(m) || Comp->OverrideMaterials[m] != OrigMat)
+				{
+					Comp->SetMaterial(m, OrigMat);
+				}
+			}
+			for (int32 m = Comp->OverrideMaterials.Num() - 1; m >= OrigMatCount; --m)
+			{
+				Comp->SetMaterial(m, nullptr);
+			}
+			if (bOverrideSizeChanged)
+			{
+				// SetMaterial(m, nullptr) above already marked cached parameter name indices dirty.
+				Comp->OverrideMaterials.SetNum(OrigMatCount);
+				Comp->MarkRenderStateDirty();
+			}
+			bool bOverlayChanged = (Comp->MaterialSlotsOverlayMaterial.Num() != S.MaterialSlotsOverlayMaterial.Num());
+			if (!bOverlayChanged)
+			{
+				for (int32 m = 0; m < S.MaterialSlotsOverlayMaterial.Num(); ++m)
+				{
+					if (Comp->MaterialSlotsOverlayMaterial[m] != S.MaterialSlotsOverlayMaterial[m].Get())
+					{
+						bOverlayChanged = true;
+						break;
+					}
+				}
+			}
+			if (bOverlayChanged)
+			{
+				Comp->EmptyMaterialSlotsOverlayMaterial();
+				if (S.MaterialSlotsOverlayMaterial.Num() > 0)
+				{
+					TArray<TObjectPtr<UMaterialInterface>> RestoredOverlays;
+					RestoredOverlays.Reserve(S.MaterialSlotsOverlayMaterial.Num());
+					for (const TWeakObjectPtr<UMaterialInterface>& OverlayWeak : S.MaterialSlotsOverlayMaterial)
+					{
+						RestoredOverlays.Add(OverlayWeak.Get());
+					}
+					Comp->ApplyMaterialSlotsOverlayMaterial(RestoredOverlays);
+				}
+			}
+			for (const TPair<TWeakObjectPtr<UMaterialInstanceDynamic>, TArray<FScalarParameterValue>>& MidEntry : S.SavedMidScalars)
+			{
+				UMaterialInstanceDynamic* Mid = MidEntry.Key.Get();
+				if (!IsValid(Mid)) continue;
+				const TArray<FScalarParameterValue>& OrigScalars = MidEntry.Value;
+				bool bScalarsChanged = (Mid->ScalarParameterValues.Num() != OrigScalars.Num());
+				if (!bScalarsChanged)
+				{
+					for (int32 k = 0; k < OrigScalars.Num(); ++k)
+					{
+						if (!(Mid->ScalarParameterValues[k].ParameterInfo == OrigScalars[k].ParameterInfo) ||
+							Mid->ScalarParameterValues[k].ParameterValue != OrigScalars[k].ParameterValue)
+						{
+							bScalarsChanged = true;
+							break;
+						}
+					}
+				}
+				if (bScalarsChanged)
+				{
+					TArray<FMaterialParameterInfo> AddedParams;
+					for (const FScalarParameterValue& Cur : Mid->ScalarParameterValues)
+					{
+						const bool bWasOrig = OrigScalars.ContainsByPredicate([&Cur](const FScalarParameterValue& Orig)
+						{
+							return Orig.ParameterInfo == Cur.ParameterInfo;
+						});
+						if (!bWasOrig)
+						{
+							AddedParams.Add(Cur.ParameterInfo);
+						}
+					}
+					for (const FMaterialParameterInfo& AddedInfo : AddedParams)
+					{
+						float ParentVal = 0.0f;
+						if (Mid->Parent)
+						{
+							Mid->Parent->GetScalarParameterValue(AddedInfo, ParentVal);
+						}
+						Mid->SetScalarParameterValueByInfo(AddedInfo, ParentVal);
+					}
+					for (const FScalarParameterValue& Orig : OrigScalars)
+					{
+						Mid->SetScalarParameterValueByInfo(Orig.ParameterInfo, Orig.ParameterValue);
+					}
+				}
+			}
+			Comp->MarkRenderDynamicDataDirty();
+		};
+		TArray<FSavedMeshSurfaceState> SavedSurfaceStates;
+		if (OptionalAnimationAsset)
+		{
+			SavedSurfaceStates.Add(CaptureSurfaceState(TargetComponent));
+			for (const TWeakObjectPtr<USkinnedMeshComponent>& FollowerWeak : TargetComponent->GetFollowerPoseComponents())
+			{
+				if (USkinnedMeshComponent* Follower = FollowerWeak.Get(); IsValid(Follower) && Follower != TargetComponent)
+				{
+					SavedSurfaceStates.Add(CaptureSurfaceState(Follower));
+				}
+			}
+		}
 
 		ON_SCOPE_EXIT
 		{
@@ -411,52 +632,135 @@ namespace ADO_NS
 			LiveTarget->bOverrideMinLod = bOrigOverrideMinLod;
 			LiveTarget->MinLodModel = OrigMinLodModel;
 			LiveTarget->SetPredictedLODLevel(OrigPredictedLod);
-			LiveTarget->VisibilityBasedAnimTickOption = OrigVisTick;
-			LiveTarget->SetUpdateAnimationInEditor(bOrigUpdateAnimInEditor);
-			LiveTarget->SetDisablePostProcessBlueprint(bOrigDisablePostProcess);
-			LiveTarget->bEnableUpdateRateOptimizations = bOrigEnableURO;
 			if (OptionalAnimationAsset)
 			{
 				LiveTarget->bEnableAnimation = true;
 				if (OrigAnimMode == EAnimationMode::AnimationSingleNode)
 				{
-					if (LiveTarget->GetAnimationMode() != EAnimationMode::AnimationSingleNode)
+					if (!bOrigEnableAnim && !bOrigHadAnimScriptInstance)
 					{
-						LiveTarget->SetAnimationMode(EAnimationMode::AnimationSingleNode);
-					}
-					LiveTarget->AnimationData = OrigAnimData;
-					UAnimationAsset* RestoreAsset = bHadOrigSNI ? OrigSNIAsset.Get() : OrigAnimData.AnimToPlay.Get();
-					LiveTarget->SetAnimation(RestoreAsset);
-					LiveTarget->SetPlayRate(OrigSNIPlayRate);
-					LiveTarget->SetPosition(OrigSNITime, /*bFireNotifies=*/false);
-					if (bOrigSNIPlaying)
-					{
-						LiveTarget->Play(bOrigSNILooping);
+						LiveTarget->AnimationData = OrigAnimData;
+						LiveTarget->ClearAnimScriptInstance();
 					}
 					else
 					{
-						LiveTarget->Stop();
-						if (UAnimSingleNodeInstance* RestoredSNI = LiveTarget->GetSingleNodeInstance())
+						if (LiveTarget->GetAnimationMode() != EAnimationMode::AnimationSingleNode)
 						{
-							RestoredSNI->SetLooping(bOrigSNILooping);
+							LiveTarget->SetAnimationMode(EAnimationMode::AnimationSingleNode);
+						}
+						LiveTarget->AnimationData = OrigAnimData;
+						UAnimationAsset* RestoreAsset = bHadOrigSNI ? OrigSNIAsset.Get() : OrigAnimData.AnimToPlay.Get();
+						LiveTarget->SetAnimation(RestoreAsset);
+						LiveTarget->SetPlayRate(OrigSNIPlayRate);
+						LiveTarget->SetPosition(OrigSNITime, /*bFireNotifies=*/false);
+						if (bOrigSNIPlaying)
+						{
+							LiveTarget->Play(bOrigSNILooping);
+						}
+						else
+						{
+							LiveTarget->Stop();
+							if (UAnimSingleNodeInstance* RestoredSNI = LiveTarget->GetSingleNodeInstance())
+							{
+								RestoredSNI->SetLooping(bOrigSNILooping);
+							}
 						}
 					}
 				}
 				else
 				{
 					LiveTarget->AnimationData = OrigAnimData;
-					if (LiveTarget->GetAnimationMode() != OrigAnimMode)
+					if (!bOrigEnableAnim && !bOrigHadAnimScriptInstance)
+					{
+						if (LiveTarget->GetAnimationMode() != OrigAnimMode)
+						{
+							// Restore OrigAnimMode without spawning AnimClass or firing BeginPlay/OnAnimInitialized
+							// on a component that was originally disabled and had no AnimScriptInstance.
+							TSubclassOf<UAnimInstance> SavedAnimClass = LiveTarget->AnimClass;
+							LiveTarget->AnimClass = nullptr;
+							LiveTarget->SetAnimationMode(OrigAnimMode);
+							LiveTarget->AnimClass = SavedAnimClass;
+						}
+						LiveTarget->ClearAnimScriptInstance();
+					}
+					else if (LiveTarget->GetAnimationMode() != OrigAnimMode)
 					{
 						LiveTarget->SetAnimationMode(OrigAnimMode);
 					}
 				}
+				if (!bOrigEnableAnim && !bOrigHadPostProcessInstance && LiveTarget->PostProcessAnimInstance)
+				{
+					LiveTarget->PostProcessAnimInstance->EndNotifyStates();
+					LiveTarget->PostProcessAnimInstance->UninitializeAnimation();
+					LiveTarget->PostProcessAnimInstance = nullptr;
+				}
 			}
-			LiveTarget->bForceRefpose = bOrigForceRefPose;
 			const int32 RestoreLod = (OrigRawForcedLod > 0) ? (OrigRawForcedLod - 1) : FMath::Max(0, OrigPredictedLod);
-			LiveTarget->RecalcRequiredBones(RestoreLod);
-			LiveTarget->TickPose(0.0f, /*bNeedsValidRootMotion=*/false);
-			LiveTarget->RefreshBoneTransforms();
+			if (bOrigEnableAnim)
+			{
+				LiveTarget->RecalcRequiredBones(RestoreLod);
+				LiveTarget->bForceRefpose = bOrigForceRefPose;
+				LiveTarget->SetDisablePostProcessBlueprint(bOrigDisablePostProcess);
+				LiveTarget->TickPose(0.0f, /*bNeedsValidRootMotion=*/false);
+				LiveTarget->RefreshBoneTransforms();
+				// Restore leader + follower morphs, override materials, slot overlays, and MID scalars AFTER
+				// RefreshBoneTransforms() so UE 5.9's MaterialParametersToClear flush does not clobber pre-audit
+				// MID overrides to parent defaults, re-create leaked MIDs, or leave stale audited morphs on followers.
+				for (const FSavedMeshSurfaceState& Saved : SavedSurfaceStates)
+				{
+					RestoreSurfaceState(Saved, /*bRestoreMorphs=*/true);
+				}
+				LiveTarget->UpdateChildTransforms(EUpdateTransformFlags::OnlyUpdateIfUsingSocket);
+				LiveTarget->RefreshFollowerComponents();
+			}
+			else if (bTemporarilyEnableAnim)
+			{
+				// Flush audited curves out of AnimScriptInstance/PostProcessAnimInstance proxies BEFORE
+				// ApplyEditedComponentSpaceTransforms() so future Follower->UpdateFollowerComponent() or
+				// RefreshCurves() calls never re-push audited clip curves onto followers.
+				RestoreAnimCurves(LiveTarget->GetAnimInstance(), OrigMainAnimCurves);
+				RestoreAnimCurves(LiveTarget->PostProcessAnimInstance, OrigPostProcessAnimCurves);
+
+				// Restore exact pre-audit ComponentSpaceTransforms (preserving either RefPose or any frozen
+				// non-RefPose verbatim), morph targets, material curves, and follower/socket sync without calling
+				// TickPose, RefreshBoneTransforms, or toggling SetDisablePostProcessBlueprint.
+				LiveTarget->RecalcRequiredBones(RestoreLod);
+				LiveTarget->bForceRefpose = bOrigForceRefPose;
+				LiveTarget->SetDisablePostProcessBlueprint(bOrigDisablePostProcess);
+				LiveTarget->bEnableAnimation = false;
+#if WITH_EDITOR
+				if (!LiveTarget->LeaderPoseComponent.IsValid() &&
+					OrigComponentSpaceTransforms.Num() > 0 &&
+					LiveTarget->GetEditableComponentSpaceTransforms().Num() == OrigComponentSpaceTransforms.Num())
+				{
+					LiveTarget->GetEditableComponentSpaceTransforms() = OrigComponentSpaceTransforms;
+					LiveTarget->ApplyEditedComponentSpaceTransforms();
+				}
+#else
+				LiveTarget->bEnableAnimation = true;
+				LiveTarget->bForceRefpose = true;
+				LiveTarget->SetDisablePostProcessBlueprint(true);
+				LiveTarget->RefreshBoneTransforms();
+				LiveTarget->bForceRefpose = bOrigForceRefPose;
+				LiveTarget->SetDisablePostProcessBlueprint(bOrigDisablePostProcess);
+				LiveTarget->bEnableAnimation = false;
+#endif
+				for (const FSavedMeshSurfaceState& Saved : SavedSurfaceStates)
+				{
+					RestoreSurfaceState(Saved, /*bRestoreMorphs=*/true);
+				}
+				LiveTarget->UpdateChildTransforms(EUpdateTransformFlags::OnlyUpdateIfUsingSocket);
+				LiveTarget->RefreshFollowerComponents();
+			}
+			else
+			{
+				LiveTarget->bForceRefpose = bOrigForceRefPose;
+				LiveTarget->SetDisablePostProcessBlueprint(bOrigDisablePostProcess);
+			}
 			LiveTarget->bEnableAnimation = bOrigEnableAnim;
+			LiveTarget->VisibilityBasedAnimTickOption = OrigVisTick;
+			LiveTarget->SetUpdateAnimationInEditor(bOrigUpdateAnimInEditor);
+			LiveTarget->bEnableUpdateRateOptimizations = bOrigEnableURO;
 			LiveTarget->UpdateLODStatus();
 			LiveTarget->MarkRenderStateDirty();
 			if (LiveTarget->IsRegistered())
@@ -465,14 +769,21 @@ namespace ADO_NS
 			}
 		};
 
-		// Synchronously enable bEnableAnimation and clear bForceRefpose so UE 5.9 SetAnimation/SetPosition/
-		// TickAnimation/RefreshBoneTransforms evaluate across LODs instead of silently early-returning.
-		TargetComponent->bEnableAnimation = true;
-		TargetComponent->bForceRefpose = false;
-		TargetComponent->VisibilityBasedAnimTickOption = EVisibilityBasedAnimTickOption::AlwaysTickPoseAndRefreshBones;
-		TargetComponent->SetUpdateAnimationInEditor(true);
-		TargetComponent->SetDisablePostProcessBlueprint(false);
-		TargetComponent->bEnableUpdateRateOptimizations = false;
+		// Synchronously enable bEnableAnimation and clear bForceRefpose ONLY when an explicit animation asset is
+		// supplied (otherwise respect bEnableAnimation=false / bForceRefpose=true so a read-only audit never
+		// evaluates or mutates a disabled/frozen component's pose).
+		if (OptionalAnimationAsset)
+		{
+			TargetComponent->bEnableAnimation = true;
+			TargetComponent->bForceRefpose = false;
+		}
+		if (bOrigEnableAnim || OptionalAnimationAsset != nullptr)
+		{
+			TargetComponent->VisibilityBasedAnimTickOption = EVisibilityBasedAnimTickOption::AlwaysTickPoseAndRefreshBones;
+			TargetComponent->SetUpdateAnimationInEditor(true);
+			TargetComponent->SetDisablePostProcessBlueprint(false);
+			TargetComponent->bEnableUpdateRateOptimizations = false;
+		}
 
 		auto EvaluateAtLod = [&](int32 LodIdx)
 		{
@@ -487,15 +798,23 @@ namespace ADO_NS
 			LiveTarget->bOverrideMinLod = true;
 			LiveTarget->MinLodModel = LodIdx;
 			LiveTarget->SetPredictedLODLevel(LodIdx);
-			LiveTarget->RecalcRequiredBones(LodIdx);
+			if (LiveTarget->bEnableAnimation)
+			{
+				LiveTarget->RecalcRequiredBones(LodIdx);
+			}
 			if (OptionalAnimationAsset)
 			{
 				// Explicit setup (instead of OverrideAnimationData) because SetAnimationMode is a no-op when
 				// TargetComponent is already in AnimationSingleNode, which otherwise ignores OptionalAnimationAsset/SampleTimeSec
-				// and advances any playing clip by 32 ms per LOD!
+				// and advances any playing clip by 32 ms per LOD! Also initialize SNI if the component was registered
+				// with bEnableAnimation=false while already in AnimationSingleNode mode (AnimScriptInstance==nullptr).
 				if (LiveTarget->GetAnimationMode() != EAnimationMode::AnimationSingleNode)
 				{
 					LiveTarget->SetAnimationMode(EAnimationMode::AnimationSingleNode);
+				}
+				else if (!LiveTarget->GetSingleNodeInstance())
+				{
+					LiveTarget->InitializeAnimScriptInstance(/*bForceReinit=*/true);
 				}
 				LiveTarget->SetAnimation(OptionalAnimationAsset);
 				LiveTarget->SetPlayRate(0.0f);
@@ -513,13 +832,16 @@ namespace ADO_NS
 				LiveTarget->UpdateLODStatus();
 				LiveTarget->RecreateRenderState_Concurrent();
 			}
-			// Use zero dt when sampling the live animation so LOD 0..N-1 compare the exact same timestamp!
-			const float EvalDt = OptionalAnimationAsset ? 0.016f : 0.0f;
-			LiveTarget->TickPose(EvalDt, /*bNeedsValidRootMotion=*/false);
-			LiveTarget->RefreshBoneTransforms();
-			if (!WeakTarget.IsValid()) return;
-			LiveTarget->TickPose(EvalDt, /*bNeedsValidRootMotion=*/false);
-			LiveTarget->RefreshBoneTransforms();
+			if (LiveTarget->bEnableAnimation)
+			{
+				// Use zero dt when sampling the live animation so LOD 0..N-1 compare the exact same timestamp!
+				const float EvalDt = OptionalAnimationAsset ? 0.016f : 0.0f;
+				LiveTarget->TickPose(EvalDt, /*bNeedsValidRootMotion=*/false);
+				LiveTarget->RefreshBoneTransforms();
+				if (!WeakTarget.IsValid()) return;
+				LiveTarget->TickPose(EvalDt, /*bNeedsValidRootMotion=*/false);
+				LiveTarget->RefreshBoneTransforms();
+			}
 		};
 
 		// Warm up LOD 0 first so LOD 0 isn't stale from any prior frame
@@ -577,7 +899,15 @@ namespace ADO_NS
 				? TargetComponent->GetSocketTransform(ResolvedRefBone, RTS_Component).GetLocation()
 				: FVector::ZeroVector;
 
-			const TArray<FBoneIndexType>& RequiredBones = TargetComponent->RequiredBones;
+			TArray<FBoneIndexType> ScratchRequiredBones;
+			TArray<FBoneIndexType> ScratchFillRequiredBones;
+			if (!TargetComponent->bEnableAnimation)
+			{
+				TargetComponent->ComputeRequiredBones(ScratchRequiredBones, ScratchFillRequiredBones, LodIdx, /*bIgnorePhysicsAsset=*/false);
+			}
+			const TArray<FBoneIndexType>& RequiredBones = TargetComponent->bEnableAnimation
+				? TargetComponent->RequiredBones
+				: ScratchRequiredBones;
 
 			for (const FName& BoneName : AuditBones)
 			{

@@ -25,7 +25,9 @@
 
 #include "AssetCompilingManager.h"
 #include "Animation/AnimData/IAnimationDataController.h"
+#include "Animation/AnimInstance.h"
 #include "Animation/AnimSequence.h"
+#include "Animation/MorphTarget.h"
 #include "Animation/Skeleton.h"
 #include "AnimationUtils.h"
 #include "Blueprint/UserWidget.h"
@@ -64,6 +66,7 @@
 #include "Materials/MaterialExpressionFunctionInput.h"
 #include "Materials/MaterialExpressionFunctionOutput.h"
 #include "Materials/MaterialExpressionMaterialFunctionCall.h"
+#include "Materials/MaterialExpressionScalarParameter.h"
 #include "Materials/MaterialExpressionStaticSwitch.h"
 #include "Materials/MaterialExpressionTextureObjectParameter.h"
 #include "Materials/MaterialExpressionTextureSample.h"
@@ -4681,6 +4684,29 @@ bool FADOStarshipTroopersPdVendoredLensesTest::RunTest(const FString& Parameters
 			{ TEXT("clavicle_l"), 2, FTransform(FVector(10.0, 0.0, 15.0)) }
 		};
 		TStrongObjectPtr<USkeletalMesh> TwoLodMesh(ADOPoseTestHelpers::BuildSkeletonOnlyMesh(TEXT("ADO_ST_SingleNodeLod"), LodBones, 2));
+		// Register a real UMorphTarget and material/morph curve metadata so LOD parity tests also verify
+		// morph-target, material-curve, and LeaderPoseComponent follower + socket restoration.
+		if (TwoLodMesh.IsValid())
+		{
+			UMorphTarget* TestMorph = NewObject<UMorphTarget>(TwoLodMesh.Get(), FName(TEXT("ADO_TestMorph")));
+			TestMorph->BaseSkelMesh = TwoLodMesh.Get();
+			TArray<FMorphTargetLODModel>& MorphLods = TestMorph->GetMorphLODModels();
+			MorphLods.SetNum(1);
+			FMorphTargetDelta D0;
+			D0.SourceIdx = 0;
+			D0.PositionDelta = FVector3f(0.0f, 0.0f, 5.0f);
+			MorphLods[0].Vertices.Add(D0);
+			MorphLods[0].NumVertices = 1;
+			MorphLods[0].NumBaseMeshVerts = 3;
+			MorphLods[0].SectionIndices.Add(0);
+			TwoLodMesh->RegisterMorphTarget(TestMorph, /*bInvalidateRenderData=*/false);
+			TwoLodMesh->InitMorphTargets(/*bInKeepEmptyMorphTargets=*/false);
+			if (USkeleton* Skel = TwoLodMesh->GetSkeleton())
+			{
+				Skel->AccumulateCurveMetaData(FName(TEXT("ADO_TestMorph")), /*bMaterialSet=*/false, /*bMorphtargetSet=*/true);
+				Skel->AccumulateCurveMetaData(FName(TEXT("ADO_TestMatCurve")), /*bMaterialSet=*/true, /*bMorphtargetSet=*/false);
+			}
+		}
 		TStrongObjectPtr<UAnimSequence> MovingAnim(NewObject<UAnimSequence>(GetTransientPackage(),
 			MakeUniqueObjectName(GetTransientPackage(), UAnimSequence::StaticClass(), TEXT("ADO_ST_MovingAnim")), RF_Transient));
 		MovingAnim->SetSkeleton(TwoLodMesh->GetSkeleton());
@@ -4708,6 +4734,15 @@ bool FADOStarshipTroopersPdVendoredLensesTest::RunTest(const FString& Parameters
 				SclKeys.Add(FVector3f::OneVector);
 			}
 			Ctrl.SetBoneTrackKeys(FName(TEXT("clavicle_l")), PosKeys, RotKeys, SclKeys, false);
+			for (const TCHAR* CurveName : { TEXT("ADO_TestMorph"), TEXT("ADO_TestMatCurve") })
+			{
+				const FAnimationCurveIdentifier CurveId(FName(CurveName), ERawCurveTrackTypes::RCT_Float);
+				Ctrl.AddCurve(CurveId, 0x00000004, false);
+				TArray<FRichCurveKey> Keys;
+				Keys.Add(FRichCurveKey(0.0f, 0.9f));
+				Keys.Add(FRichCurveKey(0.5f, 0.9f));
+				Ctrl.SetCurveKeys(CurveId, Keys, false);
+			}
 			Ctrl.NotifyPopulated();
 			Ctrl.CloseBracket(false);
 			FAssetCompilingManager::Get().FinishAllCompilation();
@@ -4728,6 +4763,223 @@ bool FADOStarshipTroopersPdVendoredLensesTest::RunTest(const FString& Parameters
 			LodComp, MovingAnim.Get(), 0.25f, TEXT("clavicle_l"));
 		TestTrue(FString::Printf(TEXT("Already-in-AnimationSingleNode moving-clip LOD parity audit passes cleanly (%s)"), *LodRep.SummaryLog), LodRep.bPassed);
 		TestTrue(FString::Printf(TEXT("MaxBoneDriftMm <= 0.1 mm (actual=%.3f)"), LodRep.MaxBoneDriftMm), LodRep.MaxBoneDriftMm <= 0.1f);
+
+		// Regression: bEnableAnimation==false components must remain disabled and preserve their exact pre-audit pose,
+		// morph targets, material curves, and LeaderPoseComponent followers + socket children across all edge cases.
+		{
+			TStrongObjectPtr<UMaterial> CurveMat(NewObject<UMaterial>(GetTransientPackage(),
+				MakeUniqueObjectName(GetTransientPackage(), UMaterial::StaticClass(), TEXT("ADO_ST_CurveMat")), RF_Transient));
+			UMaterialExpressionScalarParameter* CurveParam = NewObject<UMaterialExpressionScalarParameter>(CurveMat.Get());
+			CurveParam->ParameterName = FName(TEXT("ADO_TestMatCurve"));
+			// Deliberately distinct from MID override (0.25f) so clobber-to-parent-default bugs fail immediately!
+			CurveParam->DefaultValue = 0.10f;
+			CurveMat->GetExpressionCollection().AddExpression(CurveParam);
+			CurveMat->GetEditorOnlyData()->EmissiveColor.Connect(0, CurveParam);
+			CurveMat->PreEditChange(nullptr);
+			CurveMat->PostEditChange();
+
+			AActor* DisabledAnimActor = World->SpawnActor<AActor>();
+			DisabledAnimActor->SetActorLocation(FVector(2200.0, 0.0, 0.0));
+			USkeletalMeshComponent* DisabledComp = NewObject<USkeletalMeshComponent>(DisabledAnimActor, TEXT("DisabledAnimBody"));
+			DisabledComp->SetSkeletalMesh(TwoLodMesh.Get());
+			DisabledComp->bPropagateCurvesToFollowers = true;
+			DisabledAnimActor->SetRootComponent(DisabledComp);
+			DisabledComp->RegisterComponent();
+
+			UMaterialInstanceDynamic* LeaderMid = UMaterialInstanceDynamic::Create(CurveMat.Get(), DisabledComp);
+			LeaderMid->SetScalarParameterValue(FName(TEXT("ADO_TestMatCurve")), 0.25f);
+			DisabledComp->SetMaterial(0, LeaderMid);
+
+			USkeletalMeshComponent* FollowerComp = NewObject<USkeletalMeshComponent>(DisabledAnimActor, TEXT("DisabledFollowerMesh"));
+			FollowerComp->SetSkeletalMesh(TwoLodMesh.Get());
+			FollowerComp->SetupAttachment(DisabledComp);
+			FollowerComp->RegisterComponent();
+			FollowerComp->SetLeaderPoseComponent(DisabledComp);
+			UMaterialInstanceDynamic* FollowerMid = UMaterialInstanceDynamic::Create(CurveMat.Get(), FollowerComp);
+			FollowerMid->SetScalarParameterValue(FName(TEXT("ADO_TestMatCurve")), 0.25f);
+			FollowerComp->SetMaterial(0, FollowerMid);
+
+			USceneComponent* FollowerSocketChild = NewObject<USceneComponent>(DisabledAnimActor, TEXT("FollowerSocketChild"));
+			FollowerSocketChild->SetupAttachment(FollowerComp, FName(TEXT("clavicle_l")));
+			FollowerSocketChild->RegisterComponent();
+			DisabledComp->RefreshFollowerComponents();
+
+			DisabledComp->SetAnimationMode(EAnimationMode::AnimationSingleNode);
+			DisabledComp->SetAnimation(MovingAnim.Get());
+			DisabledComp->SetPosition(0.5f, /*bFireNotifies=*/false);
+			DisabledComp->Stop();
+			// Disable animation while ComponentSpaceTransforms is still at RefPose (Z=145cm); before the fix,
+			// AuditSkeletalMeshLodPoseParity forced bEnableAnimation=true and ticked MovingAnim(0.5f) (+30cm drift).
+			DisabledComp->bEnableAnimation = false;
+
+			const int32 ClavBoneIdx = DisabledComp->GetBoneIndex(FName(TEXT("clavicle_l")));
+			TestTrue(TEXT("DisabledAnimBody has valid clavicle_l bone"), ClavBoneIdx != INDEX_NONE);
+			if (ClavBoneIdx != INDEX_NONE)
+			{
+				const FVector PreAuditClavCS = DisabledComp->GetBoneTransform(ClavBoneIdx, FTransform::Identity).GetLocation();
+				const double PreFollowerSocketZ = FollowerSocketChild->GetComponentLocation().Z;
+				TestTrue(FString::Printf(TEXT("Fixture starts at RefPose Z==145cm (actual=%.3f)"), PreAuditClavCS.Z),
+					FMath::IsNearlyEqual(PreAuditClavCS.Z, 145.0, 0.01));
+
+				// (a) Live audit (nullptr): must not tick, evaluate, or mutate frozen pose
+				const FADOSkeletalLodPoseParityReport LiveDisabledRep = Sub->AuditSkeletalMeshLodPoseParity(
+					DisabledComp, nullptr, 0.0f, TEXT("clavicle_l"));
+				TestTrue(FString::Printf(TEXT("Disabled-anim live audit passes (%s)"), *LiveDisabledRep.SummaryLog), LiveDisabledRep.bPassed);
+				TestFalse(TEXT("bEnableAnimation remains false after live audit"), static_cast<bool>(DisabledComp->bEnableAnimation));
+				const double LivePoseDeltaCm = FVector::Distance(PreAuditClavCS, DisabledComp->GetBoneTransform(ClavBoneIdx, FTransform::Identity).GetLocation());
+				TestTrue(FString::Printf(TEXT("Disabled-anim live audit preserves frozen pose (delta=%.4f cm)"), LivePoseDeltaCm),
+					LivePoseDeltaCm <= 0.01);
+
+				// (b) Explicit clip audit (t=0.5s -> rel Z=45cm, morph=0.9, matCurve=0.9):
+				//     must evaluate animated clip AND restore leader/follower poses, sockets, morphs, and material curves!
+				const FADOSkeletalLodPoseParityReport ExplicitDisabledRep = Sub->AuditSkeletalMeshLodPoseParity(
+					DisabledComp, MovingAnim.Get(), 0.5f, TEXT("clavicle_l"));
+				TestTrue(FString::Printf(TEXT("Disabled-anim explicit-clip audit passes (%s)"), *ExplicitDisabledRep.SummaryLog), ExplicitDisabledRep.bPassed);
+				TestTrue(TEXT("Explicit clip audit actually evaluated animated pose (rel Z >= 40 cm)"),
+					ExplicitDisabledRep.Samples.Num() > 0 && ExplicitDisabledRep.Samples[0].RelativePosToRefBoneCm.Z >= 40.0);
+				TestFalse(TEXT("bEnableAnimation restored to false after explicit-clip audit"), static_cast<bool>(DisabledComp->bEnableAnimation));
+				const double ExplicitPoseDeltaCm = FVector::Distance(PreAuditClavCS, DisabledComp->GetBoneTransform(ClavBoneIdx, FTransform::Identity).GetLocation());
+				TestTrue(FString::Printf(TEXT("Disabled-anim explicit-clip audit restores exact pre-audit pose (delta=%.4f cm)"), ExplicitPoseDeltaCm),
+					ExplicitPoseDeltaCm <= 0.01);
+				const double PostFollowerSocketDeltaCm = FMath::Abs(FollowerSocketChild->GetComponentLocation().Z - PreFollowerSocketZ);
+				TestTrue(FString::Printf(TEXT("Follower socket child restored to pre-audit Z (delta=%.4f cm)"), PostFollowerSocketDeltaCm),
+					PostFollowerSocketDeltaCm <= 0.01);
+				TestEqual(TEXT("Leader ActiveMorphTargets restored empty"), DisabledComp->ActiveMorphTargets.Num(), 0);
+				TestEqual(TEXT("Follower ActiveMorphTargets restored empty"), FollowerComp->ActiveMorphTargets.Num(), 0);
+				float PostLeaderCurve = -1.0f, PostFollowerCurve = -1.0f;
+				LeaderMid->GetScalarParameterValue(FName(TEXT("ADO_TestMatCurve")), PostLeaderCurve);
+				FollowerMid->GetScalarParameterValue(FName(TEXT("ADO_TestMatCurve")), PostFollowerCurve);
+				TestTrue(FString::Printf(TEXT("Leader MID scalar restored to 0.25 (actual=%.3f)"), PostLeaderCurve),
+					FMath::IsNearlyEqual(PostLeaderCurve, 0.25f, 0.01f));
+				TestTrue(FString::Printf(TEXT("Follower MID scalar restored to 0.25 (actual=%.3f)"), PostFollowerCurve),
+					FMath::IsNearlyEqual(PostFollowerCurve, 0.25f, 0.01f));
+
+				// Verify AnimScriptInstance proxy curves were flushed (subsequent UpdateFollowerComponent must NOT re-push 0.9 curves!)
+				FollowerComp->UpdateFollowerComponent();
+				TestEqual(TEXT("Follower ActiveMorphTargets remain empty after subsequent UpdateFollowerComponent"),
+					FollowerComp->ActiveMorphTargets.Num(), 0);
+				float PostUpdateFollowerCurve = -1.0f;
+				FollowerMid->GetScalarParameterValue(FName(TEXT("ADO_TestMatCurve")), PostUpdateFollowerCurve);
+				TestTrue(FString::Printf(TEXT("Follower MID scalar remains 0.25 after UpdateFollowerComponent (actual=%.3f)"), PostUpdateFollowerCurve),
+					FMath::IsNearlyEqual(PostUpdateFollowerCurve, 0.25f, 0.01f));
+
+				// (d) Frozen non-RefPose preservation: pose at t=0.5s (Z=175cm), freeze with bEnableAnimation=false,
+				//     then audit with MovingAnim at t=0.0s (rel Z=15cm) and verify frozen Z=175cm pose is preserved!
+				DisabledComp->bEnableAnimation = true;
+				DisabledComp->SetPosition(0.5f, /*bFireNotifies=*/false);
+				DisabledComp->TickPose(0.0f, /*bNeedsValidRootMotion=*/false);
+				DisabledComp->RefreshBoneTransforms();
+				DisabledComp->RefreshFollowerComponents();
+				DisabledComp->bEnableAnimation = false;
+				// Confirm fixture's morph + material curves genuinely fired in UE 5.9 (non-vacuous test guard!)
+				TestTrue(TEXT("Fixture morph curve actually fired during MovingAnim eval"), DisabledComp->ActiveMorphTargets.Num() > 0);
+				float FiredLeaderCurve = -1.0f;
+				LeaderMid->GetScalarParameterValue(FName(TEXT("ADO_TestMatCurve")), FiredLeaderCurve);
+				TestTrue(FString::Printf(TEXT("Fixture material curve actually fired to ~0.9 (actual=%.3f)"), FiredLeaderCurve),
+					FiredLeaderCurve >= 0.85f);
+				const FVector FrozenClavCS = DisabledComp->GetBoneTransform(ClavBoneIdx, FTransform::Identity).GetLocation();
+				const double FrozenFollowerSocketZ = FollowerSocketChild->GetComponentLocation().Z;
+				TestTrue(FString::Printf(TEXT("Frozen non-RefPose fixture posed at Z==175cm (actual=%.3f)"), FrozenClavCS.Z),
+					FMath::IsNearlyEqual(FrozenClavCS.Z, 175.0, 0.1));
+
+				const FADOSkeletalLodPoseParityReport FrozenAuditRep = Sub->AuditSkeletalMeshLodPoseParity(
+					DisabledComp, MovingAnim.Get(), 0.0f, TEXT("clavicle_l"));
+				TestTrue(FString::Printf(TEXT("Frozen non-RefPose explicit audit passes (%s)"), *FrozenAuditRep.SummaryLog), FrozenAuditRep.bPassed);
+				TestTrue(TEXT("Frozen non-RefPose audit actually evaluated t=0.0s clip (rel Z <= 20 cm)"),
+					FrozenAuditRep.Samples.Num() > 0 && FrozenAuditRep.Samples[0].RelativePosToRefBoneCm.Z <= 20.0);
+				TestFalse(TEXT("bEnableAnimation remains false after frozen non-RefPose audit"), static_cast<bool>(DisabledComp->bEnableAnimation));
+				const double FrozenDeltaCm = FVector::Distance(FrozenClavCS, DisabledComp->GetBoneTransform(ClavBoneIdx, FTransform::Identity).GetLocation());
+				TestTrue(FString::Printf(TEXT("Frozen non-RefPose preserved verbatim after explicit audit (delta=%.4f cm)"), FrozenDeltaCm),
+					FrozenDeltaCm <= 0.01);
+				const double FrozenFollowerSocketDeltaCm = FMath::Abs(FollowerSocketChild->GetComponentLocation().Z - FrozenFollowerSocketZ);
+				TestTrue(FString::Printf(TEXT("Frozen follower socket child preserved verbatim (delta=%.4f cm)"), FrozenFollowerSocketDeltaCm),
+					FrozenFollowerSocketDeltaCm <= 0.01);
+			}
+
+			// (e) Enabled-anim leader + follower audited with MovingAnim (curves): verify MaterialParametersToClear
+			//     does NOT clobber LeaderMid (0.25 vs 0.10 default), does NOT leave stale morphs on Follower, does NOT
+			//     leak OverrideMaterials MIDs on an un-overridden Follower, and preserves MaterialSlotsOverlayMaterial!
+			{
+				AActor* EnabledActor = World->SpawnActor<AActor>();
+				EnabledActor->SetActorLocation(FVector(2600.0, 0.0, 0.0));
+				USkeletalMeshComponent* EnabledLeader = NewObject<USkeletalMeshComponent>(EnabledActor, TEXT("EnabledLeaderBody"));
+				EnabledLeader->SetSkeletalMesh(TwoLodMesh.Get());
+				EnabledLeader->bPropagateCurvesToFollowers = true;
+				EnabledActor->SetRootComponent(EnabledLeader);
+				EnabledLeader->RegisterComponent();
+				UMaterialInstanceDynamic* EnabledLeaderMid = UMaterialInstanceDynamic::Create(CurveMat.Get(), EnabledLeader);
+				EnabledLeaderMid->SetScalarParameterValue(FName(TEXT("ADO_TestMatCurve")), 0.25f);
+				EnabledLeader->SetMaterial(0, EnabledLeaderMid);
+
+				USkeletalMeshComponent* EnabledFollower = NewObject<USkeletalMeshComponent>(EnabledActor, TEXT("EnabledFollowerOverlay"));
+				EnabledFollower->SetSkeletalMesh(TwoLodMesh.Get());
+				EnabledFollower->SetupAttachment(EnabledLeader);
+				EnabledFollower->RegisterComponent();
+				EnabledFollower->SetLeaderPoseComponent(EnabledLeader);
+				// Empty OverrideMaterials + explicit MaterialSlotsOverlayMaterial entry (must survive audit!)
+				EnabledFollower->MaterialSlotsOverlayMaterial.Add(CurveMat.Get());
+
+				const FADOSkeletalLodPoseParityReport EnabledRep = Sub->AuditSkeletalMeshLodPoseParity(
+					EnabledLeader, MovingAnim.Get(), 0.5f, TEXT("clavicle_l"));
+				TestTrue(FString::Printf(TEXT("Enabled-anim leader+follower explicit audit passes (%s)"), *EnabledRep.SummaryLog), EnabledRep.bPassed);
+				float PostEnabledLeaderCurve = -1.0f;
+				EnabledLeaderMid->GetScalarParameterValue(FName(TEXT("ADO_TestMatCurve")), PostEnabledLeaderCurve);
+				TestTrue(FString::Printf(TEXT("Enabled-anim leader MID preserved at 0.25 (not clobbered to 0.10 default; actual=%.3f)"), PostEnabledLeaderCurve),
+					FMath::IsNearlyEqual(PostEnabledLeaderCurve, 0.25f, 0.01f));
+				TestEqual(TEXT("Enabled-anim follower ActiveMorphTargets restored empty"), EnabledFollower->ActiveMorphTargets.Num(), 0);
+				TestEqual(TEXT("Enabled-anim follower OverrideMaterials remains empty (no leaked MID)"), EnabledFollower->OverrideMaterials.Num(), 0);
+				TestEqual(TEXT("Enabled-anim follower MaterialSlotsOverlayMaterial count preserved"), EnabledFollower->MaterialSlotsOverlayMaterial.Num(), 1);
+				if (EnabledFollower->MaterialSlotsOverlayMaterial.Num() == 1)
+				{
+					TestEqual(TEXT("Enabled-anim follower MaterialSlotsOverlayMaterial[0] preserved"),
+						EnabledFollower->MaterialSlotsOverlayMaterial[0].Get(), static_cast<UMaterialInterface*>(CurveMat.Get()));
+				}
+			}
+		}
+
+		// (c) Pre-registration bEnableAnimation=false in AnimationSingleNode AND AnimationBlueprint modes
+		//     (AnimScriptInstance starts nullptr; explicit audit must initialize SNI to audit MovingAnim(0.5s) rather
+		//     than silently auditing RefPose, and ON_SCOPE_EXIT must leave AnimScriptInstance==nullptr and RefPose intact).
+		for (EAnimationMode::Type PreRegMode : { EAnimationMode::AnimationSingleNode, EAnimationMode::AnimationBlueprint })
+		{
+			AActor* PreRegActor = World->SpawnActor<AActor>();
+			PreRegActor->SetActorLocation(FVector(2400.0, PreRegMode == EAnimationMode::AnimationSingleNode ? 0.0 : 200.0, 0.0));
+			USkeletalMeshComponent* PreRegComp = NewObject<USkeletalMeshComponent>(PreRegActor, TEXT("PreRegDisabledBody"));
+			PreRegComp->SetAnimationMode(PreRegMode);
+			if (PreRegMode == EAnimationMode::AnimationBlueprint)
+			{
+				PreRegComp->AnimClass = UAnimInstance::StaticClass();
+			}
+			PreRegComp->bEnableAnimation = false;
+			PreRegComp->SetSkeletalMesh(TwoLodMesh.Get());
+			PreRegActor->SetRootComponent(PreRegComp);
+			PreRegComp->RegisterComponent();
+
+			const int32 ClavBoneIdx = PreRegComp->GetBoneIndex(FName(TEXT("clavicle_l")));
+			TestTrue(TEXT("PreRegDisabledBody has valid clavicle_l bone"), ClavBoneIdx != INDEX_NONE);
+			if (ClavBoneIdx != INDEX_NONE)
+			{
+				const FVector PreClavCS = PreRegComp->GetBoneTransform(ClavBoneIdx, FTransform::Identity).GetLocation();
+				TestNull(TEXT("Pre-reg disabled component starts with null AnimScriptInstance"), PreRegComp->GetAnimInstance());
+
+				const FADOSkeletalLodPoseParityReport PreRegRep = Sub->AuditSkeletalMeshLodPoseParity(
+					PreRegComp, MovingAnim.Get(), 0.5f, TEXT("clavicle_l"));
+				TestTrue(FString::Printf(TEXT("Pre-reg disabled explicit audit passes (%s)"), *PreRegRep.SummaryLog), PreRegRep.bPassed);
+				TestTrue(TEXT("Pre-reg disabled explicit audit evaluated animated clip instead of RefPose (rel Z >= 40 cm)"),
+					PreRegRep.Samples.Num() > 0 && PreRegRep.Samples[0].RelativePosToRefBoneCm.Z >= 40.0);
+				TestFalse(TEXT("Pre-reg disabled bEnableAnimation restored to false"), static_cast<bool>(PreRegComp->bEnableAnimation));
+				TestEqual(TEXT("Pre-reg disabled AnimationMode restored"), PreRegComp->GetAnimationMode(), PreRegMode);
+				if (PreRegMode == EAnimationMode::AnimationBlueprint)
+				{
+					TestEqual(TEXT("Pre-reg disabled AnimClass preserved"), PreRegComp->AnimClass.Get(), UAnimInstance::StaticClass());
+				}
+				TestNull(TEXT("Pre-reg disabled AnimScriptInstance cleared back to null"), PreRegComp->GetAnimInstance());
+				TestNull(TEXT("Pre-reg disabled PostProcessAnimInstance remains null"), PreRegComp->PostProcessAnimInstance.Get());
+				const double PreRegDeltaCm = FVector::Distance(PreClavCS, PreRegComp->GetBoneTransform(ClavBoneIdx, FTransform::Identity).GetLocation());
+				TestTrue(FString::Printf(TEXT("Pre-reg disabled RefPose restored verbatim (delta=%.4f cm)"), PreRegDeltaCm),
+					PreRegDeltaCm <= 0.01);
+			}
+		}
 	}
 
 	return true;
