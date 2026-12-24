@@ -388,59 +388,71 @@ namespace ADO_NS
 						AffectedComps.Add(*It);
 					}
 				}
-				// Build topological (root-to-leaf) order for all leader/follower trees touching AffectedComps so:
-				//   Pass 1 (reverse = leaves first): drains follower parallel tasks BEFORE their leaders complete
-				//          PostAnimEvaluation -> UpdateFollowerComponent(), preventing worker-thread races.
-				//   Pass 2 (forward = roots first): repairs standalone/root leaders on Mesh, then pushes
-				//          UpdateFollowerComponent() down nested follower chains in strict parent-before-child order.
-				TArray<TWeakObjectPtr<USkinnedMeshComponent>> OrderedNodes;
+				// Discover all leader/follower components connected to AffectedComps (expanding BOTH upward via
+				// LeaderPoseComponent and downward via GetFollowerPoseComponents so even unregistered/desynced
+				// links are captured), then sort by ascending LeaderPose chain depth so:
+				//   Pass 1 (reverse = deepest leaves first): drains follower parallel tasks BEFORE any ancestor completes.
+				//   Pass 2 (forward = roots first): repairs roots on Mesh, then pushes UpdateFollowerComponent()
+				//          strictly parent-before-child down all follower chains.
+				TArray<USkinnedMeshComponent*> DiscoveredNodes;
 				TSet<const USkinnedMeshComponent*> VisitedNodes;
-				auto EnqueueBfs = [&](USkinnedMeshComponent* Start)
-				{
-					if (!IsValid(Start) || VisitedNodes.Contains(Start)) return;
-					TArray<USkinnedMeshComponent*> Queue;
-					VisitedNodes.Add(Start);
-					Queue.Add(Start);
-					for (int32 qi = 0; qi < Queue.Num(); ++qi)
-					{
-						USkinnedMeshComponent* Cur = Queue[qi];
-						if (!IsValid(Cur)) continue;
-						OrderedNodes.Add(Cur);
-						for (const TWeakObjectPtr<USkinnedMeshComponent>& WeakChild : Cur->GetFollowerPoseComponents())
-						{
-							if (USkinnedMeshComponent* Child = WeakChild.Get(); IsValid(Child) && !VisitedNodes.Contains(Child))
-							{
-								VisitedNodes.Add(Child);
-								Queue.Add(Child);
-							}
-						}
-					}
-				};
-				auto CollectConnectedFromRoot = [&](USkinnedMeshComponent* Seed)
-				{
-					if (!IsValid(Seed)) return;
-					USkinnedMeshComponent* Root = Seed;
-					TSet<const USkinnedMeshComponent*> UpVisited;
-					while (IsValid(Root) && !UpVisited.Contains(Root))
-					{
-						UpVisited.Add(Root);
-						USkinnedMeshComponent* NextLeader = Root->LeaderPoseComponent.Get();
-						if (!IsValid(NextLeader) || UpVisited.Contains(NextLeader)) break;
-						Root = NextLeader;
-					}
-					EnqueueBfs(Root);
-					// Also enqueue Seed (and its descendants) in case LeaderPoseComponent wasn't registered in Root->FollowerPoseComponents
-					EnqueueBfs(Seed);
-				};
 				for (const TWeakObjectPtr<USkeletalMeshComponent>& WeakComp : AffectedComps)
 				{
-					CollectConnectedFromRoot(WeakComp.Get());
+					if (USkinnedMeshComponent* Seed = WeakComp.Get(); IsValid(Seed) && !VisitedNodes.Contains(Seed))
+					{
+						VisitedNodes.Add(Seed);
+						DiscoveredNodes.Add(Seed);
+					}
 				}
+				for (int32 qi = 0; qi < DiscoveredNodes.Num(); ++qi)
+				{
+					USkinnedMeshComponent* Cur = DiscoveredNodes[qi];
+					if (!IsValid(Cur)) continue;
+					if (USkinnedMeshComponent* Leader = Cur->LeaderPoseComponent.Get(); IsValid(Leader) && !VisitedNodes.Contains(Leader))
+					{
+						VisitedNodes.Add(Leader);
+						DiscoveredNodes.Add(Leader);
+					}
+					for (const TWeakObjectPtr<USkinnedMeshComponent>& WeakChild : Cur->GetFollowerPoseComponents())
+					{
+						if (USkinnedMeshComponent* Child = WeakChild.Get(); IsValid(Child) && !VisitedNodes.Contains(Child))
+						{
+							VisitedNodes.Add(Child);
+							DiscoveredNodes.Add(Child);
+						}
+					}
+				}
+				struct FOrderedMorphNode
+				{
+					TWeakObjectPtr<USkinnedMeshComponent> Comp;
+					int32 Depth = 0;
+				};
+				TArray<FOrderedMorphNode> OrderedNodes;
+				OrderedNodes.Reserve(DiscoveredNodes.Num());
+				for (USkinnedMeshComponent* Node : DiscoveredNodes)
+				{
+					int32 Depth = 0;
+					TSet<const USkinnedMeshComponent*> ChainVisited;
+					const USkinnedMeshComponent* Walk = Node;
+					while (IsValid(Walk) && !ChainVisited.Contains(Walk))
+					{
+						ChainVisited.Add(Walk);
+						const USkinnedMeshComponent* NextLeader = Walk->LeaderPoseComponent.Get();
+						if (!IsValid(NextLeader) || ChainVisited.Contains(NextLeader)) break;
+						++Depth;
+						Walk = NextLeader;
+					}
+					OrderedNodes.Add({ Node, Depth });
+				}
+				OrderedNodes.StableSort([](const FOrderedMorphNode& A, const FOrderedMorphNode& B)
+				{
+					return A.Depth < B.Depth;
+				});
 
 				// Pass 1 (Leaves -> Roots): drain all parallel animation evaluation tasks safely.
 				for (int32 i = OrderedNodes.Num() - 1; i >= 0; --i)
 				{
-					if (USkeletalMeshComponent* SkelNode = Cast<USkeletalMeshComponent>(OrderedNodes[i].Get());
+					if (USkeletalMeshComponent* SkelNode = Cast<USkeletalMeshComponent>(OrderedNodes[i].Comp.Get());
 						IsValid(SkelNode) && SkelNode->IsRunningParallelEvaluation())
 					{
 						SkelNode->HandleExistingParallelEvaluationTask(/*bBlockOnTask=*/true, /*bPerformPostAnimEvaluation=*/true);
@@ -449,9 +461,9 @@ namespace ADO_NS
 
 				// Pass 2 (Roots -> Leaves): repair roots on Mesh and push updated morphs down follower chains.
 				TSet<const USkinnedMeshComponent*> NeedsFollowerPush;
-				for (const TWeakObjectPtr<USkinnedMeshComponent>& WeakNode : OrderedNodes)
+				for (const FOrderedMorphNode& Entry : OrderedNodes)
 				{
-					USkinnedMeshComponent* Node = WeakNode.Get();
+					USkinnedMeshComponent* Node = Entry.Comp.Get();
 					if (!IsValid(Node)) continue;
 					USkeletalMeshComponent* SkelNode = Cast<USkeletalMeshComponent>(Node);
 					const bool bOnMesh = (SkelNode != nullptr && SkelNode->GetSkeletalMeshAsset() == Mesh);
