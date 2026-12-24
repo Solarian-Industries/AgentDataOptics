@@ -641,8 +641,9 @@ public:
 
 	/**
 	 * Renders any live UMG UWidget (UUserWidget, UCanvasPanel, UBorder, etc.) offscreen at Width x Height
-	 * (e.g. 3840x1080 for 32:9 ultrawide) via FWidgetRenderer and runs the full UMG/HUD safe-zone + WCAG
-	 * contrast optics check. Requires hardware RHI (returns HUD_REQUIRES_HARDWARE_RHI under -NullRHI).
+	 * (e.g. 3840x1080 for 32:9 ultrawide) via FWidgetRenderer using UUserInterfaceSettings DPI scaling for Width x Height,
+	 * and runs the full UMG/HUD safe-zone + WCAG contrast optics check. Requires hardware RHI
+	 * (returns HUD_REQUIRES_HARDWARE_RHI under -NullRHI).
 	 * Failure codes: HUD_NULL_WIDGET, HUD_REQUIRES_HARDWARE_RHI, HUD_REQUIRES_SLATE_APPLICATION,
 	 * HUD_RENDER_TARGET_FAILED, HUD_READBACK_FAILED, HUD_INVALID_BUFFER, HUD_EMPTY_TRANSPARENT_CANVAS,
 	 * ULTRAWIDE_OUTER_WING_SAFEZONE_LEAK, HUD_LOW_INTERNAL_TEXT_CONTRAST, HUD_LOW_WCAG_CONTRAST.

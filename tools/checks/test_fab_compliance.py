@@ -55,7 +55,17 @@ def _make_clean_plugin_tree(root: Path, *, plugin_name: str = "SamplePlugin") ->
     }
     (root / f"{plugin_name}.uplugin").write_text(json.dumps(uplugin, indent=2), encoding="utf-8")
     (root / "Config" / "FilterPlugin.ini").write_text(
-        "[FilterPlugin]\n/README.md\n/Skills/...\n/AgentSkills/...\n/docs/...\n",
+        "[FilterPlugin]\n"
+        "/README.md\n"
+        "/Skills/...\n"
+        "/AgentSkills/...\n"
+        "/docs/...\n"
+        "-.../.DS_Store\n"
+        "-.../Thumbs.db\n"
+        "-.../desktop.ini\n"
+        "-.../__pycache__/...\n"
+        "-.../*.pyc\n"
+        "-.../*.pyo\n",
         encoding="utf-8",
     )
     (root / "Resources" / "Icon128.png").write_bytes(b"\x89PNG\r\n\x1a\n")
@@ -387,6 +397,53 @@ class FabComplianceTests(unittest.TestCase):
         self.assertTrue(filter_check.match_ue_segment("Doc[1].md", "Doc[1].md"))
         self.assertFalse(filter_check.match_ue_segment("Doc1.md", "Doc[1].md"))
         self.assertTrue(filter_check.match_ue_segment("Doc[1].md", "Doc[?].*"))
+        # UE 5.9 FileFilter.ReadRulesFromFile: section switch triggers on StartsWith('[') even with trailing comments
+        found, rules = filter_check.parse_filterplugin_rules(
+            "[FilterPlugin]\n/README.md\n[OtherSection] ; trailing comment\n/LICENSE\n"
+        )
+        self.assertTrue(found)
+        self.assertTrue(filter_check.evaluate_path(rules, "README.md"))
+        self.assertFalse(filter_check.evaluate_path(rules, "LICENSE"))
+
+    def test_rejects_platform_filterplugin_overlays_os_junk_nested_dev_dirs_and_single_file_includes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = _make_clean_plugin_tree(Path(tmp) / "SamplePlugin")
+
+            # 1. Platform-specific Config/FilterPluginWin64.ini overlay leaking /tools/new.py (even absent on disk!)
+            win_ini = root / "Config" / "FilterPluginWin64.ini"
+            win_ini.write_text("[FilterPlugin]\n/tools/new.py\n", encoding="utf-8")
+            errs, _ = fab_check.check_repo(root)
+            self.assertTrue(
+                any("FilterPluginWin64.ini" in e and "tools/new.py" in e for e in errs),
+                f"Expected FilterPluginWin64.ini single-file leak rejection, got: {errs}",
+            )
+            win_ini.unlink()
+
+            # 2. Nested OS junk (.DS_Store, Thumbs.db) and nested dev dirs (.vscode/, .git/) at any depth
+            #    (verify both FilterPlugin.ini omission catching OS junk AND direct file-level check when included)
+            (root / "Config" / "FilterPlugin.ini").write_text(
+                "[FilterPlugin]\n/README.md\n/Skills/...\n/AgentSkills/...\n/docs/...\n",
+                encoding="utf-8",
+            )
+            (root / "docs" / ".DS_Store").write_bytes(b"junk")
+            (root / "docs" / ".vscode").mkdir()
+            (root / "docs" / ".vscode" / "settings.json").write_text("{}\n", encoding="utf-8")
+            errs_junk, _ = fab_check.check_repo(root)
+            self.assertTrue(any("Forbidden OS metadata file" in e and ".DS_Store" in e for e in errs_junk), errs_junk)
+            self.assertTrue(any("Forbidden nested dev/cache directory" in e and ".vscode" in e for e in errs_junk), errs_junk)
+
+            # 3. Zip containing empty nested .vscode/ dir and nested Thumbs.db must fail check_zip
+            bad_zip = Path(tmp) / "NestedJunk.zip"
+            with zipfile.ZipFile(bad_zip, "w") as zf:
+                zf.write(root / "SamplePlugin.uplugin", "SamplePlugin/SamplePlugin.uplugin")
+                zf.write(root / "Config/FilterPlugin.ini", "SamplePlugin/Config/FilterPlugin.ini")
+                zf.write(root / "README.md", "SamplePlugin/README.md")
+                zf.write(root / "Source/SamplePluginEditor/Public/Sample.h", "SamplePlugin/Source/SamplePluginEditor/Public/Sample.h")
+                zf.writestr("SamplePlugin/docs/.vscode/", b"")
+                zf.writestr("SamplePlugin/docs/Thumbs.db", b"junk")
+            zip_errs, _ = fab_check.check_zip(bad_zip)
+            self.assertTrue(any(".vscode" in e for e in zip_errs), zip_errs)
+            self.assertTrue(any("Thumbs.db" in e for e in zip_errs), zip_errs)
 
 
 if __name__ == "__main__":

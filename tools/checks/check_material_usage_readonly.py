@@ -112,7 +112,7 @@ def main() -> int:
 
     if source.is_dir():
         for path in sorted(source.rglob("*")):
-            if not path.is_file() or path.suffix not in SOURCE_SUFFIXES:
+            if not path.is_file() or path.suffix.lower() not in SOURCE_SUFFIXES:
                 continue
             files += 1
             original = path.read_text(encoding="utf-8", errors="ignore")

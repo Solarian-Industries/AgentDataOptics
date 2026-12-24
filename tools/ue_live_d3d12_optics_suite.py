@@ -1,6 +1,6 @@
 """Unreal Engine Python GPU test suite invoked by tools/run_live_d3d12_tests.py.
 
-Runs inside offscreen UnrealEditor.exe (-RenderOffscreen -ExecutePythonScript=...) by default, or headless
+Runs inside offscreen UnrealEditor-Cmd.exe (-RenderOffscreen -ExecutePythonScript=...) by default, or headless
 UnrealEditor-Cmd.exe (-run=pythonscript -AllowCommandletRendering) with --commandlet (live D3D12/Vulkan/Metal GPU RHI).
 Never modifies or saves user maps: spawns isolated transient test actors, runs AgentDataOptics lenses,
 writes diagnostic PNGs + live_d3d12_report.json into `ADO_LIVE_TEST_OUT_DIR`, and cleans up all actors.
@@ -99,11 +99,7 @@ def run_suite() -> None:
     out_dir = Path(os.environ.get("ADO_LIVE_TEST_OUT_DIR", Path.cwd() / "ado_live_gpu_out")).resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    ado = unreal.get_editor_subsystem(unreal.AgentDataOpticsSubsystem)
-    actor_sub = unreal.get_editor_subsystem(unreal.EditorActorSubsystem)
-    level_sub = unreal.get_editor_subsystem(unreal.UnrealEditorSubsystem)
-    world = level_sub.get_editor_world()
-
+    actor_sub = None
     spawned: list[unreal.Actor] = []
     tests: list[dict] = []
     generated_pngs: list[str] = []
@@ -114,6 +110,10 @@ def run_suite() -> None:
 
     caps: dict = {}
     try:
+        ado = unreal.get_editor_subsystem(unreal.AgentDataOpticsSubsystem)
+        actor_sub = unreal.get_editor_subsystem(unreal.EditorActorSubsystem)
+        level_sub = unreal.get_editor_subsystem(unreal.UnrealEditorSubsystem)
+        world = level_sub.get_editor_world()
         # 1. Runtime Self-Discovery & Hardware RHI verification
         caps_json = ado.get_agent_capabilities_json()
         guide_md = ado.get_agent_quickstart_guide()
@@ -348,9 +348,10 @@ def run_suite() -> None:
             and hrep_good.internal_text_wcag_contrast_p10 >= 4.5
             and (not bool(hrep_bad.passed))
             and bool(hrep_bad.detected_outer_wing_safe_zone_leak)
+            and bool(hrep_bad.detected_low_internal_text_contrast)
             and _png_ok(p_hud_good)
             and _png_ok(p_hud_bad),
-            f"cleanPassed={hrep_good.passed}(intWCAG={hrep_good.internal_text_wcag_contrast_p10:.2f}) badPassed={hrep_bad.passed}(leak={hrep_bad.outer_wing_leak_ratio:.3f},code={hrep_bad.failure_code})",
+            f"cleanPassed={hrep_good.passed}(intWCAG={hrep_good.internal_text_wcag_contrast_p10:.2f}) badPassed={hrep_bad.passed}(leak={hrep_bad.outer_wing_leak_ratio:.3f},lowContrast={hrep_bad.detected_low_internal_text_contrast},code={hrep_bad.failure_code})",
         )
 
         # 7b. Live UCanvasPanel -> UBorder -> UTextBlock via FWidgetRenderer (passes in Editor mode, safe-guards in Commandlet mode)
@@ -366,8 +367,12 @@ def run_suite() -> None:
         w_txt.set_font(w_font)
         w_border.add_child(w_txt)
         w_slot = w_canvas.add_child_to_canvas(w_border)
-        w_slot.set_position(unreal.Vector2D(620.0, 400.0))
-        w_slot.set_size(unreal.Vector2D(360.0, 80.0))
+        # Anchor dead-center so the widget stays inside the 16:9 safe zone regardless of UE UUserInterfaceSettings DPI scaling
+        # (at 1920x540 UE applies DpiScale=0.50 -> physical 280x70 = 19,600 px centered at x in [820..1100]).
+        w_slot.set_anchors(unreal.Anchors(unreal.Vector2D(0.5, 0.5), unreal.Vector2D(0.5, 0.5)))
+        w_slot.set_alignment(unreal.Vector2D(0.5, 0.5))
+        w_slot.set_position(unreal.Vector2D(0.0, 0.0))
+        w_slot.set_size(unreal.Vector2D(560.0, 140.0))
         p_hud_live = out_dir / "06c_umg_live_widget_strip.png"
         hrep_live = ado.run_umg_widget_data_optics(w_canvas, 1920, 540, 0.005, 3.0, p_hud_live.as_posix())
         if _png_ok(p_hud_live):
@@ -405,8 +410,12 @@ def run_suite() -> None:
                     generated_pngs.append(str(p_vfx))
                 record(
                     "08a_niagara_real_default_system_gpu",
-                    bool(vrep_mesh.used_hardware_rhi) and (not bool(vrep_mesh.detected_nan_or_inf_pixels)) and vrep_mesh.differential_active_pixel_count > 100 and _png_ok(p_vfx),
-                    f"commandletGuard={vrep.failure_code} fallbackMeshDiffPx={vrep_mesh.differential_active_pixel_count} peakHdr={vrep_mesh.peak_hdr_luminance:.2f}",
+                    bool(vrep_mesh.used_hardware_rhi)
+                    and bool(vrep_mesh.passed)
+                    and (not bool(vrep_mesh.detected_nan_or_inf_pixels))
+                    and vrep_mesh.differential_active_pixel_count > 100
+                    and _png_ok(p_vfx),
+                    f"commandletGuard={vrep.failure_code} fallbackMeshPassed={vrep_mesh.passed} fallbackMeshDiffPx={vrep_mesh.differential_active_pixel_count} peakHdr={vrep_mesh.peak_hdr_luminance:.2f}",
                 )
                 hero_smc = hero_sphere.static_mesh_component
                 hero_smc.set_visibility(False, True)
@@ -570,11 +579,12 @@ def run_suite() -> None:
     except Exception as exc:
         record("unhandled_exception", False, f"{type(exc).__name__}: {exc}\n{traceback.format_exc()}")
     finally:
-        for a in spawned:
-            try:
-                actor_sub.destroy_actor(a)
-            except Exception:
-                pass
+        if actor_sub is not None:
+            for a in spawned:
+                try:
+                    actor_sub.destroy_actor(a)
+                except Exception:
+                    pass
 
     all_passed = bool(tests) and all(t["passed"] for t in tests)
     report = {
@@ -591,8 +601,6 @@ def run_suite() -> None:
 
 
 if __name__ == "__main__":
-    try:
-        run_suite()
-    finally:
-        if os.environ.get("ADO_LIVE_TEST_QUIT_EDITOR") == "1":
-            unreal.SystemLibrary.quit_editor()
+    # Do NOT call unreal.SystemLibrary.quit_editor() synchronously under -ExecutePythonScript= (UE-403147);
+    # UE 5.9 FEditorPythonExecuter automatically triggers clean deferred exit on the next tick.
+    run_suite()

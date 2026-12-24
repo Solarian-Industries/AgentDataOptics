@@ -16,8 +16,19 @@ jobs:
       - uses: actions/checkout@v4
       - name: Check vendor slices against Core sources and docs
         run: python3 tools/checks/check_vendor_slice_docs.py
-      - name: Vendor all slices and verify --check
+      - name: Vendor all slices and subset/flag combinations and verify --check
         run: |
-          dest="$(mktemp -d)/ado"
-          python3 tools/vendor_ado.py --dest "$dest" --namespace GardenADO --slices all
-          python3 tools/vendor_ado.py --dest "$dest" --namespace GardenADO --slices all --check
+          dest_all="$(mktemp -d)/ado_all"
+          python3 tools/vendor_ado.py --dest "$dest_all" --namespace GardenADO --slices all
+          python3 tools/vendor_ado.py --dest "$dest_all" --namespace GardenADO --slices all --check
+
+          dest_flags="$(mktemp -d)/ado_flags"
+          python3 tools/vendor_ado.py --dest "$dest_flags" --namespace MinimalADO --slices all --no-groom --no-destructible --no-geometry-cache
+          python3 tools/vendor_ado.py --dest "$dest_flags" --namespace MinimalADO --slices all --no-groom --no-destructible --no-geometry-cache --check
+          test ! -f "$dest_flags/ADO/ADO_GroomImpl.inl"
+          test ! -f "$dest_flags/ADO/ADO_GeoCacheImpl.inl"
+          test ! -f "$dest_flags/ADO_Destructible.cpp"
+
+          dest_sub="$(mktemp -d)/ado_sub"
+          python3 tools/vendor_ado.py --dest "$dest_sub" --namespace GarmentADO --slices core,garment
+          python3 tools/vendor_ado.py --dest "$dest_sub" --namespace GarmentADO --slices core,garment --check

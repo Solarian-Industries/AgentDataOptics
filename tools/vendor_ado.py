@@ -277,6 +277,8 @@ def main() -> int:
         selected = set(SLICE_FILES.keys())
     else:
         selected = raw_slices | {"core"}
+    if args.no_destructible:
+        selected.discard("destructible")
     with_groom = (not args.no_groom) and ("groom" in selected)
     with_gc = (not args.no_destructible) and ("destructible" in selected)
     with_cloth = not args.no_chaos_cloth

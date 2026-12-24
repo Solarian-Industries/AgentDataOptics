@@ -18,10 +18,11 @@ from pathlib import Path
 
 FORBIDDEN = re.compile(
     r"\b("
-    r"UCLASS|USTRUCT|UENUM|UINTERFACE|UFUNCTION|UPROPERTY|"
-    r"GENERATED_BODY|GENERATED_UCLASS_BODY|GENERATED_USTRUCT_BODY|GENERATED_IINTERFACE_BODY"
+    r"UCLASS|USTRUCT|UENUM|UINTERFACE|UDELEGATE|UFUNCTION|UPROPERTY|"
+    r"GENERATED_BODY|GENERATED_UCLASS_BODY|GENERATED_USTRUCT_BODY|"
+    r"GENERATED_UINTERFACE_BODY|GENERATED_IINTERFACE_BODY"
     r")\b|"
-    r"#\s*include\s+[<\"][^>\"]*\.generated\.h[>\"]"
+    r"#\s*include\s*[<\"][^>\"]*\.generated\.h[>\"]"
 )
 MODULES = (
     "Source/AgentDataOpticsCore",
@@ -66,8 +67,21 @@ def _is_digit_separator(text: str, i: int) -> bool:
 def strip_comments_and_strings(text: str) -> str:
     """Strip C/C++ comments and string/char literal contents while preserving line numbers."""
     out: list[str] = []
+    cur_line: list[str] = []
     i = 0
     n = len(text)
+
+    def emit(piece: str) -> None:
+        out.append(piece)
+        nl_pos = piece.rfind("\n")
+        if nl_pos != -1:
+            cur_line.clear()
+            tail = piece[nl_pos + 1 :]
+            if tail:
+                cur_line.append(tail)
+        elif piece:
+            cur_line.append(piece)
+
     while i < n:
         ch = text[i]
         if text.startswith("//", i):
@@ -78,25 +92,27 @@ def strip_comments_and_strings(text: str) -> str:
             end = text.find("*/", i + 2)
             if end == -1:
                 break
-            out.append("\n" * text[i : end + 2].count("\n"))
+            nl_count = text[i : end + 2].count("\n")
+            # C++ translation phase 3 replaces each comment with whitespace (never pastes adjacent tokens!)
+            emit("\n" * nl_count if nl_count else " ")
             i = end + 2
             continue
         if ch in ("R", "L", "u", "U"):
             raw_end = _match_raw_string(text, i)
             if raw_end != -1:
-                out.append('"' + ("\n" * text[i:raw_end].count("\n")) + '"')
+                emit('"' + ("\n" * text[i:raw_end].count("\n")) + '"')
                 i = raw_end
                 continue
         if ch == "'" and _is_digit_separator(text, i):
-            out.append(ch)
+            emit(ch)
             i += 1
             continue
         if ch in ('"', "'"):
             quote = ch
-            # Preserve #include "...generated.h" string literals so generated.h includes still match!
-            line_start = text.rfind("\n", 0, i) + 1
-            prefix = text[line_start:i].lstrip()
-            keep_literal = quote == '"' and re.match(r"^#\s*include\b", prefix) is not None
+            # Preserve ONLY #include "...generated.h" string literals (inspecting comment-stripped current line
+            # in O(line_len) so `#include "UCLASS.h"` never false-triggers while `#include/*c*/"Foo.generated.h"` catches!).
+            prefix = "".join(cur_line).lstrip()
+            is_include_line = quote == '"' and re.match(r"^#\s*include\s*$", prefix) is not None
             start = i
             i += 1
             while i < n:
@@ -108,12 +124,13 @@ def strip_comments_and_strings(text: str) -> str:
                     i += 1
                     break
                 i += 1
-            if keep_literal:
-                out.append(text[start:i])
+            literal = text[start:i]
+            if is_include_line and literal.lower().endswith('.generated.h"'):
+                emit(literal)
             else:
-                out.append(quote + ("\n" * text[start:i].count("\n")) + quote)
+                emit(quote + ("\n" * literal.count("\n")) + quote)
             continue
-        out.append(ch)
+        emit(ch)
         i += 1
     return "".join(out)
 
@@ -136,7 +153,7 @@ def main() -> int:
         module_files = [
             path
             for path in sorted(module_dir.rglob("*"))
-            if path.is_file() and path.suffix in {".h", ".hpp", ".inl", ".cpp"}
+            if path.is_file() and path.suffix.lower() in {".h", ".hpp", ".inl", ".cpp"}
         ]
         if not module_files:
             missing_modules.append(f"{module} contains zero C++ source files")

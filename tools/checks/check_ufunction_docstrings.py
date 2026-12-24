@@ -161,6 +161,8 @@ def parse_header_ufunctions(header_text: str) -> tuple[list[ParsedUFunction], li
         if header_text.startswith("/*", i):
             end = header_text.find("*/", i + 2)
             if end == -1:
+                line_no = header_text.count("\n", 0, i) + 1
+                parse_errors.append(f"line {line_no}: unterminated block comment '/*'")
                 break
             last_block_comment = header_text[i : end + 2]
             i = end + 2

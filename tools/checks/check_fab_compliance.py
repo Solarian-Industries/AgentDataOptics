@@ -122,6 +122,9 @@ LOCAL_NON_PACKAGE_ROOTS_LOWER = frozenset(
     }
 )
 
+FORBIDDEN_OS_JUNK_FILENAMES_LOWER = frozenset({".ds_store", "thumbs.db", "desktop.ini"})
+FORBIDDEN_NESTED_DEV_DIRS_LOWER = frozenset({"__pycache__", ".git", ".vscode", ".idea", ".vs"})
+
 STAGED_BUILD_OUTPUT_ROOTS_LOWER = frozenset({"binaries", "intermediate", "hostproject"})
 
 ENGINE_VERSION_RE = re.compile(r"^\d+\.\d+\.\d+$")
@@ -226,13 +229,24 @@ def _check_packaged_entries(
         base = parts[-1]
         suffix = Path(base).suffix.lower()
 
-        # 1. Check forbidden local/build folders (case-insensitive)
+        # 1. Check forbidden local/build folders & nested dev/OS junk (case-insensitive, any depth)
         if forbid_build_dirs and top_lower in LOCAL_NON_PACKAGE_ROOTS_LOWER:
             errors.append(
                 f"Forbidden local/build folder in Fab package: {rel}. "
                 "Remove Binaries, Build, Intermediate, Saved, and VCS/IDE folders before submitting."
             )
             continue
+        nested_bad_dirs = [seg for seg in lower_parts[:-1] if seg in FORBIDDEN_NESTED_DEV_DIRS_LOWER]
+        if nested_bad_dirs:
+            errors.append(
+                f"Forbidden nested dev/cache directory ({nested_bad_dirs[0]}/) in Fab package: {rel}. "
+                "Exclude __pycache__, .git, .vscode, .idea, and .vs at any path depth."
+            )
+        if base.lower() in FORBIDDEN_OS_JUNK_FILENAMES_LOWER:
+            errors.append(
+                f"Forbidden OS metadata file in Fab package: {rel}. "
+                "Remove or exclude .DS_Store, Thumbs.db, and desktop.ini files."
+            )
 
         # 2. Check path length limits (starting with overarching plugin folder)
         full_plugin_rel = f"{plugin_name}/{rel}"
@@ -358,14 +372,23 @@ def _audit_filterplugin_ini_text(
     plugin_name: str,
     ini_text: str,
     errors: list[str],
+    *,
+    source_label: str = "Config/FilterPlugin.ini",
+    base_fp_rules: list[tuple[frozenset[str] | None, bool, list[str]]] | None = None,
+    require_section: bool = True,
 ) -> tuple[bool, list[tuple[frozenset[str] | None, bool, list[str]]], list[tuple[frozenset[str] | None, bool, list[str]]], list[str]]:
-    found_section, fp_rules = filter_check.parse_filterplugin_rules(ini_text, parse_errors=errors)
-    if not found_section:
-        errors.append("Config/FilterPlugin.ini is missing [FilterPlugin] section.")
+    found_section, fp_rules = filter_check.parse_filterplugin_rules(
+        ini_text,
+        parse_errors=errors,
+        source_label=source_label,
+    )
+    if require_section and not found_section:
+        errors.append(f"{source_label} is missing [FilterPlugin] section.")
         return False, [], [], []
 
-    rules = _build_ue_effective_rules(plugin_name, fp_rules)
-    all_tags = sorted({tag for tags, _, _ in fp_rules if tags is not None for tag in tags})
+    effective_fp_rules = [*(base_fp_rules or []), *fp_rules]
+    rules = _build_ue_effective_rules(plugin_name, effective_fp_rules)
+    all_tags = sorted({tag for tags, _, _ in effective_fp_rules if tags is not None for tag in tags})
     all_tag_scenarios: list[str | None] = [None, *all_tags]
 
     for local_root in sorted(LOCAL_NON_PACKAGE_ROOTS_LOWER):
@@ -374,7 +397,7 @@ def _audit_filterplugin_ini_text(
             if any(filter_check.evaluate_path(rules, probe, active_tag=tag) for probe in probes):
                 tag_suffix = f" (under tag {{{tag}}})" if tag is not None else ""
                 errors.append(
-                    f"Config/FilterPlugin.ini includes forbidden local/dev folder '{local_root}/'"
+                    f"{source_label} includes forbidden local/dev folder '{local_root}/'"
                     f"{tag_suffix}. Remove /{local_root}/... from [FilterPlugin]."
                 )
                 break
@@ -384,12 +407,42 @@ def _audit_filterplugin_ini_text(
             if filter_check.evaluate_path(rules, probe, active_tag=tag):
                 tag_suffix = f" (under tag {{{tag}}})" if tag is not None else ""
                 errors.append(
-                    f"Config/FilterPlugin.ini includes Fab-disallowed path '{probe}'"
+                    f"{source_label} includes Fab-disallowed path '{probe}'"
                     f"{tag_suffix}."
                 )
                 break
 
-    return True, fp_rules, rules, all_tags
+    # Instantiate concrete probes from every parsed include rule so single-file forbidden includes
+    # (e.g. /FabMedia/hero.png, /tools/new.py, /docs/.DS_Store) are caught even if absent on disk.
+    seen_probes: set[str] = set()
+    for _tags, is_include, segs in fp_rules:
+        if not is_include:
+            continue
+        probe = filter_check.instantiate_probe_from_pattern(segs)
+        if not probe or probe.lower() in seen_probes:
+            continue
+        reason = filter_check.check_probe_disallowed_reason(probe)
+        if reason is None:
+            continue
+        seen_probes.add(probe.lower())
+        for tag in all_tag_scenarios:
+            if filter_check.evaluate_path(rules, probe, active_tag=tag):
+                tag_suffix = f" (under tag {{{tag}}})" if tag is not None else ""
+                errors.append(
+                    f"{source_label} includes Fab-disallowed path '{probe}' ({reason})"
+                    f"{tag_suffix}."
+                )
+                break
+
+    return True, effective_fp_rules, rules, all_tags
+
+
+def _is_platform_filterplugin_rel(rel: str) -> bool:
+    norm = rel.replace("\\", "/").lower()
+    if not norm.startswith("config/") or "/" in norm[len("config/") :]:
+        return False
+    fname = norm[len("config/") :]
+    return fname.startswith("filterplugin") and fname.endswith(".ini") and fname != "filterplugin.ini"
 
 
 def collect_repo_packaged_files(
@@ -402,28 +455,55 @@ def collect_repo_packaged_files(
     """Simulate the exact set of files RunUAT BuildPlugin / Fab packaging ships from `root`.
 
     Uses a single ordered FileFilter combining UE implicit plugin roots and Config/FilterPlugin.ini
-    so exclude rules targeting implicit roots are honored. When `include_all_tags=True`, includes
-    files matched under ANY tag scenario ([None, *all_tags]) so tagged rules cannot hide leaks.
+    (plus any platform-specific Config/FilterPlugin{Platform}.ini overlays matching UE 5.9
+    BuildPluginCommand.Automation.cs:465-470). When `include_all_tags=True`, includes files
+    matched under ANY tag or platform-overlay scenario so tagged/platform rules cannot hide leaks.
     """
-    ini_path = root / "Config" / "FilterPlugin.ini"
+    config_dir = root / "Config"
+    ini_path = config_dir / "FilterPlugin.ini"
     if not ini_path.is_file():
         errors.append("Config/FilterPlugin.ini is missing.")
         return []
 
-    ok, fp_rules, rules, all_tags = _audit_filterplugin_ini_text(
+    ok, base_fp_rules, base_rules, base_tags = _audit_filterplugin_ini_text(
         plugin_name,
         ini_path.read_text(encoding="utf-8-sig"),
         errors,
+        source_label="Config/FilterPlugin.ini",
+        require_section=True,
     )
     if not ok:
         return []
 
-    tag_scenarios: list[str | None] = [None, *all_tags] if include_all_tags else [None]
+    rule_sets: list[tuple[list[tuple[frozenset[str] | None, bool, list[str]]], list[str | None]]] = [
+        (base_rules, [None, *base_tags] if include_all_tags else [None])
+    ]
+    all_fp_rules = list(base_fp_rules)
 
-    # Before pruning local/dev roots for directory-walk speed, check whether FilterPlugin.ini
+    for ov_path in filter_check.discover_platform_filterplugin_files(config_dir):
+        ov_label = f"Config/{ov_path.name}"
+        _, ov_eff_fp_rules, ov_rules, ov_tags = _audit_filterplugin_ini_text(
+            plugin_name,
+            ov_path.read_text(encoding="utf-8-sig"),
+            errors,
+            source_label=ov_label,
+            base_fp_rules=base_fp_rules,
+            require_section=False,
+        )
+        all_fp_rules.extend(ov_eff_fp_rules)
+        if include_all_tags:
+            rule_sets.append((ov_rules, [None, *ov_tags]))
+
+    def _matches_any_scenario(rel_probe: str) -> bool:
+        for rlist, tags_for_rlist in rule_sets:
+            if any(filter_check.evaluate_path(rlist, rel_probe, active_tag=t) for t in tags_for_rlist):
+                return True
+        return False
+
+    # Before pruning local/dev roots for directory-walk speed, check whether FilterPlugin*.ini
     # targets any forbidden local/dev folder (either wildcard /FabMedia/... or single file /FabMedia/hero.png).
     explicitly_targeted_local_roots: set[str] = set()
-    for _tags, is_include, segs in fp_rules:
+    for _tags, is_include, segs in all_fp_rules:
         if not is_include or not segs:
             continue
         first_seg = segs[0].lower()
@@ -447,7 +527,7 @@ def collect_repo_packaged_files(
                 continue
             if _is_symlink_or_junction(dpath):
                 probes = (rel_dir, f"{rel_dir}/probe.bin")
-                if any(filter_check.evaluate_path(rules, pr, active_tag=t) for pr in probes for t in tag_scenarios):
+                if any(_matches_any_scenario(pr) for pr in probes):
                     errors.append(f"Symlink or directory junction inside packaged plugin path is not allowed: {rel_dir}")
                 continue
             kept_dirs.append(dname)
@@ -460,12 +540,12 @@ def collect_repo_packaged_files(
             if top_lower in LOCAL_NON_PACKAGE_ROOTS_LOWER and top_lower not in explicitly_targeted_local_roots:
                 continue
             if _is_symlink_or_junction(fpath):
-                if any(filter_check.evaluate_path(rules, rel_raw, active_tag=t) for t in tag_scenarios):
+                if _matches_any_scenario(rel_raw):
                     errors.append(f"Symlink inside packaged plugin path is not allowed: {rel_raw}")
                 continue
             if not fpath.is_file():
                 continue
-            if any(filter_check.evaluate_path(rules, rel_raw, active_tag=t) for t in tag_scenarios):
+            if _matches_any_scenario(rel_raw):
                 packaged.append((rel_raw, fpath))
 
     packaged.sort(key=lambda item: item[0])
@@ -541,6 +621,10 @@ def check_staged_dir(staged_dir: Path) -> tuple[list[str], dict[str, int]]:
                 errors.append(
                     f"Forbidden local/dev directory leaked into staged plugin: {rel}"
                 )
+            elif dname.lower() in FORBIDDEN_NESTED_DEV_DIRS_LOWER:
+                errors.append(
+                    f"Forbidden nested dev/cache directory leaked into staged plugin: {rel}"
+                )
             kept_dirs.append(dname)
         dirnames[:] = kept_dirs
 
@@ -558,14 +642,27 @@ def check_staged_dir(staged_dir: Path) -> tuple[list[str], dict[str, int]]:
 
     entries.sort(key=lambda item: item[0])
 
+    base_staged_fp_rules: list[tuple[frozenset[str] | None, bool, list[str]]] | None = None
     for rel, reader in entries:
         if rel.lower() == "config/filterplugin.ini":
+            _, base_staged_fp_rules, _, _ = _audit_filterplugin_ini_text(
+                plugin_name,
+                reader().decode("utf-8-sig", errors="replace"),
+                errors,
+                source_label="Config/FilterPlugin.ini",
+                require_section=True,
+            )
+            break
+    for rel, reader in entries:
+        if _is_platform_filterplugin_rel(rel):
             _audit_filterplugin_ini_text(
                 plugin_name,
                 reader().decode("utf-8-sig", errors="replace"),
                 errors,
+                source_label=rel,
+                base_fp_rules=base_staged_fp_rules,
+                require_section=False,
             )
-            break
 
     stats = _check_packaged_entries(
         plugin_name,
@@ -673,13 +770,25 @@ def check_zip(zip_path: Path) -> tuple[list[str], dict[str, int]]:
             if not rel:
                 continue
             if is_dir:
-                top_lower = rel.split("/", 1)[0].lower()
+                rel_parts_lower = [p.lower() for p in rel.split("/")]
+                top_lower = rel_parts_lower[0]
                 if top_lower in LOCAL_NON_PACKAGE_ROOTS_LOWER and top_lower not in reported_empty_bad_dirs:
                     reported_empty_bad_dirs.add(top_lower)
                     errors.append(
                         f"Forbidden local/build directory in Fab zip: {rel}/. "
                         "Remove Binaries, Build, Intermediate, Saved, and VCS/IDE folders before submitting."
                     )
+                else:
+                    for seg in rel_parts_lower:
+                        if seg in FORBIDDEN_NESTED_DEV_DIRS_LOWER:
+                            key = f"nested:{rel.lower()}"
+                            if key not in reported_empty_bad_dirs:
+                                reported_empty_bad_dirs.add(key)
+                                errors.append(
+                                    f"Forbidden nested dev/cache directory in Fab zip: {rel}/. "
+                                    "Exclude __pycache__, .git, .vscode, .idea, and .vs at any path depth."
+                                )
+                            break
                 continue
             file_blobs.append((rel, zf.read(info.filename)))
 
@@ -687,14 +796,27 @@ def check_zip(zip_path: Path) -> tuple[list[str], dict[str, int]]:
         errors.append(f"Zip archive contains no files inside {plugin_name}/.")
         return errors, {}
 
+    base_zip_fp_rules: list[tuple[frozenset[str] | None, bool, list[str]]] | None = None
     for rel, blob in file_blobs:
         if rel.lower() == "config/filterplugin.ini":
+            _, base_zip_fp_rules, _, _ = _audit_filterplugin_ini_text(
+                plugin_name,
+                blob.decode("utf-8-sig", errors="replace"),
+                errors,
+                source_label="Config/FilterPlugin.ini",
+                require_section=True,
+            )
+            break
+    for rel, blob in file_blobs:
+        if _is_platform_filterplugin_rel(rel):
             _audit_filterplugin_ini_text(
                 plugin_name,
                 blob.decode("utf-8-sig", errors="replace"),
                 errors,
+                source_label=rel,
+                base_fp_rules=base_zip_fp_rules,
+                require_section=False,
             )
-            break
 
     stats = _check_packaged_entries(
         plugin_name,
