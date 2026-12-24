@@ -392,6 +392,15 @@ namespace ADO_NS
 				{
 					if (USkeletalMeshComponent* Comp = WeakComp.Get(); IsValid(Comp))
 					{
+						if (Comp->IsRunningParallelEvaluation())
+						{
+							Comp->HandleExistingParallelEvaluationTask(/*bBlockOnTask=*/true, /*bPerformPostAnimEvaluation=*/true);
+							Comp = WeakComp.Get();
+							if (!IsValid(Comp) || Comp->GetSkeletalMeshAsset() != Mesh)
+							{
+								continue;
+							}
+						}
 						if (!Comp->IsRunningParallelEvaluation())
 						{
 							// Mirror private USkeletalMeshComponent::ResetMorphTargetCurves() (SkeletalMeshComponent.cpp:1994-2008)

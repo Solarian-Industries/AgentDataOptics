@@ -7,6 +7,7 @@
 #include "ADO/ADO_PngStrip.h"
 #include "ADO/ADO_RhiGuards.h"
 
+#include "Animation/AnimClassInterface.h"
 #include "Animation/AnimInstance.h"
 #include "Animation/MorphTarget.h"
 #include "AnimationRuntime.h"
@@ -319,6 +320,15 @@ namespace ADO_NS
 				{
 					if (USkeletalMeshComponent* Comp = WeakComp.Get(); IsValid(Comp))
 					{
+						if (Comp->IsRunningParallelEvaluation())
+						{
+							Comp->HandleExistingParallelEvaluationTask(/*bBlockOnTask=*/true, /*bPerformPostAnimEvaluation=*/true);
+							Comp = WeakComp.Get();
+							if (!IsValid(Comp) || Comp->GetSkeletalMeshAsset() != Mesh)
+							{
+								continue;
+							}
+						}
 						if (!Comp->IsRunningParallelEvaluation())
 						{
 							// Mirror private USkeletalMeshComponent::ResetMorphTargetCurves() (SkeletalMeshComponent.cpp:1994-2008)
@@ -1001,6 +1011,46 @@ namespace ADO_NS
 			DrawBitmapText(Canvas, CanvasW, CanvasH, FooterText, Pad, HeaderH + H + (FooterScale == 2 ? 10 : 12), FColor(235, 238, 244, 255), FooterScale);
 			return SaveColorBufferToPng(OutputPngPath, CanvasW, CanvasH, Canvas);
 		}
+
+		static bool DoesSkeletalComponentCopyPoseFrom(const USkeletalMeshComponent* Follower, const USkeletalMeshComponent* CandidateDriver)
+		{
+			if (!Follower || !CandidateDriver || Follower == CandidateDriver) return false;
+			auto InstanceCopiesFromDriver = [CandidateDriver](const UAnimInstance* AnimInst) -> bool
+			{
+				if (!IsValid(AnimInst) || !AnimInst->GetClass()) return false;
+				const IAnimClassInterface* AnimIface = IAnimClassInterface::GetFromClass(AnimInst->GetClass());
+				if (!AnimIface) return false;
+				for (FStructProperty* NodeProp : AnimIface->GetAnimNodeProperties())
+				{
+					if (!NodeProp || !NodeProp->Struct || !NodeProp->Struct->GetName().Contains(TEXT("CopyPoseFromMesh"))) continue;
+					if (const void* NodePtr = NodeProp->ContainerPtrToValuePtr<void>(AnimInst))
+					{
+						if (const FWeakObjectProperty* SourceWeakProp = CastField<FWeakObjectProperty>(NodeProp->Struct->FindPropertyByName(TEXT("SourceMeshComponent"))))
+						{
+							if (SourceWeakProp->GetPropertyValue_InContainer(NodePtr).Get() == CandidateDriver)
+							{
+								return true;
+							}
+						}
+						else if (const FObjectPropertyBase* SourceObjProp = CastField<FObjectPropertyBase>(NodeProp->Struct->FindPropertyByName(TEXT("SourceMeshComponent"))))
+						{
+							if (SourceObjProp->GetObjectPropertyValue_InContainer(NodePtr) == CandidateDriver)
+							{
+								return true;
+							}
+						}
+					}
+				}
+				return false;
+			};
+			if (InstanceCopiesFromDriver(Follower->GetAnimInstance())) return true;
+			for (const UAnimInstance* LinkedInst : Follower->GetLinkedAnimInstances())
+			{
+				if (InstanceCopiesFromDriver(LinkedInst)) return true;
+			}
+			if (InstanceCopiesFromDriver(Follower->GetPostProcessInstance())) return true;
+			return false;
+		}
 	}
 
 	FModularSeamDifferentialReport RunModularSeamDifferentialOptics(
@@ -1138,10 +1188,14 @@ namespace ADO_NS
 		}
 
 		const bool bIsGameWorld = (World != nullptr && World->IsGameWorld());
-		// Determine leader/parent dependency order so CopyPoseFromMesh / attached followers evaluate AFTER their driver
-		// regardless of whether the caller passed (Body, Face) or (Face, Body).
-		const bool bBDrivesA = (SkelA && SkelB) &&
-			(SkelA->IsAttachedTo(SkelB) || (SkelA->LeaderPoseComponent.Get() == SkelB));
+		// Determine leader/parent/CopyPoseFromMesh dependency order so attached, LeaderPose, and detached
+		// CopyPoseFromMesh followers evaluate AFTER their driver regardless of (Body, Face) vs (Face, Body) arg order.
+		const bool bADrivesB = (SkelA && SkelB) &&
+			(SkelB->IsAttachedTo(SkelA) || (SkelB->LeaderPoseComponent.Get() == SkelA));
+		const bool bBDrivesA = (SkelA && SkelB) && !bADrivesB &&
+			(SkelA->IsAttachedTo(SkelB) ||
+			 (SkelA->LeaderPoseComponent.Get() == SkelB) ||
+			 SeamDiffInternal::DoesSkeletalComponentCopyPoseFrom(SkelA, SkelB));
 		USkeletalMeshComponent* FirstSkel = bBDrivesA ? SkelB : SkelA;
 		USkeletalMeshComponent* SecondSkel = bBDrivesA ? SkelA : SkelB;
 		TWeakObjectPtr<UPrimitiveComponent> WeakCompA(ComponentA);

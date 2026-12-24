@@ -834,16 +834,17 @@ namespace ADO_NS
 			}
 			EditableCS = NewCS;
 #if WITH_EDITOR
+			FSkinnedMeshProtectedAccessor::MarkAllValidMeshPoseTransforms(Comp, NewCS.Num());
 			Comp->ApplyEditedComponentSpaceTransforms();
 #else
 			FSkinnedMeshProtectedAccessor::MarkNeedFlipAndFinalize(Comp);
+			FSkinnedMeshProtectedAccessor::MarkAllValidMeshPoseTransforms(Comp, NewCS.Num());
 			Comp->InvalidateCachedBounds();
 			Comp->UpdateBounds();
 			Comp->MarkRenderTransformDirty();
 			Comp->MarkRenderDynamicDataDirty();
 			Comp->RefreshFollowerComponents();
 #endif
-			FSkinnedMeshProtectedAccessor::MarkAllValidMeshPoseTransforms(Comp, NewCS.Num());
 			return FSkinnedMeshProtectedAccessor::ReadOwnHasValidBoneTransform(Comp);
 		}
 	} // namespace PoseIntegrityDetail
