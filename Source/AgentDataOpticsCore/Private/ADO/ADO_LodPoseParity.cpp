@@ -394,6 +394,15 @@ namespace ADO_NS
 		const bool bOrigEnableURO = TargetComponent->bEnableUpdateRateOptimizations;
 		const bool bOrigEnableAnim = TargetComponent->bEnableAnimation;
 		const bool bOrigForceRefPose = TargetComponent->bForceRefpose;
+		const bool bOrigHadAnimScriptInstance = (TargetComponent->GetAnimInstance() != nullptr);
+		const bool bOrigHadPostProcessInstance = (TargetComponent->PostProcessAnimInstance != nullptr);
+		const bool bTemporarilyEnableAnim = (OptionalAnimationAsset != nullptr) && !bOrigEnableAnim;
+#if WITH_EDITOR
+		const TArray<FTransform> OrigComponentSpaceTransforms =
+			(!bOrigEnableAnim && !TargetComponent->LeaderPoseComponent.IsValid())
+				? TargetComponent->GetComponentSpaceTransforms()
+				: TArray<FTransform>();
+#endif
 
 		ON_SCOPE_EXIT
 		{
@@ -411,52 +420,114 @@ namespace ADO_NS
 			LiveTarget->bOverrideMinLod = bOrigOverrideMinLod;
 			LiveTarget->MinLodModel = OrigMinLodModel;
 			LiveTarget->SetPredictedLODLevel(OrigPredictedLod);
-			LiveTarget->VisibilityBasedAnimTickOption = OrigVisTick;
-			LiveTarget->SetUpdateAnimationInEditor(bOrigUpdateAnimInEditor);
-			LiveTarget->SetDisablePostProcessBlueprint(bOrigDisablePostProcess);
-			LiveTarget->bEnableUpdateRateOptimizations = bOrigEnableURO;
 			if (OptionalAnimationAsset)
 			{
 				LiveTarget->bEnableAnimation = true;
 				if (OrigAnimMode == EAnimationMode::AnimationSingleNode)
 				{
-					if (LiveTarget->GetAnimationMode() != EAnimationMode::AnimationSingleNode)
+					if (!bOrigEnableAnim && !bOrigHadAnimScriptInstance)
 					{
-						LiveTarget->SetAnimationMode(EAnimationMode::AnimationSingleNode);
-					}
-					LiveTarget->AnimationData = OrigAnimData;
-					UAnimationAsset* RestoreAsset = bHadOrigSNI ? OrigSNIAsset.Get() : OrigAnimData.AnimToPlay.Get();
-					LiveTarget->SetAnimation(RestoreAsset);
-					LiveTarget->SetPlayRate(OrigSNIPlayRate);
-					LiveTarget->SetPosition(OrigSNITime, /*bFireNotifies=*/false);
-					if (bOrigSNIPlaying)
-					{
-						LiveTarget->Play(bOrigSNILooping);
+						LiveTarget->AnimationData = OrigAnimData;
+						LiveTarget->ClearAnimScriptInstance();
 					}
 					else
 					{
-						LiveTarget->Stop();
-						if (UAnimSingleNodeInstance* RestoredSNI = LiveTarget->GetSingleNodeInstance())
+						if (LiveTarget->GetAnimationMode() != EAnimationMode::AnimationSingleNode)
 						{
-							RestoredSNI->SetLooping(bOrigSNILooping);
+							LiveTarget->SetAnimationMode(EAnimationMode::AnimationSingleNode);
+						}
+						LiveTarget->AnimationData = OrigAnimData;
+						UAnimationAsset* RestoreAsset = bHadOrigSNI ? OrigSNIAsset.Get() : OrigAnimData.AnimToPlay.Get();
+						LiveTarget->SetAnimation(RestoreAsset);
+						LiveTarget->SetPlayRate(OrigSNIPlayRate);
+						LiveTarget->SetPosition(OrigSNITime, /*bFireNotifies=*/false);
+						if (bOrigSNIPlaying)
+						{
+							LiveTarget->Play(bOrigSNILooping);
+						}
+						else
+						{
+							LiveTarget->Stop();
+							if (UAnimSingleNodeInstance* RestoredSNI = LiveTarget->GetSingleNodeInstance())
+							{
+								RestoredSNI->SetLooping(bOrigSNILooping);
+							}
 						}
 					}
 				}
 				else
 				{
 					LiveTarget->AnimationData = OrigAnimData;
-					if (LiveTarget->GetAnimationMode() != OrigAnimMode)
+					if (!bOrigEnableAnim && !bOrigHadAnimScriptInstance)
+					{
+						if (LiveTarget->GetAnimationMode() != OrigAnimMode)
+						{
+							// Restore OrigAnimMode without spawning AnimClass or firing BeginPlay/OnAnimInitialized
+							// on a component that was originally disabled and had no AnimScriptInstance.
+							TSubclassOf<UAnimInstance> SavedAnimClass = LiveTarget->AnimClass;
+							LiveTarget->AnimClass = nullptr;
+							LiveTarget->SetAnimationMode(OrigAnimMode);
+							LiveTarget->AnimClass = SavedAnimClass;
+						}
+						LiveTarget->ClearAnimScriptInstance();
+					}
+					else if (LiveTarget->GetAnimationMode() != OrigAnimMode)
 					{
 						LiveTarget->SetAnimationMode(OrigAnimMode);
 					}
 				}
+				if (!bOrigEnableAnim && !bOrigHadPostProcessInstance && LiveTarget->PostProcessAnimInstance)
+				{
+					LiveTarget->PostProcessAnimInstance->EndNotifyStates();
+					LiveTarget->PostProcessAnimInstance->UninitializeAnimation();
+					LiveTarget->PostProcessAnimInstance = nullptr;
+				}
 			}
-			LiveTarget->bForceRefpose = bOrigForceRefPose;
 			const int32 RestoreLod = (OrigRawForcedLod > 0) ? (OrigRawForcedLod - 1) : FMath::Max(0, OrigPredictedLod);
-			LiveTarget->RecalcRequiredBones(RestoreLod);
-			LiveTarget->TickPose(0.0f, /*bNeedsValidRootMotion=*/false);
-			LiveTarget->RefreshBoneTransforms();
+			if (bOrigEnableAnim)
+			{
+				LiveTarget->RecalcRequiredBones(RestoreLod);
+				LiveTarget->bForceRefpose = bOrigForceRefPose;
+				LiveTarget->SetDisablePostProcessBlueprint(bOrigDisablePostProcess);
+				LiveTarget->TickPose(0.0f, /*bNeedsValidRootMotion=*/false);
+				LiveTarget->RefreshBoneTransforms();
+			}
+			else if (bTemporarilyEnableAnim)
+			{
+				// Restore exact pre-audit ComponentSpaceTransforms (preserving either RefPose or any frozen
+				// non-RefPose verbatim) without calling TickPose, RefreshBoneTransforms, or toggling
+				// SetDisablePostProcessBlueprint (which would re-run AnimBP/PostProcess initialization).
+				LiveTarget->RecalcRequiredBones(RestoreLod);
+				LiveTarget->bForceRefpose = bOrigForceRefPose;
+				LiveTarget->SetDisablePostProcessBlueprint(bOrigDisablePostProcess);
+				LiveTarget->bEnableAnimation = false;
+#if WITH_EDITOR
+				if (!LiveTarget->LeaderPoseComponent.IsValid() &&
+					OrigComponentSpaceTransforms.Num() > 0 &&
+					LiveTarget->GetEditableComponentSpaceTransforms().Num() == OrigComponentSpaceTransforms.Num())
+				{
+					LiveTarget->GetEditableComponentSpaceTransforms() = OrigComponentSpaceTransforms;
+					LiveTarget->ApplyEditedComponentSpaceTransforms();
+				}
+#else
+				LiveTarget->bEnableAnimation = true;
+				LiveTarget->bForceRefpose = true;
+				LiveTarget->SetDisablePostProcessBlueprint(true);
+				LiveTarget->RefreshBoneTransforms();
+				LiveTarget->bForceRefpose = bOrigForceRefPose;
+				LiveTarget->SetDisablePostProcessBlueprint(bOrigDisablePostProcess);
+				LiveTarget->bEnableAnimation = false;
+#endif
+			}
+			else
+			{
+				LiveTarget->bForceRefpose = bOrigForceRefPose;
+				LiveTarget->SetDisablePostProcessBlueprint(bOrigDisablePostProcess);
+			}
 			LiveTarget->bEnableAnimation = bOrigEnableAnim;
+			LiveTarget->VisibilityBasedAnimTickOption = OrigVisTick;
+			LiveTarget->SetUpdateAnimationInEditor(bOrigUpdateAnimInEditor);
+			LiveTarget->bEnableUpdateRateOptimizations = bOrigEnableURO;
 			LiveTarget->UpdateLODStatus();
 			LiveTarget->MarkRenderStateDirty();
 			if (LiveTarget->IsRegistered())
@@ -465,14 +536,21 @@ namespace ADO_NS
 			}
 		};
 
-		// Synchronously enable bEnableAnimation and clear bForceRefpose so UE 5.9 SetAnimation/SetPosition/
-		// TickAnimation/RefreshBoneTransforms evaluate across LODs instead of silently early-returning.
-		TargetComponent->bEnableAnimation = true;
-		TargetComponent->bForceRefpose = false;
-		TargetComponent->VisibilityBasedAnimTickOption = EVisibilityBasedAnimTickOption::AlwaysTickPoseAndRefreshBones;
-		TargetComponent->SetUpdateAnimationInEditor(true);
-		TargetComponent->SetDisablePostProcessBlueprint(false);
-		TargetComponent->bEnableUpdateRateOptimizations = false;
+		// Synchronously enable bEnableAnimation and clear bForceRefpose ONLY when an explicit animation asset is
+		// supplied (otherwise respect bEnableAnimation=false / bForceRefpose=true so a read-only audit never
+		// evaluates or mutates a disabled/frozen component's pose).
+		if (OptionalAnimationAsset)
+		{
+			TargetComponent->bEnableAnimation = true;
+			TargetComponent->bForceRefpose = false;
+		}
+		if (bOrigEnableAnim || OptionalAnimationAsset != nullptr)
+		{
+			TargetComponent->VisibilityBasedAnimTickOption = EVisibilityBasedAnimTickOption::AlwaysTickPoseAndRefreshBones;
+			TargetComponent->SetUpdateAnimationInEditor(true);
+			TargetComponent->SetDisablePostProcessBlueprint(false);
+			TargetComponent->bEnableUpdateRateOptimizations = false;
+		}
 
 		auto EvaluateAtLod = [&](int32 LodIdx)
 		{
@@ -487,15 +565,23 @@ namespace ADO_NS
 			LiveTarget->bOverrideMinLod = true;
 			LiveTarget->MinLodModel = LodIdx;
 			LiveTarget->SetPredictedLODLevel(LodIdx);
-			LiveTarget->RecalcRequiredBones(LodIdx);
+			if (LiveTarget->bEnableAnimation)
+			{
+				LiveTarget->RecalcRequiredBones(LodIdx);
+			}
 			if (OptionalAnimationAsset)
 			{
 				// Explicit setup (instead of OverrideAnimationData) because SetAnimationMode is a no-op when
 				// TargetComponent is already in AnimationSingleNode, which otherwise ignores OptionalAnimationAsset/SampleTimeSec
-				// and advances any playing clip by 32 ms per LOD!
+				// and advances any playing clip by 32 ms per LOD! Also initialize SNI if the component was registered
+				// with bEnableAnimation=false while already in AnimationSingleNode mode (AnimScriptInstance==nullptr).
 				if (LiveTarget->GetAnimationMode() != EAnimationMode::AnimationSingleNode)
 				{
 					LiveTarget->SetAnimationMode(EAnimationMode::AnimationSingleNode);
+				}
+				else if (!LiveTarget->GetSingleNodeInstance())
+				{
+					LiveTarget->InitializeAnimScriptInstance(/*bForceReinit=*/true);
 				}
 				LiveTarget->SetAnimation(OptionalAnimationAsset);
 				LiveTarget->SetPlayRate(0.0f);
@@ -513,13 +599,16 @@ namespace ADO_NS
 				LiveTarget->UpdateLODStatus();
 				LiveTarget->RecreateRenderState_Concurrent();
 			}
-			// Use zero dt when sampling the live animation so LOD 0..N-1 compare the exact same timestamp!
-			const float EvalDt = OptionalAnimationAsset ? 0.016f : 0.0f;
-			LiveTarget->TickPose(EvalDt, /*bNeedsValidRootMotion=*/false);
-			LiveTarget->RefreshBoneTransforms();
-			if (!WeakTarget.IsValid()) return;
-			LiveTarget->TickPose(EvalDt, /*bNeedsValidRootMotion=*/false);
-			LiveTarget->RefreshBoneTransforms();
+			if (LiveTarget->bEnableAnimation)
+			{
+				// Use zero dt when sampling the live animation so LOD 0..N-1 compare the exact same timestamp!
+				const float EvalDt = OptionalAnimationAsset ? 0.016f : 0.0f;
+				LiveTarget->TickPose(EvalDt, /*bNeedsValidRootMotion=*/false);
+				LiveTarget->RefreshBoneTransforms();
+				if (!WeakTarget.IsValid()) return;
+				LiveTarget->TickPose(EvalDt, /*bNeedsValidRootMotion=*/false);
+				LiveTarget->RefreshBoneTransforms();
+			}
 		};
 
 		// Warm up LOD 0 first so LOD 0 isn't stale from any prior frame
@@ -577,7 +666,15 @@ namespace ADO_NS
 				? TargetComponent->GetSocketTransform(ResolvedRefBone, RTS_Component).GetLocation()
 				: FVector::ZeroVector;
 
-			const TArray<FBoneIndexType>& RequiredBones = TargetComponent->RequiredBones;
+			TArray<FBoneIndexType> ScratchRequiredBones;
+			TArray<FBoneIndexType> ScratchFillRequiredBones;
+			if (!TargetComponent->bEnableAnimation)
+			{
+				TargetComponent->ComputeRequiredBones(ScratchRequiredBones, ScratchFillRequiredBones, LodIdx, /*bIgnorePhysicsAsset=*/false);
+			}
+			const TArray<FBoneIndexType>& RequiredBones = TargetComponent->bEnableAnimation
+				? TargetComponent->RequiredBones
+				: ScratchRequiredBones;
 
 			for (const FName& BoneName : AuditBones)
 			{

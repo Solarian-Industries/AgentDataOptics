@@ -25,6 +25,7 @@
 
 #include "AssetCompilingManager.h"
 #include "Animation/AnimData/IAnimationDataController.h"
+#include "Animation/AnimInstance.h"
 #include "Animation/AnimSequence.h"
 #include "Animation/Skeleton.h"
 #include "AnimationUtils.h"
@@ -4728,6 +4729,119 @@ bool FADOStarshipTroopersPdVendoredLensesTest::RunTest(const FString& Parameters
 			LodComp, MovingAnim.Get(), 0.25f, TEXT("clavicle_l"));
 		TestTrue(FString::Printf(TEXT("Already-in-AnimationSingleNode moving-clip LOD parity audit passes cleanly (%s)"), *LodRep.SummaryLog), LodRep.bPassed);
 		TestTrue(FString::Printf(TEXT("MaxBoneDriftMm <= 0.1 mm (actual=%.3f)"), LodRep.MaxBoneDriftMm), LodRep.MaxBoneDriftMm <= 0.1f);
+
+		// Regression: bEnableAnimation==false components must remain disabled and preserve their exact pre-audit pose
+		// across all 4 edge cases: (a) live audit (nullptr), (b) explicit clip on RefPose SNI, (c) pre-registration
+		// bEnableAnimation=false in AnimationSingleNode & AnimationBlueprint modes, and (d) frozen non-RefPose preservation.
+		{
+			AActor* DisabledAnimActor = World->SpawnActor<AActor>();
+			DisabledAnimActor->SetActorLocation(FVector(2200.0, 0.0, 0.0));
+			USkeletalMeshComponent* DisabledComp = NewObject<USkeletalMeshComponent>(DisabledAnimActor, TEXT("DisabledAnimBody"));
+			DisabledComp->SetSkeletalMesh(TwoLodMesh.Get());
+			DisabledAnimActor->SetRootComponent(DisabledComp);
+			DisabledComp->RegisterComponent();
+			DisabledComp->SetAnimationMode(EAnimationMode::AnimationSingleNode);
+			DisabledComp->SetAnimation(MovingAnim.Get());
+			DisabledComp->SetPosition(0.5f, /*bFireNotifies=*/false);
+			DisabledComp->Stop();
+			// Disable animation while ComponentSpaceTransforms is still at RefPose (Z=145cm); before the fix,
+			// AuditSkeletalMeshLodPoseParity forced bEnableAnimation=true and ticked MovingAnim(0.5f) (+30cm drift).
+			DisabledComp->bEnableAnimation = false;
+
+			const int32 ClavBoneIdx = DisabledComp->GetBoneIndex(FName(TEXT("clavicle_l")));
+			TestTrue(TEXT("DisabledAnimBody has valid clavicle_l bone"), ClavBoneIdx != INDEX_NONE);
+			if (ClavBoneIdx != INDEX_NONE)
+			{
+				const FVector PreAuditClavCS = DisabledComp->GetBoneTransform(ClavBoneIdx, FTransform::Identity).GetLocation();
+				TestTrue(FString::Printf(TEXT("Fixture starts at RefPose Z==145cm (actual=%.3f)"), PreAuditClavCS.Z),
+					FMath::IsNearlyEqual(PreAuditClavCS.Z, 145.0, 0.01));
+
+				// (a) Live audit (nullptr): must not tick, evaluate, or mutate frozen pose
+				const FADOSkeletalLodPoseParityReport LiveDisabledRep = Sub->AuditSkeletalMeshLodPoseParity(
+					DisabledComp, nullptr, 0.0f, TEXT("clavicle_l"));
+				TestTrue(FString::Printf(TEXT("Disabled-anim live audit passes (%s)"), *LiveDisabledRep.SummaryLog), LiveDisabledRep.bPassed);
+				TestFalse(TEXT("bEnableAnimation remains false after live audit"), static_cast<bool>(DisabledComp->bEnableAnimation));
+				const double LivePoseDeltaCm = FVector::Distance(PreAuditClavCS, DisabledComp->GetBoneTransform(ClavBoneIdx, FTransform::Identity).GetLocation());
+				TestTrue(FString::Printf(TEXT("Disabled-anim live audit preserves frozen pose (delta=%.4f cm)"), LivePoseDeltaCm),
+					LivePoseDeltaCm <= 0.01);
+
+				// (b) Explicit clip audit (t=0.5s -> rel Z=45cm): must actually evaluate animated clip AND restore RefPose
+				const FADOSkeletalLodPoseParityReport ExplicitDisabledRep = Sub->AuditSkeletalMeshLodPoseParity(
+					DisabledComp, MovingAnim.Get(), 0.5f, TEXT("clavicle_l"));
+				TestTrue(FString::Printf(TEXT("Disabled-anim explicit-clip audit passes (%s)"), *ExplicitDisabledRep.SummaryLog), ExplicitDisabledRep.bPassed);
+				TestTrue(TEXT("Explicit clip audit actually evaluated animated pose (rel Z >= 40 cm)"),
+					ExplicitDisabledRep.Samples.Num() > 0 && ExplicitDisabledRep.Samples[0].RelativePosToRefBoneCm.Z >= 40.0);
+				TestFalse(TEXT("bEnableAnimation restored to false after explicit-clip audit"), static_cast<bool>(DisabledComp->bEnableAnimation));
+				const double ExplicitPoseDeltaCm = FVector::Distance(PreAuditClavCS, DisabledComp->GetBoneTransform(ClavBoneIdx, FTransform::Identity).GetLocation());
+				TestTrue(FString::Printf(TEXT("Disabled-anim explicit-clip audit restores exact pre-audit pose (delta=%.4f cm)"), ExplicitPoseDeltaCm),
+					ExplicitPoseDeltaCm <= 0.01);
+
+				// (d) Frozen non-RefPose preservation: pose at t=0.5s (Z=175cm), freeze with bEnableAnimation=false,
+				//     then audit with MovingAnim at t=0.0s (rel Z=15cm) and verify frozen Z=175cm pose is preserved!
+				DisabledComp->bEnableAnimation = true;
+				DisabledComp->SetPosition(0.5f, /*bFireNotifies=*/false);
+				DisabledComp->TickPose(0.0f, /*bNeedsValidRootMotion=*/false);
+				DisabledComp->RefreshBoneTransforms();
+				DisabledComp->bEnableAnimation = false;
+				const FVector FrozenClavCS = DisabledComp->GetBoneTransform(ClavBoneIdx, FTransform::Identity).GetLocation();
+				TestTrue(FString::Printf(TEXT("Frozen non-RefPose fixture posed at Z==175cm (actual=%.3f)"), FrozenClavCS.Z),
+					FMath::IsNearlyEqual(FrozenClavCS.Z, 175.0, 0.1));
+
+				const FADOSkeletalLodPoseParityReport FrozenAuditRep = Sub->AuditSkeletalMeshLodPoseParity(
+					DisabledComp, MovingAnim.Get(), 0.0f, TEXT("clavicle_l"));
+				TestTrue(FString::Printf(TEXT("Frozen non-RefPose explicit audit passes (%s)"), *FrozenAuditRep.SummaryLog), FrozenAuditRep.bPassed);
+				TestTrue(TEXT("Frozen non-RefPose audit actually evaluated t=0.0s clip (rel Z <= 20 cm)"),
+					FrozenAuditRep.Samples.Num() > 0 && FrozenAuditRep.Samples[0].RelativePosToRefBoneCm.Z <= 20.0);
+				TestFalse(TEXT("bEnableAnimation remains false after frozen non-RefPose audit"), static_cast<bool>(DisabledComp->bEnableAnimation));
+				const double FrozenDeltaCm = FVector::Distance(FrozenClavCS, DisabledComp->GetBoneTransform(ClavBoneIdx, FTransform::Identity).GetLocation());
+				TestTrue(FString::Printf(TEXT("Frozen non-RefPose preserved verbatim after explicit audit (delta=%.4f cm)"), FrozenDeltaCm),
+					FrozenDeltaCm <= 0.01);
+			}
+		}
+
+		// (c) Pre-registration bEnableAnimation=false in AnimationSingleNode AND AnimationBlueprint modes
+		//     (AnimScriptInstance starts nullptr; explicit audit must initialize SNI to audit MovingAnim(0.5s) rather
+		//     than silently auditing RefPose, and ON_SCOPE_EXIT must leave AnimScriptInstance==nullptr and RefPose intact).
+		for (EAnimationMode::Type PreRegMode : { EAnimationMode::AnimationSingleNode, EAnimationMode::AnimationBlueprint })
+		{
+			AActor* PreRegActor = World->SpawnActor<AActor>();
+			PreRegActor->SetActorLocation(FVector(2400.0, PreRegMode == EAnimationMode::AnimationSingleNode ? 0.0 : 200.0, 0.0));
+			USkeletalMeshComponent* PreRegComp = NewObject<USkeletalMeshComponent>(PreRegActor, TEXT("PreRegDisabledBody"));
+			PreRegComp->SetAnimationMode(PreRegMode);
+			if (PreRegMode == EAnimationMode::AnimationBlueprint)
+			{
+				PreRegComp->AnimClass = UAnimInstance::StaticClass();
+			}
+			PreRegComp->bEnableAnimation = false;
+			PreRegComp->SetSkeletalMesh(TwoLodMesh.Get());
+			PreRegActor->SetRootComponent(PreRegComp);
+			PreRegComp->RegisterComponent();
+
+			const int32 ClavBoneIdx = PreRegComp->GetBoneIndex(FName(TEXT("clavicle_l")));
+			TestTrue(TEXT("PreRegDisabledBody has valid clavicle_l bone"), ClavBoneIdx != INDEX_NONE);
+			if (ClavBoneIdx != INDEX_NONE)
+			{
+				const FVector PreClavCS = PreRegComp->GetBoneTransform(ClavBoneIdx, FTransform::Identity).GetLocation();
+				TestNull(TEXT("Pre-reg disabled component starts with null AnimScriptInstance"), PreRegComp->GetAnimInstance());
+
+				const FADOSkeletalLodPoseParityReport PreRegRep = Sub->AuditSkeletalMeshLodPoseParity(
+					PreRegComp, MovingAnim.Get(), 0.5f, TEXT("clavicle_l"));
+				TestTrue(FString::Printf(TEXT("Pre-reg disabled explicit audit passes (%s)"), *PreRegRep.SummaryLog), PreRegRep.bPassed);
+				TestTrue(TEXT("Pre-reg disabled explicit audit evaluated animated clip instead of RefPose (rel Z >= 40 cm)"),
+					PreRegRep.Samples.Num() > 0 && PreRegRep.Samples[0].RelativePosToRefBoneCm.Z >= 40.0);
+				TestFalse(TEXT("Pre-reg disabled bEnableAnimation restored to false"), static_cast<bool>(PreRegComp->bEnableAnimation));
+				TestEqual(TEXT("Pre-reg disabled AnimationMode restored"), PreRegComp->GetAnimationMode(), PreRegMode);
+				if (PreRegMode == EAnimationMode::AnimationBlueprint)
+				{
+					TestEqual(TEXT("Pre-reg disabled AnimClass preserved"), PreRegComp->AnimClass.Get(), UAnimInstance::StaticClass());
+				}
+				TestNull(TEXT("Pre-reg disabled AnimScriptInstance cleared back to null"), PreRegComp->GetAnimInstance());
+				TestNull(TEXT("Pre-reg disabled PostProcessAnimInstance remains null"), PreRegComp->PostProcessAnimInstance.Get());
+				const double PreRegDeltaCm = FVector::Distance(PreClavCS, PreRegComp->GetBoneTransform(ClavBoneIdx, FTransform::Identity).GetLocation());
+				TestTrue(FString::Printf(TEXT("Pre-reg disabled RefPose restored verbatim (delta=%.4f cm)"), PreRegDeltaCm),
+					PreRegDeltaCm <= 0.01);
+			}
+		}
 	}
 
 	return true;
