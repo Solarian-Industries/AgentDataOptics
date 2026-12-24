@@ -47,7 +47,8 @@ namespace ADO_NS
 			UPrimitiveComponent* InComp,
 			FActualGpuGroomReadbackData& OutData,
 			bool* OutReadFromDeformedVram = nullptr,
-			TArray<float>* OutPointGroupLengthScales = nullptr)
+			TArray<float>* OutPointGroupLengthScales = nullptr,
+			bool bJustRenderedViaSceneCapture = false)
 		{
 			OutData = FActualGpuGroomReadbackData();
 			if (OutReadFromDeformedVram) *OutReadFromDeformedVram = false;
@@ -77,11 +78,32 @@ namespace ADO_NS
 
 				const IConsoleVariable* SwapTypeCVar = IConsoleManager::Get().FindConsoleVariable(TEXT("r.HairStrands.SwapType"));
 				const int32 HairSwapType = SwapTypeCVar ? SwapTypeCVar->GetInt() : 2;
-				const bool bWorldPaused = GroomComp->GetWorld() ? GroomComp->GetWorld()->IsPaused() : false;
-				// UE 5.9 GroomManager.cpp:3495-3500: when SwapType==1 (EndOfFrame) and !bWorldPaused, RunHairBufferSwap
-				// swaps Current<->Previous after interpolation without changing ContinuousLODPointCount, so the freshly
-				// interpolated ContinuousLODPointCount points live in EFrameType::Previous (including on Frame 1!).
-				const bool bSwappedAtEndOfFrame = (HairSwapType == 1 && !bWorldPaused);
+				// Match UE 5.9 GroomManager.cpp:120-129 & SceneView.cpp:3131,3179-3192:
+				// SwapType==1 or out-of-range (<0 or >3) resolves to EndOfFrame.
+				// Under WITH_EDITOR, FSceneViewFamily's constructor sets bWorldIsPaused from
+				// !(World->IsCameraMoveable() || bDebugFrameStepExecutedThisFrame || bToggledBetweenPIEandSIEThisFrame),
+				// whereas in non-editor builds SceneCapture ViewFamily leaves bWorldIsPaused == false.
+				const bool bIsEndOfFrameSwap = (HairSwapType == 1 || HairSwapType < 0 || HairSwapType > 3);
+				UWorld* GroomWorld = GroomComp->GetWorld();
+				bool bWorldPaused = false;
+				if (GroomWorld)
+				{
+					if (bJustRenderedViaSceneCapture)
+					{
+#if WITH_EDITOR
+						bWorldPaused = !(GroomWorld->IsCameraMoveable() ||
+							GroomWorld->bDebugFrameStepExecutedThisFrame ||
+							GroomWorld->bToggledBetweenPIEandSIEThisFrame);
+#else
+						bWorldPaused = false;
+#endif
+					}
+					else
+					{
+						bWorldPaused = GroomWorld->IsPaused();
+					}
+				}
+				const bool bSwappedAtEndOfFrame = (bIsEndOfFrameSwap && !bWorldPaused);
 
 				TArray<FGroomGroupReadbackReq> Reqs;
 				for (uint32 g = 0; g < NumGroups; ++g)
@@ -442,7 +464,7 @@ namespace ADO_NS
 					FActualGpuGroomReadbackData PostRenderData;
 					TArray<float> PostPointGroupLengthScales;
 					bool bPostFromDeformedVram = false;
-					if (ReadActualGpuGroomStrandsInternal(GroomComponent, PostRenderData, &bPostFromDeformedVram, &PostPointGroupLengthScales) &&
+					if (ReadActualGpuGroomStrandsInternal(GroomComponent, PostRenderData, &bPostFromDeformedVram, &PostPointGroupLengthScales, /*bJustRenderedViaSceneCapture=*/true) &&
 						PostRenderData.WorldPoints.Num() > 0 &&
 						(bPostFromDeformedVram || !bReadFromDeformedVram))
 					{
@@ -514,7 +536,7 @@ namespace ADO_NS
 				{
 					if (P.ContainsNaN() || !GroomData.PointUCoords.IsValidIndex(Idx)) return false;
 					const float GroupLenScale = PointGroupLengthScales.IsValidIndex(Idx) ? PointGroupLengthScales[Idx] : 1.0f;
-					if (GroupLenScale >= 0.999f) return false;
+					if (GroupLenScale >= 1.0f) return false;
 					const bool bAllPosInf =
 						(std::isinf(P.X) && P.X > 0.0) &&
 						(std::isinf(P.Y) && P.Y > 0.0) &&
@@ -899,11 +921,18 @@ namespace ADO_NS
 										// ExtractActualWorldGeometryForPrimitive; only flip open single-walled shells
 										// whose global winding consensus faces inward!
 										const FVector OutN = bFlipOpenShellGlobally ? -BestTri.FaceNormal : BestTri.FaceNormal;
-										const double SignedOutCm = FVector::DotProduct(SP - BestClosest, OutN);
-										if (SignedOutCm > 0.05)
+										// On closed/thickened double-walled helmets, inner-cavity walls have front-face normals
+										// pointing radially inward toward HelmetCenter, so contained hair inside the cavity has
+										// Dot(SP - BestClosest, OutN) > 0 — reject inner-cavity hits to avoid false poke-through!
+										const bool bIsInnerCavityWall = (!bIsOpenSingleWalledHelmet && FVector::DotProduct(OutN, BestClosest - HelmetCenter) <= 0.0);
+										if (!bIsInnerCavityWall)
 										{
-											++Report.HeadgearExteriorPokeThroughPointCount;
-											Report.MaxHeadgearPokeThroughMm = FMath::Max(Report.MaxHeadgearPokeThroughMm, static_cast<float>(SignedOutCm * 10.0));
+											const double SignedOutCm = FVector::DotProduct(SP - BestClosest, OutN);
+											if (SignedOutCm > 0.05)
+											{
+												++Report.HeadgearExteriorPokeThroughPointCount;
+												Report.MaxHeadgearPokeThroughMm = FMath::Max(Report.MaxHeadgearPokeThroughMm, static_cast<float>(SignedOutCm * 10.0));
+											}
 										}
 									}
 								}
@@ -1307,6 +1336,10 @@ namespace ADO_NS
 			const float SafeMinThicknessCm = FMath::Max(0.0f, MinRbfNonCoplanarThicknessCm);
 
 			Report.Groups.Reserve(NumGroups);
+			// Flush rendering commands once before any GameThread FBulkData::LockReadOnly() so we never race
+			// RenderThread GroomResources.cpp::InternalAllocate Lock(LOCK_READ_ONLY) -> check(IsUnlocked()) crash.
+			FlushRenderingCommands();
+
 			for (int32 g = 0; g < NumGroups; ++g)
 			{
 				FGroomGroupBindingHealth H;
@@ -1394,6 +1427,7 @@ namespace ADO_NS
 				if (BindingAsset && BindingAsset->GetHairGroupsPlatformData().IsValidIndex(g))
 				{
 					const UGroomBindingAsset::FHairGroupPlatformData& BindGroup = BindingAsset->GetHairGroupsPlatformData()[g];
+					const int32 MinBuiltMeshLod = FMath::Max(0, BindingAsset->GetTargetMeshUsedMinLOD());
 					bool bFoundAnySimRootLod = false;
 					int32 MinSamples = INT32_MAX;
 					float MinThicknessCm = FLT_MAX;
@@ -1401,8 +1435,10 @@ namespace ADO_NS
 
 					for (const FHairStrandsRootBulkData& SimRoot : BindGroup.SimRootBulkDatas)
 					{
-						// Skip unbuilt LOD slots below TargetMeshMinLOD
-						if (SimRoot.Header.LODIndex < 0 && SimRoot.Header.RootCount == 0 && SimRoot.Header.SampleCount == 0)
+						// Skip unbuilt LOD slots below TargetMeshUsedMinLOD (UE 5.9 GroomBindingBuilder.cpp:2542-2566
+						// stamps OutLOD.LODIndex = LODIndex++ >= 0 with RootCount=0, SampleCount=0 on skipped LODs).
+						if ((SimRoot.Header.LODIndex < 0 || SimRoot.Header.LODIndex < MinBuiltMeshLod) &&
+							SimRoot.Header.RootCount == 0 && SimRoot.Header.SampleCount == 0)
 						{
 							continue;
 						}
@@ -1416,6 +1452,7 @@ namespace ADO_NS
 							bMeasuredAnyThickness = true;
 						}
 						else if (SimRoot.Data.RestSamplePositionsBuffer.GetBulkDataSize() > 0 &&
+							!SimRoot.Data.RestSamplePositionsBuffer.Data.IsLocked() &&
 							(SimRoot.Data.RestSamplePositionsBuffer.IsBulkDataLoaded() || SimRoot.Data.RestSamplePositionsBuffer.Data.CanLoadFromDisk()))
 						{
 							const int64 ByteSize = SimRoot.Data.RestSamplePositionsBuffer.GetBulkDataSize();
@@ -1488,7 +1525,8 @@ namespace ADO_NS
 						const bool bSingleGuide = (InterpBulk.Header.Flags & FHairStrandsInterpolationBulkData::DataFlags_HasSingleGuideData) != 0;
 						const uint32 KCount = bSingleGuide ? 1u : 2u;
 
-						if ((InterpBulk.Data.CurveInterpolation.IsBulkDataLoaded() || InterpBulk.Data.CurveInterpolation.Data.CanLoadFromDisk()) &&
+						if (!InterpBulk.Data.CurveInterpolation.Data.IsLocked() &&
+							(InterpBulk.Data.CurveInterpolation.IsBulkDataLoaded() || InterpBulk.Data.CurveInterpolation.Data.CanLoadFromDisk()) &&
 							InterpCurves > 0 &&
 							Stride >= sizeof(FPackedCurveInterp) * KCount &&
 							InterpBulk.Data.CurveInterpolation.GetBulkDataSize() >= static_cast<int64>(InterpCurves) * static_cast<int64>(Stride))
@@ -1733,6 +1771,7 @@ namespace ADO_NS
 			bool bModifiedGroom = false;
 			bool bModifiedRiggedGuides = false;
 			bool bDeferredRiggedMeshRebuild = false;
+			TSet<int32> FixedGroupIndices;
 			const bool bCanRebuildDesc = GroomAsset->CanRebuildFromDescription();
 
 			bool bBeforeHadDegenerateRbfWithValidGuides = false;
@@ -1826,7 +1865,7 @@ namespace ADO_NS
 								100);
 							bModifiedRiggedGuides = true;
 						}
-						++Report.FixedGroupCount;
+						FixedGroupIndices.Add(H.GroupIndex);
 						bModifiedGroom = true;
 					}
 				}
@@ -1888,11 +1927,16 @@ namespace ADO_NS
 				}
 			}
 
-			// Check if Path 1 + Binding rebuild already resolved all defects (avoids redundant Path 2 or double audit)
+			// Check if Path 1 + Binding rebuild already resolved all defects (avoids redundant Path 2 or double audit).
+			// When Path 1 modified GroomAsset (or guides were already valid with a stale binding) and
+			// bRebuildBindingSynchronously == false, the binding asset is intentionally stale until the caller rebuilds
+			// it — skip MidAudit and Path 2 so we do not destructively disable GlobalInterpolation on valid guides!
 			FGroomBindingAuditReport MidAudit;
 			bool bHasMidAudit = false;
+			const bool bDeferredBindingRebuildAfterPath1 =
+				(bCanRebuildDesc && (bModifiedGroom || bBeforeHadDegenerateRbfWithValidGuides) && !bRebuildBindingSynchronously);
 			bool bNeedPath2Fallback = !bCanRebuildDesc;
-			if (bCanRebuildDesc && bDisableGlobalInterpFallbackIfNoHairDesc)
+			if (bCanRebuildDesc && bDisableGlobalInterpFallbackIfNoHairDesc && !bDeferredBindingRebuildAfterPath1)
 			{
 				MidAudit = AuditGroomCardBindingAndRbfHealthImpl(GroomComp, 4.0f, 0.5f, TEXT(""), 128);
 				bHasMidAudit = true;
@@ -1955,7 +1999,7 @@ namespace ADO_NS
 
 					if (bPatchedGroup)
 					{
-						++Report.FixedGroupCount;
+						FixedGroupIndices.Add(H.GroupIndex);
 						Report.bDisabledGlobalInterpFallback = true;
 					}
 				}
@@ -1972,6 +2016,8 @@ namespace ADO_NS
 					bHasMidAudit = false; // Force fresh post-Path-2 audit below
 				}
 			}
+
+			Report.FixedGroupCount = FixedGroupIndices.Num();
 
 			// Recreate component render state
 			if (bModifiedGroom || Report.bRebuiltBinding)

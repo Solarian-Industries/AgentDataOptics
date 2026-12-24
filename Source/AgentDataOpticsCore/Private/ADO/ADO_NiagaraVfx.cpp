@@ -261,10 +261,11 @@ namespace ADO_NS
 		const bool bEmitterActiveAndVisible = VfxComponent->IsVisible() && !VfxComponent->bHiddenInGame && !bOwnerHidden && (!bIsNiagaraLike || VfxComponent->IsActive());
 		const bool bHasNullNiagaraAsset = bIsNiagaraLike && NiagaraVfxInternal::HasNullNiagaraAssetProperty(VfxComponent);
 
-		// Warm up live Niagara simulation (~0.33s across 10 ticks so both looping fountains and short bursts peak cleanly)
+		// Brief early warmup (~0.066s across 2 ticks) so short one-shot Niagara bursts (< 0.40s lifetime)
+		// are still alive when VfxAov0 is captured, while looping emitters have spawned initial particles.
 		if (bIsNiagaraLike && bEmitterActiveAndVisible && Report.bUsedHardwareRhi)
 		{
-			if (!NiagaraVfxInternal::TryAdvanceNiagaraSimulation(VfxComponent, 10, 0.033f, /*bInitialWarmup=*/true) || !WeakVfxComp.IsValid())
+			if (!NiagaraVfxInternal::TryAdvanceNiagaraSimulation(VfxComponent, 2, 0.033f, /*bInitialWarmup=*/true) || !WeakVfxComp.IsValid())
 			{
 				Report.FailureCode = TEXT("VFX_CAPTURE_FAILED");
 				Report.SummaryLog = FString::Printf(TEXT("[AgentDataOptics — NiagaraVfx] %s was destroyed during initial warmup."), *Report.ComponentName);
@@ -325,12 +326,8 @@ namespace ADO_NS
 			}
 			else if (bEmitterActiveAndVisible)
 			{
-				// Warm up 2 frames so GPU compute sim emitters & sprite PSOs dispatch before reading VfxAov0
-				Session.WarmupVirtualTextures({ VfxComponent }, CamLoc, CamRot, /*bOrtho=*/false, 45.0f, 2);
-				if (bIsNiagaraLike)
-				{
-					NiagaraVfxInternal::TryAdvanceNiagaraSimulation(VfxComponent, 2, 0.033f, /*bInitialWarmup=*/false);
-				}
+				// Warm up 1 frame so GPU compute sim emitters & sprite PSOs dispatch before reading early VfxAov0 (~0.066s)
+				Session.WarmupVirtualTextures({ VfxComponent }, CamLoc, CamRot, /*bOrtho=*/false, 45.0f, 1);
 				if (!WeakVfxComp.IsValid())
 				{
 					bGpuCaptureFailed = true;
@@ -340,9 +337,33 @@ namespace ADO_NS
 					Session.PrepareFrameForComponents({ VfxComponent });
 					const bool bGot0 = Session.CaptureHdrPassWithShowFlags({ VfxComponent }, CamLoc, CamRot, /*bOrtho=*/false, 45.0f, HdrFlags, VfxAov0.HdrColorPixels);
 
+					// Advance to mid-life (~0.33s) for VfxAov1 so looping fountains & expanding emitters show clear motion and bounds growth
 					if (bIsNiagaraLike)
 					{
-						NiagaraVfxInternal::TryAdvanceNiagaraSimulation(VfxComponent, 4, 0.033f, /*bInitialWarmup=*/false);
+						NiagaraVfxInternal::TryAdvanceNiagaraSimulation(VfxComponent, 8, 0.033f, /*bInitialWarmup=*/false);
+						if (WeakVfxComp.IsValid())
+						{
+							VfxComponent->UpdateBounds();
+							const FBox MidBounds = VfxComponent->CalcBounds(VfxComponent->GetComponentTransform()).GetBox();
+							const bool bMidFinite = MidBounds.IsValid &&
+								!MidBounds.Min.ContainsNaN() && !MidBounds.Max.ContainsNaN() &&
+								FMath::IsFinite(MidBounds.Min.X) && FMath::IsFinite(MidBounds.Min.Y) && FMath::IsFinite(MidBounds.Min.Z) &&
+								FMath::IsFinite(MidBounds.Max.X) && FMath::IsFinite(MidBounds.Max.Y) && FMath::IsFinite(MidBounds.Max.Z);
+							const double MidSpanD = bMidFinite ? MidBounds.GetSize().Size() : 0.0;
+							if (MidBounds.IsValid && (!bMidFinite || !FMath::IsFinite(MidSpanD) || MidSpanD > static_cast<double>(FLT_MAX) * 0.5))
+							{
+								Report.BoundsSpanCm = -1.0f;
+								Report.bDetectedBoundsExplosion = true;
+							}
+							else if (bMidFinite && Report.BoundsSpanCm >= 0.0f)
+							{
+								Report.BoundsSpanCm = FMath::Max(Report.BoundsSpanCm, static_cast<float>(MidSpanD));
+								if (Report.BoundsSpanCm > MaxAllowedBoundsSpanCm)
+								{
+									Report.bDetectedBoundsExplosion = true;
+								}
+							}
+						}
 					}
 					else
 					{

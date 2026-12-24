@@ -139,11 +139,11 @@ namespace ADO_NS
 
 				const float CompSnowLum = UmgHudInternal::WcagRelativeLuminance(CompSnow);
 				const float CompDungeonLum = UmgHudInternal::WcagRelativeLuminance(CompDungeon);
-				if (Px.A >= 120)
+				if (Px.A >= 64)
 				{
 					PixLumStraight[Idx] = UmgHudInternal::WcagRelativeLuminance(StraightFg);
-					// Use composited Snow & Dungeon luminances continuously across all A >= 120 (identically equal to
-					// StraightLum at A == 255, with no discontinuous binary cliff at A == 200).
+					// Use composited Snow & Dungeon luminances continuously across all A >= 64 (~25% opacity and above,
+					// identically equal to StraightLum at A == 255, with no discontinuous binary cliff).
 					PixLumSnow[Idx] = CompSnowLum;
 					PixLumDungeon[Idx] = CompDungeonLum;
 				}
@@ -224,11 +224,12 @@ namespace ADO_NS
 					}
 					if (bAllValid7)
 					{
-						// When a 7x7 window straddles opaque (A >= 200) and translucent (120 <= A < 200) pixels,
+						// When a 7x7 window straddles opaque (A >= 200) and translucent (64 <= A < 200) pixels,
 						// distinguish exterior panel drop shadows (including rounded/sharp corners) from foreground
-						// glyphs inside translucent panels: an exterior drop shadow steps outward along an 8-way ray
-						// through translucent pixels to exterior transparency (A < 120) while the opposite ray enters
-						// a solid opaque panel slab (>= 6 px deep and >= 3 px wide perpendicular to the ray).
+						// glyphs or opaque child widgets inside translucent containers: an exterior drop shadow steps
+						// outward along an 8-way ray through DARK translucent pixels (StraightLum <= 0.08, and if wider
+						// than 12 px strictly decaying in alpha) to exterior transparency (A < 64), while the opposite
+						// ray enters a solid opaque panel slab (>= 6 px deep and >= 3 px wide perpendicular to the ray).
 						bool bIsExteriorPanelShadow = false;
 						if (bHasOpaque7 && bHasTranslucent7)
 						{
@@ -245,6 +246,11 @@ namespace ADO_NS
 
 								bool bSawTranslucentOnRay = false;
 								bool bHitExteriorTransparent = false;
+								bool bAllShadowDark = true;
+								bool bMonotonicNonIncreasingAlpha = true;
+								int32 TranslucentRayLen = 0;
+								uint8 FirstTransAlpha = 0;
+								uint8 PrevTransAlpha = 255;
 								for (int32 s = 1; s <= MaxShadowRayPx; ++s)
 								{
 									const int32 Rx = x + StepX * s;
@@ -254,14 +260,31 @@ namespace ADO_NS
 										if (bSawTranslucentOnRay) bHitExteriorTransparent = true;
 										break;
 									}
-									const uint8 RA = RgbaPixels[Ry * Width + Rx].A;
-									if (RA < 120)
+									const int32 RIdx = Ry * Width + Rx;
+									const uint8 RA = RgbaPixels[RIdx].A;
+									if (RA < 64)
 									{
 										if (bSawTranslucentOnRay) bHitExteriorTransparent = true;
 										break;
 									}
 									if (RA < 200)
 									{
+										const float RStrLum = PixLumStraight[RIdx];
+										if (RStrLum < 0.0f || RStrLum > 0.08f)
+										{
+											bAllShadowDark = false;
+											break;
+										}
+										if (!bSawTranslucentOnRay)
+										{
+											FirstTransAlpha = RA;
+										}
+										else if (RA > PrevTransAlpha)
+										{
+											bMonotonicNonIncreasingAlpha = false;
+										}
+										PrevTransAlpha = RA;
+										++TranslucentRayLen;
 										bSawTranslucentOnRay = true;
 									}
 									else if (bSawTranslucentOnRay)
@@ -270,7 +293,10 @@ namespace ADO_NS
 										break;
 									}
 								}
-								if (!bHitExteriorTransparent) continue;
+								// Uniform bright or wide (> 12 px non-decaying) translucent container borders are NOT drop shadows!
+								const bool bLooksLikeDropShadow = bHitExteriorTransparent && bAllShadowDark &&
+									(TranslucentRayLen <= 12 || (bMonotonicNonIncreasingAlpha && PrevTransAlpha < FirstTransAlpha));
+								if (!bLooksLikeDropShadow) continue;
 
 								// Opposite side must enter & remain inside a solid 2D opaque panel slab (not a thin glyph stroke)
 								int32 OpaqueSteps = 0;

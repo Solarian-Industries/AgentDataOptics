@@ -297,16 +297,16 @@ bool UAgentDataOpticsSubsystem::CaptureFullDetailShowcaseScreenshot(
 	int32 WarmupFrames,
 	float ExposureBias)
 {
-	UWorld* World = Cast<UWorld>(OptionalWorldContext);
-	if (!World && OptionalWorldContext && GEngine)
+	UWorld* World = IsValid(OptionalWorldContext) ? Cast<UWorld>(OptionalWorldContext) : nullptr;
+	if (!IsValid(World) && IsValid(OptionalWorldContext) && GEngine)
 	{
 		World = GEngine->GetWorldFromContextObject(OptionalWorldContext, EGetWorldErrorMode::ReturnNull);
 	}
-	if (!World && GEditor)
+	if (!IsValid(World) && GEditor)
 	{
 		World = GEditor->GetEditorWorldContext().World();
 	}
-	if (!World) return false;
+	if (!IsValid(World)) return false;
 	return ADO_NS::CaptureFullDetailShowcaseScreenshot(
 		World,
 		OutputPngPath,
@@ -877,6 +877,21 @@ FADODestructibleValidationReport UAgentDataOpticsSubsystem::InspectDestructibleD
 
 namespace
 {
+	FString CanonicalizeBridgePath(const FString& InPath, bool bIsDirectory = false)
+	{
+		if (InPath.IsEmpty()) return FString();
+		FString Full = FPaths::ConvertRelativePathToFull(InPath);
+		if (bIsDirectory)
+		{
+			FPaths::NormalizeDirectoryName(Full);
+		}
+		else
+		{
+			FPaths::NormalizeFilename(Full);
+		}
+		return Full;
+	}
+
 	FString ResolveGameAssetPipelineScript(const FString& GameAssetPipelineRoot, const FString& ScriptName)
 	{
 		FString Root = GameAssetPipelineRoot;
@@ -887,10 +902,10 @@ namespace
 		if (Root.IsEmpty())
 		{
 			const FString Candidate = FPaths::Combine(FPaths::ProjectDir(), TEXT("scripts"), ScriptName);
-			if (FPaths::FileExists(Candidate)) return Candidate;
+			if (FPaths::FileExists(Candidate)) return CanonicalizeBridgePath(Candidate);
 			return ScriptName;
 		}
-		return FPaths::Combine(Root, TEXT("scripts"), ScriptName);
+		return CanonicalizeBridgePath(FPaths::Combine(Root, TEXT("scripts"), ScriptName));
 	}
 
 	FString QuoteArg(const FString& Value)
@@ -1152,25 +1167,29 @@ FADOLevelGroundingReport UAgentDataOpticsSubsystem::RunLevelGroundingDataOptics(
 	UObject* OptionalWorldContext)
 {
 	FADOLevelGroundingReport Out;
-	UWorld* World = Cast<UWorld>(OptionalWorldContext);
-	if (!World && OptionalWorldContext && GEngine)
+	UWorld* World = IsValid(OptionalWorldContext) ? Cast<UWorld>(OptionalWorldContext) : nullptr;
+	if (!IsValid(World) && IsValid(OptionalWorldContext) && GEngine)
 	{
 		World = GEngine->GetWorldFromContextObject(OptionalWorldContext, EGetWorldErrorMode::ReturnNull);
 	}
-	if (!World)
+	if (!IsValid(World))
 	{
 		for (AActor* Act : TargetActors)
 		{
-			if (Act && Act->GetWorld())
+			if (IsValid(Act) && IsValid(Act->GetWorld()))
 			{
 				World = Act->GetWorld();
 				break;
 			}
 		}
 	}
-	if (!World && GEditor)
+	if (!IsValid(World) && GEditor)
 	{
 		World = GEditor->GetEditorWorldContext().World();
+	}
+	if (!IsValid(World))
+	{
+		World = nullptr;
 	}
 #if ADO_WITH_LEVEL_GROUNDING
 	const ADO_NS::FLevelGroundingReport In = ADO_NS::RunLevelGroundingDataOptics(
@@ -1772,10 +1791,10 @@ FADOUmgHudOpticsReport UAgentDataOpticsSubsystem::RunUmgWidgetDataOptics(
 {
 	FADOUmgHudOpticsReport Out;
 #if ADO_WITH_UMG_HUD
-	if (!IsValid(TargetWidget) || TargetWidget->HasAnyFlags(RF_ClassDefaultObject | RF_ArchetypeObject))
+	if (!IsValid(TargetWidget) || TargetWidget->IsTemplate())
 	{
 		Out.FailureCode = TEXT("HUD_NULL_WIDGET");
-		Out.SummaryLog = TEXT("[AgentDataOptics — UmgHud] Failed: TargetWidget is null, invalid, or a CDO/archetype.");
+		Out.SummaryLog = TEXT("[AgentDataOptics — UmgHud] Failed: TargetWidget is null, invalid, or a CDO/archetype/template.");
 		return Out;
 	}
 	if (GUsingNullRHI || GDynamicRHI == nullptr || !FApp::CanEverRender())
@@ -1816,6 +1835,17 @@ FADOUmgHudOpticsReport UAgentDataOpticsSubsystem::RunUmgWidgetDataOptics(
 	RT->TargetGamma = 1.0f;
 	RT->InitCustomFormat(SafeW, SafeH, SlateFormat, /*bInForceLinearGamma=*/true);
 	RT->UpdateResourceImmediate(true);
+	// Verify the GPU render target resource initialized before calling DrawWidget (Slate3DRenderer.cpp:122 check(Context.RenderTarget))
+	FTextureRenderTargetResource* Res = RT->GameThread_GetRenderTargetResource();
+	if (!Res)
+	{
+		BeginCleanup(Renderer);
+		RT->ReleaseResource();
+		FlushRenderingCommands();
+		Out.FailureCode = TEXT("HUD_RENDER_TARGET_FAILED");
+		Out.SummaryLog = TEXT("[AgentDataOptics — UmgHud] Failed to initialize UTextureRenderTarget2D GPU resource.");
+		return Out;
+	}
 	const UUserInterfaceSettings* UISettings = GetDefault<UUserInterfaceSettings>();
 	const float DpiScale = UISettings ? FMath::Max(UISettings->GetDPIScaleBasedOnSize(FIntPoint(SafeW, SafeH)), 0.1f) : 1.0f;
 	Renderer->DrawWidget(RT.Get(), SlateWidget, DpiScale, FVector2D(SafeW, SafeH), 0.0f, false);
@@ -1823,13 +1853,16 @@ FADOUmgHudOpticsReport UAgentDataOpticsSubsystem::RunUmgWidgetDataOptics(
 
 	TArray<FColor> Pixels;
 	bool bReadOk = false;
-	if (FTextureRenderTargetResource* Res = RT->GameThread_GetRenderTargetResource())
+	if (FTextureRenderTargetResource* ReadRes = RT->GameThread_GetRenderTargetResource())
 	{
 		FReadSurfaceDataFlags ReadFlags(RCM_UNorm, CubeFace_MAX);
 		ReadFlags.SetLinearToGamma(false);
-		bReadOk = Res->ReadPixels(Pixels, ReadFlags);
+		bReadOk = ReadRes->ReadPixels(Pixels, ReadFlags);
 	}
 	BeginCleanup(Renderer);
+	// Release transient GPU RT VRAM immediately instead of waiting for Editor GC (up to 132 MB at 7680x4320).
+	RT->ReleaseResource();
+	FlushRenderingCommands();
 
 	if (!bReadOk || Pixels.Num() != SafeW * SafeH)
 	{
@@ -2129,10 +2162,10 @@ FADOExternalLearnedOpticsReport UAgentDataOpticsSubsystem::RunExternalLearnedCha
 		return Out;
 	}
 
-	FString CleanRoiDir = RoiDirectory;
-	FPaths::NormalizeDirectoryName(CleanRoiDir);
-	FString OutDir = OutputDirectory.IsEmpty() ? FPaths::Combine(CleanRoiDir, TEXT("learned_optics")) : OutputDirectory;
-	FPaths::NormalizeDirectoryName(OutDir);
+	const FString CleanRoiDir = CanonicalizeBridgePath(RoiDirectory, /*bIsDirectory=*/true);
+	const FString OutDir = OutputDirectory.IsEmpty()
+		? CanonicalizeBridgePath(FPaths::Combine(CleanRoiDir, TEXT("learned_optics")), /*bIsDirectory=*/true)
+		: CanonicalizeBridgePath(OutputDirectory, /*bIsDirectory=*/true);
 	const FString JsonPath = FPaths::Combine(OutDir, TEXT("learned_optics_report.json"));
 	Out.RawJsonPath = JsonPath;
 	if (IFileManager::Get().FileExists(*JsonPath))
@@ -2145,7 +2178,7 @@ FADOExternalLearnedOpticsReport UAgentDataOpticsSubsystem::RunExternalLearnedCha
 		*QuoteArg(ScriptPath), *QuoteArg(CleanRoiDir), *QuoteArg(Style.IsEmpty() ? TEXT("realistic") : Style), *QuoteArg(OutDir));
 	if (!ReferenceFaceImagePath.IsEmpty())
 	{
-		Params += FString::Printf(TEXT(" --ref-face=%s"), *QuoteArg(ReferenceFaceImagePath));
+		Params += FString::Printf(TEXT(" --ref-face=%s"), *QuoteArg(CanonicalizeBridgePath(ReferenceFaceImagePath)));
 	}
 	if (!OptionalServerUrl.IsEmpty())
 	{
@@ -2257,10 +2290,11 @@ FADOBlindCriticPacketReport UAgentDataOpticsSubsystem::BuildBlindCriticPacket(
 		return Out;
 	}
 
-	FString CleanOutDir = OutputDirectory.IsEmpty()
-		? FPaths::Combine(FPaths::ProjectSavedDir(), TEXT("AgentDataOptics/BlindCritic"))
-		: OutputDirectory;
-	FPaths::NormalizeDirectoryName(CleanOutDir);
+	const FString CleanOutDir = CanonicalizeBridgePath(
+		OutputDirectory.IsEmpty()
+			? FPaths::Combine(FPaths::ProjectSavedDir(), TEXT("AgentDataOptics/BlindCritic"))
+			: OutputDirectory,
+		/*bIsDirectory=*/true);
 	const FString PacketDir = FPaths::Combine(CleanOutDir, TEXT("blind_critic_packet"));
 	const FString ManifestPath = FPaths::Combine(PacketDir, TEXT("packet_manifest.json"));
 	if (IFileManager::Get().FileExists(*ManifestPath))
@@ -2270,14 +2304,15 @@ FADOBlindCriticPacketReport UAgentDataOpticsSubsystem::BuildBlindCriticPacket(
 
 	FString TrimmedBrief = ArtBrief;
 	TrimmedBrief.TrimStartAndEndInline();
+	const FString CleanRefImg = CanonicalizeBridgePath(ReferenceImagePath);
 	FString Params = FString::Printf(
 		TEXT("%s --brief=%s --ref-image=%s --out-dir=%s --backend=packet"),
-		*QuoteArg(ScriptPath), *QuoteArg(TrimmedBrief), *QuoteArg(ReferenceImagePath), *QuoteArg(CleanOutDir));
+		*QuoteArg(ScriptPath), *QuoteArg(TrimmedBrief), *QuoteArg(CleanRefImg), *QuoteArg(CleanOutDir));
 	for (const FString& Strip : StripPngPaths)
 	{
 		if (!Strip.IsEmpty())
 		{
-			Params += FString::Printf(TEXT(" --strip=%s"), *QuoteArg(Strip));
+			Params += FString::Printf(TEXT(" --strip=%s"), *QuoteArg(CanonicalizeBridgePath(Strip)));
 		}
 	}
 
@@ -2331,23 +2366,24 @@ FADOEscalationRouteReport UAgentDataOpticsSubsystem::RouteDataOpticsEscalation(
 		return Out;
 	}
 
+	const FString CleanOutJson = CanonicalizeBridgePath(OutputJsonPath);
 	FString Params = FString::Printf(TEXT("%s route"), *QuoteArg(ScriptPath));
 	for (const FString& Mp : MeshReportPaths)
 	{
-		if (!Mp.IsEmpty()) Params += FString::Printf(TEXT(" --mesh-report=%s"), *QuoteArg(Mp));
+		if (!Mp.IsEmpty()) Params += FString::Printf(TEXT(" --mesh-report=%s"), *QuoteArg(CanonicalizeBridgePath(Mp)));
 	}
-	if (!UeReportPath.IsEmpty()) Params += FString::Printf(TEXT(" --ue-report=%s"), *QuoteArg(UeReportPath));
-	if (!LearnedReportPath.IsEmpty()) Params += FString::Printf(TEXT(" --learned-report=%s"), *QuoteArg(LearnedReportPath));
-	if (!CriticVerdictPath.IsEmpty()) Params += FString::Printf(TEXT(" --verdict=%s"), *QuoteArg(CriticVerdictPath));
-	if (!OutputJsonPath.IsEmpty()) Params += FString::Printf(TEXT(" --out=%s"), *QuoteArg(OutputJsonPath));
+	if (!UeReportPath.IsEmpty()) Params += FString::Printf(TEXT(" --ue-report=%s"), *QuoteArg(CanonicalizeBridgePath(UeReportPath)));
+	if (!LearnedReportPath.IsEmpty()) Params += FString::Printf(TEXT(" --learned-report=%s"), *QuoteArg(CanonicalizeBridgePath(LearnedReportPath)));
+	if (!CriticVerdictPath.IsEmpty()) Params += FString::Printf(TEXT(" --verdict=%s"), *QuoteArg(CanonicalizeBridgePath(CriticVerdictPath)));
+	if (!CleanOutJson.IsEmpty()) Params += FString::Printf(TEXT(" --out=%s"), *QuoteArg(CleanOutJson));
 	if (!StateFilePath.IsEmpty())
 	{
-		Params += FString::Printf(TEXT(" --state-file=%s --max-fix-iterations=%d"), *QuoteArg(StateFilePath), FMath::Max(1, MaxFixIterations));
+		Params += FString::Printf(TEXT(" --state-file=%s --max-fix-iterations=%d"), *QuoteArg(CanonicalizeBridgePath(StateFilePath)), FMath::Max(1, MaxFixIterations));
 	}
 
-	if (!OutputJsonPath.IsEmpty() && IFileManager::Get().FileExists(*OutputJsonPath))
+	if (!CleanOutJson.IsEmpty() && IFileManager::Get().FileExists(*CleanOutJson))
 	{
-		IFileManager::Get().Delete(*OutputJsonPath, false, true);
+		IFileManager::Get().Delete(*CleanOutJson, false, true);
 	}
 
 	int32 ReturnCode = -1;
@@ -2366,9 +2402,9 @@ FADOEscalationRouteReport UAgentDataOpticsSubsystem::RouteDataOpticsEscalation(
 	}
 
 	FString JsonStr = StdOut;
-	if (!OutputJsonPath.IsEmpty() && FPaths::FileExists(OutputJsonPath))
+	if (!CleanOutJson.IsEmpty() && FPaths::FileExists(CleanOutJson))
 	{
-		FFileHelper::LoadFileToString(JsonStr, *OutputJsonPath);
+		FFileHelper::LoadFileToString(JsonStr, *CleanOutJson);
 	}
 
 	TSharedPtr<FJsonObject> RootObj;

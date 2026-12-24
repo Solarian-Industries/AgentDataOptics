@@ -11,7 +11,9 @@
 #include "Components/SkinnedMeshComponent.h"
 #include "Components/SplineMeshComponent.h"
 #include "Components/StaticMeshComponent.h"
-#include "Editor.h"
+#if WITH_EDITOR
+	#include "Editor.h"
+#endif
 #include "Engine/Level.h"
 #include "Engine/NaniteAssemblyData.h"
 #include "Engine/SkeletalMesh.h"
@@ -31,6 +33,25 @@
 
 namespace ADO_NS
 {
+#if ADO_WITH_GEOMETRY_COLLECTION
+	namespace NaniteOpticsDetail
+	{
+		struct FGeometryCollectionProtectedAccessor : public UGeometryCollectionComponent
+		{
+			static bool ReadIsUsingCustomRenderer(const UGeometryCollectionComponent* GCComp, bool bCustomRendererCVarOn)
+			{
+				if (!GCComp) return false;
+				const FGeometryCollectionProtectedAccessor* Acc = static_cast<const FGeometryCollectionProtectedAccessor*>(GCComp);
+				// Mirrors UE 5.9 GeometryCollectionComponent.cpp:6516-6524:
+				// IsCustomRendererAvailable() && !(bCustomRendererCanUseNativeFallback && bCustomRendererShouldUseNativeFallback) && !bForceNativeRenderer.
+				// Use CVar + CustomRenderer directly so -NullRHI (where FApp::CanEverRender() may be false) stays consistent with live GPU.
+				const bool bAvailable = bCustomRendererCVarOn && (const_cast<UGeometryCollectionComponent*>(GCComp)->GetCustomRenderer() != nullptr);
+				return bAvailable && !(Acc->bCustomRendererCanUseNativeFallback && Acc->bCustomRendererShouldUseNativeFallback) && !Acc->bForceNativeRenderer;
+			}
+		};
+	}
+#endif
+
 	FNaniteOpticsAuditReport AuditNaniteAssemblyAndShadowVisibility(UObject* TargetWorldOrActorOrAsset)
 	{
 		FNaniteOpticsAuditReport Report;
@@ -64,6 +85,7 @@ namespace ADO_NS
 		TSet<const UObject*> AuditedMeshes;
 		TSet<const UPrimitiveComponent*> AuditedPrims;
 
+#if WITH_EDITORONLY_DATA
 		auto AuditNaniteAssemblyData = [&](
 			const UObject* MeshAsset,
 			const FMeshNaniteSettings& NS,
@@ -176,22 +198,33 @@ namespace ADO_NS
 				}
 			}
 		};
+#endif // WITH_EDITORONLY_DATA
 
 		auto AuditStaticMesh = [&](const UStaticMesh* SM, const FString& ContextActor, const FString& ContextComp)
 		{
 			if (!SM || AuditedMeshes.Contains(SM)) return;
 			AuditedMeshes.Add(SM);
 			++Report.InspectedStaticMeshCount;
+#if WITH_EDITORONLY_DATA
 			const FMeshNaniteSettings& NS = SM->GetNaniteSettings();
 			AuditNaniteAssemblyData(SM, NS, SM->IsNaniteEnabled() || NS.bEnabled, nullptr, ContextActor, ContextComp);
+#else
+			(void)ContextActor;
+			(void)ContextComp;
+#endif
 		};
 
 		auto AuditSkeletalMesh = [&](const USkeletalMesh* SkelMesh, const FString& ContextActor, const FString& ContextComp)
 		{
 			if (!SkelMesh || AuditedMeshes.Contains(SkelMesh)) return;
 			AuditedMeshes.Add(SkelMesh);
+#if WITH_EDITORONLY_DATA
 			const FMeshNaniteSettings& NS = SkelMesh->GetNaniteSettings();
 			AuditNaniteAssemblyData(SkelMesh, NS, SkelMesh->IsNaniteEnabled() || NS.bEnabled, &SkelMesh->GetRefSkeleton(), ContextActor, ContextComp);
+#else
+			(void)ContextActor;
+			(void)ContextComp;
+#endif
 		};
 
 		auto AuditPrimitive = [&](const UPrimitiveComponent* Prim)
@@ -227,7 +260,12 @@ namespace ADO_NS
 				{
 					AuditStaticMesh(SM, ActorName, CompName);
 					bUncompiledSyntheticMesh = (SM->GetRenderData() == nullptr);
-					bIsNanitePrim = bGlobalNaniteEnabled && bHasInstances && (SM->IsNaniteEnabled() || SM->GetNaniteSettings().bEnabled) && !bExplicitlyDisallowed;
+#if WITH_EDITORONLY_DATA
+					const bool bAssetNanite = SM->IsNaniteEnabled() || SM->GetNaniteSettings().bEnabled;
+#else
+					const bool bAssetNanite = SM->HasValidNaniteData();
+#endif
+					bIsNanitePrim = bGlobalNaniteEnabled && bHasInstances && bAssetNanite && !bExplicitlyDisallowed;
 				}
 			}
 			else if (const USkinnedMeshComponent* Skinned = Cast<USkinnedMeshComponent>(Prim))
@@ -237,7 +275,12 @@ namespace ADO_NS
 				{
 					AuditSkeletalMesh(SkelMesh, ActorName, CompName);
 					bUncompiledSyntheticMesh = (SkelMesh->GetResourceForRendering() == nullptr);
-					bIsNanitePrim = bSkinnedNaniteEnabled && (SkelMesh->IsNaniteEnabled() || SkelMesh->GetNaniteSettings().bEnabled) && !bExplicitlyDisallowed;
+#if WITH_EDITORONLY_DATA
+					const bool bAssetNanite = SkelMesh->IsNaniteEnabled() || SkelMesh->GetNaniteSettings().bEnabled;
+#else
+					const bool bAssetNanite = SkelMesh->HasValidNaniteData();
+#endif
+					bIsNanitePrim = bSkinnedNaniteEnabled && bAssetNanite && !bExplicitlyDisallowed;
 				}
 			}
 #if ADO_WITH_GEOMETRY_COLLECTION
@@ -246,12 +289,12 @@ namespace ADO_NS
 				bIsGeometryCollection = true;
 				if (const UGeometryCollection* RestCol = GCComp->GetRestCollection())
 				{
-					// UE 5.9 GeometryCollectionComponent.cpp:1158: custom-renderer GCs (ISMPool / RootProxy) return nullptr from CreateSceneProxy()
-					// unless p.Chaos.GC.UseCustomRenderer == 0 (when native fallback renderer is forced).
+					// UE 5.9 GeometryCollectionComponent.cpp:1158, 6516-6524: custom-renderer GCs return nullptr from CreateSceneProxy()
+					// only while IsUsingCustomRenderer() is true (respecting bForceNativeRenderer and native fallback state).
 					const IConsoleVariable* CVarGcCustomRenderer = IConsoleManager::Get().FindConsoleVariable(TEXT("p.Chaos.GC.UseCustomRenderer"));
 					const bool bCustomRendererCVarOn = !CVarGcCustomRenderer || (CVarGcCustomRenderer->GetInt() != 0);
-					const bool bHasCustomRenderer = bCustomRendererCVarOn && (const_cast<UGeometryCollectionComponent*>(GCComp)->GetCustomRenderer() != nullptr);
-					bIsNanitePrim = bGlobalNaniteEnabled && bGcNaniteCVarEnabled && !bHasCustomRenderer && RestCol->EnableNanite && RestCol->HasNaniteData();
+					const bool bUsingCustomRenderer = NaniteOpticsDetail::FGeometryCollectionProtectedAccessor::ReadIsUsingCustomRenderer(GCComp, bCustomRendererCVarOn);
+					bIsNanitePrim = bGlobalNaniteEnabled && bGcNaniteCVarEnabled && !bUsingCustomRenderer && RestCol->EnableNanite && RestCol->HasNaniteData();
 				}
 			}
 #endif
@@ -259,18 +302,18 @@ namespace ADO_NS
 			{
 				bIsNanitePrim = false;
 			}
-			else if (!GUsingNullRHI)
+			else if (!GUsingNullRHI && Prim->IsRenderStateCreated() && !Prim->IsRenderStateDirty())
 			{
 				if (Prim->SceneProxy != nullptr)
 				{
 					bIsNanitePrim = Prim->SceneProxy->IsNaniteMesh();
 				}
-				else if (Prim->IsRegistered() && !bUncompiledSyntheticMesh)
+				else if (Prim->IsRegistered() && Prim->ShouldComponentAddToScene() && !bUncompiledSyntheticMesh)
 				{
 					bIsNanitePrim = false;
 				}
 			}
-			else if (!bIsNanitePrim && Prim->SceneProxy != nullptr && Prim->SceneProxy->IsNaniteMesh())
+			else if (!bIsNanitePrim && Prim->IsRenderStateCreated() && !Prim->IsRenderStateDirty() && Prim->SceneProxy != nullptr && Prim->SceneProxy->IsNaniteMesh())
 			{
 				bIsNanitePrim = true;
 			}
@@ -336,10 +379,12 @@ namespace ADO_NS
 		};
 
 		UObject* ResolvedTarget = TargetWorldOrActorOrAsset;
+#if WITH_EDITOR
 		if (!ResolvedTarget && GEditor)
 		{
 			ResolvedTarget = GEditor->GetEditorWorldContext().World();
 		}
+#endif
 
 		if (const UStaticMesh* SM = Cast<UStaticMesh>(ResolvedTarget))
 		{

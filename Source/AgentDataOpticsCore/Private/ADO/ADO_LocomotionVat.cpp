@@ -30,7 +30,7 @@ namespace ADO_NS
 		const FString& OptionalDiagnosticStripPngPath)
 	{
 		FLocomotionVatReport Report;
-		if (!TargetComponent || !TargetComponent->GetWorld())
+		if (!IsValid(TargetComponent) || !IsValid(TargetComponent->GetWorld()))
 		{
 			Report.SummaryLog = TEXT("[AgentDataOptics — LocomotionVat] Failed: TargetComponent or World is null.");
 			return Report;
@@ -41,6 +41,8 @@ namespace ADO_NS
 		float SafeDuration = FMath::Max(DurationSec, 0.05f);
 
 		UWorld* TargetWorld = TargetComponent->GetWorld();
+		TWeakObjectPtr<UPrimitiveComponent> WeakTargetComp(TargetComponent);
+		TWeakObjectPtr<UWorld> WeakTargetWorld(TargetWorld);
 		const double SavedWorldTimeSeconds = TargetWorld->TimeSeconds;
 		const double SavedWorldRealTimeSeconds = TargetWorld->RealTimeSeconds;
 		bool bMutatedWorldTime = false;
@@ -52,6 +54,8 @@ namespace ADO_NS
 		USkeletalMeshComponent* SkelComp = (SkinnedComp && Cast<USkeletalMeshComponent>(SkinnedComp->LeaderPoseComponent.Get()))
 			? Cast<USkeletalMeshComponent>(SkinnedComp->LeaderPoseComponent.Get())
 			: TargetSkelComp;
+		TWeakObjectPtr<USkinnedMeshComponent> WeakSkinnedComp(SkinnedComp);
+		TWeakObjectPtr<USkeletalMeshComponent> WeakSkelComp(SkelComp);
 		const EAnimationMode::Type SavedAnimMode = SkelComp ? SkelComp->GetAnimationMode() : EAnimationMode::AnimationBlueprint;
 		const FSingleAnimationPlayData SavedAnimData = SkelComp ? SkelComp->AnimationData : FSingleAnimationPlayData();
 #if WITH_EDITOR
@@ -70,68 +74,86 @@ namespace ADO_NS
 		const float SavedSNIPlayRate = SavedSNI ? SavedSNI->GetPlayRate() : SavedAnimData.SavedPlayRate;
 		const bool bModifiedSkelAnim = (SkelComp && OptionalAnimationAsset);
 		bool bAdvancedSkelAnim = false;
+		bool bCaptureAnimBpRootMotion = false;
 
 		ON_SCOPE_EXIT
 		{
-			if (bMutatedWorldTime && TargetWorld)
+			if (bMutatedWorldTime)
 			{
-				TargetWorld->TimeSeconds = SavedWorldTimeSeconds;
-				TargetWorld->RealTimeSeconds = SavedWorldRealTimeSeconds;
-			}
-			if ((bModifiedSkelAnim || bAdvancedSkelAnim) && SkelComp)
-			{
-				if (SavedAnimMode == EAnimationMode::AnimationSingleNode)
+				if (UWorld* LiveWorld = WeakTargetWorld.Get(); IsValid(LiveWorld))
 				{
-					if (SkelComp->GetAnimationMode() != EAnimationMode::AnimationSingleNode)
+					LiveWorld->TimeSeconds = SavedWorldTimeSeconds;
+					LiveWorld->RealTimeSeconds = SavedWorldRealTimeSeconds;
+				}
+			}
+			if (bModifiedSkelAnim || bAdvancedSkelAnim)
+			{
+				if (USkeletalMeshComponent* LiveSkel = WeakSkelComp.Get(); IsValid(LiveSkel))
+				{
+					if (SavedAnimMode == EAnimationMode::AnimationSingleNode)
 					{
-						SkelComp->SetAnimationMode(EAnimationMode::AnimationSingleNode);
-					}
-					SkelComp->AnimationData = SavedAnimData;
-					UAnimationAsset* RestoreAsset = bHadSavedSNI ? SavedSNIAsset.Get() : SavedAnimData.AnimToPlay.Get();
-					UAnimSingleNodeInstance* CurSNI = SkelComp->GetSingleNodeInstance();
-					if (bModifiedSkelAnim || !CurSNI || CurSNI->GetCurrentAsset() != RestoreAsset)
-					{
-						SkelComp->SetAnimation(RestoreAsset);
-					}
-					SkelComp->SetPlayRate(SavedSNIPlayRate);
-					SkelComp->SetPosition(SavedSNITime, false);
-					if (bSavedSNIPlaying)
-					{
-						SkelComp->Play(bSavedSNILooping);
-					}
-					else
-					{
-						SkelComp->Stop();
-						if (UAnimSingleNodeInstance* RestoredSNI = SkelComp->GetSingleNodeInstance())
+						if (LiveSkel->GetAnimationMode() != EAnimationMode::AnimationSingleNode)
 						{
-							RestoredSNI->SetLooping(bSavedSNILooping);
+							LiveSkel->SetAnimationMode(EAnimationMode::AnimationSingleNode);
+						}
+						LiveSkel->AnimationData = SavedAnimData;
+						UAnimationAsset* RestoreAsset = bHadSavedSNI ? SavedSNIAsset.Get() : SavedAnimData.AnimToPlay.Get();
+						UAnimSingleNodeInstance* CurSNI = LiveSkel->GetSingleNodeInstance();
+						if (bModifiedSkelAnim || !CurSNI || CurSNI->GetCurrentAsset() != RestoreAsset)
+						{
+							LiveSkel->SetAnimation(RestoreAsset);
+						}
+						LiveSkel->SetPlayRate(SavedSNIPlayRate);
+						LiveSkel->SetPosition(SavedSNITime, false);
+						if (bSavedSNIPlaying)
+						{
+							LiveSkel->Play(bSavedSNILooping);
+						}
+						else
+						{
+							LiveSkel->Stop();
+							if (UAnimSingleNodeInstance* RestoredSNI = LiveSkel->GetSingleNodeInstance())
+							{
+								RestoredSNI->SetLooping(bSavedSNILooping);
+							}
 						}
 					}
-				}
-				else if (bModifiedSkelAnim)
-				{
-					SkelComp->AnimationData = SavedAnimData;
-					SkelComp->SetAnimationMode(SavedAnimMode);
-				}
-				SkelComp->TickAnimation(0.0f, false);
-				SkelComp->RefreshBoneTransforms();
-				SkelComp->RefreshFollowerComponents();
-				SkelComp->MarkRenderDynamicDataDirty();
-				if (SkinnedComp && SkinnedComp != SkelComp)
-				{
-					SkinnedComp->MarkRenderDynamicDataDirty();
-				}
+					else if (bModifiedSkelAnim)
+					{
+						LiveSkel->AnimationData = SavedAnimData;
+						LiveSkel->SetAnimationMode(SavedAnimMode);
+					}
+					LiveSkel->TickAnimation(0.0f, false);
+					if (WeakSkelComp.IsValid())
+					{
+						LiveSkel->RefreshBoneTransforms();
+						if (bCaptureAnimBpRootMotion)
+						{
+							// Drain any residual root motion produced by the diagnostic sweep/restore tick.
+							LiveSkel->ConsumeRootMotion();
+						}
+						LiveSkel->RefreshFollowerComponents();
+						LiveSkel->MarkRenderDynamicDataDirty();
+						if (USkinnedMeshComponent* LiveSkinned = WeakSkinnedComp.Get(); IsValid(LiveSkinned) && LiveSkinned != LiveSkel)
+						{
+							LiveSkinned->MarkRenderDynamicDataDirty();
+						}
 #if WITH_EDITOR
-				SkelComp->SetUpdateAnimationInEditor(bSavedUpdateInEditor);
+						LiveSkel->SetUpdateAnimationInEditor(bSavedUpdateInEditor);
 #endif
-				SkelComp->bEnableAnimation = bSavedEnableAnimation;
-				SkelComp->bEnableUpdateRateOptimizations = bSavedEnableURO;
-				SkelComp->bPauseAnims = bSavedPauseAnims;
-				SkelComp->GlobalAnimRateScale = SavedGlobalAnimRateScale;
+						LiveSkel->bEnableAnimation = bSavedEnableAnimation;
+						LiveSkel->bEnableUpdateRateOptimizations = bSavedEnableURO;
+						LiveSkel->bPauseAnims = bSavedPauseAnims;
+						LiveSkel->GlobalAnimRateScale = SavedGlobalAnimRateScale;
+					}
+				}
 			}
-			if (bMutatedWorldTime && TargetWorld)
+			if (bMutatedWorldTime)
 			{
-				TargetWorld->SendAllEndOfFrameUpdates();
+				if (UWorld* LiveWorld = WeakTargetWorld.Get(); IsValid(LiveWorld))
+				{
+					LiveWorld->SendAllEndOfFrameUpdates();
+				}
 			}
 		};
 
@@ -168,7 +190,14 @@ namespace ADO_NS
 			? Cast<UAnimSequence>(OptionalAnimationAsset)
 			: ((SavedAnimMode == EAnimationMode::AnimationSingleNode) ? Cast<UAnimSequence>(SavedSNIAsset.Get()) : nullptr);
 		const bool bCompensateRootMotion = (SkelComp != nullptr && RootMotionAnimSeq != nullptr && RootMotionAnimSeq->bEnableRootMotion);
+		bCaptureAnimBpRootMotion = (SkelComp != nullptr && !bModifiedSkelAnim && !bCompensateRootMotion && SavedAnimMode == EAnimationMode::AnimationBlueprint && SkelComp->bEnableAnimation);
+		bool bHasAnimBpRootMotion = false;
 		FRootMotionMovementParams AccumulatedLiveRootMotion;
+		if (bCaptureAnimBpRootMotion)
+		{
+			// Drain any stale pre-entry unconsumed root motion so phase 1 does not inherit prior-frame movement.
+			SkelComp->ConsumeRootMotion();
+		}
 
 		const float StepSec = SafeDuration / static_cast<float>(SafePhases - 1);
 
@@ -194,7 +223,6 @@ namespace ADO_NS
 		TArray<FVector> PrevPositions;
 		int32 FirstActiveLod = INDEX_NONE;
 		float PrevValidTimeSec = -1.0f;
-		const FVector CompLateralAxis = TargetComponent->GetRightVector().GetSafeNormal();
 		struct FRestEdge { int32 A; int32 B; float RestLenCm; };
 		TArray<FRestEdge> SampledRestEdges;
 		bool bDetectedEdgeTearExplosion = false;
@@ -217,13 +245,20 @@ namespace ADO_NS
 			}
 		}
 
-		// Resolve left/right foot bones if evaluating a skeletal character (avoids false skate from L<->R weight transfer)
+		// Resolve left/right foot bones if evaluating a skeletal character (avoids false skate from L<->R weight transfer).
+		// Supports UE Mannequin/MetaHuman, Mixamo, Rigify, Biped, CC4, and generic token-based naming conventions.
 		FName LeftFootBone = NAME_None;
 		FName RightFootBone = NAME_None;
 		if (SkelComp)
 		{
-			static const FName LeftCandidates[] = { FName("foot_l"), FName("LeftFoot"), FName("ball_l"), FName("calf_l") };
-			static const FName RightCandidates[] = { FName("foot_r"), FName("RightFoot"), FName("ball_r"), FName("calf_r") };
+			static const FName LeftCandidates[] = {
+				FName("foot_l"), FName("LeftFoot"), FName("mixamorig:LeftFoot"), FName("Bip01_L_Foot"), FName("CC_Base_L_Foot"), FName("foot.L"),
+				FName("ball_l"), FName("LeftToeBase"), FName("calf_l")
+			};
+			static const FName RightCandidates[] = {
+				FName("foot_r"), FName("RightFoot"), FName("mixamorig:RightFoot"), FName("Bip01_R_Foot"), FName("CC_Base_R_Foot"), FName("foot.R"),
+				FName("ball_r"), FName("RightToeBase"), FName("calf_r")
+			};
 			for (const FName& N : LeftCandidates)
 			{
 				if (SkelComp->GetBoneIndex(N) != INDEX_NONE) { LeftFootBone = N; break; }
@@ -232,8 +267,101 @@ namespace ADO_NS
 			{
 				if (SkelComp->GetBoneIndex(N) != INDEX_NONE) { RightFootBone = N; break; }
 			}
+			if ((LeftFootBone == NAME_None || RightFootBone == NAME_None) && SkelComp->GetSkeletalMeshAsset())
+			{
+				const bool bSearchLeft = (LeftFootBone == NAME_None);
+				const bool bSearchRight = (RightFootBone == NAME_None);
+				const FReferenceSkeleton& RefSkel = SkelComp->GetSkeletalMeshAsset()->GetRefSkeleton();
+				int32 BestLeftScore = 0, BestRightScore = 0;
+				for (int32 bi = 0; bi < RefSkel.GetRawBoneNum(); ++bi)
+				{
+					const FName BName = RefSkel.GetBoneName(bi);
+					const FString Lower = BName.ToString().ToLower();
+					if (Lower.Contains(TEXT("ik")) || Lower.Contains(TEXT("vb")) || Lower.Contains(TEXT("target"))) continue;
+					int32 PartScore = 0;
+					if (Lower.Contains(TEXT("foot")) || Lower.Contains(TEXT("ankle"))) PartScore = 30;
+					else if (Lower.Contains(TEXT("ball")) || Lower.Contains(TEXT("toe"))) PartScore = 20;
+					else if (Lower.Contains(TEXT("calf")) || Lower.Contains(TEXT("shin"))) PartScore = 10;
+					if (PartScore == 0) continue;
+
+					const bool bIsLeft = Lower.Contains(TEXT("left")) || Lower.EndsWith(TEXT("_l")) || Lower.EndsWith(TEXT(".l")) ||
+						Lower.StartsWith(TEXT("l_")) || Lower.Contains(TEXT("_l_"));
+					const bool bIsRight = Lower.Contains(TEXT("right")) || Lower.EndsWith(TEXT("_r")) || Lower.EndsWith(TEXT(".r")) ||
+						Lower.StartsWith(TEXT("r_")) || Lower.Contains(TEXT("_r_"));
+					if (bSearchLeft && bIsLeft && !bIsRight && PartScore > BestLeftScore)
+					{
+						BestLeftScore = PartScore;
+						LeftFootBone = BName;
+					}
+					else if (bSearchRight && bIsRight && !bIsLeft && PartScore > BestRightScore)
+					{
+						BestRightScore = PartScore;
+						RightFootBone = BName;
+					}
+				}
+			}
 			Report.bUsedSkeletalFootBones = (LeftFootBone != NAME_None || RightFootBone != NAME_None);
 		}
+
+		// Facing-axis-invariant 2-means spatial foot clustering in XY (works for +X/+Y/-Y/arbitrary-yaw rigs & VAT meshes)
+		auto ExtractTwoFootClusters = [](const TArray<FVector>& LowPts, FVector& OutA, bool& bOutHasA, FVector& OutB, bool& bOutHasB)
+		{
+			bOutHasA = false;
+			bOutHasB = false;
+			if (LowPts.IsEmpty()) return;
+
+			FVector Centroid = FVector::ZeroVector;
+			for (const FVector& P : LowPts) Centroid += P;
+			Centroid /= static_cast<double>(LowPts.Num());
+
+			// Deterministic O(N) farthest-pair XY seeding
+			int32 SeedA = 0;
+			double BestD2A = -1.0;
+			for (int32 i = 0; i < LowPts.Num(); ++i)
+			{
+				const double Dx = LowPts[i].X - Centroid.X;
+				const double Dy = LowPts[i].Y - Centroid.Y;
+				const double D2 = Dx * Dx + Dy * Dy;
+				if (D2 > BestD2A) { BestD2A = D2; SeedA = i; }
+			}
+			int32 SeedB = SeedA;
+			double BestD2B = -1.0;
+			for (int32 i = 0; i < LowPts.Num(); ++i)
+			{
+				const double Dx = LowPts[i].X - LowPts[SeedA].X;
+				const double Dy = LowPts[i].Y - LowPts[SeedA].Y;
+				const double D2 = Dx * Dx + Dy * Dy;
+				if (D2 > BestD2B) { BestD2B = D2; SeedB = i; }
+			}
+			// Single planted foot or compact single contact (< 6 cm XY span): keep one clean cluster
+			if (BestD2B < 36.0)
+			{
+				OutA = Centroid;
+				bOutHasA = true;
+				return;
+			}
+
+			FVector CA = LowPts[SeedA];
+			FVector CB = LowPts[SeedB];
+			int32 CountA = 0, CountB = 0;
+			for (int32 Iter = 0; Iter < 3; ++Iter)
+			{
+				FVector SumA = FVector::ZeroVector, SumB = FVector::ZeroVector;
+				CountA = 0;
+				CountB = 0;
+				for (const FVector& P : LowPts)
+				{
+					const double DA2 = FMath::Square(P.X - CA.X) + FMath::Square(P.Y - CA.Y);
+					const double DB2 = FMath::Square(P.X - CB.X) + FMath::Square(P.Y - CB.Y);
+					if (DA2 <= DB2) { SumA += P; ++CountA; }
+					else { SumB += P; ++CountB; }
+				}
+				if (CountA > 0) CA = SumA / static_cast<double>(CountA);
+				if (CountB > 0) CB = SumB / static_cast<double>(CountB);
+			}
+			if (CountA > 0) { OutA = CA; bOutHasA = true; }
+			if (CountB > 0) { OutB = CB; bOutHasB = true; }
+		};
 
 		struct FFootPairPhase
 		{
@@ -248,23 +376,27 @@ namespace ADO_NS
 
 		for (int32 p = 0; p < SafePhases; ++p)
 		{
+			if (!WeakTargetComp.IsValid() || !WeakTargetWorld.IsValid()) break;
 			const float T = static_cast<float>(p) * StepSec;
 			const float PlaybackTimeSec = bModifiedSkelAnim ? (T / ExplicitAnimEffRate) : T;
 			if (SkelComp && OptionalAnimationAsset)
 			{
+				if (!WeakSkelComp.IsValid()) break;
 				SkelComp->SetPosition(T, false);
 				SkelComp->TickAnimation(0.0f, false);
+				if (!WeakTargetComp.IsValid() || !WeakSkelComp.IsValid()) break;
 				SkelComp->RefreshBoneTransforms();
 				SkelComp->RefreshFollowerComponents();
 				SkelComp->UpdateComponentToWorld();
 				SkelComp->MarkRenderDynamicDataDirty();
-				if (SkinnedComp && SkinnedComp != SkelComp)
+				if (WeakSkinnedComp.IsValid() && SkinnedComp != SkelComp)
 				{
 					SkinnedComp->MarkRenderDynamicDataDirty();
 				}
 			}
 			else if (SkelComp)
 			{
+				if (!WeakSkelComp.IsValid()) break;
 				if (p > 0)
 				{
 					// Extract step-wise root motion via UAnimSequence::ExtractRootMotion BEFORE ticking so
@@ -285,19 +417,32 @@ namespace ADO_NS
 							}
 						}
 					}
-					SkelComp->TickAnimation(StepSec, false);
+					SkelComp->TickAnimation(StepSec, bCaptureAnimBpRootMotion);
+					if (!WeakTargetComp.IsValid() || !WeakSkelComp.IsValid()) break;
 				}
 				SkelComp->RefreshBoneTransforms();
+				if (!WeakTargetComp.IsValid() || !WeakSkelComp.IsValid()) break;
+				// Consume AnimBlueprint + LinkedInstances root motion AFTER RefreshBoneTransforms() (so multi-threaded
+				// AnimBPs have completed ParallelUpdateAnimation + PostUpdateAnimation into ExtractedRootMotion!).
+				if (p > 0 && bCaptureAnimBpRootMotion)
+				{
+					const FRootMotionMovementParams BpRm = SkelComp->ConsumeRootMotion();
+					if (BpRm.bHasRootMotion && !BpRm.GetRootMotionTransform().ContainsNaN())
+					{
+						AccumulatedLiveRootMotion.Accumulate(BpRm);
+						bHasAnimBpRootMotion = true;
+					}
+				}
 				SkelComp->RefreshFollowerComponents();
 				SkelComp->UpdateComponentToWorld();
 				SkelComp->MarkRenderDynamicDataDirty();
-				if (SkinnedComp && SkinnedComp != SkelComp)
+				if (WeakSkinnedComp.IsValid() && SkinnedComp != SkelComp)
 				{
 					SkinnedComp->MarkRenderDynamicDataDirty();
 				}
 				if (p > 0)
 				{
-					if (UWorld* W = TargetComponent->GetWorld())
+					if (UWorld* W = WeakTargetWorld.Get(); IsValid(W))
 					{
 						W->TimeSeconds += StepSec;
 						W->RealTimeSeconds += StepSec;
@@ -309,7 +454,8 @@ namespace ADO_NS
 			else if (p > 0)
 			{
 				TargetComponent->TickComponent(StepSec, LEVELTICK_All, nullptr);
-				if (UWorld* W = TargetComponent->GetWorld())
+				if (!WeakTargetComp.IsValid()) break;
+				if (UWorld* W = WeakTargetWorld.Get(); IsValid(W))
 				{
 					// Advance world shader time for GPU WPO / AnimToTexture VAT materials (restored cleanly in ON_SCOPE_EXIT)
 					W->TimeSeconds += StepSec;
@@ -318,6 +464,7 @@ namespace ADO_NS
 					W->SendAllEndOfFrameUpdates();
 				}
 			}
+			if (!WeakTargetComp.IsValid() || !WeakTargetWorld.IsValid()) break;
 
 			FActualGpuMeshReadbackData Geom;
 			if (Session.HasHardwareRhi() && SkinnedComp)
@@ -368,10 +515,11 @@ namespace ADO_NS
 					double CurSumY = 0.0;
 					int32 CurMinX = VW, CurMaxX = -1, CurMinY = VH, CurMaxY = -1;
 					double CurMinWorldZ = 1e12;
-					double CurLatSum = 0.0;
 					int32 XorPxCount = 0;
 					int32 UnionFgCount = 0;
 					float PeakIsolatedSpikeJumpMm = 0.0f;
+					const float VatSpikeJumpFloorMm = FMath::Max(MaxAllowedJumpMm * 0.5f, 20.0f);
+					const float VatNbDiffFloorCm = FMath::Max(MaxAllowedJumpMm * 0.05f, 2.0f);
 					TArray<float> InteriorDepthJumpsMm;
 					InteriorDepthJumpsMm.Reserve(VW * VH / 4);
 					auto IsValidVatFg = [VatMaxDepthFg](float D) -> bool { return FMath::IsFinite(D) && D > 0.5f && D < VatMaxDepthFg; };
@@ -394,7 +542,6 @@ namespace ADO_NS
 								CurMaxY = FMath::Max(CurMaxY, y);
 								const FVector WP = UnprojectVatPixel(x, y, D);
 								CurMinWorldZ = FMath::Min(CurMinWorldZ, WP.Z);
-								CurLatSum += FVector::DotProduct(WP, CompLateralAxis);
 							}
 							if (bHasFirstVat)
 							{
@@ -445,7 +592,7 @@ namespace ADO_NS
 										{
 											const float MinNbDiffCm = FMath::Min(FMath::Min(dL, dR), FMath::Min(dU, dD));
 											const float TemporalJumpMm = FMath::Abs(D - DP) * 10.0f;
-											if (MinNbDiffCm > 10.0f && TemporalJumpMm > 100.0f)
+											if (MinNbDiffCm > VatNbDiffFloorCm && TemporalJumpMm > VatSpikeJumpFloorMm)
 											{
 												PeakIsolatedSpikeJumpMm = FMath::Max(PeakIsolatedSpikeJumpMm, TemporalJumpMm);
 											}
@@ -456,13 +603,11 @@ namespace ADO_NS
 						}
 					}
 
-					// Populate lowest-4cm left/right foot clusters on GPU VAT depth pass so FOOT_SKATE_SLIP works on VAT meshes!
+					// Populate lowest-4cm spatial foot clusters on GPU VAT depth pass (facing-axis-invariant!)
 					FFootPairPhase VatFP;
 					if (CurFgCount > 0 && CurMinWorldZ < 1e11)
 					{
-						const double MidLat = CurLatSum / static_cast<double>(CurFgCount);
-						FVector LeftSum = FVector::ZeroVector, RightSum = FVector::ZeroVector;
-						int32 LeftN = 0, RightN = 0;
+						TArray<FVector> VatFootPts;
 						for (int32 y = CurMinY; y <= CurMaxY; ++y)
 						{
 							for (int32 x = CurMinX; x <= CurMaxX; ++x)
@@ -472,23 +617,13 @@ namespace ADO_NS
 								const FVector WP = UnprojectVatPixel(x, y, D);
 								if (WP.Z <= CurMinWorldZ + 4.0)
 								{
-									if (FVector::DotProduct(WP, CompLateralAxis) < MidLat) { LeftSum += WP; ++LeftN; }
-									else { RightSum += WP; ++RightN; }
+									VatFootPts.Add(WP);
 								}
 							}
 						}
-						if (LeftN > 0)
-						{
-							VatFP.LeftPos = LeftSum / static_cast<double>(LeftN);
-							VatFP.bHasLeft = true;
-							GlobalFloorRefZ = FMath::Min(GlobalFloorRefZ, VatFP.LeftPos.Z);
-						}
-						if (RightN > 0)
-						{
-							VatFP.RightPos = RightSum / static_cast<double>(RightN);
-							VatFP.bHasRight = true;
-							GlobalFloorRefZ = FMath::Min(GlobalFloorRefZ, VatFP.RightPos.Z);
-						}
+						ExtractTwoFootClusters(VatFootPts, VatFP.LeftPos, VatFP.bHasLeft, VatFP.RightPos, VatFP.bHasRight);
+						if (VatFP.bHasLeft) GlobalFloorRefZ = FMath::Min(GlobalFloorRefZ, VatFP.LeftPos.Z);
+						if (VatFP.bHasRight) GlobalFloorRefZ = FMath::Min(GlobalFloorRefZ, VatFP.RightPos.Z);
 					}
 
 					const double CurCx = (CurFgCount > 0) ? (CurSumX / static_cast<double>(CurFgCount)) : 0.0;
@@ -547,19 +682,18 @@ namespace ADO_NS
 						InteriorDepthJumpsMm.Sort();
 						SmoothJumpP99Mm = InteriorDepthJumpsMm[FMath::Clamp((InteriorDepthJumpsMm.Num() * 99) / 100, 0, InteriorDepthJumpsMm.Num() - 1)];
 					}
-					// Only count centroid-relative silhouette expansion as a vertex spike when it is a sharp outlier
-					// relative to smooth interior motion (avoids false positives on broad normal pose turns/swings).
+					// Apply LocalFrameNorm only to smooth continuous motion — never dilute instantaneous single-frame
+					// VAT explosions (PeakIsolatedSpikeJumpMm / OutlierExpansionMm) on coarse phase counts!
 					const float NormalizedSmoothMm = SmoothJumpP99Mm * LocalFrameNorm;
-					const float NormalizedExpansionMm = SilhouetteSpikeExpansionMm * LocalFrameNorm;
-					const float OutlierExpansionMm = (NormalizedExpansionMm > FMath::Max(120.0f, NormalizedSmoothMm * 3.0f))
+					const float OutlierExpansionMm = (SilhouetteSpikeExpansionMm > FMath::Max(MaxAllowedJumpMm, NormalizedSmoothMm * 3.0f))
 						? SilhouetteSpikeExpansionMm
 						: 0.0f;
-					const float EffectiveVatJumpMm = FMath::Max3(SmoothJumpP99Mm, PeakIsolatedSpikeJumpMm, OutlierExpansionMm);
+					const float EffectiveVatJumpMm = FMath::Max3(NormalizedSmoothMm, PeakIsolatedSpikeJumpMm, OutlierExpansionMm);
 
 					FLocomotionPhaseSample Sample;
 					Sample.TimeSec = PlaybackTimeSec;
 					Sample.MeanVertexDisplacementCm = static_cast<float>(CombinedDispCm);
-					Sample.MaxVertexJumpMm = EffectiveVatJumpMm * LocalFrameNorm;
+					Sample.MaxVertexJumpMm = EffectiveVatJumpMm;
 					Sample.MinFootZCm = (CurFgCount > 0 && CurMinWorldZ < 1e11) ? static_cast<float>(CurMinWorldZ) : (B.IsValid ? static_cast<float>(B.Min.Z) : 0.0f);
 					Sample.FootHorizontalSlideCmPerSec = 0.0f;
 					Report.PeakMeanDisplacementCm = FMath::Max(Report.PeakMeanDisplacementCm, Sample.MeanVertexDisplacementCm);
@@ -636,13 +770,12 @@ namespace ADO_NS
 				}
 			}
 
-			// Compute mean displacement vs phase 0, max frame-to-frame jump, and mesh lateral center (valid finite vertices only!)
+			// Compute mean displacement vs phase 0 and max frame-to-frame jump (valid finite vertices only!)
 			const bool bSameAsPrev = (PrevPositions.Num() == Geom.WorldPositions.Num());
 			double DispSumCm = 0.0;
 			int32 DispCount = 0;
 			double MaxJumpMm = 0.0;
 			double MinZ = 1e12;
-			double SumLat = 0.0;
 			int32 ValidVertCount = 0;
 			for (int32 i = 0; i < Geom.WorldPositions.Num(); ++i)
 			{
@@ -654,7 +787,6 @@ namespace ADO_NS
 					continue;
 				}
 				MinZ = FMath::Min(MinZ, Cur.Z);
-				SumLat += FVector::DotProduct(Cur, CompLateralAxis);
 				++ValidVertCount;
 				if (bSameTopologyAsFirst && FirstPositions.IsValidIndex(i) && !FirstPositions[i].ContainsNaN())
 				{
@@ -682,9 +814,9 @@ namespace ADO_NS
 			FTransform RootMotionOrigCompToWorld = FTransform::Identity;
 			FTransform RootMotionNewCompToWorld = FTransform::Identity;
 			bool bApplyPhaseRootMotion = false;
-			if (bCompensateRootMotion)
+			if ((bCompensateRootMotion || bHasAnimBpRootMotion) && WeakSkelComp.IsValid())
 			{
-				const FTransform RootMotionCS = OptionalAnimationAsset
+				const FTransform RootMotionCS = (bCompensateRootMotion && OptionalAnimationAsset)
 					? RootMotionAnimSeq->ExtractRootMotionFromRange(0.0, static_cast<double>(T), FAnimExtractContext())
 					: AccumulatedLiveRootMotion.GetRootMotionTransform();
 				if (!RootMotionCS.ContainsNaN())
@@ -696,7 +828,7 @@ namespace ADO_NS
 			}
 
 			FFootPairPhase FP;
-			if (Report.bUsedSkeletalFootBones && SkelComp)
+			if (Report.bUsedSkeletalFootBones && WeakSkelComp.IsValid())
 			{
 				const FTransform EvalCompToWorld = bApplyPhaseRootMotion ? RootMotionNewCompToWorld : SkelComp->GetComponentTransform();
 				const int32 LeftBoneIdx = (LeftFootBone != NAME_None) ? SkelComp->GetBoneIndex(LeftFootBone) : INDEX_NONE;
@@ -726,10 +858,8 @@ namespace ADO_NS
 			}
 			else if (ValidVertCount > 0)
 			{
-				// Split lowest-4cm footprint vertices along component lateral axis (not World X!)
-				const double MidLat = SumLat / static_cast<double>(ValidVertCount);
-				FVector LeftSum = FVector::ZeroVector, RightSum = FVector::ZeroVector;
-				int32 LeftN = 0, RightN = 0;
+				// Facing-axis-invariant 2-cluster spatial foot tracking on lowest-4cm footprint vertices
+				TArray<FVector> LowFootPts;
 				for (int32 i = 0; i < Geom.WorldPositions.Num(); ++i)
 				{
 					if (Geom.ValidSectionVertexMask.IsValidIndex(i) && !Geom.ValidSectionVertexMask[i]) continue;
@@ -737,34 +867,34 @@ namespace ADO_NS
 					if (Cur.ContainsNaN() || !FMath::IsFinite(Cur.X) || !FMath::IsFinite(Cur.Y) || !FMath::IsFinite(Cur.Z)) continue;
 					if (Cur.Z <= MinZ + 4.0)
 					{
-						if (FVector::DotProduct(Cur, CompLateralAxis) < MidLat) { LeftSum += Cur; ++LeftN; }
-						else { RightSum += Cur; ++RightN; }
+						LowFootPts.Add(Cur);
 					}
 				}
-				if (LeftN > 0)
+				FVector ClusterA = FVector::ZeroVector, ClusterB = FVector::ZeroVector;
+				bool bHasA = false, bHasB = false;
+				ExtractTwoFootClusters(LowFootPts, ClusterA, bHasA, ClusterB, bHasB);
+				if (bHasA)
 				{
-					FVector LeftWorld = LeftSum / static_cast<double>(LeftN);
 					if (bApplyPhaseRootMotion)
 					{
-						LeftWorld = RootMotionNewCompToWorld.TransformPosition(RootMotionOrigCompToWorld.InverseTransformPosition(LeftWorld));
+						ClusterA = RootMotionNewCompToWorld.TransformPosition(RootMotionOrigCompToWorld.InverseTransformPosition(ClusterA));
 					}
-					if (!LeftWorld.ContainsNaN())
+					if (!ClusterA.ContainsNaN())
 					{
-						FP.LeftPos = LeftWorld;
+						FP.LeftPos = ClusterA;
 						FP.bHasLeft = true;
 						GlobalFloorRefZ = FMath::Min(GlobalFloorRefZ, FP.LeftPos.Z);
 					}
 				}
-				if (RightN > 0)
+				if (bHasB)
 				{
-					FVector RightWorld = RightSum / static_cast<double>(RightN);
 					if (bApplyPhaseRootMotion)
 					{
-						RightWorld = RootMotionNewCompToWorld.TransformPosition(RootMotionOrigCompToWorld.InverseTransformPosition(RightWorld));
+						ClusterB = RootMotionNewCompToWorld.TransformPosition(RootMotionOrigCompToWorld.InverseTransformPosition(ClusterB));
 					}
-					if (!RightWorld.ContainsNaN())
+					if (!ClusterB.ContainsNaN())
 					{
-						FP.RightPos = RightWorld;
+						FP.RightPos = ClusterB;
 						FP.bHasRight = true;
 						GlobalFloorRefZ = FMath::Min(GlobalFloorRefZ, FP.RightPos.Z);
 					}
@@ -799,15 +929,53 @@ namespace ADO_NS
 			const FFootPairPhase& PrevFP = FootPhases[p - 1];
 			const FFootPairPhase& CurFP = FootPhases[p];
 			float PhaseSlide = 0.0f;
-			if (PrevFP.bHasLeft && CurFP.bHasLeft && PrevFP.LeftPos.Z <= PlantBandZ && CurFP.LeftPos.Z <= PlantBandZ)
+			if (Report.bUsedSkeletalFootBones)
 			{
-				const double Dist = FVector2D::Distance(FVector2D(CurFP.LeftPos.X, CurFP.LeftPos.Y), FVector2D(PrevFP.LeftPos.X, PrevFP.LeftPos.Y));
-				PhaseSlide = FMath::Max(PhaseSlide, static_cast<float>(Dist / static_cast<double>(PhaseDt)));
+				if (PrevFP.bHasLeft && CurFP.bHasLeft && PrevFP.LeftPos.Z <= PlantBandZ && CurFP.LeftPos.Z <= PlantBandZ)
+				{
+					const double Dist = FVector2D::Distance(FVector2D(CurFP.LeftPos.X, CurFP.LeftPos.Y), FVector2D(PrevFP.LeftPos.X, PrevFP.LeftPos.Y));
+					PhaseSlide = FMath::Max(PhaseSlide, static_cast<float>(Dist / static_cast<double>(PhaseDt)));
+				}
+				if (PrevFP.bHasRight && CurFP.bHasRight && PrevFP.RightPos.Z <= PlantBandZ && CurFP.RightPos.Z <= PlantBandZ)
+				{
+					const double Dist = FVector2D::Distance(FVector2D(CurFP.RightPos.X, CurFP.RightPos.Y), FVector2D(PrevFP.RightPos.X, PrevFP.RightPos.Y));
+					PhaseSlide = FMath::Max(PhaseSlide, static_cast<float>(Dist / static_cast<double>(PhaseDt)));
+				}
 			}
-			if (PrevFP.bHasRight && CurFP.bHasRight && PrevFP.RightPos.Z <= PlantBandZ && CurFP.RightPos.Z <= PlantBandZ)
+			else
 			{
-				const double Dist = FVector2D::Distance(FVector2D(CurFP.RightPos.X, CurFP.RightPos.Y), FVector2D(PrevFP.RightPos.X, PrevFP.RightPos.Y));
-				PhaseSlide = FMath::Max(PhaseSlide, static_cast<float>(Dist / static_cast<double>(PhaseDt)));
+				// Unlabeled 2-cluster footprint mode: minimal-distance correspondence across planted clusters
+				TArray<FVector2D, TInlineAllocator<2>> PrevPlanted;
+				TArray<FVector2D, TInlineAllocator<2>> CurPlanted;
+				if (PrevFP.bHasLeft && PrevFP.LeftPos.Z <= PlantBandZ) PrevPlanted.Add(FVector2D(PrevFP.LeftPos.X, PrevFP.LeftPos.Y));
+				if (PrevFP.bHasRight && PrevFP.RightPos.Z <= PlantBandZ) PrevPlanted.Add(FVector2D(PrevFP.RightPos.X, PrevFP.RightPos.Y));
+				if (CurFP.bHasLeft && CurFP.LeftPos.Z <= PlantBandZ) CurPlanted.Add(FVector2D(CurFP.LeftPos.X, CurFP.LeftPos.Y));
+				if (CurFP.bHasRight && CurFP.RightPos.Z <= PlantBandZ) CurPlanted.Add(FVector2D(CurFP.RightPos.X, CurFP.RightPos.Y));
+
+				if (PrevPlanted.Num() == 2 && CurPlanted.Num() == 2)
+				{
+					const double D00 = FVector2D::Distance(PrevPlanted[0], CurPlanted[0]);
+					const double D11 = FVector2D::Distance(PrevPlanted[1], CurPlanted[1]);
+					const double D01 = FVector2D::Distance(PrevPlanted[0], CurPlanted[1]);
+					const double D10 = FVector2D::Distance(PrevPlanted[1], CurPlanted[0]);
+					const double BestPairMax = (D00 + D11 <= D01 + D10) ? FMath::Max(D00, D11) : FMath::Max(D01, D10);
+					PhaseSlide = static_cast<float>(BestPairMax / static_cast<double>(PhaseDt));
+				}
+				else if (PrevPlanted.Num() >= 1 && CurPlanted.Num() >= 1)
+				{
+					double MinDist = DBL_MAX;
+					for (const FVector2D& A : PrevPlanted)
+					{
+						for (const FVector2D& B : CurPlanted)
+						{
+							MinDist = FMath::Min(MinDist, FVector2D::Distance(A, B));
+						}
+					}
+					if (MinDist < DBL_MAX * 0.5)
+					{
+						PhaseSlide = static_cast<float>(MinDist / static_cast<double>(PhaseDt));
+					}
+				}
 			}
 			Report.PhaseSamples[p].FootHorizontalSlideCmPerSec = PhaseSlide;
 			Report.PeakFootSlideCmPerSec = FMath::Max(Report.PeakFootSlideCmPerSec, PhaseSlide);
