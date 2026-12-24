@@ -38,6 +38,7 @@ VERIFIED_UE59_CVARS: dict[str, str] = {
     "fx.NiagaraStateless.ComputeManager.CPUThreshold": "Plugins/FX/Niagara/Source/Niagara/Private/Stateless/NiagaraStatelessComputeManager.cpp",
     "p.Chaos.GC.UseCustomRenderer": "Source/Runtime/Experimental/GeometryCollectionEngine/Private/GeometryCollection/GeometryCollectionComponent.cpp",
     "p.ChaosCloth.UseTimeStepSmoothing": "Plugins/ChaosCloth/Source/ChaosCloth/Private/ChaosCloth/ChaosClothingSimulation.cpp",
+    "p.ClothPhysics": "Source/Runtime/Engine/Private/SkeletalMeshComponentPhysics.cpp",
     "p.ClothPhysics.WaitForParallelClothTask": "Source/Runtime/Engine/Private/SkeletalMeshComponentPhysics.cpp",
     "r.AOQuality": "Source/Runtime/Renderer/Private/DistanceFieldAmbientOcclusion.cpp",
     "r.AOUseHistory": "Source/Runtime/Renderer/Private/DistanceFieldLightingPost.cpp",

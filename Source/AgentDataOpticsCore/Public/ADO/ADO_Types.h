@@ -12,6 +12,7 @@ namespace ADO_NS
 	struct FActualGpuMeshReadbackData
 	{
 		bool bReadFromGpuVram = false;
+		bool bVerticesInRenderOrder = true; // false when extracted from FMeshDescription fallback (DCC FVertexID order)
 		int32 ActiveLOD = 0;
 		TArray<FVector> WorldPositions;
 		TArray<FVector> WorldNormals;

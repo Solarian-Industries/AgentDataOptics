@@ -734,7 +734,9 @@ namespace ADO_NS
 		if (bFallbackMaterialWarning)
 		{
 			DrawRectOutline(Canvas, TotalW, TotalH, OffX[0] + 2, HeaderH + 2, OffX[0] + PanelW - 3, HeaderH + PanelH - 3, FColor(255, 165, 24, 255), 3);
-			DrawBitmapText(Canvas, TotalW, TotalH, TEXT("FALLBACK WORLDGRID"), OffX[0] + 10, HeaderH + 10, FColor(255, 195, 42, 255), 2);
+			const FString WarnLabel = TEXT("FALLBACK WORLDGRID");
+			const int32 WarnScale = (WarnLabel.Len() * 12 + 20 <= PanelW) ? 2 : 1;
+			DrawBitmapText(Canvas, TotalW, TotalH, WarnLabel, OffX[0] + 8, HeaderH + 10, FColor(255, 195, 42, 255), WarnScale);
 		}
 		if (DefectPixelCount > 0 && DefectMaxX >= DefectMinX && DefectMaxY >= DefectMinY)
 		{
@@ -785,12 +787,23 @@ namespace ADO_NS
 		TArray<FColor> Canvas;
 		Canvas.Init(FColor(16, 18, 24, 255), TotalW * TotalH);
 
-		DrawBitmapText(Canvas, TotalW, TotalH, TEXT("FACE ROI AUTO-ZOOM: ROW 1 GLOSSY MATCAP | ROW 2 LIT PBR BEAUTY"), Pad + 4, 6, FColor(232, 238, 248, 255), 2);
+		auto PickScaleForWidth = [](const FString& Txt, int32 AvailW) -> int32
+		{
+			return (Txt.Len() * 12 <= AvailW) ? 2 : 1;
+		};
+		const int32 FullTextAvailW = TotalW - Pad * 2 - 8;
+		const FString TopHeader = TEXT("FACE ROI AUTO-ZOOM: ROW 1 GLOSSY MATCAP | ROW 2 LIT PBR BEAUTY");
+		const int32 TopHdrScale = PickScaleForWidth(TopHeader, FullTextAvailW);
+		DrawBitmapText(Canvas, TotalW, TotalH, TopHeader, Pad + 4, (TopHdrScale == 2) ? 6 : 9, FColor(232, 238, 248, 255), TopHdrScale);
 
 		const int32 Row1Y = HeaderH + RowHdrH;
 		const int32 Row2Y = Row1Y + PanelH + Pad + RowHdrH;
-		DrawBitmapText(Canvas, TotalW, TotalH, TEXT("ROW 1: GLOSSY SPECULAR MATCAP (EXPOSES LUMPY CLAY & ASYMMETRY)"), Pad + 4, HeaderH + 4, FColor(160, 212, 255, 255), 2);
-		DrawBitmapText(Canvas, TotalW, TotalH, TEXT("ROW 2: LIT PBR / BASECOLOR BEAUTY"), Pad + 4, Row1Y + PanelH + Pad + 4, FColor(220, 226, 238, 255), 2);
+		const FString Row1Hdr = TEXT("ROW 1: GLOSSY SPECULAR MATCAP (EXPOSES LUMPY CLAY & ASYMMETRY)");
+		const int32 Row1HdrScale = PickScaleForWidth(Row1Hdr, FullTextAvailW);
+		DrawBitmapText(Canvas, TotalW, TotalH, Row1Hdr, Pad + 4, HeaderH + ((Row1HdrScale == 2) ? 4 : 7), FColor(160, 212, 255, 255), Row1HdrScale);
+		const FString Row2Hdr = TEXT("ROW 2: LIT PBR / BASECOLOR BEAUTY");
+		const int32 Row2HdrScale = PickScaleForWidth(Row2Hdr, FullTextAvailW);
+		DrawBitmapText(Canvas, TotalW, TotalH, Row2Hdr, Pad + 4, Row1Y + PanelH + Pad + ((Row2HdrScale == 2) ? 4 : 7), FColor(220, 226, 238, 255), Row2HdrScale);
 
 		for (int32 c = 0; c < NumCols; ++c)
 		{
@@ -851,12 +864,15 @@ namespace ADO_NS
 
 			if (ViewLabels.IsValidIndex(c))
 			{
-				DrawBitmapText(Canvas, TotalW, TotalH, ViewLabels[c], BaseX + 8, Row1Y + 8, FColor(236, 242, 250, 255), 2);
-				DrawBitmapText(Canvas, TotalW, TotalH, ViewLabels[c], BaseX + 8, Row2Y + 8, FColor(236, 242, 250, 255), 2);
+				const int32 ViewScale = PickScaleForWidth(ViewLabels[c], PanelW - 16);
+				DrawBitmapText(Canvas, TotalW, TotalH, ViewLabels[c], BaseX + 8, Row1Y + 8, FColor(236, 242, 250, 255), ViewScale);
+				DrawBitmapText(Canvas, TotalW, TotalH, ViewLabels[c], BaseX + 8, Row2Y + 8, FColor(236, 242, 250, 255), ViewScale);
 			}
 		}
 
-		DrawBitmapText(Canvas, TotalW, TotalH, FooterSummaryText.Left(140), Pad + 4, Row2Y + PanelH + 6, FColor(205, 218, 236, 255), 2);
+		const FString ClampedFooter = FooterSummaryText.Left(140);
+		const int32 FooterScale = PickScaleForWidth(ClampedFooter, FullTextAvailW);
+		DrawBitmapText(Canvas, TotalW, TotalH, ClampedFooter, Pad + 4, Row2Y + PanelH + ((FooterScale == 2) ? 6 : 9), FColor(205, 218, 236, 255), FooterScale);
 		return SaveColorBufferToPng(FPaths::ConvertRelativePathToFull(OutputPngPath), TotalW, TotalH, Canvas);
 	}
 }

@@ -979,16 +979,11 @@ namespace ADO_NS
 			FVector SkelTorsoCenter = BodyBounds.GetCenter();
 			bool bHasSkelTorsoCenter = false;
 
-			if (USkeletalMeshComponent* SkelBody = Cast<USkeletalMeshComponent>(BodyComponent))
+			if (const USkinnedMeshComponent* SkelBody = Cast<USkinnedMeshComponent>(BodyComponent))
 			{
 				auto TryGetBoneWorldLoc = [SkelBody](const TCHAR* BoneName, FVector& OutLoc) -> bool
 				{
-					const int32 BIdx = SkelBody->GetBoneIndex(BoneName);
-					if (BIdx == INDEX_NONE) return false;
-					const FVector Loc = SkelBody->GetBoneLocation(BoneName, EBoneSpaces::WorldSpace);
-					if (Loc.ContainsNaN()) return false;
-					OutLoc = Loc;
-					return true;
+					return TryGetValidBoneWorldLocation(SkelBody, FName(BoneName), OutLoc, /*bAllowRefPoseFallback=*/true);
 				};
 
 				FVector PelvisLoc = FVector::ZeroVector;
@@ -1524,22 +1519,49 @@ namespace ADO_NS
 		const TArray<UPrimitiveComponent*>& OptionalAdditionalSupportComponents)
 	{
 		FClothSettleDeltaReport Report;
-		if (!BodyComponent || !ClothComponent)
+		if (!IsValid(BodyComponent) || !IsValid(ClothComponent))
 		{
+			Report.bPassed = false;
 			Report.FailureCode = TEXT("INVALID_INPUT");
-			Report.SummaryLog = TEXT("[AgentDataOptics — ClothSettle] Failed: BodyComponent or ClothComponent is null.");
+			Report.SummaryLog = TEXT("[AgentDataOptics — ClothSettle] Failed: BodyComponent or ClothComponent is null or invalid.");
 			return Report;
 		}
 
 		FGCObjectScopeGuard BodyGuard(BodyComponent);
 		FGCObjectScopeGuard ClothGuard(ClothComponent);
+		TWeakObjectPtr<UPrimitiveComponent> WeakBodyComp(BodyComponent);
+		TWeakObjectPtr<UPrimitiveComponent> WeakClothComp(ClothComponent);
+		TArray<TWeakObjectPtr<UPrimitiveComponent>> WeakExtraSupports;
+		WeakExtraSupports.Reserve(OptionalAdditionalSupportComponents.Num());
+		for (UPrimitiveComponent* Extra : OptionalAdditionalSupportComponents)
+		{
+			if (IsValid(Extra))
+			{
+				WeakExtraSupports.Add(Extra);
+			}
+		}
+		auto ResolveLiveExtraSupports = [&WeakExtraSupports]() -> TArray<UPrimitiveComponent*>
+		{
+			TArray<UPrimitiveComponent*> Live;
+			Live.Reserve(WeakExtraSupports.Num());
+			for (const TWeakObjectPtr<UPrimitiveComponent>& W : WeakExtraSupports)
+			{
+				if (UPrimitiveComponent* P = W.Get(); IsValid(P))
+				{
+					Live.Add(P);
+				}
+			}
+			return Live;
+		};
 		Report.ClothComponentName = ClothComponent->GetName();
 
 		const int32 SafeSteps = FMath::Clamp(PreSettleSubsteps, 0, 240);
 		const float SafeDt = FMath::Clamp(StepDeltaSec, 1.0f / 240.0f, 1.0f / 15.0f);
 		UWorld* ClothWorld = ClothComponent->GetWorld();
+		TWeakObjectPtr<UWorld> WeakClothWorld(ClothWorld);
+		USkinnedMeshComponent* SkinnedCloth = Cast<USkinnedMeshComponent>(ClothComponent);
 		USkeletalMeshComponent* SkelCloth = Cast<USkeletalMeshComponent>(ClothComponent);
-		if (SafeSteps > 0 && !ClothWorld)
+		if (SafeSteps > 0 && !IsValid(ClothWorld))
 		{
 			Report.bPassed = false;
 			Report.FailureCode = TEXT("INVALID_INPUT");
@@ -1552,10 +1574,31 @@ namespace ADO_NS
 			? SkelCloth->VisibilityBasedAnimTickOption
 			: EVisibilityBasedAnimTickOption::AlwaysTickPoseAndRefreshBones;
 		const bool bPrevWaitForParallelClothTask = SkelCloth ? SkelCloth->bWaitForParallelClothTask : false;
+		int32 PrevForcedLodModel = 0;
+		bool bLockedClothLod = false;
+		if (SkinnedCloth)
+		{
+			if (const FIntProperty* ForcedLodProp = FindFProperty<FIntProperty>(USkinnedMeshComponent::StaticClass(), TEXT("ForcedLodModel")))
+			{
+				PrevForcedLodModel = ForcedLodProp->GetPropertyValue_InContainer(SkinnedCloth);
+			}
+			else
+			{
+				PrevForcedLodModel = SkinnedCloth->GetForcedLOD();
+			}
+			// Preserve caller-forced LOD (SetForcedLOD does not update PredictedLODLevel until next tick);
+			// only lock when LOD is currently auto (PrevForcedLodModel <= 0).
+			if (PrevForcedLodModel <= 0)
+			{
+				const int32 LockLod = FMath::Max(0, SkinnedCloth->GetPredictedLODLevel());
+				SkinnedCloth->SetForcedLOD(LockLod + 1);
+				bLockedClothLod = true;
+			}
+		}
 		bool bCreatedTempClothActors = false;
 
 		FScopedIntCVarOverrides ScopedClothSync(/*bInFlushBeforeAndAfter=*/false);
-		if (ClothWorld)
+		if (IsValid(ClothWorld))
 		{
 			// Disable UE 5.9 Chaos Cloth dt smoothing during deterministic settle/reset flushes so 1/240 reset
 			// flushes do not silently advance ~15 ms via SmoothedDeltaTime!
@@ -1573,7 +1616,7 @@ namespace ADO_NS
 				if (SkelCloth->GetClothingSimulationInteractor() == nullptr)
 				{
 					if (USkeletalMesh* ClothSkelMesh = SkelCloth->GetSkeletalMeshAsset();
-						ClothSkelMesh && ClothSkelMesh->GetMeshClothingAssets().Num() > 0 && !SkelCloth->bDisableClothSimulation)
+						ClothSkelMesh && !ClothSkelMesh->IsCompiling() && ClothSkelMesh->GetMeshClothingAssets().Num() > 0 && !SkelCloth->bDisableClothSimulation)
 					{
 						SkelCloth->RecreateClothingActors();
 						bCreatedTempClothActors = (SkelCloth->GetClothingSimulationInteractor() != nullptr);
@@ -1587,58 +1630,129 @@ namespace ADO_NS
 			}
 		}
 
-		const bool bSkelClothSimDisabled = (SkelCloth != nullptr) &&
-			(SkelCloth->bDisableClothSimulation ||
-			 SkelCloth->IsClothingSimulationSuspended() ||
-			 SkelCloth->ClothBlendWeight <= KINDA_SMALL_NUMBER);
+		auto IsGlobalClothPhysicsEnabled = []() -> bool
+		{
+			const IConsoleVariable* ClothCVar = IConsoleManager::Get().FindConsoleVariable(TEXT("p.ClothPhysics"));
+			return !ClothCVar || ClothCVar->GetInt() != 0;
+		};
+		auto IsChaosClothCompSimDisabled = [](UPrimitiveComponent* Comp) -> bool
+		{
+			if (!IsValid(Comp) || !IsChaosClothComponent(Comp)) return false;
+			if (UFunction* EnFn = Comp->GetClass()->FindFunctionByName(TEXT("IsSimulationEnabled")))
+			{
+				if (FBoolProperty* RetProp = CastField<FBoolProperty>(EnFn->GetReturnProperty()); RetProp && EnFn->ParmsSize > 0)
+				{
+					TArray<uint8, TInlineAllocator<16>> Parms;
+					Parms.SetNumZeroed(EnFn->ParmsSize);
+					Comp->ProcessEvent(EnFn, Parms.GetData());
+					if (!RetProp->GetPropertyValue_InContainer(Parms.GetData())) return true;
+				}
+			}
+			if (UFunction* SuspFn = Comp->GetClass()->FindFunctionByName(TEXT("IsSimulationSuspended")))
+			{
+				if (FBoolProperty* RetProp = CastField<FBoolProperty>(SuspFn->GetReturnProperty()); RetProp && SuspFn->ParmsSize > 0)
+				{
+					TArray<uint8, TInlineAllocator<16>> Parms;
+					Parms.SetNumZeroed(SuspFn->ParmsSize);
+					Comp->ProcessEvent(SuspFn, Parms.GetData());
+					if (RetProp->GetPropertyValue_InContainer(Parms.GetData())) return true;
+				}
+			}
+			if (const FNumericProperty* BlendProp = CastField<FNumericProperty>(Comp->GetClass()->FindPropertyByName(TEXT("BlendWeight"))))
+			{
+				const double BW = BlendProp->GetFloatingPointPropertyValue(BlendProp->ContainerPtrToValuePtr<void>(Comp));
+				if (BW <= static_cast<double>(KINDA_SMALL_NUMBER)) return true;
+			}
+			return false;
+		};
+
+		const bool bGlobalClothEnabled = IsGlobalClothPhysicsEnabled();
+		const bool bSkelClothCompiling = (SkelCloth != nullptr && SkelCloth->GetSkeletalMeshAsset() != nullptr && SkelCloth->GetSkeletalMeshAsset()->IsCompiling());
+		const bool bSkelClothSimDisabled = !bGlobalClothEnabled ||
+			((SkelCloth != nullptr) &&
+			 (SkelCloth->bDisableClothSimulation ||
+			  SkelCloth->IsClothingSimulationSuspended() ||
+			  SkelCloth->ClothBlendWeight <= KINDA_SMALL_NUMBER ||
+			  bSkelClothCompiling)) ||
+			((SkelCloth == nullptr) && IsChaosClothCompSimDisabled(ClothComponent));
 
 		auto ResetClothToFrameZero = [&]()
 		{
-			if (!ClothWorld || SafeSteps <= 0) return;
+			UWorld* LiveWorld = WeakClothWorld.Get();
+			UPrimitiveComponent* LiveCloth = WeakClothComp.Get();
+			if (!IsValid(LiveWorld) || !IsValid(LiveCloth) || SafeSteps <= 0) return;
 			constexpr float ResetFlushDt = 1.0f / 240.0f;
-			if (SkelCloth)
+			if (USkeletalMeshComponent* LiveSkelCloth = Cast<USkeletalMeshComponent>(LiveCloth))
 			{
-				if (!bSkelClothSimDisabled && SkelCloth->GetClothingSimulationInteractor() != nullptr)
+				if (!bSkelClothSimDisabled && LiveSkelCloth->GetClothingSimulationInteractor() != nullptr)
 				{
-					SkelCloth->ForceClothNextUpdateTeleportAndReset();
-					SkelCloth->TickClothing(ResetFlushDt, SkelCloth->ClothTickFunction);
-					SkelCloth->WaitForExistingParallelClothSimulation_GameThread();
-					SkelCloth->ForceClothNextUpdateTeleportAndReset();
-					SkelCloth->MarkRenderDynamicDataDirty();
+					LiveSkelCloth->ForceClothNextUpdateTeleportAndReset();
+					LiveSkelCloth->TickClothing(ResetFlushDt, LiveSkelCloth->ClothTickFunction);
+					LiveSkelCloth->WaitForExistingParallelClothSimulation_GameThread();
+					if (WeakClothComp.IsValid())
+					{
+						LiveSkelCloth->ForceClothNextUpdateTeleportAndReset();
+						LiveSkelCloth->MarkRenderDynamicDataDirty();
+					}
 				}
 			}
-			else
+			else if (!bSkelClothSimDisabled)
 			{
-				if (UFunction* ResetFn = ClothComponent->GetClass()->FindFunctionByName(TEXT("ForceNextUpdateTeleportAndReset")))
+				if (UFunction* ResetFn = LiveCloth->GetClass()->FindFunctionByName(TEXT("ForceNextUpdateTeleportAndReset")))
 				{
-					ClothComponent->ProcessEvent(ResetFn, nullptr);
-					ClothComponent->TickComponent(ResetFlushDt, LEVELTICK_All, nullptr);
-					ClothComponent->ProcessEvent(ResetFn, nullptr);
+					LiveCloth->ProcessEvent(ResetFn, nullptr);
+					if (WeakClothComp.IsValid())
+					{
+						LiveCloth->TickComponent(ResetFlushDt, LEVELTICK_All, nullptr);
+					}
+					if (WeakClothComp.IsValid())
+					{
+						LiveCloth->ProcessEvent(ResetFn, nullptr);
+					}
 				}
-				ClothComponent->MarkRenderDynamicDataDirty();
+				if (WeakClothComp.IsValid())
+				{
+					LiveCloth->MarkRenderDynamicDataDirty();
+				}
 			}
-			ClothWorld->SendAllEndOfFrameUpdates();
+			if (WeakClothWorld.IsValid())
+			{
+				LiveWorld->SendAllEndOfFrameUpdates();
+			}
 			FlushRenderingCommands();
 		};
 
 		// Restore cloth state & component flags cleanly on exit (BEFORE ScopedClothSync destructs!)
 		ON_SCOPE_EXIT
 		{
-			if (ClothWorld)
+			UWorld* LiveWorld = WeakClothWorld.Get();
+			UPrimitiveComponent* LiveCloth = WeakClothComp.Get();
+			if (IsValid(LiveWorld) && IsValid(LiveCloth))
 			{
 				if (SafeSteps > 0)
 				{
 					ResetClothToFrameZero();
 				}
-				if (SkelCloth)
+			}
+			LiveCloth = WeakClothComp.Get();
+			if (IsValid(LiveCloth))
+			{
+				if (bLockedClothLod)
 				{
-					SkelCloth->bWaitForParallelClothTask = bPrevWaitForParallelClothTask;
-					SkelCloth->SetUpdateClothInEditor(bPrevUpdateClothInEditor);
-					SkelCloth->VisibilityBasedAnimTickOption = PrevVisTickOption;
+					if (USkinnedMeshComponent* LiveSkinned = Cast<USkinnedMeshComponent>(LiveCloth))
+					{
+						LiveSkinned->SetForcedLOD(PrevForcedLodModel);
+					}
+				}
+				if (USkeletalMeshComponent* LiveSkelCloth = Cast<USkeletalMeshComponent>(LiveCloth))
+				{
+					LiveSkelCloth->bWaitForParallelClothTask = bPrevWaitForParallelClothTask;
+					LiveSkelCloth->SetUpdateClothInEditor(bPrevUpdateClothInEditor);
+					LiveSkelCloth->VisibilityBasedAnimTickOption = PrevVisTickOption;
 					if (bCreatedTempClothActors)
 					{
 						// Releases temporary Editor cloth simulation instances when bUpdateClothInEditor is restored to false
-						SkelCloth->RecreateClothingActors();
+						LiveSkelCloth->RecreateClothingActors();
 					}
 				}
 			}
@@ -1646,9 +1760,16 @@ namespace ADO_NS
 
 		// Reset cloth to Frame 0 BEFORE measuring PreFit when SafeSteps > 0 so an already-settled actor
 		// measures genuine t=0 -> t=N*dt settle delta (catching BOTH collider inflation AND frozen cloth!).
-		if (SafeSteps > 0 && ClothWorld && !(SkelCloth && (bSkelClothSimDisabled || SkelCloth->GetClothingSimulationInteractor() == nullptr)))
+		if (SafeSteps > 0 && IsValid(WeakClothWorld.Get()) && !bSkelClothSimDisabled && !(SkelCloth && SkelCloth->GetClothingSimulationInteractor() == nullptr))
 		{
 			ResetClothToFrameZero();
+		}
+		if (!WeakBodyComp.IsValid() || !WeakClothComp.IsValid())
+		{
+			Report.bPassed = false;
+			Report.FailureCode = TEXT("GARMENT_NO_EVALUATED_GEOMETRY");
+			Report.SummaryLog = TEXT("[AgentDataOptics — ClothSettle] Failed: BodyComponent or ClothComponent became invalid during cloth reset.");
+			return Report;
 		}
 
 		auto ExtractMeanSupportP50 = [](const FGarmentFitReport& Fit) -> float
@@ -1667,22 +1788,30 @@ namespace ADO_NS
 		};
 
 		// Reuse a SINGLE FCaptureSession across Pre and Post measurements (eliminates 5x RecreateRenderState thrash)
-		FCaptureSession Session(BodyComponent->GetWorld(), 256);
+		FCaptureSession Session(WeakBodyComp->GetWorld(), 256);
 
 		const FGarmentFitReport PreFit = GarmentFitInternal::RunGarmentFitWithSession(
 			Session,
-			BodyComponent,
-			ClothComponent,
+			WeakBodyComp.Get(),
+			WeakClothComp.Get(),
 			TEXT(""),
 			18.0f, 14.0f, 22.0f, 28.0f, -1.0f,
 			GarmentStyle,
-			OptionalAdditionalSupportComponents,
+			ResolveLiveExtraSupports(),
 			/*bPrepareSession=*/true);
 		Report.PreSimSupportClearanceP50Mm = ExtractMeanSupportP50(PreFit);
 
+		if (!WeakBodyComp.IsValid() || !WeakClothComp.IsValid())
+		{
+			Report.bPassed = false;
+			Report.FailureCode = TEXT("GARMENT_NO_EVALUATED_GEOMETRY");
+			Report.SummaryLog = TEXT("[AgentDataOptics — ClothSettle] Failed: component became invalid after pre-settle capture.");
+			return Report;
+		}
+
 		// Determine body UpAxis and select free-drape vertices (prefer lower 45% of cloth itself so shirts,
 		// mid-thigh tunics, AND ankle dresses all get valid free-drape motion tracking!).
-		FVector UpAxis = BodyComponent->GetComponentTransform().TransformVector(FVector::UpVector).GetSafeNormal();
+		FVector UpAxis = WeakBodyComp->GetComponentTransform().TransformVector(FVector::UpVector).GetSafeNormal();
 		if (UpAxis.IsNearlyZero()) UpAxis = FVector::UpVector;
 
 		TArray<int32> DrapeVertIndices;
@@ -1690,7 +1819,7 @@ namespace ADO_NS
 		int32 PreClothVertCount = 0;
 		int32 PreClothActiveLod = INDEX_NONE;
 		bool bHasPreDrape = false;
-		if (const FActualGpuMeshReadbackData* PreClothG = Session.GetOrReadGeometry(ClothComponent);
+		if (const FActualGpuMeshReadbackData* PreClothG = Session.GetOrReadGeometry(WeakClothComp.Get());
 			PreClothG && PreClothG->WorldPositions.Num() > 0)
 		{
 			PreClothVertCount = PreClothG->WorldPositions.Num();
@@ -1725,9 +1854,9 @@ namespace ADO_NS
 		}
 
 		bool bMissingOrDisabledSkelClothSim = false;
-		if (ClothWorld)
+		if (IsValid(WeakClothWorld.Get()) && WeakClothComp.IsValid())
 		{
-			if (SkelCloth && SafeSteps > 0 && (bSkelClothSimDisabled || SkelCloth->GetClothingSimulationInteractor() == nullptr))
+			if (SafeSteps > 0 && (bSkelClothSimDisabled || (SkelCloth && SkelCloth->GetClothingSimulationInteractor() == nullptr)))
 			{
 				// Never silently report SafeSteps simulated when cloth is disabled, suspended, blended out, or missing an interactor!
 				bMissingOrDisabledSkelClothSim = true;
@@ -1738,52 +1867,80 @@ namespace ADO_NS
 				int32 ExecutedSubsteps = 0;
 				for (int32 s = 0; s < SafeSteps; ++s)
 				{
-					if (SkelCloth)
+					UPrimitiveComponent* LiveCloth = WeakClothComp.Get();
+					UWorld* LiveWorld = WeakClothWorld.Get();
+					if (!IsValid(LiveCloth) || !IsValid(LiveWorld))
 					{
-						if (SkelCloth->bDisableClothSimulation || SkelCloth->IsClothingSimulationSuspended() || SkelCloth->GetClothingSimulationInteractor() == nullptr)
+						break;
+					}
+					if (USkeletalMeshComponent* LiveSkelCloth = Cast<USkeletalMeshComponent>(LiveCloth))
+					{
+						if (!IsGlobalClothPhysicsEnabled() || LiveSkelCloth->bDisableClothSimulation || LiveSkelCloth->IsClothingSimulationSuspended() || LiveSkelCloth->GetClothingSimulationInteractor() == nullptr)
 						{
 							bMissingOrDisabledSkelClothSim = true;
 							break;
 						}
-						SkelCloth->TickClothing(SafeDt, SkelCloth->ClothTickFunction);
-						SkelCloth->WaitForExistingParallelClothSimulation_GameThread();
-						SkelCloth->MarkRenderDynamicDataDirty();
+						LiveSkelCloth->TickClothing(SafeDt, LiveSkelCloth->ClothTickFunction);
+						LiveSkelCloth->WaitForExistingParallelClothSimulation_GameThread();
+						if (!WeakClothComp.IsValid()) break;
+						LiveSkelCloth->MarkRenderDynamicDataDirty();
 					}
 					else
 					{
-						ClothComponent->TickComponent(SafeDt, LEVELTICK_All, nullptr);
-						ClothComponent->MarkRenderDynamicDataDirty();
+						if (!IsGlobalClothPhysicsEnabled() || IsChaosClothCompSimDisabled(LiveCloth))
+						{
+							bMissingOrDisabledSkelClothSim = true;
+							break;
+						}
+						LiveCloth->TickComponent(SafeDt, LEVELTICK_All, nullptr);
+						if (!WeakClothComp.IsValid()) break;
+						LiveCloth->MarkRenderDynamicDataDirty();
 					}
 					++ExecutedSubsteps;
-					ClothWorld->SendAllEndOfFrameUpdates();
+					if (WeakClothWorld.IsValid())
+					{
+						LiveWorld->SendAllEndOfFrameUpdates();
+					}
 				}
-				if (!SkelCloth && ExecutedSubsteps > 0)
+				if (SkelCloth == nullptr && ExecutedSubsteps > 0 && WeakClothComp.IsValid() && WeakClothWorld.IsValid())
 				{
-					ClothComponent->TickComponent(0.0f, LEVELTICK_All, nullptr);
-					ClothWorld->SendAllEndOfFrameUpdates();
+					WeakClothComp->TickComponent(0.0f, LEVELTICK_All, nullptr);
+					if (WeakClothWorld.IsValid())
+					{
+						WeakClothWorld->SendAllEndOfFrameUpdates();
+					}
 				}
 				FlushRenderingCommands();
 				Report.SimulatedSubsteps = ExecutedSubsteps;
 			}
 		}
 
+		if (!WeakBodyComp.IsValid() || !WeakClothComp.IsValid())
+		{
+			Report.bPassed = false;
+			Report.FailureCode = TEXT("GARMENT_NO_EVALUATED_GEOMETRY");
+			Report.SummaryLog = TEXT("[AgentDataOptics — ClothSettle] Failed: BodyComponent or ClothComponent was destroyed during cloth simulation.");
+			return Report;
+		}
+
 		// Re-prepare the shared session so GPU SkinCache dispatches fresh post-settle cloth VRAM!
 		const FGarmentFitReport PostFit = GarmentFitInternal::RunGarmentFitWithSession(
 			Session,
-			BodyComponent,
-			ClothComponent,
+			WeakBodyComp.Get(),
+			WeakClothComp.Get(),
 			TEXT(""),
 			18.0f, 14.0f, 22.0f, 28.0f, -1.0f,
 			GarmentStyle,
-			OptionalAdditionalSupportComponents,
+			ResolveLiveExtraSupports(),
 			/*bPrepareSession=*/true);
 		Report.PostSimSupportClearanceP50Mm = ExtractMeanSupportP50(PostFit);
 		Report.SupportZoneClearanceDeltaMm = Report.PostSimSupportClearanceP50Mm - Report.PreSimSupportClearanceP50Mm;
 
 		float FreeDrapeDispP75Mm = 0.0f;
-		if (bHasPreDrape)
+		bool bMeasuredDrapeDelta = false;
+		if (bHasPreDrape && WeakClothComp.IsValid())
 		{
-			if (const FActualGpuMeshReadbackData* PostG = Session.GetOrReadGeometry(ClothComponent);
+			if (const FActualGpuMeshReadbackData* PostG = Session.GetOrReadGeometry(WeakClothComp.Get());
 				PostG && PostG->WorldPositions.Num() == PreClothVertCount && PostG->ActiveLOD == PreClothActiveLod)
 			{
 				double MatchedPreUpSum = 0.0;
@@ -1811,6 +1968,7 @@ namespace ADO_NS
 					Report.FreeDrapeSagDeltaMm = static_cast<float>((PreMeanUp - PostMeanUp) * 10.0);
 					DispSamplesMm.Sort();
 					FreeDrapeDispP75Mm = GarmentFitInternal::QuantileSorted(DispSamplesMm, 0.75f);
+					bMeasuredDrapeDelta = true;
 				}
 			}
 		}
@@ -1819,7 +1977,7 @@ namespace ADO_NS
 		// Woven inextensible linen skirts drape radially inward with small vertical stretch; require BOTH downward sag
 		// AND 3D P75 free-drape displacement to stay below MinExpectedFreeDrapeSagMm before flagging frozen cloth!
 		Report.bDetectedFrozenRigidCloth = bMissingOrDisabledSkelClothSim ||
-			(Report.SimulatedSubsteps > 0 && bHasPreDrape &&
+			(Report.SimulatedSubsteps > 0 && bMeasuredDrapeDelta &&
 			 Report.FreeDrapeSagDeltaMm < MinExpectedFreeDrapeSagMm &&
 			 FreeDrapeDispP75Mm < MinExpectedFreeDrapeSagMm);
 

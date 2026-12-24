@@ -110,7 +110,7 @@ namespace ADO_NS
 
 			// CPU-vs-GPU divergence comparison (bone-only vs full CPU skinning + MorphTargets)
 			const FSkeletalMeshRenderData* SkelRD = TargetSkinned ? TargetSkinned->GetSkeletalMeshRenderData() : nullptr;
-			if (TargetSkinned && SkelRD && SkelRD->LODRenderData.IsValidIndex(TargetGpu.ActiveLOD))
+			if (TargetSkinned && TargetGpu.bVerticesInRenderOrder && SkelRD && SkelRD->LODRenderData.IsValidIndex(TargetGpu.ActiveLOD))
 			{
 				const FSkeletalMeshLODRenderData& LODData = SkelRD->LODRenderData[TargetGpu.ActiveLOD];
 				const FPositionVertexBuffer& PosVB = LODData.StaticVertexBuffers.PositionVertexBuffer;
@@ -124,7 +124,11 @@ namespace ADO_NS
 					TArray<FMatrix44f> RefToLocals;
 					TargetSkinned->GetCurrentRefToLocalMatrices(RefToLocals, TargetGpu.ActiveLOD);
 					TArray<FVector3f> CpuBoneLocalPos;
-					if (RefToLocals.Num() > 0)
+					const bool bLeaderMapValidForComputeSkinned =
+						!TargetSkinned->LeaderPoseComponent.IsValid() ||
+						(TargetSkinned->GetSkinnedAsset() != nullptr &&
+						 TargetSkinned->GetLeaderBoneMap().Num() == TargetSkinned->GetSkinnedAsset()->GetRefSkeleton().GetNum());
+					if (RefToLocals.Num() > 0 && bLeaderMapValidForComputeSkinned)
 					{
 						USkinnedMeshComponent::ComputeSkinnedPositions(TargetSkinned, CpuBoneLocalPos, RefToLocals, LODData, *SWBuf);
 					}
@@ -1111,28 +1115,36 @@ namespace ADO_NS
 		FVector SideDir = FVector::ZeroVector;
 		if (FrontDir.IsNearlyZero())
 		{
-			if (USkeletalMeshComponent* SkelC = Cast<USkeletalMeshComponent>(TargetComponent))
+			if (const USkinnedMeshComponent* SkinnedC = Cast<USkinnedMeshComponent>(TargetComponent))
 			{
-				const int32 LIdx = SkelC->GetBoneIndex(TEXT("clavicle_l"));
-				const int32 RIdx = SkelC->GetBoneIndex(TEXT("clavicle_r"));
-				if (LIdx != INDEX_NONE && RIdx != INDEX_NONE)
+				FVector ClavL = FVector::ZeroVector, ClavR = FVector::ZeroVector;
+				if (TryGetValidBoneWorldLocation(SkinnedC, FName(TEXT("clavicle_l")), ClavL, /*bAllowRefPoseFallback=*/true) &&
+					TryGetValidBoneWorldLocation(SkinnedC, FName(TEXT("clavicle_r")), ClavR, /*bAllowRefPoseFallback=*/true))
 				{
-					FVector Lat = SkelC->GetBoneLocation(TEXT("clavicle_l"), EBoneSpaces::WorldSpace)
-						- SkelC->GetBoneLocation(TEXT("clavicle_r"), EBoneSpaces::WorldSpace);
+					FVector Lat = ClavL - ClavR;
 					Lat.Z = 0.0;
 					if (Lat.Normalize())
 					{
+						const FTransform CompXf = SkinnedC->GetComponentTransform();
+						const FVector WorldX = CompXf.TransformVector(FVector::ForwardVector);
+						const FVector WorldY = CompXf.TransformVector(FVector::RightVector);
+						const double HorizDet = WorldX.X * WorldY.Y - WorldX.Y * WorldY.X;
+						const double HandedSign = (HorizDet < -1.0e-6) ? -1.0 : 1.0;
 						SideDir = Lat;
-						FrontDir = FVector::CrossProduct(FVector::UpVector, SideDir).GetSafeNormal();
+						FrontDir = (FVector::CrossProduct(FVector::UpVector, SideDir) * HandedSign).GetSafeNormal();
 					}
 				}
 			}
 		}
 		if (FrontDir.IsNearlyZero())
 		{
-			const FQuat Rot = TargetComponent->GetComponentQuat();
-			FrontDir = Rot.RotateVector(FVector::RightVector).GetSafeNormal();
-			SideDir = Rot.RotateVector(FVector::ForwardVector).GetSafeNormal();
+			const FTransform CompXf = TargetComponent->GetComponentTransform();
+			FVector FwdH = CompXf.TransformVector(FVector::RightVector);
+			FwdH.Z = 0.0;
+			FVector SideH = CompXf.TransformVector(FVector::ForwardVector);
+			SideH.Z = 0.0;
+			FrontDir = FwdH.Normalize() ? FwdH : TargetComponent->GetComponentQuat().RotateVector(FVector::RightVector).GetSafeNormal();
+			SideDir = SideH.Normalize() ? SideH : TargetComponent->GetComponentQuat().RotateVector(FVector::ForwardVector).GetSafeNormal();
 		}
 		if (SideDir.IsNearlyZero())
 		{
@@ -1311,6 +1323,18 @@ namespace ADO_NS
 
 		USkeletalMeshComponent* AnimDriver = OptionalRetargetDriverResolver(TargetComponent, AnimationAsset);
 		if (!AnimDriver) AnimDriver = TargetComponent;
+		// Direct/vendored callers without a custom resolver still need LeaderPoseComponent resolution when
+		// TargetComponent is a modular follower (e.g. outfit/Face following Body).
+		if (AnimDriver == TargetComponent)
+		{
+			if (USkeletalMeshComponent* LeaderSkel = Cast<USkeletalMeshComponent>(TargetComponent->LeaderPoseComponent.Get()))
+			{
+				if (LeaderSkel->GetSkeletalMeshAsset() != nullptr)
+				{
+					AnimDriver = LeaderSkel;
+				}
+			}
+		}
 		FGCObjectScopeGuard AnimDriverGuard(AnimDriver);
 		TWeakObjectPtr<USkeletalMeshComponent> WeakAnimDriver(AnimDriver);
 		TWeakObjectPtr<USkeletalMeshComponent> WeakTargetComponent(TargetComponent);
@@ -1324,7 +1348,7 @@ namespace ADO_NS
 			for (USkinnedMeshComponent* Skinned : AllSkinned)
 			{
 				if (!Skinned || Skinned == TargetComponent || Skinned == AnimDriver || Skinned->ComponentHasTag(TEXT("PP_Internal_IKRetargetSource"))) continue;
-				if (Skinned->LeaderPoseComponent.Get() == TargetComponent)
+				if (Skinned->LeaderPoseComponent.Get() == TargetComponent || Skinned->LeaderPoseComponent.Get() == AnimDriver)
 				{
 					FollowerSkinnedComps.Add(Skinned);
 				}
@@ -1337,6 +1361,8 @@ namespace ADO_NS
 
 		const EAnimationMode::Type PrevAnimMode = AnimDriver->GetAnimationMode();
 		const FSingleAnimationPlayData PrevAnimData = AnimDriver->AnimationData;
+		const bool bPrevDriverEnableAnim = AnimDriver->bEnableAnimation;
+		const bool bPrevTargetEnableAnim = TargetComponent->bEnableAnimation;
 		const bool bPrevDriverUpdateInEditor = AnimDriver->GetUpdateAnimationInEditor();
 		const bool bPrevTargetUpdateInEditor = TargetComponent->GetUpdateAnimationInEditor();
 		const bool bPrevTargetClothInEditor = TargetComponent->GetUpdateClothInEditor();
@@ -1424,6 +1450,7 @@ namespace ADO_NS
 				Driver->FinalizeBoneTransform();
 				Driver->MarkRenderTransformDirty();
 				Driver->MarkRenderDynamicDataDirty();
+				Driver->bEnableAnimation = bPrevDriverEnableAnim;
 			}
 			if (Target)
 			{
@@ -1437,6 +1464,7 @@ namespace ADO_NS
 					Target->FinalizeBoneTransform();
 					Target->MarkRenderTransformDirty();
 					Target->MarkRenderDynamicDataDirty();
+					Target->bEnableAnimation = bPrevTargetEnableAnim;
 				}
 				Target->SetUpdateClothInEditor(bPrevTargetClothInEditor);
 				Target->VisibilityBasedAnimTickOption = PrevTargetVisTick;
@@ -1485,9 +1513,13 @@ namespace ADO_NS
 			}
 		};
 
+		// Synchronously enable bEnableAnimation (SetEnableAnimation(true) defers via FTSTicker on registered components;
+		// UE 5.9 SetAnimationMode/SetAnimation/SetPosition/TickAnimation/RefreshBoneTransforms all early-return when false).
+		AnimDriver->bEnableAnimation = true;
 		AnimDriver->SetUpdateAnimationInEditor(true);
 		if (AnimDriver != TargetComponent)
 		{
+			TargetComponent->bEnableAnimation = true;
 			TargetComponent->SetUpdateAnimationInEditor(true);
 		}
 		AnimDriver->SetAnimationMode(EAnimationMode::AnimationSingleNode);
@@ -1578,6 +1610,11 @@ namespace ADO_NS
 				{
 					AnimDriver->TickAnimation(SubDt, false);
 					AnimDriver->RefreshBoneTransforms(nullptr);
+					AnimDriver->RefreshFollowerComponents();
+					AnimDriver->UpdateComponentToWorld();
+					AnimDriver->FinalizeBoneTransform();
+					AnimDriver->MarkRenderTransformDirty();
+					AnimDriver->MarkRenderDynamicDataDirty();
 				}
 				TargetComponent->TickAnimation(SubDt, false);
 				TargetComponent->RefreshBoneTransforms(nullptr);
