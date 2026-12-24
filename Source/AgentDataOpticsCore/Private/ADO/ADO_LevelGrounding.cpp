@@ -10,6 +10,7 @@
 #include "Components/ChildActorComponent.h"
 #include "Components/DynamicMeshComponent.h"
 #include "Components/InstancedStaticMeshComponent.h"
+#include "Components/MeshComponent.h"
 #include "Components/PrimitiveComponent.h"
 #include "Components/ShapeComponent.h"
 #include "Components/SkinnedMeshComponent.h"
@@ -96,6 +97,65 @@ namespace ADO_NS
 			return false;
 		};
 
+		auto IsEnvironmentSurfaceName = [](const FString& RawText) -> bool
+		{
+			// Tokenize on non-alphabetic delimiters (including digits, because UE 5.9 FActorLabelUtilities::SetActorLabelUnique
+			// appends digits without separators: "Floor2", "SkySphere2") so "MainLevel_Floor", "Floor2", "Floor_01",
+			// "Ground_Plane", and "SM_SkySphere" are excluded while props like "Background_Rock", "FloorLamp2", and
+			// "Skybridge_Prop" are NOT skipped by blind substring matching.
+			FString Token;
+			auto CheckToken = [&]() -> bool
+			{
+				if (Token.IsEmpty()) return false;
+				const bool bMatch =
+					Token == TEXT("floor") || Token == TEXT("ground") || Token == TEXT("sky") ||
+					Token == TEXT("floorslab") || Token == TEXT("floorplane") || Token == TEXT("groundplane") ||
+					Token == TEXT("skysphere") || Token == TEXT("skydome") ||
+					Token == TEXT("terrain") || Token == TEXT("landscape") || Token == TEXT("backdrop");
+				Token.Reset();
+				return bMatch;
+			};
+			for (TCHAR Ch : RawText)
+			{
+				if (FChar::IsAlpha(Ch))
+				{
+					Token.AppendChar(FChar::ToLower(Ch));
+				}
+				else if (CheckToken())
+				{
+					return true;
+				}
+			}
+			return CheckToken();
+		};
+
+		auto IsMeshPrimWithValidAsset = [](const UPrimitiveComponent* P) -> bool
+		{
+			if (const UStaticMeshComponent* SMC = Cast<UStaticMeshComponent>(P))
+			{
+				return SMC->GetStaticMesh() != nullptr;
+			}
+			if (const USkinnedMeshComponent* SkC = Cast<USkinnedMeshComponent>(P))
+			{
+				return SkC->GetSkinnedAsset() != nullptr;
+			}
+			if (const UDynamicMeshComponent* DMC = Cast<UDynamicMeshComponent>(P))
+			{
+				return DMC->GetMesh() != nullptr && DMC->GetMesh()->VertexCount() > 0;
+			}
+			// Accept all other UMeshComponent subclasses (UGeometryCacheComponent, UGeometryCollectionComponent,
+			// UProceduralMeshComponent, custom user UMeshComponents) while excluding UGroomComponent (BoundExtraRadius
+			// inflation), UWidgetComponent (3D UI overlays), and UHeterogeneousVolumeComponent (volumetric fog/smoke).
+			if (Cast<UMeshComponent>(P) != nullptr)
+			{
+				const FString ClsName = P->GetClass() ? P->GetClass()->GetName() : FString();
+				return !ClsName.Contains(TEXT("GroomComponent")) &&
+					!ClsName.Contains(TEXT("WidgetComponent")) &&
+					!ClsName.Contains(TEXT("HeterogeneousVolumeComponent"));
+			}
+			return false;
+		};
+
 		TArray<AActor*> ActorsToAudit;
 		if (TargetActors.Num() > 0)
 		{
@@ -114,15 +174,12 @@ namespace ADO_NS
 			{
 				AActor* Act = *It;
 				if (IsActorHiddenForAudit(Act)) continue;
-				const FString NameL = Act->GetName().ToLower();
 				const FString ClsL = Act->GetClass()->GetName().ToLower();
+				bool bExcludedByNameOrLabel = IsEnvironmentSurfaceName(Act->GetName());
 #if WITH_EDITOR
-				const FString LabelL = Act->GetActorLabel().ToLower();
-#else
-				const FString LabelL;
+				bExcludedByNameOrLabel = bExcludedByNameOrLabel || IsEnvironmentSurfaceName(Act->GetActorLabel());
 #endif
-				if (NameL.Contains(TEXT("floor")) || NameL.Contains(TEXT("ground")) || NameL.Contains(TEXT("sky")) ||
-					LabelL.Contains(TEXT("floor")) || LabelL.Contains(TEXT("ground")) || LabelL.Contains(TEXT("sky")) ||
+				if (bExcludedByNameOrLabel ||
 					ClsL.Contains(TEXT("landscape")) || ClsL.Contains(TEXT("sky")) || ClsL.Contains(TEXT("brush")) ||
 					ClsL.Contains(TEXT("worldsettings")) || ClsL.Contains(TEXT("light")) || ClsL.Contains(TEXT("foliage")))
 				{
@@ -132,8 +189,7 @@ namespace ADO_NS
 				Act->GetComponents<UPrimitiveComponent>(Prims);
 				for (UPrimitiveComponent* P : Prims)
 				{
-					if (IsRenderableMeshPrim(P) &&
-						(Cast<UStaticMeshComponent>(P) != nullptr || Cast<UDynamicMeshComponent>(P) != nullptr || Cast<USkinnedMeshComponent>(P) != nullptr))
+					if (IsRenderableMeshPrim(P) && IsMeshPrimWithValidAsset(P))
 					{
 						ActorsToAudit.Add(Act);
 						break;
@@ -177,25 +233,6 @@ namespace ADO_NS
 					LazySupportPrims.Add(MoveTemp(Entry));
 				}
 			}
-		};
-
-		auto IsMeshPrimWithValidAsset = [](const UPrimitiveComponent* P) -> bool
-		{
-			if (const UStaticMeshComponent* SMC = Cast<UStaticMeshComponent>(P))
-			{
-				return SMC->GetStaticMesh() != nullptr;
-			}
-			if (const USkinnedMeshComponent* SkC = Cast<USkinnedMeshComponent>(P))
-			{
-				return SkC->GetSkinnedAsset() != nullptr;
-			}
-			if (const UDynamicMeshComponent* DMC = Cast<UDynamicMeshComponent>(P))
-			{
-				return DMC->GetMesh() != nullptr && DMC->GetMesh()->VertexCount() > 0;
-			}
-			// Support GeometryCollection / ProceduralMesh components without hard module link dependencies
-			const FString ClsName = P->GetClass() ? P->GetClass()->GetName() : FString();
-			return ClsName.Contains(TEXT("GeometryCollectionComponent")) || ClsName.Contains(TEXT("ProceduralMeshComponent"));
 		};
 
 		const float SafeSearchCm = FMath::Max(TraceSearchDistanceCm, 20.0f);

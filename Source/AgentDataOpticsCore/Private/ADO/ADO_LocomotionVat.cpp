@@ -154,7 +154,11 @@ namespace ADO_NS
 				// SetAnimationMode/PlayAnimation/SetPosition/TickAnimation all silently no-op in UE 5.9!).
 				SkelComp->bEnableAnimation = true;
 				SafeDuration = FMath::Max(OptionalAnimationAsset->GetPlayLength(), 0.05f);
-				ExplicitAnimEffRate = FMath::Max(FMath::Abs(OptionalAnimationAsset->RateScale) * FMath::Max(SkelComp->GlobalAnimRateScale, 1.0e-3f), 1.0e-3f);
+				// Fall back to 1.0 when RateScale is ~0 because SetPosition still scrubs 0..PlayLength;
+				// clamping 0 -> 1e-3 would stretch PlaybackTimeSec by 1000x and hide real foot skate / jumps.
+				const float AbsAssetRate = FMath::Abs(OptionalAnimationAsset->RateScale);
+				const float SafeAssetRate = (AbsAssetRate > 1.0e-3f) ? AbsAssetRate : 1.0f;
+				ExplicitAnimEffRate = SafeAssetRate * FMath::Max(SkelComp->GlobalAnimRateScale, 1.0e-3f);
 				SkelComp->SetAnimationMode(EAnimationMode::AnimationSingleNode);
 				SkelComp->PlayAnimation(OptionalAnimationAsset, false);
 			}
@@ -177,7 +181,7 @@ namespace ADO_NS
 		double FirstVatCx = 0.0;
 		double FirstVatCy = 0.0;
 		int32 PrevVatFgCount = 0;
-		int32 PrevVatMinX = 0, PrevVatMaxX = 0, PrevVatMinY = 0, PrevVatMaxY = 0;
+		double PrevVatHalfLeft = 0.0, PrevVatHalfRight = 0.0, PrevVatHalfTop = 0.0, PrevVatHalfBot = 0.0;
 		// Fix VAT capture camera once from initial bounds so bounds shifts across phases never inject fake camera motion
 		const FBox InitVatBounds = TargetComponent->Bounds.GetBox();
 		const FVector FixedVatCenter = InitVatBounds.IsValid ? InitVatBounds.GetCenter() : TargetComponent->GetComponentLocation();
@@ -487,26 +491,38 @@ namespace ADO_NS
 						}
 					}
 
-					float SilhouetteBBoxJumpMm = 0.0f;
+					const double CurCx = (CurFgCount > 0) ? (CurSumX / static_cast<double>(CurFgCount)) : 0.0;
+					const double CurCy = (CurFgCount > 0) ? (CurSumY / static_cast<double>(CurFgCount)) : 0.0;
+					const double CurHalfLeft = (CurFgCount > 0) ? FMath::Max(0.0, CurCx - static_cast<double>(CurMinX)) : 0.0;
+					const double CurHalfRight = (CurFgCount > 0) ? FMath::Max(0.0, static_cast<double>(CurMaxX) - CurCx) : 0.0;
+					const double CurHalfTop = (CurFgCount > 0) ? FMath::Max(0.0, CurCy - static_cast<double>(CurMinY)) : 0.0;
+					const double CurHalfBot = (CurFgCount > 0) ? FMath::Max(0.0, static_cast<double>(CurMaxY) - CurCy) : 0.0;
+
+					// Measure centroid-relative silhouette half-extent expansion (translation-invariant!) so
+					// normal rigid locomotion never registers as a spike, while sudden outward vertex explosions do.
+					float SilhouetteSpikeExpansionMm = 0.0f;
 					if (PrevVatFgCount > 0 && CurFgCount > 0)
 					{
-						const int32 MaxEdgeShiftPx = FMath::Max(
-							FMath::Max(FMath::Abs(CurMinX - PrevVatMinX), FMath::Abs(CurMaxX - PrevVatMaxX)),
-							FMath::Max(FMath::Abs(CurMinY - PrevVatMinY), FMath::Abs(CurMaxY - PrevVatMaxY)));
-						SilhouetteBBoxJumpMm = static_cast<float>(static_cast<double>(MaxEdgeShiftPx) * CmPerPx * 10.0);
+						const double MaxExtentExpansionPx = FMath::Max(
+							FMath::Max(CurHalfLeft - PrevVatHalfLeft, CurHalfRight - PrevVatHalfRight),
+							FMath::Max(CurHalfTop - PrevVatHalfTop, CurHalfBot - PrevVatHalfBot));
+						if (MaxExtentExpansionPx > 0.0)
+						{
+							SilhouetteSpikeExpansionMm = static_cast<float>(MaxExtentExpansionPx * CmPerPx * 10.0);
+						}
 					}
 					if (!bHasFirstVat)
 					{
 						FirstVatDepth = VatAov.DepthPixels;
 						FirstVatFgCount = CurFgCount;
-						FirstVatCx = (CurFgCount > 0) ? (CurSumX / static_cast<double>(CurFgCount)) : 0.0;
-						FirstVatCy = (CurFgCount > 0) ? (CurSumY / static_cast<double>(CurFgCount)) : 0.0;
+						FirstVatCx = CurCx;
+						FirstVatCy = CurCy;
 					}
 					PrevVatFgCount = CurFgCount;
-					PrevVatMinX = CurMinX;
-					PrevVatMaxX = CurMaxX;
-					PrevVatMinY = CurMinY;
-					PrevVatMaxY = CurMaxY;
+					PrevVatHalfLeft = CurHalfLeft;
+					PrevVatHalfRight = CurHalfRight;
+					PrevVatHalfTop = CurHalfTop;
+					PrevVatHalfBot = CurHalfBot;
 					PrevVatDepth = MoveTemp(VatAov.DepthPixels);
 
 					double CombinedDispCm = 0.0;
@@ -516,8 +532,6 @@ namespace ADO_NS
 						double PlanarDispCm = 0.0;
 						if (FirstVatFgCount > 0 && CurFgCount > 0)
 						{
-							const double CurCx = CurSumX / static_cast<double>(CurFgCount);
-							const double CurCy = CurSumY / static_cast<double>(CurFgCount);
 							const double CentroidShiftCm = FMath::Sqrt(FMath::Square(CurCx - FirstVatCx) + FMath::Square(CurCy - FirstVatCy)) * CmPerPx;
 							const double SilXorDispCm = (UnionFgCount > 0)
 								? (0.25 * (static_cast<double>(XorPxCount) / FMath::Sqrt(static_cast<double>(UnionFgCount))) * CmPerPx)
@@ -533,7 +547,14 @@ namespace ADO_NS
 						InteriorDepthJumpsMm.Sort();
 						SmoothJumpP99Mm = InteriorDepthJumpsMm[FMath::Clamp((InteriorDepthJumpsMm.Num() * 99) / 100, 0, InteriorDepthJumpsMm.Num() - 1)];
 					}
-					const float EffectiveVatJumpMm = FMath::Max3(SmoothJumpP99Mm, PeakIsolatedSpikeJumpMm, SilhouetteBBoxJumpMm);
+					// Only count centroid-relative silhouette expansion as a vertex spike when it is a sharp outlier
+					// relative to smooth interior motion (avoids false positives on broad normal pose turns/swings).
+					const float NormalizedSmoothMm = SmoothJumpP99Mm * LocalFrameNorm;
+					const float NormalizedExpansionMm = SilhouetteSpikeExpansionMm * LocalFrameNorm;
+					const float OutlierExpansionMm = (NormalizedExpansionMm > FMath::Max(120.0f, NormalizedSmoothMm * 3.0f))
+						? SilhouetteSpikeExpansionMm
+						: 0.0f;
+					const float EffectiveVatJumpMm = FMath::Max3(SmoothJumpP99Mm, PeakIsolatedSpikeJumpMm, OutlierExpansionMm);
 
 					FLocomotionPhaseSample Sample;
 					Sample.TimeSec = PlaybackTimeSec;

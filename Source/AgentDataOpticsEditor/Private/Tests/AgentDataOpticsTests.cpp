@@ -4991,7 +4991,8 @@ bool FADOStarshipTroopersWaveBRegressionsTest::RunTest(const FString& Parameters
 		TestTrue(FString::Printf(TEXT("Floating gap > 400 mm (actual=%.1f mm)"), FloatRep.WorstFloatingGapMm),
 			FloatRep.WorstFloatingGapMm > 400.0f);
 
-		// Auto-discovery excludes OFPA/Editor-labeled "Floor" actor whose internal UObject name has no "floor"
+		// Auto-discovery excludes OFPA/Editor-labeled "MainLevel_Floor" while STILL auditing normal props
+		// whose labels merely contain "ground"/"floor" as substrings ("Background_Rock", "FloorLamp").
 #if WITH_EDITOR
 		AActor* LabeledFloorActor = GroundWorld->SpawnActor<AActor>();
 		LabeledFloorActor->SetActorLabel(TEXT("MainLevel_Floor"));
@@ -5001,17 +5002,47 @@ bool FADOStarshipTroopersWaveBRegressionsTest::RunTest(const FString& Parameters
 		LabeledFloorActor->SetActorLocation(FVector(0.0, 5000.0, -500.0));
 		LabeledFloorSmc->RegisterComponent();
 
+		AActor* NumberedFloorActor = GroundWorld->SpawnActor<AActor>();
+		NumberedFloorActor->SetActorLabel(TEXT("Floor2"));
+		UStaticMeshComponent* NumberedFloorSmc = NewObject<UStaticMeshComponent>(NumberedFloorActor, TEXT("PlaneMesh2"));
+		NumberedFloorSmc->SetStaticMesh(CubeMesh);
+		NumberedFloorActor->SetRootComponent(NumberedFloorSmc);
+		NumberedFloorActor->SetActorLocation(FVector(0.0, 6000.0, -500.0));
+		NumberedFloorSmc->RegisterComponent();
+
+		AActor* BackgroundRockActor = GroundWorld->SpawnActor<AActor>();
+		BackgroundRockActor->SetActorLabel(TEXT("Background_Rock"));
+		UStaticMeshComponent* BgRockSmc = NewObject<UStaticMeshComponent>(BackgroundRockActor, TEXT("RockMesh"));
+		BgRockSmc->SetStaticMesh(CubeMesh);
+		BackgroundRockActor->SetRootComponent(BgRockSmc);
+		BackgroundRockActor->SetActorLocation(FVector(50.0, 50.0, 50.0));
+		BgRockSmc->RegisterComponent();
+
+		AActor* FloorLampActor = GroundWorld->SpawnActor<AActor>();
+		FloorLampActor->SetActorLabel(TEXT("FloorLamp2"));
+		UStaticMeshComponent* LampSmc = NewObject<UStaticMeshComponent>(FloorLampActor, TEXT("LampMesh"));
+		LampSmc->SetStaticMesh(CubeMesh);
+		FloorLampActor->SetRootComponent(LampSmc);
+		FloorLampActor->SetActorLocation(FVector(-50.0, 50.0, 50.0));
+		LampSmc->RegisterComponent();
+
 		const FADOLevelGroundingReport AutoRep = Sub->RunLevelGroundingDataOptics(
 			{}, 15.0f, 25.0f, 200.0f, TEXT(""), GroundWorld);
 		bool bAuditedLabeledFloor = false;
+		bool bAuditedNumberedFloor = false;
+		bool bAuditedBgRock = false;
+		bool bAuditedFloorLamp = false;
 		for (const FADOLevelGroundedActorMetric& M : AutoRep.ActorMetrics)
 		{
-			if (M.ActorName == LabeledFloorActor->GetName())
-			{
-				bAuditedLabeledFloor = true;
-			}
+			if (M.ActorName == LabeledFloorActor->GetName()) bAuditedLabeledFloor = true;
+			if (M.ActorName == NumberedFloorActor->GetName()) bAuditedNumberedFloor = true;
+			if (M.ActorName == BackgroundRockActor->GetName()) bAuditedBgRock = true;
+			if (M.ActorName == FloorLampActor->GetName()) bAuditedFloorLamp = true;
 		}
 		TestFalse(TEXT("Auto-discovery excludes Editor-labeled 'MainLevel_Floor' actor"), bAuditedLabeledFloor);
+		TestFalse(TEXT("Auto-discovery excludes UE-duplicated 'Floor2' actor"), bAuditedNumberedFloor);
+		TestTrue(TEXT("Auto-discovery still audits 'Background_Rock' prop"), bAuditedBgRock);
+		TestTrue(TEXT("Auto-discovery still audits 'FloorLamp2' prop"), bAuditedFloorLamp);
 #endif
 	}
 
@@ -5088,6 +5119,14 @@ bool FADOStarshipTroopersWaveBRegressionsTest::RunTest(const FString& Parameters
 		TestTrue(FString::Printf(TEXT("RateScale=2.0 doubles foot slide to ~60 cm/s & flags FOOT_SKATE_SLIP (actual=%.1f, %s)"),
 			Rate2Rep.PeakFootSlideCmPerSec, *Rate2Rep.SummaryLog),
 			Rate2Rep.bDetectedFootSkate && Rate2Rep.PeakFootSlideCmPerSec >= 50.0f);
+
+		// RateScale == 0.0f must fall back to 1.0x scrub speed (not 1e-3 -> 1000x stretched time suppressing foot slide!)
+		SlideAnim->RateScale = 0.0f;
+		const FADOLocomotionVatReport Rate0Rep = Sub->RunLocomotionVatDataOptics(
+			FollowerComp, SlideAnim.Get(), 8, 1.0f, 2.0f, 250.0f, 45.0f);
+		TestTrue(FString::Printf(TEXT("RateScale=0.0 falls back to 1.0x scrub speed (~30 cm/s, not suppressed to ~0.03 cm/s; actual=%.1f)"),
+			Rate0Rep.PeakFootSlideCmPerSec),
+			Rate0Rep.PeakFootSlideCmPerSec >= 24.0f && Rate0Rep.PeakFootSlideCmPerSec <= 36.0f);
 	}
 
 	// 7. DeformationDiff: reindexed same-vertex-count identical meshes must use BaseCloud (0 mm, PASS), not blind 1:1 pairing!
