@@ -143,15 +143,37 @@ namespace ADO_NS
 			{
 				return DMC->GetMesh() != nullptr && DMC->GetMesh()->VertexCount() > 0;
 			}
-			// Accept all other UMeshComponent subclasses (UGeometryCacheComponent, UGeometryCollectionComponent,
-			// UProceduralMeshComponent, custom user UMeshComponents) while excluding UGroomComponent (BoundExtraRadius
-			// inflation), UWidgetComponent (3D UI overlays), and UHeterogeneousVolumeComponent (volumetric fog/smoke).
+			// Accept solid UMeshComponent subclasses (UGeometryCacheComponent, UGeometryCollectionComponent,
+			// UProceduralMeshComponent, custom user UMeshComponents) while excluding non-groundable visual/FX
+			// UMeshComponents (Groom, 3D Widget, HeterogeneousVolume, hanging Cable, and Paper2D sprites).
 			if (Cast<UMeshComponent>(P) != nullptr)
 			{
 				const FString ClsName = P->GetClass() ? P->GetClass()->GetName() : FString();
 				return !ClsName.Contains(TEXT("GroomComponent")) &&
 					!ClsName.Contains(TEXT("WidgetComponent")) &&
-					!ClsName.Contains(TEXT("HeterogeneousVolumeComponent"));
+					!ClsName.Contains(TEXT("HeterogeneousVolumeComponent")) &&
+					!ClsName.Contains(TEXT("CableComponent")) &&
+					!ClsName.Contains(TEXT("PaperSpriteComponent")) &&
+					!ClsName.Contains(TEXT("PaperFlipbookComponent")) &&
+					!ClsName.Contains(TEXT("PaperTileMapComponent"));
+			}
+			return false;
+		};
+
+		auto IsAutoDiscoverablePropPrim = [&](const UPrimitiveComponent* P) -> bool
+		{
+			if (!IsRenderableMeshPrim(P)) return false;
+			if (const UStaticMeshComponent* SMC = Cast<UStaticMeshComponent>(P))
+			{
+				return SMC->GetStaticMesh() != nullptr;
+			}
+			if (const USkinnedMeshComponent* SkC = Cast<USkinnedMeshComponent>(P))
+			{
+				return SkC->GetSkinnedAsset() != nullptr;
+			}
+			if (const UDynamicMeshComponent* DMC = Cast<UDynamicMeshComponent>(P))
+			{
+				return DMC->GetMesh() != nullptr && DMC->GetMesh()->VertexCount() > 0;
 			}
 			return false;
 		};
@@ -189,7 +211,7 @@ namespace ADO_NS
 				Act->GetComponents<UPrimitiveComponent>(Prims);
 				for (UPrimitiveComponent* P : Prims)
 				{
-					if (IsRenderableMeshPrim(P) && IsMeshPrimWithValidAsset(P))
+					if (IsAutoDiscoverablePropPrim(P))
 					{
 						ActorsToAudit.Add(Act);
 						break;
