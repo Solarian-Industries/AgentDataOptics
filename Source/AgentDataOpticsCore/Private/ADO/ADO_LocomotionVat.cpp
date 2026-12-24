@@ -306,11 +306,22 @@ namespace ADO_NS
 			Report.bUsedSkeletalFootBones = (LeftFootBone != NAME_None || RightFootBone != NAME_None);
 		}
 
-		// Facing-axis-invariant 2-means spatial foot clustering in XY (works for +X/+Y/-Y/arbitrary-yaw rigs & VAT meshes)
-		auto ExtractTwoFootClusters = [](const TArray<FVector>& LowPts, FVector& OutA, bool& bOutHasA, FVector& OutB, bool& bOutHasB)
+		// Facing-axis-invariant 2-means spatial foot clustering in XY (works for +X/+Y/-Y/arbitrary-yaw rigs & VAT meshes).
+		// Optionally outputs the local indices assigned to Cluster A / Cluster B so constant-topology meshes can
+		// evaluate exact vertex-to-vertex ground contact across phases with zero handover ambiguity.
+		auto ExtractTwoFootClusters = [](
+			const TArray<FVector>& LowPts,
+			FVector& OutA,
+			bool& bOutHasA,
+			FVector& OutB,
+			bool& bOutHasB,
+			TArray<int32>* OutLocalIdxA = nullptr,
+			TArray<int32>* OutLocalIdxB = nullptr)
 		{
 			bOutHasA = false;
 			bOutHasB = false;
+			if (OutLocalIdxA) OutLocalIdxA->Reset();
+			if (OutLocalIdxB) OutLocalIdxB->Reset();
 			if (LowPts.IsEmpty()) return;
 
 			FVector Centroid = FVector::ZeroVector;
@@ -341,6 +352,11 @@ namespace ADO_NS
 			{
 				OutA = Centroid;
 				bOutHasA = true;
+				if (OutLocalIdxA)
+				{
+					OutLocalIdxA->Reserve(LowPts.Num());
+					for (int32 i = 0; i < LowPts.Num(); ++i) OutLocalIdxA->Add(i);
+				}
 				return;
 			}
 
@@ -352,12 +368,29 @@ namespace ADO_NS
 				FVector SumA = FVector::ZeroVector, SumB = FVector::ZeroVector;
 				CountA = 0;
 				CountB = 0;
-				for (const FVector& P : LowPts)
+				const bool bRecordMembers = (Iter == 2) && (OutLocalIdxA != nullptr || OutLocalIdxB != nullptr);
+				if (bRecordMembers)
 				{
+					if (OutLocalIdxA) OutLocalIdxA->Reset();
+					if (OutLocalIdxB) OutLocalIdxB->Reset();
+				}
+				for (int32 i = 0; i < LowPts.Num(); ++i)
+				{
+					const FVector& P = LowPts[i];
 					const double DA2 = FMath::Square(P.X - CA.X) + FMath::Square(P.Y - CA.Y);
 					const double DB2 = FMath::Square(P.X - CB.X) + FMath::Square(P.Y - CB.Y);
-					if (DA2 <= DB2) { SumA += P; ++CountA; }
-					else { SumB += P; ++CountB; }
+					if (DA2 <= DB2)
+					{
+						SumA += P;
+						++CountA;
+						if (bRecordMembers && OutLocalIdxA) OutLocalIdxA->Add(i);
+					}
+					else
+					{
+						SumB += P;
+						++CountB;
+						if (bRecordMembers && OutLocalIdxB) OutLocalIdxB->Add(i);
+					}
 				}
 				if (CountA > 0) CA = SumA / static_cast<double>(CountA);
 				if (CountB > 0) CB = SumB / static_cast<double>(CountB);
@@ -372,9 +405,16 @@ namespace ADO_NS
 			bool bHasLeft = false;
 			FVector RightPos = FVector::ZeroVector;
 			bool bHasRight = false;
+			FVector PrevLeftExactPos = FVector::ZeroVector;
+			bool bHasPrevLeftExact = false;
+			FVector PrevRightExactPos = FVector::ZeroVector;
+			bool bHasPrevRightExact = false;
 			FVector2D PelvisXY = FVector2D::ZeroVector;
 			bool bHasPelvis = false;
 		};
+		FTransform PrevPhaseRootMotionOrig = FTransform::Identity;
+		FTransform PrevPhaseRootMotionNew = FTransform::Identity;
+		bool bPrevPhaseAppliedRootMotion = false;
 		FName PelvisBone = NAME_None;
 		if (SkelComp)
 		{
@@ -547,6 +587,8 @@ namespace ADO_NS
 					int32 CurFgCount = 0;
 					double CurSumX = 0.0;
 					double CurSumY = 0.0;
+					double CurWorldSumX = 0.0;
+					double CurWorldSumY = 0.0;
 					int32 CurMinX = VW, CurMaxX = -1, CurMinY = VH, CurMaxY = -1;
 					double CurMinWorldZ = 1e12;
 					int32 XorPxCount = 0;
@@ -575,6 +617,8 @@ namespace ADO_NS
 								CurMinY = FMath::Min(CurMinY, y);
 								CurMaxY = FMath::Max(CurMaxY, y);
 								const FVector WP = UnprojectVatPixel(x, y, D);
+								CurWorldSumX += WP.X;
+								CurWorldSumY += WP.Y;
 								CurMinWorldZ = FMath::Min(CurMinWorldZ, WP.Z);
 							}
 							if (bHasFirstVat)
@@ -641,6 +685,12 @@ namespace ADO_NS
 					FFootPairPhase VatFP;
 					if (CurFgCount > 0 && CurMinWorldZ < 1e11)
 					{
+						const FVector2D VatPelvis(CurWorldSumX / static_cast<double>(CurFgCount), CurWorldSumY / static_cast<double>(CurFgCount));
+						if (FMath::IsFinite(VatPelvis.X) && FMath::IsFinite(VatPelvis.Y))
+						{
+							VatFP.PelvisXY = VatPelvis;
+							VatFP.bHasPelvis = true;
+						}
 						TArray<FVector> VatFootPts;
 						for (int32 y = CurMinY; y <= CurMaxY; ++y)
 						{
@@ -926,8 +976,11 @@ namespace ADO_NS
 			}
 			else if (ValidVertCount > 0)
 			{
-				// Facing-axis-invariant 2-cluster spatial foot tracking on lowest-4cm footprint vertices
+				// Facing-axis-invariant 2-cluster spatial foot tracking on lowest-4cm footprint vertices,
+				// paired with exact vertex-index lookup into PrevPositions whenever mesh topology is constant
+				// so opposite-foot handovers (forward, marching, or sideways strafe) never alias across feet!
 				TArray<FVector> LowFootPts;
+				TArray<int32> LowFootVertIndices;
 				for (int32 i = 0; i < Geom.WorldPositions.Num(); ++i)
 				{
 					if (Geom.ValidSectionVertexMask.IsValidIndex(i) && !Geom.ValidSectionVertexMask[i]) continue;
@@ -936,11 +989,43 @@ namespace ADO_NS
 					if (Cur.Z <= MinZ + 4.0)
 					{
 						LowFootPts.Add(Cur);
+						LowFootVertIndices.Add(i);
 					}
 				}
 				FVector ClusterA = FVector::ZeroVector, ClusterB = FVector::ZeroVector;
 				bool bHasA = false, bHasB = false;
-				ExtractTwoFootClusters(LowFootPts, ClusterA, bHasA, ClusterB, bHasB);
+				TArray<int32> LocalIdxA, LocalIdxB;
+				ExtractTwoFootClusters(LowFootPts, ClusterA, bHasA, ClusterB, bHasB, &LocalIdxA, &LocalIdxB);
+				auto ComputePrevClusterExactPos = [&](const TArray<int32>& LocalIndices, FVector& OutPrevPos) -> bool
+				{
+					if (!bSameAsPrev || PrevPositions.Num() != Geom.WorldPositions.Num() || LocalIndices.IsEmpty())
+					{
+						return false;
+					}
+					FVector SumPrev = FVector::ZeroVector;
+					int32 CntPrev = 0;
+					for (int32 li : LocalIndices)
+					{
+						if (!LowFootVertIndices.IsValidIndex(li)) continue;
+						const int32 VIdx = LowFootVertIndices[li];
+						if (!PrevPositions.IsValidIndex(VIdx)) continue;
+						const FVector& PP = PrevPositions[VIdx];
+						if (!PP.ContainsNaN() && FMath::IsFinite(PP.X) && FMath::IsFinite(PP.Y) && FMath::IsFinite(PP.Z))
+						{
+							SumPrev += PP;
+							++CntPrev;
+						}
+					}
+					if (CntPrev <= 0) return false;
+					FVector AvgPrev = SumPrev / static_cast<double>(CntPrev);
+					if (bPrevPhaseAppliedRootMotion)
+					{
+						AvgPrev = PrevPhaseRootMotionNew.TransformPosition(PrevPhaseRootMotionOrig.InverseTransformPosition(AvgPrev));
+					}
+					if (AvgPrev.ContainsNaN()) return false;
+					OutPrevPos = AvgPrev;
+					return true;
+				};
 				if (bHasA)
 				{
 					if (bApplyPhaseRootMotion)
@@ -952,6 +1037,7 @@ namespace ADO_NS
 						FP.LeftPos = ClusterA;
 						FP.bHasLeft = true;
 						GlobalFloorRefZ = FMath::Min(GlobalFloorRefZ, FP.LeftPos.Z);
+						FP.bHasPrevLeftExact = ComputePrevClusterExactPos(LocalIdxA, FP.PrevLeftExactPos);
 					}
 				}
 				if (bHasB)
@@ -965,6 +1051,7 @@ namespace ADO_NS
 						FP.RightPos = ClusterB;
 						FP.bHasRight = true;
 						GlobalFloorRefZ = FMath::Min(GlobalFloorRefZ, FP.RightPos.Z);
+						FP.bHasPrevRightExact = ComputePrevClusterExactPos(LocalIdxB, FP.PrevRightExactPos);
 					}
 				}
 			}
@@ -985,6 +1072,9 @@ namespace ADO_NS
 			Report.PhaseSamples.Add(Sample);
 
 			PrevPositions = MoveTemp(Geom.WorldPositions);
+			PrevPhaseRootMotionOrig = RootMotionOrigCompToWorld;
+			PrevPhaseRootMotionNew = RootMotionNewCompToWorld;
+			bPrevPhaseAppliedRootMotion = bApplyPhaseRootMotion;
 			PrevValidTimeSec = PlaybackTimeSec;
 		}
 
@@ -1052,6 +1142,24 @@ namespace ADO_NS
 				if (PrevFP.bHasRight && CurFP.bHasRight && PrevFP.RightPos.Z <= PlantBandZ && CurFP.RightPos.Z <= PlantBandZ)
 				{
 					const FVector2D V = (FVector2D(CurFP.RightPos.X, CurFP.RightPos.Y) - FVector2D(PrevFP.RightPos.X, PrevFP.RightPos.Y)) * InvDt;
+					PlantedIntervals.Add({ p, V });
+				}
+			}
+			else if (CurFP.bHasPrevLeftExact || CurFP.bHasPrevRightExact)
+			{
+				// Constant-topology unlabeled mesh/custom-rig mode: track the exact same footprint vertex indices
+				// back to phase p-1. Opposite-foot handovers (forward, marching, or sideways strafe) naturally have
+				// PrevExactPos.Z > PlantBandZ (that foot was lifted at p-1), while same-foot skating is measured exactly!
+				if (CurFP.bHasLeft && CurFP.bHasPrevLeftExact &&
+					CurFP.LeftPos.Z <= PlantBandZ && CurFP.PrevLeftExactPos.Z <= PlantBandZ)
+				{
+					const FVector2D V = (FVector2D(CurFP.LeftPos.X, CurFP.LeftPos.Y) - FVector2D(CurFP.PrevLeftExactPos.X, CurFP.PrevLeftExactPos.Y)) * InvDt;
+					PlantedIntervals.Add({ p, V });
+				}
+				if (CurFP.bHasRight && CurFP.bHasPrevRightExact &&
+					CurFP.RightPos.Z <= PlantBandZ && CurFP.PrevRightExactPos.Z <= PlantBandZ)
+				{
+					const FVector2D V = (FVector2D(CurFP.RightPos.X, CurFP.RightPos.Y) - FVector2D(CurFP.PrevRightExactPos.X, CurFP.PrevRightExactPos.Y)) * InvDt;
 					PlantedIntervals.Add({ p, V });
 				}
 			}
@@ -1225,9 +1333,12 @@ namespace ADO_NS
 								else if (bHasPrevTrackRelStep[PrevTrack] &&
 									FVector2D::DotProduct(RelStep, PrevTrackRelStep[PrevTrack]) < 0.0)
 								{
-									// Case 2 (Striding Left<->Right handover): reverses prior backward stance sweep
-									// (toe-off -> heel-strike) AND shifts laterally perpendicular to the stride axis
-									// onto OtherTrack's side (preventing same-foot forward/backward skate oscillations).
+									// Case 2 (Striding / Strafing Left<->Right handover): reverses prior backward stance sweep
+									// (toe-off -> heel-strike). On forward/backward gaits (LatSep >= 6 cm), require lateral
+									// shift onto OtherTrack's side (rejecting same-foot forward/backward skate oscillations).
+									// On sideways strafing gaits where both feet are collinear along StrideDir (LatSep < 6 cm),
+									// detect a clean single-frame jump across the pelvis from trailing toe-off (+StrideDir)
+									// to leading heel-strike (-StrideDir).
 									const FVector2D StrideDir = PrevTrackRelStep[PrevTrack].GetSafeNormal();
 									if (!StrideDir.IsNearlyZero())
 									{
@@ -1236,9 +1347,21 @@ namespace ADO_NS
 										const double OtherLat = FVector2D::DotProduct(TrackRelXY[OtherTrack], LatDir);
 										const double CurLat = FVector2D::DotProduct(CurRel, LatDir);
 										const double LatSep = FMath::Abs(OtherLat - PrevLat);
-										if (LatSep >= 6.0 && FMath::Abs(CurLat - OtherLat) <= 0.45 * LatSep)
+										if (LatSep >= 6.0)
 										{
-											bHandoverDetected = true;
+											if (FMath::Abs(CurLat - OtherLat) <= 0.45 * LatSep)
+											{
+												bHandoverDetected = true;
+											}
+										}
+										else
+										{
+											const double PrevAlong = FVector2D::DotProduct(PrevRel, StrideDir);
+											const double CurAlong = FVector2D::DotProduct(CurRel, StrideDir);
+											if (PrevAlong > 4.0 && CurAlong < -4.0)
+											{
+												bHandoverDetected = true;
+											}
 										}
 									}
 								}
