@@ -1161,6 +1161,7 @@ namespace ADO_NS
 		FVector2D TrackRelXY[2] = { FVector2D::ZeroVector, FVector2D::ZeroVector };
 		FVector2D TrackStrikeRelXY[2] = { FVector2D::ZeroVector, FVector2D::ZeroVector };
 		FVector2D PrevTrackRelVel[2] = { FVector2D::ZeroVector, FVector2D::ZeroVector };
+		double TrackStanceDurationSec[2] = { 0.0, 0.0 };
 		bool bTrackValid[2] = { false, false };
 		bool bTrackRelValid[2] = { false, false };
 		bool bTrackStrikeRelValid[2] = { false, false };
@@ -1261,7 +1262,7 @@ namespace ADO_NS
 							PrevTrackRelVel[TIdx] = (NewRel - TrackRelXY[TIdx]) * InvDt;
 							bHasPrevTrackRelVel[TIdx] = true;
 						}
-						else if (!bRecordRelStepFromPrev)
+						else
 						{
 							PrevTrackRelVel[TIdx] = FVector2D::ZeroVector;
 							bHasPrevTrackRelVel[TIdx] = false;
@@ -1272,12 +1273,20 @@ namespace ADO_NS
 						{
 							TrackStrikeRelXY[TIdx] = NewRel;
 							bTrackStrikeRelValid[TIdx] = true;
+							TrackStanceDurationSec[TIdx] = 0.0;
+						}
+						else if (bRecordRelStepFromPrev)
+						{
+							TrackStanceDurationSec[TIdx] += static_cast<double>(PhaseDt);
 						}
 					}
 					else
 					{
+						bTrackRelValid[TIdx] = false;
+						bTrackStrikeRelValid[TIdx] = false;
 						PrevTrackRelVel[TIdx] = FVector2D::ZeroVector;
 						bHasPrevTrackRelVel[TIdx] = false;
+						TrackStanceDurationSec[TIdx] = 0.0;
 					}
 				};
 
@@ -1345,8 +1354,14 @@ namespace ADO_NS
 							bTrackRelValid[1] = true;
 							bTrackStrikeRelValid[1] = true;
 						}
+						else
+						{
+							bTrackRelValid[1] = false;
+							bTrackStrikeRelValid[1] = false;
+						}
 						PrevTrackRelVel[1] = FVector2D::ZeroVector;
 						bHasPrevTrackRelVel[1] = false;
+						TrackStanceDurationSec[1] = 0.0;
 						PrevSingleTrackIdx = 0;
 					}
 				}
@@ -1373,7 +1388,8 @@ namespace ADO_NS
 						PlantedIntervals.Add({ p, (ToXY(CurAll[BestCur]) - P0) * InvDt });
 					}
 					const int32 LandingTrack = 1 - StanceTrack;
-					UpdateTrackState(StanceTrack, ToXY(CurAll[BestCur]), /*bRecordRelStepFromPrev=*/true, /*bRecordStrikeOnset=*/false);
+					const bool bStanceLanded = (PrevAll[0].Z > PlantBandZ && CurAll[BestCur].Z <= PlantBandZ);
+					UpdateTrackState(StanceTrack, ToXY(CurAll[BestCur]), /*bRecordRelStepFromPrev=*/!bStanceLanded, /*bRecordStrikeOnset=*/bStanceLanded);
 					UpdateTrackState(LandingTrack, ToXY(CurAll[1 - BestCur]), /*bRecordRelStepFromPrev=*/false, /*bRecordStrikeOnset=*/true);
 					PrevSingleTrackIdx = INDEX_NONE;
 				}
@@ -1403,15 +1419,23 @@ namespace ADO_NS
 							const double RelSameDist = RelStep.Size();
 							const double RelOtherDist = FVector2D::Distance(TrackRelXY[OtherTrack], CurRel);
 							const double TrackSepRel = FVector2D::Distance(TrackRelXY[PrevTrack], TrackRelXY[OtherTrack]);
-							const bool bHasSignificantPrevVel = bHasPrevTrackRelVel[PrevTrack] && (PrevTrackRelVel[PrevTrack].SizeSquared() > 25.0);
-							if (bHasSignificantPrevVel)
+							// Derive stance-sweep direction from cumulative displacement since strike onset rather than a
+							// single raw finite difference: immune to sub-centimeter pixel jitter under dense NumPhases
+							// while cleanly capturing moving stances across both dense and coarse sampling.
+							FVector2D StanceDisp = FVector2D::ZeroVector;
+							double StanceDispLen = 0.0;
+							bool bHasSignificantStanceMotion = false;
+							if (bTrackStrikeRelValid[PrevTrack] && TrackStanceDurationSec[PrevTrack] > 1e-4)
 							{
-								const double PrevVelLen = PrevTrackRelVel[PrevTrack].Size();
-								if (RelSameDist > 1e-3 && PrevVelLen > 1e-3 &&
-									FVector2D::DotProduct(RelStep, PrevTrackRelVel[PrevTrack]) > 0.5 * RelSameDist * PrevVelLen)
-								{
-									bContinuingSameMotion = true;
-								}
+								StanceDisp = PrevRel - TrackStrikeRelXY[PrevTrack];
+								StanceDispLen = StanceDisp.Size();
+								const double AvgStanceSpeed = StanceDispLen / TrackStanceDurationSec[PrevTrack];
+								bHasSignificantStanceMotion = (StanceDispLen >= 4.0 && AvgStanceSpeed >= 15.0);
+							}
+							if (bHasSignificantStanceMotion && RelSameDist > 1e-3 &&
+								FVector2D::DotProduct(RelStep, StanceDisp) > 0.5 * RelSameDist * StanceDispLen)
+							{
+								bContinuingSameMotion = true;
 							}
 							if (!bContinuingSameMotion && RelSameDist > 8.0)
 							{
@@ -1421,8 +1445,8 @@ namespace ADO_NS
 								{
 									bHandoverDetected = true;
 								}
-								else if (bHasSignificantPrevVel &&
-									FVector2D::DotProduct(RelStep, PrevTrackRelVel[PrevTrack]) < 0.0)
+								else if (bHasSignificantStanceMotion &&
+									FVector2D::DotProduct(RelStep, StanceDisp) < 0.0)
 								{
 									// Case 2 (Striding / Strafing Left<->Right handover): reverses prior backward stance
 									// sweep (toe-off -> heel-strike) AND explicitly matches OtherTrack — either landing
@@ -1438,7 +1462,7 @@ namespace ADO_NS
 									}
 									else
 									{
-										const FVector2D StrideDir = PrevTrackRelVel[PrevTrack].GetSafeNormal();
+										const FVector2D StrideDir = StanceDisp / StanceDispLen;
 										if (!StrideDir.IsNearlyZero())
 										{
 											const FVector2D LatDir(-StrideDir.Y, StrideDir.X);
@@ -1468,13 +1492,16 @@ namespace ADO_NS
 						}
 						else
 						{
-							UpdateTrackState(PrevTrack, C0, /*bRecordRelStepFromPrev=*/true, /*bRecordStrikeOnset=*/false);
+							const bool bLandedSame = (PrevAll[0].Z > PlantBandZ && CurAll[0].Z <= PlantBandZ);
+							UpdateTrackState(PrevTrack, C0, /*bRecordRelStepFromPrev=*/!bLandedSame, /*bRecordStrikeOnset=*/bLandedSame);
 							PrevSingleTrackIdx = PrevTrack;
 						}
 					}
 					else
 					{
-						UpdateTrackState(0, C0, /*bRecordRelStepFromPrev=*/false, /*bRecordStrikeOnset=*/true);
+						const bool bLandedSame = (PrevAll[0].Z > PlantBandZ && CurAll[0].Z <= PlantBandZ);
+						const bool bHadTrack0 = bTrackValid[0];
+						UpdateTrackState(0, C0, /*bRecordRelStepFromPrev=*/(bHadTrack0 && !bLandedSame), /*bRecordStrikeOnset=*/(!bHadTrack0 || bLandedSame));
 						PrevSingleTrackIdx = 0;
 					}
 					if (!bOppositeFootHandover && PrevAll[0].Z <= PlantBandZ && CurAll[0].Z <= PlantBandZ)
@@ -1484,12 +1511,31 @@ namespace ADO_NS
 				}
 				else
 				{
-					// Airborne / empty cluster gap: reset single-track state so landing never aliases stale foot IDs.
+					// Airborne / empty cluster gap: invalidate all pre-gap track memory so landing never aliases
+					// stale foot IDs or synthesizes bogus jump-gap velocities, then seed any landing cluster(s).
 					PrevSingleTrackIdx = INDEX_NONE;
+					bTrackValid[0] = false;
+					bTrackValid[1] = false;
+					bTrackRelValid[0] = false;
+					bTrackRelValid[1] = false;
+					bTrackStrikeRelValid[0] = false;
+					bTrackStrikeRelValid[1] = false;
 					PrevTrackRelVel[0] = FVector2D::ZeroVector;
 					PrevTrackRelVel[1] = FVector2D::ZeroVector;
 					bHasPrevTrackRelVel[0] = false;
 					bHasPrevTrackRelVel[1] = false;
+					TrackStanceDurationSec[0] = 0.0;
+					TrackStanceDurationSec[1] = 0.0;
+					if (CurAll.Num() == 1)
+					{
+						UpdateTrackState(0, ToXY(CurAll[0]), /*bRecordRelStepFromPrev=*/false, /*bRecordStrikeOnset=*/true);
+						PrevSingleTrackIdx = 0;
+					}
+					else if (CurAll.Num() == 2)
+					{
+						UpdateTrackState(0, ToXY(CurAll[0]), /*bRecordRelStepFromPrev=*/false, /*bRecordStrikeOnset=*/true);
+						UpdateTrackState(1, ToXY(CurAll[1]), /*bRecordRelStepFromPrev=*/false, /*bRecordStrikeOnset=*/true);
+					}
 				}
 			}
 		}
