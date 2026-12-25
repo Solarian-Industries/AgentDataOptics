@@ -1171,48 +1171,62 @@ namespace ADO_NS
 		bool bTrackStrikeRelValid[2] = { false, false };
 		bool bHasPrevTrackRelVel[2] = { false, false };
 		int32 PrevSingleTrackIdx = INDEX_NONE;
+		auto ResetAllTracks = [&]()
+		{
+			PrevSingleTrackIdx = INDEX_NONE;
+			for (int32 i = 0; i < 2; ++i)
+			{
+				bTrackValid[i] = false;
+				bTrackAirborne[i] = false;
+				bTrackRelValid[i] = false;
+				bTrackStrikeRelValid[i] = false;
+				PrevTrackRelVel[i] = FVector2D::ZeroVector;
+				bHasPrevTrackRelVel[i] = false;
+				TrackStanceDurationSec[i] = 0.0;
+			}
+		};
+		auto SeedTracksFromPhase = [&](const FFootPairPhase& FP)
+		{
+			ResetAllTracks();
+			TArray<FVector, TInlineAllocator<2>> Pts;
+			if (FP.bHasLeft) Pts.Add(FP.LeftPos);
+			if (FP.bHasRight) Pts.Add(FP.RightPos);
+			for (int32 i = 0; i < Pts.Num(); ++i)
+			{
+				TrackXY[i] = FVector2D(Pts[i].X, Pts[i].Y);
+				bTrackValid[i] = true;
+				bTrackAirborne[i] = (Pts[i].Z > PlantBandZ);
+				if (FP.bHasPelvis)
+				{
+					TrackRelXY[i] = TrackXY[i] - FP.PelvisXY;
+					bTrackRelValid[i] = true;
+					if (!bTrackAirborne[i])
+					{
+						TrackStrikeRelXY[i] = TrackRelXY[i];
+						bTrackStrikeRelValid[i] = true;
+					}
+				}
+			}
+			if (Pts.Num() == 1)
+			{
+				PrevSingleTrackIdx = 0;
+			}
+		};
 		if (!Report.bUsedSkeletalFootBones && FootPhases.Num() > 0)
 		{
-			const FFootPairPhase& P0 = FootPhases[0];
-			if (P0.bHasLeft)
-			{
-				TrackXY[0] = FVector2D(P0.LeftPos.X, P0.LeftPos.Y);
-				bTrackValid[0] = true;
-				bTrackAirborne[0] = (P0.LeftPos.Z > PlantBandZ);
-				if (P0.bHasPelvis)
-				{
-					TrackRelXY[0] = TrackXY[0] - P0.PelvisXY;
-					bTrackRelValid[0] = true;
-					if (!bTrackAirborne[0])
-					{
-						TrackStrikeRelXY[0] = TrackRelXY[0];
-						bTrackStrikeRelValid[0] = true;
-					}
-				}
-			}
-			if (P0.bHasRight)
-			{
-				TrackXY[1] = FVector2D(P0.RightPos.X, P0.RightPos.Y);
-				bTrackValid[1] = true;
-				bTrackAirborne[1] = (P0.RightPos.Z > PlantBandZ);
-				if (P0.bHasPelvis)
-				{
-					TrackRelXY[1] = TrackXY[1] - P0.PelvisXY;
-					bTrackRelValid[1] = true;
-					if (!bTrackAirborne[1])
-					{
-						TrackStrikeRelXY[1] = TrackRelXY[1];
-						bTrackStrikeRelValid[1] = true;
-					}
-				}
-			}
-			if (P0.bHasLeft && !P0.bHasRight) PrevSingleTrackIdx = 0;
-			else if (!P0.bHasLeft && P0.bHasRight) PrevSingleTrackIdx = 1;
+			SeedTracksFromPhase(FootPhases[0]);
 		}
 		for (int32 p = 1; p < FootPhases.Num() && p < Report.PhaseSamples.Num(); ++p)
 		{
 			const float PhaseDt = Report.PhaseSamples[p].TimeSec - Report.PhaseSamples[p - 1].TimeSec;
-			if (PhaseDt <= 1e-4f) continue;
+			if (PhaseDt <= 1e-4f)
+			{
+				if (!Report.bUsedSkeletalFootBones)
+				{
+					SeedTracksFromPhase(FootPhases[p]);
+				}
+				continue;
+			}
 			const double InvDt = 1.0 / static_cast<double>(PhaseDt);
 			const FFootPairPhase& PrevFP = FootPhases[p - 1];
 			const FFootPairPhase& CurFP = FootPhases[p];
@@ -1247,6 +1261,9 @@ namespace ADO_NS
 						FVector2D(CurFP.RightSharedPrevPos.X, CurFP.RightSharedPrevPos.Y)) * InvDt;
 					PlantedIntervals.Add({ p, V });
 				}
+				// Keep fallback 2-cluster track memory (including bTrackAirborne) freshly seeded from CurFP so
+				// any subsequent LOD/topology fallback never resumes with stale state from an earlier phase.
+				SeedTracksFromPhase(CurFP);
 			}
 			else
 			{
@@ -1566,31 +1583,7 @@ namespace ADO_NS
 				{
 					// Airborne / empty cluster gap: invalidate all pre-gap track memory so landing never aliases
 					// stale foot IDs or synthesizes bogus jump-gap velocities, then seed any landing cluster(s).
-					PrevSingleTrackIdx = INDEX_NONE;
-					bTrackValid[0] = false;
-					bTrackValid[1] = false;
-					bTrackAirborne[0] = false;
-					bTrackAirborne[1] = false;
-					bTrackRelValid[0] = false;
-					bTrackRelValid[1] = false;
-					bTrackStrikeRelValid[0] = false;
-					bTrackStrikeRelValid[1] = false;
-					PrevTrackRelVel[0] = FVector2D::ZeroVector;
-					PrevTrackRelVel[1] = FVector2D::ZeroVector;
-					bHasPrevTrackRelVel[0] = false;
-					bHasPrevTrackRelVel[1] = false;
-					TrackStanceDurationSec[0] = 0.0;
-					TrackStanceDurationSec[1] = 0.0;
-					if (CurAll.Num() == 1)
-					{
-						UpdateTrackState(0, CurAll[0], /*bRecordRelStepFromPrev=*/false, /*bRecordStrikeOnset=*/true);
-						PrevSingleTrackIdx = 0;
-					}
-					else if (CurAll.Num() == 2)
-					{
-						UpdateTrackState(0, CurAll[0], /*bRecordRelStepFromPrev=*/false, /*bRecordStrikeOnset=*/true);
-						UpdateTrackState(1, CurAll[1], /*bRecordRelStepFromPrev=*/false, /*bRecordStrikeOnset=*/true);
-					}
+					SeedTracksFromPhase(CurFP);
 				}
 			}
 		}
