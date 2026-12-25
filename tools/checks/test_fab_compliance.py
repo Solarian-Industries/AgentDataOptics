@@ -452,6 +452,116 @@ class FabComplianceTests(unittest.TestCase):
             self.assertTrue(any(".vscode" in e for e in zip_errs), zip_errs)
             self.assertTrue(any("Thumbs.db" in e for e in zip_errs), zip_errs)
 
+    def test_rejects_module_missing_public_private_or_build_cs(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = _make_clean_plugin_tree(Path(tmp) / "SamplePlugin")
+            # Add a second module with Private/ and .Build.cs, but missing Public/ (exact Fab TRC failure).
+            uplugin_path = root / "SamplePlugin.uplugin"
+            uplugin = json.loads(uplugin_path.read_text(encoding="utf-8"))
+            uplugin["Modules"].append(
+                {
+                    "Name": "SamplePluginOptional",
+                    "Type": "Editor",
+                    "LoadingPhase": "None",
+                    "PlatformAllowList": ["Win64", "Mac", "Linux"],
+                }
+            )
+            uplugin_path.write_text(json.dumps(uplugin, indent=2), encoding="utf-8")
+
+            opt_dir = root / "Source" / "SamplePluginOptional"
+            (opt_dir / "Private").mkdir(parents=True)
+            (opt_dir / "SamplePluginOptional.Build.cs").write_text(
+                "// Copyright 2026 Solarian Industries LLC. All Rights Reserved.\n\nusing UnrealBuildTool;\n",
+                encoding="utf-8",
+            )
+            (opt_dir / "Private" / "SamplePluginOptionalModule.cpp").write_text(
+                "// Copyright 2026 Solarian Industries LLC. All Rights Reserved.\n\nint GOpt = 0;\n",
+                encoding="utf-8",
+            )
+
+            # Empty Public/ dir on disk must STILL fail (git and zip strip empty folders!).
+            (opt_dir / "Public").mkdir()
+            repo_errs, _ = fab_check.check_repo(root)
+            self.assertTrue(
+                any("SamplePluginOptional" in e and "Public/" in e for e in repo_errs),
+                f"Expected missing Public/ failure in check_repo, got: {repo_errs}",
+            )
+            staged_errs, _ = fab_check.check_staged_dir(root)
+            self.assertTrue(
+                any("SamplePluginOptional" in e and "Public/" in e for e in staged_errs),
+                f"Expected missing Public/ failure in check_staged_dir, got: {staged_errs}",
+            )
+            _, pkg_errs = package_fab_zip.build_fab_zip(root, Path(tmp) / "Out.zip")
+            self.assertTrue(
+                any("SamplePluginOptional" in e and "Public/" in e for e in pkg_errs),
+                f"Expected packager to reject missing Public/, got: {pkg_errs}",
+            )
+
+            # Also verify check_zip rejects empty Public/ dir entry, missing Private/, wrong-case .build.cs/public/
+            bad_zip = Path(tmp) / "MissingPublic.zip"
+            with zipfile.ZipFile(bad_zip, "w") as zf:
+                zf.write(uplugin_path, "SamplePlugin/SamplePlugin.uplugin")
+                zf.write(root / "Config/FilterPlugin.ini", "SamplePlugin/Config/FilterPlugin.ini")
+                zf.write(root / "README.md", "SamplePlugin/README.md")
+                zf.write(root / "Skills/SKILL.md", "SamplePlugin/Skills/SKILL.md")
+                zf.write(root / "AgentSkills/sample/SKILL.md", "SamplePlugin/AgentSkills/sample/SKILL.md")
+                zf.write(root / "docs/vendoring-guide.md", "SamplePlugin/docs/vendoring-guide.md")
+                zf.write(root / "Source/SamplePluginEditor/SamplePluginEditor.Build.cs", "SamplePlugin/Source/SamplePluginEditor/SamplePluginEditor.build.cs")
+                zf.write(root / "Source/SamplePluginEditor/Public/Sample.h", "SamplePlugin/Source/SamplePluginEditor/public/Sample.h")
+                zf.writestr("SamplePlugin/Source/SamplePluginOptional/Public/", b"")
+                zf.write(opt_dir / "Private/SamplePluginOptionalModule.cpp", "SamplePlugin/Source/SamplePluginOptional/Private/SamplePluginOptionalModule.cpp")
+            zip_errs, _ = fab_check.check_zip(bad_zip)
+            self.assertTrue(any("SamplePluginEditor" in e and "Build.cs" in e for e in zip_errs), zip_errs)
+            self.assertTrue(any("SamplePluginEditor" in e and "Public/" in e for e in zip_errs), zip_errs)
+            self.assertTrue(any("SamplePluginEditor" in e and "Private/" in e for e in zip_errs), zip_errs)
+            self.assertTrue(any("SamplePluginOptional" in e and "Public/" in e for e in zip_errs), zip_errs)
+            self.assertTrue(any("SamplePluginOptional" in e and "Build.cs" in e for e in zip_errs), zip_errs)
+
+            # Adding a compliant Public header fixes check_repo, build_fab_zip, and check_zip
+            (opt_dir / "Public" / "SamplePluginOptionalModule.h").write_text(
+                "// Copyright 2026 Solarian Industries LLC. All Rights Reserved.\n\n#pragma once\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(fab_check.check_repo(root)[0], [])
+            ok_zip = Path(tmp) / "Fixed.zip"
+            ok_count, ok_errs = package_fab_zip.build_fab_zip(root, ok_zip)
+            self.assertEqual(ok_errs, [])
+            self.assertGreater(ok_count, 0)
+            self.assertEqual(fab_check.check_zip(ok_zip)[0], [])
+
+            # Missing Private/ must fail check_repo and check_staged_dir
+            (opt_dir / "Private" / "SamplePluginOptionalModule.cpp").unlink()
+            priv_repo_errs, _ = fab_check.check_repo(root)
+            self.assertTrue(any("SamplePluginOptional" in e and "Private/" in e for e in priv_repo_errs), priv_repo_errs)
+            priv_staged_errs, _ = fab_check.check_staged_dir(root)
+            self.assertTrue(any("SamplePluginOptional" in e and "Private/" in e for e in priv_staged_errs), priv_staged_errs)
+
+            # Duplicate module entries emit only one folder error per module name, and whitespace module Name is rejected
+            uplugin["Modules"].append(
+                {
+                    "Name": "SamplePluginOptional",
+                    "Type": "RuntimeNoCommandlet",
+                    "LoadingPhase": "None",
+                    "PlatformAllowList": ["Win64", "Mac", "Linux"],
+                }
+            )
+            uplugin["Modules"].append(
+                {
+                    "Name": " SamplePluginEditor ",
+                    "Type": "Editor",
+                    "LoadingPhase": "Default",
+                    "PlatformAllowList": ["Win64", "Mac", "Linux"],
+                }
+            )
+            uplugin_path.write_text(json.dumps(uplugin, indent=2), encoding="utf-8")
+            dup_errs, _ = fab_check.check_repo(root)
+            opt_priv_errs = [e for e in dup_errs if "SamplePluginOptional" in e and "Private/" in e]
+            self.assertEqual(len(opt_priv_errs), 1, f"Expected deduplicated error, got: {dup_errs}")
+            self.assertTrue(
+                any("invalid or empty \"Name\"" in e and " SamplePluginEditor " in e for e in dup_errs),
+                f"Expected whitespace module Name rejection, got: {dup_errs}",
+            )
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

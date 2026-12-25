@@ -2,32 +2,30 @@
 // Optional LoadingPhase=None adapter module for Unreal Engine's built-in HairStrands plugin.
 // Dynamically loaded by AgentDataOpticsEditor ONLY when HairStrands is enabled in the project.
 
+#include "AgentDataOpticsGroomModule.h"
+
 #include "ADO/ADO_Groom.h"
 #include "ADO/ADO_GroomImpl.inl"
 #include "ADO/ADO_OptionalBackends.h"
 
 #include "Modules/ModuleManager.h"
 
-class FAgentDataOpticsGroomModule : public IModuleInterface
+void FAgentDataOpticsGroomModule::StartupModule()
 {
-public:
-	virtual void StartupModule() override
-	{
-		ADO_NS::FGroomBackendHooks Hooks;
-		Hooks.InspectGroom = &ADO_NS::GroomImpl::InspectGroomDataOpticsImpl;
-		Hooks.ReadStrands = &ADO_NS::GroomImpl::ReadActualGpuGroomStrandsImpl;
-		Hooks.InspectGroomAsset = &ADO_NS::GroomImpl::InspectGroomAssetImpl;
-		Hooks.AuditGroomCardBindingAndRbfHealth = &ADO_NS::GroomImpl::AuditGroomCardBindingAndRbfHealthImpl;
-		Hooks.AutoFixMetaHumanMediumGroomCardBinding = &ADO_NS::GroomImpl::AutoFixMetaHumanMediumGroomCardBindingImpl;
-		Hooks.DoesMaterialSlotRequireHairStrandsUsage = &ADO_NS::GroomImpl::DoesGroomMaterialSlotRequireHairStrandsUsageImpl;
-		ADO_NS::RegisterGroomBackend(Hooks);
-	}
+	ADO_NS::FGroomBackendHooks Hooks;
+	Hooks.InspectGroom = &ADO_NS::GroomImpl::InspectGroomDataOpticsImpl;
+	Hooks.ReadStrands = &ADO_NS::GroomImpl::ReadActualGpuGroomStrandsImpl;
+	Hooks.InspectGroomAsset = &ADO_NS::GroomImpl::InspectGroomAssetImpl;
+	Hooks.AuditGroomCardBindingAndRbfHealth = &ADO_NS::GroomImpl::AuditGroomCardBindingAndRbfHealthImpl;
+	Hooks.AutoFixMetaHumanMediumGroomCardBinding = &ADO_NS::GroomImpl::AutoFixMetaHumanMediumGroomCardBindingImpl;
+	Hooks.DoesMaterialSlotRequireHairStrandsUsage = &ADO_NS::GroomImpl::DoesGroomMaterialSlotRequireHairStrandsUsageImpl;
+	ADO_NS::RegisterGroomBackend(Hooks);
+}
 
-	virtual void ShutdownModule() override
-	{
-		ADO_NS::UnregisterGroomBackend();
-	}
-};
+void FAgentDataOpticsGroomModule::ShutdownModule()
+{
+	ADO_NS::UnregisterGroomBackend();
+}
 
 IMPLEMENT_MODULE(FAgentDataOpticsGroomModule, AgentDataOpticsGroom)
 

@@ -13,7 +13,9 @@ Validates all rules flagged by Fab review plus core Code Plugin packaging invari
      BSD, MPL, Creative Commons, SPDX-License-Identifier, `## License`, EULA, Code of
      Conduct) appear in any Fab-packaged text/source/doc file (including extensionless
      text files).
-  4. .uplugin specifies EngineVersion and PlatformAllowList/PlatformDenyList per module.
+  4. .uplugin specifies EngineVersion and PlatformAllowList/PlatformDenyList per module,
+     and every declared code module has its own Build.cs, Public/, and Private/ folders
+     directly inside Source/<ModuleName>/ (Fab Technical Requirements 4.3.7.3.a).
   5. Every Fab-packaged path starting from `<PluginName>/...` is <= 170 characters
      (and Content/ asset paths <= 140 characters).
   6. In `--zip` mode, validates POSIX zip structure (rejects zip-slip `..`/`.`/leading
@@ -166,12 +168,13 @@ def _check_uplugin_json(
     plugin_name: str,
     raw_text: str,
     errors: list[str],
-) -> None:
+) -> list[str]:
+    module_names: list[str] = []
     try:
         data = json.loads(raw_text)
     except json.JSONDecodeError as exc:
         errors.append(f"{plugin_name}.uplugin is not valid JSON: {exc}")
-        return
+        return module_names
 
     engine_ver = data.get("EngineVersion")
     if not isinstance(engine_ver, str) or not ENGINE_VERSION_RE.match(engine_ver):
@@ -183,13 +186,28 @@ def _check_uplugin_json(
     modules = data.get("Modules")
     if not isinstance(modules, list) or not modules:
         errors.append(f"{plugin_name}.uplugin must declare at least one module in \"Modules\".")
-        return
+        return module_names
 
     for mod in modules:
         if not isinstance(mod, dict):
             errors.append(f"{plugin_name}.uplugin contains non-object module entry: {mod!r}")
             continue
-        mod_name = mod.get("Name", "<unnamed>")
+        raw_mod_name = mod.get("Name")
+        if (
+            not isinstance(raw_mod_name, str)
+            or not raw_mod_name
+            or raw_mod_name != raw_mod_name.strip()
+            or "/" in raw_mod_name
+            or "\\" in raw_mod_name
+            or ".." in raw_mod_name
+        ):
+            errors.append(
+                f"{plugin_name}.uplugin contains a module entry with invalid or empty \"Name\": {raw_mod_name!r}"
+            )
+            mod_name = "<unnamed>"
+        else:
+            mod_name = raw_mod_name
+            module_names.append(mod_name)
         allow = mod.get("PlatformAllowList")
         deny = mod.get("PlatformDenyList")
         has_allow = isinstance(allow, list) and len(allow) > 0
@@ -199,6 +217,8 @@ def _check_uplugin_json(
                 f"{plugin_name}.uplugin module '{mod_name}' is missing a non-empty "
                 "\"PlatformAllowList\" or \"PlatformDenyList\" key."
             )
+
+    return module_names
 
 
 def _check_packaged_entries(
@@ -215,6 +235,8 @@ def _check_packaged_entries(
         "py_files_in_content_python": 0,
     }
     saw_uplugin = False
+    uplugin_module_names: list[str] = []
+    seen_rels: set[str] = set()
 
     for raw_rel, read_bytes in sorted(entries, key=lambda item: item[0].lower()):
         rel, path_err = _validate_rel_segments(raw_rel, require_posix=False)
@@ -222,6 +244,7 @@ def _check_packaged_entries(
             errors.append(path_err or f"Invalid path: {raw_rel!r}")
             continue
 
+        seen_rels.add(rel)
         stats["total_files"] += 1
         parts = rel.split("/")
         lower_parts = [p.lower() for p in parts]
@@ -304,7 +327,7 @@ def _check_packaged_entries(
 
         if rel.lower() == f"{plugin_name}.uplugin".lower():
             saw_uplugin = True
-            _check_uplugin_json(plugin_name, text, errors)
+            uplugin_module_names = _check_uplugin_json(plugin_name, text, errors)
 
         if is_source_file:
             stats["source_files"] += 1
@@ -331,6 +354,31 @@ def _check_packaged_entries(
         errors.append(f"Missing {plugin_name}.uplugin at plugin root.")
     if stats["source_files"] == 0:
         errors.append("No source/header files found under Source/.")
+
+    # Fab Technical Requirements 4.3.7.3.a / TRC Project Files check:
+    # Every code module declared in <Plugin>.uplugin must have its own <Module>.Build.cs,
+    # Public/, and Private/ folders directly inside Source/<Module>/ with real files so
+    # both folders survive git checkouts, RunUAT BuildPlugin staging, and .zip packaging.
+    for mod_name in dict.fromkeys(uplugin_module_names):
+        mod_prefix = f"Source/{mod_name}/"
+        has_build_cs = f"{mod_prefix}{mod_name}.Build.cs" in seen_rels
+        has_public = any(r.startswith(f"{mod_prefix}Public/") for r in seen_rels)
+        has_private = any(r.startswith(f"{mod_prefix}Private/") for r in seen_rels)
+        if not has_build_cs:
+            errors.append(
+                f"{plugin_name}.uplugin module '{mod_name}' ({mod_prefix}) is missing "
+                f"{mod_name}.Build.cs directly inside the module folder."
+            )
+        if not has_public:
+            errors.append(
+                f"{plugin_name}.uplugin module '{mod_name}' ({mod_prefix}) is missing a "
+                "non-empty Public/ folder directly beside its .Build.cs."
+            )
+        if not has_private:
+            errors.append(
+                f"{plugin_name}.uplugin module '{mod_name}' ({mod_prefix}) is missing a "
+                "non-empty Private/ folder directly beside its .Build.cs."
+            )
 
     return stats
 

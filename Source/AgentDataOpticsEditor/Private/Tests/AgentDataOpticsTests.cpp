@@ -3743,6 +3743,35 @@ bool FADO_FabReviewComplianceTest::RunTest(const FString& Parameters)
 		}
 	}
 
+	// 5. Fab Technical Requirements 4.3.7.3.a: every module declared in AgentDataOptics.uplugin must have
+	//    its own <Module>.Build.cs, Public/, and Private/ folders directly under Source/<Module>/ with real files.
+	const FPluginDescriptor& PluginDesc = Plugin->GetDescriptor();
+	TestTrue(TEXT("AgentDataOptics.uplugin declares >= 1 code module"), PluginDesc.Modules.Num() > 0);
+	for (const FModuleDescriptor& Mod : PluginDesc.Modules)
+	{
+		const FString ModName = Mod.Name.ToString();
+		const FString ModDir = PluginRoot / TEXT("Source") / ModName;
+		const FString BuildCsPath = ModDir / (ModName + TEXT(".Build.cs"));
+		const FString PublicDir = ModDir / TEXT("Public");
+		const FString PrivateDir = ModDir / TEXT("Private");
+		TestTrue(FString::Printf(TEXT("Module %s has %s.Build.cs"), *ModName, *ModName),
+			IFileManager::Get().FileExists(*BuildCsPath));
+		TArray<FString> PublicFiles;
+		if (IFileManager::Get().DirectoryExists(*PublicDir))
+		{
+			IFileManager::Get().FindFilesRecursive(PublicFiles, *PublicDir, TEXT("*"), true, false, false);
+		}
+		TArray<FString> PrivateFiles;
+		if (IFileManager::Get().DirectoryExists(*PrivateDir))
+		{
+			IFileManager::Get().FindFilesRecursive(PrivateFiles, *PrivateDir, TEXT("*"), true, false, false);
+		}
+		TestTrue(FString::Printf(TEXT("Module %s has Public/ folder with >= 1 file (actual=%d)"), *ModName, PublicFiles.Num()),
+			PublicFiles.Num() > 0);
+		TestTrue(FString::Printf(TEXT("Module %s has Private/ folder with >= 1 file (actual=%d)"), *ModName, PrivateFiles.Num()),
+			PrivateFiles.Num() > 0);
+	}
+
 	return true;
 }
 
