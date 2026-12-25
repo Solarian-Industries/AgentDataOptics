@@ -11,6 +11,7 @@
 #include "ClothingSystemRuntimeTypes.h"
 #include "Components/DynamicMeshComponent.h"
 #include "Components/InstancedStaticMeshComponent.h"
+#include "Components/MeshComponent.h"
 #include "Components/PrimitiveComponent.h"
 #include "Components/SceneCaptureComponent2D.h"
 #include "Components/SkeletalMeshComponent.h"
@@ -259,10 +260,142 @@ namespace ADO_NS
 				const void* ElemPtr = ArrayHelper.GetRawPtr(Idx);
 				if (!ElemPtr) continue;
 				const FName ElemSlotName = SlotNameProp->GetPropertyValue_InContainer(ElemPtr);
-				// Match UE 5.9 UGroomAsset::GetMaterialIndex first-match semantics (including NAME_None == NAME_None).
 				if (SlotNames.Find(ElemSlotName) == TargetSlotIndex)
 				{
 					return true;
+				}
+			}
+			return false;
+		}
+
+		// Reflection parity with DoesGroomMaterialSlotRequireHairStrandsUsageImpl:
+		// resolves explicit Strands bindings, explicit Cards/Meshes exclusions, and INDEX_NONE -> 0 fallback
+		// gated on HairGroupsLOD::LODs.{bVisible, GeometryType == Strands}.
+		static bool ReflectedGroomSlotRequiresStrandsUsage(
+			const UObject* GroomAssetObj,
+			const TArray<FName>& SlotNames,
+			int32 TargetSlotIndex,
+			bool* OutFoundProperty = nullptr)
+		{
+			if (OutFoundProperty)
+			{
+				*OutFoundProperty = false;
+			}
+			if (!GroomAssetObj || !GroomAssetObj->GetClass())
+			{
+				return false;
+			}
+			const FArrayProperty* RenProp = CastField<FArrayProperty>(GroomAssetObj->GetClass()->FindPropertyByName(TEXT("HairGroupsRendering")));
+			const FStructProperty* RenStruct = RenProp ? CastField<FStructProperty>(RenProp->Inner) : nullptr;
+			const FNameProperty* RenSlotProp = (RenStruct && RenStruct->Struct)
+				? CastField<FNameProperty>(RenStruct->Struct->FindPropertyByName(TEXT("MaterialSlotName")))
+				: nullptr;
+			if (!RenProp || !RenStruct || !RenSlotProp)
+			{
+				return false;
+			}
+			if (OutFoundProperty)
+			{
+				*OutFoundProperty = true;
+			}
+			if (TargetSlotIndex < 0)
+			{
+				return false;
+			}
+
+			const FArrayProperty* LodGroupsProp = CastField<FArrayProperty>(GroomAssetObj->GetClass()->FindPropertyByName(TEXT("HairGroupsLOD")));
+			const FStructProperty* LodGroupStruct = LodGroupsProp ? CastField<FStructProperty>(LodGroupsProp->Inner) : nullptr;
+			const FArrayProperty* LodsArrProp = (LodGroupStruct && LodGroupStruct->Struct)
+				? CastField<FArrayProperty>(LodGroupStruct->Struct->FindPropertyByName(TEXT("LODs")))
+				: nullptr;
+			const FStructProperty* LodStruct = LodsArrProp ? CastField<FStructProperty>(LodsArrProp->Inner) : nullptr;
+			const FBoolProperty* VisProp = (LodStruct && LodStruct->Struct)
+				? CastField<FBoolProperty>(LodStruct->Struct->FindPropertyByName(TEXT("bVisible")))
+				: nullptr;
+			const FProperty* GeomProp = (LodStruct && LodStruct->Struct)
+				? LodStruct->Struct->FindPropertyByName(TEXT("GeometryType"))
+				: nullptr;
+			const FEnumProperty* GeomEnumProp = CastField<FEnumProperty>(GeomProp);
+			const FByteProperty* GeomByteProp = CastField<FByteProperty>(GeomProp);
+			const bool bCanInspectLod = (LodGroupsProp && LodGroupStruct && LodsArrProp && LodStruct && VisProp && (GeomEnumProp || GeomByteProp));
+
+			auto GroupCanRenderStrands = [&](int32 GroupIdx) -> bool
+			{
+				if (!bCanInspectLod)
+				{
+					return true;
+				}
+				FScriptArrayHelper LodGroupsHelper(LodGroupsProp, LodGroupsProp->ContainerPtrToValuePtr<void>(GroomAssetObj));
+				if (GroupIdx < 0 || GroupIdx >= LodGroupsHelper.Num())
+				{
+					return true;
+				}
+				const void* LodGroupElem = LodGroupsHelper.GetRawPtr(GroupIdx);
+				if (!LodGroupElem)
+				{
+					return true;
+				}
+				FScriptArrayHelper LodsHelper(LodsArrProp, LodsArrProp->ContainerPtrToValuePtr<void>(LodGroupElem));
+				if (LodsHelper.Num() == 0)
+				{
+					return true;
+				}
+				for (int32 LodIdx = 0; LodIdx < LodsHelper.Num(); ++LodIdx)
+				{
+					const void* LodElem = LodsHelper.GetRawPtr(LodIdx);
+					if (!LodElem || !VisProp->GetPropertyValue_InContainer(LodElem))
+					{
+						continue;
+					}
+					int64 GeomVal = -1;
+					if (GeomEnumProp && GeomEnumProp->GetUnderlyingProperty())
+					{
+						GeomVal = GeomEnumProp->GetUnderlyingProperty()->GetSignedIntPropertyValue(
+							GeomEnumProp->ContainerPtrToValuePtr<void>(LodElem));
+					}
+					else if (GeomByteProp)
+					{
+						GeomVal = static_cast<int64>(GeomByteProp->GetPropertyValue_InContainer(LodElem));
+					}
+					// EGroomGeometryType::Strands == 0 (GroomAssetInterpolation.h:35)
+					if (GeomVal == 0)
+					{
+						return true;
+					}
+				}
+				return false;
+			};
+
+			FScriptArrayHelper RenHelper(RenProp, RenProp->ContainerPtrToValuePtr<void>(GroomAssetObj));
+			// Pass 1: Explicit Strands slot matches on groups capable of rendering Strands.
+			for (int32 GroupIdx = 0; GroupIdx < RenHelper.Num(); ++GroupIdx)
+			{
+				const void* RenElem = RenHelper.GetRawPtr(GroupIdx);
+				if (!RenElem) continue;
+				const FName RenSlotName = RenSlotProp->GetPropertyValue_InContainer(RenElem);
+				if (SlotNames.Find(RenSlotName) == TargetSlotIndex && GroupCanRenderStrands(GroupIdx))
+				{
+					return true;
+				}
+			}
+			// Pass 2: Explicit Cards or Meshes slot claims do not require MATUSAGE_HairStrands.
+			if (ArrayStructPropertyMatchesMaterialSlotIndex(GroomAssetObj, TEXT("HairGroupsCards"), SlotNames, TargetSlotIndex) ||
+				ArrayStructPropertyMatchesMaterialSlotIndex(GroomAssetObj, TEXT("HairGroupsMeshes"), SlotNames, TargetSlotIndex))
+			{
+				return false;
+			}
+			// Pass 3: Unbound HairGroupsRendering entry falls back to slot 0 only when that group can render Strands.
+			if (TargetSlotIndex == 0)
+			{
+				for (int32 GroupIdx = 0; GroupIdx < RenHelper.Num(); ++GroupIdx)
+				{
+					const void* RenElem = RenHelper.GetRawPtr(GroupIdx);
+					if (!RenElem) continue;
+					const FName RenSlotName = RenSlotProp->GetPropertyValue_InContainer(RenElem);
+					if (SlotNames.Find(RenSlotName) == INDEX_NONE && GroupCanRenderStrands(GroupIdx))
+					{
+						return true;
+					}
 				}
 			}
 			return false;
@@ -373,7 +506,7 @@ namespace ADO_NS
 	bool CheckComponentHasFallbackOrInvalidMaterial(UPrimitiveComponent* Comp, bool bVerifyRuntimeShaderMap)
 	{
 		if (!Comp) return false;
-		const int32 NumMats = Comp->GetNumMaterials();
+		int32 NumMats = Comp->GetNumMaterials();
 		if (NumMats <= 0)
 		{
 			if (const UDynamicMeshComponent* DynComp = Cast<UDynamicMeshComponent>(Comp))
@@ -447,6 +580,8 @@ namespace ADO_NS
 		UObject* GroomAssetObj = nullptr;
 		FGroomBackendHooks GroomHooks;
 		bool bHasGroomSlotHook = false;
+		bool bHasGroomMaterialsProp = false;
+		TArray<UMaterialInterface*> GroomRawAssetMaterials;
 		TArray<FName> SlotNames;
 		const UClass* NativeGroomClass = FindFirstObject<UClass>(TEXT("GroomComponent"), EFindFirstObjectOptions::NativeFirst);
 		const bool bMatchesGroomClass = (NativeGroomClass && Comp->IsA(NativeGroomClass)) ||
@@ -454,17 +589,56 @@ namespace ADO_NS
 		if (bMatchesGroomClass)
 		{
 			bIsGroom = true;
-			// Skip empty GroomComponents (e.g. unassigned Mustache/Beard slots on female MetaHumans)
+			// Skip empty GroomComponents (e.g. unassigned Mustache/Beard slots on female MetaHumans);
+			// fall back to GroomAssetBeingLoaded during async groom asset compilation so Pass 1 stays accurate.
 			if (const FObjectPropertyBase* GroomAssetProp = CastField<FObjectPropertyBase>(Comp->GetClass()->FindPropertyByName(TEXT("GroomAsset"))))
 			{
 				GroomAssetObj = GroomAssetProp->GetObjectPropertyValue_InContainer(Comp);
 				if (GroomAssetObj == nullptr)
 				{
+					if (const FObjectPropertyBase* PendingProp = CastField<FObjectPropertyBase>(Comp->GetClass()->FindPropertyByName(TEXT("GroomAssetBeingLoaded"))))
+					{
+						GroomAssetObj = PendingProp->GetObjectPropertyValue_InContainer(Comp);
+					}
+				}
+				if (GroomAssetObj == nullptr)
+				{
 					return false;
 				}
 			}
+			// Read UGroomAsset::HairGroupsMaterials directly via reflection instead of calling virtual
+			// UGroomComponent::GetMaterial(i), which calls GetMaterial(i, GeomType, bUseDefaultIfIncompatible=true)
+			// (GroomComponent.cpp:2440-2444, 2312-2355) — silently substituting HairDefaultMaterial for ANY invalid/
+			// WorldGrid/missing-MATUSAGE_HairStrands Strands material AND indexing HairGroupsPlatformData unchecked!
+			if (GroomAssetObj && GroomAssetObj->GetClass())
+			{
+				const FArrayProperty* HairMatsProp = CastField<FArrayProperty>(GroomAssetObj->GetClass()->FindPropertyByName(TEXT("HairGroupsMaterials")));
+				const FStructProperty* HairMatStruct = HairMatsProp ? CastField<FStructProperty>(HairMatsProp->Inner) : nullptr;
+				const FObjectPropertyBase* MatObjProp = (HairMatStruct && HairMatStruct->Struct)
+					? CastField<FObjectPropertyBase>(HairMatStruct->Struct->FindPropertyByName(TEXT("Material")))
+					: nullptr;
+				const FNameProperty* SlotNameProp = (HairMatStruct && HairMatStruct->Struct)
+					? CastField<FNameProperty>(HairMatStruct->Struct->FindPropertyByName(TEXT("SlotName")))
+					: nullptr;
+				if (HairMatsProp && HairMatStruct && MatObjProp)
+				{
+					bHasGroomMaterialsProp = true;
+					FScriptArrayHelper MatArrHelper(HairMatsProp, HairMatsProp->ContainerPtrToValuePtr<void>(GroomAssetObj));
+					GroomRawAssetMaterials.Reserve(MatArrHelper.Num());
+					SlotNames.Reserve(MatArrHelper.Num());
+					for (int32 m = 0; m < MatArrHelper.Num(); ++m)
+					{
+						const void* ElemPtr = MatArrHelper.GetRawPtr(m);
+						UMaterialInterface* RawMat = ElemPtr ? Cast<UMaterialInterface>(MatObjProp->GetObjectPropertyValue_InContainer(ElemPtr)) : nullptr;
+						GroomRawAssetMaterials.Add(RawMat);
+						SlotNames.Add((ElemPtr && SlotNameProp) ? SlotNameProp->GetPropertyValue_InContainer(ElemPtr) : NAME_None);
+					}
+					// Match UGroomComponent::GetNumMaterials() (GroomComponent.cpp:2307) even while GroomAssetBeingLoaded is pending.
+					NumMats = FMath::Max(GroomRawAssetMaterials.Num(), 1);
+				}
+			}
 			bHasGroomSlotHook = TryGetGroomBackend(GroomHooks) && (GroomHooks.DoesMaterialSlotRequireHairStrandsUsage != nullptr);
-			if (!bHasGroomSlotHook)
+			if (!bHasGroomSlotHook && SlotNames.IsEmpty())
 			{
 				SlotNames = Comp->GetMaterialSlotNames();
 			}
@@ -511,7 +685,34 @@ namespace ADO_NS
 
 		for (int32 i = 0; i < NumMats; ++i)
 		{
-			UMaterialInterface* MatIf = Comp->GetMaterial(i);
+			UMaterialInterface* MatIf = nullptr;
+			if (bIsGroom && bHasGroomMaterialsProp)
+			{
+				if (const UMeshComponent* MeshComp = Cast<UMeshComponent>(Comp))
+				{
+					if (MeshComp->OverrideMaterials.IsValidIndex(i))
+					{
+						MatIf = MeshComp->OverrideMaterials[i];
+					}
+				}
+				if (!MatIf)
+				{
+					if (GroomRawAssetMaterials.IsValidIndex(i))
+					{
+						MatIf = GroomRawAssetMaterials[i];
+					}
+					else if (GroomRawAssetMaterials.IsEmpty() && i == 0)
+					{
+						// Legitimate newly built / procedural UGroomAsset with zero material entries and no override
+						// at slot 0: UE binds HairDefaultMaterial cleanly without a broken/fallback material.
+						continue;
+					}
+				}
+			}
+			else
+			{
+				MatIf = Comp->GetMaterial(i);
+			}
 			if (!MatIf) return true;
 			UMaterial* BaseMat = MatIf->GetMaterial();
 			if (!BaseMat || BaseMat == DefaultSurfMat) return true;
@@ -558,13 +759,13 @@ namespace ADO_NS
 					else
 					{
 						bool bHasHairGroupsRenderingProp = false;
-						const bool bInRenderingStrands = RhiGuardsInternal::ArrayStructPropertyMatchesMaterialSlotIndex(
-							GroomAssetObj, TEXT("HairGroupsRendering"), SlotNames, i, &bHasHairGroupsRenderingProp);
+						const bool bInRenderingStrands = RhiGuardsInternal::ReflectedGroomSlotRequiresStrandsUsage(
+							GroomAssetObj, SlotNames, i, &bHasHairGroupsRenderingProp);
 						if (bHasHairGroupsRenderingProp)
 						{
-							// Authoritative UE 5.9 UGroomAsset reflection (exact parity with UGroomAsset::GetMaterialIndex
-							// and DoesGroomMaterialSlotRequireHairStrandsUsageImpl, including NAME_None bindings):
-							// only slots bound in HairGroupsRendering render as Strands; Cards, Meshes, and unused slots do not.
+							// Authoritative UE 5.9 UGroomAsset reflection (exact parity with DoesGroomMaterialSlotRequireHairStrandsUsageImpl):
+							// only slots bound in HairGroupsRendering (or slot 0 unclaimed by Cards/Meshes when an unbound group
+							// can render Strands) require MATUSAGE_HairStrands.
 							bSlotRequiresStrandsUsage = bInRenderingStrands;
 						}
 						else

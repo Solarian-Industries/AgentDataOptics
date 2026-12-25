@@ -7349,4 +7349,202 @@ bool FADO_BugHunt4Wave3RegressionsTest::RunTest(const FString& Parameters)
 	return true;
 }
 
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+	FADO_GroomRawMaterialAndCardsParityTest,
+	"AgentDataOptics.Groom.RawMaterialDetectionAndCardsSlotParity",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FADO_GroomRawMaterialAndCardsParityTest::RunTest(const FString& Parameters)
+{
+	UClass* GroomCompClass = FindFirstObject<UClass>(TEXT("GroomComponent"), EFindFirstObjectOptions::NativeFirst);
+	UClass* GroomAssetClass = FindFirstObject<UClass>(TEXT("GroomAsset"), EFindFirstObjectOptions::NativeFirst);
+	if (!GroomCompClass || !GroomAssetClass)
+	{
+		AddInfo(TEXT("HairStrandsCore plugin not loaded in this project — skipping Groom raw material parity test."));
+		return true;
+	}
+
+	const FObjectPropertyBase* GroomAssetProp = CastField<FObjectPropertyBase>(GroomCompClass->FindPropertyByName(TEXT("GroomAsset")));
+	const FArrayProperty* HairMatsProp = CastField<FArrayProperty>(GroomAssetClass->FindPropertyByName(TEXT("HairGroupsMaterials")));
+	const FArrayProperty* HairRenProp = CastField<FArrayProperty>(GroomAssetClass->FindPropertyByName(TEXT("HairGroupsRendering")));
+	const FArrayProperty* HairCardsProp = CastField<FArrayProperty>(GroomAssetClass->FindPropertyByName(TEXT("HairGroupsCards")));
+	const FArrayProperty* HairLodProp = CastField<FArrayProperty>(GroomAssetClass->FindPropertyByName(TEXT("HairGroupsLOD")));
+	if (!TestNotNull(TEXT("UGroomComponent::GroomAsset reflected"), GroomAssetProp) ||
+		!TestNotNull(TEXT("UGroomAsset::HairGroupsMaterials reflected"), HairMatsProp) ||
+		!TestNotNull(TEXT("UGroomAsset::HairGroupsRendering reflected"), HairRenProp) ||
+		!TestNotNull(TEXT("UGroomAsset::HairGroupsCards reflected"), HairCardsProp) ||
+		!TestNotNull(TEXT("UGroomAsset::HairGroupsLOD reflected"), HairLodProp))
+	{
+		return false;
+	}
+
+	const FStructProperty* MatStructProp = CastField<FStructProperty>(HairMatsProp->Inner);
+	const FObjectPropertyBase* MatObjProp = (MatStructProp && MatStructProp->Struct)
+		? CastField<FObjectPropertyBase>(MatStructProp->Struct->FindPropertyByName(TEXT("Material"))) : nullptr;
+	const FNameProperty* MatSlotProp = (MatStructProp && MatStructProp->Struct)
+		? CastField<FNameProperty>(MatStructProp->Struct->FindPropertyByName(TEXT("SlotName"))) : nullptr;
+	const FStructProperty* RenStructProp = CastField<FStructProperty>(HairRenProp->Inner);
+	const FNameProperty* RenSlotProp = (RenStructProp && RenStructProp->Struct)
+		? CastField<FNameProperty>(RenStructProp->Struct->FindPropertyByName(TEXT("MaterialSlotName"))) : nullptr;
+	const FStructProperty* CardStructProp = CastField<FStructProperty>(HairCardsProp->Inner);
+	const FNameProperty* CardSlotProp = (CardStructProp && CardStructProp->Struct)
+		? CastField<FNameProperty>(CardStructProp->Struct->FindPropertyByName(TEXT("MaterialSlotName"))) : nullptr;
+	const FStructProperty* LodGroupStructProp = CastField<FStructProperty>(HairLodProp->Inner);
+	const FArrayProperty* LodsArrProp = (LodGroupStructProp && LodGroupStructProp->Struct)
+		? CastField<FArrayProperty>(LodGroupStructProp->Struct->FindPropertyByName(TEXT("LODs"))) : nullptr;
+	const FStructProperty* LodStructProp = LodsArrProp ? CastField<FStructProperty>(LodsArrProp->Inner) : nullptr;
+	const FBoolProperty* VisProp = (LodStructProp && LodStructProp->Struct)
+		? CastField<FBoolProperty>(LodStructProp->Struct->FindPropertyByName(TEXT("bVisible"))) : nullptr;
+	const FProperty* GeomProp = (LodStructProp && LodStructProp->Struct)
+		? LodStructProp->Struct->FindPropertyByName(TEXT("GeometryType")) : nullptr;
+	const FEnumProperty* GeomEnumProp = CastField<FEnumProperty>(GeomProp);
+	const FByteProperty* GeomByteProp = CastField<FByteProperty>(GeomProp);
+	if (!TestNotNull(TEXT("HairGroupsMaterials fields reflected"), MatObjProp) ||
+		!TestNotNull(TEXT("HairGroupsMaterials.SlotName reflected"), MatSlotProp) ||
+		!TestNotNull(TEXT("HairGroupsRendering.MaterialSlotName reflected"), RenSlotProp) ||
+		!TestNotNull(TEXT("HairGroupsCards.MaterialSlotName reflected"), CardSlotProp) ||
+		!TestNotNull(TEXT("HairGroupsLOD.LODs reflected"), LodsArrProp) ||
+		!TestNotNull(TEXT("FHairLODSettings.bVisible reflected"), VisProp) ||
+		!TestTrue(TEXT("FHairLODSettings.GeometryType reflected"), GeomEnumProp != nullptr || GeomByteProp != nullptr))
+	{
+		return false;
+	}
+
+	auto SetGeomType = [&](void* LodElem, int64 EnumVal)
+	{
+		if (GeomEnumProp && GeomEnumProp->GetUnderlyingProperty())
+		{
+			GeomEnumProp->GetUnderlyingProperty()->SetIntPropertyValue(
+				GeomEnumProp->ContainerPtrToValuePtr<void>(LodElem), EnumVal);
+		}
+		else if (GeomByteProp)
+		{
+			GeomByteProp->SetPropertyValue_InContainer(LodElem, static_cast<uint8>(EnumVal));
+		}
+	};
+
+	FPreviewScene::ConstructionValues CV;
+	CV.SetTransactional(false);
+	CV.SetCreatePhysicsScene(false);
+	FPreviewScene Scene(CV);
+	UWorld* World = Scene.GetWorld();
+	TestNotNull(TEXT("Preview world valid"), World);
+	if (!World) return false;
+
+	AActor* HostActor = World->SpawnActor<AActor>();
+	ON_SCOPE_EXIT { if (IsValid(HostActor)) HostActor->Destroy(); };
+	UMeshComponent* GroomComp = NewObject<UMeshComponent>(HostActor, GroomCompClass, TEXT("ADO_RawMatGroomComp"));
+	HostActor->SetRootComponent(GroomComp);
+
+	TStrongObjectPtr<UObject> GroomAsset(NewObject<UObject>(
+		GetTransientPackage(), GroomAssetClass,
+		MakeUniqueObjectName(GetTransientPackage(), GroomAssetClass, TEXT("ADO_RawMatGroomAsset")), RF_Transient));
+	GroomAssetProp->SetObjectPropertyValue_InContainer(GroomComp, GroomAsset.Get());
+	GroomComp->RegisterComponent();
+	TestNotNull(TEXT("Registered GroomComp has live FSceneInterface so UGroomComponent::GetMaterial runs IsHairMaterialCompatible"), GroomComp->GetScene());
+
+	// Materials:
+	// Set bUsedWithHairStrands via UPROPERTY reflection (zero C4996 deprecation warning, zero SetMaterialUsage call).
+	const FBoolProperty* HairStrandsUsageProp = FindFProperty<FBoolProperty>(UMaterial::StaticClass(), TEXT("bUsedWithHairStrands"));
+	if (!TestNotNull(TEXT("UMaterial::bUsedWithHairStrands reflected"), HairStrandsUsageProp))
+	{
+		return false;
+	}
+
+	// 1) Valid Strands material (MATUSAGE_HairStrands + MSM_Hair + Opaque)
+	TStrongObjectPtr<UMaterial> ValidStrandsMat(NewObject<UMaterial>(
+		GetTransientPackage(), MakeUniqueObjectName(GetTransientPackage(), UMaterial::StaticClass(), TEXT("ADO_ValidHairStrandsMat")), RF_Transient));
+	HairStrandsUsageProp->SetPropertyValue_InContainer(ValidStrandsMat.Get(), true);
+	ValidStrandsMat->SetShadingModel(MSM_Hair);
+	ValidStrandsMat->BlendMode = BLEND_Opaque;
+
+	// 2) Valid Cards material (no MATUSAGE_HairStrands, MSM_DefaultLit)
+	TStrongObjectPtr<UMaterial> ValidCardsMat(NewObject<UMaterial>(
+		GetTransientPackage(), MakeUniqueObjectName(GetTransientPackage(), UMaterial::StaticClass(), TEXT("ADO_ValidHairCardsMat")), RF_Transient));
+	HairStrandsUsageProp->SetPropertyValue_InContainer(ValidCardsMat.Get(), false);
+	ValidCardsMat->SetShadingModel(MSM_DefaultLit);
+	ValidCardsMat->BlendMode = BLEND_Masked;
+
+	UMaterial* DefaultWorldGridMat = UMaterial::GetDefaultMaterial(MD_Surface);
+
+	FScriptArrayHelper MatsHelper(HairMatsProp, HairMatsProp->ContainerPtrToValuePtr<void>(GroomAsset.Get()));
+	FScriptArrayHelper RenHelper(HairRenProp, HairRenProp->ContainerPtrToValuePtr<void>(GroomAsset.Get()));
+	FScriptArrayHelper CardsHelper(HairCardsProp, HairCardsProp->ContainerPtrToValuePtr<void>(GroomAsset.Get()));
+	FScriptArrayHelper LodGroupsHelper(HairLodProp, HairLodProp->ContainerPtrToValuePtr<void>(GroomAsset.Get()));
+
+	// Case 1: Empty HairGroupsMaterials + no OverrideMaterials -> legitimate procedural HairDefaultMaterial (valid)
+	MatsHelper.EmptyValues();
+	RenHelper.EmptyValues();
+	CardsHelper.EmptyValues();
+	LodGroupsHelper.EmptyValues();
+	GroomComp->OverrideMaterials.Reset();
+	TestFalse(TEXT("Case 1: Empty HairGroupsMaterials with no override is valid"),
+		ADO_NS::CheckComponentHasFallbackOrInvalidMaterial(GroomComp, false));
+
+	// Case 2: OverrideMaterials[0] = WorldGridMaterial on empty HairGroupsMaterials MUST be flagged (not masked by HairDefaultMaterial!)
+	GroomComp->OverrideMaterials = { DefaultWorldGridMat };
+	TestTrue(TEXT("Case 2: WorldGrid OverrideMaterials[0] on Groom is caught (not masked by UGroomComponent::GetMaterial)"),
+		ADO_NS::CheckComponentHasFallbackOrInvalidMaterial(GroomComp, false));
+	GroomComp->OverrideMaterials.Reset();
+
+	// Case 3: Strands group bound to non-HairStrands material -> MUST fail
+	MatsHelper.Resize(1);
+	MatObjProp->SetObjectPropertyValue_InContainer(MatsHelper.GetRawPtr(0), ValidCardsMat.Get());
+	MatSlotProp->SetPropertyValue_InContainer(MatsHelper.GetRawPtr(0), FName(TEXT("Hair_Strands")));
+	RenHelper.Resize(1);
+	RenSlotProp->SetPropertyValue_InContainer(RenHelper.GetRawPtr(0), FName(TEXT("Hair_Strands")));
+	LodGroupsHelper.Resize(1);
+	{
+		FScriptArrayHelper LodsHelper(LodsArrProp, LodsArrProp->ContainerPtrToValuePtr<void>(LodGroupsHelper.GetRawPtr(0)));
+		LodsHelper.Resize(1);
+		VisProp->SetPropertyValue_InContainer(LodsHelper.GetRawPtr(0), true);
+		SetGeomType(LodsHelper.GetRawPtr(0), 0); // EGroomGeometryType::Strands
+	}
+	TestTrue(TEXT("Case 3: Strands slot with missing MATUSAGE_HairStrands / MSM_Hair is caught"),
+		ADO_NS::CheckComponentHasFallbackOrInvalidMaterial(GroomComp, false));
+
+	// Case 4: Same Strands group with ValidStrandsMat -> MUST pass
+	MatObjProp->SetObjectPropertyValue_InContainer(MatsHelper.GetRawPtr(0), ValidStrandsMat.Get());
+	TestFalse(TEXT("Case 4: Strands slot with MATUSAGE_HairStrands + MSM_Hair + Opaque passes"),
+		ADO_NS::CheckComponentHasFallbackOrInvalidMaterial(GroomComp, false));
+
+	// Case 5: Cards-only GroomAsset at slot 0 with default HairGroupsRendering[0].MaterialSlotName == NAME_None -> MUST pass (no false positive!)
+	MatObjProp->SetObjectPropertyValue_InContainer(MatsHelper.GetRawPtr(0), ValidCardsMat.Get());
+	MatSlotProp->SetPropertyValue_InContainer(MatsHelper.GetRawPtr(0), FName(TEXT("Hair_Cards")));
+	RenSlotProp->SetPropertyValue_InContainer(RenHelper.GetRawPtr(0), NAME_None);
+	CardsHelper.Resize(1);
+	CardSlotProp->SetPropertyValue_InContainer(CardsHelper.GetRawPtr(0), FName(TEXT("Hair_Cards")));
+	{
+		FScriptArrayHelper LodsHelper(LodsArrProp, LodsArrProp->ContainerPtrToValuePtr<void>(LodGroupsHelper.GetRawPtr(0)));
+		LodsHelper.Resize(1);
+		VisProp->SetPropertyValue_InContainer(LodsHelper.GetRawPtr(0), true);
+		SetGeomType(LodsHelper.GetRawPtr(0), 1); // EGroomGeometryType::Cards
+	}
+	TestFalse(TEXT("Case 5: Cards-only slot 0 with default HairGroupsRendering[0]=NAME_None passes without Strands false positive"),
+		ADO_NS::CheckComponentHasFallbackOrInvalidMaterial(GroomComp, false));
+
+	// Case 6: Unbound Cards-only GroomAsset where BOTH Cards and Rendering MaterialSlotName == NAME_None -> MUST pass via HairGroupsLOD check
+	CardSlotProp->SetPropertyValue_InContainer(CardsHelper.GetRawPtr(0), NAME_None);
+	TestFalse(TEXT("Case 6: Unbound Cards-only slot 0 (Cards+Rendering=NAME_None) passes via HairGroupsLOD GeometryType==Cards"),
+		ADO_NS::CheckComponentHasFallbackOrInvalidMaterial(GroomComp, false));
+
+	// Case 7: Unbound Strands GroomAsset (Rendering=NAME_None, LOD=Strands) with non-HairStrands material at slot 0 -> MUST fail
+	CardsHelper.EmptyValues();
+	{
+		FScriptArrayHelper LodsHelper(LodsArrProp, LodsArrProp->ContainerPtrToValuePtr<void>(LodGroupsHelper.GetRawPtr(0)));
+		LodsHelper.Resize(1);
+		VisProp->SetPropertyValue_InContainer(LodsHelper.GetRawPtr(0), true);
+		SetGeomType(LodsHelper.GetRawPtr(0), 0); // EGroomGeometryType::Strands
+	}
+	TestTrue(TEXT("Case 7: Unbound Strands group falling back to slot 0 catches non-HairStrands material"),
+		ADO_NS::CheckComponentHasFallbackOrInvalidMaterial(GroomComp, false));
+
+	// Case 8: Explicit nullptr material entry inside HairGroupsMaterials -> MUST fail
+	MatObjProp->SetObjectPropertyValue_InContainer(MatsHelper.GetRawPtr(0), nullptr);
+	TestTrue(TEXT("Case 8: Explicit nullptr Material inside HairGroupsMaterials[0] is caught"),
+		ADO_NS::CheckComponentHasFallbackOrInvalidMaterial(GroomComp, false));
+
+	return true;
+}
+
 #endif // WITH_DEV_AUTOMATION_TESTS
