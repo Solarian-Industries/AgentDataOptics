@@ -347,32 +347,52 @@ namespace ADO_NS
 				const double D2 = Dx * Dx + Dy * Dy;
 				if (D2 > BestD2B) { BestD2B = D2; SeedB = i; }
 			}
+			// Helper: refine cluster centroid to its own lowest-4cm sole points so multi-height foot+ankle
+			// clusters (e.g. GPU VAT depth band) preserve exact planted vs. lifted sole Z per foot.
+			auto ComputeSoleCentroid = [&LowPts](const TArray<int32>& Members, const FVector& Fallback) -> FVector
+			{
+				if (Members.IsEmpty()) return Fallback;
+				double ClMinZ = 1e12;
+				for (int32 idx : Members) ClMinZ = FMath::Min(ClMinZ, LowPts[idx].Z);
+				FVector Sum = FVector::ZeroVector;
+				int32 Cnt = 0;
+				for (int32 idx : Members)
+				{
+					if (LowPts[idx].Z <= ClMinZ + 4.0)
+					{
+						Sum += LowPts[idx];
+						++Cnt;
+					}
+				}
+				return (Cnt > 0) ? (Sum / static_cast<double>(Cnt)) : Fallback;
+			};
+
 			// Single planted foot or compact single contact (< 6 cm XY span): keep one clean cluster
 			if (BestD2B < 36.0)
 			{
-				OutA = Centroid;
+				TArray<int32> AllIdx;
+				AllIdx.Reserve(LowPts.Num());
+				for (int32 i = 0; i < LowPts.Num(); ++i) AllIdx.Add(i);
+				OutA = ComputeSoleCentroid(AllIdx, Centroid);
 				bOutHasA = true;
-				if (OutLocalIdxA)
-				{
-					OutLocalIdxA->Reserve(LowPts.Num());
-					for (int32 i = 0; i < LowPts.Num(); ++i) OutLocalIdxA->Add(i);
-				}
+				if (OutLocalIdxA) *OutLocalIdxA = MoveTemp(AllIdx);
 				return;
 			}
 
 			FVector CA = LowPts[SeedA];
 			FVector CB = LowPts[SeedB];
 			int32 CountA = 0, CountB = 0;
+			TArray<int32> MembersA, MembersB;
 			for (int32 Iter = 0; Iter < 3; ++Iter)
 			{
 				FVector SumA = FVector::ZeroVector, SumB = FVector::ZeroVector;
 				CountA = 0;
 				CountB = 0;
-				const bool bRecordMembers = (Iter == 2) && (OutLocalIdxA != nullptr || OutLocalIdxB != nullptr);
-				if (bRecordMembers)
+				const bool bFinalIter = (Iter == 2);
+				if (bFinalIter)
 				{
-					if (OutLocalIdxA) OutLocalIdxA->Reset();
-					if (OutLocalIdxB) OutLocalIdxB->Reset();
+					MembersA.Reset();
+					MembersB.Reset();
 				}
 				for (int32 i = 0; i < LowPts.Num(); ++i)
 				{
@@ -383,20 +403,30 @@ namespace ADO_NS
 					{
 						SumA += P;
 						++CountA;
-						if (bRecordMembers && OutLocalIdxA) OutLocalIdxA->Add(i);
+						if (bFinalIter) MembersA.Add(i);
 					}
 					else
 					{
 						SumB += P;
 						++CountB;
-						if (bRecordMembers && OutLocalIdxB) OutLocalIdxB->Add(i);
+						if (bFinalIter) MembersB.Add(i);
 					}
 				}
 				if (CountA > 0) CA = SumA / static_cast<double>(CountA);
 				if (CountB > 0) CB = SumB / static_cast<double>(CountB);
 			}
-			if (CountA > 0) { OutA = CA; bOutHasA = true; }
-			if (CountB > 0) { OutB = CB; bOutHasB = true; }
+			if (CountA > 0)
+			{
+				OutA = ComputeSoleCentroid(MembersA, CA);
+				bOutHasA = true;
+				if (OutLocalIdxA) *OutLocalIdxA = MoveTemp(MembersA);
+			}
+			if (CountB > 0)
+			{
+				OutB = ComputeSoleCentroid(MembersB, CB);
+				bOutHasB = true;
+				if (OutLocalIdxB) *OutLocalIdxB = MoveTemp(MembersB);
+			}
 		};
 
 		struct FFootPairPhase
@@ -697,6 +727,10 @@ namespace ADO_NS
 							VatFP.PelvisXY = VatPelvis;
 							VatFP.bHasPelvis = true;
 						}
+						// Include lower-foot/ankle band (scaled to mesh height, 6..20 cm) so both planted and lifted
+						// feet remain visible during single-stance walks & sideways strafes, while ExtractTwoFootClusters
+						// refines each cluster to its own lowest-4cm sole Z for exact PlantBandZ gating!
+						const double VatFootBandCm = FMath::Clamp(0.12 * static_cast<double>(FixedVatSpan), 6.0, 20.0);
 						TArray<FVector> VatFootPts;
 						for (int32 y = CurMinY; y <= CurMaxY; ++y)
 						{
@@ -705,7 +739,7 @@ namespace ADO_NS
 								const float D = VatAov.DepthPixels[y * VW + x].R;
 								if (!IsValidVatFg(D)) continue;
 								const FVector WP = UnprojectVatPixel(x, y, D);
-								if (WP.Z <= CurMinWorldZ + 4.0)
+								if (WP.Z <= CurMinWorldZ + VatFootBandCm)
 								{
 									VatFootPts.Add(WP);
 								}
@@ -1263,14 +1297,19 @@ namespace ADO_NS
 					{
 						PlantedIntervals.Add({ p, (ToXY(Match1) - P1) * InvDt });
 					}
-					// Update persistent 2-foot track memory aligned to existing tracks when initialized
+					// Update persistent 2-foot track memory aligned to existing tracks when initialized;
+					// refresh TrackStrikeRelXY whenever a lifted foot touches down into PlantBandZ!
+					const bool bLanded0 = (PrevAll[0].Z > PlantBandZ && Match0.Z <= PlantBandZ);
+					const bool bLanded1 = (PrevAll[1].Z > PlantBandZ && Match1.Z <= PlantBandZ);
 					const FVector2D M0 = ToXY(Match0), M1 = ToXY(Match1);
 					if (bTrackValid[0] && bTrackValid[1])
 					{
 						const bool bKeepTrackOrder = (FVector2D::Distance(TrackXY[0], M0) + FVector2D::Distance(TrackXY[1], M1)) <=
 							(FVector2D::Distance(TrackXY[0], M1) + FVector2D::Distance(TrackXY[1], M0));
-						UpdateTrackState(0, bKeepTrackOrder ? M0 : M1, /*bRecordRelStepFromPrev=*/true, /*bRecordStrikeOnset=*/false);
-						UpdateTrackState(1, bKeepTrackOrder ? M1 : M0, /*bRecordRelStepFromPrev=*/true, /*bRecordStrikeOnset=*/false);
+						const bool bTrack0Landed = bKeepTrackOrder ? bLanded0 : bLanded1;
+						const bool bTrack1Landed = bKeepTrackOrder ? bLanded1 : bLanded0;
+						UpdateTrackState(0, bKeepTrackOrder ? M0 : M1, /*bRecordRelStepFromPrev=*/!bTrack0Landed, /*bRecordStrikeOnset=*/bTrack0Landed);
+						UpdateTrackState(1, bKeepTrackOrder ? M1 : M0, /*bRecordRelStepFromPrev=*/!bTrack1Landed, /*bRecordStrikeOnset=*/bTrack1Landed);
 					}
 					else
 					{
@@ -1283,6 +1322,7 @@ namespace ADO_NS
 				{
 					const FVector2D P0 = ToXY(PrevAll[0]), P1 = ToXY(PrevAll[1]), C0 = ToXY(CurAll[0]);
 					const int32 BestPrev = (FVector2D::Distance(P0, C0) <= FVector2D::Distance(P1, C0)) ? 0 : 1;
+					const bool bLandedSingle = (PrevAll[BestPrev].Z > PlantBandZ && CurAll[0].Z <= PlantBandZ);
 					if (PrevAll[BestPrev].Z <= PlantBandZ && CurAll[0].Z <= PlantBandZ)
 					{
 						PlantedIntervals.Add({ p, (C0 - ToXY(PrevAll[BestPrev])) * InvDt });
@@ -1290,7 +1330,7 @@ namespace ADO_NS
 					if (bTrackValid[0] && bTrackValid[1])
 					{
 						const int32 TIdx = (FVector2D::Distance(TrackXY[0], C0) <= FVector2D::Distance(TrackXY[1], C0)) ? 0 : 1;
-						UpdateTrackState(TIdx, C0, /*bRecordRelStepFromPrev=*/true, /*bRecordStrikeOnset=*/false);
+						UpdateTrackState(TIdx, C0, /*bRecordRelStepFromPrev=*/!bLandedSingle, /*bRecordStrikeOnset=*/bLandedSingle);
 						PrevSingleTrackIdx = TIdx;
 					}
 					else
@@ -1312,25 +1352,28 @@ namespace ADO_NS
 				else if (PrevAll.Num() == 1 && CurAll.Num() == 2)
 				{
 					const FVector2D P0 = ToXY(PrevAll[0]), C0 = ToXY(CurAll[0]), C1 = ToXY(CurAll[1]);
-					const int32 BestCur = (FVector2D::Distance(P0, C0) <= FVector2D::Distance(P0, C1)) ? 0 : 1;
+					const int32 StanceTrack = (PrevSingleTrackIdx == 0 || PrevSingleTrackIdx == 1)
+						? PrevSingleTrackIdx
+						: ((bTrackValid[0] && bTrackValid[1])
+							? ((FVector2D::Distance(TrackXY[0], P0) <= FVector2D::Distance(TrackXY[1], P0)) ? 0 : 1)
+							: 0);
+					int32 BestCur = (FVector2D::Distance(P0, C0) <= FVector2D::Distance(P0, C1)) ? 0 : 1;
+					if (PrevFP.bHasPelvis && CurFP.bHasPelvis && bHasPrevTrackRelStep[StanceTrack])
+					{
+						// Predict continuing stance foot position in pelvis-relative space so an in-place
+						// sliding stance foot never swaps with the newly landed opposite foot!
+						const FVector2D PredStanceRel = (P0 - PrevFP.PelvisXY) + PrevTrackRelStep[StanceTrack];
+						const double D0 = FVector2D::Distance(C0 - CurFP.PelvisXY, PredStanceRel);
+						const double D1 = FVector2D::Distance(C1 - CurFP.PelvisXY, PredStanceRel);
+						BestCur = (D0 <= D1) ? 0 : 1;
+					}
 					if (PrevAll[0].Z <= PlantBandZ && CurAll[BestCur].Z <= PlantBandZ)
 					{
 						PlantedIntervals.Add({ p, (ToXY(CurAll[BestCur]) - P0) * InvDt });
 					}
-					if (bTrackValid[0] && bTrackValid[1])
-					{
-						const int32 StanceTrack = (PrevSingleTrackIdx == 0 || PrevSingleTrackIdx == 1)
-							? PrevSingleTrackIdx
-							: ((FVector2D::Distance(TrackXY[0], P0) <= FVector2D::Distance(TrackXY[1], P0)) ? 0 : 1);
-						const int32 LandingTrack = 1 - StanceTrack;
-						UpdateTrackState(StanceTrack, ToXY(CurAll[BestCur]), /*bRecordRelStepFromPrev=*/true, /*bRecordStrikeOnset=*/false);
-						UpdateTrackState(LandingTrack, ToXY(CurAll[1 - BestCur]), /*bRecordRelStepFromPrev=*/false, /*bRecordStrikeOnset=*/true);
-					}
-					else
-					{
-						UpdateTrackState(0, C0, /*bRecordRelStepFromPrev=*/false, /*bRecordStrikeOnset=*/true);
-						UpdateTrackState(1, C1, /*bRecordRelStepFromPrev=*/false, /*bRecordStrikeOnset=*/true);
-					}
+					const int32 LandingTrack = 1 - StanceTrack;
+					UpdateTrackState(StanceTrack, ToXY(CurAll[BestCur]), /*bRecordRelStepFromPrev=*/true, /*bRecordStrikeOnset=*/false);
+					UpdateTrackState(LandingTrack, ToXY(CurAll[1 - BestCur]), /*bRecordRelStepFromPrev=*/false, /*bRecordStrikeOnset=*/true);
 					PrevSingleTrackIdx = INDEX_NONE;
 				}
 				else if (PrevAll.Num() == 1 && CurAll.Num() == 1)
