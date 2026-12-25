@@ -11,6 +11,9 @@
 
 #include "AssetCompilingManager.h"
 #include "Components/PrimitiveComponent.h"
+#include "Engine/World.h"
+#include "FXSystem.h"
+#include "GameFramework/Actor.h"
 #include "GroomAsset.h"
 #include "GroomBindingAsset.h"
 #include "GroomBindingBuilder.h"
@@ -27,9 +30,13 @@
 #include "Misc/App.h"
 #include "Misc/PackageName.h"
 #include "Misc/Paths.h"
+#include "Misc/ScopeExit.h"
 #include "Modules/ModuleManager.h"
+#include "PipelineStateCache.h"
 #include "RHI.h"
 #include "RHIGPUReadback.h"
+#include "RenderGraphBuilder.h"
+#include "RenderGraphUtils.h"
 #include "RenderingThread.h"
 #include "UObject/GCObjectScopeGuard.h"
 #include "UObject/Package.h"
@@ -412,6 +419,252 @@ namespace ADO_NS
 			}
 		}
 
+		inline void CollectUninitializedGroomGuideGroups(UGroomComponent* GroomComp, TArray<bool>& OutGroupUninitialized)
+		{
+			OutGroupUninitialized.Reset();
+			if (!IsValid(GroomComp)) return;
+			FlushRenderingCommands();
+			const uint32 NumGroups = GroomComp->GetGroupCount();
+			OutGroupUninitialized.SetNumZeroed(static_cast<int32>(NumGroups));
+			for (uint32 g = 0; g < NumGroups; ++g)
+			{
+				const FHairGroupInstance* Inst = GroomComp->GetGroupInstance(static_cast<int32>(g));
+				OutGroupUninitialized[static_cast<int32>(g)] =
+					(Inst && Inst->Guides.IsValid() && Inst->Guides.DeformedResource && !Inst->Guides.DeformedResource->bIsInitialized);
+			}
+		}
+
+		// Synchronously compile and prime any Niagara simulation components owned by UGroomComponent
+		// (e.g. /HairStrands/Emitters/StableSpringsSystem or StableRodsSystem) with zero Niagara link dependency.
+		// UE 5.9 UNiagaraSystem is not registered with FAssetCompilingManager, so a freshly spawned simulated groom
+		// can leave NiagaraComponents in bAwaitingActivationDueToNotReady while WarmupVirtualTextures allocates
+		// uninitialized Guides.DeformedResource VRAM (GroomResources.cpp:1415) and SceneCapture skips GPU particle
+		// ticks (SceneView.h:1971), causing RunHairStrandsInterpolation_Strands to read garbage guide positions.
+		inline void FlushAndPrimeGroomNiagaraSimulation(
+			UGroomComponent* GroomComp,
+			const TArray<bool>& GroupGuidesUninitializedBeforeWarmup)
+		{
+			if (!IsValid(GroomComp) || IsRunningCommandlet()) return;
+			const bool bHasHardwareRhi = !GUsingNullRHI && GDynamicRHI != nullptr && FApp::CanEverRender();
+			if (!bHasHardwareRhi) return;
+			UWorld* World = GroomComp->GetWorld();
+			if (!World) return;
+
+			// Respect hidden groom components (GroomComponent.cpp:3830-3842 intentionally deactivates their Niagara sim).
+			const AActor* Owner = GroomComp->GetOwner();
+			bool bGroomHidden = !GroomComp->IsVisible() || (Owner && Owner->IsHidden());
+#if WITH_EDITOR
+			bGroomHidden |= (Owner && Owner->IsHiddenEd());
+#endif
+			if (bGroomHidden) return;
+
+			const FArrayProperty* NiagaraArrProp = CastField<FArrayProperty>(
+				UGroomComponent::StaticClass()->FindPropertyByName(TEXT("NiagaraComponents")));
+			const FObjectPropertyBase* ElemObjProp = NiagaraArrProp ? CastField<FObjectPropertyBase>(NiagaraArrProp->Inner) : nullptr;
+			if (!NiagaraArrProp || !ElemObjProp) return;
+
+			struct FSimCompEntry
+			{
+				int32 GroupIndex = INDEX_NONE;
+				TWeakObjectPtr<UPrimitiveComponent> Comp;
+			};
+			TArray<FSimCompEntry> SimComps;
+			FScriptArrayHelper ArrHelper(NiagaraArrProp, NiagaraArrProp->ContainerPtrToValuePtr<void>(GroomComp));
+			for (int32 i = 0; i < ArrHelper.Num(); ++i)
+			{
+				UPrimitiveComponent* NC = Cast<UPrimitiveComponent>(ElemObjProp->GetObjectPropertyValue(ArrHelper.GetRawPtr(i)));
+				if (!IsValid(NC) || !NC->IsRegistered() || NC->GetWorld() != World) continue;
+				const FObjectPropertyBase* AssetProp = FindFProperty<FObjectPropertyBase>(NC->GetClass(), TEXT("Asset"));
+				if (!AssetProp || AssetProp->GetObjectPropertyValue_InContainer(NC) == nullptr) continue;
+				if (NC->FindFunction(TEXT("AdvanceSimulation")) == nullptr) continue;
+				SimComps.Add({ i, NC });
+			}
+			if (SimComps.IsEmpty()) return;
+
+			TWeakObjectPtr<UGroomComponent> WeakGroom(GroomComp);
+			// Capture bInitSimulation up front: CreateResources() and ResetSimulation() set it true and
+			// UGroomComponent::TickComponent clears it false on settled live PIE grooms (GroomComponent.cpp:2056,2759,3888),
+			// catching freshly spawned or reset grooms even if an earlier SceneCapture already allocated Guides.DeformedResource.
+			const bool bGroomInitSimulation = GroomComp->bInitSimulation;
+
+			// Override Niagara compile-wait, PSO precache, and GPU tick-flush CVars across activation and priming.
+			// Note: UGroomComponent::CreateHairSimulation sets NiagaraComponent->SetVisibility(false) by default
+			// (GroomComponent.cpp:1614), so never gate groom simulation flushing on NC->IsVisible().
+			FScopedIntCVarOverrides ScopedSimCVars(/*bInFlushBeforeAndAfter=*/true);
+			ScopedSimCVars.OverrideIntIf(TEXT("fx.Niagara.ForceWaitForCompilationOnActivate"), 0, 1);
+			ScopedSimCVars.OverrideIntIfNotEqual(TEXT("r.PSOPrecaching"), 0);
+			ScopedSimCVars.OverrideInt(TEXT("fx.Niagara.Batcher.TickFlush.Mode"), 1);
+			ScopedSimCVars.OverrideInt(TEXT("fx.Niagara.Batcher.TickFlush.MaxQueuedFrames"), 1);
+
+			struct FAdvanceSimParams
+			{
+				int32 TickCount;
+				float TickDeltaSeconds;
+			};
+
+			bool bHasAnyActiveSim = false;
+			TArray<int32> PrimedGroupIndices;
+			for (const FSimCompEntry& Entry : SimComps)
+			{
+				UPrimitiveComponent* NC = Entry.Comp.Get();
+				if (!IsValid(NC)) continue;
+
+				const FBoolProperty* AutoDestroyProp = FindFProperty<FBoolProperty>(NC->GetClass(), TEXT("bAutoDestroy"));
+				const bool bSavedAutoDestroy = AutoDestroyProp ? AutoDestroyProp->GetPropertyValue_InContainer(NC) : false;
+				if (AutoDestroyProp && bSavedAutoDestroy)
+				{
+					AutoDestroyProp->SetPropertyValue_InContainer(NC, false);
+				}
+				ON_SCOPE_EXIT
+				{
+					if (AutoDestroyProp && bSavedAutoDestroy)
+					{
+						if (UPrimitiveComponent* LiveNC = Entry.Comp.Get(); IsValid(LiveNC))
+						{
+							AutoDestroyProp->SetPropertyValue_InContainer(LiveNC, true);
+						}
+					}
+				};
+
+				bool bJustActivated = false;
+				// When StableSpringsSystem/StableRodsSystem was still compiling during CreateHairSimulation(),
+				// UNiagaraComponent::ActivateInternal left the component inactive with ComponentTickEnabled == true
+				// (bAwaitingActivationDueToNotReady). Ticking once with ForceWaitForCompilationOnActivate=1 calls
+				// UNiagaraSystem::WaitForCompilationComplete(true) for both CPU VM and GPU compute shaders.
+				// Suppress bAutoActivate around TickComponent so intentionally inactive solo components do not
+				// spuriously re-activate via NiagaraComponent.cpp:960 while bAwaitingActivationDueToNotReady (line 933) still activates.
+				if (!NC->IsActive() && NC->IsComponentTickEnabled())
+				{
+					const bool bSavedAutoActivate = NC->bAutoActivate;
+					NC->bAutoActivate = false;
+					ON_SCOPE_EXIT
+					{
+						if (UPrimitiveComponent* LiveNC = Entry.Comp.Get(); IsValid(LiveNC))
+						{
+							LiveNC->bAutoActivate = bSavedAutoActivate;
+						}
+					};
+					FAssetCompilingManager::Get().FinishAllCompilation();
+					PipelineStateCache::WaitForAllTasks();
+					NC->TickComponent(1.0f / 60.0f, LEVELTICK_All, nullptr);
+					FAssetCompilingManager::Get().FinishAllCompilation();
+					PipelineStateCache::WaitForAllTasks();
+					NC = Entry.Comp.Get();
+					if (!IsValid(NC)) continue;
+					bJustActivated = NC->IsActive();
+				}
+
+				if (NC->IsActive())
+				{
+					bHasAnyActiveSim = true;
+					const bool bGroupGuidesUninitialized =
+						GroupGuidesUninitializedBeforeWarmup.IsValidIndex(Entry.GroupIndex) &&
+						GroupGuidesUninitializedBeforeWarmup[Entry.GroupIndex];
+					// Prime newly-activated, freshly-allocated, or un-ticked/reset simulated guide buffers (2 ticks under
+					// initial ResetSimulation populates Guides.DeformedResource cleanly without resetting settled live sims).
+					if (bJustActivated || bGroupGuidesUninitialized || bGroomInitSimulation)
+					{
+						if (UFunction* AdvFn = NC->FindFunction(TEXT("AdvanceSimulation")))
+						{
+							if (AdvFn->ParmsSize == sizeof(FAdvanceSimParams) && AdvFn->GetReturnProperty() == nullptr)
+							{
+								FAdvanceSimParams Params{ 2, 1.0f / 60.0f };
+								NC->ProcessEvent(AdvFn, &Params);
+								NC = Entry.Comp.Get();
+								if (IsValid(NC))
+								{
+									NC->MarkRenderDynamicDataDirty();
+								}
+								PrimedGroupIndices.AddUnique(Entry.GroupIndex);
+							}
+						}
+					}
+				}
+			}
+
+			if ((!PrimedGroupIndices.IsEmpty() || bHasAnyActiveSim) && WeakGroom.IsValid())
+			{
+				if (UWorld* LiveWorld = WeakGroom->GetWorld())
+				{
+					LiveWorld->SendAllEndOfFrameUpdates();
+					// Flush queued GPUComputeSim Niagara ticks directly (dt=0.0f is a no-op when PendingTicks is empty).
+					if (LiveWorld->FXSystem != nullptr)
+					{
+						static const FName NiagaraBatcherName(TEXT("FNiagaraGpuComputeDispatch"));
+						if (FFXSystemInterface* NiagaraBatcher = LiveWorld->FXSystem->GetInterface(NiagaraBatcherName))
+						{
+							NiagaraBatcher->Tick(LiveWorld, 0.0f);
+						}
+					}
+				}
+				FlushRenderingCommands();
+
+				// Live Niagara simulation writes only Guides.DeformedResource::Current (NiagaraDataInterfaceHairStrands.cpp:350).
+				// Mirror Current -> Previous for every primed group so multi-pass SceneCapture AOVs (Depth/HDR, Normal, BaseColor)
+				// never swap onto un-primed Previous buffers under r.HairStrands.SwapType==0 (BeginOfFrame) or 1 (EndOfFrame).
+				if (!PrimedGroupIndices.IsEmpty() && WeakGroom.IsValid())
+				{
+					struct FGuideMirrorCopy
+					{
+						TRefCountPtr<FRDGPooledBuffer> Src;
+						TRefCountPtr<FRDGPooledBuffer> Dst;
+					};
+					TArray<FGuideMirrorCopy> MirrorCopies;
+					UGroomComponent* LiveGroom = WeakGroom.Get();
+					const uint32 LiveGroupCount = LiveGroom->GetGroupCount();
+					for (int32 GroupIndex : PrimedGroupIndices)
+					{
+						if (GroupIndex < 0 || static_cast<uint32>(GroupIndex) >= LiveGroupCount) continue;
+						const FHairGroupInstance* Inst = LiveGroom->GetGroupInstance(GroupIndex);
+						if (!Inst || !Inst->Guides.IsValid() || !Inst->Guides.DeformedResource || !Inst->Guides.DeformedResource->bIsInitialized) continue;
+						FHairStrandsDeformedResource* DefRes = Inst->Guides.DeformedResource;
+						DefRes->SetPositionOffset(
+							FHairStrandsDeformedResource::EFrameType::Previous,
+							DefRes->GetPositionOffset(FHairStrandsDeformedResource::EFrameType::Current));
+
+						auto QueueMirror = [&MirrorCopies](const FRDGExternalBuffer& SrcExt, const FRDGExternalBuffer& DstExt)
+						{
+							if (SrcExt.Buffer.IsValid() && DstExt.Buffer.IsValid() && SrcExt.Buffer != DstExt.Buffer)
+							{
+								const uint64 CopyBytes = FMath::Min<uint64>(SrcExt.Buffer->GetSize(), DstExt.Buffer->GetSize());
+								if (CopyBytes > 0)
+								{
+									MirrorCopies.Add({ SrcExt.Buffer, DstExt.Buffer });
+								}
+							}
+						};
+						QueueMirror(
+							DefRes->GetBuffer(FHairStrandsDeformedResource::EFrameType::Current),
+							DefRes->GetBuffer(FHairStrandsDeformedResource::EFrameType::Previous));
+						QueueMirror(
+							DefRes->GetPositionOffsetBuffer(FHairStrandsDeformedResource::EFrameType::Current),
+							DefRes->GetPositionOffsetBuffer(FHairStrandsDeformedResource::EFrameType::Previous));
+					}
+					if (!MirrorCopies.IsEmpty())
+					{
+						ENQUEUE_RENDER_COMMAND(ADODataOpticsMirrorPrimedGroomGuides)(
+							[Copies = MoveTemp(MirrorCopies)](FRHICommandListImmediate& RHICmdList)
+							{
+								FRDGBuilder GraphBuilder(RHICmdList);
+								for (const FGuideMirrorCopy& Copy : Copies)
+								{
+									if (!Copy.Src.IsValid() || !Copy.Dst.IsValid()) continue;
+									const uint64 CopyBytes = FMath::Min<uint64>(Copy.Src->GetSize(), Copy.Dst->GetSize());
+									if (CopyBytes == 0) continue;
+									FRDGBufferRef SrcBuf = GraphBuilder.RegisterExternalBuffer(Copy.Src);
+									FRDGBufferRef DstBuf = GraphBuilder.RegisterExternalBuffer(Copy.Dst);
+									AddCopyBufferPass(GraphBuilder, DstBuf, 0, SrcBuf, 0, CopyBytes);
+									GraphBuilder.SetBufferAccessFinal(SrcBuf, ERHIAccess::SRVMask);
+									GraphBuilder.SetBufferAccessFinal(DstBuf, ERHIAccess::SRVMask);
+								}
+								GraphBuilder.Execute();
+							});
+						FlushRenderingCommands();
+					}
+				}
+			}
+		}
+
 		inline FGroomValidationReport InspectGroomDataOpticsImpl(
 			UPrimitiveComponent* InGroomComp,
 			UPrimitiveComponent* OptionalHeadgearComponent,
@@ -514,7 +767,21 @@ namespace ADO_NS
 				float FovDeg = 32.0f;
 				ComputeGroomCam(Bounds, CamLoc, CamRot, Dist, FovDeg);
 
+				TArray<bool> GroupGuidesUninitializedBeforeWarmup;
+				CollectUninitializedGroomGuideGroups(GroomComponent, GroupGuidesUninitializedBeforeWarmup);
 				Session.WarmupVirtualTextures(ShowComps, CamLoc, CamRot, /*bOrtho=*/false, FovDeg, 2, /*bEnableHairStrands=*/true);
+				TWeakObjectPtr<UPrimitiveComponent> WeakHeadgear(OptionalHeadgearComponent);
+				FlushAndPrimeGroomNiagaraSimulation(GroomComponent, GroupGuidesUninitializedBeforeWarmup);
+				if (!IsValid(GroomComponent))
+				{
+					Report.SummaryLog = TEXT("[AgentDataOptics — Groom] Failed: GroomComponent became invalid during Niagara simulation warmup.");
+					return Report;
+				}
+				if (OptionalHeadgearComponent && !WeakHeadgear.IsValid())
+				{
+					ShowComps.Remove(OptionalHeadgearComponent);
+					OptionalHeadgearComponent = nullptr;
+				}
 
 				bool bGotWithHair = Session.CaptureAovFrame(ShowComps, CamLoc, CamRot, /*bOrtho=*/false, FovDeg, /*bBase=*/true, /*bHdr=*/true, WithHairAov, /*bEnableHair=*/true);
 
@@ -2947,6 +3214,7 @@ namespace ADO_NS
 					{
 						PrepComps.AddUnique(ParentSkinned);
 					}
+					FAssetCompilingManager::Get().FinishAllCompilation();
 					Session.PrepareFrameForComponents(PrepComps);
 					// Populate bound parent FGPUSkinCache BEFORE rendering bound groom so strands don't evaluate to NaN!
 					for (USkinnedMeshComponent* ParentSkinned : BoundParentSkinnedComps)
@@ -2964,9 +3232,12 @@ namespace ADO_NS
 					const float Dist = (Span * 0.68f) / FMath::Max(FMath::Tan(FMath::DegreesToRadians(FovDeg * 0.5f)), 0.1f);
 					const FVector CamLoc = Center + FVector(Dist * 0.45, Dist * 0.92, Span * 0.12);
 					const FRotator CamRot = (Center - CamLoc).Rotation();
+					TArray<bool> GroupGuidesUninitializedBeforeWarmup;
+					CollectUninitializedGroomGuideGroups(GroomComp, GroupGuidesUninitializedBeforeWarmup);
 					Session.WarmupVirtualTextures(ShowComps, CamLoc, CamRot, /*bOrtho=*/false, FovDeg, 2, /*bEnableHairStrands=*/true);
+					FlushAndPrimeGroomNiagaraSimulation(GroomComp, GroupGuidesUninitializedBeforeWarmup);
 					FAovFrame Frame;
-					if (Session.CaptureAovFrame(ShowComps, CamLoc, CamRot, /*bOrtho=*/false, FovDeg, /*bBase=*/true, /*bHdr=*/true, Frame, /*bEnableHair=*/true) && Frame.Width > 0)
+					if (IsValid(GroomComp) && Session.CaptureAovFrame(ShowComps, CamLoc, CamRot, /*bOrtho=*/false, FovDeg, /*bBase=*/true, /*bHdr=*/true, Frame, /*bEnableHair=*/true) && Frame.Width > 0)
 					{
 						const bool bHasFallbackMat = CheckComponentHasFallbackOrInvalidMaterial(GroomComp, /*bVerifyRuntimeShaderMap=*/true);
 						const FString Footer = FString::Printf(
