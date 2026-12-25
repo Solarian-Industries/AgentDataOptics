@@ -77,6 +77,7 @@ VERIFIED_UE59_CVARS: dict[str, str] = {
     "r.MegaLights.Allowed": "Source/Runtime/Renderer/Private/MegaLights/MegaLights.cpp",
     "r.MegaLights.DefaultShadowMethod": "Source/Runtime/Renderer/Private/MegaLights/MegaLights.cpp",
     "r.MegaLights.EnableForProject": "Source/Runtime/Renderer/Private/MegaLights/MegaLights.cpp",
+    "r.MegaLights.HardwareRayTracing": "Source/Runtime/Renderer/Private/MegaLights/MegaLightsRayTracing.cpp",
     "r.MegaLights.Supported": "Source/Runtime/Renderer/Private/MegaLights/MegaLights.cpp",
     "r.MeshDrawCommands.AllowOnDemandShaderCreation": "Source/Runtime/Renderer/Private/MeshDrawCommands.cpp",
     "r.MeshDrawCommands.ParallelPassSetup": "Source/Runtime/Renderer/Private/MeshDrawCommands.cpp",

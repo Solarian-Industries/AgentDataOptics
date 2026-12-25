@@ -207,9 +207,10 @@ namespace ADO_NS
 		const FString& OptionalDiagnosticStripPngPath)
 	{
 		FNiagaraVfxOpticsReport Report;
-		if (!IsValid(VfxComponent) || !VfxComponent->GetWorld())
+		if (!IsValid(VfxComponent) || VfxComponent->IsTemplate() || !VfxComponent->GetWorld())
 		{
-			Report.SummaryLog = TEXT("[AgentDataOptics — NiagaraVfx] Failed: VfxComponent or World is null.");
+			Report.FailureCode = TEXT("VFX_CAPTURE_FAILED");
+			Report.SummaryLog = TEXT("[AgentDataOptics — NiagaraVfx] Failed: VfxComponent is null, invalid, a template/CDO, or has no World.");
 			return Report;
 		}
 
@@ -237,6 +238,7 @@ namespace ADO_NS
 		const bool bHasAutoDestroyProp = bIsNiagaraLike && NiagaraVfxInternal::TryReflectiveBoolPropertyGet(VfxComponent, TEXT("bAutoDestroy"), bSavedAutoDestroy);
 		bool bSavedForceSolo = false;
 		const bool bHasForceSoloState = bIsNiagaraLike && NiagaraVfxInternal::TryReflectiveBoolGetter(VfxComponent, TEXT("GetForceSolo"), bSavedForceSolo);
+		bool bForcedSoloForAudit = false;
 		bool bSavedPaused = false;
 		const bool bHasPausedState = bIsNiagaraLike && NiagaraVfxInternal::TryReflectiveBoolGetter(VfxComponent, TEXT("IsPaused"), bSavedPaused);
 		const bool bSavedTickEnabled = VfxComponent->IsComponentTickEnabled();
@@ -258,7 +260,7 @@ namespace ADO_NS
 			{
 				NiagaraVfxInternal::TryReflectiveBoolPropertySet(LiveComp, TEXT("bAutoDestroy"), true);
 			}
-			if (bHasForceSoloState && !bSavedForceSolo)
+			if (bForcedSoloForAudit)
 			{
 				NiagaraVfxInternal::TryReflectiveBoolCall(LiveComp, TEXT("SetForceSolo"), false);
 			}
@@ -266,7 +268,14 @@ namespace ADO_NS
 			{
 				NiagaraVfxInternal::TryReflectiveBoolCall(LiveComp, TEXT("SetPaused"), true);
 			}
-			LiveComp->SetComponentTickEnabled(bSavedTickEnabled);
+			// UNiagaraComponent strictly owns its own ComponentTickEnabled state (NiagaraComponent.cpp:945-952,
+			// 1491, 1845, 4792: ensure(SystemInstanceController->IsSolo() == IsComponentTickEnabled())) across
+			// activation, SetForceSolo(), and OnSystemComplete(), and this audit never toggles tick on Niagara.
+			// Restore ComponentTickEnabled only on non-Niagara components (e.g. Cascade UParticleSystemComponent).
+			if (!bIsNiagaraLike)
+			{
+				LiveComp->SetComponentTickEnabled(bSavedTickEnabled);
+			}
 			if (UWorld* RestoreW = LiveComp->GetWorld())
 			{
 				RestoreW->SendAllEndOfFrameUpdates();
@@ -306,6 +315,10 @@ namespace ADO_NS
 		// are still alive when VfxAov0 is captured, while looping emitters have spawned initial particles.
 		if (bIsNiagaraLike && bEmitterActiveAndVisible && Report.bUsedHardwareRhi)
 		{
+			if (bHasForceSoloState && !bSavedForceSolo)
+			{
+				bForcedSoloForAudit = true;
+			}
 			if (!NiagaraVfxInternal::TryAdvanceNiagaraSimulation(VfxComponent, 2, 0.033f, /*bInitialWarmup=*/true) || !WeakVfxComp.IsValid())
 			{
 				Report.FailureCode = TEXT("VFX_CAPTURE_FAILED");
@@ -345,6 +358,7 @@ namespace ADO_NS
 
 		FAovFrame BgAov, BgAov1, VfxAov0, VfxAov1, VfxAov1Next;
 		bool bReframedMidLife = false;
+		bool bZoomedFromFixedBounds = false;
 		bool bGpuCaptureFailed = false;
 		if (Session.HasHardwareRhi())
 		{
@@ -461,6 +475,38 @@ namespace ADO_NS
 					else
 					{
 						VfxComponent->TickComponent(0.05f, LEVELTICK_All, nullptr);
+						if (WeakVfxComp.IsValid())
+						{
+							VfxComponent->UpdateBounds();
+							VfxComponent->MarkRenderDynamicDataDirty();
+							if (UWorld* W = VfxComponent->GetWorld())
+							{
+								W->SendAllEndOfFrameUpdates();
+							}
+							FlushRenderingCommands();
+							if (WeakVfxComp.IsValid())
+							{
+								const FBox MidBounds = VfxComponent->CalcBounds(VfxComponent->GetComponentTransform()).GetBox();
+								const bool bMidFinite = MidBounds.IsValid &&
+									!MidBounds.Min.ContainsNaN() && !MidBounds.Max.ContainsNaN() &&
+									FMath::IsFinite(MidBounds.Min.X) && FMath::IsFinite(MidBounds.Min.Y) && FMath::IsFinite(MidBounds.Min.Z) &&
+									FMath::IsFinite(MidBounds.Max.X) && FMath::IsFinite(MidBounds.Max.Y) && FMath::IsFinite(MidBounds.Max.Z);
+								const double MidSpanD = bMidFinite ? MidBounds.GetSize().Size() : 0.0;
+								if (MidBounds.IsValid && (!bMidFinite || !FMath::IsFinite(MidSpanD) || MidSpanD > static_cast<double>(FLT_MAX) * 0.5))
+								{
+									Report.BoundsSpanCm = -1.0f;
+									Report.bDetectedBoundsExplosion = true;
+								}
+								else if (bMidFinite && Report.BoundsSpanCm >= 0.0f)
+								{
+									Report.BoundsSpanCm = FMath::Max(Report.BoundsSpanCm, static_cast<float>(MidSpanD));
+									if (Report.BoundsSpanCm > MaxAllowedBoundsSpanCm)
+									{
+										Report.bDetectedBoundsExplosion = true;
+									}
+								}
+							}
+						}
 					}
 
 					bool bGot1 = false;
@@ -634,6 +680,16 @@ namespace ADO_NS
 											else if (WeakVfxComp.IsValid())
 											{
 												VfxComponent->TickComponent(0.05f, LEVELTICK_All, nullptr);
+												if (WeakVfxComp.IsValid())
+												{
+													VfxComponent->UpdateBounds();
+													VfxComponent->MarkRenderDynamicDataDirty();
+													if (UWorld* W = VfxComponent->GetWorld())
+													{
+														W->SendAllEndOfFrameUpdates();
+													}
+													FlushRenderingCommands();
+												}
 												bGotZoomNext = WeakVfxComp.IsValid() &&
 													Session.CaptureHdrPassWithShowFlags({ VfxComponent }, TightCamLoc, TightCamRot, /*bOrtho=*/false, 45.0f, HdrFlags, ZoomVfx1Next);
 												if (!bGotZoomNext)
@@ -647,6 +703,7 @@ namespace ADO_NS
 												VfxAov1.HdrColorPixels = MoveTemp(ZoomVfx1);
 												VfxAov1Next.HdrColorPixels = bGotZoomNext ? MoveTemp(ZoomVfx1Next) : TArray<FLinearColor>();
 												bReframedMidLife = true;
+												bZoomedFromFixedBounds = true;
 											}
 										}
 									}
@@ -774,7 +831,11 @@ namespace ADO_NS
 				ActivePx = FMath::Max(ActivePx0, ActivePx1);
 				const float Ratio0 = (ActivePx0 > 0) ? (static_cast<float>(OverbrightPx0) / static_cast<float>(ActivePx0)) : 0.0f;
 				const float Ratio1 = (ActivePx1 > 0) ? (static_cast<float>(OverbrightPx1) / static_cast<float>(ActivePx1)) : 0.0f;
-				EffectiveOverbrightRatio = FMath::Max(Ratio0, Ratio1);
+				// When Cam1 zoomed in from wide FixedBounds or Cam0 captured only a tiny distant speck
+				// (< Max(16, ActivePx1 / 8)), do not let Cam0's noisy denominator trigger false VFX_HDR_BLOOM_BLOWOUT
+				// (PeakHdrLuminance was already updated from both passes).
+				const bool bIgnoreDistantCam0Ratio = (ActivePx1 > 0) && (bZoomedFromFixedBounds || ActivePx0 < FMath::Max(16, ActivePx1 / 8));
+				EffectiveOverbrightRatio = bIgnoreDistantCam0Ratio ? Ratio1 : FMath::Max(Ratio0, Ratio1);
 			}
 			else
 			{

@@ -149,13 +149,31 @@ namespace ADO_NS
 			if (Cast<UMeshComponent>(P) != nullptr)
 			{
 				const FString ClsName = P->GetClass() ? P->GetClass()->GetName() : FString();
-				return !ClsName.Contains(TEXT("GroomComponent")) &&
-					!ClsName.Contains(TEXT("WidgetComponent")) &&
-					!ClsName.Contains(TEXT("HeterogeneousVolumeComponent")) &&
-					!ClsName.Contains(TEXT("CableComponent")) &&
-					!ClsName.Contains(TEXT("PaperSpriteComponent")) &&
-					!ClsName.Contains(TEXT("PaperFlipbookComponent")) &&
-					!ClsName.Contains(TEXT("PaperTileMapComponent"));
+				if (ClsName.Contains(TEXT("GroomComponent")) ||
+					ClsName.Contains(TEXT("WidgetComponent")) ||
+					ClsName.Contains(TEXT("HeterogeneousVolumeComponent")) ||
+					ClsName.Contains(TEXT("CableComponent")) ||
+					ClsName.Contains(TEXT("PaperSpriteComponent")) ||
+					ClsName.Contains(TEXT("PaperFlipbookComponent")) ||
+					ClsName.Contains(TEXT("PaperTileMapComponent")))
+				{
+					return false;
+				}
+				if (ClsName.Contains(TEXT("GeometryCollectionComponent")))
+				{
+					if (const FObjectPropertyBase* RestProp = FindFProperty<FObjectPropertyBase>(P->GetClass(), TEXT("RestCollection")))
+					{
+						return RestProp->GetObjectPropertyValue_InContainer(P) != nullptr;
+					}
+				}
+				if (ClsName.Contains(TEXT("GeometryCacheComponent")))
+				{
+					if (const FObjectPropertyBase* CacheProp = FindFProperty<FObjectPropertyBase>(P->GetClass(), TEXT("GeometryCache")))
+					{
+						return CacheProp->GetObjectPropertyValue_InContainer(P) != nullptr;
+					}
+				}
+				return true;
 			}
 			return false;
 		};
@@ -245,8 +263,10 @@ namespace ADO_NS
 				Act->GetComponents<UPrimitiveComponent>(Prims);
 				for (UPrimitiveComponent* P : Prims)
 				{
-					if (!IsRenderableMeshPrim(P)) continue;
-					const FBox CoarseB = P->CalcBounds(P->GetComponentTransform()).GetBox();
+					if (!IsRenderableMeshPrim(P, /*bAllowInstancedMesh=*/true)) continue;
+					const FBoxSphereBounds CoarseBSB = P->CalcBounds(P->GetComponentTransform());
+					if (CoarseBSB.SphereRadius <= KINDA_SMALL_NUMBER || CoarseBSB.Origin.ContainsNaN() || CoarseBSB.BoxExtent.ContainsNaN()) continue;
+					const FBox CoarseB = CoarseBSB.GetBox();
 					if (!CoarseB.IsValid) continue;
 					FLazySupportPrim Entry;
 					Entry.Prim = P;
@@ -271,7 +291,7 @@ namespace ADO_NS
 			FBox FallbackBounds(ForceInit);
 			for (UPrimitiveComponent* P : Prims)
 			{
-				if (!IsRenderableMeshPrim(P) || !IsMeshPrimWithValidAsset(P)) continue;
+				if (!IsRenderableMeshPrim(P, /*bAllowInstancedMesh=*/true) || !IsMeshPrimWithValidAsset(P)) continue;
 				FActualGpuMeshReadbackData Geom;
 				if (ExtractActualWorldGeometryForPrimitive(P, Geom) && Geom.WorldPositions.Num() > 0)
 				{
@@ -287,7 +307,7 @@ namespace ADO_NS
 				else
 				{
 					const FBoxSphereBounds BSB = P->CalcBounds(P->GetComponentTransform());
-					if (BSB.GetBox().IsValid && !BSB.Origin.ContainsNaN() && !BSB.BoxExtent.ContainsNaN())
+					if (BSB.SphereRadius > KINDA_SMALL_NUMBER && BSB.GetBox().IsValid && !BSB.Origin.ContainsNaN() && !BSB.BoxExtent.ContainsNaN())
 					{
 						FallbackBounds += BSB.GetBox();
 					}

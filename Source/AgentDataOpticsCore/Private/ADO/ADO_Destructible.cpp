@@ -18,11 +18,15 @@
 #include "GeometryCollection/GeometryCollectionComponent.h"
 #include "GeometryCollection/GeometryCollectionExternalRenderInterface.h"
 #include "GeometryCollection/GeometryCollectionObject.h"
+#include "HAL/IConsoleManager.h"
 #include "Materials/Material.h"
 #include "Materials/MaterialInterface.h"
+#include "MaterialShared.h"
+#include "Misc/App.h"
 #include "Misc/Paths.h"
 #include "Misc/ScopeExit.h"
 #include "PreviewScene.h"
+#include "RHI.h"
 #include "RenderingThread.h"
 #include "UObject/GCObjectScopeGuard.h"
 
@@ -72,24 +76,60 @@ namespace ADO_NS
 			GCComp->RegisterComponent();
 		}
 
-		Report.bFallbackMaterialDetected = CheckComponentHasFallbackOrInvalidMaterial(GCComp);
+		// Two-pass material validation (matching ADO_MultiComponent.cpp):
+		// Pass 1 runs BEFORE PrepareFrameForComponents / SendAllEndOfFrameUpdates so SceneProxy creation
+		// cannot call CheckMaterialUsage_Concurrent on the Editor GameThread and silently mutate missing
+		// MATUSAGE_GeometryCollections / MATUSAGE_InstancedStaticMeshes / MATUSAGE_StaticMesh flags!
+		Report.bFallbackMaterialDetected = CheckComponentHasFallbackOrInvalidMaterial(GCComp, /*bVerifyRuntimeShaderMap=*/false);
 		const UMaterial* DefaultSurf = UMaterial::GetDefaultMaterial(MD_Surface);
-		auto IsBadGcMaterial = [DefaultSurf](UMaterialInterface* Mat, bool bRequireGcUsage) -> bool
+		EShaderPlatform QuerySP = GMaxRHIShaderPlatform;
+		if (EvalWorld)
+		{
+			const EShaderPlatform WorldSP = GetFeatureLevelShaderPlatform(EvalWorld->GetFeatureLevel());
+			if (WorldSP != SP_NumPlatforms)
+			{
+				QuerySP = WorldSP;
+			}
+		}
+		auto IsBadGcMaterialReadOnly = [DefaultSurf](
+			UMaterialInterface* Mat,
+			bool bRequireGcUsage,
+			bool bRequireIsmUsage,
+			bool bRequireStaticMeshUsage,
+			bool bAllowNaniteForStaticMesh) -> bool
 		{
 			UMaterial* BaseMat = Mat ? Mat->GetMaterial() : nullptr;
 			if (!BaseMat || BaseMat == DefaultSurf) return true;
 			const FString Name = BaseMat->GetName();
 			if (Name.Contains(TEXT("WorldGridMaterial")) || Name.Equals(TEXT("DefaultMaterial"), ESearchCase::IgnoreCase)) return true;
-			if (bRequireGcUsage && !BaseMat->bUsedAsSpecialEngineMaterial && !BaseMat->GetUsageByFlag(MATUSAGE_GeometryCollections)) return true;
+			if (!BaseMat->bUsedAsSpecialEngineMaterial)
+			{
+				if (bRequireGcUsage && !BaseMat->GetUsageByFlag(MATUSAGE_GeometryCollections)) return true;
+				if (bRequireIsmUsage && !BaseMat->GetUsageByFlag(MATUSAGE_InstancedStaticMeshes)) return true;
+				if (bRequireStaticMeshUsage && !BaseMat->GetUsageByFlag(MATUSAGE_StaticMesh) &&
+					!(bAllowNaniteForStaticMesh && BaseMat->GetUsageByFlag(MATUSAGE_Nanite)))
+				{
+					return true;
+				}
+			}
 			return false;
+		};
+		auto HasIncompleteGpuShaderMap = [QuerySP](UMaterialInterface* Mat) -> bool
+		{
+			if (!Mat) return true;
+			const FMaterialResource* MatRes = Mat->GetMaterialResource(QuerySP);
+			return (!MatRes || !MatRes->IsGameThreadShaderMapComplete());
 		};
 
 		// Inspect exact FGeometryCollection::Internal + MaterialID arrays so internal fracture faces are checked
 		// on their true material slots (handles single-material collections at slot 0 and avoids false-flagging
-		// multi-material exterior slots m >= 1). Also check RootProxyData materials!
+		// multi-material exterior slots m >= 1). Also check active RootProxyData materials according to the
+		// actual custom renderer class (UGeometryCollectionISMPoolRenderer -> MATUSAGE_InstancedStaticMeshes;
+		// UGeometryCollectionRootProxyRenderer -> MATUSAGE_StaticMesh or MATUSAGE_Nanite; native/null -> skipped).
 		const UGeometryCollection* RestCol = GCComp->GetRestCollection();
 		TSet<int32> InternalMatSlots;
 		bool bInspectedInternalFlags = false;
+		TArray<UMaterialInterface*> ActiveProxyMats;
 		if (RestCol)
 		{
 			if (const TSharedPtr<FGeometryCollection, ESPMode::ThreadSafe> ColData = RestCol->GetGeometryCollection(); ColData.IsValid())
@@ -108,22 +148,67 @@ namespace ADO_NS
 					}
 				}
 			}
-			// Check RootProxyData proxy meshes & override materials (rendered while intact instead of GCComp materials)
-			for (int32 pIdx = 0; pIdx < RestCol->RootProxyData.ProxyMeshes.Num(); ++pIdx)
+
+			// Resolve effective custom renderer (matches GeometryCollectionComponent.cpp:3698)
+			UClass* EffectiveCustomRendererClass = nullptr;
+			if (IGeometryCollectionExternalRenderInterface* LiveCustom = GCComp->GetCustomRenderer())
 			{
-				const UStaticMesh* ProxySM = RestCol->RootProxyData.ProxyMeshes[pIdx].Get();
-				if (!ProxySM) continue;
-				const TArray<FStaticMaterial>& StaticMats = ProxySM->GetStaticMaterials();
-				const bool bHasOverrides = RestCol->RootProxyData.MeshOverrideMaterials.IsValidIndex(pIdx);
-				for (int32 sIdx = 0; sIdx < StaticMats.Num(); ++sIdx)
+				if (UObject* LiveCustomObj = Cast<UObject>(LiveCustom))
 				{
-					UMaterialInterface* ProxyMat = (bHasOverrides && RestCol->RootProxyData.MeshOverrideMaterials[pIdx].Materials.IsValidIndex(sIdx) &&
-						RestCol->RootProxyData.MeshOverrideMaterials[pIdx].Materials[sIdx] != nullptr)
-						? RestCol->RootProxyData.MeshOverrideMaterials[pIdx].Materials[sIdx].Get()
-						: StaticMats[sIdx].MaterialInterface.Get();
-					if (IsBadGcMaterial(ProxyMat, /*bRequireGcUsage=*/false))
+					EffectiveCustomRendererClass = LiveCustomObj->GetClass();
+				}
+			}
+			if (!EffectiveCustomRendererClass)
+			{
+				bool bOverrideCustom = false;
+				if (const FBoolProperty* OverProp = FindFProperty<FBoolProperty>(UGeometryCollectionComponent::StaticClass(), TEXT("bOverrideCustomRenderer")))
+				{
+					bOverrideCustom = OverProp->GetPropertyValue_InContainer(GCComp);
+				}
+				if (bOverrideCustom)
+				{
+					if (const FObjectPropertyBase* TypeProp = CastField<FObjectPropertyBase>(UGeometryCollectionComponent::StaticClass()->FindPropertyByName(TEXT("CustomRendererType"))))
 					{
-						Report.bFallbackMaterialDetected = true;
+						EffectiveCustomRendererClass = Cast<UClass>(TypeProp->GetObjectPropertyValue_InContainer(GCComp));
+					}
+				}
+				else if (const FObjectPropertyBase* RestTypeProp = CastField<FObjectPropertyBase>(UGeometryCollection::StaticClass()->FindPropertyByName(TEXT("CustomRendererType"))))
+				{
+					EffectiveCustomRendererClass = Cast<UClass>(RestTypeProp->GetObjectPropertyValue_InContainer(RestCol));
+				}
+			}
+			// If an intact GC already created a native SceneProxy, custom rendering is forced off (e.g. ForceNativeRendering).
+			const bool bNativeForcedOnIntact = (GCComp->SceneProxy != nullptr) && !GCComp->IsRootBroken() && !GCComp->IsForceBrokenForCustomRenderer();
+			if (EffectiveCustomRendererClass != nullptr && !bNativeForcedOnIntact && RestCol->RootProxyData.ProxyMeshes.Num() > 0)
+			{
+				const FString RendererName = EffectiveCustomRendererClass->GetName();
+				const bool bRendererUsesIsm = RendererName.Contains(TEXT("ISM"));
+				const bool bRendererUsesStaticMeshProxy = !bRendererUsesIsm && RendererName.Contains(TEXT("RootProxy"));
+				const IConsoleVariable* NaniteCVar = IConsoleManager::Get().FindConsoleVariable(TEXT("r.Nanite"));
+				const IConsoleVariable* NaniteProjCVar = IConsoleManager::Get().FindConsoleVariable(TEXT("r.Nanite.ProjectEnabled"));
+				const bool bNaniteEnabled = (!NaniteCVar || NaniteCVar->GetInt() != 0) && (!NaniteProjCVar || NaniteProjCVar->GetInt() != 0);
+
+				for (int32 pIdx = 0; pIdx < RestCol->RootProxyData.ProxyMeshes.Num(); ++pIdx)
+				{
+					const UStaticMesh* ProxySM = RestCol->RootProxyData.ProxyMeshes[pIdx].Get();
+					if (!ProxySM) continue;
+					const bool bProxyNanite = bNaniteEnabled && ProxySM->HasValidNaniteData();
+					const TArray<FStaticMaterial>& StaticMats = ProxySM->GetStaticMaterials();
+					const bool bHasOverrides = RestCol->RootProxyData.MeshOverrideMaterials.IsValidIndex(pIdx);
+					for (int32 sIdx = 0; sIdx < StaticMats.Num(); ++sIdx)
+					{
+						UMaterialInterface* ProxyMat = (bHasOverrides && RestCol->RootProxyData.MeshOverrideMaterials[pIdx].Materials.IsValidIndex(sIdx) &&
+							RestCol->RootProxyData.MeshOverrideMaterials[pIdx].Materials[sIdx] != nullptr)
+							? RestCol->RootProxyData.MeshOverrideMaterials[pIdx].Materials[sIdx].Get()
+							: StaticMats[sIdx].MaterialInterface.Get();
+						if (IsBadGcMaterialReadOnly(ProxyMat, /*bRequireGcUsage=*/false, bRendererUsesIsm, bRendererUsesStaticMeshProxy, bProxyNanite))
+						{
+							Report.bFallbackMaterialDetected = true;
+						}
+						if (ProxyMat)
+						{
+							ActiveProxyMats.AddUnique(ProxyMat);
+						}
 					}
 				}
 			}
@@ -134,7 +219,7 @@ namespace ADO_NS
 			for (int32 SlotIdx : InternalMatSlots)
 			{
 				UMaterialInterface* Mat = (SlotIdx >= 0 && SlotIdx < GCComp->GetNumMaterials()) ? GCComp->GetMaterial(SlotIdx) : nullptr;
-				if (IsBadGcMaterial(Mat, /*bRequireGcUsage=*/true))
+				if (IsBadGcMaterialReadOnly(Mat, /*bRequireGcUsage=*/true, /*bRequireIsmUsage=*/false, /*bRequireStaticMeshUsage=*/false, /*bAllowNaniteForStaticMesh=*/false))
 				{
 					Report.bInternalFractureFaceFallbackDetected = true;
 				}
@@ -144,7 +229,7 @@ namespace ADO_NS
 		{
 			for (int32 m = 1; m < GCComp->GetNumMaterials(); ++m)
 			{
-				if (IsBadGcMaterial(GCComp->GetMaterial(m), /*bRequireGcUsage=*/true))
+				if (IsBadGcMaterialReadOnly(GCComp->GetMaterial(m), /*bRequireGcUsage=*/true, /*bRequireIsmUsage=*/false, /*bRequireStaticMeshUsage=*/false, /*bAllowNaniteForStaticMesh=*/false))
 				{
 					Report.bInternalFractureFaceFallbackDetected = true;
 				}
@@ -153,7 +238,60 @@ namespace ADO_NS
 
 		FCaptureSession Session(EvalWorld, SafeRes);
 		Report.bUsedHardwareRhi = Session.HasHardwareRhi();
+		const bool bVerifyGpuShaderMap = Session.HasHardwareRhi() && !GUsingNullRHI && GDynamicRHI != nullptr && FApp::CanEverRender();
+#if WITH_EDITOR
+		// Submit any pending on-demand shaders on active RootProxy materials BEFORE PrepareFrameForComponents
+		// calls FinishAllCompilation(), so valid freshly-loaded proxy materials are never false-flagged.
+		if (bVerifyGpuShaderMap)
+		{
+			for (UMaterialInterface* ProxyMat : ActiveProxyMats)
+			{
+				if (IsValid(ProxyMat))
+				{
+					ProxyMat->EnsureIsComplete();
+				}
+			}
+		}
+#endif
 		Session.PrepareFrameForComponents({ GCComp });
+
+		// Pass 2 (Hardware RHI only, AFTER PrepareFrameForComponents finishes shader compilation):
+		// verify runtime GPU shader-map completeness on GCComp, internal slots, and active RootProxy materials.
+		if (bVerifyGpuShaderMap)
+		{
+			if (CheckComponentHasFallbackOrInvalidMaterial(GCComp, /*bVerifyRuntimeShaderMap=*/true))
+			{
+				Report.bFallbackMaterialDetected = true;
+			}
+			for (UMaterialInterface* ProxyMat : ActiveProxyMats)
+			{
+				if (!IsValid(ProxyMat) || HasIncompleteGpuShaderMap(ProxyMat))
+				{
+					Report.bFallbackMaterialDetected = true;
+				}
+			}
+			if (bInspectedInternalFlags)
+			{
+				for (int32 SlotIdx : InternalMatSlots)
+				{
+					UMaterialInterface* Mat = (SlotIdx >= 0 && SlotIdx < GCComp->GetNumMaterials()) ? GCComp->GetMaterial(SlotIdx) : nullptr;
+					if (HasIncompleteGpuShaderMap(Mat))
+					{
+						Report.bInternalFractureFaceFallbackDetected = true;
+					}
+				}
+			}
+			else
+			{
+				for (int32 m = 1; m < GCComp->GetNumMaterials(); ++m)
+				{
+					if (HasIncompleteGpuShaderMap(GCComp->GetMaterial(m)))
+					{
+						Report.bInternalFractureFaceFallbackDetected = true;
+					}
+				}
+			}
+		}
 
 		FActualGpuMeshReadbackData IntactGeom;
 		if (const FActualGpuMeshReadbackData* G = Session.GetOrReadGeometry(GCComp))
@@ -325,7 +463,7 @@ namespace ADO_NS
 			// genuinely measures RootProxy-to-GeometryCollection surface pop instead of comparing IntactGeom to itself!
 			TArray<FActualGpuMeshReadbackData> ProxyGeoms;
 			TArray<const FActualGpuMeshReadbackData*> ProxyGeomPtrs;
-			if (RestCol && RestCol->RootProxyData.ProxyMeshes.Num() > 0 && EvalWorld)
+			if (RestCol && RestCol->RootProxyData.ProxyMeshes.Num() > 0)
 			{
 				const FTransform GcWorldXf = GCComp->GetComponentTransform();
 				// UE 5.9 GeometryCollectionComponent.cpp:6570-6585 & GeometryCollectionISMPoolRenderer.cpp:98-100:
