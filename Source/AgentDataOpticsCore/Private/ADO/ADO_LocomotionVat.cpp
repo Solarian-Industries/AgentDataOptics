@@ -1155,6 +1155,9 @@ namespace ADO_NS
 		};
 		TArray<FPlantedIntervalVel> PlantedIntervals;
 		const double PlantBandZ = GlobalFloorRefZ + 3.0;
+		// Schmitt-trigger lift threshold above PlantBandZ (3 cm hysteresis) so minor sole-centroid Z jitter
+		// around PlantBandZ never triggers a false touchdown reset and wipes stance/strike history.
+		const double AirborneLiftZ = PlantBandZ + 3.0;
 		// Persistent 2-cluster track memory for unlabeled GPU-VAT pixel mode (where vertices lack indices),
 		// storing both current footprint position (TrackRelXY) and per-track strike-onset spot (TrackStrikeRelXY).
 		FVector2D TrackXY[2] = { FVector2D::ZeroVector, FVector2D::ZeroVector };
@@ -1163,6 +1166,7 @@ namespace ADO_NS
 		FVector2D PrevTrackRelVel[2] = { FVector2D::ZeroVector, FVector2D::ZeroVector };
 		double TrackStanceDurationSec[2] = { 0.0, 0.0 };
 		bool bTrackValid[2] = { false, false };
+		bool bTrackAirborne[2] = { false, false };
 		bool bTrackRelValid[2] = { false, false };
 		bool bTrackStrikeRelValid[2] = { false, false };
 		bool bHasPrevTrackRelVel[2] = { false, false };
@@ -1174,24 +1178,32 @@ namespace ADO_NS
 			{
 				TrackXY[0] = FVector2D(P0.LeftPos.X, P0.LeftPos.Y);
 				bTrackValid[0] = true;
+				bTrackAirborne[0] = (P0.LeftPos.Z > PlantBandZ);
 				if (P0.bHasPelvis)
 				{
 					TrackRelXY[0] = TrackXY[0] - P0.PelvisXY;
-					TrackStrikeRelXY[0] = TrackRelXY[0];
 					bTrackRelValid[0] = true;
-					bTrackStrikeRelValid[0] = true;
+					if (!bTrackAirborne[0])
+					{
+						TrackStrikeRelXY[0] = TrackRelXY[0];
+						bTrackStrikeRelValid[0] = true;
+					}
 				}
 			}
 			if (P0.bHasRight)
 			{
 				TrackXY[1] = FVector2D(P0.RightPos.X, P0.RightPos.Y);
 				bTrackValid[1] = true;
+				bTrackAirborne[1] = (P0.RightPos.Z > PlantBandZ);
 				if (P0.bHasPelvis)
 				{
 					TrackRelXY[1] = TrackXY[1] - P0.PelvisXY;
-					TrackStrikeRelXY[1] = TrackRelXY[1];
 					bTrackRelValid[1] = true;
-					bTrackStrikeRelValid[1] = true;
+					if (!bTrackAirborne[1])
+					{
+						TrackStrikeRelXY[1] = TrackRelXY[1];
+						bTrackStrikeRelValid[1] = true;
+					}
 				}
 			}
 			if (P0.bHasLeft && !P0.bHasRight) PrevSingleTrackIdx = 0;
@@ -1248,36 +1260,62 @@ namespace ADO_NS
 				if (CurFP.bHasRight) CurAll.Add(CurFP.RightPos);
 
 				auto ToXY = [](const FVector& V) { return FVector2D(V.X, V.Y); };
-				auto UpdateTrackState = [&](int32 TIdx, const FVector2D& NewXY, bool bRecordRelStepFromPrev, bool bRecordStrikeOnset)
+				auto UpdateTrackState = [&](int32 TIdx, const FVector& NewPos, bool bRecordRelStepFromPrev, bool bRecordStrikeOnset)
 				{
+					const FVector2D NewXY(NewPos.X, NewPos.Y);
+					// Hysteresis-filtered airborne/touchdown state: only reset stance/strike history after a genuine
+					// swing lift above AirborneLiftZ followed by return <= PlantBandZ (or explicit new-foot strike).
+					const bool bWasContinuousTrack = bTrackValid[TIdx] && !bRecordStrikeOnset;
+					const bool bWasAirborne = bWasContinuousTrack && bTrackAirborne[TIdx];
+					const bool bNowAirborne = bWasContinuousTrack
+						? (bTrackAirborne[TIdx] ? (NewPos.Z > PlantBandZ) : (NewPos.Z > AirborneLiftZ))
+						: (NewPos.Z > PlantBandZ);
+					const bool bLandedFromAir = bWasAirborne && !bNowAirborne;
+					bTrackAirborne[TIdx] = bNowAirborne;
 					TrackXY[TIdx] = NewXY;
 					bTrackValid[TIdx] = true;
 					if (CurFP.bHasPelvis)
 					{
 						const FVector2D NewRel = NewXY - CurFP.PelvisXY;
-						if (bRecordRelStepFromPrev && bTrackRelValid[TIdx])
+						if (bNowAirborne)
 						{
-							// Store continuous pelvis-relative velocity (cm/s, time-step invariant) with no
-							// displacement threshold cliff so dense NumPhases sampling and deceleration stay exact.
-							PrevTrackRelVel[TIdx] = (NewRel - TrackRelXY[TIdx]) * InvDt;
-							bHasPrevTrackRelVel[TIdx] = true;
+							// While genuinely lifted into swing, keep TrackRelXY synced for spatial matching and
+							// preserve any prior ground TrackStrikeRelXY (for opposite-foot handover), while clearing
+							// stance velocity/duration so swing motion never masquerades as planted stance drift.
+							PrevTrackRelVel[TIdx] = FVector2D::ZeroVector;
+							bHasPrevTrackRelVel[TIdx] = false;
+							TrackStanceDurationSec[TIdx] = 0.0;
+							TrackRelXY[TIdx] = NewRel;
+							bTrackRelValid[TIdx] = true;
 						}
 						else
 						{
-							PrevTrackRelVel[TIdx] = FVector2D::ZeroVector;
-							bHasPrevTrackRelVel[TIdx] = false;
-						}
-						TrackRelXY[TIdx] = NewRel;
-						bTrackRelValid[TIdx] = true;
-						if (bRecordStrikeOnset || !bTrackStrikeRelValid[TIdx])
-						{
-							TrackStrikeRelXY[TIdx] = NewRel;
-							bTrackStrikeRelValid[TIdx] = true;
-							TrackStanceDurationSec[TIdx] = 0.0;
-						}
-						else if (bRecordRelStepFromPrev)
-						{
-							TrackStanceDurationSec[TIdx] += static_cast<double>(PhaseDt);
+							const bool bEffectiveStrikeOnset = bRecordStrikeOnset || bLandedFromAir || !bTrackStrikeRelValid[TIdx];
+							const bool bEffectiveRecordStep = bRecordRelStepFromPrev && !bLandedFromAir && bTrackRelValid[TIdx];
+							if (bEffectiveRecordStep)
+							{
+								// Store continuous pelvis-relative velocity (cm/s, time-step invariant) with no
+								// displacement threshold cliff so dense NumPhases sampling and deceleration stay exact.
+								PrevTrackRelVel[TIdx] = (NewRel - TrackRelXY[TIdx]) * InvDt;
+								bHasPrevTrackRelVel[TIdx] = true;
+							}
+							else
+							{
+								PrevTrackRelVel[TIdx] = FVector2D::ZeroVector;
+								bHasPrevTrackRelVel[TIdx] = false;
+							}
+							TrackRelXY[TIdx] = NewRel;
+							bTrackRelValid[TIdx] = true;
+							if (bEffectiveStrikeOnset)
+							{
+								TrackStrikeRelXY[TIdx] = NewRel;
+								bTrackStrikeRelValid[TIdx] = true;
+								TrackStanceDurationSec[TIdx] = 0.0;
+							}
+							else if (bEffectiveRecordStep)
+							{
+								TrackStanceDurationSec[TIdx] += static_cast<double>(PhaseDt);
+							}
 						}
 					}
 					else
@@ -1307,23 +1345,19 @@ namespace ADO_NS
 						PlantedIntervals.Add({ p, (ToXY(Match1) - P1) * InvDt });
 					}
 					// Update persistent 2-foot track memory aligned to existing tracks when initialized;
-					// refresh TrackStrikeRelXY whenever a lifted foot touches down into PlantBandZ!
-					const bool bLanded0 = (PrevAll[0].Z > PlantBandZ && Match0.Z <= PlantBandZ);
-					const bool bLanded1 = (PrevAll[1].Z > PlantBandZ && Match1.Z <= PlantBandZ);
+					// UpdateTrackState handles hysteresis-filtered airborne->planted touchdown resets.
 					const FVector2D M0 = ToXY(Match0), M1 = ToXY(Match1);
 					if (bTrackValid[0] && bTrackValid[1])
 					{
 						const bool bKeepTrackOrder = (FVector2D::Distance(TrackXY[0], M0) + FVector2D::Distance(TrackXY[1], M1)) <=
 							(FVector2D::Distance(TrackXY[0], M1) + FVector2D::Distance(TrackXY[1], M0));
-						const bool bTrack0Landed = bKeepTrackOrder ? bLanded0 : bLanded1;
-						const bool bTrack1Landed = bKeepTrackOrder ? bLanded1 : bLanded0;
-						UpdateTrackState(0, bKeepTrackOrder ? M0 : M1, /*bRecordRelStepFromPrev=*/!bTrack0Landed, /*bRecordStrikeOnset=*/bTrack0Landed);
-						UpdateTrackState(1, bKeepTrackOrder ? M1 : M0, /*bRecordRelStepFromPrev=*/!bTrack1Landed, /*bRecordStrikeOnset=*/bTrack1Landed);
+						UpdateTrackState(0, bKeepTrackOrder ? Match0 : Match1, /*bRecordRelStepFromPrev=*/true, /*bRecordStrikeOnset=*/false);
+						UpdateTrackState(1, bKeepTrackOrder ? Match1 : Match0, /*bRecordRelStepFromPrev=*/true, /*bRecordStrikeOnset=*/false);
 					}
 					else
 					{
-						UpdateTrackState(0, M0, /*bRecordRelStepFromPrev=*/false, /*bRecordStrikeOnset=*/true);
-						UpdateTrackState(1, M1, /*bRecordRelStepFromPrev=*/false, /*bRecordStrikeOnset=*/true);
+						UpdateTrackState(0, Match0, /*bRecordRelStepFromPrev=*/false, /*bRecordStrikeOnset=*/true);
+						UpdateTrackState(1, Match1, /*bRecordRelStepFromPrev=*/false, /*bRecordStrikeOnset=*/true);
 					}
 					PrevSingleTrackIdx = INDEX_NONE;
 				}
@@ -1331,7 +1365,6 @@ namespace ADO_NS
 				{
 					const FVector2D P0 = ToXY(PrevAll[0]), P1 = ToXY(PrevAll[1]), C0 = ToXY(CurAll[0]);
 					const int32 BestPrev = (FVector2D::Distance(P0, C0) <= FVector2D::Distance(P1, C0)) ? 0 : 1;
-					const bool bLandedSingle = (PrevAll[BestPrev].Z > PlantBandZ && CurAll[0].Z <= PlantBandZ);
 					if (PrevAll[BestPrev].Z <= PlantBandZ && CurAll[0].Z <= PlantBandZ)
 					{
 						PlantedIntervals.Add({ p, (C0 - ToXY(PrevAll[BestPrev])) * InvDt });
@@ -1339,20 +1372,29 @@ namespace ADO_NS
 					if (bTrackValid[0] && bTrackValid[1])
 					{
 						const int32 TIdx = (FVector2D::Distance(TrackXY[0], C0) <= FVector2D::Distance(TrackXY[1], C0)) ? 0 : 1;
-						UpdateTrackState(TIdx, C0, /*bRecordRelStepFromPrev=*/!bLandedSingle, /*bRecordStrikeOnset=*/bLandedSingle);
+						UpdateTrackState(TIdx, CurAll[0], /*bRecordRelStepFromPrev=*/true, /*bRecordStrikeOnset=*/false);
 						PrevSingleTrackIdx = TIdx;
 					}
 					else
 					{
-						UpdateTrackState(0, C0, /*bRecordRelStepFromPrev=*/false, /*bRecordStrikeOnset=*/true);
-						TrackXY[1] = ToXY(PrevAll[1 - BestPrev]);
+						UpdateTrackState(0, CurAll[0], /*bRecordRelStepFromPrev=*/false, /*bRecordStrikeOnset=*/true);
+						const FVector& OtherPrev = PrevAll[1 - BestPrev];
+						TrackXY[1] = ToXY(OtherPrev);
 						bTrackValid[1] = true;
+						bTrackAirborne[1] = (OtherPrev.Z > PlantBandZ);
 						if (PrevFP.bHasPelvis)
 						{
 							TrackRelXY[1] = TrackXY[1] - PrevFP.PelvisXY;
-							TrackStrikeRelXY[1] = TrackRelXY[1];
 							bTrackRelValid[1] = true;
-							bTrackStrikeRelValid[1] = true;
+							if (!bTrackAirborne[1])
+							{
+								TrackStrikeRelXY[1] = TrackRelXY[1];
+								bTrackStrikeRelValid[1] = true;
+							}
+							else
+							{
+								bTrackStrikeRelValid[1] = false;
+							}
 						}
 						else
 						{
@@ -1388,9 +1430,8 @@ namespace ADO_NS
 						PlantedIntervals.Add({ p, (ToXY(CurAll[BestCur]) - P0) * InvDt });
 					}
 					const int32 LandingTrack = 1 - StanceTrack;
-					const bool bStanceLanded = (PrevAll[0].Z > PlantBandZ && CurAll[BestCur].Z <= PlantBandZ);
-					UpdateTrackState(StanceTrack, ToXY(CurAll[BestCur]), /*bRecordRelStepFromPrev=*/!bStanceLanded, /*bRecordStrikeOnset=*/bStanceLanded);
-					UpdateTrackState(LandingTrack, ToXY(CurAll[1 - BestCur]), /*bRecordRelStepFromPrev=*/false, /*bRecordStrikeOnset=*/true);
+					UpdateTrackState(StanceTrack, CurAll[BestCur], /*bRecordRelStepFromPrev=*/true, /*bRecordStrikeOnset=*/false);
+					UpdateTrackState(LandingTrack, CurAll[1 - BestCur], /*bRecordRelStepFromPrev=*/false, /*bRecordStrikeOnset=*/true);
 					PrevSingleTrackIdx = INDEX_NONE;
 				}
 				else if (PrevAll.Num() == 1 && CurAll.Num() == 1)
@@ -1437,7 +1478,21 @@ namespace ADO_NS
 							{
 								bContinuingSameMotion = true;
 							}
-							if (!bContinuingSameMotion && RelSameDist > 8.0)
+							if (bTrackAirborne[PrevTrack] && CurAll[0].Z <= PlantBandZ &&
+								bTrackStrikeRelValid[OtherTrack] && bTrackStrikeRelValid[PrevTrack])
+							{
+								// Lifted-cluster recovery: if PrevTrack was airborne (including a lifted descending
+								// cluster provisionally assigned to PrevTrack on an earlier frame) and CurAll[0]
+								// touches down squarely on OtherTrack's strike spot — clearly far from PrevTrack's
+								// own strike spot — restore identity to OtherTrack instead of overwriting PrevTrack.
+								const double StrikeDist = FVector2D::Distance(CurRel, TrackStrikeRelXY[OtherTrack]);
+								const double PrevStrikeDist = FVector2D::Distance(CurRel, TrackStrikeRelXY[PrevTrack]);
+								if (StrikeDist <= 8.0 && PrevStrikeDist >= 8.0 && StrikeDist < 0.50 * PrevStrikeDist)
+								{
+									bHandoverDetected = true;
+								}
+							}
+							if (!bHandoverDetected && !bContinuingSameMotion && RelSameDist > 8.0)
 							{
 								// Case 1 (Marching / stationary-footprint handover): landed tightly on OtherTrack's
 								// pelvis-relative footprint (<= Min(8 cm, 50% of inter-foot spacing), never a 20+ cm miss).
@@ -1487,21 +1542,19 @@ namespace ADO_NS
 						if (bHandoverDetected)
 						{
 							bOppositeFootHandover = true;
-							UpdateTrackState(OtherTrack, C0, /*bRecordRelStepFromPrev=*/false, /*bRecordStrikeOnset=*/true);
+							UpdateTrackState(OtherTrack, CurAll[0], /*bRecordRelStepFromPrev=*/false, /*bRecordStrikeOnset=*/true);
 							PrevSingleTrackIdx = OtherTrack;
 						}
 						else
 						{
-							const bool bLandedSame = (PrevAll[0].Z > PlantBandZ && CurAll[0].Z <= PlantBandZ);
-							UpdateTrackState(PrevTrack, C0, /*bRecordRelStepFromPrev=*/!bLandedSame, /*bRecordStrikeOnset=*/bLandedSame);
+							UpdateTrackState(PrevTrack, CurAll[0], /*bRecordRelStepFromPrev=*/true, /*bRecordStrikeOnset=*/false);
 							PrevSingleTrackIdx = PrevTrack;
 						}
 					}
 					else
 					{
-						const bool bLandedSame = (PrevAll[0].Z > PlantBandZ && CurAll[0].Z <= PlantBandZ);
 						const bool bHadTrack0 = bTrackValid[0];
-						UpdateTrackState(0, C0, /*bRecordRelStepFromPrev=*/(bHadTrack0 && !bLandedSame), /*bRecordStrikeOnset=*/(!bHadTrack0 || bLandedSame));
+						UpdateTrackState(0, CurAll[0], /*bRecordRelStepFromPrev=*/bHadTrack0, /*bRecordStrikeOnset=*/!bHadTrack0);
 						PrevSingleTrackIdx = 0;
 					}
 					if (!bOppositeFootHandover && PrevAll[0].Z <= PlantBandZ && CurAll[0].Z <= PlantBandZ)
@@ -1516,6 +1569,8 @@ namespace ADO_NS
 					PrevSingleTrackIdx = INDEX_NONE;
 					bTrackValid[0] = false;
 					bTrackValid[1] = false;
+					bTrackAirborne[0] = false;
+					bTrackAirborne[1] = false;
 					bTrackRelValid[0] = false;
 					bTrackRelValid[1] = false;
 					bTrackStrikeRelValid[0] = false;
@@ -1528,13 +1583,13 @@ namespace ADO_NS
 					TrackStanceDurationSec[1] = 0.0;
 					if (CurAll.Num() == 1)
 					{
-						UpdateTrackState(0, ToXY(CurAll[0]), /*bRecordRelStepFromPrev=*/false, /*bRecordStrikeOnset=*/true);
+						UpdateTrackState(0, CurAll[0], /*bRecordRelStepFromPrev=*/false, /*bRecordStrikeOnset=*/true);
 						PrevSingleTrackIdx = 0;
 					}
 					else if (CurAll.Num() == 2)
 					{
-						UpdateTrackState(0, ToXY(CurAll[0]), /*bRecordRelStepFromPrev=*/false, /*bRecordStrikeOnset=*/true);
-						UpdateTrackState(1, ToXY(CurAll[1]), /*bRecordRelStepFromPrev=*/false, /*bRecordStrikeOnset=*/true);
+						UpdateTrackState(0, CurAll[0], /*bRecordRelStepFromPrev=*/false, /*bRecordStrikeOnset=*/true);
+						UpdateTrackState(1, CurAll[1], /*bRecordRelStepFromPrev=*/false, /*bRecordStrikeOnset=*/true);
 					}
 				}
 			}
