@@ -222,55 +222,11 @@ namespace ADO_NS
 			return false;
 		}
 
-		static bool ArrayStructPropertyMatchesMaterialSlotIndex(
-			const UObject* Obj,
-			const TCHAR* ArrayPropName,
-			const TArray<FName>& SlotNames,
-			int32 TargetSlotIndex,
-			bool* OutFoundProperty = nullptr)
-		{
-			if (OutFoundProperty)
-			{
-				*OutFoundProperty = false;
-			}
-			if (!Obj || !Obj->GetClass())
-			{
-				return false;
-			}
-			const FArrayProperty* ArrayProp = CastField<FArrayProperty>(Obj->GetClass()->FindPropertyByName(ArrayPropName));
-			const FStructProperty* ElemStructProp = ArrayProp ? CastField<FStructProperty>(ArrayProp->Inner) : nullptr;
-			const FNameProperty* SlotNameProp = (ElemStructProp && ElemStructProp->Struct)
-				? CastField<FNameProperty>(ElemStructProp->Struct->FindPropertyByName(TEXT("MaterialSlotName")))
-				: nullptr;
-			if (!ArrayProp || !ElemStructProp || !SlotNameProp)
-			{
-				return false;
-			}
-			if (OutFoundProperty)
-			{
-				*OutFoundProperty = true;
-			}
-			if (!SlotNames.IsValidIndex(TargetSlotIndex))
-			{
-				return false;
-			}
-			FScriptArrayHelper ArrayHelper(ArrayProp, ArrayProp->ContainerPtrToValuePtr<void>(Obj));
-			for (int32 Idx = 0; Idx < ArrayHelper.Num(); ++Idx)
-			{
-				const void* ElemPtr = ArrayHelper.GetRawPtr(Idx);
-				if (!ElemPtr) continue;
-				const FName ElemSlotName = SlotNameProp->GetPropertyValue_InContainer(ElemPtr);
-				if (SlotNames.Find(ElemSlotName) == TargetSlotIndex)
-				{
-					return true;
-				}
-			}
-			return false;
-		}
-
 		// Reflection parity with DoesGroomMaterialSlotRequireHairStrandsUsageImpl:
-		// resolves explicit Strands bindings, explicit Cards/Meshes exclusions, and INDEX_NONE -> 0 fallback
-		// gated on HairGroupsLOD::LODs.{bVisible, GeometryType == Strands}.
+		// resolves each Strands-capable group's effective material slot via UE 5.9 GetMaterialIndexWithFallback
+		// (INDEX_NONE -> 0, GroomComponent.cpp:427, 567) gated on HairGroupsLOD::LODs.{bVisible, GeometryType == Strands}.
+		// Cards/Meshes-only groups are skipped by GroupCanRenderStrands; mixed Strands+Cards groups with unbound
+		// HairGroupsRendering[g] still draw Strands with slot 0 and therefore require MATUSAGE_HairStrands on slot 0.
 		static bool ReflectedGroomSlotRequiresStrandsUsage(
 			const UObject* GroomAssetObj,
 			const TArray<FName>& SlotNames,
@@ -367,35 +323,20 @@ namespace ADO_NS
 			};
 
 			FScriptArrayHelper RenHelper(RenProp, RenProp->ContainerPtrToValuePtr<void>(GroomAssetObj));
-			// Pass 1: Explicit Strands slot matches on groups capable of rendering Strands.
 			for (int32 GroupIdx = 0; GroupIdx < RenHelper.Num(); ++GroupIdx)
 			{
+				if (!GroupCanRenderStrands(GroupIdx))
+				{
+					continue;
+				}
 				const void* RenElem = RenHelper.GetRawPtr(GroupIdx);
 				if (!RenElem) continue;
 				const FName RenSlotName = RenSlotProp->GetPropertyValue_InContainer(RenElem);
-				if (SlotNames.Find(RenSlotName) == TargetSlotIndex && GroupCanRenderStrands(GroupIdx))
+				const int32 RawIdx = SlotNames.Find(RenSlotName);
+				const int32 EffectiveIdx = (RawIdx != INDEX_NONE) ? RawIdx : 0;
+				if (EffectiveIdx == TargetSlotIndex)
 				{
 					return true;
-				}
-			}
-			// Pass 2: Explicit Cards or Meshes slot claims do not require MATUSAGE_HairStrands.
-			if (ArrayStructPropertyMatchesMaterialSlotIndex(GroomAssetObj, TEXT("HairGroupsCards"), SlotNames, TargetSlotIndex) ||
-				ArrayStructPropertyMatchesMaterialSlotIndex(GroomAssetObj, TEXT("HairGroupsMeshes"), SlotNames, TargetSlotIndex))
-			{
-				return false;
-			}
-			// Pass 3: Unbound HairGroupsRendering entry falls back to slot 0 only when that group can render Strands.
-			if (TargetSlotIndex == 0)
-			{
-				for (int32 GroupIdx = 0; GroupIdx < RenHelper.Num(); ++GroupIdx)
-				{
-					const void* RenElem = RenHelper.GetRawPtr(GroupIdx);
-					if (!RenElem) continue;
-					const FName RenSlotName = RenSlotProp->GetPropertyValue_InContainer(RenElem);
-					if (SlotNames.Find(RenSlotName) == INDEX_NONE && GroupCanRenderStrands(GroupIdx))
-					{
-						return true;
-					}
 				}
 			}
 			return false;
@@ -764,8 +705,7 @@ namespace ADO_NS
 						if (bHasHairGroupsRenderingProp)
 						{
 							// Authoritative UE 5.9 UGroomAsset reflection (exact parity with DoesGroomMaterialSlotRequireHairStrandsUsageImpl):
-							// only slots bound in HairGroupsRendering (or slot 0 unclaimed by Cards/Meshes when an unbound group
-							// can render Strands) require MATUSAGE_HairStrands.
+							// Strands-capable groups apply GetMaterialIndexWithFallback (INDEX_NONE -> 0); Cards/Meshes-only groups are skipped.
 							bSlotRequiresStrandsUsage = bInRenderingStrands;
 						}
 						else

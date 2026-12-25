@@ -2632,10 +2632,13 @@ namespace ADO_NS
 			{
 				return false;
 			}
-			// Inspect HairGroupsRendering / Cards / Meshes / LOD slot bindings directly to avoid both:
+			// Inspect HairGroupsRendering + HairGroupsLOD directly to match UE 5.9 FHairStrandsSceneProxy
+			// GetMaterialIndexWithFallback (INDEX_NONE -> 0, GroomComponent.cpp:427, 567) while avoiding both:
 			// (1) OOB crash inside UGroomComponent::GetMaterialGeometryType when HairGroupsPlatformData is unbuilt,
-			// (2) false-positive Strands fallback on unused slots or Cards/Meshes-only assets where
-			//     HairGroupsRendering[g].MaterialSlotName is default NAME_None (GroomAssetRendering.cpp:29-34).
+			// (2) false-positive Strands requirements on Cards/Meshes-only groups where HairGroupsRendering[g]
+			//     leaves MaterialSlotName at default NAME_None (GroomAssetRendering.cpp:29-34).
+			// Note: A mixed Strands+Cards group whose HairGroupsRendering[g].MaterialSlotName is unbound (NAME_None)
+			// STILL renders its Strands LODs using slot 0 at runtime, so Cards bindings on slot 0 must NOT mask it.
 			const TArray<FHairGroupsRendering>& RenderingGroups = GroomAsset->GetHairGroupsRendering();
 			const TArray<FHairGroupsLOD>& LodGroups = GroomAsset->GetHairGroupsLOD();
 			auto GroupCanRenderStrands = [&LodGroups](int32 GroupIdx) -> bool
@@ -2654,41 +2657,17 @@ namespace ADO_NS
 				return false;
 			};
 
-			// Pass 1: Explicit named/matched Strands bindings on groups that actually render Strands.
 			for (int32 GroupIdx = 0; GroupIdx < RenderingGroups.Num(); ++GroupIdx)
 			{
-				if (GroomAsset->GetMaterialIndex(RenderingGroups[GroupIdx].MaterialSlotName) == MaterialSlotIndex &&
-					GroupCanRenderStrands(GroupIdx))
+				if (!GroupCanRenderStrands(GroupIdx))
+				{
+					continue;
+				}
+				const int32 RawIdx = GroomAsset->GetMaterialIndex(RenderingGroups[GroupIdx].MaterialSlotName);
+				const int32 EffectiveIdx = (RawIdx != INDEX_NONE) ? RawIdx : 0;
+				if (EffectiveIdx == MaterialSlotIndex)
 				{
 					return true;
-				}
-			}
-			// Pass 2: Explicit Cards or Meshes slot bindings do not require MATUSAGE_HairStrands.
-			for (const FHairGroupsCardsSourceDescription& Card : GroomAsset->GetHairGroupsCards())
-			{
-				if (GroomAsset->GetMaterialIndex(Card.MaterialSlotName) == MaterialSlotIndex)
-				{
-					return false;
-				}
-			}
-			for (const FHairGroupsMeshesSourceDescription& MeshDesc : GroomAsset->GetHairGroupsMeshes())
-			{
-				if (GroomAsset->GetMaterialIndex(MeshDesc.MaterialSlotName) == MaterialSlotIndex)
-				{
-					return false;
-				}
-			}
-			// Pass 3: Match FHairStrandsSceneProxy GetMaterialIndexWithFallback (INDEX_NONE -> 0, GroomComponent.cpp:427, 567)
-			// ONLY when slot 0 is unclaimed by Cards/Meshes AND at least one unbound rendering group can render Strands.
-			if (MaterialSlotIndex == 0)
-			{
-				for (int32 GroupIdx = 0; GroupIdx < RenderingGroups.Num(); ++GroupIdx)
-				{
-					if (GroomAsset->GetMaterialIndex(RenderingGroups[GroupIdx].MaterialSlotName) == INDEX_NONE &&
-						GroupCanRenderStrands(GroupIdx))
-					{
-						return true;
-					}
 				}
 			}
 			return false;

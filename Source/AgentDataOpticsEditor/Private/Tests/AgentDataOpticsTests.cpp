@@ -7544,6 +7544,36 @@ bool FADO_GroomRawMaterialAndCardsParityTest::RunTest(const FString& Parameters)
 	TestTrue(TEXT("Case 8: Explicit nullptr Material inside HairGroupsMaterials[0] is caught"),
 		ADO_NS::CheckComponentHasFallbackOrInvalidMaterial(GroomComp, false));
 
+	// Case 9: Mixed Strands+Cards group with Cards explicitly bound to slot 0 AND unbound HairGroupsRendering[0]=NAME_None ->
+	// Strands LOD0 still draws using slot 0 via GetMaterialIndexWithFallback(INDEX_NONE -> 0), so ValidCardsMat MUST fail!
+	MatsHelper.Resize(1);
+	MatObjProp->SetObjectPropertyValue_InContainer(MatsHelper.GetRawPtr(0), ValidCardsMat.Get());
+	MatSlotProp->SetPropertyValue_InContainer(MatsHelper.GetRawPtr(0), FName(TEXT("Hair_Cards")));
+	RenHelper.Resize(1);
+	RenSlotProp->SetPropertyValue_InContainer(RenHelper.GetRawPtr(0), NAME_None);
+	CardsHelper.Resize(1);
+	CardSlotProp->SetPropertyValue_InContainer(CardsHelper.GetRawPtr(0), FName(TEXT("Hair_Cards")));
+	{
+		FScriptArrayHelper LodsHelper(LodsArrProp, LodsArrProp->ContainerPtrToValuePtr<void>(LodGroupsHelper.GetRawPtr(0)));
+		LodsHelper.Resize(2);
+		VisProp->SetPropertyValue_InContainer(LodsHelper.GetRawPtr(0), true);
+		SetGeomType(LodsHelper.GetRawPtr(0), 0); // LOD0 = Strands
+		VisProp->SetPropertyValue_InContainer(LodsHelper.GetRawPtr(1), true);
+		SetGeomType(LodsHelper.GetRawPtr(1), 1); // LOD1 = Cards
+	}
+	TestTrue(TEXT("Case 9: Mixed Strands+Cards with unbound Rendering=NAME_None does NOT let Cards mask Strands slot-0 requirement"),
+		ADO_NS::CheckComponentHasFallbackOrInvalidMaterial(GroomComp, false));
+
+	// Case 10: Mixed Strands+Cards with Cards at slot 0 and Strands explicitly bound to slot 1 -> MUST pass!
+	MatsHelper.Resize(2);
+	MatObjProp->SetObjectPropertyValue_InContainer(MatsHelper.GetRawPtr(0), ValidCardsMat.Get());
+	MatSlotProp->SetPropertyValue_InContainer(MatsHelper.GetRawPtr(0), FName(TEXT("Hair_Cards")));
+	MatObjProp->SetObjectPropertyValue_InContainer(MatsHelper.GetRawPtr(1), ValidStrandsMat.Get());
+	MatSlotProp->SetPropertyValue_InContainer(MatsHelper.GetRawPtr(1), FName(TEXT("Hair_Strands")));
+	RenSlotProp->SetPropertyValue_InContainer(RenHelper.GetRawPtr(0), FName(TEXT("Hair_Strands")));
+	TestFalse(TEXT("Case 10: Mixed Strands+Cards with Cards at slot 0 and Strands explicitly bound to slot 1 passes"),
+		ADO_NS::CheckComponentHasFallbackOrInvalidMaterial(GroomComp, false));
+
 	return true;
 }
 
