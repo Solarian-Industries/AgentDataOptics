@@ -2,26 +2,24 @@
 // Optional LoadingPhase=None adapter module for Unreal Engine's built-in GeometryCache plugin.
 // Dynamically loaded by AgentDataOpticsEditor ONLY when GeometryCache is enabled in the project.
 
+#include "AgentDataOpticsGeoCacheModule.h"
+
 #include "ADO/ADO_GeoCacheImpl.inl"
 #include "ADO/ADO_OptionalBackends.h"
 
 #include "Modules/ModuleManager.h"
 
-class FAgentDataOpticsGeoCacheModule : public IModuleInterface
+void FAgentDataOpticsGeoCacheModule::StartupModule()
 {
-public:
-	virtual void StartupModule() override
-	{
-		ADO_NS::FGeoCacheBackendHooks Hooks;
-		Hooks.CompareMeshToGeometryCache = &ADO_NS::GeoCacheImpl::CompareMeshToGeometryCacheImpl;
-		ADO_NS::RegisterGeoCacheBackend(Hooks);
-	}
+	ADO_NS::FGeoCacheBackendHooks Hooks;
+	Hooks.CompareMeshToGeometryCache = &ADO_NS::GeoCacheImpl::CompareMeshToGeometryCacheImpl;
+	ADO_NS::RegisterGeoCacheBackend(Hooks);
+}
 
-	virtual void ShutdownModule() override
-	{
-		ADO_NS::UnregisterGeoCacheBackend();
-	}
-};
+void FAgentDataOpticsGeoCacheModule::ShutdownModule()
+{
+	ADO_NS::UnregisterGeoCacheBackend();
+}
 
 IMPLEMENT_MODULE(FAgentDataOpticsGeoCacheModule, AgentDataOpticsGeoCache)
 

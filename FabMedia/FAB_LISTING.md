@@ -56,7 +56,7 @@ Full tracker and detector/AutoFix mapping (note: direct `EpicGames/UnrealEngine`
 
 ### Agent-Ready & Vendorable Architecture
 
-- **Native UE 5.9 MCP Tool Discovery Out of the Box:** All 44 lenses and AutoFixes auto-register via `IToolsetProvider` / `AICallable` (`Read` / `Write` / `Execute` access modes), paired with runtime self-discovery (`get_agent_capabilities_json()`, `get_agent_quickstart_guide()`) and bundled agent skills (`Skills/SKILL.md` and `AgentSkills/agent-data-optics/SKILL.md`).
+- **Native UE 5.9 MCP Tool Discovery Out of the Box:** All 44 lenses and AutoFixes auto-register via `IToolsetProvider` / `AICallable` (`Read` / `Write` / `Execute` access modes) when Unreal Engine 5.9's optional experimental `ToolsetRegistry` / MCP server plugin is enabled (and remain available via UE Python, Blueprint, and C++ with zero plugin dependencies when disabled), paired with runtime self-discovery (`get_agent_capabilities_json()`, `get_agent_quickstart_guide()`) and bundled agent skills (`Skills/SKILL.md` and `AgentSkills/agent-data-optics/SKILL.md`).
 - **Zero-Collision Vendoring:** `AgentDataOpticsCore` has zero UHT reflection types and exports **17** modular C++ slices under a configurable namespace via `tools/vendor_ado.py` (available in the companion GitHub repository).
 - **GPU-Agnostic + Headless CI Ready:** Runs on NVIDIA, AMD, and Intel GPUs with deterministic `-NullRHI` software fallbacks for headless automation.
 
@@ -68,7 +68,7 @@ Full tracker and detector/AutoFix mapping (note: direct `EpicGames/UnrealEngine`
 - **Modules:** `AgentDataOpticsCore` (Editor), `AgentDataOpticsEditor` (Editor), plus opt-in `LoadingPhase=None` adapters `AgentDataOpticsGroom` and `AgentDataOpticsGeoCache`
 - **Verified Platforms:** Windows (Win64), macOS (Mac)
 - **Supported Target Platforms (`PlatformAllowList`):** Win64, Mac, Linux
-- **Dependencies:** 100% native Unreal Engine C++ with zero required Unreal Engine plugins, no third-party dependencies, external SDKs, ML models, or runtime Python. Optional Groom and GeometryCache lenses auto-activate only when Unreal's built-in `HairStrands` or `GeometryCache` plugins are already enabled in your project.
+- **Dependencies:** 100% native Unreal Engine C++ with zero required Unreal Engine plugins, no third-party dependencies, external SDKs, ML models, or runtime Python. Optional Groom and GeometryCache lenses auto-activate only when Unreal's built-in `HairStrands` or `GeometryCache` plugins are already enabled in your project; optional native UE 5.9 MCP auto-discovery activates when Unreal Engine 5.9's experimental `ToolsetRegistry` plugin is enabled (zero dependency when disabled).
 - **Documentation & Support:** https://github.com/Solarian-Industries/AgentDataOptics
 - **Upstream UE PR Tracker:** https://github.com/Solarian-Industries/AgentDataOptics/blob/main/docs/upstream-ue-prs.md
 
