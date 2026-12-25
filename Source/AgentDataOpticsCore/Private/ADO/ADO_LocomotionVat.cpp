@@ -1256,18 +1256,10 @@ namespace ADO_NS
 						const FVector2D NewRel = NewXY - CurFP.PelvisXY;
 						if (bRecordRelStepFromPrev && bTrackRelValid[TIdx])
 						{
-							const FVector2D Step = NewRel - TrackRelXY[TIdx];
-							if (Step.SizeSquared() > 1.0)
-							{
-								PrevTrackRelVel[TIdx] = Step * InvDt;
-								bHasPrevTrackRelVel[TIdx] = true;
-							}
-							else
-							{
-								// Foot slowed/stopped: clear prior velocity so subsequent 1->2 predictions never overshoot!
-								PrevTrackRelVel[TIdx] = FVector2D::ZeroVector;
-								bHasPrevTrackRelVel[TIdx] = false;
-							}
+							// Store continuous pelvis-relative velocity (cm/s, time-step invariant) with no
+							// displacement threshold cliff so dense NumPhases sampling and deceleration stay exact.
+							PrevTrackRelVel[TIdx] = (NewRel - TrackRelXY[TIdx]) * InvDt;
+							bHasPrevTrackRelVel[TIdx] = true;
 						}
 						else if (!bRecordRelStepFromPrev)
 						{
@@ -1411,7 +1403,8 @@ namespace ADO_NS
 							const double RelSameDist = RelStep.Size();
 							const double RelOtherDist = FVector2D::Distance(TrackRelXY[OtherTrack], CurRel);
 							const double TrackSepRel = FVector2D::Distance(TrackRelXY[PrevTrack], TrackRelXY[OtherTrack]);
-							if (bHasPrevTrackRelVel[PrevTrack])
+							const bool bHasSignificantPrevVel = bHasPrevTrackRelVel[PrevTrack] && (PrevTrackRelVel[PrevTrack].SizeSquared() > 25.0);
+							if (bHasSignificantPrevVel)
 							{
 								const double PrevVelLen = PrevTrackRelVel[PrevTrack].Size();
 								if (RelSameDist > 1e-3 && PrevVelLen > 1e-3 &&
@@ -1428,7 +1421,7 @@ namespace ADO_NS
 								{
 									bHandoverDetected = true;
 								}
-								else if (bHasPrevTrackRelVel[PrevTrack] &&
+								else if (bHasSignificantPrevVel &&
 									FVector2D::DotProduct(RelStep, PrevTrackRelVel[PrevTrack]) < 0.0)
 								{
 									// Case 2 (Striding / Strafing Left<->Right handover): reverses prior backward stance
