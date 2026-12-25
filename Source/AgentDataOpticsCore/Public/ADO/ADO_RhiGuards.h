@@ -109,7 +109,7 @@ namespace ADO_NS
 
 	/**
 	 * Cross-DCC humanoid skeleton landmarks resolved across UE5 Mannequin/MetaHuman, Mixamo (mixamorig:*),
-	 * Unity Humanoid, Blender Rigify (*.L/*.R), and 3dsMax Biped naming conventions.
+	 * Unity Humanoid, Blender Rigify (.L/.R), and 3dsMax Biped naming conventions.
 	 */
 	struct FHumanoidSkeletonLandmarks
 	{
