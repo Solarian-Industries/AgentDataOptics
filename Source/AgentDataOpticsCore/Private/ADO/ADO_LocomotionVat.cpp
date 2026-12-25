@@ -1160,11 +1160,11 @@ namespace ADO_NS
 		FVector2D TrackXY[2] = { FVector2D::ZeroVector, FVector2D::ZeroVector };
 		FVector2D TrackRelXY[2] = { FVector2D::ZeroVector, FVector2D::ZeroVector };
 		FVector2D TrackStrikeRelXY[2] = { FVector2D::ZeroVector, FVector2D::ZeroVector };
-		FVector2D PrevTrackRelStep[2] = { FVector2D::ZeroVector, FVector2D::ZeroVector };
+		FVector2D PrevTrackRelVel[2] = { FVector2D::ZeroVector, FVector2D::ZeroVector };
 		bool bTrackValid[2] = { false, false };
 		bool bTrackRelValid[2] = { false, false };
 		bool bTrackStrikeRelValid[2] = { false, false };
-		bool bHasPrevTrackRelStep[2] = { false, false };
+		bool bHasPrevTrackRelVel[2] = { false, false };
 		int32 PrevSingleTrackIdx = INDEX_NONE;
 		if (!Report.bUsedSkeletalFootBones && FootPhases.Num() > 0)
 		{
@@ -1259,13 +1259,20 @@ namespace ADO_NS
 							const FVector2D Step = NewRel - TrackRelXY[TIdx];
 							if (Step.SizeSquared() > 1.0)
 							{
-								PrevTrackRelStep[TIdx] = Step;
-								bHasPrevTrackRelStep[TIdx] = true;
+								PrevTrackRelVel[TIdx] = Step * InvDt;
+								bHasPrevTrackRelVel[TIdx] = true;
+							}
+							else
+							{
+								// Foot slowed/stopped: clear prior velocity so subsequent 1->2 predictions never overshoot!
+								PrevTrackRelVel[TIdx] = FVector2D::ZeroVector;
+								bHasPrevTrackRelVel[TIdx] = false;
 							}
 						}
 						else if (!bRecordRelStepFromPrev)
 						{
-							bHasPrevTrackRelStep[TIdx] = false;
+							PrevTrackRelVel[TIdx] = FVector2D::ZeroVector;
+							bHasPrevTrackRelVel[TIdx] = false;
 						}
 						TrackRelXY[TIdx] = NewRel;
 						bTrackRelValid[TIdx] = true;
@@ -1277,7 +1284,8 @@ namespace ADO_NS
 					}
 					else
 					{
-						bHasPrevTrackRelStep[TIdx] = false;
+						PrevTrackRelVel[TIdx] = FVector2D::ZeroVector;
+						bHasPrevTrackRelVel[TIdx] = false;
 					}
 				};
 
@@ -1345,7 +1353,8 @@ namespace ADO_NS
 							bTrackRelValid[1] = true;
 							bTrackStrikeRelValid[1] = true;
 						}
-						bHasPrevTrackRelStep[1] = false;
+						PrevTrackRelVel[1] = FVector2D::ZeroVector;
+						bHasPrevTrackRelVel[1] = false;
 						PrevSingleTrackIdx = 0;
 					}
 				}
@@ -1358,11 +1367,11 @@ namespace ADO_NS
 							? ((FVector2D::Distance(TrackXY[0], P0) <= FVector2D::Distance(TrackXY[1], P0)) ? 0 : 1)
 							: 0);
 					int32 BestCur = (FVector2D::Distance(P0, C0) <= FVector2D::Distance(P0, C1)) ? 0 : 1;
-					if (PrevFP.bHasPelvis && CurFP.bHasPelvis && bHasPrevTrackRelStep[StanceTrack])
+					if (PrevFP.bHasPelvis && CurFP.bHasPelvis && bHasPrevTrackRelVel[StanceTrack])
 					{
-						// Predict continuing stance foot position in pelvis-relative space so an in-place
-						// sliding stance foot never swaps with the newly landed opposite foot!
-						const FVector2D PredStanceRel = (P0 - PrevFP.PelvisXY) + PrevTrackRelStep[StanceTrack];
+						// Predict continuing stance foot position in pelvis-relative space (time-step invariant)
+						// so an in-place sliding stance foot never swaps with the newly landed opposite foot!
+						const FVector2D PredStanceRel = (P0 - PrevFP.PelvisXY) + PrevTrackRelVel[StanceTrack] * static_cast<double>(PhaseDt);
 						const double D0 = FVector2D::Distance(C0 - CurFP.PelvisXY, PredStanceRel);
 						const double D1 = FVector2D::Distance(C1 - CurFP.PelvisXY, PredStanceRel);
 						BestCur = (D0 <= D1) ? 0 : 1;
@@ -1402,11 +1411,11 @@ namespace ADO_NS
 							const double RelSameDist = RelStep.Size();
 							const double RelOtherDist = FVector2D::Distance(TrackRelXY[OtherTrack], CurRel);
 							const double TrackSepRel = FVector2D::Distance(TrackRelXY[PrevTrack], TrackRelXY[OtherTrack]);
-							if (bHasPrevTrackRelStep[PrevTrack])
+							if (bHasPrevTrackRelVel[PrevTrack])
 							{
-								const double PrevStepLen = PrevTrackRelStep[PrevTrack].Size();
-								if (RelSameDist > 1e-3 && PrevStepLen > 1e-3 &&
-									FVector2D::DotProduct(RelStep, PrevTrackRelStep[PrevTrack]) > 0.5 * RelSameDist * PrevStepLen)
+								const double PrevVelLen = PrevTrackRelVel[PrevTrack].Size();
+								if (RelSameDist > 1e-3 && PrevVelLen > 1e-3 &&
+									FVector2D::DotProduct(RelStep, PrevTrackRelVel[PrevTrack]) > 0.5 * RelSameDist * PrevVelLen)
 								{
 									bContinuingSameMotion = true;
 								}
@@ -1419,8 +1428,8 @@ namespace ADO_NS
 								{
 									bHandoverDetected = true;
 								}
-								else if (bHasPrevTrackRelStep[PrevTrack] &&
-									FVector2D::DotProduct(RelStep, PrevTrackRelStep[PrevTrack]) < 0.0)
+								else if (bHasPrevTrackRelVel[PrevTrack] &&
+									FVector2D::DotProduct(RelStep, PrevTrackRelVel[PrevTrack]) < 0.0)
 								{
 									// Case 2 (Striding / Strafing Left<->Right handover): reverses prior backward stance
 									// sweep (toe-off -> heel-strike) AND explicitly matches OtherTrack — either landing
@@ -1436,7 +1445,7 @@ namespace ADO_NS
 									}
 									else
 									{
-										const FVector2D StrideDir = PrevTrackRelStep[PrevTrack].GetSafeNormal();
+										const FVector2D StrideDir = PrevTrackRelVel[PrevTrack].GetSafeNormal();
 										if (!StrideDir.IsNearlyZero())
 										{
 											const FVector2D LatDir(-StrideDir.Y, StrideDir.X);
@@ -1484,8 +1493,10 @@ namespace ADO_NS
 				{
 					// Airborne / empty cluster gap: reset single-track state so landing never aliases stale foot IDs.
 					PrevSingleTrackIdx = INDEX_NONE;
-					bHasPrevTrackRelStep[0] = false;
-					bHasPrevTrackRelStep[1] = false;
+					PrevTrackRelVel[0] = FVector2D::ZeroVector;
+					PrevTrackRelVel[1] = FVector2D::ZeroVector;
+					bHasPrevTrackRelVel[0] = false;
+					bHasPrevTrackRelVel[1] = false;
 				}
 			}
 		}
