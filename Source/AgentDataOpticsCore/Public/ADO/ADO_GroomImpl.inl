@@ -419,18 +419,22 @@ namespace ADO_NS
 			}
 		}
 
-		inline void CollectUninitializedGroomGuideGroups(UGroomComponent* GroomComp, TArray<bool>& OutGroupUninitialized)
+		inline void CollectReadyGroomGuideGroups(UGroomComponent* GroomComp, TArray<bool>& OutGroupReady)
 		{
-			OutGroupUninitialized.Reset();
+			OutGroupReady.Reset();
 			if (!IsValid(GroomComp)) return;
 			FlushRenderingCommands();
 			const uint32 NumGroups = GroomComp->GetGroupCount();
-			OutGroupUninitialized.SetNumZeroed(static_cast<int32>(NumGroups));
+			OutGroupReady.SetNumZeroed(static_cast<int32>(NumGroups));
 			for (uint32 g = 0; g < NumGroups; ++g)
 			{
 				const FHairGroupInstance* Inst = GroomComp->GetGroupInstance(static_cast<int32>(g));
-				OutGroupUninitialized[static_cast<int32>(g)] =
-					(Inst && Inst->Guides.IsValid() && Inst->Guides.DeformedResource && !Inst->Guides.DeformedResource->bIsInitialized);
+				OutGroupReady[static_cast<int32>(g)] =
+					(Inst != nullptr) &&
+					Inst->Guides.IsValid() &&
+					(Inst->Guides.DeformedResource != nullptr) &&
+					Inst->Guides.DeformedResource->bIsInitialized &&
+					Inst->Guides.DeformedResource->GetBuffer(FHairStrandsDeformedResource::EFrameType::Current).Buffer.IsValid();
 			}
 		}
 
@@ -442,7 +446,7 @@ namespace ADO_NS
 		// ticks (SceneView.h:1971), causing RunHairStrandsInterpolation_Strands to read garbage guide positions.
 		inline void FlushAndPrimeGroomNiagaraSimulation(
 			UGroomComponent* GroomComp,
-			const TArray<bool>& GroupGuidesUninitializedBeforeWarmup)
+			const TArray<bool>& GroupGuidesReadyBeforeWarmup)
 		{
 			if (!IsValid(GroomComp) || IsRunningCommandlet()) return;
 			const bool bHasHardwareRhi = !GUsingNullRHI && GDynamicRHI != nullptr && FApp::CanEverRender();
@@ -557,12 +561,14 @@ namespace ADO_NS
 				if (NC->IsActive())
 				{
 					bHasAnyActiveSim = true;
-					const bool bGroupGuidesUninitialized =
-						GroupGuidesUninitializedBeforeWarmup.IsValidIndex(Entry.GroupIndex) &&
-						GroupGuidesUninitializedBeforeWarmup[Entry.GroupIndex];
+					// Treat any group lacking an initialized Guides.DeformedResource GPU buffer prior to warmup
+					// (including null DeformedResource or GroupCount==0 before lazy warmup allocation) as needing priming.
+					const bool bGroupGuidesReadyBeforeWarmup =
+						GroupGuidesReadyBeforeWarmup.IsValidIndex(Entry.GroupIndex) &&
+						GroupGuidesReadyBeforeWarmup[Entry.GroupIndex];
 					// Prime newly-activated, freshly-allocated, or un-ticked/reset simulated guide buffers (2 ticks under
 					// initial ResetSimulation populates Guides.DeformedResource cleanly without resetting settled live sims).
-					if (bJustActivated || bGroupGuidesUninitialized || bGroomInitSimulation)
+					if (bJustActivated || !bGroupGuidesReadyBeforeWarmup || bGroomInitSimulation)
 					{
 						if (UFunction* AdvFn = NC->FindFunction(TEXT("AdvanceSimulation")))
 						{
@@ -767,11 +773,11 @@ namespace ADO_NS
 				float FovDeg = 32.0f;
 				ComputeGroomCam(Bounds, CamLoc, CamRot, Dist, FovDeg);
 
-				TArray<bool> GroupGuidesUninitializedBeforeWarmup;
-				CollectUninitializedGroomGuideGroups(GroomComponent, GroupGuidesUninitializedBeforeWarmup);
+				TArray<bool> GroupGuidesReadyBeforeWarmup;
+				CollectReadyGroomGuideGroups(GroomComponent, GroupGuidesReadyBeforeWarmup);
 				Session.WarmupVirtualTextures(ShowComps, CamLoc, CamRot, /*bOrtho=*/false, FovDeg, 2, /*bEnableHairStrands=*/true);
 				TWeakObjectPtr<UPrimitiveComponent> WeakHeadgear(OptionalHeadgearComponent);
-				FlushAndPrimeGroomNiagaraSimulation(GroomComponent, GroupGuidesUninitializedBeforeWarmup);
+				FlushAndPrimeGroomNiagaraSimulation(GroomComponent, GroupGuidesReadyBeforeWarmup);
 				if (!IsValid(GroomComponent))
 				{
 					Report.SummaryLog = TEXT("[AgentDataOptics — Groom] Failed: GroomComponent became invalid during Niagara simulation warmup.");
@@ -3232,10 +3238,10 @@ namespace ADO_NS
 					const float Dist = (Span * 0.68f) / FMath::Max(FMath::Tan(FMath::DegreesToRadians(FovDeg * 0.5f)), 0.1f);
 					const FVector CamLoc = Center + FVector(Dist * 0.45, Dist * 0.92, Span * 0.12);
 					const FRotator CamRot = (Center - CamLoc).Rotation();
-					TArray<bool> GroupGuidesUninitializedBeforeWarmup;
-					CollectUninitializedGroomGuideGroups(GroomComp, GroupGuidesUninitializedBeforeWarmup);
+					TArray<bool> GroupGuidesReadyBeforeWarmup;
+					CollectReadyGroomGuideGroups(GroomComp, GroupGuidesReadyBeforeWarmup);
 					Session.WarmupVirtualTextures(ShowComps, CamLoc, CamRot, /*bOrtho=*/false, FovDeg, 2, /*bEnableHairStrands=*/true);
-					FlushAndPrimeGroomNiagaraSimulation(GroomComp, GroupGuidesUninitializedBeforeWarmup);
+					FlushAndPrimeGroomNiagaraSimulation(GroomComp, GroupGuidesReadyBeforeWarmup);
 					FAovFrame Frame;
 					if (IsValid(GroomComp) && Session.CaptureAovFrame(ShowComps, CamLoc, CamRot, /*bOrtho=*/false, FovDeg, /*bBase=*/true, /*bHdr=*/true, Frame, /*bEnableHair=*/true) && Frame.Width > 0)
 					{
