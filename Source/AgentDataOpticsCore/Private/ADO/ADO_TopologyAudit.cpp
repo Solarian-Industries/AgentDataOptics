@@ -691,13 +691,139 @@ namespace ADO_NS
 			Report.EstimatedWallThicknessCm = WallThicknessSamples[WallThicknessSamples.Num() / 2];
 		}
 
-		// 4. Outer-shell welded graph, edge lengths, sliver/degenerate triangles, bilateral asymmetry, dihedral creases & spikes
+		// 4. Outer-shell welded graph, watertight double-wall fold-rim classification, edge lengths, sliver/degenerate triangles, bilateral asymmetry, dihedral creases & spikes
 		auto MakeEKey = [](int32 A, int32 B) -> uint64
 		{
 			const uint32 Lo = static_cast<uint32>(FMath::Min(A, B));
 			const uint32 Hi = static_cast<uint32>(FMath::Max(A, B));
 			return (static_cast<uint64>(Hi) << 32) | static_cast<uint64>(Lo);
 		};
+
+		// Full raw welded edge incidence & face normals across ALL triangles (outer + inner lining) to distinguish
+		// raw 1-manifold open boundaries from watertight double-wall 155..180 deg fold rims (e.g. Marvelous Designer hems/V-necks).
+		// On thin double-walled garments (0.12..0.45 mm), standard 0.45 mm welding collapses outer and inner wall copies across
+		// the thickness gap (even for inner vertices not matched by InnerToOuterVid). Build a normal-aware 27-neighbor weld:
+		// truly coincident copies (<= 0.05 mm, e.g. knife-edge rims) always weld, while 0.05..0.45 mm pairs weld only when
+		// their smooth vertex normals agree (Dot >= 0), keeping opposite-facing thin walls separated cleanly!
+		TArray<int32> WallCanon;
+		if (Report.bIsDoubleWalledMesh)
+		{
+			WallCanon.Init(INDEX_NONE, MaxVID);
+			constexpr float WeldTolCm = 0.045f;
+			constexpr float WeldTolSq = WeldTolCm * WeldTolCm;
+			constexpr float CoincidentTolSq = 0.005f * 0.005f; // 0.05 mm coincident knife-edge rim threshold
+			TMap<FIntVector, TArray<int32>> WallWeldGrid;
+			TArray<FVector3f> WallCanonP;
+			TArray<FVector3f> WallCanonN;
+			for (const FVertexID VID : MD->Vertices().GetElementIDs())
+			{
+				const int32 VIdx = VID.GetValue();
+				if (VIdx < 0 || VIdx >= MaxVID) continue;
+				const FVector3f P = GetScaledPos(VID);
+				if (P.ContainsNaN()) continue;
+				const FVector3f N = VertNorms.IsValidIndex(VIdx) ? VertNorms[VIdx] : FVector3f::ZeroVector;
+				const FIntVector C = TopologyAuditInternal::Quantize3DCell(P, WeldTolCm);
+				int32 Found = INDEX_NONE;
+				for (int32 dx = -1; dx <= 1 && Found == INDEX_NONE; ++dx)
+				{
+					for (int32 dy = -1; dy <= 1 && Found == INDEX_NONE; ++dy)
+					{
+						for (int32 dz = -1; dz <= 1 && Found == INDEX_NONE; ++dz)
+						{
+							if (const TArray<int32>* Bucket = WallWeldGrid.Find(C + FIntVector(dx, dy, dz)))
+							{
+								for (const int32 Cand : *Bucket)
+								{
+									const float D2 = FVector3f::DistSquared(P, WallCanonP[Cand]);
+									if (D2 > WeldTolSq) continue;
+									if (D2 <= CoincidentTolSq)
+									{
+										Found = Cand;
+										break;
+									}
+									const FVector3f& CandN = WallCanonN[Cand];
+									// Require non-zero normals agreeing within ~36 deg (Dot >= 0.80) so zero-cancelled
+									// knife-edge rim normals and 45..90 deg bevel normals never bridge opposite thin walls.
+									if (!N.IsNearlyZero() && !CandN.IsNearlyZero() && FVector3f::DotProduct(N, CandN) >= 0.80f)
+									{
+										Found = Cand;
+										break;
+									}
+								}
+							}
+						}
+					}
+				}
+				if (Found == INDEX_NONE)
+				{
+					Found = WallCanonP.Add(P);
+					WallCanonN.Add(N);
+					WallWeldGrid.FindOrAdd(C).Add(Found);
+				}
+				WallCanon[VIdx] = Found;
+			}
+		}
+		else
+		{
+			WallCanon = Canon;
+		}
+
+		TMap<uint64, int32> RawEdgeTopoIncidence;
+		TMap<uint64, TArray<FVector3f, TInlineAllocator<2>>> RawEdgeTriNormals;
+		TSet<uint64> RawInnerTouchingEdges;
+		TSet<uint64> RawOuterOnlyTouchingEdges;
+		for (const FTriangleID TID : MD->Triangles().GetElementIDs())
+		{
+			const TArrayView<const FVertexInstanceID> TI = MD->GetTriangleVertexInstances(TID);
+			if (TI.Num() < 3) continue;
+			const int32 V0 = MD->GetVertexInstanceVertex(TI[0]).GetValue();
+			const int32 V1 = MD->GetVertexInstanceVertex(TI[1]).GetValue();
+			const int32 V2 = MD->GetVertexInstanceVertex(TI[2]).GetValue();
+			if (!WallCanon.IsValidIndex(V0) || !WallCanon.IsValidIndex(V1) || !WallCanon.IsValidIndex(V2)) continue;
+			const int32 C0 = WallCanon[V0], C1 = WallCanon[V1], C2 = WallCanon[V2];
+			if (C0 == INDEX_NONE || C1 == INDEX_NONE || C2 == INDEX_NONE) continue;
+			const FVector3f P0 = GetScaledPos(FVertexID(V0));
+			const FVector3f P1 = GetScaledPos(FVertexID(V1));
+			const FVector3f P2 = GetScaledPos(FVertexID(V2));
+			FVector3f RawTriN = FVector3f::ZeroVector;
+			if (!P0.ContainsNaN() && !P1.ContainsNaN() && !P2.ContainsNaN())
+			{
+				FVector3f RawCross = FVector3f::CrossProduct(P2 - P0, P1 - P0);
+				if (BuildScaleDet < 0.0f) RawCross = -RawCross;
+				RawTriN = RawCross.GetSafeNormal();
+			}
+			const bool bTriTouchesInner = InnerToOuterVid.Contains(V0) || InnerToOuterVid.Contains(V1) || InnerToOuterVid.Contains(V2);
+			const int32 Pairs[3][2] = { { C0, C1 }, { C1, C2 }, { C2, C0 } };
+			for (int32 p = 0; p < 3; ++p)
+			{
+				const int32 A = Pairs[p][0], B = Pairs[p][1];
+				if (A == B) continue;
+				const uint64 EKey = MakeEKey(A, B);
+				++RawEdgeTopoIncidence.FindOrAdd(EKey);
+				if (bTriTouchesInner)
+				{
+					RawInnerTouchingEdges.Add(EKey);
+				}
+				else
+				{
+					RawOuterOnlyTouchingEdges.Add(EKey);
+				}
+				if (!RawTriN.IsNearlyZero() && !RawTriN.ContainsNaN())
+				{
+					RawEdgeTriNormals.FindOrAdd(EKey).Add(RawTriN);
+				}
+			}
+		}
+		for (const auto& RKV : RawEdgeTopoIncidence)
+		{
+			if (RKV.Value == 1)
+			{
+				++Report.RawOpenBoundaryEdgeCount;
+			}
+		}
+		Report.OuterShellVertexRatio = (Report.TotalVertices > 0)
+			? FMath::Clamp(1.0f - static_cast<float>(Report.DoubleWallInnerVertCount) / static_cast<float>(Report.TotalVertices), 0.0f, 1.0f)
+			: 1.0f;
 
 		TMap<int32, TArray<int32>> OuterAdj;
 		TMap<int32, FVector3f> CanonPos;
@@ -715,12 +841,12 @@ namespace ADO_NS
 			const int32 V1 = MD->GetVertexInstanceVertex(TI[1]).GetValue();
 			const int32 V2 = MD->GetVertexInstanceVertex(TI[2]).GetValue();
 			if (InnerToOuterVid.Contains(V0) || InnerToOuterVid.Contains(V1) || InnerToOuterVid.Contains(V2)) continue;
-			if (!Canon.IsValidIndex(V0) || !Canon.IsValidIndex(V1) || !Canon.IsValidIndex(V2)) continue;
+			if (!WallCanon.IsValidIndex(V0) || !WallCanon.IsValidIndex(V1) || !WallCanon.IsValidIndex(V2)) continue;
 
 			const FVector3f P0 = GetScaledPos(FVertexID(V0));
 			const FVector3f P1 = GetScaledPos(FVertexID(V1));
 			const FVector3f P2 = GetScaledPos(FVertexID(V2));
-			const int32 C0 = Canon[V0], C1 = Canon[V1], C2 = Canon[V2];
+			const int32 C0 = WallCanon[V0], C1 = WallCanon[V1], C2 = WallCanon[V2];
 			if (P0.ContainsNaN() || P1.ContainsNaN() || P2.ContainsNaN() || C0 == INDEX_NONE || C1 == INDEX_NONE || C2 == INDEX_NONE)
 			{
 				++Report.DegenerateOrSliverTriCount;
@@ -789,12 +915,100 @@ namespace ADO_NS
 		}
 
 		TSet<int32> OpenBorderCanon;
+		TSet<uint64> FoldRimEdges;
 		for (const auto& EKV : EdgeTopoIncidence)
 		{
 			if (EKV.Value < 2)
 			{
 				OpenBorderCanon.Add(static_cast<int32>(EKV.Key & 0xFFFFFFFFull));
 				OpenBorderCanon.Add(static_cast<int32>(EKV.Key >> 32));
+				// Outer-shell open border that is watertight (>= 2 tris) in the full double-walled mesh AND bridged by an
+				// inner-touching bevel/rim triangle -> folded/beveled rim!
+				if (Report.bIsDoubleWalledMesh &&
+					RawEdgeTopoIncidence.FindRef(EKV.Key) >= 2 &&
+					RawInnerTouchingEdges.Contains(EKV.Key))
+				{
+					FoldRimEdges.Add(EKV.Key);
+				}
+			}
+		}
+		if (Report.bIsDoubleWalledMesh)
+		{
+			// Also capture knife-edge >= 155 deg back-fold edges bridging an outer-only triangle directly to an inner-touching triangle
+			// (ignoring inner-lining-only pleats or darts!).
+			for (const auto& RNKV : RawEdgeTriNormals)
+			{
+				if (FoldRimEdges.Contains(RNKV.Key) ||
+					!RawOuterOnlyTouchingEdges.Contains(RNKV.Key) ||
+					!RawInnerTouchingEdges.Contains(RNKV.Key) ||
+					RawEdgeTopoIncidence.FindRef(RNKV.Key) != 2)
+				{
+					continue;
+				}
+				const auto& Normals = RNKV.Value;
+				if (Normals.Num() < 2) continue;
+				const int32 MaxPairN = FMath::Min(Normals.Num(), 16);
+				bool bIsBackFold = false;
+				for (int32 ni = 0; ni < MaxPairN && !bIsBackFold; ++ni)
+				{
+					for (int32 nj = ni + 1; nj < MaxPairN; ++nj)
+					{
+						if (FVector3f::DotProduct(Normals[ni], Normals[nj]) <= -0.9063f) // >= 155 deg fold-back
+						{
+							bIsBackFold = true;
+							break;
+						}
+					}
+				}
+				if (bIsBackFold)
+				{
+					FoldRimEdges.Add(RNKV.Key);
+				}
+			}
+			Report.WatertightFoldRimEdgeCount = FoldRimEdges.Num();
+			Report.bHasWatertightFoldedRims = (Report.WatertightFoldRimEdgeCount >= 4);
+			if (FoldRimEdges.Num() >= 3)
+			{
+				TMap<int32, TArray<int32>> FoldAdj;
+				for (const uint64 FK : FoldRimEdges)
+				{
+					const int32 FA = static_cast<int32>(FK & 0xFFFFFFFFull);
+					const int32 FB = static_cast<int32>(FK >> 32);
+					FoldAdj.FindOrAdd(FA).AddUnique(FB);
+					FoldAdj.FindOrAdd(FB).AddUnique(FA);
+				}
+				TSet<int32> VisitedFold;
+				TArray<int32> Queue;
+				for (const auto& FAdjKV : FoldAdj)
+				{
+					if (VisitedFold.Contains(FAdjKV.Key)) continue;
+					Queue.Reset();
+					Queue.Add(FAdjKV.Key);
+					VisitedFold.Add(FAdjKV.Key);
+					int32 CompEdgeHalfCount = 0;
+					for (int32 qi = 0; qi < Queue.Num(); ++qi)
+					{
+						const int32 Cur = Queue[qi];
+						if (const TArray<int32>* Nbrs = FoldAdj.Find(Cur))
+						{
+							CompEdgeHalfCount += Nbrs->Num();
+							for (const int32 N : *Nbrs)
+							{
+								if (!VisitedFold.Contains(N))
+								{
+									VisitedFold.Add(N);
+									Queue.Add(N);
+								}
+							}
+						}
+					}
+					// Connected component contains a true closed loop iff CompEdges >= Queue.Num() (an open chain/tree always has E == V - 1).
+					const int32 CompEdges = CompEdgeHalfCount / 2;
+					if (CompEdges >= 3 && CompEdges >= Queue.Num())
+					{
+						++Report.WatertightFoldRimLoopCount;
+					}
+				}
 			}
 		}
 
@@ -1285,7 +1499,11 @@ namespace ADO_NS
 		}
 		if (Report.bIsDoubleWalledMesh)
 		{
-			Report.Findings.Add(FString::Printf(TEXT("Double-walled mesh/garment detected (%d inner-lining verts, median thickness %.2f mm)."), Report.DoubleWallInnerVertCount, Report.EstimatedWallThicknessCm * 10.0f));
+			Report.Findings.Add(FString::Printf(TEXT("Double-walled mesh/garment detected (%d inner-lining verts, outer ratio %.0f%%, median thickness %.2f mm)."), Report.DoubleWallInnerVertCount, Report.OuterShellVertexRatio * 100.0f, Report.EstimatedWallThicknessCm * 10.0f));
+		}
+		if (Report.bHasWatertightFoldedRims)
+		{
+			Report.Findings.Add(FString::Printf(TEXT("Watertight double-wall fold rims detected (%d edges across %d loop(s), raw open edges=%d); treat fold rims rather than raw TriCount<2 edges as garment openings (collar/V-neck/cuffs/hem)."), Report.WatertightFoldRimEdgeCount, Report.WatertightFoldRimLoopCount, Report.RawOpenBoundaryEdgeCount));
 		}
 		if (Report.UnweldedPanelSeamVertCount > 0)
 		{
@@ -1364,6 +1582,11 @@ namespace ADO_NS
 		Root->SetBoolField(TEXT("isDoubleWalledMesh"), Report.bIsDoubleWalledMesh);
 		Root->SetNumberField(TEXT("doubleWallInnerVertCount"), Report.DoubleWallInnerVertCount);
 		Root->SetNumberField(TEXT("estimatedWallThicknessCm"), Report.EstimatedWallThicknessCm);
+		Root->SetNumberField(TEXT("rawOpenBoundaryEdgeCount"), Report.RawOpenBoundaryEdgeCount);
+		Root->SetNumberField(TEXT("watertightFoldRimEdgeCount"), Report.WatertightFoldRimEdgeCount);
+		Root->SetNumberField(TEXT("watertightFoldRimLoopCount"), Report.WatertightFoldRimLoopCount);
+		Root->SetBoolField(TEXT("hasWatertightFoldedRims"), Report.bHasWatertightFoldedRims);
+		Root->SetNumberField(TEXT("outerShellVertexRatio"), Report.OuterShellVertexRatio);
 		Root->SetNumberField(TEXT("unweldedPanelSeamVertCount"), Report.UnweldedPanelSeamVertCount);
 		Root->SetNumberField(TEXT("degenerateOrSliverTriCount"), Report.DegenerateOrSliverTriCount);
 		Root->SetNumberField(TEXT("outerMedianEdgeLengthCm"), Report.OuterMedianEdgeLengthCm);

@@ -40,6 +40,16 @@ namespace ADO_NS
 		bool bIsDoubleWalledMesh = false;
 		int32 DoubleWallInnerVertCount = 0;
 		float EstimatedWallThicknessCm = 0.0f;
+		/** Raw 1-manifold open boundary edges (TriCount == 1) on the full welded LOD0 mesh (0 on watertight double-walled garments). */
+		int32 RawOpenBoundaryEdgeCount = 0;
+		/** Welded edges forming watertight double-wall 155..180 deg fold rims or beveled outer-to-inner shell transitions (collars, V-necks, cuffs, rolled hems). */
+		int32 WatertightFoldRimEdgeCount = 0;
+		/** Connected edge-loop count across WatertightFoldRimEdgeCount (e.g. collar + 2 cuffs + bottom hem). */
+		int32 WatertightFoldRimLoopCount = 0;
+		/** True when a double-walled mesh closes its openings along watertight folded rims rather than raw 1-manifold open edges. */
+		bool bHasWatertightFoldedRims = false;
+		/** Fraction [0..1] of total mesh vertices belonging to the outer shell (1.0 single-walled; ~0.50 full double-walled). */
+		float OuterShellVertexRatio = 1.0f;
 		int32 UnweldedPanelSeamVertCount = 0;
 		int32 DegenerateOrSliverTriCount = 0;
 		float OuterMedianEdgeLengthCm = 0.0f;

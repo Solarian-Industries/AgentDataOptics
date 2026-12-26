@@ -16,6 +16,7 @@
 #include "ADO/ADO_NiagaraVfx.h"
 #include "ADO/ADO_OptionalBackends.h"
 #include "ADO/ADO_PerfOptics.h"
+#include "ADO/ADO_PhysicsAssetOptics.h"
 #include "ADO/ADO_PoseIntegrity.h"
 #include "ADO/ADO_RhiGuards.h"
 #include "ADO/ADO_SeamDiff.h"
@@ -50,6 +51,7 @@
 #include "Misc/EngineVersion.h"
 #include "Misc/FileHelper.h"
 #include "Misc/Paths.h"
+#include "PhysicsEngine/PhysicsAsset.h"
 #include "RHI.h"
 #include "RenderingThread.h"
 #include "Serialization/JsonReader.h"
@@ -2543,6 +2545,11 @@ FADOMeshTopologyAuditReport UAgentDataOpticsSubsystem::AuditMeshOrGarmentTopolog
 	Out.bIsDoubleWalledMesh = In.bIsDoubleWalledMesh;
 	Out.DoubleWallInnerVertCount = In.DoubleWallInnerVertCount;
 	Out.EstimatedWallThicknessCm = In.EstimatedWallThicknessCm;
+	Out.RawOpenBoundaryEdgeCount = In.RawOpenBoundaryEdgeCount;
+	Out.WatertightFoldRimEdgeCount = In.WatertightFoldRimEdgeCount;
+	Out.WatertightFoldRimLoopCount = In.WatertightFoldRimLoopCount;
+	Out.bHasWatertightFoldedRims = In.bHasWatertightFoldedRims;
+	Out.OuterShellVertexRatio = In.OuterShellVertexRatio;
 	Out.UnweldedPanelSeamVertCount = In.UnweldedPanelSeamVertCount;
 	Out.DegenerateOrSliverTriCount = In.DegenerateOrSliverTriCount;
 	Out.OuterMedianEdgeLengthCm = In.OuterMedianEdgeLengthCm;
@@ -3380,6 +3387,103 @@ FADOSkinWeightOpticsReport UAgentDataOpticsSubsystem::AuditSkeletalSkinWeightsAn
 	return Out;
 }
 
+FADOPhysicsAssetOpticsReport UAgentDataOpticsSubsystem::AuditPhysicsAssetColliders(
+	UObject* TargetMeshOrComponent,
+	UPhysicsAsset* OptionalPhysicsAssetOverride,
+	UPhysicsAsset* OptionalCompanionPhysicsAsset,
+	UAnimSequenceBase* OptionalAnimationAsset,
+	int32 ActiveLOD,
+	int32 SampleFrameCount,
+	float MaxAllowedProtrusionMm,
+	float MaxAllowedUncoveredSkinMm,
+	float MaxAllowedStepCliffMm,
+	float MaxAllowedMotionMidAirMm,
+	const FString& OptionalDiagnosticStripPngPath,
+	int32 StripResolution)
+{
+	FADOPhysicsAssetOpticsReport Out;
+	if (IsRejectedTemplateObject(TargetMeshOrComponent) ||
+		IsRejectedTemplateObject(OptionalPhysicsAssetOverride) ||
+		IsRejectedTemplateObject(OptionalCompanionPhysicsAsset) ||
+		IsRejectedTemplateObject(OptionalAnimationAsset))
+	{
+		Out.bPassed = false;
+		Out.FailureCode = TEXT("PHYSICS_ASSET_INVALID_TARGET");
+		Out.FailureCodes.Add(TEXT("PHYSICS_ASSET_INVALID_TARGET"));
+		Out.SummaryLog = TEXT("[AgentDataOptics — PhysicsAssetOptics] Rejected invalid or CDO/Blueprint template input.");
+		return Out;
+	}
+#if ADO_WITH_PHYSICS_ASSET_OPTICS
+	ADO_NS::FPhysicsAssetOpticsConfig Cfg;
+	Cfg.ActiveLOD = ActiveLOD;
+	Cfg.SampleFrameCount = SampleFrameCount;
+	Cfg.MaxAllowedProtrusionMm = MaxAllowedProtrusionMm;
+	Cfg.MaxAllowedUncoveredSkinMm = MaxAllowedUncoveredSkinMm;
+	Cfg.MaxAllowedStepCliffMm = MaxAllowedStepCliffMm;
+	Cfg.MaxAllowedMotionMidAirMm = MaxAllowedMotionMidAirMm;
+	Cfg.OptionalDiagnosticStripPngPath = OptionalDiagnosticStripPngPath;
+	Cfg.StripResolution = StripResolution;
+
+	const ADO_NS::FPhysicsAssetOpticsReport In = ADO_NS::AuditPhysicsAssetColliders(
+		TargetMeshOrComponent,
+		OptionalPhysicsAssetOverride,
+		OptionalCompanionPhysicsAsset,
+		OptionalAnimationAsset,
+		Cfg);
+
+	Out.bPassed = In.bPassed;
+	Out.TargetName = In.TargetName;
+	Out.PhysicsAssetName = In.PhysicsAssetName;
+	Out.CompanionPhysicsAssetName = In.CompanionPhysicsAssetName;
+	Out.FailureCode = In.FailureCode;
+	Out.FailureCodes = In.FailureCodes;
+	Out.EvaluatedLod = In.EvaluatedLod;
+	Out.AuditedBodySetupCount = In.AuditedBodySetupCount;
+	Out.AuditedPrimitiveCount = In.AuditedPrimitiveCount;
+	Out.CompanionPrimitiveCount = In.CompanionPrimitiveCount;
+	Out.EvaluatedFrameCount = In.EvaluatedFrameCount;
+	Out.WorstColliderSkinProtrusionMm = In.WorstColliderSkinProtrusionMm;
+	Out.P95ColliderSkinProtrusionMm = In.P95ColliderSkinProtrusionMm;
+	Out.OvershootPrimitiveCount = In.OvershootPrimitiveCount;
+	Out.WorstOvershootBoneName = In.WorstOvershootBoneName;
+	Out.WorstUncoveredSkinMm = In.WorstUncoveredSkinMm;
+	Out.UncoveredSkinVertexCount = In.UncoveredSkinVertexCount;
+	Out.WorstUncoveredBoneName = In.WorstUncoveredBoneName;
+	Out.WorstLongitudinalStepCliffMm = In.WorstLongitudinalStepCliffMm;
+	Out.StepCliffCount = In.StepCliffCount;
+	Out.WorstStepCliffBoneName = In.WorstStepCliffBoneName;
+	Out.DuplicateColliderPairCount = In.DuplicateColliderPairCount;
+	Out.WorstMotionMidAirGapMm = In.WorstMotionMidAirGapMm;
+	Out.WorstMotionFrameTimeSec = In.WorstMotionFrameTimeSec;
+	Out.MotionMidAirPrimitiveCount = In.MotionMidAirPrimitiveCount;
+	Out.WorstMotionBoneName = In.WorstMotionBoneName;
+	Out.TopOffenders.Reserve(In.TopOffenders.Num());
+	for (const ADO_NS::FPhysicsAssetColliderOffender& Src : In.TopOffenders)
+	{
+		FADOPhysicsAssetColliderOffender Dst;
+		Dst.BoneName = Src.BoneName;
+		Dst.PrimitiveType = Src.PrimitiveType;
+		Dst.PrimitiveIndex = Src.PrimitiveIndex;
+		Dst.SourceAssetName = Src.SourceAssetName;
+		Dst.IssueType = Src.IssueType;
+		Dst.SeverityMm = Src.SeverityMm;
+		Dst.WorstTimeSec = Src.WorstTimeSec;
+		Dst.LocationCm = Src.LocationCm;
+		Dst.Detail = Src.Detail;
+		Out.TopOffenders.Add(MoveTemp(Dst));
+	}
+	Out.DiagnosticStripPngPath = In.DiagnosticStripPngPath;
+	Out.SummaryJson = In.SummaryJson;
+	Out.SummaryLog = In.SummaryLog;
+#else
+	Out.bPassed = false;
+	Out.FailureCode = TEXT("PHYSICS_ASSET_DISABLED");
+	Out.FailureCodes.Add(TEXT("PHYSICS_ASSET_DISABLED"));
+	Out.SummaryLog = TEXT("[AgentDataOptics — PhysicsAssetOptics] physics_asset_optics slice disabled at compile time (ADO_WITH_PHYSICS_ASSET_OPTICS=0).");
+#endif
+	return Out;
+}
+
 FString UAgentDataOpticsSubsystem::GetAgentCapabilitiesJson() const
 {
 	TSharedRef<FJsonObject> Root = MakeShared<FJsonObject>();
@@ -3416,6 +3520,7 @@ FString UAgentDataOpticsSubsystem::GetAgentCapabilitiesJson() const
 	Slices->SetBoolField(TEXT("deformation_diff"), ADO_WITH_DEFORMATION_DIFF != 0);
 	Slices->SetBoolField(TEXT("perf_optics"), ADO_WITH_PERF_OPTICS != 0);
 	Slices->SetBoolField(TEXT("skin_weight_optics"), ADO_WITH_SKIN_WEIGHT_OPTICS != 0);
+	Slices->SetBoolField(TEXT("physics_asset_optics"), ADO_WITH_PHYSICS_ASSET_OPTICS != 0);
 	Slices->SetBoolField(TEXT("geometry_cache"), bGeoCacheActive);
 	Slices->SetBoolField(TEXT("python_bridge"), true);
 	Root->SetObjectField(TEXT("compiled_slices"), Slices);
@@ -3493,6 +3598,7 @@ FString UAgentDataOpticsSubsystem::GetAgentCapabilitiesJson() const
 	Lenses.Add(MakeLens(TEXT("run_frame_performance_data_optics"), TEXT("Deterministic frame performance & frame-drop metrology across PIE, Editor viewport, and headless -RenderOffscreen (clean -NullRHI CPU/inventory fallback): unclamped Frame/Game/Render/RHI/GPU timings, hierarchical UE 5.9 ProfileGPU inclusive & exclusive self-time pass trees + per-frame dispatch counts, DrawCalls/Primitives/VRAM/Texture Streaming Pool overflow/PSO backlog, Shader Complexity & Quad Overdraw hotspot fractions, Out-of-Frustum active MeshDeformer/Cloth/Groom/VFX/light inventory, opt-in reversible subsystem ablation, and 4-panel Perf Optics strip PNG"), TEXT("ms frame/thread/GPU, FPS, 0..100% dominance, 0..1 hotspots, MB memory"), TEXT("PERF_INVALID_WORLD, PERF_GPU_FRAME_BUDGET_EXCEEDED, PERF_GAME_THREAD_BOUND, PERF_RENDER_THREAD_BOUND, PERF_FRAME_HITCH_SPIKE, PERF_SINGLE_PASS_DOMINANCE, PERF_OFFSCREEN_ACTOR_COST_LEAK, PERF_TEXTURE_STREAMING_OVER_BUDGET, PERF_SHADER_COMPLEXITY_HOTSPOT, PERF_QUAD_OVERDRAW_HOTSPOT, PERF_PSO_COMPILES_PENDING")));
 	Lenses.Add(MakeLens(TEXT("compare_frame_performance_optics"), TEXT("Wave-to-wave before/after comparison of two RunFramePerformanceDataOptics JSON reports (file paths or inline JSON), returning speedup factor, frame/GPU/draw/deformer deltas, top improved/regressed GPU self-time passes, and regression flag"), TEXT("ms deltas, speedup ratio, counts"), TEXT("Returns valid, regressed, speedup_factor, top_improved_passes, top_regressed_passes")));
 	Lenses.Add(MakeLens(TEXT("audit_skeletal_skin_weights_and_deformation_stages"), TEXT("3-Stage Deformation Attribution (Stage A RestPose vs Stage B PosedLBS via live/anim/synthetic stress poses ArmsDown_Idle/ArmsOverhead/Stride vs Stage C LiveGPU/Cloth/Deformer VRAM) + cross-region skin-weight contamination audit (co-weighted disjoint bone pairs & 3D bone-capsule spatial host mismatches + unnormalized/zero weights) + pure-C++ 4-panel orthographic diagnostic strip PNG"), TEXT("0..1 weights, stretch ratio, deg creases, cm centroids"), TEXT("SKIN_WEIGHT_INVALID_TARGET, SKIN_WEIGHT_UNREADABLE_DATA, STAGE_A_REST_POSE_DEFECT, SKIN_WEIGHT_UNNORMALIZED_OR_ZERO, SKIN_WEIGHT_CROSS_REGION_LEAK, STAGE_B_LBS_FOLD_OR_STRETCH_SPIKE, STAGE_C_SIM_OR_DEFORMER_FOLD_OR_STRETCH_SPIKE")));
+	Lenses.Add(MakeLens(TEXT("audit_physics_asset_colliders"), TEXT("3D UPhysicsAsset collider-vs-skin & motion envelope audit across Sphere/Sphyl/TaperedCapsule/Box/Convex primitives (+ optional companion/follower PA): detects oversized protruding capsules, uncovered skin gaps, skin-referenced longitudinal step cliffs, stacked duplicate overlaps, and mid-air motion protrusion + pure-C++ 4-panel orthographic strip PNG"), TEXT("mm protrusion/uncovered/step/midair, sec time, cm locations"), TEXT("PHYSICS_ASSET_INVALID_TARGET, PHYSICS_ASSET_MISSING, PHYSICS_ASSET_EMPTY, PHYSICS_ASSET_UNREADABLE_MESH, PHYSICS_ASSET_UNREADABLE_ANIMATION, COLLIDER_SKIN_OVERSHOOT_BULGE, COLLIDER_UNCOVERED_LIMB_GAP, COLLIDER_LONGITUDINAL_STEP_CLIFF, COLLIDER_DUPLICATE_OVERLAP, COLLIDER_MIDAIR_PROTRUSION_IN_MOTION")));
 	Lenses.Add(MakeLens(TEXT("run_external_learned_character_optics"), TEXT("Optional GameAssetPipeline Tier-2 bridge (InsightFace + DINOv2 + LPIPS + DSINE + MediaPipe Hands)"), TEXT("cosine, deg, ratios"), TEXT("FACE_DETECTION_COLLAPSE, FACE_IDENTITY_DRIFT, FACE_NORMAL_RELIEF_CAMOUFLAGE, HAND_ANATOMY_COLLAPSE")));
 	Lenses.Add(MakeLens(TEXT("build_blind_critic_packet"), TEXT("Optional GameAssetPipeline Tier-3 sanitized neutral packet builder (zero filename/verdict leaks)"), TEXT("max 4 strips <= 2048px"), TEXT("Returns success, packet_id, packet_directory, prompt_file_path, verdict_schema_path")));
 	Lenses.Add(MakeLens(TEXT("route_data_optics_escalation"), TEXT("Optional Upstream-vs-Downstream router with deterministic max-2-iteration Stop Polishing Garbage gate"), TEXT("exit codes: 0 SHIP, 1 FIX_DOWNSTREAM, 3 REJECT_UPSTREAM_REROLL, 4 ESCALATE_BLIND_CRITIC"), TEXT("SHIP, FIX_DOWNSTREAM, REJECT_UPSTREAM_REROLL, ESCALATE_BLIND_CRITIC")));
@@ -3544,6 +3650,8 @@ FString UAgentDataOpticsSubsystem::GetAgentQuickstartGuide() const
 		TEXT("   - `diff = ado.compare_frame_performance_optics('C:/out/perf_base.json', 'C:/out/perf_after.json')` (check `regressed`, `speedup_factor`, `top_improved_passes`, `top_regressed_passes`)\n")
 		TEXT("11. Skin-Weight Contamination & 3-Stage Deformation Attribution (Stage A RestPose vs Stage B PosedLBS vs Stage C LiveGPU/Cloth/Deformer):\n")
 		TEXT("   - `sw = ado.audit_skeletal_skin_weights_and_deformation_stages(skel_mesh_or_comp, optional_anim_seq, 0, True, 0.0, 0.05, 1.65, 115.0, 0, 'C:/out/skin_weights.png', 384)` (check `passed`, `primary_defect_stage`, `failure_code`, `cross_region_leak_vertex_count`, `top_bone_pair_offenders`)\n")
+		TEXT("12. PhysicsAsset Collider-vs-Skin & Motion Envelope Audit (Sphere/Sphyl/TaperedCapsule/Box/Convex + optional Companion PA & Animation):\n")
+		TEXT("   - `pa = ado.audit_physics_asset_colliders(skel_mesh_or_comp, None, optional_companion_pa, optional_anim_seq, 0, 5, 15.0, 20.0, 18.0, 35.0, 'C:/out/pa_colliders.png', 384)` (check `passed`, `failure_code`, `worst_collider_skin_protrusion_mm`, `worst_uncovered_skin_mm`, `worst_longitudinal_step_cliff_mm`, `duplicate_collider_pair_count`, `worst_motion_mid_air_gap_mm`)\n")
 		TEXT("Note: UE Python strips leading 'b' from BOTH C++ bool properties (`bPassed` -> `passed`) and bool parameters (`bSaveModifiedAssets` -> `save_modified_assets`). Always pass forward slashes in `-script=\"C:/.../script.py\"`."),
 		*FEngineVersion::Current().ToString(EVersionComponent::Patch),
 		(!GUsingNullRHI && GDynamicRHI != nullptr) ? GDynamicRHI->GetName() : TEXT("NullRHI"));

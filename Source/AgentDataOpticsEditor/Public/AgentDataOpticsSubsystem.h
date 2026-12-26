@@ -830,6 +830,33 @@ public:
 		int32 StripResolution = 384);
 
 	/**
+	 * Audits a USkeletalMesh or USkeletalMeshComponent's UPhysicsAsset (plus an optional companion/follower UPhysicsAsset)
+	 * against the actual skinned mesh surface in rest pose AND across an optional UAnimSequence/UAnimComposite or live pose.
+	 * Evaluates Sphere, Sphyl, TaperedCapsule, Box, and Convex primitives to catch oversized/protruding capsules
+	 * (e.g. forefoot scoop capsules or sub-gluteal shelves), uncovered skin gaps, skin-referenced longitudinal multi-capsule
+	 * step cliffs, stacked duplicate colliders within a PA or across Primary + Companion PAs, and mid-air capsules sweeping
+	 * away from posed skin during wide strides. Emits a pure-C++ 4-panel orthographic diagnostic strip PNG (GPU & -NullRHI).
+	 * Units: mm (protrusion > 0 outside skin, uncovered skin, step cliff, motion mid-air gap), sec (frame time), cm (locations).
+	 * Failure codes: PHYSICS_ASSET_INVALID_TARGET, PHYSICS_ASSET_MISSING, PHYSICS_ASSET_EMPTY, PHYSICS_ASSET_UNREADABLE_MESH, PHYSICS_ASSET_UNREADABLE_ANIMATION,
+	 * COLLIDER_SKIN_OVERSHOOT_BULGE, COLLIDER_UNCOVERED_LIMB_GAP, COLLIDER_LONGITUDINAL_STEP_CLIFF, COLLIDER_DUPLICATE_OVERLAP,
+	 * COLLIDER_MIDAIR_PROTRUSION_IN_MOTION, or NONE.
+	 */
+	UFUNCTION(BlueprintCallable, Category = "AgentDataOptics|PhysicsAsset", meta = (AICallable, AIAccessMode = "Read"))
+	FADOPhysicsAssetOpticsReport AuditPhysicsAssetColliders(
+		UObject* TargetMeshOrComponent,
+		UPhysicsAsset* OptionalPhysicsAssetOverride = nullptr,
+		UPhysicsAsset* OptionalCompanionPhysicsAsset = nullptr,
+		UAnimSequenceBase* OptionalAnimationAsset = nullptr,
+		int32 ActiveLOD = 0,
+		int32 SampleFrameCount = 5,
+		float MaxAllowedProtrusionMm = 15.0f,
+		float MaxAllowedUncoveredSkinMm = 20.0f,
+		float MaxAllowedStepCliffMm = 18.0f,
+		float MaxAllowedMotionMidAirMm = 35.0f,
+		const FString& OptionalDiagnosticStripPngPath = TEXT(""),
+		int32 StripResolution = 384);
+
+	/**
 	 * Optional Bridge to GameAssetPipeline Tier-2 Learned Optics (scripts/data_optics.py character).
 	 * Runs out-of-process via Python (reusing OptionalServerUrl when warm) and parses learned_optics_report.json.
 	 */

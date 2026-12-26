@@ -126,7 +126,9 @@ def run_suite() -> None:
             and "run_multi_layer_garment_fit_data_optics" in lens_names
             and "run_umg_widget_data_optics" in lens_names
             and "audit_skeletal_skin_weights_and_deformation_stages" in lens_names
+            and "audit_physics_asset_colliders" in lens_names
             and bool(caps.get("compiled_slices", {}).get("skin_weight_optics", False))
+            and bool(caps.get("compiled_slices", {}).get("physics_asset_optics", False))
             and len(guide_md) > 200
         )
         record(
@@ -785,6 +787,56 @@ def run_suite() -> None:
                 and sw_rep.cross_region_leak_vertex_count == 0
                 and _png_ok(p_sw_png),
                 f"hwRHI={sw_rep.used_hardware_rhi} passed={sw_rep.passed} stage={sw_rep.primary_defect_stage} stageC={sw_rep.stage_c_live_gpu_or_sim.stage_label}(eval={sw_rep.stage_c_live_gpu_or_sim.evaluated},fold={sw_rep.stage_c_live_gpu_or_sim.folded_or_inverted_triangle_count}) verts={sw_rep.total_vertex_count} png={_png_ok(p_sw_png)}",
+            )
+
+        # 17. PhysicsAsset Collider-vs-Skin & Motion Envelope + Topology Fold-Rim Live Test (UE 5.9 built-in TutorialTPP)
+        tpp_mesh = unreal.EditorAssetLibrary.load_asset("/Engine/Tutorial/SubEditors/TutorialAssets/Character/TutorialTPP.TutorialTPP")
+        tpp_pa = unreal.EditorAssetLibrary.load_asset("/Engine/Tutorial/SubEditors/TutorialAssets/Character/TutorialTPP_PhysicsAsset.TutorialTPP_PhysicsAsset")
+        tpp_walk = unreal.EditorAssetLibrary.load_asset("/Engine/Tutorial/SubEditors/TutorialAssets/Character/Tutorial_Walk_Fwd.Tutorial_Walk_Fwd")
+        if tpp_mesh is None or tpp_pa is None:
+            record("17_physics_asset_and_fold_rim_live_gpu", False, "Built-in UE 5.9 TutorialTPP or TutorialTPP_PhysicsAsset failed to load")
+        else:
+            p_pa_png = out_dir / "16_physics_asset_live_gpu.png"
+            pa_rep = ado.audit_physics_asset_colliders(
+                tpp_mesh, tpp_pa, None, tpp_walk, 0, 5, 15.0, 20.0, 18.0, 35.0, p_pa_png.as_posix(), 384
+            )
+            if _png_ok(p_pa_png):
+                generated_pngs.append(str(p_pa_png))
+            # Fail-closed check via Python reflection
+            pa_null = ado.audit_physics_asset_colliders(None)
+            # Topology fold-rim reflection check on TutorialTPP
+            topo_tpp = ado.audit_mesh_or_garment_topology(tpp_mesh)
+            pa_json_ok = False
+            try:
+                pa_parsed = json.loads(pa_rep.summary_json)
+                pa_json_ok = "worstColliderSkinProtrusionMm" in pa_parsed and "auditedPrimitiveCount" in pa_parsed
+            except Exception:
+                pa_json_ok = False
+            top_off_ok = (
+                len(pa_rep.top_offenders) >= 1
+                and pa_rep.top_offenders[0].bone_name == "Root"
+                and pa_rep.top_offenders[0].severity_mm >= 200.0
+            )
+            pa_codes = list(pa_rep.failure_codes)
+            record(
+                "17_physics_asset_and_fold_rim_live_gpu",
+                pa_rep.audited_body_setup_count >= 15
+                and pa_rep.audited_primitive_count >= 15
+                and (pa_rep.evaluated_frame_count >= 3 if tpp_walk is not None else pa_rep.evaluated_frame_count >= 1)
+                and (not bool(pa_rep.passed))
+                and ("COLLIDER_SKIN_OVERSHOOT_BULGE" in pa_codes)
+                and ("COLLIDER_MIDAIR_PROTRUSION_IN_MOTION" in pa_codes)
+                and top_off_ok
+                and pa_json_ok
+                and (not bool(pa_null.passed))
+                and pa_null.failure_code == "PHYSICS_ASSET_INVALID_TARGET"
+                and bool(topo_tpp.success)
+                and topo_tpp.raw_open_boundary_edge_count >= 0
+                and topo_tpp.watertight_fold_rim_edge_count >= 0
+                and topo_tpp.watertight_fold_rim_loop_count >= 0
+                and topo_tpp.outer_shell_vertex_ratio >= 0.0
+                and _png_ok(p_pa_png),
+                f"bodies={pa_rep.audited_body_setup_count} prims={pa_rep.audited_primitive_count} frames={pa_rep.evaluated_frame_count} worstProtrusion={pa_rep.worst_collider_skin_protrusion_mm:.1f}mm worstMotion={pa_rep.worst_motion_mid_air_gap_mm:.1f}mm topOff={pa_rep.top_offenders[0].bone_name if pa_rep.top_offenders else 'none'}({pa_rep.top_offenders[0].severity_mm if pa_rep.top_offenders else 0.0:.1f}mm) topoRawOpen={topo_tpp.raw_open_boundary_edge_count} foldRims={topo_tpp.watertight_fold_rim_edge_count} png={_png_ok(p_pa_png)}",
             )
 
     except Exception as exc:
