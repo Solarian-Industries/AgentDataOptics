@@ -21,6 +21,7 @@
 #include "ADO/ADO_RhiGuards.h"
 #include "ADO/ADO_SeamDiff.h"
 #include "ADO/ADO_SkinCache.h"
+#include "ADO/ADO_SkinWeightOptics.h"
 #include "ADO/ADO_TopologyAudit.h"
 #include "ADO/ADO_UmgHud.h"
 
@@ -90,7 +91,9 @@
 #include "PreviewScene.h"
 #include "ReferenceSkeleton.h"
 #include "Rendering/SkeletalMeshLODModel.h"
+#include "Rendering/SkeletalMeshLODRenderData.h"
 #include "Rendering/SkeletalMeshModel.h"
+#include "Rendering/SkeletalMeshRenderData.h"
 #include "Serialization/JsonReader.h"
 #include "Serialization/JsonSerializer.h"
 #include "SkeletalMeshAttributes.h"
@@ -914,6 +917,10 @@ bool FADOAutoFixModularCharacterSeamsTest::RunTest(const FString& Parameters)
 		FSkeletalMeshLODInfo& LodInfo = Mesh->AddLODInfo();
 		LodInfo.BuildSettings.bRecomputeNormals = false;
 		LodInfo.BuildSettings.bRecomputeTangents = false;
+		// UE 5.9 FSkeletalMeshOptimizationSettings defaults NumOfTrianglesPercentage to 0.5f, which triggers inline
+		// simplification on LOD 0 and wipes procedural morph targets / exact topology unless set to 1.0f!
+		LodInfo.ReductionSettings.NumOfTrianglesPercentage = 1.0f;
+		LodInfo.ReductionSettings.NumOfVertPercentage = 1.0f;
 		if (FSkeletalMeshModel* ImportedModel = Mesh->GetImportedModel())
 		{
 			if (ImportedModel->LODModels.Num() == 0)
@@ -7960,5 +7967,556 @@ bool FADOPerfOpticsJsonParsingDiffAndInventoryTest::RunTest(const FString& Param
 	return true;
 }
 #endif // ADO_WITH_PERF_OPTICS
+
+#if ADO_WITH_SKIN_WEIGHT_OPTICS
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+	FADOSkinWeightContaminationAndStageAttributionTest,
+	"AgentDataOptics.SkinWeight.ContaminationAndStageAttribution",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FADOSkinWeightContaminationAndStageAttributionTest::RunTest(const FString& Parameters)
+{
+	UAgentDataOpticsSubsystem* Sub = GEditor ? GEditor->GetEditorSubsystem<UAgentDataOpticsSubsystem>() : nullptr;
+	if (!TestNotNull(TEXT("AgentDataOpticsSubsystem available"), Sub))
+	{
+		return false;
+	}
+
+	// Build a realistic 17-bone UE A-pose humanoid skeleton (+X left, +Y anterior, +Z up).
+	TStrongObjectPtr<USkeleton> Skel(NewObject<USkeleton>(
+		GetTransientPackage(),
+		MakeUniqueObjectName(GetTransientPackage(), USkeleton::StaticClass(), TEXT("ADO_SkinWeightTest_Skel")),
+		RF_Transient));
+	{
+		FReferenceSkeletonModifier Mod(Skel.Get());
+		Mod.Add(FMeshBoneInfo(TEXT("root"), TEXT("root"), INDEX_NONE), FTransform::Identity);                           // 0
+		Mod.Add(FMeshBoneInfo(TEXT("pelvis"), TEXT("pelvis"), 0), FTransform(FVector(0.0, 0.0, 95.0)));                // 1
+		Mod.Add(FMeshBoneInfo(TEXT("spine_01"), TEXT("spine_01"), 1), FTransform(FVector(0.0, 0.0, 10.0)));            // 2 -> (0,0,105)
+		Mod.Add(FMeshBoneInfo(TEXT("spine_03"), TEXT("spine_03"), 2), FTransform(FVector(0.0, 0.0, 25.0)));            // 3 -> (0,0,130)
+		Mod.Add(FMeshBoneInfo(TEXT("neck_01"), TEXT("neck_01"), 3), FTransform(FVector(0.0, 0.0, 22.0)));              // 4 -> (0,0,152)
+		Mod.Add(FMeshBoneInfo(TEXT("clavicle_l"), TEXT("clavicle_l"), 3), FTransform(FVector(6.0, 0.0, 16.0)));        // 5 -> (6,0,146)
+		Mod.Add(FMeshBoneInfo(TEXT("upperarm_l"), TEXT("upperarm_l"), 5), FTransform(FVector(12.0, 0.0, -2.0)));       // 6 -> (18,0,144)
+		Mod.Add(FMeshBoneInfo(TEXT("lowerarm_l"), TEXT("lowerarm_l"), 6), FTransform(FVector(20.0, 0.0, -20.0)));      // 7 -> (38,0,124)
+		Mod.Add(FMeshBoneInfo(TEXT("hand_l"), TEXT("hand_l"), 7), FTransform(FVector(18.0, 0.0, -18.0)));              // 8 -> (56,0,106)
+		Mod.Add(FMeshBoneInfo(TEXT("clavicle_r"), TEXT("clavicle_r"), 3), FTransform(FVector(-6.0, 0.0, 16.0)));       // 9 -> (-6,0,146)
+		Mod.Add(FMeshBoneInfo(TEXT("upperarm_r"), TEXT("upperarm_r"), 9), FTransform(FVector(-12.0, 0.0, -2.0)));      // 10 -> (-18,0,144)
+		Mod.Add(FMeshBoneInfo(TEXT("lowerarm_r"), TEXT("lowerarm_r"), 10), FTransform(FVector(-20.0, 0.0, -20.0)));    // 11 -> (-38,0,124)
+		Mod.Add(FMeshBoneInfo(TEXT("hand_r"), TEXT("hand_r"), 11), FTransform(FVector(-18.0, 0.0, -18.0)));            // 12 -> (-56,0,106)
+		Mod.Add(FMeshBoneInfo(TEXT("thigh_l"), TEXT("thigh_l"), 1), FTransform(FVector(10.0, 0.0, -3.0)));             // 13 -> (10,0,92)
+		Mod.Add(FMeshBoneInfo(TEXT("calf_l"), TEXT("calf_l"), 13), FTransform(FVector(0.0, 0.0, -40.0)));              // 14 -> (10,0,52)
+		Mod.Add(FMeshBoneInfo(TEXT("thigh_r"), TEXT("thigh_r"), 1), FTransform(FVector(-10.0, 0.0, -3.0)));            // 15 -> (-10,0,92)
+		Mod.Add(FMeshBoneInfo(TEXT("calf_r"), TEXT("calf_r"), 15), FTransform(FVector(0.0, 0.0, -40.0)));              // 16 -> (-10,0,52)
+		// UE5 Manny/MetaHuman twist & corrective children to verify segment lengths & armpit/hip blend tolerances stay exact!
+		Mod.Add(FMeshBoneInfo(TEXT("lowerarm_twist_01_r"), TEXT("lowerarm_twist_01_r"), 11), FTransform(FVector(-6.0, 0.0, -6.0))); // 17
+		Mod.Add(FMeshBoneInfo(TEXT("lowerarm_twist_02_r"), TEXT("lowerarm_twist_02_r"), 11), FTransform(FVector(-11.0, 0.0, -11.0))); // 18
+		Mod.Add(FMeshBoneInfo(TEXT("spine_04_latissimus_l"), TEXT("spine_04_latissimus_l"), 3), FTransform(FVector(9.0, -3.0, 10.0))); // 19
+		Mod.Add(FMeshBoneInfo(TEXT("thigh_fwd_l"), TEXT("thigh_fwd_l"), 13), FTransform(FVector(0.0, 4.0, -2.0)));     // 20
+		Mod.Add(FMeshBoneInfo(TEXT("index_01_l"), TEXT("index_01_l"), 8), FTransform(FVector(6.0, 0.0, -4.0)));        // 21 (verifies _in token guard does not misclassify finger_index/index_01)
+	}
+	// Add real Virtual Bones (including VB root_upperarm_l at depth 1 under root so PickPrimaryBone must skip virtual bones!)
+	FName AddedVirtualBoneName;
+	Skel->AddNewVirtualBone(TEXT("root"), TEXT("hand_l"), AddedVirtualBoneName);
+	FName AddedVirtualArmName;
+	Skel->AddNewVirtualBone(TEXT("root"), TEXT("upperarm_l"), AddedVirtualArmName);
+
+	enum class ETestDefectMode : uint8
+	{
+		Clean,
+		CleanWithStageCMorphTarget,
+		CoWeightLeftSleeveToSpine,
+		SpatialOverwriteRightSleeveToSpine,
+		ThighCrossLegWebbing,
+		BridgeMediatedThighWebbing,
+		ClavicleToThighLeak,
+		RestPoseInvertedTriangles,
+		ZeroWeightVertex
+	};
+
+	auto BuildHumanoidGarmentMesh = [&](const FString& MeshName, ETestDefectMode Mode) -> USkeletalMesh*
+	{
+		USkeletalMesh* Mesh = NewObject<USkeletalMesh>(
+			GetTransientPackage(),
+			MakeUniqueObjectName(GetTransientPackage(), USkeletalMesh::StaticClass(), FName(*MeshName)),
+			RF_Transient);
+		Mesh->SetSkeleton(Skel.Get());
+		Mesh->GetRefSkeleton() = Skel->GetReferenceSkeleton();
+		Mesh->CalculateInvRefMatrices();
+		UMaterialInterface* ValidMat = LoadObject<UMaterialInterface>(nullptr, TEXT("/Engine/BasicShapes/BasicShapeMaterial.BasicShapeMaterial"));
+		Mesh->GetMaterials().Add(FSkeletalMaterial(ValidMat ? ValidMat : UMaterial::GetDefaultMaterial(MD_Surface), true, false, TEXT("Fabric"), TEXT("Fabric")));
+		FSkeletalMeshLODInfo& LodInfo = Mesh->AddLODInfo();
+		LodInfo.BuildSettings.bRecomputeNormals = false;
+		LodInfo.BuildSettings.bRecomputeTangents = false;
+		// UE 5.9 FSkeletalMeshOptimizationSettings defaults NumOfTrianglesPercentage to 0.5f, which triggers inline
+		// simplification on LOD 0 and wipes procedural morph targets / exact topology unless set to 1.0f!
+		LodInfo.ReductionSettings.NumOfTrianglesPercentage = 1.0f;
+		LodInfo.ReductionSettings.NumOfVertPercentage = 1.0f;
+		if (FSkeletalMeshModel* ImportedModel = Mesh->GetImportedModel())
+		{
+			if (ImportedModel->LODModels.Num() == 0)
+			{
+				ImportedModel->LODModels.Add(new FSkeletalMeshLODModel());
+			}
+		}
+
+		FMeshDescription MD;
+		FSkeletalMeshAttributes Attrs(MD);
+		Attrs.Register();
+		{
+			const FReferenceSkeleton& Ref = Mesh->GetRefSkeleton();
+			auto BNames = Attrs.GetBoneNames();
+			auto BParents = Attrs.GetBoneParentIndices();
+			auto BPoses = Attrs.GetBonePoses();
+			for (int32 b = 0; b < Ref.GetRawBoneNum(); ++b)
+			{
+				const FBoneID BID = Attrs.CreateBone();
+				BNames[BID] = Ref.GetBoneName(b);
+				BParents[BID] = Ref.GetRawParentIndex(b);
+				BPoses[BID] = Ref.GetRawRefBonePose()[b];
+			}
+		}
+
+		const FPolygonGroupID PG = MD.CreatePolygonGroup();
+		Attrs.GetPolygonGroupMaterialSlotNames()[PG] = TEXT("Fabric");
+		TVertexAttributesRef<FVector3f> VPos = MD.GetVertexPositions();
+		FSkinWeightsVertexAttributesRef VSW = Attrs.GetVertexSkinWeights();
+		TVertexInstanceAttributesRef<FVector3f> INorm = Attrs.GetVertexInstanceNormals();
+		TVertexInstanceAttributesRef<FVector3f> ITan = Attrs.GetVertexInstanceTangents();
+		TVertexInstanceAttributesRef<FVector2f> IUV = Attrs.GetVertexInstanceUVs();
+		IUV.SetNumChannels(1);
+
+		const FName BlowupMorphName(TEXT("ADO_StageC_BlowupMorph"));
+		TVertexAttributesRef<FVector3f> MorphPosDelta;
+		if (Mode == ETestDefectMode::CleanWithStageCMorphTarget)
+		{
+			Attrs.RegisterMorphTargetAttribute(BlowupMorphName, /*bIncludeNormals=*/false);
+			MorphPosDelta = Attrs.GetVertexMorphPositionDelta(BlowupMorphName);
+		}
+
+		auto MakeSingleW = [](int32 BoneIdx) -> UE::AnimationCore::FBoneWeights
+		{
+			return UE::AnimationCore::FBoneWeights::Create({ UE::AnimationCore::FBoneWeight(static_cast<FBoneIndexType>(BoneIdx), 1.0f) });
+		};
+		auto MakeDualW = [](int32 BoneA, float WA, int32 BoneB, float WB) -> UE::AnimationCore::FBoneWeights
+		{
+			return UE::AnimationCore::FBoneWeights::Create({
+				UE::AnimationCore::FBoneWeight(static_cast<FBoneIndexType>(BoneA), WA),
+				UE::AnimationCore::FBoneWeight(static_cast<FBoneIndexType>(BoneB), WB)
+			});
+		};
+
+		auto AddTube = [&](
+			const FVector3f& StartPt,
+			const FVector3f& EndPt,
+			float RadiusCm,
+			int32 Rings,
+			int32 Segs,
+			TFunctionRef<UE::AnimationCore::FBoneWeights(int32 /*Ring*/, int32 /*Seg*/)> WeightFn,
+			bool bApplyStageCMorphMidRing = false)
+		{
+			const FVector3f Axis = (EndPt - StartPt).GetSafeNormal();
+			FVector3f BasisU, BasisV;
+			Axis.FindBestAxisVectors(BasisU, BasisV);
+			// Orient (BasisU, BasisV, Axis) right-handed so Cross(P2-P0, P1-P0) points radially outward (+R).
+			if (FVector3f::DotProduct(FVector3f::CrossProduct(BasisU, BasisV), Axis) < 0.0f)
+			{
+				BasisV = -BasisV;
+			}
+
+			TArray<FVertexID> Grid;
+			Grid.SetNum((Rings + 1) * Segs);
+			TArray<FVector3f> GridRadN;
+			GridRadN.SetNum((Rings + 1) * Segs);
+
+			for (int32 r = 0; r <= Rings; ++r)
+			{
+				const float Frac = static_cast<float>(r) / static_cast<float>(Rings);
+				const FVector3f Center = FMath::Lerp(StartPt, EndPt, Frac);
+				for (int32 s = 0; s < Segs; ++s)
+				{
+					const float Ang = (2.0f * PI * static_cast<float>(s)) / static_cast<float>(Segs);
+					const FVector3f Rad = (BasisU * FMath::Cos(Ang) + BasisV * FMath::Sin(Ang)).GetSafeNormal();
+					const FVertexID VID = MD.CreateVertex();
+					VPos[VID] = Center + Rad * RadiusCm;
+					VSW.Set(VID, WeightFn(r, s));
+					if (bApplyStageCMorphMidRing && MorphPosDelta.IsValid() && r == Rings / 2)
+					{
+						// Push the middle torso ring +35 cm along +Z (past upper rings) to fold adjacent quads inside-out & stretch edges > 5x!
+						MorphPosDelta[VID] = FVector3f(0.0f, 0.0f, 35.0f);
+					}
+					Grid[r * Segs + s] = VID;
+					GridRadN[r * Segs + s] = Rad;
+				}
+			}
+
+			for (int32 r = 0; r < Rings; ++r)
+			{
+				for (int32 s = 0; s < Segs; ++s)
+				{
+					const int32 NextS = (s + 1) % Segs;
+					auto MkI = [&](int32 Idx)
+					{
+						const FVertexInstanceID Inst = MD.CreateVertexInstance(Grid[Idx]);
+						const FVector3f N = GridRadN[Idx];
+						INorm[Inst] = N;
+						ITan[Inst] = FVector3f::CrossProduct(Axis, N).GetSafeNormal();
+						IUV.Set(Inst, 0, FVector2f(static_cast<float>(Idx % Segs) / static_cast<float>(Segs), static_cast<float>(Idx / Segs) / static_cast<float>(Rings)));
+						return Inst;
+					};
+					const int32 A = r * Segs + s;
+					const int32 B = r * Segs + NextS;
+					const int32 C = (r + 1) * Segs + NextS;
+					const int32 D = (r + 1) * Segs + s;
+					// UE LH front-face CW winding: Cross(P2 - P0, P1 - P0) points radially outward (+Rad).
+					MD.CreateTriangle(PG, { MkI(A), MkI(C), MkI(B) });
+					MD.CreateTriangle(PG, { MkI(A), MkI(D), MkI(C) });
+				}
+			}
+		};
+
+		// 1. Torso tube (spine_03 = 3)
+		AddTube(
+			FVector3f(0.0f, 0.0f, 108.0f),
+			FVector3f(0.0f, 0.0f, 140.0f),
+			14.0f, 10, 16,
+			[&](int32, int32) { return MakeSingleW(3); },
+			Mode == ETestDefectMode::CleanWithStageCMorphTarget);
+
+		// Add clean anatomical armpit (upperarm_l + spine_04_latissimus_l) and hip (thigh_fwd_l + spine_01) corrective
+		// patches on Clean mode to prove zero false positives on UE5 5-spine MetaHuman correctives!
+		if (Mode == ETestDefectMode::Clean)
+		{
+			auto AddCleanPatch = [&](const FVector3f& Origin, const FVector3f& OutNormal, const UE::AnimationCore::FBoneWeights& W)
+			{
+				FVector3f U, V;
+				OutNormal.FindBestAxisVectors(U, V);
+				if (FVector3f::DotProduct(FVector3f::CrossProduct(U, V), OutNormal) < 0.0f) V = -V;
+				const FVector3f P[4] = { Origin, Origin + U * 2.0f, Origin + U * 2.0f + V * 2.0f, Origin + V * 2.0f };
+				FVertexID PV[4];
+				for (int32 i = 0; i < 4; ++i)
+				{
+					PV[i] = MD.CreateVertex();
+					VPos[PV[i]] = P[i];
+					VSW.Set(PV[i], W);
+				}
+				auto MkPI = [&](int32 i)
+				{
+					const FVertexInstanceID Inst = MD.CreateVertexInstance(PV[i]);
+					INorm[Inst] = OutNormal;
+					ITan[Inst] = U;
+					IUV.Set(Inst, 0, FVector2f((i == 1 || i == 2) ? 1.0f : 0.0f, (i >= 2) ? 1.0f : 0.0f));
+					return Inst;
+				};
+				// Cross(P2 - P0, P1 - P0) = Cross(U+V, U) = -OutNormal -> reverse to (0, 2, 1) and (0, 3, 2) for +OutNormal!
+				MD.CreateTriangle(PG, { MkPI(0), MkPI(2), MkPI(1) });
+				MD.CreateTriangle(PG, { MkPI(0), MkPI(3), MkPI(2) });
+			};
+			// Proximal shoulder/armpit seam (< 35% along upperarm_l): upperarm_l (6) + spine_04_latissimus_l (19) -> valid!
+			AddCleanPatch(FVector3f(20.0f, 3.0f, 142.0f), FVector3f(0.0f, 1.0f, 0.0f), MakeDualW(6, 0.65f, 19, 0.35f));
+			// Proximal hip seam: thigh_fwd_l (20) + spine_01 (2) -> valid!
+			AddCleanPatch(FVector3f(10.0f, 7.0f, 92.0f), FVector3f(0.0f, 1.0f, 0.0f), MakeDualW(20, 0.60f, 2, 0.40f));
+			// Downward-facing horizontal sole/hem patch (-Z normal) -> proves downward rest faces never false-fail Stage A!
+			AddCleanPatch(FVector3f(0.0f, 0.0f, 108.0f), FVector3f(0.0f, 0.0f, -1.0f), MakeSingleW(3));
+		}
+
+		// For Case 5, add a detached 2-triangle front patch with outward +Y vertex normals but inverted -Y winding
+		// so FMeshDescription::CreateTriangle preserves both inverted triangles cleanly (no shared half-edge collision).
+		if (Mode == ETestDefectMode::RestPoseInvertedTriangles)
+		{
+			const FVector3f QPos[4] = {
+				FVector3f(-3.0f, 16.0f, 120.0f),
+				FVector3f( 3.0f, 16.0f, 120.0f),
+				FVector3f( 3.0f, 16.0f, 126.0f),
+				FVector3f(-3.0f, 16.0f, 126.0f)
+			};
+			FVertexID QV[4];
+			for (int32 i = 0; i < 4; ++i)
+			{
+				QV[i] = MD.CreateVertex();
+				VPos[QV[i]] = QPos[i];
+				VSW.Set(QV[i], MakeSingleW(3));
+			}
+			auto MkQI = [&](int32 i)
+			{
+				const FVertexInstanceID Inst = MD.CreateVertexInstance(QV[i]);
+				INorm[Inst] = FVector3f(0.0f, 1.0f, 0.0f); // authored outward (+Y)
+				ITan[Inst] = FVector3f(1.0f, 0.0f, 0.0f);
+				IUV.Set(Inst, 0, FVector2f((i == 1 || i == 2) ? 1.0f : 0.0f, (i >= 2) ? 1.0f : 0.0f));
+				return Inst;
+			};
+			// Cross(P2 - P0, P1 - P0) = Cross((6,0,0), (6,0,6)) = (0, -36, 0) -> -Y (opposes authored +Y INorm!).
+			MD.CreateTriangle(PG, { MkQI(0), MkQI(2), MkQI(1) });
+			MD.CreateTriangle(PG, { MkQI(0), MkQI(3), MkQI(2) });
+		}
+
+		// 2. Left forearm sleeve tube (lowerarm_l = 7 -> hand_l = 8)
+		AddTube(
+			FVector3f(41.0f, 0.0f, 121.0f),
+			FVector3f(54.0f, 0.0f, 108.0f),
+			4.5f, 6, 12,
+			[&](int32 r, int32)
+			{
+				if (Mode == ETestDefectMode::CoWeightLeftSleeveToSpine && r >= 2 && r <= 4)
+				{
+					return MakeDualW(7, 0.40f, 3, 0.60f); // Classic A-pose Dataflow sleeve <- spine_03 leak!
+				}
+				return MakeSingleW(7);
+			});
+
+		// 3. Right forearm sleeve tube (lowerarm_r = 11 -> hand_r = 12)
+		AddTube(
+			FVector3f(-41.0f, 0.0f, 121.0f),
+			FVector3f(-54.0f, 0.0f, 108.0f),
+			4.5f, 6, 12,
+			[&](int32 r, int32)
+			{
+				if (Mode == ETestDefectMode::SpatialOverwriteRightSleeveToSpine && r >= 2 && r <= 4)
+				{
+					return MakeSingleW(3); // 100% overwritten with spine_03 (zero co-weight, caught by 3D spatial capsule host check!)
+				}
+				return MakeSingleW(11);
+			});
+
+		// 4. Left thigh trouser tube (thigh_l = 13, Z=[58..80] -> well below 8.8 cm crotch band)
+		AddTube(
+			FVector3f(10.0f, 0.0f, 58.0f),
+			FVector3f(10.0f, 0.0f, 80.0f),
+			7.0f, 6, 12,
+			[&](int32 r, int32)
+			{
+				if (Mode == ETestDefectMode::ThighCrossLegWebbing && r >= 2 && r <= 4)
+				{
+					return MakeDualW(13, 0.50f, 15, 0.50f); // L<->R thigh webbing leak exposed by Stride!
+				}
+				if (Mode == ETestDefectMode::BridgeMediatedThighWebbing && r >= 2 && r <= 4)
+				{
+					// 3-bone bridge-mediated leak (dominant pelvis=0.50 + thigh_l=0.25 + thigh_r=0.25).
+					return UE::AnimationCore::FBoneWeights::Create({
+						UE::AnimationCore::FBoneWeight(1, 0.50f),
+						UE::AnimationCore::FBoneWeight(13, 0.25f),
+						UE::AnimationCore::FBoneWeight(15, 0.25f)
+					});
+				}
+				if (Mode == ETestDefectMode::ClavicleToThighLeak && r >= 2 && r <= 4)
+				{
+					return MakeDualW(13, 0.65f, 5, 0.35f); // thigh_l <-> clavicle_l leak!
+				}
+				return MakeSingleW(13);
+			});
+
+		// 5. Right thigh trouser tube (thigh_r = 15)
+		AddTube(
+			FVector3f(-10.0f, 0.0f, 58.0f),
+			FVector3f(-10.0f, 0.0f, 80.0f),
+			7.0f, 6, 12,
+			[&](int32, int32) { return MakeSingleW(15); });
+
+		Mesh->CreateMeshDescription(0, MoveTemp(MD));
+		Mesh->CommitMeshDescription(0);
+		Mesh->Build();
+		FAssetCompilingManager::Get().FinishAllCompilation();
+		return Mesh;
+	};
+
+	const FString TempDir = FPaths::Combine(FPaths::ProjectSavedDir(), TEXT("ADO_Tests"), TEXT("SkinWeightUnit"));
+	IFileManager::Get().DeleteDirectory(*TempDir, false, true);
+	ON_SCOPE_EXIT { IFileManager::Get().DeleteDirectory(*TempDir, false, true); };
+
+	// Case 1: Clean articulated A-pose tunic -> PASS with zero leaks and zero folded triangles across all 3 synthetic stress poses.
+	TStrongObjectPtr<USkeletalMesh> CleanMesh(BuildHumanoidGarmentMesh(TEXT("ADO_SW_Clean"), ETestDefectMode::Clean));
+	{
+		const FADOSkinWeightOpticsReport Rep = Sub->AuditSkeletalSkinWeightsAndDeformationStages(CleanMesh.Get());
+		TestTrue(FString::Printf(TEXT("Case 1 (Clean A-pose tunic): passes (%s)"), *Rep.SummaryLog), Rep.bPassed);
+		TestEqual(TEXT("Case 1: PrimaryDefectStage == CLEAN"), Rep.PrimaryDefectStage, FString(TEXT("CLEAN")));
+		TestEqual(TEXT("Case 1: FailureCode == NONE"), Rep.FailureCode, FString(TEXT("NONE")));
+		TestEqual(TEXT("Case 1: 0 cross-region leak verts"), Rep.CrossRegionLeakVertexCount, 0);
+		TestEqual(TEXT("Case 1: 0 unnormalized verts"), Rep.ZeroOrUnnormalizedVertexCount, 0);
+		TestEqual(TEXT("Case 1: Stage A 0 folded tris"), Rep.StageA_RestPose.FoldedOrInvertedTriangleCount, 0);
+		TestEqual(TEXT("Case 1: Stage B 0 folded tris"), Rep.StageB_PosedLbs.FoldedOrInvertedTriangleCount, 0);
+		TestTrue(TEXT("Case 1: Evaluated all 3 synthetic stress poses"), Rep.EvaluatedPoseNames.Num() >= 3);
+	}
+
+	// Case 2: Classic A-pose Dataflow sleeve leak (lowerarm_l <- spine_03 at 0.60 weight) -> STAGE_B_LBS_SKIN_WEIGHTS + 4-panel strip PNG.
+	{
+		TStrongObjectPtr<USkeletalMesh> SleeveLeakMesh(BuildHumanoidGarmentMesh(TEXT("ADO_SW_SleeveLeak"), ETestDefectMode::CoWeightLeftSleeveToSpine));
+		const FString StripPng = FPaths::Combine(TempDir, TEXT("case2_sleeve_leak_strip.png"));
+		const FADOSkinWeightOpticsReport Rep = Sub->AuditSkeletalSkinWeightsAndDeformationStages(
+			SleeveLeakMesh.Get(), nullptr, 0, true, 0.0f, 0.05f, 1.65f, 115.0f, 0, StripPng, 320);
+		TestFalse(TEXT("Case 2 (lowerarm_l <- spine_03 leak): fails"), Rep.bPassed);
+		TestEqual(TEXT("Case 2: PrimaryDefectStage == STAGE_B_LBS_SKIN_WEIGHTS"), Rep.PrimaryDefectStage, FString(TEXT("STAGE_B_LBS_SKIN_WEIGHTS")));
+		TestTrue(TEXT("Case 2: FailureCodes contains SKIN_WEIGHT_CROSS_REGION_LEAK"), Rep.FailureCodes.Contains(TEXT("SKIN_WEIGHT_CROSS_REGION_LEAK")));
+		TestTrue(TEXT("Case 2: FailureCodes contains STAGE_B_LBS_FOLD_OR_STRETCH_SPIKE"), Rep.FailureCodes.Contains(TEXT("STAGE_B_LBS_FOLD_OR_STRETCH_SPIKE")));
+		TestTrue(TEXT("Case 2: CrossRegionLeakVertexCount >= 30"), Rep.CrossRegionLeakVertexCount >= 30);
+		TestTrue(TEXT("Case 2: MaxLeakedCrossRegionWeight >= 0.55"), Rep.MaxLeakedCrossRegionWeight >= 0.55f);
+		if (TestTrue(TEXT("Case 2: TopBonePairOffenders populated"), Rep.TopBonePairOffenders.Num() >= 1))
+		{
+			TestEqual(TEXT("Case 2: Top offender HostBoneName == lowerarm_l"), Rep.TopBonePairOffenders[0].HostBoneName, FString(TEXT("lowerarm_l")));
+			TestEqual(TEXT("Case 2: Top offender LeakedBoneName == spine_03"), Rep.TopBonePairOffenders[0].LeakedBoneName, FString(TEXT("spine_03")));
+			TestTrue(TEXT("Case 2: Top offender verified by Stage B pose strain"), Rep.TopBonePairOffenders[0].bVerifiedByPoseStrain);
+		}
+		TestTrue(TEXT("Case 2: 4-panel strip PNG written to disk"), FPaths::FileExists(StripPng) && IFileManager::Get().FileSize(*StripPng) > 1000);
+	}
+
+	// Case 3: 100% spatial overwrite leak (lowerarm_r ring overwritten 100% with spine_03) -> caught by 3D bone-capsule spatial host mismatch!
+	{
+		TStrongObjectPtr<USkeletalMesh> SpatialMesh(BuildHumanoidGarmentMesh(TEXT("ADO_SW_SpatialOverwrite"), ETestDefectMode::SpatialOverwriteRightSleeveToSpine));
+		const FADOSkinWeightOpticsReport Rep = Sub->AuditSkeletalSkinWeightsAndDeformationStages(SpatialMesh.Get());
+		TestFalse(TEXT("Case 3 (100% spatial overwrite on lowerarm_r): fails"), Rep.bPassed);
+		TestEqual(TEXT("Case 3: PrimaryDefectStage == STAGE_B_LBS_SKIN_WEIGHTS"), Rep.PrimaryDefectStage, FString(TEXT("STAGE_B_LBS_SKIN_WEIGHTS")));
+		TestTrue(TEXT("Case 3: FailureCodes contains SKIN_WEIGHT_CROSS_REGION_LEAK"), Rep.FailureCodes.Contains(TEXT("SKIN_WEIGHT_CROSS_REGION_LEAK")));
+		TestTrue(TEXT("Case 3: CrossRegionLeakVertexCount >= 24"), Rep.CrossRegionLeakVertexCount >= 24);
+		if (TestTrue(TEXT("Case 3: TopBonePairOffenders populated"), Rep.TopBonePairOffenders.Num() >= 1))
+		{
+			TestEqual(TEXT("Case 3: HostBoneName == lowerarm_r"), Rep.TopBonePairOffenders[0].HostBoneName, FString(TEXT("lowerarm_r")));
+			TestEqual(TEXT("Case 3: LeakedBoneName == spine_03"), Rep.TopBonePairOffenders[0].LeakedBoneName, FString(TEXT("spine_03")));
+		}
+	}
+
+	// Case 4: Inner-thigh / skirt webbing (thigh_l <-> thigh_r below crotch) -> exposed by synthetic Stride pose!
+	{
+		TStrongObjectPtr<USkeletalMesh> ThighMesh(BuildHumanoidGarmentMesh(TEXT("ADO_SW_ThighWebbing"), ETestDefectMode::ThighCrossLegWebbing));
+		const FADOSkinWeightOpticsReport Rep = Sub->AuditSkeletalSkinWeightsAndDeformationStages(ThighMesh.Get());
+		TestFalse(TEXT("Case 4 (thigh_l <-> thigh_r webbing): fails"), Rep.bPassed);
+		TestEqual(TEXT("Case 4: PrimaryDefectStage == STAGE_B_LBS_SKIN_WEIGHTS"), Rep.PrimaryDefectStage, FString(TEXT("STAGE_B_LBS_SKIN_WEIGHTS")));
+		TestTrue(TEXT("Case 4: FailureCodes contains SKIN_WEIGHT_CROSS_REGION_LEAK"), Rep.FailureCodes.Contains(TEXT("SKIN_WEIGHT_CROSS_REGION_LEAK")));
+		TestTrue(TEXT("Case 4: FailureCodes contains STAGE_B_LBS_FOLD_OR_STRETCH_SPIKE"), Rep.FailureCodes.Contains(TEXT("STAGE_B_LBS_FOLD_OR_STRETCH_SPIKE")));
+		if (TestTrue(TEXT("Case 4: TopBonePairOffenders populated"), Rep.TopBonePairOffenders.Num() >= 1))
+		{
+			TestEqual(TEXT("Case 4: HostBoneName == thigh_l"), Rep.TopBonePairOffenders[0].HostBoneName, FString(TEXT("thigh_l")));
+			TestEqual(TEXT("Case 4: LeakedBoneName == thigh_r"), Rep.TopBonePairOffenders[0].LeakedBoneName, FString(TEXT("thigh_r")));
+		}
+	}
+
+	// Case 5: Stage A rest-pose inverted triangles (clean skin weights!) -> attributes directly to STAGE_A_REST_POSE.
+	{
+		TStrongObjectPtr<USkeletalMesh> RestBadMesh(BuildHumanoidGarmentMesh(TEXT("ADO_SW_RestInverted"), ETestDefectMode::RestPoseInvertedTriangles));
+		const FADOSkinWeightOpticsReport Rep = Sub->AuditSkeletalSkinWeightsAndDeformationStages(RestBadMesh.Get());
+		TestFalse(TEXT("Case 5 (Stage A rest-pose inverted tris): fails"), Rep.bPassed);
+		TestEqual(TEXT("Case 5: PrimaryDefectStage == STAGE_A_REST_POSE"), Rep.PrimaryDefectStage, FString(TEXT("STAGE_A_REST_POSE")));
+		TestEqual(TEXT("Case 5: FailureCode == STAGE_A_REST_POSE_DEFECT"), Rep.FailureCode, FString(TEXT("STAGE_A_REST_POSE_DEFECT")));
+		TestTrue(TEXT("Case 5: Stage A FoldedOrInvertedTriangleCount >= 2"), Rep.StageA_RestPose.FoldedOrInvertedTriangleCount >= 2);
+		TestEqual(TEXT("Case 5: 0 cross-region leak verts"), Rep.CrossRegionLeakVertexCount, 0);
+	}
+
+	// Case 6: Unnormalized / zero-weight vertex + null/CDO rejection.
+	{
+		TStrongObjectPtr<USkeletalMesh> ZeroWMesh(BuildHumanoidGarmentMesh(TEXT("ADO_SW_ZeroWeight"), ETestDefectMode::ZeroWeightVertex));
+		// Zero out vertex 0 directly in the built LOD0 SkinWeightVertexBuffer (simulating a corrupted/unnormalized buffer
+		// after SkeletalMeshBuilder's import auto-normalization).
+		if (FSkeletalMeshRenderData* RD = ZeroWMesh->GetResourceForRendering(); RD && RD->LODRenderData.Num() > 0)
+		{
+			RD->LODRenderData[0].SkinWeightVertexBuffer.ResetVertexBoneWeights(0);
+		}
+		const FADOSkinWeightOpticsReport Rep = Sub->AuditSkeletalSkinWeightsAndDeformationStages(ZeroWMesh.Get());
+		TestFalse(TEXT("Case 6 (zero-weight vertex): fails"), Rep.bPassed);
+		TestTrue(TEXT("Case 6: ZeroOrUnnormalizedVertexCount >= 1"), Rep.ZeroOrUnnormalizedVertexCount >= 1);
+		TestTrue(TEXT("Case 6: FailureCodes contains SKIN_WEIGHT_UNNORMALIZED_OR_ZERO"), Rep.FailureCodes.Contains(TEXT("SKIN_WEIGHT_UNNORMALIZED_OR_ZERO")));
+
+		const FADOSkinWeightOpticsReport NullRep = Sub->AuditSkeletalSkinWeightsAndDeformationStages(nullptr);
+		TestFalse(TEXT("Case 6 (null): fails closed"), NullRep.bPassed);
+		TestEqual(TEXT("Case 6 (null): FailureCode == SKIN_WEIGHT_INVALID_TARGET"), NullRep.FailureCode, FString(TEXT("SKIN_WEIGHT_INVALID_TARGET")));
+		TestEqual(TEXT("Case 6 (null): PrimaryDefectStage == INVALID_INPUT"), NullRep.PrimaryDefectStage, FString(TEXT("INVALID_INPUT")));
+
+		const FADOSkinWeightOpticsReport CdoRep = Sub->AuditSkeletalSkinWeightsAndDeformationStages(USkeletalMesh::StaticClass()->GetDefaultObject());
+		TestFalse(TEXT("Case 6 (CDO): rejected"), CdoRep.bPassed);
+		TestEqual(TEXT("Case 6 (CDO): FailureCode == SKIN_WEIGHT_INVALID_TARGET"), CdoRep.FailureCode, FString(TEXT("SKIN_WEIGHT_INVALID_TARGET")));
+	}
+
+	// Case 7: Stage C Live Component MorphTarget Blowup (clean RestPose + clean SkinWeights + +35 cm MorphTarget folding torso ring)
+	//         -> Stage A CLEAN, Stage B CLEAN, Stage C (LiveGPU_VRAM on Hardware RHI / LiveComponent_CPU on -NullRHI) -> STAGE_C_CLOTH_OR_DEFORMER!
+	{
+		TStrongObjectPtr<USkeletalMesh> StageCMesh(BuildHumanoidGarmentMesh(TEXT("ADO_SW_StageCMorph"), ETestDefectMode::CleanWithStageCMorphTarget));
+		UMorphTarget* BuiltMorph = StageCMesh->FindMorphTarget(FName(TEXT("ADO_StageC_BlowupMorph")));
+		if (TestNotNull(TEXT("Case 7: MorphTarget built into USkeletalMesh"), BuiltMorph))
+		{
+			TestTrue(FString::Printf(TEXT("Case 7: BuiltMorph has >= 16 deltas on LOD0 (got %d, HasData=%d)"),
+				BuiltMorph->GetNumDeltasForLOD(0), BuiltMorph->HasDataForLOD(0) ? 1 : 0),
+				BuiltMorph->GetNumDeltasForLOD(0) >= 16);
+			FPreviewScene::ConstructionValues CV;
+			CV.SetTransactional(false);
+			CV.SetCreatePhysicsScene(false);
+			FPreviewScene Scene(CV);
+			UWorld* World = Scene.GetWorld();
+			if (TestNotNull(TEXT("Case 7: PreviewScene world valid"), World))
+			{
+				AActor* HostActor = World->SpawnActor<AActor>();
+				ON_SCOPE_EXIT { if (IsValid(HostActor)) HostActor->Destroy(); };
+				USkeletalMeshComponent* SkelComp = NewObject<USkeletalMeshComponent>(HostActor, TEXT("ADO_SW_LiveComp"));
+				HostActor->SetRootComponent(SkelComp);
+				SkelComp->SetSkeletalMesh(StageCMesh.Get());
+				SkelComp->SetAnimationMode(EAnimationMode::AnimationSingleNode);
+				SkelComp->RegisterComponent();
+				SkelComp->InitAnim(true);
+				SkelComp->SetMorphTarget(FName(TEXT("ADO_StageC_BlowupMorph")), 1.0f);
+				SkelComp->TickAnimation(0.016f, false);
+				SkelComp->RefreshBoneTransforms();
+				SkelComp->MarkRenderDynamicDataDirty();
+				World->SendAllEndOfFrameUpdates();
+				FlushRenderingCommands();
+
+				TArray<FVector3f> ProbeDeltas;
+				const int32 ProbeNumV = StageCMesh->GetResourceForRendering() && StageCMesh->GetResourceForRendering()->LODRenderData.Num() > 0
+					? static_cast<int32>(StageCMesh->GetResourceForRendering()->LODRenderData[0].StaticVertexBuffers.PositionVertexBuffer.GetNumVertices()) : 0;
+				const bool bProbeMorph = ADO_NS::AccumulateActiveMorphTargetPositionDeltas(SkelComp, 0, ProbeNumV, ProbeDeltas);
+				float ProbeMaxDelta = 0.0f;
+				for (const FVector3f& D : ProbeDeltas) ProbeMaxDelta = FMath::Max(ProbeMaxDelta, D.Size());
+				TestTrue(FString::Printf(TEXT("Case 7: Morph probe active (bHas=%d, maxDelta=%.2fcm, ActiveMT=%d, Curves=%d, NumV=%d)"),
+					bProbeMorph ? 1 : 0, ProbeMaxDelta, SkelComp->ActiveMorphTargets.Num(), SkelComp->GetMorphTargetCurves().Num(), ProbeNumV),
+					bProbeMorph && ProbeMaxDelta > 30.0f);
+
+				const FString StageCStripPng = FPaths::Combine(TempDir, TEXT("case7_stage_c_morph_strip.png"));
+				const FADOSkinWeightOpticsReport Rep = Sub->AuditSkeletalSkinWeightsAndDeformationStages(
+					SkelComp, nullptr, 0, true, 0.0f, 0.05f, 1.65f, 115.0f, 0, StageCStripPng, 320);
+
+				TestFalse(FString::Printf(TEXT("Case 7 (Stage C MorphTarget blowup): fails (%s)"), *Rep.SummaryLog), Rep.bPassed);
+				TestEqual(TEXT("Case 7: Stage A RestPose stays clean (0 folded)"), Rep.StageA_RestPose.FoldedOrInvertedTriangleCount, 0);
+				TestEqual(TEXT("Case 7: Stage B PosedLBS stays clean (0 folded)"), Rep.StageB_PosedLbs.FoldedOrInvertedTriangleCount, 0);
+				TestEqual(TEXT("Case 7: 0 cross-region skin-weight leaks"), Rep.CrossRegionLeakVertexCount, 0);
+				TestTrue(TEXT("Case 7: Stage C evaluated"), Rep.StageC_LiveGpuOrSim.bEvaluated);
+				TestTrue(FString::Printf(TEXT("Case 7: Stage C catches folded tris (>= 16, got %d)"), Rep.StageC_LiveGpuOrSim.FoldedOrInvertedTriangleCount),
+					Rep.StageC_LiveGpuOrSim.FoldedOrInvertedTriangleCount >= 16);
+				TestTrue(FString::Printf(TEXT("Case 7: Stage C catches edge stretch spike (> 3.0x, got %.2fx)"), Rep.StageC_LiveGpuOrSim.MaxEdgeStretchRatio),
+					Rep.StageC_LiveGpuOrSim.MaxEdgeStretchRatio > 3.0f);
+				TestEqual(TEXT("Case 7: PrimaryDefectStage == STAGE_C_CLOTH_OR_DEFORMER"), Rep.PrimaryDefectStage, FString(TEXT("STAGE_C_CLOTH_OR_DEFORMER")));
+				TestEqual(TEXT("Case 7: FailureCode == STAGE_C_SIM_OR_DEFORMER_FOLD_OR_STRETCH_SPIKE"), Rep.FailureCode, FString(TEXT("STAGE_C_SIM_OR_DEFORMER_FOLD_OR_STRETCH_SPIKE")));
+				TestTrue(TEXT("Case 7: LiveComponentPose ran despite Virtual Bones (GetNum() > GetRawBoneNum())"),
+					Rep.EvaluatedPoseNames.Contains(TEXT("LiveComponentPose")));
+				if (Rep.bUsedHardwareRhi)
+				{
+					TestEqual(TEXT("Case 7: Live GPU Stage C read real LiveGPU_VRAM"), Rep.StageC_LiveGpuOrSim.StageLabel, FString(TEXT("LiveGPU_VRAM")));
+				}
+				TestTrue(TEXT("Case 7: Stage C 4-panel strip PNG written to disk"), FPaths::FileExists(StageCStripPng) && IFileManager::Get().FileSize(*StageCStripPng) > 1000);
+			}
+		}
+	}
+
+	// Case 8: 3-bone bridge-mediated leak (pelvis=0.50, thigh_l=0.25, thigh_r=0.25), Clavicle<->Thigh leak,
+	//         and additive UAnimSequence rejection (must NOT collapse skeleton to origin!).
+	{
+		TStrongObjectPtr<USkeletalMesh> BridgeMesh(BuildHumanoidGarmentMesh(TEXT("ADO_SW_BridgeThigh"), ETestDefectMode::BridgeMediatedThighWebbing));
+		const FADOSkinWeightOpticsReport BridgeRep = Sub->AuditSkeletalSkinWeightsAndDeformationStages(BridgeMesh.Get());
+		TestFalse(TEXT("Case 8a (3-bone bridge-mediated pelvis+thigh_l+thigh_r leak): fails"), BridgeRep.bPassed);
+		TestTrue(TEXT("Case 8a: catches SKIN_WEIGHT_CROSS_REGION_LEAK"), BridgeRep.FailureCodes.Contains(TEXT("SKIN_WEIGHT_CROSS_REGION_LEAK")));
+		TestTrue(TEXT("Case 8a: CrossRegionLeakVertexCount >= 24"), BridgeRep.CrossRegionLeakVertexCount >= 24);
+
+		TStrongObjectPtr<USkeletalMesh> ClavThighMesh(BuildHumanoidGarmentMesh(TEXT("ADO_SW_ClavThigh"), ETestDefectMode::ClavicleToThighLeak));
+		const FADOSkinWeightOpticsReport ClavRep = Sub->AuditSkeletalSkinWeightsAndDeformationStages(ClavThighMesh.Get());
+		TestFalse(TEXT("Case 8b (clavicle_l <-> thigh_l leak): fails"), ClavRep.bPassed);
+		TestTrue(TEXT("Case 8b: catches SKIN_WEIGHT_CROSS_REGION_LEAK"), ClavRep.FailureCodes.Contains(TEXT("SKIN_WEIGHT_CROSS_REGION_LEAK")));
+
+		// Additive UAnimSequence passed on clean mesh must be safely skipped rather than collapsing bones to (0,0,0)!
+		TStrongObjectPtr<UAnimSequence> AdditiveSeq(NewObject<UAnimSequence>(
+			GetTransientPackage(),
+			MakeUniqueObjectName(GetTransientPackage(), UAnimSequence::StaticClass(), TEXT("ADO_SW_AdditiveAnim")),
+			RF_Transient));
+		AdditiveSeq->SetSkeleton(Skel.Get());
+		AdditiveSeq->AdditiveAnimType = AAT_LocalSpaceBase;
+		const FADOSkinWeightOpticsReport AddRep = Sub->AuditSkeletalSkinWeightsAndDeformationStages(
+			CleanMesh.Get(), AdditiveSeq.Get(), 0, true);
+		TestTrue(FString::Printf(TEXT("Case 8c (Additive UAnimSequence cleanly skipped without false collapse): passes (%s)"), *AddRep.SummaryLog), AddRep.bPassed);
+	}
+
+	return true;
+}
+#endif // ADO_WITH_SKIN_WEIGHT_OPTICS
 
 #endif // WITH_DEV_AUTOMATION_TESTS

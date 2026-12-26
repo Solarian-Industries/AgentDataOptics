@@ -33,7 +33,7 @@ When pointed at long-standing Unreal Engine 5.9 Known Issues and rendering hazar
 
 Full tracker and detector/AutoFix mapping (note: direct `EpicGames/UnrealEngine` PR links require an Epic-linked GitHub account): https://github.com/Solarian-Industries/AgentDataOptics/blob/main/docs/upstream-ue-prs.md
 
-### 19 Metrology Lens Families (46 Native UE 5.9 MCP Tools)
+### 20 Metrology Lens Families (47 Native UE 5.9 MCP Tools)
 
 - **Mesh & GPU SkinCache:** Compares CPU vs. GPU geometry across 4 angles (`Front`, `Side`, `Overhead`, `UnderView`) and 120 Hz sub-stepped animation sweeps (with bone-local jump/speed checks and showcase keyframes) to catch folded triangles, UV-seam-safe dihedral creases, strain, pinholes, unprojected G-Buffer relief and micro-normal roughness, and `WorldGridMaterial` fallbacks.
 - **Two-Sided Garment Fit & Cloth Settle:** Signed clearance across 7 anatomical zones with style presets (`custom`, `fitted`, `tunic`, `robe`, `cape`), underbust drape and skirt lampshade checks, multi-layer support unions, pure-C++ 4-panel tailor's cutaway PNGs, and Chaos Cloth settle-delta checks for collider inflation hover or frozen sims.
@@ -54,11 +54,12 @@ Full tracker and detector/AutoFix mapping (note: direct `EpicGames/UnrealEngine`
 - **UMG / HUD:** Live offscreen `UWidget` (`FWidgetRenderer`) and PNG checks for `32:9` ultrawide `16:9` safe zones, hover layout jitter, and backdrop + internal text WCAG contrast.
 - **Niagara VFX:** Cold-start PSO flush + differential HDR capture detecting NaN/Inf shader explosions, bounds blowouts, dead emitters, and HDR bloom blowout with zero link dependency on Niagara.
 - **Frame Performance & GPU Pass Attribution:** Deterministic frame-drop and bottleneck metrology across PIE, Editor viewports, and headless `-RenderOffscreen` (with `-NullRHI` CPU/inventory fallback) — measuring unclamped Frame/Game/Render/RHI/GPU timings, hierarchical UE 5.9 `ProfileGPU` inclusive & self-time pass trees + dispatch counts, draw calls/VRAM/Texture Streaming Pool overflow/PSO backlog, Shader Complexity & Quad Overdraw heatmaps, out-of-frustum active work (`UMeshDeformer`/Cloth/Groom/VFX/lights), opt-in reversible subsystem ablation, 4-panel Perf Optics strips, and wave-to-wave before/after diffs.
+- **Skeletal Skin-Weight Contamination & 3-Stage Deformation Attribution:** Isolates folded triangles, edge stretch/compression, and UV-seam-safe dihedral creases across Stage A (`RestPose`), Stage B (`PosedLBS` via live pose, animation, or skeleton-derived synthetic stress poses `ArmsDown_Idle`, `ArmsOverhead`, `Stride`), and Stage C (`LiveGPU_VRAM` / Chaos Cloth / MeshDeformer / MorphTarget), while detecting both co-weighted kinematically disjoint bone pairs and 3D bone-capsule spatial host mismatches + unnormalized/zero weights with a pure-C++ 4-panel orthographic diagnostic strip PNG.
 
 ### Agent-Ready & Vendorable Architecture
 
-- **Native UE 5.9 MCP Tool Discovery Out of the Box:** All 46 lenses and AutoFixes auto-register via `IToolsetProvider` / `AICallable` (`Read` / `Write` / `Execute` access modes) when Unreal Engine 5.9's optional experimental `ToolsetRegistry` / MCP server plugin is enabled (and remain available via UE Python, Blueprint, and C++ with zero plugin dependencies when disabled), paired with runtime self-discovery (`get_agent_capabilities_json()`, `get_agent_quickstart_guide()`) and bundled agent skills (`Skills/SKILL.md` and `AgentSkills/agent-data-optics/SKILL.md`).
-- **Zero-Collision Vendoring:** `AgentDataOpticsCore` has zero UHT reflection types and exports **18** modular C++ slices under a configurable namespace via `tools/vendor_ado.py` (available in the companion GitHub repository).
+- **Native UE 5.9 MCP Tool Discovery Out of the Box:** All 47 lenses and AutoFixes auto-register via `IToolsetProvider` / `AICallable` (`Read` / `Write` / `Execute` access modes) when Unreal Engine 5.9's optional experimental `ToolsetRegistry` / MCP server plugin is enabled (and remain available via UE Python, Blueprint, and C++ with zero plugin dependencies when disabled), paired with runtime self-discovery (`get_agent_capabilities_json()`, `get_agent_quickstart_guide()`) and bundled agent skills (`Skills/SKILL.md` and `AgentSkills/agent-data-optics/SKILL.md`).
+- **Zero-Collision Vendoring:** `AgentDataOpticsCore` has zero UHT reflection types and exports **19** modular C++ slices under a configurable namespace via `tools/vendor_ado.py` (available in the companion GitHub repository).
 - **GPU-Agnostic + Headless CI Ready:** Runs on NVIDIA, AMD, and Intel GPUs with deterministic `-NullRHI` software fallbacks for headless automation.
 
 ---

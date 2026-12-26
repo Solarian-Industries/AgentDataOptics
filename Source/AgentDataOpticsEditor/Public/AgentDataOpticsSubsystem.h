@@ -800,6 +800,36 @@ public:
 		float RegressionThresholdPct = 10.0f);
 
 	/**
+	 * Audits skeletal skin-weight contamination and isolates mesh deformation anomalies across three deterministic stages:
+	 *   Stage A (RestPose)           -> baked/refitted bind-pose geometry defects before skinning
+	 *   Stage B (PosedLBS)           -> pure CPU LBS under live pose, optional UAnimSequence/UAnimComposite, and/or
+	 *                                   built-in skeleton-derived synthetic stress poses (ArmsDown_Idle, ArmsOverhead, Stride)
+	 *   Stage C (LiveGPU / Sim VRAM) -> live GPU SkinCache / Chaos Cloth / MeshDeformer / MorphTarget output (when a
+	 *                                   live USkinnedMeshComponent is supplied)
+	 * Detects BOTH co-weighted kinematically disjoint bone pairs (e.g. lowerarm_l <-> spine_03, thigh_l <-> thigh_r)
+	 * AND 3D bone-capsule spatial host mismatches (catching 100%-overwritten sleeve/cuff vertices) + unnormalized/zero
+	 * weights, emitting ranked TopBonePairOffenders, PrimaryDefectStage (CLEAN, STAGE_A_REST_POSE, STAGE_B_LBS_SKIN_WEIGHTS,
+	 * STAGE_C_CLOTH_OR_DEFORMER, INVALID_INPUT), and an optional 4-panel pure-C++ orthographic strip PNG (GPU & -NullRHI).
+	 * Units: weight 0..1, stretch ratio (L_stage / L_rest), crease angle (deg), centroid/defect locations (cm).
+	 * Failure codes: SKIN_WEIGHT_INVALID_TARGET, SKIN_WEIGHT_UNREADABLE_DATA, STAGE_A_REST_POSE_DEFECT,
+	 * SKIN_WEIGHT_UNNORMALIZED_OR_ZERO, SKIN_WEIGHT_CROSS_REGION_LEAK, STAGE_B_LBS_FOLD_OR_STRETCH_SPIKE,
+	 * STAGE_C_SIM_OR_DEFORMER_FOLD_OR_STRETCH_SPIKE, or NONE.
+	 */
+	UFUNCTION(BlueprintCallable, Category = "AgentDataOptics|SkinWeights", meta = (AICallable, AIAccessMode = "Read"))
+	FADOSkinWeightOpticsReport AuditSkeletalSkinWeightsAndDeformationStages(
+		UObject* TargetMeshOrComponent,
+		UAnimSequenceBase* OptionalAnimationAsset = nullptr,
+		int32 ActiveLOD = 0,
+		bool bRunSyntheticStressPoses = true,
+		float SampleTimeSec = 0.0f,
+		float MinLeakWeight = 0.05f,
+		float MaxAllowedEdgeStretchRatio = 1.65f,
+		float MaxAllowedDihedralCreaseDeg = 115.0f,
+		int32 MaxAllowedFoldedTriangles = 0,
+		const FString& OptionalDiagnosticStripPngPath = TEXT(""),
+		int32 StripResolution = 384);
+
+	/**
 	 * Optional Bridge to GameAssetPipeline Tier-2 Learned Optics (scripts/data_optics.py character).
 	 * Runs out-of-process via Python (reusing OptionalServerUrl when warm) and parses learned_optics_report.json.
 	 */

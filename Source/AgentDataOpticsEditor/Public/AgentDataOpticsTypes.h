@@ -3156,3 +3156,173 @@ struct AGENTDATAOPTICSEDITOR_API FADOPerfOpticsDiffReport
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
 	FString SummaryLog;
 };
+
+USTRUCT(BlueprintType)
+struct AGENTDATAOPTICSEDITOR_API FADOSkinWeightLeakOffender
+{
+	GENERATED_BODY()
+
+	/** Spatially closest true host bone on the mesh where leaked influences landed. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|SkinWeights")
+	FString HostBoneName;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|SkinWeights")
+	FString HostRegion;
+
+	/** Kinematically disjoint bone whose weight leaked onto HostBoneName's vertices. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|SkinWeights")
+	FString LeakedBoneName;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|SkinWeights")
+	FString LeakedRegion;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|SkinWeights")
+	int32 AffectedVertexCount = 0;
+
+	/** Maximum leaked weight (0..1) observed across affected vertices. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|SkinWeights")
+	float MaxLeakedWeight = 0.0f;
+
+	/** Mean leaked weight (0..1) across affected vertices. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|SkinWeights")
+	float MeanLeakedWeight = 0.0f;
+
+	/** Rest-pose centroid (cm) of the leaked vertex cluster in component local space. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|SkinWeights")
+	FVector CentroidCm = FVector::ZeroVector;
+
+	/** True when Stage B pose evaluation confirmed edge stretching (> MaxAllowedEdgeStretchRatio) between this pair. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|SkinWeights")
+	bool bVerifiedByPoseStrain = false;
+
+	/** Peak posed edge stretch ratio (L_posed / L_rest) measured across this bone pair. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|SkinWeights")
+	float PeakPoseStretchRatio = 1.0f;
+};
+
+USTRUCT(BlueprintType)
+struct AGENTDATAOPTICSEDITOR_API FADODeformationStageMetrics
+{
+	GENERATED_BODY()
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|SkinWeights")
+	bool bEvaluated = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|SkinWeights")
+	FString StageLabel;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|SkinWeights")
+	int32 EvaluatedVertexCount = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|SkinWeights")
+	int32 EvaluatedTriangleCount = 0;
+
+	/** Count of inverted, area-collapsed (<4% rest area), or non-finite triangles in this stage. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|SkinWeights")
+	int32 FoldedOrInvertedTriangleCount = 0;
+
+	/** Maximum edge stretch ratio (L_stage / L_rest; 1.0 = unstretched). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|SkinWeights")
+	float MaxEdgeStretchRatio = 1.0f;
+
+	/** 99th-percentile edge stretch ratio (L_stage / L_rest). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|SkinWeights")
+	float P99EdgeStretchRatio = 1.0f;
+
+	/** Minimum edge compression ratio (L_stage / L_rest; < 1.0 = compressed). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|SkinWeights")
+	float MinEdgeCompressionRatio = 1.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|SkinWeights")
+	int32 StretchedEdgeCount = 0;
+
+	/** Peak UV-seam-safe 27-neighbor welded interior dihedral angle (deg). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|SkinWeights")
+	float MaxDihedralCreaseDeg = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|SkinWeights")
+	int32 SharpCreaseEdgeCount = 0;
+
+	/** Component-local 3D location (cm) of the worst geometric anomaly in this stage. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|SkinWeights")
+	FVector WorstDefectLocationCm = FVector::ZeroVector;
+
+	/** Dominant or kinematically disjoint bone pair driving the worst offending triangle. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|SkinWeights")
+	FString WorstDefectBonePair;
+};
+
+USTRUCT(BlueprintType)
+struct AGENTDATAOPTICSEDITOR_API FADOSkinWeightOpticsReport
+{
+	GENERATED_BODY()
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|SkinWeights")
+	bool bPassed = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|SkinWeights")
+	bool bUsedHardwareRhi = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|SkinWeights")
+	FString TargetName;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|SkinWeights")
+	int32 EvaluatedLod = 0;
+
+	/** Deterministic 3-stage attribution: CLEAN, STAGE_A_REST_POSE, STAGE_B_LBS_SKIN_WEIGHTS, STAGE_C_CLOTH_OR_DEFORMER, or INVALID_INPUT. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|SkinWeights")
+	FString PrimaryDefectStage;
+
+	/** Primary failure code (or NONE): SKIN_WEIGHT_INVALID_TARGET, SKIN_WEIGHT_UNREADABLE_DATA, STAGE_A_REST_POSE_DEFECT, SKIN_WEIGHT_UNNORMALIZED_OR_ZERO, SKIN_WEIGHT_CROSS_REGION_LEAK, STAGE_B_LBS_FOLD_OR_STRETCH_SPIKE, STAGE_C_SIM_OR_DEFORMER_FOLD_OR_STRETCH_SPIKE. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|SkinWeights")
+	FString FailureCode;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|SkinWeights")
+	TArray<FString> FailureCodes;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|SkinWeights")
+	int32 TotalVertexCount = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|SkinWeights")
+	int32 TotalTriangleCount = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|SkinWeights")
+	int32 BoneCount = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|SkinWeights")
+	int32 MaxInfluencesPerVertex = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|SkinWeights")
+	int32 ZeroOrUnnormalizedVertexCount = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|SkinWeights")
+	int32 CrossRegionLeakVertexCount = 0;
+
+	/** Maximum cross-region leaked bone weight (0..1) across the mesh. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|SkinWeights")
+	float MaxLeakedCrossRegionWeight = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|SkinWeights")
+	TArray<FADOSkinWeightLeakOffender> TopBonePairOffenders;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|SkinWeights")
+	FADODeformationStageMetrics StageA_RestPose;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|SkinWeights")
+	FADODeformationStageMetrics StageB_PosedLbs;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|SkinWeights")
+	FADODeformationStageMetrics StageC_LiveGpuOrSim;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|SkinWeights")
+	TArray<FString> EvaluatedPoseNames;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|SkinWeights")
+	FString DiagnosticStripPngPath;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|SkinWeights")
+	FString SummaryJson;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|SkinWeights")
+	FString SummaryLog;
+};
