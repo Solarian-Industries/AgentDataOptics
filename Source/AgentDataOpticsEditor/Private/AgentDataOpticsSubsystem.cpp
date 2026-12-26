@@ -3073,12 +3073,24 @@ FADOPerfOpticsReport UAgentDataOpticsSubsystem::RunFramePerformanceDataOptics(
 		return Out;
 	}
 
-	UWorld* World = IsValid(OptionalWorldContext) ? Cast<UWorld>(OptionalWorldContext) : nullptr;
-	if (!IsValid(World) && IsValid(OptionalWorldContext) && GEngine)
+	UWorld* World = nullptr;
+	if (OptionalWorldContext != nullptr)
 	{
-		World = GEngine->GetWorldFromContextObject(OptionalWorldContext, EGetWorldErrorMode::ReturnNull);
+		World = IsValid(OptionalWorldContext) ? Cast<UWorld>(OptionalWorldContext) : nullptr;
+		if (!IsValid(World) && IsValid(OptionalWorldContext) && GEngine)
+		{
+			World = GEngine->GetWorldFromContextObject(OptionalWorldContext, EGetWorldErrorMode::ReturnNull);
+		}
+		if (!IsValid(World))
+		{
+			Out.bPassed = false;
+			Out.FailureCode = TEXT("PERF_INVALID_WORLD");
+			Out.FailureCodes.Add(TEXT("PERF_INVALID_WORLD"));
+			Out.SummaryLog = TEXT("[AgentDataOptics — PerfOptics] Failed: supplied OptionalWorldContext does not resolve to a valid UWorld.");
+			return Out;
+		}
 	}
-	if (!IsValid(World) && GEditor)
+	else if (GEditor)
 	{
 		// When PIE is active and caller omitted world context, profile the live PIE world automatically.
 		if (IsValid(GEditor->PlayWorld))
