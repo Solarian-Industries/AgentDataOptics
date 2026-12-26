@@ -16,6 +16,7 @@
 #include "ADO/ADO_NiagaraVfx.h"
 #include "ADO/ADO_OptionalBackends.h"
 #include "ADO/ADO_PerfOptics.h"
+#include "ADO/ADO_PhysicsAssetOptics.h"
 #include "ADO/ADO_PngStrip.h"
 #include "ADO/ADO_PoseIntegrity.h"
 #include "ADO/ADO_RhiGuards.h"
@@ -28,6 +29,7 @@
 #include "AssetCompilingManager.h"
 #include "Animation/AnimData/IAnimationDataController.h"
 #include "Animation/AnimInstance.h"
+#include "Animation/AnimMontage.h"
 #include "Animation/AnimSequence.h"
 #include "Animation/MorphTarget.h"
 #include "Animation/Skeleton.h"
@@ -88,6 +90,13 @@
 #include "Misc/FileHelper.h"
 #include "Misc/Paths.h"
 #include "Misc/ScopeExit.h"
+#include "PhysicsEngine/BoxElem.h"
+#include "PhysicsEngine/ConvexElem.h"
+#include "PhysicsEngine/PhysicsAsset.h"
+#include "PhysicsEngine/SkeletalBodySetup.h"
+#include "PhysicsEngine/SphereElem.h"
+#include "PhysicsEngine/SphylElem.h"
+#include "PhysicsEngine/TaperedCapsuleElem.h"
 #include "PreviewScene.h"
 #include "ReferenceSkeleton.h"
 #include "Rendering/SkeletalMeshLODModel.h"
@@ -745,6 +754,8 @@ bool FADODiscoveryCapabilitiesTest::RunTest(const FString& Parameters)
 			TestEqual(TEXT("Capabilities JSON lens count matches reflected non-discovery UFUNCTION count"), Lenses->Num(), ReflectedNonDiscoveryCount);
 		}
 		TestTrue(TEXT("Capabilities JSON includes audit_mesh_or_garment_topology"), CapsJson.Contains(TEXT("audit_mesh_or_garment_topology")));
+		TestTrue(TEXT("Capabilities JSON includes audit_physics_asset_colliders"), CapsJson.Contains(TEXT("audit_physics_asset_colliders")));
+		TestTrue(TEXT("Capabilities JSON includes physics_asset_optics slice"), CapsJson.Contains(TEXT("physics_asset_optics")));
 		TestTrue(TEXT("Capabilities JSON includes inspect_asset_topology"), CapsJson.Contains(TEXT("inspect_asset_topology")));
 		TestTrue(TEXT("Capabilities JSON includes render_asset_diagnostic_views"), CapsJson.Contains(TEXT("render_asset_diagnostic_views")));
 		TestTrue(TEXT("Capabilities JSON includes compare_mesh_to_geometry_cache_optics"), CapsJson.Contains(TEXT("compare_mesh_to_geometry_cache_optics")));
@@ -1184,6 +1195,226 @@ bool FADOTopologyAuditInspectAndViewsTest::RunTest(const FString& Parameters)
 	TestEqual(TEXT("Clean mesh has 0 unwelded seam verts"), CleanAudit.UnweldedPanelSeamVertCount, 0);
 	TestFalse(TEXT("Clean mesh UV0 is unwrapped"), CleanAudit.bHasConstantOrCollapsedUV0);
 	TestEqual(TEXT("Clean mesh has 0 isolated spikes"), CleanAudit.IsolatedSpikeVertCount, 0);
+	TestEqual(TEXT("Clean open grid has 32 raw open boundary edges"), CleanAudit.RawOpenBoundaryEdgeCount, 32);
+	TestFalse(TEXT("Clean single-wall grid has no watertight folded rims"), CleanAudit.bHasWatertightFoldedRims);
+	TestEqual(TEXT("Clean single-wall grid has 0 watertight fold-rim edges"), CleanAudit.WatertightFoldRimEdgeCount, 0);
+
+	// 1b. Watertight double-walled garment tube (outer wall + 2 mm inner wall closed cleanly along top/bottom rolled rims)
+	{
+		UStaticMesh* DoubleWallSM = NewObject<UStaticMesh>(
+			GetTransientPackage(),
+			MakeUniqueObjectName(GetTransientPackage(), UStaticMesh::StaticClass(), TEXT("ADO_TopoTest_WatertightDoubleWall")),
+			RF_Transient);
+		DoubleWallSM->GetStaticMaterials().Add(FStaticMaterial(UMaterial::GetDefaultMaterial(MD_Surface), TEXT("MainMat"), TEXT("MainMat")));
+		DoubleWallSM->SetNumSourceModels(1);
+		FMeshDescription MD;
+		FStaticMeshAttributes Attrs(MD);
+		Attrs.Register();
+		const FPolygonGroupID PG = MD.CreatePolygonGroup();
+		Attrs.GetPolygonGroupMaterialSlotNames()[PG] = TEXT("MainMat");
+		TVertexAttributesRef<FVector3f> VPos = MD.GetVertexPositions();
+		TVertexInstanceAttributesRef<FVector3f> INorm = Attrs.GetVertexInstanceNormals();
+		TVertexInstanceAttributesRef<FVector2f> IUV = Attrs.GetVertexInstanceUVs();
+		IUV.SetNumChannels(1);
+
+		constexpr int32 Segs = 24;
+		constexpr int32 Rings = 6;
+		constexpr float ROuter = 14.0f;
+		constexpr float RInner = 13.8f; // 2 mm double-wall offset
+		constexpr float ZBot = 90.0f;
+		constexpr float ZTop = 130.0f;
+		TArray<FVertexID> OuterV, InnerV;
+		OuterV.SetNum((Rings + 1) * Segs);
+		InnerV.SetNum((Rings + 1) * Segs);
+		for (int32 r = 0; r <= Rings; ++r)
+		{
+			const float Z = FMath::Lerp(ZBot, ZTop, static_cast<float>(r) / static_cast<float>(Rings));
+			for (int32 s = 0; s < Segs; ++s)
+			{
+				const float Ang = (2.0f * PI * static_cast<float>(s)) / static_cast<float>(Segs);
+				const float C = FMath::Cos(Ang);
+				const float S = FMath::Sin(Ang);
+				const FVertexID VO = MD.CreateVertex();
+				VPos[VO] = FVector3f(ROuter * C, ROuter * S, Z);
+				OuterV[r * Segs + s] = VO;
+
+				const FVertexID VI = MD.CreateVertex();
+				VPos[VI] = FVector3f(RInner * C, RInner * S, Z);
+				InnerV[r * Segs + s] = VI;
+			}
+		}
+
+		auto MkI = [&](FVertexID V, const FVector3f& N, float u, float v)
+		{
+			const FVertexInstanceID I = MD.CreateVertexInstance(V);
+			INorm[I] = N.GetSafeNormal();
+			IUV.Set(I, 0, FVector2f(u, v));
+			return I;
+		};
+
+		for (int32 r = 0; r < Rings; ++r)
+		{
+			const float v0 = static_cast<float>(r) / static_cast<float>(Rings);
+			const float v1 = static_cast<float>(r + 1) / static_cast<float>(Rings);
+			for (int32 s = 0; s < Segs; ++s)
+			{
+				const int32 ns = (s + 1) % Segs;
+				const float u0 = static_cast<float>(s) / static_cast<float>(Segs);
+				const float u1 = static_cast<float>(s + 1) / static_cast<float>(Segs);
+				const float Ang0 = (2.0f * PI * static_cast<float>(s)) / static_cast<float>(Segs);
+				const float Ang1 = (2.0f * PI * static_cast<float>(ns)) / static_cast<float>(Segs);
+				const FVector3f N0(FMath::Cos(Ang0), FMath::Sin(Ang0), 0.0f);
+				const FVector3f N1(FMath::Cos(Ang1), FMath::Sin(Ang1), 0.0f);
+
+				// Outer wall (outward +N): Cross(P2-P0, P1-P0) points +N
+				const FVertexID OA = OuterV[r * Segs + s];
+				const FVertexID OB = OuterV[r * Segs + ns];
+				const FVertexID OC = OuterV[(r + 1) * Segs + ns];
+				const FVertexID OD = OuterV[(r + 1) * Segs + s];
+				MD.CreateTriangle(PG, { MkI(OA, N0, u0, v0), MkI(OC, N1, u1, v1), MkI(OB, N1, u1, v0) });
+				MD.CreateTriangle(PG, { MkI(OA, N0, u0, v0), MkI(OD, N0, u0, v1), MkI(OC, N1, u1, v1) });
+
+				// Inner wall (inward -N, reversed winding): Cross(P2-P0, P1-P0) points -N
+				const FVertexID IA = InnerV[r * Segs + s];
+				const FVertexID IB = InnerV[r * Segs + ns];
+				const FVertexID IC = InnerV[(r + 1) * Segs + ns];
+				const FVertexID ID = InnerV[(r + 1) * Segs + s];
+				MD.CreateTriangle(PG, { MkI(IA, -N0, u0, v0), MkI(IB, -N1, u1, v0), MkI(IC, -N1, u1, v1) });
+				MD.CreateTriangle(PG, { MkI(IA, -N0, u0, v0), MkI(IC, -N1, u1, v1), MkI(ID, -N0, u0, v1) });
+			}
+		}
+
+		// Close top collar rim (+Z) and bottom hem rim (-Z) cleanly between Outer and Inner rings -> 0 raw open edges!
+		for (int32 s = 0; s < Segs; ++s)
+		{
+			const int32 ns = (s + 1) % Segs;
+			const float u0 = static_cast<float>(s) / static_cast<float>(Segs);
+			const float u1 = static_cast<float>(s + 1) / static_cast<float>(Segs);
+
+			// Top rim (normal +Z)
+			const FVertexID O0 = OuterV[Rings * Segs + s];
+			const FVertexID O1 = OuterV[Rings * Segs + ns];
+			const FVertexID I1 = InnerV[Rings * Segs + ns];
+			const FVertexID I0 = InnerV[Rings * Segs + s];
+			MD.CreateTriangle(PG, { MkI(O0, FVector3f(0, 0, 1), u0, 1.0f), MkI(I1, FVector3f(0, 0, 1), u1, 1.0f), MkI(O1, FVector3f(0, 0, 1), u1, 1.0f) });
+			MD.CreateTriangle(PG, { MkI(O0, FVector3f(0, 0, 1), u0, 1.0f), MkI(I0, FVector3f(0, 0, 1), u0, 1.0f), MkI(I1, FVector3f(0, 0, 1), u1, 1.0f) });
+
+			// Bottom rim (normal -Z)
+			const FVertexID BO0 = OuterV[s];
+			const FVertexID BO1 = OuterV[ns];
+			const FVertexID BI1 = InnerV[ns];
+			const FVertexID BI0 = InnerV[s];
+			MD.CreateTriangle(PG, { MkI(BO0, FVector3f(0, 0, -1), u0, 0.0f), MkI(BO1, FVector3f(0, 0, -1), u1, 0.0f), MkI(BI1, FVector3f(0, 0, -1), u1, 0.0f) });
+			MD.CreateTriangle(PG, { MkI(BO0, FVector3f(0, 0, -1), u0, 0.0f), MkI(BI1, FVector3f(0, 0, -1), u1, 0.0f), MkI(BI0, FVector3f(0, 0, -1), u0, 0.0f) });
+		}
+
+		DoubleWallSM->CreateMeshDescription(0, MoveTemp(MD));
+		DoubleWallSM->CommitMeshDescription(0);
+		DoubleWallSM->Build(true);
+		TStrongObjectPtr<UStaticMesh> DoubleWallGuard(DoubleWallSM);
+
+		const FADOMeshTopologyAuditReport DoubleAudit = Sub->AuditMeshOrGarmentTopology(DoubleWallSM);
+		TestTrue(TEXT("Watertight double-wall audit succeeded"), DoubleAudit.bSuccess);
+		TestTrue(TEXT("Watertight double-wall flagged bIsDoubleWalledMesh"), DoubleAudit.bIsDoubleWalledMesh);
+		TestEqual(TEXT("Watertight double-wall has 0 raw open boundary edges"), DoubleAudit.RawOpenBoundaryEdgeCount, 0);
+		TestTrue(TEXT("Watertight double-wall detects bHasWatertightFoldedRims"), DoubleAudit.bHasWatertightFoldedRims);
+		TestTrue(
+			FString::Printf(TEXT("Watertight double-wall fold-rim edge count >= 48 (actual %d)"), DoubleAudit.WatertightFoldRimEdgeCount),
+			DoubleAudit.WatertightFoldRimEdgeCount >= 48);
+		TestEqual(TEXT("Watertight double-wall has exactly 2 closed fold-rim loops (collar + hem)"), DoubleAudit.WatertightFoldRimLoopCount, 2);
+		TestTrue(
+			FString::Printf(TEXT("Watertight double-wall OuterShellVertexRatio in [0.35..0.65] (actual %.3f)"), DoubleAudit.OuterShellVertexRatio),
+			DoubleAudit.OuterShellVertexRatio >= 0.35f && DoubleAudit.OuterShellVertexRatio <= 0.65f);
+		TSharedPtr<FJsonObject> DoubleJson;
+		const TSharedRef<TJsonReader<>> DoubleReader = TJsonReaderFactory<>::Create(DoubleAudit.SummaryJson);
+		TestTrue(TEXT("Watertight double-wall SummaryJson parses cleanly"), FJsonSerializer::Deserialize(DoubleReader, DoubleJson) && DoubleJson.IsValid());
+		if (DoubleJson.IsValid())
+		{
+			TestEqual(TEXT("Watertight double-wall SummaryJson reports watertightFoldRimLoopCount == 2"),
+				static_cast<int32>(DoubleJson->GetNumberField(TEXT("watertightFoldRimLoopCount"))), 2);
+			TestEqual(TEXT("Watertight double-wall SummaryJson reports rawOpenBoundaryEdgeCount == 0"),
+				static_cast<int32>(DoubleJson->GetNumberField(TEXT("rawOpenBoundaryEdgeCount"))), 0);
+		}
+	}
+
+	// 1c. Thin 0.25 mm UNSEALED double-walled garment (thickness < 0.45 mm weld tolerance) -> must NOT collapse walls
+	// or fabricate watertight fold rims; RawOpenBoundaryEdgeCount must stay >= 96!
+	{
+		UStaticMesh* ThinOpenSM = NewObject<UStaticMesh>(
+			GetTransientPackage(),
+			MakeUniqueObjectName(GetTransientPackage(), UStaticMesh::StaticClass(), TEXT("ADO_TopoTest_ThinOpenDoubleWall")),
+			RF_Transient);
+		ThinOpenSM->GetStaticMaterials().Add(FStaticMaterial(UMaterial::GetDefaultMaterial(MD_Surface), TEXT("MainMat"), TEXT("MainMat")));
+		ThinOpenSM->SetNumSourceModels(1);
+		FMeshDescription MD;
+		FStaticMeshAttributes Attrs(MD);
+		Attrs.Register();
+		const FPolygonGroupID PG = MD.CreatePolygonGroup();
+		Attrs.GetPolygonGroupMaterialSlotNames()[PG] = TEXT("MainMat");
+		TVertexAttributesRef<FVector3f> VPos = MD.GetVertexPositions();
+		TVertexInstanceAttributesRef<FVector3f> INorm = Attrs.GetVertexInstanceNormals();
+		TVertexInstanceAttributesRef<FVector2f> IUV = Attrs.GetVertexInstanceUVs();
+		IUV.SetNumChannels(1);
+
+		constexpr int32 Segs = 24;
+		constexpr int32 Rings = 6;
+		constexpr float ROuter = 14.0f;
+		constexpr float RInner = 13.975f; // 0.25 mm wall gap (< 0.45 mm weld tolerance!)
+		TArray<FVertexID> OuterV, InnerV;
+		OuterV.SetNum((Rings + 1) * Segs);
+		InnerV.SetNum((Rings + 1) * Segs);
+		for (int32 r = 0; r <= Rings; ++r)
+		{
+			const float Z = FMath::Lerp(90.0f, 130.0f, static_cast<float>(r) / static_cast<float>(Rings));
+			for (int32 s = 0; s < Segs; ++s)
+			{
+				const float Ang = (2.0f * PI * static_cast<float>(s)) / static_cast<float>(Segs);
+				const FVertexID VO = MD.CreateVertex();
+				VPos[VO] = FVector3f(ROuter * FMath::Cos(Ang), ROuter * FMath::Sin(Ang), Z);
+				OuterV[r * Segs + s] = VO;
+				const FVertexID VI = MD.CreateVertex();
+				VPos[VI] = FVector3f(RInner * FMath::Cos(Ang), RInner * FMath::Sin(Ang), Z);
+				InnerV[r * Segs + s] = VI;
+			}
+		}
+		auto MkI = [&](FVertexID V, const FVector3f& N, float u, float v)
+		{
+			const FVertexInstanceID I = MD.CreateVertexInstance(V);
+			INorm[I] = N.GetSafeNormal();
+			IUV.Set(I, 0, FVector2f(u, v));
+			return I;
+		};
+		for (int32 r = 0; r < Rings; ++r)
+		{
+			const float v0 = static_cast<float>(r) / static_cast<float>(Rings);
+			const float v1 = static_cast<float>(r + 1) / static_cast<float>(Rings);
+			for (int32 s = 0; s < Segs; ++s)
+			{
+				const int32 ns = (s + 1) % Segs;
+				const float u0 = static_cast<float>(s) / static_cast<float>(Segs);
+				const float u1 = static_cast<float>(s + 1) / static_cast<float>(Segs);
+				const float Ang0 = (2.0f * PI * static_cast<float>(s)) / static_cast<float>(Segs);
+				const float Ang1 = (2.0f * PI * static_cast<float>(ns)) / static_cast<float>(Segs);
+				const FVector3f N0(FMath::Cos(Ang0), FMath::Sin(Ang0), 0.0f);
+				const FVector3f N1(FMath::Cos(Ang1), FMath::Sin(Ang1), 0.0f);
+				MD.CreateTriangle(PG, { MkI(OuterV[r * Segs + s], N0, u0, v0), MkI(OuterV[(r + 1) * Segs + ns], N1, u1, v1), MkI(OuterV[r * Segs + ns], N1, u1, v0) });
+				MD.CreateTriangle(PG, { MkI(OuterV[r * Segs + s], N0, u0, v0), MkI(OuterV[(r + 1) * Segs + s], N0, u0, v1), MkI(OuterV[(r + 1) * Segs + ns], N1, u1, v1) });
+				MD.CreateTriangle(PG, { MkI(InnerV[r * Segs + s], -N0, u0, v0), MkI(InnerV[r * Segs + ns], -N1, u1, v0), MkI(InnerV[(r + 1) * Segs + ns], -N1, u1, v1) });
+				MD.CreateTriangle(PG, { MkI(InnerV[r * Segs + s], -N0, u0, v0), MkI(InnerV[(r + 1) * Segs + ns], -N1, u1, v1), MkI(InnerV[(r + 1) * Segs + s], -N0, u0, v1) });
+			}
+		}
+		ThinOpenSM->CreateMeshDescription(0, MoveTemp(MD));
+		ThinOpenSM->CommitMeshDescription(0);
+		ThinOpenSM->Build(true);
+		TStrongObjectPtr<UStaticMesh> ThinOpenGuard(ThinOpenSM);
+
+		const FADOMeshTopologyAuditReport ThinAudit = Sub->AuditMeshOrGarmentTopology(ThinOpenSM);
+		TestTrue(TEXT("Thin 0.25 mm open double-wall flagged bIsDoubleWalledMesh"), ThinAudit.bIsDoubleWalledMesh);
+		TestTrue(FString::Printf(TEXT("Thin 0.25 mm open double-wall preserves raw open edges >= 96 (actual %d)"), ThinAudit.RawOpenBoundaryEdgeCount),
+			ThinAudit.RawOpenBoundaryEdgeCount >= 96);
+		TestFalse(TEXT("Thin 0.25 mm UNSEALED double-wall does NOT falsely report watertight folded rims"), ThinAudit.bHasWatertightFoldedRims);
+		TestEqual(TEXT("Thin 0.25 mm UNSEALED double-wall has 0 fold-rim edges"), ThinAudit.WatertightFoldRimEdgeCount, 0);
+	}
 
 	// 2. Dirty mesh audit (collapsed UV0 + unwelded seam + isolated spike)
 	const FADOMeshTopologyAuditReport DirtyAudit = Sub->AuditMeshOrGarmentTopology(DirtySM.Get());
@@ -8702,5 +8933,697 @@ bool FADOSkinWeightContaminationAndStageAttributionTest::RunTest(const FString& 
 	return true;
 }
 #endif // ADO_WITH_SKIN_WEIGHT_OPTICS
+
+#if ADO_WITH_PHYSICS_ASSET_OPTICS
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+	FADOPhysicsAssetColliderEnvelopeAndMotionAuditTest,
+	"AgentDataOptics.PhysicsAsset.ColliderEnvelopeAndMotionAudit",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FADOPhysicsAssetColliderEnvelopeAndMotionAuditTest::RunTest(const FString& Parameters)
+{
+	UAgentDataOpticsSubsystem* Sub = GEditor ? GEditor->GetEditorSubsystem<UAgentDataOpticsSubsystem>() : nullptr;
+	if (!TestNotNull(TEXT("AgentDataOpticsSubsystem available"), Sub))
+	{
+		return false;
+	}
+
+	// Build a realistic 10-bone humanoid skeleton (+X left, +Y forward, +Z up).
+	TStrongObjectPtr<USkeleton> Skel(NewObject<USkeleton>(
+		GetTransientPackage(),
+		MakeUniqueObjectName(GetTransientPackage(), USkeleton::StaticClass(), TEXT("ADO_PATest_Skel")),
+		RF_Transient));
+	{
+		FReferenceSkeletonModifier Mod(Skel.Get());
+		Mod.Add(FMeshBoneInfo(TEXT("root"), TEXT("root"), INDEX_NONE), FTransform::Identity);                           // 0
+		Mod.Add(FMeshBoneInfo(TEXT("pelvis"), TEXT("pelvis"), 0), FTransform(FVector(0.0, 0.0, 95.0)));                // 1 -> (0,0,95)
+		Mod.Add(FMeshBoneInfo(TEXT("spine_03"), TEXT("spine_03"), 1), FTransform(FVector(0.0, 0.0, 27.0)));            // 2 -> (0,0,122)
+		Mod.Add(FMeshBoneInfo(TEXT("head"), TEXT("head"), 2), FTransform(FVector(0.0, 0.0, 38.0)));                    // 3 -> (0,0,160)
+		Mod.Add(FMeshBoneInfo(TEXT("thigh_l"), TEXT("thigh_l"), 1), FTransform(FVector(10.0, 0.0, -3.0)));             // 4 -> (10,0,92)
+		Mod.Add(FMeshBoneInfo(TEXT("calf_l"), TEXT("calf_l"), 4), FTransform(FVector(0.0, 0.0, -40.0)));               // 5 -> (10,0,52)
+		Mod.Add(FMeshBoneInfo(TEXT("thigh_r"), TEXT("thigh_r"), 1), FTransform(FVector(-10.0, 0.0, -3.0)));            // 6 -> (-10,0,92)
+		Mod.Add(FMeshBoneInfo(TEXT("calf_r"), TEXT("calf_r"), 6), FTransform(FVector(0.0, 0.0, -40.0)));               // 7 -> (-10,0,52)
+	}
+
+	// Build closed-cap humanoid USkeletalMesh with distinct anatomical regions for Sphere, Box, Sphyl, TaperedCapsule, and Convex tests.
+	TStrongObjectPtr<USkeletalMesh> BodyMesh(NewObject<USkeletalMesh>(
+		GetTransientPackage(),
+		MakeUniqueObjectName(GetTransientPackage(), USkeletalMesh::StaticClass(), TEXT("ADO_PATest_BodyMesh")),
+		RF_Transient));
+	{
+		BodyMesh->SetSkeleton(Skel.Get());
+		BodyMesh->GetRefSkeleton() = Skel->GetReferenceSkeleton();
+		BodyMesh->CalculateInvRefMatrices();
+		UMaterialInterface* ValidMat = LoadObject<UMaterialInterface>(nullptr, TEXT("/Engine/BasicShapes/BasicShapeMaterial.BasicShapeMaterial"));
+		BodyMesh->GetMaterials().Add(FSkeletalMaterial(ValidMat ? ValidMat : UMaterial::GetDefaultMaterial(MD_Surface), true, false, TEXT("Skin"), TEXT("Skin")));
+		FSkeletalMeshLODInfo& LodInfo = BodyMesh->AddLODInfo();
+		LodInfo.BuildSettings.bRecomputeNormals = false;
+		LodInfo.BuildSettings.bRecomputeTangents = false;
+		LodInfo.ReductionSettings.NumOfTrianglesPercentage = 1.0f;
+		LodInfo.ReductionSettings.NumOfVertPercentage = 1.0f;
+		if (FSkeletalMeshModel* ImportedModel = BodyMesh->GetImportedModel())
+		{
+			if (ImportedModel->LODModels.Num() == 0)
+			{
+				ImportedModel->LODModels.Add(new FSkeletalMeshLODModel());
+			}
+		}
+
+		FMeshDescription MD;
+		FSkeletalMeshAttributes Attrs(MD);
+		Attrs.Register();
+		{
+			const FReferenceSkeleton& Ref = BodyMesh->GetRefSkeleton();
+			auto BNames = Attrs.GetBoneNames();
+			auto BParents = Attrs.GetBoneParentIndices();
+			auto BPoses = Attrs.GetBonePoses();
+			for (int32 b = 0; b < Ref.GetRawBoneNum(); ++b)
+			{
+				const FBoneID BID = Attrs.CreateBone();
+				BNames[BID] = Ref.GetBoneName(b);
+				BParents[BID] = Ref.GetRawParentIndex(b);
+				BPoses[BID] = Ref.GetRawRefBonePose()[b];
+			}
+		}
+
+		const FPolygonGroupID PG = MD.CreatePolygonGroup();
+		Attrs.GetPolygonGroupMaterialSlotNames()[PG] = TEXT("Skin");
+		TVertexAttributesRef<FVector3f> VPos = MD.GetVertexPositions();
+		FSkinWeightsVertexAttributesRef VSW = Attrs.GetVertexSkinWeights();
+		TVertexInstanceAttributesRef<FVector3f> INorm = Attrs.GetVertexInstanceNormals();
+		TVertexInstanceAttributesRef<FVector3f> ITan = Attrs.GetVertexInstanceTangents();
+		TVertexInstanceAttributesRef<FVector2f> IUV = Attrs.GetVertexInstanceUVs();
+		IUV.SetNumChannels(1);
+
+		auto MakeW = [](int32 BoneIdx) -> UE::AnimationCore::FBoneWeights
+		{
+			return UE::AnimationCore::FBoneWeights::Create({ UE::AnimationCore::FBoneWeight(static_cast<FBoneIndexType>(BoneIdx), 1.0f) });
+		};
+
+		auto AddCappedTaperedTube = [&](const FVector3f& StartPt, const FVector3f& EndPt, float RStart, float REnd, int32 Rings, int32 Segs, int32 BoneIdx)
+		{
+			const FVector3f Axis = (EndPt - StartPt).GetSafeNormal();
+			FVector3f U, V;
+			Axis.FindBestAxisVectors(U, V);
+			if (FVector3f::DotProduct(FVector3f::CrossProduct(U, V), Axis) < 0.0f) V = -V;
+			const UE::AnimationCore::FBoneWeights W = MakeW(BoneIdx);
+
+			TArray<FVertexID> Grid;
+			Grid.SetNum((Rings + 1) * Segs);
+			TArray<FVector3f> GridN;
+			GridN.SetNum((Rings + 1) * Segs);
+			for (int32 r = 0; r <= Rings; ++r)
+			{
+				const float Frac = static_cast<float>(r) / static_cast<float>(Rings);
+				const FVector3f C = FMath::Lerp(StartPt, EndPt, Frac);
+				const float Rad = FMath::Lerp(RStart, REnd, Frac);
+				for (int32 s = 0; s < Segs; ++s)
+				{
+					const float Ang = (2.0f * PI * static_cast<float>(s)) / static_cast<float>(Segs);
+					const FVector3f N = (U * FMath::Cos(Ang) + V * FMath::Sin(Ang)).GetSafeNormal();
+					const FVertexID VID = MD.CreateVertex();
+					VPos[VID] = C + N * Rad;
+					VSW.Set(VID, W);
+					Grid[r * Segs + s] = VID;
+					GridN[r * Segs + s] = N;
+				}
+			}
+
+			auto MkI = [&](FVertexID VID, const FVector3f& N, float u, float v)
+			{
+				const FVertexInstanceID I = MD.CreateVertexInstance(VID);
+				INorm[I] = N.GetSafeNormal();
+				ITan[I] = FVector3f::CrossProduct(Axis, INorm[I]).GetSafeNormal();
+				IUV.Set(I, 0, FVector2f(u, v));
+				return I;
+			};
+
+			for (int32 r = 0; r < Rings; ++r)
+			{
+				for (int32 s = 0; s < Segs; ++s)
+				{
+					const int32 ns = (s + 1) % Segs;
+					const int32 A = r * Segs + s;
+					const int32 B = r * Segs + ns;
+					const int32 C = (r + 1) * Segs + ns;
+					const int32 D = (r + 1) * Segs + s;
+					MD.CreateTriangle(PG, { MkI(Grid[A], GridN[A], 0, 0), MkI(Grid[C], GridN[C], 1, 1), MkI(Grid[B], GridN[B], 1, 0) });
+					MD.CreateTriangle(PG, { MkI(Grid[A], GridN[A], 0, 0), MkI(Grid[D], GridN[D], 0, 1), MkI(Grid[C], GridN[C], 1, 1) });
+				}
+			}
+
+			// Watertight end caps so signed-distance surface queries see a closed volume
+			const FVertexID VStartCenter = MD.CreateVertex();
+			VPos[VStartCenter] = StartPt;
+			VSW.Set(VStartCenter, W);
+			const FVertexID VEndCenter = MD.CreateVertex();
+			VPos[VEndCenter] = EndPt;
+			VSW.Set(VEndCenter, W);
+			for (int32 s = 0; s < Segs; ++s)
+			{
+				const int32 ns = (s + 1) % Segs;
+				// Start cap normal = -Axis
+				MD.CreateTriangle(PG, { MkI(VStartCenter, -Axis, 0.5f, 0.5f), MkI(Grid[s], -Axis, 0, 0), MkI(Grid[ns], -Axis, 1, 0) });
+				// End cap normal = +Axis
+				MD.CreateTriangle(PG, { MkI(VEndCenter, Axis, 0.5f, 0.5f), MkI(Grid[Rings * Segs + ns], Axis, 1, 1), MkI(Grid[Rings * Segs + s], Axis, 0, 1) });
+			}
+		};
+
+		auto AddSphere = [&](const FVector3f& Center, float Radius, int32 LatSteps, int32 LonSteps, int32 BoneIdx)
+		{
+			const UE::AnimationCore::FBoneWeights W = MakeW(BoneIdx);
+			TArray<FVertexID> RingV;
+			RingV.SetNum((LatSteps - 1) * LonSteps);
+			for (int32 la = 1; la < LatSteps; ++la)
+			{
+				const float Phi = (PI * static_cast<float>(la)) / static_cast<float>(LatSteps);
+				const float SinP = FMath::Sin(Phi);
+				const float CosP = FMath::Cos(Phi);
+				for (int32 lo = 0; lo < LonSteps; ++lo)
+				{
+					const float Th = (2.0f * PI * static_cast<float>(lo)) / static_cast<float>(LonSteps);
+					const FVector3f Dir(SinP * FMath::Cos(Th), SinP * FMath::Sin(Th), CosP);
+					const FVertexID VID = MD.CreateVertex();
+					VPos[VID] = Center + Dir * Radius;
+					VSW.Set(VID, W);
+					RingV[(la - 1) * LonSteps + lo] = VID;
+				}
+			}
+			const FVertexID North = MD.CreateVertex();
+			VPos[North] = Center + FVector3f(0.0f, 0.0f, Radius);
+			VSW.Set(North, W);
+			const FVertexID South = MD.CreateVertex();
+			VPos[South] = Center - FVector3f(0.0f, 0.0f, Radius);
+			VSW.Set(South, W);
+
+			auto MkI = [&](FVertexID VID)
+			{
+				const FVertexInstanceID I = MD.CreateVertexInstance(VID);
+				const FVector3f N = (VPos[VID] - Center).GetSafeNormal();
+				INorm[I] = N;
+				ITan[I] = FVector3f::CrossProduct(FVector3f(0, 0, 1), N).GetSafeNormal();
+				IUV.Set(I, 0, FVector2f(0.5f, 0.5f));
+				return I;
+			};
+
+			for (int32 lo = 0; lo < LonSteps; ++lo)
+			{
+				const int32 nlo = (lo + 1) % LonSteps;
+				// UE LH front-face winding: Cross(P2-P0, P1-P0) points outward (+N)
+				MD.CreateTriangle(PG, { MkI(North), MkI(RingV[nlo]), MkI(RingV[lo]) });
+				const int32 LastRow = (LatSteps - 2) * LonSteps;
+				MD.CreateTriangle(PG, { MkI(South), MkI(RingV[LastRow + lo]), MkI(RingV[LastRow + nlo]) });
+			}
+			for (int32 la = 0; la < LatSteps - 2; ++la)
+			{
+				for (int32 lo = 0; lo < LonSteps; ++lo)
+				{
+					const int32 nlo = (lo + 1) % LonSteps;
+					const FVertexID A = RingV[la * LonSteps + lo];
+					const FVertexID B = RingV[la * LonSteps + nlo];
+					const FVertexID C = RingV[(la + 1) * LonSteps + nlo];
+					const FVertexID D = RingV[(la + 1) * LonSteps + lo];
+					MD.CreateTriangle(PG, { MkI(A), MkI(C), MkI(D) });
+					MD.CreateTriangle(PG, { MkI(A), MkI(B), MkI(C) });
+				}
+			}
+		};
+
+		auto AddClosedBox = [&](const FVector3f& Center, const FVector3f& HalfExt, int32 BoneIdx)
+		{
+			const UE::AnimationCore::FBoneWeights W = MakeW(BoneIdx);
+			const FVector3f Corners[8] = {
+				Center + FVector3f(-HalfExt.X, -HalfExt.Y, -HalfExt.Z), // 0
+				Center + FVector3f( HalfExt.X, -HalfExt.Y, -HalfExt.Z), // 1
+				Center + FVector3f( HalfExt.X,  HalfExt.Y, -HalfExt.Z), // 2
+				Center + FVector3f(-HalfExt.X,  HalfExt.Y, -HalfExt.Z), // 3
+				Center + FVector3f(-HalfExt.X, -HalfExt.Y,  HalfExt.Z), // 4
+				Center + FVector3f( HalfExt.X, -HalfExt.Y,  HalfExt.Z), // 5
+				Center + FVector3f( HalfExt.X,  HalfExt.Y,  HalfExt.Z), // 6
+				Center + FVector3f(-HalfExt.X,  HalfExt.Y,  HalfExt.Z)  // 7
+			};
+			FVertexID CV[8];
+			for (int32 i = 0; i < 8; ++i)
+			{
+				CV[i] = MD.CreateVertex();
+				VPos[CV[i]] = Corners[i];
+				VSW.Set(CV[i], W);
+			}
+			auto MkFace = [&](int32 a, int32 b, int32 c, int32 d, const FVector3f& N)
+			{
+				auto MkI = [&](int32 idx)
+				{
+					const FVertexInstanceID I = MD.CreateVertexInstance(CV[idx]);
+					INorm[I] = N;
+					ITan[I] = FVector3f(1, 0, 0);
+					IUV.Set(I, 0, FVector2f(0.5f, 0.5f));
+					return I;
+				};
+				// Ensure Cross(P2-P0, P1-P0) . N > 0
+				if (FVector3f::DotProduct(FVector3f::CrossProduct(Corners[c] - Corners[a], Corners[b] - Corners[a]), N) > 0.0f)
+				{
+					MD.CreateTriangle(PG, { MkI(a), MkI(b), MkI(c) });
+					MD.CreateTriangle(PG, { MkI(a), MkI(c), MkI(d) });
+				}
+				else
+				{
+					MD.CreateTriangle(PG, { MkI(a), MkI(c), MkI(b) });
+					MD.CreateTriangle(PG, { MkI(a), MkI(d), MkI(c) });
+				}
+			};
+			MkFace(0, 1, 2, 3, FVector3f(0, 0, -1));
+			MkFace(4, 5, 6, 7, FVector3f(0, 0,  1));
+			MkFace(0, 1, 5, 4, FVector3f(0, -1, 0));
+			MkFace(3, 2, 6, 7, FVector3f(0,  1, 0));
+			MkFace(0, 3, 7, 4, FVector3f(-1, 0, 0));
+			MkFace(1, 2, 6, 5, FVector3f( 1, 0, 0));
+		};
+
+		auto AddCapsuleMesh = [&](const FVector3f& TopAxisPt, const FVector3f& BotAxisPt, float RTop, float RBot, int32 BodyRings, int32 CapRings, int32 Segs, int32 BoneIdx)
+		{
+			// Watertight tapered capsule matching FKSphylElem / FKTaperedCapsuleElem geometry (Axis = Top -> Bot, +Z up)
+			const FVector3f Axis = (TopAxisPt - BotAxisPt).GetSafeNormal();
+			FVector3f U, V;
+			Axis.FindBestAxisVectors(U, V);
+			if (FVector3f::DotProduct(FVector3f::CrossProduct(U, V), Axis) < 0.0f) V = -V;
+			const UE::AnimationCore::FBoneWeights W = MakeW(BoneIdx);
+
+			TArray<TArray<FVertexID>> RingList;
+			TArray<TArray<FVector3f>> NormList;
+			auto PushRing = [&](const FVector3f& C, float Rad, float AxialN)
+			{
+				TArray<FVertexID> RV;
+				TArray<FVector3f> RN;
+				RV.SetNum(Segs);
+				RN.SetNum(Segs);
+				const float RadN = FMath::Sqrt(FMath::Max(0.0f, 1.0f - AxialN * AxialN));
+				for (int32 s = 0; s < Segs; ++s)
+				{
+					const float Ang = (2.0f * PI * static_cast<float>(s)) / static_cast<float>(Segs);
+					const FVector3f RadDir = (U * FMath::Cos(Ang) + V * FMath::Sin(Ang)).GetSafeNormal();
+					const FVertexID VID = MD.CreateVertex();
+					VPos[VID] = C + RadDir * Rad;
+					VSW.Set(VID, W);
+					RV[s] = VID;
+					RN[s] = (RadDir * RadN + Axis * AxialN).GetSafeNormal();
+				}
+				RingList.Add(MoveTemp(RV));
+				NormList.Add(MoveTemp(RN));
+			};
+
+			// Bottom hemisphere (-Axis -> equator)
+			for (int32 c = 1; c < CapRings; ++c)
+			{
+				const float Elev = -0.5f * PI + (0.5f * PI * static_cast<float>(c)) / static_cast<float>(CapRings);
+				PushRing(BotAxisPt + Axis * (RBot * FMath::Sin(Elev)), RBot * FMath::Cos(Elev), FMath::Sin(Elev));
+			}
+			// Cylinder body (Bot -> Top)
+			for (int32 r = 0; r <= BodyRings; ++r)
+			{
+				const float Frac = static_cast<float>(r) / static_cast<float>(BodyRings);
+				PushRing(FMath::Lerp(BotAxisPt, TopAxisPt, Frac), FMath::Lerp(RBot, RTop, Frac), 0.0f);
+			}
+			// Top hemisphere (equator -> +Axis)
+			for (int32 c = 1; c < CapRings; ++c)
+			{
+				const float Elev = (0.5f * PI * static_cast<float>(c)) / static_cast<float>(CapRings);
+				PushRing(TopAxisPt + Axis * (RTop * FMath::Sin(Elev)), RTop * FMath::Cos(Elev), FMath::Sin(Elev));
+			}
+
+			const FVertexID BotPole = MD.CreateVertex();
+			VPos[BotPole] = BotAxisPt - Axis * RBot;
+			VSW.Set(BotPole, W);
+			const FVertexID TopPole = MD.CreateVertex();
+			VPos[TopPole] = TopAxisPt + Axis * RTop;
+			VSW.Set(TopPole, W);
+
+			auto MkI = [&](FVertexID VID, const FVector3f& N)
+			{
+				const FVertexInstanceID I = MD.CreateVertexInstance(VID);
+				INorm[I] = N.GetSafeNormal();
+				ITan[I] = FVector3f::CrossProduct(Axis, INorm[I]).GetSafeNormal();
+				IUV.Set(I, 0, FVector2f(0.5f, 0.5f));
+				return I;
+			};
+
+			// Bottom pole fan (outward = -Axis)
+			for (int32 s = 0; s < Segs; ++s)
+			{
+				const int32 ns = (s + 1) % Segs;
+				MD.CreateTriangle(PG, { MkI(BotPole, -Axis), MkI(RingList[0][s], NormList[0][s]), MkI(RingList[0][ns], NormList[0][ns]) });
+			}
+			// Quads between consecutive rings (Cross(B-A, C-A) = +Rad)
+			for (int32 r = 0; r + 1 < RingList.Num(); ++r)
+			{
+				for (int32 s = 0; s < Segs; ++s)
+				{
+					const int32 ns = (s + 1) % Segs;
+					MD.CreateTriangle(PG, { MkI(RingList[r][s], NormList[r][s]), MkI(RingList[r + 1][ns], NormList[r + 1][ns]), MkI(RingList[r][ns], NormList[r][ns]) });
+					MD.CreateTriangle(PG, { MkI(RingList[r][s], NormList[r][s]), MkI(RingList[r + 1][s], NormList[r + 1][s]), MkI(RingList[r + 1][ns], NormList[r + 1][ns]) });
+				}
+			}
+			// Top pole fan (outward = +Axis)
+			const int32 LastR = RingList.Num() - 1;
+			for (int32 s = 0; s < Segs; ++s)
+			{
+				const int32 ns = (s + 1) % Segs;
+				MD.CreateTriangle(PG, { MkI(TopPole, Axis), MkI(RingList[LastR][ns], NormList[LastR][ns]), MkI(RingList[LastR][s], NormList[LastR][s]) });
+			}
+		};
+
+		// Pelvis (bone 1): closed box at (0,0,97), half-extents (10, 10, 6) -> 20x20x12 cm
+		AddClosedBox(FVector3f(0.0f, 0.0f, 97.0f), FVector3f(10.0f, 10.0f, 6.0f), 1);
+		// Torso spine_03 (bone 2): capsule Z=117.5..130.5 axis, R=14.0 cm (total span Z=103.5..144.5)
+		AddCapsuleMesh(FVector3f(0.0f, 0.0f, 130.5f), FVector3f(0.0f, 0.0f, 117.5f), 14.0f, 14.0f, 6, 4, 20, 2);
+		// Head (bone 3): sphere at (0,0,160), R=10.0 cm
+		AddSphere(FVector3f(0.0f, 0.0f, 160.0f), 10.0f, 10, 16, 3);
+		// Left thigh (bone 4): tapered capsule Z=84.5..59.5 axis, RTop=8.0 -> RBot=6.0 cm
+		AddCapsuleMesh(FVector3f(10.0f, 0.0f, 84.5f), FVector3f(10.0f, 0.0f, 59.5f), 8.0f, 6.0f, 8, 4, 16, 4);
+		// Left calf (bone 5): capped tube Z=52..12, R=5.5 cm (for Convex prism test)
+		AddCappedTaperedTube(FVector3f(10.0f, 0.0f, 52.0f), FVector3f(10.0f, 0.0f, 12.0f), 5.5f, 5.5f, 8, 16, 5);
+		// Right thigh (bone 6): capsule Z=84.5..59.5 axis, R=7.5 cm
+		AddCapsuleMesh(FVector3f(-10.0f, 0.0f, 84.5f), FVector3f(-10.0f, 0.0f, 59.5f), 7.5f, 7.5f, 8, 4, 16, 6);
+		// Right calf (bone 7): capped tube Z=52..12, R=5.5 cm
+		AddCappedTaperedTube(FVector3f(-10.0f, 0.0f, 52.0f), FVector3f(-10.0f, 0.0f, 12.0f), 5.5f, 5.5f, 8, 16, 7);
+
+		BodyMesh->CreateMeshDescription(0, MoveTemp(MD));
+		BodyMesh->CommitMeshDescription(0);
+		BodyMesh->Build();
+		FAssetCompilingManager::Get().FinishAllCompilation();
+	}
+
+	auto AddBodySetup = [](UPhysicsAsset* PA, const FName& BoneName) -> USkeletalBodySetup*
+	{
+		USkeletalBodySetup* BS = NewObject<USkeletalBodySetup>(PA, NAME_None, RF_Transient);
+		BS->BoneName = BoneName;
+		PA->SkeletalBodySetups.Add(BS);
+		return BS;
+	};
+
+	auto BuildCleanFlushPA = [&](const FString& Name) -> UPhysicsAsset*
+	{
+		UPhysicsAsset* PA = NewObject<UPhysicsAsset>(
+			GetTransientPackage(),
+			MakeUniqueObjectName(GetTransientPackage(), UPhysicsAsset::StaticClass(), FName(*Name)),
+			RF_Transient);
+
+		// 1. Sphere on head (0,0,160), skin R=10 -> collider R=9.5 cm
+		{
+			USkeletalBodySetup* BS = AddBodySetup(PA, TEXT("head"));
+			FKSphereElem E(9.5f);
+			E.Center = FVector::ZeroVector;
+			BS->AggGeom.SphereElems.Add(E);
+		}
+		// 2. Box on pelvis (0,0,95), skin Z=91..103 R=12.5 -> Box centered at local (0,0,+2) extents 19 x 19 x 11 cm
+		{
+			USkeletalBodySetup* BS = AddBodySetup(PA, TEXT("pelvis"));
+			FKBoxElem E(19.0f, 19.0f, 11.0f);
+			E.Center = FVector(0.0, 0.0, 2.0);
+			BS->AggGeom.BoxElems.Add(E);
+		}
+		// 3. Sphyl on spine_03 (0,0,122), skin Z=104..144 R=14 -> Sphyl at local (0,0,+2), R=13.4, Len=13.0 (total Z span ~39.8 cm)
+		{
+			USkeletalBodySetup* BS = AddBodySetup(PA, TEXT("spine_03"));
+			FKSphylElem E(13.4f, 13.0f);
+			E.Center = FVector(0.0, 0.0, 2.0);
+			BS->AggGeom.SphylElems.Add(E);
+		}
+		// 4. TaperedCapsule on thigh_l (10,0,92), skin Z=92..52 R=8->6 -> Top(+Z)=Radius0=7.4, Bot(-Z)=Radius1=5.6, Len=25, local Z=-20
+		{
+			USkeletalBodySetup* BS = AddBodySetup(PA, TEXT("thigh_l"));
+			FKTaperedCapsuleElem E(7.4f, 5.6f, 25.0f);
+			E.Center = FVector(0.0, 0.0, -20.0);
+			BS->AggGeom.TaperedCapsuleElems.Add(E);
+		}
+		// 5. Convex octagonal prism on calf_l (10,0,52), skin Z=52..12 R=5.5 -> Convex R=5.0, local Z=-1..-39
+		{
+			USkeletalBodySetup* BS = AddBodySetup(PA, TEXT("calf_l"));
+			FKConvexElem E;
+			constexpr int32 Sides = 8;
+			for (int32 s = 0; s < Sides; ++s)
+			{
+				const double Ang = (2.0 * PI * static_cast<double>(s)) / static_cast<double>(Sides);
+				E.VertexData.Add(FVector(5.0 * FMath::Cos(Ang), 5.0 * FMath::Sin(Ang), -1.0));
+				E.VertexData.Add(FVector(5.0 * FMath::Cos(Ang), 5.0 * FMath::Sin(Ang), -39.0));
+			}
+			for (int32 s = 0; s < Sides; ++s)
+			{
+				const int32 ns = (s + 1) % Sides;
+				const int32 T0 = s * 2, B0 = s * 2 + 1, T1 = ns * 2, B1 = ns * 2 + 1;
+				E.IndexData.Add(T0); E.IndexData.Add(B1); E.IndexData.Add(B0);
+				E.IndexData.Add(T0); E.IndexData.Add(T1); E.IndexData.Add(B1);
+			}
+			// Close top & bottom octagonal prism caps so the convex hull is a watertight solid!
+			for (int32 s = 1; s + 1 < Sides; ++s)
+			{
+				E.IndexData.Add(0); E.IndexData.Add(s * 2); E.IndexData.Add((s + 1) * 2);
+				E.IndexData.Add(1); E.IndexData.Add((s + 1) * 2 + 1); E.IndexData.Add(s * 2 + 1);
+			}
+			E.UpdateElemBox();
+			BS->AggGeom.ConvexElems.Add(E);
+		}
+		// 6. Sphyl on thigh_r (-10,0,92), skin Z=92..52 R=7.5 -> R=7.0, Len=25, local Z=-20
+		{
+			USkeletalBodySetup* BS = AddBodySetup(PA, TEXT("thigh_r"));
+			FKSphylElem E(7.0f, 25.0f);
+			E.Center = FVector(0.0, 0.0, -20.0);
+			BS->AggGeom.SphylElems.Add(E);
+		}
+		return PA;
+	};
+
+	const FString TempDir = FPaths::Combine(FPaths::ProjectSavedDir(), TEXT("ADO_Tests"), TEXT("PhysicsAssetUnit"));
+	IFileManager::Get().MakeDirectory(*TempDir, true);
+	ON_SCOPE_EXIT { ADOTestHelpers::CleanTestDir(TempDir); };
+
+	// Case 1: Clean Flush PA exercising all 5 UE 5.9 primitive shapes (Sphere, Box, Sphyl, TaperedCapsule, Convex) -> PASS
+	{
+		TStrongObjectPtr<UPhysicsAsset> CleanPA(BuildCleanFlushPA(TEXT("ADO_PA_Clean")));
+		const FADOPhysicsAssetOpticsReport Rep = Sub->AuditPhysicsAssetColliders(BodyMesh.Get(), CleanPA.Get());
+		TestTrue(FString::Printf(TEXT("Case 1 (Clean all-5-shape PA): passes (%s)"), *Rep.SummaryLog), Rep.bPassed);
+		TestEqual(TEXT("Case 1: FailureCode == NONE"), Rep.FailureCode, FString(TEXT("NONE")));
+		TestEqual(TEXT("Case 1: AuditedPrimitiveCount == 6"), Rep.AuditedPrimitiveCount, 6);
+		TestEqual(TEXT("Case 1: OvershootPrimitiveCount == 0"), Rep.OvershootPrimitiveCount, 0);
+		TestEqual(TEXT("Case 1: DuplicateColliderPairCount == 0"), Rep.DuplicateColliderPairCount, 0);
+		TestEqual(TEXT("Case 1: StepCliffCount == 0"), Rep.StepCliffCount, 0);
+		TSharedPtr<FJsonObject> Case1Json;
+		const TSharedRef<TJsonReader<>> Case1Reader = TJsonReaderFactory<>::Create(Rep.SummaryJson);
+		TestTrue(TEXT("Case 1: SummaryJson parses cleanly"), FJsonSerializer::Deserialize(Case1Reader, Case1Json) && Case1Json.IsValid());
+		if (Case1Json.IsValid())
+		{
+			TestTrue(TEXT("Case 1: SummaryJson passed == true"), Case1Json->GetBoolField(TEXT("passed")));
+			TestEqual(TEXT("Case 1: SummaryJson auditedPrimitiveCount == 6"),
+				static_cast<int32>(Case1Json->GetNumberField(TEXT("auditedPrimitiveCount"))), 6);
+		}
+	}
+
+	// Case 2: +45 mm Overshoot Bulge on thigh_r -> COLLIDER_SKIN_OVERSHOOT_BULGE + 4-panel strip PNG
+	{
+		TStrongObjectPtr<UPhysicsAsset> BulgePA(BuildCleanFlushPA(TEXT("ADO_PA_Overshoot")));
+		for (TObjectPtr<USkeletalBodySetup>& BS : BulgePA->SkeletalBodySetups)
+		{
+			if (BS && BS->BoneName == TEXT("thigh_r") && BS->AggGeom.SphylElems.Num() > 0)
+			{
+				BS->AggGeom.SphylElems[0].Radius = 12.0f; // +4.5 cm (+45 mm) past 7.5 cm thigh skin!
+			}
+		}
+		const FString StripPath = FPaths::Combine(TempDir, TEXT("pa_overshoot.png"));
+		const FADOPhysicsAssetOpticsReport Rep = Sub->AuditPhysicsAssetColliders(
+			BodyMesh.Get(), BulgePA.Get(), nullptr, nullptr, 0, 5, 15.0f, 20.0f, 18.0f, 35.0f, StripPath, 256);
+		TestFalse(TEXT("Case 2 (+45 mm thigh_r overshoot): fails"), Rep.bPassed);
+		TestTrue(TEXT("Case 2: FailureCodes contains COLLIDER_SKIN_OVERSHOOT_BULGE"), Rep.FailureCodes.Contains(TEXT("COLLIDER_SKIN_OVERSHOOT_BULGE")));
+		TestTrue(FString::Printf(TEXT("Case 2: WorstColliderSkinProtrusionMm in [35..55] (actual %.1f)"), Rep.WorstColliderSkinProtrusionMm),
+			Rep.WorstColliderSkinProtrusionMm >= 35.0f && Rep.WorstColliderSkinProtrusionMm <= 55.0f);
+		TestEqual(TEXT("Case 2: WorstOvershootBoneName == thigh_r"), Rep.WorstOvershootBoneName, FString(TEXT("thigh_r")));
+		TestTrue(TEXT("Case 2: OvershootPrimitiveCount >= 1"), Rep.OvershootPrimitiveCount >= 1);
+		TestTrue(TEXT("Case 2: Diagnostic strip PNG written (> 2 KB)"), IFileManager::Get().FileSize(*StripPath) > 2048);
+	}
+
+	// Case 3: Undersized thigh_r capsule -> COLLIDER_UNCOVERED_LIMB_GAP
+	{
+		TStrongObjectPtr<UPhysicsAsset> SmallPA(BuildCleanFlushPA(TEXT("ADO_PA_Uncovered")));
+		for (TObjectPtr<USkeletalBodySetup>& BS : SmallPA->SkeletalBodySetups)
+		{
+			if (BS && BS->BoneName == TEXT("thigh_r") && BS->AggGeom.SphylElems.Num() > 0)
+			{
+				BS->AggGeom.SphylElems[0].Radius = 2.0f; // 55 mm radial gap inside 7.5 cm skin!
+				BS->AggGeom.SphylElems[0].Length = 8.0f;
+			}
+		}
+		const FADOPhysicsAssetOpticsReport Rep = Sub->AuditPhysicsAssetColliders(BodyMesh.Get(), SmallPA.Get());
+		TestFalse(TEXT("Case 3 (undersized thigh_r capsule): fails"), Rep.bPassed);
+		TestTrue(TEXT("Case 3: FailureCodes contains COLLIDER_UNCOVERED_LIMB_GAP"), Rep.FailureCodes.Contains(TEXT("COLLIDER_UNCOVERED_LIMB_GAP")));
+		TestTrue(FString::Printf(TEXT("Case 3: WorstUncoveredSkinMm >= 40 mm (actual %.1f)"), Rep.WorstUncoveredSkinMm), Rep.WorstUncoveredSkinMm >= 40.0f);
+		TestEqual(TEXT("Case 3: WorstUncoveredBoneName == thigh_r"), Rep.WorstUncoveredBoneName, FString(TEXT("thigh_r")));
+	}
+
+	// Case 4: Longitudinal Multi-Capsule Step Cliff on thigh_r (upper R=9.8 cm -> lower R=6.0 cm) -> COLLIDER_LONGITUDINAL_STEP_CLIFF
+	{
+		TStrongObjectPtr<UPhysicsAsset> StepPA(BuildCleanFlushPA(TEXT("ADO_PA_StepCliff")));
+		for (TObjectPtr<USkeletalBodySetup>& BS : StepPA->SkeletalBodySetups)
+		{
+			if (BS && BS->BoneName == TEXT("thigh_r"))
+			{
+				BS->AggGeom.SphylElems.Reset();
+				FKSphylElem Upper(9.8f, 10.0f);
+				Upper.Center = FVector(0.0, 0.0, -10.0); // Z=82, +23 mm over skin
+				FKSphylElem Lower(6.0f, 10.0f);
+				Lower.Center = FVector(0.0, 0.0, -30.0); // Z=62, -15 mm under skin -> ~38 mm step cliff!
+				BS->AggGeom.SphylElems.Add(Upper);
+				BS->AggGeom.SphylElems.Add(Lower);
+			}
+		}
+		const FADOPhysicsAssetOpticsReport Rep = Sub->AuditPhysicsAssetColliders(BodyMesh.Get(), StepPA.Get());
+		TestFalse(TEXT("Case 4 (stepped multi-capsule thigh_r): fails"), Rep.bPassed);
+		TestTrue(TEXT("Case 4: FailureCodes contains COLLIDER_LONGITUDINAL_STEP_CLIFF"), Rep.FailureCodes.Contains(TEXT("COLLIDER_LONGITUDINAL_STEP_CLIFF")));
+		TestTrue(FString::Printf(TEXT("Case 4: WorstLongitudinalStepCliffMm >= 22 mm (actual %.1f)"), Rep.WorstLongitudinalStepCliffMm),
+			Rep.WorstLongitudinalStepCliffMm >= 22.0f);
+		TestTrue(TEXT("Case 4: StepCliffCount >= 1"), Rep.StepCliffCount >= 1);
+	}
+
+	// Case 4b: Two clean equal-radius (+3.5 mm flush) capsules on thigh_r adjacent to thigh_l -> MUST NOT false-fire STEP_CLIFF!
+	{
+		TStrongObjectPtr<UPhysicsAsset> FlushMultiPA(BuildCleanFlushPA(TEXT("ADO_PA_FlushMulti")));
+		for (TObjectPtr<USkeletalBodySetup>& BS : FlushMultiPA->SkeletalBodySetups)
+		{
+			if (BS && BS->BoneName == TEXT("thigh_r"))
+			{
+				BS->AggGeom.SphylElems.Reset();
+				FKSphylElem Upper(7.85f, 10.0f);
+				Upper.Center = FVector(0.0, 0.0, -14.0);
+				FKSphylElem Lower(7.85f, 10.0f);
+				Lower.Center = FVector(0.0, 0.0, -26.0);
+				BS->AggGeom.SphylElems.Add(Upper);
+				BS->AggGeom.SphylElems.Add(Lower);
+			}
+		}
+		const FADOPhysicsAssetOpticsReport Rep = Sub->AuditPhysicsAssetColliders(BodyMesh.Get(), FlushMultiPA.Get());
+		TestFalse(FString::Printf(TEXT("Case 4b (two clean equal-radius thigh_r capsules adjacent to thigh_l): no false STEP_CLIFF (step=%.1fmm)"),
+			Rep.WorstLongitudinalStepCliffMm),
+			Rep.FailureCodes.Contains(TEXT("COLLIDER_LONGITUDINAL_STEP_CLIFF")));
+		TestEqual(TEXT("Case 4b: StepCliffCount == 0"), Rep.StepCliffCount, 0);
+	}
+
+	// Case 5: Primary + Companion PA Stacked Duplicate Collider -> COLLIDER_DUPLICATE_OVERLAP
+	{
+		TStrongObjectPtr<UPhysicsAsset> CleanPA(BuildCleanFlushPA(TEXT("ADO_PA_Primary")));
+		TStrongObjectPtr<UPhysicsAsset> CompanionPA(NewObject<UPhysicsAsset>(
+			GetTransientPackage(),
+			MakeUniqueObjectName(GetTransientPackage(), UPhysicsAsset::StaticClass(), TEXT("ADO_PA_CompanionDup")),
+			RF_Transient));
+		{
+			USkeletalBodySetup* BS = AddBodySetup(CompanionPA.Get(), TEXT("head"));
+			FKSphereElem DupSphere(9.4f);
+			DupSphere.Center = FVector::ZeroVector;
+			BS->AggGeom.SphereElems.Add(DupSphere);
+		}
+		const FADOPhysicsAssetOpticsReport Rep = Sub->AuditPhysicsAssetColliders(BodyMesh.Get(), CleanPA.Get(), CompanionPA.Get());
+		TestFalse(TEXT("Case 5 (Companion PA duplicate head sphere): fails"), Rep.bPassed);
+		TestTrue(TEXT("Case 5: FailureCodes contains COLLIDER_DUPLICATE_OVERLAP"), Rep.FailureCodes.Contains(TEXT("COLLIDER_DUPLICATE_OVERLAP")));
+		TestTrue(TEXT("Case 5: DuplicateColliderPairCount >= 1"), Rep.DuplicateColliderPairCount >= 1);
+		TestEqual(TEXT("Case 5: CompanionPrimitiveCount == 1"), Rep.CompanionPrimitiveCount, 1);
+	}
+
+	// Case 6: Animated Wide-Stride Mid-Air Protrusion (pelvis-attached collider sitting inside thigh_l at rest -> mid-air during stride!)
+	{
+		TStrongObjectPtr<UPhysicsAsset> MotionPA(BuildCleanFlushPA(TEXT("ADO_PA_MotionBridge")));
+		// Add a pelvis-attached capsule occupying thigh_l's rest volume at (10, 0, 73) -> local (10, 0, -22) under pelvis (0,0,95).
+		// Flush inside thigh_l at rest (<= 0 mm rest protrusion), but when thigh_l swings +60 deg forward in stride it sticks out > 80 mm in mid-air!
+		for (TObjectPtr<USkeletalBodySetup>& BS : MotionPA->SkeletalBodySetups)
+		{
+			if (BS && BS->BoneName == TEXT("pelvis"))
+			{
+				FKSphylElem Bridge(5.5f, 12.0f);
+				Bridge.Center = FVector(10.0, 0.0, -22.0);
+				BS->AggGeom.SphylElems.Add(Bridge);
+			}
+		}
+
+		// Author a 1.0 s stride UAnimSequence where thigh_l swings +60 deg around X and thigh_r swings -60 deg around X at t=0.5s.
+		TStrongObjectPtr<UAnimSequence> StrideAnim(NewObject<UAnimSequence>(
+			GetTransientPackage(),
+			MakeUniqueObjectName(GetTransientPackage(), UAnimSequence::StaticClass(), TEXT("ADO_PA_StrideAnim")),
+			RF_Transient));
+		StrideAnim->SetSkeleton(Skel.Get());
+		{
+			IAnimationDataController& Ctrl = StrideAnim->GetController();
+			Ctrl.OpenBracket(FText::FromString(TEXT("BuildStrideAnim")));
+			Ctrl.InitializeModel();
+			Ctrl.SetFrameRate(FFrameRate(10, 1));
+			Ctrl.SetNumberOfFrames(FFrameNumber(10));
+			const FReferenceSkeleton& Ref = Skel->GetReferenceSkeleton();
+			auto AddTrack = [&](const FName& BoneName, const FQuat& PeakRot)
+			{
+				const int32 BIdx = Ref.FindBoneIndex(BoneName);
+				const FTransform RefT = Ref.GetRefBonePose()[BIdx];
+				Ctrl.AddBoneCurve(BoneName);
+				TArray<FVector3f> PosKeys;
+				TArray<FQuat4f> RotKeys;
+				TArray<FVector3f> ScaleKeys;
+				for (int32 f = 0; f <= 10; ++f)
+				{
+					const float S = FMath::Sin(PI * static_cast<float>(f) / 10.0f);
+					PosKeys.Add(FVector3f(RefT.GetLocation()));
+					RotKeys.Add(FQuat4f(FQuat::Slerp(RefT.GetRotation(), PeakRot * RefT.GetRotation(), S)));
+					ScaleKeys.Add(FVector3f::OneVector);
+				}
+				Ctrl.SetBoneTrackKeys(BoneName, PosKeys, RotKeys, ScaleKeys);
+			};
+			AddTrack(TEXT("thigh_l"), FQuat(FVector::XAxisVector, FMath::DegreesToRadians(60.0)));
+			AddTrack(TEXT("thigh_r"), FQuat(FVector::XAxisVector, FMath::DegreesToRadians(-60.0)));
+			Ctrl.NotifyPopulated();
+			Ctrl.CloseBracket();
+		}
+
+		const FString MotionStripPath = FPaths::Combine(TempDir, TEXT("pa_motion_midair.png"));
+		const FADOPhysicsAssetOpticsReport Rep = Sub->AuditPhysicsAssetColliders(
+			BodyMesh.Get(), MotionPA.Get(), nullptr, StrideAnim.Get(), 0, 5, 15.0f, 20.0f, 18.0f, 35.0f, MotionStripPath, 256);
+		TestFalse(TEXT("Case 6 (pelvis-attached capsule mid-air during wide stride): fails"), Rep.bPassed);
+		TestTrue(TEXT("Case 6: FailureCodes contains COLLIDER_MIDAIR_PROTRUSION_IN_MOTION"),
+			Rep.FailureCodes.Contains(TEXT("COLLIDER_MIDAIR_PROTRUSION_IN_MOTION")));
+		TestTrue(TEXT("Case 6: EvaluatedFrameCount >= 3"), Rep.EvaluatedFrameCount >= 3);
+		TestTrue(FString::Printf(TEXT("Case 6: WorstMotionMidAirGapMm >= 50 mm (actual %.1f)"), Rep.WorstMotionMidAirGapMm),
+			Rep.WorstMotionMidAirGapMm >= 50.0f);
+		TestEqual(TEXT("Case 6: WorstMotionBoneName == pelvis"), Rep.WorstMotionBoneName, FString(TEXT("pelvis")));
+		TestTrue(TEXT("Case 6: Motion diagnostic strip PNG written (> 2 KB)"), IFileManager::Get().FileSize(*MotionStripPath) > 2048);
+	}
+
+	// Case 7: Fail-Closed Invalid / Missing / Empty Inputs
+	{
+		const FADOPhysicsAssetOpticsReport NullRep = Sub->AuditPhysicsAssetColliders(nullptr);
+		TestFalse(TEXT("Case 7a (nullptr): fails closed"), NullRep.bPassed);
+		TestEqual(TEXT("Case 7a: PHYSICS_ASSET_INVALID_TARGET"), NullRep.FailureCode, FString(TEXT("PHYSICS_ASSET_INVALID_TARGET")));
+
+		const FADOPhysicsAssetOpticsReport CdoRep = Sub->AuditPhysicsAssetColliders(USkeletalMesh::StaticClass()->GetDefaultObject());
+		TestFalse(TEXT("Case 7b (CDO): fails closed"), CdoRep.bPassed);
+		TestEqual(TEXT("Case 7b: PHYSICS_ASSET_INVALID_TARGET"), CdoRep.FailureCode, FString(TEXT("PHYSICS_ASSET_INVALID_TARGET")));
+
+		const FADOPhysicsAssetOpticsReport MissingRep = Sub->AuditPhysicsAssetColliders(BodyMesh.Get());
+		TestFalse(TEXT("Case 7c (missing PA): fails closed"), MissingRep.bPassed);
+		TestEqual(TEXT("Case 7c: PHYSICS_ASSET_MISSING"), MissingRep.FailureCode, FString(TEXT("PHYSICS_ASSET_MISSING")));
+
+		TStrongObjectPtr<UPhysicsAsset> EmptyPA(NewObject<UPhysicsAsset>(
+			GetTransientPackage(),
+			MakeUniqueObjectName(GetTransientPackage(), UPhysicsAsset::StaticClass(), TEXT("ADO_PA_Empty")),
+			RF_Transient));
+		const FADOPhysicsAssetOpticsReport EmptyRep = Sub->AuditPhysicsAssetColliders(BodyMesh.Get(), EmptyPA.Get());
+		TestFalse(TEXT("Case 7d (empty PA): fails closed"), EmptyRep.bPassed);
+		TestEqual(TEXT("Case 7d: PHYSICS_ASSET_EMPTY"), EmptyRep.FailureCode, FString(TEXT("PHYSICS_ASSET_EMPTY")));
+
+		// Case 7e: UAnimMontage passed as OptionalAnimationAsset MUST NOT hit UE 5.9 AnimMontage.h:782 check(false)!
+		TStrongObjectPtr<UPhysicsAsset> CleanPA(BuildCleanFlushPA(TEXT("ADO_PA_MontageSafe")));
+		TStrongObjectPtr<UAnimMontage> Montage(NewObject<UAnimMontage>(
+			GetTransientPackage(),
+			MakeUniqueObjectName(GetTransientPackage(), UAnimMontage::StaticClass(), TEXT("ADO_PA_TestMontage")),
+			RF_Transient));
+		Montage->SetSkeleton(Skel.Get());
+		const FADOPhysicsAssetOpticsReport MontageRep = Sub->AuditPhysicsAssetColliders(BodyMesh.Get(), CleanPA.Get(), nullptr, Montage.Get());
+		TestTrue(FString::Printf(TEXT("Case 7e (UAnimMontage safe rejection -> falls back to rest-pose pass): %s"), *MontageRep.SummaryLog), MontageRep.bPassed);
+		TestEqual(TEXT("Case 7e: EvaluatedFrameCount == 1 (montage skipped safely)"), MontageRep.EvaluatedFrameCount, 1);
+	}
+
+	return true;
+}
+#endif // ADO_WITH_PHYSICS_ASSET_OPTICS
 
 #endif // WITH_DEV_AUTOMATION_TESTS

@@ -1753,6 +1753,26 @@ struct AGENTDATAOPTICSEDITOR_API FADOMeshTopologyAuditReport
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Topology")
 	float EstimatedWallThicknessCm = 0.0f;
 
+	/** Raw 1-manifold open boundary edges (TriCount == 1) on the full welded LOD0 mesh (0 on watertight double-walled garments). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Topology")
+	int32 RawOpenBoundaryEdgeCount = 0;
+
+	/** Welded edges forming watertight double-wall 155..180 deg fold rims or beveled outer-to-inner shell transitions (collars, V-necks, cuffs, rolled hems). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Topology")
+	int32 WatertightFoldRimEdgeCount = 0;
+
+	/** Connected edge-loop count across WatertightFoldRimEdgeCount (e.g. collar + 2 cuffs + bottom hem). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Topology")
+	int32 WatertightFoldRimLoopCount = 0;
+
+	/** True when a double-walled mesh closes its openings along watertight folded rims rather than raw 1-manifold open edges. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Topology")
+	bool bHasWatertightFoldedRims = false;
+
+	/** Fraction [0..1] of total mesh vertices belonging to the outer shell (1.0 single-walled; ~0.50 full double-walled). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Topology")
+	float OuterShellVertexRatio = 1.0f;
+
 	/** Count of duplicate coincident split vertices (<= 0.45 mm) from unwelded sewing-panel seams. */
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Topology")
 	int32 UnweldedPanelSeamVertCount = 0;
@@ -3324,5 +3344,144 @@ struct AGENTDATAOPTICSEDITOR_API FADOSkinWeightOpticsReport
 	FString SummaryJson;
 
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|SkinWeights")
+	FString SummaryLog;
+};
+
+USTRUCT(BlueprintType)
+struct AGENTDATAOPTICSEDITOR_API FADOPhysicsAssetColliderOffender
+{
+	GENERATED_BODY()
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|PhysicsAsset")
+	FString BoneName;
+
+	/** Sphere, Sphyl, TaperedCapsule, Box, or Convex. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|PhysicsAsset")
+	FString PrimitiveType;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|PhysicsAsset")
+	int32 PrimitiveIndex = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|PhysicsAsset")
+	FString SourceAssetName;
+
+	/** SKIN_OVERSHOOT, UNCOVERED_SKIN, STEP_CLIFF, DUPLICATE_OVERLAP, or MIDAIR_IN_MOTION. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|PhysicsAsset")
+	FString IssueType;
+
+	/** Magnitude of protrusion, uncovered skin gap, longitudinal step cliff, or motion mid-air gap (mm). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|PhysicsAsset")
+	float SeverityMm = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|PhysicsAsset")
+	float WorstTimeSec = 0.0f;
+
+	/** Component-local 3D location (cm) of the worst defect point. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|PhysicsAsset")
+	FVector LocationCm = FVector::ZeroVector;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|PhysicsAsset")
+	FString Detail;
+};
+
+USTRUCT(BlueprintType)
+struct AGENTDATAOPTICSEDITOR_API FADOPhysicsAssetOpticsReport
+{
+	GENERATED_BODY()
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|PhysicsAsset")
+	bool bPassed = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|PhysicsAsset")
+	FString TargetName;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|PhysicsAsset")
+	FString PhysicsAssetName;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|PhysicsAsset")
+	FString CompanionPhysicsAssetName;
+
+	/** Primary failure code (or NONE): PHYSICS_ASSET_INVALID_TARGET, PHYSICS_ASSET_MISSING, PHYSICS_ASSET_EMPTY, PHYSICS_ASSET_UNREADABLE_MESH, COLLIDER_SKIN_OVERSHOOT_BULGE, COLLIDER_UNCOVERED_LIMB_GAP, COLLIDER_LONGITUDINAL_STEP_CLIFF, COLLIDER_DUPLICATE_OVERLAP, COLLIDER_MIDAIR_PROTRUSION_IN_MOTION. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|PhysicsAsset")
+	FString FailureCode;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|PhysicsAsset")
+	TArray<FString> FailureCodes;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|PhysicsAsset")
+	int32 EvaluatedLod = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|PhysicsAsset")
+	int32 AuditedBodySetupCount = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|PhysicsAsset")
+	int32 AuditedPrimitiveCount = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|PhysicsAsset")
+	int32 CompanionPrimitiveCount = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|PhysicsAsset")
+	int32 EvaluatedFrameCount = 1;
+
+	/** Maximum signed protrusion (mm) of any collider surface outside the real skinned surface in rest pose (> 0 = overshoot bulge). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|PhysicsAsset")
+	float WorstColliderSkinProtrusionMm = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|PhysicsAsset")
+	float P95ColliderSkinProtrusionMm = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|PhysicsAsset")
+	int32 OvershootPrimitiveCount = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|PhysicsAsset")
+	FString WorstOvershootBoneName;
+
+	/** Maximum distance (mm) real skin on collider-covered bones extends outside all colliders (> MaxAllowedUncoveredSkinMm = poke risk). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|PhysicsAsset")
+	float WorstUncoveredSkinMm = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|PhysicsAsset")
+	int32 UncoveredSkinVertexCount = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|PhysicsAsset")
+	FString WorstUncoveredBoneName;
+
+	/** Maximum skin-referenced longitudinal step discontinuity (mm) across stacked/adjacent primitives on a multi-primitive bone. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|PhysicsAsset")
+	float WorstLongitudinalStepCliffMm = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|PhysicsAsset")
+	int32 StepCliffCount = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|PhysicsAsset")
+	FString WorstStepCliffBoneName;
+
+	/** Count of stacked duplicate or heavily overlapping (>=80% symmetric containment) primitive pairs within the PA or across Primary + Companion PA. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|PhysicsAsset")
+	int32 DuplicateColliderPairCount = 0;
+
+	/** Maximum distance (mm) any collider surface sweeps into mid-air away from live posed skin during animation or live component pose. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|PhysicsAsset")
+	float WorstMotionMidAirGapMm = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|PhysicsAsset")
+	float WorstMotionFrameTimeSec = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|PhysicsAsset")
+	int32 MotionMidAirPrimitiveCount = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|PhysicsAsset")
+	FString WorstMotionBoneName;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|PhysicsAsset")
+	TArray<FADOPhysicsAssetColliderOffender> TopOffenders;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|PhysicsAsset")
+	FString DiagnosticStripPngPath;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|PhysicsAsset")
+	FString SummaryJson;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|PhysicsAsset")
 	FString SummaryLog;
 };
