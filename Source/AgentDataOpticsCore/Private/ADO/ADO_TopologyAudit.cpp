@@ -742,8 +742,9 @@ namespace ADO_NS
 										break;
 									}
 									const FVector3f& CandN = WallCanonN[Cand];
-									const bool bBothHaveNorms = (!N.IsNearlyZero() && !CandN.IsNearlyZero());
-									if (!bBothHaveNorms || FVector3f::DotProduct(N, CandN) >= 0.0f)
+									// Require non-zero normals agreeing within ~36 deg (Dot >= 0.80) so zero-cancelled
+									// knife-edge rim normals and 45..90 deg bevel normals never bridge opposite thin walls.
+									if (!N.IsNearlyZero() && !CandN.IsNearlyZero() && FVector3f::DotProduct(N, CandN) >= 0.80f)
 									{
 										Found = Cand;
 										break;

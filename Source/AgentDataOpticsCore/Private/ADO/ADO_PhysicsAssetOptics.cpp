@@ -2182,8 +2182,21 @@ namespace ADO_NS
 				const TArray<int32>& LeaderMap = SkelComp->GetLeaderBoneMap();
 				const int32 ProviderBoneCount = PoseProvider->GetNumComponentSpaceTransforms();
 				TArray<FTransform> FrameCS = RefCS;
+				TBitArray<> BoneResolved(false, NumBones);
 				bool bDiffersFromRef = false;
 				const int32 RawCount = FMath::Min(RefSkel.GetRawBoneNum(), RefCS.Num());
+				auto RecordLiveBone = [&](int32 BoneIndex, FTransform LiveBoneTM)
+				{
+					LiveBoneTM.NormalizeRotation();
+					FrameCS[BoneIndex] = LiveBoneTM;
+					BoneResolved[BoneIndex] = true;
+					if (FVector::DistSquared(LiveBoneTM.GetLocation(), RefCS[BoneIndex].GetLocation()) > 0.25 ||
+						LiveBoneTM.GetRotation().AngularDistance(RefCS[BoneIndex].GetRotation()) > FMath::DegreesToRadians(3.0))
+					{
+						bDiffersFromRef = true;
+					}
+				};
+				// Pass 1: copy all directly available raw & virtual bone transforms from PoseProvider
 				for (int32 b = 0; b < NumBones; ++b)
 				{
 					FTransform LiveBoneTM = RefCS[b];
@@ -2205,44 +2218,54 @@ namespace ADO_NS
 						LiveBoneTM = PoseProvider->GetComponentSpaceTransforms()[b];
 						bGotLive = !LiveBoneTM.ContainsNaN();
 					}
-					if (!bGotLive && b >= RawCount)
+					if (bGotLive)
 					{
-						// Recompute unmapped virtual bone CS transform from its live TargetBone (fallback: parent * RefLocal)
-						if (const USkeleton* MeshSkel = SkelMesh->GetSkeleton())
+						RecordLiveBone(b, LiveBoneTM);
+					}
+				}
+				// Pass 2: resolve unmapped virtual bones in dependency order (handles VBs targeting later VBs!)
+				if (RawCount < NumBones)
+				{
+					const USkeleton* MeshSkel = SkelMesh->GetSkeleton();
+					const int32 MaxPasses = FMath::Max(1, NumBones - RawCount);
+					for (int32 Pass = 0; Pass < MaxPasses; ++Pass)
+					{
+						bool bMadeProgress = false;
+						for (int32 b = RawCount; b < NumBones; ++b)
 						{
-							const FName VBName = RefSkel.GetBoneName(b);
-							for (const FVirtualBone& VB : MeshSkel->GetVirtualBones())
+							if (BoneResolved[b]) continue;
+							if (MeshSkel)
 							{
-								if (VB.VirtualBoneName == VBName)
+								const FName VBName = RefSkel.GetBoneName(b);
+								for (const FVirtualBone& VB : MeshSkel->GetVirtualBones())
 								{
-									const int32 TargetIdx = RefSkel.FindBoneIndex(VB.TargetBoneName);
-									if (TargetIdx >= 0 && TargetIdx < b && !FrameCS[TargetIdx].ContainsNaN())
+									if (VB.VirtualBoneName == VBName)
 									{
-										LiveBoneTM = FrameCS[TargetIdx];
-										bGotLive = true;
+										const int32 TargetIdx = RefSkel.FindBoneIndex(VB.TargetBoneName);
+										if (TargetIdx >= 0 && TargetIdx < NumBones && BoneResolved[TargetIdx] && !FrameCS[TargetIdx].ContainsNaN())
+										{
+											RecordLiveBone(b, FrameCS[TargetIdx]);
+											bMadeProgress = true;
+										}
+										break;
 									}
-									break;
 								}
 							}
 						}
-						if (!bGotLive)
-						{
-							const int32 ParentB = RefSkel.GetParentIndex(b);
-							if (ParentB != INDEX_NONE && ParentB < b && RefLocal.IsValidIndex(b))
-							{
-								LiveBoneTM = RefLocal[b] * FrameCS[ParentB];
-								bGotLive = !LiveBoneTM.ContainsNaN();
-							}
-						}
+						if (!bMadeProgress) break;
 					}
-					if (bGotLive)
+					// Fallback for any virtual bone whose target remained unresolved: inherit from live parent CS
+					for (int32 b = RawCount; b < NumBones; ++b)
 					{
-						LiveBoneTM.NormalizeRotation();
-						FrameCS[b] = LiveBoneTM;
-						if (FVector::DistSquared(LiveBoneTM.GetLocation(), RefCS[b].GetLocation()) > 0.25 ||
-							LiveBoneTM.GetRotation().AngularDistance(RefCS[b].GetRotation()) > FMath::DegreesToRadians(3.0))
+						if (BoneResolved[b]) continue;
+						const int32 ParentB = RefSkel.GetParentIndex(b);
+						if (ParentB != INDEX_NONE && ParentB < b && RefLocal.IsValidIndex(b))
 						{
-							bDiffersFromRef = true;
+							const FTransform FallbackTM = RefLocal[b] * FrameCS[ParentB];
+							if (!FallbackTM.ContainsNaN())
+							{
+								RecordLiveBone(b, FallbackTM);
+							}
 						}
 					}
 				}
