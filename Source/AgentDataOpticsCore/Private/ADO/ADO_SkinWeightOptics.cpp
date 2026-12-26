@@ -221,9 +221,9 @@ namespace ADO_NS
 				Low.StartsWith(TEXT("vb ")) || Low.StartsWith(TEXT("vb_")) ||
 				Low.Contains(TEXT("twist")) || Low.Contains(TEXT("corrective")) ||
 				Low.Contains(TEXT("bicep")) || Low.Contains(TEXT("tricep")) ||
-				Low.Contains(TEXT("breast")) ||
+				Low.Contains(TEXT("pectoral")) || Low.Contains(TEXT("breast")) ||
 				Low.Contains(TEXT("latissimus")) ||
-				HasAnyToken(Toks, { TEXT("vb"), TEXT("ik"), TEXT("twist"), TEXT("corrective"), TEXT("fwd"), TEXT("bck"), TEXT("in"), TEXT("out"), TEXT("bicep"), TEXT("tricep"), TEXT("pec"), TEXT("pectoral"), TEXT("breast"), TEXT("latissimus"), TEXT("weapon"), TEXT("prop"), TEXT("target"), TEXT("slot") });
+				HasAnyToken(Toks, { TEXT("vb"), TEXT("ik"), TEXT("twist"), TEXT("corrective"), TEXT("fwd"), TEXT("bck"), TEXT("in"), TEXT("out"), TEXT("bicep"), TEXT("tricep"), TEXT("pec"), TEXT("pectoral"), TEXT("pectoralis"), TEXT("breast"), TEXT("latissimus"), TEXT("weapon"), TEXT("prop"), TEXT("target"), TEXT("slot") });
 		}
 
 		static EBodyRegion ClassifyBoneRegionByName(const FName BoneName)
@@ -248,8 +248,8 @@ namespace ADO_NS
 			}
 
 			// Torso-wall MetaHuman pectoral/latissimus/breast bones stay TorsoSpine even when named clavicle_pec_l or spine_04_latissimus_l.
-			if (HasAnyToken(Tokens, { TEXT("pec"), TEXT("pectoral"), TEXT("breast"), TEXT("latissimus"), TEXT("rib"), TEXT("sternum"), TEXT("abdom"), TEXT("belly"), TEXT("waist"), TEXT("chest"), TEXT("torso"), TEXT("pelvis"), TEXT("hips"), TEXT("hip"), TEXT("glute"), TEXT("butt"), TEXT("spine") }) ||
-				Low.Contains(TEXT("spine")) || Low.Contains(TEXT("pelvis")) || Low.Contains(TEXT("breast")))
+			if (HasAnyToken(Tokens, { TEXT("pec"), TEXT("pectoral"), TEXT("pectoralis"), TEXT("breast"), TEXT("latissimus"), TEXT("rib"), TEXT("sternum"), TEXT("abdom"), TEXT("belly"), TEXT("waist"), TEXT("chest"), TEXT("torso"), TEXT("pelvis"), TEXT("hips"), TEXT("hip"), TEXT("glute"), TEXT("butt"), TEXT("spine") }) ||
+				Low.Contains(TEXT("spine")) || Low.Contains(TEXT("pelvis")) || Low.Contains(TEXT("pectoral")) || Low.Contains(TEXT("breast")))
 			{
 				// Guard against "hips" vs "hip_l" thigh-proxy only when thigh/leg is also absent.
 				if (!HasAnyToken(Tokens, { TEXT("thigh"), TEXT("calf"), TEXT("shin"), TEXT("knee"), TEXT("foot"), TEXT("ankle"), TEXT("toe") }))
@@ -2363,9 +2363,10 @@ namespace ADO_NS
 		TArray<FColor> LeakVertHighlight;
 		LeakVertHighlight.Init(FColor(0, 0, 0, 0), Mesh.RestPositions.Num());
 
-		// Collect structural limb bone indices AND measure each bone's own rest-pose P75/P90 surface radius from the
-		// mesh itself so 3D bone-capsule spatial host checks never false-flag clean torso/thigh surfaces near lowered
-		// arms/hands in tight A-poses while still catching 100%-overwritten limb vertices!
+		// Collect structural limb bone indices for 3D cylindrical-enclosure spatial host checks (4b).
+		// Unlike radius heuristics that break on wide skirts/capes OR 100%-overwritten limbs, 4b uses pure 3D differential
+		// geometry: outward surface normals must face AWAY from the limb axis (Dot >= 0.25) across >= 3 of 4 azimuthal
+		// quadrants around the limb segment, proving the contaminated surface physically wraps around that limb bone.
 		TArray<int32> StructuralLimbBones;
 		for (int32 b = 0; b < Sk.NumBones; ++b)
 		{
@@ -2379,43 +2380,20 @@ namespace ADO_NS
 			}
 		}
 
-		TArray<TArray<float>> BoneVertDists;
-		BoneVertDists.SetNum(Sk.NumBones);
-		for (int32 v = 0; v < Mesh.RestPositions.Num(); ++v)
+		struct FSpatialWrapCandidate
 		{
-			if (!Mesh.ValidVertexMask[v] || Mesh.Influences[v].Num() == 0)
-			{
-				continue;
-			}
-			const FVector3f& RP = Mesh.RestPositions[v];
-			if (RP.ContainsNaN() || RP.GetAbsMax() >= 1.0e5f)
-			{
-				continue;
-			}
-			const int32 DomB = Mesh.Influences[v][0].BoneIndex;
-			if (BoneVertDists.IsValidIndex(DomB))
-			{
-				const float Dist = FMath::Sqrt(PointToSegmentDistSq(RP, Sk.SegHead[DomB], Sk.SegTail[DomB]));
-				if (FMath::IsFinite(Dist))
-				{
-					BoneVertDists[DomB].Add(Dist);
-				}
-			}
-		}
-		TArray<float> BoneP75RadiusCm;
-		TArray<float> BoneP90RadiusCm;
-		BoneP75RadiusCm.Init(0.0f, Sk.NumBones);
-		BoneP90RadiusCm.Init(0.0f, Sk.NumBones);
-		for (int32 b = 0; b < Sk.NumBones; ++b)
+			int32 VertIdx = INDEX_NONE;
+			float Weight = 0.0f;
+			FVector3f Pos = FVector3f::ZeroVector;
+		};
+		struct FSpatialWrapGroup
 		{
-			if (BoneVertDists[b].Num() >= 8)
-			{
-				BoneVertDists[b].Sort();
-				const int32 N = BoneVertDists[b].Num();
-				BoneP75RadiusCm[b] = BoneVertDists[b][FMath::Clamp((N * 3) / 4, 0, N - 1)];
-				BoneP90RadiusCm[b] = BoneVertDists[b][FMath::Clamp((N * 9) / 10, 0, N - 1)];
-			}
-		}
+			int32 HostBone = INDEX_NONE;
+			int32 LeakedBone = INDEX_NONE;
+			uint32 QuadrantMask = 0;
+			TArray<FSpatialWrapCandidate> Candidates;
+		};
+		TMap<uint64, FSpatialWrapGroup> SpatialWrapGroups;
 
 		for (int32 v = 0; v < Mesh.RestPositions.Num(); ++v)
 		{
@@ -2483,12 +2461,14 @@ namespace ADO_NS
 				}
 			}
 
-			// 4b. Check 3D bone-capsule spatial host mismatch (catches 100%-overwritten vertices sitting tightly on a limb
-			//     segment whose assigned dominant bone belongs to a kinematically disjoint region!).
+			// 4b. Collect 3D cylindrical-enclosure spatial host candidates (catches even 100%-overwritten sleeve/cuff
+			//     vertices wrapping around a structural limb bone whose assigned dominant bone belongs to a disjoint region,
+			//     without ever false-flagging adjacent arms-down ribcages, outer thighs, wide hoop skirts, or capes!).
 			if (!bFoundLeakOnVert && StructuralLimbBones.Num() > 0 && Sk.SegLenCm.IsValidIndex(DomBone))
 			{
 				int32 BestLimbBone = INDEX_NONE;
 				float BestLimbDistSq = FLT_MAX;
+				float BestSegT = 0.0f;
 				for (int32 LB : StructuralLimbBones)
 				{
 					float SegT = 0.0f;
@@ -2498,40 +2478,48 @@ namespace ADO_NS
 					{
 						BestLimbDistSq = DSq;
 						BestLimbBone = LB;
+						BestSegT = SegT;
 					}
 				}
 				if (BestLimbBone != INDEX_NONE &&
 					AreRegionsKinematicallyDisjoint(Sk, BestLimbBone, DomBone, Pos))
 				{
-					const float LimbDist = FMath::Sqrt(BestLimbDistSq);
+					const FVector3f SegVec = Sk.SegTail[BestLimbBone] - Sk.SegHead[BestLimbBone];
+					const FVector3f Closest = Sk.SegHead[BestLimbBone] + SegVec * BestSegT;
+					const FVector3f Radial = Pos - Closest;
+					const float LimbDist = Radial.Size();
 					const float DomDist = FMath::Sqrt(PointToSegmentDistSq(Pos, Sk.SegHead[DomBone], Sk.SegTail[DomBone]));
 					const float MinScaleFloorCm = FMath::Max(Sk.CharacterHeightCm * 0.018f, 1.5f);
-					float LimbMaxRadius = FMath::Max(
-						FMath::Min(Sk.SegLenCm[BestLimbBone] * 0.30f, Sk.CharacterHeightCm * 0.065f),
+					const float LimbMaxRadius = FMath::Max(
+						FMath::Min(Sk.SegLenCm[BestLimbBone] * 0.32f, Sk.CharacterHeightCm * 0.075f),
 						MinScaleFloorCm);
-					if (BoneP90RadiusCm[BestLimbBone] > 0.0f)
+
+					if (LimbDist > 1.0e-3f && LimbDist <= LimbMaxRadius && LimbDist < DomDist * 0.45f)
 					{
-						LimbMaxRadius = FMath::Min(LimbMaxRadius, FMath::Max(BoneP90RadiusCm[BestLimbBone] * 1.25f, MinScaleFloorCm));
-					}
-					// Require the vertex to sit genuinely OUTSIDE its dominant bone's measured surface envelope
-					// (capped by a scale-relative sanity bound so a standalone 100%-overwritten limb still triggers),
-					// preventing clean arms-down ribcage/outer-thigh surfaces from ever false-triggering!
-					const float DomSanityCapCm = Sk.CharacterHeightCm * 0.16f;
-					const float DomExpectedRadius = (BoneP75RadiusCm[DomBone] > 0.0f)
-						? FMath::Min(BoneP75RadiusCm[DomBone], DomSanityCapCm)
-						: (Sk.CharacterHeightCm * 0.08f);
-					if (LimbDist <= LimbMaxRadius && DomDist > DomExpectedRadius * 1.35f && LimbDist < DomDist * 0.35f)
-					{
-						const uint64 PairKey = (static_cast<uint64>(static_cast<uint32>(BestLimbBone)) << 32) | static_cast<uint64>(static_cast<uint32>(DomBone));
-						FOffenderAccum& Acc = OffenderMap.FindOrAdd(PairKey);
-						Acc.HostBone = BestLimbBone;
-						Acc.LeakedBone = DomBone;
-						++Acc.Count;
-						Acc.MaxW = FMath::Max(Acc.MaxW, Infs[0].Weight);
-						Acc.SumW += static_cast<double>(Infs[0].Weight);
-						Acc.SumPos += FVector(Pos);
-						bFoundLeakOnVert = true;
-						VertWorstLeakW = FMath::Max(VertWorstLeakW, Infs[0].Weight);
+						const FVector3f RadialDir = Radial / LimbDist;
+						// Reject adjacent torso/thigh/skirt walls whose outward normal points TOWARD the limb bone (Dot < 0).
+						bool bFacesOutwardFromLimb = true;
+						if (Mesh.RestVertexNormals.IsValidIndex(v) && Mesh.RestVertexNormals[v].SizeSquared() > 1.0e-4f)
+						{
+							const FVector3f VertN = Mesh.RestVertexNormals[v].GetSafeNormal();
+							bFacesOutwardFromLimb = (FVector3f::DotProduct(VertN, RadialDir) >= 0.25f);
+						}
+						if (bFacesOutwardFromLimb)
+						{
+							const FVector3f SegAxis = SegVec.GetSafeNormal();
+							const FVector3f RefPerp = (FMath::Abs(SegAxis.Z) < 0.9f) ? FVector3f(0.0f, 0.0f, 1.0f) : FVector3f(1.0f, 0.0f, 0.0f);
+							const FVector3f AxisU = FVector3f::CrossProduct(RefPerp, SegAxis).GetSafeNormal();
+							const FVector3f AxisV = FVector3f::CrossProduct(SegAxis, AxisU).GetSafeNormal();
+							const float Ang = FMath::Atan2(FVector3f::DotProduct(RadialDir, AxisV), FVector3f::DotProduct(RadialDir, AxisU));
+							const int32 Quad = FMath::Clamp(FMath::FloorToInt((Ang + PI) * (2.0f / PI)), 0, 3);
+
+							const uint64 PairKey = (static_cast<uint64>(static_cast<uint32>(BestLimbBone)) << 32) | static_cast<uint64>(static_cast<uint32>(DomBone));
+							FSpatialWrapGroup& Grp = SpatialWrapGroups.FindOrAdd(PairKey);
+							Grp.HostBone = BestLimbBone;
+							Grp.LeakedBone = DomBone;
+							Grp.QuadrantMask |= (1u << static_cast<uint32>(Quad));
+							Grp.Candidates.Add({ v, Infs[0].Weight, Pos });
+						}
 					}
 				}
 			}
@@ -2542,6 +2530,31 @@ namespace ADO_NS
 				Report.MaxLeakedCrossRegionWeight = FMath::Max(Report.MaxLeakedCrossRegionWeight, VertWorstLeakW);
 				const uint8 Alpha = static_cast<uint8>(FMath::Clamp(FMath::RoundToInt32(140.0 + 115.0 * static_cast<double>(VertWorstLeakW)), 140, 255));
 				LeakVertHighlight[v] = FColor(255, 35, 210, Alpha);
+			}
+		}
+
+		// Finalize 4b cylindrical-enclosure spatial host mismatches: only promote groups that wrap around >= 3 of 4
+		// azimuthal quadrants of the host limb bone (physically enclosing it rather than passing beside it on one side).
+		for (const auto& Pair : SpatialWrapGroups)
+		{
+			const FSpatialWrapGroup& Grp = Pair.Value;
+			if (FMath::CountBits(Grp.QuadrantMask) < 3)
+			{
+				continue;
+			}
+			FOffenderAccum& Acc = OffenderMap.FindOrAdd(Pair.Key);
+			Acc.HostBone = Grp.HostBone;
+			Acc.LeakedBone = Grp.LeakedBone;
+			for (const FSpatialWrapCandidate& C : Grp.Candidates)
+			{
+				++Acc.Count;
+				Acc.MaxW = FMath::Max(Acc.MaxW, C.Weight);
+				Acc.SumW += static_cast<double>(C.Weight);
+				Acc.SumPos += FVector(C.Pos);
+				++Report.CrossRegionLeakVertexCount;
+				Report.MaxLeakedCrossRegionWeight = FMath::Max(Report.MaxLeakedCrossRegionWeight, C.Weight);
+				const uint8 Alpha = static_cast<uint8>(FMath::Clamp(FMath::RoundToInt32(140.0 + 115.0 * static_cast<double>(C.Weight)), 140, 255));
+				LeakVertHighlight[C.VertIdx] = FColor(255, 35, 210, Alpha);
 			}
 		}
 
@@ -2563,6 +2576,9 @@ namespace ADO_NS
 				{
 					if (LiveRefToLocals.Num() < Sk.NumBones)
 					{
+						// Matches UE 5.9 SkeletalRender.cpp:443-475,566 (UpdateRefToLocalMatricesInner):
+						// LeaderPoseComponent followers evaluate directly in the leader's component-space bone frame
+						// multiplied by the follower's RefBasesInv.
 						const int32 OldNum = LiveRefToLocals.Num();
 						LiveRefToLocals.SetNum(Sk.NumBones);
 						const USkinnedMeshComponent* LeaderComp = SkinnedComp->LeaderPoseComponent.Get();

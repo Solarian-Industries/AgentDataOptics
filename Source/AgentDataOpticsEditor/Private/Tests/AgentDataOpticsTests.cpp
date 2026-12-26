@@ -8543,6 +8543,7 @@ bool FADOSkinWeightContaminationAndStageAttributionTest::RunTest(const FString& 
 			Mod.Add(FMeshBoneInfo(TEXT("LeftLowerLeg"), TEXT("LeftLowerLeg"), 13), FTransform(FVector(0.0, 0.0, -40.0)));     // 14 -> (10,0,52)
 			Mod.Add(FMeshBoneInfo(TEXT("special_thigh_r"), TEXT("special_thigh_r"), 0), FTransform(FVector(-10.0, 0.0, -3.0)));// 15 -> (-10,0,92) ("pec" substring test!)
 			Mod.Add(FMeshBoneInfo(TEXT("RightLowerLeg"), TEXT("RightLowerLeg"), 15), FTransform(FVector(0.0, 0.0, -40.0)));   // 16 -> (-10,0,52)
+			Mod.Add(FMeshBoneInfo(TEXT("PectoralisMajor_l"), TEXT("PectoralisMajor_l"), 3), FTransform(FVector(8.0, 5.0, -4.0))); // 17 (pectoralis helper test!)
 		}
 
 		auto BuildUnityArmsDownMesh = [&](const FString& Name, bool bInjectForeArmLeak) -> USkeletalMesh*
@@ -8658,6 +8659,10 @@ bool FADOSkinWeightContaminationAndStageAttributionTest::RunTest(const FString& 
 					return UE::AnimationCore::FBoneWeights::Create({ UE::AnimationCore::FBoneWeight(11, 0.45f), UE::AnimationCore::FBoneWeight(3, 0.55f) });
 				}
 				return UE::AnimationCore::FBoneWeights::Create({ UE::AnimationCore::FBoneWeight(11, 1.0f) }); // fore_arm_r
+			});
+			// Wide 21 cm hoop-skirt hem weighted to Hips passing right beside hanging lower_arm_l/fore_arm_r at X=±24!
+			AddTube(FVector3f(0.0f, 0.0f, 90.0f), FVector3f(0.0f, 0.0f, 65.0f), 21.0f, 4, 16, [](int32) {
+				return UE::AnimationCore::FBoneWeights::Create({ UE::AnimationCore::FBoneWeight(0, 1.0f) });
 			});
 			// Thighs (LeftUpperLeg + special_thigh_r, with outer radius 9 cm sitting only 5 cm from hanging hand at X=24!)
 			AddTube(FVector3f(10.0f, 0.0f, 92.0f), FVector3f(10.0f, 0.0f, 52.0f), 9.0f, 6, 12, [](int32 r) {
