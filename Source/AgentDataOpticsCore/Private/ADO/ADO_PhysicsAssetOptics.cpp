@@ -2182,7 +2182,7 @@ namespace ADO_NS
 				const TArray<int32>& LeaderMap = SkelComp->GetLeaderBoneMap();
 				const int32 ProviderBoneCount = PoseProvider->GetNumComponentSpaceTransforms();
 				const TBitArray<>& ValidProviderPoses = PoseProvider->GetValidMeshPoseTransforms();
-				const bool bHasValidPoseMask = (ValidProviderPoses.Num() == ProviderBoneCount);
+				const bool bHasValidPoseMask = (ValidProviderPoses.Num() == ProviderBoneCount) && (ValidProviderPoses.Find(true) != INDEX_NONE);
 				TArray<FTransform> FrameCS = RefCS;
 				TBitArray<> BoneResolved(false, NumBones);
 				bool bDiffersFromRef = false;
