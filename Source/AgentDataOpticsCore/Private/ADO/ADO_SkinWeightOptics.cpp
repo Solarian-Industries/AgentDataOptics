@@ -2391,12 +2391,9 @@ namespace ADO_NS
 			int32 HostBone = INDEX_NONE;
 			int32 LeakedBone = INDEX_NONE;
 			uint32 QuadrantMask = 0;
-			bool bTouchesHostLimbRegionViaMeshEdge = false;
 			TArray<FSpatialWrapCandidate> Candidates;
 		};
 		TMap<uint64, FSpatialWrapGroup> SpatialWrapGroups;
-		TArray<uint64> VertSpatialKey;
-		VertSpatialKey.Init(MAX_uint64, Mesh.RestPositions.Num());
 
 		for (int32 v = 0; v < Mesh.RestPositions.Num(); ++v)
 		{
@@ -2547,7 +2544,6 @@ namespace ADO_NS
 					Grp.LeakedBone = DomBone;
 					Grp.QuadrantMask |= (1u << static_cast<uint32>(Quad));
 					Grp.Candidates.Add({ v, Infs[0].Weight, Pos });
-					VertSpatialKey[v] = PairKey;
 				}
 			}
 
@@ -2560,59 +2556,14 @@ namespace ADO_NS
 			}
 		}
 
-		// Detect whether any 4b spatial candidate group shares a mesh triangle edge directly with vertices already
-		// weighted to the host limb's region (catches partial torso-facing 100%-overwritten sleeve/cuff patches while
-		// still rejecting separate capes/skirts/ribcages that never share limb-weighted triangles!).
-		if (SpatialWrapGroups.Num() > 0)
-		{
-			const int32 NumIdx = Mesh.Indices.Num();
-			for (int32 i = 0; i + 2 < NumIdx; i += 3)
-			{
-				const uint32 TriV[3] = { Mesh.Indices[i], Mesh.Indices[i + 1], Mesh.Indices[i + 2] };
-				if (!VertSpatialKey.IsValidIndex(static_cast<int32>(TriV[0])) ||
-					!VertSpatialKey.IsValidIndex(static_cast<int32>(TriV[1])) ||
-					!VertSpatialKey.IsValidIndex(static_cast<int32>(TriV[2])))
-				{
-					continue;
-				}
-				for (int32 a = 0; a < 3; ++a)
-				{
-					const uint64 Key = VertSpatialKey[TriV[a]];
-					if (Key == MAX_uint64)
-					{
-						continue;
-					}
-					FSpatialWrapGroup* Grp = SpatialWrapGroups.Find(Key);
-					if (!Grp || Grp->bTouchesHostLimbRegionViaMeshEdge)
-					{
-						continue;
-					}
-					const EBodyRegion HostReg = Sk.Regions[Grp->HostBone];
-					for (int32 b = 0; b < 3; ++b)
-					{
-						if (b == a) continue;
-						const uint32 OtherV = TriV[b];
-						if (VertSpatialKey[OtherV] == MAX_uint64 && Mesh.Influences[OtherV].Num() > 0)
-						{
-							const int32 OtherDom = Mesh.Influences[OtherV][0].BoneIndex;
-							if (Sk.Regions.IsValidIndex(OtherDom) && Sk.Regions[OtherDom] == HostReg)
-							{
-								Grp->bTouchesHostLimbRegionViaMeshEdge = true;
-								break;
-							}
-						}
-					}
-				}
-			}
-		}
-
-		// Finalize 4b spatial host mismatches: promote groups that either wrap >= 3 of 4 azimuthal quadrants around
-		// the host limb bone (full ring/limb overwrite) OR directly border host-limb-weighted sleeve/leg triangles
-		// via a mesh edge (partial inner-side 100% overwrite).
+		// Finalize 4b cylindrical-enclosure spatial host mismatches: promote groups wrapping >= 3 of 4 azimuthal
+		// quadrants around the host limb bone (full ring/limb 100% overwrites). Partial (< 3 quadrant) hard-boundary
+		// overwrites intentionally rely on Stage B pose-tearing checks rather than static mesh-edge heuristics so
+		// clean welded torso/cape/robe seams sewn to sleeves or trousers never false-fail.
 		for (const auto& Pair : SpatialWrapGroups)
 		{
 			const FSpatialWrapGroup& Grp = Pair.Value;
-			if (FMath::CountBits(Grp.QuadrantMask) < 3 && !Grp.bTouchesHostLimbRegionViaMeshEdge)
+			if (FMath::CountBits(Grp.QuadrantMask) < 3)
 			{
 				continue;
 			}
