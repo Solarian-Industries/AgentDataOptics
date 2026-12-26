@@ -117,6 +117,8 @@ namespace ADO_NS
 		int32 MaxPassDispatchesPerFrame = 0;
 		FString MostDispatchedPassName;
 		TArray<FPerfGpuPassEntry> TopPasses;
+		// Upper bound (ms) on ExclusiveSelfMs of any pass truncated beyond TopPasses (0.0 when untruncated).
+		float TruncatedPassFloorMs = 0.0f;
 
 		int32 DrawCalls = 0;
 		int32 Primitives = 0;
@@ -190,7 +192,8 @@ namespace ADO_NS
 		const FString& ProfileGpuJson,
 		float& OutTotalGpuMs,
 		TArray<FPerfGpuPassEntry>& OutPasses,
-		int32 MaxTopPasses = 24);
+		int32 MaxTopPasses = 24,
+		float* OutTruncatedPassFloorMs = nullptr);
 
 	ADO_API FString SerializePerfOpticsReportToJson(const FPerfOpticsReport& Report);
 

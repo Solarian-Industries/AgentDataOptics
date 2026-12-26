@@ -7638,7 +7638,17 @@ bool FADOPerfOpticsJsonParsingDiffAndInventoryTest::RunTest(const FString& Param
 
 		float TotalGpuMs = 0.0f;
 		TArray<ADO_NS::FPerfGpuPassEntry> Passes;
-		TestTrue(TEXT("ParseProfileGpuJsonTree succeeds"), ADO_NS::ParseProfileGpuJsonTree(SampleProfileJson, TotalGpuMs, Passes, 24));
+		float UntruncatedFloorMs = 99.0f;
+		TestTrue(TEXT("ParseProfileGpuJsonTree succeeds"), ADO_NS::ParseProfileGpuJsonTree(SampleProfileJson, TotalGpuMs, Passes, 24, &UntruncatedFloorMs));
+		TestTrue(TEXT("Untruncated tree sets TruncatedPassFloorMs == 0.0"), FMath::IsNearlyEqual(UntruncatedFloorMs, 0.0f, 1.0e-4f));
+		{
+			float TruncTotal = 0.0f;
+			TArray<ADO_NS::FPerfGpuPassEntry> TruncPasses;
+			float TruncFloorMs = 0.0f;
+			TestTrue(TEXT("ParseProfileGpuJsonTree(MaxTopPasses=2) succeeds"), ADO_NS::ParseProfileGpuJsonTree(SampleProfileJson, TruncTotal, TruncPasses, 2, &TruncFloorMs));
+			TestEqual(TEXT("MaxTopPasses=2 retains 2 passes"), TruncPasses.Num(), 2);
+			TestTrue(FString::Printf(TEXT("3rd pass self-time floor == 6.0 ms (got %.3f)"), TruncFloorMs), FMath::IsNearlyEqual(TruncFloorMs, 6.0f, 0.02f));
+		}
 		TestTrue(FString::Printf(TEXT("TotalGpuMs == 50.0 (got %.3f)"), TotalGpuMs), FMath::IsNearlyEqual(TotalGpuMs, 50.0f, 0.02f));
 		if (TestTrue(TEXT("At least 4 passes parsed"), Passes.Num() >= 4))
 		{
@@ -7759,6 +7769,63 @@ bool FADOPerfOpticsJsonParsingDiffAndInventoryTest::RunTest(const FString& Param
 		TestFalse(TEXT("Malformed baseline JSON fails closed"), DiffMalformed.bValid);
 		const FADOPerfOpticsDiffReport DiffEmptyObj = Sub->CompareFramePerformanceOptics(TEXT("{}"), OptJson, 10.0f);
 		TestFalse(TEXT("Empty {} baseline JSON fails closed"), DiffEmptyObj.bValid);
+
+		// Truncated TopPasses boundary hygiene: passes hovering near the truncation cutoff must NOT emit phantom deltas,
+		// while a genuinely large pass drop exceeding the truncation floor still reports conservative improvement.
+		ADO_NS::FPerfOpticsReport TruncA;
+		TruncA.ExecutionMode = TEXT("EditorViewport");
+		TruncA.MedianFrameMs = 20.0f;
+		TruncA.MedianGpuMs = 19.0f;
+		TruncA.TruncatedPassFloorMs = 0.38f;
+		{
+			ADO_NS::FPerfGpuPassEntry Big;
+			Big.EventName = TEXT("HeavyDeformer");
+			Big.FullPath = TEXT("Scene/HeavyDeformer");
+			Big.Queue = TEXT("Graphics");
+			Big.ExclusiveSelfMs = 12.0f;
+			Big.InclusiveMs = 12.0f;
+			TruncA.TopPasses.Add(Big);
+
+			ADO_NS::FPerfGpuPassEntry BorderOld;
+			BorderOld.EventName = TEXT("BorderPassOld");
+			BorderOld.FullPath = TEXT("Scene/BorderPassOld");
+			BorderOld.Queue = TEXT("Graphics");
+			BorderOld.ExclusiveSelfMs = 0.40f;
+			BorderOld.InclusiveMs = 0.40f;
+			TruncA.TopPasses.Add(BorderOld);
+		}
+
+		ADO_NS::FPerfOpticsReport TruncB;
+		TruncB.ExecutionMode = TEXT("EditorViewport");
+		TruncB.MedianFrameMs = 8.0f;
+		TruncB.MedianGpuMs = 7.0f;
+		TruncB.TruncatedPassFloorMs = 0.37f;
+		{
+			ADO_NS::FPerfGpuPassEntry BorderNew;
+			BorderNew.EventName = TEXT("BorderPassNew");
+			BorderNew.FullPath = TEXT("Scene/BorderPassNew");
+			BorderNew.Queue = TEXT("Graphics");
+			BorderNew.ExclusiveSelfMs = 0.41f;
+			BorderNew.InclusiveMs = 0.41f;
+			TruncB.TopPasses.Add(BorderNew);
+		}
+
+		const FString TruncAJson = ADO_NS::SerializePerfOpticsReportToJson(TruncA);
+		const FString TruncBJson = ADO_NS::SerializePerfOpticsReportToJson(TruncB);
+		ADO_NS::FPerfOpticsReport TruncARoundTrip;
+		TestTrue(TEXT("Truncated report round-trips via JSON"), ADO_NS::DeserializePerfOpticsReportFromJson(TruncAJson, TruncARoundTrip));
+		TestTrue(TEXT("TruncatedPassFloorMs preserved across JSON round-trip"), FMath::IsNearlyEqual(TruncARoundTrip.TruncatedPassFloorMs, 0.38f, 1.0e-4f));
+
+		const FADOPerfOpticsDiffReport TruncDiff = Sub->CompareFramePerformanceOptics(TruncAJson, TruncBJson, 10.0f);
+		TestTrue(TEXT("TruncDiff valid"), TruncDiff.bValid);
+		TestEqual(TEXT("Border pass hovering near truncation floor produces zero phantom regressions"), TruncDiff.TopRegressedPasses.Num(), 0);
+		TestEqual(TEXT("Only HeavyDeformer (not BorderPassOld) reported as improved"), TruncDiff.TopImprovedPasses.Num(), 1);
+		if (TruncDiff.TopImprovedPasses.Num() == 1)
+		{
+			TestEqual(TEXT("Improved pass is HeavyDeformer"), TruncDiff.TopImprovedPasses[0].EventName, FString(TEXT("HeavyDeformer")));
+			TestTrue(TEXT("HeavyDeformer conservatively bounded by Current TruncatedPassFloorMs (0.37 - 12.0 = -11.63 ms)"),
+				FMath::IsNearlyEqual(TruncDiff.TopImprovedPasses[0].DeltaSelfMs, -11.63f, 0.02f));
+		}
 	}
 
 	// 3. Null world & CDO template rejection fail closed
