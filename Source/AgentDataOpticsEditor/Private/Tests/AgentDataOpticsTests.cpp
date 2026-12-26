@@ -4,6 +4,7 @@
 #include <limits>
 
 #include "AgentDataOpticsSubsystem.h"
+#include "ADO/ADO_ClothSolverOptics.h"
 #include "ADO/ADO_ContourSymmetry.h"
 #include "ADO/ADO_DeformationDiff.h"
 #include "ADO/ADO_GarmentFit.h"
@@ -21,6 +22,7 @@
 #include "ADO/ADO_PoseIntegrity.h"
 #include "ADO/ADO_RhiGuards.h"
 #include "ADO/ADO_SeamDiff.h"
+#include "ADO/ADO_SilhouetteAndTrimOptics.h"
 #include "ADO/ADO_SkinCache.h"
 #include "ADO/ADO_SkinWeightOptics.h"
 #include "ADO/ADO_TopologyAudit.h"
@@ -36,6 +38,10 @@
 #include "AnimationUtils.h"
 #include "Blueprint/UserWidget.h"
 #include "BoneWeights.h"
+#include "ClothLODData.h"
+#include "ClothPhysicalMeshData.h"
+#include "ClothTetherData.h"
+#include "ClothingAsset.h"
 #include "Components/Border.h"
 #include "Components/ChildActorComponent.h"
 #include "Components/DynamicMeshComponent.h"
@@ -97,6 +103,7 @@
 #include "PhysicsEngine/SphereElem.h"
 #include "PhysicsEngine/SphylElem.h"
 #include "PhysicsEngine/TaperedCapsuleElem.h"
+#include "PointWeightMap.h"
 #include "PreviewScene.h"
 #include "ReferenceSkeleton.h"
 #include "Rendering/SkeletalMeshLODModel.h"
@@ -756,6 +763,10 @@ bool FADODiscoveryCapabilitiesTest::RunTest(const FString& Parameters)
 		TestTrue(TEXT("Capabilities JSON includes audit_mesh_or_garment_topology"), CapsJson.Contains(TEXT("audit_mesh_or_garment_topology")));
 		TestTrue(TEXT("Capabilities JSON includes audit_physics_asset_colliders"), CapsJson.Contains(TEXT("audit_physics_asset_colliders")));
 		TestTrue(TEXT("Capabilities JSON includes physics_asset_optics slice"), CapsJson.Contains(TEXT("physics_asset_optics")));
+		TestTrue(TEXT("Capabilities JSON includes audit_silhouette_and_trim_fidelity"), CapsJson.Contains(TEXT("audit_silhouette_and_trim_fidelity")));
+		TestTrue(TEXT("Capabilities JSON includes silhouette_trim_optics slice"), CapsJson.Contains(TEXT("silhouette_trim_optics")));
+		TestTrue(TEXT("Capabilities JSON includes audit_cloth_solver_and_sub_cloth_slip"), CapsJson.Contains(TEXT("audit_cloth_solver_and_sub_cloth_slip")));
+		TestTrue(TEXT("Capabilities JSON includes cloth_solver_optics slice"), CapsJson.Contains(TEXT("cloth_solver_optics")));
 		TestTrue(TEXT("Capabilities JSON includes inspect_asset_topology"), CapsJson.Contains(TEXT("inspect_asset_topology")));
 		TestTrue(TEXT("Capabilities JSON includes render_asset_diagnostic_views"), CapsJson.Contains(TEXT("render_asset_diagnostic_views")));
 		TestTrue(TEXT("Capabilities JSON includes compare_mesh_to_geometry_cache_optics"), CapsJson.Contains(TEXT("compare_mesh_to_geometry_cache_optics")));
@@ -9627,5 +9638,697 @@ bool FADOPhysicsAssetColliderEnvelopeAndMotionAuditTest::RunTest(const FString& 
 	return true;
 }
 #endif // ADO_WITH_PHYSICS_ASSET_OPTICS
+
+#if ADO_WITH_SILHOUETTE_TRIM_OPTICS
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+	FADOSilhouetteAndTrimFidelityTest,
+	"AgentDataOptics.SilhouetteTrim.ProfilesRimsAndReferenceAudit",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FADOSilhouetteAndTrimFidelityTest::RunTest(const FString& Parameters)
+{
+	UAgentDataOpticsSubsystem* Sub = GEditor ? GEditor->GetEditorSubsystem<UAgentDataOpticsSubsystem>() : nullptr;
+	if (!TestNotNull(TEXT("AgentDataOpticsSubsystem available"), Sub))
+	{
+		return false;
+	}
+
+	// Synthetic A-line garment builder: Z = 30..140 cm, optional watertight double-wall bevel rims,
+	// optional horizontal shelf step, vertical skirt ripple, pinched/bowtie neckline, and localized hem snag arch.
+	auto BuildGarmentMesh = [](
+		const FString& Name,
+		bool bDoubleWalled,
+		float ShelfStepCm,
+		float RippleAmpCm,
+		float NeckWidthScale,
+		bool bNeckBowtieCrossover,
+		float HemSnagArchCm) -> UStaticMesh*
+	{
+		UStaticMesh* Mesh = NewObject<UStaticMesh>(
+			GetTransientPackage(),
+			MakeUniqueObjectName(GetTransientPackage(), UStaticMesh::StaticClass(), FName(*Name)),
+			RF_Transient);
+		Mesh->SetNumSourceModels(1);
+		FMeshDescription* MD = Mesh->CreateMeshDescription(0);
+		FStaticMeshAttributes Attrs(*MD);
+		Attrs.Register();
+		TVertexAttributesRef<FVector3f> VPos = Attrs.GetVertexPositions();
+		TVertexInstanceAttributesRef<FVector3f> INorm = Attrs.GetVertexInstanceNormals();
+		TVertexInstanceAttributesRef<FVector2f> IUV = Attrs.GetVertexInstanceUVs();
+		IUV.SetNumChannels(1);
+		const FPolygonGroupID PG = MD->CreatePolygonGroup();
+
+		constexpr int32 Rings = 28;
+		constexpr int32 Segs = 32;
+		constexpr float ZBot = 30.0f;
+		constexpr float ZTop = 140.0f;
+		constexpr float WallThickCm = 0.30f; // 3.0 mm double-wall lining thickness
+
+		TArray<FVertexID> OuterGrid;
+		OuterGrid.SetNum((Rings + 1) * Segs);
+		TArray<FVector3f> OuterNorm;
+		OuterNorm.SetNum((Rings + 1) * Segs);
+
+		TArray<FVertexID> InnerGrid;
+		if (bDoubleWalled) InnerGrid.SetNum((Rings + 1) * Segs);
+
+		for (int32 r = 0; r <= Rings; ++r)
+		{
+			const float T = static_cast<float>(r) / static_cast<float>(Rings);
+			const float BaseZ = FMath::Lerp(ZBot, ZTop, T);
+			// Smooth A-line taper: 26 cm at hem -> 16 cm at collar
+			float BaseRad = FMath::Lerp(26.0f, 16.0f, T);
+			// Apply optional abrupt horizontal hip shelf at T in [0.42..0.52]
+			if (ShelfStepCm > 0.0f && T >= 0.42f && T <= 0.52f)
+			{
+				BaseRad += ShelfStepCm;
+			}
+			// Apply optional sustained high-frequency vertical skirt ripple along T in [0.08..0.68]
+			if (RippleAmpCm > 0.0f && T >= 0.08f && T <= 0.68f)
+			{
+				const float Phase = ((T - 0.08f) / 0.60f) * 4.5f * 2.0f * PI;
+				BaseRad += RippleAmpCm * FMath::Sin(Phase);
+			}
+			// Apply optional pinched top neckline scale over top 3 rings
+			const float NeckBlend = FMath::Clamp((T - 0.88f) / 0.12f, 0.0f, 1.0f);
+			const float XScale = FMath::Lerp(1.0f, NeckWidthScale, NeckBlend);
+
+			for (int32 s = 0; s < Segs; ++s)
+			{
+				// Angle 0 = +X (Left), PI/2 = +Y (Front), PI = -X (Right), 3PI/2 = -Y (Back)
+				const float Ang = (2.0f * PI * static_cast<float>(s)) / static_cast<float>(Segs);
+				float CosA = FMath::Cos(Ang);
+				float SinA = FMath::Sin(Ang);
+				float X = BaseRad * CosA * XScale;
+				float Y = BaseRad * SinA * 0.78f;
+				float Z = BaseZ;
+
+				// Optional anterior V-neck bowtie crossover on top collar ring (swap left/right anterior vertices across X=0!)
+				if (bNeckBowtieCrossover && r == Rings && SinA > 0.50f)
+				{
+					if (s == 7)       { X = -6.0f; Z = ZTop - 4.0f; }
+					else if (s == 8)  { X =  6.0f; Z = ZTop - 1.0f; }
+					else if (s == 9)  { X = -7.0f; Z = ZTop - 0.5f; }
+					else if (s == 10) { X =  7.0f; Z = ZTop - 4.0f; }
+				}
+
+				// Optional localized hem snag arch on bottom 2 rings around front-left sector (s in 4..8)
+				if (HemSnagArchCm > 0.0f && r <= 2)
+				{
+					const float RingFalloff = 1.0f - static_cast<float>(r) * 0.40f;
+					const float AngDiff = FMath::Abs(static_cast<float>(s) - 6.0f);
+					if (AngDiff <= 2.5f)
+					{
+						const float Bump = FMath::Cos((AngDiff / 2.5f) * 0.5f * PI);
+						Z += HemSnagArchCm * Bump * RingFalloff;
+					}
+				}
+
+				const FVector3f NOut = FVector3f(CosA, SinA, 0.0f).GetSafeNormal();
+				const FVertexID OV = MD->CreateVertex();
+				VPos[OV] = FVector3f(X, Y, Z);
+				OuterGrid[r * Segs + s] = OV;
+				OuterNorm[r * Segs + s] = NOut;
+
+				if (bDoubleWalled)
+				{
+					const FVertexID IV = MD->CreateVertex();
+					VPos[IV] = FVector3f(X, Y, Z) - NOut * WallThickCm;
+					InnerGrid[r * Segs + s] = IV;
+				}
+			}
+		}
+
+		auto EmitTri = [&](FVertexID A, FVertexID B, FVertexID C, const FVector3f& NA, const FVector3f& NB, const FVector3f& NC)
+		{
+			const FVertexInstanceID IA = MD->CreateVertexInstance(A);
+			const FVertexInstanceID IB = MD->CreateVertexInstance(B);
+			const FVertexInstanceID IC = MD->CreateVertexInstance(C);
+			INorm[IA] = NA; INorm[IB] = NB; INorm[IC] = NC;
+			IUV.Set(IA, 0, FVector2f(0.1f, 0.1f));
+			IUV.Set(IB, 0, FVector2f(0.9f, 0.1f));
+			IUV.Set(IC, 0, FVector2f(0.5f, 0.9f));
+			MD->CreatePolygon(PG, { IA, IB, IC });
+		};
+
+		// Outer wall triangles (UE LH outward normal = Cross(P2-P0, P1-P0))
+		for (int32 r = 0; r < Rings; ++r)
+		{
+			for (int32 s = 0; s < Segs; ++s)
+			{
+				const int32 ns = (s + 1) % Segs;
+				const int32 A = r * Segs + s;
+				const int32 B = r * Segs + ns;
+				const int32 C = (r + 1) * Segs + ns;
+				const int32 D = (r + 1) * Segs + s;
+				EmitTri(OuterGrid[A], OuterGrid[C], OuterGrid[B], OuterNorm[A], OuterNorm[C], OuterNorm[B]);
+				EmitTri(OuterGrid[A], OuterGrid[D], OuterGrid[C], OuterNorm[A], OuterNorm[D], OuterNorm[C]);
+			}
+		}
+
+		if (bDoubleWalled)
+		{
+			// Inner wall triangles (reversed winding, inward normal = -OuterNorm)
+			for (int32 r = 0; r < Rings; ++r)
+			{
+				for (int32 s = 0; s < Segs; ++s)
+				{
+					const int32 ns = (s + 1) % Segs;
+					const int32 A = r * Segs + s;
+					const int32 B = r * Segs + ns;
+					const int32 C = (r + 1) * Segs + ns;
+					const int32 D = (r + 1) * Segs + s;
+					EmitTri(InnerGrid[A], InnerGrid[B], InnerGrid[C], -OuterNorm[A], -OuterNorm[B], -OuterNorm[C]);
+					EmitTri(InnerGrid[A], InnerGrid[C], InnerGrid[D], -OuterNorm[A], -OuterNorm[C], -OuterNorm[D]);
+				}
+			}
+			// Watertight rim bridges along bottom hem (r=0) and top neckline (r=Rings)
+			const FVector3f DownN(0.0f, 0.0f, -1.0f);
+			const FVector3f UpN(0.0f, 0.0f, 1.0f);
+			for (int32 s = 0; s < Segs; ++s)
+			{
+				const int32 ns = (s + 1) % Segs;
+				// Bottom hem rim
+				EmitTri(OuterGrid[s], OuterGrid[ns], InnerGrid[ns], DownN, DownN, DownN);
+				EmitTri(OuterGrid[s], InnerGrid[ns], InnerGrid[s], DownN, DownN, DownN);
+				// Top neckline rim
+				const int32 TopOff = Rings * Segs;
+				EmitTri(OuterGrid[TopOff + s], InnerGrid[TopOff + ns], OuterGrid[TopOff + ns], UpN, UpN, UpN);
+				EmitTri(OuterGrid[TopOff + s], InnerGrid[TopOff + s], InnerGrid[TopOff + ns], UpN, UpN, UpN);
+			}
+		}
+
+		Mesh->CommitMeshDescription(0);
+		Mesh->Build(true);
+		return Mesh;
+	};
+
+	const FString TempDir = FPaths::Combine(FPaths::ProjectSavedDir(), TEXT("ADO_Tests"), TEXT("SilhouetteTrimUnit"));
+	IFileManager::Get().MakeDirectory(*TempDir, true);
+	ON_SCOPE_EXIT { ADOTestHelpers::CleanTestDir(TempDir); };
+
+	TStrongObjectPtr<UStaticMesh> CleanRefGarment(BuildGarmentMesh(TEXT("ADO_Sil_CleanDoubleWall"), true, 0.0f, 0.0f, 1.0f, false, 0.0f));
+
+	// Case 1: Clean watertight double-walled A-line garment vs unaltered reference -> PASS
+	{
+		const FString StripPath = FPaths::Combine(TempDir, TEXT("sil_clean.png"));
+		const FADOSilhouetteAndTrimReport Rep = Sub->AuditSilhouetteAndTrimFidelity(
+			CleanRefGarment.Get(), CleanRefGarment.Get(), 0, 18.0f, 8.0f, 3, 0.25f, 35.0f, StripPath, 256);
+		TestTrue(FString::Printf(TEXT("Case 1 (Clean watertight double-wall garment): passes (%s)"), *Rep.SummaryLog), Rep.bPassed);
+		TestEqual(TEXT("Case 1: FailureCode == NONE"), Rep.FailureCode, FString(TEXT("NONE")));
+		TestTrue(TEXT("Case 1: bIsDoubleWalledMesh == true"), Rep.bIsDoubleWalledMesh);
+		TestTrue(TEXT("Case 1: bDetectedNecklineLoop == true"), Rep.bDetectedNecklineLoop);
+		TestTrue(TEXT("Case 1: bDetectedHemLoop == true"), Rep.bDetectedHemLoop);
+		TestEqual(TEXT("Case 1: DetectedRimLoopCount == 2"), Rep.DetectedRimLoopCount, 2);
+		TestTrue(TEXT("Case 1: NecklineWidthDriftRatio < 0.05"), Rep.NecklineWidthDriftRatio < 0.05f);
+		TestTrue(TEXT("Case 1: 4-panel strip PNG written (> 2 KB)"), IFileManager::Get().FileSize(*StripPath) > 2048);
+
+		bool bFoundWatertightFoldRim = false;
+		for (const FADOTrimRimLoopSummary& L : Rep.RimLoops)
+		{
+			if (L.RimKind == TEXT("WatertightFoldRim")) bFoundWatertightFoldRim = true;
+		}
+		TestTrue(TEXT("Case 1: RimLoops classified as WatertightFoldRim"), bFoundWatertightFoldRim);
+
+		TSharedPtr<FJsonObject> ParsedJson;
+		const TSharedRef<TJsonReader<>> JsonReader = TJsonReaderFactory<>::Create(Rep.SummaryJson);
+		TestTrue(TEXT("Case 1: SummaryJson parses cleanly"), FJsonSerializer::Deserialize(JsonReader, ParsedJson) && ParsedJson.IsValid());
+		if (ParsedJson.IsValid())
+		{
+			TestTrue(TEXT("Case 1: SummaryJson passed == true"), ParsedJson->GetBoolField(TEXT("passed")));
+			TestEqual(TEXT("Case 1: SummaryJson detectedRimLoopCount == 2"),
+				static_cast<int32>(ParsedJson->GetNumberField(TEXT("detectedRimLoopCount"))), 2);
+		}
+	}
+
+	// Case 2: Abrupt horizontal hip shelf (+3.5 cm) -> SILHOUETTE_SLOPE_REVERSAL_SHELF
+	{
+		TStrongObjectPtr<UStaticMesh> ShelfGarment(BuildGarmentMesh(TEXT("ADO_Sil_HipShelf"), false, 3.5f, 0.0f, 1.0f, false, 0.0f));
+		const FADOSilhouetteAndTrimReport Rep = Sub->AuditSilhouetteAndTrimFidelity(ShelfGarment.Get());
+		TestFalse(FString::Printf(TEXT("Case 2 (+3.5 cm hip shelf): fails (%s)"), *Rep.SummaryLog), Rep.bPassed);
+		TestTrue(TEXT("Case 2: FailureCodes contains SILHOUETTE_SLOPE_REVERSAL_SHELF"), Rep.FailureCodes.Contains(TEXT("SILHOUETTE_SLOPE_REVERSAL_SHELF")));
+		TestTrue(FString::Printf(TEXT("Case 2: WorstShelfStepMm >= 25 mm (actual %.1f)"), Rep.WorstShelfStepMm), Rep.WorstShelfStepMm >= 25.0f);
+		TestTrue(TEXT("Case 2: ShelfDefectCount >= 1"), Rep.ShelfDefectCount >= 1);
+	}
+
+	// Case 3: High-frequency vertical skirt ripple oscillation (±1.6 cm, 4.5 cycles) -> SILHOUETTE_LIMB_RIPPLE_OSCILLATION
+	{
+		TStrongObjectPtr<UStaticMesh> RippleGarment(BuildGarmentMesh(TEXT("ADO_Sil_SkirtRipple"), false, 0.0f, 1.6f, 1.0f, false, 0.0f));
+		const FADOSilhouetteAndTrimReport Rep = Sub->AuditSilhouetteAndTrimFidelity(RippleGarment.Get());
+		TestFalse(FString::Printf(TEXT("Case 3 (vertical skirt ripple): fails (%s)"), *Rep.SummaryLog), Rep.bPassed);
+		TestTrue(TEXT("Case 3: FailureCodes contains SILHOUETTE_LIMB_RIPPLE_OSCILLATION"), Rep.FailureCodes.Contains(TEXT("SILHOUETTE_LIMB_RIPPLE_OSCILLATION")));
+		TestTrue(FString::Printf(TEXT("Case 3: WorstRippleAlternationCount >= 3 (actual %d)"), Rep.WorstRippleAlternationCount), Rep.WorstRippleAlternationCount >= 3);
+		TestTrue(FString::Printf(TEXT("Case 3: WorstRippleAmplitudeMm >= 10 mm (actual %.1f)"), Rep.WorstRippleAmplitudeMm), Rep.WorstRippleAmplitudeMm >= 10.0f);
+	}
+
+	// Case 4: Pinched V-neck width drift (0.45x) + anterior bowtie crossover vs unaltered reference -> TRIM_OPENING_WIDTH_DRIFT_OR_CROSSOVER
+	{
+		TStrongObjectPtr<UStaticMesh> BowtieGarment(BuildGarmentMesh(TEXT("ADO_Sil_BowtieVNeck"), true, 0.0f, 0.0f, 0.45f, true, 0.0f));
+		const FADOSilhouetteAndTrimReport Rep = Sub->AuditSilhouetteAndTrimFidelity(BowtieGarment.Get(), CleanRefGarment.Get());
+		TestFalse(FString::Printf(TEXT("Case 4 (pinched V-neck + bowtie crossover): fails (%s)"), *Rep.SummaryLog), Rep.bPassed);
+		TestTrue(TEXT("Case 4: FailureCodes contains TRIM_OPENING_WIDTH_DRIFT_OR_CROSSOVER"), Rep.FailureCodes.Contains(TEXT("TRIM_OPENING_WIDTH_DRIFT_OR_CROSSOVER")));
+		TestTrue(FString::Printf(TEXT("Case 4: NecklineWidthDriftRatio >= 0.40 (actual %.2f)"), Rep.NecklineWidthDriftRatio), Rep.NecklineWidthDriftRatio >= 0.40f);
+		TestTrue(FString::Printf(TEXT("Case 4: NecklineCrossoverCount >= 1 (actual %d)"), Rep.NecklineCrossoverCount), Rep.NecklineCrossoverCount >= 1);
+	}
+
+	// Case 5: Localized hem snag arch (+6.5 cm pull-up) -> HEM_LEVELNESS_OR_SNAG_ARCH
+	{
+		TStrongObjectPtr<UStaticMesh> SnagGarment(BuildGarmentMesh(TEXT("ADO_Sil_HemSnag"), true, 0.0f, 0.0f, 1.0f, false, 6.5f));
+		const FADOSilhouetteAndTrimReport Rep = Sub->AuditSilhouetteAndTrimFidelity(SnagGarment.Get());
+		TestFalse(FString::Printf(TEXT("Case 5 (+6.5 cm localized hem snag arch): fails (%s)"), *Rep.SummaryLog), Rep.bPassed);
+		TestTrue(TEXT("Case 5: FailureCodes contains HEM_LEVELNESS_OR_SNAG_ARCH"), Rep.FailureCodes.Contains(TEXT("HEM_LEVELNESS_OR_SNAG_ARCH")));
+		TestTrue(FString::Printf(TEXT("Case 5: HemLocalizedSnagArchMm >= 45 mm (actual %.1f)"), Rep.HemLocalizedSnagArchMm), Rep.HemLocalizedSnagArchMm >= 45.0f);
+	}
+
+	// Case 6: Fail-closed nullptr & CDO -> SILHOUETTE_INVALID_TARGET
+	{
+		const FADOSilhouetteAndTrimReport NullRep = Sub->AuditSilhouetteAndTrimFidelity(nullptr);
+		TestFalse(TEXT("Case 6a (nullptr): fails closed"), NullRep.bPassed);
+		TestEqual(TEXT("Case 6a: SILHOUETTE_INVALID_TARGET"), NullRep.FailureCode, FString(TEXT("SILHOUETTE_INVALID_TARGET")));
+
+		const FADOSilhouetteAndTrimReport CdoRep = Sub->AuditSilhouetteAndTrimFidelity(UStaticMesh::StaticClass()->GetDefaultObject());
+		TestFalse(TEXT("Case 6b (CDO): fails closed"), CdoRep.bPassed);
+		TestEqual(TEXT("Case 6b: SILHOUETTE_INVALID_TARGET"), CdoRep.FailureCode, FString(TEXT("SILHOUETTE_INVALID_TARGET")));
+	}
+
+	return true;
+}
+#endif // ADO_WITH_SILHOUETTE_TRIM_OPTICS
+
+#if ADO_WITH_CLOTH_SOLVER_OPTICS
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+	FADOClothSolverAndSubClothSlipTest,
+	"AgentDataOptics.ClothSolver.TethersPinsFoldsAndSuctionAudit",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FADOClothSolverAndSubClothSlipTest::RunTest(const FString& Parameters)
+{
+	UAgentDataOpticsSubsystem* Sub = GEditor ? GEditor->GetEditorSubsystem<UAgentDataOpticsSubsystem>() : nullptr;
+	if (!TestNotNull(TEXT("AgentDataOpticsSubsystem available"), Sub))
+	{
+		return false;
+	}
+
+	// Build a 10-bone humanoid skeleton (+X left, +Y forward, +Z up)
+	TStrongObjectPtr<USkeleton> Skel(NewObject<USkeleton>(
+		GetTransientPackage(),
+		MakeUniqueObjectName(GetTransientPackage(), USkeleton::StaticClass(), TEXT("ADO_CSTest_Skel")),
+		RF_Transient));
+	{
+		FReferenceSkeletonModifier Mod(Skel.Get());
+		Mod.Add(FMeshBoneInfo(TEXT("root"), TEXT("root"), INDEX_NONE), FTransform::Identity);                           // 0
+		Mod.Add(FMeshBoneInfo(TEXT("pelvis"), TEXT("pelvis"), 0), FTransform(FVector(0.0, 0.0, 95.0)));                // 1 -> (0,0,95)
+		Mod.Add(FMeshBoneInfo(TEXT("spine_03"), TEXT("spine_03"), 1), FTransform(FVector(0.0, 0.0, 27.0)));            // 2 -> (0,0,122)
+		Mod.Add(FMeshBoneInfo(TEXT("neck_01"), TEXT("neck_01"), 2), FTransform(FVector(0.0, 0.0, 22.0)));              // 3 -> (0,0,144)
+		Mod.Add(FMeshBoneInfo(TEXT("clavicle_l"), TEXT("clavicle_l"), 2), FTransform(FVector(12.0, 0.0, 14.0)));       // 4 -> (12,0,136)
+		Mod.Add(FMeshBoneInfo(TEXT("upperarm_l"), TEXT("upperarm_l"), 4), FTransform(FVector(8.0, 0.0, -4.0)));        // 5 -> (20,0,132)
+		Mod.Add(FMeshBoneInfo(TEXT("lowerarm_l"), TEXT("lowerarm_l"), 5), FTransform(FVector(2.0, 0.0, -24.0)));       // 6 -> (22,0,108)
+		Mod.Add(FMeshBoneInfo(TEXT("thigh_l"), TEXT("thigh_l"), 1), FTransform(FVector(10.0, 0.0, -3.0)));             // 7 -> (10,0,92)
+		Mod.Add(FMeshBoneInfo(TEXT("calf_l"), TEXT("calf_l"), 7), FTransform(FVector(0.0, 0.0, -40.0)));               // 8 -> (10,0,52)
+		Mod.Add(FMeshBoneInfo(TEXT("thigh_r"), TEXT("thigh_r"), 1), FTransform(FVector(-10.0, 0.0, -3.0)));            // 9 -> (-10,0,92)
+		Mod.Add(FMeshBoneInfo(TEXT("calf_r"), TEXT("calf_r"), 9), FTransform(FVector(0.0, 0.0, -40.0)));               // 10 -> (-10,0,52)
+	}
+
+	auto BuildSkelMeshWithCloth = [&](
+		const FString& Name,
+		bool bAttachClothingAsset,
+		bool bTetherToLowerArm,
+		bool bDoubleWallPinDesync,
+		bool bZeroSlackAnimDrive,
+		bool bFoldHemBack170Deg,
+		float InterThighSuctionCm) -> USkeletalMesh*
+	{
+		USkeletalMesh* Mesh = NewObject<USkeletalMesh>(
+			GetTransientPackage(),
+			MakeUniqueObjectName(GetTransientPackage(), USkeletalMesh::StaticClass(), FName(*Name)),
+			RF_Transient);
+		Mesh->SetSkeleton(Skel.Get());
+		Mesh->GetRefSkeleton() = Skel->GetReferenceSkeleton();
+		Mesh->CalculateInvRefMatrices();
+		Mesh->GetMaterials().Add(FSkeletalMaterial(UMaterial::GetDefaultMaterial(MD_Surface), true, false, TEXT("ClothMat"), TEXT("ClothMat")));
+		Mesh->AddLODInfo();
+		if (FSkeletalMeshModel* ImpModel = Mesh->GetImportedModel(); ImpModel && ImpModel->LODModels.Num() == 0)
+		{
+			ImpModel->LODModels.Add(new FSkeletalMeshLODModel());
+		}
+
+		// Minimal render geometry so USkeletalMesh builds cleanly
+		{
+			FMeshDescription MD;
+			FSkeletalMeshAttributes Attrs(MD);
+			Attrs.Register();
+			const FReferenceSkeleton& Ref = Mesh->GetRefSkeleton();
+			auto BNames = Attrs.GetBoneNames();
+			auto BParents = Attrs.GetBoneParentIndices();
+			auto BPoses = Attrs.GetBonePoses();
+			for (int32 b = 0; b < Ref.GetRawBoneNum(); ++b)
+			{
+				const FBoneID BID = Attrs.CreateBone();
+				BNames[BID] = Ref.GetBoneName(b);
+				BParents[BID] = Ref.GetRawParentIndex(b);
+				BPoses[BID] = Ref.GetRawRefBonePose()[b];
+			}
+			const FPolygonGroupID PG = MD.CreatePolygonGroup();
+			Attrs.GetPolygonGroupMaterialSlotNames()[PG] = TEXT("ClothMat");
+			auto VPos = MD.GetVertexPositions();
+			auto VSW = Attrs.GetVertexSkinWeights();
+			auto INorm = MD.VertexInstanceAttributes().GetAttributesRef<FVector3f>(MeshAttribute::VertexInstance::Normal);
+			auto IUV = Attrs.GetVertexInstanceUVs();
+			IUV.SetNumChannels(1);
+			const UE::AnimationCore::FBoneWeights PelvisW = UE::AnimationCore::FBoneWeights::Create({ UE::AnimationCore::FBoneWeight(1, 1.0f) });
+			const FVertexID V0 = MD.CreateVertex(), V1 = MD.CreateVertex(), V2 = MD.CreateVertex();
+			VPos[V0] = FVector3f(-10.0f, 12.0f, 60.0f); VSW.Set(V0, PelvisW);
+			VPos[V1] = FVector3f( 10.0f, 12.0f, 60.0f); VSW.Set(V1, PelvisW);
+			VPos[V2] = FVector3f(  0.0f, 12.0f, 120.0f); VSW.Set(V2, PelvisW);
+			auto MkI = [&](FVertexID V)
+			{
+				const FVertexInstanceID I = MD.CreateVertexInstance(V);
+				INorm[I] = FVector3f(0.0f, 1.0f, 0.0f);
+				IUV.Set(I, 0, FVector2f(0.5f, 0.5f));
+				return I;
+			};
+			MD.CreateTriangle(PG, { MkI(V0), MkI(V1), MkI(V2) });
+			Mesh->CreateMeshDescription(0, MoveTemp(MD));
+			Mesh->CommitMeshDescription(0);
+			Mesh->Build();
+			FAssetCompilingManager::Get().FinishAllCompilation();
+		}
+
+		if (!bAttachClothingAsset)
+		{
+			return Mesh;
+		}
+
+		UClothingAssetCommon* Cloth = NewObject<UClothingAssetCommon>(
+			Mesh,
+			MakeUniqueObjectName(Mesh, UClothingAssetCommon::StaticClass(), FName(*(Name + TEXT("_Cloth")))),
+			RF_Transient);
+		// UsedBoneNames indices: 0=clavicle_l, 1=spine_03, 2=pelvis, 3=lowerarm_l
+		Cloth->UsedBoneNames = { FName(TEXT("clavicle_l")), FName(TEXT("spine_03")), FName(TEXT("pelvis")), FName(TEXT("lowerarm_l")) };
+		Cloth->UsedBoneIndices = { 4, 2, 1, 6 };
+
+		FClothLODDataCommon& LodData = Cloth->LodData.AddDefaulted_GetRef();
+		FClothPhysicalMeshData& Phys = LodData.PhysicalMeshData;
+
+		constexpr int32 Rings = 16;
+		constexpr int32 Segs = 24;
+		constexpr float ZBot = 52.0f;
+		constexpr float ZTop = 132.0f;
+		const int32 OuterVertCount = (Rings + 1) * Segs;
+
+		auto MakeVertBone = [](uint16 UsedBoneIdx) -> FClothVertBoneData
+		{
+			FClothVertBoneData BD;
+			BD.NumInfluences = 1;
+			BD.BoneIndices[0] = UsedBoneIdx;
+			BD.BoneWeights[0] = 1.0f;
+			return BD;
+		};
+
+		// Populate outer tunic/skirt shell vertices (Z = 52..132 cm, elliptical cross-section enveloping both thighs at X=±10)
+		TArray<float> MaxDistVals;
+		TArray<float> AnimDriveVals;
+		for (int32 r = 0; r <= Rings; ++r)
+		{
+			const float T = static_cast<float>(r) / static_cast<float>(Rings);
+			const float Z = FMath::Lerp(ZBot, ZTop, T);
+			const float Rx = FMath::Lerp(19.0f, 15.0f, T);
+			const float Ry = FMath::Lerp(13.0f, 11.0f, T);
+			const bool bIsShoulderRing = (r == Rings);
+			const uint16 UsedBoneIdx = bIsShoulderRing ? 0 : ((Z >= 100.0f) ? 1 : 2);
+
+			for (int32 s = 0; s < Segs; ++s)
+			{
+				const float Ang = (2.0f * PI * static_cast<float>(s)) / static_cast<float>(Segs);
+				const float CosA = FMath::Cos(Ang);
+				const float SinA = FMath::Sin(Ang);
+				float X = Rx * CosA;
+				float Y = Ry * SinA;
+				float VZ = Z;
+
+				// Optional inter-thigh anterior vacuum concavity in thigh corridor (X in [-7..+7], Y > 0, Z in [58..86])
+				if (InterThighSuctionCm > 0.0f && Y > 0.0f && Z >= 58.0f && Z <= 86.0f && FMath::Abs(X) <= 7.5f)
+				{
+					const float XFalloff = FMath::Cos((FMath::Abs(X) / 7.5f) * 0.5f * PI);
+					Y -= InterThighSuctionCm * XFalloff;
+				}
+
+				// Optional sharp 170-deg rolled-hem back-fold on bottom ring r==0 (fold ring 0 UP behind ring 1)
+				if (bFoldHemBack170Deg && r == 0)
+				{
+					VZ = FMath::Lerp(ZBot, ZTop, 2.0f / static_cast<float>(Rings));
+					X *= 0.99f;
+					Y *= 0.99f;
+				}
+
+				Phys.Vertices.Add(FVector3f(X, Y, VZ));
+				Phys.Normals.Add(FVector3f(CosA, SinA, 0.0f).GetSafeNormal());
+				Phys.BoneData.Add(MakeVertBone(UsedBoneIdx));
+				MaxDistVals.Add(bIsShoulderRing ? 0.0f : 18.0f);
+				AnimDriveVals.Add((bZeroSlackAnimDrive && !bIsShoulderRing) ? 0.95f : 0.0f);
+			}
+		}
+
+		// Outer shell triangles
+		for (int32 r = 0; r < Rings; ++r)
+		{
+			for (int32 s = 0; s < Segs; ++s)
+			{
+				const int32 ns = (s + 1) % Segs;
+				const uint32 A = static_cast<uint32>(r * Segs + s);
+				const uint32 B = static_cast<uint32>(r * Segs + ns);
+				const uint32 C = static_cast<uint32>((r + 1) * Segs + ns);
+				const uint32 D = static_cast<uint32>((r + 1) * Segs + s);
+				Phys.Indices.Add(A); Phys.Indices.Add(C); Phys.Indices.Add(B);
+				Phys.Indices.Add(A); Phys.Indices.Add(D); Phys.Indices.Add(C);
+			}
+		}
+
+		// Reproduce the real Run-79 UE 5.9 Chaos Cloth Dijkstra bug: pin a mid-torso/underarm sleeve ring
+		// (r == 7, Z ~= 87 cm) as kinematic (MaxDistance = 0.0) weighted to lowerarm_l so UE 5.9's own
+		// PhysMesh.CalculateTethers() (triggered inside Mesh->AddClothingAsset -> PostUpdateAllAssets)
+		// genuinely anchors the waist/skirt dynamic particles to lowerarm_l instead of clavicle_l!
+		if (bTetherToLowerArm)
+		{
+			const int32 SleeveRing = 7;
+			for (int32 s = 0; s < Segs; ++s)
+			{
+				const int32 VIdx = SleeveRing * Segs + s;
+				Phys.BoneData[VIdx] = MakeVertBone(3); // lowerarm_l
+				MaxDistVals[VIdx] = 0.0f;              // kinematic pin closer geodesically to skirt than shoulders!
+			}
+		}
+
+		// Optional paired 2.5 mm inner lining with kinematic MaxDistance=0 while outer shell is dynamic MaxDistance=18
+		if (bDoubleWallPinDesync)
+		{
+			const int32 InnerBase = Phys.Vertices.Num();
+			Phys.Vertices.Reserve(Phys.Vertices.Num() + OuterVertCount);
+			Phys.Normals.Reserve(Phys.Normals.Num() + OuterVertCount);
+			Phys.BoneData.Reserve(Phys.BoneData.Num() + OuterVertCount);
+			for (int32 v = 0; v < OuterVertCount; ++v)
+			{
+				const FVector3f P = Phys.Vertices[v];
+				const FVector3f N = Phys.Normals[v];
+				const FClothVertBoneData CopyBD = Phys.BoneData[v];
+				Phys.Vertices.Add(P - N * 0.25f);
+				Phys.Normals.Add(-N);
+				Phys.BoneData.Add(CopyBD);
+				MaxDistVals.Add(0.0f); // Desync: inner wall pinned kinematic while outer wall is dynamic!
+				AnimDriveVals.Add(0.0f);
+			}
+			for (int32 r = 0; r < Rings; ++r)
+			{
+				for (int32 s = 0; s < Segs; ++s)
+				{
+					const int32 ns = (s + 1) % Segs;
+					const uint32 A = static_cast<uint32>(InnerBase + r * Segs + s);
+					const uint32 B = static_cast<uint32>(InnerBase + r * Segs + ns);
+					const uint32 C = static_cast<uint32>(InnerBase + (r + 1) * Segs + ns);
+					const uint32 D = static_cast<uint32>(InnerBase + (r + 1) * Segs + s);
+					Phys.Indices.Add(A); Phys.Indices.Add(B); Phys.Indices.Add(C);
+					Phys.Indices.Add(A); Phys.Indices.Add(C); Phys.Indices.Add(D);
+				}
+			}
+		}
+
+		// Populate WeightMaps
+		FPointWeightMap& MaxDistMap = Phys.AddWeightMap(EWeightMapTargetCommon::MaxDistance);
+		MaxDistMap.Values = MoveTemp(MaxDistVals);
+		if (bZeroSlackAnimDrive)
+		{
+			FPointWeightMap& AnimDriveMap = Phys.AddWeightMap(EWeightMapTargetCommon::AnimDriveStiffness);
+			AnimDriveMap.Values = MoveTemp(AnimDriveVals);
+		}
+
+		// Populate GeodesicTethers (and note Mesh->AddClothingAsset -> PostUpdateAllAssets recalculates tethers via UE 5.9 Dijkstra)
+		TArray<TTuple<int32, int32, float>>& TetherBatch = Phys.GeodesicTethers.Tethers.AddDefaulted_GetRef();
+		for (int32 r = 0; r < Rings; ++r)
+		{
+			if (bTetherToLowerArm && r == 7) continue;
+			for (int32 s = 0; s < Segs; ++s)
+			{
+				const int32 DynIdx = r * Segs + s;
+				const int32 AnchorIdx = (bTetherToLowerArm && r < 11) ? (7 * Segs + s) : (Rings * Segs + s);
+				const float RefLen = FVector3f::Dist(Phys.Vertices[AnchorIdx], Phys.Vertices[DynIdx]);
+				TetherBatch.Emplace(AnchorIdx, DynIdx, RefLen);
+			}
+		}
+
+		Mesh->AddClothingAsset(Cloth);
+		return Mesh;
+	};
+
+	const FString TempDir = FPaths::Combine(FPaths::ProjectSavedDir(), TEXT("ADO_Tests"), TEXT("ClothSolverUnit"));
+	IFileManager::Get().MakeDirectory(*TempDir, true);
+	ON_SCOPE_EXIT { ADOTestHelpers::CleanTestDir(TempDir); };
+
+	// Case 1: Clean shoulder-anchored cloth -> PASS + 4-panel strip PNG
+	{
+		TStrongObjectPtr<USkeletalMesh> CleanMesh(BuildSkelMeshWithCloth(TEXT("ADO_CS_Clean"), true, false, false, false, false, 0.0f));
+		const FString StripPath = FPaths::Combine(TempDir, TEXT("cs_clean.png"));
+		const FADOClothSolverOpticsReport Rep = Sub->AuditClothSolverAndSubClothSlip(
+			CleanMesh.Get(), nullptr, nullptr, 0, 0.05f, 0.05f, 0.90f, 135.0f, 0.10f, 28.0f, StripPath, 256);
+		TestTrue(FString::Printf(TEXT("Case 1 (Clean shoulder-anchored cloth): passes (%s)"), *Rep.SummaryLog), Rep.bPassed);
+		TestEqual(TEXT("Case 1: FailureCode == NONE"), Rep.FailureCode, FString(TEXT("NONE")));
+		TestEqual(TEXT("Case 1: AuditedClothingAssetCount == 1"), Rep.AuditedClothingAssetCount, 1);
+		TestTrue(TEXT("Case 1: AuditedTorsoSkirtTetherCount >= 100"), Rep.AuditedTorsoSkirtTetherCount >= 100);
+		TestEqual(TEXT("Case 1: LimbAnchoredTetherCount == 0"), Rep.LimbAnchoredTetherCount, 0);
+		TestTrue(TEXT("Case 1: bMeasuredInterThighSuction == true"), Rep.bMeasuredInterThighSuction);
+		TestTrue(TEXT("Case 1: 4-panel strip PNG written (> 2 KB)"), IFileManager::Get().FileSize(*StripPath) > 2048);
+
+		TSharedPtr<FJsonObject> ParsedJson;
+		const TSharedRef<TJsonReader<>> JsonReader = TJsonReaderFactory<>::Create(Rep.SummaryJson);
+		TestTrue(TEXT("Case 1: SummaryJson parses cleanly"), FJsonSerializer::Deserialize(JsonReader, ParsedJson) && ParsedJson.IsValid());
+		if (ParsedJson.IsValid())
+		{
+			TestTrue(TEXT("Case 1: SummaryJson passed == true"), ParsedJson->GetBoolField(TEXT("passed")));
+			TestEqual(TEXT("Case 1: SummaryJson auditedClothingAssetCount == 1"),
+				static_cast<int32>(ParsedJson->GetNumberField(TEXT("auditedClothingAssetCount"))), 1);
+		}
+	}
+
+	// Case 2: Torso/skirt dynamic particles tethered to lowerarm_l via UE 5.9 Geodesic Dijkstra -> CLOTH_TETHER_ANCHORED_TO_LIMB
+	{
+		TStrongObjectPtr<USkeletalMesh> BadTetherMesh(BuildSkelMeshWithCloth(TEXT("ADO_CS_LimbTether"), true, true, false, false, false, 0.0f));
+		const FADOClothSolverOpticsReport Rep = Sub->AuditClothSolverAndSubClothSlip(BadTetherMesh.Get());
+		TestFalse(FString::Printf(TEXT("Case 2 (lowerarm_l limb tether): fails (%s)"), *Rep.SummaryLog), Rep.bPassed);
+		TestTrue(TEXT("Case 2: FailureCodes contains CLOTH_TETHER_ANCHORED_TO_LIMB"), Rep.FailureCodes.Contains(TEXT("CLOTH_TETHER_ANCHORED_TO_LIMB")));
+		TestTrue(FString::Printf(TEXT("Case 2: LimbAnchoredTetherRatio >= 0.50 (actual %.2f)"), Rep.LimbAnchoredTetherRatio), Rep.LimbAnchoredTetherRatio >= 0.50f);
+		TestEqual(TEXT("Case 2: WorstLimbAnchorBoneName == lowerarm_l"), Rep.WorstLimbAnchorBoneName, FString(TEXT("lowerarm_l")));
+	}
+
+	// Case 3: Double-wall kinematic/dynamic pin desync -> CLOTH_DOUBLE_WALL_PIN_DESYNC
+	{
+		TStrongObjectPtr<USkeletalMesh> DesyncMesh(BuildSkelMeshWithCloth(TEXT("ADO_CS_PinDesync"), true, false, true, false, false, 0.0f));
+		const FADOClothSolverOpticsReport Rep = Sub->AuditClothSolverAndSubClothSlip(DesyncMesh.Get());
+		TestFalse(FString::Printf(TEXT("Case 3 (double-wall pin desync): fails (%s)"), *Rep.SummaryLog), Rep.bPassed);
+		TestTrue(TEXT("Case 3: FailureCodes contains CLOTH_DOUBLE_WALL_PIN_DESYNC"), Rep.FailureCodes.Contains(TEXT("CLOTH_DOUBLE_WALL_PIN_DESYNC")));
+		TestTrue(TEXT("Case 3: PairedDoubleWallVertCount >= 100"), Rep.PairedDoubleWallVertCount >= 100);
+		TestTrue(FString::Printf(TEXT("Case 3: DoubleWallPinDesyncRatio >= 0.80 (actual %.2f)"), Rep.DoubleWallPinDesyncRatio), Rep.DoubleWallPinDesyncRatio >= 0.80f);
+	}
+
+	// Case 4: Zero-slack over dynamic tissue (AnimDriveStiffness=0.95) -> CLOTH_ZERO_SLACK_OVER_DYNAMIC_TISSUE
+	{
+		TStrongObjectPtr<USkeletalMesh> ZeroSlackMesh(BuildSkelMeshWithCloth(TEXT("ADO_CS_ZeroSlack"), true, false, false, true, false, 0.0f));
+		const FADOClothSolverOpticsReport Rep = Sub->AuditClothSolverAndSubClothSlip(ZeroSlackMesh.Get());
+		TestFalse(FString::Printf(TEXT("Case 4 (zero-slack AnimDriveStiffness=0.95): fails (%s)"), *Rep.SummaryLog), Rep.bPassed);
+		TestTrue(TEXT("Case 4: FailureCodes contains CLOTH_ZERO_SLACK_OVER_DYNAMIC_TISSUE"), Rep.FailureCodes.Contains(TEXT("CLOTH_ZERO_SLACK_OVER_DYNAMIC_TISSUE")));
+		TestTrue(TEXT("Case 4: ZeroSlackDynamicTissueVertCount >= 100"), Rep.ZeroSlackDynamicTissueVertCount >= 100);
+	}
+
+	// Case 5: Rolled-hem 170-deg self-fold back onto itself -> CLOTH_SELF_FOLD_GASH_OR_HEM_CURL
+	{
+		TStrongObjectPtr<USkeletalMesh> FoldMesh(BuildSkelMeshWithCloth(TEXT("ADO_CS_SelfFold"), true, false, false, false, true, 0.0f));
+		const FADOClothSolverOpticsReport Rep = Sub->AuditClothSolverAndSubClothSlip(FoldMesh.Get());
+		TestFalse(FString::Printf(TEXT("Case 5 (170-deg rolled hem fold): fails (%s)"), *Rep.SummaryLog), Rep.bPassed);
+		TestTrue(TEXT("Case 5: FailureCodes contains CLOTH_SELF_FOLD_GASH_OR_HEM_CURL"), Rep.FailureCodes.Contains(TEXT("CLOTH_SELF_FOLD_GASH_OR_HEM_CURL")));
+		TestTrue(FString::Printf(TEXT("Case 5: WorstSelfFoldCreaseDeg >= 150 deg (actual %.1f)"), Rep.WorstSelfFoldCreaseDeg), Rep.WorstSelfFoldCreaseDeg >= 150.0f);
+		TestTrue(TEXT("Case 5: SelfFoldGashEdgeCount >= 4"), Rep.SelfFoldGashEdgeCount >= 4);
+	}
+
+	// Case 6: Stride-coplanar inter-thigh suction (6a narrow stance FAILS; 6b wide stride scales allowance cleanly & PASSES)
+	{
+		TStrongObjectPtr<USkeletalMesh> SuctionMesh(BuildSkelMeshWithCloth(TEXT("ADO_CS_SuctionNarrow"), true, false, false, false, false, 6.2f));
+		const FADOClothSolverOpticsReport NarrowRep = Sub->AuditClothSolverAndSubClothSlip(SuctionMesh.Get());
+		TestFalse(FString::Printf(TEXT("Case 6a (62 mm narrow-stance inter-thigh suction): fails (%s)"), *NarrowRep.SummaryLog), NarrowRep.bPassed);
+		TestTrue(TEXT("Case 6a: FailureCodes contains CLOTH_STRIDE_INTER_THIGH_SUCTION"), NarrowRep.FailureCodes.Contains(TEXT("CLOTH_STRIDE_INTER_THIGH_SUCTION")));
+		TestTrue(FString::Printf(TEXT("Case 6a: WorstInterThighSuctionMm >= 40 mm (actual %.1f)"), NarrowRep.WorstInterThighSuctionMm), NarrowRep.WorstInterThighSuctionMm >= 40.0f);
+
+		// Build wide-stride UAnimSequence pitching thigh_l +45 deg and thigh_r -45 deg around X at t=0.5s
+		TStrongObjectPtr<UAnimSequence> WideStrideAnim(NewObject<UAnimSequence>(
+			GetTransientPackage(),
+			MakeUniqueObjectName(GetTransientPackage(), UAnimSequence::StaticClass(), TEXT("ADO_CS_WideStrideAnim")),
+			RF_Transient));
+		WideStrideAnim->SetSkeleton(Skel.Get());
+		{
+			IAnimationDataController& Ctrl = WideStrideAnim->GetController();
+			Ctrl.OpenBracket(FText::FromString(TEXT("BuildWideStrideAnim")));
+			Ctrl.InitializeModel();
+			Ctrl.SetFrameRate(FFrameRate(10, 1));
+			Ctrl.SetNumberOfFrames(FFrameNumber(10));
+			const FReferenceSkeleton& Ref = Skel->GetReferenceSkeleton();
+			auto AddTrack = [&](const FName& BoneName, const FQuat& PeakRot)
+			{
+				const int32 BIdx = Ref.FindBoneIndex(BoneName);
+				const FTransform RefT = Ref.GetRefBonePose()[BIdx];
+				Ctrl.AddBoneCurve(BoneName);
+				TArray<FVector3f> PosKeys;
+				TArray<FQuat4f> RotKeys;
+				TArray<FVector3f> ScaleKeys;
+				for (int32 f = 0; f <= 10; ++f)
+				{
+					const float S = FMath::Sin(PI * static_cast<float>(f) / 10.0f);
+					PosKeys.Add(FVector3f(RefT.GetLocation()));
+					RotKeys.Add(FQuat4f(FQuat::Slerp(RefT.GetRotation(), PeakRot * RefT.GetRotation(), S)));
+					ScaleKeys.Add(FVector3f::OneVector);
+				}
+				Ctrl.SetBoneTrackKeys(BoneName, PosKeys, RotKeys, ScaleKeys);
+			};
+			AddTrack(TEXT("thigh_l"), FQuat(FVector::XAxisVector, FMath::DegreesToRadians(45.0)));
+			AddTrack(TEXT("thigh_r"), FQuat(FVector::XAxisVector, FMath::DegreesToRadians(-45.0)));
+			Ctrl.NotifyPopulated();
+			Ctrl.CloseBracket();
+		}
+
+		TStrongObjectPtr<USkeletalMesh> ModerateDipMesh(BuildSkelMeshWithCloth(TEXT("ADO_CS_SuctionWideStride"), true, false, false, false, false, 4.2f));
+		const FADOClothSolverOpticsReport WideRep = Sub->AuditClothSolverAndSubClothSlip(ModerateDipMesh.Get(), nullptr, WideStrideAnim.Get());
+		TestTrue(FString::Printf(TEXT("Case 6b (wide stride scales LiveSagittalThighSplitCm >= 15 cm; actual %.1f cm)"), WideRep.LiveSagittalThighSplitCm),
+			WideRep.LiveSagittalThighSplitCm >= 15.0f);
+		TestTrue(FString::Printf(TEXT("Case 6b (stride-scaled AllowedInterThighSuctionMm >= 60 mm; actual %.1f mm)"), WideRep.AllowedInterThighSuctionMm),
+			WideRep.AllowedInterThighSuctionMm >= 60.0f);
+		TestFalse(FString::Printf(TEXT("Case 6b (42 mm dip under wide stride does NOT false-fire suction; %s)"), *WideRep.SummaryLog),
+			WideRep.FailureCodes.Contains(TEXT("CLOTH_STRIDE_INTER_THIGH_SUCTION")));
+	}
+
+	// Case 7: Fail-closed invalid target, clothless mesh, and UAnimMontage (no check(false) crash!)
+	{
+		const FADOClothSolverOpticsReport NullRep = Sub->AuditClothSolverAndSubClothSlip(nullptr);
+		TestFalse(TEXT("Case 7a (nullptr): fails closed"), NullRep.bPassed);
+		TestEqual(TEXT("Case 7a: CLOTH_SOLVER_INVALID_TARGET"), NullRep.FailureCode, FString(TEXT("CLOTH_SOLVER_INVALID_TARGET")));
+
+		const FADOClothSolverOpticsReport CdoRep = Sub->AuditClothSolverAndSubClothSlip(USkeletalMesh::StaticClass()->GetDefaultObject());
+		TestFalse(TEXT("Case 7b (CDO): fails closed"), CdoRep.bPassed);
+		TestEqual(TEXT("Case 7b: CLOTH_SOLVER_INVALID_TARGET"), CdoRep.FailureCode, FString(TEXT("CLOTH_SOLVER_INVALID_TARGET")));
+
+		TStrongObjectPtr<USkeletalMesh> ClothlessMesh(BuildSkelMeshWithCloth(TEXT("ADO_CS_NoCloth"), false, false, false, false, false, 0.0f));
+		const FADOClothSolverOpticsReport NoClothRep = Sub->AuditClothSolverAndSubClothSlip(ClothlessMesh.Get());
+		TestFalse(TEXT("Case 7c (clothless mesh): fails closed"), NoClothRep.bPassed);
+		TestEqual(TEXT("Case 7c: CLOTH_SOLVER_NO_CLOTH_DATA"), NoClothRep.FailureCode, FString(TEXT("CLOTH_SOLVER_NO_CLOTH_DATA")));
+
+		TStrongObjectPtr<USkeletalMesh> CleanMesh(BuildSkelMeshWithCloth(TEXT("ADO_CS_MontageSafe"), true, false, false, false, false, 0.0f));
+		TStrongObjectPtr<UAnimMontage> Montage(NewObject<UAnimMontage>(
+			GetTransientPackage(),
+			MakeUniqueObjectName(GetTransientPackage(), UAnimMontage::StaticClass(), TEXT("ADO_CS_TestMontage")),
+			RF_Transient));
+		Montage->SetSkeleton(Skel.Get());
+		const FADOClothSolverOpticsReport MontageRep = Sub->AuditClothSolverAndSubClothSlip(CleanMesh.Get(), nullptr, Montage.Get());
+		TestFalse(TEXT("Case 7d (UAnimMontage): fails closed without crashing"), MontageRep.bPassed);
+		TestEqual(TEXT("Case 7d: CLOTH_SOLVER_UNREADABLE_ANIMATION"), MontageRep.FailureCode, FString(TEXT("CLOTH_SOLVER_UNREADABLE_ANIMATION")));
+	}
+
+	return true;
+}
+#endif // ADO_WITH_CLOTH_SOLVER_OPTICS
 
 #endif // WITH_DEV_AUTOMATION_TESTS

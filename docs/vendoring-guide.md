@@ -45,6 +45,8 @@ When you vendor Layer A into your own plugin under a private namespace (e.g. `AD
 | `perf_optics` | `ADO_PerfOptics.h/.cpp` | *(none beyond `core` — uses core `RHI` `GPUProfiler`, `RenderCore`, and `UnrealEd` `UEditorPerformanceSettings`)* |
 | `skin_weight_optics` | `ADO_SkinWeightOptics.h/.cpp` | `AnimationCore` |
 | `physics_asset_optics` | `ADO_PhysicsAssetOptics.h/.cpp` | `AnimationCore` |
+| `silhouette_trim_optics` | `ADO_SilhouetteAndTrimOptics.h/.cpp` | *(none beyond `core`)* |
+| `cloth_solver_optics` | `ADO_ClothSolverOptics.h/.cpp` | `AnimationCore`, `ClothingSystemRuntimeCommon` *(core UE Engine modules — zero UE plugin required; ChaosCloth config read via zero-link reflection)* |
 
 ---
 

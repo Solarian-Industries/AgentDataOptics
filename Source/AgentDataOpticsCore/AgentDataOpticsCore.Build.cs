@@ -41,6 +41,7 @@ public class AgentDataOpticsCore : ModuleRules
 			"SkeletalMeshDescription",
 			"AnimationCore",
 			"ClothingSystemRuntimeInterface",
+			"ClothingSystemRuntimeCommon",
 			"GeometryFramework",
 			"GeometryCore",
 			"Chaos",
