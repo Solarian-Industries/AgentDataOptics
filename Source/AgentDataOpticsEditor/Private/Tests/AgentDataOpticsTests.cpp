@@ -8660,8 +8660,9 @@ bool FADOSkinWeightContaminationAndStageAttributionTest::RunTest(const FString& 
 				}
 				return UE::AnimationCore::FBoneWeights::Create({ UE::AnimationCore::FBoneWeight(11, 1.0f) }); // fore_arm_r
 			});
-			// Wide 21 cm hoop-skirt hem weighted to Hips passing right beside hanging lower_arm_l/fore_arm_r at X=±24!
-			AddTube(FVector3f(0.0f, 0.0f, 90.0f), FVector3f(0.0f, 0.0f, 65.0f), 21.0f, 4, 16, [](int32) {
+			// Wide 21 cm hoop-skirt / robe weighted to Hips extending right alongside lower_arm_l/fore_arm_r (Z=104..55, 3 cm away)
+			// AND wrapping down around the calves (verifies zero false positives on pelvis-skinned Chaos Cloth skirts/robes!).
+			AddTube(FVector3f(0.0f, 0.0f, 104.0f), FVector3f(0.0f, 0.0f, 55.0f), 21.0f, 6, 16, [](int32) {
 				return UE::AnimationCore::FBoneWeights::Create({ UE::AnimationCore::FBoneWeight(0, 1.0f) });
 			});
 			// Thighs (LeftUpperLeg + special_thigh_r, with outer radius 9 cm sitting only 5 cm from hanging hand at X=24!)
