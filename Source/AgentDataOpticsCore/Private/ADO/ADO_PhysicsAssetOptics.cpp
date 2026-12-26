@@ -2181,6 +2181,8 @@ namespace ADO_NS
 				const bool bIsFollower = (PoseProvider != SkelComp);
 				const TArray<int32>& LeaderMap = SkelComp->GetLeaderBoneMap();
 				const int32 ProviderBoneCount = PoseProvider->GetNumComponentSpaceTransforms();
+				const TBitArray<>& ValidProviderPoses = PoseProvider->GetValidMeshPoseTransforms();
+				const bool bHasValidPoseMask = (ValidProviderPoses.Num() == ProviderBoneCount);
 				TArray<FTransform> FrameCS = RefCS;
 				TBitArray<> BoneResolved(false, NumBones);
 				bool bDiffersFromRef = false;
@@ -2196,7 +2198,8 @@ namespace ADO_NS
 						bDiffersFromRef = true;
 					}
 				};
-				// Pass 1: copy all directly available raw & virtual bone transforms from PoseProvider
+				// Pass 1: copy all directly evaluated raw & virtual bone transforms from PoseProvider,
+				// skipping LOD-culled Identity slots via GetValidMeshPoseTransforms() (matching SkeletalRender.cpp:458).
 				for (int32 b = 0; b < NumBones; ++b)
 				{
 					FTransform LiveBoneTM = RefCS[b];
@@ -2206,14 +2209,15 @@ namespace ADO_NS
 						if (LeaderMap.IsValidIndex(b))
 						{
 							const int32 LeaderBoneIdx = LeaderMap[b];
-							if (LeaderBoneIdx >= 0 && LeaderBoneIdx < ProviderBoneCount)
+							if (LeaderBoneIdx >= 0 && LeaderBoneIdx < ProviderBoneCount &&
+								(!bHasValidPoseMask || ValidProviderPoses[LeaderBoneIdx]))
 							{
 								LiveBoneTM = PoseProvider->GetComponentSpaceTransforms()[LeaderBoneIdx];
 								bGotLive = !LiveBoneTM.ContainsNaN();
 							}
 						}
 					}
-					else if (b < ProviderBoneCount)
+					else if (b < ProviderBoneCount && (!bHasValidPoseMask || ValidProviderPoses[b]))
 					{
 						LiveBoneTM = PoseProvider->GetComponentSpaceTransforms()[b];
 						bGotLive = !LiveBoneTM.ContainsNaN();
