@@ -2182,7 +2182,10 @@ namespace ADO_NS
 				const TArray<int32>& LeaderMap = SkelComp->GetLeaderBoneMap();
 				const int32 ProviderBoneCount = PoseProvider->GetNumComponentSpaceTransforms();
 				const TBitArray<>& ValidProviderPoses = PoseProvider->GetValidMeshPoseTransforms();
-				const bool bHasValidPoseMask = (ValidProviderPoses.Num() == ProviderBoneCount) && (ValidProviderPoses.Find(true) != INDEX_NONE);
+				// UE 5.9 SkeletalMeshComponent.cpp:3630 initializes ValidMeshPoseTransforms to all-false before
+				// FinalizeBoneTransform() has evaluated any pose; skip live-pose evaluation rather than ingesting Identity slots.
+				const bool bMaskAllocatedAllFalse = (!ValidProviderPoses.IsEmpty() && ValidProviderPoses.Find(true) == INDEX_NONE);
+				const bool bHasValidPoseMask = (ValidProviderPoses.Num() == ProviderBoneCount);
 				TArray<FTransform> FrameCS = RefCS;
 				TBitArray<> BoneResolved(false, NumBones);
 				bool bDiffersFromRef = false;
@@ -2200,7 +2203,7 @@ namespace ADO_NS
 				};
 				// Pass 1: copy all directly evaluated raw & virtual bone transforms from PoseProvider,
 				// skipping LOD-culled Identity slots via GetValidMeshPoseTransforms() (matching SkeletalRender.cpp:458).
-				for (int32 b = 0; b < NumBones; ++b)
+				for (int32 b = 0; !bMaskAllocatedAllFalse && b < NumBones; ++b)
 				{
 					FTransform LiveBoneTM = RefCS[b];
 					bool bGotLive = false;
@@ -2229,7 +2232,7 @@ namespace ADO_NS
 				}
 				// Pass 1b: propagate unmapped raw bones (e.g. follower-only extra bones) from their live parent CS so
 				// Pass 2 virtual bones targeting an unmapped raw bone still land cleanly on that target's live CS transform!
-				for (int32 b = 0; b < RawCount; ++b)
+				for (int32 b = 0; !bMaskAllocatedAllFalse && b < RawCount; ++b)
 				{
 					if (BoneResolved[b]) continue;
 					const int32 ParentB = RefSkel.GetParentIndex(b);
@@ -2247,7 +2250,7 @@ namespace ADO_NS
 					}
 				}
 				// Pass 2: resolve unmapped virtual bones in dependency order (handles VBs targeting later VBs or unmapped raw bones!)
-				if (RawCount < NumBones)
+				if (!bMaskAllocatedAllFalse && RawCount < NumBones)
 				{
 					const USkeleton* MeshSkel = SkelMesh->GetSkeleton();
 					const int32 MaxPasses = FMath::Max(1, NumBones - RawCount);
