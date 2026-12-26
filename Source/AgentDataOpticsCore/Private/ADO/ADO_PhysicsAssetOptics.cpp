@@ -2223,7 +2223,26 @@ namespace ADO_NS
 						RecordLiveBone(b, LiveBoneTM);
 					}
 				}
-				// Pass 2: resolve unmapped virtual bones in dependency order (handles VBs targeting later VBs!)
+				// Pass 1b: propagate unmapped raw bones (e.g. follower-only extra bones) from their live parent CS so
+				// Pass 2 virtual bones targeting an unmapped raw bone still land cleanly on that target's live CS transform!
+				for (int32 b = 0; b < RawCount; ++b)
+				{
+					if (BoneResolved[b]) continue;
+					const int32 ParentB = RefSkel.GetParentIndex(b);
+					if (ParentB != INDEX_NONE && ParentB < b && RefLocal.IsValidIndex(b))
+					{
+						const FTransform PropagatedTM = RefLocal[b] * FrameCS[ParentB];
+						if (!PropagatedTM.ContainsNaN())
+						{
+							RecordLiveBone(b, PropagatedTM);
+						}
+					}
+					else
+					{
+						BoneResolved[b] = true; // Root/unparented raw bone stays at valid RefCS[b]
+					}
+				}
+				// Pass 2: resolve unmapped virtual bones in dependency order (handles VBs targeting later VBs or unmapped raw bones!)
 				if (RawCount < NumBones)
 				{
 					const USkeleton* MeshSkel = SkelMesh->GetSkeleton();
