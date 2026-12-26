@@ -663,19 +663,14 @@ namespace ADO_NS
 						}
 					}
 
-					if (bIsNiagara)
+					if (bIsNiagara && Prim->IsActive())
 					{
-						bool bNiagaraPaused = false;
-						InvokeZeroArgBoolUFunction(Prim, TEXT("IsPaused"), bNiagaraPaused);
-						if (Prim->IsActive() && !bNiagaraPaused)
+						Inv.NiagaraComponents.Add(Prim);
+						if (!bInFrustum)
 						{
-							Inv.NiagaraComponents.Add(Prim);
-							if (!bInFrustum)
-							{
-								++Inv.OffscreenActiveVfxCount;
-								Inv.OutOfFrustumPrimitives.AddUnique(Prim);
-								RecordOffscreenActor(Act);
-							}
+							++Inv.OffscreenActiveVfxCount;
+							Inv.OutOfFrustumPrimitives.AddUnique(Prim);
+							RecordOffscreenActor(Act);
 						}
 					}
 				}
@@ -884,15 +879,12 @@ namespace ADO_NS
 
 				if (bHardwareRhi && GpuHistoryState != nullptr)
 				{
-					// Collect every newly completed EOP GPU frame time in FIFO order (never drop coincident completions).
+					// Collect every newly completed EOP GPU frame time in FIFO order (preserving 0.0 placeholders so FIFO alignment never shifts).
 					uint64 PoppedCycles = 0;
 					while (GpuHistoryState->PopFrameCycles(PoppedCycles) != FRHIGPUFrameTimeHistory::EResult::Empty)
 					{
 						const double Ms = FPlatformTime::ToMilliseconds64(PoppedCycles);
-						if (Ms > 0.0)
-						{
-							OutBatch->CollectedGpuMs.Add(static_cast<float>(Ms));
-						}
+						OutBatch->CollectedGpuMs.Add(static_cast<float>(FMath::Max(0.0, Ms)));
 					}
 				}
 
@@ -950,17 +942,34 @@ namespace ADO_NS
 			}
 			if (bHardwareRhi)
 			{
-				// Drain GPU idle after warmup so prior-bucket or warmup GPU frames cannot bleed into measured samples.
+				// Drain GPU idle after warmup and wait for a brief EOP quiet window so prior-bucket or warmup GPU frames cannot bleed into measured samples.
 				ENQUEUE_RENDER_COMMAND(ADOPerfDrainWarmupGpuIdle)(
 					[](FRHICommandListImmediate& RHICmdList)
 					{
 						RHICmdList.SubmitAndBlockUntilGPUIdle();
 					});
 				FlushRenderingCommands();
-				FPlatformProcess::Sleep(0.004f);
-				uint64 DiscardCycles = 0;
-				while (GpuHistoryState.PopFrameCycles(DiscardCycles) != FRHIGPUFrameTimeHistory::EResult::Empty)
+				const double WarmupDrainStartSec = FPlatformTime::Seconds();
+				const double WarmupDrainDeadlineSec = WarmupDrainStartSec + 0.015;
+				double LastWarmupDrainSec = WarmupDrainStartSec;
+				while (true)
 				{
+					uint64 DiscardCycles = 0;
+					bool bDrainedAny = false;
+					while (GpuHistoryState.PopFrameCycles(DiscardCycles) != FRHIGPUFrameTimeHistory::EResult::Empty)
+					{
+						bDrainedAny = true;
+					}
+					const double NowSec = FPlatformTime::Seconds();
+					if (bDrainedAny)
+					{
+						LastWarmupDrainSec = NowSec;
+					}
+					if ((NowSec - LastWarmupDrainSec) >= 0.002 || NowSec >= WarmupDrainDeadlineSec)
+					{
+						break;
+					}
+					FPlatformProcess::Sleep(0.001f);
 				}
 			}
 
@@ -988,55 +997,70 @@ namespace ADO_NS
 					});
 				FlushRenderingCommands();
 
-				// Harvest all remaining late-arriving EOP GPU frame timings in FIFO order (bounded up to 40 ms,
-				// early-exiting immediately once all N measured frames have arrived).
+				// Harvest all remaining late-arriving EOP GPU frame timings in FIFO order (bounded up to 40 ms).
+				// Require a 2 ms quiet window after reaching ExpectedCount so any final measured frame behind a stale
+				// pre-batch sample still arrives before trailing-N retention slices off stale leading entries.
 				const int32 ExpectedCount = Batch.FrameMs.Num();
-				const double HarvestDeadlineSec = FPlatformTime::Seconds() + 0.040;
+				const double HarvestStartSec = FPlatformTime::Seconds();
+				const double HarvestDeadlineSec = HarvestStartSec + 0.040;
+				double LastArrivalSec = HarvestStartSec;
 				while (true)
 				{
 					uint64 PoppedCycles = 0;
+					bool bGotAny = false;
 					while (GpuHistoryState.PopFrameCycles(PoppedCycles) != FRHIGPUFrameTimeHistory::EResult::Empty)
 					{
-						const float Ms = static_cast<float>(FPlatformTime::ToMilliseconds64(PoppedCycles));
-						if (Ms > 0.0f)
-						{
-							Batch.CollectedGpuMs.Add(Ms);
-						}
+						const float Ms = static_cast<float>(FMath::Max(0.0, FPlatformTime::ToMilliseconds64(PoppedCycles)));
+						Batch.CollectedGpuMs.Add(Ms);
+						bGotAny = true;
 					}
-					if (Batch.CollectedGpuMs.Num() >= ExpectedCount || FPlatformTime::Seconds() >= HarvestDeadlineSec)
+					const double NowSec = FPlatformTime::Seconds();
+					if (bGotAny)
+					{
+						LastArrivalSec = NowSec;
+					}
+					if ((Batch.CollectedGpuMs.Num() >= ExpectedCount && (NowSec - LastArrivalSec) >= 0.002) ||
+						NowSec >= HarvestDeadlineSec)
 					{
 						break;
 					}
 					FPlatformProcess::Sleep(0.001f);
 				}
 
+				TArray<float> AlignedGpuMs;
+				TArray<float> ValidGpuMs;
 				if (Batch.CollectedGpuMs.Num() > 0 && Batch.FrameMs.Num() > 0)
 				{
-					// Keep the trailing N samples if an extra pre-batch completion somehow arrived after warmup drain.
+					// Keep the trailing N aligned samples if an extra pre-batch completion arrived after warmup drain.
 					const int32 N = Batch.FrameMs.Num();
 					const int32 StartIdx = FMath::Max(0, Batch.CollectedGpuMs.Num() - N);
-					TArray<float> ResolvedGpuMs;
-					ResolvedGpuMs.Reserve(Batch.CollectedGpuMs.Num() - StartIdx);
+					AlignedGpuMs.Reserve(Batch.CollectedGpuMs.Num() - StartIdx);
+					ValidGpuMs.Reserve(Batch.CollectedGpuMs.Num() - StartIdx);
 					for (int32 i = StartIdx; i < Batch.CollectedGpuMs.Num(); ++i)
 					{
-						ResolvedGpuMs.Add(Batch.CollectedGpuMs[i]);
-					}
-					const int32 PairCount = FMath::Min(N, ResolvedGpuMs.Num());
-					for (int32 i = 0; i < PairCount; ++i)
-					{
-						Batch.FrameMs[i] = FMath::Max(Batch.FrameMs[i], ResolvedGpuMs[i]);
-					}
-					if (PairCount < N)
-					{
-						// Floor any still-unpaired trailing slots with the observed median GPU time so partial EOP
-						// arrival never mixes GPU-maxed frames with bare CPU-only outliers.
-						const float ObservedMedianGpuMs = ComputePercentile(ResolvedGpuMs, 0.50f);
-						for (int32 i = PairCount; i < N; ++i)
+						const float G = Batch.CollectedGpuMs[i];
+						AlignedGpuMs.Add(G);
+						if (G > 0.0f)
 						{
-							Batch.FrameMs[i] = FMath::Max(Batch.FrameMs[i], ObservedMedianGpuMs);
+							ValidGpuMs.Add(G);
 						}
 					}
-					Batch.GpuMs = MoveTemp(ResolvedGpuMs);
+				}
+
+				if (ValidGpuMs.Num() > 0 && Batch.FrameMs.Num() > 0)
+				{
+					// Floor any zero-cycle or still-unpaired slots with the observed median GPU time so partial EOP
+					// arrival never mixes GPU-maxed frames with bare CPU-only outliers.
+					const float ObservedMedianGpuMs = ComputePercentile(ValidGpuMs, 0.50f);
+					const int32 N = Batch.FrameMs.Num();
+					for (int32 i = 0; i < N; ++i)
+					{
+						const float SlotGpuMs = (i < AlignedGpuMs.Num() && AlignedGpuMs[i] > 0.0f)
+							? AlignedGpuMs[i]
+							: ObservedMedianGpuMs;
+						Batch.FrameMs[i] = FMath::Max(Batch.FrameMs[i], SlotGpuMs);
+					}
+					Batch.GpuMs = MoveTemp(ValidGpuMs);
 				}
 				else
 				{
