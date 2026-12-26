@@ -43,6 +43,7 @@ When you vendor Layer A into your own plugin under a private namespace (e.g. `AD
 | `umg_hud` | `ADO_UmgHud.h/.cpp` | *(none beyond `core`)* |
 | `niagara_vfx` | `ADO_NiagaraVfx.h/.cpp` | *(none beyond `core` — zero Niagara plugin link dep)* |
 | `perf_optics` | `ADO_PerfOptics.h/.cpp` | *(none beyond `core` — uses core `RHI` `GPUProfiler`, `RenderCore`, and `UnrealEd` `UEditorPerformanceSettings`)* |
+| `skin_weight_optics` | `ADO_SkinWeightOptics.h/.cpp` | `AnimationCore` |
 
 ---
 

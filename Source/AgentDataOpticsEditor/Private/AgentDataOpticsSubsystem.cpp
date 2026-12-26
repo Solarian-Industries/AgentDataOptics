@@ -20,6 +20,7 @@
 #include "ADO/ADO_RhiGuards.h"
 #include "ADO/ADO_SeamDiff.h"
 #include "ADO/ADO_SkinCache.h"
+#include "ADO/ADO_SkinWeightOptics.h"
 #include "ADO/ADO_TopologyAudit.h"
 #include "ADO/ADO_UmgHud.h"
 
@@ -3272,6 +3273,113 @@ FADOPerfOpticsDiffReport UAgentDataOpticsSubsystem::CompareFramePerformanceOptic
 	return Out;
 }
 
+FADOSkinWeightOpticsReport UAgentDataOpticsSubsystem::AuditSkeletalSkinWeightsAndDeformationStages(
+	UObject* TargetMeshOrComponent,
+	UAnimSequenceBase* OptionalAnimationAsset,
+	int32 ActiveLOD,
+	bool bRunSyntheticStressPoses,
+	float SampleTimeSec,
+	float MinLeakWeight,
+	float MaxAllowedEdgeStretchRatio,
+	float MaxAllowedDihedralCreaseDeg,
+	int32 MaxAllowedFoldedTriangles,
+	const FString& OptionalDiagnosticStripPngPath,
+	int32 StripResolution)
+{
+	FADOSkinWeightOpticsReport Out;
+	Out.PrimaryDefectStage = TEXT("INVALID_INPUT");
+#if ADO_WITH_SKIN_WEIGHT_OPTICS
+	if (IsRejectedTemplateObject(TargetMeshOrComponent) ||
+		(OptionalAnimationAsset != nullptr && IsRejectedTemplateObject(OptionalAnimationAsset)))
+	{
+		Out.bPassed = false;
+		Out.FailureCode = TEXT("SKIN_WEIGHT_INVALID_TARGET");
+		Out.FailureCodes.Add(TEXT("SKIN_WEIGHT_INVALID_TARGET"));
+		Out.SummaryLog = TEXT("[AgentDataOptics — SkinWeightOptics] Rejected invalid or CDO/Blueprint template target.");
+		return Out;
+	}
+
+	ADO_NS::FSkinWeightOpticsConfig Config;
+	Config.ActiveLOD = ActiveLOD;
+	Config.bRunSyntheticStressPoses = bRunSyntheticStressPoses;
+	Config.SampleTimeSec = SampleTimeSec;
+	Config.MinLeakWeight = MinLeakWeight;
+	Config.MaxAllowedEdgeStretchRatio = MaxAllowedEdgeStretchRatio;
+	Config.MaxAllowedDihedralCreaseDeg = MaxAllowedDihedralCreaseDeg;
+	Config.MaxAllowedFoldedTriangles = MaxAllowedFoldedTriangles;
+	Config.StripResolution = StripResolution;
+	Config.OptionalDiagnosticStripPngPath = OptionalDiagnosticStripPngPath;
+
+	const ADO_NS::FSkinWeightOpticsReport In = ADO_NS::AuditSkeletalSkinWeightsAndDeformationStages(
+		TargetMeshOrComponent,
+		OptionalAnimationAsset,
+		Config);
+
+	auto CopyStage = [](const ADO_NS::FDeformationStageMetrics& Src) -> FADODeformationStageMetrics
+	{
+		FADODeformationStageMetrics Dst;
+		Dst.bEvaluated = Src.bEvaluated;
+		Dst.StageLabel = Src.StageLabel;
+		Dst.EvaluatedVertexCount = Src.EvaluatedVertexCount;
+		Dst.EvaluatedTriangleCount = Src.EvaluatedTriangleCount;
+		Dst.FoldedOrInvertedTriangleCount = Src.FoldedOrInvertedTriangleCount;
+		Dst.MaxEdgeStretchRatio = Src.MaxEdgeStretchRatio;
+		Dst.P99EdgeStretchRatio = Src.P99EdgeStretchRatio;
+		Dst.MinEdgeCompressionRatio = Src.MinEdgeCompressionRatio;
+		Dst.StretchedEdgeCount = Src.StretchedEdgeCount;
+		Dst.MaxDihedralCreaseDeg = Src.MaxDihedralCreaseDeg;
+		Dst.SharpCreaseEdgeCount = Src.SharpCreaseEdgeCount;
+		Dst.WorstDefectLocationCm = Src.WorstDefectLocationCm;
+		Dst.WorstDefectBonePair = Src.WorstDefectBonePair;
+		return Dst;
+	};
+
+	Out.bPassed = In.bPassed;
+	Out.bUsedHardwareRhi = In.bUsedHardwareRhi;
+	Out.TargetName = In.TargetName;
+	Out.EvaluatedLod = In.EvaluatedLod;
+	Out.PrimaryDefectStage = In.PrimaryDefectStage;
+	Out.FailureCode = In.FailureCode;
+	Out.FailureCodes = In.FailureCodes;
+	Out.TotalVertexCount = In.TotalVertexCount;
+	Out.TotalTriangleCount = In.TotalTriangleCount;
+	Out.BoneCount = In.BoneCount;
+	Out.MaxInfluencesPerVertex = In.MaxInfluencesPerVertex;
+	Out.ZeroOrUnnormalizedVertexCount = In.ZeroOrUnnormalizedVertexCount;
+	Out.CrossRegionLeakVertexCount = In.CrossRegionLeakVertexCount;
+	Out.MaxLeakedCrossRegionWeight = In.MaxLeakedCrossRegionWeight;
+	Out.TopBonePairOffenders.Reserve(In.TopBonePairOffenders.Num());
+	for (const ADO_NS::FSkinWeightLeakOffender& Off : In.TopBonePairOffenders)
+	{
+		FADOSkinWeightLeakOffender Dst;
+		Dst.HostBoneName = Off.HostBoneName;
+		Dst.HostRegion = Off.HostRegion;
+		Dst.LeakedBoneName = Off.LeakedBoneName;
+		Dst.LeakedRegion = Off.LeakedRegion;
+		Dst.AffectedVertexCount = Off.AffectedVertexCount;
+		Dst.MaxLeakedWeight = Off.MaxLeakedWeight;
+		Dst.MeanLeakedWeight = Off.MeanLeakedWeight;
+		Dst.CentroidCm = Off.CentroidCm;
+		Dst.bVerifiedByPoseStrain = Off.bVerifiedByPoseStrain;
+		Dst.PeakPoseStretchRatio = Off.PeakPoseStretchRatio;
+		Out.TopBonePairOffenders.Add(MoveTemp(Dst));
+	}
+	Out.StageA_RestPose = CopyStage(In.StageA_RestPose);
+	Out.StageB_PosedLbs = CopyStage(In.StageB_PosedLbs);
+	Out.StageC_LiveGpuOrSim = CopyStage(In.StageC_LiveGpuOrSim);
+	Out.EvaluatedPoseNames = In.EvaluatedPoseNames;
+	Out.DiagnosticStripPngPath = In.DiagnosticStripPngPath;
+	Out.SummaryJson = In.SummaryJson;
+	Out.SummaryLog = In.SummaryLog;
+#else
+	Out.bPassed = false;
+	Out.FailureCode = TEXT("SKIN_WEIGHT_DISABLED");
+	Out.FailureCodes.Add(TEXT("SKIN_WEIGHT_DISABLED"));
+	Out.SummaryLog = TEXT("[AgentDataOptics — SkinWeightOptics] skin_weight_optics slice disabled at compile time (ADO_WITH_SKIN_WEIGHT_OPTICS=0).");
+#endif
+	return Out;
+}
+
 FString UAgentDataOpticsSubsystem::GetAgentCapabilitiesJson() const
 {
 	TSharedRef<FJsonObject> Root = MakeShared<FJsonObject>();
@@ -3307,6 +3415,7 @@ FString UAgentDataOpticsSubsystem::GetAgentCapabilitiesJson() const
 	Slices->SetBoolField(TEXT("topology_audit"), ADO_WITH_TOPOLOGY_AUDIT != 0);
 	Slices->SetBoolField(TEXT("deformation_diff"), ADO_WITH_DEFORMATION_DIFF != 0);
 	Slices->SetBoolField(TEXT("perf_optics"), ADO_WITH_PERF_OPTICS != 0);
+	Slices->SetBoolField(TEXT("skin_weight_optics"), ADO_WITH_SKIN_WEIGHT_OPTICS != 0);
 	Slices->SetBoolField(TEXT("geometry_cache"), bGeoCacheActive);
 	Slices->SetBoolField(TEXT("python_bridge"), true);
 	Root->SetObjectField(TEXT("compiled_slices"), Slices);
@@ -3383,6 +3492,7 @@ FString UAgentDataOpticsSubsystem::GetAgentCapabilitiesJson() const
 	Lenses.Add(MakeLens(TEXT("run_niagara_vfx_data_optics"), TEXT("Differential HDR VFX visible vs hidden audit (NaN shader explosions, bounds blowouts, dead emitters, bloom)"), TEXT("cm bounds, linear HDR lum"), TEXT("VFX_CAPTURE_FAILED, VFX_NAN_OR_INF_SHADER_EXPLOSION, VFX_BOUNDS_EXPLOSION, VFX_INVISIBLE_OR_DEAD_EMITTER, VFX_HDR_BLOOM_BLOWOUT, VFX_NIAGARA_DISABLED_IN_COMMANDLET")));
 	Lenses.Add(MakeLens(TEXT("run_frame_performance_data_optics"), TEXT("Deterministic frame performance & frame-drop metrology across PIE, Editor viewport, and headless -RenderOffscreen (clean -NullRHI CPU/inventory fallback): unclamped Frame/Game/Render/RHI/GPU timings, hierarchical UE 5.9 ProfileGPU inclusive & exclusive self-time pass trees + per-frame dispatch counts, DrawCalls/Primitives/VRAM/Texture Streaming Pool overflow/PSO backlog, Shader Complexity & Quad Overdraw hotspot fractions, Out-of-Frustum active MeshDeformer/Cloth/Groom/VFX/light inventory, opt-in reversible subsystem ablation, and 4-panel Perf Optics strip PNG"), TEXT("ms frame/thread/GPU, FPS, 0..100% dominance, 0..1 hotspots, MB memory"), TEXT("PERF_INVALID_WORLD, PERF_GPU_FRAME_BUDGET_EXCEEDED, PERF_GAME_THREAD_BOUND, PERF_RENDER_THREAD_BOUND, PERF_FRAME_HITCH_SPIKE, PERF_SINGLE_PASS_DOMINANCE, PERF_OFFSCREEN_ACTOR_COST_LEAK, PERF_TEXTURE_STREAMING_OVER_BUDGET, PERF_SHADER_COMPLEXITY_HOTSPOT, PERF_QUAD_OVERDRAW_HOTSPOT, PERF_PSO_COMPILES_PENDING")));
 	Lenses.Add(MakeLens(TEXT("compare_frame_performance_optics"), TEXT("Wave-to-wave before/after comparison of two RunFramePerformanceDataOptics JSON reports (file paths or inline JSON), returning speedup factor, frame/GPU/draw/deformer deltas, top improved/regressed GPU self-time passes, and regression flag"), TEXT("ms deltas, speedup ratio, counts"), TEXT("Returns valid, regressed, speedup_factor, top_improved_passes, top_regressed_passes")));
+	Lenses.Add(MakeLens(TEXT("audit_skeletal_skin_weights_and_deformation_stages"), TEXT("3-Stage Deformation Attribution (Stage A RestPose vs Stage B PosedLBS via live/anim/synthetic stress poses ArmsDown_Idle/ArmsOverhead/Stride vs Stage C LiveGPU/Cloth/Deformer VRAM) + cross-region skin-weight contamination audit (co-weighted disjoint bone pairs & 3D bone-capsule spatial host mismatches + unnormalized/zero weights) + pure-C++ 4-panel orthographic diagnostic strip PNG"), TEXT("0..1 weights, stretch ratio, deg creases, cm centroids"), TEXT("SKIN_WEIGHT_INVALID_TARGET, SKIN_WEIGHT_UNREADABLE_DATA, STAGE_A_REST_POSE_DEFECT, SKIN_WEIGHT_UNNORMALIZED_OR_ZERO, SKIN_WEIGHT_CROSS_REGION_LEAK, STAGE_B_LBS_FOLD_OR_STRETCH_SPIKE, STAGE_C_SIM_OR_DEFORMER_FOLD_OR_STRETCH_SPIKE")));
 	Lenses.Add(MakeLens(TEXT("run_external_learned_character_optics"), TEXT("Optional GameAssetPipeline Tier-2 bridge (InsightFace + DINOv2 + LPIPS + DSINE + MediaPipe Hands)"), TEXT("cosine, deg, ratios"), TEXT("FACE_DETECTION_COLLAPSE, FACE_IDENTITY_DRIFT, FACE_NORMAL_RELIEF_CAMOUFLAGE, HAND_ANATOMY_COLLAPSE")));
 	Lenses.Add(MakeLens(TEXT("build_blind_critic_packet"), TEXT("Optional GameAssetPipeline Tier-3 sanitized neutral packet builder (zero filename/verdict leaks)"), TEXT("max 4 strips <= 2048px"), TEXT("Returns success, packet_id, packet_directory, prompt_file_path, verdict_schema_path")));
 	Lenses.Add(MakeLens(TEXT("route_data_optics_escalation"), TEXT("Optional Upstream-vs-Downstream router with deterministic max-2-iteration Stop Polishing Garbage gate"), TEXT("exit codes: 0 SHIP, 1 FIX_DOWNSTREAM, 3 REJECT_UPSTREAM_REROLL, 4 ESCALATE_BLIND_CRITIC"), TEXT("SHIP, FIX_DOWNSTREAM, REJECT_UPSTREAM_REROLL, ESCALATE_BLIND_CRITIC")));
@@ -3432,6 +3542,8 @@ FString UAgentDataOpticsSubsystem::GetAgentQuickstartGuide() const
 		TEXT("10. Frame Performance, Bottleneck Isolation & Wave Diffs:\n")
 		TEXT("   - `rep = ado.run_frame_performance_data_optics(4, 12, 33.333, False, 'C:/out/perf_strip.png', 'C:/out/perf_base.json')` (pass `run_subsystem_ablation=True` for reversible OutOfFrustum/MeshDeformers/Cloth/Grooms/VFX/Lights ablation)\n")
 		TEXT("   - `diff = ado.compare_frame_performance_optics('C:/out/perf_base.json', 'C:/out/perf_after.json')` (check `regressed`, `speedup_factor`, `top_improved_passes`, `top_regressed_passes`)\n")
+		TEXT("11. Skin-Weight Contamination & 3-Stage Deformation Attribution (Stage A RestPose vs Stage B PosedLBS vs Stage C LiveGPU/Cloth/Deformer):\n")
+		TEXT("   - `sw = ado.audit_skeletal_skin_weights_and_deformation_stages(skel_mesh_or_comp, optional_anim_seq, 0, True, 0.0, 0.05, 1.65, 115.0, 0, 'C:/out/skin_weights.png', 384)` (check `passed`, `primary_defect_stage`, `failure_code`, `cross_region_leak_vertex_count`, `top_bone_pair_offenders`)\n")
 		TEXT("Note: UE Python strips leading 'b' from BOTH C++ bool properties (`bPassed` -> `passed`) and bool parameters (`bSaveModifiedAssets` -> `save_modified_assets`). Always pass forward slashes in `-script=\"C:/.../script.py\"`."),
 		*FEngineVersion::Current().ToString(EVersionComponent::Patch),
 		(!GUsingNullRHI && GDynamicRHI != nullptr) ? GDynamicRHI->GetName() : TEXT("NullRHI"));

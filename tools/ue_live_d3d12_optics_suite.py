@@ -125,6 +125,8 @@ def run_suite() -> None:
             and caps.get("rhi_name", "NullRHI") != "NullRHI"
             and "run_multi_layer_garment_fit_data_optics" in lens_names
             and "run_umg_widget_data_optics" in lens_names
+            and "audit_skeletal_skin_weights_and_deformation_stages" in lens_names
+            and bool(caps.get("compiled_slices", {}).get("skin_weight_optics", False))
             and len(guide_md) > 200
         )
         record(
@@ -750,6 +752,40 @@ def run_suite() -> None:
             and _png_ok(p_perf_heavy_png),
             f"baseMs={perf_base.median_frame_ms:.2f} gpuMs={perf_base.median_gpu_ms:.2f} profGpu={perf_base.total_profiled_gpu_ms:.2f} topPass={perf_base.top_self_pass_name}({perf_base.top_self_pass_ms:.2f}ms) draws={perf_base.draw_calls}->{perf_heavy.draw_calls} overdrawHot={perf_base.quad_overdraw_hotspot_fraction:.2f}->{perf_heavy.quad_overdraw_hotspot_fraction:.2f} shaderMean={perf_base.shader_complexity_mean_normalized:.3f}->{perf_heavy.shader_complexity_mean_normalized:.3f} restored={off_light_restored} diffValid={perf_diff.valid}",
         )
+
+        # 16. Skeletal Skin-Weight & 3-Stage Deformation Attribution Live GPU VRAM Test
+        skel_cube = unreal.EditorAssetLibrary.load_asset("/Engine/EngineMeshes/SkeletalCube.SkeletalCube")
+        if skel_cube is None:
+            record("16_skin_weight_stage_c_live_gpu", False, "Built-in /Engine/EngineMeshes/SkeletalCube.SkeletalCube failed to load")
+        else:
+            sw_actor = actor_sub.spawn_actor_from_class(
+                unreal.SkeletalMeshActor,
+                base + unreal.Vector(0.0, 4200.0, 120.0),
+                unreal.Rotator(0.0, 0.0, 0.0),
+            )
+            spawned.append(sw_actor)
+            sw_actor.set_actor_label("ADO_SkinWeight_LiveGpuCube")
+            sw_comp = sw_actor.skeletal_mesh_component
+            sw_comp.set_skeletal_mesh_asset(skel_cube)
+            p_sw_png = out_dir / "15_skin_weight_live_gpu.png"
+            sw_rep = ado.audit_skeletal_skin_weights_and_deformation_stages(
+                sw_comp, None, 0, True, 0.0, 0.05, 1.65, 115.0, 0, p_sw_png.as_posix(), 384
+            )
+            if _png_ok(p_sw_png):
+                generated_pngs.append(str(p_sw_png))
+            record(
+                "16_skin_weight_stage_c_live_gpu",
+                bool(sw_rep.used_hardware_rhi)
+                and bool(sw_rep.passed)
+                and sw_rep.primary_defect_stage == "CLEAN"
+                and bool(sw_rep.stage_a_rest_pose.evaluated)
+                and bool(sw_rep.stage_b_posed_lbs.evaluated)
+                and bool(sw_rep.stage_c_live_gpu_or_sim.evaluated)
+                and sw_rep.stage_c_live_gpu_or_sim.stage_label == "LiveGPU_VRAM"
+                and sw_rep.cross_region_leak_vertex_count == 0
+                and _png_ok(p_sw_png),
+                f"hwRHI={sw_rep.used_hardware_rhi} passed={sw_rep.passed} stage={sw_rep.primary_defect_stage} stageC={sw_rep.stage_c_live_gpu_or_sim.stage_label}(eval={sw_rep.stage_c_live_gpu_or_sim.evaluated},fold={sw_rep.stage_c_live_gpu_or_sim.folded_or_inverted_triangle_count}) verts={sw_rep.total_vertex_count} png={_png_ok(p_sw_png)}",
+            )
 
     except Exception as exc:
         record("unhandled_exception", False, f"{type(exc).__name__}: {exc}\n{traceback.format_exc()}")
