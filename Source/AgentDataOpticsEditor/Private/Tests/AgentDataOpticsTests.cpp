@@ -8515,6 +8515,184 @@ bool FADOSkinWeightContaminationAndStageAttributionTest::RunTest(const FString& 
 		TestTrue(FString::Printf(TEXT("Case 8c (Additive UAnimSequence cleanly skipped without false collapse): passes (%s)"), *AddRep.SummaryLog), AddRep.bPassed);
 	}
 
+	// Case 9: Unity Humanoid + underscore rig naming (LeftUpperLeg, special_thigh_r, lower_arm_l, fore_arm_r, Spine2 chest)
+	//         in a TIGHT arms-down pose (arms only ~5 cm outside ribcage & outer thigh!):
+	//         - Clean mesh MUST PASS with 0 false-positive spatial capsule mismatches and MUST run Stride on LeftUpperLeg/special_thigh_r.
+	//         - Leaked fore_arm_r <- Spine2 MUST FAIL with STAGE_B_LBS_SKIN_WEIGHTS & HostBoneName == fore_arm_r.
+	{
+		TStrongObjectPtr<USkeleton> UnitySkel(NewObject<USkeleton>(
+			GetTransientPackage(),
+			MakeUniqueObjectName(GetTransientPackage(), USkeleton::StaticClass(), TEXT("ADO_SW_UnityRigSkel")),
+			RF_Transient));
+		{
+			FReferenceSkeletonModifier Mod(UnitySkel.Get());
+			Mod.Add(FMeshBoneInfo(TEXT("Hips"), TEXT("Hips"), INDEX_NONE), FTransform(FVector(0.0, 0.0, 95.0)));               // 0
+			Mod.Add(FMeshBoneInfo(TEXT("Spine"), TEXT("Spine"), 0), FTransform(FVector(0.0, 0.0, 12.0)));                     // 1 -> (0,0,107)
+			Mod.Add(FMeshBoneInfo(TEXT("Spine1"), TEXT("Spine1"), 1), FTransform(FVector(0.0, 0.0, 14.0)));                   // 2 -> (0,0,121)
+			Mod.Add(FMeshBoneInfo(TEXT("Spine2"), TEXT("Spine2"), 2), FTransform(FVector(0.0, 0.0, 14.0)));                   // 3 -> (0,0,135)
+			Mod.Add(FMeshBoneInfo(TEXT("Neck"), TEXT("Neck"), 3), FTransform(FVector(0.0, 0.0, 17.0)));                       // 4 -> (0,0,152)
+			Mod.Add(FMeshBoneInfo(TEXT("LeftShoulder"), TEXT("LeftShoulder"), 3), FTransform(FVector(6.0, 0.0, 10.0)));       // 5 -> (6,0,145)
+			Mod.Add(FMeshBoneInfo(TEXT("LeftArm"), TEXT("LeftArm"), 5), FTransform(FVector(15.0, 0.0, -3.0)));                // 6 -> (21,0,142) (tight arms-down: 5 cm outside 16 cm ribcage!)
+			Mod.Add(FMeshBoneInfo(TEXT("lower_arm_l"), TEXT("lower_arm_l"), 6), FTransform(FVector(2.0, 0.0, -28.0)));        // 7 -> (23,0,114)
+			Mod.Add(FMeshBoneInfo(TEXT("LeftHand"), TEXT("LeftHand"), 7), FTransform(FVector(1.0, 0.0, -24.0)));              // 8 -> (24,0,90)
+			Mod.Add(FMeshBoneInfo(TEXT("RightShoulder"), TEXT("RightShoulder"), 3), FTransform(FVector(-6.0, 0.0, 10.0)));    // 9 -> (-6,0,145)
+			Mod.Add(FMeshBoneInfo(TEXT("RightArm"), TEXT("RightArm"), 9), FTransform(FVector(-15.0, 0.0, -3.0)));             // 10 -> (-21,0,142)
+			Mod.Add(FMeshBoneInfo(TEXT("fore_arm_r"), TEXT("fore_arm_r"), 10), FTransform(FVector(-2.0, 0.0, -28.0)));        // 11 -> (-23,0,114)
+			Mod.Add(FMeshBoneInfo(TEXT("RightHand"), TEXT("RightHand"), 11), FTransform(FVector(-1.0, 0.0, -24.0)));          // 12 -> (-24,0,90)
+			Mod.Add(FMeshBoneInfo(TEXT("LeftUpperLeg"), TEXT("LeftUpperLeg"), 0), FTransform(FVector(10.0, 0.0, -3.0)));      // 13 -> (10,0,92)
+			Mod.Add(FMeshBoneInfo(TEXT("LeftLowerLeg"), TEXT("LeftLowerLeg"), 13), FTransform(FVector(0.0, 0.0, -40.0)));     // 14 -> (10,0,52)
+			Mod.Add(FMeshBoneInfo(TEXT("special_thigh_r"), TEXT("special_thigh_r"), 0), FTransform(FVector(-10.0, 0.0, -3.0)));// 15 -> (-10,0,92) ("pec" substring test!)
+			Mod.Add(FMeshBoneInfo(TEXT("RightLowerLeg"), TEXT("RightLowerLeg"), 15), FTransform(FVector(0.0, 0.0, -40.0)));   // 16 -> (-10,0,52)
+		}
+
+		auto BuildUnityArmsDownMesh = [&](const FString& Name, bool bInjectForeArmLeak) -> USkeletalMesh*
+		{
+			USkeletalMesh* Mesh = NewObject<USkeletalMesh>(
+				GetTransientPackage(),
+				MakeUniqueObjectName(GetTransientPackage(), USkeletalMesh::StaticClass(), FName(*Name)),
+				RF_Transient);
+			Mesh->SetSkeleton(UnitySkel.Get());
+			Mesh->GetRefSkeleton() = UnitySkel->GetReferenceSkeleton();
+			Mesh->CalculateInvRefMatrices();
+			UMaterialInterface* ValidMat = LoadObject<UMaterialInterface>(nullptr, TEXT("/Engine/BasicShapes/BasicShapeMaterial.BasicShapeMaterial"));
+			Mesh->GetMaterials().Add(FSkeletalMaterial(ValidMat ? ValidMat : UMaterial::GetDefaultMaterial(MD_Surface), true, false, TEXT("Fabric"), TEXT("Fabric")));
+			FSkeletalMeshLODInfo& LodInfo = Mesh->AddLODInfo();
+			LodInfo.BuildSettings.bRecomputeNormals = false;
+			LodInfo.BuildSettings.bRecomputeTangents = false;
+			LodInfo.ReductionSettings.NumOfTrianglesPercentage = 1.0f;
+			LodInfo.ReductionSettings.NumOfVertPercentage = 1.0f;
+			if (FSkeletalMeshModel* ImportedModel = Mesh->GetImportedModel())
+			{
+				if (ImportedModel->LODModels.Num() == 0) ImportedModel->LODModels.Add(new FSkeletalMeshLODModel());
+			}
+			FMeshDescription MD;
+			FSkeletalMeshAttributes Attrs(MD);
+			Attrs.Register();
+			{
+				const FReferenceSkeleton& Ref = Mesh->GetRefSkeleton();
+				auto BNames = Attrs.GetBoneNames();
+				auto BParents = Attrs.GetBoneParentIndices();
+				auto BPoses = Attrs.GetBonePoses();
+				for (int32 b = 0; b < Ref.GetRawBoneNum(); ++b)
+				{
+					const FBoneID BID = Attrs.CreateBone();
+					BNames[BID] = Ref.GetBoneName(b);
+					BParents[BID] = Ref.GetRawParentIndex(b);
+					BPoses[BID] = Ref.GetRawRefBonePose()[b];
+				}
+			}
+			const FPolygonGroupID PG = MD.CreatePolygonGroup();
+			Attrs.GetPolygonGroupMaterialSlotNames()[PG] = TEXT("Fabric");
+			TVertexAttributesRef<FVector3f> VPos = MD.GetVertexPositions();
+			FSkinWeightsVertexAttributesRef VSW = Attrs.GetVertexSkinWeights();
+			TVertexInstanceAttributesRef<FVector3f> INorm = Attrs.GetVertexInstanceNormals();
+			TVertexInstanceAttributesRef<FVector3f> ITan = Attrs.GetVertexInstanceTangents();
+			TVertexInstanceAttributesRef<FVector2f> IUV = Attrs.GetVertexInstanceUVs();
+			IUV.SetNumChannels(1);
+
+			auto AddTube = [&](const FVector3f& Start, const FVector3f& End, float Radius, int32 Rings, int32 Segs,
+				TFunctionRef<UE::AnimationCore::FBoneWeights(int32)> WeightFn)
+			{
+				const FVector3f Axis = (End - Start).GetSafeNormal();
+				const FVector3f RefUp = (FMath::Abs(Axis.Z) < 0.9f) ? FVector3f(0.0f, 0.0f, 1.0f) : FVector3f(0.0f, 1.0f, 0.0f);
+				const FVector3f U = FVector3f::CrossProduct(RefUp, Axis).GetSafeNormal();
+				const FVector3f V = FVector3f::CrossProduct(Axis, U).GetSafeNormal();
+				TArray<FVertexID> Grid;
+				Grid.SetNum((Rings + 1) * Segs);
+				for (int32 r = 0; r <= Rings; ++r)
+				{
+					const float T = static_cast<float>(r) / static_cast<float>(Rings);
+					const FVector3f Center = FMath::Lerp(Start, End, T);
+					const UE::AnimationCore::FBoneWeights BW = WeightFn(r);
+					for (int32 s = 0; s < Segs; ++s)
+					{
+						const float Ang = (2.0f * PI * static_cast<float>(s)) / static_cast<float>(Segs);
+						const FVector3f Dir = U * FMath::Cos(Ang) + V * FMath::Sin(Ang);
+						const FVertexID VID = MD.CreateVertex();
+						VPos[VID] = Center + Dir * Radius;
+						VSW.Set(VID, BW);
+						Grid[r * Segs + s] = VID;
+					}
+				}
+				for (int32 r = 0; r < Rings; ++r)
+				{
+					for (int32 s = 0; s < Segs; ++s)
+					{
+						const int32 NextS = (s + 1) % Segs;
+						auto MkI = [&](FVertexID VID)
+						{
+							const FVertexInstanceID Inst = MD.CreateVertexInstance(VID);
+							const FVector3f P = VPos[VID];
+							const float T = FVector3f::DotProduct(P - Start, Axis);
+							const FVector3f N = (P - (Start + Axis * T)).GetSafeNormal();
+							INorm[Inst] = N;
+							ITan[Inst] = Axis;
+							IUV.Set(Inst, 0, FVector2f(0.5f, 0.5f));
+							return Inst;
+						};
+						// Outward-facing CW winding in UE left-handed coordinates (matches Cases 1-8 AddTube)
+						MD.CreateTriangle(PG, { MkI(Grid[r * Segs + s]), MkI(Grid[(r + 1) * Segs + NextS]), MkI(Grid[r * Segs + NextS]) });
+						MD.CreateTriangle(PG, { MkI(Grid[r * Segs + s]), MkI(Grid[(r + 1) * Segs + s]), MkI(Grid[(r + 1) * Segs + NextS]) });
+					}
+				}
+			};
+
+			// Wide 16 cm ribcage (within 5 cm of hanging LeftArm at X=21!) + Spine2/LeftArm proximal armpit blend
+			AddTube(FVector3f(0.0f, 0.0f, 95.0f), FVector3f(0.0f, 0.0f, 146.0f), 16.0f, 8, 16, [](int32 r) {
+				if (r <= 1) return UE::AnimationCore::FBoneWeights::Create({ UE::AnimationCore::FBoneWeight(0, 0.7f), UE::AnimationCore::FBoneWeight(13, 0.3f) }); // Hips + LeftUpperLeg hip bridge
+				if (r <= 4) return UE::AnimationCore::FBoneWeights::Create({ UE::AnimationCore::FBoneWeight(2, 1.0f) }); // Spine1
+				return UE::AnimationCore::FBoneWeights::Create({ UE::AnimationCore::FBoneWeight(3, 1.0f) });             // Spine2 (chest)
+			});
+			// Hanging left arm (with Spine2 + LeftArm proximal armpit ring 0) + lower_arm_l
+			AddTube(FVector3f(21.0f, 0.0f, 142.0f), FVector3f(23.0f, 0.0f, 114.0f), 4.0f, 4, 12, [](int32 r) {
+				if (r == 0) return UE::AnimationCore::FBoneWeights::Create({ UE::AnimationCore::FBoneWeight(6, 0.7f), UE::AnimationCore::FBoneWeight(3, 0.3f) }); // LeftArm + Spine2 armpit!
+				return UE::AnimationCore::FBoneWeights::Create({ UE::AnimationCore::FBoneWeight(6, 1.0f) });
+			});
+			AddTube(FVector3f(23.0f, 0.0f, 114.0f), FVector3f(24.0f, 0.0f, 90.0f), 3.5f, 4, 12, [](int32) {
+				return UE::AnimationCore::FBoneWeights::Create({ UE::AnimationCore::FBoneWeight(7, 1.0f) }); // lower_arm_l
+			});
+			// Hanging right arm + fore_arm_r (optional Spine2 leak!)
+			AddTube(FVector3f(-23.0f, 0.0f, 114.0f), FVector3f(-24.0f, 0.0f, 90.0f), 3.5f, 4, 12, [bInjectForeArmLeak](int32 r) {
+				if (bInjectForeArmLeak && r >= 2)
+				{
+					return UE::AnimationCore::FBoneWeights::Create({ UE::AnimationCore::FBoneWeight(11, 0.45f), UE::AnimationCore::FBoneWeight(3, 0.55f) });
+				}
+				return UE::AnimationCore::FBoneWeights::Create({ UE::AnimationCore::FBoneWeight(11, 1.0f) }); // fore_arm_r
+			});
+			// Thighs (LeftUpperLeg + special_thigh_r, with outer radius 9 cm sitting only 5 cm from hanging hand at X=24!)
+			AddTube(FVector3f(10.0f, 0.0f, 92.0f), FVector3f(10.0f, 0.0f, 52.0f), 9.0f, 6, 12, [](int32 r) {
+				if (r == 0) return UE::AnimationCore::FBoneWeights::Create({ UE::AnimationCore::FBoneWeight(13, 0.6f), UE::AnimationCore::FBoneWeight(15, 0.4f) }); // Crotch blend LeftUpperLeg + special_thigh_r
+				return UE::AnimationCore::FBoneWeights::Create({ UE::AnimationCore::FBoneWeight(13, 1.0f) });
+			});
+			AddTube(FVector3f(-10.0f, 0.0f, 92.0f), FVector3f(-10.0f, 0.0f, 52.0f), 9.0f, 6, 12, [](int32) {
+				return UE::AnimationCore::FBoneWeights::Create({ UE::AnimationCore::FBoneWeight(15, 1.0f) });
+			});
+
+			Mesh->CreateMeshDescription(0, MoveTemp(MD));
+			Mesh->CommitMeshDescription(0);
+			Mesh->Build();
+			FAssetCompilingManager::Get().FinishAllCompilation();
+			return Mesh;
+		};
+
+		TStrongObjectPtr<USkeletalMesh> CleanUnityMesh(BuildUnityArmsDownMesh(TEXT("ADO_SW_UnityClean"), false));
+		const FADOSkinWeightOpticsReport UnityCleanRep = Sub->AuditSkeletalSkinWeightsAndDeformationStages(CleanUnityMesh.Get());
+		TestTrue(FString::Printf(TEXT("Case 9a (Unity/underscore tight arms-down rig): passes (%s)"), *UnityCleanRep.SummaryLog), UnityCleanRep.bPassed);
+		TestEqual(TEXT("Case 9a: 0 false-positive spatial/region leaks"), UnityCleanRep.CrossRegionLeakVertexCount, 0);
+		TestTrue(TEXT("Case 9a: Stride ran on LeftUpperLeg + special_thigh_r"), UnityCleanRep.EvaluatedPoseNames.Contains(TEXT("Stride")));
+
+		TStrongObjectPtr<USkeletalMesh> BadUnityMesh(BuildUnityArmsDownMesh(TEXT("ADO_SW_UnityForeArmLeak"), true));
+		const FADOSkinWeightOpticsReport UnityBadRep = Sub->AuditSkeletalSkinWeightsAndDeformationStages(BadUnityMesh.Get());
+		TestFalse(TEXT("Case 9b (fore_arm_r <- Spine2 leak on underscore rig): fails"), UnityBadRep.bPassed);
+		TestEqual(TEXT("Case 9b: PrimaryDefectStage == STAGE_B_LBS_SKIN_WEIGHTS"), UnityBadRep.PrimaryDefectStage, FString(TEXT("STAGE_B_LBS_SKIN_WEIGHTS")));
+		TestTrue(TEXT("Case 9b: FailureCodes contains SKIN_WEIGHT_CROSS_REGION_LEAK"), UnityBadRep.FailureCodes.Contains(TEXT("SKIN_WEIGHT_CROSS_REGION_LEAK")));
+		if (TestTrue(TEXT("Case 9b: TopBonePairOffenders populated"), UnityBadRep.TopBonePairOffenders.Num() >= 1))
+		{
+			TestEqual(TEXT("Case 9b: HostBoneName == fore_arm_r"), UnityBadRep.TopBonePairOffenders[0].HostBoneName, FString(TEXT("fore_arm_r")));
+			TestEqual(TEXT("Case 9b: LeakedBoneName == Spine2"), UnityBadRep.TopBonePairOffenders[0].LeakedBoneName, FString(TEXT("Spine2")));
+		}
+	}
+
 	return true;
 }
 #endif // ADO_WITH_SKIN_WEIGHT_OPTICS

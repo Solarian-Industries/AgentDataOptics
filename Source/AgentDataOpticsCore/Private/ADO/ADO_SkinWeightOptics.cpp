@@ -192,6 +192,27 @@ namespace ADO_NS
 			return false;
 		}
 
+		static bool IsLowerArmBoneName(const FString& Low, const TArray<FString>& Tokens)
+		{
+			return HasAnyToken(Tokens, { TEXT("lowerarm"), TEXT("forearm"), TEXT("elbow") }) ||
+				Low.Contains(TEXT("lowerarm")) || Low.Contains(TEXT("forearm")) ||
+				(HasAnyToken(Tokens, { TEXT("arm") }) && HasAnyToken(Tokens, { TEXT("lower"), TEXT("fore") }));
+		}
+
+		static bool IsUpperLegBoneName(const FString& Low, const TArray<FString>& Tokens)
+		{
+			return HasAnyToken(Tokens, { TEXT("thigh"), TEXT("upleg"), TEXT("upperleg"), TEXT("femur") }) ||
+				Low.Contains(TEXT("thigh")) || Low.Contains(TEXT("upleg")) || Low.Contains(TEXT("upperleg")) ||
+				(HasAnyToken(Tokens, { TEXT("leg") }) && HasAnyToken(Tokens, { TEXT("upper"), TEXT("up") }));
+		}
+
+		static bool IsLowerLegBoneName(const FString& Low, const TArray<FString>& Tokens)
+		{
+			return HasAnyToken(Tokens, { TEXT("calf"), TEXT("shin"), TEXT("lowerleg"), TEXT("knee") }) ||
+				Low.Contains(TEXT("calf")) || Low.Contains(TEXT("shin")) || Low.Contains(TEXT("lowerleg")) ||
+				(HasAnyToken(Tokens, { TEXT("leg") }) && HasAnyToken(Tokens, { TEXT("lower"), TEXT("low") }));
+		}
+
 		static bool IsHelperOrCorrectiveBoneName(const FName BoneName)
 		{
 			const FString Low = BoneName.ToString().ToLower();
@@ -200,9 +221,9 @@ namespace ADO_NS
 				Low.StartsWith(TEXT("vb ")) || Low.StartsWith(TEXT("vb_")) ||
 				Low.Contains(TEXT("twist")) || Low.Contains(TEXT("corrective")) ||
 				Low.Contains(TEXT("bicep")) || Low.Contains(TEXT("tricep")) ||
-				Low.Contains(TEXT("pec")) || Low.Contains(TEXT("breast")) ||
+				Low.Contains(TEXT("breast")) ||
 				Low.Contains(TEXT("latissimus")) ||
-				HasAnyToken(Toks, { TEXT("vb"), TEXT("ik"), TEXT("twist"), TEXT("corrective"), TEXT("fwd"), TEXT("bck"), TEXT("in"), TEXT("out"), TEXT("bicep"), TEXT("tricep"), TEXT("pec"), TEXT("breast"), TEXT("latissimus"), TEXT("weapon"), TEXT("prop"), TEXT("target"), TEXT("slot") });
+				HasAnyToken(Toks, { TEXT("vb"), TEXT("ik"), TEXT("twist"), TEXT("corrective"), TEXT("fwd"), TEXT("bck"), TEXT("in"), TEXT("out"), TEXT("bicep"), TEXT("tricep"), TEXT("pec"), TEXT("pectoral"), TEXT("breast"), TEXT("latissimus"), TEXT("weapon"), TEXT("prop"), TEXT("target"), TEXT("slot") });
 		}
 
 		static EBodyRegion ClassifyBoneRegionByName(const FName BoneName)
@@ -246,9 +267,10 @@ namespace ADO_NS
 				return EBodyRegion::TorsoSpine;
 			}
 
-			// Lower arm, wrist, hand, fingers
-			if (HasAnyToken(Tokens, { TEXT("lowerarm"), TEXT("forearm"), TEXT("elbow"), TEXT("hand"), TEXT("wrist"), TEXT("thumb"), TEXT("index"), TEXT("middle"), TEXT("ring"), TEXT("pinky"), TEXT("finger"), TEXT("metacarpal"), TEXT("carpal"), TEXT("palm") }) ||
-				Low.Contains(TEXT("lowerarm")) || Low.Contains(TEXT("forearm")) || Low.Contains(TEXT("hand")) || Low.Contains(TEXT("wrist")))
+			// Lower arm, wrist, hand, fingers (supports camelCase & underscore names: lowerarm_l, lower_arm_l, fore_arm_l, LeftForeArm)
+			if (IsLowerArmBoneName(Low, Tokens) ||
+				HasAnyToken(Tokens, { TEXT("hand"), TEXT("wrist"), TEXT("thumb"), TEXT("index"), TEXT("middle"), TEXT("ring"), TEXT("pinky"), TEXT("finger"), TEXT("metacarpal"), TEXT("carpal"), TEXT("palm") }) ||
+				Low.Contains(TEXT("hand")) || Low.Contains(TEXT("wrist")))
 			{
 				if (Side < 0) return EBodyRegion::LeftLowerArmHand;
 				if (Side > 0) return EBodyRegion::RightLowerArmHand;
@@ -584,22 +606,22 @@ namespace ADO_NS
 				return Sk.Regions[b] == EBodyRegion::RightUpperArm;
 			});
 			Sk.LowerArmLIdx = PickPrimaryBone([&Sk](int32 b, const FString& L, const TArray<FString>& T) {
-				return Sk.Regions[b] == EBodyRegion::LeftLowerArmHand && (HasAnyToken(T, { TEXT("lowerarm"), TEXT("forearm"), TEXT("elbow") }) || L.Contains(TEXT("lowerarm")) || L.Contains(TEXT("forearm")));
+				return Sk.Regions[b] == EBodyRegion::LeftLowerArmHand && IsLowerArmBoneName(L, T);
 			});
 			Sk.LowerArmRIdx = PickPrimaryBone([&Sk](int32 b, const FString& L, const TArray<FString>& T) {
-				return Sk.Regions[b] == EBodyRegion::RightLowerArmHand && (HasAnyToken(T, { TEXT("lowerarm"), TEXT("forearm"), TEXT("elbow") }) || L.Contains(TEXT("lowerarm")) || L.Contains(TEXT("forearm")));
+				return Sk.Regions[b] == EBodyRegion::RightLowerArmHand && IsLowerArmBoneName(L, T);
 			});
 			Sk.ThighLIdx = PickPrimaryBone([&Sk](int32 b, const FString& L, const TArray<FString>& T) {
-				return Sk.Regions[b] == EBodyRegion::LeftLeg && (HasAnyToken(T, { TEXT("thigh"), TEXT("upleg"), TEXT("femur") }) || L.Contains(TEXT("thigh")) || L.Contains(TEXT("upleg")));
+				return Sk.Regions[b] == EBodyRegion::LeftLeg && IsUpperLegBoneName(L, T);
 			});
 			Sk.ThighRIdx = PickPrimaryBone([&Sk](int32 b, const FString& L, const TArray<FString>& T) {
-				return Sk.Regions[b] == EBodyRegion::RightLeg && (HasAnyToken(T, { TEXT("thigh"), TEXT("upleg"), TEXT("femur") }) || L.Contains(TEXT("thigh")) || L.Contains(TEXT("upleg")));
+				return Sk.Regions[b] == EBodyRegion::RightLeg && IsUpperLegBoneName(L, T);
 			});
 			Sk.CalfLIdx = PickPrimaryBone([&Sk](int32 b, const FString& L, const TArray<FString>& T) {
-				return Sk.Regions[b] == EBodyRegion::LeftLeg && (HasAnyToken(T, { TEXT("calf"), TEXT("shin"), TEXT("lowerleg"), TEXT("knee") }) || L.Contains(TEXT("calf")) || L.Contains(TEXT("shin")));
+				return Sk.Regions[b] == EBodyRegion::LeftLeg && IsLowerLegBoneName(L, T);
 			});
 			Sk.CalfRIdx = PickPrimaryBone([&Sk](int32 b, const FString& L, const TArray<FString>& T) {
-				return Sk.Regions[b] == EBodyRegion::RightLeg && (HasAnyToken(T, { TEXT("calf"), TEXT("shin"), TEXT("lowerleg"), TEXT("knee") }) || L.Contains(TEXT("calf")) || L.Contains(TEXT("shin")));
+				return Sk.Regions[b] == EBodyRegion::RightLeg && IsLowerLegBoneName(L, T);
 			});
 
 			// Derive CharUp, CharLeft, CharFwd directly from bind-pose skeleton landmarks (zero hardcoded world axes).
@@ -811,8 +833,7 @@ namespace ADO_NS
 					}
 					const FString LegLow = Sk.BoneNames[LegBone].ToString().ToLower();
 					const TArray<FString> LegToks = TokenizeBoneName(Sk.BoneNames[LegBone]);
-					const bool bIsThighBone = HasAnyToken(LegToks, { TEXT("thigh"), TEXT("upleg"), TEXT("femur") }) ||
-						LegLow.Contains(TEXT("thigh")) || LegLow.Contains(TEXT("upleg"));
+					const bool bIsThighBone = IsUpperLegBoneName(LegLow, LegToks);
 					if (!bIsThighBone)
 					{
 						return true;
@@ -2342,7 +2363,9 @@ namespace ADO_NS
 		TArray<FColor> LeakVertHighlight;
 		LeakVertHighlight.Init(FColor(0, 0, 0, 0), Mesh.RestPositions.Num());
 
-		// Collect structural limb bone indices for 3D bone-capsule spatial host checks (catches even 100%-overwritten cuff/bicep verts!).
+		// Collect structural limb bone indices AND measure each bone's own rest-pose P75/P90 surface radius from the
+		// mesh itself so 3D bone-capsule spatial host checks never false-flag clean torso/thigh surfaces near lowered
+		// arms/hands in tight A-poses while still catching 100%-overwritten limb vertices!
 		TArray<int32> StructuralLimbBones;
 		for (int32 b = 0; b < Sk.NumBones; ++b)
 		{
@@ -2353,6 +2376,44 @@ namespace ADO_NS
 				R == EBodyRegion::LeftLeg || R == EBodyRegion::RightLeg)
 			{
 				StructuralLimbBones.Add(b);
+			}
+		}
+
+		TArray<TArray<float>> BoneVertDists;
+		BoneVertDists.SetNum(Sk.NumBones);
+		for (int32 v = 0; v < Mesh.RestPositions.Num(); ++v)
+		{
+			if (!Mesh.ValidVertexMask[v] || Mesh.Influences[v].Num() == 0)
+			{
+				continue;
+			}
+			const FVector3f& RP = Mesh.RestPositions[v];
+			if (RP.ContainsNaN() || RP.GetAbsMax() >= 1.0e5f)
+			{
+				continue;
+			}
+			const int32 DomB = Mesh.Influences[v][0].BoneIndex;
+			if (BoneVertDists.IsValidIndex(DomB))
+			{
+				const float Dist = FMath::Sqrt(PointToSegmentDistSq(RP, Sk.SegHead[DomB], Sk.SegTail[DomB]));
+				if (FMath::IsFinite(Dist))
+				{
+					BoneVertDists[DomB].Add(Dist);
+				}
+			}
+		}
+		TArray<float> BoneP75RadiusCm;
+		TArray<float> BoneP90RadiusCm;
+		BoneP75RadiusCm.Init(0.0f, Sk.NumBones);
+		BoneP90RadiusCm.Init(0.0f, Sk.NumBones);
+		for (int32 b = 0; b < Sk.NumBones; ++b)
+		{
+			if (BoneVertDists[b].Num() >= 8)
+			{
+				BoneVertDists[b].Sort();
+				const int32 N = BoneVertDists[b].Num();
+				BoneP75RadiusCm[b] = BoneVertDists[b][FMath::Clamp((N * 3) / 4, 0, N - 1)];
+				BoneP90RadiusCm[b] = BoneVertDists[b][FMath::Clamp((N * 9) / 10, 0, N - 1)];
 			}
 		}
 
@@ -2444,8 +2505,22 @@ namespace ADO_NS
 				{
 					const float LimbDist = FMath::Sqrt(BestLimbDistSq);
 					const float DomDist = FMath::Sqrt(PointToSegmentDistSq(Pos, Sk.SegHead[DomBone], Sk.SegTail[DomBone]));
-					const float LimbMaxRadius = FMath::Max(Sk.SegLenCm[BestLimbBone] * 0.42f, 4.0f);
-					if (LimbDist <= LimbMaxRadius && LimbDist < DomDist * 0.42f)
+					const float MinScaleFloorCm = FMath::Max(Sk.CharacterHeightCm * 0.018f, 1.5f);
+					float LimbMaxRadius = FMath::Max(
+						FMath::Min(Sk.SegLenCm[BestLimbBone] * 0.30f, Sk.CharacterHeightCm * 0.065f),
+						MinScaleFloorCm);
+					if (BoneP90RadiusCm[BestLimbBone] > 0.0f)
+					{
+						LimbMaxRadius = FMath::Min(LimbMaxRadius, FMath::Max(BoneP90RadiusCm[BestLimbBone] * 1.25f, MinScaleFloorCm));
+					}
+					// Require the vertex to sit genuinely OUTSIDE its dominant bone's measured surface envelope
+					// (capped by a scale-relative sanity bound so a standalone 100%-overwritten limb still triggers),
+					// preventing clean arms-down ribcage/outer-thigh surfaces from ever false-triggering!
+					const float DomSanityCapCm = Sk.CharacterHeightCm * 0.16f;
+					const float DomExpectedRadius = (BoneP75RadiusCm[DomBone] > 0.0f)
+						? FMath::Min(BoneP75RadiusCm[DomBone], DomSanityCapCm)
+						: (Sk.CharacterHeightCm * 0.08f);
+					if (LimbDist <= LimbMaxRadius && DomDist > DomExpectedRadius * 1.35f && LimbDist < DomDist * 0.35f)
 					{
 						const uint64 PairKey = (static_cast<uint64>(static_cast<uint32>(BestLimbBone)) << 32) | static_cast<uint64>(static_cast<uint32>(DomBone));
 						FOffenderAccum& Acc = OffenderMap.FindOrAdd(PairKey);
@@ -2490,9 +2565,27 @@ namespace ADO_NS
 					{
 						const int32 OldNum = LiveRefToLocals.Num();
 						LiveRefToLocals.SetNum(Sk.NumBones);
+						const USkinnedMeshComponent* LeaderComp = SkinnedComp->LeaderPoseComponent.Get();
+						const TArray<int32>& LeaderBoneMap = SkinnedComp->GetLeaderBoneMap();
+						const bool bUseLeader = (LeaderComp != nullptr && LeaderBoneMap.Num() == Sk.NumBones);
+						const TArray<FTransform>& LiveCompCS = bUseLeader
+							? LeaderComp->GetComponentSpaceTransforms()
+							: SkinnedComp->GetComponentSpaceTransforms();
 						for (int32 vb = OldNum; vb < Sk.NumBones; ++vb)
 						{
-							LiveRefToLocals[vb] = FMatrix44f::Identity;
+							const int32 SrcIdx = bUseLeader ? LeaderBoneMap[vb] : vb;
+							if (LiveCompCS.IsValidIndex(SrcIdx))
+							{
+								LiveRefToLocals[vb] = Sk.RefBasesInv[vb] * FMatrix44f(LiveCompCS[SrcIdx].ToMatrixWithScale());
+							}
+							else if (Sk.ParentIndices.IsValidIndex(vb) && Sk.ParentIndices[vb] != INDEX_NONE && Sk.ParentIndices[vb] < vb)
+							{
+								LiveRefToLocals[vb] = LiveRefToLocals[Sk.ParentIndices[vb]];
+							}
+							else
+							{
+								LiveRefToLocals[vb] = FMatrix44f::Identity;
+							}
 						}
 					}
 					bHasLiveComponentRefToLocals = true;
