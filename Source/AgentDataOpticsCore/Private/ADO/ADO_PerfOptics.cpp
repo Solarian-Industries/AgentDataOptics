@@ -1,0 +1,3731 @@
+// Copyright 2026 Solarian Industries LLC. All Rights Reserved.
+// Pure-C++ Frame Performance & Frame-Drop Data Optics implementation (ZERO UHT macros).
+
+#include "ADO/ADO_PerfOptics.h"
+
+#if ADO_WITH_PERF_OPTICS
+
+#include "ADO/ADO_PngStrip.h"
+#include "ADO/ADO_RhiGuards.h"
+
+#include "Animation/MeshDeformer.h"
+#include "Animation/MeshDeformerInstance.h"
+#include "Components/DynamicMeshComponent.h"
+#include "Components/LightComponent.h"
+#include "Components/MeshComponent.h"
+#include "Components/PrimitiveComponent.h"
+#include "Components/SceneCaptureComponent2D.h"
+#include "Components/SkeletalMeshComponent.h"
+#include "Components/SkinnedMeshComponent.h"
+#include "Components/StaticMeshComponent.h"
+#include "ContentStreaming.h"
+#include "ConvexVolume.h"
+#include "Dom/JsonObject.h"
+#include "Dom/JsonValue.h"
+#include "DynamicRHI.h"
+#include "Engine/Engine.h"
+#include "Engine/GameViewportClient.h"
+#include "Engine/SkeletalMesh.h"
+#include "Engine/SkinnedAsset.h"
+#include "Engine/TextureRenderTarget2D.h"
+#include "Engine/World.h"
+#include "EngineUtils.h"
+#include "GPUProfiler.h"
+#include "GameFramework/PlayerController.h"
+#include "HAL/FileManager.h"
+#include "HAL/IConsoleManager.h"
+#include "HAL/PlatformProcess.h"
+#include "HAL/PlatformTime.h"
+#include "Misc/App.h"
+#include "Misc/CoreDelegates.h"
+#include "Misc/FileHelper.h"
+#include "Misc/Paths.h"
+#include "Misc/ScopeExit.h"
+#include "RHI.h"
+#include "RHICommandList.h"
+#include "RHIGlobals.h"
+#include "RHIStats.h"
+#include "Rendering/SkeletalMeshLODRenderData.h"
+#include "Rendering/SkeletalMeshRenderData.h"
+#include "RenderingThread.h"
+#include "SceneInterface.h"
+#include "SceneTypes.h"
+#include "Serialization/JsonReader.h"
+#include "Serialization/JsonSerializer.h"
+#include "Serialization/JsonWriter.h"
+#include "ShaderPipelineCache.h"
+#include "ShowFlags.h"
+#include "UObject/StrongObjectPtr.h"
+#include "UObject/UnrealType.h"
+#include "UnrealClient.h"
+
+#if WITH_EDITOR
+#include "Editor.h"
+#include "Editor/EditorPerformanceSettings.h"
+#include "EditorViewportClient.h"
+#include "LevelEditorViewport.h"
+#endif
+
+#include <atomic>
+
+namespace ADO_NS
+{
+	namespace PerfOpticsInternal
+	{
+		static int32 GetCVarIntOrDefault(const TCHAR* Name, int32 DefaultVal)
+		{
+			if (const IConsoleVariable* Var = IConsoleManager::Get().FindConsoleVariable(Name))
+			{
+				return Var->GetInt();
+			}
+			return DefaultVal;
+		}
+
+		static float GetCVarFloatOrDefault(const TCHAR* Name, float DefaultVal)
+		{
+			if (const IConsoleVariable* Var = IConsoleManager::Get().FindConsoleVariable(Name))
+			{
+				return Var->GetFloat();
+			}
+			return DefaultVal;
+		}
+
+		static float ComputePercentile(TArray<float> Values, float Percentile01)
+		{
+			if (Values.Num() == 0)
+			{
+				return 0.0f;
+			}
+			Values.Sort();
+			const float ClampedP = FMath::Clamp(Percentile01, 0.0f, 1.0f);
+			const float ExactIdx = ClampedP * static_cast<float>(Values.Num() - 1);
+			const int32 Lo = FMath::Clamp(FMath::FloorToInt(ExactIdx), 0, Values.Num() - 1);
+			const int32 Hi = FMath::Clamp(FMath::CeilToInt(ExactIdx), 0, Values.Num() - 1);
+			const float Alpha = ExactIdx - static_cast<float>(Lo);
+			return FMath::Lerp(Values[Lo], Values[Hi], Alpha);
+		}
+
+		static float ComputeMean(const TArray<float>& Values)
+		{
+			if (Values.Num() == 0)
+			{
+				return 0.0f;
+			}
+			double Sum = 0.0;
+			for (float V : Values)
+			{
+				Sum += static_cast<double>(V);
+			}
+			return static_cast<float>(Sum / static_cast<double>(Values.Num()));
+		}
+
+		static void AddUniqueFailureCode(FPerfOpticsReport& Report, const TCHAR* Code)
+		{
+			const FString CodeStr(Code);
+			if (!Report.FailureCodes.Contains(CodeStr))
+			{
+				Report.FailureCodes.Add(CodeStr);
+			}
+		}
+
+		static bool IsGroomComponentByClassName(const UPrimitiveComponent* Comp)
+		{
+			if (!Comp)
+			{
+				return false;
+			}
+			for (const UClass* Cls = Comp->GetClass(); Cls != nullptr; Cls = Cls->GetSuperClass())
+			{
+				if (Cls->GetFName() == FName(TEXT("GroomComponent")))
+				{
+					return true;
+				}
+			}
+			return false;
+		}
+
+		static bool IsNiagaraComponentByClassName(const UPrimitiveComponent* Comp)
+		{
+			if (!Comp)
+			{
+				return false;
+			}
+			for (const UClass* Cls = Comp->GetClass(); Cls != nullptr; Cls = Cls->GetSuperClass())
+			{
+				if (Cls->GetFName() == FName(TEXT("NiagaraComponent")))
+				{
+					return true;
+				}
+			}
+			return false;
+		}
+
+		static bool IsActorVisibleInMode(const AActor* Act, bool bIsPieOrGameWorld)
+		{
+			if (!IsValid(Act))
+			{
+				return false;
+			}
+			if (bIsPieOrGameWorld)
+			{
+				return !Act->IsHidden();
+			}
+#if WITH_EDITOR
+			if (Act->IsTemporarilyHiddenInEditor())
+			{
+				return false;
+			}
+#endif
+			return !Act->IsHidden();
+		}
+
+		static bool IsPrimitiveVisibleInMode(const UPrimitiveComponent* Prim, bool bIsPieOrGameWorld)
+		{
+			if (!IsValid(Prim) || !Prim->IsRegistered() || !Prim->IsVisible())
+			{
+				return false;
+			}
+			if (bIsPieOrGameWorld && Prim->bHiddenInGame)
+			{
+				return false;
+			}
+			return true;
+		}
+
+		static bool IsValidRenderableMeshComponent(UPrimitiveComponent* Prim)
+		{
+			if (const UStaticMeshComponent* SM = Cast<UStaticMeshComponent>(Prim))
+			{
+				return SM->GetStaticMesh() != nullptr;
+			}
+			if (const USkinnedMeshComponent* Sk = Cast<USkinnedMeshComponent>(Prim))
+			{
+				return Sk->GetSkinnedAsset() != nullptr;
+			}
+			if (UDynamicMeshComponent* DM = Cast<UDynamicMeshComponent>(Prim))
+			{
+				return DM->GetDynamicMesh() != nullptr;
+			}
+			return false;
+		}
+
+		static bool InvokeZeroArgBoolUFunction(UObject* Obj, const TCHAR* FuncName, bool& OutResult)
+		{
+			if (!IsValid(Obj))
+			{
+				return false;
+			}
+			UFunction* Func = Obj->FindFunction(FName(FuncName));
+			if (!Func || Func->ParmsSize == 0)
+			{
+				return false;
+			}
+			if (FBoolProperty* RetProp = CastField<FBoolProperty>(Func->GetReturnProperty()))
+			{
+				TArray<uint8> Parms;
+				Parms.SetNumZeroed(Func->ParmsSize);
+				Obj->ProcessEvent(Func, Parms.GetData());
+				OutResult = RetProp->GetPropertyValue_InContainer(Parms.GetData());
+				return true;
+			}
+			return false;
+		}
+
+		static bool InvokeZeroArgVoidUFunction(UObject* Obj, const TCHAR* FuncName)
+		{
+			if (!IsValid(Obj))
+			{
+				return false;
+			}
+			UFunction* Func = Obj->FindFunction(FName(FuncName));
+			if (!Func)
+			{
+				return false;
+			}
+			TArray<uint8> Parms;
+			if (Func->ParmsSize > 0)
+			{
+				Parms.SetNumZeroed(Func->ParmsSize);
+			}
+			Obj->ProcessEvent(Func, Parms.Num() > 0 ? Parms.GetData() : nullptr);
+			return true;
+		}
+
+		static bool InvokeOneBoolArgVoidUFunction(UObject* Obj, const TCHAR* FuncName, bool bArg)
+		{
+			if (!IsValid(Obj))
+			{
+				return false;
+			}
+			UFunction* Func = Obj->FindFunction(FName(FuncName));
+			if (!Func || Func->ParmsSize == 0)
+			{
+				return false;
+			}
+			TArray<uint8> Parms;
+			Parms.SetNumZeroed(Func->ParmsSize);
+			bool bFoundParam = false;
+			for (TFieldIterator<FProperty> It(Func); It; ++It)
+			{
+				if (It->HasAnyPropertyFlags(CPF_Parm) && !It->HasAnyPropertyFlags(CPF_ReturnParm))
+				{
+					if (FBoolProperty* BoolProp = CastField<FBoolProperty>(*It))
+					{
+						BoolProp->SetPropertyValue_InContainer(Parms.GetData(), bArg);
+						bFoundParam = true;
+						break;
+					}
+				}
+			}
+			if (!bFoundParam)
+			{
+				return false;
+			}
+			Obj->ProcessEvent(Func, Parms.GetData());
+			return true;
+		}
+
+		static bool IsActiveClothComponent(const UPrimitiveComponent* Prim, bool bIsPieOrGameWorld)
+		{
+			if (!IsPrimitiveVisibleInMode(Prim, bIsPieOrGameWorld))
+			{
+				return false;
+			}
+			if (IsChaosClothComponent(Prim))
+			{
+				bool bSuspended = false;
+				if (InvokeZeroArgBoolUFunction(const_cast<UPrimitiveComponent*>(Prim), TEXT("IsSimulationSuspended"), bSuspended) && bSuspended)
+				{
+					return false;
+				}
+				return true;
+			}
+			if (const USkeletalMeshComponent* Skel = Cast<USkeletalMeshComponent>(Prim))
+			{
+				if (!Skel->bDisableClothSimulation && !Skel->IsClothingSimulationSuspended() &&
+					Skel->GetClothingSimulationInstances().Num() > 0)
+				{
+					return true;
+				}
+			}
+			return false;
+		}
+
+		static int32 GetSkinnedMeshLod0VertexCount(const USkinnedMeshComponent* Skinned)
+		{
+			if (!Skinned)
+			{
+				return 0;
+			}
+			if (const FSkeletalMeshRenderData* RD = Skinned->GetSkeletalMeshRenderData())
+			{
+				const int32 ActiveLod = FMath::Clamp(Skinned->GetPredictedLODLevel(), 0, FMath::Max(RD->LODRenderData.Num() - 1, 0));
+				if (RD->LODRenderData.IsValidIndex(ActiveLod))
+				{
+					return static_cast<int32>(RD->LODRenderData[ActiveLod].StaticVertexBuffers.PositionVertexBuffer.GetNumVertices());
+				}
+			}
+			return 0;
+		}
+
+		static bool HasValidActiveMeshDeformer(const USkinnedMeshComponent* Skinned, bool bIsPieOrGameWorld)
+		{
+			if (!IsPrimitiveVisibleInMode(Skinned, bIsPieOrGameWorld))
+			{
+				return false;
+			}
+			return Skinned->HasMeshDeformer() || (Skinned->GetMeshDeformerInstance() != nullptr);
+		}
+
+		struct FResolvedCameraAndViewport
+		{
+			FString ExecutionMode = TEXT("HeadlessOffscreen");
+			FVector CamLoc = FVector(-400.0, 0.0, 160.0);
+			FRotator CamRot = FRotator(-10.0, 0.0, 0.0);
+			float FovDeg = 60.0f;
+			FIntPoint ViewportResolution = FIntPoint(1280, 720);
+			TWeakObjectPtr<UGameViewportClient> WeakGameViewport;
+#if WITH_EDITOR
+			FLevelEditorViewportClient* EditorViewportClient = nullptr;
+#endif
+			bool bIsPieWorld = false;
+
+			FViewport* ResolveLiveViewport() const
+			{
+				if (UGameViewportClient* GVC = WeakGameViewport.Get())
+				{
+					if (GVC->Viewport && GVC->Viewport->GetSizeXY().X > 0 && GVC->Viewport->GetSizeXY().Y > 0)
+					{
+						return GVC->Viewport;
+					}
+				}
+#if WITH_EDITOR
+				if (EditorViewportClient != nullptr && GEditor != nullptr)
+				{
+					if (GEditor->GetLevelViewportClients().Contains(EditorViewportClient) &&
+						EditorViewportClient->Viewport &&
+						EditorViewportClient->Viewport->GetSizeXY().X > 0 &&
+						EditorViewportClient->Viewport->GetSizeXY().Y > 0)
+					{
+						return EditorViewportClient->Viewport;
+					}
+				}
+#endif
+				return nullptr;
+			}
+		};
+
+		static FBox ComputeWorldVisibleMeshBounds(UWorld* World, bool bIsPieOrGameWorld)
+		{
+			FBox Bounds(ForceInit);
+			if (!World)
+			{
+				return Bounds;
+			}
+			for (TActorIterator<AActor> It(World); It; ++It)
+			{
+				AActor* Act = *It;
+				if (!IsActorVisibleInMode(Act, bIsPieOrGameWorld))
+				{
+					continue;
+				}
+				TInlineComponentArray<UPrimitiveComponent*> Prims(Act);
+				for (UPrimitiveComponent* Prim : Prims)
+				{
+					if (!IsPrimitiveVisibleInMode(Prim, bIsPieOrGameWorld) || !IsValidRenderableMeshComponent(Prim))
+					{
+						continue;
+					}
+					const FBox CompBox = Prim->Bounds.GetBox();
+					if (CompBox.IsValid && CompBox.GetExtent().GetMax() > 1.0 && CompBox.GetExtent().GetMax() < 25000.0)
+					{
+						Bounds += CompBox;
+					}
+				}
+			}
+			return Bounds;
+		}
+
+		static FResolvedCameraAndViewport ResolveExecutionContext(UWorld* World, const FPerfOpticsConfig& Config, bool bHardwareRhi)
+		{
+			FResolvedCameraAndViewport Out;
+			Out.FovDeg = FMath::Clamp(Config.CameraFovDeg, 15.0f, 120.0f);
+			Out.bIsPieWorld = (World != nullptr) && (World->IsPlayInEditor() || World->IsGameWorld());
+
+			bool bGotCamera = false;
+			if (!bHardwareRhi)
+			{
+				Out.ExecutionMode = TEXT("NullRHI");
+			}
+			else if (Out.bIsPieWorld)
+			{
+				UGameViewportClient* GVC = World->GetGameViewport();
+				FViewport* GameVP = GVC ? GVC->Viewport : nullptr;
+				if (GameVP && GameVP->GetSizeXY().X > 0 && GameVP->GetSizeXY().Y > 0)
+				{
+					Out.ExecutionMode = TEXT("PIE");
+					Out.WeakGameViewport = GVC;
+					Out.ViewportResolution = GameVP->GetSizeXY();
+				}
+				else
+				{
+					Out.ExecutionMode = TEXT("HeadlessOffscreen");
+				}
+
+				// In live PIE, the player camera drives GameViewport rendering; prefer the live player viewpoint
+				// over explicit camera overrides unless PIE has no active viewport (headless offscreen).
+				if (Out.WeakGameViewport.IsValid())
+				{
+					if (APlayerController* PC = World->GetFirstPlayerController())
+					{
+						FVector PlayerLoc = FVector::ZeroVector;
+						FRotator PlayerRot = FRotator::ZeroRotator;
+						PC->GetPlayerViewPoint(PlayerLoc, PlayerRot);
+						Out.CamLoc = PlayerLoc;
+						Out.CamRot = PlayerRot;
+						if (PC->PlayerCameraManager && PC->PlayerCameraManager->GetFOVAngle() > 5.0f)
+						{
+							Out.FovDeg = FMath::Clamp(PC->PlayerCameraManager->GetFOVAngle(), 15.0f, 120.0f);
+						}
+						bGotCamera = true;
+					}
+				}
+			}
+			else
+			{
+#if WITH_EDITOR
+				if (GEditor && !IsRunningCommandlet())
+				{
+					FLevelEditorViewportClient* BestClient = nullptr;
+					for (FLevelEditorViewportClient* Client : GEditor->GetLevelViewportClients())
+					{
+						if (!Client || Client->GetWorld() != World)
+						{
+							continue;
+						}
+						if (Client->IsPerspective() && Client->Viewport &&
+							Client->Viewport->GetSizeXY().X > 0 && Client->Viewport->GetSizeXY().Y > 0)
+						{
+							BestClient = Client;
+							if (Client == GCurrentLevelEditingViewportClient)
+							{
+								break;
+							}
+						}
+					}
+					if (BestClient && BestClient->Viewport)
+					{
+						Out.ExecutionMode = TEXT("EditorViewport");
+						Out.EditorViewportClient = BestClient;
+						Out.ViewportResolution = BestClient->Viewport->GetSizeXY();
+						if (!Config.bHasExplicitCamera)
+						{
+							Out.CamLoc = BestClient->GetViewLocation();
+							Out.CamRot = BestClient->GetViewRotation();
+							if (BestClient->ViewFOV > 5.0f)
+							{
+								Out.FovDeg = FMath::Clamp(BestClient->ViewFOV, 15.0f, 120.0f);
+							}
+							bGotCamera = true;
+						}
+					}
+				}
+#endif
+				if (Out.ResolveLiveViewport() == nullptr)
+				{
+					Out.ExecutionMode = TEXT("HeadlessOffscreen");
+				}
+			}
+
+			if (!bGotCamera && Config.bHasExplicitCamera)
+			{
+				Out.CamLoc = Config.CameraLocation;
+				Out.CamRot = Config.CameraRotation;
+				bGotCamera = true;
+			}
+
+			if (!bGotCamera)
+			{
+				const FBox SceneBounds = ComputeWorldVisibleMeshBounds(World, Out.bIsPieWorld);
+				if (SceneBounds.IsValid)
+				{
+					const FVector Center = SceneBounds.GetCenter();
+					const double Radius = FMath::Clamp(SceneBounds.GetExtent().Size(), 50.0, 4000.0);
+					const double HalfFovRad = FMath::DegreesToRadians(FMath::Clamp(Out.FovDeg * 0.5, 10.0, 60.0));
+					const double Dist = FMath::Max(Radius / FMath::Tan(HalfFovRad) * 1.25, 180.0);
+					Out.CamLoc = Center + FVector(-Dist * 0.92, -Dist * 0.25, Dist * 0.28);
+					Out.CamRot = (Center - Out.CamLoc).Rotation();
+				}
+			}
+
+			if (Out.ViewportResolution.X <= 0 || Out.ViewportResolution.Y <= 0)
+			{
+				Out.ViewportResolution = FIntPoint(1280, 720);
+			}
+			return Out;
+		}
+
+		static FConvexVolume BuildCameraFrustum(const FVector& CamLoc, const FRotator& CamRot, float FovDeg, float AspectRatio)
+		{
+			const FMatrix ViewRotationMatrix = FInverseRotationMatrix(CamRot) * FMatrix(
+				FPlane(0, 0, 1, 0),
+				FPlane(1, 0, 0, 0),
+				FPlane(0, 1, 0, 0),
+				FPlane(0, 0, 0, 1));
+			const FMatrix ViewMatrix = FTranslationMatrix(-CamLoc) * ViewRotationMatrix;
+			const float HalfFovRad = FMath::DegreesToRadians(FMath::Clamp(FovDeg * 0.5f, 5.0f, 85.0f));
+			const float SafeAspect = FMath::Clamp(AspectRatio, 0.25f, 8.0f);
+			// UE reverse-Z perspective projection matrix (near plane GNearClippingPlane, infinite far plane).
+			// Matches UE 5.9 SceneView.cpp:819: bUseNearPlane=false because GetFrustumFarPlane extracts the reverse-Z near plane.
+			const FMatrix ProjMatrix = FReversedZPerspectiveMatrix(HalfFovRad, SafeAspect, 1.0f, GNearClippingPlane);
+			FConvexVolume Frustum;
+			GetViewFrustumBounds(Frustum, ViewMatrix * ProjMatrix, /*bUseNearPlane=*/false);
+			return Frustum;
+		}
+
+		static bool IsBoundsInsideFrustum(const FConvexVolume& Frustum, const FBoxSphereBounds& Bounds)
+		{
+			return Frustum.IntersectBox(Bounds.Origin, Bounds.BoxExtent);
+		}
+
+		struct FSceneActiveInventory
+		{
+			int32 TotalVisibleMeshComponents = 0;
+			int32 ActiveMeshDeformerCount = 0;
+			int32 ActiveMeshDeformerVertices = 0;
+			int32 OffscreenActiveDeformerCount = 0;
+			int32 OffscreenActiveDeformerVertices = 0;
+			int32 OffscreenActiveClothCount = 0;
+			int32 OffscreenActiveGroomCount = 0;
+			int32 OffscreenActiveVfxCount = 0;
+			int32 OffscreenActiveShadowLightCount = 0;
+			TArray<FString> OffscreenActiveActorNames;
+
+			TArray<TWeakObjectPtr<UPrimitiveComponent>> OutOfFrustumPrimitives;
+			TArray<TWeakObjectPtr<ULightComponent>> OutOfFrustumShadowLights;
+			TArray<TWeakObjectPtr<USkinnedMeshComponent>> MeshDeformerComponents;
+			TArray<TWeakObjectPtr<UPrimitiveComponent>> ClothComponents;
+			TArray<TWeakObjectPtr<UPrimitiveComponent>> GroomComponents;
+			TArray<TWeakObjectPtr<UPrimitiveComponent>> NiagaraComponents;
+			TArray<TWeakObjectPtr<ULightComponent>> DynamicShadowLightComponents;
+		};
+
+		static FSceneActiveInventory CollectSceneActiveInventory(UWorld* World, const FConvexVolume& CameraFrustum, bool bIsPieOrGameWorld)
+		{
+			FSceneActiveInventory Inv;
+			if (!World)
+			{
+				return Inv;
+			}
+
+			TSet<FString> SeenOffscreenActors;
+			auto RecordOffscreenActor = [&Inv, &SeenOffscreenActors](const AActor* Act)
+			{
+				if (!Act)
+				{
+					return;
+				}
+#if WITH_EDITOR
+				const FString Label = Act->GetActorLabel();
+				const FString Name = Label.IsEmpty() ? Act->GetName() : Label;
+#else
+				const FString Name = Act->GetName();
+#endif
+				if (!SeenOffscreenActors.Contains(Name))
+				{
+					SeenOffscreenActors.Add(Name);
+					Inv.OffscreenActiveActorNames.Add(Name);
+				}
+			};
+
+			for (TActorIterator<AActor> It(World); It; ++It)
+			{
+				AActor* Act = *It;
+				if (!IsActorVisibleInMode(Act, bIsPieOrGameWorld))
+				{
+					continue;
+				}
+
+				TInlineComponentArray<UPrimitiveComponent*> Prims(Act);
+				for (UPrimitiveComponent* Prim : Prims)
+				{
+					if (!IsPrimitiveVisibleInMode(Prim, bIsPieOrGameWorld))
+					{
+						continue;
+					}
+
+					const bool bInFrustum = IsBoundsInsideFrustum(CameraFrustum, Prim->Bounds);
+					const bool bIsGroom = IsGroomComponentByClassName(Prim);
+					const bool bIsNiagara = IsNiagaraComponentByClassName(Prim);
+					const bool bIsCloth = IsActiveClothComponent(Prim, bIsPieOrGameWorld);
+					USkinnedMeshComponent* Skinned = Cast<USkinnedMeshComponent>(Prim);
+					const bool bHasDeformer = HasValidActiveMeshDeformer(Skinned, bIsPieOrGameWorld);
+
+					if (IsValidRenderableMeshComponent(Prim) && !bIsGroom && !bIsNiagara)
+					{
+						++Inv.TotalVisibleMeshComponents;
+					}
+
+					if (bHasDeformer && Skinned)
+					{
+						const int32 Verts = GetSkinnedMeshLod0VertexCount(Skinned);
+						++Inv.ActiveMeshDeformerCount;
+						Inv.ActiveMeshDeformerVertices += Verts;
+						Inv.MeshDeformerComponents.Add(Skinned);
+						if (!bInFrustum)
+						{
+							++Inv.OffscreenActiveDeformerCount;
+							Inv.OffscreenActiveDeformerVertices += Verts;
+							Inv.OutOfFrustumPrimitives.Add(Prim);
+							RecordOffscreenActor(Act);
+						}
+					}
+
+					if (bIsCloth)
+					{
+						Inv.ClothComponents.Add(Prim);
+						if (!bInFrustum)
+						{
+							++Inv.OffscreenActiveClothCount;
+							Inv.OutOfFrustumPrimitives.AddUnique(Prim);
+							RecordOffscreenActor(Act);
+						}
+					}
+
+					if (bIsGroom)
+					{
+						Inv.GroomComponents.Add(Prim);
+						if (!bInFrustum)
+						{
+							++Inv.OffscreenActiveGroomCount;
+							Inv.OutOfFrustumPrimitives.AddUnique(Prim);
+							RecordOffscreenActor(Act);
+						}
+					}
+
+					if (bIsNiagara && Prim->IsActive())
+					{
+						Inv.NiagaraComponents.Add(Prim);
+						if (!bInFrustum)
+						{
+							++Inv.OffscreenActiveVfxCount;
+							Inv.OutOfFrustumPrimitives.AddUnique(Prim);
+							RecordOffscreenActor(Act);
+						}
+					}
+				}
+
+				TInlineComponentArray<ULightComponent*> Lights(Act);
+				for (ULightComponent* Light : Lights)
+				{
+					if (!IsValid(Light) || !Light->IsRegistered() || !Light->IsVisible() || !Light->bAffectsWorld)
+					{
+						continue;
+					}
+					if (bIsPieOrGameWorld && Light->bHiddenInGame)
+					{
+						continue;
+					}
+					if (Light->Mobility == EComponentMobility::Static)
+					{
+						continue;
+					}
+					if (!Light->CastShadows || !Light->CastDynamicShadows)
+					{
+						continue;
+					}
+
+					Inv.DynamicShadowLightComponents.Add(Light);
+
+					// Directional lights have global influence; local lights expose their attenuation sphere via GetBoundingSphere().
+					const bool bIsLocalLight = (Light->GetLightType() != LightType_Directional);
+					if (bIsLocalLight)
+					{
+						const FSphere LightSphere = Light->GetBoundingSphere();
+						if (LightSphere.W > 1.0 && LightSphere.W < 1.0e7 &&
+							!CameraFrustum.IntersectSphere(LightSphere.Center, static_cast<float>(LightSphere.W)))
+						{
+							++Inv.OffscreenActiveShadowLightCount;
+							Inv.OutOfFrustumShadowLights.Add(Light);
+							RecordOffscreenActor(Act);
+						}
+					}
+				}
+			}
+
+			Inv.OffscreenActiveActorNames.Sort();
+			return Inv;
+		}
+
+		struct FFrameTimingBatch
+		{
+			TArray<float> FrameMs;
+			TArray<float> GameThreadMs;
+			TArray<float> RenderThreadMs;
+			TArray<float> RhiThreadMs;
+			TArray<float> GpuMs;
+			// FIFO queue of all EOP hardware GPU frame times observed across the batch so coincident completions are never dropped.
+			TArray<float> CollectedGpuMs;
+			int32 LastDrawCalls = 0;
+			int32 LastPrimitives = 0;
+			bool bWorldInvalidated = false;
+		};
+
+		static void AdvanceWorldFrame(
+			const TWeakObjectPtr<UWorld>& WeakWorld,
+			const FResolvedCameraAndViewport& Ctx,
+			USceneCaptureComponent2D* HeadlessCaptureComp,
+			bool bHardwareRhi,
+			bool bRecordTiming,
+			FFrameTimingBatch* OutBatch,
+			FRHIGPUFrameTimeHistory::FState* GpuHistoryState)
+		{
+			UWorld* World = WeakWorld.Get();
+			if (!IsValid(World))
+			{
+				if (OutBatch)
+				{
+					OutBatch->bWorldInvalidated = true;
+				}
+				return;
+			}
+
+			const double WallStartSec = FPlatformTime::Seconds();
+			// Always advance GFrameCounter (UWorld::Tick does not increment it; FViewport::Draw checks GFrameCounter).
+			++GFrameCounter;
+			const bool bHasInteractiveVP = (Ctx.ResolveLiveViewport() != nullptr);
+			// FViewport::Draw already increments SceneFrameNumber; only increment manually for headless capture / NullRHI.
+			if (!bHasInteractiveVP && World->Scene)
+			{
+				World->Scene->IncrementFrameNumber();
+			}
+
+			if (bHardwareRhi)
+			{
+				const uint64 FrameCounterSnap = GFrameCounter;
+				ENQUEUE_RENDER_COMMAND(ADOPerfBeginFrame)(
+					[FrameCounterSnap](FRHICommandListImmediate& RHICmdList)
+					{
+						GFrameCounterRenderThread = FrameCounterSnap;
+						++GFrameNumberRenderThread;
+						FCoreDelegates::OnBeginFrameRT.Broadcast();
+					});
+			}
+
+			if (Ctx.bIsPieWorld && !World->IsPaused())
+			{
+				// Step PIE with a deterministic 60 Hz delta so cloth/deformers/animation advance realistically.
+				World->Tick(LEVELTICK_All, 1.0f / 60.0f);
+			}
+			else
+			{
+				World->SendAllEndOfFrameUpdates();
+			}
+
+			// Re-verify World and viewport after live World->Tick() (gameplay could end PIE or travel maps).
+			World = WeakWorld.Get();
+			if (!IsValid(World))
+			{
+				if (bHardwareRhi)
+				{
+					ENQUEUE_RENDER_COMMAND(ADOPerfAbortEndFrame)(
+						[](FRHICommandListImmediate& RHICmdList)
+						{
+							FCoreDelegates::OnEndFrameRT.Broadcast();
+							RHICmdList.EndFrame();
+						});
+					FlushRenderingCommands();
+				}
+				if (OutBatch)
+				{
+					OutBatch->bWorldInvalidated = true;
+				}
+				return;
+			}
+
+			TSharedPtr<std::atomic<double>, ESPMode::ThreadSafe> RtElapsedMs;
+			TSharedPtr<std::atomic<double>, ESPMode::ThreadSafe> RhiElapsedMs;
+			const bool bMeasureRhiThread = bHardwareRhi && bRecordTiming && IsRunningRHIInSeparateThread();
+			if (bHardwareRhi && bRecordTiming)
+			{
+				RtElapsedMs = MakeShared<std::atomic<double>, ESPMode::ThreadSafe>(0.0);
+				if (bMeasureRhiThread)
+				{
+					RhiElapsedMs = MakeShared<std::atomic<double>, ESPMode::ThreadSafe>(0.0);
+				}
+			}
+
+			if (bHardwareRhi)
+			{
+				if (RtElapsedMs.IsValid())
+				{
+					ENQUEUE_RENDER_COMMAND(ADOPerfRtStart)(
+						[RtElapsedMs](FRHICommandListImmediate& RHICmdList)
+						{
+							RtElapsedMs->store(FPlatformTime::Seconds(), std::memory_order_relaxed);
+						});
+				}
+
+				FViewport* LiveVP = Ctx.ResolveLiveViewport();
+				if (LiveVP != nullptr)
+				{
+					LiveVP->Draw(/*bShouldPresent=*/true);
+				}
+				else if (IsValid(HeadlessCaptureComp))
+				{
+					HeadlessCaptureComp->CaptureScene();
+				}
+
+				ENQUEUE_RENDER_COMMAND(ADOPerfEndFrame)(
+					[RtElapsedMs, RhiElapsedMs](FRHICommandListImmediate& RHICmdList)
+					{
+						const double RtNowSec = FPlatformTime::Seconds();
+						if (RtElapsedMs.IsValid())
+						{
+							const double StartSec = RtElapsedMs->load(std::memory_order_relaxed);
+							const double DurMs = (StartSec > 0.0) ? ((RtNowSec - StartSec) * 1000.0) : 0.0;
+							RtElapsedMs->store(FMath::Max(0.0, DurMs), std::memory_order_relaxed);
+						}
+						FCoreDelegates::OnEndFrameRT.Broadcast();
+						RHICmdList.EndFrame();
+						if (RhiElapsedMs.IsValid())
+						{
+							// Measure race-free residual RHI thread drain time after RenderThread submission finishes.
+							const double RhiWaitStartSec = FPlatformTime::Seconds();
+							RHICmdList.ImmediateFlush(EImmediateFlushType::FlushRHIThread);
+							const double RhiDrainMs = (FPlatformTime::Seconds() - RhiWaitStartSec) * 1000.0;
+							RhiElapsedMs->store(FMath::Max(0.0, RhiDrainMs), std::memory_order_relaxed);
+						}
+					});
+			}
+			const double GtEndSec = FPlatformTime::Seconds();
+
+			if (bHardwareRhi)
+			{
+				FlushRenderingCommands();
+			}
+
+			if (bRecordTiming && OutBatch != nullptr)
+			{
+				// Always use freshly measured per-frame thread times (GRenderThreadTime / GRHIThreadTime are only
+				// updated inside FSlateRHIRenderer::DrawWindow_RenderThread, so reading them here would be stale!).
+				const float FinalGtMs = static_cast<float>(FMath::Max(0.0, (GtEndSec - WallStartSec) * 1000.0));
+				const float FinalRtMs = (bHardwareRhi && RtElapsedMs.IsValid())
+					? static_cast<float>(RtElapsedMs->load(std::memory_order_relaxed))
+					: 0.0f;
+				const float FinalRhiMs = (bHardwareRhi && RhiElapsedMs.IsValid())
+					? static_cast<float>(RhiElapsedMs->load(std::memory_order_relaxed))
+					: 0.0f;
+
+				if (bHardwareRhi && GpuHistoryState != nullptr)
+				{
+					// Collect every newly completed EOP GPU frame time in FIFO order (preserving 0.0 placeholders so FIFO alignment never shifts).
+					uint64 PoppedCycles = 0;
+					while (GpuHistoryState->PopFrameCycles(PoppedCycles) != FRHIGPUFrameTimeHistory::EResult::Empty)
+					{
+						const double Ms = FPlatformTime::ToMilliseconds64(PoppedCycles);
+						OutBatch->CollectedGpuMs.Add(static_cast<float>(FMath::Max(0.0, Ms)));
+					}
+				}
+
+				const double WallEndSec = FPlatformTime::Seconds();
+				const float WallFrameMs = static_cast<float>(FMath::Max(0.0, (WallEndSec - WallStartSec) * 1000.0));
+				const float CpuThreadMaxMs = FMath::Max(FinalGtMs, FMath::Max(FinalRtMs, FinalRhiMs));
+				const float EffectiveFrameMs = bHardwareRhi
+					? ((CpuThreadMaxMs > 0.01f) ? CpuThreadMaxMs : WallFrameMs)
+					: FMath::Max(FinalGtMs, WallFrameMs);
+
+				OutBatch->FrameMs.Add(EffectiveFrameMs);
+				OutBatch->GameThreadMs.Add(FinalGtMs);
+				OutBatch->RenderThreadMs.Add(FinalRtMs);
+				OutBatch->RhiThreadMs.Add(FinalRhiMs);
+				OutBatch->GpuMs.Add(0.0f);
+				if (bHardwareRhi)
+				{
+					if (GNumDrawCallsRHI[0] > 0)
+					{
+						OutBatch->LastDrawCalls = GNumDrawCallsRHI[0];
+					}
+					if (GNumPrimitivesDrawnRHI[0] > 0)
+					{
+						OutBatch->LastPrimitives = GNumPrimitivesDrawnRHI[0];
+					}
+				}
+			}
+		}
+
+		static FFrameTimingBatch RunTimingBatch(
+			const TWeakObjectPtr<UWorld>& WeakWorld,
+			const FResolvedCameraAndViewport& Ctx,
+			USceneCaptureComponent2D* HeadlessCaptureComp,
+			bool bHardwareRhi,
+			int32 WarmupFrames,
+			int32 SampleFrames)
+		{
+			FFrameTimingBatch Batch;
+			FRHIGPUFrameTimeHistory::FState GpuHistoryState;
+			if (bHardwareRhi)
+			{
+				uint64 DiscardCycles = 0;
+				while (GpuHistoryState.PopFrameCycles(DiscardCycles) != FRHIGPUFrameTimeHistory::EResult::Empty)
+				{
+				}
+			}
+
+			for (int32 i = 0; i < WarmupFrames; ++i)
+			{
+				AdvanceWorldFrame(WeakWorld, Ctx, HeadlessCaptureComp, bHardwareRhi, /*bRecordTiming=*/false, &Batch, &GpuHistoryState);
+				if (Batch.bWorldInvalidated)
+				{
+					return Batch;
+				}
+			}
+			if (bHardwareRhi)
+			{
+				// Drain GPU idle after warmup and wait for a brief EOP quiet window so prior-bucket or warmup GPU frames cannot bleed into measured samples.
+				ENQUEUE_RENDER_COMMAND(ADOPerfDrainWarmupGpuIdle)(
+					[](FRHICommandListImmediate& RHICmdList)
+					{
+						RHICmdList.SubmitAndBlockUntilGPUIdle();
+					});
+				FlushRenderingCommands();
+				const double WarmupDrainStartSec = FPlatformTime::Seconds();
+				const double WarmupDrainDeadlineSec = WarmupDrainStartSec + 0.015;
+				double LastWarmupDrainSec = WarmupDrainStartSec;
+				while (true)
+				{
+					uint64 DiscardCycles = 0;
+					bool bDrainedAny = false;
+					while (GpuHistoryState.PopFrameCycles(DiscardCycles) != FRHIGPUFrameTimeHistory::EResult::Empty)
+					{
+						bDrainedAny = true;
+					}
+					const double NowSec = FPlatformTime::Seconds();
+					if (bDrainedAny)
+					{
+						LastWarmupDrainSec = NowSec;
+					}
+					if ((NowSec - LastWarmupDrainSec) >= 0.002 || NowSec >= WarmupDrainDeadlineSec)
+					{
+						break;
+					}
+					FPlatformProcess::Sleep(0.001f);
+				}
+			}
+
+			Batch.FrameMs.Reserve(SampleFrames);
+			Batch.GameThreadMs.Reserve(SampleFrames);
+			Batch.RenderThreadMs.Reserve(SampleFrames);
+			Batch.RhiThreadMs.Reserve(SampleFrames);
+			Batch.GpuMs.Reserve(SampleFrames);
+
+			for (int32 i = 0; i < SampleFrames; ++i)
+			{
+				AdvanceWorldFrame(WeakWorld, Ctx, HeadlessCaptureComp, bHardwareRhi, /*bRecordTiming=*/true, &Batch, &GpuHistoryState);
+				if (Batch.bWorldInvalidated)
+				{
+					break;
+				}
+			}
+
+			if (bHardwareRhi && !Batch.bWorldInvalidated)
+			{
+				ENQUEUE_RENDER_COMMAND(ADOPerfWaitGpuIdleAfterBatch)(
+					[](FRHICommandListImmediate& RHICmdList)
+					{
+						RHICmdList.SubmitAndBlockUntilGPUIdle();
+					});
+				FlushRenderingCommands();
+
+				// Harvest all remaining late-arriving EOP GPU frame timings in FIFO order (bounded up to 40 ms).
+				// Require a 2 ms quiet window after reaching ExpectedCount so any final measured frame behind a stale
+				// pre-batch sample still arrives before trailing-N retention slices off stale leading entries.
+				const int32 ExpectedCount = Batch.FrameMs.Num();
+				const double HarvestStartSec = FPlatformTime::Seconds();
+				const double HarvestDeadlineSec = HarvestStartSec + 0.040;
+				double LastArrivalSec = HarvestStartSec;
+				while (true)
+				{
+					uint64 PoppedCycles = 0;
+					bool bGotAny = false;
+					while (GpuHistoryState.PopFrameCycles(PoppedCycles) != FRHIGPUFrameTimeHistory::EResult::Empty)
+					{
+						const float Ms = static_cast<float>(FMath::Max(0.0, FPlatformTime::ToMilliseconds64(PoppedCycles)));
+						Batch.CollectedGpuMs.Add(Ms);
+						bGotAny = true;
+					}
+					const double NowSec = FPlatformTime::Seconds();
+					if (bGotAny)
+					{
+						LastArrivalSec = NowSec;
+					}
+					if ((Batch.CollectedGpuMs.Num() >= ExpectedCount && (NowSec - LastArrivalSec) >= 0.002) ||
+						NowSec >= HarvestDeadlineSec)
+					{
+						break;
+					}
+					FPlatformProcess::Sleep(0.001f);
+				}
+
+				TArray<float> AlignedGpuMs;
+				TArray<float> ValidGpuMs;
+				if (Batch.CollectedGpuMs.Num() > 0 && Batch.FrameMs.Num() > 0)
+				{
+					// Keep the trailing N aligned samples if an extra pre-batch completion arrived after warmup drain.
+					const int32 N = Batch.FrameMs.Num();
+					const int32 StartIdx = FMath::Max(0, Batch.CollectedGpuMs.Num() - N);
+					AlignedGpuMs.Reserve(Batch.CollectedGpuMs.Num() - StartIdx);
+					ValidGpuMs.Reserve(Batch.CollectedGpuMs.Num() - StartIdx);
+					for (int32 i = StartIdx; i < Batch.CollectedGpuMs.Num(); ++i)
+					{
+						const float G = Batch.CollectedGpuMs[i];
+						AlignedGpuMs.Add(G);
+						if (G > 0.0f)
+						{
+							ValidGpuMs.Add(G);
+						}
+					}
+				}
+
+				if (ValidGpuMs.Num() > 0 && Batch.FrameMs.Num() > 0)
+				{
+					// Floor any zero-cycle or still-unpaired slots with the observed median GPU time so partial EOP
+					// arrival never mixes GPU-maxed frames with bare CPU-only outliers.
+					const float ObservedMedianGpuMs = ComputePercentile(ValidGpuMs, 0.50f);
+					const int32 N = Batch.FrameMs.Num();
+					for (int32 i = 0; i < N; ++i)
+					{
+						const float SlotGpuMs = (i < AlignedGpuMs.Num() && AlignedGpuMs[i] > 0.0f)
+							? AlignedGpuMs[i]
+							: ObservedMedianGpuMs;
+						Batch.FrameMs[i] = FMath::Max(Batch.FrameMs[i], SlotGpuMs);
+					}
+					Batch.GpuMs = MoveTemp(ValidGpuMs);
+				}
+				else
+				{
+					// Only fall back to RHIGetGPUFrameCycles(0) if zero EOP history samples arrived across the entire batch.
+					const uint32 RawCycles = RHIGetGPUFrameCycles(0);
+					const float FallbackGpuMs = (RawCycles > 0) ? FPlatformTime::ToMilliseconds(RawCycles) : 0.0f;
+					if (FallbackGpuMs > 0.0f)
+					{
+						for (int32 i = 0; i < Batch.GpuMs.Num(); ++i)
+						{
+							Batch.GpuMs[i] = FallbackGpuMs;
+							Batch.FrameMs[i] = FMath::Max(Batch.FrameMs[i], FallbackGpuMs);
+						}
+					}
+				}
+
+				if (GNumDrawCallsRHI[0] > 0)
+				{
+					Batch.LastDrawCalls = GNumDrawCallsRHI[0];
+				}
+				if (GNumPrimitivesDrawnRHI[0] > 0)
+				{
+					Batch.LastPrimitives = GNumPrimitivesDrawnRHI[0];
+				}
+			}
+
+			return Batch;
+		}
+
+#if WITH_PROFILEGPU
+		static bool CaptureProfileGpuJsonForOneFrame(
+			const TWeakObjectPtr<UWorld>& WeakWorld,
+			const FResolvedCameraAndViewport& Ctx,
+			USceneCaptureComponent2D* HeadlessCaptureComp,
+			FString& OutProfileJson)
+		{
+			OutProfileJson.Reset();
+			if (!WeakWorld.IsValid() || GUsingNullRHI || GDynamicRHI == nullptr || !FApp::CanEverRender())
+			{
+				return false;
+			}
+
+			// Suppress UE 5.9's default r.ProfileGPU.ShowUI=1 popup window (GPUProfiler.cpp:118) for the entire
+			// capture + asynchronous EOP wait (EOP worker reads GCVarProfileGPU_ShowUI via GetValueOnAnyThread).
+			FScopedIntCVarOverrides SuppressProfileUi(/*bInFlushBeforeAndAfter=*/false);
+			SuppressProfileUi.OverrideIntIfNotEqual(TEXT("r.ProfileGPU.ShowUI"), 0);
+
+			struct FProfileCaptureSyncState
+			{
+				FCriticalSection Mutex;
+				FString CapturedJson;
+				std::atomic<bool> bReceived { false };
+			};
+
+			TSharedPtr<FProfileCaptureSyncState, ESPMode::ThreadSafe> SyncState =
+				MakeShared<FProfileCaptureSyncState, ESPMode::ThreadSafe>();
+
+			ON_SCOPE_EXIT
+			{
+				UE::RHI::GPUProfiler::SetProfileCaptureCallback(nullptr);
+			};
+
+			// 1. Wait for any in-flight GPU work to finish, then arm ProfileNextFrame and close the preceding boundary
+			//    BEFORE installing SetProfileCaptureCallback so a prior ProfileGPU frame cannot steal our callback.
+			ENQUEUE_RENDER_COMMAND(ADOPerfDrainPreProfile)(
+				[](FRHICommandListImmediate& RHICmdList)
+				{
+					RHICmdList.SubmitAndBlockUntilGPUIdle();
+				});
+			FlushRenderingCommands();
+
+			UE::RHI::GPUProfiler::ProfileNextFrame();
+			ENQUEUE_RENDER_COMMAND(ADOPerfArmProfileBoundary)(
+				[](FRHICommandListImmediate& RHICmdList)
+				{
+					RHICmdList.EndFrame();
+					RHICmdList.SubmitAndBlockUntilGPUIdle();
+				});
+			FlushRenderingCommands();
+
+			// 2. Install one-shot callback strictly for the upcoming profiled frame.
+			UE::RHI::GPUProfiler::SetProfileCaptureCallback(
+				[SyncState](FString&& InJson)
+				{
+					FScopeLock Lock(&SyncState->Mutex);
+					SyncState->CapturedJson = MoveTemp(InJson);
+					SyncState->bReceived.store(true, std::memory_order_release);
+				});
+
+			// 3. Render exactly one profiled frame (AdvanceWorldFrame issues BeginFrame -> Draw/Capture -> EndFrame).
+			AdvanceWorldFrame(WeakWorld, Ctx, HeadlessCaptureComp, /*bHardwareRhi=*/true, /*bRecordTiming=*/false, nullptr, nullptr);
+
+			ENQUEUE_RENDER_COMMAND(ADOPerfWaitProfileGpuIdle)(
+				[](FRHICommandListImmediate& RHICmdList)
+				{
+					RHICmdList.SubmitAndBlockUntilGPUIdle();
+				});
+			FlushRenderingCommands();
+
+			// 4. Wait bounded up to 2.5 s (early-exits in <= 2 ms once EOP worker completes) for slow 5-10 FPS scenes.
+			const double WaitDeadlineSec = FPlatformTime::Seconds() + 2.5;
+			while (!SyncState->bReceived.load(std::memory_order_acquire) && FPlatformTime::Seconds() < WaitDeadlineSec)
+			{
+				FPlatformProcess::Sleep(0.002f);
+			}
+
+			if (SyncState->bReceived.load(std::memory_order_acquire))
+			{
+				FScopeLock Lock(&SyncState->Mutex);
+				OutProfileJson = SyncState->CapturedJson;
+				return !OutProfileJson.IsEmpty();
+			}
+			return false;
+		}
+#endif // WITH_PROFILEGPU
+
+		static void GetShaderComplexityPalette(TArray<FLinearColor>& OutPalette)
+		{
+			static const FLinearColor DefaultStops[9] = {
+				FLinearColor(0.0f, 1.0f, 0.127f, 1.0f),
+				FLinearColor(0.0f, 1.0f, 0.0f, 1.0f),
+				FLinearColor(0.046f, 0.52f, 0.0f, 1.0f),
+				FLinearColor(0.215f, 0.215f, 0.0f, 1.0f),
+				FLinearColor(0.52f, 0.046f, 0.0f, 1.0f),
+				FLinearColor(0.7f, 0.0f, 0.0f, 1.0f),
+				FLinearColor(1.0f, 0.0f, 0.0f, 1.0f),
+				FLinearColor(1.0f, 0.0f, 0.5f, 1.0f),
+				FLinearColor(1.0f, 0.9f, 0.9f, 1.0f)
+			};
+			OutPalette.Reset();
+			if (GEngine && GEngine->ShaderComplexityColors.Num() >= 9)
+			{
+				for (int32 i = 0; i < 9; ++i)
+				{
+					OutPalette.Add(GEngine->ShaderComplexityColors[i]);
+				}
+			}
+			else
+			{
+				for (int32 i = 0; i < 9; ++i)
+				{
+					OutPalette.Add(DefaultStops[i]);
+				}
+			}
+		}
+
+		static FColor ColorizeShaderComplexityLinear(float Complexity01)
+		{
+			TArray<FLinearColor> Stops;
+			GetShaderComplexityPalette(Stops);
+
+			const float C = FMath::Clamp(Complexity01, 0.0f, 0.999f);
+			// Mirrors UE 5.9 ShaderComplexityApplyPixelShader.usf:56-103 exact ColorizeComplexity ramp.
+			const float Expanded = FMath::Min(static_cast<float>(Stops.Num() - 2), C * 18.0f);
+			FLinearColor Low = Stops[0];
+			FLinearColor High = Stops[1];
+			float Frac = 0.0f;
+			if (Expanded < 6.0f)
+			{
+				const int32 Idx = FMath::Clamp(FMath::FloorToInt(Expanded), 0, 5);
+				Low = Stops[Idx];
+				High = Stops[Idx + 1];
+				Frac = Expanded - static_cast<float>(Idx);
+			}
+			else
+			{
+				const float HighExp = (C - (1.0f / 3.0f)) * 3.0f;
+				if (HighExp <= 1.0f)
+				{
+					Low = Stops[6];
+					High = Stops[7];
+					Frac = FMath::Clamp(HighExp, 0.0f, 1.0f);
+				}
+				else
+				{
+					Low = Stops[7];
+					High = Stops[8];
+					Frac = FMath::Clamp(HighExp - 1.0f, 0.0f, 1.0f);
+				}
+			}
+			const FLinearColor Blended = FMath::Lerp(Low, High, Frac);
+			FColor Out = Blended.ToFColor(/*bSRGB=*/true);
+			Out.A = 255;
+			return Out;
+		}
+
+		static bool IsDebugViewSkyCheckerOrBlack(const FLinearColor& P)
+		{
+			// UE 5.9 ShaderComplexityApplyPixelShader.usf:180 draws neutral grey (0.22,0.22,0.22) / black (0,0,0) checkerboard on empty sky pixels.
+			const float MaxCh = FMath::Max3(P.R, P.G, P.B);
+			const float MinCh = FMath::Min3(P.R, P.G, P.B);
+			return (MaxCh < 0.01f) || ((MaxCh - MinCh) < 0.02f && MaxCh <= 0.32f);
+		}
+
+		static int32 MatchNearestColorStop(const FLinearColor& Sample, const TArray<FLinearColor>& Palette)
+		{
+			if (Palette.Num() == 0)
+			{
+				return 0;
+			}
+			int32 BestIdx = 0;
+			float BestDistSq = FLT_MAX;
+			for (int32 i = 0; i < Palette.Num(); ++i)
+			{
+				const float Dr = Sample.R - Palette[i].R;
+				const float Dg = Sample.G - Palette[i].G;
+				const float Db = Sample.B - Palette[i].B;
+				const float DistSq = Dr * Dr + Dg * Dg + Db * Db;
+				if (DistSq < BestDistSq)
+				{
+					BestDistSq = DistSq;
+					BestIdx = i;
+				}
+			}
+			return BestIdx;
+		}
+
+		static void CaptureBeautyAndDebugHeatmaps(
+			UWorld* World,
+			const FResolvedCameraAndViewport& Ctx,
+			int32 StripRes,
+			bool bHardwareRhi,
+			TArray<FColor>& OutBeautyPanel,
+			TArray<FColor>& OutShaderPanel,
+			TArray<FColor>& OutQuadPanel,
+			float& OutShaderMeanNorm,
+			float& OutShaderHotspotFrac,
+			float& OutQuadMean,
+			float& OutQuadHotspotFrac)
+		{
+			const int32 TileSize = StripRes;
+			OutBeautyPanel.Init(FColor(10, 14, 18, 255), TileSize * TileSize);
+			OutShaderPanel.Init(FColor(10, 14, 18, 255), TileSize * TileSize);
+			OutQuadPanel.Init(FColor(10, 14, 18, 255), TileSize * TileSize);
+			OutShaderMeanNorm = 0.0f;
+			OutShaderHotspotFrac = 0.0f;
+			OutQuadMean = 0.0f;
+			OutQuadHotspotFrac = 0.0f;
+
+			if (!IsValid(World) || !bHardwareRhi || !World->Scene)
+			{
+				return;
+			}
+
+			// Match the timed viewport's aspect ratio so vertical FOV (and hotspot fractions) cover the exact profiled frustum,
+			// letterboxing into the square StripRes x StripRes strip tiles without measuring off-viewport top/bottom pixels.
+			// Guard RT width >= 192 px: UE 5.9 PostProcessVisualizeComplexity.cpp:193-202 divides (W - 128) / (ColorCount - 1)
+			// when drawing the DVSM_QuadComplexity legend, which integer-divides to 0 and infinite-loops on W in [128, 137]!
+			int32 DstW = TileSize;
+			int32 DstH = TileSize;
+			double Aspect = 1.0;
+			if (Ctx.ViewportResolution.X > 0 && Ctx.ViewportResolution.Y > 0)
+			{
+				Aspect = static_cast<double>(Ctx.ViewportResolution.X) / static_cast<double>(Ctx.ViewportResolution.Y);
+				if (Aspect >= 1.0)
+				{
+					DstW = TileSize;
+					DstH = FMath::Clamp(FMath::RoundToInt32(static_cast<double>(TileSize) / Aspect), 32, TileSize);
+				}
+				else
+				{
+					DstH = TileSize;
+					DstW = FMath::Clamp(FMath::RoundToInt32(static_cast<double>(TileSize) * Aspect), 32, TileSize);
+				}
+			}
+			const int32 OffsetX = (TileSize - DstW) / 2;
+			const int32 OffsetY = (TileSize - DstH) / 2;
+
+			int32 W = DstW;
+			int32 H = DstH;
+			constexpr int32 MinSafeDebugCaptureWidth = 192;
+			if (W < MinSafeDebugCaptureWidth)
+			{
+				W = MinSafeDebugCaptureWidth;
+				H = FMath::Clamp(FMath::RoundToInt32(static_cast<double>(W) / FMath::Max(Aspect, 0.125)), 32, 1024);
+			}
+
+			auto BlitCaptureToLetterbox = [TileSize, DstW, DstH, OffsetX, OffsetY, W, H](const TArray<FColor>& SrcCap, TArray<FColor>& DstTile)
+			{
+				if (SrcCap.Num() != W * H)
+				{
+					return;
+				}
+				for (int32 dy = 0; dy < DstH; ++dy)
+				{
+					const int32 sy = (DstH == H) ? dy : FMath::Clamp((dy * H) / DstH, 0, H - 1);
+					for (int32 dx = 0; dx < DstW; ++dx)
+					{
+						const int32 sx = (DstW == W) ? dx : FMath::Clamp((dx * W) / DstW, 0, W - 1);
+						DstTile[(OffsetY + dy) * TileSize + (OffsetX + dx)] = SrcCap[sy * W + sx];
+					}
+				}
+			};
+
+			TStrongObjectPtr<UTextureRenderTarget2D> FloatRT(NewObject<UTextureRenderTarget2D>(GetTransientPackage(), NAME_None, RF_Transient));
+			FloatRT->RenderTargetFormat = ETextureRenderTargetFormat::RTF_RGBA16f;
+			FloatRT->ClearColor = FLinearColor::Black;
+			FloatRT->bAutoGenerateMips = false;
+			FloatRT->InitAutoFormat(W, H);
+			FloatRT->UpdateResourceImmediate(true);
+
+			TStrongObjectPtr<USceneCaptureComponent2D> CapComp(NewObject<USceneCaptureComponent2D>(World, NAME_None, RF_Transient));
+			CapComp->ProjectionType = ECameraProjectionMode::Perspective;
+			CapComp->FOVAngle = Ctx.FovDeg;
+			CapComp->bCaptureEveryFrame = false;
+			CapComp->bCaptureOnMovement = false;
+			CapComp->bAlwaysPersistRenderingState = false;
+			CapComp->TextureTarget = FloatRT.Get();
+			CapComp->RegisterComponentWithWorld(World);
+			CapComp->SetWorldLocationAndRotation(Ctx.CamLoc, Ctx.CamRot);
+
+			ON_SCOPE_EXIT
+			{
+				if (CapComp.IsValid())
+				{
+					CapComp->TextureTarget = nullptr;
+					CapComp->DestroyComponent();
+				}
+				if (FloatRT.IsValid())
+				{
+					FloatRT->ReleaseResource();
+				}
+				FlushRenderingCommands();
+			};
+
+			const FReadSurfaceDataFlags RawFloatFlags(RCM_MinMax, CubeFace_MAX);
+			TArray<FLinearColor> Pixels;
+			TArray<FColor> CapColorBuf;
+			CapColorBuf.Init(FColor(10, 14, 18, 255), W * H);
+
+			// 1. Beauty panel (SCS_FinalToneCurveHDR with project GI/Reflection + EV100-safe neutral exposure).
+			{
+				CapComp->CaptureSource = ESceneCaptureSource::SCS_FinalToneCurveHDR;
+				CapComp->ShowFlags = FEngineShowFlags(ESFIM_Game);
+				ApplyViewMode(VMI_Lit, /*bPerspective=*/true, CapComp->ShowFlags);
+				CapComp->ShowFlags.SetMotionBlur(false);
+				CapComp->PostProcessBlendWeight = 1.0f;
+				FPostProcessSettings& PP = CapComp->PostProcessSettings;
+				const int32 ProjectGi = GetCVarIntOrDefault(TEXT("r.DynamicGlobalIlluminationMethod"), 1);
+				const int32 ProjectRefl = GetCVarIntOrDefault(TEXT("r.ReflectionMethod"), 1);
+				PP.bOverride_DynamicGlobalIlluminationMethod = true;
+				PP.DynamicGlobalIlluminationMethod = static_cast<EDynamicGlobalIlluminationMethod::Type>(FMath::Clamp(ProjectGi, 0, 3));
+				PP.bOverride_ReflectionMethod = true;
+				PP.ReflectionMethod = static_cast<EReflectionMethod::Type>(FMath::Clamp(ProjectRefl, 0, 2));
+				PP.bOverride_AutoExposureMethod = true;
+				PP.AutoExposureMethod = EAutoExposureMethod::AEM_Basic;
+				const float NeutralLock = (GetCVarIntOrDefault(TEXT("r.DefaultFeature.AutoExposure.ExtendDefaultLuminanceRange"), 1) != 0) ? 0.0f : 1.0f;
+				PP.bOverride_AutoExposureMinBrightness = true;
+				PP.AutoExposureMinBrightness = NeutralLock;
+				PP.bOverride_AutoExposureMaxBrightness = true;
+				PP.AutoExposureMaxBrightness = NeutralLock;
+				CapComp->bUseRayTracingIfEnabled = (GetCVarIntOrDefault(TEXT("r.RayTracing"), 0) != 0 && GetCVarIntOrDefault(TEXT("r.RayTracing.Enable"), 1) != 0);
+
+				CapComp->CaptureScene();
+				FlushRenderingCommands();
+				if (FTextureRenderTargetResource* RTRes = FloatRT->GameThread_GetRenderTargetResource())
+				{
+					if (RTRes->ReadLinearColorPixels(Pixels, RawFloatFlags) && Pixels.Num() == W * H)
+					{
+						for (int32 i = 0; i < W * H; ++i)
+						{
+							FColor C = Pixels[i].ToFColor(/*bSRGB=*/true);
+							C.A = 255;
+							CapColorBuf[i] = C;
+						}
+						BlitCaptureToLetterbox(CapColorBuf, OutBeautyPanel);
+					}
+				}
+			}
+
+			// 2. Shader Complexity panel: raw float32 (PS/Budget, VS/Budget, Overdraw) via SCS_SceneColorHDR
+			//    (zero HUD crosshair / bottom legend pollution!).
+			{
+				CapComp->CaptureSource = ESceneCaptureSource::SCS_SceneColorHDR;
+				CapComp->ShowFlags = FEngineShowFlags(ESFIM_Editor);
+				ApplyViewMode(VMI_ShaderComplexity, /*bPerspective=*/true, CapComp->ShowFlags);
+				CapComp->PostProcessBlendWeight = 0.0f;
+				CapComp->CaptureScene();
+				FlushRenderingCommands();
+
+				bool bGotRawShaderComplexity = false;
+				if (FTextureRenderTargetResource* RTRes = FloatRT->GameThread_GetRenderTargetResource())
+				{
+					if (RTRes->ReadLinearColorPixels(Pixels, RawFloatFlags) && Pixels.Num() == W * H)
+					{
+						double SumComplexity = 0.0;
+						int32 ActivePx = 0;
+						int32 HotPx = 0;
+						float MaxRawR = 0.0f;
+						for (int32 i = 0; i < W * H; ++i)
+						{
+							const float RawR = FMath::IsFinite(Pixels[i].R) ? FMath::Max(0.0f, Pixels[i].R) : 0.0f;
+							MaxRawR = FMath::Max(MaxRawR, RawR);
+							if (RawR > 1.0e-4f)
+							{
+								SumComplexity += static_cast<double>(RawR);
+								++ActivePx;
+								// Unreal's own ShaderComplexityApplyPixelShader.usf:59-60 defines 1/3 (0.3333) as pure red "Bad".
+								if (RawR >= (1.0f / 3.0f))
+								{
+									++HotPx;
+								}
+								CapColorBuf[i] = ColorizeShaderComplexityLinear(RawR);
+							}
+							else
+							{
+								CapColorBuf[i] = FColor(10, 14, 18, 255);
+							}
+						}
+						if (MaxRawR > 1.0e-4f && ActivePx > 0)
+						{
+							bGotRawShaderComplexity = true;
+							OutShaderMeanNorm = static_cast<float>(SumComplexity / static_cast<double>(ActivePx));
+							OutShaderHotspotFrac = static_cast<float>(HotPx) / static_cast<float>(ActivePx);
+							BlitCaptureToLetterbox(CapColorBuf, OutShaderPanel);
+						}
+					}
+				}
+
+				// Fallback via padded SCS_FinalColorLDR if platform/pipeline bypassed raw SceneColor debug write.
+				if (!bGotRawShaderComplexity)
+				{
+					const int32 PadY = 96;
+					const int32 TallH = H + PadY * 2;
+					TStrongObjectPtr<UTextureRenderTarget2D> TallShaderRT(NewObject<UTextureRenderTarget2D>(GetTransientPackage(), NAME_None, RF_Transient));
+					TallShaderRT->RenderTargetFormat = ETextureRenderTargetFormat::RTF_RGBA16f;
+					TallShaderRT->ClearColor = FLinearColor::Black;
+					TallShaderRT->bAutoGenerateMips = false;
+					TallShaderRT->InitAutoFormat(W, TallH);
+					TallShaderRT->UpdateResourceImmediate(true);
+					ON_SCOPE_EXIT
+					{
+						if (CapComp.IsValid())
+						{
+							CapComp->TextureTarget = FloatRT.Get();
+						}
+						if (TallShaderRT.IsValid())
+						{
+							TallShaderRT->ReleaseResource();
+						}
+						FlushRenderingCommands();
+					};
+
+					CapComp->TextureTarget = TallShaderRT.Get();
+					CapComp->CaptureSource = ESceneCaptureSource::SCS_FinalColorLDR;
+					CapComp->ShowFlags = FEngineShowFlags(ESFIM_Editor);
+					ApplyViewMode(VMI_ShaderComplexity, /*bPerspective=*/true, CapComp->ShowFlags);
+					CapComp->CaptureScene();
+					FlushRenderingCommands();
+					if (FTextureRenderTargetResource* RTRes = TallShaderRT->GameThread_GetRenderTargetResource())
+					{
+						if (RTRes->ReadLinearColorPixels(Pixels, RawFloatFlags) && Pixels.Num() == W * TallH)
+						{
+							TArray<FLinearColor> Palette;
+							GetShaderComplexityPalette(Palette);
+							const int32 Cx = W / 2;
+							const int32 Cy = H / 2;
+							double SumNorm = 0.0;
+							int32 ActivePx = 0;
+							int32 HotPx = 0;
+							for (int32 y = 0; y < H; ++y)
+							{
+								const int32 SrcY = y + PadY;
+								for (int32 x = 0; x < W; ++x)
+								{
+									const FLinearColor& P = Pixels[SrcY * W + x];
+									const int32 CapIdx = y * W + x;
+									if (IsDebugViewSkyCheckerOrBlack(P))
+									{
+										CapColorBuf[CapIdx] = FColor(10, 14, 18, 255);
+										continue;
+									}
+									FColor C = P.ToFColor(/*bSRGB=*/true);
+									C.A = 255;
+									CapColorBuf[CapIdx] = C;
+									if (FMath::Abs(x - Cx) <= 18 && FMath::Abs(y - Cy) <= 18)
+									{
+										continue;
+									}
+									const int32 StopIdx = MatchNearestColorStop(P, Palette);
+									const float EstNorm = (StopIdx <= 6)
+										? (static_cast<float>(StopIdx) / 18.0f)
+										: ((1.0f / 3.0f) + static_cast<float>(StopIdx - 6) / 3.0f);
+									SumNorm += static_cast<double>(EstNorm);
+									++ActivePx;
+									if (StopIdx >= 6)
+									{
+										++HotPx;
+									}
+								}
+							}
+							BlitCaptureToLetterbox(CapColorBuf, OutShaderPanel);
+							if (ActivePx > 0)
+							{
+								OutShaderMeanNorm = static_cast<float>(SumNorm / static_cast<double>(ActivePx));
+								OutShaderHotspotFrac = static_cast<float>(HotPx) / static_cast<float>(ActivePx);
+							}
+						}
+					}
+				}
+			}
+
+			// 3. Quad Overdraw panel via SCS_FinalColorLDR (AddVisualizeComplexityPass reads QuadOverdrawBuffer).
+			//    UE 5.9 perspective FOVAngle is horizontal, so rendering W x (H + 192) keeps identical focal length
+			//    while pushing UE's bottom 96 px legend bar completely outside the centered [96 .. 96+H) crop.
+			{
+				const int32 PadY = 96;
+				const int32 TallH = H + PadY * 2;
+				TStrongObjectPtr<UTextureRenderTarget2D> TallQuadRT(NewObject<UTextureRenderTarget2D>(GetTransientPackage(), NAME_None, RF_Transient));
+				TallQuadRT->RenderTargetFormat = ETextureRenderTargetFormat::RTF_RGBA16f;
+				TallQuadRT->ClearColor = FLinearColor::Black;
+				TallQuadRT->bAutoGenerateMips = false;
+				TallQuadRT->InitAutoFormat(W, TallH);
+				TallQuadRT->UpdateResourceImmediate(true);
+				ON_SCOPE_EXIT
+				{
+					if (CapComp.IsValid())
+					{
+						CapComp->TextureTarget = FloatRT.Get();
+					}
+					if (TallQuadRT.IsValid())
+					{
+						TallQuadRT->ReleaseResource();
+					}
+					FlushRenderingCommands();
+				};
+
+				CapComp->TextureTarget = TallQuadRT.Get();
+				CapComp->CaptureSource = ESceneCaptureSource::SCS_FinalColorLDR;
+				CapComp->ShowFlags = FEngineShowFlags(ESFIM_Editor);
+				ApplyViewMode(VMI_QuadOverdraw, /*bPerspective=*/true, CapComp->ShowFlags);
+				CapComp->PostProcessBlendWeight = 0.0f;
+				CapComp->CaptureScene();
+				FlushRenderingCommands();
+
+				if (FTextureRenderTargetResource* RTRes = TallQuadRT->GameThread_GetRenderTargetResource())
+				{
+					if (RTRes->ReadLinearColorPixels(Pixels, RawFloatFlags) && Pixels.Num() == W * TallH)
+					{
+						TArray<FLinearColor> QuadPalette;
+						if (GEngine && GEngine->QuadComplexityColors.Num() >= 11)
+						{
+							QuadPalette = GEngine->QuadComplexityColors;
+						}
+						else
+						{
+							QuadPalette = {
+								FLinearColor(0.0f, 0.0f, 0.0f, 1.0f),
+								FLinearColor(0.0f, 0.0f, 0.4f, 1.0f),
+								FLinearColor(0.0f, 0.3f, 1.0f, 1.0f),
+								FLinearColor(0.0f, 0.7f, 0.4f, 1.0f),
+								FLinearColor(0.0f, 1.0f, 0.0f, 1.0f),
+								FLinearColor(0.8f, 0.8f, 0.0f, 1.0f),
+								FLinearColor(1.0f, 0.3f, 0.0f, 1.0f),
+								FLinearColor(0.7f, 0.0f, 0.0f, 1.0f),
+								FLinearColor(0.5f, 0.0f, 0.5f, 1.0f),
+								FLinearColor(0.7f, 0.3f, 0.7f, 1.0f),
+								FLinearColor(1.0f, 0.9f, 0.9f, 1.0f)
+							};
+						}
+
+						const int32 Cx = W / 2;
+						const int32 Cy = H / 2;
+						double SumOverdraw = 0.0;
+						int32 ActivePx = 0;
+						int32 HotPx = 0;
+
+						for (int32 y = 0; y < H; ++y)
+						{
+							const int32 SrcY = y + PadY;
+							for (int32 x = 0; x < W; ++x)
+							{
+								const FLinearColor& P = Pixels[SrcY * W + x];
+								const int32 CapIdx = y * W + x;
+								if (IsDebugViewSkyCheckerOrBlack(P))
+								{
+									CapColorBuf[CapIdx] = FColor(10, 14, 18, 255);
+									continue;
+								}
+
+								FColor C = P.ToFColor(/*bSRGB=*/true);
+								C.A = 255;
+								CapColorBuf[CapIdx] = C;
+
+								// Exclude UE's center white crosshair (+-18 px around center) from metrics.
+								if (FMath::Abs(x - Cx) <= 18 && FMath::Abs(y - Cy) <= 18)
+								{
+									continue;
+								}
+								const int32 StopIdx = MatchNearestColorStop(P, QuadPalette);
+								if (StopIdx > 0)
+								{
+									SumOverdraw += static_cast<double>(StopIdx);
+									++ActivePx;
+									// Stop >= 6 (orange -> red -> purple -> white = >= 6x quad overdraw).
+									if (StopIdx >= 6)
+									{
+										++HotPx;
+									}
+								}
+							}
+						}
+
+						BlitCaptureToLetterbox(CapColorBuf, OutQuadPanel);
+						if (ActivePx > 0)
+						{
+							OutQuadMean = static_cast<float>(SumOverdraw / static_cast<double>(ActivePx));
+							OutQuadHotspotFrac = static_cast<float>(HotPx) / static_cast<float>(ActivePx);
+						}
+					}
+				}
+			}
+		}
+
+		static void FillRectSolid(
+			TArray<FColor>& Canvas,
+			int32 CanvasW,
+			int32 CanvasH,
+			int32 MinX,
+			int32 MinY,
+			int32 MaxX,
+			int32 MaxY,
+			const FColor& Color)
+		{
+			const int32 X0 = FMath::Clamp(MinX, 0, CanvasW);
+			const int32 X1 = FMath::Clamp(MaxX, 0, CanvasW);
+			const int32 Y0 = FMath::Clamp(MinY, 0, CanvasH);
+			const int32 Y1 = FMath::Clamp(MaxY, 0, CanvasH);
+			for (int32 y = Y0; y < Y1; ++y)
+			{
+				FColor* Row = Canvas.GetData() + y * CanvasW;
+				for (int32 x = X0; x < X1; ++x)
+				{
+					Row[x] = Color;
+				}
+			}
+		}
+
+		static FString TruncateAsciiLabel(const FString& In, int32 MaxChars)
+		{
+			if (In.Len() <= MaxChars)
+			{
+				return In;
+			}
+			return (MaxChars > 3) ? (In.Left(MaxChars - 2) + TEXT("..")) : In.Left(MaxChars);
+		}
+
+		static bool ComposePerfOpticsDiagnosticStripPng(
+			const FString& OutputPngPath,
+			int32 PanelRes,
+			const TArray<FColor>& BeautyPanel,
+			const TArray<FColor>& ShaderPanel,
+			const TArray<FColor>& QuadPanel,
+			const FPerfOpticsReport& Report,
+			const FPerfOpticsConfig& Config)
+		{
+			if (OutputPngPath.IsEmpty() || PanelRes < 128)
+			{
+				return false;
+			}
+
+			const int32 HeaderH = 26;
+			const int32 FooterH = 38;
+			const int32 Gap = 4;
+			const int32 CanvasW = 4 * PanelRes + 3 * Gap;
+			const int32 CanvasH = HeaderH + PanelRes + FooterH;
+			const int32 HeaderScale = (PanelRes >= 360) ? 2 : 1;
+			const int32 HeaderCharW = 6 * HeaderScale;
+			const int32 MaxHeaderChars = FMath::Max((PanelRes - 16) / HeaderCharW, 10);
+			const int32 HeaderTextY = (HeaderScale == 2) ? 6 : 9;
+
+			TArray<FColor> Canvas;
+			Canvas.Init(FColor(14, 17, 23, 255), CanvasW * CanvasH);
+
+			auto BlitPanel = [&](int32 PanelIdx, const TArray<FColor>& Src, const FString& Title, const FColor& TitleColor)
+			{
+				const int32 Ox = PanelIdx * (PanelRes + Gap);
+				FillRectSolid(Canvas, CanvasW, CanvasH, Ox, 0, Ox + PanelRes, HeaderH, FColor(22, 27, 36, 255));
+				DrawBitmapText(Canvas, CanvasW, CanvasH, TruncateAsciiLabel(Title, MaxHeaderChars), Ox + 8, HeaderTextY, TitleColor, HeaderScale);
+				if (Src.Num() == PanelRes * PanelRes)
+				{
+					for (int32 y = 0; y < PanelRes; ++y)
+					{
+						FMemory::Memcpy(
+							Canvas.GetData() + (HeaderH + y) * CanvasW + Ox,
+							Src.GetData() + y * PanelRes,
+							static_cast<SIZE_T>(PanelRes) * sizeof(FColor));
+					}
+				}
+				DrawRectOutline(Canvas, CanvasW, CanvasH, Ox, HeaderH, Ox + PanelRes - 1, HeaderH + PanelRes - 1, FColor(55, 65, 82, 255), 1);
+			};
+
+			BlitPanel(0, BeautyPanel, FString::Printf(TEXT("1 BEAUTY [%s]"), *Report.ExecutionMode.ToUpper()), FColor(230, 238, 248, 255));
+			BlitPanel(1, ShaderPanel, FString::Printf(TEXT("2 SHADER HOT %.0f%%"), Report.ShaderComplexityHotspotFraction * 100.0f),
+				Report.ShaderComplexityHotspotFraction > Config.MaxShaderComplexityHotspotFraction ? FColor(255, 95, 95, 255) : FColor(125, 230, 155, 255));
+			BlitPanel(2, QuadPanel, FString::Printf(TEXT("3 OVERDRAW HOT %.0f%%"), Report.QuadOverdrawHotspotFraction * 100.0f),
+				Report.QuadOverdrawHotspotFraction > Config.MaxQuadOverdrawHotspotFraction ? FColor(255, 110, 85, 255) : FColor(135, 210, 255, 255));
+
+			// Panel 4: Thread & Top GPU Self-Time Pass Bar Chart.
+			{
+				const int32 Ox = 3 * (PanelRes + Gap);
+				const int32 Oy = HeaderH;
+				FillRectSolid(Canvas, CanvasW, CanvasH, Ox, 0, Ox + PanelRes, HeaderH, FColor(22, 27, 36, 255));
+				DrawBitmapText(Canvas, CanvasW, CanvasH, TruncateAsciiLabel(TEXT("4 THREADS & TOP GPU PASSES"), MaxHeaderChars), Ox + 8, HeaderTextY, FColor(245, 210, 110, 255), HeaderScale);
+				FillRectSolid(Canvas, CanvasW, CanvasH, Ox, Oy, Ox + PanelRes, Oy + PanelRes, FColor(16, 20, 27, 255));
+
+				const bool bHasBudget = (Config.MaxFrameTimeMs > 0.0f);
+				const float MaxBarMs = FMath::Max3(bHasBudget ? (Config.MaxFrameTimeMs * 1.25f) : 16.67f, Report.P99FrameMs * 1.05f, 16.67f);
+				const int32 LabelW = FMath::Min(86, PanelRes / 3);
+				const int32 BarX0 = Ox + LabelW;
+				const int32 BarMaxW = FMath::Max(PanelRes - LabelW - 14, 40);
+
+				struct FThreadRow
+				{
+					const TCHAR* Name;
+					float Ms;
+					FColor Color;
+				};
+				const FThreadRow Threads[5] = {
+					{ TEXT("FRAME"),  Report.MedianFrameMs,        (bHasBudget && Report.MedianFrameMs > Config.MaxFrameTimeMs) ? FColor(235, 65, 65, 255) : FColor(70, 205, 120, 255) },
+					{ TEXT("GAME"),   Report.MedianGameThreadMs,   FColor(85, 175, 245, 255) },
+					{ TEXT("RENDER"), Report.MedianRenderThreadMs, FColor(170, 120, 245, 255) },
+					{ TEXT("RHI"),    Report.MedianRhiThreadMs,    FColor(240, 170, 75, 255) },
+					{ TEXT("GPU"),    Report.MedianGpuMs,          (bHasBudget && Report.MedianGpuMs > Config.MaxFrameTimeMs) ? FColor(245, 85, 75, 255) : FColor(75, 225, 215, 255) }
+				};
+
+				int32 CurY = Oy + 12;
+				for (int32 r = 0; r < 5; ++r)
+				{
+					DrawBitmapText(Canvas, CanvasW, CanvasH, Threads[r].Name, Ox + 8, CurY + 2, FColor(210, 220, 232, 255), 1);
+					FillRectSolid(Canvas, CanvasW, CanvasH, BarX0, CurY, BarX0 + BarMaxW, CurY + 13, FColor(30, 36, 48, 255));
+					const int32 FillW = FMath::Clamp(FMath::RoundToInt((Threads[r].Ms / MaxBarMs) * static_cast<float>(BarMaxW)), 0, BarMaxW);
+					if (FillW > 0)
+					{
+						FillRectSolid(Canvas, CanvasW, CanvasH, BarX0, CurY, BarX0 + FillW, CurY + 13, Threads[r].Color);
+					}
+					DrawBitmapText(Canvas, CanvasW, CanvasH, FString::Printf(TEXT("%.1fms"), Threads[r].Ms), BarX0 + 4, CurY + 3, FColor(250, 250, 250, 255), 1);
+					CurY += 18;
+				}
+				if (bHasBudget)
+				{
+					const int32 BudgetLineX = BarX0 + FMath::Clamp(FMath::RoundToInt((Config.MaxFrameTimeMs / MaxBarMs) * static_cast<float>(BarMaxW)), 1, BarMaxW);
+					DrawLineSegment(Canvas, CanvasW, CanvasH, BudgetLineX, Oy + 8, BudgetLineX, CurY - 2, FColor(255, 75, 75, 255), 1);
+					DrawBitmapText(Canvas, CanvasW, CanvasH, FString::Printf(TEXT("BUDGET %.1fms"), Config.MaxFrameTimeMs), FMath::Clamp(BudgetLineX - 42, Ox + 8, Ox + PanelRes - 90), CurY + 1, FColor(255, 115, 115, 255), 1);
+					CurY += 16;
+				}
+				else
+				{
+					CurY += 6;
+				}
+
+				DrawLineSegment(Canvas, CanvasW, CanvasH, Ox + 8, CurY, Ox + PanelRes - 8, CurY, FColor(55, 65, 82, 255), 1);
+				CurY += 8;
+
+				const int32 MaxRowChars = FMath::Max((PanelRes - 16) / 6, 18);
+				if (Report.TopPasses.Num() > 0)
+				{
+					DrawBitmapText(Canvas, CanvasW, CanvasH, TruncateAsciiLabel(FString::Printf(TEXT("TOP GPU SELF PASSES (TOT %.1fms)"), Report.TotalProfiledGpuMs), MaxRowChars), Ox + 8, CurY, FColor(235, 210, 120, 255), 1);
+					CurY += 14;
+					const float PassScaleMs = FMath::Max(Report.TotalProfiledGpuMs, 1.0f);
+					const int32 MaxRows = FMath::Min(Report.TopPasses.Num(), 7);
+					for (int32 i = 0; i < MaxRows && CurY + 20 < Oy + PanelRes - 10; ++i)
+					{
+						const FPerfGpuPassEntry& P = Report.TopPasses[i];
+						const FColor BarCol = (Config.MaxSinglePassDominancePct > 0.0f && P.ShareOfGpuPct > Config.MaxSinglePassDominancePct)
+							? FColor(235, 75, 75, 255)
+							: ((P.ShareOfGpuPct > 20.0f) ? FColor(240, 175, 65, 255) : FColor(75, 195, 225, 255));
+						const FString PassTitle = FString::Printf(
+							TEXT("%s %.1fms (%.0f%% x%d)"),
+							*TruncateAsciiLabel(P.EventName, FMath::Max(MaxRowChars - 18, 8)),
+							P.ExclusiveSelfMs,
+							P.ShareOfGpuPct,
+							P.DispatchCount);
+						DrawBitmapText(Canvas, CanvasW, CanvasH, TruncateAsciiLabel(PassTitle, MaxRowChars), Ox + 8, CurY, FColor(220, 228, 240, 255), 1);
+						CurY += 9;
+						FillRectSolid(Canvas, CanvasW, CanvasH, Ox + 8, CurY, Ox + PanelRes - 8, CurY + 7, FColor(30, 36, 48, 255));
+						const int32 Pw = FMath::Clamp(FMath::RoundToInt((P.ExclusiveSelfMs / PassScaleMs) * static_cast<float>(PanelRes - 16)), 0, PanelRes - 16);
+						if (Pw > 0)
+						{
+							FillRectSolid(Canvas, CanvasW, CanvasH, Ox + 8, CurY, Ox + 8 + Pw, CurY + 7, BarCol);
+						}
+						CurY += 12;
+					}
+				}
+				else
+				{
+					DrawBitmapText(Canvas, CanvasW, CanvasH, TruncateAsciiLabel(TEXT("SCENE INVENTORY (NO GPU PROFILE)"), MaxRowChars), Ox + 8, CurY, FColor(180, 195, 215, 255), 1);
+					CurY += 16;
+					DrawBitmapText(Canvas, CanvasW, CanvasH, FString::Printf(TEXT("VISIBLE MESHES: %d"), Report.TotalVisibleMeshComponents), Ox + 8, CurY, FColor(215, 225, 238, 255), 1);
+					CurY += 14;
+					DrawBitmapText(Canvas, CanvasW, CanvasH, FString::Printf(TEXT("ACTIVE DEFORMERS: %d (%dV)"), Report.ActiveMeshDeformerCount, Report.ActiveMeshDeformerVertices), Ox + 8, CurY, FColor(215, 225, 238, 255), 1);
+					CurY += 14;
+					DrawBitmapText(Canvas, CanvasW, CanvasH, FString::Printf(TEXT("OFFSCREEN DEFORMERS: %d"), Report.OffscreenActiveDeformerCount), Ox + 8, CurY, FColor(255, 175, 95, 255), 1);
+					CurY += 14;
+					DrawBitmapText(Canvas, CanvasW, CanvasH, FString::Printf(TEXT("OFFSCREEN CLOTH/GROOM: %d/%d"), Report.OffscreenActiveClothCount, Report.OffscreenActiveGroomCount), Ox + 8, CurY, FColor(215, 225, 238, 255), 1);
+				}
+
+				if (Report.bRanSubsystemAblation && !Report.TopAblationCulprit.IsEmpty() && CurY + 14 < Oy + PanelRes - 4)
+				{
+					DrawBitmapText(
+						Canvas,
+						CanvasW,
+						CanvasH,
+						TruncateAsciiLabel(FString::Printf(TEXT("TOP ABLATION: %s"), *Report.TopAblationCulprit), MaxRowChars),
+						Ox + 8,
+						Oy + PanelRes - 14,
+						FColor(255, 165, 90, 255),
+						1);
+				}
+
+				DrawRectOutline(Canvas, CanvasW, CanvasH, Ox, Oy, Ox + PanelRes - 1, Oy + PanelRes - 1, FColor(55, 65, 82, 255), 1);
+			}
+
+			// Footer status banner.
+			const int32 FootY = HeaderH + PanelRes;
+			FillRectSolid(Canvas, CanvasW, CanvasH, 0, FootY, CanvasW, CanvasH, Report.bPassed ? FColor(18, 42, 28, 255) : FColor(58, 20, 22, 255));
+			const int32 MaxFootChars = FMath::Max((CanvasW - 20) / 6, 40);
+			const FString FooterLine1 = FString::Printf(
+				TEXT("%s [%s] | %.1f FPS | p50=%.1fms p99=%.1fms (Hitch %.2fx) | GPU=%.1fms | Bot=%s | Draws=%d Prims=%d"),
+				Report.bPassed ? TEXT("PASS") : TEXT("FAIL"),
+				*Report.FailureCode,
+				Report.MedianFps,
+				Report.MedianFrameMs,
+				Report.P99FrameMs,
+				Report.HitchRatio,
+				Report.MedianGpuMs,
+				*Report.PrimaryBottleneckThread,
+				Report.DrawCalls,
+				Report.Primitives);
+			const FString FooterLine2 = FString::Printf(
+				TEXT("GPU=%s | Res=%dx%d SP=%.0f%% | Deformers=%d (Offscreen=%d) | VRAM=%.0f/%.0fMB | TexOver=%.1fMB | PSO=%d"),
+				*TruncateAsciiLabel(Report.GpuAdapterName, 26),
+				Report.ViewportResolution.X,
+				Report.ViewportResolution.Y,
+				Report.ScreenPercentage,
+				Report.ActiveMeshDeformerCount,
+				Report.OffscreenActiveDeformerCount,
+				Report.VramUsedMb,
+				Report.VramBudgetMb,
+				Report.TextureStreamingOverBudgetMb,
+				Report.PsoPrecompilesRemaining);
+			DrawBitmapText(Canvas, CanvasW, CanvasH, TruncateAsciiLabel(FooterLine1, MaxFootChars), 10, FootY + 5, Report.bPassed ? FColor(150, 255, 185, 255) : FColor(255, 160, 150, 255), 1);
+			DrawBitmapText(Canvas, CanvasW, CanvasH, TruncateAsciiLabel(FooterLine2, MaxFootChars), 10, FootY + 20, FColor(200, 212, 228, 255), 1);
+
+			return SaveColorBufferToPng(FPaths::ConvertRelativePathToFull(OutputPngPath), CanvasW, CanvasH, Canvas);
+		}
+
+		struct FSavedPrimitiveState
+		{
+			TWeakObjectPtr<UPrimitiveComponent> Comp;
+			bool bWasVisible = true;
+			bool bWasTickEnabled = true;
+			bool bWasNiagaraPaused = false;
+			bool bTouchedNiagaraPause = false;
+			bool bWasChaosClothSuspended = false;
+			bool bTouchedChaosClothSuspend = false;
+		};
+
+		struct FSavedDeformerState
+		{
+			TWeakObjectPtr<USkinnedMeshComponent> Comp;
+			bool bSavedSetMeshDeformer = false;
+			bool bSavedAlwaysUseMeshDeformer = false;
+			TWeakObjectPtr<UMeshDeformer> SavedDeformer;
+			// Preserve the ORIGINAL MeshDeformerInstanceSettings object intact (including C++ ComponentResolver & subobjects).
+			TStrongObjectPtr<UMeshDeformerInstanceSettings> SavedOriginalSettings;
+		};
+
+		struct FSavedClothState
+		{
+			TWeakObjectPtr<UPrimitiveComponent> Comp;
+			bool bIsSkelMesh = false;
+			bool bWasSuspended = false;
+			bool bWasVisible = true;
+			bool bWasTickEnabled = true;
+		};
+
+		struct FSavedLightState
+		{
+			TWeakObjectPtr<ULightComponent> Light;
+			bool bWasVisible = true;
+			bool bWasCastShadows = true;
+		};
+
+		static FPerfSubsystemAblationEntry RunAblationBucket(
+			const FString& BucketName,
+			int32 AffectedCount,
+			float BaselineMedianFrameMs,
+			float BaselineMedianGpuMs,
+			const TWeakObjectPtr<UWorld>& WeakWorld,
+			const FResolvedCameraAndViewport& Ctx,
+			USceneCaptureComponent2D* HeadlessCaptureComp,
+			bool bHardwareRhi,
+			int32 AblationWarmup,
+			int32 AblationSamples,
+			TFunctionRef<void()> DisableFn,
+			TFunctionRef<void()> RestoreFn,
+			bool* OutWorldInvalidated = nullptr)
+		{
+			FPerfSubsystemAblationEntry Entry;
+			Entry.BucketName = BucketName;
+			Entry.AffectedComponentCount = AffectedCount;
+			Entry.BaselineMedianFrameMs = BaselineMedianFrameMs;
+			Entry.AblatedMedianFrameMs = BaselineMedianFrameMs;
+			if (!WeakWorld.IsValid())
+			{
+				if (OutWorldInvalidated)
+				{
+					*OutWorldInvalidated = true;
+				}
+				return Entry;
+			}
+			if (AffectedCount <= 0)
+			{
+				return Entry;
+			}
+
+			ON_SCOPE_EXIT
+			{
+				RestoreFn();
+				if (UWorld* W = WeakWorld.Get())
+				{
+					W->SendAllEndOfFrameUpdates();
+				}
+				if (bHardwareRhi)
+				{
+					FlushRenderingCommands();
+				}
+			};
+
+			DisableFn();
+			if (UWorld* W = WeakWorld.Get())
+			{
+				W->SendAllEndOfFrameUpdates();
+			}
+			if (bHardwareRhi)
+			{
+				FlushRenderingCommands();
+			}
+
+			const FFrameTimingBatch AblatedBatch = RunTimingBatch(
+				WeakWorld, Ctx, HeadlessCaptureComp, bHardwareRhi, AblationWarmup, AblationSamples);
+			if (AblatedBatch.bWorldInvalidated || !WeakWorld.IsValid() || AblatedBatch.FrameMs.Num() == 0)
+			{
+				if (OutWorldInvalidated)
+				{
+					*OutWorldInvalidated = true;
+				}
+				return Entry;
+			}
+			const float AblatedFrameMs = ComputePercentile(AblatedBatch.FrameMs, 0.50f);
+			const float AblatedGpuMs = ComputePercentile(AblatedBatch.GpuMs, 0.50f);
+
+			Entry.AblatedMedianFrameMs = AblatedFrameMs;
+			Entry.DeltaFrameMs = BaselineMedianFrameMs - AblatedFrameMs;
+			Entry.DeltaGpuMs = BaselineMedianGpuMs - AblatedGpuMs;
+			Entry.CostSharePct = (BaselineMedianFrameMs > 0.01f)
+				? (FMath::Max(0.0f, Entry.DeltaFrameMs) / BaselineMedianFrameMs * 100.0f)
+				: 0.0f;
+			return Entry;
+		}
+
+		// Matches UE 5.9 LaunchEngineLoop.cpp:5657-5665:
+		//   "Frame <digits>" or "Frame <digits> (CsvFrame <digits>)"
+		// Returns true when the leading segment is a volatile frame token and outputs the remainder after '/' (or empty if standalone).
+		static bool SplitVolatileFrameSegment(const FString& Path, FString& OutRemainder)
+		{
+			if (!Path.StartsWith(TEXT("Frame "), ESearchCase::CaseSensitive))
+			{
+				return false;
+			}
+			int32 Idx = 6;
+			while (Idx < Path.Len() && FChar::IsDigit(Path[Idx]))
+			{
+				++Idx;
+			}
+			if (Idx == 6)
+			{
+				return false;
+			}
+			// Optional " (CsvFrame <digits>)" suffix when CSV profiler is active.
+			if (Path.Mid(Idx).StartsWith(TEXT(" (CsvFrame "), ESearchCase::CaseSensitive))
+			{
+				int32 CsvIdx = Idx + 11;
+				const int32 DigitsStart = CsvIdx;
+				while (CsvIdx < Path.Len() && FChar::IsDigit(Path[CsvIdx]))
+				{
+					++CsvIdx;
+				}
+				if (CsvIdx > DigitsStart && CsvIdx < Path.Len() && Path[CsvIdx] == TEXT(')'))
+				{
+					Idx = CsvIdx + 1;
+				}
+			}
+			if (Idx == Path.Len())
+			{
+				OutRemainder.Reset();
+				return true;
+			}
+			if (Path[Idx] == TEXT('/'))
+			{
+				OutRemainder = Path.Mid(Idx + 1);
+				return true;
+			}
+			return false;
+		}
+
+		static FString StripVolatileFramePrefix(const FString& Path)
+		{
+			FString Remainder;
+			if (SplitVolatileFrameSegment(Path, Remainder))
+			{
+				return Remainder.IsEmpty() ? TEXT("Frame") : Remainder;
+			}
+			return Path;
+		}
+	} // namespace PerfOpticsInternal
+
+	bool ParseProfileGpuJsonTree(
+		const FString& ProfileGpuJson,
+		float& OutTotalGpuMs,
+		TArray<FPerfGpuPassEntry>& OutPasses,
+		int32 MaxTopPasses,
+		float* OutTruncatedPassFloorMs)
+	{
+		OutTotalGpuMs = 0.0f;
+		OutPasses.Reset();
+		if (OutTruncatedPassFloorMs)
+		{
+			*OutTruncatedPassFloorMs = 0.0f;
+		}
+		if (ProfileGpuJson.IsEmpty())
+		{
+			return false;
+		}
+
+		TArray<TSharedPtr<FJsonValue>> JsonArray;
+		const TSharedRef<TJsonReader<>> Reader = TJsonReaderFactory<>::Create(ProfileGpuJson);
+		if (!FJsonSerializer::Deserialize(Reader, JsonArray) || JsonArray.Num() == 0)
+		{
+			return false;
+		}
+
+		struct FRawNode
+		{
+			FString EventName;
+			FString FullPath;
+			FString Queue;
+			int32 Depth = 0;
+			float InclusiveMs = 0.0f;
+			float DirectChildrenMs = 0.0f;
+		};
+
+		TArray<FRawNode> Nodes;
+		Nodes.Reserve(JsonArray.Num());
+		for (const TSharedPtr<FJsonValue>& Val : JsonArray)
+		{
+			if (!Val.IsValid() || Val->Type != EJson::Object)
+			{
+				continue;
+			}
+			const TSharedPtr<FJsonObject> Obj = Val->AsObject();
+			if (!Obj.IsValid())
+			{
+				continue;
+			}
+			FRawNode Node;
+			Obj->TryGetStringField(TEXT("EventName"), Node.EventName);
+			Obj->TryGetStringField(TEXT("FullPath"), Node.FullPath);
+			Obj->TryGetStringField(TEXT("Queue"), Node.Queue);
+			if (Node.Queue.IsEmpty())
+			{
+				Node.Queue = TEXT("Graphics");
+			}
+			double Dur = 0.0;
+			Obj->TryGetNumberField(TEXT("GPUDurationMs"), Dur);
+			Node.InclusiveMs = FMath::IsFinite(Dur) ? FMath::Max(0.0f, static_cast<float>(Dur)) : 0.0f;
+			int32 Depth = 0;
+			Obj->TryGetNumberField(TEXT("Depth"), Depth);
+			Node.Depth = FMath::Max(0, Depth);
+			Nodes.Add(MoveTemp(Node));
+		}
+
+		if (Nodes.Num() == 0)
+		{
+			return false;
+		}
+
+		// Compute exact direct-child sums from the pre-order DFS traversal per queue.
+		TArray<int32> Stack;
+		FString CurrentQueue;
+		for (int32 i = 0; i < Nodes.Num(); ++i)
+		{
+			FRawNode& N = Nodes[i];
+			if (N.Depth == 0 || N.Queue != CurrentQueue)
+			{
+				Stack.Reset();
+				CurrentQueue = N.Queue;
+			}
+			while (Stack.Num() > 0 && Nodes[Stack.Last()].Depth >= N.Depth)
+			{
+				Stack.Pop();
+			}
+			if (Stack.Num() > 0)
+			{
+				Nodes[Stack.Last()].DirectChildrenMs += N.InclusiveMs;
+			}
+			Stack.Push(i);
+		}
+
+		TMap<FString, float> QueueRootTotals;
+		TMap<FString, int32> AggIndexByKey;
+		TArray<FPerfGpuPassEntry> Aggregated;
+
+		float FallbackDepth1Total = 0.0f;
+		float FallbackSelfTotal = 0.0f;
+
+		for (const FRawNode& N : Nodes)
+		{
+			const float SelfMs = FMath::Max(0.0f, N.InclusiveMs - N.DirectChildrenMs);
+			const bool bIsSyntheticRoot = (N.Depth == 0) || (N.EventName == TEXT("<root>"));
+			if (bIsSyntheticRoot)
+			{
+				QueueRootTotals.FindOrAdd(N.Queue) += N.InclusiveMs;
+				continue;
+			}
+
+			if (N.Depth == 1)
+			{
+				FallbackDepth1Total += N.InclusiveMs;
+			}
+			FallbackSelfTotal += SelfMs;
+
+			const FString RawPath = N.FullPath.IsEmpty() ? N.EventName : N.FullPath;
+			FString FrameRemainder;
+			const bool bIsStandaloneFrameNode = PerfOpticsInternal::SplitVolatileFrameSegment(RawPath, FrameRemainder) && FrameRemainder.IsEmpty();
+			const FString EffectivePath = PerfOpticsInternal::StripVolatileFramePrefix(RawPath);
+			const FString EffectiveName = bIsStandaloneFrameNode ? TEXT("Frame") : N.EventName;
+			const FString Key = N.Queue + TEXT("|") + EffectivePath;
+			if (const int32* ExistingIdx = AggIndexByKey.Find(Key))
+			{
+				FPerfGpuPassEntry& E = Aggregated[*ExistingIdx];
+				E.InclusiveMs += N.InclusiveMs;
+				E.ExclusiveSelfMs += SelfMs;
+				E.DispatchCount += 1;
+			}
+			else
+			{
+				FPerfGpuPassEntry Entry;
+				Entry.EventName = EffectiveName;
+				Entry.FullPath = EffectivePath;
+				Entry.Queue = N.Queue;
+				Entry.Depth = N.Depth;
+				Entry.InclusiveMs = N.InclusiveMs;
+				Entry.ExclusiveSelfMs = SelfMs;
+				Entry.DispatchCount = 1;
+				const int32 NewIdx = Aggregated.Add(MoveTemp(Entry));
+				AggIndexByKey.Add(Key, NewIdx);
+			}
+		}
+
+		// Total GPU time is the max busy queue root (Graphics dominates; AsyncCompute overlaps in wall time).
+		float MaxQueueRootMs = 0.0f;
+		for (const TPair<FString, float>& Pair : QueueRootTotals)
+		{
+			MaxQueueRootMs = FMath::Max(MaxQueueRootMs, Pair.Value);
+		}
+		if (MaxQueueRootMs > 0.0f)
+		{
+			OutTotalGpuMs = MaxQueueRootMs;
+		}
+		else if (FallbackDepth1Total > 0.0f)
+		{
+			OutTotalGpuMs = FallbackDepth1Total;
+		}
+		else
+		{
+			OutTotalGpuMs = FallbackSelfTotal;
+		}
+
+		for (FPerfGpuPassEntry& E : Aggregated)
+		{
+			E.ShareOfGpuPct = (OutTotalGpuMs > 1.0e-4f)
+				? FMath::Clamp((E.ExclusiveSelfMs / OutTotalGpuMs) * 100.0f, 0.0f, 100.0f)
+				: 0.0f;
+		}
+
+		Aggregated.Sort([](const FPerfGpuPassEntry& A, const FPerfGpuPassEntry& B)
+		{
+			if (!FMath::IsNearlyEqual(A.ExclusiveSelfMs, B.ExclusiveSelfMs, 1.0e-4f))
+			{
+				return A.ExclusiveSelfMs > B.ExclusiveSelfMs;
+			}
+			if (!FMath::IsNearlyEqual(A.InclusiveMs, B.InclusiveMs, 1.0e-4f))
+			{
+				return A.InclusiveMs > B.InclusiveMs;
+			}
+			return A.FullPath < B.FullPath;
+		});
+
+		const int32 Limit = (MaxTopPasses > 0) ? FMath::Min(MaxTopPasses, Aggregated.Num()) : Aggregated.Num();
+		if (OutTruncatedPassFloorMs)
+		{
+			*OutTruncatedPassFloorMs = (MaxTopPasses > 0 && Aggregated.Num() > MaxTopPasses)
+				? FMath::Max(0.0f, Aggregated[MaxTopPasses].ExclusiveSelfMs)
+				: 0.0f;
+		}
+		OutPasses.Reserve(Limit);
+		for (int32 i = 0; i < Limit; ++i)
+		{
+			OutPasses.Add(MoveTemp(Aggregated[i]));
+		}
+		return true;
+	}
+
+	FString SerializePerfOpticsReportToJson(const FPerfOpticsReport& Report)
+	{
+		TSharedRef<FJsonObject> Root = MakeShared<FJsonObject>();
+		Root->SetBoolField(TEXT("passed"), Report.bPassed);
+		Root->SetBoolField(TEXT("used_hardware_rhi"), Report.bUsedHardwareRhi);
+		Root->SetStringField(TEXT("execution_mode"), Report.ExecutionMode);
+		Root->SetStringField(TEXT("failure_code"), Report.FailureCode);
+
+		TArray<TSharedPtr<FJsonValue>> CodesArr;
+		for (const FString& C : Report.FailureCodes)
+		{
+			CodesArr.Add(MakeShared<FJsonValueString>(C));
+		}
+		Root->SetArrayField(TEXT("failure_codes"), CodesArr);
+
+		Root->SetNumberField(TEXT("sampled_frame_count"), Report.SampledFrameCount);
+		Root->SetNumberField(TEXT("median_frame_ms"), Report.MedianFrameMs);
+		Root->SetNumberField(TEXT("mean_frame_ms"), Report.MeanFrameMs);
+		Root->SetNumberField(TEXT("p90_frame_ms"), Report.P90FrameMs);
+		Root->SetNumberField(TEXT("p99_frame_ms"), Report.P99FrameMs);
+		Root->SetNumberField(TEXT("max_frame_ms"), Report.MaxFrameMs);
+		Root->SetNumberField(TEXT("median_fps"), Report.MedianFps);
+		Root->SetNumberField(TEXT("hitch_ratio"), Report.HitchRatio);
+
+		Root->SetNumberField(TEXT("median_game_thread_ms"), Report.MedianGameThreadMs);
+		Root->SetNumberField(TEXT("median_render_thread_ms"), Report.MedianRenderThreadMs);
+		Root->SetNumberField(TEXT("median_rhi_thread_ms"), Report.MedianRhiThreadMs);
+		Root->SetNumberField(TEXT("median_gpu_ms"), Report.MedianGpuMs);
+		Root->SetStringField(TEXT("primary_bottleneck_thread"), Report.PrimaryBottleneckThread);
+
+		Root->SetNumberField(TEXT("total_profiled_gpu_ms"), Report.TotalProfiledGpuMs);
+		Root->SetStringField(TEXT("top_self_pass_name"), Report.TopSelfPassName);
+		Root->SetStringField(TEXT("top_self_pass_full_path"), Report.TopSelfPassFullPath);
+		Root->SetNumberField(TEXT("top_self_pass_ms"), Report.TopSelfPassMs);
+		Root->SetNumberField(TEXT("top_self_pass_dominance_pct"), Report.TopSelfPassDominancePct);
+		Root->SetNumberField(TEXT("max_pass_dispatches_per_frame"), Report.MaxPassDispatchesPerFrame);
+		Root->SetStringField(TEXT("most_dispatched_pass_name"), Report.MostDispatchedPassName);
+
+		TArray<TSharedPtr<FJsonValue>> PassArr;
+		for (const FPerfGpuPassEntry& P : Report.TopPasses)
+		{
+			TSharedRef<FJsonObject> Obj = MakeShared<FJsonObject>();
+			Obj->SetStringField(TEXT("event_name"), P.EventName);
+			Obj->SetStringField(TEXT("full_path"), P.FullPath);
+			Obj->SetStringField(TEXT("queue"), P.Queue);
+			Obj->SetNumberField(TEXT("depth"), P.Depth);
+			Obj->SetNumberField(TEXT("inclusive_ms"), P.InclusiveMs);
+			Obj->SetNumberField(TEXT("exclusive_self_ms"), P.ExclusiveSelfMs);
+			Obj->SetNumberField(TEXT("dispatch_count"), P.DispatchCount);
+			Obj->SetNumberField(TEXT("share_of_gpu_pct"), P.ShareOfGpuPct);
+			PassArr.Add(MakeShared<FJsonValueObject>(Obj));
+		}
+		Root->SetArrayField(TEXT("top_passes"), PassArr);
+		Root->SetNumberField(TEXT("truncated_pass_floor_ms"), Report.TruncatedPassFloorMs);
+
+		Root->SetNumberField(TEXT("draw_calls"), Report.DrawCalls);
+		Root->SetNumberField(TEXT("primitives"), Report.Primitives);
+		Root->SetNumberField(TEXT("vram_used_mb"), Report.VramUsedMb);
+		Root->SetNumberField(TEXT("vram_budget_mb"), Report.VramBudgetMb);
+		Root->SetNumberField(TEXT("texture_streaming_pool_budget_mb"), Report.TextureStreamingPoolBudgetMb);
+		Root->SetNumberField(TEXT("texture_streaming_required_mb"), Report.TextureStreamingRequiredMb);
+		Root->SetNumberField(TEXT("texture_streaming_over_budget_mb"), Report.TextureStreamingOverBudgetMb);
+		Root->SetNumberField(TEXT("pso_precompiles_remaining"), Report.PsoPrecompilesRemaining);
+
+		Root->SetNumberField(TEXT("shader_complexity_mean_normalized"), Report.ShaderComplexityMeanNormalized);
+		Root->SetNumberField(TEXT("shader_complexity_hotspot_fraction"), Report.ShaderComplexityHotspotFraction);
+		Root->SetNumberField(TEXT("quad_overdraw_mean"), Report.QuadOverdrawMean);
+		Root->SetNumberField(TEXT("quad_overdraw_hotspot_fraction"), Report.QuadOverdrawHotspotFraction);
+
+		Root->SetNumberField(TEXT("total_visible_mesh_components"), Report.TotalVisibleMeshComponents);
+		Root->SetNumberField(TEXT("active_mesh_deformer_count"), Report.ActiveMeshDeformerCount);
+		Root->SetNumberField(TEXT("active_mesh_deformer_vertices"), Report.ActiveMeshDeformerVertices);
+		Root->SetNumberField(TEXT("offscreen_active_deformer_count"), Report.OffscreenActiveDeformerCount);
+		Root->SetNumberField(TEXT("offscreen_active_deformer_vertices"), Report.OffscreenActiveDeformerVertices);
+		Root->SetNumberField(TEXT("offscreen_active_cloth_count"), Report.OffscreenActiveClothCount);
+		Root->SetNumberField(TEXT("offscreen_active_groom_count"), Report.OffscreenActiveGroomCount);
+		Root->SetNumberField(TEXT("offscreen_active_vfx_count"), Report.OffscreenActiveVfxCount);
+		Root->SetNumberField(TEXT("offscreen_active_shadow_light_count"), Report.OffscreenActiveShadowLightCount);
+
+		TArray<TSharedPtr<FJsonValue>> OffActorsArr;
+		for (const FString& Name : Report.OffscreenActiveActorNames)
+		{
+			OffActorsArr.Add(MakeShared<FJsonValueString>(Name));
+		}
+		Root->SetArrayField(TEXT("offscreen_active_actor_names"), OffActorsArr);
+
+		Root->SetBoolField(TEXT("ran_subsystem_ablation"), Report.bRanSubsystemAblation);
+		Root->SetStringField(TEXT("top_ablation_culprit"), Report.TopAblationCulprit);
+		Root->SetNumberField(TEXT("offscreen_ablation_delta_ms"), Report.OffscreenAblationDeltaMs);
+		Root->SetNumberField(TEXT("offscreen_cost_fraction"), Report.OffscreenCostFraction);
+
+		TArray<TSharedPtr<FJsonValue>> AblArr;
+		for (const FPerfSubsystemAblationEntry& A : Report.AblationResults)
+		{
+			TSharedRef<FJsonObject> Obj = MakeShared<FJsonObject>();
+			Obj->SetStringField(TEXT("bucket_name"), A.BucketName);
+			Obj->SetNumberField(TEXT("affected_component_count"), A.AffectedComponentCount);
+			Obj->SetNumberField(TEXT("baseline_median_frame_ms"), A.BaselineMedianFrameMs);
+			Obj->SetNumberField(TEXT("ablated_median_frame_ms"), A.AblatedMedianFrameMs);
+			Obj->SetNumberField(TEXT("delta_frame_ms"), A.DeltaFrameMs);
+			Obj->SetNumberField(TEXT("delta_gpu_ms"), A.DeltaGpuMs);
+			Obj->SetNumberField(TEXT("cost_share_pct"), A.CostSharePct);
+			AblArr.Add(MakeShared<FJsonValueObject>(Obj));
+		}
+		Root->SetArrayField(TEXT("ablation_results"), AblArr);
+
+		Root->SetStringField(TEXT("gpu_adapter_name"), Report.GpuAdapterName);
+		Root->SetNumberField(TEXT("viewport_width"), Report.ViewportResolution.X);
+		Root->SetNumberField(TEXT("viewport_height"), Report.ViewportResolution.Y);
+		Root->SetNumberField(TEXT("screen_percentage"), Report.ScreenPercentage);
+		Root->SetBoolField(TEXT("hwrt_enabled"), Report.bHwrtEnabled);
+		Root->SetStringField(TEXT("scalability_summary"), Report.ScalabilitySummary);
+		Root->SetStringField(TEXT("diagnostic_strip_png_path"), Report.DiagnosticStripPngPath);
+
+		FString OutJson;
+		const TSharedRef<TJsonWriter<>> Writer = TJsonWriterFactory<>::Create(&OutJson);
+		FJsonSerializer::Serialize(Root, Writer);
+		return OutJson;
+	}
+
+	bool DeserializePerfOpticsReportFromJson(
+		const FString& JsonOrPath,
+		FPerfOpticsReport& OutReport)
+	{
+		OutReport = FPerfOpticsReport();
+		if (JsonOrPath.IsEmpty())
+		{
+			return false;
+		}
+
+		const FString Trimmed = JsonOrPath.TrimStartAndEnd();
+		FString RawJson;
+		if (Trimmed.StartsWith(TEXT("{")))
+		{
+			RawJson = Trimmed;
+		}
+		else
+		{
+			if (!FPaths::FileExists(Trimmed) || !FFileHelper::LoadFileToString(RawJson, *Trimmed))
+			{
+				return false;
+			}
+		}
+
+		TSharedPtr<FJsonObject> Root;
+		const TSharedRef<TJsonReader<>> Reader = TJsonReaderFactory<>::Create(RawJson);
+		if (!FJsonSerializer::Deserialize(Reader, Root) || !Root.IsValid())
+		{
+			return false;
+		}
+
+		// Require core perf-optics schema keys so empty "{}" or unrelated JSON fails closed.
+		double RequiredMedianFrame = 0.0;
+		if (!Root->TryGetNumberField(TEXT("median_frame_ms"), RequiredMedianFrame) ||
+			!FMath::IsFinite(RequiredMedianFrame) ||
+			!Root->HasTypedField<EJson::String>(TEXT("execution_mode")))
+		{
+			return false;
+		}
+
+		auto ReadFloat = [&Root](const TCHAR* Key, float& Target)
+		{
+			double V = 0.0;
+			if (Root->TryGetNumberField(Key, V) && FMath::IsFinite(V))
+			{
+				Target = static_cast<float>(V);
+			}
+		};
+		auto ReadInt = [&Root](const TCHAR* Key, int32& Target)
+		{
+			int32 V = 0;
+			if (Root->TryGetNumberField(Key, V))
+			{
+				Target = V;
+			}
+		};
+
+		Root->TryGetBoolField(TEXT("passed"), OutReport.bPassed);
+		Root->TryGetBoolField(TEXT("used_hardware_rhi"), OutReport.bUsedHardwareRhi);
+		Root->TryGetStringField(TEXT("execution_mode"), OutReport.ExecutionMode);
+		Root->TryGetStringField(TEXT("failure_code"), OutReport.FailureCode);
+		const TArray<TSharedPtr<FJsonValue>>* CodesArr = nullptr;
+		if (Root->TryGetArrayField(TEXT("failure_codes"), CodesArr))
+		{
+			for (const TSharedPtr<FJsonValue>& V : *CodesArr)
+			{
+				FString S;
+				if (V.IsValid() && V->TryGetString(S))
+				{
+					OutReport.FailureCodes.Add(S);
+				}
+			}
+		}
+
+		ReadInt(TEXT("sampled_frame_count"), OutReport.SampledFrameCount);
+		ReadFloat(TEXT("median_frame_ms"), OutReport.MedianFrameMs);
+		ReadFloat(TEXT("mean_frame_ms"), OutReport.MeanFrameMs);
+		ReadFloat(TEXT("p90_frame_ms"), OutReport.P90FrameMs);
+		ReadFloat(TEXT("p99_frame_ms"), OutReport.P99FrameMs);
+		ReadFloat(TEXT("max_frame_ms"), OutReport.MaxFrameMs);
+		ReadFloat(TEXT("median_fps"), OutReport.MedianFps);
+		ReadFloat(TEXT("hitch_ratio"), OutReport.HitchRatio);
+		ReadFloat(TEXT("median_game_thread_ms"), OutReport.MedianGameThreadMs);
+		ReadFloat(TEXT("median_render_thread_ms"), OutReport.MedianRenderThreadMs);
+		ReadFloat(TEXT("median_rhi_thread_ms"), OutReport.MedianRhiThreadMs);
+		ReadFloat(TEXT("median_gpu_ms"), OutReport.MedianGpuMs);
+		Root->TryGetStringField(TEXT("primary_bottleneck_thread"), OutReport.PrimaryBottleneckThread);
+
+		ReadFloat(TEXT("total_profiled_gpu_ms"), OutReport.TotalProfiledGpuMs);
+		Root->TryGetStringField(TEXT("top_self_pass_name"), OutReport.TopSelfPassName);
+		Root->TryGetStringField(TEXT("top_self_pass_full_path"), OutReport.TopSelfPassFullPath);
+		ReadFloat(TEXT("top_self_pass_ms"), OutReport.TopSelfPassMs);
+		ReadFloat(TEXT("top_self_pass_dominance_pct"), OutReport.TopSelfPassDominancePct);
+		ReadInt(TEXT("max_pass_dispatches_per_frame"), OutReport.MaxPassDispatchesPerFrame);
+		Root->TryGetStringField(TEXT("most_dispatched_pass_name"), OutReport.MostDispatchedPassName);
+
+		ReadFloat(TEXT("truncated_pass_floor_ms"), OutReport.TruncatedPassFloorMs);
+		const TArray<TSharedPtr<FJsonValue>>* PassArr = nullptr;
+		if (Root->TryGetArrayField(TEXT("top_passes"), PassArr))
+		{
+			for (const TSharedPtr<FJsonValue>& V : *PassArr)
+			{
+				if (!V.IsValid() || V->Type != EJson::Object)
+				{
+					continue;
+				}
+				const TSharedPtr<FJsonObject> Obj = V->AsObject();
+				FPerfGpuPassEntry P;
+				Obj->TryGetStringField(TEXT("event_name"), P.EventName);
+				Obj->TryGetStringField(TEXT("full_path"), P.FullPath);
+				Obj->TryGetStringField(TEXT("queue"), P.Queue);
+				Obj->TryGetNumberField(TEXT("depth"), P.Depth);
+				double D = 0.0;
+				if (Obj->TryGetNumberField(TEXT("inclusive_ms"), D) && FMath::IsFinite(D)) P.InclusiveMs = static_cast<float>(D);
+				if (Obj->TryGetNumberField(TEXT("exclusive_self_ms"), D) && FMath::IsFinite(D)) P.ExclusiveSelfMs = static_cast<float>(D);
+				Obj->TryGetNumberField(TEXT("dispatch_count"), P.DispatchCount);
+				if (Obj->TryGetNumberField(TEXT("share_of_gpu_pct"), D) && FMath::IsFinite(D)) P.ShareOfGpuPct = static_cast<float>(D);
+				OutReport.TopPasses.Add(MoveTemp(P));
+			}
+		}
+
+		ReadInt(TEXT("draw_calls"), OutReport.DrawCalls);
+		ReadInt(TEXT("primitives"), OutReport.Primitives);
+		ReadFloat(TEXT("vram_used_mb"), OutReport.VramUsedMb);
+		ReadFloat(TEXT("vram_budget_mb"), OutReport.VramBudgetMb);
+		ReadFloat(TEXT("texture_streaming_pool_budget_mb"), OutReport.TextureStreamingPoolBudgetMb);
+		ReadFloat(TEXT("texture_streaming_required_mb"), OutReport.TextureStreamingRequiredMb);
+		ReadFloat(TEXT("texture_streaming_over_budget_mb"), OutReport.TextureStreamingOverBudgetMb);
+		ReadInt(TEXT("pso_precompiles_remaining"), OutReport.PsoPrecompilesRemaining);
+
+		ReadFloat(TEXT("shader_complexity_mean_normalized"), OutReport.ShaderComplexityMeanNormalized);
+		ReadFloat(TEXT("shader_complexity_hotspot_fraction"), OutReport.ShaderComplexityHotspotFraction);
+		ReadFloat(TEXT("quad_overdraw_mean"), OutReport.QuadOverdrawMean);
+		ReadFloat(TEXT("quad_overdraw_hotspot_fraction"), OutReport.QuadOverdrawHotspotFraction);
+
+		ReadInt(TEXT("total_visible_mesh_components"), OutReport.TotalVisibleMeshComponents);
+		ReadInt(TEXT("active_mesh_deformer_count"), OutReport.ActiveMeshDeformerCount);
+		ReadInt(TEXT("active_mesh_deformer_vertices"), OutReport.ActiveMeshDeformerVertices);
+		ReadInt(TEXT("offscreen_active_deformer_count"), OutReport.OffscreenActiveDeformerCount);
+		ReadInt(TEXT("offscreen_active_deformer_vertices"), OutReport.OffscreenActiveDeformerVertices);
+		ReadInt(TEXT("offscreen_active_cloth_count"), OutReport.OffscreenActiveClothCount);
+		ReadInt(TEXT("offscreen_active_groom_count"), OutReport.OffscreenActiveGroomCount);
+		ReadInt(TEXT("offscreen_active_vfx_count"), OutReport.OffscreenActiveVfxCount);
+		ReadInt(TEXT("offscreen_active_shadow_light_count"), OutReport.OffscreenActiveShadowLightCount);
+
+		const TArray<TSharedPtr<FJsonValue>>* OffActorsArr = nullptr;
+		if (Root->TryGetArrayField(TEXT("offscreen_active_actor_names"), OffActorsArr))
+		{
+			for (const TSharedPtr<FJsonValue>& V : *OffActorsArr)
+			{
+				FString Name;
+				if (V.IsValid() && V->TryGetString(Name))
+				{
+					OutReport.OffscreenActiveActorNames.Add(MoveTemp(Name));
+				}
+			}
+		}
+
+		Root->TryGetBoolField(TEXT("ran_subsystem_ablation"), OutReport.bRanSubsystemAblation);
+		Root->TryGetStringField(TEXT("top_ablation_culprit"), OutReport.TopAblationCulprit);
+		ReadFloat(TEXT("offscreen_ablation_delta_ms"), OutReport.OffscreenAblationDeltaMs);
+		ReadFloat(TEXT("offscreen_cost_fraction"), OutReport.OffscreenCostFraction);
+
+		const TArray<TSharedPtr<FJsonValue>>* AblArr = nullptr;
+		if (Root->TryGetArrayField(TEXT("ablation_results"), AblArr))
+		{
+			for (const TSharedPtr<FJsonValue>& V : *AblArr)
+			{
+				if (!V.IsValid() || V->Type != EJson::Object)
+				{
+					continue;
+				}
+				const TSharedPtr<FJsonObject> Obj = V->AsObject();
+				FPerfSubsystemAblationEntry A;
+				Obj->TryGetStringField(TEXT("bucket_name"), A.BucketName);
+				Obj->TryGetNumberField(TEXT("affected_component_count"), A.AffectedComponentCount);
+				double D = 0.0;
+				if (Obj->TryGetNumberField(TEXT("baseline_median_frame_ms"), D) && FMath::IsFinite(D)) A.BaselineMedianFrameMs = static_cast<float>(D);
+				if (Obj->TryGetNumberField(TEXT("ablated_median_frame_ms"), D) && FMath::IsFinite(D)) A.AblatedMedianFrameMs = static_cast<float>(D);
+				if (Obj->TryGetNumberField(TEXT("delta_frame_ms"), D) && FMath::IsFinite(D)) A.DeltaFrameMs = static_cast<float>(D);
+				if (Obj->TryGetNumberField(TEXT("delta_gpu_ms"), D) && FMath::IsFinite(D)) A.DeltaGpuMs = static_cast<float>(D);
+				if (Obj->TryGetNumberField(TEXT("cost_share_pct"), D) && FMath::IsFinite(D)) A.CostSharePct = static_cast<float>(D);
+				OutReport.AblationResults.Add(MoveTemp(A));
+			}
+		}
+
+		Root->TryGetStringField(TEXT("gpu_adapter_name"), OutReport.GpuAdapterName);
+		ReadInt(TEXT("viewport_width"), OutReport.ViewportResolution.X);
+		ReadInt(TEXT("viewport_height"), OutReport.ViewportResolution.Y);
+		ReadFloat(TEXT("screen_percentage"), OutReport.ScreenPercentage);
+		Root->TryGetBoolField(TEXT("hwrt_enabled"), OutReport.bHwrtEnabled);
+		Root->TryGetStringField(TEXT("scalability_summary"), OutReport.ScalabilitySummary);
+		Root->TryGetStringField(TEXT("diagnostic_strip_png_path"), OutReport.DiagnosticStripPngPath);
+		return true;
+	}
+
+	FPerfOpticsReport RunFramePerformanceDataOptics(
+		UWorld* World,
+		const FPerfOpticsConfig& Config)
+	{
+		using namespace PerfOpticsInternal;
+
+		FPerfOpticsReport Report;
+		Report.FailureCode = TEXT("NONE");
+
+		if (!IsValid(World))
+		{
+			Report.bPassed = false;
+			Report.FailureCode = TEXT("PERF_INVALID_WORLD");
+			AddUniqueFailureCode(Report, TEXT("PERF_INVALID_WORLD"));
+			Report.SummaryLog = TEXT("[AgentDataOptics — PerfOptics] Invalid or null UWorld.");
+			return Report;
+		}
+
+		const TWeakObjectPtr<UWorld> WeakWorld(World);
+		const bool bHardwareRhi = (!GUsingNullRHI && GDynamicRHI != nullptr && FApp::CanEverRender());
+		Report.bUsedHardwareRhi = bHardwareRhi;
+
+		const int32 WarmupFrames = FMath::Clamp(Config.WarmupFrames, 0, 32);
+		const int32 SampleFrames = FMath::Clamp(Config.SampleFrames, 1, 120);
+		const int32 StripRes = FMath::Clamp(Config.StripResolution, 256, 768);
+
+		// Scoped background-throttle, VSync, and MaxFPS overrides (priority-safe via FScopedIntCVarOverrides).
+		FScopedIntCVarOverrides ScopedPerfCVars(/*bInFlushBeforeAndAfter=*/false);
+#if WITH_EDITOR
+		bool bSavedThrottleBg = false;
+		bool bOverrodeThrottleBg = false;
+#endif
+		if (Config.bOverrideBackgroundThrottleAndVsync)
+		{
+			ScopedPerfCVars.OverrideIntIfNotEqual(TEXT("r.VSync"), 0);
+			ScopedPerfCVars.OverrideIntIfNotEqual(TEXT("r.VSyncEditor"), 0);
+			if (GetCVarFloatOrDefault(TEXT("t.MaxFPS"), 0.0f) > 0.0f)
+			{
+				ScopedPerfCVars.OverrideFloatIfNotEqual(TEXT("t.MaxFPS"), 0.0f);
+			}
+#if WITH_EDITOR
+			if (UEditorPerformanceSettings* PerfSettings = GetMutableDefault<UEditorPerformanceSettings>())
+			{
+				bSavedThrottleBg = (PerfSettings->bThrottleCPUWhenNotForeground != 0);
+				if (bSavedThrottleBg)
+				{
+					PerfSettings->bThrottleCPUWhenNotForeground = false;
+					bOverrodeThrottleBg = true;
+				}
+			}
+#endif
+		}
+
+		ON_SCOPE_EXIT
+		{
+#if WITH_EDITOR
+			if (bOverrodeThrottleBg)
+			{
+				if (UEditorPerformanceSettings* PerfSettings = GetMutableDefault<UEditorPerformanceSettings>())
+				{
+					PerfSettings->bThrottleCPUWhenNotForeground = bSavedThrottleBg;
+				}
+			}
+#endif
+		};
+
+		// 1. Resolve execution mode, camera, viewport resolution, and environment fingerprint.
+		const FResolvedCameraAndViewport Ctx = ResolveExecutionContext(World, Config, bHardwareRhi);
+
+#if WITH_EDITOR
+		// If caller explicitly supplied a camera while profiling an EditorViewport, temporarily position the
+		// Editor viewport camera so timed frames, ProfileGPU, draw calls, and the 4-panel strip all measure the same view.
+		bool bRestoredEditorCam = false;
+		FVector SavedEditorCamLoc = FVector::ZeroVector;
+		FRotator SavedEditorCamRot = FRotator::ZeroRotator;
+		float SavedEditorCamFov = 90.0f;
+		if (Config.bHasExplicitCamera && Ctx.EditorViewportClient != nullptr && GEditor != nullptr &&
+			GEditor->GetLevelViewportClients().Contains(Ctx.EditorViewportClient))
+		{
+			SavedEditorCamLoc = Ctx.EditorViewportClient->GetViewLocation();
+			SavedEditorCamRot = Ctx.EditorViewportClient->GetViewRotation();
+			SavedEditorCamFov = Ctx.EditorViewportClient->ViewFOV;
+			Ctx.EditorViewportClient->SetViewLocation(Ctx.CamLoc);
+			Ctx.EditorViewportClient->SetViewRotation(Ctx.CamRot);
+			Ctx.EditorViewportClient->ViewFOV = Ctx.FovDeg;
+			bRestoredEditorCam = true;
+		}
+		ON_SCOPE_EXIT
+		{
+			if (bRestoredEditorCam && Ctx.EditorViewportClient != nullptr && GEditor != nullptr &&
+				GEditor->GetLevelViewportClients().Contains(Ctx.EditorViewportClient))
+			{
+				Ctx.EditorViewportClient->SetViewLocation(SavedEditorCamLoc);
+				Ctx.EditorViewportClient->SetViewRotation(SavedEditorCamRot);
+				Ctx.EditorViewportClient->ViewFOV = SavedEditorCamFov;
+			}
+		};
+#endif
+
+		Report.ExecutionMode = Ctx.ExecutionMode;
+		Report.ViewportResolution = Ctx.ViewportResolution;
+		Report.GpuAdapterName = bHardwareRhi ? FString(GRHIAdapterName) : TEXT("NullRHI");
+		if (Report.GpuAdapterName.IsEmpty())
+		{
+			Report.GpuAdapterName = (GDynamicRHI != nullptr) ? FString(GDynamicRHI->GetName()) : TEXT("UnknownRHI");
+		}
+		Report.ScreenPercentage = GetCVarFloatOrDefault(TEXT("r.ScreenPercentage"), 100.0f);
+		if (Report.ScreenPercentage <= 0.0f)
+		{
+			Report.ScreenPercentage = GetCVarFloatOrDefault(TEXT("r.ScreenPercentage.Default"), 100.0f);
+		}
+		const bool bRayTracingEnabled =
+			(GetCVarIntOrDefault(TEXT("r.RayTracing"), 0) != 0) &&
+			(GetCVarIntOrDefault(TEXT("r.RayTracing.Enable"), 1) != 0);
+		Report.bHwrtEnabled = bRayTracingEnabled && (GetCVarIntOrDefault(TEXT("r.Lumen.HardwareRayTracing"), 1) != 0);
+		Report.ScalabilitySummary = FString::Printf(
+			TEXT("VD=%d Shd=%d GI=%d Refl=%d PP=%d Fx=%d AA=%d ShdQ=%d Tex=%d Pool=%.0fMB"),
+			GetCVarIntOrDefault(TEXT("sg.ViewDistanceQuality"), 3),
+			GetCVarIntOrDefault(TEXT("sg.ShadowQuality"), 3),
+			GetCVarIntOrDefault(TEXT("sg.GlobalIlluminationQuality"), 3),
+			GetCVarIntOrDefault(TEXT("sg.ReflectionQuality"), 3),
+			GetCVarIntOrDefault(TEXT("sg.PostProcessQuality"), 3),
+			GetCVarIntOrDefault(TEXT("sg.EffectsQuality"), 3),
+			GetCVarIntOrDefault(TEXT("sg.AntiAliasingQuality"), 3),
+			GetCVarIntOrDefault(TEXT("sg.ShadingQuality"), 3),
+			GetCVarIntOrDefault(TEXT("sg.TextureQuality"), 3),
+			GetCVarFloatOrDefault(TEXT("r.Streaming.PoolSize"), 0.0f));
+
+		// 2. Build camera frustum and collect active + out-of-frustum scene work inventory.
+		const float AspectRatio = (Ctx.ViewportResolution.Y > 0)
+			? (static_cast<float>(Ctx.ViewportResolution.X) / static_cast<float>(Ctx.ViewportResolution.Y))
+			: (16.0f / 9.0f);
+		const FConvexVolume CameraFrustum = BuildCameraFrustum(Ctx.CamLoc, Ctx.CamRot, Ctx.FovDeg, AspectRatio);
+		const FSceneActiveInventory Inventory = CollectSceneActiveInventory(World, CameraFrustum, Ctx.bIsPieWorld);
+
+		Report.TotalVisibleMeshComponents = Inventory.TotalVisibleMeshComponents;
+		Report.ActiveMeshDeformerCount = Inventory.ActiveMeshDeformerCount;
+		Report.ActiveMeshDeformerVertices = Inventory.ActiveMeshDeformerVertices;
+		Report.OffscreenActiveDeformerCount = Inventory.OffscreenActiveDeformerCount;
+		Report.OffscreenActiveDeformerVertices = Inventory.OffscreenActiveDeformerVertices;
+		Report.OffscreenActiveClothCount = Inventory.OffscreenActiveClothCount;
+		Report.OffscreenActiveGroomCount = Inventory.OffscreenActiveGroomCount;
+		Report.OffscreenActiveVfxCount = Inventory.OffscreenActiveVfxCount;
+		Report.OffscreenActiveShadowLightCount = Inventory.OffscreenActiveShadowLightCount;
+		Report.OffscreenActiveActorNames = Inventory.OffscreenActiveActorNames;
+
+		// 3. Create transient headless SceneCapture2D when running without an interactive viewport (e.g. -RenderOffscreen).
+		TStrongObjectPtr<UTextureRenderTarget2D> HeadlessRT;
+		TStrongObjectPtr<USceneCaptureComponent2D> HeadlessCaptureComp;
+		if (bHardwareRhi && Ctx.ResolveLiveViewport() == nullptr && World->Scene != nullptr)
+		{
+			HeadlessRT.Reset(NewObject<UTextureRenderTarget2D>(GetTransientPackage(), NAME_None, RF_Transient));
+			HeadlessRT->RenderTargetFormat = ETextureRenderTargetFormat::RTF_RGBA16f;
+			HeadlessRT->ClearColor = FLinearColor::Black;
+			HeadlessRT->bAutoGenerateMips = false;
+			HeadlessRT->InitAutoFormat(FMath::Clamp(Ctx.ViewportResolution.X, 256, 3840), FMath::Clamp(Ctx.ViewportResolution.Y, 256, 2160));
+			HeadlessRT->UpdateResourceImmediate(true);
+
+			HeadlessCaptureComp.Reset(NewObject<USceneCaptureComponent2D>(World, NAME_None, RF_Transient));
+			HeadlessCaptureComp->ProjectionType = ECameraProjectionMode::Perspective;
+			HeadlessCaptureComp->FOVAngle = Ctx.FovDeg;
+			HeadlessCaptureComp->CaptureSource = ESceneCaptureSource::SCS_FinalToneCurveHDR;
+			HeadlessCaptureComp->bCaptureEveryFrame = false;
+			HeadlessCaptureComp->bCaptureOnMovement = false;
+			HeadlessCaptureComp->bAlwaysPersistRenderingState = true;
+			HeadlessCaptureComp->bUseRayTracingIfEnabled = bRayTracingEnabled;
+			HeadlessCaptureComp->TextureTarget = HeadlessRT.Get();
+			HeadlessCaptureComp->ShowFlags = FEngineShowFlags(ESFIM_Game);
+			ApplyViewMode(VMI_Lit, /*bPerspective=*/true, HeadlessCaptureComp->ShowFlags);
+			HeadlessCaptureComp->ShowFlags.SetMotionBlur(false);
+			HeadlessCaptureComp->PostProcessBlendWeight = 1.0f;
+			HeadlessCaptureComp->PostProcessSettings.bOverride_DynamicGlobalIlluminationMethod = true;
+			HeadlessCaptureComp->PostProcessSettings.DynamicGlobalIlluminationMethod =
+				static_cast<EDynamicGlobalIlluminationMethod::Type>(FMath::Clamp(GetCVarIntOrDefault(TEXT("r.DynamicGlobalIlluminationMethod"), 1), 0, 3));
+			HeadlessCaptureComp->PostProcessSettings.bOverride_ReflectionMethod = true;
+			HeadlessCaptureComp->PostProcessSettings.ReflectionMethod =
+				static_cast<EReflectionMethod::Type>(FMath::Clamp(GetCVarIntOrDefault(TEXT("r.ReflectionMethod"), 1), 0, 2));
+			HeadlessCaptureComp->RegisterComponentWithWorld(World);
+			HeadlessCaptureComp->SetWorldLocationAndRotation(Ctx.CamLoc, Ctx.CamRot);
+		}
+
+		// Mirror FViewport::HighResScreenshot() (UnrealClient.cpp:1692): inside a live Editor tick
+		// (!IsRunningCommandlet()), FEngineLoop::Tick already broadcast OnBeginFrameRT and expects a matching
+		// open frame on return. Close the enclosing RT frame before our sub-frame loop and re-open it on exit.
+		const bool bBracketOuterEngineLoopFrame = bHardwareRhi && !IsRunningCommandlet();
+		if (bBracketOuterEngineLoopFrame)
+		{
+			ENQUEUE_RENDER_COMMAND(ADOPerfCloseEnclosingFrame)(
+				[](FRHICommandListImmediate& RHICmdList)
+				{
+					FCoreDelegates::OnEndFrameRT.Broadcast();
+					RHICmdList.EndFrame();
+				});
+			FlushRenderingCommands();
+		}
+
+		ON_SCOPE_EXIT
+		{
+			if (HeadlessCaptureComp.IsValid())
+			{
+				HeadlessCaptureComp->TextureTarget = nullptr;
+				HeadlessCaptureComp->DestroyComponent();
+			}
+			if (HeadlessRT.IsValid())
+			{
+				HeadlessRT->ReleaseResource();
+			}
+			if (bBracketOuterEngineLoopFrame)
+			{
+				++GFrameCounter;
+				const uint64 ReopenCounter = GFrameCounter;
+				ENQUEUE_RENDER_COMMAND(ADOPerfReopenEnclosingFrame)(
+					[ReopenCounter](FRHICommandListImmediate& RHICmdList)
+					{
+						GFrameCounterRenderThread = ReopenCounter;
+						++GFrameNumberRenderThread;
+						FCoreDelegates::OnBeginFrameRT.Broadcast();
+					});
+			}
+			if (bHardwareRhi)
+			{
+				FlushRenderingCommands();
+			}
+		};
+
+		// 4. Warmup + measured frame timing batch.
+		const FFrameTimingBatch BaseBatch = RunTimingBatch(
+			WeakWorld, Ctx, HeadlessCaptureComp.Get(), bHardwareRhi, WarmupFrames, SampleFrames);
+		if (BaseBatch.bWorldInvalidated || !WeakWorld.IsValid() || BaseBatch.FrameMs.Num() == 0)
+		{
+			Report.bPassed = false;
+			AddUniqueFailureCode(Report, TEXT("PERF_INVALID_WORLD"));
+			Report.FailureCode = TEXT("PERF_INVALID_WORLD");
+			Report.SummaryLog = TEXT("[AgentDataOptics — PerfOptics] Aborted: profiled world was destroyed or invalidated during frame sampling (e.g. PIE ended or map changed).");
+			return Report;
+		}
+
+		Report.SampledFrameCount = BaseBatch.FrameMs.Num();
+		Report.MedianFrameMs = ComputePercentile(BaseBatch.FrameMs, 0.50f);
+		Report.MeanFrameMs = ComputeMean(BaseBatch.FrameMs);
+		Report.P90FrameMs = ComputePercentile(BaseBatch.FrameMs, 0.90f);
+		Report.P99FrameMs = ComputePercentile(BaseBatch.FrameMs, 0.99f);
+		Report.MaxFrameMs = ComputePercentile(BaseBatch.FrameMs, 1.00f);
+		Report.MedianFps = (Report.MedianFrameMs > 1.0e-3f) ? (1000.0f / Report.MedianFrameMs) : 0.0f;
+		Report.HitchRatio = (Report.MedianFrameMs > 0.05f) ? (Report.P99FrameMs / Report.MedianFrameMs) : 1.0f;
+
+		Report.MedianGameThreadMs = ComputePercentile(BaseBatch.GameThreadMs, 0.50f);
+		Report.MedianRenderThreadMs = ComputePercentile(BaseBatch.RenderThreadMs, 0.50f);
+		Report.MedianRhiThreadMs = ComputePercentile(BaseBatch.RhiThreadMs, 0.50f);
+		Report.MedianGpuMs = ComputePercentile(BaseBatch.GpuMs, 0.50f);
+		Report.DrawCalls = BaseBatch.LastDrawCalls;
+		Report.Primitives = BaseBatch.LastPrimitives;
+
+		// 5. Hierarchical UE 5.9 ProfileGPU JSON capture (inclusive + exclusive self-time + dispatch counts).
+#if WITH_PROFILEGPU
+		if (bHardwareRhi && WeakWorld.IsValid())
+		{
+			FString ProfileGpuJson;
+			if (CaptureProfileGpuJsonForOneFrame(WeakWorld, Ctx, HeadlessCaptureComp.Get(), ProfileGpuJson))
+			{
+				if (ParseProfileGpuJsonTree(ProfileGpuJson, Report.TotalProfiledGpuMs, Report.TopPasses, /*MaxTopPasses=*/64, &Report.TruncatedPassFloorMs))
+				{
+					if (Report.MedianGpuMs <= 0.001f && Report.TotalProfiledGpuMs > 0.0f)
+					{
+						Report.MedianGpuMs = Report.TotalProfiledGpuMs;
+						Report.MedianFrameMs = FMath::Max(Report.MedianFrameMs, Report.MedianGpuMs);
+						Report.P90FrameMs = FMath::Max(Report.P90FrameMs, Report.MedianFrameMs);
+						Report.P99FrameMs = FMath::Max(Report.P99FrameMs, Report.P90FrameMs);
+						Report.MaxFrameMs = FMath::Max(Report.MaxFrameMs, Report.P99FrameMs);
+						Report.MedianFps = (Report.MedianFrameMs > 1.0e-3f) ? (1000.0f / Report.MedianFrameMs) : 0.0f;
+						Report.HitchRatio = (Report.MedianFrameMs > 0.05f) ? (Report.P99FrameMs / Report.MedianFrameMs) : 1.0f;
+					}
+					if (Report.TopPasses.Num() > 0)
+					{
+						Report.TopSelfPassName = Report.TopPasses[0].EventName;
+						Report.TopSelfPassFullPath = Report.TopPasses[0].FullPath;
+						Report.TopSelfPassMs = Report.TopPasses[0].ExclusiveSelfMs;
+						Report.TopSelfPassDominancePct = Report.TopPasses[0].ShareOfGpuPct;
+						for (const FPerfGpuPassEntry& P : Report.TopPasses)
+						{
+							if (P.DispatchCount > Report.MaxPassDispatchesPerFrame)
+							{
+								Report.MaxPassDispatchesPerFrame = P.DispatchCount;
+								Report.MostDispatchedPassName = P.EventName;
+							}
+						}
+					}
+				}
+			}
+			if (!WeakWorld.IsValid())
+			{
+				Report.bPassed = false;
+				AddUniqueFailureCode(Report, TEXT("PERF_INVALID_WORLD"));
+				Report.FailureCode = TEXT("PERF_INVALID_WORLD");
+				Report.SummaryLog = TEXT("[AgentDataOptics — PerfOptics] Aborted: profiled world was destroyed or invalidated during ProfileGPU capture.");
+				return Report;
+			}
+			// Re-read draw/primitive counts after ProfileGPU EOP completion in case they populated on the profiled frame.
+			if (Report.DrawCalls == 0 && GNumDrawCallsRHI[0] > 0)
+			{
+				Report.DrawCalls = GNumDrawCallsRHI[0];
+			}
+			if (Report.Primitives == 0 && GNumPrimitivesDrawnRHI[0] > 0)
+			{
+				Report.Primitives = GNumPrimitivesDrawnRHI[0];
+			}
+		}
+#endif // WITH_PROFILEGPU
+
+		// Classify primary bottleneck thread.
+		{
+			const float MaxT = FMath::Max(
+				FMath::Max(Report.MedianGameThreadMs, Report.MedianRenderThreadMs),
+				FMath::Max(Report.MedianRhiThreadMs, Report.MedianGpuMs));
+			if (MaxT <= 0.01f)
+			{
+				Report.PrimaryBottleneckThread = TEXT("Balanced");
+			}
+			else if (Report.MedianGpuMs >= MaxT * 0.95f && Report.MedianGpuMs >= Report.MedianGameThreadMs)
+			{
+				Report.PrimaryBottleneckThread = TEXT("GPU");
+			}
+			else if (Report.MedianGameThreadMs >= MaxT * 0.95f)
+			{
+				Report.PrimaryBottleneckThread = TEXT("GameThread");
+			}
+			else if (Report.MedianRenderThreadMs >= MaxT * 0.95f)
+			{
+				Report.PrimaryBottleneckThread = TEXT("RenderThread");
+			}
+			else if (Report.MedianRhiThreadMs >= MaxT * 0.95f)
+			{
+				Report.PrimaryBottleneckThread = TEXT("RHIThread");
+			}
+			else
+			{
+				Report.PrimaryBottleneckThread = TEXT("Balanced");
+			}
+		}
+
+		// 6. VRAM, Texture Streaming Pool, and PSO precompile backlog.
+		if (bHardwareRhi && GDynamicRHI != nullptr)
+		{
+			FRHIMemoryStats MemStats;
+			RHIGetMemoryStats(MemStats);
+			constexpr double BytesToMb = 1.0 / (1024.0 * 1024.0);
+			if (MemStats.IsValid())
+			{
+				Report.VramUsedMb = static_cast<float>(static_cast<double>(MemStats.UsedLocal) * BytesToMb);
+				Report.VramBudgetMb = static_cast<float>(static_cast<double>(MemStats.BudgetLocal) * BytesToMb);
+			}
+			else
+			{
+				FTextureMemoryStats TexMem;
+				RHIGetTextureMemoryStats(TexMem);
+				if (TexMem.AreHardwareStatsValid())
+				{
+					Report.VramUsedMb = static_cast<float>(static_cast<double>(TexMem.StreamingMemorySize + TexMem.NonStreamingMemorySize) * BytesToMb);
+					Report.VramBudgetMb = static_cast<float>(static_cast<double>(TexMem.GetTotalDeviceWorkingMemory()) * BytesToMb);
+				}
+			}
+		}
+		QueryTextureStreamingPoolStatsMb(
+			Report.TextureStreamingPoolBudgetMb,
+			Report.TextureStreamingRequiredMb,
+			Report.TextureStreamingOverBudgetMb);
+		Report.PsoPrecompilesRemaining = static_cast<int32>(FShaderPipelineCache::NumPrecompilesRemaining());
+
+		// 7. Shader Complexity & Quad Overdraw GPU heatmaps (and Beauty panel for the 4-panel strip).
+		TArray<FColor> BeautyPanel;
+		TArray<FColor> ShaderPanel;
+		TArray<FColor> QuadPanel;
+		CaptureBeautyAndDebugHeatmaps(
+			WeakWorld.Get(),
+			Ctx,
+			StripRes,
+			bHardwareRhi,
+			BeautyPanel,
+			ShaderPanel,
+			QuadPanel,
+			Report.ShaderComplexityMeanNormalized,
+			Report.ShaderComplexityHotspotFraction,
+			Report.QuadOverdrawMean,
+			Report.QuadOverdrawHotspotFraction);
+
+		// 8. Opt-in reversible subsystem & actor ablation (every toggled component is restored via ON_SCOPE_EXIT).
+		bool bAblationWorldInvalidated = false;
+		if (Config.bRunSubsystemAblation && WeakWorld.IsValid())
+		{
+			Report.bRanSubsystemAblation = true;
+			const int32 AblWarmup = FMath::Clamp(WarmupFrames / 2, 1, 4);
+			const int32 AblSamples = FMath::Clamp(SampleFrames / 2, 3, 12);
+
+			// 8a. OutOfFrustumActors bucket (offscreen deformers/cloth/grooms/VFX + offscreen shadow lights).
+			const int32 OffscreenCount = Inventory.OutOfFrustumPrimitives.Num() + Inventory.OutOfFrustumShadowLights.Num();
+			if (OffscreenCount > 0 && !bAblationWorldInvalidated && WeakWorld.IsValid())
+			{
+				TArray<FSavedPrimitiveState> SavedPrims;
+				TArray<FSavedLightState> SavedLights;
+				const FPerfSubsystemAblationEntry E = RunAblationBucket(
+					TEXT("OutOfFrustumActors"),
+					OffscreenCount,
+					Report.MedianFrameMs,
+					Report.MedianGpuMs,
+					WeakWorld,
+					Ctx,
+					HeadlessCaptureComp.Get(),
+					bHardwareRhi,
+					AblWarmup,
+					AblSamples,
+					[&]()
+					{
+						for (const TWeakObjectPtr<UPrimitiveComponent>& WeakP : Inventory.OutOfFrustumPrimitives)
+						{
+							if (UPrimitiveComponent* P = WeakP.Get())
+							{
+								FSavedPrimitiveState S;
+								S.Comp = WeakP;
+								S.bWasVisible = P->IsVisible();
+								S.bWasTickEnabled = P->IsComponentTickEnabled();
+								if (IsNiagaraComponentByClassName(P))
+								{
+									if (InvokeZeroArgBoolUFunction(P, TEXT("IsPaused"), S.bWasNiagaraPaused))
+									{
+										InvokeOneBoolArgVoidUFunction(P, TEXT("SetPaused"), true);
+										S.bTouchedNiagaraPause = true;
+									}
+								}
+								if (IsChaosClothComponent(P))
+								{
+									if (InvokeZeroArgBoolUFunction(P, TEXT("IsSimulationSuspended"), S.bWasChaosClothSuspended))
+									{
+										InvokeZeroArgVoidUFunction(P, TEXT("SuspendSimulation"));
+										S.bTouchedChaosClothSuspend = true;
+									}
+								}
+								SavedPrims.Add(S);
+								P->SetVisibility(false, /*bPropagateToChildren=*/false);
+								P->SetComponentTickEnabled(false);
+							}
+						}
+						for (const TWeakObjectPtr<ULightComponent>& WeakL : Inventory.OutOfFrustumShadowLights)
+						{
+							if (ULightComponent* L = WeakL.Get())
+							{
+								SavedLights.Add({ WeakL, L->IsVisible(), static_cast<bool>(L->CastShadows) });
+								L->SetCastShadows(false);
+							}
+						}
+					},
+					[&]()
+					{
+						for (const FSavedPrimitiveState& S : SavedPrims)
+						{
+							if (UPrimitiveComponent* P = S.Comp.Get())
+							{
+								P->SetVisibility(S.bWasVisible, /*bPropagateToChildren=*/false);
+								P->SetComponentTickEnabled(S.bWasTickEnabled);
+								if (S.bTouchedNiagaraPause)
+								{
+									InvokeOneBoolArgVoidUFunction(P, TEXT("SetPaused"), S.bWasNiagaraPaused);
+								}
+								if (S.bTouchedChaosClothSuspend && !S.bWasChaosClothSuspended)
+								{
+									InvokeZeroArgVoidUFunction(P, TEXT("ResumeSimulation"));
+								}
+							}
+						}
+						for (const FSavedLightState& S : SavedLights)
+						{
+							if (ULightComponent* L = S.Light.Get())
+							{
+								L->SetCastShadows(S.bWasCastShadows);
+							}
+						}
+					},
+					&bAblationWorldInvalidated);
+				if (!bAblationWorldInvalidated)
+				{
+					Report.OffscreenAblationDeltaMs = FMath::Max(0.0f, E.DeltaFrameMs);
+					Report.OffscreenCostFraction = (Report.MedianFrameMs > 0.01f)
+						? FMath::Clamp(Report.OffscreenAblationDeltaMs / Report.MedianFrameMs, 0.0f, 1.0f)
+						: 0.0f;
+					Report.AblationResults.Add(E);
+				}
+			}
+
+			// 8b. MeshDeformers bucket (preserves the ORIGINAL MeshDeformerInstanceSettings object & bSetMeshDeformer flag intact!).
+			if (Inventory.MeshDeformerComponents.Num() > 0 && !bAblationWorldInvalidated && WeakWorld.IsValid())
+			{
+				const FBoolProperty* SetDeformerProp = FindFProperty<FBoolProperty>(USkinnedMeshComponent::StaticClass(), TEXT("bSetMeshDeformer"));
+				const FBoolProperty* AlwaysUseProp = FindFProperty<FBoolProperty>(USkinnedMeshComponent::StaticClass(), TEXT("bAlwaysUseMeshDeformer"));
+				const FObjectPropertyBase* DeformerObjProp = FindFProperty<FObjectPropertyBase>(USkinnedMeshComponent::StaticClass(), TEXT("MeshDeformer"));
+				const FObjectPropertyBase* SettingsObjProp = FindFProperty<FObjectPropertyBase>(USkinnedMeshComponent::StaticClass(), TEXT("MeshDeformerInstanceSettings"));
+
+				TArray<FSavedDeformerState> SavedDefs;
+				const FPerfSubsystemAblationEntry E = RunAblationBucket(
+					TEXT("MeshDeformers"),
+					Inventory.MeshDeformerComponents.Num(),
+					Report.MedianFrameMs,
+					Report.MedianGpuMs,
+					WeakWorld,
+					Ctx,
+					HeadlessCaptureComp.Get(),
+					bHardwareRhi,
+					AblWarmup,
+					AblSamples,
+					[&]()
+					{
+						for (const TWeakObjectPtr<USkinnedMeshComponent>& WeakSk : Inventory.MeshDeformerComponents)
+						{
+							if (USkinnedMeshComponent* Sk = WeakSk.Get())
+							{
+								FSavedDeformerState S;
+								S.Comp = WeakSk;
+								S.SavedDeformer = Sk->GetComponentMeshDeformer();
+								S.bSavedSetMeshDeformer = SetDeformerProp ? SetDeformerProp->GetPropertyValue_InContainer(Sk) : S.SavedDeformer.IsValid();
+								S.bSavedAlwaysUseMeshDeformer = AlwaysUseProp ? AlwaysUseProp->GetPropertyValue_InContainer(Sk) : Sk->GetAlwaysUseMeshDeformer();
+								S.SavedOriginalSettings.Reset(Sk->GetMeshDeformerInstanceSettings());
+								SavedDefs.Add(MoveTemp(S));
+
+								if (AlwaysUseProp)
+								{
+									AlwaysUseProp->SetPropertyValue_InContainer(Sk, false);
+								}
+								Sk->SetMeshDeformer(nullptr);
+							}
+						}
+					},
+					[&]()
+					{
+						for (const FSavedDeformerState& S : SavedDefs)
+						{
+							if (USkinnedMeshComponent* Sk = S.Comp.Get())
+							{
+								if (SetDeformerProp && AlwaysUseProp && DeformerObjProp && SettingsObjProp)
+								{
+									AlwaysUseProp->SetPropertyValue_InContainer(Sk, S.bSavedAlwaysUseMeshDeformer);
+									SetDeformerProp->SetPropertyValue_InContainer(Sk, S.bSavedSetMeshDeformer);
+									DeformerObjProp->SetObjectPropertyValue_InContainer(Sk, S.SavedDeformer.Get());
+									// Restore the exact original settings UObject BEFORE ReregisterComponent() -> OnRegister()
+									// calls CreateMeshDeformerInstances(GetActiveMeshDeformers()) without recreating settings!
+									SettingsObjProp->SetObjectPropertyValue_InContainer(Sk, S.SavedOriginalSettings.Get());
+									if (Sk->IsRegistered())
+									{
+										Sk->ReregisterComponent();
+									}
+									else
+									{
+										Sk->MarkRenderStateDirty();
+									}
+								}
+								else
+								{
+									Sk->SetAlwaysUseMeshDeformer(S.bSavedAlwaysUseMeshDeformer);
+									if (S.bSavedSetMeshDeformer)
+									{
+										Sk->SetMeshDeformer(S.SavedDeformer.Get());
+									}
+									else
+									{
+										Sk->UnsetMeshDeformer();
+									}
+								}
+							}
+						}
+					},
+					&bAblationWorldInvalidated);
+				if (!bAblationWorldInvalidated)
+				{
+					Report.AblationResults.Add(E);
+				}
+			}
+
+			// 8c. ChaosCloth bucket (suspends both USkeletalMeshComponent cloth and UChaosClothComponent simulation + tick).
+			if (Inventory.ClothComponents.Num() > 0 && !bAblationWorldInvalidated && WeakWorld.IsValid())
+			{
+				TArray<FSavedClothState> SavedCloths;
+				const FPerfSubsystemAblationEntry E = RunAblationBucket(
+					TEXT("ChaosCloth"),
+					Inventory.ClothComponents.Num(),
+					Report.MedianFrameMs,
+					Report.MedianGpuMs,
+					WeakWorld,
+					Ctx,
+					HeadlessCaptureComp.Get(),
+					bHardwareRhi,
+					AblWarmup,
+					AblSamples,
+					[&]()
+					{
+						for (const TWeakObjectPtr<UPrimitiveComponent>& WeakP : Inventory.ClothComponents)
+						{
+							if (UPrimitiveComponent* P = WeakP.Get())
+							{
+								FSavedClothState S;
+								S.Comp = WeakP;
+								S.bWasVisible = P->IsVisible();
+								S.bWasTickEnabled = P->IsComponentTickEnabled();
+								if (USkeletalMeshComponent* Skel = Cast<USkeletalMeshComponent>(P))
+								{
+									S.bIsSkelMesh = true;
+									S.bWasSuspended = Skel->IsClothingSimulationSuspended();
+									Skel->SuspendClothingSimulation();
+								}
+								else
+								{
+									InvokeZeroArgBoolUFunction(P, TEXT("IsSimulationSuspended"), S.bWasSuspended);
+									InvokeZeroArgVoidUFunction(P, TEXT("SuspendSimulation"));
+									P->SetComponentTickEnabled(false);
+									P->SetVisibility(false, /*bPropagateToChildren=*/false);
+								}
+								SavedCloths.Add(S);
+							}
+						}
+					},
+					[&]()
+					{
+						for (const FSavedClothState& S : SavedCloths)
+						{
+							if (UPrimitiveComponent* P = S.Comp.Get())
+							{
+								if (S.bIsSkelMesh)
+								{
+									if (USkeletalMeshComponent* Skel = Cast<USkeletalMeshComponent>(P))
+									{
+										if (!S.bWasSuspended)
+										{
+											Skel->ResumeClothingSimulation();
+										}
+									}
+								}
+								else
+								{
+									if (!S.bWasSuspended)
+									{
+										InvokeZeroArgVoidUFunction(P, TEXT("ResumeSimulation"));
+									}
+									P->SetComponentTickEnabled(S.bWasTickEnabled);
+									P->SetVisibility(S.bWasVisible, /*bPropagateToChildren=*/false);
+								}
+							}
+						}
+					},
+					&bAblationWorldInvalidated);
+				if (!bAblationWorldInvalidated)
+				{
+					Report.AblationResults.Add(E);
+				}
+			}
+
+			// 8d. Grooms bucket.
+			if (Inventory.GroomComponents.Num() > 0 && !bAblationWorldInvalidated && WeakWorld.IsValid())
+			{
+				TArray<FSavedPrimitiveState> SavedGrooms;
+				const FPerfSubsystemAblationEntry E = RunAblationBucket(
+					TEXT("Grooms"),
+					Inventory.GroomComponents.Num(),
+					Report.MedianFrameMs,
+					Report.MedianGpuMs,
+					WeakWorld,
+					Ctx,
+					HeadlessCaptureComp.Get(),
+					bHardwareRhi,
+					AblWarmup,
+					AblSamples,
+					[&]()
+					{
+						for (const TWeakObjectPtr<UPrimitiveComponent>& WeakP : Inventory.GroomComponents)
+						{
+							if (UPrimitiveComponent* P = WeakP.Get())
+							{
+								FSavedPrimitiveState S;
+								S.Comp = WeakP;
+								S.bWasVisible = P->IsVisible();
+								S.bWasTickEnabled = P->IsComponentTickEnabled();
+								SavedGrooms.Add(S);
+								P->SetVisibility(false, /*bPropagateToChildren=*/false);
+								P->SetComponentTickEnabled(false);
+							}
+						}
+					},
+					[&]()
+					{
+						for (const FSavedPrimitiveState& S : SavedGrooms)
+						{
+							if (UPrimitiveComponent* P = S.Comp.Get())
+							{
+								P->SetVisibility(S.bWasVisible, /*bPropagateToChildren=*/false);
+								P->SetComponentTickEnabled(S.bWasTickEnabled);
+							}
+						}
+					},
+					&bAblationWorldInvalidated);
+				if (!bAblationWorldInvalidated)
+				{
+					Report.AblationResults.Add(E);
+				}
+			}
+
+			// 8e. NiagaraVfx bucket (pauses FNiagaraWorldManager simulation via SetPaused UFUNCTION + hides visibility).
+			if (Inventory.NiagaraComponents.Num() > 0 && !bAblationWorldInvalidated && WeakWorld.IsValid())
+			{
+				TArray<FSavedPrimitiveState> SavedVfx;
+				const FPerfSubsystemAblationEntry E = RunAblationBucket(
+					TEXT("NiagaraVfx"),
+					Inventory.NiagaraComponents.Num(),
+					Report.MedianFrameMs,
+					Report.MedianGpuMs,
+					WeakWorld,
+					Ctx,
+					HeadlessCaptureComp.Get(),
+					bHardwareRhi,
+					AblWarmup,
+					AblSamples,
+					[&]()
+					{
+						for (const TWeakObjectPtr<UPrimitiveComponent>& WeakP : Inventory.NiagaraComponents)
+						{
+							if (UPrimitiveComponent* P = WeakP.Get())
+							{
+								FSavedPrimitiveState S;
+								S.Comp = WeakP;
+								S.bWasVisible = P->IsVisible();
+								S.bWasTickEnabled = P->IsComponentTickEnabled();
+								if (InvokeZeroArgBoolUFunction(P, TEXT("IsPaused"), S.bWasNiagaraPaused))
+								{
+									InvokeOneBoolArgVoidUFunction(P, TEXT("SetPaused"), true);
+									S.bTouchedNiagaraPause = true;
+								}
+								SavedVfx.Add(S);
+								P->SetVisibility(false, /*bPropagateToChildren=*/false);
+								P->SetComponentTickEnabled(false);
+							}
+						}
+					},
+					[&]()
+					{
+						for (const FSavedPrimitiveState& S : SavedVfx)
+						{
+							if (UPrimitiveComponent* P = S.Comp.Get())
+							{
+								P->SetVisibility(S.bWasVisible, /*bPropagateToChildren=*/false);
+								P->SetComponentTickEnabled(S.bWasTickEnabled);
+								if (S.bTouchedNiagaraPause)
+								{
+									InvokeOneBoolArgVoidUFunction(P, TEXT("SetPaused"), S.bWasNiagaraPaused);
+								}
+							}
+						}
+					},
+					&bAblationWorldInvalidated);
+				if (!bAblationWorldInvalidated)
+				{
+					Report.AblationResults.Add(E);
+				}
+			}
+
+			// 8f. DynamicLights bucket (disables dynamic shadow casting across movable/stationary shadow-casting lights).
+			if (Inventory.DynamicShadowLightComponents.Num() > 0 && !bAblationWorldInvalidated && WeakWorld.IsValid())
+			{
+				TArray<FSavedLightState> SavedLights;
+				const FPerfSubsystemAblationEntry E = RunAblationBucket(
+					TEXT("DynamicLights"),
+					Inventory.DynamicShadowLightComponents.Num(),
+					Report.MedianFrameMs,
+					Report.MedianGpuMs,
+					WeakWorld,
+					Ctx,
+					HeadlessCaptureComp.Get(),
+					bHardwareRhi,
+					AblWarmup,
+					AblSamples,
+					[&]()
+					{
+						for (const TWeakObjectPtr<ULightComponent>& WeakL : Inventory.DynamicShadowLightComponents)
+						{
+							if (ULightComponent* L = WeakL.Get())
+							{
+								SavedLights.Add({ WeakL, L->IsVisible(), static_cast<bool>(L->CastShadows) });
+								L->SetCastShadows(false);
+							}
+						}
+					},
+					[&]()
+					{
+						for (const FSavedLightState& S : SavedLights)
+						{
+							if (ULightComponent* L = S.Light.Get())
+							{
+								L->SetCastShadows(S.bWasCastShadows);
+							}
+						}
+					},
+					&bAblationWorldInvalidated);
+				if (!bAblationWorldInvalidated)
+				{
+					Report.AblationResults.Add(E);
+				}
+			}
+
+			if (bAblationWorldInvalidated || !WeakWorld.IsValid())
+			{
+				Report.bPassed = false;
+				AddUniqueFailureCode(Report, TEXT("PERF_INVALID_WORLD"));
+				Report.FailureCode = TEXT("PERF_INVALID_WORLD");
+				Report.SummaryLog = TEXT("[AgentDataOptics — PerfOptics] Aborted: profiled world was destroyed or invalidated during subsystem ablation.");
+				return Report;
+			}
+
+			Report.AblationResults.Sort([](const FPerfSubsystemAblationEntry& A, const FPerfSubsystemAblationEntry& B)
+			{
+				return A.DeltaFrameMs > B.DeltaFrameMs;
+			});
+			if (Report.AblationResults.Num() > 0 && Report.AblationResults[0].DeltaFrameMs > 0.0f)
+			{
+				Report.TopAblationCulprit = FString::Printf(
+					TEXT("%s (-%.2f ms, %.1f%%)"),
+					*Report.AblationResults[0].BucketName,
+					Report.AblationResults[0].DeltaFrameMs,
+					Report.AblationResults[0].CostSharePct);
+			}
+		}
+
+		// 9. Evaluate pass/fail gates (30 FPS hard floor + hardware-invariant structural bounds with noise floors).
+		if (Config.MaxFrameTimeMs > 0.0f && Report.MedianFrameMs > Config.MaxFrameTimeMs)
+		{
+			if (Report.PrimaryBottleneckThread == TEXT("GameThread"))
+			{
+				AddUniqueFailureCode(Report, TEXT("PERF_GAME_THREAD_BOUND"));
+			}
+			else if (Report.PrimaryBottleneckThread == TEXT("RenderThread") || Report.PrimaryBottleneckThread == TEXT("RHIThread"))
+			{
+				AddUniqueFailureCode(Report, TEXT("PERF_RENDER_THREAD_BOUND"));
+			}
+			else
+			{
+				AddUniqueFailureCode(Report, TEXT("PERF_GPU_FRAME_BUDGET_EXCEEDED"));
+			}
+		}
+
+		if (Config.MaxHitchRatio > 1.0f &&
+			Report.HitchRatio > Config.MaxHitchRatio &&
+			(Report.P99FrameMs - Report.MedianFrameMs) >= Config.MinHitchSpikeDeltaMs)
+		{
+			AddUniqueFailureCode(Report, TEXT("PERF_FRAME_HITCH_SPIKE"));
+		}
+
+		if (Config.MaxSinglePassDominancePct > 0.0f &&
+			Report.TopSelfPassDominancePct > Config.MaxSinglePassDominancePct &&
+			Report.TopSelfPassMs >= Config.MinPassMsForDominanceAlert)
+		{
+			AddUniqueFailureCode(Report, TEXT("PERF_SINGLE_PASS_DOMINANCE"));
+		}
+
+		if (Report.bRanSubsystemAblation &&
+			Config.MaxOffscreenCostFraction > 0.0f &&
+			Report.OffscreenCostFraction > Config.MaxOffscreenCostFraction &&
+			Report.OffscreenAblationDeltaMs >= Config.MinOffscreenDeltaMsForAlert)
+		{
+			AddUniqueFailureCode(Report, TEXT("PERF_OFFSCREEN_ACTOR_COST_LEAK"));
+		}
+
+		if (Report.TextureStreamingOverBudgetMb > FMath::Max(0.0f, Config.MaxTextureStreamingOverBudgetMb) + 0.5f)
+		{
+			AddUniqueFailureCode(Report, TEXT("PERF_TEXTURE_STREAMING_OVER_BUDGET"));
+		}
+
+		if (bHardwareRhi && Config.MaxShaderComplexityHotspotFraction < 1.0f &&
+			Report.ShaderComplexityHotspotFraction > Config.MaxShaderComplexityHotspotFraction)
+		{
+			AddUniqueFailureCode(Report, TEXT("PERF_SHADER_COMPLEXITY_HOTSPOT"));
+		}
+
+		if (bHardwareRhi && Config.MaxQuadOverdrawHotspotFraction < 1.0f &&
+			Report.QuadOverdrawHotspotFraction > Config.MaxQuadOverdrawHotspotFraction)
+		{
+			AddUniqueFailureCode(Report, TEXT("PERF_QUAD_OVERDRAW_HOTSPOT"));
+		}
+
+		if (Report.PsoPrecompilesRemaining > 0)
+		{
+			AddUniqueFailureCode(Report, TEXT("PERF_PSO_COMPILES_PENDING"));
+		}
+
+		Report.bPassed = (Report.FailureCodes.Num() == 0);
+		Report.FailureCode = Report.bPassed ? TEXT("NONE") : Report.FailureCodes[0];
+
+		// 10. Render optional 4-panel Perf Optics Diagnostic Strip PNG.
+		if (Config.bCaptureDiagnosticStrip && !Config.OptionalDiagnosticStripPngPath.IsEmpty())
+		{
+			if (ComposePerfOpticsDiagnosticStripPng(
+				Config.OptionalDiagnosticStripPngPath,
+				StripRes,
+				BeautyPanel,
+				ShaderPanel,
+				QuadPanel,
+				Report,
+				Config))
+			{
+				Report.DiagnosticStripPngPath = FPaths::ConvertRelativePathToFull(Config.OptionalDiagnosticStripPngPath);
+			}
+		}
+
+		// 11. Serialize full report JSON and optionally persist to disk for wave-to-wave CompareFramePerformanceOptics.
+		Report.ReportJson = SerializePerfOpticsReportToJson(Report);
+		if (!Config.OptionalOutputJsonPath.IsEmpty())
+		{
+			const FString FullJsonPath = FPaths::ConvertRelativePathToFull(Config.OptionalOutputJsonPath);
+			const FString Dir = FPaths::GetPath(FullJsonPath);
+			if (!Dir.IsEmpty())
+			{
+				IFileManager::Get().MakeDirectory(*Dir, /*Tree=*/true);
+			}
+			if (FFileHelper::SaveStringToFile(Report.ReportJson, *FullJsonPath, FFileHelper::EEncodingOptions::ForceUTF8WithoutBOM))
+			{
+				Report.ReportJsonPath = FullJsonPath;
+			}
+		}
+
+		Report.SummaryLog = FString::Printf(
+			TEXT("[AgentDataOptics — PerfOptics] %s (%s | Mode=%s | %.1f FPS | Frame p50=%.2fms p99=%.2fms Hitch=%.2fx | GT=%.2fms RT=%.2fms RHI=%.2fms GPU=%.2fms Bot=%s | TopPass=%s %.2fms (%.1f%%) | Draws=%d Prims=%d | ShaderHot=%.1f%% OverdrawHot=%.1f%% | Deformers=%d Offscreen=%d | TexOver=%.1fMB | PSO=%d)"),
+			Report.bPassed ? TEXT("PASS") : TEXT("FAIL"),
+			*Report.FailureCode,
+			*Report.ExecutionMode,
+			Report.MedianFps,
+			Report.MedianFrameMs,
+			Report.P99FrameMs,
+			Report.HitchRatio,
+			Report.MedianGameThreadMs,
+			Report.MedianRenderThreadMs,
+			Report.MedianRhiThreadMs,
+			Report.MedianGpuMs,
+			*Report.PrimaryBottleneckThread,
+			Report.TopSelfPassName.IsEmpty() ? TEXT("None") : *Report.TopSelfPassName,
+			Report.TopSelfPassMs,
+			Report.TopSelfPassDominancePct,
+			Report.DrawCalls,
+			Report.Primitives,
+			Report.ShaderComplexityHotspotFraction * 100.0f,
+			Report.QuadOverdrawHotspotFraction * 100.0f,
+			Report.ActiveMeshDeformerCount,
+			Report.OffscreenActiveDeformerCount,
+			Report.TextureStreamingOverBudgetMb,
+			Report.PsoPrecompilesRemaining);
+
+		return Report;
+	}
+
+	FPerfOpticsDiffReport CompareFramePerformanceReports(
+		const FPerfOpticsReport& Baseline,
+		const FPerfOpticsReport& Current,
+		float RegressionThresholdPct)
+	{
+		FPerfOpticsDiffReport Diff;
+		Diff.bValid = true;
+		Diff.BaselineMedianFrameMs = Baseline.MedianFrameMs;
+		Diff.CurrentMedianFrameMs = Current.MedianFrameMs;
+		Diff.DeltaMedianFrameMs = Current.MedianFrameMs - Baseline.MedianFrameMs;
+		Diff.BaselineMedianGpuMs = Baseline.MedianGpuMs;
+		Diff.CurrentMedianGpuMs = Current.MedianGpuMs;
+		Diff.DeltaMedianGpuMs = Current.MedianGpuMs - Baseline.MedianGpuMs;
+		Diff.SpeedupFactor = (Current.MedianFrameMs > 1.0e-3f && Baseline.MedianFrameMs > 1.0e-3f)
+			? (Baseline.MedianFrameMs / Current.MedianFrameMs)
+			: 1.0f;
+		Diff.DeltaDrawCalls = Current.DrawCalls - Baseline.DrawCalls;
+		Diff.DeltaPrimitives = Current.Primitives - Baseline.Primitives;
+		Diff.DeltaActiveMeshDeformerCount = Current.ActiveMeshDeformerCount - Baseline.ActiveMeshDeformerCount;
+		Diff.DeltaShaderComplexityHotspotFraction = Current.ShaderComplexityHotspotFraction - Baseline.ShaderComplexityHotspotFraction;
+		Diff.DeltaQuadOverdrawHotspotFraction = Current.QuadOverdrawHotspotFraction - Baseline.QuadOverdrawHotspotFraction;
+
+		const float SafeThreshPct = FMath::Max(0.0f, RegressionThresholdPct);
+		const bool bFrameRegressed = (Diff.DeltaMedianFrameMs >= 0.5f) &&
+			((Baseline.MedianFrameMs <= 0.05f) || (((Diff.DeltaMedianFrameMs / Baseline.MedianFrameMs) * 100.0f) > SafeThreshPct));
+		const bool bGpuRegressed = (Diff.DeltaMedianGpuMs >= 0.5f) &&
+			((Baseline.MedianGpuMs <= 0.05f) || (((Diff.DeltaMedianGpuMs / Baseline.MedianGpuMs) * 100.0f) > SafeThreshPct));
+		Diff.bRegressed = bFrameRegressed || bGpuRegressed;
+
+		TMap<FString, const FPerfGpuPassEntry*> BaseMap;
+		TMap<FString, const FPerfGpuPassEntry*> CurrMap;
+		TSet<FString> AllKeys;
+		for (const FPerfGpuPassEntry& P : Baseline.TopPasses)
+		{
+			const FString NormPath = PerfOpticsInternal::StripVolatileFramePrefix(P.FullPath.IsEmpty() ? P.EventName : P.FullPath);
+			const FString Key = P.Queue + TEXT("|") + NormPath;
+			BaseMap.Add(Key, &P);
+			AllKeys.Add(Key);
+		}
+		for (const FPerfGpuPassEntry& P : Current.TopPasses)
+		{
+			const FString NormPath = PerfOpticsInternal::StripVolatileFramePrefix(P.FullPath.IsEmpty() ? P.EventName : P.FullPath);
+			const FString Key = P.Queue + TEXT("|") + NormPath;
+			CurrMap.Add(Key, &P);
+			AllKeys.Add(Key);
+		}
+
+		// Bound passes missing from a truncated TopPasses list against that side's TruncatedPassFloorMs
+		// so passes merely crossing the truncation cutoff never register as phantom improvements or regressions.
+		const float BaseFloorMs = FMath::Max(0.0f, Baseline.TruncatedPassFloorMs);
+		const float CurrFloorMs = FMath::Max(0.0f, Current.TruncatedPassFloorMs);
+
+		TArray<FPerfPassDeltaEntry> Improved;
+		TArray<FPerfPassDeltaEntry> Regressed;
+		for (const FString& Key : AllKeys)
+		{
+			const FPerfGpuPassEntry* B = BaseMap.FindRef(Key);
+			const FPerfGpuPassEntry* C = CurrMap.FindRef(Key);
+			FPerfPassDeltaEntry D;
+			D.EventName = C ? C->EventName : B->EventName;
+			D.FullPath = PerfOpticsInternal::StripVolatileFramePrefix(C ? C->FullPath : B->FullPath);
+			D.Queue = C ? C->Queue : B->Queue;
+			D.BaselineDispatchCount = B ? B->DispatchCount : 0;
+			D.CurrentDispatchCount = C ? C->DispatchCount : 0;
+
+			if (B && C)
+			{
+				D.BaselineSelfMs = B->ExclusiveSelfMs;
+				D.CurrentSelfMs = C->ExclusiveSelfMs;
+				D.DeltaSelfMs = D.CurrentSelfMs - D.BaselineSelfMs;
+				D.DeltaInclusiveMs = C->InclusiveMs - B->InclusiveMs;
+			}
+			else if (B && !C)
+			{
+				D.BaselineSelfMs = B->ExclusiveSelfMs;
+				if (CurrFloorMs > 0.0f)
+				{
+					// Current was truncated; true current self-time is in [0, CurrFloorMs].
+					if (B->ExclusiveSelfMs <= CurrFloorMs + 0.05f)
+					{
+						continue;
+					}
+					D.CurrentSelfMs = CurrFloorMs;
+					D.DeltaSelfMs = CurrFloorMs - B->ExclusiveSelfMs;
+					D.DeltaInclusiveMs = 0.0f;
+				}
+				else
+				{
+					D.CurrentSelfMs = 0.0f;
+					D.DeltaSelfMs = -B->ExclusiveSelfMs;
+					D.DeltaInclusiveMs = -B->InclusiveMs;
+				}
+			}
+			else if (!B && C)
+			{
+				D.CurrentSelfMs = C->ExclusiveSelfMs;
+				if (BaseFloorMs > 0.0f)
+				{
+					// Baseline was truncated; true baseline self-time is in [0, BaseFloorMs].
+					if (C->ExclusiveSelfMs <= BaseFloorMs + 0.05f)
+					{
+						continue;
+					}
+					D.BaselineSelfMs = BaseFloorMs;
+					D.DeltaSelfMs = C->ExclusiveSelfMs - BaseFloorMs;
+					D.DeltaInclusiveMs = 0.0f;
+				}
+				else
+				{
+					D.BaselineSelfMs = 0.0f;
+					D.DeltaSelfMs = C->ExclusiveSelfMs;
+					D.DeltaInclusiveMs = C->InclusiveMs;
+				}
+			}
+
+			if (D.DeltaSelfMs < -0.05f)
+			{
+				Improved.Add(MoveTemp(D));
+			}
+			else if (D.DeltaSelfMs > 0.05f)
+			{
+				Regressed.Add(MoveTemp(D));
+			}
+		}
+
+		Improved.Sort([](const FPerfPassDeltaEntry& A, const FPerfPassDeltaEntry& B)
+		{
+			return A.DeltaSelfMs < B.DeltaSelfMs;
+		});
+		Regressed.Sort([](const FPerfPassDeltaEntry& A, const FPerfPassDeltaEntry& B)
+		{
+			return A.DeltaSelfMs > B.DeltaSelfMs;
+		});
+
+		const int32 MaxEntries = 8;
+		for (int32 i = 0; i < FMath::Min(MaxEntries, Improved.Num()); ++i)
+		{
+			Diff.TopImprovedPasses.Add(MoveTemp(Improved[i]));
+		}
+		for (int32 i = 0; i < FMath::Min(MaxEntries, Regressed.Num()); ++i)
+		{
+			Diff.TopRegressedPasses.Add(MoveTemp(Regressed[i]));
+		}
+
+		Diff.SummaryLog = FString::Printf(
+			TEXT("[AgentDataOptics — PerfOptics Diff] %s | Frame %.2f -> %.2f ms (%+.2f ms, %.2fx) | GPU %.2f -> %.2f ms (%+.2f ms) | Draws %+d | Deformers %+d | ImprovedPasses=%d RegressedPasses=%d"),
+			Diff.bRegressed ? TEXT("REGRESSED") : TEXT("OK"),
+			Diff.BaselineMedianFrameMs,
+			Diff.CurrentMedianFrameMs,
+			Diff.DeltaMedianFrameMs,
+			Diff.SpeedupFactor,
+			Diff.BaselineMedianGpuMs,
+			Diff.CurrentMedianGpuMs,
+			Diff.DeltaMedianGpuMs,
+			Diff.DeltaDrawCalls,
+			Diff.DeltaActiveMeshDeformerCount,
+			Diff.TopImprovedPasses.Num(),
+			Diff.TopRegressedPasses.Num());
+
+		return Diff;
+	}
+
+	FPerfOpticsDiffReport CompareFramePerformanceOptics(
+		const FString& BaselineJsonPathOrJson,
+		const FString& CurrentJsonPathOrJson,
+		float RegressionThresholdPct)
+	{
+		FPerfOpticsReport BaseRep;
+		FPerfOpticsReport CurrRep;
+		if (!DeserializePerfOpticsReportFromJson(BaselineJsonPathOrJson, BaseRep))
+		{
+			FPerfOpticsDiffReport Err;
+			Err.bValid = false;
+			Err.SummaryLog = TEXT("[AgentDataOptics — PerfOptics Diff] Failed to parse Baseline JSON or file path.");
+			return Err;
+		}
+		if (!DeserializePerfOpticsReportFromJson(CurrentJsonPathOrJson, CurrRep))
+		{
+			FPerfOpticsDiffReport Err;
+			Err.bValid = false;
+			Err.SummaryLog = TEXT("[AgentDataOptics — PerfOptics Diff] Failed to parse Current JSON or file path.");
+			return Err;
+		}
+		return CompareFramePerformanceReports(BaseRep, CurrRep, RegressionThresholdPct);
+	}
+}
+
+#endif // ADO_WITH_PERF_OPTICS

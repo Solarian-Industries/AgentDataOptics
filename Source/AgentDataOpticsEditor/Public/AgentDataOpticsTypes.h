@@ -2783,3 +2783,376 @@ struct AGENTDATAOPTICSEDITOR_API FADOSkeletalBoneStretchReport
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|PoseIntegrity")
 	FString SummaryLog;
 };
+
+USTRUCT(BlueprintType)
+struct AGENTDATAOPTICSEDITOR_API FADOPerfGpuPassEntry
+{
+	GENERATED_BODY()
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
+	FString EventName;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
+	FString FullPath;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
+	FString Queue;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
+	int32 Depth = 0;
+
+	/** Inclusive GPU pass duration (ms) including child scopes. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
+	float InclusiveMs = 0.0f;
+
+	/** Exclusive (self) GPU pass duration (ms) excluding direct child scopes. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
+	float ExclusiveSelfMs = 0.0f;
+
+	/** Number of times this pass path executed in a single frame (detects redundant multi-view dispatches). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
+	int32 DispatchCount = 1;
+
+	/** Exclusive self-time share of total profiled GPU frame time (0..100%). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
+	float ShareOfGpuPct = 0.0f;
+};
+
+USTRUCT(BlueprintType)
+struct AGENTDATAOPTICSEDITOR_API FADOPerfSubsystemAblationEntry
+{
+	GENERATED_BODY()
+
+	/** Ablation bucket name: OutOfFrustumActors, MeshDeformers, ChaosCloth, Grooms, NiagaraVfx, or DynamicLights. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
+	FString BucketName;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
+	int32 AffectedComponentCount = 0;
+
+	/** Baseline median frame time (ms) before disabling this bucket. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
+	float BaselineMedianFrameMs = 0.0f;
+
+	/** Median frame time (ms) while this bucket was temporarily disabled. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
+	float AblatedMedianFrameMs = 0.0f;
+
+	/** Saved frame time (ms): Baseline - Ablated (positive = bucket cost removed when disabled). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
+	float DeltaFrameMs = 0.0f;
+
+	/** Saved GPU time (ms): BaselineGpu - AblatedGpu. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
+	float DeltaGpuMs = 0.0f;
+
+	/** Share of total baseline frame time saved when disabling this bucket (0..100%). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
+	float CostSharePct = 0.0f;
+};
+
+USTRUCT(BlueprintType)
+struct AGENTDATAOPTICSEDITOR_API FADOPerfPassDeltaEntry
+{
+	GENERATED_BODY()
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
+	FString EventName;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
+	FString FullPath;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
+	FString Queue;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
+	float BaselineSelfMs = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
+	float CurrentSelfMs = 0.0f;
+
+	/** Change in exclusive self-time (ms): Current - Baseline (negative = faster, positive = slower). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
+	float DeltaSelfMs = 0.0f;
+
+	/** Change in inclusive time (ms): Current - Baseline. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
+	float DeltaInclusiveMs = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
+	int32 BaselineDispatchCount = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
+	int32 CurrentDispatchCount = 0;
+};
+
+USTRUCT(BlueprintType)
+struct AGENTDATAOPTICSEDITOR_API FADOPerfOpticsReport
+{
+	GENERATED_BODY()
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
+	bool bPassed = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
+	bool bUsedHardwareRhi = false;
+
+	/** Execution mode used: PIE, EditorViewport, HeadlessOffscreen, or NullRHI. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
+	FString ExecutionMode;
+
+	/** Primary failure code (or NONE): PERF_INVALID_WORLD, PERF_GPU_FRAME_BUDGET_EXCEEDED, PERF_GAME_THREAD_BOUND, PERF_RENDER_THREAD_BOUND, PERF_FRAME_HITCH_SPIKE, PERF_SINGLE_PASS_DOMINANCE, PERF_OFFSCREEN_ACTOR_COST_LEAK, PERF_TEXTURE_STREAMING_OVER_BUDGET, PERF_SHADER_COMPLEXITY_HOTSPOT, PERF_QUAD_OVERDRAW_HOTSPOT, PERF_PSO_COMPILES_PENDING. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
+	FString FailureCode;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
+	TArray<FString> FailureCodes;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
+	int32 SampledFrameCount = 0;
+
+	/** Unclamped median frame time (ms). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
+	float MedianFrameMs = 0.0f;
+
+	/** Unclamped mean frame time (ms). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
+	float MeanFrameMs = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
+	float P90FrameMs = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
+	float P99FrameMs = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
+	float MaxFrameMs = 0.0f;
+
+	/** Effective median frames per second (1000 / MedianFrameMs). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
+	float MedianFps = 0.0f;
+
+	/** Hitch spike ratio (P99FrameMs / MedianFrameMs; hardware-invariant stutter indicator). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
+	float HitchRatio = 1.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
+	float MedianGameThreadMs = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
+	float MedianRenderThreadMs = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
+	float MedianRhiThreadMs = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
+	float MedianGpuMs = 0.0f;
+
+	/** Bottleneck thread classification: GPU, GameThread, RenderThread, RHIThread, or Balanced. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
+	FString PrimaryBottleneckThread;
+
+	/** Total profiled GPU busy time (ms) from UE 5.9 ProfileGPU JSON capture. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
+	float TotalProfiledGpuMs = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
+	FString TopSelfPassName;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
+	FString TopSelfPassFullPath;
+
+	/** Exclusive self-time (ms) of the #1 GPU pass. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
+	float TopSelfPassMs = 0.0f;
+
+	/** Share of total GPU time consumed by TopSelfPassName (0..100%; hardware-invariant dominance metric). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
+	float TopSelfPassDominancePct = 0.0f;
+
+	/** Maximum per-frame execution count observed for any single pass path (catches duplicate multi-view dispatches). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
+	int32 MaxPassDispatchesPerFrame = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
+	FString MostDispatchedPassName;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
+	TArray<FADOPerfGpuPassEntry> TopPasses;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
+	int32 DrawCalls = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
+	int32 Primitives = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
+	float VramUsedMb = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
+	float VramBudgetMb = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
+	float TextureStreamingPoolBudgetMb = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
+	float TextureStreamingRequiredMb = 0.0f;
+
+	/** Texture Streaming Pool deficit (MB; > 0 means UE is silently down-mipping non-VT textures). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
+	float TextureStreamingOverBudgetMb = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
+	int32 PsoPrecompilesRemaining = 0;
+
+	/** Mean normalized PS instruction complexity (0..1+ where 0.333 = Unreal red 'Bad' threshold). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
+	float ShaderComplexityMeanNormalized = 0.0f;
+
+	/** Fraction (0..1) of active pixels at or above Unreal's 1/3 red 'Bad' Shader Complexity threshold. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
+	float ShaderComplexityHotspotFraction = 0.0f;
+
+	/** Mean quad overdraw estimate across active foreground pixels (0..10 scale). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
+	float QuadOverdrawMean = 0.0f;
+
+	/** Fraction (0..1) of active foreground pixels at or above 6x quad overdraw (orange/red/purple/white). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
+	float QuadOverdrawHotspotFraction = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
+	int32 TotalVisibleMeshComponents = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
+	int32 ActiveMeshDeformerCount = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
+	int32 ActiveMeshDeformerVertices = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
+	int32 OffscreenActiveDeformerCount = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
+	int32 OffscreenActiveDeformerVertices = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
+	int32 OffscreenActiveClothCount = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
+	int32 OffscreenActiveGroomCount = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
+	int32 OffscreenActiveVfxCount = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
+	int32 OffscreenActiveShadowLightCount = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
+	TArray<FString> OffscreenActiveActorNames;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
+	bool bRanSubsystemAblation = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
+	FString TopAblationCulprit;
+
+	/** Frame time saved (ms) by disabling out-of-frustum active components/shadow lights during ablation. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
+	float OffscreenAblationDeltaMs = 0.0f;
+
+	/** Fraction (0..1) of baseline frame time consumed by out-of-frustum active work. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
+	float OffscreenCostFraction = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
+	TArray<FADOPerfSubsystemAblationEntry> AblationResults;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
+	FString GpuAdapterName;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
+	FIntPoint ViewportResolution = FIntPoint::ZeroValue;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
+	float ScreenPercentage = 100.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
+	bool bHwrtEnabled = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
+	FString ScalabilitySummary;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
+	FString DiagnosticStripPngPath;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
+	FString ReportJsonPath;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
+	FString ReportJson;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
+	FString SummaryLog;
+};
+
+USTRUCT(BlueprintType)
+struct AGENTDATAOPTICSEDITOR_API FADOPerfOpticsDiffReport
+{
+	GENERATED_BODY()
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
+	bool bValid = false;
+
+	/** True when frame or GPU median regressed beyond RegressionThresholdPct (and >= 0.5 ms). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
+	bool bRegressed = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
+	float BaselineMedianFrameMs = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
+	float CurrentMedianFrameMs = 0.0f;
+
+	/** Delta median frame time (ms): Current - Baseline (negative = faster). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
+	float DeltaMedianFrameMs = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
+	float BaselineMedianGpuMs = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
+	float CurrentMedianGpuMs = 0.0f;
+
+	/** Delta median GPU time (ms): Current - Baseline (negative = faster). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
+	float DeltaMedianGpuMs = 0.0f;
+
+	/** Frame-time speedup ratio (BaselineMedianFrameMs / CurrentMedianFrameMs; > 1.0 = faster). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
+	float SpeedupFactor = 1.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
+	int32 DeltaDrawCalls = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
+	int32 DeltaPrimitives = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
+	int32 DeltaActiveMeshDeformerCount = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
+	float DeltaShaderComplexityHotspotFraction = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
+	float DeltaQuadOverdrawHotspotFraction = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
+	TArray<FADOPerfPassDeltaEntry> TopImprovedPasses;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
+	TArray<FADOPerfPassDeltaEntry> TopRegressedPasses;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
+	FString SummaryLog;
+};

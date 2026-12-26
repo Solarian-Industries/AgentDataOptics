@@ -167,6 +167,8 @@ namespace ADO_NS
 		void OverrideIntIf(const TCHAR* Name, int32 ExpectedCurrentVal, int32 TempVal);
 		void OverrideIntIfLess(const TCHAR* Name, int32 MinRequiredVal);
 		void OverrideIntIfNotEqual(const TCHAR* Name, int32 TempVal);
+		void OverrideFloat(const TCHAR* Name, float TempVal);
+		void OverrideFloatIfNotEqual(const TCHAR* Name, float TempVal);
 		void RestoreAll();
 
 	private:
@@ -174,6 +176,8 @@ namespace ADO_NS
 		{
 			IConsoleVariable* Var = nullptr;
 			int32 PrevVal = 0;
+			float PrevFloatVal = 0.0f;
+			bool bIsFloat = false;
 			bool bWasConsolePriority = false;
 		};
 
@@ -302,6 +306,11 @@ namespace ADO_NS
 		uint32 LastShowFlagsKey = 0u;
 		TArray<TWeakObjectPtr<UPrimitiveComponent>> LastShowOnlyComps;
 	};
+
+	ADO_API void QueryTextureStreamingPoolStatsMb(
+		float& OutPoolBudgetMb,
+		float& OutRequiredMb,
+		float& OutOverBudgetMb);
 
 	ADO_API bool CaptureFullDetailShowcaseScreenshot(
 		UWorld* World,

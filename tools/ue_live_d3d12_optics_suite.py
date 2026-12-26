@@ -660,6 +660,97 @@ def run_suite() -> None:
                     f"passed={vrep_tr.passed} diffPx={vrep_tr.differential_active_pixel_count} peakHdr={vrep_tr.peak_hdr_luminance:.2f} bounds={vrep_tr.bounds_span_cm:.1f}cm exploded={vrep_tr.detected_bounds_explosion} code={vrep_tr.failure_code}",
                 )
 
+        # 15. Frame Performance Data Optics (ProfileGPU JSON + DrawCalls + Offscreen Ablation + Heavy Translucent Overdraw Analytical Calibration)
+        perf_origin = base + unreal.Vector(0.0, 3200.0, 120.0)
+        perf_cam_loc = perf_origin + unreal.Vector(-260.0, 0.0, 20.0)
+        perf_cam_rot = unreal.Rotator(0.0, -4.0, 0.0)
+        perf_sphere = _spawn_static_mesh(actor_sub, "/Engine/BasicShapes/Sphere.Sphere", perf_origin, unreal.Vector(1.0, 1.0, 1.0), "ADO_PerfBaseSphere")
+        spawned.append(perf_sphere)
+        if basic_mat is not None:
+            mi_perf = perf_sphere.static_mesh_component.create_dynamic_material_instance(0, basic_mat)
+            if mi_perf is not None:
+                mi_perf.set_vector_parameter_value("Color", unreal.LinearColor(0.32, 0.42, 0.55, 1.0))
+
+        # Off-frustum movable shadow-casting point light strictly behind the camera
+        perf_off_light = actor_sub.spawn_actor_from_class(unreal.PointLight, perf_cam_loc + unreal.Vector(-1800.0, 0.0, 0.0), unreal.Rotator(0.0, 0.0, 0.0))
+        spawned.append(perf_off_light)
+        perf_off_light.point_light_component.set_mobility(unreal.ComponentMobility.MOVABLE)
+        perf_off_light.point_light_component.set_attenuation_radius(250.0)
+        perf_off_light.point_light_component.set_cast_shadows(True)
+
+        p_perf_base_png = out_dir / "13_perf_optics_baseline.png"
+        p_perf_base_json = out_dir / "13_perf_optics_baseline.json"
+        perf_base = ado.run_frame_performance_data_optics(
+            2, 6, 100.0, True,
+            p_perf_base_png.as_posix(), p_perf_base_json.as_posix(),
+            384, 95.0, 0.50, 0.50,
+            True, perf_cam_loc, perf_cam_rot, 55.0, None
+        )
+        if _png_ok(p_perf_base_png):
+            generated_pngs.append(str(p_perf_base_png))
+        off_light_restored = bool(perf_off_light.point_light_component.get_editor_property("cast_shadows"))
+
+        # Analytical calibration fixture: stack 10 large translucent planes directly in front of camera -> guaranteed >= 10x quad overdraw
+        trans_mat = unreal.new_object(unreal.Material)
+        trans_mat.set_editor_property("blend_mode", unreal.BlendMode.BLEND_TRANSLUCENT)
+        trans_mat.set_editor_property("two_sided", True)
+        t_col = unreal.MaterialEditingLibrary.create_material_expression(trans_mat, unreal.MaterialExpressionConstant3Vector, -300, 0)
+        t_col.set_editor_property("constant", unreal.LinearColor(0.85, 0.35, 0.15, 1.0))
+        t_op = unreal.MaterialEditingLibrary.create_material_expression(trans_mat, unreal.MaterialExpressionConstant, -300, 140)
+        t_op.set_editor_property("r", 0.22)
+        unreal.MaterialEditingLibrary.connect_material_property(t_col, "", unreal.MaterialProperty.MP_BASE_COLOR)
+        unreal.MaterialEditingLibrary.connect_material_property(t_op, "", unreal.MaterialProperty.MP_OPACITY)
+        unreal.MaterialEditingLibrary.recompile_material(trans_mat)
+
+        for layer_idx in range(10):
+            layer_plane = _spawn_static_mesh(
+                actor_sub,
+                "/Engine/BasicShapes/Plane.Plane",
+                perf_origin + unreal.Vector(-90.0 + layer_idx * 4.0, 0.0, 0.0),
+                unreal.Vector(2.8, 2.8, 2.8),
+                f"ADO_PerfOverdrawLayer_{layer_idx}",
+            )
+            layer_plane.set_actor_rotation(unreal.Rotator(0.0, 90.0, 0.0), False)
+            layer_plane.static_mesh_component.set_material(0, trans_mat)
+            spawned.append(layer_plane)
+
+        p_perf_heavy_png = out_dir / "14_perf_optics_overdraw.png"
+        p_perf_heavy_json = out_dir / "14_perf_optics_overdraw.json"
+        perf_heavy = ado.run_frame_performance_data_optics(
+            2, 6, 100.0, False,
+            p_perf_heavy_png.as_posix(), p_perf_heavy_json.as_posix(),
+            384, 95.0, 0.15, 0.15,
+            True, perf_cam_loc, perf_cam_rot, 55.0, None
+        )
+        if _png_ok(p_perf_heavy_png):
+            generated_pngs.append(str(p_perf_heavy_png))
+
+        perf_diff = ado.compare_frame_performance_optics(p_perf_base_json.as_posix(), p_perf_heavy_json.as_posix(), 10.0)
+        overdraw_spiked = (
+            perf_heavy.quad_overdraw_hotspot_fraction > perf_base.quad_overdraw_hotspot_fraction + 0.05
+            and perf_heavy.shader_complexity_mean_normalized > perf_base.shader_complexity_mean_normalized + 0.05
+        )
+        record(
+            "15_perf_optics_live_gpu_and_ablation",
+            bool(perf_base.used_hardware_rhi)
+            and perf_base.median_frame_ms > 0.0
+            and perf_base.median_gpu_ms > 0.0
+            and perf_base.total_profiled_gpu_ms > 0.0
+            and len(perf_base.top_passes) >= 3
+            and bool(perf_base.top_self_pass_name)
+            and perf_base.draw_calls > 0
+            and perf_base.primitives > 0
+            and perf_base.offscreen_active_shadow_light_count >= 1
+            and bool(perf_base.ran_subsystem_ablation)
+            and off_light_restored
+            and overdraw_spiked
+            and bool(perf_diff.valid)
+            and perf_diff.delta_draw_calls > 0
+            and _png_ok(p_perf_base_png)
+            and _png_ok(p_perf_heavy_png),
+            f"baseMs={perf_base.median_frame_ms:.2f} gpuMs={perf_base.median_gpu_ms:.2f} profGpu={perf_base.total_profiled_gpu_ms:.2f} topPass={perf_base.top_self_pass_name}({perf_base.top_self_pass_ms:.2f}ms) draws={perf_base.draw_calls}->{perf_heavy.draw_calls} overdrawHot={perf_base.quad_overdraw_hotspot_fraction:.2f}->{perf_heavy.quad_overdraw_hotspot_fraction:.2f} shaderMean={perf_base.shader_complexity_mean_normalized:.3f}->{perf_heavy.shader_complexity_mean_normalized:.3f} restored={off_light_restored} diffValid={perf_diff.valid}",
+        )
+
     except Exception as exc:
         record("unhandled_exception", False, f"{type(exc).__name__}: {exc}\n{traceback.format_exc()}")
     finally:

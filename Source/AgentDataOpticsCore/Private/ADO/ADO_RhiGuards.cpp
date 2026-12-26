@@ -2726,7 +2726,7 @@ namespace ADO_NS
 		const int32 PrevVal = V->GetInt();
 		const EConsoleVariableFlags PrevSetBy = static_cast<EConsoleVariableFlags>(V->GetFlags() & ECVF_SetByMask);
 		const bool bWasConsole = (PrevSetBy >= ECVF_SetByConsole);
-		Saved.Add({ V, PrevVal, bWasConsole });
+		Saved.Add({ V, PrevVal, 0.0f, false, bWasConsole });
 		if (bWasConsole)
 		{
 			V->Set(TempVal, ECVF_SetByConsole);
@@ -2778,6 +2778,49 @@ namespace ADO_NS
 		}
 	}
 
+	void FScopedIntCVarOverrides::OverrideFloat(const TCHAR* Name, float TempVal)
+	{
+		if (!Name) return;
+		IConsoleVariable* V = IConsoleManager::Get().FindConsoleVariable(Name);
+		if (!V) return;
+
+		if (bFlushBeforeAndAfter && !bFlushedBeforeOverride)
+		{
+			FlushRenderingCommands();
+			bFlushedBeforeOverride = true;
+		}
+
+		const float PrevVal = V->GetFloat();
+		const EConsoleVariableFlags PrevSetBy = static_cast<EConsoleVariableFlags>(V->GetFlags() & ECVF_SetByMask);
+		const bool bWasConsole = (PrevSetBy >= ECVF_SetByConsole);
+		Saved.Add({ V, 0, PrevVal, true, bWasConsole });
+		if (bWasConsole)
+		{
+			V->Set(TempVal, ECVF_SetByConsole);
+		}
+		else
+		{
+			if (ScopeTagSlot == INDEX_NONE)
+			{
+				ScopeTagSlot = ScopedCVarInternal::AcquireScopeTagSlot(ScopeTag);
+			}
+			bUsedScopeTag = true;
+			V->Set(TempVal, ECVF_SetByTemp, ScopeTag);
+		}
+	}
+
+	void FScopedIntCVarOverrides::OverrideFloatIfNotEqual(const TCHAR* Name, float TempVal)
+	{
+		if (!Name) return;
+		if (IConsoleVariable* V = IConsoleManager::Get().FindConsoleVariable(Name))
+		{
+			if (!FMath::IsNearlyEqual(V->GetFloat(), TempVal, 1.0e-4f))
+			{
+				OverrideFloat(Name, TempVal);
+			}
+		}
+	}
+
 	void FScopedIntCVarOverrides::RestoreAll()
 	{
 		if (Saved.IsEmpty()) return;
@@ -2792,7 +2835,14 @@ namespace ADO_NS
 			if (!S.Var) continue;
 			if (S.bWasConsolePriority)
 			{
-				S.Var->Set(S.PrevVal, ECVF_SetByConsole);
+				if (S.bIsFloat)
+				{
+					S.Var->Set(S.PrevFloatVal, ECVF_SetByConsole);
+				}
+				else
+				{
+					S.Var->Set(S.PrevVal, ECVF_SetByConsole);
+				}
 			}
 			else
 			{
@@ -3778,6 +3828,43 @@ namespace ADO_NS
 		Comp->MarkRenderDynamicDataDirty();
 	}
 
+	void QueryTextureStreamingPoolStatsMb(
+		float& OutPoolBudgetMb,
+		float& OutRequiredMb,
+		float& OutOverBudgetMb)
+	{
+		OutPoolBudgetMb = 0.0f;
+		OutRequiredMb = 0.0f;
+		OutOverBudgetMb = 0.0f;
+
+		if (IStreamingManager::HasShutdown() || !IStreamingManager::Get().IsTextureStreamingEnabled())
+		{
+			return;
+		}
+
+		const IRenderAssetStreamingManager& TexMgr = IStreamingManager::Get().GetTextureStreamingManager();
+		constexpr double BytesToMb = 1.0 / (1024.0 * 1024.0);
+		const int64 PoolBytes = TexMgr.GetPoolSize();
+		const int64 RequiredBytes = TexMgr.GetRequiredPoolSize();
+		const int64 OverBudgetBytes = TexMgr.GetMemoryOverBudget();
+		if (PoolBytes > 0)
+		{
+			OutPoolBudgetMb = static_cast<float>(static_cast<double>(PoolBytes) * BytesToMb);
+		}
+		if (RequiredBytes > 0)
+		{
+			OutRequiredMb = static_cast<float>(static_cast<double>(RequiredBytes) * BytesToMb);
+		}
+		if (OverBudgetBytes > 0)
+		{
+			OutOverBudgetMb = static_cast<float>(static_cast<double>(OverBudgetBytes) * BytesToMb);
+		}
+		else if (PoolBytes > 0 && RequiredBytes > PoolBytes)
+		{
+			OutOverBudgetMb = static_cast<float>(static_cast<double>(RequiredBytes - PoolBytes) * BytesToMb);
+		}
+	}
+
 	bool CaptureFullDetailShowcaseScreenshot(
 		UWorld* World,
 		const FString& OutputPngPath,
@@ -4076,6 +4163,22 @@ namespace ADO_NS
 		}
 
 		bool bSaved = false;
+		{
+			float StreamPoolMb = 0.0f;
+			float StreamReqMb = 0.0f;
+			float StreamOverMb = 0.0f;
+			QueryTextureStreamingPoolStatsMb(StreamPoolMb, StreamReqMb, StreamOverMb);
+			if (StreamOverMb > 0.5f)
+			{
+				UE_LOG(
+					LogTemp,
+					Warning,
+					TEXT("[AgentDataOptics] CaptureFullDetailShowcaseScreenshot: Texture Streaming Pool is OVER BUDGET by %.1f MB (required %.1f MB / pool %.1f MB) -- non-VT textures may render at blurry low mips."),
+					StreamOverMb,
+					StreamReqMb,
+					StreamPoolMb);
+			}
+		}
 		if (FTextureRenderTargetResource* RTRes = HdrTarget->GameThread_GetRenderTargetResource())
 		{
 			if (LastReadbackFrame != ExecutedFrames || HdrLinearPixels.Num() != ClampedW * ClampedH)
