@@ -15,6 +15,7 @@
 #include "ADO/ADO_NaniteOptics.h"
 #include "ADO/ADO_NiagaraVfx.h"
 #include "ADO/ADO_OptionalBackends.h"
+#include "ADO/ADO_PerfOptics.h"
 #include "ADO/ADO_PngStrip.h"
 #include "ADO/ADO_PoseIntegrity.h"
 #include "ADO/ADO_RhiGuards.h"
@@ -46,6 +47,7 @@
 #include "Dom/JsonObject.h"
 #include "DynamicMesh/DynamicMesh3.h"
 #include "Editor.h"
+#include "Editor/EditorPerformanceSettings.h"
 #include "Engine/Level.h"
 #include "Engine/PostProcessVolume.h"
 #include "Engine/SkeletalMesh.h"
@@ -7605,5 +7607,281 @@ bool FADO_GroomRawMaterialAndCardsParityTest::RunTest(const FString& Parameters)
 
 	return true;
 }
+
+#if ADO_WITH_PERF_OPTICS
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+	FADOPerfOpticsJsonParsingDiffAndInventoryTest,
+	"AgentDataOptics.Performance.PerfOpticsJsonParsingDiffAndInventory",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FADOPerfOpticsJsonParsingDiffAndInventoryTest::RunTest(const FString& Parameters)
+{
+	UAgentDataOpticsSubsystem* Sub = GEditor ? GEditor->GetEditorSubsystem<UAgentDataOpticsSubsystem>() : nullptr;
+	if (!TestNotNull(TEXT("AgentDataOpticsSubsystem available"), Sub))
+	{
+		return false;
+	}
+
+	// 1. Hierarchical UE 5.9 ProfileGPU JSON inclusive/exclusive self-time & multi-dispatch aggregation
+	{
+		const FString SampleProfileJson = TEXT(R"JSON([
+			{"EventName": "<root>", "FullPath": "", "GPUDurationMs": 50.0, "Depth": 0, "Queue": "Graphics"},
+			{"EventName": "Scene", "FullPath": "Scene", "GPUDurationMs": 46.0, "Depth": 1, "Queue": "Graphics"},
+			{"EventName": "ComputeDeformers", "FullPath": "Scene/ComputeDeformers", "GPUDurationMs": 34.0, "Depth": 2, "Queue": "Graphics"},
+			{"EventName": "PhysicsDirector_ClothSkinContact", "FullPath": "Scene/ComputeDeformers/PhysicsDirector_ClothSkinContact", "GPUDurationMs": 15.0, "Depth": 3, "Queue": "Graphics"},
+			{"EventName": "PhysicsDirector_ClothSkinContact", "FullPath": "Scene/ComputeDeformers/PhysicsDirector_ClothSkinContact", "GPUDurationMs": 13.0, "Depth": 3, "Queue": "Graphics"},
+			{"EventName": "BasePass", "FullPath": "Scene/BasePass", "GPUDurationMs": 8.0, "Depth": 2, "Queue": "Graphics"},
+			{"EventName": "ShadowDepths", "FullPath": "Scene/ShadowDepths", "GPUDurationMs": 4.0, "Depth": 2, "Queue": "Graphics"},
+			{"EventName": "<root>", "FullPath": "", "GPUDurationMs": 6.0, "Depth": 0, "Queue": "AsyncCompute"},
+			{"EventName": "LumenAsync", "FullPath": "LumenAsync", "GPUDurationMs": 6.0, "Depth": 1, "Queue": "AsyncCompute"}
+		])JSON");
+
+		float TotalGpuMs = 0.0f;
+		TArray<ADO_NS::FPerfGpuPassEntry> Passes;
+		TestTrue(TEXT("ParseProfileGpuJsonTree succeeds"), ADO_NS::ParseProfileGpuJsonTree(SampleProfileJson, TotalGpuMs, Passes, 24));
+		TestTrue(FString::Printf(TEXT("TotalGpuMs == 50.0 (got %.3f)"), TotalGpuMs), FMath::IsNearlyEqual(TotalGpuMs, 50.0f, 0.02f));
+		if (TestTrue(TEXT("At least 4 passes parsed"), Passes.Num() >= 4))
+		{
+			TestEqual(TEXT("Top self pass is PhysicsDirector_ClothSkinContact"), Passes[0].EventName, FString(TEXT("PhysicsDirector_ClothSkinContact")));
+			TestTrue(FString::Printf(TEXT("Top self pass ExclusiveSelfMs == 28.0 (got %.3f)"), Passes[0].ExclusiveSelfMs), FMath::IsNearlyEqual(Passes[0].ExclusiveSelfMs, 28.0f, 0.02f));
+			TestEqual(TEXT("Duplicate pass dispatches aggregated to 2"), Passes[0].DispatchCount, 2);
+			TestTrue(FString::Printf(TEXT("Top self pass ShareOfGpuPct == 56.0%% (got %.2f%%)"), Passes[0].ShareOfGpuPct), FMath::IsNearlyEqual(Passes[0].ShareOfGpuPct, 56.0f, 0.05f));
+
+			const ADO_NS::FPerfGpuPassEntry* ComputeDef = Passes.FindByPredicate([](const ADO_NS::FPerfGpuPassEntry& P) { return P.EventName == TEXT("ComputeDeformers"); });
+			if (TestNotNull(TEXT("ComputeDeformers parent pass found"), ComputeDef))
+			{
+				TestTrue(FString::Printf(TEXT("ComputeDeformers exclusive self time == 6.0 (34 - 28, got %.3f)"), ComputeDef->ExclusiveSelfMs),
+					FMath::IsNearlyEqual(ComputeDef->ExclusiveSelfMs, 6.0f, 0.02f));
+			}
+			const ADO_NS::FPerfGpuPassEntry* ScenePass = Passes.FindByPredicate([](const ADO_NS::FPerfGpuPassEntry& P) { return P.EventName == TEXT("Scene"); });
+			if (TestNotNull(TEXT("Scene root container found"), ScenePass))
+			{
+				TestTrue(FString::Printf(TEXT("Scene container exclusive self time == 0.0 (46 - 34 - 8 - 4, got %.3f)"), ScenePass->ExclusiveSelfMs),
+					FMath::IsNearlyEqual(ScenePass->ExclusiveSelfMs, 0.0f, 0.02f));
+			}
+		}
+	}
+
+	// 2. Wave-to-wave CompareFramePerformanceOptics (speedup, regression, CsvFrame prefix normalization, empty JSON rejection, near-zero baseline regression)
+	{
+		ADO_NS::FPerfOpticsReport Base;
+		Base.ExecutionMode = TEXT("HeadlessOffscreen");
+		Base.MedianFrameMs = 50.0f;
+		Base.MedianGpuMs = 48.0f;
+		Base.DrawCalls = 420;
+		Base.Primitives = 120000;
+		Base.ActiveMeshDeformerCount = 4;
+		Base.OffscreenActiveActorNames = { TEXT("OffscreenHero_A"), TEXT("OffscreenLight_B") };
+		{
+			ADO_NS::FPerfSubsystemAblationEntry Abl;
+			Abl.BucketName = TEXT("OutOfFrustumActors");
+			Abl.AffectedComponentCount = 2;
+			Abl.BaselineMedianFrameMs = 50.0f;
+			Abl.AblatedMedianFrameMs = 30.0f;
+			Abl.DeltaFrameMs = 20.0f;
+			Abl.DeltaGpuMs = 19.0f;
+			Abl.CostSharePct = 40.0f;
+			Base.AblationResults.Add(Abl);
+		}
+		{
+			ADO_NS::FPerfGpuPassEntry P1;
+			P1.EventName = TEXT("PhysicsDirector_ClothSkinContact");
+			P1.FullPath = TEXT("Frame 120 (CsvFrame 4)/Scene/ComputeDeformers/PhysicsDirector_ClothSkinContact");
+			P1.Queue = TEXT("Graphics");
+			P1.ExclusiveSelfMs = 28.0f;
+			P1.InclusiveMs = 28.0f;
+			P1.DispatchCount = 2;
+			Base.TopPasses.Add(P1);
+
+			ADO_NS::FPerfGpuPassEntry P2;
+			P2.EventName = TEXT("BasePass");
+			P2.FullPath = TEXT("Frame 120 (CsvFrame 4)/Scene/BasePass");
+			P2.Queue = TEXT("Graphics");
+			P2.ExclusiveSelfMs = 8.0f;
+			P2.InclusiveMs = 8.0f;
+			Base.TopPasses.Add(P2);
+		}
+
+		ADO_NS::FPerfOpticsReport Opt = Base;
+		Opt.MedianFrameMs = 10.0f;
+		Opt.MedianGpuMs = 8.5f;
+		Opt.DrawCalls = 350;
+		Opt.ActiveMeshDeformerCount = 1;
+		Opt.TopPasses[0].FullPath = TEXT("Frame 540/Scene/ComputeDeformers/PhysicsDirector_ClothSkinContact");
+		Opt.TopPasses[0].ExclusiveSelfMs = 2.0f;
+		Opt.TopPasses[0].InclusiveMs = 2.0f;
+		Opt.TopPasses[0].DispatchCount = 1;
+		Opt.TopPasses[1].FullPath = TEXT("Frame 540/Scene/BasePass");
+		Opt.TopPasses[1].ExclusiveSelfMs = 9.0f;
+		Opt.TopPasses[1].InclusiveMs = 9.0f;
+
+		const FString BaseJson = ADO_NS::SerializePerfOpticsReportToJson(Base);
+		const FString OptJson = ADO_NS::SerializePerfOpticsReportToJson(Opt);
+
+		ADO_NS::FPerfOpticsReport RoundTrip;
+		TestTrue(TEXT("DeserializePerfOpticsReportFromJson succeeds"), ADO_NS::DeserializePerfOpticsReportFromJson(BaseJson, RoundTrip));
+		TestEqual(TEXT("Round-trip preserves OffscreenActiveActorNames"), RoundTrip.OffscreenActiveActorNames.Num(), 2);
+		TestEqual(TEXT("Round-trip preserves AblationResults"), RoundTrip.AblationResults.Num(), 1);
+
+		ADO_NS::FPerfOpticsReport EmptyCheck;
+		TestFalse(TEXT("Empty {} JSON fails schema validation"), ADO_NS::DeserializePerfOpticsReportFromJson(TEXT("{}"), EmptyCheck));
+
+		const FADOPerfOpticsDiffReport DiffGood = Sub->CompareFramePerformanceOptics(BaseJson, OptJson, 10.0f);
+		TestTrue(TEXT("DiffGood valid"), DiffGood.bValid);
+		TestFalse(TEXT("5x speedup is not a regression"), DiffGood.bRegressed);
+		TestTrue(FString::Printf(TEXT("SpeedupFactor == 5.0 (got %.3f)"), DiffGood.SpeedupFactor), FMath::IsNearlyEqual(DiffGood.SpeedupFactor, 5.0f, 0.02f));
+		TestTrue(TEXT("DeltaMedianFrameMs == -40.0"), FMath::IsNearlyEqual(DiffGood.DeltaMedianFrameMs, -40.0f, 0.02f));
+		TestEqual(TEXT("DeltaDrawCalls == -70"), DiffGood.DeltaDrawCalls, -70);
+		TestEqual(TEXT("DeltaActiveMeshDeformerCount == -3"), DiffGood.DeltaActiveMeshDeformerCount, -3);
+		if (TestTrue(TEXT("TopImprovedPasses populated"), DiffGood.TopImprovedPasses.Num() >= 1))
+		{
+			TestEqual(TEXT("Top improved pass is ClothSkinContact"), DiffGood.TopImprovedPasses[0].EventName, FString(TEXT("PhysicsDirector_ClothSkinContact")));
+			TestTrue(TEXT("ClothSkinContact improved by -26.0 ms"), FMath::IsNearlyEqual(DiffGood.TopImprovedPasses[0].DeltaSelfMs, -26.0f, 0.02f));
+		}
+		if (TestTrue(TEXT("TopRegressedPasses populated"), DiffGood.TopRegressedPasses.Num() >= 1))
+		{
+			TestEqual(TEXT("Top regressed pass is BasePass"), DiffGood.TopRegressedPasses[0].EventName, FString(TEXT("BasePass")));
+			TestTrue(TEXT("BasePass regressed by +1.0 ms"), FMath::IsNearlyEqual(DiffGood.TopRegressedPasses[0].DeltaSelfMs, 1.0f, 0.02f));
+		}
+
+		const FADOPerfOpticsDiffReport DiffBad = Sub->CompareFramePerformanceOptics(OptJson, BaseJson, 10.0f);
+		TestTrue(TEXT("DiffBad valid"), DiffBad.bValid);
+		TestTrue(TEXT("5x slowdown flags bRegressed=true"), DiffBad.bRegressed);
+
+		ADO_NS::FPerfOpticsReport ZeroBase;
+		ZeroBase.ExecutionMode = TEXT("NullRHI");
+		ZeroBase.MedianFrameMs = 0.02f;
+		ZeroBase.MedianGpuMs = 0.0f;
+		const ADO_NS::FPerfOpticsDiffReport ZeroSpikeDiff = ADO_NS::CompareFramePerformanceReports(ZeroBase, Base, 10.0f);
+		TestTrue(TEXT("Near-zero baseline jumping to 50 ms flags bRegressed=true"), ZeroSpikeDiff.bRegressed);
+
+		const FADOPerfOpticsDiffReport DiffMalformed = Sub->CompareFramePerformanceOptics(TEXT("not_valid_json"), OptJson, 10.0f);
+		TestFalse(TEXT("Malformed baseline JSON fails closed"), DiffMalformed.bValid);
+		const FADOPerfOpticsDiffReport DiffEmptyObj = Sub->CompareFramePerformanceOptics(TEXT("{}"), OptJson, 10.0f);
+		TestFalse(TEXT("Empty {} baseline JSON fails closed"), DiffEmptyObj.bValid);
+	}
+
+	// 3. Null world & CDO template rejection fail closed
+	{
+		const ADO_NS::FPerfOpticsReport NullRep = ADO_NS::RunFramePerformanceDataOptics(nullptr);
+		TestFalse(TEXT("Null world fails closed"), NullRep.bPassed);
+		TestEqual(TEXT("Null world emits PERF_INVALID_WORLD"), NullRep.FailureCode, FString(TEXT("PERF_INVALID_WORLD")));
+
+		const FADOPerfOpticsReport CdoRep = Sub->RunFramePerformanceDataOptics(
+			1, 2, 33.333f, false, TEXT(""), TEXT(""), 256, 40.0f, 0.20f, 0.20f,
+			false, FVector::ZeroVector, FRotator::ZeroRotator, 60.0f, AActor::StaticClass()->GetDefaultObject());
+		TestFalse(TEXT("CDO world context rejected"), CdoRep.bPassed);
+		TestEqual(TEXT("CDO world context emits PERF_INVALID_WORLD"), CdoRep.FailureCode, FString(TEXT("PERF_INVALID_WORLD")));
+	}
+
+	// 4. End-to-end -NullRHI PreviewWorld inventory, out-of-frustum detection, scoped bThrottleCPUWhenNotForeground restore,
+	//    reversible ablation, strip PNG, and JSON file round-trip
+	{
+		FPreviewScene::ConstructionValues CV;
+		CV.SetTransactional(false);
+		CV.SetCreatePhysicsScene(false);
+		FPreviewScene Scene(CV);
+		UWorld* World = Scene.GetWorld();
+		if (!TestNotNull(TEXT("Preview world created"), World))
+		{
+			return false;
+		}
+
+		AActor* VisibleMeshActor = World->SpawnActor<AActor>();
+		AActor* InFrustumLightActor = World->SpawnActor<AActor>();
+		AActor* OffscreenLightActor = World->SpawnActor<AActor>();
+		ON_SCOPE_EXIT
+		{
+			if (IsValid(VisibleMeshActor)) VisibleMeshActor->Destroy();
+			if (IsValid(InFrustumLightActor)) InFrustumLightActor->Destroy();
+			if (IsValid(OffscreenLightActor)) OffscreenLightActor->Destroy();
+		};
+
+		UStaticMesh* CubeSM = LoadObject<UStaticMesh>(nullptr, TEXT("/Engine/BasicShapes/Cube.Cube"));
+		UStaticMeshComponent* MeshComp = NewObject<UStaticMeshComponent>(VisibleMeshActor, TEXT("ADO_PerfTestCube"));
+		VisibleMeshActor->SetRootComponent(MeshComp);
+		MeshComp->SetStaticMesh(CubeSM);
+		MeshComp->SetWorldLocation(FVector(350.0, 0.0, 0.0));
+		MeshComp->RegisterComponent();
+
+		UPointLightComponent* InLight = NewObject<UPointLightComponent>(InFrustumLightActor, TEXT("ADO_PerfInFrustumLight"));
+		InFrustumLightActor->SetRootComponent(InLight);
+		InLight->SetMobility(EComponentMobility::Movable);
+		InLight->SetAttenuationRadius(250.0f);
+		InLight->SetCastShadows(true);
+		InLight->CastDynamicShadows = true;
+		InLight->SetWorldLocation(FVector(350.0, 0.0, 100.0));
+		InLight->RegisterComponent();
+
+		UPointLightComponent* OffLight = NewObject<UPointLightComponent>(OffscreenLightActor, TEXT("ADO_PerfOffscreenLight"));
+		OffscreenLightActor->SetRootComponent(OffLight);
+		OffLight->SetMobility(EComponentMobility::Movable);
+		OffLight->SetAttenuationRadius(250.0f);
+		OffLight->SetCastShadows(true);
+		OffLight->CastDynamicShadows = true;
+		OffLight->SetWorldLocation(FVector(-3000.0, 0.0, 0.0));
+		OffLight->RegisterComponent();
+
+		UEditorPerformanceSettings* PerfSettings = GetMutableDefault<UEditorPerformanceSettings>();
+		const bool bOrigThrottle = PerfSettings ? (PerfSettings->bThrottleCPUWhenNotForeground != 0) : false;
+		if (PerfSettings)
+		{
+			PerfSettings->bThrottleCPUWhenNotForeground = true;
+		}
+		ON_SCOPE_EXIT
+		{
+			if (PerfSettings)
+			{
+				PerfSettings->bThrottleCPUWhenNotForeground = bOrigThrottle;
+			}
+		};
+
+		const FString TempDir = FPaths::Combine(FPaths::ProjectSavedDir(), TEXT("ADO_Tests"), TEXT("PerfOpticsUnit"));
+		const FString StripPng = FPaths::Combine(TempDir, TEXT("perf_unit_strip.png"));
+		const FString OutJson = FPaths::Combine(TempDir, TEXT("perf_unit_report.json"));
+		ON_SCOPE_EXIT
+		{
+			IFileManager::Get().Delete(*StripPng, false, true, true);
+			IFileManager::Get().Delete(*OutJson, false, true, true);
+		};
+
+		const FADOPerfOpticsReport Rep = Sub->RunFramePerformanceDataOptics(
+			/*WarmupFrames=*/1,
+			/*SampleFrames=*/4,
+			/*MaxFrameTimeMs=*/250.0f,
+			/*bRunSubsystemAblation=*/true,
+			StripPng,
+			OutJson,
+			/*StripResolution=*/256,
+			/*MaxSinglePassDominancePct=*/40.0f,
+			/*MaxShaderComplexityHotspotFraction=*/0.20f,
+			/*MaxQuadOverdrawHotspotFraction=*/0.20f,
+			/*bUseExplicitCamera=*/true,
+			FVector::ZeroVector,
+			FRotator::ZeroRotator,
+			60.0f,
+			World);
+
+		TestEqual(TEXT("SampledFrameCount == 4"), Rep.SampledFrameCount, 4);
+		TestTrue(TEXT("TotalVisibleMeshComponents >= 1"), Rep.TotalVisibleMeshComponents >= 1);
+		TestEqual(TEXT("Exactly 1 offscreen shadow light detected (in-frustum light excluded)"), Rep.OffscreenActiveShadowLightCount, 1);
+		TestTrue(TEXT("bRanSubsystemAblation is true"), Rep.bRanSubsystemAblation);
+		TestTrue(TEXT("In-frustum point light CastShadows cleanly restored after ablation"), static_cast<bool>(InLight->CastShadows));
+		TestTrue(TEXT("Offscreen point light CastShadows cleanly restored after ablation"), static_cast<bool>(OffLight->CastShadows));
+		if (PerfSettings)
+		{
+			TestTrue(TEXT("UEditorPerformanceSettings::bThrottleCPUWhenNotForeground restored after run"), PerfSettings->bThrottleCPUWhenNotForeground != 0);
+		}
+		TestTrue(TEXT("Diagnostic strip PNG written to disk"), FPaths::FileExists(StripPng) && IFileManager::Get().FileSize(*StripPng) > 100);
+		TestTrue(TEXT("Report JSON written to disk"), FPaths::FileExists(OutJson) && IFileManager::Get().FileSize(*OutJson) > 100);
+
+		const FADOPerfOpticsDiffReport SelfDiff = Sub->CompareFramePerformanceOptics(OutJson, OutJson, 10.0f);
+		TestTrue(TEXT("Self-diff from persisted JSON file succeeds"), SelfDiff.bValid);
+		TestFalse(TEXT("Self-diff reports zero regression"), SelfDiff.bRegressed);
+	}
+
+	return true;
+}
+#endif // ADO_WITH_PERF_OPTICS
 
 #endif // WITH_DEV_AUTOMATION_TESTS

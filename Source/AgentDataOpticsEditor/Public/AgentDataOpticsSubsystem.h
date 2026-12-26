@@ -751,6 +751,55 @@ public:
 		const FString& OptionalDiagnosticStripPngPath = TEXT(""));
 
 	/**
+	 * Deterministic Frame Performance & Frame-Drop Data Optics across Live Editor viewports, active PIE worlds,
+	 * and headless -RenderOffscreen runs (with clean -NullRHI CPU & static active-work inventory fallback).
+	 * Measures unclamped Frame/Game/Render/RHI/GPU timings (ms, FPS, HitchRatio), hierarchical UE 5.9 ProfileGPU
+	 * inclusive & exclusive (self) pass durations + per-frame dispatch counts, DrawCalls/Primitives/VRAM/Texture
+	 * Streaming Pool overflow/PSO backlog, Shader Complexity & Quad Overdraw hotspot fractions (0..1), and
+	 * out-of-frustum active work (MeshDeformers, ChaosCloth, Grooms, NiagaraVfx, dynamic shadow lights).
+	 * Read-only by default; set bRunSubsystemAblation=true (Python: run_subsystem_ablation=True) to run reversible
+	 * per-bucket ablation (every toggled component/setting is restored cleanly via ON_SCOPE_EXIT).
+	 * Emits an optional 4-panel Perf Optics strip PNG (Beauty | ShaderComplexity | QuadOverdraw | Threads & Top GPU Passes)
+	 * and JSON report for wave-to-wave CompareFramePerformanceOptics diffs.
+	 * Units: ms (frame/thread/GPU), FPS, 0..100% dominance, 0..1 hotspot/offscreen fractions, MB memory.
+	 * OptionalWorldContext defaults to active PIE world if running, otherwise the active Editor world.
+	 * Failure codes: PERF_INVALID_WORLD, PERF_GPU_FRAME_BUDGET_EXCEEDED, PERF_GAME_THREAD_BOUND,
+	 * PERF_RENDER_THREAD_BOUND, PERF_FRAME_HITCH_SPIKE, PERF_SINGLE_PASS_DOMINANCE,
+	 * PERF_OFFSCREEN_ACTOR_COST_LEAK, PERF_TEXTURE_STREAMING_OVER_BUDGET,
+	 * PERF_SHADER_COMPLEXITY_HOTSPOT, PERF_QUAD_OVERDRAW_HOTSPOT, PERF_PSO_COMPILES_PENDING, or NONE.
+	 */
+	UFUNCTION(BlueprintCallable, Category = "AgentDataOptics|Performance", meta = (AICallable, AIAccessMode = "Read"))
+	FADOPerfOpticsReport RunFramePerformanceDataOptics(
+		int32 WarmupFrames = 4,
+		int32 SampleFrames = 12,
+		float MaxFrameTimeMs = 33.333f,
+		bool bRunSubsystemAblation = false,
+		const FString& OptionalDiagnosticStripPngPath = TEXT(""),
+		const FString& OptionalOutputJsonPath = TEXT(""),
+		int32 StripResolution = 384,
+		float MaxSinglePassDominancePct = 40.0f,
+		float MaxShaderComplexityHotspotFraction = 0.20f,
+		float MaxQuadOverdrawHotspotFraction = 0.20f,
+		bool bUseExplicitCamera = false,
+		FVector OptionalCameraLocation = FVector(0.0, 0.0, 0.0),
+		FRotator OptionalCameraRotation = FRotator(0.0, 0.0, 0.0),
+		float CameraFovDeg = 60.0f,
+		UObject* OptionalWorldContext = nullptr);
+
+	/**
+	 * Compares two RunFramePerformanceDataOptics captures (accepting either JSON file paths or inline report_json
+	 * strings) and returns per-pass exclusive self-time deltas, speedup factor, draw/deformer count deltas, and
+	 * regression verdict (bRegressed when frame or GPU median worsens > RegressionThresholdPct and >= 0.5 ms).
+	 * Canonical call order: baseline = run_frame_performance_data_optics(..., json_a) -> optimize ->
+	 * current = run_frame_performance_data_optics(..., json_b) -> compare_frame_performance_optics(json_a, json_b).
+	 */
+	UFUNCTION(BlueprintCallable, Category = "AgentDataOptics|Performance", meta = (AICallable, AIAccessMode = "Read"))
+	FADOPerfOpticsDiffReport CompareFramePerformanceOptics(
+		const FString& BaselineJsonPathOrJson,
+		const FString& CurrentJsonPathOrJson,
+		float RegressionThresholdPct = 10.0f);
+
+	/**
 	 * Optional Bridge to GameAssetPipeline Tier-2 Learned Optics (scripts/data_optics.py character).
 	 * Runs out-of-process via Python (reusing OptionalServerUrl when warm) and parses learned_optics_report.json.
 	 */

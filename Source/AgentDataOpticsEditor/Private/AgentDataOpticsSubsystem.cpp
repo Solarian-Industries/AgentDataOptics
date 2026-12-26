@@ -15,6 +15,7 @@
 #include "ADO/ADO_NaniteOptics.h"
 #include "ADO/ADO_NiagaraVfx.h"
 #include "ADO/ADO_OptionalBackends.h"
+#include "ADO/ADO_PerfOptics.h"
 #include "ADO/ADO_PoseIntegrity.h"
 #include "ADO/ADO_RhiGuards.h"
 #include "ADO/ADO_SeamDiff.h"
@@ -3044,6 +3045,221 @@ FADOEscalationRouteReport UAgentDataOpticsSubsystem::RouteDataOpticsEscalation(
 	return Out;
 }
 
+FADOPerfOpticsReport UAgentDataOpticsSubsystem::RunFramePerformanceDataOptics(
+	int32 WarmupFrames,
+	int32 SampleFrames,
+	float MaxFrameTimeMs,
+	bool bRunSubsystemAblation,
+	const FString& OptionalDiagnosticStripPngPath,
+	const FString& OptionalOutputJsonPath,
+	int32 StripResolution,
+	float MaxSinglePassDominancePct,
+	float MaxShaderComplexityHotspotFraction,
+	float MaxQuadOverdrawHotspotFraction,
+	bool bUseExplicitCamera,
+	FVector OptionalCameraLocation,
+	FRotator OptionalCameraRotation,
+	float CameraFovDeg,
+	UObject* OptionalWorldContext)
+{
+	FADOPerfOpticsReport Out;
+#if ADO_WITH_PERF_OPTICS
+	if (IsRejectedTemplateObject(OptionalWorldContext))
+	{
+		Out.bPassed = false;
+		Out.FailureCode = TEXT("PERF_INVALID_WORLD");
+		Out.FailureCodes.Add(TEXT("PERF_INVALID_WORLD"));
+		Out.SummaryLog = TEXT("[AgentDataOptics — PerfOptics] Rejected invalid or CDO/Blueprint template world context.");
+		return Out;
+	}
+
+	UWorld* World = IsValid(OptionalWorldContext) ? Cast<UWorld>(OptionalWorldContext) : nullptr;
+	if (!IsValid(World) && IsValid(OptionalWorldContext) && GEngine)
+	{
+		World = GEngine->GetWorldFromContextObject(OptionalWorldContext, EGetWorldErrorMode::ReturnNull);
+	}
+	if (!IsValid(World) && GEditor)
+	{
+		// When PIE is active and caller omitted world context, profile the live PIE world automatically.
+		if (IsValid(GEditor->PlayWorld))
+		{
+			World = GEditor->PlayWorld;
+		}
+		else
+		{
+			World = GEditor->GetEditorWorldContext().World();
+		}
+	}
+
+	ADO_NS::FPerfOpticsConfig Config;
+	Config.WarmupFrames = WarmupFrames;
+	Config.SampleFrames = SampleFrames;
+	Config.MaxFrameTimeMs = MaxFrameTimeMs;
+	Config.bRunSubsystemAblation = bRunSubsystemAblation;
+	Config.OptionalDiagnosticStripPngPath = OptionalDiagnosticStripPngPath;
+	Config.bCaptureDiagnosticStrip = !OptionalDiagnosticStripPngPath.IsEmpty();
+	Config.OptionalOutputJsonPath = OptionalOutputJsonPath;
+	Config.StripResolution = StripResolution;
+	Config.MaxSinglePassDominancePct = MaxSinglePassDominancePct;
+	Config.MaxShaderComplexityHotspotFraction = MaxShaderComplexityHotspotFraction;
+	Config.MaxQuadOverdrawHotspotFraction = MaxQuadOverdrawHotspotFraction;
+	Config.bHasExplicitCamera = bUseExplicitCamera;
+	Config.CameraLocation = OptionalCameraLocation;
+	Config.CameraRotation = OptionalCameraRotation;
+	Config.CameraFovDeg = CameraFovDeg;
+
+	const ADO_NS::FPerfOpticsReport In = ADO_NS::RunFramePerformanceDataOptics(World, Config);
+
+	Out.bPassed = In.bPassed;
+	Out.bUsedHardwareRhi = In.bUsedHardwareRhi;
+	Out.ExecutionMode = In.ExecutionMode;
+	Out.FailureCode = In.FailureCode;
+	Out.FailureCodes = In.FailureCodes;
+	Out.SampledFrameCount = In.SampledFrameCount;
+	Out.MedianFrameMs = In.MedianFrameMs;
+	Out.MeanFrameMs = In.MeanFrameMs;
+	Out.P90FrameMs = In.P90FrameMs;
+	Out.P99FrameMs = In.P99FrameMs;
+	Out.MaxFrameMs = In.MaxFrameMs;
+	Out.MedianFps = In.MedianFps;
+	Out.HitchRatio = In.HitchRatio;
+	Out.MedianGameThreadMs = In.MedianGameThreadMs;
+	Out.MedianRenderThreadMs = In.MedianRenderThreadMs;
+	Out.MedianRhiThreadMs = In.MedianRhiThreadMs;
+	Out.MedianGpuMs = In.MedianGpuMs;
+	Out.PrimaryBottleneckThread = In.PrimaryBottleneckThread;
+	Out.TotalProfiledGpuMs = In.TotalProfiledGpuMs;
+	Out.TopSelfPassName = In.TopSelfPassName;
+	Out.TopSelfPassFullPath = In.TopSelfPassFullPath;
+	Out.TopSelfPassMs = In.TopSelfPassMs;
+	Out.TopSelfPassDominancePct = In.TopSelfPassDominancePct;
+	Out.MaxPassDispatchesPerFrame = In.MaxPassDispatchesPerFrame;
+	Out.MostDispatchedPassName = In.MostDispatchedPassName;
+	for (const ADO_NS::FPerfGpuPassEntry& P : In.TopPasses)
+	{
+		FADOPerfGpuPassEntry OutP;
+		OutP.EventName = P.EventName;
+		OutP.FullPath = P.FullPath;
+		OutP.Queue = P.Queue;
+		OutP.Depth = P.Depth;
+		OutP.InclusiveMs = P.InclusiveMs;
+		OutP.ExclusiveSelfMs = P.ExclusiveSelfMs;
+		OutP.DispatchCount = P.DispatchCount;
+		OutP.ShareOfGpuPct = P.ShareOfGpuPct;
+		Out.TopPasses.Add(MoveTemp(OutP));
+	}
+	Out.DrawCalls = In.DrawCalls;
+	Out.Primitives = In.Primitives;
+	Out.VramUsedMb = In.VramUsedMb;
+	Out.VramBudgetMb = In.VramBudgetMb;
+	Out.TextureStreamingPoolBudgetMb = In.TextureStreamingPoolBudgetMb;
+	Out.TextureStreamingRequiredMb = In.TextureStreamingRequiredMb;
+	Out.TextureStreamingOverBudgetMb = In.TextureStreamingOverBudgetMb;
+	Out.PsoPrecompilesRemaining = In.PsoPrecompilesRemaining;
+	Out.ShaderComplexityMeanNormalized = In.ShaderComplexityMeanNormalized;
+	Out.ShaderComplexityHotspotFraction = In.ShaderComplexityHotspotFraction;
+	Out.QuadOverdrawMean = In.QuadOverdrawMean;
+	Out.QuadOverdrawHotspotFraction = In.QuadOverdrawHotspotFraction;
+	Out.TotalVisibleMeshComponents = In.TotalVisibleMeshComponents;
+	Out.ActiveMeshDeformerCount = In.ActiveMeshDeformerCount;
+	Out.ActiveMeshDeformerVertices = In.ActiveMeshDeformerVertices;
+	Out.OffscreenActiveDeformerCount = In.OffscreenActiveDeformerCount;
+	Out.OffscreenActiveDeformerVertices = In.OffscreenActiveDeformerVertices;
+	Out.OffscreenActiveClothCount = In.OffscreenActiveClothCount;
+	Out.OffscreenActiveGroomCount = In.OffscreenActiveGroomCount;
+	Out.OffscreenActiveVfxCount = In.OffscreenActiveVfxCount;
+	Out.OffscreenActiveShadowLightCount = In.OffscreenActiveShadowLightCount;
+	Out.OffscreenActiveActorNames = In.OffscreenActiveActorNames;
+	Out.bRanSubsystemAblation = In.bRanSubsystemAblation;
+	Out.TopAblationCulprit = In.TopAblationCulprit;
+	Out.OffscreenAblationDeltaMs = In.OffscreenAblationDeltaMs;
+	Out.OffscreenCostFraction = In.OffscreenCostFraction;
+	for (const ADO_NS::FPerfSubsystemAblationEntry& A : In.AblationResults)
+	{
+		FADOPerfSubsystemAblationEntry OutA;
+		OutA.BucketName = A.BucketName;
+		OutA.AffectedComponentCount = A.AffectedComponentCount;
+		OutA.BaselineMedianFrameMs = A.BaselineMedianFrameMs;
+		OutA.AblatedMedianFrameMs = A.AblatedMedianFrameMs;
+		OutA.DeltaFrameMs = A.DeltaFrameMs;
+		OutA.DeltaGpuMs = A.DeltaGpuMs;
+		OutA.CostSharePct = A.CostSharePct;
+		Out.AblationResults.Add(MoveTemp(OutA));
+	}
+	Out.GpuAdapterName = In.GpuAdapterName;
+	Out.ViewportResolution = In.ViewportResolution;
+	Out.ScreenPercentage = In.ScreenPercentage;
+	Out.bHwrtEnabled = In.bHwrtEnabled;
+	Out.ScalabilitySummary = In.ScalabilitySummary;
+	Out.DiagnosticStripPngPath = In.DiagnosticStripPngPath;
+	Out.ReportJsonPath = In.ReportJsonPath;
+	Out.ReportJson = In.ReportJson;
+	Out.SummaryLog = In.SummaryLog;
+#else
+	Out.bPassed = false;
+	Out.FailureCode = TEXT("PERF_INVALID_WORLD");
+	Out.FailureCodes.Add(TEXT("PERF_INVALID_WORLD"));
+	Out.SummaryLog = TEXT("[AgentDataOptics — PerfOptics] perf_optics slice disabled at compile time (ADO_WITH_PERF_OPTICS=0).");
+#endif
+	return Out;
+}
+
+FADOPerfOpticsDiffReport UAgentDataOpticsSubsystem::CompareFramePerformanceOptics(
+	const FString& BaselineJsonPathOrJson,
+	const FString& CurrentJsonPathOrJson,
+	float RegressionThresholdPct)
+{
+	FADOPerfOpticsDiffReport Out;
+#if ADO_WITH_PERF_OPTICS
+	const ADO_NS::FPerfOpticsDiffReport In = ADO_NS::CompareFramePerformanceOptics(
+		BaselineJsonPathOrJson,
+		CurrentJsonPathOrJson,
+		RegressionThresholdPct);
+
+	Out.bValid = In.bValid;
+	Out.bRegressed = In.bRegressed;
+	Out.BaselineMedianFrameMs = In.BaselineMedianFrameMs;
+	Out.CurrentMedianFrameMs = In.CurrentMedianFrameMs;
+	Out.DeltaMedianFrameMs = In.DeltaMedianFrameMs;
+	Out.BaselineMedianGpuMs = In.BaselineMedianGpuMs;
+	Out.CurrentMedianGpuMs = In.CurrentMedianGpuMs;
+	Out.DeltaMedianGpuMs = In.DeltaMedianGpuMs;
+	Out.SpeedupFactor = In.SpeedupFactor;
+	Out.DeltaDrawCalls = In.DeltaDrawCalls;
+	Out.DeltaPrimitives = In.DeltaPrimitives;
+	Out.DeltaActiveMeshDeformerCount = In.DeltaActiveMeshDeformerCount;
+	Out.DeltaShaderComplexityHotspotFraction = In.DeltaShaderComplexityHotspotFraction;
+	Out.DeltaQuadOverdrawHotspotFraction = In.DeltaQuadOverdrawHotspotFraction;
+	auto CopyPassDelta = [](const ADO_NS::FPerfPassDeltaEntry& Src) -> FADOPerfPassDeltaEntry
+	{
+		FADOPerfPassDeltaEntry Dst;
+		Dst.EventName = Src.EventName;
+		Dst.FullPath = Src.FullPath;
+		Dst.Queue = Src.Queue;
+		Dst.BaselineSelfMs = Src.BaselineSelfMs;
+		Dst.CurrentSelfMs = Src.CurrentSelfMs;
+		Dst.DeltaSelfMs = Src.DeltaSelfMs;
+		Dst.DeltaInclusiveMs = Src.DeltaInclusiveMs;
+		Dst.BaselineDispatchCount = Src.BaselineDispatchCount;
+		Dst.CurrentDispatchCount = Src.CurrentDispatchCount;
+		return Dst;
+	};
+	for (const ADO_NS::FPerfPassDeltaEntry& P : In.TopImprovedPasses)
+	{
+		Out.TopImprovedPasses.Add(CopyPassDelta(P));
+	}
+	for (const ADO_NS::FPerfPassDeltaEntry& P : In.TopRegressedPasses)
+	{
+		Out.TopRegressedPasses.Add(CopyPassDelta(P));
+	}
+	Out.SummaryLog = In.SummaryLog;
+#else
+	Out.bValid = false;
+	Out.SummaryLog = TEXT("[AgentDataOptics — PerfOptics Diff] perf_optics slice disabled at compile time (ADO_WITH_PERF_OPTICS=0).");
+#endif
+	return Out;
+}
+
 FString UAgentDataOpticsSubsystem::GetAgentCapabilitiesJson() const
 {
 	TSharedRef<FJsonObject> Root = MakeShared<FJsonObject>();
@@ -3078,6 +3294,7 @@ FString UAgentDataOpticsSubsystem::GetAgentCapabilitiesJson() const
 	Slices->SetBoolField(TEXT("pose_integrity"), ADO_WITH_POSE_INTEGRITY != 0);
 	Slices->SetBoolField(TEXT("topology_audit"), ADO_WITH_TOPOLOGY_AUDIT != 0);
 	Slices->SetBoolField(TEXT("deformation_diff"), ADO_WITH_DEFORMATION_DIFF != 0);
+	Slices->SetBoolField(TEXT("perf_optics"), ADO_WITH_PERF_OPTICS != 0);
 	Slices->SetBoolField(TEXT("geometry_cache"), bGeoCacheActive);
 	Slices->SetBoolField(TEXT("python_bridge"), true);
 	Root->SetObjectField(TEXT("compiled_slices"), Slices);
@@ -3152,6 +3369,8 @@ FString UAgentDataOpticsSubsystem::GetAgentCapabilitiesJson() const
 	Lenses.Add(MakeLens(TEXT("run_umg_hud_png_data_optics"), TEXT("Ultrawide 32:9 centered 16:9 safe-zone, Snow/Dungeon WCAG, local internal panel-vs-text WCAG p10 & hover jitter"), TEXT("px shift, 0..1 leak ratio, WCAG ratio"), TEXT("HUD_PNG_LOAD_FAILED, HUD_HOVER_PNG_LOAD_FAILED, HUD_HOVER_DIMENSION_MISMATCH, HUD_INVALID_BUFFER, HUD_EMPTY_TRANSPARENT_CANVAS, ULTRAWIDE_OUTER_WING_SAFEZONE_LEAK, HUD_HOVER_LAYOUT_JITTER, HUD_LOW_INTERNAL_TEXT_CONTRAST, HUD_LOW_WCAG_CONTRAST")));
 	Lenses.Add(MakeLens(TEXT("run_umg_widget_data_optics"), TEXT("Live offscreen FWidgetRenderer capture of any UWidget (UUserWidget, UCanvasPanel, UBorder, etc.) -> full UMG/HUD optics check (requires hardware RHI + initialized Slate)"), TEXT("px width/height, WCAG ratio"), TEXT("HUD_NULL_WIDGET, HUD_REQUIRES_HARDWARE_RHI, HUD_REQUIRES_SLATE_APPLICATION, HUD_RENDER_TARGET_FAILED, HUD_READBACK_FAILED, HUD_INVALID_BUFFER, HUD_EMPTY_TRANSPARENT_CANVAS, ULTRAWIDE_OUTER_WING_SAFEZONE_LEAK, HUD_LOW_INTERNAL_TEXT_CONTRAST, HUD_LOW_WCAG_CONTRAST")));
 	Lenses.Add(MakeLens(TEXT("run_niagara_vfx_data_optics"), TEXT("Differential HDR VFX visible vs hidden audit (NaN shader explosions, bounds blowouts, dead emitters, bloom)"), TEXT("cm bounds, linear HDR lum"), TEXT("VFX_CAPTURE_FAILED, VFX_NAN_OR_INF_SHADER_EXPLOSION, VFX_BOUNDS_EXPLOSION, VFX_INVISIBLE_OR_DEAD_EMITTER, VFX_HDR_BLOOM_BLOWOUT, VFX_NIAGARA_DISABLED_IN_COMMANDLET")));
+	Lenses.Add(MakeLens(TEXT("run_frame_performance_data_optics"), TEXT("Deterministic frame performance & frame-drop metrology across PIE, Editor viewport, and headless -RenderOffscreen (clean -NullRHI CPU/inventory fallback): unclamped Frame/Game/Render/RHI/GPU timings, hierarchical UE 5.9 ProfileGPU inclusive & exclusive self-time pass trees + per-frame dispatch counts, DrawCalls/Primitives/VRAM/Texture Streaming Pool overflow/PSO backlog, Shader Complexity & Quad Overdraw hotspot fractions, Out-of-Frustum active MeshDeformer/Cloth/Groom/VFX/light inventory, opt-in reversible subsystem ablation, and 4-panel Perf Optics strip PNG"), TEXT("ms frame/thread/GPU, FPS, 0..100% dominance, 0..1 hotspots, MB memory"), TEXT("PERF_INVALID_WORLD, PERF_GPU_FRAME_BUDGET_EXCEEDED, PERF_GAME_THREAD_BOUND, PERF_RENDER_THREAD_BOUND, PERF_FRAME_HITCH_SPIKE, PERF_SINGLE_PASS_DOMINANCE, PERF_OFFSCREEN_ACTOR_COST_LEAK, PERF_TEXTURE_STREAMING_OVER_BUDGET, PERF_SHADER_COMPLEXITY_HOTSPOT, PERF_QUAD_OVERDRAW_HOTSPOT, PERF_PSO_COMPILES_PENDING")));
+	Lenses.Add(MakeLens(TEXT("compare_frame_performance_optics"), TEXT("Wave-to-wave before/after comparison of two RunFramePerformanceDataOptics JSON reports (file paths or inline JSON), returning speedup factor, frame/GPU/draw/deformer deltas, top improved/regressed GPU self-time passes, and regression flag"), TEXT("ms deltas, speedup ratio, counts"), TEXT("Returns valid, regressed, speedup_factor, top_improved_passes, top_regressed_passes")));
 	Lenses.Add(MakeLens(TEXT("run_external_learned_character_optics"), TEXT("Optional GameAssetPipeline Tier-2 bridge (InsightFace + DINOv2 + LPIPS + DSINE + MediaPipe Hands)"), TEXT("cosine, deg, ratios"), TEXT("FACE_DETECTION_COLLAPSE, FACE_IDENTITY_DRIFT, FACE_NORMAL_RELIEF_CAMOUFLAGE, HAND_ANATOMY_COLLAPSE")));
 	Lenses.Add(MakeLens(TEXT("build_blind_critic_packet"), TEXT("Optional GameAssetPipeline Tier-3 sanitized neutral packet builder (zero filename/verdict leaks)"), TEXT("max 4 strips <= 2048px"), TEXT("Returns success, packet_id, packet_directory, prompt_file_path, verdict_schema_path")));
 	Lenses.Add(MakeLens(TEXT("route_data_optics_escalation"), TEXT("Optional Upstream-vs-Downstream router with deterministic max-2-iteration Stop Polishing Garbage gate"), TEXT("exit codes: 0 SHIP, 1 FIX_DOWNSTREAM, 3 REJECT_UPSTREAM_REROLL, 4 ESCALATE_BLIND_CRITIC"), TEXT("SHIP, FIX_DOWNSTREAM, REJECT_UPSTREAM_REROLL, ESCALATE_BLIND_CRITIC")));
@@ -3198,6 +3417,9 @@ FString UAgentDataOpticsSubsystem::GetAgentQuickstartGuide() const
 		TEXT("   - `ado.audit_lumen_and_ray_tracing_scene_hazards(world_or_actor_or_mat)` & `ado.auto_fix_lumen_card_sharing_for_custom_primitive_data(world_or_actor_or_mat)` (UE-313528 CPD Card Sharing audit & AutoFix + HWRT masked refraction + RT capsule leak + UE-347428 landscape + Niagara HWRT + UE-328823/UE-384626/UE-351204 VSM + UE-327117 LocalExposure + UE-263190 CubeArray HWRT + UE-238815 Water + UE-261854 DFAO + UE-347709/UE-347065 HZB)\n")
 		TEXT("   - `ado.run_umg_widget_data_optics(widget, 3840, 1080)` or `ado.run_umg_hud_png_data_optics(png_path)`\n")
 		TEXT("   - `ado.run_niagara_vfx_data_optics(vfx_comp)`\n")
+		TEXT("10. Frame Performance, Bottleneck Isolation & Wave Diffs:\n")
+		TEXT("   - `rep = ado.run_frame_performance_data_optics(4, 12, 33.333, False, 'C:/out/perf_strip.png', 'C:/out/perf_base.json')` (pass `run_subsystem_ablation=True` for reversible OutOfFrustum/MeshDeformers/Cloth/Grooms/VFX/Lights ablation)\n")
+		TEXT("   - `diff = ado.compare_frame_performance_optics('C:/out/perf_base.json', 'C:/out/perf_after.json')` (check `regressed`, `speedup_factor`, `top_improved_passes`, `top_regressed_passes`)\n")
 		TEXT("Note: UE Python strips leading 'b' from BOTH C++ bool properties (`bPassed` -> `passed`) and bool parameters (`bSaveModifiedAssets` -> `save_modified_assets`). Always pass forward slashes in `-script=\"C:/.../script.py\"`."),
 		*FEngineVersion::Current().ToString(EVersionComponent::Patch),
 		(!GUsingNullRHI && GDynamicRHI != nullptr) ? GDynamicRHI->GetName() : TEXT("NullRHI"));
