@@ -113,7 +113,8 @@ namespace ADO_NS
 
 		struct FOpenBorderEdge
 		{
-			FVector Mid;
+			FVector A;
+			FVector B;
 			FVector OutHoleDir;
 		};
 
@@ -446,6 +447,7 @@ namespace ADO_NS
 						Out.ValidVertexMask.Init(false, MaxVID);
 						Out.Influences.SetNum(MaxVID);
 
+						int32 EditorPositiveSkinVertCount = 0;
 						for (const FVertexID VID : MD->Vertices().GetElementIDs())
 						{
 							const int32 VIdx = VID.GetValue();
@@ -462,6 +464,7 @@ namespace ADO_NS
 							if (VSW.IsValid())
 							{
 								const FVertexBoneWeightsConst BW = VSW.Get(VID);
+								float SumW = 0.0f;
 								for (int32 i = 0; i < BW.Num(); ++i)
 								{
 									const int32 BIdx = static_cast<int32>(BW[i].GetBoneIndex());
@@ -469,9 +472,14 @@ namespace ADO_NS
 									if (BIdx >= 0 && BIdx < NumBones && W > 1.0e-5f)
 									{
 										Out.Influences[VIdx].Add({ BIdx, W });
+										SumW += W;
 									}
 								}
-								Out.Influences[VIdx].Sort([](const FBoneWeightPair& A, const FBoneWeightPair& B) { return A.Weight > B.Weight; });
+								if (SumW > 1.0e-4f)
+								{
+									++EditorPositiveSkinVertCount;
+									Out.Influences[VIdx].Sort([](const FBoneWeightPair& A, const FBoneWeightPair& B) { return A.Weight > B.Weight; });
+								}
 							}
 						}
 
@@ -493,7 +501,8 @@ namespace ADO_NS
 								Out.ValidVertexMask[v2] = true;
 							}
 						}
-						Out.bValid = (Out.Indices.Num() >= 3);
+						// Require positive skin weights (matching RenderData path so Steps 4/6/7 never evaluate frozen rest skin).
+						Out.bValid = (Out.Indices.Num() >= 3 && EditorPositiveSkinVertCount > 0);
 					}
 				}
 			}
@@ -698,8 +707,32 @@ namespace ADO_NS
 				FVector HoleDir = (Mid - EKV.Value.Opp) - EDir * FVector::DotProduct(Mid - EKV.Value.Opp, EDir);
 				if (HoleDir.Normalize())
 				{
-					const int32 OEIdx = OutGrid.OpenEdges.Add({ Mid, HoleDir });
-					OutGrid.OpenEdgeGrid.FindOrAdd(QuantizeCell(Mid, OutGrid.CellSizeCm)).Add(OEIdx);
+					const int32 OEIdx = OutGrid.OpenEdges.Add({ EKV.Value.A, EKV.Value.B, HoleDir });
+					// Register open edge across its full segment AABB cells (handles coarse >3 cm neck/wrist open edges!)
+					const FIntVector CMin = QuantizeCell(EKV.Value.A.ComponentMin(EKV.Value.B), OutGrid.CellSizeCm);
+					const FIntVector CMax = QuantizeCell(EKV.Value.A.ComponentMax(EKV.Value.B), OutGrid.CellSizeCm);
+					const int64 SpanX = static_cast<int64>(CMax.X) - static_cast<int64>(CMin.X) + 1;
+					const int64 SpanY = static_cast<int64>(CMax.Y) - static_cast<int64>(CMin.Y) + 1;
+					const int64 SpanZ = static_cast<int64>(CMax.Z) - static_cast<int64>(CMin.Z) + 1;
+					if (SpanX > 0 && SpanY > 0 && SpanZ > 0 && (SpanX * SpanY * SpanZ) <= 64)
+					{
+						for (int32 gx = CMin.X; gx <= CMax.X; ++gx)
+						{
+							for (int32 gy = CMin.Y; gy <= CMax.Y; ++gy)
+							{
+								for (int32 gz = CMin.Z; gz <= CMax.Z; ++gz)
+								{
+									OutGrid.OpenEdgeGrid.FindOrAdd(FIntVector(gx, gy, gz)).Add(OEIdx);
+								}
+							}
+						}
+					}
+					else
+					{
+						OutGrid.OpenEdgeGrid.FindOrAdd(QuantizeCell(EKV.Value.A, OutGrid.CellSizeCm)).AddUnique(OEIdx);
+						OutGrid.OpenEdgeGrid.FindOrAdd(QuantizeCell(Mid, OutGrid.CellSizeCm)).AddUnique(OEIdx);
+						OutGrid.OpenEdgeGrid.FindOrAdd(QuantizeCell(EKV.Value.B, OutGrid.CellSizeCm)).AddUnique(OEIdx);
+					}
 				}
 			}
 		}
@@ -845,7 +878,9 @@ namespace ADO_NS
 							{
 								for (const int32 OEIdx : *OB)
 								{
-									const double D2 = FVector::DistSquared(BestClosest, Grid.OpenEdges[OEIdx].Mid);
+									const FOpenBorderEdge& OE = Grid.OpenEdges[OEIdx];
+									const FVector ClosestSegPt = FMath::ClosestPointOnSegment(BestClosest, OE.A, OE.B);
+									const double D2 = FVector::DistSquared(BestClosest, ClosestSegPt);
 									if (D2 < BestOED2) { BestOED2 = D2; BestOE = OEIdx; }
 								}
 							}
@@ -888,34 +923,66 @@ namespace ADO_NS
 				const FVector XAx = Prim.ElemCS.GetUnitAxis(EAxis::X);
 				const FVector YAx = Prim.ElemCS.GetUnitAxis(EAxis::Y);
 				const FVector ZAx = Prim.AxisCS;
-				constexpr int32 Segs = 12;
-				const int32 AxialRings = FMath::Clamp(FMath::RoundToInt(Prim.CylinderLength / 2.5f) + 2, 5, 13);
-				Prim.SurfaceSamplesCS.Reserve(AxialRings * Segs + 2 * (Segs + 1));
-
-				for (int32 r = 0; r < AxialRings; ++r)
+				const double R0 = static_cast<double>(Prim.Radius0);
+				const double R1 = static_cast<double>(Prim.Radius1);
+				const double H = FVector::Dist(Prim.P0CS, Prim.P1CS);
+				// Exact tangent-cone geometry (matches true conical hull tangent to both end spheres!)
+				if (H <= 1.0e-4 || FMath::Abs(R1 - R0) >= H)
 				{
-					const double T = (AxialRings > 1) ? (static_cast<double>(r) / static_cast<double>(AxialRings - 1)) : 0.5;
-					const FVector RingCenter = FMath::Lerp(Prim.P1CS, Prim.P0CS, T);
-					const double Rad = FMath::Lerp(static_cast<double>(Prim.Radius1), static_cast<double>(Prim.Radius0), T);
+					// Degenerate tapered capsule where one sphere encloses the other -> sample the larger sphere
+					const FVector DomCenter = (R0 >= R1) ? Prim.P0CS : Prim.P1CS;
+					const double DomR = FMath::Max(R0, R1);
+					constexpr int32 N = 48;
+					Prim.SurfaceSamplesCS.Reserve(N);
+					for (int32 i = 0; i < N; ++i)
+					{
+						const double Y = 1.0 - (2.0 * (static_cast<double>(i) + 0.5)) / static_cast<double>(N);
+						const double Rxy = FMath::Sqrt(FMath::Max(0.0, 1.0 - Y * Y));
+						const double Theta = GoldenAngle * static_cast<double>(i);
+						const FVector Dir(FMath::Cos(Theta) * Rxy, FMath::Sin(Theta) * Rxy, Y);
+						Prim.SurfaceSamplesCS.Add(DomCenter + Dir * DomR);
+					}
+				}
+				else
+				{
+					const double SinAlpha = FMath::Clamp((R1 - R0) / H, -0.9999, 0.9999);
+					const double CosAlpha = FMath::Sqrt(FMath::Max(0.0, 1.0 - SinAlpha * SinAlpha));
+					const double Alpha = FMath::Asin(SinAlpha);
+					const FVector TanCenter1 = Prim.P1CS + ZAx * (R1 * SinAlpha);
+					const FVector TanCenter0 = Prim.P0CS + ZAx * (R0 * SinAlpha);
+					const double TanRad1 = R1 * CosAlpha;
+					const double TanRad0 = R0 * CosAlpha;
+
+					constexpr int32 Segs = 12;
+					const int32 AxialRings = FMath::Clamp(FMath::RoundToInt(Prim.CylinderLength / 2.5f) + 2, 5, 13);
+					Prim.SurfaceSamplesCS.Reserve(AxialRings * Segs + 2 * (Segs + 1));
+
+					for (int32 r = 0; r < AxialRings; ++r)
+					{
+						const double T = (AxialRings > 1) ? (static_cast<double>(r) / static_cast<double>(AxialRings - 1)) : 0.5;
+						const FVector RingCenter = FMath::Lerp(TanCenter1, TanCenter0, T);
+						const double Rad = FMath::Lerp(TanRad1, TanRad0, T);
+						for (int32 s = 0; s < Segs; ++s)
+						{
+							const double Ang = (2.0 * UE_DOUBLE_PI * static_cast<double>(s)) / static_cast<double>(Segs);
+							const FVector Radial = XAx * FMath::Cos(Ang) + YAx * FMath::Sin(Ang);
+							Prim.SurfaceSamplesCS.Add(RingCenter + Radial * Rad);
+						}
+					}
+					// Top spherical cap [Alpha .. +PI/2] around P0 (Radius0) and Bottom cap [-PI/2 .. Alpha] around P1 (Radius1)
+					Prim.SurfaceSamplesCS.Add(Prim.P0CS + ZAx * R0);
+					Prim.SurfaceSamplesCS.Add(Prim.P1CS - ZAx * R1);
+					const double TopMidElev = 0.5 * (Alpha + 0.5 * UE_DOUBLE_PI);
+					const double BotMidElev = 0.5 * (-0.5 * UE_DOUBLE_PI + Alpha);
+					const double TopCos = FMath::Cos(TopMidElev), TopSin = FMath::Sin(TopMidElev);
+					const double BotCos = FMath::Cos(BotMidElev), BotSin = FMath::Sin(BotMidElev);
 					for (int32 s = 0; s < Segs; ++s)
 					{
 						const double Ang = (2.0 * UE_DOUBLE_PI * static_cast<double>(s)) / static_cast<double>(Segs);
 						const FVector Radial = XAx * FMath::Cos(Ang) + YAx * FMath::Sin(Ang);
-						Prim.SurfaceSamplesCS.Add(RingCenter + Radial * Rad);
+						Prim.SurfaceSamplesCS.Add(Prim.P0CS + (Radial * TopCos + ZAx * TopSin) * R0);
+						Prim.SurfaceSamplesCS.Add(Prim.P1CS + (Radial * BotCos + ZAx * BotSin) * R1);
 					}
-				}
-				// Top hemisphere (+Z, Radius0) and Bottom hemisphere (-Z, Radius1)
-				Prim.SurfaceSamplesCS.Add(Prim.P0CS + ZAx * static_cast<double>(Prim.Radius0));
-				Prim.SurfaceSamplesCS.Add(Prim.P1CS - ZAx * static_cast<double>(Prim.Radius1));
-				const double CapElev = UE_DOUBLE_PI * 0.25;
-				const double CapCos = FMath::Cos(CapElev);
-				const double CapSin = FMath::Sin(CapElev);
-				for (int32 s = 0; s < Segs; ++s)
-				{
-					const double Ang = (2.0 * UE_DOUBLE_PI * static_cast<double>(s)) / static_cast<double>(Segs);
-					const FVector Radial = XAx * FMath::Cos(Ang) + YAx * FMath::Sin(Ang);
-					Prim.SurfaceSamplesCS.Add(Prim.P0CS + (Radial * CapCos + ZAx * CapSin) * static_cast<double>(Prim.Radius0));
-					Prim.SurfaceSamplesCS.Add(Prim.P1CS + (Radial * CapCos - ZAx * CapSin) * static_cast<double>(Prim.Radius1));
 				}
 			}
 			else if (Prim.Kind == EColliderShapeKind::Box)
@@ -968,12 +1035,40 @@ namespace ADO_NS
 			}
 			if (Prim.Kind == EColliderShapeKind::Sphyl || Prim.Kind == EColliderShapeKind::TaperedCapsule)
 			{
-				const FVector Seg = Prim.P0CS - Prim.P1CS;
-				const double LenSq = Seg.SizeSquared();
-				const double T = (LenSq > 1.0e-8) ? FMath::Clamp(FVector::DotProduct(P - Prim.P1CS, Seg) / LenSq, 0.0, 1.0) : 0.5;
-				const FVector ClosestAxisPt = Prim.P1CS + Seg * T;
-				const double Rad = FMath::Lerp(static_cast<double>(Prim.Radius1), static_cast<double>(Prim.Radius0), T);
-				return static_cast<float>(FMath::Max(FVector::Dist(P, ClosestAxisPt) - Rad, 0.0));
+				// Exact Euclidean RoundCone SDF (reduces identically to Sphyl when Radius0 == Radius1!)
+				const FVector BA = Prim.P0CS - Prim.P1CS;
+				const double H = BA.Size();
+				const double R0 = static_cast<double>(Prim.Radius0);
+				const double R1 = static_cast<double>(Prim.Radius1);
+				if (H <= 1.0e-6 || FMath::Abs(R1 - R0) >= H)
+				{
+					const FVector DomCenter = (R0 >= R1) ? Prim.P0CS : Prim.P1CS;
+					const double DomR = FMath::Max(R0, R1);
+					return static_cast<float>(FMath::Max(FVector::Dist(P, DomCenter) - DomR, 0.0));
+				}
+				const FVector U = BA / H;
+				const FVector PA = P - Prim.P1CS;
+				const double Z = FVector::DotProduct(PA, U);
+				const double RPerpSq = FMath::Max(PA.SizeSquared() - Z * Z, 0.0);
+				const double RPerp = FMath::Sqrt(RPerpSq);
+				const double B = (R1 - R0) / H;
+				const double A = FMath::Sqrt(FMath::Max(0.0, 1.0 - B * B));
+				const double K = -B * RPerp + A * Z;
+				double SignedDist = 0.0;
+				if (K < 0.0)
+				{
+					SignedDist = FMath::Sqrt(RPerpSq + Z * Z) - R1;
+				}
+				else if (K > A * H)
+				{
+					const double DZ = Z - H;
+					SignedDist = FMath::Sqrt(RPerpSq + DZ * DZ) - R0;
+				}
+				else
+				{
+					SignedDist = A * RPerp + B * Z - R1;
+				}
+				return static_cast<float>(FMath::Max(SignedDist, 0.0));
 			}
 			if (Prim.Kind == EColliderShapeKind::Box)
 			{
@@ -2046,24 +2141,38 @@ namespace ADO_NS
 		};
 		TArray<FPoseFrameEval> MotionFrames;
 
-		if (IsValid(OptionalAnimationAsset) &&
-			!OptionalAnimationAsset->HasAnyFlags(RF_ClassDefaultObject | RF_ArchetypeObject))
+		if (OptionalAnimationAsset != nullptr)
 		{
-			const float Len = FMath::Max(OptionalAnimationAsset->GetPlayLength(), 0.0f);
-			const int32 NumSamples = (Len > 1.0e-3f) ? FMath::Clamp(Config.SampleFrameCount, 2, 24) : 1;
-			for (int32 f = 0; f < NumSamples; ++f)
+			if (IsValid(OptionalAnimationAsset) &&
+				!OptionalAnimationAsset->HasAnyFlags(RF_ClassDefaultObject | RF_ArchetypeObject))
 			{
-				const float T = (NumSamples > 1) ? (Len * static_cast<float>(f) / static_cast<float>(NumSamples - 1)) : 0.0f;
-				TArray<FTransform> FrameCS;
-				if (TryEvaluateAnimFrameBoneCS(SkelMesh, OptionalAnimationAsset, T, RefCS, FrameCS))
+				const float Len = FMath::Max(OptionalAnimationAsset->GetPlayLength(), 0.0f);
+				const int32 NumSamples = (Len > 1.0e-3f) ? FMath::Clamp(Config.SampleFrameCount, 2, 24) : 1;
+				for (int32 f = 0; f < NumSamples; ++f)
 				{
-					MotionFrames.Add({ T, MoveTemp(FrameCS) });
+					const float T = (NumSamples > 1) ? (Len * static_cast<float>(f) / static_cast<float>(NumSamples - 1)) : 0.0f;
+					TArray<FTransform> FrameCS;
+					if (TryEvaluateAnimFrameBoneCS(SkelMesh, OptionalAnimationAsset, T, RefCS, FrameCS))
+					{
+						MotionFrames.Add({ T, MoveTemp(FrameCS) });
+					}
 				}
+			}
+			// Fail closed whenever an explicit animation asset was requested but could not be evaluated
+			// (e.g. UAnimMontage, additive clip, incompatible skeleton, or CDO) so callers never receive a false PASS!
+			if (MotionFrames.Num() == 0)
+			{
+				return FailClosed(
+					TEXT("PHYSICS_ASSET_UNREADABLE_ANIMATION"),
+					FString::Printf(TEXT("Requested OptionalAnimationAsset %s cannot be evaluated on %s (montages, additive animations, CDOs, and incompatible skeletons are unsupported)."),
+						IsValid(OptionalAnimationAsset) ? *OptionalAnimationAsset->GetName() : TEXT("<invalid>"),
+						*SkelMesh->GetName()));
 			}
 		}
 		else if (SkelComp)
 		{
-			// Support both standalone USkeletalMeshComponent and LeaderPoseComponent followers (SkinnedMeshComponent.cpp:2264).
+			// Support both standalone USkeletalMeshComponent and LeaderPoseComponent followers (SkinnedMeshComponent.cpp:2264),
+			// including Virtual Bones (computed from their live Parent CS transform when not directly present).
 			const USkinnedMeshComponent* PoseProvider = SkelComp->LeaderPoseComponent.IsValid()
 				? SkelComp->LeaderPoseComponent.Get()
 				: static_cast<const USkinnedMeshComponent*>(SkelComp);
@@ -2075,7 +2184,7 @@ namespace ADO_NS
 				TArray<FTransform> FrameCS = RefCS;
 				bool bDiffersFromRef = false;
 				const int32 RawCount = FMath::Min(RefSkel.GetRawBoneNum(), RefCS.Num());
-				for (int32 b = 0; b < RawCount; ++b)
+				for (int32 b = 0; b < NumBones; ++b)
 				{
 					FTransform LiveBoneTM = RefCS[b];
 					bool bGotLive = false;
@@ -2095,6 +2204,36 @@ namespace ADO_NS
 					{
 						LiveBoneTM = PoseProvider->GetComponentSpaceTransforms()[b];
 						bGotLive = !LiveBoneTM.ContainsNaN();
+					}
+					if (!bGotLive && b >= RawCount)
+					{
+						// Recompute unmapped virtual bone CS transform from its live TargetBone (fallback: parent * RefLocal)
+						if (const USkeleton* MeshSkel = SkelMesh->GetSkeleton())
+						{
+							const FName VBName = RefSkel.GetBoneName(b);
+							for (const FVirtualBone& VB : MeshSkel->GetVirtualBones())
+							{
+								if (VB.VirtualBoneName == VBName)
+								{
+									const int32 TargetIdx = RefSkel.FindBoneIndex(VB.TargetBoneName);
+									if (TargetIdx >= 0 && TargetIdx < b && !FrameCS[TargetIdx].ContainsNaN())
+									{
+										LiveBoneTM = FrameCS[TargetIdx];
+										bGotLive = true;
+									}
+									break;
+								}
+							}
+						}
+						if (!bGotLive)
+						{
+							const int32 ParentB = RefSkel.GetParentIndex(b);
+							if (ParentB != INDEX_NONE && ParentB < b && RefLocal.IsValidIndex(b))
+							{
+								LiveBoneTM = RefLocal[b] * FrameCS[ParentB];
+								bGotLive = !LiveBoneTM.ContainsNaN();
+							}
+						}
 					}
 					if (bGotLive)
 					{

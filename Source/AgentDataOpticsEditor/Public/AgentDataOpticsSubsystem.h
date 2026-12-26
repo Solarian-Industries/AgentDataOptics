@@ -837,7 +837,7 @@ public:
 	 * step cliffs, stacked duplicate colliders within a PA or across Primary + Companion PAs, and mid-air capsules sweeping
 	 * away from posed skin during wide strides. Emits a pure-C++ 4-panel orthographic diagnostic strip PNG (GPU & -NullRHI).
 	 * Units: mm (protrusion > 0 outside skin, uncovered skin, step cliff, motion mid-air gap), sec (frame time), cm (locations).
-	 * Failure codes: PHYSICS_ASSET_INVALID_TARGET, PHYSICS_ASSET_MISSING, PHYSICS_ASSET_EMPTY, PHYSICS_ASSET_UNREADABLE_MESH,
+	 * Failure codes: PHYSICS_ASSET_INVALID_TARGET, PHYSICS_ASSET_MISSING, PHYSICS_ASSET_EMPTY, PHYSICS_ASSET_UNREADABLE_MESH, PHYSICS_ASSET_UNREADABLE_ANIMATION,
 	 * COLLIDER_SKIN_OVERSHOOT_BULGE, COLLIDER_UNCOVERED_LIMB_GAP, COLLIDER_LONGITUDINAL_STEP_CLIFF, COLLIDER_DUPLICATE_OVERLAP,
 	 * COLLIDER_MIDAIR_PROTRUSION_IN_MOTION, or NONE.
 	 */

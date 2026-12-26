@@ -9610,7 +9610,8 @@ bool FADOPhysicsAssetColliderEnvelopeAndMotionAuditTest::RunTest(const FString& 
 		TestFalse(TEXT("Case 7d (empty PA): fails closed"), EmptyRep.bPassed);
 		TestEqual(TEXT("Case 7d: PHYSICS_ASSET_EMPTY"), EmptyRep.FailureCode, FString(TEXT("PHYSICS_ASSET_EMPTY")));
 
-		// Case 7e: UAnimMontage passed as OptionalAnimationAsset MUST NOT hit UE 5.9 AnimMontage.h:782 check(false)!
+		// Case 7e: UAnimMontage passed as OptionalAnimationAsset MUST NOT hit UE 5.9 AnimMontage.h:782 check(false)
+		// AND must fail closed with PHYSICS_ASSET_UNREADABLE_ANIMATION (never silently PASS skipping the requested motion check!).
 		TStrongObjectPtr<UPhysicsAsset> CleanPA(BuildCleanFlushPA(TEXT("ADO_PA_MontageSafe")));
 		TStrongObjectPtr<UAnimMontage> Montage(NewObject<UAnimMontage>(
 			GetTransientPackage(),
@@ -9618,8 +9619,9 @@ bool FADOPhysicsAssetColliderEnvelopeAndMotionAuditTest::RunTest(const FString& 
 			RF_Transient));
 		Montage->SetSkeleton(Skel.Get());
 		const FADOPhysicsAssetOpticsReport MontageRep = Sub->AuditPhysicsAssetColliders(BodyMesh.Get(), CleanPA.Get(), nullptr, Montage.Get());
-		TestTrue(FString::Printf(TEXT("Case 7e (UAnimMontage safe rejection -> falls back to rest-pose pass): %s"), *MontageRep.SummaryLog), MontageRep.bPassed);
-		TestEqual(TEXT("Case 7e: EvaluatedFrameCount == 1 (montage skipped safely)"), MontageRep.EvaluatedFrameCount, 1);
+		TestFalse(TEXT("Case 7e (UAnimMontage): fails closed without crashing"), MontageRep.bPassed);
+		TestEqual(TEXT("Case 7e: FailureCode == PHYSICS_ASSET_UNREADABLE_ANIMATION"),
+			MontageRep.FailureCode, FString(TEXT("PHYSICS_ASSET_UNREADABLE_ANIMATION")));
 	}
 
 	return true;

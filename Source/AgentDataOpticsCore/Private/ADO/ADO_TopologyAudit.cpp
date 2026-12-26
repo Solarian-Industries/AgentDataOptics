@@ -701,28 +701,70 @@ namespace ADO_NS
 
 		// Full raw welded edge incidence & face normals across ALL triangles (outer + inner lining) to distinguish
 		// raw 1-manifold open boundaries from watertight double-wall 155..180 deg fold rims (e.g. Marvelous Designer hems/V-necks).
-		// On thin double-walled garments (0.12..0.45 mm), standard 0.45 mm welding merges outer and inner wall copies across
-		// the thickness gap; separate wall canonical IDs so outer and inner walls weld within themselves without collapsing
-		// across the wall gap (while preserving shared FVertexIDs at direct knife-edge folds!).
-		TArray<int32> WallCanon = Canon;
+		// On thin double-walled garments (0.12..0.45 mm), standard 0.45 mm welding collapses outer and inner wall copies across
+		// the thickness gap (even for inner vertices not matched by InnerToOuterVid). Build a normal-aware 27-neighbor weld:
+		// truly coincident copies (<= 0.05 mm, e.g. knife-edge rims) always weld, while 0.05..0.45 mm pairs weld only when
+		// their smooth vertex normals agree (Dot >= 0), keeping opposite-facing thin walls separated cleanly!
+		TArray<int32> WallCanon;
 		if (Report.bIsDoubleWalledMesh)
 		{
-			TMap<int32, int32> InnerCanonAlias;
-			int32 NextInnerCanonId = MaxVID + 1;
+			WallCanon.Init(INDEX_NONE, MaxVID);
+			constexpr float WeldTolCm = 0.045f;
+			constexpr float WeldTolSq = WeldTolCm * WeldTolCm;
+			constexpr float CoincidentTolSq = 0.005f * 0.005f; // 0.05 mm coincident knife-edge rim threshold
+			TMap<FIntVector, TArray<int32>> WallWeldGrid;
+			TArray<FVector3f> WallCanonP;
+			TArray<FVector3f> WallCanonN;
 			for (const FVertexID VID : MD->Vertices().GetElementIDs())
 			{
 				const int32 VIdx = VID.GetValue();
-				if (!WallCanon.IsValidIndex(VIdx) || WallCanon[VIdx] == INDEX_NONE) continue;
-				if (InnerToOuterVid.Contains(VIdx))
+				if (VIdx < 0 || VIdx >= MaxVID) continue;
+				const FVector3f P = GetScaledPos(VID);
+				if (P.ContainsNaN()) continue;
+				const FVector3f N = VertNorms.IsValidIndex(VIdx) ? VertNorms[VIdx] : FVector3f::ZeroVector;
+				const FIntVector C = TopologyAuditInternal::Quantize3DCell(P, WeldTolCm);
+				int32 Found = INDEX_NONE;
+				for (int32 dx = -1; dx <= 1 && Found == INDEX_NONE; ++dx)
 				{
-					int32& Remapped = InnerCanonAlias.FindOrAdd(WallCanon[VIdx]);
-					if (Remapped == 0)
+					for (int32 dy = -1; dy <= 1 && Found == INDEX_NONE; ++dy)
 					{
-						Remapped = NextInnerCanonId++;
+						for (int32 dz = -1; dz <= 1 && Found == INDEX_NONE; ++dz)
+						{
+							if (const TArray<int32>* Bucket = WallWeldGrid.Find(C + FIntVector(dx, dy, dz)))
+							{
+								for (const int32 Cand : *Bucket)
+								{
+									const float D2 = FVector3f::DistSquared(P, WallCanonP[Cand]);
+									if (D2 > WeldTolSq) continue;
+									if (D2 <= CoincidentTolSq)
+									{
+										Found = Cand;
+										break;
+									}
+									const FVector3f& CandN = WallCanonN[Cand];
+									const bool bBothHaveNorms = (!N.IsNearlyZero() && !CandN.IsNearlyZero());
+									if (!bBothHaveNorms || FVector3f::DotProduct(N, CandN) >= 0.0f)
+									{
+										Found = Cand;
+										break;
+									}
+								}
+							}
+						}
 					}
-					WallCanon[VIdx] = Remapped;
 				}
+				if (Found == INDEX_NONE)
+				{
+					Found = WallCanonP.Add(P);
+					WallCanonN.Add(N);
+					WallWeldGrid.FindOrAdd(C).Add(Found);
+				}
+				WallCanon[VIdx] = Found;
 			}
+		}
+		else
+		{
+			WallCanon = Canon;
 		}
 
 		TMap<uint64, int32> RawEdgeTopoIncidence;
@@ -959,7 +1001,9 @@ namespace ADO_NS
 							}
 						}
 					}
-					if ((CompEdgeHalfCount / 2) >= 3)
+					// Connected component contains a true closed loop iff CompEdges >= Queue.Num() (an open chain/tree always has E == V - 1).
+					const int32 CompEdges = CompEdgeHalfCount / 2;
+					if (CompEdges >= 3 && CompEdges >= Queue.Num())
 					{
 						++Report.WatertightFoldRimLoopCount;
 					}
