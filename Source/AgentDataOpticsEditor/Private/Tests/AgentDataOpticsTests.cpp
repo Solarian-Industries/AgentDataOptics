@@ -7839,6 +7839,16 @@ bool FADOPerfOpticsJsonParsingDiffAndInventoryTest::RunTest(const FString& Param
 			false, FVector::ZeroVector, FRotator::ZeroRotator, 60.0f, AActor::StaticClass()->GetDefaultObject());
 		TestFalse(TEXT("CDO world context rejected"), CdoRep.bPassed);
 		TestEqual(TEXT("CDO world context emits PERF_INVALID_WORLD"), CdoRep.FailureCode, FString(TEXT("PERF_INVALID_WORLD")));
+
+		UStaticMesh* WorldlessAsset = LoadObject<UStaticMesh>(nullptr, TEXT("/Engine/BasicShapes/Cube.Cube"));
+		if (TestNotNull(TEXT("Worldless UStaticMesh loaded for explicit-context check"), WorldlessAsset))
+		{
+			const FADOPerfOpticsReport WorldlessRep = Sub->RunFramePerformanceDataOptics(
+				1, 2, 33.333f, false, TEXT(""), TEXT(""), 256, 40.0f, 0.20f, 0.20f,
+				false, FVector::ZeroVector, FRotator::ZeroRotator, 60.0f, WorldlessAsset);
+			TestFalse(TEXT("Unresolved explicit OptionalWorldContext fails closed"), WorldlessRep.bPassed);
+			TestEqual(TEXT("Unresolved explicit OptionalWorldContext emits PERF_INVALID_WORLD"), WorldlessRep.FailureCode, FString(TEXT("PERF_INVALID_WORLD")));
+		}
 	}
 
 	// 4. End-to-end -NullRHI PreviewWorld inventory, out-of-frustum detection, scoped bThrottleCPUWhenNotForeground restore,
