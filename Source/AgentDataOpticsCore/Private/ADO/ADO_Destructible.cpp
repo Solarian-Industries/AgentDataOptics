@@ -608,6 +608,16 @@ namespace ADO_NS
 			const TArray<UPrimitiveComponent*> IntactComps = CollectGcRenderComponents();
 			Session.WarmupVirtualTextures(IntactComps, DestructibleViews[0].CamLoc, DestructibleViews[0].CamRot, /*bOrtho=*/false, FovDeg, 2);
 
+			FActualGpuMeshReadbackData LiveIntactGeom;
+			if (bRootProxyIsPurelyTranslucent && ProxyGeomPtrs.Num() == 0)
+			{
+				Session.InvalidateComponentCache(GCComp);
+				if (const FActualGpuMeshReadbackData* IG = Session.GetOrReadGeometry(GCComp))
+				{
+					LiveIntactGeom = *IG;
+				}
+			}
+
 			FAovFrame IntactAovs[4];
 			bool bGotIntact[4] = { false, false, false, false };
 			for (int32 v = 0; v < 4; ++v)
@@ -627,9 +637,10 @@ namespace ADO_NS
 				}
 				if (bGotIntact[v] && bRootProxyIsPurelyTranslucent)
 				{
+					const FActualGpuMeshReadbackData& FallbackIntact = (LiveIntactGeom.WorldPositions.Num() > 0) ? LiveIntactGeom : IntactGeom;
 					const TArray<const FActualGpuMeshReadbackData*>& IntactSwGeoms = (ProxyGeomPtrs.Num() > 0)
 						? ProxyGeomPtrs
-						: TArray<const FActualGpuMeshReadbackData*>{ &IntactGeom };
+						: TArray<const FActualGpuMeshReadbackData*>{ &FallbackIntact };
 					MergeSoftwareTranslucentIntoAovFrame(
 						IntactAovs[v], IntactSwGeoms, DestructibleViews[v].CamLoc, DestructibleViews[v].CamRot,
 						/*bOrthographic=*/false, FovDeg, SafeRes, MaxFgD, /*bPreserveExistingHdr=*/true);
@@ -651,6 +662,18 @@ namespace ADO_NS
 			FlushRenderingCommands();
 			const TArray<UPrimitiveComponent*> BrokenComps = CollectGcRenderComponents();
 
+			// Re-read live post-break GeometryCollection shard transforms after ForceBrokenForCustomRenderer(true) + tick
+			// so purely translucent woken depth overlays match actual woken shards instead of pre-break IntactGeom.
+			FActualGpuMeshReadbackData WokenGeom;
+			if (bGcIsPurelyTranslucent)
+			{
+				Session.InvalidateComponentCache(GCComp);
+				if (const FActualGpuMeshReadbackData* WG = Session.GetOrReadGeometry(GCComp))
+				{
+					WokenGeom = *WG;
+				}
+			}
+
 			for (int32 v = 0; v < 4; ++v)
 			{
 				if (TransientScene.IsValid())
@@ -667,10 +690,10 @@ namespace ADO_NS
 					Report.SummaryLog = TEXT("[AgentDataOptics — Destructible] Failed: GeometryCollectionComponent was destroyed during woken capture.");
 					return Report;
 				}
-				if (bGotWoken && bGcIsPurelyTranslucent)
+				if (bGotWoken && bGcIsPurelyTranslucent && WokenGeom.WorldPositions.Num() > 0)
 				{
 					MergeSoftwareTranslucentIntoAovFrame(
-						WokenAov, { &IntactGeom }, DestructibleViews[v].CamLoc, DestructibleViews[v].CamRot,
+						WokenAov, { &WokenGeom }, DestructibleViews[v].CamLoc, DestructibleViews[v].CamRot,
 						/*bOrthographic=*/false, FovDeg, SafeRes, MaxFgD, /*bPreserveExistingHdr=*/true);
 				}
 				if (bGotIntact[v] && bGotWoken)

@@ -651,7 +651,6 @@ namespace ADO_NS
 					const FVector VatCamFwd = VatCamBasis.GetScaledAxis(EAxis::X);
 					const FVector VatCamRight = VatCamBasis.GetScaledAxis(EAxis::Y);
 					const FVector VatCamUp = VatCamBasis.GetScaledAxis(EAxis::Z);
-					const double NominalPlaneDepthCm = FVector::DotProduct(FixedVatCenter - VState.CamLoc, VatCamFwd);
 					auto UnprojectVatPixel = [&](int32 Px, int32 Py, float DepthCm) -> FVector
 					{
 						const double UNdc = ((static_cast<double>(Px) + 0.5) / static_cast<double>(VW)) * 2.0 - 1.0;
@@ -694,7 +693,6 @@ namespace ADO_NS
 							const int32 i = y * VW + x;
 							const float D = VatAov.DepthPixels[i].R;
 							bool bCurFg = false;
-							float EffDepth = D;
 							if (bUseHdrSilhouetteFallback)
 							{
 								const FLinearColor& Hc = VatAov.HdrColorPixels[i];
@@ -702,7 +700,6 @@ namespace ADO_NS
 									FMath::Max3(Hc.R, Hc.G, Hc.B) > 1.0e-3f)
 								{
 									bCurFg = true;
-									EffDepth = static_cast<float>(NominalPlaneDepthCm);
 								}
 							}
 							else
@@ -719,12 +716,17 @@ namespace ADO_NS
 								CurMaxX = FMath::Max(CurMaxX, x);
 								CurMinY = FMath::Min(CurMinY, y);
 								CurMaxY = FMath::Max(CurMaxY, y);
-								const FVector WP = UnprojectVatPixel(x, y, EffDepth);
-								CombinedWorldSumX += WP.X;
-								CombinedWorldSumY += WP.Y;
-								++CombinedWorldFgCount;
-								ViewMinWorldZ = FMath::Min(ViewMinWorldZ, WP.Z);
-								CombinedMinWorldZ = FMath::Min(CombinedMinWorldZ, WP.Z);
+								// Only unproject into 3D world-space foot/pelvis metrics when genuine per-pixel scene depth exists;
+								// the 2D translucent HDR silhouette fallback has no depth buffer and must not fabricate camera-plane foot clusters.
+								if (!bUseHdrSilhouetteFallback)
+								{
+									const FVector WP = UnprojectVatPixel(x, y, D);
+									CombinedWorldSumX += WP.X;
+									CombinedWorldSumY += WP.Y;
+									++CombinedWorldFgCount;
+									ViewMinWorldZ = FMath::Min(ViewMinWorldZ, WP.Z);
+									CombinedMinWorldZ = FMath::Min(CombinedMinWorldZ, WP.Z);
+								}
 							}
 							if (bHasFirstVat)
 							{
@@ -787,7 +789,7 @@ namespace ADO_NS
 						}
 					}
 
-					if (CurFgCount > 0 && ViewMinWorldZ < 1e11)
+					if (!bUseHdrSilhouetteFallback && CurFgCount > 0 && ViewMinWorldZ < 1e11)
 					{
 						const double VatFootBandCm = FMath::Clamp(0.12 * static_cast<double>(FixedVatSpan), 6.0, 20.0);
 						for (int32 y = CurMinY; y <= CurMaxY; ++y)
@@ -796,8 +798,7 @@ namespace ADO_NS
 							{
 								const int32 Idx = y * VW + x;
 								if (!CurFgMask[Idx]) continue;
-								const float EffD = bUseHdrSilhouetteFallback ? static_cast<float>(NominalPlaneDepthCm) : VatAov.DepthPixels[Idx].R;
-								const FVector WP = UnprojectVatPixel(x, y, EffD);
+								const FVector WP = UnprojectVatPixel(x, y, VatAov.DepthPixels[Idx].R);
 								if (WP.Z <= ViewMinWorldZ + VatFootBandCm)
 								{
 									CombinedVatFootPts.Add(WP);

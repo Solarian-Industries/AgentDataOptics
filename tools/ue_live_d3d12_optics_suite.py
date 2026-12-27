@@ -1142,9 +1142,11 @@ def run_suite() -> None:
             and bool(glass_vat.used_hardware_rhi)
             and glass_vat.peak_mean_displacement_cm >= 3.0
             and (not bool(glass_vat.detected_frozen_motion))
+            and (not bool(glass_vat.detected_foot_skate))
+            and glass_vat.peak_foot_slide_cm_per_sec == 0.0
             and _png_ok(p_glass_lookdev),
             f"lookdev(hw={glass_look.used_hardware_rhi} views={glass_look.evaluated_view_count} fg={glass_look.foreground_pixel_count} code={glass_look.failure_code}) "
-            f"vat(hw={glass_vat.used_hardware_rhi} disp={glass_vat.peak_mean_displacement_cm:.2f}cm frozen={glass_vat.detected_frozen_motion} code={glass_vat.failure_code})",
+            f"vat(hw={glass_vat.used_hardware_rhi} disp={glass_vat.peak_mean_displacement_cm:.2f}cm slide={glass_vat.peak_foot_slide_cm_per_sec:.1f} frozen={glass_vat.detected_frozen_motion} code={glass_vat.failure_code})",
         )
 
     except Exception as exc:
