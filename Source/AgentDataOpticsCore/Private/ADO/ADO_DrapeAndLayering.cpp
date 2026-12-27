@@ -1,0 +1,2153 @@
+// Copyright 2026 Solarian Industries LLC. All Rights Reserved.
+
+#include "ADO/ADO_DrapeAndLayering.h"
+
+#if ADO_WITH_DRAPE_AND_LAYERING
+
+#include "ADO/ADO_PngStrip.h"
+#include "ADO/ADO_RhiGuards.h"
+#include "ADO/ADO_Types.h"
+
+#include "Animation/AnimInstance.h"
+#include "Animation/AnimSequenceBase.h"
+#include "Animation/AnimSingleNodeInstance.h"
+#include "AnimationRuntime.h"
+#include "ClothingSystemRuntimeTypes.h"
+#include "Components/PrimitiveComponent.h"
+#include "Components/SkeletalMeshComponent.h"
+#include "Components/SkinnedMeshComponent.h"
+#include "Engine/SkeletalMesh.h"
+#include "Engine/SkinnedAsset.h"
+#include "Engine/World.h"
+#include "GameFramework/Actor.h"
+#include "HAL/FileManager.h"
+#include "Misc/Paths.h"
+#include "Misc/ScopeExit.h"
+#include "RenderingThread.h"
+#include "UObject/UnrealType.h"
+
+namespace ADO_NS
+{
+	namespace DrapeAndLayeringInternal
+	{
+		static float EvaluateSortedPercentile(TArray<float>& Values, float Percentile01)
+		{
+			if (Values.Num() == 0)
+			{
+				return 0.0f;
+			}
+			Values.Sort();
+			const float ClampedP = FMath::Clamp(Percentile01, 0.0f, 1.0f);
+			const float ExactIdx = ClampedP * static_cast<float>(Values.Num() - 1);
+			const int32 Lo = FMath::Clamp(FMath::FloorToInt(ExactIdx), 0, Values.Num() - 1);
+			const int32 Hi = FMath::Clamp(Lo + 1, 0, Values.Num() - 1);
+			return FMath::Lerp(Values[Lo], Values[Hi], ExactIdx - static_cast<float>(Lo));
+		}
+
+		static bool GetReflectedBoolProp(const UObject* Obj, const TCHAR* PropName, bool DefaultVal = false)
+		{
+			if (!Obj || !Obj->GetClass()) return DefaultVal;
+			if (const FBoolProperty* BP = FindFProperty<FBoolProperty>(Obj->GetClass(), PropName))
+			{
+				return BP->GetPropertyValue_InContainer(Obj);
+			}
+			return DefaultVal;
+		}
+
+		static void SetReflectedBoolProp(UObject* Obj, const TCHAR* PropName, bool Val)
+		{
+			if (!Obj || !Obj->GetClass()) return;
+			if (FBoolProperty* BP = FindFProperty<FBoolProperty>(Obj->GetClass(), PropName))
+			{
+				BP->SetPropertyValue_InContainer(Obj, Val);
+			}
+		}
+
+		static bool CallZeroArgBoolGetter(UObject* Obj, const TCHAR* FnName, bool& OutVal)
+		{
+			if (!IsValid(Obj) || !Obj->GetClass()) return false;
+			UFunction* Fn = Obj->GetClass()->FindFunctionByName(FnName);
+			if (!Fn || Fn->ParmsSize <= 0) return false;
+			FBoolProperty* RetProp = CastField<FBoolProperty>(Fn->GetReturnProperty());
+			if (!RetProp) return false;
+			TArray<uint8, TInlineAllocator<16>> Parms;
+			Parms.SetNumZeroed(Fn->ParmsSize);
+			Obj->ProcessEvent(Fn, Parms.GetData());
+			OutVal = RetProp->GetPropertyValue_InContainer(Parms.GetData());
+			return true;
+		}
+
+		static void CallOneBoolSetter(UObject* Obj, const TCHAR* FnName, bool bVal)
+		{
+			if (!IsValid(Obj) || !Obj->GetClass()) return;
+			UFunction* Fn = Obj->GetClass()->FindFunctionByName(FnName);
+			if (!Fn) return;
+			TArray<uint8, TInlineAllocator<16>> Parms;
+			Parms.SetNumZeroed(FMath::Max<int32>(Fn->ParmsSize, 1));
+			for (TFieldIterator<FBoolProperty> It(Fn); It; ++It)
+			{
+				if (It->HasAnyPropertyFlags(CPF_Parm) && !It->HasAnyPropertyFlags(CPF_ReturnParm))
+				{
+					It->SetPropertyValue_InContainer(Parms.GetData(), bVal);
+					Obj->ProcessEvent(Fn, Parms.GetData());
+					return;
+				}
+			}
+		}
+
+		static void CallZeroArgVoidMethod(UObject* Obj, const TCHAR* FnName)
+		{
+			if (!IsValid(Obj) || !Obj->GetClass()) return;
+			if (UFunction* Fn = Obj->GetClass()->FindFunctionByName(FnName); Fn && Fn->NumParms == 0)
+			{
+				Obj->ProcessEvent(Fn, nullptr);
+			}
+		}
+
+		static USkinnedMeshComponent* FindCompanionFaceComponent(const USkinnedMeshComponent* BodyComp)
+		{
+			if (!BodyComp || !BodyComp->GetOwner()) return nullptr;
+			TArray<UPrimitiveComponent*> Prims;
+			CollectActorHierarchyPrimitiveComponents(BodyComp->GetOwner(), Prims, /*bIncludeAttachedChildActors=*/true);
+			USkinnedMeshComponent* Best = nullptr;
+			int32 MatchCount = 0;
+			for (UPrimitiveComponent* P : Prims)
+			{
+				USkinnedMeshComponent* Sk = Cast<USkinnedMeshComponent>(P);
+				if (!Sk || Sk == BodyComp || !Sk->IsVisible() || !Sk->GetSkinnedAsset()) continue;
+				const FString Low = (Sk->GetName() + TEXT(" ") + Sk->GetSkinnedAsset()->GetName()).ToLower();
+				if (Low.Contains(TEXT("face")) || Low.Contains(TEXT("head")))
+				{
+					Best = Sk;
+					++MatchCount;
+				}
+			}
+			return (MatchCount == 1) ? Best : nullptr;
+		}
+
+		struct FDrapeCrossSectionVizData
+		{
+			FVector WorldOrigin = FVector::ZeroVector;
+			FVector LeftAxis = FVector(1.0, 0.0, 0.0);
+			FVector FwdAxis = FVector(0.0, 1.0, 0.0);
+			FVector UpAxis = FVector(0.0, 0.0, 1.0);
+			double BodyMinElev = 0.0;
+			double BodyMaxElev = 170.0;
+			double BustSliceElev = 122.0;
+			double LipOrCinchSliceElev = 104.0;
+			double MidThighSliceElev = 66.0;
+			double HalfSpanLatCm = 24.0;
+			double HalfSpanFwdCm = 24.0;
+			bool bHasBustSlice = false;
+			bool bHasCinchBelt = false;
+			double BustChordLeftLat = 8.0;
+			double BustChordLeftFwd = 12.0;
+			double BustChordRightLat = -8.0;
+			double BustChordRightFwd = 12.0;
+			double ThighChordLeftLat = 10.0;
+			double ThighChordLeftFwd = 10.0;
+			double ThighChordRightLat = -10.0;
+			double ThighChordRightFwd = 10.0;
+		};
+
+		static bool ComposeDrapeStripPng(
+			const FString& OutputPngPath,
+			const FAovFrame& Aov,
+			const FActualGpuMeshReadbackData& BodyGeom,
+			const FActualGpuMeshReadbackData& GarmentGeom,
+			const FActualGpuMeshReadbackData* OptionalBeltGeom,
+			const FDrapeCrossSectionVizData& Viz,
+			const FDrapeAndLayeringReport& Report)
+		{
+			const int32 PanelRes = FMath::Clamp(Aov.Width > 0 ? Aov.Width : 384, 128, 1024);
+			const int32 HeaderH = 34;
+			const int32 FooterH = 68;
+			const int32 CanvasW = PanelRes * 4;
+			const int32 CanvasH = HeaderH + PanelRes + FooterH;
+			TArray<FColor> Canvas;
+			Canvas.Init(FColor(18, 21, 26, 255), CanvasW * CanvasH);
+
+			for (int32 Hy = 0; Hy < HeaderH; ++Hy)
+			{
+				for (int32 Hx = 0; Hx < CanvasW; ++Hx)
+				{
+					Canvas[Hy * CanvasW + Hx] = FColor(28, 31, 38, 255);
+				}
+			}
+
+			const FRotationMatrix CamBasis(Aov.CamRot);
+			const FVector CamFwd = CamBasis.GetScaledAxis(EAxis::X);
+			const FVector CamRight = CamBasis.GetScaledAxis(EAxis::Y);
+			const FVector CamUp = CamBasis.GetScaledAxis(EAxis::Z);
+
+			const bool bHasAov = (Aov.Width == PanelRes && Aov.Height == PanelRes &&
+				Aov.DepthPixels.Num() == PanelRes * PanelRes && Aov.NormalPixels.Num() == PanelRes * PanelRes);
+
+			for (int32 Py = 0; Py < PanelRes; ++Py)
+			{
+				for (int32 Px = 0; Px < PanelRes; ++Px)
+				{
+					FColor LitCol(24, 27, 34, 255);
+					FColor ClayCol(24, 27, 34, 255);
+					if (bHasAov)
+					{
+						const int32 SrcIdx = Py * PanelRes + Px;
+						const float DepthCm = Aov.DepthPixels[SrcIdx].R;
+						if (FMath::IsFinite(DepthCm) && DepthCm > 0.5f && DepthCm < 1600.0f)
+						{
+							FVector WN(Aov.NormalPixels[SrcIdx].R, Aov.NormalPixels[SrcIdx].G, Aov.NormalPixels[SrcIdx].B);
+							if (!WN.Normalize()) WN = -CamFwd;
+							ClayCol = ShadeClayNormal(WN, CamFwd, CamRight, CamUp);
+							if (Aov.HdrColorPixels.Num() == PanelRes * PanelRes)
+							{
+								LitCol = TonemapAcesToSrgb(Aov.HdrColorPixels[SrcIdx]);
+								// Lift unlit dark shadow side slightly so dark fabric silhouettes remain legible in diagnostic strips
+								LitCol.R = static_cast<uint8>(FMath::Max<int32>(LitCol.R, (ClayCol.R * 28) / 100));
+								LitCol.G = static_cast<uint8>(FMath::Max<int32>(LitCol.G, (ClayCol.G * 28) / 100));
+								LitCol.B = static_cast<uint8>(FMath::Max<int32>(LitCol.B, (ClayCol.B * 28) / 100));
+							}
+							else if (Aov.BaseColorPixels.Num() == PanelRes * PanelRes)
+							{
+								const FLinearColor& BC = Aov.BaseColorPixels[SrcIdx];
+								const float ClayLum = FMath::Max(static_cast<float>(ClayCol.G) / 215.0f, 0.25f);
+								LitCol = FColor(
+									LinearToSrgbByte(BC.R * ClayLum),
+									LinearToSrgbByte(BC.G * ClayLum),
+									LinearToSrgbByte(BC.B * ClayLum),
+									255);
+							}
+							else
+							{
+								LitCol = ClayCol;
+							}
+						}
+					}
+					Canvas[(HeaderH + Py) * CanvasW + Px] = LitCol;
+					Canvas[(HeaderH + Py) * CanvasW + (PanelRes + Px)] = ClayCol;
+				}
+			}
+
+			// Panel 3: 3-tier horizontal cross-sections (Bust Bridge / Drape-Lip or Cinch / Mid-Thigh Curtain)
+			const int32 P3X0 = PanelRes * 2;
+			const int32 SubH = PanelRes / 3;
+			const double MaxPlanarSpan = FMath::Max(FMath::Max(Viz.HalfSpanLatCm, Viz.HalfSpanFwdCm) * 1.30, 14.0);
+			const double SliceScalePxPerCm = static_cast<double>(FMath::Min(PanelRes - 28, SubH - 22)) / (2.0 * MaxPlanarSpan);
+
+			auto PlotHorizontalSlice = [&](int32 SubIdx, double CenterElevCm, double HalfSlabCm, const FString& Label, bool bDrawBustChord, bool bDrawThighChord)
+			{
+				const int32 SubTopY = HeaderH + SubIdx * SubH;
+				const int32 CX = P3X0 + PanelRes / 2;
+				const int32 CY = SubTopY + SubH / 2 + 5;
+				DrawRectOutline(Canvas, CanvasW, CanvasH, P3X0 + 4, SubTopY + 3, P3X0 + PanelRes - 5, SubTopY + SubH - 3, FColor(44, 50, 62, 255), 1);
+				DrawLineSegment(Canvas, CanvasW, CanvasH, P3X0 + 12, CY, P3X0 + PanelRes - 12, CY, FColor(36, 42, 52, 255), 1);
+				DrawLineSegment(Canvas, CanvasW, CanvasH, CX, SubTopY + 14, CX, SubTopY + SubH - 6, FColor(36, 42, 52, 255), 1);
+
+				auto MapLatFwdToPx = [&](double LatCm, double FwdCm, int32& OutX, int32& OutY)
+				{
+					OutX = FMath::Clamp(CX + FMath::RoundToInt(LatCm * SliceScalePxPerCm), P3X0 + 6, P3X0 + PanelRes - 7);
+					OutY = FMath::Clamp(CY + FMath::RoundToInt(FwdCm * SliceScalePxPerCm), SubTopY + 12, SubTopY + SubH - 5);
+				};
+
+				auto StampDot = [&](int32 X, int32 Y, const FColor& Col, int32 Rad)
+				{
+					for (int32 dy = -Rad; dy <= Rad; ++dy)
+					{
+						const int32 YY = Y + dy;
+						if (YY < SubTopY + 4 || YY >= SubTopY + SubH - 3) continue;
+						for (int32 dx = -Rad; dx <= Rad; ++dx)
+						{
+							const int32 XX = X + dx;
+							if (XX >= P3X0 + 5 && XX < P3X0 + PanelRes - 5)
+							{
+								Canvas[YY * CanvasW + XX] = Col;
+							}
+						}
+					}
+				};
+
+				auto PlotGeomSlice = [&](const FActualGpuMeshReadbackData& Geom, const FColor& Col, int32 DotRad)
+				{
+					for (int32 v = 0; v < Geom.WorldPositions.Num(); ++v)
+					{
+						if (Geom.ValidSectionVertexMask.IsValidIndex(v) && !Geom.ValidSectionVertexMask[v]) continue;
+						const FVector Rel = Geom.WorldPositions[v] - Viz.WorldOrigin;
+						if (!FMath::IsFinite(Rel.X) || !FMath::IsFinite(Rel.Y) || !FMath::IsFinite(Rel.Z)) continue;
+						const double Elev = FVector::DotProduct(Rel, Viz.UpAxis);
+						if (FMath::Abs(Elev - CenterElevCm) > HalfSlabCm) continue;
+						int32 PX = 0, PY = 0;
+						MapLatFwdToPx(FVector::DotProduct(Rel, Viz.LeftAxis), FVector::DotProduct(Rel, Viz.FwdAxis), PX, PY);
+						StampDot(PX, PY, Col, DotRad);
+					}
+				};
+
+				PlotGeomSlice(BodyGeom, FColor(208, 150, 118, 255), 1);
+				if (bDrawBustChord && Viz.bHasBustSlice)
+				{
+					int32 X0 = 0, Y0 = 0, X1 = 0, Y1 = 0;
+					MapLatFwdToPx(Viz.BustChordRightLat, Viz.BustChordRightFwd, X0, Y0);
+					MapLatFwdToPx(Viz.BustChordLeftLat, Viz.BustChordLeftFwd, X1, Y1);
+					DrawLineSegment(Canvas, CanvasW, CanvasH, X0, Y0, X1, Y1, FColor(255, 215, 80, 255), 1);
+				}
+				if (bDrawThighChord)
+				{
+					int32 X0 = 0, Y0 = 0, X1 = 0, Y1 = 0;
+					MapLatFwdToPx(Viz.ThighChordRightLat, Viz.ThighChordRightFwd, X0, Y0);
+					MapLatFwdToPx(Viz.ThighChordLeftLat, Viz.ThighChordLeftFwd, X1, Y1);
+					DrawLineSegment(Canvas, CanvasW, CanvasH, X0, Y0, X1, Y1, FColor(255, 215, 80, 255), 1);
+				}
+				PlotGeomSlice(GarmentGeom, FColor(72, 224, 248, 255), 1);
+				if (OptionalBeltGeom)
+				{
+					PlotGeomSlice(*OptionalBeltGeom, FColor(255, 168, 48, 255), 2);
+				}
+				DrawBitmapText(Canvas, CanvasW, CanvasH, Label, P3X0 + 10, SubTopY + 6, FColor(225, 232, 242, 255), 1);
+			};
+
+			PlotHorizontalSlice(0, Viz.BustSliceElev, 2.2,
+				FString::Printf(TEXT("BRIDGE %.2f BOW %.1fMM"), Report.SternumBridgeSpanRatio, Report.SternumBridgeOutwardBowMm),
+				true, false);
+			PlotHorizontalSlice(1, Viz.LipOrCinchSliceElev, 2.4,
+				Viz.bHasCinchBelt
+					? FString::Printf(TEXT("CINCH P90 %.1fMM"), Report.CinchHorizonGapP90Mm)
+					: FString::Printf(TEXT("DRAPE LIP %.1fDEG"), Report.UnderbustLipDepartureDeg),
+				false, false);
+			PlotHorizontalSlice(2, Viz.MidThighSliceElev, 2.8,
+				FString::Printf(TEXT("THIGH %.1fMM FLUTE %.2f"), Report.InterThighInwardConcavityMm, Report.GoreFluteConvexityScore),
+				false, true);
+
+			// Panel 4: Mid-sagittal cutaway
+			const int32 P4X0 = PanelRes * 3;
+			const double ElevSpan = FMath::Max(Viz.BodyMaxElev - Viz.BodyMinElev, 30.0);
+			const double SagMarginTop = 14.0;
+			const double SagAvailH = FMath::Max(static_cast<double>(PanelRes) - SagMarginTop - 16.0, 64.0);
+			const double SagPxPerCm = FMath::Min(SagAvailH / ElevSpan, static_cast<double>(PanelRes - 36) / (2.4 * MaxPlanarSpan));
+			const int32 SagCX = P4X0 + PanelRes / 2;
+
+			auto MapFwdElevToP4 = [&](double FwdCm, double ElevCm, int32& OutX, int32& OutY)
+			{
+				OutX = FMath::Clamp(SagCX + FMath::RoundToInt(FwdCm * SagPxPerCm), P4X0 + 8, P4X0 + PanelRes - 9);
+				const double NormUp = (ElevCm - Viz.BodyMinElev) / ElevSpan;
+				OutY = FMath::Clamp(HeaderH + static_cast<int32>(SagMarginTop + (1.0 - NormUp) * (ElevSpan * SagPxPerCm)), HeaderH + 8, HeaderH + PanelRes - 8);
+			};
+
+			auto PlotSagittalBand = [&](const FActualGpuMeshReadbackData& Geom, double MaxAbsLatCm, const FColor& Col, int32 Rad)
+			{
+				for (int32 v = 0; v < Geom.WorldPositions.Num(); ++v)
+				{
+					if (Geom.ValidSectionVertexMask.IsValidIndex(v) && !Geom.ValidSectionVertexMask[v]) continue;
+					const FVector Rel = Geom.WorldPositions[v] - Viz.WorldOrigin;
+					if (!FMath::IsFinite(Rel.X) || !FMath::IsFinite(Rel.Y) || !FMath::IsFinite(Rel.Z)) continue;
+					if (FMath::Abs(FVector::DotProduct(Rel, Viz.LeftAxis)) > MaxAbsLatCm) continue;
+					int32 PX = 0, PY = 0;
+					MapFwdElevToP4(FVector::DotProduct(Rel, Viz.FwdAxis), FVector::DotProduct(Rel, Viz.UpAxis), PX, PY);
+					for (int32 dy = -Rad; dy <= Rad; ++dy)
+					{
+						const int32 YY = PY + dy;
+						if (YY < HeaderH + 6 || YY >= HeaderH + PanelRes - 4) continue;
+						for (int32 dx = -Rad; dx <= Rad; ++dx)
+						{
+							const int32 XX = PX + dx;
+							if (XX >= P4X0 + 5 && XX < P4X0 + PanelRes - 5)
+							{
+								Canvas[YY * CanvasW + XX] = Col;
+							}
+						}
+					}
+				}
+			};
+
+			PlotSagittalBand(BodyGeom, FMath::Max(Viz.HalfSpanLatCm * 0.55, 9.5), FColor(125, 92, 74, 255), 1);
+			PlotSagittalBand(BodyGeom, 3.2, FColor(220, 162, 128, 255), 1);
+			PlotSagittalBand(GarmentGeom, 3.5, FColor(72, 224, 248, 255), 2);
+			if (OptionalBeltGeom)
+			{
+				PlotSagittalBand(*OptionalBeltGeom, FMath::Max(Viz.HalfSpanLatCm * 0.65, 11.0), FColor(255, 168, 48, 255), 2);
+			}
+
+			int32 DummyX = 0, BustY = 0, LipY = 0, ThighY = 0;
+			MapFwdElevToP4(0.0, Viz.BustSliceElev, DummyX, BustY);
+			MapFwdElevToP4(0.0, Viz.LipOrCinchSliceElev, DummyX, LipY);
+			MapFwdElevToP4(0.0, Viz.MidThighSliceElev, DummyX, ThighY);
+			DrawLineSegment(Canvas, CanvasW, CanvasH, P4X0 + 10, BustY, P4X0 + PanelRes - 10, BustY, FColor(255, 215, 80, 255), 1);
+			DrawLineSegment(Canvas, CanvasW, CanvasH, P4X0 + 10, LipY, P4X0 + PanelRes - 10, LipY, FColor(255, 140, 64, 255), 1);
+			DrawLineSegment(Canvas, CanvasW, CanvasH, P4X0 + 10, ThighY, P4X0 + PanelRes - 10, ThighY, FColor(120, 220, 140, 255), 1);
+
+			const int32 HdrScale = (PanelRes >= 280) ? 2 : 1;
+			for (int32 p = 0; p < 4; ++p)
+			{
+				DrawRectOutline(Canvas, CanvasW, CanvasH, p * PanelRes, HeaderH, (p + 1) * PanelRes - 1, HeaderH + PanelRes - 1, FColor(58, 66, 82, 255), 2);
+			}
+			DrawBitmapText(Canvas, CanvasW, CanvasH, TEXT("1: LIT DRAPE"), 10, 10, FColor(240, 244, 250, 255), HdrScale);
+			DrawBitmapText(Canvas, CanvasW, CanvasH, TEXT("2: UNLIT CLAY"), PanelRes + 10, 10, FColor(240, 244, 250, 255), HdrScale);
+			DrawBitmapText(Canvas, CanvasW, CanvasH, TEXT("3: POLAR SLICES"), PanelRes * 2 + 10, 10, FColor(255, 215, 130, 255), HdrScale);
+			DrawBitmapText(Canvas, CanvasW, CanvasH, TEXT("4: SAGITTAL LIP"), PanelRes * 3 + 10, 10, FColor(120, 235, 255, 255), HdrScale);
+
+			const FColor StatusCol = Report.bPassed ? FColor(84, 232, 136, 255) : FColor(255, 96, 96, 255);
+			const FString Line1 = FString::Printf(
+				TEXT("DRAPE %s (%s) RHI=%s BRIDGE=%.2f BOW=%.1fMM LIP=%.1fDEG THIGH=%.1fMM FLUTE=%.2f"),
+				Report.bPassed ? TEXT("PASS") : TEXT("FAIL"),
+				Report.FailureCode.IsEmpty() ? TEXT("NONE") : *Report.FailureCode,
+				Report.bUsedHardwareRhi ? TEXT("GPU") : TEXT("CPU"),
+				Report.SternumBridgeSpanRatio,
+				Report.SternumBridgeOutwardBowMm,
+				Report.UnderbustLipDepartureDeg,
+				Report.InterThighInwardConcavityMm,
+				Report.GoreFluteConvexityScore);
+			const FString Line2 = FString::Printf(
+				TEXT("SWAY=%.1f->%.1fMM(%.2f) CINCH_P90=%.1fMM CINCH_POKE=%d BODY_POKE=%d"),
+				Report.BreastLateralSwayExcursionMm,
+				Report.BodiceLateralDragMm,
+				Report.BodiceLateralDragRatio,
+				Report.CinchHorizonGapP90Mm,
+				Report.CinchInnerPokeVertexCount,
+				Report.BodyPokeThroughVertexCount);
+			const int32 Scale1 = (Line1.Len() * 12 + 28 <= CanvasW) ? 2 : 1;
+			const int32 Scale2 = (Line2.Len() * 12 + 28 <= CanvasW) ? 2 : 1;
+			DrawBitmapText(Canvas, CanvasW, CanvasH, Line1, 14, HeaderH + PanelRes + 12, StatusCol, Scale1);
+			DrawBitmapText(Canvas, CanvasW, CanvasH, Line2, 14, HeaderH + PanelRes + 38, FColor(210, 218, 230, 255), Scale2);
+
+			return SaveColorBufferToPng(OutputPngPath, CanvasW, CanvasH, Canvas);
+		}
+	}
+
+	FDrapeAndLayeringReport RunDrapeAndLayeringDataOptics(
+		UPrimitiveComponent* BodyComponent,
+		UPrimitiveComponent* GarmentComponent,
+		UPrimitiveComponent* OptionalCinchBeltComponent,
+		UAnimSequenceBase* OptionalStrideAnimation,
+		const FDrapeAndLayeringConfig& Config)
+	{
+		FDrapeAndLayeringReport Report;
+		if (!IsValid(BodyComponent) || !IsValid(GarmentComponent) || BodyComponent == GarmentComponent ||
+			BodyComponent->IsTemplate() || GarmentComponent->IsTemplate() ||
+			(OptionalCinchBeltComponent != nullptr && (!IsValid(OptionalCinchBeltComponent) || OptionalCinchBeltComponent->IsTemplate() ||
+			 OptionalCinchBeltComponent == BodyComponent || OptionalCinchBeltComponent == GarmentComponent)))
+		{
+			Report.bSuccess = false;
+			Report.bPassed = false;
+			Report.FailureCode = TEXT("DRAPE_INVALID_INPUT");
+			Report.FailureCodes.Add(TEXT("DRAPE_INVALID_INPUT"));
+			Report.SummaryLog = TEXT("[AgentDataOptics — Drape] Failed: null, self-aliased, or CDO/template BodyComponent or GarmentComponent.");
+			return Report;
+		}
+
+		UWorld* World = GarmentComponent->GetWorld() ? GarmentComponent->GetWorld() : BodyComponent->GetWorld();
+		if (!IsValid(World))
+		{
+			Report.bSuccess = false;
+			Report.bPassed = false;
+			Report.FailureCode = TEXT("DRAPE_INVALID_INPUT");
+			Report.FailureCodes.Add(TEXT("DRAPE_INVALID_INPUT"));
+			Report.SummaryLog = TEXT("[AgentDataOptics — Drape] Failed: components are not registered in a valid UWorld.");
+			return Report;
+		}
+
+		Report.BodyComponentName = BodyComponent->GetName();
+		Report.GarmentComponentName = GarmentComponent->GetName();
+		if (OptionalCinchBeltComponent)
+		{
+			Report.CinchBeltComponentName = OptionalCinchBeltComponent->GetName();
+		}
+
+		USkinnedMeshComponent* BodySkinned = Cast<USkinnedMeshComponent>(BodyComponent);
+		USkeletalMeshComponent* BodySkel = Cast<USkeletalMeshComponent>(BodyComponent);
+		if (!BodySkel && BodySkinned && BodySkinned->LeaderPoseComponent.IsValid())
+		{
+			BodySkel = Cast<USkeletalMeshComponent>(BodySkinned->LeaderPoseComponent.Get());
+		}
+		USkinnedMeshComponent* GarmentSkinned = Cast<USkinnedMeshComponent>(GarmentComponent);
+		USkeletalMeshComponent* GarmentSkel = Cast<USkeletalMeshComponent>(GarmentComponent);
+		USkinnedMeshComponent* BeltSkinned = Cast<USkinnedMeshComponent>(OptionalCinchBeltComponent);
+		USkeletalMeshComponent* BeltSkel = Cast<USkeletalMeshComponent>(OptionalCinchBeltComponent);
+		USkinnedMeshComponent* CompanionFaceComp = BodySkinned ? DrapeAndLayeringInternal::FindCompanionFaceComponent(BodySkinned) : nullptr;
+
+		const bool bScrubbingStrideAnim = (OptionalStrideAnimation != nullptr && IsValid(OptionalStrideAnimation) && BodySkel != nullptr);
+		const EAnimationMode::Type PrevAnimMode = BodySkel ? BodySkel->GetAnimationMode() : EAnimationMode::AnimationBlueprint;
+		const FSingleAnimationPlayData PrevAnimData = BodySkel ? BodySkel->AnimationData : FSingleAnimationPlayData();
+		const bool bPrevEnableAnim = BodySkel ? static_cast<bool>(BodySkel->bEnableAnimation) : true;
+		const bool bHadPrevAnimInst = (BodySkel && BodySkel->GetAnimInstance() != nullptr);
+		const bool bHadPrevPostProc = (BodySkel && BodySkel->GetPostProcessInstance() != nullptr);
+		const bool bPrevSuppressNotifies = BodySkel ? static_cast<bool>(BodySkel->bSuppressNotifyEventDispatch) : false;
+		const bool bPrevAnimInEditor = BodySkel ? DrapeAndLayeringInternal::GetReflectedBoolProp(BodySkel, TEXT("bUpdateAnimationInEditor"), false) : false;
+		UAnimSingleNodeInstance* PrevSNI = (BodySkel && PrevAnimMode == EAnimationMode::AnimationSingleNode) ? BodySkel->GetSingleNodeInstance() : nullptr;
+		const bool bHadPrevSNI = (PrevSNI != nullptr);
+		TWeakObjectPtr<UAnimationAsset> PrevSNIAsset = PrevSNI ? PrevSNI->GetCurrentAsset() : PrevAnimData.AnimToPlay.Get();
+		const float PrevSNITime = PrevSNI ? PrevSNI->GetCurrentTime() : PrevAnimData.SavedPosition;
+		const bool bPrevSNIPlaying = PrevSNI ? PrevSNI->IsPlaying() : PrevAnimData.bSavedPlaying;
+		const bool bPrevSNILooping = PrevSNI ? PrevSNI->IsLooping() : PrevAnimData.bSavedLooping;
+		const float PrevSNIPlayRate = PrevSNI ? PrevSNI->GetPlayRate() : PrevAnimData.SavedPlayRate;
+
+		struct FSavedSkelClothState
+		{
+			TWeakObjectPtr<USkeletalMeshComponent> Comp;
+			bool bClothInEditor = false;
+			EVisibilityBasedAnimTickOption VisTick = EVisibilityBasedAnimTickOption::AlwaysTickPoseAndRefreshBones;
+			bool bWaitParallel = false;
+			bool bCreatedTempCloth = false;
+			bool bSuppressNotifies = false;
+		};
+		TArray<FSavedSkelClothState> SavedClothComps;
+		auto SaveSkelClothState = [&](USkeletalMeshComponent* SkelC)
+		{
+			if (!SkelC) return;
+			for (const FSavedSkelClothState& E : SavedClothComps)
+			{
+				if (E.Comp.Get() == SkelC) return;
+			}
+			SavedClothComps.Add({
+				SkelC,
+				DrapeAndLayeringInternal::GetReflectedBoolProp(SkelC, TEXT("bUpdateClothInEditor"), false),
+				SkelC->VisibilityBasedAnimTickOption,
+				SkelC->bWaitForParallelClothTask != 0,
+				false,
+				SkelC->bSuppressNotifyEventDispatch != 0
+			});
+		};
+		SaveSkelClothState(BodySkel);
+		SaveSkelClothState(GarmentSkel);
+		SaveSkelClothState(BeltSkel);
+
+		struct FSavedChaosClothCompState
+		{
+			TWeakObjectPtr<USkinnedMeshComponent> Comp;
+			bool bPrevSimInEditor = false;
+			bool bChangedSimInEditor = false;
+		};
+		TArray<FSavedChaosClothCompState> SavedChaosClothComps;
+		const bool bIsNonGamePreviewWorld = !World->IsGameWorld();
+		auto SaveAndPrepChaosClothComp = [&](USkinnedMeshComponent* SkinnedC)
+		{
+			if (!SkinnedC || !IsChaosClothComponent(SkinnedC) || !SkinnedC->GetSkinnedAsset()) return;
+			for (const FSavedChaosClothCompState& E : SavedChaosClothComps)
+			{
+				if (E.Comp.Get() == SkinnedC) return;
+			}
+			FSavedChaosClothCompState St;
+			St.Comp = SkinnedC;
+			if (bIsNonGamePreviewWorld)
+			{
+				bool bPrev = false;
+				if (DrapeAndLayeringInternal::CallZeroArgBoolGetter(SkinnedC, TEXT("GetSimulateInEditor"), bPrev))
+				{
+					St.bPrevSimInEditor = bPrev;
+					St.bChangedSimInEditor = !bPrev;
+					if (!bPrev)
+					{
+						DrapeAndLayeringInternal::CallOneBoolSetter(SkinnedC, TEXT("SetSimulateInEditor"), true);
+					}
+				}
+			}
+			SavedChaosClothComps.Add(St);
+		};
+		SaveAndPrepChaosClothComp(GarmentSkinned);
+		SaveAndPrepChaosClothComp(BeltSkinned);
+
+		FScopedIntCVarOverrides ScopedClothSync(/*bInFlushBeforeAndAfter=*/false);
+		ScopedClothSync.OverrideInt(TEXT("p.ChaosCloth.UseTimeStepSmoothing"), 0);
+		ScopedClothSync.OverrideInt(TEXT("p.ClothPhysics.WaitForParallelClothTask"), 0);
+
+		TWeakObjectPtr<USkeletalMeshComponent> WeakBodySkel(BodySkel);
+		TWeakObjectPtr<UPrimitiveComponent> WeakBodyPrim(BodyComponent);
+		TWeakObjectPtr<UPrimitiveComponent> WeakGarmentPrim(GarmentComponent);
+		TWeakObjectPtr<UPrimitiveComponent> WeakBeltPrim(OptionalCinchBeltComponent);
+		TWeakObjectPtr<USkinnedMeshComponent> WeakCompanionFace(CompanionFaceComp);
+		TWeakObjectPtr<USkinnedMeshComponent> WeakGarmentSkinned(GarmentSkinned);
+		TWeakObjectPtr<USkinnedMeshComponent> WeakBeltSkinned(BeltSkinned);
+		TWeakObjectPtr<UWorld> WeakWorld(World);
+
+		ON_SCOPE_EXIT
+		{
+			if (bScrubbingStrideAnim)
+			{
+				if (USkeletalMeshComponent* Body = WeakBodySkel.Get(); IsValid(Body))
+				{
+					if (PrevAnimMode == EAnimationMode::AnimationSingleNode)
+					{
+						if (Body->GetAnimationMode() != EAnimationMode::AnimationSingleNode)
+						{
+							Body->SetAnimationMode(EAnimationMode::AnimationSingleNode);
+						}
+						Body->AnimationData = PrevAnimData;
+						Body->SetAnimation(bHadPrevSNI ? PrevSNIAsset.Get() : PrevAnimData.AnimToPlay.Get());
+						Body->SetPlayRate(PrevSNIPlayRate);
+						Body->SetPosition(PrevSNITime, false);
+						if (bPrevSNIPlaying) Body->Play(bPrevSNILooping);
+						else
+						{
+							Body->Stop();
+							if (UAnimSingleNodeInstance* RestSNI = Body->GetSingleNodeInstance()) RestSNI->SetLooping(bPrevSNILooping);
+						}
+					}
+					else
+					{
+						Body->AnimationData = PrevAnimData;
+						Body->SetAnimationMode(PrevAnimMode);
+					}
+					DrapeAndLayeringInternal::SetReflectedBoolProp(Body, TEXT("bUpdateAnimationInEditor"), bPrevAnimInEditor);
+					Body->TickAnimation(0.0f, false);
+					Body->RefreshBoneTransforms(nullptr);
+					Body->RefreshFollowerComponents();
+					Body->UpdateComponentToWorld();
+					Body->FinalizeBoneTransform();
+					Body->MarkRenderTransformDirty();
+					Body->MarkRenderDynamicDataDirty();
+					Body->bSuppressNotifyEventDispatch = bPrevSuppressNotifies;
+					Body->bEnableAnimation = bPrevEnableAnim;
+					if (!bPrevEnableAnim && !bHadPrevAnimInst)
+					{
+						Body->ClearAnimScriptInstance();
+					}
+					if (!bPrevEnableAnim && !bHadPrevPostProc)
+					{
+						if (UAnimInstance* TempPP = Body->GetPostProcessInstance())
+						{
+							TempPP->UninitializeAnimation();
+							if (const FObjectPropertyBase* PPProp = CastField<FObjectPropertyBase>(
+								USkeletalMeshComponent::StaticClass()->FindPropertyByName(TEXT("PostProcessAnimInstance"))))
+							{
+								PPProp->SetObjectPropertyValue_InContainer(Body, nullptr);
+							}
+						}
+					}
+				}
+			}
+			for (const FSavedSkelClothState& S : SavedClothComps)
+			{
+				if (USkeletalMeshComponent* C = S.Comp.Get(); IsValid(C))
+				{
+					C->bSuppressNotifyEventDispatch = S.bSuppressNotifies;
+					DrapeAndLayeringInternal::SetReflectedBoolProp(C, TEXT("bUpdateClothInEditor"), S.bClothInEditor);
+					C->VisibilityBasedAnimTickOption = S.VisTick;
+					C->bWaitForParallelClothTask = S.bWaitParallel;
+					if (S.bCreatedTempCloth)
+					{
+						C->RecreateClothingActors();
+					}
+				}
+			}
+			for (const FSavedChaosClothCompState& SC : SavedChaosClothComps)
+			{
+				if (USkinnedMeshComponent* CC = SC.Comp.Get(); IsValid(CC) && SC.bChangedSimInEditor)
+				{
+					DrapeAndLayeringInternal::CallOneBoolSetter(CC, TEXT("SetSimulateInEditor"), SC.bPrevSimInEditor);
+				}
+			}
+			if (UWorld* W = WeakWorld.Get(); IsValid(W))
+			{
+				W->SendAllEndOfFrameUpdates();
+			}
+		};
+
+		for (FSavedSkelClothState& State : SavedClothComps)
+		{
+			USkeletalMeshComponent* SkelC = State.Comp.Get();
+			if (!IsValid(SkelC) || SkelC->bDisableClothSimulation) continue;
+			const USkeletalMesh* SM = SkelC->GetSkeletalMeshAsset();
+			if (SkelC->GetClothingSimulationInteractor() != nullptr || (SM && !SM->IsCompiling() && SM->GetMeshClothingAssets().Num() > 0))
+			{
+				SkelC->bSuppressNotifyEventDispatch = true;
+				SkelC->bWaitForParallelClothTask = false;
+				SkelC->VisibilityBasedAnimTickOption = EVisibilityBasedAnimTickOption::AlwaysTickPoseAndRefreshBones;
+				DrapeAndLayeringInternal::SetReflectedBoolProp(SkelC, TEXT("bUpdateClothInEditor"), true);
+				if (SkelC->GetClothingSimulationInteractor() == nullptr)
+				{
+					SkelC->RecreateClothingActors();
+					State.bCreatedTempCloth = (SkelC->GetClothingSimulationInteractor() != nullptr);
+				}
+			}
+		}
+
+		auto StepSkelClothComp = [](USkeletalMeshComponent* SkelC, float Dt)
+		{
+			if (!IsValid(SkelC) || Dt <= 0.0f || SkelC->bDisableClothSimulation || SkelC->GetClothingSimulationInteractor() == nullptr) return;
+			SkelC->bWaitForParallelClothTask = false;
+			SkelC->TickClothing(Dt, SkelC->ClothTickFunction);
+			SkelC->WaitForExistingParallelClothSimulation_GameThread();
+		};
+
+		if (bScrubbingStrideAnim && IsValid(BodySkel))
+		{
+			BodySkel->bSuppressNotifyEventDispatch = true;
+			BodySkel->bEnableAnimation = true;
+			DrapeAndLayeringInternal::SetReflectedBoolProp(BodySkel, TEXT("bUpdateAnimationInEditor"), true);
+			BodySkel->SetAnimationMode(EAnimationMode::AnimationSingleNode);
+			if (BodySkel->GetSingleNodeInstance() == nullptr && BodySkel->GetSkeletalMeshAsset() != nullptr)
+			{
+				BodySkel->InitAnim(/*bForceReinit=*/true);
+			}
+			BodySkel->SetAnimation(OptionalStrideAnimation);
+			BodySkel->Stop();
+			if (BodySkel->GetSkeletalMeshAsset() && BodySkel->GetSkeletalMeshAsset()->GetPostProcessAnimBlueprint())
+			{
+				if (UAnimInstance* BodyPP = BodySkel->GetPostProcessInstance())
+				{
+					BodyPP->InitializeAnimation();
+				}
+			}
+
+			const float ClipLen = FMath::Max(OptionalStrideAnimation->GetPlayLength(), 0.02f);
+			float TargetStrideSec = Config.StrideSampleTimeSec;
+			if (TargetStrideSec < 0.0f)
+			{
+				FHumanoidSkeletonLandmarks PreLM;
+				ResolveHumanoidSkeletonLandmarks(BodySkel, PreLM, true);
+				FVector EstUp = (PreLM.bHasNeck && PreLM.bHasPelvis) ? (PreLM.NeckLoc - PreLM.PelvisLoc).GetSafeNormal() : BodySkel->GetComponentTransform().GetUnitAxis(EAxis::Z);
+				if (EstUp.IsNearlyZero()) EstUp = FVector::UpVector;
+				FVector EstLeft = PreLM.bHasClavicles ? (PreLM.ClavicleLLoc - PreLM.ClavicleRLoc).GetSafeNormal() : BodySkel->GetComponentTransform().GetUnitAxis(EAxis::X);
+				if (EstLeft.IsNearlyZero()) EstLeft = FVector(1.0, 0.0, 0.0);
+				FVector EstFwd = FVector::CrossProduct(EstUp, EstLeft).GetSafeNormal();
+				if (EstFwd.IsNearlyZero()) EstFwd = BodySkel->GetComponentTransform().GetUnitAxis(EAxis::Y);
+
+				auto ResolveLegBone = [&](bool bLeft) -> FName
+				{
+					const TCHAR* CandL[] = { TEXT("calf_l"), TEXT("foot_l"), TEXT("lowerleg_l"), TEXT("LeftLeg"), TEXT("mixamorig:LeftLeg"), TEXT("thigh_l") };
+					const TCHAR* CandR[] = { TEXT("calf_r"), TEXT("foot_r"), TEXT("lowerleg_r"), TEXT("RightLeg"), TEXT("mixamorig:RightLeg"), TEXT("thigh_r") };
+					const TCHAR* const* Arr = bLeft ? CandL : CandR;
+					for (int32 i = 0; i < 6; ++i)
+					{
+						if (BodySkel->GetBoneIndex(FName(Arr[i])) != INDEX_NONE) return FName(Arr[i]);
+					}
+					return NAME_None;
+				};
+				const FName LegL = ResolveLegBone(true);
+				const FName LegR = ResolveLegBone(false);
+				double BestSagSplit = -1.0;
+				TargetStrideSec = ClipLen * 0.25f;
+				if (!LegL.IsNone() && !LegR.IsNone())
+				{
+					for (int32 s = 0; s < 20; ++s)
+					{
+						const float CandT = (static_cast<float>(s) / 20.0f) * ClipLen;
+						BodySkel->SetPosition(CandT, false);
+						BodySkel->TickAnimation(0.0f, false);
+						BodySkel->RefreshBoneTransforms(nullptr);
+						FVector PL = FVector::ZeroVector, PR = FVector::ZeroVector;
+						if (TryGetValidBoneWorldLocation(BodySkel, LegL, PL, false) &&
+							TryGetValidBoneWorldLocation(BodySkel, LegR, PR, false))
+						{
+							const double Split = FMath::Abs(FVector::DotProduct(PL - PR, EstFwd));
+							if (Split > BestSagSplit)
+							{
+								BestSagSplit = Split;
+								TargetStrideSec = CandT;
+							}
+						}
+					}
+				}
+			}
+			else
+			{
+				TargetStrideSec = FMath::Clamp(TargetStrideSec, 0.0f, ClipLen);
+			}
+
+			const float LeadInDuration = (ClipLen >= 0.60f) ? FMath::Min(0.85f, ClipLen * 0.85f) : FMath::Min(0.42f, TargetStrideSec);
+			const bool bWrapLoopLeadIn = (ClipLen >= 0.60f && TargetStrideSec < LeadInDuration);
+			const float LeadInStartSec = bWrapLoopLeadIn
+				? FMath::Fmod(TargetStrideSec - LeadInDuration + ClipLen * 2.0f, ClipLen)
+				: FMath::Max(0.0f, TargetStrideSec - LeadInDuration);
+			constexpr float SubDt = 1.0f / 120.0f;
+
+			auto AdvanceOneSubstep = [&](float AnimTimeSec)
+			{
+				USkeletalMeshComponent* Body = WeakBodySkel.Get();
+				if (!IsValid(Body)) return;
+				Body->SetPosition(AnimTimeSec, false);
+				Body->TickAnimation(SubDt, false);
+				Body->RefreshBoneTransforms(nullptr);
+				Body->RefreshFollowerComponents();
+				Body->UpdateComponentToWorld();
+				Body->FinalizeBoneTransform();
+				StepSkelClothComp(Body, SubDt);
+				Body->MarkRenderTransformDirty();
+				Body->MarkRenderDynamicDataDirty();
+
+				if (USkinnedMeshComponent* GSkinned = WeakGarmentSkinned.Get(); IsValid(GSkinned))
+				{
+					if (IsChaosClothComponent(GSkinned))
+					{
+						FScopedIntCVarOverrides LocalWait(/*bInFlushBeforeAndAfter=*/false);
+						LocalWait.OverrideInt(TEXT("p.ClothPhysics.WaitForParallelClothTask"), 1);
+						static_cast<UActorComponent*>(GSkinned)->TickComponent(SubDt, LEVELTICK_All, nullptr);
+					}
+					else if (USkeletalMeshComponent* GSkel = Cast<USkeletalMeshComponent>(GSkinned); GSkel && GSkel != Body)
+					{
+						StepSkelClothComp(GSkel, SubDt);
+					}
+					if (IsValid(GSkinned))
+					{
+						GSkinned->UpdateComponentToWorld();
+						GSkinned->MarkRenderTransformDirty();
+						GSkinned->MarkRenderDynamicDataDirty();
+					}
+				}
+				if (USkinnedMeshComponent* BSkinned = WeakBeltSkinned.Get(); IsValid(BSkinned))
+				{
+					if (IsChaosClothComponent(BSkinned))
+					{
+						FScopedIntCVarOverrides LocalWait(/*bInFlushBeforeAndAfter=*/false);
+						LocalWait.OverrideInt(TEXT("p.ClothPhysics.WaitForParallelClothTask"), 1);
+						static_cast<UActorComponent*>(BSkinned)->TickComponent(SubDt, LEVELTICK_All, nullptr);
+					}
+					else if (USkeletalMeshComponent* BSkel = Cast<USkeletalMeshComponent>(BSkinned))
+					{
+						StepSkelClothComp(BSkel, SubDt);
+					}
+					if (IsValid(BSkinned))
+					{
+						BSkinned->UpdateComponentToWorld();
+						BSkinned->MarkRenderTransformDirty();
+						BSkinned->MarkRenderDynamicDataDirty();
+					}
+				}
+			};
+
+			if (USkeletalMeshComponent* GSkel = Cast<USkeletalMeshComponent>(WeakGarmentSkinned.Get()); IsValid(GSkel))
+			{
+				GSkel->ForceClothNextUpdateTeleportAndReset();
+			}
+			else if (USkinnedMeshComponent* GChaos = WeakGarmentSkinned.Get(); IsValid(GChaos) && IsChaosClothComponent(GChaos))
+			{
+				DrapeAndLayeringInternal::CallZeroArgVoidMethod(GChaos, TEXT("ForceNextUpdateTeleportAndReset"));
+			}
+			if (USkeletalMeshComponent* BSkel = Cast<USkeletalMeshComponent>(WeakBeltSkinned.Get()); IsValid(BSkel))
+			{
+				BSkel->ForceClothNextUpdateTeleportAndReset();
+			}
+			else if (USkinnedMeshComponent* BChaos = WeakBeltSkinned.Get(); IsValid(BChaos) && IsChaosClothComponent(BChaos))
+			{
+				DrapeAndLayeringInternal::CallZeroArgVoidMethod(BChaos, TEXT("ForceNextUpdateTeleportAndReset"));
+			}
+			for (int32 s = 0; s < 30; ++s)
+			{
+				AdvanceOneSubstep(LeadInStartSec);
+			}
+
+			int32 SwayRibBoneIdx = INDEX_NONE;
+			int32 SwayBreastLIdx = INDEX_NONE;
+			int32 SwayBreastRIdx = INDEX_NONE;
+			FVector SwayRibLeftLocal(1.0, 0.0, 0.0);
+			struct FBodiceSimSample { int32 AssetIdx = 0; int32 ParticleIdx = 0; };
+			TArray<FBodiceSimSample> CentralBodiceSimSamples;
+			if (USkeletalMeshComponent* Body = WeakBodySkel.Get(); IsValid(Body) && Body->GetSkeletalMeshAsset())
+			{
+				const FReferenceSkeleton& BRef = Body->GetSkeletalMeshAsset()->GetRefSkeleton();
+				SwayRibBoneIdx = BRef.FindRawBoneIndex(TEXT("spine_04"));
+				if (SwayRibBoneIdx == INDEX_NONE) SwayRibBoneIdx = BRef.FindRawBoneIndex(TEXT("spine_03"));
+				if (SwayRibBoneIdx == INDEX_NONE) SwayRibBoneIdx = BRef.FindRawBoneIndex(TEXT("Spine2"));
+				for (int32 Pass = 0; Pass < 2 && (SwayBreastLIdx == INDEX_NONE || SwayBreastRIdx == INDEX_NONE); ++Pass)
+				{
+					for (int32 b = 0; b < BRef.GetRawBoneNum(); ++b)
+					{
+						const FString Low = BRef.GetBoneName(b).ToString().ToLower();
+						if (Low.Contains(TEXT("nipple")) || Low.Contains(TEXT("areola")) || Low.Contains(TEXT("clavicle_pec"))) continue;
+						const bool bIsDynamicPP = Low.StartsWith(TEXT("pp_")) && Low.Contains(TEXT("breast"));
+						const bool bIsFallback = (Pass == 1) && Low.Contains(TEXT("breast"));
+						if (bIsDynamicPP || bIsFallback)
+						{
+							if (SwayBreastLIdx == INDEX_NONE && (Low.Contains(TEXT("left")) || Low.EndsWith(TEXT("_l")))) SwayBreastLIdx = b;
+							else if (SwayBreastRIdx == INDEX_NONE && (Low.Contains(TEXT("right")) || Low.EndsWith(TEXT("_r")))) SwayBreastRIdx = b;
+						}
+					}
+				}
+				FTransform RibW, BLXf, BRXf;
+				if (SwayRibBoneIdx != INDEX_NONE && SwayBreastLIdx != INDEX_NONE && SwayBreastRIdx != INDEX_NONE &&
+					TryGetValidBoneWorldTransform(Body, SwayRibBoneIdx, RibW, false) &&
+					TryGetValidBoneWorldTransform(Body, SwayBreastLIdx, BLXf, false) &&
+					TryGetValidBoneWorldTransform(Body, SwayBreastRIdx, BRXf, false))
+				{
+					const FVector BLW = BLXf.GetLocation();
+					const FVector BRW = BRXf.GetLocation();
+					const FVector LeftW = (BLW - BRW).GetSafeNormal();
+					if (!LeftW.IsNearlyZero())
+					{
+						SwayRibLeftLocal = RibW.InverseTransformVectorNoScale(LeftW).GetSafeNormal();
+					}
+					const FVector MidBreastW = 0.5 * (BLW + BRW);
+					const FVector UpW = Body->GetComponentTransform().GetUnitAxis(EAxis::Z).GetSafeNormal();
+					FVector FwdW = ((MidBreastW - RibW.GetLocation()) - UpW * FVector::DotProduct(MidBreastW - RibW.GetLocation(), UpW)).GetSafeNormal();
+					if (FwdW.IsNearlyZero())
+					{
+						FwdW = FVector::CrossProduct(LeftW.IsNearlyZero() ? FVector::UnitX() : LeftW, UpW).GetSafeNormal();
+					}
+					const double HalfSpanCm = FMath::Max(0.45 * FVector::Dist(BLW, BRW), 4.5);
+
+					if (USkinnedMeshComponent* GSkinned = WeakGarmentSkinned.Get(); IsValid(GSkinned))
+					{
+						TMap<int32, FClothSimulData> SimMap;
+						FMatrix LocalToWorldMat = FMatrix::Identity;
+						float ClothBlendW = 0.0f;
+						GSkinned->GetUpdateClothSimulationData_AnyThread(SimMap, LocalToWorldMat, ClothBlendW);
+						if (ClothBlendW > 0.01f)
+						{
+							for (const auto& SimKV : SimMap)
+							{
+								const FClothSimulData& SD = SimKV.Value;
+								for (int32 pv = 0; pv < SD.Positions.Num(); ++pv)
+								{
+									const FVector PW = SD.Transform.TransformPosition(FVector(SD.Positions[pv]));
+									const FVector Rel = PW - MidBreastW;
+									if (FMath::Abs(FVector::DotProduct(Rel, UpW)) <= 6.5 &&
+										FMath::Abs(FVector::DotProduct(Rel, LeftW)) <= HalfSpanCm &&
+										FVector::DotProduct(PW - RibW.GetLocation(), FwdW) > 1.5)
+									{
+										CentralBodiceSimSamples.Add({ SimKV.Key, pv });
+									}
+								}
+							}
+						}
+					}
+				}
+			}
+
+			double MinBreastLatCm = 1.0e18, MaxBreastLatCm = -1.0e18;
+			double MinBodiceLatCm = 1.0e18, MaxBodiceLatCm = -1.0e18;
+			auto SampleRibRelativeLateralSway = [&]()
+			{
+				USkeletalMeshComponent* Body = WeakBodySkel.Get();
+				if (!IsValid(Body) || SwayRibBoneIdx == INDEX_NONE || SwayBreastLIdx == INDEX_NONE || SwayBreastRIdx == INDEX_NONE) return;
+				FTransform RibW, BLXf, BRXf;
+				if (!TryGetValidBoneWorldTransform(Body, SwayRibBoneIdx, RibW, false) ||
+					!TryGetValidBoneWorldTransform(Body, SwayBreastLIdx, BLXf, false) ||
+					!TryGetValidBoneWorldTransform(Body, SwayBreastRIdx, BRXf, false))
+				{
+					return;
+				}
+				const FVector RibLeftW = RibW.TransformVectorNoScale(SwayRibLeftLocal).GetSafeNormal();
+				if (RibLeftW.IsNearlyZero()) return;
+				const FVector MidBreastW = 0.5 * (BLXf.GetLocation() + BRXf.GetLocation());
+				const double BreastLat = FVector::DotProduct(MidBreastW - RibW.GetLocation(), RibLeftW);
+				MinBreastLatCm = FMath::Min(MinBreastLatCm, BreastLat);
+				MaxBreastLatCm = FMath::Max(MaxBreastLatCm, BreastLat);
+
+				USkinnedMeshComponent* GSkinned = WeakGarmentSkinned.Get();
+				if (!IsValid(GSkinned) || CentralBodiceSimSamples.Num() < 2) return;
+				TMap<int32, FClothSimulData> SimMap;
+				FMatrix LocalToWorldMat = FMatrix::Identity;
+				float ClothBlendW = 0.0f;
+				GSkinned->GetUpdateClothSimulationData_AnyThread(SimMap, LocalToWorldMat, ClothBlendW);
+				if (ClothBlendW <= 0.01f) return;
+				double BodiceLatSum = 0.0;
+				int32 BodiceCnt = 0;
+				for (const FBodiceSimSample& Sample : CentralBodiceSimSamples)
+				{
+					if (const FClothSimulData* SD = SimMap.Find(Sample.AssetIdx); SD && SD->Positions.IsValidIndex(Sample.ParticleIdx))
+					{
+						const FVector PW = SD->Transform.TransformPosition(FVector(SD->Positions[Sample.ParticleIdx]));
+						BodiceLatSum += FVector::DotProduct(PW - RibW.GetLocation(), RibLeftW);
+						++BodiceCnt;
+					}
+				}
+				if (BodiceCnt >= 2)
+				{
+					const double BodiceLat = BodiceLatSum / static_cast<double>(BodiceCnt);
+					MinBodiceLatCm = FMath::Min(MinBodiceLatCm, BodiceLat);
+					MaxBodiceLatCm = FMath::Max(MaxBodiceLatCm, BodiceLat);
+				}
+			};
+			SampleRibRelativeLateralSway();
+
+			const int32 SweepSteps = FMath::Clamp(FMath::CeilToInt(FMath::Max(LeadInDuration, SubDt) * 120.0f), 1, 600);
+			for (int32 s = 1; s <= SweepSteps; ++s)
+			{
+				const float Alpha = static_cast<float>(s) / static_cast<float>(SweepSteps);
+				const float EvalSec = bWrapLoopLeadIn
+					? FMath::Fmod(LeadInStartSec + Alpha * LeadInDuration, ClipLen)
+					: FMath::Lerp(LeadInStartSec, TargetStrideSec, Alpha);
+				AdvanceOneSubstep(EvalSec);
+				SampleRibRelativeLateralSway();
+			}
+			if (MaxBreastLatCm >= MinBreastLatCm)
+			{
+				Report.BreastLateralSwayExcursionMm = static_cast<float>((MaxBreastLatCm - MinBreastLatCm) * 10.0);
+				if (MaxBodiceLatCm >= MinBodiceLatCm)
+				{
+					Report.BodiceLateralDragMm = static_cast<float>((MaxBodiceLatCm - MinBodiceLatCm) * 10.0);
+					Report.BodiceLateralDragRatio = (Report.BreastLateralSwayExcursionMm >= 1.0f)
+						? (Report.BodiceLateralDragMm / Report.BreastLateralSwayExcursionMm)
+						: 0.0f;
+				}
+			}
+			if (UWorld* W = WeakWorld.Get(); IsValid(W))
+			{
+				W->SendAllEndOfFrameUpdates();
+			}
+			FlushRenderingCommands();
+		}
+		else
+		{
+			bool bNeedInitialSettle = false;
+			bool bNeedBeltSettle = false;
+			for (const FSavedSkelClothState& S : SavedClothComps)
+			{
+				if (S.bCreatedTempCloth && S.Comp.Get() == GarmentSkel) bNeedInitialSettle = true;
+				if (S.bCreatedTempCloth && S.Comp.Get() == Cast<USkeletalMeshComponent>(WeakBeltSkinned.Get())) bNeedBeltSettle = true;
+			}
+			for (const FSavedChaosClothCompState& SC : SavedChaosClothComps)
+			{
+				if (SC.bChangedSimInEditor && SC.Comp.Get() == GarmentSkinned) bNeedInitialSettle = true;
+				if (SC.bChangedSimInEditor && SC.Comp.Get() == WeakBeltSkinned.Get()) bNeedBeltSettle = true;
+			}
+			if ((bNeedInitialSettle && WeakGarmentSkinned.IsValid()) || (bNeedBeltSettle && WeakBeltSkinned.IsValid()))
+			{
+				constexpr float SubDt = 1.0f / 120.0f;
+				for (int32 s = 0; s < 30; ++s)
+				{
+					if (bNeedInitialSettle)
+					{
+						if (USkeletalMeshComponent* LiveGSkel = Cast<USkeletalMeshComponent>(WeakGarmentSkinned.Get()); IsValid(LiveGSkel))
+						{
+							StepSkelClothComp(LiveGSkel, SubDt);
+							LiveGSkel->MarkRenderDynamicDataDirty();
+						}
+						else if (USkinnedMeshComponent* LiveGChaos = WeakGarmentSkinned.Get(); IsValid(LiveGChaos) && IsChaosClothComponent(LiveGChaos))
+						{
+							FScopedIntCVarOverrides LocalWait(/*bInFlushBeforeAndAfter=*/false);
+							LocalWait.OverrideInt(TEXT("p.ClothPhysics.WaitForParallelClothTask"), 1);
+							static_cast<UActorComponent*>(LiveGChaos)->TickComponent(SubDt, LEVELTICK_All, nullptr);
+							if (IsValid(LiveGChaos)) LiveGChaos->MarkRenderDynamicDataDirty();
+						}
+					}
+					if (bNeedBeltSettle)
+					{
+						if (USkeletalMeshComponent* LiveBSkel = Cast<USkeletalMeshComponent>(WeakBeltSkinned.Get()); IsValid(LiveBSkel))
+						{
+							StepSkelClothComp(LiveBSkel, SubDt);
+							LiveBSkel->MarkRenderDynamicDataDirty();
+						}
+						else if (USkinnedMeshComponent* LiveBChaos = WeakBeltSkinned.Get(); IsValid(LiveBChaos) && IsChaosClothComponent(LiveBChaos))
+						{
+							FScopedIntCVarOverrides LocalWait(/*bInFlushBeforeAndAfter=*/false);
+							LocalWait.OverrideInt(TEXT("p.ClothPhysics.WaitForParallelClothTask"), 1);
+							static_cast<UActorComponent*>(LiveBChaos)->TickComponent(SubDt, LEVELTICK_All, nullptr);
+							if (IsValid(LiveBChaos)) LiveBChaos->MarkRenderDynamicDataDirty();
+						}
+					}
+				}
+				if (UWorld* W = WeakWorld.Get(); IsValid(W))
+				{
+					W->SendAllEndOfFrameUpdates();
+				}
+				FlushRenderingCommands();
+			}
+		}
+
+		World = WeakWorld.Get();
+		BodyComponent = WeakBodyPrim.Get();
+		GarmentComponent = WeakGarmentPrim.Get();
+		OptionalCinchBeltComponent = WeakBeltPrim.Get();
+		CompanionFaceComp = WeakCompanionFace.Get();
+		BodySkinned = Cast<USkinnedMeshComponent>(BodyComponent);
+		GarmentSkinned = Cast<USkinnedMeshComponent>(GarmentComponent);
+		if (!IsValid(World) || !IsValid(BodyComponent) || !IsValid(GarmentComponent))
+		{
+			Report.bSuccess = false;
+			Report.bPassed = false;
+			Report.FailureCode = TEXT("DRAPE_COMPONENT_DESTROYED");
+			Report.FailureCodes.Add(TEXT("DRAPE_COMPONENT_DESTROYED"));
+			Report.SummaryLog = TEXT("[AgentDataOptics — Drape] Failed: World, BodyComponent, or GarmentComponent became invalid during simulation substeps.");
+			return Report;
+		}
+
+		const int32 SafeRes = FMath::Clamp(Config.Resolution, 128, 1024);
+		FCaptureSession Session(World, SafeRes);
+		TArray<UPrimitiveComponent*> SessionComps;
+		SessionComps.Add(BodyComponent);
+		SessionComps.AddUnique(GarmentComponent);
+		if (IsValid(CompanionFaceComp)) SessionComps.AddUnique(CompanionFaceComp);
+		if (IsValid(OptionalCinchBeltComponent)) SessionComps.AddUnique(OptionalCinchBeltComponent);
+		Session.PrepareFrameForComponents(SessionComps);
+
+		// Derive character-intrinsic World axes (Up, Left, Fwd) from skeleton landmarks
+		FVector UpAxis = BodyComponent->GetComponentTransform().GetUnitAxis(EAxis::Z).GetSafeNormal();
+		FVector LeftAxis = BodyComponent->GetComponentTransform().GetUnitAxis(EAxis::X).GetSafeNormal();
+		FVector FwdAxis = BodyComponent->GetComponentTransform().GetUnitAxis(EAxis::Y).GetSafeNormal();
+		if (UpAxis.IsNearlyZero()) UpAxis = FVector::UpVector;
+		if (LeftAxis.IsNearlyZero()) LeftAxis = FVector::ForwardVector;
+		if (FwdAxis.IsNearlyZero()) FwdAxis = FVector::RightVector;
+		FVector WorldOrigin = BodyComponent->GetComponentLocation();
+
+		if (BodySkinned)
+		{
+			FHumanoidSkeletonLandmarks LM;
+			ResolveHumanoidSkeletonLandmarks(BodySkinned, LM, true);
+			if (LM.bHasPelvis)
+			{
+				WorldOrigin = LM.PelvisLoc;
+			}
+			if (LM.bHasPelvis && (LM.bHasNeck || LM.bHasSpineTop))
+			{
+				const FVector TopPt = LM.bHasNeck ? LM.NeckLoc : LM.SpineTopLoc;
+				const FVector CandUp = (TopPt - LM.PelvisLoc).GetSafeNormal();
+				if (!CandUp.IsNearlyZero()) UpAxis = CandUp;
+			}
+			if (LM.bHasClavicles || LM.bHasUpperArms)
+			{
+				const FVector RawLeft = LM.bHasClavicles ? (LM.ClavicleLLoc - LM.ClavicleRLoc) : (LM.UpperArmLLoc - LM.UpperArmRLoc);
+				const FVector OrthoLeft = (RawLeft - UpAxis * FVector::DotProduct(RawLeft, UpAxis)).GetSafeNormal();
+				if (!OrthoLeft.IsNearlyZero())
+				{
+					LeftAxis = OrthoLeft;
+					const FVector CandFwd = FVector::CrossProduct(UpAxis, LeftAxis).GetSafeNormal();
+					if (!CandFwd.IsNearlyZero()) FwdAxis = CandFwd;
+				}
+			}
+		}
+
+		const FBox CombinedBounds = BodyComponent->Bounds.GetBox() + GarmentComponent->Bounds.GetBox();
+		const FVector BoundsCenter = CombinedBounds.IsValid ? CombinedBounds.GetCenter() : GarmentComponent->GetComponentLocation();
+		const double BoundsRadius = CombinedBounds.IsValid ? FMath::Max(CombinedBounds.GetExtent().Size(), 25.0) : 95.0;
+		const FVector ObliqueViewDir = (FwdAxis * 0.93 + LeftAxis * 0.36).GetSafeNormal();
+		const double CamDistCm = FMath::Max(BoundsRadius * 2.35, 65.0);
+		const FVector CamLoc = BoundsCenter + ObliqueViewDir * CamDistCm + UpAxis * (BoundsRadius * 0.08);
+		const FRotator CamRot = (BoundsCenter - CamLoc).Rotation();
+		constexpr float CamFovDeg = 36.0f;
+
+		FAovFrame Aov;
+		if (Session.HasHardwareRhi())
+		{
+			Session.CaptureAovFrame(SessionComps, CamLoc, CamRot, /*bOrthographic=*/false, CamFovDeg, /*bCaptureBaseColor=*/true, /*bCaptureHdrColor=*/true, Aov);
+		}
+		BodyComponent = WeakBodyPrim.Get();
+		GarmentComponent = WeakGarmentPrim.Get();
+		OptionalCinchBeltComponent = WeakBeltPrim.Get();
+		CompanionFaceComp = WeakCompanionFace.Get();
+		BodySkinned = Cast<USkinnedMeshComponent>(BodyComponent);
+		if (!IsValid(BodyComponent) || !IsValid(GarmentComponent))
+		{
+			Report.bSuccess = false;
+			Report.bPassed = false;
+			Report.FailureCode = TEXT("DRAPE_COMPONENT_DESTROYED");
+			Report.FailureCodes.Add(TEXT("DRAPE_COMPONENT_DESTROYED"));
+			Report.SummaryLog = TEXT("[AgentDataOptics — Drape] Failed: BodyComponent or GarmentComponent became invalid during CaptureAovFrame.");
+			return Report;
+		}
+
+		const FActualGpuMeshReadbackData* BodyGpu = Session.GetOrReadGeometry(BodyComponent);
+		const FActualGpuMeshReadbackData* GarmentGpu = Session.GetOrReadGeometry(GarmentComponent);
+		const FActualGpuMeshReadbackData* FaceGpu = IsValid(CompanionFaceComp) ? Session.GetOrReadGeometry(CompanionFaceComp) : nullptr;
+		const FActualGpuMeshReadbackData* BeltGpu = IsValid(OptionalCinchBeltComponent) ? Session.GetOrReadGeometry(OptionalCinchBeltComponent) : nullptr;
+
+		if (!BodyGpu || !GarmentGpu || BodyGpu->WorldPositions.Num() < 8 || GarmentGpu->WorldPositions.Num() < 8)
+		{
+			Report.bSuccess = false;
+			Report.bPassed = false;
+			Report.FailureCode = TEXT("DRAPE_INVALID_INPUT");
+			Report.FailureCodes.Add(TEXT("DRAPE_INVALID_INPUT"));
+			Report.SummaryLog = TEXT("[AgentDataOptics — Drape] Failed: unable to read valid Body or Garment GPU/world vertex buffers.");
+			return Report;
+		}
+
+		if (!Session.HasHardwareRhi() && !Config.OptionalDiagnosticStripPngPath.IsEmpty())
+		{
+			TArray<const FActualGpuMeshReadbackData*> SoftMeshes = { BodyGpu, GarmentGpu };
+			if (FaceGpu) SoftMeshes.Add(FaceGpu);
+			if (BeltGpu) SoftMeshes.Add(BeltGpu);
+			FCaptureSession::SoftwareRasterizeAovFrame(SoftMeshes, CamLoc, CamRot, /*bOrthographic=*/false, CamFovDeg, SafeRes, Aov);
+		}
+
+		Report.bSuccess = true;
+		Report.bUsedHardwareRhi = Session.HasHardwareRhi() && GarmentGpu->bReadFromGpuVram;
+
+		auto IsValidVert = [](const FActualGpuMeshReadbackData& G, int32 v) -> bool
+		{
+			if (!G.WorldPositions.IsValidIndex(v)) return false;
+			if (G.ValidSectionVertexMask.IsValidIndex(v) && !G.ValidSectionVertexMask[v]) return false;
+			const FVector& P = G.WorldPositions[v];
+			return FMath::IsFinite(P.X) && FMath::IsFinite(P.Y) && FMath::IsFinite(P.Z) && P.GetAbsMax() < 1.0e7;
+		};
+
+		double BodyMinElev = 1.0e18, BodyMaxElev = -1.0e18;
+		double BodyMaxAbsLat = 8.0, BodyMaxAbsFwd = 8.0;
+		for (int32 bv = 0; bv < BodyGpu->WorldPositions.Num(); ++bv)
+		{
+			if (!IsValidVert(*BodyGpu, bv)) continue;
+			const FVector Rel = BodyGpu->WorldPositions[bv] - WorldOrigin;
+			const double Lat = FVector::DotProduct(Rel, LeftAxis);
+			const double Fwd = FVector::DotProduct(Rel, FwdAxis);
+			const double Elev = FVector::DotProduct(Rel, UpAxis);
+			BodyMinElev = FMath::Min(BodyMinElev, Elev);
+			BodyMaxElev = FMath::Max(BodyMaxElev, Elev);
+			BodyMaxAbsLat = FMath::Max(BodyMaxAbsLat, FMath::Abs(Lat));
+			BodyMaxAbsFwd = FMath::Max(BodyMaxAbsFwd, FMath::Abs(Fwd));
+		}
+		if (FaceGpu)
+		{
+			for (int32 fv = 0; fv < FaceGpu->WorldPositions.Num(); ++fv)
+			{
+				if (!IsValidVert(*FaceGpu, fv)) continue;
+				const double Elev = FVector::DotProduct(FaceGpu->WorldPositions[fv] - WorldOrigin, UpAxis);
+				BodyMaxElev = FMath::Max(BodyMaxElev, Elev);
+			}
+		}
+		if (BodyMinElev > BodyMaxElev)
+		{
+			BodyMinElev = -80.0;
+			BodyMaxElev = 80.0;
+		}
+		const double BodySpanCm = FMath::Max(BodyMaxElev - BodyMinElev, 20.0);
+
+		double GarmentMinElev = 1.0e18, GarmentMaxElev = -1.0e18;
+		double GarmentMaxAbsLat = BodyMaxAbsLat, GarmentMaxAbsFwd = BodyMaxAbsFwd;
+		for (int32 gv = 0; gv < GarmentGpu->WorldPositions.Num(); ++gv)
+		{
+			if (!IsValidVert(*GarmentGpu, gv)) continue;
+			const FVector Rel = GarmentGpu->WorldPositions[gv] - WorldOrigin;
+			const double Lat = FVector::DotProduct(Rel, LeftAxis);
+			const double Fwd = FVector::DotProduct(Rel, FwdAxis);
+			const double Elev = FVector::DotProduct(Rel, UpAxis);
+			GarmentMinElev = FMath::Min(GarmentMinElev, Elev);
+			GarmentMaxElev = FMath::Max(GarmentMaxElev, Elev);
+			GarmentMaxAbsLat = FMath::Max(GarmentMaxAbsLat, FMath::Abs(Lat));
+			GarmentMaxAbsFwd = FMath::Max(GarmentMaxAbsFwd, FMath::Abs(Fwd));
+		}
+
+		// Auto-locate peak anterior chest projection across [0.58..0.85] of BodySpanCm
+		double BustElev = BodyMinElev + 0.72 * BodySpanCm;
+		double BustMoundSepHalf = FMath::Clamp(BodyMaxAbsLat * 0.32, 5.5, 13.5);
+		const double BustLowerRadiusCm = FMath::Clamp(BodySpanCm * 0.032, 3.2, 6.5);
+		{
+			const double ChestBandLo = BodyMinElev + 0.58 * BodySpanCm;
+			const double ChestBandHi = BodyMinElev + 0.85 * BodySpanCm;
+			double BestChestFwd = -1.0e18;
+			for (int32 bv = 0; bv < BodyGpu->WorldPositions.Num(); ++bv)
+			{
+				if (!IsValidVert(*BodyGpu, bv)) continue;
+				const FVector Rel = BodyGpu->WorldPositions[bv] - WorldOrigin;
+				const double Elev = FVector::DotProduct(Rel, UpAxis);
+				if (Elev < ChestBandLo || Elev > ChestBandHi) continue;
+				const double Lat = FVector::DotProduct(Rel, LeftAxis);
+				const double Fwd = FVector::DotProduct(Rel, FwdAxis);
+				if (FMath::Abs(Lat) >= 2.0 && FMath::Abs(Lat) <= BodyMaxAbsLat * 0.75 && Fwd > BestChestFwd)
+				{
+					BestChestFwd = Fwd;
+					BustElev = Elev;
+					BustMoundSepHalf = FMath::Max(FMath::Abs(Lat), 4.5);
+				}
+			}
+		}
+
+		// Detect open-front coats/vests (zero anterior midline triangles spanning Lat == 0 across chest/waist)
+		// and bifurcated trousers (left/right leg vertices present at mid-thigh with zero central bridge triangles).
+		double MidThighElev = BodyMinElev + 0.36 * BodySpanCm;
+		double ThighHalfSepCm = FMath::Clamp(BodyMaxAbsLat * 0.42, 6.5, 14.0);
+		FVector ThighLeftCenter = WorldOrigin + LeftAxis * ThighHalfSepCm - UpAxis * (0.14 * BodySpanCm);
+		FVector ThighRightCenter = WorldOrigin - LeftAxis * ThighHalfSepCm - UpAxis * (0.14 * BodySpanCm);
+		if (BodySkinned)
+		{
+			FVector HipL = FVector::ZeroVector, HipR = FVector::ZeroVector, KneeL = FVector::ZeroVector, KneeR = FVector::ZeroVector;
+			const bool bGotHipL = TryGetValidBoneWorldLocation(BodySkinned, TEXT("thigh_l"), HipL, true) ||
+				TryGetValidBoneWorldLocation(BodySkinned, TEXT("LeftUpLeg"), HipL, true);
+			const bool bGotHipR = TryGetValidBoneWorldLocation(BodySkinned, TEXT("thigh_r"), HipR, true) ||
+				TryGetValidBoneWorldLocation(BodySkinned, TEXT("RightUpLeg"), HipR, true);
+			const bool bGotKneeL = TryGetValidBoneWorldLocation(BodySkinned, TEXT("calf_l"), KneeL, true) ||
+				TryGetValidBoneWorldLocation(BodySkinned, TEXT("LeftLeg"), KneeL, true);
+			const bool bGotKneeR = TryGetValidBoneWorldLocation(BodySkinned, TEXT("calf_r"), KneeR, true) ||
+				TryGetValidBoneWorldLocation(BodySkinned, TEXT("RightLeg"), KneeR, true);
+			if (bGotHipL && bGotHipR && bGotKneeL && bGotKneeR)
+			{
+				ThighLeftCenter = FMath::Lerp(HipL, KneeL, 0.46f);
+				ThighRightCenter = FMath::Lerp(HipR, KneeR, 0.46f);
+				MidThighElev = 0.5 * (FVector::DotProduct(ThighLeftCenter - WorldOrigin, UpAxis) + FVector::DotProduct(ThighRightCenter - WorldOrigin, UpAxis));
+				ThighHalfSepCm = FMath::Max(0.5 * FMath::Abs(FVector::DotProduct(ThighLeftCenter - ThighRightCenter, LeftAxis)), 5.5);
+			}
+		}
+
+		{
+			int32 ChestMidCrossingTris = 0;
+			int32 ChestSideAnteriorTris = 0;
+			int32 ThighCentralCurtainTris = 0;
+			int32 ThighLateralLegTris = 0;
+			for (int32 t = 0; t + 2 < GarmentGpu->Indices.Num(); t += 3)
+			{
+				const int32 I0 = static_cast<int32>(GarmentGpu->Indices[t]);
+				const int32 I1 = static_cast<int32>(GarmentGpu->Indices[t + 1]);
+				const int32 I2 = static_cast<int32>(GarmentGpu->Indices[t + 2]);
+				if (!IsValidVert(*GarmentGpu, I0) || !IsValidVert(*GarmentGpu, I1) || !IsValidVert(*GarmentGpu, I2)) continue;
+				const FVector R0 = GarmentGpu->WorldPositions[I0] - WorldOrigin;
+				const FVector R1 = GarmentGpu->WorldPositions[I1] - WorldOrigin;
+				const FVector R2 = GarmentGpu->WorldPositions[I2] - WorldOrigin;
+				const FVector Cent = (R0 + R1 + R2) / 3.0;
+				const double Elev = FVector::DotProduct(Cent, UpAxis);
+				const double Fwd = FVector::DotProduct(Cent, FwdAxis);
+				const double L0 = FVector::DotProduct(R0, LeftAxis);
+				const double L1 = FVector::DotProduct(R1, LeftAxis);
+				const double L2 = FVector::DotProduct(R2, LeftAxis);
+				const double MinL = FMath::Min3(L0, L1, L2);
+				const double MaxL = FMath::Max3(L0, L1, L2);
+				if (FMath::Abs(Elev - BustElev) <= 6.0 && Fwd > 0.5)
+				{
+					if (FMath::Abs(FVector::DotProduct(Cent, LeftAxis)) >= BustMoundSepHalf * 0.45) ++ChestSideAnteriorTris;
+					if (MinL <= 0.8 && MaxL >= -0.8 && (MaxL - MinL) <= BustMoundSepHalf * 1.4) ++ChestMidCrossingTris;
+				}
+				if (FMath::Abs(Elev - MidThighElev) <= 4.5)
+				{
+					const double CentAbsLat = FMath::Abs(FVector::DotProduct(Cent, LeftAxis));
+					if (CentAbsLat >= ThighHalfSepCm * 0.45) ++ThighLateralLegTris;
+					if (CentAbsLat <= ThighHalfSepCm * 0.22 && FMath::Abs(Fwd) >= ThighHalfSepCm * 0.30) ++ThighCentralCurtainTris;
+				}
+			}
+			Report.bDetectedOpenVerticalFront = (ChestSideAnteriorTris >= 8 && ChestMidCrossingTris == 0);
+			Report.bDetectedBifurcatedLowerGarment = (ThighLateralLegTris >= 16 && ThighCentralCurtainTris == 0);
+		}
+
+		// 1. Two-Sided Woven Sternum Bridge (Vacuum Cleft < MinExpected AND Outward Convex Bow > MaxAllowed)
+		const double BustSlabHalfCm = FMath::Clamp(BodySpanCm * 0.024, 1.8, 3.8);
+		TArray<float> BodySternumFwds, BodyLeftMoundFwds, BodyRightMoundFwds;
+		for (int32 bv = 0; bv < BodyGpu->WorldPositions.Num(); ++bv)
+		{
+			if (!IsValidVert(*BodyGpu, bv)) continue;
+			if (BodyGpu->WorldNormals.IsValidIndex(bv) && FVector::DotProduct(BodyGpu->WorldNormals[bv], FwdAxis) < 0.05) continue;
+			const FVector Rel = BodyGpu->WorldPositions[bv] - WorldOrigin;
+			const double Elev = FVector::DotProduct(Rel, UpAxis);
+			if (FMath::Abs(Elev - BustElev) > BustSlabHalfCm) continue;
+			const double Lat = FVector::DotProduct(Rel, LeftAxis);
+			const float Fwd = static_cast<float>(FVector::DotProduct(Rel, FwdAxis));
+			if (FMath::Abs(Lat) <= BustMoundSepHalf * 0.30) BodySternumFwds.Add(Fwd);
+			else if (Lat >= BustMoundSepHalf * 0.55 && Lat <= BustMoundSepHalf * 1.45) BodyLeftMoundFwds.Add(Fwd);
+			else if (Lat <= -BustMoundSepHalf * 0.55 && Lat >= -BustMoundSepHalf * 1.45) BodyRightMoundFwds.Add(Fwd);
+		}
+
+		DrapeAndLayeringInternal::FDrapeCrossSectionVizData Viz;
+		Viz.WorldOrigin = WorldOrigin;
+		Viz.LeftAxis = LeftAxis;
+		Viz.FwdAxis = FwdAxis;
+		Viz.UpAxis = UpAxis;
+		Viz.BodyMinElev = BodyMinElev;
+		Viz.BodyMaxElev = BodyMaxElev;
+		Viz.BustSliceElev = BustElev;
+		Viz.MidThighSliceElev = MidThighElev;
+		Viz.HalfSpanLatCm = FMath::Min(GarmentMaxAbsLat, BodyMaxAbsLat * 1.65);
+		Viz.HalfSpanFwdCm = FMath::Min(GarmentMaxAbsFwd, FMath::Max(BodyMaxAbsFwd * 1.85, 16.0));
+
+		bool bFailedWovenSternumCleft = false;
+		bool bFailedSternumOutwardBow = false;
+		if (BodyLeftMoundFwds.Num() >= 2 && BodyRightMoundFwds.Num() >= 2)
+		{
+			const float BodyPeakL = DrapeAndLayeringInternal::EvaluateSortedPercentile(BodyLeftMoundFwds, 0.92f);
+			const float BodyPeakR = DrapeAndLayeringInternal::EvaluateSortedPercentile(BodyRightMoundFwds, 0.92f);
+			const float BodySternumFwd = (BodySternumFwds.Num() > 0)
+				? DrapeAndLayeringInternal::EvaluateSortedPercentile(BodySternumFwds, 0.70f)
+				: (0.5f * (BodyPeakL + BodyPeakR) - 2.5f);
+			const float BodyValleyDepthCm = 0.5f * (BodyPeakL + BodyPeakR) - BodySternumFwd;
+
+			TArray<float> ClothCenterFwds, ClothLeftFwds, ClothRightFwds;
+			TArray<float> ClothUpperBridgeFwds, ClothMidBridgeFwds, ClothLowerBridgeFwds;
+			for (int32 gv = 0; gv < GarmentGpu->WorldPositions.Num(); ++gv)
+			{
+				if (!IsValidVert(*GarmentGpu, gv)) continue;
+				if (GarmentGpu->WorldNormals.IsValidIndex(gv) && FVector::DotProduct(GarmentGpu->WorldNormals[gv], FwdAxis) < 0.05) continue;
+				const FVector Rel = GarmentGpu->WorldPositions[gv] - WorldOrigin;
+				const double Elev = FVector::DotProduct(Rel, UpAxis);
+				const double Lat = FVector::DotProduct(Rel, LeftAxis);
+				const float Fwd = static_cast<float>(FVector::DotProduct(Rel, FwdAxis));
+				if (Fwd < BodySternumFwd - 2.0f) continue;
+
+				if (FMath::Abs(Lat) <= BustMoundSepHalf * 0.32)
+				{
+					const double DE = Elev - BustElev;
+					if (FMath::Abs(DE) <= BustSlabHalfCm) ClothCenterFwds.Add(Fwd);
+					if (DE >= BustSlabHalfCm * 0.45 && DE <= BustSlabHalfCm * 1.45) ClothUpperBridgeFwds.Add(Fwd);
+					else if (FMath::Abs(DE) <= BustSlabHalfCm * 0.45) ClothMidBridgeFwds.Add(Fwd);
+					else if (DE <= -BustSlabHalfCm * 0.45 && DE >= -BustSlabHalfCm * 1.45) ClothLowerBridgeFwds.Add(Fwd);
+				}
+				if (FMath::Abs(Elev - BustElev) <= BustSlabHalfCm)
+				{
+					if (Lat >= BustMoundSepHalf * 0.55 && Lat <= BustMoundSepHalf * 1.45) ClothLeftFwds.Add(Fwd);
+					else if (Lat <= -BustMoundSepHalf * 0.55 && Lat >= -BustMoundSepHalf * 1.45) ClothRightFwds.Add(Fwd);
+				}
+			}
+
+			if (BodyValleyDepthCm >= 1.10f && ClothCenterFwds.Num() >= 2 && ClothLeftFwds.Num() >= 2 && ClothRightFwds.Num() >= 2)
+			{
+				const float ClothCrestL = DrapeAndLayeringInternal::EvaluateSortedPercentile(ClothLeftFwds, 0.90f);
+				const float ClothCrestR = DrapeAndLayeringInternal::EvaluateSortedPercentile(ClothRightFwds, 0.90f);
+				const float CrestChordFwd = 0.5f * (ClothCrestL + ClothCrestR);
+				const float ClothCenterFwd = DrapeAndLayeringInternal::EvaluateSortedPercentile(ClothCenterFwds, 0.55f);
+				const float ClothCenterP90Fwd = DrapeAndLayeringInternal::EvaluateSortedPercentile(ClothCenterFwds, 0.90f);
+				const float Denom = FMath::Max(CrestChordFwd - BodySternumFwd, 0.60f);
+				Report.SternumBridgeSpanRatio = FMath::Clamp((ClothCenterFwd - BodySternumFwd) / Denom, 0.0f, 1.60f);
+				Report.SternumBridgeOutwardBowMm = FMath::Max(0.0f, (ClothCenterP90Fwd - CrestChordFwd) * 10.0f);
+
+				if (ClothUpperBridgeFwds.Num() >= 1 && ClothMidBridgeFwds.Num() >= 1 && ClothLowerBridgeFwds.Num() >= 1)
+				{
+					const float UpF = DrapeAndLayeringInternal::EvaluateSortedPercentile(ClothUpperBridgeFwds, 0.75f);
+					const float MidF = DrapeAndLayeringInternal::EvaluateSortedPercentile(ClothMidBridgeFwds, 0.75f);
+					const float LoF = DrapeAndLayeringInternal::EvaluateSortedPercentile(ClothLowerBridgeFwds, 0.75f);
+					Report.SternumBridgeMidSaddleMm = FMath::Max(0.0f, (0.5f * (UpF + LoF) - MidF) * 10.0f);
+				}
+
+				Viz.bHasBustSlice = true;
+				Viz.BustChordLeftLat = BustMoundSepHalf;
+				Viz.BustChordLeftFwd = ClothCrestL;
+				Viz.BustChordRightLat = -BustMoundSepHalf;
+				Viz.BustChordRightFwd = ClothCrestR;
+
+				if (!Report.bDetectedOpenVerticalFront)
+				{
+					if (Config.MinExpectedWovenSternumBridgeRatio > 0.0f &&
+						Report.SternumBridgeSpanRatio < Config.MinExpectedWovenSternumBridgeRatio)
+					{
+						bFailedWovenSternumCleft = true;
+					}
+					if (Config.MaxAllowedSternumBridgeSpanRatio > 0.0f &&
+						(Report.SternumBridgeSpanRatio > Config.MaxAllowedSternumBridgeSpanRatio ||
+						 (Config.MaxAllowedSternumBridgeOutwardBowMm > 0.0f &&
+						  Report.SternumBridgeOutwardBowMm > Config.MaxAllowedSternumBridgeOutwardBowMm &&
+						  Report.SternumBridgeSpanRatio > 1.02f)))
+					{
+						bFailedSternumOutwardBow = true;
+					}
+				}
+			}
+		}
+
+		// 2. Underbust Drape-Lip Departure Angle
+		const double DrapeLipElev = BustElev - BustLowerRadiusCm * 0.55;
+		Viz.LipOrCinchSliceElev = DrapeLipElev - 3.0;
+		bool bFailedUnderbustShrinkWrap = false;
+		if (GarmentMaxElev >= BustElev && GarmentMinElev <= DrapeLipElev - 8.0)
+		{
+			TArray<float> LipUpperFwds, LipLowerFwds;
+			double UpperElevSum = 0.0, LowerElevSum = 0.0;
+			for (int32 gv = 0; gv < GarmentGpu->WorldPositions.Num(); ++gv)
+			{
+				if (!IsValidVert(*GarmentGpu, gv)) continue;
+				if (GarmentGpu->WorldNormals.IsValidIndex(gv) && FVector::DotProduct(GarmentGpu->WorldNormals[gv], FwdAxis) < 0.10) continue;
+				const FVector Rel = GarmentGpu->WorldPositions[gv] - WorldOrigin;
+				const double Lat = FVector::DotProduct(Rel, LeftAxis);
+				if (FMath::Abs(Lat) > BustMoundSepHalf * 1.25) continue;
+				const double Elev = FVector::DotProduct(Rel, UpAxis);
+				const float Fwd = static_cast<float>(FVector::DotProduct(Rel, FwdAxis));
+				if (Fwd <= 0.0f) continue;
+				if (Elev >= DrapeLipElev - 1.5 && Elev <= DrapeLipElev + 0.8)
+				{
+					LipUpperFwds.Add(Fwd);
+					UpperElevSum += Elev;
+				}
+				else if (Elev >= DrapeLipElev - 6.8 && Elev <= DrapeLipElev - 4.0)
+				{
+					LipLowerFwds.Add(Fwd);
+					LowerElevSum += Elev;
+				}
+			}
+			if (LipUpperFwds.Num() >= 4 && LipLowerFwds.Num() >= 4)
+			{
+				const double MeanUpperE = UpperElevSum / static_cast<double>(LipUpperFwds.Num());
+				const double MeanLowerE = LowerElevSum / static_cast<double>(LipLowerFwds.Num());
+				const float UpperP85 = DrapeAndLayeringInternal::EvaluateSortedPercentile(LipUpperFwds, 0.85f);
+				const float LowerP85 = DrapeAndLayeringInternal::EvaluateSortedPercentile(LipLowerFwds, 0.85f);
+				const double DropZ = FMath::Max(MeanUpperE - MeanLowerE, 3.0);
+				const double InwardTuckCm = FMath::Max(0.0, static_cast<double>(UpperP85 - LowerP85));
+				Report.UnderbustLipDepartureDeg = static_cast<float>(FMath::RadiansToDegrees(FMath::Atan2(InwardTuckCm, DropZ)));
+
+				if (OptionalCinchBeltComponent == nullptr && !Report.bDetectedOpenVerticalFront &&
+					Config.MaxAllowedUnbeltedLipDepartureDeg > 0.0f &&
+					Report.UnderbustLipDepartureDeg > Config.MaxAllowedUnbeltedLipDepartureDeg)
+				{
+					bFailedUnderbustShrinkWrap = true;
+				}
+			}
+		}
+
+		// 3. Inter-Thigh Inward Curtain Concavity & 4. Gore-Flute Convexity
+		bool bFailedInterThighSuction = false;
+		if (!Report.bDetectedBifurcatedLowerGarment && GarmentMinElev <= MidThighElev - 4.0 && GarmentMaxElev >= MidThighElev + 6.0)
+		{
+			const double ThighSlabHalfCm = FMath::Clamp(BodySpanCm * 0.032, 2.4, 5.5);
+			const double LatL = FVector::DotProduct(ThighLeftCenter - WorldOrigin, LeftAxis);
+			const double LatR = FVector::DotProduct(ThighRightCenter - WorldOrigin, LeftAxis);
+			const double MidCanyonCenterLat = 0.5 * (LatL + LatR);
+			const double MidCanyonHalfLat = FMath::Max(ThighHalfSepCm * 0.48, 3.2);
+			constexpr double ColWidthCm = 1.6;
+			const double MinColLat = FMath::Min(LatR, LatL) - 3.2;
+			const double MaxColLat = FMath::Max(LatR, LatL) + 3.2;
+			const int32 NumLatCols = FMath::Max(5, FMath::CeilToInt((MaxColLat - MinColLat) / ColWidthCm));
+
+			TArray<TArray<float>> FrontColFwds, RearColFwds;
+			FrontColFwds.SetNum(NumLatCols);
+			RearColFwds.SetNum(NumLatCols);
+
+			constexpr int32 NumAzBins = 36;
+			TArray<float> AzBinMaxRad;
+			AzBinMaxRad.Init(-1.0f, NumAzBins);
+			FVector2D SliceCentroid(0.0, 0.0);
+			int32 SliceCount = 0;
+			TArray<FVector2D> AllPlanarSlicePts;
+
+			for (int32 gv = 0; gv < GarmentGpu->WorldPositions.Num(); ++gv)
+			{
+				if (!IsValidVert(*GarmentGpu, gv)) continue;
+				const FVector Rel = GarmentGpu->WorldPositions[gv] - WorldOrigin;
+				const double Elev = FVector::DotProduct(Rel, UpAxis);
+				if (FMath::Abs(Elev - MidThighElev) > ThighSlabHalfCm) continue;
+
+				const double Lat = FVector::DotProduct(Rel, LeftAxis);
+				const double Fwd = FVector::DotProduct(Rel, FwdAxis);
+				const double NormFwd = GarmentGpu->WorldNormals.IsValidIndex(gv)
+					? FVector::DotProduct(GarmentGpu->WorldNormals[gv], FwdAxis)
+					: (Fwd >= 0.0 ? 1.0 : -1.0);
+
+				AllPlanarSlicePts.Add(FVector2D(Lat, Fwd));
+				SliceCentroid += FVector2D(Lat, Fwd);
+				++SliceCount;
+
+				if (Lat >= MinColLat && Lat <= MaxColLat)
+				{
+					const int32 CIdx = FMath::Clamp(FMath::FloorToInt((Lat - MinColLat) / ColWidthCm), 0, NumLatCols - 1);
+					if (Fwd >= 0.0 && NormFwd >= 0.18) FrontColFwds[CIdx].Add(static_cast<float>(Fwd));
+					else if (Fwd < 0.0 && NormFwd <= -0.18) RearColFwds[CIdx].Add(static_cast<float>(Fwd));
+				}
+			}
+
+			bool bMeasuredAnyCurtain = false;
+			float WorstConcavityMm = 0.0f;
+			const double SagittalThighSplitCm = FMath::Abs(FVector::DotProduct(ThighLeftCenter - ThighRightCenter, FwdAxis));
+			const float FrontCoplanarWeight = FMath::Lerp(1.0f, 0.28f, static_cast<float>(FMath::SmoothStep(8.0, 22.0, SagittalThighSplitCm)));
+			const double ThighCrestHalfWindow = FMath::Max(2.2, ThighHalfSepCm * 0.26);
+
+			{
+				TArray<float> LeftColEnv, RightColEnv;
+				struct FColSample { double Lat; double Fwd; };
+				TArray<FColSample> InteriorCols;
+				for (int32 c = 0; c < NumLatCols; ++c)
+				{
+					if (FrontColFwds[c].Num() < 1) continue;
+					const double ColLat = MinColLat + (static_cast<double>(c) + 0.5) * ColWidthCm;
+					const float ColOuterFwd = DrapeAndLayeringInternal::EvaluateSortedPercentile(FrontColFwds[c], 0.75f);
+					if (FMath::Abs(ColLat - LatL) <= ThighCrestHalfWindow) LeftColEnv.Add(ColOuterFwd);
+					if (FMath::Abs(ColLat - LatR) <= ThighCrestHalfWindow) RightColEnv.Add(ColOuterFwd);
+					if (FMath::Abs(ColLat - MidCanyonCenterLat) <= MidCanyonHalfLat) InteriorCols.Add({ ColLat, static_cast<double>(ColOuterFwd) });
+				}
+				if (LeftColEnv.Num() >= 1 && RightColEnv.Num() >= 1 && InteriorCols.Num() >= 1)
+				{
+					const double CrestFwdL = DrapeAndLayeringInternal::EvaluateSortedPercentile(LeftColEnv, 0.55f);
+					const double CrestFwdR = DrapeAndLayeringInternal::EvaluateSortedPercentile(RightColEnv, 0.55f);
+					Viz.ThighChordLeftLat = LatL;
+					Viz.ThighChordLeftFwd = CrestFwdL;
+					Viz.ThighChordRightLat = LatR;
+					Viz.ThighChordRightFwd = CrestFwdR;
+
+					for (const FColSample& CS : InteriorCols)
+					{
+						const double LatSpan = LatL - LatR;
+						const double Alpha = (FMath::Abs(LatSpan) > 1.0e-3) ? FMath::Clamp((CS.Lat - LatR) / LatSpan, 0.0, 1.0) : 0.5;
+						const double ChordFwd = FMath::Lerp(CrestFwdR, CrestFwdL, Alpha);
+						WorstConcavityMm = FMath::Max(WorstConcavityMm, static_cast<float>((ChordFwd - CS.Fwd) * 10.0) * FrontCoplanarWeight);
+					}
+					bMeasuredAnyCurtain = true;
+				}
+			}
+
+			const float RearCoplanarWeight = static_cast<float>(1.0 - FMath::SmoothStep(6.0, 14.0, SagittalThighSplitCm));
+			if (!Report.bDetectedOpenVerticalFront && RearCoplanarWeight > 0.02f)
+			{
+				TArray<float> RearLeftEnv, RearRightEnv;
+				struct FColSample { double Lat; double Fwd; };
+				TArray<FColSample> RearInteriorCols;
+				for (int32 c = 0; c < NumLatCols; ++c)
+				{
+					if (RearColFwds[c].Num() < 1) continue;
+					const double ColLat = MinColLat + (static_cast<double>(c) + 0.5) * ColWidthCm;
+					const float ColOuterFwd = DrapeAndLayeringInternal::EvaluateSortedPercentile(RearColFwds[c], 0.25f);
+					if (FMath::Abs(ColLat - LatL) <= ThighCrestHalfWindow) RearLeftEnv.Add(ColOuterFwd);
+					if (FMath::Abs(ColLat - LatR) <= ThighCrestHalfWindow) RearRightEnv.Add(ColOuterFwd);
+					if (FMath::Abs(ColLat - MidCanyonCenterLat) <= MidCanyonHalfLat) RearInteriorCols.Add({ ColLat, static_cast<double>(ColOuterFwd) });
+				}
+				if (RearLeftEnv.Num() >= 1 && RearRightEnv.Num() >= 1 && RearInteriorCols.Num() >= 1)
+				{
+					const double RearCrestL = DrapeAndLayeringInternal::EvaluateSortedPercentile(RearLeftEnv, 0.45f);
+					const double RearCrestR = DrapeAndLayeringInternal::EvaluateSortedPercentile(RearRightEnv, 0.45f);
+					for (const FColSample& CS : RearInteriorCols)
+					{
+						const double LatSpan = LatL - LatR;
+						const double Alpha = (FMath::Abs(LatSpan) > 1.0e-3) ? FMath::Clamp((CS.Lat - LatR) / LatSpan, 0.0, 1.0) : 0.5;
+						const double RearChord = FMath::Lerp(RearCrestR, RearCrestL, Alpha);
+						WorstConcavityMm = FMath::Max(WorstConcavityMm, static_cast<float>((CS.Fwd - RearChord) * 10.0) * RearCoplanarWeight);
+					}
+					bMeasuredAnyCurtain = true;
+				}
+			}
+
+			if (bMeasuredAnyCurtain)
+			{
+				Report.InterThighInwardConcavityMm = WorstConcavityMm;
+				if (Config.MaxAllowedInterThighConcavityMm > 0.0f &&
+					Report.InterThighInwardConcavityMm > Config.MaxAllowedInterThighConcavityMm)
+				{
+					bFailedInterThighSuction = true;
+				}
+			}
+
+			if (SliceCount >= 16)
+			{
+				SliceCentroid /= static_cast<double>(SliceCount);
+				for (const FVector2D& P2 : AllPlanarSlicePts)
+				{
+					const FVector2D D = P2 - SliceCentroid;
+					const float R = static_cast<float>(D.Size());
+					if (R < 1.0f) continue;
+					double Ang = FMath::Atan2(D.Y, D.X);
+					if (Ang < 0.0) Ang += 2.0 * PI;
+					const int32 Bin = FMath::Clamp(FMath::FloorToInt((Ang / (2.0 * PI)) * NumAzBins), 0, NumAzBins - 1);
+					AzBinMaxRad[Bin] = FMath::Max(AzBinMaxRad[Bin], R);
+				}
+				int32 ValidBins = 0;
+				float MaxInwardRelativeCusp = 0.0f;
+				float SumConvexScore = 0.0f;
+				for (int32 b = 0; b < NumAzBins; ++b)
+				{
+					const float RCur = AzBinMaxRad[b];
+					const float RPrev = AzBinMaxRad[(b + NumAzBins - 2) % NumAzBins];
+					const float RNext = AzBinMaxRad[(b + 2) % NumAzBins];
+					if (RCur <= 0.0f || RPrev <= 0.0f || RNext <= 0.0f) continue;
+					const float ChordR = 0.5f * (RPrev + RNext);
+					const float RelDip = FMath::Max(0.0f, (ChordR - RCur) / FMath::Max(ChordR, 2.0f));
+					MaxInwardRelativeCusp = FMath::Max(MaxInwardRelativeCusp, RelDip);
+					SumConvexScore += (1.0f - FMath::SmoothStep(0.02f, 0.16f, RelDip));
+					++ValidBins;
+				}
+				if (ValidBins >= 8)
+				{
+					const float MeanBinScore = SumConvexScore / static_cast<float>(ValidBins);
+					const float WorstCuspScore = 1.0f - FMath::SmoothStep(0.03f, 0.22f, MaxInwardRelativeCusp);
+					Report.GoreFluteConvexityScore = FMath::Clamp(0.55f * MeanBinScore + 0.45f * WorstCuspScore, 0.0f, 1.0f);
+				}
+			}
+		}
+
+		// 5. Optional Cinch Belt Flushness & Inner-Garment Poke-Through
+		bool bFailedCinchPoke = false;
+		bool bFailedCinchFloating = false;
+		if (BeltGpu && BeltGpu->WorldPositions.Num() >= 8)
+		{
+			FVector RawBeltCenter = FVector::ZeroVector;
+			double MinBeltElev = 1.0e18, MaxBeltElev = -1.0e18;
+			int32 BeltValidCnt = 0;
+			for (int32 v = 0; v < BeltGpu->WorldPositions.Num(); ++v)
+			{
+				if (!IsValidVert(*BeltGpu, v)) continue;
+				const FVector PW = BeltGpu->WorldPositions[v];
+				RawBeltCenter += PW;
+				const double E = FVector::DotProduct(PW - WorldOrigin, UpAxis);
+				MinBeltElev = FMath::Min(MinBeltElev, E);
+				MaxBeltElev = FMath::Max(MaxBeltElev, E);
+				++BeltValidCnt;
+			}
+			if (BeltValidCnt >= 8)
+			{
+				RawBeltCenter /= static_cast<double>(BeltValidCnt);
+				TArray<FVector> BeltLoopPts;
+				if ((MaxBeltElev - MinBeltElev) > 16.0)
+				{
+					double BestSlabE = FVector::DotProduct(RawBeltCenter - WorldOrigin, UpAxis);
+					int32 BestAzBits = -1;
+					int32 BestSlabCnt = 0;
+					for (double CandE = MinBeltElev + 2.0; CandE <= MaxBeltElev - 2.0; CandE += 2.0)
+					{
+						uint32 Mask = 0u;
+						int32 Cnt = 0;
+						for (int32 v = 0; v < BeltGpu->WorldPositions.Num(); ++v)
+						{
+							if (!IsValidVert(*BeltGpu, v)) continue;
+							const FVector Rel = BeltGpu->WorldPositions[v] - WorldOrigin;
+							if (FMath::Abs(FVector::DotProduct(Rel, UpAxis) - CandE) <= 3.2)
+							{
+								++Cnt;
+								double Ang = FMath::Atan2(FVector::DotProduct(Rel, FwdAxis), FVector::DotProduct(Rel, LeftAxis));
+								if (Ang < 0.0) Ang += 2.0 * PI;
+								const int32 Sec = FMath::Clamp(FMath::FloorToInt((Ang / (2.0 * PI)) * 24.0), 0, 23);
+								Mask |= (1u << Sec);
+							}
+						}
+						const int32 Bits = static_cast<int32>(FMath::CountBits(Mask));
+						if (Bits > BestAzBits || (Bits == BestAzBits && Cnt > BestSlabCnt))
+						{
+							BestAzBits = Bits;
+							BestSlabCnt = Cnt;
+							BestSlabE = CandE;
+						}
+					}
+					for (int32 v = 0; v < BeltGpu->WorldPositions.Num(); ++v)
+					{
+						if (!IsValidVert(*BeltGpu, v)) continue;
+						const FVector PW = BeltGpu->WorldPositions[v];
+						if (FMath::Abs(FVector::DotProduct(PW - WorldOrigin, UpAxis) - BestSlabE) <= 5.5)
+						{
+							BeltLoopPts.Add(PW);
+						}
+					}
+				}
+				if (BeltLoopPts.Num() < 8)
+				{
+					for (int32 v = 0; v < BeltGpu->WorldPositions.Num(); ++v)
+					{
+						if (IsValidVert(*BeltGpu, v)) BeltLoopPts.Add(BeltGpu->WorldPositions[v]);
+					}
+				}
+
+				FVector BeltCenter = FVector::ZeroVector;
+				for (const FVector& PW : BeltLoopPts) BeltCenter += PW;
+				BeltCenter /= static_cast<double>(BeltLoopPts.Num());
+				Viz.bHasCinchBelt = true;
+				Viz.LipOrCinchSliceElev = FVector::DotProduct(BeltCenter - WorldOrigin, UpAxis);
+
+				FVector BeltAxisN = UpAxis;
+				{
+					double M[3][3] = { { 0.0, 0.0, 0.0 }, { 0.0, 0.0, 0.0 }, { 0.0, 0.0, 0.0 } };
+					for (const FVector& PW : BeltLoopPts)
+					{
+						const FVector D = PW - BeltCenter;
+						M[0][0] += D.X * D.X; M[0][1] += D.X * D.Y; M[0][2] += D.X * D.Z;
+						M[1][1] += D.Y * D.Y; M[1][2] += D.Y * D.Z; M[2][2] += D.Z * D.Z;
+					}
+					M[1][0] = M[0][1]; M[2][0] = M[0][2]; M[2][1] = M[1][2];
+					double V[3][3] = { { 1.0, 0.0, 0.0 }, { 0.0, 1.0, 0.0 }, { 0.0, 0.0, 1.0 } };
+					for (int32 Iter = 0; Iter < 16; ++Iter)
+					{
+						int32 p = 0, q = 1;
+						if (FMath::Abs(M[0][2]) > FMath::Abs(M[p][q])) { p = 0; q = 2; }
+						if (FMath::Abs(M[1][2]) > FMath::Abs(M[p][q])) { p = 1; q = 2; }
+						if (FMath::Abs(M[p][q]) < 1.0e-11) break;
+						const double Diff = M[q][q] - M[p][p];
+						const double TanPhi = (FMath::Abs(Diff) < 1.0e-12)
+							? 1.0
+							: ((Diff >= 0.0 ? 1.0 : -1.0) / (FMath::Abs(Diff) / (2.0 * M[p][q]) + FMath::Sqrt(1.0 + FMath::Square(Diff / (2.0 * M[p][q])))));
+						const double CosP = 1.0 / FMath::Sqrt(1.0 + TanPhi * TanPhi);
+						const double SinP = TanPhi * CosP;
+						M[p][p] -= TanPhi * M[p][q];
+						M[q][q] += TanPhi * M[p][q];
+						M[p][q] = M[q][p] = 0.0;
+						const int32 r = 3 - p - q;
+						const double Arp = CosP * M[r][p] - SinP * M[r][q];
+						const double Arq = SinP * M[r][p] + CosP * M[r][q];
+						M[r][p] = M[p][r] = Arp;
+						M[r][q] = M[q][r] = Arq;
+						for (int32 k = 0; k < 3; ++k)
+						{
+							const double Vkp = CosP * V[k][p] - SinP * V[k][q];
+							const double Vkq = SinP * V[k][p] + CosP * V[k][q];
+							V[k][p] = Vkp; V[k][q] = Vkq;
+						}
+					}
+					int32 MinEigCol = 0;
+					if (M[1][1] < M[MinEigCol][MinEigCol]) MinEigCol = 1;
+					if (M[2][2] < M[MinEigCol][MinEigCol]) MinEigCol = 2;
+					FVector CandAxis = FVector(V[0][MinEigCol], V[1][MinEigCol], V[2][MinEigCol]).GetSafeNormal();
+					if (!CandAxis.IsNearlyZero())
+					{
+						if (FVector::DotProduct(CandAxis, UpAxis) < 0.0) CandAxis = -CandAxis;
+						BeltAxisN = CandAxis;
+					}
+				}
+
+				double MinBeltAx = 1.0e18, MaxBeltAx = -1.0e18;
+				TArray<float> BeltPlanarRadii;
+				BeltPlanarRadii.Reserve(BeltLoopPts.Num());
+				for (const FVector& PW : BeltLoopPts)
+				{
+					const FVector Rel = PW - BeltCenter;
+					const double Ax = FVector::DotProduct(Rel, BeltAxisN);
+					MinBeltAx = FMath::Min(MinBeltAx, Ax);
+					MaxBeltAx = FMath::Max(MaxBeltAx, Ax);
+					BeltPlanarRadii.Add(static_cast<float>((Rel - BeltAxisN * Ax).Size()));
+				}
+				const double BeltHalfWidthCm = FMath::Clamp(0.5 * (MaxBeltAx - MinBeltAx), 0.75, 8.0);
+				const float BeltHoopRadP65 = (BeltPlanarRadii.Num() > 0) ? DrapeAndLayeringInternal::EvaluateSortedPercentile(BeltPlanarRadii, 0.65f) : 16.0f;
+				const double MaxTorsoCinchRadCm = static_cast<double>(BeltHoopRadP65) * 1.25;
+
+				struct FBeltTri { FVector P0, P1, P2; };
+				TArray<FBeltTri> BeltTris;
+				constexpr double BeltGridCellCm = 3.0;
+				TMap<FIntVector, TArray<int32, TInlineAllocator<8>>> BeltTriGrid;
+				for (int32 t = 0; t + 2 < BeltGpu->Indices.Num(); t += 3)
+				{
+					const int32 I0 = static_cast<int32>(BeltGpu->Indices[t]);
+					const int32 I1 = static_cast<int32>(BeltGpu->Indices[t + 1]);
+					const int32 I2 = static_cast<int32>(BeltGpu->Indices[t + 2]);
+					if (!IsValidVert(*BeltGpu, I0) || !IsValidVert(*BeltGpu, I1) || !IsValidVert(*BeltGpu, I2)) continue;
+					const FVector& A = BeltGpu->WorldPositions[I0];
+					const FVector& B = BeltGpu->WorldPositions[I1];
+					const FVector& C = BeltGpu->WorldPositions[I2];
+					const FVector Mid = (A + B + C) / 3.0 - BeltCenter;
+					const double MidAx = FVector::DotProduct(Mid, BeltAxisN);
+					const double MidR = (Mid - BeltAxisN * MidAx).Size();
+					if (FMath::Abs(MidAx) > BeltHalfWidthCm * 1.35 || MidR > MaxTorsoCinchRadCm) continue;
+					const FBox Box = (FBox(ForceInit) + A + B + C).ExpandBy(0.15);
+					const FVector MinR = Box.Min - BeltCenter;
+					const FVector MaxR = Box.Max - BeltCenter;
+					const FIntVector C0(FMath::FloorToInt(MinR.X / BeltGridCellCm), FMath::FloorToInt(MinR.Y / BeltGridCellCm), FMath::FloorToInt(MinR.Z / BeltGridCellCm));
+					const FIntVector C1(FMath::FloorToInt(MaxR.X / BeltGridCellCm), FMath::FloorToInt(MaxR.Y / BeltGridCellCm), FMath::FloorToInt(MaxR.Z / BeltGridCellCm));
+					if ((C1.X - C0.X) > 32 || (C1.Y - C0.Y) > 32 || (C1.Z - C0.Z) > 32) continue;
+					const int32 TI = BeltTris.Add({ A, B, C });
+					for (int32 cz = C0.Z; cz <= C1.Z; ++cz)
+						for (int32 cy = C0.Y; cy <= C1.Y; ++cy)
+							for (int32 cx = C0.X; cx <= C1.X; ++cx)
+								BeltTriGrid.FindOrAdd(FIntVector(cx, cy, cz)).Add(TI);
+				}
+
+				auto RaycastBeltTri = [](const FVector& Orig, const FVector& Dir, const FBeltTri& Tri, double& OutT) -> bool
+				{
+					const FVector E1 = Tri.P1 - Tri.P0;
+					const FVector E2 = Tri.P2 - Tri.P0;
+					const FVector PVec = FVector::CrossProduct(Dir, E2);
+					const double Det = FVector::DotProduct(E1, PVec);
+					if (FMath::Abs(Det) < 1.0e-8) return false;
+					const double InvDet = 1.0 / Det;
+					const FVector TVec = Orig - Tri.P0;
+					const double U = FVector::DotProduct(TVec, PVec) * InvDet;
+					if (U < -1.0e-4 || U > 1.0001) return false;
+					const FVector QVec = FVector::CrossProduct(TVec, E1);
+					const double V = FVector::DotProduct(Dir, QVec) * InvDet;
+					if (V < -1.0e-4 || (U + V) > 1.0001) return false;
+					OutT = FVector::DotProduct(E2, QVec) * InvDet;
+					return true;
+				};
+
+				TArray<float> CinchGapsMm;
+				TSet<int32> SeenBeltTris;
+				for (int32 gv = 0; gv < GarmentGpu->WorldPositions.Num(); ++gv)
+				{
+					if (!IsValidVert(*GarmentGpu, gv)) continue;
+					const FVector GP = GarmentGpu->WorldPositions[gv];
+					const FVector Rel = GP - BeltCenter;
+					const double Ax = FVector::DotProduct(Rel, BeltAxisN);
+					if (FMath::Abs(Ax) > BeltHalfWidthCm * 0.55) continue;
+					const FVector PlanarVec = Rel - BeltAxisN * Ax;
+					const double PlanarLen = PlanarVec.Size();
+					if (PlanarLen < 2.0 || PlanarLen > MaxTorsoCinchRadCm) continue;
+					const FVector RadialOut = PlanarVec / PlanarLen;
+
+					SeenBeltTris.Reset();
+					bool bHitBeltAlongRay = false;
+					double MinHitT = 1.0e9;
+					double MaxHitT = -1.0e9;
+					for (int32 step = -2; step <= 4; ++step)
+					{
+						const FVector SampleRel = (GP + RadialOut * (static_cast<double>(step) * 1.15)) - BeltCenter;
+						const FIntVector Cell(
+							FMath::FloorToInt(SampleRel.X / BeltGridCellCm),
+							FMath::FloorToInt(SampleRel.Y / BeltGridCellCm),
+							FMath::FloorToInt(SampleRel.Z / BeltGridCellCm));
+						for (int32 dz = -1; dz <= 1; ++dz)
+						{
+							for (int32 dy = -1; dy <= 1; ++dy)
+							{
+								for (int32 dx = -1; dx <= 1; ++dx)
+								{
+									if (const auto* Bucket = BeltTriGrid.Find(Cell + FIntVector(dx, dy, dz)))
+									{
+										for (const int32 TI : *Bucket)
+										{
+											bool bAlready = false;
+											SeenBeltTris.Add(TI, &bAlready);
+											if (bAlready) continue;
+											double HitT = 0.0;
+											if (RaycastBeltTri(GP, RadialOut, BeltTris[TI], HitT) && HitT >= -2.0 && HitT <= 5.0)
+											{
+												bHitBeltAlongRay = true;
+												MinHitT = FMath::Min(MinHitT, HitT);
+												MaxHitT = FMath::Max(MaxHitT, HitT);
+											}
+										}
+									}
+								}
+							}
+						}
+					}
+					if (!bHitBeltAlongRay) continue;
+					if (MaxHitT < -0.045 && MaxHitT >= -1.80)
+					{
+						++Report.CinchInnerPokeVertexCount;
+					}
+					CinchGapsMm.Add(FMath::Max(0.0f, static_cast<float>(MinHitT * 10.0)));
+				}
+				if (CinchGapsMm.Num() > 0)
+				{
+					CinchGapsMm.Sort();
+					const int32 ActiveHoopCount = FMath::Max(1, FMath::RoundToInt(static_cast<float>(CinchGapsMm.Num()) * 0.85f));
+					TArray<float> ActiveCinchHoopMm(CinchGapsMm.GetData(), ActiveHoopCount);
+					Report.CinchHorizonGapP90Mm = DrapeAndLayeringInternal::EvaluateSortedPercentile(ActiveCinchHoopMm, 0.90f);
+				}
+				if (Report.CinchInnerPokeVertexCount > 0)
+				{
+					bFailedCinchPoke = true;
+				}
+				if (Config.MaxAllowedCinchHorizonGapP90Mm > 0.0f && Report.CinchHorizonGapP90Mm > Config.MaxAllowedCinchHorizonGapP90Mm)
+				{
+					bFailedCinchFloating = true;
+				}
+			}
+		}
+
+		// 6. Open-Cuff & Double-Wall Fold-Rim Safe Garment-Over-Body Poke-Through Check
+		bool bFailedBodyPoke = false;
+		{
+			constexpr double WeldCellCm = 0.025;
+			constexpr double WeldTolSq = 0.025 * 0.025;
+			TMap<FInt64Vector, TArray<int32, TInlineAllocator<4>>> WeldGrid;
+			TArray<FVector> CanonGPos;
+			TArray<int32> GVertToCanon;
+			GVertToCanon.Init(INDEX_NONE, GarmentGpu->WorldPositions.Num());
+			for (int32 gv = 0; gv < GarmentGpu->WorldPositions.Num(); ++gv)
+			{
+				if (!IsValidVert(*GarmentGpu, gv)) continue;
+				const FVector P = GarmentGpu->WorldPositions[gv];
+				const FVector Rel = P - WorldOrigin;
+				const FInt64Vector Cell(
+					FMath::FloorToInt64(Rel.X / WeldCellCm),
+					FMath::FloorToInt64(Rel.Y / WeldCellCm),
+					FMath::FloorToInt64(Rel.Z / WeldCellCm));
+				int32 FoundC = INDEX_NONE;
+				double BestD2 = WeldTolSq;
+				for (int64 dz = -1; dz <= 1; ++dz)
+					for (int64 dy = -1; dy <= 1; ++dy)
+						for (int64 dx = -1; dx <= 1; ++dx)
+							if (const auto* Bucket = WeldGrid.Find(FInt64Vector(Cell.X + dx, Cell.Y + dy, Cell.Z + dz)))
+								for (const int32 CandC : *Bucket)
+								{
+									const double D2 = FVector::DistSquared(P, CanonGPos[CandC]);
+									if (D2 <= BestD2) { BestD2 = D2; FoundC = CandC; }
+								}
+				if (FoundC == INDEX_NONE)
+				{
+					FoundC = CanonGPos.Add(P);
+					WeldGrid.FindOrAdd(Cell).Add(FoundC);
+				}
+				GVertToCanon[gv] = FoundC;
+			}
+
+			struct FCanonEdgeRimInfo
+			{
+				int32 Uses = 0;
+				FVector FirstAltDir = FVector::ZeroVector;
+				bool bDoubleWallFoldRim = false;
+			};
+			TMap<uint64, FCanonEdgeRimInfo> CanonEdgeUses;
+			for (int32 t = 0; t + 2 < GarmentGpu->Indices.Num(); t += 3)
+			{
+				const int32 I0 = static_cast<int32>(GarmentGpu->Indices[t]);
+				const int32 I1 = static_cast<int32>(GarmentGpu->Indices[t + 1]);
+				const int32 I2 = static_cast<int32>(GarmentGpu->Indices[t + 2]);
+				if (!GVertToCanon.IsValidIndex(I0) || !GVertToCanon.IsValidIndex(I1) || !GVertToCanon.IsValidIndex(I2)) continue;
+				const int32 C[3] = { GVertToCanon[I0], GVertToCanon[I1], GVertToCanon[I2] };
+				if (C[0] < 0 || C[1] < 0 || C[2] < 0) continue;
+				for (int32 e = 0; e < 3; ++e)
+				{
+					const int32 CA = C[e], CB = C[(e + 1) % 3], COpp = C[(e + 2) % 3];
+					if (CA == CB || CA == COpp || CB == COpp) continue;
+					const int32 Lo = FMath::Min(CA, CB), Hi = FMath::Max(CA, CB);
+					const uint64 Key = (static_cast<uint64>(Hi) << 32) | static_cast<uint64>(Lo);
+					const FVector& PA = CanonGPos[Lo];
+					const FVector& PB = CanonGPos[Hi];
+					const FVector EdgeDir = (PB - PA).GetSafeNormal();
+					FVector AltDir = FVector::ZeroVector;
+					if (!EdgeDir.IsNearlyZero())
+					{
+						const FVector ToOpp = CanonGPos[COpp] - PA;
+						AltDir = (ToOpp - EdgeDir * FVector::DotProduct(ToOpp, EdgeDir)).GetSafeNormal();
+					}
+					FCanonEdgeRimInfo& Info = CanonEdgeUses.FindOrAdd(Key);
+					if (Info.Uses == 0) Info.FirstAltDir = AltDir;
+					else if (!Info.FirstAltDir.IsNearlyZero() && !AltDir.IsNearlyZero() && FVector::DotProduct(Info.FirstAltDir, AltDir) > 0.78)
+					{
+						Info.bDoubleWallFoldRim = true;
+					}
+					++Info.Uses;
+				}
+			}
+
+			constexpr double BorderCellCm = 2.0;
+			TMap<FIntVector, TArray<FVector, TInlineAllocator<8>>> OpenBorderGrid;
+			for (const auto& EKV : CanonEdgeUses)
+			{
+				if (EKV.Value.Uses == 1 || EKV.Value.bDoubleWallFoldRim)
+				{
+					const int32 CA = static_cast<int32>(EKV.Key & 0xFFFFFFFFull);
+					const int32 CB = static_cast<int32>(EKV.Key >> 32);
+					const FVector Mid = 0.5 * (CanonGPos[CA] + CanonGPos[CB]);
+					const FVector Rel = Mid - WorldOrigin;
+					const FIntVector BC(FMath::FloorToInt(Rel.X / BorderCellCm), FMath::FloorToInt(Rel.Y / BorderCellCm), FMath::FloorToInt(Rel.Z / BorderCellCm));
+					OpenBorderGrid.FindOrAdd(BC).Add(Mid);
+				}
+			}
+
+			auto IsNearOpenGarmentBorder = [&](const FVector& WorldPt, double MarginCm) -> bool
+			{
+				const FVector Rel = WorldPt - WorldOrigin;
+				const FIntVector BC(FMath::FloorToInt(Rel.X / BorderCellCm), FMath::FloorToInt(Rel.Y / BorderCellCm), FMath::FloorToInt(Rel.Z / BorderCellCm));
+				const double MarginSq = MarginCm * MarginCm;
+				const int32 RadC = FMath::Clamp(FMath::CeilToInt(MarginCm / BorderCellCm), 1, 3);
+				for (int32 dz = -RadC; dz <= RadC; ++dz)
+					for (int32 dy = -RadC; dy <= RadC; ++dy)
+						for (int32 dx = -RadC; dx <= RadC; ++dx)
+							if (const auto* Pts = OpenBorderGrid.Find(BC + FIntVector(dx, dy, dz)))
+								for (const FVector& BP : *Pts)
+									if (FVector::DistSquared(WorldPt, BP) <= MarginSq) return true;
+				return false;
+			};
+
+			struct FGarmentShellTri { FVector P0, P1, P2, OutN; };
+			TArray<FGarmentShellTri> ShellTris;
+			constexpr double TriCellCm = 3.0;
+			TMap<FIntVector, TArray<int32, TInlineAllocator<8>>> ShellTriGrid;
+			for (int32 t = 0; t + 2 < GarmentGpu->Indices.Num(); t += 3)
+			{
+				const int32 I0 = static_cast<int32>(GarmentGpu->Indices[t]);
+				const int32 I1 = static_cast<int32>(GarmentGpu->Indices[t + 1]);
+				const int32 I2 = static_cast<int32>(GarmentGpu->Indices[t + 2]);
+				if (!IsValidVert(*GarmentGpu, I0) || !IsValidVert(*GarmentGpu, I1) || !IsValidVert(*GarmentGpu, I2)) continue;
+				const FVector& P0 = GarmentGpu->WorldPositions[I0];
+				const FVector& P1 = GarmentGpu->WorldPositions[I1];
+				const FVector& P2 = GarmentGpu->WorldPositions[I2];
+				FVector FN = FVector::CrossProduct(P2 - P0, P1 - P0).GetSafeNormal();
+				if (FN.IsNearlyZero()) continue;
+				if (GarmentGpu->WorldNormals.IsValidIndex(I0) && GarmentGpu->WorldNormals.IsValidIndex(I1) && GarmentGpu->WorldNormals.IsValidIndex(I2))
+				{
+					const FVector AvgVN = (GarmentGpu->WorldNormals[I0] + GarmentGpu->WorldNormals[I1] + GarmentGpu->WorldNormals[I2]).GetSafeNormal();
+					if (!AvgVN.IsNearlyZero() && FVector::DotProduct(FN, AvgVN) < 0.0) FN = -FN;
+				}
+				const FBox TriBox = (FBox(ForceInit) + P0 + P1 + P2).ExpandBy(0.2);
+				const FVector MinRel = TriBox.Min - WorldOrigin;
+				const FVector MaxRel = TriBox.Max - WorldOrigin;
+				const FIntVector CMin(FMath::FloorToInt(MinRel.X / TriCellCm), FMath::FloorToInt(MinRel.Y / TriCellCm), FMath::FloorToInt(MinRel.Z / TriCellCm));
+				const FIntVector CMax(FMath::FloorToInt(MaxRel.X / TriCellCm), FMath::FloorToInt(MaxRel.Y / TriCellCm), FMath::FloorToInt(MaxRel.Z / TriCellCm));
+				if ((CMax.X - CMin.X) > 32 || (CMax.Y - CMin.Y) > 32 || (CMax.Z - CMin.Z) > 32) continue;
+				const int32 TriIdx = ShellTris.Add({ P0, P1, P2, FN });
+				for (int32 cz = CMin.Z; cz <= CMax.Z; ++cz)
+					for (int32 cy = CMin.Y; cy <= CMax.Y; ++cy)
+						for (int32 cx = CMin.X; cx <= CMax.X; ++cx)
+							ShellTriGrid.FindOrAdd(FIntVector(cx, cy, cz)).Add(TriIdx);
+			}
+
+			auto RaycastShellTri = [](const FVector& Orig, const FVector& Dir, const FGarmentShellTri& Tri, double& OutT) -> bool
+			{
+				const FVector E1 = Tri.P1 - Tri.P0;
+				const FVector E2 = Tri.P2 - Tri.P0;
+				const FVector PVec = FVector::CrossProduct(Dir, E2);
+				const double Det = FVector::DotProduct(E1, PVec);
+				if (FMath::Abs(Det) < 1.0e-8) return false;
+				const double InvDet = 1.0 / Det;
+				const FVector TVec = Orig - Tri.P0;
+				const double U = FVector::DotProduct(TVec, PVec) * InvDet;
+				if (U < -1.0e-4 || U > 1.0001) return false;
+				const FVector QVec = FVector::CrossProduct(TVec, E1);
+				const double V = FVector::DotProduct(Dir, QVec) * InvDet;
+				if (V < -1.0e-4 || (U + V) > 1.0001) return false;
+				OutT = FVector::DotProduct(E2, QVec) * InvDet;
+				return true;
+			};
+
+			auto AuditBodyGeomPoke = [&](const FActualGpuMeshReadbackData* BGeom)
+			{
+				if (!BGeom) return;
+				TSet<int32> TestedTris;
+				for (int32 bv = 0; bv < BGeom->WorldPositions.Num(); ++bv)
+				{
+					if (!IsValidVert(*BGeom, bv) || !BGeom->WorldNormals.IsValidIndex(bv)) continue;
+					const FVector BP = BGeom->WorldPositions[bv];
+					const double Elev = FVector::DotProduct(BP - WorldOrigin, UpAxis);
+					if (Elev < GarmentMinElev + 1.2 || Elev > GarmentMaxElev - 1.2) continue;
+					if (IsNearOpenGarmentBorder(BP, 2.25)) continue;
+					const FVector BN = BGeom->WorldNormals[bv].GetSafeNormal();
+					if (BN.IsNearlyZero()) continue;
+
+					TestedTris.Reset();
+					bool bHasOuterWallOutsideSkin = false;
+					bool bHasSubmergedOuterWallUnderSkin = false;
+					for (int32 step = -1; step <= 2; ++step)
+					{
+						const FVector SampleRel = (BP + BN * (static_cast<double>(step) * 1.35)) - WorldOrigin;
+						const FIntVector Cell(
+							FMath::FloorToInt(SampleRel.X / TriCellCm),
+							FMath::FloorToInt(SampleRel.Y / TriCellCm),
+							FMath::FloorToInt(SampleRel.Z / TriCellCm));
+						for (int32 dz = -1; dz <= 1; ++dz)
+						{
+							for (int32 dy = -1; dy <= 1; ++dy)
+							{
+								for (int32 dx = -1; dx <= 1; ++dx)
+								{
+									if (const auto* Bucket = ShellTriGrid.Find(Cell + FIntVector(dx, dy, dz)))
+									{
+										for (const int32 TIdx : *Bucket)
+										{
+											bool bAlready = false;
+											TestedTris.Add(TIdx, &bAlready);
+											if (bAlready) continue;
+											const FGarmentShellTri& GT = ShellTris[TIdx];
+											if (FVector::DotProduct(GT.OutN, BN) < 0.55) continue;
+											double HitT = 0.0;
+											if (!RaycastShellTri(BP, BN, GT, HitT)) continue;
+											if (HitT >= -0.045 && HitT <= 4.50) bHasOuterWallOutsideSkin = true;
+											else if (HitT < -0.045 && HitT >= -1.40) bHasSubmergedOuterWallUnderSkin = true;
+										}
+									}
+								}
+							}
+						}
+						if (bHasOuterWallOutsideSkin) break;
+					}
+					if (bHasSubmergedOuterWallUnderSkin && !bHasOuterWallOutsideSkin)
+					{
+						++Report.BodyPokeThroughVertexCount;
+					}
+				}
+			};
+			AuditBodyGeomPoke(BodyGpu);
+			AuditBodyGeomPoke(FaceGpu);
+			if (Report.BodyPokeThroughVertexCount > 0)
+			{
+				bFailedBodyPoke = true;
+			}
+		}
+
+		const bool bFailedBodiceLateralGlue = (OptionalCinchBeltComponent == nullptr) &&
+			!Report.bDetectedOpenVerticalFront &&
+			(Report.BreastLateralSwayExcursionMm >= 6.0f) &&
+			(Config.MaxAllowedBodiceLateralDragRatio > 0.0f) &&
+			(Report.BodiceLateralDragRatio > Config.MaxAllowedBodiceLateralDragRatio);
+
+		if (bFailedBodyPoke) Report.FailureCodes.Add(TEXT("GARMENT_BODY_POKE_THROUGH"));
+		if (bFailedCinchPoke) Report.FailureCodes.Add(TEXT("CINCH_INNER_POKE_THROUGH"));
+		if (bFailedCinchFloating) Report.FailureCodes.Add(TEXT("CINCH_FLOATING_BAND"));
+		if (bFailedInterThighSuction) Report.FailureCodes.Add(TEXT("SKIRT_INTER_THIGH_SUCTION"));
+		if (bFailedWovenSternumCleft) Report.FailureCodes.Add(TEXT("WOVEN_BUST_VACUUM_CLEFT"));
+		if (bFailedSternumOutwardBow) Report.FailureCodes.Add(TEXT("STERNUM_BRIDGE_OUTWARD_BOW"));
+		if (bFailedUnderbustShrinkWrap) Report.FailureCodes.Add(TEXT("UNBELTED_IMF_SHRINK_WRAP"));
+		if (bFailedBodiceLateralGlue) Report.FailureCodes.Add(TEXT("BODICE_LATERAL_SWAY_GLUE"));
+
+		Report.FailureCode = (Report.FailureCodes.Num() > 0) ? Report.FailureCodes[0] : TEXT("NONE");
+		Report.bPassed = (Report.FailureCodes.Num() == 0);
+
+		if (!Config.OptionalDiagnosticStripPngPath.IsEmpty())
+		{
+			const FString FullPngPath = FPaths::ConvertRelativePathToFull(Config.OptionalDiagnosticStripPngPath);
+			IFileManager::Get().MakeDirectory(*FPaths::GetPath(FullPngPath), true);
+			if (DrapeAndLayeringInternal::ComposeDrapeStripPng(FullPngPath, Aov, *BodyGpu, *GarmentGpu, BeltGpu, Viz, Report))
+			{
+				Report.DiagnosticStripPngPath = FullPngPath;
+			}
+		}
+
+		Report.SummaryLog = FString::Printf(
+			TEXT("[AgentDataOptics — Drape & Layering] %s (%s) RHI=%s | SternumBridge=%.2f (Bow=%.1f mm, Saddle=%.1f mm) | LipDeparture=%.1f deg | InterThighDip=%.2f mm | GoreFlute=%.2f | BreastSlip=%.1f->%.1f mm (ratio=%.2f) | CinchGapP90=%.2f mm (CinchPoke=%d) | BodyPoke=%d"),
+			Report.bPassed ? TEXT("PASS") : TEXT("FAIL"),
+			*Report.FailureCode,
+			Report.bUsedHardwareRhi ? TEXT("HardwareGPU") : TEXT("SoftwareCPU"),
+			Report.SternumBridgeSpanRatio,
+			Report.SternumBridgeOutwardBowMm,
+			Report.SternumBridgeMidSaddleMm,
+			Report.UnderbustLipDepartureDeg,
+			Report.InterThighInwardConcavityMm,
+			Report.GoreFluteConvexityScore,
+			Report.BreastLateralSwayExcursionMm,
+			Report.BodiceLateralDragMm,
+			Report.BodiceLateralDragRatio,
+			Report.CinchHorizonGapP90Mm,
+			Report.CinchInnerPokeVertexCount,
+			Report.BodyPokeThroughVertexCount);
+		return Report;
+	}
+}
+
+#endif // ADO_WITH_DRAPE_AND_LAYERING

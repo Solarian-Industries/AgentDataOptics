@@ -962,9 +962,14 @@ namespace ADO_NS
 		const USkinnedMeshComponent* SkinnedComp,
 		int32 LodIndex,
 		int32 NumVerts,
-		TArray<FVector3f>& OutPreSkinDeltas)
+		TArray<FVector3f>& OutPreSkinDeltas,
+		TArray<FVector3f>* OutOptionalPreSkinTangentZDeltas)
 	{
 		OutPreSkinDeltas.SetNumZeroed(FMath::Max(NumVerts, 0));
+		if (OutOptionalPreSkinTangentZDeltas)
+		{
+			OutOptionalPreSkinTangentZDeltas->SetNumZeroed(FMath::Max(NumVerts, 0));
+		}
 		if (!SkinnedComp || NumVerts <= 0 || LodIndex < 0)
 		{
 			return false;
@@ -977,6 +982,8 @@ namespace ADO_NS
 			{
 				return;
 			}
+			// Match UE 5.9 SkeletalRenderCPUSkin.cpp:649 (ApplyMorphBlend clamps TangentZDelta weight to <= 1.0f)
+			const float NormalWeight = FMath::Min(Weight, 1.0f);
 			for (FMorphTargetDeltaIterator It = MT->GetDeltaIteratorForLOD(LodIndex); !It.AtEnd(); ++It)
 			{
 				const FMorphTargetDelta& DeltaItem = *It;
@@ -984,6 +991,10 @@ namespace ADO_NS
 				if (OutPreSkinDeltas.IsValidIndex(static_cast<int32>(SrcV)))
 				{
 					OutPreSkinDeltas[SrcV] += DeltaItem.PositionDelta * Weight;
+					if (OutOptionalPreSkinTangentZDeltas && !DeltaItem.TangentZDelta.IsNearlyZero(1.0e-5f))
+					{
+						(*OutOptionalPreSkinTangentZDeltas)[SrcV] += DeltaItem.TangentZDelta * NormalWeight;
+					}
 					bHasAnyDelta = true;
 				}
 			}
@@ -1749,11 +1760,13 @@ namespace ADO_NS
 					}
 
 					TArray<FVector3f> PreSkinMorphDelta;
+					TArray<FVector3f> PreSkinMorphTangentZDelta;
 					const bool bHasMorphDeltas = AccumulateActiveMorphTargetPositionDeltas(
 						SkinnedComp,
 						RenderLod,
 						static_cast<int32>(NumV),
-						PreSkinMorphDelta);
+						PreSkinMorphDelta,
+						&PreSkinMorphTangentZDelta);
 					if (bHasMorphDeltas && bUsedSkinned && SW)
 					{
 						for (uint32 v = 0; v < NumV; ++v)
@@ -1821,6 +1834,20 @@ namespace ADO_NS
 							OutData.WorldBinormalSigns[v] = ((RawTanZ4.W < 0.0f) ? -1.0f : 1.0f) * (bCompMirrored ? -1.0f : 1.0f);
 							FVector3f LocalN3f(RawTanZ4.X, RawTanZ4.Y, RawTanZ4.Z);
 							FVector3f LocalT3f = LODData.StaticVertexBuffers.StaticMeshVertexBuffer.VertexTangentX(v);
+							if (bHasMorphDeltas && PreSkinMorphTangentZDelta.IsValidIndex(static_cast<int32>(v)) &&
+								!PreSkinMorphTangentZDelta[v].IsNearlyZero(1.0e-5f))
+							{
+								const FVector3f MorphedN = (LocalN3f + PreSkinMorphTangentZDelta[v]).GetSafeNormal();
+								if (!MorphedN.IsNearlyZero())
+								{
+									LocalN3f = MorphedN;
+									const FVector3f OrthoT = (LocalT3f - LocalN3f * FVector3f::DotProduct(LocalT3f, LocalN3f)).GetSafeNormal();
+									if (!OrthoT.IsNearlyZero())
+									{
+										LocalT3f = OrthoT;
+									}
+								}
+							}
 							if (bUsedSkinned && bVertInActiveSection)
 							{
 								const FSkelMeshRenderSection& Sec = LODData.RenderSections[SecIdx];

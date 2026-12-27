@@ -57,14 +57,15 @@ namespace ADO_NS
 	ADO_API USkinnedMeshComponent* SpawnTransientChaosClothComponent(UObject* SkinnedClothAsset, FPreviewScene& Scene);
 
 	/**
-	 * Accumulates active MorphTarget local-space pre-skin position deltas for LodIndex into OutPreSkinDeltas.
-	 * Returns true if at least one non-zero morph delta was accumulated.
+	 * Accumulates active MorphTarget local-space pre-skin position deltas (and optional TangentZ normal deltas)
+	 * for LodIndex into OutPreSkinDeltas. Returns true if at least one non-zero morph delta was accumulated.
 	 */
 	ADO_API bool AccumulateActiveMorphTargetPositionDeltas(
 		const USkinnedMeshComponent* SkinnedComp,
 		int32 LodIndex,
 		int32 NumVerts,
-		TArray<FVector3f>& OutPreSkinDeltas);
+		TArray<FVector3f>& OutPreSkinDeltas,
+		TArray<FVector3f>* OutOptionalPreSkinTangentZDeltas = nullptr);
 
 	/**
 	 * Skins a pre-skin local-space morph delta vector using the vertex's Section BoneMap and RefToLocals.

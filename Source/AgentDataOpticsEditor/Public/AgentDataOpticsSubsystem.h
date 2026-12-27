@@ -12,6 +12,7 @@
 class AActor;
 class UAnimSequenceBase;
 class UObject;
+class UPoseAsset;
 class UPrimitiveComponent;
 class USkeletalMesh;
 class USkeletalMeshComponent;
@@ -925,6 +926,178 @@ public:
 		float MaxAllowedInterThighSuctionMm = 28.0f,
 		const FString& OptionalDiagnosticStripPngPath = TEXT(""),
 		int32 StripResolution = 384);
+
+	/**
+	 * Audits woven garment drape, two-sided sternum-bridge tension (catching BOTH skin-painted vacuum clefts < 0.25 AND
+	 * outward convex bows > 1.04 / +3.0 mm ahead of the straight L-R bust-apex tangent chord), unbelted underbust drape-lip
+	 * departure angle from vertical gravity plumb, stride-weighted inter-thigh curtain concavity, azimuthal gore-flute
+	 * convexity, 120 Hz walk-cycle ribcage-relative breast-vs-bodice lateral slip ("Medieval Sway" vs glued bodice), and
+	 * optional cinch-belt waist hoop flushness & inner poke-through. Emits a pure-C++ 4-panel Polar Slice & Sagittal Cutaway PNG.
+	 * Units: mm (concavity, outward bow, saddle, sway, cinch gap), ratio 0..1+ (sternum span, gore convexity, lateral drag), deg (lip departure), sec (stride time).
+	 * Failure codes: DRAPE_INVALID_INPUT, DRAPE_COMPONENT_DESTROYED, GARMENT_BODY_POKE_THROUGH, CINCH_INNER_POKE_THROUGH,
+	 * CINCH_FLOATING_BAND, SKIRT_INTER_THIGH_SUCTION, WOVEN_BUST_VACUUM_CLEFT, STERNUM_BRIDGE_OUTWARD_BOW,
+	 * UNBELTED_IMF_SHRINK_WRAP, BODICE_LATERAL_SWAY_GLUE, or NONE.
+	 */
+	UFUNCTION(BlueprintCallable, Category = "AgentDataOptics|Drape", meta = (AICallable, AIAccessMode = "Read"))
+	FADODrapeAndLayeringReport RunDrapeAndLayeringDataOptics(
+		UPrimitiveComponent* BodyComponent,
+		UPrimitiveComponent* GarmentComponent,
+		UPrimitiveComponent* OptionalCinchBeltComponent = nullptr,
+		UAnimSequenceBase* OptionalStrideAnimation = nullptr,
+		float StrideSampleTimeSec = -1.0f,
+		const FString& OptionalDiagnosticStripPngPath = TEXT(""),
+		int32 Resolution = 512,
+		float MaxAllowedInterThighConcavityMm = 28.0f,
+		float MinExpectedWovenSternumBridgeRatio = 0.25f,
+		float MaxAllowedSternumBridgeSpanRatio = 1.04f,
+		float MaxAllowedSternumBridgeOutwardBowMm = 3.0f,
+		float MaxAllowedUnbeltedLipDepartureDeg = 32.0f,
+		float MaxAllowedBodiceLateralDragRatio = 0.45f,
+		float MaxAllowedCinchHorizonGapP90Mm = 18.0f);
+
+	/**
+	 * Slices exact 3D mesh triangles (excluding upperarm/forearm/hand skin-weighted & lateral arm-island triangles)
+	 * to build arm-free horizontal torso loops AND double-valued overhang sagittal meridian chains that walk continuously
+	 * around tucked under-breast/IMF overhangs where front depth buffers are blind. Optionally sweeps a comma-separated
+	 * MorphTarget continuum in one FCaptureSession (e.g. "Flat,Small,Medium,Large,ExtraLarge" or "Base:0,Bust:0.5,Bust:1",
+	 * restoring curve weights on exit) to verify strictly monotonic enclosed mL prism volume growth. Emits a pure-C++ 4-panel
+	 * scientific cross-section & multi-tier continuum overlay PNG (Live GPU & -NullRHI).
+	 * Units: deg (splay, C1 pec kink, sagittal beak included angle, IMF corner sharpness), mm (bottom flat plank, intra-mound dent), cm (elevation [pelvis-relative or world Z], IMF overhang drop), mL == cm^3 (enclosed mound volume).
+	 * Failure codes: MORPH_OPTICS_INVALID_TARGET, MORPH_OPTICS_NO_TORSO_CONTOUR, MORPH_EXCESSIVE_LATERAL_APEX_SPLAY,
+	 * MORPH_FLAT_HORIZONTAL_UNDERSIDE_PLANK, MORPH_UPPER_PECTORAL_C1_SLOPE_KINK, MORPH_SAGITTAL_SKI_RAMP_BEAK,
+	 * MORPH_INTRA_MOUND_CONCAVE_SADDLE_DENT, MORPH_PERIPHERAL_SIDE_CURVE_DEFLATION, MORPH_TORPEDO_FLAT_SIDE_WALLS,
+	 * MORPH_CONTINUUM_VOLUME_NON_MONOTONIC, or NONE.
+	 */
+	UFUNCTION(BlueprintCallable, Category = "AgentDataOptics|Morphology", meta = (AICallable, AIAccessMode = "Read"))
+	FADOMorphologyOpticsReport AuditAnatomicalCrossSectionsAndContinuumOptics(
+		UObject* TargetMeshOrComponent,
+		int32 ActiveLOD = 0,
+		float OptionalApexElevationCm = -1000.0f,
+		const FString& OptionalOrderedMorphTiersCsv = TEXT(""),
+		float MaxAllowedApexSplayDeg = 38.0f,
+		float MaxAllowedBottomFlatPlankMm = 28.0f,
+		float MaxAllowedUpperPecKinkDeg = 26.0f,
+		float MinAllowedApexIncludedAngleDeg = 72.0f,
+		float MaxAllowedIntraMoundDentMm = 2.5f,
+		const FString& OptionalDiagnosticStripPngPath = TEXT(""),
+		int32 StripResolution = 384);
+
+	/**
+	 * Audits a character AActor, USkinnedMeshComponent/UPrimitiveComponent, or raw mesh expected to represent clean bare skin
+	 * across 5 skeleton-derived 3D anatomical zones (UpperChestShoulders, UnderbustMidriff, PelvisGroinGlutes, UpperThighs, MidBack),
+	 * unlit G-Buffers (BaseColor, WorldNormal, Roughness) + CPU TextureSource UV0/UDIM fallback under -NullRHI, and reflected
+	 * material parameters to catch baked MetaHuman grey/achromatic underwear albedo, baked tank-top/bra/waistband normal & SRMF
+	 * roughness impressions along smooth 3D mesh horizons, active Underwear_Mask / Use Body Hider switches, and localized 8x8
+	 * sub-zone micro-normal stucco hotspots. Emits a pure-C++ 4-panel Bare-Skin Purity strip PNG.
+	 * Units: 0..1 chroma/roughness/RGB delta, ratio (PelvisZoneChroma / ReferenceSkinChroma), deg (horizon normal step, stucco micro-normal roughness).
+	 * Failure codes: BARE_SKIN_INVALID_TARGET, WORLD_GRID_FALLBACK_MATERIAL, SKIN_ACTIVE_UNDERWEAR_MASK_OR_BODY_HIDER,
+	 * SKIN_BAKED_GREY_UNDERWEAR_ALBEDO, SKIN_BAKED_GARMENT_NORMAL_OR_ROUGHNESS_IMPRESSION, SKIN_LOCALIZED_NORMAL_STUCCO_HOTSPOT, or NONE.
+	 */
+	UFUNCTION(BlueprintCallable, Category = "AgentDataOptics|BareSkin", meta = (AICallable, AIAccessMode = "Read"))
+	FADOBareSkinOpticsReport AuditCharacterBareSkinAndTexturePurity(
+		UObject* TargetActorOrComponent,
+		int32 Resolution = 384,
+		float MinAllowedPelvisToSkinChromaRatio = 0.48f,
+		float MaxAllowedPelvisToSkinAlbedoDelta = 0.22f,
+		float MaxAllowedGarmentHorizonNormalStepDeg = 14.0f,
+		float MaxAllowedGarmentHorizonRoughnessStep = 0.18f,
+		float MaxAllowedSubZoneNormalStuccoDeg = 6.5f,
+		const FString& OptionalDiagnosticStripPngPath = TEXT(""));
+
+	/**
+	 * Evaluates dual-state (State A <-> State B) macro conformity of a skin-tight/body-glove garment over an underlying body
+	 * (or single-mesh anatomical transition when OptionalGarmentMeshOrComponent is null), measuring circumferential radial
+	 * slack-wedge bunching, 3D apex tip air-pockets & medial overhang ledges, bottle-cap flat crown plateaus, < 4-edge coarse
+	 * origami apex faceting, > 75-deg vacuum-button base undercuts, 0-deg unrotated LBS shading normals, cross-LOD
+	 * MorphLODModels remap survival, BaseColor pigment-ring to 3D sulcus drift, and compositing a Panel-4 "Digital Sheer X-Ray"
+	 * semi-translucent garment-over-body cutaway even on 100% opaque fabrics (restoring morph curve weights on exit).
+	 * Units: mm (relief gain, slack amplitude, tip air-pocket gap, pigment-to-sulcus drift), cm (FocusRadiusCm, DetectedApexRadiusCm), deg (ledge slope, undercut, slope/normal tilt), ratio 0..1 (plateau flatness, normal-to-geo tilt gain).
+	 * Failure codes: CONFORM_INVALID_INPUT, CONFORM_RADIAL_SLACK_WEDGE_BUNCHING, CONFORM_APEX_TIP_AIR_POCKET_OR_LEDGE,
+	 * CONFORM_BOTTLE_CAP_CROWN_PLATEAU, CONFORM_COARSE_ORIGAMI_APEX_FACETING, CONFORM_VACUUM_BUTTON_BASE_UNDERCUT,
+	 * CONFORM_UNROTATED_SHADING_NORMALS, CONFORM_MORPH_LOD_REMAP_COLLAPSE, CONFORM_PIGMENT_TO_SULCUS_DRIFT, or NONE.
+	 */
+	UFUNCTION(BlueprintCallable, Category = "AgentDataOptics|BodyGlove", meta = (AICallable, AIAccessMode = "Read"))
+	FADOBodyGloveOpticsReport RunTransitionalGarmentConformityOptics(
+		UObject* BodyMeshOrComponent,
+		UObject* OptionalGarmentMeshOrComponent = nullptr,
+		UObject* OptionalStateBGarmentOverride = nullptr,
+		FName OptionalTransitionMorphName = NAME_None,
+		float StateBMorphWeight = 1.0f,
+		FName OptionalFocusBoneName = NAME_None,
+		FVector FocusCenterWorld = FVector(0.0, 0.0, 0.0),
+		float FocusRadiusCm = 8.0f,
+		float MaxAllowedRadialSlackAmplitudeMm = 1.2f,
+		float MaxAllowedTipAirPocketMm = 2.2f,
+		float MaxAllowedPigmentToSulcusDriftMm = 3.0f,
+		int32 Resolution = 384,
+		const FString& OptionalDiagnosticStripPngPath = TEXT(""));
+
+	/**
+	 * Zero-link reflection audit of a USkeletalMeshComponent, USkeletalMesh, AActor, or UAnimInstance's animation & corrective
+	 * pipeline: traverses AnimScriptInstance, PostProcessAnimInstance, and FAnimNode_CustomProperty / FAnimNode_LinkedAnimGraph
+	 * sub-instances to catch UE 5.9 FCustomPropertyOptionalPinManager CDO zero-pin clobbering (e.g. bEnableBodyCorrectives=false),
+	 * PostProcess USkeleton mismatches, EBoneTranslationRetargetingMode::Skeleton corrective translation starvation, dead
+	 * RBF/UPoseAsset correctives across a non-destructive synthetic limb ROM sweep, limb twist-bone candy-wrapper counter-rotation,
+	 * and downward shoulder-girdle clavicle plunge ("giraffe neck" even when neck_01->head segment length == 1.00x).
+	 * Units: deg (twist counter-rotation), mm (girdle plunge, bilateral pec skew, ROM displacement), ratio (torso plunge ratio, neck length ratio).
+	 * Failure codes: ANIM_PIPELINE_INVALID_TARGET, ANIM_POSTPROCESS_SKELETON_MISMATCH, ANIM_LINKED_GRAPH_CDO_ZERO_PIN_CLOBBER,
+	 * ANIM_SKELETON_RETARGET_STARVES_CORRECTIVE_TRANSLATION, ANIM_CORRECTIVE_RBF_OR_POSE_DEAD_IN_ROM,
+	 * ANIM_TWIST_BONE_COUNTER_ROTATION_COLLAPSE, ANIM_SHOULDER_GIRDLE_PLUNGE_OR_PEC_SKEW, or NONE.
+	 */
+	UFUNCTION(BlueprintCallable, Category = "AgentDataOptics|AnimPipeline", meta = (AICallable, AIAccessMode = "Read"))
+	FADOAnimPipelineOpticsReport AuditAnimBlueprintAndCorrectivePipelineOptics(
+		UObject* TargetActorMeshOrComponent,
+		UPoseAsset* OptionalPoseAsset = nullptr,
+		bool bRunSyntheticRomSweep = true,
+		float MaxAllowedTwistBoneCounterRotDeg = 105.0f,
+		float MaxAllowedShoulderPlungeTorsoRatio = 0.045f,
+		float MaxAllowedBilateralPecSkewMm = 12.0f,
+		const FString& OptionalDiagnosticStripPngPath = TEXT(""),
+		int32 StripResolution = 384);
+
+	/**
+	 * Partitions a single monolithic USkinnedMeshComponent / USkeletalMesh (e.g. characters combining core body, articulated
+	 * ribbons/sashes/tails, embedded Chaos Cloth sections, and double-walled linings in one component) into Core Body Hull,
+	 * Auxiliary Dangling Bone-Chains, Embedded Cloth Sections, and Paired Double-Wall Shells to catch intra-component stabs &
+	 * live inner-lining bleed, plus runs an optional 120 Hz temporal soft-tissue realism sweep measuring parent-local
+	 * excursion-to-rest-relief ratio, logarithmic-decrement damping ratio zeta, idle respiratory heave, core-vs-periphery
+	 * blister shear, and flush panel flapping. Emits a pure-C++ 4-panel partition & 120 Hz waveform strip PNG.
+	 * Units: mm (penetration, lining bleed, excursion, rest relief, flush panel flap, heave), ratio (excursion/relief, damping zeta, cohesion), deg (blister shear), Hz (respiratory frequency).
+	 * Failure codes: INTRAMESH_INVALID_TARGET, INTRAMESH_UNREADABLE_MESH, INTRAMESH_AUX_CHAIN_BODY_PENETRATION,
+	 * INTRAMESH_EMBEDDED_CLOTH_BODY_PENETRATION, INTRAMESH_DOUBLE_WALL_INNER_LINING_BLEED,
+	 * TISSUE_EXCURSION_EXCEEDS_ANATOMICAL_RELIEF, TISSUE_UNDERDAMPED_OSCILLATION_JIGGLE,
+	 * TISSUE_BLISTER_SHEAR_CORE_DECOHESION, TISSUE_FLUSH_PANEL_FLAPPING, or NONE.
+	 */
+	UFUNCTION(BlueprintCallable, Category = "AgentDataOptics|IntraMeshDynamics", meta = (AICallable, AIAccessMode = "Read"))
+	FADOIntraMeshDynamicsReport AuditIntraMeshCollisionAndTissueDynamicsOptics(
+		UObject* TargetMeshOrComponent,
+		UAnimSequenceBase* OptionalAnimationAsset = nullptr,
+		int32 ActiveLOD = 0,
+		int32 TemporalSubsteps = 48,
+		float MinPenetrationAlertMm = 2.5f,
+		float MaxAllowedExcursionToReliefRatio = 0.85f,
+		float MinAllowedDampingRatioZeta = 0.18f,
+		float MaxAllowedPeripheralBlisterShearDeg = 42.0f,
+		float MaxAllowedFlushPanelFlapMm = 18.0f,
+		const FString& OptionalDiagnosticStripPngPath = TEXT(""),
+		int32 StripResolution = 384);
+
+	/**
+	 * Pre-PIE / live-PIE package & lifecycle hygiene audit across an optional target AActor or the active PIE/Editor UWorld:
+	 * detects dirty unsaved /Game/ packages referenced by audited characters/materials, stale cached .png/.json verification
+	 * files older than modified on-disk .uasset write timestamps, non-idempotent double-rigging accumulation (duplicate pp_*
+	 * procedural bones, morph targets, or components), modular follower USkinnedMeshComponent missing LeaderPoseComponent or
+	 * inverted tick prerequisites, and AController IgnoreLookInput / IgnoreMoveInput counter leaks locking camera/movement.
+	 * Units: counts and offending package/file/component/controller lists (trailing OptionalWorldContext defaults to active PIE or Editor world).
+	 * Failure codes: PIE_SYNC_INVALID_WORLD_OR_TARGET, PIE_DIRTY_UNSAVED_GAME_PACKAGES, PIE_STALE_VERIFICATION_ARTIFACTS,
+	 * PIE_NON_IDEMPOTENT_DUPLICATE_RIG_ARTIFACTS, PIE_FOLLOWER_MISSING_LEADER_POSE_SYNC, PIE_CONTROLLER_INPUT_LOCK_LEAK, or NONE.
+	 */
+	UFUNCTION(BlueprintCallable, Category = "AgentDataOptics|PieReadiness", meta = (AICallable, AIAccessMode = "Read"))
+	FADOPieLifecycleReadinessReport AuditPieLifecycleAndPackageSyncOptics(
+		AActor* OptionalTargetActor = nullptr,
+		const FString& OptionalVerificationArtifactDir = TEXT(""),
+		bool bFailOnDirtyReferencedPackages = true,
+		UObject* OptionalWorldContext = nullptr);
 
 	/**
 	 * Optional Bridge to GameAssetPipeline Tier-2 Learned Optics (scripts/data_optics.py character).

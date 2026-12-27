@@ -131,6 +131,30 @@ SLICE_FILES: Dict[str, List[str]] = {
         "ADO_ClothSolverOptics.h",
         "ADO_ClothSolverOptics.cpp",
     ],
+    "drape_and_layering": [
+        "ADO_DrapeAndLayering.h",
+        "ADO_DrapeAndLayering.cpp",
+    ],
+    "morphology_optics": [
+        "ADO_MorphologyOptics.h",
+        "ADO_MorphologyOptics.cpp",
+    ],
+    "bare_skin_optics": [
+        "ADO_BareSkinOptics.h",
+        "ADO_BareSkinOptics.cpp",
+    ],
+    "body_glove_optics": [
+        "ADO_BodyGloveOptics.h",
+        "ADO_BodyGloveOptics.cpp",
+    ],
+    "anim_pipeline_optics": [
+        "ADO_AnimPipelineOptics.h",
+        "ADO_AnimPipelineOptics.cpp",
+    ],
+    "intramesh_dynamics_optics": [
+        "ADO_IntraMeshDynamicsOptics.h",
+        "ADO_IntraMeshDynamicsOptics.cpp",
+    ],
 }
 
 

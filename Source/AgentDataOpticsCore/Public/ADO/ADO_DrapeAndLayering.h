@@ -1,0 +1,125 @@
+// Copyright 2026 Solarian Industries LLC. All Rights Reserved.
+// Pure-C++ Garment Drape, Woven Sternum Bridge (Cleft & Outward Bow), Underbust Drape-Lip,
+// Gore-Flute Convexity, Walk-Cycle Bodice Sway Slip & Cinch-Belt Layering Optics Lens
+// (ZERO UHT macros, ZERO extra UE plugin dependencies, vendor-safe via ADO_NS / ADO_API).
+
+#pragma once
+
+#include "CoreMinimal.h"
+#include "ADO/ADO_Config.h"
+
+#ifndef ADO_WITH_DRAPE_AND_LAYERING
+	#define ADO_WITH_DRAPE_AND_LAYERING 1
+#endif
+
+#if ADO_WITH_DRAPE_AND_LAYERING
+
+class UAnimSequenceBase;
+class UPrimitiveComponent;
+
+namespace ADO_NS
+{
+	struct FDrapeAndLayeringConfig
+	{
+		/** Target timestamp (sec) in OptionalStrideAnimation; < 0 auto-detects peak sagittal leg split across the clip. */
+		float StrideSampleTimeSec = -1.0f;
+
+		/** Optional output path for a pure-C++ 4-panel diagnostic strip PNG (Lit Drape / Unlit Clay / 3-Tier Polar Slices / Mid-Sagittal Lip & Cinch). */
+		FString OptionalDiagnosticStripPngPath;
+
+		/** Per-panel square pixel resolution for AOV capture and diagnostic strip PNG (default 512). */
+		int32 Resolution = 512;
+
+		/** Max allowed inter-thigh inward curtain concavity (mm) behind the thigh-to-thigh outer tangent chord (0 disables check). */
+		float MaxAllowedInterThighConcavityMm = 28.0f;
+
+		/** Min expected woven sternum-bridge span ratio [0..1] across bilateral chest crests (0 = skin-painted vacuum cleft, 1 = straight L-R tangent chord; <= 0 disables lower-bound check). */
+		float MinExpectedWovenSternumBridgeRatio = 0.25f;
+
+		/** Max allowed sternum-bridge span ratio before flagging outward convex bow ahead of the L-R bust-apex tangent chord (<= 0 disables upper-bound check; default 1.04). */
+		float MaxAllowedSternumBridgeSpanRatio = 1.04f;
+
+		/** Max allowed outward convex bow (mm) ahead of the straight L-R bust-apex tangent chord before flagging STERNUM_BRIDGE_OUTWARD_BOW (default 3.0 mm). */
+		float MaxAllowedSternumBridgeOutwardBowMm = 3.0f;
+
+		/** Max allowed inward underbust drape-lip departure angle (deg) from vertical gravity plumb on unbelted woven garments (<= 0 disables check). */
+		float MaxAllowedUnbeltedLipDepartureDeg = 32.0f;
+
+		/** Max allowed bodice-to-breast lateral drag ratio (0..1) during walk-cycle breast sway on unbelted woven garments (default 0.45). */
+		float MaxAllowedBodiceLateralDragRatio = 0.45f;
+
+		/** Max allowed radial 90th-percentile gap (mm) between an optional cinch belt and the underlying garment before flagging CINCH_FLOATING_BAND (default 18.0 mm). */
+		float MaxAllowedCinchHorizonGapP90Mm = 18.0f;
+	};
+
+	struct FDrapeAndLayeringReport
+	{
+		bool bSuccess = false;
+		bool bPassed = false;
+		bool bUsedHardwareRhi = false;
+		FString BodyComponentName;
+		FString GarmentComponentName;
+		FString CinchBeltComponentName;
+
+		/** Primary failure code (or NONE): DRAPE_INVALID_INPUT, DRAPE_COMPONENT_DESTROYED, GARMENT_BODY_POKE_THROUGH, CINCH_INNER_POKE_THROUGH, CINCH_FLOATING_BAND, SKIRT_INTER_THIGH_SUCTION, WOVEN_BUST_VACUUM_CLEFT, STERNUM_BRIDGE_OUTWARD_BOW, UNBELTED_IMF_SHRINK_WRAP, BODICE_LATERAL_SWAY_GLUE. */
+		FString FailureCode = TEXT("NONE");
+		TArray<FString> FailureCodes;
+
+		/** Inward curtain concavity (mm) between the left-to-right mid-thigh outer tangent chord and the central inter-thigh cloth column (> 0 = sucked inward). */
+		float InterThighInwardConcavityMm = 0.0f;
+
+		/** Woven sternum-bridge span ratio: 0.0 = vacuum-painted down to skin sternum, 1.0 = taut drumhead chord across L-R bust crests, > 1.03 = outward convex bow. */
+		float SternumBridgeSpanRatio = 1.0f;
+
+		/** Outward convex bow distance (mm) of the central sternum cloth bridge ahead of the straight L-R bust-apex tangent chord (> 0 = bowed outward). */
+		float SternumBridgeOutwardBowMm = 0.0f;
+
+		/** Vertical mid-bridge saddle concavity (mm) along the central sternum bridge column between upper and lower bust horizons. */
+		float SternumBridgeMidSaddleMm = 0.0f;
+
+		/** Inward departure angle (deg) from vertical gravity plumb across the 6 cm band immediately below the underbust drape lip (0 deg = plumb hang, > 32 deg = IMF shrink-wrap). */
+		float UnderbustLipDepartureDeg = 0.0f;
+
+		/** Azimuthal polar convexity score [0..1] across 36 mid-thigh sectors (1.0 = smooth convex bell/gore flutes, < 0.45 = sharp V-crease collapse). */
+		float GoreFluteConvexityScore = 1.0f;
+
+		/** Peak-to-peak ribcage-relative lateral breast sway excursion (mm) measured across the 120 Hz stride sweep when dynamic breast bones are present. */
+		float BreastLateralSwayExcursionMm = 0.0f;
+
+		/** Peak-to-peak ribcage-relative lateral drag (mm) of the central anterior bodice cloth over the same 120 Hz stride sweep. */
+		float BodiceLateralDragMm = 0.0f;
+
+		/** Ratio BodiceLateralDragMm / BreastLateralSwayExcursionMm (0 = free tangential slip / Medieval Sway; > 0.45 = bodice glued to lateral breast sway). */
+		float BodiceLateralDragRatio = 0.0f;
+
+		/** 90th-percentile radial gap (mm) between an optional cinch belt's inner waist hoop and the underlying garment along the cinch horizon. */
+		float CinchHorizonGapP90Mm = 0.0f;
+
+		/** Garment vertices protruding outward beyond an optional cinch belt's outer wall along the cinch horizon. */
+		int32 CinchInnerPokeVertexCount = 0;
+
+		/** Body/Face skin vertices poking outward through the garment shell away from open cuffs/collars/hems. */
+		int32 BodyPokeThroughVertexCount = 0;
+
+		bool bDetectedBifurcatedLowerGarment = false;
+		bool bDetectedOpenVerticalFront = false;
+
+		FString DiagnosticStripPngPath;
+		FString SummaryLog;
+	};
+
+	/**
+	 * Evaluates woven garment drape, two-sided sternum bridge tension (catching both vacuum-cleft shrink-wrap AND >1.03 outward
+	 * convex bow), unbelted underbust drape-lip departure angle, stride-weighted inter-thigh curtain concavity, azimuthal
+	 * gore-flute convexity, 120 Hz walk-cycle ribcage-relative breast-vs-bodice lateral slip, and optional cinch-belt waist
+	 * hoop flushness/poke-through. Emits a pure-C++ 4-panel Polar Slice & Sagittal Cutaway PNG (Live GPU & -NullRHI).
+	 */
+	ADO_API FDrapeAndLayeringReport RunDrapeAndLayeringDataOptics(
+		UPrimitiveComponent* BodyComponent,
+		UPrimitiveComponent* GarmentComponent,
+		UPrimitiveComponent* OptionalCinchBeltComponent = nullptr,
+		UAnimSequenceBase* OptionalStrideAnimation = nullptr,
+		const FDrapeAndLayeringConfig& Config = FDrapeAndLayeringConfig());
+}
+
+#endif // ADO_WITH_DRAPE_AND_LAYERING
