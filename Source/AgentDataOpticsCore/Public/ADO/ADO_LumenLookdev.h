@@ -80,6 +80,7 @@ namespace ADO_NS
 		int32 LocalExposurePreExposureHazardVolumeCount = 0;
 		int32 HwrtCubeArrayOpcodeMaterialCount = 0;
 		int32 WaterBodyStaticShadowComponentCount = 0;
+		int32 GroomZeroRbfGlobalInterpCrashComponentCount = 0;
 		bool bHwrtMaskedRefractionPhantomRayRisk = false;
 		bool bDfaoHistoryVelocityOffsetRisk = false;
 		bool bHzbOcclusionFlushOrStereoRisk = false;
@@ -96,6 +97,7 @@ namespace ADO_NS
 		TArray<FString> LocalExposurePreExposureHazardNames;
 		TArray<FString> HwrtCubeArrayOpcodeMaterialNames;
 		TArray<FString> WaterBodyStaticShadowNames;
+		TArray<FString> GroomZeroRbfGlobalInterpCrashNames;
 		TArray<FString> FailureCodes;
 		TArray<FString> RecommendedActions;
 		FString FailureCode;

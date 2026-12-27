@@ -671,6 +671,138 @@ namespace ADO_NS
 			}
 		}
 
+		// UE 5.9 Fatal D3D12 RDG Crash Pre-Flight (RenderGraphValidation.cpp:519 via GroomResources.cpp:1825 + GroomComponent.cpp:3036 + GroomManager.cpp:1030):
+		// When a SkeletalMesh UGroomBindingAsset has NumInterpolationPoints <= 0 (or any built SimRootBulkDatas slot has SampleCount == 0),
+		// DeformedSamplePositionsBuffer & MeshSampleWeightsBuffer remain nullptr, while GroomComponent.cpp:3036 sets LODGlobalInterpolations[LODIt] = true
+		// across ALL LODs (even !LODSettings.bVisible!) whenever BindingType == Skinning && IsGlobalInterpolationEnable(GroupIt, LODIt).
+		inline bool HasZeroRbfGlobalInterpolationRdgCrashHazard(
+			const UGroomComponent* GroomComp,
+			TArray<int32>* OutAffectedGroups = nullptr)
+		{
+			if (OutAffectedGroups) OutAffectedGroups->Reset();
+			if (!IsValid(GroomComp)) return false;
+
+			UGroomAsset* GroomAsset = GroomComp->GroomAsset.Get();
+			if (!GroomAsset)
+			{
+				if (const FObjectPropertyBase* PendingGroom = CastField<FObjectPropertyBase>(UGroomComponent::StaticClass()->FindPropertyByName(TEXT("GroomAssetBeingLoaded"))))
+				{
+					GroomAsset = Cast<UGroomAsset>(PendingGroom->GetObjectPropertyValue_InContainer(GroomComp));
+				}
+			}
+			UGroomBindingAsset* BindingAsset = GroomComp->BindingAsset.Get();
+			if (!BindingAsset)
+			{
+				if (const FObjectPropertyBase* PendingBind = CastField<FObjectPropertyBase>(UGroomComponent::StaticClass()->FindPropertyByName(TEXT("BindingAssetBeingLoaded"))))
+				{
+					BindingAsset = Cast<UGroomBindingAsset>(PendingBind->GetObjectPropertyValue_InContainer(GroomComp));
+				}
+			}
+			if (!IsValid(GroomAsset) || !IsValid(BindingAsset)) return false;
+			if (BindingAsset->GetGroomBindingType() != EGroomBindingMeshType::SkeletalMesh) return false;
+
+			const bool bZeroRequestedPoints = (BindingAsset->GetNumInterpolationPoints() <= 0);
+			const int32 MinBuiltMeshLod = FMath::Max(0, BindingAsset->GetTargetMeshUsedMinLOD());
+			const int32 NumGroups = FMath::Max3(
+				GroomAsset->GetNumHairGroups(),
+				GroomAsset->GetHairGroupsInterpolation().Num(),
+				GroomAsset->GetHairGroupsLOD().Num());
+			const TArray<FHairGroupsLOD>& LodGroups = GroomAsset->GetHairGroupsLOD();
+
+			bool bAnyGroupHazard = false;
+			for (int32 g = 0; g < NumGroups; ++g)
+			{
+				bool bAnyLodSkinningGlobalInterp = false;
+				if (LodGroups.IsValidIndex(g) && LodGroups[g].LODs.Num() > 0)
+				{
+					for (int32 LodIt = 0; LodIt < LodGroups[g].LODs.Num(); ++LodIt)
+					{
+						// Intentionally do NOT skip !LODs[LodIt].bVisible — GroomComponent.cpp:3036 registers ALL LODs!
+						// Check LodSet.BindingType directly alongside GetBindingType() so -NullRHI matches D3D12 when IsHairStrandsBindingEnable() is false.
+						const FHairLODSettings& LodSet = LodGroups[g].LODs[LodIt];
+						if ((LodSet.BindingType == EGroomBindingType::Skinning || GroomAsset->GetBindingType(g, LodIt) == EGroomBindingType::Skinning) &&
+							GroomAsset->IsGlobalInterpolationEnable(g, LodIt))
+						{
+							bAnyLodSkinningGlobalInterp = true;
+							break;
+						}
+					}
+				}
+				else if (GroomAsset->GetEnableGlobalInterpolation())
+				{
+					bAnyLodSkinningGlobalInterp = true;
+				}
+				if (!bAnyLodSkinningGlobalInterp) continue;
+
+				bool bGroupHasZeroSampleLod = bZeroRequestedPoints;
+				if (!bGroupHasZeroSampleLod && BindingAsset->GetHairGroupsPlatformData().IsValidIndex(g))
+				{
+					const UGroomBindingAsset::FHairGroupPlatformData& BindGroup = BindingAsset->GetHairGroupsPlatformData()[g];
+					bool bSawBuiltSimRoot = false;
+					for (const FHairStrandsRootBulkData& SimRoot : BindGroup.SimRootBulkDatas)
+					{
+						if ((SimRoot.Header.LODIndex < 0 || SimRoot.Header.LODIndex < MinBuiltMeshLod) &&
+							SimRoot.Header.RootCount == 0 && SimRoot.Header.SampleCount == 0)
+						{
+							continue;
+						}
+						bSawBuiltSimRoot = true;
+						if (SimRoot.Header.SampleCount == 0)
+						{
+							bGroupHasZeroSampleLod = true;
+							break;
+						}
+					}
+					if (!bSawBuiltSimRoot && BindGroup.SimRootBulkDatas.IsEmpty())
+					{
+						bGroupHasZeroSampleLod = true;
+					}
+				}
+
+				if (bGroupHasZeroSampleLod)
+				{
+					bAnyGroupHazard = true;
+					if (OutAffectedGroups) OutAffectedGroups->AddUnique(g);
+				}
+			}
+			return bAnyGroupHazard;
+		}
+
+		inline bool HasZeroRbfGlobalInterpolationRdgCrashHazardImpl(
+			const UPrimitiveComponent* InGroomComp,
+			TArray<int32>* OutAffectedGroups)
+		{
+			return HasZeroRbfGlobalInterpolationRdgCrashHazard(Cast<const UGroomComponent>(InGroomComp), OutAffectedGroups);
+		}
+
+		inline bool RebuildGroomBindingAndRefreshComponentImpl(
+			UObject* BindingAssetObj,
+			UActorComponent* GroomComponentObj)
+		{
+#if WITH_EDITOR
+			bool bDidWork = false;
+			if (UGroomBindingAsset* Binding = Cast<UGroomBindingAsset>(BindingAssetObj); IsValid(Binding))
+			{
+				Binding->Modify();
+				Binding->Build();
+				FAssetCompilingManager::Get().FinishCompilationForObjects({ Binding });
+				Binding->MarkPackageDirty();
+				bDidWork = true;
+			}
+			if (UGroomComponent* GroomComp = Cast<UGroomComponent>(GroomComponentObj);
+				IsValid(GroomComp) && GroomComp->IsRegistered())
+			{
+				GroomComp->InvalidateAndRecreate();
+				bDidWork = true;
+			}
+			return bDidWork;
+#else
+			(void)BindingAssetObj;
+			(void)GroomComponentObj;
+			return false;
+#endif
+		}
+
 		inline FGroomValidationReport InspectGroomDataOpticsImpl(
 			UPrimitiveComponent* InGroomComp,
 			UPrimitiveComponent* OptionalHeadgearComponent,
@@ -681,6 +813,8 @@ namespace ADO_NS
 			UGroomComponent* GroomComponent = Cast<UGroomComponent>(InGroomComp);
 			if (!IsValid(GroomComponent))
 			{
+				Report.bPassed = false;
+				Report.FailureCodes.AddUnique(TEXT("GROOM_INVALID_COMPONENT"));
 				Report.SummaryLog = InGroomComp
 					? FString::Printf(TEXT("[AgentDataOptics — Groom] Failed: %s is not a valid UGroomComponent."), *InGroomComp->GetName())
 					: TEXT("[AgentDataOptics — Groom] Failed: GroomComponent is null.");
@@ -795,7 +929,13 @@ namespace ADO_NS
 				}
 			}
 
-			if (Session.HasHardwareRhi())
+			const bool bZeroRbfRdgCrashHazard = HasZeroRbfGlobalInterpolationRdgCrashHazard(GroomComponent);
+			if (bZeroRbfRdgCrashHazard)
+			{
+				Report.FailureCodes.AddUnique(TEXT("GROOM_GLOBAL_INTERP_ZERO_RBF_RDG_CRASH_HAZARD"));
+			}
+
+			if (Session.HasHardwareRhi() && !bZeroRbfRdgCrashHazard)
 			{
 				// Prefer live component bounds when pre-render readback was static RestResource (so animated/crouched
 				// characters do not aim the camera at bind T-pose and frustum-cull the live groom!).
@@ -2597,9 +2737,24 @@ namespace ADO_NS
 				}
 			}
 
+			if (!Report.bHairMaterialValid)
+			{
+				Report.FailureCodes.AddUnique(TEXT("WORLD_GRID_FALLBACK_MATERIAL"));
+			}
+			if (Report.ExplodedStrandSegmentCount > 0)
+			{
+				Report.FailureCodes.AddUnique(TEXT("GROOM_EXPLODED_STRANDS"));
+			}
+			if (Report.HeadgearExteriorPokeThroughPointCount > 0)
+			{
+				Report.FailureCodes.AddUnique(TEXT("GROOM_HEADGEAR_POKE_THROUGH"));
+			}
+			Report.bPassed = (Report.TotalGpuControlPointCount > 0 || Report.DifferentialHairPixelCount > 0) && Report.FailureCodes.IsEmpty();
+
 			Report.SummaryLog = FString::Printf(
-				TEXT("[AgentDataOptics — Groom] %s | Groups=%d Pts=%d VRAM=%s MatValid=%s | MaxStep=%.2fcm Exploded=%d | DiffHairPx=%d | HelmetPoke=%d (%.2fmm)"),
+				TEXT("[AgentDataOptics — Groom] %s (%s) | Groups=%d Pts=%d VRAM=%s MatValid=%s | MaxStep=%.2fcm Exploded=%d | DiffHairPx=%d | HelmetPoke=%d (%.2fmm)%s"),
 				*GroomComponent->GetName(),
+				Report.bPassed ? TEXT("PASS") : TEXT("FAIL"),
 				Report.EvaluatedGroupCount,
 				Report.TotalGpuControlPointCount,
 				Report.bReadActualGpuStrandVram ? TEXT("YES") : TEXT("CPU"),
@@ -2608,7 +2763,8 @@ namespace ADO_NS
 				Report.ExplodedStrandSegmentCount,
 				Report.DifferentialHairPixelCount,
 				Report.HeadgearExteriorPokeThroughPointCount,
-				Report.MaxHeadgearPokeThroughMm);
+				Report.MaxHeadgearPokeThroughMm,
+				Report.FailureCodes.IsEmpty() ? TEXT("") : *FString::Printf(TEXT(" | Failures=[%s]"), *FString::Join(Report.FailureCodes, TEXT(", "))));
 
 			return Report;
 		}
@@ -2968,7 +3124,10 @@ namespace ADO_NS
 			Report.GroomName = GroomAsset->GetName();
 			Report.BindingName = BindingAsset ? BindingAsset->GetName() : TEXT("None");
 
-			const int32 NumGroups = GroomAsset->GetNumHairGroups();
+			const int32 NumGroups = FMath::Max3(
+				GroomAsset->GetNumHairGroups(),
+				GroomAsset->GetHairGroupsInterpolation().Num(),
+				GroomAsset->GetHairGroupsLOD().Num());
 			Report.GroupCount = NumGroups;
 
 			const TArray<FHairGroupsInterpolation>& InterpGroups = GroomAsset->GetHairGroupsInterpolation();
@@ -2993,6 +3152,9 @@ namespace ADO_NS
 			// Flush rendering commands once before any GameThread FBulkData::LockReadOnly() so we never race
 			// RenderThread GroomResources.cpp::InternalAllocate Lock(LOCK_READ_ONLY) -> check(IsUnlocked()) crash.
 			FlushRenderingCommands();
+
+			TArray<int32> ZeroRbfCrashGroups;
+			const bool bZeroRbfRdgCrashHazard = HasZeroRbfGlobalInterpolationRdgCrashHazard(GroomComp, &ZeroRbfCrashGroups);
 
 			for (int32 g = 0; g < NumGroups; ++g)
 			{
@@ -3056,7 +3218,8 @@ namespace ADO_NS
 						}
 
 						const bool bLodGlobalInterp = GroomAsset->IsGlobalInterpolationEnable(g, LodIdx);
-						const bool bLodSim = GroomAsset->IsSimulationEnable(g, LodIdx) || (LodSet.Simulation == EGroomOverrideType::Enable);
+						const bool bCanQuerySim = (GroomAsset->GetHairGroupsPhysics().Num() == GroomAsset->GetHairGroupsLOD().Num());
+						const bool bLodSim = (bCanQuerySim && GroomAsset->IsSimulationEnable(g, LodIdx)) || (LodSet.Simulation == EGroomOverrideType::Enable);
 						if (bLodGlobalInterp)
 						{
 							H.bGlobalInterpolationEnabled = true;
@@ -3210,12 +3373,13 @@ namespace ADO_NS
 						}
 
 						const bool bHasLodEntry = (LodGroups.IsValidIndex(g) && LodGroups[g].LODs.IsValidIndex(CardLodIdx));
+						const bool bCanQuerySim = (GroomAsset->GetHairGroupsPhysics().Num() == GroomAsset->GetHairGroupsLOD().Num());
 						const bool bCardLodUsesGlobalOrSim = bHasLodEntry
 							? (LodGroups[g].LODs[CardLodIdx].bVisible &&
 							   (LodGroups[g].LODs[CardLodIdx].GeometryType == EGroomGeometryType::Cards ||
 							    LodGroups[g].LODs[CardLodIdx].GeometryType == EGroomGeometryType::Meshes) &&
 							   (GroomAsset->IsGlobalInterpolationEnable(g, CardLodIdx) ||
-							    GroomAsset->IsSimulationEnable(g, CardLodIdx) ||
+							    (bCanQuerySim && GroomAsset->IsSimulationEnable(g, CardLodIdx)) ||
 							    LodGroups[g].LODs[CardLodIdx].Simulation == EGroomOverrideType::Enable))
 							: bVisibleCardsOrMeshesUsesGlobalOrSim;
 
@@ -3265,6 +3429,12 @@ namespace ADO_NS
 					(H.CardGuideCount >= 16) &&
 					(H.DistinctCardSimCurveCount == 1);
 
+				if (bZeroRbfRdgCrashHazard && ZeroRbfCrashGroups.Contains(g))
+				{
+					H.bGlobalInterpolationEnabled = true;
+					H.bDegenerateRbf = true;
+					Report.FailureCodes.AddUnique(TEXT("GROOM_GLOBAL_INTERP_ZERO_RBF_RDG_CRASH_HAZARD"));
+				}
 				if (H.bCollapsedByDecimation)
 				{
 					Report.FailureCodes.AddUnique(TEXT("GROOM_GENERATED_GUIDES_COLLAPSED_BY_DECIMATION"));
@@ -3287,8 +3457,8 @@ namespace ADO_NS
 
 			Report.bPassed = Report.FailureCodes.IsEmpty();
 
-			// Optional visual diagnostic strip when hardware RHI is active
-			if (!OptionalDiagnosticStripPngPath.IsEmpty() && Report.bUsedHardwareRhi && IsValid(GroomComp) && GroomComp->GetWorld())
+			// Optional visual diagnostic strip when hardware RHI is active (skip HairStrands RDG capture when bZeroRbfRdgCrashHazard is active to prevent RenderGraphValidation.cpp:519 crash!)
+			if (!OptionalDiagnosticStripPngPath.IsEmpty() && Report.bUsedHardwareRhi && !bZeroRbfRdgCrashHazard && IsValid(GroomComp) && GroomComp->GetWorld())
 			{
 				const int32 SafeRes = FMath::Clamp(Resolution, 128, 1024);
 				FCaptureSession Session(GroomComp->GetWorld(), SafeRes);
@@ -3727,6 +3897,7 @@ namespace ADO_NS
 						continue;
 					}
 					bool bPatchedGroup = false;
+					const bool bGroupZeroRbfHazard = (H.MinRbfSampleCount <= 0) || (BindingAsset != nullptr && BindingAsset->GetNumInterpolationPoints() <= 0);
 					const bool bHasLods = LodGroups.IsValidIndex(H.GroupIndex) && LodGroups[H.GroupIndex].LODs.Num() > 0;
 					if (bHasLods)
 					{
@@ -3734,12 +3905,15 @@ namespace ADO_NS
 						for (int32 LodIdx = 0; LodIdx < GroupLods.Num(); ++LodIdx)
 						{
 							FHairLODSettings& LodSet = GroupLods[LodIdx];
-							if (!LodSet.bVisible) continue;
+							// Do NOT skip !LodSet.bVisible when bDegenerateRbf / bGroupZeroRbfHazard is true —
+							// UE 5.9 GroomComponent.cpp:3036 registers LODGlobalInterpolations across ALL LODs (even hidden ones),
+							// crashing D3D12 RDG (RenderGraphValidation.cpp:519) if any hidden LOD leaves GlobalInterpolation enabled!
+							if (!LodSet.bVisible && !H.bDegenerateRbf && !bGroupZeroRbfHazard) continue;
 							const bool bIsCardsOrMeshes =
 								(LodSet.GeometryType == EGroomGeometryType::Cards || LodSet.GeometryType == EGroomGeometryType::Meshes);
 							const bool bLodUsesGlobalInterp = GroomAsset->IsGlobalInterpolationEnable(H.GroupIndex, LodIdx);
 							const bool bShouldDisable =
-								(H.bDegenerateRbf && bLodUsesGlobalInterp) ||
+								((H.bDegenerateRbf || bGroupZeroRbfHazard) && (bLodUsesGlobalInterp || LodSet.GlobalInterpolation != EGroomOverrideType::Disable)) ||
 								(bIsCardsOrMeshes && (bLodUsesGlobalInterp || LodSet.GlobalInterpolation != EGroomOverrideType::Disable));
 							if (bShouldDisable && LodSet.GlobalInterpolation != EGroomOverrideType::Disable)
 							{
@@ -3748,6 +3922,50 @@ namespace ADO_NS
 									GroomAsset->Modify();
 								}
 								LodSet.GlobalInterpolation = EGroomOverrideType::Disable;
+								bPatchedGroup = true;
+								bModifiedGroom = true;
+								bPath2Modified = true;
+							}
+						}
+						if (bGroupZeroRbfHazard && GroomAsset->GetEnableGlobalInterpolation())
+						{
+							// Preserve RBF on healthy sibling groups whose LODs rely on GlobalInterpolation == Auto before clearing the asset-level flag!
+							TSet<int32> AffectedGroupSet;
+							for (const FGroomGroupBindingHealth& OtherH : Path2SourceAudit.Groups)
+							{
+								if (OtherH.bCollapsedByDecimation || OtherH.bDegenerateRbf || OtherH.bSingleGuideBottleneck)
+								{
+									AffectedGroupSet.Add(OtherH.GroupIndex);
+								}
+							}
+							bool bCanSafelyClearAssetLevel = true;
+							for (int32 OtherG = 0; OtherG < Path2SourceAudit.GroupCount; ++OtherG)
+							{
+								if (AffectedGroupSet.Contains(OtherG)) continue;
+								if (!LodGroups.IsValidIndex(OtherG) || LodGroups[OtherG].LODs.IsEmpty())
+								{
+									bCanSafelyClearAssetLevel = false;
+									break;
+								}
+							}
+							if (bCanSafelyClearAssetLevel)
+							{
+								if (!bModifiedGroom)
+								{
+									GroomAsset->Modify();
+								}
+								for (int32 OtherG = 0; OtherG < LodGroups.Num(); ++OtherG)
+								{
+									if (AffectedGroupSet.Contains(OtherG)) continue;
+									for (FHairLODSettings& SiblingLod : LodGroups[OtherG].LODs)
+									{
+										if (SiblingLod.GlobalInterpolation == EGroomOverrideType::Auto)
+										{
+											SiblingLod.GlobalInterpolation = EGroomOverrideType::Enable;
+										}
+									}
+								}
+								GroomAsset->SetEnableGlobalInterpolation(false);
 								bPatchedGroup = true;
 								bModifiedGroom = true;
 								bPath2Modified = true;

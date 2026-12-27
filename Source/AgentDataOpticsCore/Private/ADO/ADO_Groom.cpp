@@ -23,6 +23,8 @@ namespace ADO_NS
 				Hooks.AuditGroomCardBindingAndRbfHealth = &GroomImpl::AuditGroomCardBindingAndRbfHealthImpl;
 				Hooks.AutoFixMetaHumanMediumGroomCardBinding = &GroomImpl::AutoFixMetaHumanMediumGroomCardBindingImpl;
 				Hooks.DoesMaterialSlotRequireHairStrandsUsage = &GroomImpl::DoesGroomMaterialSlotRequireHairStrandsUsageImpl;
+				Hooks.HasZeroRbfGlobalInterpCrashHazard = &GroomImpl::HasZeroRbfGlobalInterpolationRdgCrashHazardImpl;
+				Hooks.RebuildBindingAndRefreshComponent = &GroomImpl::RebuildGroomBindingAndRefreshComponentImpl;
 				RegisterGroomBackend(Hooks);
 			}
 		};
@@ -70,6 +72,8 @@ namespace ADO_NS
 		}
 
 		FGroomValidationReport Report;
+		Report.bPassed = false;
+		Report.FailureCodes.AddUnique(TEXT("GROOM_PLUGIN_NOT_ENABLED"));
 		Report.SummaryLog = TEXT("[AgentDataOptics — Groom] GROOM_PLUGIN_NOT_ENABLED: Enable Unreal Engine's built-in 'HairStrands' plugin (and restart Editor) to use Groom/HairStrands Data Optics.");
 		return Report;
 #endif

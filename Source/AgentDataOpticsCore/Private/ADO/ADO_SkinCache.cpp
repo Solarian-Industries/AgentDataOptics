@@ -55,7 +55,8 @@ namespace ADO_NS
 			return Stamp;
 		}
 
-		const FVector SafeOutAxis = ExpectedOutwardNormal.IsNearlyZero() ? FVector::ForwardVector : ExpectedOutwardNormal.GetSafeNormal();
+		const bool bCallerSpecifiedOutwardAxis = !ExpectedOutwardNormal.IsNearlyZero();
+		const FVector SafeOutAxis = bCallerSpecifiedOutwardAxis ? ExpectedOutwardNormal.GetSafeNormal() : FVector::ForwardVector;
 		FVector TanU, TanV;
 		SafeOutAxis.FindBestAxisVectors(TanU, TanV);
 		const float SafeFocusRad = FMath::Clamp(FocusRadiusCm, 0.75f, 250.0f);
@@ -313,7 +314,9 @@ namespace ADO_NS
 			if (!LocalAvgNormal.IsNearlyZero())
 			{
 				LocalAvgNormal.Normalize();
-				if (bAutoGbufferCamera && FVector::DotProduct(LocalAvgNormal, SafeOutAxis) > 0.25)
+				// Only auto-snap EvalOutAxis to LocalAvgNormal when the caller omitted ExpectedOutwardNormal;
+				// preserve explicit steep Overhead / UnderView inspection axes without snapping back to horizontal front normals!
+				if (bAutoGbufferCamera && !bCallerSpecifiedOutwardAxis && FVector::DotProduct(LocalAvgNormal, SafeOutAxis) > 0.25)
 				{
 					EvalOutAxis = LocalAvgNormal;
 					EvalOutAxis.FindBestAxisVectors(TanU, TanV);
@@ -396,6 +399,8 @@ namespace ADO_NS
 			};
 
 			TMap<uint64, TArray<FVector, TInlineAllocator<2>>> EdgeNormals;
+			TArray<FVector> CanonGeoNormalSum;
+			TSet<int32> InvertedNormalVerts;
 			float MinCompress = 999.0f;
 			float MaxStretch = 0.0f;
 
@@ -432,6 +437,7 @@ namespace ADO_NS
 					continue;
 				}
 				const FVector GeoN = RawCross / CrossLen;
+				const bool bTriInsideStrictFocus = (CentroidDistSq <= FocusRadSq);
 				FVector AvgVN = FVector::ZeroVector;
 				if (TargetGpu.WorldNormals.IsValidIndex(I0) && TargetGpu.WorldNormals.IsValidIndex(I1) && TargetGpu.WorldNormals.IsValidIndex(I2))
 				{
@@ -441,6 +447,20 @@ namespace ADO_NS
 					if (!N0.ContainsNaN() && !N1.ContainsNaN() && !N2.ContainsNaN())
 					{
 						AvgVN = (N0 + N1 + N2).GetSafeNormal();
+					}
+					// Record candidate per-corner inverted normals inside strict focus; verify against welded SmoothGeoN after loop
+					// so valid high-curvature smooth fold-rims/bevels (where CornerN == SmoothGeoN) never false-fire!
+					if (bTriInsideStrictFocus)
+					{
+						const int32 CornerIdx[3] = { I0, I1, I2 };
+						for (int32 c = 0; c < 3; ++c)
+						{
+							const FVector CornerN = TargetGpu.WorldNormals[CornerIdx[c]].GetSafeNormal();
+							if (!CornerN.IsNearlyZero() && FVector::DotProduct(CornerN, GeoN) < -0.08)
+							{
+								InvertedNormalVerts.Add(CornerIdx[c]);
+							}
+						}
 					}
 				}
 				if (!AvgVN.IsNearlyZero() && FVector::DotProduct(GeoN, AvgVN) < -0.20)
@@ -455,6 +475,14 @@ namespace ADO_NS
 				const uint32 C0 = GetCanonVertId(P0);
 				const uint32 C1 = GetCanonVertId(P1);
 				const uint32 C2 = GetCanonVertId(P2);
+				const int32 ReqCanonNum = static_cast<int32>(FMath::Max3(C0, C1, C2)) + 1;
+				if (CanonGeoNormalSum.Num() < ReqCanonNum)
+				{
+					CanonGeoNormalSum.SetNumZeroed(CanonVertPositions.Num());
+				}
+				CanonGeoNormalSum[C0] += RawCross;
+				CanonGeoNormalSum[C1] += RawCross;
+				CanonGeoNormalSum[C2] += RawCross;
 				const uint32 CanonPairs[3][2] = { { C0, C1 }, { C1, C2 }, { C2, C0 } };
 				for (int32 e = 0; e < 3; ++e)
 				{
@@ -499,6 +527,54 @@ namespace ADO_NS
 							}
 						}
 					}
+				}
+			}
+
+			if (InvertedNormalVerts.Num() > 0 && CanonGeoNormalSum.Num() > 0)
+			{
+				TSet<int32> ConfirmedInvertedVerts;
+				for (int32 CandV : InvertedNormalVerts)
+				{
+					if (!TargetGpu.WorldNormals.IsValidIndex(CandV) || !TargetGpu.WorldPositions.IsValidIndex(CandV)) continue;
+					const FVector CornerN = TargetGpu.WorldNormals[CandV].GetSafeNormal();
+					if (CornerN.IsNearlyZero()) continue;
+					const uint32 CId = GetCanonVertId(TargetGpu.WorldPositions[CandV]);
+					const FVector SmoothGeoN = CanonGeoNormalSum.IsValidIndex(static_cast<int32>(CId))
+						? CanonGeoNormalSum[static_cast<int32>(CId)].GetSafeNormal()
+						: FVector::ZeroVector;
+					if (SmoothGeoN.IsNearlyZero() || FVector::DotProduct(CornerN, SmoothGeoN) < 0.50)
+					{
+						ConfirmedInvertedVerts.Add(CandV);
+					}
+				}
+				InvertedNormalVerts = MoveTemp(ConfirmedInvertedVerts);
+			}
+			Stamp.GpuInvertedVertexNormalCount = InvertedNormalVerts.Num();
+			if (FocusVertIndices.Num() > 0 && CanonGeoNormalSum.Num() > 0)
+			{
+				TArray<float> ShadingVsGeoAnglesDeg;
+				ShadingVsGeoAnglesDeg.Reserve(FocusVertIndices.Num());
+				for (int32 fv : FocusVertIndices)
+				{
+					if (!TargetGpu.WorldNormals.IsValidIndex(fv) || !TargetGpu.WorldPositions.IsValidIndex(fv)) continue;
+					const FVector ShadN = TargetGpu.WorldNormals[fv].GetSafeNormal();
+					if (ShadN.IsNearlyZero() || ShadN.ContainsNaN()) continue;
+					const uint32 CId = GetCanonVertId(TargetGpu.WorldPositions[fv]);
+					if (!CanonGeoNormalSum.IsValidIndex(static_cast<int32>(CId))) continue;
+					const FVector SmoothGeoN = CanonGeoNormalSum[static_cast<int32>(CId)].GetSafeNormal();
+					if (SmoothGeoN.IsNearlyZero()) continue;
+					const float DivDeg = static_cast<float>(FMath::RadiansToDegrees(
+						FMath::Acos(FMath::Clamp(FVector::DotProduct(ShadN, SmoothGeoN), -1.0, 1.0))));
+					if (FMath::IsFinite(DivDeg))
+					{
+						ShadingVsGeoAnglesDeg.Add(DivDeg);
+					}
+				}
+				if (ShadingVsGeoAnglesDeg.Num() > 0)
+				{
+					ShadingVsGeoAnglesDeg.Sort();
+					const int32 P95Idx = FMath::Clamp((ShadingVsGeoAnglesDeg.Num() * 95) / 100, 0, ShadingVsGeoAnglesDeg.Num() - 1);
+					Stamp.GpuShadingVsSmoothGeoNormalP95Deg = ShadingVsGeoAnglesDeg[P95Idx];
 				}
 			}
 
@@ -1050,13 +1126,15 @@ namespace ADO_NS
 		}
 
 		Stamp.SummaryLog = FString::Printf(
-			TEXT("[AgentDataOptics — Mesh] %s | VRAM=%s LOD=%d Verts=%d Tris=%d | Folded=%d MaxDihed=%.1fdeg MaxSlope=%.1fdeg ShadingTilt=%.1fdeg Strain=[%.2fx..%.2fx] Prominence=%.1fmm Poke=%d Clear=%.1fmm | GBufferFg=%d Pinholes=%d GbufProm=%.1fmm MicroN=%.2fdeg NormStep=%.1fdeg BaseLum=%.3f Fallback=%s"),
+			TEXT("[AgentDataOptics — Mesh] %s | VRAM=%s LOD=%d Verts=%d Tris=%d | Folded=%d InvVertN=%d ShadVsGeoP95=%.1fdeg MaxDihed=%.1fdeg MaxSlope=%.1fdeg ShadingTilt=%.1fdeg Strain=[%.2fx..%.2fx] Prominence=%.1fmm Poke=%d Clear=%.1fmm | GBufferFg=%d Pinholes=%d GbufProm=%.1fmm MicroN=%.2fdeg NormStep=%.1fdeg BaseLum=%.3f Fallback=%s"),
 			*TargetComponent->GetName(),
 			Stamp.bReadActualGpuSkinCacheVram ? TEXT("YES") : TEXT("NO"),
 			Stamp.ActiveRenderedLOD,
 			Stamp.RenderedVertexCount,
 			Stamp.RenderedTriangleCount,
 			Stamp.GpuFoldedOrDegenerateTriangleCount,
+			Stamp.GpuInvertedVertexNormalCount,
+			Stamp.GpuShadingVsSmoothGeoNormalP95Deg,
 			Stamp.GpuMaxDihedralCreaseDeg,
 			Stamp.GpuMaxGeometricFaceSlopeDeg,
 			Stamp.GpuMaxShadingNormalTiltDeg,
@@ -1254,12 +1332,15 @@ namespace ADO_NS
 			if (!FMath::IsFinite(Stamp.GpuMaxDihedralCreaseDeg) ||
 				!FMath::IsFinite(Stamp.GpuMaxGeometricFaceSlopeDeg) ||
 				!FMath::IsFinite(Stamp.GpuMaxShadingNormalTiltDeg) ||
+				!FMath::IsFinite(Stamp.GpuShadingVsSmoothGeoNormalP95Deg) ||
 				!FMath::IsFinite(Stamp.GpuMaxEdgeStretchRatio) ||
 				!FMath::IsFinite(Stamp.GpuMinEdgeCompressionRatio))
 			{
 				bAnyNonFiniteMetric = true;
 			}
 			Report.WorstFoldedTriangleCount = FMath::Max(Report.WorstFoldedTriangleCount, Stamp.GpuFoldedOrDegenerateTriangleCount);
+			Report.WorstInvertedVertexNormalCount = FMath::Max(Report.WorstInvertedVertexNormalCount, Stamp.GpuInvertedVertexNormalCount);
+			Report.WorstShadingVsSmoothGeoNormalP95Deg = FMath::Max(Report.WorstShadingVsSmoothGeoNormalP95Deg, Stamp.GpuShadingVsSmoothGeoNormalP95Deg);
 			Report.WorstDihedralCreaseDeg = FMath::Max(Report.WorstDihedralCreaseDeg, Stamp.GpuMaxDihedralCreaseDeg);
 			Report.WorstEdgeStretchRatio = FMath::Max(Report.WorstEdgeStretchRatio, Stamp.GpuMaxEdgeStretchRatio);
 			Report.MinEdgeCompressionRatio = FMath::Min(Report.MinEdgeCompressionRatio, Stamp.GpuMinEdgeCompressionRatio);
@@ -1276,6 +1357,7 @@ namespace ADO_NS
 				: 0.0;
 			const double ViewScore =
 				static_cast<double>(Stamp.GpuFoldedOrDegenerateTriangleCount) * 50.0 +
+				static_cast<double>(Stamp.GpuInvertedVertexNormalCount) * 25.0 +
 				static_cast<double>(Stamp.GpuPokeThroughVertexCount) * 20.0 +
 				static_cast<double>(Stamp.GbufferBackgroundPinholePixelCount) * 10.0 +
 				SafeNormalStep +
@@ -1303,6 +1385,7 @@ namespace ADO_NS
 		else if (Report.bFallbackMaterialDetected) Report.FailureCode = TEXT("WORLD_GRID_FALLBACK_MATERIAL");
 		else if (Report.TotalPokeThroughVertexCount > 0) Report.FailureCode = TEXT("MESH_GARMENT_POKE_THROUGH");
 		else if (Report.WorstFoldedTriangleCount > 0) Report.FailureCode = TEXT("MESH_FOLDED_OR_DEGENERATE_TRIANGLES");
+		else if (Report.WorstInvertedVertexNormalCount > 0) Report.FailureCode = TEXT("MESH_INVERTED_OR_STALE_SHADING_NORMALS");
 		else if (Report.TotalBackgroundPinholePixels > 8) Report.FailureCode = TEXT("MESH_SURFACE_PINHOLES");
 		else if (bHasNonFiniteMetric) Report.FailureCode = TEXT("MESH_NON_FINITE_METRICS");
 

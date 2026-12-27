@@ -7,6 +7,7 @@
 #if ADO_WITH_PHYSICS_ASSET_OPTICS
 
 #include "ADO/ADO_PngStrip.h"
+#include "ADO/ADO_RhiGuards.h"
 
 #include "Animation/AnimAttributes.h"
 #include "Animation/AnimComposite.h"
@@ -16,16 +17,23 @@
 #include "Animation/AnimSequenceBase.h"
 #include "Animation/AnimStreamable.h"
 #include "Animation/AttributesRuntime.h"
+#include "Animation/MorphTarget.h"
 #include "Animation/Skeleton.h"
 #include "AnimationRuntime.h"
 #include "BoneContainer.h"
 #include "BonePose.h"
+#include "ClothingAsset.h"
+#include "Components/PrimitiveComponent.h"
 #include "Components/SkeletalMeshComponent.h"
+#include "Components/SkinnedMeshComponent.h"
+#include "Components/StaticMeshComponent.h"
 #include "Dom/JsonObject.h"
 #include "Engine/SkeletalMesh.h"
 #include "Engine/SkinnedAsset.h"
 #include "Engine/SkinnedAssetCommon.h"
+#include "Engine/StaticMesh.h"
 #include "HAL/FileManager.h"
+#include "Misc/App.h"
 #include "Misc/MemStack.h"
 #include "Misc/Paths.h"
 #include "PhysicsEngine/BoxElem.h"
@@ -35,15 +43,20 @@
 #include "PhysicsEngine/SphereElem.h"
 #include "PhysicsEngine/SphylElem.h"
 #include "PhysicsEngine/TaperedCapsuleElem.h"
+#include "RHI.h"
 #include "Rendering/SkeletalMeshLODRenderData.h"
 #include "Rendering/SkeletalMeshRenderData.h"
 #include "Rendering/SkinWeightVertexBuffer.h"
 #include "Serialization/JsonSerializer.h"
 #include "Serialization/JsonWriter.h"
+#include "StaticMeshResources.h"
 
 #if WITH_EDITOR
 	#include "MeshDescription.h"
+	#include "Rendering/SkeletalMeshLODModel.h"
+	#include "Rendering/SkeletalMeshModel.h"
 	#include "SkeletalMeshAttributes.h"
+	#include "StaticMeshAttributes.h"
 #endif
 
 namespace ADO_NS
@@ -59,6 +72,7 @@ namespace ADO_NS
 		struct FExtractedSurfaceMesh
 		{
 			bool bValid = false;
+			bool bFromRenderData = false;
 			int32 ActiveLOD = 0;
 			TArray<FVector3f> RestPositions;
 			TArray<FVector3f> RestVertexNormals;
@@ -282,14 +296,14 @@ namespace ADO_NS
 			}
 		}
 
-		static FExtractedSurfaceMesh ExtractSurfaceMesh(USkinnedAsset* SkinnedAsset, int32 RequestedLod)
+		static FExtractedSurfaceMesh ExtractSurfaceMesh(USkinnedAsset* SkinnedAsset, int32 RequestedLod, bool bRequireSkinWeights = true)
 		{
 			FExtractedSurfaceMesh Out;
 			if (!SkinnedAsset) return Out;
 
 			const FReferenceSkeleton& RefSkel = SkinnedAsset->GetRefSkeleton();
 			const int32 NumBones = RefSkel.GetNum();
-			if (NumBones <= 0) return Out;
+			if (bRequireSkinWeights && NumBones <= 0) return Out;
 
 			const FSkeletalMeshRenderData* RD = SkinnedAsset->GetResourceForRendering();
 			if (RD && RD->LODRenderData.Num() > 0)
@@ -412,10 +426,11 @@ namespace ADO_NS
 						}
 					}
 
-					// Require readable positive skin weights so Steps 4/6/7 never silently run against frozen rest-pose skin!
-					if (PositiveSkinVertCount > 0 && TempIndices.Num() >= 3)
+					// Require readable positive skin weights on body targets so Steps 4/6/7 never silently run against frozen rest-pose skin!
+					if ((!bRequireSkinWeights || PositiveSkinVertCount > 0) && TempIndices.Num() >= 3)
 					{
 						Out.bValid = true;
+						Out.bFromRenderData = true;
 						Out.ActiveLOD = SafeLod;
 						Out.RestPositions = MoveTemp(TempPos);
 						Out.RestVertexNormals = MoveTemp(TempNorm);
@@ -501,13 +516,616 @@ namespace ADO_NS
 								Out.ValidVertexMask[v2] = true;
 							}
 						}
-						// Require positive skin weights (matching RenderData path so Steps 4/6/7 never evaluate frozen rest skin).
-						Out.bValid = (Out.Indices.Num() >= 3 && EditorPositiveSkinVertCount > 0);
+						// Require positive skin weights on body targets (matching RenderData path so Steps 4/6/7 never evaluate frozen rest skin).
+						Out.bValid = (Out.Indices.Num() >= 3 && (!bRequireSkinWeights || EditorPositiveSkinVertCount > 0));
 					}
 				}
 			}
 #endif
 			return Out;
+		}
+
+		static bool ApplyActiveComponentMorphTargetsToMesh(
+			const USkeletalMeshComponent* SkelComp,
+			const USkeletalMesh* SkelMesh,
+			FExtractedSurfaceMesh& InOutMesh)
+		{
+			if (!SkelComp || !SkelMesh || InOutMesh.RestPositions.Num() == 0)
+			{
+				return false;
+			}
+
+			TMap<FName, float> EffectiveWeightsByName;
+			for (const auto& ActiveKV : SkelComp->ActiveMorphTargets)
+			{
+				const UMorphTarget* MT = ActiveKV.Key;
+				const int32 WeightIdx = ActiveKV.Value;
+				if (MT && SkelComp->MorphTargetWeights.IsValidIndex(WeightIdx))
+				{
+					const float W = SkelComp->MorphTargetWeights[WeightIdx];
+					if (FMath::IsFinite(W) && !FMath::IsNearlyZero(W, 1.0e-4f))
+					{
+						EffectiveWeightsByName.Add(MT->GetFName(), W);
+					}
+				}
+			}
+			for (const auto& CurveKV : SkelComp->GetMorphTargetCurves())
+			{
+				if (!FMath::IsFinite(CurveKV.Value) || FMath::IsNearlyZero(CurveKV.Value, 1.0e-4f))
+				{
+					EffectiveWeightsByName.Remove(CurveKV.Key);
+				}
+				else
+				{
+					EffectiveWeightsByName.Add(CurveKV.Key, CurveKV.Value);
+				}
+			}
+			if (EffectiveWeightsByName.Num() == 0)
+			{
+				return false;
+			}
+
+			bool bAppliedAny = false;
+			const int32 NumVerts = InOutMesh.RestPositions.Num();
+			const bool bHasNormals = (InOutMesh.RestVertexNormals.Num() == NumVerts);
+
+			if (InOutMesh.bFromRenderData)
+			{
+				for (const auto& KV : EffectiveWeightsByName)
+				{
+					const UMorphTarget* MT = SkelMesh->FindMorphTarget(KV.Key);
+					if (!MT || !MT->HasDataForLOD(InOutMesh.ActiveLOD))
+					{
+						continue;
+					}
+					const float W = KV.Value;
+					for (FMorphTargetDeltaIterator It = MT->GetDeltaIteratorForLOD(InOutMesh.ActiveLOD); !It.AtEnd(); ++It)
+					{
+						const FMorphTargetDelta& Delta = *It;
+						const int32 VIdx = static_cast<int32>(Delta.SourceIdx);
+						if (InOutMesh.RestPositions.IsValidIndex(VIdx) && !Delta.PositionDelta.ContainsNaN())
+						{
+							InOutMesh.RestPositions[VIdx] += Delta.PositionDelta * W;
+							if (bHasNormals && !Delta.TangentZDelta.ContainsNaN())
+							{
+								InOutMesh.RestVertexNormals[VIdx] += Delta.TangentZDelta * W;
+							}
+							bAppliedAny = true;
+						}
+					}
+				}
+#if WITH_EDITOR
+				// Fallback when morph deltas exist in LOD0 FMeshDescription but UMorphTarget hasn't been rebuilt:
+				// translate RenderData vertex indices -> FVertexID strictly via LOD0 MeshToImportVertexMap!
+				if (!bAppliedAny && InOutMesh.ActiveLOD == 0 && SkelMesh->IsValidLODIndex(0) && SkelMesh->HasMeshDescription(0))
+				{
+					const FSkeletalMeshModel* ImpModel = SkelMesh->GetImportedModel();
+					const TArray<int32>* RenderToImport = (ImpModel && ImpModel->LODModels.Num() > 0 &&
+						ImpModel->LODModels[0].MeshToImportVertexMap.Num() == NumVerts)
+						? &ImpModel->LODModels[0].MeshToImportVertexMap
+						: nullptr;
+					if (RenderToImport)
+					{
+						if (const FMeshDescription* MD = SkelMesh->GetMeshDescription(0); MD && !MD->IsEmpty())
+						{
+							FSkeletalMeshConstAttributes Attrs(*MD);
+							for (const auto& KV : EffectiveWeightsByName)
+							{
+								if (!Attrs.HasMorphTargetPositionsAttribute(KV.Key)) continue;
+								const TVertexAttributesConstRef<FVector3f> MorphPos = Attrs.GetVertexMorphPositionDelta(KV.Key);
+								if (!MorphPos.IsValid()) continue;
+								const float W = KV.Value;
+								for (int32 rv = 0; rv < NumVerts; ++rv)
+								{
+									const FVertexID VID((*RenderToImport)[rv]);
+									if (!MD->IsVertexValid(VID)) continue;
+									const FVector3f D = MorphPos[VID];
+									if (!D.ContainsNaN() && !D.IsNearlyZero(1.0e-5f))
+									{
+										InOutMesh.RestPositions[rv] += D * W;
+										bAppliedAny = true;
+									}
+								}
+							}
+						}
+					}
+				}
+#endif
+			}
+			else
+			{
+#if WITH_EDITOR
+				if (SkelMesh->IsValidLODIndex(InOutMesh.ActiveLOD) && SkelMesh->HasMeshDescription(InOutMesh.ActiveLOD))
+				{
+					if (const FMeshDescription* MD = SkelMesh->GetMeshDescription(InOutMesh.ActiveLOD); MD && !MD->IsEmpty())
+					{
+						FSkeletalMeshConstAttributes Attrs(*MD);
+						for (const auto& KV : EffectiveWeightsByName)
+						{
+							if (!Attrs.HasMorphTargetPositionsAttribute(KV.Key)) continue;
+							const TVertexAttributesConstRef<FVector3f> MorphPos = Attrs.GetVertexMorphPositionDelta(KV.Key);
+							if (!MorphPos.IsValid()) continue;
+							const float W = KV.Value;
+							for (const FVertexID VID : MD->Vertices().GetElementIDs())
+							{
+								const int32 VIdx = VID.GetValue();
+								const FVector3f D = MorphPos[VID];
+								if (InOutMesh.RestPositions.IsValidIndex(VIdx) && !D.ContainsNaN() && !D.IsNearlyZero(1.0e-5f))
+								{
+									InOutMesh.RestPositions[VIdx] += D * W;
+									bAppliedAny = true;
+								}
+							}
+						}
+					}
+				}
+				// Fallback when InOutMesh came from LOD0 FMeshDescription and deltas live on UMorphTarget:
+				// map RenderData SourceIdx -> FVertexID via LOD0 MeshToImportVertexMap with per-morph dedup across UV splits!
+				if (!bAppliedAny && InOutMesh.ActiveLOD == 0)
+				{
+					const FSkeletalMeshModel* ImpModel = SkelMesh->GetImportedModel();
+					const TArray<int32>* RenderToImport = (ImpModel && ImpModel->LODModels.Num() > 0 &&
+						ImpModel->LODModels[0].MeshToImportVertexMap.Num() > 0)
+						? &ImpModel->LODModels[0].MeshToImportVertexMap
+						: nullptr;
+					if (RenderToImport)
+					{
+						for (const auto& KV : EffectiveWeightsByName)
+						{
+							const UMorphTarget* MT = SkelMesh->FindMorphTarget(KV.Key);
+							if (!MT || !MT->HasDataForLOD(0)) continue;
+							const float W = KV.Value;
+							TBitArray<> AppliedImportVerts(false, NumVerts);
+							for (FMorphTargetDeltaIterator It = MT->GetDeltaIteratorForLOD(0); !It.AtEnd(); ++It)
+							{
+								const FMorphTargetDelta& Delta = *It;
+								const int32 RenderIdx = static_cast<int32>(Delta.SourceIdx);
+								if (!RenderToImport->IsValidIndex(RenderIdx) || Delta.PositionDelta.ContainsNaN()) continue;
+								const int32 ImportIdx = (*RenderToImport)[RenderIdx];
+								if (InOutMesh.RestPositions.IsValidIndex(ImportIdx) && !AppliedImportVerts[ImportIdx])
+								{
+									InOutMesh.RestPositions[ImportIdx] += Delta.PositionDelta * W;
+									AppliedImportVerts[ImportIdx] = true;
+									bAppliedAny = true;
+								}
+							}
+						}
+					}
+				}
+#endif
+			}
+
+			if (bAppliedAny)
+			{
+				// Recompute smooth vertex normals from deformed triangles so SDF surface sign stays accurate over large morphs.
+				InOutMesh.RestVertexNormals.Init(FVector3f::ZeroVector, NumVerts);
+				for (int32 i = 0; i + 2 < InOutMesh.Indices.Num(); i += 3)
+				{
+					const uint32 i0 = InOutMesh.Indices[i], i1 = InOutMesh.Indices[i + 1], i2 = InOutMesh.Indices[i + 2];
+					if (i0 >= static_cast<uint32>(NumVerts) || i1 >= static_cast<uint32>(NumVerts) || i2 >= static_cast<uint32>(NumVerts))
+					{
+						continue;
+					}
+					const FVector3f AreaN = FVector3f::CrossProduct(
+						InOutMesh.RestPositions[i2] - InOutMesh.RestPositions[i0],
+						InOutMesh.RestPositions[i1] - InOutMesh.RestPositions[i0]);
+					if (!AreaN.ContainsNaN())
+					{
+						InOutMesh.RestVertexNormals[i0] += AreaN;
+						InOutMesh.RestVertexNormals[i1] += AreaN;
+						InOutMesh.RestVertexNormals[i2] += AreaN;
+					}
+				}
+				for (int32 v = 0; v < NumVerts; ++v)
+				{
+					InOutMesh.RestVertexNormals[v] = InOutMesh.RestVertexNormals[v].GetSafeNormal();
+				}
+			}
+			return bAppliedAny;
+		}
+
+		static bool TryExtractStaticMeshSurface(
+			const UStaticMesh* StaticMesh,
+			int32 RequestedLod,
+			TArray<FVector3f>& OutPositions,
+			TArray<FVector3f>& OutNormals,
+			TArray<uint32>& OutIndices)
+		{
+			OutPositions.Reset();
+			OutNormals.Reset();
+			OutIndices.Reset();
+			if (!StaticMesh) return false;
+
+			if (const FStaticMeshRenderData* RD = StaticMesh->GetRenderData(); RD && RD->LODResources.Num() > 0)
+			{
+				const int32 SafeLod = FMath::Clamp(RequestedLod, 0, RD->LODResources.Num() - 1);
+				const FStaticMeshLODResources& LodRes = RD->LODResources[SafeLod];
+				const FPositionVertexBuffer& PosVB = LodRes.VertexBuffers.PositionVertexBuffer;
+				const FStaticMeshVertexBuffer& SMVB = LodRes.VertexBuffers.StaticMeshVertexBuffer;
+				const uint32 NumV = PosVB.GetNumVertices();
+				const bool bCanReadPos = (!FPlatformProperties::RequiresCookedData() || PosVB.GetAllowCPUAccess());
+				const FIndexArrayView IdxView = (!FPlatformProperties::RequiresCookedData() || LodRes.IndexBuffer.GetAllowCPUAccess())
+					? LodRes.IndexBuffer.GetArrayView()
+					: FIndexArrayView();
+				if (bCanReadPos && NumV > 0 && IdxView.Num() >= 3)
+				{
+					OutPositions.SetNumUninitialized(NumV);
+					OutNormals.Init(FVector3f::ZeroVector, NumV);
+					const bool bCanReadNorm = (SMVB.GetNumVertices() == NumV) && (!FPlatformProperties::RequiresCookedData() || SMVB.GetAllowCPUAccess());
+					for (uint32 v = 0; v < NumV; ++v)
+					{
+						OutPositions[v] = PosVB.VertexPosition(v);
+						if (bCanReadNorm)
+						{
+							const FVector4f TZ = SMVB.VertexTangentZ(v);
+							OutNormals[v] = FVector3f(TZ.X, TZ.Y, TZ.Z).GetSafeNormal();
+						}
+					}
+					OutIndices.Reserve(IdxView.Num());
+					for (int32 i = 0; i + 2 < IdxView.Num(); i += 3)
+					{
+						const uint32 i0 = IdxView[i], i1 = IdxView[i + 1], i2 = IdxView[i + 2];
+						if (i0 < NumV && i1 < NumV && i2 < NumV)
+						{
+							OutIndices.Add(i0);
+							OutIndices.Add(i1);
+							OutIndices.Add(i2);
+						}
+					}
+					if (OutIndices.Num() >= 3) return true;
+				}
+			}
+
+#if WITH_EDITOR
+			const int32 SafeLod = FMath::Clamp(RequestedLod, 0, FMath::Max(0, StaticMesh->GetNumSourceModels() - 1));
+			if (StaticMesh->IsMeshDescriptionValid(SafeLod))
+			{
+				if (const FMeshDescription* MD = StaticMesh->GetMeshDescription(SafeLod); MD && !MD->IsEmpty())
+				{
+					const FVector3f BuildScale3f(StaticMesh->GetSourceModel(SafeLod).BuildSettings.BuildScale3D);
+					const FVector3f InvSafeBuildScale(
+						FMath::Abs(BuildScale3f.X) > 1.0e-5f ? (1.0f / BuildScale3f.X) : 1.0f,
+						FMath::Abs(BuildScale3f.Y) > 1.0e-5f ? (1.0f / BuildScale3f.Y) : 1.0f,
+						FMath::Abs(BuildScale3f.Z) > 1.0e-5f ? (1.0f / BuildScale3f.Z) : 1.0f);
+					const bool bBuildMirrored = ((BuildScale3f.X * BuildScale3f.Y * BuildScale3f.Z) < 0.0f);
+					FStaticMeshConstAttributes Attrs(*MD);
+					const TVertexAttributesConstRef<FVector3f> VPos = MD->GetVertexPositions();
+					const TVertexInstanceAttributesConstRef<FVector3f> INorm = Attrs.GetVertexInstanceNormals();
+					const int32 MaxVID = MD->Vertices().GetArraySize();
+					OutPositions.Init(FVector3f::ZeroVector, MaxVID);
+					OutNormals.Init(FVector3f::ZeroVector, MaxVID);
+					for (const FVertexID VID : MD->Vertices().GetElementIDs())
+					{
+						const int32 VIdx = VID.GetValue();
+						OutPositions[VIdx] = VPos[VID] * BuildScale3f;
+						if (INorm.IsValid())
+						{
+							FVector3f NSum = FVector3f::ZeroVector;
+							for (const FVertexInstanceID VIID : MD->GetVertexVertexInstanceIDs(VID))
+							{
+								if (!INorm[VIID].ContainsNaN()) NSum += (INorm[VIID] * InvSafeBuildScale);
+							}
+							OutNormals[VIdx] = NSum.GetSafeNormal();
+						}
+					}
+					for (const FTriangleID TID : MD->Triangles().GetElementIDs())
+					{
+						const TArrayView<const FVertexInstanceID> TI = MD->GetTriangleVertexInstances(TID);
+						if (TI.Num() < 3) continue;
+						const uint32 v0 = static_cast<uint32>(MD->GetVertexInstanceVertex(TI[0]).GetValue());
+						const uint32 v1 = static_cast<uint32>(MD->GetVertexInstanceVertex(TI[1]).GetValue());
+						const uint32 v2 = static_cast<uint32>(MD->GetVertexInstanceVertex(TI[2]).GetValue());
+						if (v0 < static_cast<uint32>(MaxVID) && v1 < static_cast<uint32>(MaxVID) && v2 < static_cast<uint32>(MaxVID))
+						{
+							OutIndices.Add(v0);
+							OutIndices.Add(bBuildMirrored ? v2 : v1);
+							OutIndices.Add(bBuildMirrored ? v1 : v2);
+						}
+					}
+					return OutIndices.Num() >= 3;
+				}
+			}
+#endif
+			return false;
+		}
+
+		static FVector3f TransformNormalInverseTranspose(const FTransform& Xf, const FVector& N)
+		{
+			const FVector Scale = Xf.GetScale3D();
+			const FVector InvSafeScale(
+				FMath::Abs(Scale.X) > 1.0e-5 ? (1.0 / Scale.X) : 1.0,
+				FMath::Abs(Scale.Y) > 1.0e-5 ? (1.0 / Scale.Y) : 1.0,
+				FMath::Abs(Scale.Z) > 1.0e-5 ? (1.0 / Scale.Z) : 1.0);
+			return FVector3f(Xf.GetRotation().RotateVector(N * InvSafeScale).GetSafeNormal());
+		}
+
+		static void SwapTriangleWindingIfNegativeScale(const FTransform& Xf, TArray<uint32>& InOutIndices)
+		{
+			const FVector S = Xf.GetScale3D();
+			if ((S.X * S.Y * S.Z) < 0.0)
+			{
+				for (int32 i = 0; i + 2 < InOutIndices.Num(); i += 3)
+				{
+					Swap(InOutIndices[i + 1], InOutIndices[i + 2]);
+				}
+			}
+		}
+
+		static float ReflectGarmentClothCollisionThicknessCm(const USkinnedAsset* SkinnedAsset)
+		{
+			const USkeletalMesh* SkelMesh = Cast<const USkeletalMesh>(SkinnedAsset);
+			if (!SkelMesh) return 0.0f;
+			for (UClothingAssetBase* Base : SkelMesh->GetMeshClothingAssets())
+			{
+				const UClothingAssetCommon* Cloth = Cast<const UClothingAssetCommon>(Base);
+				if (!Cloth) continue;
+				for (const auto& ConfigKV : Cloth->ClothConfigs)
+				{
+					const UObject* CfgObj = ConfigKV.Value;
+					if (!CfgObj || !CfgObj->GetClass()) continue;
+					if (const FFloatProperty* ThickProp = FindFProperty<FFloatProperty>(CfgObj->GetClass(), TEXT("CollisionThickness")))
+					{
+						const float Val = ThickProp->GetPropertyValue_InContainer(CfgObj);
+						if (FMath::IsFinite(Val) && Val > 0.0f)
+						{
+							return Val;
+						}
+					}
+				}
+			}
+			return 0.0f;
+		}
+
+		static bool TryExtractGarmentRestSurfaceInBodyCS(
+			UObject* GarmentObj,
+			const USkeletalMeshComponent* BodyComp,
+			int32 RequestedLod,
+			TArray<FVector3f>& OutPositions,
+			TArray<FVector3f>& OutNormals,
+			TArray<uint32>& OutIndices,
+			float& OutReflectedThicknessCm,
+			FString& OutGarmentName)
+		{
+			OutPositions.Reset();
+			OutNormals.Reset();
+			OutIndices.Reset();
+			OutReflectedThicknessCm = 0.0f;
+			OutGarmentName.Reset();
+			if (!IsValid(GarmentObj) || GarmentObj->HasAnyFlags(RF_ClassDefaultObject | RF_ArchetypeObject))
+			{
+				return false;
+			}
+			OutGarmentName = GarmentObj->GetName();
+
+			FTransform GarmentToBody = FTransform::Identity;
+			bool bApplyGarmentToBody = false;
+			if (const UPrimitiveComponent* GarmentPrim = Cast<UPrimitiveComponent>(GarmentObj))
+			{
+				const USkinnedMeshComponent* GarmentSkinned = Cast<USkinnedMeshComponent>(GarmentPrim);
+				const bool bFollowsLeader = (GarmentSkinned && GarmentSkinned->LeaderPoseComponent.IsValid());
+				if (BodyComp && !bFollowsLeader && !BodyComp->GetComponentTransform().GetScale3D().IsNearlyZero())
+				{
+					GarmentToBody = GarmentPrim->GetComponentTransform() * BodyComp->GetComponentTransform().Inverse();
+					bApplyGarmentToBody = !GarmentToBody.Equals(FTransform::Identity, 1.0e-3f);
+				}
+			}
+
+			if (USkinnedMeshComponent* GarmentSkinnedComp = Cast<USkinnedMeshComponent>(GarmentObj))
+			{
+				if (USkinnedAsset* SkinnedAsset = GarmentSkinnedComp->GetSkinnedAsset())
+				{
+					OutReflectedThicknessCm = ReflectGarmentClothCollisionThicknessCm(SkinnedAsset);
+					FExtractedSurfaceMesh Surf = ExtractSurfaceMesh(SkinnedAsset, RequestedLod, /*bRequireSkinWeights=*/false);
+					if (Surf.bValid && Surf.Indices.Num() >= 3)
+					{
+						if (const USkeletalMeshComponent* GarmentSkelComp = Cast<USkeletalMeshComponent>(GarmentSkinnedComp))
+						{
+							if (const USkeletalMesh* GarmentSkelMesh = Cast<USkeletalMesh>(SkinnedAsset))
+							{
+								ApplyActiveComponentMorphTargetsToMesh(GarmentSkelComp, GarmentSkelMesh, Surf);
+							}
+						}
+						OutPositions = MoveTemp(Surf.RestPositions);
+						OutNormals = MoveTemp(Surf.RestVertexNormals);
+						OutIndices = MoveTemp(Surf.Indices);
+					}
+				}
+				if (OutIndices.Num() < 3)
+				{
+					FActualGpuMeshReadbackData Readback;
+					if (ExtractActualWorldGeometryForPrimitive(GarmentSkinnedComp, Readback) && Readback.Indices.Num() >= 3)
+					{
+						const FTransform WorldToBody = (BodyComp && !BodyComp->GetComponentTransform().GetScale3D().IsNearlyZero())
+							? BodyComp->GetComponentTransform().Inverse()
+							: GarmentSkinnedComp->GetComponentTransform().Inverse();
+						OutPositions.SetNumUninitialized(Readback.WorldPositions.Num());
+						OutNormals.Init(FVector3f::ZeroVector, Readback.WorldPositions.Num());
+						for (int32 v = 0; v < Readback.WorldPositions.Num(); ++v)
+						{
+							OutPositions[v] = FVector3f(WorldToBody.TransformPosition(Readback.WorldPositions[v]));
+							if (Readback.WorldNormals.IsValidIndex(v))
+							{
+								OutNormals[v] = TransformNormalInverseTranspose(WorldToBody, Readback.WorldNormals[v]);
+							}
+						}
+						OutIndices = MoveTemp(Readback.Indices);
+						SwapTriangleWindingIfNegativeScale(WorldToBody, OutIndices);
+						bApplyGarmentToBody = false;
+					}
+				}
+			}
+			else if (USkinnedAsset* SkinnedAsset = Cast<USkinnedAsset>(GarmentObj))
+			{
+				OutReflectedThicknessCm = ReflectGarmentClothCollisionThicknessCm(SkinnedAsset);
+				FExtractedSurfaceMesh Surf = ExtractSurfaceMesh(SkinnedAsset, RequestedLod, /*bRequireSkinWeights=*/false);
+				if (Surf.bValid && Surf.Indices.Num() >= 3)
+				{
+					OutPositions = MoveTemp(Surf.RestPositions);
+					OutNormals = MoveTemp(Surf.RestVertexNormals);
+					OutIndices = MoveTemp(Surf.Indices);
+				}
+			}
+			else if (const UStaticMeshComponent* StaticComp = Cast<UStaticMeshComponent>(GarmentObj))
+			{
+				TryExtractStaticMeshSurface(StaticComp->GetStaticMesh(), RequestedLod, OutPositions, OutNormals, OutIndices);
+			}
+			else if (const UStaticMesh* StaticMesh = Cast<UStaticMesh>(GarmentObj))
+			{
+				TryExtractStaticMeshSurface(StaticMesh, RequestedLod, OutPositions, OutNormals, OutIndices);
+			}
+			else if (UPrimitiveComponent* PrimComp = Cast<UPrimitiveComponent>(GarmentObj))
+			{
+				FActualGpuMeshReadbackData Readback;
+				if (ExtractActualWorldGeometryForPrimitive(PrimComp, Readback) && Readback.Indices.Num() >= 3)
+				{
+					const FTransform WorldToBody = (BodyComp && !BodyComp->GetComponentTransform().GetScale3D().IsNearlyZero())
+						? BodyComp->GetComponentTransform().Inverse()
+						: PrimComp->GetComponentTransform().Inverse();
+					OutPositions.SetNumUninitialized(Readback.WorldPositions.Num());
+					OutNormals.Init(FVector3f::ZeroVector, Readback.WorldPositions.Num());
+					for (int32 v = 0; v < Readback.WorldPositions.Num(); ++v)
+					{
+						OutPositions[v] = FVector3f(WorldToBody.TransformPosition(Readback.WorldPositions[v]));
+						if (Readback.WorldNormals.IsValidIndex(v))
+						{
+							OutNormals[v] = TransformNormalInverseTranspose(WorldToBody, Readback.WorldNormals[v]);
+						}
+					}
+					OutIndices = MoveTemp(Readback.Indices);
+					SwapTriangleWindingIfNegativeScale(WorldToBody, OutIndices);
+					bApplyGarmentToBody = false;
+				}
+			}
+
+			if (OutIndices.Num() < 3 || OutPositions.Num() == 0)
+			{
+				return false;
+			}
+			if (bApplyGarmentToBody)
+			{
+				for (int32 v = 0; v < OutPositions.Num(); ++v)
+				{
+					OutPositions[v] = FVector3f(GarmentToBody.TransformPosition(FVector(OutPositions[v])));
+					if (OutNormals.IsValidIndex(v) && !OutNormals[v].IsNearlyZero())
+					{
+						OutNormals[v] = TransformNormalInverseTranspose(GarmentToBody, FVector(OutNormals[v]));
+					}
+				}
+				SwapTriangleWindingIfNegativeScale(GarmentToBody, OutIndices);
+			}
+			return true;
+		}
+
+		static bool SegmentHitsAnyTriangleInGrid(
+			const FSurfaceTriGrid& Grid,
+			const FVector& StartPt,
+			const FVector& EndPt)
+		{
+			if (Grid.Tris.Num() == 0) return false;
+			const FVector SegDelta = EndPt - StartPt;
+			const double SegLenSq = SegDelta.SizeSquared();
+			if (SegLenSq <= 1.0e-6) return false;
+
+			auto TestSegmentTri = [&](const FMeshTri& T) -> bool
+			{
+				const FVector E1 = T.P1 - T.P0;
+				const FVector E2 = T.P2 - T.P0;
+				const FVector H = FVector::CrossProduct(SegDelta, E2);
+				const double A = FVector::DotProduct(E1, H);
+				if (FMath::Abs(A) <= 1.0e-9) return false;
+				const double F = 1.0 / A;
+				const FVector S = StartPt - T.P0;
+				const double U = F * FVector::DotProduct(S, H);
+				if (U < -1.0e-4 || U > 1.0001) return false;
+				const FVector Q = FVector::CrossProduct(S, E1);
+				const double V = F * FVector::DotProduct(SegDelta, Q);
+				if (V < -1.0e-4 || U + V > 1.0001) return false;
+				const double HitT = F * FVector::DotProduct(E2, Q);
+				return (HitT > 0.03 && HitT < 0.97);
+			};
+
+			const FVector MinP = StartPt.ComponentMin(EndPt);
+			const FVector MaxP = StartPt.ComponentMax(EndPt);
+			const FIntVector CMin = QuantizeCell(MinP, Grid.CellSizeCm);
+			const FIntVector CMax = QuantizeCell(MaxP, Grid.CellSizeCm);
+			const int64 SpanCells =
+				(static_cast<int64>(CMax.X) - static_cast<int64>(CMin.X) + 1) *
+				(static_cast<int64>(CMax.Y) - static_cast<int64>(CMin.Y) + 1) *
+				(static_cast<int64>(CMax.Z) - static_cast<int64>(CMin.Z) + 1);
+			if (SpanCells > 0 && SpanCells <= 512)
+			{
+				TSet<int32> Tested;
+				for (int32 gx = CMin.X; gx <= CMax.X; ++gx)
+				{
+					for (int32 gy = CMin.Y; gy <= CMax.Y; ++gy)
+					{
+						for (int32 gz = CMin.Z; gz <= CMax.Z; ++gz)
+						{
+							if (const TArray<int32>* Bucket = Grid.Grid.Find(FIntVector(gx, gy, gz)))
+							{
+								for (const int32 TIdx : *Bucket)
+								{
+									bool bAlready = false;
+									Tested.Add(TIdx, &bAlready);
+									if (!bAlready && TestSegmentTri(Grid.Tris[TIdx]))
+									{
+										return true;
+									}
+								}
+							}
+						}
+					}
+				}
+				for (const int32 TIdx : Grid.OversizedTris)
+				{
+					if (!Tested.Contains(TIdx) && TestSegmentTri(Grid.Tris[TIdx]))
+					{
+						return true;
+					}
+				}
+				return false;
+			}
+
+			for (const FMeshTri& T : Grid.Tris)
+			{
+				if (TestSegmentTri(T)) return true;
+			}
+			return false;
+		}
+
+		static FVector ComputeOutwardPushDirectionFromPrimitive(const FColliderPrimitiveInstance& Prim, const FVector& P)
+		{
+			if (Prim.Kind == EColliderShapeKind::Sphere)
+			{
+				return (P - Prim.CenterCS).GetSafeNormal();
+			}
+			if (Prim.Kind == EColliderShapeKind::Sphyl || Prim.Kind == EColliderShapeKind::TaperedCapsule)
+			{
+				const FVector BA = Prim.P0CS - Prim.P1CS;
+				const double H = BA.Size();
+				if (H <= 1.0e-5)
+				{
+					return (P - Prim.CenterCS).GetSafeNormal();
+				}
+				const FVector Axis = BA / H;
+				const double S = FMath::Clamp(FVector::DotProduct(P - Prim.P1CS, Axis), 0.0, H);
+				return (P - (Prim.P1CS + Axis * S)).GetSafeNormal();
+			}
+			if (Prim.Kind == EColliderShapeKind::Box)
+			{
+				const FVector Local = Prim.ElemCS.InverseTransformPositionNoScale(P);
+				const FVector Clamped(
+					FMath::Clamp(Local.X, -Prim.BoxHalfExtents.X, Prim.BoxHalfExtents.X),
+					FMath::Clamp(Local.Y, -Prim.BoxHalfExtents.Y, Prim.BoxHalfExtents.Y),
+					FMath::Clamp(Local.Z, -Prim.BoxHalfExtents.Z, Prim.BoxHalfExtents.Z));
+				const FVector Diff = Local - Clamped;
+				if (!Diff.IsNearlyZero())
+				{
+					return Prim.ElemCS.TransformVectorNoScale(Diff).GetSafeNormal();
+				}
+				return (P - Prim.CenterCS).GetSafeNormal();
+			}
+			return (P - Prim.CenterCS).GetSafeNormal();
 		}
 
 		static void BuildSurfaceTriGrid(
@@ -922,15 +1540,14 @@ namespace ADO_NS
 			{
 				const FVector XAx = Prim.ElemCS.GetUnitAxis(EAxis::X);
 				const FVector YAx = Prim.ElemCS.GetUnitAxis(EAxis::Y);
-				const FVector ZAx = Prim.AxisCS;
 				const double R0 = static_cast<double>(Prim.Radius0);
 				const double R1 = static_cast<double>(Prim.Radius1);
 				const double H = FVector::Dist(Prim.P0CS, Prim.P1CS);
-				// Exact tangent-cone geometry (matches true conical hull tangent to both end spheres!)
-				if (H <= 1.0e-4 || FMath::Abs(R1 - R0) >= H)
+				// Exact UE 5.9 Chaos::FTaperedCapsule::PhiWithNormal zero-level surface (TaperedCapsule.h:111-119 &
+				// ChaosClothingSimulationCollider.cpp:680-687): orthogonal axis projection clamped to [0, H] with
+				// linearly interpolated radius Lerp(R1, R0, s / H) + upper R0 hemisphere at P0CS + lower R1 hemisphere at P1CS.
+				if (H <= 1.0e-4)
 				{
-					// Degenerate tapered capsule where one sphere encloses the other -> sample the larger sphere
-					const FVector DomCenter = (R0 >= R1) ? Prim.P0CS : Prim.P1CS;
 					const double DomR = FMath::Max(R0, R1);
 					constexpr int32 N = 48;
 					Prim.SurfaceSamplesCS.Reserve(N);
@@ -940,19 +1557,12 @@ namespace ADO_NS
 						const double Rxy = FMath::Sqrt(FMath::Max(0.0, 1.0 - Y * Y));
 						const double Theta = GoldenAngle * static_cast<double>(i);
 						const FVector Dir(FMath::Cos(Theta) * Rxy, FMath::Sin(Theta) * Rxy, Y);
-						Prim.SurfaceSamplesCS.Add(DomCenter + Dir * DomR);
+						Prim.SurfaceSamplesCS.Add(Prim.CenterCS + Dir * DomR);
 					}
 				}
 				else
 				{
-					const double SinAlpha = FMath::Clamp((R1 - R0) / H, -0.9999, 0.9999);
-					const double CosAlpha = FMath::Sqrt(FMath::Max(0.0, 1.0 - SinAlpha * SinAlpha));
-					const double Alpha = FMath::Asin(SinAlpha);
-					const FVector TanCenter1 = Prim.P1CS + ZAx * (R1 * SinAlpha);
-					const FVector TanCenter0 = Prim.P0CS + ZAx * (R0 * SinAlpha);
-					const double TanRad1 = R1 * CosAlpha;
-					const double TanRad0 = R0 * CosAlpha;
-
+					const FVector Axis = (Prim.P0CS - Prim.P1CS) / H;
 					constexpr int32 Segs = 12;
 					const int32 AxialRings = FMath::Clamp(FMath::RoundToInt(Prim.CylinderLength / 2.5f) + 2, 5, 13);
 					Prim.SurfaceSamplesCS.Reserve(AxialRings * Segs + 2 * (Segs + 1));
@@ -960,8 +1570,8 @@ namespace ADO_NS
 					for (int32 r = 0; r < AxialRings; ++r)
 					{
 						const double T = (AxialRings > 1) ? (static_cast<double>(r) / static_cast<double>(AxialRings - 1)) : 0.5;
-						const FVector RingCenter = FMath::Lerp(TanCenter1, TanCenter0, T);
-						const double Rad = FMath::Lerp(TanRad1, TanRad0, T);
+						const FVector RingCenter = FMath::Lerp(Prim.P1CS, Prim.P0CS, T);
+						const double Rad = FMath::Lerp(R1, R0, T);
 						for (int32 s = 0; s < Segs; ++s)
 						{
 							const double Ang = (2.0 * UE_DOUBLE_PI * static_cast<double>(s)) / static_cast<double>(Segs);
@@ -969,19 +1579,19 @@ namespace ADO_NS
 							Prim.SurfaceSamplesCS.Add(RingCenter + Radial * Rad);
 						}
 					}
-					// Top spherical cap [Alpha .. +PI/2] around P0 (Radius0) and Bottom cap [-PI/2 .. Alpha] around P1 (Radius1)
-					Prim.SurfaceSamplesCS.Add(Prim.P0CS + ZAx * R0);
-					Prim.SurfaceSamplesCS.Add(Prim.P1CS - ZAx * R1);
-					const double TopMidElev = 0.5 * (Alpha + 0.5 * UE_DOUBLE_PI);
-					const double BotMidElev = 0.5 * (-0.5 * UE_DOUBLE_PI + Alpha);
+					// Top hemisphere [0 .. +PI/2] around P0CS (Radius0) and Bottom hemisphere [-PI/2 .. 0] around P1CS (Radius1)
+					Prim.SurfaceSamplesCS.Add(Prim.P0CS + Axis * R0);
+					Prim.SurfaceSamplesCS.Add(Prim.P1CS - Axis * R1);
+					const double TopMidElev = 0.25 * UE_DOUBLE_PI;
+					const double BotMidElev = -0.25 * UE_DOUBLE_PI;
 					const double TopCos = FMath::Cos(TopMidElev), TopSin = FMath::Sin(TopMidElev);
 					const double BotCos = FMath::Cos(BotMidElev), BotSin = FMath::Sin(BotMidElev);
 					for (int32 s = 0; s < Segs; ++s)
 					{
 						const double Ang = (2.0 * UE_DOUBLE_PI * static_cast<double>(s)) / static_cast<double>(Segs);
 						const FVector Radial = XAx * FMath::Cos(Ang) + YAx * FMath::Sin(Ang);
-						Prim.SurfaceSamplesCS.Add(Prim.P0CS + (Radial * TopCos + ZAx * TopSin) * R0);
-						Prim.SurfaceSamplesCS.Add(Prim.P1CS + (Radial * BotCos + ZAx * BotSin) * R1);
+						Prim.SurfaceSamplesCS.Add(Prim.P0CS + (Radial * TopCos + Axis * TopSin) * R0);
+						Prim.SurfaceSamplesCS.Add(Prim.P1CS + (Radial * BotCos + Axis * BotSin) * R1);
 					}
 				}
 			}
@@ -1035,40 +1645,24 @@ namespace ADO_NS
 			}
 			if (Prim.Kind == EColliderShapeKind::Sphyl || Prim.Kind == EColliderShapeKind::TaperedCapsule)
 			{
-				// Exact Euclidean RoundCone SDF (reduces identically to Sphyl when Radius0 == Radius1!)
+				// Exact UE 5.9 Chaos::FTaperedCapsule::PhiWithNormal (TaperedCapsule.h:111-119):
+				// orthogonal axis projection clamped to [0, H] with linearly interpolated radius Lerp(R1, R0, s / H).
+				// Crucially, when 0 < H < |R0 - R1|, UE 5.9 guillotines the larger sphere past the smaller endcap!
 				const FVector BA = Prim.P0CS - Prim.P1CS;
 				const double H = BA.Size();
 				const double R0 = static_cast<double>(Prim.Radius0);
 				const double R1 = static_cast<double>(Prim.Radius1);
-				if (H <= 1.0e-6 || FMath::Abs(R1 - R0) >= H)
+				if (H <= 1.0e-6)
 				{
-					const FVector DomCenter = (R0 >= R1) ? Prim.P0CS : Prim.P1CS;
 					const double DomR = FMath::Max(R0, R1);
-					return static_cast<float>(FMath::Max(FVector::Dist(P, DomCenter) - DomR, 0.0));
+					return static_cast<float>(FMath::Max(FVector::Dist(P, Prim.CenterCS) - DomR, 0.0));
 				}
-				const FVector U = BA / H;
-				const FVector PA = P - Prim.P1CS;
-				const double Z = FVector::DotProduct(PA, U);
-				const double RPerpSq = FMath::Max(PA.SizeSquared() - Z * Z, 0.0);
-				const double RPerp = FMath::Sqrt(RPerpSq);
-				const double B = (R1 - R0) / H;
-				const double A = FMath::Sqrt(FMath::Max(0.0, 1.0 - B * B));
-				const double K = -B * RPerp + A * Z;
-				double SignedDist = 0.0;
-				if (K < 0.0)
-				{
-					SignedDist = FMath::Sqrt(RPerpSq + Z * Z) - R1;
-				}
-				else if (K > A * H)
-				{
-					const double DZ = Z - H;
-					SignedDist = FMath::Sqrt(RPerpSq + DZ * DZ) - R0;
-				}
-				else
-				{
-					SignedDist = A * RPerp + B * Z - R1;
-				}
-				return static_cast<float>(FMath::Max(SignedDist, 0.0));
+				const FVector Axis = BA / H;
+				const double DistanceAlongAxis = FMath::Clamp(FVector::DotProduct(P - Prim.P1CS, Axis), 0.0, H);
+				const FVector ClosestPoint = Prim.P1CS + Axis * DistanceAlongAxis;
+				const double Radius = FMath::Lerp(R1, R0, DistanceAlongAxis / H);
+				const double Phi = FVector::Dist(P, ClosestPoint) - Radius;
+				return static_cast<float>(FMath::Max(Phi, 0.0));
 			}
 			if (Prim.Kind == EColliderShapeKind::Box)
 			{
@@ -1595,7 +2189,8 @@ namespace ADO_NS
 		UPhysicsAsset* OptionalPhysicsAssetOverride,
 		UPhysicsAsset* OptionalCompanionPhysicsAsset,
 		UAnimSequenceBase* OptionalAnimationAsset,
-		const FPhysicsAssetOpticsConfig& Config)
+		const FPhysicsAssetOpticsConfig& Config,
+		UObject* OptionalGarmentMeshOrComponent)
 	{
 		using namespace PhysicsAssetOpticsInternal;
 
@@ -1648,13 +2243,18 @@ namespace ADO_NS
 			Report.CompanionPhysicsAssetName = CompanionPA->GetName();
 		}
 
-		// 1. Extract LOD skin surface mesh + RefSkeleton CS transforms
-		const FExtractedSurfaceMesh Mesh = ExtractSurfaceMesh(SkelMesh, FMath::Max(0, Config.ActiveLOD));
+		// 1. Extract LOD skin surface mesh + active MorphTarget pre-skin deltas + RefSkeleton CS transforms
+		FExtractedSurfaceMesh Mesh = ExtractSurfaceMesh(SkelMesh, FMath::Max(0, Config.ActiveLOD));
 		if (!Mesh.bValid || Mesh.Indices.Num() < 3)
 		{
 			return FailClosed(TEXT("PHYSICS_ASSET_UNREADABLE_MESH"), FString::Printf(TEXT("Could not read LOD%d skin surface vertices/triangles from %s."), Config.ActiveLOD, *SkelMesh->GetName()));
 		}
 		Report.EvaluatedLod = Mesh.ActiveLOD;
+		if (SkelComp)
+		{
+			Report.bAppliedActiveMorphTargets = ApplyActiveComponentMorphTargetsToMesh(SkelComp, SkelMesh, Mesh);
+		}
+		Report.bUsedHardwareRhi = (!GUsingNullRHI && GDynamicRHI != nullptr && FApp::CanEverRender());
 
 		const FReferenceSkeleton& RefSkel = SkelMesh->GetRefSkeleton();
 		const int32 NumBones = RefSkel.GetNum();
@@ -1715,6 +2315,31 @@ namespace ADO_NS
 		for (const FColliderPrimitiveInstance& Prim : AllPrims)
 		{
 			if (Prim.BoundsCS.IsValid) CombinedVisualBounds += Prim.BoundsCS;
+
+			// UE 5.9 FTaperedCapsule::PhiWithNormal guillotine truncation check (TaperedCapsule.h:111-119):
+			// when 0 < Length < 1.15 * |Radius0 - Radius1|, clamping DistanceAlongAxis to [0, Length] truncates the
+			// larger sphere past the smaller endcap into an abrupt shelf instead of evaluating a smooth RoundCone.
+			if (Prim.Kind == EColliderShapeKind::TaperedCapsule &&
+				Prim.CylinderLength > 1.0e-4f &&
+				Prim.CylinderLength < 1.15f * FMath::Abs(Prim.Radius0 - Prim.Radius1))
+			{
+				++Report.GuillotineTruncatedTaperedCapsuleCount;
+				const float ShortfallMm = (1.15f * FMath::Abs(Prim.Radius0 - Prim.Radius1) - Prim.CylinderLength) * 10.0f;
+				FPhysicsAssetColliderOffender Off;
+				Off.BoneName = Prim.BoneName.ToString();
+				Off.PrimitiveType = Prim.PrimitiveTypeName;
+				Off.PrimitiveIndex = Prim.PrimitiveIndex;
+				Off.SourceAssetName = Prim.SourceAssetName;
+				Off.IssueType = TEXT("GUILLOTINE_TAPERED_CAPSULE");
+				Off.SeverityMm = FMath::Max(ShortfallMm, 1.0f);
+				Off.LocationCm = (Prim.Radius0 >= Prim.Radius1) ? Prim.P1CS : Prim.P0CS;
+				Off.Detail = FString::Printf(
+					TEXT("TaperedCapsule[%d] on %s (%s) has Length=%.2f cm < 1.15*|R0-R1|=%.2f cm (R0=%.2f, R1=%.2f); UE 5.9 FTaperedCapsule::PhiWithNormal guillotines the larger endcap into a flat shelf."),
+					Prim.PrimitiveIndex, *Off.BoneName, *Prim.SourceAssetName,
+					Prim.CylinderLength, 1.15f * FMath::Abs(Prim.Radius0 - Prim.Radius1), Prim.Radius0, Prim.Radius1);
+				Offenders.Add(MoveTemp(Off));
+			}
+
 			float PrimWorstProtrusionMm = -FLT_MAX;
 			FVector PrimWorstPos = Prim.CenterCS;
 			bool bEvaluatedAnySample = false;
@@ -2133,11 +2758,253 @@ namespace ADO_NS
 			}
 		}
 
+		// 6b. Optional Frame-0 Garment-vs-Collider traps (center-outside-garment 180-deg normal flip,
+		//     < 2*CollisionThickness cross-bone valley pinch, and distal arm/hand capsules trapped inside closed skirt/cape cones).
+		if (OptionalGarmentMeshOrComponent != nullptr)
+		{
+			if (!IsValid(OptionalGarmentMeshOrComponent) ||
+				OptionalGarmentMeshOrComponent->HasAnyFlags(RF_ClassDefaultObject | RF_ArchetypeObject))
+			{
+				return FailClosed(TEXT("PHYSICS_ASSET_INVALID_TARGET"), TEXT("OptionalGarmentMeshOrComponent is pending kill or a CDO/archetype."));
+			}
+
+			TArray<FVector3f> GarmentPos;
+			TArray<FVector3f> GarmentNorm;
+			TArray<uint32> GarmentIdx;
+			float ReflectedThicknessCm = 0.0f;
+			FString ExtractedGarmentName;
+			if (TryExtractGarmentRestSurfaceInBodyCS(
+					OptionalGarmentMeshOrComponent, SkelComp, Mesh.ActiveLOD,
+					GarmentPos, GarmentNorm, GarmentIdx, ReflectedThicknessCm, ExtractedGarmentName))
+			{
+				Report.GarmentTargetName = ExtractedGarmentName;
+				const float EffectiveThicknessCm = (Config.ClothCollisionThicknessCm > 0.0f)
+					? Config.ClothCollisionThicknessCm
+					: ((ReflectedThicknessCm > 0.0f) ? ReflectedThicknessCm : 0.5f);
+
+				FSurfaceTriGrid GarmentGrid;
+				BuildSurfaceTriGrid(GarmentPos, GarmentNorm, GarmentIdx, GarmentGrid);
+				TArray<uint32> GarmentVisitStamp;
+				uint32 GarmentCurStamp = 0u;
+
+				// Determine character midline origin in Component Space from pelvis/root or body bounds center
+				FVector MidlineOriginCS = RestGrid.Bounds.IsValid ? RestGrid.Bounds.GetCenter() : FVector::ZeroVector;
+				for (int32 b = 0; b < NumBones; ++b)
+				{
+					const TArray<FString> BToks = TokenizeName(RefSkel.GetBoneName(b));
+					if (HasAnyToken(BToks, { TEXT("pelvis"), TEXT("hips"), TEXT("spine") }))
+					{
+						MidlineOriginCS = RefCS[b].GetLocation();
+						break;
+					}
+				}
+
+				// Precompute garment lateral span per vertical Z-slice (4 cm bins) so we can tell a torso/skirt/cape bell
+				// spanning across the body midline from a narrow long-sleeve tube around an arm.
+				const double GarmentMinZ = GarmentGrid.Bounds.IsValid ? FVector::DotProduct(GarmentGrid.Bounds.GetCenter() - MidlineOriginCS, CharUp) - GarmentGrid.Bounds.GetExtent().Size() : -200.0;
+				(void)GarmentMinZ;
+
+				// (A) COLLIDER_CENTER_OUTSIDE_REST_GARMENT_NORMAL_FLIP & (C) COLLIDER_TRAPPED_INSIDE_GARMENT_AT_FRAME0
+				for (const FColliderPrimitiveInstance& Prim : AllPrims)
+				{
+					const TArray<FString> BToks = TokenizeName(Prim.BoneName);
+					const bool bIsDistalArmOrHand = HasAnyToken(BToks, {
+						TEXT("lowerarm"), TEXT("forearm"), TEXT("hand"), TEXT("wrist"),
+						TEXT("thumb"), TEXT("index"), TEXT("middle"), TEXT("ring"), TEXT("pinky") });
+					const bool bIsUncoveredHeadOrFoot = HasAnyToken(BToks, {
+						TEXT("head"), TEXT("jaw"), TEXT("eye"), TEXT("facial"), TEXT("foot"), TEXT("ball"), TEXT("toe") });
+
+					// Test axis sample points along the primitive spine
+					TArray<TPair<FVector, float>, TInlineAllocator<3>> AxisProbes;
+					AxisProbes.Emplace(Prim.CenterCS, 0.5f * (Prim.Radius0 + Prim.Radius1));
+					if ((Prim.Kind == EColliderShapeKind::Sphyl || Prim.Kind == EColliderShapeKind::TaperedCapsule) && Prim.CylinderLength > 1.0f)
+					{
+						AxisProbes.Emplace(FMath::Lerp(Prim.P1CS, Prim.P0CS, 0.25), FMath::Lerp(Prim.Radius1, Prim.Radius0, 0.25f));
+						AxisProbes.Emplace(FMath::Lerp(Prim.P1CS, Prim.P0CS, 0.75), FMath::Lerp(Prim.Radius1, Prim.Radius0, 0.75f));
+					}
+
+					if (!bIsUncoveredHeadOrFoot && !bIsDistalArmOrHand)
+					{
+						for (const TPair<FVector, float>& Probe : AxisProbes)
+						{
+							const FVector& AxisPt = Probe.Key;
+							const float LocalPrimRadCm = FMath::Max(Probe.Value, 0.2f);
+							float GarmentSignedCm = 0.0f;
+							float GarmentUnsignedCm = 0.0f;
+							bool bNearGarmentOpenCap = false;
+							if (!QuerySignedDistanceToSurface(GarmentGrid, AxisPt, GarmentVisitStamp, GarmentCurStamp, GarmentSignedCm, GarmentUnsignedCm, bNearGarmentOpenCap))
+							{
+								continue;
+							}
+							if (bNearGarmentOpenCap)
+							{
+								continue;
+							}
+							// Only triggers when the rest garment is genuinely inside this collider's Chaos Cloth push sphere
+							// (UnsignedDist < PrimRadius + Thickness) AND the collider's axis/center sits OUTSIDE the garment shell!
+							const float PushReachCm = LocalPrimRadCm + EffectiveThicknessCm;
+							if (GarmentSignedCm > 0.10f && GarmentUnsignedCm < PushReachCm - 0.05f)
+							{
+								// Cross-verify against body skin SDF so double-wall inner-lining normals never false-fire:
+								// AxisPt must sit farther outside body skin than the garment wall between them!
+								float AxisBodySignedCm = 0.0f, AxisBodyUnsignedCm = 0.0f;
+								bool bAxisBodyCap = false;
+								if (QuerySignedDistanceToSurface(RestGrid, AxisPt, VisitStamp, CurStamp, AxisBodySignedCm, AxisBodyUnsignedCm, bAxisBodyCap) &&
+									AxisBodySignedCm > GarmentUnsignedCm * 0.25f)
+								{
+									++Report.CenterOutsideGarmentPrimitiveCount;
+									RestVisualDots.Add({ AxisPt, FColor(255, 25, 25, 255), 3 });
+									FPhysicsAssetColliderOffender Off;
+									Off.BoneName = Prim.BoneName.ToString();
+									Off.PrimitiveType = Prim.PrimitiveTypeName;
+									Off.PrimitiveIndex = Prim.PrimitiveIndex;
+									Off.SourceAssetName = Prim.SourceAssetName;
+									Off.IssueType = TEXT("CENTER_OUTSIDE_GARMENT");
+									Off.SeverityMm = GarmentSignedCm * 10.0f;
+									Off.LocationCm = AxisPt;
+									Off.Detail = FString::Printf(
+										TEXT("%s[%d] on %s (%s) has its center/axis +%.1f mm OUTSIDE rest garment %s while garment sits inside push radius %.1f mm -> 180-deg inward Chaos Cloth normal flip!"),
+										*Prim.PrimitiveTypeName, Prim.PrimitiveIndex, *Off.BoneName, *Prim.SourceAssetName,
+										GarmentSignedCm * 10.0f, *Report.GarmentTargetName, PushReachCm * 10.0f);
+									Offenders.Add(MoveTemp(Off));
+									break;
+								}
+							}
+						}
+					}
+
+					if (bIsDistalArmOrHand)
+					{
+						float GarmentSignedCm = 0.0f;
+						float GarmentUnsignedCm = 0.0f;
+						bool bNearGarmentOpenCap = false;
+						if (QuerySignedDistanceToSurface(GarmentGrid, Prim.CenterCS, GarmentVisitStamp, GarmentCurStamp, GarmentSignedCm, GarmentUnsignedCm, bNearGarmentOpenCap) &&
+							!bNearGarmentOpenCap && GarmentSignedCm < -0.50f)
+						{
+							// Check if garment at this height [Z - 4 .. Z + 4 cm] spans across the torso midline (torso/skirt/cape bell)
+							// AND has zero separating sleeve wall between Prim.CenterCS and the torso midline!
+							const double PrimZ = FVector::DotProduct(Prim.CenterCS - MidlineOriginCS, CharUp);
+							double BandMinX = DBL_MAX, BandMaxX = -DBL_MAX;
+							int32 BandVerts = 0;
+							for (const FVector3f& GVf : GarmentPos)
+							{
+								if (GVf.ContainsNaN()) continue;
+								const FVector Rel = FVector(GVf) - MidlineOriginCS;
+								if (FMath::Abs(FVector::DotProduct(Rel, CharUp) - PrimZ) <= 4.5)
+								{
+									const double X = FVector::DotProduct(Rel, CharLeft);
+									BandMinX = FMath::Min(BandMinX, X);
+									BandMaxX = FMath::Max(BandMaxX, X);
+									++BandVerts;
+								}
+							}
+							const bool bSpansTorsoMidline = (BandVerts >= 6 && BandMinX < -4.0 && BandMaxX > 4.0 && (BandMaxX - BandMinX) > 22.0);
+							if (bSpansTorsoMidline)
+							{
+								const FVector RelCenter = Prim.CenterCS - MidlineOriginCS;
+								const FVector MidlineAtSameYZ = Prim.CenterCS - CharLeft * FVector::DotProduct(RelCenter, CharLeft);
+								if (!SegmentHitsAnyTriangleInGrid(GarmentGrid, Prim.CenterCS, MidlineAtSameYZ))
+								{
+									++Report.TrappedInsideGarmentPrimitiveCount;
+									RestVisualDots.Add({ Prim.CenterCS, FColor(255, 95, 20, 255), 3 });
+									FPhysicsAssetColliderOffender Off;
+									Off.BoneName = Prim.BoneName.ToString();
+									Off.PrimitiveType = Prim.PrimitiveTypeName;
+									Off.PrimitiveIndex = Prim.PrimitiveIndex;
+									Off.SourceAssetName = Prim.SourceAssetName;
+									Off.IssueType = TEXT("TRAPPED_INSIDE_GARMENT");
+									Off.SeverityMm = FMath::Abs(GarmentSignedCm) * 10.0f;
+									Off.LocationCm = Prim.CenterCS;
+									Off.Detail = FString::Printf(
+										TEXT("Distal limb collider %s[%d] on %s is trapped %.1f mm inside closed torso/skirt garment cone %s at Frame 0 (no sleeve wall separating limb from torso)."),
+										*Prim.PrimitiveTypeName, Prim.PrimitiveIndex, *Off.BoneName,
+										FMath::Abs(GarmentSignedCm) * 10.0f, *Report.GarmentTargetName);
+									Offenders.Add(MoveTemp(Off));
+								}
+							}
+						}
+					}
+				}
+
+				// (B) COLLIDER_CROSS_BONE_PINCH_TRAP: opposing cross-bone collider shells overlapping on rest garment vertices
+				const int32 MinPinchVertCount = (GarmentPos.Num() < 64) ? 1 : 2;
+				for (int32 i = 0; i < AllPrims.Num(); ++i)
+				{
+					const FColliderPrimitiveInstance& A = AllPrims[i];
+					if (!A.BoundsCS.IsValid) continue;
+					const FBox ExpA = A.BoundsCS.ExpandBy(static_cast<double>(EffectiveThicknessCm * 1.25f));
+					for (int32 j = i + 1; j < AllPrims.Num(); ++j)
+					{
+						const FColliderPrimitiveInstance& B = AllPrims[j];
+						if (A.BoneIndex == B.BoneIndex || !B.BoundsCS.IsValid) continue;
+						const FBox ExpB = B.BoundsCS.ExpandBy(static_cast<double>(EffectiveThicknessCm * 1.25f));
+						if (!ExpA.Intersect(ExpB)) continue;
+
+						const FBox OverlapBox(ExpA.Min.ComponentMax(ExpB.Min), ExpA.Max.ComponentMin(ExpB.Max));
+						int32 PinchedVerts = 0;
+						float TightestValleyGapMm = FLT_MAX;
+						FVector WorstPinchPt = 0.5 * (A.CenterCS + B.CenterCS);
+
+						for (const FVector3f& GVf : GarmentPos)
+						{
+							if (GVf.ContainsNaN()) continue;
+							const FVector GV(GVf);
+							if (!OverlapBox.IsInsideOrOn(GV)) continue;
+							const float DistA = DistanceOutsidePrimitiveCm(A, GV);
+							if (DistA >= EffectiveThicknessCm) continue;
+							const float DistB = DistanceOutsidePrimitiveCm(B, GV);
+							if (DistB >= EffectiveThicknessCm) continue;
+
+							const FVector PushA = ComputeOutwardPushDirectionFromPrimitive(A, GV);
+							const FVector PushB = ComputeOutwardPushDirectionFromPrimitive(B, GV);
+							if (PushA.IsNearlyZero() || PushB.IsNearlyZero()) continue;
+							// Opposing push vectors confirm the cloth vertex sits inside a vise valley between A and B
+							// (rather than outside the exterior side of a shared knee/elbow joint where PushA . PushB > 0).
+							if (FVector::DotProduct(PushA, PushB) < -0.25)
+							{
+								++PinchedVerts;
+								const float GapMm = (DistA + DistB) * 10.0f;
+								if (GapMm < TightestValleyGapMm)
+								{
+									TightestValleyGapMm = GapMm;
+									WorstPinchPt = GV;
+								}
+							}
+						}
+
+						if (PinchedVerts >= MinPinchVertCount)
+						{
+							++Report.CrossBonePinchPairCount;
+							RestVisualDots.Add({ WorstPinchPt, FColor(255, 0, 220, 255), 3 });
+							const float OverlapSeverityMm = FMath::Max((2.0f * EffectiveThicknessCm * 10.0f) - TightestValleyGapMm, 1.0f);
+							FPhysicsAssetColliderOffender Off;
+							Off.BoneName = FString::Printf(TEXT("%s<->%s"), *A.BoneName.ToString(), *B.BoneName.ToString());
+							Off.PrimitiveType = FString::Printf(TEXT("%s+%s"), *A.PrimitiveTypeName, *B.PrimitiveTypeName);
+							Off.PrimitiveIndex = A.PrimitiveIndex;
+							Off.SourceAssetName = A.SourceAssetName;
+							Off.IssueType = TEXT("CROSS_BONE_PINCH");
+							Off.SeverityMm = OverlapSeverityMm;
+							Off.LocationCm = WorstPinchPt;
+							Off.Detail = FString::Printf(
+								TEXT("Cross-bone pinch trap between %s:%s[%d] and %s:%s[%d]: %d rest garment verts sit in a %.1f mm valley (< 2*CollisionThickness=%.1f mm) with opposing push normals."),
+								*A.BoneName.ToString(), *A.PrimitiveTypeName, A.PrimitiveIndex,
+								*B.BoneName.ToString(), *B.PrimitiveTypeName, B.PrimitiveIndex,
+								PinchedVerts, TightestValleyGapMm, 2.0f * EffectiveThicknessCm * 10.0f);
+							Offenders.Add(MoveTemp(Off));
+						}
+					}
+				}
+			}
+		}
+
 		// 7. Animated / Live-pose motion envelope check (catches mid-air stride bridge capsules & forefoot hem scoops!)
 		struct FPoseFrameEval
 		{
 			float TimeSec = 0.0f;
 			TArray<FTransform> BoneCS;
+			bool bUseLiveGpuPositions = false;
+			TArray<FVector3f> LiveGpuPositionsCS;
+			TArray<FVector3f> LiveGpuNormalsCS;
 		};
 		TArray<FPoseFrameEval> MotionFrames;
 
@@ -2297,7 +3164,38 @@ namespace ADO_NS
 				}
 				if (bDiffersFromRef)
 				{
-					MotionFrames.Add({ 0.0f, MoveTemp(FrameCS) });
+					FPoseFrameEval LiveEval;
+					LiveEval.TimeSec = 0.0f;
+					LiveEval.BoneCS = MoveTemp(FrameCS);
+					if (Mesh.bFromRenderData && !SkelComp->GetComponentTransform().GetScale3D().IsNearlyZero())
+					{
+						FActualGpuMeshReadbackData LiveReadback;
+						if (ReadActualGpuSkinCacheGeometryForComponent(SkelComp, LiveReadback) &&
+							LiveReadback.bReadFromGpuVram &&
+							LiveReadback.bVerticesInRenderOrder &&
+							LiveReadback.ActiveLOD == Mesh.ActiveLOD &&
+							LiveReadback.WorldPositions.Num() == Mesh.RestPositions.Num())
+						{
+							// Seed from CPU LBS first so disabled/hidden render sections (!ValidSectionVertexMask[v]) never map World (0,0,0) to -ActorOrigin!
+							ComputeSkinnedPositions(Mesh, RefBasesInv, LiveEval.BoneCS, LiveEval.LiveGpuPositionsCS, LiveEval.LiveGpuNormalsCS);
+							const FTransform WorldToComp = SkelComp->GetComponentTransform().Inverse();
+							for (int32 v = 0; v < LiveReadback.WorldPositions.Num(); ++v)
+							{
+								if (LiveReadback.ValidSectionVertexMask.IsValidIndex(v) && !LiveReadback.ValidSectionVertexMask[v])
+								{
+									continue;
+								}
+								LiveEval.LiveGpuPositionsCS[v] = FVector3f(WorldToComp.TransformPosition(LiveReadback.WorldPositions[v]));
+								if (LiveReadback.WorldNormals.IsValidIndex(v) && !LiveReadback.WorldNormals[v].IsNearlyZero())
+								{
+									LiveEval.LiveGpuNormalsCS[v] = TransformNormalInverseTranspose(WorldToComp, LiveReadback.WorldNormals[v]);
+								}
+							}
+							LiveEval.bUseLiveGpuPositions = true;
+							Report.bUsedHardwareRhi = true;
+						}
+					}
+					MotionFrames.Add(MoveTemp(LiveEval));
 				}
 			}
 		}
@@ -2318,7 +3216,15 @@ namespace ADO_NS
 
 			for (const FPoseFrameEval& Frame : MotionFrames)
 			{
-				ComputeSkinnedPositions(Mesh, RefBasesInv, Frame.BoneCS, PosedVerts, PosedNormals);
+				if (Frame.bUseLiveGpuPositions && Frame.LiveGpuPositionsCS.Num() == Mesh.RestPositions.Num())
+				{
+					PosedVerts = Frame.LiveGpuPositionsCS;
+					PosedNormals = Frame.LiveGpuNormalsCS;
+				}
+				else
+				{
+					ComputeSkinnedPositions(Mesh, RefBasesInv, Frame.BoneCS, PosedVerts, PosedNormals);
+				}
 				BuildSurfaceTriGrid(PosedVerts, PosedNormals, Mesh.Indices, PosedGrid);
 
 				TArray<FColliderPrimitiveInstance> FramePrims;
@@ -2427,6 +3333,10 @@ namespace ADO_NS
 		}
 		Report.TopOffenders = MoveTemp(Offenders);
 
+		if (Report.CenterOutsideGarmentPrimitiveCount > 0) Report.FailureCodes.AddUnique(TEXT("COLLIDER_CENTER_OUTSIDE_REST_GARMENT_NORMAL_FLIP"));
+		if (Report.CrossBonePinchPairCount > 0) Report.FailureCodes.AddUnique(TEXT("COLLIDER_CROSS_BONE_PINCH_TRAP"));
+		if (Report.TrappedInsideGarmentPrimitiveCount > 0) Report.FailureCodes.AddUnique(TEXT("COLLIDER_TRAPPED_INSIDE_GARMENT_AT_FRAME0"));
+		if (Report.GuillotineTruncatedTaperedCapsuleCount > 0) Report.FailureCodes.AddUnique(TEXT("COLLIDER_TAPERED_CAPSULE_GUILLOTINE_TRUNCATION"));
 		if (Report.OvershootPrimitiveCount > 0) Report.FailureCodes.AddUnique(TEXT("COLLIDER_SKIN_OVERSHOOT_BULGE"));
 		if (Report.MotionMidAirPrimitiveCount > 0) Report.FailureCodes.AddUnique(TEXT("COLLIDER_MIDAIR_PROTRUSION_IN_MOTION"));
 		if (Report.StepCliffCount > 0) Report.FailureCodes.AddUnique(TEXT("COLLIDER_LONGITUDINAL_STEP_CLIFF"));
@@ -2534,6 +3444,9 @@ namespace ADO_NS
 		TArray<TSharedPtr<FJsonValue>> CodesJson;
 		for (const FString& C : Report.FailureCodes) CodesJson.Add(MakeShared<FJsonValueString>(C));
 		Root->SetArrayField(TEXT("failureCodes"), CodesJson);
+		Root->SetBoolField(TEXT("usedHardwareRhi"), Report.bUsedHardwareRhi);
+		Root->SetBoolField(TEXT("appliedActiveMorphTargets"), Report.bAppliedActiveMorphTargets);
+		Root->SetStringField(TEXT("garmentTargetName"), Report.GarmentTargetName);
 		Root->SetNumberField(TEXT("evaluatedLod"), Report.EvaluatedLod);
 		Root->SetNumberField(TEXT("auditedBodySetupCount"), Report.AuditedBodySetupCount);
 		Root->SetNumberField(TEXT("auditedPrimitiveCount"), Report.AuditedPrimitiveCount);
@@ -2550,6 +3463,10 @@ namespace ADO_NS
 		Root->SetNumberField(TEXT("stepCliffCount"), Report.StepCliffCount);
 		Root->SetStringField(TEXT("worstStepCliffBoneName"), Report.WorstStepCliffBoneName);
 		Root->SetNumberField(TEXT("duplicateColliderPairCount"), Report.DuplicateColliderPairCount);
+		Root->SetNumberField(TEXT("guillotineTruncatedTaperedCapsuleCount"), Report.GuillotineTruncatedTaperedCapsuleCount);
+		Root->SetNumberField(TEXT("centerOutsideGarmentPrimitiveCount"), Report.CenterOutsideGarmentPrimitiveCount);
+		Root->SetNumberField(TEXT("crossBonePinchPairCount"), Report.CrossBonePinchPairCount);
+		Root->SetNumberField(TEXT("trappedInsideGarmentPrimitiveCount"), Report.TrappedInsideGarmentPrimitiveCount);
 		Root->SetNumberField(TEXT("worstMotionMidAirGapMm"), Report.WorstMotionMidAirGapMm);
 		Root->SetNumberField(TEXT("worstMotionFrameTimeSec"), Report.WorstMotionFrameTimeSec);
 		Root->SetNumberField(TEXT("motionMidAirPrimitiveCount"), Report.MotionMidAirPrimitiveCount);
@@ -2574,16 +3491,18 @@ namespace ADO_NS
 		FJsonSerializer::Serialize(Root, Writer);
 
 		Report.SummaryLog = FString::Printf(
-			TEXT("[AgentDataOptics — PhysicsAssetOptics] %s (%s) | Target=%s PA=%s%s | Setups=%d Prims=%d(+%d) Frames=%d | Protrusion=%.1fmm(P95=%.1fmm,Ovr=%d) Uncovered=%.1fmm(%dV) StepCliff=%.1fmm(%d) Dup=%d MotionMidAir=%.1fmm(%d)"),
+			TEXT("[AgentDataOptics — PhysicsAssetOptics] %s (%s) | Target=%s PA=%s%s%s | Setups=%d Prims=%d(+%d) Frames=%d Morph=%s | Protrusion=%.1fmm(P95=%.1fmm,Ovr=%d) Uncovered=%.1fmm(%dV) StepCliff=%.1fmm(%d) Dup=%d Guillotine=%d Flip=%d Pinch=%d Trapped=%d MotionMidAir=%.1fmm(%d)"),
 			Report.bPassed ? TEXT("PASS") : TEXT("FAIL"),
 			*Report.FailureCode,
 			*Report.TargetName,
 			*Report.PhysicsAssetName,
 			CompanionPA ? *FString::Printf(TEXT("+%s"), *CompanionPA->GetName()) : TEXT(""),
+			!Report.GarmentTargetName.IsEmpty() ? *FString::Printf(TEXT(" Garment=%s"), *Report.GarmentTargetName) : TEXT(""),
 			Report.AuditedBodySetupCount,
 			Report.AuditedPrimitiveCount,
 			Report.CompanionPrimitiveCount,
 			Report.EvaluatedFrameCount,
+			Report.bAppliedActiveMorphTargets ? TEXT("true") : TEXT("false"),
 			Report.WorstColliderSkinProtrusionMm,
 			Report.P95ColliderSkinProtrusionMm,
 			Report.OvershootPrimitiveCount,
@@ -2592,6 +3511,10 @@ namespace ADO_NS
 			Report.WorstLongitudinalStepCliffMm,
 			Report.StepCliffCount,
 			Report.DuplicateColliderPairCount,
+			Report.GuillotineTruncatedTaperedCapsuleCount,
+			Report.CenterOutsideGarmentPrimitiveCount,
+			Report.CrossBonePinchPairCount,
+			Report.TrappedInsideGarmentPrimitiveCount,
 			Report.WorstMotionMidAirGapMm,
 			Report.MotionMidAirPrimitiveCount);
 

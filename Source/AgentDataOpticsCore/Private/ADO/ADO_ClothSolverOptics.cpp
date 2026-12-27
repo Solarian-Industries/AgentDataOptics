@@ -1017,6 +1017,10 @@ namespace ADO_NS
 		TArray<FIntPoint> CombinedTriOwnerAssetLod;
 		TArray<bool> CombinedIsDynamic;
 		TArray<bool> CombinedIsInnerWall;
+		TArray<bool> CombinedHasSelfCollision;
+		bool bSawAnyDynamicReflectedConfig = false;
+		bool bAllDynamicAssetsUseSelfCollisions = true;
+		int32 SelfFoldGashEdgesWithoutSelfCollision = 0;
 		struct FCombinedAssetRange
 		{
 			int32 BaseV = 0;
@@ -1055,6 +1059,8 @@ namespace ADO_NS
 			// Reflect ChaosClothConfig parameters via zero-link UObject FProperty inspection
 			bool bUseGeodesic = true;
 			bool bUseBendingElements = false;
+			bool bAssetReflectedChaosConfig = false;
+			bool bAssetUseSelfCollisions = false;
 			float Friction = -1.0f;
 			float CollThickness = -1.0f;
 			float TetherScaleLo = -1.0f, TetherScaleHi = -1.0f;
@@ -1069,6 +1075,7 @@ namespace ADO_NS
 				if (TryReadFloatProperty(CfgObj, TEXT("FrictionCoefficient"), Friction))
 				{
 					Report.bReflectedChaosConfig = true;
+					bAssetReflectedChaosConfig = true;
 					Report.ReflectedFrictionCoefficient = FMath::Max(Report.ReflectedFrictionCoefficient, Friction);
 				}
 				if (TryReadFloatProperty(CfgObj, TEXT("CollisionThickness"), CollThickness))
@@ -1097,6 +1104,38 @@ namespace ADO_NS
 				if (const FBoolProperty* BendP = FindFProperty<FBoolProperty>(CfgObj->GetClass(), TEXT("bUseBendingElements")))
 				{
 					bUseBendingElements = BendP->GetPropertyValue_InContainer(CfgObj);
+				}
+				if (const FBoolProperty* SelfCollP = FindFProperty<FBoolProperty>(CfgObj->GetClass(), TEXT("bUseSelfCollisions")))
+				{
+					Report.bReflectedChaosConfig = true;
+					bAssetReflectedChaosConfig = true;
+					if (SelfCollP->GetPropertyValue_InContainer(CfgObj)) bAssetUseSelfCollisions = true;
+				}
+				if (const FBoolProperty* SelfSphereP = FindFProperty<FBoolProperty>(CfgObj->GetClass(), TEXT("bUseSelfCollisionSpheres")))
+				{
+					Report.bReflectedChaosConfig = true;
+					bAssetReflectedChaosConfig = true;
+					if (SelfSphereP->GetPropertyValue_InContainer(CfgObj)) bAssetUseSelfCollisions = true;
+				}
+				if (const FBoolProperty* SelfInterP = FindFProperty<FBoolProperty>(CfgObj->GetClass(), TEXT("bUseSelfIntersections")))
+				{
+					if (SelfInterP->GetPropertyValue_InContainer(CfgObj)) Report.bReflectedUseSelfIntersections = true;
+				}
+				if (const FBoolProperty* CcdP = FindFProperty<FBoolProperty>(CfgObj->GetClass(), TEXT("bUseCCD")))
+				{
+					if (CcdP->GetPropertyValue_InContainer(CfgObj)) Report.bReflectedUseCCD = true;
+				}
+				if (const FIntProperty* IterP = FindFProperty<FIntProperty>(CfgObj->GetClass(), TEXT("IterationCount")))
+				{
+					Report.ReflectedSolverIterationCount = FMath::Max(Report.ReflectedSolverIterationCount, IterP->GetPropertyValue_InContainer(CfgObj));
+				}
+				if (const FIntProperty* MaxIterP = FindFProperty<FIntProperty>(CfgObj->GetClass(), TEXT("MaxIterationCount")))
+				{
+					Report.ReflectedSolverMaxIterationCount = FMath::Max(Report.ReflectedSolverMaxIterationCount, MaxIterP->GetPropertyValue_InContainer(CfgObj));
+				}
+				if (const FIntProperty* SubdivP = FindFProperty<FIntProperty>(CfgObj->GetClass(), TEXT("SubdivisionCount")))
+				{
+					Report.ReflectedSolverSubdivisionCount = FMath::Max(Report.ReflectedSolverSubdivisionCount, SubdivP->GetPropertyValue_InContainer(CfgObj));
 				}
 			}
 
@@ -1408,6 +1447,20 @@ namespace ADO_NS
 				CombinedNormals.Add(LiveN);
 				CombinedIsDynamic.Add(!IsKinematic[v]);
 				CombinedIsInnerWall.Add(AssetInnerFlag[v]);
+				CombinedHasSelfCollision.Add(!bAssetReflectedChaosConfig || bAssetUseSelfCollisions);
+			}
+			if (bAssetReflectedChaosConfig)
+			{
+				bool bAssetHasAnyDynamic = false;
+				for (int32 v = 0; v < NumSimV; ++v) { if (!IsKinematic[v]) { bAssetHasAnyDynamic = true; break; } }
+				if (bAssetHasAnyDynamic)
+				{
+					bSawAnyDynamicReflectedConfig = true;
+					if (!bAssetUseSelfCollisions)
+					{
+						bAllDynamicAssetsUseSelfCollisions = false;
+					}
+				}
 			}
 			for (int32 i = 0; i + 2 < PhysMesh.Indices.Num(); i += 3)
 			{
@@ -1422,7 +1475,715 @@ namespace ADO_NS
 			}
 		}
 
+		if (bSawAnyDynamicReflectedConfig)
+		{
+			Report.bReflectedUseSelfCollisions = bAllDynamicAssetsUseSelfCollisions;
+		}
 		Report.bReadLiveClothSimData = bConsumedAnyLiveSim;
+
+		// 1D. Hidden-Component Active Cloth Simulation Leak + Raw Unclamped FMeshToMeshVertData (ClothMappingDataLODs) Integrity Audit
+		if (ClothComp != nullptr)
+		{
+			const AActor* ClothOwner = ClothComp->GetOwner();
+			// Check runtime/scene visibility only (exclude temporary Editor viewport 'H' IsHiddenEd() toggles during level inspection).
+			const bool bOwnerHidden = (ClothOwner != nullptr) && ClothOwner->IsHidden();
+			const bool bCompHidden = !ClothComp->IsVisible() || ClothComp->bHiddenInGame || bOwnerHidden;
+			const bool bClothUnsuspended = !ClothComp->bDisableClothSimulation && !ClothComp->IsClothingSimulationSuspended();
+			const bool bTicksWhileHidden = (ClothComp->VisibilityBasedAnimTickOption == EVisibilityBasedAnimTickOption::AlwaysTickPoseAndRefreshBones);
+			if (bCompHidden && bClothUnsuspended && bTicksWhileHidden && Report.DynamicVertexCount > 0)
+			{
+				Report.bHiddenComponentSimulatingLeak = true;
+				FClothSolverOffender Off;
+				Off.AssetOrSectionName = ClothComp->GetName();
+				Off.IssueType = TEXT("HIDDEN_CLOTH_SIM_LEAK");
+				Off.SeverityValue = static_cast<float>(Report.DynamicVertexCount);
+				Off.Detail = FString::Printf(TEXT("Hidden component %s keeps Chaos Cloth active (bDisableClothSimulation=false, AlwaysTickPoseAndRefreshBones) across %d dynamic particles."),
+					*ClothComp->GetName(), Report.DynamicVertexCount);
+				Offenders.Add(MoveTemp(Off));
+			}
+		}
+
+		// Audit compiled FMeshToMeshVertData (ClothMappingDataLODs) on ClothMesh's active LOD render sections
+		if (const FSkeletalMeshRenderData* MapRD = ClothMesh->GetResourceForRendering())
+		{
+			const int32 SafeMapLod = FMath::Clamp(Config.ActiveLOD, 0, FMath::Max(0, MapRD->LODRenderData.Num() - 1));
+			if (MapRD->LODRenderData.IsValidIndex(SafeMapLod))
+			{
+				const FSkeletalMeshLODRenderData& MapLodRD = MapRD->LODRenderData[SafeMapLod];
+				const FPositionVertexBuffer& RestPosVB = MapLodRD.StaticVertexBuffers.PositionVertexBuffer;
+				const FStaticMeshVertexBuffer& RestSMVB = MapLodRD.StaticVertexBuffers.StaticMeshVertexBuffer;
+				const uint32 NumRenderV = RestPosVB.GetNumVertices();
+				const bool bCanReadRestPos = (NumRenderV > 0 && RestPosVB.GetVertexData() != nullptr &&
+					(!FPlatformProperties::RequiresCookedData() || RestPosVB.GetAllowCPUAccess()));
+				const bool bCanReadRestNorm = bCanReadRestPos && IsStaticMeshTangentsCPUAccessible(RestSMVB, NumRenderV);
+				const FRawStaticIndexBuffer16or32Interface* MapIB = MapLodRD.MultiSizeIndexContainer.IsIndexBufferValid()
+					? MapLodRD.MultiSizeIndexContainer.GetIndexBuffer()
+					: nullptr;
+				const uint32 NumMapIdx = (MapIB && IsMultiSizeIndexContainerCPUAccessible(MapLodRD.MultiSizeIndexContainer))
+					? static_cast<uint32>(MapIB->Num())
+					: 0u;
+
+				struct FGlobalClothSeamVert
+				{
+					int32 SecIdx = 0;
+					int32 ClothAssetIndex = INDEX_NONE;
+					int32 ClothLodIndex = INDEX_NONE;
+					FVector3f Pos = FVector3f::ZeroVector;
+					bool bHasRestNormal = false;
+					FVector3f RestNormal = FVector3f::ZeroVector;
+					bool bHasChartInward = false;
+					FVector3f ChartInwardDir = FVector3f::ZeroVector;
+					float SimBlend = 0.0f;
+					bool bHasDriver = false;
+					FVector3f DriverPos = FVector3f::ZeroVector;
+					double MaxJumpCm = 4.0;
+				};
+				constexpr float SeamWeldTolCm = 0.045f;
+				constexpr float SeamWeldTolSq = SeamWeldTolCm * SeamWeldTolCm;
+				TMap<FIntVector, TArray<FGlobalClothSeamVert>> GlobalSeamGrid;
+
+				int32 TotalClothSectionRenderVerts = 0;
+				for (int32 SecIdx = 0; SecIdx < MapLodRD.RenderSections.Num(); ++SecIdx)
+				{
+					const FSkelMeshRenderSection& Sec = MapLodRD.RenderSections[SecIdx];
+					if (Sec.bDisabled || !Sec.HasClothingData() || Sec.NumVertices == 0) continue;
+					TotalClothSectionRenderVerts += static_cast<int32>(Sec.NumVertices);
+					if (Sec.ClothMappingDataLODs.Num() == 0) continue;
+
+					const TArray<FMeshToMeshVertData>& Mapping = Sec.ClothMappingDataLODs[0];
+					const uint32 NumEntries = static_cast<uint32>(Mapping.Num());
+					if (NumEntries < Sec.NumVertices || (NumEntries % Sec.NumVertices) != 0) continue;
+					const uint32 NumInf = NumEntries / Sec.NumVertices;
+
+					const int32 RawSecAssetIdx = static_cast<int32>(Sec.CorrespondClothAssetIndex);
+					const UClothingAssetCommon* SecCommon = (MeshClothes.IsValidIndex(RawSecAssetIdx))
+						? Cast<UClothingAssetCommon>(MeshClothes[RawSecAssetIdx].Get())
+						: nullptr;
+					const int32 SecClothLod = Sec.ClothingData.AssetLodIndex;
+					const FClothPhysicalMeshData* SecPhys = (SecCommon && SecCommon->LodData.IsValidIndex(SecClothLod))
+						? &SecCommon->LodData[SecClothLod].PhysicalMeshData
+						: nullptr;
+					const int32 NumSecSimV = SecPhys ? SecPhys->Vertices.Num() : 0;
+
+					double SimSpanCm = 100.0;
+					double MedianSimEdgeCm = 1.5;
+					if (SecPhys && NumSecSimV >= 3)
+					{
+						FBox SBox(ForceInit);
+						for (const FVector3f& SV : SecPhys->Vertices)
+						{
+							if (!SV.ContainsNaN() && SV.GetAbsMax() < 1.0e5f) SBox += FVector(SV);
+						}
+						if (SBox.IsValid) SimSpanCm = FMath::Max(SBox.GetSize().GetMax(), 10.0);
+						TArray<float> SampleEdges;
+						const int32 TriStep = FMath::Max(1, (SecPhys->Indices.Num() / 3) / 256);
+						for (int32 ti = 0; ti + 2 < SecPhys->Indices.Num(); ti += 3 * TriStep)
+						{
+							const uint32 a = SecPhys->Indices[ti], b = SecPhys->Indices[ti + 1];
+							if (a < static_cast<uint32>(NumSecSimV) && b < static_cast<uint32>(NumSecSimV))
+							{
+								const float EL = FVector3f::Dist(SecPhys->Vertices[a], SecPhys->Vertices[b]);
+								if (FMath::IsFinite(EL) && EL > 1.0e-4f) SampleEdges.Add(EL);
+							}
+						}
+						if (SampleEdges.Num() > 0)
+						{
+							SampleEdges.Sort();
+							MedianSimEdgeCm = FMath::Max(static_cast<double>(SampleEdges[SampleEdges.Num() / 2]), 0.2);
+						}
+					}
+					const float MaxAllowedNormalOffsetCm = static_cast<float>(FMath::Max(8.0, 0.15 * SimSpanCm));
+					const float MaxAllowedRestDriftMm = 15.0f;
+
+					TArray<float> LocalSimBlend;
+					LocalSimBlend.Init(0.0f, Sec.NumVertices);
+					TArray<bool> LocalHasDriverPos;
+					LocalHasDriverPos.Init(false, Sec.NumVertices);
+					TArray<FVector3f> LocalDriverPos;
+					LocalDriverPos.Init(FVector3f::ZeroVector, Sec.NumVertices);
+
+					int32 SecCausticVerts = 0;
+					int32 SecPostBindDriftVerts = 0;
+					int32 SecInvertedNormalVerts = 0;
+					int32 SecCheckedNormalVerts = 0;
+					FVector WorstCausticLoc = FVector::ZeroVector;
+					FVector WorstDriftLoc = FVector::ZeroVector;
+
+					for (uint32 LocalV = 0; LocalV < Sec.NumVertices; ++LocalV)
+					{
+						const uint32 GlobalV = Sec.BaseVertexIndex + LocalV;
+						const bool bValidGlobalV = bCanReadRestPos && (GlobalV < NumRenderV);
+						const FVector3f RestRenderP = bValidGlobalV ? RestPosVB.VertexPosition(GlobalV) : FVector3f::ZeroVector;
+
+						bool bVertCaustic = false;
+						double WeightedBlendAccum = 0.0;
+						double TotalSlotWeightSum = 0.0;
+						double WSum = 0.0;
+						int32 ActiveInfCount = 0;
+						FVector AccReprojPos = FVector::ZeroVector;
+						FVector AccReprojNorm = FVector::ZeroVector;
+						FVector AccReprojTan = FVector::ZeroVector;
+						FVector AccDriverCentroid = FVector::ZeroVector;
+						bool bCanReconstruct = (SecPhys != nullptr && NumSecSimV >= 3 && SecPhys->Normals.Num() == NumSecSimV);
+
+						for (uint32 ci = 0; ci < NumInf; ++ci)
+						{
+							const FMeshToMeshVertData& Entry = Mapping[LocalV * NumInf + ci];
+							const float W = (NumInf > 1) ? Entry.Weight : 1.0f;
+							if (!FMath::IsFinite(W))
+							{
+								bVertCaustic = true;
+								continue;
+							}
+							if (W > 1.0e-5f)
+							{
+								TotalSlotWeightSum += static_cast<double>(W);
+							}
+							if (Entry.SourceMeshVertIndices[3] >= 0xFFFF)
+							{
+								continue; // Intentional FIXED_VERTEX_INDEX static/kinematic sentinel (0 sim contribution)
+							}
+							if (NumInf > 1 && W <= 1.0e-5f)
+							{
+								continue;
+							}
+
+							++ActiveInfCount;
+							const FVector4f& PB = Entry.PositionBaryCoordsAndDist;
+							const FVector4f& NB = Entry.NormalBaryCoordsAndDist;
+							const FVector4f& TB = Entry.TangentBaryCoordsAndDist;
+							if (PB.ContainsNaN() || NB.ContainsNaN() || TB.ContainsNaN() ||
+								!FMath::IsFinite(PB.W) || !FMath::IsFinite(NB.W) || !FMath::IsFinite(TB.W))
+							{
+								bVertCaustic = true;
+								bCanReconstruct = false;
+								continue;
+							}
+
+							const float BaryAbs = FMath::Max3(FMath::Abs(PB.X), FMath::Abs(PB.Y), FMath::Abs(PB.Z));
+							const float NormTanBaryAbs = FMath::Max(
+								FMath::Max3(FMath::Abs(NB.X), FMath::Abs(NB.Y), FMath::Abs(NB.Z)),
+								FMath::Max3(FMath::Abs(TB.X), FMath::Abs(TB.Y), FMath::Abs(TB.Z)));
+							const float DistAbs = FMath::Max3(FMath::Abs(PB.W), FMath::Abs(NB.W), FMath::Abs(TB.W));
+							Report.MaxMappingBarycentricAbs = FMath::Max(Report.MaxMappingBarycentricAbs, BaryAbs);
+							Report.MaxMappingNormalDistCm = FMath::Max(Report.MaxMappingNormalDistCm, DistAbs);
+
+							const float BarySum = PB.X + PB.Y + PB.Z;
+							if (PB.X < -0.50f || PB.X > 1.50f ||
+								PB.Y < -0.50f || PB.Y > 1.50f ||
+								PB.Z < -0.50f || PB.Z > 1.50f ||
+								FMath::Abs(BarySum - 1.0f) > 0.25f ||
+								NormTanBaryAbs > 35.0f ||
+								FMath::Abs(PB.W) > MaxAllowedNormalOffsetCm ||
+								DistAbs > MaxAllowedNormalOffsetCm * 2.0f)
+							{
+								bVertCaustic = true;
+							}
+
+							const int32 I0 = static_cast<int32>(Entry.SourceMeshVertIndices[0]);
+							const int32 I1 = static_cast<int32>(Entry.SourceMeshVertIndices[1]);
+							const int32 I2 = static_cast<int32>(Entry.SourceMeshVertIndices[2]);
+							if (SecPhys != nullptr && (I0 < 0 || I0 >= NumSecSimV || I1 < 0 || I1 >= NumSecSimV || I2 < 0 || I2 >= NumSecSimV))
+							{
+								bVertCaustic = true;
+								bCanReconstruct = false;
+								continue;
+							}
+
+							const double SimBlend = FMath::Clamp(1.0 - static_cast<double>(Entry.SourceMeshVertIndices[3]) / 65535.0, 0.0, 1.0);
+							WeightedBlendAccum += static_cast<double>(W) * SimBlend;
+							WSum += static_cast<double>(W);
+
+							if (bCanReconstruct)
+							{
+								// Match UE 5.9 ClothingMeshUtils.cpp:1044 & GpuSkinCacheComputeShader.usf:310-325:
+								// ChaosClothingSimulation.cpp:822 negates particle normals (-PhysMesh.Normals) before uploading to GPU!
+								const FVector A(SecPhys->Vertices[I0]);
+								const FVector B(SecPhys->Vertices[I1]);
+								const FVector C(SecPhys->Vertices[I2]);
+								const FVector NA(-SecPhys->Normals[I0]);
+								const FVector NBv(-SecPhys->Normals[I1]);
+								const FVector NC(-SecPhys->Normals[I2]);
+								const double TriBZ = 1.0 - static_cast<double>(PB.X) - static_cast<double>(PB.Y);
+								const FVector SimP =
+									static_cast<double>(PB.X) * (A + NA * static_cast<double>(PB.W)) +
+									static_cast<double>(PB.Y) * (B + NBv * static_cast<double>(PB.W)) +
+									TriBZ * (C + NC * static_cast<double>(PB.W));
+								const FVector NormP =
+									static_cast<double>(NB.X) * (A + NA * static_cast<double>(NB.W)) +
+									static_cast<double>(NB.Y) * (B + NBv * static_cast<double>(NB.W)) +
+									static_cast<double>(NB.Z) * (C + NC * static_cast<double>(NB.W));
+								const FVector TanP =
+									static_cast<double>(TB.X) * (A + NA * static_cast<double>(TB.W)) +
+									static_cast<double>(TB.Y) * (B + NBv * static_cast<double>(TB.W)) +
+									static_cast<double>(TB.Z) * (C + NC * static_cast<double>(TB.W));
+								const FVector BaseTriP =
+									FMath::Clamp(static_cast<double>(PB.X), 0.0, 1.0) * A +
+									FMath::Clamp(static_cast<double>(PB.Y), 0.0, 1.0) * B +
+									FMath::Clamp(TriBZ, 0.0, 1.0) * C;
+
+								AccReprojPos += static_cast<double>(W) * SimP;
+								AccReprojNorm += static_cast<double>(W) * NormP;
+								AccReprojTan += static_cast<double>(W) * TanP;
+								AccDriverCentroid += static_cast<double>(W) * BaseTriP;
+							}
+						}
+
+						if (ActiveInfCount > 0)
+						{
+							++Report.AuditedMappedRenderVertexCount;
+							// Match GpuSkinCacheComputeShader.usf ClothWeight accumulation (sum of Data.Weight * SimBlend across active influences,
+							// normalized only when TotalSlotWeightSum > 1.0 so unused 0xFFFF padding slots with Weight=0 never dilute dynamic blend!).
+							const double NormDenom = FMath::Max(1.0, TotalSlotWeightSum);
+							LocalSimBlend[LocalV] = static_cast<float>(FMath::Clamp(WeightedBlendAccum / NormDenom, 0.0, 1.0));
+						}
+
+						if (ActiveInfCount > 0 && bCanReconstruct && WSum > 1.0e-5)
+						{
+							const double InvW = 1.0 / WSum;
+							const FVector ReprojPos = AccReprojPos * InvW;
+							const FVector ReprojNormPt = AccReprojNorm * InvW;
+							const FVector ReprojTanPt = AccReprojTan * InvW;
+							LocalDriverPos[LocalV] = FVector3f(AccDriverCentroid * InvW);
+							LocalHasDriverPos[LocalV] = true;
+
+							// GpuSkinCacheComputeShader.usf:333: normalize(TangentPosition - SimulatedPosition) -> NaN if collapsed!
+							if ((ReprojTanPt - ReprojPos).SizeSquared() <= 1.0e-10 || (ReprojNormPt - ReprojPos).SizeSquared() <= 1.0e-10)
+							{
+								bVertCaustic = true;
+							}
+
+							if (bValidGlobalV && !RestRenderP.ContainsNaN() && !ReprojPos.ContainsNaN())
+							{
+								// Scale rest-to-proxy drift by effective cloth blend (|Lerp(RestP, ReprojPos, ClothWeight) - RestP|)
+								// so feathered mostly-kinematic transition vertices stay proportional to their actual simulated displacement!
+								const float EffectiveDriftMm = static_cast<float>(
+									FVector::Dist(FVector(RestRenderP), ReprojPos) * 10.0 * static_cast<double>(LocalSimBlend[LocalV]));
+								if (FMath::IsFinite(EffectiveDriftMm))
+								{
+									if (EffectiveDriftMm > Report.MaxPostBindRestDriftMm)
+									{
+										Report.MaxPostBindRestDriftMm = EffectiveDriftMm;
+										WorstDriftLoc = FVector(RestRenderP);
+									}
+									if (EffectiveDriftMm > MaxAllowedRestDriftMm)
+									{
+										++SecPostBindDriftVerts;
+									}
+								}
+							}
+
+							if (bCanReadRestNorm && GlobalV < NumRenderV && LocalSimBlend[LocalV] >= 0.15f)
+							{
+								const FVector4f RawTZ = RestSMVB.VertexTangentZ(GlobalV);
+								const FVector AuthN = FVector(RawTZ.X, RawTZ.Y, RawTZ.Z).GetSafeNormal();
+								const FVector ShaderClothN = (ReprojNormPt - ReprojPos).GetSafeNormal();
+								if (!AuthN.IsNearlyZero() && !ShaderClothN.IsNearlyZero())
+								{
+									++SecCheckedNormalVerts;
+									if (FVector::DotProduct(ShaderClothN, AuthN) < -0.25)
+									{
+										++SecInvertedNormalVerts;
+									}
+								}
+							}
+						}
+
+						if (bVertCaustic)
+						{
+							++SecCausticVerts;
+							if (bValidGlobalV && !RestRenderP.ContainsNaN())
+							{
+								WorstCausticLoc = FVector(RestRenderP);
+							}
+						}
+					}
+
+					Report.CausticMappingVertexCount += SecCausticVerts;
+					Report.PostBindDriftVertexCount += SecPostBindDriftVerts;
+					if (SecCheckedNormalVerts >= 12 && SecInvertedNormalVerts >= 8 && (SecInvertedNormalVerts * 20 >= SecCheckedNormalVerts))
+					{
+						Report.InvertedMappingNormalVertexCount += SecInvertedNormalVerts;
+						FClothSolverOffender Off;
+						Off.AssetOrSectionName = FString::Printf(TEXT("Section[%d]"), SecIdx);
+						Off.IssueType = TEXT("INVERTED_MAPPING_NORMAL_SIGN");
+						Off.SeverityValue = static_cast<float>(SecInvertedNormalVerts);
+						Off.Detail = FString::Printf(TEXT("Section[%d] ClothMappingDataLODs encodes inverted normal sign on %d/%d mapped vertices (UE 5.9 expects -OutwardSimTriN in GetPointBaryAndDist)."),
+							SecIdx, SecInvertedNormalVerts, SecCheckedNormalVerts);
+						Offenders.Add(MoveTemp(Off));
+					}
+					if (SecCausticVerts > 0)
+					{
+						FClothSolverOffender Off;
+						Off.AssetOrSectionName = FString::Printf(TEXT("Section[%d]"), SecIdx);
+						Off.IssueType = TEXT("CAUSTIC_MESH_TO_MESH_MAPPING");
+						Off.SeverityValue = FMath::Max(Report.MaxMappingBarycentricAbs, Report.MaxMappingNormalDistCm);
+						Off.LocationCm = WorstCausticLoc;
+						Off.Detail = FString::Printf(TEXT("Section[%d] has %d caustic/degenerate FMeshToMeshVertData entries (Max|Bary|=%.2f, Max|Dist|=%.2f cm)."),
+							SecIdx, SecCausticVerts, Report.MaxMappingBarycentricAbs, Report.MaxMappingNormalDistCm);
+						Offenders.Add(MoveTemp(Off));
+					}
+					if (SecPostBindDriftVerts >= 4)
+					{
+						FClothSolverOffender Off;
+						Off.AssetOrSectionName = FString::Printf(TEXT("Section[%d]"), SecIdx);
+						Off.IssueType = TEXT("POST_BIND_REST_DRIFT");
+						Off.SeverityValue = Report.MaxPostBindRestDriftMm;
+						Off.LocationCm = WorstDriftLoc;
+						Off.Detail = FString::Printf(TEXT("Section[%d] render rest positions drifted up to %.1f mm (%d verts > %.0f mm) from bound ClothMappingDataLODs reprojection."),
+							SecIdx, Report.MaxPostBindRestDriftMm, SecPostBindDriftVerts, MaxAllowedRestDriftMm);
+						Offenders.Add(MoveTemp(Off));
+					}
+
+					// Unwelded sewing-seam tear risk (same-asset chart-boundary GlobalSeamGrid catches seams within & across material sections
+					// without falsely pairing separate clothing assets, interior overlapping layers, or opposite-facing inner/outer double walls)
+					// + UV-seam-welded Isolated 0xFFFF static pin pucker + Abrupt kinematic transition cliff
+					if (bCanReadRestPos && Sec.BaseVertexIndex + Sec.NumVertices <= NumRenderV)
+					{
+						const bool bHasRawTopology = (MapIB && Sec.NumTriangles >= 1 && Sec.BaseIndex + Sec.NumTriangles * 3u <= NumMapIdx);
+						TBitArray<> IsRawOpenBorder(!bHasRawTopology, static_cast<int32>(Sec.NumVertices));
+						TArray<FVector3f> LocalChartInwardAccum;
+						LocalChartInwardAccum.Init(FVector3f::ZeroVector, Sec.NumVertices);
+						auto AccumulateRawOpenBorderInwardVectors = [&](const TMap<uint64, int32>& InRawEdgeUse)
+						{
+							for (uint32 t = 0; t < Sec.NumTriangles; ++t)
+							{
+								const uint32 g0 = MapIB->Get(Sec.BaseIndex + t * 3u);
+								const uint32 g1 = MapIB->Get(Sec.BaseIndex + t * 3u + 1u);
+								const uint32 g2 = MapIB->Get(Sec.BaseIndex + t * 3u + 2u);
+								if (g0 < Sec.BaseVertexIndex || g1 < Sec.BaseVertexIndex || g2 < Sec.BaseVertexIndex) continue;
+								const uint32 l0 = g0 - Sec.BaseVertexIndex;
+								const uint32 l1 = g1 - Sec.BaseVertexIndex;
+								const uint32 l2 = g2 - Sec.BaseVertexIndex;
+								if (l0 >= Sec.NumVertices || l1 >= Sec.NumVertices || l2 >= Sec.NumVertices) continue;
+								const uint32 Edges[3][3] = { { l0, l1, l2 }, { l1, l2, l0 }, { l2, l0, l1 } };
+								for (int32 e = 0; e < 3; ++e)
+								{
+									const uint32 u = Edges[e][0], w = Edges[e][1], opp = Edges[e][2];
+									if (u == w || InRawEdgeUse.FindRef(MakeEdgeKey(static_cast<int32>(u), static_cast<int32>(w))) != 1) continue;
+									const FVector3f Pu = RestPosVB.VertexPosition(Sec.BaseVertexIndex + u);
+									const FVector3f Pw = RestPosVB.VertexPosition(Sec.BaseVertexIndex + w);
+									const FVector3f Popp = RestPosVB.VertexPosition(Sec.BaseVertexIndex + opp);
+									if (Pu.ContainsNaN() || Pw.ContainsNaN() || Popp.ContainsNaN()) continue;
+									const FVector3f EdgeDir = (Pw - Pu).GetSafeNormal();
+									if (EdgeDir.IsNearlyZero()) continue;
+									const FVector3f ToOpp = Popp - 0.5f * (Pu + Pw);
+									const FVector3f Inward = (ToOpp - EdgeDir * FVector3f::DotProduct(ToOpp, EdgeDir)).GetSafeNormal();
+									if (!Inward.IsNearlyZero())
+									{
+										LocalChartInwardAccum[u] += Inward;
+										LocalChartInwardAccum[w] += Inward;
+									}
+								}
+							}
+						};
+
+						// 1. Build position-welded (UV-seam-invariant) canonical neighborhood + raw chart-border mask first
+						if (bHasRawTopology && Sec.NumTriangles >= 4)
+						{
+							constexpr float UvWeldTolCm = 0.005f;
+							constexpr float UvWeldTolSq = UvWeldTolCm * UvWeldTolCm;
+							TArray<int32> PosCanon;
+							PosCanon.Init(INDEX_NONE, Sec.NumVertices);
+							TArray<FVector3f> CanonRestP;
+							TArray<float> CanonMaxSimBlend;
+							TMap<FIntVector, TArray<int32>> UvWeldGrid;
+							for (uint32 lv = 0; lv < Sec.NumVertices; ++lv)
+							{
+								const FVector3f P = RestPosVB.VertexPosition(Sec.BaseVertexIndex + lv);
+								if (P.ContainsNaN() || P.GetAbsMax() >= 1.0e5f) continue;
+								const FIntVector C = QuantizeCell(P, UvWeldTolCm);
+								int32 Found = INDEX_NONE;
+								for (int32 dx = -1; dx <= 1 && Found == INDEX_NONE; ++dx)
+								{
+									for (int32 dy = -1; dy <= 1 && Found == INDEX_NONE; ++dy)
+									{
+										for (int32 dz = -1; dz <= 1 && Found == INDEX_NONE; ++dz)
+										{
+											if (const TArray<int32>* B = UvWeldGrid.Find(C + FIntVector(dx, dy, dz)))
+											{
+												for (int32 Cand : *B)
+												{
+													if (FVector3f::DistSquared(P, CanonRestP[Cand]) <= UvWeldTolSq) { Found = Cand; break; }
+												}
+											}
+										}
+									}
+								}
+								if (Found == INDEX_NONE)
+								{
+									Found = CanonRestP.Add(P);
+									CanonMaxSimBlend.Add(LocalSimBlend[lv]);
+									UvWeldGrid.FindOrAdd(C).Add(Found);
+								}
+								else
+								{
+									CanonMaxSimBlend[Found] = FMath::Max(CanonMaxSimBlend[Found], LocalSimBlend[lv]);
+								}
+								PosCanon[lv] = Found;
+							}
+
+							const int32 NumCanonV = CanonRestP.Num();
+							TArray<TArray<int32, TInlineAllocator<8>>> CanonAdj;
+							CanonAdj.SetNum(NumCanonV);
+							TMap<uint64, int32> WeldedEdgeUse;
+							TMap<uint64, int32> RawEdgeUse;
+							int32 SecCliffEdges = 0;
+							int32 SecTransitionEdges = 0;
+							for (uint32 t = 0; t < Sec.NumTriangles; ++t)
+							{
+								const uint32 g0 = MapIB->Get(Sec.BaseIndex + t * 3u);
+								const uint32 g1 = MapIB->Get(Sec.BaseIndex + t * 3u + 1u);
+								const uint32 g2 = MapIB->Get(Sec.BaseIndex + t * 3u + 2u);
+								if (g0 < Sec.BaseVertexIndex || g1 < Sec.BaseVertexIndex || g2 < Sec.BaseVertexIndex) continue;
+								const uint32 l0 = g0 - Sec.BaseVertexIndex;
+								const uint32 l1 = g1 - Sec.BaseVertexIndex;
+								const uint32 l2 = g2 - Sec.BaseVertexIndex;
+								if (l0 >= Sec.NumVertices || l1 >= Sec.NumVertices || l2 >= Sec.NumVertices) continue;
+								const uint32 Pairs[3][2] = { { l0, l1 }, { l1, l2 }, { l2, l0 } };
+								for (int32 p = 0; p < 3; ++p)
+								{
+									const uint32 u = Pairs[p][0], w = Pairs[p][1];
+									if (u == w) continue;
+									++RawEdgeUse.FindOrAdd(MakeEdgeKey(static_cast<int32>(u), static_cast<int32>(w)));
+									const int32 cu = PosCanon[u], cw = PosCanon[w];
+									if (cu != INDEX_NONE && cw != INDEX_NONE && cu != cw)
+									{
+										CanonAdj[cu].AddUnique(cw);
+										CanonAdj[cw].AddUnique(cu);
+										++WeldedEdgeUse.FindOrAdd(MakeEdgeKey(cu, cw));
+									}
+								}
+							}
+							for (const auto& EKV : RawEdgeUse)
+							{
+								const uint32 u = static_cast<uint32>(EKV.Key & 0xFFFFFFFFull);
+								const uint32 w = static_cast<uint32>(EKV.Key >> 32);
+								if (u < Sec.NumVertices && w < Sec.NumVertices)
+								{
+									if (EKV.Value == 1)
+									{
+										IsRawOpenBorder[static_cast<int32>(u)] = true;
+										IsRawOpenBorder[static_cast<int32>(w)] = true;
+									}
+									const float Diff = FMath::Abs(LocalSimBlend[u] - LocalSimBlend[w]);
+									if (Diff > 0.05f) ++SecTransitionEdges;
+									if (Diff > 0.88f) ++SecCliffEdges;
+								}
+							}
+							AccumulateRawOpenBorderInwardVectors(RawEdgeUse);
+
+							// Only true geometric 1-manifold open cloth borders (WeldedEdgeUse == 1) are open borders;
+							// internal UV-split seam vertices have WeldedEdgeUse >= 2 and full welded CanonAdj rings across the UV seam!
+							TBitArray<> IsCanonOpenBorder(false, FMath::Max(NumCanonV, 1));
+							for (const auto& WKV : WeldedEdgeUse)
+							{
+								if (WKV.Value == 1)
+								{
+									const int32 cu = static_cast<int32>(WKV.Key & 0xFFFFFFFFull);
+									const int32 cw = static_cast<int32>(WKV.Key >> 32);
+									if (cu >= 0 && cu < NumCanonV) IsCanonOpenBorder[cu] = true;
+									if (cw >= 0 && cw < NumCanonV) IsCanonOpenBorder[cw] = true;
+								}
+							}
+
+							int32 SecIsolatedStaticPins = 0;
+							FVector WorstPuckerLoc = FVector::ZeroVector;
+							for (int32 cv = 0; cv < NumCanonV; ++cv)
+							{
+								if (IsCanonOpenBorder[cv] || CanonMaxSimBlend[cv] > 0.02f || CanonAdj[cv].Num() < 3) continue;
+								int32 DynNbrs = 0;
+								for (int32 nb : CanonAdj[cv])
+								{
+									if (nb >= 0 && nb < NumCanonV && CanonMaxSimBlend[nb] >= 0.50f) ++DynNbrs;
+								}
+								if (DynNbrs * 4 >= CanonAdj[cv].Num() * 3)
+								{
+									++SecIsolatedStaticPins;
+									WorstPuckerLoc = FVector(CanonRestP[cv]);
+								}
+							}
+							Report.IsolatedStaticPinVertexCount += SecIsolatedStaticPins;
+							if (SecIsolatedStaticPins > 0)
+							{
+								FClothSolverOffender Off;
+								Off.AssetOrSectionName = FString::Printf(TEXT("Section[%d]"), SecIdx);
+								Off.IssueType = TEXT("ISOLATED_STATIC_PIN_PUCKER");
+								Off.SeverityValue = static_cast<float>(SecIsolatedStaticPins);
+								Off.LocationCm = WorstPuckerLoc;
+								Off.Detail = FString::Printf(TEXT("Section[%d] has %d isolated interior 0xFFFF static vertex pin(s) surrounded by dynamic cloth (raycast-miss pucker hole)."),
+									SecIdx, SecIsolatedStaticPins);
+								Offenders.Add(MoveTemp(Off));
+							}
+							// Only flag an abrupt transition cliff when >= 16 boundary edges jump 0->1 AND >= 80% of all transition edges are unfeathered binary cliffs!
+							if (SecCliffEdges >= 16 && SecCliffEdges * 5 >= SecTransitionEdges * 4)
+							{
+								Report.AbruptKinematicCliffEdgeCount += SecCliffEdges;
+								FClothSolverOffender Off;
+								Off.AssetOrSectionName = FString::Printf(TEXT("Section[%d]"), SecIdx);
+								Off.IssueType = TEXT("ABRUPT_KINEMATIC_CLIFF");
+								Off.SeverityValue = static_cast<float>(SecCliffEdges);
+								Off.Detail = FString::Printf(TEXT("Section[%d] has an unfeathered binary kinematic-to-dynamic SimBlend cliff across %d/%d transition edges."),
+									SecIdx, SecCliffEdges, SecTransitionEdges);
+								Offenders.Add(MoveTemp(Off));
+							}
+						}
+						else if (bHasRawTopology)
+						{
+							TMap<uint64, int32> SmallRawEdgeUse;
+							for (uint32 t = 0; t < Sec.NumTriangles; ++t)
+							{
+								const uint32 g0 = MapIB->Get(Sec.BaseIndex + t * 3u);
+								const uint32 g1 = MapIB->Get(Sec.BaseIndex + t * 3u + 1u);
+								const uint32 g2 = MapIB->Get(Sec.BaseIndex + t * 3u + 2u);
+								if (g0 < Sec.BaseVertexIndex || g1 < Sec.BaseVertexIndex || g2 < Sec.BaseVertexIndex) continue;
+								const uint32 l0 = g0 - Sec.BaseVertexIndex;
+								const uint32 l1 = g1 - Sec.BaseVertexIndex;
+								const uint32 l2 = g2 - Sec.BaseVertexIndex;
+								if (l0 >= Sec.NumVertices || l1 >= Sec.NumVertices || l2 >= Sec.NumVertices) continue;
+								const uint32 Pairs[3][2] = { { l0, l1 }, { l1, l2 }, { l2, l0 } };
+								for (int32 p = 0; p < 3; ++p)
+								{
+									if (Pairs[p][0] != Pairs[p][1])
+									{
+										++SmallRawEdgeUse.FindOrAdd(MakeEdgeKey(static_cast<int32>(Pairs[p][0]), static_cast<int32>(Pairs[p][1])));
+									}
+								}
+							}
+							for (const auto& EKV : SmallRawEdgeUse)
+							{
+								if (EKV.Value == 1)
+								{
+									const uint32 u = static_cast<uint32>(EKV.Key & 0xFFFFFFFFull);
+									const uint32 w = static_cast<uint32>(EKV.Key >> 32);
+									if (u < Sec.NumVertices) IsRawOpenBorder[static_cast<int32>(u)] = true;
+									if (w < Sec.NumVertices) IsRawOpenBorder[static_cast<int32>(w)] = true;
+								}
+							}
+							AccumulateRawOpenBorderInwardVectors(SmallRawEdgeUse);
+						}
+
+						// 2. Unwelded panel sewing-seam check across raw chart-boundary vertices belonging to the same clothing asset & orientation
+						const double MaxSeamDriverJumpCm = FMath::Max(4.0, 3.0 * MedianSimEdgeCm);
+						int32 SecTearPairs = 0;
+						FVector WorstTearLoc = FVector::ZeroVector;
+
+						for (uint32 LocalV = 0; LocalV < Sec.NumVertices; ++LocalV)
+						{
+							if (!IsRawOpenBorder[static_cast<int32>(LocalV)]) continue;
+							const uint32 GlobalV = Sec.BaseVertexIndex + LocalV;
+							const FVector3f P = RestPosVB.VertexPosition(GlobalV);
+							if (P.ContainsNaN() || P.GetAbsMax() >= 1.0e5f) continue;
+
+							bool bHasRestNorm = false;
+							FVector3f RestNorm = FVector3f::ZeroVector;
+							if (bCanReadRestNorm && GlobalV < NumRenderV)
+							{
+								const FVector4f RawTZ = RestSMVB.VertexTangentZ(GlobalV);
+								RestNorm = FVector3f(RawTZ.X, RawTZ.Y, RawTZ.Z).GetSafeNormal();
+								bHasRestNorm = !RestNorm.IsNearlyZero();
+							}
+							const FVector3f ChartInward = LocalChartInwardAccum[LocalV].GetSafeNormal();
+							const bool bHasChartInward = !ChartInward.IsNearlyZero();
+
+							const FIntVector C = QuantizeCell(P, SeamWeldTolCm);
+							for (int32 dx = -1; dx <= 1; ++dx)
+							{
+								for (int32 dy = -1; dy <= 1; ++dy)
+								{
+									for (int32 dz = -1; dz <= 1; ++dz)
+									{
+										if (const TArray<FGlobalClothSeamVert>* Bucket = GlobalSeamGrid.Find(C + FIntVector(dx, dy, dz)))
+										{
+											for (const FGlobalClothSeamVert& Other : *Bucket)
+											{
+												if (Other.ClothAssetIndex != RawSecAssetIdx || Other.ClothLodIndex != SecClothLod) continue;
+												if (FVector3f::DistSquared(P, Other.Pos) > SeamWeldTolSq) continue;
+												if (bHasRestNorm && Other.bHasRestNormal && FVector3f::DotProduct(RestNorm, Other.RestNormal) < -0.15f)
+												{
+													// Distinguish a double-wall inner-lining vs outer-shell open border (where BOTH sheets extend
+													// into the same parallel interior direction from the hem/cuff rim, Dot(InwardA, InwardB) > 0.78)
+													// from a sharp creased/pleated panel stitch (where the two stitched panels extend onto opposite
+													// sides of the stitch line, Dot(InwardA, InwardB) <= 0.78 up to ~142 deg crease).
+													const bool bIsDoubleWallParallelBorder = (bHasChartInward && Other.bHasChartInward)
+														? (FVector3f::DotProduct(ChartInward, Other.ChartInwardDir) > 0.78f)
+														: (FVector3f::DotProduct(RestNorm, Other.RestNormal) < -0.85f);
+													if (bIsDoubleWallParallelBorder)
+													{
+														continue;
+													}
+												}
+												const float BlendA = LocalSimBlend[LocalV];
+												const float BlendB = Other.SimBlend;
+												const bool bStaticVsDynamicTear =
+													(BlendA <= 0.05f && BlendB >= 0.45f) ||
+													(BlendB <= 0.05f && BlendA >= 0.45f);
+												float DriverJumpCm = 0.0f;
+												if (LocalHasDriverPos[LocalV] && Other.bHasDriver && BlendA > 0.1f && BlendB > 0.1f)
+												{
+													DriverJumpCm = FVector3f::Dist(LocalDriverPos[LocalV], Other.DriverPos);
+												}
+												if (DriverJumpCm > Report.MaxSeamMappingDriverJumpCm)
+												{
+													Report.MaxSeamMappingDriverJumpCm = DriverJumpCm;
+												}
+												const double PairJumpLimit = FMath::Min(MaxSeamDriverJumpCm, Other.MaxJumpCm);
+												if (bStaticVsDynamicTear || static_cast<double>(DriverJumpCm) > PairJumpLimit)
+												{
+													++SecTearPairs;
+													WorstTearLoc = FVector(P);
+												}
+											}
+										}
+									}
+								}
+							}
+							GlobalSeamGrid.FindOrAdd(C).Add({
+								SecIdx,
+								RawSecAssetIdx,
+								SecClothLod,
+								P,
+								bHasRestNorm,
+								RestNorm,
+								bHasChartInward,
+								ChartInward,
+								LocalSimBlend[LocalV],
+								LocalHasDriverPos[LocalV],
+								LocalDriverPos[LocalV],
+								MaxSeamDriverJumpCm
+							});
+						}
+						Report.UnweldedSeamTearPairCount += SecTearPairs;
+						if (SecTearPairs > 0)
+						{
+							FClothSolverOffender Off;
+							Off.AssetOrSectionName = FString::Printf(TEXT("Section[%d]"), SecIdx);
+							Off.IssueType = TEXT("UNWELDED_SEAM_TEAR_RISK");
+							Off.SeverityValue = FMath::Max(Report.MaxSeamMappingDriverJumpCm, static_cast<float>(SecTearPairs));
+							Off.LocationCm = WorstTearLoc;
+							Off.Detail = FString::Printf(TEXT("Section[%d] has %d unwelded sewing-seam vertex pairs bound to disjoint sim triangles or static-vs-dynamic pins (max driver jump %.1f cm)."),
+								SecIdx, SecTearPairs, Report.MaxSeamMappingDriverJumpCm);
+							Offenders.Add(MoveTemp(Off));
+						}
+					}
+				}
+
+				if (TotalClothSectionRenderVerts > 0 && Report.SimVertexCount > 0)
+				{
+					Report.SimToRenderVertexRatio = static_cast<float>(Report.SimVertexCount) / static_cast<float>(TotalClothSectionRenderVerts);
+				}
+			}
+		}
+		if (Report.DynamicVertexCount > 6000 && Report.SimToRenderVertexRatio > 0.85f)
+		{
+			FClothSolverOffender Off;
+			Off.AssetOrSectionName = Report.TargetName;
+			Off.IssueType = TEXT("UNPROXIED_HIGH_POLY_SIM");
+			Off.SeverityValue = static_cast<float>(Report.DynamicVertexCount);
+			Off.Detail = FString::Printf(TEXT("%s simulates %d dynamic cloth particles directly at %.0f%% of render vertex density without a coarse simulation proxy."),
+				*Report.TargetName, Report.DynamicVertexCount, Report.SimToRenderVertexRatio * 100.0f);
+			Offenders.Add(MoveTemp(Off));
+		}
 
 		// Finalize tether & double-wall ratios
 		if (Report.AuditedTorsoSkirtTetherCount > 0)
@@ -1593,6 +2354,7 @@ namespace ADO_NS
 			TMap<uint64, TArray<FVector3f, TInlineAllocator<2>>> EdgeTriNormals;
 			TMap<uint64, FVector3f> EdgeMidpoint;
 			TSet<uint64> DynamicEdges;
+			TSet<uint64> DynamicEdgesLackingSelfCollision;
 
 			for (int32 i = 0; i + 2 < EvalIdx.Num(); i += 3)
 			{
@@ -1607,6 +2369,9 @@ namespace ADO_NS
 
 				const bool bAnyDyn = (!bUseEvalSimMasks) ||
 					CombinedIsDynamic[i0] || CombinedIsDynamic[i1] || CombinedIsDynamic[i2];
+				const bool bLacksSelfColl = bUseEvalSimMasks
+					? (CombinedHasSelfCollision.Num() == NumEvalV && (!CombinedHasSelfCollision[i0] || !CombinedHasSelfCollision[i1] || !CombinedHasSelfCollision[i2]))
+					: (Report.bReflectedChaosConfig && !Report.bReflectedUseSelfCollisions);
 				const int32 Pairs[3][2] = { { C0, C1 }, { C1, C2 }, { C2, C0 } };
 				const FVector3f Mids[3] = { 0.5f * (P0 + P1), 0.5f * (P1 + P2), 0.5f * (P2 + P0) };
 				for (int32 p = 0; p < 3; ++p)
@@ -1615,7 +2380,11 @@ namespace ADO_NS
 					const uint64 EK = MakeEdgeKey(Pairs[p][0], Pairs[p][1]);
 					EdgeTriNormals.FindOrAdd(EK).Add(TriN);
 					EdgeMidpoint.FindOrAdd(EK) = Mids[p];
-					if (bAnyDyn) DynamicEdges.Add(EK);
+					if (bAnyDyn)
+					{
+						DynamicEdges.Add(EK);
+						if (bLacksSelfColl) DynamicEdgesLackingSelfCollision.Add(EK);
+					}
 				}
 			}
 
@@ -1643,6 +2412,10 @@ namespace ADO_NS
 				if (WorstEdgeDeg >= SafeMaxCreaseDeg)
 				{
 					++Report.SelfFoldGashEdgeCount;
+					if (DynamicEdgesLackingSelfCollision.Contains(EKV.Key))
+					{
+						++SelfFoldGashEdgesWithoutSelfCollision;
+					}
 					if (const FVector3f* MP = EdgeMidpoint.Find(EKV.Key))
 					{
 						FoldDots.Add({ FVector(*MP), FColor(255, 40, 40, 255), 2 });
@@ -1665,6 +2438,17 @@ namespace ADO_NS
 				Off.LocationCm = WorstFoldPos;
 				Off.Detail = FString::Printf(TEXT("%d outer dynamic cloth edges exhibit sharp self-fold gash / rolled-hem curl >= %.0f deg (peak %.1f deg)."),
 					Report.SelfFoldGashEdgeCount, SafeMaxCreaseDeg, Report.WorstSelfFoldCreaseDeg);
+				Offenders.Add(MoveTemp(Off));
+			}
+			if (Report.bReflectedChaosConfig && SelfFoldGashEdgesWithoutSelfCollision >= 4 && Report.DynamicVertexCount >= 200)
+			{
+				FClothSolverOffender Off;
+				Off.AssetOrSectionName = Report.TargetName;
+				Off.IssueType = TEXT("SELF_COLLISION_DISABLED_ON_FOLDING_CLOTH");
+				Off.SeverityValue = static_cast<float>(SelfFoldGashEdgesWithoutSelfCollision);
+				Off.LocationCm = WorstFoldPos;
+				Off.Detail = FString::Printf(TEXT("%s exhibits %d self-fold gash edges on cloth section(s) with ChaosClothConfig bUseSelfCollisions == false."),
+					*Report.TargetName, SelfFoldGashEdgesWithoutSelfCollision);
 				Offenders.Add(MoveTemp(Off));
 			}
 		}
@@ -2672,6 +3456,42 @@ namespace ADO_NS
 		if (Offenders.Num() > 12) Offenders.SetNum(12);
 		Report.TopOffenders = MoveTemp(Offenders);
 
+		if (Report.CausticMappingVertexCount > 0)
+		{
+			Report.FailureCodes.AddUnique(TEXT("CLOTH_CAUSTIC_MESH_TO_MESH_BARYCENTRICS"));
+		}
+		if (Report.InvertedMappingNormalVertexCount > 0)
+		{
+			Report.FailureCodes.AddUnique(TEXT("CLOTH_MAPPING_INVERTED_SIM_NORMAL_SIGN"));
+		}
+		if (Report.PostBindDriftVertexCount >= 4)
+		{
+			Report.FailureCodes.AddUnique(TEXT("CLOTH_POST_BIND_REST_TO_PROXY_DRIFT"));
+		}
+		if (Report.UnweldedSeamTearPairCount > 0)
+		{
+			Report.FailureCodes.AddUnique(TEXT("CLOTH_MAPPING_UNWELDED_SEAM_TEAR_RISK"));
+		}
+		if (Report.IsolatedStaticPinVertexCount > 0)
+		{
+			Report.FailureCodes.AddUnique(TEXT("CLOTH_MAPPING_ISOLATED_STATIC_PIN_PUCKER"));
+		}
+		if (Report.AbruptKinematicCliffEdgeCount >= 16)
+		{
+			Report.FailureCodes.AddUnique(TEXT("CLOTH_MAPPING_ABRUPT_KINEMATIC_TRANSITION_CLIFF"));
+		}
+		if (Report.bHiddenComponentSimulatingLeak)
+		{
+			Report.FailureCodes.AddUnique(TEXT("CLOTH_HIDDEN_COMPONENT_SIMULATING_LEAK"));
+		}
+		if (Report.DynamicVertexCount > 6000 && Report.SimToRenderVertexRatio > 0.85f)
+		{
+			Report.FailureCodes.AddUnique(TEXT("CLOTH_UNPROXIED_HIGH_POLY_SIM_MESH"));
+		}
+		if (Report.bReflectedChaosConfig && SelfFoldGashEdgesWithoutSelfCollision >= 4 && Report.DynamicVertexCount >= 200)
+		{
+			Report.FailureCodes.AddUnique(TEXT("CLOTH_SELF_COLLISION_DISABLED_ON_FREE_SKIRT"));
+		}
 		if (bAnyAssetFailedLimbTether || (Report.AuditedTorsoSkirtTetherCount > 0 && Report.LimbAnchoredTetherRatio > SafeMaxLimbTetherRatio))
 		{
 			Report.FailureCodes.AddUnique(TEXT("CLOTH_TETHER_ANCHORED_TO_LIMB"));
@@ -2799,6 +3619,25 @@ namespace ADO_NS
 		Root->SetNumberField(TEXT("reflectedFrictionCoefficient"), Report.ReflectedFrictionCoefficient);
 		Root->SetNumberField(TEXT("reflectedTetherScaleLow"), Report.ReflectedTetherScaleLow);
 		Root->SetNumberField(TEXT("reflectedFlatnessRatioLow"), Report.ReflectedFlatnessRatioLow);
+		Root->SetBoolField(TEXT("reflectedUseSelfCollisions"), Report.bReflectedUseSelfCollisions);
+		Root->SetBoolField(TEXT("reflectedUseSelfIntersections"), Report.bReflectedUseSelfIntersections);
+		Root->SetBoolField(TEXT("reflectedUseCCD"), Report.bReflectedUseCCD);
+		Root->SetNumberField(TEXT("reflectedSolverIterationCount"), Report.ReflectedSolverIterationCount);
+		Root->SetNumberField(TEXT("reflectedSolverMaxIterationCount"), Report.ReflectedSolverMaxIterationCount);
+		Root->SetNumberField(TEXT("reflectedSolverSubdivisionCount"), Report.ReflectedSolverSubdivisionCount);
+		Root->SetNumberField(TEXT("simToRenderVertexRatio"), Report.SimToRenderVertexRatio);
+		Root->SetBoolField(TEXT("hiddenComponentSimulatingLeak"), Report.bHiddenComponentSimulatingLeak);
+		Root->SetNumberField(TEXT("auditedMappedRenderVertexCount"), Report.AuditedMappedRenderVertexCount);
+		Root->SetNumberField(TEXT("causticMappingVertexCount"), Report.CausticMappingVertexCount);
+		Root->SetNumberField(TEXT("maxMappingBarycentricAbs"), Report.MaxMappingBarycentricAbs);
+		Root->SetNumberField(TEXT("maxMappingNormalDistCm"), Report.MaxMappingNormalDistCm);
+		Root->SetNumberField(TEXT("unweldedSeamTearPairCount"), Report.UnweldedSeamTearPairCount);
+		Root->SetNumberField(TEXT("maxSeamMappingDriverJumpCm"), Report.MaxSeamMappingDriverJumpCm);
+		Root->SetNumberField(TEXT("isolatedStaticPinVertexCount"), Report.IsolatedStaticPinVertexCount);
+		Root->SetNumberField(TEXT("abruptKinematicCliffEdgeCount"), Report.AbruptKinematicCliffEdgeCount);
+		Root->SetNumberField(TEXT("postBindDriftVertexCount"), Report.PostBindDriftVertexCount);
+		Root->SetNumberField(TEXT("maxPostBindRestDriftMm"), Report.MaxPostBindRestDriftMm);
+		Root->SetNumberField(TEXT("invertedMappingNormalVertexCount"), Report.InvertedMappingNormalVertexCount);
 		Root->SetNumberField(TEXT("zeroSlackDynamicTissueVertCount"), Report.ZeroSlackDynamicTissueVertCount);
 		Root->SetNumberField(TEXT("worstSelfFoldCreaseDeg"), Report.WorstSelfFoldCreaseDeg);
 		Root->SetNumberField(TEXT("selfFoldGashEdgeCount"), Report.SelfFoldGashEdgeCount);

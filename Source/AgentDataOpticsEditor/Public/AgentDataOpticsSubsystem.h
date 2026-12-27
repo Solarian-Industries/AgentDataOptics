@@ -93,7 +93,7 @@ public:
 	 * and UnderView (+60 deg up). Eliminates shadow/albedo camouflage and catches flat shelves, lateral creases,
 	 * underbust bridge gaps, and underside poke-through.
 	 * Failure codes: MESH_EMPTY_OR_NOT_VISIBLE, WORLD_GRID_FALLBACK_MATERIAL, MESH_GARMENT_POKE_THROUGH,
-	 * MESH_FOLDED_OR_DEGENERATE_TRIANGLES, MESH_NON_FINITE_METRICS, MESH_SURFACE_PINHOLES.
+	 * MESH_FOLDED_OR_DEGENERATE_TRIANGLES, MESH_INVERTED_OR_STALE_SHADING_NORMALS, MESH_NON_FINITE_METRICS, MESH_SURFACE_PINHOLES.
 	 */
 	UFUNCTION(BlueprintCallable, Category = "AgentDataOptics|Mesh", meta = (AICallable, AIAccessMode = "Read"))
 	FADOFourAngleMeshReport RunMeshFourAngleDataOptics(
@@ -400,10 +400,12 @@ public:
 		int32 FaceRoiResolution = 512);
 
 	/**
-	 * Audits Niagara HairStrands GPU VRAM control points + differential hair visibility pass
-	 * (exploded strand segments, headgear poke-through in mm, crown compression in mm).
+	 * Audits Niagara HairStrands GPU VRAM control points + differential hair visibility pass + zero-RBF GlobalInterpolation
+	 * D3D12 RDG crash guard (exploded strand segments, headgear poke-through in mm, crown compression in mm).
 	 * Accepts any UGroomComponent (passed as UPrimitiveComponent* so HairStrands stays strictly opt-in).
 	 * Auto-activates when UE's built-in HairStrands plugin is enabled; otherwise reports GROOM_PLUGIN_NOT_ENABLED.
+	 * Failure codes: GROOM_PLUGIN_NOT_ENABLED, GROOM_INVALID_COMPONENT, GROOM_GLOBAL_INTERP_ZERO_RBF_RDG_CRASH_HAZARD,
+	 * WORLD_GRID_FALLBACK_MATERIAL, GROOM_EXPLODED_STRANDS, GROOM_HEADGEAR_POKE_THROUGH.
 	 */
 	UFUNCTION(BlueprintCallable, Category = "AgentDataOptics|Groom", meta = (AICallable, AIAccessMode = "Read"))
 	FADOGroomValidationReport InspectGroomDataOptics(
@@ -419,7 +421,7 @@ public:
 	 * degenerate RBF sample counts (< MinRequiredRbfSamples) or coplanar 3D extent (< MinRbfNonCoplanarThicknessCm, cm,
 	 * solved via exact 3x3 Jacobi eigensolver), and >= 16 Card guides bottlenecked onto 1 sim guide.
 	 * Canonical call order: audit_groom_card_binding_and_rbf_health -> auto_fix_meta_human_medium_groom_card_binding -> re-audit.
-	 * Failure codes: GROOM_PLUGIN_NOT_ENABLED, GROOM_BINDING_INVALID_COMPONENT,
+	 * Failure codes: GROOM_PLUGIN_NOT_ENABLED, GROOM_BINDING_INVALID_COMPONENT, GROOM_GLOBAL_INTERP_ZERO_RBF_RDG_CRASH_HAZARD,
 	 * GROOM_GENERATED_GUIDES_COLLAPSED_BY_DECIMATION, GROOM_RBF_INSUFFICIENT_OR_COPLANAR_SAMPLES,
 	 * GROOM_CARDS_SINGLE_GUIDE_BOTTLENECK.
 	 */
@@ -603,7 +605,7 @@ public:
 	 * VSM_NONNANITE_UNREFERENCED_GHOST_SHADOW_RISK (UE-384626), VSM_DISTANT_POINT_LIGHT_CACHE_THRASH_RISK (UE-351204),
 	 * LOCAL_EXPOSURE_PREEXPOSURE_SWING_RISK (UE-327117), HWRT_TEXTURE_CUBE_ARRAY_SAMPLE_OPCODE_ERROR (UE-263190),
 	 * WATER_BODY_STATIC_SHADOW_BAKE_RISK (UE-238815), DFAO_HISTORY_VELOCITY_UV_OFFSET_RISK (UE-261854),
-	 * HZB_OCCLUSION_FLUSH_OR_STEREO_RISK (UE-347709 / UE-347065).
+	 * HZB_OCCLUSION_FLUSH_OR_STEREO_RISK (UE-347709 / UE-347065), GROOM_GLOBAL_INTERP_ZERO_RBF_RDG_CRASH_HAZARD.
 	 */
 	UFUNCTION(BlueprintCallable, Category = "AgentDataOptics|LumenLookdev", meta = (AICallable, AIAccessMode = "Read"))
 	FADOLumenLightingHazardsReport AuditLumenAndRayTracingSceneHazards(
@@ -678,7 +680,7 @@ public:
 	 * boxy sharp creases (> 48 deg), isolated spikes, coarse apex density, initial penetration vs OptionalReferenceBodyMesh,
 	 * open split-body collar voids, collapsed UV0, Nanite flags, and aggressive higher-LOD ScreenSize.
 	 * Units: cm edges/thickness, mm penetration, deg dihedral. Failure codes: TOPO_INVALID_TARGET,
-	 * TOPO_MISSING_MESH_DESCRIPTION, TOPO_COLLAPSED_UV0, TOPO_ISOLATED_SPIKES, TOPO_BOXY_CREASES,
+	 * TOPO_MISSING_MESH_DESCRIPTION, TOPO_COLLAPSED_UV0, TOPO_INVERTED_SINGLE_SIDED_WINDING, TOPO_ISOLATED_SPIKES, TOPO_BOXY_CREASES,
 	 * TOPO_OPEN_BODY_SPLIT_VOID, TOPO_INITIAL_PENETRATION, TOPO_SLIVER_TRIANGLES, TOPO_NANITE_ENABLED_ON_SKELMESH,
 	 * TOPO_UNWELDED_SEAMS, TOPO_DOUBLE_WALLED, TOPO_UNSTRUCTURED_DELAUNAY, TOPO_COARSE_APEX_MESH,
 	 * TOPO_AGGRESSIVE_LOD_SCREENSIZE, or NONE.
@@ -831,15 +833,18 @@ public:
 
 	/**
 	 * Audits a USkeletalMesh or USkeletalMeshComponent's UPhysicsAsset (plus an optional companion/follower UPhysicsAsset)
-	 * against the actual skinned mesh surface in rest pose AND across an optional UAnimSequence/UAnimComposite or live pose.
-	 * Evaluates Sphere, Sphyl, TaperedCapsule, Box, and Convex primitives to catch oversized/protruding capsules
-	 * (e.g. forefoot scoop capsules or sub-gluteal shelves), uncovered skin gaps, skin-referenced longitudinal multi-capsule
-	 * step cliffs, stacked duplicate colliders within a PA or across Primary + Companion PAs, and mid-air capsules sweeping
-	 * away from posed skin during wide strides. Emits a pure-C++ 4-panel orthographic diagnostic strip PNG (GPU & -NullRHI).
-	 * Units: mm (protrusion > 0 outside skin, uncovered skin, step cliff, motion mid-air gap), sec (frame time), cm (locations).
+	 * against the actual skinned mesh surface (including active UMorphTarget pre-skin deltas and live GPU SkinCache VRAM)
+	 * in rest pose AND across an optional UAnimSequence/UAnimComposite or live pose, plus optional Frame-0 garment-vs-collider traps.
+	 * Evaluates Sphere, Sphyl, TaperedCapsule (exact UE 5.9 FTaperedCapsule::PhiWithNormal guillotine truncation check), Box,
+	 * and Convex primitives to catch oversized/protruding capsules, uncovered skin gaps, longitudinal multi-capsule step cliffs,
+	 * stacked duplicate colliders, mid-air motion capsules, collider centers outside rest garments (180-deg normal flip),
+	 * < 2*ClothCollisionThicknessCm cross-bone pinch valleys, and distal arm/hand capsules trapped inside closed garment cones.
+	 * Emits a pure-C++ 4-panel orthographic diagnostic strip PNG (GPU & -NullRHI).
+	 * Units: mm (protrusion > 0 outside skin, uncovered skin, step cliff, motion mid-air gap), cm (ClothCollisionThicknessCm, locations), sec (frame time).
 	 * Failure codes: PHYSICS_ASSET_INVALID_TARGET, PHYSICS_ASSET_MISSING, PHYSICS_ASSET_EMPTY, PHYSICS_ASSET_UNREADABLE_MESH, PHYSICS_ASSET_UNREADABLE_ANIMATION,
-	 * COLLIDER_SKIN_OVERSHOOT_BULGE, COLLIDER_UNCOVERED_LIMB_GAP, COLLIDER_LONGITUDINAL_STEP_CLIFF, COLLIDER_DUPLICATE_OVERLAP,
-	 * COLLIDER_MIDAIR_PROTRUSION_IN_MOTION, or NONE.
+	 * COLLIDER_TAPERED_CAPSULE_GUILLOTINE_TRUNCATION, COLLIDER_CENTER_OUTSIDE_REST_GARMENT_NORMAL_FLIP, COLLIDER_CROSS_BONE_PINCH_TRAP,
+	 * COLLIDER_TRAPPED_INSIDE_GARMENT_AT_FRAME0, COLLIDER_SKIN_OVERSHOOT_BULGE, COLLIDER_UNCOVERED_LIMB_GAP,
+	 * COLLIDER_LONGITUDINAL_STEP_CLIFF, COLLIDER_DUPLICATE_OVERLAP, COLLIDER_MIDAIR_PROTRUSION_IN_MOTION, or NONE.
 	 */
 	UFUNCTION(BlueprintCallable, Category = "AgentDataOptics|PhysicsAsset", meta = (AICallable, AIAccessMode = "Read"))
 	FADOPhysicsAssetOpticsReport AuditPhysicsAssetColliders(
@@ -854,7 +859,9 @@ public:
 		float MaxAllowedStepCliffMm = 18.0f,
 		float MaxAllowedMotionMidAirMm = 35.0f,
 		const FString& OptionalDiagnosticStripPngPath = TEXT(""),
-		int32 StripResolution = 384);
+		int32 StripResolution = 384,
+		UObject* OptionalGarmentMeshOrComponent = nullptr,
+		float ClothCollisionThicknessCm = 0.0f);
 
 	/**
 	 * Audits a garment or character mesh/component's vertical outer silhouette continuity (R_left(Z), R_right(Z),
@@ -890,8 +897,11 @@ public:
 	 * glued sub-cloth tangential slip against an optional moving body component, and stride-coplanar inter-thigh vacuum
 	 * suction (smoothly scaling allowance with live sagittal thigh split so wide strides never false-fire). Emits a
 	 * pure-C++ 4-panel orthographic diagnostic strip PNG (zero ChaosCloth plugin link dependency; Live GPU & -NullRHI).
-	 * Units: ratio 0..1 (limb tether, pin desync, slip), deg (self-fold crease), mm (inter-thigh suction), cm (locations/split).
+	 * Units: ratio 0..1 (limb tether, pin desync, slip), deg (self-fold crease), mm (inter-thigh suction, post-bind drift), cm (locations/split).
 	 * Failure codes: CLOTH_SOLVER_INVALID_TARGET, CLOTH_SOLVER_NO_CLOTH_DATA, CLOTH_SOLVER_UNREADABLE_ANIMATION,
+	 * CLOTH_CAUSTIC_MESH_TO_MESH_BARYCENTRICS, CLOTH_MAPPING_INVERTED_SIM_NORMAL_SIGN, CLOTH_POST_BIND_REST_TO_PROXY_DRIFT,
+	 * CLOTH_MAPPING_UNWELDED_SEAM_TEAR_RISK, CLOTH_MAPPING_ISOLATED_STATIC_PIN_PUCKER, CLOTH_MAPPING_ABRUPT_KINEMATIC_TRANSITION_CLIFF,
+	 * CLOTH_HIDDEN_COMPONENT_SIMULATING_LEAK, CLOTH_UNPROXIED_HIGH_POLY_SIM_MESH, CLOTH_SELF_COLLISION_DISABLED_ON_FREE_SKIRT,
 	 * CLOTH_TETHER_ANCHORED_TO_LIMB, CLOTH_DOUBLE_WALL_PIN_DESYNC, CLOTH_ZERO_SLACK_OVER_DYNAMIC_TISSUE,
 	 * CLOTH_SELF_FOLD_GASH_OR_HEM_CURL, CLOTH_SUBCLOTH_SLIP_GLUED, CLOTH_STRIDE_INTER_THIGH_SUCTION, or NONE.
 	 */

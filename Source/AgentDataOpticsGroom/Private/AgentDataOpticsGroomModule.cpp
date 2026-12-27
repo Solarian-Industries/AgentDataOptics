@@ -19,6 +19,8 @@ void FAgentDataOpticsGroomModule::StartupModule()
 	Hooks.AuditGroomCardBindingAndRbfHealth = &ADO_NS::GroomImpl::AuditGroomCardBindingAndRbfHealthImpl;
 	Hooks.AutoFixMetaHumanMediumGroomCardBinding = &ADO_NS::GroomImpl::AutoFixMetaHumanMediumGroomCardBindingImpl;
 	Hooks.DoesMaterialSlotRequireHairStrandsUsage = &ADO_NS::GroomImpl::DoesGroomMaterialSlotRequireHairStrandsUsageImpl;
+	Hooks.HasZeroRbfGlobalInterpCrashHazard = &ADO_NS::GroomImpl::HasZeroRbfGlobalInterpolationRdgCrashHazardImpl;
+	Hooks.RebuildBindingAndRefreshComponent = &ADO_NS::GroomImpl::RebuildGroomBindingAndRefreshComponentImpl;
 	ADO_NS::RegisterGroomBackend(Hooks);
 }
 

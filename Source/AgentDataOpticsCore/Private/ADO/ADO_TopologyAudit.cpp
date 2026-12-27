@@ -602,6 +602,175 @@ namespace ADO_NS
 			}
 		}
 
+		// 2b. Single-sided inverted winding check (catches inside-out meshes whose front wall culls on D3D12 while rendering two-sided in naive tools)
+		{
+			auto IsMaterialSlotTwoSided = [&](const FName SlotName, int32 PolyGroupOrd) -> bool
+			{
+				UMaterialInterface* Mat = nullptr;
+				if (SkelMesh)
+				{
+					const TArray<FSkeletalMaterial>& Mats = SkelMesh->GetMaterials();
+					for (const FSkeletalMaterial& SM : Mats)
+					{
+						if (!SlotName.IsNone() && (SM.MaterialSlotName == SlotName || SM.ImportedMaterialSlotName == SlotName))
+						{
+							Mat = SM.MaterialInterface;
+							break;
+						}
+					}
+					if (!Mat && Mats.IsValidIndex(PolyGroupOrd))
+					{
+						Mat = Mats[PolyGroupOrd].MaterialInterface;
+					}
+				}
+				else if (StaticMesh)
+				{
+					const TArray<FStaticMaterial>& Mats = StaticMesh->GetStaticMaterials();
+					for (const FStaticMaterial& SM : Mats)
+					{
+						if (!SlotName.IsNone() && (SM.MaterialSlotName == SlotName || SM.ImportedMaterialSlotName == SlotName))
+						{
+							Mat = SM.MaterialInterface;
+							break;
+						}
+					}
+					if (!Mat && Mats.IsValidIndex(PolyGroupOrd))
+					{
+						Mat = Mats[PolyGroupOrd].MaterialInterface;
+					}
+				}
+				return (Mat != nullptr && Mat->IsTwoSided());
+			};
+
+			const TPolygonGroupAttributesConstRef<FName> PgSlots = ConstAttrs.GetPolygonGroupMaterialSlotNames();
+			TMap<FPolygonGroupID, bool> PgIsTwoSided;
+			int32 PgOrd = 0;
+			bool bHasAnySingleSidedGroup = false;
+			for (const FPolygonGroupID PGID : MD->PolygonGroups().GetElementIDs())
+			{
+				const FName SName = PgSlots.IsValid() ? PgSlots[PGID] : NAME_None;
+				const bool bTwo = IsMaterialSlotTwoSided(SName, PgOrd++);
+				PgIsTwoSided.Add(PGID, bTwo);
+				if (!bTwo) bHasAnySingleSidedGroup = true;
+			}
+
+			if (bHasAnySingleSidedGroup && MeshBounds.IsValid)
+			{
+				const FVector3f BoundsCenter = MeshBounds.GetCenter();
+				const FVector3f BoundsSize = MeshBounds.GetSize();
+				const float MaxExtentAxis = BoundsSize.GetMax();
+				const float MinExtentAxis = BoundsSize.GetMin();
+				bool bIsIntentionalInteriorShell = false;
+				if (SkelMesh == nullptr)
+				{
+					const FString RawAssetName = TargetAsset->GetName();
+					FString CurTok;
+					auto IsInteriorToken = [](const FString& Tok) -> bool
+					{
+						return Tok.Equals(TEXT("sky"), ESearchCase::IgnoreCase) ||
+							Tok.Equals(TEXT("skydome"), ESearchCase::IgnoreCase) ||
+							Tok.Equals(TEXT("skysphere"), ESearchCase::IgnoreCase) ||
+							Tok.Equals(TEXT("skybox"), ESearchCase::IgnoreCase) ||
+							Tok.Equals(TEXT("room"), ESearchCase::IgnoreCase) ||
+							Tok.Equals(TEXT("interior"), ESearchCase::IgnoreCase) ||
+							Tok.Equals(TEXT("cave"), ESearchCase::IgnoreCase);
+					};
+					for (int32 ci = 0; ci <= RawAssetName.Len(); ++ci)
+					{
+						const TCHAR Ch = (ci < RawAssetName.Len()) ? RawAssetName[ci] : TEXT('\0');
+						if (FChar::IsAlpha(Ch))
+						{
+							CurTok.AppendChar(Ch);
+						}
+						else if (!CurTok.IsEmpty())
+						{
+							if (IsInteriorToken(CurTok))
+							{
+								bIsIntentionalInteriorShell = true;
+								break;
+							}
+							CurTok.Reset();
+						}
+					}
+				}
+
+				int32 SingleSidedTriTotal = 0;
+				int32 InvertedVsAuthoredTris = 0;
+				int32 InwardRadialTris = 0;
+				double OutwardDivergenceFlux = 0.0;
+				FVector3d NetAreaNormalSum = FVector3d::Zero();
+				double TotalAreaCrossMag = 0.0;
+
+				for (const FTriangleID TID : MD->Triangles().GetElementIDs())
+				{
+					const FPolygonGroupID PGID = MD->GetTrianglePolygonGroup(TID);
+					if (PgIsTwoSided.FindRef(PGID)) continue;
+					const TArrayView<const FVertexInstanceID> TI = MD->GetTriangleVertexInstances(TID);
+					if (TI.Num() < 3) continue;
+					const FVector3f P0 = GetScaledPos(MD->GetVertexInstanceVertex(TI[0]));
+					const FVector3f P1 = GetScaledPos(MD->GetVertexInstanceVertex(TI[1]));
+					const FVector3f P2 = GetScaledPos(MD->GetVertexInstanceVertex(TI[2]));
+					if (P0.ContainsNaN() || P1.ContainsNaN() || P2.ContainsNaN()) continue;
+					// UE 5.9 front-face geometric normal (MeshUtilities.cpp:283): (P2 - P0) x (P1 - P0)
+					FVector3f AreaCross = FVector3f::CrossProduct(P2 - P0, P1 - P0);
+					if (BuildScaleDet < 0.0f) AreaCross = -AreaCross;
+					const float AreaLen = AreaCross.Size();
+					if (!FMath::IsFinite(AreaLen) || AreaLen <= 1.0e-6f) continue;
+					const FVector3f GeoUnitN = AreaCross / AreaLen;
+					++SingleSidedTriTotal;
+					NetAreaNormalSum += FVector3d(AreaCross);
+					TotalAreaCrossMag += static_cast<double>(AreaLen);
+
+					if (PopulatedVertNorms > 0 && InstNorm.IsValid())
+					{
+						const FVector3f AuthAvg = (
+							InstNorm[TI[0]] * InvSafeBuildScale +
+							InstNorm[TI[1]] * InvSafeBuildScale +
+							InstNorm[TI[2]] * InvSafeBuildScale).GetSafeNormal();
+						if (!AuthAvg.IsNearlyZero() && FVector3f::DotProduct(GeoUnitN, AuthAvg) < -0.25f)
+						{
+							++InvertedVsAuthoredTris;
+						}
+					}
+
+					const FVector3f TriCent = (P0 + P1 + P2) * (1.0f / 3.0f);
+					const FVector3f RelCent = TriCent - BoundsCenter;
+					OutwardDivergenceFlux += 0.5 * static_cast<double>(FVector3f::DotProduct(RelCent, AreaCross));
+					const FVector3f RadialDir = RelCent.GetSafeNormal();
+					if (!RadialDir.IsNearlyZero() && FVector3f::DotProduct(GeoUnitN, RadialDir) < -0.15f)
+					{
+						++InwardRadialTris;
+					}
+				}
+
+				if (SingleSidedTriTotal >= 4)
+				{
+					const bool bInvertedAgainstAuthored =
+						(PopulatedVertNorms > 0) &&
+						(InvertedVsAuthoredTris >= 4) &&
+						(InvertedVsAuthoredTris * 2 > SingleSidedTriTotal);
+					const bool bIsNonPlanar3DVolume = (MaxExtentAxis > 1.0f && MinExtentAxis > 0.06f * MaxExtentAxis);
+					// Closed volumes and 360-deg tubular shells cancel out |sum(n dA)| / sum(dA) < 0.35, whereas open one-sided
+					// concave sheets (cyclorama backdrops, curved alcoves, hoods, shields) have |sum(n dA)| / sum(dA) >= 0.60.
+					const bool bClosedOrFullWrapFluxCancellation =
+						(TotalAreaCrossMag > 1.0e-6) &&
+						(NetAreaNormalSum.Size() < 0.35 * TotalAreaCrossMag);
+					const bool bInsideOutClosedOrTubularShell =
+						!bIsIntentionalInteriorShell &&
+						bIsNonPlanar3DVolume &&
+						bClosedOrFullWrapFluxCancellation &&
+						(OutwardDivergenceFlux < -1.0) &&
+						(InwardRadialTris * 100 >= SingleSidedTriTotal * 70);
+
+					if (bInvertedAgainstAuthored || bInsideOutClosedOrTubularShell)
+					{
+						Report.bHasInvertedSingleSidedWinding = true;
+						Report.InvertedWindingTriCount = bInvertedAgainstAuthored ? InvertedVsAuthoredTris : InwardRadialTris;
+					}
+				}
+			}
+		}
+
 		// 3. Detect double-walled inner lining + estimate median wall thickness
 		constexpr float AuditWallCell = 0.50f;
 		TMap<FIntVector, TArray<int32>> WallGrid;
@@ -681,6 +850,14 @@ namespace ADO_NS
 		if (!Report.bIsDoubleWalledMesh)
 		{
 			// Never strip inner-lining candidate triangles or report fake wall thickness on single-walled meshes (prevents fake holes at tight pleats/creases!)
+			InnerToOuterVid.Reset();
+			Report.DoubleWallInnerVertCount = 0;
+			WallThicknessSamples.Reset();
+		}
+		if (Report.bHasInvertedSingleSidedWinding)
+		{
+			// An inside-out single-walled shell is not a legitimate double-walled lining
+			Report.bIsDoubleWalledMesh = false;
 			InnerToOuterVid.Reset();
 			Report.DoubleWallInnerVertCount = 0;
 			WallThicknessSamples.Reset();
@@ -1533,6 +1710,10 @@ namespace ADO_NS
 		{
 			Report.Findings.Add(FString::Printf(TEXT("%d outer vertices start inside ReferenceBodyMesh (worst %.2f mm)."), Report.InitialPenetrationVertCount, Report.WorstInitialPenetrationMm));
 		}
+		if (Report.bHasInvertedSingleSidedWinding)
+		{
+			Report.Findings.Add(FString::Printf(TEXT("Inverted single-sided triangle winding detected (%d triangles face inward / opposite authored normals without a TwoSided material; front wall will cull invisible on D3D12/Metal)."), Report.InvertedWindingTriCount));
+		}
 		if (Report.bHasConstantOrCollapsedUV0)
 		{
 			if (NonFiniteUV0Count > 0)
@@ -1554,6 +1735,7 @@ namespace ADO_NS
 		}
 
 		if (Report.bHasConstantOrCollapsedUV0) Report.FailureCode = TEXT("TOPO_COLLAPSED_UV0");
+		else if (Report.bHasInvertedSingleSidedWinding) Report.FailureCode = TEXT("TOPO_INVERTED_SINGLE_SIDED_WINDING");
 		else if (Report.IsolatedSpikeVertCount > 0) Report.FailureCode = TEXT("TOPO_ISOLATED_SPIKES");
 		else if (Report.bHasBoxyAuthoredCreases) Report.FailureCode = TEXT("TOPO_BOXY_CREASES");
 		else if (Report.bCrossesOpenBodySplitBoundary) Report.FailureCode = TEXT("TOPO_OPEN_BODY_SPLIT_VOID");
@@ -1567,7 +1749,7 @@ namespace ADO_NS
 		else if (Report.bHasAggressiveHigherLodScreenSize) Report.FailureCode = TEXT("TOPO_AGGRESSIVE_LOD_SCREENSIZE");
 		else Report.FailureCode = TEXT("NONE");
 
-		const bool bNeedsRepair = (Report.bHasBoxyAuthoredCreases || Report.IsolatedSpikeVertCount > 0 || Report.bHasConstantOrCollapsedUV0 || Report.bCrossesOpenBodySplitBoundary || NonFiniteVertCount > 0);
+		const bool bNeedsRepair = (Report.bHasBoxyAuthoredCreases || Report.IsolatedSpikeVertCount > 0 || Report.bHasConstantOrCollapsedUV0 || Report.bHasInvertedSingleSidedWinding || Report.bCrossesOpenBodySplitBoundary || NonFiniteVertCount > 0);
 		Report.OverallGrade = bNeedsRepair ? TEXT("NeedsRepair") : (Report.Findings.Num() > 0 ? TEXT("AuditWarnings") : TEXT("Clean"));
 		Report.bPassed = (Report.OverallGrade == TEXT("Clean"));
 
@@ -1599,6 +1781,8 @@ namespace ADO_NS
 		Root->SetNumberField(TEXT("initialPenetrationVertCount"), Report.InitialPenetrationVertCount);
 		Root->SetNumberField(TEXT("worstInitialPenetrationMm"), Report.WorstInitialPenetrationMm);
 		Root->SetBoolField(TEXT("hasConstantOrCollapsedUV0"), Report.bHasConstantOrCollapsedUV0);
+		Root->SetBoolField(TEXT("hasInvertedSingleSidedWinding"), Report.bHasInvertedSingleSidedWinding);
+		Root->SetNumberField(TEXT("invertedWindingTriCount"), Report.InvertedWindingTriCount);
 		Root->SetBoolField(TEXT("naniteEnabled"), Report.bNaniteEnabled);
 		TArray<TSharedPtr<FJsonValue>> FindingsJson;
 		for (const FString& F : Report.Findings) FindingsJson.Add(MakeShared<FJsonValueString>(F));

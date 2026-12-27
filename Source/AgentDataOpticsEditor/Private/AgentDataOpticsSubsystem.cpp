@@ -123,6 +123,8 @@ namespace
 		Out.GpuMaxDihedralCreaseDeg = In.GpuMaxDihedralCreaseDeg;
 		Out.GpuMaxGeometricFaceSlopeDeg = In.GpuMaxGeometricFaceSlopeDeg;
 		Out.GpuMaxShadingNormalTiltDeg = In.GpuMaxShadingNormalTiltDeg;
+		Out.GpuInvertedVertexNormalCount = In.GpuInvertedVertexNormalCount;
+		Out.GpuShadingVsSmoothGeoNormalP95Deg = In.GpuShadingVsSmoothGeoNormalP95Deg;
 		Out.GpuMaxEdgeStretchRatio = In.GpuMaxEdgeStretchRatio;
 		Out.GpuMinEdgeCompressionRatio = In.GpuMinEdgeCompressionRatio;
 		Out.GpuLocalApexProminenceMm = In.GpuLocalApexProminenceMm;
@@ -216,6 +218,8 @@ FADOFourAngleMeshReport UAgentDataOpticsSubsystem::RunMeshFourAngleDataOptics(
 	Out.FailureCode = In.FailureCode;
 	Out.EvaluatedViewCount = In.EvaluatedViewCount;
 	Out.WorstFoldedTriangleCount = In.WorstFoldedTriangleCount;
+	Out.WorstInvertedVertexNormalCount = In.WorstInvertedVertexNormalCount;
+	Out.WorstShadingVsSmoothGeoNormalP95Deg = In.WorstShadingVsSmoothGeoNormalP95Deg;
 	Out.WorstDihedralCreaseDeg = In.WorstDihedralCreaseDeg;
 	Out.WorstEdgeStretchRatio = In.WorstEdgeStretchRatio;
 	Out.MinEdgeCompressionRatio = In.MinEdgeCompressionRatio;
@@ -637,6 +641,8 @@ FADOContourAndSymmetryReport UAgentDataOpticsSubsystem::RunContourAndSymmetryDat
 	Out.BilateralDepthAsymmetryP95Mm = In.BilateralDepthAsymmetryP95Mm;
 	Out.BilateralDepthMaxAsymmetryMm = In.BilateralDepthMaxAsymmetryMm;
 	Out.BilateralNormalAsymmetryMeanDeg = In.BilateralNormalAsymmetryMeanDeg;
+	Out.BilateralNormalAsymmetryP95Deg = In.BilateralNormalAsymmetryP95Deg;
+	Out.MaxLocalizedNormalAsymmetryPatchDeg = In.MaxLocalizedNormalAsymmetryPatchDeg;
 	Out.BilateralSilhouetteOverlapIoU = In.BilateralSilhouetteOverlapIoU;
 	Out.MaxVerticalWeightCliffStepMm = In.MaxVerticalWeightCliffStepMm;
 	Out.Surface3DMirrorAsymmetryRmsMm = In.Surface3DMirrorAsymmetryRmsMm;
@@ -678,6 +684,8 @@ FADOGroomValidationReport UAgentDataOpticsSubsystem::InspectGroomDataOptics(
 	if (IsRejectedTemplateObject(GroomComponent) ||
 		(OptionalHeadgearComponent != nullptr && IsRejectedTemplateObject(OptionalHeadgearComponent)))
 	{
+		Out.bPassed = false;
+		Out.FailureCodes.AddUnique(TEXT("GROOM_INVALID_COMPONENT"));
 		Out.SummaryLog = TEXT("[AgentDataOptics — Groom] Rejected invalid or CDO/Blueprint template component.");
 		return Out;
 	}
@@ -686,6 +694,8 @@ FADOGroomValidationReport UAgentDataOpticsSubsystem::InspectGroomDataOptics(
 		OptionalHeadgearComponent,
 		Resolution,
 		OptionalDiagnosticStripPngPath);
+	Out.bPassed = In.bPassed;
+	Out.FailureCodes = In.FailureCodes;
 	Out.bReadActualGpuStrandVram = In.bReadActualGpuStrandVram;
 	Out.bReadDifferentialHairPass = In.bReadDifferentialHairPass;
 	Out.EvaluatedGroupCount = In.EvaluatedGroupCount;
@@ -1546,6 +1556,7 @@ FADOLumenLightingHazardsReport UAgentDataOpticsSubsystem::AuditLumenAndRayTracin
 	Out.LocalExposurePreExposureHazardVolumeCount = In.LocalExposurePreExposureHazardVolumeCount;
 	Out.HwrtCubeArrayOpcodeMaterialCount = In.HwrtCubeArrayOpcodeMaterialCount;
 	Out.WaterBodyStaticShadowComponentCount = In.WaterBodyStaticShadowComponentCount;
+	Out.GroomZeroRbfGlobalInterpCrashComponentCount = In.GroomZeroRbfGlobalInterpCrashComponentCount;
 	Out.bHwrtMaskedRefractionPhantomRayRisk = In.bHwrtMaskedRefractionPhantomRayRisk;
 	Out.bDfaoHistoryVelocityOffsetRisk = In.bDfaoHistoryVelocityOffsetRisk;
 	Out.bHzbOcclusionFlushOrStereoRisk = In.bHzbOcclusionFlushOrStereoRisk;
@@ -1562,6 +1573,7 @@ FADOLumenLightingHazardsReport UAgentDataOpticsSubsystem::AuditLumenAndRayTracin
 	Out.LocalExposurePreExposureHazardNames = In.LocalExposurePreExposureHazardNames;
 	Out.HwrtCubeArrayOpcodeMaterialNames = In.HwrtCubeArrayOpcodeMaterialNames;
 	Out.WaterBodyStaticShadowNames = In.WaterBodyStaticShadowNames;
+	Out.GroomZeroRbfGlobalInterpCrashNames = In.GroomZeroRbfGlobalInterpCrashNames;
 	Out.FailureCodes = In.FailureCodes;
 	Out.RecommendedActions = In.RecommendedActions;
 	Out.FailureCode = In.FailureCode;
@@ -1742,6 +1754,8 @@ FADOModularSeamFixReport UAgentDataOpticsSubsystem::AutoFixModularCharacterSeams
 	Out.bDisabledContactShadows = In.bDisabledContactShadows;
 	Out.bSyncedTickGroupAndDisabledURO = In.bSyncedTickGroupAndDisabledURO;
 	Out.bUnifiedSubsurfaceProfile = In.bUnifiedSubsurfaceProfile;
+	Out.RebuiltGroomBindingCount = In.RebuiltGroomBindingCount;
+	Out.InvalidatedGroomBindingNames = In.InvalidatedGroomBindingNames;
 	Out.SummaryLog = In.SummaryLog;
 #else
 	Out.SummaryLog = TEXT("[AgentDataOptics — SeamFix] Disabled (ADO_WITH_SEAM_DIFF=0).");
@@ -2571,6 +2585,8 @@ FADOMeshTopologyAuditReport UAgentDataOpticsSubsystem::AuditMeshOrGarmentTopolog
 	Out.OpenSplitExposedVertCount = In.OpenSplitExposedVertCount;
 	Out.bHasCompanionHeadMesh = In.bHasCompanionHeadMesh;
 	Out.bHasConstantOrCollapsedUV0 = In.bHasConstantOrCollapsedUV0;
+	Out.bHasInvertedSingleSidedWinding = In.bHasInvertedSingleSidedWinding;
+	Out.InvertedWindingTriCount = In.InvertedWindingTriCount;
 	Out.bNaniteEnabled = In.bNaniteEnabled;
 	Out.bHasAggressiveHigherLodScreenSize = In.bHasAggressiveHigherLodScreenSize;
 	Out.Findings = In.Findings;
@@ -3401,13 +3417,16 @@ FADOPhysicsAssetOpticsReport UAgentDataOpticsSubsystem::AuditPhysicsAssetCollide
 	float MaxAllowedStepCliffMm,
 	float MaxAllowedMotionMidAirMm,
 	const FString& OptionalDiagnosticStripPngPath,
-	int32 StripResolution)
+	int32 StripResolution,
+	UObject* OptionalGarmentMeshOrComponent,
+	float ClothCollisionThicknessCm)
 {
 	FADOPhysicsAssetOpticsReport Out;
 	if (IsRejectedTemplateObject(TargetMeshOrComponent) ||
 		IsRejectedTemplateObject(OptionalPhysicsAssetOverride) ||
 		IsRejectedTemplateObject(OptionalCompanionPhysicsAsset) ||
-		IsRejectedTemplateObject(OptionalAnimationAsset))
+		IsRejectedTemplateObject(OptionalAnimationAsset) ||
+		IsRejectedTemplateObject(OptionalGarmentMeshOrComponent))
 	{
 		Out.bPassed = false;
 		Out.FailureCode = TEXT("PHYSICS_ASSET_INVALID_TARGET");
@@ -3423,6 +3442,7 @@ FADOPhysicsAssetOpticsReport UAgentDataOpticsSubsystem::AuditPhysicsAssetCollide
 	Cfg.MaxAllowedUncoveredSkinMm = MaxAllowedUncoveredSkinMm;
 	Cfg.MaxAllowedStepCliffMm = MaxAllowedStepCliffMm;
 	Cfg.MaxAllowedMotionMidAirMm = MaxAllowedMotionMidAirMm;
+	Cfg.ClothCollisionThicknessCm = ClothCollisionThicknessCm;
 	Cfg.OptionalDiagnosticStripPngPath = OptionalDiagnosticStripPngPath;
 	Cfg.StripResolution = StripResolution;
 
@@ -3431,7 +3451,8 @@ FADOPhysicsAssetOpticsReport UAgentDataOpticsSubsystem::AuditPhysicsAssetCollide
 		OptionalPhysicsAssetOverride,
 		OptionalCompanionPhysicsAsset,
 		OptionalAnimationAsset,
-		Cfg);
+		Cfg,
+		OptionalGarmentMeshOrComponent);
 
 	Out.bPassed = In.bPassed;
 	Out.TargetName = In.TargetName;
@@ -3439,6 +3460,9 @@ FADOPhysicsAssetOpticsReport UAgentDataOpticsSubsystem::AuditPhysicsAssetCollide
 	Out.CompanionPhysicsAssetName = In.CompanionPhysicsAssetName;
 	Out.FailureCode = In.FailureCode;
 	Out.FailureCodes = In.FailureCodes;
+	Out.bUsedHardwareRhi = In.bUsedHardwareRhi;
+	Out.bAppliedActiveMorphTargets = In.bAppliedActiveMorphTargets;
+	Out.GarmentTargetName = In.GarmentTargetName;
 	Out.EvaluatedLod = In.EvaluatedLod;
 	Out.AuditedBodySetupCount = In.AuditedBodySetupCount;
 	Out.AuditedPrimitiveCount = In.AuditedPrimitiveCount;
@@ -3455,6 +3479,10 @@ FADOPhysicsAssetOpticsReport UAgentDataOpticsSubsystem::AuditPhysicsAssetCollide
 	Out.StepCliffCount = In.StepCliffCount;
 	Out.WorstStepCliffBoneName = In.WorstStepCliffBoneName;
 	Out.DuplicateColliderPairCount = In.DuplicateColliderPairCount;
+	Out.GuillotineTruncatedTaperedCapsuleCount = In.GuillotineTruncatedTaperedCapsuleCount;
+	Out.CenterOutsideGarmentPrimitiveCount = In.CenterOutsideGarmentPrimitiveCount;
+	Out.CrossBonePinchPairCount = In.CrossBonePinchPairCount;
+	Out.TrappedInsideGarmentPrimitiveCount = In.TrappedInsideGarmentPrimitiveCount;
 	Out.WorstMotionMidAirGapMm = In.WorstMotionMidAirGapMm;
 	Out.WorstMotionFrameTimeSec = In.WorstMotionFrameTimeSec;
 	Out.MotionMidAirPrimitiveCount = In.MotionMidAirPrimitiveCount;
@@ -3668,7 +3696,26 @@ FADOClothSolverOpticsReport UAgentDataOpticsSubsystem::AuditClothSolverAndSubClo
 	Out.ReflectedTetherScaleLow = In.ReflectedTetherScaleLow;
 	Out.ReflectedTetherStiffnessLow = In.ReflectedTetherStiffnessLow;
 	Out.ReflectedFlatnessRatioLow = In.ReflectedFlatnessRatioLow;
+	Out.bReflectedUseSelfCollisions = In.bReflectedUseSelfCollisions;
+	Out.bReflectedUseSelfIntersections = In.bReflectedUseSelfIntersections;
+	Out.bReflectedUseCCD = In.bReflectedUseCCD;
+	Out.ReflectedSolverIterationCount = In.ReflectedSolverIterationCount;
+	Out.ReflectedSolverMaxIterationCount = In.ReflectedSolverMaxIterationCount;
+	Out.ReflectedSolverSubdivisionCount = In.ReflectedSolverSubdivisionCount;
+	Out.SimToRenderVertexRatio = In.SimToRenderVertexRatio;
+	Out.bHiddenComponentSimulatingLeak = In.bHiddenComponentSimulatingLeak;
 	Out.ZeroSlackDynamicTissueVertCount = In.ZeroSlackDynamicTissueVertCount;
+	Out.AuditedMappedRenderVertexCount = In.AuditedMappedRenderVertexCount;
+	Out.CausticMappingVertexCount = In.CausticMappingVertexCount;
+	Out.MaxMappingBarycentricAbs = In.MaxMappingBarycentricAbs;
+	Out.MaxMappingNormalDistCm = In.MaxMappingNormalDistCm;
+	Out.UnweldedSeamTearPairCount = In.UnweldedSeamTearPairCount;
+	Out.MaxSeamMappingDriverJumpCm = In.MaxSeamMappingDriverJumpCm;
+	Out.IsolatedStaticPinVertexCount = In.IsolatedStaticPinVertexCount;
+	Out.AbruptKinematicCliffEdgeCount = In.AbruptKinematicCliffEdgeCount;
+	Out.PostBindDriftVertexCount = In.PostBindDriftVertexCount;
+	Out.MaxPostBindRestDriftMm = In.MaxPostBindRestDriftMm;
+	Out.InvertedMappingNormalVertexCount = In.InvertedMappingNormalVertexCount;
 	Out.WorstSelfFoldCreaseDeg = In.WorstSelfFoldCreaseDeg;
 	Out.SelfFoldGashEdgeCount = In.SelfFoldGashEdgeCount;
 	Out.bMeasuredSubClothSlip = In.bMeasuredSubClothSlip;
@@ -3780,7 +3827,7 @@ FString UAgentDataOpticsSubsystem::GetAgentCapabilitiesJson() const
 	Lenses.Add(MakeLens(TEXT("run_mesh_data_optics"), TEXT("Single-component GPU SkinCache VRAM + G-Buffer fold/divergence/UV-welded dihedral crease/unprojected G-Buffer prominence/micro-normal roughness/WorldGrid check"), TEXT("cm focus, mm divergence/prominence, deg creases/micro-normals"), TEXT("Check gbuffer_fallback_material_detected, gpu_folded_or_degenerate_triangle_count, gpu_poke_through_vertex_count, gbuffer_background_pinhole_pixel_count")));
 	Lenses.Add(MakeLens(TEXT("render_data_optics_diagnostic_strip"), TEXT("Renders a standalone 4-panel diagnostic PNG strip (Lit, Unlit G-Buffer Clay, GPU Strain/Fold/Poke, Excursion/Relief mm) for a single component from an explicit camera"), TEXT("cm focus, px resolution"), TEXT("Returns true if PNG written")));
 	Lenses.Add(MakeLens(TEXT("capture_full_detail_showcase_screenshot"), TEXT("Captures a full-detail showcase PNG after synchronous PSO/shader compilation flush and measured Virtual Texture Laplacian sharpness convergence"), TEXT("deg FOV, px width/height, EV bias"), TEXT("Returns true if PNG written")));
-	Lenses.Add(MakeLens(TEXT("run_mesh_four_angle_data_optics"), TEXT("One-call 4-angle (Front, Side, Overhead -75 deg, UnderView +60 deg) 4-panel Lit/Clay/Strain/Relief strips eliminating shadow camouflage"), TEXT("cm focus, mm clearance, deg creases"), TEXT("MESH_EMPTY_OR_NOT_VISIBLE, WORLD_GRID_FALLBACK_MATERIAL, MESH_GARMENT_POKE_THROUGH, MESH_FOLDED_OR_DEGENERATE_TRIANGLES, MESH_NON_FINITE_METRICS, MESH_SURFACE_PINHOLES")));
+	Lenses.Add(MakeLens(TEXT("run_mesh_four_angle_data_optics"), TEXT("One-call 4-angle (Front, Side, Overhead -75 deg, UnderView +60 deg) 4-panel Lit/Clay/Strain/Relief strips eliminating shadow camouflage"), TEXT("cm focus, mm clearance, deg creases/normals"), TEXT("MESH_EMPTY_OR_NOT_VISIBLE, WORLD_GRID_FALLBACK_MATERIAL, MESH_GARMENT_POKE_THROUGH, MESH_FOLDED_OR_DEGENERATE_TRIANGLES, MESH_INVERTED_OR_STALE_SHADING_NORMALS, MESH_NON_FINITE_METRICS, MESH_SURFACE_PINHOLES")));
 	Lenses.Add(MakeLens(TEXT("run_animation_data_optics"), TEXT("Time-sweep GPU SkinCache validation with 120 Hz physics sub-stepping, follower/sibling refresh, bone-local vertex jump/speed (mm, cm/s), worst-keyframe strips & full-detail showcase captures"), TEXT("sec time, mm local jump, cm/s speed"), TEXT("Check total_folded_triangle_frames, total_poke_through_frames, peak_local_vertex_jump_mm, peak_dihedral_crease_deg")));
 	Lenses.Add(MakeLens(TEXT("run_actor_multi_component_data_optics"), TEXT("8-angle full sphere (Front/45L/45R/Left/Right/Back/Overhead/UnderView) deep 25cm Z-stack poke-through + hover + seam + whole-actor WorldGridMaterial fallback sweep with automatic worst-offender strip & zoom PNG surfacing"), TEXT("cm search depth, mm signed clearance"), TEXT("Check total_poke_through_pixels, total_hovering_floating_pixels, total_modular_seam_crack_pixels, fallback_material_component_count, fallback_material_component_names")));
 	Lenses.Add(MakeLens(TEXT("run_modular_seam_differential_optics"), TEXT("MetaHuman/modular seam differential kit: 3D VRAM open-boundary pairing across paired LODs (incl. 8-LOD Face / 4-LOD Body) + 4-angle zoomed AOV shading-stage toggle matrix (BaseColor, Normal, ContactShadows ON/OFF, SSS ON/OFF, Specular ON/OFF)"), TEXT("mm gap/bone delta, deg normal/tangent, 0..1 RGB shading step"), TEXT("INVALID_INPUT, GEOMETRY_READBACK_FAILED, SEAM_NO_PAIRED_BOUNDARY_VERTICES, SEAM_NO_VISIBLE_BOUNDARY_PIXELS, SEAM_POSE_OR_BONE_DESYNC, SEAM_GEOMETRY_CRACK, SEAM_LOD_TOPOLOGY_DIVERGENCE, SEAM_NORMAL_DISCONTINUITY, SEAM_TANGENT_FRAME_TWIST, SEAM_BASECOLOR_OR_VT_MISMATCH, SEAM_CONTACT_SHADOW_LINE, SEAM_SSS_PROFILE_OR_BLEED, SEAM_SPECULAR_ROUGHNESS_STEP")));
@@ -3793,14 +3840,14 @@ FString UAgentDataOpticsSubsystem::GetAgentCapabilitiesJson() const
 	Lenses.Add(MakeLens(TEXT("run_garment_fit_data_optics"), TEXT("Two-sided 7-zone 3D garment clearance + open collar-rim loop + GarmentStyle presets (fitted|tunic|robe|cape|custom) + underbust/lampshade checks + 4-panel Tailor's Cutaway PNG"), TEXT("mm signed clearance"), TEXT("INVALID_INPUT, GARMENT_NO_EVALUATED_GEOMETRY, GARMENT_FLOATING_AND_POKE_THROUGH, COLLAR_RING_HOVER, GARMENT_FLOATING_SHOULDERS, GARMENT_FLOATING_SUPPORT_ZONE, GARMENT_BODY_POKE_THROUGH, GARMENT_SKIRT_LAMPSHADE_BALLOON, PASS")));
 	Lenses.Add(MakeLens(TEXT("run_multi_layer_garment_fit_data_optics"), TEXT("Multi-layer 3D garment clearance measuring an outer garment (coat/bodice/armor) against the union of body + inner garment support components"), TEXT("mm signed clearance"), TEXT("INVALID_INPUT, GARMENT_NO_EVALUATED_GEOMETRY, GARMENT_FLOATING_AND_POKE_THROUGH, COLLAR_RING_HOVER, GARMENT_FLOATING_SHOULDERS, GARMENT_FLOATING_SUPPORT_ZONE, GARMENT_BODY_POKE_THROUGH, GARMENT_SKIRT_LAMPSHADE_BALLOON, PASS")));
 	Lenses.Add(MakeLens(TEXT("run_cloth_settle_delta_optics"), TEXT("Pre-sim vs post-sim Chaos Cloth collider inflation hover & frozen cloth check"), TEXT("mm delta, substeps"), TEXT("INVALID_INPUT, COLLIDER_CAPSULE_INFLATION_HOVER, FROZEN_RIGID_CLOTH_SIM, GARMENT_NO_EVALUATED_GEOMETRY, COLLAR_RING_HOVER, GARMENT_FLOATING_SHOULDERS, GARMENT_FLOATING_SUPPORT_ZONE, GARMENT_BODY_POKE_THROUGH, GARMENT_SKIRT_LAMPSHADE_BALLOON, GARMENT_FLOATING_AND_POKE_THROUGH, PASS")));
-	Lenses.Add(MakeLens(TEXT("run_contour_and_symmetry_data_optics"), TEXT("Horizontal Z-slice cross-section peak/central-ridge/flat-shelf Pass-1 sanity bands, vertical weight-cliff step, silhouette peaks, true 3D mirrored-surface asymmetry, Face Laplacian lumpiness & 512px Face ROI Glossy Matcap strip"), TEXT("cm heights/widths, mm 3D asymmetry/cliff/roughness"), TEXT("Check pass1_visual_sanity_clean, detected_sanity_anomalies, face3d_mirror_asymmetry_p95_mm, face_laplacian_roughness_p90_mm, bilateral_silhouette_overlap_iou")));
-	Lenses.Add(MakeLens(TEXT("audit_mesh_or_garment_topology"), TEXT("Read-only Stage-0 onboarding topology audit on raw USkeletalMesh/UStaticMesh: double walls, unwelded seams, slivers, Delaunay asymmetry, sharp boxy creases, isolated spikes, UV0 collapse, Nanite/LODs, initial body penetration & open split-body voids"), TEXT("cm edges/thickness, mm penetration, deg dihedral"), TEXT("TOPO_INVALID_TARGET, TOPO_MISSING_MESH_DESCRIPTION, TOPO_COLLAPSED_UV0, TOPO_ISOLATED_SPIKES, TOPO_BOXY_CREASES, TOPO_OPEN_BODY_SPLIT_VOID, TOPO_INITIAL_PENETRATION, TOPO_SLIVER_TRIANGLES, TOPO_NANITE_ENABLED_ON_SKELMESH, TOPO_UNWELDED_SEAMS, TOPO_DOUBLE_WALLED, TOPO_UNSTRUCTURED_DELAUNAY, TOPO_COARSE_APEX_MESH, TOPO_AGGRESSIVE_LOD_SCREENSIZE")));
+	Lenses.Add(MakeLens(TEXT("run_contour_and_symmetry_data_optics"), TEXT("Horizontal Z-slice cross-section peak/central-ridge/flat-shelf Pass-1 sanity bands, localized 8x8 bilateral normal asymmetry patch scan, vertical weight-cliff step, silhouette peaks, true 3D mirrored-surface asymmetry, Face Laplacian lumpiness & 512px Face ROI Glossy Matcap strip"), TEXT("cm heights/widths, mm 3D asymmetry/cliff/roughness, deg normal patch"), TEXT("Check pass1_visual_sanity_clean, detected_sanity_anomalies (incl. LOCALIZED_SHADING_NORMAL_ASYMMETRY), max_localized_normal_asymmetry_patch_deg, face3d_mirror_asymmetry_p95_mm, face_laplacian_roughness_p90_mm, bilateral_silhouette_overlap_iou")));
+	Lenses.Add(MakeLens(TEXT("audit_mesh_or_garment_topology"), TEXT("Read-only Stage-0 onboarding topology audit on raw USkeletalMesh/UStaticMesh: double walls, unwelded seams, slivers, Delaunay asymmetry, sharp boxy creases, isolated spikes, UV0 collapse, inverted single-sided winding, Nanite/LODs, initial body penetration & open split-body voids"), TEXT("cm edges/thickness, mm penetration, deg dihedral"), TEXT("TOPO_INVALID_TARGET, TOPO_MISSING_MESH_DESCRIPTION, TOPO_COLLAPSED_UV0, TOPO_INVERTED_SINGLE_SIDED_WINDING, TOPO_ISOLATED_SPIKES, TOPO_BOXY_CREASES, TOPO_OPEN_BODY_SPLIT_VOID, TOPO_INITIAL_PENETRATION, TOPO_SLIVER_TRIANGLES, TOPO_NANITE_ENABLED_ON_SKELMESH, TOPO_UNWELDED_SEAMS, TOPO_DOUBLE_WALLED, TOPO_UNSTRUCTURED_DELAUNAY, TOPO_COARSE_APEX_MESH, TOPO_AGGRESSIVE_LOD_SCREENSIZE")));
 	Lenses.Add(MakeLens(TEXT("inspect_asset_topology"), TEXT("Zero-spawn raw asset metadata & fallback-material-slot inspector for USkeletalMesh, UStaticMesh, UGroomAsset, UGeometryCollection & UChaosClothAssetBase"), TEXT("cm bounds, counts, JSON"), TEXT("Check fallback_material_slot_names, valid")));
 	Lenses.Add(MakeLens(TEXT("render_asset_diagnostic_views"), TEXT("Zero-spawn 4-view orthographic diagnostic PNG renderer (Front, Right, Back, ThreeQuarter + camera JSON) directly from a raw asset, component, or actor"), TEXT("px resolution, cm ortho width"), TEXT("Returns success + 4 PNG paths")));
 	Lenses.Add(MakeLens(TEXT("compare_mesh_to_geometry_cache_optics"), TEXT("Live GPU mesh vs ground-truth UGeometryCache RMSE, P95, Max error (mm) & normal error (deg) for ML Deformer, MorphTarget, LOD bake & Alembic parity (opt-in: auto-activates when GeometryCache plugin is enabled)"), TEXT("mm RMSE/Max, deg normal error"), TEXT("GEOCACHE_PLUGIN_NOT_ENABLED, GEOCACHE_INVALID_OR_EMPTY, GEOCACHE_NON_FINITE_VERTICES, GEOCACHE_RMSE_EXCEEDED, GEOCACHE_MAX_ERROR_EXCEEDED")));
 	Lenses.Add(MakeLens(TEXT("compare_mesh_surface_deformation_optics"), TEXT("Pre-vs-Post surface deformation diff (denting, muscle bulge, morph sculpt): peak/P95 displacement (mm), area-weighted displaced volume (cm^3), rim normal tilt gain (deg), folded tris & pinned-border drift (mm)"), TEXT("mm displacement/drift, cm^3 volume, deg rim tilt"), TEXT("DEFORM_INVALID_INPUT, WORLD_GRID_FALLBACK_MATERIAL, DEFORM_PINNED_BORDER_DRIFT, DEFORM_FOLDED_TRIANGLES, DEFORM_NO_DISPLACEMENT_DETECTED")));
-	Lenses.Add(MakeLens(TEXT("inspect_groom_data_optics"), TEXT("Niagara HairStrands VRAM control points + differential hair pass + headgear poke-through (opt-in: auto-activates when HairStrands plugin is enabled)"), TEXT("cm step, mm poke/compression"), TEXT("Check exploded_strand_segment_count, headgear_exterior_poke_through_point_count, hair_material_valid (summary_log reports GROOM_PLUGIN_NOT_ENABLED if disabled)")));
-	Lenses.Add(MakeLens(TEXT("audit_groom_card_binding_and_rbf_health"), TEXT("Audits Medium-Quality MetaHuman Hair Cards & Groom Binding RBF health (UE 5.9 Known Issue #1): collapsed Generated guides via CurveDecimation<=0.01, degenerate/coplanar RBF samples (<4 or <0.5 cm via 3x3 Jacobi eigensolver), and >=16 Card guides bottlenecked onto 1 sim guide"), TEXT("0..1 decimation, cm RBF thickness, sample counts"), TEXT("GROOM_PLUGIN_NOT_ENABLED, GROOM_BINDING_INVALID_COMPONENT, GROOM_GENERATED_GUIDES_COLLAPSED_BY_DECIMATION, GROOM_RBF_INSUFFICIENT_OR_COPLANAR_SAMPLES, GROOM_CARDS_SINGLE_GUIDE_BOTTLENECK")));
+	Lenses.Add(MakeLens(TEXT("inspect_groom_data_optics"), TEXT("Niagara HairStrands VRAM control points + differential hair pass + zero-RBF GlobalInterpolation D3D12 RDG crash guard + headgear poke-through (opt-in: auto-activates when HairStrands plugin is enabled)"), TEXT("cm step, mm poke/compression"), TEXT("GROOM_PLUGIN_NOT_ENABLED, GROOM_INVALID_COMPONENT, GROOM_GLOBAL_INTERP_ZERO_RBF_RDG_CRASH_HAZARD, WORLD_GRID_FALLBACK_MATERIAL, GROOM_EXPLODED_STRANDS, GROOM_HEADGEAR_POKE_THROUGH")));
+	Lenses.Add(MakeLens(TEXT("audit_groom_card_binding_and_rbf_health"), TEXT("Audits Medium-Quality MetaHuman Hair Cards & Groom Binding RBF health (UE 5.9 Known Issue #1): zero-RBF GlobalInterpolation D3D12 RDG crash hazard across all LODs, collapsed Generated guides via CurveDecimation<=0.01, degenerate/coplanar RBF samples (<4 or <0.5 cm via 3x3 Jacobi eigensolver), and >=16 Card guides bottlenecked onto 1 sim guide"), TEXT("0..1 decimation, cm RBF thickness, sample counts"), TEXT("GROOM_PLUGIN_NOT_ENABLED, GROOM_BINDING_INVALID_COMPONENT, GROOM_GLOBAL_INTERP_ZERO_RBF_RDG_CRASH_HAZARD, GROOM_GENERATED_GUIDES_COLLAPSED_BY_DECIMATION, GROOM_RBF_INSUFFICIENT_OR_COPLANAR_SAMPLES, GROOM_CARDS_SINGLE_GUIDE_BOTTLENECK")));
 	Lenses.Add(MakeLens(TEXT("auto_fix_meta_human_medium_groom_card_binding"), TEXT("Stock-UE-5.9 one-call AutoFix for Medium-Quality MetaHuman Hair Cards not following head: restores CurveDecimation>=0.25 & VertexDecimation=1.0 + rebuilds binding (Path 1), or disables GlobalInterpolation on Card/Mesh LODs when HairDescription is stripped (Path 2)"), TEXT("guide & RBF sample counts"), TEXT("Returns success, fixed_group_count, disabled_global_interp_fallback, rebuilt_binding, before_min_sim_guides, after_min_sim_guides, before_min_rbf_samples, after_min_rbf_samples")));
 	Lenses.Add(MakeLens(TEXT("audit_meta_human_face_body_pose_drift"), TEXT("Audits MetaHuman Body vs Face RefSkeleton & live head/neck pose drift + CopyPoseFromMesh / RigLogic reflection wiring (UE 5.9 Known Issue #3; zero RigLogic dep)"), TEXT("mm head/bone shift & neck shear, deg rotation drift"), TEXT("HEAD_POSE_INVALID_COMPONENTS, METAHUMAN_WHOLE_RIG_HEAD_DRIVEN_BY_UNMATCHED_BODY, METAHUMAN_HEAD_BODY_REFSKELETON_MISMATCH, METAHUMAN_FACE_NECK_STRETCH_FROM_BODY_COPY, METAHUMAN_FACE_SPURIOUS_RBF_DRIVER_OFFSET")));
 	Lenses.Add(MakeLens(TEXT("auto_fix_meta_human_whole_rig_head_pose"), TEXT("Stock-UE-5.9 static-pose/lookdev workaround for Whole-Rig MetaHuman Head Pose driven by unmatched Body: detaches/re-parents Face off Body matching Body world transform (preserving child Grooms), clears CopyPoseFromMesh main AnimBP, forces InitAnim(true) back to neutral DNA RefPose (note: stops ABP_Face_PostProcess CopyPoseFromMesh body-motion and body-sourced facial curve handoff)"), TEXT("mm before/after head shift & neck shear"), TEXT("Returns success, detached_face_from_body, cleared_copy_pose_main_anim_bp, reinitialized_face_anim, before_head_shift_mm, after_head_shift_mm")));
@@ -3811,7 +3858,7 @@ FString UAgentDataOpticsSubsystem::GetAgentCapabilitiesJson() const
 	Lenses.Add(MakeLens(TEXT("run_level_grounding_data_optics"), TEXT("Multi-footprint raycast + software triangle fallback detecting floating, sunk, or unsupported props (trailing optional_world_context defaults to None, resolving from target_actors or active Editor world)"), TEXT("mm gap (+ floating, - sunk), deg slope"), TEXT("Check passed, floating_actor_count, sunk_actor_count, unsupported_actor_count, worst_floating_gap_mm, worst_sunk_depth_mm, worst_actor_name")));
 	Lenses.Add(MakeLens(TEXT("run_locomotion_vat_data_optics"), TEXT("Per-foot planted stance skate (foot_l/foot_r bones or L/R clusters), frozen motion & skinning/VAT spikes"), TEXT("cm disp, mm jump, cm/s foot slide"), TEXT("SKINNING_OR_VAT_SPIKE_EXPLOSION, FROZEN_LOCOMOTION_OR_VAT, FOOT_SKATE_SLIP")));
 	Lenses.Add(MakeLens(TEXT("run_lumen_lookdev_data_optics"), TEXT("4-angle polar-included orbit (0/120/240 deg + Overhead -65 deg) HDR NaN fireflies, coal/snow albedo traps, HDR clipping, grazing Fresnel glare, normal-vs-depth reflection black spots (UE-350323: NegativeNoVRatio & SubGeometricReflectionBlackSpotRatio), optional crushed-shadow darkening bound, and nearby unlit/image-plane backdrop CastShadow/DFAO audit (UE 5.9 Known Issue #5)"), TEXT("0..1 ratios, EV dynamic range, backdrop count"), TEXT("LUMEN_CAPTURE_FAILED, LUMEN_NO_FOREGROUND_PIXELS, LUMEN_NAN_OR_INF_FIREFLIES, WORLD_GRID_FALLBACK_MATERIAL, LOOKDEV_UNLIT_BACKDROP_CASTS_SHADOW_OR_DFAO, LUMEN_CRUSHED_SHADOWS_DARKENING, LUMEN_REFLECTION_NEGATIVE_NOV_NAN_RISK, LUMEN_REFLECTION_SUBGEOMETRIC_BLACK_SPOTS, LUMEN_GRAZING_FRESNEL_GLARE, LUMEN_HDR_HIGHLIGHT_CLIPPING, LUMEN_COAL_ALBEDO_TRAP, LUMEN_SNOW_ALBEDO_TRAP")));
-	Lenses.Add(MakeLens(TEXT("audit_lumen_and_ray_tracing_scene_hazards"), TEXT("Scene-wide Light Director / Lumen / VSM / Local Exposure / HWRT / Classic RT Shadows / DFAO / HZB hazard audit (works under GPU & -NullRHI, zero extra UE plugin deps): UE-313528 Nanite CPD Card Sharing, HWRT masked refraction phantom ray / 2x sky, Classic RT capsule SourceLength leak, UE-347428 masked Landscape VertexMask=0, Niagara HWRT MeshCards aliasing, unlit shadow-casting backdrops, UE-328823 Nanite Skinned Rigid VSM thrash, UE-384626 Non-Nanite VSM ghost shadows, UE-351204 distant PointLight VSM thrash, UE-327117 Local Exposure PreExposure swings, UE-263190 HWRT TextureCubeArray Sample opcode error, UE-238815 WaterBody static shadows, UE-261854 Non-Lumen DFAO velocity UV offset, and UE-347709/UE-347065 HZB occlusion flush/stereo culling"), TEXT("counts, lists, recommended actions"), TEXT("LUMEN_HAZARDS_INVALID_TARGET, LUMEN_CARD_SHARING_CPD_COLLISION, LUMEN_HWRT_MASKED_REFRACTION_PHANTOM_RAY_RISK, RT_SHADOWS_CAPSULE_SOURCE_LENGTH_LEAK_RISK, LUMEN_HWRT_MASKED_LANDSCAPE_SHADOW_BLOCK, LUMEN_DYNAMIC_RT_NIAGARA_MESHCARDS_ALIAS_RISK, LOOKDEV_UNLIT_BACKDROP_CASTS_SHADOW_OR_DFAO, VSM_NANITE_SKINNED_RIGID_INVALIDATION_RISK, VSM_NONNANITE_UNREFERENCED_GHOST_SHADOW_RISK, VSM_DISTANT_POINT_LIGHT_CACHE_THRASH_RISK, LOCAL_EXPOSURE_PREEXPOSURE_SWING_RISK, HWRT_TEXTURE_CUBE_ARRAY_SAMPLE_OPCODE_ERROR, WATER_BODY_STATIC_SHADOW_BAKE_RISK, DFAO_HISTORY_VELOCITY_UV_OFFSET_RISK, HZB_OCCLUSION_FLUSH_OR_STEREO_RISK")));
+	Lenses.Add(MakeLens(TEXT("audit_lumen_and_ray_tracing_scene_hazards"), TEXT("Scene-wide Light Director / Lumen / VSM / Local Exposure / HWRT / Classic RT Shadows / DFAO / HZB / Groom RDG hazard audit (works under GPU & -NullRHI, zero extra UE plugin deps): UE-313528 Nanite CPD Card Sharing, HWRT masked refraction phantom ray / 2x sky, Classic RT capsule SourceLength leak, UE-347428 masked Landscape VertexMask=0, Niagara HWRT MeshCards aliasing, unlit shadow-casting backdrops, UE-328823 Nanite Skinned Rigid VSM thrash, UE-384626 Non-Nanite VSM ghost shadows, UE-351204 distant PointLight VSM thrash, UE-327117 Local Exposure PreExposure swings, UE-263190 HWRT TextureCubeArray Sample opcode error, UE-238815 WaterBody static shadows, UE-261854 Non-Lumen DFAO velocity UV offset, UE-347709/UE-347065 HZB occlusion flush/stereo culling, and zero-RBF GlobalInterpolation Groom D3D12 RDG crash hazards"), TEXT("counts, lists, recommended actions"), TEXT("LUMEN_HAZARDS_INVALID_TARGET, LUMEN_CARD_SHARING_CPD_COLLISION, LUMEN_HWRT_MASKED_REFRACTION_PHANTOM_RAY_RISK, RT_SHADOWS_CAPSULE_SOURCE_LENGTH_LEAK_RISK, LUMEN_HWRT_MASKED_LANDSCAPE_SHADOW_BLOCK, LUMEN_DYNAMIC_RT_NIAGARA_MESHCARDS_ALIAS_RISK, LOOKDEV_UNLIT_BACKDROP_CASTS_SHADOW_OR_DFAO, VSM_NANITE_SKINNED_RIGID_INVALIDATION_RISK, VSM_NONNANITE_UNREFERENCED_GHOST_SHADOW_RISK, VSM_DISTANT_POINT_LIGHT_CACHE_THRASH_RISK, LOCAL_EXPOSURE_PREEXPOSURE_SWING_RISK, HWRT_TEXTURE_CUBE_ARRAY_SAMPLE_OPCODE_ERROR, WATER_BODY_STATIC_SHADOW_BAKE_RISK, DFAO_HISTORY_VELOCITY_UV_OFFSET_RISK, HZB_OCCLUSION_FLUSH_OR_STEREO_RISK, GROOM_GLOBAL_INTERP_ZERO_RBF_RDG_CRASH_HAZARD")));
 	Lenses.Add(MakeLens(TEXT("auto_fix_lumen_card_sharing_for_custom_primitive_data"), TEXT("Stock-UE-5.9 one-call AutoFix for UE-313528 (Nanite Custom Primitive Data Lumen Card Sharing collisions): injects an idempotent zero-shader-cost disconnected ActorPositionWS node into offending user materials (dead-code-eliminated by HLSL compiler while disabling card sharing ONLY for CPD materials), or toggles r.LumenScene.SurfaceCache.DetectCardSharingCompatibility=0 when use_global_cvar_fallback=True"), TEXT("before/after collision counts, fixed materials"), TEXT("Returns success, before_collision_count, after_collision_count, fixed_material_count, skipped_read_only_engine_material_count")));
 	Lenses.Add(MakeLens(TEXT("run_umg_hud_png_data_optics"), TEXT("Ultrawide 32:9 centered 16:9 safe-zone, Snow/Dungeon WCAG, local internal panel-vs-text WCAG p10 & hover jitter"), TEXT("px shift, 0..1 leak ratio, WCAG ratio"), TEXT("HUD_PNG_LOAD_FAILED, HUD_HOVER_PNG_LOAD_FAILED, HUD_HOVER_DIMENSION_MISMATCH, HUD_INVALID_BUFFER, HUD_EMPTY_TRANSPARENT_CANVAS, ULTRAWIDE_OUTER_WING_SAFEZONE_LEAK, HUD_HOVER_LAYOUT_JITTER, HUD_LOW_INTERNAL_TEXT_CONTRAST, HUD_LOW_WCAG_CONTRAST")));
 	Lenses.Add(MakeLens(TEXT("run_umg_widget_data_optics"), TEXT("Live offscreen FWidgetRenderer capture of any UWidget (UUserWidget, UCanvasPanel, UBorder, etc.) -> full UMG/HUD optics check (requires hardware RHI + initialized Slate)"), TEXT("px width/height, WCAG ratio"), TEXT("HUD_NULL_WIDGET, HUD_REQUIRES_HARDWARE_RHI, HUD_REQUIRES_SLATE_APPLICATION, HUD_RENDER_TARGET_FAILED, HUD_READBACK_FAILED, HUD_INVALID_BUFFER, HUD_EMPTY_TRANSPARENT_CANVAS, ULTRAWIDE_OUTER_WING_SAFEZONE_LEAK, HUD_LOW_INTERNAL_TEXT_CONTRAST, HUD_LOW_WCAG_CONTRAST")));
@@ -3819,9 +3866,9 @@ FString UAgentDataOpticsSubsystem::GetAgentCapabilitiesJson() const
 	Lenses.Add(MakeLens(TEXT("run_frame_performance_data_optics"), TEXT("Deterministic frame performance & frame-drop metrology across PIE, Editor viewport, and headless -RenderOffscreen (clean -NullRHI CPU/inventory fallback): unclamped Frame/Game/Render/RHI/GPU timings, hierarchical UE 5.9 ProfileGPU inclusive & exclusive self-time pass trees + per-frame dispatch counts, DrawCalls/Primitives/VRAM/Texture Streaming Pool overflow/PSO backlog, Shader Complexity & Quad Overdraw hotspot fractions, Out-of-Frustum active MeshDeformer/Cloth/Groom/VFX/light inventory, opt-in reversible subsystem ablation, and 4-panel Perf Optics strip PNG"), TEXT("ms frame/thread/GPU, FPS, 0..100% dominance, 0..1 hotspots, MB memory"), TEXT("PERF_INVALID_WORLD, PERF_GPU_FRAME_BUDGET_EXCEEDED, PERF_GAME_THREAD_BOUND, PERF_RENDER_THREAD_BOUND, PERF_FRAME_HITCH_SPIKE, PERF_SINGLE_PASS_DOMINANCE, PERF_OFFSCREEN_ACTOR_COST_LEAK, PERF_TEXTURE_STREAMING_OVER_BUDGET, PERF_SHADER_COMPLEXITY_HOTSPOT, PERF_QUAD_OVERDRAW_HOTSPOT, PERF_PSO_COMPILES_PENDING")));
 	Lenses.Add(MakeLens(TEXT("compare_frame_performance_optics"), TEXT("Wave-to-wave before/after comparison of two RunFramePerformanceDataOptics JSON reports (file paths or inline JSON), returning speedup factor, frame/GPU/draw/deformer deltas, top improved/regressed GPU self-time passes, and regression flag"), TEXT("ms deltas, speedup ratio, counts"), TEXT("Returns valid, regressed, speedup_factor, top_improved_passes, top_regressed_passes")));
 	Lenses.Add(MakeLens(TEXT("audit_skeletal_skin_weights_and_deformation_stages"), TEXT("3-Stage Deformation Attribution (Stage A RestPose vs Stage B PosedLBS via live/anim/synthetic stress poses ArmsDown_Idle/ArmsOverhead/Stride vs Stage C LiveGPU/Cloth/Deformer VRAM) + cross-region skin-weight contamination audit (co-weighted disjoint bone pairs & 3D bone-capsule spatial host mismatches + unnormalized/zero weights) + pure-C++ 4-panel orthographic diagnostic strip PNG"), TEXT("0..1 weights, stretch ratio, deg creases, cm centroids"), TEXT("SKIN_WEIGHT_INVALID_TARGET, SKIN_WEIGHT_UNREADABLE_DATA, STAGE_A_REST_POSE_DEFECT, SKIN_WEIGHT_UNNORMALIZED_OR_ZERO, SKIN_WEIGHT_CROSS_REGION_LEAK, STAGE_B_LBS_FOLD_OR_STRETCH_SPIKE, STAGE_C_SIM_OR_DEFORMER_FOLD_OR_STRETCH_SPIKE")));
-	Lenses.Add(MakeLens(TEXT("audit_physics_asset_colliders"), TEXT("3D UPhysicsAsset collider-vs-skin & motion envelope audit across Sphere/Sphyl/TaperedCapsule/Box/Convex primitives (+ optional companion/follower PA): detects oversized protruding capsules, uncovered skin gaps, skin-referenced longitudinal step cliffs, stacked duplicate overlaps, and mid-air motion protrusion + pure-C++ 4-panel orthographic strip PNG"), TEXT("mm protrusion/uncovered/step/midair, sec time, cm locations"), TEXT("PHYSICS_ASSET_INVALID_TARGET, PHYSICS_ASSET_MISSING, PHYSICS_ASSET_EMPTY, PHYSICS_ASSET_UNREADABLE_MESH, PHYSICS_ASSET_UNREADABLE_ANIMATION, COLLIDER_SKIN_OVERSHOOT_BULGE, COLLIDER_UNCOVERED_LIMB_GAP, COLLIDER_LONGITUDINAL_STEP_CLIFF, COLLIDER_DUPLICATE_OVERLAP, COLLIDER_MIDAIR_PROTRUSION_IN_MOTION")));
+	Lenses.Add(MakeLens(TEXT("audit_physics_asset_colliders"), TEXT("3D UPhysicsAsset collider-vs-skin (incl. active MorphTargets & live GPU SkinCache VRAM) & motion envelope audit across Sphere/Sphyl/TaperedCapsule (exact UE 5.9 FTaperedCapsule guillotine check)/Box/Convex primitives (+ optional companion PA & Frame-0 garment traps): detects oversized protruding capsules, uncovered skin gaps, longitudinal step cliffs, stacked duplicate overlaps, mid-air motion protrusion, collider centers outside rest garments, cross-bone pinch valleys, and distal arm/hand capsules trapped inside garment cones + pure-C++ 4-panel orthographic strip PNG"), TEXT("mm protrusion/uncovered/step/midair, cm thickness/locations, sec time"), TEXT("PHYSICS_ASSET_INVALID_TARGET, PHYSICS_ASSET_MISSING, PHYSICS_ASSET_EMPTY, PHYSICS_ASSET_UNREADABLE_MESH, PHYSICS_ASSET_UNREADABLE_ANIMATION, COLLIDER_TAPERED_CAPSULE_GUILLOTINE_TRUNCATION, COLLIDER_CENTER_OUTSIDE_REST_GARMENT_NORMAL_FLIP, COLLIDER_CROSS_BONE_PINCH_TRAP, COLLIDER_TRAPPED_INSIDE_GARMENT_AT_FRAME0, COLLIDER_SKIN_OVERSHOOT_BULGE, COLLIDER_UNCOVERED_LIMB_GAP, COLLIDER_LONGITUDINAL_STEP_CLIFF, COLLIDER_DUPLICATE_OVERLAP, COLLIDER_MIDAIR_PROTRUSION_IN_MOTION")));
 	Lenses.Add(MakeLens(TEXT("audit_silhouette_and_trim_fidelity"), TEXT("Vertical outer silhouette continuity (R_left(Z), R_right(Z), Y_front(Z), Y_back(Z)) and opening/trim/hem rim loop audit across BOTH single-walled 1-manifold borders AND watertight double-walled 155..180 deg fold rims: detects horizontal hip/sub-gluteal shelves, high-frequency shin/skirt ripples, V-neck width drift (vs optional stature-normalized reference) or apex bowtie crossovers, and localized hem snag arches or rolled-back hem curls + pure-C++ 4-panel strip PNG"), TEXT("mm shelf/ripple/snag, cm widths/heights, deg curl, 0..1 drift"), TEXT("SILHOUETTE_INVALID_TARGET, SILHOUETTE_UNREADABLE_MESH, SILHOUETTE_UNREADABLE_REFERENCE, SILHOUETTE_SLOPE_REVERSAL_SHELF, SILHOUETTE_LIMB_RIPPLE_OSCILLATION, TRIM_OPENING_WIDTH_DRIFT_OR_CROSSOVER, HEM_LEVELNESS_OR_SNAG_ARCH")));
-	Lenses.Add(MakeLens(TEXT("audit_cloth_solver_and_sub_cloth_slip"), TEXT("Compiled UClothingAssetCommon weight-map & Geodesic/Euclidean tether graph audit + zero-link reflected ChaosClothConfig parameters + live FClothSimulData / GPU VRAM self-fold gash, decoupled body-vs-cloth tangential slip, and stride-coplanar inter-thigh suction audit (scales allowance with live sagittal thigh split) + pure-C++ 4-panel strip PNG"), TEXT("0..1 ratios, deg crease, mm suction, cm split/locations"), TEXT("CLOTH_SOLVER_INVALID_TARGET, CLOTH_SOLVER_NO_CLOTH_DATA, CLOTH_SOLVER_UNREADABLE_ANIMATION, CLOTH_TETHER_ANCHORED_TO_LIMB, CLOTH_DOUBLE_WALL_PIN_DESYNC, CLOTH_ZERO_SLACK_OVER_DYNAMIC_TISSUE, CLOTH_SELF_FOLD_GASH_OR_HEM_CURL, CLOTH_SUBCLOTH_SLIP_GLUED, CLOTH_STRIDE_INTER_THIGH_SUCTION")));
+	Lenses.Add(MakeLens(TEXT("audit_cloth_solver_and_sub_cloth_slip"), TEXT("Compiled UClothingAssetCommon weight-map, Geodesic/Euclidean tether graph, and FMeshToMeshVertData (ClothMappingDataLODs) integrity audit + zero-link reflected ChaosClothConfig & SharedSimConfig parameters + live FClothSimulData / GPU VRAM self-fold gash, decoupled body-vs-cloth tangential slip, and stride-coplanar inter-thigh suction audit + pure-C++ 4-panel strip PNG"), TEXT("0..1 ratios, deg crease, mm suction/drift, cm split/locations"), TEXT("CLOTH_SOLVER_INVALID_TARGET, CLOTH_SOLVER_NO_CLOTH_DATA, CLOTH_SOLVER_UNREADABLE_ANIMATION, CLOTH_CAUSTIC_MESH_TO_MESH_BARYCENTRICS, CLOTH_MAPPING_INVERTED_SIM_NORMAL_SIGN, CLOTH_POST_BIND_REST_TO_PROXY_DRIFT, CLOTH_MAPPING_UNWELDED_SEAM_TEAR_RISK, CLOTH_MAPPING_ISOLATED_STATIC_PIN_PUCKER, CLOTH_MAPPING_ABRUPT_KINEMATIC_TRANSITION_CLIFF, CLOTH_HIDDEN_COMPONENT_SIMULATING_LEAK, CLOTH_UNPROXIED_HIGH_POLY_SIM_MESH, CLOTH_SELF_COLLISION_DISABLED_ON_FREE_SKIRT, CLOTH_TETHER_ANCHORED_TO_LIMB, CLOTH_DOUBLE_WALL_PIN_DESYNC, CLOTH_ZERO_SLACK_OVER_DYNAMIC_TISSUE, CLOTH_SELF_FOLD_GASH_OR_HEM_CURL, CLOTH_SUBCLOTH_SLIP_GLUED, CLOTH_STRIDE_INTER_THIGH_SUCTION")));
 	Lenses.Add(MakeLens(TEXT("run_external_learned_character_optics"), TEXT("Optional GameAssetPipeline Tier-2 bridge (InsightFace + DINOv2 + LPIPS + DSINE + MediaPipe Hands)"), TEXT("cosine, deg, ratios"), TEXT("FACE_DETECTION_COLLAPSE, FACE_IDENTITY_DRIFT, FACE_NORMAL_RELIEF_CAMOUFLAGE, HAND_ANATOMY_COLLAPSE")));
 	Lenses.Add(MakeLens(TEXT("build_blind_critic_packet"), TEXT("Optional GameAssetPipeline Tier-3 sanitized neutral packet builder (zero filename/verdict leaks)"), TEXT("max 4 strips <= 2048px"), TEXT("Returns success, packet_id, packet_directory, prompt_file_path, verdict_schema_path")));
 	Lenses.Add(MakeLens(TEXT("route_data_optics_escalation"), TEXT("Optional Upstream-vs-Downstream router with deterministic max-2-iteration Stop Polishing Garbage gate"), TEXT("exit codes: 0 SHIP, 1 FIX_DOWNSTREAM, 3 REJECT_UPSTREAM_REROLL, 4 ESCALATE_BLIND_CRITIC"), TEXT("SHIP, FIX_DOWNSTREAM, REJECT_UPSTREAM_REROLL, ESCALATE_BLIND_CRITIC")));

@@ -66,7 +66,7 @@ namespace ADO_NS
 		bool bReadLiveClothSimData = false;
 		FString TargetName;
 		FString UnderlyingBodyName;
-		/** Primary failure code (or NONE): CLOTH_SOLVER_INVALID_TARGET, CLOTH_SOLVER_NO_CLOTH_DATA, CLOTH_SOLVER_UNREADABLE_ANIMATION, CLOTH_TETHER_ANCHORED_TO_LIMB, CLOTH_DOUBLE_WALL_PIN_DESYNC, CLOTH_ZERO_SLACK_OVER_DYNAMIC_TISSUE, CLOTH_SELF_FOLD_GASH_OR_HEM_CURL, CLOTH_SUBCLOTH_SLIP_GLUED, CLOTH_STRIDE_INTER_THIGH_SUCTION. */
+		/** Primary failure code (or NONE): CLOTH_SOLVER_INVALID_TARGET, CLOTH_SOLVER_NO_CLOTH_DATA, CLOTH_SOLVER_UNREADABLE_ANIMATION, CLOTH_CAUSTIC_MESH_TO_MESH_BARYCENTRICS, CLOTH_MAPPING_INVERTED_SIM_NORMAL_SIGN, CLOTH_POST_BIND_REST_TO_PROXY_DRIFT, CLOTH_MAPPING_UNWELDED_SEAM_TEAR_RISK, CLOTH_MAPPING_ISOLATED_STATIC_PIN_PUCKER, CLOTH_MAPPING_ABRUPT_KINEMATIC_TRANSITION_CLIFF, CLOTH_HIDDEN_COMPONENT_SIMULATING_LEAK, CLOTH_UNPROXIED_HIGH_POLY_SIM_MESH, CLOTH_SELF_COLLISION_DISABLED_ON_FREE_SKIRT, CLOTH_TETHER_ANCHORED_TO_LIMB, CLOTH_DOUBLE_WALL_PIN_DESYNC, CLOTH_ZERO_SLACK_OVER_DYNAMIC_TISSUE, CLOTH_SELF_FOLD_GASH_OR_HEM_CURL, CLOTH_SUBCLOTH_SLIP_GLUED, CLOTH_STRIDE_INTER_THIGH_SUCTION. */
 		FString FailureCode = TEXT("NONE");
 		TArray<FString> FailureCodes;
 
@@ -94,7 +94,28 @@ namespace ADO_NS
 		float ReflectedTetherScaleLow = -1.0f;
 		float ReflectedTetherStiffnessLow = -1.0f;
 		float ReflectedFlatnessRatioLow = -1.0f;
+		bool bReflectedUseSelfCollisions = false;
+		bool bReflectedUseSelfIntersections = false;
+		bool bReflectedUseCCD = false;
+		int32 ReflectedSolverIterationCount = -1;
+		int32 ReflectedSolverMaxIterationCount = -1;
+		int32 ReflectedSolverSubdivisionCount = -1;
+		float SimToRenderVertexRatio = 0.0f;
+		bool bHiddenComponentSimulatingLeak = false;
 		int32 ZeroSlackDynamicTissueVertCount = 0;
+
+		/** FMeshToMeshVertData (ClothMappingDataLODs) render-to-sim deformer mapping integrity audit. */
+		int32 AuditedMappedRenderVertexCount = 0;
+		int32 CausticMappingVertexCount = 0;
+		float MaxMappingBarycentricAbs = 0.0f;
+		float MaxMappingNormalDistCm = 0.0f;
+		int32 UnweldedSeamTearPairCount = 0;
+		float MaxSeamMappingDriverJumpCm = 0.0f;
+		int32 IsolatedStaticPinVertexCount = 0;
+		int32 AbruptKinematicCliffEdgeCount = 0;
+		int32 PostBindDriftVertexCount = 0;
+		float MaxPostBindRestDriftMm = 0.0f;
+		int32 InvertedMappingNormalVertexCount = 0;
 
 		/** Live simulated/VRAM outer-shell self-fold gash & rolled-hem curl audit. */
 		float WorstSelfFoldCreaseDeg = 0.0f;

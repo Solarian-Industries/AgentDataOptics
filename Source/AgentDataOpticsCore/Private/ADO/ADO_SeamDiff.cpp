@@ -4,6 +4,7 @@
 
 #if ADO_WITH_SEAM_DIFF
 
+#include "ADO/ADO_OptionalBackends.h"
 #include "ADO/ADO_PngStrip.h"
 #include "ADO/ADO_RhiGuards.h"
 
@@ -37,6 +38,8 @@
 #include "StaticMeshAttributes.h"
 #include "UObject/GCObjectScopeGuard.h"
 #if WITH_EDITOR
+#include "AssetCompilingManager.h"
+#include "ComponentReregisterContext.h"
 #include "SkinnedAssetCompiler.h"
 #include "TextureCompiler.h"
 #include "UObject/SavePackage.h"
@@ -2736,13 +2739,42 @@ namespace ADO_NS
 				const FMeshBoundaryInfo& Info,
 				const FTransform& ToBodySpace,
 				const FMatrix& NormalToBodyMat,
-				TArray<FVector>& OutWeldNormSums)
+				TArray<FVector>& OutWeldNormSums,
+				TSet<FVertexInstanceID>* OutStaleOrInvertedInstances = nullptr)
 			{
 				OutWeldNormSums.Init(FVector::ZeroVector, Info.WeldToVerts.Num());
+				if (OutStaleOrInvertedInstances) OutStaleOrInvertedInstances->Reset();
 				const TVertexAttributesConstRef<FVector3f> PosAttr = MD.GetVertexPositions();
 				FStaticMeshConstAttributes ConstAttribs(MD);
 				const TVertexInstanceAttributesConstRef<FVector3f> InstNorms = ConstAttribs.GetVertexInstanceNormals();
 				const bool bMirroredTransform = (ToBodySpace.GetDeterminant() < 0.0);
+
+				// Determine ONE consistent global winding sign per mesh (area-weighted majority vote against authored normals)
+				// so stale/rotated pre-morph MetaHuman VertexInstanceNormals never invert individual triangles!
+				double GlobalWindingVote = 0.0;
+				if (InstNorms.IsValid())
+				{
+					for (const FTriangleID TID : MD.Triangles().GetElementIDs())
+					{
+						const TArrayView<const FVertexInstanceID> Insts = MD.GetTriangleVertexInstances(TID);
+						if (Insts.Num() != 3) continue;
+						const FVector P0 = ToBodySpace.TransformPosition(FVector(PosAttr[MD.GetVertexInstanceVertex(Insts[0])]));
+						const FVector P1 = ToBodySpace.TransformPosition(FVector(PosAttr[MD.GetVertexInstanceVertex(Insts[1])]));
+						const FVector P2 = ToBodySpace.TransformPosition(FVector(PosAttr[MD.GetVertexInstanceVertex(Insts[2])]));
+						FVector AreaN = FVector::CrossProduct(P2 - P0, P1 - P0);
+						if (bMirroredTransform) AreaN = -AreaN;
+						if (AreaN.SquaredLength() <= 1.0e-12) continue;
+						const FVector AvgAuthored = (
+							NormalToBodyMat.TransformVector(FVector(InstNorms[Insts[0]])) +
+							NormalToBodyMat.TransformVector(FVector(InstNorms[Insts[1]])) +
+							NormalToBodyMat.TransformVector(FVector(InstNorms[Insts[2]]))).GetSafeNormal();
+						if (!AvgAuthored.IsNearlyZero())
+						{
+							GlobalWindingVote += FVector::DotProduct(AreaN, AvgAuthored);
+						}
+					}
+				}
+				const double WindingSign = (GlobalWindingVote < 0.0) ? -1.0 : 1.0;
 
 				for (const FTriangleID TID : MD.Triangles().GetElementIDs())
 				{
@@ -2760,20 +2792,8 @@ namespace ADO_NS
 					{
 						AreaN = -AreaN;
 					}
+					AreaN *= WindingSign;
 					if (AreaN.SquaredLength() <= 1.0e-12) continue;
-
-					// Align geometric face-normal sign to the triangle's existing authored VertexInstanceNormals (winding-agnostic)
-					if (InstNorms.IsValid())
-					{
-						const FVector AvgAuthored = (
-							NormalToBodyMat.TransformVector(FVector(InstNorms[Insts[0]])) +
-							NormalToBodyMat.TransformVector(FVector(InstNorms[Insts[1]])) +
-							NormalToBodyMat.TransformVector(FVector(InstNorms[Insts[2]]))).GetSafeNormal();
-						if (!AvgAuthored.IsNearlyZero() && FVector::DotProduct(AreaN, AvgAuthored) < 0.0)
-						{
-							AreaN = -AreaN;
-						}
-					}
 
 					const int32 W0 = Info.VertToWeld.FindRef(V0);
 					const int32 W1 = Info.VertToWeld.FindRef(V1);
@@ -2781,6 +2801,48 @@ namespace ADO_NS
 					if (OutWeldNormSums.IsValidIndex(W0)) OutWeldNormSums[W0] += AreaN;
 					if (OutWeldNormSums.IsValidIndex(W1)) OutWeldNormSums[W1] += AreaN;
 					if (OutWeldNormSums.IsValidIndex(W2)) OutWeldNormSums[W2] += AreaN;
+				}
+
+				// Identify ONLY genuinely stale/inverted vertex instances (opposing triangle GeoUnitN AND strongly diverging
+				// from the welded smooth geometric normal SmoothWeldN) so custom non-inverted MetaHuman DNA facial normals
+				// around nostrils/eyelids/lips are preserved verbatim when bRecomputeNormals == false!
+				if (InstNorms.IsValid() && OutStaleOrInvertedInstances != nullptr)
+				{
+					for (const FTriangleID TID : MD.Triangles().GetElementIDs())
+					{
+						const TArrayView<const FVertexInstanceID> Insts = MD.GetTriangleVertexInstances(TID);
+						if (Insts.Num() != 3) continue;
+						const FVertexID V0 = MD.GetVertexInstanceVertex(Insts[0]);
+						const FVertexID V1 = MD.GetVertexInstanceVertex(Insts[1]);
+						const FVertexID V2 = MD.GetVertexInstanceVertex(Insts[2]);
+						const FVector P0 = ToBodySpace.TransformPosition(FVector(PosAttr[V0]));
+						const FVector P1 = ToBodySpace.TransformPosition(FVector(PosAttr[V1]));
+						const FVector P2 = ToBodySpace.TransformPosition(FVector(PosAttr[V2]));
+						FVector AreaN = FVector::CrossProduct(P2 - P0, P1 - P0);
+						if (bMirroredTransform) AreaN = -AreaN;
+						AreaN *= WindingSign;
+						const double AreaLenSq = AreaN.SquaredLength();
+						if (AreaLenSq <= 1.0e-12) continue;
+						const FVector GeoUnitN = AreaN / FMath::Sqrt(AreaLenSq);
+						const FVertexID TriVerts[3] = { V0, V1, V2 };
+						for (int32 c = 0; c < 3; ++c)
+						{
+							const FVector CornerN = NormalToBodyMat.TransformVector(FVector(InstNorms[Insts[c]])).GetSafeNormal();
+							if (CornerN.IsNearlyZero() || FVector::DotProduct(GeoUnitN, CornerN) >= -0.08)
+							{
+								continue;
+							}
+							const int32 W = Info.VertToWeld.FindRef(TriVerts[c]);
+							const FVector SmoothWeldN = OutWeldNormSums.IsValidIndex(W)
+								? OutWeldNormSums[W].GetSafeNormal()
+								: FVector::ZeroVector;
+							if (SmoothWeldN.IsNearlyZero() || FVector::DotProduct(SmoothWeldN, CornerN) < 0.35)
+							{
+								// Only mark the specific corrupted vertex instance (do not wipe custom hard-edge / facial normals on healthy sibling instances!).
+								OutStaleOrInvertedInstances->Add(Insts[c]);
+							}
+						}
+					}
 				}
 			};
 
@@ -3123,22 +3185,43 @@ namespace ADO_NS
 
 					// Step 2C: Cross-Mesh Shared Area-Weighted Smooth Boundary Normals across union of Body + Face incident triangles
 					TArray<FVector> BodyAreaNorms, FaceAreaNorms;
-					AccumulateAreaWeightedNormals(*BodyMD, BodyInfo, FTransform::Identity, FMatrix::Identity, BodyAreaNorms);
-					AccumulateAreaWeightedNormals(*FaceMD, FaceInfo, FaceToBody, FaceToBodyNormalMat, FaceAreaNorms);
+					TSet<FVertexInstanceID> BodyStaleInstances, FaceStaleInstances;
+					AccumulateAreaWeightedNormals(*BodyMD, BodyInfo, FTransform::Identity, FMatrix::Identity, BodyAreaNorms, &BodyStaleInstances);
+					AccumulateAreaWeightedNormals(*FaceMD, FaceInfo, FaceToBody, FaceToBodyNormalMat, FaceAreaNorms, &FaceStaleInstances);
 
-					// UE 5.9 MeshUtilities.cpp:3810: when flipping BuildSettings.bRecomputeNormals from true -> false,
-					// any non-zero interior VertexInstanceNormals in FMeshDescription are preserved verbatim instead of
-					// recomputed. Zero them first so UE recomputes smooth interior normals while keeping our seam normals!
-					auto ZeroAllInstanceNormals = [](const FMeshDescription& MD, TVertexInstanceAttributesRef<FVector3f>& NormAttr)
+					// UE 5.9 MeshUtilities.cpp:3810 recomputes normals per-corner wherever WedgeTangentZ.IsNearlyZero():
+					// - When bWasRecomputeNormals == true, zero all instances so flipping bRecomputeNormals = false keeps interior smooth.
+					// - When bWasRecomputeNormals == false, zero ONLY genuinely stale/inverted pre-morph instances so custom DNA/Maya
+					//   facial/body normals are preserved untouched!
+					auto ClearInteriorNormalsForBuild = [](
+						const FMeshDescription& MD,
+						TVertexInstanceAttributesRef<FVector3f>& NormAttr,
+						bool bZeroAllForRecomputeTransition,
+						const TSet<FVertexInstanceID>& StaleInstances)
 					{
 						if (!NormAttr.IsValid()) return;
-						for (const FVertexInstanceID InstID : MD.VertexInstances().GetElementIDs())
+						if (bZeroAllForRecomputeTransition)
 						{
-							NormAttr[InstID] = FVector3f::ZeroVector;
+							for (const FVertexInstanceID InstID : MD.VertexInstances().GetElementIDs())
+							{
+								NormAttr[InstID] = FVector3f::ZeroVector;
+							}
+						}
+						else
+						{
+							for (const FVertexInstanceID InstID : StaleInstances)
+							{
+								if (MD.IsVertexInstanceValid(InstID))
+								{
+									NormAttr[InstID] = FVector3f::ZeroVector;
+								}
+							}
 						}
 					};
 					const bool bBodyWasRecomputeNormals = (BodyMesh->GetLODInfo(BodyLodIdx) != nullptr && BodyMesh->GetLODInfo(BodyLodIdx)->BuildSettings.bRecomputeNormals);
 					const bool bFaceWasRecomputeNormals = (FaceMesh->GetLODInfo(FaceLodIdx) != nullptr && FaceMesh->GetLODInfo(FaceLodIdx)->BuildSettings.bRecomputeNormals);
+					const bool bBodyNeedsInteriorNormalRefresh = bBodyWasRecomputeNormals || (BodyStaleInstances.Num() > 0);
+					const bool bFaceNeedsInteriorNormalRefresh = bFaceWasRecomputeNormals || (FaceStaleInstances.Num() > 0);
 					bool bClearedBodyInteriorNormals = false;
 					bool bClearedFaceInteriorNormals = false;
 
@@ -3214,9 +3297,9 @@ namespace ADO_NS
 						{
 							CurrentLodSeamNormals.Emplace(BodyInfo.WeldPosBodySpace[BW], TargetBodyNormal);
 							EnsureBodyModifyThisLod();
-							if (bBodyWasRecomputeNormals && !bClearedBodyInteriorNormals)
+							if (bBodyNeedsInteriorNormalRefresh && !bClearedBodyInteriorNormals)
 							{
-								ZeroAllInstanceNormals(*BodyMD, BodyInstNormals);
+								ClearInteriorNormalsForBuild(*BodyMD, BodyInstNormals, bBodyWasRecomputeNormals, BodyStaleInstances);
 								bClearedBodyInteriorNormals = true;
 							}
 							if (WriteWeldNormalAndOrthonormalizeTangent(*BodyMD, BodyInfo.WeldToVerts[BW], FVector3f(TargetBodyNormal), BodyInstNormals, BodyInstTangents))
@@ -3238,10 +3321,10 @@ namespace ADO_NS
 							if (!TargetBodyNormal.IsNearlyZero())
 							{
 								const FVector SharedFaceSpace = BodyToFaceNormalMat.TransformVector(TargetBodyNormal).GetSafeNormal();
-								if (bFaceWasRecomputeNormals && !bClearedFaceInteriorNormals && !SharedFaceSpace.IsNearlyZero())
+								if (bFaceNeedsInteriorNormalRefresh && !bClearedFaceInteriorNormals && !SharedFaceSpace.IsNearlyZero())
 								{
 									EnsureFaceModifyThisLod();
-									ZeroAllInstanceNormals(*FaceMD, FaceInstNormals);
+									ClearInteriorNormalsForBuild(*FaceMD, FaceInstNormals, bFaceWasRecomputeNormals, FaceStaleInstances);
 									bClearedFaceInteriorNormals = true;
 								}
 								EnsureFaceModifyThisLod();
@@ -3276,6 +3359,12 @@ namespace ADO_NS
 								if (!TargetNormal.IsNearlyZero())
 								{
 									const FVector SharedFaceSpace = BodyToFaceNormalMat.TransformVector(TargetNormal).GetSafeNormal();
+									if (bFaceNeedsInteriorNormalRefresh && !bClearedFaceInteriorNormals && !SharedFaceSpace.IsNearlyZero())
+									{
+										EnsureFaceModifyThisLod();
+										ClearInteriorNormalsForBuild(*FaceMD, FaceInstNormals, bFaceWasRecomputeNormals, FaceStaleInstances);
+										bClearedFaceInteriorNormals = true;
+									}
 									EnsureFaceModifyThisLod();
 									if (WriteWeldNormalAndOrthonormalizeTangent(*FaceMD, FaceInfo.WeldToVerts[FW], FVector3f(SharedFaceSpace), FaceInstNormals, FaceInstTangents))
 									{
@@ -3572,6 +3661,174 @@ namespace ADO_NS
 				FaceComponent->RefreshBoneTransforms();
 				FlushRenderingCommands();
 
+				// Detect & synchronously rebuild any attached UGroomComponent UGroomBindingAsset referencing the rebuilt
+				// BodyMesh or FaceMesh via zero-link UE reflection (prevents 100-pt RBF grooms turning invisible after seam weld!).
+				TArray<UActorComponent*> CandidateGroomComps;
+				auto CollectAttachedGroomComps = [&CandidateGroomComps](USceneComponent* RootComp)
+				{
+					if (!RootComp) return;
+					TArray<USceneComponent*> Children;
+					RootComp->GetChildrenComponents(/*bIncludeAllDescendants=*/true, Children);
+					for (USceneComponent* Child : Children)
+					{
+						if (Child && Child->GetClass() && Child->GetClass()->GetName().Contains(TEXT("GroomComponent")))
+						{
+							CandidateGroomComps.AddUnique(Child);
+						}
+					}
+				};
+				auto CollectActorAndAttachedHierarchyGrooms = [&CandidateGroomComps](AActor* RootActor)
+				{
+					if (!IsValid(RootActor)) return;
+					TArray<AActor*> ActorsToScan;
+					ActorsToScan.Add(RootActor);
+					TArray<AActor*> AttachedActors;
+					RootActor->GetAttachedActors(AttachedActors, /*bResetArray=*/true, /*bRecursivelyIncludeAttachedActors=*/true);
+					for (AActor* Att : AttachedActors)
+					{
+						if (IsValid(Att)) ActorsToScan.AddUnique(Att);
+					}
+					for (AActor* Act : ActorsToScan)
+					{
+						TInlineComponentArray<UActorComponent*> ActComps(Act);
+						for (UActorComponent* AC : ActComps)
+						{
+							if (AC && AC->GetClass() && AC->GetClass()->GetName().Contains(TEXT("GroomComponent")))
+							{
+								CandidateGroomComps.AddUnique(AC);
+							}
+						}
+					}
+				};
+				CollectAttachedGroomComps(BodyComponent);
+				CollectAttachedGroomComps(FaceComponent);
+				CollectActorAndAttachedHierarchyGrooms(FaceComponent->GetOwner());
+				if (BodyComponent->GetOwner() != FaceComponent->GetOwner())
+				{
+					CollectActorAndAttachedHierarchyGrooms(BodyComponent->GetOwner());
+				}
+
+				FGroomBackendHooks GroomHooks;
+				const bool bHasGroomHooks = TryGetGroomBackend(GroomHooks);
+				TSet<UObject*> ProcessedBindings;
+				TSet<UObject*> RebuiltBindings;
+				for (UActorComponent* GroomCompObj : CandidateGroomComps)
+				{
+					if (!IsValid(GroomCompObj)) continue;
+					UObject* BindingObj = nullptr;
+					if (const FObjectPropertyBase* BindProp = FindFProperty<FObjectPropertyBase>(GroomCompObj->GetClass(), TEXT("BindingAsset")))
+					{
+						BindingObj = BindProp->GetObjectPropertyValue_InContainer(GroomCompObj);
+					}
+					if (!BindingObj)
+					{
+						if (const FObjectPropertyBase* PendingProp = FindFProperty<FObjectPropertyBase>(GroomCompObj->GetClass(), TEXT("BindingAssetBeingLoaded")))
+						{
+							BindingObj = PendingProp->GetObjectPropertyValue_InContainer(GroomCompObj);
+						}
+					}
+					if (!IsValid(BindingObj) || ProcessedBindings.Contains(BindingObj)) continue;
+
+					UObject* TargetMeshObj = nullptr;
+					if (UFunction* GetTgtFn = BindingObj->GetClass()->FindFunctionByName(TEXT("GetTargetSkeletalMesh")))
+					{
+						if (const FObjectPropertyBase* RetP = CastField<FObjectPropertyBase>(GetTgtFn->GetReturnProperty()); RetP && GetTgtFn->ParmsSize > 0)
+						{
+							TArray<uint8, TInlineAllocator<16>> Parms;
+							Parms.SetNumZeroed(GetTgtFn->ParmsSize);
+							BindingObj->ProcessEvent(GetTgtFn, Parms.GetData());
+							TargetMeshObj = RetP->GetObjectPropertyValue_InContainer(Parms.GetData());
+						}
+					}
+					if (!TargetMeshObj)
+					{
+						if (const FObjectPropertyBase* TgtProp = FindFProperty<FObjectPropertyBase>(BindingObj->GetClass(), TEXT("TargetSkeletalMesh")))
+						{
+							TargetMeshObj = TgtProp->GetObjectPropertyValue_InContainer(BindingObj);
+						}
+					}
+
+					const bool bTargetsModifiedMesh =
+						(bModifiedBody && TargetMeshObj == BodyMesh) ||
+						(bModifiedFace && TargetMeshObj == FaceMesh);
+					if (!bTargetsModifiedMesh) continue;
+
+					ProcessedBindings.Add(BindingObj);
+					Report.InvalidatedGroomBindingNames.AddUnique(BindingObj->GetName());
+					if (SeamDiffInternal::CanMutateAssetInMemory(BindingObj))
+					{
+						bool bRebuiltThisBinding = false;
+						if (bHasGroomHooks && GroomHooks.RebuildBindingAndRefreshComponent != nullptr)
+						{
+							bRebuiltThisBinding = GroomHooks.RebuildBindingAndRefreshComponent(BindingObj, nullptr);
+						}
+						else if (UFunction* BuildFn = BindingObj->GetClass()->FindFunctionByName(TEXT("Build")))
+						{
+							// UE 5.9 UGroomBindingAsset::Build UFUNCTION takes FOnGroomBindingAssetBuildComplete CompletionDelegate (ParmsSize > 0).
+							BindingObj->Modify();
+							TArray<uint8> Parms;
+							if (BuildFn->ParmsSize > 0)
+							{
+								Parms.SetNumZeroed(BuildFn->ParmsSize);
+								for (TFieldIterator<FProperty> It(BuildFn); It; ++It)
+								{
+									It->InitializeValue_InContainer(Parms.GetData());
+								}
+							}
+							BindingObj->ProcessEvent(BuildFn, Parms.Num() > 0 ? Parms.GetData() : nullptr);
+							if (BuildFn->ParmsSize > 0)
+							{
+								for (TFieldIterator<FProperty> It(BuildFn); It; ++It)
+								{
+									It->DestroyValue_InContainer(Parms.GetData());
+								}
+							}
+							FAssetCompilingManager::Get().FinishCompilationForObjects({ BindingObj });
+							BindingObj->MarkPackageDirty();
+							bRebuiltThisBinding = true;
+						}
+						if (bRebuiltThisBinding)
+						{
+							RebuiltBindings.Add(BindingObj);
+							++Report.RebuiltGroomBindingCount;
+							if (bSaveModifiedAssets)
+							{
+								SaveAssetPkg(BindingObj);
+							}
+						}
+					}
+				}
+				if (Report.RebuiltGroomBindingCount > 0)
+				{
+					for (UActorComponent* GroomCompObj : CandidateGroomComps)
+					{
+						if (!IsValid(GroomCompObj) || !GroomCompObj->IsRegistered()) continue;
+						UObject* CompBindObj = nullptr;
+						if (const FObjectPropertyBase* BindProp = FindFProperty<FObjectPropertyBase>(GroomCompObj->GetClass(), TEXT("BindingAsset")))
+						{
+							CompBindObj = BindProp->GetObjectPropertyValue_InContainer(GroomCompObj);
+						}
+						if (!CompBindObj)
+						{
+							if (const FObjectPropertyBase* PendingProp = FindFProperty<FObjectPropertyBase>(GroomCompObj->GetClass(), TEXT("BindingAssetBeingLoaded")))
+							{
+								CompBindObj = PendingProp->GetObjectPropertyValue_InContainer(GroomCompObj);
+							}
+						}
+						if (!CompBindObj || !RebuiltBindings.Contains(CompBindObj)) continue;
+
+						if (bHasGroomHooks && GroomHooks.RebuildBindingAndRefreshComponent != nullptr)
+						{
+							GroomHooks.RebuildBindingAndRefreshComponent(nullptr, GroomCompObj);
+						}
+						else
+						{
+							FComponentReregisterContext Reregister(GroomCompObj);
+						}
+					}
+					FlushRenderingCommands();
+				}
+
 				if (bSaveModifiedAssets)
 				{
 					if (bModifiedBody) SaveAssetPkg(BodyMesh);
@@ -3595,8 +3852,14 @@ namespace ADO_NS
 		const FString SaveFailSuffix = FailedSaveAssets.IsEmpty()
 			? FString()
 			: FString::Printf(TEXT(" | SAVE_FAILED=[%s]"), *FString::Join(FailedSaveAssets, TEXT(", ")));
+		const FString GroomSuffix = Report.InvalidatedGroomBindingNames.IsEmpty()
+			? FString()
+			: FString::Printf(TEXT(" | GroomBindingsRebuilt=%d/%d [%s]"),
+				Report.RebuiltGroomBindingCount,
+				Report.InvalidatedGroomBindingNames.Num(),
+				*FString::Join(Report.InvalidatedGroomBindingNames, TEXT(", ")));
 		Report.SummaryLog = FString::Printf(
-			TEXT("[AgentDataOptics — SeamFix] %s <-> %s (%s) | WeldedLODs=%d SeamVerts=%d FeatheredInterior=%d CopiedWeights=%d | MaxClosedGap=%.2fmm MaxPreWeldNormDiv=%.1fdeg | ContactShadowOff=%s TickSyncUROOff=%s SssUnified=%s%s"),
+			TEXT("[AgentDataOptics — SeamFix] %s <-> %s (%s) | WeldedLODs=%d SeamVerts=%d FeatheredInterior=%d CopiedWeights=%d | MaxClosedGap=%.2fmm MaxPreWeldNormDiv=%.1fdeg | ContactShadowOff=%s TickSyncUROOff=%s SssUnified=%s%s%s"),
 			*BodyComponent->GetName(),
 			*FaceComponent->GetName(),
 			Report.bSuccess ? TEXT("OK") : (FailedSaveAssets.IsEmpty() ? TEXT("NO_OP") : TEXT("SAVE_FAILED")),
@@ -3609,6 +3872,7 @@ namespace ADO_NS
 			Report.bDisabledContactShadows ? TEXT("YES") : TEXT("NO"),
 			Report.bSyncedTickGroupAndDisabledURO ? TEXT("YES") : TEXT("NO"),
 			Report.bUnifiedSubsurfaceProfile ? TEXT("YES") : TEXT("NO"),
+			*GroomSuffix,
 			*SaveFailSuffix);
 		return Report;
 	}

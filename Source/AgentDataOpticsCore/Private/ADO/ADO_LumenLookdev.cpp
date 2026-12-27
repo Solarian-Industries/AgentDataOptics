@@ -4,6 +4,7 @@
 
 #if ADO_WITH_LUMEN_LOOKDEV
 
+#include "ADO/ADO_OptionalBackends.h"
 #include "ADO/ADO_PngStrip.h"
 #include "ADO/ADO_RhiGuards.h"
 
@@ -1637,13 +1638,22 @@ namespace ADO_NS
 
 		static bool IsComponentEligibleForLumenHazardAudit(const UPrimitiveComponent* P)
 		{
-			return P != nullptr &&
+			return IsValid(P) &&
 				P->IsRegistered() &&
 				P->IsVisible() &&
 				!P->bHiddenInGame &&
 				!P->IsEditorOnly() &&
 				Cast<UShapeComponent>(P) == nullptr &&
 				!P->ComponentHasTag(TEXT("ADO_Ignore"));
+		}
+
+		static bool IsGroomComponentEligibleForZeroRbfCrashAudit(const UPrimitiveComponent* P)
+		{
+			return IsValid(P) &&
+				!P->IsEditorOnly() &&
+				!P->ComponentHasTag(TEXT("ADO_Ignore")) &&
+				P->GetClass() != nullptr &&
+				P->GetClass()->GetName().Contains(TEXT("GroomComponent"), ESearchCase::IgnoreCase);
 		}
 
 		static bool DoesLiveProxyConfirmCardSharingCollision(const UPrimitiveComponent* P)
@@ -2113,6 +2123,7 @@ namespace ADO_NS
 			(bHasPpvMegaLightsOverride ? bPpvMegaLightsValue : bMegaLightsProjectEnabled);
 
 		TArray<UPrimitiveComponent*> Prims;
+		TArray<UPrimitiveComponent*> GroomCrashCandidates;
 		TArray<ULightComponent*> Lights;
 		TArray<USkyLightComponent*> SkyLights;
 		TArray<AActor*> LandscapeActors;
@@ -2120,7 +2131,19 @@ namespace ADO_NS
 
 		auto CollectFromActor = [&](AActor* Actor)
 		{
-			if (!Actor || Actor->IsHidden()) return;
+			if (!Actor) return;
+			// Collect Groom RDG crash-hazard candidates even on hidden/unregistered actors/components before visibility early-out!
+			TArray<UPrimitiveComponent*> AllActorPrims;
+			Actor->GetComponents<UPrimitiveComponent>(AllActorPrims);
+			for (UPrimitiveComponent* P : AllActorPrims)
+			{
+				if (LumenHazardsDetail::IsGroomComponentEligibleForZeroRbfCrashAudit(P))
+				{
+					GroomCrashCandidates.AddUnique(P);
+				}
+			}
+
+			if (Actor->IsHidden()) return;
 #if WITH_EDITOR
 			if (Actor->IsHiddenEd()) return;
 #endif
@@ -2129,9 +2152,7 @@ namespace ADO_NS
 			{
 				LandscapeActors.AddUnique(Actor);
 			}
-			TArray<UPrimitiveComponent*> ActorPrims;
-			Actor->GetComponents<UPrimitiveComponent>(ActorPrims);
-			for (UPrimitiveComponent* P : ActorPrims)
+			for (UPrimitiveComponent* P : AllActorPrims)
 			{
 				if (!LumenHazardsDetail::IsComponentEligibleForLumenHazardAudit(P)) continue;
 				Prims.AddUnique(P);
@@ -2158,6 +2179,10 @@ namespace ADO_NS
 
 		if (SingleComp)
 		{
+			if (LumenHazardsDetail::IsGroomComponentEligibleForZeroRbfCrashAudit(SingleComp))
+			{
+				GroomCrashCandidates.AddUnique(SingleComp);
+			}
 			if (LumenHazardsDetail::IsComponentEligibleForLumenHazardAudit(SingleComp))
 			{
 				Prims.Add(SingleComp);
@@ -2573,6 +2598,178 @@ namespace ADO_NS
 			}
 		}
 
+		// 5b. UE 5.9 Groom SampleCount==0 + GlobalInterpolation D3D12 RDG crash hazard (RenderGraphValidation.cpp:519 via GroomManager.cpp:1030)
+		//     Audited across ALL GroomCrashCandidates (including hidden or pre-registration components) without inflating InspectedPrimitiveCount!
+		for (UPrimitiveComponent* P : GroomCrashCandidates)
+		{
+			if (!IsValid(P)) continue;
+			const FString OwnerName = P->GetOwner() ? P->GetOwner()->GetName() : TEXT("Component");
+			const FString CompLabel = FString::Printf(TEXT("%s.%s"), *OwnerName, *P->GetName());
+			UObject* GroomAssetObj = nullptr;
+			UObject* BindingAssetObj = nullptr;
+			if (const FObjectPropertyBase* GAP = FindFProperty<FObjectPropertyBase>(P->GetClass(), TEXT("GroomAsset")))
+			{
+				GroomAssetObj = GAP->GetObjectPropertyValue_InContainer(P);
+			}
+			if (!GroomAssetObj)
+			{
+				if (const FObjectPropertyBase* GAP2 = FindFProperty<FObjectPropertyBase>(P->GetClass(), TEXT("GroomAssetBeingLoaded")))
+				{
+					GroomAssetObj = GAP2->GetObjectPropertyValue_InContainer(P);
+				}
+			}
+			if (const FObjectPropertyBase* BAP = FindFProperty<FObjectPropertyBase>(P->GetClass(), TEXT("BindingAsset")))
+			{
+				BindingAssetObj = BAP->GetObjectPropertyValue_InContainer(P);
+			}
+			if (!BindingAssetObj)
+			{
+				if (const FObjectPropertyBase* BAP2 = FindFProperty<FObjectPropertyBase>(P->GetClass(), TEXT("BindingAssetBeingLoaded")))
+				{
+					BindingAssetObj = BAP2->GetObjectPropertyValue_InContainer(P);
+				}
+			}
+			if (!IsValid(GroomAssetObj) || !IsValid(BindingAssetObj)) continue;
+
+			bool bEvaluatedViaGroomHook = false;
+			bool bHasZeroRbfHazard = false;
+			FGroomBackendHooks GroomHooks;
+			if (TryGetGroomBackend(GroomHooks) && GroomHooks.HasZeroRbfGlobalInterpCrashHazard != nullptr)
+			{
+				bEvaluatedViaGroomHook = true;
+				bHasZeroRbfHazard = GroomHooks.HasZeroRbfGlobalInterpCrashHazard(P, nullptr);
+			}
+
+			int32 NumInterpPts = 100;
+			bool bGotInterpPts = false;
+			if (UFunction* GetPtsFn = BindingAssetObj->GetClass()->FindFunctionByName(TEXT("GetNumInterpolationPoints")))
+			{
+				if (const FIntProperty* RetP = CastField<FIntProperty>(GetPtsFn->GetReturnProperty()); RetP && GetPtsFn->ParmsSize > 0)
+				{
+					TArray<uint8, TInlineAllocator<16>> Parms;
+					Parms.SetNumZeroed(GetPtsFn->ParmsSize);
+					BindingAssetObj->ProcessEvent(GetPtsFn, Parms.GetData());
+					NumInterpPts = RetP->GetPropertyValue_InContainer(Parms.GetData());
+					bGotInterpPts = true;
+				}
+			}
+			if (!bGotInterpPts)
+			{
+				if (const FIntProperty* PtsProp = FindFProperty<FIntProperty>(BindingAssetObj->GetClass(), TEXT("NumInterpolationPoints")))
+				{
+					NumInterpPts = PtsProp->GetPropertyValue_InContainer(BindingAssetObj);
+					bGotInterpPts = true;
+				}
+			}
+
+			if (!bEvaluatedViaGroomHook)
+			{
+				bool bIsSkeletalBinding = true;
+				if (const FProperty* BindTypeProp = FindFProperty<FProperty>(BindingAssetObj->GetClass(), TEXT("GroomBindingType")))
+				{
+					if (const FEnumProperty* EP = CastField<FEnumProperty>(BindTypeProp))
+					{
+						if (const FNumericProperty* UnderP = EP->GetUnderlyingProperty())
+						{
+							bIsSkeletalBinding = (UnderP->GetSignedIntPropertyValue(EP->ContainerPtrToValuePtr<void>(BindingAssetObj)) == 0);
+						}
+					}
+					else if (const FNumericProperty* NP = CastField<FNumericProperty>(BindTypeProp))
+					{
+						bIsSkeletalBinding = (NP->GetSignedIntPropertyValue(NP->ContainerPtrToValuePtr<void>(BindingAssetObj)) == 0);
+					}
+				}
+
+				if (bGotInterpPts && NumInterpPts <= 0 && bIsSkeletalBinding)
+				{
+					bool bAssetGlobalInterp = false;
+					if (const FBoolProperty* EnGlobalP = FindFProperty<FBoolProperty>(GroomAssetObj->GetClass(), TEXT("EnableGlobalInterpolation")))
+					{
+						bAssetGlobalInterp = EnGlobalP->GetPropertyValue_InContainer(GroomAssetObj);
+					}
+					int32 MaxKnownGroups = 0;
+					for (const TCHAR* ArrName : { TEXT("HairGroupsInfo"), TEXT("HairGroupsInterpolation"), TEXT("HairGroupsLOD") })
+					{
+						if (const FArrayProperty* ArrP = FindFProperty<FArrayProperty>(GroomAssetObj->GetClass(), ArrName))
+						{
+							FScriptArrayHelper ArrH(ArrP, ArrP->ContainerPtrToValuePtr<void>(GroomAssetObj));
+							MaxKnownGroups = FMath::Max(MaxKnownGroups, ArrH.Num());
+						}
+					}
+					bool bAnyLodGlobalInterp = false;
+					if (const FArrayProperty* LodGroupsProp = FindFProperty<FArrayProperty>(GroomAssetObj->GetClass(), TEXT("HairGroupsLOD")))
+					{
+						const FStructProperty* GroupStructP = CastField<FStructProperty>(LodGroupsProp->Inner);
+						FScriptArrayHelper GroupsHelper(LodGroupsProp, LodGroupsProp->ContainerPtrToValuePtr<void>(GroomAssetObj));
+						if (GroupsHelper.Num() == 0 || MaxKnownGroups > GroupsHelper.Num())
+						{
+							bAnyLodGlobalInterp = bAssetGlobalInterp;
+						}
+						for (int32 g = 0; !bAnyLodGlobalInterp && GroupStructP && g < GroupsHelper.Num(); ++g)
+						{
+							const uint8* GroupPtr = GroupsHelper.GetRawPtr(g);
+							const FArrayProperty* LodsArrP = FindFProperty<FArrayProperty>(GroupStructP->Struct, TEXT("LODs"));
+							const FStructProperty* LodSetStructP = LodsArrP ? CastField<FStructProperty>(LodsArrP->Inner) : nullptr;
+							if (!LodsArrP || !LodSetStructP)
+							{
+								bAnyLodGlobalInterp = bAnyLodGlobalInterp || bAssetGlobalInterp;
+								continue;
+							}
+							FScriptArrayHelper LodsHelper(LodsArrP, LodsArrP->ContainerPtrToValuePtr<void>(GroupPtr));
+							if (LodsHelper.Num() == 0)
+							{
+								bAnyLodGlobalInterp = bAnyLodGlobalInterp || bAssetGlobalInterp;
+							}
+							const FProperty* BindOverrideP = FindFProperty<FProperty>(LodSetStructP->Struct, TEXT("BindingType"));
+							const FProperty* GlobalInterpOverrideP = FindFProperty<FProperty>(LodSetStructP->Struct, TEXT("GlobalInterpolation"));
+							auto ReadEnumInt = [](const FProperty* Prop, const void* Container, int64 DefaultVal) -> int64
+							{
+								if (!Prop || !Container) return DefaultVal;
+								if (const FEnumProperty* EP = CastField<FEnumProperty>(Prop))
+								{
+									if (const FNumericProperty* UP = EP->GetUnderlyingProperty())
+									{
+										return UP->GetSignedIntPropertyValue(EP->ContainerPtrToValuePtr<void>(Container));
+									}
+								}
+								if (const FNumericProperty* NP = CastField<FNumericProperty>(Prop))
+								{
+									return NP->GetSignedIntPropertyValue(NP->ContainerPtrToValuePtr<void>(Container));
+								}
+								return DefaultVal;
+							};
+							for (int32 l = 0; l < LodsHelper.Num(); ++l)
+							{
+								const uint8* LodPtr = LodsHelper.GetRawPtr(l);
+								const int64 BindTypeVal = ReadEnumInt(BindOverrideP, LodPtr, 2);
+								if (BindTypeVal != 2) continue;
+								const int64 GlobalOvr = ReadEnumInt(GlobalInterpOverrideP, LodPtr, 0);
+								const bool bLodGlobal = (GlobalOvr == 1) || (GlobalOvr == 0 && bAssetGlobalInterp);
+								if (bLodGlobal)
+								{
+									bAnyLodGlobalInterp = true;
+									break;
+								}
+							}
+						}
+					}
+					else
+					{
+						bAnyLodGlobalInterp = bAssetGlobalInterp;
+					}
+					bHasZeroRbfHazard = bAnyLodGlobalInterp;
+				}
+			}
+
+			if (bHasZeroRbfHazard)
+			{
+				++Report.GroomZeroRbfGlobalInterpCrashComponentCount;
+				Report.GroomZeroRbfGlobalInterpCrashNames.AddUnique(FString::Printf(
+					TEXT("%s (Groom=%s, Binding=%s, NumInterpolationPoints=%d)"),
+					*CompLabel, *GroomAssetObj->GetName(), *BindingAssetObj->GetName(), NumInterpPts));
+			}
+		}
+
 		if (Report.CardSharingCpdCollisionCount > 0)
 		{
 			Report.FailureCodes.AddUnique(TEXT("LUMEN_CARD_SHARING_CPD_COLLISION"));
@@ -2633,6 +2830,11 @@ namespace ADO_NS
 			Report.FailureCodes.AddUnique(TEXT("WATER_BODY_STATIC_SHADOW_BAKE_RISK"));
 			Report.RecommendedActions.Add(TEXT("UE-238815: Internal WaterBodyInfoMeshComponent / WaterBodyStaticMeshComponent defaults to CastShadow=true & bCastStaticShadow=true, baking opaque black static shadows onto lakebeds/riverbeds. Disable CastShadow and bCastStaticShadow on those components before baking."));
 		}
+		if (Report.GroomZeroRbfGlobalInterpCrashComponentCount > 0)
+		{
+			Report.FailureCodes.AddUnique(TEXT("GROOM_GLOBAL_INTERP_ZERO_RBF_RDG_CRASH_HAZARD"));
+			Report.RecommendedActions.Add(TEXT("UE 5.9 Fatal D3D12 RDG Crash Hazard (RenderGraphValidation.cpp:519): UGroomBindingAsset with NumInterpolationPoints==0 leaves DeformedSamplePositionsBuffer null while UGroomAsset GlobalInterpolation is enabled on one or more LODs (including !bVisible). Run auto_fix_meta_human_medium_groom_card_binding() or rebuild binding with NumInterpolationPoints >= 100 / disable GlobalInterpolation across all LODs."));
+		}
 		if (Report.bDfaoHistoryVelocityOffsetRisk)
 		{
 			Report.FailureCodes.AddUnique(TEXT("DFAO_HISTORY_VELOCITY_UV_OFFSET_RISK"));
@@ -2649,12 +2851,13 @@ namespace ADO_NS
 		Report.FailureCode = Report.FailureCodes.Num() > 0 ? Report.FailureCodes[0] : FString();
 		Report.bPassed = Report.FailureCodes.IsEmpty();
 		Report.SummaryLog = FString::Printf(
-			TEXT("[AgentDataOptics — LumenLightingHazards] %s (%s) | Prims=%d Mats=%d Lights=%d | CpdCardShare=%d HwrtMaskedRefract=%d RtCapsuleLeak=%d MaskedLand=%d NiagaraHwrt=%d Backdrops=%d VsmNaniteRigid=%d VsmNonNaniteGhost=%d VsmDistantPL=%d LocalExp=%d CubeArrRT=%d WaterShadow=%d DfaoOff=%d HzbRisk=%d"),
+			TEXT("[AgentDataOptics — LumenLightingHazards] %s (%s) | Prims=%d Mats=%d Lights=%d | CpdCardShare=%d HwrtMaskedRefract=%d RtCapsuleLeak=%d MaskedLand=%d NiagaraHwrt=%d GroomZeroRbf=%d Backdrops=%d VsmNaniteRigid=%d VsmNonNaniteGhost=%d VsmDistantPL=%d LocalExp=%d CubeArrRT=%d WaterShadow=%d DfaoOff=%d HzbRisk=%d"),
 			*Report.TargetName, Report.bPassed ? TEXT("PASS") : *Report.FailureCode,
 			Report.InspectedPrimitiveCount, Report.InspectedMaterialCount, Report.InspectedLightCount,
 			Report.CardSharingCpdCollisionCount, Report.MaskedRefractionHazardMaterialCount,
 			Report.RtShadowCapsuleLeakLightCount, Report.MaskedLandscapeBlockingLumenCount,
-			Report.NiagaraHwrtShadowAliasComponentCount, Report.ShadowCastingBackdropCount,
+			Report.NiagaraHwrtShadowAliasComponentCount, Report.GroomZeroRbfGlobalInterpCrashComponentCount,
+			Report.ShadowCastingBackdropCount,
 			Report.VsmNaniteSkinnedRigidComponentCount, Report.VsmNonNaniteGhostShadowComponentCount,
 			Report.VsmDistantPointLightThrashCount, Report.LocalExposurePreExposureHazardVolumeCount,
 			Report.HwrtCubeArrayOpcodeMaterialCount, Report.WaterBodyStaticShadowComponentCount,

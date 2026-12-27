@@ -52,6 +52,14 @@ struct AGENTDATAOPTICSEDITOR_API FADOMeshValidationStamp
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
 	float GpuMaxShadingNormalTiltDeg = 0.0f;
 
+	/** Count of triangle corners inside FocusRadiusCm whose GPU vertex shading normal opposes its triangle geometric normal (dot < -0.08; catches 1-corner 180-deg overhang flips). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	int32 GpuInvertedVertexNormalCount = 0;
+
+	/** 95th-percentile angular divergence (deg) between GPU vertex shading normals and 27-neighbor welded smooth geometric normals inside FocusRadiusCm. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	float GpuShadingVsSmoothGeoNormalP95Deg = 0.0f;
+
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
 	float GpuMaxEdgeStretchRatio = 1.0f;
 
@@ -140,6 +148,14 @@ struct AGENTDATAOPTICSEDITOR_API FADOFourAngleMeshReport
 
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
 	int32 WorstFoldedTriangleCount = 0;
+
+	/** Maximum count of inverted per-corner GPU vertex shading normals across all 4 evaluated views. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	int32 WorstInvertedVertexNormalCount = 0;
+
+	/** Maximum P95 shading-vs-smooth-geometry normal divergence (deg) across all 4 evaluated views. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	float WorstShadingVsSmoothGeoNormalP95Deg = 0.0f;
 
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
 	float WorstDihedralCreaseDeg = 0.0f;
@@ -665,6 +681,14 @@ struct AGENTDATAOPTICSEDITOR_API FADOContourAndSymmetryReport
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
 	float BilateralNormalAsymmetryMeanDeg = 0.0f;
 
+	/** 95th-percentile front bilateral WorldNormal angular asymmetry (deg) on depth-matched foreground pixels. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	float BilateralNormalAsymmetryP95Deg = 0.0f;
+
+	/** Peak localized 8x8 patch mean bilateral WorldNormal asymmetry (deg) on depth-matched front-facing pixels (> 18 deg flags LOCALIZED_SHADING_NORMAL_ASYMMETRY). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	float MaxLocalizedNormalAsymmetryPatchDeg = 0.0f;
+
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics", meta = (ScriptName = "BilateralSilhouetteOverlapIou;BilateralSilhouetteOverlapIoU"))
 	float BilateralSilhouetteOverlapIoU = 0.0f;
 
@@ -714,6 +738,14 @@ USTRUCT(BlueprintType)
 struct AGENTDATAOPTICSEDITOR_API FADOGroomValidationReport
 {
 	GENERATED_BODY()
+
+	/** True when HairStrands is enabled, component/material are valid, zero RDG crash hazards exist, and zero exploded strands or headgear pokes were detected. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	bool bPassed = false;
+
+	/** Failure codes: GROOM_PLUGIN_NOT_ENABLED, GROOM_INVALID_COMPONENT, GROOM_GLOBAL_INTERP_ZERO_RBF_RDG_CRASH_HAZARD, WORLD_GRID_FALLBACK_MATERIAL, GROOM_EXPLODED_STRANDS, GROOM_HEADGEAR_POKE_THROUGH. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	TArray<FString> FailureCodes;
 
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
 	bool bReadActualGpuStrandVram = false;
@@ -1130,6 +1162,10 @@ struct AGENTDATAOPTICSEDITOR_API FADOLumenLightingHazardsReport
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
 	int32 WaterBodyStaticShadowComponentCount = 0;
 
+	/** Count of UGroomComponent instances with Skinning BindingAsset SampleCount == 0 and GlobalInterpolation enabled across any LOD (fatal UE 5.9 D3D12 RDG crash hazard). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	int32 GroomZeroRbfGlobalInterpCrashComponentCount = 0;
+
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
 	bool bHwrtMaskedRefractionPhantomRayRisk = false;
 
@@ -1179,6 +1215,9 @@ struct AGENTDATAOPTICSEDITOR_API FADOLumenLightingHazardsReport
 
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
 	TArray<FString> WaterBodyStaticShadowNames;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	TArray<FString> GroomZeroRbfGlobalInterpCrashNames;
 
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
 	TArray<FString> FailureCodes;
@@ -1464,6 +1503,14 @@ struct AGENTDATAOPTICSEDITOR_API FADOModularSeamFixReport
 
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Seam")
 	bool bUnifiedSubsurfaceProfile = false;
+
+	/** Count of attached/actor UGroomBindingAsset objects targeting BodyMesh or FaceMesh that were automatically rebuilt after seam welding. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Seam")
+	int32 RebuiltGroomBindingCount = 0;
+
+	/** Names of attached/actor UGroomBindingAsset objects invalidated by Body/Face SkeletalMesh rebuilds during seam welding. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Seam")
+	TArray<FString> InvalidatedGroomBindingNames;
 
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Seam")
 	FString SummaryLog;
@@ -1833,6 +1880,14 @@ struct AGENTDATAOPTICSEDITOR_API FADOMeshTopologyAuditReport
 
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Topology")
 	bool bHasConstantOrCollapsedUV0 = false;
+
+	/** True when non-two-sided triangles have inverted winding (inside-out volumetric flux or opposing authored normals, invisible under D3D12 back-face culling). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Topology")
+	bool bHasInvertedSingleSidedWinding = false;
+
+	/** Count of single-sided triangles with inverted winding. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Topology")
+	int32 InvertedWindingTriCount = 0;
 
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Topology")
 	bool bNaniteEnabled = false;
@@ -3401,12 +3456,23 @@ struct AGENTDATAOPTICSEDITOR_API FADOPhysicsAssetOpticsReport
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|PhysicsAsset")
 	FString CompanionPhysicsAssetName;
 
-	/** Primary failure code (or NONE): PHYSICS_ASSET_INVALID_TARGET, PHYSICS_ASSET_MISSING, PHYSICS_ASSET_EMPTY, PHYSICS_ASSET_UNREADABLE_MESH, PHYSICS_ASSET_UNREADABLE_ANIMATION, COLLIDER_SKIN_OVERSHOOT_BULGE, COLLIDER_UNCOVERED_LIMB_GAP, COLLIDER_LONGITUDINAL_STEP_CLIFF, COLLIDER_DUPLICATE_OVERLAP, COLLIDER_MIDAIR_PROTRUSION_IN_MOTION. */
+	/** Primary failure code (or NONE): PHYSICS_ASSET_INVALID_TARGET, PHYSICS_ASSET_MISSING, PHYSICS_ASSET_EMPTY, PHYSICS_ASSET_UNREADABLE_MESH, PHYSICS_ASSET_UNREADABLE_ANIMATION, COLLIDER_TAPERED_CAPSULE_GUILLOTINE_TRUNCATION, COLLIDER_CENTER_OUTSIDE_REST_GARMENT_NORMAL_FLIP, COLLIDER_CROSS_BONE_PINCH_TRAP, COLLIDER_TRAPPED_INSIDE_GARMENT_AT_FRAME0, COLLIDER_SKIN_OVERSHOOT_BULGE, COLLIDER_UNCOVERED_LIMB_GAP, COLLIDER_LONGITUDINAL_STEP_CLIFF, COLLIDER_DUPLICATE_OVERLAP, COLLIDER_MIDAIR_PROTRUSION_IN_MOTION. */
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|PhysicsAsset")
 	FString FailureCode;
 
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|PhysicsAsset")
 	TArray<FString> FailureCodes;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|PhysicsAsset")
+	bool bUsedHardwareRhi = false;
+
+	/** True when active UMorphTarget weights/curves on TargetMeshOrComponent were applied to the evaluated skin surface. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|PhysicsAsset")
+	bool bAppliedActiveMorphTargets = false;
+
+	/** Name of OptionalGarmentMeshOrComponent when Frame-0 garment-vs-collider checks were evaluated. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|PhysicsAsset")
+	FString GarmentTargetName;
 
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|PhysicsAsset")
 	int32 EvaluatedLod = 0;
@@ -3459,6 +3525,22 @@ struct AGENTDATAOPTICSEDITOR_API FADOPhysicsAssetOpticsReport
 	/** Count of stacked duplicate or heavily overlapping (>=80% symmetric containment) primitive pairs within the PA or across Primary + Companion PA. */
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|PhysicsAsset")
 	int32 DuplicateColliderPairCount = 0;
+
+	/** Count of FKTaperedCapsuleElem primitives with 0 < Length < 1.15 * |Radius0 - Radius1| (guillotined into a flat shelf in UE 5.9 FTaperedCapsule::PhiWithNormal). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|PhysicsAsset")
+	int32 GuillotineTruncatedTaperedCapsuleCount = 0;
+
+	/** Count of collider primitives whose axis/center sits outside the rest-pose garment shell (180-deg inward Chaos Cloth push-normal flip). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|PhysicsAsset")
+	int32 CenterOutsideGarmentPrimitiveCount = 0;
+
+	/** Count of cross-bone collider pairs separated by < 2 * ClothCollisionThicknessCm where rest garment fabric sits in the opposing vise valley. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|PhysicsAsset")
+	int32 CrossBonePinchPairCount = 0;
+
+	/** Count of distal arm/hand collider primitives trapped inside a closed torso/skirt garment cone at Frame 0. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|PhysicsAsset")
+	int32 TrappedInsideGarmentPrimitiveCount = 0;
 
 	/** Maximum distance (mm) any collider surface sweeps into mid-air away from live posed skin during animation or live component pose. */
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|PhysicsAsset")
@@ -3794,7 +3876,73 @@ struct AGENTDATAOPTICSEDITOR_API FADOClothSolverOpticsReport
 	float ReflectedFlatnessRatioLow = -1.0f;
 
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothSolver")
+	bool bReflectedUseSelfCollisions = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothSolver")
+	bool bReflectedUseSelfIntersections = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothSolver")
+	bool bReflectedUseCCD = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothSolver")
+	int32 ReflectedSolverIterationCount = -1;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothSolver")
+	int32 ReflectedSolverMaxIterationCount = -1;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothSolver")
+	int32 ReflectedSolverSubdivisionCount = -1;
+
+	/** Ratio of cloth simulation vertices to mapped render section vertices (~1.0 without a low-poly sim proxy). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothSolver")
+	float SimToRenderVertexRatio = 0.0f;
+
+	/** True when TargetClothMeshOrComponent is hidden in game/editor without suspending cloth simulation. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothSolver")
+	bool bHiddenComponentSimulatingLeak = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothSolver")
 	int32 ZeroSlackDynamicTissueVertCount = 0;
+
+	/** Count of render vertices audited across FMeshToMeshVertData (ClothMappingDataLODs). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothSolver")
+	int32 AuditedMappedRenderVertexCount = 0;
+
+	/** Count of render vertices with caustic/extrapolated FMeshToMeshVertData barycentrics or NaN/extreme normal offsets (ClothingMeshUtils.cpp:1077 spike trap). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothSolver")
+	int32 CausticMappingVertexCount = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothSolver")
+	float MaxMappingBarycentricAbs = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothSolver")
+	float MaxMappingNormalDistCm = 0.0f;
+
+	/** Count of coincident split sewing-panel seam vertex pairs driven by different dynamic sim triangles that diverge > 1.5 cm. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothSolver")
+	int32 UnweldedSeamTearPairCount = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothSolver")
+	float MaxSeamMappingDriverJumpCm = 0.0f;
+
+	/** Count of isolated 0xFFFF static-pinned render vertices surrounded by dynamic cloth triangles (raycast-miss pucker holes). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothSolver")
+	int32 IsolatedStaticPinVertexCount = 0;
+
+	/** Count of render mesh edges jumping directly from 0.0 static LBS to >= 0.85 dynamic cloth weight with no transition ramp. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothSolver")
+	int32 AbruptKinematicCliffEdgeCount = 0;
+
+	/** Count of mapped render vertices whose rest position drifted > 20 mm away from their reconstructed FMeshToMeshVertData rest point. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothSolver")
+	int32 PostBindDriftVertexCount = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothSolver")
+	float MaxPostBindRestDriftMm = 0.0f;
+
+	/** Count of mapped render vertices whose FMeshToMeshVertData NormalBaryCoordsAndDist fails to negate SimTriN (ChaosClothingSimulation.cpp:822 180-deg flip). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothSolver")
+	int32 InvertedMappingNormalVertexCount = 0;
 
 	/** Peak welded outer-shell dihedral crease angle (deg) on dynamic cloth triangles. */
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothSolver")
