@@ -289,7 +289,8 @@ namespace ADO_NS
 				{
 					for (int32 b = 0; b < 3; ++b)
 					{
-						if (VA[a] == VB[b] || FVector3f::DistSquared(Pos[VA[a]], Pos[VB[b]]) <= 1.0e-6f)
+						constexpr float SeamWeldTolSq = 0.03f * 0.03f; // 0.3 mm UV/sewing-seam weld tolerance
+						if (VA[a] == VB[b] || FVector3f::DistSquared(Pos[VA[a]], Pos[VB[b]]) <= SeamWeldTolSq)
 						{
 							return true;
 						}
