@@ -573,6 +573,7 @@ namespace ADO_NS
 		USkeletalMeshComponent* PrimaryComp = nullptr;
 		USkeletalMesh* PrimaryMesh = nullptr;
 
+		UAnimInstance* ExplicitAnimInst = nullptr;
 		if (AActor* Act = Cast<AActor>(TargetActorMeshOrComponent))
 		{
 			TArray<UPrimitiveComponent*> Prims;
@@ -610,30 +611,123 @@ namespace ADO_NS
 		}
 		else if (UAnimInstance* DirectAnimInst = Cast<UAnimInstance>(TargetActorMeshOrComponent))
 		{
-			// Also support passing a UAnimInstance directly for rapid graph/pin-clobber unit inspection
-			PrimaryComp = DirectAnimInst->GetSkelMeshComponent();
+			ExplicitAnimInst = DirectAnimInst;
+			// Note: UE 5.9 UAnimInstance::GetSkelMeshComponent() calls CastChecked<USkeletalMeshComponent>(GetOuter()),
+			// which fatally asserts on unattached UAnimInstance objects; always use safe Cast<USkeletalMeshComponent>(GetOuter()).
+			PrimaryComp = Cast<USkeletalMeshComponent>(DirectAnimInst->GetOuter());
 			PrimaryMesh = PrimaryComp ? PrimaryComp->GetSkeletalMeshAsset() : nullptr;
-			TSet<const UObject*> Visited;
-			TSet<UPoseAsset*> PoseAssets;
-			if (IsValid(Config.OptionalPoseAsset)) PoseAssets.Add(Config.OptionalPoseAsset);
-			Report.bHasMainAnimInstance = true;
-			Report.MainAnimClassName = DirectAnimInst->GetClass()->GetName();
-			AuditAnimInstanceObjectRecursive(DirectAnimInst, Visited, PoseAssets, Report);
-			Report.ClobberedLinkedGraphPinCount = Report.ClobberedLinkedGraphPins.Num();
-			Report.DiscoveredPoseAssetCount = PoseAssets.Num();
-			for (UPoseAsset* PA : PoseAssets)
+			if (PrimaryComp && PrimaryMesh)
 			{
-				if (IsValid(PA)) Report.TotalCorrectivePoseCount += PA->GetNumPoses();
+				AuditedComps.Add(PrimaryComp);
 			}
-			if (Report.ClobberedLinkedGraphPinCount > 0)
+			else
 			{
-				Report.FailureCode = TEXT("ANIM_LINKED_GRAPH_CDO_ZERO_PIN_CLOBBER");
-				Report.FailureCodes.Add(Report.FailureCode);
+				// Unattached UAnimInstance with no live USkeletalMeshComponent: still audit linked-graph CDO pin clobbering AND USkeleton retarget starvation!
+				TSet<const UObject*> Visited;
+				TSet<UPoseAsset*> PoseAssets;
+				if (IsValid(Config.OptionalPoseAsset)) PoseAssets.Add(Config.OptionalPoseAsset);
+				Report.bHasMainAnimInstance = true;
+				Report.MainAnimClassName = DirectAnimInst->GetClass()->GetName();
+				AuditAnimInstanceObjectRecursive(DirectAnimInst, Visited, PoseAssets, Report);
+				Report.ClobberedLinkedGraphPinCount = Report.ClobberedLinkedGraphPins.Num();
+				Report.DiscoveredPoseAssetCount = PoseAssets.Num();
+
+				USkeleton* FallbackSkel = DirectAnimInst->CurrentSkeleton;
+				if (!FallbackSkel)
+				{
+					if (IAnimClassInterface* AnimIf = IAnimClassInterface::GetFromClass(DirectAnimInst->GetClass()))
+					{
+						FallbackSkel = AnimIf->GetTargetSkeleton();
+					}
+				}
+				TSet<FName> UnattachedTranslatingBones;
+				for (UPoseAsset* PA : PoseAssets)
+				{
+					if (!IsValid(PA)) continue;
+					const int32 NumPoses = PA->GetNumPoses();
+					Report.TotalCorrectivePoseCount += NumPoses;
+#if WITH_EDITOR
+					USkeleton* PaSkel = PA->GetSkeleton() ? PA->GetSkeleton() : FallbackSkel;
+					if (PaSkel)
+					{
+						const FReferenceSkeleton& PaRef = PaSkel->GetReferenceSkeleton();
+						const TArray<FTransform>& RefPoses = PaRef.GetRefBonePose();
+						const TArray<FName>& TrackNames = PA->GetTrackNames();
+						for (int32 p = 0; p < NumPoses; ++p)
+						{
+							TArray<FTransform> FullPose;
+							if (!PA->GetFullPose(p, FullPose)) continue;
+							const int32 Cnt = FMath::Min(TrackNames.Num(), FullPose.Num());
+							for (int32 t = 0; t < Cnt; ++t)
+							{
+								const int32 RefIdx = PaRef.FindBoneIndex(TrackNames[t]);
+								if (RefIdx != INDEX_NONE && RefPoses.IsValidIndex(RefIdx) &&
+									FVector::DistSquared(FullPose[t].GetLocation(), RefPoses[RefIdx].GetLocation()) > 0.05 * 0.05)
+								{
+									UnattachedTranslatingBones.Add(TrackNames[t]);
+								}
+							}
+						}
+					}
+#endif
+				}
+				if (FallbackSkel)
+				{
+					const FReferenceSkeleton& SkelRef = FallbackSkel->GetReferenceSkeleton();
+					for (int32 b = 0; b < SkelRef.GetNum(); ++b)
+					{
+						const FName BName = SkelRef.GetBoneName(b);
+						const FString LowB = BName.ToString().ToLower();
+						const bool bPoseTrans = UnattachedTranslatingBones.Contains(BName);
+						const bool bExplicitTrans = LowB.StartsWith(TEXT("pp_")) || LowB.Contains(TEXT("pec"));
+						if (!bPoseTrans && !bExplicitTrans) continue;
+						if (FallbackSkel->GetBoneTranslationRetargetingMode(b) == EBoneTranslationRetargetingMode::Skeleton)
+						{
+							Report.StarvedSkeletonRetargetBoneNames.AddUnique(BName.ToString());
+						}
+					}
+				}
+				Report.StarvedSkeletonRetargetBoneCount = Report.StarvedSkeletonRetargetBoneNames.Num();
+
+				if (Report.ClobberedLinkedGraphPinCount > 0)
+				{
+					Report.FailureCodes.AddUnique(TEXT("ANIM_LINKED_GRAPH_CDO_ZERO_PIN_CLOBBER"));
+					Report.FailureCode = TEXT("ANIM_LINKED_GRAPH_CDO_ZERO_PIN_CLOBBER");
+				}
+				if (Report.StarvedSkeletonRetargetBoneCount > 0)
+				{
+					Report.FailureCodes.AddUnique(TEXT("ANIM_SKELETON_RETARGET_STARVES_CORRECTIVE_TRANSLATION"));
+					if (Report.FailureCode == TEXT("NONE")) Report.FailureCode = TEXT("ANIM_SKELETON_RETARGET_STARVES_CORRECTIVE_TRANSLATION");
+				}
+				Report.bPassed = (Report.FailureCodes.Num() == 0);
+				if (!Config.OptionalDiagnosticStripPngPath.IsEmpty())
+				{
+					const int32 SafeRes = FMath::Clamp(Config.StripResolution, 192, 1024);
+					TArray<FTransform> EmptyBindCS;
+					const FReferenceSkeleton* SkelRefPtr = FallbackSkel ? &FallbackSkel->GetReferenceSkeleton() : nullptr;
+					if (SkelRefPtr) ComputeRefPoseComponentSpace(*SkelRefPtr, EmptyBindCS);
+					TSet<int32> EmptyFlags;
+					if (ComposeAnimPipelineDiagnosticStripPng(
+						Config.OptionalDiagnosticStripPngPath,
+						SafeRes,
+						SkelRefPtr,
+						EmptyBindCS,
+						EmptyBindCS,
+						EmptyFlags,
+						FVector(1, 0, 0),
+						FVector(0, 1, 0),
+						FVector(0, 0, 1),
+						Report))
+					{
+						Report.DiagnosticStripPngPath = Config.OptionalDiagnosticStripPngPath;
+					}
+				}
+				Report.SummaryLog = FString::Printf(
+					TEXT("[ADO AnimPipelineOptics] Unattached AnimInstance %s: %s (ClobberedPins=%d StarvedRetarget=%d)"),
+					*Report.MainAnimClassName, Report.bPassed ? TEXT("PASS") : *Report.FailureCode,
+					Report.ClobberedLinkedGraphPinCount, Report.StarvedSkeletonRetargetBoneCount);
+				return Report;
 			}
-			Report.bPassed = (Report.FailureCodes.Num() == 0);
-			Report.SummaryLog = FString::Printf(TEXT("[ADO AnimPipelineOptics] Direct AnimInstance %s: %s (ClobberedPins=%d)"),
-				*Report.MainAnimClassName, Report.bPassed ? TEXT("PASS") : *Report.FailureCode, Report.ClobberedLinkedGraphPinCount);
-			return Report;
 		}
 
 		if (!PrimaryMesh)
@@ -676,7 +770,12 @@ namespace ADO_NS
 
 			if (Comp)
 			{
-				if (UAnimInstance* MainInst = Comp->GetAnimInstance())
+				UAnimInstance* MainInst = Comp->GetAnimInstance();
+				if (!MainInst && Comp == PrimaryComp && IsValid(ExplicitAnimInst) && ExplicitAnimInst != Comp->PostProcessAnimInstance)
+				{
+					MainInst = ExplicitAnimInst;
+				}
+				if (MainInst)
 				{
 					Report.bHasMainAnimInstance = true;
 					if (Report.MainAnimClassName.IsEmpty())
@@ -736,6 +835,19 @@ namespace ADO_NS
 		else
 		{
 			AuditMeshAndCompGraphs(PrimaryMesh, nullptr);
+		}
+		if (IsValid(ExplicitAnimInst))
+		{
+			const UAnimInstance* PrimaryPP = PrimaryComp ? PrimaryComp->PostProcessAnimInstance.Get() : nullptr;
+			if (ExplicitAnimInst != PrimaryPP)
+			{
+				Report.bHasMainAnimInstance = true;
+				if (Report.MainAnimClassName.IsEmpty())
+				{
+					Report.MainAnimClassName = ExplicitAnimInst->GetClass()->GetName();
+				}
+			}
+			AuditAnimInstanceObjectRecursive(ExplicitAnimInst, VisitedAnimObjects, DiscoveredPoseAssets, Report);
 		}
 
 		Report.ClobberedLinkedGraphPinCount = Report.ClobberedLinkedGraphPins.Num();
@@ -822,6 +934,7 @@ namespace ADO_NS
 		const int32 ClavRIdx = FindBoneCaseInsensitive(RefSkel, { TEXT("clavicle_r"), TEXT("mixamorig:RightShoulder"), TEXT("shoulder.R") });
 		const int32 UpArmLIdx = FindBoneCaseInsensitive(RefSkel, { TEXT("upperarm_l"), TEXT("mixamorig:LeftArm"), TEXT("upper_arm.L") });
 		const int32 UpArmRIdx = FindBoneCaseInsensitive(RefSkel, { TEXT("upperarm_r"), TEXT("mixamorig:RightArm"), TEXT("upper_arm.R") });
+		const int32 ThighLIdx = FindBoneCaseInsensitive(RefSkel, { TEXT("thigh_l"), TEXT("mixamorig:LeftUpLeg"), TEXT("thigh.L") });
 
 		FVector BindUpCS(0, 0, 1);
 		FVector BindLeftCS(1, 0, 0);
@@ -875,6 +988,8 @@ namespace ADO_NS
 			}
 		}
 
+		// 3. Synthetic 110-deg Arm + 85-deg Thigh ROM Corrective Liveness Check (non-destructive, restored on exit)
+		bool bRanSyntheticRomEvaluation = false;
 		if (LiveCS.Num() == RefSkel.GetNum())
 		{
 			// 1. Limb Twist-Bone Axial Counter-Rotation Jump
@@ -1062,7 +1177,7 @@ namespace ADO_NS
 						C->FinalizeBoneTransform();
 						if (IsValid(C->PostProcessAnimInstance))
 						{
-							C->PostProcessAnimInstance->UpdateAnimation(0.016f, false);
+							C->PostProcessAnimInstance->UpdateAnimation(0.0f, false);
 						}
 						C->MarkRenderDynamicDataDirty();
 					}
@@ -1074,7 +1189,7 @@ namespace ADO_NS
 				// Drive PostProcessAnimInstance directly through UE 5.9 GetLinkedInputPoseNode()->CachedInputPose + ParallelEvaluateAnimation
 				// (RefreshBoneTransforms overwrites ComponentSpaceTransforms from AnimScriptInstance/RefPose and skips when !bEnableAnimation).
 				UAnimInstance* PPInst = PrimaryComp->PostProcessAnimInstance;
-				if (UpArmLIdx != INDEX_NONE &&
+				if ((UpArmLIdx != INDEX_NONE || ThighLIdx != INDEX_NONE) &&
 					SavedCS.Num() == RefSkel.GetNum() &&
 					IsValid(PPInst) &&
 					!PrimaryComp->GetDisablePostProcessBlueprint() &&
@@ -1085,20 +1200,24 @@ namespace ADO_NS
 					if (InputNode && ReqBones.IsValid())
 					{
 						FCompactHeapPose SavedInputPose;
+						FBlendedHeapCurve SavedInputCurve;
 						const bool bHadPrevCachedInput = (InputNode->bIsCachedInputPoseInitialized != 0) && InputNode->CachedInputPose.IsValid();
 						if (bHadPrevCachedInput)
 						{
 							SavedInputPose.CopyBonesFrom(InputNode->CachedInputPose);
+							SavedInputCurve.CopyFrom(InputNode->CachedInputCurve);
 						}
+						TWeakObjectPtr<UAnimInstance> WeakPP(PPInst);
 						ON_SCOPE_EXIT
 						{
-							if (IsValid(PPInst))
+							if (UAnimInstance* LivePP = WeakPP.Get(); IsValid(LivePP))
 							{
-								if (FAnimNode_LinkedInputPose* RestoreInput = PPInst->GetLinkedInputPoseNode())
+								if (FAnimNode_LinkedInputPose* RestoreInput = LivePP->GetLinkedInputPoseNode())
 								{
 									if (bHadPrevCachedInput && SavedInputPose.IsValid())
 									{
 										RestoreInput->CachedInputPose.CopyBonesFrom(SavedInputPose);
+										RestoreInput->CachedInputCurve.CopyFrom(SavedInputCurve);
 										RestoreInput->bIsCachedInputPoseInitialized = true;
 									}
 									else
@@ -1119,8 +1238,14 @@ namespace ADO_NS
 							}
 						};
 
-						auto EvaluatePPWithCSPose = [&](const TArray<FTransform>& InCS, TArray<FTransform>& OutEvaluatedCS) -> int32
+						TSet<FName> UnionActiveRomPoses;
+						auto EvaluatePPWithCSPose = [&](const TArray<FTransform>& InCS, TArray<FTransform>& OutEvaluatedCS)
 						{
+							UAnimInstance* LivePP = WeakPP.Get();
+							if (!IsValid(LivePP)) return;
+							FAnimNode_LinkedInputPose* LiveInput = LivePP->GetLinkedInputPoseNode();
+							if (!LiveInput) return;
+
 							TArray<FTransform> LocalAtoms;
 							BuildLocalAtomsFromCS(InCS, LocalAtoms);
 
@@ -1138,12 +1263,16 @@ namespace ADO_NS
 								}
 							}
 
-							InputNode->CachedInputPose.CopyBonesFrom(InCompact);
-							InputNode->CachedInputCurve.InitFrom(ReqBones);
-							InputNode->bIsCachedInputPoseInitialized = true;
+							LiveInput->CachedInputPose.CopyBonesFrom(InCompact);
+							LiveInput->CachedInputCurve.InitFrom(ReqBones);
+							LiveInput->bIsCachedInputPoseInitialized = true;
 
-							PPInst->UpdateAnimation(0.016f, false, UAnimInstance::EUpdateAnimationFlag::ForceParallelUpdate);
-							PPInst->PreEvaluateAnimation();
+							// UE 5.9: ForceParallelUpdate suppresses immediate proxy update inside UpdateAnimation, so call ParallelUpdateAnimation() explicitly.
+							LivePP->UpdateAnimation(0.016f, false, UAnimInstance::EUpdateAnimationFlag::ForceParallelUpdate);
+							if (!WeakPP.IsValid()) return;
+							LivePP->ParallelUpdateAnimation();
+							LivePP->PreEvaluateAnimation();
+							if (!WeakPP.IsValid()) return;
 
 							FCompactPose OutPose;
 							OutPose.SetBoneContainer(&ReqBones);
@@ -1151,14 +1280,13 @@ namespace ADO_NS
 							OutCurve.InitFrom(ReqBones);
 							UE::Anim::FHeapAttributeContainer OutAttrs;
 							FParallelEvaluationData EvalData = { OutCurve, OutPose, OutAttrs };
-							PPInst->ParallelEvaluateAnimation(false, PrimaryMesh, EvalData);
+							LivePP->ParallelEvaluateAnimation(false, PrimaryMesh, EvalData);
 
-							int32 ActiveCurvesInEval = 0;
 							for (const FName& PN : AllPoseNames)
 							{
 								if (FMath::Abs(OutCurve.Get(PN)) > 0.02f)
 								{
-									++ActiveCurvesInEval;
+									UnionActiveRomPoses.Add(PN);
 								}
 							}
 
@@ -1179,46 +1307,54 @@ namespace ADO_NS
 								const int32 P = RefSkel.GetParentIndex(b);
 								OutEvaluatedCS[b] = (P >= 0 && P < b) ? (OutLocal[b] * OutEvaluatedCS[P]) : OutLocal[b];
 							}
-							return ActiveCurvesInEval;
 						};
 
 						TArray<FTransform> BaseEvalCS;
-						MaxActiveInRom = FMath::Max(MaxActiveInRom, EvaluatePPWithCSPose(SavedCS, BaseEvalCS));
+						EvaluatePPWithCSPose(SavedCS, BaseEvalCS);
 
-						TArray<FTransform> RomInputCS = SavedCS;
-						const FVector Pivot = SavedCS[UpArmLIdx].GetLocation();
-						const FQuat RaiseRot(BindFwdCS, FMath::DegreesToRadians(110.0));
-						for (int32 b = UpArmLIdx; b < RefSkel.GetNum(); ++b)
+						auto RunSingleLimbRomPose = [&](int32 LimbRootIdx, const FVector& AxisCS, double AngleDeg)
 						{
-							if (b == UpArmLIdx || RefSkel.BoneIsChildOf(b, UpArmLIdx))
+							if (LimbRootIdx == INDEX_NONE) return;
+							TArray<FTransform> RomInputCS = SavedCS;
+							const FVector Pivot = SavedCS[LimbRootIdx].GetLocation();
+							const FQuat LimbRot(AxisCS.GetSafeNormal(), FMath::DegreesToRadians(AngleDeg));
+							for (int32 b = LimbRootIdx; b < RefSkel.GetNum(); ++b)
 							{
-								const FVector Rel = SavedCS[b].GetLocation() - Pivot;
-								RomInputCS[b].SetLocation(Pivot + RaiseRot.RotateVector(Rel));
-								RomInputCS[b].SetRotation((RaiseRot * SavedCS[b].GetRotation()).GetNormalized());
+								if (b == LimbRootIdx || RefSkel.BoneIsChildOf(b, LimbRootIdx))
+								{
+									const FVector Rel = SavedCS[b].GetLocation() - Pivot;
+									RomInputCS[b].SetLocation(Pivot + LimbRot.RotateVector(Rel));
+									RomInputCS[b].SetRotation((LimbRot * SavedCS[b].GetRotation()).GetNormalized());
+								}
 							}
-						}
-
-						TArray<FTransform> PostRomCS;
-						MaxActiveInRom = FMath::Max(MaxActiveInRom, EvaluatePPWithCSPose(RomInputCS, PostRomCS));
-						MaxActiveInRom = FMath::Max(MaxActiveInRom, CountActivePoses(PrimaryComp));
-
-						if (BaseEvalCS.Num() == RefSkel.GetNum() && PostRomCS.Num() == RefSkel.GetNum())
-						{
-							for (int32 b = 1; b < RefSkel.GetNum(); ++b)
+							TArray<FTransform> PostRomCS;
+							EvaluatePPWithCSPose(RomInputCS, PostRomCS);
+							if (BaseEvalCS.Num() == RefSkel.GetNum() && PostRomCS.Num() == RefSkel.GetNum())
 							{
-								const FName BN = RefSkel.GetBoneName(b);
-								if (!PoseAssetTranslatingBones.Contains(BN) && !IsCorrectiveHelperBoneName(BN.ToString())) continue;
-								const int32 PIdx = RefSkel.GetParentIndex(b);
-								if (PIdx < 0 || PIdx >= RefSkel.GetNum()) continue;
-								const FVector BaseLocal = BaseEvalCS[PIdx].InverseTransformPosition(BaseEvalCS[b].GetLocation());
-								const FVector RomLocal = PostRomCS[PIdx].InverseTransformPosition(PostRomCS[b].GetLocation());
-								const float DispMm = static_cast<float>(FVector::Dist(BaseLocal, RomLocal) * 10.0);
-								const float RotDeg = FMath::RadiansToDegrees(
-									(BaseEvalCS[PIdx].GetRotation().Inverse() * BaseEvalCS[b].GetRotation()).AngularDistance(
-									 PostRomCS[PIdx].GetRotation().Inverse() * PostRomCS[b].GetRotation()));
-								MaxHelperDispMm = FMath::Max3(MaxHelperDispMm, DispMm, RotDeg * 0.1f);
+								for (int32 b = 1; b < RefSkel.GetNum(); ++b)
+								{
+									const FName BN = RefSkel.GetBoneName(b);
+									if (!PoseAssetTranslatingBones.Contains(BN) && !IsCorrectiveHelperBoneName(BN.ToString())) continue;
+									const int32 PIdx = RefSkel.GetParentIndex(b);
+									if (PIdx < 0 || PIdx >= RefSkel.GetNum()) continue;
+									const FVector BaseLocal = BaseEvalCS[PIdx].InverseTransformPosition(BaseEvalCS[b].GetLocation());
+									const FVector RomLocal = PostRomCS[PIdx].InverseTransformPosition(PostRomCS[b].GetLocation());
+									const float DispMm = static_cast<float>(FVector::Dist(BaseLocal, RomLocal) * 10.0);
+									const float RotDeg = FMath::RadiansToDegrees(
+										(BaseEvalCS[PIdx].GetRotation().Inverse() * BaseEvalCS[b].GetRotation()).AngularDistance(
+										 PostRomCS[PIdx].GetRotation().Inverse() * PostRomCS[b].GetRotation()));
+									MaxHelperDispMm = FMath::Max3(MaxHelperDispMm, DispMm, RotDeg * 0.1f);
+								}
 							}
-						}
+						};
+
+						// Test both upper-limb abduction/elevation (110 deg) and lower-limb hip flexion (+-85 deg)
+						// so shoulder-, pectoral-, hip-, and glute-driven PoseAssets/RBF solvers are all exercised.
+						RunSingleLimbRomPose(UpArmLIdx, BindFwdCS, 110.0);
+						RunSingleLimbRomPose(ThighLIdx, BindLeftCS, 85.0);
+						RunSingleLimbRomPose(ThighLIdx, BindLeftCS, -85.0);
+						bRanSyntheticRomEvaluation = true;
+						MaxActiveInRom = FMath::Max3(MaxActiveInRom, UnionActiveRomPoses.Num(), CountActivePoses(PrimaryComp));
 					}
 				}
 
@@ -1250,11 +1386,12 @@ namespace ADO_NS
 			AddFailure(TEXT("ANIM_SKELETON_RETARGET_STARVES_CORRECTIVE_TRANSLATION"));
 		}
 		if (Config.bRunSyntheticRomSweep &&
+			bRanSyntheticRomEvaluation &&
 			PrimaryComp != nullptr &&
 			!PrimaryComp->LeaderPoseComponent.IsValid() &&
 			Report.TotalCorrectivePoseCount > 0 &&
 			Report.bPostProcessInstanceActive &&
-			UpArmLIdx != INDEX_NONE &&
+			(UpArmLIdx != INDEX_NONE || ThighLIdx != INDEX_NONE) &&
 			Report.ActiveCorrectivePoseCountInRom == 0 &&
 			Report.MaxCorrectiveRomDisplacementMm < 0.25f)
 		{

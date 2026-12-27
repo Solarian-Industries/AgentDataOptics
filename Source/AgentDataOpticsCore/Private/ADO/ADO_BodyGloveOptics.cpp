@@ -658,13 +658,29 @@ namespace ADO_NS
 		UPrimitiveComponent* GarmentPrim = OptionalGarmentMeshOrComponent
 			? ResolveToPrim(OptionalGarmentMeshOrComponent, bGarmentTemp, /*bPreferOuterGarmentOnActor=*/true)
 			: (Cast<AActor>(BodyMeshOrComponent) ? ResolveToPrim(BodyMeshOrComponent, bGarmentTemp, /*bPreferOuterGarmentOnActor=*/true) : nullptr);
-		UPrimitiveComponent* OverrideBPrim = ResolveToPrim(OptionalStateBGarmentOverride, bOverrideBTemp, /*bPreferOuterGarmentOnActor=*/true);
+		UPrimitiveComponent* OverrideBPrim = OptionalStateBGarmentOverride
+			? ResolveToPrim(OptionalStateBGarmentOverride, bOverrideBTemp, /*bPreferOuterGarmentOnActor=*/true)
+			: nullptr;
 
 		if (!BodyPrim)
 		{
 			Report.FailureCode = TEXT("CONFORM_INVALID_INPUT");
 			Report.FailureCodes.Add(Report.FailureCode);
 			Report.SummaryLog = TEXT("[ADO BodyGloveOptics] Could not resolve BodyMeshOrComponent to a mesh primitive.");
+			return Report;
+		}
+		if (OptionalGarmentMeshOrComponent != nullptr && !GarmentPrim)
+		{
+			Report.FailureCode = TEXT("CONFORM_INVALID_INPUT");
+			Report.FailureCodes.Add(Report.FailureCode);
+			Report.SummaryLog = TEXT("[ADO BodyGloveOptics] Could not resolve OptionalGarmentMeshOrComponent to a mesh primitive.");
+			return Report;
+		}
+		if (OptionalStateBGarmentOverride != nullptr && !OverrideBPrim)
+		{
+			Report.FailureCode = TEXT("CONFORM_INVALID_INPUT");
+			Report.FailureCodes.Add(Report.FailureCode);
+			Report.SummaryLog = TEXT("[ADO BodyGloveOptics] Could not resolve OptionalStateBGarmentOverride to a mesh primitive.");
 			return Report;
 		}
 		if (GarmentPrim == BodyPrim)
@@ -774,6 +790,13 @@ namespace ADO_NS
 			Report.SummaryLog = TEXT("[ADO BodyGloveOptics] Failed to read State-A geometry.");
 			return Report;
 		}
+		if (GarmentPrim && (!PtrGarmA || PtrGarmA->WorldPositions.Num() < 3 || PtrGarmA->Indices.Num() < 3))
+		{
+			Report.FailureCode = TEXT("CONFORM_INVALID_INPUT");
+			Report.FailureCodes.Add(Report.FailureCode);
+			Report.SummaryLog = TEXT("[ADO BodyGloveOptics] Failed to read State-A geometry for OptionalGarmentMeshOrComponent.");
+			return Report;
+		}
 		FActualGpuMeshReadbackData BodyGeomA = *PtrBodyA;
 		FActualGpuMeshReadbackData GarmentGeomA = PtrGarmA ? *PtrGarmA : BodyGeomA;
 
@@ -808,15 +831,20 @@ namespace ADO_NS
 		{
 			TArray<UPrimitiveComponent*> OvList = { OverrideBPrim };
 			Session.PrepareFrameForComponents(OvList);
-			if (const FActualGpuMeshReadbackData* POv = Session.GetOrReadGeometry(OverrideBPrim))
+			const FActualGpuMeshReadbackData* POv = Session.GetOrReadGeometry(OverrideBPrim);
+			if (!POv || POv->WorldPositions.Num() < 3 || POv->Indices.Num() < 3)
 			{
-				GarmentGeomB = *POv;
-				StateBEvalPrim = OverrideBPrim;
-				if (!GarmentPrim)
-				{
-					// Single-mesh StateA vs OverrideB comparison unless distinct GarmentPrim was also supplied
-					GarmentGeomA = BodyGeomA;
-				}
+				Report.FailureCode = TEXT("CONFORM_INVALID_INPUT");
+				Report.FailureCodes.Add(Report.FailureCode);
+				Report.SummaryLog = TEXT("[ADO BodyGloveOptics] OptionalStateBGarmentOverride geometry readback failed or returned an empty mesh.");
+				return Report;
+			}
+			GarmentGeomB = *POv;
+			StateBEvalPrim = OverrideBPrim;
+			if (!GarmentPrim)
+			{
+				// Single-mesh StateA vs OverrideB comparison unless distinct GarmentPrim was also supplied
+				GarmentGeomA = BodyGeomA;
 			}
 		}
 
@@ -844,6 +872,7 @@ namespace ADO_NS
 		// Measure peak State A -> State B displacement to auto-locate apex (or refine within ROI)
 		double BestNormalDispCm = 0.0;
 		int32 BestDispVert = INDEX_NONE;
+		bool bBestDispFromBody = false;
 		if (BodyGeomA.WorldPositions.Num() == BodyGeomB.WorldPositions.Num())
 		{
 			for (int32 v = 0; v < BodyGeomB.WorldPositions.Num(); ++v)
@@ -859,6 +888,7 @@ namespace ADO_NS
 				{
 					BestNormalDispCm = OutDisp;
 					BestDispVert = v;
+					bBestDispFromBody = true;
 				}
 			}
 		}
@@ -877,6 +907,7 @@ namespace ADO_NS
 				{
 					BestNormalDispCm = OutDisp;
 					BestDispVert = v;
+					bBestDispFromBody = false;
 				}
 			}
 		}
@@ -884,12 +915,20 @@ namespace ADO_NS
 		FVector ApexNormal = FVector::ZeroVector;
 		if (BestDispVert != INDEX_NONE && BestNormalDispCm >= 0.02)
 		{
-			const bool bFromBody = BodyGeomB.WorldPositions.IsValidIndex(BestDispVert) &&
-				(!bHasExplicitSeed || FVector::DistSquared(BodyGeomB.WorldPositions[BestDispVert], SeedFocus) <= RoiRadiusCm * RoiRadiusCm);
-			Report.EvaluatedApexWorld = bFromBody ? BodyGeomB.WorldPositions[BestDispVert] : SurfB.WorldPositions[BestDispVert];
-			ApexNormal = (bFromBody && BodyGeomA.WorldNormals.IsValidIndex(BestDispVert))
-				? BodyGeomA.WorldNormals[BestDispVert].GetSafeNormal()
-				: (SurfB.WorldNormals.IsValidIndex(BestDispVert) ? SurfB.WorldNormals[BestDispVert].GetSafeNormal() : FVector::ZeroVector);
+			if (bBestDispFromBody && BodyGeomB.WorldPositions.IsValidIndex(BestDispVert))
+			{
+				Report.EvaluatedApexWorld = BodyGeomB.WorldPositions[BestDispVert];
+				ApexNormal = BodyGeomA.WorldNormals.IsValidIndex(BestDispVert)
+					? BodyGeomA.WorldNormals[BestDispVert].GetSafeNormal()
+					: (BodyGeomB.WorldNormals.IsValidIndex(BestDispVert) ? BodyGeomB.WorldNormals[BestDispVert].GetSafeNormal() : FVector::ZeroVector);
+			}
+			else if (SurfB.WorldPositions.IsValidIndex(BestDispVert))
+			{
+				Report.EvaluatedApexWorld = SurfB.WorldPositions[BestDispVert];
+				ApexNormal = SurfA.WorldNormals.IsValidIndex(BestDispVert)
+					? SurfA.WorldNormals[BestDispVert].GetSafeNormal()
+					: (SurfB.WorldNormals.IsValidIndex(BestDispVert) ? SurfB.WorldNormals[BestDispVert].GetSafeNormal() : FVector::ZeroVector);
+			}
 			Report.StateBApexReliefGainMm = static_cast<float>(BestNormalDispCm * 10.0);
 		}
 		else
