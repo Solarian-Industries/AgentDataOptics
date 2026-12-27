@@ -13,6 +13,7 @@
 #include "Components/PrimitiveComponent.h"
 #include "Components/SkeletalMeshComponent.h"
 #include "Components/SkinnedMeshComponent.h"
+#include "Components/SplineMeshComponent.h"
 #include "Components/StaticMeshComponent.h"
 #include "Dom/JsonObject.h"
 #include "Engine/SkeletalMesh.h"
@@ -337,6 +338,35 @@ namespace ADO_NS
 						Out.bValid = (Out.Positions.Num() >= 3 && Out.Indices.Num() >= 3);
 						return Out;
 					}
+					// Honor USplineMeshComponent spline deformation at RequestedLod (matching UE 5.9 SplineMeshComponent.cpp:852-875)
+					if (const USplineMeshComponent* SplineComp = Cast<USplineMeshComponent>(SMComp))
+					{
+						FExtractedGarmentSurface SplineSurf = ExtractGarmentSurface(SM, RequestedLod);
+						if (!SplineSurf.bValid || SplineSurf.Positions.Num() < 3 || SplineSurf.Indices.Num() < 3)
+						{
+							return Out;
+						}
+						const ESplineMeshAxis::Type FwdAxis = SplineComp->GetForwardAxis();
+						FVector3f AxisMask(1.0f, 1.0f, 1.0f);
+						USplineMeshComponent::GetAxisValueRef(AxisMask, FwdAxis) = 0.0f;
+						for (int32 v = 0; v < SplineSurf.Positions.Num(); ++v)
+						{
+							if (SplineSurf.Positions[v].ContainsNaN()) continue;
+							const float AxisVal = USplineMeshComponent::GetAxisValueRef(SplineSurf.Positions[v], FwdAxis);
+							const FTransform SliceXf = SplineComp->CalcSliceTransform(AxisVal);
+							const FVector DeformedP = SliceXf.TransformPosition(FVector(SplineSurf.Positions[v] * AxisMask));
+							if (!DeformedP.ContainsNaN())
+							{
+								SplineSurf.Positions[v] = FVector3f(DeformedP);
+							}
+							// Recompute exact smooth normals from spline-deformed triangles in EnsureVertexNormals()
+							if (SplineSurf.VertexNormals.IsValidIndex(v))
+							{
+								SplineSurf.VertexNormals[v] = FVector3f::ZeroVector;
+							}
+						}
+						return SplineSurf;
+					}
 					return ExtractGarmentSurface(SM, RequestedLod);
 				}
 
@@ -349,6 +379,7 @@ namespace ADO_NS
 				bool bOrigOverrideMinLod = false;
 				int32 OrigMinLodModel = 0;
 				bool bTemporarilyForcedLod = false;
+				FScopedIntCVarOverrides ScopedSkelForceLod(false);
 				if (SkinnedComp)
 				{
 					if (const USkinnedAsset* Asset = SkinnedComp->GetSkinnedAsset())
@@ -369,6 +400,9 @@ namespace ADO_NS
 					bOrigOverrideMinLod = SkinnedComp->bOverrideMinLod;
 					OrigMinLodModel = SkinnedComp->MinLodModel;
 					const int32 DesiredForcedLod = SafeRequestedSkinnedLod + 1;
+					// Clear any global r.SkeletalMeshForceLOD override (UE 5.9 SkinnedMeshComponent.cpp:110,4672: default -1)
+					// so SkinnedComp->GetForcedLOD() genuinely honors ForcedLodModel == DesiredForcedLod!
+					ScopedSkelForceLod.OverrideIntIfNotEqual(TEXT("r.SkeletalMeshForceLOD"), -1);
 					bTemporarilyForcedLod = (OrigRawForcedLod != DesiredForcedLod) || (OrigPredictedLod != SafeRequestedSkinnedLod);
 					if (bTemporarilyForcedLod)
 					{
@@ -432,8 +466,15 @@ namespace ADO_NS
 				}
 				if (!bGotReadback && WeakPrim.IsValid())
 				{
-					bGotReadback = ExtractActualWorldGeometryForPrimitive(WeakPrim.Get(), Readback) &&
-						Readback.WorldPositions.Num() >= 3 && Readback.Indices.Num() >= 3;
+					FActualGpuMeshReadbackData CpuReadback;
+					if (ExtractActualWorldGeometryForPrimitive(WeakPrim.Get(), CpuReadback) &&
+						CpuReadback.WorldPositions.Num() >= 3 &&
+						CpuReadback.Indices.Num() >= 3 &&
+						(SkinnedComp == nullptr || CpuReadback.ActiveLOD == SafeRequestedSkinnedLod))
+					{
+						Readback = MoveTemp(CpuReadback);
+						bGotReadback = true;
+					}
 				}
 				if (bGotReadback && WeakPrim.IsValid())
 				{

@@ -51,6 +51,7 @@
 #include "Components/SkyLightComponent.h"
 #include "Components/SphereComponent.h"
 #include "Components/SplineComponent.h"
+#include "Components/SplineMeshComponent.h"
 #include "Components/SpotLightComponent.h"
 #include "Components/StaticMeshComponent.h"
 #include "Dom/JsonObject.h"
@@ -9967,6 +9968,29 @@ bool FADOSilhouetteAndTrimFidelityTest::RunTest(const FString& Parameters)
 		TestFalse(FString::Printf(TEXT("Case 7b (UStaticMeshComponent ActiveLOD=1 shelf): fails (%s)"), *Lod1Rep.SummaryLog), Lod1Rep.bPassed);
 		TestEqual(TEXT("Case 7b: EvaluatedLod == 1"), Lod1Rep.EvaluatedLod, 1);
 		TestTrue(TEXT("Case 7b: LOD1 detects SILHOUETTE_SLOPE_REVERSAL_SHELF"), Lod1Rep.FailureCodes.Contains(TEXT("SILHOUETTE_SLOPE_REVERSAL_SHELF")));
+
+		// Case 7c: USplineMeshComponent spline deformation (pinching top EndScale X to 0.35x) is evaluated rather than
+		// falling back to undeformed StaticMesh geometry -> detects TRIM_OPENING_WIDTH_DRIFT_OR_CROSSOVER vs CleanRefGarment!
+		TStrongObjectPtr<USplineMeshComponent> SplineComp(NewObject<USplineMeshComponent>(
+			GetTransientPackage(),
+			MakeUniqueObjectName(GetTransientPackage(), USplineMeshComponent::StaticClass(), TEXT("ADO_Sil_SplineComp")),
+			RF_Transient));
+		SplineComp->SetStaticMesh(CleanRefGarment.Get());
+		const FBox RefBox = CleanRefGarment->GetBoundingBox();
+		const double RefH = FMath::Max(RefBox.Max.Z - RefBox.Min.Z, 10.0);
+		SplineComp->SetForwardAxis(ESplineMeshAxis::Z, false);
+		SplineComp->SetSplineUpDir(FVector(0.0, 1.0, 0.0), false);
+		SplineComp->SetStartAndEnd(
+			FVector(0.0, 0.0, RefBox.Min.Z), FVector(0.0, 0.0, RefH),
+			FVector(0.0, 0.0, RefBox.Max.Z), FVector(0.0, 0.0, RefH), false);
+		SplineComp->SetStartScale(FVector2D(1.0, 1.0), false);
+		SplineComp->SetEndScale(FVector2D(0.35, 1.0), false);
+		const FADOSilhouetteAndTrimReport SplineRep = Sub->AuditSilhouetteAndTrimFidelity(SplineComp.Get(), CleanRefGarment.Get(), 0);
+		TestFalse(FString::Printf(TEXT("Case 7c (USplineMeshComponent 0.35x top pinch): fails (%s)"), *SplineRep.SummaryLog), SplineRep.bPassed);
+		TestTrue(TEXT("Case 7c: spline-deformed neckline drift triggers TRIM_OPENING_WIDTH_DRIFT_OR_CROSSOVER"),
+			SplineRep.FailureCodes.Contains(TEXT("TRIM_OPENING_WIDTH_DRIFT_OR_CROSSOVER")));
+		TestTrue(FString::Printf(TEXT("Case 7c: NecklineWidthDriftRatio >= 0.45 (actual %.2f)"), SplineRep.NecklineWidthDriftRatio),
+			SplineRep.NecklineWidthDriftRatio >= 0.45f);
 	}
 
 	return true;
