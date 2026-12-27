@@ -1759,6 +1759,7 @@ namespace ADO_NS
 										TBitArray<> ClothRenderVertMask;
 										TBitArray<> ExactMappingKnownMask;
 										TBitArray<> ExactMappingDynOuterMask;
+										TMap<int32, int32> RenderSectionBoundClothLod;
 										bool bHasClothRenderSections = false;
 										for (const FSkelMeshRenderSection& Sec : ClothLodRD.RenderSections)
 										{
@@ -1780,6 +1781,11 @@ namespace ADO_NS
 												const UClothingAssetCommon* SecAsset = MeshClothes.IsValidIndex(RawSecAssetIdx)
 													? Cast<UClothingAssetCommon>(MeshClothes[RawSecAssetIdx].Get())
 													: nullptr;
+
+												if (Sec.ClothingData.IsValid() && SecAsset && SecAsset->LodData.IsValidIndex(Sec.ClothingData.AssetLodIndex))
+												{
+													RenderSectionBoundClothLod.Add(RawSecAssetIdx, Sec.ClothingData.AssetLodIndex);
+												}
 
 												if (Sec.ClothingData.IsValid() && Sec.ClothMappingDataLODs.Num() > 0)
 												{
@@ -1899,12 +1905,16 @@ namespace ADO_NS
 										}
 
 										// Select sim geometry matching ClothLiveData.ActiveLOD for SimTriGrid fallback
-										// (reuses Combined* directly whenever every asset's bound cloth LOD matches Combined*!).
-										// UE 5.9 ClothingAsset.cpp:718-724,827: when Asset->LodMap is non-empty, entries of INDEX_NONE
-										// or render LODs beyond LodMap.Num()-1 mean cloth is deliberately disabled at that distance LOD.
-										auto ResolveRenderClothLod = [](const UClothingAssetCommon* InAsset, int32 InMeshLod) -> int32
+										// (preferring the section's explicit ClothingData.AssetLodIndex so ExactMapping and SimTriGrid
+										// always classify against the identical cloth LOD, then Asset->LodMap honoring INDEX_NONE
+										// / out-of-range as cloth-disabled distance LODs per UE 5.9 ClothingAsset.cpp:718-724,827).
+										auto ResolveRenderClothLod = [&](int32 InRawAssetIdx, const UClothingAssetCommon* InAsset, int32 InMeshLod) -> int32
 										{
 											if (!InAsset || InAsset->LodData.Num() == 0) return INDEX_NONE;
+											if (const int32* BoundLod = RenderSectionBoundClothLod.Find(InRawAssetIdx))
+											{
+												if (InAsset->LodData.IsValidIndex(*BoundLod)) return *BoundLod;
+											}
 											if (InAsset->LodMap.Num() > 0)
 											{
 												if (InAsset->LodMap.IsValidIndex(InMeshLod))
@@ -1930,7 +1940,7 @@ namespace ADO_NS
 											bool bAnyAssetDiffers = false;
 											for (const TPair<int32, UClothingAssetCommon*>& AP : CommonAssets)
 											{
-												const int32 RenderClothLodIdx = ResolveRenderClothLod(AP.Value, ClothLiveData.ActiveLOD);
+												const int32 RenderClothLodIdx = ResolveRenderClothLod(AP.Key, AP.Value, ClothLiveData.ActiveLOD);
 												const FCombinedAssetRange* Range = RawAssetToCombinedRange.Find(AP.Key);
 												if (!Range || Range->ClothLodIdx != RenderClothLodIdx) { bAnyAssetDiffers = true; break; }
 											}
@@ -1939,7 +1949,7 @@ namespace ADO_NS
 												for (const TPair<int32, UClothingAssetCommon*>& AP : CommonAssets)
 												{
 													const UClothingAssetCommon* Asset = AP.Value;
-													const int32 RenderClothLodIdx = ResolveRenderClothLod(Asset, ClothLiveData.ActiveLOD);
+													const int32 RenderClothLodIdx = ResolveRenderClothLod(AP.Key, Asset, ClothLiveData.ActiveLOD);
 													if (RenderClothLodIdx == INDEX_NONE || !Asset->LodData.IsValidIndex(RenderClothLodIdx)) continue;
 													const FClothPhysicalMeshData& LodPhys = Asset->LodData[RenderClothLodIdx].PhysicalMeshData;
 													const int32 NumLodV = LodPhys.Vertices.Num();
@@ -2170,6 +2180,12 @@ namespace ADO_NS
 														W1 * (GridSimInner[MTri.I1] ? 1.0 : 0.0) +
 														W2 * (GridSimInner[MTri.I2] ? 1.0 : 0.0);
 													if (DynW < 0.5 || InnerW >= 0.5) continue;
+												}
+												else
+												{
+													// Fail closed: never accept an unclassified render vertex when neither ExactMapping
+													// nor SimTriGrid is available (e.g., cloth disabled at this distance LOD or malformed mapping).
+													continue;
 												}
 
 												FallbackClothRest[cv] = RestP;
