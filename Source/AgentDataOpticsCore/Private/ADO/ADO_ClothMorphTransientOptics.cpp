@@ -277,12 +277,15 @@ namespace ADO_NS
 				return true;
 			}
 
-			// Ray-triangle intersection along Origin + s * Dir (s in [-MaxBack, MaxFwd]).
-			// - When bRequireExpandingMorphTri is true (with matching OptionalBasePos), considers ONLY triangles whose own
-			//   material point actually expanded outward along UnitDir by >= MinMorphAdvanceCm (eliminating 100% of unmorphed
-			//   cross-limb hits at any distance without arbitrary BaseCP/BaseProj distance cutoffs) and picks max SParam.
-			// - When bPreferNearestPositive is true (for static non-expanding skin contact preview), picks the nearest forward
-			//   hit (smallest SParam >= 0) so embedded particles seat onto adjacent skin without jumping across air to limbs.
+			// Ray-triangle intersection along Origin + s * UnitDir (s in [-MaxBackCm, MaxFwdCm]).
+			// - When bPreferNearestPositive is true (static non-expanding skin contact preview), returns the nearest forward
+			//   outward exit (smallest SParam > 0), stopping early if the ray crosses open air (> AirGapBarrierCm) into an
+			//   inward-facing limb entry before any outward exit.
+			// - When bStopAtForwardOpenAirBarrier is true (body skin tracing), computes exact enclosing solid winding depth
+			//   at Origin via the minimum forward Dyck-path prefix sum and stops as soon as the ray is in free space
+			//   (InsideDepth == 0) and encounters an inward-facing entry of another limb beyond AirGapBarrierCm — preventing
+			//   cross-limb jumps even when distant limbs also morphed, while preserving local tangential slide, rotation,
+			//   ptosis droop, and overlapping body sub-volumes without spatial cutoffs.
 			bool TraceOutwardSurfaceAlongRay(
 				const TArray<FVector3f>& Pos,
 				const FVector& Origin,
@@ -291,13 +294,13 @@ namespace ADO_NS
 				double MaxFwdCm,
 				double& OutHitProjCm,
 				FVector& OutHitPoint,
+				double AirGapBarrierCm = 0.20,
+				bool bStopAtForwardOpenAirBarrier = false,
+				bool bPreferNearestPositive = false,
 				const TArray<FVector3f>* OptionalBasePos = nullptr,
-				bool bRequireExpandingMorphTri = false,
-				double MinMorphAdvanceCm = 0.35,
-				double* OutHitMorphAdvanceCm = nullptr,
-				bool bPreferNearestPositive = false) const
+				FVector* OutHitBasePoint = nullptr) const
 			{
-				if (OutHitMorphAdvanceCm) *OutHitMorphAdvanceCm = 0.0;
+				if (OutHitBasePoint) *OutHitBasePoint = FVector::ZeroVector;
 				if (Tris.Num() == 0 || UnitDir.IsNearlyZero()) return false;
 				const bool bHasBaseCorresp = (OptionalBasePos != nullptr && OptionalBasePos->Num() == Pos.Num());
 				FBox SweepBox(ForceInit);
@@ -309,9 +312,16 @@ namespace ADO_NS
 				const FIntVector CMax = ToCell(SweepBox.Max);
 				if ((CMax.X - CMin.X) > 24 || (CMax.Y - CMin.Y) > 24 || (CMax.Z - CMin.Z) > 24) return false;
 
-				bool bHitAny = false;
-				double BestS = bPreferNearestPositive ? DBL_MAX : -DBL_MAX;
-				double BestMorphAdv = 0.0;
+				struct FRaySlabHit
+				{
+					double SParam = 0.0;
+					double FacingDot = 0.0;
+					int32 TriIdx = INDEX_NONE;
+					FVector BasePt = FVector::ZeroVector;
+					bool bHasBase = false;
+					bool bStrictInterior = true;
+				};
+				TArray<FRaySlabHit, TInlineAllocator<16>> Hits;
 				TSet<int32> TestedTris;
 				for (int32 cz = CMin.Z; cz <= CMax.Z; ++cz)
 				{
@@ -328,7 +338,16 @@ namespace ADO_NS
 								if (bAlready) continue;
 
 								const FTriEntry& T = Tris[TIdx];
-								if (FVector::DotProduct(T.OutwardNormal, UnitDir) < 0.15) continue;
+								const double FacingDot = FVector::DotProduct(T.OutwardNormal, UnitDir);
+								if (!bStopAtForwardOpenAirBarrier && !bPreferNearestPositive && FacingDot < 0.15)
+								{
+									continue;
+								}
+								// Symmetric +-1e-4 grazing floor so every entered closed volume pairs 1:1 with its exit in winding depth
+								if (FMath::Abs(FacingDot) <= 1.0e-4)
+								{
+									continue;
+								}
 
 								const FVector V0(Pos[T.I0]), V1(Pos[T.I1]), V2(Pos[T.I2]);
 								const FVector E1 = V1 - V0;
@@ -339,50 +358,193 @@ namespace ADO_NS
 								const double InvDet = 1.0 / Det;
 								const FVector SVec = Origin - V0;
 								const double U = InvDet * FVector::DotProduct(SVec, H);
-								if (U < -1.0e-4 || U > 1.0001) continue;
+								if (U < -1.0e-6 || U > 1.000001) continue;
 								const FVector Q = FVector::CrossProduct(SVec, E1);
 								const double V = InvDet * FVector::DotProduct(UnitDir, Q);
-								if (V < -1.0e-4 || (U + V) > 1.0001) continue;
+								if (V < -1.0e-6 || (U + V) > 1.000001) continue;
 
 								const double SParam = InvDet * FVector::DotProduct(E2, Q);
 								if (SParam < -MaxBackCm || SParam > MaxFwdCm) continue;
 								if (bPreferNearestPositive && SParam <= 0.0) continue;
 
-								double TriMorphAdv = 0.0;
+								const bool bStrictInterior = (U >= 0.0 && V >= 0.0 && (U + V) <= 1.0);
+								FVector InterpBase = FVector::ZeroVector;
+								bool bValidBase = false;
 								if (bHasBaseCorresp)
 								{
 									const double W0 = 1.0 - U - V;
-									const FVector BasePt =
+									InterpBase =
 										FVector((*OptionalBasePos)[T.I0]) * W0 +
 										FVector((*OptionalBasePos)[T.I1]) * U +
 										FVector((*OptionalBasePos)[T.I2]) * V;
-									if (BasePt.ContainsNaN()) continue;
-									const FVector HitCand = Origin + UnitDir * SParam;
-									TriMorphAdv = FVector::DotProduct(HitCand - BasePt, UnitDir);
-									if (bRequireExpandingMorphTri && TriMorphAdv < MinMorphAdvanceCm)
-									{
-										continue;
-									}
+									bValidBase = !InterpBase.ContainsNaN();
 								}
 
-								const bool bBetter = !bHitAny || (bPreferNearestPositive ? (SParam < BestS) : (SParam > BestS));
-								if (bBetter)
-								{
-									BestS = SParam;
-									BestMorphAdv = TriMorphAdv;
-									OutHitPoint = Origin + UnitDir * SParam;
-									bHitAny = true;
-								}
+								Hits.Add({ SParam, FacingDot, TIdx, InterpBase, bValidBase, bStrictInterior });
 							}
 						}
 					}
 				}
-				if (bHitAny)
+				if (Hits.Num() == 0) return false;
+
+				Hits.Sort([](const FRaySlabHit& A, const FRaySlabHit& B)
 				{
-					OutHitProjCm = BestS;
-					if (OutHitMorphAdvanceCm) *OutHitMorphAdvanceCm = BestMorphAdv;
+					if (A.SParam != B.SParam)
+					{
+						return A.SParam < B.SParam;
+					}
+					return A.TriIdx < B.TriIdx;
+				});
+
+				// 2.0 mm default shell-seam merge floor: bridges coincident modular body/overlay shells while stopping across
+				// narrow (>= 2.5 mm) open-air axillary and inter-thigh gaps.
+				const double AirBarrierCm = FMath::Max(0.15, AirGapBarrierCm);
+
+				if (!bStopAtForwardOpenAirBarrier && !bPreferNearestPositive)
+				{
+					for (int32 i = Hits.Num() - 1; i >= 0; --i)
+					{
+						if (Hits[i].FacingDot >= 0.15)
+						{
+							OutHitProjCm = Hits[i].SParam;
+							OutHitPoint = Origin + UnitDir * Hits[i].SParam;
+							if (OutHitBasePoint && Hits[i].bHasBase) *OutHitBasePoint = Hits[i].BasePt;
+							return true;
+						}
+					}
+					return false;
 				}
-				return bHitAny;
+
+				// Deduplicate shared-edge/vertex same-sign crossings within 0.01 cm (0.1 mm) keeping stronger normal alignment,
+				// and cancel opposite-sign exterior-padded silhouette-edge pairs so winding depth never drifts on grazing edges.
+				TArray<FRaySlabHit, TInlineAllocator<16>> MergedHits;
+				for (const FRaySlabHit& Raw : Hits)
+				{
+					const bool bRawExit = (Raw.FacingDot > 0.0);
+					if (MergedHits.Num() > 0)
+					{
+						FRaySlabHit& Prev = MergedHits.Last();
+						const bool bPrevExit = (Prev.FacingDot > 0.0);
+						if ((Raw.SParam - Prev.SParam) <= 0.01)
+						{
+							if (bRawExit == bPrevExit)
+							{
+								if (bRawExit ? (Raw.FacingDot > Prev.FacingDot) : (Raw.FacingDot < Prev.FacingDot))
+								{
+									Prev = Raw;
+								}
+								continue;
+							}
+							if (!Prev.bStrictInterior || !Raw.bStrictInterior)
+							{
+								MergedHits.Pop(EAllowShrinking::No);
+								continue;
+							}
+						}
+					}
+					MergedHits.Add(Raw);
+				}
+				if (MergedHits.Num() == 0) return false;
+
+				// Exact enclosing solid winding depth at Origin (s = 0) via minimum forward Dyck-path prefix sum:
+				// immune to MaxBackCm truncation behind Origin and immune to trailing unclosed entries near MaxFwdCm.
+				int32 FwdPrefix = 0;
+				int32 MinFwdPrefix = 0;
+				const FRaySlabHit* LastBackHit = nullptr;
+				const FRaySlabHit* FirstFwdHit = nullptr;
+				for (const FRaySlabHit& Hit : MergedHits)
+				{
+					if (Hit.SParam <= 0.0)
+					{
+						LastBackHit = &Hit;
+						continue;
+					}
+					if (!FirstFwdHit)
+					{
+						FirstFwdHit = &Hit;
+					}
+					FwdPrefix += (Hit.FacingDot < 0.0) ? 1 : -1;
+					MinFwdPrefix = FMath::Min(MinFwdPrefix, FwdPrefix);
+				}
+				int32 InsideDepth = -MinFwdPrefix;
+				// If Origin sits between a local exit at s <= 0 and a forward limb entry across open air (> AirBarrierCm),
+				// clamp InsideDepth = 0 so unclosed single-sided submeshes on distant limbs (e.g. open fingernails) cannot leak depth.
+				if (LastBackHit && LastBackHit->FacingDot > 0.0 &&
+					FirstFwdHit && FirstFwdHit->FacingDot < 0.0 &&
+					FirstFwdHit->SParam > AirBarrierCm &&
+					(FirstFwdHit->SParam - LastBackHit->SParam) > AirBarrierCm)
+				{
+					InsideDepth = 0;
+				}
+
+				if (bPreferNearestPositive)
+				{
+					for (const FRaySlabHit& Hit : MergedHits)
+					{
+						if (Hit.SParam <= 0.0) continue;
+						if (Hit.FacingDot < 0.0)
+						{
+							if (bStopAtForwardOpenAirBarrier && InsideDepth <= 0 && Hit.SParam > AirBarrierCm)
+							{
+								return false;
+							}
+							++InsideDepth;
+							continue;
+						}
+						InsideDepth = FMath::Max(0, InsideDepth - 1);
+						if (Hit.FacingDot >= 0.12 && (!bStopAtForwardOpenAirBarrier || InsideDepth == 0))
+						{
+							OutHitProjCm = Hit.SParam;
+							OutHitPoint = Origin + UnitDir * Hit.SParam;
+							if (OutHitBasePoint && Hit.bHasBase) *OutHitBasePoint = Hit.BasePt;
+							return true;
+						}
+					}
+					return false;
+				}
+
+				bool bHitExit = false;
+				FRaySlabHit BestExit;
+				for (const FRaySlabHit& Hit : MergedHits)
+				{
+					const bool bIsEnter = (Hit.FacingDot < 0.0);
+					if (Hit.SParam <= 0.0)
+					{
+						if (!bIsEnter && (Hit.FacingDot >= 0.15 || !bHitExit))
+						{
+							BestExit = Hit;
+							bHitExit = true;
+						}
+						continue;
+					}
+
+					if (bIsEnter)
+					{
+						if (InsideDepth <= 0 && Hit.SParam > AirBarrierCm && (!bHitExit || (Hit.SParam - BestExit.SParam) > AirBarrierCm))
+						{
+							break;
+						}
+						++InsideDepth;
+					}
+					else
+					{
+						InsideDepth = FMath::Max(0, InsideDepth - 1);
+						if (Hit.FacingDot >= 0.12 || !bHitExit)
+						{
+							BestExit = Hit;
+							bHitExit = true;
+						}
+					}
+				}
+
+				if (bHitExit && BestExit.FacingDot >= 0.12)
+				{
+					OutHitProjCm = BestExit.SParam;
+					OutHitPoint = Origin + UnitDir * BestExit.SParam;
+					if (OutHitBasePoint && BestExit.bHasBase) *OutHitBasePoint = BestExit.BasePt;
+					return true;
+				}
+				return false;
 			}
 		};
 
@@ -1990,26 +2152,36 @@ namespace ADO_NS
 				if (AssetInnerMask[v] || AnimP.ContainsNaN()) continue;
 
 				double ExpandedSkinProjCm = -DBL_MAX;
-				double HitMorphAdvanceCm = 0.0;
 				FVector RayHitPt = FVector::ZeroVector;
-				// Fixed order-invariant 36 cm forward horizon (9 grid cells << 24); filtering strictly to triangles whose own
-				// material point expanded >= 0.35 cm eliminates 100% of unmorphed cross-limb hits without spatial cutoffs.
+				FVector HitBasePt = FVector::ZeroVector;
+				// Fixed order-invariant 36 cm forward horizon (9 grid cells << 24) with signed 1D solid-winding free-space stop:
+				// stops before crossing open air (> 2.0 mm) into another limb even when distant limbs also morphed, while
+				// preserving tangential slide, rotation, and downward droop along the local ray.
 				constexpr double kOrderInvariantMaxFwdRayCm = 36.0;
+				constexpr double kShellSeamAirBarrierCm = 0.20;
 				const TArray<FVector3f>* MatchedBasePosPtr =
 					(BaseBody.Positions.Num() == TargetBody.Positions.Num()) ? &BaseBody.Positions : nullptr;
 				const bool bHitExpandedSkin = TargetBodyGrid.TraceOutwardSurfaceAlongRay(
 					TargetBody.Positions, FVector(AnimP), OutDir, 4.0, kOrderInvariantMaxFwdRayCm, ExpandedSkinProjCm, RayHitPt,
-					MatchedBasePosPtr, /*bRequireExpandingMorphTri=*/(MatchedBasePosPtr != nullptr), 0.35, &HitMorphAdvanceCm);
+					kShellSeamAirBarrierCm, /*bStopAtForwardOpenAirBarrier=*/true, /*bPreferNearestPositive=*/false,
+					MatchedBasePosPtr, &HitBasePt);
 
 				double BaseSkinProjCm = bNearBase ? FVector::DotProduct(BaseCP - FVector(AnimP), OutDir) : -DBL_MAX;
-				if (bNearBase && MatchedBasePosPtr == nullptr)
 				{
+					const double BaseMaxBackCm = bNearBase
+						? FMath::Clamp(-BaseSkinProjCm + 4.0, 6.0, kOrderInvariantMaxFwdRayCm)
+						: kOrderInvariantMaxFwdRayCm;
 					double BaseRayProj = -DBL_MAX;
 					FVector BaseRayPt = FVector::ZeroVector;
 					if (BaseBodyGrid.TraceOutwardSurfaceAlongRay(
-						BaseBody.Positions, FVector(AnimP), OutDir, 8.0, kOrderInvariantMaxFwdRayCm, BaseRayProj, BaseRayPt))
+						BaseBody.Positions, FVector(AnimP), OutDir, BaseMaxBackCm, kOrderInvariantMaxFwdRayCm, BaseRayProj, BaseRayPt,
+						kShellSeamAirBarrierCm, /*bStopAtForwardOpenAirBarrier=*/true, /*bPreferNearestPositive=*/false))
 					{
 						BaseSkinProjCm = BaseRayProj;
+					}
+					else if (bHitExpandedSkin && BaseSkinProjCm <= -1.0e5 && MatchedBasePosPtr != nullptr && !HitBasePt.ContainsNaN())
+					{
+						BaseSkinProjCm = FVector::DotProduct(HitBasePt - FVector(AnimP), OutDir);
 					}
 				}
 
@@ -2017,13 +2189,19 @@ namespace ADO_NS
 				double ColliderOuterProjCm = -DBL_MAX;
 				EvaluateColliderHorizonAgainstParticle(ExpandedColliders, FVector(AnimP), OutDir, MD, bCenterInv, ColliderOuterProjCm);
 
-				const double SkinDeltaCm = bHitExpandedSkin
-					? (MatchedBasePosPtr ? HitMorphAdvanceCm : ((BaseSkinProjCm > -1.0e5) ? (ExpandedSkinProjCm - BaseSkinProjCm) : 0.0))
+				const double SkinDeltaCm = (bHitExpandedSkin && BaseSkinProjCm > -1.0e5)
+					? (ExpandedSkinProjCm - BaseSkinProjCm)
 					: 0.0;
 				const bool bInExpandingRegion =
 					(SkinDeltaCm >= 0.35) ||
 					(OptionalExpandedPhysicsAssetOverride != nullptr && ColliderOuterProjCm >= 0.35);
 
+				if (!bFoundExpandingSkin && SkinDeltaCm > PeakSkinExpansionCm)
+				{
+					PeakSkinExpansionCm = SkinDeltaCm;
+					PeakExpansionCenter = RayHitPt;
+					PeakExpansionOutDir = OutDir;
+				}
 				if (!bFoundExpandingSkin && ColliderOuterProjCm > PeakSkinExpansionCm && OptionalExpandedPhysicsAssetOverride != nullptr)
 				{
 					PeakSkinExpansionCm = ColliderOuterProjCm;
@@ -2256,7 +2434,7 @@ namespace ADO_NS
 				FVector HitPt = FVector::ZeroVector;
 				if (TargetBodyGrid.TraceOutwardSurfaceAlongRay(
 					TargetBody.Positions, AP, OutD, 0.0, kStaticContactPreviewMaxFwdCm, SkinProj, HitPt,
-					nullptr, false, 0.0, nullptr, /*bPreferNearestPositive=*/true) && SkinProj > 0.0)
+					0.20, /*bStopAtForwardOpenAirBarrier=*/true, /*bPreferNearestPositive=*/true) && SkinProj > 0.0)
 				{
 					DesiredReach = static_cast<float>(SkinProj + Report.EffectiveCollisionThicknessCm);
 				}
