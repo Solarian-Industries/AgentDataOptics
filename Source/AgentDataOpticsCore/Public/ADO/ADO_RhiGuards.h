@@ -234,7 +234,8 @@ namespace ADO_NS
 			bool bCaptureBaseColor,
 			bool bCaptureHdrColor,
 			FAovFrame& OutFrame,
-			bool bEnableHairStrands = false);
+			bool bEnableHairStrands = false,
+			bool bDisableEnvironmentBackdrop = false);
 
 		/**
 		 * Captures a single linear SceneColorHDR pass with explicit rendering-stage ShowFlags

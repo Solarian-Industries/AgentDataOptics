@@ -38,6 +38,8 @@ SLICE_FILES: Dict[str, List[str]] = {
         "ADO_Types.h",
         "ADO_OptionalBackends.h",
         "ADO_OptionalBackends.cpp",
+        "ADO_OpticsShared.h",
+        "ADO_OpticsShared.cpp",
         "ADO_PngStrip.h",
         "ADO_PngStrip.cpp",
         "ADO_RhiGuards.h",

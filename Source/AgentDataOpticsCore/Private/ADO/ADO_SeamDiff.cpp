@@ -5,6 +5,7 @@
 #if ADO_WITH_SEAM_DIFF
 
 #include "ADO/ADO_OptionalBackends.h"
+#include "ADO/ADO_OpticsShared.h"
 #include "ADO/ADO_PngStrip.h"
 #include "ADO/ADO_RhiGuards.h"
 
@@ -1282,12 +1283,24 @@ namespace ADO_NS
 		// attached CopyPoseFromMesh followers (e.g. ABP_Face) evaluate the driver's updated pose; keep PIE untouched!
 		if (!bIsGameWorld && FirstSkel && SecondSkel)
 		{
+			FSkeletalAuditGuardOptions SeamTickOpts;
+			SeamTickOpts.bEnableEditorAnimation = true;
+			SeamTickOpts.bSuppressNotifies = true;
+			SeamTickOpts.bDisableURO = true;
+			SeamTickOpts.bUnpauseAnims = true;
+			SeamTickOpts.bForceAlwaysTickPose = true;
+			SeamTickOpts.bForceEnableAnimation = false; // Read-only audit respects bEnableAnimation=false
+			FScopedSkeletalAuditGuard GuardFirst(FirstSkel, SeamTickOpts);
+			FScopedSkeletalAuditGuard GuardSecond((SecondSkel != FirstSkel) ? SecondSkel : nullptr, SeamTickOpts);
+
 			FirstSkel->TickAnimation(0.0f, false);
 			FirstSkel->RefreshBoneTransforms();
+			FinalizeBoneTransformsAndRefreshFollowers(FirstSkel, /*bMarkRenderDirty=*/true);
 			if (WeakCompA.IsValid() && WeakCompB.IsValid() && IsValid(SecondSkel))
 			{
 				SecondSkel->TickAnimation(0.0f, false);
 				SecondSkel->RefreshBoneTransforms();
+				FinalizeBoneTransformsAndRefreshFollowers(SecondSkel, /*bMarkRenderDirty=*/true);
 			}
 		}
 		if (!WeakCompA.IsValid() || !WeakCompB.IsValid())
@@ -1411,28 +1424,17 @@ namespace ADO_NS
 		// async lag and active-LOD rendering state are captured 100% untouched before any LOD switching occurs.
 		FVector FrontDir = ComponentA->GetComponentQuat().RotateVector(FVector::RightVector).GetSafeNormal();
 		FVector SideDir = ComponentA->GetComponentQuat().RotateVector(FVector::ForwardVector).GetSafeNormal();
+		FVector UpDir = FVector::UpVector;
 		if (SkelA)
 		{
-			FHumanoidSkeletonLandmarks Landmarks;
-			ResolveHumanoidSkeletonLandmarks(SkelA, Landmarks, /*bAllowRefPoseFallback=*/true);
-			FVector Lat = FVector::ZeroVector;
-			if (Landmarks.bHasClavicles)
-			{
-				Lat = Landmarks.ClavicleLLoc - Landmarks.ClavicleRLoc;
-			}
-			else if (Landmarks.bHasUpperArms)
-			{
-				Lat = Landmarks.UpperArmLLoc - Landmarks.UpperArmRLoc;
-			}
-			Lat.Z = 0.0;
-			if (!Lat.ContainsNaN() && Lat.Normalize())
-			{
-				SideDir = Lat;
-				FrontDir = FVector::CrossProduct(FVector::UpVector, SideDir).GetSafeNormal();
-			}
+			const FIntrinsicCharacterFrame CharFrame = DeriveIntrinsicCharacterFrame(SkelA, /*bAllowRefPoseFallback=*/true);
+			FrontDir = CharFrame.FwdAxis;
+			SideDir = CharFrame.LeftAxis;
+			UpDir = CharFrame.UpAxis;
 		}
 		if (FrontDir.IsNearlyZero()) FrontDir = FVector::RightVector;
 		if (SideDir.IsNearlyZero()) SideDir = FVector::ForwardVector;
+		if (UpDir.IsNearlyZero()) UpDir = FVector::UpVector;
 
 		const float SeamOrthoWidth = FMath::Clamp(Report.SeamSpanCm * 1.45f, 16.0f, 48.0f);
 		const float SeamCamDist = FMath::Max(SeamOrthoWidth * 3.0f, 75.0f);
@@ -1444,10 +1446,10 @@ namespace ADO_NS
 			FVector UpHint;
 		};
 		const FSeamViewSpec SeamViews[4] = {
-			{ TEXT("FrontCollar"),   FrontDir, FVector::UpVector },
-			{ TEXT("SideNeck"),      (SideDir * 0.8660 + FrontDir * 0.5000).GetSafeNormal(), FVector::UpVector },
-			{ TEXT("OverheadTrap"),  (FrontDir * 0.3420 + FVector::UpVector * 0.9397).GetSafeNormal(), -FrontDir },
-			{ TEXT("BackNeck"),      -FrontDir, FVector::UpVector },
+			{ TEXT("FrontCollar"),   FrontDir, UpDir },
+			{ TEXT("SideNeck"),      (SideDir * 0.8660 + FrontDir * 0.5000).GetSafeNormal(), UpDir },
+			{ TEXT("OverheadTrap"),  (FrontDir * 0.3420 + UpDir * 0.9397).GetSafeNormal(), -FrontDir },
+			{ TEXT("BackNeck"),      -FrontDir, UpDir },
 		};
 
 		TArray<float> AllDepthStepsMm;
@@ -1913,17 +1915,34 @@ namespace ADO_NS
 					USkeletalMeshComponent* LiveSecond = bBDrivesA ? WeakSkelA.Get() : WeakSkelB.Get();
 					const int32 FirstLod = bBDrivesA ? LodB : LodA;
 					const int32 SecondLod = bBDrivesA ? LodA : LodB;
+
+					FSkeletalAuditGuardOptions LodTickOpts;
+					LodTickOpts.bEnableEditorAnimation = bAllowTickAnim;
+					LodTickOpts.bSuppressNotifies = true;
+					LodTickOpts.bDisableURO = bAllowTickAnim;
+					LodTickOpts.bUnpauseAnims = bAllowTickAnim;
+					LodTickOpts.bForceAlwaysTickPose = bAllowTickAnim;
+					LodTickOpts.bForceEnableAnimation = false;
+					// Always attach guards even when bAllowTickAnim==false (PIE) so RefreshBoneTransforms() and
+					// FinalizeBoneTransformsAndRefreshFollowers() never dispatch unsuppressed AnimNotifies!
+					FScopedSkeletalAuditGuard GuardFirst(LiveFirst, LodTickOpts);
+					FScopedSkeletalAuditGuard GuardSecond((LiveSecond != LiveFirst) ? LiveSecond : nullptr, LodTickOpts);
+
 					if (IsValid(LiveFirst))
 					{
 						LiveFirst->RecalcRequiredBones(FirstLod);
 						if (bAllowTickAnim) LiveFirst->TickAnimation(0.0f, false);
 						LiveFirst->RefreshBoneTransforms();
+						FinalizeBoneTransformsAndRefreshFollowers(LiveFirst, /*bMarkRenderDirty=*/true);
 					}
+					// Re-fetch LiveSecond from weak pointer after LiveFirst evaluation/finalization.
+					LiveSecond = bBDrivesA ? WeakSkelA.Get() : WeakSkelB.Get();
 					if (IsValid(LiveSecond))
 					{
 						LiveSecond->RecalcRequiredBones(SecondLod);
 						if (bAllowTickAnim) LiveSecond->TickAnimation(0.0f, false);
 						LiveSecond->RefreshBoneTransforms();
+						FinalizeBoneTransformsAndRefreshFollowers(LiveSecond, /*bMarkRenderDirty=*/true);
 					}
 				};
 

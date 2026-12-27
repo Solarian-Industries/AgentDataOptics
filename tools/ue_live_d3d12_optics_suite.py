@@ -1068,6 +1068,87 @@ def run_suite() -> None:
                 f"morphNull={morph_cloth_null.failure_code} morphNoCloth={morph_cloth_nocloth.failure_code} ratchet({ratchet_detail}) w4Fields={w4_fields_ok}",
             )
 
+        # 21. Shared Core Hardening: Live D3D12 Translucent Hero Prop LumenLookdev + Translucent Y-Axis WPO Orthogonal VAT
+        trans_mat = unreal.new_object(unreal.Material)
+        trans_mat.set_editor_property("blend_mode", unreal.BlendMode.BLEND_TRANSLUCENT)
+        trans_mat.set_editor_property("two_sided", True)
+        mel = unreal.MaterialEditingLibrary
+        col_node = mel.create_material_expression(trans_mat, unreal.MaterialExpressionConstant3Vector, -300, -100)
+        col_node.set_editor_property("constant", unreal.LinearColor(0.45, 0.55, 0.65, 1.0))
+        mel.connect_material_property(col_node, "", unreal.MaterialProperty.MP_BASE_COLOR)
+        em_node = mel.create_material_expression(trans_mat, unreal.MaterialExpressionConstant3Vector, -300, -10)
+        em_node.set_editor_property("constant", unreal.LinearColor(0.25, 0.35, 0.45, 1.0))
+        mel.connect_material_property(em_node, "", unreal.MaterialProperty.MP_EMISSIVE_COLOR)
+        op_node = mel.create_material_expression(trans_mat, unreal.MaterialExpressionConstant, -300, 60)
+        op_node.set_editor_property("r", 0.65)
+        mel.connect_material_property(op_node, "", unreal.MaterialProperty.MP_OPACITY)
+        # Animated WorldPositionOffset along +Y (20 cm * sin(Time * 3.14)): tests BOTH translucent HDR fallback AND orthogonal Side VAT view!
+        time_node = mel.create_material_expression(trans_mat, unreal.MaterialExpressionTime, -700, 220)
+        sin_node = mel.create_material_expression(trans_mat, unreal.MaterialExpressionSine, -520, 220)
+        sin_node.set_editor_property("period", 2.0)
+        mel.connect_material_expressions(time_node, "", sin_node, "")
+        wpo_vec = mel.create_material_expression(trans_mat, unreal.MaterialExpressionConstant3Vector, -520, 340)
+        wpo_vec.set_editor_property("constant", unreal.LinearColor(0.0, 22.0, 0.0, 0.0))
+        mul_node = mel.create_material_expression(trans_mat, unreal.MaterialExpressionMultiply, -320, 260)
+        mel.connect_material_expressions(sin_node, "", mul_node, "A")
+        mel.connect_material_expressions(wpo_vec, "", mul_node, "B")
+        mel.connect_material_property(mul_node, "", unreal.MaterialProperty.MP_WORLD_POSITION_OFFSET)
+        mel.recompile_material(trans_mat)
+
+        glass_actor = _spawn_static_mesh(
+            actor_sub,
+            "/Engine/BasicShapes/Sphere.Sphere",
+            base + unreal.Vector(420.0, 0.0, 120.0),
+            unreal.Vector(1.0, 1.0, 1.0),
+            "ADO_LiveGPU_TranslucentHero",
+        )
+        spawned.append(glass_actor)
+        glass_actor.static_mesh_component.set_material(0, trans_mat)
+        glass_actor.set_actor_rotation(unreal.Rotator(roll=0.0, pitch=0.0, yaw=90.0), False)
+
+        # Spawn dense ExponentialHeightFog (with VolumetricFog enabled) + SkyAtmosphere to prove
+        # bDisableEnvironmentBackdrop isolates the translucent WPO silhouette cleanly without OrthoFarPlane fog mismatch or temporal jitter.
+        fog_actor = actor_sub.spawn_actor_from_class(unreal.ExponentialHeightFog, base)
+        if fog_actor is not None:
+            spawned.append(fog_actor)
+            fog_comp = fog_actor.get_component_by_class(unreal.ExponentialHeightFogComponent)
+            if fog_comp is not None:
+                fog_comp.set_fog_density(0.05)
+                fog_comp.set_volumetric_fog(True)
+        sky_atmo_actor = actor_sub.spawn_actor_from_class(unreal.SkyAtmosphere, base)
+        if sky_atmo_actor is not None:
+            spawned.append(sky_atmo_actor)
+
+        p_glass_lookdev = out_dir / "21_translucent_lookdev_strip.png"
+        glass_look = ado.run_lumen_lookdev_data_optics(
+            glass_actor, 192, 0.50, 0.50, 0.50, 0.50, p_glass_lookdev.as_posix()
+        )
+        if _png_ok(p_glass_lookdev):
+            generated_pngs.append(str(p_glass_lookdev))
+
+        p_glass_vat = out_dir / "21b_translucent_vat_strip.png"
+        glass_vat = ado.run_locomotion_vat_data_optics(
+            glass_actor.static_mesh_component, None, 6, 1.0, 0.5, 400.0, 400.0, p_glass_vat.as_posix()
+        )
+        if _png_ok(p_glass_vat):
+            generated_pngs.append(str(p_glass_vat))
+
+        record(
+            "21_shared_core_translucent_lookdev_and_orthogonal_vat_live_gpu",
+            bool(glass_look.used_hardware_rhi)
+            and glass_look.evaluated_view_count == 4
+            and glass_look.foreground_pixel_count > 500
+            and glass_look.failure_code != "LUMEN_NO_FOREGROUND_PIXELS"
+            and bool(glass_vat.used_hardware_rhi)
+            and glass_vat.peak_mean_displacement_cm >= 3.0
+            and (not bool(glass_vat.detected_frozen_motion))
+            and (not bool(glass_vat.detected_foot_skate))
+            and glass_vat.peak_foot_slide_cm_per_sec == 0.0
+            and _png_ok(p_glass_lookdev),
+            f"lookdev(hw={glass_look.used_hardware_rhi} views={glass_look.evaluated_view_count} fg={glass_look.foreground_pixel_count} code={glass_look.failure_code}) "
+            f"vat(hw={glass_vat.used_hardware_rhi} disp={glass_vat.peak_mean_displacement_cm:.2f}cm slide={glass_vat.peak_foot_slide_cm_per_sec:.1f} frozen={glass_vat.detected_frozen_motion} code={glass_vat.failure_code})",
+        )
+
     except Exception as exc:
         record("unhandled_exception", False, f"{type(exc).__name__}: {exc}\n{traceback.format_exc()}")
     finally:

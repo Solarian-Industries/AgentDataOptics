@@ -5,6 +5,7 @@
 #if ADO_WITH_DEFORMATION_DIFF
 
 #include "ADO/ADO_OptionalBackends.h"
+#include "ADO/ADO_OpticsShared.h"
 #include "ADO/ADO_PngStrip.h"
 #include "ADO/ADO_RhiGuards.h"
 
@@ -41,140 +42,6 @@ namespace ADO_NS
 #endif
 	namespace DeformationDiffInternal
 	{
-		struct FSpatialPointCloud
-		{
-			TArray<FVector> Points;
-			TArray<FVector> Normals;
-			TMap<FInt64Vector, TArray<int32>> Cells;
-			FVector Origin = FVector::ZeroVector;
-			double CellSizeCm = 2.0;
-
-			void Build(const TArray<FVector>& InPoints, const TArray<FVector>& InNormals, double InCellSizeCm)
-			{
-				Points = InPoints;
-				Normals = InNormals;
-				Origin = (Points.Num() > 0) ? Points[0] : FVector::ZeroVector;
-				CellSizeCm = FMath::Max(InCellSizeCm, 0.5);
-				Cells.Reset();
-				for (int32 i = 0; i < Points.Num(); ++i)
-				{
-					Cells.FindOrAdd(ToCell(Points[i])).Add(i);
-				}
-			}
-
-			FInt64Vector ToCell(const FVector& P) const
-			{
-				return FInt64Vector(
-					FMath::FloorToInt64((P.X - Origin.X) / CellSizeCm),
-					FMath::FloorToInt64((P.Y - Origin.Y) / CellSizeCm),
-					FMath::FloorToInt64((P.Z - Origin.Z) / CellSizeCm));
-			}
-
-			int32 QueryNearestIndex(const FVector& Q, double& OutDistCm, int32 MaxRadius = 4, const FVector* OptionalTargetNormal = nullptr) const
-			{
-				OutDistCm = 0.0;
-				if (Points.Num() == 0) return INDEX_NONE;
-				const FInt64Vector Base = ToCell(Q);
-				double BestD2 = DBL_MAX;
-				double BestDist = DBL_MAX;
-				double BestAbsDot = -1.0;
-				double BestSignedDot = -2.0;
-				int32 BestIdx = INDEX_NONE;
-
-				const bool bUseNormTieBreak = (OptionalTargetNormal != nullptr &&
-					!OptionalTargetNormal->ContainsNaN() &&
-					!OptionalTargetNormal->IsNearlyZero() &&
-					Normals.Num() == Points.Num());
-				const FVector TargetNorm = bUseNormTieBreak ? OptionalTargetNormal->GetSafeNormal() : FVector::ZeroVector;
-				constexpr double CoLocatedDistTolCm = 1.0e-3; // 0.01 mm linear distance band (invariant to query distance d)
-
-				auto ConsiderCandidate = [&](int32 Idx)
-				{
-					const double D2 = FVector::DistSquared(Q, Points[Idx]);
-					if (!FMath::IsFinite(D2)) return;
-					if (!bUseNormTieBreak)
-					{
-						if (D2 < BestD2)
-						{
-							BestD2 = D2;
-							BestDist = FMath::Sqrt(D2);
-							BestIdx = Idx;
-						}
-						return;
-					}
-					const double Dist = FMath::Sqrt(D2);
-					const FVector& CandN = Normals[Idx];
-					const bool bHasValidCandN = (!CandN.ContainsNaN() && !CandN.IsNearlyZero());
-					const double SignedDot = bHasValidCandN
-						? FMath::Clamp(FVector::DotProduct(CandN.GetSafeNormal(), TargetNorm), -1.0, 1.0)
-						: -1.5;
-					// Prefer collinear face alignment (|Dot|) first so a 180-deg inverted/folded triangle on a
-					// hard-edged mesh still matches its own baseline face (-1.0) rather than an orthogonal neighbor (0.0);
-					// use signed Dot only to break |Dot| ties (e.g. true +-N zero-thickness double-sided shells).
-					const double AbsDot = bHasValidCandN ? FMath::Abs(SignedDot) : -1.0;
-					if (BestIdx == INDEX_NONE || Dist + CoLocatedDistTolCm < BestDist)
-					{
-						BestD2 = D2;
-						BestDist = Dist;
-						BestAbsDot = AbsDot;
-						BestSignedDot = SignedDot;
-						BestIdx = Idx;
-					}
-					else if (FMath::Abs(Dist - BestDist) <= CoLocatedDistTolCm)
-					{
-						const bool bBetterAlign =
-							(AbsDot > BestAbsDot + 1.0e-4) ||
-							(FMath::Abs(AbsDot - BestAbsDot) <= 1.0e-4 &&
-								(SignedDot > BestSignedDot + 1.0e-4 ||
-									(FMath::Abs(SignedDot - BestSignedDot) <= 1.0e-4 && D2 < BestD2)));
-						if (bBetterAlign)
-						{
-							BestD2 = D2;
-							BestDist = Dist;
-							BestAbsDot = AbsDot;
-							BestSignedDot = SignedDot;
-							BestIdx = Idx;
-						}
-					}
-				};
-
-				for (int32 r = 0; r <= MaxRadius; ++r)
-				{
-					for (int32 dz = -r; dz <= r; ++dz)
-					{
-						for (int32 dy = -r; dy <= r; ++dy)
-						{
-							for (int32 dx = -r; dx <= r; ++dx)
-							{
-								if (r > 0 && FMath::Abs(dx) != r && FMath::Abs(dy) != r && FMath::Abs(dz) != r) continue;
-								if (const TArray<int32>* Bucket = Cells.Find(FInt64Vector(Base.X + dx, Base.Y + dy, Base.Z + dz)))
-								{
-									for (int32 Idx : *Bucket)
-									{
-										ConsiderCandidate(Idx);
-									}
-								}
-							}
-						}
-					}
-					const double Bound = FMath::Max(0.0, static_cast<double>(r) * CellSizeCm);
-					// When normal tie-breaking is active, search at least the 27-cell neighborhood (r >= 1)
-					// so coincident split vertices straddling a cell boundary are never skipped.
-					if (BestIdx != INDEX_NONE && (!bUseNormTieBreak || r >= 1) && (BestDist + CoLocatedDistTolCm) <= Bound) break;
-				}
-				const double MaxBound = FMath::Max(0.0, static_cast<double>(MaxRadius) * CellSizeCm);
-				if (BestIdx == INDEX_NONE || (BestDist + CoLocatedDistTolCm) > MaxBound)
-				{
-					for (int32 i = 0; i < Points.Num(); ++i)
-					{
-						ConsiderCandidate(i);
-					}
-				}
-				OutDistCm = (BestIdx != INDEX_NONE) ? BestDist : 0.0;
-				return BestIdx;
-			}
-		};
-
 		static float QuantileSorted(const TArray<float>& Sorted, float Q)
 		{
 			if (Sorted.Num() == 0) return 0.0f;
@@ -403,7 +270,7 @@ namespace ADO_NS
 			}
 		}
 
-		DeformationDiffInternal::FSpatialPointCloud BaseCloud;
+		FNormalGatedPointCloud BaseCloud;
 		bool bBaseNormalsConsistentWithFaces = false;
 		if (!bAllTrisMatchBaseExact)
 		{
@@ -537,8 +404,64 @@ namespace ADO_NS
 				}
 				if (bBaseNormalsConsistentWithFaces && BaseCloud.Points.Num() > 0)
 				{
+					const FVector TriCentroid = (P0 + P1 + P2) / 3.0;
+					const double MaxTriVertRadCm = FMath::Max3(
+						FVector::Distance(TriCentroid, P0),
+						FVector::Distance(TriCentroid, P1),
+						FVector::Distance(TriCentroid, P2));
 					double CentroidDistCm = 0.0;
-					const int32 NearB = BaseCloud.QueryNearestIndex((P0 + P1 + P2) / 3.0, CentroidDistCm, 4, &FaceN);
+					int32 NearB = BaseCloud.QueryNearestIndex(
+						TriCentroid,
+						CentroidDistCm,
+						4,
+						&FaceN,
+						ENearestNormalPolicy::CollinearCoLocatedTieBreak);
+					// Only check SameHemispherePreferred when the triangle is NOT co-located in-place on an opposing
+					// baseline surface (none of P0/P1/P2 sit within 1 mm of an opposing baseline vertex) AND bound
+					// SameHemiDistCm locally so a flipped triangle on a closed mesh can never jump to the far wall!
+					if (NearB != INDEX_NONE &&
+						BaseCloud.Normals.IsValidIndex(NearB) &&
+						FVector::DotProduct(FaceN, BaseCloud.Normals[NearB].GetSafeNormal()) < -0.25)
+					{
+						bool bAnyTriVertCoLocatedWithOpposingBase = false;
+						const FVector TriCorners[3] = { P0, P1, P2 };
+						for (int32 c = 0; c < 3; ++c)
+						{
+							double CornerDistCm = 0.0;
+							const int32 CornerBaseIdx = BaseCloud.QueryNearestIndex(
+								TriCorners[c],
+								CornerDistCm,
+								2,
+								&FaceN,
+								ENearestNormalPolicy::CollinearCoLocatedTieBreak);
+							if (CornerBaseIdx != INDEX_NONE && CornerDistCm <= 0.10 &&
+								BaseCloud.Normals.IsValidIndex(CornerBaseIdx) &&
+								FVector::DotProduct(FaceN, BaseCloud.Normals[CornerBaseIdx].GetSafeNormal()) < -0.25)
+							{
+								bAnyTriVertCoLocatedWithOpposingBase = true;
+								break;
+							}
+						}
+						if (!bAnyTriVertCoLocatedWithOpposingBase)
+						{
+							double SameHemiDistCm = 0.0;
+							const int32 SameHemiIdx = BaseCloud.QueryNearestIndex(
+								TriCentroid,
+								SameHemiDistCm,
+								4,
+								&FaceN,
+								ENearestNormalPolicy::SameHemispherePreferred,
+								-0.25);
+							const double MaxAllowedSameHemiCm = FMath::Max(CentroidDistCm * 4.5, MaxTriVertRadCm + 5.0);
+							if (SameHemiIdx != INDEX_NONE &&
+								SameHemiDistCm <= MaxAllowedSameHemiCm &&
+								BaseCloud.Normals.IsValidIndex(SameHemiIdx) &&
+								FVector::DotProduct(FaceN, BaseCloud.Normals[SameHemiIdx].GetSafeNormal()) >= -0.25)
+							{
+								NearB = SameHemiIdx;
+							}
+						}
+					}
 					if (NearB != INDEX_NONE && BaseCloud.Normals.IsValidIndex(NearB))
 					{
 						const FVector& RefBN = BaseCloud.Normals[NearB];
@@ -673,7 +596,12 @@ namespace ADO_NS
 			else
 			{
 				const FVector* DefNormalPtr = DefGeom->WorldNormals.IsValidIndex(v) ? &DefGeom->WorldNormals[v] : nullptr;
-				const int32 NearB = BaseCloud.QueryNearestIndex(DP, DispCm, 4, DefNormalPtr);
+				// Prefer same-hemisphere baseline vertices when normals are valid so displaced surfaces never jump
+				// across an air gap onto an opposing limb or rear wall.
+				const ENearestNormalPolicy VertPolicy = (bBaseNormalsConsistentWithFaces && bDefNormalsNonUniform)
+					? ENearestNormalPolicy::SameHemispherePreferred
+					: ENearestNormalPolicy::CollinearCoLocatedTieBreak;
+				const int32 NearB = BaseCloud.QueryNearestIndex(DP, DispCm, 4, DefNormalPtr, VertPolicy, -0.25);
 				if (NearB == INDEX_NONE) continue;
 				BP = BaseCloud.Points[NearB];
 				if (BaseCloud.Normals.IsValidIndex(NearB)) BN = BaseCloud.Normals[NearB];

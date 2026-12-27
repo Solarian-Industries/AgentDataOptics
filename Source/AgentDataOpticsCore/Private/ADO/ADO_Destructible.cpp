@@ -4,6 +4,7 @@
 
 #if ADO_WITH_GEOMETRY_COLLECTION
 
+#include "ADO/ADO_OpticsShared.h"
 #include "ADO/ADO_PngStrip.h"
 #include "ADO/ADO_RhiGuards.h"
 
@@ -315,14 +316,111 @@ namespace ADO_NS
 		const float Span = Bounds.IsValid ? FMath::Max(static_cast<float>(Bounds.GetSize().GetMax()), 25.0f) : 60.0f;
 		const float FovDeg = 32.0f;
 		const float Dist = (Span * 0.90f) / FMath::Max(FMath::Tan(FMath::DegreesToRadians(FovDeg * 0.5f)), 0.1f);
-		const FVector CamLoc = Center + FVector(Dist * 0.55, Dist * 0.85, Span * 0.35);
-		const FRotator CamRot = (Center - CamLoc).Rotation();
-		if (TransientScene.IsValid())
+
+		// 4 complementary actor-oriented angles (FrontOblique, RearOblique, SideOblique, UnderOblique) so
+		// rear/side/underside RootProxy cracks, missing back faces, and fracture pops never hide behind a single view.
+		const FTransform GcOrientXf = GCComp->GetComponentTransform();
+		FVector GcRight = GcOrientXf.TransformVectorNoScale(FVector::ForwardVector).GetSafeNormal();
+		FVector GcFwd = GcOrientXf.TransformVectorNoScale(FVector::RightVector).GetSafeNormal();
+		FVector GcUp = GcOrientXf.TransformVectorNoScale(FVector::UpVector).GetSafeNormal();
+		if (GcUp.IsNearlyZero()) GcUp = FVector::UpVector;
+		if (GcFwd.IsNearlyZero()) GcFwd = FVector::RightVector;
+		GcFwd = (GcFwd - GcUp * FVector::DotProduct(GcFwd, GcUp)).GetSafeNormal();
+		if (GcFwd.IsNearlyZero()) GcFwd = FVector::RightVector;
+		GcRight = FVector::CrossProduct(GcFwd, GcUp).GetSafeNormal();
+		if (GcRight.IsNearlyZero()) GcRight = FVector::ForwardVector;
+
+		struct FDestructibleViewSpec
 		{
-			// Orient FPreviewScene's directional key light to illuminate the camera-facing front (default preview light
-			// rotation (-40, -67.5, 0) shines toward +X,-Y,-Z, grazing/backlighting CamLoc at Center+(+0.55,+0.85,+0.35)).
-			TransientScene->SetLightDirection(FRotator(-35.0f, static_cast<float>(CamRot.Yaw) + 25.0f, 0.0f));
-			TransientScene->SetSkyBrightness(1.2f);
+			const TCHAR* Name;
+			FVector CamLoc;
+			FRotator CamRot;
+		};
+		auto MakeDestructibleView = [&](const TCHAR* ViewName, double RightMul, double FwdMul, double UpSpanMul) -> FDestructibleViewSpec
+		{
+			const FVector Loc = Center + GcRight * (static_cast<double>(Dist) * RightMul) +
+				GcFwd * (static_cast<double>(Dist) * FwdMul) +
+				GcUp * (static_cast<double>(Span) * UpSpanMul);
+			const FVector Look = (Center - Loc).GetSafeNormal();
+			const FRotator Rot = FRotationMatrix::MakeFromXZ(Look, GcUp).Rotator();
+			return { ViewName, Loc, Rot };
+		};
+		const FDestructibleViewSpec DestructibleViews[4] = {
+			MakeDestructibleView(TEXT("FrontOblique"),  0.55,  0.85,  0.35),
+			MakeDestructibleView(TEXT("RearOblique"),  -0.55, -0.85,  0.35),
+			MakeDestructibleView(TEXT("SideOblique"),   0.85, -0.55,  0.35),
+			MakeDestructibleView(TEXT("UnderOblique"), -0.45,  0.75, -0.48),
+		};
+
+		// Gate software depth-proxy strictly on PURELY translucent components/proxies so mixed opaque+translucent
+		// destructibles (e.g. opaque stone shell + translucent internal crystal slot) NEVER paint over real GPU pinholes!
+		const bool bGcIsPurelyTranslucent = IsComponentPurelyTranslucentMaterial(GCComp);
+		bool bRootProxyIsPurelyTranslucent = bGcIsPurelyTranslucent;
+		if (ActiveProxyMats.Num() > 0)
+		{
+			bRootProxyIsPurelyTranslucent = true;
+			for (const UMaterialInterface* ProxyMat : ActiveProxyMats)
+			{
+				if (!IsValid(ProxyMat) || !IsTranslucentBlendMode(ProxyMat->GetBlendMode()))
+				{
+					bRootProxyIsPurelyTranslucent = false;
+					break;
+				}
+			}
+		}
+
+		// Extract RootProxy geometry once for -NullRHI AND hardware-RHI purely-translucent RootProxy depth-proxy overlays.
+		TArray<FActualGpuMeshReadbackData> ProxyGeoms;
+		TArray<const FActualGpuMeshReadbackData*> ProxyGeomPtrs;
+		if ((!Session.HasHardwareRhi() || bRootProxyIsPurelyTranslucent) && RestCol && RestCol->RootProxyData.ProxyMeshes.Num() > 0)
+		{
+			const FTransform GcWorldXf = GCComp->GetComponentTransform();
+			// UE 5.9 GeometryCollectionComponent.cpp:6570-6585 & GeometryCollectionISMPoolRenderer.cpp:98-100:
+			// RootProxy meshes render at ProxyRelXf * CompSpaceRootTransform * GcWorldXf.
+			FTransform CompSpaceRootXf = FTransform::Identity;
+			const int32 RootIdx = GCComp->GetRootIndex();
+			const TArray<FTransform3f>& LiveCST = GCComp->GetComponentSpaceTransforms3f();
+			if (LiveCST.IsValidIndex(RootIdx))
+			{
+				CompSpaceRootXf = FTransform(LiveCST[RootIdx]);
+			}
+			else if (const TSharedPtr<FGeometryCollection, ESPMode::ThreadSafe> ColData = RestCol->GetGeometryCollection(); ColData.IsValid())
+			{
+				int32 ResolvedRoot = (RootIdx != INDEX_NONE && ColData->Transform.IsValidIndex(RootIdx)) ? RootIdx : INDEX_NONE;
+				if (ResolvedRoot == INDEX_NONE)
+				{
+					for (int32 ti = 0; ti < ColData->Parent.Num(); ++ti)
+					{
+						if (ColData->Parent[ti] == FTransformCollection::Invalid)
+						{
+							ResolvedRoot = ti;
+							break;
+						}
+					}
+				}
+				if (ColData->Transform.IsValidIndex(ResolvedRoot))
+				{
+					CompSpaceRootXf = FTransform(ColData->Transform[ResolvedRoot]);
+				}
+			}
+			for (int32 pIdx = 0; pIdx < RestCol->RootProxyData.ProxyMeshes.Num(); ++pIdx)
+			{
+				UStaticMesh* ProxySM = RestCol->RootProxyData.ProxyMeshes[pIdx].Get();
+				if (!ProxySM) continue;
+				UStaticMeshComponent* TmpProxyComp = NewObject<UStaticMeshComponent>(GetTransientPackage(), NAME_None, RF_Transient);
+				TmpProxyComp->SetStaticMesh(ProxySM);
+				const FTransform ProxyRelXf(RestCol->RootProxyData.GetMeshTransform(pIdx));
+				TmpProxyComp->SetWorldTransform(ProxyRelXf * CompSpaceRootXf * GcWorldXf);
+				FActualGpuMeshReadbackData ProxyData;
+				if (ExtractActualWorldGeometryForPrimitive(TmpProxyComp, ProxyData) && ProxyData.WorldPositions.Num() > 0)
+				{
+					ProxyGeoms.Add(MoveTemp(ProxyData));
+				}
+			}
+			for (const FActualGpuMeshReadbackData& PG : ProxyGeoms)
+			{
+				ProxyGeomPtrs.Add(&PG);
+			}
 		}
 
 		TWeakObjectPtr<UGeometryCollectionComponent> WeakGCComp(GCComp);
@@ -395,8 +493,87 @@ namespace ADO_NS
 			return Comps;
 		};
 
-		FAovFrame IntactAov, WokenAov;
-		bool bCapturedBothAovs = false;
+		const float MaxFgD = Dist * 3.5f;
+		auto IsValidGcFg = [MaxFgD](float Val) -> bool
+		{
+			return FMath::IsFinite(Val) && Val > 0.5f && Val < MaxFgD;
+		};
+
+		FAovFrame WorstViewIntactAov;
+		float WorstViewScore = -1.0f;
+		int32 TotalIntactFgCount = 0;
+		int32 TotalWokenFgCount = 0;
+		int32 CapturedViewPairs = 0;
+
+		auto EvaluateViewPair = [&](const FDestructibleViewSpec& View, const FAovFrame& IntactAov, const FAovFrame& WokenAov)
+		{
+			int32 ViewIntactFg = 0;
+			int32 ViewWokenFg = 0;
+			int32 ViewPinholes = 0;
+			TArray<float> ViewPopMm;
+			if (IntactAov.DepthPixels.Num() == SafeRes * SafeRes && WokenAov.DepthPixels.Num() == SafeRes * SafeRes)
+			{
+				const int32 TotalPx = SafeRes * SafeRes;
+				ViewPopMm.Reserve(TotalPx / 4);
+				for (int32 i = 0; i < TotalPx; ++i)
+				{
+					if (IsValidGcFg(IntactAov.DepthPixels[i].R)) ++ViewIntactFg;
+					if (IsValidGcFg(WokenAov.DepthPixels[i].R)) ++ViewWokenFg;
+				}
+				for (int32 y = 2; y < SafeRes - 2; ++y)
+				{
+					for (int32 x = 2; x < SafeRes - 2; ++x)
+					{
+						const int32 Idx = y * SafeRes + x;
+						const float D0 = IntactAov.DepthPixels[Idx].R;
+						const float D1 = WokenAov.DepthPixels[Idx].R;
+						if (!IsValidGcFg(D0))
+						{
+							if (IsValidGcFg(IntactAov.DepthPixels[y * SafeRes + (x - 2)].R) && IsValidGcFg(IntactAov.DepthPixels[y * SafeRes + (x + 2)].R) &&
+								IsValidGcFg(IntactAov.DepthPixels[(y - 2) * SafeRes + x].R) && IsValidGcFg(IntactAov.DepthPixels[(y + 2) * SafeRes + x].R))
+							{
+								++ViewPinholes;
+							}
+						}
+						else if (IsValidGcFg(D1))
+						{
+							const float DiffMm = FMath::Abs(D0 - D1) * 10.0f;
+							if (FMath::IsFinite(DiffMm))
+							{
+								ViewPopMm.Add(DiffMm);
+							}
+						}
+					}
+				}
+			}
+			float ViewPopP95Mm = 0.0f;
+			if (ViewPopMm.Num() > 0)
+			{
+				// Use P95 pop so localized 2-5% seam cracks or chunk offsets are never diluted below noise floor by arithmetic mean!
+				ViewPopMm.Sort();
+				const int32 P95Idx = FMath::Clamp((ViewPopMm.Num() * 95) / 100, 0, ViewPopMm.Num() - 1);
+				ViewPopP95Mm = ViewPopMm[P95Idx];
+			}
+			else if (ViewIntactFg > 0 && ViewWokenFg > 0)
+			{
+				// Both passes rendered visible geometry with ZERO pixel overlap -> gross misalignment between RootProxy and Collection!
+				ViewPopP95Mm = Span * 10.0f;
+			}
+
+			TotalIntactFgCount += ViewIntactFg;
+			TotalWokenFgCount += ViewWokenFg;
+			Report.IntactRootProxyPinholePixels += ViewPinholes;
+			Report.RootProxyToCollectionSurfacePopMm = FMath::Max(Report.RootProxyToCollectionSurfacePopMm, ViewPopP95Mm);
+
+			const float ViewScore = ViewPopP95Mm + static_cast<float>(ViewPinholes) * 2.0f;
+			if (WorstViewIntactAov.Width == 0 || ViewScore > WorstViewScore)
+			{
+				WorstViewScore = ViewScore;
+				WorstViewIntactAov = IntactAov;
+			}
+			(void)View;
+		};
+
 		if (Session.HasHardwareRhi())
 		{
 			const bool bPrevForceBroken = GCComp->IsForceBrokenForCustomRenderer();
@@ -415,6 +592,7 @@ namespace ADO_NS
 				FlushRenderingCommands();
 			};
 
+			// Pass A: Capture all 4 angles in Intact mode first (avoids 4x ForceBroken state toggles)
 			GCComp->ForceBrokenForCustomRenderer(false);
 			if (TransientScene.IsValid())
 			{
@@ -428,14 +606,48 @@ namespace ADO_NS
 			if (UWorld* LiveWorld = WeakEvalWorld.Get(); IsValid(LiveWorld)) LiveWorld->SendAllEndOfFrameUpdates();
 			FlushRenderingCommands();
 			const TArray<UPrimitiveComponent*> IntactComps = CollectGcRenderComponents();
-			Session.WarmupVirtualTextures(IntactComps, CamLoc, CamRot, /*bOrtho=*/false, FovDeg, 2);
-			const bool bGotIntact = Session.CaptureAovFrame(IntactComps, CamLoc, CamRot, /*bOrtho=*/false, FovDeg, /*bBase=*/true, /*bHdr=*/true, IntactAov);
+			Session.WarmupVirtualTextures(IntactComps, DestructibleViews[0].CamLoc, DestructibleViews[0].CamRot, /*bOrtho=*/false, FovDeg, 2);
 
-			if (!WeakGCComp.IsValid())
+			FActualGpuMeshReadbackData LiveIntactGeom;
+			if (bRootProxyIsPurelyTranslucent && ProxyGeomPtrs.Num() == 0)
 			{
-				Report.SummaryLog = TEXT("[AgentDataOptics — Destructible] Failed: GeometryCollectionComponent was destroyed during intact capture.");
-				return Report;
+				Session.InvalidateComponentCache(GCComp);
+				if (const FActualGpuMeshReadbackData* IG = Session.GetOrReadGeometry(GCComp))
+				{
+					LiveIntactGeom = *IG;
+				}
 			}
+
+			FAovFrame IntactAovs[4];
+			bool bGotIntact[4] = { false, false, false, false };
+			for (int32 v = 0; v < 4; ++v)
+			{
+				if (TransientScene.IsValid())
+				{
+					TransientScene->SetLightDirection(FRotator(-35.0f, static_cast<float>(DestructibleViews[v].CamRot.Yaw) + 25.0f, 0.0f));
+					TransientScene->SetSkyBrightness(1.2f);
+				}
+				bGotIntact[v] = Session.CaptureAovFrame(
+					IntactComps, DestructibleViews[v].CamLoc, DestructibleViews[v].CamRot,
+					/*bOrtho=*/false, FovDeg, /*bBase=*/true, /*bHdr=*/true, IntactAovs[v]);
+				if (!WeakGCComp.IsValid())
+				{
+					Report.SummaryLog = TEXT("[AgentDataOptics — Destructible] Failed: GeometryCollectionComponent was destroyed during intact capture.");
+					return Report;
+				}
+				if (bGotIntact[v] && bRootProxyIsPurelyTranslucent)
+				{
+					const FActualGpuMeshReadbackData& FallbackIntact = (LiveIntactGeom.WorldPositions.Num() > 0) ? LiveIntactGeom : IntactGeom;
+					const TArray<const FActualGpuMeshReadbackData*>& IntactSwGeoms = (ProxyGeomPtrs.Num() > 0)
+						? ProxyGeomPtrs
+						: TArray<const FActualGpuMeshReadbackData*>{ &FallbackIntact };
+					MergeSoftwareTranslucentIntoAovFrame(
+						IntactAovs[v], IntactSwGeoms, DestructibleViews[v].CamLoc, DestructibleViews[v].CamRot,
+						/*bOrthographic=*/false, FovDeg, SafeRes, MaxFgD, /*bPreserveExistingHdr=*/true);
+				}
+			}
+
+			// Pass B: Capture all 4 angles in Woken / Collection mode
 			GCComp->ForceBrokenForCustomRenderer(true);
 			if (TransientScene.IsValid())
 			{
@@ -449,140 +661,76 @@ namespace ADO_NS
 			if (UWorld* LiveWorld = WeakEvalWorld.Get(); IsValid(LiveWorld)) LiveWorld->SendAllEndOfFrameUpdates();
 			FlushRenderingCommands();
 			const TArray<UPrimitiveComponent*> BrokenComps = CollectGcRenderComponents();
-			const bool bGotWoken = Session.CaptureAovFrame(BrokenComps, CamLoc, CamRot, /*bOrtho=*/false, FovDeg, /*bBase=*/true, /*bHdr=*/true, WokenAov);
-			bCapturedBothAovs = bGotIntact && bGotWoken;
-			if (!WeakGCComp.IsValid())
+
+			// Re-read live post-break GeometryCollection shard transforms after ForceBrokenForCustomRenderer(true) + tick
+			// so purely translucent woken depth overlays match actual woken shards instead of pre-break IntactGeom.
+			FActualGpuMeshReadbackData WokenGeom;
+			if (bGcIsPurelyTranslucent)
 			{
-				Report.SummaryLog = TEXT("[AgentDataOptics — Destructible] Failed: GeometryCollectionComponent was destroyed during woken capture.");
-				return Report;
+				Session.InvalidateComponentCache(GCComp);
+				if (const FActualGpuMeshReadbackData* WG = Session.GetOrReadGeometry(GCComp))
+				{
+					WokenGeom = *WG;
+				}
+			}
+
+			for (int32 v = 0; v < 4; ++v)
+			{
+				if (TransientScene.IsValid())
+				{
+					TransientScene->SetLightDirection(FRotator(-35.0f, static_cast<float>(DestructibleViews[v].CamRot.Yaw) + 25.0f, 0.0f));
+					TransientScene->SetSkyBrightness(1.2f);
+				}
+				FAovFrame WokenAov;
+				const bool bGotWoken = Session.CaptureAovFrame(
+					BrokenComps, DestructibleViews[v].CamLoc, DestructibleViews[v].CamRot,
+					/*bOrtho=*/false, FovDeg, /*bBase=*/true, /*bHdr=*/true, WokenAov);
+				if (!WeakGCComp.IsValid())
+				{
+					Report.SummaryLog = TEXT("[AgentDataOptics — Destructible] Failed: GeometryCollectionComponent was destroyed during woken capture.");
+					return Report;
+				}
+				if (bGotWoken && bGcIsPurelyTranslucent && WokenGeom.WorldPositions.Num() > 0)
+				{
+					MergeSoftwareTranslucentIntoAovFrame(
+						WokenAov, { &WokenGeom }, DestructibleViews[v].CamLoc, DestructibleViews[v].CamRot,
+						/*bOrthographic=*/false, FovDeg, SafeRes, MaxFgD, /*bPreserveExistingHdr=*/true);
+				}
+				if (bGotIntact[v] && bGotWoken)
+				{
+					++CapturedViewPairs;
+					EvaluateViewPair(DestructibleViews[v], IntactAovs[v], WokenAov);
+				}
 			}
 		}
 		else
 		{
-			// Under -NullRHI, rasterize RootProxyData.ProxyMeshes for IntactAov when present so Intact vs Woken
-			// genuinely measures RootProxy-to-GeometryCollection surface pop instead of comparing IntactGeom to itself!
-			TArray<FActualGpuMeshReadbackData> ProxyGeoms;
-			TArray<const FActualGpuMeshReadbackData*> ProxyGeomPtrs;
-			if (RestCol && RestCol->RootProxyData.ProxyMeshes.Num() > 0)
+			// Under -NullRHI, rasterize RootProxyData.ProxyMeshes for IntactAov when present across all 4 angles.
+			for (int32 v = 0; v < 4; ++v)
 			{
-				const FTransform GcWorldXf = GCComp->GetComponentTransform();
-				// UE 5.9 GeometryCollectionComponent.cpp:6570-6585 & GeometryCollectionISMPoolRenderer.cpp:98-100:
-				// RootProxy meshes render at ProxyRelXf * CompSpaceRootTransform * GcWorldXf.
-				FTransform CompSpaceRootXf = FTransform::Identity;
-				const int32 RootIdx = GCComp->GetRootIndex();
-				const TArray<FTransform3f>& LiveCST = GCComp->GetComponentSpaceTransforms3f();
-				if (LiveCST.IsValidIndex(RootIdx))
+				FAovFrame IntactAov, WokenAov;
+				if (ProxyGeomPtrs.Num() > 0)
 				{
-					CompSpaceRootXf = FTransform(LiveCST[RootIdx]);
+					FCaptureSession::SoftwareRasterizeAovFrame(ProxyGeomPtrs, DestructibleViews[v].CamLoc, DestructibleViews[v].CamRot, /*bOrtho=*/false, FovDeg, SafeRes, IntactAov);
+					FCaptureSession::SoftwareRasterizeAovFrame({ &IntactGeom }, DestructibleViews[v].CamLoc, DestructibleViews[v].CamRot, /*bOrtho=*/false, FovDeg, SafeRes, WokenAov);
 				}
-				else if (const TSharedPtr<FGeometryCollection, ESPMode::ThreadSafe> ColData = RestCol->GetGeometryCollection(); ColData.IsValid())
+				else
 				{
-					int32 ResolvedRoot = (RootIdx != INDEX_NONE && ColData->Transform.IsValidIndex(RootIdx)) ? RootIdx : INDEX_NONE;
-					if (ResolvedRoot == INDEX_NONE)
-					{
-						for (int32 ti = 0; ti < ColData->Parent.Num(); ++ti)
-						{
-							if (ColData->Parent[ti] == FTransformCollection::Invalid)
-							{
-								ResolvedRoot = ti;
-								break;
-							}
-						}
-					}
-					if (ColData->Transform.IsValidIndex(ResolvedRoot))
-					{
-						CompSpaceRootXf = FTransform(ColData->Transform[ResolvedRoot]);
-					}
+					FCaptureSession::SoftwareRasterizeAovFrame({ &IntactGeom }, DestructibleViews[v].CamLoc, DestructibleViews[v].CamRot, /*bOrtho=*/false, FovDeg, SafeRes, IntactAov);
+					WokenAov = IntactAov;
 				}
-				for (int32 pIdx = 0; pIdx < RestCol->RootProxyData.ProxyMeshes.Num(); ++pIdx)
+				if (IntactAov.DepthPixels.Num() == SafeRes * SafeRes && WokenAov.DepthPixels.Num() == SafeRes * SafeRes)
 				{
-					UStaticMesh* ProxySM = RestCol->RootProxyData.ProxyMeshes[pIdx].Get();
-					if (!ProxySM) continue;
-					UStaticMeshComponent* TmpProxyComp = NewObject<UStaticMeshComponent>(GetTransientPackage(), NAME_None, RF_Transient);
-					TmpProxyComp->SetStaticMesh(ProxySM);
-					const FTransform ProxyRelXf(RestCol->RootProxyData.GetMeshTransform(pIdx));
-					TmpProxyComp->SetWorldTransform(ProxyRelXf * CompSpaceRootXf * GcWorldXf);
-					FActualGpuMeshReadbackData ProxyData;
-					if (ExtractActualWorldGeometryForPrimitive(TmpProxyComp, ProxyData) && ProxyData.WorldPositions.Num() > 0)
-					{
-						ProxyGeoms.Add(MoveTemp(ProxyData));
-					}
-				}
-				for (const FActualGpuMeshReadbackData& PG : ProxyGeoms)
-				{
-					ProxyGeomPtrs.Add(&PG);
+					++CapturedViewPairs;
+					EvaluateViewPair(DestructibleViews[v], IntactAov, WokenAov);
 				}
 			}
-			if (ProxyGeomPtrs.Num() > 0)
-			{
-				FCaptureSession::SoftwareRasterizeAovFrame(ProxyGeomPtrs, CamLoc, CamRot, /*bOrtho=*/false, FovDeg, SafeRes, IntactAov);
-				FCaptureSession::SoftwareRasterizeAovFrame({ &IntactGeom }, CamLoc, CamRot, /*bOrtho=*/false, FovDeg, SafeRes, WokenAov);
-			}
-			else
-			{
-				FCaptureSession::SoftwareRasterizeAovFrame({ &IntactGeom }, CamLoc, CamRot, /*bOrtho=*/false, FovDeg, SafeRes, IntactAov);
-				WokenAov = IntactAov;
-			}
-			bCapturedBothAovs = (IntactAov.DepthPixels.Num() == SafeRes * SafeRes && WokenAov.DepthPixels.Num() == SafeRes * SafeRes);
 		}
 
-		const float MaxFgD = Dist * 3.5f;
-		auto IsValidGcFg = [MaxFgD](float Val) -> bool
-		{
-			return FMath::IsFinite(Val) && Val > 0.5f && Val < MaxFgD;
-		};
-		int32 IntactFgCount = 0;
-		int32 WokenFgCount = 0;
-		int32 PopSamples = 0;
-		TArray<float> PopSamplesMm;
-		if (IntactAov.DepthPixels.Num() == SafeRes * SafeRes && WokenAov.DepthPixels.Num() == SafeRes * SafeRes)
-		{
-			const int32 TotalPx = SafeRes * SafeRes;
-			PopSamplesMm.Reserve(TotalPx / 4);
-			for (int32 i = 0; i < TotalPx; ++i)
-			{
-				if (IsValidGcFg(IntactAov.DepthPixels[i].R)) ++IntactFgCount;
-				if (IsValidGcFg(WokenAov.DepthPixels[i].R)) ++WokenFgCount;
-			}
-			for (int32 y = 2; y < SafeRes - 2; ++y)
-			{
-				for (int32 x = 2; x < SafeRes - 2; ++x)
-				{
-					const int32 Idx = y * SafeRes + x;
-					const float D0 = IntactAov.DepthPixels[Idx].R;
-					const float D1 = WokenAov.DepthPixels[Idx].R;
-					if (!IsValidGcFg(D0))
-					{
-						if (IsValidGcFg(IntactAov.DepthPixels[y * SafeRes + (x - 2)].R) && IsValidGcFg(IntactAov.DepthPixels[y * SafeRes + (x + 2)].R) &&
-							IsValidGcFg(IntactAov.DepthPixels[(y - 2) * SafeRes + x].R) && IsValidGcFg(IntactAov.DepthPixels[(y + 2) * SafeRes + x].R))
-						{
-							++Report.IntactRootProxyPinholePixels;
-						}
-					}
-					else if (IsValidGcFg(D1))
-					{
-						const float DiffMm = FMath::Abs(D0 - D1) * 10.0f;
-						if (FMath::IsFinite(DiffMm))
-						{
-							PopSamplesMm.Add(DiffMm);
-							++PopSamples;
-						}
-					}
-				}
-			}
-		}
-		if (PopSamplesMm.Num() > 0)
-		{
-			// Use P95 pop so localized 2-5% seam cracks or chunk offsets are never diluted below noise floor by arithmetic mean!
-			PopSamplesMm.Sort();
-			const int32 P95Idx = FMath::Clamp((PopSamplesMm.Num() * 95) / 100, 0, PopSamplesMm.Num() - 1);
-			Report.RootProxyToCollectionSurfacePopMm = PopSamplesMm[P95Idx];
-		}
-		else if (IntactFgCount > 0 && WokenFgCount > 0)
-		{
-			// Both passes rendered visible geometry with ZERO pixel overlap -> gross misalignment between RootProxy and Collection!
-			Report.RootProxyToCollectionSurfacePopMm = Span * 10.0f;
-		}
+		const bool bCapturedBothAovs = (CapturedViewPairs == 4);
+		const int32 IntactFgCount = TotalIntactFgCount;
+		const int32 WokenFgCount = TotalWokenFgCount;
+		const FAovFrame& IntactAov = WorstViewIntactAov;
 
 		// Compute rotation-invariant fractured shard dispersion (2 * max centroid radius: live minus rest, clamped >= 0)
 		// over the exact same GeometryGroup vertex set so rigid rotations yield 0.0 cm instead of AABB diagonal inflation!

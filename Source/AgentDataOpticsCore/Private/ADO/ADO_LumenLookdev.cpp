@@ -5,6 +5,7 @@
 #if ADO_WITH_LUMEN_LOOKDEV
 
 #include "ADO/ADO_OptionalBackends.h"
+#include "ADO/ADO_OpticsShared.h"
 #include "ADO/ADO_PngStrip.h"
 #include "ADO/ADO_RhiGuards.h"
 
@@ -284,6 +285,7 @@ namespace ADO_NS
 		// fallback (Groom/ISM/procedural meshes) while preventing huge fixed particle cubes (e.g. +-350 cm Cascade/Niagara)
 		// from zooming out solid-mesh character lookdev framing.
 		TArray<const FActualGpuMeshReadbackData*> Geoms;
+		TArray<const FActualGpuMeshReadbackData*> TranslucentGeoms;
 		FBox CombinedNonFxBounds(ForceInit);
 		FBox CombinedFxBounds(ForceInit);
 		for (UPrimitiveComponent* P : Comps)
@@ -291,6 +293,13 @@ namespace ADO_NS
 			if (const FActualGpuMeshReadbackData* G = Session.GetOrReadGeometry(P))
 			{
 				Geoms.Add(G);
+				// Gate software depth-proxy strictly on PURELY translucent components (matching ADO_MultiComponent) so
+				// mixed opaque+translucent assets (e.g. MetaHuman Head with opaque skin + translucent eye shell/tearline)
+				// never z-fight opaque GPU G-Buffer normals or mask UE-350323 checks!
+				if (IsComponentPurelyTranslucentMaterial(P) && G->Indices.Num() >= 3)
+				{
+					TranslucentGeoms.Add(G);
+				}
 				FBox CompGeomBounds(ForceInit);
 				for (int32 vi = 0; vi < G->WorldPositions.Num(); ++vi)
 				{
@@ -336,7 +345,20 @@ namespace ADO_NS
 		// Audit TargetActor and nearby scene for unlit/image-plane backdrops casting shadow or DFAO (UE 5.9 Known Issue #5)
 		LumenLookdevDetail::AuditUnlitBackdropsForShadowAndDfao(TargetActor, Center, Span, Report);
 
-		// 4-angle polar-included orbit: 0 deg Front Key, 120 deg 3/4 Rim, 240 deg Rear Shadow, Overhead (-65 deg pitch)
+		// 4-angle polar-included orbit oriented to the actor's intrinsic frame (tracks rotated props and Mixamo/Blender
+		// -Y/+X rigs while matching world (0, +Y, +Z) identically on identity-transform assets):
+		// 0 deg Front Key, 120 deg 3/4 Rim, 240 deg Rear Shadow, Overhead (-65 deg pitch).
+		const FIntrinsicCharacterFrame LookdevFrame = DeriveActorLookdevFrame(TargetActor);
+		const FVector OrbitFwd = LookdevFrame.FwdAxis;
+		const FVector OrbitLeft = LookdevFrame.LeftAxis;
+		const FVector OrbitUp = LookdevFrame.UpAxis;
+		auto OrbitCamLoc = [&](double AzimuthDeg, double HorzScale, double UpScale) -> FVector
+		{
+			const double Rad = FMath::DegreesToRadians(AzimuthDeg);
+			return Center +
+				(OrbitLeft * FMath::Sin(Rad) + OrbitFwd * FMath::Cos(Rad)) * (static_cast<double>(Span) * HorzScale) +
+				OrbitUp * (static_cast<double>(Span) * UpScale);
+		};
 		struct FLookdevViewSpec
 		{
 			const TCHAR* Name;
@@ -344,10 +366,10 @@ namespace ADO_NS
 			FVector UpHint;
 		};
 		const FLookdevViewSpec Views[4] = {
-			{ TEXT("Front_0deg"),     Center + FVector(0.0, Span * 2.2, Span * 0.25), FVector::UpVector },
-			{ TEXT("Rim_120deg"),     Center + FVector(FMath::Sin(FMath::DegreesToRadians(120.0)) * Span * 2.2, FMath::Cos(FMath::DegreesToRadians(120.0)) * Span * 2.2, Span * 0.25), FVector::UpVector },
-			{ TEXT("Shadow_240deg"),  Center + FVector(FMath::Sin(FMath::DegreesToRadians(240.0)) * Span * 2.2, FMath::Cos(FMath::DegreesToRadians(240.0)) * Span * 2.2, Span * 0.25), FVector::UpVector },
-			{ TEXT("Overhead_65deg"), Center + FVector(0.0, Span * 0.93, Span * 2.00), FVector(0.0, -1.0, 0.0) },
+			{ TEXT("Front_0deg"),     OrbitCamLoc(0.0,   2.2,  0.25), OrbitUp },
+			{ TEXT("Rim_120deg"),     OrbitCamLoc(120.0, 2.2,  0.25), OrbitUp },
+			{ TEXT("Shadow_240deg"),  OrbitCamLoc(240.0, 2.2,  0.25), OrbitUp },
+			{ TEXT("Overhead_65deg"), OrbitCamLoc(0.0,   0.93, 2.00), -OrbitFwd },
 		};
 
 		// Warm up Virtual Textures (e.g. MetaHuman *_VT skin/clothing) before View 0 so cold VT mips never read greyscale
@@ -364,6 +386,7 @@ namespace ADO_NS
 		int32 WorstViewIdx = 0;
 		float WorstViewScore = -1.0f;
 		int32 TotalFgCount = 0;
+		int32 TotalOpaqueFgCount = 0;
 		double BaseLumWeightedSum = 0.0;
 		TArray<float> AllHdrLums;
 
@@ -380,10 +403,27 @@ namespace ADO_NS
 			const double TanHalfFov = FMath::Tan(FMath::DegreesToRadians(35.0 * 0.5));
 
 			FAovFrame Aov;
+			TBitArray<> FilledTranslucentMask;
 			bool bCapturedView = false;
 			if (Session.HasHardwareRhi())
 			{
 				bCapturedView = Session.CaptureAovFrame(Comps, CamLoc, CamRot, /*bOrtho=*/false, 35.0f, /*bBase=*/true, /*bHdr=*/true, Aov);
+				// Translucent/glass/sheer hero props write live GPU HdrColorPixels but skip UE 5.9 SCS_SceneDepth;
+				// merge software depth+geometric normals ONLY for translucent coverage while preserving live GPU HDR!
+				if (bCapturedView && TranslucentGeoms.Num() > 0)
+				{
+					MergeSoftwareTranslucentIntoAovFrame(
+						Aov,
+						TranslucentGeoms,
+						CamLoc,
+						CamRot,
+						/*bOrthographic=*/false,
+						35.0f,
+						SafeRes,
+						MaxFgDepth,
+						/*bPreserveExistingHdr=*/true,
+						&FilledTranslucentMask);
+				}
 			}
 			else
 			{
@@ -399,8 +439,11 @@ namespace ADO_NS
 			const int32 NumPx = Aov.Width * Aov.Height;
 			TArray<bool> IsFg;
 			IsFg.Init(false, NumPx);
+			TArray<bool> IsOpaqueFg;
+			IsOpaqueFg.Init(false, NumPx);
 
 			int32 ViewFgCount = 0;
+			int32 ViewOpaqueFgCount = 0;
 			int32 ViewNanCount = 0;
 			int32 ViewInfClipCount = 0;
 			int32 CrushedCount = 0;
@@ -421,8 +464,14 @@ namespace ADO_NS
 			{
 				const float D = Aov.DepthPixels.IsValidIndex(i) ? Aov.DepthPixels[i].R : 0.0f;
 				if (!FMath::IsFinite(D) || D <= 0.5f || D >= MaxFgDepth) continue;
+				const bool bIsTranslucentProxyPx = (FilledTranslucentMask.IsValidIndex(i) && FilledTranslucentMask[i]);
 				IsFg[i] = true;
 				++ViewFgCount;
+				if (!bIsTranslucentProxyPx)
+				{
+					IsOpaqueFg[i] = true;
+					++ViewOpaqueFgCount;
+				}
 
 				bool bBaseFinite = true;
 				if (Aov.BaseColorPixels.IsValidIndex(i))
@@ -483,14 +532,18 @@ namespace ADO_NS
 						if (NdotV < 0.35)
 						{
 							++GrazingCount;
-							if (bHdrPositiveInf || (bHdrFinite && HdrLum > FMath::Max(BaseLum * 3.5f, 0.85f)))
+							// On translucent proxy pixels, BaseColor is synthetic neutral grey (SCS_BaseColor skips translucent);
+							// evaluate grazing glare directly against linear HDR threshold instead of synthetic BaseLum * 3.5.
+							const float GlareThresh = bIsTranslucentProxyPx ? 1.5f : FMath::Max(BaseLum * 3.5f, 0.85f);
+							if (bHdrPositiveInf || (bHdrFinite && HdrLum > GlareThresh))
 							{
 								++GrazingGlareCount;
 							}
 						}
 
-						// Interior non-silhouette normal-vs-depth consistency check (UE-350323 reflection black-spot detector)
-						if (Px > 0 && Px + 1 < Aov.Width && Py > 0 && Py + 1 < Aov.Height)
+						// Interior non-silhouette normal-vs-depth consistency check (UE-350323 reflection black-spot detector).
+						// Skip translucent depth-proxy pixels (which carry software geometric normals, not opaque G-Buffer normals).
+						if (!bIsTranslucentProxyPx && Px > 0 && Px + 1 < Aov.Width && Py > 0 && Py + 1 < Aov.Height)
 						{
 							const float DL = Aov.DepthPixels[i - 1].R;
 							const float DR = Aov.DepthPixels[i + 1].R;
@@ -536,15 +589,25 @@ namespace ADO_NS
 				}
 			}
 
-			const FBaseColorStats Stats = EvaluateBaseColorAndHdrOptics(Aov.BaseColorPixels, Aov.HdrColorPixels, IsFg, Aov.Width, Aov.Height, nullptr);
+			// Evaluate BaseColor albedo metrics (MeanLum/Coal/Snow/Checkerboard) strictly on opaque G-Buffer pixels
+			// so synthetic neutral-grey translucent proxy BaseColor never fabricates albedo luminance or dilutes coal/snow!
+			// Evaluate HDR clipping across ALL foreground pixels (including live GPU translucent HDR).
+			const FBaseColorStats HdrAllStats = EvaluateBaseColorAndHdrOptics(Aov.BaseColorPixels, Aov.HdrColorPixels, IsFg, Aov.Width, Aov.Height, nullptr);
+			const FBaseColorStats OpaqueBaseStats = (ViewOpaqueFgCount > 0)
+				? ((ViewOpaqueFgCount == ViewFgCount) ? HdrAllStats : EvaluateBaseColorAndHdrOptics(Aov.BaseColorPixels, Aov.HdrColorPixels, IsOpaqueFg, Aov.Width, Aov.Height, nullptr))
+				: FBaseColorStats();
 			TotalFgCount += ViewFgCount;
-			BaseLumWeightedSum += static_cast<double>(Stats.MeanLuminance) * static_cast<double>(ViewFgCount);
-			Report.DarkCoalRatio = FMath::Max(Report.DarkCoalRatio, Stats.DarkCoalRatio);
-			Report.BlownSnowRatio = FMath::Max(Report.BlownSnowRatio, Stats.BlownWhiteRatio);
+			TotalOpaqueFgCount += ViewOpaqueFgCount;
+			if (ViewOpaqueFgCount > 0)
+			{
+				BaseLumWeightedSum += static_cast<double>(OpaqueBaseStats.MeanLuminance) * static_cast<double>(ViewOpaqueFgCount);
+				Report.DarkCoalRatio = FMath::Max(Report.DarkCoalRatio, OpaqueBaseStats.DarkCoalRatio);
+				Report.BlownSnowRatio = FMath::Max(Report.BlownSnowRatio, OpaqueBaseStats.BlownWhiteRatio);
+				Report.CheckerboardScore = FMath::Max(Report.CheckerboardScore, OpaqueBaseStats.CheckerboardScore);
+				Report.bFallbackMaterialDetected = Report.bFallbackMaterialDetected || OpaqueBaseStats.bFallbackDetected;
+			}
 			const float ViewInfClipRatio = (ViewFgCount > 0) ? (static_cast<float>(ViewInfClipCount) / static_cast<float>(ViewFgCount)) : 0.0f;
-			Report.HdrClippedHighlightRatio = FMath::Max(Report.HdrClippedHighlightRatio, FMath::Max(Stats.HdrClippedRatio, ViewInfClipRatio));
-			Report.CheckerboardScore = FMath::Max(Report.CheckerboardScore, Stats.CheckerboardScore);
-			Report.bFallbackMaterialDetected = Report.bFallbackMaterialDetected || Stats.bFallbackDetected;
+			Report.HdrClippedHighlightRatio = FMath::Max(Report.HdrClippedHighlightRatio, FMath::Max(HdrAllStats.HdrClippedRatio, ViewInfClipRatio));
 			const float ViewCrushed = (ViewFgCount > 0) ? static_cast<float>(CrushedCount) / static_cast<float>(ViewFgCount) : 0.0f;
 			const float ViewGlare = (GrazingCount > 0) ? static_cast<float>(GrazingGlareCount) / static_cast<float>(GrazingCount) : 0.0f;
 			const float ViewNegNoV = (InteriorPixelCount > 0) ? static_cast<float>(NegativeNoVCount) / static_cast<float>(InteriorPixelCount) : 0.0f;
@@ -555,12 +618,12 @@ namespace ADO_NS
 			Report.SubGeometricReflectionBlackSpotRatio = FMath::Max(Report.SubGeometricReflectionBlackSpotRatio, ViewSubGeoBlack);
 			++Report.EvaluatedViewCount;
 
-			const float ViewScore = ViewGlare * 2.0f + Stats.HdrClippedRatio * 3.0f + ViewInfClipRatio * 3.0f +
+			const float ViewScore = ViewGlare * 2.0f + HdrAllStats.HdrClippedRatio * 3.0f + ViewInfClipRatio * 3.0f +
 				(MaxAllowedCrushedBlackRatio < 1.0f ? ViewCrushed * 3.0f : 0.0f) +
 				(MaxAllowedNegativeNoVRatio < 1.0f ? ViewNegNoV * 4.0f : 0.0f) +
 				(MaxAllowedSubGeoBlackSpotRatio < 1.0f ? ViewSubGeoBlack * 4.0f : 0.0f) +
-				Stats.DarkCoalRatio + Stats.BlownWhiteRatio +
-				(Stats.bFallbackDetected ? 10.0f : 0.0f) + (ViewNanCount > 0 ? (20.0f + static_cast<float>(ViewNanCount) * 0.01f) : 0.0f);
+				OpaqueBaseStats.DarkCoalRatio + OpaqueBaseStats.BlownWhiteRatio +
+				(OpaqueBaseStats.bFallbackDetected ? 10.0f : 0.0f) + (ViewNanCount > 0 ? (20.0f + static_cast<float>(ViewNanCount) * 0.01f) : 0.0f);
 			if (StripAov.Width == 0)
 			{
 				StripAov = Aov;
@@ -579,7 +642,7 @@ namespace ADO_NS
 		}
 
 		Report.ForegroundPixelCount = TotalFgCount;
-		Report.MeanBaseColorLuminance = (TotalFgCount > 0) ? static_cast<float>(BaseLumWeightedSum / static_cast<double>(TotalFgCount)) : 0.0f;
+		Report.MeanBaseColorLuminance = (TotalOpaqueFgCount > 0) ? static_cast<float>(BaseLumWeightedSum / static_cast<double>(TotalOpaqueFgCount)) : 0.0f;
 
 		if (AllHdrLums.Num() >= 10)
 		{

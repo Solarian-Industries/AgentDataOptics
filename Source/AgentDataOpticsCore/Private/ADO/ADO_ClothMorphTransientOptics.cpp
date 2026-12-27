@@ -7,6 +7,7 @@
 
 #if ADO_WITH_CLOTH_MORPH_TRANSIENT_OPTICS
 
+#include "ADO/ADO_OpticsShared.h"
 #include "ADO/ADO_PngStrip.h"
 #include "ADO/ADO_RhiGuards.h"
 
@@ -942,42 +943,6 @@ namespace ADO_NS
 				}
 			}
 			return static_cast<uint8>(static_cast<uint8>(EWeightMapTargetCommon::FirstUserTarget) + FallbackOffsetFromFirstUser);
-		}
-
-		static bool GetSkelUpdateClothInEditor(const USkeletalMeshComponent* Comp)
-		{
-#if WITH_EDITOR
-			return Comp ? Comp->GetUpdateClothInEditor() : false;
-#else
-			(void)Comp;
-			return false;
-#endif
-		}
-
-		static void SetSkelUpdateClothInEditor(USkeletalMeshComponent* Comp, bool bValue)
-		{
-			if (Comp)
-			{
-				Comp->SetUpdateClothInEditor(bValue);
-			}
-		}
-
-		static bool GetSkelUpdateAnimInEditor(const USkeletalMeshComponent* Comp)
-		{
-#if WITH_EDITOR
-			return Comp ? Comp->GetUpdateAnimationInEditor() : false;
-#else
-			(void)Comp;
-			return false;
-#endif
-		}
-
-		static void SetSkelUpdateAnimInEditor(USkeletalMeshComponent* Comp, bool bValue)
-		{
-			if (Comp)
-			{
-				Comp->SetUpdateAnimationInEditor(bValue);
-			}
 		}
 
 		static void RecomputeSmoothNormals(const TArray<FVector3f>& Pos, const TArray<uint32>& Indices, TArray<FVector3f>& OutNormals)
@@ -2954,123 +2919,6 @@ namespace ADO_NS
 		bool bCapturedLiveEarly = false;
 		bool bCapturedLiveSettled = false;
 
-		auto RefreshComponentMorphCurvesWithoutAnimEval = [](USkeletalMeshComponent* Comp)
-		{
-			if (!IsValid(Comp)) return;
-			TWeakObjectPtr<USkeletalMeshComponent> WeakComp(Comp);
-
-			// Join any in-flight parallel cloth simulation and animation evaluation tasks safely before touching transforms or curves
-			Comp->WaitForExistingParallelClothSimulation_GameThread();
-			if (!WeakComp.IsValid()) return;
-			(void)Comp->GetBoneSpaceTransformsView();
-			if (!WeakComp.IsValid()) return;
-
-			if (Comp->GetNumComponentSpaceTransforms() == 0 && !Comp->LeaderPoseComponent.IsValid())
-			{
-				if (Comp->AllocateTransformData())
-				{
-					const bool bPrevEnableAnim = (Comp->bEnableAnimation != 0);
-					if (!bPrevEnableAnim)
-					{
-						Comp->bEnableAnimation = true;
-					}
-					Comp->RefreshBoneTransforms(nullptr);
-					if (!WeakComp.IsValid()) return;
-					Comp->bEnableAnimation = bPrevEnableAnim;
-				}
-			}
-
-			const USkeletalMesh* Mesh = Comp->GetSkeletalMeshAsset();
-			if (!IsValid(Mesh)) return;
-
-			// Merge active AnimInstance / LinkedAnimInstances / PostProcessInstance morph curves FIRST (honoring
-			// GetAllowedAnimCurveEvaluate() and !GetDisablePostProcessBlueprint()), then overlay LeaderPoseComponent
-			// and explicit Comp->GetMorphTargetCurves() STRICTLY LAST so SetMorphTarget weights (including 0.0f)
-			// always win over clip/AnimBP curves without calling RefreshCurves() or advancing animation time.
-			TMap<FName, float> CombinedMorphCurves;
-			auto AccumulateInstMorphCurves = [&CombinedMorphCurves](const UAnimInstance* Inst)
-			{
-				if (IsValid(Inst))
-				{
-					Inst->AppendAnimationCurveList(EAnimCurveType::MorphTargetCurve, CombinedMorphCurves);
-				}
-			};
-			USkeletalMeshComponent* LeaderSMC = Cast<USkeletalMeshComponent>(Comp->LeaderPoseComponent.Get());
-			if (IsValid(LeaderSMC))
-			{
-				TWeakObjectPtr<USkeletalMeshComponent> WeakLeader(LeaderSMC);
-				LeaderSMC->WaitForExistingParallelClothSimulation_GameThread();
-				if (!WeakComp.IsValid() || !WeakLeader.IsValid()) return;
-				(void)LeaderSMC->GetBoneSpaceTransformsView();
-				if (!WeakComp.IsValid() || !WeakLeader.IsValid()) return;
-				if (LeaderSMC->GetAllowedAnimCurveEvaluate())
-				{
-					AccumulateInstMorphCurves(LeaderSMC->GetAnimInstance());
-					PRAGMA_DISABLE_DEPRECATION_WARNINGS
-					for (const UAnimInstance* LinkedInst : AsConst(*LeaderSMC).GetLinkedAnimInstances())
-					{
-						AccumulateInstMorphCurves(LinkedInst);
-					}
-					PRAGMA_ENABLE_DEPRECATION_WARNINGS
-					if (!LeaderSMC->GetDisablePostProcessBlueprint())
-					{
-						AccumulateInstMorphCurves(LeaderSMC->GetPostProcessInstance());
-					}
-				}
-			}
-			if (Comp->GetAllowedAnimCurveEvaluate())
-			{
-				if (!IsValid(LeaderSMC))
-				{
-					AccumulateInstMorphCurves(Comp->GetAnimInstance());
-					PRAGMA_DISABLE_DEPRECATION_WARNINGS
-					for (const UAnimInstance* LinkedInst : AsConst(*Comp).GetLinkedAnimInstances())
-					{
-						AccumulateInstMorphCurves(LinkedInst);
-					}
-					PRAGMA_ENABLE_DEPRECATION_WARNINGS
-				}
-				if (!Comp->GetDisablePostProcessBlueprint())
-				{
-					AccumulateInstMorphCurves(Comp->GetPostProcessInstance());
-				}
-			}
-			if (IsValid(LeaderSMC))
-			{
-				for (const auto& KV : LeaderSMC->GetMorphTargetCurves())
-				{
-					CombinedMorphCurves.Add(KV.Key, KV.Value);
-				}
-			}
-			for (const auto& KV : Comp->GetMorphTargetCurves())
-			{
-				CombinedMorphCurves.Add(KV.Key, KV.Value);
-			}
-
-			Comp->ActiveMorphTargets.Reset();
-			Comp->MorphTargetWeights.Init(0.0f, Mesh->GetMorphTargets().Num());
-			if (CombinedMorphCurves.Num() > 0)
-			{
-				FAnimationRuntime::AppendActiveMorphTargets(Mesh, CombinedMorphCurves, Comp->ActiveMorphTargets, Comp->MorphTargetWeights);
-			}
-
-			// Bump bone transform revision + force MeshObject update via public ClearMotionVector(), refresh kinematic/per-poly
-			// physics bodies, and mark render/cloth state dirty (deferring SendAllEndOfFrameUpdates() to scope exit so repeated
-			// unrendered updates never overwrite Slot.DynamicData in UE 5.9 FSkeletalMeshUpdateChannel::Replay).
-			Comp->FinalizeBoneTransform();
-			if (!WeakComp.IsValid()) return;
-			Comp->UpdateComponentToWorld();
-			Comp->RefreshFollowerComponents();
-			Comp->ClearMotionVector();
-			if (Comp->GetNumComponentSpaceTransforms() > 0 && (Comp->Bodies.Num() > 0 || Comp->bEnablePerPolyCollision))
-			{
-				Comp->UpdateKinematicBonesToAnim(Comp->GetComponentSpaceTransforms(), ETeleportType::TeleportPhysics, /*bNeedsSkinning=*/true);
-			}
-			Comp->MarkRenderTransformDirty();
-			Comp->MarkRenderDynamicDataDirty();
-			Comp->UpdateClothTransform();
-		};
-
 		// Optional Live 120 Hz Two-Phase Transient Simulation when BodySkel & ClothSkel are registered in a valid UWorld
 		UWorld* LiveWorld = ClothSkel ? ClothSkel->GetWorld() : (BodySkel ? BodySkel->GetWorld() : nullptr);
 		if (IsValid(LiveWorld) && IsValid(BodySkel) && IsValid(ClothSkel) &&
@@ -3080,8 +2928,8 @@ namespace ADO_NS
 			const int32 PrevBodyForcedLod = BodySkel->GetForcedLOD();
 			const int32 PrevClothForcedLod = ClothSkel->GetForcedLOD();
 			const bool bPrevBodySuppress = (BodySkel->bSuppressNotifyEventDispatch != 0);
-			const bool bPrevBodyAnimInEditor = GetSkelUpdateAnimInEditor(BodySkel);
-			const bool bPrevClothAnimInEditor = GetSkelUpdateAnimInEditor(ClothSkel);
+			const bool bPrevBodyAnimInEditor = GetSkelUpdateAnimationInEditor(BodySkel);
+			const bool bPrevClothAnimInEditor = GetSkelUpdateAnimationInEditor(ClothSkel);
 			const bool bPrevClothInEditor = GetSkelUpdateClothInEditor(ClothSkel);
 			const EVisibilityBasedAnimTickOption PrevClothVisTick = ClothSkel->VisibilityBasedAnimTickOption;
 			const bool bPrevWaitParallel = (ClothSkel->bWaitForParallelClothTask != 0);
@@ -3175,14 +3023,14 @@ namespace ADO_NS
 				if (USkeletalMeshComponent* BFinal = WeakBody.Get(); IsValid(BFinal))
 				{
 					BFinal->bSuppressNotifyEventDispatch = bPrevBodySuppress;
-					SetSkelUpdateAnimInEditor(BFinal, bPrevBodyAnimInEditor);
+					SetSkelUpdateAnimationInEditor(BFinal, bPrevBodyAnimInEditor);
 				}
 				if (USkeletalMeshComponent* CFinal = WeakCloth.Get(); IsValid(CFinal))
 				{
 					if (CFinal != WeakBody.Get())
 					{
 						CFinal->bSuppressNotifyEventDispatch = bPrevClothSuppress;
-						SetSkelUpdateAnimInEditor(CFinal, bPrevClothAnimInEditor);
+						SetSkelUpdateAnimationInEditor(CFinal, bPrevClothAnimInEditor);
 					}
 					SetSkelUpdateClothInEditor(CFinal, bPrevClothInEditor);
 					CFinal->VisibilityBasedAnimTickOption = PrevClothVisTick;
@@ -3200,7 +3048,7 @@ namespace ADO_NS
 			};
 
 			BodySkel->bSuppressNotifyEventDispatch = true;
-			SetSkelUpdateAnimInEditor(BodySkel, true);
+			SetSkelUpdateAnimationInEditor(BodySkel, true);
 			BodySkel->SetForcedLOD(TargetBody.ActiveLOD + 1);
 			BodySkel->UpdateLODStatus();
 			ClothSkel->SetForcedLOD(FMath::Max(0, Config.ActiveLOD) + 1);
@@ -3208,7 +3056,7 @@ namespace ADO_NS
 			ClothSkel->bSuppressNotifyEventDispatch = true;
 			ClothSkel->bWaitForParallelClothTask = false;
 			ClothSkel->VisibilityBasedAnimTickOption = EVisibilityBasedAnimTickOption::AlwaysTickPoseAndRefreshBones;
-			SetSkelUpdateAnimInEditor(ClothSkel, true);
+			SetSkelUpdateAnimationInEditor(ClothSkel, true);
 			SetSkelUpdateClothInEditor(ClothSkel, true);
 
 			const float SafeHz = FMath::Clamp(Config.SubstepHz, 30.0f, 240.0f);
