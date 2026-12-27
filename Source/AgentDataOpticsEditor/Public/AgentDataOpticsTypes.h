@@ -126,9 +126,13 @@ struct AGENTDATAOPTICSEDITOR_API FADOMeshValidationStamp
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
 	float P95UvAreaStretchRatio = 1.0f;
 
-	/** 95th-percentile 2x2 UV0 Jacobian singular-value anisotropy (sigma_max / sigma_min; > 3.5 trips MESH_UV_ANISOTROPIC_OVAL_WARP). */
+	/** Peak 2x2 UV0 Jacobian singular-value anisotropy (sigma_max / sigma_min) inside FocusRadiusCm. */
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
 	float MaxUvAnisotropyRatio = 1.0f;
+
+	/** 95th-percentile 2x2 UV0 Jacobian singular-value anisotropy (sigma_max / sigma_min; > 3.5 trips MESH_UV_ANISOTROPIC_OVAL_WARP). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	float P95UvAnisotropyRatio = 1.0f;
 
 	/** Detected "Micro Skin Tiling" scalar parameter on the active skin material (0 when absent). */
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")

@@ -1432,9 +1432,10 @@ namespace ADO_NS
 						FVector::DistSquared(P1, P2),
 						FVector::DistSquared(P2, P0))));
 
-					// Exact triangle-chord Lipschitz lower bound: an interior/edge point can only dip below PokeThroughFloorMm
-					// when MinCornerMm - 0.5 * MaxEdgeMm < PokeThroughFloorMm.
-					if (MaxEdgeMm > 0.5f && (MinCornerMm - 0.5f * MaxEdgeMm) < PokeThroughFloorMm)
+					// Exact triangle-chord Lipschitz lower bound: every point inside a triangle of maximum edge length L lies
+					// within at most L / sqrt(3) (~0.57735 * L, acute circumradius bound) of its nearest corner, so using 0.60 * L
+					// guarantees zero false-negative culls on acute triangles while skipping safely elevated triangles.
+					if (MaxEdgeMm > 0.5f && (MinCornerMm - 0.60f * MaxEdgeMm) < PokeThroughFloorMm)
 					{
 						bool bTriChordPoked = false;
 						float TriWorstMm = MinCornerMm;

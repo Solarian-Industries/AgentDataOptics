@@ -1078,6 +1078,43 @@ bool FADOWave2ExistingLensUpgradesTest::RunTest(const FString& Parameters)
 			TestFalse(TEXT("Case 12e: MissingSkelUsageMat was NOT mutated by read-only audit"),
 				MissingSkelUsageMat->GetUsageByFlag(MATUSAGE_SkeletalMesh));
 
+			// Also verify a material that HAS MATUSAGE_SkeletalMesh (so CheckComponentHasFallbackOrInvalidMaterial is false!)
+			// still catches missing MATUSAGE_MorphTargets when active morph weights exist.
+			TStrongObjectPtr<UMaterial> SkelOnlyNoMorphMat = ADOWave2TestInternal::BuildConstantRoughnessMaterial(
+				TEXT("ADO_W2_SkelOnlyNoMorphMat"), FLinearColor(0.5f, 0.5f, 0.5f, 1.0f), 0.50f, /*bTwoSided=*/false, /*bEnableSkeletalMeshUsage=*/true);
+			SkelOnlyNoMorphMat->bAutomaticallySetUsageInEditor = false;
+			PRAGMA_DISABLE_DEPRECATION_WARNINGS
+			SkelOnlyNoMorphMat->bUsedWithMorphTargets = false;
+			PRAGMA_ENABLE_DEPRECATION_WARNINGS
+			UMorphTarget* TestMorph = NewObject<UMorphTarget>(HelperBuckleMesh.Get(), TEXT("TestActiveMorph"));
+			{
+				FMorphTargetLODModel& MorphLod0 = TestMorph->GetMorphLODModels().AddDefaulted_GetRef();
+				MorphLod0.NumBaseMeshVerts = 144;
+				MorphLod0.SectionIndices.Add(0);
+				FMorphTargetDelta MorphD;
+				MorphD.PositionDelta = FVector3f(0.0f, 0.0f, 1.0f);
+				MorphD.SourceIdx = 0u;
+				MorphLod0.Vertices.Add(MorphD);
+				MorphLod0.NumVertices = 1;
+			}
+			HelperBuckleMesh->RegisterMorphTarget(TestMorph, /*bInvalidateRenderData=*/false);
+			HelperBuckleMesh->InitMorphTargets();
+			AActor* MorphHazAct = HazWorld->SpawnActor<AActor>();
+			USkeletalMeshComponent* MorphSkelComp = NewObject<USkeletalMeshComponent>(MorphHazAct, TEXT("MorphUsageSkelComp"));
+			MorphSkelComp->SetSkeletalMesh(HelperBuckleMesh.Get());
+			MorphSkelComp->SetMaterial(0, SkelOnlyNoMorphMat.Get());
+			MorphHazAct->SetRootComponent(MorphSkelComp);
+			MorphSkelComp->RegisterComponent();
+			MorphSkelComp->SetMorphTarget(TEXT("TestActiveMorph"), 0.75f);
+			const FADOLumenLightingHazardsReport MorphHazRep = Sub->AuditLumenAndRayTracingSceneHazards(MorphHazAct);
+			TestTrue(FString::Printf(TEXT("Case 12e: Valid skeletal material missing MATUSAGE_MorphTargets is caught (%s)"), *MorphHazRep.SummaryLog),
+				MorphHazRep.MissingMaterialUsageFlagCount >= 1 &&
+				MorphHazRep.FailureCodes.Contains(TEXT("MATERIAL_MISSING_REQUIRED_USAGE_FLAG")));
+			MorphSkelComp->UnregisterComponent();
+			MorphHazAct->Destroy();
+			HelperBuckleMesh->UnregisterMorphTarget(TestMorph, /*bInvalidateRenderData=*/false);
+			HelperBuckleMesh->InitMorphTargets();
+
 			// Clean at uniform 1.00x scale -> 0 helper bone scale buckles
 			const FADOSkinWeightOpticsReport CleanBuckle = Sub->AuditSkeletalSkinWeightsAndDeformationStages(
 				BuckleComp, nullptr, 0, /*bRunSyntheticStressPoses=*/false);

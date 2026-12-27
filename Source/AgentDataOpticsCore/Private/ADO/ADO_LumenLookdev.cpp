@@ -2379,19 +2379,23 @@ namespace ADO_NS
 			}
 
 			// 16. Read-only UMaterial::GetUsageByFlag pre-flight audit (zero CheckMaterialUsage/SetMaterialUsage mutation!).
-			if (CheckComponentHasFallbackOrInvalidMaterial(P, /*bVerifyRuntimeShaderMap=*/false))
+			// Always run on all non-default materials rather than gating behind CheckComponentHasFallbackOrInvalidMaterial,
+			// which does not check MATUSAGE_MorphTargets, MATUSAGE_Nanite, MATUSAGE_InstancedStaticMeshes, or MATUSAGE_GeometryCollections.
 			{
 				const UMaterial* DefaultSurf = UMaterial::GetDefaultMaterial(MD_Surface);
 				const UClass* NativeGroomCls = FindFirstObject<UClass>(TEXT("GroomComponent"), EFindFirstObjectOptions::NativeFirst);
 				const bool bIsGroomComp = (NativeGroomCls && P->IsA(NativeGroomCls)) ||
 					CompClassName.Contains(TEXT("GroomComponent"), ESearchCase::IgnoreCase);
 
-				// Precompute active-LOD cloth material slots on USkinnedMeshComponent so MATUSAGE_Clothing is ONLY required on cloth sections!
+				// Precompute active-LOD cloth & active-morph material slots on USkinnedMeshComponent so MATUSAGE_Clothing and
+				// MATUSAGE_MorphTargets are ONLY required on sections actually affected on ActiveLod!
 				TSet<int32> ClothMaterialSlots;
+				TSet<int32> MorphMaterialSlots;
 				bool bUsesDeformerOnActiveLod = false;
 				if (const USkinnedMeshComponent* SkP = Cast<USkinnedMeshComponent>(P))
 				{
 					int32 ActiveLod = 0;
+					const USkinnedAsset* SkAsset = SkP->GetSkinnedAsset();
 					if (const FSkeletalMeshRenderData* SkRD = SkP->GetSkeletalMeshRenderData(); SkRD && SkRD->LODRenderData.Num() > 0)
 					{
 						const int32 MaxLod = SkRD->LODRenderData.Num() - 1;
@@ -2400,25 +2404,92 @@ namespace ADO_NS
 							? FMath::Clamp(ForcedOneBased - 1, 0, MaxLod)
 							: FMath::Clamp(SkP->GetPredictedLODLevel(), 0, MaxLod);
 						const FSkeletalMeshLODRenderData& LodRD = SkRD->LODRenderData[ActiveLod];
-						const USkinnedAsset* SkAsset = SkP->GetSkinnedAsset();
 						const FSkeletalMeshLODInfo* LodInfo = SkAsset ? SkAsset->GetLODInfo(ActiveLod) : nullptr;
+						auto MapSectionToMatSlot = [&](int32 SecIdx) -> int32
+						{
+							if (!LodRD.RenderSections.IsValidIndex(SecIdx)) return INDEX_NONE;
+							int32 MappedSlot = LodRD.RenderSections[SecIdx].MaterialIndex;
+							if (LodInfo && LodInfo->LODMaterialMap.IsValidIndex(SecIdx) && LodInfo->LODMaterialMap[SecIdx] != INDEX_NONE)
+							{
+								MappedSlot = LodInfo->LODMaterialMap[SecIdx];
+							}
+							return MappedSlot;
+						};
 						for (int32 SecIdx = 0; SecIdx < LodRD.RenderSections.Num(); ++SecIdx)
 						{
 							const FSkelMeshRenderSection& Sec = LodRD.RenderSections[SecIdx];
 							if (!Sec.bDisabled && Sec.HasClothingData())
 							{
-								int32 MappedSlot = Sec.MaterialIndex;
-								if (LodInfo && LodInfo->LODMaterialMap.IsValidIndex(SecIdx) && LodInfo->LODMaterialMap[SecIdx] != INDEX_NONE)
+								ClothMaterialSlots.Add(MapSectionToMatSlot(SecIdx));
+							}
+						}
+						if (const USkeletalMesh* SkMeshForMorph = Cast<USkeletalMesh>(SkAsset))
+						{
+							TSet<const UMorphTarget*> ActiveNonZeroMorphs;
+							for (const TPair<const UMorphTarget*, int32>& ActiveKV : SkP->ActiveMorphTargets)
+							{
+								if (ActiveKV.Key && (!SkP->MorphTargetWeights.IsValidIndex(ActiveKV.Value) ||
+									FMath::Abs(SkP->MorphTargetWeights[ActiveKV.Value]) > 1.0e-4f))
 								{
-									MappedSlot = LodInfo->LODMaterialMap[SecIdx];
+									ActiveNonZeroMorphs.Add(ActiveKV.Key);
 								}
-								ClothMaterialSlots.Add(MappedSlot);
+							}
+							if (const USkeletalMeshComponent* SkC = Cast<USkeletalMeshComponent>(SkP))
+							{
+								for (const TPair<FName, float>& MorphKV : SkC->GetMorphTargetCurves())
+								{
+									if (FMath::Abs(MorphKV.Value) > 1.0e-4f)
+									{
+										const UMorphTarget* FoundMT = const_cast<USkeletalMesh*>(SkMeshForMorph)->FindMorphTarget(MorphKV.Key);
+										if (!FoundMT)
+										{
+											// UE 5.9 RegisterMorphTarget(..., bInvalidateRenderData=false) appends to GetMorphTargets()
+											// without populating MorphTargetIndexMap until InitMorphTargets() runs (SkeletalMesh.cpp:4943-5028).
+											for (const TObjectPtr<UMorphTarget>& CandMT : SkMeshForMorph->GetMorphTargets())
+											{
+												if (CandMT && CandMT->GetFName() == MorphKV.Key)
+												{
+													FoundMT = CandMT.Get();
+													break;
+												}
+											}
+										}
+										if (FoundMT)
+										{
+											ActiveNonZeroMorphs.Add(FoundMT);
+										}
+									}
+								}
+							}
+							for (const UMorphTarget* MT : ActiveNonZeroMorphs)
+							{
+								if (!MT || !MT->HasDataForLOD(ActiveLod)) continue;
+								const TArray<FMorphTargetLODModel>& MorphLods = MT->GetMorphLODModels();
+								if (MorphLods.IsValidIndex(ActiveLod) && MorphLods[ActiveLod].SectionIndices.Num() > 0)
+								{
+									for (int32 SecIdx : MorphLods[ActiveLod].SectionIndices)
+									{
+										if (LodRD.RenderSections.IsValidIndex(SecIdx) && !LodRD.RenderSections[SecIdx].bDisabled)
+										{
+											MorphMaterialSlots.Add(MapSectionToMatSlot(SecIdx));
+										}
+									}
+								}
+								else
+								{
+									for (int32 SecIdx = 0; SecIdx < LodRD.RenderSections.Num(); ++SecIdx)
+									{
+										if (!LodRD.RenderSections[SecIdx].bDisabled)
+										{
+											MorphMaterialSlots.Add(MapSectionToMatSlot(SecIdx));
+										}
+									}
+								}
 							}
 						}
 					}
-					bUsesDeformerOnActiveLod = SkP->HasMeshDeformer() ||
-						(SkP->GetMeshDeformerInstance() != nullptr) ||
-						(SkP->GetMeshDeformerInstanceForLOD(ActiveLod) != nullptr);
+					// Match UE 5.9 SkeletalMeshSceneProxy.cpp:245 (LODs above MeshDeformerMaxLOD use GPUSkin/LBS and require MATUSAGE_SkeletalMesh).
+					bUsesDeformerOnActiveLod = (SkP->GetMeshDeformerInstanceForLOD(ActiveLod) != nullptr);
 				}
 
 				// Safely reflect UGroomAsset::HairGroupsMaterials (never call virtual UGroomComponent::GetMaterial, which
@@ -2502,12 +2573,11 @@ namespace ADO_NS
 						}
 						if (const USkeletalMesh* SkA = Cast<USkeletalMesh>(SkP->GetSkinnedAsset()))
 						{
-							if (SkA->GetMorphTargets().Num() > 0 && !BaseMat->GetUsageByFlag(MATUSAGE_MorphTargets))
+							// UE 5.9 SkinnedMeshComponent.cpp:604-642 & SkeletalMeshSceneProxy.cpp:1846 skip MATUSAGE_MorphTargets on Nanite meshes
+							// and only require it on sections referenced by active non-zero MorphTargets.
+							if (!bIsNanite && MorphMaterialSlots.Contains(SlotIdx) && !BaseMat->GetUsageByFlag(MATUSAGE_MorphTargets))
 							{
-								if (const USkeletalMeshComponent* SkC = Cast<USkeletalMeshComponent>(SkP); SkC && SkC->GetMorphTargetCurves().Num() > 0)
-								{
-									MissingFlags.Add(TEXT("MATUSAGE_MorphTargets"));
-								}
+								MissingFlags.Add(TEXT("MATUSAGE_MorphTargets"));
 							}
 							if (ClothMaterialSlots.Contains(SlotIdx) && !BaseMat->GetUsageByFlag(MATUSAGE_Clothing))
 							{
@@ -2519,15 +2589,29 @@ namespace ADO_NS
 					{
 						const bool bNeedsStrands = bHasGroomSlotHook
 							? GroomHooks.DoesMaterialSlotRequireHairStrandsUsage(P, SlotIdx)
-							: BaseMat->GetShadingModels().HasShadingModel(MSM_Hair);
+							: CheckComponentHasFallbackOrInvalidMaterial(P, /*bVerifyRuntimeShaderMap=*/false);
 						if (bNeedsStrands && !BaseMat->GetUsageByFlag(MATUSAGE_HairStrands))
 						{
 							MissingFlags.Add(TEXT("MATUSAGE_HairStrands"));
 						}
 					}
-					else if (Cast<UStaticMeshComponent>(P) != nullptr)
+					else if (const UStaticMeshComponent* SMC = Cast<UStaticMeshComponent>(P))
 					{
-						if (bIsNanite)
+						const UStaticMesh* SM = SMC->GetStaticMesh();
+						bool bDisplayNaniteFallback = false;
+#if WITH_EDITORONLY_DATA
+						bDisplayNaniteFallback = SMC->IsDisplayNaniteFallbackMesh();
+#endif
+						static IConsoleVariable* const NaniteAllowTransCVar = IConsoleManager::Get().FindConsoleVariable(TEXT("r.Nanite.AllowTranslucency"));
+						const bool bNaniteAllowTrans = (NaniteAllowTransCVar && NaniteAllowTransCVar->GetInt() != 0);
+						const EBlendMode SlotBlend = SlotMat->GetBlendMode();
+						const bool bSlotBlendSupportedByNanite = (SlotBlend == BLEND_Opaque || SlotBlend == BLEND_Masked || bNaniteAllowTrans) &&
+							!SlotMat->GetShadingModels().HasShadingModel(MSM_SingleLayerWater);
+						const bool bSlotUsesNaniteProxy = (SMC->GetSceneProxy() != nullptr)
+							? SMC->GetSceneProxy()->IsNaniteMesh()
+							: (bIsNanite && SM != nullptr && SM->HasValidNaniteData() &&
+							   !SMC->bDisallowNanite && !SMC->IsForceDisableNanite() && !bDisplayNaniteFallback && bSlotBlendSupportedByNanite);
+						if (bSlotUsesNaniteProxy)
 						{
 							if (!BaseMat->GetUsageByFlag(MATUSAGE_Nanite))
 							{

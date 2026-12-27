@@ -634,7 +634,7 @@ namespace ADO_NS
 		if (RelAnisotropySamples.Num() > 0)
 		{
 			RelAnisotropySamples.Sort();
-			Report.MaxRelativeUvAnisotropyRatio = DeformationDiffInternal::QuantileSorted(RelAnisotropySamples, 0.95f);
+			Report.MaxRelativeUvAnisotropyRatio = RelAnisotropySamples.Last();
 		}
 
 		const bool bCheckPinnedBorder = (PinnedBorderOutsideRadiusCm > 0.1f);

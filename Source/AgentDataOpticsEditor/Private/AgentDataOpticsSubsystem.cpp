@@ -146,6 +146,7 @@ namespace
 		Out.MaxUvAreaStretchRatio = In.MaxUvAreaStretchRatio;
 		Out.P95UvAreaStretchRatio = In.P95UvAreaStretchRatio;
 		Out.MaxUvAnisotropyRatio = In.MaxUvAnisotropyRatio;
+		Out.P95UvAnisotropyRatio = In.P95UvAnisotropyRatio;
 		Out.MicroSkinTilingParameter = In.MicroSkinTilingParameter;
 		Out.GbufferRoughnessMean = In.GbufferRoughnessMean;
 		Out.GbufferRoughnessP10 = In.GbufferRoughnessP10;

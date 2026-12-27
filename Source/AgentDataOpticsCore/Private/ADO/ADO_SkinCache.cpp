@@ -93,11 +93,13 @@ namespace ADO_NS
 			double FocusRadSq,
 			float& OutMaxAreaStretch,
 			float& OutP95AreaStretch,
-			float& OutMaxAnisotropy)
+			float& OutMaxAnisotropy,
+			float& OutP95Anisotropy)
 		{
 			OutMaxAreaStretch = 1.0f;
 			OutP95AreaStretch = 1.0f;
 			OutMaxAnisotropy = 1.0f;
+			OutP95Anisotropy = 1.0f;
 
 			const bool bHasUV = (Mesh.UVs0.Num() == Mesh.WorldPositions.Num()) || (Mesh.CornerUVs0.Num() == Mesh.Indices.Num());
 			if (!bHasUV || Mesh.Indices.Num() < 3)
@@ -196,7 +198,8 @@ namespace ADO_NS
 			if (FocusAnisotropies.Num() > 0)
 			{
 				FocusAnisotropies.Sort();
-				OutMaxAnisotropy = FocusAnisotropies[FMath::Clamp((FocusAnisotropies.Num() * 95) / 100, 0, FocusAnisotropies.Num() - 1)];
+				OutMaxAnisotropy = FocusAnisotropies.Last();
+				OutP95Anisotropy = FocusAnisotropies[FMath::Clamp((FocusAnisotropies.Num() * 95) / 100, 0, FocusAnisotropies.Num() - 1)];
 			}
 		}
 	}
@@ -766,7 +769,8 @@ namespace ADO_NS
 				FocusRadSq,
 				Stamp.MaxUvAreaStretchRatio,
 				Stamp.P95UvAreaStretchRatio,
-				Stamp.MaxUvAnisotropyRatio);
+				Stamp.MaxUvAnisotropyRatio,
+				Stamp.P95UvAnisotropyRatio);
 			for (int32 MatIdx = 0; MatIdx < TargetComponent->GetNumMaterials(); ++MatIdx)
 			{
 				if (UMaterialInterface* MatIf = TargetComponent->GetMaterial(MatIdx))
@@ -1830,7 +1834,7 @@ namespace ADO_NS
 				bAnyFrontViewCropped = true;
 			}
 			WorstUvAreaStretch = FMath::Max(WorstUvAreaStretch, Stamp.P95UvAreaStretchRatio);
-			WorstUvAnisotropy = FMath::Max(WorstUvAnisotropy, Stamp.MaxUvAnisotropyRatio);
+			WorstUvAnisotropy = FMath::Max(WorstUvAnisotropy, Stamp.P95UvAnisotropyRatio);
 			DetectedMicroSkinTiling = FMath::Max(DetectedMicroSkinTiling, Stamp.MicroSkinTilingParameter);
 
 			const double SafeNormalStep = FMath::IsFinite(Stamp.GbufferMaxAdjacentNormalStepDeg)

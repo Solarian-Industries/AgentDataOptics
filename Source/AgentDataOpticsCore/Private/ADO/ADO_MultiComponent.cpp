@@ -732,12 +732,17 @@ namespace ADO_NS
 			}
 
 			FDistalExtremitySpatialIndex& ExtIdx = CompDistalExtremity[i];
+			auto IsFiniteReasonableVec = [](const FVector& V) -> bool
+			{
+				return FMath::IsFinite(V.X) && FMath::IsFinite(V.Y) && FMath::IsFinite(V.Z) && V.GetAbsMax() < 1.0e8;
+			};
 			ExtIdx.Origin = Center;
 			for (int32 v = 0; v < NumV; ++v)
 			{
 				if (!CompDistalVertMask[i][v]) continue;
+				if (BG.ValidSectionVertexMask.IsValidIndex(v) && !BG.ValidSectionVertexMask[v]) continue;
 				const FVector& P = BG.WorldPositions[v];
-				if (P.ContainsNaN()) continue;
+				if (!IsFiniteReasonableVec(P)) continue;
 				ExtIdx.bHasDistalVerts = true;
 				const FInt64Vector BaseCell(
 					FMath::FloorToInt64((P.X - ExtIdx.Origin.X) / ExtIdx.CellCm),
@@ -765,6 +770,10 @@ namespace ADO_NS
 			const FActualGpuMeshReadbackData& InG = *CompGeoms[InnerIdx];
 			const FActualGpuMeshReadbackData& OutG = *CompGeoms[OuterIdx];
 			const TBitArray<>& DistalMask = CompDistalVertMask[InnerIdx];
+			auto IsFiniteReasonableVec = [](const FVector& V) -> bool
+			{
+				return FMath::IsFinite(V.X) && FMath::IsFinite(V.Y) && FMath::IsFinite(V.Z) && V.GetAbsMax() < 1.0e8;
+			};
 
 			struct FSmallTri { FVector P0, P1, P2; FBox Box; };
 			TArray<FSmallTri> LimbTris;
@@ -775,19 +784,34 @@ namespace ADO_NS
 				const int32 I1 = static_cast<int32>(InG.Indices[t + 1]);
 				const int32 I2 = static_cast<int32>(InG.Indices[t + 2]);
 				if (!DistalMask.IsValidIndex(I0) || !DistalMask.IsValidIndex(I1) || !DistalMask.IsValidIndex(I2)) continue;
+				if ((InG.ValidSectionVertexMask.IsValidIndex(I0) && !InG.ValidSectionVertexMask[I0]) ||
+					(InG.ValidSectionVertexMask.IsValidIndex(I1) && !InG.ValidSectionVertexMask[I1]) ||
+					(InG.ValidSectionVertexMask.IsValidIndex(I2) && !InG.ValidSectionVertexMask[I2])) continue;
 				if (!DistalMask[I0] && !DistalMask[I1] && !DistalMask[I2]) continue;
 				const FVector& A = InG.WorldPositions[I0];
 				const FVector& B = InG.WorldPositions[I1];
 				const FVector& C = InG.WorldPositions[I2];
+				if (!IsFiniteReasonableVec(A) || !IsFiniteReasonableVec(B) || !IsFiniteReasonableVec(C)) continue;
 				const FBox TB(A.ComponentMin(B).ComponentMin(C), A.ComponentMax(B).ComponentMax(C));
 				LimbTris.Add({ A, B, C, TB });
 				LimbUnionBox += TB;
 			}
 			if (LimbTris.IsEmpty() || !LimbUnionBox.IsValid) return Hooks;
 
-			constexpr double HookCellCm = 4.0;
+			const double HookCellCm = FMath::Max(4.0, LimbUnionBox.GetSize().GetMax() / 12.0);
+			if (!FMath::IsFinite(HookCellCm) || HookCellCm < 4.0) return Hooks;
+			constexpr int64 MaxGridCellsPerTri = 216;
+			auto FitsInGridCellBudget = [](int64 MinX, int64 MaxX, int64 MinY, int64 MaxY, int64 MinZ, int64 MaxZ) -> bool
+			{
+				return MaxX >= MinX && MaxY >= MinY && MaxZ >= MinZ &&
+					(MaxX - MinX) < MaxGridCellsPerTri &&
+					(MaxY - MinY) < MaxGridCellsPerTri &&
+					(MaxZ - MinZ) < MaxGridCellsPerTri &&
+					(MaxX - MinX + 1) * (MaxY - MinY + 1) * (MaxZ - MinZ + 1) <= MaxGridCellsPerTri;
+			};
 			const FBox QueryBox = LimbUnionBox.ExpandBy(0.5);
 			TMap<FInt64Vector, TArray<int32>> LimbGrid;
+			TArray<int32> OversizedLimbTris;
 			for (int32 li = 0; li < LimbTris.Num(); ++li)
 			{
 				const FBox& B = LimbTris[li].Box;
@@ -797,14 +821,30 @@ namespace ADO_NS
 				const int64 MaxY = FMath::FloorToInt64((B.Max.Y - Center.Y) / HookCellCm);
 				const int64 MinZ = FMath::FloorToInt64((B.Min.Z - Center.Z) / HookCellCm);
 				const int64 MaxZ = FMath::FloorToInt64((B.Max.Z - Center.Z) / HookCellCm);
-				if ((MaxX - MinX + 1) * (MaxY - MinY + 1) * (MaxZ - MinZ + 1) <= 64)
+				if (FitsInGridCellBudget(MinX, MaxX, MinY, MaxY, MinZ, MaxZ))
 				{
 					for (int64 cz = MinZ; cz <= MaxZ; ++cz)
 						for (int64 cy = MinY; cy <= MaxY; ++cy)
 							for (int64 cx = MinX; cx <= MaxX; ++cx)
 								LimbGrid.FindOrAdd(FInt64Vector(cx, cy, cz)).Add(li);
 				}
+				else
+				{
+					OversizedLimbTris.Add(li);
+				}
 			}
+
+			auto TestOuterVsLimbTri = [](const FVector& GA, const FVector& GB, const FVector& GC, const FBox& GBx, const FSmallTri& LT, FVector& OutHit) -> bool
+			{
+				if (!LT.Box.Intersect(GBx)) return false;
+				FVector HitN;
+				return FMath::SegmentTriangleIntersection(LT.P0, LT.P1, GA, GB, GC, OutHit, HitN) ||
+					FMath::SegmentTriangleIntersection(LT.P1, LT.P2, GA, GB, GC, OutHit, HitN) ||
+					FMath::SegmentTriangleIntersection(LT.P2, LT.P0, GA, GB, GC, OutHit, HitN) ||
+					FMath::SegmentTriangleIntersection(GA, GB, LT.P0, LT.P1, LT.P2, OutHit, HitN) ||
+					FMath::SegmentTriangleIntersection(GB, GC, LT.P0, LT.P1, LT.P2, OutHit, HitN) ||
+					FMath::SegmentTriangleIntersection(GC, GA, LT.P0, LT.P1, LT.P2, OutHit, HitN);
+			};
 
 			for (int32 ot = 0; ot + 2 < OutG.Indices.Num(); ot += 3)
 			{
@@ -812,21 +852,51 @@ namespace ADO_NS
 				const int32 O1 = static_cast<int32>(OutG.Indices[ot + 1]);
 				const int32 O2 = static_cast<int32>(OutG.Indices[ot + 2]);
 				if (!OutG.WorldPositions.IsValidIndex(O0) || !OutG.WorldPositions.IsValidIndex(O1) || !OutG.WorldPositions.IsValidIndex(O2)) continue;
+				if ((OutG.ValidSectionVertexMask.IsValidIndex(O0) && !OutG.ValidSectionVertexMask[O0]) ||
+					(OutG.ValidSectionVertexMask.IsValidIndex(O1) && !OutG.ValidSectionVertexMask[O1]) ||
+					(OutG.ValidSectionVertexMask.IsValidIndex(O2) && !OutG.ValidSectionVertexMask[O2])) continue;
 				const FVector& GA = OutG.WorldPositions[O0];
 				const FVector& GB = OutG.WorldPositions[O1];
 				const FVector& GC = OutG.WorldPositions[O2];
+				if (!IsFiniteReasonableVec(GA) || !IsFiniteReasonableVec(GB) || !IsFiniteReasonableVec(GC)) continue;
 				const FBox GBx(GA.ComponentMin(GB).ComponentMin(GC), GA.ComponentMax(GB).ComponentMax(GC));
 				if (!QueryBox.Intersect(GBx)) continue;
 
-				const int64 MinX = FMath::FloorToInt64((GBx.Min.X - Center.X) / HookCellCm);
-				const int64 MaxX = FMath::FloorToInt64((GBx.Max.X - Center.X) / HookCellCm);
-				const int64 MinY = FMath::FloorToInt64((GBx.Min.Y - Center.Y) / HookCellCm);
-				const int64 MaxY = FMath::FloorToInt64((GBx.Max.Y - Center.Y) / HookCellCm);
-				const int64 MinZ = FMath::FloorToInt64((GBx.Min.Z - Center.Z) / HookCellCm);
-				const int64 MaxZ = FMath::FloorToInt64((GBx.Max.Z - Center.Z) / HookCellCm);
-				if ((MaxX - MinX + 1) * (MaxY - MinY + 1) * (MaxZ - MinZ + 1) > 64) continue;
-
 				bool bRecordedForOuterTri = false;
+				for (int32 li : OversizedLimbTris)
+				{
+					FVector HitPt;
+					if (TestOuterVsLimbTri(GA, GB, GC, GBx, LimbTris[li], HitPt))
+					{
+						Hooks.Add(HitPt);
+						bRecordedForOuterTri = true;
+						break;
+					}
+				}
+				if (bRecordedForOuterTri) continue;
+
+				const FBox ClippedBox = GBx.Overlap(QueryBox);
+				const int64 MinX = FMath::FloorToInt64((ClippedBox.Min.X - Center.X) / HookCellCm);
+				const int64 MaxX = FMath::FloorToInt64((ClippedBox.Max.X - Center.X) / HookCellCm);
+				const int64 MinY = FMath::FloorToInt64((ClippedBox.Min.Y - Center.Y) / HookCellCm);
+				const int64 MaxY = FMath::FloorToInt64((ClippedBox.Max.Y - Center.Y) / HookCellCm);
+				const int64 MinZ = FMath::FloorToInt64((ClippedBox.Min.Z - Center.Z) / HookCellCm);
+				const int64 MaxZ = FMath::FloorToInt64((ClippedBox.Max.Z - Center.Z) / HookCellCm);
+				if (!FitsInGridCellBudget(MinX, MaxX, MinY, MaxY, MinZ, MaxZ))
+				{
+					// Fallback linear AABB scan for huge outer triangles so zero intersections are ever skipped.
+					for (int32 li = 0; li < LimbTris.Num(); ++li)
+					{
+						FVector HitPt;
+						if (TestOuterVsLimbTri(GA, GB, GC, GBx, LimbTris[li], HitPt))
+						{
+							Hooks.Add(HitPt);
+							break;
+						}
+					}
+					continue;
+				}
+
 				for (int64 cz = MinZ; cz <= MaxZ && !bRecordedForOuterTri; ++cz)
 				{
 					for (int64 cy = MinY; cy <= MaxY && !bRecordedForOuterTri; ++cy)
@@ -837,15 +907,8 @@ namespace ADO_NS
 							if (!Bucket) continue;
 							for (int32 li : *Bucket)
 							{
-								const FSmallTri& LT = LimbTris[li];
-								if (!LT.Box.Intersect(GBx)) continue;
-								FVector HitPt, HitN;
-								if (FMath::SegmentTriangleIntersection(LT.P0, LT.P1, GA, GB, GC, HitPt, HitN) ||
-									FMath::SegmentTriangleIntersection(LT.P1, LT.P2, GA, GB, GC, HitPt, HitN) ||
-									FMath::SegmentTriangleIntersection(LT.P2, LT.P0, GA, GB, GC, HitPt, HitN) ||
-									FMath::SegmentTriangleIntersection(GA, GB, LT.P0, LT.P1, LT.P2, HitPt, HitN) ||
-									FMath::SegmentTriangleIntersection(GB, GC, LT.P0, LT.P1, LT.P2, HitPt, HitN) ||
-									FMath::SegmentTriangleIntersection(GC, GA, LT.P0, LT.P1, LT.P2, HitPt, HitN))
+								FVector HitPt;
+								if (TestOuterVsLimbTri(GA, GB, GC, GBx, LimbTris[li], HitPt))
 								{
 									Hooks.Add(HitPt);
 									bRecordedForOuterTri = true;
@@ -940,15 +1003,78 @@ namespace ADO_NS
 								FAovFrame SoftCover;
 								TArray<const FActualGpuMeshReadbackData*> SingleGeom = { CompGeoms[c] };
 								FCaptureSession::SoftwareRasterizeAovFrame(SingleGeom, CamLoc, CamRot, /*bOrtho=*/true, OrthoWidth, SafeRes, SoftCover);
-								if (SoftCover.DepthPixels.Num() == TotalPx && SoftCover.NormalPixels.Num() == TotalPx)
+								if (SoftCover.DepthPixels.Num() == TotalPx && SoftCover.NormalPixels.Num() == TotalPx &&
+									PerCompAov[c].NormalPixels.Num() == TotalPx)
 								{
-									for (int32 pi = 0; pi < TotalPx; ++pi)
+									// Snapshot unmodified GPU buffers before hole-filling so valid front-wall GPU depths are never overwritten
+									// by sub-pixel software-raster differences, while genuine screen-door dither holes (sky fallthrough or >1.5 cm
+									// rear-wall fallthrough confirmed by an adjacent front-layer GPU hit or opposite backface normal) are closed.
+									const TArray<FLinearColor> OrigGpuDepth = PerCompAov[c].DepthPixels;
+									const TArray<FLinearColor> OrigGpuNormal = PerCompAov[c].NormalPixels;
+									for (int32 py = 0; py < SafeRes; ++py)
 									{
-										if (IsValidFgDepth(SoftCover.DepthPixels[pi].R) &&
-											(!IsValidFgDepth(PerCompAov[c].DepthPixels[pi].R) || SoftCover.DepthPixels[pi].R + 0.25f < PerCompAov[c].DepthPixels[pi].R))
+										for (int32 px = 0; px < SafeRes; ++px)
 										{
-											PerCompAov[c].DepthPixels[pi] = SoftCover.DepthPixels[pi];
-											PerCompAov[c].NormalPixels[pi] = SoftCover.NormalPixels[pi];
+											const int32 pi = py * SafeRes + px;
+											const float SoftD = SoftCover.DepthPixels[pi].R;
+											if (!IsValidFgDepth(SoftD)) continue;
+
+											const float GpuD = OrigGpuDepth[pi].R;
+											const bool bGpuMissedAllLayers = !IsValidFgDepth(GpuD);
+
+											int32 BestNeighborIdx = INDEX_NONE;
+											float BestNeighborDiff = 0.45f;
+											for (int32 dy = -2; dy <= 2; ++dy)
+											{
+												const int32 ny = py + dy;
+												if (ny < 0 || ny >= SafeRes) continue;
+												for (int32 dx = -2; dx <= 2; ++dx)
+												{
+													if (dx == 0 && dy == 0) continue;
+													const int32 nx = px + dx;
+													if (nx < 0 || nx >= SafeRes) continue;
+													const int32 ni = ny * SafeRes + nx;
+													const float ND = OrigGpuDepth[ni].R;
+													const float SoftND = SoftCover.DepthPixels[ni].R;
+													if (!IsValidFgDepth(ND) || !IsValidFgDepth(SoftND)) continue;
+													// Compare neighbor ni's GPU depth against neighbor ni's OWN software front-wall depth (slope-invariant!).
+													const float DiffToFront = FMath::Abs(ND - SoftND);
+													if (DiffToFront < BestNeighborDiff)
+													{
+														BestNeighborDiff = DiffToFront;
+														BestNeighborIdx = ni;
+													}
+												}
+											}
+
+											bool bFrontHoleFellToRearWall = false;
+											if (!bGpuMissedAllLayers && (GpuD - SoftD) > 1.5f)
+											{
+												const FVector GpuN(OrigGpuNormal[pi].R, OrigGpuNormal[pi].G, OrigGpuNormal[pi].B);
+												const FVector SoftN(SoftCover.NormalPixels[pi].R, SoftCover.NormalPixels[pi].G, SoftCover.NormalPixels[pi].B);
+												const bool bHitOppositeRearWall = (!GpuN.IsNearlyZero() && !SoftN.IsNearlyZero() && FVector::DotProduct(GpuN, SoftN) < 0.25);
+												const bool bNeighborConfirmsFrontLayer = (BestNeighborIdx != INDEX_NONE && (GpuD - SoftCover.DepthPixels[BestNeighborIdx].R) > 1.5f);
+												bFrontHoleFellToRearWall = bHitOppositeRearWall || bNeighborConfirmsFrontLayer;
+											}
+
+											if (bGpuMissedAllLayers || bFrontHoleFellToRearWall)
+											{
+												if (BestNeighborIdx != INDEX_NONE)
+												{
+													// Evaluate depth at center pixel pi (SoftD) plus only the clamped local sub-mm GPU-vs-software bias at ni
+													// so down-slope neighbor depth offsets never manufacture fake skin poke-through!
+													const float LocalBias = FMath::Clamp(
+														OrigGpuDepth[BestNeighborIdx].R - SoftCover.DepthPixels[BestNeighborIdx].R,
+														-0.15f, 0.15f);
+													PerCompAov[c].DepthPixels[pi] = FLinearColor(SoftD + LocalBias, 0.0f, 0.0f, 1.0f);
+													PerCompAov[c].NormalPixels[pi] = OrigGpuNormal[BestNeighborIdx];
+												}
+												else
+												{
+													PerCompAov[c].DepthPixels[pi] = SoftCover.DepthPixels[pi];
+													PerCompAov[c].NormalPixels[pi] = SoftCover.NormalPixels[pi];
+												}
+											}
 										}
 									}
 								}

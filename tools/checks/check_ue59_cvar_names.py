@@ -83,6 +83,7 @@ VERIFIED_UE59_CVARS: dict[str, str] = {
     "r.MeshDrawCommands.ParallelPassSetup": "Source/Runtime/Renderer/Private/MeshDrawCommands.cpp",
     "r.Nanite": "Source/Runtime/Engine/Private/StaticMeshSceneProxy.cpp",
     "r.Nanite.AllowSkinnedMeshes": "Source/Runtime/Engine/Private/Rendering/NaniteResources.cpp",
+    "r.Nanite.AllowTranslucency": "Source/Runtime/Engine/Private/Rendering/NaniteResources.cpp",
     "r.Nanite.ProjectEnabled": "Source/Runtime/RenderCore/Private/RenderUtils.cpp",
     "r.PSOPrecaching": "Source/Runtime/RHI/Private/PipelineStateCache.cpp",
     "r.ProfileGPU.ShowUI": "Source/Runtime/RHI/Private/GPUProfiler.cpp",

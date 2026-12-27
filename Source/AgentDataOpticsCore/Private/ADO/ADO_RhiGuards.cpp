@@ -1095,6 +1095,8 @@ namespace ADO_NS
 		TMap<FRHIBuffer*, uint32> UniqueBufferSizes;
 		bool bGotCachedGeom = false;
 		int32 ActiveLod = 0;
+		FRHIBuffer* Uv0RhiBuffer = nullptr;
+		uint32 Uv0RhiBufferBytes = 0u;
 		const bool bHasAnyMeshDeformer = (Comp->GetMeshDeformerInstance() != nullptr);
 		TArray<bool> LodUsesMeshDeformer;
 		LodUsesMeshDeformer.SetNum(SkelRenderData->LODRenderData.Num());
@@ -1104,7 +1106,7 @@ namespace ADO_NS
 		}
 
 		ENQUEUE_RENDER_COMMAND(ADOEnqueueActualGpuSkinCacheReadback)(
-			[SkelRenderData, MeshObj, bHasAnyMeshDeformer, LodUsesMeshDeformer = MoveTemp(LodUsesMeshDeformer), &SectionRequests, &UniqueBufferReadbacks, &UniqueBufferSizes, &bGotCachedGeom, &ActiveLod](FRHICommandListImmediate& RHICmdList)
+			[SkelRenderData, MeshObj, bHasAnyMeshDeformer, LodUsesMeshDeformer = MoveTemp(LodUsesMeshDeformer), &SectionRequests, &UniqueBufferReadbacks, &UniqueBufferSizes, &bGotCachedGeom, &ActiveLod, &Uv0RhiBuffer, &Uv0RhiBufferBytes](FRHICommandListImmediate& RHICmdList)
 			{
 				FCachedGeometry CachedGeom;
 				{
@@ -1116,6 +1118,18 @@ namespace ADO_NS
 						const FSkeletalMeshLODRenderData* LodRD = SkelRenderData->LODRenderData.IsValidIndex(ActiveLod)
 							? &SkelRenderData->LODRenderData[ActiveLod]
 							: nullptr;
+						const uint32 LodTotalVerts = LodRD ? LodRD->StaticVertexBuffers.PositionVertexBuffer.GetNumVertices() : 0u;
+						if (LodRD && LodTotalVerts > 0u &&
+							!IsStaticMeshUVsCPUAccessible(LodRD->StaticVertexBuffers.StaticMeshVertexBuffer, LodTotalVerts) &&
+							LodRD->StaticVertexBuffers.StaticMeshVertexBuffer.GetNumTexCoords() > 0u)
+						{
+							FRHIBuffer* CandUvRhi = LodRD->StaticVertexBuffers.StaticMeshVertexBuffer.TexCoordVertexBuffer.VertexBufferRHI.GetReference();
+							if (CandUvRhi && CandUvRhi->GetSize() >= 4u)
+							{
+								Uv0RhiBuffer = CandUvRhi;
+								Uv0RhiBufferBytes = CandUvRhi->GetSize();
+							}
+						}
 						const bool bNeedGpuIndices = LodRD && !IsMultiSizeIndexContainerCPUAccessible(LodRD->MultiSizeIndexContainer);
 						const uint32 ContainerElemBytes = (LodRD && LodRD->MultiSizeIndexContainer.IsIndexBufferValid())
 							? static_cast<uint32>(LodRD->MultiSizeIndexContainer.GetDataTypeSize())
@@ -1221,6 +1235,10 @@ namespace ADO_NS
 					QueueUniqueBufferCopy(Req.TanRhiBuffer, Req.TanBufferBytes, TEXT("ADO_SkinTanRB"), ERHIAccess::VertexOrIndexBuffer | ERHIAccess::SRVMask, bSkinCacheAllPipes);
 					QueueUniqueBufferCopy(Req.IdxRhiBuffer, Req.IdxBufferBytes, TEXT("ADO_SkinIdxRB"), ERHIAccess::VertexOrIndexBuffer | ERHIAccess::SRVMask, /*bRestoreToAllPipelines=*/false);
 				}
+				if (Uv0RhiBuffer && Uv0RhiBufferBytes > 0u)
+				{
+					QueueUniqueBufferCopy(Uv0RhiBuffer, Uv0RhiBufferBytes, TEXT("ADO_SkinUvRB"), ERHIAccess::VertexOrIndexBuffer | ERHIAccess::SRVMask, /*bRestoreToAllPipelines=*/false);
+				}
 
 				if (ToCopyTransitions.Num() > 0)
 				{
@@ -1300,6 +1318,33 @@ namespace ADO_NS
 			for (int32 v = 0; v < TotalVerts; ++v)
 			{
 				OutData.UVs0[v] = LODData.StaticVertexBuffers.StaticMeshVertexBuffer.GetVertexUV(static_cast<uint32>(v), 0);
+			}
+		}
+		else if (Uv0RhiBuffer != nullptr)
+		{
+			if (const TArray<uint8>* RawUvBytes = CopiedBufferBytes.Find(Uv0RhiBuffer))
+			{
+				const uint32 NumUvCh = LODData.StaticVertexBuffers.StaticMeshVertexBuffer.GetNumTexCoords();
+				const bool bFullPrecUv = LODData.StaticVertexBuffers.StaticMeshVertexBuffer.GetUseFullPrecisionUVs();
+				const uint32 ChBytes = bFullPrecUv ? sizeof(FVector2f) : sizeof(FVector2DHalf);
+				const uint32 VertUvStride = NumUvCh * ChBytes;
+				if (NumUvCh > 0u && VertUvStride > 0u && static_cast<uint32>(RawUvBytes->Num()) >= static_cast<uint32>(TotalVerts) * VertUvStride)
+				{
+					OutData.UVs0.SetNumUninitialized(TotalVerts);
+					const uint8* BasePtr = RawUvBytes->GetData();
+					for (int32 v = 0; v < TotalVerts; ++v)
+					{
+						const uint8* ElemPtr = BasePtr + static_cast<size_t>(v) * VertUvStride;
+						if (bFullPrecUv)
+						{
+							OutData.UVs0[v] = *reinterpret_cast<const FVector2f*>(ElemPtr);
+						}
+						else
+						{
+							OutData.UVs0[v] = FVector2f(*reinterpret_cast<const FVector2DHalf*>(ElemPtr));
+						}
+					}
+				}
 			}
 		}
 

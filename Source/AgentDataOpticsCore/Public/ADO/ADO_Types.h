@@ -98,6 +98,7 @@ namespace ADO_NS
 		float MaxUvAreaStretchRatio = 1.0f;
 		float P95UvAreaStretchRatio = 1.0f;
 		float MaxUvAnisotropyRatio = 1.0f;
+		float P95UvAnisotropyRatio = 1.0f;
 		float MicroSkinTilingParameter = 0.0f;
 		float GbufferRoughnessMean = -1.0f;
 		float GbufferRoughnessP10 = -1.0f;
