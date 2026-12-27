@@ -4303,3 +4303,719 @@ struct AGENTDATAOPTICSEDITOR_API FADOClothSolverOpticsReport
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothSolver")
 	FString SummaryLog;
 };
+
+/**
+ * Woven garment drape, two-sided sternum bridge (vacuum cleft & outward bow), underbust drape-lip departure,
+ * gore-flute convexity, 120 Hz walk-cycle ribcage-relative bodice sway slip, and cinch-belt layering report.
+ */
+USTRUCT(BlueprintType)
+struct AGENTDATAOPTICSEDITOR_API FADODrapeAndLayeringReport
+{
+	GENERATED_BODY()
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Drape")
+	bool bSuccess = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Drape")
+	bool bPassed = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Drape")
+	bool bUsedHardwareRhi = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Drape")
+	FString BodyComponentName;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Drape")
+	FString GarmentComponentName;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Drape")
+	FString CinchBeltComponentName;
+
+	/** Primary failure code (DRAPE_INVALID_INPUT, DRAPE_COMPONENT_DESTROYED, GARMENT_BODY_POKE_THROUGH, CINCH_INNER_POKE_THROUGH, CINCH_FLOATING_BAND, SKIRT_INTER_THIGH_SUCTION, WOVEN_BUST_VACUUM_CLEFT, STERNUM_BRIDGE_OUTWARD_BOW, UNBELTED_IMF_SHRINK_WRAP, BODICE_LATERAL_SWAY_GLUE, or NONE). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Drape")
+	FString FailureCode = TEXT("NONE");
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Drape")
+	TArray<FString> FailureCodes;
+
+	/** Inward curtain concavity (mm) behind the left-to-right mid-thigh outer tangent chord (> 0 = sucked inward). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Drape")
+	float InterThighInwardConcavityMm = 0.0f;
+
+	/** Woven sternum-bridge span ratio (0.0 = vacuum-painted down to skin sternum, 1.0 = straight L-R bust crest chord, > 1.04 = outward convex bow). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Drape")
+	float SternumBridgeSpanRatio = 1.0f;
+
+	/** Outward convex bow (mm) of the central sternum cloth bridge ahead of the straight L-R bust-apex tangent chord. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Drape")
+	float SternumBridgeOutwardBowMm = 0.0f;
+
+	/** Vertical mid-bridge saddle concavity (mm) along the central sternum bridge column. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Drape")
+	float SternumBridgeMidSaddleMm = 0.0f;
+
+	/** Inward departure angle (deg) from vertical gravity plumb immediately below the underbust drape lip (0 deg = plumb hang, > 32 deg = IMF shrink-wrap). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Drape")
+	float UnderbustLipDepartureDeg = 0.0f;
+
+	/** Azimuthal polar convexity score (0..1) across 36 mid-thigh sectors (1.0 = smooth convex gore flutes). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Drape")
+	float GoreFluteConvexityScore = 1.0f;
+
+	/** Peak-to-peak ribcage-relative lateral breast sway excursion (mm) across the 120 Hz stride sweep. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Drape")
+	float BreastLateralSwayExcursionMm = 0.0f;
+
+	/** Peak-to-peak ribcage-relative lateral drag (mm) of the central anterior bodice cloth across the 120 Hz stride sweep. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Drape")
+	float BodiceLateralDragMm = 0.0f;
+
+	/** Ratio BodiceLateralDragMm / BreastLateralSwayExcursionMm (0 = free tangential slip; > 0.45 = bodice glued to lateral breast sway). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Drape")
+	float BodiceLateralDragRatio = 0.0f;
+
+	/** 90th-percentile radial gap (mm) between an optional cinch belt's inner waist hoop and the underlying garment. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Drape")
+	float CinchHorizonGapP90Mm = 0.0f;
+
+	/** Underlying garment vertices poking outward beyond an optional cinch belt's outer wall. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Drape")
+	int32 CinchInnerPokeVertexCount = 0;
+
+	/** Body/Face skin vertices poking outward through the garment shell away from open cuffs/collars/hems. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Drape")
+	int32 BodyPokeThroughVertexCount = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Drape")
+	bool bDetectedBifurcatedLowerGarment = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Drape")
+	bool bDetectedOpenVerticalFront = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Drape")
+	FString DiagnosticStripPngPath;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Drape")
+	FString SummaryLog;
+};
+
+/** Per-tier volume & cross-section sample from AuditAnatomicalCrossSectionsAndContinuumOptics. */
+USTRUCT(BlueprintType)
+struct AGENTDATAOPTICSEDITOR_API FADOMorphContinuumTierSample
+{
+	GENERATED_BODY()
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Morphology")
+	FString TierLabel;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Morphology")
+	float AppliedWeight = 1.0f;
+
+	/** Enclosed anterior bilateral mound volume above the ribcage chest-wall baseline (mL == cm^3). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Morphology")
+	float TotalMoundVolumeMl = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Morphology")
+	float LeftMoundVolumeMl = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Morphology")
+	float RightMoundVolumeMl = 0.0f;
+
+	/** Outward lateral splay angle (deg) from character ForwardAxis. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Morphology")
+	float BilateralApexSplayAngleDeg = 0.0f;
+
+	/** Continuous nearly-horizontal underside plank span (mm) on double-valued sagittal chains. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Morphology")
+	float BottomFlatPlankSpanMm = 0.0f;
+
+	/** Double-valued vertical overhang drop (cm) from lowest underside tangent up to the tucked IMF crease root. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Morphology")
+	float ImfOverhangDropCm = 0.0f;
+
+	/** Peak anterior projection (cm) from torso midline. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Morphology")
+	float AnteriorProjectionCm = 0.0f;
+};
+
+/**
+ * Exact 3D triangle-plane anatomical cross-section (arm-free horizontal torso loops + double-valued overhang
+ * sagittal meridian chains) and single-session MorphTarget mL volume continuum report.
+ */
+USTRUCT(BlueprintType)
+struct AGENTDATAOPTICSEDITOR_API FADOMorphologyOpticsReport
+{
+	GENERATED_BODY()
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Morphology")
+	bool bPassed = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Morphology")
+	bool bUsedHardwareRhi = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Morphology")
+	FString TargetName;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Morphology")
+	int32 EvaluatedLod = 0;
+
+	/** Primary failure code (MORPH_OPTICS_INVALID_TARGET, MORPH_OPTICS_NO_TORSO_CONTOUR, MORPH_EXCESSIVE_LATERAL_APEX_SPLAY, MORPH_FLAT_HORIZONTAL_UNDERSIDE_PLANK, MORPH_UPPER_PECTORAL_C1_SLOPE_KINK, MORPH_SAGITTAL_SKI_RAMP_BEAK, MORPH_INTRA_MOUND_CONCAVE_SADDLE_DENT, MORPH_PERIPHERAL_SIDE_CURVE_DEFLATION, MORPH_TORPEDO_FLAT_SIDE_WALLS, MORPH_CONTINUUM_VOLUME_NON_MONOTONIC, or NONE). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Morphology")
+	FString FailureCode = TEXT("NONE");
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Morphology")
+	TArray<FString> FailureCodes;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Morphology")
+	int32 ArmExcludedTriangleCount = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Morphology")
+	int32 HorizontalLoopSegmentCount = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Morphology")
+	int32 LeftSagittalSegmentCount = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Morphology")
+	int32 RightSagittalSegmentCount = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Morphology")
+	float SliceApexElevationCm = 0.0f;
+
+	/** Outward lateral splay angle (deg) of bilateral mound apices relative to character ForwardAxis (> 38 deg = excessive lateral splay). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Morphology")
+	float BilateralApexSplayAngleDeg = 0.0f;
+
+	/** Peak inward concave dent depth (mm) behind an individual mound's anterior horizontal convex hull (> 2.5 mm = crater/saddle dent). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Morphology")
+	float IntraMoundConcaveDentMm = 0.0f;
+
+	/** Curvature-sign inflection reversals along the lateral torso-to-mound transition arc (catches deflated side-curve ghost halos). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Morphology")
+	int32 PeripheralGhostHaloInflectionCount = 0;
+
+	/** Fraction (0..1) of the lateral mound wall with near-zero planar curvature (> 0.72 = flat torpedo wall). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Morphology")
+	float LateralWallFlatnessRatio = 0.0f;
+
+	/** Longest continuous horizontal underside plank span (mm) on the double-valued sagittal chain (> 28 mm = flat box plank). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Morphology")
+	float BottomFlatPlankSpanMm = 0.0f;
+
+	/** Peak discrete slope kink (deg) along the upper pectoral-to-mound sagittal entry (> 26 deg = C1 pectoral shelf kink). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Morphology")
+	float UpperBoundaryC1KinkDeg = 0.0f;
+
+	/** Minimum sagittal interior included angle (deg) at the mound apex (< 72 deg = pointy ski-ramp beak). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Morphology")
+	float ApexSagittalBeakAngleDeg = 180.0f;
+
+	/** Double-valued vertical overhang drop (cm) from lowest underside tangent back up to the tucked IMF crease root. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Morphology")
+	float ImfOverhangDropCm = 0.0f;
+
+	/** Exterior turn angle (deg) at the tucked IMF sulcus root. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Morphology")
+	float InferolateralImfCornerSharpnessDeg = 0.0f;
+
+	/** Enclosed 3D anterior mound prism volume above the ribcage chest-wall baseline (mL == cm^3). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Morphology")
+	float TotalMoundVolumeMl = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Morphology")
+	bool bContinuumMonotonic = true;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Morphology")
+	TArray<FADOMorphContinuumTierSample> ContinuumTiers;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Morphology")
+	FString DiagnosticStripPngPath;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Morphology")
+	FString SummaryLog;
+};
+
+/** Per-zone bare-skin color, HSV chroma, roughness, and micro-normal summary. */
+USTRUCT(BlueprintType)
+struct AGENTDATAOPTICSEDITOR_API FADOBareSkinZoneMetric
+{
+	GENERATED_BODY()
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|BareSkin")
+	FString ZoneName;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|BareSkin")
+	int32 SampleCount = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|BareSkin")
+	float MeanLinearLuminance = 0.0f;
+
+	/** Perceptual sRGB HSV saturation (0..1; chromatic human skin ~0.35..0.72 vs baked grey underwear ~0.00..0.08). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|BareSkin")
+	float MeanHsvChroma = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|BareSkin")
+	float MeanRoughness = -1.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|BareSkin")
+	float MicroNormalRoughnessDeg = 0.0f;
+};
+
+/**
+ * Character bare-skin & texture purity audit report (catches baked MetaHuman grey underwear albedo,
+ * baked tank-top/bra/waistband normal & SRMF roughness impressions, active Underwear_Mask / Use Body Hider
+ * parameters, and localized 8x8 sub-zone micro-normal stucco hotspots).
+ */
+USTRUCT(BlueprintType)
+struct AGENTDATAOPTICSEDITOR_API FADOBareSkinOpticsReport
+{
+	GENERATED_BODY()
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|BareSkin")
+	bool bPassed = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|BareSkin")
+	bool bUsedHardwareRhi = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|BareSkin")
+	FString TargetName;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|BareSkin")
+	int32 InspectedSkinComponentCount = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|BareSkin")
+	int32 InspectedMaterialSlotCount = 0;
+
+	/** Primary failure code (BARE_SKIN_INVALID_TARGET, WORLD_GRID_FALLBACK_MATERIAL, SKIN_ACTIVE_UNDERWEAR_MASK_OR_BODY_HIDER, SKIN_BAKED_GREY_UNDERWEAR_ALBEDO, SKIN_BAKED_GARMENT_NORMAL_OR_ROUGHNESS_IMPRESSION, SKIN_LOCALIZED_NORMAL_STUCCO_HOTSPOT, or NONE). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|BareSkin")
+	FString FailureCode = TEXT("NONE");
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|BareSkin")
+	TArray<FString> FailureCodes;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|BareSkin")
+	TArray<FString> ActiveUnderwearOrBodyHiderParams;
+
+	/** Reference bare-skin HSV saturation (0..1) across UpperChestShoulders, UpperThighs, and UnderbustMidriff. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|BareSkin")
+	float ReferenceSkinChroma = 0.0f;
+
+	/** PelvisGroinGlutes HSV saturation (0..1). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|BareSkin")
+	float PelvisZoneChroma = 0.0f;
+
+	/** Ratio PelvisZoneChroma / ReferenceSkinChroma (< 0.48 on chromatic skin indicates baked grey underwear shorts). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|BareSkin")
+	float PelvisToSkinChromaRatio = 1.0f;
+
+	/** Linear RGB Euclidean color jump between PelvisGroinGlutes and reference bare skin. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|BareSkin")
+	float PelvisToSkinAlbedoDelta = 0.0f;
+
+	/** Peak residual shading-normal ridge step (deg) across smooth-geometry waistband, bra-band, or brief-leg horizons. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|BareSkin")
+	float MaxGarmentHorizonNormalStepDeg = 0.0f;
+
+	/** Peak linear Roughness step (0..1) across smooth-geometry waistband, bra-band, or brief-leg horizons. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|BareSkin")
+	float MaxGarmentHorizonRoughnessStep = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|BareSkin")
+	FString WorstGarmentImpressionHorizon;
+
+	/** Median sub-zone micro-normal roughness (deg) across all bare-skin sub-patches. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|BareSkin")
+	float MedianSubZoneNormalRoughnessDeg = 0.0f;
+
+	/** Peak localized sub-zone micro-normal stucco roughness (deg) across 8x8 anatomical sub-patches. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|BareSkin")
+	float MaxSubZoneNormalStuccoDeg = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|BareSkin")
+	FString WorstStuccoSubZoneLabel;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|BareSkin")
+	TArray<FADOBareSkinZoneMetric> ZoneMetrics;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|BareSkin")
+	FString DiagnosticStripPngPath;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|BareSkin")
+	FString SummaryLog;
+};
+
+/**
+ * Dual-state (State A <-> State B) transitional garment / body-glove macro conformity &
+ * Panel-4 "Digital Sheer X-Ray" cutaway report.
+ */
+USTRUCT(BlueprintType)
+struct AGENTDATAOPTICSEDITOR_API FADOBodyGloveOpticsReport
+{
+	GENERATED_BODY()
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|BodyGlove")
+	bool bPassed = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|BodyGlove")
+	bool bUsedHardwareRhi = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|BodyGlove")
+	FString BodyTargetName;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|BodyGlove")
+	FString GarmentTargetName;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|BodyGlove")
+	FVector EvaluatedApexWorld = FVector::ZeroVector;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|BodyGlove")
+	float DetectedApexRadiusCm = 0.0f;
+
+	/** Primary failure code (CONFORM_INVALID_INPUT, CONFORM_RADIAL_SLACK_WEDGE_BUNCHING, CONFORM_APEX_TIP_AIR_POCKET_OR_LEDGE, CONFORM_BOTTLE_CAP_CROWN_PLATEAU, CONFORM_COARSE_ORIGAMI_APEX_FACETING, CONFORM_VACUUM_BUTTON_BASE_UNDERCUT, CONFORM_UNROTATED_SHADING_NORMALS, CONFORM_MORPH_LOD_REMAP_COLLAPSE, CONFORM_PIGMENT_TO_SULCUS_DRIFT, or NONE). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|BodyGlove")
+	FString FailureCode = TEXT("NONE");
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|BodyGlove")
+	TArray<FString> FailureCodes;
+
+	/** State A -> State B peak 3D apex relief gain (mm). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|BodyGlove")
+	float StateBApexReliefGainMm = 0.0f;
+
+	/** Circumferential radial slack-wedge wave count around the annular apex skirt. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|BodyGlove")
+	int32 RadialSlackWedgeWaveCount = 0;
+
+	/** Peak circumferential radial slack-wedge oscillation amplitude (mm). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|BodyGlove")
+	float MaxRadialSlackAmplitudeMm = 0.0f;
+
+	/** Signed 3D garment-to-body gap (mm) at the apex tip (> MaxAllowedTipAirPocketMm = floating tent air-pocket; < -0.50 mm = tip poke). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|BodyGlove")
+	float TipAirPocketGapMm = 0.0f;
+
+	/** Medial/peripheral overhang tenting ledge slope divergence (deg) from underlying body tangent. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|BodyGlove")
+	float MedialOverhangLedgeSlopeDeg = 0.0f;
+
+	/** Area fraction (0..1) of apex-crown triangles flattened within 6 deg of the apex normal (> 0.68 = bottle-cap plateau). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|BodyGlove")
+	float CrownPlateauFlatnessRatio = 0.0f;
+
+	/** Distinct welded triangle edges spanning across the elevated apex dome (< 4 on >= 3 mm relief = coarse origami faceting). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|BodyGlove")
+	int32 ApexSpanningEdgeCount = 0;
+
+	/** Peak transition-wall inward turn angle (deg) from apex normal (> 75 deg = vacuum-button base undercut). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|BodyGlove")
+	float MaxBaseUndercutAngleDeg = 0.0f;
+
+	/** 3D geometric triangle normal tilt gain (deg) from State A to State B. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|BodyGlove")
+	float GeometricSlopeGainDeg = 0.0f;
+
+	/** GPU/vertex shading-normal tilt gain (deg) from State A to State B. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|BodyGlove")
+	float ShadingNormalTiltGainDeg = 0.0f;
+
+	/** Ratio ShadingNormalTiltGainDeg / GeometricSlopeGainDeg (< 0.25 on >= 8 deg slope gain = unrotated LBS shading normals). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|BodyGlove")
+	float NormalToGeoTiltGainRatio = 1.0f;
+
+	/** Count of higher LODs (LOD 1..N-1) whose MorphLODModels lost all deltas or exploded > 3.5x LOD0 peak delta. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|BodyGlove")
+	int32 CollapsedOrExplodedMorphLodCount = 0;
+
+	/** Radial drift (mm) between unlit BaseColor pigment transition ring and 3D sulcus curvature ring (-1 when no pigment contrast ring exists). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|BodyGlove")
+	float PigmentToSulcusDriftMm = -1.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|BodyGlove")
+	FString DiagnosticStripPngPath;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|BodyGlove")
+	FString SummaryLog;
+};
+
+/**
+ * AnimBlueprint, linked-graph CDO zero-pin clobber, USkeleton retarget-mode corrective starvation,
+ * RBF/UPoseAsset synthetic ROM liveness, limb twist counter-rotation, and shoulder-girdle plunge report.
+ */
+USTRUCT(BlueprintType)
+struct AGENTDATAOPTICSEDITOR_API FADOAnimPipelineOpticsReport
+{
+	GENERATED_BODY()
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|AnimPipeline")
+	bool bPassed = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|AnimPipeline")
+	FString TargetName;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|AnimPipeline")
+	FString MainAnimClassName;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|AnimPipeline")
+	FString PostProcessAnimClassName;
+
+	/** Primary failure code (ANIM_PIPELINE_INVALID_TARGET, ANIM_POSTPROCESS_SKELETON_MISMATCH, ANIM_LINKED_GRAPH_CDO_ZERO_PIN_CLOBBER, ANIM_SKELETON_RETARGET_STARVES_CORRECTIVE_TRANSLATION, ANIM_CORRECTIVE_RBF_OR_POSE_DEAD_IN_ROM, ANIM_TWIST_BONE_COUNTER_ROTATION_COLLAPSE, ANIM_SHOULDER_GIRDLE_PLUNGE_OR_PEC_SKEW, or NONE). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|AnimPipeline")
+	FString FailureCode = TEXT("NONE");
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|AnimPipeline")
+	TArray<FString> FailureCodes;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|AnimPipeline")
+	bool bHasMainAnimInstance = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|AnimPipeline")
+	bool bHasPostProcessAnimBlueprint = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|AnimPipeline")
+	bool bPostProcessInstanceActive = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|AnimPipeline")
+	bool bPostProcessSkeletonMismatch = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|AnimPipeline")
+	int32 InspectedAnimNodeCount = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|AnimPipeline")
+	int32 InspectedLinkedGraphNodeCount = 0;
+
+	/** Count of exposed FAnimNode_CustomProperty / FAnimNode_LinkedAnimGraph pins where UE 5.9 zero-defaulted a non-zero sub-instance CDO default. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|AnimPipeline")
+	int32 ClobberedLinkedGraphPinCount = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|AnimPipeline")
+	TArray<FString> ClobberedLinkedGraphPins;
+
+	/** Corrective/helper bones using EBoneTranslationRetargetingMode::Skeleton (which strips all PoseAsset/additive translations). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|AnimPipeline")
+	int32 StarvedSkeletonRetargetBoneCount = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|AnimPipeline")
+	TArray<FString> StarvedSkeletonRetargetBoneNames;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|AnimPipeline")
+	int32 DiscoveredPoseAssetCount = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|AnimPipeline")
+	int32 TotalCorrectivePoseCount = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|AnimPipeline")
+	int32 ActiveCorrectivePoseCountInRom = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|AnimPipeline")
+	float MaxCorrectiveRomDisplacementMm = 0.0f;
+
+	/** Peak axial twist counter-rotation jump (deg) across upperarm/lowerarm/thigh/calf twist chains. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|AnimPipeline")
+	float MaxTwistBoneCounterRotDeg = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|AnimPipeline")
+	FString WorstTwistBonePair;
+
+	/** Downward shoulder-girdle / glenohumeral pivot plunge (mm) below neck_01 relative to bind RefSkeleton ("giraffe neck" even when NeckSegmentLengthRatio == 1.00x). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|AnimPipeline")
+	float ShoulderGirdleVerticalPlungeMm = 0.0f;
+
+	/** ShoulderGirdleVerticalPlunge normalized by torso spine length (0..1; > 0.045 = > 4.5% torso plunge). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|AnimPipeline")
+	float ShoulderGirdlePlungeTorsoRatio = 0.0f;
+
+	/** Live neck_01->head segment length divided by RefSkeleton bind length (1.0 = exact bind length). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|AnimPipeline")
+	float NeckSegmentLengthRatio = 1.0f;
+
+	/** Bilateral left/right pectoral helper mirror asymmetry (mm) in symmetric girdle poses. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|AnimPipeline")
+	float BilateralPecAsymmetryMm = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|AnimPipeline")
+	FString DiagnosticStripPngPath;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|AnimPipeline")
+	FString SummaryLog;
+};
+
+/**
+ * Single-mesh intra-component self-penetration (auxiliary dangling bone-chains, embedded cloth sections,
+ * and live double-wall inner-lining bleed) plus 120 Hz soft-tissue temporal dynamics report.
+ */
+USTRUCT(BlueprintType)
+struct AGENTDATAOPTICSEDITOR_API FADOIntraMeshDynamicsReport
+{
+	GENERATED_BODY()
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|IntraMeshDynamics")
+	bool bPassed = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|IntraMeshDynamics")
+	bool bUsedHardwareRhi = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|IntraMeshDynamics")
+	FString TargetName;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|IntraMeshDynamics")
+	int32 EvaluatedLod = 0;
+
+	/** Primary failure code (INTRAMESH_INVALID_TARGET, INTRAMESH_UNREADABLE_MESH, INTRAMESH_AUX_CHAIN_BODY_PENETRATION, INTRAMESH_EMBEDDED_CLOTH_BODY_PENETRATION, INTRAMESH_DOUBLE_WALL_INNER_LINING_BLEED, TISSUE_EXCURSION_EXCEEDS_ANATOMICAL_RELIEF, TISSUE_UNDERDAMPED_OSCILLATION_JIGGLE, TISSUE_BLISTER_SHEAR_CORE_DECOHESION, TISSUE_FLUSH_PANEL_FLAPPING, or NONE). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|IntraMeshDynamics")
+	FString FailureCode = TEXT("NONE");
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|IntraMeshDynamics")
+	TArray<FString> FailureCodes;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|IntraMeshDynamics")
+	int32 CoreBodyVertexCount = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|IntraMeshDynamics")
+	int32 AuxiliaryChainVertexCount = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|IntraMeshDynamics")
+	int32 AuxiliaryChainBoneCount = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|IntraMeshDynamics")
+	TArray<FString> DetectedAuxiliaryRootBones;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|IntraMeshDynamics")
+	int32 EmbeddedClothSectionCount = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|IntraMeshDynamics")
+	int32 PairedDoubleWallVertexCount = 0;
+
+	/** Auxiliary dangling bone-chain vertices stabbing inside the Core Body Hull. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|IntraMeshDynamics")
+	int32 AuxChainPenetratingVertexCount = 0;
+
+	/** Peak inward penetration depth (mm) of auxiliary bone-chain vertices into the Core Body Hull. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|IntraMeshDynamics")
+	float MaxAuxChainPenetrationMm = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|IntraMeshDynamics")
+	FString WorstAuxChainBoneName;
+
+	/** Single-mesh embedded Chaos Cloth vertices clipping inside non-cloth Core Body sections. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|IntraMeshDynamics")
+	int32 EmbeddedClothPenetratingVertexCount = 0;
+
+	/** Peak inward penetration depth (mm) of embedded cloth section vertices into Core Body sections. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|IntraMeshDynamics")
+	float MaxEmbeddedClothPenetrationMm = 0.0f;
+
+	/** Inner-lining vertices bleeding outward past paired outer-shell triangles on double-walled sections. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|IntraMeshDynamics")
+	int32 DoubleWallBleedVertexCount = 0;
+
+	/** Peak outward inner-lining bleed distance (mm) past the outer garment shell. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|IntraMeshDynamics")
+	float MaxDoubleWallBleedMm = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|IntraMeshDynamics")
+	int32 EvaluatedTemporalFrames = 0;
+
+	/** Peak parent-structural-bone-local soft-tissue excursion (mm) across the 120 Hz temporal sweep. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|IntraMeshDynamics")
+	float PeakParentLocalExcursionMm = 0.0f;
+
+	/** Measured local anatomical rest-pose relief (mm) of the soft-tissue dome above its structural base ring. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|IntraMeshDynamics")
+	float MeasuredAnatomicalRestReliefMm = 0.0f;
+
+	/** Ratio PeakParentLocalExcursionMm / MeasuredAnatomicalRestReliefMm (> 0.85 = exaggerated tissue excursion). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|IntraMeshDynamics")
+	float ExcursionToRestReliefRatio = 0.0f;
+
+	/** Full post-impulse back-and-forth oscillation ring cycles observed at 120 Hz. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|IntraMeshDynamics")
+	int32 PostImpulseRingCycles = 0;
+
+	/** Estimated logarithmic-decrement damping ratio zeta (0..1; < 0.18 with >= 3 cycles = underdamped jello ringing). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|IntraMeshDynamics")
+	float EstimatedDampingRatioZeta = 1.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|IntraMeshDynamics")
+	float IdleRespiratoryFrequencyHz = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|IntraMeshDynamics")
+	float IdleHeaveAmplitudeMm = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|IntraMeshDynamics")
+	float CoreToPeripheryCohesionRatio = 1.0f;
+
+	/** Peak angular blister shear (deg) between tissue core displacement and pinned/lagging peripheral ring (> 42 deg = blister bulb shear). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|IntraMeshDynamics")
+	float MaxPeripheralBlisterShearDeg = 0.0f;
+
+	/** Peak dynamic outward separation (mm) of flush single-mesh garment panels from the underlying body core. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|IntraMeshDynamics")
+	float MaxFlushGarmentPanelFlapMm = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|IntraMeshDynamics")
+	FString DiagnosticStripPngPath;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|IntraMeshDynamics")
+	FString SummaryLog;
+};
+
+/**
+ * PIE lifecycle, dirty /Game/ package sync, stale cached verification artifact timestamp,
+ * non-idempotent duplicate rigging, modular follower LeaderPoseComponent sync, and AController input-lock report.
+ */
+USTRUCT(BlueprintType)
+struct AGENTDATAOPTICSEDITOR_API FADOPieLifecycleReadinessReport
+{
+	GENERATED_BODY()
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|PieReadiness")
+	bool bPassed = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|PieReadiness")
+	FString TargetScopeName;
+
+	/** Primary failure code (PIE_SYNC_INVALID_WORLD_OR_TARGET, PIE_DIRTY_UNSAVED_GAME_PACKAGES, PIE_STALE_VERIFICATION_ARTIFACTS, PIE_NON_IDEMPOTENT_DUPLICATE_RIG_ARTIFACTS, PIE_FOLLOWER_MISSING_LEADER_POSE_SYNC, PIE_CONTROLLER_INPUT_LOCK_LEAK, or NONE). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|PieReadiness")
+	FString FailureCode = TEXT("NONE");
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|PieReadiness")
+	TArray<FString> FailureCodes;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|PieReadiness")
+	int32 InspectedActorCount = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|PieReadiness")
+	int32 InspectedGamePackageCount = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|PieReadiness")
+	int32 DirtyUnsavedPackageCount = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|PieReadiness")
+	TArray<FString> DirtyUnsavedPackageNames;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|PieReadiness")
+	int32 StaleVerificationFileCount = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|PieReadiness")
+	TArray<FString> StaleVerificationFiles;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|PieReadiness")
+	int32 DuplicateRigArtifactCount = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|PieReadiness")
+	TArray<FString> DuplicateRigArtifacts;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|PieReadiness")
+	int32 UnsyncedFollowerComponentCount = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|PieReadiness")
+	TArray<FString> UnsyncedFollowerComponents;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|PieReadiness")
+	int32 LockedInputControllerCount = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|PieReadiness")
+	TArray<FString> ControllerInputWarnings;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|PieReadiness")
+	FString SummaryLog;
+};

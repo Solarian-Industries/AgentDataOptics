@@ -47,6 +47,12 @@ When you vendor Layer A into your own plugin under a private namespace (e.g. `AD
 | `physics_asset_optics` | `ADO_PhysicsAssetOptics.h/.cpp` | `AnimationCore` |
 | `silhouette_trim_optics` | `ADO_SilhouetteAndTrimOptics.h/.cpp` | *(none beyond `core`)* |
 | `cloth_solver_optics` | `ADO_ClothSolverOptics.h/.cpp` | `AnimationCore`, `ClothingSystemRuntimeCommon` *(core UE Engine modules — zero UE plugin required; ChaosCloth config read via zero-link reflection)* |
+| `drape_and_layering` | `ADO_DrapeAndLayering.h/.cpp` | *(none beyond `core`)* |
+| `morphology_optics` | `ADO_MorphologyOptics.h/.cpp` | *(none beyond `core`)* |
+| `bare_skin_optics` | `ADO_BareSkinOptics.h/.cpp` | *(none beyond `core`)* |
+| `body_glove_optics` | `ADO_BodyGloveOptics.h/.cpp` | *(none beyond `core`)* |
+| `anim_pipeline_optics` | `ADO_AnimPipelineOptics.h/.cpp` | *(none beyond `core` — zero `AnimGraph` / `RigLogic` / `ControlRig` link deps)* |
+| `intramesh_dynamics_optics` | `ADO_IntraMeshDynamicsOptics.h/.cpp` | *(none beyond `core`)* |
 
 ---
 

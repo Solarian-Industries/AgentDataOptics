@@ -887,6 +887,104 @@ def run_suite() -> None:
                 f"hwRHI={sil_rep.used_hardware_rhi} outerV={sil_rep.outer_vertex_count} bands={sil_rep.evaluated_band_count} shelf={sil_rep.worst_shelf_step_mm:.1f}mm ripple={sil_rep.worst_ripple_alternation_count} loops={sil_rep.detected_rim_loop_count} csCode={cs_no_cloth.failure_code} png={_png_ok(p_sil_png)}",
             )
 
+            # 19. Wave 3 Standalone Lenses Live GPU & Python Reflection Test (Drape, Morphology, BareSkin, BodyGlove, AnimPipeline, IntraMeshDynamics, PieReadiness)
+            w3_garment_actor = actor_sub.spawn_actor_from_class(
+                unreal.SkeletalMeshActor,
+                base + unreal.Vector(0.0, 4800.0, 120.0),
+                unreal.Rotator(0.0, 0.0, 0.0),
+            )
+            spawned.append(w3_garment_actor)
+            w3_garment_actor.set_actor_label("ADO_Wave3_GarmentShellTPP")
+            w3_garment_actor.set_actor_scale3d(unreal.Vector(1.03, 1.03, 1.01))
+            w3_garment_comp = w3_garment_actor.skeletal_mesh_component
+            w3_garment_comp.set_skeletal_mesh_asset(tpp_mesh)
+
+            p_w3_drape = out_dir / "18a_wave3_drape_live_gpu.png"
+            p_w3_morph = out_dir / "18b_wave3_morphology_live_gpu.png"
+            p_w3_skin = out_dir / "18c_wave3_bare_skin_live_gpu.png"
+            p_w3_bg = out_dir / "18d_wave3_body_glove_live_gpu.png"
+            p_w3_anim = out_dir / "18e_wave3_anim_pipeline_live_gpu.png"
+            p_w3_intra = out_dir / "18f_wave3_intramesh_live_gpu.png"
+
+            drape_rep = ado.run_drape_and_layering_data_optics(
+                sil_comp, w3_garment_comp, None, None, -1.0, p_w3_drape.as_posix(), 256
+            )
+            drape_null = ado.run_drape_and_layering_data_optics(None, None)
+
+            morph_rep = ado.audit_anatomical_cross_sections_and_continuum_optics(
+                sil_comp, 0, -1000.0, "", 38.0, 28.0, 26.0, 72.0, 2.5, p_w3_morph.as_posix(), 256
+            )
+            morph_null = ado.audit_anatomical_cross_sections_and_continuum_optics(None)
+
+            skin_rep = ado.audit_character_bare_skin_and_texture_purity(
+                sil_comp, 256, 0.48, 0.22, 14.0, 0.18, 6.5, p_w3_skin.as_posix()
+            )
+            skin_null = ado.audit_character_bare_skin_and_texture_purity(None)
+
+            bg_rep = ado.run_transitional_garment_conformity_optics(
+                sil_comp,
+                w3_garment_comp,
+                None,
+                unreal.Name("None"),
+                1.0,
+                unreal.Name("spine_02"),
+                unreal.Vector(0.0, 0.0, 0.0),
+                14.0,
+                1.2,
+                2.2,
+                3.0,
+                256,
+                p_w3_bg.as_posix(),
+            )
+            bg_null = ado.run_transitional_garment_conformity_optics(None)
+
+            anim_rep = ado.audit_anim_blueprint_and_corrective_pipeline_optics(
+                sil_comp, None, True, 105.0, 0.045, 12.0, p_w3_anim.as_posix(), 256
+            )
+            anim_null = ado.audit_anim_blueprint_and_corrective_pipeline_optics(None)
+
+            intra_rep = ado.audit_intra_mesh_collision_and_tissue_dynamics_optics(
+                sil_comp, tpp_walk, 0, 16, 2.5, 0.85, 0.18, 42.0, 18.0, p_w3_intra.as_posix(), 256
+            )
+            intra_null = ado.audit_intra_mesh_collision_and_tissue_dynamics_optics(None)
+
+            pie_rep = ado.audit_pie_lifecycle_and_package_sync_optics(sil_actor, "", False)
+
+            w3_pngs = [p_w3_drape, p_w3_morph, p_w3_skin, p_w3_bg, p_w3_anim, p_w3_intra]
+            for wp in w3_pngs:
+                if _png_ok(wp):
+                    generated_pngs.append(str(wp))
+
+            record(
+                "19_wave3_standalone_lenses_live_gpu",
+                bool(drape_rep.success)
+                and bool(drape_rep.used_hardware_rhi)
+                and (not bool(drape_null.passed))
+                and drape_null.failure_code == "DRAPE_INVALID_INPUT"
+                and bool(morph_rep.used_hardware_rhi)
+                and morph_rep.horizontal_loop_segment_count > 10
+                and (not bool(morph_null.passed))
+                and morph_null.failure_code == "MORPH_OPTICS_INVALID_TARGET"
+                and bool(skin_rep.used_hardware_rhi)
+                and skin_rep.inspected_skin_component_count >= 1
+                and (not bool(skin_null.passed))
+                and skin_null.failure_code == "BARE_SKIN_INVALID_TARGET"
+                and bool(bg_rep.used_hardware_rhi)
+                and (not bool(bg_null.passed))
+                and bg_null.failure_code == "CONFORM_INVALID_INPUT"
+                and anim_rep.neck_segment_length_ratio > 0.5
+                and (not bool(anim_null.passed))
+                and anim_null.failure_code == "ANIM_PIPELINE_INVALID_TARGET"
+                and bool(intra_rep.used_hardware_rhi)
+                and intra_rep.core_body_vertex_count > 100
+                and intra_rep.double_wall_bleed_vertex_count == 0
+                and (not bool(intra_null.passed))
+                and intra_null.failure_code == "INTRAMESH_INVALID_TARGET"
+                and pie_rep.inspected_actor_count >= 1
+                and all(_png_ok(wp) for wp in w3_pngs),
+                f"drape(hw={drape_rep.used_hardware_rhi}) morph(seg={morph_rep.horizontal_loop_segment_count}) skin(hw={skin_rep.used_hardware_rhi}) bg(hw={bg_rep.used_hardware_rhi}) anim(neck={anim_rep.neck_segment_length_ratio:.2f}) intra(coreV={intra_rep.core_body_vertex_count},bleed={intra_rep.double_wall_bleed_vertex_count}) pie(actors={pie_rep.inspected_actor_count}) pngs={sum(_png_ok(wp) for wp in w3_pngs)}/6",
+            )
+
     except Exception as exc:
         record("unhandled_exception", False, f"{type(exc).__name__}: {exc}\n{traceback.format_exc()}")
     finally:

@@ -2,16 +2,22 @@
 
 #include "AgentDataOpticsSubsystem.h"
 
+#include "ADO/ADO_AnimPipelineOptics.h"
+#include "ADO/ADO_BareSkinOptics.h"
+#include "ADO/ADO_BodyGloveOptics.h"
 #include "ADO/ADO_ClothSolverOptics.h"
 #include "ADO/ADO_ContourSymmetry.h"
 #include "ADO/ADO_DeformationDiff.h"
 #include "ADO/ADO_Destructible.h"
+#include "ADO/ADO_DrapeAndLayering.h"
 #include "ADO/ADO_GarmentFit.h"
 #include "ADO/ADO_Groom.h"
+#include "ADO/ADO_IntraMeshDynamicsOptics.h"
 #include "ADO/ADO_LevelGrounding.h"
 #include "ADO/ADO_LocomotionVat.h"
 #include "ADO/ADO_LodPoseParity.h"
 #include "ADO/ADO_LumenLookdev.h"
+#include "ADO/ADO_MorphologyOptics.h"
 #include "ADO/ADO_MultiComponent.h"
 #include "ADO/ADO_NaniteOptics.h"
 #include "ADO/ADO_NiagaraVfx.h"
@@ -27,6 +33,7 @@
 #include "ADO/ADO_TopologyAudit.h"
 #include "ADO/ADO_UmgHud.h"
 
+#include "Animation/PoseAsset.h"
 #include "Blueprint/UserWidget.h"
 #include "Blueprint/WidgetBlueprintGeneratedClass.h"
 #include "Blueprint/WidgetTree.h"
@@ -3844,6 +3851,506 @@ FADOClothSolverOpticsReport UAgentDataOpticsSubsystem::AuditClothSolverAndSubClo
 	return Out;
 }
 
+FADODrapeAndLayeringReport UAgentDataOpticsSubsystem::RunDrapeAndLayeringDataOptics(
+	UPrimitiveComponent* BodyComponent,
+	UPrimitiveComponent* GarmentComponent,
+	UPrimitiveComponent* OptionalCinchBeltComponent,
+	UAnimSequenceBase* OptionalStrideAnimation,
+	float StrideSampleTimeSec,
+	const FString& OptionalDiagnosticStripPngPath,
+	int32 Resolution,
+	float MaxAllowedInterThighConcavityMm,
+	float MinExpectedWovenSternumBridgeRatio,
+	float MaxAllowedSternumBridgeSpanRatio,
+	float MaxAllowedSternumBridgeOutwardBowMm,
+	float MaxAllowedUnbeltedLipDepartureDeg,
+	float MaxAllowedBodiceLateralDragRatio,
+	float MaxAllowedCinchHorizonGapP90Mm)
+{
+	FADODrapeAndLayeringReport Out;
+	if (IsRejectedTemplateObject(BodyComponent) ||
+		IsRejectedTemplateObject(GarmentComponent) ||
+		IsRejectedTemplateObject(OptionalCinchBeltComponent) ||
+		IsRejectedTemplateObject(OptionalStrideAnimation))
+	{
+		Out.FailureCode = TEXT("DRAPE_INVALID_INPUT");
+		Out.FailureCodes.Add(TEXT("DRAPE_INVALID_INPUT"));
+		Out.SummaryLog = TEXT("[AgentDataOptics — DrapeAndLayering] Rejected invalid or CDO/Blueprint template input.");
+		return Out;
+	}
+#if ADO_WITH_DRAPE_AND_LAYERING
+	ADO_NS::FDrapeAndLayeringConfig Cfg;
+	Cfg.StrideSampleTimeSec = StrideSampleTimeSec;
+	Cfg.OptionalDiagnosticStripPngPath = OptionalDiagnosticStripPngPath;
+	Cfg.Resolution = Resolution;
+	Cfg.MaxAllowedInterThighConcavityMm = MaxAllowedInterThighConcavityMm;
+	Cfg.MinExpectedWovenSternumBridgeRatio = MinExpectedWovenSternumBridgeRatio;
+	Cfg.MaxAllowedSternumBridgeSpanRatio = MaxAllowedSternumBridgeSpanRatio;
+	Cfg.MaxAllowedSternumBridgeOutwardBowMm = MaxAllowedSternumBridgeOutwardBowMm;
+	Cfg.MaxAllowedUnbeltedLipDepartureDeg = MaxAllowedUnbeltedLipDepartureDeg;
+	Cfg.MaxAllowedBodiceLateralDragRatio = MaxAllowedBodiceLateralDragRatio;
+	Cfg.MaxAllowedCinchHorizonGapP90Mm = MaxAllowedCinchHorizonGapP90Mm;
+
+	const ADO_NS::FDrapeAndLayeringReport In = ADO_NS::RunDrapeAndLayeringDataOptics(
+		BodyComponent,
+		GarmentComponent,
+		OptionalCinchBeltComponent,
+		OptionalStrideAnimation,
+		Cfg);
+
+	Out.bSuccess = In.bSuccess;
+	Out.bPassed = In.bPassed;
+	Out.bUsedHardwareRhi = In.bUsedHardwareRhi;
+	Out.BodyComponentName = In.BodyComponentName;
+	Out.GarmentComponentName = In.GarmentComponentName;
+	Out.CinchBeltComponentName = In.CinchBeltComponentName;
+	Out.FailureCode = In.FailureCode;
+	Out.FailureCodes = In.FailureCodes;
+	Out.InterThighInwardConcavityMm = In.InterThighInwardConcavityMm;
+	Out.SternumBridgeSpanRatio = In.SternumBridgeSpanRatio;
+	Out.SternumBridgeOutwardBowMm = In.SternumBridgeOutwardBowMm;
+	Out.SternumBridgeMidSaddleMm = In.SternumBridgeMidSaddleMm;
+	Out.UnderbustLipDepartureDeg = In.UnderbustLipDepartureDeg;
+	Out.GoreFluteConvexityScore = In.GoreFluteConvexityScore;
+	Out.BreastLateralSwayExcursionMm = In.BreastLateralSwayExcursionMm;
+	Out.BodiceLateralDragMm = In.BodiceLateralDragMm;
+	Out.BodiceLateralDragRatio = In.BodiceLateralDragRatio;
+	Out.CinchHorizonGapP90Mm = In.CinchHorizonGapP90Mm;
+	Out.CinchInnerPokeVertexCount = In.CinchInnerPokeVertexCount;
+	Out.BodyPokeThroughVertexCount = In.BodyPokeThroughVertexCount;
+	Out.bDetectedBifurcatedLowerGarment = In.bDetectedBifurcatedLowerGarment;
+	Out.bDetectedOpenVerticalFront = In.bDetectedOpenVerticalFront;
+	Out.DiagnosticStripPngPath = In.DiagnosticStripPngPath;
+	Out.SummaryLog = In.SummaryLog;
+#else
+	Out.FailureCode = TEXT("DRAPE_DISABLED");
+	Out.FailureCodes.Add(TEXT("DRAPE_DISABLED"));
+	Out.SummaryLog = TEXT("[AgentDataOptics — DrapeAndLayering] drape_and_layering slice disabled at compile time (ADO_WITH_DRAPE_AND_LAYERING=0).");
+#endif
+	return Out;
+}
+
+FADOMorphologyOpticsReport UAgentDataOpticsSubsystem::AuditAnatomicalCrossSectionsAndContinuumOptics(
+	UObject* TargetMeshOrComponent,
+	int32 ActiveLOD,
+	float OptionalApexElevationCm,
+	const FString& OptionalOrderedMorphTiersCsv,
+	float MaxAllowedApexSplayDeg,
+	float MaxAllowedBottomFlatPlankMm,
+	float MaxAllowedUpperPecKinkDeg,
+	float MinAllowedApexIncludedAngleDeg,
+	float MaxAllowedIntraMoundDentMm,
+	const FString& OptionalDiagnosticStripPngPath,
+	int32 StripResolution)
+{
+	FADOMorphologyOpticsReport Out;
+	if (IsRejectedTemplateObject(TargetMeshOrComponent))
+	{
+		Out.FailureCode = TEXT("MORPH_OPTICS_INVALID_TARGET");
+		Out.FailureCodes.Add(TEXT("MORPH_OPTICS_INVALID_TARGET"));
+		Out.SummaryLog = TEXT("[AgentDataOptics — MorphologyOptics] Rejected invalid or CDO/Blueprint template input.");
+		return Out;
+	}
+#if ADO_WITH_MORPHOLOGY_OPTICS
+	ADO_NS::FMorphologyOpticsConfig Cfg;
+	Cfg.ActiveLOD = ActiveLOD;
+	Cfg.OptionalApexElevationCm = OptionalApexElevationCm;
+	Cfg.OptionalOrderedMorphTiersCsv = OptionalOrderedMorphTiersCsv;
+	Cfg.MaxAllowedApexSplayDeg = MaxAllowedApexSplayDeg;
+	Cfg.MaxAllowedBottomFlatPlankMm = MaxAllowedBottomFlatPlankMm;
+	Cfg.MaxAllowedUpperPecKinkDeg = MaxAllowedUpperPecKinkDeg;
+	Cfg.MinAllowedApexIncludedAngleDeg = MinAllowedApexIncludedAngleDeg;
+	Cfg.MaxAllowedIntraMoundDentMm = MaxAllowedIntraMoundDentMm;
+	Cfg.OptionalDiagnosticStripPngPath = OptionalDiagnosticStripPngPath;
+	Cfg.StripResolution = StripResolution;
+
+	const ADO_NS::FMorphologyOpticsReport In = ADO_NS::AuditAnatomicalCrossSectionsAndContinuumOptics(TargetMeshOrComponent, Cfg);
+	Out.bPassed = In.bPassed;
+	Out.bUsedHardwareRhi = In.bUsedHardwareRhi;
+	Out.TargetName = In.TargetName;
+	Out.EvaluatedLod = In.EvaluatedLod;
+	Out.FailureCode = In.FailureCode;
+	Out.FailureCodes = In.FailureCodes;
+	Out.ArmExcludedTriangleCount = In.ArmExcludedTriangleCount;
+	Out.HorizontalLoopSegmentCount = In.HorizontalLoopSegmentCount;
+	Out.LeftSagittalSegmentCount = In.LeftSagittalSegmentCount;
+	Out.RightSagittalSegmentCount = In.RightSagittalSegmentCount;
+	Out.SliceApexElevationCm = In.SliceApexElevationCm;
+	Out.BilateralApexSplayAngleDeg = In.BilateralApexSplayAngleDeg;
+	Out.IntraMoundConcaveDentMm = In.IntraMoundConcaveDentMm;
+	Out.PeripheralGhostHaloInflectionCount = In.PeripheralGhostHaloInflectionCount;
+	Out.LateralWallFlatnessRatio = In.LateralWallFlatnessRatio;
+	Out.BottomFlatPlankSpanMm = In.BottomFlatPlankSpanMm;
+	Out.UpperBoundaryC1KinkDeg = In.UpperBoundaryC1KinkDeg;
+	Out.ApexSagittalBeakAngleDeg = In.ApexSagittalBeakAngleDeg;
+	Out.ImfOverhangDropCm = In.ImfOverhangDropCm;
+	Out.InferolateralImfCornerSharpnessDeg = In.InferolateralImfCornerSharpnessDeg;
+	Out.TotalMoundVolumeMl = In.TotalMoundVolumeMl;
+	Out.bContinuumMonotonic = In.bContinuumMonotonic;
+	Out.ContinuumTiers.Reserve(In.ContinuumTiers.Num());
+	for (const ADO_NS::FMorphContinuumTierSample& S : In.ContinuumTiers)
+	{
+		FADOMorphContinuumTierSample Dst;
+		Dst.TierLabel = S.TierLabel;
+		Dst.AppliedWeight = S.AppliedWeight;
+		Dst.TotalMoundVolumeMl = S.TotalMoundVolumeMl;
+		Dst.LeftMoundVolumeMl = S.LeftMoundVolumeMl;
+		Dst.RightMoundVolumeMl = S.RightMoundVolumeMl;
+		Dst.BilateralApexSplayAngleDeg = S.BilateralApexSplayAngleDeg;
+		Dst.BottomFlatPlankSpanMm = S.BottomFlatPlankSpanMm;
+		Dst.ImfOverhangDropCm = S.ImfOverhangDropCm;
+		Dst.AnteriorProjectionCm = S.AnteriorProjectionCm;
+		Out.ContinuumTiers.Add(MoveTemp(Dst));
+	}
+	Out.DiagnosticStripPngPath = In.DiagnosticStripPngPath;
+	Out.SummaryLog = In.SummaryLog;
+#else
+	Out.FailureCode = TEXT("MORPH_OPTICS_DISABLED");
+	Out.FailureCodes.Add(TEXT("MORPH_OPTICS_DISABLED"));
+	Out.SummaryLog = TEXT("[AgentDataOptics — MorphologyOptics] morphology_optics slice disabled at compile time (ADO_WITH_MORPHOLOGY_OPTICS=0).");
+#endif
+	return Out;
+}
+
+FADOBareSkinOpticsReport UAgentDataOpticsSubsystem::AuditCharacterBareSkinAndTexturePurity(
+	UObject* TargetActorOrComponent,
+	int32 Resolution,
+	float MinAllowedPelvisToSkinChromaRatio,
+	float MaxAllowedPelvisToSkinAlbedoDelta,
+	float MaxAllowedGarmentHorizonNormalStepDeg,
+	float MaxAllowedGarmentHorizonRoughnessStep,
+	float MaxAllowedSubZoneNormalStuccoDeg,
+	const FString& OptionalDiagnosticStripPngPath)
+{
+	FADOBareSkinOpticsReport Out;
+	if (IsRejectedTemplateObject(TargetActorOrComponent))
+	{
+		Out.FailureCode = TEXT("BARE_SKIN_INVALID_TARGET");
+		Out.FailureCodes.Add(TEXT("BARE_SKIN_INVALID_TARGET"));
+		Out.SummaryLog = TEXT("[AgentDataOptics — BareSkinOptics] Rejected invalid or CDO/Blueprint template input.");
+		return Out;
+	}
+#if ADO_WITH_BARE_SKIN_OPTICS
+	ADO_NS::FBareSkinOpticsConfig Cfg;
+	Cfg.Resolution = Resolution;
+	Cfg.MinAllowedPelvisToSkinChromaRatio = MinAllowedPelvisToSkinChromaRatio;
+	Cfg.MaxAllowedPelvisToSkinAlbedoDelta = MaxAllowedPelvisToSkinAlbedoDelta;
+	Cfg.MaxAllowedGarmentHorizonNormalStepDeg = MaxAllowedGarmentHorizonNormalStepDeg;
+	Cfg.MaxAllowedGarmentHorizonRoughnessStep = MaxAllowedGarmentHorizonRoughnessStep;
+	Cfg.MaxAllowedSubZoneNormalStuccoDeg = MaxAllowedSubZoneNormalStuccoDeg;
+	Cfg.OptionalDiagnosticStripPngPath = OptionalDiagnosticStripPngPath;
+
+	const ADO_NS::FBareSkinOpticsReport In = ADO_NS::AuditCharacterBareSkinAndTexturePurity(TargetActorOrComponent, Cfg);
+	Out.bPassed = In.bPassed;
+	Out.bUsedHardwareRhi = In.bUsedHardwareRhi;
+	Out.TargetName = In.TargetName;
+	Out.InspectedSkinComponentCount = In.InspectedSkinComponentCount;
+	Out.InspectedMaterialSlotCount = In.InspectedMaterialSlotCount;
+	Out.FailureCode = In.FailureCode;
+	Out.FailureCodes = In.FailureCodes;
+	Out.ActiveUnderwearOrBodyHiderParams = In.ActiveUnderwearOrBodyHiderParams;
+	Out.ReferenceSkinChroma = In.ReferenceSkinChroma;
+	Out.PelvisZoneChroma = In.PelvisZoneChroma;
+	Out.PelvisToSkinChromaRatio = In.PelvisToSkinChromaRatio;
+	Out.PelvisToSkinAlbedoDelta = In.PelvisToSkinAlbedoDelta;
+	Out.MaxGarmentHorizonNormalStepDeg = In.MaxGarmentHorizonNormalStepDeg;
+	Out.MaxGarmentHorizonRoughnessStep = In.MaxGarmentHorizonRoughnessStep;
+	Out.WorstGarmentImpressionHorizon = In.WorstGarmentImpressionHorizon;
+	Out.MedianSubZoneNormalRoughnessDeg = In.MedianSubZoneNormalRoughnessDeg;
+	Out.MaxSubZoneNormalStuccoDeg = In.MaxSubZoneNormalStuccoDeg;
+	Out.WorstStuccoSubZoneLabel = In.WorstStuccoSubZoneLabel;
+	Out.ZoneMetrics.Reserve(In.ZoneMetrics.Num());
+	for (const ADO_NS::FBareSkinZoneMetric& S : In.ZoneMetrics)
+	{
+		FADOBareSkinZoneMetric Dst;
+		Dst.ZoneName = S.ZoneName;
+		Dst.SampleCount = S.SampleCount;
+		Dst.MeanLinearLuminance = S.MeanLinearLuminance;
+		Dst.MeanHsvChroma = S.MeanHsvChroma;
+		Dst.MeanRoughness = S.MeanRoughness;
+		Dst.MicroNormalRoughnessDeg = S.MicroNormalRoughnessDeg;
+		Out.ZoneMetrics.Add(MoveTemp(Dst));
+	}
+	Out.DiagnosticStripPngPath = In.DiagnosticStripPngPath;
+	Out.SummaryLog = In.SummaryLog;
+#else
+	Out.FailureCode = TEXT("BARE_SKIN_DISABLED");
+	Out.FailureCodes.Add(TEXT("BARE_SKIN_DISABLED"));
+	Out.SummaryLog = TEXT("[AgentDataOptics — BareSkinOptics] bare_skin_optics slice disabled at compile time (ADO_WITH_BARE_SKIN_OPTICS=0).");
+#endif
+	return Out;
+}
+
+FADOBodyGloveOpticsReport UAgentDataOpticsSubsystem::RunTransitionalGarmentConformityOptics(
+	UObject* BodyMeshOrComponent,
+	UObject* OptionalGarmentMeshOrComponent,
+	UObject* OptionalStateBGarmentOverride,
+	FName OptionalTransitionMorphName,
+	float StateBMorphWeight,
+	FName OptionalFocusBoneName,
+	FVector FocusCenterWorld,
+	float FocusRadiusCm,
+	float MaxAllowedRadialSlackAmplitudeMm,
+	float MaxAllowedTipAirPocketMm,
+	float MaxAllowedPigmentToSulcusDriftMm,
+	int32 Resolution,
+	const FString& OptionalDiagnosticStripPngPath)
+{
+	FADOBodyGloveOpticsReport Out;
+	if (IsRejectedTemplateObject(BodyMeshOrComponent) ||
+		IsRejectedTemplateObject(OptionalGarmentMeshOrComponent) ||
+		IsRejectedTemplateObject(OptionalStateBGarmentOverride))
+	{
+		Out.FailureCode = TEXT("CONFORM_INVALID_INPUT");
+		Out.FailureCodes.Add(TEXT("CONFORM_INVALID_INPUT"));
+		Out.SummaryLog = TEXT("[AgentDataOptics — BodyGloveOptics] Rejected invalid or CDO/Blueprint template input.");
+		return Out;
+	}
+#if ADO_WITH_BODY_GLOVE_OPTICS
+	ADO_NS::FBodyGloveOpticsConfig Cfg;
+	Cfg.OptionalTransitionMorphName = OptionalTransitionMorphName;
+	Cfg.StateBMorphWeight = StateBMorphWeight;
+	Cfg.OptionalFocusBoneName = OptionalFocusBoneName;
+	Cfg.FocusCenterWorld = FocusCenterWorld;
+	Cfg.FocusRadiusCm = FocusRadiusCm;
+	Cfg.MaxAllowedRadialSlackAmplitudeMm = MaxAllowedRadialSlackAmplitudeMm;
+	Cfg.MaxAllowedTipAirPocketMm = MaxAllowedTipAirPocketMm;
+	Cfg.MaxAllowedPigmentToSulcusDriftMm = MaxAllowedPigmentToSulcusDriftMm;
+	Cfg.Resolution = Resolution;
+	Cfg.OptionalDiagnosticStripPngPath = OptionalDiagnosticStripPngPath;
+
+	const ADO_NS::FBodyGloveOpticsReport In = ADO_NS::RunTransitionalGarmentConformityOptics(
+		BodyMeshOrComponent,
+		OptionalGarmentMeshOrComponent,
+		OptionalStateBGarmentOverride,
+		Cfg);
+
+	Out.bPassed = In.bPassed;
+	Out.bUsedHardwareRhi = In.bUsedHardwareRhi;
+	Out.BodyTargetName = In.BodyTargetName;
+	Out.GarmentTargetName = In.GarmentTargetName;
+	Out.EvaluatedApexWorld = In.EvaluatedApexWorld;
+	Out.DetectedApexRadiusCm = In.DetectedApexRadiusCm;
+	Out.FailureCode = In.FailureCode;
+	Out.FailureCodes = In.FailureCodes;
+	Out.StateBApexReliefGainMm = In.StateBApexReliefGainMm;
+	Out.RadialSlackWedgeWaveCount = In.RadialSlackWedgeWaveCount;
+	Out.MaxRadialSlackAmplitudeMm = In.MaxRadialSlackAmplitudeMm;
+	Out.TipAirPocketGapMm = In.TipAirPocketGapMm;
+	Out.MedialOverhangLedgeSlopeDeg = In.MedialOverhangLedgeSlopeDeg;
+	Out.CrownPlateauFlatnessRatio = In.CrownPlateauFlatnessRatio;
+	Out.ApexSpanningEdgeCount = In.ApexSpanningEdgeCount;
+	Out.MaxBaseUndercutAngleDeg = In.MaxBaseUndercutAngleDeg;
+	Out.GeometricSlopeGainDeg = In.GeometricSlopeGainDeg;
+	Out.ShadingNormalTiltGainDeg = In.ShadingNormalTiltGainDeg;
+	Out.NormalToGeoTiltGainRatio = In.NormalToGeoTiltGainRatio;
+	Out.CollapsedOrExplodedMorphLodCount = In.CollapsedOrExplodedMorphLodCount;
+	Out.PigmentToSulcusDriftMm = In.PigmentToSulcusDriftMm;
+	Out.DiagnosticStripPngPath = In.DiagnosticStripPngPath;
+	Out.SummaryLog = In.SummaryLog;
+#else
+	Out.FailureCode = TEXT("BODY_GLOVE_DISABLED");
+	Out.FailureCodes.Add(TEXT("BODY_GLOVE_DISABLED"));
+	Out.SummaryLog = TEXT("[AgentDataOptics — BodyGloveOptics] body_glove_optics slice disabled at compile time (ADO_WITH_BODY_GLOVE_OPTICS=0).");
+#endif
+	return Out;
+}
+
+FADOAnimPipelineOpticsReport UAgentDataOpticsSubsystem::AuditAnimBlueprintAndCorrectivePipelineOptics(
+	UObject* TargetActorMeshOrComponent,
+	UPoseAsset* OptionalPoseAsset,
+	bool bRunSyntheticRomSweep,
+	float MaxAllowedTwistBoneCounterRotDeg,
+	float MaxAllowedShoulderPlungeTorsoRatio,
+	float MaxAllowedBilateralPecSkewMm,
+	const FString& OptionalDiagnosticStripPngPath,
+	int32 StripResolution)
+{
+	FADOAnimPipelineOpticsReport Out;
+	if (IsRejectedTemplateObject(TargetActorMeshOrComponent) ||
+		IsRejectedTemplateObject(OptionalPoseAsset))
+	{
+		Out.FailureCode = TEXT("ANIM_PIPELINE_INVALID_TARGET");
+		Out.FailureCodes.Add(TEXT("ANIM_PIPELINE_INVALID_TARGET"));
+		Out.SummaryLog = TEXT("[AgentDataOptics — AnimPipelineOptics] Rejected invalid or CDO/Blueprint template input.");
+		return Out;
+	}
+#if ADO_WITH_ANIM_PIPELINE_OPTICS
+	ADO_NS::FAnimPipelineOpticsConfig Cfg;
+	Cfg.OptionalPoseAsset = OptionalPoseAsset;
+	Cfg.bRunSyntheticRomSweep = bRunSyntheticRomSweep;
+	Cfg.MaxAllowedTwistBoneCounterRotDeg = MaxAllowedTwistBoneCounterRotDeg;
+	Cfg.MaxAllowedShoulderPlungeTorsoRatio = MaxAllowedShoulderPlungeTorsoRatio;
+	Cfg.MaxAllowedBilateralPecSkewMm = MaxAllowedBilateralPecSkewMm;
+	Cfg.OptionalDiagnosticStripPngPath = OptionalDiagnosticStripPngPath;
+	Cfg.StripResolution = StripResolution;
+
+	const ADO_NS::FAnimPipelineOpticsReport In = ADO_NS::AuditAnimBlueprintAndCorrectivePipelineOptics(
+		TargetActorMeshOrComponent,
+		Cfg);
+
+	Out.bPassed = In.bPassed;
+	Out.TargetName = In.TargetName;
+	Out.MainAnimClassName = In.MainAnimClassName;
+	Out.PostProcessAnimClassName = In.PostProcessAnimClassName;
+	Out.FailureCode = In.FailureCode;
+	Out.FailureCodes = In.FailureCodes;
+	Out.bHasMainAnimInstance = In.bHasMainAnimInstance;
+	Out.bHasPostProcessAnimBlueprint = In.bHasPostProcessAnimBlueprint;
+	Out.bPostProcessInstanceActive = In.bPostProcessInstanceActive;
+	Out.bPostProcessSkeletonMismatch = In.bPostProcessSkeletonMismatch;
+	Out.InspectedAnimNodeCount = In.InspectedAnimNodeCount;
+	Out.InspectedLinkedGraphNodeCount = In.InspectedLinkedGraphNodeCount;
+	Out.ClobberedLinkedGraphPinCount = In.ClobberedLinkedGraphPinCount;
+	Out.ClobberedLinkedGraphPins = In.ClobberedLinkedGraphPins;
+	Out.StarvedSkeletonRetargetBoneCount = In.StarvedSkeletonRetargetBoneCount;
+	Out.StarvedSkeletonRetargetBoneNames = In.StarvedSkeletonRetargetBoneNames;
+	Out.DiscoveredPoseAssetCount = In.DiscoveredPoseAssetCount;
+	Out.TotalCorrectivePoseCount = In.TotalCorrectivePoseCount;
+	Out.ActiveCorrectivePoseCountInRom = In.ActiveCorrectivePoseCountInRom;
+	Out.MaxCorrectiveRomDisplacementMm = In.MaxCorrectiveRomDisplacementMm;
+	Out.MaxTwistBoneCounterRotDeg = In.MaxTwistBoneCounterRotDeg;
+	Out.WorstTwistBonePair = In.WorstTwistBonePair;
+	Out.ShoulderGirdleVerticalPlungeMm = In.ShoulderGirdleVerticalPlungeMm;
+	Out.ShoulderGirdlePlungeTorsoRatio = In.ShoulderGirdlePlungeTorsoRatio;
+	Out.NeckSegmentLengthRatio = In.NeckSegmentLengthRatio;
+	Out.BilateralPecAsymmetryMm = In.BilateralPecAsymmetryMm;
+	Out.DiagnosticStripPngPath = In.DiagnosticStripPngPath;
+	Out.SummaryLog = In.SummaryLog;
+#else
+	Out.FailureCode = TEXT("ANIM_PIPELINE_DISABLED");
+	Out.FailureCodes.Add(TEXT("ANIM_PIPELINE_DISABLED"));
+	Out.SummaryLog = TEXT("[AgentDataOptics — AnimPipelineOptics] anim_pipeline_optics slice disabled at compile time (ADO_WITH_ANIM_PIPELINE_OPTICS=0).");
+#endif
+	return Out;
+}
+
+FADOIntraMeshDynamicsReport UAgentDataOpticsSubsystem::AuditIntraMeshCollisionAndTissueDynamicsOptics(
+	UObject* TargetMeshOrComponent,
+	UAnimSequenceBase* OptionalAnimationAsset,
+	int32 ActiveLOD,
+	int32 TemporalSubsteps,
+	float MinPenetrationAlertMm,
+	float MaxAllowedExcursionToReliefRatio,
+	float MinAllowedDampingRatioZeta,
+	float MaxAllowedPeripheralBlisterShearDeg,
+	float MaxAllowedFlushPanelFlapMm,
+	const FString& OptionalDiagnosticStripPngPath,
+	int32 StripResolution)
+{
+	FADOIntraMeshDynamicsReport Out;
+	if (IsRejectedTemplateObject(TargetMeshOrComponent) ||
+		IsRejectedTemplateObject(OptionalAnimationAsset))
+	{
+		Out.FailureCode = TEXT("INTRAMESH_INVALID_TARGET");
+		Out.FailureCodes.Add(TEXT("INTRAMESH_INVALID_TARGET"));
+		Out.SummaryLog = TEXT("[AgentDataOptics — IntraMeshDynamics] Rejected invalid or CDO/Blueprint template input.");
+		return Out;
+	}
+#if ADO_WITH_INTRAMESH_DYNAMICS_OPTICS
+	ADO_NS::FIntraMeshDynamicsConfig Cfg;
+	Cfg.ActiveLOD = ActiveLOD;
+	Cfg.TemporalSubsteps = TemporalSubsteps;
+	Cfg.MinPenetrationAlertMm = MinPenetrationAlertMm;
+	Cfg.MaxAllowedExcursionToReliefRatio = MaxAllowedExcursionToReliefRatio;
+	Cfg.MinAllowedDampingRatioZeta = MinAllowedDampingRatioZeta;
+	Cfg.MaxAllowedPeripheralBlisterShearDeg = MaxAllowedPeripheralBlisterShearDeg;
+	Cfg.MaxAllowedFlushPanelFlapMm = MaxAllowedFlushPanelFlapMm;
+	Cfg.OptionalDiagnosticStripPngPath = OptionalDiagnosticStripPngPath;
+	Cfg.StripResolution = StripResolution;
+
+	const ADO_NS::FIntraMeshDynamicsReport In = ADO_NS::AuditIntraMeshCollisionAndTissueDynamicsOptics(
+		TargetMeshOrComponent,
+		OptionalAnimationAsset,
+		Cfg);
+
+	Out.bPassed = In.bPassed;
+	Out.bUsedHardwareRhi = In.bUsedHardwareRhi;
+	Out.TargetName = In.TargetName;
+	Out.EvaluatedLod = In.EvaluatedLod;
+	Out.FailureCode = In.FailureCode;
+	Out.FailureCodes = In.FailureCodes;
+	Out.CoreBodyVertexCount = In.CoreBodyVertexCount;
+	Out.AuxiliaryChainVertexCount = In.AuxiliaryChainVertexCount;
+	Out.AuxiliaryChainBoneCount = In.AuxiliaryChainBoneCount;
+	Out.DetectedAuxiliaryRootBones = In.DetectedAuxiliaryRootBones;
+	Out.EmbeddedClothSectionCount = In.EmbeddedClothSectionCount;
+	Out.PairedDoubleWallVertexCount = In.PairedDoubleWallVertexCount;
+	Out.AuxChainPenetratingVertexCount = In.AuxChainPenetratingVertexCount;
+	Out.MaxAuxChainPenetrationMm = In.MaxAuxChainPenetrationMm;
+	Out.WorstAuxChainBoneName = In.WorstAuxChainBoneName;
+	Out.EmbeddedClothPenetratingVertexCount = In.EmbeddedClothPenetratingVertexCount;
+	Out.MaxEmbeddedClothPenetrationMm = In.MaxEmbeddedClothPenetrationMm;
+	Out.DoubleWallBleedVertexCount = In.DoubleWallBleedVertexCount;
+	Out.MaxDoubleWallBleedMm = In.MaxDoubleWallBleedMm;
+	Out.EvaluatedTemporalFrames = In.EvaluatedTemporalFrames;
+	Out.PeakParentLocalExcursionMm = In.PeakParentLocalExcursionMm;
+	Out.MeasuredAnatomicalRestReliefMm = In.MeasuredAnatomicalRestReliefMm;
+	Out.ExcursionToRestReliefRatio = In.ExcursionToRestReliefRatio;
+	Out.PostImpulseRingCycles = In.PostImpulseRingCycles;
+	Out.EstimatedDampingRatioZeta = In.EstimatedDampingRatioZeta;
+	Out.IdleRespiratoryFrequencyHz = In.IdleRespiratoryFrequencyHz;
+	Out.IdleHeaveAmplitudeMm = In.IdleHeaveAmplitudeMm;
+	Out.CoreToPeripheryCohesionRatio = In.CoreToPeripheryCohesionRatio;
+	Out.MaxPeripheralBlisterShearDeg = In.MaxPeripheralBlisterShearDeg;
+	Out.MaxFlushGarmentPanelFlapMm = In.MaxFlushGarmentPanelFlapMm;
+	Out.DiagnosticStripPngPath = In.DiagnosticStripPngPath;
+	Out.SummaryLog = In.SummaryLog;
+#else
+	Out.FailureCode = TEXT("INTRAMESH_DISABLED");
+	Out.FailureCodes.Add(TEXT("INTRAMESH_DISABLED"));
+	Out.SummaryLog = TEXT("[AgentDataOptics — IntraMeshDynamics] intramesh_dynamics_optics slice disabled at compile time (ADO_WITH_INTRAMESH_DYNAMICS_OPTICS=0).");
+#endif
+	return Out;
+}
+
+FADOPieLifecycleReadinessReport UAgentDataOpticsSubsystem::AuditPieLifecycleAndPackageSyncOptics(
+	AActor* OptionalTargetActor,
+	const FString& OptionalVerificationArtifactDir,
+	bool bFailOnDirtyReferencedPackages,
+	UObject* OptionalWorldContext)
+{
+	FADOPieLifecycleReadinessReport Out;
+	if (IsRejectedTemplateObject(OptionalTargetActor) ||
+		IsRejectedTemplateObject(OptionalWorldContext))
+	{
+		Out.FailureCode = TEXT("PIE_SYNC_INVALID_WORLD_OR_TARGET");
+		Out.FailureCodes.Add(TEXT("PIE_SYNC_INVALID_WORLD_OR_TARGET"));
+		Out.SummaryLog = TEXT("[AgentDataOptics — PieLifecycleSync] Rejected invalid or CDO/Blueprint template input.");
+		return Out;
+	}
+#if ADO_WITH_INTRAMESH_DYNAMICS_OPTICS
+	const ADO_NS::FPieLifecycleReadinessReport In = ADO_NS::AuditPieLifecycleAndPackageSyncOptics(
+		OptionalTargetActor,
+		OptionalVerificationArtifactDir,
+		bFailOnDirtyReferencedPackages,
+		OptionalWorldContext);
+
+	Out.bPassed = In.bPassed;
+	Out.TargetScopeName = In.TargetScopeName;
+	Out.FailureCode = In.FailureCode;
+	Out.FailureCodes = In.FailureCodes;
+	Out.InspectedActorCount = In.InspectedActorCount;
+	Out.InspectedGamePackageCount = In.InspectedGamePackageCount;
+	Out.DirtyUnsavedPackageCount = In.DirtyUnsavedPackageCount;
+	Out.DirtyUnsavedPackageNames = In.DirtyUnsavedPackageNames;
+	Out.StaleVerificationFileCount = In.StaleVerificationFileCount;
+	Out.StaleVerificationFiles = In.StaleVerificationFiles;
+	Out.DuplicateRigArtifactCount = In.DuplicateRigArtifactCount;
+	Out.DuplicateRigArtifacts = In.DuplicateRigArtifacts;
+	Out.UnsyncedFollowerComponentCount = In.UnsyncedFollowerComponentCount;
+	Out.UnsyncedFollowerComponents = In.UnsyncedFollowerComponents;
+	Out.LockedInputControllerCount = In.LockedInputControllerCount;
+	Out.ControllerInputWarnings = In.ControllerInputWarnings;
+	Out.SummaryLog = In.SummaryLog;
+#else
+	Out.FailureCode = TEXT("PIE_SYNC_DISABLED");
+	Out.FailureCodes.Add(TEXT("PIE_SYNC_DISABLED"));
+	Out.SummaryLog = TEXT("[AgentDataOptics — PieLifecycleSync] intramesh_dynamics_optics slice disabled at compile time (ADO_WITH_INTRAMESH_DYNAMICS_OPTICS=0).");
+#endif
+	return Out;
+}
+
 FString UAgentDataOpticsSubsystem::GetAgentCapabilitiesJson() const
 {
 	TSharedRef<FJsonObject> Root = MakeShared<FJsonObject>();
@@ -3883,6 +4390,12 @@ FString UAgentDataOpticsSubsystem::GetAgentCapabilitiesJson() const
 	Slices->SetBoolField(TEXT("physics_asset_optics"), ADO_WITH_PHYSICS_ASSET_OPTICS != 0);
 	Slices->SetBoolField(TEXT("silhouette_trim_optics"), ADO_WITH_SILHOUETTE_TRIM_OPTICS != 0);
 	Slices->SetBoolField(TEXT("cloth_solver_optics"), ADO_WITH_CLOTH_SOLVER_OPTICS != 0);
+	Slices->SetBoolField(TEXT("drape_and_layering"), ADO_WITH_DRAPE_AND_LAYERING != 0);
+	Slices->SetBoolField(TEXT("morphology_optics"), ADO_WITH_MORPHOLOGY_OPTICS != 0);
+	Slices->SetBoolField(TEXT("bare_skin_optics"), ADO_WITH_BARE_SKIN_OPTICS != 0);
+	Slices->SetBoolField(TEXT("body_glove_optics"), ADO_WITH_BODY_GLOVE_OPTICS != 0);
+	Slices->SetBoolField(TEXT("anim_pipeline_optics"), ADO_WITH_ANIM_PIPELINE_OPTICS != 0);
+	Slices->SetBoolField(TEXT("intramesh_dynamics_optics"), ADO_WITH_INTRAMESH_DYNAMICS_OPTICS != 0);
 	Slices->SetBoolField(TEXT("geometry_cache"), bGeoCacheActive);
 	Slices->SetBoolField(TEXT("python_bridge"), true);
 	Root->SetObjectField(TEXT("compiled_slices"), Slices);
@@ -3963,6 +4476,13 @@ FString UAgentDataOpticsSubsystem::GetAgentCapabilitiesJson() const
 	Lenses.Add(MakeLens(TEXT("audit_physics_asset_colliders"), TEXT("3D UPhysicsAsset collider-vs-skin (incl. active MorphTargets & live GPU SkinCache VRAM) & motion envelope audit across Sphere/Sphyl/TaperedCapsule (exact UE 5.9 FTaperedCapsule guillotine check)/Box/Convex primitives (+ optional companion PA & Frame-0 garment traps): detects oversized protruding capsules, uncovered skin gaps, longitudinal step cliffs, stacked duplicate overlaps, mid-air motion protrusion, collider centers outside rest garments, cross-bone pinch valleys, and distal arm/hand capsules trapped inside garment cones + pure-C++ 4-panel orthographic strip PNG"), TEXT("mm protrusion/uncovered/step/midair, cm thickness/locations, sec time"), TEXT("PHYSICS_ASSET_INVALID_TARGET, PHYSICS_ASSET_MISSING, PHYSICS_ASSET_EMPTY, PHYSICS_ASSET_UNREADABLE_MESH, PHYSICS_ASSET_UNREADABLE_ANIMATION, COLLIDER_TAPERED_CAPSULE_GUILLOTINE_TRUNCATION, COLLIDER_CENTER_OUTSIDE_REST_GARMENT_NORMAL_FLIP, COLLIDER_CROSS_BONE_PINCH_TRAP, COLLIDER_TRAPPED_INSIDE_GARMENT_AT_FRAME0, COLLIDER_SKIN_OVERSHOOT_BULGE, COLLIDER_UNCOVERED_LIMB_GAP, COLLIDER_LONGITUDINAL_STEP_CLIFF, COLLIDER_DUPLICATE_OVERLAP, COLLIDER_MIDAIR_PROTRUSION_IN_MOTION")));
 	Lenses.Add(MakeLens(TEXT("audit_silhouette_and_trim_fidelity"), TEXT("Vertical outer silhouette continuity (R_left(Z), R_right(Z), Y_front(Z), Y_back(Z)) + asymmetric one-sided lateral wing/spike outlier scan + opening/trim/armhole/hem rim loop audit across BOTH single-walled 1-manifold borders AND watertight double-walled 155..180 deg fold rims (incl. 1D rim sawtooth/V-notch jaggedness) + pure-C++ 4-panel strip PNG"), TEXT("mm shelf/ripple/snag/wing/sawtooth, cm widths/heights, deg curl, 0..1 drift"), TEXT("SILHOUETTE_INVALID_TARGET, SILHOUETTE_UNREADABLE_MESH, SILHOUETTE_UNREADABLE_REFERENCE, SILHOUETTE_SLOPE_REVERSAL_SHELF, SILHOUETTE_ASYMMETRIC_WING_OR_SPIKE, SILHOUETTE_LIMB_RIPPLE_OSCILLATION, TRIM_OPENING_WIDTH_DRIFT_OR_CROSSOVER, TRIM_SAWTOOTH_OR_V_NOTCH_JAGGEDNESS, HEM_LEVELNESS_OR_SNAG_ARCH")));
 	Lenses.Add(MakeLens(TEXT("audit_cloth_solver_and_sub_cloth_slip"), TEXT("Compiled UClothingAssetCommon weight-map, Geodesic/Euclidean tether graph, and FMeshToMeshVertData (ClothMappingDataLODs) integrity audit + zero-link reflected ChaosClothConfig & SharedSimConfig parameters + live FClothSimulData / GPU VRAM self-fold gash, decoupled body-vs-cloth tangential slip, and stride-coplanar inter-thigh suction audit + pure-C++ 4-panel strip PNG"), TEXT("0..1 ratios, deg crease, mm suction/drift, cm split/locations"), TEXT("CLOTH_SOLVER_INVALID_TARGET, CLOTH_SOLVER_NO_CLOTH_DATA, CLOTH_SOLVER_UNREADABLE_ANIMATION, CLOTH_CAUSTIC_MESH_TO_MESH_BARYCENTRICS, CLOTH_MAPPING_INVERTED_SIM_NORMAL_SIGN, CLOTH_POST_BIND_REST_TO_PROXY_DRIFT, CLOTH_MAPPING_UNWELDED_SEAM_TEAR_RISK, CLOTH_MAPPING_ISOLATED_STATIC_PIN_PUCKER, CLOTH_MAPPING_ABRUPT_KINEMATIC_TRANSITION_CLIFF, CLOTH_HIDDEN_COMPONENT_SIMULATING_LEAK, CLOTH_UNPROXIED_HIGH_POLY_SIM_MESH, CLOTH_SELF_COLLISION_DISABLED_ON_FREE_SKIRT, CLOTH_TETHER_ANCHORED_TO_LIMB, CLOTH_DOUBLE_WALL_PIN_DESYNC, CLOTH_ZERO_SLACK_OVER_DYNAMIC_TISSUE, CLOTH_SELF_FOLD_GASH_OR_HEM_CURL, CLOTH_SUBCLOTH_SLIP_GLUED, CLOTH_STRIDE_INTER_THIGH_SUCTION")));
+	Lenses.Add(MakeLens(TEXT("run_drape_and_layering_data_optics"), TEXT("Woven garment drape, two-sided sternum bridge (vacuum cleft < 0.25 AND outward convex bow > 1.04 / +3.0 mm), unbelted underbust drape-lip departure angle, stride inter-thigh concavity, azimuthal gore-flute convexity, 120 Hz walk-cycle ribcage-relative bodice sway slip, and cinch-belt waist hoop flushness/poke + pure-C++ 4-panel Polar Slice & Sagittal Cutaway PNG"), TEXT("mm concavity/bow/sway/cinch gap, 0..1+ span/convexity/drag ratios, deg lip departure"), TEXT("DRAPE_INVALID_INPUT, DRAPE_COMPONENT_DESTROYED, GARMENT_BODY_POKE_THROUGH, CINCH_INNER_POKE_THROUGH, CINCH_FLOATING_BAND, SKIRT_INTER_THIGH_SUCTION, WOVEN_BUST_VACUUM_CLEFT, STERNUM_BRIDGE_OUTWARD_BOW, UNBELTED_IMF_SHRINK_WRAP, BODICE_LATERAL_SWAY_GLUE")));
+	Lenses.Add(MakeLens(TEXT("audit_anatomical_cross_sections_and_continuum_optics"), TEXT("Exact 3D triangle-plane arm-free horizontal torso loops + double-valued overhang sagittal meridian chains (tucked IMF overhangs invisible to front depth buffers) + single-session MorphTarget continuum enclosed mL prism volume monotonicity sweep + pure-C++ 4-panel scientific cross-section overlay PNG"), TEXT("deg splay/kink/beak/IMF corner, mm bottom plank/dent, cm overhang/elevation, mL==cm^3 volume"), TEXT("MORPH_OPTICS_INVALID_TARGET, MORPH_OPTICS_NO_TORSO_CONTOUR, MORPH_EXCESSIVE_LATERAL_APEX_SPLAY, MORPH_FLAT_HORIZONTAL_UNDERSIDE_PLANK, MORPH_UPPER_PECTORAL_C1_SLOPE_KINK, MORPH_SAGITTAL_SKI_RAMP_BEAK, MORPH_INTRA_MOUND_CONCAVE_SADDLE_DENT, MORPH_PERIPHERAL_SIDE_CURVE_DEFLATION, MORPH_TORPEDO_FLAT_SIDE_WALLS, MORPH_CONTINUUM_VOLUME_NON_MONOTONIC")));
+	Lenses.Add(MakeLens(TEXT("audit_character_bare_skin_and_texture_purity"), TEXT("5-zone skeleton-derived bare-skin texture & G-Buffer purity audit (UpperChestShoulders, UnderbustMidriff, PelvisGroinGlutes, UpperThighs, MidBack): catches baked MetaHuman grey underwear albedo, baked tank-top/bra/waistband normal & SRMF roughness impressions along smooth mesh horizons, active Underwear_Mask / Use Body Hider parameters, and localized 8x8 normal stucco hotspots + 4-panel PNG"), TEXT("0..1 HSV chroma/roughness/RGB delta, deg horizon normal step & stucco roughness"), TEXT("BARE_SKIN_INVALID_TARGET, WORLD_GRID_FALLBACK_MATERIAL, SKIN_ACTIVE_UNDERWEAR_MASK_OR_BODY_HIDER, SKIN_BAKED_GREY_UNDERWEAR_ALBEDO, SKIN_BAKED_GARMENT_NORMAL_OR_ROUGHNESS_IMPRESSION, SKIN_LOCALIZED_NORMAL_STUCCO_HOTSPOT")));
+	Lenses.Add(MakeLens(TEXT("run_transitional_garment_conformity_optics"), TEXT("Dual-state (State A <-> State B) skin-tight garment / body-glove macro conformity & Panel-4 Digital Sheer X-Ray cutaway (renders opaque fabric semi-translucently over underlying body clay): radial slack-wedge bunching, tip air-pockets & medial ledges, bottle-cap plateaus, <4-edge origami faceting, >75-deg vacuum-button base undercuts, unrotated LBS shading normals, cross-LOD MorphLODModels survival, and BaseColor pigment-to-sulcus drift"), TEXT("mm relief/slack/air-gap/pigment drift, cm radius, deg ledge/undercut/slope/normal tilt, 0..1 plateau/tilt ratios"), TEXT("CONFORM_INVALID_INPUT, CONFORM_RADIAL_SLACK_WEDGE_BUNCHING, CONFORM_APEX_TIP_AIR_POCKET_OR_LEDGE, CONFORM_BOTTLE_CAP_CROWN_PLATEAU, CONFORM_COARSE_ORIGAMI_APEX_FACETING, CONFORM_VACUUM_BUTTON_BASE_UNDERCUT, CONFORM_UNROTATED_SHADING_NORMALS, CONFORM_MORPH_LOD_REMAP_COLLAPSE, CONFORM_PIGMENT_TO_SULCUS_DRIFT")));
+	Lenses.Add(MakeLens(TEXT("audit_anim_blueprint_and_corrective_pipeline_optics"), TEXT("Zero-link reflection audit of AnimScriptInstance, PostProcessAnimInstance, and FAnimNode_CustomProperty / FAnimNode_LinkedAnimGraph sub-instances: catches UE 5.9 CDO zero-pin clobbering, PostProcess USkeleton mismatches, EBoneTranslationRetargetingMode::Skeleton corrective translation starvation, dead RBF/UPoseAsset correctives in a synthetic limb ROM sweep, twist-bone counter-rotation creases, and downward shoulder-girdle clavicle plunge ('giraffe neck' at 1.00x neck bone length) + 4-panel PNG"), TEXT("deg twist jump, mm girdle plunge/pec skew/ROM disp, ratios"), TEXT("ANIM_PIPELINE_INVALID_TARGET, ANIM_POSTPROCESS_SKELETON_MISMATCH, ANIM_LINKED_GRAPH_CDO_ZERO_PIN_CLOBBER, ANIM_SKELETON_RETARGET_STARVES_CORRECTIVE_TRANSLATION, ANIM_CORRECTIVE_RBF_OR_POSE_DEAD_IN_ROM, ANIM_TWIST_BONE_COUNTER_ROTATION_COLLAPSE, ANIM_SHOULDER_GIRDLE_PLUNGE_OR_PEC_SKEW")));
+	Lenses.Add(MakeLens(TEXT("audit_intra_mesh_collision_and_tissue_dynamics_optics"), TEXT("Partitions a single monolithic USkinnedMeshComponent into Core Body Hull, Auxiliary Dangling Bone-Chains (ribbons/sashes/tails), Embedded Cloth Sections, and Paired Double-Wall Shells to catch intra-component stabs & live inner-lining bleed, plus runs a 120 Hz soft-tissue temporal sweep measuring excursion-to-rest-relief, damping ratio zeta, respiratory heave, core-vs-periphery blister shear, and flush panel flapping + 4-panel PNG"), TEXT("mm penetration/bleed/excursion/relief/flap, ratios, deg blister shear, Hz heave"), TEXT("INTRAMESH_INVALID_TARGET, INTRAMESH_UNREADABLE_MESH, INTRAMESH_AUX_CHAIN_BODY_PENETRATION, INTRAMESH_EMBEDDED_CLOTH_BODY_PENETRATION, INTRAMESH_DOUBLE_WALL_INNER_LINING_BLEED, TISSUE_EXCURSION_EXCEEDS_ANATOMICAL_RELIEF, TISSUE_UNDERDAMPED_OSCILLATION_JIGGLE, TISSUE_BLISTER_SHEAR_CORE_DECOHESION, TISSUE_FLUSH_PANEL_FLAPPING")));
+	Lenses.Add(MakeLens(TEXT("audit_pie_lifecycle_and_package_sync_optics"), TEXT("Pre-PIE / live-PIE package & lifecycle hygiene audit: dirty unsaved /Game/ packages, stale cached .png/.json verification artifacts older than modified on-disk .uasset timestamps, non-idempotent double-rigging accumulation (duplicate pp_* bones/morphs/components), modular follower missing LeaderPoseComponent or inverted tick order, and AController IgnoreLookInput / IgnoreMoveInput counter leaks"), TEXT("counts, package/file/component/controller lists"), TEXT("PIE_SYNC_INVALID_WORLD_OR_TARGET, PIE_DIRTY_UNSAVED_GAME_PACKAGES, PIE_STALE_VERIFICATION_ARTIFACTS, PIE_NON_IDEMPOTENT_DUPLICATE_RIG_ARTIFACTS, PIE_FOLLOWER_MISSING_LEADER_POSE_SYNC, PIE_CONTROLLER_INPUT_LOCK_LEAK")));
 	Lenses.Add(MakeLens(TEXT("run_external_learned_character_optics"), TEXT("Optional GameAssetPipeline Tier-2 bridge (InsightFace + DINOv2 + LPIPS + DSINE + MediaPipe Hands)"), TEXT("cosine, deg, ratios"), TEXT("FACE_DETECTION_COLLAPSE, FACE_IDENTITY_DRIFT, FACE_NORMAL_RELIEF_CAMOUFLAGE, HAND_ANATOMY_COLLAPSE")));
 	Lenses.Add(MakeLens(TEXT("build_blind_critic_packet"), TEXT("Optional GameAssetPipeline Tier-3 sanitized neutral packet builder (zero filename/verdict leaks)"), TEXT("max 4 strips <= 2048px"), TEXT("Returns success, packet_id, packet_directory, prompt_file_path, verdict_schema_path")));
 	Lenses.Add(MakeLens(TEXT("route_data_optics_escalation"), TEXT("Optional Upstream-vs-Downstream router with deterministic max-2-iteration Stop Polishing Garbage gate"), TEXT("exit codes: 0 SHIP, 1 FIX_DOWNSTREAM, 3 REJECT_UPSTREAM_REROLL, 4 ESCALATE_BLIND_CRITIC"), TEXT("SHIP, FIX_DOWNSTREAM, REJECT_UPSTREAM_REROLL, ESCALATE_BLIND_CRITIC")));
@@ -4020,6 +4540,14 @@ FString UAgentDataOpticsSubsystem::GetAgentQuickstartGuide() const
 		TEXT("   - `sil = ado.audit_silhouette_and_trim_fidelity(garment_or_comp, optional_ref_mesh, 0, 18.0, 8.0, 3, 0.25, 35.0, 'C:/out/silhouette_trim.png', 384)` (check `passed`, `failure_code`, `worst_shelf_step_mm`, `worst_ripple_alternation_count`, `neckline_width_drift_ratio`, `neckline_crossover_count`, `hem_localized_snag_arch_mm`)\n")
 		TEXT("14. Chaos Cloth Weight-Map / Tether Graph, Self-Fold Gash, Sub-Cloth Slip & Stride Inter-Thigh Suction Audit:\n")
 		TEXT("   - `cs = ado.audit_cloth_solver_and_sub_cloth_slip(cloth_mesh_or_comp, optional_body_comp, optional_anim_seq, 0, 0.05, 0.05, 0.90, 135.0, 0.10, 28.0, 'C:/out/cloth_solver.png', 384)` (check `passed`, `failure_code`, `limb_anchored_tether_ratio`, `double_wall_pin_desync_ratio`, `worst_self_fold_crease_deg`, `sub_cloth_tangential_slip_ratio`, `worst_inter_thigh_suction_mm`)\n")
+		TEXT("15. Drape & Layering, Exact 3D Morphology Cross-Sections, Bare-Skin Purity, Body-Glove X-Ray, AnimPipeline, IntraMesh & PIE Readiness:\n")
+		TEXT("   - `ado.run_drape_and_layering_data_optics(body_comp, garment_comp, opt_cinch_comp, opt_stride_anim, -1.0, 'C:/out/drape.png')` (two-sided sternum bridge cleft/bow, underbust lip, gore flutes, 120Hz bodice sway slip, cinch belt)\n")
+		TEXT("   - `ado.audit_anatomical_cross_sections_and_continuum_optics(mesh_or_comp, 0, -1000.0, 'Flat,Small,Medium,Large,ExtraLarge', 38.0, 28.0, 26.0, 72.0, 2.5, 'C:/out/morph.png')` (arm-free horizontal loops + double-valued IMF overhang sagittal chains + mL volume monotonicity)\n")
+		TEXT("   - `ado.audit_character_bare_skin_and_texture_purity(actor_or_comp, 384, 0.48, 0.22, 14.0, 0.18, 6.5, 'C:/out/skin_purity.png')` (baked grey underwear albedo, waistband/bra normal & SRMF impressions, Underwear_Mask switches, 8x8 stucco)\n")
+		TEXT("   - `ado.run_transitional_garment_conformity_optics(body_comp, garment_comp, None, 'ColdMorph', 1.0, 'None', unreal.Vector(0,0,0), 8.0, 1.2, 2.2, 3.0, 384, 'C:/out/xray.png')` (State A<->B radial slack, tip air-pockets, plateaus, <4-edge faceting, Panel-4 Digital Sheer X-Ray)\n")
+		TEXT("   - `ado.audit_anim_blueprint_and_corrective_pipeline_optics(actor_or_comp, opt_pose_asset, True, 105.0, 0.045, 12.0, 'C:/out/anim_pipe.png')` (FAnimNode_LinkedAnimGraph CDO zero-pin clobber, Skeleton retarget starvation, RBF ROM liveness, twist collapse, girdle plunge)\n")
+		TEXT("   - `ado.audit_intra_mesh_collision_and_tissue_dynamics_optics(mesh_or_comp, opt_anim, 0, 48, 2.5, 0.85, 0.18, 42.0, 18.0, 'C:/out/intramesh.png')` (aux ribbon/cloth stabs, double-wall bleed, 120Hz excursion/relief, damping zeta, blister shear)\n")
+		TEXT("   - `ado.audit_pie_lifecycle_and_package_sync_optics(opt_actor, 'C:/out/verify_dir', True)` (dirty /Game/ packages, stale PNGs, duplicate pp_* rig artifacts, missing LeaderPoseComponent, AController input locks)\n")
 		TEXT("Note: UE Python strips leading 'b' from BOTH C++ bool properties (`bPassed` -> `passed`) and bool parameters (`bSaveModifiedAssets` -> `save_modified_assets`). Always pass forward slashes in `-script=\"C:/.../script.py\"`."),
 		*FEngineVersion::Current().ToString(EVersionComponent::Patch),
 		(!GUsingNullRHI && GDynamicRHI != nullptr) ? GDynamicRHI->GetName() : TEXT("NullRHI"));
