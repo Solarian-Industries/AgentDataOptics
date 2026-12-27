@@ -82,22 +82,39 @@ namespace ADO_NS
 			TBitArray<> IsClothSectionVert;
 		};
 
-		static bool GetReflectedBoolProp(const UObject* Obj, const TCHAR* PropName, bool bFallback)
+		static bool GetSkelUpdateClothInEditor(const USkeletalMeshComponent* Comp)
 		{
-			if (!Obj) return bFallback;
-			if (const FBoolProperty* BP = FindFProperty<FBoolProperty>(Obj->GetClass(), PropName))
-			{
-				return BP->GetPropertyValue_InContainer(Obj);
-			}
-			return bFallback;
+#if WITH_EDITOR
+			return Comp ? Comp->GetUpdateClothInEditor() : false;
+#else
+			(void)Comp;
+			return false;
+#endif
 		}
 
-		static void SetReflectedBoolProp(UObject* Obj, const TCHAR* PropName, bool bValue)
+		static void SetSkelUpdateClothInEditor(USkeletalMeshComponent* Comp, bool bValue)
 		{
-			if (!Obj) return;
-			if (FBoolProperty* BP = FindFProperty<FBoolProperty>(Obj->GetClass(), PropName))
+			if (Comp)
 			{
-				BP->SetPropertyValue_InContainer(Obj, bValue);
+				Comp->SetUpdateClothInEditor(bValue);
+			}
+		}
+
+		static bool GetSkelUpdateAnimInEditor(const USkeletalMeshComponent* Comp)
+		{
+#if WITH_EDITOR
+			return Comp ? Comp->GetUpdateAnimationInEditor() : false;
+#else
+			(void)Comp;
+			return false;
+#endif
+		}
+
+		static void SetSkelUpdateAnimInEditor(USkeletalMeshComponent* Comp, bool bValue)
+		{
+			if (Comp)
+			{
+				Comp->SetUpdateAnimationInEditor(bValue);
 			}
 		}
 
@@ -1536,10 +1553,12 @@ namespace ADO_NS
 			int32 TunnelVerts = 0;
 			if (bBaselineClosedSkirtTube && LowerLegAndFootBodyVerts.Num() > 0)
 			{
-				const double LiveHemCoverFloorZ = static_cast<double>(Report.DetectedFloorZCm) +
+				const double GlobalHemCoverFloorZ = static_cast<double>(Report.DetectedFloorZCm) +
 					static_cast<double>(FMath::Max(rawP10AboveFloorCm, Report.BaselineHemMeanAboveFloorCm)) + 2.0;
 				const double MaxAuditLegZ = BaselineHemAbsZ + FMath::Min(38.0, (GarmentMaxZ - GarmentMinZ) * 0.48);
 				const FVector PelvisCenter = (LM.PelvisIdx != INDEX_NONE) ? TransformBodyBonePt(LM.PelvisIdx) : FVector::ZeroVector;
+				TArray<float> SectorHemZs;
+				SectorHemZs.Reserve(32);
 
 				for (const int32 bv : LowerLegAndFootBodyVerts)
 				{
@@ -1547,7 +1566,7 @@ namespace ADO_NS
 					const FVector BP(LiveBodyPos[bv]);
 					if (BP.ContainsNaN()) continue;
 					const double BZ = FVector::DotProduct(BP, CharUp);
-					if (BZ < LiveHemCoverFloorZ || BZ > MaxAuditLegZ) continue;
+					if (BZ > MaxAuditLegZ) continue;
 
 					// Exclude downward-facing plantar sole vertices
 					if (LiveBodyNorm.IsValidIndex(bv))
@@ -1561,6 +1580,32 @@ namespace ADO_NS
 					const double BodyRad = FMath::Sqrt(BL * BL + BF * BF);
 					if (BodyRad < 1.0) continue;
 					const FVector2D BodyDir2D(BL / BodyRad, BF / BodyRad);
+
+					// Require BZ to sit strictly above this azimuthal sector's lower-edge hem opening (P20 of live HemVertices
+					// within +-25 deg, +1.5 cm clearance) so bare ankles/feet beneath a stride-tilted front hem are never
+					// misclassified as wall tunneling, without letting the top of the 6 cm HemVertices band suppress real pokes.
+					SectorHemZs.Reset();
+					for (const int32 hv : HemVertices)
+					{
+						if (!LiveGarmentPos.IsValidIndex(hv) || LiveGarmentPos[hv].ContainsNaN()) continue;
+						const FVector HP(LiveGarmentPos[hv]);
+						const double HL = FVector::DotProduct(HP - PelvisCenter, CharLeft);
+						const double HF = FVector::DotProduct(HP - PelvisCenter, CharFwd);
+						const double HRad = FMath::Sqrt(HL * HL + HF * HF);
+						if (HRad < 0.5) continue;
+						if ((HL * BodyDir2D.X + HF * BodyDir2D.Y) / HRad >= 0.906) // within +-25 deg azimuthal cone
+						{
+							SectorHemZs.Add(static_cast<float>(FVector::DotProduct(HP, CharUp)));
+						}
+					}
+					double EffectiveSectorHemFloorZ = GlobalHemCoverFloorZ;
+					if (SectorHemZs.Num() > 0)
+					{
+						SectorHemZs.Sort();
+						const double SectorBottomEdgeZ = static_cast<double>(PercentileSorted(SectorHemZs, 0.20f));
+						EffectiveSectorHemFloorZ = FMath::Max(GlobalHemCoverFloorZ, SectorBottomEdgeZ + 1.5);
+					}
+					if (BZ < EffectiveSectorHemFloorZ) continue;
 
 					double MaxSkirtRadInSector = -1.0;
 					for (int32 gv = 0; gv < LiveGarmentPos.Num(); ++gv)
@@ -1649,7 +1694,7 @@ namespace ADO_NS
 				S.PrevData = C->AnimationData;
 				S.bPrevEnableAnim = (C->bEnableAnimation != 0);
 				S.bPrevSuppress = (C->bSuppressNotifyEventDispatch != 0);
-				S.bPrevAnimInEditor = GetReflectedBoolProp(C, TEXT("bUpdateAnimationInEditor"), false);
+				S.bPrevAnimInEditor = GetSkelUpdateAnimInEditor(C);
 				S.PrevCSTransforms = C->GetComponentSpaceTransforms();
 				if (UAnimSingleNodeInstance* SNI = (S.PrevMode == EAnimationMode::AnimationSingleNode) ? C->GetSingleNodeInstance() : nullptr)
 				{
@@ -1726,6 +1771,7 @@ namespace ADO_NS
 			{
 				TWeakObjectPtr<USkeletalMeshComponent> Comp;
 				int32 PrevForcedLod = 0;
+				bool bAnimInEditor = false;
 				bool bClothInEditor = false;
 				EVisibilityBasedAnimTickOption VisTick = EVisibilityBasedAnimTickOption::AlwaysTickPoseAndRefreshBones;
 				bool bWaitParallel = false;
@@ -1740,7 +1786,8 @@ namespace ADO_NS
 				FSavedClothComp St;
 				St.Comp = C;
 				St.PrevForcedLod = C->GetForcedLOD();
-				St.bClothInEditor = GetReflectedBoolProp(C, TEXT("bUpdateClothInEditor"), false);
+				St.bAnimInEditor = GetSkelUpdateAnimInEditor(C);
+				St.bClothInEditor = GetSkelUpdateClothInEditor(C);
 				St.VisTick = C->VisibilityBasedAnimTickOption;
 				St.bWaitParallel = (C->bWaitForParallelClothTask != 0);
 				St.bSuppress = (C->bSuppressNotifyEventDispatch != 0);
@@ -1751,7 +1798,8 @@ namespace ADO_NS
 					C->bSuppressNotifyEventDispatch = true;
 					C->bWaitForParallelClothTask = false;
 					C->VisibilityBasedAnimTickOption = EVisibilityBasedAnimTickOption::AlwaysTickPoseAndRefreshBones;
-					SetReflectedBoolProp(C, TEXT("bUpdateClothInEditor"), true);
+					SetSkelUpdateAnimInEditor(C, true);
+					SetSkelUpdateClothInEditor(C, true);
 					if (C->GetClothingSimulationInteractor() == nullptr)
 					{
 						C->RecreateClothingActors();
@@ -1817,7 +1865,8 @@ namespace ADO_NS
 					if (USkeletalMeshComponent* C = S.Comp.Get(); IsValid(C))
 					{
 						C->bSuppressNotifyEventDispatch = S.bSuppress;
-						SetReflectedBoolProp(C, TEXT("bUpdateClothInEditor"), S.bClothInEditor);
+						SetSkelUpdateAnimInEditor(C, S.bAnimInEditor);
+						SetSkelUpdateClothInEditor(C, S.bClothInEditor);
 						C->VisibilityBasedAnimTickOption = S.VisTick;
 						C->bWaitForParallelClothTask = S.bWaitParallel;
 						if (Config.bRestoreStateOnExit)
@@ -1830,14 +1879,14 @@ namespace ADO_NS
 				if (USkeletalMeshComponent* B = SavedBodyAnim.Comp.Get(); IsValid(B))
 				{
 					B->bSuppressNotifyEventDispatch = SavedBodyAnim.bPrevSuppress;
-					SetReflectedBoolProp(B, TEXT("bUpdateAnimationInEditor"), SavedBodyAnim.bPrevAnimInEditor);
+					SetSkelUpdateAnimInEditor(B, SavedBodyAnim.bPrevAnimInEditor);
 				}
 				if (bScrubGarmentDirectly)
 				{
 					if (USkeletalMeshComponent* G = SavedGarmentAnim.Comp.Get(); IsValid(G))
 					{
 						G->bSuppressNotifyEventDispatch = SavedGarmentAnim.bPrevSuppress;
-						SetReflectedBoolProp(G, TEXT("bUpdateAnimationInEditor"), SavedGarmentAnim.bPrevAnimInEditor);
+						SetSkelUpdateAnimInEditor(G, SavedGarmentAnim.bPrevAnimInEditor);
 					}
 				}
 				if (UWorld* W = WeakWorld.Get(); IsValid(W))
@@ -1851,7 +1900,7 @@ namespace ADO_NS
 				if (!IsValid(C) || !C->IsRegistered()) return;
 				C->bSuppressNotifyEventDispatch = true;
 				C->bEnableAnimation = true;
-				SetReflectedBoolProp(C, TEXT("bUpdateAnimationInEditor"), true);
+				SetSkelUpdateAnimInEditor(C, true);
 				C->SetAnimationMode(EAnimationMode::AnimationSingleNode);
 				if (C->GetSingleNodeInstance() == nullptr) C->InitAnim(true);
 				C->SetAnimation(LocomotionAnimation);

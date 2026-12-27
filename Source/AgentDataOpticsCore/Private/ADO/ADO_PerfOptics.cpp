@@ -358,11 +358,10 @@ namespace ADO_NS
 			{
 				if (!bIsPieOrGameWorld && !bRuntimeOrCompHidden)
 				{
-#if WITH_EDITORONLY_DATA
+#if WITH_EDITOR
 					// An actor merely hidden temporarily in the Editor Outliner (IsTemporarilyHiddenInEditor) only
-					// advances cloth in Editor when protected UPROPERTY bUpdateClothInEditor is explicitly enabled.
-					const FBoolProperty* UpdateClothEdProp = FindFProperty<FBoolProperty>(USkeletalMeshComponent::StaticClass(), TEXT("bUpdateClothInEditor"));
-					if (!UpdateClothEdProp || !UpdateClothEdProp->GetPropertyValue_InContainer(Skel))
+					// advances cloth in Editor when bitfield bUpdateClothInEditor is explicitly enabled.
+					if (!Skel->GetUpdateClothInEditor())
 					{
 						return false;
 					}

@@ -44,22 +44,39 @@ namespace ADO_NS
 			return FMath::Lerp(Values[Lo], Values[Hi], ExactIdx - static_cast<float>(Lo));
 		}
 
-		static bool GetReflectedBoolProp(const UObject* Obj, const TCHAR* PropName, bool DefaultVal = false)
+		static bool GetSkelUpdateClothInEditor(const USkeletalMeshComponent* Comp)
 		{
-			if (!Obj || !Obj->GetClass()) return DefaultVal;
-			if (const FBoolProperty* BP = FindFProperty<FBoolProperty>(Obj->GetClass(), PropName))
-			{
-				return BP->GetPropertyValue_InContainer(Obj);
-			}
-			return DefaultVal;
+#if WITH_EDITOR
+			return Comp ? Comp->GetUpdateClothInEditor() : false;
+#else
+			(void)Comp;
+			return false;
+#endif
 		}
 
-		static void SetReflectedBoolProp(UObject* Obj, const TCHAR* PropName, bool Val)
+		static void SetSkelUpdateClothInEditor(USkeletalMeshComponent* Comp, bool bVal)
 		{
-			if (!Obj || !Obj->GetClass()) return;
-			if (FBoolProperty* BP = FindFProperty<FBoolProperty>(Obj->GetClass(), PropName))
+			if (Comp)
 			{
-				BP->SetPropertyValue_InContainer(Obj, Val);
+				Comp->SetUpdateClothInEditor(bVal);
+			}
+		}
+
+		static bool GetSkelUpdateAnimInEditor(const USkeletalMeshComponent* Comp)
+		{
+#if WITH_EDITOR
+			return Comp ? Comp->GetUpdateAnimationInEditor() : false;
+#else
+			(void)Comp;
+			return false;
+#endif
+		}
+
+		static void SetSkelUpdateAnimInEditor(USkeletalMeshComponent* Comp, bool bVal)
+		{
+			if (Comp)
+			{
+				Comp->SetUpdateAnimationInEditor(bVal);
 			}
 		}
 
@@ -468,7 +485,7 @@ namespace ADO_NS
 		const bool bHadPrevAnimInst = (BodySkel && BodySkel->GetAnimInstance() != nullptr);
 		const bool bHadPrevPostProc = (BodySkel && BodySkel->GetPostProcessInstance() != nullptr);
 		const bool bPrevSuppressNotifies = BodySkel ? static_cast<bool>(BodySkel->bSuppressNotifyEventDispatch) : false;
-		const bool bPrevAnimInEditor = BodySkel ? DrapeAndLayeringInternal::GetReflectedBoolProp(BodySkel, TEXT("bUpdateAnimationInEditor"), false) : false;
+		const bool bPrevAnimInEditor = DrapeAndLayeringInternal::GetSkelUpdateAnimInEditor(BodySkel);
 		UAnimSingleNodeInstance* PrevSNI = (BodySkel && PrevAnimMode == EAnimationMode::AnimationSingleNode) ? BodySkel->GetSingleNodeInstance() : nullptr;
 		const bool bHadPrevSNI = (PrevSNI != nullptr);
 		TWeakObjectPtr<UAnimationAsset> PrevSNIAsset = PrevSNI ? PrevSNI->GetCurrentAsset() : PrevAnimData.AnimToPlay.Get();
@@ -480,6 +497,7 @@ namespace ADO_NS
 		struct FSavedSkelClothState
 		{
 			TWeakObjectPtr<USkeletalMeshComponent> Comp;
+			bool bAnimInEditor = false;
 			bool bClothInEditor = false;
 			EVisibilityBasedAnimTickOption VisTick = EVisibilityBasedAnimTickOption::AlwaysTickPoseAndRefreshBones;
 			bool bWaitParallel = false;
@@ -496,7 +514,8 @@ namespace ADO_NS
 			}
 			SavedClothComps.Add({
 				SkelC,
-				DrapeAndLayeringInternal::GetReflectedBoolProp(SkelC, TEXT("bUpdateClothInEditor"), false),
+				DrapeAndLayeringInternal::GetSkelUpdateAnimInEditor(SkelC),
+				DrapeAndLayeringInternal::GetSkelUpdateClothInEditor(SkelC),
 				SkelC->VisibilityBasedAnimTickOption,
 				SkelC->bWaitForParallelClothTask != 0,
 				false,
@@ -583,7 +602,7 @@ namespace ADO_NS
 						Body->AnimationData = PrevAnimData;
 						Body->SetAnimationMode(PrevAnimMode);
 					}
-					DrapeAndLayeringInternal::SetReflectedBoolProp(Body, TEXT("bUpdateAnimationInEditor"), bPrevAnimInEditor);
+					DrapeAndLayeringInternal::SetSkelUpdateAnimInEditor(Body, bPrevAnimInEditor);
 					Body->TickAnimation(0.0f, false);
 					Body->RefreshBoneTransforms(nullptr);
 					Body->RefreshFollowerComponents();
@@ -616,7 +635,8 @@ namespace ADO_NS
 				if (USkeletalMeshComponent* C = S.Comp.Get(); IsValid(C))
 				{
 					C->bSuppressNotifyEventDispatch = S.bSuppressNotifies;
-					DrapeAndLayeringInternal::SetReflectedBoolProp(C, TEXT("bUpdateClothInEditor"), S.bClothInEditor);
+					DrapeAndLayeringInternal::SetSkelUpdateAnimInEditor(C, S.bAnimInEditor);
+					DrapeAndLayeringInternal::SetSkelUpdateClothInEditor(C, S.bClothInEditor);
 					C->VisibilityBasedAnimTickOption = S.VisTick;
 					C->bWaitForParallelClothTask = S.bWaitParallel;
 					if (S.bCreatedTempCloth)
@@ -648,7 +668,8 @@ namespace ADO_NS
 				SkelC->bSuppressNotifyEventDispatch = true;
 				SkelC->bWaitForParallelClothTask = false;
 				SkelC->VisibilityBasedAnimTickOption = EVisibilityBasedAnimTickOption::AlwaysTickPoseAndRefreshBones;
-				DrapeAndLayeringInternal::SetReflectedBoolProp(SkelC, TEXT("bUpdateClothInEditor"), true);
+				DrapeAndLayeringInternal::SetSkelUpdateAnimInEditor(SkelC, true);
+				DrapeAndLayeringInternal::SetSkelUpdateClothInEditor(SkelC, true);
 				if (SkelC->GetClothingSimulationInteractor() == nullptr)
 				{
 					SkelC->RecreateClothingActors();
@@ -669,7 +690,7 @@ namespace ADO_NS
 		{
 			BodySkel->bSuppressNotifyEventDispatch = true;
 			BodySkel->bEnableAnimation = true;
-			DrapeAndLayeringInternal::SetReflectedBoolProp(BodySkel, TEXT("bUpdateAnimationInEditor"), true);
+			DrapeAndLayeringInternal::SetSkelUpdateAnimInEditor(BodySkel, true);
 			BodySkel->SetAnimationMode(EAnimationMode::AnimationSingleNode);
 			if (BodySkel->GetSingleNodeInstance() == nullptr && BodySkel->GetSkeletalMeshAsset() != nullptr)
 			{
