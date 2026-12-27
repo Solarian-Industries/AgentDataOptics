@@ -2301,11 +2301,205 @@ namespace ADO_NS
 		const float SafeMaxStepCliffMm = FMath::Max(Config.MaxAllowedStepCliffMm, 1.0f);
 		const float SafeMaxMotionMidAirMm = FMath::Max(Config.MaxAllowedMotionMidAirMm, 2.0f);
 
+		// 2b. Pre-extract optional garment rest surface (used both for garment-scoped coverage/concavity-bridge filtering and Step 6b Frame-0 traps)
+		bool bHasGarmentScope = false;
+		TArray<FVector3f> GarmentPos;
+		TArray<FVector3f> GarmentNorm;
+		TArray<uint32> GarmentIdx;
+		FSurfaceTriGrid GarmentGrid;
+		TArray<uint32> GarmentVisitStamp;
+		uint32 GarmentCurStamp = 0u;
+		float EffectiveGarmentThicknessCm = 0.5f;
+		double GarmentMinZ = -DBL_MAX;
+		double GarmentMaxZ = DBL_MAX;
+		if (OptionalGarmentMeshOrComponent != nullptr)
+		{
+			if (!IsValid(OptionalGarmentMeshOrComponent) ||
+				OptionalGarmentMeshOrComponent->HasAnyFlags(RF_ClassDefaultObject | RF_ArchetypeObject))
+			{
+				return FailClosed(TEXT("PHYSICS_ASSET_INVALID_TARGET"), TEXT("OptionalGarmentMeshOrComponent is pending kill or a CDO/archetype."));
+			}
+			float ReflectedThicknessCm = 0.0f;
+			FString ExtractedGarmentName;
+			if (TryExtractGarmentRestSurfaceInBodyCS(
+					OptionalGarmentMeshOrComponent, SkelComp, Mesh.ActiveLOD,
+					GarmentPos, GarmentNorm, GarmentIdx, ReflectedThicknessCm, ExtractedGarmentName))
+			{
+				Report.GarmentTargetName = ExtractedGarmentName;
+				EffectiveGarmentThicknessCm = (Config.ClothCollisionThicknessCm > 0.0f)
+					? Config.ClothCollisionThicknessCm
+					: ((ReflectedThicknessCm > 0.0f) ? ReflectedThicknessCm : 0.5f);
+				BuildSurfaceTriGrid(GarmentPos, GarmentNorm, GarmentIdx, GarmentGrid);
+				GarmentMinZ = DBL_MAX;
+				GarmentMaxZ = -DBL_MAX;
+				for (const FVector3f& GP : GarmentPos)
+				{
+					if (GP.ContainsNaN() || GP.GetAbsMax() >= 1.0e5f) continue;
+					const double GZ = FVector::DotProduct(FVector(GP), CharUp);
+					GarmentMinZ = FMath::Min(GarmentMinZ, GZ);
+					GarmentMaxZ = FMath::Max(GarmentMaxZ, GZ);
+				}
+				bHasGarmentScope = (GarmentMaxZ > GarmentMinZ + 1.0);
+			}
+		}
+
 		// 3. Build rest-pose surface triangle grid and audit every primitive's signed protrusion against real skin
 		FSurfaceTriGrid RestGrid;
 		BuildSurfaceTriGrid(Mesh.RestPositions, Mesh.RestVertexNormals, Mesh.Indices, RestGrid);
 		TArray<uint32> VisitStamp;
 		uint32 CurStamp = 0u;
+
+		// Precompute 3.5 cm horizontal Z-slab outer 2D convex hulls (excluding arms/hands) so when auditing for a garment,
+		// intentional concavity-spanning bridge capsules on axial torso/pelvis bones (e.g. inter-thigh groin skirt-apron bridges
+		// and sternum cleavage canopies sitting strictly inside the slice's outer 2D convex hull!) are distinguished from
+		// anterolateral / diagonal torso bulges.
+		struct FBodyHorizSlabBounds
+		{
+			double MinLat = DBL_MAX, MaxLat = -DBL_MAX;
+			double MinFwd = DBL_MAX, MaxFwd = -DBL_MAX;
+			TArray<FVector2D> Pts2D;
+			TArray<FVector2D> Hull2D;
+		};
+		auto Cross2D = [](const FVector2D& O, const FVector2D& A, const FVector2D& B) -> double
+		{
+			return (A.X - O.X) * (B.Y - O.Y) - (A.Y - O.Y) * (B.X - O.X);
+		};
+		auto BuildConvexHull2D = [&](TArray<FVector2D>& Pts, TArray<FVector2D>& OutHull)
+		{
+			OutHull.Reset();
+			if (Pts.Num() < 3) return;
+			Pts.Sort([](const FVector2D& A, const FVector2D& B)
+			{
+				return (FMath::Abs(A.X - B.X) > 1.0e-7) ? (A.X < B.X) : (A.Y < B.Y);
+			});
+			TArray<FVector2D> Lower, Upper;
+			for (const FVector2D& P : Pts)
+			{
+				while (Lower.Num() >= 2 && Cross2D(Lower[Lower.Num() - 2], Lower.Last(), P) <= 0.0) Lower.Pop(EAllowShrinking::No);
+				Lower.Add(P);
+			}
+			for (int32 i = Pts.Num() - 1; i >= 0; --i)
+			{
+				const FVector2D& P = Pts[i];
+				while (Upper.Num() >= 2 && Cross2D(Upper[Upper.Num() - 2], Upper.Last(), P) <= 0.0) Upper.Pop(EAllowShrinking::No);
+				Upper.Add(P);
+			}
+			if (Lower.Num() > 0) Lower.Pop(EAllowShrinking::No);
+			if (Upper.Num() > 0) Upper.Pop(EAllowShrinking::No);
+			OutHull = MoveTemp(Lower);
+			OutHull.Append(Upper);
+		};
+		double BodyMinZ = DBL_MAX, BodyMaxZ = -DBL_MAX;
+		FVector BodyMidOrigin = RestGrid.Bounds.IsValid ? RestGrid.Bounds.GetCenter() : FVector::ZeroVector;
+		for (int32 b = 0; b < NumBones; ++b)
+		{
+			const TArray<FString> BToks = TokenizeName(RefSkel.GetBoneName(b));
+			if (HasAnyToken(BToks, { TEXT("pelvis"), TEXT("hips"), TEXT("spine") }))
+			{
+				BodyMidOrigin = RefCS[b].GetLocation();
+				break;
+			}
+		}
+		TBitArray<> IsArmOrHandBone(false, FMath::Max(NumBones, 1));
+		for (int32 b = 0; b < NumBones; ++b)
+		{
+			const TArray<FString> BToks = TokenizeName(RefSkel.GetBoneName(b));
+			if (HasAnyToken(BToks, { TEXT("upperarm"), TEXT("lowerarm"), TEXT("forearm"), TEXT("hand"), TEXT("wrist"), TEXT("thumb"), TEXT("index"), TEXT("middle"), TEXT("ring"), TEXT("pinky"), TEXT("finger") }))
+			{
+				IsArmOrHandBone[b] = true;
+			}
+		}
+		for (int32 v = 0; v < Mesh.RestPositions.Num(); ++v)
+		{
+			if (!Mesh.ValidVertexMask[v]) continue;
+			const FVector3f& Pf = Mesh.RestPositions[v];
+			if (Pf.ContainsNaN() || Pf.GetAbsMax() >= 1.0e5f) continue;
+			const double Z = FVector::DotProduct(FVector(Pf), CharUp);
+			BodyMinZ = FMath::Min(BodyMinZ, Z);
+			BodyMaxZ = FMath::Max(BodyMaxZ, Z);
+		}
+		constexpr double SlabHCm = 3.5;
+		const int32 NumBodySlabs = (BodyMaxZ > BodyMinZ + 1.0)
+			? FMath::Clamp(FMath::CeilToInt((BodyMaxZ - BodyMinZ) / SlabHCm) + 1, 4, 96)
+			: 0;
+		TArray<FBodyHorizSlabBounds> BodySlabs;
+		BodySlabs.SetNum(NumBodySlabs);
+		if (NumBodySlabs > 0)
+		{
+			for (int32 v = 0; v < Mesh.RestPositions.Num(); ++v)
+			{
+				if (!Mesh.ValidVertexMask[v]) continue;
+				if (Mesh.Influences[v].Num() > 0 && IsArmOrHandBone.IsValidIndex(Mesh.Influences[v][0].BoneIndex) && IsArmOrHandBone[Mesh.Influences[v][0].BoneIndex])
+				{
+					continue;
+				}
+				const FVector3f& Pf = Mesh.RestPositions[v];
+				if (Pf.ContainsNaN() || Pf.GetAbsMax() >= 1.0e5f) continue;
+				const FVector P(Pf);
+				const double Z = FVector::DotProduct(P, CharUp);
+				const int32 SIdx = FMath::Clamp(FMath::FloorToInt((Z - BodyMinZ) / SlabHCm), 0, NumBodySlabs - 1);
+				const FVector Rel = P - BodyMidOrigin;
+				const double Lat = FVector::DotProduct(Rel, CharLeft);
+				const double Fwd = FVector::DotProduct(Rel, CharFwd);
+				FBodyHorizSlabBounds& SB = BodySlabs[SIdx];
+				SB.MinLat = FMath::Min(SB.MinLat, Lat);
+				SB.MaxLat = FMath::Max(SB.MaxLat, Lat);
+				SB.MinFwd = FMath::Min(SB.MinFwd, Fwd);
+				SB.MaxFwd = FMath::Max(SB.MaxFwd, Fwd);
+				SB.Pts2D.Add(FVector2D(Lat, Fwd));
+			}
+			for (FBodyHorizSlabBounds& SB : BodySlabs)
+			{
+				BuildConvexHull2D(SB.Pts2D, SB.Hull2D);
+			}
+		}
+		const double BridgeGarmentMarginCm = FMath::Max(static_cast<double>(EffectiveGarmentThicknessCm) * 3.0, 4.5);
+		auto IsAxialConcavityBridgeSample = [&](const FName BoneName, const FVector& SampleCS) -> bool
+		{
+			if (!bHasGarmentScope || NumBodySlabs <= 0) return false;
+			const double Z = FVector::DotProduct(SampleCS, CharUp);
+			if (Z < GarmentMinZ - BridgeGarmentMarginCm || Z > GarmentMaxZ + BridgeGarmentMarginCm)
+			{
+				return false;
+			}
+			const TArray<FString> BToks = TokenizeName(BoneName);
+			const bool bIsAxialBridgeBone = HasAnyToken(BToks, { TEXT("pelvis"), TEXT("hips"), TEXT("hip"), TEXT("spine"), TEXT("chest"), TEXT("torso"), TEXT("rib"), TEXT("clavicle") });
+			if (!bIsAxialBridgeBone) return false;
+			int32 SIdx = FMath::Clamp(FMath::FloorToInt((Z - BodyMinZ) / SlabHCm), 0, NumBodySlabs - 1);
+			if (BodySlabs[SIdx].Hull2D.Num() < 3)
+			{
+				if (BodySlabs.IsValidIndex(SIdx - 1) && BodySlabs[SIdx - 1].Hull2D.Num() >= 3) SIdx -= 1;
+				else if (BodySlabs.IsValidIndex(SIdx + 1) && BodySlabs[SIdx + 1].Hull2D.Num() >= 3) SIdx += 1;
+				else return false;
+			}
+			const FBodyHorizSlabBounds& SB = BodySlabs[SIdx];
+			const FVector Rel = SampleCS - BodyMidOrigin;
+			const double Lat = FVector::DotProduct(Rel, CharLeft);
+			const double Fwd = FVector::DotProduct(Rel, CharFwd);
+			if (Lat < SB.MinLat + 0.35 || Lat > SB.MaxLat - 0.35)
+			{
+				return false;
+			}
+			const FVector2D Pt(Lat, Fwd);
+			const int32 M = SB.Hull2D.Num();
+			bool bInsideHull = true;
+			double MinEdgeDistSq = DBL_MAX;
+			for (int32 i = 0; i < M; ++i)
+			{
+				const FVector2D& A = SB.Hull2D[i];
+				const FVector2D& B = SB.Hull2D[(i + 1) % M];
+				if (Cross2D(A, B, Pt) < -1.0e-6)
+				{
+					bInsideHull = false;
+				}
+				const FVector2D AB = B - A;
+				const double LenSq = AB.SizeSquared();
+				const double T = (LenSq > 1.0e-9) ? FMath::Clamp(FVector2D::DotProduct(Pt - A, AB) / LenSq, 0.0, 1.0) : 0.0;
+				MinEdgeDistSq = FMath::Min(MinEdgeDistSq, FVector2D::DistSquared(Pt, A + AB * T));
+			}
+			// Sample sits strictly inside (or within <= 4.0 mm tangency of) the single local Z-slab's outer 2D convex hull
+			return bInsideHull || (MinEdgeDistSq <= 0.40 * 0.40);
+		};
 
 		TArray<float> AllProtrusionSamplesMm;
 		TArray<FPhysicsAssetColliderOffender> Offenders;
@@ -2358,7 +2552,13 @@ namespace ADO_NS
 					continue;
 				}
 				bEvaluatedAnySample = true;
-				const float ProtrusionMm = SignedCm * 10.0f;
+				float ProtrusionMm = SignedCm * 10.0f;
+				if (ProtrusionMm > SafeMaxProtrusionMm * 0.5f && IsAxialConcavityBridgeSample(Prim.BoneName, SPos))
+				{
+					++Report.ConcavityBridgeExemptSampleCount;
+					RestVisualDots.Add({ SPos, FColor(65, 210, 185, 195), 1 }); // concavity-bridge teal
+					continue;
+				}
 				AllProtrusionSamplesMm.Add(FMath::Max(ProtrusionMm, 0.0f));
 				if (ProtrusionMm > PrimWorstProtrusionMm)
 				{
@@ -2415,6 +2615,7 @@ namespace ADO_NS
 		{
 			CoveredBones.Add(Prim.BoneIndex);
 		}
+		const double GarmentReachMarginCm = FMath::Max(2.5, static_cast<double>(EffectiveGarmentThicknessCm) * 3.0);
 		FVector WorstUncoveredPos = FVector::ZeroVector;
 		for (int32 v = 0; v < Mesh.RestPositions.Num(); ++v)
 		{
@@ -2424,6 +2625,49 @@ namespace ADO_NS
 			const FVector3f& Pf = Mesh.RestPositions[v];
 			if (Pf.ContainsNaN() || Pf.GetAbsMax() >= 1.0e5f) continue;
 			const FVector P(Pf);
+
+			if (bHasGarmentScope)
+			{
+				const double VZ = FVector::DotProduct(P, CharUp);
+				if (VZ < GarmentMinZ - GarmentReachMarginCm || VZ > GarmentMaxZ + GarmentReachMarginCm)
+				{
+					++Report.OutOfGarmentExcludedSkinVertexCount;
+					continue;
+				}
+				const TArray<FString> DomToks = TokenizeName(RefSkel.GetBoneName(DomBone));
+				const bool bIsFootOrToe = HasAnyToken(DomToks, { TEXT("foot"), TEXT("ankle"), TEXT("ball"), TEXT("toe") });
+				const bool bIsHandOrHead = HasAnyToken(DomToks, { TEXT("hand"), TEXT("wrist"), TEXT("thumb"), TEXT("index"), TEXT("middle"), TEXT("ring"), TEXT("pinky"), TEXT("finger"), TEXT("head"), TEXT("neck"), TEXT("jaw"), TEXT("face") });
+				if (bIsFootOrToe)
+				{
+					// Exclude downward-facing plantar sole vertices and bare forefoot/toes beyond ankle-length garment reach
+					// (adding a 25 cm forefoot bar causes the walking hem-scoop forklift trap!)
+					if (Mesh.RestVertexNormals.IsValidIndex(v) &&
+						FVector::DotProduct(FVector(Mesh.RestVertexNormals[v]), CharUp) < -0.45)
+					{
+						++Report.OutOfGarmentExcludedSkinVertexCount;
+						continue;
+					}
+					float GSigned = 0.0f, GUnsigned = 0.0f;
+					bool bGCap = false;
+					if (QuerySignedDistanceToSurface(GarmentGrid, P, GarmentVisitStamp, GarmentCurStamp, GSigned, GUnsigned, bGCap) &&
+						GUnsigned > 3.2f)
+					{
+						++Report.OutOfGarmentExcludedSkinVertexCount;
+						continue;
+					}
+				}
+				else if (bIsHandOrHead)
+				{
+					float GSigned = 0.0f, GUnsigned = 0.0f;
+					bool bGCap = false;
+					if (QuerySignedDistanceToSurface(GarmentGrid, P, GarmentVisitStamp, GarmentCurStamp, GSigned, GUnsigned, bGCap) &&
+						GUnsigned > 4.0f)
+					{
+						++Report.OutOfGarmentExcludedSkinVertexCount;
+						continue;
+					}
+				}
+			}
 
 			float MinOutsideCm = FLT_MAX;
 			for (const FColliderPrimitiveInstance& Prim : AllPrims)
@@ -2694,18 +2938,29 @@ namespace ADO_NS
 				}
 				int32 FirstCollBin = NumBins;
 				int32 LastCollBin = -1;
-				for (int32 pi : PIdxs)
+				// Accumulate collider envelope across ALL primitives in LocalChainBones (matching LocalSkinSamples which
+				// already samples LocalChainBones!) so smooth cross-joint capsule handoffs (e.g. pelvis apron <-> thigh AntRamp
+				// or thigh <-> calf) never false-fire a step cliff where the neighboring chain bone seamlessly covers the bin!
+				for (int32 ChainPrimIdx = 0; ChainPrimIdx < AllPrims.Num(); ++ChainPrimIdx)
 				{
-					for (const FVector& SP : AllPrims[pi].SurfaceSamplesCS)
+					const FColliderPrimitiveInstance& CPrim = AllPrims[ChainPrimIdx];
+					if (!LocalChainBones.Contains(CPrim.BoneIndex)) continue;
+					for (const FVector& SP : CPrim.SurfaceSamplesCS)
 					{
-						const double T = FVector::DotProduct(SP - BoneOrigin, BoneAxis);
+						if (IsAxialConcavityBridgeSample(CPrim.BoneName, SP)) continue;
+						const FVector RelSP = SP - BoneOrigin;
+						const double T = FVector::DotProduct(RelSP, BoneAxis);
 						if (T < MinT - BinSize * 0.5 || T > MaxT + BinSize * 0.5) continue;
-						const double Proj = FVector::DotProduct(SP - BoneOrigin, QuadDirs[q]);
+						if ((RelSP - BoneAxis * T).SizeSquared() > SkinNeighborhoodRadSq) continue;
+						const double Proj = FVector::DotProduct(RelSP, QuadDirs[q]);
 						if (Proj <= 0.0) continue;
 						const int32 Bin = FMath::Clamp(FMath::FloorToInt((T - MinT) / BinSize), 0, NumBins - 1);
 						if (Proj > CollMaxQ[Bin]) { CollMaxQ[Bin] = Proj; HasCollBin[Bin] = true; }
-						FirstCollBin = FMath::Min(FirstCollBin, Bin);
-						LastCollBin = FMath::Max(LastCollBin, Bin);
+						if (CPrim.BoneIndex == BoneIdx)
+						{
+							FirstCollBin = FMath::Min(FirstCollBin, Bin);
+							LastCollBin = FMath::Max(LastCollBin, Bin);
+						}
 					}
 				}
 				// Exclude the outermost 1 end-cap bin on each side of the collider union when enough interior bins exist
@@ -2760,32 +3015,10 @@ namespace ADO_NS
 
 		// 6b. Optional Frame-0 Garment-vs-Collider traps (center-outside-garment 180-deg normal flip,
 		//     < 2*CollisionThickness cross-bone valley pinch, and distal arm/hand capsules trapped inside closed skirt/cape cones).
-		if (OptionalGarmentMeshOrComponent != nullptr)
+		if (bHasGarmentScope && GarmentPos.Num() >= 3 && GarmentIdx.Num() >= 3)
 		{
-			if (!IsValid(OptionalGarmentMeshOrComponent) ||
-				OptionalGarmentMeshOrComponent->HasAnyFlags(RF_ClassDefaultObject | RF_ArchetypeObject))
 			{
-				return FailClosed(TEXT("PHYSICS_ASSET_INVALID_TARGET"), TEXT("OptionalGarmentMeshOrComponent is pending kill or a CDO/archetype."));
-			}
-
-			TArray<FVector3f> GarmentPos;
-			TArray<FVector3f> GarmentNorm;
-			TArray<uint32> GarmentIdx;
-			float ReflectedThicknessCm = 0.0f;
-			FString ExtractedGarmentName;
-			if (TryExtractGarmentRestSurfaceInBodyCS(
-					OptionalGarmentMeshOrComponent, SkelComp, Mesh.ActiveLOD,
-					GarmentPos, GarmentNorm, GarmentIdx, ReflectedThicknessCm, ExtractedGarmentName))
-			{
-				Report.GarmentTargetName = ExtractedGarmentName;
-				const float EffectiveThicknessCm = (Config.ClothCollisionThicknessCm > 0.0f)
-					? Config.ClothCollisionThicknessCm
-					: ((ReflectedThicknessCm > 0.0f) ? ReflectedThicknessCm : 0.5f);
-
-				FSurfaceTriGrid GarmentGrid;
-				BuildSurfaceTriGrid(GarmentPos, GarmentNorm, GarmentIdx, GarmentGrid);
-				TArray<uint32> GarmentVisitStamp;
-				uint32 GarmentCurStamp = 0u;
+				const float EffectiveThicknessCm = EffectiveGarmentThicknessCm;
 
 				// Determine character midline origin in Component Space from pelvis/root or body bounds center
 				FVector MidlineOriginCS = RestGrid.Bounds.IsValid ? RestGrid.Bounds.GetCenter() : FVector::ZeroVector;
@@ -2801,8 +3034,8 @@ namespace ADO_NS
 
 				// Precompute garment lateral span per vertical Z-slice (4 cm bins) so we can tell a torso/skirt/cape bell
 				// spanning across the body midline from a narrow long-sleeve tube around an arm.
-				const double GarmentMinZ = GarmentGrid.Bounds.IsValid ? FVector::DotProduct(GarmentGrid.Bounds.GetCenter() - MidlineOriginCS, CharUp) - GarmentGrid.Bounds.GetExtent().Size() : -200.0;
-				(void)GarmentMinZ;
+				const double TrapGarmentMinZ = GarmentGrid.Bounds.IsValid ? FVector::DotProduct(GarmentGrid.Bounds.GetCenter() - MidlineOriginCS, CharUp) - GarmentGrid.Bounds.GetExtent().Size() : -200.0;
+				(void)TrapGarmentMinZ;
 
 				// (A) COLLIDER_CENTER_OUTSIDE_REST_GARMENT_NORMAL_FLIP & (C) COLLIDER_TRAPPED_INSIDE_GARMENT_AT_FRAME0
 				for (const FColliderPrimitiveInstance& Prim : AllPrims)
@@ -3467,6 +3700,8 @@ namespace ADO_NS
 		Root->SetNumberField(TEXT("centerOutsideGarmentPrimitiveCount"), Report.CenterOutsideGarmentPrimitiveCount);
 		Root->SetNumberField(TEXT("crossBonePinchPairCount"), Report.CrossBonePinchPairCount);
 		Root->SetNumberField(TEXT("trappedInsideGarmentPrimitiveCount"), Report.TrappedInsideGarmentPrimitiveCount);
+		Root->SetNumberField(TEXT("concavityBridgeExemptSampleCount"), Report.ConcavityBridgeExemptSampleCount);
+		Root->SetNumberField(TEXT("outOfGarmentExcludedSkinVertexCount"), Report.OutOfGarmentExcludedSkinVertexCount);
 		Root->SetNumberField(TEXT("worstMotionMidAirGapMm"), Report.WorstMotionMidAirGapMm);
 		Root->SetNumberField(TEXT("worstMotionFrameTimeSec"), Report.WorstMotionFrameTimeSec);
 		Root->SetNumberField(TEXT("motionMidAirPrimitiveCount"), Report.MotionMidAirPrimitiveCount);

@@ -347,6 +347,51 @@ namespace ADO_NS
 			return HasAnyToken(Toks, { TEXT("breast"), TEXT("pec"), TEXT("pectoral"), TEXT("pectoralis"), TEXT("glute"), TEXT("butt"), TEXT("pelvis"), TEXT("hips"), TEXT("hip"), TEXT("thigh"), TEXT("upperleg"), TEXT("skirt"), TEXT("belly"), TEXT("abdomen"), TEXT("spine") });
 		}
 
+		static bool IsSoftBodyFleshAuxiliaryBone(const FName BoneName)
+		{
+			const FString Raw = BoneName.ToString();
+			if (Raw.StartsWith(TEXT("pp_"), ESearchCase::IgnoreCase) ||
+				Raw.StartsWith(TEXT("sbp_"), ESearchCase::IgnoreCase))
+			{
+				return true;
+			}
+			const TArray<FString> Toks = TokenizeBoneName(BoneName);
+			return HasAnyToken(Toks, { TEXT("breast"), TEXT("boob"), TEXT("mammary"), TEXT("glute"), TEXT("butt"), TEXT("flesh"), TEXT("jiggle"), TEXT("softbody"), TEXT("belly") });
+		}
+
+		static bool IsPectoralOrCorrectiveRbfBone(const FName BoneName)
+		{
+			const TArray<FString> Toks = TokenizeBoneName(BoneName);
+			if (HasAnyToken(Toks, { TEXT("pec"), TEXT("pectoral"), TEXT("pectoralis"), TEXT("rbf"), TEXT("corrective"), TEXT("corr") }))
+			{
+				return true;
+			}
+			return HasAnyToken(Toks, { TEXT("clavicle") }) && HasAnyToken(Toks, { TEXT("out"), TEXT("in"), TEXT("fwd"), TEXT("bwd"), TEXT("up"), TEXT("dn") });
+		}
+
+		// UE 5.9 Chaos::Softs::FPBDStiffness::CalcExponentialParameterFit (PBDStiffness.h:26, 116-146):
+		// DefaultParameterFitBase = 1000.0 -> (1000^x - 1) / 999 for x in (0, 1).
+		static float CalcChaosExponentialStiffness(float InValue)
+		{
+			if (!FMath::IsFinite(InValue) || InValue <= 1.0e-6f) return 0.0f;
+			if (InValue >= 1.0f - 1.0e-6f) return 1.0f;
+			return static_cast<float>((FMath::Pow(1000.0, static_cast<double>(InValue)) - 1.0) / 999.0);
+		}
+
+		// Zero-link lookup for UE 5.9 EChaosWeightMapTarget (ChaosWeightMapTarget.h:13-37) with FirstUserTarget fallback.
+		static uint8 ResolveChaosWeightMapTargetId(const TCHAR* TargetEntryName, uint8 FallbackOffsetFromFirstUser)
+		{
+			if (const UEnum* ChaosEnum = FindFirstObject<UEnum>(TEXT("EChaosWeightMapTarget"), EFindFirstObjectOptions::EnsureIfAmbiguous))
+			{
+				const int64 Val = ChaosEnum->GetValueByNameString(TargetEntryName);
+				if (Val != INDEX_NONE && Val >= 0 && Val <= 255)
+				{
+					return static_cast<uint8>(Val);
+				}
+			}
+			return static_cast<uint8>(static_cast<uint8>(EWeightMapTargetCommon::FirstUserTarget) + FallbackOffsetFromFirstUser);
+		}
+
 		static void DeriveSkeletonAxesAndThighs(
 			const FReferenceSkeleton& RefSkel,
 			const TArray<FTransform>& BoneCS,
@@ -547,7 +592,7 @@ namespace ADO_NS
 
 		// Extracts live component-space bone transforms honoring LeaderPoseComponent + GetValidMeshPoseTransforms() + VirtualBones
 		static bool TryGetLivePoseCS(
-			const USkeletalMeshComponent* SkelComp,
+			const USkinnedMeshComponent* SkelComp,
 			const USkeletalMesh* SkelMesh,
 			const TArray<FTransform>& RefCS,
 			TArray<FTransform>& OutLiveCS)
@@ -759,6 +804,7 @@ namespace ADO_NS
 				}
 			}
 
+			const float DepthBias = static_cast<float>(0.035 * HalfSpan);
 			for (const FSimLineSeg& L : Lines)
 			{
 				float x0, y0, z0, x1, y1, z1;
@@ -779,7 +825,15 @@ namespace ADO_NS
 						const int32 px = cx + dx, py = cy + dy;
 						if (px >= 0 && px < Res && py >= PadTop && py < Res)
 						{
-							OutPanel[py * Res + px] = D.Color;
+							const int32 PixIdx = py * Res + px;
+							const bool bInFront = (fz >= ZBuf[PixIdx] - DepthBias);
+							const float Alpha = bInFront ? (static_cast<float>(D.Color.A) / 255.0f) : 0.16f;
+							const FColor& Dst = OutPanel[PixIdx];
+							OutPanel[PixIdx] = FColor(
+								static_cast<uint8>(FMath::Clamp(FMath::RoundToInt(Dst.R * (1.0f - Alpha) + D.Color.R * Alpha), 0, 255)),
+								static_cast<uint8>(FMath::Clamp(FMath::RoundToInt(Dst.G * (1.0f - Alpha) + D.Color.G * Alpha), 0, 255)),
+								static_cast<uint8>(FMath::Clamp(FMath::RoundToInt(Dst.B * (1.0f - Alpha) + D.Color.B * Alpha), 0, 255)),
+								255);
 						}
 					}
 				}
@@ -944,6 +998,75 @@ namespace ADO_NS
 				EvalPoseCS = MoveTemp(LiveCS);
 				bPoseDiffersFromRef = true;
 			}
+			// UE 5.9 modular Chaos Cloth outfits cannot use LeaderPoseComponent (which disables TickClothing);
+			// when they follow OptionalUnderlyingBodyComponent via CopyPoseFromMesh or lack posed lower-limb bones,
+			// supplement any unposed Pelvis/Thigh/Calf/UpperArm transforms from OptionalUnderlyingBodyComponent in ClothComp CS!
+			if (const USkinnedMeshComponent* BodyPoseComp = Cast<USkinnedMeshComponent>(OptionalUnderlyingBodyComponent))
+			{
+				if (const USkeletalMesh* BodyPoseMesh = Cast<USkeletalMesh>(BodyPoseComp->GetSkinnedAsset()))
+				{
+					const FReferenceSkeleton& BodyRefSkel = BodyPoseMesh->GetRefSkeleton();
+					const int32 NumBodyB = BodyRefSkel.GetNum();
+					TArray<FTransform> BodyRefCS;
+					BodyRefCS.SetNum(NumBodyB);
+					const TArray<FTransform>& BodyRefLocal = BodyRefSkel.GetRefBonePose();
+					for (int32 bb = 0; bb < NumBodyB; ++bb)
+					{
+						const int32 BP = BodyRefSkel.GetParentIndex(bb);
+						BodyRefCS[bb] = (BP != INDEX_NONE && BP < bb && BodyRefLocal.IsValidIndex(bb))
+							? (BodyRefLocal[bb] * BodyRefCS[BP])
+							: (BodyRefLocal.IsValidIndex(bb) ? BodyRefLocal[bb] : FTransform::Identity);
+						BodyRefCS[bb].NormalizeRotation();
+					}
+					TArray<FTransform> BodyLiveCS;
+					if (TryGetLivePoseCS(BodyPoseComp, BodyPoseMesh, BodyRefCS, BodyLiveCS))
+					{
+						double ClothThighSplit = 0.0;
+						if (ThighLIdx != INDEX_NONE && ThighRIdx != INDEX_NONE)
+						{
+							const FVector HL = EvalPoseCS[ThighLIdx].GetLocation();
+							const FVector HR = EvalPoseCS[ThighRIdx].GetLocation();
+							const FVector KL = (CalfLIdx != INDEX_NONE) ? EvalPoseCS[CalfLIdx].GetLocation() : HL;
+							const FVector KR = (CalfRIdx != INDEX_NONE) ? EvalPoseCS[CalfRIdx].GetLocation() : HR;
+							ClothThighSplit = FMath::Abs(FVector::DotProduct(0.5 * (HL + KL) - 0.5 * (HR + KR), CharFwd));
+						}
+						if (!bPoseDiffersFromRef || ClothThighSplit < 0.5)
+						{
+							const FTransform BodyToClothCS = BodyPoseComp->GetComponentTransform().GetRelativeTransform(ClothComp->GetComponentTransform());
+							if (!BodyToClothCS.ContainsNaN())
+							{
+								const TArray<FTransform>& ClothRefLocal = RefSkel.GetRefBonePose();
+								for (int32 cb = 0; cb < NumBones; ++cb)
+								{
+									const int32 BodyBoneIdx = BodyRefSkel.FindBoneIndex(RefSkel.GetBoneName(cb));
+									if (BodyLiveCS.IsValidIndex(BodyBoneIdx) && !BodyLiveCS[BodyBoneIdx].ContainsNaN())
+									{
+										FTransform MappedTM = BodyLiveCS[BodyBoneIdx] * BodyToClothCS;
+										MappedTM.NormalizeRotation();
+										if (!MappedTM.ContainsNaN())
+										{
+											EvalPoseCS[cb] = MappedTM;
+											if (FVector::DistSquared(MappedTM.GetLocation(), RefCS[cb].GetLocation()) > 0.25 ||
+												MappedTM.GetRotation().AngularDistance(RefCS[cb].GetRotation()) > FMath::DegreesToRadians(3.0))
+											{
+												bPoseDiffersFromRef = true;
+											}
+											continue;
+										}
+									}
+									// Propagate garment-only child bones (e.g. skirt_hem_ctrl, sash_01, pp_*) from posed parent
+									const int32 P = RefSkel.GetParentIndex(cb);
+									if (P != INDEX_NONE && P < cb && ClothRefLocal.IsValidIndex(cb))
+									{
+										EvalPoseCS[cb] = ClothRefLocal[cb] * EvalPoseCS[P];
+										EvalPoseCS[cb].NormalizeRotation();
+									}
+								}
+							}
+						}
+					}
+				}
+			}
 		}
 
 		// Precompute RefCS^-1 * EvalPoseCS skinning matrices for LBS-posing compiled sim meshes when live sim data is absent
@@ -1056,7 +1179,9 @@ namespace ADO_NS
 			const int32 NumSimV = PhysMesh.Vertices.Num();
 			if (NumSimV < 3 || PhysMesh.Indices.Num() < 3) continue;
 
-			// Reflect ChaosClothConfig parameters via zero-link UObject FProperty inspection
+			// Reflect ChaosClothConfig parameters via zero-link UObject FProperty inspection.
+			// Prioritize per-cloth UChaosClothConfig over UChaosClothSharedSimConfig / legacy UClothConfigNv so shared/legacy
+			// defaults (e.g. CollisionThickness = 1.0 cm) never overwrite authored ChaosClothConfig values (e.g. 0.40 cm)!
 			bool bUseGeodesic = true;
 			bool bUseBendingElements = false;
 			bool bAssetReflectedChaosConfig = false;
@@ -1065,85 +1190,194 @@ namespace ADO_NS
 			float CollThickness = -1.0f;
 			float TetherScaleLo = -1.0f, TetherScaleHi = -1.0f;
 			float TetherStiffLo = -1.0f, TetherStiffHi = -1.0f;
+			float EdgeStiffLo = -1.0f, EdgeStiffHi = -1.0f;
+			float AreaStiffLo = -1.0f, AreaStiffHi = -1.0f;
 			float FlatnessLo = -1.0f, FlatnessHi = -1.0f;
 			float AnimDriveConfigLo = -1.0f, AnimDriveConfigHi = -1.0f;
 
+			const UClothConfigBase* PrimaryChaosCfg = nullptr;
+			const UClothConfigBase* SharedChaosCfg = nullptr;
+			const UClothConfigBase* FallbackCfg = nullptr;
 			for (const auto& ConfigKV : Asset->ClothConfigs)
 			{
 				const UClothConfigBase* CfgObj = ConfigKV.Value.Get();
 				if (!CfgObj) continue;
-				if (TryReadFloatProperty(CfgObj, TEXT("FrictionCoefficient"), Friction))
+				const FString ClsName = CfgObj->GetClass()->GetName();
+				if (ClsName.Contains(TEXT("ChaosClothSharedSimConfig"), ESearchCase::IgnoreCase))
+				{
+					SharedChaosCfg = CfgObj;
+				}
+				else if (ClsName.Contains(TEXT("ChaosClothConfig"), ESearchCase::IgnoreCase))
+				{
+					PrimaryChaosCfg = CfgObj;
+				}
+				else if (!FallbackCfg)
+				{
+					FallbackCfg = CfgObj;
+				}
+			}
+
+			const UClothConfigBase* MatCfg = PrimaryChaosCfg ? PrimaryChaosCfg : FallbackCfg;
+			if (MatCfg)
+			{
+				if (TryReadFloatProperty(MatCfg, TEXT("FrictionCoefficient"), Friction))
 				{
 					Report.bReflectedChaosConfig = true;
 					bAssetReflectedChaosConfig = true;
 					Report.ReflectedFrictionCoefficient = FMath::Max(Report.ReflectedFrictionCoefficient, Friction);
 				}
-				if (TryReadFloatProperty(CfgObj, TEXT("CollisionThickness"), CollThickness))
+				if (TryReadFloatProperty(MatCfg, TEXT("CollisionThickness"), CollThickness))
 				{
 					Report.ReflectedCollisionThicknessCm = FMath::Max(Report.ReflectedCollisionThicknessCm, CollThickness);
 				}
-				if (TryReadWeightedValueLowHigh(CfgObj, TEXT("TetherScale"), TetherScaleLo, TetherScaleHi))
+				if (TryReadWeightedValueLowHigh(MatCfg, TEXT("TetherScale"), TetherScaleLo, TetherScaleHi))
 				{
 					Report.ReflectedTetherScaleLow = (Report.ReflectedTetherScaleLow < 0.0f)
 						? TetherScaleLo
 						: FMath::Min(Report.ReflectedTetherScaleLow, TetherScaleLo);
 				}
-				if (TryReadWeightedValueLowHigh(CfgObj, TEXT("TetherStiffness"), TetherStiffLo, TetherStiffHi))
+				if (TryReadWeightedValueLowHigh(MatCfg, TEXT("TetherStiffness"), TetherStiffLo, TetherStiffHi))
 				{
 					Report.ReflectedTetherStiffnessLow = FMath::Max(Report.ReflectedTetherStiffnessLow, TetherStiffLo);
 				}
-				if (TryReadWeightedValueLowHigh(CfgObj, TEXT("FlatnessRatio"), FlatnessLo, FlatnessHi))
+				TryReadWeightedValueLowHigh(MatCfg, TEXT("EdgeStiffnessWeighted"), EdgeStiffLo, EdgeStiffHi);
+				TryReadWeightedValueLowHigh(MatCfg, TEXT("AreaStiffnessWeighted"), AreaStiffLo, AreaStiffHi);
+				if (TryReadWeightedValueLowHigh(MatCfg, TEXT("FlatnessRatio"), FlatnessLo, FlatnessHi))
 				{
 					Report.ReflectedFlatnessRatioLow = FMath::Max(Report.ReflectedFlatnessRatioLow, FlatnessLo);
 				}
-				TryReadWeightedValueLowHigh(CfgObj, TEXT("AnimDriveStiffness"), AnimDriveConfigLo, AnimDriveConfigHi);
-				if (const FBoolProperty* GeoP = FindFProperty<FBoolProperty>(CfgObj->GetClass(), TEXT("bUseGeodesicDistance")))
+				TryReadWeightedValueLowHigh(MatCfg, TEXT("AnimDriveStiffness"), AnimDriveConfigLo, AnimDriveConfigHi);
+				if (const FBoolProperty* GeoP = FindFProperty<FBoolProperty>(MatCfg->GetClass(), TEXT("bUseGeodesicDistance")))
 				{
-					bUseGeodesic = GeoP->GetPropertyValue_InContainer(CfgObj);
+					bUseGeodesic = GeoP->GetPropertyValue_InContainer(MatCfg);
 				}
-				if (const FBoolProperty* BendP = FindFProperty<FBoolProperty>(CfgObj->GetClass(), TEXT("bUseBendingElements")))
+				if (const FBoolProperty* BendP = FindFProperty<FBoolProperty>(MatCfg->GetClass(), TEXT("bUseBendingElements")))
 				{
-					bUseBendingElements = BendP->GetPropertyValue_InContainer(CfgObj);
+					bUseBendingElements = BendP->GetPropertyValue_InContainer(MatCfg);
 				}
-				if (const FBoolProperty* SelfCollP = FindFProperty<FBoolProperty>(CfgObj->GetClass(), TEXT("bUseSelfCollisions")))
+				if (const FBoolProperty* SelfCollP = FindFProperty<FBoolProperty>(MatCfg->GetClass(), TEXT("bUseSelfCollisions")))
 				{
 					Report.bReflectedChaosConfig = true;
 					bAssetReflectedChaosConfig = true;
-					if (SelfCollP->GetPropertyValue_InContainer(CfgObj)) bAssetUseSelfCollisions = true;
+					if (SelfCollP->GetPropertyValue_InContainer(MatCfg)) bAssetUseSelfCollisions = true;
 				}
-				if (const FBoolProperty* SelfSphereP = FindFProperty<FBoolProperty>(CfgObj->GetClass(), TEXT("bUseSelfCollisionSpheres")))
+				if (const FBoolProperty* SelfSphereP = FindFProperty<FBoolProperty>(MatCfg->GetClass(), TEXT("bUseSelfCollisionSpheres")))
 				{
 					Report.bReflectedChaosConfig = true;
 					bAssetReflectedChaosConfig = true;
-					if (SelfSphereP->GetPropertyValue_InContainer(CfgObj)) bAssetUseSelfCollisions = true;
+					if (SelfSphereP->GetPropertyValue_InContainer(MatCfg)) bAssetUseSelfCollisions = true;
 				}
-				if (const FBoolProperty* SelfInterP = FindFProperty<FBoolProperty>(CfgObj->GetClass(), TEXT("bUseSelfIntersections")))
+				if (const FBoolProperty* SelfInterP = FindFProperty<FBoolProperty>(MatCfg->GetClass(), TEXT("bUseSelfIntersections")))
 				{
-					if (SelfInterP->GetPropertyValue_InContainer(CfgObj)) Report.bReflectedUseSelfIntersections = true;
+					if (SelfInterP->GetPropertyValue_InContainer(MatCfg)) Report.bReflectedUseSelfIntersections = true;
 				}
-				if (const FBoolProperty* CcdP = FindFProperty<FBoolProperty>(CfgObj->GetClass(), TEXT("bUseCCD")))
+				if (const FBoolProperty* CcdP = FindFProperty<FBoolProperty>(MatCfg->GetClass(), TEXT("bUseCCD")))
 				{
-					if (CcdP->GetPropertyValue_InContainer(CfgObj)) Report.bReflectedUseCCD = true;
+					if (CcdP->GetPropertyValue_InContainer(MatCfg)) Report.bReflectedUseCCD = true;
 				}
-				if (const FIntProperty* IterP = FindFProperty<FIntProperty>(CfgObj->GetClass(), TEXT("IterationCount")))
+			}
+			const UClothConfigBase* SolverCfg = SharedChaosCfg ? SharedChaosCfg : MatCfg;
+			if (SolverCfg)
+			{
+				if (const FIntProperty* IterP = FindFProperty<FIntProperty>(SolverCfg->GetClass(), TEXT("IterationCount")))
 				{
-					Report.ReflectedSolverIterationCount = FMath::Max(Report.ReflectedSolverIterationCount, IterP->GetPropertyValue_InContainer(CfgObj));
+					Report.ReflectedSolverIterationCount = FMath::Max(Report.ReflectedSolverIterationCount, IterP->GetPropertyValue_InContainer(SolverCfg));
 				}
-				if (const FIntProperty* MaxIterP = FindFProperty<FIntProperty>(CfgObj->GetClass(), TEXT("MaxIterationCount")))
+				if (const FIntProperty* MaxIterP = FindFProperty<FIntProperty>(SolverCfg->GetClass(), TEXT("MaxIterationCount")))
 				{
-					Report.ReflectedSolverMaxIterationCount = FMath::Max(Report.ReflectedSolverMaxIterationCount, MaxIterP->GetPropertyValue_InContainer(CfgObj));
+					Report.ReflectedSolverMaxIterationCount = FMath::Max(Report.ReflectedSolverMaxIterationCount, MaxIterP->GetPropertyValue_InContainer(SolverCfg));
 				}
-				if (const FIntProperty* SubdivP = FindFProperty<FIntProperty>(CfgObj->GetClass(), TEXT("SubdivisionCount")))
+				if (const FIntProperty* SubdivP = FindFProperty<FIntProperty>(SolverCfg->GetClass(), TEXT("SubdivisionCount")))
 				{
-					Report.ReflectedSolverSubdivisionCount = FMath::Max(Report.ReflectedSolverSubdivisionCount, SubdivP->GetPropertyValue_InContainer(CfgObj));
+					Report.ReflectedSolverSubdivisionCount = FMath::Max(Report.ReflectedSolverSubdivisionCount, SubdivP->GetPropertyValue_InContainer(SolverCfg));
 				}
 			}
 
-			// Extract MaxDistance, BackstopDistance, BackstopRadius, AnimDriveStiffness weight maps
+			// Extract MaxDistance, BackstopDistance, BackstopRadius, AnimDriveStiffness, and Chaos stiffness weight maps
 			const FPointWeightMap* MaxDistMap = PhysMesh.FindWeightMap(EWeightMapTargetCommon::MaxDistance);
 			const FPointWeightMap* BackstopDistMap = PhysMesh.FindWeightMap(EWeightMapTargetCommon::BackstopDistance);
 			const FPointWeightMap* BackstopRadMap = PhysMesh.FindWeightMap(EWeightMapTargetCommon::BackstopRadius);
 			const FPointWeightMap* AnimDriveMap = PhysMesh.FindWeightMap(EWeightMapTargetCommon::AnimDriveStiffness);
+			const FPointWeightMap* TetherStiffMap = PhysMesh.FindWeightMap(ResolveChaosWeightMapTargetId(TEXT("TetherStiffness"), 0));
+			const FPointWeightMap* EdgeStiffMap = PhysMesh.FindWeightMap(ResolveChaosWeightMapTargetId(TEXT("EdgeStiffness"), 4));
+			const FPointWeightMap* AreaStiffMap = PhysMesh.FindWeightMap(ResolveChaosWeightMapTargetId(TEXT("AreaStiffness"), 6));
+
+			// Audit UE 5.9 FPBDStiffness (1000^x - 1)/999 effective exponential stiffness across active dynamic particles
+			auto AuditExponentialStiffnessRange = [&](
+				const TCHAR* ConstraintLabel,
+				float RawLo,
+				float RawHi,
+				const FPointWeightMap* OptMap,
+				bool bIsStructuralSpring,
+				float& InOutReportMinOrMax,
+				bool bTrackMax)
+			{
+				if (RawLo < 0.0f) return;
+				const bool bHasActiveMap = (OptMap != nullptr && OptMap->Num() == NumSimV && !OptMap->IsZeroed());
+				float EvalMinRaw = RawLo;
+				float EvalMaxRaw = RawLo;
+				if (bHasActiveMap && RawHi >= 0.0f)
+				{
+					EvalMinRaw = FLT_MAX;
+					EvalMaxRaw = -FLT_MAX;
+					bool bAnyDyn = false;
+					for (int32 sv = 0; sv < NumSimV; ++sv)
+					{
+						const float MDv = (MaxDistMap && MaxDistMap->Num() == NumSimV && FMath::IsFinite((*MaxDistMap)[sv])) ? (*MaxDistMap)[sv] : 0.0f;
+						if (MDv < FClothTetherData::KinematicDistanceThreshold) continue;
+						const float MW = FMath::Clamp((*OptMap)[sv], 0.0f, 1.0f);
+						const float RawV = FMath::Lerp(RawLo, RawHi, MW);
+						EvalMinRaw = FMath::Min(EvalMinRaw, RawV);
+						EvalMaxRaw = FMath::Max(EvalMaxRaw, RawV);
+						bAnyDyn = true;
+					}
+					if (!bAnyDyn)
+					{
+						EvalMinRaw = FMath::Min(RawLo, RawHi);
+						EvalMaxRaw = FMath::Max(RawLo, RawHi);
+					}
+				}
+				const float EffMin = CalcChaosExponentialStiffness(EvalMinRaw);
+				const float EffMax = CalcChaosExponentialStiffness(EvalMaxRaw);
+				if (bTrackMax)
+				{
+					InOutReportMinOrMax = FMath::Max(InOutReportMinOrMax, EffMax);
+				}
+				else
+				{
+					InOutReportMinOrMax = (InOutReportMinOrMax < 0.0f) ? EffMin : FMath::Min(InOutReportMinOrMax, EffMin);
+				}
+				// Structural springs (Edge/Area) set in (0.01, 0.35) collapse below 1.03% stiffness (14x triangle stretch / waist accordion);
+				// AnimDrive springs intentionally enabled (EvalMaxRaw >= 0.04) but capped < 0.35 collapse below 1% and become inert!
+				const float CheckRaw = bIsStructuralSpring ? EvalMinRaw : EvalMaxRaw;
+				const float CheckEff = bIsStructuralSpring ? EffMin : EffMax;
+				const float ActiveFloor = bIsStructuralSpring ? 0.01f : 0.04f;
+				if (CheckRaw >= ActiveFloor && CheckRaw < 0.35f)
+				{
+					++Report.ExpStiffnessDeadZoneConstraintCount;
+					FClothSolverOffender Off;
+					Off.AssetOrSectionName = Asset->GetName();
+					Off.IssueType = TEXT("EXP_STIFFNESS_DEAD_ZONE");
+					Off.BoneName = ConstraintLabel;
+					Off.SeverityValue = (1.0f - CheckEff) * 100.0f;
+					Off.Detail = FString::Printf(
+						TEXT("%s sets %s raw=%.3f (Low=%.3f, High=%.3f, map=%d), which UE 5.9 FPBDStiffness (1000^x-1)/999 crushes to %.3f%% effective stiffness (< 1.03%% rubber/dead zone; use >= 0.65)!"),
+						*Asset->GetName(), ConstraintLabel, CheckRaw, RawLo, RawHi, bHasActiveMap ? 1 : 0, CheckEff * 100.0f);
+					Offenders.Add(MoveTemp(Off));
+				}
+			};
+			AuditExponentialStiffnessRange(TEXT("EdgeStiffness"), EdgeStiffLo, EdgeStiffHi, EdgeStiffMap, /*bIsStructuralSpring=*/true, Report.ReflectedEffectiveEdgeStiffnessMin, /*bTrackMax=*/false);
+			AuditExponentialStiffnessRange(TEXT("AreaStiffness"), AreaStiffLo, AreaStiffHi, AreaStiffMap, /*bIsStructuralSpring=*/true, Report.ReflectedEffectiveAreaStiffnessMin, /*bTrackMax=*/false);
+			if (TetherStiffLo >= 0.0f)
+			{
+				const bool bHasTethMap = (TetherStiffMap != nullptr && TetherStiffMap->Num() == NumSimV && !TetherStiffMap->IsZeroed());
+				const float MinTethRaw = (bHasTethMap && TetherStiffHi >= 0.0f) ? FMath::Min(TetherStiffLo, TetherStiffHi) : TetherStiffLo;
+				const float EffTeth = CalcChaosExponentialStiffness(MinTethRaw);
+				Report.ReflectedEffectiveTetherStiffnessMin = (Report.ReflectedEffectiveTetherStiffnessMin < 0.0f)
+					? EffTeth
+					: FMath::Min(Report.ReflectedEffectiveTetherStiffnessMin, EffTeth);
+			}
+			AuditExponentialStiffnessRange(TEXT("AnimDriveStiffness"), AnimDriveConfigLo, AnimDriveConfigHi, AnimDriveMap, /*bIsStructuralSpring=*/false, Report.ReflectedEffectiveAnimDriveStiffnessMax, /*bTrackMax=*/true);
 
 			TArray<float> MaxDist;
 			MaxDist.Init(0.0f, NumSimV);
@@ -1156,6 +1390,11 @@ namespace ADO_NS
 
 			int32 AssetDynamicTissueVerts = 0;
 			int32 AssetZeroSlackVerts = 0;
+			int32 AssetSwayContamVerts = 0;
+			float AssetMaxContamW = 0.0f;
+			float AssetMaxInducedSwayMm = 0.0f;
+			FName AssetWorstContamBone = NAME_None;
+			FVector AssetWorstContamLoc = FVector::ZeroVector;
 
 			for (int32 v = 0; v < NumSimV; ++v)
 			{
@@ -1168,7 +1407,20 @@ namespace ADO_NS
 				else ++Report.DynamicVertexCount;
 				++Report.SimVertexCount;
 
-				// Resolve dominant bone from FClothVertBoneData -> UsedBoneNames
+				float ParticleEffAnimDrive = 0.0f;
+				if (AnimDriveMap && AnimDriveMap->Num() == NumSimV && FMath::IsFinite((*AnimDriveMap)[v]))
+				{
+					const float ADW = FMath::Clamp((*AnimDriveMap)[v], 0.0f, 1.0f);
+					ParticleEffAnimDrive = (AnimDriveConfigLo >= 0.0f && AnimDriveConfigHi >= 0.0f)
+						? FMath::Lerp(AnimDriveConfigLo, AnimDriveConfigHi, ADW)
+						: ADW;
+				}
+				else if (AnimDriveConfigLo > 0.0f)
+				{
+					ParticleEffAnimDrive = AnimDriveConfigLo;
+				}
+
+				// Resolve dominant bone from FClothVertBoneData -> UsedBoneNames AND audit soft-body/RBF sway contamination
 				if (PhysMesh.BoneData.IsValidIndex(v))
 				{
 					const FClothVertBoneData& BD = PhysMesh.BoneData[v];
@@ -1187,6 +1439,83 @@ namespace ADO_NS
 					{
 						DomBoneNames[v] = Asset->UsedBoneNames[BestUsedIdx];
 						VertRegions[v] = ClassifyBoneRegion(DomBoneNames[v]);
+					}
+
+					// Dynamic torso/chest/pelvis cloth particles retain AnimationPositions & AnimationVelocities via PhysMesh.BoneData
+					// (driving both FPBDAnimDriveConstraint targets and MaxDistance sphere centers). Soft-body auxiliary bones (pp_*, breast, glute)
+					// or pectoral RBF helpers (clavicle_pec_*) on AnimDrive-active particles force the bodice target itself to sway laterally!
+					if (!bKin && VertRegions[v] == EAnatRegion::TorsoPelvisSkirt)
+					{
+						float SoftBodyW = 0.0f;
+						float PecRbfW = 0.0f;
+						FName LocalWorstContam = NAME_None;
+						float LocalWorstW = 0.0f;
+						for (int32 k = 0; k < NInf; ++k)
+						{
+							const float W = BD.BoneWeights[k];
+							if (!FMath::IsFinite(W) || W < 0.04f || !Asset->UsedBoneNames.IsValidIndex(BD.BoneIndices[k])) continue;
+							const FName BName = Asset->UsedBoneNames[BD.BoneIndices[k]];
+							if (IsSoftBodyFleshAuxiliaryBone(BName))
+							{
+								SoftBodyW += W;
+								if (W > LocalWorstW) { LocalWorstW = W; LocalWorstContam = BName; }
+							}
+							else if (ParticleEffAnimDrive >= 0.15f && IsPectoralOrCorrectiveRbfBone(BName))
+							{
+								PecRbfW += W;
+								if (W > LocalWorstW) { LocalWorstW = W; LocalWorstContam = BName; }
+							}
+						}
+						const float TotalContamW = SoftBodyW + PecRbfW;
+						if (SoftBodyW >= 0.10f || PecRbfW >= 0.15f)
+						{
+							++AssetSwayContamVerts;
+							if (TotalContamW > AssetMaxContamW)
+							{
+								AssetMaxContamW = TotalContamW;
+								AssetWorstContamBone = LocalWorstContam;
+								AssetWorstContamLoc = FVector(PhysMesh.Vertices[v]);
+							}
+							if (bPoseDiffersFromRef && RefToEvalMats.Num() == NumBones && !PhysMesh.Vertices[v].ContainsNaN())
+							{
+								const FVector3f RestPv = PhysMesh.Vertices[v];
+								FVector3f FullAnimP = FVector3f::ZeroVector;
+								FVector3f StructAnimP = FVector3f::ZeroVector;
+								float FullWSum = 0.0f, StructWSum = 0.0f;
+								for (int32 k = 0; k < NInf; ++k)
+								{
+									const float W = BD.BoneWeights[k];
+									if (!FMath::IsFinite(W) || W <= 1.0e-5f) continue;
+									const int32 UsedIdx = static_cast<int32>(BD.BoneIndices[k]);
+									if (!Asset->UsedBoneNames.IsValidIndex(UsedIdx)) continue;
+									const FName BName = Asset->UsedBoneNames[UsedIdx];
+									int32 SkelIdx = Asset->UsedBoneIndices.IsValidIndex(UsedIdx) ? Asset->UsedBoneIndices[UsedIdx] : RefSkel.FindBoneIndex(BName);
+									if (!RefToEvalMats.IsValidIndex(SkelIdx)) SkelIdx = RefSkel.FindBoneIndex(BName);
+									if (!RefToEvalMats.IsValidIndex(SkelIdx)) continue;
+									FullAnimP += RefToEvalMats[SkelIdx].TransformPosition(RestPv) * W;
+									FullWSum += W;
+
+									int32 StructIdx = SkelIdx;
+									while (StructIdx != INDEX_NONE &&
+										(IsSoftBodyFleshAuxiliaryBone(RefSkel.GetBoneName(StructIdx)) || IsPectoralOrCorrectiveRbfBone(RefSkel.GetBoneName(StructIdx))))
+									{
+										StructIdx = RefSkel.GetParentIndex(StructIdx);
+									}
+									if (RefToEvalMats.IsValidIndex(StructIdx))
+									{
+										StructAnimP += RefToEvalMats[StructIdx].TransformPosition(RestPv) * W;
+										StructWSum += W;
+									}
+								}
+								if (FullWSum > 1.0e-4f && StructWSum > 1.0e-4f)
+								{
+									const FVector DiffCm = FVector((FullAnimP / FullWSum) - (StructAnimP / StructWSum));
+									const float LatDriftMm = static_cast<float>(FMath::Abs(FVector::DotProduct(DiffCm, CharLeft)) * 10.0);
+									const float TotDriftMm = static_cast<float>(DiffCm.Size() * 10.0);
+									AssetMaxInducedSwayMm = FMath::Max(AssetMaxInducedSwayMm, FMath::Max(LatDriftMm, TotDriftMm * 0.75f));
+								}
+							}
+						}
 					}
 				}
 
@@ -1263,6 +1592,26 @@ namespace ADO_NS
 				}
 			}
 			Report.ZeroSlackDynamicTissueVertCount += AssetZeroSlackVerts;
+			Report.SwayContaminatedBoneWeightVertCount += AssetSwayContamVerts;
+			if (AssetMaxContamW > Report.MaxSwayContaminantBoneWeight)
+			{
+				Report.MaxSwayContaminantBoneWeight = AssetMaxContamW;
+				Report.WorstSwayContaminantBoneName = AssetWorstContamBone.ToString();
+			}
+			Report.InducedAnimDriveSwayMm = FMath::Max(Report.InducedAnimDriveSwayMm, AssetMaxInducedSwayMm);
+			if (AssetSwayContamVerts >= 4)
+			{
+				FClothSolverOffender Off;
+				Off.AssetOrSectionName = Asset->GetName();
+				Off.IssueType = TEXT("ANIM_DRIVE_BONE_SWAY_CONTAMINATION");
+				Off.BoneName = AssetWorstContamBone.ToString();
+				Off.SeverityValue = (AssetMaxInducedSwayMm > 0.5f) ? AssetMaxInducedSwayMm : (AssetMaxContamW * 100.0f);
+				Off.LocationCm = AssetWorstContamLoc;
+				Off.Detail = FString::Printf(
+					TEXT("%s retains soft-body / pectoral-RBF bone weights (%s, maxW=%.2f, inducedSway=%.1f mm) on %d dynamic torso/chest PhysicalMeshData.BoneData particles (fold onto structural spine/pelvis parent!)."),
+					*Asset->GetName(), *Off.BoneName, AssetMaxContamW, AssetMaxInducedSwayMm, AssetSwayContamVerts);
+				Offenders.Add(MoveTemp(Off));
+			}
 
 			// 1A. Audit compiled Geodesic / Euclidean tether anchor graph (UE 5.9 ClothTetherData.cpp:657: <0>=Anchor, <1>=Dynamic, <2>=RefLen)
 			const FClothTetherData& ActiveTethers = (bUseGeodesic && PhysMesh.GeodesicTethers.Tethers.Num() > 0)
@@ -2351,8 +2700,83 @@ namespace ADO_NS
 				Canon[v] = Found;
 			}
 
+			// Precompute rest-pose edge crease baseline, lowered-arm axillary gusset zones, and lower-skirt drape pleat geometry
+			// when evaluating live simulation deltas (so authored 180-deg turn-back rims, lowered-arm armpit folds, and upright
+			// vertical ankle drapery pleats on self-colliding woven skirts don't false-fire SELF_FOLD_GASH while horizontal
+			// rolled-hem S-curls, self-collision-disabled folds, and crushed/collapsed gashes fire sharply!).
+			const bool bHasLiveVsRestBaseline = (bUseEvalSimMasks && Report.bReadLiveClothSimData && CombinedRestPos.Num() == NumEvalV);
+			TMap<uint64, float> RestEdgeCreaseDegMap;
+			TMap<uint64, float> RestEdgeLenMap;
+			if (bHasLiveVsRestBaseline)
+			{
+				TMap<uint64, TArray<FVector3f, TInlineAllocator<2>>> RestEdgeNorms;
+				for (int32 i = 0; i + 2 < EvalIdx.Num(); i += 3)
+				{
+					const uint32 i0 = EvalIdx[i], i1 = EvalIdx[i + 1], i2 = EvalIdx[i + 2];
+					if (i0 >= static_cast<uint32>(NumEvalV) || i1 >= static_cast<uint32>(NumEvalV) || i2 >= static_cast<uint32>(NumEvalV)) continue;
+					if (CombinedIsInnerWall[i0] || CombinedIsInnerWall[i1] || CombinedIsInnerWall[i2]) continue;
+					const int32 C0 = Canon[i0], C1 = Canon[i1], C2 = Canon[i2];
+					if (C0 == INDEX_NONE || C1 == INDEX_NONE || C2 == INDEX_NONE) continue;
+					const FVector3f& RP0 = CombinedRestPos[i0], &RP1 = CombinedRestPos[i1], &RP2 = CombinedRestPos[i2];
+					const FVector3f RTriN = FVector3f::CrossProduct(RP2 - RP0, RP1 - RP0).GetSafeNormal();
+					if (RTriN.IsNearlyZero() || RTriN.ContainsNaN()) continue;
+					const int32 Pairs[3][2] = { { C0, C1 }, { C1, C2 }, { C2, C0 } };
+					const float Lens[3] = { FVector3f::Dist(RP0, RP1), FVector3f::Dist(RP1, RP2), FVector3f::Dist(RP2, RP0) };
+					for (int32 p = 0; p < 3; ++p)
+					{
+						if (Pairs[p][0] == Pairs[p][1]) continue;
+						const uint64 EK = MakeEdgeKey(Pairs[p][0], Pairs[p][1]);
+						RestEdgeLenMap.FindOrAdd(EK, Lens[p]);
+						auto& RNs = RestEdgeNorms.FindOrAdd(EK);
+						for (const FVector3f& PrevRN : RNs)
+						{
+							const float RDeg = FMath::RadiansToDegrees(FMath::Acos(FMath::Clamp(FVector3f::DotProduct(PrevRN, RTriN), -1.0f, 1.0f)));
+							float& MaxRD = RestEdgeCreaseDegMap.FindOrAdd(EK, 0.0f);
+							MaxRD = FMath::Max(MaxRD, RDeg);
+						}
+						if (RNs.Num() < 4) RNs.Add(RTriN);
+					}
+				}
+			}
+
+			TArray<FVector, TInlineAllocator<2>> LoweredAxillaPocketsCS;
+			if (bHasLiveVsRestBaseline && EvalPoseCS.Num() == NumBones)
+			{
+				const int32 RawCount = FMath::Min(RefSkel.GetRawBoneNum(), NumBones);
+				for (int32 b = 0; b < RawCount; ++b)
+				{
+					const FName BName = RefSkel.GetBoneName(b);
+					if (IsHelperBone(BName)) continue;
+					const TArray<FString> BToks = TokenizeBoneName(BName);
+					if (!HasAnyToken(BToks, { TEXT("upperarm") })) continue;
+					int32 ElbowIdx = INDEX_NONE;
+					for (int32 cb = b + 1; cb < RawCount; ++cb)
+					{
+						if (RefSkel.GetParentIndex(cb) == b && !IsHelperBone(RefSkel.GetBoneName(cb)))
+						{
+							ElbowIdx = cb;
+							break;
+						}
+					}
+					if (ElbowIdx != INDEX_NONE)
+					{
+						const FVector ArmDir = (EvalPoseCS[ElbowIdx].GetLocation() - EvalPoseCS[b].GetLocation()).GetSafeNormal();
+						if (FVector::DotProduct(ArmDir, -CharUp) >= 0.45)
+						{
+							// Armpit crease pocket sits ~3.5 cm below the shoulder socket along the lowered arm
+							LoweredAxillaPocketsCS.Add(EvalPoseCS[b].GetLocation() - CharUp * 3.5);
+						}
+					}
+				}
+			}
+			const double HipHorizonZ = (PelvisIdx != INDEX_NONE && EvalPoseCS.IsValidIndex(PelvisIdx))
+				? FVector::DotProduct(EvalPoseCS[PelvisIdx].GetLocation(), CharUp)
+				: (CombinedBounds.IsValid ? FVector::DotProduct(CombinedBounds.GetCenter(), CharUp) : 90.0);
+
 			TMap<uint64, TArray<FVector3f, TInlineAllocator<2>>> EdgeTriNormals;
 			TMap<uint64, FVector3f> EdgeMidpoint;
+			TMap<uint64, FVector3f> EdgeAxisDir;
+			TMap<uint64, float> EdgeLiveLenMap;
 			TSet<uint64> DynamicEdges;
 			TSet<uint64> DynamicEdgesLackingSelfCollision;
 
@@ -2374,12 +2798,16 @@ namespace ADO_NS
 					: (Report.bReflectedChaosConfig && !Report.bReflectedUseSelfCollisions);
 				const int32 Pairs[3][2] = { { C0, C1 }, { C1, C2 }, { C2, C0 } };
 				const FVector3f Mids[3] = { 0.5f * (P0 + P1), 0.5f * (P1 + P2), 0.5f * (P2 + P0) };
+				const FVector3f Dirs[3] = { (P1 - P0).GetSafeNormal(), (P2 - P1).GetSafeNormal(), (P0 - P2).GetSafeNormal() };
+				const float LiveLens[3] = { FVector3f::Dist(P0, P1), FVector3f::Dist(P1, P2), FVector3f::Dist(P2, P0) };
 				for (int32 p = 0; p < 3; ++p)
 				{
 					if (Pairs[p][0] == Pairs[p][1]) continue;
 					const uint64 EK = MakeEdgeKey(Pairs[p][0], Pairs[p][1]);
 					EdgeTriNormals.FindOrAdd(EK).Add(TriN);
 					EdgeMidpoint.FindOrAdd(EK) = Mids[p];
+					EdgeAxisDir.FindOrAdd(EK) = Dirs[p];
+					EdgeLiveLenMap.FindOrAdd(EK, LiveLens[p]);
 					if (bAnyDyn)
 					{
 						DynamicEdges.Add(EK);
@@ -2389,11 +2817,61 @@ namespace ADO_NS
 			}
 
 			FVector WorstFoldPos = FVector::ZeroVector;
+			const FVector3f CharUpF32(CharUp);
 			for (const auto& EKV : EdgeTriNormals)
 			{
 				if (!DynamicEdges.Contains(EKV.Key)) continue;
 				const auto& Ns = EKV.Value;
 				if (Ns.Num() < 2) continue;
+
+				if (bHasLiveVsRestBaseline)
+				{
+					const float RestDeg = RestEdgeCreaseDegMap.FindRef(EKV.Key);
+					if (RestDeg >= 145.0f) continue; // Authored turn-back fold rim
+
+					const FVector3f* MP = EdgeMidpoint.Find(EKV.Key);
+					if (MP)
+					{
+						const FVector MidD(*MP);
+						bool bInLoweredAxillaPocket = false;
+						for (const FVector& AxPt : LoweredAxillaPocketsCS)
+						{
+							if (FVector::DistSquared(MidD, AxPt) <= FMath::Square(8.5))
+							{
+								bInLoweredAxillaPocket = true;
+								break;
+							}
+						}
+						if (bInLoweredAxillaPocket) continue;
+
+						// Distinguish natural upright vertical lower-skirt drapery pleats (self-collision enabled, vertical meridian
+						// fold axis, upright non-inverted triangle normals, uncollapsed edge length) from horizontal rolled-hem S-curls,
+						// self-collision-disabled folds, or crushed triangle gashes!
+						if (!DynamicEdgesLackingSelfCollision.Contains(EKV.Key) &&
+							FVector::DotProduct(MidD, CharUp) < HipHorizonZ - 4.0)
+						{
+							const FVector3f EdgeDir = EdgeAxisDir.FindRef(EKV.Key);
+							const float RestLen = RestEdgeLenMap.FindRef(EKV.Key);
+							const float LiveLen = EdgeLiveLenMap.FindRef(EKV.Key);
+							const bool bVerticalMeridianFold = (FMath::Abs(FVector3f::DotProduct(EdgeDir, CharUpF32)) >= 0.68f);
+							const bool bUncollapsedEdge = (RestLen <= 1.0e-4f || (LiveLen >= 0.45f * RestLen && LiveLen <= 1.85f * RestLen));
+							bool bAllFacesUpright = true;
+							for (int32 ni = 0; ni < FMath::Min(Ns.Num(), 4); ++ni)
+							{
+								if (FMath::Abs(FVector3f::DotProduct(Ns[ni], CharUpF32)) >= 0.50f)
+								{
+									bAllFacesUpright = false;
+									break;
+								}
+							}
+							if (bVerticalMeridianFold && bUncollapsedEdge && bAllFacesUpright)
+							{
+								continue;
+							}
+						}
+					}
+				}
+
 				float WorstEdgeDeg = 0.0f;
 				const int32 MaxPair = FMath::Min(Ns.Num(), 16);
 				for (int32 a = 0; a < MaxPair; ++a)
@@ -2402,6 +2880,14 @@ namespace ADO_NS
 					{
 						const float Dot = FMath::Clamp(FVector3f::DotProduct(Ns[a], Ns[b]), -1.0f, 1.0f);
 						WorstEdgeDeg = FMath::Max(WorstEdgeDeg, FMath::RadiansToDegrees(FMath::Acos(Dot)));
+					}
+				}
+				if (bHasLiveVsRestBaseline)
+				{
+					const float RestDeg = RestEdgeCreaseDegMap.FindRef(EKV.Key);
+					if (RestDeg >= 95.0f && WorstEdgeDeg < RestDeg + 25.0f)
+					{
+						continue;
 					}
 				}
 				if (WorstEdgeDeg > Report.WorstSelfFoldCreaseDeg)
@@ -3394,6 +3880,8 @@ namespace ADO_NS
 						// Check vertices inside the inter-thigh corridor (strictly between thigh axes)
 						const double CorridorLo = FMath::Min(XL, XR) + 2.0;
 						const double CorridorHi = FMath::Max(XL, XR) - 2.0;
+						const double AxisFrontY_R = FVector::DotProduct(AxisR - MidOrigin, SuctionFwd);
+						const double AxisFrontY_L = FVector::DotProduct(AxisL - MidOrigin, SuctionFwd);
 						for (const int32 v : SlabVerts)
 						{
 							const FVector P(EvalPos[v]);
@@ -3406,15 +3894,24 @@ namespace ADO_NS
 							const double Y = FVector::DotProduct(P - MidOrigin, SuctionFwd);
 							const double Z = FVector::DotProduct(P, SuctionUp);
 
-							// Anterior suction = cloth pulled behind the anterior thigh-to-thigh chord; Posterior = pulled ahead of back chord
+							// During walking strides, smoothly attenuate diagonal stride-curtain chords sitting in front of / behind
+							// the thigh-bone axis chord scaled by local thigh anterior/posterior radius (zero discontinuous cliff).
+							const double AxisBoneChordY = FMath::Lerp(AxisFrontY_R, AxisFrontY_L, T);
+							const double LocalAntRadCm = FMath::Lerp(FMath::Max(FrontR - AxisFrontY_R, 1.0), FMath::Max(FrontL - AxisFrontY_L, 1.0), T);
+							const double LocalPostRadCm = FMath::Lerp(FMath::Max(AxisFrontY_R - BackR, 1.0), FMath::Max(AxisFrontY_L - BackL, 1.0), T);
+							const double StrideBridgeAlpha = FMath::SmoothStep(6.0, 14.0, SagittalSplitCm);
 							double SuctionMm = 0.0;
 							if (Y >= MidChordY)
 							{
-								SuctionMm = FMath::Max(ChordFrontY - Y, 0.0) * 10.0;
+								const double CurtainAlpha = StrideBridgeAlpha *
+									FMath::SmoothStep(0.30 * LocalAntRadCm, 0.70 * LocalAntRadCm, Y - AxisBoneChordY);
+								SuctionMm = FMath::Max(ChordFrontY - Y, 0.0) * 10.0 * (1.0 - CurtainAlpha);
 							}
 							else
 							{
-								SuctionMm = FMath::Max(Y - ChordBackY, 0.0) * 10.0;
+								const double CurtainAlpha = StrideBridgeAlpha *
+									FMath::SmoothStep(0.30 * LocalPostRadCm, 0.70 * LocalPostRadCm, AxisBoneChordY - Y);
+								SuctionMm = FMath::Max(Y - ChordBackY, 0.0) * 10.0 * (1.0 - CurtainAlpha);
 							}
 							if (SuctionMm > Report.WorstInterThighSuctionMm)
 							{
@@ -3487,6 +3984,14 @@ namespace ADO_NS
 		if (Report.DynamicVertexCount > 6000 && Report.SimToRenderVertexRatio > 0.85f)
 		{
 			Report.FailureCodes.AddUnique(TEXT("CLOTH_UNPROXIED_HIGH_POLY_SIM_MESH"));
+		}
+		if (Report.ExpStiffnessDeadZoneConstraintCount > 0)
+		{
+			Report.FailureCodes.AddUnique(TEXT("CLOTH_EXP_STIFFNESS_DEAD_ZONE"));
+		}
+		if (Report.SwayContaminatedBoneWeightVertCount >= 4)
+		{
+			Report.FailureCodes.AddUnique(TEXT("CLOTH_ANIM_DRIVE_BONE_SWAY_CONTAMINATION"));
 		}
 		if (Report.bReflectedChaosConfig && SelfFoldGashEdgesWithoutSelfCollision >= 4 && Report.DynamicVertexCount >= 200)
 		{
@@ -3639,6 +4144,16 @@ namespace ADO_NS
 		Root->SetNumberField(TEXT("maxPostBindRestDriftMm"), Report.MaxPostBindRestDriftMm);
 		Root->SetNumberField(TEXT("invertedMappingNormalVertexCount"), Report.InvertedMappingNormalVertexCount);
 		Root->SetNumberField(TEXT("zeroSlackDynamicTissueVertCount"), Report.ZeroSlackDynamicTissueVertCount);
+		Root->SetNumberField(TEXT("reflectedCollisionThicknessCm"), Report.ReflectedCollisionThicknessCm);
+		Root->SetNumberField(TEXT("reflectedEffectiveEdgeStiffnessMin"), Report.ReflectedEffectiveEdgeStiffnessMin);
+		Root->SetNumberField(TEXT("reflectedEffectiveAreaStiffnessMin"), Report.ReflectedEffectiveAreaStiffnessMin);
+		Root->SetNumberField(TEXT("reflectedEffectiveTetherStiffnessMin"), Report.ReflectedEffectiveTetherStiffnessMin);
+		Root->SetNumberField(TEXT("reflectedEffectiveAnimDriveStiffnessMax"), Report.ReflectedEffectiveAnimDriveStiffnessMax);
+		Root->SetNumberField(TEXT("expStiffnessDeadZoneConstraintCount"), Report.ExpStiffnessDeadZoneConstraintCount);
+		Root->SetNumberField(TEXT("swayContaminatedBoneWeightVertCount"), Report.SwayContaminatedBoneWeightVertCount);
+		Root->SetNumberField(TEXT("maxSwayContaminantBoneWeight"), Report.MaxSwayContaminantBoneWeight);
+		Root->SetNumberField(TEXT("inducedAnimDriveSwayMm"), Report.InducedAnimDriveSwayMm);
+		Root->SetStringField(TEXT("worstSwayContaminantBoneName"), Report.WorstSwayContaminantBoneName);
 		Root->SetNumberField(TEXT("worstSelfFoldCreaseDeg"), Report.WorstSelfFoldCreaseDeg);
 		Root->SetNumberField(TEXT("selfFoldGashEdgeCount"), Report.SelfFoldGashEdgeCount);
 		Root->SetBoolField(TEXT("measuredSubClothSlip"), Report.bMeasuredSubClothSlip);

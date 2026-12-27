@@ -111,11 +111,12 @@ namespace ADO_NS
 		float NecklineWidthDriftRatio = 0.0f;
 		int32 NecklineCrossoverCount = 0;
 
-		/** Lower hem metrics (localized snag arch mm above median hem Z, total hem height drop mm, and S-fold / back-roll curl deg). */
+		/** Lower hem metrics (localized snag arch mm above median/stride-plane hem Z, total hem height drop mm, S-fold / back-roll curl deg, and detached sleeve-band exclusion count). */
 		bool bDetectedHemLoop = false;
 		float HemLocalizedSnagArchMm = 0.0f;
 		float HemTotalLevelDropMm = 0.0f;
 		float HemMaxBackRollCurlDeg = 0.0f;
+		int32 DetachedLimbContourExcludedBandCount = 0;
 
 		/** Asymmetric one-sided lateral wing/spike outlier (mm) on |LeftExtent(Z) - RightExtent(Z)| relative to smooth bilateral pose trend, plus 1D rim sawtooth/V-notch jaggedness (mm). */
 		float MaxBilateralWingOutlierMm = 0.0f;

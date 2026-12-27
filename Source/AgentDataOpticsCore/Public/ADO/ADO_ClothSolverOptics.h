@@ -66,7 +66,7 @@ namespace ADO_NS
 		bool bReadLiveClothSimData = false;
 		FString TargetName;
 		FString UnderlyingBodyName;
-		/** Primary failure code (or NONE): CLOTH_SOLVER_INVALID_TARGET, CLOTH_SOLVER_NO_CLOTH_DATA, CLOTH_SOLVER_UNREADABLE_ANIMATION, CLOTH_CAUSTIC_MESH_TO_MESH_BARYCENTRICS, CLOTH_MAPPING_INVERTED_SIM_NORMAL_SIGN, CLOTH_POST_BIND_REST_TO_PROXY_DRIFT, CLOTH_MAPPING_UNWELDED_SEAM_TEAR_RISK, CLOTH_MAPPING_ISOLATED_STATIC_PIN_PUCKER, CLOTH_MAPPING_ABRUPT_KINEMATIC_TRANSITION_CLIFF, CLOTH_HIDDEN_COMPONENT_SIMULATING_LEAK, CLOTH_UNPROXIED_HIGH_POLY_SIM_MESH, CLOTH_SELF_COLLISION_DISABLED_ON_FREE_SKIRT, CLOTH_TETHER_ANCHORED_TO_LIMB, CLOTH_DOUBLE_WALL_PIN_DESYNC, CLOTH_ZERO_SLACK_OVER_DYNAMIC_TISSUE, CLOTH_SELF_FOLD_GASH_OR_HEM_CURL, CLOTH_SUBCLOTH_SLIP_GLUED, CLOTH_STRIDE_INTER_THIGH_SUCTION. */
+		/** Primary failure code (or NONE): CLOTH_SOLVER_INVALID_TARGET, CLOTH_SOLVER_NO_CLOTH_DATA, CLOTH_SOLVER_UNREADABLE_ANIMATION, CLOTH_CAUSTIC_MESH_TO_MESH_BARYCENTRICS, CLOTH_MAPPING_INVERTED_SIM_NORMAL_SIGN, CLOTH_POST_BIND_REST_TO_PROXY_DRIFT, CLOTH_MAPPING_UNWELDED_SEAM_TEAR_RISK, CLOTH_MAPPING_ISOLATED_STATIC_PIN_PUCKER, CLOTH_MAPPING_ABRUPT_KINEMATIC_TRANSITION_CLIFF, CLOTH_HIDDEN_COMPONENT_SIMULATING_LEAK, CLOTH_UNPROXIED_HIGH_POLY_SIM_MESH, CLOTH_EXP_STIFFNESS_DEAD_ZONE, CLOTH_ANIM_DRIVE_BONE_SWAY_CONTAMINATION, CLOTH_SELF_COLLISION_DISABLED_ON_FREE_SKIRT, CLOTH_TETHER_ANCHORED_TO_LIMB, CLOTH_DOUBLE_WALL_PIN_DESYNC, CLOTH_ZERO_SLACK_OVER_DYNAMIC_TISSUE, CLOTH_SELF_FOLD_GASH_OR_HEM_CURL, CLOTH_SUBCLOTH_SLIP_GLUED, CLOTH_STRIDE_INTER_THIGH_SUCTION. */
 		FString FailureCode = TEXT("NONE");
 		TArray<FString> FailureCodes;
 
@@ -103,6 +103,19 @@ namespace ADO_NS
 		float SimToRenderVertexRatio = 0.0f;
 		bool bHiddenComponentSimulatingLeak = false;
 		int32 ZeroSlackDynamicTissueVertCount = 0;
+
+		/** UE 5.9 Chaos::Softs::FPBDStiffness (1000^x - 1)/999 effective exponential stiffness audit (catches linear-assumed 0.03..0.35 values collapsing to <1% rubber/dead springs). */
+		float ReflectedEffectiveEdgeStiffnessMin = -1.0f;
+		float ReflectedEffectiveAreaStiffnessMin = -1.0f;
+		float ReflectedEffectiveTetherStiffnessMin = -1.0f;
+		float ReflectedEffectiveAnimDriveStiffnessMax = -1.0f;
+		int32 ExpStiffnessDeadZoneConstraintCount = 0;
+
+		/** PhysicalMeshData.BoneData soft-body (pp_*, breast, glute, flesh) & pectoral/clavicle RBF helper contamination on dynamic torso particles (drives lateral AnimationPositions sway). */
+		int32 SwayContaminatedBoneWeightVertCount = 0;
+		float MaxSwayContaminantBoneWeight = 0.0f;
+		float InducedAnimDriveSwayMm = 0.0f;
+		FString WorstSwayContaminantBoneName;
 
 		/** FMeshToMeshVertData (ClothMappingDataLODs) render-to-sim deformer mapping integrity audit. */
 		int32 AuditedMappedRenderVertexCount = 0;

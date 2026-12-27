@@ -985,6 +985,89 @@ def run_suite() -> None:
                 f"drape(hw={drape_rep.used_hardware_rhi}) morph(seg={morph_rep.horizontal_loop_segment_count}) skin(hw={skin_rep.used_hardware_rhi}) bg(hw={bg_rep.used_hardware_rhi}) anim(neck={anim_rep.neck_segment_length_ratio:.2f}) intra(coreV={intra_rep.core_body_vertex_count},bleed={intra_rep.double_wall_bleed_vertex_count}) pie(actors={pie_rep.inspected_actor_count}) pngs={sum(_png_ok(wp) for wp in w3_pngs)}/6",
             )
 
+            # 20. Wave 4 Standalone Lenses & Python Reflection Live GPU Test (ClothMorphTransient, StrideRatchet & Wave 4 struct fields)
+            p_w4_ratchet_384 = out_dir / "19a_wave4_stride_ratchet_384.png"
+            p_w4_ratchet_256 = out_dir / "19b_wave4_stride_ratchet_256.png"
+
+            morph_cloth_null = ado.run_morph_expansion_cloth_transient_optics(None, None)
+            morph_cloth_nocloth = ado.run_morph_expansion_cloth_transient_optics(sil_comp, w3_garment_comp)
+
+            ratchet_null = ado.run_multi_stride_garment_ratchet_optics(None, None, None)
+            ratchet_ok = True
+            ratchet_detail = "walk_anim_missing"
+            if tpp_walk is not None:
+                ratchet_rep_384 = ado.run_multi_stride_garment_ratchet_optics(
+                    sil_comp,
+                    w3_garment_comp,
+                    tpp_walk,
+                    0,
+                    0.15,
+                    1.60,
+                    120.0,
+                    6,
+                    0.0,
+                    45.0,
+                    18.0,
+                    0.62,
+                    0.68,
+                    True,
+                    p_w4_ratchet_384.as_posix(),
+                    384,
+                )
+                ratchet_rep_256 = ado.run_multi_stride_garment_ratchet_optics(
+                    sil_comp,
+                    w3_garment_comp,
+                    tpp_walk,
+                    0,
+                    0.15,
+                    1.20,
+                    120.0,
+                    5,
+                    0.0,
+                    45.0,
+                    18.0,
+                    0.62,
+                    0.68,
+                    True,
+                    p_w4_ratchet_256.as_posix(),
+                    256,
+                )
+                for rp in (p_w4_ratchet_384, p_w4_ratchet_256):
+                    if _png_ok(rp):
+                        generated_pngs.append(str(rp))
+                ratchet_ok = (
+                    bool(ratchet_rep_384.used_hardware_rhi)
+                    and ratchet_rep_384.evaluated_checkpoint_count == 6
+                    and ratchet_rep_384.total_simulated_substeps > 50
+                    and _png_ok(p_w4_ratchet_384)
+                    and _png_ok(p_w4_ratchet_256)
+                )
+                ratchet_detail = (
+                    f"hw={ratchet_rep_384.used_hardware_rhi} ckpt={ratchet_rep_384.evaluated_checkpoint_count} "
+                    f"steps={ratchet_rep_384.total_simulated_substeps} rise={ratchet_rep_384.net_hem_ratchet_rise_mm:.1f}mm "
+                    f"bell={ratchet_rep_384.min_late_bell_width_retention_ratio:.2f}"
+                )
+
+            w4_fields_ok = (
+                hasattr(cs_no_cloth, "reflected_effective_edge_stiffness_min")
+                and hasattr(cs_no_cloth, "exp_stiffness_dead_zone_constraint_count")
+                and hasattr(cs_no_cloth, "sway_contaminated_bone_weight_vert_count")
+                and hasattr(sil_rep, "detached_limb_contour_excluded_band_count")
+            )
+
+            record(
+                "20_wave4_cloth_morph_and_stride_ratchet_live_gpu",
+                (not bool(morph_cloth_null.passed))
+                and morph_cloth_null.failure_code == "CLOTH_MORPH_INVALID_INPUT"
+                and (not bool(morph_cloth_nocloth.passed))
+                and morph_cloth_nocloth.failure_code == "CLOTH_MORPH_NO_CLOTH_DATA"
+                and (not bool(ratchet_null.passed))
+                and ratchet_null.failure_code == "STRIDE_RATCHET_INVALID_INPUT"
+                and ratchet_ok
+                and w4_fields_ok,
+                f"morphNull={morph_cloth_null.failure_code} morphNoCloth={morph_cloth_nocloth.failure_code} ratchet({ratchet_detail}) w4Fields={w4_fields_ok}",
+            )
+
     except Exception as exc:
         record("unhandled_exception", False, f"{type(exc).__name__}: {exc}\n{traceback.format_exc()}")
     finally:
