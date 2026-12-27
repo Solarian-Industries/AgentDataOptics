@@ -678,19 +678,22 @@ namespace ADO_NS
 		};
 
 		// 27-neighbor welded base-mesh surface geodesic graph used to distinguish local morphed overhangs/folds that
-		// swept across an outside particle's ray from separate limbs (arms, hands, opposite legs) across open air.
+		// swept across an outside particle's ray from separate limbs or opposing valley walls (arms, sleeves, opposite legs).
 		struct FBaseSurfaceGeodesicGraph
 		{
 			TArray<FVector> CanonPos;
+			TArray<FVector> CanonNormal;
 			TArray<int32> VertToCanon;
 			TArray<TArray<TPair<int32, float>, TInlineAllocator<8>>> Adj;
 
-			void Build(const TArray<FVector3f>& BasePositions, const TArray<uint32>& BaseIndices)
+			void Build(const TArray<FVector3f>& BasePositions, const TArray<FVector3f>& BaseNormals, const TArray<uint32>& BaseIndices)
 			{
 				CanonPos.Reset();
+				CanonNormal.Reset();
 				VertToCanon.Init(INDEX_NONE, BasePositions.Num());
 				Adj.Reset();
 				if (BasePositions.Num() == 0 || BaseIndices.Num() < 3) return;
+				const bool bHasNormals = (BaseNormals.Num() == BasePositions.Num());
 
 				constexpr double CellCm = 0.15;
 				constexpr double InvCell = 1.0 / CellCm;
@@ -735,8 +738,17 @@ namespace ADO_NS
 					if (Found == INDEX_NONE)
 					{
 						Found = CanonPos.Add(P);
+						CanonNormal.Add(FVector::ZeroVector);
 						Adj.AddDefaulted();
 						WeldBuckets.FindOrAdd(C).Add(Found);
+					}
+					if (bHasNormals)
+					{
+						const FVector VN(BaseNormals[VIdx]);
+						if (!VN.ContainsNaN())
+						{
+							CanonNormal[Found] += VN;
+						}
 					}
 					VertToCanon[VIdx] = Found;
 					return Found;
@@ -770,11 +782,16 @@ namespace ADO_NS
 						AddUndirectedEdge(C2, C0);
 					}
 				}
+				for (FVector& CN : CanonNormal)
+				{
+					CN = CN.GetSafeNormal();
+				}
 			}
 
 			bool IsGeodesicallyLocal(
 				int32 AnchorV0, int32 AnchorV1, int32 AnchorV2, const FVector& AnchorPt,
-				int32 TargetV0, int32 TargetV1, int32 TargetV2, const FVector& TargetBasePt) const
+				int32 TargetV0, int32 TargetV1, int32 TargetV2, const FVector& TargetBasePt,
+				const FVector& RayOutDir) const
 			{
 				if (!VertToCanon.IsValidIndex(AnchorV0) || !VertToCanon.IsValidIndex(AnchorV1) || !VertToCanon.IsValidIndex(AnchorV2) ||
 					!VertToCanon.IsValidIndex(TargetV0) || !VertToCanon.IsValidIndex(TargetV1) || !VertToCanon.IsValidIndex(TargetV2))
@@ -848,6 +865,13 @@ namespace ADO_NS
 
 					for (const TPair<int32, float>& Edge : Adj[Cur.Vert])
 					{
+						// Refuse to walk across opposing-hemisphere valley walls (e.g. medial inner sleeve <-> lateral chest across axilla,
+						// or inner left thigh <-> inner right thigh across groin) where base outward normals oppose RayOutDir.
+						if (CanonNormal.IsValidIndex(Edge.Key) && !CanonNormal[Edge.Key].IsNearlyZero() &&
+							FVector::DotProduct(CanonNormal[Edge.Key], RayOutDir) < -0.25)
+						{
+							continue;
+						}
 						const float NextD = Cur.Dist + Edge.Value;
 						if (NextD > MaxGeodesicCm) continue;
 						if (const float* Existing = BestDist.Find(Edge.Key))
@@ -2251,7 +2275,7 @@ namespace ADO_NS
 		FBaseSurfaceGeodesicGraph BaseGeodesicGraph;
 		if (BaseBody.Positions.Num() == TargetBody.Positions.Num())
 		{
-			BaseGeodesicGraph.Build(BaseBody.Positions, BaseBody.Indices);
+			BaseGeodesicGraph.Build(BaseBody.Positions, BaseBody.Normals, BaseBody.Indices);
 		}
 
 		// Measure peak outward skin expansion across valid body vertices
@@ -2486,15 +2510,17 @@ namespace ADO_NS
 				int32 BaseAnchorGridTriIdx = BaseClosestTriIdx;
 				FVector BaseAnchorPt = BaseCP;
 				double BaseOpenAirBarrierS = DBL_MAX;
+				bool bHitBaseRay = false;
+				int32 BaseRayTriIdx = INDEX_NONE;
+				FVector BaseRayPt = FVector::ZeroVector;
 				{
 					double BaseRayProj = -DBL_MAX;
-					FVector BaseRayPt = FVector::ZeroVector;
-					int32 BaseRayTriIdx = INDEX_NONE;
 					if (BaseBodyGrid.TraceOutwardSurfaceAlongRay(
 						BaseBody.Positions, ParticleOrigin, OutDir, SharedMaxBackCm, kOrderInvariantMaxFwdRayCm, BaseRayProj, BaseRayPt,
 						kShellSeamAirBarrierCm, /*bStopAtForwardOpenAirBarrier=*/true, /*bPreferNearestPositive=*/false,
 						nullptr, nullptr, nullptr, &BaseRayTriIdx, nullptr, &BaseOpenAirBarrierS))
 					{
+						bHitBaseRay = true;
 						BaseSkinProjCm = BaseRayProj;
 						if (!bFoundClosestBase && BaseRayTriIdx != INDEX_NONE)
 						{
@@ -2532,13 +2558,34 @@ namespace ADO_NS
 						{
 							return false;
 						}
+						// Reject opposing valley walls (e.g. medial inner-sleeve ray entering the lateral wall of an expanding breast across
+						// the armpit) whose pre-morph BaseBody triangle normal ALREADY opposed OutDir before any overhang fold formed.
+						const auto& ETri = TargetBodyGrid.Tris[TargetGridTriIdx];
+						if (BaseBody.Positions.IsValidIndex(ETri.I0) && BaseBody.Positions.IsValidIndex(ETri.I1) && BaseBody.Positions.IsValidIndex(ETri.I2))
+						{
+							FVector BaseTriN = FVector::CrossProduct(
+								FVector(BaseBody.Positions[ETri.I2]) - FVector(BaseBody.Positions[ETri.I0]),
+								FVector(BaseBody.Positions[ETri.I1]) - FVector(BaseBody.Positions[ETri.I0])).GetSafeNormal();
+							if (!BaseTriN.IsNearlyZero() && BaseBody.Normals.Num() == BaseBody.Positions.Num())
+							{
+								const FVector AvgBaseVN = FVector(BaseBody.Normals[ETri.I0] + BaseBody.Normals[ETri.I1] + BaseBody.Normals[ETri.I2]);
+								if (!AvgBaseVN.IsNearlyZero() && FVector::DotProduct(BaseTriN, AvgBaseVN) < 0.0)
+								{
+									BaseTriN = -BaseTriN;
+								}
+							}
+							if (!BaseTriN.IsNearlyZero() && FVector::DotProduct(BaseTriN, OutDir) < -0.15)
+							{
+								return false;
+							}
+						}
 					}
 
 					const auto& ATri = BaseBodyGrid.Tris[BaseAnchorGridTriIdx];
 					const auto& TTri = TargetBodyGrid.Tris[TargetGridTriIdx];
 					return BaseGeodesicGraph.IsGeodesicallyLocal(
 						ATri.I0, ATri.I1, ATri.I2, BaseAnchorPt,
-						TTri.I0, TTri.I1, TTri.I2, CandBasePt);
+						TTri.I0, TTri.I1, TTri.I2, CandBasePt, OutDir);
 				};
 				TFunctionRef<bool(int32, double, const FVector&, bool)> ArrivedOverhangRef(ArrivedOverhangLambda);
 
@@ -2546,10 +2593,11 @@ namespace ADO_NS
 				FVector RayHitPt = FVector::ZeroVector;
 				FVector HitBasePt = FVector::ZeroVector;
 				bool bHasHitBasePt = false;
+				int32 TargetHitTriIdx = INDEX_NONE;
 				const bool bHitExpandedSkin = TargetBodyGrid.TraceOutwardSurfaceAlongRay(
 					TargetBody.Positions, ParticleOrigin, OutDir, SharedMaxBackCm, kOrderInvariantMaxFwdRayCm, ExpandedSkinProjCm, RayHitPt,
 					kShellSeamAirBarrierCm, /*bStopAtForwardOpenAirBarrier=*/true, /*bPreferNearestPositive=*/false,
-					MatchedBasePosPtr, &HitBasePt, &bHasHitBasePt, nullptr,
+					MatchedBasePosPtr, &HitBasePt, &bHasHitBasePt, &TargetHitTriIdx,
 					bCanCheckArrivedOverhangs ? &ArrivedOverhangRef : nullptr);
 
 				if (bHitExpandedSkin && BaseSkinProjCm <= -1.0e5 && bHasHitBasePt)
@@ -2561,7 +2609,31 @@ namespace ADO_NS
 				double ColliderOuterProjCm = -DBL_MAX;
 				EvaluateColliderHorizonAgainstParticle(ExpandedColliders, ParticleOrigin, OutDir, MD, bCenterInv, ColliderOuterProjCm);
 
-				const double SkinDeltaCm = (bHitExpandedSkin && BaseSkinProjCm > -1.0e5)
+				// An unmoved target triangle (< 0.4 mm 3D displacement) can only represent a genuine skin horizon increase when a
+				// closer occluding triangle hit along the identical ray on BaseBody moved/slid away to reveal a geodesically local
+				// outer layer — preventing off-ray BaseCP or cross-feature fallbacks from fabricating expansion on stationary skin.
+				bool bValidSkinHorizonDelta = true;
+				if (bHitExpandedSkin && bHasHitBasePt && FVector::DistSquared(RayHitPt, HitBasePt) < (0.04 * 0.04))
+				{
+					bValidSkinHorizonDelta = false;
+					if (bHitBaseRay && MatchedBasePosPtr != nullptr &&
+						BaseBodyGrid.Tris.IsValidIndex(BaseRayTriIdx) &&
+						TargetBodyGrid.Tris.IsValidIndex(TargetHitTriIdx))
+					{
+						const auto& BTri = BaseBodyGrid.Tris[BaseRayTriIdx];
+						const auto& TTri = TargetBodyGrid.Tris[TargetHitTriIdx];
+						const float MaxBaseOccluderMoveSq = FMath::Max3(
+							FVector3f::DistSquared(TargetBody.Positions[BTri.I0], BaseBody.Positions[BTri.I0]),
+							FVector3f::DistSquared(TargetBody.Positions[BTri.I1], BaseBody.Positions[BTri.I1]),
+							FVector3f::DistSquared(TargetBody.Positions[BTri.I2], BaseBody.Positions[BTri.I2]));
+						if (MaxBaseOccluderMoveSq >= (0.04f * 0.04f) &&
+							BaseGeodesicGraph.IsGeodesicallyLocal(BTri.I0, BTri.I1, BTri.I2, BaseRayPt, TTri.I0, TTri.I1, TTri.I2, HitBasePt, OutDir))
+						{
+							bValidSkinHorizonDelta = true;
+						}
+					}
+				}
+				const double SkinDeltaCm = (bHitExpandedSkin && bValidSkinHorizonDelta && BaseSkinProjCm > -1.0e5)
 					? (ExpandedSkinProjCm - BaseSkinProjCm)
 					: 0.0;
 				const bool bInExpandingRegion =

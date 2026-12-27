@@ -1389,6 +1389,88 @@ bool FAgentDataOpticsWave4LensesTest::RunTest(const FString& Parameters)
 			*OverhangPocketRep.SummaryLog), OverhangPocketRep.bPassed);
 		TestTrue(TEXT("6g Flags CLOTH_MAXDISTANCE_CHOKES_MORPH_EXPANSION"),
 			OverhangPocketRep.FailureCodes.Contains(TEXT("CLOTH_MAXDISTANCE_CHOKES_MORPH_EXPANSION")));
+
+		// 6h: Medial inner-sleeve cloth particles on a connected arm (AnimP around X=18.5..27.5 cm, medial OutDir pointing -X/+Y across
+		//     the armpit into a +9.0 cm BustExtraLarge chest expansion!) must NOT treat the opposing lateral breast wall as a sleeve overhang!
+		UMorphTarget* ConnectedArmBustMT = NewObject<UMorphTarget>(FullBodyArmMesh.Get(), TEXT("ConnectedArmBustXL"));
+		{
+			const FSkeletalMeshLODRenderData& LodRD = FullBodyArmMesh->GetResourceForRendering()->LODRenderData[0];
+			const uint32 NumRV = LodRD.StaticVertexBuffers.PositionVertexBuffer.GetNumVertices();
+			FMorphTargetLODModel& MLod = ConnectedArmBustMT->GetMorphLODModels().AddDefaulted_GetRef();
+			MLod.NumBaseMeshVerts = NumRV;
+			MLod.SectionIndices.Add(0);
+			for (uint32 rv = 0; rv < NumRV; ++rv)
+			{
+				const FVector3f P = LodRD.StaticVertexBuffers.PositionVertexBuffer.VertexPosition(rv);
+				if (P.X < 16.0f && P.Y > 1.0f && P.Z >= 112.0f && P.Z <= 133.5f)
+				{
+					const float Dz = (P.Z - 124.0f) / 5.5f;
+					const float Dx = (P.X - 9.0f) / 4.2f;
+					const float GainY = 9.5f * FMath::Exp(-0.5f * (Dx * Dx + Dz * Dz));
+					if (GainY > 0.02f)
+					{
+						FMorphTargetDelta D;
+						D.SourceIdx = rv;
+						D.PositionDelta = FVector3f(1.2f * (GainY / 9.5f), GainY, 0.0f);
+						D.TangentZDelta = FVector3f::ZeroVector;
+						MLod.Vertices.Add(D);
+					}
+				}
+			}
+			MLod.NumVertices = MLod.Vertices.Num();
+		}
+		SafeRegisterMorphTargetOnBuiltMesh(FullBodyArmMesh.Get(), ConnectedArmBustMT);
+
+		// Build a fitted sleeve cloth mesh around the connected arm (centered at X=23.0, radius 4.5 cm, MaxDistance=2.0 cm)
+		TStrongObjectPtr<USkeletalMesh> FittedArmSleeve = BuildTubeMesh(
+			TEXT("W4_FittedArmSleeve"), Skel.Get(), ClothMat.Get(), 12, 16,
+			[](int32, int32, float ZF, float Ang)
+			{
+				return FVector3f(23.0f + 4.5f * FMath::Cos(Ang), 4.5f * FMath::Sin(Ang), FMath::Lerp(104.0f, 133.0f, ZF));
+			},
+			[&](int32, int32, const FVector3f&)
+			{
+				return UE::AnimationCore::FBoneWeights::Create({ UE::AnimationCore::FBoneWeight(SpineIdx, 1.0f) });
+			});
+		{
+			UClothingAssetCommon* SleeveCA = NewObject<UClothingAssetCommon>(FittedArmSleeve.Get(), TEXT("W4_FittedArmSleeve_CA"), RF_Transient);
+			SleeveCA->UsedBoneNames = { TEXT("spine_03") };
+			SleeveCA->UsedBoneIndices = { SpineIdx };
+			FClothLODDataCommon& SLod = SleeveCA->LodData.AddDefaulted_GetRef();
+			FClothPhysicalMeshData& SPhys = SLod.PhysicalMeshData;
+			constexpr int32 SRings = 12, SSegs = 16;
+			TArray<float> SMaxDist;
+			for (int32 r = 0; r <= SRings; ++r)
+			{
+				const float Z = FMath::Lerp(104.0f, 133.0f, static_cast<float>(r) / SRings);
+				for (int32 s = 0; s < SSegs; ++s)
+				{
+					const float Ang = (2.0f * PI * s) / SSegs;
+					const FVector3f N(FMath::Cos(Ang), FMath::Sin(Ang), 0.0f);
+					SPhys.Vertices.Add(FVector3f(23.0f + 4.5f * N.X, 4.5f * N.Y, Z));
+					SPhys.Normals.Add(N);
+					FClothVertBoneData BD; BD.NumInfluences = 1; BD.BoneIndices[0] = 0; BD.BoneWeights[0] = 1.0f;
+					SPhys.BoneData.Add(BD);
+					SMaxDist.Add(2.0f);
+				}
+			}
+			for (int32 r = 0; r < SRings; ++r)
+			{
+				for (int32 s = 0; s < SSegs; ++s)
+				{
+					const int32 ns = (s + 1) % SSegs;
+					const uint32 A = r * SSegs + s, B = r * SSegs + ns, C = (r + 1) * SSegs + ns, D = (r + 1) * SSegs + s;
+					SPhys.Indices.Append({ A, C, B, A, D, C });
+				}
+			}
+			SPhys.AddWeightMap(EWeightMapTargetCommon::MaxDistance).Values = MoveTemp(SMaxDist);
+			FittedArmSleeve->AddClothingAsset(SleeveCA);
+		}
+		const FADOClothMorphTransientReport SleeveVsBustRep = Sub->RunMorphExpansionClothTransientOptics(
+			FullBodyArmMesh.Get(), FittedArmSleeve.Get(), nullptr, TEXT("ConnectedArmBustXL"));
+		TestTrue(FString::Printf(TEXT("6h Medial sleeve cloth particles do not cross armpit valley onto expanding lateral breast (%s)"),
+			*SleeveVsBustRep.SummaryLog),
+			SleeveVsBustRep.bPassed && SleeveVsBustRep.MaxDistanceSkinChokeVertexCount == 0 && SleeveVsBustRep.ExpandingRegionClothVertexCount == 0);
 	}
 
 	// ============================================================================================================
