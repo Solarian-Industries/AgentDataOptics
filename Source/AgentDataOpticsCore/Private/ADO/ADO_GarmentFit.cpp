@@ -1845,7 +1845,32 @@ namespace ADO_NS
 			}
 			else if (bIsSimTargetChaosCloth)
 			{
-				bWasClothSimAlreadyActiveBeforeCall = ClothWorld->IsGameWorld() || SimTargetComp->IsComponentTickEnabled();
+				// UChaosClothComponent leaves PrimaryComponentTick enabled by default even when idle in Level Editor!
+				// Only treat simulation as already running when IsSimulationEnabled && !IsSimulationSuspended && (GameWorld || bSimulateInEditor).
+				auto ReadZeroArgBoolFn = [](UObject* Obj, const TCHAR* FnName, bool bFallback) -> bool
+				{
+					if (!IsValid(Obj)) return bFallback;
+					if (UFunction* Fn = Obj->GetClass()->FindFunctionByName(FnName))
+					{
+						if (const FBoolProperty* RetP = CastField<FBoolProperty>(Fn->GetReturnProperty()); RetP && Fn->ParmsSize > 0)
+						{
+							TArray<uint8, TInlineAllocator<16>> Parms;
+							Parms.SetNumZeroed(Fn->ParmsSize);
+							Obj->ProcessEvent(Fn, Parms.GetData());
+							return RetP->GetPropertyValue_InContainer(Parms.GetData());
+						}
+					}
+					return bFallback;
+				};
+				const bool bSimEnabled = ReadZeroArgBoolFn(SimTargetComp, TEXT("IsSimulationEnabled"), true);
+				const bool bSimSuspended = ReadZeroArgBoolFn(SimTargetComp, TEXT("IsSimulationSuspended"), false);
+				bool bChaosSimInEditor = false;
+				if (const FBoolProperty* SimEdP = FindFProperty<FBoolProperty>(SimTargetComp->GetClass(), TEXT("bSimulateInEditor")))
+				{
+					bChaosSimInEditor = SimEdP->GetPropertyValue_InContainer(SimTargetComp);
+				}
+				bWasClothSimAlreadyActiveBeforeCall =
+					bSimEnabled && !bSimSuspended && (ClothWorld->IsGameWorld() || bChaosSimInEditor);
 			}
 		}
 

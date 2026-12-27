@@ -2838,20 +2838,8 @@ namespace ADO_NS
 								: FVector::ZeroVector;
 							if (SmoothWeldN.IsNearlyZero() || FVector::DotProduct(SmoothWeldN, CornerN) < 0.35)
 							{
-								if (Info.WeldToVerts.IsValidIndex(W))
-								{
-									for (const FVertexID SiblingV : Info.WeldToVerts[W])
-									{
-										for (const FVertexInstanceID SiblingInst : MD.GetVertexVertexInstanceIDs(SiblingV))
-										{
-											OutStaleOrInvertedInstances->Add(SiblingInst);
-										}
-									}
-								}
-								else
-								{
-									OutStaleOrInvertedInstances->Add(Insts[c]);
-								}
+								// Only mark the specific corrupted vertex instance (do not wipe custom hard-edge / facial normals on healthy sibling instances!).
+								OutStaleOrInvertedInstances->Add(Insts[c]);
 							}
 						}
 					}
@@ -3689,29 +3677,35 @@ namespace ADO_NS
 						}
 					}
 				};
+				auto CollectActorAndAttachedHierarchyGrooms = [&CandidateGroomComps](AActor* RootActor)
+				{
+					if (!IsValid(RootActor)) return;
+					TArray<AActor*> ActorsToScan;
+					ActorsToScan.Add(RootActor);
+					TArray<AActor*> AttachedActors;
+					RootActor->GetAttachedActors(AttachedActors, /*bResetArray=*/true, /*bRecursivelyIncludeAttachedActors=*/true);
+					for (AActor* Att : AttachedActors)
+					{
+						if (IsValid(Att)) ActorsToScan.AddUnique(Att);
+					}
+					for (AActor* Act : ActorsToScan)
+					{
+						TInlineComponentArray<UActorComponent*> ActComps(Act);
+						for (UActorComponent* AC : ActComps)
+						{
+							if (AC && AC->GetClass() && AC->GetClass()->GetName().Contains(TEXT("GroomComponent")))
+							{
+								CandidateGroomComps.AddUnique(AC);
+							}
+						}
+					}
+				};
 				CollectAttachedGroomComps(BodyComponent);
 				CollectAttachedGroomComps(FaceComponent);
-				if (AActor* OwnerAct = FaceComponent->GetOwner())
+				CollectActorAndAttachedHierarchyGrooms(FaceComponent->GetOwner());
+				if (BodyComponent->GetOwner() != FaceComponent->GetOwner())
 				{
-					TInlineComponentArray<UActorComponent*> ActComps(OwnerAct);
-					for (UActorComponent* AC : ActComps)
-					{
-						if (AC && AC->GetClass() && AC->GetClass()->GetName().Contains(TEXT("GroomComponent")))
-						{
-							CandidateGroomComps.AddUnique(AC);
-						}
-					}
-				}
-				if (AActor* BodyOwner = BodyComponent->GetOwner(); BodyOwner && BodyOwner != FaceComponent->GetOwner())
-				{
-					TInlineComponentArray<UActorComponent*> ActComps(BodyOwner);
-					for (UActorComponent* AC : ActComps)
-					{
-						if (AC && AC->GetClass() && AC->GetClass()->GetName().Contains(TEXT("GroomComponent")))
-						{
-							CandidateGroomComps.AddUnique(AC);
-						}
-					}
+					CollectActorAndAttachedHierarchyGrooms(BodyComponent->GetOwner());
 				}
 
 				FGroomBackendHooks GroomHooks;

@@ -19,6 +19,7 @@
 #include "Components/StaticMeshComponent.h"
 #include "ContentStreaming.h"
 #include "DynamicMesh/DynamicMesh3.h"
+#include "DynamicMesh/DynamicMeshAttributeSet.h"
 #include "Engine/Engine.h"
 #include "Engine/SkeletalMesh.h"
 #include "Engine/SkinnedAsset.h"
@@ -1332,7 +1333,6 @@ namespace ADO_NS
 			int32 EndTri = 0;
 		};
 		TArray<FEmittedSectionTriRange> EmittedSectionTriRanges;
-		bool bUsedPerSectionSubRanges = false;
 
 		if (IsMultiSizeIndexContainerCPUAccessible(LODData.MultiSizeIndexContainer))
 		{
@@ -1396,8 +1396,31 @@ namespace ADO_NS
 				}
 				if (bThisReqSubRange)
 				{
-					bUsedPerSectionSubRanges = true;
 					EmittedSectionTriRanges.Add({ Req.SectionIndex, OutStartTri, OutData.Indices.Num() / 3 });
+				}
+				else
+				{
+					// Full buffer unpacked: record every enabled RenderSection sharing this index buffer offset by OutStartTri
+					// (falling back to Req.SectionIndex covering [OutStartTri, OutStartTri + UnpackedTriSpan) for 0-based per-section deformer IBs).
+					const int32 UnpackedTriSpan = (OutData.Indices.Num() / 3) - OutStartTri;
+					bool bAddedAnyForBuffer = false;
+					for (const FSectionReadbackRequest& SibReq : SectionRequests)
+					{
+						if (SibReq.IdxRhiBuffer != Req.IdxRhiBuffer || !LODData.RenderSections.IsValidIndex(SibReq.SectionIndex)) continue;
+						const FSkelMeshRenderSection& Sec = LODData.RenderSections[SibReq.SectionIndex];
+						if (Sec.bDisabled || Sec.NumTriangles == 0) continue;
+						const int32 RelStart = static_cast<int32>(Sec.BaseIndex / 3u);
+						const int32 RelEnd = FMath::Min(RelStart + static_cast<int32>(Sec.NumTriangles), UnpackedTriSpan);
+						if (RelStart < RelEnd)
+						{
+							EmittedSectionTriRanges.Add({ SibReq.SectionIndex, OutStartTri + RelStart, OutStartTri + RelEnd });
+							bAddedAnyForBuffer = true;
+						}
+					}
+					if (!bAddedAnyForBuffer && UnpackedTriSpan > 0 && LODData.RenderSections.IsValidIndex(Req.SectionIndex))
+					{
+						EmittedSectionTriRanges.Add({ Req.SectionIndex, OutStartTri, OutStartTri + UnpackedTriSpan });
+					}
 				}
 			}
 		}
@@ -1434,7 +1457,7 @@ namespace ADO_NS
 				};
 				TBitArray<> TriTwoSided(false, NumTris);
 				bool bAnySingleSided = false;
-				if (bUsedPerSectionSubRanges && EmittedSectionTriRanges.Num() > 0)
+				if (EmittedSectionTriRanges.Num() > 0)
 				{
 					for (const FEmittedSectionTriRange& Range : EmittedSectionTriRanges)
 					{
@@ -1962,29 +1985,37 @@ namespace ADO_NS
 				}
 				OutData.ValidSectionVertexMask[VID] = true;
 			}
+			const UE::Geometry::FDynamicMeshMaterialAttribute* MatIDAttr =
+				(DynMesh->HasAttributes() && DynMesh->Attributes()->HasMaterialID())
+					? DynMesh->Attributes()->GetMaterialID()
+					: nullptr;
+			const int32 NumMats = FMath::Max(DynComp->GetNumMaterials(), 1);
+			TArray<bool, TInlineAllocator<8>> MatSlotTwoSided;
+			MatSlotTwoSided.SetNum(NumMats);
+			for (int32 m = 0; m < NumMats; ++m)
+			{
+				UMaterialInterface* Mat = DynComp->GetMaterial(m);
+				MatSlotTwoSided[m] = (Mat != nullptr && Mat->IsTwoSided());
+			}
+			TBitArray<> TriTwoSided;
+			bool bAnySingle = false;
 			for (int32 TID : DynMesh->TriangleIndicesItr())
 			{
 				const UE::Geometry::FIndex3i Tri = DynMesh->GetTriangle(TID);
 				OutData.Indices.Add(static_cast<uint32>(Tri.A));
 				OutData.Indices.Add(static_cast<uint32>(Tri.B));
 				OutData.Indices.Add(static_cast<uint32>(Tri.C));
+				const int32 MatIdx = MatIDAttr ? FMath::Clamp(MatIDAttr->GetValue(TID), 0, NumMats - 1) : 0;
+				const bool bTriTwo = MatSlotTwoSided[MatIdx];
+				if (!bTriTwo) bAnySingle = true;
+				TriTwoSided.Add(bTriTwo);
 			}
 			FixWindingIfMirrored(OutData.Indices, bCompMirrored);
 			RhiGuardsInternal::SynthesizeSmoothNormalsForMissingVertices(OutData, &HasValidNormal);
+			if (bAnySingle)
 			{
-				const int32 NumMats = FMath::Max(DynComp->GetNumMaterials(), 1);
-				bool bAnySingle = false;
-				bool bAnyTwo = false;
-				for (int32 m = 0; m < NumMats; ++m)
-				{
-					UMaterialInterface* Mat = DynComp->GetMaterial(m);
-					if (Mat && Mat->IsTwoSided()) bAnyTwo = true;
-					else bAnySingle = true;
-				}
-				if (bAnySingle && !bAnyTwo)
-				{
-					OutData.bHasSingleSidedSections = true;
-				}
+				OutData.bHasSingleSidedSections = true;
+				OutData.TriangleTwoSidedMask = MoveTemp(TriTwoSided);
 			}
 			return OutData.WorldPositions.Num() > 0;
 		}
