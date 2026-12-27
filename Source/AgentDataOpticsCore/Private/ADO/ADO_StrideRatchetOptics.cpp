@@ -1557,6 +1557,8 @@ namespace ADO_NS
 					static_cast<double>(FMath::Max(rawP10AboveFloorCm, Report.BaselineHemMeanAboveFloorCm)) + 2.0;
 				const double MaxAuditLegZ = BaselineHemAbsZ + FMath::Min(38.0, (GarmentMaxZ - GarmentMinZ) * 0.48);
 				const FVector PelvisCenter = (LM.PelvisIdx != INDEX_NONE) ? TransformBodyBonePt(LM.PelvisIdx) : FVector::ZeroVector;
+				TArray<float> SectorHemZs;
+				SectorHemZs.Reserve(32);
 
 				for (const int32 bv : LowerLegAndFootBodyVerts)
 				{
@@ -1579,9 +1581,10 @@ namespace ADO_NS
 					if (BodyRad < 1.0) continue;
 					const FVector2D BodyDir2D(BL / BodyRad, BF / BodyRad);
 
-					// Require BZ to sit strictly above this azimuthal sector's own live hem height (+2.0 cm) so bare
-					// ankles/feet beneath a stride-tilted front hem are never misclassified as wall tunneling.
-					double SectorHemMaxZ = -DBL_MAX;
+					// Require BZ to sit strictly above this azimuthal sector's lower-edge hem opening (P20 of live HemVertices
+					// within +-25 deg, +1.5 cm clearance) so bare ankles/feet beneath a stride-tilted front hem are never
+					// misclassified as wall tunneling, without letting the top of the 6 cm HemVertices band suppress real pokes.
+					SectorHemZs.Reset();
 					for (const int32 hv : HemVertices)
 					{
 						if (!LiveGarmentPos.IsValidIndex(hv) || LiveGarmentPos[hv].ContainsNaN()) continue;
@@ -1590,14 +1593,18 @@ namespace ADO_NS
 						const double HF = FVector::DotProduct(HP - PelvisCenter, CharFwd);
 						const double HRad = FMath::Sqrt(HL * HL + HF * HF);
 						if (HRad < 0.5) continue;
-						if ((HL * BodyDir2D.X + HF * BodyDir2D.Y) / HRad >= 0.809) // within +-36 deg azimuthal cone
+						if ((HL * BodyDir2D.X + HF * BodyDir2D.Y) / HRad >= 0.906) // within +-25 deg azimuthal cone
 						{
-							SectorHemMaxZ = FMath::Max(SectorHemMaxZ, FVector::DotProduct(HP, CharUp));
+							SectorHemZs.Add(static_cast<float>(FVector::DotProduct(HP, CharUp)));
 						}
 					}
-					const double EffectiveSectorHemFloorZ = (SectorHemMaxZ > -1.0e5)
-						? FMath::Max(GlobalHemCoverFloorZ, SectorHemMaxZ + 2.0)
-						: GlobalHemCoverFloorZ;
+					double EffectiveSectorHemFloorZ = GlobalHemCoverFloorZ;
+					if (SectorHemZs.Num() > 0)
+					{
+						SectorHemZs.Sort();
+						const double SectorBottomEdgeZ = static_cast<double>(PercentileSorted(SectorHemZs, 0.20f));
+						EffectiveSectorHemFloorZ = FMath::Max(GlobalHemCoverFloorZ, SectorBottomEdgeZ + 1.5);
+					}
 					if (BZ < EffectiveSectorHemFloorZ) continue;
 
 					double MaxSkirtRadInSector = -1.0;

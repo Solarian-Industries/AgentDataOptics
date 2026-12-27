@@ -278,8 +278,9 @@ namespace ADO_NS
 			}
 
 			// Ray-triangle intersection along Origin + s * Dir (s in [-MaxBack, MaxFwd]) returning max outward s.
-			// When OptionalBasePos matches Pos.Num(), rejects separate distant limbs whose unmorphed triangle already
-			// lay > MaxBaseSurfaceGapCm away from Origin, and outputs the hit triangle's exact material morph advance.
+			// When OptionalBasePos matches Pos.Num(), rejects separate distant limbs ahead of Origin whose unmorphed
+			// triangle already lay > MaxOutwardBaseGapCm outward from Origin (while allowing negative/inward BaseProj up
+			// to -MaxInwardBaseGapCm for loose garments hanging off the base body), and outputs exact triangle morph advance.
 			bool TraceOutwardSurfaceAlongRay(
 				const TArray<FVector3f>& Pos,
 				const FVector& Origin,
@@ -289,7 +290,8 @@ namespace ADO_NS
 				double& OutMaxHitProjCm,
 				FVector& OutHitPoint,
 				const TArray<FVector3f>* OptionalBasePos = nullptr,
-				double MaxBaseSurfaceGapCm = 7.5,
+				double MaxOutwardBaseGapCm = 7.5,
+				double MaxInwardBaseGapCm = 24.0,
 				double* OutHitMorphAdvanceCm = nullptr) const
 			{
 				if (OutHitMorphAdvanceCm) *OutHitMorphAdvanceCm = 0.0;
@@ -302,7 +304,7 @@ namespace ADO_NS
 
 				const FIntVector CMin = ToCell(SweepBox.Min);
 				const FIntVector CMax = ToCell(SweepBox.Max);
-				if ((CMax.X - CMin.X) > 20 || (CMax.Y - CMin.Y) > 20 || (CMax.Z - CMin.Z) > 20) return false;
+				if ((CMax.X - CMin.X) > 24 || (CMax.Y - CMin.Y) > 24 || (CMax.Z - CMin.Z) > 24) return false;
 
 				bool bHitAny = false;
 				double BestS = -DBL_MAX;
@@ -352,7 +354,7 @@ namespace ADO_NS
 										FVector((*OptionalBasePos)[T.I2]) * V;
 									if (BasePt.ContainsNaN()) continue;
 									const double BaseProj = FVector::DotProduct(BasePt - Origin, UnitDir);
-									if (BaseProj > MaxBaseSurfaceGapCm || BaseProj < -MaxBaseSurfaceGapCm)
+									if (BaseProj > MaxOutwardBaseGapCm || BaseProj < -MaxInwardBaseGapCm)
 									{
 										// Separate distant limb across open air (not the underlying base body skin beneath Origin)
 										continue;
@@ -1987,19 +1989,23 @@ namespace ADO_NS
 				double ExpandedSkinProjCm = -DBL_MAX;
 				double HitMorphAdvanceCm = 0.0;
 				FVector RayHitPt = FVector::ZeroVector;
-				const double MaxForwardRayCm = FMath::Clamp(PeakSkinExpansionCm + 8.5, 10.0, 32.0);
+				// Fixed order-invariant 36 cm forward horizon (9 grid cells << 24); cross-limb hits are rejected by BaseBody correspondence.
+				constexpr double kOrderInvariantMaxFwdRayCm = 36.0;
+				const double LocalBaseProj = bNearBase ? FVector::DotProduct(BaseCP - FVector(AnimP), OutDir) : 0.0;
+				const double MaxOutwardBaseGapCm = FMath::Max(7.5, LocalBaseProj + 4.0);
+				const double MaxInwardBaseGapCm = FMath::Max(24.0, -LocalBaseProj + 8.0);
 				const TArray<FVector3f>* MatchedBasePosPtr =
 					(BaseBody.Positions.Num() == TargetBody.Positions.Num()) ? &BaseBody.Positions : nullptr;
 				const bool bHitExpandedSkin = TargetBodyGrid.TraceOutwardSurfaceAlongRay(
-					TargetBody.Positions, FVector(AnimP), OutDir, 4.0, MaxForwardRayCm, ExpandedSkinProjCm, RayHitPt,
-					MatchedBasePosPtr, 7.5, &HitMorphAdvanceCm);
+					TargetBody.Positions, FVector(AnimP), OutDir, 4.0, kOrderInvariantMaxFwdRayCm, ExpandedSkinProjCm, RayHitPt,
+					MatchedBasePosPtr, MaxOutwardBaseGapCm, MaxInwardBaseGapCm, &HitMorphAdvanceCm);
 
-				double BaseSkinProjCm = bNearBase ? FVector::DotProduct(BaseCP - FVector(AnimP), OutDir) : -DBL_MAX;
+				double BaseSkinProjCm = bNearBase ? LocalBaseProj : -DBL_MAX;
 				if (bNearBase)
 				{
 					double BaseRayProj = -DBL_MAX;
 					FVector BaseRayPt = FVector::ZeroVector;
-					if (BaseBodyGrid.TraceOutwardSurfaceAlongRay(BaseBody.Positions, FVector(AnimP), OutDir, 8.0, 7.5, BaseRayProj, BaseRayPt))
+					if (BaseBodyGrid.TraceOutwardSurfaceAlongRay(BaseBody.Positions, FVector(AnimP), OutDir, MaxInwardBaseGapCm, MaxOutwardBaseGapCm, BaseRayProj, BaseRayPt))
 					{
 						BaseSkinProjCm = BaseRayProj;
 					}
@@ -2235,7 +2241,7 @@ namespace ADO_NS
 		TArray<FVector3f> EarlyClothPos = CombinedAnimPos;
 		TArray<FVector3f> SettledClothPos = CombinedAnimPos;
 		TArray<float> PreviewReach = CombinedReqOutwardReach;
-		const double PreviewMaxFwdCm = FMath::Clamp(PeakSkinExpansionCm + 8.5, 10.0, 32.0);
+		constexpr double kPreviewMaxFwdCm = 36.0;
 		const TArray<FVector3f>* PreviewBasePosPtr =
 			(BaseBody.Positions.Num() == TargetBody.Positions.Num()) ? &BaseBody.Positions : nullptr;
 		for (int32 v = 0; v < CombinedAnimPos.Num(); ++v)
@@ -2249,7 +2255,7 @@ namespace ADO_NS
 				double SkinProj = -DBL_MAX;
 				FVector HitPt = FVector::ZeroVector;
 				if (TargetBodyGrid.TraceOutwardSurfaceAlongRay(
-					TargetBody.Positions, AP, OutD, 2.0, PreviewMaxFwdCm, SkinProj, HitPt, PreviewBasePosPtr, 7.5) && SkinProj > 0.0)
+					TargetBody.Positions, AP, OutD, 2.0, kPreviewMaxFwdCm, SkinProj, HitPt, PreviewBasePosPtr, 7.5, 24.0) && SkinProj > 0.0)
 				{
 					DesiredReach = static_cast<float>(SkinProj + Report.EffectiveCollisionThicknessCm);
 				}
