@@ -38,7 +38,8 @@ namespace ADO_NS
 		FRotator OptionalCameraRotation = FRotator::ZeroRotator,
 		float CameraFovDeg = 28.0f,
 		UPrimitiveComponent* OptionalUnderlyingBodyComponent = nullptr,
-		int32 Resolution = 256);
+		int32 Resolution = 256,
+		FName OptionalFocusBoneName = NAME_None);
 
 	/**
 	 * Captures 4 complementary 4-panel (Lit | Unlit Clay | Strain/Fold/Poke | Relief mm) diagnostic strips
@@ -55,7 +56,8 @@ namespace ADO_NS
 		const FString& FilePrefix = TEXT("mesh_4angle"),
 		float CameraFovDeg = 28.0f,
 		UPrimitiveComponent* OptionalUnderlyingBodyComponent = nullptr,
-		int32 Resolution = 256);
+		int32 Resolution = 256,
+		FName OptionalFocusBoneName = NAME_None);
 
 	ADO_API FAnimationValidationReport RunAnimationDataOptics(
 		USkeletalMeshComponent* TargetComponent,

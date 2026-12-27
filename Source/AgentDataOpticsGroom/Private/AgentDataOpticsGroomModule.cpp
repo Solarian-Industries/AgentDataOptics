@@ -36,16 +36,22 @@ IMPLEMENT_MODULE(FAgentDataOpticsGroomModule, AgentDataOpticsGroom)
 #include "Animation/Skeleton.h"
 #include "AssetCompilingManager.h"
 #include "BoneWeights.h"
+#include "Components/StaticMeshComponent.h"
 #include "Engine/SkeletalMesh.h"
 #include "Engine/SkinnedAssetCommon.h"
+#include "Engine/StaticMesh.h"
+#include "HAL/FileManager.h"
 #include "Materials/Material.h"
 #include "MeshDescription.h"
 #include "Misc/AutomationTest.h"
+#include "Misc/Paths.h"
+#include "Misc/ScopeExit.h"
 #include "PreviewScene.h"
 #include "ReferenceSkeleton.h"
 #include "Rendering/SkeletalMeshLODModel.h"
 #include "Rendering/SkeletalMeshModel.h"
 #include "SkeletalMeshAttributes.h"
+#include "StaticMeshAttributes.h"
 #include "UObject/StrongObjectPtr.h"
 
 namespace ADOGroomTestHelpers
@@ -401,6 +407,329 @@ bool FADOGroomMediumCardBindingCollapseAndAutoFixTest::RunTest(const FString& Pa
 		const ADO_NS::FGroomBindingAuditReport AfterDeg = ADO_NS::AuditGroomCardBindingAndRbfHealth(GroomComp2);
 		TestTrue(FString::Printf(TEXT("Re-audit PASSES after Path 2 RBF disable (%s)"), *AfterDeg.SummaryLog), AfterDeg.bPassed);
 	}
+
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+	FADOGroomWave2SkullStrapRimAndFourAngleStripTest,
+	"AgentDataOptics.Wave2.GroomSkullStrapRimAndFourAngleStrip",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FADOGroomWave2SkullStrapRimAndFourAngleStripTest::RunTest(const FString& Parameters)
+{
+	FPreviewScene::ConstructionValues CV;
+	CV.SetTransactional(false);
+	CV.SetCreatePhysicsScene(false);
+	FPreviewScene Scene(CV);
+	UWorld* World = Scene.GetWorld();
+	if (!TestNotNull(TEXT("Wave2 Groom preview world valid"), World))
+	{
+		return false;
+	}
+
+	// 1. Build a closed watertight 3D cranium sphere USkeletalMesh (Radius = 11.0 cm centered at origin)
+	TStrongObjectPtr<USkeleton> Skel(NewObject<USkeleton>(
+		GetTransientPackage(),
+		MakeUniqueObjectName(GetTransientPackage(), USkeleton::StaticClass(), TEXT("ADO_W2_SkullSkel")),
+		RF_Transient));
+	{
+		FReferenceSkeletonModifier Mod(Skel.Get());
+		Mod.Add(FMeshBoneInfo(TEXT("root"), TEXT("root"), INDEX_NONE), FTransform::Identity);
+		Mod.Add(FMeshBoneInfo(TEXT("head"), TEXT("head"), 0), FTransform::Identity);
+	}
+
+	TStrongObjectPtr<USkeletalMesh> ClosedSkull(NewObject<USkeletalMesh>(
+		GetTransientPackage(),
+		MakeUniqueObjectName(GetTransientPackage(), USkeletalMesh::StaticClass(), TEXT("ADO_W2_ClosedSkullMesh")),
+		RF_Transient));
+	ClosedSkull->SetSkeleton(Skel.Get());
+	ClosedSkull->GetRefSkeleton() = Skel->GetReferenceSkeleton();
+	ClosedSkull->CalculateInvRefMatrices();
+	ClosedSkull->GetMaterials().Add(FSkeletalMaterial(UMaterial::GetDefaultMaterial(MD_Surface), true, false, TEXT("SkullMat"), TEXT("SkullMat")));
+	FSkeletalMeshLODInfo& SkullLod = ClosedSkull->AddLODInfo();
+	SkullLod.bAllowCPUAccess = true;
+	SkullLod.BuildSettings.bRecomputeNormals = true;
+	SkullLod.BuildSettings.bRecomputeTangents = true;
+	SkullLod.ReductionSettings.NumOfTrianglesPercentage = 1.0f;
+	SkullLod.ReductionSettings.NumOfVertPercentage = 1.0f;
+	if (FSkeletalMeshModel* Imp = ClosedSkull->GetImportedModel(); Imp && Imp->LODModels.Num() == 0)
+	{
+		Imp->LODModels.Add(new FSkeletalMeshLODModel());
+	}
+	{
+		FMeshDescription MD;
+		FSkeletalMeshAttributes Attrs(MD);
+		Attrs.Register();
+		const FReferenceSkeleton& Ref = ClosedSkull->GetRefSkeleton();
+		auto BNames = Attrs.GetBoneNames();
+		auto BParents = Attrs.GetBoneParentIndices();
+		auto BPoses = Attrs.GetBonePoses();
+		for (int32 b = 0; b < Ref.GetRawBoneNum(); ++b)
+		{
+			const FBoneID BID = Attrs.CreateBone();
+			BNames[BID] = Ref.GetBoneName(b);
+			BParents[BID] = Ref.GetRawParentIndex(b);
+			BPoses[BID] = Ref.GetRawRefBonePose()[b];
+		}
+		const FPolygonGroupID PG = MD.CreatePolygonGroup();
+		Attrs.GetPolygonGroupMaterialSlotNames()[PG] = TEXT("SkullMat");
+		auto VPos = MD.GetVertexPositions();
+		auto VSW = Attrs.GetVertexSkinWeights();
+		auto IUV = Attrs.GetVertexInstanceUVs();
+		IUV.SetNumChannels(1);
+		const UE::AnimationCore::FBoneWeights HeadW = UE::AnimationCore::FBoneWeights::Create({ UE::AnimationCore::FBoneWeight(1, 1.0f) });
+
+		constexpr float SkullR = 11.0f;
+		constexpr int32 Rings = 12, Segs = 20;
+		const FVertexID SouthPole = MD.CreateVertex();
+		VPos[SouthPole] = FVector3f(0.0f, 0.0f, -SkullR);
+		VSW.Set(SouthPole, HeadW);
+		const FVertexID NorthPole = MD.CreateVertex();
+		VPos[NorthPole] = FVector3f(0.0f, 0.0f, SkullR);
+		VSW.Set(NorthPole, HeadW);
+
+		TArray<FVertexID> RingGrid;
+		RingGrid.SetNum((Rings - 1) * Segs);
+		for (int32 r = 1; r < Rings; ++r)
+		{
+			const float Phi = -HALF_PI + (PI * static_cast<float>(r)) / static_cast<float>(Rings);
+			const float CosP = FMath::Cos(Phi), SinP = FMath::Sin(Phi);
+			for (int32 s = 0; s < Segs; ++s)
+			{
+				const float Az = (2.0f * PI * static_cast<float>(s)) / static_cast<float>(Segs);
+				const FVertexID V = MD.CreateVertex();
+				VPos[V] = FVector3f(SkullR * CosP * FMath::Cos(Az), SkullR * CosP * FMath::Sin(Az), SkullR * SinP);
+				VSW.Set(V, HeadW);
+				RingGrid[(r - 1) * Segs + s] = V;
+			}
+		}
+		auto MkI = [&](FVertexID V)
+		{
+			const FVertexInstanceID I = MD.CreateVertexInstance(V);
+			IUV.Set(I, 0, FVector2f(0.5f, 0.5f));
+			return I;
+		};
+		for (int32 s = 0; s < Segs; ++s)
+		{
+			const int32 ns = (s + 1) % Segs;
+			// Outward UE left-handed winding
+			MD.CreateTriangle(PG, { MkI(SouthPole), MkI(RingGrid[ns]), MkI(RingGrid[s]) });
+			MD.CreateTriangle(PG, { MkI(NorthPole), MkI(RingGrid[(Rings - 2) * Segs + s]), MkI(RingGrid[(Rings - 2) * Segs + ns]) });
+		}
+		for (int32 r = 0; r < Rings - 2; ++r)
+		{
+			for (int32 s = 0; s < Segs; ++s)
+			{
+				const int32 ns = (s + 1) % Segs;
+				const FVertexID A = RingGrid[r * Segs + s], B = RingGrid[r * Segs + ns];
+				const FVertexID C = RingGrid[(r + 1) * Segs + ns], D = RingGrid[(r + 1) * Segs + s];
+				MD.CreateTriangle(PG, { MkI(A), MkI(C), MkI(B) });
+				MD.CreateTriangle(PG, { MkI(A), MkI(D), MkI(C) });
+			}
+		}
+		ClosedSkull->CreateMeshDescription(0, MoveTemp(MD));
+		ClosedSkull->CommitMeshDescription(0);
+		ClosedSkull->Build();
+		FAssetCompilingManager::Get().FinishAllCompilation();
+	}
+
+	// 2. Build a UStaticMesh helmet with a primary upper dome (Z in [1..14], R = 13.5 cm) PLUS a disconnected lower cheek chinstrap box (X in [11.5..12.8], Y in [-2..+2], Z in [-6..0])
+	TStrongObjectPtr<UStaticMesh> HelmetSM(NewObject<UStaticMesh>(
+		GetTransientPackage(),
+		MakeUniqueObjectName(GetTransientPackage(), UStaticMesh::StaticClass(), TEXT("ADO_W2_HelmetWithStrap")),
+		RF_Transient));
+	HelmetSM->bAllowCPUAccess = true;
+	HelmetSM->SetNumSourceModels(1);
+	HelmetSM->GetStaticMaterials().Add(FStaticMaterial(UMaterial::GetDefaultMaterial(MD_Surface), TEXT("HelmetMat")));
+	{
+		FMeshDescription* MD = HelmetSM->CreateMeshDescription(0);
+		FStaticMeshAttributes SMA(*MD);
+		SMA.Register();
+		const FPolygonGroupID PG = MD->CreatePolygonGroup();
+		SMA.GetPolygonGroupMaterialSlotNames()[PG] = TEXT("HelmetMat");
+		auto VPos = MD->GetVertexPositions();
+		auto IUV = SMA.GetVertexInstanceUVs();
+		IUV.SetNumChannels(1);
+		auto Mk = [&](FVertexID V)
+		{
+			const FVertexInstanceID I = MD->CreateVertexInstance(V);
+			IUV.Set(I, 0, FVector2f(0.5f, 0.5f));
+			return I;
+		};
+
+		// Primary watertight helmet shell (sphere cap Z >= 0 closed at Z=1.0 bottom disk, R = 13.5 cm)
+		constexpr float HelmR = 13.5f;
+		constexpr int32 HRings = 7, HSegs = 20;
+		const FVertexID TopPole = MD->CreateVertex();
+		VPos[TopPole] = FVector3f(0.0f, 0.0f, HelmR);
+		const FVertexID BotDiskCenter = MD->CreateVertex();
+		VPos[BotDiskCenter] = FVector3f(0.0f, 0.0f, 1.0f);
+
+		TArray<FVertexID> HGrid;
+		HGrid.SetNum(HRings * HSegs);
+		for (int32 r = 0; r < HRings; ++r)
+		{
+			const float Phi = FMath::Lerp(0.08f, 1.42f, static_cast<float>(r) / static_cast<float>(HRings - 1));
+			for (int32 s = 0; s < HSegs; ++s)
+			{
+				const float Az = (2.0f * PI * static_cast<float>(s)) / static_cast<float>(HSegs);
+				const FVertexID V = MD->CreateVertex();
+				VPos[V] = FVector3f(HelmR * FMath::Cos(Phi) * FMath::Cos(Az), HelmR * FMath::Cos(Phi) * FMath::Sin(Az), HelmR * FMath::Sin(Phi));
+				HGrid[r * HSegs + s] = V;
+			}
+		}
+		for (int32 s = 0; s < HSegs; ++s)
+		{
+			const int32 ns = (s + 1) % HSegs;
+			MD->CreateTriangle(PG, { Mk(BotDiskCenter), Mk(HGrid[s]), Mk(HGrid[ns]) });
+			MD->CreateTriangle(PG, { Mk(TopPole), Mk(HGrid[(HRings - 1) * HSegs + ns]), Mk(HGrid[(HRings - 1) * HSegs + s]) });
+		}
+		for (int32 r = 0; r < HRings - 1; ++r)
+		{
+			for (int32 s = 0; s < HSegs; ++s)
+			{
+				const int32 ns = (s + 1) % HSegs;
+				MD->CreateTriangle(PG, { Mk(HGrid[r * HSegs + s]), Mk(HGrid[(r + 1) * HSegs + ns]), Mk(HGrid[r * HSegs + ns]) });
+				MD->CreateTriangle(PG, { Mk(HGrid[r * HSegs + s]), Mk(HGrid[(r + 1) * HSegs + s]), Mk(HGrid[(r + 1) * HSegs + ns]) });
+			}
+		}
+
+		// Disconnected lower cheek chinstrap box: X in [11.4, 13.0], Y in [-1.8, 1.8], Z in [-6.5, -0.5]
+		const FVector3f SMin(11.4f, -1.8f, -6.5f), SMax(13.0f, 1.8f, -0.5f);
+		const FVector3f SC[8] = {
+			{ SMin.X, SMin.Y, SMin.Z }, { SMax.X, SMin.Y, SMin.Z }, { SMax.X, SMax.Y, SMin.Z }, { SMin.X, SMax.Y, SMin.Z },
+			{ SMin.X, SMin.Y, SMax.Z }, { SMax.X, SMin.Y, SMax.Z }, { SMax.X, SMax.Y, SMax.Z }, { SMin.X, SMax.Y, SMax.Z }
+		};
+		FVertexID SV[8];
+		for (int32 i = 0; i < 8; ++i) { SV[i] = MD->CreateVertex(); VPos[SV[i]] = SC[i]; }
+		const int32 SQuads[6][4] = { { 3, 2, 6, 7 }, { 1, 0, 4, 5 }, { 2, 1, 5, 6 }, { 0, 3, 7, 4 }, { 7, 6, 5, 4 }, { 0, 1, 2, 3 } };
+		for (int32 q = 0; q < 6; ++q)
+		{
+			MD->CreateTriangle(PG, { Mk(SV[SQuads[q][0]]), Mk(SV[SQuads[q][1]]), Mk(SV[SQuads[q][2]]) });
+			MD->CreateTriangle(PG, { Mk(SV[SQuads[q][0]]), Mk(SV[SQuads[q][2]]), Mk(SV[SQuads[q][3]]) });
+		}
+		HelmetSM->CommitMeshDescription(0);
+		HelmetSM->Build(true);
+		FAssetCompilingManager::Get().FinishAllCompilation();
+	}
+
+	// 3. Build a UGroomAsset (Strands LOD0) containing:
+	//    - Clean crown strands (s = 0..31)
+	//    - 4 strands penetrating inward into closed cranium (R = 9.6 cm < 11.0 cm -> 14 mm inward penetration!)
+	//    - 4 cheek strands slicing through the disconnected chinstrap box at X=12.2, Y=0, Z=-5..+1
+	//    - 4 rim-shelf kink strands making a 90+ deg horizontal shelf jag right at the Z=1.0 helmet rim!
+	TStrongObjectPtr<UGroomAsset> DefectGroom(NewObject<UGroomAsset>(
+		GetTransientPackage(),
+		MakeUniqueObjectName(GetTransientPackage(), UGroomAsset::StaticClass(), TEXT("ADO_W2_SkullStrapKinkGroom")),
+		RF_Transient));
+	{
+		FHairDescription HairDesc;
+		auto AppendStrand = [&](const TArray<FVector3f>& Pts)
+		{
+			const FStrandID SID = HairDesc.AddStrand();
+			SetHairStrandAttribute(HairDesc, SID, HairAttribute::Strand::VertexCount, Pts.Num());
+			SetHairStrandAttribute(HairDesc, SID, HairAttribute::Strand::GroupID, 0);
+			SetHairStrandAttribute(HairDesc, SID, HairAttribute::Strand::Guide, 0);
+			for (const FVector3f& P : Pts)
+			{
+				const FVertexID VID = HairDesc.AddVertex();
+				SetHairVertexAttribute(HairDesc, VID, HairAttribute::Vertex::Position, P);
+			}
+		};
+
+		// 32 clean strands tucked under helmet dome (skimming outside R=11.0 cm skull at R=11.35..11.55 cm, inside R=13.5 cm dome)
+		for (int32 s = 0; s < 32; ++s)
+		{
+			const float Az = (2.0f * PI * static_cast<float>(s)) / 32.0f;
+			const FVector3f Horiz(FMath::Cos(Az), FMath::Sin(Az), 0.0f);
+			auto SphericalPt = [&](float R, float PhiRad) -> FVector3f
+			{
+				return Horiz * (R * FMath::Cos(PhiRad)) + FVector3f(0.0f, 0.0f, R * FMath::Sin(PhiRad));
+			};
+			AppendStrand({
+				SphericalPt(11.20f, 0.52f),
+				SphericalPt(11.40f, 0.40f),
+				SphericalPt(11.45f, 0.28f),
+				SphericalPt(11.50f, 0.16f)
+			});
+		}
+		// 4 cranium-penetrating strands (root on scalp R=11.1, middle vertices dive inside closed skull R=9.4!)
+		for (int32 k = 0; k < 4; ++k)
+		{
+			const float YOff = -0.6f + 0.4f * k;
+			AppendStrand({
+				FVector3f(-11.1f, YOff, 2.0f),
+				FVector3f(-9.4f, YOff, 1.0f),
+				FVector3f(-9.3f, YOff, -0.5f),
+				FVector3f(-11.3f, YOff, -2.0f)
+			});
+		}
+		// 4 chinstrap-interpenetrating cheek strands slicing right through [11.4..13.0] x [-1.8..1.8] x [-6.5..-0.5]
+		for (int32 k = 0; k < 4; ++k)
+		{
+			const float YOff = -0.9f + 0.6f * k;
+			AppendStrand({
+				FVector3f(11.15f, YOff, 1.5f),
+				FVector3f(12.20f, YOff, -1.5f),
+				FVector3f(12.25f, YOff, -3.5f),
+				FVector3f(12.20f, YOff, -5.5f)
+			});
+		}
+		// 4 rim-shelf kink strands (> 90 deg sharp horizontal Z-shelf jag right at the Z=1.0 helmet rim between smooth segments)
+		for (int32 k = 0; k < 4; ++k)
+		{
+			const float XOff = -1.2f + 0.8f * k;
+			AppendStrand({
+				FVector3f(XOff, 11.15f, 5.2f),
+				FVector3f(XOff, 11.20f, 3.2f),
+				FVector3f(XOff, 11.25f, 1.2f),   // smooth vertical drop down to rim Z=1.2
+				FVector3f(XOff, 13.85f, 1.2f),   // 90-deg horizontal shelf outward at rim!
+				FVector3f(XOff, 13.90f, -1.5f),  // 90-deg drop downward outside rim!
+				FVector3f(XOff, 13.95f, -4.0f)   // smooth continuation below rim
+			});
+		}
+
+		DefectGroom->CommitHairDescription(MoveTemp(HairDesc), EHairDescriptionType::Source);
+		DefectGroom->SetNumGroup(1, true, true);
+		DefectGroom->SetEnableGlobalInterpolation(false);
+		DefectGroom->CacheDerivedDatas();
+	}
+
+	AActor* Host = World->SpawnActor<AActor>();
+	USkeletalMeshComponent* HeadComp = NewObject<USkeletalMeshComponent>(Host, TEXT("HeadSkullComp"));
+	HeadComp->SetSkeletalMesh(ClosedSkull.Get());
+	Host->SetRootComponent(HeadComp);
+	HeadComp->RegisterComponent();
+
+	UStaticMeshComponent* HelmetComp = NewObject<UStaticMeshComponent>(Host, TEXT("HelmetWithStrapComp"));
+	HelmetComp->SetStaticMesh(HelmetSM.Get());
+	HelmetComp->SetupAttachment(HeadComp);
+	HelmetComp->RegisterComponent();
+
+	UGroomComponent* GroomComp = NewObject<UGroomComponent>(Host, TEXT("Wave2DefectGroomComp"));
+	GroomComp->SetGroomAsset(DefectGroom.Get());
+	GroomComp->SetupAttachment(HeadComp);
+	GroomComp->RegisterComponent();
+
+	const FString StripPng = FPaths::Combine(FPaths::ProjectSavedDir(), TEXT("ADO_Wave2_VisualProof/groom_4angle_defects.png"));
+	const ADO_NS::FGroomValidationReport Rep = ADO_NS::InspectGroomDataOptics(GroomComp, HelmetComp, 256, StripPng);
+
+	TestFalse(FString::Printf(TEXT("Wave2 Groom defects fail validation (%s)"), *Rep.SummaryLog), Rep.bPassed);
+	TestTrue(FString::Printf(TEXT("Detects interior cranium penetration (count=%d, max=%.1fmm)"),
+		Rep.InteriorSkullPenetratingPointCount, Rep.MaxInteriorSkullPenetrationMm),
+		Rep.InteriorSkullPenetratingPointCount >= 1 &&
+		Rep.FailureCodes.Contains(TEXT("GROOM_INTERIOR_SKULL_OR_EAR_PENETRATION")));
+	TestTrue(FString::Printf(TEXT("Detects secondary chinstrap interpenetration (count=%d)"),
+		Rep.HeadgearStrapPenetratingPointCount),
+		Rep.HeadgearStrapPenetratingPointCount >= 1 &&
+		Rep.FailureCodes.Contains(TEXT("GROOM_HEADGEAR_STRAP_INTERPENETRATION")));
+	TestTrue(FString::Printf(TEXT("Detects >78-deg helmet rim shelf kink (count=%d)"),
+		Rep.RimShelfKinkStrandCount),
+		Rep.RimShelfKinkStrandCount >= 1 &&
+		Rep.FailureCodes.Contains(TEXT("GROOM_RIM_SHELF_KINK")));
+	TestTrue(TEXT("4-angle defect-highlighted Groom diagnostic strip PNG written to disk"),
+		!Rep.DiagnosticStripPngPath.IsEmpty() && IFileManager::Get().FileExists(*Rep.DiagnosticStripPngPath));
 
 	return true;
 }

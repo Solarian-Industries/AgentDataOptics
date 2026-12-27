@@ -8,11 +8,13 @@
 #include "ADO/ADO_PngStrip.h"
 #include "ADO/ADO_RhiGuards.h"
 
+#include "Components/InstancedStaticMeshComponent.h"
 #include "Components/LightComponent.h"
 #include "Components/LocalLightComponent.h"
 #include "Components/PointLightComponent.h"
 #include "Components/PrimitiveComponent.h"
 #include "Components/ShapeComponent.h"
+#include "Components/SkeletalMeshComponent.h"
 #include "Components/SkinnedMeshComponent.h"
 #include "Components/SkyLightComponent.h"
 #include "Components/SpotLightComponent.h"
@@ -22,6 +24,7 @@
 #endif
 #include "Engine/PostProcessVolume.h"
 #include "Engine/SkeletalMesh.h"
+#include "Engine/SkinnedAssetCommon.h"
 #include "Engine/StaticMesh.h"
 #include "Engine/TextureCubeArray.h"
 #include "Engine/World.h"
@@ -59,6 +62,8 @@
 #include "Misc/PackageName.h"
 #include "Misc/Paths.h"
 #include "PrimitiveSceneProxy.h"
+#include "Rendering/SkeletalMeshLODRenderData.h"
+#include "Rendering/SkeletalMeshRenderData.h"
 #include "RenderingThread.h"
 #include "UObject/SavePackage.h"
 #include "UObject/UnrealType.h"
@@ -2310,6 +2315,335 @@ namespace ADO_NS
 				Report.VsmNonNaniteGhostShadowNames.AddUnique(CompLabel);
 			}
 
+			// 14. Floating TextRenderComponent / WidgetComponent casting dynamic/Lumen shadows onto characters/floors.
+			if (P->CastShadow &&
+				(CompClassName.Contains(TEXT("TextRenderComponent"), ESearchCase::IgnoreCase) ||
+				 CompClassName.Contains(TEXT("WidgetComponent"), ESearchCase::IgnoreCase)))
+			{
+				++Report.FloatingDebugTextOrWidgetShadowCount;
+				Report.FloatingDebugTextOrWidgetShadowNames.AddUnique(CompLabel);
+			}
+
+			// 15. Skinned-Nanite + BLEND_Masked + MorphTargets D3D12 RHIThread crash risk, Dynamic BLEND_Masked follower HWRT Persistent-SBT risk,
+			//     and < 5 cm conformal follower VSM self-shadow grazing diamond risk.
+			if (USkinnedMeshComponent* SkinnedP = Cast<USkinnedMeshComponent>(P))
+			{
+				const USkeletalMesh* SkelAsset = Cast<USkeletalMesh>(SkinnedP->GetSkinnedAsset());
+				const bool bHasMorphTargets = (SkelAsset != nullptr && SkelAsset->GetMorphTargets().Num() > 0);
+				const USkeletalMeshComponent* SkelCompP = Cast<USkeletalMeshComponent>(SkinnedP);
+				const bool bHasActiveCloth = IsChaosClothComponent(SkinnedP) ||
+					(SkelCompP != nullptr && !SkelCompP->bDisableClothSimulation && SkelAsset != nullptr && SkelAsset->GetMeshClothingAssets().Num() > 0);
+				const bool bIsFollower = SkinnedP->LeaderPoseComponent.IsValid() || IsChaosClothComponent(SkinnedP);
+
+				bool bUsesAnyMaskedMat = false;
+				for (int32 SlotIdx = 0; SlotIdx < P->GetNumMaterials(); ++SlotIdx)
+				{
+					if (UMaterialInterface* SlotMat = P->GetMaterial(SlotIdx); SlotMat && SlotMat->GetBlendMode() == BLEND_Masked)
+					{
+						bUsesAnyMaskedMat = true;
+						break;
+					}
+				}
+
+				if (bIsNanite && bUsesAnyMaskedMat && bHasMorphTargets)
+				{
+					++Report.SkinnedNaniteMaskedMorphCrashCount;
+					Report.SkinnedNaniteMaskedMorphCrashNames.AddUnique(CompLabel);
+				}
+				if (bRayTracingRuntimeEnabled && bUsesAnyMaskedMat && (bIsFollower || bHasActiveCloth || bHasMorphTargets))
+				{
+					++Report.DynamicMaskedFollowerHwrtSbtCount;
+					Report.DynamicMaskedFollowerHwrtSbtNames.AddUnique(CompLabel);
+				}
+
+				if (bVsmEnabled && SkinnedP->CastShadow && SkinnedP->bCastDynamicShadow && SkinnedP->LeaderPoseComponent.IsValid())
+				{
+					const USkinnedMeshComponent* Leader = SkinnedP->LeaderPoseComponent.Get();
+					if (Leader && Leader->CastShadow && ClassifyComponentLayerRank(SkinnedP) > 0)
+					{
+						const FBox FB = SkinnedP->Bounds.GetBox();
+						const FBox LB = Leader->Bounds.GetBox();
+						if (FB.IsValid && LB.IsValid && LB.ExpandBy(5.0).Intersect(FB))
+						{
+							const FVector Excess = (FB.GetExtent() - LB.GetExtent()).ComponentMax(FVector::ZeroVector);
+							// Conformal garment/bodysuit sitting within <= 5 cm of shadow-casting leader body on ALL axes triggers VSM grazing self-shadow diamonds
+							// (Excess.GetMax() <= 5.0 excludes wide capes/ballgowns whose vertical extent is shorter than full body height).
+							if (Excess.GetMax() <= 5.0)
+							{
+								++Report.ConformalFollowerVsmSelfShadowCount;
+								Report.ConformalFollowerVsmSelfShadowNames.AddUnique(CompLabel);
+							}
+						}
+					}
+				}
+			}
+
+			// 16. Read-only UMaterial::GetUsageByFlag pre-flight audit (zero CheckMaterialUsage/SetMaterialUsage mutation!).
+			// Always run on all non-default materials rather than gating behind CheckComponentHasFallbackOrInvalidMaterial,
+			// which does not check MATUSAGE_MorphTargets, MATUSAGE_Nanite, MATUSAGE_InstancedStaticMeshes, or MATUSAGE_GeometryCollections.
+			{
+				const UMaterial* DefaultSurf = UMaterial::GetDefaultMaterial(MD_Surface);
+				const UClass* NativeGroomCls = FindFirstObject<UClass>(TEXT("GroomComponent"), EFindFirstObjectOptions::NativeFirst);
+				const bool bIsGroomComp = (NativeGroomCls && P->IsA(NativeGroomCls)) ||
+					CompClassName.Contains(TEXT("GroomComponent"), ESearchCase::IgnoreCase);
+
+				// Precompute active-LOD cloth & active-morph material slots on USkinnedMeshComponent so MATUSAGE_Clothing and
+				// MATUSAGE_MorphTargets are ONLY required on sections actually affected on ActiveLod!
+				TSet<int32> ClothMaterialSlots;
+				TSet<int32> MorphMaterialSlots;
+				bool bUsesDeformerOnActiveLod = false;
+				if (const USkinnedMeshComponent* SkP = Cast<USkinnedMeshComponent>(P))
+				{
+					int32 ActiveLod = 0;
+					const USkinnedAsset* SkAsset = SkP->GetSkinnedAsset();
+					if (const FSkeletalMeshRenderData* SkRD = SkP->GetSkeletalMeshRenderData(); SkRD && SkRD->LODRenderData.Num() > 0)
+					{
+						const int32 MaxLod = SkRD->LODRenderData.Num() - 1;
+						const int32 ForcedOneBased = SkP->GetForcedLOD();
+						ActiveLod = (ForcedOneBased > 0)
+							? FMath::Clamp(ForcedOneBased - 1, 0, MaxLod)
+							: FMath::Clamp(SkP->GetPredictedLODLevel(), 0, MaxLod);
+						const FSkeletalMeshLODRenderData& LodRD = SkRD->LODRenderData[ActiveLod];
+						const FSkeletalMeshLODInfo* LodInfo = SkAsset ? SkAsset->GetLODInfo(ActiveLod) : nullptr;
+						auto MapSectionToMatSlot = [&](int32 SecIdx) -> int32
+						{
+							if (!LodRD.RenderSections.IsValidIndex(SecIdx)) return INDEX_NONE;
+							int32 MappedSlot = LodRD.RenderSections[SecIdx].MaterialIndex;
+							if (LodInfo && LodInfo->LODMaterialMap.IsValidIndex(SecIdx) && LodInfo->LODMaterialMap[SecIdx] != INDEX_NONE)
+							{
+								MappedSlot = LodInfo->LODMaterialMap[SecIdx];
+							}
+							return MappedSlot;
+						};
+						for (int32 SecIdx = 0; SecIdx < LodRD.RenderSections.Num(); ++SecIdx)
+						{
+							const FSkelMeshRenderSection& Sec = LodRD.RenderSections[SecIdx];
+							if (!Sec.bDisabled && Sec.HasClothingData())
+							{
+								ClothMaterialSlots.Add(MapSectionToMatSlot(SecIdx));
+							}
+						}
+						if (const USkeletalMesh* SkMeshForMorph = Cast<USkeletalMesh>(SkAsset))
+						{
+							TSet<const UMorphTarget*> ActiveNonZeroMorphs;
+							for (const TPair<const UMorphTarget*, int32>& ActiveKV : SkP->ActiveMorphTargets)
+							{
+								if (ActiveKV.Key && (!SkP->MorphTargetWeights.IsValidIndex(ActiveKV.Value) ||
+									FMath::Abs(SkP->MorphTargetWeights[ActiveKV.Value]) > 1.0e-4f))
+								{
+									ActiveNonZeroMorphs.Add(ActiveKV.Key);
+								}
+							}
+							if (const USkeletalMeshComponent* SkC = Cast<USkeletalMeshComponent>(SkP))
+							{
+								for (const TPair<FName, float>& MorphKV : SkC->GetMorphTargetCurves())
+								{
+									if (FMath::Abs(MorphKV.Value) > 1.0e-4f)
+									{
+										const UMorphTarget* FoundMT = const_cast<USkeletalMesh*>(SkMeshForMorph)->FindMorphTarget(MorphKV.Key);
+										if (!FoundMT)
+										{
+											// UE 5.9 RegisterMorphTarget(..., bInvalidateRenderData=false) appends to GetMorphTargets()
+											// without populating MorphTargetIndexMap until InitMorphTargets() runs (SkeletalMesh.cpp:4943-5028).
+											for (const TObjectPtr<UMorphTarget>& CandMT : SkMeshForMorph->GetMorphTargets())
+											{
+												if (CandMT && CandMT->GetFName() == MorphKV.Key)
+												{
+													FoundMT = CandMT.Get();
+													break;
+												}
+											}
+										}
+										if (FoundMT)
+										{
+											ActiveNonZeroMorphs.Add(FoundMT);
+										}
+									}
+								}
+							}
+							for (const UMorphTarget* MT : ActiveNonZeroMorphs)
+							{
+								if (!MT || !MT->HasDataForLOD(ActiveLod)) continue;
+								const TArray<FMorphTargetLODModel>& MorphLods = MT->GetMorphLODModels();
+								if (MorphLods.IsValidIndex(ActiveLod) && MorphLods[ActiveLod].SectionIndices.Num() > 0)
+								{
+									for (int32 SecIdx : MorphLods[ActiveLod].SectionIndices)
+									{
+										if (LodRD.RenderSections.IsValidIndex(SecIdx) && !LodRD.RenderSections[SecIdx].bDisabled)
+										{
+											MorphMaterialSlots.Add(MapSectionToMatSlot(SecIdx));
+										}
+									}
+								}
+								else
+								{
+									for (int32 SecIdx = 0; SecIdx < LodRD.RenderSections.Num(); ++SecIdx)
+									{
+										if (!LodRD.RenderSections[SecIdx].bDisabled)
+										{
+											MorphMaterialSlots.Add(MapSectionToMatSlot(SecIdx));
+										}
+									}
+								}
+							}
+						}
+					}
+					// Match UE 5.9 SkeletalMeshSceneProxy.cpp:245 (LODs above MeshDeformerMaxLOD use GPUSkin/LBS and require MATUSAGE_SkeletalMesh).
+					bUsesDeformerOnActiveLod = (SkP->GetMeshDeformerInstanceForLOD(ActiveLod) != nullptr);
+				}
+
+				// Safely reflect UGroomAsset::HairGroupsMaterials (never call virtual UGroomComponent::GetMaterial, which
+				// indexes HairGroupsPlatformData unchecked and substitutes Strands_DefaultMaterial!).
+				TArray<UMaterialInterface*> GroomRawMats;
+				bool bHasGroomRawMats = false;
+				if (bIsGroomComp && P->GetClass())
+				{
+					UObject* GroomAssetObj = nullptr;
+					if (const FObjectPropertyBase* GAProp = CastField<FObjectPropertyBase>(P->GetClass()->FindPropertyByName(TEXT("GroomAsset"))))
+					{
+						GroomAssetObj = GAProp->GetObjectPropertyValue_InContainer(P);
+					}
+					if (!GroomAssetObj)
+					{
+						if (const FObjectPropertyBase* GAPend = CastField<FObjectPropertyBase>(P->GetClass()->FindPropertyByName(TEXT("GroomAssetBeingLoaded"))))
+						{
+							GroomAssetObj = GAPend->GetObjectPropertyValue_InContainer(P);
+						}
+					}
+					if (GroomAssetObj && GroomAssetObj->GetClass())
+					{
+						const FArrayProperty* HairMatsProp = CastField<FArrayProperty>(GroomAssetObj->GetClass()->FindPropertyByName(TEXT("HairGroupsMaterials")));
+						const FStructProperty* HairMatStruct = HairMatsProp ? CastField<FStructProperty>(HairMatsProp->Inner) : nullptr;
+						const FObjectPropertyBase* MatObjProp = (HairMatStruct && HairMatStruct->Struct)
+							? CastField<FObjectPropertyBase>(HairMatStruct->Struct->FindPropertyByName(TEXT("Material")))
+							: nullptr;
+						if (HairMatsProp && HairMatStruct && MatObjProp)
+						{
+							bHasGroomRawMats = true;
+							FScriptArrayHelper Arr(HairMatsProp, HairMatsProp->ContainerPtrToValuePtr<void>(GroomAssetObj));
+							for (int32 m = 0; m < Arr.Num(); ++m)
+							{
+								const void* Elem = Arr.GetRawPtr(m);
+								GroomRawMats.Add(Elem ? Cast<UMaterialInterface>(MatObjProp->GetObjectPropertyValue_InContainer(Elem)) : nullptr);
+							}
+						}
+					}
+				}
+
+				const int32 NumAuditSlots = bIsGroomComp
+					? (bHasGroomRawMats ? FMath::Max(GroomRawMats.Num(), 1) : 0)
+					: P->GetNumMaterials();
+				for (int32 SlotIdx = 0; SlotIdx < NumAuditSlots; ++SlotIdx)
+				{
+					UMaterialInterface* SlotMat = nullptr;
+					if (bIsGroomComp)
+					{
+						if (const UMeshComponent* MC = Cast<UMeshComponent>(P); MC && MC->OverrideMaterials.IsValidIndex(SlotIdx))
+						{
+							SlotMat = MC->OverrideMaterials[SlotIdx];
+						}
+						if (!SlotMat && GroomRawMats.IsValidIndex(SlotIdx))
+						{
+							SlotMat = GroomRawMats[SlotIdx];
+						}
+					}
+					else
+					{
+						SlotMat = P->GetMaterial(SlotIdx);
+					}
+					const UMaterial* BaseMat = SlotMat ? SlotMat->GetMaterial() : nullptr;
+					if (!BaseMat || BaseMat->bUsedAsSpecialEngineMaterial ||
+						BaseMat == DefaultSurf || BaseMat->GetName().Contains(TEXT("WorldGridMaterial")))
+					{
+						continue;
+					}
+					TArray<FString, TInlineAllocator<4>> MissingFlags;
+					if (const USkinnedMeshComponent* SkP = Cast<USkinnedMeshComponent>(P))
+					{
+						const EMaterialUsage ReqSk = bUsesDeformerOnActiveLod ? MATUSAGE_MeshDeformer : MATUSAGE_SkeletalMesh;
+						if (!BaseMat->GetUsageByFlag(ReqSk))
+						{
+							MissingFlags.Add(bUsesDeformerOnActiveLod ? TEXT("MATUSAGE_MeshDeformer") : TEXT("MATUSAGE_SkeletalMesh"));
+						}
+						if (bIsNanite && !BaseMat->GetUsageByFlag(MATUSAGE_Nanite))
+						{
+							MissingFlags.Add(TEXT("MATUSAGE_Nanite"));
+						}
+						if (const USkeletalMesh* SkA = Cast<USkeletalMesh>(SkP->GetSkinnedAsset()))
+						{
+							// UE 5.9 SkinnedMeshComponent.cpp:604-642 & SkeletalMeshSceneProxy.cpp:1846 skip MATUSAGE_MorphTargets on Nanite meshes
+							// and only require it on sections referenced by active non-zero MorphTargets.
+							if (!bIsNanite && MorphMaterialSlots.Contains(SlotIdx) && !BaseMat->GetUsageByFlag(MATUSAGE_MorphTargets))
+							{
+								MissingFlags.Add(TEXT("MATUSAGE_MorphTargets"));
+							}
+							if (ClothMaterialSlots.Contains(SlotIdx) && !BaseMat->GetUsageByFlag(MATUSAGE_Clothing))
+							{
+								MissingFlags.Add(TEXT("MATUSAGE_Clothing"));
+							}
+						}
+					}
+					else if (bIsGroomComp)
+					{
+						if (DoesGroomComponentMaterialSlotRequireStrandsUsage(P, SlotIdx) && !BaseMat->GetUsageByFlag(MATUSAGE_HairStrands))
+						{
+							MissingFlags.Add(TEXT("MATUSAGE_HairStrands"));
+						}
+					}
+					else if (const UStaticMeshComponent* SMC = Cast<UStaticMeshComponent>(P))
+					{
+						const UStaticMesh* SM = SMC->GetStaticMesh();
+						bool bDisplayNaniteFallback = false;
+#if WITH_EDITORONLY_DATA
+						bDisplayNaniteFallback = SMC->IsDisplayNaniteFallbackMesh();
+#endif
+						static IConsoleVariable* const NaniteAllowTransCVar = IConsoleManager::Get().FindConsoleVariable(TEXT("r.Nanite.AllowTranslucency"));
+						const bool bNaniteAllowTrans = (NaniteAllowTransCVar && NaniteAllowTransCVar->GetInt() != 0);
+						const EBlendMode SlotBlend = SlotMat->GetBlendMode();
+						const bool bSlotBlendSupportedByNanite = (SlotBlend == BLEND_Opaque || SlotBlend == BLEND_Masked || bNaniteAllowTrans) &&
+							!SlotMat->GetShadingModels().HasShadingModel(MSM_SingleLayerWater);
+						const bool bSlotUsesNaniteProxy = (SMC->GetSceneProxy() != nullptr)
+							? SMC->GetSceneProxy()->IsNaniteMesh()
+							: (bIsNanite && SM != nullptr && SM->HasValidNaniteData() &&
+							   !SMC->bDisallowNanite && !SMC->IsForceDisableNanite() && !bDisplayNaniteFallback && bSlotBlendSupportedByNanite);
+						if (bSlotUsesNaniteProxy)
+						{
+							if (!BaseMat->GetUsageByFlag(MATUSAGE_Nanite))
+							{
+								MissingFlags.Add(TEXT("MATUSAGE_Nanite"));
+							}
+						}
+						else if (!BaseMat->GetUsageByFlag(MATUSAGE_StaticMesh))
+						{
+							MissingFlags.Add(TEXT("MATUSAGE_StaticMesh"));
+						}
+						if (Cast<UInstancedStaticMeshComponent>(P) != nullptr && !BaseMat->GetUsageByFlag(MATUSAGE_InstancedStaticMeshes))
+						{
+							MissingFlags.Add(TEXT("MATUSAGE_InstancedStaticMeshes"));
+						}
+					}
+					else if (CompClassName.Contains(TEXT("GeometryCollectionComponent"), ESearchCase::IgnoreCase))
+					{
+						if (!BaseMat->GetUsageByFlag(MATUSAGE_GeometryCollections))
+						{
+							MissingFlags.Add(TEXT("MATUSAGE_GeometryCollections"));
+						}
+					}
+					else if (bIsNanite && !BaseMat->GetUsageByFlag(MATUSAGE_Nanite))
+					{
+						MissingFlags.Add(TEXT("MATUSAGE_Nanite"));
+					}
+
+					if (MissingFlags.Num() > 0)
+					{
+						++Report.MissingMaterialUsageFlagCount;
+						Report.MissingMaterialUsageFlagNames.AddUnique(FString::Printf(
+							TEXT("%s [%s missing %s]"),
+							*CompLabel, *SlotMat->GetName(), *FString::Join(MissingFlags, TEXT("+"))));
+					}
+				}
+			}
+
 			// 6. Unlit backdrop casting shadow or DFAO
 			if (UStaticMeshComponent* SMC = Cast<UStaticMeshComponent>(P))
 			{
@@ -2834,6 +3168,31 @@ namespace ADO_NS
 		{
 			Report.FailureCodes.AddUnique(TEXT("GROOM_GLOBAL_INTERP_ZERO_RBF_RDG_CRASH_HAZARD"));
 			Report.RecommendedActions.Add(TEXT("UE 5.9 Fatal D3D12 RDG Crash Hazard (RenderGraphValidation.cpp:519): UGroomBindingAsset with NumInterpolationPoints==0 leaves DeformedSamplePositionsBuffer null while UGroomAsset GlobalInterpolation is enabled on one or more LODs (including !bVisible). Run auto_fix_meta_human_medium_groom_card_binding() or rebuild binding with NumInterpolationPoints >= 100 / disable GlobalInterpolation across all LODs."));
+		}
+		if (Report.SkinnedNaniteMaskedMorphCrashCount > 0)
+		{
+			Report.FailureCodes.AddUnique(TEXT("HWRT_SKINNED_NANITE_MASKED_MORPHTARGET_CRASH_RISK"));
+			Report.RecommendedActions.Add(TEXT("UE 5.9 D3D12 RHIThread Crash Risk: Skinned Nanite mesh combining BLEND_Masked material + MorphTargets triggers RHI/SBT hazards. Disable Nanite on morph-driven masked skeletal meshes."));
+		}
+		if (Report.DynamicMaskedFollowerHwrtSbtCount > 0)
+		{
+			Report.FailureCodes.AddUnique(TEXT("HWRT_DYNAMIC_MASKED_FOLLOWER_SBT_RISK"));
+			Report.RecommendedActions.Add(TEXT("UE 5.9 HWRT Persistent-SBT Risk: Dynamic BLEND_Masked LeaderPose/Cloth/Morph skeletal followers under Hardware Ray Tracing risk stale Shader Binding Table entries; set bCastRayTracedShadows=false / bVisibleInRayTracing=false on dynamic masked garments or use opaque/translucent shading."));
+		}
+		if (Report.MissingMaterialUsageFlagCount > 0)
+		{
+			Report.FailureCodes.AddUnique(TEXT("MATERIAL_MISSING_REQUIRED_USAGE_FLAG"));
+			Report.RecommendedActions.Add(TEXT("One or more assigned materials lack required usage flags (MATUSAGE_SkeletalMesh / Clothing / MorphTargets / HairStrands / Nanite) and will render WorldGridMaterial fallback in packaged/cooked/NullRHI builds."));
+		}
+		if (Report.ConformalFollowerVsmSelfShadowCount > 0)
+		{
+			Report.FailureCodes.AddUnique(TEXT("VSM_CONFORMAL_FOLLOWER_SELF_SHADOW_DIAMOND_RISK"));
+			Report.RecommendedActions.Add(TEXT("Conformal LeaderPose garment/follower casting Virtual Shadow Maps over a shadow-casting body causes grazing VSM self-shadow diamond artifacts; disable CastShadow (or use bCastContactShadow=false / leader-only shadow) on tight conformal layers."));
+		}
+		if (Report.FloatingDebugTextOrWidgetShadowCount > 0)
+		{
+			Report.FailureCodes.AddUnique(TEXT("FLOATING_DEBUG_TEXT_OR_WIDGET_CASTS_SHADOW"));
+			Report.RecommendedActions.Add(TEXT("Visible TextRenderComponent or WidgetComponent has CastShadow=true, projecting floating debug text/UI shadows onto scene geometry; set CastShadow=false."));
 		}
 		if (Report.bDfaoHistoryVelocityOffsetRisk)
 		{

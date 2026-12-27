@@ -1253,8 +1253,42 @@ namespace ADO_NS
 
 			TArray<float> ZoneSamples[Zone_Count];
 			TArray<float> UnderbustSamples;
+			TArray<float> BustConvexCrestSamples;
+			TArray<float> HipTrochanterSamples;
+			double GarmentBustLateralPeakFwd = -DBL_MAX;
+			double GarmentBustSternumFwd = -DBL_MAX;
 			int32 PokeCount = 0;
 			int32 HoverCount = 0;
+
+			// Measure underlying body anterior bust prominence (lateral breast crest vs medial sternum baseline)
+			// so Flat-chest phantom cups and convex-crest air-bubble halos are derived directly from body geometry.
+			double BodyBustLateralPeakFwd = -DBL_MAX;
+			double BodyBustSternumFwd = -DBL_MAX;
+			const double BustBandMinUp = UnderbustZMin;
+			const double BustBandMaxUp = FMath::Max(UnderbustZMax + (CollarZMin - UnderbustZMin) * 0.40, UnderbustZMin + 6.0);
+			for (int32 bi = 0; bi < BodyGeom->WorldPositions.Num(); ++bi)
+			{
+				if (BodyGeom->ValidSectionVertexMask.IsValidIndex(bi) && !BodyGeom->ValidSectionVertexMask[bi]) continue;
+				const FVector& BP = BodyGeom->WorldPositions[bi];
+				if (BP.ContainsNaN()) continue;
+				const FVector RelB = BP - TorsoCenter;
+				const double UpB = FVector::DotProduct(RelB, UpAxis);
+				if (UpB < BustBandMinUp || UpB > BustBandMaxUp) continue;
+				const double FwdB = FVector::DotProduct(RelB, ForwardAxis);
+				if (FwdB <= 0.0) continue;
+				const double LatAbsB = FMath::Abs(FVector::DotProduct(RelB, LateralAxis));
+				if (LatAbsB <= TorsoHalfWidth * 0.14)
+				{
+					BodyBustSternumFwd = FMath::Max(BodyBustSternumFwd, FwdB);
+				}
+				else if (LatAbsB >= TorsoHalfWidth * 0.18 && LatAbsB <= TorsoHalfWidth * 0.78)
+				{
+					BodyBustLateralPeakFwd = FMath::Max(BodyBustLateralPeakFwd, FwdB);
+				}
+			}
+			const float BodyBustProminenceMm = (BodyBustLateralPeakFwd > -DBL_MAX * 0.5 && BodyBustSternumFwd > -DBL_MAX * 0.5)
+				? static_cast<float>(FMath::Max(0.0, (BodyBustLateralPeakFwd - BodyBustSternumFwd) * 10.0))
+				: 0.0f;
 
 			for (int32 w = 0; w < NumWelded; ++w)
 			{
@@ -1275,6 +1309,23 @@ namespace ADO_NS
 				if (UpProj >= UnderbustZMin && UpProj <= UnderbustZMax && FwdProj > 0.0 && LatAbs <= TorsoHalfWidth * 0.95)
 				{
 					UnderbustSamples.Add(SignedMm);
+				}
+
+				if (UpProj >= BustBandMinUp && UpProj <= BustBandMaxUp && FwdProj > 0.0)
+				{
+					if (LatAbs <= TorsoHalfWidth * 0.14)
+					{
+						GarmentBustSternumFwd = FMath::Max(GarmentBustSternumFwd, FwdProj);
+					}
+					else if (LatAbs >= TorsoHalfWidth * 0.18 && LatAbs <= TorsoHalfWidth * 0.78)
+					{
+						BustConvexCrestSamples.Add(SignedMm);
+						GarmentBustLateralPeakFwd = FMath::Max(GarmentBustLateralPeakFwd, FwdProj);
+					}
+				}
+				if (UpProj >= WaistHipsZMin && UpProj < UnderbustZMin && LatAbs >= TorsoHalfWidth * 0.72 && LatAbs <= TorsoHalfWidth * 1.45)
+				{
+					HipTrochanterSamples.Add(SignedMm);
 				}
 
 				EZoneIdx Zone = Zone_WaistHips;
@@ -1342,6 +1393,187 @@ namespace ADO_NS
 			Report.TotalPokeThroughVertexCount = PokeCount;
 			Report.TotalSupportHoverVertexCount = HoverCount;
 
+			// 13-point Lipschitz-culled sub-triangle chord poke-through + upper-bust tabletop shelf & underbust folded flap scan.
+			{
+				static constexpr double ChordBarys[10][3] = {
+					{ 0.50, 0.50, 0.00 }, { 0.00, 0.50, 0.50 }, { 0.50, 0.00, 0.50 },
+					{ 0.75, 0.25, 0.00 }, { 0.25, 0.75, 0.00 },
+					{ 0.00, 0.75, 0.25 }, { 0.00, 0.25, 0.75 },
+					{ 0.75, 0.00, 0.25 }, { 0.25, 0.00, 0.75 },
+					{ 1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0 }
+				};
+
+				TArray<float> UpperBustSlopeSamplesDeg;
+				const double UpperBustShelfMinUp = 0.5 * (UnderbustZMin + BustBandMaxUp);
+				const double UpperBustShelfMaxUp = CollarZMin;
+				struct FUnderbustTriSample { FVector Cent; FVector Norm; };
+				TArray<FUnderbustTriSample> OutwardUnderbustTris;
+				TArray<FUnderbustTriSample> CandidateFlapTris;
+
+				for (int32 t = 0; t + 2 < GarmentGeom->Indices.Num(); t += 3)
+				{
+					const int32 I0 = static_cast<int32>(GarmentGeom->Indices[t]);
+					const int32 I1 = static_cast<int32>(GarmentGeom->Indices[t + 1]);
+					const int32 I2 = static_cast<int32>(GarmentGeom->Indices[t + 2]);
+					if (!OrigToWelded.IsValidIndex(I0) || !OrigToWelded.IsValidIndex(I1) || !OrigToWelded.IsValidIndex(I2)) continue;
+					const int32 W0 = OrigToWelded[I0], W1 = OrigToWelded[I1], W2 = OrigToWelded[I2];
+					if (W0 == INDEX_NONE || W1 == INDEX_NONE || W2 == INDEX_NONE || W0 == W1 || W1 == W2 || W2 == W0) continue;
+					if (!WeldedHasClearance[W0] || !WeldedHasClearance[W1] || !WeldedHasClearance[W2]) continue;
+
+					const FVector& P0 = WeldedPositions[W0];
+					const FVector& P1 = WeldedPositions[W1];
+					const FVector& P2 = WeldedPositions[W2];
+					const float C0 = WeldedClearanceMm[W0];
+					const float C1 = WeldedClearanceMm[W1];
+					const float C2 = WeldedClearanceMm[W2];
+					const float MinCornerMm = FMath::Min3(C0, C1, C2);
+					const float MaxEdgeMm = static_cast<float>(10.0 * FMath::Sqrt(FMath::Max3(
+						FVector::DistSquared(P0, P1),
+						FVector::DistSquared(P1, P2),
+						FVector::DistSquared(P2, P0))));
+
+					// Exact triangle-chord Lipschitz lower bound: every point inside a triangle of maximum edge length L lies
+					// within at most L / sqrt(3) (~0.57735 * L, acute circumradius bound) of its nearest corner, so using 0.60 * L
+					// guarantees zero false-negative culls on acute triangles while skipping safely elevated triangles.
+					if (MaxEdgeMm > 0.5f && (MinCornerMm - 0.60f * MaxEdgeMm) < PokeThroughFloorMm)
+					{
+						bool bTriChordPoked = false;
+						float TriWorstMm = MinCornerMm;
+						for (int32 s = 0; s < 10; ++s)
+						{
+							const FVector SampleP = P0 * ChordBarys[s][0] + P1 * ChordBarys[s][1] + P2 * ChordBarys[s][2];
+							float SampleMm = 0.0f;
+							if (BodyGrid.QuerySignedClearanceMm(SampleP, SampleMm) && FMath::IsFinite(SampleMm))
+							{
+								TriWorstMm = FMath::Min(TriWorstMm, SampleMm);
+								if (SampleMm < PokeThroughFloorMm)
+								{
+									bTriChordPoked = true;
+								}
+							}
+						}
+						if (bTriChordPoked)
+						{
+							++Report.SubTriangleChordPokeCount;
+							Report.WorstChordPokeMm = FMath::Min(Report.WorstChordPokeMm, TriWorstMm);
+						}
+					}
+
+					const FVector Centroid = (P0 + P1 + P2) / 3.0;
+					const FVector RelC = Centroid - TorsoCenter;
+					const double UpC = FVector::DotProduct(RelC, UpAxis);
+					const double FwdC = FVector::DotProduct(RelC, ForwardAxis);
+					const double LatAbsC = FMath::Abs(FVector::DotProduct(RelC, LateralAxis));
+					if (FwdC > 0.0 && LatAbsC <= TorsoHalfWidth * 0.85)
+					{
+						FVector TriN = FVector::CrossProduct(P2 - P0, P1 - P0).GetSafeNormal();
+						if (!TriN.IsNearlyZero())
+						{
+							if (UpC >= UnderbustZMin - 3.5 && UpC <= UnderbustZMax + 1.5 && FVector::DotProduct(TriN, ForwardAxis) > 0.15)
+							{
+								OutwardUnderbustTris.Add({ Centroid, TriN });
+							}
+							// Candidate inverted underbust folded flap (filtered below against double-wall inner linings!).
+							if (LatAbsC <= TorsoHalfWidth * 0.80 &&
+								UpC >= UnderbustZMin - 2.0 && UpC <= UnderbustZMax &&
+								FVector::DotProduct(TriN, ForwardAxis) < -0.25 &&
+								FVector::DotProduct(TriN, UpAxis) > 0.30)
+							{
+								CandidateFlapTris.Add({ Centroid, TriN });
+							}
+							// Measure upper-bust garment slope from vertical (0 deg = vertical wall, 90 deg = horizontal tabletop shelf).
+							if (LatAbsC <= TorsoHalfWidth * 0.80 &&
+								UpC >= UpperBustShelfMinUp && UpC <= UpperBustShelfMaxUp &&
+								LatAbsC >= TorsoHalfWidth * 0.16 &&
+								FVector::DotProduct(TriN, ForwardAxis) > 0.05)
+							{
+								const double UpDot = FMath::Clamp(FVector::DotProduct(TriN, UpAxis), 0.0, 1.0);
+								UpperBustSlopeSamplesDeg.Add(static_cast<float>(FMath::RadiansToDegrees(FMath::Asin(UpDot))));
+							}
+						}
+					}
+				}
+
+				if (CandidateFlapTris.Num() > 0)
+				{
+					constexpr double FlapCellCm = 2.0;
+					TMap<FInt64Vector, TArray<int32>> OutwardGrid;
+					for (int32 oi = 0; oi < OutwardUnderbustTris.Num(); ++oi)
+					{
+						const FVector& OC = OutwardUnderbustTris[oi].Cent;
+						OutwardGrid.FindOrAdd(FInt64Vector(
+							FMath::FloorToInt64((OC.X - TorsoCenter.X) / FlapCellCm),
+							FMath::FloorToInt64((OC.Y - TorsoCenter.Y) / FlapCellCm),
+							FMath::FloorToInt64((OC.Z - TorsoCenter.Z) / FlapCellCm))).Add(oi);
+					}
+					for (const FUnderbustTriSample& Cand : CandidateFlapTris)
+					{
+						bool bCoveredByDoubleWallOuterShell = false;
+						const FInt64Vector CK(
+							FMath::FloorToInt64((Cand.Cent.X - TorsoCenter.X) / FlapCellCm),
+							FMath::FloorToInt64((Cand.Cent.Y - TorsoCenter.Y) / FlapCellCm),
+							FMath::FloorToInt64((Cand.Cent.Z - TorsoCenter.Z) / FlapCellCm));
+						for (int64 dz = -1; dz <= 1 && !bCoveredByDoubleWallOuterShell; ++dz)
+						{
+							for (int64 dy = -1; dy <= 1 && !bCoveredByDoubleWallOuterShell; ++dy)
+							{
+								for (int64 dx = -1; dx <= 1 && !bCoveredByDoubleWallOuterShell; ++dx)
+								{
+									const TArray<int32>* Bucket = OutwardGrid.Find(CK + FInt64Vector(dx, dy, dz));
+									if (!Bucket) continue;
+									for (int32 oi : *Bucket)
+									{
+										const FUnderbustTriSample& OutT = OutwardUnderbustTris[oi];
+										if (FVector::DotProduct(Cand.Norm, OutT.Norm) > -0.45) continue;
+										const FVector Delta = OutT.Cent - Cand.Cent;
+										const double Along = FVector::DotProduct(Delta, OutT.Norm);
+										if (Along >= -0.05 && Along <= 1.80)
+										{
+											const double TangSq = FMath::Max(0.0, Delta.SizeSquared() - Along * Along);
+											if (TangSq <= 1.65 * 1.65)
+											{
+												bCoveredByDoubleWallOuterShell = true;
+												break;
+											}
+										}
+									}
+								}
+							}
+						}
+						if (!bCoveredByDoubleWallOuterShell)
+						{
+							++Report.UnderbustFoldedFlapCount;
+						}
+					}
+				}
+
+				if (UpperBustSlopeSamplesDeg.Num() >= 6)
+				{
+					UpperBustSlopeSamplesDeg.Sort();
+					Report.UpperBustSlopeShelfDeg = GarmentFitInternal::QuantileSorted(UpperBustSlopeSamplesDeg, 0.85f);
+				}
+			}
+
+			if (BustConvexCrestSamples.Num() >= 6)
+			{
+				BustConvexCrestSamples.Sort();
+				Report.BustConvexCrestGapP90Mm = GarmentFitInternal::QuantileSorted(BustConvexCrestSamples, 0.90f);
+			}
+			if (HipTrochanterSamples.Num() >= 6)
+			{
+				HipTrochanterSamples.Sort();
+				Report.HipTrochanterGapP90Mm = GarmentFitInternal::QuantileSorted(HipTrochanterSamples, 0.90f);
+			}
+			const float GarmentBustProminenceMm = (GarmentBustLateralPeakFwd > -DBL_MAX * 0.5 && GarmentBustSternumFwd > -DBL_MAX * 0.5)
+				? static_cast<float>(FMath::Max(0.0, (GarmentBustLateralPeakFwd - GarmentBustSternumFwd) * 10.0))
+				: 0.0f;
+			if (BodyBustProminenceMm < 12.0f &&
+				Report.BustConvexCrestGapP90Mm > 22.0f &&
+				GarmentBustProminenceMm > 16.0f)
+			{
+				Report.bDetectedFlatMorphPhantomCup = true;
+			}
+
 			for (int32 z = 0; z < Zone_Count; ++z)
 			{
 				if (ZoneSamples[z].Num() == 0) continue;
@@ -1398,13 +1630,31 @@ namespace ADO_NS
 			}
 
 			// Determine verdict & actionable failure code
-			const bool bHasPoke = (Report.TotalPokeThroughVertexCount > 0);
+			const bool bHasVertexPoke = (Report.TotalPokeThroughVertexCount > 0);
+			const bool bHasChordOnlyPoke = (!bHasVertexPoke && Report.SubTriangleChordPokeCount > 0);
+			const bool bHasAnyPoke = (bHasVertexPoke || bHasChordOnlyPoke);
+			const bool bIsCapeStyle = Report.AppliedGarmentStyle.Equals(TEXT("cape"), ESearchCase::IgnoreCase);
+			const bool bIsRobeStyle = Report.AppliedGarmentStyle.Equals(TEXT("robe"), ESearchCase::IgnoreCase);
+			const float BustAirBubbleLimitMm = FMath::Max(EffUpperChestMax * 1.45f, bLooseUpperDrape ? 42.0f : 32.0f);
+			const bool bHasBustAirBubble = !bIsCapeStyle && !bIsRobeStyle &&
+				(BustConvexCrestSamples.Num() >= 8) &&
+				(Report.BustConvexCrestGapP90Mm > BustAirBubbleLimitMm);
+			const bool bHasTabletopShelf = !bIsCapeStyle &&
+				(BodyBustProminenceMm >= 25.0f) &&
+				(Report.UpperBustSlopeShelfDeg > 72.0f) &&
+				(Report.BustConvexCrestGapP90Mm > 18.0f);
+			const bool bHasUnderbustFlap = (Report.UnderbustFoldedFlapCount >= 3);
+			const float HipSaddlebagLimitMm = FMath::Max(EffWaistHipsMax * 1.65f + 15.0f, 58.0f);
+			const bool bHasHipSaddlebag = !bIsCapeStyle && !bIsRobeStyle &&
+				(HipTrochanterSamples.Num() >= 8) &&
+				(Report.HipTrochanterGapP90Mm > HipSaddlebagLimitMm);
+
 			if (BodyGrid.Tris.Num() == 0 || Report.ZoneMetrics.Num() == 0)
 			{
 				Report.bPassed = false;
 				Report.FailureCode = TEXT("GARMENT_NO_EVALUATED_GEOMETRY");
 			}
-			else if (Report.bDetectedFloatingGarment && bHasPoke)
+			else if (Report.bDetectedFloatingGarment && bHasAnyPoke)
 			{
 				Report.bPassed = false;
 				Report.FailureCode = TEXT("GARMENT_FLOATING_AND_POKE_THROUGH");
@@ -1416,10 +1666,40 @@ namespace ADO_NS
 				else if (Report.ShoulderSupportP90Mm > EffShoulderMax) Report.FailureCode = TEXT("GARMENT_FLOATING_SHOULDERS");
 				else Report.FailureCode = TEXT("GARMENT_FLOATING_SUPPORT_ZONE");
 			}
-			else if (bHasPoke)
+			else if (bHasVertexPoke)
 			{
 				Report.bPassed = false;
 				Report.FailureCode = TEXT("GARMENT_BODY_POKE_THROUGH");
+			}
+			else if (bHasChordOnlyPoke)
+			{
+				Report.bPassed = false;
+				Report.FailureCode = TEXT("GARMENT_TRIANGLE_CHORD_POKE_THROUGH");
+			}
+			else if (Report.bDetectedFlatMorphPhantomCup)
+			{
+				Report.bPassed = false;
+				Report.FailureCode = TEXT("GARMENT_FLAT_MORPH_PHANTOM_CUP_TENTPOLE");
+			}
+			else if (bHasUnderbustFlap)
+			{
+				Report.bPassed = false;
+				Report.FailureCode = TEXT("GARMENT_UNDERBUST_FOLDED_FLAP");
+			}
+			else if (bHasTabletopShelf)
+			{
+				Report.bPassed = false;
+				Report.FailureCode = TEXT("GARMENT_UPPER_BUST_TABLETOP_SHELF");
+			}
+			else if (bHasBustAirBubble)
+			{
+				Report.bPassed = false;
+				Report.FailureCode = TEXT("GARMENT_BUST_AIR_BUBBLE_HALO");
+			}
+			else if (bHasHipSaddlebag)
+			{
+				Report.bPassed = false;
+				Report.FailureCode = TEXT("GARMENT_HIP_SADDLEBAG_FLOAT");
 			}
 			else if (Report.bDetectedSkirtLampshade)
 			{
@@ -1471,7 +1751,7 @@ namespace ADO_NS
 			}
 
 			Report.SummaryLog = FString::Printf(
-				TEXT("[AgentDataOptics — GarmentFit] %s over %s (%s) | Verdict=%s (%s) | CollarP90=%.1fmm ShldrP90=%.1fmm BackP90=%.1fmm ChestP90=%.1fmm UnderbustP50=%.1fmm%s | PokeVerts=%d HoverVerts=%d Zones=%d"),
+				TEXT("[AgentDataOptics — GarmentFit] %s over %s (%s) | Verdict=%s (%s) | CollarP90=%.1fmm ShldrP90=%.1fmm BackP90=%.1fmm ChestP90=%.1fmm BustCrestP90=%.1fmm HipTrochP90=%.1fmm UnderbustP50=%.1fmm%s | PokeVerts=%d ChordPokes=%d(%.1fmm) HoverVerts=%d Zones=%d"),
 				*Report.GarmentComponentName,
 				*Report.BodyComponentName,
 				*Report.AppliedGarmentStyle,
@@ -1481,9 +1761,13 @@ namespace ADO_NS
 				Report.ShoulderSupportP90Mm,
 				Report.UpperBackP90Mm,
 				Report.UpperChestP90Mm,
+				Report.BustConvexCrestGapP90Mm,
+				Report.HipTrochanterGapP90Mm,
 				Report.UnderbustDrapeP50Mm,
 				Report.bDetectedUnderbustShrinkWrap ? TEXT(" [ShrinkWrapWarn]") : TEXT(""),
 				Report.TotalPokeThroughVertexCount,
+				Report.SubTriangleChordPokeCount,
+				Report.WorstChordPokeMm,
 				Report.TotalSupportHoverVertexCount,
 				Report.ZoneMetrics.Num());
 

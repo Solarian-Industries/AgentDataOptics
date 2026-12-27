@@ -71,6 +71,12 @@ namespace ADO_NS
 		int32 PinnedBorderVertexCount = 0;
 		float PinnedBorderMaxDriftMm = 0.0f;
 		int32 FoldedOrDegenerateTriangleCount = 0;
+		float MaxRelativeUvAreaStretchRatio = 1.0f;
+		float P95RelativeUvAreaStretchRatio = 1.0f;
+		float MaxRelativeUvAnisotropyRatio = 1.0f;
+		float BaseRoughnessMean = -1.0f;
+		float DeformedRoughnessMean = -1.0f;
+		float RoughnessStrainDelta = 0.0f;
 		FVector WorstDisplacementWorldLocation = FVector::ZeroVector;
 		FString DiagnosticStripPngPath;
 		FString SummaryLog;

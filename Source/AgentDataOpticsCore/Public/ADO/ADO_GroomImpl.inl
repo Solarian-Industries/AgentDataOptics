@@ -11,11 +11,16 @@
 
 #include "AssetCompilingManager.h"
 #include "Components/PrimitiveComponent.h"
+#include "Engine/SkeletalMesh.h"
+#include "Engine/StaticMesh.h"
 #include "Engine/World.h"
 #include "FXSystem.h"
 #include "GameFramework/Actor.h"
 #include "GroomAsset.h"
+#include "GroomAssetCards.h"
+#include "GroomAssetInterpolation.h"
 #include "GroomBindingAsset.h"
+#include "StaticMeshResources.h"
 #include "GroomBindingBuilder.h"
 #include "GroomComponent.h"
 #include "GroomDeformerBuilder.h"
@@ -935,6 +940,130 @@ namespace ADO_NS
 				Report.FailureCodes.AddUnique(TEXT("GROOM_GLOBAL_INTERP_ZERO_RBF_RDG_CRASH_HAZARD"));
 			}
 
+			// 1. Audit Cross-Mesh UGroomBindingAsset Source vs Target RefPose offset & Multi-LOD Strands ClusterBulkData MaxLOD.
+			UGroomAsset* LiveGroomAsset = GroomComponent->GroomAsset.Get();
+			if (UGroomBindingAsset* BindingAsset = GroomComponent->BindingAsset.Get())
+			{
+				const USkeletalMesh* SrcMesh = BindingAsset->GetSourceSkeletalMesh();
+				const USkeletalMesh* TgtMesh = BindingAsset->GetTargetSkeletalMesh();
+				if (SrcMesh && TgtMesh && SrcMesh != TgtMesh)
+				{
+					struct FHeadRefTierLoc { int32 Tier = 0; FVector Loc = FVector::ZeroVector; };
+					auto EvalHeadRefPoseOrigin = [](const USkeletalMesh* Skel, int32 ForceTier) -> FHeadRefTierLoc
+					{
+						if (!Skel) return {};
+						const FReferenceSkeleton& RefSkel = Skel->GetRefSkeleton();
+						auto EvalBoneCS = [&](int32 BoneIdx) -> FVector
+						{
+							const TArray<FTransform>& Pose = RefSkel.GetRefBonePose();
+							FTransform Acc = FTransform::Identity;
+							int32 Cur = BoneIdx;
+							int32 Guard = 0;
+							while (Cur != INDEX_NONE && Pose.IsValidIndex(Cur) && Guard++ < 256)
+							{
+								Acc = Acc * Pose[Cur];
+								Cur = RefSkel.GetParentIndex(Cur);
+							}
+							return Acc.GetLocation();
+						};
+						auto FindLastAlphaTokenBone = [&](const TCHAR* TargetTok, const TCHAR* ExcludeSub) -> int32
+						{
+							for (int32 b = 0; b < RefSkel.GetRawBoneNum(); ++b)
+							{
+								const FString Raw = RefSkel.GetBoneName(b).ToString();
+								if (Raw.Equals(TargetTok, ESearchCase::IgnoreCase)) return b;
+							}
+							int32 MatchIdx = INDEX_NONE;
+							int32 MatchCount = 0;
+							for (int32 b = 0; b < RefSkel.GetRawBoneNum(); ++b)
+							{
+								const FString Lower = RefSkel.GetBoneName(b).ToString().ToLower();
+								if (ExcludeSub && Lower.Contains(ExcludeSub)) continue;
+								FString LastTok;
+								FString CurTok;
+								for (int32 ci = 0; ci <= Lower.Len(); ++ci)
+								{
+									const TCHAR Ch = (ci < Lower.Len()) ? Lower[ci] : TEXT('\0');
+									if (FChar::IsAlpha(Ch)) CurTok.AppendChar(Ch);
+									else if (!CurTok.IsEmpty()) { LastTok = CurTok; CurTok.Reset(); }
+								}
+								if (LastTok == TargetTok) { MatchIdx = b; ++MatchCount; }
+							}
+							return (MatchCount == 1) ? MatchIdx : INDEX_NONE;
+						};
+
+						if (ForceTier == 0 || ForceTier == 1)
+						{
+							const int32 HeadIdx = FindLastAlphaTokenBone(TEXT("head"), TEXT("end"));
+							if (HeadIdx != INDEX_NONE) return { 1, EvalBoneCS(HeadIdx) };
+						}
+						if (ForceTier == 0 || ForceTier == 2)
+						{
+							int32 NeckIdx = RefSkel.FindBoneIndex(FName(TEXT("neck_02")));
+							if (NeckIdx == INDEX_NONE) NeckIdx = RefSkel.FindBoneIndex(FName(TEXT("neck_01")));
+							if (NeckIdx == INDEX_NONE) NeckIdx = FindLastAlphaTokenBone(TEXT("neck"), TEXT("end"));
+							if (NeckIdx != INDEX_NONE) return { 2, EvalBoneCS(NeckIdx) };
+						}
+						if (ForceTier == 0 || ForceTier == 3)
+						{
+							const FBox ImpBox = Skel->GetImportedBounds().GetBox();
+							if (ImpBox.IsValid)
+							{
+								return { 3, FVector(ImpBox.GetCenter().X, ImpBox.GetCenter().Y, ImpBox.Max.Z) };
+							}
+						}
+						return {};
+					};
+					FHeadRefTierLoc SrcHead = EvalHeadRefPoseOrigin(SrcMesh, 0);
+					FHeadRefTierLoc TgtHead = EvalHeadRefPoseOrigin(TgtMesh, 0);
+					if (SrcHead.Tier > 0 && TgtHead.Tier > 0 && SrcHead.Tier != TgtHead.Tier)
+					{
+						// Never compare a "head" bone against a "neck" bone or ImportedBounds Max.Z; fall back to matched Tier 3 bounds!
+						SrcHead = EvalHeadRefPoseOrigin(SrcMesh, 3);
+						TgtHead = EvalHeadRefPoseOrigin(TgtMesh, 3);
+					}
+					if (SrcHead.Tier > 0 && SrcHead.Tier == TgtHead.Tier)
+					{
+						Report.CrossMeshBindingRefPoseOffsetMm = static_cast<float>(FVector::Distance(SrcHead.Loc, TgtHead.Loc) * 10.0);
+						if (Report.CrossMeshBindingRefPoseOffsetMm > 15.0f)
+						{
+							Report.FailureCodes.AddUnique(TEXT("GROOM_CROSS_MESH_BINDING_REFPOSE_OFFSET"));
+						}
+					}
+				}
+			}
+
+			float MinConfiguredVisibleScreenSize = 1.0f;
+			if (LiveGroomAsset)
+			{
+				const TArray<FHairGroupsLOD>& LodGroups = LiveGroomAsset->GetHairGroupsLOD();
+				const TArray<FHairGroupPlatformData>& PlatDatas = LiveGroomAsset->GetHairGroupsPlatformData();
+				for (int32 g = 0; g < LodGroups.Num(); ++g)
+				{
+					const int32 CookedClusterLods = (PlatDatas.IsValidIndex(g) && PlatDatas[g].Strands.ClusterBulkData.IsValid())
+						? PlatDatas[g].Strands.ClusterBulkData.Header.LODInfos.Num()
+						: INDEX_NONE;
+					for (int32 l = 0; l < LodGroups[g].LODs.Num(); ++l)
+					{
+						const FHairLODSettings& LodSet = LodGroups[g].LODs[l];
+						if (!LodSet.bVisible) continue;
+						MinConfiguredVisibleScreenSize = FMath::Min(MinConfiguredVisibleScreenSize, LodSet.ScreenSize);
+						if (LodSet.GeometryType == EGroomGeometryType::Strands && CookedClusterLods > 0 && l >= CookedClusterLods)
+						{
+							++Report.UncookedStrandsLodMismatchCount;
+						}
+					}
+				}
+				if (Report.UncookedStrandsLodMismatchCount > 0)
+				{
+					Report.FailureCodes.AddUnique(TEXT("GROOM_STRANDS_LOD_EXCEEDS_COOKED_CLUSTER_MAXLOD"));
+				}
+			}
+
+			FBox GroomFocusBounds(ForceInit);
+			float ActiveCamDist = 50.0f;
+			float ActiveCamFov = 32.0f;
+
 			if (Session.HasHardwareRhi() && !bZeroRbfRdgCrashHazard)
 			{
 				// Prefer live component bounds when pre-render readback was static RestResource (so animated/crouched
@@ -1048,6 +1177,59 @@ namespace ADO_NS
 						}
 					}
 				}
+
+				GroomFocusBounds = Bounds;
+				ActiveCamDist = Dist;
+				ActiveCamFov = FovDeg;
+
+				if (Report.bReadDifferentialHairPass &&
+					Report.bHairMaterialValid &&
+					GroomData.WorldPoints.Num() > 0 &&
+					Report.DifferentialHairPixelCount == 0)
+				{
+					Report.FailureCodes.AddUnique(TEXT("GROOM_BOUND_ZERO_VISIBLE_PIXELS"));
+				}
+
+				// Multi-distance wide-shot LOD probe (3.2x camera distance): detects ClusterBulkData MaxLOD culling / LOD 1+ bald collapse.
+				if (Report.DifferentialHairPixelCount >= 24 && MinConfiguredVisibleScreenSize <= 0.20f)
+				{
+					const FVector Center = Bounds.GetCenter();
+					const FVector OutDir = (CamLoc - Center).GetSafeNormal();
+					const float WideDist = Dist * 3.2f;
+					const FVector WideCamLoc = Center + (OutDir.IsNearlyZero() ? FVector(0.45, 0.92, 0.12).GetSafeNormal() : OutDir) * WideDist;
+					const FRotator WideCamRot = (Center - WideCamLoc).Rotation();
+					FAovFrame WideWithHair, WideNoHair;
+					if (Session.CaptureAovFrame(ShowComps, WideCamLoc, WideCamRot, /*bOrtho=*/false, FovDeg, /*bBase=*/false, /*bHdr=*/true, WideWithHair, /*bEnableHair=*/true) &&
+						Session.CaptureAovFrame(ShowComps, WideCamLoc, WideCamRot, /*bOrtho=*/false, FovDeg, /*bBase=*/false, /*bHdr=*/true, WideNoHair, /*bEnableHair=*/false) &&
+						WideWithHair.HdrColorPixels.Num() == ExpectedTotalPx &&
+						WideNoHair.HdrColorPixels.Num() == ExpectedTotalPx &&
+						WideWithHair.DepthPixels.Num() == ExpectedTotalPx &&
+						WideNoHair.DepthPixels.Num() == ExpectedTotalPx)
+					{
+						const float WideMaxFg = WideDist * 3.0f;
+						for (int32 i = 0; i < ExpectedTotalPx; ++i)
+						{
+							const FLinearColor& A = WideWithHair.HdrColorPixels[i];
+							const FLinearColor& B = WideNoHair.HdrColorPixels[i];
+							const float ColorDiff = FMath::Abs(A.R - B.R) + FMath::Abs(A.G - B.G) + FMath::Abs(A.B - B.B);
+							const float DA = WideWithHair.DepthPixels[i].R;
+							const float DB = WideNoHair.DepthPixels[i].R;
+							const bool bWideHitOverBg =
+								(FMath::IsFinite(DA) && DA > 0.5f && DA < WideMaxFg) &&
+								(!FMath::IsFinite(DB) || DB >= WideMaxFg);
+							if (ColorDiff > 0.015f || bWideHitOverBg || (FMath::IsFinite(DA - DB) && FMath::Abs(DA - DB) > 0.05f && FMath::Abs(DA - DB) < 500.0f))
+							{
+								++Report.WideShotHairPixelCount;
+							}
+						}
+						const double Span = FMath::Max(Bounds.GetSize().GetMax(), 10.0);
+						const double ApproxWideFootprintPx = (Span / FMath::Max(2.0 * WideDist * FMath::Tan(FMath::DegreesToRadians(FovDeg * 0.5)), 1.0)) * SafeRes;
+						if (Report.WideShotHairPixelCount == 0 && ApproxWideFootprintPx >= 12.0)
+						{
+							Report.FailureCodes.AddUnique(TEXT("GROOM_DISTANCE_LOD_BALD_COLLAPSE"));
+						}
+					}
+				}
 			}
 
 			if (GroomData.WorldPoints.Num() > 0)
@@ -1114,6 +1296,381 @@ namespace ADO_NS
 					}
 				}
 				Report.GpuStrandsWorldBounds = WorldBounds;
+
+				struct FGroomDefectMarker
+				{
+					FVector WorldPos = FVector::ZeroVector;
+					uint8 Kind = 0; // 0=HelmetDomePoke(Red), 1=StrapPoke(Orange), 2=RimKink(Yellow), 3=SkullPenetration(Magenta)
+				};
+				TArray<FGroomDefectMarker> DefectMarkers;
+				auto AddDefectMarkerCapped = [&DefectMarkers](const FVector& Pos, uint8 Kind)
+				{
+					if (DefectMarkers.Num() < 2048)
+					{
+						DefectMarkers.Add({ Pos, Kind });
+					}
+				};
+
+				// Build common StrandRanges across all strands for skull SDF, strap obstacles, rim kinks, and direction checks.
+				TArray<TPair<int32, int32>> AllStrandRanges;
+				{
+					int32 CurStart = 0;
+					for (int32 i = 1; i < GroomData.WorldPoints.Num(); ++i)
+					{
+						const bool bStart = (GroomData.PointTypes[i] == 1u) || (GroomData.PointUCoords[i] < GroomData.PointUCoords[i - 1]);
+						if (bStart)
+						{
+							AllStrandRanges.Add(TPair<int32, int32>(CurStart, i));
+							CurStart = i;
+						}
+					}
+					if (CurStart < GroomData.WorldPoints.Num())
+					{
+						AllStrandRanges.Add(TPair<int32, int32>(CurStart, GroomData.WorldPoints.Num()));
+					}
+				}
+
+				// Resolve primary bound Head/Face parent component for Skull/Ear SDF & Headgear Seating audits.
+				USkinnedMeshComponent* PrimaryHeadParent = nullptr;
+				for (const TWeakObjectPtr<USkinnedMeshComponent>& WeakP : WeakBoundParents)
+				{
+					USkinnedMeshComponent* Cand = WeakP.Get();
+					if (!IsValid(Cand)) continue;
+					if (!PrimaryHeadParent) PrimaryHeadParent = Cand;
+					const FString Lower = Cand->GetName().ToLower();
+					if (Lower.Contains(TEXT("face")) || Lower.Contains(TEXT("head")))
+					{
+						PrimaryHeadParent = Cand;
+						break;
+					}
+				}
+				const FActualGpuMeshReadbackData* HeadGeom = PrimaryHeadParent ? Session.GetOrReadGeometry(PrimaryHeadParent) : nullptr;
+				FTransform PosedHeadDeltaWorld = FTransform::Identity;
+				bool bHasPosedHeadDelta = false;
+				if (PrimaryHeadParent && PrimaryHeadParent->GetSkinnedAsset())
+				{
+					const FReferenceSkeleton& HRef = PrimaryHeadParent->GetSkinnedAsset()->GetRefSkeleton();
+					int32 HBoneIdx = HRef.FindBoneIndex(FName(TEXT("head")));
+					if (HBoneIdx == INDEX_NONE) HBoneIdx = HRef.FindBoneIndex(FName(TEXT("Head")));
+					if (HBoneIdx != INDEX_NONE && HBoneIdx < PrimaryHeadParent->GetNumComponentSpaceTransforms())
+					{
+						const TArray<FTransform>& RefPoses = HRef.GetRefBonePose();
+						FTransform RefHeadCS = FTransform::Identity;
+						int32 CurB = HBoneIdx;
+						int32 Guard = 0;
+						while (CurB != INDEX_NONE && RefPoses.IsValidIndex(CurB) && Guard++ < 256)
+						{
+							RefHeadCS = RefHeadCS * RefPoses[CurB];
+							CurB = HRef.GetParentIndex(CurB);
+						}
+						const FTransform ParentXf = PrimaryHeadParent->GetComponentTransform();
+						const FTransform RefHeadWorld = RefHeadCS * ParentXf;
+						const FTransform LiveHeadWorld = PrimaryHeadParent->GetBoneTransform(HBoneIdx, ParentXf);
+						if (!RefHeadWorld.ContainsNaN() && !LiveHeadWorld.ContainsNaN())
+						{
+							PosedHeadDeltaWorld = RefHeadWorld.Inverse() * LiveHeadWorld;
+							bHasPosedHeadDelta = !PosedHeadDeltaWorld.ContainsNaN();
+						}
+					}
+				}
+				FVector HeadUpAxis = PrimaryHeadParent
+					? PrimaryHeadParent->GetComponentTransform().TransformVector(FVector::UpVector).GetSafeNormal()
+					: GroomComponent->GetComponentTransform().TransformVector(FVector::UpVector).GetSafeNormal();
+				if (HeadUpAxis.IsNearlyZero()) HeadUpAxis = FVector::UpVector;
+				if (bHasPosedHeadDelta)
+				{
+					const FVector PosedUp = PosedHeadDeltaWorld.TransformVectorNoScale(HeadUpAxis).GetSafeNormal();
+					if (!PosedUp.IsNearlyZero()) HeadUpAxis = PosedUp;
+				}
+
+				// 2a. Bound Skull / Ear welded-triangle SDF (catches p==0 scalp root detachment & interior cranium/ear penetration).
+				if (HeadGeom && HeadGeom->WorldPositions.Num() >= 4 && HeadGeom->Indices.Num() >= 3 && WorldBounds.IsValid)
+				{
+					const FBox QueryHeadWindow = WorldBounds.ExpandBy(8.0);
+					constexpr double SkullWeldCm = 0.05;
+					constexpr double SkullWeldSq = SkullWeldCm * SkullWeldCm;
+					const FVector SkullOrigin = QueryHeadWindow.GetCenter();
+
+					TArray<int32> HeadToWeld;
+					HeadToWeld.Init(INDEX_NONE, HeadGeom->WorldPositions.Num());
+					TArray<FVector> SkullWeldPos;
+					TMap<FInt64Vector, TArray<int32>> SkullWeldMap;
+					for (int32 hv = 0; hv < HeadGeom->WorldPositions.Num(); ++hv)
+					{
+						if (HeadGeom->ValidSectionVertexMask.IsValidIndex(hv) && !HeadGeom->ValidSectionVertexMask[hv]) continue;
+						const FVector& HP = HeadGeom->WorldPositions[hv];
+						if (HP.ContainsNaN() || !QueryHeadWindow.IsInsideOrOn(HP)) continue;
+						const FInt64Vector Key(
+							FMath::FloorToInt64((HP.X - SkullOrigin.X) / SkullWeldCm),
+							FMath::FloorToInt64((HP.Y - SkullOrigin.Y) / SkullWeldCm),
+							FMath::FloorToInt64((HP.Z - SkullOrigin.Z) / SkullWeldCm));
+						int32 Found = INDEX_NONE;
+						for (int64 dz = -1; dz <= 1 && Found == INDEX_NONE; ++dz)
+						{
+							for (int64 dy = -1; dy <= 1 && Found == INDEX_NONE; ++dy)
+							{
+								for (int64 dx = -1; dx <= 1 && Found == INDEX_NONE; ++dx)
+								{
+									if (const TArray<int32>* B = SkullWeldMap.Find(Key + FInt64Vector(dx, dy, dz)))
+									{
+										for (int32 Cand : *B)
+										{
+											if (FVector::DistSquared(HP, SkullWeldPos[Cand]) <= SkullWeldSq)
+											{
+												Found = Cand;
+												break;
+											}
+										}
+									}
+								}
+							}
+						}
+						if (Found != INDEX_NONE) HeadToWeld[hv] = Found;
+						else
+						{
+							const int32 NewW = SkullWeldPos.Add(HP);
+							SkullWeldMap.FindOrAdd(Key).Add(NewW);
+							HeadToWeld[hv] = NewW;
+						}
+					}
+
+					struct FSkullTri
+					{
+						FVector P0, P1, P2, FaceN;
+						int32 W0, W1, W2;
+						bool bTouchesOpenRim = false;
+					};
+					TArray<FSkullTri> SkullTris;
+					TArray<FVector> WeldPseudoN;
+					WeldPseudoN.Init(FVector::ZeroVector, SkullWeldPos.Num());
+					TMap<uint64, int32> SkullEdgeUse;
+					auto MakeSkullEdge = [](int32 A, int32 B) -> uint64
+					{
+						return (static_cast<uint64>(static_cast<uint32>(FMath::Min(A, B))) << 32) | static_cast<uint32>(FMath::Max(A, B));
+					};
+
+					for (int32 t = 0; t + 2 < HeadGeom->Indices.Num(); t += 3)
+					{
+						const int32 I0 = static_cast<int32>(HeadGeom->Indices[t]);
+						const int32 I1 = static_cast<int32>(HeadGeom->Indices[t + 1]);
+						const int32 I2 = static_cast<int32>(HeadGeom->Indices[t + 2]);
+						if (!HeadToWeld.IsValidIndex(I0) || !HeadToWeld.IsValidIndex(I1) || !HeadToWeld.IsValidIndex(I2)) continue;
+						const int32 W0 = HeadToWeld[I0], W1 = HeadToWeld[I1], W2 = HeadToWeld[I2];
+						if (W0 == INDEX_NONE || W1 == INDEX_NONE || W2 == INDEX_NONE || W0 == W1 || W1 == W2 || W2 == W0) continue;
+						const FVector& P0 = HeadGeom->WorldPositions[I0];
+						const FVector& P1 = HeadGeom->WorldPositions[I1];
+						const FVector& P2 = HeadGeom->WorldPositions[I2];
+						// UE left-handed outward cross product matches SoftwareRasterizeAovFrame & FBodyTriGrid
+						const FVector RawCross = FVector::CrossProduct(P2 - P0, P1 - P0);
+						const double Len = RawCross.Size();
+						if (Len <= 1.0e-8) continue;
+						const FVector FN = RawCross / Len;
+						SkullTris.Add({ P0, P1, P2, FN, W0, W1, W2, false });
+						WeldPseudoN[W0] += RawCross;
+						WeldPseudoN[W1] += RawCross;
+						WeldPseudoN[W2] += RawCross;
+						++SkullEdgeUse.FindOrAdd(MakeSkullEdge(W0, W1));
+						++SkullEdgeUse.FindOrAdd(MakeSkullEdge(W1, W2));
+						++SkullEdgeUse.FindOrAdd(MakeSkullEdge(W2, W0));
+					}
+					for (FVector& PN : WeldPseudoN) PN = PN.GetSafeNormal();
+
+					if (SkullTris.Num() >= 8)
+					{
+						TBitArray<> SkullBoundaryVert(false, SkullWeldPos.Num());
+						for (const TPair<uint64, int32>& KV : SkullEdgeUse)
+						{
+							if (KV.Value == 1)
+							{
+								const int32 A = static_cast<int32>(KV.Key >> 32);
+								const int32 B = static_cast<int32>(KV.Key & 0xFFFFFFFFu);
+								if (SkullBoundaryVert.IsValidIndex(A)) SkullBoundaryVert[A] = true;
+								if (SkullBoundaryVert.IsValidIndex(B)) SkullBoundaryVert[B] = true;
+							}
+						}
+
+						constexpr double SkullCellCm = 3.5;
+						TMap<FInt64Vector, TArray<int32>> SkullGrid;
+						for (int32 ti = 0; ti < SkullTris.Num(); ++ti)
+						{
+							FSkullTri& ST = SkullTris[ti];
+							ST.bTouchesOpenRim = SkullBoundaryVert[ST.W0] || SkullBoundaryVert[ST.W1] || SkullBoundaryVert[ST.W2];
+							const FVector TMin = ST.P0.ComponentMin(ST.P1).ComponentMin(ST.P2);
+							const FVector TMax = ST.P0.ComponentMax(ST.P1).ComponentMax(ST.P2);
+							const int64 MinX = FMath::FloorToInt64((TMin.X - SkullOrigin.X) / SkullCellCm);
+							const int64 MaxX = FMath::FloorToInt64((TMax.X - SkullOrigin.X) / SkullCellCm);
+							const int64 MinY = FMath::FloorToInt64((TMin.Y - SkullOrigin.Y) / SkullCellCm);
+							const int64 MaxY = FMath::FloorToInt64((TMax.Y - SkullOrigin.Y) / SkullCellCm);
+							const int64 MinZ = FMath::FloorToInt64((TMin.Z - SkullOrigin.Z) / SkullCellCm);
+							const int64 MaxZ = FMath::FloorToInt64((TMax.Z - SkullOrigin.Z) / SkullCellCm);
+							if ((MaxX - MinX + 1) * (MaxY - MinY + 1) * (MaxZ - MinZ + 1) <= 128)
+							{
+								for (int64 cz = MinZ; cz <= MaxZ; ++cz)
+									for (int64 cy = MinY; cy <= MaxY; ++cy)
+										for (int64 cx = MinX; cx <= MaxX; ++cx)
+											SkullGrid.FindOrAdd(FInt64Vector(cx, cy, cz)).Add(ti);
+							}
+						}
+
+						const int32 SkullStrandStride = FMath::Max(1, AllStrandRanges.Num() / 2048);
+						int32 SampledRootCount = 0;
+						for (int32 sIdx = 0; sIdx < AllStrandRanges.Num(); sIdx += SkullStrandStride)
+						{
+							const int32 RStart = AllStrandRanges[sIdx].Key;
+							const int32 REnd = AllStrandRanges[sIdx].Value;
+							for (int32 p = RStart; p < REnd; ++p)
+							{
+								const FVector& SP = GroomData.WorldPoints[p];
+								if (SP.ContainsNaN() || !FMath::IsFinite(SP.X) || !FMath::IsFinite(SP.Y) || !FMath::IsFinite(SP.Z)) continue;
+								const FInt64Vector CKey(
+									FMath::FloorToInt64((SP.X - SkullOrigin.X) / SkullCellCm),
+									FMath::FloorToInt64((SP.Y - SkullOrigin.Y) / SkullCellCm),
+									FMath::FloorToInt64((SP.Z - SkullOrigin.Z) / SkullCellCm));
+								double BestD2 = DBL_MAX;
+								int32 BestT = INDEX_NONE;
+								FVector BestCP = FVector::ZeroVector;
+								for (int64 dz = -1; dz <= 1; ++dz)
+								{
+									for (int64 dy = -1; dy <= 1; ++dy)
+									{
+										for (int64 dx = -1; dx <= 1; ++dx)
+										{
+											if (const TArray<int32>* Bucket = SkullGrid.Find(CKey + FInt64Vector(dx, dy, dz)))
+											{
+												for (int32 ti : *Bucket)
+												{
+													const FSkullTri& ST = SkullTris[ti];
+													const FVector CP = FMath::ClosestPointOnTriangleToPoint(SP, ST.P0, ST.P1, ST.P2);
+													const double D2 = FVector::DistSquared(SP, CP);
+													if (D2 < BestD2)
+													{
+														BestD2 = D2;
+														BestT = ti;
+														BestCP = CP;
+													}
+												}
+											}
+										}
+									}
+								}
+								if (p == RStart)
+								{
+									++SampledRootCount;
+									const float RootDistMm = (BestT != INDEX_NONE) ? static_cast<float>(FMath::Sqrt(BestD2) * 10.0) : 50.0f;
+									Report.MaxScalpRootDistanceMm = FMath::Max(Report.MaxScalpRootDistanceMm, RootDistMm);
+									if (RootDistMm > 15.0f)
+									{
+										++Report.DetachedScalpRootCount;
+									}
+								}
+								else if (BestT != INDEX_NONE && BestD2 <= 9.0) // <= 3.0 cm inside cranium/ear shell
+								{
+									const FSkullTri& ST = SkullTris[BestT];
+									if (!ST.bTouchesOpenRim)
+									{
+										const FVector Bary = FMath::ComputeBaryCentric2D(BestCP, ST.P0, ST.P1, ST.P2);
+										FVector InterpN = (WeldPseudoN[ST.W0] * Bary.X + WeldPseudoN[ST.W1] * Bary.Y + WeldPseudoN[ST.W2] * Bary.Z).GetSafeNormal();
+										if (InterpN.IsNearlyZero()) InterpN = ST.FaceN;
+										const double SignedCm = FVector::DotProduct(SP - BestCP, InterpN);
+										if (SignedCm < -0.25) // > 2.5 mm inward penetration into closed cranium/ear
+										{
+											++Report.InteriorSkullPenetratingPointCount;
+											Report.MaxInteriorSkullPenetrationMm = FMath::Max(
+												Report.MaxInteriorSkullPenetrationMm,
+												static_cast<float>(-SignedCm * 10.0));
+											AddDefectMarkerCapped(SP, 3u);
+										}
+									}
+								}
+							}
+						}
+						if (SampledRootCount >= 8 && Report.DetachedScalpRootCount > FMath::Max(4, SampledRootCount / 8))
+						{
+							Report.FailureCodes.AddUnique(TEXT("GROOM_SCALP_ROOT_DETACHMENT"));
+						}
+						if (Report.InteriorSkullPenetratingPointCount > 0)
+						{
+							Report.FailureCodes.AddUnique(TEXT("GROOM_INTERIOR_SKULL_OR_EAR_PENETRATION"));
+						}
+					}
+				}
+
+				// 2b. Updo-to-Mullet 180-degree root-to-tip vertical direction inversion vs Rest pose (when simulation is off).
+				if (bReadFromDeformedVram && LiveGroomAsset && AllStrandRanges.Num() >= 8)
+				{
+					bool bAnySimActive = false;
+					for (int32 g = 0; g < static_cast<int32>(GroomComponent->GetGroupCount()); ++g)
+					{
+						if (LiveGroomAsset->IsSimulationEnable(g, 0) || GroomComponent->IsSimulationEnable(g, 0))
+						{
+							bAnySimActive = true;
+							break;
+						}
+					}
+#if WITH_EDITORONLY_DATA
+					if (!bAnySimActive && LiveGroomAsset->CanRebuildFromDescription())
+					{
+						const FHairDescriptionGroups& DescGroups = LiveGroomAsset->GetHairDescriptionGroups();
+						TArray<FVector> RestRootToTipDirs;
+						const bool bApplyHeadDeltaToRest = bHasPosedHeadDelta &&
+							(GroomComponent->GetAttachParent() == PrimaryHeadParent) &&
+							GroomComponent->GetAttachSocketName().IsNone();
+						const FTransform GroomXf = bApplyHeadDeltaToRest
+							? (GroomComponent->GetComponentTransform() * PosedHeadDeltaWorld)
+							: GroomComponent->GetComponentTransform();
+						for (const FHairDescriptionGroup& DG : DescGroups.HairGroups)
+						{
+							const TArray<FVector3f>& Pts = DG.Strands.StrandsPoints.PointsPosition;
+							const TArray<uint16>& Counts = DG.Strands.StrandsCurves.CurvesCount;
+							int32 Off = 0;
+							for (uint16 Cnt : Counts)
+							{
+								if (Cnt >= 2 && (Off + Cnt) <= Pts.Num())
+								{
+									const FVector R0 = GroomXf.TransformPosition(FVector(Pts[Off]));
+									const FVector R1 = GroomXf.TransformPosition(FVector(Pts[Off + Cnt - 1]));
+									RestRootToTipDirs.Add(R1 - R0);
+								}
+								Off += Cnt;
+							}
+						}
+						if (RestRootToTipDirs.Num() == AllStrandRanges.Num())
+						{
+							int32 UpdoStrandCount = 0;
+							for (int32 s = 0; s < AllStrandRanges.Num(); ++s)
+							{
+								const FVector& RestVec = RestRootToTipDirs[s];
+								const double RestUp = FVector::DotProduct(RestVec, HeadUpAxis);
+								if (RestUp > 4.0) // Genuine upward-swept updo/bun strand (> 4 cm rise)
+								{
+									++UpdoStrandCount;
+									const int32 RS = AllStrandRanges[s].Key;
+									const int32 RE = AllStrandRanges[s].Value;
+									if (RE - RS >= 2)
+									{
+										const FVector& L0 = GroomData.WorldPoints[RS];
+										const FVector& L1 = GroomData.WorldPoints[RE - 1];
+										if (FMath::IsFinite(L0.X) && FMath::IsFinite(L1.X))
+										{
+											const FVector LiveVec = L1 - L0;
+											const double LiveUp = FVector::DotProduct(LiveVec, HeadUpAxis);
+											if (LiveUp < -4.0 &&
+												FVector::DotProduct(RestVec.GetSafeNormal(), LiveVec.GetSafeNormal()) < -0.5)
+											{
+												++Report.InvertedDirectionStrandCount;
+											}
+										}
+									}
+								}
+							}
+							if (UpdoStrandCount >= 8 && Report.InvertedDirectionStrandCount > FMath::Max(4, UpdoStrandCount / 6))
+							{
+								Report.FailureCodes.AddUnique(TEXT("GROOM_UPDO_MULLET_DIRECTION_INVERSION"));
+							}
+						}
+					}
+#endif
+				}
 
 				if (OptionalHeadgearComponent)
 				{
@@ -1262,8 +1819,9 @@ namespace ADO_NS
 							// Isolate the primary helmet shell component(s) via connected-component Union-Find over welded vertices.
 							// Real game helmets bundle the main double-walled Kevlar/plate dome with smaller disconnected sub-parts:
 							// open-backed interior Velcro foam pads, side screw bolts, buckles, and dangling chinstraps.
-							// Without primary-shell isolation, open-backed pads/bolts flip bIsOpenSingleWalledHelmet=true, pads
-							// block interior cavity LOS rays, and dangling chinstraps drag HelmetMinUp/CrownMinUp down to the chin!
+							// Secondary exterior chinstraps/buckles/webbing extending below the crown are retained separately
+							// in SecondaryStrapTris so cheek/chinstrap hair interpenetration is caught cleanly!
+							TArray<FHelmetTri> SecondaryStrapTris;
 							int32 OpenBoundaryEdgeCount = 0;
 							{
 								TArray<int32> DsuParent;
@@ -1381,6 +1939,23 @@ namespace ADO_NS
 										}
 										if (FilteredTris.Num() > 0 && ShellBox.IsValid)
 										{
+											const double StrapCutoffUp = ShellMinUp + (ShellMaxUp - ShellMinUp) * 0.35;
+											for (const FHelmetTri& Tri : HelmetTris)
+											{
+												const int32* CompIdx = RootToComp.Find(FindDsuRoot(Tri.W0));
+												if (CompIdx && !KeepComp[*CompIdx])
+												{
+													const double TriMinU = FMath::Min3(
+														FVector::DotProduct(Tri.P0, HelmetUpAxis),
+														FVector::DotProduct(Tri.P1, HelmetUpAxis),
+														FVector::DotProduct(Tri.P2, HelmetUpAxis));
+													// Retain cheek/chin straps & exterior rim buckles while excluding high interior crown Velcro foam pads
+													if (TriMinU <= StrapCutoffUp)
+													{
+														SecondaryStrapTris.Add(Tri);
+													}
+												}
+											}
 											HelmetTris = MoveTemp(FilteredTris);
 											HelmetBox = ShellBox;
 											HelmetMinUp = ShellMinUp;
@@ -2686,10 +3261,311 @@ namespace ADO_NS
 											{
 												++Report.HeadgearExteriorPokeThroughPointCount;
 												Report.MaxHeadgearPokeThroughMm = FMath::Max(Report.MaxHeadgearPokeThroughMm, static_cast<float>(SignedOutCm * 10.0));
+												AddDefectMarkerCapped(SP, 0u);
 											}
 										}
 									}
 								}
+								}
+							}
+
+							// 2c. Secondary headgear chinstraps/buckles/webbing obstacle interpenetration check.
+							if (SecondaryStrapTris.Num() > 0)
+							{
+								FBox StrapBox(ForceInit);
+								for (const FHelmetTri& ST : SecondaryStrapTris)
+								{
+									StrapBox += ST.P0;
+									StrapBox += ST.P1;
+									StrapBox += ST.P2;
+								}
+								if (StrapBox.IsValid)
+								{
+									const FBox StrapQueryBox = StrapBox.ExpandBy(0.35);
+									constexpr double StrapCellCm = 2.5;
+									const FVector StrapOrigin = StrapBox.GetCenter();
+									TMap<FInt64Vector, TArray<int32>> StrapGrid;
+									for (int32 sti = 0; sti < SecondaryStrapTris.Num(); ++sti)
+									{
+										const FHelmetTri& ST = SecondaryStrapTris[sti];
+										const FVector SMin = ST.P0.ComponentMin(ST.P1).ComponentMin(ST.P2);
+										const FVector SMax = ST.P0.ComponentMax(ST.P1).ComponentMax(ST.P2);
+										const int64 MinX = FMath::FloorToInt64((SMin.X - StrapOrigin.X) / StrapCellCm);
+										const int64 MaxX = FMath::FloorToInt64((SMax.X - StrapOrigin.X) / StrapCellCm);
+										const int64 MinY = FMath::FloorToInt64((SMin.Y - StrapOrigin.Y) / StrapCellCm);
+										const int64 MaxY = FMath::FloorToInt64((SMax.Y - StrapOrigin.Y) / StrapCellCm);
+										const int64 MinZ = FMath::FloorToInt64((SMin.Z - StrapOrigin.Z) / StrapCellCm);
+										const int64 MaxZ = FMath::FloorToInt64((SMax.Z - StrapOrigin.Z) / StrapCellCm);
+										if ((MaxX - MinX + 1) * (MaxY - MinY + 1) * (MaxZ - MinZ + 1) <= 128)
+										{
+											for (int64 cz = MinZ; cz <= MaxZ; ++cz)
+												for (int64 cy = MinY; cy <= MaxY; ++cy)
+													for (int64 cx = MinX; cx <= MaxX; ++cx)
+														StrapGrid.FindOrAdd(FInt64Vector(cx, cy, cz)).Add(sti);
+										}
+									}
+
+									for (int32 sIdx = 0; sIdx < StrandRanges.Num(); sIdx += StrandStride)
+									{
+										const int32 RS = StrandRanges[sIdx].Key;
+										const int32 RE = StrandRanges[sIdx].Value;
+										for (int32 i = RS + 1; i < RE; ++i)
+										{
+											const FVector& A = GroomData.WorldPoints[i - 1];
+											const FVector& B = GroomData.WorldPoints[i];
+											if (!IsFiniteHelmetVec(A) || !IsFiniteHelmetVec(B)) continue;
+											const FBox SegBox(A.ComponentMin(B), A.ComponentMax(B));
+											if (!StrapQueryBox.Intersect(SegBox)) continue;
+											const FVector Mid = 0.5 * (A + B);
+											const FInt64Vector Key(
+												FMath::FloorToInt64((Mid.X - StrapOrigin.X) / StrapCellCm),
+												FMath::FloorToInt64((Mid.Y - StrapOrigin.Y) / StrapCellCm),
+												FMath::FloorToInt64((Mid.Z - StrapOrigin.Z) / StrapCellCm));
+											bool bHitStrap = false;
+											FVector HitPt = Mid;
+											for (int64 dz = -1; dz <= 1 && !bHitStrap; ++dz)
+											{
+												for (int64 dy = -1; dy <= 1 && !bHitStrap; ++dy)
+												{
+													for (int64 dx = -1; dx <= 1 && !bHitStrap; ++dx)
+													{
+														if (const TArray<int32>* Bucket = StrapGrid.Find(Key + FInt64Vector(dx, dy, dz)))
+														{
+															for (int32 sti : *Bucket)
+															{
+																const FHelmetTri& ST = SecondaryStrapTris[sti];
+																FVector OutHit, OutNorm;
+																if (FMath::SegmentTriangleIntersection(A, B, ST.P0, ST.P1, ST.P2, OutHit, OutNorm))
+																{
+																	bHitStrap = true;
+																	HitPt = OutHit;
+																	break;
+																}
+															}
+														}
+													}
+												}
+											}
+											if (bHitStrap)
+											{
+												++Report.HeadgearStrapPenetratingPointCount;
+												AddDefectMarkerCapped(HitPt, 1u);
+											}
+										}
+									}
+									if (Report.HeadgearStrapPenetratingPointCount > 0)
+									{
+										Report.FailureCodes.AddUnique(TEXT("GROOM_HEADGEAR_STRAP_INTERPENETRATION"));
+									}
+								}
+							}
+
+							// 2d. Helmet-rim sharp shelf kink (> 78 deg localized bend exceeding 2.4x strand's median curvature + 25 deg).
+							for (int32 sIdx = 0; sIdx < StrandRanges.Num(); sIdx += StrandStride)
+							{
+								const int32 RS = StrandRanges[sIdx].Key;
+								const int32 RE = StrandRanges[sIdx].Value;
+								if (RE - RS < 4) continue;
+								TArray<float, TInlineAllocator<32>> StrandBendsDeg;
+								TArray<int32, TInlineAllocator<32>> StrandBendVertIdx;
+								for (int32 i = RS + 1; i + 1 < RE; ++i)
+								{
+									const FVector& PPrev = GroomData.WorldPoints[i - 1];
+									const FVector& PCur = GroomData.WorldPoints[i];
+									const FVector& PNext = GroomData.WorldPoints[i + 1];
+									if (!IsFiniteHelmetVec(PPrev) || !IsFiniteHelmetVec(PCur) || !IsFiniteHelmetVec(PNext)) continue;
+									const FVector D0 = PCur - PPrev;
+									const FVector D1 = PNext - PCur;
+									const double L0 = D0.Size();
+									const double L1 = D1.Size();
+									if (L0 < 0.15 || L1 < 0.15) continue;
+									const double CosA = FMath::Clamp(FVector::DotProduct(D0 / L0, D1 / L1), -1.0, 1.0);
+									StrandBendsDeg.Add(static_cast<float>(FMath::RadiansToDegrees(FMath::Acos(CosA))));
+									StrandBendVertIdx.Add(i);
+								}
+								if (StrandBendsDeg.Num() < 2) continue;
+								TArray<float, TInlineAllocator<32>> SortedBends = StrandBendsDeg;
+								SortedBends.Sort();
+								const float BaselineP25Bend = SortedBends[SortedBends.Num() / 4];
+								for (int32 bi = 0; bi < StrandBendsDeg.Num(); ++bi)
+								{
+									const float Bend = StrandBendsDeg[bi];
+									if (Bend > 78.0f && Bend > (2.4f * BaselineP25Bend + 25.0f))
+									{
+										const FVector& KinkPt = GroomData.WorldPoints[StrandBendVertIdx[bi]];
+										const double KinkUp = FVector::DotProduct(KinkPt, HelmetUpAxis);
+										if (FMath::Abs(KinkUp - HelmetMinUp) <= 2.8 && FVector::Distance(KinkPt, HelmetCenter) <= HelmetMaxRad * 1.25)
+										{
+											++Report.RimShelfKinkStrandCount;
+											AddDefectMarkerCapped(KinkPt, 2u);
+											break;
+										}
+									}
+								}
+							}
+							if (Report.RimShelfKinkStrandCount >= 3)
+							{
+								Report.FailureCodes.AddUnique(TEXT("GROOM_RIM_SHELF_KINK"));
+							}
+
+							// 2e. Headgear-to-Head seating audit (eye-line occlusion, misscaled/floating hover, bare cranium/ear clip)
+							// & Cards-LOD headgear poke desync.
+							if (HeadGeom && HeadGeom->WorldPositions.Num() >= 8 && PrimaryHeadParent)
+							{
+								FBox HeadBox(ForceInit);
+								double HeadMinUp = DBL_MAX, HeadMaxUp = -DBL_MAX;
+								double HeadMinRight = DBL_MAX, HeadMaxRight = -DBL_MAX;
+								for (int32 hv = 0; hv < HeadGeom->WorldPositions.Num(); ++hv)
+								{
+									if (HeadGeom->ValidSectionVertexMask.IsValidIndex(hv) && !HeadGeom->ValidSectionVertexMask[hv]) continue;
+									const FVector& HP = HeadGeom->WorldPositions[hv];
+									if (!IsFiniteHelmetVec(HP) || FVector::Distance(HP, HelmetCenter) > HelmetMaxRad * 2.5) continue;
+									HeadBox += HP;
+									const double U = FVector::DotProduct(HP, HelmetUpAxis);
+									const double R = FVector::DotProduct(HP - HelmetCenter, HelmetRightAxis);
+									HeadMinUp = FMath::Min(HeadMinUp, U);
+									HeadMaxUp = FMath::Max(HeadMaxUp, U);
+									HeadMinRight = FMath::Min(HeadMinRight, R);
+									HeadMaxRight = FMath::Max(HeadMaxRight, R);
+								}
+								if (HeadBox.IsValid && HeadMaxUp > HeadMinUp + 5.0)
+								{
+									const double HeadSpanRight = FMath::Max(HeadMaxRight - HeadMinRight, 8.0);
+									double HelmMinRight = DBL_MAX, HelmMaxRight = -DBL_MAX;
+									for (const FHelmetTri& HT : HelmetTris)
+									{
+										HelmMinRight = FMath::Min(HelmMinRight, FVector::DotProduct(HT.P0 - HelmetCenter, HelmetRightAxis));
+										HelmMaxRight = FMath::Max(HelmMaxRight, FVector::DotProduct(HT.P0 - HelmetCenter, HelmetRightAxis));
+									}
+									const double HelmSpanRight = FMath::Max(HelmMaxRight - HelmMinRight, 1.0);
+									if (HelmetMinUp > HeadMaxUp + 0.5 ||
+										(HelmetMaxUp - HeadMaxUp) > 12.0 ||
+										HelmSpanRight < HeadSpanRight * 0.72 ||
+										HelmSpanRight > HeadSpanRight * 2.25)
+									{
+										Report.FailureCodes.AddUnique(TEXT("HEADGEAR_FLOATING_OR_MISSCALED"));
+									}
+
+									FHumanoidSkeletonLandmarks HeadLM;
+									ResolveHumanoidSkeletonLandmarks(PrimaryHeadParent, HeadLM, /*bAllowRefPoseFallback=*/true);
+									if (HeadLM.bHasEyes)
+									{
+										FVector FwdDir = (0.5 * (HeadLM.EyeLLoc + HeadLM.EyeRLoc) - HeadBox.GetCenter());
+										FwdDir -= HelmetUpAxis * FVector::DotProduct(FwdDir, HelmetUpAxis);
+										if (FwdDir.Normalize())
+										{
+											const bool bLeftBlocked = RayCastHelmet(HeadLM.EyeLLoc, FwdDir, 0.2, HelmetMaxRad * 1.5, /*bAnyHit=*/true, nullptr);
+											const bool bRightBlocked = RayCastHelmet(HeadLM.EyeRLoc, FwdDir, 0.2, HelmetMaxRad * 1.5, /*bAnyHit=*/true, nullptr);
+											if (bLeftBlocked && bRightBlocked)
+											{
+												Report.FailureCodes.AddUnique(TEXT("HEADGEAR_OCCLUDES_EYES"));
+											}
+										}
+									}
+
+									// Check bare cranium/ear vertices poking outside the closed upper helmet dome.
+									int32 BareHeadClipVerts = 0;
+									const double CraniumClipMinUp = HelmetMinUp + (HelmetMaxUp - HelmetMinUp) * 0.30;
+									for (int32 hv = 0; hv < HeadGeom->WorldPositions.Num(); hv += FMath::Max(1, HeadGeom->WorldPositions.Num() / 2048))
+									{
+										if (HeadGeom->ValidSectionVertexMask.IsValidIndex(hv) && !HeadGeom->ValidSectionVertexMask[hv]) continue;
+										const FVector& HP = HeadGeom->WorldPositions[hv];
+										if (!IsFiniteHelmetVec(HP)) continue;
+										if (FVector::DotProduct(HP, HelmetUpAxis) < CraniumClipMinUp) continue;
+										const int64 Cx = FMath::FloorToInt64((HP.X - HelmetCenter.X) / GridCellCm);
+										const int64 Cy = FMath::FloorToInt64((HP.Y - HelmetCenter.Y) / GridCellCm);
+										const int64 Cz = FMath::FloorToInt64((HP.Z - HelmetCenter.Z) / GridCellCm);
+										double BestHD2 = DBL_MAX;
+										int32 BestHT = INDEX_NONE;
+										FVector BestHCP = FVector::ZeroVector;
+										for (int64 dz = -1; dz <= 1; ++dz)
+											for (int64 dy = -1; dy <= 1; ++dy)
+												for (int64 dx = -1; dx <= 1; ++dx)
+													if (const TArray<int32>* B = TriGrid.Find(FInt64Vector(Cx + dx, Cy + dy, Cz + dz)))
+														for (int32 ti : *B)
+														{
+															const FVector CP = FMath::ClosestPointOnTriangleToPoint(HP, HelmetTris[ti].P0, HelmetTris[ti].P1, HelmetTris[ti].P2);
+															const double D2 = FVector::DistSquared(HP, CP);
+															if (D2 < BestHD2) { BestHD2 = D2; BestHT = ti; BestHCP = CP; }
+														}
+										if (BestHT != INDEX_NONE && BestHD2 <= 9.0 && HelmetTris[BestHT].BoundaryEdgeMask == 0u)
+										{
+											const FVector OutN = bFlipOpenShellGlobally ? -HelmetTris[BestHT].FaceNormal : HelmetTris[BestHT].FaceNormal;
+											if (FVector::DotProduct(HP - BestHCP, OutN) > 0.25 &&
+												FVector::DotProduct(OutN, (HP - HelmetCenter).GetSafeNormal()) > 0.35)
+											{
+												++BareHeadClipVerts;
+											}
+										}
+									}
+									if (BareHeadClipVerts >= 6)
+									{
+										Report.FailureCodes.AddUnique(TEXT("HEADGEAR_CRANIUM_OR_EAR_CLIP"));
+									}
+								}
+							}
+
+							// 2f. Cards-LOD mesh headgear exterior poke desync.
+							if (LiveGroomAsset)
+							{
+								const TArray<FHairGroupsLOD>& LodGroups = LiveGroomAsset->GetHairGroupsLOD();
+								const TArray<FHairGroupsCardsSourceDescription>& CardsDescs = LiveGroomAsset->GetHairGroupsCards();
+								const bool bApplyHeadDeltaToCards = bHasPosedHeadDelta &&
+									(GroomComponent->GetAttachParent() == PrimaryHeadParent) &&
+									GroomComponent->GetAttachSocketName().IsNone();
+								const FTransform GroomXf = bApplyHeadDeltaToCards
+									? (GroomComponent->GetComponentTransform() * PosedHeadDeltaWorld)
+									: GroomComponent->GetComponentTransform();
+								for (const FHairGroupsCardsSourceDescription& CD : CardsDescs)
+								{
+									if (CD.LODIndex < 0 || !LodGroups.IsValidIndex(CD.GroupIndex) ||
+										!LodGroups[CD.GroupIndex].LODs.IsValidIndex(CD.LODIndex))
+									{
+										continue;
+									}
+									const FHairLODSettings& CardLod = LodGroups[CD.GroupIndex].LODs[CD.LODIndex];
+									if (!CardLod.bVisible || CardLod.GeometryType != EGroomGeometryType::Cards) continue;
+									UStaticMesh* CardMesh = CD.GetMesh();
+									const FStaticMeshRenderData* CardRD = CardMesh ? CardMesh->GetRenderData() : nullptr;
+									if (!CardRD || CardRD->LODResources.IsEmpty()) continue;
+									const FPositionVertexBuffer& CardPVB = CardRD->LODResources[0].VertexBuffers.PositionVertexBuffer;
+									const bool bCardCpuOk = !FPlatformProperties::RequiresCookedData() || IsRunningCommandlet() || CardPVB.GetAllowCPUAccess();
+									if (!bCardCpuOk || CardPVB.GetNumVertices() == 0 || CardPVB.GetVertexData() == nullptr) continue;
+									const uint32 CardStep = FMath::Max<uint32>(1u, CardPVB.GetNumVertices() / 2048u);
+									for (uint32 cv = 0; cv < CardPVB.GetNumVertices(); cv += CardStep)
+									{
+										const FVector CardW = GroomXf.TransformPosition(FVector(CardPVB.VertexPosition(cv)));
+										if (!IsFiniteHelmetVec(CardW) || FVector::DotProduct(CardW, HelmetUpAxis) < CrownMinUp) continue;
+										const int64 Cx = FMath::FloorToInt64((CardW.X - HelmetCenter.X) / GridCellCm);
+										const int64 Cy = FMath::FloorToInt64((CardW.Y - HelmetCenter.Y) / GridCellCm);
+										const int64 Cz = FMath::FloorToInt64((CardW.Z - HelmetCenter.Z) / GridCellCm);
+										double BestCD2 = DBL_MAX;
+										int32 BestCT = INDEX_NONE;
+										FVector BestCCP = FVector::ZeroVector;
+										for (int64 dz = -1; dz <= 1; ++dz)
+											for (int64 dy = -1; dy <= 1; ++dy)
+												for (int64 dx = -1; dx <= 1; ++dx)
+													if (const TArray<int32>* B = TriGrid.Find(FInt64Vector(Cx + dx, Cy + dy, Cz + dz)))
+														for (int32 ti : *B)
+														{
+															const FVector CP = FMath::ClosestPointOnTriangleToPoint(CardW, HelmetTris[ti].P0, HelmetTris[ti].P1, HelmetTris[ti].P2);
+															const double D2 = FVector::DistSquared(CardW, CP);
+															if (D2 < BestCD2) { BestCD2 = D2; BestCT = ti; BestCCP = CP; }
+														}
+										if (BestCT != INDEX_NONE && BestCD2 <= 9.0 && HelmetTris[BestCT].BoundaryEdgeMask == 0u)
+										{
+											const FVector OutN = bFlipOpenShellGlobally ? -HelmetTris[BestCT].FaceNormal : HelmetTris[BestCT].FaceNormal;
+											if (FVector::DotProduct(CardW - BestCCP, OutN) > 0.15 &&
+												FVector::DotProduct(OutN, (CardW - HelmetCenter).GetSafeNormal()) > 0.35)
+											{
+												++Report.CardLodHeadgearPokeVertexCount;
+											}
+										}
+									}
+								}
+								if (Report.CardLodHeadgearPokeVertexCount > 0)
+								{
+									Report.FailureCodes.AddUnique(TEXT("GROOM_HEADGEAR_CARD_LOD_POKE_DESYNC"));
 								}
 							}
 							if (WorldBounds.IsValid)
@@ -2708,51 +3584,301 @@ namespace ADO_NS
 						}
 					}
 				}
-			}
 
-			if (!OptionalDiagnosticStripPngPath.IsEmpty() && WithHairAov.Width > 0)
-			{
-				const FString Footer = FString::Printf(
-					TEXT("GROOM: %s | PTS=%d VRAM=%s EXPLODED=%d HELMET_POKE=%d (%.1fMM) DIFFPX=%d"),
-					*GroomComponent->GetName(),
-					Report.TotalGpuControlPointCount,
-					Report.bReadActualGpuStrandVram ? TEXT("YES") : TEXT("CPU"),
-					Report.ExplodedStrandSegmentCount,
-					Report.HeadgearExteriorPokeThroughPointCount,
-					Report.MaxHeadgearPokeThroughMm,
-					Report.DifferentialHairPixelCount);
-
-				if (ComposeDiagnosticStripPng(
-					OptionalDiagnosticStripPngPath,
-					WithHairAov,
-					nullptr,
-					nullptr,
-					nullptr,
-					nullptr,
-					nullptr,
-					!Report.bHairMaterialValid,
-					Footer))
+				if (!Report.bHairMaterialValid)
 				{
-					Report.DiagnosticStripPngPath = FPaths::ConvertRelativePathToFull(OptionalDiagnosticStripPngPath);
+					Report.FailureCodes.AddUnique(TEXT("WORLD_GRID_FALLBACK_MATERIAL"));
+				}
+				if (Report.ExplodedStrandSegmentCount > 0)
+				{
+					Report.FailureCodes.AddUnique(TEXT("GROOM_EXPLODED_STRANDS"));
+				}
+				if (Report.HeadgearExteriorPokeThroughPointCount > 0)
+				{
+					Report.FailureCodes.AddUnique(TEXT("GROOM_HEADGEAR_POKE_THROUGH"));
+				}
+				Report.bPassed = (Report.TotalGpuControlPointCount > 0 || Report.DifferentialHairPixelCount > 0) && Report.FailureCodes.IsEmpty();
+
+				// 3. Render 4-angle (Front, Left, Right, Back/Overhead) defect-highlighted Groom diagnostic strip PNG (works in GPU & -NullRHI).
+				if (!OptionalDiagnosticStripPngPath.IsEmpty())
+				{
+					FBox StripBounds = GroomFocusBounds.IsValid ? GroomFocusBounds : WorldBounds;
+					if (!StripBounds.IsValid || StripBounds.GetSize().Size() < 1.0)
+					{
+						StripBounds = FBox(GroomComponent->GetComponentLocation() - FVector(25.0), GroomComponent->GetComponentLocation() + FVector(25.0));
+					}
+					if (OptionalHeadgearComponent && OptionalHeadgearComponent->Bounds.GetBox().IsValid)
+					{
+						const FBox HB = OptionalHeadgearComponent->Bounds.GetBox();
+						if (FVector::Distance(HB.GetCenter(), StripBounds.GetCenter()) < 80.0) StripBounds += HB;
+					}
+
+					const FVector FocusC = StripBounds.GetCenter();
+					const float SpanS = FMath::Max(static_cast<float>(StripBounds.GetSize().GetMax()), 22.0f);
+					const float PanelFov = (ActiveCamFov > 5.0f) ? ActiveCamFov : 32.0f;
+					const float PanelDist = (ActiveCamDist > 5.0f && GroomFocusBounds.IsValid)
+						? ActiveCamDist
+						: ((SpanS * 0.72f) / FMath::Max(FMath::Tan(FMath::DegreesToRadians(PanelFov * 0.5f)), 0.1f));
+
+					FVector FwdAxis = GroomComponent->GetComponentTransform().TransformVector(FVector::ForwardVector);
+					FVector UpAxis = HeadUpAxis;
+					if (PrimaryHeadParent)
+					{
+						FHumanoidSkeletonLandmarks StripLM;
+						ResolveHumanoidSkeletonLandmarks(PrimaryHeadParent, StripLM, /*bAllowRefPoseFallback=*/true);
+						if (StripLM.bHasClavicles)
+						{
+							const FVector LatL = (StripLM.ClavicleLLoc - StripLM.ClavicleRLoc).GetSafeNormal();
+							if (!LatL.IsNearlyZero())
+							{
+								const double Handed = (PrimaryHeadParent->GetComponentTransform().GetDeterminant() < 0.0) ? -1.0 : 1.0;
+								FwdAxis = (FVector::CrossProduct(UpAxis, LatL) * Handed).GetSafeNormal();
+							}
+						}
+					}
+					FwdAxis -= UpAxis * FVector::DotProduct(FwdAxis, UpAxis);
+					if (!FwdAxis.Normalize()) FwdAxis = FVector(0.42, 0.91, 0.0).GetSafeNormal();
+					const FVector RightAxis = FVector::CrossProduct(UpAxis, FwdAxis).GetSafeNormal();
+
+					const FVector ViewDirs[4] = {
+						(FwdAxis + UpAxis * 0.12).GetSafeNormal(),
+						(-RightAxis + UpAxis * 0.10).GetSafeNormal(),
+						(RightAxis + UpAxis * 0.10).GetSafeNormal(),
+						(-FwdAxis * 0.72 + UpAxis * 0.69).GetSafeNormal()
+					};
+					const TCHAR* ViewTitles[4] = {
+						TEXT("1: FRONT"),
+						TEXT("2: LEFT"),
+						TEXT("3: RIGHT"),
+						TEXT("4: BACK / OVERHEAD")
+					};
+
+					TArray<UPrimitiveComponent*> StripShowComps = ShowComps;
+					if (PrimaryHeadParent && IsValid(PrimaryHeadParent))
+					{
+						StripShowComps.AddUnique(PrimaryHeadParent);
+					}
+
+					const int32 HeaderH = 26;
+					const int32 FooterH = 28;
+					const int32 CanvasW = SafeRes * 4;
+					const int32 CanvasH = SafeRes + HeaderH + FooterH;
+					TArray<FColor> Canvas;
+					Canvas.Init(FColor(14, 16, 22, 255), CanvasW * CanvasH);
+
+					TArray<const FActualGpuMeshReadbackData*> SwMeshes;
+					if (HeadGeom) SwMeshes.Add(HeadGeom);
+					if (OptionalHeadgearComponent)
+					{
+						if (const FActualGpuMeshReadbackData* HG = Session.GetOrReadGeometry(OptionalHeadgearComponent))
+						{
+							SwMeshes.Add(HG);
+						}
+					}
+
+					for (int32 pv = 0; pv < 4; ++pv)
+					{
+						const FVector VCamLoc = FocusC + ViewDirs[pv] * PanelDist;
+						const FRotator VCamRot = (FocusC - VCamLoc).Rotation();
+						const FRotationMatrix VBasis(VCamRot);
+						const FVector CamF = VBasis.GetScaledAxis(EAxis::X);
+						const FVector CamR = VBasis.GetScaledAxis(EAxis::Y);
+						const FVector CamU = VBasis.GetScaledAxis(EAxis::Z);
+						const double TanHalf = FMath::Tan(FMath::DegreesToRadians(PanelFov * 0.5));
+
+						FAovFrame PanelAov;
+						const bool bHwPanel = Session.HasHardwareRhi() && !bZeroRbfRdgCrashHazard &&
+							Session.CaptureAovFrame(StripShowComps, VCamLoc, VCamRot, /*bOrtho=*/false, PanelFov, /*bBase=*/false, /*bHdr=*/true, PanelAov, /*bEnableHair=*/true) &&
+							PanelAov.HdrColorPixels.Num() == SafeRes * SafeRes;
+
+						if (!bHwPanel && SwMeshes.Num() > 0)
+						{
+							FCaptureSession::SoftwareRasterizeAovFrame(SwMeshes, VCamLoc, VCamRot, /*bOrtho=*/false, PanelFov, SafeRes, PanelAov);
+						}
+
+						const int32 PanelX0 = pv * SafeRes;
+						const bool bHasNormalAndDepth =
+							(PanelAov.NormalPixels.Num() == SafeRes * SafeRes) &&
+							(PanelAov.DepthPixels.Num() == SafeRes * SafeRes);
+						for (int32 py = 0; py < SafeRes; ++py)
+						{
+							for (int32 px = 0; px < SafeRes; ++px)
+							{
+								const int32 SrcIdx = py * SafeRes + px;
+								FColor Pix(20, 23, 30, 255);
+								const bool bHasFgDepth = bHasNormalAndDepth &&
+									FMath::IsFinite(PanelAov.DepthPixels[SrcIdx].R) &&
+									PanelAov.DepthPixels[SrcIdx].R > 0.5f &&
+									PanelAov.DepthPixels[SrcIdx].R < PanelDist * 3.0f;
+								if (bHwPanel)
+								{
+									const FLinearColor& HdrP = PanelAov.HdrColorPixels[SrcIdx];
+									const bool bHasHdrEnergy = (HdrP.R + HdrP.G + HdrP.B) > 1.0e-4f;
+									if (bHasFgDepth || bHasHdrEnergy)
+									{
+										Pix = TonemapAcesToSrgb(HdrP);
+										if (bHasFgDepth)
+										{
+											const FLinearColor& NP = PanelAov.NormalPixels[SrcIdx];
+											const FColor Clay = ShadeClayNormal(FVector(NP.R, NP.G, NP.B).GetSafeNormal(), CamF, CamR, CamU);
+											Pix.R = FMath::Max<uint8>(Pix.R, static_cast<uint8>((static_cast<int32>(Clay.R) * 42) / 100));
+											Pix.G = FMath::Max<uint8>(Pix.G, static_cast<uint8>((static_cast<int32>(Clay.G) * 42) / 100));
+											Pix.B = FMath::Max<uint8>(Pix.B, static_cast<uint8>((static_cast<int32>(Clay.B) * 42) / 100));
+										}
+									}
+								}
+								else if (bHasFgDepth)
+								{
+									const FLinearColor& NP = PanelAov.NormalPixels[SrcIdx];
+									Pix = ShadeClayNormal(FVector(NP.R, NP.G, NP.B).GetSafeNormal(), CamF, CamR, CamU);
+								}
+								Canvas[(HeaderH + py) * CanvasW + (PanelX0 + px)] = Pix;
+							}
+						}
+
+						auto ProjectPerspective = [&](const FVector& WP, int32& OutX, int32& OutY, double& OutDepth) -> bool
+						{
+							const FVector Rel = WP - VCamLoc;
+							OutDepth = FVector::DotProduct(Rel, CamF);
+							if (OutDepth <= 1.0) return false;
+							const double InvDen = 1.0 / (OutDepth * FMath::Max(TanHalf, 1.0e-4));
+							const double UNdc = FVector::DotProduct(Rel, CamR) * InvDen;
+							const double VNdc = FVector::DotProduct(Rel, CamU) * InvDen;
+							if (FMath::Abs(UNdc) > 1.05 || FMath::Abs(VNdc) > 1.05) return false;
+							OutX = FMath::RoundToInt32((UNdc * 0.5 + 0.5) * static_cast<double>(SafeRes - 1));
+							OutY = FMath::RoundToInt32((0.5 - VNdc * 0.5) * static_cast<double>(SafeRes - 1));
+							return OutX >= 0 && OutX < SafeRes && OutY >= 0 && OutY < SafeRes;
+						};
+
+						// On software / -NullRHI panels, draw hair strands directly over clay head/helmet so strands are visible!
+						if (!bHwPanel)
+						{
+							const int32 DrawStride = FMath::Max(1, AllStrandRanges.Num() / 768);
+							for (int32 s = 0; s < AllStrandRanges.Num(); s += DrawStride)
+							{
+								const int32 RS = AllStrandRanges[s].Key;
+								const int32 RE = AllStrandRanges[s].Value;
+								for (int32 p = RS + 1; p < RE; ++p)
+								{
+									int32 X0 = 0, Y0 = 0, X1 = 0, Y1 = 0;
+									double D0 = 0.0, D1 = 0.0;
+									if (ProjectPerspective(GroomData.WorldPoints[p - 1], X0, Y0, D0) &&
+										ProjectPerspective(GroomData.WorldPoints[p], X1, Y1, D1))
+									{
+										const int32 MidIdx = FMath::Clamp((Y0 + Y1) / 2, 0, SafeRes - 1) * SafeRes + FMath::Clamp((X0 + X1) / 2, 0, SafeRes - 1);
+										const double GpuD = (PanelAov.DepthPixels.IsValidIndex(MidIdx)) ? PanelAov.DepthPixels[MidIdx].R : 1.0e8;
+										if (0.5 * (D0 + D1) <= GpuD + 0.35)
+										{
+											DrawLineSegment(Canvas, CanvasW, CanvasH, PanelX0 + X0, HeaderH + Y0, PanelX0 + X1, HeaderH + Y1, FColor(205, 165, 115, 255), 1);
+										}
+									}
+								}
+							}
+						}
+
+						// Overlay color-coded 3D defect markers visible on this camera hemisphere (Red=DomePoke, Orange=Strap, Yellow=Kink, Magenta=Skull).
+						for (const FGroomDefectMarker& M : DefectMarkers)
+						{
+							int32 MX = 0, MY = 0;
+							double MD = 0.0;
+							if (!ProjectPerspective(M.WorldPos, MX, MY, MD)) continue;
+							const int32 PIdx = MY * SafeRes + MX;
+							const double SceneD = (PanelAov.DepthPixels.Num() == SafeRes * SafeRes) ? PanelAov.DepthPixels[PIdx].R : 1.0e8;
+							if (FMath::IsFinite(SceneD) && SceneD > 0.5 && MD > SceneD + 3.0) continue; // Occluded on far side of head
+							FColor MarkerCol(255, 55, 55, 255);
+							if (M.Kind == 1u) MarkerCol = FColor(255, 165, 30, 255);
+							else if (M.Kind == 2u) MarkerCol = FColor(255, 235, 60, 255);
+							else if (M.Kind == 3u) MarkerCol = FColor(235, 70, 255, 255);
+							for (int32 dy = -2; dy <= 2; ++dy)
+							{
+								for (int32 dx = -2; dx <= 2; ++dx)
+								{
+									const int32 px = MX + dx;
+									const int32 py = MY + dy;
+									if (px >= 0 && px < SafeRes && py >= 0 && py < SafeRes)
+									{
+										Canvas[(HeaderH + py) * CanvasW + (PanelX0 + px)] = MarkerCol;
+									}
+								}
+							}
+						}
+
+						DrawRectOutline(Canvas, CanvasW, CanvasH, PanelX0, HeaderH, PanelX0 + SafeRes - 1, HeaderH + SafeRes - 1, FColor(48, 54, 68, 255), 1);
+						DrawBitmapText(Canvas, CanvasW, CanvasH, ViewTitles[pv], PanelX0 + 8, 7, FColor(230, 236, 245, 255), 2);
+					}
+
+					const FString ShortName = GroomComponent->GetName().Left(24);
+					const FString Footer = FString::Printf(
+						TEXT("%s %s | PTS=%d DIFF=%d WIDE=%d | DOME=%d(%.1fMM) STRAP=%d KINK=%d SKULL=%d(%.1fMM)"),
+						Report.bPassed ? TEXT("[PASS]") : TEXT("[FAIL]"),
+						*ShortName,
+						Report.TotalGpuControlPointCount,
+						Report.DifferentialHairPixelCount,
+						Report.WideShotHairPixelCount,
+						Report.HeadgearExteriorPokeThroughPointCount,
+						Report.MaxHeadgearPokeThroughMm,
+						Report.HeadgearStrapPenetratingPointCount,
+						Report.RimShelfKinkStrandCount,
+						Report.InteriorSkullPenetratingPointCount,
+						Report.MaxInteriorSkullPenetrationMm);
+					const int32 FooterScale = (Footer.Len() * 12 + 16 <= CanvasW) ? 2 : 1;
+					const int32 FooterY = HeaderH + SafeRes + ((FooterScale == 2) ? 7 : 10);
+					DrawBitmapText(Canvas, CanvasW, CanvasH, Footer, 8, FooterY,
+						!Report.bPassed ? FColor(255, 115, 115, 255) : FColor(150, 235, 170, 255),
+						FooterScale);
+
+					if (SaveColorBufferToPng(OptionalDiagnosticStripPngPath, CanvasW, CanvasH, Canvas))
+					{
+						Report.DiagnosticStripPngPath = FPaths::ConvertRelativePathToFull(OptionalDiagnosticStripPngPath);
+					}
+				}
+			}
+			else
+			{
+				if (!Report.bHairMaterialValid)
+				{
+					Report.FailureCodes.AddUnique(TEXT("WORLD_GRID_FALLBACK_MATERIAL"));
+				}
+				if (Report.ExplodedStrandSegmentCount > 0)
+				{
+					Report.FailureCodes.AddUnique(TEXT("GROOM_EXPLODED_STRANDS"));
+				}
+				if (Report.HeadgearExteriorPokeThroughPointCount > 0)
+				{
+					Report.FailureCodes.AddUnique(TEXT("GROOM_HEADGEAR_POKE_THROUGH"));
+				}
+				Report.bPassed = (Report.TotalGpuControlPointCount > 0 || Report.DifferentialHairPixelCount > 0) && Report.FailureCodes.IsEmpty();
+
+				if (!OptionalDiagnosticStripPngPath.IsEmpty() && WithHairAov.Width > 0)
+				{
+					const FString Footer = FString::Printf(
+						TEXT("GROOM: %s | PTS=%d VRAM=%s EXPLODED=%d HELMET_POKE=%d (%.1fMM) DIFFPX=%d"),
+						*GroomComponent->GetName(),
+						Report.TotalGpuControlPointCount,
+						Report.bReadActualGpuStrandVram ? TEXT("YES") : TEXT("CPU"),
+						Report.ExplodedStrandSegmentCount,
+						Report.HeadgearExteriorPokeThroughPointCount,
+						Report.MaxHeadgearPokeThroughMm,
+						Report.DifferentialHairPixelCount);
+
+					if (ComposeDiagnosticStripPng(
+						OptionalDiagnosticStripPngPath,
+						WithHairAov,
+						nullptr,
+						nullptr,
+						nullptr,
+						nullptr,
+						nullptr,
+						!Report.bHairMaterialValid,
+						Footer))
+					{
+						Report.DiagnosticStripPngPath = FPaths::ConvertRelativePathToFull(OptionalDiagnosticStripPngPath);
+					}
 				}
 			}
 
-			if (!Report.bHairMaterialValid)
-			{
-				Report.FailureCodes.AddUnique(TEXT("WORLD_GRID_FALLBACK_MATERIAL"));
-			}
-			if (Report.ExplodedStrandSegmentCount > 0)
-			{
-				Report.FailureCodes.AddUnique(TEXT("GROOM_EXPLODED_STRANDS"));
-			}
-			if (Report.HeadgearExteriorPokeThroughPointCount > 0)
-			{
-				Report.FailureCodes.AddUnique(TEXT("GROOM_HEADGEAR_POKE_THROUGH"));
-			}
-			Report.bPassed = (Report.TotalGpuControlPointCount > 0 || Report.DifferentialHairPixelCount > 0) && Report.FailureCodes.IsEmpty();
-
 			Report.SummaryLog = FString::Printf(
-				TEXT("[AgentDataOptics — Groom] %s (%s) | Groups=%d Pts=%d VRAM=%s MatValid=%s | MaxStep=%.2fcm Exploded=%d | DiffHairPx=%d | HelmetPoke=%d (%.2fmm)%s"),
+				TEXT("[AgentDataOptics — Groom] %s (%s) | Groups=%d Pts=%d VRAM=%s MatValid=%s | MaxStep=%.2fcm Exploded=%d | DiffHairPx=%d WidePx=%d | HelmetPoke=%d (%.2fmm) StrapPoke=%d Kink=%d SkullClip=%d (%.2fmm) SrcOff=%.1fmm%s"),
 				*GroomComponent->GetName(),
 				Report.bPassed ? TEXT("PASS") : TEXT("FAIL"),
 				Report.EvaluatedGroupCount,
@@ -2762,8 +3888,14 @@ namespace ADO_NS
 				Report.MaxStrandStepLengthCm,
 				Report.ExplodedStrandSegmentCount,
 				Report.DifferentialHairPixelCount,
+				Report.WideShotHairPixelCount,
 				Report.HeadgearExteriorPokeThroughPointCount,
 				Report.MaxHeadgearPokeThroughMm,
+				Report.HeadgearStrapPenetratingPointCount,
+				Report.RimShelfKinkStrandCount,
+				Report.InteriorSkullPenetratingPointCount,
+				Report.MaxInteriorSkullPenetrationMm,
+				Report.CrossMeshBindingRefPoseOffsetMm,
 				Report.FailureCodes.IsEmpty() ? TEXT("") : *FString::Printf(TEXT(" | Failures=[%s]"), *FString::Join(Report.FailureCodes, TEXT(", "))));
 
 			return Report;

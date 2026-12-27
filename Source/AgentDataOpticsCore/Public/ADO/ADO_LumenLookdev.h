@@ -81,6 +81,11 @@ namespace ADO_NS
 		int32 HwrtCubeArrayOpcodeMaterialCount = 0;
 		int32 WaterBodyStaticShadowComponentCount = 0;
 		int32 GroomZeroRbfGlobalInterpCrashComponentCount = 0;
+		int32 SkinnedNaniteMaskedMorphCrashCount = 0;
+		int32 DynamicMaskedFollowerHwrtSbtCount = 0;
+		int32 MissingMaterialUsageFlagCount = 0;
+		int32 ConformalFollowerVsmSelfShadowCount = 0;
+		int32 FloatingDebugTextOrWidgetShadowCount = 0;
 		bool bHwrtMaskedRefractionPhantomRayRisk = false;
 		bool bDfaoHistoryVelocityOffsetRisk = false;
 		bool bHzbOcclusionFlushOrStereoRisk = false;
@@ -98,6 +103,11 @@ namespace ADO_NS
 		TArray<FString> HwrtCubeArrayOpcodeMaterialNames;
 		TArray<FString> WaterBodyStaticShadowNames;
 		TArray<FString> GroomZeroRbfGlobalInterpCrashNames;
+		TArray<FString> SkinnedNaniteMaskedMorphCrashNames;
+		TArray<FString> DynamicMaskedFollowerHwrtSbtNames;
+		TArray<FString> MissingMaterialUsageFlagNames;
+		TArray<FString> ConformalFollowerVsmSelfShadowNames;
+		TArray<FString> FloatingDebugTextOrWidgetShadowNames;
 		TArray<FString> FailureCodes;
 		TArray<FString> RecommendedActions;
 		FString FailureCode;

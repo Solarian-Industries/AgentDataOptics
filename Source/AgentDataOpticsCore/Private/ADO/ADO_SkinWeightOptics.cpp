@@ -2216,6 +2216,9 @@ namespace ADO_NS
 			Root->SetNumberField(TEXT("zero_or_unnormalized_vertex_count"), R.ZeroOrUnnormalizedVertexCount);
 			Root->SetNumberField(TEXT("cross_region_leak_vertex_count"), R.CrossRegionLeakVertexCount);
 			Root->SetNumberField(TEXT("max_leaked_cross_region_weight"), R.MaxLeakedCrossRegionWeight);
+			Root->SetNumberField(TEXT("max_helper_bone_scale_divergence"), R.MaxHelperBoneScaleDivergence);
+			Root->SetNumberField(TEXT("helper_bone_scale_buckle_count"), R.HelperBoneScaleBuckleCount);
+			Root->SetStringField(TEXT("worst_helper_bone_scale_pair"), R.WorstHelperBoneScalePair);
 
 			auto StageToJson = [](const FDeformationStageMetrics& S) -> TSharedRef<FJsonObject>
 			{
@@ -2634,6 +2637,69 @@ namespace ADO_NS
 					LiveP.Name = TEXT("LiveComponentPose");
 					LiveP.RefToLocals = LiveRefToLocals;
 					CandidatePoses.Add(MoveTemp(LiveP));
+
+					// Audit live posed parent-vs-helper/leaf bone scale divergence in mesh-space RefToLocal matrices
+					// (e.g. clavicle_l 0.773x vs unscaled child clavicle_out_l 1.00x causing accordion skin buckling across co-weighted vertices,
+					// while non-unit DCC BindPose bone scales or 90-deg rotated helper local axes evaluate to 1.00x in LiveRefToLocals!).
+					if (LiveRefToLocals.Num() == Sk.NumBones)
+					{
+						TSet<uint64> CoWeightedParentChild;
+						for (int32 v = 0; v < Mesh.RestPositions.Num(); ++v)
+						{
+							if (!Mesh.ValidVertexMask[v] || !Mesh.Influences.IsValidIndex(v)) continue;
+							const auto& VertInfs = Mesh.Influences[v];
+							for (int32 a = 0; a < VertInfs.Num(); ++a)
+							{
+								const float WA = VertInfs[a].Weight;
+								const int32 BA = VertInfs[a].BoneIndex;
+								if (WA < 0.05f || !Sk.ParentIndices.IsValidIndex(BA)) continue;
+								for (int32 b = a + 1; b < VertInfs.Num(); ++b)
+								{
+									const float WB = VertInfs[b].Weight;
+									const int32 BB = VertInfs[b].BoneIndex;
+									if (WB < 0.05f || !Sk.ParentIndices.IsValidIndex(BB)) continue;
+									if (Sk.ParentIndices[BA] == BB)
+									{
+										CoWeightedParentChild.Add((static_cast<uint64>(static_cast<uint32>(BB)) << 32) | static_cast<uint32>(BA));
+									}
+									else if (Sk.ParentIndices[BB] == BA)
+									{
+										CoWeightedParentChild.Add((static_cast<uint64>(static_cast<uint32>(BA)) << 32) | static_cast<uint32>(BB));
+									}
+								}
+							}
+						}
+
+						for (const uint64 PairKey : CoWeightedParentChild)
+						{
+							const int32 ParentIdx = static_cast<int32>(PairKey >> 32);
+							const int32 ChildIdx = static_cast<int32>(PairKey & 0xFFFFFFFFu);
+							if (!LiveRefToLocals.IsValidIndex(ParentIdx) || !LiveRefToLocals.IsValidIndex(ChildIdx)) continue;
+							const FVector SP = FVector(LiveRefToLocals[ParentIdx].GetScaleVector()).GetAbs();
+							const FVector SC = FVector(LiveRefToLocals[ChildIdx].GetScaleVector()).GetAbs();
+							if (!SP.ContainsNaN() && !SC.ContainsNaN() && SP.GetMin() > 1.0e-3 && SC.GetMin() > 1.0e-3)
+							{
+								const float RatioX = static_cast<float>(FMath::Max(SP.X / SC.X, SC.X / SP.X));
+								const float RatioY = static_cast<float>(FMath::Max(SP.Y / SC.Y, SC.Y / SP.Y));
+								const float RatioZ = static_cast<float>(FMath::Max(SP.Z / SC.Z, SC.Z / SP.Z));
+								const float Div = FMath::Max3(RatioX, RatioY, RatioZ) - 1.0f;
+								if (Div > Report.MaxHelperBoneScaleDivergence)
+								{
+									Report.MaxHelperBoneScaleDivergence = Div;
+									Report.WorstHelperBoneScalePair = FString::Printf(
+										TEXT("%s->%s(%.2fx vs %.2fx)"),
+										*Sk.BoneNames[ParentIdx].ToString(),
+										*Sk.BoneNames[ChildIdx].ToString(),
+										SP.GetMax(),
+										SC.GetMax());
+								}
+								if (Div > 0.14f)
+								{
+									++Report.HelperBoneScaleBuckleCount;
+								}
+							}
+						}
+					}
 				}
 			}
 		}
@@ -2907,6 +2973,7 @@ namespace ADO_NS
 
 		const bool bUnnormBad = (Report.ZeroOrUnnormalizedVertexCount > 0);
 		const bool bLeakBad = (Report.CrossRegionLeakVertexCount > 0);
+		const bool bHelperScaleBad = (Report.HelperBoneScaleBuckleCount > 0);
 
 		const int32 StageBFoldDelta = FMath::Max(0, Report.StageB_PosedLbs.FoldedOrInvertedTriangleCount - Report.StageA_RestPose.FoldedOrInvertedTriangleCount);
 		const bool bStageBSpike =
@@ -2932,6 +2999,7 @@ namespace ADO_NS
 		if (bStageABad) AddCode(TEXT("STAGE_A_REST_POSE_DEFECT"));
 		if (bUnnormBad) AddCode(TEXT("SKIN_WEIGHT_UNNORMALIZED_OR_ZERO"));
 		if (bLeakBad) AddCode(TEXT("SKIN_WEIGHT_CROSS_REGION_LEAK"));
+		if (bHelperScaleBad) AddCode(TEXT("SKIN_WEIGHT_HELPER_BONE_SCALE_BUCKLE"));
 		if (bStageBSpike) AddCode(TEXT("STAGE_B_LBS_FOLD_OR_STRETCH_SPIKE"));
 		if (bStageCSpike) AddCode(TEXT("STAGE_C_SIM_OR_DEFORMER_FOLD_OR_STRETCH_SPIKE"));
 
@@ -2949,7 +3017,7 @@ namespace ADO_NS
 			{
 				Report.PrimaryDefectStage = TEXT("STAGE_A_REST_POSE");
 			}
-			else if (bUnnormBad || bLeakBad || bStageBSpike)
+			else if (bUnnormBad || bLeakBad || bHelperScaleBad || bStageBSpike)
 			{
 				Report.PrimaryDefectStage = TEXT("STAGE_B_LBS_SKIN_WEIGHTS");
 			}

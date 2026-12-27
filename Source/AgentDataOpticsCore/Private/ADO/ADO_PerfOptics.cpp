@@ -27,6 +27,7 @@
 #include "Engine/GameViewportClient.h"
 #include "Engine/SkeletalMesh.h"
 #include "Engine/SkinnedAsset.h"
+#include "Engine/StaticMesh.h"
 #include "Engine/TextureRenderTarget2D.h"
 #include "Engine/World.h"
 #include "EngineUtils.h"
@@ -50,11 +51,14 @@
 #include "RenderingThread.h"
 #include "SceneInterface.h"
 #include "SceneTypes.h"
+#include "SceneViewExtension.h"
 #include "Serialization/JsonReader.h"
 #include "Serialization/JsonSerializer.h"
 #include "Serialization/JsonWriter.h"
 #include "ShaderPipelineCache.h"
 #include "ShowFlags.h"
+#include "StaticMeshResources.h"
+#include "Stats/StatsData.h"
 #include "UObject/StrongObjectPtr.h"
 #include "UObject/UnrealType.h"
 #include "UnrealClient.h"
@@ -64,6 +68,9 @@
 #include "Editor/EditorPerformanceSettings.h"
 #include "EditorViewportClient.h"
 #include "LevelEditorViewport.h"
+#include "MeshDescription.h"
+#include "Rendering/SkeletalMeshLODModel.h"
+#include "Rendering/SkeletalMeshModel.h"
 #endif
 
 #include <atomic>
@@ -285,14 +292,19 @@ namespace ADO_NS
 			return true;
 		}
 
-		static bool IsActiveClothComponent(const UPrimitiveComponent* Prim, bool bIsPieOrGameWorld)
+		static bool IsUnsuspendedClothComponentIgnoringVisibility(const UPrimitiveComponent* Prim)
 		{
-			if (!IsPrimitiveVisibleInMode(Prim, bIsPieOrGameWorld))
+			if (!IsValid(Prim) || !Prim->IsRegistered())
 			{
 				return false;
 			}
 			if (IsChaosClothComponent(Prim))
 			{
+				bool bEnabled = true;
+				if (InvokeZeroArgBoolUFunction(const_cast<UPrimitiveComponent*>(Prim), TEXT("IsSimulationEnabled"), bEnabled) && !bEnabled)
+				{
+					return false;
+				}
 				bool bSuspended = false;
 				if (InvokeZeroArgBoolUFunction(const_cast<UPrimitiveComponent*>(Prim), TEXT("IsSimulationSuspended"), bSuspended) && bSuspended)
 				{
@@ -302,13 +314,67 @@ namespace ADO_NS
 			}
 			if (const USkeletalMeshComponent* Skel = Cast<USkeletalMeshComponent>(Prim))
 			{
-				if (!Skel->bDisableClothSimulation && !Skel->IsClothingSimulationSuspended() &&
-					Skel->GetClothingSimulationInstances().Num() > 0)
+				if (!Skel->GetAllowClothActors() || Skel->IsClothBoundToLeaderComponent())
+				{
+					return false;
+				}
+				const USkeletalMesh* SkelAsset = Skel->GetSkeletalMeshAsset();
+				const bool bHasClothSetup = (Skel->GetClothingSimulationInstances().Num() > 0) ||
+					(SkelAsset != nullptr && SkelAsset->GetMeshClothingAssets().Num() > 0);
+				if (!Skel->bDisableClothSimulation && !Skel->IsClothingSimulationSuspended() && bHasClothSetup)
 				{
 					return true;
 				}
 			}
 			return false;
+		}
+
+		static bool IsActiveClothComponent(const UPrimitiveComponent* Prim, bool bIsPieOrGameWorld)
+		{
+			if (!IsPrimitiveVisibleInMode(Prim, bIsPieOrGameWorld))
+			{
+				return false;
+			}
+			return IsUnsuspendedClothComponentIgnoringVisibility(Prim);
+		}
+
+		static bool IsHiddenUnsuspendedSimulatingClothComponent(const AActor* Owner, const UPrimitiveComponent* Prim, bool bIsPieOrGameWorld)
+		{
+			if (!IsValid(Owner) || !IsValid(Prim) || !Prim->IsRegistered())
+			{
+				return false;
+			}
+			const bool bRuntimeOrCompHidden = Owner->IsHidden() || !Prim->IsVisible() || (bIsPieOrGameWorld && Prim->bHiddenInGame);
+			const bool bVis = IsActorVisibleInMode(Owner, bIsPieOrGameWorld) && IsPrimitiveVisibleInMode(Prim, bIsPieOrGameWorld);
+			if (bVis || !IsUnsuspendedClothComponentIgnoringVisibility(Prim))
+			{
+				return false;
+			}
+			if (!Prim->IsComponentTickEnabled())
+			{
+				return false;
+			}
+			if (const USkeletalMeshComponent* Skel = Cast<USkeletalMeshComponent>(Prim))
+			{
+				if (!bIsPieOrGameWorld && !bRuntimeOrCompHidden)
+				{
+#if WITH_EDITORONLY_DATA
+					// An actor merely hidden temporarily in the Editor Outliner (IsTemporarilyHiddenInEditor) only
+					// advances cloth in Editor when protected UPROPERTY bUpdateClothInEditor is explicitly enabled.
+					const FBoolProperty* UpdateClothEdProp = FindFProperty<FBoolProperty>(USkeletalMeshComponent::StaticClass(), TEXT("bUpdateClothInEditor"));
+					if (!UpdateClothEdProp || !UpdateClothEdProp->GetPropertyValue_InContainer(Skel))
+					{
+						return false;
+					}
+#else
+					return false;
+#endif
+				}
+				// UE 5.9 only advances hidden USkeletalMeshComponent pose & ParallelClothTask when
+				// VisibilityBasedAnimTickOption <= AlwaysTickPose (AlwaysTickPoseAndRefreshBones or AlwaysTickPose).
+				return Skel->VisibilityBasedAnimTickOption <= EVisibilityBasedAnimTickOption::AlwaysTickPose;
+			}
+			return bRuntimeOrCompHidden || bIsPieOrGameWorld;
 		}
 
 		static int32 GetSkinnedMeshLod0VertexCount(const USkinnedMeshComponent* Skinned)
@@ -317,14 +383,44 @@ namespace ADO_NS
 			{
 				return 0;
 			}
-			if (const FSkeletalMeshRenderData* RD = Skinned->GetSkeletalMeshRenderData())
+			const USkinnedAsset* SkinnedAsset = Skinned->GetSkinnedAsset();
+			const FSkeletalMeshRenderData* RD = Skinned->GetSkeletalMeshRenderData();
+			if (!RD && SkinnedAsset)
 			{
-				const int32 ActiveLod = FMath::Clamp(Skinned->GetPredictedLODLevel(), 0, FMath::Max(RD->LODRenderData.Num() - 1, 0));
+				RD = SkinnedAsset->GetResourceForRendering();
+			}
+			int32 ActiveLod = 0;
+			if (RD && RD->LODRenderData.Num() > 0)
+			{
+				ActiveLod = FMath::Clamp(Skinned->GetPredictedLODLevel(), 0, FMath::Max(RD->LODRenderData.Num() - 1, 0));
 				if (RD->LODRenderData.IsValidIndex(ActiveLod))
 				{
-					return static_cast<int32>(RD->LODRenderData[ActiveLod].StaticVertexBuffers.PositionVertexBuffer.GetNumVertices());
+					const int32 NumVerts = static_cast<int32>(RD->LODRenderData[ActiveLod].StaticVertexBuffers.PositionVertexBuffer.GetNumVertices());
+					if (NumVerts > 0)
+					{
+						return NumVerts;
+					}
 				}
 			}
+#if WITH_EDITOR
+			if (const USkeletalMesh* SkelMesh = Cast<USkeletalMesh>(SkinnedAsset))
+			{
+				if (const FSkeletalMeshModel* Imp = SkelMesh->GetImportedModel(); Imp && Imp->LODModels.IsValidIndex(ActiveLod))
+				{
+					if (Imp->LODModels[ActiveLod].NumVertices > 0)
+					{
+						return static_cast<int32>(Imp->LODModels[ActiveLod].NumVertices);
+					}
+				}
+				if (SkelMesh->IsValidLODIndex(ActiveLod) && SkelMesh->HasMeshDescription(ActiveLod))
+				{
+					if (const FMeshDescription* MD = SkelMesh->GetMeshDescription(ActiveLod))
+					{
+						return MD->Vertices().Num();
+					}
+				}
+			}
+#endif
 			return 0;
 		}
 
@@ -561,6 +657,22 @@ namespace ADO_NS
 			int32 OffscreenActiveShadowLightCount = 0;
 			TArray<FString> OffscreenActiveActorNames;
 
+			int32 HiddenSimulatingClothCount = 0;
+			TArray<FString> HiddenSimulatingActorNames;
+			TArray<TWeakObjectPtr<UPrimitiveComponent>> HiddenSimulatingClothComponents;
+
+			int32 ActiveTickingComponentCount = 0;
+			FString TopTickingActorSummary;
+
+			struct FCandidateHeavyActor
+			{
+				TWeakObjectPtr<AActor> Actor;
+				FString DisplayName;
+				int64 Score = 0;
+				int32 ComponentCount = 0;
+			};
+			TArray<FCandidateHeavyActor> HeavyActorCandidates;
+
 			TArray<TWeakObjectPtr<UPrimitiveComponent>> OutOfFrustumPrimitives;
 			TArray<TWeakObjectPtr<ULightComponent>> OutOfFrustumShadowLights;
 			TArray<TWeakObjectPtr<USkinnedMeshComponent>> MeshDeformerComponents;
@@ -579,100 +691,243 @@ namespace ADO_NS
 			}
 
 			TSet<FString> SeenOffscreenActors;
-			auto RecordOffscreenActor = [&Inv, &SeenOffscreenActors](const AActor* Act)
+			TSet<FString> SeenHiddenSimActors;
+			auto ResolveActorDisplayName = [](const AActor* Act) -> FString
+			{
+				if (!Act)
+				{
+					return FString();
+				}
+#if WITH_EDITOR
+				const FString Label = Act->GetActorLabel();
+				return Label.IsEmpty() ? Act->GetName() : Label;
+#else
+				return Act->GetName();
+#endif
+			};
+			auto RecordOffscreenActor = [&Inv, &SeenOffscreenActors, &ResolveActorDisplayName](const AActor* Act)
 			{
 				if (!Act)
 				{
 					return;
 				}
-#if WITH_EDITOR
-				const FString Label = Act->GetActorLabel();
-				const FString Name = Label.IsEmpty() ? Act->GetName() : Label;
-#else
-				const FString Name = Act->GetName();
-#endif
+				const FString Name = ResolveActorDisplayName(Act);
 				if (!SeenOffscreenActors.Contains(Name))
 				{
 					SeenOffscreenActors.Add(Name);
 					Inv.OffscreenActiveActorNames.Add(Name);
 				}
 			};
+			auto RecordHiddenSimActor = [&Inv, &SeenHiddenSimActors, &ResolveActorDisplayName](const AActor* Act)
+			{
+				if (!Act)
+				{
+					return;
+				}
+				const FString Name = ResolveActorDisplayName(Act);
+				if (!SeenHiddenSimActors.Contains(Name))
+				{
+					SeenHiddenSimActors.Add(Name);
+					Inv.HiddenSimulatingActorNames.Add(Name);
+				}
+			};
+
+			struct FTickingActorRank
+			{
+				FString DisplayName;
+				FString ClassName;
+				int32 TickingComps = 0;
+				int32 SimClothComps = 0;
+				FString PrimaryTickGroup = TEXT("PrePhysics");
+				int32 Score = 0;
+			};
+			TArray<FTickingActorRank> TickingActors;
+
+			auto TickGroupToShortName = [](ETickingGroup TG) -> const TCHAR*
+			{
+				switch (TG)
+				{
+				case TG_PrePhysics: return TEXT("PrePhysics");
+				case TG_DuringPhysics: return TEXT("DuringPhysics");
+				case TG_PostPhysics: return TEXT("PostPhysics");
+				case TG_PostUpdateWork: return TEXT("PostUpdate");
+				default: return TEXT("Other");
+				}
+			};
 
 			for (TActorIterator<AActor> It(World); It; ++It)
 			{
 				AActor* Act = *It;
-				if (!IsActorVisibleInMode(Act, bIsPieOrGameWorld))
+				if (!IsValid(Act))
 				{
 					continue;
 				}
 
+				int32 ActorTickComps = Act->PrimaryActorTick.IsTickFunctionEnabled() ? 1 : 0;
+				int32 ActorSimCloth = 0;
+				ETickingGroup DominantTG = Act->PrimaryActorTick.TickGroup.GetValue();
+				TInlineComponentArray<UActorComponent*> AllComps(Act);
+				for (UActorComponent* Comp : AllComps)
+				{
+					if (IsValid(Comp) && Comp->IsRegistered() && Comp->PrimaryComponentTick.IsTickFunctionEnabled())
+					{
+						++Inv.ActiveTickingComponentCount;
+						++ActorTickComps;
+						DominantTG = Comp->PrimaryComponentTick.TickGroup.GetValue();
+					}
+				}
+
+				// Scan ALL registered primitives (even hidden!) for unsuspended hidden cloth simulation leaks (PIE Drop #1).
+				int32 HiddenActorSimCloth = 0;
 				TInlineComponentArray<UPrimitiveComponent*> Prims(Act);
 				for (UPrimitiveComponent* Prim : Prims)
 				{
-					if (!IsPrimitiveVisibleInMode(Prim, bIsPieOrGameWorld))
+					if (IsHiddenUnsuspendedSimulatingClothComponent(Act, Prim, bIsPieOrGameWorld))
 					{
-						continue;
+						++Inv.HiddenSimulatingClothCount;
+						++ActorSimCloth;
+						++HiddenActorSimCloth;
+						Inv.HiddenSimulatingClothComponents.AddUnique(Prim);
+						RecordHiddenSimActor(Act);
 					}
+				}
 
-					const bool bInFrustum = IsBoundsInsideFrustum(CameraFrustum, Prim->Bounds);
-					const bool bIsGroom = IsGroomComponentByClassName(Prim);
-					const bool bIsNiagara = IsNiagaraComponentByClassName(Prim);
-					const bool bIsCloth = IsActiveClothComponent(Prim, bIsPieOrGameWorld);
-					USkinnedMeshComponent* Skinned = Cast<USkinnedMeshComponent>(Prim);
-					const bool bHasDeformer = HasValidActiveMeshDeformer(Skinned, bIsPieOrGameWorld);
+				const bool bActorVisible = IsActorVisibleInMode(Act, bIsPieOrGameWorld);
+				int64 HeavyActorScore = static_cast<int64>(HiddenActorSimCloth) * 50000ll;
+				int32 HeavyActorCompCount = HiddenActorSimCloth;
 
-					if (IsValidRenderableMeshComponent(Prim) && !bIsGroom && !bIsNiagara)
+				if (bActorVisible)
+				{
+					for (UPrimitiveComponent* Prim : Prims)
 					{
-						++Inv.TotalVisibleMeshComponents;
-					}
-
-					if (bHasDeformer && Skinned)
-					{
-						const int32 Verts = GetSkinnedMeshLod0VertexCount(Skinned);
-						++Inv.ActiveMeshDeformerCount;
-						Inv.ActiveMeshDeformerVertices += Verts;
-						Inv.MeshDeformerComponents.Add(Skinned);
-						if (!bInFrustum)
+						if (!IsPrimitiveVisibleInMode(Prim, bIsPieOrGameWorld))
 						{
-							++Inv.OffscreenActiveDeformerCount;
-							Inv.OffscreenActiveDeformerVertices += Verts;
-							Inv.OutOfFrustumPrimitives.Add(Prim);
-							RecordOffscreenActor(Act);
+							continue;
+						}
+
+						const bool bInFrustum = IsBoundsInsideFrustum(CameraFrustum, Prim->Bounds);
+						const bool bIsGroom = IsGroomComponentByClassName(Prim);
+						const bool bIsNiagara = IsNiagaraComponentByClassName(Prim);
+						const bool bIsCloth = IsActiveClothComponent(Prim, bIsPieOrGameWorld);
+						USkinnedMeshComponent* Skinned = Cast<USkinnedMeshComponent>(Prim);
+						const bool bHasDeformer = HasValidActiveMeshDeformer(Skinned, bIsPieOrGameWorld);
+
+						if (IsValidRenderableMeshComponent(Prim) && !bIsGroom && !bIsNiagara)
+						{
+							++Inv.TotalVisibleMeshComponents;
+						}
+
+						if (Skinned)
+						{
+							const int32 SkVerts = GetSkinnedMeshLod0VertexCount(Skinned);
+							if (SkVerts > 0 || bHasDeformer || bIsCloth || Skinned->GetSkinnedAsset() != nullptr)
+							{
+								HeavyActorScore += FMath::Max<int64>(SkVerts, 1) + (bHasDeformer ? 100000ll : 0ll) + (bIsCloth ? 50000ll : 0ll);
+								++HeavyActorCompCount;
+							}
+						}
+						else if (const UStaticMeshComponent* SMComp = Cast<UStaticMeshComponent>(Prim))
+						{
+							if (const UStaticMesh* SM = SMComp->GetStaticMesh())
+							{
+								int32 SmVerts = 0;
+								if (const FStaticMeshRenderData* SMRD = SM->GetRenderData(); SMRD && SMRD->LODResources.Num() > 0)
+								{
+									SmVerts = SMRD->LODResources[0].GetNumVertices();
+								}
+								HeavyActorScore += FMath::Max<int64>(SmVerts / 4, 1);
+								++HeavyActorCompCount;
+							}
+						}
+						else if (UDynamicMeshComponent* DMComp = Cast<UDynamicMeshComponent>(Prim))
+						{
+							if (DMComp->GetDynamicMesh() != nullptr)
+							{
+								HeavyActorScore += 256ll;
+								++HeavyActorCompCount;
+							}
+						}
+
+						if (bHasDeformer && Skinned)
+						{
+							const int32 Verts = GetSkinnedMeshLod0VertexCount(Skinned);
+							++Inv.ActiveMeshDeformerCount;
+							Inv.ActiveMeshDeformerVertices += Verts;
+							Inv.MeshDeformerComponents.Add(Skinned);
+							if (!bInFrustum)
+							{
+								++Inv.OffscreenActiveDeformerCount;
+								Inv.OffscreenActiveDeformerVertices += Verts;
+								Inv.OutOfFrustumPrimitives.Add(Prim);
+								RecordOffscreenActor(Act);
+							}
+						}
+
+						if (bIsCloth)
+						{
+							++ActorSimCloth;
+							Inv.ClothComponents.Add(Prim);
+							if (!bInFrustum)
+							{
+								++Inv.OffscreenActiveClothCount;
+								Inv.OutOfFrustumPrimitives.AddUnique(Prim);
+								RecordOffscreenActor(Act);
+							}
+						}
+
+						if (bIsGroom)
+						{
+							HeavyActorScore += 25000ll;
+							++HeavyActorCompCount;
+							Inv.GroomComponents.Add(Prim);
+							if (!bInFrustum)
+							{
+								++Inv.OffscreenActiveGroomCount;
+								Inv.OutOfFrustumPrimitives.AddUnique(Prim);
+								RecordOffscreenActor(Act);
+							}
+						}
+
+						if (bIsNiagara && Prim->IsActive())
+						{
+							HeavyActorScore += 15000ll;
+							++HeavyActorCompCount;
+							Inv.NiagaraComponents.Add(Prim);
+							if (!bInFrustum)
+							{
+								++Inv.OffscreenActiveVfxCount;
+								Inv.OutOfFrustumPrimitives.AddUnique(Prim);
+								RecordOffscreenActor(Act);
+							}
 						}
 					}
+				}
 
-					if (bIsCloth)
-					{
-						Inv.ClothComponents.Add(Prim);
-						if (!bInFrustum)
-						{
-							++Inv.OffscreenActiveClothCount;
-							Inv.OutOfFrustumPrimitives.AddUnique(Prim);
-							RecordOffscreenActor(Act);
-						}
-					}
+				if (ActorTickComps > 0 || ActorSimCloth > 0)
+				{
+					FTickingActorRank TR;
+					TR.DisplayName = ResolveActorDisplayName(Act);
+					TR.ClassName = Act->GetClass() ? Act->GetClass()->GetName() : TEXT("Actor");
+					TR.TickingComps = ActorTickComps;
+					TR.SimClothComps = ActorSimCloth;
+					TR.PrimaryTickGroup = TickGroupToShortName(DominantTG);
+					TR.Score = ActorSimCloth * 50 + ActorTickComps;
+					TickingActors.Add(MoveTemp(TR));
+				}
 
-					if (bIsGroom)
-					{
-						Inv.GroomComponents.Add(Prim);
-						if (!bInFrustum)
-						{
-							++Inv.OffscreenActiveGroomCount;
-							Inv.OutOfFrustumPrimitives.AddUnique(Prim);
-							RecordOffscreenActor(Act);
-						}
-					}
+				if (HeavyActorScore > 0 && HeavyActorCompCount > 0)
+				{
+					FSceneActiveInventory::FCandidateHeavyActor Cand;
+					Cand.Actor = Act;
+					Cand.DisplayName = ResolveActorDisplayName(Act);
+					Cand.Score = HeavyActorScore;
+					Cand.ComponentCount = HeavyActorCompCount;
+					Inv.HeavyActorCandidates.Add(MoveTemp(Cand));
+				}
 
-					if (bIsNiagara && Prim->IsActive())
-					{
-						Inv.NiagaraComponents.Add(Prim);
-						if (!bInFrustum)
-						{
-							++Inv.OffscreenActiveVfxCount;
-							Inv.OutOfFrustumPrimitives.AddUnique(Prim);
-							RecordOffscreenActor(Act);
-						}
-					}
+				if (!bActorVisible)
+				{
+					continue;
 				}
 
 				TInlineComponentArray<ULightComponent*> Lights(Act);
@@ -714,6 +969,70 @@ namespace ADO_NS
 			}
 
 			Inv.OffscreenActiveActorNames.Sort();
+			Inv.HiddenSimulatingActorNames.Sort();
+			Inv.HeavyActorCandidates.Sort([](const FSceneActiveInventory::FCandidateHeavyActor& A, const FSceneActiveInventory::FCandidateHeavyActor& B)
+			{
+				if (A.Score != B.Score)
+				{
+					return A.Score > B.Score;
+				}
+				return A.DisplayName < B.DisplayName;
+			});
+
+			TickingActors.Sort([](const FTickingActorRank& A, const FTickingActorRank& B)
+			{
+				if (A.Score != B.Score)
+				{
+					return A.Score > B.Score;
+				}
+				return A.DisplayName < B.DisplayName;
+			});
+
+			TArray<FString> SummaryParts;
+			const int32 TopTickLimit = FMath::Min(3, TickingActors.Num());
+			for (int32 i = 0; i < TopTickLimit; ++i)
+			{
+				const FTickingActorRank& T = TickingActors[i];
+				SummaryParts.Add(FString::Printf(
+					TEXT("%s(%s,Tick=%d,Cloth=%d,TG=%s)"),
+					*T.DisplayName,
+					*T.ClassName,
+					T.TickingComps,
+					T.SimClothComps,
+					*T.PrimaryTickGroup));
+			}
+#if STATS
+			if (const FGameThreadStatsData* LatestStats = FLatestGameThreadStatsData::Get().Latest)
+			{
+				FString TopStatName;
+				double TopStatMs = 0.0;
+				for (const FActiveStatGroupInfo& GroupInfo : LatestStats->ActiveStatGroups)
+				{
+					for (const FComplexStatMessage& Msg : GroupInfo.FlatAggregate)
+					{
+						if (Msg.NameAndInfo.GetField<EStatDataType>() == EStatDataType::ST_int64 &&
+							Msg.NameAndInfo.GetFlag(EStatMetaFlags::IsCycle))
+						{
+							const double AvgMs = FPlatformTime::ToMilliseconds64(Msg.GetValue_Duration(EComplexStatField::IncAve));
+							if (AvgMs > TopStatMs && AvgMs < 10000.0)
+							{
+								const FString Desc = Msg.GetDescription();
+								if (!Desc.Contains(TEXT("FrameTime")) && !Desc.Contains(TEXT("Total")))
+								{
+									TopStatMs = AvgMs;
+									TopStatName = Desc.IsEmpty() ? Msg.GetShortName().ToString() : Desc;
+								}
+							}
+						}
+					}
+				}
+				if (TopStatMs >= 0.5 && !TopStatName.IsEmpty())
+				{
+					SummaryParts.Add(FString::Printf(TEXT("TopGTStat=%s(%.2fms)"), *TopStatName, TopStatMs));
+				}
+			}
+#endif
+			Inv.TopTickingActorSummary = FString::Join(SummaryParts, TEXT("; "));
 			return Inv;
 		}
 
@@ -2205,6 +2524,11 @@ namespace ADO_NS
 				FPerfGpuPassEntry& E = Aggregated[*ExistingIdx];
 				E.InclusiveMs += N.InclusiveMs;
 				E.ExclusiveSelfMs += SelfMs;
+				if (SelfMs > E.MaxSingleDispatchMs)
+				{
+					E.MaxSingleDispatchMs = SelfMs;
+					E.WorstInstanceEventLabel = N.EventName;
+				}
 				E.DispatchCount += 1;
 			}
 			else
@@ -2216,6 +2540,8 @@ namespace ADO_NS
 				Entry.Depth = N.Depth;
 				Entry.InclusiveMs = N.InclusiveMs;
 				Entry.ExclusiveSelfMs = SelfMs;
+				Entry.MaxSingleDispatchMs = SelfMs;
+				Entry.WorstInstanceEventLabel = N.EventName;
 				Entry.DispatchCount = 1;
 				const int32 NewIdx = Aggregated.Add(MoveTemp(Entry));
 				AggIndexByKey.Add(Key, NewIdx);
@@ -2324,6 +2650,8 @@ namespace ADO_NS
 			Obj->SetNumberField(TEXT("depth"), P.Depth);
 			Obj->SetNumberField(TEXT("inclusive_ms"), P.InclusiveMs);
 			Obj->SetNumberField(TEXT("exclusive_self_ms"), P.ExclusiveSelfMs);
+			Obj->SetNumberField(TEXT("max_single_dispatch_ms"), P.MaxSingleDispatchMs);
+			Obj->SetStringField(TEXT("worst_instance_event_label"), P.WorstInstanceEventLabel);
 			Obj->SetNumberField(TEXT("dispatch_count"), P.DispatchCount);
 			Obj->SetNumberField(TEXT("share_of_gpu_pct"), P.ShareOfGpuPct);
 			PassArr.Add(MakeShared<FJsonValueObject>(Obj));
@@ -2362,25 +2690,43 @@ namespace ADO_NS
 		}
 		Root->SetArrayField(TEXT("offscreen_active_actor_names"), OffActorsArr);
 
+		Root->SetNumberField(TEXT("hidden_simulating_cloth_count"), Report.HiddenSimulatingClothCount);
+		TArray<TSharedPtr<FJsonValue>> HidActorsArr;
+		for (const FString& Name : Report.HiddenSimulatingActorNames)
+		{
+			HidActorsArr.Add(MakeShared<FJsonValueString>(Name));
+		}
+		Root->SetArrayField(TEXT("hidden_simulating_actor_names"), HidActorsArr);
+		Root->SetNumberField(TEXT("active_scene_view_extension_count"), Report.ActiveSceneViewExtensionCount);
+		Root->SetNumberField(TEXT("active_ticking_component_count"), Report.ActiveTickingComponentCount);
+		Root->SetStringField(TEXT("top_ticking_actor_summary"), Report.TopTickingActorSummary);
+		Root->SetNumberField(TEXT("empty_sky_frame_ms"), Report.EmptySkyFrameMs);
+		Root->SetNumberField(TEXT("empty_sky_gpu_ms"), Report.EmptySkyGpuMs);
+
 		Root->SetBoolField(TEXT("ran_subsystem_ablation"), Report.bRanSubsystemAblation);
 		Root->SetStringField(TEXT("top_ablation_culprit"), Report.TopAblationCulprit);
 		Root->SetNumberField(TEXT("offscreen_ablation_delta_ms"), Report.OffscreenAblationDeltaMs);
 		Root->SetNumberField(TEXT("offscreen_cost_fraction"), Report.OffscreenCostFraction);
 
-		TArray<TSharedPtr<FJsonValue>> AblArr;
-		for (const FPerfSubsystemAblationEntry& A : Report.AblationResults)
+		auto SerializeAblationArray = [](const TArray<FPerfSubsystemAblationEntry>& Entries) -> TArray<TSharedPtr<FJsonValue>>
 		{
-			TSharedRef<FJsonObject> Obj = MakeShared<FJsonObject>();
-			Obj->SetStringField(TEXT("bucket_name"), A.BucketName);
-			Obj->SetNumberField(TEXT("affected_component_count"), A.AffectedComponentCount);
-			Obj->SetNumberField(TEXT("baseline_median_frame_ms"), A.BaselineMedianFrameMs);
-			Obj->SetNumberField(TEXT("ablated_median_frame_ms"), A.AblatedMedianFrameMs);
-			Obj->SetNumberField(TEXT("delta_frame_ms"), A.DeltaFrameMs);
-			Obj->SetNumberField(TEXT("delta_gpu_ms"), A.DeltaGpuMs);
-			Obj->SetNumberField(TEXT("cost_share_pct"), A.CostSharePct);
-			AblArr.Add(MakeShared<FJsonValueObject>(Obj));
-		}
-		Root->SetArrayField(TEXT("ablation_results"), AblArr);
+			TArray<TSharedPtr<FJsonValue>> Out;
+			for (const FPerfSubsystemAblationEntry& A : Entries)
+			{
+				TSharedRef<FJsonObject> Obj = MakeShared<FJsonObject>();
+				Obj->SetStringField(TEXT("bucket_name"), A.BucketName);
+				Obj->SetNumberField(TEXT("affected_component_count"), A.AffectedComponentCount);
+				Obj->SetNumberField(TEXT("baseline_median_frame_ms"), A.BaselineMedianFrameMs);
+				Obj->SetNumberField(TEXT("ablated_median_frame_ms"), A.AblatedMedianFrameMs);
+				Obj->SetNumberField(TEXT("delta_frame_ms"), A.DeltaFrameMs);
+				Obj->SetNumberField(TEXT("delta_gpu_ms"), A.DeltaGpuMs);
+				Obj->SetNumberField(TEXT("cost_share_pct"), A.CostSharePct);
+				Out.Add(MakeShared<FJsonValueObject>(Obj));
+			}
+			return Out;
+		};
+		Root->SetArrayField(TEXT("ablation_results"), SerializeAblationArray(Report.AblationResults));
+		Root->SetArrayField(TEXT("top_actor_costs"), SerializeAblationArray(Report.TopActorCosts));
 
 		Root->SetStringField(TEXT("gpu_adapter_name"), Report.GpuAdapterName);
 		Root->SetNumberField(TEXT("viewport_width"), Report.ViewportResolution.X);
@@ -2511,6 +2857,8 @@ namespace ADO_NS
 				double D = 0.0;
 				if (Obj->TryGetNumberField(TEXT("inclusive_ms"), D) && FMath::IsFinite(D)) P.InclusiveMs = static_cast<float>(D);
 				if (Obj->TryGetNumberField(TEXT("exclusive_self_ms"), D) && FMath::IsFinite(D)) P.ExclusiveSelfMs = static_cast<float>(D);
+				if (Obj->TryGetNumberField(TEXT("max_single_dispatch_ms"), D) && FMath::IsFinite(D)) P.MaxSingleDispatchMs = static_cast<float>(D);
+				Obj->TryGetStringField(TEXT("worst_instance_event_label"), P.WorstInstanceEventLabel);
 				Obj->TryGetNumberField(TEXT("dispatch_count"), P.DispatchCount);
 				if (Obj->TryGetNumberField(TEXT("share_of_gpu_pct"), D) && FMath::IsFinite(D)) P.ShareOfGpuPct = static_cast<float>(D);
 				OutReport.TopPasses.Add(MoveTemp(P));
@@ -2554,15 +2902,38 @@ namespace ADO_NS
 			}
 		}
 
+		ReadInt(TEXT("hidden_simulating_cloth_count"), OutReport.HiddenSimulatingClothCount);
+		const TArray<TSharedPtr<FJsonValue>>* HidActorsArr = nullptr;
+		if (Root->TryGetArrayField(TEXT("hidden_simulating_actor_names"), HidActorsArr))
+		{
+			for (const TSharedPtr<FJsonValue>& V : *HidActorsArr)
+			{
+				FString Name;
+				if (V.IsValid() && V->TryGetString(Name))
+				{
+					OutReport.HiddenSimulatingActorNames.Add(MoveTemp(Name));
+				}
+			}
+		}
+		ReadInt(TEXT("active_scene_view_extension_count"), OutReport.ActiveSceneViewExtensionCount);
+		ReadInt(TEXT("active_ticking_component_count"), OutReport.ActiveTickingComponentCount);
+		Root->TryGetStringField(TEXT("top_ticking_actor_summary"), OutReport.TopTickingActorSummary);
+		ReadFloat(TEXT("empty_sky_frame_ms"), OutReport.EmptySkyFrameMs);
+		ReadFloat(TEXT("empty_sky_gpu_ms"), OutReport.EmptySkyGpuMs);
+
 		Root->TryGetBoolField(TEXT("ran_subsystem_ablation"), OutReport.bRanSubsystemAblation);
 		Root->TryGetStringField(TEXT("top_ablation_culprit"), OutReport.TopAblationCulprit);
 		ReadFloat(TEXT("offscreen_ablation_delta_ms"), OutReport.OffscreenAblationDeltaMs);
 		ReadFloat(TEXT("offscreen_cost_fraction"), OutReport.OffscreenCostFraction);
 
-		const TArray<TSharedPtr<FJsonValue>>* AblArr = nullptr;
-		if (Root->TryGetArrayField(TEXT("ablation_results"), AblArr))
+		auto ReadAblationArray = [&Root](const TCHAR* FieldName, TArray<FPerfSubsystemAblationEntry>& Dst)
 		{
-			for (const TSharedPtr<FJsonValue>& V : *AblArr)
+			const TArray<TSharedPtr<FJsonValue>>* Arr = nullptr;
+			if (!Root->TryGetArrayField(FieldName, Arr) || !Arr)
+			{
+				return;
+			}
+			for (const TSharedPtr<FJsonValue>& V : *Arr)
 			{
 				if (!V.IsValid() || V->Type != EJson::Object)
 				{
@@ -2578,9 +2949,11 @@ namespace ADO_NS
 				if (Obj->TryGetNumberField(TEXT("delta_frame_ms"), D) && FMath::IsFinite(D)) A.DeltaFrameMs = static_cast<float>(D);
 				if (Obj->TryGetNumberField(TEXT("delta_gpu_ms"), D) && FMath::IsFinite(D)) A.DeltaGpuMs = static_cast<float>(D);
 				if (Obj->TryGetNumberField(TEXT("cost_share_pct"), D) && FMath::IsFinite(D)) A.CostSharePct = static_cast<float>(D);
-				OutReport.AblationResults.Add(MoveTemp(A));
+				Dst.Add(MoveTemp(A));
 			}
-		}
+		};
+		ReadAblationArray(TEXT("ablation_results"), OutReport.AblationResults);
+		ReadAblationArray(TEXT("top_actor_costs"), OutReport.TopActorCosts);
 
 		Root->TryGetStringField(TEXT("gpu_adapter_name"), OutReport.GpuAdapterName);
 		ReadInt(TEXT("viewport_width"), OutReport.ViewportResolution.X);
@@ -2737,6 +3110,15 @@ namespace ADO_NS
 		Report.OffscreenActiveVfxCount = Inventory.OffscreenActiveVfxCount;
 		Report.OffscreenActiveShadowLightCount = Inventory.OffscreenActiveShadowLightCount;
 		Report.OffscreenActiveActorNames = Inventory.OffscreenActiveActorNames;
+		Report.HiddenSimulatingClothCount = Inventory.HiddenSimulatingClothCount;
+		Report.HiddenSimulatingActorNames = Inventory.HiddenSimulatingActorNames;
+		Report.ActiveTickingComponentCount = Inventory.ActiveTickingComponentCount;
+		Report.TopTickingActorSummary = Inventory.TopTickingActorSummary;
+		if (GEngine && GEngine->ViewExtensions.IsValid() && World->Scene != nullptr)
+		{
+			FSceneViewExtensionContext ViewExtCtx(World->Scene);
+			Report.ActiveSceneViewExtensionCount = GEngine->ViewExtensions->GatherActiveExtensions(ViewExtCtx).Num();
+		}
 
 		// 3. Create transient headless SceneCapture2D when running without an interactive viewport (e.g. -RenderOffscreen).
 		TStrongObjectPtr<UTextureRenderTarget2D> HeadlessRT;
@@ -3393,6 +3775,375 @@ namespace ADO_NS
 				}
 			}
 
+			// 8g. HiddenSimulatingComponents bucket (PIE Drop #1: unsuspended cloth on hidden actors/components).
+			if (Inventory.HiddenSimulatingClothComponents.Num() > 0 && !bAblationWorldInvalidated && WeakWorld.IsValid())
+			{
+				TArray<FSavedClothState> SavedHiddenCloths;
+				const FPerfSubsystemAblationEntry E = RunAblationBucket(
+					TEXT("HiddenSimulatingComponents"),
+					Inventory.HiddenSimulatingClothComponents.Num(),
+					Report.MedianFrameMs,
+					Report.MedianGpuMs,
+					WeakWorld,
+					Ctx,
+					HeadlessCaptureComp.Get(),
+					bHardwareRhi,
+					AblWarmup,
+					AblSamples,
+					[&]()
+					{
+						for (const TWeakObjectPtr<UPrimitiveComponent>& WeakP : Inventory.HiddenSimulatingClothComponents)
+						{
+							if (UPrimitiveComponent* P = WeakP.Get())
+							{
+								FSavedClothState S;
+								S.Comp = WeakP;
+								S.bWasVisible = P->IsVisible();
+								S.bWasTickEnabled = P->IsComponentTickEnabled();
+								if (USkeletalMeshComponent* Skel = Cast<USkeletalMeshComponent>(P))
+								{
+									S.bIsSkelMesh = true;
+									S.bWasSuspended = Skel->IsClothingSimulationSuspended();
+									Skel->SuspendClothingSimulation();
+								}
+								else
+								{
+									InvokeZeroArgBoolUFunction(P, TEXT("IsSimulationSuspended"), S.bWasSuspended);
+									InvokeZeroArgVoidUFunction(P, TEXT("SuspendSimulation"));
+								}
+								P->SetComponentTickEnabled(false);
+								SavedHiddenCloths.Add(S);
+							}
+						}
+					},
+					[&]()
+					{
+						for (const FSavedClothState& S : SavedHiddenCloths)
+						{
+							if (UPrimitiveComponent* P = S.Comp.Get())
+							{
+								P->SetComponentTickEnabled(S.bWasTickEnabled);
+								if (S.bIsSkelMesh)
+								{
+									if (USkeletalMeshComponent* Skel = Cast<USkeletalMeshComponent>(P))
+									{
+										if (!S.bWasSuspended)
+										{
+											Skel->ResumeClothingSimulation();
+										}
+									}
+								}
+								else if (!S.bWasSuspended)
+								{
+									InvokeZeroArgVoidUFunction(P, TEXT("ResumeSimulation"));
+								}
+							}
+						}
+					},
+					&bAblationWorldInvalidated);
+				if (!bAblationWorldInvalidated)
+				{
+					Report.AblationResults.Add(E);
+				}
+			}
+
+			// 8h. Per-Actor cost ablation (PIE Drop #2: attributes custom ISceneViewExtension / RDG compute deformers per actor).
+			const int32 MaxActorAblations = FMath::Min(4, Inventory.HeavyActorCandidates.Num());
+			for (int32 ActIdx = 0; ActIdx < MaxActorAblations && !bAblationWorldInvalidated && WeakWorld.IsValid(); ++ActIdx)
+			{
+				const FSceneActiveInventory::FCandidateHeavyActor& Cand = Inventory.HeavyActorCandidates[ActIdx];
+				AActor* CandActor = Cand.Actor.Get();
+				if (!IsValid(CandActor))
+				{
+					continue;
+				}
+				struct FSavedActorAblationState
+				{
+					TWeakObjectPtr<AActor> Actor;
+					bool bActorTickEnabled = false;
+					TArray<FSavedPrimitiveState> Prims;
+					TArray<FSavedClothState> Cloths;
+				} SavedActState;
+
+				const FString ActorBucketName = FString::Printf(TEXT("Actor:%s"), *Cand.DisplayName);
+				const FPerfSubsystemAblationEntry ActEntry = RunAblationBucket(
+					ActorBucketName,
+					Cand.ComponentCount,
+					Report.MedianFrameMs,
+					Report.MedianGpuMs,
+					WeakWorld,
+					Ctx,
+					HeadlessCaptureComp.Get(),
+					bHardwareRhi,
+					AblWarmup,
+					AblSamples,
+					[&]()
+					{
+						if (AActor* A = Cand.Actor.Get())
+						{
+							SavedActState.Actor = A;
+							SavedActState.bActorTickEnabled = A->IsActorTickEnabled();
+							A->SetActorTickEnabled(false);
+							TInlineComponentArray<UPrimitiveComponent*> ActorPrims(A);
+							for (UPrimitiveComponent* P : ActorPrims)
+							{
+								if (!IsValid(P) || !P->IsRegistered())
+								{
+									continue;
+								}
+								FSavedPrimitiveState PS;
+								PS.Comp = P;
+								PS.bWasVisible = P->IsVisible();
+								PS.bWasTickEnabled = P->IsComponentTickEnabled();
+								if (IsNiagaraComponentByClassName(P) && InvokeZeroArgBoolUFunction(P, TEXT("IsPaused"), PS.bWasNiagaraPaused))
+								{
+									InvokeOneBoolArgVoidUFunction(P, TEXT("SetPaused"), true);
+									PS.bTouchedNiagaraPause = true;
+								}
+								if (IsChaosClothComponent(P) && InvokeZeroArgBoolUFunction(P, TEXT("IsSimulationSuspended"), PS.bWasChaosClothSuspended))
+								{
+									InvokeZeroArgVoidUFunction(P, TEXT("SuspendSimulation"));
+									PS.bTouchedChaosClothSuspend = true;
+								}
+								if (USkeletalMeshComponent* Skel = Cast<USkeletalMeshComponent>(P))
+								{
+									if (!Skel->bDisableClothSimulation && !Skel->IsClothingSimulationSuspended())
+									{
+										FSavedClothState CS;
+										CS.Comp = P;
+										CS.bIsSkelMesh = true;
+										CS.bWasSuspended = false;
+										Skel->SuspendClothingSimulation();
+										SavedActState.Cloths.Add(CS);
+									}
+								}
+								SavedActState.Prims.Add(PS);
+								P->SetVisibility(false, /*bPropagateToChildren=*/false);
+								P->SetComponentTickEnabled(false);
+							}
+						}
+					},
+					[&]()
+					{
+						for (const FSavedPrimitiveState& PS : SavedActState.Prims)
+						{
+							if (UPrimitiveComponent* P = PS.Comp.Get())
+							{
+								P->SetVisibility(PS.bWasVisible, /*bPropagateToChildren=*/false);
+								P->SetComponentTickEnabled(PS.bWasTickEnabled);
+								if (PS.bTouchedNiagaraPause)
+								{
+									InvokeOneBoolArgVoidUFunction(P, TEXT("SetPaused"), PS.bWasNiagaraPaused);
+								}
+								if (PS.bTouchedChaosClothSuspend && !PS.bWasChaosClothSuspended)
+								{
+									InvokeZeroArgVoidUFunction(P, TEXT("ResumeSimulation"));
+								}
+							}
+						}
+						for (const FSavedClothState& CS : SavedActState.Cloths)
+						{
+							if (USkeletalMeshComponent* Skel = Cast<USkeletalMeshComponent>(CS.Comp.Get()))
+							{
+								if (!CS.bWasSuspended)
+								{
+									Skel->ResumeClothingSimulation();
+								}
+							}
+						}
+						if (AActor* A = SavedActState.Actor.Get())
+						{
+							A->SetActorTickEnabled(SavedActState.bActorTickEnabled);
+						}
+					},
+					&bAblationWorldInvalidated);
+				if (!bAblationWorldInvalidated)
+				{
+					Report.TopActorCosts.Add(ActEntry);
+				}
+			}
+			Report.TopActorCosts.Sort([](const FPerfSubsystemAblationEntry& A, const FPerfSubsystemAblationEntry& B)
+			{
+				return A.DeltaFrameMs > B.DeltaFrameMs;
+			});
+
+			// 8i. 180-degree Empty-Sky Frustum-Cull Probe (pitches camera straight up above scene bounds WITHOUT hiding any actors
+			// to catch custom ISceneViewExtension RDG compute passes that dispatch across all actors ignoring view frustum culling).
+			if (bHardwareRhi && !bAblationWorldInvalidated && WeakWorld.IsValid())
+			{
+				const FBox VisBounds = ComputeWorldVisibleMeshBounds(WeakWorld.Get(), Ctx.bIsPieWorld);
+				const double SkyZ = (VisBounds.IsValid ? VisBounds.Max.Z : Ctx.CamLoc.Z) + 8000.0;
+				const FVector SkyCamLoc(Ctx.CamLoc.X, Ctx.CamLoc.Y, SkyZ);
+				const FRotator SkyCamRot(89.0, Ctx.CamRot.Yaw, 0.0);
+
+				FResolvedCameraAndViewport SkyCtx = Ctx;
+				SkyCtx.CamLoc = SkyCamLoc;
+				SkyCtx.CamRot = SkyCamRot;
+
+				bool bUsedEditorSkyCam = false;
+				FVector PrevEdLoc = FVector::ZeroVector;
+				FRotator PrevEdRot = FRotator::ZeroRotator;
+#if WITH_EDITOR
+				bool PrevEdVolCloud = false;
+				bool PrevEdAtmos = false;
+				bool PrevEdFog = false;
+				bool PrevEdVolFog = false;
+				if (Ctx.EditorViewportClient != nullptr && GEditor != nullptr &&
+					GEditor->GetLevelViewportClients().Contains(Ctx.EditorViewportClient))
+				{
+					PrevEdLoc = Ctx.EditorViewportClient->GetViewLocation();
+					PrevEdRot = Ctx.EditorViewportClient->GetViewRotation();
+					PrevEdVolCloud = Ctx.EditorViewportClient->EngineShowFlags.Cloud != 0;
+					PrevEdAtmos = Ctx.EditorViewportClient->EngineShowFlags.Atmosphere != 0;
+					PrevEdFog = Ctx.EditorViewportClient->EngineShowFlags.Fog != 0;
+					PrevEdVolFog = Ctx.EditorViewportClient->EngineShowFlags.VolumetricFog != 0;
+					Ctx.EditorViewportClient->SetViewLocation(SkyCamLoc);
+					Ctx.EditorViewportClient->SetViewRotation(SkyCamRot);
+					Ctx.EditorViewportClient->EngineShowFlags.SetCloud(false);
+					Ctx.EditorViewportClient->EngineShowFlags.SetAtmosphere(false);
+					Ctx.EditorViewportClient->EngineShowFlags.SetFog(false);
+					Ctx.EditorViewportClient->EngineShowFlags.SetVolumetricFog(false);
+					bUsedEditorSkyCam = true;
+				}
+#endif
+				TStrongObjectPtr<UTextureRenderTarget2D> TempSkyRT;
+				TStrongObjectPtr<USceneCaptureComponent2D> TempSkyCap;
+				USceneCaptureComponent2D* ActiveSkyCapture = HeadlessCaptureComp.Get();
+				bool bSavedHeadlessSkyFlags = false;
+				bool PrevHeadlessVolCloud = false;
+				bool PrevHeadlessAtmos = false;
+				bool PrevHeadlessFog = false;
+				bool PrevHeadlessVolFog = false;
+				if (ActiveSkyCapture != nullptr)
+				{
+					PrevHeadlessVolCloud = ActiveSkyCapture->ShowFlags.Cloud != 0;
+					PrevHeadlessAtmos = ActiveSkyCapture->ShowFlags.Atmosphere != 0;
+					PrevHeadlessFog = ActiveSkyCapture->ShowFlags.Fog != 0;
+					PrevHeadlessVolFog = ActiveSkyCapture->ShowFlags.VolumetricFog != 0;
+					bSavedHeadlessSkyFlags = true;
+					ActiveSkyCapture->ShowFlags.SetCloud(false);
+					ActiveSkyCapture->ShowFlags.SetAtmosphere(false);
+					ActiveSkyCapture->ShowFlags.SetFog(false);
+					ActiveSkyCapture->ShowFlags.SetVolumetricFog(false);
+					ActiveSkyCapture->SetWorldLocationAndRotation(SkyCamLoc, SkyCamRot);
+				}
+				else if (!bUsedEditorSkyCam && WeakWorld.IsValid() && WeakWorld->Scene != nullptr)
+				{
+					// In live PIE, avoid teleporting gameplay Pawn/PlayerController; measure empty-sky view via a transient
+					// SceneCapture2D matching HeadlessCaptureComp's resolution/Lumen/HWRT setup (suppressing volumetric sky raymarch).
+					SkyCtx.WeakGameViewport.Reset();
+					TempSkyRT.Reset(NewObject<UTextureRenderTarget2D>(GetTransientPackage(), NAME_None, RF_Transient));
+					TempSkyRT->RenderTargetFormat = ETextureRenderTargetFormat::RTF_RGBA16f;
+					TempSkyRT->ClearColor = FLinearColor::Black;
+					TempSkyRT->bAutoGenerateMips = false;
+					TempSkyRT->InitAutoFormat(FMath::Clamp(Ctx.ViewportResolution.X, 256, 3840), FMath::Clamp(Ctx.ViewportResolution.Y, 256, 2160));
+					TempSkyRT->UpdateResourceImmediate(true);
+
+					TempSkyCap.Reset(NewObject<USceneCaptureComponent2D>(WeakWorld.Get(), NAME_None, RF_Transient));
+					TempSkyCap->ProjectionType = ECameraProjectionMode::Perspective;
+					TempSkyCap->FOVAngle = Ctx.FovDeg;
+					TempSkyCap->CaptureSource = ESceneCaptureSource::SCS_FinalToneCurveHDR;
+					TempSkyCap->bCaptureEveryFrame = false;
+					TempSkyCap->bCaptureOnMovement = false;
+					TempSkyCap->bAlwaysPersistRenderingState = true;
+					TempSkyCap->bUseRayTracingIfEnabled = bRayTracingEnabled;
+					TempSkyCap->TextureTarget = TempSkyRT.Get();
+					TempSkyCap->ShowFlags = FEngineShowFlags(ESFIM_Game);
+					ApplyViewMode(VMI_Lit, /*bPerspective=*/true, TempSkyCap->ShowFlags);
+					TempSkyCap->ShowFlags.SetMotionBlur(false);
+					TempSkyCap->ShowFlags.SetCloud(false);
+					TempSkyCap->ShowFlags.SetAtmosphere(false);
+					TempSkyCap->ShowFlags.SetFog(false);
+					TempSkyCap->ShowFlags.SetVolumetricFog(false);
+					TempSkyCap->PostProcessBlendWeight = 1.0f;
+					TempSkyCap->PostProcessSettings.bOverride_DynamicGlobalIlluminationMethod = true;
+					TempSkyCap->PostProcessSettings.DynamicGlobalIlluminationMethod =
+						static_cast<EDynamicGlobalIlluminationMethod::Type>(FMath::Clamp(GetCVarIntOrDefault(TEXT("r.DynamicGlobalIlluminationMethod"), 1), 0, 3));
+					TempSkyCap->PostProcessSettings.bOverride_ReflectionMethod = true;
+					TempSkyCap->PostProcessSettings.ReflectionMethod =
+						static_cast<EReflectionMethod::Type>(FMath::Clamp(GetCVarIntOrDefault(TEXT("r.ReflectionMethod"), 1), 0, 2));
+					TempSkyCap->RegisterComponentWithWorld(WeakWorld.Get());
+					TempSkyCap->SetWorldLocationAndRotation(SkyCamLoc, SkyCamRot);
+					ActiveSkyCapture = TempSkyCap.Get();
+				}
+
+				ON_SCOPE_EXIT
+				{
+#if WITH_EDITOR
+					if (bUsedEditorSkyCam && Ctx.EditorViewportClient != nullptr && GEditor != nullptr &&
+						GEditor->GetLevelViewportClients().Contains(Ctx.EditorViewportClient))
+					{
+						Ctx.EditorViewportClient->SetViewLocation(PrevEdLoc);
+						Ctx.EditorViewportClient->SetViewRotation(PrevEdRot);
+						Ctx.EditorViewportClient->EngineShowFlags.SetCloud(PrevEdVolCloud);
+						Ctx.EditorViewportClient->EngineShowFlags.SetAtmosphere(PrevEdAtmos);
+						Ctx.EditorViewportClient->EngineShowFlags.SetFog(PrevEdFog);
+						Ctx.EditorViewportClient->EngineShowFlags.SetVolumetricFog(PrevEdVolFog);
+					}
+#endif
+					if (HeadlessCaptureComp.IsValid())
+					{
+						if (bSavedHeadlessSkyFlags)
+						{
+							HeadlessCaptureComp->ShowFlags.SetCloud(PrevHeadlessVolCloud);
+							HeadlessCaptureComp->ShowFlags.SetAtmosphere(PrevHeadlessAtmos);
+							HeadlessCaptureComp->ShowFlags.SetFog(PrevHeadlessFog);
+							HeadlessCaptureComp->ShowFlags.SetVolumetricFog(PrevHeadlessVolFog);
+						}
+						HeadlessCaptureComp->SetWorldLocationAndRotation(Ctx.CamLoc, Ctx.CamRot);
+					}
+					if (TempSkyCap.IsValid())
+					{
+						TempSkyCap->TextureTarget = nullptr;
+						TempSkyCap->DestroyComponent();
+					}
+					if (TempSkyRT.IsValid())
+					{
+						TempSkyRT->ReleaseResource();
+					}
+					if (bHardwareRhi)
+					{
+						FlushRenderingCommands();
+					}
+				};
+
+				const FFrameTimingBatch SkyBatch = RunTimingBatch(
+					WeakWorld, SkyCtx, ActiveSkyCapture, bHardwareRhi, /*Warmup=*/1, /*Samples=*/FMath::Clamp(AblSamples, 2, 6));
+				if (!SkyBatch.bWorldInvalidated && WeakWorld.IsValid() && SkyBatch.FrameMs.Num() > 0)
+				{
+					Report.EmptySkyFrameMs = ComputePercentile(SkyBatch.FrameMs, 0.50f);
+					Report.EmptySkyGpuMs = ComputePercentile(SkyBatch.GpuMs, 0.50f);
+					const bool bFrustumActuallyEmptied = (Report.DrawCalls <= 0) || (SkyBatch.LastDrawCalls <= FMath::Max(24, Report.DrawCalls / 4));
+					bool bHasNonStockDeformerOrComputePass = (Report.ActiveMeshDeformerCount > 0);
+					for (const FPerfGpuPassEntry& PEntry : Report.TopPasses)
+					{
+						if (PEntry.ExclusiveSelfMs < 1.5f) continue;
+						const FString PL = (PEntry.FullPath + TEXT(" ") + PEntry.EventName).ToLower();
+						if (!PL.Contains(TEXT("postprocessing")) && !PL.Contains(TEXT("lumen")) &&
+							!PL.Contains(TEXT("shadow")) && !PL.Contains(TEXT("basepass")) &&
+							!PL.Contains(TEXT("prepass")) && !PL.Contains(TEXT("tonemap")) &&
+							!PL.Contains(TEXT("tsr")) && !PL.Contains(TEXT("taa")) &&
+							!PL.Contains(TEXT("bloom")) && !PL.Contains(TEXT("virtualtexture")))
+						{
+							bHasNonStockDeformerOrComputePass = true;
+							break;
+						}
+					}
+					if (bFrustumActuallyEmptied &&
+						bHasNonStockDeformerOrComputePass &&
+						Report.MedianGpuMs >= FMath::Max(Config.MinPassMsForDominanceAlert, 6.0f) &&
+						Report.EmptySkyGpuMs >= Report.MedianGpuMs * 0.65f &&
+						Report.ActiveSceneViewExtensionCount > 0)
+					{
+						AddUniqueFailureCode(Report, TEXT("PERF_UNFRUSTUM_CULLED_COMPUTE_DISPATCH"));
+					}
+				}
+				else if (SkyBatch.bWorldInvalidated || !WeakWorld.IsValid())
+				{
+					bAblationWorldInvalidated = true;
+				}
+			}
+
 			if (bAblationWorldInvalidated || !WeakWorld.IsValid())
 			{
 				Report.bPassed = false;
@@ -3413,6 +4164,14 @@ namespace ADO_NS
 					*Report.AblationResults[0].BucketName,
 					Report.AblationResults[0].DeltaFrameMs,
 					Report.AblationResults[0].CostSharePct);
+			}
+			else if (Report.TopActorCosts.Num() > 0 && Report.TopActorCosts[0].DeltaFrameMs > 0.0f)
+			{
+				Report.TopAblationCulprit = FString::Printf(
+					TEXT("%s (-%.2f ms, %.1f%%)"),
+					*Report.TopActorCosts[0].BucketName,
+					Report.TopActorCosts[0].DeltaFrameMs,
+					Report.TopActorCosts[0].CostSharePct);
 			}
 		}
 
@@ -3472,6 +4231,11 @@ namespace ADO_NS
 			AddUniqueFailureCode(Report, TEXT("PERF_QUAD_OVERDRAW_HOTSPOT"));
 		}
 
+		if (Report.HiddenSimulatingClothCount > 0)
+		{
+			AddUniqueFailureCode(Report, TEXT("PERF_HIDDEN_COMPONENT_SIMULATION_LEAK"));
+		}
+
 		if (Report.PsoPrecompilesRemaining > 0)
 		{
 			AddUniqueFailureCode(Report, TEXT("PERF_PSO_COMPILES_PENDING"));
@@ -3513,7 +4277,7 @@ namespace ADO_NS
 		}
 
 		Report.SummaryLog = FString::Printf(
-			TEXT("[AgentDataOptics — PerfOptics] %s (%s | Mode=%s | %.1f FPS | Frame p50=%.2fms p99=%.2fms Hitch=%.2fx | GT=%.2fms RT=%.2fms RHI=%.2fms GPU=%.2fms Bot=%s | TopPass=%s %.2fms (%.1f%%) | Draws=%d Prims=%d | ShaderHot=%.1f%% OverdrawHot=%.1f%% | Deformers=%d Offscreen=%d | TexOver=%.1fMB | PSO=%d)"),
+			TEXT("[AgentDataOptics — PerfOptics] %s (%s | Mode=%s | %.1f FPS | Frame p50=%.2fms p99=%.2fms Hitch=%.2fx | GT=%.2fms RT=%.2fms RHI=%.2fms GPU=%.2fms Bot=%s | TopPass=%s %.2fms (%.1f%%) | Draws=%d Prims=%d | ShaderHot=%.1f%% OverdrawHot=%.1f%% | Deformers=%d SVE=%d HiddenCloth=%d Offscreen=%d | TopTick=[%s] | TexOver=%.1fMB | PSO=%d)"),
 			Report.bPassed ? TEXT("PASS") : TEXT("FAIL"),
 			*Report.FailureCode,
 			*Report.ExecutionMode,
@@ -3534,7 +4298,10 @@ namespace ADO_NS
 			Report.ShaderComplexityHotspotFraction * 100.0f,
 			Report.QuadOverdrawHotspotFraction * 100.0f,
 			Report.ActiveMeshDeformerCount,
+			Report.ActiveSceneViewExtensionCount,
+			Report.HiddenSimulatingClothCount,
 			Report.OffscreenActiveDeformerCount,
+			Report.TopTickingActorSummary.IsEmpty() ? TEXT("None") : *Report.TopTickingActorSummary,
 			Report.TextureStreamingOverBudgetMb,
 			Report.PsoPrecompilesRemaining);
 

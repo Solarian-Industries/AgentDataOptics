@@ -16,6 +16,7 @@
 #include "Engine/World.h"
 #include "GameFramework/Actor.h"
 #include "HAL/FileManager.h"
+#include "Materials/MaterialInterface.h"
 #include "Misc/FileHelper.h"
 #include "Misc/Paths.h"
 #include "Misc/ScopeExit.h"
@@ -28,6 +29,181 @@
 
 namespace ADO_NS
 {
+	namespace SkinCacheInternal
+	{
+		static FVector ResolveFocusWithOptionalBone(
+			UPrimitiveComponent* TargetComponent,
+			UPrimitiveComponent* OptionalUnderlyingBodyComponent,
+			const FVector& WorldFocusPoint,
+			FName OptionalFocusBoneName)
+		{
+			if (OptionalFocusBoneName.IsNone())
+			{
+				return WorldFocusPoint;
+			}
+			FVector BoneWorld = FVector::ZeroVector;
+			auto TryResolveOn = [&](UPrimitiveComponent* Prim) -> bool
+			{
+				const USkinnedMeshComponent* Skinned = Cast<USkinnedMeshComponent>(Prim);
+				if (!Skinned) return false;
+				if (TryGetValidBoneWorldLocation(Skinned, OptionalFocusBoneName, BoneWorld, /*bAllowRefPoseFallback=*/true))
+				{
+					return true;
+				}
+				if (const USkinnedMeshComponent* Leader = Cast<USkinnedMeshComponent>(Skinned->LeaderPoseComponent.Get()))
+				{
+					if (TryGetValidBoneWorldLocation(Leader, OptionalFocusBoneName, BoneWorld, /*bAllowRefPoseFallback=*/true))
+					{
+						return true;
+					}
+				}
+				return false;
+			};
+			if (TryResolveOn(TargetComponent) || TryResolveOn(OptionalUnderlyingBodyComponent))
+			{
+				// WorldFocusPoint acts as a world-axis offset from the resolved bone (ZeroVector centers directly on the bone).
+				return BoneWorld + WorldFocusPoint;
+			}
+			return WorldFocusPoint;
+		}
+
+		static bool TryGetTriCornerUV0(const FActualGpuMeshReadbackData& Mesh, int32 TriBaseIdx, int32 CornerOffset, FVector2f& OutUV)
+		{
+			const int32 FlatIdx = TriBaseIdx + CornerOffset;
+			if (Mesh.CornerUVs0.Num() == Mesh.Indices.Num() && Mesh.CornerUVs0.IsValidIndex(FlatIdx))
+			{
+				OutUV = Mesh.CornerUVs0[FlatIdx];
+				return FMath::IsFinite(OutUV.X) && FMath::IsFinite(OutUV.Y);
+			}
+			if (Mesh.Indices.IsValidIndex(FlatIdx))
+			{
+				const int32 VIdx = static_cast<int32>(Mesh.Indices[FlatIdx]);
+				if (Mesh.UVs0.IsValidIndex(VIdx))
+				{
+					OutUV = Mesh.UVs0[VIdx];
+					return FMath::IsFinite(OutUV.X) && FMath::IsFinite(OutUV.Y);
+				}
+			}
+			return false;
+		}
+
+		static void EvaluateUv0JacobianMetrics(
+			const FActualGpuMeshReadbackData& Mesh,
+			const FVector& FocusCenter,
+			double FocusRadSq,
+			float& OutMaxAreaStretch,
+			float& OutP95AreaStretch,
+			float& OutMaxAnisotropy,
+			float& OutP95Anisotropy)
+		{
+			OutMaxAreaStretch = 1.0f;
+			OutP95AreaStretch = 1.0f;
+			OutMaxAnisotropy = 1.0f;
+			OutP95Anisotropy = 1.0f;
+
+			const bool bHasUV = (Mesh.UVs0.Num() == Mesh.WorldPositions.Num()) || (Mesh.CornerUVs0.Num() == Mesh.Indices.Num());
+			if (!bHasUV || Mesh.Indices.Num() < 3)
+			{
+				return;
+			}
+
+			TArray<float> AllAreaDensities;
+			TArray<float> FocusRawAreaDensities;
+			TArray<float> FocusAnisotropies;
+			const int32 NumTris = Mesh.Indices.Num() / 3;
+			AllAreaDensities.Reserve(NumTris);
+
+			for (int32 t = 0; t + 2 < Mesh.Indices.Num(); t += 3)
+			{
+				const int32 I0 = static_cast<int32>(Mesh.Indices[t]);
+				const int32 I1 = static_cast<int32>(Mesh.Indices[t + 1]);
+				const int32 I2 = static_cast<int32>(Mesh.Indices[t + 2]);
+				if (!Mesh.WorldPositions.IsValidIndex(I0) || !Mesh.WorldPositions.IsValidIndex(I1) || !Mesh.WorldPositions.IsValidIndex(I2)) continue;
+				if ((Mesh.ValidSectionVertexMask.IsValidIndex(I0) && !Mesh.ValidSectionVertexMask[I0]) ||
+					(Mesh.ValidSectionVertexMask.IsValidIndex(I1) && !Mesh.ValidSectionVertexMask[I1]) ||
+					(Mesh.ValidSectionVertexMask.IsValidIndex(I2) && !Mesh.ValidSectionVertexMask[I2])) continue;
+
+				FVector2f U0, U1, U2;
+				if (!TryGetTriCornerUV0(Mesh, t, 0, U0) ||
+					!TryGetTriCornerUV0(Mesh, t, 1, U1) ||
+					!TryGetTriCornerUV0(Mesh, t, 2, U2))
+				{
+					continue;
+				}
+				const double du1x = static_cast<double>(U1.X) - static_cast<double>(U0.X);
+				const double du1y = static_cast<double>(U1.Y) - static_cast<double>(U0.Y);
+				const double du2x = static_cast<double>(U2.X) - static_cast<double>(U0.X);
+				const double du2y = static_cast<double>(U2.Y) - static_cast<double>(U0.Y);
+				const double DetUv = du1x * du2y - du1y * du2x;
+				if (!FMath::IsFinite(DetUv) || FMath::Abs(DetUv) <= 1.0e-8) continue;
+
+				const FVector& P0 = Mesh.WorldPositions[I0];
+				const FVector& P1 = Mesh.WorldPositions[I1];
+				const FVector& P2 = Mesh.WorldPositions[I2];
+				if (P0.ContainsNaN() || P1.ContainsNaN() || P2.ContainsNaN()) continue;
+
+				const FVector E1 = P1 - P0;
+				const double X11 = E1.Size();
+				if (X11 <= 1.0e-5) continue;
+				const FVector E1Hat = E1 / X11;
+				const FVector RawN = FVector::CrossProduct(P2 - P0, E1);
+				const double RawNLen = RawN.Size();
+				if (RawNLen <= 1.0e-7) continue;
+				const FVector NHat = RawN / RawNLen;
+				const FVector E2Hat = FVector::CrossProduct(E1Hat, NHat);
+				const FVector E2 = P2 - P0;
+				const double X12 = FVector::DotProduct(E2, E1Hat);
+				const double X22 = FMath::Abs(FVector::DotProduct(E2, E2Hat));
+				if (X22 <= 1.0e-5) continue;
+
+				const double InvDet = 1.0 / DetUv;
+				const double J00 = (X11 * du2y - X12 * du1y) * InvDet;
+				const double J01 = (-X11 * du2x + X12 * du1x) * InvDet;
+				const double J10 = (-X22 * du1y) * InvDet;
+				const double J11 = (X22 * du1x) * InvDet;
+
+				const double AreaRatioRaw = (X11 * X22) / FMath::Abs(DetUv);
+				if (!FMath::IsFinite(AreaRatioRaw) || AreaRatioRaw <= 1.0e-8) continue;
+				AllAreaDensities.Add(static_cast<float>(AreaRatioRaw));
+
+				const FVector Centroid = (P0 + P1 + P2) / 3.0;
+				if (FVector::DistSquared(Centroid, FocusCenter) <= FocusRadSq)
+				{
+					FocusRawAreaDensities.Add(static_cast<float>(AreaRatioRaw));
+					const double TrS = J00 * J00 + J01 * J01 + J10 * J10 + J11 * J11;
+					const double DetS = AreaRatioRaw * AreaRatioRaw;
+					const double Disc = FMath::Sqrt(FMath::Max(0.0, TrS * TrS - 4.0 * DetS));
+					const double SigmaMax = FMath::Sqrt(FMath::Max(0.0, 0.5 * (TrS + Disc)));
+					const double SigmaMin = FMath::Sqrt(FMath::Max(0.0, 0.5 * (TrS - Disc)));
+					if (SigmaMin > 1.0e-5)
+					{
+						FocusAnisotropies.Add(static_cast<float>(FMath::Clamp(SigmaMax / SigmaMin, 1.0, 100.0)));
+					}
+				}
+			}
+
+			if (AllAreaDensities.Num() == 0) return;
+			AllAreaDensities.Sort();
+			const float MedianDensity = FMath::Max(AllAreaDensities[AllAreaDensities.Num() / 2], 1.0e-6f);
+
+			TArray<float>& EvalArea = (FocusRawAreaDensities.Num() > 0) ? FocusRawAreaDensities : AllAreaDensities;
+			for (float& V : EvalArea)
+			{
+				V = V / MedianDensity;
+			}
+			EvalArea.Sort();
+			OutMaxAreaStretch = EvalArea.Last();
+			OutP95AreaStretch = EvalArea[FMath::Clamp((EvalArea.Num() * 95) / 100, 0, EvalArea.Num() - 1)];
+
+			if (FocusAnisotropies.Num() > 0)
+			{
+				FocusAnisotropies.Sort();
+				OutMaxAnisotropy = FocusAnisotropies.Last();
+				OutP95Anisotropy = FocusAnisotropies[FMath::Clamp((FocusAnisotropies.Num() * 95) / 100, 0, FocusAnisotropies.Num() - 1)];
+			}
+		}
+	}
+
 	FMeshValidationStamp EvaluateMeshWithSession(
 		FCaptureSession& Session,
 		UPrimitiveComponent* TargetComponent,
@@ -63,9 +239,11 @@ namespace ADO_NS
 		const float SafeFov = FMath::Clamp(CameraFovDeg, 10.0f, 75.0f);
 
 		const bool bAutoGbufferCamera = OptionalCameraLocation.IsNearlyZero() && OptionalCameraRotation.IsNearlyZero();
+		const float AutoTanHalf = FMath::Max(FMath::Tan(FMath::DegreesToRadians(SafeFov * 0.5f)), 0.08f);
+		const float AutoCamDist = FMath::Max((SafeFocusRad * 1.15f) / AutoTanHalf + SafeFocusRad * 0.55f, 18.0f);
 		FVector EvalOutAxis = SafeOutAxis;
 		FVector EvalCamLoc = OptionalCameraLocation.IsNearlyZero()
-			? (WorldFocusPoint + EvalOutAxis * FMath::Max(SafeFocusRad * 4.5f, 18.0f))
+			? (WorldFocusPoint + EvalOutAxis * AutoCamDist)
 			: OptionalCameraLocation;
 		const FVector AutoLookDir = (WorldFocusPoint - EvalCamLoc).GetSafeNormal();
 		FRotator EvalCamRot = OptionalCameraRotation.IsNearlyZero()
@@ -584,17 +762,108 @@ namespace ADO_NS
 				Stamp.GpuMinEdgeCompressionRatio = (MinCompress < 998.0f) ? MinCompress : 1.0f;
 			}
 
+			// Evaluate 2D UV0 Jacobian SVD (Area3D/AreaUV0 stretch + sigma_max/sigma_min oval anisotropy) & Micro Skin Tiling compensation.
+			SkinCacheInternal::EvaluateUv0JacobianMetrics(
+				TargetGpu,
+				WorldFocusPoint,
+				FocusRadSq,
+				Stamp.MaxUvAreaStretchRatio,
+				Stamp.P95UvAreaStretchRatio,
+				Stamp.MaxUvAnisotropyRatio,
+				Stamp.P95UvAnisotropyRatio);
+			for (int32 MatIdx = 0; MatIdx < TargetComponent->GetNumMaterials(); ++MatIdx)
+			{
+				if (UMaterialInterface* MatIf = TargetComponent->GetMaterial(MatIdx))
+				{
+					float TilingVal = 0.0f;
+					if (MatIf->GetScalarParameterValue(FHashedMaterialParameterInfo(FName(TEXT("Micro Skin Tiling"))), TilingVal) ||
+						MatIf->GetScalarParameterValue(FHashedMaterialParameterInfo(FName(TEXT("MicroSkinTiling"))), TilingVal))
+					{
+						Stamp.MicroSkinTilingParameter = FMath::Max(Stamp.MicroSkinTilingParameter, TilingVal);
+					}
+				}
+			}
+
 			// Optional underlying body poke-through check in 3D focus region (closest-triangle projection + proximity/normal guards)
 			if (OptionalUnderlyingBodyComponent)
 			{
 				if (const FActualGpuMeshReadbackData* BodyGpu = Session.GetOrReadGeometry(OptionalUnderlyingBodyComponent))
 				{
+					// Precompute true mesh-wide open boundary vertices on both Target (collar/strap/hem borders) and Body
+					// (open neck/arm cuts) so spherical chest/shoulder ROIs never misclassify open collar rims overhanging
+					// an open body neck cut as -20 mm poke-through!
+					auto BuildMeshOpenBoundaryVertMask = [](const FActualGpuMeshReadbackData& G, const FVector& Origin, TBitArray<>& OutOpenVerts)
+					{
+						const int32 NV = G.WorldPositions.Num();
+						OutOpenVerts.Init(false, NV);
+						if (NV == 0 || G.Indices.Num() < 3) return;
+						constexpr double CellCm = 0.05;
+						constexpr double TolSq = CellCm * CellCm;
+						TArray<int32> ToW;
+						ToW.Init(INDEX_NONE, NV);
+						TArray<FVector> WPos;
+						TMap<FInt64Vector, TArray<int32>> Grid;
+						for (int32 v = 0; v < NV; ++v)
+						{
+							if (G.ValidSectionVertexMask.IsValidIndex(v) && !G.ValidSectionVertexMask[v]) continue;
+							const FVector& P = G.WorldPositions[v];
+							if (P.ContainsNaN()) continue;
+							const FInt64Vector K(
+								FMath::FloorToInt64((P.X - Origin.X) / CellCm),
+								FMath::FloorToInt64((P.Y - Origin.Y) / CellCm),
+								FMath::FloorToInt64((P.Z - Origin.Z) / CellCm));
+							int32 Found = INDEX_NONE;
+							for (int64 dz = -1; dz <= 1 && Found == INDEX_NONE; ++dz)
+								for (int64 dy = -1; dy <= 1 && Found == INDEX_NONE; ++dy)
+									for (int64 dx = -1; dx <= 1 && Found == INDEX_NONE; ++dx)
+										if (const TArray<int32>* B = Grid.Find(K + FInt64Vector(dx, dy, dz)))
+											for (int32 C : *B)
+												if (FVector::DistSquared(P, WPos[C]) <= TolSq) { Found = C; break; }
+							if (Found != INDEX_NONE) ToW[v] = Found;
+							else { const int32 NW = WPos.Add(P); Grid.FindOrAdd(K).Add(NW); ToW[v] = NW; }
+						}
+						TMap<uint64, int32> EdgeCnt;
+						for (int32 t = 0; t + 2 < G.Indices.Num(); t += 3)
+						{
+							const int32 I0 = static_cast<int32>(G.Indices[t]), I1 = static_cast<int32>(G.Indices[t + 1]), I2 = static_cast<int32>(G.Indices[t + 2]);
+							if (!ToW.IsValidIndex(I0) || !ToW.IsValidIndex(I1) || !ToW.IsValidIndex(I2)) continue;
+							const int32 W0 = ToW[I0], W1 = ToW[I1], W2 = ToW[I2];
+							if (W0 == INDEX_NONE || W1 == INDEX_NONE || W2 == INDEX_NONE || W0 == W1 || W1 == W2 || W2 == W0) continue;
+							const int32 E[3][2] = { { W0, W1 }, { W1, W2 }, { W2, W0 } };
+							for (int32 e = 0; e < 3; ++e)
+							{
+								const uint32 Lo = static_cast<uint32>(FMath::Min(E[e][0], E[e][1]));
+								const uint32 Hi = static_cast<uint32>(FMath::Max(E[e][0], E[e][1]));
+								++EdgeCnt.FindOrAdd((static_cast<uint64>(Lo) << 32) | Hi);
+							}
+						}
+						TBitArray<> WIsOpen(false, WPos.Num());
+						for (const TPair<uint64, int32>& KV : EdgeCnt)
+						{
+							if (KV.Value == 1)
+							{
+								WIsOpen[static_cast<int32>(KV.Key >> 32)] = true;
+								WIsOpen[static_cast<int32>(KV.Key & 0xFFFFFFFFu)] = true;
+							}
+						}
+						for (int32 v = 0; v < NV; ++v)
+						{
+							if (ToW[v] != INDEX_NONE && WIsOpen[ToW[v]]) OutOpenVerts[v] = true;
+						}
+					};
+
+					TBitArray<> TargetOpenVertMask;
+					TBitArray<> BodyOpenVertMask;
+					BuildMeshOpenBoundaryVertMask(TargetGpu, WorldFocusPoint, TargetOpenVertMask);
+					BuildMeshOpenBoundaryVertMask(*BodyGpu, WorldFocusPoint, BodyOpenVertMask);
+
 					struct FLocalBodyTri
 					{
 						FVector A, B, C;
 						FVector OutNormal;
 						FVector NA, NB, NC;
 						bool bHasVertNormals = false;
+						bool bTouchesOpenBodyCut = false;
 					};
 					constexpr double BodyGridCellCm = 2.5;
 					constexpr double MaxBodyProxCm = 4.0;
@@ -651,6 +920,10 @@ namespace ADO_NS
 							}
 						}
 						Tri.OutNormal = GeoN;
+						Tri.bTouchesOpenBodyCut =
+							(BodyOpenVertMask.IsValidIndex(B0) && BodyOpenVertMask[B0]) ||
+							(BodyOpenVertMask.IsValidIndex(B1) && BodyOpenVertMask[B1]) ||
+							(BodyOpenVertMask.IsValidIndex(B2) && BodyOpenVertMask[B2]);
 
 						FIntVector CMin = ToBodyCell(PA.ComponentMin(PB).ComponentMin(PC));
 						FIntVector CMax = ToBodyCell(PA.ComponentMax(PB).ComponentMax(PC));
@@ -692,6 +965,7 @@ namespace ADO_NS
 							double BestDistSq = MaxBodyProxSq;
 							FVector BestQ = FVector::ZeroVector;
 							FVector BestNormalSum = FVector::ZeroVector;
+							bool bBestTouchesOpenBodyCut = false;
 							bool bFoundHit = false;
 							VisitedTris.Reset();
 
@@ -756,11 +1030,13 @@ namespace ADO_NS
 												BestDistSq = D2;
 												BestQ = Q;
 												BestNormalSum = UseN;
+												bBestTouchesOpenBodyCut = Tri.bTouchesOpenBodyCut;
 												bFoundHit = true;
 											}
 											else
 											{
 												BestNormalSum += UseN;
+												bBestTouchesOpenBodyCut = bBestTouchesOpenBodyCut || Tri.bTouchesOpenBodyCut;
 												if (D2 < BestDistSq)
 												{
 													BestDistSq = D2;
@@ -780,10 +1056,22 @@ namespace ADO_NS
 									const float SignedMm = static_cast<float>(FVector::DotProduct(GP - BestQ, FinalN) * 10.0);
 									if (FMath::IsFinite(SignedMm))
 									{
-										MinClearMm = FMath::Min(MinClearMm, SignedMm);
-										if (SignedMm < -0.5f)
+										const bool bTargetIsOpenRim = TargetOpenVertMask.IsValidIndex(gv) && TargetOpenVertMask[gv];
+										const bool bExcludeOpenCollarFalsePoke =
+											(SignedMm < -0.5f) &&
+											(bBestTouchesOpenBodyCut ||
+											 (bTargetIsOpenRim && bHasGN && !GN.IsNearlyZero() && FVector::DotProduct(GN, FinalN) < 0.55));
+										if (bExcludeOpenCollarFalsePoke)
 										{
-											++PokeCount;
+											++Stamp.OpenBoundaryExcludedPokeCount;
+										}
+										else
+										{
+											MinClearMm = FMath::Min(MinClearMm, SignedMm);
+											if (SignedMm < -0.5f)
+											{
+												++PokeCount;
+											}
 										}
 									}
 								}
@@ -856,7 +1144,43 @@ namespace ADO_NS
 			}
 		}
 
-		const FAovFrame& MetricsAov = bCapturedTargetOnly ? TargetOnlyAov : Aov;
+		const FAovFrame& RawMetricsAov = bCapturedTargetOnly ? TargetOnlyAov : Aov;
+		FAovFrame DitherPatchedMetricsAov;
+		const FAovFrame* MetricsAovPtr = &RawMetricsAov;
+		if (bHasHardwareRhi &&
+			Stamp.bCapturedGbufferAovs &&
+			TargetGpuPtr != nullptr &&
+			TargetGpuPtr->Indices.Num() >= 3 &&
+			ComponentUsesDitheredMaskedOpacity(TargetComponent) &&
+			RawMetricsAov.DepthPixels.Num() == RawMetricsAov.Width * RawMetricsAov.Height)
+		{
+			// Screen-door DitherOpacityMask intentionally discards ~50% of checkerboard pixels in SCS_SceneDepth;
+			// supplement dither holes from live GPU VRAM triangle coverage so real mesh tears still fire while dither sheer passes!
+			DitherPatchedMetricsAov = RawMetricsAov;
+			FAovFrame SoftCover;
+			TArray<const FActualGpuMeshReadbackData*> SingleG = { TargetGpuPtr };
+			FCaptureSession::SoftwareRasterizeAovFrame(SingleG, EvalCamLoc, EvalCamRot, /*bOrtho=*/false, SafeFov, RawMetricsAov.Width, SoftCover);
+			const int32 NumPx = RawMetricsAov.Width * RawMetricsAov.Height;
+			if (SoftCover.DepthPixels.Num() == NumPx && SoftCover.NormalPixels.Num() == NumPx)
+			{
+				for (int32 pi = 0; pi < NumPx; ++pi)
+				{
+					const float GpuD = DitherPatchedMetricsAov.DepthPixels[pi].R;
+					const float SwD = SoftCover.DepthPixels[pi].R;
+					if (FMath::IsFinite(SwD) && SwD > 0.5f && SwD < 5.0e5f &&
+						(!FMath::IsFinite(GpuD) || GpuD <= 0.5f || GpuD >= 5.0e5f || SwD + 0.25f < GpuD))
+					{
+						DitherPatchedMetricsAov.DepthPixels[pi] = SoftCover.DepthPixels[pi];
+						if (DitherPatchedMetricsAov.NormalPixels.Num() == NumPx)
+						{
+							DitherPatchedMetricsAov.NormalPixels[pi] = SoftCover.NormalPixels[pi];
+						}
+					}
+				}
+				MetricsAovPtr = &DitherPatchedMetricsAov;
+			}
+		}
+		const FAovFrame& MetricsAov = *MetricsAovPtr;
 		if (Stamp.bCapturedGbufferAovs && MetricsAov.DepthPixels.Num() == MetricsAov.Width * MetricsAov.Height)
 		{
 			const int32 W = MetricsAov.Width;
@@ -1094,6 +1418,131 @@ namespace ADO_NS
 			Stamp.bGbufferFallbackMaterialDetected = BCStats.bFallbackDetected ||
 				CheckComponentHasFallbackOrInvalidMaterial(TargetComponent, Session.HasHardwareRhi());
 
+			// 2-px frame-border crop guard: check if strict camera-facing focus ROI vertices project outside [-0.98, +0.98] NDC.
+			if (TargetGpuPtr && Stamp.FocusRegionVertexCount >= 8)
+			{
+				const double StrictCropRadSq = FMath::Square(static_cast<double>(SafeFocusRad * 0.85f));
+				int32 FrontFacingStrictVerts = 0;
+				int32 CroppedStrictVerts = 0;
+				for (int32 fv = 0; fv < TargetGpuPtr->WorldPositions.Num(); ++fv)
+				{
+					if (TargetGpuPtr->ValidSectionVertexMask.IsValidIndex(fv) && !TargetGpuPtr->ValidSectionVertexMask[fv]) continue;
+					const FVector& WP = TargetGpuPtr->WorldPositions[fv];
+					if (WP.ContainsNaN() || FVector::DistSquared(WP, WorldFocusPoint) > StrictCropRadSq) continue;
+					if (TargetGpuPtr->WorldNormals.IsValidIndex(fv))
+					{
+						const FVector& WN = TargetGpuPtr->WorldNormals[fv];
+						if (!WN.ContainsNaN() && FVector::DotProduct(WN, -CamFwd) < 0.15) continue;
+					}
+					const FVector RelCam = WP - EvalCamLoc;
+					const double ZDepth = FVector::DotProduct(RelCam, CamFwd);
+					if (ZDepth <= 0.5)
+					{
+						++FrontFacingStrictVerts;
+						++CroppedStrictVerts;
+						continue;
+					}
+					++FrontFacingStrictVerts;
+					const double InvDen = 1.0 / (ZDepth * FMath::Max(TanHalfFov, 1.0e-4));
+					const double UNdc = FVector::DotProduct(RelCam, CamRight) * InvDen;
+					const double VNdc = FVector::DotProduct(RelCam, CamUp) * InvDen;
+					const double BorderNdc = 1.0 - (4.0 / static_cast<double>(FMath::Max(W, 16)));
+					if (FMath::Abs(UNdc) >= BorderNdc || FMath::Abs(VNdc) >= BorderNdc)
+					{
+						++CroppedStrictVerts;
+					}
+				}
+				if (FrontFacingStrictVerts >= 8 && CroppedStrictVerts * 10 > FrontFacingStrictVerts)
+				{
+					Stamp.bRoiCroppedAtFrameBorder = true;
+				}
+			}
+
+			// Hardware G-Buffer Roughness & Subsurface/Thin-Surface luminance response.
+			if (bHasHardwareRhi && FgPixels > 0)
+			{
+				TArray<UPrimitiveComponent*> SingleTarget = { TargetComponent };
+				TArray<FLinearColor> RoughPixels;
+				if (Session.CaptureBufferVisualizationPass(SingleTarget, EvalCamLoc, EvalCamRot, /*bOrtho=*/false, SafeFov, FName(TEXT("Roughness")), RoughPixels) &&
+					RoughPixels.Num() == TotalPx)
+				{
+					TArray<float> RoughSamples;
+					for (int32 pi = 0; pi < TotalPx; ++pi)
+					{
+						if (PixInMicroPatch[pi])
+						{
+							const float RVal = RoughPixels[pi].R;
+							if (FMath::IsFinite(RVal)) RoughSamples.Add(FMath::Clamp(RVal, 0.0f, 1.0f));
+						}
+					}
+					if (RoughSamples.Num() < 8)
+					{
+						RoughSamples.Reset();
+						for (int32 pi = 0; pi < TotalPx; ++pi)
+						{
+							if (IsFg[pi])
+							{
+								const float RVal = RoughPixels[pi].R;
+								if (FMath::IsFinite(RVal)) RoughSamples.Add(FMath::Clamp(RVal, 0.0f, 1.0f));
+							}
+						}
+					}
+					if (RoughSamples.Num() > 0)
+					{
+						RoughSamples.Sort();
+						double RSum = 0.0;
+						for (float V : RoughSamples) RSum += V;
+						Stamp.GbufferRoughnessMean = static_cast<float>(RSum / static_cast<double>(RoughSamples.Num()));
+						Stamp.GbufferRoughnessP10 = RoughSamples[FMath::Clamp((RoughSamples.Num() * 10) / 100, 0, RoughSamples.Num() - 1)];
+					}
+				}
+
+				bool bUsesSubsurfaceOrThin = false;
+				for (int32 m = 0; m < TargetComponent->GetNumMaterials(); ++m)
+				{
+					if (UMaterialInterface* MatIf = TargetComponent->GetMaterial(m))
+					{
+						const FMaterialShadingModelField SM = MatIf->GetShadingModels();
+						if (MatIf->IsThinSurface() ||
+							SM.HasShadingModel(MSM_Subsurface) ||
+							SM.HasShadingModel(MSM_PreintegratedSkin) ||
+							SM.HasShadingModel(MSM_SubsurfaceProfile) ||
+							SM.HasShadingModel(MSM_TwoSidedFoliage))
+						{
+							bUsesSubsurfaceOrThin = true;
+							break;
+						}
+					}
+				}
+				if (bUsesSubsurfaceOrThin && MetricsAov.HdrColorPixels.Num() == TotalPx)
+				{
+					FCaptureShowFlagOverrides NoSssFlags;
+					NoSssFlags.bSubsurfaceScattering = false;
+					TArray<FLinearColor> NoSssHdr;
+					if (Session.CaptureHdrPassWithShowFlags(SingleTarget, EvalCamLoc, EvalCamRot, /*bOrtho=*/false, SafeFov, NoSssFlags, NoSssHdr) &&
+						NoSssHdr.Num() == TotalPx)
+					{
+						double FullLumSum = 0.0;
+						double DiffLumSum = 0.0;
+						for (int32 pi = 0; pi < TotalPx; ++pi)
+						{
+							if (!IsFg[pi]) continue;
+							const double LFull = LinearLuminance(MetricsAov.HdrColorPixels[pi]);
+							const double LNoSss = LinearLuminance(NoSssHdr[pi]);
+							if (FMath::IsFinite(LFull) && FMath::IsFinite(LNoSss))
+							{
+								FullLumSum += LFull;
+								DiffLumSum += FMath::Abs(LFull - LNoSss);
+							}
+						}
+						if (FullLumSum > 1.0e-4)
+						{
+							Stamp.GbufferSubsurfaceLuminanceRatio = static_cast<float>(FMath::Clamp(DiffLumSum / FullLumSum, 0.0, 2.0));
+						}
+					}
+				}
+			}
+
 			if (bWantStrip)
 			{
 				const FString Footer = FString::Printf(
@@ -1164,7 +1613,8 @@ namespace ADO_NS
 		FRotator OptionalCameraRotation,
 		float CameraFovDeg,
 		UPrimitiveComponent* OptionalUnderlyingBodyComponent,
-		int32 Resolution)
+		int32 Resolution,
+		FName OptionalFocusBoneName)
 	{
 		FMeshValidationStamp Stamp;
 		if (!TargetComponent)
@@ -1174,6 +1624,8 @@ namespace ADO_NS
 		}
 		FGCObjectScopeGuard TargetGuard(TargetComponent);
 		FGCObjectScopeGuard BodyGuard(OptionalUnderlyingBodyComponent);
+		const FVector ResolvedFocus = SkinCacheInternal::ResolveFocusWithOptionalBone(
+			TargetComponent, OptionalUnderlyingBodyComponent, WorldFocusPoint, OptionalFocusBoneName);
 		FCaptureSession Session(TargetComponent->GetWorld(), Resolution);
 		TArray<UPrimitiveComponent*> Comps = { TargetComponent };
 		if (OptionalUnderlyingBodyComponent) Comps.Add(OptionalUnderlyingBodyComponent);
@@ -1181,7 +1633,7 @@ namespace ADO_NS
 		return EvaluateMeshWithSession(
 			Session,
 			TargetComponent,
-			WorldFocusPoint,
+			ResolvedFocus,
 			ExpectedOutwardNormal,
 			FocusRadiusCm,
 			OptionalDiagnosticStripPngPath,
@@ -1200,7 +1652,8 @@ namespace ADO_NS
 		const FString& FilePrefix,
 		float CameraFovDeg,
 		UPrimitiveComponent* OptionalUnderlyingBodyComponent,
-		int32 Resolution)
+		int32 Resolution,
+		FName OptionalFocusBoneName)
 	{
 		FFourAngleMeshReport Report;
 		if (!TargetComponent)
@@ -1223,11 +1676,14 @@ namespace ADO_NS
 		FGCObjectScopeGuard TargetGuard(TargetComponent);
 		FGCObjectScopeGuard BodyGuard(OptionalUnderlyingBodyComponent);
 		Report.ComponentName = TargetComponent->GetName();
+		WorldFocusPoint = SkinCacheInternal::ResolveFocusWithOptionalBone(
+			TargetComponent, OptionalUnderlyingBodyComponent, WorldFocusPoint, OptionalFocusBoneName);
 
 		const int32 SafeRes = FMath::Clamp(Resolution, 128, 1024);
 		const float SafeRadiusCm = FMath::Clamp(FocusRadiusCm, 2.0f, 35.0f);
 		const float SafeFov = FMath::Clamp(CameraFovDeg, 12.0f, 65.0f);
-		const float CamDist = FMath::Max(SafeRadiusCm * 3.8f, 38.0f);
+		const float FourAngleTanHalf = FMath::Max(FMath::Tan(FMath::DegreesToRadians(SafeFov * 0.5f)), 0.10f);
+		const float CamDist = FMath::Max((SafeRadiusCm * 1.15f) / FourAngleTanHalf + SafeRadiusCm * 0.55f, 38.0f);
 
 		FVector FrontDir = ForwardHint.GetSafeNormal();
 		FVector SideDir = FVector::ZeroVector;
@@ -1301,10 +1757,32 @@ namespace ADO_NS
 		if (OptionalUnderlyingBodyComponent) Comps.Add(OptionalUnderlyingBodyComponent);
 		Session.PrepareFrameForComponents(Comps);
 
+		// Snapshot GPU SkinCache VRAM before View 1 on paused/editor worlds so non-idempotent RDG deformers
+		// accumulating 4x across multi-view dispatches or corrupting |TanZ.w| handedness are caught automatically.
+		UWorld* TargetWorld = TargetComponent->GetWorld();
+		const bool bStaticWorldForIdempotence = (!TargetWorld || !TargetWorld->IsGameWorld() || TargetWorld->IsPaused());
+		TArray<FVector> PreViewPositions;
+		TArray<float> PreViewBinormalSigns;
+		if (Report.bUsedHardwareRhi && bStaticWorldForIdempotence)
+		{
+			if (const FActualGpuMeshReadbackData* PreGpu = Session.GetOrReadGeometry(TargetComponent))
+			{
+				if (PreGpu->bReadFromGpuVram)
+				{
+					PreViewPositions = PreGpu->WorldPositions;
+					PreViewBinormalSigns = PreGpu->WorldBinormalSigns;
+				}
+			}
+		}
+
 		double WorstScore = -1.0;
 		bool bAnyViewRenderedVerts = false;
 		bool bAnyViewForegroundPixels = false;
 		bool bAnyNonFiniteMetric = false;
+		bool bAnyFrontViewCropped = false;
+		float WorstUvAreaStretch = 1.0f;
+		float WorstUvAnisotropy = 1.0f;
+		float DetectedMicroSkinTiling = 0.0f;
 		for (int32 i = 0; i < 4; ++i)
 		{
 			const FVector CamLoc = WorldFocusPoint + Angles[i].OffsetDir * CamDist;
@@ -1351,6 +1829,13 @@ namespace ADO_NS
 			}
 			Report.TotalBackgroundPinholePixels += Stamp.GbufferBackgroundPinholePixelCount;
 			Report.bFallbackMaterialDetected = Report.bFallbackMaterialDetected || Stamp.bGbufferFallbackMaterialDetected;
+			if (i == 0 && Stamp.bRoiCroppedAtFrameBorder)
+			{
+				bAnyFrontViewCropped = true;
+			}
+			WorstUvAreaStretch = FMath::Max(WorstUvAreaStretch, Stamp.P95UvAreaStretchRatio);
+			WorstUvAnisotropy = FMath::Max(WorstUvAnisotropy, Stamp.P95UvAnisotropyRatio);
+			DetectedMicroSkinTiling = FMath::Max(DetectedMicroSkinTiling, Stamp.MicroSkinTilingParameter);
 
 			const double SafeNormalStep = FMath::IsFinite(Stamp.GbufferMaxAdjacentNormalStepDeg)
 				? static_cast<double>(Stamp.GbufferMaxAdjacentNormalStepDeg)
@@ -1376,6 +1861,40 @@ namespace ADO_NS
 			Report.ViewStamps.Add(MoveTemp(Stamp));
 		}
 
+		// Re-read live GPU SkinCache VRAM after View 4's CaptureScene() dispatches to check multi-view deformer idempotence.
+		if (Report.bUsedHardwareRhi && bStaticWorldForIdempotence && PreViewPositions.Num() > 0)
+		{
+			if (USkinnedMeshComponent* SkinnedComp = Cast<USkinnedMeshComponent>(TargetComponent))
+			{
+				FActualGpuMeshReadbackData PostGpu;
+				if (ReadActualGpuSkinCacheGeometryForComponent(SkinnedComp, PostGpu) &&
+					PostGpu.bReadFromGpuVram &&
+					PostGpu.WorldPositions.Num() == PreViewPositions.Num())
+				{
+					for (int32 v = 0; v < PreViewPositions.Num(); ++v)
+					{
+						if (PostGpu.ValidSectionVertexMask.IsValidIndex(v) && !PostGpu.ValidSectionVertexMask[v]) continue;
+						const float DriftMm = static_cast<float>(FVector::Distance(PreViewPositions[v], PostGpu.WorldPositions[v]) * 10.0);
+						if (FMath::IsFinite(DriftMm))
+						{
+							Report.MaxMultiViewStaticDriftMm = FMath::Max(Report.MaxMultiViewStaticDriftMm, DriftMm);
+						}
+						if (PreViewBinormalSigns.IsValidIndex(v) && PostGpu.WorldBinormalSigns.IsValidIndex(v))
+						{
+							if (PreViewBinormalSigns[v] * PostGpu.WorldBinormalSigns[v] < 0.0f)
+							{
+								++Report.FlippedTangentHandednessVertexCount;
+							}
+						}
+					}
+					if (Report.MaxMultiViewStaticDriftMm > 0.75f || Report.FlippedTangentHandednessVertexCount > 0)
+					{
+						Report.bDetectedNonIdempotentDeformer = true;
+					}
+				}
+			}
+		}
+
 		const bool bHasNonFiniteMetric = bAnyNonFiniteMetric ||
 			!FMath::IsFinite(Report.WorstDihedralCreaseDeg) ||
 			!FMath::IsFinite(Report.WorstEdgeStretchRatio) ||
@@ -1383,10 +1902,14 @@ namespace ADO_NS
 
 		if (!bAnyViewRenderedVerts || !bAnyViewForegroundPixels) Report.FailureCode = TEXT("MESH_EMPTY_OR_NOT_VISIBLE");
 		else if (Report.bFallbackMaterialDetected) Report.FailureCode = TEXT("WORLD_GRID_FALLBACK_MATERIAL");
+		else if (Report.bDetectedNonIdempotentDeformer) Report.FailureCode = TEXT("DEFORMER_NON_IDEMPOTENT_MULTI_VIEW_ACCUMULATION");
 		else if (Report.TotalPokeThroughVertexCount > 0) Report.FailureCode = TEXT("MESH_GARMENT_POKE_THROUGH");
 		else if (Report.WorstFoldedTriangleCount > 0) Report.FailureCode = TEXT("MESH_FOLDED_OR_DEGENERATE_TRIANGLES");
 		else if (Report.WorstInvertedVertexNormalCount > 0) Report.FailureCode = TEXT("MESH_INVERTED_OR_STALE_SHADING_NORMALS");
 		else if (Report.TotalBackgroundPinholePixels > 8) Report.FailureCode = TEXT("MESH_SURFACE_PINHOLES");
+		else if (bAnyFrontViewCropped) Report.FailureCode = TEXT("MESH_ROI_CROPPED_OR_OUT_OF_FRAME");
+		else if (WorstUvAreaStretch > 4.0f && DetectedMicroSkinTiling <= 1.05f) Report.FailureCode = TEXT("MESH_UV_TEXEL_STRETCH_EXCESSIVE");
+		else if (WorstUvAnisotropy > 3.5f) Report.FailureCode = TEXT("MESH_UV_ANISOTROPIC_OVAL_WARP");
 		else if (bHasNonFiniteMetric) Report.FailureCode = TEXT("MESH_NON_FINITE_METRICS");
 
 		Report.bPassed = (Report.EvaluatedViewCount == 4 && Report.FailureCode.IsEmpty() && !bHasNonFiniteMetric);

@@ -55,11 +55,12 @@ namespace ADO_NS
 		float RightExtentCm = 0.0f;
 		float FrontExtentCm = 0.0f;
 		float BackExtentCm = 0.0f;
+		float BilateralExtentDiffMm = 0.0f;
 	};
 
 	struct FTrimRimLoopSummary
 	{
-		/** Neckline, Hem, Cuff_L, Cuff_R, or Opening. */
+		/** Neckline, Hem, Armhole_L, Armhole_R, Cuff_L, Cuff_R, or Opening. */
 		FString LoopRole;
 		/** OpenBoundary (single-wall 1-manifold) or WatertightFoldRim (double-wall bevel / >=155 deg fold). */
 		FString RimKind;
@@ -72,6 +73,8 @@ namespace ADO_NS
 		float LocalizedSnagArchMm = 0.0f;
 		int32 MidlineCrossoverCount = 0;
 		float MaxBackRollCurlDeg = 0.0f;
+		float MaxRimSawtoothStepMm = 0.0f;
+		int32 SawtoothNotchVertexCount = 0;
 	};
 
 	struct FSilhouetteAndTrimReport
@@ -113,6 +116,11 @@ namespace ADO_NS
 		float HemLocalizedSnagArchMm = 0.0f;
 		float HemTotalLevelDropMm = 0.0f;
 		float HemMaxBackRollCurlDeg = 0.0f;
+
+		/** Asymmetric one-sided lateral wing/spike outlier (mm) on |LeftExtent(Z) - RightExtent(Z)| relative to smooth bilateral pose trend, plus 1D rim sawtooth/V-notch jaggedness (mm). */
+		float MaxBilateralWingOutlierMm = 0.0f;
+		int32 BilateralWingOutlierBandCount = 0;
+		float MaxRimSawtoothStepMm = 0.0f;
 
 		TArray<FSilhouetteBandSample> ProfileBands;
 		TArray<FTrimRimLoopSummary> RimLoops;

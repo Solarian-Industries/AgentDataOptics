@@ -29,6 +29,8 @@ namespace ADO_NS
 		int32 Depth = 0;
 		float InclusiveMs = 0.0f;
 		float ExclusiveSelfMs = 0.0f;
+		float MaxSingleDispatchMs = 0.0f;
+		FString WorstInstanceEventLabel;
 		int32 DispatchCount = 1;
 		float ShareOfGpuPct = 0.0f;
 	};
@@ -145,11 +147,20 @@ namespace ADO_NS
 		int32 OffscreenActiveShadowLightCount = 0;
 		TArray<FString> OffscreenActiveActorNames;
 
+		int32 HiddenSimulatingClothCount = 0;
+		TArray<FString> HiddenSimulatingActorNames;
+		int32 ActiveSceneViewExtensionCount = 0;
+		int32 ActiveTickingComponentCount = 0;
+		FString TopTickingActorSummary;
+		float EmptySkyFrameMs = 0.0f;
+		float EmptySkyGpuMs = 0.0f;
+
 		bool bRanSubsystemAblation = false;
 		FString TopAblationCulprit;
 		float OffscreenAblationDeltaMs = 0.0f;
 		float OffscreenCostFraction = 0.0f;
 		TArray<FPerfSubsystemAblationEntry> AblationResults;
+		TArray<FPerfSubsystemAblationEntry> TopActorCosts;
 
 		FString GpuAdapterName;
 		FIntPoint ViewportResolution = FIntPoint::ZeroValue;

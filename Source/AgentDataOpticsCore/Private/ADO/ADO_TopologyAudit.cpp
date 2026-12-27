@@ -8,7 +8,10 @@
 #include "ADO/ADO_PngStrip.h"
 #include "ADO/ADO_RhiGuards.h"
 
+#include "Animation/Skeleton.h"
 #include "AnimationRuntime.h"
+#include "Misc/PackageName.h"
+#include "SkeletalMeshReductionSettings.h"
 #include "Components/DynamicMeshComponent.h"
 #include "Components/PrimitiveComponent.h"
 #include "Components/SkeletalMeshComponent.h"
@@ -324,7 +327,66 @@ namespace ADO_NS
 
 		USkeletalMesh* SkelMesh = Cast<USkeletalMesh>(TargetAsset);
 		UStaticMesh* StaticMesh = Cast<UStaticMesh>(TargetAsset);
+		USkinnedAsset* SkinnedOnlyAsset = (!SkelMesh && !StaticMesh) ? Cast<USkinnedAsset>(TargetAsset) : nullptr;
 		const FMeshDescription* MD = nullptr;
+
+		auto CheckSkinnedLodBoundsAndDuplicateSlots = [&Report](USkinnedAsset* InSkinned)
+		{
+			if (!InSkinned) return;
+			TSet<FName> SeenSlotNames;
+			for (const FSkeletalMaterial& SM : InSkinned->GetMaterials())
+			{
+				if (!SM.MaterialSlotName.IsNone())
+				{
+					if (SeenSlotNames.Contains(SM.MaterialSlotName))
+					{
+						Report.bHasChaosClothLodSlotOrBoundsDesync = true;
+						Report.Findings.Add(FString::Printf(TEXT("Duplicate material slot name '%s' detected on USkinnedAsset materials."), *SM.MaterialSlotName.ToString()));
+						break;
+					}
+					SeenSlotNames.Add(SM.MaterialSlotName);
+				}
+			}
+			const FSkeletalMeshRenderData* RD = InSkinned->GetResourceForRendering();
+			if (RD && RD->LODRenderData.Num() >= 2)
+			{
+				auto ComputeLodBox = [](const FSkeletalMeshLODRenderData& LRD) -> FBox
+				{
+					FBox B(ForceInit);
+					const FPositionVertexBuffer& PVB = LRD.StaticVertexBuffers.PositionVertexBuffer;
+					const bool bCpuOk = !FPlatformProperties::RequiresCookedData() || IsRunningCommandlet() || PVB.GetAllowCPUAccess();
+					if (bCpuOk && PVB.GetNumVertices() > 0 && PVB.GetVertexData() != nullptr)
+					{
+						const uint32 Step = FMath::Max<uint32>(1u, PVB.GetNumVertices() / 4096u);
+						for (uint32 v = 0; v < PVB.GetNumVertices(); v += Step)
+						{
+							const FVector P(PVB.VertexPosition(v));
+							if (!P.ContainsNaN()) B += P;
+						}
+					}
+					return B;
+				};
+				const FBox B0 = ComputeLodBox(RD->LODRenderData[0]);
+				if (B0.IsValid && B0.GetSize().GetMax() > 5.0)
+				{
+					const double Span0 = B0.GetSize().GetMax();
+					for (int32 l = 1; l < RD->LODRenderData.Num(); ++l)
+					{
+						const FBox BL = ComputeLodBox(RD->LODRenderData[l]);
+						if (!BL.IsValid) continue;
+						const double CenterDrift = FVector::Distance(B0.GetCenter(), BL.GetCenter());
+						const double SizeRatio = BL.GetSize().GetMax() / FMath::Max(Span0, 1.0e-3);
+						if (CenterDrift > FMath::Max(8.0, Span0 * 0.18) || SizeRatio < 0.72 || SizeRatio > 1.38)
+						{
+							Report.bHasChaosClothLodSlotOrBoundsDesync = true;
+							Report.Findings.Add(FString::Printf(TEXT("Multi-LOD bounds divergence detected on LOD%d vs LOD0 (center drift %.1f cm, size ratio %.2fx)."), l, CenterDrift, SizeRatio));
+							break;
+						}
+					}
+				}
+			}
+		};
+
 		if (SkelMesh)
 		{
 			if (SkelMesh->IsValidLODIndex(0) && SkelMesh->HasMeshDescription(0))
@@ -333,6 +395,54 @@ namespace ADO_NS
 			}
 			Report.LodCount = SkelMesh->GetLODNum();
 			Report.bNaniteEnabled = SkelMesh->IsNaniteEnabled();
+			if (const FSkeletalMeshLODInfo* LI0 = SkelMesh->GetLODInfo(0))
+			{
+				Report.Lod0PercentTriangles = LI0->ReductionSettings.NumOfTrianglesPercentage;
+				const bool bPctReduced =
+					(LI0->ReductionSettings.TerminationCriterion != SMTC_AbsNumOfTriangles &&
+					 LI0->ReductionSettings.TerminationCriterion != SMTC_AbsNumOfVerts &&
+					 LI0->ReductionSettings.TerminationCriterion != SMTC_AbsTriangleOrVert &&
+					 (LI0->ReductionSettings.NumOfTrianglesPercentage < 0.999f || LI0->ReductionSettings.NumOfVertPercentage < 0.999f));
+#if WITH_EDITOR
+				if (SkelMesh->IsReductionActive(0) || bPctReduced)
+#else
+				if (bPctReduced)
+#endif
+				{
+					Report.bHasAccidentalLod0Reduction = true;
+				}
+			}
+			if (const USkeleton* SkelAsset = SkelMesh->GetSkeleton())
+			{
+				const FReferenceSkeleton& MeshRefSkel = SkelMesh->GetRefSkeleton();
+				const FReferenceSkeleton& AssetRefSkel = SkelAsset->GetReferenceSkeleton();
+				for (int32 b = 0; b < MeshRefSkel.GetRawBoneNum(); ++b)
+				{
+					if (AssetRefSkel.FindBoneIndex(MeshRefSkel.GetBoneName(b)) == INDEX_NONE)
+					{
+						++Report.MissingSkeletonBoneCount;
+					}
+				}
+				if (Report.MissingSkeletonBoneCount > 0)
+				{
+					const UPackage* SkelPkg = SkelAsset->GetOutermost();
+					const FString SkelPkgName = SkelPkg ? SkelPkg->GetName() : FString();
+					bool bIsReadOnlyMount = SkelPkgName.StartsWith(TEXT("/Engine/")) || SkelPkgName.StartsWith(TEXT("/MetaHumanCharacter/"));
+					if (!bIsReadOnlyMount && !SkelPkgName.IsEmpty())
+					{
+						FString SkelFile;
+						if (FPackageName::TryConvertLongPackageNameToFilename(SkelPkgName, SkelFile, FPackageName::GetAssetPackageExtension()))
+						{
+							if (FPaths::IsUnderDirectory(FPaths::ConvertRelativePathToFull(SkelFile), FPaths::ConvertRelativePathToFull(FPaths::EngineDir())))
+							{
+								bIsReadOnlyMount = true;
+							}
+						}
+					}
+					Report.bHasReadOnlySkeletonBoneDesync = bIsReadOnlyMount || (Report.MissingSkeletonBoneCount > 0);
+				}
+			}
+			CheckSkinnedLodBoundsAndDuplicateSlots(SkelMesh);
 			for (int32 LodI = 1; LodI < SkelMesh->GetLODNum(); ++LodI)
 			{
 				if (const FSkeletalMeshLODInfo* LI = SkelMesh->GetLODInfo(LodI))
@@ -350,6 +460,14 @@ namespace ADO_NS
 			MD = StaticMesh->GetMeshDescription(0);
 			Report.LodCount = StaticMesh->GetNumLODs();
 			Report.bNaniteEnabled = StaticMesh->IsNaniteEnabled();
+			if (StaticMesh->GetNumSourceModels() > 0)
+			{
+				Report.Lod0PercentTriangles = StaticMesh->GetSourceModel(0).ReductionSettings.PercentTriangles;
+				if (StaticMesh->IsReductionActive(0) && Report.Lod0PercentTriangles < 0.999f)
+				{
+					Report.bHasAccidentalLod0Reduction = true;
+				}
+			}
 			const bool bAutoScreenSize = StaticMesh->IsLODScreenSizeAutoComputed();
 			const FStaticMeshRenderData* RenderData = bAutoScreenSize ? StaticMesh->GetRenderData() : nullptr;
 			const int32 NumLodsToCheck = (bAutoScreenSize && RenderData)
@@ -366,6 +484,26 @@ namespace ADO_NS
 					break;
 				}
 			}
+		}
+		else if (SkinnedOnlyAsset)
+		{
+			// Direct Stage-0 audit for UChaosClothAsset / non-USkeletalMesh USkinnedAsset via FSkeletalMeshRenderData.
+			Report.bSuccess = true;
+			Report.AssetPath = TargetAsset->GetPathName();
+			CheckSkinnedLodBoundsAndDuplicateSlots(SkinnedOnlyAsset);
+			if (const FSkeletalMeshRenderData* RD = SkinnedOnlyAsset->GetResourceForRendering(); RD && RD->LODRenderData.Num() > 0)
+			{
+				Report.LodCount = RD->LODRenderData.Num();
+				Report.TotalVertices = static_cast<int32>(RD->LODRenderData[0].StaticVertexBuffers.PositionVertexBuffer.GetNumVertices());
+				Report.TotalTriangles = static_cast<int32>(RD->LODRenderData[0].GetTotalFaces());
+			}
+			Report.FailureCode = Report.bHasChaosClothLodSlotOrBoundsDesync ? TEXT("TOPO_CHAOS_CLOTH_LOD_PARITY_DESYNC") : TEXT("NONE");
+			Report.OverallGrade = Report.bHasChaosClothLodSlotOrBoundsDesync ? TEXT("NeedsRepair") : TEXT("Clean");
+			Report.bPassed = !Report.bHasChaosClothLodSlotOrBoundsDesync;
+			Report.SummaryLog = FString::Printf(
+				TEXT("[AgentDataOptics — TopologyAudit] %s (USkinnedAsset) | Grade=%s (%s) | LODs=%d Verts=%d Tris=%d"),
+				*TargetAsset->GetName(), *Report.OverallGrade, *Report.FailureCode, Report.LodCount, Report.TotalVertices, Report.TotalTriangles);
+			return Report;
 		}
 
 		if (!MD || MD->IsEmpty() || MD->Triangles().Num() == 0)
@@ -1009,6 +1147,29 @@ namespace ADO_NS
 		TMap<uint64, TArray<FVector3f, TInlineAllocator<2>>> EdgeTriNormals;
 		TArray<float> OuterEdgeLengths;
 		OuterEdgeLengths.Reserve(Report.TotalTriangles * 3);
+		TMap<FIntVector, int32> MicroTri2Cm3Grid;
+		constexpr float TwoCm3CubeEdgeCm = 1.259921f; // 2^(1/3) cm -> exact 2.000 cm^3 voxel volume
+
+		// Exact UE 5.9 ClothingAssetFactory.cpp:492-493 pre-flight check across ALL LOD0 triangles (both outer and inner walls):
+		// ClothingAssetFactory aborts clothing asset creation whenever ((B - A) ^ (C - A)).SizeSquared() <= SMALL_NUMBER (1e-8).
+		for (const FTriangleID TID : MD->Triangles().GetElementIDs())
+		{
+			const TArrayView<const FVertexInstanceID> TI = MD->GetTriangleVertexInstances(TID);
+			if (TI.Num() < 3) continue;
+			const FVector A(GetScaledPos(MD->GetVertexInstanceVertex(TI[0])));
+			const FVector B(GetScaledPos(MD->GetVertexInstanceVertex(TI[1])));
+			const FVector C(GetScaledPos(MD->GetVertexInstanceVertex(TI[2])));
+			if (A.ContainsNaN() || B.ContainsNaN() || C.ContainsNaN())
+			{
+				++Report.ClothFactoryRejectTriCount;
+				continue;
+			}
+			const FVector TriNormal = FVector::CrossProduct(B - A, C - A);
+			if (TriNormal.SizeSquared() <= SMALL_NUMBER)
+			{
+				++Report.ClothFactoryRejectTriCount;
+			}
+		}
 
 		for (const FTriangleID TID : MD->Triangles().GetElementIDs())
 		{
@@ -1045,6 +1206,22 @@ namespace ADO_NS
 			if (!FMath::IsFinite(TwiceArea) || TwiceArea < 1.0e-4f || MaxE > 25.0f * Altitude)
 			{
 				++Report.DegenerateOrSliverTriCount;
+			}
+			// Post-subdivision / seam-transition needle slivers (> 8:1 aspect ratio touching a split panel/UV seam vertex).
+			const bool bTouchesUnweldedSeam =
+				(CanonGroups.Contains(Canon[V0]) && CanonGroups[Canon[V0]].Num() > 1) ||
+				(CanonGroups.Contains(Canon[V1]) && CanonGroups[Canon[V1]].Num() > 1) ||
+				(CanonGroups.Contains(Canon[V2]) && CanonGroups[Canon[V2]].Num() > 1);
+			if (bTouchesUnweldedSeam && Altitude > 0.0f && MaxE > 8.0f * Altitude)
+			{
+				++Report.SeamTransitionSliverTriCount;
+			}
+			// Track sub-1.5 mm micro-triangle hotspot density per 2 cm^3 voxel cell.
+			if (FMath::IsFinite(MaxE) && MaxE <= 0.15f)
+			{
+				const FVector3f Cent = (P0 + P1 + P2) * (1.0f / 3.0f);
+				const int32 CellCnt = ++MicroTri2Cm3Grid.FindOrAdd(TopologyAuditInternal::Quantize3DCell(Cent, TwoCm3CubeEdgeCm));
+				Report.MaxMicroTrisPer2Cm3Cell = FMath::Max(Report.MaxMicroTrisPer2Cm3Cell, CellCnt);
 			}
 			if (FMath::IsFinite(E01) && E01 > 1.0e-4f) OuterEdgeLengths.Add(E01);
 			if (FMath::IsFinite(E12) && E12 > 1.0e-4f) OuterEdgeLengths.Add(E12);
@@ -1733,9 +1910,34 @@ namespace ADO_NS
 		{
 			Report.Findings.Add(TEXT("Higher LOD ScreenSize > 0.35 detected; close-range viewing may drop off LOD0 prematurely."));
 		}
+		if (Report.bHasReadOnlySkeletonBoneDesync)
+		{
+			Report.Findings.Add(FString::Printf(TEXT("USkeleton bone desync detected: %d bone(s) in SkelMesh->GetRefSkeleton() are missing from the shared USkeleton asset (e.g. read-only /MetaHumanCharacter/ or /Engine/ mount)."), Report.MissingSkeletonBoneCount));
+		}
+		if (Report.ClothFactoryRejectTriCount > 0)
+		{
+			Report.Findings.Add(FString::Printf(TEXT("%d degenerate/collinear triangles fail UE 5.9 ClothingAssetFactory.cpp:493 (((B-A)^(C-A)).SizeSquared() <= SMALL_NUMBER) and will abort Chaos Cloth creation."), Report.ClothFactoryRejectTriCount));
+		}
+		if (Report.bHasAccidentalLod0Reduction)
+		{
+			Report.Findings.Add(FString::Printf(TEXT("Accidental LOD0 mesh reduction active (PercentTriangles=%.3f < 1.0); LOD0 base topology is being decimated."), Report.Lod0PercentTriangles));
+		}
+		if (Report.MaxMicroTrisPer2Cm3Cell > 500)
+		{
+			Report.Findings.Add(FString::Printf(TEXT("Extreme micro-triangle cluster hotspot (%d <=1.5mm triangles packed inside a single 2 cm^3 voxel cell > 500)."), Report.MaxMicroTrisPer2Cm3Cell));
+		}
+		if (Report.SeamTransitionSliverTriCount > 0)
+		{
+			Report.Findings.Add(FString::Printf(TEXT("%d seam-transition needle sliver triangles (> 8:1 aspect ratio touching split panel/UV seams)."), Report.SeamTransitionSliverTriCount));
+		}
 
 		if (Report.bHasConstantOrCollapsedUV0) Report.FailureCode = TEXT("TOPO_COLLAPSED_UV0");
 		else if (Report.bHasInvertedSingleSidedWinding) Report.FailureCode = TEXT("TOPO_INVERTED_SINGLE_SIDED_WINDING");
+		else if (Report.bHasReadOnlySkeletonBoneDesync) Report.FailureCode = TEXT("TOPO_READONLY_SKELETON_BONE_DESYNC");
+		else if (Report.ClothFactoryRejectTriCount > 0 && SkelMesh != nullptr) Report.FailureCode = TEXT("TOPO_CLOTH_FACTORY_REJECT_DEGENERATE_TRIS");
+		else if (Report.bHasAccidentalLod0Reduction) Report.FailureCode = TEXT("TOPO_ACCIDENTAL_LOD0_REDUCTION");
+		else if (Report.MaxMicroTrisPer2Cm3Cell > 500) Report.FailureCode = TEXT("TOPO_EXTREME_MICRO_TRIANGLE_CLUSTER");
+		else if (Report.bHasChaosClothLodSlotOrBoundsDesync) Report.FailureCode = TEXT("TOPO_CHAOS_CLOTH_LOD_PARITY_DESYNC");
 		else if (Report.IsolatedSpikeVertCount > 0) Report.FailureCode = TEXT("TOPO_ISOLATED_SPIKES");
 		else if (Report.bHasBoxyAuthoredCreases) Report.FailureCode = TEXT("TOPO_BOXY_CREASES");
 		else if (Report.bCrossesOpenBodySplitBoundary) Report.FailureCode = TEXT("TOPO_OPEN_BODY_SPLIT_VOID");
@@ -1749,7 +1951,7 @@ namespace ADO_NS
 		else if (Report.bHasAggressiveHigherLodScreenSize) Report.FailureCode = TEXT("TOPO_AGGRESSIVE_LOD_SCREENSIZE");
 		else Report.FailureCode = TEXT("NONE");
 
-		const bool bNeedsRepair = (Report.bHasBoxyAuthoredCreases || Report.IsolatedSpikeVertCount > 0 || Report.bHasConstantOrCollapsedUV0 || Report.bHasInvertedSingleSidedWinding || Report.bCrossesOpenBodySplitBoundary || NonFiniteVertCount > 0);
+		const bool bNeedsRepair = (Report.bHasBoxyAuthoredCreases || Report.IsolatedSpikeVertCount > 0 || Report.bHasConstantOrCollapsedUV0 || Report.bHasInvertedSingleSidedWinding || Report.bHasReadOnlySkeletonBoneDesync || (Report.ClothFactoryRejectTriCount > 0 && SkelMesh != nullptr) || Report.bHasAccidentalLod0Reduction || Report.MaxMicroTrisPer2Cm3Cell > 500 || Report.bHasChaosClothLodSlotOrBoundsDesync || Report.bCrossesOpenBodySplitBoundary || NonFiniteVertCount > 0);
 		Report.OverallGrade = bNeedsRepair ? TEXT("NeedsRepair") : (Report.Findings.Num() > 0 ? TEXT("AuditWarnings") : TEXT("Clean"));
 		Report.bPassed = (Report.OverallGrade == TEXT("Clean"));
 
@@ -1758,6 +1960,14 @@ namespace ADO_NS
 		Root->SetStringField(TEXT("overallGrade"), Report.OverallGrade);
 		Root->SetStringField(TEXT("failureCode"), Report.FailureCode);
 		Root->SetBoolField(TEXT("passed"), Report.bPassed);
+		Root->SetBoolField(TEXT("hasReadOnlySkeletonBoneDesync"), Report.bHasReadOnlySkeletonBoneDesync);
+		Root->SetNumberField(TEXT("missingSkeletonBoneCount"), Report.MissingSkeletonBoneCount);
+		Root->SetNumberField(TEXT("clothFactoryRejectTriCount"), Report.ClothFactoryRejectTriCount);
+		Root->SetBoolField(TEXT("hasAccidentalLod0Reduction"), Report.bHasAccidentalLod0Reduction);
+		Root->SetNumberField(TEXT("lod0PercentTriangles"), Report.Lod0PercentTriangles);
+		Root->SetNumberField(TEXT("maxMicroTrisPer2Cm3Cell"), Report.MaxMicroTrisPer2Cm3Cell);
+		Root->SetNumberField(TEXT("seamTransitionSliverTriCount"), Report.SeamTransitionSliverTriCount);
+		Root->SetBoolField(TEXT("hasChaosClothLodSlotOrBoundsDesync"), Report.bHasChaosClothLodSlotOrBoundsDesync);
 		Root->SetNumberField(TEXT("totalVertices"), Report.TotalVertices);
 		Root->SetNumberField(TEXT("totalTriangles"), Report.TotalTriangles);
 		Root->SetNumberField(TEXT("lodCount"), Report.LodCount);

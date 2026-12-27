@@ -27,9 +27,12 @@ namespace ADO_NS
 {
 	ADO_API bool IsMultiSizeIndexContainerCPUAccessible(const FMultiSizeIndexContainer& Container);
 	ADO_API bool IsStaticMeshTangentsCPUAccessible(const FStaticMeshVertexBuffer& SMVB, uint32 ExpectedVerts);
+	ADO_API bool IsStaticMeshUVsCPUAccessible(const FStaticMeshVertexBuffer& SMVB, uint32 ExpectedVerts);
 	ADO_API bool IsSkinWeightsCPUAccessible(const FSkinWeightVertexBuffer* SW, uint32 ExpectedVerts);
 
 	ADO_API bool CheckComponentHasFallbackOrInvalidMaterial(UPrimitiveComponent* Comp, bool bVerifyRuntimeShaderMap = false);
+	ADO_API bool DoesGroomComponentMaterialSlotRequireStrandsUsage(UPrimitiveComponent* GroomComp, int32 TargetSlotIndex);
+	ADO_API bool ComponentUsesDitheredMaskedOpacity(UPrimitiveComponent* Comp);
 
 	/**
 	 * Collects all UPrimitiveComponent instances on RootActor and (when bIncludeAttachedChildActors is true)
@@ -245,6 +248,19 @@ namespace ADO_NS
 			float OrthoWidthOrFov,
 			const FCaptureShowFlagOverrides& Flags,
 			TArray<FLinearColor>& OutHdrPixels);
+
+		/**
+		 * Captures an engine BufferVisualization G-Buffer pass (e.g. "Roughness", "SubsurfaceColor", "Specular", "Opacity")
+		 * in linear float32 space via SCS_FinalColorHDR with auto-exposure locked to 1.0x linear gain and bloom/vignette disabled.
+		 */
+		bool CaptureBufferVisualizationPass(
+			const TArray<UPrimitiveComponent*>& ShowOnlyComps,
+			const FVector& CamLoc,
+			const FRotator& CamRot,
+			bool bOrthographic,
+			float OrthoWidthOrFov,
+			FName BufferVisName,
+			TArray<FLinearColor>& OutPixels);
 
 		/**
 		 * Runs a few lightweight SceneCapture ticks on ShowOnlyComps with Virtual Texture throttle
