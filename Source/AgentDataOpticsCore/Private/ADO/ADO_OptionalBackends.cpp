@@ -105,7 +105,9 @@ namespace ADO_NS
 			 Hooks.InspectGroomAsset != nullptr ||
 			 Hooks.AuditGroomCardBindingAndRbfHealth != nullptr ||
 			 Hooks.AutoFixMetaHumanMediumGroomCardBinding != nullptr ||
-			 Hooks.DoesMaterialSlotRequireHairStrandsUsage != nullptr);
+			 Hooks.DoesMaterialSlotRequireHairStrandsUsage != nullptr ||
+			 Hooks.HasZeroRbfGlobalInterpCrashHazard != nullptr ||
+			 Hooks.RebuildBindingAndRefreshComponent != nullptr);
 #if !defined(ADO_VENDORED) || !ADO_VENDORED
 		OptionalBackendsInternal::GAttemptedLazyGroomLoad.store(false, std::memory_order_release);
 #endif

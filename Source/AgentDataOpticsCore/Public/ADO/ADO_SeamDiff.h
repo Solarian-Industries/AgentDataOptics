@@ -126,6 +126,8 @@ namespace ADO_NS
 		bool bDisabledContactShadows = false;
 		bool bSyncedTickGroupAndDisabledURO = false;
 		bool bUnifiedSubsurfaceProfile = false;
+		int32 RebuiltGroomBindingCount = 0;
+		TArray<FString> InvalidatedGroomBindingNames;
 		FString SummaryLog;
 	};
 

@@ -69,6 +69,8 @@ namespace ADO_NS
 		int32 OpenSplitExposedVertCount = 0;
 		bool bHasCompanionHeadMesh = false;
 		bool bHasConstantOrCollapsedUV0 = false;
+		bool bHasInvertedSingleSidedWinding = false;
+		int32 InvertedWindingTriCount = 0;
 		bool bNaniteEnabled = false;
 		bool bHasAggressiveHigherLodScreenSize = false;
 		TArray<FString> Findings;

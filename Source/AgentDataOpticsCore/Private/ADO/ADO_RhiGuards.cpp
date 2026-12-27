@@ -1031,6 +1031,7 @@ namespace ADO_NS
 
 		struct FSectionReadbackRequest
 		{
+			int32 SectionIndex = INDEX_NONE;
 			uint32 VertexBaseIndex = 0;
 			uint32 NumVertices = 0;
 			uint32 TotalVertexCount = 0;
@@ -1096,6 +1097,7 @@ namespace ADO_NS
 								continue;
 							}
 							FSectionReadbackRequest Req;
+							Req.SectionIndex = Sec.SectionIndex;
 							Req.VertexBaseIndex = Sec.VertexBaseIndex;
 							Req.NumVertices = Sec.NumVertices;
 							Req.TotalVertexCount = Sec.TotalVertexCount;
@@ -1323,6 +1325,15 @@ namespace ADO_NS
 			}
 		}
 
+		struct FEmittedSectionTriRange
+		{
+			int32 SectionIndex = INDEX_NONE;
+			int32 StartTri = 0;
+			int32 EndTri = 0;
+		};
+		TArray<FEmittedSectionTriRange> EmittedSectionTriRanges;
+		bool bUsedPerSectionSubRanges = false;
+
 		if (IsMultiSizeIndexContainerCPUAccessible(LODData.MultiSizeIndexContainer))
 		{
 			LODData.MultiSizeIndexContainer.GetIndexBuffer(OutData.Indices);
@@ -1348,10 +1359,12 @@ namespace ADO_NS
 				const uint32 MaxIndicesInBuf = static_cast<uint32>(RawIdxBytes->Num()) / FMath::Max(Req.IdxElemBytes, 2u);
 				uint32 FirstIdx = 0u;
 				uint32 EndIdx = MaxIndicesInBuf;
+				bool bThisReqSubRange = false;
 				if (Req.NumPrimitives > 0 && Req.IndexBaseIndex + Req.NumPrimitives * 3u <= MaxIndicesInBuf)
 				{
 					FirstIdx = Req.IndexBaseIndex;
 					EndIdx = Req.IndexBaseIndex + Req.NumPrimitives * 3u;
+					bThisReqSubRange = true;
 				}
 				else if (Req.NumPrimitives == 0 && BuffersWithValidSectionRanges.Contains(Req.IdxRhiBuffer))
 				{
@@ -1363,6 +1376,7 @@ namespace ADO_NS
 					UnpackedFullBuffers.Add(Req.IdxRhiBuffer);
 				}
 
+				const int32 OutStartTri = OutData.Indices.Num() / 3;
 				OutData.Indices.Reserve(OutData.Indices.Num() + static_cast<int32>(EndIdx - FirstIdx));
 				if (Req.IdxElemBytes == 4u)
 				{
@@ -1380,6 +1394,11 @@ namespace ADO_NS
 						OutData.Indices.Add(static_cast<uint32>(Ptr16[k]));
 					}
 				}
+				if (bThisReqSubRange)
+				{
+					bUsedPerSectionSubRanges = true;
+					EmittedSectionTriRanges.Add({ Req.SectionIndex, OutStartTri, OutData.Indices.Num() / 3 });
+				}
 			}
 		}
 
@@ -1394,6 +1413,63 @@ namespace ADO_NS
 		// For MeshDeformer/SkinCache sections without GPU tangent readback, synthesize area-weighted smooth normals
 		// from the GPU-readback positions + indices rather than falling back to un-skinned bind-pose VertexTangentZ.
 		RhiGuardsInternal::SynthesizeSmoothNormalsForMissingVertices(OutData, &HasGpuNormal);
+
+		// Populate per-triangle TwoSided material flags so -NullRHI / software rasterization matches D3D12 back-face culling
+		{
+			const int32 NumTris = OutData.Indices.Num() / 3;
+			if (NumTris > 0 && LODData.RenderSections.Num() > 0)
+			{
+				const USkeletalMesh* SkelMeshMat = Cast<USkeletalMesh>(Comp->GetSkinnedAsset());
+				const FSkeletalMeshLODInfo* LodInfoMat = SkelMeshMat ? SkelMeshMat->GetLODInfo(ActiveLod) : nullptr;
+				const TArray<int32>* LodMatMap = LodInfoMat ? &LodInfoMat->LODMaterialMap : nullptr;
+				auto IsRenderSectionTwoSided = [&](int32 SecIdx) -> bool
+				{
+					if (!LODData.RenderSections.IsValidIndex(SecIdx)) return false;
+					const FSkelMeshRenderSection& Sec = LODData.RenderSections[SecIdx];
+					const int32 MatIdx = (LodMatMap && LodMatMap->IsValidIndex(SecIdx) && (*LodMatMap)[SecIdx] >= 0)
+						? (*LodMatMap)[SecIdx]
+						: static_cast<int32>(Sec.MaterialIndex);
+					UMaterialInterface* Mat = Comp->GetMaterial(MatIdx);
+					return (Mat != nullptr && Mat->IsTwoSided());
+				};
+				TBitArray<> TriTwoSided(false, NumTris);
+				bool bAnySingleSided = false;
+				if (bUsedPerSectionSubRanges && EmittedSectionTriRanges.Num() > 0)
+				{
+					for (const FEmittedSectionTriRange& Range : EmittedSectionTriRanges)
+					{
+						const bool bTwoSided = IsRenderSectionTwoSided(Range.SectionIndex);
+						if (!bTwoSided) bAnySingleSided = true;
+						const int32 EndTri = FMath::Min(Range.EndTri, NumTris);
+						for (int32 ti = FMath::Max(Range.StartTri, 0); ti < EndTri; ++ti)
+						{
+							TriTwoSided[ti] = bTwoSided;
+						}
+					}
+				}
+				else
+				{
+					for (int32 SecIdx = 0; SecIdx < LODData.RenderSections.Num(); ++SecIdx)
+					{
+						const FSkelMeshRenderSection& Sec = LODData.RenderSections[SecIdx];
+						if (Sec.bDisabled || Sec.NumTriangles == 0) continue;
+						const bool bTwoSided = IsRenderSectionTwoSided(SecIdx);
+						if (!bTwoSided) bAnySingleSided = true;
+						const int32 StartTri = static_cast<int32>(Sec.BaseIndex / 3u);
+						const int32 EndTri = FMath::Min(StartTri + static_cast<int32>(Sec.NumTriangles), NumTris);
+						for (int32 ti = FMath::Max(StartTri, 0); ti < EndTri; ++ti)
+						{
+							TriTwoSided[ti] = bTwoSided;
+						}
+					}
+				}
+				if (bAnySingleSided)
+				{
+					OutData.bHasSingleSidedSections = true;
+					OutData.TriangleTwoSidedMask = MoveTemp(TriTwoSided);
+				}
+			}
+		}
 
 		OutData.bReadFromGpuVram = (PopulatedVerts > 0);
 		return OutData.bReadFromGpuVram;
@@ -1743,6 +1819,36 @@ namespace ADO_NS
 					RhiGuardsInternal::SynthesizeSmoothNormalsForMissingVertices(OutData, &HasValidNormal);
 					if (OutData.WorldPositions.Num() > 0 && (OutData.Indices.Num() >= 3 || !bHasFallbackMD))
 					{
+						const int32 NumTris = OutData.Indices.Num() / 3;
+						if (NumTris > 0 && bHasRenderSections)
+						{
+							const FSkeletalMeshLODInfo* LodInfoMat = SkelAssetCheck ? SkelAssetCheck->GetLODInfo(RenderLod) : nullptr;
+							const TArray<int32>* LodMatMap = LodInfoMat ? &LodInfoMat->LODMaterialMap : nullptr;
+							TBitArray<> TriTwoSided(false, NumTris);
+							bool bAnySingleSided = false;
+							for (int32 SecIdx = 0; SecIdx < LODData.RenderSections.Num(); ++SecIdx)
+							{
+								const FSkelMeshRenderSection& Sec = LODData.RenderSections[SecIdx];
+								if (Sec.bDisabled || Sec.NumTriangles == 0) continue;
+								const int32 MatIdx = (LodMatMap && LodMatMap->IsValidIndex(SecIdx) && (*LodMatMap)[SecIdx] >= 0)
+									? (*LodMatMap)[SecIdx]
+									: static_cast<int32>(Sec.MaterialIndex);
+								UMaterialInterface* Mat = SkinnedComp->GetMaterial(MatIdx);
+								const bool bTwoSided = (Mat != nullptr && Mat->IsTwoSided());
+								if (!bTwoSided) bAnySingleSided = true;
+								const int32 StartTri = static_cast<int32>(Sec.BaseIndex / 3u);
+								const int32 EndTri = FMath::Min(StartTri + static_cast<int32>(Sec.NumTriangles), NumTris);
+								for (int32 ti = FMath::Max(StartTri, 0); ti < EndTri; ++ti)
+								{
+									TriTwoSided[ti] = bTwoSided;
+								}
+							}
+							if (bAnySingleSided)
+							{
+								OutData.bHasSingleSidedSections = true;
+								OutData.TriangleTwoSidedMask = MoveTemp(TriTwoSided);
+							}
+						}
 						return true;
 					}
 					OutData = FActualGpuMeshReadbackData();
@@ -1770,11 +1876,37 @@ namespace ADO_NS
 							OutData.WorldPositions[VID.GetValue()] = CompToWorld.TransformPosition(FVector(DescPos[VID]));
 							OutData.ValidSectionVertexMask[VID.GetValue()] = true;
 						}
+						const TPolygonGroupAttributesConstRef<FName> PgSlots = ConstAttribs.GetPolygonGroupMaterialSlotNames();
+						TMap<FPolygonGroupID, bool> PgTwoSided;
+						for (const FPolygonGroupID PGID : MD->PolygonGroups().GetElementIDs())
+						{
+							int32 MatIdx = PGID.GetValue();
+							if (PgSlots.IsValid())
+							{
+								const FName SlotName = PgSlots[PGID];
+								const TArray<FSkeletalMaterial>& SkelMats = SkelMesh->GetMaterials();
+								for (int32 m = 0; m < SkelMats.Num(); ++m)
+								{
+									if (SkelMats[m].MaterialSlotName == SlotName || SkelMats[m].ImportedMaterialSlotName == SlotName)
+									{
+										MatIdx = m;
+										break;
+									}
+								}
+							}
+							UMaterialInterface* Mat = SkinnedComp->GetMaterial(MatIdx);
+							PgTwoSided.Add(PGID, Mat != nullptr && Mat->IsTwoSided());
+						}
+						TBitArray<> TriTwoSided;
+						bool bAnySingle = false;
 						for (const FTriangleID TID : MD->Triangles().GetElementIDs())
 						{
 							const TArrayView<const FVertexInstanceID> TriInsts = MD->GetTriangleVertexInstances(TID);
 							if (TriInsts.Num() == 3)
 							{
+								const bool bTriTwo = PgTwoSided.FindRef(MD->GetTrianglePolygonGroup(TID));
+								if (!bTriTwo) bAnySingle = true;
+								TriTwoSided.Add(bTriTwo);
 								for (int32 c = 0; c < 3; ++c)
 								{
 									const int32 VIdx = MD->GetVertexInstanceVertex(TriInsts[c]).GetValue();
@@ -1793,6 +1925,11 @@ namespace ADO_NS
 						}
 						FixWindingIfMirrored(OutData.Indices, bCompMirrored);
 						RhiGuardsInternal::SynthesizeSmoothNormalsForMissingVertices(OutData, &HasValidNormal);
+						if (bAnySingle)
+						{
+							OutData.bHasSingleSidedSections = true;
+							OutData.TriangleTwoSidedMask = MoveTemp(TriTwoSided);
+						}
 						return OutData.WorldPositions.Num() > 0 && OutData.Indices.Num() >= 3;
 					}
 				}
@@ -1834,6 +1971,21 @@ namespace ADO_NS
 			}
 			FixWindingIfMirrored(OutData.Indices, bCompMirrored);
 			RhiGuardsInternal::SynthesizeSmoothNormalsForMissingVertices(OutData, &HasValidNormal);
+			{
+				const int32 NumMats = FMath::Max(DynComp->GetNumMaterials(), 1);
+				bool bAnySingle = false;
+				bool bAnyTwo = false;
+				for (int32 m = 0; m < NumMats; ++m)
+				{
+					UMaterialInterface* Mat = DynComp->GetMaterial(m);
+					if (Mat && Mat->IsTwoSided()) bAnyTwo = true;
+					else bAnySingle = true;
+				}
+				if (bAnySingle && !bAnyTwo)
+				{
+					OutData.bHasSingleSidedSections = true;
+				}
+			}
 			return OutData.WorldPositions.Num() > 0;
 		}
 
@@ -1949,6 +2101,37 @@ namespace ADO_NS
 					}
 				}
 				RhiGuardsInternal::SynthesizeSmoothNormalsForMissingVertices(OutData, &HasValidNormal);
+				{
+					const int32 PerInstTris = NumIdx / 3;
+					const int32 TotalTris = OutData.Indices.Num() / 3;
+					if (PerInstTris > 0 && TotalTris > 0 && LOD0.Sections.Num() > 0)
+					{
+						TBitArray<> TriTwoSided(false, TotalTris);
+						bool bAnySingleSided = false;
+						for (const FStaticMeshSection& Sec : LOD0.Sections)
+						{
+							if (Sec.NumTriangles == 0) continue;
+							UMaterialInterface* Mat = SMComp->GetMaterial(Sec.MaterialIndex);
+							const bool bTwoSided = (Mat != nullptr && Mat->IsTwoSided());
+							if (!bTwoSided) bAnySingleSided = true;
+							const int32 StartTri = static_cast<int32>(Sec.FirstIndex / 3u);
+							const int32 EndTri = FMath::Min(StartTri + static_cast<int32>(Sec.NumTriangles), PerInstTris);
+							for (int32 InstIdx = 0; InstIdx < EmitInstances; ++InstIdx)
+							{
+								const int32 BaseTri = InstIdx * PerInstTris;
+								for (int32 ti = FMath::Max(StartTri, 0); ti < EndTri && (BaseTri + ti) < TotalTris; ++ti)
+								{
+									TriTwoSided[BaseTri + ti] = bTwoSided;
+								}
+							}
+						}
+						if (bAnySingleSided)
+						{
+							OutData.bHasSingleSidedSections = true;
+							OutData.TriangleTwoSidedMask = MoveTemp(TriTwoSided);
+						}
+					}
+				}
 				return OutData.WorldPositions.Num() > 0;
 			}
 			if (StaticMesh->GetNumSourceModels() > 0 && StaticMesh->IsSourceModelValid(0))
@@ -1984,6 +2167,30 @@ namespace ADO_NS
 						TArray<bool> HasValidNormal;
 						HasValidNormal.Init(false, TotalV);
 
+						const TPolygonGroupAttributesConstRef<FName> PgSlots = ConstAttribs.GetPolygonGroupMaterialSlotNames();
+						TMap<FPolygonGroupID, bool> PgTwoSided;
+						for (const FPolygonGroupID PGID : MD->PolygonGroups().GetElementIDs())
+						{
+							int32 MatIdx = PGID.GetValue();
+							if (PgSlots.IsValid())
+							{
+								const FName SlotName = PgSlots[PGID];
+								const TArray<FStaticMaterial>& StaticMats = StaticMesh->GetStaticMaterials();
+								for (int32 m = 0; m < StaticMats.Num(); ++m)
+								{
+									if (StaticMats[m].MaterialSlotName == SlotName || StaticMats[m].ImportedMaterialSlotName == SlotName)
+									{
+										MatIdx = m;
+										break;
+									}
+								}
+							}
+							UMaterialInterface* Mat = SMComp->GetMaterial(MatIdx);
+							PgTwoSided.Add(PGID, Mat != nullptr && Mat->IsTwoSided());
+						}
+						TBitArray<> TriTwoSided;
+						bool bAnySingle = false;
+
 						for (int32 InstIdx = 0; InstIdx < EmitInstances; ++InstIdx)
 						{
 							const FTransform& InstXf = InstanceWorldTransforms[InstIdx];
@@ -2009,6 +2216,9 @@ namespace ADO_NS
 								const TArrayView<const FVertexInstanceID> TriInsts = MD->GetTriangleVertexInstances(TID);
 								if (TriInsts.Num() == 3)
 								{
+									const bool bTriTwo = PgTwoSided.FindRef(MD->GetTrianglePolygonGroup(TID));
+									if (!bTriTwo) bAnySingle = true;
+									TriTwoSided.Add(bTriTwo);
 									for (int32 c = 0; c < 3; ++c)
 									{
 										const int32 DstV = BaseV + MD->GetVertexInstanceVertex(TriInsts[c]).GetValue();
@@ -2034,6 +2244,11 @@ namespace ADO_NS
 							}
 						}
 						RhiGuardsInternal::SynthesizeSmoothNormalsForMissingVertices(OutData, &HasValidNormal);
+						if (bAnySingle)
+						{
+							OutData.bHasSingleSidedSections = true;
+							OutData.TriangleTwoSidedMask = MoveTemp(TriTwoSided);
+						}
 						return OutData.WorldPositions.Num() > 0;
 					}
 				}
@@ -3594,7 +3809,7 @@ namespace ADO_NS
 			FVector Normal = FVector::UpVector;
 		};
 
-		auto RasterizeClippedTri = [&](const FClipVert& V0, const FClipVert& V1, const FClipVert& V2)
+		auto RasterizeClippedTri = [&](const FClipVert& V0, const FClipVert& V1, const FClipVert& V2, bool bTwoSided)
 		{
 			auto ProjectClipVert = [&](const FClipVert& V, double& OutPx, double& OutPy) -> bool
 			{
@@ -3612,6 +3827,9 @@ namespace ADO_NS
 
 			const double Area = (X1 - X0) * (Y2 - Y0) - (Y1 - Y0) * (X2 - X0);
 			if (!FMath::IsFinite(Area) || FMath::Abs(Area) < 1.0e-5) return;
+			// Match UE 5.9 D3D12 hardware back-face culling (FrontCounterClockwise=FALSE in Y-down screen space:
+			// outward front faces with Dot(Cross(P2-P0, P1-P0), -CamFwd) > 0 project to clockwise Area < 0).
+			if (!bTwoSided && Area > 0.0) return;
 			const double InvArea = 1.0 / Area;
 
 			const double MaxCoord = static_cast<double>(Res - 1);
@@ -3726,10 +3944,13 @@ namespace ADO_NS
 				}
 				if (ClipCount >= 3)
 				{
-					RasterizeClippedTri(Clipped[0], Clipped[1], Clipped[2]);
+					const int32 TriSeqIdx = t / 3;
+					const bool bTriTwoSided = !Mesh->bHasSingleSidedSections ||
+						(Mesh->TriangleTwoSidedMask.IsValidIndex(TriSeqIdx) && Mesh->TriangleTwoSidedMask[TriSeqIdx]);
+					RasterizeClippedTri(Clipped[0], Clipped[1], Clipped[2], bTriTwoSided);
 					if (ClipCount == 4)
 					{
-						RasterizeClippedTri(Clipped[0], Clipped[2], Clipped[3]);
+						RasterizeClippedTri(Clipped[0], Clipped[2], Clipped[3], bTriTwoSided);
 					}
 				}
 			}

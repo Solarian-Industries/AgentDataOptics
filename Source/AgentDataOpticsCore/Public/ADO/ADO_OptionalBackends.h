@@ -53,12 +53,22 @@ namespace ADO_NS
 			UPrimitiveComponent* GroomComponent,
 			int32 MaterialSlotIndex);
 
+		using FHasZeroRbfGlobalInterpCrashHazardFn = bool(*)(
+			const UPrimitiveComponent* GroomComponent,
+			TArray<int32>* OutAffectedGroups);
+
+		using FRebuildGroomBindingAndRefreshComponentFn = bool(*)(
+			UObject* BindingAssetObj,
+			UActorComponent* GroomComponentObj);
+
 		FInspectGroomFn InspectGroom = nullptr;
 		FReadGroomStrandsFn ReadStrands = nullptr;
 		FInspectGroomAssetFn InspectGroomAsset = nullptr;
 		FAuditGroomBindingFn AuditGroomCardBindingAndRbfHealth = nullptr;
 		FAutoFixGroomBindingFn AutoFixMetaHumanMediumGroomCardBinding = nullptr;
 		FDoesGroomMaterialSlotRequireHairStrandsUsageFn DoesMaterialSlotRequireHairStrandsUsage = nullptr;
+		FHasZeroRbfGlobalInterpCrashHazardFn HasZeroRbfGlobalInterpCrashHazard = nullptr;
+		FRebuildGroomBindingAndRefreshComponentFn RebuildBindingAndRefreshComponent = nullptr;
 	};
 
 	struct FGeoCacheBackendHooks

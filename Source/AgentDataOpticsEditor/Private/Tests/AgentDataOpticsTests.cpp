@@ -10777,4 +10777,1083 @@ bool FADOClothSolverAndSubClothSlipTest::RunTest(const FString& Parameters)
 }
 #endif // ADO_WITH_CLOTH_SOLVER_OPTICS
 
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+	FADO_Wave1EngineParityAndLensFixesTest,
+	"AgentDataOptics.Wave1.EngineParityAndLensFixes",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FADO_Wave1EngineParityAndLensFixesTest::RunTest(const FString& Parameters)
+{
+	UAgentDataOpticsSubsystem* Sub = GEditor ? GEditor->GetEditorSubsystem<UAgentDataOpticsSubsystem>() : nullptr;
+	if (!TestNotNull(TEXT("AgentDataOpticsSubsystem available"), Sub))
+	{
+		return false;
+	}
+
+	const FString TempDir = FPaths::Combine(FPaths::ProjectSavedDir(), TEXT("ADO_Tests"), TEXT("Wave1Parity"));
+	IFileManager::Get().MakeDirectory(*TempDir, true);
+	ON_SCOPE_EXIT { ADOTestHelpers::CleanTestDir(TempDir); };
+
+	// Shared non-fallback skeletal/static surface material (bTwoSided = false)
+	TStrongObjectPtr<UMaterial> CleanSingleSidedMat(NewObject<UMaterial>(
+		GetTransientPackage(),
+		MakeUniqueObjectName(GetTransientPackage(), UMaterial::StaticClass(), TEXT("ADO_W1_CleanSingleSidedMat")),
+		RF_Transient));
+	CleanSingleSidedMat->TwoSided = false;
+	CleanSingleSidedMat->bUsedAsSpecialEngineMaterial = true;
+	{
+		UMaterialExpressionConstant3Vector* BaseCol = NewObject<UMaterialExpressionConstant3Vector>(CleanSingleSidedMat.Get());
+		BaseCol->Constant = FLinearColor(0.54f, 0.43f, 0.37f, 1.0f);
+		CleanSingleSidedMat->GetExpressionCollection().AddExpression(BaseCol);
+		CleanSingleSidedMat->GetEditorOnlyData()->BaseColor.Connect(0, BaseCol);
+		CleanSingleSidedMat->UpdateCachedExpressionData();
+		CleanSingleSidedMat->PostEditChange();
+		if (!GUsingNullRHI && GDynamicRHI != nullptr && FApp::CanEverRender())
+		{
+			CleanSingleSidedMat->ForceRecompileForRendering(EMaterialShaderPrecompileMode::Synchronous);
+			FAssetCompilingManager::Get().FinishAllCompilation();
+		}
+	}
+
+	// Shared 11-bone humanoid skeleton (+X left, +Y forward, +Z up)
+	TStrongObjectPtr<USkeleton> Skel(NewObject<USkeleton>(
+		GetTransientPackage(),
+		MakeUniqueObjectName(GetTransientPackage(), USkeleton::StaticClass(), TEXT("ADO_W1_Skel")),
+		RF_Transient));
+	{
+		FReferenceSkeletonModifier Mod(Skel.Get());
+		Mod.Add(FMeshBoneInfo(TEXT("root"), TEXT("root"), INDEX_NONE), FTransform::Identity);                     // 0
+		Mod.Add(FMeshBoneInfo(TEXT("pelvis"), TEXT("pelvis"), 0), FTransform(FVector(0.0, 0.0, 95.0)));          // 1 -> (0,0,95)
+		Mod.Add(FMeshBoneInfo(TEXT("spine_03"), TEXT("spine_03"), 1), FTransform(FVector(0.0, 0.0, 27.0)));      // 2 -> (0,0,122)
+		Mod.Add(FMeshBoneInfo(TEXT("neck_01"), TEXT("neck_01"), 2), FTransform(FVector(0.0, 0.0, 13.0)));        // 3 -> (0,0,135)
+		Mod.Add(FMeshBoneInfo(TEXT("head"), TEXT("head"), 3), FTransform(FVector(0.0, 0.0, 15.0)));              // 4 -> (0,0,150)
+		Mod.Add(FMeshBoneInfo(TEXT("clavicle_l"), TEXT("clavicle_l"), 2), FTransform(FVector(12.0, 0.0, 12.0))); // 5 -> (12,0,134)
+		Mod.Add(FMeshBoneInfo(TEXT("upperarm_l"), TEXT("upperarm_l"), 5), FTransform(FVector(5.6, 0.0, -12.0))); // 6 -> (17.6,0,122)
+		Mod.Add(FMeshBoneInfo(TEXT("lowerarm_l"), TEXT("lowerarm_l"), 6), FTransform(FVector(4.4, 0.0, -14.0))); // 7 -> (22.0,0,108)
+		Mod.Add(FMeshBoneInfo(TEXT("clavicle_r"), TEXT("clavicle_r"), 2), FTransform(FVector(-12.0, 0.0, 12.0)));// 8 -> (-12,0,134)
+		Mod.Add(FMeshBoneInfo(TEXT("upperarm_r"), TEXT("upperarm_r"), 8), FTransform(FVector(-5.6, 0.0, -12.0)));// 9 -> (-17.6,0,122)
+		Mod.Add(FMeshBoneInfo(TEXT("lowerarm_r"), TEXT("lowerarm_r"), 9), FTransform(FVector(-4.4, 0.0, -14.0)));// 10 -> (-22.0,0,108)
+	}
+
+	auto BuildCylinderSkelMesh = [&](
+		const FString& Name,
+		float ZLo,
+		float ZHi,
+		float RadiusX,
+		float RadiusY,
+		bool bLockAuthoredNormals,
+		bool bInvertOneCornerNormal,
+		bool bInvertInteriorRings) -> TStrongObjectPtr<USkeletalMesh>
+	{
+		TStrongObjectPtr<USkeletalMesh> Mesh(NewObject<USkeletalMesh>(
+			GetTransientPackage(),
+			MakeUniqueObjectName(GetTransientPackage(), USkeletalMesh::StaticClass(), FName(*Name)),
+			RF_Transient));
+		Mesh->SetSkeleton(Skel.Get());
+		Mesh->GetRefSkeleton() = Skel->GetReferenceSkeleton();
+		Mesh->CalculateInvRefMatrices();
+		Mesh->GetMaterials().Add(FSkeletalMaterial(CleanSingleSidedMat.Get(), true, false, TEXT("SkinMat"), TEXT("SkinMat")));
+		FSkeletalMeshLODInfo& LodInfo = Mesh->AddLODInfo();
+		LodInfo.bAllowCPUAccess = true;
+		LodInfo.BuildSettings.bRecomputeNormals = !bLockAuthoredNormals;
+		LodInfo.BuildSettings.bRecomputeTangents = true;
+		if (FSkeletalMeshModel* ImpModel = Mesh->GetImportedModel(); ImpModel && ImpModel->LODModels.Num() == 0)
+		{
+			ImpModel->LODModels.Add(new FSkeletalMeshLODModel());
+		}
+
+		FMeshDescription MD;
+		FSkeletalMeshAttributes Attrs(MD);
+		Attrs.Register();
+		const FReferenceSkeleton& Ref = Mesh->GetRefSkeleton();
+		auto BNames = Attrs.GetBoneNames();
+		auto BParents = Attrs.GetBoneParentIndices();
+		auto BPoses = Attrs.GetBonePoses();
+		for (int32 b = 0; b < Ref.GetRawBoneNum(); ++b)
+		{
+			const FBoneID BID = Attrs.CreateBone();
+			BNames[BID] = Ref.GetBoneName(b);
+			BParents[BID] = Ref.GetRawParentIndex(b);
+			BPoses[BID] = Ref.GetRawRefBonePose()[b];
+		}
+		const FPolygonGroupID PG = MD.CreatePolygonGroup();
+		Attrs.GetPolygonGroupMaterialSlotNames()[PG] = TEXT("SkinMat");
+		auto VPos = MD.GetVertexPositions();
+		auto VSW = Attrs.GetVertexSkinWeights();
+		auto INorm = MD.VertexInstanceAttributes().GetAttributesRef<FVector3f>(MeshAttribute::VertexInstance::Normal);
+		auto IUV = Attrs.GetVertexInstanceUVs();
+		IUV.SetNumChannels(1);
+		const UE::AnimationCore::FBoneWeights SpineW = UE::AnimationCore::FBoneWeights::Create({ UE::AnimationCore::FBoneWeight(2, 1.0f) });
+		const UE::AnimationCore::FBoneWeights NeckW = UE::AnimationCore::FBoneWeights::Create({ UE::AnimationCore::FBoneWeight(3, 1.0f) });
+
+		constexpr int32 Rings = 12, Segs = 24;
+		TArray<FVertexID> Grid;
+		TArray<FVector3f> Norms;
+		Grid.SetNum((Rings + 1) * Segs);
+		Norms.SetNum((Rings + 1) * Segs);
+		for (int32 r = 0; r <= Rings; ++r)
+		{
+			const float T = static_cast<float>(r) / static_cast<float>(Rings);
+			const float Z = FMath::Lerp(ZLo, ZHi, T);
+			// Flip 2 localized interior chest rings (17% of triangles) so GlobalWindingVote > 0 while interior normals remain inverted
+			const bool bFlipRing = bInvertInteriorRings && (r == 4 || r == 5);
+			for (int32 s = 0; s < Segs; ++s)
+			{
+				const float Ang = (2.0f * PI * static_cast<float>(s)) / static_cast<float>(Segs);
+				const float CosA = FMath::Cos(Ang), SinA = FMath::Sin(Ang);
+				const FVertexID VID = MD.CreateVertex();
+				VPos[VID] = FVector3f(RadiusX * CosA, RadiusY * SinA, Z);
+				VSW.Set(VID, (Z >= 132.0f) ? NeckW : SpineW);
+				Grid[r * Segs + s] = VID;
+				const FVector3f OutN = FVector3f(CosA, SinA, 0.0f).GetSafeNormal();
+				Norms[r * Segs + s] = bFlipRing ? -OutN : OutN;
+			}
+		}
+
+		bool bInjectedOneFlip = false;
+		for (int32 r = 0; r < Rings; ++r)
+		{
+			for (int32 s = 0; s < Segs; ++s)
+			{
+				const int32 ns = (s + 1) % Segs;
+				const int32 A = r * Segs + s;
+				const int32 B = (r + 1) * Segs + ns;
+				const int32 C = r * Segs + ns;
+				const int32 D = (r + 1) * Segs + s;
+				auto Mk = [&](int32 Idx, bool bFlipCorner, const FVector2f& UV)
+				{
+					const FVertexInstanceID I = MD.CreateVertexInstance(Grid[Idx]);
+					INorm[I] = bFlipCorner ? -Norms[Idx] : Norms[Idx];
+					IUV.Set(I, 0, UV);
+					return I;
+				};
+				const bool bTargetFrontTri = bInvertOneCornerNormal && !bInjectedOneFlip && (r == Rings / 2) && (s == Segs / 4);
+				if (bTargetFrontTri)
+				{
+					bInjectedOneFlip = true;
+				}
+				const FVector2f UVa(static_cast<float>(s) / Segs, static_cast<float>(r) / Rings);
+				const FVector2f UVb(static_cast<float>(s + 1) / Segs, static_cast<float>(r + 1) / Rings);
+				const FVector2f UVc(static_cast<float>(s + 1) / Segs, static_cast<float>(r) / Rings);
+				const FVector2f UVd(static_cast<float>(s) / Segs, static_cast<float>(r + 1) / Rings);
+				MD.CreateTriangle(PG, { Mk(A, bTargetFrontTri, UVa), Mk(B, false, UVb), Mk(C, false, UVc) });
+				MD.CreateTriangle(PG, { Mk(A, false, UVa), Mk(D, false, UVd), Mk(B, false, UVb) });
+			}
+		}
+
+		Mesh->CreateMeshDescription(0, MoveTemp(MD));
+		Mesh->CommitMeshDescription(0);
+		Mesh->Build();
+		FAssetCompilingManager::Get().FinishAllCompilation();
+		return Mesh;
+	};
+
+	// -------------------------------------------------------------------------
+	// Case 1a (Item #6): SoftwareRasterizeAovFrame single-sided back-face culling
+	//                    + TOPO_INVERTED_SINGLE_SIDED_WINDING
+	// -------------------------------------------------------------------------
+	{
+		// Direct software-rasterizer single-sided vs two-sided back-face check:
+		// Camera at (0, +50, 0) looking along -Y (Yaw = -90 deg). Front-facing normal is +Y; back-facing is -Y.
+		ADO_NS::FActualGpuMeshReadbackData BackQuad;
+		BackQuad.WorldPositions = {
+			FVector(-10.0, 0.0, -10.0),
+			FVector( 10.0, 0.0, -10.0),
+			FVector( 10.0, 0.0,  10.0),
+			FVector(-10.0, 0.0,  10.0)
+		};
+		// UE5 left-handed Cross(P2_tri - P0_tri, P1_tri - P0_tri) for (0,2,1): Cross(P1-P0, P2-P0) = Cross((20,0,0), (20,0,20)) = (0, -400, 0) -> -Y (facing AWAY from +Y camera!)
+		BackQuad.WorldNormals = { FVector(0, -1, 0), FVector(0, -1, 0), FVector(0, -1, 0), FVector(0, -1, 0) };
+		BackQuad.Indices = { 0, 2, 1, 0, 3, 2 };
+		BackQuad.bHasSingleSidedSections = true;
+		BackQuad.TriangleTwoSidedMask.Init(false, 2);
+
+		const TArray<const ADO_NS::FActualGpuMeshReadbackData*> Meshes = { &BackQuad };
+		ADO_NS::FAovFrame SingleSidedFrame;
+		ADO_NS::FCaptureSession::SoftwareRasterizeAovFrame(
+			Meshes, FVector(0.0, 50.0, 0.0), FRotator(0.0, -90.0, 0.0), /*bOrthographic=*/true, 40.0f, 64, SingleSidedFrame);
+		const int32 CenterPx = 32 * 64 + 32;
+		TestTrue(TEXT("Case 1a: SoftwareRasterizeAovFrame culls single-sided back-facing triangles (depth remains far sentinel 1e8)"),
+			SingleSidedFrame.DepthPixels.IsValidIndex(CenterPx) && SingleSidedFrame.DepthPixels[CenterPx].R >= 1.0e7f);
+
+		BackQuad.TriangleTwoSidedMask.Init(true, 2);
+		ADO_NS::FAovFrame TwoSidedFrame;
+		ADO_NS::FCaptureSession::SoftwareRasterizeAovFrame(
+			Meshes, FVector(0.0, 50.0, 0.0), FRotator(0.0, -90.0, 0.0), /*bOrthographic=*/true, 40.0f, 64, TwoSidedFrame);
+		TestTrue(TEXT("Case 1a: SoftwareRasterizeAovFrame renders bTwoSided=true back-facing triangles (~50 cm depth)"),
+			TwoSidedFrame.DepthPixels.IsValidIndex(CenterPx) && FMath::IsNearlyEqual(TwoSidedFrame.DepthPixels[CenterPx].R, 50.0f, 1.0f));
+
+		// Inside-out closed UStaticMesh box with single-sided material -> TOPO_INVERTED_SINGLE_SIDED_WINDING
+		TStrongObjectPtr<UStaticMesh> InsideOutMesh(NewObject<UStaticMesh>(
+			GetTransientPackage(),
+			MakeUniqueObjectName(GetTransientPackage(), UStaticMesh::StaticClass(), TEXT("ADO_W1_InsideOutCube")),
+			RF_Transient));
+		InsideOutMesh->SetNumSourceModels(1);
+		InsideOutMesh->GetSourceModel(0).BuildSettings.bRecomputeNormals = true;
+		InsideOutMesh->GetStaticMaterials().Add(FStaticMaterial(CleanSingleSidedMat.Get(), TEXT("Mat")));
+		{
+			FMeshDescription* MD = InsideOutMesh->CreateMeshDescription(0);
+			FStaticMeshAttributes SMA(*MD);
+			SMA.Register();
+			const FPolygonGroupID PG = MD->CreatePolygonGroup();
+			SMA.GetPolygonGroupMaterialSlotNames()[PG] = TEXT("Mat");
+			auto VPos = MD->GetVertexPositions();
+			auto IUV = SMA.GetVertexInstanceUVs();
+			IUV.SetNumChannels(1);
+			UE::Geometry::FDynamicMesh3 DynCyl;
+			ADOTestHelpers::BuildCylinderMesh(DynCyl, 15.0, 0.0, 40.0, 16, 8, /*bCloseCaps=*/true);
+			TArray<FVertexID> VMap;
+			VMap.SetNum(DynCyl.MaxVertexID());
+			for (int32 vid : DynCyl.VertexIndicesItr())
+			{
+				const FVertexID V = MD->CreateVertex();
+				VPos[V] = FVector3f(DynCyl.GetVertex(vid));
+				VMap[vid] = V;
+			}
+			for (int32 tid : DynCyl.TriangleIndicesItr())
+			{
+				const UE::Geometry::FIndex3i Tri = DynCyl.GetTriangle(tid);
+				auto MkI = [&](int32 vid, const FVector2f& UV)
+				{
+					const FVertexInstanceID I = MD->CreateVertexInstance(VMap[vid]);
+					IUV.Set(I, 0, UV);
+					return I;
+				};
+				// Reverse winding (Tri.A, Tri.C, Tri.B) so outward cylinder becomes inside-out!
+				MD->CreateTriangle(PG, { MkI(Tri.A, FVector2f(0.1f, 0.1f)), MkI(Tri.C, FVector2f(0.9f, 0.1f)), MkI(Tri.B, FVector2f(0.5f, 0.9f)) });
+			}
+			InsideOutMesh->CommitMeshDescription(0);
+			InsideOutMesh->Build(true);
+		}
+		const FADOMeshTopologyAuditReport TopoRep = Sub->AuditMeshOrGarmentTopology(InsideOutMesh.Get());
+		TestTrue(FString::Printf(TEXT("Case 1a: Inside-out single-sided mesh sets bHasInvertedSingleSidedWinding (%s)"), *TopoRep.SummaryLog),
+			TopoRep.bHasInvertedSingleSidedWinding);
+		TestTrue(TEXT("Case 1a: InvertedWindingTriCount > 0"), TopoRep.InvertedWindingTriCount > 0);
+		TestEqual(TEXT("Case 1a: FailureCode == TOPO_INVERTED_SINGLE_SIDED_WINDING"),
+			TopoRep.FailureCode, FString(TEXT("TOPO_INVERTED_SINGLE_SIDED_WINDING")));
+
+		// Negative control: valid front-facing open concave 90-deg quarter-cylinder cyclorama backdrop must NOT false-fire TOPO_INVERTED_SINGLE_SIDED_WINDING!
+		TStrongObjectPtr<UStaticMesh> ConcaveBackdrop(NewObject<UStaticMesh>(
+			GetTransientPackage(),
+			MakeUniqueObjectName(GetTransientPackage(), UStaticMesh::StaticClass(), TEXT("ADO_W1_ConcaveCyclorama")),
+			RF_Transient));
+		ConcaveBackdrop->SetNumSourceModels(1);
+		ConcaveBackdrop->GetSourceModel(0).BuildSettings.bRecomputeNormals = true;
+		ConcaveBackdrop->GetStaticMaterials().Add(FStaticMaterial(CleanSingleSidedMat.Get(), TEXT("Mat")));
+		{
+			FMeshDescription* MD = ConcaveBackdrop->CreateMeshDescription(0);
+			FStaticMeshAttributes SMA(*MD);
+			SMA.Register();
+			const FPolygonGroupID PG = MD->CreatePolygonGroup();
+			SMA.GetPolygonGroupMaterialSlotNames()[PG] = TEXT("Mat");
+			auto VPos = MD->GetVertexPositions();
+			auto IUV = SMA.GetVertexInstanceUVs();
+			IUV.SetNumChannels(1);
+			constexpr int32 ArcSegs = 12, ZSegs = 6;
+			TArray<FVertexID> Grid;
+			Grid.SetNum((ArcSegs + 1) * (ZSegs + 1));
+			for (int32 iz = 0; iz <= ZSegs; ++iz)
+			{
+				const float Z = FMath::Lerp(0.0f, 120.0f, static_cast<float>(iz) / ZSegs);
+				for (int32 ia = 0; ia <= ArcSegs; ++ia)
+				{
+					// Quarter-arc in +Y concavity facing toward (0,0,Z)
+					const float Ang = FMath::Lerp(0.25f * PI, 0.75f * PI, static_cast<float>(ia) / ArcSegs);
+					const FVertexID V = MD->CreateVertex();
+					VPos[V] = FVector3f(80.0f * FMath::Cos(Ang), 80.0f * FMath::Sin(Ang), Z);
+					Grid[iz * (ArcSegs + 1) + ia] = V;
+				}
+			}
+			for (int32 iz = 0; iz < ZSegs; ++iz)
+			{
+				for (int32 ia = 0; ia < ArcSegs; ++ia)
+				{
+					const int32 A = iz * (ArcSegs + 1) + ia;
+					const int32 B = iz * (ArcSegs + 1) + (ia + 1);
+					const int32 C = (iz + 1) * (ArcSegs + 1) + (ia + 1);
+					const int32 D = (iz + 1) * (ArcSegs + 1) + ia;
+					auto Mk = [&](int32 Idx, const FVector2f& UV)
+					{
+						const FVertexInstanceID I = MD->CreateVertexInstance(Grid[Idx]);
+						IUV.Set(I, 0, UV);
+						return I;
+					};
+					// Inward-facing concave front normal toward camera at origin
+					MD->CreateTriangle(PG, { Mk(A, FVector2f(0, 0)), Mk(B, FVector2f(1, 0)), Mk(C, FVector2f(1, 1)) });
+					MD->CreateTriangle(PG, { Mk(A, FVector2f(0, 0)), Mk(C, FVector2f(1, 1)), Mk(D, FVector2f(0, 1)) });
+				}
+			}
+			ConcaveBackdrop->CommitMeshDescription(0);
+			ConcaveBackdrop->Build(true);
+		}
+		const FADOMeshTopologyAuditReport ConcaveRep = Sub->AuditMeshOrGarmentTopology(ConcaveBackdrop.Get());
+		TestFalse(FString::Printf(TEXT("Case 1a negative control: Open concave cyclorama backdrop does NOT false-fire inverted winding (%s)"), *ConcaveRep.SummaryLog),
+			ConcaveRep.bHasInvertedSingleSidedWinding);
+	}
+
+	// -------------------------------------------------------------------------
+	// Case 1b, 1c & 1d (Item #1 + #6): 1-corner inverted normal, localized 8x8
+	//   bilateral normal asymmetry patch, and SeamDiff global winding consensus
+	// -------------------------------------------------------------------------
+	{
+		FPreviewScene::ConstructionValues CV;
+		CV.SetTransactional(false);
+		CV.SetCreatePhysicsScene(false);
+		FPreviewScene Scene(CV);
+		UWorld* World = Scene.GetWorld();
+		if (TestNotNull(TEXT("Wave1 preview world valid"), World))
+		{
+			// 1b: 1-corner inverted shading normal + steep explicit ExpectedOutwardNormal
+			TStrongObjectPtr<USkeletalMesh> OneFlipMesh = BuildCylinderSkelMesh(
+				TEXT("ADO_W1_OneCornerFlip"), 100.0f, 135.0f, 14.0f, 11.0f,
+				/*bLockAuthoredNormals=*/true, /*bInvertOneCornerNormal=*/true, /*bInvertInteriorRings=*/false);
+			AActor* FlipHost = World->SpawnActor<AActor>();
+			USkeletalMeshComponent* FlipComp = NewObject<USkeletalMeshComponent>(FlipHost, TEXT("OneFlipComp"));
+			FlipComp->SetSkeletalMesh(OneFlipMesh.Get());
+			FlipHost->SetRootComponent(FlipComp);
+			FlipComp->RegisterComponent();
+
+			const FVector FrontFocus(0.0, 11.0, 118.0);
+			const FVector SteepUnderNormal = FVector(0.0, 0.34, -0.94).GetSafeNormal();
+			const FADOMeshValidationStamp SteepStamp = Sub->RunMeshDataOptics(
+				FlipComp, FrontFocus, SteepUnderNormal, 16.0f, TEXT(""), FVector::ZeroVector, FRotator::ZeroRotator, 35.0f, nullptr, 128);
+			TestTrue(FString::Printf(TEXT("Case 1b: 1-corner 180-deg normal flip detected (GpuInvertedVertexNormalCount=%d)"), SteepStamp.GpuInvertedVertexNormalCount),
+				SteepStamp.GpuInvertedVertexNormalCount >= 1);
+
+			const FADOFourAngleMeshReport FourRep = Sub->RunMeshFourAngleDataOptics(
+				FlipComp, FrontFocus, FVector(0.0, 1.0, 0.0), 16.0f, TEXT(""), TEXT(""), 35.0f, nullptr, 128);
+			TestFalse(FString::Printf(TEXT("Case 1b: RunMeshFourAngleDataOptics fails on 1-corner inverted normal (%s)"), *FourRep.SummaryLog), FourRep.bPassed);
+			TestEqual(TEXT("Case 1b: FailureCode == MESH_INVERTED_OR_STALE_SHADING_NORMALS"),
+				FourRep.FailureCode, FString(TEXT("MESH_INVERTED_OR_STALE_SHADING_NORMALS")));
+			TestTrue(TEXT("Case 1b: WorstInvertedVertexNormalCount >= 1"), FourRep.WorstInvertedVertexNormalCount >= 1);
+
+			// 1c: Localized 8x8 bilateral shading-normal asymmetry patch on geometrically symmetric slab
+			TStrongObjectPtr<UStaticMesh> PatchSlab(NewObject<UStaticMesh>(
+				GetTransientPackage(),
+				MakeUniqueObjectName(GetTransientPackage(), UStaticMesh::StaticClass(), TEXT("ADO_W1_LocalizedNormPatchSlab")),
+				RF_Transient));
+			PatchSlab->SetNumSourceModels(1);
+			PatchSlab->GetSourceModel(0).BuildSettings.bRecomputeNormals = false;
+			PatchSlab->GetSourceModel(0).BuildSettings.bRecomputeTangents = true;
+			PatchSlab->GetStaticMaterials().Add(FStaticMaterial(CleanSingleSidedMat.Get(), TEXT("Mat")));
+			{
+				FMeshDescription* MD = PatchSlab->CreateMeshDescription(0);
+				FStaticMeshAttributes SMA(*MD);
+				SMA.Register();
+				const FPolygonGroupID PG = MD->CreatePolygonGroup();
+				SMA.GetPolygonGroupMaterialSlotNames()[PG] = TEXT("Mat");
+				auto VPos = MD->GetVertexPositions();
+				auto INorm = SMA.GetVertexInstanceNormals();
+				auto IUV = SMA.GetVertexInstanceUVs();
+				IUV.SetNumChannels(1);
+				constexpr int32 NX = 24, NZ = 24;
+				TArray<FVertexID> Grid;
+				TArray<FVector3f> GridN;
+				Grid.SetNum((NX + 1) * (NZ + 1));
+				GridN.SetNum((NX + 1) * (NZ + 1));
+				for (int32 iz = 0; iz <= NZ; ++iz)
+				{
+					const float Z = FMath::Lerp(90.0f, 150.0f, static_cast<float>(iz) / NZ);
+					for (int32 ix = 0; ix <= NX; ++ix)
+					{
+						const float X = FMath::Lerp(-20.0f, 20.0f, static_cast<float>(ix) / NX);
+						const FVertexID V = MD->CreateVertex();
+						VPos[V] = FVector3f(X, 10.0f, Z);
+						Grid[iz * (NX + 1) + ix] = V;
+						const bool bInBadLeftPatch = (X >= 4.0f && X <= 13.0f && Z >= 112.0f && Z <= 126.0f);
+						GridN[iz * (NX + 1) + ix] = bInBadLeftPatch
+							? FVector3f(0.76f, 0.65f, 0.0f).GetSafeNormal()
+							: FVector3f(0.0f, 1.0f, 0.0f);
+					}
+				}
+				for (int32 iz = 0; iz < NZ; ++iz)
+				{
+					for (int32 ix = 0; ix < NX; ++ix)
+					{
+						const int32 A = iz * (NX + 1) + ix;
+						const int32 B = iz * (NX + 1) + (ix + 1);
+						const int32 C = (iz + 1) * (NX + 1) + (ix + 1);
+						const int32 D = (iz + 1) * (NX + 1) + ix;
+						auto Mk = [&](int32 Idx, const FVector2f& UV)
+						{
+							const FVertexInstanceID I = MD->CreateVertexInstance(Grid[Idx]);
+							INorm[I] = GridN[Idx];
+							IUV.Set(I, 0, UV);
+							return I;
+						};
+						// UE5 left-handed front-facing +Y normal: Cross(C-A, B-A) = (0, +dX*dZ, 0) -> (A, B, C) and (A, C, D)
+						MD->CreateTriangle(PG, { Mk(A, FVector2f(0, 0)), Mk(B, FVector2f(1, 0)), Mk(C, FVector2f(1, 1)) });
+						MD->CreateTriangle(PG, { Mk(A, FVector2f(0, 0)), Mk(C, FVector2f(1, 1)), Mk(D, FVector2f(0, 1)) });
+					}
+				}
+				PatchSlab->CommitMeshDescription(0);
+				PatchSlab->Build(true);
+			}
+			AActor* SlabActor = World->SpawnActor<AActor>();
+			UStaticMeshComponent* SlabComp = NewObject<UStaticMeshComponent>(SlabActor, TEXT("LocalizedNormPatchComp"));
+			SlabComp->SetStaticMesh(PatchSlab.Get());
+			SlabComp->SetMaterial(0, CleanSingleSidedMat.Get());
+			SlabActor->SetRootComponent(SlabComp);
+			SlabComp->RegisterComponent();
+
+			const FADOContourAndSymmetryReport SymRep = Sub->RunContourAndSymmetryDataOptics(SlabActor, 256);
+			TestTrue(FString::Printf(TEXT("Case 1c: Slab geometry is depth-symmetric (P95=%.2f mm)"), SymRep.BilateralDepthAsymmetryP95Mm),
+				SymRep.BilateralDepthAsymmetryP95Mm <= 1.5f);
+			TestTrue(FString::Printf(TEXT("Case 1c: Localized 8x8 patch normal asymmetry > 18 deg (actual=%.1f deg, globalMean=%.1f deg)"),
+				SymRep.MaxLocalizedNormalAsymmetryPatchDeg, SymRep.BilateralNormalAsymmetryMeanDeg),
+				SymRep.MaxLocalizedNormalAsymmetryPatchDeg > 18.0f && SymRep.BilateralNormalAsymmetryMeanDeg < 15.0f);
+			TestFalse(TEXT("Case 1c: bPass1VisualSanityClean == false on localized normal asymmetry patch"), SymRep.bPass1VisualSanityClean);
+			bool bFoundNormPatchCode = false;
+			for (const FString& Anom : SymRep.DetectedSanityAnomalies)
+			{
+				if (Anom.Contains(TEXT("LOCALIZED_SHADING_NORMAL_ASYMMETRY")))
+				{
+					bFoundNormPatchCode = true;
+					break;
+				}
+			}
+			TestTrue(TEXT("Case 1c: DetectedSanityAnomalies contains LOCALIZED_SHADING_NORMAL_ASYMMETRY"), bFoundNormPatchCode);
+
+			// 1d: SeamDiff global winding consensus heals stale/inverted pre-morph interior normals without wiping custom authored Face normals,
+			//     AND rebuilds attached UGroomBindingAsset targeting FaceMesh!
+			TStrongObjectPtr<USkeletalMesh> StaleBodyMesh = BuildCylinderSkelMesh(
+				TEXT("ADO_W1_StaleBody"), 95.0f, 135.0f, 13.0f, 10.5f,
+				/*bLockAuthoredNormals=*/true, /*bInvertOneCornerNormal=*/false, /*bInvertInteriorRings=*/true);
+			TStrongObjectPtr<USkeletalMesh> CleanFaceMesh = BuildCylinderSkelMesh(
+				TEXT("ADO_W1_CleanFace"), 135.0f, 155.0f, 13.0f, 10.5f,
+				/*bLockAuthoredNormals=*/true, /*bInvertOneCornerNormal=*/false, /*bInvertInteriorRings=*/false);
+			// Author a distinctive custom upward-tilted top-ring normal on CleanFaceMesh (bRecomputeNormals == false) that must survive AutoFixModularCharacterSeams!
+			FVertexInstanceID TopCustomInstID(INDEX_NONE);
+			FVector3f ExpectedTopCustomNormal = FVector3f::ZeroVector;
+			if (FMeshDescription* FaceEditMD = CleanFaceMesh->GetMeshDescription(0))
+			{
+				auto PosA = FaceEditMD->GetVertexPositions();
+				auto NormA = FaceEditMD->VertexInstanceAttributes().GetAttributesRef<FVector3f>(MeshAttribute::VertexInstance::Normal);
+				for (const FVertexInstanceID IID : FaceEditMD->VertexInstances().GetElementIDs())
+				{
+					const FVector3f P = PosA[FaceEditMD->GetVertexInstanceVertex(IID)];
+					if (P.Z >= 154.5f && P.Y > 9.0f)
+					{
+						ExpectedTopCustomNormal = FVector3f(0.15f, 0.72f, 0.68f).GetSafeNormal();
+						NormA[IID] = ExpectedTopCustomNormal;
+						TopCustomInstID = IID;
+						break;
+					}
+				}
+				CleanFaceMesh->CommitMeshDescription(0);
+				CleanFaceMesh->Build();
+				FAssetCompilingManager::Get().FinishAllCompilation();
+			}
+
+			AActor* ModActor = World->SpawnActor<AActor>();
+			USkeletalMeshComponent* ModBodyComp = NewObject<USkeletalMeshComponent>(ModActor, TEXT("ModBodyComp"));
+			ModBodyComp->SetSkeletalMesh(StaleBodyMesh.Get());
+			ModActor->SetRootComponent(ModBodyComp);
+			ModBodyComp->RegisterComponent();
+			USkeletalMeshComponent* ModFaceComp = NewObject<USkeletalMeshComponent>(ModActor, TEXT("ModFaceComp"));
+			ModFaceComp->SetSkeletalMesh(CleanFaceMesh.Get());
+			ModFaceComp->SetupAttachment(ModBodyComp);
+			ModFaceComp->RegisterComponent();
+
+			UClass* ModGroomCompClass = FindObject<UClass>(nullptr, TEXT("/Script/HairStrandsCore.GroomComponent"));
+			UClass* ModGroomBindingClass = FindObject<UClass>(nullptr, TEXT("/Script/HairStrandsCore.GroomBindingAsset"));
+			TStrongObjectPtr<UObject> AttachedBinding;
+			if (ModGroomCompClass && ModGroomBindingClass)
+			{
+				AttachedBinding.Reset(NewObject<UObject>(
+					GetTransientPackage(), ModGroomBindingClass,
+					MakeUniqueObjectName(GetTransientPackage(), ModGroomBindingClass, TEXT("ADO_W1_FaceAttachedBinding")),
+					RF_Transient));
+				if (const FObjectPropertyBase* TgtP = CastField<FObjectPropertyBase>(ModGroomBindingClass->FindPropertyByName(TEXT("TargetSkeletalMesh"))))
+				{
+					TgtP->SetObjectPropertyValue_InContainer(AttachedBinding.Get(), CleanFaceMesh.Get());
+				}
+				UPrimitiveComponent* AttachedGroomComp = NewObject<UPrimitiveComponent>(ModActor, ModGroomCompClass, TEXT("AttachedFaceGroom"));
+				if (const FObjectPropertyBase* BindP = CastField<FObjectPropertyBase>(ModGroomCompClass->FindPropertyByName(TEXT("BindingAsset"))))
+				{
+					BindP->SetObjectPropertyValue_InContainer(AttachedGroomComp, AttachedBinding.Get());
+				}
+				AttachedGroomComp->SetupAttachment(ModFaceComp);
+				AttachedGroomComp->RegisterComponent();
+			}
+
+			const FADOFourAngleMeshReport BeforeBody4 = Sub->RunMeshFourAngleDataOptics(
+				ModBodyComp, FVector(0.0, 10.5, 110.0), FVector(0.0, 1.0, 0.0), 9.5f, TEXT(""), TEXT(""), 35.0f, nullptr, 128);
+			TestTrue(TEXT("Case 1d: Pre-fix BodyMesh has inverted interior normals"), BeforeBody4.WorstInvertedVertexNormalCount > 0);
+
+			const FADOModularSeamFixReport SeamFix = Sub->AutoFixModularCharacterSeams(ModBodyComp, ModFaceComp);
+			TestTrue(FString::Printf(TEXT("Case 1d: AutoFixModularCharacterSeams succeeds (%s)"), *SeamFix.SummaryLog), SeamFix.bSuccess);
+			if (AttachedBinding.IsValid())
+			{
+				TestEqual(TEXT("Case 1d: AutoFixModularCharacterSeams detects and rebuilds attached UGroomBindingAsset"),
+					SeamFix.RebuiltGroomBindingCount, 1);
+			}
+			if (TopCustomInstID.GetValue() != INDEX_NONE)
+			{
+				if (const FMeshDescription* PostFaceMD = CleanFaceMesh->GetMeshDescription(0))
+				{
+					const auto PostNormA = PostFaceMD->VertexInstanceAttributes().GetAttributesRef<FVector3f>(MeshAttribute::VertexInstance::Normal);
+					if (PostNormA.IsValid() && PostFaceMD->IsVertexInstanceValid(TopCustomInstID))
+					{
+						TestTrue(TEXT("Case 1d: Custom non-inverted authored FaceMesh top-ring normal preserved untouched"),
+							FVector3f::DotProduct(PostNormA[TopCustomInstID].GetSafeNormal(), ExpectedTopCustomNormal) > 0.99f);
+					}
+				}
+			}
+
+			const FADOFourAngleMeshReport AfterBody4 = Sub->RunMeshFourAngleDataOptics(
+				ModBodyComp, FVector(0.0, 10.5, 110.0), FVector(0.0, 1.0, 0.0), 9.5f, TEXT(""), TEXT(""), 35.0f, nullptr, 128);
+			TestEqual(FString::Printf(TEXT("Case 1d: Post-fix BodyMesh interior normals rebuilt smoothly (WorstInverted=%d; %s)"),
+				AfterBody4.WorstInvertedVertexNormalCount, *AfterBody4.SummaryLog),
+				AfterBody4.WorstInvertedVertexNormalCount, 0);
+		}
+	}
+
+	// -------------------------------------------------------------------------
+	// Case 2 (Item #2): Groom SampleCount == 0 && GlobalInterpolation RDG crash guard
+	//                   across Groom, SceneHazards, and Path 2 AutoFix (incl. !bVisible LODs)
+	// -------------------------------------------------------------------------
+	if (UClass* GroomCompClass = FindObject<UClass>(nullptr, TEXT("/Script/HairStrandsCore.GroomComponent")))
+	{
+		UClass* GroomAssetClass = FindObject<UClass>(nullptr, TEXT("/Script/HairStrandsCore.GroomAsset"));
+		UClass* GroomBindingClass = FindObject<UClass>(nullptr, TEXT("/Script/HairStrandsCore.GroomBindingAsset"));
+		if (GroomAssetClass && GroomBindingClass)
+		{
+			TStrongObjectPtr<USkeletalMesh> HeadMesh = BuildCylinderSkelMesh(
+				TEXT("ADO_W1_GroomHead"), 135.0f, 155.0f, 10.0f, 10.0f, false, false, false);
+			TStrongObjectPtr<UObject> GroomAssetObj(NewObject<UObject>(
+				GetTransientPackage(), GroomAssetClass,
+				MakeUniqueObjectName(GetTransientPackage(), GroomAssetClass, TEXT("ADO_W1_ZeroRbfGroomAsset")),
+				RF_Transient));
+			TStrongObjectPtr<UObject> BindingObj(NewObject<UObject>(
+				GetTransientPackage(), GroomBindingClass,
+				MakeUniqueObjectName(GetTransientPackage(), GroomBindingClass, TEXT("ADO_W1_ZeroRbfBinding")),
+				RF_Transient));
+
+			// Configure UGroomAsset: EnableGlobalInterpolation = true, 1 HairGroupsInterpolation entry, 1 HairGroupsLOD entry with 2 LODs (LOD1 !bVisible)
+			if (FBoolProperty* GlobProp = FindFProperty<FBoolProperty>(GroomAssetClass, TEXT("EnableGlobalInterpolation")))
+			{
+				GlobProp->SetPropertyValue_InContainer(GroomAssetObj.Get(), true);
+			}
+			if (const FArrayProperty* InterpArr = CastField<FArrayProperty>(GroomAssetClass->FindPropertyByName(TEXT("HairGroupsInterpolation"))))
+			{
+				FScriptArrayHelper Helper(InterpArr, InterpArr->ContainerPtrToValuePtr<void>(GroomAssetObj.Get()));
+				Helper.AddValue();
+			}
+			if (const FArrayProperty* LodGroupsProp = CastField<FArrayProperty>(GroomAssetClass->FindPropertyByName(TEXT("HairGroupsLOD"))))
+			{
+				const FStructProperty* LodGroupStruct = CastField<FStructProperty>(LodGroupsProp->Inner);
+				const FArrayProperty* LodsArrProp = (LodGroupStruct && LodGroupStruct->Struct)
+					? CastField<FArrayProperty>(LodGroupStruct->Struct->FindPropertyByName(TEXT("LODs")))
+					: nullptr;
+				const FStructProperty* LodStruct = LodsArrProp ? CastField<FStructProperty>(LodsArrProp->Inner) : nullptr;
+				const FBoolProperty* VisProp = (LodStruct && LodStruct->Struct)
+					? CastField<FBoolProperty>(LodStruct->Struct->FindPropertyByName(TEXT("bVisible")))
+					: nullptr;
+				FScriptArrayHelper GroupHelper(LodGroupsProp, LodGroupsProp->ContainerPtrToValuePtr<void>(GroomAssetObj.Get()));
+				const int32 GIdx = GroupHelper.AddValue();
+				if (LodsArrProp)
+				{
+					FScriptArrayHelper LodsHelper(LodsArrProp, LodsArrProp->ContainerPtrToValuePtr<void>(GroupHelper.GetRawPtr(GIdx)));
+					const int32 L0 = LodsHelper.AddValue();
+					const int32 L1 = LodsHelper.AddValue();
+					if (VisProp)
+					{
+						VisProp->SetPropertyValue_InContainer(LodsHelper.GetRawPtr(L0), true);
+						VisProp->SetPropertyValue_InContainer(LodsHelper.GetRawPtr(L1), false); // !bVisible LOD must still be audited & fixed!
+					}
+				}
+			}
+
+			// Configure UGroomBindingAsset: GroomBindingType = EGroomBindingMeshType::SkeletalMesh (0), Groom = GroomAssetObj, TargetSkeletalMesh = HeadMesh, NumInterpolationPoints = 0
+			if (const FProperty* TypeProp = GroomBindingClass->FindPropertyByName(TEXT("GroomBindingType")))
+			{
+				if (const FEnumProperty* EnumP = CastField<FEnumProperty>(TypeProp))
+				{
+					EnumP->GetUnderlyingProperty()->SetIntPropertyValue(EnumP->ContainerPtrToValuePtr<void>(BindingObj.Get()), static_cast<int64>(0));
+				}
+				else if (const FByteProperty* ByteP = CastField<FByteProperty>(TypeProp))
+				{
+					ByteP->SetPropertyValue_InContainer(BindingObj.Get(), 0);
+				}
+			}
+			if (const FObjectPropertyBase* GroomObjProp = CastField<FObjectPropertyBase>(GroomBindingClass->FindPropertyByName(TEXT("Groom"))))
+			{
+				GroomObjProp->SetObjectPropertyValue_InContainer(BindingObj.Get(), GroomAssetObj.Get());
+			}
+			if (const FObjectPropertyBase* TargetSkelProp = CastField<FObjectPropertyBase>(GroomBindingClass->FindPropertyByName(TEXT("TargetSkeletalMesh"))))
+			{
+				TargetSkelProp->SetObjectPropertyValue_InContainer(BindingObj.Get(), HeadMesh.Get());
+			}
+			if (const FIntProperty* NumPtsProp = FindFProperty<FIntProperty>(GroomBindingClass, TEXT("NumInterpolationPoints")))
+			{
+				NumPtsProp->SetPropertyValue_InContainer(BindingObj.Get(), 0);
+			}
+
+			FPreviewScene::ConstructionValues GroomCV;
+			GroomCV.SetTransactional(false);
+			GroomCV.SetCreatePhysicsScene(false);
+			FPreviewScene GroomScene(GroomCV);
+			UWorld* GroomWorld = GroomScene.GetWorld();
+			if (TestNotNull(TEXT("Case 2 Groom preview world valid"), GroomWorld))
+			{
+				AActor* GroomHost = GroomWorld->SpawnActor<AActor>();
+				USkeletalMeshComponent* HeadComp = NewObject<USkeletalMeshComponent>(GroomHost, TEXT("HeadComp"));
+				HeadComp->SetSkeletalMesh(HeadMesh.Get());
+				GroomHost->SetRootComponent(HeadComp);
+				HeadComp->RegisterComponent();
+
+				UPrimitiveComponent* GroomComp = NewObject<UPrimitiveComponent>(GroomHost, GroomCompClass, TEXT("ZeroRbfGroomComp"));
+				if (const FObjectPropertyBase* CompGroomProp = CastField<FObjectPropertyBase>(GroomCompClass->FindPropertyByName(TEXT("GroomAsset"))))
+				{
+					CompGroomProp->SetObjectPropertyValue_InContainer(GroomComp, GroomAssetObj.Get());
+				}
+				if (const FObjectPropertyBase* CompBindProp = CastField<FObjectPropertyBase>(GroomCompClass->FindPropertyByName(TEXT("BindingAsset"))))
+				{
+					CompBindProp->SetObjectPropertyValue_InContainer(GroomComp, BindingObj.Get());
+				}
+				GroomComp->SetupAttachment(HeadComp);
+				GroomHost->AddInstanceComponent(GroomComp);
+				// Do NOT register GroomComp with D3D12 scene proxy while zero-RBF GlobalInterpolation is active (that's the exact UE 5.9 RDG crash hazard!)
+
+				const FADOLumenLightingHazardsReport SceneHaz = Sub->AuditLumenAndRayTracingSceneHazards(GroomHost);
+				TestEqual(FString::Printf(TEXT("Case 2: SceneHazards detects GroomZeroRbfGlobalInterpCrashComponentCount == 1 (%s)"), *SceneHaz.SummaryLog),
+					SceneHaz.GroomZeroRbfGlobalInterpCrashComponentCount, 1);
+				TestTrue(TEXT("Case 2: SceneHazards emits GROOM_GLOBAL_INTERP_ZERO_RBF_RDG_CRASH_HAZARD"),
+					SceneHaz.FailureCodes.Contains(TEXT("GROOM_GLOBAL_INTERP_ZERO_RBF_RDG_CRASH_HAZARD")));
+
+				if (ADO_NS::IsGroomBackendAvailable())
+				{
+					const FString GroomStripPath = FPaths::Combine(TempDir, TEXT("zero_rbf_groom.png"));
+					const FADOGroomValidationReport GroomRep = Sub->InspectGroomDataOptics(GroomComp, nullptr, 128, GroomStripPath);
+					TestFalse(FString::Printf(TEXT("Case 2: InspectGroomDataOptics fails closed without crashing D3D12 RDG (%s)"), *GroomRep.SummaryLog),
+						GroomRep.bPassed);
+					TestTrue(TEXT("Case 2: InspectGroomDataOptics emits GROOM_GLOBAL_INTERP_ZERO_RBF_RDG_CRASH_HAZARD"),
+						GroomRep.FailureCodes.Contains(TEXT("GROOM_GLOBAL_INTERP_ZERO_RBF_RDG_CRASH_HAZARD")));
+
+					const FADOGroomBindingAuditReport BindRep = Sub->AuditGroomCardBindingAndRbfHealth(GroomComp, 4.0f, 0.5f, GroomStripPath, 128);
+					TestFalse(TEXT("Case 2: AuditGroomCardBindingAndRbfHealth fails closed on zero-RBF hazard"), BindRep.bPassed);
+					TestTrue(TEXT("Case 2: AuditGroomCardBindingAndRbfHealth emits GROOM_GLOBAL_INTERP_ZERO_RBF_RDG_CRASH_HAZARD"),
+						BindRep.FailureCodes.Contains(TEXT("GROOM_GLOBAL_INTERP_ZERO_RBF_RDG_CRASH_HAZARD")));
+
+					// Path 2 AutoFix must clear GlobalInterpolation across ALL LODs (including LOD1 !bVisible)
+					const FADOGroomBindingAutoFixReport FixGroom = Sub->AutoFixMetaHumanMediumGroomCardBinding(GroomComp, false, true, false, false);
+					TestTrue(FString::Printf(TEXT("Case 2: Path 2 AutoFix succeeds (%s)"), *FixGroom.SummaryLog),
+						FixGroom.bSuccess && FixGroom.bDisabledGlobalInterpFallback);
+
+					const FADOLumenLightingHazardsReport AfterHaz = Sub->AuditLumenAndRayTracingSceneHazards(GroomHost);
+					TestEqual(FString::Printf(TEXT("Case 2: After Path 2 AutoFix, GroomZeroRbfGlobalInterpCrashComponentCount == 0 (%s)"), *AfterHaz.SummaryLog),
+						AfterHaz.GroomZeroRbfGlobalInterpCrashComponentCount, 0);
+				}
+			}
+		}
+	}
+
+	// -------------------------------------------------------------------------
+	// Case 3 & 5 (Items #3 & #5): Bound cloth helper for RunClothSettleDeltaOptics
+	//   non-destructive preservation + FMeshToMeshVertData caustic/normal/pin/leak audits
+	// -------------------------------------------------------------------------
+	{
+		auto BuildBoundClothSkelMesh = [&](const FString& Name) -> TStrongObjectPtr<USkeletalMesh>
+		{
+			TStrongObjectPtr<USkeletalMesh> Mesh = BuildCylinderSkelMesh(Name, 80.0f, 134.0f, 15.0f, 12.0f, false, false, false);
+			UClothingAssetCommon* Cloth = NewObject<UClothingAssetCommon>(
+				Mesh.Get(),
+				MakeUniqueObjectName(Mesh.Get(), UClothingAssetCommon::StaticClass(), FName(*(Name + TEXT("_Cloth")))),
+				RF_Transient);
+			if (FStructProperty* GuidProp = FindFProperty<FStructProperty>(Cloth->GetClass(), TEXT("AssetGuid")))
+			{
+				const FGuid NewGuid = FGuid::NewGuid();
+				GuidProp->CopyCompleteValue_InContainer(Cloth, &NewGuid);
+			}
+			Cloth->UsedBoneNames = { FName(TEXT("clavicle_l")), FName(TEXT("spine_03")), FName(TEXT("pelvis")) };
+			Cloth->UsedBoneIndices = { 5, 2, 1 };
+
+			FClothLODDataCommon& LodData = Cloth->LodData.AddDefaulted_GetRef();
+			FClothPhysicalMeshData& Phys = LodData.PhysicalMeshData;
+			constexpr int32 SRings = 10, SSegs = 20;
+			TArray<float> MaxDistVals;
+			for (int32 r = 0; r <= SRings; ++r)
+			{
+				const float T = static_cast<float>(r) / static_cast<float>(SRings);
+				const float Z = FMath::Lerp(80.0f, 134.0f, T);
+				const bool bPinned = (r == SRings);
+				FClothVertBoneData BD;
+				BD.NumInfluences = 1;
+				BD.BoneIndices[0] = bPinned ? 0 : ((Z >= 108.0f) ? 1 : 2);
+				BD.BoneWeights[0] = 1.0f;
+				for (int32 s = 0; s < SSegs; ++s)
+				{
+					const float Ang = (2.0f * PI * static_cast<float>(s)) / static_cast<float>(SSegs);
+					const float CosA = FMath::Cos(Ang), SinA = FMath::Sin(Ang);
+					Phys.Vertices.Add(FVector3f(15.0f * CosA, 12.0f * SinA, Z));
+					Phys.Normals.Add(FVector3f(CosA, SinA, 0.0f).GetSafeNormal());
+					Phys.BoneData.Add(BD);
+					MaxDistVals.Add(bPinned ? 0.0f : 25.0f);
+				}
+			}
+			for (int32 r = 0; r < SRings; ++r)
+			{
+				for (int32 s = 0; s < SSegs; ++s)
+				{
+					const int32 ns = (s + 1) % SSegs;
+					const uint32 A = static_cast<uint32>(r * SSegs + s), B = static_cast<uint32>(r * SSegs + ns);
+					const uint32 C = static_cast<uint32>((r + 1) * SSegs + ns), D = static_cast<uint32>((r + 1) * SSegs + s);
+					Phys.Indices.Add(A); Phys.Indices.Add(C); Phys.Indices.Add(B);
+					Phys.Indices.Add(A); Phys.Indices.Add(D); Phys.Indices.Add(C);
+				}
+			}
+			Phys.AddWeightMap(EWeightMapTargetCommon::MaxDistance).Values = MoveTemp(MaxDistVals);
+			Mesh->AddClothingAsset(Cloth);
+			{
+				FScopedSkeletalMeshPostEditChange ScopedPostEdit(Mesh.Get());
+				const bool bBound = Cloth->BindToSkeletalMesh(Mesh.Get(), 0, 0, 0);
+				TestTrue(FString::Printf(TEXT("%s: BindToSkeletalMesh succeeded"), *Name), bBound);
+				if (bBound && Mesh->GetImportedModel() && Mesh->GetImportedModel()->LODModels.Num() > 0 &&
+					Mesh->GetImportedModel()->LODModels[0].Sections.Num() > 0)
+				{
+					FSkeletalMeshLODModel& Lod0 = Mesh->GetImportedModel()->LODModels[0];
+					const FSkelMeshSection& Sec0 = Lod0.Sections[0];
+					FSkelMeshSourceSectionUserData& UserData = Lod0.UserSectionsData.FindOrAdd(Sec0.OriginalDataSectionIndex);
+					UserData.CorrespondClothAssetIndex = Sec0.CorrespondClothAssetIndex;
+					UserData.ClothingData = Sec0.ClothingData;
+				}
+			}
+			FAssetCompilingManager::Get().FinishAllCompilation();
+			return Mesh;
+		};
+
+		// Case 3: RunClothSettleDeltaOptics preserves active cloth sim state on exit
+		{
+			FPreviewScene::ConstructionValues CV;
+			CV.SetTransactional(false);
+			CV.SetCreatePhysicsScene(true);
+			FPreviewScene Scene(CV);
+			UWorld* World = Scene.GetWorld();
+			if (TestNotNull(TEXT("Case 3 cloth settle world valid"), World))
+			{
+				TStrongObjectPtr<USkeletalMesh> BodyMesh = BuildCylinderSkelMesh(TEXT("ADO_W1_SettleBody"), 70.0f, 140.0f, 14.0f, 11.0f, false, false, false);
+				TStrongObjectPtr<USkeletalMesh> ClothMesh = BuildBoundClothSkelMesh(TEXT("ADO_W1_SettleCloth"));
+				AActor* Host = World->SpawnActor<AActor>();
+				USkeletalMeshComponent* BodyComp = NewObject<USkeletalMeshComponent>(Host, TEXT("SettleBodyComp"));
+				BodyComp->SetSkeletalMesh(BodyMesh.Get());
+				Host->SetRootComponent(BodyComp);
+				BodyComp->RegisterComponent();
+
+				USkeletalMeshComponent* ClothComp = NewObject<USkeletalMeshComponent>(Host, TEXT("SettleClothComp"));
+				ClothComp->SetSkeletalMesh(ClothMesh.Get());
+				ClothComp->SetupAttachment(BodyComp);
+				ClothComp->bDisableClothSimulation = false;
+				ClothComp->SetUpdateClothInEditor(true);
+				ClothComp->RegisterComponent();
+				ClothComp->RecreateClothingActors();
+
+				const FADOClothSettleDeltaReport SettleRep = Sub->RunClothSettleDeltaOptics(BodyComp, ClothComp, 6, 0.0166667f);
+				TestFalse(FString::Printf(TEXT("Case 3: Already-active ClothComp retains bDisableClothSimulation == false after RunClothSettleDeltaOptics (%s)"),
+					*SettleRep.SummaryLog), ClothComp->bDisableClothSimulation);
+			}
+		}
+
+		// Case 5a: Caustic FMeshToMeshVertData barycentrics (+145, -98, -46) -> CLOTH_CAUSTIC_MESH_TO_MESH_BARYCENTRICS
+		{
+			TStrongObjectPtr<USkeletalMesh> CausticMesh = BuildBoundClothSkelMesh(TEXT("ADO_W1_CausticCloth"));
+			if (FSkeletalMeshRenderData* RD = CausticMesh->GetResourceForRendering();
+				RD && RD->LODRenderData.Num() > 0 && RD->LODRenderData[0].RenderSections.Num() > 0 &&
+				RD->LODRenderData[0].RenderSections[0].ClothMappingDataLODs.Num() > 0 &&
+				RD->LODRenderData[0].RenderSections[0].ClothMappingDataLODs[0].Num() > 0)
+			{
+				RD->LODRenderData[0].RenderSections[0].ClothMappingDataLODs[0][0].PositionBaryCoordsAndDist = FVector4f(145.0f, -98.0f, -46.0f, 0.0f);
+			}
+			const FADOClothSolverOpticsReport CausticRep = Sub->AuditClothSolverAndSubClothSlip(CausticMesh.Get());
+			TestFalse(TEXT("Case 5a: Caustic FMeshToMeshVertData fails audit"), CausticRep.bPassed);
+			TestTrue(TEXT("Case 5a: CausticMappingVertexCount >= 1"), CausticRep.CausticMappingVertexCount >= 1);
+			TestTrue(TEXT("Case 5a: Emits CLOTH_CAUSTIC_MESH_TO_MESH_BARYCENTRICS"),
+				CausticRep.FailureCodes.Contains(TEXT("CLOTH_CAUSTIC_MESH_TO_MESH_BARYCENTRICS")));
+		}
+
+		// Case 5b: Inverted +OutwardSimTriN NormalBaryCoordsAndDist & isolated 0xFFFF static pin
+		{
+			TStrongObjectPtr<USkeletalMesh> InvNormMesh = BuildBoundClothSkelMesh(TEXT("ADO_W1_InvNormAndPinCloth"));
+			if (FSkeletalMeshRenderData* RD = InvNormMesh->GetResourceForRendering();
+				RD && RD->LODRenderData.Num() > 0 && RD->LODRenderData[0].RenderSections.Num() > 0 &&
+				RD->LODRenderData[0].RenderSections[0].ClothMappingDataLODs.Num() > 0)
+			{
+				TArray<FMeshToMeshVertData>& Map0 = RD->LODRenderData[0].RenderSections[0].ClothMappingDataLODs[0];
+				// Invert normal offset sign (+0.55f in UE 5.9's -SimTriN basis evaluates along -OutwardSimTriN -> 180-deg normal flip!)
+				for (int32 i = 0; i < FMath::Min(Map0.Num(), 64); ++i)
+				{
+					Map0[i].PositionBaryCoordsAndDist.W = 0.0f;
+					Map0[i].NormalBaryCoordsAndDist = FVector4f(
+						Map0[i].PositionBaryCoordsAndDist.X,
+						Map0[i].PositionBaryCoordsAndDist.Y,
+						Map0[i].PositionBaryCoordsAndDist.Z,
+						+0.55f);
+				}
+				// Isolate 1 interior dynamic vertex (middle ring) with 0xFFFF static pin sentinel
+				const int32 MidVert = Map0.Num() / 2;
+				if (Map0.IsValidIndex(MidVert))
+				{
+					Map0[MidVert].SourceMeshVertIndices[3] = 0xFFFF;
+				}
+			}
+			const FADOClothSolverOpticsReport MapRep = Sub->AuditClothSolverAndSubClothSlip(InvNormMesh.Get());
+			TestFalse(FString::Printf(TEXT("Case 5b: Inverted mapping normal + isolated 0xFFFF pin fails (%s)"), *MapRep.SummaryLog), MapRep.bPassed);
+			TestTrue(TEXT("Case 5b: InvertedMappingNormalVertexCount >= 16"), MapRep.InvertedMappingNormalVertexCount >= 16);
+			TestTrue(TEXT("Case 5b: Emits CLOTH_MAPPING_INVERTED_SIM_NORMAL_SIGN"),
+				MapRep.FailureCodes.Contains(TEXT("CLOTH_MAPPING_INVERTED_SIM_NORMAL_SIGN")));
+			TestTrue(TEXT("Case 5b: IsolatedStaticPinVertexCount >= 1"), MapRep.IsolatedStaticPinVertexCount >= 1);
+			TestTrue(TEXT("Case 5b: Emits CLOTH_MAPPING_ISOLATED_STATIC_PIN_PUCKER"),
+				MapRep.FailureCodes.Contains(TEXT("CLOTH_MAPPING_ISOLATED_STATIC_PIN_PUCKER")));
+
+			// Case 5c: Hidden cloth component still simulating -> CLOTH_HIDDEN_COMPONENT_SIMULATING_LEAK
+			FPreviewScene::ConstructionValues CV;
+			CV.SetTransactional(false);
+			CV.SetCreatePhysicsScene(false);
+			FPreviewScene Scene(CV);
+			if (UWorld* World = Scene.GetWorld())
+			{
+				TStrongObjectPtr<USkeletalMesh> HiddenClothMesh = BuildBoundClothSkelMesh(TEXT("ADO_W1_HiddenSimLeakCloth"));
+				AActor* HiddenHost = World->SpawnActor<AActor>();
+				USkeletalMeshComponent* HiddenClothComp = NewObject<USkeletalMeshComponent>(HiddenHost, TEXT("HiddenSimClothComp"));
+				HiddenClothComp->SetSkeletalMesh(HiddenClothMesh.Get());
+				HiddenClothComp->SetVisibility(false);
+				HiddenClothComp->SetHiddenInGame(true);
+				HiddenClothComp->bDisableClothSimulation = false;
+				HiddenHost->SetRootComponent(HiddenClothComp);
+				HiddenClothComp->RegisterComponent();
+
+				const FADOClothSolverOpticsReport LeakRep = Sub->AuditClothSolverAndSubClothSlip(HiddenClothComp);
+				TestTrue(FString::Printf(TEXT("Case 5c: Hidden unsuspended cloth component flags bHiddenComponentSimulatingLeak (%s)"), *LeakRep.SummaryLog),
+					LeakRep.bHiddenComponentSimulatingLeak);
+				TestTrue(TEXT("Case 5c: Emits CLOTH_HIDDEN_COMPONENT_SIMULATING_LEAK"),
+					LeakRep.FailureCodes.Contains(TEXT("CLOTH_HIDDEN_COMPONENT_SIMULATING_LEAK")));
+			}
+		}
+	}
+
+	// -------------------------------------------------------------------------
+	// Case 4 (Item #4): PhysicsAssetOptics UE 5.9 FTaperedCapsule guillotine
+	//   truncation, active UMorphTarget skin evaluation, and Frame-0 garment traps
+	// -------------------------------------------------------------------------
+	{
+		TStrongObjectPtr<USkeletalMesh> BodyMesh = BuildCylinderSkelMesh(
+			TEXT("ADO_W1_PABody"), 95.0f, 134.0f, 12.0f, 12.0f, false, false, false);
+
+		// 4a: Guillotine tapered capsule (Length = 2.0 cm < 1.15 * |8.0 - 2.0| = 6.9 cm) leaves lower skin uncovered!
+		{
+			TStrongObjectPtr<UPhysicsAsset> GuillotinePA(NewObject<UPhysicsAsset>(
+				GetTransientPackage(),
+				MakeUniqueObjectName(GetTransientPackage(), UPhysicsAsset::StaticClass(), TEXT("ADO_W1_GuillotinePA")),
+				RF_Transient));
+			USkeletalBodySetup* BS = NewObject<USkeletalBodySetup>(GuillotinePA.Get(), NAME_None, RF_Transient);
+			BS->BoneName = TEXT("spine_03"); // bone at (0, 0, 122)
+			FKTaperedCapsuleElem TC;
+			TC.Center = FVector(0.0, 0.0, 0.0);
+			TC.Rotation = FRotator::ZeroRotator;
+			TC.Length = 2.0f;
+			TC.Radius0 = 12.5f; // Top at Z=123
+			TC.Radius1 = 3.0f;  // Bottom at Z=121 -> guillotined below Z=121 so torso cylinder (R=12 at Z=95..120) is uncovered!
+			BS->AggGeom.TaperedCapsuleElems.Add(TC);
+			GuillotinePA->SkeletalBodySetups.Add(BS);
+			GuillotinePA->UpdateBodySetupIndexMap();
+
+			const FADOPhysicsAssetOpticsReport GRep = Sub->AuditPhysicsAssetColliders(
+				BodyMesh.Get(), GuillotinePA.Get(), nullptr, nullptr, 0, 5, 25.0f, 20.0f);
+			TestFalse(FString::Printf(TEXT("Case 4a: Guillotine tapered capsule fails audit (%s)"), *GRep.SummaryLog), GRep.bPassed);
+			TestEqual(TEXT("Case 4a: GuillotineTruncatedTaperedCapsuleCount == 1"), GRep.GuillotineTruncatedTaperedCapsuleCount, 1);
+			TestTrue(TEXT("Case 4a: Emits COLLIDER_TAPERED_CAPSULE_GUILLOTINE_TRUNCATION"),
+				GRep.FailureCodes.Contains(TEXT("COLLIDER_TAPERED_CAPSULE_GUILLOTINE_TRUNCATION")));
+			TestTrue(TEXT("Case 4a: Exact UE 5.9 FTaperedCapsule::PhiWithNormal catches uncovered lower skin"),
+				GRep.UncoveredSkinVertexCount > 0 && GRep.FailureCodes.Contains(TEXT("COLLIDER_UNCOVERED_LIMB_GAP")));
+		}
+
+		// 4b: Active UMorphTarget expanding front chest +5.0 cm past collider
+		{
+			TStrongObjectPtr<UPhysicsAsset> CleanChestPA(NewObject<UPhysicsAsset>(
+				GetTransientPackage(),
+				MakeUniqueObjectName(GetTransientPackage(), UPhysicsAsset::StaticClass(), TEXT("ADO_W1_MorphChestPA")),
+				RF_Transient));
+			USkeletalBodySetup* BS = NewObject<USkeletalBodySetup>(CleanChestPA.Get(), NAME_None, RF_Transient);
+			BS->BoneName = TEXT("spine_03"); // (0, 0, 122)
+			FKSphylElem TorsoCap;
+			TorsoCap.Center = FVector(0.0, 0.0, -7.5); // Z = 114.5
+			TorsoCap.Rotation = FRotator::ZeroRotator;
+			TorsoCap.Radius = 12.6f; // +6 mm over 12.0 cm rest cylinder -> clean PASS at morph=0!
+			TorsoCap.Length = 39.0f;
+			BS->AggGeom.SphylElems.Add(TorsoCap);
+			CleanChestPA->SkeletalBodySetups.Add(BS);
+			CleanChestPA->UpdateBodySetupIndexMap();
+
+			// Register "ExtraLargeBust" UMorphTarget pushing front +Y chest vertices outward +5.0 cm (50 mm uncovered!)
+			UMorphTarget* BustMorph = NewObject<UMorphTarget>(BodyMesh.Get(), TEXT("ExtraLargeBust"), RF_Transient);
+			if (const FSkeletalMeshRenderData* RD = BodyMesh->GetResourceForRendering();
+				RD && RD->LODRenderData.Num() > 0 &&
+				BodyMesh->GetImportedModel() && BodyMesh->GetImportedModel()->LODModels.Num() > 0)
+			{
+				const FPositionVertexBuffer& PosVB = RD->LODRenderData[0].StaticVertexBuffers.PositionVertexBuffer;
+				TArray<FMorphTargetDelta> Deltas;
+				for (uint32 v = 0; v < PosVB.GetNumVertices(); ++v)
+				{
+					const FVector3f P = PosVB.VertexPosition(v);
+					if (P.Y > 6.0f && P.Z >= 112.0f && P.Z <= 128.0f)
+					{
+						FMorphTargetDelta D;
+						D.SourceIdx = v;
+						D.PositionDelta = FVector3f(0.0f, 5.0f, 0.0f);
+						D.TangentZDelta = FVector3f::ZeroVector;
+						Deltas.Add(D);
+					}
+				}
+				BustMorph->PopulateDeltas(Deltas, 0, BodyMesh->GetImportedModel()->LODModels[0].Sections);
+				// Pass bInvalidateRenderData=false so UE 5.9 FFinishBuildMorphTargetData::ApplyEditorData (MorphTarget.cpp:616) does not wipe runtime GetMorphTargets()!
+				BodyMesh->RegisterMorphTarget(BustMorph, /*bInvalidateRenderData=*/false);
+				BodyMesh->InitMorphTargets();
+			}
+
+			FPreviewScene::ConstructionValues CV;
+			CV.SetTransactional(false);
+			CV.SetCreatePhysicsScene(false);
+			FPreviewScene Scene(CV);
+			if (UWorld* World = Scene.GetWorld())
+			{
+				AActor* Host = World->SpawnActor<AActor>();
+				USkeletalMeshComponent* Comp = NewObject<USkeletalMeshComponent>(Host, TEXT("MorphBodyComp"));
+				Comp->SetSkeletalMesh(BodyMesh.Get());
+				Host->SetRootComponent(Comp);
+				Comp->RegisterComponent();
+
+				const FADOPhysicsAssetOpticsReport BaseRep = Sub->AuditPhysicsAssetColliders(Comp, CleanChestPA.Get(), nullptr, nullptr, 0, 5, 20.0f, 20.0f);
+				TestTrue(FString::Printf(TEXT("Case 4b: Unmorphed body passes CleanChestPA (%s)"), *BaseRep.SummaryLog), BaseRep.bPassed);
+				TestFalse(TEXT("Case 4b: bAppliedActiveMorphTargets == false when weight is 0"), BaseRep.bAppliedActiveMorphTargets);
+
+				Comp->SetMorphTarget(TEXT("ExtraLargeBust"), 1.0f);
+				const FADOPhysicsAssetOpticsReport MorphRep = Sub->AuditPhysicsAssetColliders(Comp, CleanChestPA.Get(), nullptr, nullptr, 0, 5, 20.0f, 20.0f);
+				TestTrue(TEXT("Case 4b: bAppliedActiveMorphTargets == true when ExtraLargeBust=1.0"), MorphRep.bAppliedActiveMorphTargets);
+				TestFalse(FString::Printf(TEXT("Case 4b: Morphed +50mm chest fails uncovered skin check (%s)"), *MorphRep.SummaryLog), MorphRep.bPassed);
+				TestTrue(FString::Printf(TEXT("Case 4b: WorstUncoveredSkinMm >= 35 mm (actual %.1f mm)"), MorphRep.WorstUncoveredSkinMm),
+					MorphRep.WorstUncoveredSkinMm >= 35.0f);
+				TestTrue(TEXT("Case 4b: Emits COLLIDER_UNCOVERED_LIMB_GAP"),
+					MorphRep.FailureCodes.Contains(TEXT("COLLIDER_UNCOVERED_LIMB_GAP")));
+			}
+		}
+
+		// 4c: Frame-0 garment-vs-collider traps (center outside garment, cross-bone pinch valley, trapped distal forearm vs clean sleeve)
+		{
+			// Wide bell garment cylinder (Radius = 26 cm around Z = 96..134 cm) enclosing torso AND lowerarm_l at (22, 0, 108) with no sleeve wall!
+			TStrongObjectPtr<USkeletalMesh> BellGarment = BuildCylinderSkelMesh(
+				TEXT("ADO_W1_BellGarment"), 96.0f, 134.0f, 26.0f, 14.0f, false, false, false);
+			// Narrow isolated left-arm sleeve cylinder centered at (22, 0, 108) spanning X in [19..25], Y in [-3..+3]
+			TStrongObjectPtr<UStaticMesh> NarrowSleeve(NewObject<UStaticMesh>(
+				GetTransientPackage(),
+				MakeUniqueObjectName(GetTransientPackage(), UStaticMesh::StaticClass(), TEXT("ADO_W1_NarrowSleeve")),
+				RF_Transient));
+			NarrowSleeve->SetNumSourceModels(1);
+			NarrowSleeve->GetStaticMaterials().Add(FStaticMaterial(CleanSingleSidedMat.Get(), TEXT("Mat")));
+			{
+				FMeshDescription* MD = NarrowSleeve->CreateMeshDescription(0);
+				FStaticMeshAttributes SMA(*MD);
+				SMA.Register();
+				const FPolygonGroupID PG = MD->CreatePolygonGroup();
+				SMA.GetPolygonGroupMaterialSlotNames()[PG] = TEXT("Mat");
+				auto VPos = MD->GetVertexPositions();
+				auto IUV = SMA.GetVertexInstanceUVs();
+				IUV.SetNumChannels(1);
+				UE::Geometry::FDynamicMesh3 DynCyl;
+				ADOTestHelpers::BuildCylinderMesh(DynCyl, 3.2, 98.0, 118.0, 16, 6, /*bCloseCaps=*/false);
+				TArray<FVertexID> VMap;
+				VMap.SetNum(DynCyl.MaxVertexID());
+				for (int32 vid : DynCyl.VertexIndicesItr())
+				{
+					const FVertexID V = MD->CreateVertex();
+					VPos[V] = FVector3f(DynCyl.GetVertex(vid) + FVector3d(22.0, 0.0, 0.0));
+					VMap[vid] = V;
+				}
+				for (int32 tid : DynCyl.TriangleIndicesItr())
+				{
+					const UE::Geometry::FIndex3i Tri = DynCyl.GetTriangle(tid);
+					auto MkI = [&](int32 vid, const FVector2f& UV)
+					{
+						const FVertexInstanceID I = MD->CreateVertexInstance(VMap[vid]);
+						IUV.Set(I, 0, UV);
+						return I;
+					};
+					MD->CreateTriangle(PG, { MkI(Tri.A, FVector2f(0.1f, 0.1f)), MkI(Tri.B, FVector2f(0.9f, 0.1f)), MkI(Tri.C, FVector2f(0.5f, 0.9f)) });
+				}
+				NarrowSleeve->CommitMeshDescription(0);
+				NarrowSleeve->Build(true);
+			}
+
+			TStrongObjectPtr<UPhysicsAsset> TrapPA(NewObject<UPhysicsAsset>(
+				GetTransientPackage(),
+				MakeUniqueObjectName(GetTransientPackage(), UPhysicsAsset::StaticClass(), TEXT("ADO_W1_GarmentTrapPA")),
+				RF_Transient));
+			// 1. spine_03 (0, 0, 122): sphere at (0, +15.5, 0) -> center at Y=+15.5 is +1.5 cm OUTSIDE BellGarment front wall (Y=+14.0) while R=3.5 cm reaches garment!
+			//    PLUS vertical capsule at (+23.0, 0, 0) (R=2.65 cm, L=14 cm -> outer face X=25.65) opposing upperarm_l capsule at (29.2, 0, 122) (R=2.65 cm, L=14 cm -> inner face X=26.55)
+			//    pinching BellGarment lateral vertices at X=+26.0 cm inside a 9.0 mm valley (< 2 * 6.0 mm CollisionThickness) across 4+ Z-rings!
+			{
+				USkeletalBodySetup* SpineBS = NewObject<USkeletalBodySetup>(TrapPA.Get(), NAME_None, RF_Transient);
+				SpineBS->BoneName = TEXT("spine_03");
+				FKSphereElem FrontOutsideSphere;
+				FrontOutsideSphere.Center = FVector(0.0, 15.5, 0.0);
+				FrontOutsideSphere.Radius = 3.5f;
+				SpineBS->AggGeom.SphereElems.Add(FrontOutsideSphere);
+
+				FKSphylElem InnerPinchCap;
+				InnerPinchCap.Center = FVector(23.0, 0.0, 0.0); // CS (23.0, 0, 122)
+				InnerPinchCap.Rotation = FRotator::ZeroRotator;
+				InnerPinchCap.Radius = 2.65f;
+				InnerPinchCap.Length = 14.0f;
+				SpineBS->AggGeom.SphylElems.Add(InnerPinchCap);
+				TrapPA->SkeletalBodySetups.Add(SpineBS);
+			}
+			// 2. upperarm_l at CS (17.6, 0, 122): vertical capsule shifted +11.6 X -> CS (29.2, 0, 122), R=2.65 cm, L=14 cm opposing InnerPinchCap across garment wall at X=26.0!
+			{
+				USkeletalBodySetup* ArmBS = NewObject<USkeletalBodySetup>(TrapPA.Get(), NAME_None, RF_Transient);
+				ArmBS->BoneName = TEXT("upperarm_l");
+				FKSphylElem OuterPinchCap;
+				OuterPinchCap.Center = FVector(11.6, 0.0, 0.0); // CS (29.2, 0, 122)
+				OuterPinchCap.Rotation = FRotator::ZeroRotator;
+				OuterPinchCap.Radius = 2.65f;
+				OuterPinchCap.Length = 14.0f;
+				ArmBS->AggGeom.SphylElems.Add(OuterPinchCap);
+				TrapPA->SkeletalBodySetups.Add(ArmBS);
+			}
+			// 3. lowerarm_l at CS (22.0, 0, 108): sphere inside BellGarment (X=22 < 26, no separating sleeve wall!)
+			{
+				USkeletalBodySetup* ForearmBS = NewObject<USkeletalBodySetup>(TrapPA.Get(), NAME_None, RF_Transient);
+				ForearmBS->BoneName = TEXT("lowerarm_l");
+				FKSphereElem TrappedForearm;
+				TrappedForearm.Center = FVector::ZeroVector; // CS (22.0, 0, 108)
+				TrappedForearm.Radius = 2.4f;
+				ForearmBS->AggGeom.SphereElems.Add(TrappedForearm);
+				TrapPA->SkeletalBodySetups.Add(ForearmBS);
+			}
+			TrapPA->UpdateBodySetupIndexMap();
+
+			const FADOPhysicsAssetOpticsReport TrapRep = Sub->AuditPhysicsAssetColliders(
+				BodyMesh.Get(), TrapPA.Get(), nullptr, nullptr, 0, 5, 250.0f, 250.0f, 250.0f, 250.0f,
+				TEXT(""), 256, BellGarment.Get(), /*ClothCollisionThicknessCm=*/0.60f);
+			TestFalse(FString::Printf(TEXT("Case 4c: Frame-0 garment traps fail audit (%s)"), *TrapRep.SummaryLog), TrapRep.bPassed);
+			TestTrue(TEXT("Case 4c: CenterOutsideGarmentPrimitiveCount >= 1"), TrapRep.CenterOutsideGarmentPrimitiveCount >= 1);
+			TestTrue(TEXT("Case 4c: Emits COLLIDER_CENTER_OUTSIDE_REST_GARMENT_NORMAL_FLIP"),
+				TrapRep.FailureCodes.Contains(TEXT("COLLIDER_CENTER_OUTSIDE_REST_GARMENT_NORMAL_FLIP")));
+			TestTrue(TEXT("Case 4c: CrossBonePinchPairCount >= 1"), TrapRep.CrossBonePinchPairCount >= 1);
+			TestTrue(TEXT("Case 4c: Emits COLLIDER_CROSS_BONE_PINCH_TRAP"),
+				TrapRep.FailureCodes.Contains(TEXT("COLLIDER_CROSS_BONE_PINCH_TRAP")));
+			TestTrue(TEXT("Case 4c: TrappedInsideGarmentPrimitiveCount >= 1"), TrapRep.TrappedInsideGarmentPrimitiveCount >= 1);
+			TestTrue(TEXT("Case 4c: Emits COLLIDER_TRAPPED_INSIDE_GARMENT_AT_FRAME0"),
+				TrapRep.FailureCodes.Contains(TEXT("COLLIDER_TRAPPED_INSIDE_GARMENT_AT_FRAME0")));
+
+			// Negative control: narrow sleeve tube around lowerarm_l is NOT a midline-spanning torso/skirt cone -> 0 trapped-limb false positives!
+			const FADOPhysicsAssetOpticsReport SleeveRep = Sub->AuditPhysicsAssetColliders(
+				BodyMesh.Get(), TrapPA.Get(), nullptr, nullptr, 0, 5, 250.0f, 250.0f, 250.0f, 250.0f,
+				TEXT(""), 256, NarrowSleeve.Get(), 0.60f);
+			TestEqual(FString::Printf(TEXT("Case 4c negative control: Narrow sleeve tube has TrappedInsideGarmentPrimitiveCount == 0 (%s)"), *SleeveRep.SummaryLog),
+				SleeveRep.TrappedInsideGarmentPrimitiveCount, 0);
+		}
+	}
+
+	return true;
+}
+
 #endif // WITH_DEV_AUTOMATION_TESTS

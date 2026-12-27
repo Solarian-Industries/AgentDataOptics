@@ -1826,6 +1826,29 @@ namespace ADO_NS
 			FlushRenderingCommands();
 		};
 
+		// Track whether cloth simulation was already live/active before this read-only audit began:
+		// when true, keep the settled post-substep simulation state on exit instead of snapping settled cloth back to Frame 0!
+		bool bWasClothSimAlreadyActiveBeforeCall = false;
+		if (!bSkelClothSimDisabled && !bCreatedTempClothActors && IsValid(ClothWorld))
+		{
+			if (SkelCloth != nullptr)
+			{
+				const bool bEditorSimWasOn =
+#if WITH_EDITOR
+					bPrevUpdateClothInEditor;
+#else
+					false;
+#endif
+				bWasClothSimAlreadyActiveBeforeCall =
+					(SkelCloth->GetClothingSimulationInteractor() != nullptr) &&
+					(ClothWorld->IsGameWorld() || bEditorSimWasOn || SkelCloth->GetCurrentClothingData_AnyThread().Num() > 0);
+			}
+			else if (bIsSimTargetChaosCloth)
+			{
+				bWasClothSimAlreadyActiveBeforeCall = ClothWorld->IsGameWorld() || SimTargetComp->IsComponentTickEnabled();
+			}
+		}
+
 		// Restore cloth state & component flags cleanly on exit (BEFORE ScopedClothSync destructs!)
 		ON_SCOPE_EXIT
 		{
@@ -1833,7 +1856,7 @@ namespace ADO_NS
 			UPrimitiveComponent* LiveSim = WeakSimClothComp.Get();
 			if (IsValid(LiveWorld) && IsValid(LiveSim))
 			{
-				if (SafeSteps > 0)
+				if (SafeSteps > 0 && (bCreatedTempClothActors || !bWasClothSimAlreadyActiveBeforeCall))
 				{
 					ResetClothToFrameZero();
 				}

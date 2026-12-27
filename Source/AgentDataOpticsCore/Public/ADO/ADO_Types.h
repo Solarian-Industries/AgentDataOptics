@@ -20,6 +20,8 @@ namespace ADO_NS
 		TArray<float> WorldBinormalSigns; // +1.0 or -1.0 tangent-basis handedness (flipped when component determinant < 0)
 		TArray<uint32> Indices;
 		TArray<bool> ValidSectionVertexMask;
+		bool bHasSingleSidedSections = false;
+		TBitArray<> TriangleTwoSidedMask; // Optional per-triangle two-sided flag when bHasSingleSidedSections is true
 	};
 
 	struct FActualGpuGroomReadbackData
@@ -71,6 +73,8 @@ namespace ADO_NS
 		float GpuMaxDihedralCreaseDeg = 0.0f;
 		float GpuMaxGeometricFaceSlopeDeg = 0.0f;
 		float GpuMaxShadingNormalTiltDeg = 0.0f;
+		int32 GpuInvertedVertexNormalCount = 0;
+		float GpuShadingVsSmoothGeoNormalP95Deg = 0.0f;
 		float GpuMaxEdgeStretchRatio = 1.0f;
 		float GpuMinEdgeCompressionRatio = 1.0f;
 		float GpuLocalApexProminenceMm = 0.0f;
@@ -101,6 +105,8 @@ namespace ADO_NS
 		FString FailureCode;
 		int32 EvaluatedViewCount = 0;
 		int32 WorstFoldedTriangleCount = 0;
+		int32 WorstInvertedVertexNormalCount = 0;
+		float WorstShadingVsSmoothGeoNormalP95Deg = 0.0f;
 		float WorstDihedralCreaseDeg = 0.0f;
 		float WorstEdgeStretchRatio = 1.0f;
 		float MinEdgeCompressionRatio = 1.0f;
@@ -288,6 +294,8 @@ namespace ADO_NS
 		float BilateralDepthAsymmetryP95Mm = 0.0f;
 		float BilateralDepthMaxAsymmetryMm = 0.0f;
 		float BilateralNormalAsymmetryMeanDeg = 0.0f;
+		float BilateralNormalAsymmetryP95Deg = 0.0f;
+		float MaxLocalizedNormalAsymmetryPatchDeg = 0.0f;
 		float BilateralSilhouetteOverlapIoU = 0.0f;
 		float MaxVerticalWeightCliffStepMm = 0.0f;
 		float Surface3DMirrorAsymmetryRmsMm = 0.0f;
@@ -306,6 +314,8 @@ namespace ADO_NS
 
 	struct FGroomValidationReport
 	{
+		bool bPassed = false;
+		TArray<FString> FailureCodes;
 		bool bReadActualGpuStrandVram = false;
 		bool bReadDifferentialHairPass = false;
 		int32 EvaluatedGroupCount = 0;

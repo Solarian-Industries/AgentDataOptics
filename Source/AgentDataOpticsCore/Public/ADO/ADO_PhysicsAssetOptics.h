@@ -39,6 +39,9 @@ namespace ADO_NS
 		/** Max allowed animated collider surface distance from nearest posed skin (mm) before flagging COLLIDER_MIDAIR_PROTRUSION_IN_MOTION. */
 		float MaxAllowedMotionMidAirMm = 35.0f;
 
+		/** Optional Chaos Cloth collision thickness (cm; <= 0 auto-reflects from garment UClothingAssetCommon or defaults to 0.5 cm) used for cross-bone pinch trap checks. */
+		float ClothCollisionThicknessCm = 0.0f;
+
 		/** Optional output path for a 4-panel pure-C++ orthographic diagnostic strip PNG (Front / Side / Back / Motion-or-Top). */
 		FString OptionalDiagnosticStripPngPath;
 
@@ -69,9 +72,12 @@ namespace ADO_NS
 		FString TargetName;
 		FString PhysicsAssetName;
 		FString CompanionPhysicsAssetName;
-		/** Primary failure code (or NONE): PHYSICS_ASSET_INVALID_TARGET, PHYSICS_ASSET_MISSING, PHYSICS_ASSET_EMPTY, PHYSICS_ASSET_UNREADABLE_MESH, PHYSICS_ASSET_UNREADABLE_ANIMATION, COLLIDER_SKIN_OVERSHOOT_BULGE, COLLIDER_UNCOVERED_LIMB_GAP, COLLIDER_LONGITUDINAL_STEP_CLIFF, COLLIDER_DUPLICATE_OVERLAP, COLLIDER_MIDAIR_PROTRUSION_IN_MOTION. */
+		/** Primary failure code (or NONE): PHYSICS_ASSET_INVALID_TARGET, PHYSICS_ASSET_MISSING, PHYSICS_ASSET_EMPTY, PHYSICS_ASSET_UNREADABLE_MESH, PHYSICS_ASSET_UNREADABLE_ANIMATION, COLLIDER_TAPERED_CAPSULE_GUILLOTINE_TRUNCATION, COLLIDER_CENTER_OUTSIDE_REST_GARMENT_NORMAL_FLIP, COLLIDER_CROSS_BONE_PINCH_TRAP, COLLIDER_TRAPPED_INSIDE_GARMENT_AT_FRAME0, COLLIDER_SKIN_OVERSHOOT_BULGE, COLLIDER_UNCOVERED_LIMB_GAP, COLLIDER_LONGITUDINAL_STEP_CLIFF, COLLIDER_DUPLICATE_OVERLAP, COLLIDER_MIDAIR_PROTRUSION_IN_MOTION. */
 		FString FailureCode = TEXT("NONE");
 		TArray<FString> FailureCodes;
+		bool bUsedHardwareRhi = false;
+		bool bAppliedActiveMorphTargets = false;
+		FString GarmentTargetName;
 		int32 EvaluatedLod = 0;
 		int32 AuditedBodySetupCount = 0;
 		int32 AuditedPrimitiveCount = 0;
@@ -97,6 +103,18 @@ namespace ADO_NS
 		/** Count of stacked duplicate or heavily overlapping (>=80% symmetric containment) primitive pairs within the PA or across Primary + Companion PA. */
 		int32 DuplicateColliderPairCount = 0;
 
+		/** Count of FKTaperedCapsuleElem primitives with 0 < Length < 1.15 * |Radius0 - Radius1| (truncated/guillotined in UE 5.9 FTaperedCapsule::PhiWithNormal). */
+		int32 GuillotineTruncatedTaperedCapsuleCount = 0;
+
+		/** Count of collider primitives whose axis/center sits outside the rest-pose garment shell (180-deg inward Chaos Cloth push-normal flip). */
+		int32 CenterOutsideGarmentPrimitiveCount = 0;
+
+		/** Count of cross-bone collider pairs separated by < 2 * ClothCollisionThicknessCm where rest garment fabric passes through the valley. */
+		int32 CrossBonePinchPairCount = 0;
+
+		/** Count of distal arm/hand collider primitives trapped inside a closed torso/skirt garment cone at Frame 0. */
+		int32 TrappedInsideGarmentPrimitiveCount = 0;
+
 		/** Maximum distance (mm) any collider surface sweeps into mid-air away from live posed skin during animation or live component pose. */
 		float WorstMotionMidAirGapMm = 0.0f;
 		float WorstMotionFrameTimeSec = 0.0f;
@@ -121,7 +139,8 @@ namespace ADO_NS
 		UPhysicsAsset* OptionalPhysicsAssetOverride = nullptr,
 		UPhysicsAsset* OptionalCompanionPhysicsAsset = nullptr,
 		UAnimSequenceBase* OptionalAnimationAsset = nullptr,
-		const FPhysicsAssetOpticsConfig& Config = FPhysicsAssetOpticsConfig());
+		const FPhysicsAssetOpticsConfig& Config = FPhysicsAssetOpticsConfig(),
+		UObject* OptionalGarmentMeshOrComponent = nullptr);
 }
 
 #endif // ADO_WITH_PHYSICS_ASSET_OPTICS

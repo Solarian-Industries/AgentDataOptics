@@ -698,6 +698,11 @@ namespace ADO_NS
 				// Exact integer involution (MirrorX = TwoCentroidInt - x) guarantees no centerline column is ever skipped!
 				const int32 TwoCentroidInt = FMath::RoundToInt32(2.0 * CentroidX);
 				const int32 MaxLeftX = TwoCentroidInt / 2;
+				TArray<float> NormAsymSamplesDeg;
+				TArray<float> PatchNormAsymGrid;
+				TArray<uint8> PatchNormValidGrid;
+				PatchNormAsymGrid.Init(0.0f, SafeRes * SafeRes);
+				PatchNormValidGrid.Init(0u, SafeRes * SafeRes);
 
 				// Restrict vertical single-ring weight-cliff check to the interior torso band (excludes chin/nose/collar/cuff/hem overhangs)
 				int32 CliffMinRow = FMath::Clamp(MinFgRow + FMath::RoundToInt32(FgSpanRows * 0.18f), 3, SafeRes - 4);
@@ -804,6 +809,16 @@ namespace ADO_NS
 									if (FMath::IsFinite(Ang))
 									{
 										NormAngSum += Ang;
+										NormAsymSamplesDeg.Add(static_cast<float>(Ang));
+										// Track interior front-facing mirrored pixels where geometry depth agrees (<= 15 mm)
+										// so localized stale/unrecomputed shading normal bands (e.g. IMF shadow bands) aren't diluted by 50k body pixels!
+										if (DiffMm <= 15.0 &&
+											FVector::DotProduct(NL, ForwardAxis) > 0.30 &&
+											FVector::DotProduct(NR, ForwardAxis) > 0.30)
+										{
+											PatchNormAsymGrid[IdxL] = static_cast<float>(Ang);
+											PatchNormValidGrid[IdxL] = 1u;
+										}
 									}
 								}
 							}
@@ -825,6 +840,61 @@ namespace ADO_NS
 					Report.BilateralDepthAsymmetryRmsMm = static_cast<float>(FMath::Sqrt(DepthSqSum / static_cast<double>(SymCount)));
 					Report.BilateralDepthAsymmetryP95Mm = ContourInternal::QuantileSorted(AsymSamplesMm, 0.95f);
 					Report.BilateralNormalAsymmetryMeanDeg = static_cast<float>(NormAngSum / static_cast<double>(SymCount));
+					if (NormAsymSamplesDeg.Num() > 0)
+					{
+						NormAsymSamplesDeg.Sort();
+						Report.BilateralNormalAsymmetryP95Deg = ContourInternal::QuantileSorted(NormAsymSamplesDeg, 0.95f);
+					}
+
+					// Sliding 8x8 patch scan over front-facing depth-matched mirrored pixels to catch localized shading-normal corruption
+					constexpr int32 PatchWin = 8;
+					constexpr int32 MinValidPatchPx = 28;
+					int32 BestPatchX = -1, BestPatchY = -1;
+					for (int32 py = MinFgRow; py + PatchWin <= MaxFgRow + 1; py += 2)
+					{
+						for (int32 px = 0; px + PatchWin <= MaxLeftX + 1; px += 2)
+						{
+							double PatchSum = 0.0;
+							int32 PatchCnt = 0;
+							for (int32 dy = 0; dy < PatchWin; ++dy)
+							{
+								const int32 RowOff = (py + dy) * SafeRes;
+								for (int32 dx = 0; dx < PatchWin; ++dx)
+								{
+									const int32 CellIdx = RowOff + (px + dx);
+									if (PatchNormValidGrid[CellIdx])
+									{
+										PatchSum += static_cast<double>(PatchNormAsymGrid[CellIdx]);
+										++PatchCnt;
+									}
+								}
+							}
+							if (PatchCnt >= MinValidPatchPx)
+							{
+								const float PatchMeanDeg = static_cast<float>(PatchSum / static_cast<double>(PatchCnt));
+								if (PatchMeanDeg > Report.MaxLocalizedNormalAsymmetryPatchDeg)
+								{
+									Report.MaxLocalizedNormalAsymmetryPatchDeg = PatchMeanDeg;
+									BestPatchX = px;
+									BestPatchY = py;
+								}
+							}
+						}
+					}
+					if (Report.MaxLocalizedNormalAsymmetryPatchDeg > 18.0f && BestPatchX >= 0 && BestPatchY >= 0)
+					{
+						for (int32 dy = 0; dy < PatchWin; ++dy)
+						{
+							for (int32 dx = 0; dx < PatchWin; ++dx)
+							{
+								const int32 Lx = BestPatchX + dx;
+								const int32 Rx = TwoCentroidInt - Lx;
+								const int32 RowOff = (BestPatchY + dy) * SafeRes;
+								if (Lx >= 0 && Lx < SafeRes) AnomalyMask[RowOff + Lx] = true;
+								if (Rx >= 0 && Rx < SafeRes) AnomalyMask[RowOff + Rx] = true;
+							}
+						}
+					}
 				}
 				Report.BilateralSilhouetteOverlapIoU = (UnionFg > 0) ? (static_cast<float>(IntersectFg) / static_cast<float>(UnionFg)) : 1.0f;
 
@@ -1069,6 +1139,13 @@ namespace ADO_NS
 					Report.DetectedSanityAnomalies.Add(FString::Printf(
 						TEXT("Vertical single-ring weight cliff (MaxStep=%.2f mm)"),
 						Report.MaxVerticalWeightCliffStepMm));
+				}
+				if (Report.MaxLocalizedNormalAsymmetryPatchDeg > 18.0f)
+				{
+					Report.DetectedSanityAnomalies.Add(FString::Printf(
+						TEXT("%s (Worst8x8Patch=%.1f deg, P95=%.1f deg)"),
+						TEXT("LOCALIZED_SHADING_NORMAL_ASYMMETRY"),
+						Report.MaxLocalizedNormalAsymmetryPatchDeg, Report.BilateralNormalAsymmetryP95Deg));
 				}
 				Report.bPass1VisualSanityClean = (Report.DetectedSanityAnomalies.Num() == 0);
 			}
