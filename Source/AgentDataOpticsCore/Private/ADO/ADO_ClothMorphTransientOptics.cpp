@@ -277,7 +277,9 @@ namespace ADO_NS
 				return true;
 			}
 
-			// Ray-triangle intersection along Origin + s * Dir (s in [-MaxBack, MaxFwd]) returning max outward s
+			// Ray-triangle intersection along Origin + s * Dir (s in [-MaxBack, MaxFwd]) returning max outward s.
+			// When OptionalBasePos matches Pos.Num(), rejects separate distant limbs whose unmorphed triangle already
+			// lay > MaxBaseSurfaceGapCm away from Origin, and outputs the hit triangle's exact material morph advance.
 			bool TraceOutwardSurfaceAlongRay(
 				const TArray<FVector3f>& Pos,
 				const FVector& Origin,
@@ -285,9 +287,14 @@ namespace ADO_NS
 				double MaxBackCm,
 				double MaxFwdCm,
 				double& OutMaxHitProjCm,
-				FVector& OutHitPoint) const
+				FVector& OutHitPoint,
+				const TArray<FVector3f>* OptionalBasePos = nullptr,
+				double MaxBaseSurfaceGapCm = 7.5,
+				double* OutHitMorphAdvanceCm = nullptr) const
 			{
+				if (OutHitMorphAdvanceCm) *OutHitMorphAdvanceCm = 0.0;
 				if (Tris.Num() == 0 || UnitDir.IsNearlyZero()) return false;
+				const bool bCheckBaseCorresp = (OptionalBasePos != nullptr && OptionalBasePos->Num() == Pos.Num());
 				FBox SweepBox(ForceInit);
 				SweepBox += (Origin - UnitDir * MaxBackCm);
 				SweepBox += (Origin + UnitDir * MaxFwdCm);
@@ -299,6 +306,7 @@ namespace ADO_NS
 
 				bool bHitAny = false;
 				double BestS = -DBL_MAX;
+				double BestMorphAdv = 0.0;
 				TSet<int32> TestedTris;
 				for (int32 cz = CMin.Z; cz <= CMax.Z; ++cz)
 				{
@@ -332,9 +340,31 @@ namespace ADO_NS
 								if (V < -1.0e-4 || (U + V) > 1.0001) continue;
 
 								const double SParam = InvDet * FVector::DotProduct(E2, Q);
-								if (SParam >= -MaxBackCm && SParam <= MaxFwdCm && SParam > BestS)
+								if (SParam < -MaxBackCm || SParam > MaxFwdCm) continue;
+
+								double TriMorphAdv = 0.0;
+								if (bCheckBaseCorresp)
+								{
+									const double W0 = 1.0 - U - V;
+									const FVector BasePt =
+										FVector((*OptionalBasePos)[T.I0]) * W0 +
+										FVector((*OptionalBasePos)[T.I1]) * U +
+										FVector((*OptionalBasePos)[T.I2]) * V;
+									if (BasePt.ContainsNaN()) continue;
+									const double BaseProj = FVector::DotProduct(BasePt - Origin, UnitDir);
+									if (BaseProj > MaxBaseSurfaceGapCm || BaseProj < -MaxBaseSurfaceGapCm)
+									{
+										// Separate distant limb across open air (not the underlying base body skin beneath Origin)
+										continue;
+									}
+									const FVector HitCand = Origin + UnitDir * SParam;
+									TriMorphAdv = FVector::DotProduct(HitCand - BasePt, UnitDir);
+								}
+
+								if (SParam > BestS)
 								{
 									BestS = SParam;
+									BestMorphAdv = TriMorphAdv;
 									OutHitPoint = Origin + UnitDir * SParam;
 									bHitAny = true;
 								}
@@ -345,6 +375,7 @@ namespace ADO_NS
 				if (bHitAny)
 				{
 					OutMaxHitProjCm = BestS;
+					if (OutHitMorphAdvanceCm) *OutHitMorphAdvanceCm = BestMorphAdv;
 				}
 				return bHitAny;
 			}
@@ -408,22 +439,39 @@ namespace ADO_NS
 			return static_cast<uint8>(static_cast<uint8>(EWeightMapTargetCommon::FirstUserTarget) + FallbackOffsetFromFirstUser);
 		}
 
-		static bool GetReflectedBoolProp(const UObject* Obj, const TCHAR* PropName, bool bFallback)
+		static bool GetSkelUpdateClothInEditor(const USkeletalMeshComponent* Comp)
 		{
-			if (!Obj) return bFallback;
-			if (const FBoolProperty* BP = FindFProperty<FBoolProperty>(Obj->GetClass(), PropName))
-			{
-				return BP->GetPropertyValue_InContainer(Obj);
-			}
-			return bFallback;
+#if WITH_EDITOR
+			return Comp ? Comp->GetUpdateClothInEditor() : false;
+#else
+			(void)Comp;
+			return false;
+#endif
 		}
 
-		static void SetReflectedBoolProp(UObject* Obj, const TCHAR* PropName, bool bValue)
+		static void SetSkelUpdateClothInEditor(USkeletalMeshComponent* Comp, bool bValue)
 		{
-			if (!Obj) return;
-			if (FBoolProperty* BP = FindFProperty<FBoolProperty>(Obj->GetClass(), PropName))
+			if (Comp)
 			{
-				BP->SetPropertyValue_InContainer(Obj, bValue);
+				Comp->SetUpdateClothInEditor(bValue);
+			}
+		}
+
+		static bool GetSkelUpdateAnimInEditor(const USkeletalMeshComponent* Comp)
+		{
+#if WITH_EDITOR
+			return Comp ? Comp->GetUpdateAnimationInEditor() : false;
+#else
+			(void)Comp;
+			return false;
+#endif
+		}
+
+		static void SetSkelUpdateAnimInEditor(USkeletalMeshComponent* Comp, bool bValue)
+		{
+			if (Comp)
+			{
+				Comp->SetUpdateAnimationInEditor(bValue);
 			}
 		}
 
@@ -1937,16 +1985,21 @@ namespace ADO_NS
 				if (AssetInnerMask[v] || AnimP.ContainsNaN()) continue;
 
 				double ExpandedSkinProjCm = -DBL_MAX;
+				double HitMorphAdvanceCm = 0.0;
 				FVector RayHitPt = FVector::ZeroVector;
+				const double MaxForwardRayCm = FMath::Clamp(PeakSkinExpansionCm + 8.5, 10.0, 32.0);
+				const TArray<FVector3f>* MatchedBasePosPtr =
+					(BaseBody.Positions.Num() == TargetBody.Positions.Num()) ? &BaseBody.Positions : nullptr;
 				const bool bHitExpandedSkin = TargetBodyGrid.TraceOutwardSurfaceAlongRay(
-					TargetBody.Positions, FVector(AnimP), OutDir, 4.0, 45.0, ExpandedSkinProjCm, RayHitPt);
+					TargetBody.Positions, FVector(AnimP), OutDir, 4.0, MaxForwardRayCm, ExpandedSkinProjCm, RayHitPt,
+					MatchedBasePosPtr, 7.5, &HitMorphAdvanceCm);
 
 				double BaseSkinProjCm = bNearBase ? FVector::DotProduct(BaseCP - FVector(AnimP), OutDir) : -DBL_MAX;
 				if (bNearBase)
 				{
 					double BaseRayProj = -DBL_MAX;
 					FVector BaseRayPt = FVector::ZeroVector;
-					if (BaseBodyGrid.TraceOutwardSurfaceAlongRay(BaseBody.Positions, FVector(AnimP), OutDir, 8.0, 12.0, BaseRayProj, BaseRayPt))
+					if (BaseBodyGrid.TraceOutwardSurfaceAlongRay(BaseBody.Positions, FVector(AnimP), OutDir, 8.0, 7.5, BaseRayProj, BaseRayPt))
 					{
 						BaseSkinProjCm = BaseRayProj;
 					}
@@ -1956,8 +2009,8 @@ namespace ADO_NS
 				double ColliderOuterProjCm = -DBL_MAX;
 				EvaluateColliderHorizonAgainstParticle(ExpandedColliders, FVector(AnimP), OutDir, MD, bCenterInv, ColliderOuterProjCm);
 
-				const double SkinDeltaCm = (bHitExpandedSkin && BaseSkinProjCm > -1.0e5)
-					? (ExpandedSkinProjCm - BaseSkinProjCm)
+				const double SkinDeltaCm = bHitExpandedSkin
+					? (MatchedBasePosPtr ? HitMorphAdvanceCm : ((BaseSkinProjCm > -1.0e5) ? (ExpandedSkinProjCm - BaseSkinProjCm) : 0.0))
 					: 0.0;
 				const bool bInExpandingRegion =
 					(SkinDeltaCm >= 0.35) ||
@@ -2182,6 +2235,9 @@ namespace ADO_NS
 		TArray<FVector3f> EarlyClothPos = CombinedAnimPos;
 		TArray<FVector3f> SettledClothPos = CombinedAnimPos;
 		TArray<float> PreviewReach = CombinedReqOutwardReach;
+		const double PreviewMaxFwdCm = FMath::Clamp(PeakSkinExpansionCm + 8.5, 10.0, 32.0);
+		const TArray<FVector3f>* PreviewBasePosPtr =
+			(BaseBody.Positions.Num() == TargetBody.Positions.Num()) ? &BaseBody.Positions : nullptr;
 		for (int32 v = 0; v < CombinedAnimPos.Num(); ++v)
 		{
 			if (CombinedIsInner[v]) continue;
@@ -2192,7 +2248,8 @@ namespace ADO_NS
 			{
 				double SkinProj = -DBL_MAX;
 				FVector HitPt = FVector::ZeroVector;
-				if (TargetBodyGrid.TraceOutwardSurfaceAlongRay(TargetBody.Positions, AP, OutD, 2.0, 45.0, SkinProj, HitPt) && SkinProj > 0.0)
+				if (TargetBodyGrid.TraceOutwardSurfaceAlongRay(
+					TargetBody.Positions, AP, OutD, 2.0, PreviewMaxFwdCm, SkinProj, HitPt, PreviewBasePosPtr, 7.5) && SkinProj > 0.0)
 				{
 					DesiredReach = static_cast<float>(SkinProj + Report.EffectiveCollisionThicknessCm);
 				}
@@ -2394,7 +2451,9 @@ namespace ADO_NS
 			const int32 PrevBodyForcedLod = BodySkel->GetForcedLOD();
 			const int32 PrevClothForcedLod = ClothSkel->GetForcedLOD();
 			const bool bPrevBodySuppress = (BodySkel->bSuppressNotifyEventDispatch != 0);
-			const bool bPrevClothInEditor = GetReflectedBoolProp(ClothSkel, TEXT("bUpdateClothInEditor"), false);
+			const bool bPrevBodyAnimInEditor = GetSkelUpdateAnimInEditor(BodySkel);
+			const bool bPrevClothAnimInEditor = GetSkelUpdateAnimInEditor(ClothSkel);
+			const bool bPrevClothInEditor = GetSkelUpdateClothInEditor(ClothSkel);
 			const EVisibilityBasedAnimTickOption PrevClothVisTick = ClothSkel->VisibilityBasedAnimTickOption;
 			const bool bPrevWaitParallel = (ClothSkel->bWaitForParallelClothTask != 0);
 			const bool bPrevClothSuppress = (ClothSkel->bSuppressNotifyEventDispatch != 0);
@@ -2487,14 +2546,16 @@ namespace ADO_NS
 				if (USkeletalMeshComponent* BFinal = WeakBody.Get(); IsValid(BFinal))
 				{
 					BFinal->bSuppressNotifyEventDispatch = bPrevBodySuppress;
+					SetSkelUpdateAnimInEditor(BFinal, bPrevBodyAnimInEditor);
 				}
 				if (USkeletalMeshComponent* CFinal = WeakCloth.Get(); IsValid(CFinal))
 				{
 					if (CFinal != WeakBody.Get())
 					{
 						CFinal->bSuppressNotifyEventDispatch = bPrevClothSuppress;
+						SetSkelUpdateAnimInEditor(CFinal, bPrevClothAnimInEditor);
 					}
-					SetReflectedBoolProp(CFinal, TEXT("bUpdateClothInEditor"), bPrevClothInEditor);
+					SetSkelUpdateClothInEditor(CFinal, bPrevClothInEditor);
 					CFinal->VisibilityBasedAnimTickOption = PrevClothVisTick;
 					CFinal->bWaitForParallelClothTask = bPrevWaitParallel;
 					if (Config.bRestoreStateOnExit)
@@ -2510,6 +2571,7 @@ namespace ADO_NS
 			};
 
 			BodySkel->bSuppressNotifyEventDispatch = true;
+			SetSkelUpdateAnimInEditor(BodySkel, true);
 			BodySkel->SetForcedLOD(TargetBody.ActiveLOD + 1);
 			BodySkel->UpdateLODStatus();
 			ClothSkel->SetForcedLOD(FMath::Max(0, Config.ActiveLOD) + 1);
@@ -2517,7 +2579,8 @@ namespace ADO_NS
 			ClothSkel->bSuppressNotifyEventDispatch = true;
 			ClothSkel->bWaitForParallelClothTask = false;
 			ClothSkel->VisibilityBasedAnimTickOption = EVisibilityBasedAnimTickOption::AlwaysTickPoseAndRefreshBones;
-			SetReflectedBoolProp(ClothSkel, TEXT("bUpdateClothInEditor"), true);
+			SetSkelUpdateAnimInEditor(ClothSkel, true);
+			SetSkelUpdateClothInEditor(ClothSkel, true);
 
 			const float SafeHz = FMath::Clamp(Config.SubstepHz, 30.0f, 240.0f);
 			const float SubDt = 1.0f / SafeHz;

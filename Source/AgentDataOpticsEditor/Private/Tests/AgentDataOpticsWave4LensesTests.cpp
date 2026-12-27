@@ -957,6 +957,7 @@ bool FAgentDataOpticsWave4LensesTest::RunTest(const FString& Parameters)
 			NoClothMorphRep.FailureCode, FString(TEXT("CLOTH_MORPH_NO_CLOTH_DATA")));
 
 		UClass* ChaosCfgClass = FindObject<UClass>(nullptr, TEXT("/Script/ChaosCloth.ChaosClothConfig"));
+		UClass* ChaosSharedCfgClass = FindObject<UClass>(nullptr, TEXT("/Script/ChaosCloth.ChaosClothSharedSimConfig"));
 		auto BuildBustClothDress = [&](const FString& Name, float ChestMaxDistanceCm, float TetherScaleVal) -> TStrongObjectPtr<USkeletalMesh>
 		{
 			TStrongObjectPtr<USkeletalMesh> Dress = BuildTubeMesh(
@@ -971,15 +972,25 @@ bool FAgentDataOpticsWave4LensesTest::RunTest(const FString& Parameters)
 				});
 
 			UClothingAssetCommon* CA = NewObject<UClothingAssetCommon>(Dress.Get(), FName(*(Name + TEXT("_CA"))), RF_Transient);
+			if (FStructProperty* GuidProp = FindFProperty<FStructProperty>(CA->GetClass(), TEXT("AssetGuid")))
+			{
+				const FGuid NewGuid = FGuid::NewGuid();
+				GuidProp->CopyCompleteValue_InContainer(CA, &NewGuid);
+			}
 			CA->UsedBoneNames = { TEXT("clavicle_l"), TEXT("spine_03"), TEXT("pelvis") };
 			CA->UsedBoneIndices = { ClavLIdx, SpineIdx, PelvisIdx };
 			if (ChaosCfgClass)
 			{
-				UClothConfigBase* Cfg = reinterpret_cast<UClothConfigBase*>(NewObject<UObject>(CA, ChaosCfgClass, TEXT("ChaosClothConfig"), RF_Transient));
+				UClothConfigBase* Cfg = reinterpret_cast<UClothConfigBase*>(NewObject<UObject>(CA, ChaosCfgClass, ChaosCfgClass->GetFName(), RF_Transient));
 				SetReflectedFloat(reinterpret_cast<UObject*>(Cfg), TEXT("CollisionThickness"), 0.50f);
 				SetReflectedWeightedValue(reinterpret_cast<UObject*>(Cfg), TEXT("TetherStiffness"), 0.85f, 0.85f);
 				SetReflectedWeightedValue(reinterpret_cast<UObject*>(Cfg), TEXT("TetherScale"), TetherScaleVal, TetherScaleVal);
 				CA->ClothConfigs.Add(ChaosCfgClass->GetFName(), Cfg);
+			}
+			if (ChaosSharedCfgClass)
+			{
+				UClothConfigBase* SharedCfg = reinterpret_cast<UClothConfigBase*>(NewObject<UObject>(CA, ChaosSharedCfgClass, ChaosSharedCfgClass->GetFName(), RF_Transient));
+				CA->ClothConfigs.Add(ChaosSharedCfgClass->GetFName(), SharedCfg);
 			}
 
 			FClothLODDataCommon& CLod = CA->LodData.AddDefaulted_GetRef();
@@ -1028,6 +1039,20 @@ bool FAgentDataOpticsWave4LensesTest::RunTest(const FString& Parameters)
 				}
 			}
 			Dress->AddClothingAsset(CA);
+			{
+				FScopedSkeletalMeshPostEditChange ScopedPostEdit(Dress.Get());
+				const bool bBound = CA->BindToSkeletalMesh(Dress.Get(), 0, 0, 0);
+				if (bBound && Dress->GetImportedModel() && Dress->GetImportedModel()->LODModels.Num() > 0 &&
+					Dress->GetImportedModel()->LODModels[0].Sections.Num() > 0)
+				{
+					FSkeletalMeshLODModel& Lod0 = Dress->GetImportedModel()->LODModels[0];
+					const FSkelMeshSection& Sec0 = Lod0.Sections[0];
+					FSkelMeshSourceSectionUserData& UserData = Lod0.UserSectionsData.FindOrAdd(Sec0.OriginalDataSectionIndex);
+					UserData.CorrespondClothAssetIndex = Sec0.CorrespondClothAssetIndex;
+					UserData.ClothingData = Sec0.ClothingData;
+				}
+			}
+			FAssetCompilingManager::Get().FinishAllCompilation();
 			return Dress;
 		};
 
@@ -1099,9 +1124,24 @@ bool FAgentDataOpticsWave4LensesTest::RunTest(const FString& Parameters)
 		LiveDressComp->SetSkeletalMesh(CleanBustDress.Get());
 		Scene.AddComponent(LiveDressComp, FTransform::Identity);
 
+		const bool bPrevWorldSim = Scene.GetWorld() ? Scene.GetWorld()->bShouldSimulatePhysics : false;
+		if (Scene.GetWorld())
+		{
+			Scene.GetWorld()->bShouldSimulatePhysics = false;
+		}
+		LiveDressComp->SetUpdateClothInEditor(false);
+
 		const FADOClothMorphTransientReport LiveMorphRep = Sub->RunMorphExpansionClothTransientOptics(
 			LiveBodyComp, LiveDressComp, ExpandedBustPA.Get(),
 			TEXT("BustExtraLarge"), 0.0f, 1.0f, 0, 0, 0.05f, 0.20f, 120.0f, 0.5f, /*bRestoreStateOnExit=*/true);
+		if (Scene.GetWorld())
+		{
+			Scene.GetWorld()->bShouldSimulatePhysics = bPrevWorldSim;
+		}
+		TestTrue(TEXT("6c Editor world (bShouldSimulatePhysics=false) ran live 120 Hz cloth transient via SetUpdateClothInEditor"),
+			LiveMorphRep.bRanLiveTransientSimulation);
+		TestFalse(TEXT("6c GetUpdateClothInEditor restored to false and transient Editor cloth actors released on exit"),
+			LiveDressComp->GetUpdateClothInEditor() || LiveDressComp->GetClothingSimulationInteractor() != nullptr);
 		TestTrue(TEXT("6c Live component morph curve restored to 0.25 on exit"),
 			FMath::IsNearlyEqual(LiveBodyComp->GetMorphTarget(TEXT("BustExtraLarge")), 0.25f, 0.01f));
 		TestTrue(TEXT("6c Evaluated MorphTargetWeights[0] restored to 0.25 even with bEnableAnimation == false"),
