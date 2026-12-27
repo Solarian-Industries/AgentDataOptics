@@ -2271,53 +2271,118 @@ namespace ADO_NS
 		auto RefreshComponentMorphCurvesWithoutAnimEval = [](USkeletalMeshComponent* Comp)
 		{
 			if (!IsValid(Comp)) return;
-			// Join any in-flight parallel animation evaluation task safely via public GetBoneSpaceTransformsView()
+			TWeakObjectPtr<USkeletalMeshComponent> WeakComp(Comp);
+
+			// Join any in-flight parallel cloth simulation and animation evaluation tasks safely before touching transforms or curves
+			Comp->WaitForExistingParallelClothSimulation_GameThread();
+			if (!WeakComp.IsValid()) return;
 			(void)Comp->GetBoneSpaceTransformsView();
-			if (Comp->GetNumComponentSpaceTransforms() == 0)
+			if (!WeakComp.IsValid()) return;
+
+			if (Comp->GetNumComponentSpaceTransforms() == 0 && !Comp->LeaderPoseComponent.IsValid())
 			{
-				Comp->RefreshBoneTransforms(nullptr);
+				if (Comp->AllocateTransformData())
+				{
+					const bool bPrevEnableAnim = (Comp->bEnableAnimation != 0);
+					if (!bPrevEnableAnim)
+					{
+						Comp->bEnableAnimation = true;
+					}
+					Comp->RefreshBoneTransforms(nullptr);
+					if (!WeakComp.IsValid()) return;
+					Comp->bEnableAnimation = bPrevEnableAnim;
+				}
 			}
+
 			const USkeletalMesh* Mesh = Comp->GetSkeletalMeshAsset();
 			if (!IsValid(Mesh)) return;
 
-			Comp->ActiveMorphTargets.Reset();
-			Comp->MorphTargetWeights.SetNumZeroed(Mesh->GetMorphTargets().Num());
-
-			if (UAnimInstance* AnimInst = Comp->GetAnimInstance())
+			// Merge active AnimInstance / LinkedAnimInstances / PostProcessInstance morph curves FIRST (honoring
+			// GetAllowedAnimCurveEvaluate() and !GetDisablePostProcessBlueprint()), then overlay LeaderPoseComponent
+			// and explicit Comp->GetMorphTargetCurves() STRICTLY LAST so SetMorphTarget weights (including 0.0f)
+			// always win over clip/AnimBP curves without calling RefreshCurves() or advancing animation time.
+			TMap<FName, float> CombinedMorphCurves;
+			auto AccumulateInstMorphCurves = [&CombinedMorphCurves](const UAnimInstance* Inst)
 			{
-				AnimInst->RefreshCurves(Comp);
-				PRAGMA_DISABLE_DEPRECATION_WARNINGS
-				for (UAnimInstance* LinkedInst : AsConst(*Comp).GetLinkedAnimInstances())
+				if (IsValid(Inst))
 				{
-					if (IsValid(LinkedInst)) LinkedInst->RefreshCurves(Comp);
+					Inst->AppendAnimationCurveList(EAnimCurveType::MorphTargetCurve, CombinedMorphCurves);
 				}
-				PRAGMA_ENABLE_DEPRECATION_WARNINGS
-			}
-			else if (USkeletalMeshComponent* LeaderSMC = Cast<USkeletalMeshComponent>(Comp->LeaderPoseComponent.Get()); IsValid(LeaderSMC))
+			};
+			USkeletalMeshComponent* LeaderSMC = Cast<USkeletalMeshComponent>(Comp->LeaderPoseComponent.Get());
+			if (IsValid(LeaderSMC))
 			{
+				TWeakObjectPtr<USkeletalMeshComponent> WeakLeader(LeaderSMC);
+				LeaderSMC->WaitForExistingParallelClothSimulation_GameThread();
+				if (!WeakComp.IsValid() || !WeakLeader.IsValid()) return;
 				(void)LeaderSMC->GetBoneSpaceTransformsView();
-				if (UAnimInstance* LeaderAnim = LeaderSMC->GetAnimInstance())
+				if (!WeakComp.IsValid() || !WeakLeader.IsValid()) return;
+				if (LeaderSMC->GetAllowedAnimCurveEvaluate())
 				{
-					LeaderAnim->RefreshCurves(Comp);
-				}
-				if (LeaderSMC->GetMorphTargetCurves().Num() > 0)
-				{
-					FAnimationRuntime::AppendActiveMorphTargets(Mesh, LeaderSMC->GetMorphTargetCurves(), Comp->ActiveMorphTargets, Comp->MorphTargetWeights);
+					AccumulateInstMorphCurves(LeaderSMC->GetAnimInstance());
+					PRAGMA_DISABLE_DEPRECATION_WARNINGS
+					for (const UAnimInstance* LinkedInst : AsConst(*LeaderSMC).GetLinkedAnimInstances())
+					{
+						AccumulateInstMorphCurves(LinkedInst);
+					}
+					PRAGMA_ENABLE_DEPRECATION_WARNINGS
+					if (!LeaderSMC->GetDisablePostProcessBlueprint())
+					{
+						AccumulateInstMorphCurves(LeaderSMC->GetPostProcessInstance());
+					}
 				}
 			}
-			if (UAnimInstance* PostInst = Comp->GetPostProcessInstance())
+			if (Comp->GetAllowedAnimCurveEvaluate())
 			{
-				PostInst->RefreshCurves(Comp);
+				if (!IsValid(LeaderSMC))
+				{
+					AccumulateInstMorphCurves(Comp->GetAnimInstance());
+					PRAGMA_DISABLE_DEPRECATION_WARNINGS
+					for (const UAnimInstance* LinkedInst : AsConst(*Comp).GetLinkedAnimInstances())
+					{
+						AccumulateInstMorphCurves(LinkedInst);
+					}
+					PRAGMA_ENABLE_DEPRECATION_WARNINGS
+				}
+				if (!Comp->GetDisablePostProcessBlueprint())
+				{
+					AccumulateInstMorphCurves(Comp->GetPostProcessInstance());
+				}
 			}
-			if (Comp->GetMorphTargetCurves().Num() > 0)
+			if (IsValid(LeaderSMC))
 			{
-				FAnimationRuntime::AppendActiveMorphTargets(Mesh, Comp->GetMorphTargetCurves(), Comp->ActiveMorphTargets, Comp->MorphTargetWeights);
+				for (const auto& KV : LeaderSMC->GetMorphTargetCurves())
+				{
+					CombinedMorphCurves.Add(KV.Key, KV.Value);
+				}
+			}
+			for (const auto& KV : Comp->GetMorphTargetCurves())
+			{
+				CombinedMorphCurves.Add(KV.Key, KV.Value);
 			}
 
+			Comp->ActiveMorphTargets.Reset();
+			Comp->MorphTargetWeights.Init(0.0f, Mesh->GetMorphTargets().Num());
+			if (CombinedMorphCurves.Num() > 0)
+			{
+				FAnimationRuntime::AppendActiveMorphTargets(Mesh, CombinedMorphCurves, Comp->ActiveMorphTargets, Comp->MorphTargetWeights);
+			}
+
+			// Bump bone transform revision + force MeshObject update via public ClearMotionVector(), refresh kinematic/per-poly
+			// physics bodies, and mark render/cloth state dirty (deferring SendAllEndOfFrameUpdates() to scope exit so repeated
+			// unrendered updates never overwrite Slot.DynamicData in UE 5.9 FSkeletalMeshUpdateChannel::Replay).
+			Comp->ClearMotionVector();
+			if (Comp->GetNumComponentSpaceTransforms() > 0 && (Comp->Bodies.Num() > 0 || Comp->bEnablePerPolyCollision))
+			{
+				Comp->UpdateKinematicBonesToAnim(Comp->GetComponentSpaceTransforms(), ETeleportType::TeleportPhysics, /*bNeedsSkinning=*/true);
+			}
 			Comp->RefreshFollowerComponents();
 			Comp->UpdateComponentToWorld();
 			Comp->FinalizeBoneTransform();
+			if (!WeakComp.IsValid()) return;
+			Comp->MarkRenderTransformDirty();
 			Comp->MarkRenderDynamicDataDirty();
+			Comp->UpdateClothTransform();
 		};
 
 		// Optional Live 120 Hz Two-Phase Transient Simulation when BodySkel & ClothSkel are registered in a valid UWorld
@@ -2328,6 +2393,7 @@ namespace ADO_NS
 			const TMap<FName, float> SavedMorphCurves = BodySkel->GetMorphTargetCurves();
 			const int32 PrevBodyForcedLod = BodySkel->GetForcedLOD();
 			const int32 PrevClothForcedLod = ClothSkel->GetForcedLOD();
+			const bool bPrevBodySuppress = (BodySkel->bSuppressNotifyEventDispatch != 0);
 			const bool bPrevClothInEditor = GetReflectedBoolProp(ClothSkel, TEXT("bUpdateClothInEditor"), false);
 			const EVisibilityBasedAnimTickOption PrevClothVisTick = ClothSkel->VisibilityBasedAnimTickOption;
 			const bool bPrevWaitParallel = (ClothSkel->bWaitForParallelClothTask != 0);
@@ -2371,10 +2437,20 @@ namespace ADO_NS
 
 			ON_SCOPE_EXIT
 			{
+				USkeletalMeshComponent* B = WeakBody.Get();
+				USkeletalMeshComponent* C = WeakCloth.Get();
+				if (IsValid(B))
+				{
+					B->WaitForExistingParallelClothSimulation_GameThread();
+				}
+				if (IsValid(C) && C != B)
+				{
+					C->WaitForExistingParallelClothSimulation_GameThread();
+				}
 				if (Config.bRestoreStateOnExit)
 				{
-					USkeletalMeshComponent* B = WeakBody.Get();
-					USkeletalMeshComponent* C = WeakCloth.Get();
+					B = WeakBody.Get();
+					C = WeakCloth.Get();
 					if (IsValid(B))
 					{
 						if (bOverrideSingleMeshPA)
@@ -2389,7 +2465,13 @@ namespace ADO_NS
 							B->SetMorphTarget(KV.Key, KV.Value, false);
 						}
 						RefreshComponentMorphCurvesWithoutAnimEval(B);
+						if (WeakBody.IsValid())
+						{
+							WeakBody->bSuppressNotifyEventDispatch = bPrevBodySuppress;
+						}
 					}
+					C = WeakCloth.Get();
+					B = WeakBody.Get();
 					if (IsValid(C))
 					{
 						if (UPhysicsAsset* AddedPA = WeakTempPA.Get(); IsValid(AddedPA) && IsValid(B))
@@ -2402,20 +2484,24 @@ namespace ADO_NS
 						{
 							RefreshComponentMorphCurvesWithoutAnimEval(C);
 						}
-						C->bSuppressNotifyEventDispatch = bPrevClothSuppress;
-						SetReflectedBoolProp(C, TEXT("bUpdateClothInEditor"), bPrevClothInEditor);
-						C->VisibilityBasedAnimTickOption = PrevClothVisTick;
-						C->bWaitForParallelClothTask = bPrevWaitParallel;
-						C->RecreateClothingActors();
-						C->UpdateClothTransform();
+						if (WeakCloth.IsValid())
+						{
+							WeakCloth->bSuppressNotifyEventDispatch = bPrevClothSuppress;
+							SetReflectedBoolProp(WeakCloth.Get(), TEXT("bUpdateClothInEditor"), bPrevClothInEditor);
+							WeakCloth->VisibilityBasedAnimTickOption = PrevClothVisTick;
+							WeakCloth->bWaitForParallelClothTask = bPrevWaitParallel;
+							WeakCloth->RecreateClothingActors();
+							WeakCloth->UpdateClothTransform();
+						}
 					}
-					if (UWorld* W = WeakWorld.Get(); IsValid(W))
-					{
-						W->SendAllEndOfFrameUpdates();
-					}
+				}
+				if (UWorld* W = WeakWorld.Get(); IsValid(W))
+				{
+					W->SendAllEndOfFrameUpdates();
 				}
 			};
 
+			BodySkel->bSuppressNotifyEventDispatch = true;
 			BodySkel->SetForcedLOD(TargetBody.ActiveLOD + 1);
 			BodySkel->UpdateLODStatus();
 			ClothSkel->SetForcedLOD(FMath::Max(0, Config.ActiveLOD) + 1);
