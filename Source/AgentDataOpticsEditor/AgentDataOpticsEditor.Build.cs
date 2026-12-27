@@ -33,6 +33,7 @@ public class AgentDataOpticsEditor : ModuleRules
 			"StaticMeshDescription",
 			"SkeletalMeshDescription",
 			"AnimationCore",
+			"ClothingSystemRuntimeCommon",
 			"ImageCore",
 			"Json",
 			"JsonUtilities"

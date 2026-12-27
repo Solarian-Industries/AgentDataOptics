@@ -857,6 +857,60 @@ public:
 		int32 StripResolution = 384);
 
 	/**
+	 * Audits a garment or character mesh/component's vertical outer silhouette continuity (R_left(Z), R_right(Z),
+	 * Y_front(Z), Y_back(Z)) and opening/trim/hem rim loops across BOTH single-walled 1-manifold open borders AND
+	 * watertight double-walled 155..180 deg fold rims. Catches horizontal hip/sub-gluteal shelf ledges, sustained
+	 * high-frequency shin/skirt ripple oscillations, neckline/V-neck opening width drift vs an optional stature-normalized
+	 * unaltered reference mesh, anterior V-neck apex bowtie crossovers, and localized hem snag arches or rolled-back
+	 * hem curls. Emits a pure-C++ 4-panel orthographic diagnostic strip PNG (Live GPU & -NullRHI).
+	 * Units: mm (shelf step, ripple amplitude, hem snag arch/drop), cm (widths/heights), deg (hem curl), ratio 0..1 (drift).
+	 * Failure codes: SILHOUETTE_INVALID_TARGET, SILHOUETTE_UNREADABLE_MESH, SILHOUETTE_UNREADABLE_REFERENCE,
+	 * SILHOUETTE_SLOPE_REVERSAL_SHELF, SILHOUETTE_LIMB_RIPPLE_OSCILLATION, TRIM_OPENING_WIDTH_DRIFT_OR_CROSSOVER,
+	 * HEM_LEVELNESS_OR_SNAG_ARCH, or NONE.
+	 */
+	UFUNCTION(BlueprintCallable, Category = "AgentDataOptics|SilhouetteTrim", meta = (AICallable, AIAccessMode = "Read"))
+	FADOSilhouetteAndTrimReport AuditSilhouetteAndTrimFidelity(
+		UObject* TargetMeshOrComponent,
+		UObject* OptionalReferenceUnalteredMeshOrComponent = nullptr,
+		int32 ActiveLOD = 0,
+		float MaxAllowedShelfStepMm = 18.0f,
+		float MinRippleAmplitudeMm = 8.0f,
+		int32 MinRippleAlternations = 3,
+		float MaxAllowedNecklineWidthDriftRatio = 0.25f,
+		float MaxAllowedHemSnagArchMm = 35.0f,
+		const FString& OptionalDiagnosticStripPngPath = TEXT(""),
+		int32 StripResolution = 384);
+
+	/**
+	 * Audits compiled UClothingAssetCommon weight maps, Geodesic/Euclidean tether anchor graphs, zero-link reflected
+	 * ChaosClothConfig parameters (Friction, CollisionThickness, TetherScale, TetherStiffness, FlatnessRatio,
+	 * AnimDriveStiffness over dynamic tissue), AND live simulated cloth geometry (GetCurrentClothingData_AnyThread()
+	 * transformed via ComponentRelativeTransform into Component Space, or GPU VRAM fallback) for limb-anchored tethers,
+	 * double-wall kinematic/dynamic pin desync, zero-slack tissue pinning, self-fold gashes or rolled-hem curls,
+	 * glued sub-cloth tangential slip against an optional moving body component, and stride-coplanar inter-thigh vacuum
+	 * suction (smoothly scaling allowance with live sagittal thigh split so wide strides never false-fire). Emits a
+	 * pure-C++ 4-panel orthographic diagnostic strip PNG (zero ChaosCloth plugin link dependency; Live GPU & -NullRHI).
+	 * Units: ratio 0..1 (limb tether, pin desync, slip), deg (self-fold crease), mm (inter-thigh suction), cm (locations/split).
+	 * Failure codes: CLOTH_SOLVER_INVALID_TARGET, CLOTH_SOLVER_NO_CLOTH_DATA, CLOTH_SOLVER_UNREADABLE_ANIMATION,
+	 * CLOTH_TETHER_ANCHORED_TO_LIMB, CLOTH_DOUBLE_WALL_PIN_DESYNC, CLOTH_ZERO_SLACK_OVER_DYNAMIC_TISSUE,
+	 * CLOTH_SELF_FOLD_GASH_OR_HEM_CURL, CLOTH_SUBCLOTH_SLIP_GLUED, CLOTH_STRIDE_INTER_THIGH_SUCTION, or NONE.
+	 */
+	UFUNCTION(BlueprintCallable, Category = "AgentDataOptics|ClothSolver", meta = (AICallable, AIAccessMode = "Read"))
+	FADOClothSolverOpticsReport AuditClothSolverAndSubClothSlip(
+		UObject* TargetClothMeshOrComponent,
+		UObject* OptionalUnderlyingBodyComponent = nullptr,
+		UAnimSequenceBase* OptionalAnimationAsset = nullptr,
+		int32 ActiveLOD = 0,
+		float MaxAllowedLimbTetherRatio = 0.05f,
+		float MaxAllowedDoubleWallPinDesyncRatio = 0.05f,
+		float MaxAllowedDynamicTissueFriction = 0.90f,
+		float MaxAllowedSelfFoldCreaseDeg = 135.0f,
+		float MinExpectedSubClothSlipRatio = 0.10f,
+		float MaxAllowedInterThighSuctionMm = 28.0f,
+		const FString& OptionalDiagnosticStripPngPath = TEXT(""),
+		int32 StripResolution = 384);
+
+	/**
 	 * Optional Bridge to GameAssetPipeline Tier-2 Learned Optics (scripts/data_optics.py character).
 	 * Runs out-of-process via Python (reusing OptionalServerUrl when warm) and parses learned_optics_report.json.
 	 */

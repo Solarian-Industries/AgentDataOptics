@@ -2,6 +2,7 @@
 
 #include "AgentDataOpticsSubsystem.h"
 
+#include "ADO/ADO_ClothSolverOptics.h"
 #include "ADO/ADO_ContourSymmetry.h"
 #include "ADO/ADO_DeformationDiff.h"
 #include "ADO/ADO_Destructible.h"
@@ -20,6 +21,7 @@
 #include "ADO/ADO_PoseIntegrity.h"
 #include "ADO/ADO_RhiGuards.h"
 #include "ADO/ADO_SeamDiff.h"
+#include "ADO/ADO_SilhouetteAndTrimOptics.h"
 #include "ADO/ADO_SkinCache.h"
 #include "ADO/ADO_SkinWeightOptics.h"
 #include "ADO/ADO_TopologyAudit.h"
@@ -3484,6 +3486,223 @@ FADOPhysicsAssetOpticsReport UAgentDataOpticsSubsystem::AuditPhysicsAssetCollide
 	return Out;
 }
 
+FADOSilhouetteAndTrimReport UAgentDataOpticsSubsystem::AuditSilhouetteAndTrimFidelity(
+	UObject* TargetMeshOrComponent,
+	UObject* OptionalReferenceUnalteredMeshOrComponent,
+	int32 ActiveLOD,
+	float MaxAllowedShelfStepMm,
+	float MinRippleAmplitudeMm,
+	int32 MinRippleAlternations,
+	float MaxAllowedNecklineWidthDriftRatio,
+	float MaxAllowedHemSnagArchMm,
+	const FString& OptionalDiagnosticStripPngPath,
+	int32 StripResolution)
+{
+	FADOSilhouetteAndTrimReport Out;
+	if (IsRejectedTemplateObject(TargetMeshOrComponent))
+	{
+		Out.bPassed = false;
+		Out.FailureCode = TEXT("SILHOUETTE_INVALID_TARGET");
+		Out.FailureCodes.Add(TEXT("SILHOUETTE_INVALID_TARGET"));
+		Out.SummaryLog = TEXT("[AgentDataOptics — SilhouetteTrim] Rejected invalid or CDO/Blueprint template target.");
+		return Out;
+	}
+	if (OptionalReferenceUnalteredMeshOrComponent != nullptr &&
+		IsRejectedTemplateObject(OptionalReferenceUnalteredMeshOrComponent))
+	{
+		Out.bPassed = false;
+		Out.FailureCode = TEXT("SILHOUETTE_UNREADABLE_REFERENCE");
+		Out.FailureCodes.Add(TEXT("SILHOUETTE_UNREADABLE_REFERENCE"));
+		Out.SummaryLog = TEXT("[AgentDataOptics — SilhouetteTrim] Rejected invalid or CDO/Blueprint template reference mesh.");
+		return Out;
+	}
+#if ADO_WITH_SILHOUETTE_TRIM_OPTICS
+	ADO_NS::FSilhouetteAndTrimConfig Cfg;
+	Cfg.ActiveLOD = ActiveLOD;
+	Cfg.MaxAllowedShelfStepMm = MaxAllowedShelfStepMm;
+	Cfg.MinRippleAmplitudeMm = MinRippleAmplitudeMm;
+	Cfg.MinRippleAlternations = MinRippleAlternations;
+	Cfg.MaxAllowedNecklineWidthDriftRatio = MaxAllowedNecklineWidthDriftRatio;
+	Cfg.MaxAllowedHemSnagArchMm = MaxAllowedHemSnagArchMm;
+	Cfg.OptionalDiagnosticStripPngPath = OptionalDiagnosticStripPngPath;
+	Cfg.StripResolution = StripResolution;
+
+	const ADO_NS::FSilhouetteAndTrimReport In = ADO_NS::AuditSilhouetteAndTrimFidelity(
+		TargetMeshOrComponent,
+		OptionalReferenceUnalteredMeshOrComponent,
+		Cfg);
+
+	Out.bPassed = In.bPassed;
+	Out.bUsedHardwareRhi = In.bUsedHardwareRhi;
+	Out.TargetName = In.TargetName;
+	Out.ReferenceName = In.ReferenceName;
+	Out.FailureCode = In.FailureCode;
+	Out.FailureCodes = In.FailureCodes;
+	Out.EvaluatedLod = In.EvaluatedLod;
+	Out.OuterVertexCount = In.OuterVertexCount;
+	Out.EvaluatedBandCount = In.EvaluatedBandCount;
+	Out.bIsDoubleWalledMesh = In.bIsDoubleWalledMesh;
+	Out.DetectedRimLoopCount = In.DetectedRimLoopCount;
+	Out.WorstShelfStepMm = In.WorstShelfStepMm;
+	Out.WorstShelfProfileName = In.WorstShelfProfileName;
+	Out.WorstShelfHeightZCm = In.WorstShelfHeightZCm;
+	Out.ShelfDefectCount = In.ShelfDefectCount;
+	Out.WorstRippleAlternationCount = In.WorstRippleAlternationCount;
+	Out.WorstRippleAmplitudeMm = In.WorstRippleAmplitudeMm;
+	Out.WorstRippleProfileName = In.WorstRippleProfileName;
+	Out.bDetectedNecklineLoop = In.bDetectedNecklineLoop;
+	Out.NecklineOpeningWidthCm = In.NecklineOpeningWidthCm;
+	Out.ReferenceNecklineWidthCm = In.ReferenceNecklineWidthCm;
+	Out.NecklineWidthDriftRatio = In.NecklineWidthDriftRatio;
+	Out.NecklineCrossoverCount = In.NecklineCrossoverCount;
+	Out.bDetectedHemLoop = In.bDetectedHemLoop;
+	Out.HemLocalizedSnagArchMm = In.HemLocalizedSnagArchMm;
+	Out.HemTotalLevelDropMm = In.HemTotalLevelDropMm;
+	Out.HemMaxBackRollCurlDeg = In.HemMaxBackRollCurlDeg;
+	Out.ProfileBands.Reserve(In.ProfileBands.Num());
+	for (const ADO_NS::FSilhouetteBandSample& S : In.ProfileBands)
+	{
+		FADOSilhouetteBandSample Dst;
+		Dst.HeightZCm = S.HeightZCm;
+		Dst.NormalizedHeight = S.NormalizedHeight;
+		Dst.LeftExtentCm = S.LeftExtentCm;
+		Dst.RightExtentCm = S.RightExtentCm;
+		Dst.FrontExtentCm = S.FrontExtentCm;
+		Dst.BackExtentCm = S.BackExtentCm;
+		Out.ProfileBands.Add(MoveTemp(Dst));
+	}
+	Out.RimLoops.Reserve(In.RimLoops.Num());
+	for (const ADO_NS::FTrimRimLoopSummary& L : In.RimLoops)
+	{
+		FADOTrimRimLoopSummary Dst;
+		Dst.LoopRole = L.LoopRole;
+		Dst.RimKind = L.RimKind;
+		Dst.EdgeCount = L.EdgeCount;
+		Dst.bIsClosedLoop = L.bIsClosedLoop;
+		Dst.MeanHeightZCm = L.MeanHeightZCm;
+		Dst.OpeningWidthCm = L.OpeningWidthCm;
+		Dst.OpeningDepthCm = L.OpeningDepthCm;
+		Dst.HeightSpanCm = L.HeightSpanCm;
+		Dst.LocalizedSnagArchMm = L.LocalizedSnagArchMm;
+		Dst.MidlineCrossoverCount = L.MidlineCrossoverCount;
+		Dst.MaxBackRollCurlDeg = L.MaxBackRollCurlDeg;
+		Out.RimLoops.Add(MoveTemp(Dst));
+	}
+	Out.DiagnosticStripPngPath = In.DiagnosticStripPngPath;
+	Out.SummaryJson = In.SummaryJson;
+	Out.SummaryLog = In.SummaryLog;
+#else
+	Out.bPassed = false;
+	Out.FailureCode = TEXT("SILHOUETTE_TRIM_DISABLED");
+	Out.FailureCodes.Add(TEXT("SILHOUETTE_TRIM_DISABLED"));
+	Out.SummaryLog = TEXT("[AgentDataOptics — SilhouetteTrim] silhouette_trim_optics slice disabled at compile time (ADO_WITH_SILHOUETTE_TRIM_OPTICS=0).");
+#endif
+	return Out;
+}
+
+FADOClothSolverOpticsReport UAgentDataOpticsSubsystem::AuditClothSolverAndSubClothSlip(
+	UObject* TargetClothMeshOrComponent,
+	UObject* OptionalUnderlyingBodyComponent,
+	UAnimSequenceBase* OptionalAnimationAsset,
+	int32 ActiveLOD,
+	float MaxAllowedLimbTetherRatio,
+	float MaxAllowedDoubleWallPinDesyncRatio,
+	float MaxAllowedDynamicTissueFriction,
+	float MaxAllowedSelfFoldCreaseDeg,
+	float MinExpectedSubClothSlipRatio,
+	float MaxAllowedInterThighSuctionMm,
+	const FString& OptionalDiagnosticStripPngPath,
+	int32 StripResolution)
+{
+	FADOClothSolverOpticsReport Out;
+	if (IsRejectedTemplateObject(TargetClothMeshOrComponent) ||
+		IsRejectedTemplateObject(OptionalUnderlyingBodyComponent) ||
+		IsRejectedTemplateObject(OptionalAnimationAsset))
+	{
+		Out.bPassed = false;
+		Out.FailureCode = TEXT("CLOTH_SOLVER_INVALID_TARGET");
+		Out.FailureCodes.Add(TEXT("CLOTH_SOLVER_INVALID_TARGET"));
+		Out.SummaryLog = TEXT("[AgentDataOptics — ClothSolverOptics] Rejected invalid or CDO/Blueprint template input.");
+		return Out;
+	}
+#if ADO_WITH_CLOTH_SOLVER_OPTICS
+	ADO_NS::FClothSolverOpticsConfig Cfg;
+	Cfg.ActiveLOD = ActiveLOD;
+	Cfg.MaxAllowedLimbTetherRatio = MaxAllowedLimbTetherRatio;
+	Cfg.MaxAllowedDoubleWallPinDesyncRatio = MaxAllowedDoubleWallPinDesyncRatio;
+	Cfg.MaxAllowedDynamicTissueFriction = MaxAllowedDynamicTissueFriction;
+	Cfg.MaxAllowedSelfFoldCreaseDeg = MaxAllowedSelfFoldCreaseDeg;
+	Cfg.MinExpectedSubClothSlipRatio = MinExpectedSubClothSlipRatio;
+	Cfg.MaxAllowedInterThighSuctionMm = MaxAllowedInterThighSuctionMm;
+	Cfg.OptionalDiagnosticStripPngPath = OptionalDiagnosticStripPngPath;
+	Cfg.StripResolution = StripResolution;
+
+	const ADO_NS::FClothSolverOpticsReport In = ADO_NS::AuditClothSolverAndSubClothSlip(
+		TargetClothMeshOrComponent,
+		OptionalUnderlyingBodyComponent,
+		OptionalAnimationAsset,
+		Cfg);
+
+	Out.bPassed = In.bPassed;
+	Out.bUsedHardwareRhi = In.bUsedHardwareRhi;
+	Out.bReadLiveClothSimData = In.bReadLiveClothSimData;
+	Out.TargetName = In.TargetName;
+	Out.UnderlyingBodyName = In.UnderlyingBodyName;
+	Out.FailureCode = In.FailureCode;
+	Out.FailureCodes = In.FailureCodes;
+	Out.EvaluatedLod = In.EvaluatedLod;
+	Out.AuditedClothingAssetCount = In.AuditedClothingAssetCount;
+	Out.SimVertexCount = In.SimVertexCount;
+	Out.KinematicVertexCount = In.KinematicVertexCount;
+	Out.DynamicVertexCount = In.DynamicVertexCount;
+	Out.AuditedTorsoSkirtTetherCount = In.AuditedTorsoSkirtTetherCount;
+	Out.LimbAnchoredTetherCount = In.LimbAnchoredTetherCount;
+	Out.LimbAnchoredTetherRatio = In.LimbAnchoredTetherRatio;
+	Out.WorstLimbAnchorBoneName = In.WorstLimbAnchorBoneName;
+	Out.PairedDoubleWallVertCount = In.PairedDoubleWallVertCount;
+	Out.DoubleWallPinDesyncCount = In.DoubleWallPinDesyncCount;
+	Out.DoubleWallPinDesyncRatio = In.DoubleWallPinDesyncRatio;
+	Out.bReflectedChaosConfig = In.bReflectedChaosConfig;
+	Out.ReflectedFrictionCoefficient = In.ReflectedFrictionCoefficient;
+	Out.ReflectedCollisionThicknessCm = In.ReflectedCollisionThicknessCm;
+	Out.ReflectedTetherScaleLow = In.ReflectedTetherScaleLow;
+	Out.ReflectedTetherStiffnessLow = In.ReflectedTetherStiffnessLow;
+	Out.ReflectedFlatnessRatioLow = In.ReflectedFlatnessRatioLow;
+	Out.ZeroSlackDynamicTissueVertCount = In.ZeroSlackDynamicTissueVertCount;
+	Out.WorstSelfFoldCreaseDeg = In.WorstSelfFoldCreaseDeg;
+	Out.SelfFoldGashEdgeCount = In.SelfFoldGashEdgeCount;
+	Out.bMeasuredSubClothSlip = In.bMeasuredSubClothSlip;
+	Out.MedianBodyTangentialDispCm = In.MedianBodyTangentialDispCm;
+	Out.SubClothTangentialSlipRatio = In.SubClothTangentialSlipRatio;
+	Out.bMeasuredInterThighSuction = In.bMeasuredInterThighSuction;
+	Out.LiveSagittalThighSplitCm = In.LiveSagittalThighSplitCm;
+	Out.AllowedInterThighSuctionMm = In.AllowedInterThighSuctionMm;
+	Out.WorstInterThighSuctionMm = In.WorstInterThighSuctionMm;
+	Out.InterThighSuctionVertCount = In.InterThighSuctionVertCount;
+	Out.TopOffenders.Reserve(In.TopOffenders.Num());
+	for (const ADO_NS::FClothSolverOffender& Src : In.TopOffenders)
+	{
+		FADOClothSolverOffender Dst;
+		Dst.AssetOrSectionName = Src.AssetOrSectionName;
+		Dst.IssueType = Src.IssueType;
+		Dst.BoneName = Src.BoneName;
+		Dst.SeverityValue = Src.SeverityValue;
+		Dst.LocationCm = Src.LocationCm;
+		Dst.Detail = Src.Detail;
+		Out.TopOffenders.Add(MoveTemp(Dst));
+	}
+	Out.DiagnosticStripPngPath = In.DiagnosticStripPngPath;
+	Out.SummaryJson = In.SummaryJson;
+	Out.SummaryLog = In.SummaryLog;
+#else
+	Out.bPassed = false;
+	Out.FailureCode = TEXT("CLOTH_SOLVER_DISABLED");
+	Out.FailureCodes.Add(TEXT("CLOTH_SOLVER_DISABLED"));
+	Out.SummaryLog = TEXT("[AgentDataOptics — ClothSolverOptics] cloth_solver_optics slice disabled at compile time (ADO_WITH_CLOTH_SOLVER_OPTICS=0).");
+#endif
+	return Out;
+}
+
 FString UAgentDataOpticsSubsystem::GetAgentCapabilitiesJson() const
 {
 	TSharedRef<FJsonObject> Root = MakeShared<FJsonObject>();
@@ -3521,6 +3740,8 @@ FString UAgentDataOpticsSubsystem::GetAgentCapabilitiesJson() const
 	Slices->SetBoolField(TEXT("perf_optics"), ADO_WITH_PERF_OPTICS != 0);
 	Slices->SetBoolField(TEXT("skin_weight_optics"), ADO_WITH_SKIN_WEIGHT_OPTICS != 0);
 	Slices->SetBoolField(TEXT("physics_asset_optics"), ADO_WITH_PHYSICS_ASSET_OPTICS != 0);
+	Slices->SetBoolField(TEXT("silhouette_trim_optics"), ADO_WITH_SILHOUETTE_TRIM_OPTICS != 0);
+	Slices->SetBoolField(TEXT("cloth_solver_optics"), ADO_WITH_CLOTH_SOLVER_OPTICS != 0);
 	Slices->SetBoolField(TEXT("geometry_cache"), bGeoCacheActive);
 	Slices->SetBoolField(TEXT("python_bridge"), true);
 	Root->SetObjectField(TEXT("compiled_slices"), Slices);
@@ -3599,6 +3820,8 @@ FString UAgentDataOpticsSubsystem::GetAgentCapabilitiesJson() const
 	Lenses.Add(MakeLens(TEXT("compare_frame_performance_optics"), TEXT("Wave-to-wave before/after comparison of two RunFramePerformanceDataOptics JSON reports (file paths or inline JSON), returning speedup factor, frame/GPU/draw/deformer deltas, top improved/regressed GPU self-time passes, and regression flag"), TEXT("ms deltas, speedup ratio, counts"), TEXT("Returns valid, regressed, speedup_factor, top_improved_passes, top_regressed_passes")));
 	Lenses.Add(MakeLens(TEXT("audit_skeletal_skin_weights_and_deformation_stages"), TEXT("3-Stage Deformation Attribution (Stage A RestPose vs Stage B PosedLBS via live/anim/synthetic stress poses ArmsDown_Idle/ArmsOverhead/Stride vs Stage C LiveGPU/Cloth/Deformer VRAM) + cross-region skin-weight contamination audit (co-weighted disjoint bone pairs & 3D bone-capsule spatial host mismatches + unnormalized/zero weights) + pure-C++ 4-panel orthographic diagnostic strip PNG"), TEXT("0..1 weights, stretch ratio, deg creases, cm centroids"), TEXT("SKIN_WEIGHT_INVALID_TARGET, SKIN_WEIGHT_UNREADABLE_DATA, STAGE_A_REST_POSE_DEFECT, SKIN_WEIGHT_UNNORMALIZED_OR_ZERO, SKIN_WEIGHT_CROSS_REGION_LEAK, STAGE_B_LBS_FOLD_OR_STRETCH_SPIKE, STAGE_C_SIM_OR_DEFORMER_FOLD_OR_STRETCH_SPIKE")));
 	Lenses.Add(MakeLens(TEXT("audit_physics_asset_colliders"), TEXT("3D UPhysicsAsset collider-vs-skin & motion envelope audit across Sphere/Sphyl/TaperedCapsule/Box/Convex primitives (+ optional companion/follower PA): detects oversized protruding capsules, uncovered skin gaps, skin-referenced longitudinal step cliffs, stacked duplicate overlaps, and mid-air motion protrusion + pure-C++ 4-panel orthographic strip PNG"), TEXT("mm protrusion/uncovered/step/midair, sec time, cm locations"), TEXT("PHYSICS_ASSET_INVALID_TARGET, PHYSICS_ASSET_MISSING, PHYSICS_ASSET_EMPTY, PHYSICS_ASSET_UNREADABLE_MESH, PHYSICS_ASSET_UNREADABLE_ANIMATION, COLLIDER_SKIN_OVERSHOOT_BULGE, COLLIDER_UNCOVERED_LIMB_GAP, COLLIDER_LONGITUDINAL_STEP_CLIFF, COLLIDER_DUPLICATE_OVERLAP, COLLIDER_MIDAIR_PROTRUSION_IN_MOTION")));
+	Lenses.Add(MakeLens(TEXT("audit_silhouette_and_trim_fidelity"), TEXT("Vertical outer silhouette continuity (R_left(Z), R_right(Z), Y_front(Z), Y_back(Z)) and opening/trim/hem rim loop audit across BOTH single-walled 1-manifold borders AND watertight double-walled 155..180 deg fold rims: detects horizontal hip/sub-gluteal shelves, high-frequency shin/skirt ripples, V-neck width drift (vs optional stature-normalized reference) or apex bowtie crossovers, and localized hem snag arches or rolled-back hem curls + pure-C++ 4-panel strip PNG"), TEXT("mm shelf/ripple/snag, cm widths/heights, deg curl, 0..1 drift"), TEXT("SILHOUETTE_INVALID_TARGET, SILHOUETTE_UNREADABLE_MESH, SILHOUETTE_UNREADABLE_REFERENCE, SILHOUETTE_SLOPE_REVERSAL_SHELF, SILHOUETTE_LIMB_RIPPLE_OSCILLATION, TRIM_OPENING_WIDTH_DRIFT_OR_CROSSOVER, HEM_LEVELNESS_OR_SNAG_ARCH")));
+	Lenses.Add(MakeLens(TEXT("audit_cloth_solver_and_sub_cloth_slip"), TEXT("Compiled UClothingAssetCommon weight-map & Geodesic/Euclidean tether graph audit + zero-link reflected ChaosClothConfig parameters + live FClothSimulData / GPU VRAM self-fold gash, decoupled body-vs-cloth tangential slip, and stride-coplanar inter-thigh suction audit (scales allowance with live sagittal thigh split) + pure-C++ 4-panel strip PNG"), TEXT("0..1 ratios, deg crease, mm suction, cm split/locations"), TEXT("CLOTH_SOLVER_INVALID_TARGET, CLOTH_SOLVER_NO_CLOTH_DATA, CLOTH_SOLVER_UNREADABLE_ANIMATION, CLOTH_TETHER_ANCHORED_TO_LIMB, CLOTH_DOUBLE_WALL_PIN_DESYNC, CLOTH_ZERO_SLACK_OVER_DYNAMIC_TISSUE, CLOTH_SELF_FOLD_GASH_OR_HEM_CURL, CLOTH_SUBCLOTH_SLIP_GLUED, CLOTH_STRIDE_INTER_THIGH_SUCTION")));
 	Lenses.Add(MakeLens(TEXT("run_external_learned_character_optics"), TEXT("Optional GameAssetPipeline Tier-2 bridge (InsightFace + DINOv2 + LPIPS + DSINE + MediaPipe Hands)"), TEXT("cosine, deg, ratios"), TEXT("FACE_DETECTION_COLLAPSE, FACE_IDENTITY_DRIFT, FACE_NORMAL_RELIEF_CAMOUFLAGE, HAND_ANATOMY_COLLAPSE")));
 	Lenses.Add(MakeLens(TEXT("build_blind_critic_packet"), TEXT("Optional GameAssetPipeline Tier-3 sanitized neutral packet builder (zero filename/verdict leaks)"), TEXT("max 4 strips <= 2048px"), TEXT("Returns success, packet_id, packet_directory, prompt_file_path, verdict_schema_path")));
 	Lenses.Add(MakeLens(TEXT("route_data_optics_escalation"), TEXT("Optional Upstream-vs-Downstream router with deterministic max-2-iteration Stop Polishing Garbage gate"), TEXT("exit codes: 0 SHIP, 1 FIX_DOWNSTREAM, 3 REJECT_UPSTREAM_REROLL, 4 ESCALATE_BLIND_CRITIC"), TEXT("SHIP, FIX_DOWNSTREAM, REJECT_UPSTREAM_REROLL, ESCALATE_BLIND_CRITIC")));
@@ -3652,6 +3875,10 @@ FString UAgentDataOpticsSubsystem::GetAgentQuickstartGuide() const
 		TEXT("   - `sw = ado.audit_skeletal_skin_weights_and_deformation_stages(skel_mesh_or_comp, optional_anim_seq, 0, True, 0.0, 0.05, 1.65, 115.0, 0, 'C:/out/skin_weights.png', 384)` (check `passed`, `primary_defect_stage`, `failure_code`, `cross_region_leak_vertex_count`, `top_bone_pair_offenders`)\n")
 		TEXT("12. PhysicsAsset Collider-vs-Skin & Motion Envelope Audit (Sphere/Sphyl/TaperedCapsule/Box/Convex + optional Companion PA & Animation):\n")
 		TEXT("   - `pa = ado.audit_physics_asset_colliders(skel_mesh_or_comp, None, optional_companion_pa, optional_anim_seq, 0, 5, 15.0, 20.0, 18.0, 35.0, 'C:/out/pa_colliders.png', 384)` (check `passed`, `failure_code`, `worst_collider_skin_protrusion_mm`, `worst_uncovered_skin_mm`, `worst_longitudinal_step_cliff_mm`, `duplicate_collider_pair_count`, `worst_motion_mid_air_gap_mm`)\n")
+		TEXT("13. Vertical Silhouette Continuity & Garment Trim / Hem / Watertight Fold-Rim Audit (single-wall & double-wall garments):\n")
+		TEXT("   - `sil = ado.audit_silhouette_and_trim_fidelity(garment_or_comp, optional_ref_mesh, 0, 18.0, 8.0, 3, 0.25, 35.0, 'C:/out/silhouette_trim.png', 384)` (check `passed`, `failure_code`, `worst_shelf_step_mm`, `worst_ripple_alternation_count`, `neckline_width_drift_ratio`, `neckline_crossover_count`, `hem_localized_snag_arch_mm`)\n")
+		TEXT("14. Chaos Cloth Weight-Map / Tether Graph, Self-Fold Gash, Sub-Cloth Slip & Stride Inter-Thigh Suction Audit:\n")
+		TEXT("   - `cs = ado.audit_cloth_solver_and_sub_cloth_slip(cloth_mesh_or_comp, optional_body_comp, optional_anim_seq, 0, 0.05, 0.05, 0.90, 135.0, 0.10, 28.0, 'C:/out/cloth_solver.png', 384)` (check `passed`, `failure_code`, `limb_anchored_tether_ratio`, `double_wall_pin_desync_ratio`, `worst_self_fold_crease_deg`, `sub_cloth_tangential_slip_ratio`, `worst_inter_thigh_suction_mm`)\n")
 		TEXT("Note: UE Python strips leading 'b' from BOTH C++ bool properties (`bPassed` -> `passed`) and bool parameters (`bSaveModifiedAssets` -> `save_modified_assets`). Always pass forward slashes in `-script=\"C:/.../script.py\"`."),
 		*FEngineVersion::Current().ToString(EVersionComponent::Patch),
 		(!GUsingNullRHI && GDynamicRHI != nullptr) ? GDynamicRHI->GetName() : TEXT("NullRHI"));

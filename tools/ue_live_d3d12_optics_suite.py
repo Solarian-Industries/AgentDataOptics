@@ -127,8 +127,12 @@ def run_suite() -> None:
             and "run_umg_widget_data_optics" in lens_names
             and "audit_skeletal_skin_weights_and_deformation_stages" in lens_names
             and "audit_physics_asset_colliders" in lens_names
+            and "audit_silhouette_and_trim_fidelity" in lens_names
+            and "audit_cloth_solver_and_sub_cloth_slip" in lens_names
             and bool(caps.get("compiled_slices", {}).get("skin_weight_optics", False))
             and bool(caps.get("compiled_slices", {}).get("physics_asset_optics", False))
+            and bool(caps.get("compiled_slices", {}).get("silhouette_trim_optics", False))
+            and bool(caps.get("compiled_slices", {}).get("cloth_solver_optics", False))
             and len(guide_md) > 200
         )
         record(
@@ -837,6 +841,50 @@ def run_suite() -> None:
                 and topo_tpp.outer_shell_vertex_ratio >= 0.0
                 and _png_ok(p_pa_png),
                 f"bodies={pa_rep.audited_body_setup_count} prims={pa_rep.audited_primitive_count} frames={pa_rep.evaluated_frame_count} worstProtrusion={pa_rep.worst_collider_skin_protrusion_mm:.1f}mm worstMotion={pa_rep.worst_motion_mid_air_gap_mm:.1f}mm topOff={pa_rep.top_offenders[0].bone_name if pa_rep.top_offenders else 'none'}({pa_rep.top_offenders[0].severity_mm if pa_rep.top_offenders else 0.0:.1f}mm) topoRawOpen={topo_tpp.raw_open_boundary_edge_count} foldRims={topo_tpp.watertight_fold_rim_edge_count} png={_png_ok(p_pa_png)}",
+            )
+
+        # 18. Vertical Silhouette Continuity & Garment Trim / Cloth Solver Live GPU VRAM & Reflection Test
+        if tpp_mesh is None:
+            record("18_silhouette_trim_and_cloth_solver_live_gpu", False, "Built-in UE 5.9 TutorialTPP failed to load")
+        else:
+            sil_actor = actor_sub.spawn_actor_from_class(
+                unreal.SkeletalMeshActor,
+                base + unreal.Vector(0.0, 4800.0, 120.0),
+                unreal.Rotator(0.0, 0.0, 0.0),
+            )
+            spawned.append(sil_actor)
+            sil_actor.set_actor_label("ADO_SilhouetteTrim_LiveGpuTPP")
+            sil_comp = sil_actor.skeletal_mesh_component
+            sil_comp.set_skeletal_mesh_asset(tpp_mesh)
+            p_sil_png = out_dir / "17_silhouette_trim_live_gpu.png"
+            sil_rep = ado.audit_silhouette_and_trim_fidelity(
+                sil_comp, tpp_mesh, 0, 18.0, 8.0, 3, 0.25, 35.0, p_sil_png.as_posix(), 384
+            )
+            if _png_ok(p_sil_png):
+                generated_pngs.append(str(p_sil_png))
+            sil_null = ado.audit_silhouette_and_trim_fidelity(None)
+            cs_no_cloth = ado.audit_cloth_solver_and_sub_cloth_slip(sil_comp)
+            cs_null = ado.audit_cloth_solver_and_sub_cloth_slip(None)
+            sil_json_ok = False
+            try:
+                sil_parsed = json.loads(sil_rep.summary_json)
+                sil_json_ok = "outerVertexCount" in sil_parsed and "evaluatedBandCount" in sil_parsed
+            except Exception:
+                sil_json_ok = False
+            record(
+                "18_silhouette_trim_and_cloth_solver_live_gpu",
+                bool(sil_rep.used_hardware_rhi)
+                and sil_rep.outer_vertex_count >= 1000
+                and sil_rep.evaluated_band_count >= 10
+                and sil_json_ok
+                and (not bool(sil_null.passed))
+                and sil_null.failure_code == "SILHOUETTE_INVALID_TARGET"
+                and (not bool(cs_no_cloth.passed))
+                and cs_no_cloth.failure_code == "CLOTH_SOLVER_NO_CLOTH_DATA"
+                and (not bool(cs_null.passed))
+                and cs_null.failure_code == "CLOTH_SOLVER_INVALID_TARGET"
+                and _png_ok(p_sil_png),
+                f"hwRHI={sil_rep.used_hardware_rhi} outerV={sil_rep.outer_vertex_count} bands={sil_rep.evaluated_band_count} shelf={sil_rep.worst_shelf_step_mm:.1f}mm ripple={sil_rep.worst_ripple_alternation_count} loops={sil_rep.detected_rim_loop_count} csCode={cs_no_cloth.failure_code} png={_png_ok(p_sil_png)}",
             )
 
     except Exception as exc:

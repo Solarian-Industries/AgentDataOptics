@@ -3485,3 +3485,362 @@ struct AGENTDATAOPTICSEDITOR_API FADOPhysicsAssetOpticsReport
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|PhysicsAsset")
 	FString SummaryLog;
 };
+
+// =============================================================================
+// Vertical Silhouette Continuity & Garment Trim / Hem / Fold-Rim Fidelity
+// =============================================================================
+
+USTRUCT(BlueprintType)
+struct AGENTDATAOPTICSEDITOR_API FADOSilhouetteBandSample
+{
+	GENERATED_BODY()
+
+	/** Height along character up axis (cm). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|SilhouetteTrim")
+	float HeightZCm = 0.0f;
+
+	/** Normalized height within garment/character Z span [0..1]. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|SilhouetteTrim")
+	float NormalizedHeight = 0.0f;
+
+	/** Outer left lateral extent (cm) in character axis space. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|SilhouetteTrim")
+	float LeftExtentCm = 0.0f;
+
+	/** Outer right lateral extent (cm) in character axis space. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|SilhouetteTrim")
+	float RightExtentCm = 0.0f;
+
+	/** Outer anterior (+Forward) extent (cm) in character axis space. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|SilhouetteTrim")
+	float FrontExtentCm = 0.0f;
+
+	/** Outer posterior (-Forward) extent (cm) in character axis space. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|SilhouetteTrim")
+	float BackExtentCm = 0.0f;
+};
+
+USTRUCT(BlueprintType)
+struct AGENTDATAOPTICSEDITOR_API FADOTrimRimLoopSummary
+{
+	GENERATED_BODY()
+
+	/** Loop role: Neckline, Hem, Cuff_L, Cuff_R, or Opening. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|SilhouetteTrim")
+	FString LoopRole;
+
+	/** Rim kind: OpenBoundary (single-wall 1-manifold) or WatertightFoldRim (double-wall bevel / >=155 deg fold). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|SilhouetteTrim")
+	FString RimKind;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|SilhouetteTrim")
+	int32 EdgeCount = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|SilhouetteTrim")
+	bool bIsClosedLoop = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|SilhouetteTrim")
+	float MeanHeightZCm = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|SilhouetteTrim")
+	float OpeningWidthCm = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|SilhouetteTrim")
+	float OpeningDepthCm = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|SilhouetteTrim")
+	float HeightSpanCm = 0.0f;
+
+	/** Localized upward snag arch above median hem height (mm). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|SilhouetteTrim")
+	float LocalizedSnagArchMm = 0.0f;
+
+	/** Count of anterior bowtie midline crossovers / 2D self-intersections along a V-neck or trim opening. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|SilhouetteTrim")
+	int32 MidlineCrossoverCount = 0;
+
+	/** Peak outward-to-inward back-roll curl angle (deg) around a hem rim. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|SilhouetteTrim")
+	float MaxBackRollCurlDeg = 0.0f;
+};
+
+USTRUCT(BlueprintType)
+struct AGENTDATAOPTICSEDITOR_API FADOSilhouetteAndTrimReport
+{
+	GENERATED_BODY()
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|SilhouetteTrim")
+	bool bPassed = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|SilhouetteTrim")
+	bool bUsedHardwareRhi = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|SilhouetteTrim")
+	FString TargetName;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|SilhouetteTrim")
+	FString ReferenceName;
+
+	/** Primary failure code (or NONE): SILHOUETTE_INVALID_TARGET, SILHOUETTE_UNREADABLE_MESH, SILHOUETTE_UNREADABLE_REFERENCE, SILHOUETTE_SLOPE_REVERSAL_SHELF, SILHOUETTE_LIMB_RIPPLE_OSCILLATION, TRIM_OPENING_WIDTH_DRIFT_OR_CROSSOVER, HEM_LEVELNESS_OR_SNAG_ARCH. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|SilhouetteTrim")
+	FString FailureCode;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|SilhouetteTrim")
+	TArray<FString> FailureCodes;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|SilhouetteTrim")
+	int32 EvaluatedLod = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|SilhouetteTrim")
+	int32 OuterVertexCount = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|SilhouetteTrim")
+	int32 EvaluatedBandCount = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|SilhouetteTrim")
+	bool bIsDoubleWalledMesh = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|SilhouetteTrim")
+	int32 DetectedRimLoopCount = 0;
+
+	/** Worst abrupt horizontal shelf / slope-reversal step (mm) across R_left(Z), R_right(Z), Y_front(Z), Y_back(Z). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|SilhouetteTrim")
+	float WorstShelfStepMm = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|SilhouetteTrim")
+	FString WorstShelfProfileName;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|SilhouetteTrim")
+	float WorstShelfHeightZCm = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|SilhouetteTrim")
+	int32 ShelfDefectCount = 0;
+
+	/** Worst sustained alternating ripple oscillation count along a vertical silhouette profile. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|SilhouetteTrim")
+	int32 WorstRippleAlternationCount = 0;
+
+	/** Peak-to-trough amplitude (mm) of the worst vertical silhouette ripple. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|SilhouetteTrim")
+	float WorstRippleAmplitudeMm = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|SilhouetteTrim")
+	FString WorstRippleProfileName;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|SilhouetteTrim")
+	bool bDetectedNecklineLoop = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|SilhouetteTrim")
+	float NecklineOpeningWidthCm = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|SilhouetteTrim")
+	float ReferenceNecklineWidthCm = 0.0f;
+
+	/** Fractional neckline width drift vs stature-normalized reference mesh (0.25 = 25%). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|SilhouetteTrim")
+	float NecklineWidthDriftRatio = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|SilhouetteTrim")
+	int32 NecklineCrossoverCount = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|SilhouetteTrim")
+	bool bDetectedHemLoop = false;
+
+	/** Localized upward hem snag arch above median hem height (mm). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|SilhouetteTrim")
+	float HemLocalizedSnagArchMm = 0.0f;
+
+	/** Full hem height drop span (max - min Z, mm). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|SilhouetteTrim")
+	float HemTotalLevelDropMm = 0.0f;
+
+	/** Peak outward-to-inward back-roll / S-fold curl angle (deg) around the hem rim. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|SilhouetteTrim")
+	float HemMaxBackRollCurlDeg = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|SilhouetteTrim")
+	TArray<FADOSilhouetteBandSample> ProfileBands;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|SilhouetteTrim")
+	TArray<FADOTrimRimLoopSummary> RimLoops;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|SilhouetteTrim")
+	FString DiagnosticStripPngPath;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|SilhouetteTrim")
+	FString SummaryJson;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|SilhouetteTrim")
+	FString SummaryLog;
+};
+
+// =============================================================================
+// Chaos Cloth Weight-Map / Tether Graph, Self-Fold Gash, Sub-Cloth Slip & Stride Suction
+// =============================================================================
+
+USTRUCT(BlueprintType)
+struct AGENTDATAOPTICSEDITOR_API FADOClothSolverOffender
+{
+	GENERATED_BODY()
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothSolver")
+	FString AssetOrSectionName;
+
+	/** Issue type: LIMB_TETHER, DOUBLE_WALL_PIN_DESYNC, ZERO_SLACK_TISSUE, SELF_FOLD_GASH, SUBCLOTH_SLIP_GLUED, or INTER_THIGH_SUCTION. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothSolver")
+	FString IssueType;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothSolver")
+	FString BoneName;
+
+	/** Magnitude in issue-specific units (ratio 0..1, deg crease, or mm suction). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothSolver")
+	float SeverityValue = 0.0f;
+
+	/** Component-local 3D location (cm) of the offending vertex or edge. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothSolver")
+	FVector LocationCm = FVector::ZeroVector;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothSolver")
+	FString Detail;
+};
+
+USTRUCT(BlueprintType)
+struct AGENTDATAOPTICSEDITOR_API FADOClothSolverOpticsReport
+{
+	GENERATED_BODY()
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothSolver")
+	bool bPassed = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothSolver")
+	bool bUsedHardwareRhi = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothSolver")
+	bool bReadLiveClothSimData = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothSolver")
+	FString TargetName;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothSolver")
+	FString UnderlyingBodyName;
+
+	/** Primary failure code (or NONE): CLOTH_SOLVER_INVALID_TARGET, CLOTH_SOLVER_NO_CLOTH_DATA, CLOTH_SOLVER_UNREADABLE_ANIMATION, CLOTH_TETHER_ANCHORED_TO_LIMB, CLOTH_DOUBLE_WALL_PIN_DESYNC, CLOTH_ZERO_SLACK_OVER_DYNAMIC_TISSUE, CLOTH_SELF_FOLD_GASH_OR_HEM_CURL, CLOTH_SUBCLOTH_SLIP_GLUED, CLOTH_STRIDE_INTER_THIGH_SUCTION. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothSolver")
+	FString FailureCode;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothSolver")
+	TArray<FString> FailureCodes;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothSolver")
+	int32 EvaluatedLod = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothSolver")
+	int32 AuditedClothingAssetCount = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothSolver")
+	int32 SimVertexCount = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothSolver")
+	int32 KinematicVertexCount = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothSolver")
+	int32 DynamicVertexCount = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothSolver")
+	int32 AuditedTorsoSkirtTetherCount = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothSolver")
+	int32 LimbAnchoredTetherCount = 0;
+
+	/** Fraction (0..1) of torso/pelvis/skirt dynamic tethers anchored to arm/forearm/hand/calf/foot limb vertices. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothSolver")
+	float LimbAnchoredTetherRatio = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothSolver")
+	FString WorstLimbAnchorBoneName;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothSolver")
+	int32 PairedDoubleWallVertCount = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothSolver")
+	int32 DoubleWallPinDesyncCount = 0;
+
+	/** Fraction (0..1) of paired double-wall vertices whose kinematic/dynamic MaxDistance pin states disagree. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothSolver")
+	float DoubleWallPinDesyncRatio = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothSolver")
+	bool bReflectedChaosConfig = false;
+
+	/** Reflected ChaosClothConfig FrictionCoefficient (-1 if not reflected). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothSolver")
+	float ReflectedFrictionCoefficient = -1.0f;
+
+	/** Reflected ChaosClothConfig CollisionThickness (cm; -1 if not reflected). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothSolver")
+	float ReflectedCollisionThicknessCm = -1.0f;
+
+	/** Reflected ChaosClothConfig TetherScale.Low (-1 if not reflected). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothSolver")
+	float ReflectedTetherScaleLow = -1.0f;
+
+	/** Reflected ChaosClothConfig TetherStiffness.Low (-1 if not reflected). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothSolver")
+	float ReflectedTetherStiffnessLow = -1.0f;
+
+	/** Reflected ChaosClothConfig FlatnessRatio.Low (-1 if not reflected). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothSolver")
+	float ReflectedFlatnessRatioLow = -1.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothSolver")
+	int32 ZeroSlackDynamicTissueVertCount = 0;
+
+	/** Peak welded outer-shell dihedral crease angle (deg) on dynamic cloth triangles. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothSolver")
+	float WorstSelfFoldCreaseDeg = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothSolver")
+	int32 SelfFoldGashEdgeCount = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothSolver")
+	bool bMeasuredSubClothSlip = false;
+
+	/** Median tangential displacement (cm) of underlying body skin vs rest. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothSolver")
+	float MedianBodyTangentialDispCm = 0.0f;
+
+	/** Decoupled tangential slip ratio (0..1; near 0 = cloth glued to underlying moving body skin). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothSolver")
+	float SubClothTangentialSlipRatio = 1.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothSolver")
+	bool bMeasuredInterThighSuction = false;
+
+	/** Live sagittal split distance (cm) between left and right thigh centroids (scales allowed inter-thigh concavity smoothly). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothSolver")
+	float LiveSagittalThighSplitCm = 0.0f;
+
+	/** Effective stride-scaled inter-thigh concavity allowance (mm). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothSolver")
+	float AllowedInterThighSuctionMm = 28.0f;
+
+	/** Worst measured inter-thigh concavity depth (mm) behind the thigh-to-thigh chord. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothSolver")
+	float WorstInterThighSuctionMm = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothSolver")
+	int32 InterThighSuctionVertCount = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothSolver")
+	TArray<FADOClothSolverOffender> TopOffenders;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothSolver")
+	FString DiagnosticStripPngPath;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothSolver")
+	FString SummaryJson;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothSolver")
+	FString SummaryLog;
+};

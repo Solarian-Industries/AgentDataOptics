@@ -108,6 +108,7 @@ VERIFIED_UE59_CVARS: dict[str, str] = {
     "r.Shadow.Virtual.MaxDistantUpdatePerFrame": "Source/Runtime/Renderer/Private/Shadows/ShadowSceneRenderer.cpp",
     "r.Shadow.Virtual.NonNanite.IncludeInCoarsePages": "Source/Runtime/Renderer/Private/VirtualShadowMaps/VirtualShadowMapArray.cpp",
     "r.Shadow.Virtual.ProjectEnabled": "Source/Runtime/RenderCore/Private/RenderUtils.cpp",
+    "r.SkeletalMeshForceLOD": "Source/Runtime/Engine/Private/Components/SkinnedMeshComponent.cpp",
     "r.SkinCache.Mode": "Source/Runtime/Engine/Private/GPUSkinCache.cpp",
     "r.SkinnedMesh.RenderNanite": "Source/Runtime/Engine/Private/Components/SkinnedMeshComponent.cpp",
     "r.Streaming.FullyLoadUsedTextures": "Source/Runtime/Engine/Private/Streaming/TextureStreamingHelpers.cpp",
