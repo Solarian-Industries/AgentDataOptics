@@ -118,6 +118,42 @@ struct AGENTDATAOPTICSEDITOR_API FADOMeshValidationStamp
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
 	bool bGbufferFallbackMaterialDetected = false;
 
+	/** Peak 2x2 UV0 Jacobian 3D-to-UV0 texel area stretch ratio inside FocusRadiusCm normalized to patch median (P95 > 4.0 without Micro Skin Tiling > 1.05 trips MESH_UV_TEXEL_STRETCH_EXCESSIVE). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	float MaxUvAreaStretchRatio = 1.0f;
+
+	/** 95th-percentile normalized UV0 texel area stretch ratio inside FocusRadiusCm (> 4.0 without Micro Skin Tiling > 1.05 trips MESH_UV_TEXEL_STRETCH_EXCESSIVE). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	float P95UvAreaStretchRatio = 1.0f;
+
+	/** 95th-percentile 2x2 UV0 Jacobian singular-value anisotropy (sigma_max / sigma_min; > 3.5 trips MESH_UV_ANISOTROPIC_OVAL_WARP). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	float MaxUvAnisotropyRatio = 1.0f;
+
+	/** Detected "Micro Skin Tiling" scalar parameter on the active skin material (0 when absent). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	float MicroSkinTilingParameter = 0.0f;
+
+	/** Mean linear G-Buffer Roughness [0..1] across foreground ROI pixels on Hardware RHI (-1 when unavailable / -NullRHI). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	float GbufferRoughnessMean = -1.0f;
+
+	/** 10th-percentile linear G-Buffer Roughness [0..1] across foreground ROI pixels (-1 when unavailable). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	float GbufferRoughnessP10 = -1.0f;
+
+	/** Differential Subsurface Scattering luminance contribution ratio |L_full - L_noSSS| / L_full across foreground ROI pixels on Hardware RHI. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	float GbufferSubsurfaceLuminanceRatio = 0.0f;
+
+	/** Open collar/armhole/split-body border vertices inside spherical ROI excluded from false garment-to-body poke counts. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	int32 OpenBoundaryExcludedPokeCount = 0;
+
+	/** True when target foreground pixels touch the outer 2-px frame border under a tight explicit ROI (trips MESH_ROI_CROPPED_OR_OUT_OF_FRAME). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	bool bRoiCroppedAtFrameBorder = false;
+
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
 	FString DiagnosticStripPngPath;
 
@@ -178,6 +214,18 @@ struct AGENTDATAOPTICSEDITOR_API FADOFourAngleMeshReport
 
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
 	bool bFallbackMaterialDetected = false;
+
+	/** Max 3D vertex drift (mm) in GPU SkinCache VRAM before View 1 vs after View 4 on a paused frame (> 0.75 mm indicates non-idempotent RDG deformer accumulation). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	float MaxMultiViewStaticDriftMm = 0.0f;
+
+	/** Count of vertices whose tangent-basis binormal handedness sign flipped across static multi-view captures. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	int32 FlippedTangentHandednessVertexCount = 0;
+
+	/** True when static multi-view GPU SkinCache readback drifted or flipped tangent handedness across views (DEFORMER_NON_IDEMPOTENT_MULTI_VIEW_ACCUMULATION). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	bool bDetectedNonIdempotentDeformer = false;
 
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
 	FString WorstViewName;
@@ -411,6 +459,26 @@ struct AGENTDATAOPTICSEDITOR_API FADOActorMultiComponentReport
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
 	TArray<FString> FallbackMaterialComponentNames;
 
+	/** Uncovered distal forearm/wrist/hand pixels resting cleanly in front of an outer garment with zero 3D Body<->Garment triangle intersections (excluded from TotalPokeThroughPixels). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	int32 IntentionalForegroundLimbPixels = 0;
+
+	/** 3D Body<->Garment triangle-edge intersection count on distal limbs hooking through an outer garment wall (GARMENT_EXTREMITY_HOOK_OR_INTERSECTION). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	int32 ExtremityHookIntersectionCount = 0;
+
+	/** Interior garment contour pixels exposing unoccluded TwoSided inner back-faces across a depth jump (GARMENT_THROUGH_HOLE_OR_INNER_BACKFACE_SLIT). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	int32 ThroughHoleBackfaceSlitPixels = 0;
+
+	/** Visible components using BLEND_Masked with DitherOpacityMask / DitheredLODTransition supplemented with continuous VRAM triangle depth. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	int32 DitheredMaskedComponentCount = 0;
+
+	/** Failure codes detected across the 8-angle multi-component sphere sweep. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	TArray<FString> FailureCodes;
+
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
 	TArray<FADOLayerPairMetric> LayerPairMetrics;
 
@@ -523,7 +591,7 @@ struct AGENTDATAOPTICSEDITOR_API FADOGarmentFitReport
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
 	bool bDetectedSkirtLampshade = false;
 
-	/** Failure codes: INVALID_INPUT, GARMENT_NO_EVALUATED_GEOMETRY, GARMENT_FLOATING_AND_POKE_THROUGH, COLLAR_RING_HOVER, GARMENT_FLOATING_SHOULDERS, GARMENT_FLOATING_SUPPORT_ZONE, GARMENT_BODY_POKE_THROUGH, GARMENT_SKIRT_LAMPSHADE_BALLOON, or PASS. */
+	/** Failure codes: INVALID_INPUT, GARMENT_NO_EVALUATED_GEOMETRY, GARMENT_FLOATING_AND_POKE_THROUGH, COLLAR_RING_HOVER, GARMENT_FLOATING_SHOULDERS, GARMENT_FLOATING_SUPPORT_ZONE, GARMENT_BODY_POKE_THROUGH, GARMENT_TRIANGLE_CHORD_POKE_THROUGH, GARMENT_BUST_AIR_BUBBLE_HALO, GARMENT_UPPER_BUST_TABLETOP_SHELF, GARMENT_UNDERBUST_FOLDED_FLAP, GARMENT_HIP_SADDLEBAG_FLOAT, GARMENT_FLAT_MORPH_PHANTOM_CUP_TENTPOLE, GARMENT_SKIRT_LAMPSHADE_BALLOON, or PASS. */
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
 	FString FailureCode;
 
@@ -552,6 +620,34 @@ struct AGENTDATAOPTICSEDITOR_API FADOGarmentFitReport
 
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
 	int32 TotalSupportHoverVertexCount = 0;
+
+	/** Count of 13-point Lipschitz-culled sub-triangle edge/interior samples slicing inside body skin (< PokeThroughFloorMm) even when TotalPokeThroughVertexCount == 0. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	int32 SubTriangleChordPokeCount = 0;
+
+	/** Most negative signed sub-triangle chord clearance (mm; < PokeThroughFloorMm trips GARMENT_TRIANGLE_CHORD_POKE_THROUGH). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	float WorstChordPokeMm = 0.0f;
+
+	/** 90th-percentile garment-to-body gap (mm) strictly over convex breast-apex/outer-hemisphere domes (GARMENT_BUST_AIR_BUBBLE_HALO). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	float BustConvexCrestGapP90Mm = 0.0f;
+
+	/** Mean upper-bust fabric pitch angle from horizontal (deg; near-flat shelf over steep chest trips GARMENT_UPPER_BUST_TABLETOP_SHELF). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	float UpperBustSlopeShelfDeg = 0.0f;
+
+	/** Count of exposed inverted anterior underbust garment triangles folded inward/upward (excluding double-wall inner linings; >= 3 trips GARMENT_UNDERBUST_FOLDED_FLAP). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	int32 UnderbustFoldedFlapCount = 0;
+
+	/** 90th-percentile lateral hip trochanter crest clearance (mm; GARMENT_HIP_SADDLEBAG_FLOAT). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	float HipTrochanterGapP90Mm = 0.0f;
+
+	/** True when a near-flat underlying chest is covered by a garment retaining rigid dual C-cup tent-poles (GARMENT_FLAT_MORPH_PHANTOM_CUP_TENTPOLE). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	bool bDetectedFlatMorphPhantomCup = false;
 
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
 	TArray<FADOGarmentZoneFitMetric> ZoneMetrics;
@@ -743,7 +839,7 @@ struct AGENTDATAOPTICSEDITOR_API FADOGroomValidationReport
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
 	bool bPassed = false;
 
-	/** Failure codes: GROOM_PLUGIN_NOT_ENABLED, GROOM_INVALID_COMPONENT, GROOM_GLOBAL_INTERP_ZERO_RBF_RDG_CRASH_HAZARD, WORLD_GRID_FALLBACK_MATERIAL, GROOM_EXPLODED_STRANDS, GROOM_HEADGEAR_POKE_THROUGH. */
+	/** Failure codes: GROOM_PLUGIN_NOT_ENABLED, GROOM_INVALID_COMPONENT, GROOM_GLOBAL_INTERP_ZERO_RBF_RDG_CRASH_HAZARD, GROOM_CROSS_MESH_BINDING_REFPOSE_OFFSET, GROOM_STRANDS_LOD_EXCEEDS_COOKED_CLUSTER_MAXLOD, GROOM_BOUND_ZERO_VISIBLE_PIXELS, GROOM_DISTANCE_LOD_BALD_COLLAPSE, GROOM_HEADGEAR_CARD_LOD_POKE_DESYNC, GROOM_SCALP_ROOT_DETACHMENT, GROOM_INTERIOR_SKULL_OR_EAR_PENETRATION, GROOM_HEADGEAR_STRAP_INTERPENETRATION, HEADGEAR_FLOATING_OR_MISSCALED, HEADGEAR_OCCLUDES_EYES, HEADGEAR_CRANIUM_OR_EAR_CLIP, GROOM_RIM_SHELF_KINK, GROOM_UPDO_MULLET_DIRECTION_INVERSION, WORLD_GRID_FALLBACK_MATERIAL, GROOM_EXPLODED_STRANDS, GROOM_HEADGEAR_POKE_THROUGH. */
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
 	TArray<FString> FailureCodes;
 
@@ -782,6 +878,50 @@ struct AGENTDATAOPTICSEDITOR_API FADOGroomValidationReport
 
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
 	float HairCrownCompressionMm = 0.0f;
+
+	/** RefPose head-bone delta (mm) between UGroomBindingAsset::GetSourceSkeletalMesh() and GetTargetSkeletalMesh() (> 15 mm trips GROOM_CROSS_MESH_BINDING_REFPOSE_OFFSET). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	float CrossMeshBindingRefPoseOffsetMm = 0.0f;
+
+	/** Count of strand root points (p==0) floating detached off the welded bound Head/Face cranium surface (GROOM_SCALP_ROOT_DETACHMENT). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	int32 DetachedScalpRootCount = 0;
+
+	/** Maximum distance (mm) from any strand root (p==0) to the bound Head/Face surface. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	float MaxScalpRootDistanceMm = 0.0f;
+
+	/** Count of non-root strand points buried inside the welded bound Head/Face cranium or ear-helix SDF (GROOM_INTERIOR_SKULL_OR_EAR_PENETRATION). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	int32 InteriorSkullPenetratingPointCount = 0;
+
+	/** Maximum inward cranium/ear penetration depth (mm). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	float MaxInteriorSkullPenetrationMm = 0.0f;
+
+	/** Count of strand points intersecting secondary disconnected headgear chinstraps, webbing, or buckles (GROOM_HEADGEAR_STRAP_INTERPENETRATION). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	int32 HeadgearStrapPenetratingPointCount = 0;
+
+	/** Count of strands exhibiting a localized > 78 deg shelf kink near the lower headgear rim (GROOM_RIM_SHELF_KINK). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	int32 RimShelfKinkStrandCount = 0;
+
+	/** Count of strands whose root-to-tip vector inverted > 120 deg against upward crown flow into a mullet (GROOM_UPDO_MULLET_DIRECTION_INVERSION). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	int32 InvertedDirectionStrandCount = 0;
+
+	/** Count of visible Strands LOD entries exceeding cooked ClusterBulkData MaxLOD (GROOM_STRANDS_LOD_EXCEEDS_COOKED_CLUSTER_MAXLOD). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	int32 UncookedStrandsLodMismatchCount = 0;
+
+	/** Count of authored Cards LOD mesh vertices poking outside OptionalHeadgearComponent (GROOM_HEADGEAR_CARD_LOD_POKE_DESYNC). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	int32 CardLodHeadgearPokeVertexCount = 0;
+
+	/** 3.2x wide-shot differential hair pixel count catching distance LOD baldness collapse (GROOM_DISTANCE_LOD_BALD_COLLAPSE). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	int32 WideShotHairPixelCount = 0;
 
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
 	FString DiagnosticStripPngPath;
@@ -1166,6 +1306,26 @@ struct AGENTDATAOPTICSEDITOR_API FADOLumenLightingHazardsReport
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
 	int32 GroomZeroRbfGlobalInterpCrashComponentCount = 0;
 
+	/** Count of USkeletalMeshComponent instances combining Skinned Nanite + BLEND_Masked + MorphTargets (UE 5.9 D3D12 RHIThread crash hazard HWRT_SKINNED_NANITE_MASKED_MORPHTARGET_CRASH_RISK). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	int32 SkinnedNaniteMaskedMorphCrashCount = 0;
+
+	/** Count of dynamic LeaderPoseComponent / Chaos Cloth followers with BLEND_Masked materials under HWRT Persistent SBT (HWRT_DYNAMIC_MASKED_FOLLOWER_SBT_RISK). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	int32 DynamicMaskedFollowerHwrtSbtCount = 0;
+
+	/** Count of material bindings missing required EMaterialUsage flags checked read-only via UMaterial::GetUsageByFlag (MATERIAL_MISSING_REQUIRED_USAGE_FLAG). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	int32 MissingMaterialUsageFlagCount = 0;
+
+	/** Count of conformal < 5 mm follower garments with CastShadow=true under VSM risking grazing self-shadow diamonds (VSM_CONFORMAL_FOLLOWER_SELF_SHADOW_DIAMOND_RISK). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	int32 ConformalFollowerVsmSelfShadowCount = 0;
+
+	/** Count of UTextRenderComponent / UWidgetComponent debug labels with CastShadow=true (FLOATING_DEBUG_TEXT_OR_WIDGET_CASTS_SHADOW). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	int32 FloatingDebugTextOrWidgetShadowCount = 0;
+
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
 	bool bHwrtMaskedRefractionPhantomRayRisk = false;
 
@@ -1218,6 +1378,21 @@ struct AGENTDATAOPTICSEDITOR_API FADOLumenLightingHazardsReport
 
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
 	TArray<FString> GroomZeroRbfGlobalInterpCrashNames;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	TArray<FString> SkinnedNaniteMaskedMorphCrashNames;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	TArray<FString> DynamicMaskedFollowerHwrtSbtNames;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	TArray<FString> MissingMaterialUsageFlagNames;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	TArray<FString> ConformalFollowerVsmSelfShadowNames;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	TArray<FString> FloatingDebugTextOrWidgetShadowNames;
 
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
 	TArray<FString> FailureCodes;
@@ -1895,6 +2070,38 @@ struct AGENTDATAOPTICSEDITOR_API FADOMeshTopologyAuditReport
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Topology")
 	bool bHasAggressiveHigherLodScreenSize = false;
 
+	/** True when RefSkeleton bones are missing from USkeleton or USkeleton is mounted under a read-only Engine/Plugin path like /MetaHumanCharacter/ (TOPO_READONLY_SKELETON_BONE_DESYNC). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Topology")
+	bool bHasReadOnlySkeletonBoneDesync = false;
+
+	/** Count of RefSkeleton bones missing from the assigned USkeleton asset. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Topology")
+	int32 MissingSkeletonBoneCount = 0;
+
+	/** Count of LOD0 triangles satisfying ((B - A) ^ (C - A)).SizeSquared() <= SMALL_NUMBER that hard-abort UE 5.9 ClothingAssetFactory.cpp:493 (TOPO_CLOTH_FACTORY_REJECT_DEGENERATE_TRIS). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Topology")
+	int32 ClothFactoryRejectTriCount = 0;
+
+	/** True when LODInfo[0].ReductionSettings reduces base LOD0 below 99% triangles/vertices (TOPO_ACCIDENTAL_LOD0_REDUCTION). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Topology")
+	bool bHasAccidentalLod0Reduction = false;
+
+	/** LODInfo[0].ReductionSettings.PercentOfTriangles [0..1]. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Topology")
+	float Lod0PercentTriangles = 1.0f;
+
+	/** Maximum count of < 1.5 mm micro-triangles packed into a single 2 cm^3 spatial cell (> 500 trips TOPO_EXTREME_MICRO_TRIANGLE_CLUSTER). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Topology")
+	int32 MaxMicroTrisPer2Cm3Cell = 0;
+
+	/** Count of > 8:1 aspect-ratio needle triangles concentrated along open/subdivision transition borders. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Topology")
+	int32 SeamTransitionSliverTriCount = 0;
+
+	/** True when a UChaosClothAsset or multi-LOD USkinnedAsset has duplicate material slot names or > 15% higher-LOD bounds divergence vs LOD0 (TOPO_CHAOS_CLOTH_LOD_PARITY_DESYNC). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Topology")
+	bool bHasChaosClothLodSlotOrBoundsDesync = false;
+
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Topology")
 	TArray<FString> Findings;
 
@@ -2131,6 +2338,30 @@ struct AGENTDATAOPTICSEDITOR_API FADOSurfaceDeformationDiffReport
 
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Deformation")
 	int32 FoldedOrDegenerateTriangleCount = 0;
+
+	/** Peak deformed-vs-baseline 3D triangle area stretch ratio (AreaDeformed / AreaBaseline). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Deformation")
+	float MaxRelativeUvAreaStretchRatio = 1.0f;
+
+	/** 95th-percentile deformed-vs-baseline 3D triangle area stretch ratio. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Deformation")
+	float P95RelativeUvAreaStretchRatio = 1.0f;
+
+	/** Peak deformed-vs-baseline 2D triangle singular-value anisotropy (sigma_max / sigma_min). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Deformation")
+	float MaxRelativeUvAnisotropyRatio = 1.0f;
+
+	/** Baseline Hardware-RHI foreground G-Buffer Roughness mean [0..1] (-1 when unavailable). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Deformation")
+	float BaseRoughnessMean = -1.0f;
+
+	/** Deformed Hardware-RHI foreground G-Buffer Roughness mean [0..1] (-1 when unavailable). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Deformation")
+	float DeformedRoughnessMean = -1.0f;
+
+	/** DeformedRoughnessMean - BaseRoughnessMean (negative when strain smooths/stretches micro-roughness). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Deformation")
+	float RoughnessStrainDelta = 0.0f;
 
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Deformation")
 	FVector WorstDisplacementWorldLocation = FVector::ZeroVector;
@@ -2884,6 +3115,14 @@ struct AGENTDATAOPTICSEDITOR_API FADOPerfGpuPassEntry
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
 	float ExclusiveSelfMs = 0.0f;
 
+	/** Peak exclusive self-time (ms) of any single dispatch instance of this pass path (catches per-character dispatch skew). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
+	float MaxSingleDispatchMs = 0.0f;
+
+	/** Raw ProfileGPU event label of the single most expensive dispatch instance of this pass path. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
+	FString WorstInstanceEventLabel;
+
 	/** Number of times this pass path executed in a single frame (detects redundant multi-view dispatches). */
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
 	int32 DispatchCount = 1;
@@ -3126,6 +3365,34 @@ struct AGENTDATAOPTICSEDITOR_API FADOPerfOpticsReport
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
 	TArray<FString> OffscreenActiveActorNames;
 
+	/** Count of hidden USkeletalMeshComponent / UChaosClothComponent instances still ticking & running unsuspended cloth simulation (PERF_HIDDEN_COMPONENT_SIMULATION_LEAK). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
+	int32 HiddenSimulatingClothCount = 0;
+
+	/** Actor names owning hidden unsuspended cloth simulations. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
+	TArray<FString> HiddenSimulatingActorNames;
+
+	/** Count of active ISceneViewExtension instances gathered for the profiled world scene (including custom RDG deformers). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
+	int32 ActiveSceneViewExtensionCount = 0;
+
+	/** Total registered UActorComponent instances with PrimaryComponentTick enabled. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
+	int32 ActiveTickingComponentCount = 0;
+
+	/** Ranked summary of top ticking/cloth-simulating actors, dominant ETickingGroup, and top GameThread cycle stat. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
+	FString TopTickingActorSummary;
+
+	/** Median frame time (ms) during the 180-deg upward empty-sky frustum-cull probe when bRunSubsystemAblation=true. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
+	float EmptySkyFrameMs = 0.0f;
+
+	/** Median GPU time (ms) during the empty-sky probe (un-frustum-culled compute dispatches trip PERF_UNFRUSTUM_CULLED_COMPUTE_DISPATCH). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
+	float EmptySkyGpuMs = 0.0f;
+
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
 	bool bRanSubsystemAblation = false;
 
@@ -3142,6 +3409,10 @@ struct AGENTDATAOPTICSEDITOR_API FADOPerfOpticsReport
 
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
 	TArray<FADOPerfSubsystemAblationEntry> AblationResults;
+
+	/** Per-actor reversible ablation deltas for the top 4 heavy actors when bRunSubsystemAblation=true. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
+	TArray<FADOPerfSubsystemAblationEntry> TopActorCosts;
 
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
 	FString GpuAdapterName;
@@ -3377,6 +3648,18 @@ struct AGENTDATAOPTICSEDITOR_API FADOSkinWeightOpticsReport
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|SkinWeights")
 	float MaxLeakedCrossRegionWeight = 0.0f;
 
+	/** Peak posed mesh-space RefToLocal bone scale ratio divergence max(SP/SC, SC/SP) - 1.0 across co-weighted parent/child helper joints (> 0.14 trips SKIN_WEIGHT_HELPER_BONE_SCALE_BUCKLE). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|SkinWeights")
+	float MaxHelperBoneScaleDivergence = 0.0f;
+
+	/** Count of co-weighted parent/child helper bone pairs exhibiting posed scale divergence buckling. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|SkinWeights")
+	int32 HelperBoneScaleBuckleCount = 0;
+
+	/** Name and scale summary of the worst co-weighted parent/child bone scale buckle pair. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|SkinWeights")
+	FString WorstHelperBoneScalePair;
+
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|SkinWeights")
 	TArray<FADOSkinWeightLeakOffender> TopBonePairOffenders;
 
@@ -3600,6 +3883,10 @@ struct AGENTDATAOPTICSEDITOR_API FADOSilhouetteBandSample
 	/** Outer posterior (-Forward) extent (cm) in character axis space. */
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|SilhouetteTrim")
 	float BackExtentCm = 0.0f;
+
+	/** Bilateral lateral extent difference |LeftExtentCm - RightExtentCm| * 10 (mm) at this height band. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|SilhouetteTrim")
+	float BilateralExtentDiffMm = 0.0f;
 };
 
 USTRUCT(BlueprintType)
@@ -3607,7 +3894,7 @@ struct AGENTDATAOPTICSEDITOR_API FADOTrimRimLoopSummary
 {
 	GENERATED_BODY()
 
-	/** Loop role: Neckline, Hem, Cuff_L, Cuff_R, or Opening. */
+	/** Loop role: Neckline, Hem, Armhole_L, Armhole_R, Cuff_L, Cuff_R, or Opening. */
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|SilhouetteTrim")
 	FString LoopRole;
 
@@ -3644,6 +3931,14 @@ struct AGENTDATAOPTICSEDITOR_API FADOTrimRimLoopSummary
 	/** Peak outward-to-inward back-roll curl angle (deg) around a hem rim. */
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|SilhouetteTrim")
 	float MaxBackRollCurlDeg = 0.0f;
+
+	/** Peak 1D rim-polyline discrete-Laplacian sawtooth / V-notch jaggedness step (mm). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|SilhouetteTrim")
+	float MaxRimSawtoothStepMm = 0.0f;
+
+	/** Count of alternating sawtooth / V-notch jagged vertices along this rim loop. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|SilhouetteTrim")
+	int32 SawtoothNotchVertexCount = 0;
 };
 
 USTRUCT(BlueprintType)
@@ -3739,6 +4034,18 @@ struct AGENTDATAOPTICSEDITOR_API FADOSilhouetteAndTrimReport
 	/** Peak outward-to-inward back-roll / S-fold curl angle (deg) around the hem rim. */
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|SilhouetteTrim")
 	float HemMaxBackRollCurlDeg = 0.0f;
+
+	/** Peak pose-trend-detrended asymmetric one-sided lateral wing/spike outlier (mm) on |LeftExtent(Z) - RightExtent(Z)| (SILHOUETTE_ASYMMETRIC_WING_OR_SPIKE). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|SilhouetteTrim")
+	float MaxBilateralWingOutlierMm = 0.0f;
+
+	/** Count of vertical profile bands exceeding the asymmetric lateral wing outlier bound. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|SilhouetteTrim")
+	int32 BilateralWingOutlierBandCount = 0;
+
+	/** Peak 1D rim-polyline sawtooth / V-notch jaggedness step (mm) across all detected trim/hem loops (TRIM_SAWTOOTH_OR_V_NOTCH_JAGGEDNESS). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|SilhouetteTrim")
+	float MaxRimSawtoothStepMm = 0.0f;
 
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|SilhouetteTrim")
 	TArray<FADOSilhouetteBandSample> ProfileBands;

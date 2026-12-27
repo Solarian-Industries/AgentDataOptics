@@ -7,6 +7,7 @@
 #include "Animation/MorphTarget.h"
 #include "AssetCompilingManager.h"
 #include "Async/TaskGraphInterfaces.h"
+#include "BufferVisualizationData.h"
 #include "CachedGeometry.h"
 #include "ClothingSystemRuntimeTypes.h"
 #include "Components/DynamicMeshComponent.h"
@@ -353,6 +354,47 @@ namespace ADO_NS
 			SMVB.GetNumVertices() == ExpectedVerts &&
 			SMVB.GetTangentData() != nullptr &&
 			bCpuRetained;
+	}
+
+	bool IsStaticMeshUVsCPUAccessible(const FStaticMeshVertexBuffer& SMVB, uint32 ExpectedVerts)
+	{
+		const bool bCpuRetained = !FPlatformProperties::RequiresCookedData() || IsRunningCommandlet() || SMVB.GetAllowCPUAccess();
+		return ExpectedVerts > 0 &&
+			SMVB.GetNumVertices() == ExpectedVerts &&
+			SMVB.GetNumTexCoords() > 0 &&
+			SMVB.GetTexCoordData() != nullptr &&
+			bCpuRetained;
+	}
+
+	bool ComponentUsesDitheredMaskedOpacity(UPrimitiveComponent* Comp)
+	{
+		if (!Comp)
+		{
+			return false;
+		}
+		// Never call virtual UGroomComponent::GetMaterial(MatIdx), which indexes HairGroupsPlatformData unchecked
+		// (GroomComponent.cpp:2410) and substitutes Strands_DefaultMaterial.
+		const UClass* NativeGroomClass = FindFirstObject<UClass>(TEXT("GroomComponent"), EFindFirstObjectOptions::NativeFirst);
+		if ((NativeGroomClass && Comp->IsA(NativeGroomClass)) ||
+			(Comp->GetClass() && Comp->GetClass()->GetName().Contains(TEXT("GroomComponent"))))
+		{
+			return false;
+		}
+		const int32 NumMats = FMath::Max(Comp->GetNumMaterials(), 1);
+		for (int32 MatIdx = 0; MatIdx < NumMats; ++MatIdx)
+		{
+			UMaterialInterface* MatIf = Comp->GetMaterial(MatIdx);
+			if (!MatIf || MatIf->GetBlendMode() != BLEND_Masked)
+			{
+				continue;
+			}
+			const UMaterial* BaseMat = MatIf->GetMaterial();
+			if (MatIf->IsDitheredLODTransition() || (BaseMat != nullptr && BaseMat->DitherOpacityMask != 0))
+			{
+				return true;
+			}
+		}
+		return false;
 	}
 
 	bool IsSkinWeightsCPUAccessible(const FSkinWeightVertexBuffer* SW, uint32 ExpectedVerts)
@@ -1252,6 +1294,14 @@ namespace ADO_NS
 		OutData.WorldTangents.Init(FVector::RightVector, TotalVerts);
 		OutData.WorldBinormalSigns.Init(1.0f, TotalVerts);
 		OutData.ValidSectionVertexMask.Init(false, TotalVerts);
+		if (IsStaticMeshUVsCPUAccessible(LODData.StaticVertexBuffers.StaticMeshVertexBuffer, static_cast<uint32>(TotalVerts)))
+		{
+			OutData.UVs0.SetNumUninitialized(TotalVerts);
+			for (int32 v = 0; v < TotalVerts; ++v)
+			{
+				OutData.UVs0[v] = LODData.StaticVertexBuffers.StaticMeshVertexBuffer.GetVertexUV(static_cast<uint32>(v), 0);
+			}
+		}
 
 		const FTransform CompToWorld = Comp->GetComponentTransform();
 		const float MirrorSign = (CompToWorld.GetDeterminant() < 0.0) ? -1.0f : 1.0f;
@@ -1594,6 +1644,14 @@ namespace ADO_NS
 
 					const int32 MaxInf = (bUsedSkinned && SW) ? static_cast<int32>(SW->GetMaxBoneInfluences()) : 0;
 					const bool bHasTan = IsStaticMeshTangentsCPUAccessible(LODData.StaticVertexBuffers.StaticMeshVertexBuffer, NumV);
+					if (IsStaticMeshUVsCPUAccessible(LODData.StaticVertexBuffers.StaticMeshVertexBuffer, NumV))
+					{
+						OutData.UVs0.SetNumUninitialized(NumV);
+						for (uint32 v = 0; v < NumV; ++v)
+						{
+							OutData.UVs0[v] = LODData.StaticVertexBuffers.StaticMeshVertexBuffer.GetVertexUV(v, 0);
+						}
+					}
 
 					// Query active Chaos Cloth simulation data (covers BOTH USkeletalMeshComponent and UChaosClothComponent
 					// via USkinnedMeshComponent::GetUpdateClothSimulationData_AnyThread) so -NullRHI and
@@ -1854,6 +1912,8 @@ namespace ADO_NS
 						const TVertexAttributesConstRef<FVector3f> DescPos = MD->GetVertexPositions();
 						FStaticMeshConstAttributes ConstAttribs(*MD);
 						const TVertexInstanceAttributesConstRef<FVector3f> InstNormals = ConstAttribs.GetVertexInstanceNormals();
+						const TVertexInstanceAttributesConstRef<FVector2f> InstUVs = ConstAttribs.GetVertexInstanceUVs();
+						const bool bHasInstUV0 = InstUVs.IsValid() && InstUVs.GetNumChannels() > 0;
 						const int32 MaxVID = MD->Vertices().GetArraySize();
 						OutData.WorldPositions.Init(FVector::ZeroVector, MaxVID);
 						OutData.WorldNormals.Init(FVector::UpVector, MaxVID);
@@ -1909,10 +1969,21 @@ namespace ADO_NS
 										}
 									}
 									OutData.Indices.Add(static_cast<uint32>(VIdx));
+									if (bHasInstUV0)
+									{
+										OutData.CornerUVs0.Add(InstUVs.Get(TriInsts[c], 0));
+									}
 								}
 							}
 						}
 						FixWindingIfMirrored(OutData.Indices, bCompMirrored);
+						if (bCompMirrored && OutData.CornerUVs0.Num() == OutData.Indices.Num())
+						{
+							for (int32 t = 0; t + 2 < OutData.CornerUVs0.Num(); t += 3)
+							{
+								Swap(OutData.CornerUVs0[t + 1], OutData.CornerUVs0[t + 2]);
+							}
+						}
 						RhiGuardsInternal::SynthesizeSmoothNormalsForMissingVertices(OutData, &HasValidNormal);
 						if (bAnySingle)
 						{
@@ -2028,6 +2099,7 @@ namespace ADO_NS
 				const uint32 NumV = LOD0.VertexBuffers.PositionVertexBuffer.GetNumVertices();
 				const FStaticMeshVertexBuffer& SMVB = LOD0.VertexBuffers.StaticMeshVertexBuffer;
 				const bool bHasTan = IsStaticMeshTangentsCPUAccessible(SMVB, NumV);
+				const bool bHasUV0 = IsStaticMeshUVsCPUAccessible(SMVB, NumV);
 				FIndexArrayView IdxView = LOD0.IndexBuffer.GetArrayView();
 				const int32 NumIdx = IdxView.Num();
 
@@ -2045,6 +2117,10 @@ namespace ADO_NS
 				OutData.WorldTangents.Init(FVector::RightVector, TotalV);
 				OutData.WorldBinormalSigns.Init(1.0f, TotalV);
 				OutData.ValidSectionVertexMask.Init(true, TotalV);
+				if (bHasUV0)
+				{
+					OutData.UVs0.SetNumUninitialized(TotalV);
+				}
 				const int64 ReserveIdxCount = static_cast<int64>(FMath::Max(NumIdx, 0)) * static_cast<int64>(EmitInstances);
 				OutData.Indices.Reserve(static_cast<int32>(FMath::Min<int64>(ReserveIdxCount, static_cast<int64>(MAX_int32))));
 				TArray<bool> HasValidNormal;
@@ -2067,6 +2143,10 @@ namespace ADO_NS
 						const uint32 DstV = BaseV + v;
 						OutData.WorldPositions[DstV] = InstXf.TransformPosition(FVector(LOD0.VertexBuffers.PositionVertexBuffer.VertexPosition(v)));
 						OutData.WorldBinormalSigns[DstV] = bInstMirrored ? -1.0f : 1.0f;
+						if (bHasUV0)
+						{
+							OutData.UVs0[DstV] = SMVB.GetVertexUV(v, 0);
+						}
 						if (bHasTan)
 						{
 							const FVector4f RawTanZ4 = SMVB.VertexTangentZ(v);
@@ -2143,6 +2223,8 @@ namespace ADO_NS
 						const TVertexAttributesConstRef<FVector3f> DescPos = MD->GetVertexPositions();
 						FStaticMeshConstAttributes ConstAttribs(*MD);
 						const TVertexInstanceAttributesConstRef<FVector3f> InstNormals = ConstAttribs.GetVertexInstanceNormals();
+						const TVertexInstanceAttributesConstRef<FVector2f> InstUVs = ConstAttribs.GetVertexInstanceUVs();
+						const bool bHasInstUV0 = InstUVs.IsValid() && InstUVs.GetNumChannels() > 0;
 						const int32 MaxVID = MD->Vertices().GetArraySize();
 						if (MaxVID <= 0) return false;
 
@@ -2229,6 +2311,10 @@ namespace ADO_NS
 											}
 										}
 										OutData.Indices.Add(static_cast<uint32>(DstV));
+										if (bHasInstUV0)
+										{
+											OutData.CornerUVs0.Add(InstUVs.Get(TriInsts[c], 0));
+										}
 									}
 								}
 							}
@@ -2237,6 +2323,10 @@ namespace ADO_NS
 								for (int32 i = TriBaseIdx; i + 2 < OutData.Indices.Num(); i += 3)
 								{
 									Swap(OutData.Indices[i + 1], OutData.Indices[i + 2]);
+									if (OutData.CornerUVs0.Num() == OutData.Indices.Num())
+									{
+										Swap(OutData.CornerUVs0[i + 1], OutData.CornerUVs0[i + 2]);
+									}
 								}
 							}
 						}
@@ -3762,6 +3852,169 @@ namespace ADO_NS
 		CaptureComp->ShowFlags.SetSpecular(PrevSpec);
 		CaptureComp->ShowFlags.SetHair(PrevHair);
 		return bOk;
+	}
+
+	bool FCaptureSession::CaptureBufferVisualizationPass(
+		const TArray<UPrimitiveComponent*>& ShowOnlyComps,
+		const FVector& CamLoc,
+		const FRotator& CamRot,
+		bool bOrthographic,
+		float OrthoWidthOrFov,
+		FName BufferVisName,
+		TArray<FLinearColor>& OutPixels)
+	{
+		OutPixels.Reset();
+		if (!HasHardwareRhi() || BufferVisName.IsNone())
+		{
+			return false;
+		}
+
+		FTextureRenderTargetResource* RTRes = FloatRT->GameThread_GetRenderTargetResource();
+		if (!RTRes)
+		{
+			return false;
+		}
+
+		UMaterialInterface* VisMat = nullptr;
+		if (GetBufferVisualizationData().IsInitialized())
+		{
+			VisMat = GetBufferVisualizationData().GetMaterial(BufferVisName);
+		}
+		if (!VisMat)
+		{
+			const FString AssetPath = FString::Printf(TEXT("/Engine/BufferVisualization/%s.%s"), *BufferVisName.ToString(), *BufferVisName.ToString());
+			VisMat = LoadObject<UMaterialInterface>(nullptr, *AssetPath);
+		}
+		if (!VisMat)
+		{
+			return false;
+		}
+#if WITH_EDITOR
+		VisMat->EnsureIsComplete();
+#endif
+
+		TArray<UPrimitiveComponent*> ExpandedComps;
+		ExpandShowOnlyComponentsForGeometryCollections(World, ShowOnlyComps, ExpandedComps);
+
+		const float SafeOrthoOrFov = bOrthographic ? FMath::Max(OrthoWidthOrFov, 2.0f) : FMath::Clamp(OrthoWidthOrFov, 10.0f, 85.0f);
+		float ActiveOrthoFar = -1.0f;
+		if (bOrthographic)
+		{
+			const FVector CamFwd = FRotationMatrix(CamRot).GetScaledAxis(EAxis::X);
+			FBox CompsUnionBox(ForceInit);
+			for (UPrimitiveComponent* C : ExpandedComps)
+			{
+				if (!C) continue;
+				const FBox CB = C->Bounds.GetBox();
+				if (CB.IsValid && !CB.Min.ContainsNaN() && !CB.Max.ContainsNaN())
+				{
+					CompsUnionBox += CB;
+				}
+			}
+			if (CompsUnionBox.IsValid)
+			{
+				const FVector BoxCenter = CompsUnionBox.GetCenter();
+				const FVector BoxExt = CompsUnionBox.GetExtent();
+				const double CenterDepth = FVector::DotProduct(BoxCenter - CamLoc, CamFwd);
+				const double HalfProj =
+					FMath::Abs(CamFwd.X) * BoxExt.X +
+					FMath::Abs(CamFwd.Y) * BoxExt.Y +
+					FMath::Abs(CamFwd.Z) * BoxExt.Z;
+				const double MaxSpan = FMath::Max(CompsUnionBox.GetSize().GetMax(), static_cast<double>(SafeOrthoOrFov));
+				const double TightFar = FMath::Max(CenterDepth + HalfProj + FMath::Max(MaxSpan * 2.0, 250.0), 400.0);
+				ActiveOrthoFar = (TightFar < 100000.0) ? static_cast<float>(TightFar) : -1.0f;
+			}
+		}
+
+		// Save PostProcessSettings & ShowFlags so BL_SceneColorAfterDOF buffer visualization (e.g. Roughness.uasset)
+		// runs with exact 1.0x linear gain (EV100=0 when ExtendDefaultLuminanceRange!=0, 1.0 in legacy mode)
+		// and zero bloom/vignette/ColorGrading/LocalExposure/FilmGrain/SceneColorTint distortion from unbound world APostProcessVolumes.
+		const FPostProcessSettings SavedPP = CaptureComp->PostProcessSettings;
+		const bool PrevPostProc = CaptureComp->ShowFlags.PostProcessing != 0;
+		const bool PrevBloom = CaptureComp->ShowFlags.Bloom != 0;
+		const bool PrevEyeAdapt = CaptureComp->ShowFlags.EyeAdaptation != 0;
+		const bool PrevVignette = CaptureComp->ShowFlags.Vignette != 0;
+		const bool PrevGrain = CaptureComp->ShowFlags.Grain != 0;
+		const bool PrevColorGrading = CaptureComp->ShowFlags.ColorGrading != 0;
+		const bool PrevLocalExposure = CaptureComp->ShowFlags.LocalExposure != 0;
+		const bool PrevFringe = CaptureComp->ShowFlags.SceneColorFringe != 0;
+		ON_SCOPE_EXIT
+		{
+			if (CaptureComp.IsValid())
+			{
+				CaptureComp->PostProcessSettings = SavedPP;
+				CaptureComp->ShowFlags.SetPostProcessing(PrevPostProc);
+				CaptureComp->ShowFlags.SetBloom(PrevBloom);
+				CaptureComp->ShowFlags.SetEyeAdaptation(PrevEyeAdapt);
+				CaptureComp->ShowFlags.SetVignette(PrevVignette);
+				CaptureComp->ShowFlags.SetGrain(PrevGrain);
+				CaptureComp->ShowFlags.SetColorGrading(PrevColorGrading);
+				CaptureComp->ShowFlags.SetLocalExposure(PrevLocalExposure);
+				CaptureComp->ShowFlags.SetSceneColorFringe(PrevFringe);
+			}
+		};
+
+		const IConsoleVariable* ExtendLumVar = IConsoleManager::Get().FindConsoleVariable(TEXT("r.DefaultFeature.AutoExposure.ExtendDefaultLuminanceRange"));
+		const bool bExtendedLuminance = (!ExtendLumVar || ExtendLumVar->GetInt() != 0);
+		const float NeutralExposureLock = bExtendedLuminance ? 0.0f : 1.0f;
+
+		CaptureComp->PostProcessSettings.bOverride_AutoExposureMethod = true;
+		CaptureComp->PostProcessSettings.AutoExposureMethod = EAutoExposureMethod::AEM_Manual;
+		CaptureComp->PostProcessSettings.bOverride_AutoExposureBias = true;
+		CaptureComp->PostProcessSettings.AutoExposureBias = 0.0f;
+		CaptureComp->PostProcessSettings.bOverride_AutoExposureMinBrightness = true;
+		CaptureComp->PostProcessSettings.AutoExposureMinBrightness = NeutralExposureLock;
+		CaptureComp->PostProcessSettings.bOverride_AutoExposureMaxBrightness = true;
+		CaptureComp->PostProcessSettings.AutoExposureMaxBrightness = NeutralExposureLock;
+		CaptureComp->PostProcessSettings.bOverride_BloomIntensity = true;
+		CaptureComp->PostProcessSettings.BloomIntensity = 0.0f;
+		CaptureComp->PostProcessSettings.bOverride_VignetteIntensity = true;
+		CaptureComp->PostProcessSettings.VignetteIntensity = 0.0f;
+		CaptureComp->PostProcessSettings.bOverride_SceneColorTint = true;
+		CaptureComp->PostProcessSettings.SceneColorTint = FLinearColor::White;
+		CaptureComp->PostProcessSettings.bOverride_Sharpen = true;
+		CaptureComp->PostProcessSettings.Sharpen = 0.0f;
+		CaptureComp->PostProcessSettings.bOverride_FilmGrainIntensity = true;
+		CaptureComp->PostProcessSettings.FilmGrainIntensity = 0.0f;
+		CaptureComp->PostProcessSettings.WeightedBlendables.Array.Reset();
+		CaptureComp->PostProcessSettings.AddBlendable(VisMat, 1.0f);
+
+		CaptureComp->ShowFlags.SetPostProcessing(true);
+		CaptureComp->ShowFlags.SetBloom(false);
+		CaptureComp->ShowFlags.SetEyeAdaptation(false);
+		CaptureComp->ShowFlags.SetVignette(false);
+		CaptureComp->ShowFlags.SetGrain(false);
+		CaptureComp->ShowFlags.SetColorGrading(false);
+		CaptureComp->ShowFlags.SetLocalExposure(false);
+		CaptureComp->ShowFlags.SetSceneColorFringe(false);
+
+		const uint32 ShowFlagsKey = 0x4000u ^ GetTypeHash(BufferVisName);
+		MarkCameraCutIfViewChanged(ExpandedComps, CamLoc, CamRot, bOrthographic, SafeOrthoOrFov, ShowFlagsKey, ActiveOrthoFar);
+		CaptureComp->ProjectionType = bOrthographic ? ECameraProjectionMode::Orthographic : ECameraProjectionMode::Perspective;
+		if (bOrthographic)
+		{
+			CaptureComp->OrthoWidth = SafeOrthoOrFov;
+			CaptureComp->MaxViewDistanceOverride = ActiveOrthoFar;
+		}
+		else
+		{
+			CaptureComp->FOVAngle = SafeOrthoOrFov;
+			CaptureComp->MaxViewDistanceOverride = -1.0f;
+		}
+		CaptureComp->SetWorldLocationAndRotation(CamLoc, CamRot);
+		CaptureComp->PrimitiveRenderMode = ESceneCapturePrimitiveRenderMode::PRM_UseShowOnlyList;
+		CaptureComp->ClearShowOnlyComponents();
+		for (UPrimitiveComponent* C : ExpandedComps)
+		{
+			if (C) CaptureComp->ShowOnlyComponent(C);
+		}
+
+		CaptureComp->CaptureSource = ESceneCaptureSource::SCS_FinalColorHDR;
+		CaptureComp->CaptureScene();
+		FlushRenderingCommands();
+
+		const FReadSurfaceDataFlags RawFloatFlags(RCM_MinMax, CubeFace_MAX);
+		return RTRes->ReadLinearColorPixels(OutPixels, RawFloatFlags) && OutPixels.Num() == Resolution * Resolution;
 	}
 
 	void FCaptureSession::SoftwareRasterizeAovFrame(

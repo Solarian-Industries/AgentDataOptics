@@ -70,9 +70,10 @@ public:
 	FString GetAgentQuickstartGuide() const;
 
 	/**
-	 * Reads live GPU SkinCache VRAM + float32 G-Buffer AOVs (SceneDepth, WorldNormal, BaseColor, HDR)
-	 * around WorldFocusPoint (cm). Flags CPU-vs-GPU skinning divergence (mm), folded triangles, sharp
-	 * dihedral creases (deg), background pinholes, and WorldGridMaterial fallback regressions.
+	 * Reads live GPU SkinCache VRAM + float32 G-Buffer AOVs (SceneDepth, WorldNormal, BaseColor, Roughness, HDR)
+	 * around WorldFocusPoint (cm) or OptionalFocusBoneName when valid on a USkinnedMeshComponent.
+	 * Flags CPU-vs-GPU skinning divergence (mm), folded triangles, sharp dihedral creases (deg), 2x2 UV0 Jacobian
+	 * texel stretch & oval anisotropy, ROI frame-border cropping, background pinholes, and WorldGridMaterial fallbacks.
 	 */
 	UFUNCTION(BlueprintCallable, Category = "AgentDataOptics|Mesh", meta = (AICallable, AIAccessMode = "Read"))
 	FADOMeshValidationStamp RunMeshDataOptics(
@@ -85,15 +86,19 @@ public:
 		FRotator OptionalCameraRotation = FRotator(0.0, 0.0, 0.0),
 		float CameraFovDeg = 28.0f,
 		UPrimitiveComponent* OptionalUnderlyingBodyComponent = nullptr,
-		int32 Resolution = 256);
+		int32 Resolution = 256,
+		FName OptionalFocusBoneName = NAME_None);
 
 	/**
 	 * Captures 4 complementary 4-panel (Lit | Unlit Clay | Strain/Fold/Poke | Relief mm) strips around
-	 * WorldFocusPoint (cm) in one persistent GPU session: Front, Side (60 deg profile), Overhead (-75 deg down),
-	 * and UnderView (+60 deg up). Eliminates shadow/albedo camouflage and catches flat shelves, lateral creases,
-	 * underbust bridge gaps, and underside poke-through.
+	 * WorldFocusPoint (cm) or OptionalFocusBoneName in one persistent GPU session: Front, Side (60 deg profile),
+	 * Overhead (-75 deg down), and UnderView (+60 deg up). Eliminates shadow/albedo camouflage, verifies static
+	 * multi-view RDG deformer idempotence, and catches flat shelves, lateral creases, UV stretch/anisotropy,
+	 * ROI border crops, underbust bridge gaps, and underside poke-through.
 	 * Failure codes: MESH_EMPTY_OR_NOT_VISIBLE, WORLD_GRID_FALLBACK_MATERIAL, MESH_GARMENT_POKE_THROUGH,
-	 * MESH_FOLDED_OR_DEGENERATE_TRIANGLES, MESH_INVERTED_OR_STALE_SHADING_NORMALS, MESH_NON_FINITE_METRICS, MESH_SURFACE_PINHOLES.
+	 * MESH_FOLDED_OR_DEGENERATE_TRIANGLES, MESH_INVERTED_OR_STALE_SHADING_NORMALS, MESH_NON_FINITE_METRICS,
+	 * DEFORMER_NON_IDEMPOTENT_MULTI_VIEW_ACCUMULATION, MESH_ROI_CROPPED_OR_OUT_OF_FRAME,
+	 * MESH_UV_TEXEL_STRETCH_EXCESSIVE, MESH_UV_ANISOTROPIC_OVAL_WARP, MESH_SURFACE_PINHOLES.
 	 */
 	UFUNCTION(BlueprintCallable, Category = "AgentDataOptics|Mesh", meta = (AICallable, AIAccessMode = "Read"))
 	FADOFourAngleMeshReport RunMeshFourAngleDataOptics(
@@ -105,7 +110,8 @@ public:
 		const FString& FilePrefix = TEXT("mesh_4angle"),
 		float CameraFovDeg = 28.0f,
 		UPrimitiveComponent* OptionalUnderlyingBodyComponent = nullptr,
-		int32 Resolution = 256);
+		int32 Resolution = 256,
+		FName OptionalFocusBoneName = NAME_None);
 
 	/**
 	 * Sweeps AnimationAsset across NumTimeSamples on TargetComponent with optional 120 Hz physics sub-stepping

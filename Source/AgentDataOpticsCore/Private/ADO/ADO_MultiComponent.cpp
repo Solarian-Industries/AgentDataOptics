@@ -12,10 +12,14 @@
 #include "Components/SkinnedMeshComponent.h"
 #include "Components/StaticMeshComponent.h"
 #include "Engine/EngineTypes.h"
+#include "Engine/SkinnedAsset.h"
 #include "GameFramework/Actor.h"
 #include "MaterialShared.h"
 #include "Materials/MaterialInterface.h"
 #include "Misc/Paths.h"
+#include "Rendering/SkeletalMeshLODRenderData.h"
+#include "Rendering/SkeletalMeshRenderData.h"
+#include "Rendering/SkinWeightVertexBuffer.h"
 #include "UObject/GCObjectScopeGuard.h"
 
 #if ADO_WITH_GEOMETRY_COLLECTION
@@ -570,16 +574,291 @@ namespace ADO_NS
 		LayerRanks.SetNum(VisibleComps.Num());
 		TArray<bool> CompIsPurelyTranslucent;
 		CompIsPurelyTranslucent.SetNum(VisibleComps.Num());
+		TArray<bool> CompIsDitheredMasked;
+		CompIsDitheredMasked.Init(false, VisibleComps.Num());
+		TArray<bool> CompIsTwoSided;
+		CompIsTwoSided.Init(false, VisibleComps.Num());
 		TArray<const FActualGpuMeshReadbackData*> PurelyTranslucentGeoms;
 		for (int32 i = 0; i < VisibleComps.Num(); ++i)
 		{
 			LayerRanks[i] = ClassifyComponentLayerRank(VisibleComps[i]);
 			CompIsPurelyTranslucent[i] = MultiComponentInternal::IsComponentPurelyTranslucentMaterial(VisibleComps[i]);
+			CompIsDitheredMasked[i] = ComponentUsesDitheredMaskedOpacity(VisibleComps[i]);
+			CompIsTwoSided[i] = MultiComponentInternal::DoesComponentUseAnyTwoSidedMaterial(VisibleComps[i]);
+			if (CompIsDitheredMasked[i])
+			{
+				++Report.DitheredMaskedComponentCount;
+			}
 			if (CompIsPurelyTranslucent[i] && CompGeoms[i] != nullptr && CompGeoms[i]->Indices.Num() >= 3)
 			{
 				PurelyTranslucentGeoms.Add(CompGeoms[i]);
 			}
 		}
+
+		// Precompute distal upper-limb vertex masks (forearm/wrist/hand/fingers) on rank-0 skin components and
+		// 3D Body<->Garment extremity triangle intersections so bare hands resting cleanly in front of skirts
+		// never trigger false poke-through pixels while actual 3D limb-hooking intersections fail closed.
+		struct FDistalExtremitySpatialIndex
+		{
+			bool bHasDistalVerts = false;
+			FVector Origin = FVector::ZeroVector;
+			double CellCm = 4.0;
+			TSet<FInt64Vector> DistalCells;
+		};
+		TArray<FDistalExtremitySpatialIndex> CompDistalExtremity;
+		CompDistalExtremity.SetNum(VisibleComps.Num());
+		TArray<TBitArray<>> CompDistalVertMask;
+		CompDistalVertMask.SetNum(VisibleComps.Num());
+
+		auto IsDistalUpperLimbBoneName = [](const FName& BoneName) -> bool
+		{
+			const FString Raw = BoneName.ToString();
+			FString CurTok;
+			auto MatchesDistalToken = [](const FString& Tok) -> bool
+			{
+				if (Tok.IsEmpty()) return false;
+				if (Tok == TEXT("ring") || Tok == TEXT("ringfinger")) return true; // Exact finger token (never "spring" or "earring"!)
+				return Tok.StartsWith(TEXT("lowerarm")) || Tok.StartsWith(TEXT("forearm")) ||
+					Tok.StartsWith(TEXT("wrist")) || Tok.StartsWith(TEXT("hand")) ||
+					Tok.StartsWith(TEXT("thumb")) || Tok.StartsWith(TEXT("index")) ||
+					Tok.StartsWith(TEXT("middle")) || Tok.StartsWith(TEXT("pinky")) ||
+					Tok.StartsWith(TEXT("finger")) || Tok.StartsWith(TEXT("metacarpal"));
+			};
+			for (int32 ci = 0; ci <= Raw.Len(); ++ci)
+			{
+				const TCHAR Ch = (ci < Raw.Len()) ? Raw[ci] : TEXT('\0');
+				const bool bCamelSplit = FChar::IsAlpha(Ch) && FChar::IsUpper(Ch) &&
+					!CurTok.IsEmpty() && ci > 0 && FChar::IsLower(Raw[ci - 1]);
+				if (bCamelSplit)
+				{
+					if (MatchesDistalToken(CurTok)) return true;
+					CurTok.Reset();
+				}
+				if (FChar::IsAlpha(Ch))
+				{
+					CurTok.AppendChar(FChar::ToLower(Ch));
+				}
+				else if (!CurTok.IsEmpty())
+				{
+					if (MatchesDistalToken(CurTok)) return true;
+					CurTok.Reset();
+				}
+			}
+			return false;
+		};
+
+		for (int32 i = 0; i < VisibleComps.Num(); ++i)
+		{
+			if (LayerRanks[i] != 0 || !CompGeoms[i] || CompGeoms[i]->WorldPositions.IsEmpty()) continue;
+			const FActualGpuMeshReadbackData& BG = *CompGeoms[i];
+			const int32 NumV = BG.WorldPositions.Num();
+			CompDistalVertMask[i].Init(false, NumV);
+
+			bool bTaggedFromSkinWeights = false;
+			if (USkinnedMeshComponent* SkComp = Cast<USkinnedMeshComponent>(VisibleComps[i]))
+			{
+				const USkinnedAsset* SkAsset = SkComp->GetSkinnedAsset();
+				const FSkeletalMeshRenderData* RD = SkComp->GetSkeletalMeshRenderData();
+				if (SkAsset && RD && RD->LODRenderData.IsValidIndex(BG.ActiveLOD) && BG.bVerticesInRenderOrder)
+				{
+					const FReferenceSkeleton& RefSkel = SkAsset->GetRefSkeleton();
+					const FSkeletalMeshLODRenderData& LodRD = RD->LODRenderData[BG.ActiveLOD];
+					const FSkinWeightVertexBuffer* SW = SkComp->GetSkinWeightBuffer(BG.ActiveLOD);
+					if (SW && IsSkinWeightsCPUAccessible(SW, static_cast<uint32>(NumV)) && static_cast<int32>(LodRD.StaticVertexBuffers.PositionVertexBuffer.GetNumVertices()) == NumV)
+					{
+						TBitArray<> BoneIsDistal(false, RefSkel.GetNum());
+						bool bAnyDistalBone = false;
+						for (int32 b = 0; b < RefSkel.GetNum(); ++b)
+						{
+							if (IsDistalUpperLimbBoneName(RefSkel.GetBoneName(b)))
+							{
+								BoneIsDistal[b] = true;
+								bAnyDistalBone = true;
+							}
+						}
+						if (bAnyDistalBone)
+						{
+							bTaggedFromSkinWeights = true;
+							const int32 MaxInf = static_cast<int32>(SW->GetMaxBoneInfluences());
+							for (const FSkelMeshRenderSection& Sec : LodRD.RenderSections)
+							{
+								if (Sec.bDisabled) continue;
+								const uint32 EndV = FMath::Min<uint32>(Sec.BaseVertexIndex + Sec.NumVertices, static_cast<uint32>(NumV));
+								for (uint32 v = Sec.BaseVertexIndex; v < EndV; ++v)
+								{
+									uint32 DistalWeightSum = 0;
+									for (int32 inf = 0; inf < MaxInf; ++inf)
+									{
+										const uint16 W = SW->GetBoneWeight(v, inf);
+										if (W == 0) continue;
+										const uint32 LocB = SW->GetBoneIndex(v, inf);
+										if (Sec.BoneMap.IsValidIndex(static_cast<int32>(LocB)))
+										{
+											const int32 RefB = Sec.BoneMap[LocB];
+											if (BoneIsDistal.IsValidIndex(RefB) && BoneIsDistal[RefB])
+											{
+												DistalWeightSum += W;
+											}
+										}
+									}
+									if (DistalWeightSum >= 32768u) // >= 50% skin weight on forearm/wrist/hand/fingers
+									{
+										CompDistalVertMask[i][static_cast<int32>(v)] = true;
+									}
+								}
+							}
+						}
+					}
+				}
+			}
+
+			if (!bTaggedFromSkinWeights && CompBounds[i].IsValid)
+			{
+				// Geometric fallback for static/unweighted character mannequins: lateral outer arm extremities beyond torso core
+				const FVector BCenter = CompBounds[i].GetCenter();
+				const double HalfLat = FMath::Max(FMath::Abs(FVector::DotProduct(CompBounds[i].GetExtent(), CanonicalSideDir)), 10.0);
+				const double MinArmZ = CompBounds[i].Min.Z + CompBounds[i].GetSize().Z * 0.34;
+				const double MaxArmZ = CompBounds[i].Min.Z + CompBounds[i].GetSize().Z * 0.72;
+				for (int32 v = 0; v < NumV; ++v)
+				{
+					if (BG.ValidSectionVertexMask.IsValidIndex(v) && !BG.ValidSectionVertexMask[v]) continue;
+					const FVector& P = BG.WorldPositions[v];
+					const double LatAbs = FMath::Abs(FVector::DotProduct(P - BCenter, CanonicalSideDir));
+					if (P.Z >= MinArmZ && P.Z <= MaxArmZ && LatAbs >= HalfLat * 0.58)
+					{
+						CompDistalVertMask[i][v] = true;
+					}
+				}
+			}
+
+			FDistalExtremitySpatialIndex& ExtIdx = CompDistalExtremity[i];
+			ExtIdx.Origin = Center;
+			for (int32 v = 0; v < NumV; ++v)
+			{
+				if (!CompDistalVertMask[i][v]) continue;
+				const FVector& P = BG.WorldPositions[v];
+				if (P.ContainsNaN()) continue;
+				ExtIdx.bHasDistalVerts = true;
+				const FInt64Vector BaseCell(
+					FMath::FloorToInt64((P.X - ExtIdx.Origin.X) / ExtIdx.CellCm),
+					FMath::FloorToInt64((P.Y - ExtIdx.Origin.Y) / ExtIdx.CellCm),
+					FMath::FloorToInt64((P.Z - ExtIdx.Origin.Z) / ExtIdx.CellCm));
+				ExtIdx.DistalCells.Add(BaseCell);
+			}
+		}
+
+		// Cache 3D extremity-vs-garment triangle intersection locations per (InnerIdx, OuterIdx) pair.
+		TMap<TPair<int32, int32>, TArray<FVector>> PairExtremity3DHooks;
+		auto GetOrComputeExtremityHooks = [&](int32 InnerIdx, int32 OuterIdx) -> const TArray<FVector>&
+		{
+			const TPair<int32, int32> Key(InnerIdx, OuterIdx);
+			if (const TArray<FVector>* Existing = PairExtremity3DHooks.Find(Key))
+			{
+				return *Existing;
+			}
+			TArray<FVector>& Hooks = PairExtremity3DHooks.Add(Key);
+			if (!CompDistalExtremity.IsValidIndex(InnerIdx) || !CompDistalExtremity[InnerIdx].bHasDistalVerts ||
+				!CompGeoms[InnerIdx] || !CompGeoms[OuterIdx])
+			{
+				return Hooks;
+			}
+			const FActualGpuMeshReadbackData& InG = *CompGeoms[InnerIdx];
+			const FActualGpuMeshReadbackData& OutG = *CompGeoms[OuterIdx];
+			const TBitArray<>& DistalMask = CompDistalVertMask[InnerIdx];
+
+			struct FSmallTri { FVector P0, P1, P2; FBox Box; };
+			TArray<FSmallTri> LimbTris;
+			FBox LimbUnionBox(ForceInit);
+			for (int32 t = 0; t + 2 < InG.Indices.Num(); t += 3)
+			{
+				const int32 I0 = static_cast<int32>(InG.Indices[t]);
+				const int32 I1 = static_cast<int32>(InG.Indices[t + 1]);
+				const int32 I2 = static_cast<int32>(InG.Indices[t + 2]);
+				if (!DistalMask.IsValidIndex(I0) || !DistalMask.IsValidIndex(I1) || !DistalMask.IsValidIndex(I2)) continue;
+				if (!DistalMask[I0] && !DistalMask[I1] && !DistalMask[I2]) continue;
+				const FVector& A = InG.WorldPositions[I0];
+				const FVector& B = InG.WorldPositions[I1];
+				const FVector& C = InG.WorldPositions[I2];
+				const FBox TB(A.ComponentMin(B).ComponentMin(C), A.ComponentMax(B).ComponentMax(C));
+				LimbTris.Add({ A, B, C, TB });
+				LimbUnionBox += TB;
+			}
+			if (LimbTris.IsEmpty() || !LimbUnionBox.IsValid) return Hooks;
+
+			constexpr double HookCellCm = 4.0;
+			const FBox QueryBox = LimbUnionBox.ExpandBy(0.5);
+			TMap<FInt64Vector, TArray<int32>> LimbGrid;
+			for (int32 li = 0; li < LimbTris.Num(); ++li)
+			{
+				const FBox& B = LimbTris[li].Box;
+				const int64 MinX = FMath::FloorToInt64((B.Min.X - Center.X) / HookCellCm);
+				const int64 MaxX = FMath::FloorToInt64((B.Max.X - Center.X) / HookCellCm);
+				const int64 MinY = FMath::FloorToInt64((B.Min.Y - Center.Y) / HookCellCm);
+				const int64 MaxY = FMath::FloorToInt64((B.Max.Y - Center.Y) / HookCellCm);
+				const int64 MinZ = FMath::FloorToInt64((B.Min.Z - Center.Z) / HookCellCm);
+				const int64 MaxZ = FMath::FloorToInt64((B.Max.Z - Center.Z) / HookCellCm);
+				if ((MaxX - MinX + 1) * (MaxY - MinY + 1) * (MaxZ - MinZ + 1) <= 64)
+				{
+					for (int64 cz = MinZ; cz <= MaxZ; ++cz)
+						for (int64 cy = MinY; cy <= MaxY; ++cy)
+							for (int64 cx = MinX; cx <= MaxX; ++cx)
+								LimbGrid.FindOrAdd(FInt64Vector(cx, cy, cz)).Add(li);
+				}
+			}
+
+			for (int32 ot = 0; ot + 2 < OutG.Indices.Num(); ot += 3)
+			{
+				const int32 O0 = static_cast<int32>(OutG.Indices[ot]);
+				const int32 O1 = static_cast<int32>(OutG.Indices[ot + 1]);
+				const int32 O2 = static_cast<int32>(OutG.Indices[ot + 2]);
+				if (!OutG.WorldPositions.IsValidIndex(O0) || !OutG.WorldPositions.IsValidIndex(O1) || !OutG.WorldPositions.IsValidIndex(O2)) continue;
+				const FVector& GA = OutG.WorldPositions[O0];
+				const FVector& GB = OutG.WorldPositions[O1];
+				const FVector& GC = OutG.WorldPositions[O2];
+				const FBox GBx(GA.ComponentMin(GB).ComponentMin(GC), GA.ComponentMax(GB).ComponentMax(GC));
+				if (!QueryBox.Intersect(GBx)) continue;
+
+				const int64 MinX = FMath::FloorToInt64((GBx.Min.X - Center.X) / HookCellCm);
+				const int64 MaxX = FMath::FloorToInt64((GBx.Max.X - Center.X) / HookCellCm);
+				const int64 MinY = FMath::FloorToInt64((GBx.Min.Y - Center.Y) / HookCellCm);
+				const int64 MaxY = FMath::FloorToInt64((GBx.Max.Y - Center.Y) / HookCellCm);
+				const int64 MinZ = FMath::FloorToInt64((GBx.Min.Z - Center.Z) / HookCellCm);
+				const int64 MaxZ = FMath::FloorToInt64((GBx.Max.Z - Center.Z) / HookCellCm);
+				if ((MaxX - MinX + 1) * (MaxY - MinY + 1) * (MaxZ - MinZ + 1) > 64) continue;
+
+				bool bRecordedForOuterTri = false;
+				for (int64 cz = MinZ; cz <= MaxZ && !bRecordedForOuterTri; ++cz)
+				{
+					for (int64 cy = MinY; cy <= MaxY && !bRecordedForOuterTri; ++cy)
+					{
+						for (int64 cx = MinX; cx <= MaxX && !bRecordedForOuterTri; ++cx)
+						{
+							const TArray<int32>* Bucket = LimbGrid.Find(FInt64Vector(cx, cy, cz));
+							if (!Bucket) continue;
+							for (int32 li : *Bucket)
+							{
+								const FSmallTri& LT = LimbTris[li];
+								if (!LT.Box.Intersect(GBx)) continue;
+								FVector HitPt, HitN;
+								if (FMath::SegmentTriangleIntersection(LT.P0, LT.P1, GA, GB, GC, HitPt, HitN) ||
+									FMath::SegmentTriangleIntersection(LT.P1, LT.P2, GA, GB, GC, HitPt, HitN) ||
+									FMath::SegmentTriangleIntersection(LT.P2, LT.P0, GA, GB, GC, HitPt, HitN) ||
+									FMath::SegmentTriangleIntersection(GA, GB, LT.P0, LT.P1, LT.P2, HitPt, HitN) ||
+									FMath::SegmentTriangleIntersection(GB, GC, LT.P0, LT.P1, LT.P2, HitPt, HitN) ||
+									FMath::SegmentTriangleIntersection(GC, GA, LT.P0, LT.P1, LT.P2, HitPt, HitN))
+								{
+									Hooks.Add(HitPt);
+									bRecordedForOuterTri = true;
+									break;
+								}
+							}
+						}
+					}
+				}
+			}
+			Report.ExtremityHookIntersectionCount += Hooks.Num();
+			return Hooks;
+		};
 
 		TMap<TPair<int32, int32>, FLayerPairMetric> PairMetricMap;
 		TMap<TPair<int32, int32>, TArray<float>> PairClearanceSamplesMap;
@@ -653,6 +932,26 @@ namespace ADO_NS
 							if (!bAnyFg)
 							{
 								bUseSoftwareForComp = true;
+							}
+							else if (CompIsDitheredMasked[c])
+							{
+								// Supplement screen-door DitherOpacityMask holes with continuous GPU VRAM triangle coverage
+								// so deferred dithered-masked sheer garments never drop 50% of pixels as bogus skin poke-through!
+								FAovFrame SoftCover;
+								TArray<const FActualGpuMeshReadbackData*> SingleGeom = { CompGeoms[c] };
+								FCaptureSession::SoftwareRasterizeAovFrame(SingleGeom, CamLoc, CamRot, /*bOrtho=*/true, OrthoWidth, SafeRes, SoftCover);
+								if (SoftCover.DepthPixels.Num() == TotalPx && SoftCover.NormalPixels.Num() == TotalPx)
+								{
+									for (int32 pi = 0; pi < TotalPx; ++pi)
+									{
+										if (IsValidFgDepth(SoftCover.DepthPixels[pi].R) &&
+											(!IsValidFgDepth(PerCompAov[c].DepthPixels[pi].R) || SoftCover.DepthPixels[pi].R + 0.25f < PerCompAov[c].DepthPixels[pi].R))
+										{
+											PerCompAov[c].DepthPixels[pi] = SoftCover.DepthPixels[pi];
+											PerCompAov[c].NormalPixels[pi] = SoftCover.NormalPixels[pi];
+										}
+									}
+								}
 							}
 						}
 					}
@@ -884,6 +1183,12 @@ namespace ADO_NS
 					const TArray<float>& UnflippedOuterGeoD = PerCompUnflippedGeoDepths[OuterIdx];
 					const bool bHasUnflippedOuterGeoN = (UnflippedOuterGeoN.Num() == TotalPx && UnflippedOuterGeoD.Num() == TotalPx);
 					const float HoverGuardCm = FMath::Min(2.0f, SafeHoverThresholdMm * 0.1f);
+					const bool bCheckBareExtremityDisambiguation =
+						(LayerRanks[InnerIdx] == 0 && LayerRanks[OuterIdx] > 0 &&
+						 CompDistalExtremity.IsValidIndex(InnerIdx) && CompDistalExtremity[InnerIdx].bHasDistalVerts);
+					const TArray<FVector>* ExtremityHooks = bCheckBareExtremityDisambiguation
+						? &GetOrComputeExtremityHooks(InnerIdx, OuterIdx)
+						: nullptr;
 
 					// Erode only 1 px instead of 2 px so narrow collar rims are still sampled
 					for (int32 y = 1; y < SafeRes - 1; ++y)
@@ -903,8 +1208,49 @@ namespace ADO_NS
 							}
 
 							const float DepthDiffCm = InD - OutD; // > 0 => Outer closer to camera (clearance); < 0 => Inner pokes through Outer
-							if (DepthDiffCm > SafeMaxSearchCm || DepthDiffCm < -3.5f) continue;
+							if (DepthDiffCm > SafeMaxSearchCm || DepthDiffCm < -25.0f) continue;
+							if (DepthDiffCm < -3.5f && !bCheckBareExtremityDisambiguation) continue;
 							if (bProvisionalCoplanarOnly && FMath::Abs(DepthDiffCm) > 0.025f) continue;
+
+							if (bCheckBareExtremityDisambiguation && DepthDiffCm < -0.60f)
+							{
+								const FVector InWorld = UnprojOrtho(x, y, InD);
+								const FDistalExtremitySpatialIndex& ExtIdx = CompDistalExtremity[InnerIdx];
+								const FInt64Vector InCell(
+									FMath::FloorToInt64((InWorld.X - ExtIdx.Origin.X) / ExtIdx.CellCm),
+									FMath::FloorToInt64((InWorld.Y - ExtIdx.Origin.Y) / ExtIdx.CellCm),
+									FMath::FloorToInt64((InWorld.Z - ExtIdx.Origin.Z) / ExtIdx.CellCm));
+								bool bOnDistalLimb = false;
+								for (int64 dz = -1; dz <= 1 && !bOnDistalLimb; ++dz)
+									for (int64 dy = -1; dy <= 1 && !bOnDistalLimb; ++dy)
+										for (int64 dx = -1; dx <= 1 && !bOnDistalLimb; ++dx)
+											if (ExtIdx.DistalCells.Contains(InCell + FInt64Vector(dx, dy, dz)))
+												bOnDistalLimb = true;
+								if (bOnDistalLimb)
+								{
+									bool bNearActual3DHook = false;
+									if (ExtremityHooks && ExtremityHooks->Num() > 0)
+									{
+										for (const FVector& HP : *ExtremityHooks)
+										{
+											if (FVector::DistSquared(InWorld, HP) <= 36.0) // <= 6.0 cm from real 3D triangle intersection
+											{
+												bNearActual3DHook = true;
+												break;
+											}
+										}
+									}
+									if (!bNearActual3DHook)
+									{
+										++Report.IntentionalForegroundLimbPixels;
+										continue; // Clean bare hand/forearm resting in front of skirt — zero 3D mesh intersection!
+									}
+								}
+								else if (DepthDiffCm < -3.5f)
+								{
+									continue;
+								}
+							}
 
 							const FVector NormIn = FVector(NIn[Idx].R, NIn[Idx].G, NIn[Idx].B).GetSafeNormal();
 							const FVector NormOut = FVector(NOut[Idx].R, NOut[Idx].G, NOut[Idx].B).GetSafeNormal();
@@ -1187,8 +1533,79 @@ namespace ADO_NS
 				}
 			}
 
-			// Cap loose-skirt hover contribution so real poke-through, cracks, and Z-fights always win WorstDefectView!
-			const int32 ViewScore = ViewPokeCount * 40 + ViewCrackCount * 80 + ViewZFightCount * 20 + ViewSeamStepDefectCount * 30 + FMath::Min(ViewHoverCount, 500);
+			// 2c. TwoSided through-garment inner-backface slit detector: catches narrow tears/holes (calf slits, rear-hem gashes,
+			// underbust butterfly slits) where rays punch through a narrow front-wall crack and hit the TwoSided garment's own rear inner wall.
+			int32 ViewSlitCount = 0;
+			for (int32 c = 0; c < VisibleComps.Num(); ++c)
+			{
+				if (LayerRanks[c] <= 0 || !CompIsTwoSided[c] || !CompGeoms[c]) continue;
+				EnsureUnflippedGeoNormals(c);
+				const TArray<FVector3f>& GeoN = PerCompUnflippedGeoNormals[c];
+				const TArray<float>& GeoD = PerCompUnflippedGeoDepths[c];
+				if (GeoN.Num() != TotalPx || GeoD.Num() != TotalPx) continue;
+
+				auto IsFrontWallPixel = [&](int32 PIdx, float& OutFrontD) -> bool
+				{
+					if (OwnerId[PIdx] != c) return false;
+					const float D = PerCompAov[c].DepthPixels[PIdx].R;
+					if (!IsValidFgDepth(D) || FMath::Abs(GeoD[PIdx] - D) > 0.6f) return false;
+					const FVector GN(GeoN[PIdx]);
+					if (GN.IsNearlyZero() || FVector::DotProduct(GN, -CamFwd) <= 0.22) return false;
+					OutFrontD = D;
+					return true;
+				};
+
+				for (int32 y = 2; y < SafeRes - 2; ++y)
+				{
+					for (int32 x = 2; x < SafeRes - 2; ++x)
+					{
+						const int32 Idx = y * SafeRes + x;
+						if (OwnerId[Idx] != c) continue;
+						const float BackD = PerCompAov[c].DepthPixels[Idx].R;
+						if (!IsValidFgDepth(BackD) || FMath::Abs(GeoD[Idx] - BackD) > 0.6f) continue;
+						const FVector CenterGN(GeoN[Idx]);
+						if (CenterGN.IsNearlyZero() || FVector::DotProduct(CenterGN, -CamFwd) >= -0.22) continue;
+
+						auto IsBracketedByCloserFrontWall = [&](int32 StepX, int32 StepY) -> bool
+						{
+							float NegD = 0.0f, PosD = 0.0f;
+							int32 NegDist = 0, PosDist = 0;
+							for (int32 d = 1; d <= 5; ++d)
+							{
+								const int32 nx = x - StepX * d, ny = y - StepY * d;
+								if (nx < 0 || nx >= SafeRes || ny < 0 || ny >= SafeRes) break;
+								if (IsFrontWallPixel(ny * SafeRes + nx, NegD)) { NegDist = d; break; }
+							}
+							if (NegDist == 0) return false;
+							for (int32 d = 1; d <= 5; ++d)
+							{
+								const int32 px = x + StepX * d, py = y + StepY * d;
+								if (px < 0 || px >= SafeRes || py < 0 || py >= SafeRes) break;
+								if (IsFrontWallPixel(py * SafeRes + px, PosD)) { PosDist = d; break; }
+							}
+							if (PosDist == 0 || (NegDist + PosDist) > 8) return false;
+							return (BackD - FMath::Max(NegD, PosD)) > 1.2f;
+						};
+
+						if (IsBracketedByCloserFrontWall(1, 0) || IsBracketedByCloserFrontWall(0, 1))
+						{
+							++Report.ThroughHoleBackfaceSlitPixels;
+							++ViewSlitCount;
+							ViewDefectMask[Idx] = true;
+							const float Sev = 900.0f;
+							if (Sev > ViewWorstSeverity)
+							{
+								ViewWorstSeverity = Sev;
+								ViewWorstWorld = UnprojOrtho(x, y, BackD);
+								bHasViewWorstWorld = true;
+							}
+						}
+					}
+				}
+			}
+
+			// Cap loose-skirt hover contribution so real poke-through, cracks, slits, and Z-fights always win WorstDefectView!
+			const int32 ViewScore = ViewPokeCount * 40 + ViewCrackCount * 80 + ViewSlitCount * 50 + ViewZFightCount * 20 + ViewSeamStepDefectCount * 30 + FMath::Min(ViewHoverCount, 500);
 			if (ViewScore > WorstViewDefectScore)
 			{
 				WorstViewDefectScore = ViewScore;
@@ -1262,6 +1679,27 @@ namespace ADO_NS
 			Report.TotalModularSeamCrackPixels += SM.BackgroundCrackPixelCount;
 			Report.WorstModularSeamStepMm = FMath::Max(Report.WorstModularSeamStepMm, SM.P95DepthStepMm);
 			Report.ModularSeamMetrics.Add(SM);
+		}
+
+		if (Report.FallbackMaterialComponentCount > 0)
+		{
+			Report.FailureCodes.AddUnique(TEXT("WORLD_GRID_FALLBACK_MATERIAL"));
+		}
+		if (Report.ExtremityHookIntersectionCount > 0)
+		{
+			Report.FailureCodes.AddUnique(TEXT("GARMENT_EXTREMITY_HOOK_OR_INTERSECTION"));
+		}
+		if (Report.ThroughHoleBackfaceSlitPixels >= 6)
+		{
+			Report.FailureCodes.AddUnique(TEXT("GARMENT_THROUGH_HOLE_OR_INNER_BACKFACE_SLIT"));
+		}
+		if (Report.TotalPokeThroughPixels > 0)
+		{
+			Report.FailureCodes.AddUnique(TEXT("MULTI_COMPONENT_POKE_THROUGH"));
+		}
+		if (Report.TotalModularSeamCrackPixels > 0)
+		{
+			Report.FailureCodes.AddUnique(TEXT("MULTI_COMPONENT_MODULAR_SEAM_CRACK"));
 		}
 
 		if (!OptionalDiagnosticStripPngPath.IsEmpty() && FirstCompositeAov.DepthPixels.Num() == SafeRes * SafeRes)
@@ -1426,7 +1864,7 @@ namespace ADO_NS
 		}
 
 		Report.SummaryLog = FString::Printf(
-			TEXT("[AgentDataOptics — MultiComponent] %s | Comps=%d Views=%d RHI=%s WorstView=%s(Score=%d) | Pairs=%d PokePx=%d ZFightPx=%d HoverPx=%d MinClear=%.2fmm MaxP95Hover=%.1fmm | Seams=%d Cracks=%d MaxStepP95=%.2fmm | FallbackMats=%d"),
+			TEXT("[AgentDataOptics — MultiComponent] %s | Comps=%d Views=%d RHI=%s WorstView=%s(Score=%d) | Pairs=%d PokePx=%d(ExclLimb=%d Hooks3D=%d) SlitPx=%d ZFightPx=%d HoverPx=%d MinClear=%.2fmm MaxP95Hover=%.1fmm | Seams=%d Cracks=%d MaxStepP95=%.2fmm | FallbackMats=%d"),
 			*TargetActor->GetName(),
 			Report.VisibleComponentCount,
 			Report.EvaluatedViewCount,
@@ -1435,6 +1873,9 @@ namespace ADO_NS
 			Report.WorstDefectViewScore,
 			Report.LayerPairMetrics.Num(),
 			Report.TotalPokeThroughPixels,
+			Report.IntentionalForegroundLimbPixels,
+			Report.ExtremityHookIntersectionCount,
+			Report.ThroughHoleBackfaceSlitPixels,
 			Report.TotalCoplanarZFightPixels,
 			Report.TotalHoveringFloatingPixels,
 			Report.WorstScreenSpaceClearanceMm < 9998.0f ? Report.WorstScreenSpaceClearanceMm : 0.0f,

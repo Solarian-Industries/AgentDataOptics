@@ -18,6 +18,8 @@ namespace ADO_NS
 		TArray<FVector> WorldNormals;
 		TArray<FVector> WorldTangents;
 		TArray<float> WorldBinormalSigns; // +1.0 or -1.0 tangent-basis handedness (flipped when component determinant < 0)
+		TArray<FVector2f> UVs0;           // Per-vertex UV0 when bVerticesInRenderOrder is true
+		TArray<FVector2f> CornerUVs0;     // Per-index-corner UV0 (Indices.Num()) when extracted from FMeshDescription fallback
 		TArray<uint32> Indices;
 		TArray<bool> ValidSectionVertexMask;
 		bool bHasSingleSidedSections = false;
@@ -93,6 +95,15 @@ namespace ADO_NS
 		float GbufferHdrClippedPixelRatio = 0.0f;
 		float GbufferFallbackCheckerboardScore = 0.0f;
 		bool bGbufferFallbackMaterialDetected = false;
+		float MaxUvAreaStretchRatio = 1.0f;
+		float P95UvAreaStretchRatio = 1.0f;
+		float MaxUvAnisotropyRatio = 1.0f;
+		float MicroSkinTilingParameter = 0.0f;
+		float GbufferRoughnessMean = -1.0f;
+		float GbufferRoughnessP10 = -1.0f;
+		float GbufferSubsurfaceLuminanceRatio = 0.0f;
+		int32 OpenBoundaryExcludedPokeCount = 0;
+		bool bRoiCroppedAtFrameBorder = false;
 		FString DiagnosticStripPngPath;
 		FString SummaryLog;
 	};
@@ -114,6 +125,9 @@ namespace ADO_NS
 		int32 TotalPokeThroughVertexCount = 0;
 		int32 TotalBackgroundPinholePixels = 0;
 		bool bFallbackMaterialDetected = false;
+		float MaxMultiViewStaticDriftMm = 0.0f;
+		int32 FlippedTangentHandednessVertexCount = 0;
+		bool bDetectedNonIdempotentDeformer = false;
 		FString WorstViewName;
 		FString FrontStripPngPath;
 		FString SideStripPngPath;
@@ -200,6 +214,11 @@ namespace ADO_NS
 		float WorstModularSeamStepMm = 0.0f;
 		int32 FallbackMaterialComponentCount = 0;
 		TArray<FString> FallbackMaterialComponentNames;
+		int32 IntentionalForegroundLimbPixels = 0;
+		int32 ExtremityHookIntersectionCount = 0;
+		int32 ThroughHoleBackfaceSlitPixels = 0;
+		int32 DitheredMaskedComponentCount = 0;
+		TArray<FString> FailureCodes;
 		TArray<FLayerPairMetric> LayerPairMetrics;
 		TArray<FModularSeamMetric> ModularSeamMetrics;
 		FString WorstDefectViewName;
@@ -248,6 +267,13 @@ namespace ADO_NS
 		float SkirtLampshadeP90Mm = 0.0f;
 		int32 TotalPokeThroughVertexCount = 0;
 		int32 TotalSupportHoverVertexCount = 0;
+		int32 SubTriangleChordPokeCount = 0;
+		float WorstChordPokeMm = 0.0f;
+		float BustConvexCrestGapP90Mm = 0.0f;
+		float UpperBustSlopeShelfDeg = 0.0f;
+		int32 UnderbustFoldedFlapCount = 0;
+		float HipTrochanterGapP90Mm = 0.0f;
+		bool bDetectedFlatMorphPhantomCup = false;
 		TArray<FGarmentZoneFitMetric> ZoneMetrics;
 		FString CutawayStripPngPath;
 		FString SummaryLog;
@@ -328,6 +354,17 @@ namespace ADO_NS
 		int32 HeadgearExteriorPokeThroughPointCount = 0;
 		float MaxHeadgearPokeThroughMm = 0.0f;
 		float HairCrownCompressionMm = 0.0f;
+		float CrossMeshBindingRefPoseOffsetMm = 0.0f;
+		int32 DetachedScalpRootCount = 0;
+		float MaxScalpRootDistanceMm = 0.0f;
+		int32 InteriorSkullPenetratingPointCount = 0;
+		float MaxInteriorSkullPenetrationMm = 0.0f;
+		int32 HeadgearStrapPenetratingPointCount = 0;
+		int32 RimShelfKinkStrandCount = 0;
+		int32 InvertedDirectionStrandCount = 0;
+		int32 UncookedStrandsLodMismatchCount = 0;
+		int32 CardLodHeadgearPokeVertexCount = 0;
+		int32 WideShotHairPixelCount = 0;
 		FString DiagnosticStripPngPath;
 		FString SummaryLog;
 	};

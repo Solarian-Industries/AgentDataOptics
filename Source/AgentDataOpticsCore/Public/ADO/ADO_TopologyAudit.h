@@ -73,6 +73,14 @@ namespace ADO_NS
 		int32 InvertedWindingTriCount = 0;
 		bool bNaniteEnabled = false;
 		bool bHasAggressiveHigherLodScreenSize = false;
+		bool bHasReadOnlySkeletonBoneDesync = false;
+		int32 MissingSkeletonBoneCount = 0;
+		int32 ClothFactoryRejectTriCount = 0;
+		bool bHasAccidentalLod0Reduction = false;
+		float Lod0PercentTriangles = 1.0f;
+		int32 MaxMicroTrisPer2Cm3Cell = 0;
+		int32 SeamTransitionSliverTriCount = 0;
+		bool bHasChaosClothLodSlotOrBoundsDesync = false;
 		TArray<FString> Findings;
 		FString SummaryJson;
 		FString SummaryLog;

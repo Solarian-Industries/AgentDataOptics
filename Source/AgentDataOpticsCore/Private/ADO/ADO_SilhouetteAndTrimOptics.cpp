@@ -1171,6 +1171,30 @@ namespace ADO_NS
 			TSet<int32> Visited;
 			const double SpanZ = FMath::Max(MaxZ - MinZ, 1.0);
 
+			// Derive torso mid-band lateral half-width directly from outer surface geometry (zero magic centimeter caps)
+			// so sleeveless Armhole_L/R loops distinguish cleanly from distal long-sleeve Cuff_L/R loops.
+			double MidTorsoMaxAbsLat = 12.0;
+			{
+				TArray<double> MidLatSamples;
+				for (int32 v = 0; v < Surf.Positions.Num(); ++v)
+				{
+					if (!Surf.ValidVertexMask[v]) continue;
+					if (Wall.bIsDoubleWalled && Wall.InnerVertSet.Contains(v)) continue;
+					const FVector P(Surf.Positions[v]);
+					if (P.ContainsNaN()) continue;
+					const double NZ = (FVector::DotProduct(P, Surf.CharUp) - MinZ) / SpanZ;
+					if (NZ >= 0.35 && NZ <= 0.65)
+					{
+						MidLatSamples.Add(FMath::Abs(FVector::DotProduct(P - MeshCentroid, Surf.CharLeft)));
+					}
+				}
+				if (MidLatSamples.Num() >= 8)
+				{
+					MidLatSamples.Sort();
+					MidTorsoMaxAbsLat = FMath::Max(MidLatSamples[(MidLatSamples.Num() * 85) / 100], 6.0);
+				}
+			}
+
 			for (const auto& AdjKV : RimAdj)
 			{
 				if (Visited.Contains(AdjKV.Key)) continue;
@@ -1395,28 +1419,118 @@ namespace ADO_NS
 				}
 				Detail.Summary.MaxBackRollCurlDeg = SustainedCurlDeg;
 
-				// Role classification by normalized height & lateral offset
+				// Role classification by normalized height, lateral offset, and vertical-vs-horizontal opening orientation
 				const double NormZ = (MeanZ - MinZ) / SpanZ;
 				const double LatOffset = FVector::DotProduct(Detail.Centroid - MeshCentroid, Surf.CharLeft);
-				if (NormZ >= 0.70 && FMath::Abs(LatOffset) < FMath::Max(8.0, static_cast<double>(Detail.Summary.OpeningWidthCm) * 0.45))
+				const bool bIsSleevelessArmholeGeometry =
+					(NormZ >= 0.50 && NormZ <= 0.92) &&
+					(FMath::Abs(LatOffset) >= MidTorsoMaxAbsLat * 0.45 && FMath::Abs(LatOffset) <= MidTorsoMaxAbsLat * 1.38) &&
+					(Detail.Summary.HeightSpanCm >= FMath::Max(Detail.Summary.OpeningWidthCm * 0.60f, 4.0f));
+				if (NormZ >= 0.70 && FMath::Abs(LatOffset) < FMath::Max(MidTorsoMaxAbsLat * 0.55, static_cast<double>(Detail.Summary.OpeningWidthCm) * 0.45))
 				{
 					Detail.Summary.LoopRole = TEXT("Neckline");
 				}
-				else if (NormZ <= 0.30 && FMath::Abs(LatOffset) < FMath::Max(10.0, static_cast<double>(Detail.Summary.OpeningWidthCm) * 0.40))
+				else if (NormZ <= 0.30 && FMath::Abs(LatOffset) < FMath::Max(MidTorsoMaxAbsLat * 0.65, static_cast<double>(Detail.Summary.OpeningWidthCm) * 0.40))
 				{
 					Detail.Summary.LoopRole = TEXT("Hem");
 				}
-				else if (LatOffset > 8.0)
+				else if (bIsSleevelessArmholeGeometry && LatOffset > 0.0)
+				{
+					Detail.Summary.LoopRole = TEXT("Armhole_L");
+				}
+				else if (bIsSleevelessArmholeGeometry && LatOffset < 0.0)
+				{
+					Detail.Summary.LoopRole = TEXT("Armhole_R");
+				}
+				else if (LatOffset > MidTorsoMaxAbsLat * 0.45)
 				{
 					Detail.Summary.LoopRole = TEXT("Cuff_L");
 				}
-				else if (LatOffset < -8.0)
+				else if (LatOffset < -MidTorsoMaxAbsLat * 0.45)
 				{
 					Detail.Summary.LoopRole = TEXT("Cuff_R");
 				}
 				else
 				{
 					Detail.Summary.LoopRole = TEXT("Opening");
+				}
+
+				// 1D rim-polyline discrete-Laplacian sawtooth & V-notch jaggedness (smooth circular arcs of any polycount score 0.0 mm!).
+				if (NOrd >= 5)
+				{
+					TArray<FVector> LapVecs;
+					LapVecs.Init(FVector::ZeroVector, NOrd);
+					double ChordSum = 0.0;
+					int32 ChordCnt = 0;
+					int32 LowestAntNeckIdx = INDEX_NONE;
+					double LowestAntNeckZ = DBL_MAX;
+					if (Detail.Summary.LoopRole == TEXT("Neckline"))
+					{
+						for (int32 k = 0; k < NOrd; ++k)
+						{
+							const FVector& PK = Detail.OrderedPoints[k];
+							if (FVector::DotProduct(PK - Detail.Centroid, Surf.CharFwd) >= 0.0)
+							{
+								const double ZK = FVector::DotProduct(PK, Surf.CharUp);
+								if (ZK < LowestAntNeckZ) { LowestAntNeckZ = ZK; LowestAntNeckIdx = k; }
+							}
+						}
+					}
+
+					for (int32 k = 0; k < NOrd; ++k)
+					{
+						if (!bIsClosed && (k == 0 || k == NOrd - 1)) continue;
+						const int32 PrevK = (k - 1 + NOrd) % NOrd;
+						const int32 NextK = (k + 1) % NOrd;
+						const FVector& PPrev = Detail.OrderedPoints[PrevK];
+						const FVector& PCur = Detail.OrderedPoints[k];
+						const FVector& PNext = Detail.OrderedPoints[NextK];
+						const double L0 = FVector::Distance(PCur, PPrev);
+						const double L1 = FVector::Distance(PNext, PCur);
+						if (L0 > 1.0e-4 && L1 > 1.0e-4)
+						{
+							ChordSum += 0.5 * (L0 + L1);
+							++ChordCnt;
+							LapVecs[k] = PCur - 0.5 * (PPrev + PNext);
+						}
+					}
+					const double AvgChordCm = (ChordCnt > 0) ? (ChordSum / static_cast<double>(ChordCnt)) : 1.0;
+
+					for (int32 k = 0; k < NOrd; ++k)
+					{
+						if (!bIsClosed && (k == 0 || k == NOrd - 1)) continue;
+						if (LowestAntNeckIdx != INDEX_NONE)
+						{
+							const int32 DistToVTip = FMath::Min(FMath::Abs(k - LowestAntNeckIdx), NOrd - FMath::Abs(k - LowestAntNeckIdx));
+							if (DistToVTip <= 1) continue; // Exempt intentional lowest anterior V-neck tip
+						}
+						const FVector& LapCur = LapVecs[k];
+						const double LapLenCm = LapCur.Size();
+						if (LapLenCm <= FMath::Max(AvgChordCm * 0.22, 0.35)) continue;
+
+						const int32 PrevK = (k - 1 + NOrd) % NOrd;
+						const int32 NextK = (k + 1) % NOrd;
+						const FVector& LapPrev = LapVecs[PrevK];
+						const FVector& LapNext = LapVecs[NextK];
+						const bool bAlternatesPrev = (!LapPrev.IsNearlyZero() &&
+							FVector::DotProduct(LapCur, LapPrev) < -0.22 * LapLenCm * LapPrev.Size());
+						const bool bAlternatesNext = (!LapNext.IsNearlyZero() &&
+							FVector::DotProduct(LapCur, LapNext) < -0.22 * LapLenCm * LapNext.Size());
+
+						const FVector E0 = (Detail.OrderedPoints[k] - Detail.OrderedPoints[PrevK]).GetSafeNormal();
+						const FVector E1 = (Detail.OrderedPoints[NextK] - Detail.OrderedPoints[k]).GetSafeNormal();
+						const bool bSharpVNotch = (!E0.IsNearlyZero() && !E1.IsNearlyZero() && FVector::DotProduct(E0, E1) < 0.15);
+
+						if (bAlternatesPrev || bAlternatesNext || bSharpVNotch)
+						{
+							const float StepMm = static_cast<float>(LapLenCm * 10.0);
+							Detail.Summary.MaxRimSawtoothStepMm = FMath::Max(Detail.Summary.MaxRimSawtoothStepMm, StepMm);
+							if (StepMm >= 5.0f)
+							{
+								++Detail.Summary.SawtoothNotchVertexCount;
+							}
+						}
+					}
 				}
 
 				OutLoops.Add(MoveTemp(Detail));
@@ -1805,6 +1919,7 @@ namespace ADO_NS
 			S.RightExtentCm = static_cast<float>(-MinLat[b]);
 			S.FrontExtentCm = static_cast<float>(MaxFwd[b]);
 			S.BackExtentCm = static_cast<float>(-MinFwd[b]);
+			S.BilateralExtentDiffMm = FMath::Abs(S.LeftExtentCm - S.RightExtentCm) * 10.0f;
 			Bands.Add(S);
 		}
 		Report.EvaluatedBandCount = Bands.Num();
@@ -1957,15 +2072,70 @@ namespace ADO_NS
 		AnalyzeProfile(TEXT("Front"), [](const FSilhouetteBandSample& B) { return B.FrontExtentCm; }, Surf.CharFwd, SideOverlays);
 		AnalyzeProfile(TEXT("Back"), [](const FSilhouetteBandSample& B) { return B.BackExtentCm; }, -Surf.CharFwd, SideOverlays);
 
+		// 3c. Bilateral Left-vs-Right lateral wing / one-sided spike outlier check (pose-lean invariant via smooth bilateral baseline).
+		if (Bands.Num() >= 6)
+		{
+			TArray<float> TorsoSignedDiffsMm;
+			for (int32 i = 1; i + 1 < Bands.Num(); ++i)
+			{
+				if (Bands[i].NormalizedHeight > 0.78f) continue; // exclude upper shoulder/arm caps
+				TorsoSignedDiffsMm.Add((Bands[i].LeftExtentCm - Bands[i].RightExtentCm) * 10.0f);
+			}
+			float GlobalMedianSignedDiffMm = 0.0f;
+			if (TorsoSignedDiffsMm.Num() > 0)
+			{
+				TArray<float> SortedGlobal = TorsoSignedDiffsMm;
+				SortedGlobal.Sort();
+				GlobalMedianSignedDiffMm = SortedGlobal[SortedGlobal.Num() / 2];
+			}
+
+			for (int32 i = 1; i + 1 < Bands.Num(); ++i)
+			{
+				if (Bands[i].NormalizedHeight > 0.78f) continue;
+				const float SignedCurMm = (Bands[i].LeftExtentCm - Bands[i].RightExtentCm) * 10.0f;
+				TArray<float, TInlineAllocator<6>> NbrSignedMm;
+				for (int32 d = -3; d <= 3; ++d)
+				{
+					if (d == 0 || !Bands.IsValidIndex(i + d) || Bands[i + d].NormalizedHeight > 0.80f) continue;
+					NbrSignedMm.Add((Bands[i + d].LeftExtentCm - Bands[i + d].RightExtentCm) * 10.0f);
+				}
+				float LocalTrendMm = GlobalMedianSignedDiffMm;
+				if (NbrSignedMm.Num() >= 2)
+				{
+					NbrSignedMm.Sort();
+					LocalTrendMm = NbrSignedMm[NbrSignedMm.Num() / 2];
+				}
+				// Use the smaller deviation only when the entire torso has a smooth linear lean; if the majority of torso bands
+				// are symmetric (|GlobalMedian| < 8 mm) while a 2-3 band hip/underbust wing bulges on one side, catch it!
+				const float LocalOutlierMm = FMath::Abs(SignedCurMm - LocalTrendMm);
+				const float GlobalOutlierMm = (FMath::Abs(GlobalMedianSignedDiffMm) < 8.0f)
+					? FMath::Max(0.0f, FMath::Abs(SignedCurMm - GlobalMedianSignedDiffMm) - 6.0f)
+					: LocalOutlierMm;
+				const float WingOutlierMm = FMath::Max(LocalOutlierMm, GlobalOutlierMm);
+				Report.MaxBilateralWingOutlierMm = FMath::Max(Report.MaxBilateralWingOutlierMm, WingOutlierMm);
+				if (WingOutlierMm >= SafeShelfLimitMm)
+				{
+					++Report.BilateralWingOutlierBandCount;
+					const FVector WingAxis = (SignedCurMm >= 0.0f) ? Surf.CharLeft : -Surf.CharLeft;
+					const float WingExtCm = (SignedCurMm >= 0.0f) ? Bands[i].LeftExtentCm : Bands[i].RightExtentCm;
+					const FVector PW = MeshCentroid + Surf.CharUp * (static_cast<double>(Bands[i].HeightZCm) - FVector::DotProduct(MeshCentroid, Surf.CharUp)) + WingAxis * static_cast<double>(WingExtCm);
+					FrontOverlays.Add({ PW - Surf.CharUp * 1.2, PW + Surf.CharUp * 1.2, FColor(255, 55, 220, 255) });
+				}
+			}
+		}
+
 		// 4. Extract & classify single-wall open boundaries AND watertight double-wall fold rims
 		TArray<FExtractedRimLoopDetail> RimDetails;
 		ExtractAndClassifyRimLoops(Surf, Wall, MeshCentroid, MinZ, MaxZ, RimDetails);
 		Report.DetectedRimLoopCount = RimDetails.Num();
 
 		TArray<FLineSegOverlay3D> TrimOverlays;
+		int32 TotalSawtoothNotchVerts = 0;
 		for (const FExtractedRimLoopDetail& RD : RimDetails)
 		{
 			Report.RimLoops.Add(RD.Summary);
+			Report.MaxRimSawtoothStepMm = FMath::Max(Report.MaxRimSawtoothStepMm, RD.Summary.MaxRimSawtoothStepMm);
+			TotalSawtoothNotchVerts += RD.Summary.SawtoothNotchVertexCount;
 			FColor LoopCol = FColor(170, 175, 195, 255);
 			if (RD.Summary.LoopRole == TEXT("Neckline"))
 			{
@@ -2094,6 +2264,14 @@ namespace ADO_NS
 		{
 			Report.FailureCodes.AddUnique(TEXT("HEM_LEVELNESS_OR_SNAG_ARCH"));
 		}
+		if (Report.BilateralWingOutlierBandCount > 0 || Report.MaxBilateralWingOutlierMm >= SafeShelfLimitMm)
+		{
+			Report.FailureCodes.AddUnique(TEXT("SILHOUETTE_ASYMMETRIC_WING_OR_SPIKE"));
+		}
+		if ((TotalSawtoothNotchVerts >= 2 && Report.MaxRimSawtoothStepMm >= 5.5f) || Report.MaxRimSawtoothStepMm >= 10.0f)
+		{
+			Report.FailureCodes.AddUnique(TEXT("TRIM_SAWTOOTH_OR_V_NOTCH_JAGGEDNESS"));
+		}
 
 		Report.bPassed = (Report.FailureCodes.Num() == 0);
 		Report.FailureCode = Report.bPassed ? TEXT("NONE") : Report.FailureCodes[0];
@@ -2185,6 +2363,9 @@ namespace ADO_NS
 		Root->SetNumberField(TEXT("hemLocalizedSnagArchMm"), Report.HemLocalizedSnagArchMm);
 		Root->SetNumberField(TEXT("hemTotalLevelDropMm"), Report.HemTotalLevelDropMm);
 		Root->SetNumberField(TEXT("hemMaxBackRollCurlDeg"), Report.HemMaxBackRollCurlDeg);
+		Root->SetNumberField(TEXT("maxBilateralWingOutlierMm"), Report.MaxBilateralWingOutlierMm);
+		Root->SetNumberField(TEXT("bilateralWingOutlierBandCount"), Report.BilateralWingOutlierBandCount);
+		Root->SetNumberField(TEXT("maxRimSawtoothStepMm"), Report.MaxRimSawtoothStepMm);
 
 		TArray<TSharedPtr<FJsonValue>> CodesArr;
 		for (const FString& C : Report.FailureCodes) CodesArr.Add(MakeShared<FJsonValueString>(C));
@@ -2203,6 +2384,8 @@ namespace ADO_NS
 			Obj->SetNumberField(TEXT("localizedSnagArchMm"), L.LocalizedSnagArchMm);
 			Obj->SetNumberField(TEXT("midlineCrossoverCount"), L.MidlineCrossoverCount);
 			Obj->SetNumberField(TEXT("maxBackRollCurlDeg"), L.MaxBackRollCurlDeg);
+			Obj->SetNumberField(TEXT("maxRimSawtoothStepMm"), L.MaxRimSawtoothStepMm);
+			Obj->SetNumberField(TEXT("sawtoothNotchVertexCount"), L.SawtoothNotchVertexCount);
 			LoopsArr.Add(MakeShared<FJsonValueObject>(Obj));
 		}
 		Root->SetArrayField(TEXT("rimLoops"), LoopsArr);

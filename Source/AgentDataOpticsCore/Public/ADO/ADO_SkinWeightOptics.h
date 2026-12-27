@@ -94,6 +94,9 @@ namespace ADO_NS
 		int32 ZeroOrUnnormalizedVertexCount = 0;
 		int32 CrossRegionLeakVertexCount = 0;
 		float MaxLeakedCrossRegionWeight = 0.0f;
+		float MaxHelperBoneScaleDivergence = 0.0f;
+		int32 HelperBoneScaleBuckleCount = 0;
+		FString WorstHelperBoneScalePair;
 		TArray<FSkinWeightLeakOffender> TopBonePairOffenders;
 
 		FDeformationStageMetrics StageA_RestPose;

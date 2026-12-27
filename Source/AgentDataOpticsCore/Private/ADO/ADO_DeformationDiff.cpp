@@ -449,8 +449,11 @@ namespace ADO_NS
 		}
 
 		// Precompute per-vertex incident triangle area (cm^2) on deformed mesh for accurate volume integral
+		// and exact 2D Base->Deformed triangle Jacobian SVD (AreaDef/AreaBase stretch & sigma_max/sigma_min oval anisotropy).
 		TArray<double> PerVertAreaCm2;
 		PerVertAreaCm2.Init(0.0, NumDefV);
+		TArray<float> RelAreaStretchSamples;
+		TArray<float> RelAnisotropySamples;
 		for (int32 t = 0; t + 2 < DefGeom->Indices.Num(); t += 3)
 		{
 			const int32 I0 = static_cast<int32>(DefGeom->Indices[t]);
@@ -565,6 +568,73 @@ namespace ADO_NS
 			PerVertAreaCm2[I0] += ThirdArea;
 			PerVertAreaCm2[I1] += ThirdArea;
 			PerVertAreaCm2[I2] += ThirdArea;
+
+			if (bHasValidBaseTri)
+			{
+				const FVector& B0 = BaseGeom->WorldPositions[I0];
+				const FVector& B1 = BaseGeom->WorldPositions[I1];
+				const FVector& B2 = BaseGeom->WorldPositions[I2];
+				const double BaseTwiceA = BaseCross.Size();
+				if (BaseTwiceA > 1.0e-5 && TwiceArea > 1.0e-6)
+				{
+					const float AreaRatio = static_cast<float>(TwiceArea / BaseTwiceA);
+					if (FMath::IsFinite(AreaRatio))
+					{
+						RelAreaStretchSamples.Add(AreaRatio);
+					}
+					// Exact 2x2 deformation gradient F mapping baseline triangle plane -> deformed triangle plane.
+					const FVector BE1 = B1 - B0;
+					const double BX11 = BE1.Size();
+					const FVector DE1 = P1 - P0;
+					const double DX11 = DE1.Size();
+					if (BX11 > 1.0e-4 && DX11 > 1.0e-4)
+					{
+						const FVector BE1Hat = BE1 / BX11;
+						const FVector BNHat = BaseCross / BaseTwiceA;
+						const FVector BE2Hat = FVector::CrossProduct(BE1Hat, BNHat);
+						const FVector BE2 = B2 - B0;
+						const double BX12 = FVector::DotProduct(BE2, BE1Hat);
+						const double BX22 = FMath::Abs(FVector::DotProduct(BE2, BE2Hat));
+
+						const FVector DE1Hat = DE1 / DX11;
+						const FVector DNHat = FaceN;
+						const FVector DE2Hat = FVector::CrossProduct(DE1Hat, DNHat);
+						const FVector DE2 = P2 - P0;
+						const double DX12 = FVector::DotProduct(DE2, DE1Hat);
+						const double DX22 = FMath::Abs(FVector::DotProduct(DE2, DE2Hat));
+
+						if (BX22 > 1.0e-4 && DX22 > 1.0e-4)
+						{
+							const double InvDetB = 1.0 / (BX11 * BX22);
+							const double F00 = (DX11 * BX22) * InvDetB;
+							const double F01 = (-DX11 * BX12 + DX12 * BX11) * InvDetB;
+							const double F10 = 0.0;
+							const double F11 = (DX22 * BX11) * InvDetB;
+							const double TrC = F00 * F00 + F01 * F01 + F10 * F10 + F11 * F11;
+							const double DetC = FMath::Square(F00 * F11 - F01 * F10);
+							const double Disc = FMath::Sqrt(FMath::Max(0.0, TrC * TrC - 4.0 * DetC));
+							const double SigMax = FMath::Sqrt(FMath::Max(0.0, 0.5 * (TrC + Disc)));
+							const double SigMin = FMath::Sqrt(FMath::Max(0.0, 0.5 * (TrC - Disc)));
+							if (SigMin > 1.0e-4)
+							{
+								RelAnisotropySamples.Add(static_cast<float>(FMath::Clamp(SigMax / SigMin, 1.0, 100.0)));
+							}
+						}
+					}
+				}
+			}
+		}
+
+		if (RelAreaStretchSamples.Num() > 0)
+		{
+			RelAreaStretchSamples.Sort();
+			Report.MaxRelativeUvAreaStretchRatio = RelAreaStretchSamples.Last();
+			Report.P95RelativeUvAreaStretchRatio = DeformationDiffInternal::QuantileSorted(RelAreaStretchSamples, 0.95f);
+		}
+		if (RelAnisotropySamples.Num() > 0)
+		{
+			RelAnisotropySamples.Sort();
+			Report.MaxRelativeUvAnisotropyRatio = DeformationDiffInternal::QuantileSorted(RelAnisotropySamples, 0.95f);
 		}
 
 		const bool bCheckPinnedBorder = (PinnedBorderOutsideRadiusCm > 0.1f);
@@ -685,6 +755,46 @@ namespace ADO_NS
 		else Report.FailureCode = TEXT("NONE");
 
 		Report.bPassed = (Report.FailureCode == TEXT("NONE"));
+
+		if (Bounds.IsValid && DefSession.HasHardwareRhi() && BaseSession.HasHardwareRhi())
+		{
+			const FVector Center = Bounds.GetCenter();
+			const float Span = FMath::Max(static_cast<float>(Bounds.GetSize().GetMax()), 20.0f);
+			const FVector RCamLoc = Center + FVector(0.0, Span * 1.8, Span * 1.4);
+			const FRotator RCamRot = (Center - RCamLoc).Rotation();
+			const float OrthoW = Span * 1.35f;
+
+			auto EvalRoughMean = [&](FCaptureSession& Sess, UPrimitiveComponent* Comp) -> float
+			{
+				FAovFrame DepthAov;
+				TArray<FLinearColor> RoughPix;
+				if (!Sess.CaptureAovFrame({ Comp }, RCamLoc, RCamRot, /*bOrtho=*/true, OrthoW, /*bBase=*/false, /*bHdr=*/false, DepthAov) ||
+					!Sess.CaptureBufferVisualizationPass({ Comp }, RCamLoc, RCamRot, /*bOrtho=*/true, OrthoW, FName(TEXT("Roughness")), RoughPix) ||
+					DepthAov.DepthPixels.Num() != RoughPix.Num())
+				{
+					return -1.0f;
+				}
+				double Sum = 0.0;
+				int32 Cnt = 0;
+				for (int32 pi = 0; pi < RoughPix.Num(); ++pi)
+				{
+					const float D = DepthAov.DepthPixels[pi].R;
+					if (FMath::IsFinite(D) && D > 0.5f && D < 65000.0f && FMath::IsFinite(RoughPix[pi].R))
+					{
+						Sum += FMath::Clamp(RoughPix[pi].R, 0.0f, 1.0f);
+						++Cnt;
+					}
+				}
+				return (Cnt > 0) ? static_cast<float>(Sum / static_cast<double>(Cnt)) : -1.0f;
+			};
+
+			Report.BaseRoughnessMean = EvalRoughMean(BaseSession, BaseComp);
+			Report.DeformedRoughnessMean = EvalRoughMean(DefSession, DefComp);
+			if (Report.BaseRoughnessMean >= 0.0f && Report.DeformedRoughnessMean >= 0.0f)
+			{
+				Report.RoughnessStrainDelta = Report.DeformedRoughnessMean - Report.BaseRoughnessMean;
+			}
+		}
 
 		if (!OptionalDiagnosticStripPngPath.IsEmpty() && Bounds.IsValid)
 		{
