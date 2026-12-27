@@ -1706,11 +1706,11 @@ namespace ADO_NS
 					WeakC->RefreshBoneTransforms(nullptr);
 				}
 				if (!WeakC.IsValid()) return;
-				WeakC->ClearMotionVector();
-				WeakC->RefreshFollowerComponents();
-				WeakC->UpdateComponentToWorld();
 				WeakC->FinalizeBoneTransform();
 				if (!WeakC.IsValid()) return;
+				WeakC->UpdateComponentToWorld();
+				WeakC->RefreshFollowerComponents();
+				WeakC->ClearMotionVector();
 				WeakC->bEnableAnimation = S.bPrevEnableAnim;
 				WeakC->MarkRenderDynamicDataDirty();
 			};
@@ -1799,8 +1799,6 @@ namespace ADO_NS
 					{
 						WeakGarmentSkel->RemoveClothCollisionSource(WeakBody.Get(), AddedPA);
 					}
-					RestoreAnimState(SavedBodyAnim);
-					if (bScrubGarmentDirectly) RestoreAnimState(SavedGarmentAnim);
 					for (const FSavedClothComp& S : SavedClothList)
 					{
 						if (USkeletalMeshComponent* C = S.Comp.Get(); IsValid(C))
@@ -1809,6 +1807,8 @@ namespace ADO_NS
 							C->UpdateLODStatus();
 						}
 					}
+					RestoreAnimState(SavedBodyAnim);
+					if (bScrubGarmentDirectly) RestoreAnimState(SavedGarmentAnim);
 				}
 				// Always restore internal notify-suppression and tick-dispatch flags BEFORE RecreateClothingActors()
 				// (UE 5.9 RecreateClothingActors inspects bUpdateClothInEditor to release transient Editor clothing actors).

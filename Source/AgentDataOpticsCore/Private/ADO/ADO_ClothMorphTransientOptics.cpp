@@ -2371,15 +2371,15 @@ namespace ADO_NS
 			// Bump bone transform revision + force MeshObject update via public ClearMotionVector(), refresh kinematic/per-poly
 			// physics bodies, and mark render/cloth state dirty (deferring SendAllEndOfFrameUpdates() to scope exit so repeated
 			// unrendered updates never overwrite Slot.DynamicData in UE 5.9 FSkeletalMeshUpdateChannel::Replay).
+			Comp->FinalizeBoneTransform();
+			if (!WeakComp.IsValid()) return;
+			Comp->UpdateComponentToWorld();
+			Comp->RefreshFollowerComponents();
 			Comp->ClearMotionVector();
 			if (Comp->GetNumComponentSpaceTransforms() > 0 && (Comp->Bodies.Num() > 0 || Comp->bEnablePerPolyCollision))
 			{
 				Comp->UpdateKinematicBonesToAnim(Comp->GetComponentSpaceTransforms(), ETeleportType::TeleportPhysics, /*bNeedsSkinning=*/true);
 			}
-			Comp->RefreshFollowerComponents();
-			Comp->UpdateComponentToWorld();
-			Comp->FinalizeBoneTransform();
-			if (!WeakComp.IsValid()) return;
 			Comp->MarkRenderTransformDirty();
 			Comp->MarkRenderDynamicDataDirty();
 			Comp->UpdateClothTransform();
