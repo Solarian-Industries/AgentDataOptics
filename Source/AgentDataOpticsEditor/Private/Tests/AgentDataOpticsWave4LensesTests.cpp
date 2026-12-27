@@ -1174,7 +1174,7 @@ bool FAgentDataOpticsWave4LensesTest::RunTest(const FString& Parameters)
 				AGrid.SetNum((ARings + 1) * ASegs);
 				for (int32 r = 0; r <= ARings; ++r)
 				{
-					const float Z = FMath::Lerp(96.0f, 134.0f, static_cast<float>(r) / ARings);
+					const float Z = (r == ARings) ? 138.0f : ((r == ARings - 1) ? 134.75f : FMath::Lerp(96.0f, 131.5f, static_cast<float>(r) / (ARings - 2)));
 					for (int32 s = 0; s < ASegs; ++s)
 					{
 						const float Ang = (2.0f * PI * s) / ASegs;
@@ -1185,19 +1185,57 @@ bool FAgentDataOpticsWave4LensesTest::RunTest(const FString& Parameters)
 						AGrid[r * ASegs + s] = V;
 					}
 				}
+				auto MkArmInst = [&](FVertexID VId)
+				{
+					const FVertexInstanceID I = MD.CreateVertexInstance(VId);
+					IUV.Set(I, 0, FVector2f(0.5f, 0.5f));
+					return I;
+				};
 				for (int32 r = 0; r < ARings; ++r)
 				{
 					for (int32 s = 0; s < ASegs; ++s)
 					{
 						const int32 ns = (s + 1) % ASegs;
-						auto Mk = [&](int32 Idx)
+						MD.CreateTriangle(PG, { MkArmInst(AGrid[r * ASegs + s]), MkArmInst(AGrid[(r + 1) * ASegs + ns]), MkArmInst(AGrid[r * ASegs + ns]) });
+						MD.CreateTriangle(PG, { MkArmInst(AGrid[r * ASegs + s]), MkArmInst(AGrid[(r + 1) * ASegs + s]), MkArmInst(AGrid[(r + 1) * ASegs + ns]) });
+					}
+				}
+
+				// Weld an axillary shoulder bridge (Z = 134.75..138.00 cm) between lateral torso rings 23..24 and upper-inner arm
+				// rings 15..16 so torso + arm form a single connected manifold component (exercising geodesic axillary U-turn rejection!).
+				const float BridgeZs[2] = { 134.75f, 138.00f };
+				const int32 TorsoSegs[3] = { 31, 0, 1 };
+				const int32 ArmSegs[3] = { 9, 8, 7 }; // Ang = 202.5, 180, 157.5 deg (inner arm facing torso!)
+				FVertexID BGrid[2][4][3];
+				for (int32 bz = 0; bz < 2; ++bz)
+				{
+					for (int32 bx = 0; bx <= 3; ++bx)
+					{
+						const float Alpha = static_cast<float>(bx) / 3.0f;
+						for (int32 by = 0; by < 3; ++by)
 						{
-							const FVertexInstanceID I = MD.CreateVertexInstance(AGrid[Idx]);
-							IUV.Set(I, 0, FVector2f(0.5f, 0.5f));
-							return I;
-						};
-						MD.CreateTriangle(PG, { Mk(r * ASegs + s), Mk((r + 1) * ASegs + ns), Mk(r * ASegs + ns) });
-						MD.CreateTriangle(PG, { Mk(r * ASegs + s), Mk((r + 1) * ASegs + s), Mk((r + 1) * ASegs + ns) });
+							const float TAng = (2.0f * PI * TorsoSegs[by]) / 32.0f;
+							const float AAng = (2.0f * PI * ArmSegs[by]) / static_cast<float>(ASegs);
+							const FVector3f TP(13.5f * FMath::Cos(TAng), 10.0f * FMath::Sin(TAng), BridgeZs[bz]);
+							const FVector3f AP(23.0f + 4.0f * FMath::Cos(AAng), 4.0f * FMath::Sin(AAng), BridgeZs[bz]);
+							const FVertexID V = MD.CreateVertex();
+							VPos[V] = FMath::Lerp(TP, AP, Alpha);
+							VSW.Set(V, AW);
+							BGrid[bz][bx][by] = V;
+						}
+					}
+				}
+				for (int32 bx = 0; bx < 3; ++bx)
+				{
+					for (int32 by = 0; by < 2; ++by)
+					{
+						// Front/back/bottom walls of connected shoulder/axillary bridge (axillary vault ceiling at Z = 134.75 cm)
+						MD.CreateTriangle(PG, { MkArmInst(BGrid[0][bx][by]), MkArmInst(BGrid[1][bx + 1][by]), MkArmInst(BGrid[0][bx + 1][by]) });
+						MD.CreateTriangle(PG, { MkArmInst(BGrid[0][bx][by]), MkArmInst(BGrid[1][bx][by]), MkArmInst(BGrid[1][bx + 1][by]) });
+						MD.CreateTriangle(PG, { MkArmInst(BGrid[0][bx][by + 1]), MkArmInst(BGrid[0][bx + 1][by + 1]), MkArmInst(BGrid[1][bx + 1][by + 1]) });
+						MD.CreateTriangle(PG, { MkArmInst(BGrid[0][bx][by + 1]), MkArmInst(BGrid[1][bx + 1][by + 1]), MkArmInst(BGrid[1][bx][by + 1]) });
+						MD.CreateTriangle(PG, { MkArmInst(BGrid[0][bx][by]), MkArmInst(BGrid[0][bx + 1][by]), MkArmInst(BGrid[0][bx + 1][by + 1]) });
+						MD.CreateTriangle(PG, { MkArmInst(BGrid[0][bx][by]), MkArmInst(BGrid[0][bx + 1][by + 1]), MkArmInst(BGrid[0][bx][by + 1]) });
 					}
 				}
 			});
@@ -1215,9 +1253,9 @@ bool FAgentDataOpticsWave4LensesTest::RunTest(const FString& Parameters)
 				FMorphTargetDelta D;
 				D.SourceIdx = rv;
 				D.TangentZDelta = FVector3f::ZeroVector;
-				if (P.X > 18.0f)
+				if (P.X > 18.0f && P.Z < 133.5f)
 				{
-					// Adjacent arm also morphs outward by +2.0 cm radially (morphed arm spans X = [17.0, 29.0] cm!)
+					// Connected arm below shoulder vault also morphs outward by +2.0 cm radially (morphed arm spans X = [17.0, 29.0] cm!)
 					const FVector2f ArmDir = FVector2f(P.X - 23.0f, P.Y).GetSafeNormal();
 					D.PositionDelta = FVector3f(ArmDir.X * 2.0f, ArmDir.Y * 2.0f, 0.0f);
 					MLod.Vertices.Add(D);
@@ -1298,6 +1336,59 @@ bool FAgentDataOpticsWave4LensesTest::RunTest(const FString& Parameters)
 			PtosisChokeRep.PeakMorphOutwardExpansionMm),
 			PtosisChokeRep.PeakMorphOutwardExpansionMm >= 30.0f &&
 			PtosisChokeRep.FailureCodes.Contains(TEXT("CLOTH_MAXDISTANCE_CHOKES_MORPH_EXPANSION")));
+
+		// 6g: Overhanging IMF fold pocket arriving in front of an outside underbust cloth particle (AnimP at Y=10.8 cm outside
+		//     Y=10.0 cm ribcage, while folded breast overhang enters at Y ~ 11.4 cm > AirBarrierCm and exits at Y ~ 15.6 cm!)
+		TStrongObjectPtr<USkeletalMesh> OverhangPocketBody = BuildTubeMesh(
+			TEXT("W4_OverhangPocketBody"), Skel.Get(), SkinMat.Get(), 40, 32,
+			[](int32, int32, float ZF, float Ang)
+			{
+				const float Z = FMath::Lerp(60.0f, 138.0f, ZF);
+				const float SinA = FMath::Sin(Ang);
+				float ExtraBustY = 0.0f;
+				if (SinA > 0.2f && Z >= 119.0f && Z <= 134.0f)
+				{
+					const float T = FMath::Sin(PI * (Z - 119.0f) / 15.0f);
+					ExtraBustY = 6.0f * FMath::Pow(SinA, 2.0f) * T;
+				}
+				return FVector3f(13.5f * FMath::Cos(Ang), 10.0f * SinA + ExtraBustY, Z);
+			},
+			[&](int32, int32, const FVector3f& P)
+			{
+				return UE::AnimationCore::FBoneWeights::Create({ UE::AnimationCore::FBoneWeight((P.Z >= 102.0f) ? SpineIdx : PelvisIdx, 1.0f) });
+			});
+
+		UMorphTarget* OverhangFoldMT = NewObject<UMorphTarget>(OverhangPocketBody.Get(), TEXT("BustOverhangFold"));
+		{
+			const FSkeletalMeshLODRenderData& LodRD = OverhangPocketBody->GetResourceForRendering()->LODRenderData[0];
+			const uint32 NumRV = LodRD.StaticVertexBuffers.PositionVertexBuffer.GetNumVertices();
+			FMorphTargetLODModel& MLod = OverhangFoldMT->GetMorphLODModels().AddDefaulted_GetRef();
+			MLod.NumBaseMeshVerts = NumRV;
+			MLod.SectionIndices.Add(0);
+			for (uint32 rv = 0; rv < NumRV; ++rv)
+			{
+				const FVector3f P = LodRD.StaticVertexBuffers.PositionVertexBuffer.VertexPosition(rv);
+				// Rings Z = 120..133 droop below Z = 118 (folding over stationary Z <= 118 Y=10.0 ribcage with an IMF air gap Y in [10.0..11.5]!)
+				if (P.Y > 3.0f && P.Z >= 119.5f && P.Z <= 133.5f)
+				{
+					const float W = FMath::Sin(PI * (P.Z - 119.5f) / 14.0f);
+					FMorphTargetDelta D;
+					D.SourceIdx = rv;
+					D.PositionDelta = FVector3f(0.0f, 0.4f * W, -9.5f * W);
+					D.TangentZDelta = FVector3f::ZeroVector;
+					MLod.Vertices.Add(D);
+				}
+			}
+			MLod.NumVertices = MLod.Vertices.Num();
+		}
+		SafeRegisterMorphTargetOnBuiltMesh(OverhangPocketBody.Get(), OverhangFoldMT);
+
+		const FADOClothMorphTransientReport OverhangPocketRep = Sub->RunMorphExpansionClothTransientOptics(
+			OverhangPocketBody.Get(), TightUnderbustDress.Get(), nullptr, TEXT("BustOverhangFold"));
+		TestFalse(FString::Printf(TEXT("6g Folded IMF overhang arriving across open air ahead of outside cloth particle flags choke (%s)"),
+			*OverhangPocketRep.SummaryLog), OverhangPocketRep.bPassed);
+		TestTrue(TEXT("6g Flags CLOTH_MAXDISTANCE_CHOKES_MORPH_EXPANSION"),
+			OverhangPocketRep.FailureCodes.Contains(TEXT("CLOTH_MAXDISTANCE_CHOKES_MORPH_EXPANSION")));
 	}
 
 	// ============================================================================================================
