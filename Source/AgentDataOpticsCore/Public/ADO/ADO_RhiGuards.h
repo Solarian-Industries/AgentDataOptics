@@ -31,6 +31,7 @@ namespace ADO_NS
 	ADO_API bool IsSkinWeightsCPUAccessible(const FSkinWeightVertexBuffer* SW, uint32 ExpectedVerts);
 
 	ADO_API bool CheckComponentHasFallbackOrInvalidMaterial(UPrimitiveComponent* Comp, bool bVerifyRuntimeShaderMap = false);
+	ADO_API bool DoesGroomComponentMaterialSlotRequireStrandsUsage(UPrimitiveComponent* GroomComp, int32 TargetSlotIndex);
 	ADO_API bool ComponentUsesDitheredMaskedOpacity(UPrimitiveComponent* Comp);
 
 	/**

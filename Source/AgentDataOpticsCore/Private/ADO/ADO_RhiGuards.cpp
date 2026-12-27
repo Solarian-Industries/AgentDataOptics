@@ -366,6 +366,91 @@ namespace ADO_NS
 			bCpuRetained;
 	}
 
+	bool DoesGroomComponentMaterialSlotRequireStrandsUsage(UPrimitiveComponent* GroomComp, int32 TargetSlotIndex)
+	{
+		if (!GroomComp || TargetSlotIndex < 0)
+		{
+			return false;
+		}
+		FGroomBackendHooks GroomHooks;
+		if (TryGetGroomBackend(GroomHooks) && GroomHooks.DoesMaterialSlotRequireHairStrandsUsage != nullptr)
+		{
+			return GroomHooks.DoesMaterialSlotRequireHairStrandsUsage(GroomComp, TargetSlotIndex);
+		}
+
+		UObject* GroomAssetObj = nullptr;
+		if (GroomComp->GetClass())
+		{
+			if (const FObjectPropertyBase* GAProp = CastField<FObjectPropertyBase>(GroomComp->GetClass()->FindPropertyByName(TEXT("GroomAsset"))))
+			{
+				GroomAssetObj = GAProp->GetObjectPropertyValue_InContainer(GroomComp);
+			}
+			if (!GroomAssetObj)
+			{
+				if (const FObjectPropertyBase* GAPend = CastField<FObjectPropertyBase>(GroomComp->GetClass()->FindPropertyByName(TEXT("GroomAssetBeingLoaded"))))
+				{
+					GroomAssetObj = GAPend->GetObjectPropertyValue_InContainer(GroomComp);
+				}
+			}
+		}
+
+		TArray<FName> SlotNames;
+		UMaterialInterface* RawSlotMat = nullptr;
+		if (const UMeshComponent* MC = Cast<UMeshComponent>(GroomComp); MC && MC->OverrideMaterials.IsValidIndex(TargetSlotIndex))
+		{
+			RawSlotMat = MC->OverrideMaterials[TargetSlotIndex];
+		}
+		if (GroomAssetObj && GroomAssetObj->GetClass())
+		{
+			const FArrayProperty* HairMatsProp = CastField<FArrayProperty>(GroomAssetObj->GetClass()->FindPropertyByName(TEXT("HairGroupsMaterials")));
+			const FStructProperty* HairMatStruct = HairMatsProp ? CastField<FStructProperty>(HairMatsProp->Inner) : nullptr;
+			const FObjectPropertyBase* MatObjProp = (HairMatStruct && HairMatStruct->Struct)
+				? CastField<FObjectPropertyBase>(HairMatStruct->Struct->FindPropertyByName(TEXT("Material")))
+				: nullptr;
+			const FNameProperty* SlotNameProp = (HairMatStruct && HairMatStruct->Struct)
+				? CastField<FNameProperty>(HairMatStruct->Struct->FindPropertyByName(TEXT("SlotName")))
+				: nullptr;
+			if (HairMatsProp && HairMatStruct)
+			{
+				FScriptArrayHelper MatArrHelper(HairMatsProp, HairMatsProp->ContainerPtrToValuePtr<void>(GroomAssetObj));
+				SlotNames.Reserve(MatArrHelper.Num());
+				for (int32 m = 0; m < MatArrHelper.Num(); ++m)
+				{
+					const void* ElemPtr = MatArrHelper.GetRawPtr(m);
+					SlotNames.Add((ElemPtr && SlotNameProp) ? SlotNameProp->GetPropertyValue_InContainer(ElemPtr) : NAME_None);
+					if (m == TargetSlotIndex && !RawSlotMat && ElemPtr && MatObjProp)
+					{
+						RawSlotMat = Cast<UMaterialInterface>(MatObjProp->GetObjectPropertyValue_InContainer(ElemPtr));
+					}
+				}
+			}
+		}
+		if (SlotNames.IsEmpty())
+		{
+			SlotNames = GroomComp->GetMaterialSlotNames();
+		}
+
+		bool bHasHairGroupsRenderingProp = false;
+		const bool bInRenderingStrands = RhiGuardsInternal::ReflectedGroomSlotRequiresStrandsUsage(
+			GroomAssetObj, SlotNames, TargetSlotIndex, &bHasHairGroupsRenderingProp);
+		if (bHasHairGroupsRenderingProp)
+		{
+			return bInRenderingStrands;
+		}
+
+		const FName SlotName = SlotNames.IsValidIndex(TargetSlotIndex) ? SlotNames[TargetSlotIndex] : NAME_None;
+		TArray<FString> SlotTokens;
+		if (!SlotName.IsNone())
+		{
+			RhiGuardsInternal::ExtractIdentifierTokens(SlotName.ToString(), SlotTokens);
+		}
+		const bool bExplicitStrands = RhiGuardsInternal::HasAnyIdentifierToken(SlotTokens, { TEXT("strand"), TEXT("strands") });
+		const bool bNamedCardOrMesh = !bExplicitStrands && RhiGuardsInternal::HasAnyIdentifierToken(
+			SlotTokens, { TEXT("card"), TEXT("cards"), TEXT("mesh"), TEXT("meshes"), TEXT("helmet") });
+		const UMaterial* BaseMat = RawSlotMat ? RawSlotMat->GetMaterial() : nullptr;
+		return bExplicitStrands || (!bNamedCardOrMesh && BaseMat != nullptr && BaseMat->GetShadingModels().HasShadingModel(MSM_Hair));
+	}
+
 	bool ComponentUsesDitheredMaskedOpacity(UPrimitiveComponent* Comp)
 	{
 		if (!Comp)

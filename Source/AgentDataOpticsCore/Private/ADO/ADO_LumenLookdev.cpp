@@ -2496,8 +2496,6 @@ namespace ADO_NS
 				// indexes HairGroupsPlatformData unchecked and substitutes Strands_DefaultMaterial!).
 				TArray<UMaterialInterface*> GroomRawMats;
 				bool bHasGroomRawMats = false;
-				FGroomBackendHooks GroomHooks;
-				const bool bHasGroomSlotHook = bIsGroomComp && TryGetGroomBackend(GroomHooks) && (GroomHooks.DoesMaterialSlotRequireHairStrandsUsage != nullptr);
 				if (bIsGroomComp && P->GetClass())
 				{
 					UObject* GroomAssetObj = nullptr;
@@ -2587,10 +2585,7 @@ namespace ADO_NS
 					}
 					else if (bIsGroomComp)
 					{
-						const bool bNeedsStrands = bHasGroomSlotHook
-							? GroomHooks.DoesMaterialSlotRequireHairStrandsUsage(P, SlotIdx)
-							: CheckComponentHasFallbackOrInvalidMaterial(P, /*bVerifyRuntimeShaderMap=*/false);
-						if (bNeedsStrands && !BaseMat->GetUsageByFlag(MATUSAGE_HairStrands))
+						if (DoesGroomComponentMaterialSlotRequireStrandsUsage(P, SlotIdx) && !BaseMat->GetUsageByFlag(MATUSAGE_HairStrands))
 						{
 							MissingFlags.Add(TEXT("MATUSAGE_HairStrands"));
 						}
