@@ -1531,6 +1531,8 @@ namespace ADO_NS
 					FVector3f Pos = FVector3f::ZeroVector;
 					bool bHasRestNormal = false;
 					FVector3f RestNormal = FVector3f::ZeroVector;
+					bool bHasChartInward = false;
+					FVector3f ChartInwardDir = FVector3f::ZeroVector;
 					float SimBlend = 0.0f;
 					bool bHasDriver = false;
 					FVector3f DriverPos = FVector3f::ZeroVector;
@@ -1840,6 +1842,41 @@ namespace ADO_NS
 					{
 						const bool bHasRawTopology = (MapIB && Sec.NumTriangles >= 1 && Sec.BaseIndex + Sec.NumTriangles * 3u <= NumMapIdx);
 						TBitArray<> IsRawOpenBorder(!bHasRawTopology, static_cast<int32>(Sec.NumVertices));
+						TArray<FVector3f> LocalChartInwardAccum;
+						LocalChartInwardAccum.Init(FVector3f::ZeroVector, Sec.NumVertices);
+						auto AccumulateRawOpenBorderInwardVectors = [&](const TMap<uint64, int32>& InRawEdgeUse)
+						{
+							for (uint32 t = 0; t < Sec.NumTriangles; ++t)
+							{
+								const uint32 g0 = MapIB->Get(Sec.BaseIndex + t * 3u);
+								const uint32 g1 = MapIB->Get(Sec.BaseIndex + t * 3u + 1u);
+								const uint32 g2 = MapIB->Get(Sec.BaseIndex + t * 3u + 2u);
+								if (g0 < Sec.BaseVertexIndex || g1 < Sec.BaseVertexIndex || g2 < Sec.BaseVertexIndex) continue;
+								const uint32 l0 = g0 - Sec.BaseVertexIndex;
+								const uint32 l1 = g1 - Sec.BaseVertexIndex;
+								const uint32 l2 = g2 - Sec.BaseVertexIndex;
+								if (l0 >= Sec.NumVertices || l1 >= Sec.NumVertices || l2 >= Sec.NumVertices) continue;
+								const uint32 Edges[3][3] = { { l0, l1, l2 }, { l1, l2, l0 }, { l2, l0, l1 } };
+								for (int32 e = 0; e < 3; ++e)
+								{
+									const uint32 u = Edges[e][0], w = Edges[e][1], opp = Edges[e][2];
+									if (u == w || InRawEdgeUse.FindRef(MakeEdgeKey(static_cast<int32>(u), static_cast<int32>(w))) != 1) continue;
+									const FVector3f Pu = RestPosVB.VertexPosition(Sec.BaseVertexIndex + u);
+									const FVector3f Pw = RestPosVB.VertexPosition(Sec.BaseVertexIndex + w);
+									const FVector3f Popp = RestPosVB.VertexPosition(Sec.BaseVertexIndex + opp);
+									if (Pu.ContainsNaN() || Pw.ContainsNaN() || Popp.ContainsNaN()) continue;
+									const FVector3f EdgeDir = (Pw - Pu).GetSafeNormal();
+									if (EdgeDir.IsNearlyZero()) continue;
+									const FVector3f ToOpp = Popp - 0.5f * (Pu + Pw);
+									const FVector3f Inward = (ToOpp - EdgeDir * FVector3f::DotProduct(ToOpp, EdgeDir)).GetSafeNormal();
+									if (!Inward.IsNearlyZero())
+									{
+										LocalChartInwardAccum[u] += Inward;
+										LocalChartInwardAccum[w] += Inward;
+									}
+								}
+							}
+						};
 
 						// 1. Build position-welded (UV-seam-invariant) canonical neighborhood + raw chart-border mask first
 						if (bHasRawTopology && Sec.NumTriangles >= 4)
@@ -1934,6 +1971,7 @@ namespace ADO_NS
 									if (Diff > 0.88f) ++SecCliffEdges;
 								}
 							}
+							AccumulateRawOpenBorderInwardVectors(RawEdgeUse);
 
 							// Only true geometric 1-manifold open cloth borders (WeldedEdgeUse == 1) are open borders;
 							// internal UV-split seam vertices have WeldedEdgeUse >= 2 and full welded CanonAdj rings across the UV seam!
@@ -2022,6 +2060,7 @@ namespace ADO_NS
 									if (w < Sec.NumVertices) IsRawOpenBorder[static_cast<int32>(w)] = true;
 								}
 							}
+							AccumulateRawOpenBorderInwardVectors(SmallRawEdgeUse);
 						}
 
 						// 2. Unwelded panel sewing-seam check across raw chart-boundary vertices belonging to the same clothing asset & orientation
@@ -2044,6 +2083,8 @@ namespace ADO_NS
 								RestNorm = FVector3f(RawTZ.X, RawTZ.Y, RawTZ.Z).GetSafeNormal();
 								bHasRestNorm = !RestNorm.IsNearlyZero();
 							}
+							const FVector3f ChartInward = LocalChartInwardAccum[LocalV].GetSafeNormal();
+							const bool bHasChartInward = !ChartInward.IsNearlyZero();
 
 							const FIntVector C = QuantizeCell(P, SeamWeldTolCm);
 							for (int32 dx = -1; dx <= 1; ++dx)
@@ -2058,11 +2099,19 @@ namespace ADO_NS
 											{
 												if (Other.ClothAssetIndex != RawSecAssetIdx || Other.ClothLodIndex != SecClothLod) continue;
 												if (FVector3f::DistSquared(P, Other.Pos) > SeamWeldTolSq) continue;
-												if (bHasRestNorm && Other.bHasRestNormal && FVector3f::DotProduct(RestNorm, Other.RestNormal) < -0.85f)
+												if (bHasRestNorm && Other.bHasRestNormal && FVector3f::DotProduct(RestNorm, Other.RestNormal) < -0.15f)
 												{
-													// Nearly antiparallel (>148 deg) opposite-facing inner lining vs outer shell wall —
-													// preserves creased/pleated panel stitches while rejecting double-wall inner/outer pairs.
-													continue;
+													// Distinguish a double-wall inner-lining vs outer-shell open border (where BOTH sheets extend
+													// into the same parallel interior direction from the hem/cuff rim, Dot(InwardA, InwardB) > 0.78)
+													// from a sharp creased/pleated panel stitch (where the two stitched panels extend onto opposite
+													// sides of the stitch line, Dot(InwardA, InwardB) <= 0.78 up to ~142 deg crease).
+													const bool bIsDoubleWallParallelBorder = (bHasChartInward && Other.bHasChartInward)
+														? (FVector3f::DotProduct(ChartInward, Other.ChartInwardDir) > 0.78f)
+														: (FVector3f::DotProduct(RestNorm, Other.RestNormal) < -0.85f);
+													if (bIsDoubleWallParallelBorder)
+													{
+														continue;
+													}
 												}
 												const float BlendA = LocalSimBlend[LocalV];
 												const float BlendB = Other.SimBlend;
@@ -2096,6 +2145,8 @@ namespace ADO_NS
 								P,
 								bHasRestNorm,
 								RestNorm,
+								bHasChartInward,
+								ChartInward,
 								LocalSimBlend[LocalV],
 								LocalHasDriverPos[LocalV],
 								LocalDriverPos[LocalV],

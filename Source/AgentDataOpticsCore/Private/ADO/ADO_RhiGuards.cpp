@@ -1033,7 +1033,6 @@ namespace ADO_NS
 		struct FSectionReadbackRequest
 		{
 			int32 SectionIndex = INDEX_NONE;
-			bool bUsesSharedLodIndexBuffer = false;
 			uint32 VertexBaseIndex = 0;
 			uint32 NumVertices = 0;
 			uint32 TotalVertexCount = 0;
@@ -1124,7 +1123,6 @@ namespace ADO_NS
 								if (IdxBuf && IdxBuf->GetSize() >= 6u)
 								{
 									Req.IdxRhiBuffer = IdxBuf;
-									Req.bUsesSharedLodIndexBuffer = (IdxBuf == FallbackLodIdxRhi);
 									Req.IdxBufferBytes = IdxBuf->GetSize();
 									const uint32 BufStride = IdxBuf->GetStride();
 									if (BufStride == 2u)
@@ -1328,14 +1326,6 @@ namespace ADO_NS
 			}
 		}
 
-		struct FEmittedSectionTriRange
-		{
-			int32 SectionIndex = INDEX_NONE;
-			int32 StartTri = 0;
-			int32 EndTri = 0;
-		};
-		TArray<FEmittedSectionTriRange> EmittedSectionTriRanges;
-
 		if (IsMultiSizeIndexContainerCPUAccessible(LODData.MultiSizeIndexContainer))
 		{
 			LODData.MultiSizeIndexContainer.GetIndexBuffer(OutData.Indices);
@@ -1361,12 +1351,10 @@ namespace ADO_NS
 				const uint32 MaxIndicesInBuf = static_cast<uint32>(RawIdxBytes->Num()) / FMath::Max(Req.IdxElemBytes, 2u);
 				uint32 FirstIdx = 0u;
 				uint32 EndIdx = MaxIndicesInBuf;
-				bool bThisReqSubRange = false;
 				if (Req.NumPrimitives > 0 && Req.IndexBaseIndex + Req.NumPrimitives * 3u <= MaxIndicesInBuf)
 				{
 					FirstIdx = Req.IndexBaseIndex;
 					EndIdx = Req.IndexBaseIndex + Req.NumPrimitives * 3u;
-					bThisReqSubRange = true;
 				}
 				else if (Req.NumPrimitives == 0 && BuffersWithValidSectionRanges.Contains(Req.IdxRhiBuffer))
 				{
@@ -1378,7 +1366,6 @@ namespace ADO_NS
 					UnpackedFullBuffers.Add(Req.IdxRhiBuffer);
 				}
 
-				const int32 OutStartTri = OutData.Indices.Num() / 3;
 				OutData.Indices.Reserve(OutData.Indices.Num() + static_cast<int32>(EndIdx - FirstIdx));
 				if (Req.IdxElemBytes == 4u)
 				{
@@ -1396,80 +1383,6 @@ namespace ADO_NS
 						OutData.Indices.Add(static_cast<uint32>(Ptr16[k]));
 					}
 				}
-				if (bThisReqSubRange)
-				{
-					EmittedSectionTriRanges.Add({ Req.SectionIndex, OutStartTri, OutData.Indices.Num() / 3 });
-				}
-				else
-				{
-					// Full buffer unpacked: distinguish dedicated 0-based per-section deformer index buffers
-					// from shared multi-section / LOD-wide index buffers soSec.BaseIndex never truncates a 0-based deformer IB.
-					const int32 UnpackedTriSpan = (OutData.Indices.Num() / 3) - OutStartTri;
-					int32 NumSharingReqs = 0;
-					for (const FSectionReadbackRequest& SibReq : SectionRequests)
-					{
-						if (SibReq.IdxRhiBuffer == Req.IdxRhiBuffer &&
-							LODData.RenderSections.IsValidIndex(SibReq.SectionIndex) &&
-							!LODData.RenderSections[SibReq.SectionIndex].bDisabled &&
-							LODData.RenderSections[SibReq.SectionIndex].NumTriangles > 0)
-						{
-							++NumSharingReqs;
-						}
-					}
-
-					const FSkelMeshRenderSection* ReqSec = LODData.RenderSections.IsValidIndex(Req.SectionIndex)
-						? &LODData.RenderSections[Req.SectionIndex]
-						: nullptr;
-					const bool bIsZeroBasedSectionLocalIb =
-						!Req.bUsesSharedLodIndexBuffer &&
-						NumSharingReqs <= 1 &&
-						ReqSec != nullptr &&
-						(static_cast<int32>(ReqSec->BaseIndex / 3u) + static_cast<int32>(ReqSec->NumTriangles) > UnpackedTriSpan);
-
-					bool bAddedAnyForBuffer = false;
-					if (bIsZeroBasedSectionLocalIb)
-					{
-						if (UnpackedTriSpan > 0)
-						{
-							EmittedSectionTriRanges.Add({ Req.SectionIndex, OutStartTri, OutStartTri + UnpackedTriSpan });
-							bAddedAnyForBuffer = true;
-						}
-					}
-					else
-					{
-						// Shared LOD-wide or multi-section index buffer: map all enabled LOD RenderSections whose ranges fall inside [0, UnpackedTriSpan).
-						for (int32 SecIdx = 0; SecIdx < LODData.RenderSections.Num(); ++SecIdx)
-						{
-							const FSkelMeshRenderSection& Sec = LODData.RenderSections[SecIdx];
-							if (Sec.bDisabled || Sec.NumTriangles == 0) continue;
-							uint32 SibBaseIdx = Sec.BaseIndex;
-							uint32 SibTriCount = Sec.NumTriangles;
-							if (!Req.bUsesSharedLodIndexBuffer)
-							{
-								for (const FSectionReadbackRequest& SibReq : SectionRequests)
-								{
-									if (SibReq.IdxRhiBuffer == Req.IdxRhiBuffer && SibReq.SectionIndex == SecIdx && SibReq.NumPrimitives > 0)
-									{
-										SibBaseIdx = SibReq.IndexBaseIndex;
-										SibTriCount = SibReq.NumPrimitives;
-										break;
-									}
-								}
-							}
-							const int32 RelStart = static_cast<int32>(SibBaseIdx / 3u);
-							const int32 RelEnd = FMath::Min(RelStart + static_cast<int32>(SibTriCount), UnpackedTriSpan);
-							if (RelStart < RelEnd)
-							{
-								EmittedSectionTriRanges.Add({ SecIdx, OutStartTri + RelStart, OutStartTri + RelEnd });
-								bAddedAnyForBuffer = true;
-							}
-						}
-					}
-					if (!bAddedAnyForBuffer && UnpackedTriSpan > 0 && LODData.RenderSections.IsValidIndex(Req.SectionIndex))
-					{
-						EmittedSectionTriRanges.Add({ Req.SectionIndex, OutStartTri, OutStartTri + UnpackedTriSpan });
-					}
-				}
 			}
 		}
 
@@ -1485,7 +1398,9 @@ namespace ADO_NS
 		// from the GPU-readback positions + indices rather than falling back to un-skinned bind-pose VertexTangentZ.
 		RhiGuardsInternal::SynthesizeSmoothNormalsForMissingVertices(OutData, &HasGpuNormal);
 
-		// Populate per-triangle TwoSided material flags so -NullRHI / software rasterization matches D3D12 back-face culling
+		// Populate per-triangle TwoSided material flags directly from each triangle's owning FSkelMeshRenderSection
+		// vertex span [Sec.BaseVertexIndex, Sec.BaseVertexIndex + Sec.NumVertices) — exact across CPU index containers,
+		// subrange GPU readbacks, LOD-wide deformer index buffers, and padded 0-based section-local index buffers alike.
 		{
 			const int32 NumTris = OutData.Indices.Num() / 3;
 			if (NumTris > 0 && LODData.RenderSections.Num() > 0)
@@ -1503,39 +1418,42 @@ namespace ADO_NS
 					UMaterialInterface* Mat = Comp->GetMaterial(MatIdx);
 					return (Mat != nullptr && Mat->IsTwoSided());
 				};
-				TBitArray<> TriTwoSided(false, NumTris);
+
+				TArray<int32> VertexToSection;
+				VertexToSection.Init(INDEX_NONE, TotalVerts);
+				TArray<uint8> SectionTwoSided;
+				SectionTwoSided.Init(0u, LODData.RenderSections.Num());
 				bool bAnySingleSided = false;
-				if (EmittedSectionTriRanges.Num() > 0)
+				for (int32 SecIdx = 0; SecIdx < LODData.RenderSections.Num(); ++SecIdx)
 				{
-					for (const FEmittedSectionTriRange& Range : EmittedSectionTriRanges)
+					const FSkelMeshRenderSection& Sec = LODData.RenderSections[SecIdx];
+					if (Sec.bDisabled || Sec.NumVertices == 0) continue;
+					const bool bTwoSided = IsRenderSectionTwoSided(SecIdx);
+					SectionTwoSided[SecIdx] = bTwoSided ? 1u : 0u;
+					if (!bTwoSided) bAnySingleSided = true;
+					const uint32 EndV = FMath::Min<uint32>(Sec.BaseVertexIndex + Sec.NumVertices, static_cast<uint32>(TotalVerts));
+					for (uint32 v = Sec.BaseVertexIndex; v < EndV; ++v)
 					{
-						const bool bTwoSided = IsRenderSectionTwoSided(Range.SectionIndex);
-						if (!bTwoSided) bAnySingleSided = true;
-						const int32 EndTri = FMath::Min(Range.EndTri, NumTris);
-						for (int32 ti = FMath::Max(Range.StartTri, 0); ti < EndTri; ++ti)
-						{
-							TriTwoSided[ti] = bTwoSided;
-						}
+						VertexToSection[static_cast<int32>(v)] = SecIdx;
 					}
 				}
-				else
-				{
-					for (int32 SecIdx = 0; SecIdx < LODData.RenderSections.Num(); ++SecIdx)
-					{
-						const FSkelMeshRenderSection& Sec = LODData.RenderSections[SecIdx];
-						if (Sec.bDisabled || Sec.NumTriangles == 0) continue;
-						const bool bTwoSided = IsRenderSectionTwoSided(SecIdx);
-						if (!bTwoSided) bAnySingleSided = true;
-						const int32 StartTri = static_cast<int32>(Sec.BaseIndex / 3u);
-						const int32 EndTri = FMath::Min(StartTri + static_cast<int32>(Sec.NumTriangles), NumTris);
-						for (int32 ti = FMath::Max(StartTri, 0); ti < EndTri; ++ti)
-						{
-							TriTwoSided[ti] = bTwoSided;
-						}
-					}
-				}
+
 				if (bAnySingleSided)
 				{
+					TBitArray<> TriTwoSided(false, NumTris);
+					for (int32 ti = 0; ti < NumTris; ++ti)
+					{
+						const uint32 I0 = OutData.Indices[ti * 3];
+						const uint32 I1 = OutData.Indices[ti * 3 + 1];
+						const uint32 I2 = OutData.Indices[ti * 3 + 2];
+						int32 OwnerSec = (I0 < static_cast<uint32>(TotalVerts)) ? VertexToSection[static_cast<int32>(I0)] : INDEX_NONE;
+						if (OwnerSec == INDEX_NONE && I1 < static_cast<uint32>(TotalVerts)) OwnerSec = VertexToSection[static_cast<int32>(I1)];
+						if (OwnerSec == INDEX_NONE && I2 < static_cast<uint32>(TotalVerts)) OwnerSec = VertexToSection[static_cast<int32>(I2)];
+						if (OwnerSec != INDEX_NONE && SectionTwoSided.IsValidIndex(OwnerSec))
+						{
+							TriTwoSided[ti] = (SectionTwoSided[OwnerSec] != 0u);
+						}
+					}
 					OutData.bHasSingleSidedSections = true;
 					OutData.TriangleTwoSidedMask = MoveTemp(TriTwoSided);
 				}
