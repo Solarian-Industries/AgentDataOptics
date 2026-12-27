@@ -155,6 +155,14 @@ SLICE_FILES: Dict[str, List[str]] = {
         "ADO_IntraMeshDynamicsOptics.h",
         "ADO_IntraMeshDynamicsOptics.cpp",
     ],
+    "cloth_morph_transient": [
+        "ADO_ClothMorphTransientOptics.h",
+        "ADO_ClothMorphTransientOptics.cpp",
+    ],
+    "stride_ratchet_optics": [
+        "ADO_StrideRatchetOptics.h",
+        "ADO_StrideRatchetOptics.cpp",
+    ],
 }
 
 

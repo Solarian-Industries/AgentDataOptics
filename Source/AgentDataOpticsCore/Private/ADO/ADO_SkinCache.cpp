@@ -587,6 +587,121 @@ namespace ADO_NS
 				return (A < B) ? ((static_cast<uint64>(A) << 32) | B) : ((static_cast<uint64>(B) << 32) | A);
 			};
 
+			// Precompute rest-pose canonical weld IDs, median rest edge length, authored double-wall fold-rim edges
+			// (RefDihedral >= 145 deg), and narrow turn-back bevel cap triangles from RefLocalPos so sub-millimeter
+			// Marvelous Designer collar/hem turn-back bevels never false-fire FOLD / DIHED=180 / STRAIN>6 on clean chests!
+			TMap<uint64, float> RefEdgeMaxDihedralDeg;
+			TSet<uint64> AuthoredFoldRimCanonEdges;
+			TArray<uint32> VertToRefCanon;
+			double MedianRefEdgeLenCm = 1.0;
+			if (RefLocalPos.Num() == TargetGpu.WorldPositions.Num())
+			{
+				const int32 NumRV = RefLocalPos.Num();
+				VertToRefCanon.Init(UINT32_MAX, NumRV);
+				TMap<FInt64Vector, TArray<uint32, TInlineAllocator<4>>> RefCellMap;
+				TArray<FVector> RefCanonPts;
+				const FVector RefOrigin = (FocusVertIndices.Num() > 0 && RefLocalPos.IsValidIndex(FocusVertIndices[0]))
+					? (RefLocalPos[FocusVertIndices[0]] * AbsCompScale)
+					: FVector::ZeroVector;
+				auto GetRefCanonId = [&](int32 VIdx) -> uint32
+				{
+					if (VertToRefCanon[VIdx] != UINT32_MAX) return VertToRefCanon[VIdx];
+					const FVector RP = RefLocalPos[VIdx] * AbsCompScale;
+					const FVector Rel = RP - RefOrigin;
+					if (!FMath::IsFinite(Rel.X) || !FMath::IsFinite(Rel.Y) || !FMath::IsFinite(Rel.Z) ||
+						FMath::Abs(Rel.X) > 1.0e9 || FMath::Abs(Rel.Y) > 1.0e9 || FMath::Abs(Rel.Z) > 1.0e9)
+					{
+						const uint32 Id = static_cast<uint32>(RefCanonPts.Add(RP));
+						VertToRefCanon[VIdx] = Id;
+						return Id;
+					}
+					const FInt64Vector Cell(
+						FMath::FloorToInt64(Rel.X / WeldCellSizeCm),
+						FMath::FloorToInt64(Rel.Y / WeldCellSizeCm),
+						FMath::FloorToInt64(Rel.Z / WeldCellSizeCm));
+					uint32 Best = UINT32_MAX;
+					double BestD2 = WeldTolSqCm;
+					for (int64 dz = -1; dz <= 1; ++dz)
+					{
+						for (int64 dy = -1; dy <= 1; ++dy)
+						{
+							for (int64 dx = -1; dx <= 1; ++dx)
+							{
+								if (const auto* B = RefCellMap.Find(FInt64Vector(Cell.X + dx, Cell.Y + dy, Cell.Z + dz)))
+								{
+									for (uint32 Cand : *B)
+									{
+										const double D2 = FVector::DistSquared(RP, RefCanonPts[Cand]);
+										if (D2 <= BestD2) { BestD2 = D2; Best = Cand; }
+									}
+								}
+							}
+						}
+					}
+					if (Best == UINT32_MAX)
+					{
+						Best = static_cast<uint32>(RefCanonPts.Add(RP));
+						RefCellMap.FindOrAdd(Cell).Add(Best);
+					}
+					VertToRefCanon[VIdx] = Best;
+					return Best;
+				};
+
+				TMap<uint64, TArray<FVector, TInlineAllocator<2>>> RefEdgeNormals;
+				TArray<double> SampleRefEdgeLens;
+				SampleRefEdgeLens.Reserve(512);
+				for (int32 t = 0; t + 2 < TargetGpu.Indices.Num(); t += 3)
+				{
+					const int32 I0 = static_cast<int32>(TargetGpu.Indices[t]);
+					const int32 I1 = static_cast<int32>(TargetGpu.Indices[t + 1]);
+					const int32 I2 = static_cast<int32>(TargetGpu.Indices[t + 2]);
+					if (!TargetGpu.WorldPositions.IsValidIndex(I0) || !TargetGpu.WorldPositions.IsValidIndex(I1) || !TargetGpu.WorldPositions.IsValidIndex(I2)) continue;
+					if (!TargetGpu.ValidSectionVertexMask[I0] || !TargetGpu.ValidSectionVertexMask[I1] || !TargetGpu.ValidSectionVertexMask[I2]) continue;
+					const FVector Cent = (TargetGpu.WorldPositions[I0] + TargetGpu.WorldPositions[I1] + TargetGpu.WorldPositions[I2]) / 3.0;
+					if (!FMath::IsFinite(Cent.X) || FVector::DistSquared(Cent, WorldFocusPoint) > TriCheckRadSq) continue;
+
+					const FVector RP0 = RefLocalPos[I0] * AbsCompScale;
+					const FVector RP1 = RefLocalPos[I1] * AbsCompScale;
+					const FVector RP2 = RefLocalPos[I2] * AbsCompScale;
+					const FVector RefCross = FVector::CrossProduct(RP2 - RP0, RP1 - RP0);
+					const double RefCrossLen = RefCross.Size();
+					if (!FMath::IsFinite(RefCrossLen) || RefCrossLen < 1.0e-8) continue;
+					const FVector RefN = RefCross / RefCrossLen;
+					if (SampleRefEdgeLens.Num() < 2048)
+					{
+						const double EL = FVector::Distance(RP0, RP1);
+						if (FMath::IsFinite(EL) && EL > 0.05) SampleRefEdgeLens.Add(EL);
+					}
+					const uint32 RC0 = GetRefCanonId(I0);
+					const uint32 RC1 = GetRefCanonId(I1);
+					const uint32 RC2 = GetRefCanonId(I2);
+					const uint32 RPairs[3][2] = { { RC0, RC1 }, { RC1, RC2 }, { RC2, RC0 } };
+					for (int32 e = 0; e < 3; ++e)
+					{
+						if (RPairs[e][0] == RPairs[e][1]) continue;
+						const uint64 RK = MakeEdgeKey(RPairs[e][0], RPairs[e][1]);
+						auto& RList = RefEdgeNormals.FindOrAdd(RK);
+						for (const FVector& PrevRN : RList)
+						{
+							const float RDih = static_cast<float>(FMath::RadiansToDegrees(
+								FMath::Acos(FMath::Clamp(FVector::DotProduct(PrevRN, RefN), -1.0, 1.0))));
+							float& CurMax = RefEdgeMaxDihedralDeg.FindOrAdd(RK, 0.0f);
+							CurMax = FMath::Max(CurMax, RDih);
+							if (RDih >= 145.0f)
+							{
+								AuthoredFoldRimCanonEdges.Add(RK);
+							}
+						}
+						if (RList.Num() < 3) RList.Add(RefN);
+					}
+				}
+				if (SampleRefEdgeLens.Num() > 0)
+				{
+					SampleRefEdgeLens.Sort();
+					MedianRefEdgeLenCm = FMath::Clamp(SampleRefEdgeLens[SampleRefEdgeLens.Num() / 2], 0.10, 10.0);
+				}
+			}
+
 			for (int32 t = 0; t + 2 < TargetGpu.Indices.Num(); t += 3)
 			{
 				const int32 I0 = static_cast<int32>(TargetGpu.Indices[t]);
@@ -607,11 +722,49 @@ namespace ADO_NS
 				const double CentroidDistSq = FVector::DistSquared(Centroid, WorldFocusPoint);
 				if (!FMath::IsFinite(CentroidDistSq) || CentroidDistSq > TriCheckRadSq) continue;
 
+				// Detect narrow turn-back bevel cap triangles bridging an authored >=145 deg double-wall fold rim
+				bool bIsAuthoredTurnBackBevelTri = false;
+				bool bTouchesAuthoredFoldRim = false;
+				double MinTriRefAltitudeCm = 999.0;
+				if (VertToRefCanon.Num() == TargetGpu.WorldPositions.Num() && AuthoredFoldRimCanonEdges.Num() > 0)
+				{
+					const uint32 RC0 = VertToRefCanon[I0];
+					const uint32 RC1 = VertToRefCanon[I1];
+					const uint32 RC2 = VertToRefCanon[I2];
+					if (RC0 != UINT32_MAX && RC1 != UINT32_MAX && RC2 != UINT32_MAX)
+					{
+						bTouchesAuthoredFoldRim =
+							AuthoredFoldRimCanonEdges.Contains(MakeEdgeKey(RC0, RC1)) ||
+							AuthoredFoldRimCanonEdges.Contains(MakeEdgeKey(RC1, RC2)) ||
+							AuthoredFoldRimCanonEdges.Contains(MakeEdgeKey(RC2, RC0));
+						if (bTouchesAuthoredFoldRim)
+						{
+							const FVector RP0 = RefLocalPos[I0] * AbsCompScale;
+							const FVector RP1 = RefLocalPos[I1] * AbsCompScale;
+							const FVector RP2 = RefLocalPos[I2] * AbsCompScale;
+							const double MaxRefE = FMath::Max3(FVector::Distance(RP0, RP1), FVector::Distance(RP1, RP2), FVector::Distance(RP2, RP0));
+							const double RefDoubleArea = FVector::CrossProduct(RP2 - RP0, RP1 - RP0).Size();
+							MinTriRefAltitudeCm = (MaxRefE > 1.0e-6) ? (RefDoubleArea / MaxRefE) : 0.0;
+							// Narrow turn-back bevel strip (aspect <= 0.30 and altitude <= Max(3.5 mm, 0.25 * MedianRefEdgeLenCm))
+							// bridging outer shell to inner lining across an authored >=145-deg fold rim
+							if (MaxRefE > 1.0e-6 &&
+								MinTriRefAltitudeCm <= 0.30 * MaxRefE &&
+								MinTriRefAltitudeCm <= FMath::Max(0.35, MedianRefEdgeLenCm * 0.25))
+							{
+								bIsAuthoredTurnBackBevelTri = true;
+							}
+						}
+					}
+				}
+
 				const FVector RawCross = FVector::CrossProduct(P2 - P0, P1 - P0);
 				const double CrossLen = RawCross.Size();
 				if (!FMath::IsFinite(CrossLen) || CrossLen < 1.0e-7)
 				{
-					++Stamp.GpuFoldedOrDegenerateTriangleCount;
+					if (!bIsAuthoredTurnBackBevelTri)
+					{
+						++Stamp.GpuFoldedOrDegenerateTriangleCount;
+					}
 					continue;
 				}
 				const FVector GeoN = RawCross / CrossLen;
@@ -628,7 +781,7 @@ namespace ADO_NS
 					}
 					// Record candidate per-corner inverted normals inside strict focus; verify against welded SmoothGeoN after loop
 					// so valid high-curvature smooth fold-rims/bevels (where CornerN == SmoothGeoN) never false-fire!
-					if (bTriInsideStrictFocus)
+					if (bTriInsideStrictFocus && !bIsAuthoredTurnBackBevelTri)
 					{
 						const int32 CornerIdx[3] = { I0, I1, I2 };
 						for (int32 c = 0; c < 3; ++c)
@@ -641,7 +794,7 @@ namespace ADO_NS
 						}
 					}
 				}
-				if (!AvgVN.IsNearlyZero() && FVector::DotProduct(GeoN, AvgVN) < -0.20)
+				if (!bIsAuthoredTurnBackBevelTri && !AvgVN.IsNearlyZero() && FVector::DotProduct(GeoN, AvgVN) < -0.20)
 				{
 					++Stamp.GpuFoldedOrDegenerateTriangleCount;
 				}
@@ -662,16 +815,43 @@ namespace ADO_NS
 				CanonGeoNormalSum[C1] += RawCross;
 				CanonGeoNormalSum[C2] += RawCross;
 				const uint32 CanonPairs[3][2] = { { C0, C1 }, { C1, C2 }, { C2, C0 } };
+				const int32 OrigPairs[3][2] = { { I0, I1 }, { I1, I2 }, { I2, I0 } };
 				for (int32 e = 0; e < 3; ++e)
 				{
 					if (CanonPairs[e][0] == CanonPairs[e][1]) continue;
-					auto& List = EdgeNormals.FindOrAdd(MakeEdgeKey(CanonPairs[e][0], CanonPairs[e][1]));
-					for (const FVector& PrevN : List)
+					bool bSkipAuthoredFoldEdge = bIsAuthoredTurnBackBevelTri;
+					float RefDihDeg = 0.0f;
+					if (!bSkipAuthoredFoldEdge && VertToRefCanon.Num() == TargetGpu.WorldPositions.Num())
 					{
-						const float Dihedral = static_cast<float>(FMath::RadiansToDegrees(FMath::Acos(FMath::Clamp(FVector::DotProduct(PrevN, GeoN), -1.0, 1.0))));
-						Stamp.GpuMaxDihedralCreaseDeg = FMath::Max(Stamp.GpuMaxDihedralCreaseDeg, Dihedral);
+						const uint32 RA = VertToRefCanon[OrigPairs[e][0]];
+						const uint32 RB = VertToRefCanon[OrigPairs[e][1]];
+						if (RA != UINT32_MAX && RB != UINT32_MAX && RA != RB)
+						{
+							const uint64 RK = MakeEdgeKey(RA, RB);
+							if (AuthoredFoldRimCanonEdges.Contains(RK))
+							{
+								bSkipAuthoredFoldEdge = true;
+							}
+							else if (const float* FoundRD = RefEdgeMaxDihedralDeg.Find(RK))
+							{
+								RefDihDeg = *FoundRD;
+							}
+						}
 					}
-					if (List.Num() < 2) List.Add(GeoN);
+					auto& List = EdgeNormals.FindOrAdd(MakeEdgeKey(CanonPairs[e][0], CanonPairs[e][1]));
+					if (!bSkipAuthoredFoldEdge)
+					{
+						for (const FVector& PrevN : List)
+						{
+							const float Dihedral = static_cast<float>(FMath::RadiansToDegrees(FMath::Acos(FMath::Clamp(FVector::DotProduct(PrevN, GeoN), -1.0, 1.0))));
+							// Smoothly blend net deformation crease on pre-creased authored seams (RefDih ~ 85..105 deg) with zero threshold cliff
+							const float SeamAlpha = FMath::SmoothStep(85.0f, 105.0f, RefDihDeg) *
+								(1.0f - FMath::SmoothStep(15.0f, 30.0f, Dihedral - RefDihDeg));
+							const float EffectiveCrease = FMath::Lerp(Dihedral, FMath::Max(0.0f, Dihedral - RefDihDeg), SeamAlpha);
+							Stamp.GpuMaxDihedralCreaseDeg = FMath::Max(Stamp.GpuMaxDihedralCreaseDeg, EffectiveCrease);
+						}
+					}
+					if (List.Num() < 2 && !bIsAuthoredTurnBackBevelTri) List.Add(GeoN);
 				}
 
 				if (RefLocalPos.Num() == TargetGpu.WorldPositions.Num())
@@ -685,7 +865,15 @@ namespace ADO_NS
 						const double RefLen = RefDelta.Size();
 						if (RefLen > 0.05)
 						{
-							const float Ratio = static_cast<float>(FVector::Distance(TargetGpu.WorldPositions[A], TargetGpu.WorldPositions[B]) / RefLen);
+							const double LiveLen = FVector::Distance(TargetGpu.WorldPositions[A], TargetGpu.WorldPositions[B]);
+							// On sub-2mm micro-bevel edges or authored double-wall turn-back bevel caps, only count extreme stretch/compress
+							// ratios when absolute elongation also exceeds a physical 3.5 mm floor (preventing 0.5 mm collar bevels shifting 2.5 mm from firing 6x tear!)
+							if ((bIsAuthoredTurnBackBevelTri || (bTouchesAuthoredFoldRim && RefLen < 0.20)) &&
+								FMath::Abs(LiveLen - RefLen) < FMath::Max(0.35, MedianRefEdgeLenCm * 0.65))
+							{
+								continue;
+							}
+							const float Ratio = static_cast<float>(LiveLen / RefLen);
 							if (FMath::IsFinite(Ratio))
 							{
 								MinCompress = FMath::Min(MinCompress, Ratio);

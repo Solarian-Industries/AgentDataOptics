@@ -3829,6 +3829,14 @@ struct AGENTDATAOPTICSEDITOR_API FADOPhysicsAssetOpticsReport
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|PhysicsAsset")
 	int32 TrappedInsideGarmentPrimitiveCount = 0;
 
+	/** Count of axial concavity-bridge collider samples (groin/inter-thigh/sternum valleys inside local convex hull) exempted when OptionalGarmentMeshOrComponent is supplied. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|PhysicsAsset")
+	int32 ConcavityBridgeExemptSampleCount = 0;
+
+	/** Count of skin vertices outside garment reach (bare toes/fingers/head or downward plantar sole) excluded from uncovered-skin counts when OptionalGarmentMeshOrComponent is supplied. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|PhysicsAsset")
+	int32 OutOfGarmentExcludedSkinVertexCount = 0;
+
 	/** Maximum distance (mm) any collider surface sweeps into mid-air away from live posed skin during animation or live component pose. */
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|PhysicsAsset")
 	float WorstMotionMidAirGapMm = 0.0f;
@@ -4039,6 +4047,10 @@ struct AGENTDATAOPTICSEDITOR_API FADOSilhouetteAndTrimReport
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|SilhouetteTrim")
 	float HemMaxBackRollCurlDeg = 0.0f;
 
+	/** Count of vertical Z-slice bands where detached lateral sleeve/cuff contour rings were excluded from the main torso/skirt silhouette profile. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|SilhouetteTrim")
+	int32 DetachedLimbContourExcludedBandCount = 0;
+
 	/** Peak pose-trend-detrended asymmetric one-sided lateral wing/spike outlier (mm) on |LeftExtent(Z) - RightExtent(Z)| (SILHOUETTE_ASYMMETRIC_WING_OR_SPIKE). */
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|SilhouetteTrim")
 	float MaxBilateralWingOutlierMm = 0.0f;
@@ -4118,7 +4130,7 @@ struct AGENTDATAOPTICSEDITOR_API FADOClothSolverOpticsReport
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothSolver")
 	FString UnderlyingBodyName;
 
-	/** Primary failure code (or NONE): CLOTH_SOLVER_INVALID_TARGET, CLOTH_SOLVER_NO_CLOTH_DATA, CLOTH_SOLVER_UNREADABLE_ANIMATION, CLOTH_TETHER_ANCHORED_TO_LIMB, CLOTH_DOUBLE_WALL_PIN_DESYNC, CLOTH_ZERO_SLACK_OVER_DYNAMIC_TISSUE, CLOTH_SELF_FOLD_GASH_OR_HEM_CURL, CLOTH_SUBCLOTH_SLIP_GLUED, CLOTH_STRIDE_INTER_THIGH_SUCTION. */
+	/** Primary failure code (or NONE): CLOTH_SOLVER_INVALID_TARGET, CLOTH_SOLVER_NO_CLOTH_DATA, CLOTH_SOLVER_UNREADABLE_ANIMATION, CLOTH_CAUSTIC_MESH_TO_MESH_BARYCENTRICS, CLOTH_MAPPING_INVERTED_SIM_NORMAL_SIGN, CLOTH_POST_BIND_REST_TO_PROXY_DRIFT, CLOTH_MAPPING_UNWELDED_SEAM_TEAR_RISK, CLOTH_MAPPING_ISOLATED_STATIC_PIN_PUCKER, CLOTH_MAPPING_ABRUPT_KINEMATIC_TRANSITION_CLIFF, CLOTH_HIDDEN_COMPONENT_SIMULATING_LEAK, CLOTH_UNPROXIED_HIGH_POLY_SIM_MESH, CLOTH_EXP_STIFFNESS_DEAD_ZONE, CLOTH_ANIM_DRIVE_BONE_SWAY_CONTAMINATION, CLOTH_SELF_COLLISION_DISABLED_ON_FREE_SKIRT, CLOTH_TETHER_ANCHORED_TO_LIMB, CLOTH_DOUBLE_WALL_PIN_DESYNC, CLOTH_ZERO_SLACK_OVER_DYNAMIC_TISSUE, CLOTH_SELF_FOLD_GASH_OR_HEM_CURL, CLOTH_SUBCLOTH_SLIP_GLUED, CLOTH_STRIDE_INTER_THIGH_SUCTION. */
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothSolver")
 	FString FailureCode;
 
@@ -4214,6 +4226,41 @@ struct AGENTDATAOPTICSEDITOR_API FADOClothSolverOpticsReport
 
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothSolver")
 	int32 ZeroSlackDynamicTissueVertCount = 0;
+
+	/** Minimum effective UE 5.9 FPBDStiffness (1000^x - 1)/999 EdgeStiffness [0..1] across dynamic particles (-1 if not reflected). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothSolver")
+	float ReflectedEffectiveEdgeStiffnessMin = -1.0f;
+
+	/** Minimum effective UE 5.9 FPBDStiffness (1000^x - 1)/999 AreaStiffness [0..1] across dynamic particles (-1 if not reflected). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothSolver")
+	float ReflectedEffectiveAreaStiffnessMin = -1.0f;
+
+	/** Minimum effective UE 5.9 FPBDStiffness (1000^x - 1)/999 TetherStiffness [0..1] across dynamic particles (-1 if not reflected). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothSolver")
+	float ReflectedEffectiveTetherStiffnessMin = -1.0f;
+
+	/** Maximum effective UE 5.9 FPBDStiffness (1000^x - 1)/999 AnimDriveStiffness [0..1] across dynamic particles (-1 if not reflected). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothSolver")
+	float ReflectedEffectiveAnimDriveStiffnessMax = -1.0f;
+
+	/** Count of active Chaos Cloth spring constraints configured inside the raw (0.01..0.35) exponential stiffness dead zone (< 1.03% effective stiffness). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothSolver")
+	int32 ExpStiffnessDeadZoneConstraintCount = 0;
+
+	/** Count of dynamic torso/chest PhysicalMeshData.BoneData particles retaining soft-body (pp_*, breast, glute, flesh) or pectoral/clavicle RBF helper bone weights. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothSolver")
+	int32 SwayContaminatedBoneWeightVertCount = 0;
+
+	/** Peak contaminating soft-body or pectoral/RBF bone weight [0..1] on dynamic torso cloth particles. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothSolver")
+	float MaxSwayContaminantBoneWeight = 0.0f;
+
+	/** Measured live lateral/3D AnimationPositions sway (mm) induced by contaminating soft-body or pectoral/RBF bone weights. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothSolver")
+	float InducedAnimDriveSwayMm = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothSolver")
+	FString WorstSwayContaminantBoneName;
 
 	/** Count of render vertices audited across FMeshToMeshVertData (ClothMappingDataLODs). */
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothSolver")
@@ -5017,5 +5064,262 @@ struct AGENTDATAOPTICSEDITOR_API FADOPieLifecycleReadinessReport
 	TArray<FString> ControllerInputWarnings;
 
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|PieReadiness")
+	FString SummaryLog;
+};
+
+// =============================================================================
+// Dynamic Morph-Expansion vs Chaos Cloth MaxDistance / Tether / Transient Optics
+// =============================================================================
+
+USTRUCT(BlueprintType)
+struct AGENTDATAOPTICSEDITOR_API FADOMorphTransientTrajectorySample
+{
+	GENERATED_BODY()
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothMorphTransient")
+	float TimeSec = 0.0f;
+
+	/** Outward projection (cm) of the morphed body skin apex along character ForwardAxis. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothMorphTransient")
+	float MorphedSkinApexProjCm = 0.0f;
+
+	/** Outward projection (cm) of AnimPos + OutwardNormal * MaxDistance over the apex region. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothMorphTransient")
+	float MaxDistanceHorizonProjCm = 0.0f;
+
+	/** Live simulated cloth frontmost apex projection (cm) at TimeSec. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothMorphTransient")
+	float ClothFrontProjCm = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothMorphTransient")
+	int32 PokeVertexCount = 0;
+};
+
+USTRUCT(BlueprintType)
+struct AGENTDATAOPTICSEDITOR_API FADOClothMorphTransientReport
+{
+	GENERATED_BODY()
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothMorphTransient")
+	bool bPassed = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothMorphTransient")
+	bool bUsedHardwareRhi = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothMorphTransient")
+	bool bRanLiveTransientSimulation = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothMorphTransient")
+	FString BodyTargetName;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothMorphTransient")
+	FString ClothTargetName;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothMorphTransient")
+	FString EvaluatedMorphName;
+
+	/** Primary failure code (CLOTH_MORPH_INVALID_INPUT, CLOTH_MORPH_NO_CLOTH_DATA, CLOTH_MAXDISTANCE_BEHIND_EXPANDED_COLLIDER_CENTER, CLOTH_TETHER_CHOKES_MORPH_EXPANSION, CLOTH_COLLIDER_RAMP_TUNNELING_SPEED, CLOTH_MORPH_TRANSIENT_EARLY_POKE, CLOTH_MORPH_SETTLED_POKE_OR_CRATER, CLOTH_MORPH_DISABLED, or NONE). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothMorphTransient")
+	FString FailureCode = TEXT("NONE");
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothMorphTransient")
+	TArray<FString> FailureCodes;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothMorphTransient")
+	int32 EvaluatedLod = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothMorphTransient")
+	int32 ExpandingRegionClothVertexCount = 0;
+
+	/** Peak outward skin surface expansion from Base state to Target morphed state (mm). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothMorphTransient")
+	float PeakMorphOutwardExpansionMm = 0.0f;
+
+	/** Reflected or fallback Chaos Cloth CollisionThickness (cm). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothMorphTransient")
+	float EffectiveCollisionThicknessCm = 0.5f;
+
+	/** Dynamic cloth particles whose AnimPos + MaxDistance horizon sits behind an expanded collider primitive's center/axis (180-deg inward normal flip -> square volcano crater). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothMorphTransient")
+	int32 SphereCenterInversionVertexCount = 0;
+
+	/** Cloth particles over the expanding region whose AnimPos + MaxDistance horizon cannot reach the expanded skin/collider front. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothMorphTransient")
+	int32 MaxDistanceSkinChokeVertexCount = 0;
+
+	/** Worst shortfall (mm) by which AnimPos + MaxDistance falls behind ExpandedSkin + CollisionThickness (> 0 = choked). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothMorphTransient")
+	float WorstMaxDistanceShortfallMm = 0.0f;
+
+	/** Recommended minimum MaxDistance (cm) over the expanding region so cloth clears expanded skin and collider thickness. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothMorphTransient")
+	float RecommendedMinMaxDistanceCm = 0.0f;
+
+	/** Required 3D meridian surface / tether over-apex arc expansion ratio (>= 1.0). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothMorphTransient")
+	float RequiredMeridianArcRatio = 1.0f;
+
+	/** Maximum effective TetherScale available over the expanding region (1.0 = zero extra slack). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothMorphTransient")
+	float AvailableTetherScaleMax = 1.0f;
+
+	/** Minimum ramp substeps required so per-substep outward surface advance stays <= 0.90 * EffectiveCollisionThicknessCm. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothMorphTransient")
+	int32 MinRequiredAntiTunnelSubsteps = 1;
+
+	/** Per-substep outward surface advance (cm) when ColliderRampSubsteps > 0. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothMorphTransient")
+	float EvaluatedSurfaceStepPerSubstepCm = 0.0f;
+
+	/** Early-transient (default 83 ms) poke-through vertex count & worst depth (mm). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothMorphTransient")
+	int32 EarlyTransientPokeVertexCount = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothMorphTransient")
+	float EarlyWorstPokeDepthMm = 0.0f;
+
+	/** Settled (default 1.2 s) poke-through vertex count, worst depth (mm), and concave volcano-crater vertex count. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothMorphTransient")
+	int32 SettledPokeVertexCount = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothMorphTransient")
+	float SettledWorstPokeDepthMm = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothMorphTransient")
+	int32 SettledCraterInversionVertexCount = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothMorphTransient")
+	TArray<FADOMorphTransientTrajectorySample> TrajectorySamples;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothMorphTransient")
+	FString DiagnosticStripPngPath;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothMorphTransient")
+	FString SummaryJson;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothMorphTransient")
+	FString SummaryLog;
+};
+
+// =============================================================================
+// Multi-Stride Continuous Walk Hem Ratchet, Floor-Sag & Lower-Leg Wrap Optics
+// =============================================================================
+
+USTRUCT(BlueprintType)
+struct AGENTDATAOPTICSEDITOR_API FADOStrideRatchetCheckpointSample
+{
+	GENERATED_BODY()
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|StrideRatchet")
+	float TimeSec = 0.0f;
+
+	/** Pelvis-bob-compensated hem mean elevation above detected floor plane (cm). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|StrideRatchet")
+	float PelvisCompensatedHemMeanZCm = 0.0f;
+
+	/** Raw 5th-percentile lowest hem elevation above detected floor plane (cm; < 0 = sagged below floor into foot path). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|StrideRatchet")
+	float RawHemP05AboveFloorCm = 0.0f;
+
+	/** Lateral opening width of the lower hem loop (cm). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|StrideRatchet")
+	float HemLateralWidthCm = 0.0f;
+
+	/** Ratio of current HemLateralWidthCm to settled baseline width. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|StrideRatchet")
+	float BellWidthRetentionRatio = 1.0f;
+
+	/** Peak azimuthal wrap fraction (0..1 across 12 sectors) around left or right lower shin. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|StrideRatchet")
+	float PeakShinWrapArcFraction = 0.0f;
+
+	/** Lower-leg / dorsal-instep body skin vertices protruding outside the enclosing skirt bell above hem height. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|StrideRatchet")
+	int32 LowerLegTunnelingVertexCount = 0;
+};
+
+USTRUCT(BlueprintType)
+struct AGENTDATAOPTICSEDITOR_API FADOStrideRatchetOpticsReport
+{
+	GENERATED_BODY()
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|StrideRatchet")
+	bool bPassed = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|StrideRatchet")
+	bool bUsedHardwareRhi = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|StrideRatchet")
+	bool bSteppedLiveClothSimulation = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|StrideRatchet")
+	bool bDetectedBifurcatedTrousers = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|StrideRatchet")
+	FString BodyTargetName;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|StrideRatchet")
+	FString GarmentTargetName;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|StrideRatchet")
+	FString AnimationName;
+
+	/** Primary failure code (STRIDE_RATCHET_INVALID_INPUT, STRIDE_RATCHET_UNREADABLE_GEOMETRY, GARMENT_HEM_FLOOR_SAG_STEP_OVER, GARMENT_STRIDE_HEM_RIDEUP_RATCHET, GARMENT_LOWER_LEG_WRAP_COLLAPSE, GARMENT_FOOT_OR_SHIN_HEM_TUNNELING, STRIDE_RATCHET_DISABLED, or NONE). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|StrideRatchet")
+	FString FailureCode = TEXT("NONE");
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|StrideRatchet")
+	TArray<FString> FailureCodes;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|StrideRatchet")
+	int32 EvaluatedCheckpointCount = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|StrideRatchet")
+	int32 TotalSimulatedSubsteps = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|StrideRatchet")
+	float DetectedFloorZCm = 0.0f;
+
+	/** Gravity-settled baseline hem mean elevation above floor (cm) and lateral bell width (cm) at t = 0. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|StrideRatchet")
+	float BaselineHemMeanAboveFloorCm = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|StrideRatchet")
+	float BaselineHemLateralWidthCm = 0.0f;
+
+	/** Late-walk cycle trough-to-baseline irreversible upward hem ratchet rise (mm; periodic stride kicks returning to ankle score ~0 mm). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|StrideRatchet")
+	float NetHemRatchetRiseMm = 0.0f;
+
+	/** Linear regression upward hem drift slope across the walk (mm/sec). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|StrideRatchet")
+	float HemElevationSlopeMmPerSec = 0.0f;
+
+	/** Peak downward hem sag below the detected sole/floor plane across all checkpoints (mm; > 0 = below floor). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|StrideRatchet")
+	float WorstFloorSubmergenceMm = 0.0f;
+
+	/** Minimum lower-skirt lateral bell width retention ratio observed in late walk (1.0 = full width retained; < 0.62 = collapsed). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|StrideRatchet")
+	float MinLateBellWidthRetentionRatio = 1.0f;
+
+	/** Peak azimuthal wrap fraction (0..1 across 12 sectors) of skirt fabric hugging a lower shin cylinder (< 15 mm). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|StrideRatchet")
+	float PeakShinWrapArcFraction = 0.0f;
+
+	/** Peak count of lower-leg / dorsal-instep body skin vertices spearing outside the enclosing skirt bell above hem height. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|StrideRatchet")
+	int32 PeakLowerLegTunnelingVertexCount = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|StrideRatchet")
+	TArray<FADOStrideRatchetCheckpointSample> Checkpoints;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|StrideRatchet")
+	FString DiagnosticStripPngPath;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|StrideRatchet")
+	FString SummaryJson;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|StrideRatchet")
 	FString SummaryLog;
 };

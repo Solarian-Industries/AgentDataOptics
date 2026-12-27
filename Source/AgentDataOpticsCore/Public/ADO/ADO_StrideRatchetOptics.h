@@ -1,0 +1,151 @@
+// Copyright 2026 Solarian Industries LLC. All Rights Reserved.
+// Pure-C++ Multi-Stride Continuous Walk Hem Ratchet, Floor-Sag Step-Over, Lower-Leg Wrap & Dorsal-Instep Tunneling Optics Lens
+// (ZERO UHT macros, ZERO ChaosCloth plugin link dependency, vendor-safe via ADO_NS / ADO_API).
+
+#pragma once
+
+#include "CoreMinimal.h"
+#include "ADO/ADO_Config.h"
+
+#ifndef ADO_WITH_STRIDE_RATCHET_OPTICS
+	#define ADO_WITH_STRIDE_RATCHET_OPTICS 1
+#endif
+
+#if ADO_WITH_STRIDE_RATCHET_OPTICS
+
+class UAnimSequenceBase;
+class UObject;
+
+namespace ADO_NS
+{
+	struct FStrideRatchetOpticsConfig
+	{
+		/** SkeletalMesh LOD index to audit (default 0). */
+		int32 ActiveLOD = 0;
+
+		/** Initial standing/frame-0 warmup duration (sec) before multi-stride walk checkpoints start so baseline hem height & bell width reflect gravity-settled rest length (default 0.25s). */
+		float InitialSettleSec = 0.25f;
+
+		/** Total continuous locomotion walk duration (sec) stepped without cloth resets so multi-stride hem ratcheting manifests (default 4.8s). */
+		float TotalWalkDurationSec = 4.80f;
+
+		/** Physics sub-stepping frequency in Hz across the entire continuous walk (default 120.0 Hz). */
+		float SubstepHz = 120.0f;
+
+		/** Number of evenly-spaced multi-stride measurement checkpoints across [0 .. TotalWalkDurationSec] (4..24, default 8). */
+		int32 CheckpointCount = 8;
+
+		/** Optional vertical offset (cm) added to the auto-detected lowest foot/sole floor plane (default 0.0 cm). */
+		float FloorElevationOffsetCm = 0.0f;
+
+		/** Max allowed irreversible upward ratchet rise (mm) of pelvis-normalized late-walk cycle hem trough/mean above settled baseline before flagging GARMENT_STRIDE_HEM_RIDEUP_RATCHET (default 45.0 mm). */
+		float MaxAllowedNetHemRiseMm = 45.0f;
+
+		/** Max allowed downward hem sag (mm) below the detected sole/floor plane (foot step-over ratchet hazard) before flagging GARMENT_HEM_FLOOR_SAG_STEP_OVER (default 18.0 mm). */
+		float MaxAllowedFloorSubmergenceMm = 18.0f;
+
+		/** Minimum allowed ratio (0..1) of late-walk lower-skirt bell lateral width to settled baseline width before flagging GARMENT_LOWER_LEG_WRAP_COLLAPSE (default 0.62). */
+		float MinAllowedBellWidthRetentionRatio = 0.62f;
+
+		/** Maximum allowed fraction (0..1) of 12 azimuthal sectors around a lower leg (calf/shin) wrapped tightly (< 15 mm) simultaneously by collapsed skirt fabric (default 0.68). */
+		float MaxAllowedShinWrapArcFraction = 0.68f;
+
+		/** Whether to restore component animation & cloth states on exit (default true). */
+		bool bRestoreStateOnExit = true;
+
+		/** Optional output path for a pure-C++ 4-panel diagnostic strip PNG (Early Stride / Mid Walk / Late Walk / Multi-Stride HemZ & Width Trajectory Graph). */
+		FString OptionalDiagnosticStripPngPath;
+
+		/** Per-panel square pixel resolution for the diagnostic strip PNG (default 384). */
+		int32 StripResolution = 384;
+	};
+
+	struct FStrideRatchetCheckpointSample
+	{
+		float TimeSec = 0.0f;
+		/** Pelvis-bob-compensated hem mean elevation above detected floor plane (cm). */
+		float PelvisCompensatedHemMeanZCm = 0.0f;
+		/** Raw 5th-percentile lowest hem elevation above detected floor plane (cm; < 0 = sagged below floor into foot path). */
+		float RawHemP05AboveFloorCm = 0.0f;
+		/** Lateral opening width of the lower hem loop (cm). */
+		float HemLateralWidthCm = 0.0f;
+		/** Ratio of current HemLateralWidthCm to settled baseline width. */
+		float BellWidthRetentionRatio = 1.0f;
+		/** Peak azimuthal wrap fraction (0..1 across 12 sectors) around left or right lower shin. */
+		float PeakShinWrapArcFraction = 0.0f;
+		/** Count of lower-leg / dorsal-instep body vertices protruding outside the enclosing skirt cone above hem height. */
+		int32 LowerLegTunnelingVertexCount = 0;
+	};
+
+	struct FStrideRatchetOpticsReport
+	{
+		bool bPassed = false;
+		bool bUsedHardwareRhi = false;
+		bool bSteppedLiveClothSimulation = false;
+		bool bDetectedBifurcatedTrousers = false;
+		FString BodyTargetName;
+		FString GarmentTargetName;
+		FString AnimationName;
+
+		/**
+		 * Primary failure code (or NONE):
+		 * STRIDE_RATCHET_INVALID_INPUT,
+		 * STRIDE_RATCHET_UNREADABLE_GEOMETRY,
+		 * GARMENT_HEM_FLOOR_SAG_STEP_OVER,
+		 * GARMENT_STRIDE_HEM_RIDEUP_RATCHET,
+		 * GARMENT_LOWER_LEG_WRAP_COLLAPSE,
+		 * GARMENT_FOOT_OR_SHIN_HEM_TUNNELING.
+		 */
+		FString FailureCode = TEXT("NONE");
+		TArray<FString> FailureCodes;
+
+		int32 EvaluatedCheckpointCount = 0;
+		int32 TotalSimulatedSubsteps = 0;
+		float DetectedFloorZCm = 0.0f;
+
+		/** Gravity-settled baseline hem mean elevation above floor (cm) and lateral bell width (cm) at t = 0. */
+		float BaselineHemMeanAboveFloorCm = 0.0f;
+		float BaselineHemLateralWidthCm = 0.0f;
+
+		/** Late-walk cycle trough-to-baseline irreversible upward hem ratchet rise (mm; periodic stride kicks that return to ankle score ~0 mm). */
+		float NetHemRatchetRiseMm = 0.0f;
+
+		/** Linear regression upward hem drift slope across the walk (mm/sec). */
+		float HemElevationSlopeMmPerSec = 0.0f;
+
+		/** Peak downward hem sag below the detected sole/floor plane across all checkpoints (mm; > 0 = below floor). */
+		float WorstFloorSubmergenceMm = 0.0f;
+
+		/** Minimum lower-skirt lateral bell width retention ratio observed in late walk (1.0 = full A-line width retained; < 0.62 = collapsed around legs). */
+		float MinLateBellWidthRetentionRatio = 1.0f;
+
+		/** Peak azimuthal wrap fraction (0..1) of skirt fabric hugging a lower shin cylinder across 12 sectors. */
+		float PeakShinWrapArcFraction = 0.0f;
+
+		/** Peak count of lower-leg / dorsal-instep body skin vertices spearing outside the enclosing skirt bell above hem height. */
+		int32 PeakLowerLegTunnelingVertexCount = 0;
+
+		TArray<FStrideRatchetCheckpointSample> Checkpoints;
+		FString DiagnosticStripPngPath;
+		FString SummaryJson;
+		FString SummaryLog;
+	};
+
+	/**
+	 * Continuously steps a character + garment across multiple full locomotion stride cycles at 120 Hz with ZERO mid-walk
+	 * cloth resets to catch multi-stride hysteresis failures that single-frame & single-cycle sweeps miss:
+	 * 1) Irreversible cycle-over-cycle upward hem ratcheting (GARMENT_STRIDE_HEM_RIDEUP_RATCHET, cleanly distinguishing
+	 *    monotonic knee-bound ride-up from periodic stride kick that returns to ankle level),
+	 * 2) Gravity floor-sag below sole level into the swinging foot's step-over path (GARMENT_HEM_FLOOR_SAG_STEP_OVER),
+	 * 3) Lower-leg azimuthal skirt wrapping & A-line bell-width collapse (GARMENT_LOWER_LEG_WRAP_COLLAPSE), and
+	 * 4) Uncovered shin / dorsal-instep tunneling outside the skirt hem loop (GARMENT_FOOT_OR_SHIN_HEM_TUNNELING).
+	 * Works in both Live GPU and -NullRHI.
+	 */
+	ADO_API FStrideRatchetOpticsReport RunMultiStrideGarmentRatchetOptics(
+		UObject* BodyMeshOrComponent,
+		UObject* GarmentMeshOrComponent,
+		UAnimSequenceBase* LocomotionAnimation,
+		const FStrideRatchetOpticsConfig& Config = FStrideRatchetOpticsConfig());
+}
+
+#endif // ADO_WITH_STRIDE_RATCHET_OPTICS

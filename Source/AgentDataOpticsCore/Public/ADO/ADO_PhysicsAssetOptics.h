@@ -115,6 +115,10 @@ namespace ADO_NS
 		/** Count of distal arm/hand collider primitives trapped inside a closed torso/skirt garment cone at Frame 0. */
 		int32 TrappedInsideGarmentPrimitiveCount = 0;
 
+		/** Count of garment-scoped concavity-bridge collider samples (groin/inter-thigh/sternum valleys inside local convex body hull) and out-of-garment skin vertices excluded when OptionalGarmentMeshOrComponent is supplied. */
+		int32 ConcavityBridgeExemptSampleCount = 0;
+		int32 OutOfGarmentExcludedSkinVertexCount = 0;
+
 		/** Maximum distance (mm) any collider surface sweeps into mid-air away from live posed skin during animation or live component pose. */
 		float WorstMotionMidAirGapMm = 0.0f;
 		float WorstMotionFrameTimeSec = 0.0f;

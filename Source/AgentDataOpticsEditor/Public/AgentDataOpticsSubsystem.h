@@ -908,7 +908,8 @@ public:
 	 * Failure codes: CLOTH_SOLVER_INVALID_TARGET, CLOTH_SOLVER_NO_CLOTH_DATA, CLOTH_SOLVER_UNREADABLE_ANIMATION,
 	 * CLOTH_CAUSTIC_MESH_TO_MESH_BARYCENTRICS, CLOTH_MAPPING_INVERTED_SIM_NORMAL_SIGN, CLOTH_POST_BIND_REST_TO_PROXY_DRIFT,
 	 * CLOTH_MAPPING_UNWELDED_SEAM_TEAR_RISK, CLOTH_MAPPING_ISOLATED_STATIC_PIN_PUCKER, CLOTH_MAPPING_ABRUPT_KINEMATIC_TRANSITION_CLIFF,
-	 * CLOTH_HIDDEN_COMPONENT_SIMULATING_LEAK, CLOTH_UNPROXIED_HIGH_POLY_SIM_MESH, CLOTH_SELF_COLLISION_DISABLED_ON_FREE_SKIRT,
+	 * CLOTH_HIDDEN_COMPONENT_SIMULATING_LEAK, CLOTH_UNPROXIED_HIGH_POLY_SIM_MESH, CLOTH_EXP_STIFFNESS_DEAD_ZONE,
+	 * CLOTH_ANIM_DRIVE_BONE_SWAY_CONTAMINATION, CLOTH_SELF_COLLISION_DISABLED_ON_FREE_SKIRT,
 	 * CLOTH_TETHER_ANCHORED_TO_LIMB, CLOTH_DOUBLE_WALL_PIN_DESYNC, CLOTH_ZERO_SLACK_OVER_DYNAMIC_TISSUE,
 	 * CLOTH_SELF_FOLD_GASH_OR_HEM_CURL, CLOTH_SUBCLOTH_SLIP_GLUED, CLOTH_STRIDE_INTER_THIGH_SUCTION, or NONE.
 	 */
@@ -1098,6 +1099,68 @@ public:
 		const FString& OptionalVerificationArtifactDir = TEXT(""),
 		bool bFailOnDirtyReferencedPackages = true,
 		UObject* OptionalWorldContext = nullptr);
+
+	/**
+	 * Audits dynamic anatomical or volume MorphTarget expansion (e.g. 360 mL -> 1450 mL bust scaling, muscle flex, heavy-build
+	 * morphs) under Chaos Cloth: checks analytical constraint geometry (MaxDistance sphere-center volcano-crater inversion against
+	 * expanded colliders & skin, 3D meridian over-apex arc expansion vs compiled TetherScale slack, and per-substep collider-ramp
+	 * anti-tunneling speed vs 0.90 * CollisionThickness) plus runs an optional 120 Hz two-stage live simulation transient
+	 * (Early 83 ms morph-snap lag poke check + Settled 1.2 s crater/poke check, restoring component morph & cloth state on exit).
+	 * Emits a pure-C++ 4-panel Early / Settled / Sagittal MaxDistance-Collider Cutaway / Ramp Trajectory strip PNG (Live GPU & -NullRHI).
+	 * Units: mm (outward morph expansion, MaxDistance shortfall, early/settled poke depth), cm (CollisionThickness, recommended MaxDistance, substep travel), ratio >= 1.0 (meridian arc vs TetherScale), sec (settle durations), Hz (substep frequency).
+	 * Failure codes: CLOTH_MORPH_INVALID_INPUT, CLOTH_MORPH_NO_CLOTH_DATA, CLOTH_MAXDISTANCE_BEHIND_EXPANDED_COLLIDER_CENTER,
+	 * CLOTH_TETHER_CHOKES_MORPH_EXPANSION, CLOTH_COLLIDER_RAMP_TUNNELING_SPEED, CLOTH_MORPH_TRANSIENT_EARLY_POKE,
+	 * CLOTH_MORPH_SETTLED_POKE_OR_CRATER, CLOTH_MORPH_DISABLED, or NONE.
+	 */
+	UFUNCTION(BlueprintCallable, Category = "AgentDataOptics|ClothMorphTransient", meta = (AICallable, AIAccessMode = "Read"))
+	FADOClothMorphTransientReport RunMorphExpansionClothTransientOptics(
+		UObject* BodyMeshOrComponent,
+		UObject* ClothGarmentMeshOrComponent,
+		UPhysicsAsset* OptionalExpandedPhysicsAssetOverride = nullptr,
+		FName OptionalTargetMorphName = NAME_None,
+		float BaseMorphWeight = 0.0f,
+		float TargetMorphWeight = 1.0f,
+		int32 ActiveLOD = 0,
+		int32 ColliderRampSubsteps = 0,
+		float EarlyTransientSettleSec = 0.0833f,
+		float FullSettleDurationSec = 1.20f,
+		float SubstepHz = 120.0f,
+		float MaxAllowedPokeDepthMm = 0.5f,
+		bool bRestoreStateOnExit = true,
+		const FString& OptionalDiagnosticStripPngPath = TEXT(""),
+		int32 StripResolution = 384);
+
+	/**
+	 * Continuously steps a character + garment across multiple full locomotion stride cycles at 120 Hz with ZERO mid-walk
+	 * cloth resets (restoring component animation & cloth state on exit) to catch multi-stride hysteresis failures that
+	 * single-frame and single-cycle sweeps miss: irreversible cycle-over-cycle upward hem ratcheting (comparing pelvis-compensated
+	 * late-walk cycle trough against gravity-settled baseline so periodic stride kicks returning to ankle level never false-fire),
+	 * gravity floor-sag below sole level into the swinging foot's step-over path, lower-leg 12-sector azimuthal skirt wrapping
+	 * & A-line bell-width collapse, and uncovered shin / dorsal-instep tunneling outside the skirt hem loop. Emits a pure-C++
+	 * 4-panel Early Stride / Mid Walk / Late Walk / Ratchet Trajectory strip PNG (Live GPU & -NullRHI).
+	 * Units: mm (irreversible net hem rise, floor submergence), mm/sec (hem elevation drift slope), cm (floor elevation, hem height & lateral width), ratio 0..1 (bell width retention, 12-sector shin wrap fraction), sec (warmup & walk duration), Hz (substeps).
+	 * Failure codes: STRIDE_RATCHET_INVALID_INPUT, STRIDE_RATCHET_UNREADABLE_GEOMETRY, GARMENT_HEM_FLOOR_SAG_STEP_OVER,
+	 * GARMENT_STRIDE_HEM_RIDEUP_RATCHET, GARMENT_LOWER_LEG_WRAP_COLLAPSE, GARMENT_FOOT_OR_SHIN_HEM_TUNNELING,
+	 * STRIDE_RATCHET_DISABLED, or NONE.
+	 */
+	UFUNCTION(BlueprintCallable, Category = "AgentDataOptics|StrideRatchet", meta = (AICallable, AIAccessMode = "Read"))
+	FADOStrideRatchetOpticsReport RunMultiStrideGarmentRatchetOptics(
+		UObject* BodyMeshOrComponent,
+		UObject* GarmentMeshOrComponent,
+		UAnimSequenceBase* LocomotionAnimation,
+		int32 ActiveLOD = 0,
+		float InitialSettleSec = 0.25f,
+		float TotalWalkDurationSec = 4.80f,
+		float SubstepHz = 120.0f,
+		int32 CheckpointCount = 8,
+		float FloorElevationOffsetCm = 0.0f,
+		float MaxAllowedNetHemRiseMm = 45.0f,
+		float MaxAllowedFloorSubmergenceMm = 18.0f,
+		float MinAllowedBellWidthRetentionRatio = 0.62f,
+		float MaxAllowedShinWrapArcFraction = 0.68f,
+		bool bRestoreStateOnExit = true,
+		const FString& OptionalDiagnosticStripPngPath = TEXT(""),
+		int32 StripResolution = 384);
 
 	/**
 	 * Optional Bridge to GameAssetPipeline Tier-2 Learned Optics (scripts/data_optics.py character).

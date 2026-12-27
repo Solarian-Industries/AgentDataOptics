@@ -733,7 +733,7 @@ namespace ADO_NS
 
 		// Detects double-walled inner lining + builds normal-aware 27-neighbor welded WallCanon
 		// (coincident <= 0.05 mm always welds; 0.05..0.45 mm welds only when non-zero normals agree Dot >= 0.80).
-		static FDoubleWallClassification ClassifyWallsAndWeld(const FExtractedGarmentSurface& Surf)
+		static FDoubleWallClassification ClassifyWallsAndWeld(const FExtractedGarmentSurface& Surf, bool bAllowPartialFacing = true)
 		{
 			FDoubleWallClassification Res;
 			const int32 NumV = Surf.Positions.Num();
@@ -935,10 +935,22 @@ namespace ADO_NS
 				}
 			}
 
-			// Verify genuine double-wall ratio (>= 12% of valid vertices AND >= 16 vertices)
-			if (CandidateInnerToOuter.Num() >= 16 &&
-				ValidCount > 0 &&
-				static_cast<float>(CandidateInnerToOuter.Num()) / static_cast<float>(ValidCount) >= 0.12f)
+			int32 CrossShellPairCount = 0;
+			for (const auto& KV : CandidateInnerToOuter)
+			{
+				if (FindShell(KV.Key) != FindShell(KV.Value))
+				{
+					++CrossShellPairCount;
+				}
+			}
+
+			// Verify genuine double-wall shell (>= 12% of valid vertices AND >= 16 vertices) OR authored partial Marvelous Designer
+			// double-walled collar/cuff/hem trim facings (>= 24 cross-shell paired opposite-facing inner vertices separated by a >75 deg
+			// fold rim and confirmed present on rest-pose asset geometry, preventing live single-walled rolled-in hem curls from being stripped!).
+			if (ValidCount > 0 &&
+				((CandidateInnerToOuter.Num() >= 16 &&
+				  static_cast<float>(CandidateInnerToOuter.Num()) / static_cast<float>(ValidCount) >= 0.12f) ||
+				 (bAllowPartialFacing && CrossShellPairCount >= 24)))
 			{
 				Res.bIsDoubleWalled = true;
 				for (const auto& KV : CandidateInnerToOuter)
@@ -1306,8 +1318,62 @@ namespace ADO_NS
 				Detail.Summary.OpeningWidthCm = static_cast<float>(MaxL - MinL);
 				Detail.Summary.OpeningDepthCm = static_cast<float>(MaxF - MinF);
 				Detail.Summary.HeightSpanCm = static_cast<float>(LoopMaxZ - LoopMinZ);
-				// Localized snag arch = peak upward pull above median loop height (mm)
-				Detail.Summary.LocalizedSnagArchMm = static_cast<float>(FMath::Max(LoopMaxZ - MedianZ, 0.0) * 10.0);
+				const double NormZ = (MeanZ - MinZ) / SpanZ;
+				// Localized snag arch = peak upward pull above median loop height (mm), detrended by best-fit stride tilt plane
+				// ONLY on lower hem candidates (NormZ <= 0.35) proportional to sagittal stride elongation (OpeningDepth / OpeningWidth > 1.12)
+				// so circular standing skirts catch any upward pull at 100% raw height while wide walking strides don't false-fire on global hem swing tilt!
+				const double RawSnagArchCm = FMath::Max(LoopMaxZ - MedianZ, 0.0);
+				double EffectiveSnagArchCm = RawSnagArchCm;
+				const double DepthToWidth = static_cast<double>(Detail.Summary.OpeningDepthCm) / FMath::Max(static_cast<double>(Detail.Summary.OpeningWidthCm), 4.0);
+				const double StrideTiltAlpha = (NormZ <= 0.35) ? FMath::SmoothStep(1.12, 1.48, DepthToWidth) : 0.0;
+				if (StrideTiltAlpha > 1.0e-4 && Detail.OrderedPoints.Num() >= 6)
+				{
+					// Least-squares 2-variable linear tilt plane Z_hat = MeanZ + bL*(L - MeanL) + bF*(F - MeanF)
+					double MeanL = 0.0, MeanF = 0.0;
+					const double InvN = 1.0 / static_cast<double>(Detail.OrderedPoints.Num());
+					for (const FVector& Pt : Detail.OrderedPoints)
+					{
+						const FVector RelP = Pt - MeshCentroid;
+						MeanL += FVector::DotProduct(RelP, Surf.CharLeft) * InvN;
+						MeanF += FVector::DotProduct(RelP, Surf.CharFwd) * InvN;
+					}
+					double SLL = 0.0, SFF = 0.0, SLF = 0.0, SLZ = 0.0, SFZ = 0.0;
+					for (const FVector& Pt : Detail.OrderedPoints)
+					{
+						const FVector RelP = Pt - MeshCentroid;
+						const double dL = FVector::DotProduct(RelP, Surf.CharLeft) - MeanL;
+						const double dF = FVector::DotProduct(RelP, Surf.CharFwd) - MeanF;
+						const double dZ = FVector::DotProduct(Pt, Surf.CharUp) - MeanZ;
+						SLL += dL * dL;
+						SFF += dF * dF;
+						SLF += dL * dF;
+						SLZ += dL * dZ;
+						SFZ += dF * dZ;
+					}
+					const double Det = SLL * SFF - SLF * SLF;
+					if (Det > 1.0e-4)
+					{
+						const double bL = FMath::Clamp((SFF * SLZ - SLF * SFZ) / Det, -0.65, 0.65);
+						const double bF = FMath::Clamp((SLL * SFZ - SLF * SLZ) / Det, -0.65, 0.65);
+						TArray<double> ResZ;
+						ResZ.Reserve(Detail.OrderedPoints.Num());
+						double MaxResZ = -DBL_MAX;
+						for (const FVector& Pt : Detail.OrderedPoints)
+						{
+							const FVector RelP = Pt - MeshCentroid;
+							const double dL = FVector::DotProduct(RelP, Surf.CharLeft) - MeanL;
+							const double dF = FVector::DotProduct(RelP, Surf.CharFwd) - MeanF;
+							const double rZ = (FVector::DotProduct(Pt, Surf.CharUp) - MeanZ) - (bL * dL + bF * dF);
+							ResZ.Add(rZ);
+							MaxResZ = FMath::Max(MaxResZ, rZ);
+						}
+						ResZ.Sort();
+						const double MedResZ = ResZ[ResZ.Num() / 2];
+						const double PlaneDetrendedArchCm = FMath::Max(MaxResZ - MedResZ, 0.0);
+						EffectiveSnagArchCm = FMath::Lerp(RawSnagArchCm, PlaneDetrendedArchCm, StrideTiltAlpha);
+					}
+				}
+				Detail.Summary.LocalizedSnagArchMm = static_cast<float>(EffectiveSnagArchCm * 10.0);
 
 				// Count midline X=0 bowtie crossovers on ordered loop edges (for a clean closed neckline loop,
 				// a normal collar crosses X=0 exactly twice: once in front and once in back! More than 2 anterior/posterior
@@ -1420,7 +1486,6 @@ namespace ADO_NS
 				Detail.Summary.MaxBackRollCurlDeg = SustainedCurlDeg;
 
 				// Role classification by normalized height, lateral offset, and vertical-vs-horizontal opening orientation
-				const double NormZ = (MeanZ - MinZ) / SpanZ;
 				const double LatOffset = FVector::DotProduct(Detail.Centroid - MeshCentroid, Surf.CharLeft);
 				const bool bIsSleevelessArmholeGeometry =
 					(NormZ >= 0.50 && NormZ <= 0.92) &&
@@ -1442,11 +1507,11 @@ namespace ADO_NS
 				{
 					Detail.Summary.LoopRole = TEXT("Armhole_R");
 				}
-				else if (LatOffset > MidTorsoMaxAbsLat * 0.45)
+				else if (NormZ >= 0.32 && LatOffset > MidTorsoMaxAbsLat * 0.45)
 				{
 					Detail.Summary.LoopRole = TEXT("Cuff_L");
 				}
-				else if (LatOffset < -MidTorsoMaxAbsLat * 0.45)
+				else if (NormZ >= 0.32 && LatOffset < -MidTorsoMaxAbsLat * 0.45)
 				{
 					Detail.Summary.LoopRole = TEXT("Cuff_R");
 				}
@@ -1797,7 +1862,22 @@ namespace ADO_NS
 		Report.EvaluatedLod = Surf.ActiveLOD;
 		Report.bUsedHardwareRhi = Surf.bUsedHardwareRhi;
 
-		const FDoubleWallClassification Wall = ClassifyWallsAndWeld(Surf);
+		bool bAllowPartialFacingOnTarget = true;
+		if (const USkinnedMeshComponent* LiveSkinnedComp = Cast<USkinnedMeshComponent>(TargetMeshOrComponent))
+		{
+			if (USkinnedAsset* RestAsset = const_cast<USkinnedAsset*>(LiveSkinnedComp->GetSkinnedAsset()); IsValid(RestAsset))
+			{
+				FExtractedGarmentSurface RestSurf = ExtractGarmentSurface(RestAsset, Surf.ActiveLOD);
+				if (RestSurf.bValid && RestSurf.Indices.Num() >= 3)
+				{
+					EnsureVertexNormals(RestSurf);
+					const FDoubleWallClassification RestWall = ClassifyWallsAndWeld(RestSurf, /*bAllowPartialFacing=*/true);
+					bAllowPartialFacingOnTarget = RestWall.bIsDoubleWalled && (RestWall.InnerVertSet.Num() >= 16);
+				}
+			}
+		}
+
+		const FDoubleWallClassification Wall = ClassifyWallsAndWeld(Surf, bAllowPartialFacingOnTarget);
 		Report.bIsDoubleWalledMesh = Wall.bIsDoubleWalled;
 
 		// 1. Collect outer-shell vertices & establish vertical span + lateral/sagittal center
@@ -1828,30 +1908,47 @@ namespace ADO_NS
 		const FVector MeshCentroid = SumOuter / static_cast<double>(OuterPts.Num());
 		const double SpanZ = MaxZ - MinZ;
 
+		// 1b. Pre-extract opening/trim/hem rim loops so sloped walking hem termination bands are known during profile shelf analysis
+		TArray<FExtractedRimLoopDetail> RimDetails;
+		ExtractAndClassifyRimLoops(Surf, Wall, MeshCentroid, MinZ, MaxZ, RimDetails);
+		Report.DetectedRimLoopCount = RimDetails.Num();
+
+		double DetectedHemBandCeilingZ = -DBL_MAX;
+		for (const FExtractedRimLoopDetail& RD : RimDetails)
+		{
+			if (RD.Summary.LoopRole == TEXT("Hem") && RD.OrderedPoints.Num() >= 4)
+			{
+				double HMaxZ = -DBL_MAX;
+				for (const FVector& HPt : RD.OrderedPoints)
+				{
+					HMaxZ = FMath::Max(HMaxZ, FVector::DotProduct(HPt, Surf.CharUp));
+				}
+				if ((HMaxZ - MinZ) <= SpanZ * 0.28)
+				{
+					DetectedHemBandCeilingZ = HMaxZ;
+				}
+				break;
+			}
+		}
+
 		// 2. Build vertical silhouette profile bands via exact triangle-edge vs Z-plane cross-section slicing
-		//    (adaptive ~2.5 cm slices, 10..64 bands; eliminates low-poly vertex-ring dropout zigzags and tracks
-		//    true signed extrema so leaning/asymmetric silhouettes never clamp artificially to 0!).
+		//    (adaptive ~2.5 cm slices, 10..64 bands; isolates central torso/skirt contour from disconnected hanging
+		//    sleeve tubes so wrist-cuff termination never false-fires a 200 mm SILHOUETTE_SLOPE_REVERSAL_SHELF!).
 		const int32 NumBands = FMath::Clamp(FMath::RoundToInt(SpanZ / 2.5), 10, 64);
 		const double BandH = SpanZ / static_cast<double>(NumBands);
 
-		TArray<double> MaxLat, MinLat, MaxFwd, MinFwd;
-		TArray<bool> bHasBandHit;
-		MaxLat.Init(-DBL_MAX, NumBands);
-		MinLat.Init(DBL_MAX, NumBands);
-		MaxFwd.Init(-DBL_MAX, NumBands);
-		MinFwd.Init(DBL_MAX, NumBands);
-		bHasBandHit.Init(false, NumBands);
+		struct FSliceSeg2D
+		{
+			FVector2D A;
+			FVector2D B;
+		};
+		TArray<TArray<FSliceSeg2D>> BandSegs;
+		BandSegs.SetNum(NumBands);
 
-		auto RecordBandHit = [&](int32 b, const FVector& Hit)
+		auto ProjectToBand2D = [&](const FVector& Hit) -> FVector2D
 		{
 			const FVector Rel = Hit - MeshCentroid;
-			const double Lat = FVector::DotProduct(Rel, Surf.CharLeft);
-			const double Fwd = FVector::DotProduct(Rel, Surf.CharFwd);
-			if (Lat > MaxLat[b]) MaxLat[b] = Lat;
-			if (Lat < MinLat[b]) MinLat[b] = Lat;
-			if (Fwd > MaxFwd[b]) MaxFwd[b] = Fwd;
-			if (Fwd < MinFwd[b]) MinFwd[b] = Fwd;
-			bHasBandHit[b] = true;
+			return FVector2D(FVector::DotProduct(Rel, Surf.CharLeft), FVector::DotProduct(Rel, Surf.CharFwd));
 		};
 
 		const int32 NumVerts = Surf.Positions.Num();
@@ -1884,6 +1981,7 @@ namespace ADO_NS
 			{
 				const double ZSlice = MinZ + (static_cast<double>(b) + 0.5) * BandH;
 				if (ZSlice < TriMinZ - 1.0e-5 || ZSlice > TriMaxZ + 1.0e-5) continue;
+				TArray<FVector2D, TInlineAllocator<4>> SliceHits;
 				for (int32 e = 0; e < 3; ++e)
 				{
 					const int32 ne = (e + 1) % 3;
@@ -1893,17 +1991,169 @@ namespace ADO_NS
 						const double Den = zb - za;
 						if (FMath::Abs(Den) <= 1.0e-6)
 						{
-							// Horizontal edge lying on ZSlice: evaluate both endpoints so wide horizontal rims aren't clipped
-							RecordBandHit(b, Pts[e]);
-							RecordBandHit(b, Pts[ne]);
+							SliceHits.Add(ProjectToBand2D(Pts[e]));
+							SliceHits.Add(ProjectToBand2D(Pts[ne]));
 						}
 						else
 						{
 							const double T = FMath::Clamp((ZSlice - za) / Den, 0.0, 1.0);
-							RecordBandHit(b, FMath::Lerp(Pts[e], Pts[ne], T));
+							SliceHits.Add(ProjectToBand2D(FMath::Lerp(Pts[e], Pts[ne], T)));
 						}
 					}
 				}
+				if (SliceHits.Num() >= 2)
+				{
+					for (int32 sh = 0; sh + 1 < SliceHits.Num(); ++sh)
+					{
+						BandSegs[b].Add({ SliceHits[sh], SliceHits[sh + 1] });
+					}
+				}
+				else if (SliceHits.Num() == 1)
+				{
+					BandSegs[b].Add({ SliceHits[0], SliceHits[0] });
+				}
+			}
+		}
+
+		TArray<double> MaxLat, MinLat, MaxFwd, MinFwd;
+		TArray<bool> bHasBandHit;
+		MaxLat.Init(-DBL_MAX, NumBands);
+		MinLat.Init(DBL_MAX, NumBands);
+		MaxFwd.Init(-DBL_MAX, NumBands);
+		MinFwd.Init(DBL_MAX, NumBands);
+		bHasBandHit.Init(false, NumBands);
+
+		constexpr double SliceWeldTolCm = 1.60;
+		constexpr double SliceWeldTolSq = SliceWeldTolCm * SliceWeldTolCm;
+		for (int32 b = 0; b < NumBands; ++b)
+		{
+			const TArray<FSliceSeg2D>& Segs = BandSegs[b];
+			if (Segs.Num() == 0) continue;
+			const double NormH = (static_cast<double>(b) + 0.5) / static_cast<double>(NumBands);
+
+			// Group 2D slice segments into connected 2D contours via spatial grid + union-find
+			const int32 NumPts = Segs.Num() * 2;
+			TArray<FVector2D> Pts2D;
+			Pts2D.SetNumUninitialized(NumPts);
+			TArray<int32> Parent;
+			Parent.SetNumUninitialized(NumPts);
+			for (int32 s = 0; s < Segs.Num(); ++s)
+			{
+				Pts2D[s * 2] = Segs[s].A;
+				Pts2D[s * 2 + 1] = Segs[s].B;
+				Parent[s * 2] = s * 2;
+				Parent[s * 2 + 1] = s * 2; // segment connects A <-> B
+			}
+			auto FindComp = [&](int32 x) -> int32
+			{
+				while (Parent[x] != x) { Parent[x] = Parent[Parent[x]]; x = Parent[x]; }
+				return x;
+			};
+			auto UnionComp = [&](int32 a, int32 bIdx)
+			{
+				const int32 ra = FindComp(a), rb = FindComp(bIdx);
+				if (ra != rb) Parent[rb] = ra;
+			};
+
+			TMap<FIntPoint, TArray<int32>> Grid2D;
+			for (int32 p = 0; p < NumPts; ++p)
+			{
+				const FVector2D& Pt = Pts2D[p];
+				if (!FMath::IsFinite(Pt.X) || !FMath::IsFinite(Pt.Y)) continue;
+				const FIntPoint Cell(FMath::FloorToInt(Pt.X / SliceWeldTolCm), FMath::FloorToInt(Pt.Y / SliceWeldTolCm));
+				for (int32 dx = -1; dx <= 1; ++dx)
+				{
+					for (int32 dy = -1; dy <= 1; ++dy)
+					{
+						if (const TArray<int32>* Bucket = Grid2D.Find(Cell + FIntPoint(dx, dy)))
+						{
+							for (const int32 Other : *Bucket)
+							{
+								if (FVector2D::DistSquared(Pt, Pts2D[Other]) <= SliceWeldTolSq)
+								{
+									UnionComp(p, Other);
+								}
+							}
+						}
+					}
+				}
+				Grid2D.FindOrAdd(Cell).Add(p);
+			}
+
+			struct FSliceCompBounds
+			{
+				double MinL = DBL_MAX, MaxL = -DBL_MAX;
+				double MinF = DBL_MAX, MaxF = -DBL_MAX;
+				int32 PtCount = 0;
+			};
+			TMap<int32, FSliceCompBounds> CompMap;
+			for (int32 p = 0; p < NumPts; ++p)
+			{
+				const FVector2D& Pt = Pts2D[p];
+				if (!FMath::IsFinite(Pt.X) || !FMath::IsFinite(Pt.Y)) continue;
+				FSliceCompBounds& CB = CompMap.FindOrAdd(FindComp(p));
+				CB.MinL = FMath::Min(CB.MinL, Pt.X);
+				CB.MaxL = FMath::Max(CB.MaxL, Pt.X);
+				CB.MinF = FMath::Min(CB.MinF, Pt.Y);
+				CB.MaxF = FMath::Max(CB.MaxF, Pt.Y);
+				++CB.PtCount;
+			}
+
+			// Identify if a midline-straddling central torso/skirt tube exists alongside detached flanking arm/sleeve loops
+			int32 CentralRoot = INDEX_NONE;
+			double BestCentralSpan = 0.0;
+			if (NormH >= 0.22 && CompMap.Num() >= 2)
+			{
+				for (const auto& CKV : CompMap)
+				{
+					const FSliceCompBounds& CB = CKV.Value;
+					if (CB.PtCount < 6) continue;
+					// Must straddle character midline (exclude bifurcated trouser legs where each leg stays on one side of X=0!)
+					if (CB.MinL < -2.0 && CB.MaxL > 2.0)
+					{
+						const double Span = (CB.MaxL - CB.MinL) + (CB.MaxF - CB.MinF);
+						if (Span > BestCentralSpan)
+						{
+							BestCentralSpan = Span;
+							CentralRoot = CKV.Key;
+						}
+					}
+				}
+			}
+
+			TSet<int32> ExcludedDetachedSleeveRoots;
+			if (CentralRoot != INDEX_NONE)
+			{
+				const FSliceCompBounds& CentB = CompMap.FindChecked(CentralRoot);
+				const double CentWidth = CentB.MaxL - CentB.MinL;
+				for (const auto& CKV : CompMap)
+				{
+					if (CKV.Key == CentralRoot) continue;
+					const FSliceCompBounds& CB = CKV.Value;
+					const double SubWidth = CB.MaxL - CB.MinL;
+					// Detached lateral sleeve/cuff loop sitting outside the central torso/skirt column
+					if (SubWidth < CentWidth * 0.60 &&
+						(CB.MinL >= CentB.MaxL - 2.5 || CB.MaxL <= CentB.MinL + 2.5))
+					{
+						ExcludedDetachedSleeveRoots.Add(CKV.Key);
+					}
+				}
+				if (ExcludedDetachedSleeveRoots.Num() > 0)
+				{
+					++Report.DetachedLimbContourExcludedBandCount;
+				}
+			}
+
+			for (const auto& CKV : CompMap)
+			{
+				if (ExcludedDetachedSleeveRoots.Contains(CKV.Key)) continue;
+				const FSliceCompBounds& CB = CKV.Value;
+				if (CB.PtCount == 0) continue;
+				MaxLat[b] = FMath::Max(MaxLat[b], CB.MaxL);
+				MinLat[b] = FMath::Min(MinLat[b], CB.MinL);
+				MaxFwd[b] = FMath::Max(MaxFwd[b], CB.MaxF);
+				MinFwd[b] = FMath::Min(MinFwd[b], CB.MinF);
+				bHasBandHit[b] = true;
 			}
 		}
 
@@ -1957,6 +2207,12 @@ namespace ADO_NS
 			for (int32 i = StartB; i < EndB; ++i)
 			{
 				if (bIsLateralProfile && Bands[i].NormalizedHeight > 0.78f) continue;
+				// Exclude bands intersecting an angled/sloped bottom hem opening transition (e.g. walking stride hem kick)
+				if (DetectedHemBandCeilingZ > -DBL_MAX * 0.5 &&
+					static_cast<double>(Bands[i - 1].HeightZCm) <= DetectedHemBandCeilingZ + BandH * 0.75)
+				{
+					continue;
+				}
 				const float VPrev = GetValCm(Bands[i - 1]);
 				const float VCur = GetValCm(Bands[i]);
 				const float VNext = GetValCm(Bands[i + 1]);
@@ -2008,6 +2264,13 @@ namespace ADO_NS
 			for (int32 i = 1; i < Bands.Num(); ++i)
 			{
 				if (bIsLateralProfile && Bands[i].NormalizedHeight > 0.78f) break;
+				if (DetectedHemBandCeilingZ > -DBL_MAX * 0.5 &&
+					static_cast<double>(Bands[i].HeightZCm) <= DetectedHemBandCeilingZ + BandH * 0.75)
+				{
+					LastExtVal = GetValCm(Bands[i]);
+					CurRunningExt = LastExtVal;
+					continue;
+				}
 				const float V = GetValCm(Bands[i]);
 				if (LastExtDir == 0)
 				{
@@ -2124,11 +2387,7 @@ namespace ADO_NS
 			}
 		}
 
-		// 4. Extract & classify single-wall open boundaries AND watertight double-wall fold rims
-		TArray<FExtractedRimLoopDetail> RimDetails;
-		ExtractAndClassifyRimLoops(Surf, Wall, MeshCentroid, MinZ, MaxZ, RimDetails);
-		Report.DetectedRimLoopCount = RimDetails.Num();
-
+		// 4. Populate rim loop summaries & 3D overlays (already extracted in Step 1b)
 		TArray<FLineSegOverlay3D> TrimOverlays;
 		int32 TotalSawtoothNotchVerts = 0;
 		for (const FExtractedRimLoopDetail& RD : RimDetails)
@@ -2363,6 +2622,7 @@ namespace ADO_NS
 		Root->SetNumberField(TEXT("hemLocalizedSnagArchMm"), Report.HemLocalizedSnagArchMm);
 		Root->SetNumberField(TEXT("hemTotalLevelDropMm"), Report.HemTotalLevelDropMm);
 		Root->SetNumberField(TEXT("hemMaxBackRollCurlDeg"), Report.HemMaxBackRollCurlDeg);
+		Root->SetNumberField(TEXT("detachedLimbContourExcludedBandCount"), Report.DetachedLimbContourExcludedBandCount);
 		Root->SetNumberField(TEXT("maxBilateralWingOutlierMm"), Report.MaxBilateralWingOutlierMm);
 		Root->SetNumberField(TEXT("bilateralWingOutlierBandCount"), Report.BilateralWingOutlierBandCount);
 		Root->SetNumberField(TEXT("maxRimSawtoothStepMm"), Report.MaxRimSawtoothStepMm);
