@@ -2606,10 +2606,7 @@ namespace ADO_NS
 				double ColliderOuterProjCm = -DBL_MAX;
 				EvaluateColliderHorizonAgainstParticle(ExpandedColliders, ParticleOrigin, OutDir, MD, bCenterInv, ColliderOuterProjCm);
 
-				// Triangle-inequality stationary guard: dist(RayHitPt, BaseBody) <= ||RayHitPt - HitBasePt||_2, so an unmorphed
-				// triangle (< 0.4 mm 3D displacement) was already at RayHitPt on BaseBody and cannot represent >= 3.5 mm expansion.
-				const bool bHitTriActuallyMorphed = (!bHasHitBasePt || FVector::DistSquared(RayHitPt, HitBasePt) >= (0.04 * 0.04));
-				const double SkinDeltaCm = (bHitExpandedSkin && bHitTriActuallyMorphed && BaseSkinProjCm > -1.0e5)
+				const double SkinDeltaCm = (bHitExpandedSkin && BaseSkinProjCm > -1.0e5)
 					? (ExpandedSkinProjCm - BaseSkinProjCm)
 					: 0.0;
 				const bool bInExpandingRegion =
