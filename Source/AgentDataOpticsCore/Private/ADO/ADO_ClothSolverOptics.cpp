@@ -1014,6 +1014,7 @@ namespace ADO_NS
 		TArray<FVector3f> CombinedLivePos;
 		TArray<FVector3f> CombinedNormals;
 		TArray<uint32> CombinedIndices;
+		TArray<FIntPoint> CombinedTriOwnerAssetLod;
 		TArray<bool> CombinedIsDynamic;
 		TArray<bool> CombinedIsInnerWall;
 		struct FCombinedAssetRange
@@ -1416,6 +1417,7 @@ namespace ADO_NS
 					CombinedIndices.Add(static_cast<uint32>(BaseOutV) + i0);
 					CombinedIndices.Add(static_cast<uint32>(BaseOutV) + i1);
 					CombinedIndices.Add(static_cast<uint32>(BaseOutV) + i2);
+					CombinedTriOwnerAssetLod.Add(FIntPoint(RawAssetIdx, ClothLodIdx));
 				}
 			}
 		}
@@ -1759,7 +1761,9 @@ namespace ADO_NS
 										TBitArray<> ClothRenderVertMask;
 										TBitArray<> ExactMappingKnownMask;
 										TBitArray<> ExactMappingDynOuterMask;
-										TMap<int32, int32> RenderSectionBoundClothLod;
+										TBitArray<> NonCommonClothFallbackMask;
+										TArray<FIntPoint> VertOwnerAssetLod;
+										TMap<int32, TArray<int32, TInlineAllocator<2>>> RenderSectionBoundClothLods;
 										bool bHasClothRenderSections = false;
 										for (const FSkelMeshRenderSection& Sec : ClothLodRD.RenderSections)
 										{
@@ -1770,6 +1774,8 @@ namespace ADO_NS
 													ClothRenderVertMask.Init(false, NumCV);
 													ExactMappingKnownMask.Init(false, NumCV);
 													ExactMappingDynOuterMask.Init(false, NumCV);
+													NonCommonClothFallbackMask.Init(false, NumCV);
+													VertOwnerAssetLod.Init(FIntPoint(INDEX_NONE, INDEX_NONE), NumCV);
 													bHasClothRenderSections = true;
 												}
 												const uint32 StartV = Sec.BaseVertexIndex;
@@ -1778,57 +1784,153 @@ namespace ADO_NS
 
 												const int32 RawSecAssetIdx = static_cast<int32>(Sec.CorrespondClothAssetIndex);
 												const FCombinedAssetRange* Range = RawAssetToCombinedRange.Find(RawSecAssetIdx);
-												const UClothingAssetCommon* SecAsset = MeshClothes.IsValidIndex(RawSecAssetIdx)
-													? Cast<UClothingAssetCommon>(MeshClothes[RawSecAssetIdx].Get())
+												const UClothingAssetBase* RawSecAssetBase = MeshClothes.IsValidIndex(RawSecAssetIdx)
+													? MeshClothes[RawSecAssetIdx].Get()
 													: nullptr;
+												const UClothingAssetCommon* SecAsset = Cast<UClothingAssetCommon>(RawSecAssetBase);
 
-												if (Sec.ClothingData.IsValid() && SecAsset && SecAsset->LodData.IsValidIndex(Sec.ClothingData.AssetLodIndex))
+												if (SecAsset != nullptr)
 												{
-													RenderSectionBoundClothLod.Add(RawSecAssetIdx, Sec.ClothingData.AssetLodIndex);
+													if (Sec.ClothingData.IsValid() && SecAsset->LodData.IsValidIndex(Sec.ClothingData.AssetLodIndex))
+													{
+														RenderSectionBoundClothLods.FindOrAdd(RawSecAssetIdx).AddUnique(Sec.ClothingData.AssetLodIndex);
+														const FIntPoint OwnerTag(RawSecAssetIdx, Sec.ClothingData.AssetLodIndex);
+														for (uint32 v = StartV; v < EndV; ++v) VertOwnerAssetLod[v] = OwnerTag;
+													}
+
+													if (Sec.ClothingData.IsValid() && Sec.ClothMappingDataLODs.Num() > 0)
+													{
+														const TArray<FVector3f>* SrcRestPos = nullptr;
+														const TArray<bool>* SrcIsDyn = nullptr;
+														const TArray<bool>* SrcIsInner = nullptr;
+														int32 BaseSV = 0;
+														int32 AssetNumSV = 0;
+														if (Range && Sec.ClothingData.AssetLodIndex == Range->ClothLodIdx && Range->NumV >= 3)
+														{
+															SrcRestPos = &CombinedRestPos;
+															SrcIsDyn = &CombinedIsDynamic;
+															SrcIsInner = &CombinedIsInnerWall;
+															BaseSV = Range->BaseV;
+															AssetNumSV = Range->NumV;
+														}
+														else if (const FLodSimClassification* LodClass = GetOrBuildLodSimClassification(RawSecAssetIdx, SecAsset, Sec.ClothingData.AssetLodIndex))
+														{
+															SrcRestPos = LodClass->RestPos;
+															SrcIsDyn = &LodClass->IsDynamic;
+															SrcIsInner = &LodClass->IsInnerWall;
+															BaseSV = 0;
+															AssetNumSV = LodClass->RestPos->Num();
+														}
+
+														if (SrcRestPos && SrcIsDyn && SrcIsInner && AssetNumSV >= 3)
+														{
+															const TArray<FMeshToMeshVertData>& Mapping = Sec.ClothMappingDataLODs[0];
+															const uint32 NumMapEntries = static_cast<uint32>(Mapping.Num());
+															if (NumMapEntries >= Sec.NumVertices && (NumMapEntries % Sec.NumVertices) == 0)
+															{
+																const uint32 NumInf = NumMapEntries / Sec.NumVertices;
+																for (uint32 LocalV = 0; LocalV < Sec.NumVertices && (StartV + LocalV) < NumCV; ++LocalV)
+																{
+																	const uint32 GlobalV = StartV + LocalV;
+																	FVector3f RestN = FVector3f::ZeroVector;
+																	if (bCanReadN)
+																	{
+																		const FVector4f TZ = ClothSMVB.VertexTangentZ(GlobalV);
+																		const FVector3f N(TZ.X, TZ.Y, TZ.Z);
+																		if (!N.ContainsNaN() && N.SizeSquared() > 1.0e-6f) RestN = N.GetSafeNormal();
+																	}
+																	double DynSum = 0.0, InnerSum = 0.0, WSum = 0.0;
+																	bool bSawStaticSentinel = false;
+																	for (uint32 ci = 0; ci < NumInf; ++ci)
+																	{
+																		const FMeshToMeshVertData& Entry = Mapping[LocalV * NumInf + ci];
+																		const double W = (NumInf > 1)
+																			? (FMath::IsFinite(Entry.Weight) ? FMath::Max(static_cast<double>(Entry.Weight), 0.0) : 0.0)
+																			: 1.0;
+																		// UE 5.9 ClothingMeshUtils.cpp:1165-1190 & SkeletalRenderCPUSkin.cpp:927:
+																		// SourceMeshVertIndices[3] == 0xFFFF (FIXED_VERTEX_INDEX) marks static/kinematic verts (or 0-weight unused slots).
+																		if (Entry.SourceMeshVertIndices[3] >= 0xFFFF)
+																		{
+																			bSawStaticSentinel = true;
+																			if (W > 1.0e-5) WSum += W;
+																			continue;
+																		}
+																		if (W <= 1.0e-5) continue;
+																		if (Entry.PositionBaryCoordsAndDist.ContainsNaN()) continue;
+																		const int32 I0 = static_cast<int32>(Entry.SourceMeshVertIndices[0]);
+																		const int32 I1 = static_cast<int32>(Entry.SourceMeshVertIndices[1]);
+																		const int32 I2 = static_cast<int32>(Entry.SourceMeshVertIndices[2]);
+																		if (I0 < 0 || I0 >= AssetNumSV || I1 < 0 || I1 >= AssetNumSV || I2 < 0 || I2 >= AssetNumSV) continue;
+																		const int32 G0 = BaseSV + I0, G1 = BaseSV + I1, G2 = BaseSV + I2;
+																		if (!SrcIsDyn->IsValidIndex(G0) || !SrcIsDyn->IsValidIndex(G1) || !SrcIsDyn->IsValidIndex(G2)) continue;
+																		const double Bx = FMath::Clamp(static_cast<double>(Entry.PositionBaryCoordsAndDist.X), 0.0, 1.0);
+																		const double By = FMath::Clamp(static_cast<double>(Entry.PositionBaryCoordsAndDist.Y), 0.0, 1.0);
+																		const double Bz = FMath::Clamp(static_cast<double>(Entry.PositionBaryCoordsAndDist.Z), 0.0, 1.0);
+																		const double BSum = Bx + By + Bz;
+																		if (BSum <= 1.0e-5) continue;
+																		const double TriDyn = (Bx * ((*SrcIsDyn)[G0] ? 1.0 : 0.0) +
+																			By * ((*SrcIsDyn)[G1] ? 1.0 : 0.0) +
+																			Bz * ((*SrcIsDyn)[G2] ? 1.0 : 0.0)) / BSum;
+																		// UE 5.9 ClothingMeshUtils.cpp:1182 & SkeletalRenderCPUSkin.cpp:991:
+																		// SimBlend encodes smooth transition factor (1 - StaticAlpha); Min avoids double-squaring TriDyn.
+																		const double SimBlend = FMath::Clamp(1.0 - static_cast<double>(Entry.SourceMeshVertIndices[3]) / 65535.0, 0.0, 1.0);
+																		const double EffDyn = FMath::Min(TriDyn, SimBlend);
+																		double TriInner = (Bx * ((*SrcIsInner)[G0] ? 1.0 : 0.0) +
+																			By * ((*SrcIsInner)[G1] ? 1.0 : 0.0) +
+																			Bz * ((*SrcIsInner)[G2] ? 1.0 : 0.0)) / BSum;
+																		// Single-walled outer proxy sim driving double-walled render mesh: reject back-facing inner lining!
+																		if (!RestN.IsNearlyZero() &&
+																			SrcRestPos->IsValidIndex(G0) && SrcRestPos->IsValidIndex(G1) && SrcRestPos->IsValidIndex(G2))
+																		{
+																			const FVector3f& SP0 = (*SrcRestPos)[G0];
+																			const FVector3f& SP1 = (*SrcRestPos)[G1];
+																			const FVector3f& SP2 = (*SrcRestPos)[G2];
+																			if (!SP0.ContainsNaN() && !SP1.ContainsNaN() && !SP2.ContainsNaN())
+																			{
+																				const FVector3f SimFaceN = FVector3f::CrossProduct(SP2 - SP0, SP1 - SP0).GetSafeNormal();
+																				if (!SimFaceN.IsNearlyZero() && FVector3f::DotProduct(RestN, SimFaceN) < -0.25f)
+																				{
+																					TriInner = 1.0;
+																				}
+																			}
+																		}
+																		DynSum += W * EffDyn;
+																		InnerSum += W * TriInner;
+																		WSum += W;
+																	}
+																	if (WSum > 1.0e-5)
+																	{
+																		ExactMappingKnownMask[GlobalV] = true;
+																		ExactMappingDynOuterMask[GlobalV] = ((DynSum / WSum) >= 0.5 && (InnerSum / WSum) < 0.5);
+																	}
+																	else if (bSawStaticSentinel)
+																	{
+																		ExactMappingKnownMask[GlobalV] = true;
+																		ExactMappingDynOuterMask[GlobalV] = false;
+																	}
+																}
+															}
+														}
+													}
 												}
-
-												if (Sec.ClothingData.IsValid() && Sec.ClothMappingDataLODs.Num() > 0)
+												else if (RawSecAssetBase != nullptr)
 												{
-													const TArray<FVector3f>* SrcRestPos = nullptr;
-													const TArray<bool>* SrcIsDyn = nullptr;
-													const TArray<bool>* SrcIsInner = nullptr;
-													int32 BaseSV = 0;
-													int32 AssetNumSV = 0;
-													if (Range && Sec.ClothingData.AssetLodIndex == Range->ClothLodIdx && Range->NumV >= 3)
-													{
-														SrcRestPos = &CombinedRestPos;
-														SrcIsDyn = &CombinedIsDynamic;
-														SrcIsInner = &CombinedIsInnerWall;
-														BaseSV = Range->BaseV;
-														AssetNumSV = Range->NumV;
-													}
-													else if (const FLodSimClassification* LodClass = GetOrBuildLodSimClassification(RawSecAssetIdx, SecAsset, Sec.ClothingData.AssetLodIndex))
-													{
-														SrcRestPos = LodClass->RestPos;
-														SrcIsDyn = &LodClass->IsDynamic;
-														SrcIsInner = &LodClass->IsInnerWall;
-														BaseSV = 0;
-														AssetNumSV = LodClass->RestPos->Num();
-													}
-
-													if (SrcRestPos && SrcIsDyn && SrcIsInner && AssetNumSV >= 3)
+													// Non-UClothingAssetCommon cloth (e.g., UE 5.9 Dataflow UChaosClothAssetSKMClothingAsset):
+													// classify dynamic vs static directly from FMeshToMeshVertData::SourceMeshVertIndices[3]
+													// (0xFFFF = static, else SimBlend = 1 - idx3/65535) so non-legacy cloth never loses slip samples!
+													bool bClassifiedByMapping = false;
+													if (Sec.ClothMappingDataLODs.Num() > 0)
 													{
 														const TArray<FMeshToMeshVertData>& Mapping = Sec.ClothMappingDataLODs[0];
 														const uint32 NumMapEntries = static_cast<uint32>(Mapping.Num());
 														if (NumMapEntries >= Sec.NumVertices && (NumMapEntries % Sec.NumVertices) == 0)
 														{
+															bClassifiedByMapping = true;
 															const uint32 NumInf = NumMapEntries / Sec.NumVertices;
 															for (uint32 LocalV = 0; LocalV < Sec.NumVertices && (StartV + LocalV) < NumCV; ++LocalV)
 															{
 																const uint32 GlobalV = StartV + LocalV;
-																FVector3f RestN = FVector3f::ZeroVector;
-																if (bCanReadN)
-																{
-																	const FVector4f TZ = ClothSMVB.VertexTangentZ(GlobalV);
-																	const FVector3f N(TZ.X, TZ.Y, TZ.Z);
-																	if (!N.ContainsNaN() && N.SizeSquared() > 1.0e-6f) RestN = N.GetSafeNormal();
-																}
-																double DynSum = 0.0, InnerSum = 0.0, WSum = 0.0;
+																double DynSum = 0.0, WSum = 0.0;
 																bool bSawStaticSentinel = false;
 																for (uint32 ci = 0; ci < NumInf; ++ci)
 																{
@@ -1836,8 +1938,6 @@ namespace ADO_NS
 																	const double W = (NumInf > 1)
 																		? (FMath::IsFinite(Entry.Weight) ? FMath::Max(static_cast<double>(Entry.Weight), 0.0) : 0.0)
 																		: 1.0;
-																	// UE 5.9 ClothingMeshUtils.cpp:1165-1190 & SkeletalRenderCPUSkin.cpp:927:
-																	// SourceMeshVertIndices[3] == 0xFFFF (FIXED_VERTEX_INDEX) marks static/kinematic verts (or 0-weight unused slots).
 																	if (Entry.SourceMeshVertIndices[3] >= 0xFFFF)
 																	{
 																		bSawStaticSentinel = true;
@@ -1845,144 +1945,131 @@ namespace ADO_NS
 																		continue;
 																	}
 																	if (W <= 1.0e-5) continue;
-																	if (Entry.PositionBaryCoordsAndDist.ContainsNaN()) continue;
-																	const int32 I0 = static_cast<int32>(Entry.SourceMeshVertIndices[0]);
-																	const int32 I1 = static_cast<int32>(Entry.SourceMeshVertIndices[1]);
-																	const int32 I2 = static_cast<int32>(Entry.SourceMeshVertIndices[2]);
-																	if (I0 < 0 || I0 >= AssetNumSV || I1 < 0 || I1 >= AssetNumSV || I2 < 0 || I2 >= AssetNumSV) continue;
-																	const int32 G0 = BaseSV + I0, G1 = BaseSV + I1, G2 = BaseSV + I2;
-																	if (!SrcIsDyn->IsValidIndex(G0) || !SrcIsDyn->IsValidIndex(G1) || !SrcIsDyn->IsValidIndex(G2)) continue;
-																	const double Bx = FMath::Clamp(static_cast<double>(Entry.PositionBaryCoordsAndDist.X), 0.0, 1.0);
-																	const double By = FMath::Clamp(static_cast<double>(Entry.PositionBaryCoordsAndDist.Y), 0.0, 1.0);
-																	const double Bz = FMath::Clamp(static_cast<double>(Entry.PositionBaryCoordsAndDist.Z), 0.0, 1.0);
-																	const double BSum = Bx + By + Bz;
-																	if (BSum <= 1.0e-5) continue;
-																	const double TriDyn = (Bx * ((*SrcIsDyn)[G0] ? 1.0 : 0.0) +
-																		By * ((*SrcIsDyn)[G1] ? 1.0 : 0.0) +
-																		Bz * ((*SrcIsDyn)[G2] ? 1.0 : 0.0)) / BSum;
-																	// UE 5.9 ClothingMeshUtils.cpp:1182 & SkeletalRenderCPUSkin.cpp:991:
-																	// SimBlend encodes smooth transition factor (1 - StaticAlpha); Min avoids double-squaring TriDyn.
 																	const double SimBlend = FMath::Clamp(1.0 - static_cast<double>(Entry.SourceMeshVertIndices[3]) / 65535.0, 0.0, 1.0);
-																	const double EffDyn = FMath::Min(TriDyn, SimBlend);
-																	double TriInner = (Bx * ((*SrcIsInner)[G0] ? 1.0 : 0.0) +
-																		By * ((*SrcIsInner)[G1] ? 1.0 : 0.0) +
-																		Bz * ((*SrcIsInner)[G2] ? 1.0 : 0.0)) / BSum;
-																	// Single-walled outer proxy sim driving double-walled render mesh: reject back-facing inner lining!
-																	if (!RestN.IsNearlyZero() &&
-																		SrcRestPos->IsValidIndex(G0) && SrcRestPos->IsValidIndex(G1) && SrcRestPos->IsValidIndex(G2))
-																	{
-																		const FVector3f& SP0 = (*SrcRestPos)[G0];
-																		const FVector3f& SP1 = (*SrcRestPos)[G1];
-																		const FVector3f& SP2 = (*SrcRestPos)[G2];
-																		if (!SP0.ContainsNaN() && !SP1.ContainsNaN() && !SP2.ContainsNaN())
-																		{
-																			const FVector3f SimFaceN = FVector3f::CrossProduct(SP2 - SP0, SP1 - SP0).GetSafeNormal();
-																			if (!SimFaceN.IsNearlyZero() && FVector3f::DotProduct(RestN, SimFaceN) < -0.25f)
-																			{
-																				TriInner = 1.0;
-																			}
-																		}
-																	}
-																	DynSum += W * EffDyn;
-																	InnerSum += W * TriInner;
+																	DynSum += W * SimBlend;
 																	WSum += W;
 																}
 																if (WSum > 1.0e-5)
 																{
 																	ExactMappingKnownMask[GlobalV] = true;
-																	ExactMappingDynOuterMask[GlobalV] = ((DynSum / WSum) >= 0.5 && (InnerSum / WSum) < 0.5);
+																	ExactMappingDynOuterMask[GlobalV] = ((DynSum / WSum) >= 0.5);
 																}
 																else if (bSawStaticSentinel)
 																{
 																	ExactMappingKnownMask[GlobalV] = true;
 																	ExactMappingDynOuterMask[GlobalV] = false;
 																}
+																else
+																{
+																	NonCommonClothFallbackMask[GlobalV] = true;
+																}
 															}
 														}
+													}
+													if (!bClassifiedByMapping)
+													{
+														for (uint32 v = StartV; v < EndV; ++v) NonCommonClothFallbackMask[v] = true;
 													}
 												}
 											}
 										}
 
-										// Select sim geometry matching ClothLiveData.ActiveLOD for SimTriGrid fallback
-										// (preferring the section's explicit ClothingData.AssetLodIndex so ExactMapping and SimTriGrid
-										// always classify against the identical cloth LOD, then Asset->LodMap honoring INDEX_NONE
-										// / out-of-range as cloth-disabled distance LODs per UE 5.9 ClothingAsset.cpp:718-724,827).
-										auto ResolveRenderClothLod = [&](int32 InRawAssetIdx, const UClothingAssetCommon* InAsset, int32 InMeshLod) -> int32
+										// Select sim geometry matching ClothLiveData.ActiveLOD for SimTriGrid fallback:
+										// collect EVERY unique ClothingData.AssetLodIndex bound by render sections for each asset
+										// (so multi-section assets binding distinct cloth LODs never overwrite each other), then fall
+										// back to Asset->LodMap honoring INDEX_NONE / out-of-range as cloth-disabled distance LODs!
+										auto ResolveRenderClothLods = [&](int32 InRawAssetIdx, const UClothingAssetCommon* InAsset, int32 InMeshLod, TArray<int32, TInlineAllocator<2>>& OutLods)
 										{
-											if (!InAsset || InAsset->LodData.Num() == 0) return INDEX_NONE;
-											if (const int32* BoundLod = RenderSectionBoundClothLod.Find(InRawAssetIdx))
+											OutLods.Reset();
+											if (!InAsset || InAsset->LodData.Num() == 0) return;
+											if (const TArray<int32, TInlineAllocator<2>>* BoundLods = RenderSectionBoundClothLods.Find(InRawAssetIdx))
 											{
-												if (InAsset->LodData.IsValidIndex(*BoundLod)) return *BoundLod;
+												for (const int32 BLod : *BoundLods)
+												{
+													if (InAsset->LodData.IsValidIndex(BLod)) OutLods.AddUnique(BLod);
+												}
+												return;
 											}
 											if (InAsset->LodMap.Num() > 0)
 											{
 												if (InAsset->LodMap.IsValidIndex(InMeshLod))
 												{
 													const int32 Mapped = InAsset->LodMap[InMeshLod];
-													return InAsset->LodData.IsValidIndex(Mapped) ? Mapped : INDEX_NONE;
+													if (InAsset->LodData.IsValidIndex(Mapped)) OutLods.Add(Mapped);
 												}
-												return INDEX_NONE;
+												return;
 											}
-											return FMath::Clamp(InMeshLod, 0, InAsset->LodData.Num() - 1);
+											OutLods.Add(FMath::Clamp(InMeshLod, 0, InAsset->LodData.Num() - 1));
 										};
 
 										const TArray<FVector3f>* GridSimRestPtr = &CombinedRestPos;
 										const TArray<uint32>* GridSimIdxPtr = &CombinedIndices;
+										const TArray<FIntPoint>* GridSimTriOwnerPtr = &CombinedTriOwnerAssetLod;
 										const TArray<bool>* GridSimDynPtr = &CombinedIsDynamic;
 										const TArray<bool>* GridSimInnerPtr = &CombinedIsInnerWall;
 										TArray<FVector3f> RenderLodSimRestPos;
 										TArray<uint32> RenderLodSimIndices;
+										TArray<FIntPoint> RenderLodSimTriOwnerAssetLod;
 										TArray<bool> RenderLodSimIsDynamic;
 										TArray<bool> RenderLodSimIsInnerWall;
 										if (CommonAssets.Num() > 0)
 										{
 											bool bAnyAssetDiffers = false;
+											TArray<int32, TInlineAllocator<2>> TmpLods;
 											for (const TPair<int32, UClothingAssetCommon*>& AP : CommonAssets)
 											{
-												const int32 RenderClothLodIdx = ResolveRenderClothLod(AP.Key, AP.Value, ClothLiveData.ActiveLOD);
+												ResolveRenderClothLods(AP.Key, AP.Value, ClothLiveData.ActiveLOD, TmpLods);
 												const FCombinedAssetRange* Range = RawAssetToCombinedRange.Find(AP.Key);
-												if (!Range || Range->ClothLodIdx != RenderClothLodIdx) { bAnyAssetDiffers = true; break; }
+												if (TmpLods.Num() != 1 || !Range || Range->ClothLodIdx != TmpLods[0])
+												{
+													bAnyAssetDiffers = true;
+													break;
+												}
 											}
 											if (bAnyAssetDiffers)
 											{
 												for (const TPair<int32, UClothingAssetCommon*>& AP : CommonAssets)
 												{
 													const UClothingAssetCommon* Asset = AP.Value;
-													const int32 RenderClothLodIdx = ResolveRenderClothLod(AP.Key, Asset, ClothLiveData.ActiveLOD);
-													if (RenderClothLodIdx == INDEX_NONE || !Asset->LodData.IsValidIndex(RenderClothLodIdx)) continue;
-													const FClothPhysicalMeshData& LodPhys = Asset->LodData[RenderClothLodIdx].PhysicalMeshData;
-													const int32 NumLodV = LodPhys.Vertices.Num();
-													if (NumLodV < 3 || LodPhys.Indices.Num() < 3) continue;
+													ResolveRenderClothLods(AP.Key, Asset, ClothLiveData.ActiveLOD, TmpLods);
 													const FCombinedAssetRange* Range = RawAssetToCombinedRange.Find(AP.Key);
-													const int32 BaseOut = RenderLodSimRestPos.Num();
-													if (Range && Range->ClothLodIdx == RenderClothLodIdx && Range->NumV == NumLodV)
+													for (const int32 RenderClothLodIdx : TmpLods)
 													{
-														for (int32 v = 0; v < NumLodV; ++v)
+														if (!Asset->LodData.IsValidIndex(RenderClothLodIdx)) continue;
+														const FClothPhysicalMeshData& LodPhys = Asset->LodData[RenderClothLodIdx].PhysicalMeshData;
+														const int32 NumLodV = LodPhys.Vertices.Num();
+														if (NumLodV < 3 || LodPhys.Indices.Num() < 3) continue;
+														const int32 BaseOut = RenderLodSimRestPos.Num();
+														if (Range && Range->ClothLodIdx == RenderClothLodIdx && Range->NumV == NumLodV)
 														{
-															RenderLodSimRestPos.Add(CombinedRestPos[Range->BaseV + v]);
-															RenderLodSimIsDynamic.Add(CombinedIsDynamic[Range->BaseV + v]);
-															RenderLodSimIsInnerWall.Add(CombinedIsInnerWall[Range->BaseV + v]);
+															for (int32 v = 0; v < NumLodV; ++v)
+															{
+																RenderLodSimRestPos.Add(CombinedRestPos[Range->BaseV + v]);
+																RenderLodSimIsDynamic.Add(CombinedIsDynamic[Range->BaseV + v]);
+																RenderLodSimIsInnerWall.Add(CombinedIsInnerWall[Range->BaseV + v]);
+															}
 														}
-													}
-													else if (const FLodSimClassification* LodClass = GetOrBuildLodSimClassification(AP.Key, Asset, RenderClothLodIdx))
-													{
-														for (int32 v = 0; v < NumLodV; ++v)
+														else if (const FLodSimClassification* LodClass = GetOrBuildLodSimClassification(AP.Key, Asset, RenderClothLodIdx))
 														{
-															RenderLodSimRestPos.Add((*LodClass->RestPos)[v]);
-															RenderLodSimIsDynamic.Add(LodClass->IsDynamic[v]);
-															RenderLodSimIsInnerWall.Add(LodClass->IsInnerWall[v]);
+															for (int32 v = 0; v < NumLodV; ++v)
+															{
+																RenderLodSimRestPos.Add((*LodClass->RestPos)[v]);
+																RenderLodSimIsDynamic.Add(LodClass->IsDynamic[v]);
+																RenderLodSimIsInnerWall.Add(LodClass->IsInnerWall[v]);
+															}
 														}
-													}
-													else continue;
-													for (int32 ti = 0; ti + 2 < LodPhys.Indices.Num(); ti += 3)
-													{
-														const uint32 i0 = LodPhys.Indices[ti], i1 = LodPhys.Indices[ti + 1], i2 = LodPhys.Indices[ti + 2];
-														if (i0 < static_cast<uint32>(NumLodV) && i1 < static_cast<uint32>(NumLodV) && i2 < static_cast<uint32>(NumLodV))
+														else continue;
+														const FIntPoint OwnerTag(AP.Key, RenderClothLodIdx);
+														for (int32 ti = 0; ti + 2 < LodPhys.Indices.Num(); ti += 3)
 														{
-															RenderLodSimIndices.Add(static_cast<uint32>(BaseOut) + i0);
-															RenderLodSimIndices.Add(static_cast<uint32>(BaseOut) + i1);
-															RenderLodSimIndices.Add(static_cast<uint32>(BaseOut) + i2);
+															const uint32 i0 = LodPhys.Indices[ti], i1 = LodPhys.Indices[ti + 1], i2 = LodPhys.Indices[ti + 2];
+															if (i0 < static_cast<uint32>(NumLodV) && i1 < static_cast<uint32>(NumLodV) && i2 < static_cast<uint32>(NumLodV))
+															{
+																RenderLodSimIndices.Add(static_cast<uint32>(BaseOut) + i0);
+																RenderLodSimIndices.Add(static_cast<uint32>(BaseOut) + i1);
+																RenderLodSimIndices.Add(static_cast<uint32>(BaseOut) + i2);
+																RenderLodSimTriOwnerAssetLod.Add(OwnerTag);
+															}
 														}
 													}
 												}
@@ -1990,6 +2077,7 @@ namespace ADO_NS
 												// cleanly yields bHasSimTriData = false instead of falling back to LOD 0 Combined*!
 												GridSimRestPtr = &RenderLodSimRestPos;
 												GridSimIdxPtr = &RenderLodSimIndices;
+												GridSimTriOwnerPtr = &RenderLodSimTriOwnerAssetLod;
 												GridSimDynPtr = &RenderLodSimIsDynamic;
 												GridSimInnerPtr = &RenderLodSimIsInnerWall;
 											}
@@ -1997,6 +2085,7 @@ namespace ADO_NS
 
 										const TArray<FVector3f>& GridSimRest = *GridSimRestPtr;
 										const TArray<uint32>& GridSimIdx = *GridSimIdxPtr;
+										const TArray<FIntPoint>& GridSimTriOwner = *GridSimTriOwnerPtr;
 										const TArray<bool>& GridSimDyn = *GridSimDynPtr;
 										const TArray<bool>& GridSimInner = *GridSimInnerPtr;
 										const bool bHasSimTriData = (GridSimRest.Num() >= 3 &&
@@ -2030,6 +2119,7 @@ namespace ADO_NS
 												FVector A, B, C;
 												FVector3f FaceN;
 												uint32 I0, I1, I2;
+												FIntPoint OwnerAssetLod;
 											};
 											TArray<FSimRestTri> SimTris;
 											TMap<FIntVector, TArray<int32>> SimTriGrid;
@@ -2045,7 +2135,9 @@ namespace ADO_NS
 													if (P0.ContainsNaN() || P1.ContainsNaN() || P2.ContainsNaN() ||
 														P0.GetAbsMax() >= 1.0e5f || P1.GetAbsMax() >= 1.0e5f || P2.GetAbsMax() >= 1.0e5f) continue;
 													const FVector3f FN = FVector3f::CrossProduct(P2 - P0, P1 - P0).GetSafeNormal();
-													const int32 TriIdx = SimTris.Add({ FVector(P0), FVector(P1), FVector(P2), FN, i0, i1, i2 });
+													const int32 TriSeqIdx = ti / 3;
+													const FIntPoint OwnerTag = GridSimTriOwner.IsValidIndex(TriSeqIdx) ? GridSimTriOwner[TriSeqIdx] : FIntPoint(INDEX_NONE, INDEX_NONE);
+													const int32 TriIdx = SimTris.Add({ FVector(P0), FVector(P1), FVector(P2), FN, i0, i1, i2, OwnerTag });
 													const FVector3f BMin(FMath::Min3(P0.X, P1.X, P2.X), FMath::Min3(P0.Y, P1.Y, P2.Y), FMath::Min3(P0.Z, P1.Z, P2.Z));
 													const FVector3f BMax(FMath::Max3(P0.X, P1.X, P2.X), FMath::Max3(P0.Y, P1.Y, P2.Y), FMath::Max3(P0.Z, P1.Z, P2.Z));
 													const FIntVector CMin = QuantizeCell(BMin, SimTriCell);
@@ -2114,8 +2206,16 @@ namespace ADO_NS
 												{
 													if (!ExactMappingDynOuterMask[cv]) continue;
 												}
+												else if (bHasClothRenderSections && NonCommonClothFallbackMask[cv])
+												{
+													// Non-UClothingAssetCommon cloth section (e.g. Dataflow UChaosClothAssetSKMClothingAsset)
+													// without readable per-vertex mapping weights: accept clothing-section vertex directly.
+												}
 												else if (bHasSimTriData && SimTris.Num() > 0)
 												{
+													const FIntPoint WantAssetLod = (bHasClothRenderSections && VertOwnerAssetLod.IsValidIndex(static_cast<int32>(cv)))
+														? VertOwnerAssetLod[static_cast<int32>(cv)]
+														: FIntPoint(INDEX_NONE, INDEX_NONE);
 													const FVector RestPd(RestP);
 													const FIntVector C = QuantizeCell(RestP, SimTriCell);
 													int32 BestAlignedTri = INDEX_NONE;
@@ -2135,6 +2235,7 @@ namespace ADO_NS
 																	for (const int32 TriIdx : *Bucket)
 																	{
 																		const FSimRestTri& Tri = SimTris[TriIdx];
+																		if (WantAssetLod.X != INDEX_NONE && Tri.OwnerAssetLod != WantAssetLod) continue;
 																		const bool bHasBothN = (!RestN.IsNearlyZero() && !Tri.FaceN.IsNearlyZero());
 																		const float NormDot = bHasBothN ? FVector3f::DotProduct(RestN, Tri.FaceN) : 1.0f;
 																		// Reject back-facing inner lining against single-walled outer proxy sim!
