@@ -10453,7 +10453,7 @@ bool FADOClothSolverAndSubClothSlipTest::RunTest(const FString& Parameters)
 	// back-facing inner linings on single-wall proxies, and 0xFFFF ClothMappingDataLODs static sentinels
 	// (preventing false CLOTH_SUBCLOTH_SLIP_GLUED) while STILL catching genuinely glued dynamic outer cloth!
 	{
-		auto BuildBodyOrGarmentRenderMesh = [&](const FString& Name, float ZLo, float ZHi, bool bWithClothAsset, bool bFlipNormals = false, bool bBindRealClothSection = false) -> TStrongObjectPtr<USkeletalMesh>
+		auto BuildBodyOrGarmentRenderMesh = [&](const FString& Name, float ZLo, float ZHi, bool bWithClothAsset, bool bFlipNormals = false, bool bBindRealClothSection = false, float RenderRadialBoostCm = 0.0f, float SimRadialInsetCm = 0.0f, bool bMultiLodMismatch = false) -> TStrongObjectPtr<USkeletalMesh>
 		{
 			TStrongObjectPtr<USkeletalMesh> Mesh(NewObject<USkeletalMesh>(
 				GetTransientPackage(),
@@ -10505,8 +10505,8 @@ bool FADOClothSolverAndSubClothSlipTest::RunTest(const FString& Parameters)
 			{
 				const float T = static_cast<float>(r) / static_cast<float>(RRings);
 				const float Z = FMath::Lerp(ZLo, ZHi, T);
-				const float Rx = bWithClothAsset ? 16.5f : 15.5f;
-				const float Ry = bWithClothAsset ? 11.5f : 10.5f;
+				const float Rx = (bWithClothAsset ? 16.5f : 15.5f) + RenderRadialBoostCm;
+				const float Ry = (bWithClothAsset ? 11.5f : 10.5f) + RenderRadialBoostCm;
 				for (int32 s = 0; s < RSegs; ++s)
 				{
 					const float Ang = (2.0f * PI * static_cast<float>(s)) / static_cast<float>(RSegs);
@@ -10564,50 +10564,65 @@ bool FADOClothSolverAndSubClothSlipTest::RunTest(const FString& Parameters)
 				}
 				Cloth->UsedBoneNames = { FName(TEXT("clavicle_l")), FName(TEXT("spine_03")), FName(TEXT("pelvis")) };
 				Cloth->UsedBoneIndices = { 4, 2, 1 };
-				FClothLODDataCommon& LodData = Cloth->LodData.AddDefaulted_GetRef();
-				FClothPhysicalMeshData& Phys = LodData.PhysicalMeshData;
-				constexpr int32 SRings = 12, SSegs = 20;
-				TArray<float> MaxDistVals;
-				for (int32 r = 0; r <= SRings; ++r)
+
+				auto PopulateSimLod = [&](FClothLODDataCommon& OutLodData, bool bAllKinematic)
 				{
-					const float T = static_cast<float>(r) / static_cast<float>(SRings);
-					const float Z = FMath::Lerp(85.0f, 135.0f, T);
-					const bool bPinnedCollar = (Z >= 127.0f);
-					FClothVertBoneData BD;
-					BD.NumInfluences = 1;
-					BD.BoneIndices[0] = bPinnedCollar ? 0 : ((Z >= 115.0f) ? 1 : 2);
-					BD.BoneWeights[0] = 1.0f;
-					for (int32 s = 0; s < SSegs; ++s)
+					FClothPhysicalMeshData& Phys = OutLodData.PhysicalMeshData;
+					constexpr int32 SRings = 12, SSegs = 20;
+					TArray<float> MaxDistVals;
+					for (int32 r = 0; r <= SRings; ++r)
 					{
-						const float Ang = (2.0f * PI * static_cast<float>(s)) / static_cast<float>(SSegs);
-						const float CosA = FMath::Cos(Ang), SinA = FMath::Sin(Ang);
-						Phys.Vertices.Add(FVector3f(16.5f * CosA, 11.5f * SinA, Z));
-						Phys.Normals.Add(FVector3f(CosA, SinA, 0.0f).GetSafeNormal());
-						Phys.BoneData.Add(BD);
-						MaxDistVals.Add(bPinnedCollar ? 0.0f : 18.0f);
+						const float T = static_cast<float>(r) / static_cast<float>(SRings);
+						const float Z = FMath::Lerp(85.0f, 135.0f, T);
+						const bool bPinned = bAllKinematic || (Z >= 127.0f);
+						FClothVertBoneData BD;
+						BD.NumInfluences = 1;
+						BD.BoneIndices[0] = (Z >= 127.0f) ? 0 : ((Z >= 115.0f) ? 1 : 2);
+						BD.BoneWeights[0] = 1.0f;
+						for (int32 s = 0; s < SSegs; ++s)
+						{
+							const float Ang = (2.0f * PI * static_cast<float>(s)) / static_cast<float>(SSegs);
+							const float CosA = FMath::Cos(Ang), SinA = FMath::Sin(Ang);
+							Phys.Vertices.Add(FVector3f((16.5f - SimRadialInsetCm) * CosA, (11.5f - SimRadialInsetCm) * SinA, Z));
+							Phys.Normals.Add(FVector3f(CosA, SinA, 0.0f).GetSafeNormal());
+							Phys.BoneData.Add(BD);
+							MaxDistVals.Add(bPinned ? 0.0f : 18.0f);
+						}
 					}
-				}
-				for (int32 r = 0; r < SRings; ++r)
+					for (int32 r = 0; r < SRings; ++r)
+					{
+						for (int32 s = 0; s < SSegs; ++s)
+						{
+							const int32 ns = (s + 1) % SSegs;
+							const uint32 A = static_cast<uint32>(r * SSegs + s), B = static_cast<uint32>(r * SSegs + ns);
+							const uint32 C = static_cast<uint32>((r + 1) * SSegs + ns), D = static_cast<uint32>((r + 1) * SSegs + s);
+							Phys.Indices.Add(A); Phys.Indices.Add(C); Phys.Indices.Add(B);
+							Phys.Indices.Add(A); Phys.Indices.Add(D); Phys.Indices.Add(C);
+						}
+					}
+					Phys.AddWeightMap(EWeightMapTargetCommon::MaxDistance).Values = MoveTemp(MaxDistVals);
+				};
+
+				if (bMultiLodMismatch)
 				{
-					for (int32 s = 0; s < SSegs; ++s)
-					{
-						const int32 ns = (s + 1) % SSegs;
-						const uint32 A = static_cast<uint32>(r * SSegs + s), B = static_cast<uint32>(r * SSegs + ns);
-						const uint32 C = static_cast<uint32>((r + 1) * SSegs + ns), D = static_cast<uint32>((r + 1) * SSegs + s);
-						Phys.Indices.Add(A); Phys.Indices.Add(C); Phys.Indices.Add(B);
-						Phys.Indices.Add(A); Phys.Indices.Add(D); Phys.Indices.Add(C);
-					}
+					// Cloth LOD 0 is all-kinematic; Cloth LOD 1 is dynamic and bound to Mesh LOD 0!
+					PopulateSimLod(Cloth->LodData.AddDefaulted_GetRef(), /*bAllKinematic=*/true);
+					PopulateSimLod(Cloth->LodData.AddDefaulted_GetRef(), /*bAllKinematic=*/false);
 				}
-				Phys.AddWeightMap(EWeightMapTargetCommon::MaxDistance).Values = MoveTemp(MaxDistVals);
+				else
+				{
+					PopulateSimLod(Cloth->LodData.AddDefaulted_GetRef(), /*bAllKinematic=*/false);
+				}
 				Mesh->AddClothingAsset(Cloth);
 				if (bBindRealClothSection)
 				{
+					const int32 TargetClothLod = bMultiLodMismatch ? 1 : 0;
 					// Match UE 5.9 FLODUtilities::RestoreClothingFromBackup (LODUtilities.cpp:3594-3614):
 					// hold FScopedSkeletalMeshPostEditChange while syncing UserSectionsData so SyncronizeUserSectionsDataArray
 					// preserves CorrespondClothAssetIndex and ClothingData during the rebuild.
 					{
 						FScopedSkeletalMeshPostEditChange ScopedPostEdit(Mesh.Get());
-						const bool bBound = Cloth->BindToSkeletalMesh(Mesh.Get(), 0, 0, 0);
+						const bool bBound = Cloth->BindToSkeletalMesh(Mesh.Get(), 0, 0, TargetClothLod);
 						TestTrue(FString::Printf(TEXT("%s: BindToSkeletalMesh succeeded"), *Name), bBound);
 						if (bBound && Mesh->GetImportedModel() && Mesh->GetImportedModel()->LODModels.Num() > 0 &&
 							Mesh->GetImportedModel()->LODModels[0].Sections.Num() > 0)
@@ -10618,6 +10633,11 @@ bool FADOClothSolverAndSubClothSlipTest::RunTest(const FString& Parameters)
 							UserData.CorrespondClothAssetIndex = Sec0.CorrespondClothAssetIndex;
 							UserData.ClothingData = Sec0.ClothingData;
 						}
+					}
+					if (bMultiLodMismatch)
+					{
+						// Map Config.ActiveLOD=1 -> Cloth LOD 0 (all-kinematic), while live render LOD 0 uses Cloth LOD 1 (dynamic)!
+						Cloth->LodMap = { 1, 0 };
 					}
 					FAssetCompilingManager::Get().FinishAllCompilation();
 				}
@@ -10638,7 +10658,11 @@ bool FADOClothSolverAndSubClothSlipTest::RunTest(const FString& Parameters)
 		TStrongObjectPtr<USkeletalMesh> BoundInnerLiningMesh = BuildBodyOrGarmentRenderMesh(TEXT("ADO_CS_SlipBoundInner"), 88.0f, 124.0f, true, /*bFlipNormals=*/true, /*bBindRealClothSection=*/true);
 		// 8f: Real BindToSkeletalMesh over dynamic torso with 0xFFFF FIXED_VERTEX_INDEX static sentinels -> excluded (must NOT leak to SimTriGrid)!
 		TStrongObjectPtr<USkeletalMesh> BoundStaticSentinelMesh = BuildBodyOrGarmentRenderMesh(TEXT("ADO_CS_SlipBoundStatic0xFFFF"), 88.0f, 124.0f, true, /*bFlipNormals=*/false, /*bBindRealClothSection=*/true);
-		auto VerifyBoundRenderSection = [&](USkeletalMesh* InMesh, const TCHAR* Label, bool bMarkAllStatic0xFFFF)
+		// 8g: LOD mismatch (Config.ActiveLOD=1 -> kinematic Cloth LOD 0, while live render LOD 0 is bound to dynamic Cloth LOD 1) -> still caught via Sec.ClothingData.AssetLodIndex!
+		TStrongObjectPtr<USkeletalMesh> BoundLodMismatchMesh = BuildBodyOrGarmentRenderMesh(TEXT("ADO_CS_SlipBoundLodMismatch"), 88.0f, 124.0f, true, /*bFlipNormals=*/false, /*bBindRealClothSection=*/true, 0.0f, 0.0f, /*bMultiLodMismatch=*/true);
+		// 8h: Padded/inset-proxy outer cloth sitting +3.0 cm outside sim surface (18.5 vs 15.5 cm, > old 2.0/2.5 cm cap) -> still matched via normal-loft cone!
+		TStrongObjectPtr<USkeletalMesh> PaddedOuterClothMesh = BuildBodyOrGarmentRenderMesh(TEXT("ADO_CS_SlipPaddedOuter"), 88.0f, 124.0f, true, /*bFlipNormals=*/false, /*bBindRealClothSection=*/false, /*RenderRadialBoostCm=*/2.0f, /*SimRadialInsetCm=*/1.0f);
+		auto VerifyBoundRenderSection = [&](USkeletalMesh* InMesh, const TCHAR* Label, bool bMarkAllStatic0xFFFF, int32 ExpectedAssetLod = 0)
 		{
 			FSkeletalMeshRenderData* RD = InMesh ? InMesh->GetResourceForRendering() : nullptr;
 			const bool bHasSec0 = (RD && RD->LODRenderData.Num() > 0 && RD->LODRenderData[0].RenderSections.Num() > 0);
@@ -10649,7 +10673,7 @@ bool FADOClothSolverAndSubClothSlipTest::RunTest(const FString& Parameters)
 				TestTrue(FString::Printf(TEXT("%s: Sec0 has ClothMappingDataLODs[0]"), Label), Sec0.HasClothingData());
 				TestEqual(FString::Printf(TEXT("%s: Sec0 CorrespondClothAssetIndex == 0"), Label), static_cast<int32>(Sec0.CorrespondClothAssetIndex), 0);
 				TestTrue(FString::Printf(TEXT("%s: Sec0 ClothingData.IsValid()"), Label), Sec0.ClothingData.IsValid());
-				TestEqual(FString::Printf(TEXT("%s: Sec0 ClothingData.AssetLodIndex == 0"), Label), Sec0.ClothingData.AssetLodIndex, 0);
+				TestEqual(FString::Printf(TEXT("%s: Sec0 ClothingData.AssetLodIndex == %d"), Label, ExpectedAssetLod), Sec0.ClothingData.AssetLodIndex, ExpectedAssetLod);
 				if (bMarkAllStatic0xFFFF && Sec0.ClothMappingDataLODs.Num() > 0)
 				{
 					for (FMeshToMeshVertData& Entry : Sec0.ClothMappingDataLODs[0])
@@ -10662,6 +10686,7 @@ bool FADOClothSolverAndSubClothSlipTest::RunTest(const FString& Parameters)
 		VerifyBoundRenderSection(BoundDynOuterMesh.Get(), TEXT("Case 8d"), false);
 		VerifyBoundRenderSection(BoundInnerLiningMesh.Get(), TEXT("Case 8e"), false);
 		VerifyBoundRenderSection(BoundStaticSentinelMesh.Get(), TEXT("Case 8f"), true);
+		VerifyBoundRenderSection(BoundLodMismatchMesh.Get(), TEXT("Case 8g"), false, 1);
 
 		FPreviewScene::ConstructionValues CV;
 		CV.SetTransactional(false);
@@ -10696,6 +10721,8 @@ bool FADOClothSolverAndSubClothSlipTest::RunTest(const FString& Parameters)
 			USkeletalMeshComponent* BoundDynOuterComp = SpawnShearedSkelComp(BoundDynOuterMesh.Get(), TEXT("BoundDynOuterComp"));
 			USkeletalMeshComponent* BoundInnerComp = SpawnShearedSkelComp(BoundInnerLiningMesh.Get(), TEXT("BoundInnerComp"));
 			USkeletalMeshComponent* BoundStaticSentinelComp = SpawnShearedSkelComp(BoundStaticSentinelMesh.Get(), TEXT("BoundStaticSentinelComp"));
+			USkeletalMeshComponent* BoundLodMismatchComp = SpawnShearedSkelComp(BoundLodMismatchMesh.Get(), TEXT("BoundLodMismatchComp"));
+			USkeletalMeshComponent* PaddedOuterComp = SpawnShearedSkelComp(PaddedOuterClothMesh.Get(), TEXT("PaddedOuterComp"));
 
 			const FADOClothSolverOpticsReport CollarOnlyRep = Sub->AuditClothSolverAndSubClothSlip(CollarArmorComp, BodyComp);
 			TestFalse(FString::Printf(TEXT("Case 8a (rigid armor/kinematic collar fallback excluded, no false CLOTH_SUBCLOTH_SLIP_GLUED; %s)"), *CollarOnlyRep.SummaryLog),
@@ -10728,6 +10755,21 @@ bool FADOClothSolverAndSubClothSlipTest::RunTest(const FString& Parameters)
 			TestFalse(FString::Printf(TEXT("Case 8f (0xFFFF static sentinel marks vertex known-static without leaking to SimTriGrid; %s)"), *BoundStaticRep.SummaryLog),
 				BoundStaticRep.FailureCodes.Contains(TEXT("CLOTH_SUBCLOTH_SLIP_GLUED")));
 			TestFalse(TEXT("Case 8f: bMeasuredSubClothSlip == false for 0xFFFF static sentinel mesh"), BoundStaticRep.bMeasuredSubClothSlip);
+
+			const FADOClothSolverOpticsReport LodMismatchRep = Sub->AuditClothSolverAndSubClothSlip(
+				BoundLodMismatchComp, BodyComp, nullptr, /*ActiveLOD=*/1);
+			TestEqual(TEXT("Case 8g: EvaluatedLod == 0 (proving Config.ActiveLOD=1 mapped to Cloth LOD 0 while rendered LOD 0 used Cloth LOD 1)"),
+				LodMismatchRep.EvaluatedLod, 0);
+			TestTrue(FString::Printf(TEXT("Case 8g (LOD mismatch Config.ActiveLOD=1 vs rendered LOD0 still catches dynamic LOD1 cloth; %s)"), *LodMismatchRep.SummaryLog),
+				LodMismatchRep.bMeasuredSubClothSlip);
+			TestTrue(TEXT("Case 8g: FailureCodes contains CLOTH_SUBCLOTH_SLIP_GLUED"),
+				LodMismatchRep.FailureCodes.Contains(TEXT("CLOTH_SUBCLOTH_SLIP_GLUED")));
+
+			const FADOClothSolverOpticsReport PaddedOuterRep = Sub->AuditClothSolverAndSubClothSlip(PaddedOuterComp, BodyComp);
+			TestTrue(FString::Printf(TEXT("Case 8h (padded/inset-proxy outer cloth +3.0cm outside sim surface still measured; %s)"), *PaddedOuterRep.SummaryLog),
+				PaddedOuterRep.bMeasuredSubClothSlip);
+			TestTrue(TEXT("Case 8h: FailureCodes contains CLOTH_SUBCLOTH_SLIP_GLUED"),
+				PaddedOuterRep.FailureCodes.Contains(TEXT("CLOTH_SUBCLOTH_SLIP_GLUED")));
 		}
 	}
 

@@ -67,6 +67,203 @@ namespace ADO_NS
 				FMath::FloorToInt32(P.Z * Inv));
 		}
 
+		// Classify double-wall inner-shell vertices on a compiled Chaos cloth FClothPhysicalMeshData
+		// using connected smooth-shell Gauss divergence flux (multi-tube pants/sleeves safe).
+		static void ComputeSimPhysMeshNormalsAndInnerFlags(
+			const FClothPhysicalMeshData& PhysMesh,
+			const FVector3f& CharUpF,
+			TArray<FVector3f>& OutSimNorms,
+			TArray<bool>& OutInnerFlag,
+			TArray<int32>* OutPairedOuterVert = nullptr)
+		{
+			const int32 NumSimV = PhysMesh.Vertices.Num();
+			OutSimNorms = PhysMesh.Normals;
+			if (OutSimNorms.Num() != NumSimV)
+			{
+				OutSimNorms.Init(FVector3f::ZeroVector, NumSimV);
+				for (int32 i = 0; i + 2 < PhysMesh.Indices.Num(); i += 3)
+				{
+					const uint32 i0 = PhysMesh.Indices[i], i1 = PhysMesh.Indices[i + 1], i2 = PhysMesh.Indices[i + 2];
+					if (i0 >= static_cast<uint32>(NumSimV) || i1 >= static_cast<uint32>(NumSimV) || i2 >= static_cast<uint32>(NumSimV)) continue;
+					const FVector3f Cross = FVector3f::CrossProduct(PhysMesh.Vertices[i2] - PhysMesh.Vertices[i0], PhysMesh.Vertices[i1] - PhysMesh.Vertices[i0]);
+					if (!Cross.ContainsNaN()) { OutSimNorms[i0] += Cross; OutSimNorms[i1] += Cross; OutSimNorms[i2] += Cross; }
+				}
+				for (FVector3f& N : OutSimNorms) N.Normalize();
+			}
+
+			OutInnerFlag.Init(false, NumSimV);
+			if (OutPairedOuterVert)
+			{
+				OutPairedOuterVert->Init(INDEX_NONE, NumSimV);
+			}
+			if (NumSimV < 3) return;
+
+			TMap<FIntVector, TArray<int32>> SimPairGrid;
+			constexpr float PairCell = 0.65f;
+			FVector3f SimCentroid = FVector3f::ZeroVector;
+			int32 SimValidVerts = 0;
+			for (int32 v = 0; v < NumSimV; ++v)
+			{
+				const FVector3f& P = PhysMesh.Vertices[v];
+				if (!P.ContainsNaN() && P.GetAbsMax() < 1.0e5f)
+				{
+					SimPairGrid.FindOrAdd(QuantizeCell(P, PairCell)).Add(v);
+					SimCentroid += P;
+					++SimValidVerts;
+				}
+			}
+			if (SimValidVerts > 0) SimCentroid /= static_cast<float>(SimValidVerts);
+
+			TArray<int32> SimShellParent;
+			SimShellParent.SetNumUninitialized(NumSimV);
+			for (int32 v = 0; v < NumSimV; ++v) SimShellParent[v] = v;
+			auto FindSimShell = [&](int32 x) -> int32
+			{
+				while (SimShellParent[x] != x) { SimShellParent[x] = SimShellParent[SimShellParent[x]]; x = SimShellParent[x]; }
+				return x;
+			};
+			auto UnionSimShell = [&](int32 a, int32 b)
+			{
+				const int32 ra = FindSimShell(a), rb = FindSimShell(b);
+				if (ra != rb) SimShellParent[rb] = ra;
+			};
+			for (int32 i = 0; i + 2 < PhysMesh.Indices.Num(); i += 3)
+			{
+				const uint32 i0 = PhysMesh.Indices[i], i1 = PhysMesh.Indices[i + 1], i2 = PhysMesh.Indices[i + 2];
+				if (i0 >= static_cast<uint32>(NumSimV) || i1 >= static_cast<uint32>(NumSimV) || i2 >= static_cast<uint32>(NumSimV)) continue;
+				const int32 Vs[3] = { static_cast<int32>(i0), static_cast<int32>(i1), static_cast<int32>(i2) };
+				for (int32 e = 0; e < 3; ++e)
+				{
+					const int32 va = Vs[e], vb = Vs[(e + 1) % 3];
+					if (!OutSimNorms[va].IsNearlyZero() && !OutSimNorms[vb].IsNearlyZero() && FVector3f::DotProduct(OutSimNorms[va], OutSimNorms[vb]) > 0.25f)
+					{
+						UnionSimShell(va, vb);
+					}
+				}
+			}
+			constexpr float SimSeamWeldTolSq = 0.005f * 0.005f;
+			for (int32 v = 0; v < NumSimV; ++v)
+			{
+				const FVector3f& Pv = PhysMesh.Vertices[v];
+				const FVector3f& Nv = OutSimNorms[v];
+				if (Pv.ContainsNaN() || Pv.GetAbsMax() >= 1.0e5f || Nv.IsNearlyZero()) continue;
+				const FIntVector C = QuantizeCell(Pv, PairCell);
+				for (int32 dx = -1; dx <= 1; ++dx)
+				{
+					for (int32 dy = -1; dy <= 1; ++dy)
+					{
+						for (int32 dz = -1; dz <= 1; ++dz)
+						{
+							if (const TArray<int32>* Bucket = SimPairGrid.Find(C + FIntVector(dx, dy, dz)))
+							{
+								for (const int32 u : *Bucket)
+								{
+									if (u <= v) continue;
+									if (FVector3f::DistSquared(Pv, PhysMesh.Vertices[u]) <= SimSeamWeldTolSq &&
+										!OutSimNorms[u].IsNearlyZero() &&
+										FVector3f::DotProduct(Nv, OutSimNorms[u]) > 0.25f)
+									{
+										UnionSimShell(v, u);
+									}
+								}
+							}
+						}
+					}
+				}
+			}
+			TMap<int32, FVector> SimShellPosSum;
+			TMap<int32, int32> SimShellVertCount;
+			for (int32 v = 0; v < NumSimV; ++v)
+			{
+				if (PhysMesh.Vertices[v].ContainsNaN() || PhysMesh.Vertices[v].GetAbsMax() >= 1.0e5f) continue;
+				const int32 R = FindSimShell(v);
+				SimShellPosSum.FindOrAdd(R) += FVector(PhysMesh.Vertices[v]);
+				++SimShellVertCount.FindOrAdd(R);
+			}
+			TMap<int32, FVector> SimShellCent;
+			for (const auto& KV : SimShellPosSum) SimShellCent.Add(KV.Key, KV.Value / static_cast<double>(FMath::Max(SimShellVertCount.FindRef(KV.Key), 1)));
+			TMap<int32, double> SimShellFlux;
+			TMap<int32, double> SimShellArea;
+			for (int32 i = 0; i + 2 < PhysMesh.Indices.Num(); i += 3)
+			{
+				const uint32 i0 = PhysMesh.Indices[i], i1 = PhysMesh.Indices[i + 1], i2 = PhysMesh.Indices[i + 2];
+				if (i0 >= static_cast<uint32>(NumSimV) || i1 >= static_cast<uint32>(NumSimV) || i2 >= static_cast<uint32>(NumSimV)) continue;
+				const int32 R0 = FindSimShell(static_cast<int32>(i0));
+				if (R0 != FindSimShell(static_cast<int32>(i1)) || R0 != FindSimShell(static_cast<int32>(i2))) continue;
+				const FVector P0(PhysMesh.Vertices[i0]), P1(PhysMesh.Vertices[i1]), P2(PhysMesh.Vertices[i2]);
+				if (P0.ContainsNaN() || P1.ContainsNaN() || P2.ContainsNaN()) continue;
+				const FVector AreaN = FVector::CrossProduct(P2 - P0, P1 - P0);
+				if (const FVector* Cent = SimShellCent.Find(R0))
+				{
+					SimShellFlux.FindOrAdd(R0) += FVector::DotProduct((P0 + P1 + P2) / 3.0 - *Cent, AreaN);
+					SimShellArea.FindOrAdd(R0) += AreaN.Size();
+				}
+			}
+
+			for (int32 v = 0; v < NumSimV; ++v)
+			{
+				const FVector3f& Pv = PhysMesh.Vertices[v];
+				const FVector3f& Nv = OutSimNorms[v];
+				if (Pv.ContainsNaN() || Pv.GetAbsMax() >= 1.0e5f || Nv.IsNearlyZero()) continue;
+				const int32 ShellV = FindSimShell(v);
+				const double FluxV = SimShellFlux.FindRef(ShellV);
+				const double AreaV = SimShellArea.FindRef(ShellV);
+				const FIntVector C = QuantizeCell(Pv, PairCell);
+				int32 BestOuter = INDEX_NONE;
+				float BestD2 = 0.60f * 0.60f;
+				for (int32 dx = -1; dx <= 1; ++dx)
+				{
+					for (int32 dy = -1; dy <= 1; ++dy)
+					{
+						for (int32 dz = -1; dz <= 1; ++dz)
+						{
+							if (const TArray<int32>* Bucket = SimPairGrid.Find(C + FIntVector(dx, dy, dz)))
+							{
+								for (const int32 u : *Bucket)
+								{
+									if (u == v) continue;
+									const FVector3f& Pu = PhysMesh.Vertices[u];
+									const FVector3f& Nu = OutSimNorms[u];
+									if (Pu.ContainsNaN() || Nu.IsNearlyZero() || FVector3f::DotProduct(Nv, Nu) > -0.60f) continue;
+									const FVector3f Diff = Pu - Pv;
+									const float D2 = Diff.SizeSquared();
+									if (D2 < 0.012f * 0.012f || D2 >= BestD2) continue;
+									const float Along = FVector3f::DotProduct(Diff, -Nv);
+									if (Along < 0.012f || Along > 0.60f) continue;
+									const int32 ShellU = FindSimShell(u);
+									const double FluxU = SimShellFlux.FindRef(ShellU);
+									const double AreaU = SimShellArea.FindRef(ShellU);
+									if (ShellV != ShellU && FMath::Abs(FluxU - FluxV) > 0.25 * (AreaU + AreaV))
+									{
+										if (FluxV >= FluxU) continue;
+									}
+									else
+									{
+										const FVector3f MidPt = 0.5f * (Pv + Pu);
+										const FVector3f Out3D = MidPt - SimCentroid;
+										const FVector3f OutHoriz = Out3D - CharUpF * FVector3f::DotProduct(Out3D, CharUpF);
+										const FVector3f OutwardDir = (OutHoriz.SizeSquared() >= 1.0f) ? OutHoriz.GetSafeNormal() : Out3D.GetSafeNormal();
+										if (OutwardDir.IsNearlyZero()) continue;
+										if (FVector3f::DotProduct(Nv, OutwardDir) >= FVector3f::DotProduct(Nu, OutwardDir)) continue;
+									}
+									BestD2 = D2;
+									BestOuter = u;
+								}
+							}
+						}
+					}
+				}
+				if (BestOuter != INDEX_NONE)
+				{
+					OutInnerFlag[v] = true;
+					if (OutPairedOuterVert)
+					{
+						(*OutPairedOuterVert)[v] = BestOuter;
+					}
+				}
+			}
+		}
+
 		static uint64 MakeEdgeKey(int32 A, int32 B)
 		{
 			const uint32 Lo = static_cast<uint32>(FMath::Min(A, B));
@@ -1094,189 +1291,23 @@ namespace ADO_NS
 
 			// 1B. Audit double-wall kinematic/dynamic pin desync + identify inner-wall verts for self-fold filtering
 			//     using connected smooth-shell Gauss divergence flux (multi-tube pants/sleeves safe!).
-			TArray<FVector3f> SimNorms = PhysMesh.Normals;
-			if (SimNorms.Num() != NumSimV)
-			{
-				SimNorms.Init(FVector3f::ZeroVector, NumSimV);
-				for (int32 i = 0; i + 2 < PhysMesh.Indices.Num(); i += 3)
-				{
-					const uint32 i0 = PhysMesh.Indices[i], i1 = PhysMesh.Indices[i + 1], i2 = PhysMesh.Indices[i + 2];
-					if (i0 >= static_cast<uint32>(NumSimV) || i1 >= static_cast<uint32>(NumSimV) || i2 >= static_cast<uint32>(NumSimV)) continue;
-					const FVector3f Cross = FVector3f::CrossProduct(PhysMesh.Vertices[i2] - PhysMesh.Vertices[i0], PhysMesh.Vertices[i1] - PhysMesh.Vertices[i0]);
-					if (!Cross.ContainsNaN()) { SimNorms[i0] += Cross; SimNorms[i1] += Cross; SimNorms[i2] += Cross; }
-				}
-				for (FVector3f& N : SimNorms) N.Normalize();
-			}
-
-			TMap<FIntVector, TArray<int32>> SimPairGrid;
-			constexpr float PairCell = 0.65f;
-			FVector3f SimCentroid = FVector3f::ZeroVector;
-			int32 SimValidVerts = 0;
-			for (int32 v = 0; v < NumSimV; ++v)
-			{
-				const FVector3f& P = PhysMesh.Vertices[v];
-				if (!P.ContainsNaN() && P.GetAbsMax() < 1.0e5f)
-				{
-					SimPairGrid.FindOrAdd(QuantizeCell(P, PairCell)).Add(v);
-					SimCentroid += P;
-					++SimValidVerts;
-				}
-			}
-			if (SimValidVerts > 0) SimCentroid /= static_cast<float>(SimValidVerts);
-			const FVector3f CharUpF(CharUp);
-
-			TArray<int32> SimShellParent;
-			SimShellParent.SetNumUninitialized(NumSimV);
-			for (int32 v = 0; v < NumSimV; ++v) SimShellParent[v] = v;
-			auto FindSimShell = [&](int32 x) -> int32
-			{
-				while (SimShellParent[x] != x) { SimShellParent[x] = SimShellParent[SimShellParent[x]]; x = SimShellParent[x]; }
-				return x;
-			};
-			auto UnionSimShell = [&](int32 a, int32 b)
-			{
-				const int32 ra = FindSimShell(a), rb = FindSimShell(b);
-				if (ra != rb) SimShellParent[rb] = ra;
-			};
-			for (int32 i = 0; i + 2 < PhysMesh.Indices.Num(); i += 3)
-			{
-				const uint32 i0 = PhysMesh.Indices[i], i1 = PhysMesh.Indices[i + 1], i2 = PhysMesh.Indices[i + 2];
-				if (i0 >= static_cast<uint32>(NumSimV) || i1 >= static_cast<uint32>(NumSimV) || i2 >= static_cast<uint32>(NumSimV)) continue;
-				const int32 Vs[3] = { static_cast<int32>(i0), static_cast<int32>(i1), static_cast<int32>(i2) };
-				for (int32 e = 0; e < 3; ++e)
-				{
-					const int32 va = Vs[e], vb = Vs[(e + 1) % 3];
-					if (!SimNorms[va].IsNearlyZero() && !SimNorms[vb].IsNearlyZero() && FVector3f::DotProduct(SimNorms[va], SimNorms[vb]) > 0.25f)
-					{
-						UnionSimShell(va, vb);
-					}
-				}
-			}
-			// Merge UV-seam split vertices on the same shell (coincident <= 0.05 mm with agreeing normals)
-			constexpr float SimSeamWeldTolSq = 0.005f * 0.005f;
-			for (int32 v = 0; v < NumSimV; ++v)
-			{
-				const FVector3f& Pv = PhysMesh.Vertices[v];
-				const FVector3f& Nv = SimNorms[v];
-				if (Pv.ContainsNaN() || Nv.IsNearlyZero()) continue;
-				const FIntVector C = QuantizeCell(Pv, PairCell);
-				for (int32 dx = -1; dx <= 1; ++dx)
-				{
-					for (int32 dy = -1; dy <= 1; ++dy)
-					{
-						for (int32 dz = -1; dz <= 1; ++dz)
-						{
-							if (const TArray<int32>* Bucket = SimPairGrid.Find(C + FIntVector(dx, dy, dz)))
-							{
-								for (const int32 u : *Bucket)
-								{
-									if (u <= v) continue;
-									if (FVector3f::DistSquared(Pv, PhysMesh.Vertices[u]) <= SimSeamWeldTolSq &&
-										!SimNorms[u].IsNearlyZero() &&
-										FVector3f::DotProduct(Nv, SimNorms[u]) > 0.25f)
-									{
-										UnionSimShell(v, u);
-									}
-								}
-							}
-						}
-					}
-				}
-			}
-			TMap<int32, FVector> SimShellPosSum;
-			TMap<int32, int32> SimShellVertCount;
-			for (int32 v = 0; v < NumSimV; ++v)
-			{
-				if (PhysMesh.Vertices[v].ContainsNaN()) continue;
-				const int32 R = FindSimShell(v);
-				SimShellPosSum.FindOrAdd(R) += FVector(PhysMesh.Vertices[v]);
-				++SimShellVertCount.FindOrAdd(R);
-			}
-			TMap<int32, FVector> SimShellCent;
-			for (const auto& KV : SimShellPosSum) SimShellCent.Add(KV.Key, KV.Value / static_cast<double>(FMath::Max(SimShellVertCount.FindRef(KV.Key), 1)));
-			TMap<int32, double> SimShellFlux;
-			TMap<int32, double> SimShellArea;
-			for (int32 i = 0; i + 2 < PhysMesh.Indices.Num(); i += 3)
-			{
-				const uint32 i0 = PhysMesh.Indices[i], i1 = PhysMesh.Indices[i + 1], i2 = PhysMesh.Indices[i + 2];
-				if (i0 >= static_cast<uint32>(NumSimV) || i1 >= static_cast<uint32>(NumSimV) || i2 >= static_cast<uint32>(NumSimV)) continue;
-				const int32 R0 = FindSimShell(static_cast<int32>(i0));
-				if (R0 != FindSimShell(static_cast<int32>(i1)) || R0 != FindSimShell(static_cast<int32>(i2))) continue;
-				const FVector P0(PhysMesh.Vertices[i0]), P1(PhysMesh.Vertices[i1]), P2(PhysMesh.Vertices[i2]);
-				if (P0.ContainsNaN() || P1.ContainsNaN() || P2.ContainsNaN()) continue;
-				const FVector AreaN = FVector::CrossProduct(P2 - P0, P1 - P0);
-				if (const FVector* Cent = SimShellCent.Find(R0))
-				{
-					SimShellFlux.FindOrAdd(R0) += FVector::DotProduct((P0 + P1 + P2) / 3.0 - *Cent, AreaN);
-					SimShellArea.FindOrAdd(R0) += AreaN.Size();
-				}
-			}
-
+			TArray<FVector3f> SimNorms;
 			TArray<bool> AssetInnerFlag;
-			AssetInnerFlag.Init(false, NumSimV);
+			TArray<int32> PairedOuterVert;
+			ComputeSimPhysMeshNormalsAndInnerFlags(PhysMesh, FVector3f(CharUp), SimNorms, AssetInnerFlag, &PairedOuterVert);
+
 			int32 AssetPairedCount = 0;
 			int32 AssetDesyncCount = 0;
 			for (int32 v = 0; v < NumSimV; ++v)
 			{
-				const FVector3f& Pv = PhysMesh.Vertices[v];
-				const FVector3f& Nv = SimNorms[v];
-				if (Pv.ContainsNaN() || Nv.IsNearlyZero()) continue;
-				const int32 ShellV = FindSimShell(v);
-				const double FluxV = SimShellFlux.FindRef(ShellV);
-				const double AreaV = SimShellArea.FindRef(ShellV);
-				const FIntVector C = QuantizeCell(Pv, PairCell);
-				int32 BestOuter = INDEX_NONE;
-				float BestD2 = 0.60f * 0.60f;
-				for (int32 dx = -1; dx <= 1; ++dx)
-				{
-					for (int32 dy = -1; dy <= 1; ++dy)
-					{
-						for (int32 dz = -1; dz <= 1; ++dz)
-						{
-							if (const TArray<int32>* Bucket = SimPairGrid.Find(C + FIntVector(dx, dy, dz)))
-							{
-								for (const int32 u : *Bucket)
-								{
-									if (u == v) continue;
-									const FVector3f& Pu = PhysMesh.Vertices[u];
-									const FVector3f& Nu = SimNorms[u];
-									if (Pu.ContainsNaN() || Nu.IsNearlyZero() || FVector3f::DotProduct(Nv, Nu) > -0.60f) continue;
-									const FVector3f Diff = Pu - Pv;
-									const float D2 = Diff.SizeSquared();
-									if (D2 < 0.012f * 0.012f || D2 >= BestD2) continue;
-									const float Along = FVector3f::DotProduct(Diff, -Nv);
-									if (Along < 0.012f || Along > 0.60f) continue;
-									const int32 ShellU = FindSimShell(u);
-									const double FluxU = SimShellFlux.FindRef(ShellU);
-									const double AreaU = SimShellArea.FindRef(ShellU);
-									if (ShellV != ShellU && FMath::Abs(FluxU - FluxV) > 0.25 * (AreaU + AreaV))
-									{
-										if (FluxV >= FluxU) continue;
-									}
-									else
-									{
-										const FVector3f MidPt = 0.5f * (Pv + Pu);
-										const FVector3f Out3D = MidPt - SimCentroid;
-										const FVector3f OutHoriz = Out3D - CharUpF * FVector3f::DotProduct(Out3D, CharUpF);
-										const FVector3f OutwardDir = (OutHoriz.SizeSquared() >= 1.0f) ? OutHoriz.GetSafeNormal() : Out3D.GetSafeNormal();
-										if (OutwardDir.IsNearlyZero()) continue;
-										if (FVector3f::DotProduct(Nv, OutwardDir) >= FVector3f::DotProduct(Nu, OutwardDir)) continue;
-									}
-									BestD2 = D2;
-									BestOuter = u;
-								}
-							}
-						}
-					}
-				}
+				const int32 BestOuter = PairedOuterVert[v];
 				if (BestOuter != INDEX_NONE)
 				{
-					AssetInnerFlag[v] = true;
 					++AssetPairedCount;
 					if (IsKinematic[v] != IsKinematic[BestOuter])
 					{
 						++AssetDesyncCount;
-						PinTetherDots.Add({ FVector(Pv), FColor(255, 50, 50, 255), 2 });
+						PinTetherDots.Add({ FVector(PhysMesh.Vertices[v]), FColor(255, 50, 50, 255), 2 });
 					}
 				}
 			}
@@ -1688,11 +1719,42 @@ namespace ADO_NS
 										// 1) Require clothing-enabled render sections (Sec.HasClothingData()) whenever present
 										//    so rigid body/armor/hair sections on multi-section characters never pollute slip.
 										// 2) When Sec.ClothMappingDataLODs is populated, evaluate exact FMeshToMeshVertData
-										//    barycentric mapping against CombinedIsDynamic & CombinedIsInnerWall.
-										// 3) Otherwise (coarse sim proxy / unbound test asset), match rest render vertices
-										//    against exact closest sim TRIANGLES (3D barycentric interpolation + same-hemisphere
-										//    normal) so coarse 4-5 cm sim proxies match cleanly while rigid armor, kinematic
-										//    collars, and double-wall inner linings are accurately excluded!
+										//    barycentric mapping against the EXACT cloth LOD referenced by Sec.ClothingData.AssetLodIndex
+										//    (matching ClothLiveData.ActiveLOD even when Config.ActiveLOD differs!).
+										// 3) Otherwise (coarse sim proxy / unbound test asset), match rest render vertices against
+										//    closest sim TRIANGLES from the cloth LOD matching ClothLiveData.ActiveLOD, using a
+										//    geometry-scaled normal-loft cone (handling padded/thick/inset-proxy garments while
+										//    still excluding off-edge rigid armor, kinematic collars, and back-facing inner linings!).
+										struct FLodSimClassification
+										{
+											const TArray<FVector3f>* RestPos = nullptr;
+											TArray<bool> IsDynamic;
+											TArray<bool> IsInnerWall;
+										};
+										TMap<uint64, FLodSimClassification> MismatchedLodSimCache;
+										const FVector3f CharUpF32(CharUp);
+										auto GetOrBuildLodSimClassification = [&](int32 InRawAssetIdx, const UClothingAssetCommon* InAsset, int32 InClothLodIdx) -> const FLodSimClassification*
+										{
+											if (!InAsset || !InAsset->LodData.IsValidIndex(InClothLodIdx)) return nullptr;
+											const uint64 Key = (static_cast<uint64>(static_cast<uint32>(InRawAssetIdx)) << 32) | static_cast<uint32>(InClothLodIdx);
+											if (const FLodSimClassification* Existing = MismatchedLodSimCache.Find(Key)) return Existing;
+											const FClothPhysicalMeshData& LodPhys = InAsset->LodData[InClothLodIdx].PhysicalMeshData;
+											const int32 NumLodV = LodPhys.Vertices.Num();
+											if (NumLodV < 3) return nullptr;
+											FLodSimClassification Built;
+											Built.RestPos = &LodPhys.Vertices;
+											Built.IsDynamic.Init(false, NumLodV);
+											const FPointWeightMap* LodMaxDist = LodPhys.FindWeightMap(EWeightMapTargetCommon::MaxDistance);
+											for (int32 lv = 0; lv < NumLodV; ++lv)
+											{
+												const float MD = (LodMaxDist && LodMaxDist->Num() == NumLodV && FMath::IsFinite((*LodMaxDist)[lv])) ? (*LodMaxDist)[lv] : 0.0f;
+												Built.IsDynamic[lv] = (MD >= FClothTetherData::KinematicDistanceThreshold);
+											}
+											TArray<FVector3f> TmpNorms;
+											ComputeSimPhysMeshNormalsAndInnerFlags(LodPhys, CharUpF32, TmpNorms, Built.IsInnerWall, nullptr);
+											return &MismatchedLodSimCache.Add(Key, MoveTemp(Built));
+										};
+
 										const bool bCanReadN = IsStaticMeshTangentsCPUAccessible(ClothSMVB, NumCV);
 										TBitArray<> ClothRenderVertMask;
 										TBitArray<> ExactMappingKnownMask;
@@ -1713,14 +1775,37 @@ namespace ADO_NS
 												const uint32 EndV = FMath::Min(StartV + Sec.NumVertices, NumCV);
 												for (uint32 v = StartV; v < EndV; ++v) ClothRenderVertMask[v] = true;
 
-												if (const FCombinedAssetRange* Range = RawAssetToCombinedRange.Find(Sec.CorrespondClothAssetIndex))
+												const int32 RawSecAssetIdx = static_cast<int32>(Sec.CorrespondClothAssetIndex);
+												const FCombinedAssetRange* Range = RawAssetToCombinedRange.Find(RawSecAssetIdx);
+												const UClothingAssetCommon* SecAsset = MeshClothes.IsValidIndex(RawSecAssetIdx)
+													? Cast<UClothingAssetCommon>(MeshClothes[RawSecAssetIdx].Get())
+													: nullptr;
+
+												if (Sec.ClothingData.IsValid() && Sec.ClothMappingDataLODs.Num() > 0)
 												{
-													const int32 BaseSV = Range->BaseV;
-													const int32 AssetNumSV = Range->NumV;
-													if (Sec.ClothingData.IsValid() &&
-														Sec.ClothingData.AssetLodIndex == Range->ClothLodIdx &&
-														Sec.ClothMappingDataLODs.Num() > 0 &&
-														AssetNumSV >= 3)
+													const TArray<FVector3f>* SrcRestPos = nullptr;
+													const TArray<bool>* SrcIsDyn = nullptr;
+													const TArray<bool>* SrcIsInner = nullptr;
+													int32 BaseSV = 0;
+													int32 AssetNumSV = 0;
+													if (Range && Sec.ClothingData.AssetLodIndex == Range->ClothLodIdx && Range->NumV >= 3)
+													{
+														SrcRestPos = &CombinedRestPos;
+														SrcIsDyn = &CombinedIsDynamic;
+														SrcIsInner = &CombinedIsInnerWall;
+														BaseSV = Range->BaseV;
+														AssetNumSV = Range->NumV;
+													}
+													else if (const FLodSimClassification* LodClass = GetOrBuildLodSimClassification(RawSecAssetIdx, SecAsset, Sec.ClothingData.AssetLodIndex))
+													{
+														SrcRestPos = LodClass->RestPos;
+														SrcIsDyn = &LodClass->IsDynamic;
+														SrcIsInner = &LodClass->IsInnerWall;
+														BaseSV = 0;
+														AssetNumSV = LodClass->RestPos->Num();
+													}
+
+													if (SrcRestPos && SrcIsDyn && SrcIsInner && AssetNumSV >= 3)
 													{
 														const TArray<FMeshToMeshVertData>& Mapping = Sec.ClothMappingDataLODs[0];
 														const uint32 NumMapEntries = static_cast<uint32>(Mapping.Num());
@@ -1760,29 +1845,29 @@ namespace ADO_NS
 																	const int32 I2 = static_cast<int32>(Entry.SourceMeshVertIndices[2]);
 																	if (I0 < 0 || I0 >= AssetNumSV || I1 < 0 || I1 >= AssetNumSV || I2 < 0 || I2 >= AssetNumSV) continue;
 																	const int32 G0 = BaseSV + I0, G1 = BaseSV + I1, G2 = BaseSV + I2;
-																	if (!CombinedIsDynamic.IsValidIndex(G0) || !CombinedIsDynamic.IsValidIndex(G1) || !CombinedIsDynamic.IsValidIndex(G2)) continue;
+																	if (!SrcIsDyn->IsValidIndex(G0) || !SrcIsDyn->IsValidIndex(G1) || !SrcIsDyn->IsValidIndex(G2)) continue;
 																	const double Bx = FMath::Clamp(static_cast<double>(Entry.PositionBaryCoordsAndDist.X), 0.0, 1.0);
 																	const double By = FMath::Clamp(static_cast<double>(Entry.PositionBaryCoordsAndDist.Y), 0.0, 1.0);
 																	const double Bz = FMath::Clamp(static_cast<double>(Entry.PositionBaryCoordsAndDist.Z), 0.0, 1.0);
 																	const double BSum = Bx + By + Bz;
 																	if (BSum <= 1.0e-5) continue;
-																	const double TriDyn = (Bx * (CombinedIsDynamic[G0] ? 1.0 : 0.0) +
-																		By * (CombinedIsDynamic[G1] ? 1.0 : 0.0) +
-																		Bz * (CombinedIsDynamic[G2] ? 1.0 : 0.0)) / BSum;
+																	const double TriDyn = (Bx * ((*SrcIsDyn)[G0] ? 1.0 : 0.0) +
+																		By * ((*SrcIsDyn)[G1] ? 1.0 : 0.0) +
+																		Bz * ((*SrcIsDyn)[G2] ? 1.0 : 0.0)) / BSum;
 																	// UE 5.9 ClothingMeshUtils.cpp:1182 & SkeletalRenderCPUSkin.cpp:991:
 																	// SimBlend encodes smooth transition factor (1 - StaticAlpha); Min avoids double-squaring TriDyn.
 																	const double SimBlend = FMath::Clamp(1.0 - static_cast<double>(Entry.SourceMeshVertIndices[3]) / 65535.0, 0.0, 1.0);
 																	const double EffDyn = FMath::Min(TriDyn, SimBlend);
-																	double TriInner = (Bx * (CombinedIsInnerWall[G0] ? 1.0 : 0.0) +
-																		By * (CombinedIsInnerWall[G1] ? 1.0 : 0.0) +
-																		Bz * (CombinedIsInnerWall[G2] ? 1.0 : 0.0)) / BSum;
+																	double TriInner = (Bx * ((*SrcIsInner)[G0] ? 1.0 : 0.0) +
+																		By * ((*SrcIsInner)[G1] ? 1.0 : 0.0) +
+																		Bz * ((*SrcIsInner)[G2] ? 1.0 : 0.0)) / BSum;
 																	// Single-walled outer proxy sim driving double-walled render mesh: reject back-facing inner lining!
 																	if (!RestN.IsNearlyZero() &&
-																		CombinedRestPos.IsValidIndex(G0) && CombinedRestPos.IsValidIndex(G1) && CombinedRestPos.IsValidIndex(G2))
+																		SrcRestPos->IsValidIndex(G0) && SrcRestPos->IsValidIndex(G1) && SrcRestPos->IsValidIndex(G2))
 																	{
-																		const FVector3f& SP0 = CombinedRestPos[G0];
-																		const FVector3f& SP1 = CombinedRestPos[G1];
-																		const FVector3f& SP2 = CombinedRestPos[G2];
+																		const FVector3f& SP0 = (*SrcRestPos)[G0];
+																		const FVector3f& SP1 = (*SrcRestPos)[G1];
+																		const FVector3f& SP2 = (*SrcRestPos)[G2];
 																		if (!SP0.ContainsNaN() && !SP1.ContainsNaN() && !SP2.ContainsNaN())
 																		{
 																			const FVector3f SimFaceN = FVector3f::CrossProduct(SP2 - SP0, SP1 - SP0).GetSafeNormal();
@@ -1813,14 +1898,123 @@ namespace ADO_NS
 											}
 										}
 
-										const bool bHasSimTriData = (CombinedRestPos.Num() >= 3 &&
-											CombinedIndices.Num() >= 3 &&
-											CombinedIsDynamic.Num() == CombinedRestPos.Num() &&
-											CombinedIsInnerWall.Num() == CombinedRestPos.Num());
+										// Select sim geometry matching ClothLiveData.ActiveLOD for SimTriGrid fallback
+										// (reuses Combined* directly whenever every asset's bound cloth LOD matches Combined*!).
+										// UE 5.9 ClothingAsset.cpp:718-724,827: when Asset->LodMap is non-empty, entries of INDEX_NONE
+										// or render LODs beyond LodMap.Num()-1 mean cloth is deliberately disabled at that distance LOD.
+										auto ResolveRenderClothLod = [](const UClothingAssetCommon* InAsset, int32 InMeshLod) -> int32
+										{
+											if (!InAsset || InAsset->LodData.Num() == 0) return INDEX_NONE;
+											if (InAsset->LodMap.Num() > 0)
+											{
+												if (InAsset->LodMap.IsValidIndex(InMeshLod))
+												{
+													const int32 Mapped = InAsset->LodMap[InMeshLod];
+													return InAsset->LodData.IsValidIndex(Mapped) ? Mapped : INDEX_NONE;
+												}
+												return INDEX_NONE;
+											}
+											return FMath::Clamp(InMeshLod, 0, InAsset->LodData.Num() - 1);
+										};
+
+										const TArray<FVector3f>* GridSimRestPtr = &CombinedRestPos;
+										const TArray<uint32>* GridSimIdxPtr = &CombinedIndices;
+										const TArray<bool>* GridSimDynPtr = &CombinedIsDynamic;
+										const TArray<bool>* GridSimInnerPtr = &CombinedIsInnerWall;
+										TArray<FVector3f> RenderLodSimRestPos;
+										TArray<uint32> RenderLodSimIndices;
+										TArray<bool> RenderLodSimIsDynamic;
+										TArray<bool> RenderLodSimIsInnerWall;
+										if (CommonAssets.Num() > 0)
+										{
+											bool bAnyAssetDiffers = false;
+											for (const TPair<int32, UClothingAssetCommon*>& AP : CommonAssets)
+											{
+												const int32 RenderClothLodIdx = ResolveRenderClothLod(AP.Value, ClothLiveData.ActiveLOD);
+												const FCombinedAssetRange* Range = RawAssetToCombinedRange.Find(AP.Key);
+												if (!Range || Range->ClothLodIdx != RenderClothLodIdx) { bAnyAssetDiffers = true; break; }
+											}
+											if (bAnyAssetDiffers)
+											{
+												for (const TPair<int32, UClothingAssetCommon*>& AP : CommonAssets)
+												{
+													const UClothingAssetCommon* Asset = AP.Value;
+													const int32 RenderClothLodIdx = ResolveRenderClothLod(Asset, ClothLiveData.ActiveLOD);
+													if (RenderClothLodIdx == INDEX_NONE || !Asset->LodData.IsValidIndex(RenderClothLodIdx)) continue;
+													const FClothPhysicalMeshData& LodPhys = Asset->LodData[RenderClothLodIdx].PhysicalMeshData;
+													const int32 NumLodV = LodPhys.Vertices.Num();
+													if (NumLodV < 3 || LodPhys.Indices.Num() < 3) continue;
+													const FCombinedAssetRange* Range = RawAssetToCombinedRange.Find(AP.Key);
+													const int32 BaseOut = RenderLodSimRestPos.Num();
+													if (Range && Range->ClothLodIdx == RenderClothLodIdx && Range->NumV == NumLodV)
+													{
+														for (int32 v = 0; v < NumLodV; ++v)
+														{
+															RenderLodSimRestPos.Add(CombinedRestPos[Range->BaseV + v]);
+															RenderLodSimIsDynamic.Add(CombinedIsDynamic[Range->BaseV + v]);
+															RenderLodSimIsInnerWall.Add(CombinedIsInnerWall[Range->BaseV + v]);
+														}
+													}
+													else if (const FLodSimClassification* LodClass = GetOrBuildLodSimClassification(AP.Key, Asset, RenderClothLodIdx))
+													{
+														for (int32 v = 0; v < NumLodV; ++v)
+														{
+															RenderLodSimRestPos.Add((*LodClass->RestPos)[v]);
+															RenderLodSimIsDynamic.Add(LodClass->IsDynamic[v]);
+															RenderLodSimIsInnerWall.Add(LodClass->IsInnerWall[v]);
+														}
+													}
+													else continue;
+													for (int32 ti = 0; ti + 2 < LodPhys.Indices.Num(); ti += 3)
+													{
+														const uint32 i0 = LodPhys.Indices[ti], i1 = LodPhys.Indices[ti + 1], i2 = LodPhys.Indices[ti + 2];
+														if (i0 < static_cast<uint32>(NumLodV) && i1 < static_cast<uint32>(NumLodV) && i2 < static_cast<uint32>(NumLodV))
+														{
+															RenderLodSimIndices.Add(static_cast<uint32>(BaseOut) + i0);
+															RenderLodSimIndices.Add(static_cast<uint32>(BaseOut) + i1);
+															RenderLodSimIndices.Add(static_cast<uint32>(BaseOut) + i2);
+														}
+													}
+												}
+												// Unconditionally bind RenderLodSim* when LODs differ so a cloth-disabled distance LOD
+												// cleanly yields bHasSimTriData = false instead of falling back to LOD 0 Combined*!
+												GridSimRestPtr = &RenderLodSimRestPos;
+												GridSimIdxPtr = &RenderLodSimIndices;
+												GridSimDynPtr = &RenderLodSimIsDynamic;
+												GridSimInnerPtr = &RenderLodSimIsInnerWall;
+											}
+										}
+
+										const TArray<FVector3f>& GridSimRest = *GridSimRestPtr;
+										const TArray<uint32>& GridSimIdx = *GridSimIdxPtr;
+										const TArray<bool>& GridSimDyn = *GridSimDynPtr;
+										const TArray<bool>& GridSimInner = *GridSimInnerPtr;
+										const bool bHasSimTriData = (GridSimRest.Num() >= 3 &&
+											GridSimIdx.Num() >= 3 &&
+											GridSimDyn.Num() == GridSimRest.Num() &&
+											GridSimInner.Num() == GridSimRest.Num());
 
 										if (bHasClothRenderSections || bHasSimTriData)
 										{
-											constexpr float SimTriCell = 4.0f;
+											FBox SimRestBounds(ForceInit);
+											if (bHasSimTriData)
+											{
+												for (const FVector3f& SP : GridSimRest)
+												{
+													if (!SP.ContainsNaN() && SP.GetAbsMax() < 1.0e5f) SimRestBounds += FVector(SP);
+												}
+											}
+											// Derive outward normal loft envelope from actual sim mesh span (5..8 cm covers padded/thick/inset-proxy
+											// outer garments along +FaceN while rejecting off-edge rigid armor via tighter tangential margin!).
+											const double SimSpanCm = SimRestBounds.IsValid ? FMath::Max(SimRestBounds.GetSize().GetMax(), 10.0) : 50.0;
+											const double MaxNormalLoftCm = FMath::Clamp(0.10 * SimSpanCm, 5.0, 8.0);
+											const double MaxInsetCm = 2.5;
+											const double BaseTangentialMarginCm = bHasClothRenderSections ? 3.0 : 2.0;
+											const double MaxConeTanCm = BaseTangentialMarginCm + 0.5 * MaxNormalLoftCm;
+											const double MaxSearchDistCm = FMath::Sqrt(MaxNormalLoftCm * MaxNormalLoftCm + MaxConeTanCm * MaxConeTanCm);
+											const double MaxSearchDistSq = MaxSearchDistCm * MaxSearchDistCm;
+											const float SimTriCell = static_cast<float>(MaxSearchDistCm);
+
 											struct FSimRestTri
 											{
 												FVector A, B, C;
@@ -1831,13 +2025,13 @@ namespace ADO_NS
 											TMap<FIntVector, TArray<int32>> SimTriGrid;
 											if (bHasSimTriData)
 											{
-												const int32 NumSimVerts = CombinedRestPos.Num();
-												SimTris.Reserve(CombinedIndices.Num() / 3);
-												for (int32 ti = 0; ti + 2 < CombinedIndices.Num(); ti += 3)
+												const int32 NumSimVerts = GridSimRest.Num();
+												SimTris.Reserve(GridSimIdx.Num() / 3);
+												for (int32 ti = 0; ti + 2 < GridSimIdx.Num(); ti += 3)
 												{
-													const uint32 i0 = CombinedIndices[ti], i1 = CombinedIndices[ti + 1], i2 = CombinedIndices[ti + 2];
+													const uint32 i0 = GridSimIdx[ti], i1 = GridSimIdx[ti + 1], i2 = GridSimIdx[ti + 2];
 													if (i0 >= static_cast<uint32>(NumSimVerts) || i1 >= static_cast<uint32>(NumSimVerts) || i2 >= static_cast<uint32>(NumSimVerts)) continue;
-													const FVector3f& P0 = CombinedRestPos[i0], &P1 = CombinedRestPos[i1], &P2 = CombinedRestPos[i2];
+													const FVector3f& P0 = GridSimRest[i0], &P1 = GridSimRest[i1], &P2 = GridSimRest[i2];
 													if (P0.ContainsNaN() || P1.ContainsNaN() || P2.ContainsNaN() ||
 														P0.GetAbsMax() >= 1.0e5f || P1.GetAbsMax() >= 1.0e5f || P2.GetAbsMax() >= 1.0e5f) continue;
 													const FVector3f FN = FVector3f::CrossProduct(P2 - P0, P1 - P0).GetSafeNormal();
@@ -1846,7 +2040,7 @@ namespace ADO_NS
 													const FVector3f BMax(FMath::Max3(P0.X, P1.X, P2.X), FMath::Max3(P0.Y, P1.Y, P2.Y), FMath::Max3(P0.Z, P1.Z, P2.Z));
 													const FIntVector CMin = QuantizeCell(BMin, SimTriCell);
 													const FIntVector CMax = QuantizeCell(BMax, SimTriCell);
-													const int32 MaxCellsPerAxis = 8;
+													const int32 MaxCellsPerAxis = 12;
 													const int32 X1 = FMath::Min(CMax.X, CMin.X + MaxCellsPerAxis);
 													const int32 Y1 = FMath::Min(CMax.Y, CMin.Y + MaxCellsPerAxis);
 													const int32 Z1 = FMath::Min(CMax.Z, CMin.Z + MaxCellsPerAxis);
@@ -1885,7 +2079,6 @@ namespace ADO_NS
 											};
 
 											const FMatrix ClothWorldToCS = ClothMat.Inverse();
-											const double MaxSimSurfDistSq = bHasClothRenderSections ? (2.5 * 2.5) : (2.0 * 2.0);
 											FallbackClothRest.SetNumUninitialized(NumCV);
 											FallbackClothLive.SetNumUninitialized(NumCV);
 											FallbackClothNorm.Init(FVector3f(0.0f, 1.0f, 0.0f), NumCV);
@@ -1916,10 +2109,10 @@ namespace ADO_NS
 													const FVector RestPd(RestP);
 													const FIntVector C = QuantizeCell(RestP, SimTriCell);
 													int32 BestAlignedTri = INDEX_NONE;
-													double BestAlignedD2 = MaxSimSurfDistSq;
+													double BestAlignedD2 = MaxSearchDistSq;
 													FVector BestAlignedClosest = FVector::ZeroVector;
 													int32 BestAnyTri = INDEX_NONE;
-													double BestAnyD2 = MaxSimSurfDistSq;
+													double BestAnyD2 = MaxSearchDistSq;
 													FVector BestAnyClosest = FVector::ZeroVector;
 													for (int32 dx = -1; dx <= 1; ++dx)
 													{
@@ -1937,8 +2130,21 @@ namespace ADO_NS
 																		// Reject back-facing inner lining against single-walled outer proxy sim!
 																		if (NormDot < -0.25f) continue;
 																		const FVector CP = FMath::ClosestPointOnTriangleToPoint(RestPd, Tri.A, Tri.B, Tri.C);
-																		const double D2 = FVector::DistSquared(RestPd, CP);
+																		const FVector Delta = RestPd - CP;
+																		const double D2 = Delta.SizeSquared();
 																		if (D2 >= BestAnyD2 && D2 >= BestAlignedD2) continue;
+																		if (!Tri.FaceN.IsNearlyZero())
+																		{
+																			const double NormalOff = FVector::DotProduct(Delta, FVector(Tri.FaceN));
+																			if (NormalOff < -MaxInsetCm || NormalOff > MaxNormalLoftCm) continue;
+																			const double TanSq = FMath::Max(0.0, D2 - NormalOff * NormalOff);
+																			const double MaxTan = BaseTangentialMarginCm + 0.5 * FMath::Max(NormalOff, 0.0);
+																			if (TanSq > MaxTan * MaxTan) continue;
+																		}
+																		else if (D2 > BaseTangentialMarginCm * BaseTangentialMarginCm)
+																		{
+																			continue;
+																		}
 																		if (D2 < BestAnyD2) { BestAnyD2 = D2; BestAnyTri = TriIdx; BestAnyClosest = CP; }
 																		if (NormDot > 0.0f && D2 < BestAlignedD2)
 																		{
@@ -1957,12 +2163,12 @@ namespace ADO_NS
 													const FVector& MClosest = (BestAlignedTri != INDEX_NONE) ? BestAlignedClosest : BestAnyClosest;
 													double W0 = 0.0, W1 = 0.0, W2 = 0.0;
 													EvalTriBary3D(MClosest, MTri.A, MTri.B, MTri.C, W0, W1, W2);
-													const double DynW = W0 * (CombinedIsDynamic[MTri.I0] ? 1.0 : 0.0) +
-														W1 * (CombinedIsDynamic[MTri.I1] ? 1.0 : 0.0) +
-														W2 * (CombinedIsDynamic[MTri.I2] ? 1.0 : 0.0);
-													const double InnerW = W0 * (CombinedIsInnerWall[MTri.I0] ? 1.0 : 0.0) +
-														W1 * (CombinedIsInnerWall[MTri.I1] ? 1.0 : 0.0) +
-														W2 * (CombinedIsInnerWall[MTri.I2] ? 1.0 : 0.0);
+													const double DynW = W0 * (GridSimDyn[MTri.I0] ? 1.0 : 0.0) +
+														W1 * (GridSimDyn[MTri.I1] ? 1.0 : 0.0) +
+														W2 * (GridSimDyn[MTri.I2] ? 1.0 : 0.0);
+													const double InnerW = W0 * (GridSimInner[MTri.I0] ? 1.0 : 0.0) +
+														W1 * (GridSimInner[MTri.I1] ? 1.0 : 0.0) +
+														W2 * (GridSimInner[MTri.I2] ? 1.0 : 0.0);
 													if (DynW < 0.5 || InnerW >= 0.5) continue;
 												}
 
