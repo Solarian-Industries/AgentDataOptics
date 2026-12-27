@@ -10,8 +10,10 @@
 #include "ADO/ADO_PngStrip.h"
 #include "ADO/ADO_RhiGuards.h"
 
+#include "Animation/AnimInstance.h"
 #include "Animation/MorphTarget.h"
 #include "Animation/Skeleton.h"
+#include "AnimationRuntime.h"
 #include "ClothCollisionSource.h"
 #include "ClothLODData.h"
 #include "ClothPhysicalMeshData.h"
@@ -2260,6 +2262,64 @@ namespace ADO_NS
 			}
 		}
 
+		const int32 TotalClothV = CombinedAnimPos.Num();
+		TBitArray<> EarlyLiveVertMask(false, TotalClothV);
+		TBitArray<> SettledLiveVertMask(false, TotalClothV);
+		bool bCapturedLiveEarly = false;
+		bool bCapturedLiveSettled = false;
+
+		auto RefreshComponentMorphCurvesWithoutAnimEval = [](USkeletalMeshComponent* Comp)
+		{
+			if (!IsValid(Comp)) return;
+			// Join any in-flight parallel animation evaluation task safely via public GetBoneSpaceTransformsView()
+			(void)Comp->GetBoneSpaceTransformsView();
+			if (Comp->GetNumComponentSpaceTransforms() == 0)
+			{
+				Comp->RefreshBoneTransforms(nullptr);
+			}
+			const USkeletalMesh* Mesh = Comp->GetSkeletalMeshAsset();
+			if (!IsValid(Mesh)) return;
+
+			Comp->ActiveMorphTargets.Reset();
+			Comp->MorphTargetWeights.SetNumZeroed(Mesh->GetMorphTargets().Num());
+
+			if (UAnimInstance* AnimInst = Comp->GetAnimInstance())
+			{
+				AnimInst->RefreshCurves(Comp);
+				PRAGMA_DISABLE_DEPRECATION_WARNINGS
+				for (UAnimInstance* LinkedInst : AsConst(*Comp).GetLinkedAnimInstances())
+				{
+					if (IsValid(LinkedInst)) LinkedInst->RefreshCurves(Comp);
+				}
+				PRAGMA_ENABLE_DEPRECATION_WARNINGS
+			}
+			else if (USkeletalMeshComponent* LeaderSMC = Cast<USkeletalMeshComponent>(Comp->LeaderPoseComponent.Get()); IsValid(LeaderSMC))
+			{
+				(void)LeaderSMC->GetBoneSpaceTransformsView();
+				if (UAnimInstance* LeaderAnim = LeaderSMC->GetAnimInstance())
+				{
+					LeaderAnim->RefreshCurves(Comp);
+				}
+				if (LeaderSMC->GetMorphTargetCurves().Num() > 0)
+				{
+					FAnimationRuntime::AppendActiveMorphTargets(Mesh, LeaderSMC->GetMorphTargetCurves(), Comp->ActiveMorphTargets, Comp->MorphTargetWeights);
+				}
+			}
+			if (UAnimInstance* PostInst = Comp->GetPostProcessInstance())
+			{
+				PostInst->RefreshCurves(Comp);
+			}
+			if (Comp->GetMorphTargetCurves().Num() > 0)
+			{
+				FAnimationRuntime::AppendActiveMorphTargets(Mesh, Comp->GetMorphTargetCurves(), Comp->ActiveMorphTargets, Comp->MorphTargetWeights);
+			}
+
+			Comp->RefreshFollowerComponents();
+			Comp->UpdateComponentToWorld();
+			Comp->FinalizeBoneTransform();
+			Comp->MarkRenderDynamicDataDirty();
+		};
+
 		// Optional Live 120 Hz Two-Phase Transient Simulation when BodySkel & ClothSkel are registered in a valid UWorld
 		UWorld* LiveWorld = ClothSkel ? ClothSkel->GetWorld() : (BodySkel ? BodySkel->GetWorld() : nullptr);
 		if (IsValid(LiveWorld) && IsValid(BodySkel) && IsValid(ClothSkel) &&
@@ -2313,32 +2373,35 @@ namespace ADO_NS
 			{
 				if (Config.bRestoreStateOnExit)
 				{
-					if (USkeletalMeshComponent* B = WeakBody.Get(); IsValid(B))
+					USkeletalMeshComponent* B = WeakBody.Get();
+					USkeletalMeshComponent* C = WeakCloth.Get();
+					if (IsValid(B))
 					{
 						if (bOverrideSingleMeshPA)
 						{
 							B->SetPhysicsAsset(WeakPrevSinglePA.Get(), false);
 						}
 						B->SetForcedLOD(PrevBodyForcedLod);
+						B->UpdateLODStatus();
 						B->ClearMorphTargets();
 						for (const auto& KV : SavedMorphCurves)
 						{
 							B->SetMorphTarget(KV.Key, KV.Value, false);
 						}
-						B->TickAnimation(0.0f, false);
-						B->RefreshBoneTransforms(nullptr);
-						B->RefreshFollowerComponents();
-						B->UpdateComponentToWorld();
-						B->FinalizeBoneTransform();
-						B->MarkRenderDynamicDataDirty();
+						RefreshComponentMorphCurvesWithoutAnimEval(B);
 					}
-					if (USkeletalMeshComponent* C = WeakCloth.Get(); IsValid(C))
+					if (IsValid(C))
 					{
-						if (UPhysicsAsset* AddedPA = WeakTempPA.Get(); IsValid(AddedPA) && WeakBody.IsValid())
+						if (UPhysicsAsset* AddedPA = WeakTempPA.Get(); IsValid(AddedPA) && IsValid(B))
 						{
-							C->RemoveClothCollisionSource(WeakBody.Get(), AddedPA);
+							C->RemoveClothCollisionSource(B, AddedPA);
 						}
 						C->SetForcedLOD(PrevClothForcedLod);
+						C->UpdateLODStatus();
+						if (C != B && IsValid(B) && C->LeaderPoseComponent.Get() == B)
+						{
+							RefreshComponentMorphCurvesWithoutAnimEval(C);
+						}
 						C->bSuppressNotifyEventDispatch = bPrevClothSuppress;
 						SetReflectedBoolProp(C, TEXT("bUpdateClothInEditor"), bPrevClothInEditor);
 						C->VisibilityBasedAnimTickOption = PrevClothVisTick;
@@ -2365,8 +2428,9 @@ namespace ADO_NS
 			const float SafeHz = FMath::Clamp(Config.SubstepHz, 30.0f, 240.0f);
 			const float SubDt = 1.0f / SafeHz;
 
-			auto ReadLiveClothPositionsInto = [&](TArray<FVector3f>& OutPos) -> bool
+			auto ReadLiveClothPositionsInto = [&](TArray<FVector3f>& OutPos, TBitArray<>& OutLiveMask) -> bool
 			{
+				OutLiveMask.Init(false, TotalClothV);
 				if (!WeakCloth.IsValid()) return false;
 				TMap<int32, FClothSimulData> SimMap;
 				FMatrix DummyL2W = FMatrix::Identity;
@@ -2382,9 +2446,11 @@ namespace ADO_NS
 					{
 						if (Sim->Positions[lv].ContainsNaN()) continue;
 						const FVector CompP = Sim->ComponentRelativeTransform.TransformPosition(FVector(Sim->Positions[lv]));
-						if (!CompP.ContainsNaN() && OutPos.IsValidIndex(Slice.BaseOutV + lv))
+						const int32 OutIdx = Slice.BaseOutV + lv;
+						if (!CompP.ContainsNaN() && OutPos.IsValidIndex(OutIdx) && OutLiveMask.IsValidIndex(OutIdx))
 						{
-							OutPos[Slice.BaseOutV + lv] = FVector3f(CompP);
+							OutPos[OutIdx] = FVector3f(CompP);
+							OutLiveMask[OutIdx] = true;
 							bCopiedAny = true;
 						}
 					}
@@ -2393,14 +2459,15 @@ namespace ADO_NS
 			};
 
 			// Warm up at Base state before snapping to Target state when an explicit morph transition was requested
+			// (apply morph weights directly without TickAnimation/EvaluateAnimation so an active AnimInstance neither overwrites MorphTargetCurves nor advances pose)
 			if (!Config.OptionalTargetMorphName.IsNone())
 			{
 				BodySkel->SetMorphTarget(Config.OptionalTargetMorphName, Config.BaseMorphWeight, false);
-				BodySkel->TickAnimation(0.0f, false);
-				BodySkel->RefreshBoneTransforms(nullptr);
-				BodySkel->RefreshFollowerComponents();
-				BodySkel->UpdateComponentToWorld();
-				BodySkel->FinalizeBoneTransform();
+				RefreshComponentMorphCurvesWithoutAnimEval(BodySkel);
+				if (ClothSkel != BodySkel && ClothSkel->LeaderPoseComponent.Get() == BodySkel)
+				{
+					RefreshComponentMorphCurvesWithoutAnimEval(ClothSkel);
+				}
 			}
 			if (!bHadSimInteractor || !Config.OptionalTargetMorphName.IsNone())
 			{
@@ -2422,11 +2489,11 @@ namespace ADO_NS
 				if (!Config.OptionalTargetMorphName.IsNone() && WeakBody.IsValid())
 				{
 					WeakBody->SetMorphTarget(Config.OptionalTargetMorphName, Config.TargetMorphWeight, false);
-					WeakBody->TickAnimation(0.0f, false);
-					WeakBody->RefreshBoneTransforms(nullptr);
-					WeakBody->RefreshFollowerComponents();
-					WeakBody->UpdateComponentToWorld();
-					WeakBody->FinalizeBoneTransform();
+					RefreshComponentMorphCurvesWithoutAnimEval(WeakBody.Get());
+					if (WeakCloth.IsValid() && WeakCloth.Get() != WeakBody.Get() && WeakCloth->LeaderPoseComponent.Get() == WeakBody.Get())
+					{
+						RefreshComponentMorphCurvesWithoutAnimEval(WeakCloth.Get());
+					}
 				}
 				if (bOverrideSingleMeshPA && WeakBody.IsValid())
 				{
@@ -2456,16 +2523,10 @@ namespace ADO_NS
 				}
 				if (MaxHorizonApexFwd <= -1.0e5) MaxHorizonApexFwd = MorphedApexFwd;
 
-				TArray<FVector3f> TempStepPos = CombinedAnimPos;
+				TArray<FVector3f> TempStepPos = EarlyClothPos;
+				TBitArray<> TempStepMask(false, TotalClothV);
 				for (int32 step = 1; step <= TotalSteps && WeakCloth.IsValid(); ++step)
 				{
-					if (WeakCloth->GetAnimInstance() != nullptr)
-					{
-						WeakCloth->TickAnimation(SubDt, false);
-						WeakCloth->RefreshBoneTransforms(nullptr);
-						WeakCloth->UpdateComponentToWorld();
-						WeakCloth->FinalizeBoneTransform();
-					}
 					WeakCloth->TickClothing(SubDt, WeakCloth->ClothTickFunction);
 					WeakCloth->WaitForExistingParallelClothSimulation_GameThread();
 
@@ -2473,17 +2534,26 @@ namespace ADO_NS
 					const bool bIsFinal = (step == TotalSteps);
 					if (bIsEarly || bIsFinal || (step % SampleStride == 0))
 					{
-						if (ReadLiveClothPositionsInto(TempStepPos))
+						if (ReadLiveClothPositionsInto(TempStepPos, TempStepMask))
 						{
-							Report.bRanLiveTransientSimulation = true;
-							if (bIsEarly) EarlyClothPos = TempStepPos;
-							if (bIsFinal) SettledClothPos = TempStepPos;
+							if (bIsEarly)
+							{
+								EarlyClothPos = TempStepPos;
+								EarlyLiveVertMask = TempStepMask;
+								bCapturedLiveEarly = true;
+							}
+							if (bIsFinal)
+							{
+								SettledClothPos = TempStepPos;
+								SettledLiveVertMask = TempStepMask;
+								bCapturedLiveSettled = true;
+							}
 
 							double FrontPeak = -DBL_MAX;
 							int32 StepPokes = 0;
 							for (int32 v = 0; v < TempStepPos.Num(); ++v)
 							{
-								if (CombinedIsInner[v]) continue;
+								if (CombinedIsInner[v] || !TempStepMask[v]) continue;
 								const FVector P(TempStepPos[v]);
 								if (FVector::DistSquared(P, PeakExpansionCenter) <= 14.0 * 14.0)
 								{
@@ -2511,6 +2581,7 @@ namespace ADO_NS
 						}
 					}
 				}
+				Report.bRanLiveTransientSimulation = (bCapturedLiveEarly || bCapturedLiveSettled);
 			}
 		}
 
@@ -2525,7 +2596,6 @@ namespace ADO_NS
 		}
 
 		// Evaluate Early & Settled clearances + Volcano-Crater concave inversions over the expanding region
-		const int32 TotalClothV = CombinedAnimPos.Num();
 		TArray<float> EarlyClearanceMm;
 		TArray<float> SettledClearanceMm;
 		TBitArray<> SettledCraterMask(false, TotalClothV);
@@ -2549,121 +2619,296 @@ namespace ADO_NS
 		}
 
 		const double SafePokeFloorMm = -static_cast<double>(FMath::Max(Config.MaxAllowedPokeDepthMm, 0.1f));
-		if (Report.bRanLiveTransientSimulation)
+		for (int32 v = 0; v < TotalClothV; ++v)
 		{
-			for (int32 v = 0; v < TotalClothV; ++v)
+			if (CombinedIsInner[v]) continue;
+
+			const bool bEvalLiveEarlyV = bCapturedLiveEarly && EarlyLiveVertMask[v];
+			const bool bEvalLiveSettledV = bCapturedLiveSettled && SettledLiveVertMask[v];
+
+			FVector BaseCP = FVector::ZeroVector, BaseSN = FVector::UpVector;
+			double BaseClearCm = 0.0;
+			const bool bNearBase = (bEvalLiveEarlyV || bEvalLiveSettledV)
+				? BaseBodyGrid.QueryClosestSurfacePoint(BaseBody.Positions, BaseBody.Normals, FVector(CombinedAnimPos[v]), 14.0, BaseCP, BaseSN, BaseClearCm)
+				: false;
+
+			if (bEvalLiveEarlyV)
 			{
-				if (CombinedIsInner[v] || CombinedMaxDist[v] < 0.1f) continue;
-
-				// Check whether vertex sits near the expanding body region
-				FVector BaseCP, BaseSN;
-				double BaseClearCm = 0.0;
-				const bool bNearBase = BaseBodyGrid.QueryClosestSurfacePoint(BaseBody.Positions, BaseBody.Normals, FVector(CombinedAnimPos[v]), 14.0, BaseCP, BaseSN, BaseClearCm);
-
+				if (CombinedMaxDist[v] >= 0.1f)
+				{
+					FVector EarlyCP, EarlySN;
+					double EarlyClearCm = 0.0;
+					if (TargetBodyGrid.QueryClosestSurfacePoint(TargetBody.Positions, TargetBody.Normals, FVector(EarlyClothPos[v]), 10.0, EarlyCP, EarlySN, EarlyClearCm))
+					{
+						const bool bRegionExpanded = !bNearBase || (FVector::Dist(EarlyCP, BaseCP) >= 0.30);
+						if (bRegionExpanded)
+						{
+							EarlyClearanceMm[v] = static_cast<float>(EarlyClearCm * 10.0);
+							if (EarlyClearCm * 10.0 < SafePokeFloorMm)
+							{
+								++Report.EarlyTransientPokeVertexCount;
+								Report.EarlyWorstPokeDepthMm = FMath::Max(Report.EarlyWorstPokeDepthMm, static_cast<float>(-EarlyClearCm * 10.0));
+							}
+						}
+					}
+				}
+			}
+			else
+			{
 				FVector EarlyCP, EarlySN;
 				double EarlyClearCm = 0.0;
 				if (TargetBodyGrid.QueryClosestSurfacePoint(TargetBody.Positions, TargetBody.Normals, FVector(EarlyClothPos[v]), 10.0, EarlyCP, EarlySN, EarlyClearCm))
 				{
-					const bool bRegionExpanded = !bNearBase || (FVector::Dist(EarlyCP, BaseCP) >= 0.30);
-					if (bRegionExpanded)
+					EarlyClearanceMm[v] = static_cast<float>(EarlyClearCm * 10.0);
+				}
+			}
+
+			if (bEvalLiveSettledV)
+			{
+				if (CombinedMaxDist[v] >= 0.1f)
+				{
+					FVector SetCP, SetSN;
+					double SetClearCm = 0.0;
+					if (TargetBodyGrid.QueryClosestSurfacePoint(TargetBody.Positions, TargetBody.Normals, FVector(SettledClothPos[v]), 10.0, SetCP, SetSN, SetClearCm))
 					{
-						EarlyClearanceMm[v] = static_cast<float>(EarlyClearCm * 10.0);
-						if (EarlyClearCm * 10.0 < SafePokeFloorMm)
+						const bool bRegionExpanded = !bNearBase || (FVector::Dist(SetCP, BaseCP) >= 0.30);
+						if (bRegionExpanded)
 						{
-							++Report.EarlyTransientPokeVertexCount;
-							Report.EarlyWorstPokeDepthMm = FMath::Max(Report.EarlyWorstPokeDepthMm, static_cast<float>(-EarlyClearCm * 10.0));
+							SettledClearanceMm[v] = static_cast<float>(SetClearCm * 10.0);
+							if (SetClearCm * 10.0 < SafePokeFloorMm)
+							{
+								++Report.SettledPokeVertexCount;
+								Report.SettledWorstPokeDepthMm = FMath::Max(Report.SettledWorstPokeDepthMm, static_cast<float>(-SetClearCm * 10.0));
+							}
+
+							// Concave volcano-crater check: settled cloth vertex pushed inward relative to both expanded skin AND its 1-ring cloth neighbors
+							if (ClothAdj[v].Num() >= 3 && SetClearCm < -0.15)
+							{
+								FVector NeighborMean = FVector::ZeroVector;
+								int32 LiveNbCount = 0;
+								for (const int32 nb : ClothAdj[v])
+								{
+									if (SettledLiveVertMask.IsValidIndex(nb) && SettledLiveVertMask[nb])
+									{
+										NeighborMean += FVector(SettledClothPos[nb]);
+										++LiveNbCount;
+									}
+								}
+								if (LiveNbCount >= 3)
+								{
+									NeighborMean /= static_cast<double>(LiveNbCount);
+									const double ConcaveDipCm = FVector::DotProduct(NeighborMean - FVector(SettledClothPos[v]), SetSN);
+									if (ConcaveDipCm >= 0.25)
+									{
+										SettledCraterMask[v] = true;
+										++Report.SettledCraterInversionVertexCount;
+									}
+								}
+							}
 						}
 					}
 				}
-
+			}
+			else
+			{
 				FVector SetCP, SetSN;
 				double SetClearCm = 0.0;
 				if (TargetBodyGrid.QueryClosestSurfacePoint(TargetBody.Positions, TargetBody.Normals, FVector(SettledClothPos[v]), 10.0, SetCP, SetSN, SetClearCm))
 				{
-					const bool bRegionExpanded = !bNearBase || (FVector::Dist(SetCP, BaseCP) >= 0.30);
-					if (bRegionExpanded)
-					{
-						SettledClearanceMm[v] = static_cast<float>(SetClearCm * 10.0);
-						if (SetClearCm * 10.0 < SafePokeFloorMm)
-						{
-							++Report.SettledPokeVertexCount;
-							Report.SettledWorstPokeDepthMm = FMath::Max(Report.SettledWorstPokeDepthMm, static_cast<float>(-SetClearCm * 10.0));
-						}
-
-						// Concave volcano-crater check: settled cloth vertex pushed inward relative to both expanded skin AND its 1-ring cloth neighbors
-						if (ClothAdj[v].Num() >= 3 && SetClearCm < -0.15)
-						{
-							FVector NeighborMean = FVector::ZeroVector;
-							for (const int32 nb : ClothAdj[v]) NeighborMean += FVector(SettledClothPos[nb]);
-							NeighborMean /= static_cast<double>(ClothAdj[v].Num());
-							const double ConcaveDipCm = FVector::DotProduct(NeighborMean - FVector(SettledClothPos[v]), SetSN);
-							if (ConcaveDipCm >= 0.25)
-							{
-								SettledCraterMask[v] = true;
-								++Report.SettledCraterInversionVertexCount;
-							}
-						}
-					}
+					SettledClearanceMm[v] = static_cast<float>(SetClearCm * 10.0);
 				}
 			}
-
-			// Reverse direction check (TargetBody expanding vertices -> outer Cloth triangle faces) so sharp convex crowns
-			// (e.g. breast apex / papilla) poking through the interior of a coarse cloth triangle chord are never missed!
-			if (CombinedClothIndices.Num() >= 3 && TargetBody.Positions.Num() == BaseBody.Positions.Num())
-			{
-				auto AccumulateBodyChordPokes = [&](const TArray<FVector3f>& ClothPosBuf, int32& InOutPokeCount, float& InOutWorstPokeMm)
-				{
-					TArray<FVector3f> ClothNormBuf;
-					RecomputeSmoothNormals(ClothPosBuf, CombinedClothIndices, ClothNormBuf);
-					for (int32 cv = 0; cv < ClothNormBuf.Num(); ++cv)
-					{
-						if (FVector3f::DotProduct(ClothNormBuf[cv], CombinedOutNorm[cv]) < 0.0f) ClothNormBuf[cv] = -ClothNormBuf[cv];
-					}
-					FBodyTriSpatialGrid LiveClothGrid;
-					LiveClothGrid.Build(ClothPosBuf, ClothNormBuf, CombinedClothIndices);
-
-					const double PokeThreshMm = FMath::Max(static_cast<double>(Config.MaxAllowedPokeDepthMm), 0.1);
-					for (int32 bv = 0; bv < TargetBody.Positions.Num(); ++bv)
-					{
-						if (!TargetBody.ValidVertMask[bv]) continue;
-						const FVector PT(TargetBody.Positions[bv]);
-						const FVector PB(BaseBody.Positions[bv]);
-						if (PT.ContainsNaN() || PB.ContainsNaN() || FVector::DistSquared(PT, PB) < 0.30 * 0.30) continue;
-						FVector ClothCP, ClothSN;
-						double BodyOutsideClothCm = 0.0;
-						if (LiveClothGrid.QueryClosestSurfacePoint(ClothPosBuf, ClothNormBuf, PT, 6.0, ClothCP, ClothSN, BodyOutsideClothCm))
-						{
-							if (BodyOutsideClothCm * 10.0 > PokeThreshMm)
-							{
-								++InOutPokeCount;
-								InOutWorstPokeMm = FMath::Max(InOutWorstPokeMm, static_cast<float>(BodyOutsideClothCm * 10.0));
-							}
-						}
-					}
-				};
-				AccumulateBodyChordPokes(EarlyClothPos, Report.EarlyTransientPokeVertexCount, Report.EarlyWorstPokeDepthMm);
-				AccumulateBodyChordPokes(SettledClothPos, Report.SettledPokeVertexCount, Report.SettledWorstPokeDepthMm);
-			}
 		}
-		else
+
+		// Reverse direction check (TargetBody expanding vertices -> interior outer Cloth triangle faces) so sharp convex crowns
+		// (e.g. breast apex / papilla) poking through a coarse cloth triangle chord are caught while excluding intentional bare
+		// skin outside open necklines, V-necks, armholes, or hems!
+		if ((bCapturedLiveEarly || bCapturedLiveSettled) && CombinedClothIndices.Num() >= 3 && TargetBody.Positions.Num() == BaseBody.Positions.Num())
 		{
-			for (int32 v = 0; v < TotalClothV; ++v)
+			// 27-neighbor welded canonical vertex map on rest outer cloth vertices for open boundary edge extraction
+			TArray<int32> CanonOf;
+			CanonOf.Init(INDEX_NONE, TotalClothV);
 			{
-				if (CombinedIsInner[v]) continue;
-				FVector SetCP, SetSN;
-				double SetClearCm = 0.0;
-				if (TargetBodyGrid.QueryClosestSurfacePoint(TargetBody.Positions, TargetBody.Normals, FVector(SettledClothPos[v]), 10.0, SetCP, SetSN, SetClearCm))
+				constexpr float RimWeldCellCm = 0.10f; // 1.0 mm spatial hash cell
+				constexpr float RimWeldTolSq = 0.03f * 0.03f; // 0.3 mm UV/sewing-seam weld tolerance
+				TMap<FIntVector, TArray<int32>> WeldGrid;
+				auto QuantizeRim = [](const FVector3f& P, float Cell) -> FIntVector
 				{
-					EarlyClearanceMm[v] = static_cast<float>(SetClearCm * 10.0);
-					SettledClearanceMm[v] = EarlyClearanceMm[v];
+					return FIntVector(FMath::FloorToInt32(P.X / Cell), FMath::FloorToInt32(P.Y / Cell), FMath::FloorToInt32(P.Z / Cell));
+				};
+				for (int32 cv = 0; cv < TotalClothV; ++cv)
+				{
+					if (CombinedIsInner[cv] || CombinedAnimPos[cv].ContainsNaN()) continue;
+					const FVector3f& P = CombinedAnimPos[cv];
+					const FIntVector C = QuantizeRim(P, RimWeldCellCm);
+					int32 FoundCanon = INDEX_NONE;
+					for (int32 dx = -1; dx <= 1 && FoundCanon == INDEX_NONE; ++dx)
+					{
+						for (int32 dy = -1; dy <= 1 && FoundCanon == INDEX_NONE; ++dy)
+						{
+							for (int32 dz = -1; dz <= 1 && FoundCanon == INDEX_NONE; ++dz)
+							{
+								if (const TArray<int32>* Bkt = WeldGrid.Find(C + FIntVector(dx, dy, dz)))
+								{
+									for (const int32 cand : *Bkt)
+									{
+										if (FVector3f::DistSquared(P, CombinedAnimPos[cand]) <= RimWeldTolSq)
+										{
+											FoundCanon = cand;
+											break;
+										}
+									}
+								}
+							}
+						}
+					}
+					if (FoundCanon == INDEX_NONE)
+					{
+						FoundCanon = cv;
+						WeldGrid.FindOrAdd(C).Add(cv);
+					}
+					CanonOf[cv] = FoundCanon;
 				}
+			}
+
+			auto AccumulateBodyChordPokes = [&](const TArray<FVector3f>& ClothPosBuf, const TBitArray<>& LiveVertMask, int32& InOutPokeCount, float& InOutWorstPokeMm)
+			{
+				TArray<uint32> LiveClothIndices;
+				LiveClothIndices.Reserve(CombinedClothIndices.Num());
+				TMap<uint64, int32> EdgeTriCounts;
+				TMap<uint64, TPair<int32, int32>> RepEdgeVerts;
+				for (int32 i = 0; i + 2 < CombinedClothIndices.Num(); i += 3)
+				{
+					const int32 i0 = static_cast<int32>(CombinedClothIndices[i]);
+					const int32 i1 = static_cast<int32>(CombinedClothIndices[i + 1]);
+					const int32 i2 = static_cast<int32>(CombinedClothIndices[i + 2]);
+					if (!LiveVertMask.IsValidIndex(i0) || !LiveVertMask.IsValidIndex(i1) || !LiveVertMask.IsValidIndex(i2)) continue;
+					if (!LiveVertMask[i0] || !LiveVertMask[i1] || !LiveVertMask[i2]) continue;
+					LiveClothIndices.Add(static_cast<uint32>(i0));
+					LiveClothIndices.Add(static_cast<uint32>(i1));
+					LiveClothIndices.Add(static_cast<uint32>(i2));
+
+					const int32 c0 = CanonOf.IsValidIndex(i0) ? CanonOf[i0] : INDEX_NONE;
+					const int32 c1 = CanonOf.IsValidIndex(i1) ? CanonOf[i1] : INDEX_NONE;
+					const int32 c2 = CanonOf.IsValidIndex(i2) ? CanonOf[i2] : INDEX_NONE;
+					if (c0 == INDEX_NONE || c1 == INDEX_NONE || c2 == INDEX_NONE || c0 == c1 || c1 == c2 || c2 == c0) continue;
+					const int32 CanonPairs[3][2] = { { c0, c1 }, { c1, c2 }, { c2, c0 } };
+					const int32 RawPairs[3][2] = { { i0, i1 }, { i1, i2 }, { i2, i0 } };
+					for (int32 e = 0; e < 3; ++e)
+					{
+						const uint32 Lo = static_cast<uint32>(FMath::Min(CanonPairs[e][0], CanonPairs[e][1]));
+						const uint32 Hi = static_cast<uint32>(FMath::Max(CanonPairs[e][0], CanonPairs[e][1]));
+						const uint64 Key = (static_cast<uint64>(Lo) << 32) | static_cast<uint64>(Hi);
+						++EdgeTriCounts.FindOrAdd(Key);
+						if (!RepEdgeVerts.Contains(Key))
+						{
+							RepEdgeVerts.Add(Key, TPair<int32, int32>(RawPairs[e][0], RawPairs[e][1]));
+						}
+					}
+				}
+				if (LiveClothIndices.Num() < 3) return;
+
+				TArray<TPair<int32, int32>> OpenRimEdges;
+				for (const auto& EKV : EdgeTriCounts)
+				{
+					if (EKV.Value == 1)
+					{
+						if (const TPair<int32, int32>* Rep = RepEdgeVerts.Find(EKV.Key))
+						{
+							OpenRimEdges.Add(*Rep);
+						}
+					}
+				}
+
+				auto IsNearOpenRimEdge = [&](const FVector& QueryPt) -> bool
+				{
+					constexpr double RimMarginSq = 1.35 * 1.35; // 13.5 mm open neckline/armhole/hem boundary guard
+					for (const TPair<int32, int32>& Edge : OpenRimEdges)
+					{
+						if (ClothPosBuf.IsValidIndex(Edge.Key) && ClothPosBuf.IsValidIndex(Edge.Value))
+						{
+							if (FMath::PointDistToSegmentSquared(QueryPt, FVector(ClothPosBuf[Edge.Key]), FVector(ClothPosBuf[Edge.Value])) <= RimMarginSq)
+							{
+								return true;
+							}
+						}
+					}
+					return false;
+				};
+
+				TArray<FVector3f> ClothNormBuf;
+				RecomputeSmoothNormals(ClothPosBuf, LiveClothIndices, ClothNormBuf);
+				for (int32 cv = 0; cv < ClothNormBuf.Num(); ++cv)
+				{
+					if (FVector3f::DotProduct(ClothNormBuf[cv], CombinedOutNorm[cv]) < 0.0f) ClothNormBuf[cv] = -ClothNormBuf[cv];
+				}
+				FBodyTriSpatialGrid LiveClothGrid;
+				LiveClothGrid.Build(ClothPosBuf, ClothNormBuf, LiveClothIndices);
+
+				const double PokeThreshMm = FMath::Max(static_cast<double>(Config.MaxAllowedPokeDepthMm), 0.1);
+				for (int32 bv = 0; bv < TargetBody.Positions.Num(); ++bv)
+				{
+					if (!TargetBody.ValidVertMask[bv]) continue;
+					const FVector PT(TargetBody.Positions[bv]);
+					const FVector PB(BaseBody.Positions[bv]);
+					if (PT.ContainsNaN() || PB.ContainsNaN()) continue;
+					const FVector Delta = PT - PB;
+					const double DeltaLen = Delta.Size();
+					if (DeltaLen < 0.30) continue;
+
+					const FVector BaseN = BaseBody.Normals.IsValidIndex(bv) ? FVector(BaseBody.Normals[bv]).GetSafeNormal() : FVector::ZeroVector;
+					const double OutwardDispCm = BaseN.IsNearlyZero() ? DeltaLen : FVector::DotProduct(Delta, BaseN);
+					if (OutwardDispCm < 0.25) continue;
+
+					FVector BodyOut = Delta / DeltaLen;
+					if (!BaseN.IsNearlyZero() && FVector::DotProduct(BodyOut, BaseN) < 0.35)
+					{
+						BodyOut = BaseN;
+					}
+					if (BodyOut.IsNearlyZero()) continue;
+
+					// Require an interior cloth triangle directly along the body vertex's actual expansion chord PB -> PT
+					// (so bare cleavage/neck/arm skin outside open necklines, V-necks, armholes, or hems never false-fires).
+					const double MaxBackCm = FMath::Clamp(DeltaLen + 3.0, 6.0, 45.0);
+					double ClothRayProj = 0.0;
+					FVector RayHitPt = FVector::ZeroVector;
+					if (!LiveClothGrid.TraceOutwardSurfaceAlongRay(ClothPosBuf, PT, BodyOut, MaxBackCm, 0.5, ClothRayProj, RayHitPt))
+					{
+						continue;
+					}
+					if (IsNearOpenRimEdge(RayHitPt)) continue;
+
+					const double ClosestSearchCm = FMath::Clamp(FMath::Max(4.0, -ClothRayProj + 1.5), 4.0, 24.0);
+					FVector ClothCP, ClothSN;
+					double BodyOutsideClothCm = 0.0;
+					if (LiveClothGrid.QueryClosestSurfacePoint(ClothPosBuf, ClothNormBuf, PT, ClosestSearchCm, ClothCP, ClothSN, BodyOutsideClothCm))
+					{
+						if (BodyOutsideClothCm * 10.0 > PokeThreshMm && !IsNearOpenRimEdge(ClothCP))
+						{
+							++InOutPokeCount;
+							InOutWorstPokeMm = FMath::Max(InOutWorstPokeMm, static_cast<float>(BodyOutsideClothCm * 10.0));
+						}
+					}
+				}
+			};
+			if (bCapturedLiveEarly)
+			{
+				AccumulateBodyChordPokes(EarlyClothPos, EarlyLiveVertMask, Report.EarlyTransientPokeVertexCount, Report.EarlyWorstPokeDepthMm);
+			}
+			if (bCapturedLiveSettled)
+			{
+				AccumulateBodyChordPokes(SettledClothPos, SettledLiveVertMask, Report.SettledPokeVertexCount, Report.SettledWorstPokeDepthMm);
 			}
 		}
 
-		// Prioritize failure codes deterministically
-		if (Report.SphereCenterInversionVertexCount > 0 || Report.MaxDistanceSkinChokeVertexCount >= 2)
+		// Prioritize failure codes deterministically (separating collider-center inversion from skin-only MaxDistance choke)
+		if (Report.SphereCenterInversionVertexCount > 0)
 		{
 			Report.FailureCodes.AddUnique(TEXT("CLOTH_MAXDISTANCE_BEHIND_EXPANDED_COLLIDER_CENTER"));
+		}
+		else if (Report.MaxDistanceSkinChokeVertexCount >= 2)
+		{
+			Report.FailureCodes.AddUnique(TEXT("CLOTH_MAXDISTANCE_CHOKES_MORPH_EXPANSION"));
 		}
 		if (bSawAnyActiveTethers &&
 			Report.PeakMorphOutwardExpansionMm >= 12.0f &&
@@ -2677,13 +2922,13 @@ namespace ADO_NS
 		{
 			Report.FailureCodes.AddUnique(TEXT("CLOTH_COLLIDER_RAMP_TUNNELING_SPEED"));
 		}
-		if (Report.bRanLiveTransientSimulation &&
+		if (bCapturedLiveEarly &&
 			Report.EarlyTransientPokeVertexCount >= 3 &&
 			Report.EarlyWorstPokeDepthMm > Config.MaxAllowedPokeDepthMm + 1.0f)
 		{
 			Report.FailureCodes.AddUnique(TEXT("CLOTH_MORPH_TRANSIENT_EARLY_POKE"));
 		}
-		if (Report.bRanLiveTransientSimulation &&
+		if (bCapturedLiveSettled &&
 			(Report.SettledPokeVertexCount >= 2 || Report.SettledCraterInversionVertexCount >= 2))
 		{
 			Report.FailureCodes.AddUnique(TEXT("CLOTH_MORPH_SETTLED_POKE_OR_CRATER"));

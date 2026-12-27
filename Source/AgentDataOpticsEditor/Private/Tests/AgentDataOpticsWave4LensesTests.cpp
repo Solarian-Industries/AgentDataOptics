@@ -1080,9 +1080,18 @@ bool FAgentDataOpticsWave4LensesTest::RunTest(const FString& Parameters)
 			ChokedMorphRep.MinRequiredAntiTunnelSubsteps >= 15 &&
 			ChokedMorphRep.FailureCodes.Contains(TEXT("CLOTH_COLLIDER_RAMP_TUNNELING_SPEED")));
 
-		// Also verify component morph weight restoration when stepping live components
+		// 6d: Skin-only MaxDistance choke (no expanded collider override -> SphereCenterInversion == 0) emits CLOTH_MAXDISTANCE_CHOKES_MORPH_EXPANSION
+		const FADOClothMorphTransientReport SkinOnlyChokeRep = Sub->RunMorphExpansionClothTransientOptics(
+			MorphBodyMesh.Get(), ChokedBustDress.Get(), nullptr, TEXT("BustExtraLarge"));
+		TestFalse(TEXT("6d Skin-only MaxDistance choke fails"), SkinOnlyChokeRep.bPassed);
+		TestEqual(TEXT("6d SphereCenterInversionVertexCount == 0 without expanded collider"), SkinOnlyChokeRep.SphereCenterInversionVertexCount, 0);
+		TestEqual(TEXT("6d Emits CLOTH_MAXDISTANCE_CHOKES_MORPH_EXPANSION instead of collider-center code"),
+			SkinOnlyChokeRep.FailureCode, FString(TEXT("CLOTH_MAXDISTANCE_CHOKES_MORPH_EXPANSION")));
+
+		// Also verify component morph curve AND evaluated MorphTargetWeights restoration (even when bEnableAnimation == false!)
 		USkeletalMeshComponent* LiveBodyComp = NewObject<USkeletalMeshComponent>(GetTransientPackage(), NAME_None, RF_Transient);
 		LiveBodyComp->SetSkeletalMesh(MorphBodyMesh.Get());
+		LiveBodyComp->bEnableAnimation = false;
 		Scene.AddComponent(LiveBodyComp, FTransform::Identity);
 		LiveBodyComp->SetMorphTarget(TEXT("BustExtraLarge"), 0.25f, false);
 
@@ -1095,6 +1104,9 @@ bool FAgentDataOpticsWave4LensesTest::RunTest(const FString& Parameters)
 			TEXT("BustExtraLarge"), 0.0f, 1.0f, 0, 0, 0.05f, 0.20f, 120.0f, 0.5f, /*bRestoreStateOnExit=*/true);
 		TestTrue(TEXT("6c Live component morph curve restored to 0.25 on exit"),
 			FMath::IsNearlyEqual(LiveBodyComp->GetMorphTarget(TEXT("BustExtraLarge")), 0.25f, 0.01f));
+		TestTrue(TEXT("6c Evaluated MorphTargetWeights[0] restored to 0.25 even with bEnableAnimation == false"),
+			LiveBodyComp->MorphTargetWeights.Num() > 0 &&
+			FMath::IsNearlyEqual(LiveBodyComp->MorphTargetWeights[0], 0.25f, 0.01f));
 
 		Scene.RemoveComponent(LiveDressComp);
 		Scene.RemoveComponent(LiveBodyComp);

@@ -1109,7 +1109,7 @@ public:
 	 * Emits a pure-C++ 4-panel Early / Settled / Sagittal MaxDistance-Collider Cutaway / Ramp Trajectory strip PNG (Live GPU & -NullRHI).
 	 * Units: mm (outward morph expansion, MaxDistance shortfall, early/settled poke depth), cm (CollisionThickness, recommended MaxDistance, substep travel), ratio >= 1.0 (meridian arc vs TetherScale), sec (settle durations), Hz (substep frequency).
 	 * Failure codes: CLOTH_MORPH_INVALID_INPUT, CLOTH_MORPH_NO_CLOTH_DATA, CLOTH_MAXDISTANCE_BEHIND_EXPANDED_COLLIDER_CENTER,
-	 * CLOTH_TETHER_CHOKES_MORPH_EXPANSION, CLOTH_COLLIDER_RAMP_TUNNELING_SPEED, CLOTH_MORPH_TRANSIENT_EARLY_POKE,
+	 * CLOTH_MAXDISTANCE_CHOKES_MORPH_EXPANSION, CLOTH_TETHER_CHOKES_MORPH_EXPANSION, CLOTH_COLLIDER_RAMP_TUNNELING_SPEED, CLOTH_MORPH_TRANSIENT_EARLY_POKE,
 	 * CLOTH_MORPH_SETTLED_POKE_OR_CRATER, CLOTH_MORPH_DISABLED, or NONE.
 	 */
 	UFUNCTION(BlueprintCallable, Category = "AgentDataOptics|ClothMorphTransient", meta = (AICallable, AIAccessMode = "Read"))
