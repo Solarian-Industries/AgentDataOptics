@@ -1033,6 +1033,7 @@ namespace ADO_NS
 		struct FSectionReadbackRequest
 		{
 			int32 SectionIndex = INDEX_NONE;
+			bool bUsesSharedLodIndexBuffer = false;
 			uint32 VertexBaseIndex = 0;
 			uint32 NumVertices = 0;
 			uint32 TotalVertexCount = 0;
@@ -1123,6 +1124,7 @@ namespace ADO_NS
 								if (IdxBuf && IdxBuf->GetSize() >= 6u)
 								{
 									Req.IdxRhiBuffer = IdxBuf;
+									Req.bUsesSharedLodIndexBuffer = (IdxBuf == FallbackLodIdxRhi);
 									Req.IdxBufferBytes = IdxBuf->GetSize();
 									const uint32 BufStride = IdxBuf->GetStride();
 									if (BufStride == 2u)
@@ -1400,21 +1402,48 @@ namespace ADO_NS
 				}
 				else
 				{
-					// Full buffer unpacked: record every enabled RenderSection sharing this index buffer offset by OutStartTri
-					// (falling back to Req.SectionIndex covering [OutStartTri, OutStartTri + UnpackedTriSpan) for 0-based per-section deformer IBs).
+					// Full buffer unpacked: distinguish dedicated 0-based per-section deformer index buffers
+					// from shared multi-section / LOD-wide index buffers soSec.BaseIndex never truncates a 0-based deformer IB.
 					const int32 UnpackedTriSpan = (OutData.Indices.Num() / 3) - OutStartTri;
-					bool bAddedAnyForBuffer = false;
+					int32 NumSharingReqs = 0;
 					for (const FSectionReadbackRequest& SibReq : SectionRequests)
 					{
-						if (SibReq.IdxRhiBuffer != Req.IdxRhiBuffer || !LODData.RenderSections.IsValidIndex(SibReq.SectionIndex)) continue;
-						const FSkelMeshRenderSection& Sec = LODData.RenderSections[SibReq.SectionIndex];
-						if (Sec.bDisabled || Sec.NumTriangles == 0) continue;
-						const int32 RelStart = static_cast<int32>(Sec.BaseIndex / 3u);
-						const int32 RelEnd = FMath::Min(RelStart + static_cast<int32>(Sec.NumTriangles), UnpackedTriSpan);
-						if (RelStart < RelEnd)
+						if (SibReq.IdxRhiBuffer == Req.IdxRhiBuffer &&
+							LODData.RenderSections.IsValidIndex(SibReq.SectionIndex) &&
+							!LODData.RenderSections[SibReq.SectionIndex].bDisabled &&
+							LODData.RenderSections[SibReq.SectionIndex].NumTriangles > 0)
 						{
-							EmittedSectionTriRanges.Add({ SibReq.SectionIndex, OutStartTri + RelStart, OutStartTri + RelEnd });
+							++NumSharingReqs;
+						}
+					}
+
+					bool bAddedAnyForBuffer = false;
+					if (!Req.bUsesSharedLodIndexBuffer && NumSharingReqs <= 1)
+					{
+						if (UnpackedTriSpan > 0 && LODData.RenderSections.IsValidIndex(Req.SectionIndex))
+						{
+							EmittedSectionTriRanges.Add({ Req.SectionIndex, OutStartTri, OutStartTri + UnpackedTriSpan });
 							bAddedAnyForBuffer = true;
+						}
+					}
+					else
+					{
+						for (const FSectionReadbackRequest& SibReq : SectionRequests)
+						{
+							if (SibReq.IdxRhiBuffer != Req.IdxRhiBuffer || !LODData.RenderSections.IsValidIndex(SibReq.SectionIndex)) continue;
+							const FSkelMeshRenderSection& Sec = LODData.RenderSections[SibReq.SectionIndex];
+							if (Sec.bDisabled || Sec.NumTriangles == 0) continue;
+							const uint32 SibBaseIdx = Req.bUsesSharedLodIndexBuffer ? Sec.BaseIndex : SibReq.IndexBaseIndex;
+							const uint32 SibTriCount = (!Req.bUsesSharedLodIndexBuffer && SibReq.NumPrimitives > 0)
+								? SibReq.NumPrimitives
+								: Sec.NumTriangles;
+							const int32 RelStart = static_cast<int32>(SibBaseIdx / 3u);
+							const int32 RelEnd = FMath::Min(RelStart + static_cast<int32>(SibTriCount), UnpackedTriSpan);
+							if (RelStart < RelEnd)
+							{
+								EmittedSectionTriRanges.Add({ SibReq.SectionIndex, OutStartTri + RelStart, OutStartTri + RelEnd });
+								bAddedAnyForBuffer = true;
+							}
 						}
 					}
 					if (!bAddedAnyForBuffer && UnpackedTriSpan > 0 && LODData.RenderSections.IsValidIndex(Req.SectionIndex))

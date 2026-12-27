@@ -1526,7 +1526,11 @@ namespace ADO_NS
 				struct FGlobalClothSeamVert
 				{
 					int32 SecIdx = 0;
+					int32 ClothAssetIndex = INDEX_NONE;
+					int32 ClothLodIndex = INDEX_NONE;
 					FVector3f Pos = FVector3f::ZeroVector;
+					bool bHasRestNormal = false;
+					FVector3f RestNormal = FVector3f::ZeroVector;
 					float SimBlend = 0.0f;
 					bool bHasDriver = false;
 					FVector3f DriverPos = FVector3f::ZeroVector;
@@ -1829,18 +1833,218 @@ namespace ADO_NS
 						Offenders.Add(MoveTemp(Off));
 					}
 
-					// Unwelded sewing-seam tear risk (LOD-wide GlobalSeamGrid catches seams BOTH within and across material sections!)
+					// Unwelded sewing-seam tear risk (same-asset chart-boundary GlobalSeamGrid catches seams within & across material sections
+					// without falsely pairing separate clothing assets, interior overlapping layers, or opposite-facing inner/outer double walls)
 					// + UV-seam-welded Isolated 0xFFFF static pin pucker + Abrupt kinematic transition cliff
 					if (bCanReadRestPos && Sec.BaseVertexIndex + Sec.NumVertices <= NumRenderV)
 					{
+						const bool bHasRawTopology = (MapIB && Sec.NumTriangles >= 1 && Sec.BaseIndex + Sec.NumTriangles * 3u <= NumMapIdx);
+						TBitArray<> IsRawOpenBorder(!bHasRawTopology, static_cast<int32>(Sec.NumVertices));
+
+						// 1. Build position-welded (UV-seam-invariant) canonical neighborhood + raw chart-border mask first
+						if (bHasRawTopology && Sec.NumTriangles >= 4)
+						{
+							constexpr float UvWeldTolCm = 0.005f;
+							constexpr float UvWeldTolSq = UvWeldTolCm * UvWeldTolCm;
+							TArray<int32> PosCanon;
+							PosCanon.Init(INDEX_NONE, Sec.NumVertices);
+							TArray<FVector3f> CanonRestP;
+							TArray<float> CanonMaxSimBlend;
+							TMap<FIntVector, TArray<int32>> UvWeldGrid;
+							for (uint32 lv = 0; lv < Sec.NumVertices; ++lv)
+							{
+								const FVector3f P = RestPosVB.VertexPosition(Sec.BaseVertexIndex + lv);
+								if (P.ContainsNaN() || P.GetAbsMax() >= 1.0e5f) continue;
+								const FIntVector C = QuantizeCell(P, UvWeldTolCm);
+								int32 Found = INDEX_NONE;
+								for (int32 dx = -1; dx <= 1 && Found == INDEX_NONE; ++dx)
+								{
+									for (int32 dy = -1; dy <= 1 && Found == INDEX_NONE; ++dy)
+									{
+										for (int32 dz = -1; dz <= 1 && Found == INDEX_NONE; ++dz)
+										{
+											if (const TArray<int32>* B = UvWeldGrid.Find(C + FIntVector(dx, dy, dz)))
+											{
+												for (int32 Cand : *B)
+												{
+													if (FVector3f::DistSquared(P, CanonRestP[Cand]) <= UvWeldTolSq) { Found = Cand; break; }
+												}
+											}
+										}
+									}
+								}
+								if (Found == INDEX_NONE)
+								{
+									Found = CanonRestP.Add(P);
+									CanonMaxSimBlend.Add(LocalSimBlend[lv]);
+									UvWeldGrid.FindOrAdd(C).Add(Found);
+								}
+								else
+								{
+									CanonMaxSimBlend[Found] = FMath::Max(CanonMaxSimBlend[Found], LocalSimBlend[lv]);
+								}
+								PosCanon[lv] = Found;
+							}
+
+							const int32 NumCanonV = CanonRestP.Num();
+							TArray<TArray<int32, TInlineAllocator<8>>> CanonAdj;
+							CanonAdj.SetNum(NumCanonV);
+							TMap<uint64, int32> WeldedEdgeUse;
+							TMap<uint64, int32> RawEdgeUse;
+							int32 SecCliffEdges = 0;
+							int32 SecTransitionEdges = 0;
+							for (uint32 t = 0; t < Sec.NumTriangles; ++t)
+							{
+								const uint32 g0 = MapIB->Get(Sec.BaseIndex + t * 3u);
+								const uint32 g1 = MapIB->Get(Sec.BaseIndex + t * 3u + 1u);
+								const uint32 g2 = MapIB->Get(Sec.BaseIndex + t * 3u + 2u);
+								if (g0 < Sec.BaseVertexIndex || g1 < Sec.BaseVertexIndex || g2 < Sec.BaseVertexIndex) continue;
+								const uint32 l0 = g0 - Sec.BaseVertexIndex;
+								const uint32 l1 = g1 - Sec.BaseVertexIndex;
+								const uint32 l2 = g2 - Sec.BaseVertexIndex;
+								if (l0 >= Sec.NumVertices || l1 >= Sec.NumVertices || l2 >= Sec.NumVertices) continue;
+								const uint32 Pairs[3][2] = { { l0, l1 }, { l1, l2 }, { l2, l0 } };
+								for (int32 p = 0; p < 3; ++p)
+								{
+									const uint32 u = Pairs[p][0], w = Pairs[p][1];
+									if (u == w) continue;
+									++RawEdgeUse.FindOrAdd(MakeEdgeKey(static_cast<int32>(u), static_cast<int32>(w)));
+									const int32 cu = PosCanon[u], cw = PosCanon[w];
+									if (cu != INDEX_NONE && cw != INDEX_NONE && cu != cw)
+									{
+										CanonAdj[cu].AddUnique(cw);
+										CanonAdj[cw].AddUnique(cu);
+										++WeldedEdgeUse.FindOrAdd(MakeEdgeKey(cu, cw));
+									}
+								}
+							}
+							for (const auto& EKV : RawEdgeUse)
+							{
+								const uint32 u = static_cast<uint32>(EKV.Key & 0xFFFFFFFFull);
+								const uint32 w = static_cast<uint32>(EKV.Key >> 32);
+								if (u < Sec.NumVertices && w < Sec.NumVertices)
+								{
+									if (EKV.Value == 1)
+									{
+										IsRawOpenBorder[static_cast<int32>(u)] = true;
+										IsRawOpenBorder[static_cast<int32>(w)] = true;
+									}
+									const float Diff = FMath::Abs(LocalSimBlend[u] - LocalSimBlend[w]);
+									if (Diff > 0.05f) ++SecTransitionEdges;
+									if (Diff > 0.88f) ++SecCliffEdges;
+								}
+							}
+
+							// Only true geometric 1-manifold open cloth borders (WeldedEdgeUse == 1) are open borders;
+							// internal UV-split seam vertices have WeldedEdgeUse >= 2 and full welded CanonAdj rings across the UV seam!
+							TBitArray<> IsCanonOpenBorder(false, FMath::Max(NumCanonV, 1));
+							for (const auto& WKV : WeldedEdgeUse)
+							{
+								if (WKV.Value == 1)
+								{
+									const int32 cu = static_cast<int32>(WKV.Key & 0xFFFFFFFFull);
+									const int32 cw = static_cast<int32>(WKV.Key >> 32);
+									if (cu >= 0 && cu < NumCanonV) IsCanonOpenBorder[cu] = true;
+									if (cw >= 0 && cw < NumCanonV) IsCanonOpenBorder[cw] = true;
+								}
+							}
+
+							int32 SecIsolatedStaticPins = 0;
+							FVector WorstPuckerLoc = FVector::ZeroVector;
+							for (int32 cv = 0; cv < NumCanonV; ++cv)
+							{
+								if (IsCanonOpenBorder[cv] || CanonMaxSimBlend[cv] > 0.02f || CanonAdj[cv].Num() < 3) continue;
+								int32 DynNbrs = 0;
+								for (int32 nb : CanonAdj[cv])
+								{
+									if (nb >= 0 && nb < NumCanonV && CanonMaxSimBlend[nb] >= 0.50f) ++DynNbrs;
+								}
+								if (DynNbrs * 4 >= CanonAdj[cv].Num() * 3)
+								{
+									++SecIsolatedStaticPins;
+									WorstPuckerLoc = FVector(CanonRestP[cv]);
+								}
+							}
+							Report.IsolatedStaticPinVertexCount += SecIsolatedStaticPins;
+							if (SecIsolatedStaticPins > 0)
+							{
+								FClothSolverOffender Off;
+								Off.AssetOrSectionName = FString::Printf(TEXT("Section[%d]"), SecIdx);
+								Off.IssueType = TEXT("ISOLATED_STATIC_PIN_PUCKER");
+								Off.SeverityValue = static_cast<float>(SecIsolatedStaticPins);
+								Off.LocationCm = WorstPuckerLoc;
+								Off.Detail = FString::Printf(TEXT("Section[%d] has %d isolated interior 0xFFFF static vertex pin(s) surrounded by dynamic cloth (raycast-miss pucker hole)."),
+									SecIdx, SecIsolatedStaticPins);
+								Offenders.Add(MoveTemp(Off));
+							}
+							// Only flag an abrupt transition cliff when >= 16 boundary edges jump 0->1 AND >= 80% of all transition edges are unfeathered binary cliffs!
+							if (SecCliffEdges >= 16 && SecCliffEdges * 5 >= SecTransitionEdges * 4)
+							{
+								Report.AbruptKinematicCliffEdgeCount += SecCliffEdges;
+								FClothSolverOffender Off;
+								Off.AssetOrSectionName = FString::Printf(TEXT("Section[%d]"), SecIdx);
+								Off.IssueType = TEXT("ABRUPT_KINEMATIC_CLIFF");
+								Off.SeverityValue = static_cast<float>(SecCliffEdges);
+								Off.Detail = FString::Printf(TEXT("Section[%d] has an unfeathered binary kinematic-to-dynamic SimBlend cliff across %d/%d transition edges."),
+									SecIdx, SecCliffEdges, SecTransitionEdges);
+								Offenders.Add(MoveTemp(Off));
+							}
+						}
+						else if (bHasRawTopology)
+						{
+							TMap<uint64, int32> SmallRawEdgeUse;
+							for (uint32 t = 0; t < Sec.NumTriangles; ++t)
+							{
+								const uint32 g0 = MapIB->Get(Sec.BaseIndex + t * 3u);
+								const uint32 g1 = MapIB->Get(Sec.BaseIndex + t * 3u + 1u);
+								const uint32 g2 = MapIB->Get(Sec.BaseIndex + t * 3u + 2u);
+								if (g0 < Sec.BaseVertexIndex || g1 < Sec.BaseVertexIndex || g2 < Sec.BaseVertexIndex) continue;
+								const uint32 l0 = g0 - Sec.BaseVertexIndex;
+								const uint32 l1 = g1 - Sec.BaseVertexIndex;
+								const uint32 l2 = g2 - Sec.BaseVertexIndex;
+								if (l0 >= Sec.NumVertices || l1 >= Sec.NumVertices || l2 >= Sec.NumVertices) continue;
+								const uint32 Pairs[3][2] = { { l0, l1 }, { l1, l2 }, { l2, l0 } };
+								for (int32 p = 0; p < 3; ++p)
+								{
+									if (Pairs[p][0] != Pairs[p][1])
+									{
+										++SmallRawEdgeUse.FindOrAdd(MakeEdgeKey(static_cast<int32>(Pairs[p][0]), static_cast<int32>(Pairs[p][1])));
+									}
+								}
+							}
+							for (const auto& EKV : SmallRawEdgeUse)
+							{
+								if (EKV.Value == 1)
+								{
+									const uint32 u = static_cast<uint32>(EKV.Key & 0xFFFFFFFFull);
+									const uint32 w = static_cast<uint32>(EKV.Key >> 32);
+									if (u < Sec.NumVertices) IsRawOpenBorder[static_cast<int32>(u)] = true;
+									if (w < Sec.NumVertices) IsRawOpenBorder[static_cast<int32>(w)] = true;
+								}
+							}
+						}
+
+						// 2. Unwelded panel sewing-seam check across raw chart-boundary vertices belonging to the same clothing asset & orientation
 						const double MaxSeamDriverJumpCm = FMath::Max(4.0, 3.0 * MedianSimEdgeCm);
 						int32 SecTearPairs = 0;
 						FVector WorstTearLoc = FVector::ZeroVector;
 
 						for (uint32 LocalV = 0; LocalV < Sec.NumVertices; ++LocalV)
 						{
-							const FVector3f P = RestPosVB.VertexPosition(Sec.BaseVertexIndex + LocalV);
+							if (!IsRawOpenBorder[static_cast<int32>(LocalV)]) continue;
+							const uint32 GlobalV = Sec.BaseVertexIndex + LocalV;
+							const FVector3f P = RestPosVB.VertexPosition(GlobalV);
 							if (P.ContainsNaN() || P.GetAbsMax() >= 1.0e5f) continue;
+
+							bool bHasRestNorm = false;
+							FVector3f RestNorm = FVector3f::ZeroVector;
+							if (bCanReadRestNorm && GlobalV < NumRenderV)
+							{
+								const FVector4f RawTZ = RestSMVB.VertexTangentZ(GlobalV);
+								RestNorm = FVector3f(RawTZ.X, RawTZ.Y, RawTZ.Z).GetSafeNormal();
+								bHasRestNorm = !RestNorm.IsNearlyZero();
+							}
+
 							const FIntVector C = QuantizeCell(P, SeamWeldTolCm);
 							for (int32 dx = -1; dx <= 1; ++dx)
 							{
@@ -1852,7 +2056,13 @@ namespace ADO_NS
 										{
 											for (const FGlobalClothSeamVert& Other : *Bucket)
 											{
+												if (Other.ClothAssetIndex != RawSecAssetIdx || Other.ClothLodIndex != SecClothLod) continue;
 												if (FVector3f::DistSquared(P, Other.Pos) > SeamWeldTolSq) continue;
+												if (bHasRestNorm && Other.bHasRestNormal && FVector3f::DotProduct(RestNorm, Other.RestNormal) < -0.15f)
+												{
+													// Opposite-facing inner lining vs outer shell wall — not a same-surface panel sewing seam.
+													continue;
+												}
 												const float BlendA = LocalSimBlend[LocalV];
 												const float BlendB = Other.SimBlend;
 												const bool bStaticVsDynamicTear =
@@ -1880,7 +2090,11 @@ namespace ADO_NS
 							}
 							GlobalSeamGrid.FindOrAdd(C).Add({
 								SecIdx,
+								RawSecAssetIdx,
+								SecClothLod,
 								P,
+								bHasRestNorm,
+								RestNorm,
 								LocalSimBlend[LocalV],
 								LocalHasDriverPos[LocalV],
 								LocalDriverPos[LocalV],
@@ -1898,146 +2112,6 @@ namespace ADO_NS
 							Off.Detail = FString::Printf(TEXT("Section[%d] has %d unwelded sewing-seam vertex pairs bound to disjoint sim triangles or static-vs-dynamic pins (max driver jump %.1f cm)."),
 								SecIdx, SecTearPairs, Report.MaxSeamMappingDriverJumpCm);
 							Offenders.Add(MoveTemp(Off));
-						}
-
-						// 2. Position-welded (UV-seam-invariant!) triangle adjacency for isolated 0xFFFF static pucker holes & abrupt 0->1 kinematic transition cliffs
-						if (MapIB && Sec.NumTriangles >= 4 && Sec.BaseIndex + Sec.NumTriangles * 3u <= NumMapIdx)
-						{
-							constexpr float UvWeldTolCm = 0.005f;
-							constexpr float UvWeldTolSq = UvWeldTolCm * UvWeldTolCm;
-							TArray<int32> PosCanon;
-							PosCanon.Init(INDEX_NONE, Sec.NumVertices);
-							TArray<FVector3f> CanonRestP;
-							TMap<FIntVector, TArray<int32>> UvWeldGrid;
-							for (uint32 lv = 0; lv < Sec.NumVertices; ++lv)
-							{
-								const FVector3f P = RestPosVB.VertexPosition(Sec.BaseVertexIndex + lv);
-								if (P.ContainsNaN() || P.GetAbsMax() >= 1.0e5f) continue;
-								const FIntVector C = QuantizeCell(P, UvWeldTolCm);
-								int32 Found = INDEX_NONE;
-								for (int32 dx = -1; dx <= 1 && Found == INDEX_NONE; ++dx)
-								{
-									for (int32 dy = -1; dy <= 1 && Found == INDEX_NONE; ++dy)
-									{
-										for (int32 dz = -1; dz <= 1 && Found == INDEX_NONE; ++dz)
-										{
-											if (const TArray<int32>* B = UvWeldGrid.Find(C + FIntVector(dx, dy, dz)))
-											{
-												for (int32 Cand : *B)
-												{
-													if (FVector3f::DistSquared(P, CanonRestP[Cand]) <= UvWeldTolSq) { Found = Cand; break; }
-												}
-											}
-										}
-									}
-								}
-								if (Found == INDEX_NONE)
-								{
-									Found = CanonRestP.Add(P);
-									UvWeldGrid.FindOrAdd(C).Add(Found);
-								}
-								PosCanon[lv] = Found;
-							}
-
-							const int32 NumCanonV = CanonRestP.Num();
-							TArray<TArray<uint32, TInlineAllocator<8>>> Adj;
-							Adj.SetNum(Sec.NumVertices);
-							TMap<uint64, int32> WeldedEdgeUse;
-							TMap<uint64, int32> RawEdgeUse;
-							int32 SecCliffEdges = 0;
-							int32 SecTransitionEdges = 0;
-							for (uint32 t = 0; t < Sec.NumTriangles; ++t)
-							{
-								const uint32 g0 = MapIB->Get(Sec.BaseIndex + t * 3u);
-								const uint32 g1 = MapIB->Get(Sec.BaseIndex + t * 3u + 1u);
-								const uint32 g2 = MapIB->Get(Sec.BaseIndex + t * 3u + 2u);
-								if (g0 < Sec.BaseVertexIndex || g1 < Sec.BaseVertexIndex || g2 < Sec.BaseVertexIndex) continue;
-								const uint32 l0 = g0 - Sec.BaseVertexIndex;
-								const uint32 l1 = g1 - Sec.BaseVertexIndex;
-								const uint32 l2 = g2 - Sec.BaseVertexIndex;
-								if (l0 >= Sec.NumVertices || l1 >= Sec.NumVertices || l2 >= Sec.NumVertices) continue;
-								const uint32 Pairs[3][2] = { { l0, l1 }, { l1, l2 }, { l2, l0 } };
-								for (int32 p = 0; p < 3; ++p)
-								{
-									const uint32 u = Pairs[p][0], w = Pairs[p][1];
-									if (u == w) continue;
-									Adj[u].AddUnique(w);
-									Adj[w].AddUnique(u);
-									++RawEdgeUse.FindOrAdd(MakeEdgeKey(static_cast<int32>(u), static_cast<int32>(w)));
-									const int32 cu = PosCanon[u], cw = PosCanon[w];
-									if (cu != INDEX_NONE && cw != INDEX_NONE && cu != cw)
-									{
-										++WeldedEdgeUse.FindOrAdd(MakeEdgeKey(cu, cw));
-									}
-								}
-							}
-							// Only true geometric 1-manifold open cloth borders (WeldedEdgeUse == 1) are open borders;
-							// internal UV-split seam vertices have WeldedEdgeUse >= 2 and remain eligible for pucker detection!
-							TBitArray<> IsCanonOpenBorder(false, FMath::Max(NumCanonV, 1));
-							for (const auto& WKV : WeldedEdgeUse)
-							{
-								if (WKV.Value == 1)
-								{
-									const int32 cu = static_cast<int32>(WKV.Key & 0xFFFFFFFFull);
-									const int32 cw = static_cast<int32>(WKV.Key >> 32);
-									if (cu >= 0 && cu < NumCanonV) IsCanonOpenBorder[cu] = true;
-									if (cw >= 0 && cw < NumCanonV) IsCanonOpenBorder[cw] = true;
-								}
-							}
-							for (const auto& EKV : RawEdgeUse)
-							{
-								const uint32 u = static_cast<uint32>(EKV.Key & 0xFFFFFFFFull);
-								const uint32 w = static_cast<uint32>(EKV.Key >> 32);
-								if (u < Sec.NumVertices && w < Sec.NumVertices)
-								{
-									const float Diff = FMath::Abs(LocalSimBlend[u] - LocalSimBlend[w]);
-									if (Diff > 0.05f) ++SecTransitionEdges;
-									if (Diff > 0.88f) ++SecCliffEdges;
-								}
-							}
-
-							int32 SecIsolatedStaticPins = 0;
-							FVector WorstPuckerLoc = FVector::ZeroVector;
-							for (uint32 lv = 0; lv < Sec.NumVertices; ++lv)
-							{
-								const int32 cv = PosCanon[lv];
-								const bool bTrueOpenBorder = (cv == INDEX_NONE) || (cv < NumCanonV && IsCanonOpenBorder[cv]);
-								if (bTrueOpenBorder || LocalSimBlend[lv] > 0.02f || Adj[lv].Num() < 2) continue;
-								int32 DynNbrs = 0;
-								for (uint32 nb : Adj[lv])
-								{
-									if (LocalSimBlend[nb] >= 0.50f) ++DynNbrs;
-								}
-								if (DynNbrs * 4 >= Adj[lv].Num() * 3)
-								{
-									++SecIsolatedStaticPins;
-									WorstPuckerLoc = FVector(RestPosVB.VertexPosition(Sec.BaseVertexIndex + lv));
-								}
-							}
-							Report.IsolatedStaticPinVertexCount += SecIsolatedStaticPins;
-							if (SecIsolatedStaticPins > 0)
-							{
-								FClothSolverOffender Off;
-								Off.AssetOrSectionName = FString::Printf(TEXT("Section[%d]"), SecIdx);
-								Off.IssueType = TEXT("ISOLATED_STATIC_PIN_PUCKER");
-								Off.SeverityValue = static_cast<float>(SecIsolatedStaticPins);
-								Off.LocationCm = WorstPuckerLoc;
-								Off.Detail = FString::Printf(TEXT("Section[%d] has %d isolated interior 0xFFFF static vertex pin(s) surrounded by dynamic cloth (raycast-miss pucker hole)."),
-									SecIdx, SecIsolatedStaticPins);
-								Offenders.Add(MoveTemp(Off));
-							}
-							// Only flag an abrupt transition cliff when >= 16 boundary edges jump 0->1 AND >= 80% of all transition edges are unfeathered binary cliffs!
-							if (SecCliffEdges >= 16 && SecCliffEdges * 5 >= SecTransitionEdges * 4)
-							{
-								Report.AbruptKinematicCliffEdgeCount += SecCliffEdges;
-								FClothSolverOffender Off;
-								Off.AssetOrSectionName = FString::Printf(TEXT("Section[%d]"), SecIdx);
-								Off.IssueType = TEXT("ABRUPT_KINEMATIC_CLIFF");
-								Off.SeverityValue = static_cast<float>(SecCliffEdges);
-								Off.Detail = FString::Printf(TEXT("Section[%d] has an unfeathered binary kinematic-to-dynamic SimBlend cliff across %d/%d transition edges."),
-									SecIdx, SecCliffEdges, SecTransitionEdges);
-								Offenders.Add(MoveTemp(Off));
-							}
 						}
 					}
 				}
