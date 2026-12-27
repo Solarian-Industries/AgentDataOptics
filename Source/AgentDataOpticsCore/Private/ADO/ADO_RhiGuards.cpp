@@ -1417,10 +1417,19 @@ namespace ADO_NS
 						}
 					}
 
+					const FSkelMeshRenderSection* ReqSec = LODData.RenderSections.IsValidIndex(Req.SectionIndex)
+						? &LODData.RenderSections[Req.SectionIndex]
+						: nullptr;
+					const bool bIsZeroBasedSectionLocalIb =
+						!Req.bUsesSharedLodIndexBuffer &&
+						NumSharingReqs <= 1 &&
+						ReqSec != nullptr &&
+						(static_cast<int32>(ReqSec->BaseIndex / 3u) + static_cast<int32>(ReqSec->NumTriangles) > UnpackedTriSpan);
+
 					bool bAddedAnyForBuffer = false;
-					if (!Req.bUsesSharedLodIndexBuffer && NumSharingReqs <= 1)
+					if (bIsZeroBasedSectionLocalIb)
 					{
-						if (UnpackedTriSpan > 0 && LODData.RenderSections.IsValidIndex(Req.SectionIndex))
+						if (UnpackedTriSpan > 0)
 						{
 							EmittedSectionTriRanges.Add({ Req.SectionIndex, OutStartTri, OutStartTri + UnpackedTriSpan });
 							bAddedAnyForBuffer = true;
@@ -1428,20 +1437,30 @@ namespace ADO_NS
 					}
 					else
 					{
-						for (const FSectionReadbackRequest& SibReq : SectionRequests)
+						// Shared LOD-wide or multi-section index buffer: map all enabled LOD RenderSections whose ranges fall inside [0, UnpackedTriSpan).
+						for (int32 SecIdx = 0; SecIdx < LODData.RenderSections.Num(); ++SecIdx)
 						{
-							if (SibReq.IdxRhiBuffer != Req.IdxRhiBuffer || !LODData.RenderSections.IsValidIndex(SibReq.SectionIndex)) continue;
-							const FSkelMeshRenderSection& Sec = LODData.RenderSections[SibReq.SectionIndex];
+							const FSkelMeshRenderSection& Sec = LODData.RenderSections[SecIdx];
 							if (Sec.bDisabled || Sec.NumTriangles == 0) continue;
-							const uint32 SibBaseIdx = Req.bUsesSharedLodIndexBuffer ? Sec.BaseIndex : SibReq.IndexBaseIndex;
-							const uint32 SibTriCount = (!Req.bUsesSharedLodIndexBuffer && SibReq.NumPrimitives > 0)
-								? SibReq.NumPrimitives
-								: Sec.NumTriangles;
+							uint32 SibBaseIdx = Sec.BaseIndex;
+							uint32 SibTriCount = Sec.NumTriangles;
+							if (!Req.bUsesSharedLodIndexBuffer)
+							{
+								for (const FSectionReadbackRequest& SibReq : SectionRequests)
+								{
+									if (SibReq.IdxRhiBuffer == Req.IdxRhiBuffer && SibReq.SectionIndex == SecIdx && SibReq.NumPrimitives > 0)
+									{
+										SibBaseIdx = SibReq.IndexBaseIndex;
+										SibTriCount = SibReq.NumPrimitives;
+										break;
+									}
+								}
+							}
 							const int32 RelStart = static_cast<int32>(SibBaseIdx / 3u);
 							const int32 RelEnd = FMath::Min(RelStart + static_cast<int32>(SibTriCount), UnpackedTriSpan);
 							if (RelStart < RelEnd)
 							{
-								EmittedSectionTriRanges.Add({ SibReq.SectionIndex, OutStartTri + RelStart, OutStartTri + RelEnd });
+								EmittedSectionTriRanges.Add({ SecIdx, OutStartTri + RelStart, OutStartTri + RelEnd });
 								bAddedAnyForBuffer = true;
 							}
 						}

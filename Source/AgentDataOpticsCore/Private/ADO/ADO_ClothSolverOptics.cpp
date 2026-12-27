@@ -2058,9 +2058,10 @@ namespace ADO_NS
 											{
 												if (Other.ClothAssetIndex != RawSecAssetIdx || Other.ClothLodIndex != SecClothLod) continue;
 												if (FVector3f::DistSquared(P, Other.Pos) > SeamWeldTolSq) continue;
-												if (bHasRestNorm && Other.bHasRestNormal && FVector3f::DotProduct(RestNorm, Other.RestNormal) < -0.15f)
+												if (bHasRestNorm && Other.bHasRestNormal && FVector3f::DotProduct(RestNorm, Other.RestNormal) < -0.85f)
 												{
-													// Opposite-facing inner lining vs outer shell wall — not a same-surface panel sewing seam.
+													// Nearly antiparallel (>148 deg) opposite-facing inner lining vs outer shell wall —
+													// preserves creased/pleated panel stitches while rejecting double-wall inner/outer pairs.
 													continue;
 												}
 												const float BlendA = LocalSimBlend[LocalV];
