@@ -2465,10 +2465,6 @@ namespace ADO_NS
 							B->SetMorphTarget(KV.Key, KV.Value, false);
 						}
 						RefreshComponentMorphCurvesWithoutAnimEval(B);
-						if (WeakBody.IsValid())
-						{
-							WeakBody->bSuppressNotifyEventDispatch = bPrevBodySuppress;
-						}
 					}
 					C = WeakCloth.Get();
 					B = WeakBody.Get();
@@ -2484,15 +2480,27 @@ namespace ADO_NS
 						{
 							RefreshComponentMorphCurvesWithoutAnimEval(C);
 						}
-						if (WeakCloth.IsValid())
-						{
-							WeakCloth->bSuppressNotifyEventDispatch = bPrevClothSuppress;
-							SetReflectedBoolProp(WeakCloth.Get(), TEXT("bUpdateClothInEditor"), bPrevClothInEditor);
-							WeakCloth->VisibilityBasedAnimTickOption = PrevClothVisTick;
-							WeakCloth->bWaitForParallelClothTask = bPrevWaitParallel;
-							WeakCloth->RecreateClothingActors();
-							WeakCloth->UpdateClothTransform();
-						}
+					}
+				}
+				// Always restore internal notify-suppression and tick-dispatch flags BEFORE RecreateClothingActors()
+				// (UE 5.9 RecreateClothingActors inspects bUpdateClothInEditor to release transient Editor clothing actors).
+				if (USkeletalMeshComponent* BFinal = WeakBody.Get(); IsValid(BFinal))
+				{
+					BFinal->bSuppressNotifyEventDispatch = bPrevBodySuppress;
+				}
+				if (USkeletalMeshComponent* CFinal = WeakCloth.Get(); IsValid(CFinal))
+				{
+					if (CFinal != WeakBody.Get())
+					{
+						CFinal->bSuppressNotifyEventDispatch = bPrevClothSuppress;
+					}
+					SetReflectedBoolProp(CFinal, TEXT("bUpdateClothInEditor"), bPrevClothInEditor);
+					CFinal->VisibilityBasedAnimTickOption = PrevClothVisTick;
+					CFinal->bWaitForParallelClothTask = bPrevWaitParallel;
+					if (Config.bRestoreStateOnExit)
+					{
+						CFinal->RecreateClothingActors();
+						CFinal->UpdateClothTransform();
 					}
 				}
 				if (UWorld* W = WeakWorld.Get(); IsValid(W))

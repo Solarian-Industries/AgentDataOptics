@@ -1637,17 +1637,20 @@ namespace ADO_NS
 				bool bPrevSNIPlaying = false;
 				bool bPrevSNILooping = false;
 				float PrevSNIRate = 1.0f;
+				TArray<FTransform> PrevCSTransforms;
 			};
 			auto CaptureAnimState = [](USkeletalMeshComponent* C) -> FSavedAnimComp
 			{
 				FSavedAnimComp S;
 				S.Comp = C;
 				if (!IsValid(C)) return S;
+				(void)C->GetBoneSpaceTransformsView();
 				S.PrevMode = C->GetAnimationMode();
 				S.PrevData = C->AnimationData;
 				S.bPrevEnableAnim = (C->bEnableAnimation != 0);
 				S.bPrevSuppress = (C->bSuppressNotifyEventDispatch != 0);
 				S.bPrevAnimInEditor = GetReflectedBoolProp(C, TEXT("bUpdateAnimationInEditor"), false);
+				S.PrevCSTransforms = C->GetComponentSpaceTransforms();
 				if (UAnimSingleNodeInstance* SNI = (S.PrevMode == EAnimationMode::AnimationSingleNode) ? C->GetSingleNodeInstance() : nullptr)
 				{
 					S.bHadSNI = true;
@@ -1663,6 +1666,9 @@ namespace ADO_NS
 			{
 				USkeletalMeshComponent* C = S.Comp.Get();
 				if (!IsValid(C)) return;
+				TWeakObjectPtr<USkeletalMeshComponent> WeakC(C);
+				C->bSuppressNotifyEventDispatch = true;
+				C->bEnableAnimation = true;
 				if (S.PrevMode == EAnimationMode::AnimationSingleNode)
 				{
 					C->SetAnimationMode(EAnimationMode::AnimationSingleNode);
@@ -1678,15 +1684,35 @@ namespace ADO_NS
 					C->AnimationData = S.PrevData;
 					C->SetAnimationMode(S.PrevMode);
 				}
-				SetReflectedBoolProp(C, TEXT("bUpdateAnimationInEditor"), S.bPrevAnimInEditor);
-				C->bSuppressNotifyEventDispatch = S.bPrevSuppress;
-				C->bEnableAnimation = S.bPrevEnableAnim;
-				C->TickAnimation(0.0f, false);
-				C->RefreshBoneTransforms(nullptr);
-				C->RefreshFollowerComponents();
-				C->UpdateComponentToWorld();
-				C->FinalizeBoneTransform();
-				C->MarkRenderDynamicDataDirty();
+				if (!WeakC.IsValid()) return;
+				if (!S.bPrevEnableAnim && S.PrevCSTransforms.Num() > 0 &&
+					WeakC->GetEditableComponentSpaceTransforms().Num() == S.PrevCSTransforms.Num())
+				{
+					struct FSkinnedFlipAccessor : public USkinnedMeshComponent
+					{
+						void MarkNeedFlipBothSlots()
+						{
+							bNeedToFlipSpaceBaseBuffers = true;
+							bHasValidBoneTransform = false;
+						}
+					};
+					WeakC->GetEditableComponentSpaceTransforms() = S.PrevCSTransforms;
+					static_cast<FSkinnedFlipAccessor*>(static_cast<USkinnedMeshComponent*>(WeakC.Get()))->MarkNeedFlipBothSlots();
+				}
+				else
+				{
+					WeakC->TickAnimation(0.0f, false);
+					if (!WeakC.IsValid()) return;
+					WeakC->RefreshBoneTransforms(nullptr);
+				}
+				if (!WeakC.IsValid()) return;
+				WeakC->ClearMotionVector();
+				WeakC->RefreshFollowerComponents();
+				WeakC->UpdateComponentToWorld();
+				WeakC->FinalizeBoneTransform();
+				if (!WeakC.IsValid()) return;
+				WeakC->bEnableAnimation = S.bPrevEnableAnim;
+				WeakC->MarkRenderDynamicDataDirty();
 			};
 
 			const FSavedAnimComp SavedBodyAnim = CaptureAnimState(BodySkel);
@@ -1759,6 +1785,14 @@ namespace ADO_NS
 
 			ON_SCOPE_EXIT
 			{
+				if (USkeletalMeshComponent* B = WeakBody.Get(); IsValid(B))
+				{
+					B->WaitForExistingParallelClothSimulation_GameThread();
+				}
+				if (USkeletalMeshComponent* G = WeakGarmentSkel.Get(); IsValid(G) && G != WeakBody.Get())
+				{
+					G->WaitForExistingParallelClothSimulation_GameThread();
+				}
 				if (Config.bRestoreStateOnExit)
 				{
 					if (UPhysicsAsset* AddedPA = WeakTempPA.Get(); IsValid(AddedPA) && WeakGarmentSkel.IsValid() && WeakBody.IsValid())
@@ -1772,18 +1806,43 @@ namespace ADO_NS
 						if (USkeletalMeshComponent* C = S.Comp.Get(); IsValid(C))
 						{
 							C->SetForcedLOD(S.PrevForcedLod);
-							C->bSuppressNotifyEventDispatch = S.bSuppress;
-							SetReflectedBoolProp(C, TEXT("bUpdateClothInEditor"), S.bClothInEditor);
-							C->VisibilityBasedAnimTickOption = S.VisTick;
-							C->bWaitForParallelClothTask = S.bWaitParallel;
+							C->UpdateLODStatus();
+						}
+					}
+				}
+				// Always restore internal notify-suppression and tick-dispatch flags BEFORE RecreateClothingActors()
+				// (UE 5.9 RecreateClothingActors inspects bUpdateClothInEditor to release transient Editor clothing actors).
+				for (const FSavedClothComp& S : SavedClothList)
+				{
+					if (USkeletalMeshComponent* C = S.Comp.Get(); IsValid(C))
+					{
+						C->bSuppressNotifyEventDispatch = S.bSuppress;
+						SetReflectedBoolProp(C, TEXT("bUpdateClothInEditor"), S.bClothInEditor);
+						C->VisibilityBasedAnimTickOption = S.VisTick;
+						C->bWaitForParallelClothTask = S.bWaitParallel;
+						if (Config.bRestoreStateOnExit)
+						{
 							C->RecreateClothingActors();
 							C->UpdateClothTransform();
 						}
 					}
-					if (UWorld* W = WeakWorld.Get(); IsValid(W))
+				}
+				if (USkeletalMeshComponent* B = SavedBodyAnim.Comp.Get(); IsValid(B))
+				{
+					B->bSuppressNotifyEventDispatch = SavedBodyAnim.bPrevSuppress;
+					SetReflectedBoolProp(B, TEXT("bUpdateAnimationInEditor"), SavedBodyAnim.bPrevAnimInEditor);
+				}
+				if (bScrubGarmentDirectly)
+				{
+					if (USkeletalMeshComponent* G = SavedGarmentAnim.Comp.Get(); IsValid(G))
 					{
-						W->SendAllEndOfFrameUpdates();
+						G->bSuppressNotifyEventDispatch = SavedGarmentAnim.bPrevSuppress;
+						SetReflectedBoolProp(G, TEXT("bUpdateAnimationInEditor"), SavedGarmentAnim.bPrevAnimInEditor);
 					}
+				}
+				if (UWorld* W = WeakWorld.Get(); IsValid(W))
+				{
+					W->SendAllEndOfFrameUpdates();
 				}
 			};
 
