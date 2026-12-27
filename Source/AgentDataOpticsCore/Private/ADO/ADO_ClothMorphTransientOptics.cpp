@@ -2510,15 +2510,17 @@ namespace ADO_NS
 				int32 BaseAnchorGridTriIdx = BaseClosestTriIdx;
 				FVector BaseAnchorPt = BaseCP;
 				double BaseOpenAirBarrierS = DBL_MAX;
+				bool bHitBaseRay = false;
+				int32 BaseRayTriIdx = INDEX_NONE;
+				FVector BaseRayPt = FVector::ZeroVector;
 				{
 					double BaseRayProj = -DBL_MAX;
-					FVector BaseRayPt = FVector::ZeroVector;
-					int32 BaseRayTriIdx = INDEX_NONE;
 					if (BaseBodyGrid.TraceOutwardSurfaceAlongRay(
 						BaseBody.Positions, ParticleOrigin, OutDir, SharedMaxBackCm, kOrderInvariantMaxFwdRayCm, BaseRayProj, BaseRayPt,
 						kShellSeamAirBarrierCm, /*bStopAtForwardOpenAirBarrier=*/true, /*bPreferNearestPositive=*/false,
 						nullptr, nullptr, nullptr, &BaseRayTriIdx, nullptr, &BaseOpenAirBarrierS))
 					{
+						bHitBaseRay = true;
 						BaseSkinProjCm = BaseRayProj;
 						if (!bFoundClosestBase && BaseRayTriIdx != INDEX_NONE)
 						{
@@ -2591,10 +2593,11 @@ namespace ADO_NS
 				FVector RayHitPt = FVector::ZeroVector;
 				FVector HitBasePt = FVector::ZeroVector;
 				bool bHasHitBasePt = false;
+				int32 TargetHitTriIdx = INDEX_NONE;
 				const bool bHitExpandedSkin = TargetBodyGrid.TraceOutwardSurfaceAlongRay(
 					TargetBody.Positions, ParticleOrigin, OutDir, SharedMaxBackCm, kOrderInvariantMaxFwdRayCm, ExpandedSkinProjCm, RayHitPt,
 					kShellSeamAirBarrierCm, /*bStopAtForwardOpenAirBarrier=*/true, /*bPreferNearestPositive=*/false,
-					MatchedBasePosPtr, &HitBasePt, &bHasHitBasePt, nullptr,
+					MatchedBasePosPtr, &HitBasePt, &bHasHitBasePt, &TargetHitTriIdx,
 					bCanCheckArrivedOverhangs ? &ArrivedOverhangRef : nullptr);
 
 				if (bHitExpandedSkin && BaseSkinProjCm <= -1.0e5 && bHasHitBasePt)
@@ -2606,7 +2609,31 @@ namespace ADO_NS
 				double ColliderOuterProjCm = -DBL_MAX;
 				EvaluateColliderHorizonAgainstParticle(ExpandedColliders, ParticleOrigin, OutDir, MD, bCenterInv, ColliderOuterProjCm);
 
-				const double SkinDeltaCm = (bHitExpandedSkin && BaseSkinProjCm > -1.0e5)
+				// An unmoved target triangle (< 0.4 mm 3D displacement) can only represent a genuine skin horizon increase when a
+				// closer occluding triangle hit along the identical ray on BaseBody moved/slid away to reveal a geodesically local
+				// outer layer — preventing off-ray BaseCP or cross-feature fallbacks from fabricating expansion on stationary skin.
+				bool bValidSkinHorizonDelta = true;
+				if (bHitExpandedSkin && bHasHitBasePt && FVector::DistSquared(RayHitPt, HitBasePt) < (0.04 * 0.04))
+				{
+					bValidSkinHorizonDelta = false;
+					if (bHitBaseRay && MatchedBasePosPtr != nullptr &&
+						BaseBodyGrid.Tris.IsValidIndex(BaseRayTriIdx) &&
+						TargetBodyGrid.Tris.IsValidIndex(TargetHitTriIdx))
+					{
+						const auto& BTri = BaseBodyGrid.Tris[BaseRayTriIdx];
+						const auto& TTri = TargetBodyGrid.Tris[TargetHitTriIdx];
+						const float MaxBaseOccluderMoveSq = FMath::Max3(
+							FVector3f::DistSquared(TargetBody.Positions[BTri.I0], BaseBody.Positions[BTri.I0]),
+							FVector3f::DistSquared(TargetBody.Positions[BTri.I1], BaseBody.Positions[BTri.I1]),
+							FVector3f::DistSquared(TargetBody.Positions[BTri.I2], BaseBody.Positions[BTri.I2]));
+						if (MaxBaseOccluderMoveSq >= (0.04f * 0.04f) &&
+							BaseGeodesicGraph.IsGeodesicallyLocal(BTri.I0, BTri.I1, BTri.I2, BaseRayPt, TTri.I0, TTri.I1, TTri.I2, HitBasePt, OutDir))
+						{
+							bValidSkinHorizonDelta = true;
+						}
+					}
+				}
+				const double SkinDeltaCm = (bHitExpandedSkin && bValidSkinHorizonDelta && BaseSkinProjCm > -1.0e5)
 					? (ExpandedSkinProjCm - BaseSkinProjCm)
 					: 0.0;
 				const bool bInExpandingRegion =
