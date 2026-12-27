@@ -1,6 +1,7 @@
 // Copyright 2026 Solarian Industries LLC. All Rights Reserved.
 
 #include "ADO/ADO_MultiComponent.h"
+#include "ADO/ADO_OpticsShared.h"
 #include "ADO/ADO_PngStrip.h"
 #include "ADO/ADO_RhiGuards.h"
 
@@ -50,23 +51,6 @@ namespace ADO_NS
 			return false;
 		}
 
-		static bool IsComponentPurelyTranslucentMaterial(const UPrimitiveComponent* Prim)
-		{
-			if (!Prim) return false;
-			const int32 NumMats = Prim->GetNumMaterials();
-			if (NumMats <= 0) return false;
-			for (int32 i = 0; i < NumMats; ++i)
-			{
-				const UMaterialInterface* Mat = Prim->GetMaterial(i);
-				// A null slot renders opaque WorldGridMaterial on GPU — do not classify as purely translucent.
-				if (!Mat || !IsTranslucentBlendMode(Mat->GetBlendMode()))
-				{
-					return false;
-				}
-			}
-			return true;
-		}
-
 		static bool IsNonSurfaceMeshComponent(const UPrimitiveComponent* Prim)
 		{
 			if (!Prim) return true;
@@ -82,43 +66,6 @@ namespace ADO_NS
 				}
 			}
 			return false;
-		}
-
-		static void MergeSoftwareTranslucentIntoCompositeAov(
-			FAovFrame& InOutComposite,
-			const TArray<const FActualGpuMeshReadbackData*>& PurelyTranslucentGeoms,
-			const FVector& CamLoc,
-			const FRotator& CamRot,
-			float OrthoWidth,
-			int32 Res,
-			float MaxValidDepth)
-		{
-			if (PurelyTranslucentGeoms.Num() == 0) return;
-			const int32 TotalPx = Res * Res;
-			if (InOutComposite.DepthPixels.Num() != TotalPx) return;
-			FAovFrame SwOverlay;
-			FCaptureSession::SoftwareRasterizeAovFrame(PurelyTranslucentGeoms, CamLoc, CamRot, /*bOrtho=*/true, OrthoWidth, Res, SwOverlay);
-			if (SwOverlay.DepthPixels.Num() != TotalPx || SwOverlay.NormalPixels.Num() != TotalPx) return;
-			const bool bHasBase = (InOutComposite.BaseColorPixels.Num() == TotalPx);
-			const bool bHasNorm = (InOutComposite.NormalPixels.Num() == TotalPx);
-			for (int32 i = 0; i < TotalPx; ++i)
-			{
-				const float SwD = SwOverlay.DepthPixels[i].R;
-				if (!FMath::IsFinite(SwD) || SwD <= 0.5f || SwD >= MaxValidDepth) continue;
-				const float GpuD = InOutComposite.DepthPixels[i].R;
-				if (!FMath::IsFinite(GpuD) || GpuD <= 0.5f || GpuD >= MaxValidDepth || SwD < GpuD)
-				{
-					InOutComposite.DepthPixels[i].R = SwD;
-					if (bHasNorm)
-					{
-						InOutComposite.NormalPixels[i] = SwOverlay.NormalPixels[i];
-					}
-					if (bHasBase && (!FMath::IsFinite(GpuD) || GpuD >= MaxValidDepth))
-					{
-						InOutComposite.BaseColorPixels[i] = FLinearColor(0.55f, 0.58f, 0.64f, 1.0f);
-					}
-				}
-			}
 		}
 
 		// Rasterize TRUE unflipped geometric triangle face normals for an outer garment into an orthographic view grid.
@@ -582,7 +529,7 @@ namespace ADO_NS
 		for (int32 i = 0; i < VisibleComps.Num(); ++i)
 		{
 			LayerRanks[i] = ClassifyComponentLayerRank(VisibleComps[i]);
-			CompIsPurelyTranslucent[i] = MultiComponentInternal::IsComponentPurelyTranslucentMaterial(VisibleComps[i]);
+			CompIsPurelyTranslucent[i] = IsComponentPurelyTranslucentMaterial(VisibleComps[i]);
 			CompIsDitheredMasked[i] = ComponentUsesDitheredMaskedOpacity(VisibleComps[i]);
 			CompIsTwoSided[i] = MultiComponentInternal::DoesComponentUseAnyTwoSidedMaterial(VisibleComps[i]);
 			if (CompIsDitheredMasked[i])
@@ -966,8 +913,8 @@ namespace ADO_NS
 				if (vIdx == 0)
 				{
 					Session.CaptureAovFrame(BuildLiveVisibleComps(), CamLoc, CamRot, /*bOrtho=*/true, OrthoWidth, /*bBase=*/true, /*bHdr=*/!OptionalDiagnosticStripPngPath.IsEmpty(), CompAllAov);
-					MultiComponentInternal::MergeSoftwareTranslucentIntoCompositeAov(
-						CompAllAov, PurelyTranslucentGeoms, CamLoc, CamRot, OrthoWidth, SafeRes, MaxValidDepth);
+					MergeSoftwareTranslucentIntoAovFrame(
+						CompAllAov, PurelyTranslucentGeoms, CamLoc, CamRot, /*bOrthographic=*/true, OrthoWidth, SafeRes, MaxValidDepth);
 				}
 				for (int32 c = 0; c < VisibleComps.Num(); ++c)
 				{
@@ -1871,8 +1818,8 @@ namespace ADO_NS
 					if (Session.HasHardwareRhi())
 					{
 						Session.CaptureAovFrame(BuildLiveVisibleComps(), WorstViewCamLoc, WorstViewCamRot, /*bOrtho=*/true, OrthoWidth, /*bBase=*/true, /*bHdr=*/true, WorstCompositeAov);
-						MultiComponentInternal::MergeSoftwareTranslucentIntoCompositeAov(
-							WorstCompositeAov, PurelyTranslucentGeoms, WorstViewCamLoc, WorstViewCamRot, OrthoWidth, SafeRes, CamDist + MaxSpan * 2.0f);
+						MergeSoftwareTranslucentIntoAovFrame(
+							WorstCompositeAov, PurelyTranslucentGeoms, WorstViewCamLoc, WorstViewCamRot, /*bOrthographic=*/true, OrthoWidth, SafeRes, CamDist + MaxSpan * 2.0f);
 					}
 
 					const FString WorstFooter = FString::Printf(
@@ -1918,8 +1865,8 @@ namespace ADO_NS
 					if (Session.HasHardwareRhi())
 					{
 						Session.CaptureAovFrame(BuildLiveVisibleComps(), ZoomCamLoc, ZoomCamRot, /*bOrtho=*/true, 24.0f, /*bBase=*/true, /*bHdr=*/true, ZoomAov);
-						MultiComponentInternal::MergeSoftwareTranslucentIntoCompositeAov(
-							ZoomAov, PurelyTranslucentGeoms, ZoomCamLoc, ZoomCamRot, 24.0f, SafeRes, static_cast<float>(ZoomDist) + MaxSpan * 2.0f);
+						MergeSoftwareTranslucentIntoAovFrame(
+							ZoomAov, PurelyTranslucentGeoms, ZoomCamLoc, ZoomCamRot, /*bOrthographic=*/true, 24.0f, SafeRes, static_cast<float>(ZoomDist) + MaxSpan * 2.0f);
 					}
 					else
 					{

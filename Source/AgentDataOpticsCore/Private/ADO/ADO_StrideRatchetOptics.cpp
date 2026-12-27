@@ -6,6 +6,7 @@
 
 #if ADO_WITH_STRIDE_RATCHET_OPTICS
 
+#include "ADO/ADO_OpticsShared.h"
 #include "ADO/ADO_PngStrip.h"
 #include "ADO/ADO_RhiGuards.h"
 
@@ -81,42 +82,6 @@ namespace ADO_NS
 			TBitArray<> ValidMask;
 			TBitArray<> IsClothSectionVert;
 		};
-
-		static bool GetSkelUpdateClothInEditor(const USkeletalMeshComponent* Comp)
-		{
-#if WITH_EDITOR
-			return Comp ? Comp->GetUpdateClothInEditor() : false;
-#else
-			(void)Comp;
-			return false;
-#endif
-		}
-
-		static void SetSkelUpdateClothInEditor(USkeletalMeshComponent* Comp, bool bValue)
-		{
-			if (Comp)
-			{
-				Comp->SetUpdateClothInEditor(bValue);
-			}
-		}
-
-		static bool GetSkelUpdateAnimInEditor(const USkeletalMeshComponent* Comp)
-		{
-#if WITH_EDITOR
-			return Comp ? Comp->GetUpdateAnimationInEditor() : false;
-#else
-			(void)Comp;
-			return false;
-#endif
-		}
-
-		static void SetSkelUpdateAnimInEditor(USkeletalMeshComponent* Comp, bool bValue)
-		{
-			if (Comp)
-			{
-				Comp->SetUpdateAnimationInEditor(bValue);
-			}
-		}
 
 		static void BuildRefBoneCS(const FReferenceSkeleton& RefSkel, TArray<FTransform>& OutBoneCS)
 		{
@@ -1694,7 +1659,7 @@ namespace ADO_NS
 				S.PrevData = C->AnimationData;
 				S.bPrevEnableAnim = (C->bEnableAnimation != 0);
 				S.bPrevSuppress = (C->bSuppressNotifyEventDispatch != 0);
-				S.bPrevAnimInEditor = GetSkelUpdateAnimInEditor(C);
+				S.bPrevAnimInEditor = GetSkelUpdateAnimationInEditor(C);
 				S.PrevCSTransforms = C->GetComponentSpaceTransforms();
 				if (UAnimSingleNodeInstance* SNI = (S.PrevMode == EAnimationMode::AnimationSingleNode) ? C->GetSingleNodeInstance() : nullptr)
 				{
@@ -1786,7 +1751,7 @@ namespace ADO_NS
 				FSavedClothComp St;
 				St.Comp = C;
 				St.PrevForcedLod = C->GetForcedLOD();
-				St.bAnimInEditor = GetSkelUpdateAnimInEditor(C);
+				St.bAnimInEditor = GetSkelUpdateAnimationInEditor(C);
 				St.bClothInEditor = GetSkelUpdateClothInEditor(C);
 				St.VisTick = C->VisibilityBasedAnimTickOption;
 				St.bWaitParallel = (C->bWaitForParallelClothTask != 0);
@@ -1798,7 +1763,7 @@ namespace ADO_NS
 					C->bSuppressNotifyEventDispatch = true;
 					C->bWaitForParallelClothTask = false;
 					C->VisibilityBasedAnimTickOption = EVisibilityBasedAnimTickOption::AlwaysTickPoseAndRefreshBones;
-					SetSkelUpdateAnimInEditor(C, true);
+					SetSkelUpdateAnimationInEditor(C, true);
 					SetSkelUpdateClothInEditor(C, true);
 					if (C->GetClothingSimulationInteractor() == nullptr)
 					{
@@ -1865,7 +1830,7 @@ namespace ADO_NS
 					if (USkeletalMeshComponent* C = S.Comp.Get(); IsValid(C))
 					{
 						C->bSuppressNotifyEventDispatch = S.bSuppress;
-						SetSkelUpdateAnimInEditor(C, S.bAnimInEditor);
+						SetSkelUpdateAnimationInEditor(C, S.bAnimInEditor);
 						SetSkelUpdateClothInEditor(C, S.bClothInEditor);
 						C->VisibilityBasedAnimTickOption = S.VisTick;
 						C->bWaitForParallelClothTask = S.bWaitParallel;
@@ -1879,14 +1844,14 @@ namespace ADO_NS
 				if (USkeletalMeshComponent* B = SavedBodyAnim.Comp.Get(); IsValid(B))
 				{
 					B->bSuppressNotifyEventDispatch = SavedBodyAnim.bPrevSuppress;
-					SetSkelUpdateAnimInEditor(B, SavedBodyAnim.bPrevAnimInEditor);
+					SetSkelUpdateAnimationInEditor(B, SavedBodyAnim.bPrevAnimInEditor);
 				}
 				if (bScrubGarmentDirectly)
 				{
 					if (USkeletalMeshComponent* G = SavedGarmentAnim.Comp.Get(); IsValid(G))
 					{
 						G->bSuppressNotifyEventDispatch = SavedGarmentAnim.bPrevSuppress;
-						SetSkelUpdateAnimInEditor(G, SavedGarmentAnim.bPrevAnimInEditor);
+						SetSkelUpdateAnimationInEditor(G, SavedGarmentAnim.bPrevAnimInEditor);
 					}
 				}
 				if (UWorld* W = WeakWorld.Get(); IsValid(W))
@@ -1900,7 +1865,7 @@ namespace ADO_NS
 				if (!IsValid(C) || !C->IsRegistered()) return;
 				C->bSuppressNotifyEventDispatch = true;
 				C->bEnableAnimation = true;
-				SetSkelUpdateAnimInEditor(C, true);
+				SetSkelUpdateAnimationInEditor(C, true);
 				C->SetAnimationMode(EAnimationMode::AnimationSingleNode);
 				if (C->GetSingleNodeInstance() == nullptr) C->InitAnim(true);
 				C->SetAnimation(LocomotionAnimation);

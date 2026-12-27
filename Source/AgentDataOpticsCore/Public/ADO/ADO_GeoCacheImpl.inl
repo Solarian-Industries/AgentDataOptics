@@ -6,6 +6,7 @@
 #pragma once
 
 #include "ADO/ADO_DeformationDiff.h"
+#include "ADO/ADO_OpticsShared.h"
 #include "ADO/ADO_PngStrip.h"
 #include "ADO/ADO_RhiGuards.h"
 
@@ -26,105 +27,6 @@ namespace ADO_NS
 {
 	namespace GeoCacheImpl
 	{
-		struct FSpatialPointCloud
-		{
-			TArray<FVector> Points;
-			TArray<FVector> Normals;
-			TMap<FInt64Vector, TArray<int32>> Cells;
-			FVector Origin = FVector::ZeroVector;
-			double CellSizeCm = 2.0;
-
-			void Build(const TArray<FVector>& InPoints, const TArray<FVector>& InNormals, double InCellSizeCm)
-			{
-				Points = InPoints;
-				Normals = InNormals;
-				CellSizeCm = FMath::Max(InCellSizeCm, 0.5);
-				Origin = (Points.Num() > 0) ? Points[0] : FVector::ZeroVector;
-				Cells.Reset();
-				for (int32 i = 0; i < Points.Num(); ++i)
-				{
-					Cells.FindOrAdd(ToCell(Points[i])).Add(i);
-				}
-			}
-
-			FInt64Vector ToCell(const FVector& P) const
-			{
-				return FInt64Vector(
-					FMath::FloorToInt64((P.X - Origin.X) / CellSizeCm),
-					FMath::FloorToInt64((P.Y - Origin.Y) / CellSizeCm),
-					FMath::FloorToInt64((P.Z - Origin.Z) / CellSizeCm));
-			}
-
-			int32 QueryNearestIndex(const FVector& Q, double& OutDistCm, int32 MaxRadius = 4, const FVector* OptionalTargetNormal = nullptr) const
-			{
-				OutDistCm = 0.0;
-				if (Points.Num() == 0) return INDEX_NONE;
-				const bool bUseNormTieBreak =
-					(OptionalTargetNormal != nullptr && !OptionalTargetNormal->IsNearlyZero() && Normals.Num() == Points.Num());
-				const FInt64Vector Base = ToCell(Q);
-				double BestD2 = DBL_MAX;
-				double BestNormDot = -2.0;
-				int32 BestIdx = INDEX_NONE;
-
-				auto ConsiderCandidate = [&](int32 Idx)
-				{
-					const double D2 = FVector::DistSquared(Q, Points[Idx]);
-					if (bUseNormTieBreak)
-					{
-						const FVector& CN = Normals[Idx];
-						const double NDot = (!CN.ContainsNaN() && !CN.IsNearlyZero()) ? FVector::DotProduct(*OptionalTargetNormal, CN) : -2.0;
-						if (BestIdx == INDEX_NONE || D2 < BestD2 - 1.0e-6 || (FMath::Abs(D2 - BestD2) <= 1.0e-6 && NDot > BestNormDot))
-						{
-							BestD2 = D2;
-							BestNormDot = NDot;
-							BestIdx = Idx;
-						}
-					}
-					else if (D2 < BestD2)
-					{
-						BestD2 = D2;
-						BestIdx = Idx;
-					}
-				};
-
-				for (int32 r = 0; r <= MaxRadius; ++r)
-				{
-					for (int32 dz = -r; dz <= r; ++dz)
-					{
-						for (int32 dy = -r; dy <= r; ++dy)
-						{
-							for (int32 dx = -r; dx <= r; ++dx)
-							{
-								if (r > 0 && FMath::Abs(dx) != r && FMath::Abs(dy) != r && FMath::Abs(dz) != r) continue;
-								if (const TArray<int32>* Bucket = Cells.Find(FInt64Vector(Base.X + dx, Base.Y + dy, Base.Z + dz)))
-								{
-									for (int32 Idx : *Bucket)
-									{
-										ConsiderCandidate(Idx);
-									}
-								}
-							}
-						}
-					}
-					const double Bound = FMath::Max(0.0, static_cast<double>(r) * CellSizeCm);
-					// When normal tie-breaking is active, always search at least r == 1 (27 cells) so coincident
-					// hard-edge / UV-seam / two-sided split vertices straddling a cell boundary compete fairly!
-					const bool bCanEarlyExit = (!bUseNormTieBreak || r >= 1);
-					if (bCanEarlyExit && BestIdx != INDEX_NONE && BestD2 <= Bound * Bound) break;
-				}
-				const double MaxBound = FMath::Max(0.0, static_cast<double>(MaxRadius) * CellSizeCm);
-				if (BestIdx == INDEX_NONE || BestD2 > MaxBound * MaxBound)
-				{
-					for (int32 i = 0; i < Points.Num(); ++i)
-					{
-						ConsiderCandidate(i);
-					}
-				}
-				OutDistCm = (BestIdx != INDEX_NONE) ? FMath::Sqrt(BestD2) : 0.0;
-				return BestIdx;
-			}
-		};
-
 		inline float QuantileSorted(const TArray<float>& Sorted, float Q)
 		{
 			if (Sorted.Num() == 0) return 0.0f;
@@ -601,8 +503,28 @@ namespace ADO_NS
 					CacheBox += CacheWorldPos[ci];
 				}
 				const double CellCm = CacheBox.IsValid ? FMath::Clamp(CacheBox.GetSize().GetMax() / 40.0, 0.8, 5.0) : 2.0;
-				FSpatialPointCloud Cloud;
+				FNormalGatedPointCloud Cloud;
 				Cloud.Build(FiniteCachePos, FiniteCacheNorm, CellCm);
+
+				bool bTargetNormalsNonUniform = false;
+				if (bHasCacheNormals && TargetGeom->WorldNormals.Num() == NumTargetV && NumTargetV > 1)
+				{
+					bool bHaveFirstN = false;
+					FVector FirstN = FVector::ZeroVector;
+					for (int32 vi = 0; vi < NumTargetV; ++vi)
+					{
+						if (TargetGeom->ValidSectionVertexMask.IsValidIndex(vi) && !TargetGeom->ValidSectionVertexMask[vi]) continue;
+						const FVector& RawN = TargetGeom->WorldNormals[vi];
+						if (!IsFiniteVec(RawN)) continue;
+						const FVector N = RawN.GetSafeNormal();
+						if (N.IsNearlyZero()) continue;
+						if (!bHaveFirstN) { FirstN = N; bHaveFirstN = true; }
+						else if (FVector::DotProduct(FirstN, N) < 0.999) { bTargetNormalsNonUniform = true; break; }
+					}
+				}
+				const ENearestNormalPolicy CacheQueryPolicy = (bHasCacheNormals && bTargetNormalsNonUniform)
+					? ENearestNormalPolicy::SameHemispherePreferred
+					: ENearestNormalPolicy::CollinearCoLocatedTieBreak;
 
 				for (int32 v = 0; v < NumTargetV; ++v)
 				{
@@ -619,7 +541,13 @@ namespace ADO_NS
 						: FVector::ZeroVector;
 					const FVector QueryTN = IsFiniteVec(QueryRawTN) ? QueryRawTN.GetSafeNormal() : FVector::ZeroVector;
 					double DistCm = 0.0;
-					const int32 NearIdx = Cloud.QueryNearestIndex(TP, DistCm, 4, !QueryTN.IsNearlyZero() ? &QueryTN : nullptr);
+					const int32 NearIdx = Cloud.QueryNearestIndex(
+						TP,
+						DistCm,
+						4,
+						!QueryTN.IsNearlyZero() ? &QueryTN : nullptr,
+						CacheQueryPolicy,
+						-0.25);
 					if (NearIdx == INDEX_NONE) continue;
 					const float ErrMm = static_cast<float>(DistCm * 10.0);
 					if (!FMath::IsFinite(ErrMm))

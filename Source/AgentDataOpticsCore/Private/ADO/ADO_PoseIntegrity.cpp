@@ -6,6 +6,7 @@
 
 #if ADO_WITH_POSE_INTEGRITY
 
+#include "ADO/ADO_OpticsShared.h"
 #include "ADO/ADO_PngStrip.h"
 #include "ADO/ADO_RhiGuards.h"
 #include "ADO/ADO_SkinCache.h"
@@ -1241,6 +1242,15 @@ namespace ADO_NS
 		{
 			if (FaceComponent->bEnableAnimation)
 			{
+				FSkeletalAuditGuardOptions FaceReinitOpts;
+				FaceReinitOpts.bEnableEditorAnimation = true;
+				FaceReinitOpts.bSuppressNotifies = true;
+				FaceReinitOpts.bDisableURO = true;
+				FaceReinitOpts.bUnpauseAnims = true;
+				FaceReinitOpts.bForceAlwaysTickPose = false;
+				FaceReinitOpts.bForceEnableAnimation = false;
+				FScopedSkeletalAuditGuard FaceReinitGuard(FaceComponent, FaceReinitOpts);
+
 				FaceComponent->InitAnim(/*bForceReinit=*/true);
 				if (!WeakFace.IsValid())
 				{
@@ -1267,6 +1277,13 @@ namespace ADO_NS
 				{
 					Report.bSuccess = false;
 					Report.SummaryLog = TEXT("[AgentDataOptics — WholeRigHeadPoseFix] FAIL: FaceComponent became invalid during RefreshBoneTransforms.");
+					return Report;
+				}
+				FinalizeBoneTransformsAndRefreshFollowers(FaceComponent, /*bMarkRenderDirty=*/true);
+				if (!WeakFace.IsValid())
+				{
+					Report.bSuccess = false;
+					Report.SummaryLog = TEXT("[AgentDataOptics — WholeRigHeadPoseFix] FAIL: FaceComponent became invalid during FinalizeBoneTransform.");
 					return Report;
 				}
 			}
@@ -2102,11 +2119,27 @@ namespace ADO_NS
 				{
 					if (BodyComp->bEnableAnimation)
 					{
+						FSkeletalAuditGuardOptions BodyRefreshOpts;
+						BodyRefreshOpts.bEnableEditorAnimation = true;
+						BodyRefreshOpts.bSuppressNotifies = true;
+						BodyRefreshOpts.bDisableURO = true;
+						BodyRefreshOpts.bUnpauseAnims = true;
+						BodyRefreshOpts.bForceAlwaysTickPose = false;
+						BodyRefreshOpts.bForceEnableAnimation = false;
+						FScopedSkeletalAuditGuard BodyRefreshGuard(BodyComp, BodyRefreshOpts);
+
 						BodyComp->RefreshBoneTransforms();
 						if (!WeakBodyComp.IsValid() || !WeakTargetActor.IsValid())
 						{
 							Report.bSuccess = false;
 							Report.SummaryLog = TEXT("[AgentDataOptics — UafEditorPoseFix] FAIL: BodyComponent or TargetActor became invalid during RefreshBoneTransforms.");
+							return Report;
+						}
+						FinalizeBoneTransformsAndRefreshFollowers(BodyComp, /*bMarkRenderDirty=*/true);
+						if (!WeakBodyComp.IsValid() || !WeakTargetActor.IsValid())
+						{
+							Report.bSuccess = false;
+							Report.SummaryLog = TEXT("[AgentDataOptics — UafEditorPoseFix] FAIL: BodyComponent or TargetActor became invalid during FinalizeBoneTransform.");
 							return Report;
 						}
 						BodyComp = WeakBodyComp.Get();

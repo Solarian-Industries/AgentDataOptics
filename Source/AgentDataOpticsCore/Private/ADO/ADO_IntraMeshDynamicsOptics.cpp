@@ -4,6 +4,7 @@
 
 #if ADO_WITH_INTRAMESH_DYNAMICS_OPTICS
 
+#include "ADO/ADO_OpticsShared.h"
 #include "ADO/ADO_PngStrip.h"
 #include "ADO/ADO_RhiGuards.h"
 
@@ -44,52 +45,6 @@ namespace ADO_NS
 {
 	namespace IntraMeshDynamicsInternal
 	{
-		static FVector ClosestPointOnTriangle(const FVector& P, const FVector& A, const FVector& B, const FVector& C)
-		{
-			const FVector AB = B - A;
-			const FVector AC = C - A;
-			const FVector AP = P - A;
-			const double D1 = FVector::DotProduct(AB, AP);
-			const double D2 = FVector::DotProduct(AC, AP);
-			if (D1 <= 0.0 && D2 <= 0.0) return A;
-
-			const FVector BP = P - B;
-			const double D3 = FVector::DotProduct(AB, BP);
-			const double D4 = FVector::DotProduct(AC, BP);
-			if (D3 >= 0.0 && D4 <= D3) return B;
-
-			const double VC = D1 * D4 - D3 * D2;
-			if (VC <= 0.0 && D1 >= 0.0 && D3 <= 0.0)
-			{
-				const double Den = D1 - D3;
-				return A + AB * ((FMath::Abs(Den) > 1.0e-12) ? (D1 / Den) : 0.0);
-			}
-
-			const FVector CP = P - C;
-			const double D5 = FVector::DotProduct(AB, CP);
-			const double D6 = FVector::DotProduct(AC, CP);
-			if (D6 >= 0.0 && D5 <= D6) return C;
-
-			const double VB = D5 * D2 - D1 * D6;
-			if (VB <= 0.0 && D2 >= 0.0 && D6 <= 0.0)
-			{
-				const double Den = D2 - D6;
-				return A + AC * ((FMath::Abs(Den) > 1.0e-12) ? (D2 / Den) : 0.0);
-			}
-
-			const double VA = D3 * D6 - D5 * D4;
-			if (VA <= 0.0 && (D4 - D3) >= 0.0 && (D5 - D6) >= 0.0)
-			{
-				const double Den = (D4 - D3) + (D5 - D6);
-				return B + (C - B) * ((FMath::Abs(Den) > 1.0e-12) ? ((D4 - D3) / Den) : 0.0);
-			}
-
-			const double Sum = VA + VB + VC;
-			if (FMath::Abs(Sum) <= 1.0e-12) return A;
-			const double Inv = 1.0 / Sum;
-			return A + AB * (VB * Inv) + AC * (VC * Inv);
-		}
-
 		static bool IsExplicitAuxChainBoneToken(const FString& BoneName)
 		{
 			const FString Low = BoneName.ToLower();
@@ -282,7 +237,7 @@ namespace ADO_NS
 				for (int32 TIdx : CandidateTris)
 				{
 					const FCoreHullTri& T = Tris[TIdx];
-					const FVector CP = ClosestPointOnTriangle(QueryPt, Positions[T.I0], Positions[T.I1], Positions[T.I2]);
+					const FVector CP = ClosestPointOnTriangle3D(QueryPt, Positions[T.I0], Positions[T.I1], Positions[T.I2]);
 					const double D2 = FVector::DistSquared(QueryPt, CP);
 					if (D2 < BestD2)
 					{
@@ -302,7 +257,7 @@ namespace ADO_NS
 				for (int32 TIdx : CandidateTris)
 				{
 					const FCoreHullTri& T = Tris[TIdx];
-					const FVector CP = ClosestPointOnTriangle(BestCP, Positions[T.I0], Positions[T.I1], Positions[T.I2]);
+					const FVector CP = ClosestPointOnTriangle3D(BestCP, Positions[T.I0], Positions[T.I1], Positions[T.I2]);
 					if (FVector::DistSquared(CP, BestCP) <= 0.20 * 0.20)
 					{
 						AvgOutwardNormal += T.OutwardNormal;
@@ -315,8 +270,30 @@ namespace ADO_NS
 				}
 
 				const FVector InwardVec = BestCP - QueryPt;
-				const double InwardCos = FVector::DotProduct(InwardVec.GetSafeNormal(), AvgOutwardNormal);
+				const FVector OutRayDir = InwardVec.GetSafeNormal();
+				const double InwardCos = FVector::DotProduct(OutRayDir, AvgOutwardNormal);
 				if (InwardCos <= 0.25)
+				{
+					return 0.0f;
+				}
+
+				// 1D signed solid-winding confirmation along QueryPt -> BestCP so vertices sitting outside
+				// behind a thin opposing fold or inside a narrow cleavage/axilla crevice never false-flag!
+				const bool bConfirmedInterior = ConfirmInteriorPointBySignedRayWinding(
+					QueryPt,
+					OutRayDir,
+					MaxDepthCm + 1.0,
+					CandidateTris,
+					[this, &Positions](int32 TIdx, FVector& OutP0, FVector& OutP1, FVector& OutP2, FVector& OutN) -> bool
+					{
+						const FCoreHullTri& T = Tris[TIdx];
+						OutP0 = Positions[T.I0];
+						OutP1 = Positions[T.I1];
+						OutP2 = Positions[T.I2];
+						OutN = T.OutwardNormal;
+						return !OutN.IsNearlyZero();
+					});
+				if (!bConfirmedInterior)
 				{
 					return 0.0f;
 				}
@@ -1154,7 +1131,7 @@ namespace ADO_NS
 								// Inner lining normal opposes outer shell normal
 								if (FVector::DotProduct(NV, OutN) > -0.68) continue;
 
-								const FVector CP = ClosestPointOnTriangle(PV, RestPos[I0], RestPos[I1], RestPos[I2]);
+								const FVector CP = ClosestPointOnTriangle3D(PV, RestPos[I0], RestPos[I1], RestPos[I2]);
 								const double D2 = FVector::DistSquared(PV, CP);
 								if (D2 < 0.04 * 0.04 || D2 >= BestD2) continue;
 
@@ -1245,7 +1222,7 @@ namespace ADO_NS
 									for (int32 TIdx : *B)
 									{
 										const FCoreHullTri& T = RestCoreHull.Tris[TIdx];
-										const FVector CP = ClosestPointOnTriangle(RestPos[v], RestPos[T.I0], RestPos[T.I1], RestPos[T.I2]);
+										const FVector CP = ClosestPointOnTriangle3D(RestPos[v], RestPos[T.I0], RestPos[T.I1], RestPos[T.I2]);
 										const double D2 = FVector::DistSquared(RestPos[v], CP);
 										if (D2 < BestD2 && FVector::DotProduct(RestPos[v] - CP, T.OutwardNormal) >= -0.05)
 										{
@@ -1426,7 +1403,7 @@ namespace ADO_NS
 					const FVector AvgVN = Geom.WorldNormals[Pair.OuterI0] + Geom.WorldNormals[Pair.OuterI1] + Geom.WorldNormals[Pair.OuterI2];
 					if (!AvgVN.IsNearlyZero() && FVector::DotProduct(OutN, AvgVN) < 0.0) OutN = -OutN;
 				}
-				const FVector CP = ClosestPointOnTriangle(PInner, A, B, C);
+				const FVector CP = ClosestPointOnTriangle3D(PInner, A, B, C);
 				const FVector Delta = PInner - CP;
 				const double DistSq = Delta.SizeSquared();
 				if (DistSq > 1.8 * 1.8) continue;
@@ -1471,8 +1448,6 @@ namespace ADO_NS
 
 		if (bCanStepTemporal)
 		{
-			const bool bSavedEnableAnim = SkelComp->bEnableAnimation;
-			const bool bSavedSuppressNotifies = static_cast<bool>(SkelComp->bSuppressNotifyEventDispatch);
 			const EAnimationMode::Type SavedAnimMode = SkelComp->GetAnimationMode();
 			const FSingleAnimationPlayData SavedAnimData = SkelComp->AnimationData;
 			const TArray<FTransform> SavedCS = SkelComp->GetComponentSpaceTransforms();
@@ -1483,6 +1458,26 @@ namespace ADO_NS
 			const bool bSavedPlaying = PrevSNI ? PrevSNI->IsPlaying() : SavedAnimData.bSavedPlaying;
 			const bool bSavedLooping = PrevSNI ? PrevSNI->IsLooping() : SavedAnimData.bSavedLooping;
 			TWeakObjectPtr<UAnimationAsset> SavedSingleAsset = PrevSNI ? PrevSNI->GetCurrentAsset() : SavedAnimData.AnimToPlay.Get();
+
+			// Declared BEFORE the inner pose-restore ON_SCOPE_EXIT so C++ LIFO restores animation state & CS pose
+			// while bUpdateAnimationInEditor/bSuppressNotifyEventDispatch remain active, then AuditGuard restores all flags.
+			FSkeletalAuditGuardOptions TemporalGuardOpts;
+			TemporalGuardOpts.bEnableEditorAnimation = true;
+			TemporalGuardOpts.bSuppressNotifies = true;
+			TemporalGuardOpts.bDisableURO = true;
+			TemporalGuardOpts.bUnpauseAnims = true;
+			TemporalGuardOpts.bForceAlwaysTickPose = true;
+			TemporalGuardOpts.bForceEnableAnimation = true;
+			FScopedSkeletalAuditGuard TemporalAuditGuard(bIsOwnedTemp ? nullptr : SkelComp, TemporalGuardOpts);
+			if (bIsOwnedTemp)
+			{
+				SetSkelUpdateAnimationInEditor(SkelComp, true);
+				SkelComp->bSuppressNotifyEventDispatch = true;
+				SkelComp->bEnableUpdateRateOptimizations = false;
+				SkelComp->bPauseAnims = false;
+				SkelComp->VisibilityBasedAnimTickOption = EVisibilityBasedAnimTickOption::AlwaysTickPoseAndRefreshBones;
+				SkelComp->bEnableAnimation = true;
+			}
 
 			TWeakObjectPtr<USkeletalMeshComponent> WeakSkel(SkelComp);
 			ON_SCOPE_EXIT
@@ -1521,20 +1516,13 @@ namespace ADO_NS
 							C->SetAnimationMode(SavedAnimMode);
 						}
 					}
-					C->bEnableAnimation = bSavedEnableAnim;
-					C->bSuppressNotifyEventDispatch = bSavedSuppressNotifies;
-					if (SavedCS.Num() == C->GetEditableComponentSpaceTransforms().Num())
+					if (!WriteComponentSpaceTransformsAndRefreshFollowers(C, SavedCS))
 					{
-						C->GetEditableComponentSpaceTransforms() = SavedCS;
-						C->FinalizeBoneTransform();
+						FinalizeBoneTransformsAndRefreshFollowers(C, /*bMarkRenderDirty=*/true);
 					}
-					C->RefreshFollowerComponents();
-					C->MarkRenderDynamicDataDirty();
 				}
 			};
 
-			SkelComp->bSuppressNotifyEventDispatch = true;
-			SkelComp->bEnableAnimation = true;
 			const float Dt = 1.0f / 120.0f;
 			float AnimPlayLen = 0.0f;
 			float EffectiveRate = 1.0f;
@@ -1808,34 +1796,12 @@ namespace ADO_NS
 
 		if (!Config.OptionalDiagnosticStripPngPath.IsEmpty())
 		{
-			FVector StripUp = IsValid(WeakSkinned.Get()) ? WeakSkinned->GetComponentTransform().GetUnitAxis(EAxis::Z).GetSafeNormal() : FVector::UpVector;
-			FVector StripLeft = IsValid(WeakSkinned.Get()) ? WeakSkinned->GetComponentTransform().GetUnitAxis(EAxis::X).GetSafeNormal() : FVector::ForwardVector;
-			FVector StripFwd = IsValid(WeakSkinned.Get()) ? WeakSkinned->GetComponentTransform().GetUnitAxis(EAxis::Y).GetSafeNormal() : FVector::RightVector;
-			if (StripUp.IsNearlyZero()) StripUp = FVector::UpVector;
-			if (StripLeft.IsNearlyZero()) StripLeft = FVector::ForwardVector;
-			if (StripFwd.IsNearlyZero()) StripFwd = FVector::RightVector;
-			if (USkinnedMeshComponent* LiveSk = WeakSkinned.Get(); IsValid(LiveSk))
-			{
-				FHumanoidSkeletonLandmarks StripLM;
-				ResolveHumanoidSkeletonLandmarks(LiveSk, StripLM, true);
-				if (StripLM.bHasPelvis && (StripLM.bHasNeck || StripLM.bHasSpineTop))
-				{
-					const FVector Top = StripLM.bHasNeck ? StripLM.NeckLoc : StripLM.SpineTopLoc;
-					const FVector CandUp = (Top - StripLM.PelvisLoc).GetSafeNormal();
-					if (!CandUp.IsNearlyZero()) StripUp = CandUp;
-				}
-				if (StripLM.bHasClavicles || StripLM.bHasUpperArms)
-				{
-					const FVector RawL = StripLM.bHasClavicles ? (StripLM.ClavicleLLoc - StripLM.ClavicleRLoc) : (StripLM.UpperArmLLoc - StripLM.UpperArmRLoc);
-					const FVector OrthoL = (RawL - StripUp * FVector::DotProduct(RawL, StripUp)).GetSafeNormal();
-					if (!OrthoL.IsNearlyZero())
-					{
-						StripLeft = OrthoL;
-						const FVector CandFwd = FVector::CrossProduct(StripUp, StripLeft).GetSafeNormal();
-						if (!CandFwd.IsNearlyZero()) StripFwd = CandFwd;
-					}
-				}
-			}
+			const FIntrinsicCharacterFrame StripFrame = IsValid(WeakSkinned.Get())
+				? DeriveIntrinsicCharacterFrame(WeakSkinned.Get(), /*bAllowRefPoseFallback=*/true)
+				: FIntrinsicCharacterFrame();
+			const FVector StripUp = StripFrame.UpAxis;
+			const FVector StripLeft = StripFrame.LeftAxis;
+			const FVector StripFwd = StripFrame.FwdAxis;
 
 			const int32 SafeRes = FMath::Clamp(Config.StripResolution, 192, 1024);
 			if (ComposeIntraMeshDiagnosticStripPng(

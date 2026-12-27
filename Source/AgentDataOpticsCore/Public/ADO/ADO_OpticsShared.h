@@ -1,0 +1,262 @@
+// Copyright 2026 Solarian Industries LLC. All Rights Reserved.
+// Shared UE 5.9 pure-C++ Data Optics primitives (ZERO UHT macros):
+//  1. Editor-world skeletal/cloth/morph/space-base synchronizers & RAII audit guard
+//  2. Translucent / sheer / glass depth-proxy AOV merging (ortho & perspective)
+//  3. Pose- & rig-invariant intrinsic skeleton/actor coordinate frames
+//  4. 27-neighbor welded vertex clustering, normal-gated point cloud, & 1D signed-winding interior confirmation
+
+#pragma once
+
+#include "CoreMinimal.h"
+#include "Components/SkinnedMeshComponent.h"
+#include "ADO/ADO_Config.h"
+#include "ADO/ADO_Types.h"
+
+class AActor;
+class UPrimitiveComponent;
+class USkeletalMeshComponent;
+
+namespace ADO_NS
+{
+	// -------------------------------------------------------------------------
+	// 1. UE 5.9 Editor-World Skeletal / Cloth / Morph / Space-Base Synchronizers
+	// -------------------------------------------------------------------------
+
+	ADO_API bool GetSkelUpdateAnimationInEditor(const USkeletalMeshComponent* Comp);
+	ADO_API void SetSkelUpdateAnimationInEditor(USkeletalMeshComponent* Comp, bool bValue);
+	ADO_API bool GetSkelUpdateClothInEditor(const USkeletalMeshComponent* Comp);
+	ADO_API void SetSkelUpdateClothInEditor(USkeletalMeshComponent* Comp, bool bValue);
+
+	/**
+	 * Finalizes bone transforms (flipping double-buffered space bases if dirty) BEFORE
+	 * refreshing LeaderPoseComponent followers and marking render dynamic data dirty.
+	 */
+	ADO_API void FinalizeBoneTransformsAndRefreshFollowers(
+		USkinnedMeshComponent* Comp,
+		bool bMarkRenderDirty = true);
+
+	/**
+	 * Directly writes ComponentSpaceTransforms into Comp's editable buffer, marks
+	 * bNeedToFlipSpaceBaseBuffers = true and flips cleanly across both WITH_EDITOR and
+	 * !WITH_EDITOR builds, then refreshes LeaderPoseComponent followers.
+	 */
+	ADO_API bool WriteComponentSpaceTransformsAndRefreshFollowers(
+		USkinnedMeshComponent* Comp,
+		const TArray<FTransform>& NewTransforms);
+
+	/**
+	 * Rebuilds ActiveMorphTargets and MorphTargetWeights by merging AnimInstance / LinkedAnimInstances /
+	 * PostProcessInstance curves FIRST, then overlaying LeaderPoseComponent and explicit SetMorphTarget
+	 * curves STRICTLY LAST — preventing UE 5.9 RefreshBoneTransforms() -> RefreshCurves() from clobbering
+	 * explicit morph weights or advancing animation time.
+	 * When bAlsoRefreshLeaderFollowers is true, propagates updated morph curves to all USkeletalMeshComponent
+	 * followers targeting Comp via LeaderPoseComponent.
+	 */
+	ADO_API void RefreshComponentMorphCurvesWithoutAnimEval(
+		USkeletalMeshComponent* Comp,
+		bool bAlsoRefreshLeaderFollowers = false,
+		bool bFlushEndOfFrame = false);
+
+	/**
+	 * Synchronously ticks Chaos Cloth on Comp for Substeps * SubDt seconds with deterministic
+	 * single-step timing (p.ChaosCloth.UseTimeStepSmoothing=0, p.ClothPhysics.WaitForParallelClothTask=0).
+	 */
+	ADO_API bool StepSkeletalClothSimulationSync(
+		USkeletalMeshComponent* Comp,
+		int32 Substeps,
+		float SubDt);
+
+	struct FSkeletalAuditGuardOptions
+	{
+		bool bEnableEditorAnimation = true;
+		bool bEnableEditorCloth = false;
+		bool bSuppressNotifies = true;
+		bool bDisableURO = true;
+		bool bUnpauseAnims = true;
+		bool bForceAlwaysTickPose = true;
+		bool bForceEnableAnimation = false;
+		bool bCreateTempClothActorsIfNeeded = false;
+		bool bRecreateClothOnRestore = false;
+	};
+
+	/**
+	 * RAII guard for UE 5.9 Editor/PIE skeletal & Chaos Cloth audit stepping.
+	 * Snapshots and restores bUpdateAnimationInEditor, bUpdateClothInEditor, bSuppressNotifyEventDispatch,
+	 * bEnableUpdateRateOptimizations, bPauseAnims, VisibilityBasedAnimTickOption, bWaitForParallelClothTask,
+	 * and bEnableAnimation in exact UE 5.9 dependency order (restoring flags BEFORE RecreateClothingActors
+	 * so transient Editor clothing actors are cleanly released).
+	 *
+	 * Callers that restore saved animation pose/timestamps should do so BEFORE this guard destructs
+	 * (e.g., via an inner ON_SCOPE_EXIT declared after the guard) so the restore tick executes while
+	 * bUpdateAnimationInEditor and bSuppressNotifyEventDispatch remain active.
+	 */
+	class ADO_API FScopedSkeletalAuditGuard
+	{
+	public:
+		FScopedSkeletalAuditGuard() = default;
+		explicit FScopedSkeletalAuditGuard(
+			USkeletalMeshComponent* InComp,
+			const FSkeletalAuditGuardOptions& InOptions = FSkeletalAuditGuardOptions());
+		~FScopedSkeletalAuditGuard();
+
+		FScopedSkeletalAuditGuard(const FScopedSkeletalAuditGuard&) = delete;
+		FScopedSkeletalAuditGuard& operator=(const FScopedSkeletalAuditGuard&) = delete;
+		FScopedSkeletalAuditGuard(FScopedSkeletalAuditGuard&& Other) noexcept;
+		FScopedSkeletalAuditGuard& operator=(FScopedSkeletalAuditGuard&& Other) noexcept;
+
+		void Attach(
+			USkeletalMeshComponent* InComp,
+			const FSkeletalAuditGuardOptions& InOptions = FSkeletalAuditGuardOptions());
+		void Restore();
+
+		bool IsAttached() const { return bAttached; }
+		bool DidCreateTempClothActors() const { return bCreatedTempCloth; }
+		bool GetPrevEnableAnimation() const { return bPrevEnableAnim; }
+		bool GetPrevUpdateAnimationInEditor() const { return bPrevAnimInEditor; }
+		bool GetPrevUpdateClothInEditor() const { return bPrevClothInEditor; }
+		bool GetPrevSuppressNotifies() const { return bPrevSuppressNotifies; }
+		bool GetPrevPauseAnims() const { return bPrevPauseAnims; }
+		bool GetPrevEnableURO() const { return bPrevEnableURO; }
+		EVisibilityBasedAnimTickOption GetPrevVisTick() const { return PrevVisTick; }
+
+	private:
+		TWeakObjectPtr<USkeletalMeshComponent> WeakComp;
+		FSkeletalAuditGuardOptions Options;
+		bool bAttached = false;
+		bool bPrevEnableAnim = true;
+		bool bPrevSuppressNotifies = false;
+		bool bPrevEnableURO = false;
+		bool bPrevPauseAnims = false;
+		EVisibilityBasedAnimTickOption PrevVisTick = EVisibilityBasedAnimTickOption::AlwaysTickPoseAndRefreshBones;
+		bool bPrevWaitParallelCloth = false;
+		bool bPrevAnimInEditor = false;
+		bool bPrevClothInEditor = false;
+		bool bCreatedTempCloth = false;
+	};
+
+	// -------------------------------------------------------------------------
+	// 2. Translucent / Sheer / Glass Depth-Proxy AOV Helpers
+	// -------------------------------------------------------------------------
+
+	/** Returns true when Prim has >= 1 material slot and every slot uses a non-null translucent blend mode. */
+	ADO_API bool IsComponentPurelyTranslucentMaterial(const UPrimitiveComponent* Prim);
+
+	/** Returns true when Prim has at least one material slot using a translucent blend mode. */
+	ADO_API bool DoesComponentUseAnyTranslucentMaterial(const UPrimitiveComponent* Prim);
+
+	/**
+	 * Software-rasterizes TranslucentGeoms into InOutComposite for background (or closer) depth pixels so
+	 * translucent/sheer/glass components invisible to UE 5.9 SCS_SceneDepth still populate DepthPixels and
+	 * geometric NormalPixels. Supports both orthographic (OrthoWidth) and perspective (FOV degrees) cameras.
+	 * When bPreserveExistingHdr is true, live GPU HdrColorPixels are left intact so Lumen/Lookdev HDR checks
+	 * measure real GPU shading on translucent pixels.
+	 */
+	ADO_API bool MergeSoftwareTranslucentIntoAovFrame(
+		FAovFrame& InOutComposite,
+		const TArray<const FActualGpuMeshReadbackData*>& TranslucentGeoms,
+		const FVector& CamLoc,
+		const FRotator& CamRot,
+		bool bOrthographic,
+		float OrthoWidthOrFov,
+		int32 Res,
+		float MaxValidDepth,
+		bool bPreserveExistingHdr = true,
+		TBitArray<>* OutFilledTranslucentMask = nullptr);
+
+	// -------------------------------------------------------------------------
+	// 3. Intrinsic Skeleton & Actor Coordinate Frames (Facing/Pose-Invariant)
+	// -------------------------------------------------------------------------
+
+	struct FIntrinsicCharacterFrame
+	{
+		FVector Origin = FVector::ZeroVector;
+		FVector UpAxis = FVector::UpVector;
+		FVector LeftAxis = FVector::ForwardVector; // Character anatomical left (+X on MetaHuman)
+		FVector FwdAxis = FVector::RightVector;    // Character facing forward (+Y on MetaHuman)
+		bool bDerivedFromSkeleton = false;
+		bool bPolarityVerified = false;
+	};
+
+	/**
+	 * Derives a pose- and rig-invariant orthonormal character frame (UpAxis, LeftAxis, FwdAxis) from
+	 * cross-DCC skeleton landmarks (Pelvis->Neck/SpineTop, Clavicles/UpperArms in true 3D without Z-flattening)
+	 * and verifies forward polarity via Eye-vs-Head and Toe/Ball-vs-Foot landmarks so mirrored, Mixamo (-Y),
+	 * Blender (+X), and reclined/prone characters orient accurately.
+	 */
+	ADO_API FIntrinsicCharacterFrame DeriveIntrinsicCharacterFrame(
+		const USkinnedMeshComponent* SkinnedComp,
+		bool bAllowRefPoseFallback = true);
+
+	/**
+	 * Derives a Lookdev framing basis for an AActor: delegates to DeriveIntrinsicCharacterFrame when the actor
+	 * (or attached child actors) contains a humanoid USkinnedMeshComponent, otherwise aligns Fwd/Up to the
+	 * actor's own world orientation (identity actor -> Fwd=+Y, Up=+Z for exact backward compatibility).
+	 */
+	ADO_API FIntrinsicCharacterFrame DeriveActorLookdevFrame(const AActor* TargetActor);
+
+	// -------------------------------------------------------------------------
+	// 4. Welded Spatial, Normal-Gated & 1D Solid-Winding Geometry Primitives
+	// -------------------------------------------------------------------------
+
+	ADO_API FVector ClosestPointOnTriangle3D(
+		const FVector& P,
+		const FVector& A,
+		const FVector& B,
+		const FVector& C);
+
+	/**
+	 * 27-neighbor distance-verified spatial-hash vertex welding (default 0.03 cm = 0.3 mm UV-seam tolerance).
+	 * Never uses single-cell quantization that splits UV-seam copies across cell boundaries.
+	 */
+	ADO_API void BuildWeldedVertexClusters27(
+		const TArray<FVector>& Positions,
+		const TBitArray<>* OptionalValidMask,
+		double WeldTolCm,
+		TArray<int32>& OutVertToCanon,
+		TArray<FVector>& OutCanonPositions);
+
+	enum class ENearestNormalPolicy : uint8
+	{
+		/** Pure Euclidean nearest neighbor (ignores normals). */
+		ClosestEuclidean,
+		/** Collinear |Dot| co-located tie-breaker (preserves 180-deg folded-triangle self-matching). */
+		CollinearCoLocatedTieBreak,
+		/** Prefers same-hemisphere surface matches (Dot >= MinSameHemisphereDot) over opposing walls across air gaps. */
+		SameHemispherePreferred,
+	};
+
+	class ADO_API FNormalGatedPointCloud
+	{
+	public:
+		TArray<FVector> Points;
+		TArray<FVector> Normals;
+		TMap<FInt64Vector, TArray<int32>> Cells;
+		FVector Origin = FVector::ZeroVector;
+		double CellSizeCm = 2.0;
+
+		void Build(const TArray<FVector>& InPoints, const TArray<FVector>& InNormals, double InCellSizeCm);
+		FInt64Vector ToCell(const FVector& P) const;
+
+		int32 QueryNearestIndex(
+			const FVector& Q,
+			double& OutDistCm,
+			int32 MaxRadius = 4,
+			const FVector* OptionalTargetNormal = nullptr,
+			ENearestNormalPolicy Policy = ENearestNormalPolicy::CollinearCoLocatedTieBreak,
+			double MinSameHemisphereDot = -0.25) const;
+	};
+
+	/**
+	 * 1D signed solid-winding ray confirmation for distinguishing true interior penetration into a closed
+	 * volume from sitting outside behind a thin shell or opposing crevice wall (e.g., ear pinna / cleavage / axilla).
+	 * Traces QueryPt + s * UnitRayDir for s in (0, MaxRayDistCm] across CandidateTriIndices, clusters coincident
+	 * seam crossings within 0.01 cm, cancels 0.3 mm UV-seam silhouette fans, and returns true iff the ray's
+	 * maximum forward exit-minus-enter prefix sum is >= 1.
+	 */
+	ADO_API bool ConfirmInteriorPointBySignedRayWinding(
+		const FVector& QueryPt,
+		const FVector& UnitRayDir,
+		double MaxRayDistCm,
+		TArrayView<const int32> CandidateTriIndices,
+		const TFunctionRef<bool(int32 TriIdx, FVector& OutP0, FVector& OutP1, FVector& OutP2, FVector& OutUnitNormal)>& GetTriangleFn);
+}

@@ -1,6 +1,7 @@
 // Copyright 2026 Solarian Industries LLC. All Rights Reserved.
 
 #include "ADO/ADO_SkinCache.h"
+#include "ADO/ADO_OpticsShared.h"
 #include "ADO/ADO_PngStrip.h"
 #include "ADO/ADO_RhiGuards.h"
 
@@ -2204,12 +2205,10 @@ namespace ADO_NS
 		const bool bPrevTargetEnableAnim = TargetComponent->bEnableAnimation;
 		const bool bPrevDriverSuppressNotifies = static_cast<bool>(AnimDriver->bSuppressNotifyEventDispatch);
 		const bool bPrevTargetSuppressNotifies = static_cast<bool>(TargetComponent->bSuppressNotifyEventDispatch);
-#if WITH_EDITOR
-		const bool bPrevDriverUpdateInEditor = AnimDriver->GetUpdateAnimationInEditor();
-		const bool bPrevTargetUpdateInEditor = TargetComponent->GetUpdateAnimationInEditor();
-		const bool bPrevDriverClothInEditor = AnimDriver->GetUpdateClothInEditor();
-		const bool bPrevTargetClothInEditor = TargetComponent->GetUpdateClothInEditor();
-#endif
+		const bool bPrevDriverUpdateInEditor = GetSkelUpdateAnimationInEditor(AnimDriver);
+		const bool bPrevTargetUpdateInEditor = GetSkelUpdateAnimationInEditor(TargetComponent);
+		const bool bPrevDriverClothInEditor = GetSkelUpdateClothInEditor(AnimDriver);
+		const bool bPrevTargetClothInEditor = GetSkelUpdateClothInEditor(TargetComponent);
 		const EVisibilityBasedAnimTickOption PrevDriverVisTick = AnimDriver->VisibilityBasedAnimTickOption;
 		const bool bPrevDriverWaitParallelCloth = AnimDriver->bWaitForParallelClothTask;
 		const EVisibilityBasedAnimTickOption PrevTargetVisTick = TargetComponent->VisibilityBasedAnimTickOption;
@@ -2297,16 +2296,10 @@ namespace ADO_NS
 					Driver->AnimationData = PrevAnimData;
 					Driver->SetAnimationMode(PrevAnimMode);
 				}
-#if WITH_EDITOR
-				Driver->SetUpdateAnimationInEditor(bPrevDriverUpdateInEditor);
-#endif
 				Driver->TickAnimation(0.0f, false);
 				Driver->RefreshBoneTransforms(nullptr);
-				Driver->RefreshFollowerComponents();
-				Driver->UpdateComponentToWorld();
-				Driver->FinalizeBoneTransform();
-				Driver->MarkRenderTransformDirty();
-				Driver->MarkRenderDynamicDataDirty();
+				FinalizeBoneTransformsAndRefreshFollowers(Driver, /*bMarkRenderDirty=*/true);
+				SetSkelUpdateAnimationInEditor(Driver, bPrevDriverUpdateInEditor);
 				Driver->bSuppressNotifyEventDispatch = bPrevDriverSuppressNotifies;
 				Driver->bEnableAnimation = bPrevDriverEnableAnim;
 				if (!bPrevDriverEnableAnim && !bHadPrevDriverAnimInstance)
@@ -2327,9 +2320,7 @@ namespace ADO_NS
 				}
 				if (Driver != Target)
 				{
-#if WITH_EDITOR
-					Driver->SetUpdateClothInEditor(bPrevDriverClothInEditor);
-#endif
+					SetSkelUpdateClothInEditor(Driver, bPrevDriverClothInEditor);
 					Driver->VisibilityBasedAnimTickOption = PrevDriverVisTick;
 					Driver->bWaitForParallelClothTask = bPrevDriverWaitParallelCloth;
 					if (bCreatedTempDriverClothActors)
@@ -2342,16 +2333,10 @@ namespace ADO_NS
 			{
 				if (Target != Driver)
 				{
-#if WITH_EDITOR
-					Target->SetUpdateAnimationInEditor(bPrevTargetUpdateInEditor);
-#endif
 					Target->TickAnimation(0.0f, false);
 					Target->RefreshBoneTransforms(nullptr);
-					Target->RefreshFollowerComponents();
-					Target->UpdateComponentToWorld();
-					Target->FinalizeBoneTransform();
-					Target->MarkRenderTransformDirty();
-					Target->MarkRenderDynamicDataDirty();
+					FinalizeBoneTransformsAndRefreshFollowers(Target, /*bMarkRenderDirty=*/true);
+					SetSkelUpdateAnimationInEditor(Target, bPrevTargetUpdateInEditor);
 					Target->bSuppressNotifyEventDispatch = bPrevTargetSuppressNotifies;
 					Target->bEnableAnimation = bPrevTargetEnableAnim;
 					if (!bPrevTargetEnableAnim && !bHadPrevTargetAnimInstance)
@@ -2373,9 +2358,7 @@ namespace ADO_NS
 						}
 					}
 				}
-#if WITH_EDITOR
-				Target->SetUpdateClothInEditor(bPrevTargetClothInEditor);
-#endif
+				SetSkelUpdateClothInEditor(Target, bPrevTargetClothInEditor);
 				Target->VisibilityBasedAnimTickOption = PrevTargetVisTick;
 				Target->bWaitForParallelClothTask = bPrevTargetWaitParallelCloth;
 				if (bCreatedTempTargetClothActors)
@@ -2397,9 +2380,7 @@ namespace ADO_NS
 			{
 				if (USkeletalMeshComponent* Sib = Saved.Comp.Get())
 				{
-#if WITH_EDITOR
-					Sib->SetUpdateClothInEditor(Saved.bUpdateClothInEditor);
-#endif
+					SetSkelUpdateClothInEditor(Sib, Saved.bUpdateClothInEditor);
 					Sib->VisibilityBasedAnimTickOption = Saved.VisTickOption;
 					Sib->bWaitForParallelClothTask = Saved.bWaitForParallelClothTask;
 					if (Saved.bCreatedTempClothActors)
@@ -2410,11 +2391,7 @@ namespace ADO_NS
 					{
 						Sib->TickAnimation(0.0f, false);
 						Sib->RefreshBoneTransforms(nullptr);
-						Sib->RefreshFollowerComponents();
-						Sib->UpdateComponentToWorld();
-						Sib->FinalizeBoneTransform();
-						Sib->MarkRenderTransformDirty();
-						Sib->MarkRenderDynamicDataDirty();
+						FinalizeBoneTransformsAndRefreshFollowers(Sib, /*bMarkRenderDirty=*/true);
 					}
 					Sib->bSuppressNotifyEventDispatch = Saved.bSuppressNotifies;
 				}
@@ -2440,15 +2417,11 @@ namespace ADO_NS
 		// Synchronously enable bEnableAnimation (SetEnableAnimation(true) defers via FTSTicker on registered components;
 		// UE 5.9 SetAnimationMode/SetAnimation/SetPosition/TickAnimation/RefreshBoneTransforms all early-return when false).
 		AnimDriver->bEnableAnimation = true;
-#if WITH_EDITOR
-		AnimDriver->SetUpdateAnimationInEditor(true);
-#endif
+		SetSkelUpdateAnimationInEditor(AnimDriver, true);
 		if (AnimDriver != TargetComponent)
 		{
 			TargetComponent->bEnableAnimation = true;
-#if WITH_EDITOR
-			TargetComponent->SetUpdateAnimationInEditor(true);
-#endif
+			SetSkelUpdateAnimationInEditor(TargetComponent, true);
 			if (!bPrevTargetEnableAnim && TargetComponent->GetSkeletalMeshAsset() != nullptr &&
 				TargetComponent->GetAnimInstance() == nullptr && TargetComponent->GetPostProcessInstance() == nullptr)
 			{
@@ -2495,9 +2468,7 @@ namespace ADO_NS
 			{
 				AnimDriver->bWaitForParallelClothTask = false;
 				AnimDriver->VisibilityBasedAnimTickOption = EVisibilityBasedAnimTickOption::AlwaysTickPoseAndRefreshBones;
-#if WITH_EDITOR
-				AnimDriver->SetUpdateClothInEditor(true);
-#endif
+				SetSkelUpdateClothInEditor(AnimDriver, true);
 				if (AnimDriver->GetClothingSimulationInteractor() == nullptr)
 				{
 					AnimDriver->RecreateClothingActors();
@@ -2508,9 +2479,7 @@ namespace ADO_NS
 			{
 				TargetComponent->bWaitForParallelClothTask = false;
 				TargetComponent->VisibilityBasedAnimTickOption = EVisibilityBasedAnimTickOption::AlwaysTickPoseAndRefreshBones;
-#if WITH_EDITOR
-				TargetComponent->SetUpdateClothInEditor(true);
-#endif
+				SetSkelUpdateClothInEditor(TargetComponent, true);
 				if (TargetComponent->GetClothingSimulationInteractor() == nullptr)
 				{
 					TargetComponent->RecreateClothingActors();
@@ -2523,9 +2492,7 @@ namespace ADO_NS
 				{
 					Sib->bWaitForParallelClothTask = false;
 					Sib->VisibilityBasedAnimTickOption = EVisibilityBasedAnimTickOption::AlwaysTickPoseAndRefreshBones;
-#if WITH_EDITOR
-					Sib->SetUpdateClothInEditor(true);
-#endif
+					SetSkelUpdateClothInEditor(Sib, true);
 					if (Sib->GetClothingSimulationInteractor() == nullptr)
 					{
 						Sib->RecreateClothingActors();

@@ -4,6 +4,7 @@
 
 #if ADO_WITH_MORPHOLOGY_OPTICS
 
+#include "ADO/ADO_OpticsShared.h"
 #include "ADO/ADO_PngStrip.h"
 #include "ADO/ADO_RhiGuards.h"
 #include "ADO/ADO_Types.h"
@@ -671,43 +672,33 @@ namespace ADO_NS
 		USkinnedMeshComponent* EvalSkinned = Cast<USkinnedMeshComponent>(EvalPrim);
 		USkeletalMeshComponent* EvalSkel = Cast<USkeletalMeshComponent>(EvalPrim);
 		const int32 PrevForcedLod = EvalSkinned ? EvalSkinned->GetForcedLOD() : 0;
-		const bool bSavedSuppressNotifies = EvalSkel ? static_cast<bool>(EvalSkel->bSuppressNotifyEventDispatch) : false;
 		TMap<FName, float> SavedMorphCurves;
 		if (EvalSkel)
 		{
 			SavedMorphCurves = EvalSkel->GetMorphTargetCurves();
-			EvalSkel->bSuppressNotifyEventDispatch = true;
 		}
 		if (EvalSkinned && Config.ActiveLOD > 0)
 		{
 			EvalSkinned->SetForcedLOD(Config.ActiveLOD + 1);
 		}
 
-		auto RebuildActiveMorphWeightsPreservingLeader = [](USkeletalMeshComponent* SkC)
-		{
-			if (!IsValid(SkC)) return;
-			if (const USkeletalMesh* Mesh = SkC->GetSkeletalMeshAsset())
-			{
-				SkC->ActiveMorphTargets.Reset();
-				SkC->MorphTargetWeights.SetNumZeroed(Mesh->GetMorphTargets().Num());
-				if (USkeletalMeshComponent* LeaderSMC = Cast<USkeletalMeshComponent>(SkC->LeaderPoseComponent.Get()); IsValid(LeaderSMC))
-				{
-					if (LeaderSMC->GetMorphTargetCurves().Num() > 0)
-					{
-						FAnimationRuntime::AppendActiveMorphTargets(Mesh, LeaderSMC->GetMorphTargetCurves(), SkC->ActiveMorphTargets, SkC->MorphTargetWeights);
-					}
-				}
-				if (SkC->GetMorphTargetCurves().Num() > 0)
-				{
-					FAnimationRuntime::AppendActiveMorphTargets(Mesh, SkC->GetMorphTargetCurves(), SkC->ActiveMorphTargets, SkC->MorphTargetWeights);
-				}
-			}
-		};
-
 		TWeakObjectPtr<UPrimitiveComponent> WeakPrim(EvalPrim);
 		TWeakObjectPtr<USkinnedMeshComponent> WeakSkinned(EvalSkinned);
 		TWeakObjectPtr<USkeletalMeshComponent> WeakSkel(EvalSkel);
 		const bool bIsOwnedTemp = OwnedPreviewScene.IsValid();
+
+		FSkeletalAuditGuardOptions MorphGuardOpts;
+		MorphGuardOpts.bEnableEditorAnimation = true;
+		MorphGuardOpts.bSuppressNotifies = true;
+		MorphGuardOpts.bDisableURO = false;
+		MorphGuardOpts.bUnpauseAnims = false;
+		MorphGuardOpts.bForceAlwaysTickPose = false;
+		FScopedSkeletalAuditGuard MorphAuditGuard((!bIsOwnedTemp) ? EvalSkel : nullptr, MorphGuardOpts);
+		if (bIsOwnedTemp && EvalSkel)
+		{
+			EvalSkel->bSuppressNotifyEventDispatch = true;
+		}
+
 		ON_SCOPE_EXIT
 		{
 			if (!bIsOwnedTemp)
@@ -715,19 +706,16 @@ namespace ADO_NS
 				if (USkinnedMeshComponent* Sk = WeakSkinned.Get(); IsValid(Sk) && Sk->GetForcedLOD() != PrevForcedLod)
 				{
 					Sk->SetForcedLOD(PrevForcedLod);
+					Sk->UpdateLODStatus();
 				}
 				if (USkeletalMeshComponent* SkC = WeakSkel.Get(); IsValid(SkC))
 				{
 					SkC->ClearMorphTargets();
 					for (const TPair<FName, float>& KV : SavedMorphCurves)
 					{
-						SkC->SetMorphTarget(KV.Key, KV.Value);
+						SkC->SetMorphTarget(KV.Key, KV.Value, false);
 					}
-					SkC->RefreshBoneTransforms(nullptr);
-					RebuildActiveMorphWeightsPreservingLeader(SkC);
-					SkC->RefreshFollowerComponents();
-					SkC->bSuppressNotifyEventDispatch = bSavedSuppressNotifies;
-					SkC->MarkRenderDynamicDataDirty();
+					RefreshComponentMorphCurvesWithoutAnimEval(SkC, /*bAlsoRefreshLeaderFollowers=*/true, /*bFlushEndOfFrame=*/true);
 				}
 			}
 		};
@@ -772,7 +760,7 @@ namespace ADO_NS
 			TierSpecs.Add({ TEXT("Current"), NAME_None, 1.0f, true });
 		}
 
-		// Derive intrinsic character frame (WorldOrigin, LeftAxis, FwdAxis, UpAxis)
+		// Derive intrinsic character frame (WorldOrigin, LeftAxis, FwdAxis, UpAxis) with anatomical polarity check
 		FVector UpAxis = EvalPrim->GetComponentTransform().GetUnitAxis(EAxis::Z).GetSafeNormal();
 		FVector LeftAxis = EvalPrim->GetComponentTransform().GetUnitAxis(EAxis::X).GetSafeNormal();
 		FVector FwdAxis = EvalPrim->GetComponentTransform().GetUnitAxis(EAxis::Y).GetSafeNormal();
@@ -783,26 +771,11 @@ namespace ADO_NS
 
 		if (EvalSkinned)
 		{
-			FHumanoidSkeletonLandmarks LM;
-			ResolveHumanoidSkeletonLandmarks(EvalSkinned, LM, true);
-			if (LM.bHasPelvis) WorldOrigin = LM.PelvisLoc;
-			if (LM.bHasPelvis && (LM.bHasNeck || LM.bHasSpineTop))
-			{
-				const FVector TopPt = LM.bHasNeck ? LM.NeckLoc : LM.SpineTopLoc;
-				const FVector CandUp = (TopPt - LM.PelvisLoc).GetSafeNormal();
-				if (!CandUp.IsNearlyZero()) UpAxis = CandUp;
-			}
-			if (LM.bHasClavicles || LM.bHasUpperArms)
-			{
-				const FVector RawLeft = LM.bHasClavicles ? (LM.ClavicleLLoc - LM.ClavicleRLoc) : (LM.UpperArmLLoc - LM.UpperArmRLoc);
-				const FVector OrthoLeft = (RawLeft - UpAxis * FVector::DotProduct(RawLeft, UpAxis)).GetSafeNormal();
-				if (!OrthoLeft.IsNearlyZero())
-				{
-					LeftAxis = OrthoLeft;
-					const FVector CandFwd = FVector::CrossProduct(UpAxis, LeftAxis).GetSafeNormal();
-					if (!CandFwd.IsNearlyZero()) FwdAxis = CandFwd;
-				}
-			}
+			const FIntrinsicCharacterFrame CharFrame = DeriveIntrinsicCharacterFrame(EvalSkinned, /*bAllowRefPoseFallback=*/true);
+			WorldOrigin = CharFrame.Origin;
+			UpAxis = CharFrame.UpAxis;
+			LeftAxis = CharFrame.LeftAxis;
+			FwdAxis = CharFrame.FwdAxis;
 		}
 
 		const int32 SafeRes = FMath::Clamp(Config.StripResolution, 192, 1024);
@@ -858,23 +831,15 @@ namespace ADO_NS
 				{
 					if (!SweptMorphNames.Contains(KV.Key))
 					{
-						EvalSkel->SetMorphTarget(KV.Key, KV.Value);
+						EvalSkel->SetMorphTarget(KV.Key, KV.Value, false);
 					}
 				}
 				if (!Spec.MorphName.IsNone())
 				{
-					EvalSkel->SetMorphTarget(Spec.MorphName, Spec.Weight);
+					EvalSkel->SetMorphTarget(Spec.MorphName, Spec.Weight, false);
 				}
-				EvalSkel->RefreshBoneTransforms(nullptr);
+				RefreshComponentMorphCurvesWithoutAnimEval(EvalSkel, /*bAlsoRefreshLeaderFollowers=*/true, /*bFlushEndOfFrame=*/true);
 				if (!WeakSkel.IsValid() || !WeakPrim.IsValid()) break;
-				RebuildActiveMorphWeightsPreservingLeader(EvalSkel);
-				EvalSkel->UpdateComponentToWorld();
-				EvalSkel->FinalizeBoneTransform();
-				EvalSkel->MarkRenderDynamicDataDirty();
-				if (UWorld* W = EvalPrim->GetWorld())
-				{
-					W->SendAllEndOfFrameUpdates();
-				}
 				Session.InvalidateComponentCache(EvalPrim);
 			}
 

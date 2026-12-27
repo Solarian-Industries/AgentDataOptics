@@ -3628,7 +3628,8 @@ namespace ADO_NS
 		bool bCaptureBaseColor,
 		bool bCaptureHdrColor,
 		FAovFrame& OutFrame,
-		bool bEnableHairStrands)
+		bool bEnableHairStrands,
+		bool bDisableEnvironmentBackdrop)
 	{
 		OutFrame = FAovFrame();
 		OutFrame.Width = Resolution;
@@ -3648,10 +3649,29 @@ namespace ADO_NS
 		ExpandShowOnlyComponentsForGeometryCollections(World, ShowOnlyComps, ExpandedComps);
 
 		const bool PrevHair = CaptureComp->ShowFlags.Hair != 0;
+		const bool PrevAtmosphere = CaptureComp->ShowFlags.Atmosphere != 0;
+		const bool PrevFog = CaptureComp->ShowFlags.Fog != 0;
+		const bool PrevVolumetricFog = CaptureComp->ShowFlags.VolumetricFog != 0;
+		const bool PrevCloud = CaptureComp->ShowFlags.Cloud != 0;
+		ON_SCOPE_EXIT
+		{
+			if (CaptureComp.IsValid())
+			{
+				CaptureComp->ShowFlags.SetHair(PrevHair);
+				if (bDisableEnvironmentBackdrop)
+				{
+					CaptureComp->ShowFlags.SetAtmosphere(PrevAtmosphere);
+					CaptureComp->ShowFlags.SetFog(PrevFog);
+					CaptureComp->ShowFlags.SetVolumetricFog(PrevVolumetricFog);
+					CaptureComp->ShowFlags.SetCloud(PrevCloud);
+				}
+			}
+		};
 		const uint32 ShowFlagsKey = (CaptureComp->ShowFlags.SubsurfaceScattering ? 1u : 0u) |
 			(CaptureComp->ShowFlags.ContactShadows ? 2u : 0u) |
 			(CaptureComp->ShowFlags.Specular ? 4u : 0u) |
-			(bEnableHairStrands ? 8u : 0u);
+			(bEnableHairStrands ? 8u : 0u) |
+			(bDisableEnvironmentBackdrop ? 16u : 0u);
 
 		const float ClampedOrthoOrFov = bOrthographic ? OutFrame.OrthoWidth : OutFrame.FovDeg;
 		auto ComputeTightOrthoFar = [&]() -> float
@@ -3701,6 +3721,15 @@ namespace ADO_NS
 			ScopedHairGBuf.OverrideInt(TEXT("r.HairStrands.WriteGBufferData"), 3);
 		}
 		CaptureComp->ShowFlags.SetHair(bEnableHairStrands);
+		if (bDisableEnvironmentBackdrop)
+		{
+			// Guarantee pure black (0,0,0) cleared background on maps with SkyAtmosphere, ExponentialHeightFog,
+			// VolumetricFog (eliminating StateFrameIndexMod8 jitter), or VolumetricCloud while keeping SkyLighting & lights ON.
+			CaptureComp->ShowFlags.SetAtmosphere(false);
+			CaptureComp->ShowFlags.SetFog(false);
+			CaptureComp->ShowFlags.SetVolumetricFog(false);
+			CaptureComp->ShowFlags.SetCloud(false);
+		}
 		CaptureComp->SetWorldLocationAndRotation(CamLoc, CamRot);
 		CaptureComp->PrimitiveRenderMode = ESceneCapturePrimitiveRenderMode::PRM_UseShowOnlyList;
 		CaptureComp->ClearShowOnlyComponents();
@@ -3713,7 +3742,6 @@ namespace ADO_NS
 		FTextureRenderTargetResource* RTRes = FloatRT->GameThread_GetRenderTargetResource();
 		if (!RTRes)
 		{
-			CaptureComp->ShowFlags.SetHair(PrevHair);
 			return false;
 		}
 
@@ -3799,7 +3827,6 @@ namespace ADO_NS
 		{
 			bOk = CapturePass(ESceneCaptureSource::SCS_SceneColorHDR, OutFrame.HdrColorPixels);
 		}
-		CaptureComp->ShowFlags.SetHair(PrevHair);
 		return bOk;
 	}
 

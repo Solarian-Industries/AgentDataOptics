@@ -4,6 +4,7 @@
 
 #if ADO_WITH_LOCOMOTION_VAT
 
+#include "ADO/ADO_OpticsShared.h"
 #include "ADO/ADO_PngStrip.h"
 #include "ADO/ADO_RhiGuards.h"
 
@@ -133,8 +134,7 @@ namespace ADO_NS
 							// Drain any residual root motion produced by the diagnostic sweep/restore tick.
 							LiveSkel->ConsumeRootMotion();
 						}
-						LiveSkel->RefreshFollowerComponents();
-						LiveSkel->MarkRenderDynamicDataDirty();
+						FinalizeBoneTransformsAndRefreshFollowers(LiveSkel, /*bMarkRenderDirty=*/true);
 						if (USkinnedMeshComponent* LiveSkinned = WeakSkinnedComp.Get(); IsValid(LiveSkinned) && LiveSkinned != LiveSkel)
 						{
 							LiveSkinned->MarkRenderDynamicDataDirty();
@@ -207,19 +207,37 @@ namespace ADO_NS
 		FCaptureSession Session(TargetComponent->GetWorld(), 128);
 		const TArray<UPrimitiveComponent*> TargetList = { TargetComponent };
 		const bool bUseGpuDepthVat = (Session.HasHardwareRhi() && SkinnedComp == nullptr);
-		TArray<FLinearColor> FirstVatDepth;
-		TArray<FLinearColor> PrevVatDepth;
-		int32 FirstVatFgCount = 0;
-		double FirstVatCx = 0.0;
-		double FirstVatCy = 0.0;
-		int32 PrevVatFgCount = 0;
-		double PrevVatHalfLeft = 0.0, PrevVatHalfRight = 0.0, PrevVatHalfTop = 0.0, PrevVatHalfBot = 0.0;
-		// Fix VAT capture camera once from initial bounds so bounds shifts across phases never inject fake camera motion
+		const bool bVatIsPurelyTranslucent = bUseGpuDepthVat && IsComponentPurelyTranslucentMaterial(TargetComponent);
+		struct FVatViewTrackingState
+		{
+			FVector CamLoc = FVector::ZeroVector;
+			FRotator CamRot = FRotator::ZeroRotator;
+			TArray<FLinearColor> FirstDepth;
+			TArray<FLinearColor> PrevDepth;
+			TArray<uint8> FirstFgMask;
+			TArray<uint8> PrevFgMask;
+			int32 FirstFgCount = 0;
+			double FirstCx = 0.0;
+			double FirstCy = 0.0;
+			int32 PrevFgCount = 0;
+			double PrevHalfLeft = 0.0, PrevHalfRight = 0.0, PrevHalfTop = 0.0, PrevHalfBot = 0.0;
+		};
+		// Fix 2 orthogonal VAT capture cameras (actor Front + orthogonal Side) once from initial bounds so
+		// bounds shifts never inject fake camera motion AND motion along the primary camera axis never foreshortens!
 		const FBox InitVatBounds = TargetComponent->Bounds.GetBox();
 		const FVector FixedVatCenter = InitVatBounds.IsValid ? InitVatBounds.GetCenter() : TargetComponent->GetComponentLocation();
 		const float FixedVatSpan = InitVatBounds.IsValid ? FMath::Max(static_cast<float>(InitVatBounds.GetSize().GetMax()), 40.0f) : 160.0f;
-		const FVector FixedVatCam = FixedVatCenter + FVector(0.0, FixedVatSpan * 2.2, 0.0);
-		const FRotator FixedVatRot = (FixedVatCenter - FixedVatCam).Rotation();
+		const FIntrinsicCharacterFrame VatFrame = TargetComponent->GetOwner()
+			? DeriveActorLookdevFrame(TargetComponent->GetOwner())
+			: FIntrinsicCharacterFrame();
+		const FVector VatFwdAxis = !VatFrame.FwdAxis.IsNearlyZero() ? VatFrame.FwdAxis : FVector::RightVector;
+		const FVector VatSideAxis = !VatFrame.LeftAxis.IsNearlyZero() ? VatFrame.LeftAxis : FVector::ForwardVector;
+		const FVector VatUpAxis = !VatFrame.UpAxis.IsNearlyZero() ? VatFrame.UpAxis : FVector::UpVector;
+		FVatViewTrackingState VatViews[2];
+		VatViews[0].CamLoc = FixedVatCenter + VatFwdAxis * (static_cast<double>(FixedVatSpan) * 2.2);
+		VatViews[0].CamRot = FRotationMatrix::MakeFromXZ((FixedVatCenter - VatViews[0].CamLoc).GetSafeNormal(), VatUpAxis).Rotator();
+		VatViews[1].CamLoc = FixedVatCenter + VatSideAxis * (static_cast<double>(FixedVatSpan) * 2.2);
+		VatViews[1].CamRot = FRotationMatrix::MakeFromXZ((FixedVatCenter - VatViews[1].CamLoc).GetSafeNormal(), VatUpAxis).Rotator();
 		const float VatMaxDepthFg = FixedVatSpan * 6.0f;
 
 		TArray<FVector> FirstPositions;
@@ -595,56 +613,105 @@ namespace ADO_NS
 			{
 				Session.PrepareFrameForComponents(TargetList);
 				const FBox B = TargetComponent->Bounds.GetBox();
-				FAovFrame VatAov;
-				if (Session.CaptureAovFrame(TargetList, FixedVatCam, FixedVatRot, true, FixedVatSpan * 1.4f, false, false, VatAov) &&
-					VatAov.DepthPixels.Num() == VatAov.Width * VatAov.Height)
+				const float ActualStepSec = (PrevValidTimeSec >= 0.0f) ? FMath::Max(PlaybackTimeSec - PrevValidTimeSec, 1.0f / 60.0f) : FMath::Max(StepSec, 1.0f / 60.0f);
+				const float LocalFrameNorm = FMath::Min(1.0f, (1.0f / 30.0f) / ActualStepSec);
+				const float VatSpikeJumpFloorMm = FMath::Max(MaxAllowedJumpMm * 0.5f, 20.0f);
+				const float VatNbDiffFloorCm = FMath::Max(MaxAllowedJumpMm * 0.05f, 2.0f);
+				auto IsValidVatFgDepth = [VatMaxDepthFg](float D) -> bool { return FMath::IsFinite(D) && D > 0.5f && D < VatMaxDepthFg; };
+
+				bool bCapturedAnyVatView = false;
+				double BestCombinedDispCm = 0.0;
+				float BestEffectiveVatJumpMm = 0.0f;
+				double CombinedMinWorldZ = 1e12;
+				double CombinedWorldSumX = 0.0;
+				double CombinedWorldSumY = 0.0;
+				int32 CombinedWorldFgCount = 0;
+				TArray<FVector> CombinedVatFootPts;
+
+				for (int32 viewIdx = 0; viewIdx < 2; ++viewIdx)
 				{
+					FVatViewTrackingState& VState = VatViews[viewIdx];
+					FAovFrame VatAov;
+					if (!Session.CaptureAovFrame(
+							TargetList, VState.CamLoc, VState.CamRot, /*bOrtho=*/true, FixedVatSpan * 1.4f,
+							/*bBase=*/false, /*bHdr=*/bVatIsPurelyTranslucent, VatAov,
+							/*bEnableHairStrands=*/false, /*bDisableEnvironmentBackdrop=*/bVatIsPurelyTranslucent) ||
+						VatAov.DepthPixels.Num() != VatAov.Width * VatAov.Height)
+					{
+						continue;
+					}
+					bCapturedAnyVatView = true;
 					Report.bUsedHardwareRhi = true;
 					const int32 VW = VatAov.Width;
 					const int32 VH = VatAov.Height;
-					const float ActualStepSec = (PrevValidTimeSec >= 0.0f) ? FMath::Max(PlaybackTimeSec - PrevValidTimeSec, 1.0f / 60.0f) : FMath::Max(StepSec, 1.0f / 60.0f);
-					const float LocalFrameNorm = FMath::Min(1.0f, (1.0f / 30.0f) / ActualStepSec);
+					const int32 TotalPx = VW * VH;
 					const double CmPerPx = static_cast<double>(VatAov.OrthoWidth) / static_cast<double>(FMath::Max(1, VW));
 					const double HalfOrtho = static_cast<double>(VatAov.OrthoWidth) * 0.5;
-					const FRotationMatrix VatCamBasis(FixedVatRot);
+					const FRotationMatrix VatCamBasis(VState.CamRot);
 					const FVector VatCamFwd = VatCamBasis.GetScaledAxis(EAxis::X);
 					const FVector VatCamRight = VatCamBasis.GetScaledAxis(EAxis::Y);
 					const FVector VatCamUp = VatCamBasis.GetScaledAxis(EAxis::Z);
+					const double NominalPlaneDepthCm = FVector::DotProduct(FixedVatCenter - VState.CamLoc, VatCamFwd);
 					auto UnprojectVatPixel = [&](int32 Px, int32 Py, float DepthCm) -> FVector
 					{
 						const double UNdc = ((static_cast<double>(Px) + 0.5) / static_cast<double>(VW)) * 2.0 - 1.0;
 						const double VNdc = 1.0 - ((static_cast<double>(Py) + 0.5) / static_cast<double>(VH)) * 2.0;
-						return FixedVatCam + VatCamFwd * static_cast<double>(DepthCm) +
+						return VState.CamLoc + VatCamFwd * static_cast<double>(DepthCm) +
 							VatCamRight * (UNdc * HalfOrtho) + VatCamUp * (VNdc * HalfOrtho);
 					};
 
+					int32 DepthFgCount = 0;
+					for (int32 i = 0; i < TotalPx; ++i)
+					{
+						if (IsValidVatFgDepth(VatAov.DepthPixels[i].R)) ++DepthFgCount;
+					}
+					// Translucent GPU VAT meshes skip UE 5.9 SCS_SceneDepth but still render their live WPO silhouette into HdrColorPixels!
+					// With bDisableEnvironmentBackdrop=true (Atmosphere/Fog/VolumetricFog/Cloud disabled while SkyLighting & lights stay ON),
+					// cleared background pixels are exact deterministic (0,0,0) with zero OrthoFarPlane mismatch or VolumetricFog jitter.
+					const bool bUseHdrSilhouetteFallback = (DepthFgCount == 0 && bVatIsPurelyTranslucent && VatAov.HdrColorPixels.Num() == TotalPx);
+
+					TArray<uint8> CurFgMask;
+					CurFgMask.SetNumZeroed(TotalPx);
 					double DepthDispSumCm = 0.0;
 					int32 DepthDispCount = 0;
 					int32 CurFgCount = 0;
 					double CurSumX = 0.0;
 					double CurSumY = 0.0;
-					double CurWorldSumX = 0.0;
-					double CurWorldSumY = 0.0;
 					int32 CurMinX = VW, CurMaxX = -1, CurMinY = VH, CurMaxY = -1;
-					double CurMinWorldZ = 1e12;
+					double ViewMinWorldZ = 1e12;
 					int32 XorPxCount = 0;
 					int32 UnionFgCount = 0;
 					float PeakIsolatedSpikeJumpMm = 0.0f;
-					const float VatSpikeJumpFloorMm = FMath::Max(MaxAllowedJumpMm * 0.5f, 20.0f);
-					const float VatNbDiffFloorCm = FMath::Max(MaxAllowedJumpMm * 0.05f, 2.0f);
 					TArray<float> InteriorDepthJumpsMm;
-					InteriorDepthJumpsMm.Reserve(VW * VH / 4);
-					auto IsValidVatFg = [VatMaxDepthFg](float D) -> bool { return FMath::IsFinite(D) && D > 0.5f && D < VatMaxDepthFg; };
-					const bool bHasFirstVat = (FirstVatDepth.Num() == VatAov.DepthPixels.Num());
+					InteriorDepthJumpsMm.Reserve(TotalPx / 4);
+					const bool bHasFirstVat = (VState.FirstFgMask.Num() == TotalPx);
+					const bool bHasFirstDepth = (VState.FirstDepth.Num() == TotalPx);
+
 					for (int32 y = 0; y < VH; ++y)
 					{
 						for (int32 x = 0; x < VW; ++x)
 						{
 							const int32 i = y * VW + x;
 							const float D = VatAov.DepthPixels[i].R;
-							const bool bCurFg = IsValidVatFg(D);
+							bool bCurFg = false;
+							float EffDepth = D;
+							if (bUseHdrSilhouetteFallback)
+							{
+								const FLinearColor& Hc = VatAov.HdrColorPixels[i];
+								if (FMath::IsFinite(Hc.R) && FMath::IsFinite(Hc.G) && FMath::IsFinite(Hc.B) &&
+									FMath::Max3(Hc.R, Hc.G, Hc.B) > 1.0e-3f)
+								{
+									bCurFg = true;
+									EffDepth = static_cast<float>(NominalPlaneDepthCm);
+								}
+							}
+							else
+							{
+								bCurFg = IsValidVatFgDepth(D);
+							}
 							if (bCurFg)
 							{
+								CurFgMask[i] = 1;
 								++CurFgCount;
 								CurSumX += static_cast<double>(x);
 								CurSumY += static_cast<double>(y);
@@ -652,20 +719,16 @@ namespace ADO_NS
 								CurMaxX = FMath::Max(CurMaxX, x);
 								CurMinY = FMath::Min(CurMinY, y);
 								CurMaxY = FMath::Max(CurMaxY, y);
-								const FVector WP = UnprojectVatPixel(x, y, D);
-								CurWorldSumX += WP.X;
-								CurWorldSumY += WP.Y;
-								CurMinWorldZ = FMath::Min(CurMinWorldZ, WP.Z);
+								const FVector WP = UnprojectVatPixel(x, y, EffDepth);
+								CombinedWorldSumX += WP.X;
+								CombinedWorldSumY += WP.Y;
+								++CombinedWorldFgCount;
+								ViewMinWorldZ = FMath::Min(ViewMinWorldZ, WP.Z);
+								CombinedMinWorldZ = FMath::Min(CombinedMinWorldZ, WP.Z);
 							}
 							if (bHasFirstVat)
 							{
-								const float D0 = FirstVatDepth[i].R;
-								const bool bFirstFg = IsValidVatFg(D0);
-								if (bCurFg && bFirstFg)
-								{
-									DepthDispSumCm += FMath::Abs(D - D0);
-									++DepthDispCount;
-								}
+								const bool bFirstFg = (VState.FirstFgMask[i] != 0);
 								if (bCurFg || bFirstFg)
 								{
 									++UnionFgCount;
@@ -674,41 +737,48 @@ namespace ADO_NS
 										++XorPxCount;
 									}
 								}
-								if (y >= 1 && y < VH - 1 && x >= 1 && x < VW - 1 && PrevVatDepth.IsValidIndex(i))
+								if (!bUseHdrSilhouetteFallback && bHasFirstDepth)
 								{
-									const float DP = PrevVatDepth[i].R;
-									if (bCurFg && IsValidVatFg(DP))
+									const float D0 = VState.FirstDepth[i].R;
+									const bool bFirstD = IsValidVatFgDepth(D0);
+									if (bCurFg && bFirstD)
 									{
-										const float DL = VatAov.DepthPixels[i - 1].R;
-										const float DR = VatAov.DepthPixels[i + 1].R;
-										const float DU = VatAov.DepthPixels[i - VW].R;
-										const float DD = VatAov.DepthPixels[i + VW].R;
-										const float PL = PrevVatDepth[i - 1].R;
-										const float PR = PrevVatDepth[i + 1].R;
-										const float PU = PrevVatDepth[i - VW].R;
-										const float PD = PrevVatDepth[i + VW].R;
-										const bool bAllCurNbFg = IsValidVatFg(DL) && IsValidVatFg(DR) && IsValidVatFg(DU) && IsValidVatFg(DD);
-										const float dL = bAllCurNbFg ? FMath::Abs(D - DL) : 0.0f;
-										const float dR = bAllCurNbFg ? FMath::Abs(D - DR) : 0.0f;
-										const float dU = bAllCurNbFg ? FMath::Abs(D - DU) : 0.0f;
-										const float dD = bAllCurNbFg ? FMath::Abs(D - DD) : 0.0f;
-										// Exclude silhouette & occluding limb edges (where at least 1 neighbor lies on the same limb),
-										// while catching isolated VAT vertex spikes erupting sharply out of a smooth previous surface
-										// (all 4 neighbors differ by > 10 cm with a huge temporal jump).
-										const bool bSmoothCur = bAllCurNbFg && dL < 5.0f && dR < 5.0f && dU < 5.0f && dD < 5.0f;
-										const bool bSmoothPrev = IsValidVatFg(PL) && IsValidVatFg(PR) && IsValidVatFg(PU) && IsValidVatFg(PD) &&
-											FMath::Abs(DP - PL) < 5.0f && FMath::Abs(DP - PR) < 5.0f && FMath::Abs(DP - PU) < 5.0f && FMath::Abs(DP - PD) < 5.0f;
-										if (bSmoothCur && bSmoothPrev)
+										DepthDispSumCm += FMath::Abs(D - D0);
+										++DepthDispCount;
+									}
+									if (y >= 1 && y < VH - 1 && x >= 1 && x < VW - 1 && VState.PrevDepth.IsValidIndex(i))
+									{
+										const float DP = VState.PrevDepth[i].R;
+										if (bCurFg && IsValidVatFgDepth(DP))
 										{
-											InteriorDepthJumpsMm.Add(FMath::Abs(D - DP) * 10.0f);
-										}
-										else if (bSmoothPrev && bAllCurNbFg)
-										{
-											const float MinNbDiffCm = FMath::Min(FMath::Min(dL, dR), FMath::Min(dU, dD));
-											const float TemporalJumpMm = FMath::Abs(D - DP) * 10.0f;
-											if (MinNbDiffCm > VatNbDiffFloorCm && TemporalJumpMm > VatSpikeJumpFloorMm)
+											const float DL = VatAov.DepthPixels[i - 1].R;
+											const float DR = VatAov.DepthPixels[i + 1].R;
+											const float DU = VatAov.DepthPixels[i - VW].R;
+											const float DD = VatAov.DepthPixels[i + VW].R;
+											const float PL = VState.PrevDepth[i - 1].R;
+											const float PR = VState.PrevDepth[i + 1].R;
+											const float PU = VState.PrevDepth[i - VW].R;
+											const float PD = VState.PrevDepth[i + VW].R;
+											const bool bAllCurNbFg = IsValidVatFgDepth(DL) && IsValidVatFgDepth(DR) && IsValidVatFgDepth(DU) && IsValidVatFgDepth(DD);
+											const float dL = bAllCurNbFg ? FMath::Abs(D - DL) : 0.0f;
+											const float dR = bAllCurNbFg ? FMath::Abs(D - DR) : 0.0f;
+											const float dU = bAllCurNbFg ? FMath::Abs(D - DU) : 0.0f;
+											const float dD = bAllCurNbFg ? FMath::Abs(D - DD) : 0.0f;
+											const bool bSmoothCur = bAllCurNbFg && dL < 5.0f && dR < 5.0f && dU < 5.0f && dD < 5.0f;
+											const bool bSmoothPrev = IsValidVatFgDepth(PL) && IsValidVatFgDepth(PR) && IsValidVatFgDepth(PU) && IsValidVatFgDepth(PD) &&
+												FMath::Abs(DP - PL) < 5.0f && FMath::Abs(DP - PR) < 5.0f && FMath::Abs(DP - PU) < 5.0f && FMath::Abs(DP - PD) < 5.0f;
+											if (bSmoothCur && bSmoothPrev)
 											{
-												PeakIsolatedSpikeJumpMm = FMath::Max(PeakIsolatedSpikeJumpMm, TemporalJumpMm);
+												InteriorDepthJumpsMm.Add(FMath::Abs(D - DP) * 10.0f);
+											}
+											else if (bSmoothPrev && bAllCurNbFg)
+											{
+												const float MinNbDiffCm = FMath::Min(FMath::Min(dL, dR), FMath::Min(dU, dD));
+												const float TemporalJumpMm = FMath::Abs(D - DP) * 10.0f;
+												if (MinNbDiffCm > VatNbDiffFloorCm && TemporalJumpMm > VatSpikeJumpFloorMm)
+												{
+													PeakIsolatedSpikeJumpMm = FMath::Max(PeakIsolatedSpikeJumpMm, TemporalJumpMm);
+												}
 											}
 										}
 									}
@@ -717,37 +787,23 @@ namespace ADO_NS
 						}
 					}
 
-					// Populate lowest-4cm spatial foot clusters on GPU VAT depth pass (facing-axis-invariant!)
-					FFootPairPhase VatFP;
-					if (CurFgCount > 0 && CurMinWorldZ < 1e11)
+					if (CurFgCount > 0 && ViewMinWorldZ < 1e11)
 					{
-						const FVector2D VatPelvis(CurWorldSumX / static_cast<double>(CurFgCount), CurWorldSumY / static_cast<double>(CurFgCount));
-						if (FMath::IsFinite(VatPelvis.X) && FMath::IsFinite(VatPelvis.Y))
-						{
-							VatFP.PelvisXY = VatPelvis;
-							VatFP.bHasPelvis = true;
-						}
-						// Include lower-foot/ankle band (scaled to mesh height, 6..20 cm) so both planted and lifted
-						// feet remain visible during single-stance walks & sideways strafes, while ExtractTwoFootClusters
-						// refines each cluster to its own lowest-4cm sole Z for exact PlantBandZ gating!
 						const double VatFootBandCm = FMath::Clamp(0.12 * static_cast<double>(FixedVatSpan), 6.0, 20.0);
-						TArray<FVector> VatFootPts;
 						for (int32 y = CurMinY; y <= CurMaxY; ++y)
 						{
 							for (int32 x = CurMinX; x <= CurMaxX; ++x)
 							{
-								const float D = VatAov.DepthPixels[y * VW + x].R;
-								if (!IsValidVatFg(D)) continue;
-								const FVector WP = UnprojectVatPixel(x, y, D);
-								if (WP.Z <= CurMinWorldZ + VatFootBandCm)
+								const int32 Idx = y * VW + x;
+								if (!CurFgMask[Idx]) continue;
+								const float EffD = bUseHdrSilhouetteFallback ? static_cast<float>(NominalPlaneDepthCm) : VatAov.DepthPixels[Idx].R;
+								const FVector WP = UnprojectVatPixel(x, y, EffD);
+								if (WP.Z <= ViewMinWorldZ + VatFootBandCm)
 								{
-									VatFootPts.Add(WP);
+									CombinedVatFootPts.Add(WP);
 								}
 							}
 						}
-						ExtractTwoFootClusters(VatFootPts, VatFP.LeftPos, VatFP.bHasLeft, VatFP.RightPos, VatFP.bHasRight);
-						if (VatFP.bHasLeft) GlobalFloorRefZ = FMath::Min(GlobalFloorRefZ, VatFP.LeftPos.Z);
-						if (VatFP.bHasRight) GlobalFloorRefZ = FMath::Min(GlobalFloorRefZ, VatFP.RightPos.Z);
 					}
 
 					const double CurCx = (CurFgCount > 0) ? (CurSumX / static_cast<double>(CurFgCount)) : 0.0;
@@ -757,14 +813,12 @@ namespace ADO_NS
 					const double CurHalfTop = (CurFgCount > 0) ? FMath::Max(0.0, CurCy - static_cast<double>(CurMinY)) : 0.0;
 					const double CurHalfBot = (CurFgCount > 0) ? FMath::Max(0.0, static_cast<double>(CurMaxY) - CurCy) : 0.0;
 
-					// Measure centroid-relative silhouette half-extent expansion (translation-invariant!) so
-					// normal rigid locomotion never registers as a spike, while sudden outward vertex explosions do.
 					float SilhouetteSpikeExpansionMm = 0.0f;
-					if (PrevVatFgCount > 0 && CurFgCount > 0)
+					if (VState.PrevFgCount > 0 && CurFgCount > 0)
 					{
 						const double MaxExtentExpansionPx = FMath::Max(
-							FMath::Max(CurHalfLeft - PrevVatHalfLeft, CurHalfRight - PrevVatHalfRight),
-							FMath::Max(CurHalfTop - PrevVatHalfTop, CurHalfBot - PrevVatHalfBot));
+							FMath::Max(CurHalfLeft - VState.PrevHalfLeft, CurHalfRight - VState.PrevHalfRight),
+							FMath::Max(CurHalfTop - VState.PrevHalfTop, CurHalfBot - VState.PrevHalfBot));
 						if (MaxExtentExpansionPx > 0.0)
 						{
 							SilhouetteSpikeExpansionMm = static_cast<float>(MaxExtentExpansionPx * CmPerPx * 10.0);
@@ -772,32 +826,34 @@ namespace ADO_NS
 					}
 					if (!bHasFirstVat)
 					{
-						FirstVatDepth = VatAov.DepthPixels;
-						FirstVatFgCount = CurFgCount;
-						FirstVatCx = CurCx;
-						FirstVatCy = CurCy;
+						VState.FirstDepth = VatAov.DepthPixels;
+						VState.FirstFgMask = CurFgMask;
+						VState.FirstFgCount = CurFgCount;
+						VState.FirstCx = CurCx;
+						VState.FirstCy = CurCy;
 					}
-					PrevVatFgCount = CurFgCount;
-					PrevVatHalfLeft = CurHalfLeft;
-					PrevVatHalfRight = CurHalfRight;
-					PrevVatHalfTop = CurHalfTop;
-					PrevVatHalfBot = CurHalfBot;
-					PrevVatDepth = MoveTemp(VatAov.DepthPixels);
+					VState.PrevFgCount = CurFgCount;
+					VState.PrevHalfLeft = CurHalfLeft;
+					VState.PrevHalfRight = CurHalfRight;
+					VState.PrevHalfTop = CurHalfTop;
+					VState.PrevHalfBot = CurHalfBot;
+					VState.PrevDepth = MoveTemp(VatAov.DepthPixels);
+					VState.PrevFgMask = MoveTemp(CurFgMask);
 
-					double CombinedDispCm = 0.0;
+					double ViewDispCm = 0.0;
 					if (bHasFirstVat)
 					{
 						const double DepthDispCm = (DepthDispCount > 0) ? (DepthDispSumCm / static_cast<double>(DepthDispCount)) : 0.0;
 						double PlanarDispCm = 0.0;
-						if (FirstVatFgCount > 0 && CurFgCount > 0)
+						if (VState.FirstFgCount > 0 && CurFgCount > 0)
 						{
-							const double CentroidShiftCm = FMath::Sqrt(FMath::Square(CurCx - FirstVatCx) + FMath::Square(CurCy - FirstVatCy)) * CmPerPx;
+							const double CentroidShiftCm = FMath::Sqrt(FMath::Square(CurCx - VState.FirstCx) + FMath::Square(CurCy - VState.FirstCy)) * CmPerPx;
 							const double SilXorDispCm = (UnionFgCount > 0)
 								? (0.25 * (static_cast<double>(XorPxCount) / FMath::Sqrt(static_cast<double>(UnionFgCount))) * CmPerPx)
 								: 0.0;
 							PlanarDispCm = FMath::Max(CentroidShiftCm, SilXorDispCm);
 						}
-						CombinedDispCm = FMath::Sqrt(DepthDispCm * DepthDispCm + PlanarDispCm * PlanarDispCm);
+						ViewDispCm = FMath::Sqrt(DepthDispCm * DepthDispCm + PlanarDispCm * PlanarDispCm);
 					}
 
 					float SmoothJumpP99Mm = 0.0f;
@@ -806,19 +862,39 @@ namespace ADO_NS
 						InteriorDepthJumpsMm.Sort();
 						SmoothJumpP99Mm = InteriorDepthJumpsMm[FMath::Clamp((InteriorDepthJumpsMm.Num() * 99) / 100, 0, InteriorDepthJumpsMm.Num() - 1)];
 					}
-					// Apply LocalFrameNorm only to smooth continuous motion — never dilute instantaneous single-frame
-					// VAT explosions (PeakIsolatedSpikeJumpMm / OutlierExpansionMm) on coarse phase counts!
 					const float NormalizedSmoothMm = SmoothJumpP99Mm * LocalFrameNorm;
 					const float OutlierExpansionMm = (SilhouetteSpikeExpansionMm > FMath::Max(MaxAllowedJumpMm, NormalizedSmoothMm * 3.0f))
 						? SilhouetteSpikeExpansionMm
 						: 0.0f;
-					const float EffectiveVatJumpMm = FMath::Max3(NormalizedSmoothMm, PeakIsolatedSpikeJumpMm, OutlierExpansionMm);
+					const float ViewJumpMm = FMath::Max3(NormalizedSmoothMm, PeakIsolatedSpikeJumpMm, OutlierExpansionMm);
+
+					BestCombinedDispCm = FMath::Max(BestCombinedDispCm, ViewDispCm);
+					BestEffectiveVatJumpMm = FMath::Max(BestEffectiveVatJumpMm, ViewJumpMm);
+				}
+
+				if (bCapturedAnyVatView)
+				{
+					FFootPairPhase VatFP;
+					if (CombinedWorldFgCount > 0 && CombinedMinWorldZ < 1e11)
+					{
+						const FVector2D VatPelvis(
+							CombinedWorldSumX / static_cast<double>(CombinedWorldFgCount),
+							CombinedWorldSumY / static_cast<double>(CombinedWorldFgCount));
+						if (FMath::IsFinite(VatPelvis.X) && FMath::IsFinite(VatPelvis.Y))
+						{
+							VatFP.PelvisXY = VatPelvis;
+							VatFP.bHasPelvis = true;
+						}
+						ExtractTwoFootClusters(CombinedVatFootPts, VatFP.LeftPos, VatFP.bHasLeft, VatFP.RightPos, VatFP.bHasRight);
+						if (VatFP.bHasLeft) GlobalFloorRefZ = FMath::Min(GlobalFloorRefZ, VatFP.LeftPos.Z);
+						if (VatFP.bHasRight) GlobalFloorRefZ = FMath::Min(GlobalFloorRefZ, VatFP.RightPos.Z);
+					}
 
 					FLocomotionPhaseSample Sample;
 					Sample.TimeSec = PlaybackTimeSec;
-					Sample.MeanVertexDisplacementCm = static_cast<float>(CombinedDispCm);
-					Sample.MaxVertexJumpMm = EffectiveVatJumpMm;
-					Sample.MinFootZCm = (CurFgCount > 0 && CurMinWorldZ < 1e11) ? static_cast<float>(CurMinWorldZ) : (B.IsValid ? static_cast<float>(B.Min.Z) : 0.0f);
+					Sample.MeanVertexDisplacementCm = static_cast<float>(BestCombinedDispCm);
+					Sample.MaxVertexJumpMm = BestEffectiveVatJumpMm;
+					Sample.MinFootZCm = (CombinedWorldFgCount > 0 && CombinedMinWorldZ < 1e11) ? static_cast<float>(CombinedMinWorldZ) : (B.IsValid ? static_cast<float>(B.Min.Z) : 0.0f);
 					Sample.FootHorizontalSlideCmPerSec = 0.0f;
 					Report.PeakMeanDisplacementCm = FMath::Max(Report.PeakMeanDisplacementCm, Sample.MeanVertexDisplacementCm);
 					Report.PeakVertexJumpMm = FMath::Max(Report.PeakVertexJumpMm, Sample.MaxVertexJumpMm);

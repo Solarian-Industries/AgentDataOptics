@@ -4,6 +4,7 @@
 
 #if ADO_WITH_BODY_GLOVE_OPTICS
 
+#include "ADO/ADO_OpticsShared.h"
 #include "ADO/ADO_PngStrip.h"
 #include "ADO/ADO_RhiGuards.h"
 
@@ -57,27 +58,6 @@ namespace ADO_NS
 			return nullptr;
 		}
 
-		static void RebuildActiveMorphWeightsPreservingLeader(USkeletalMeshComponent* Comp)
-		{
-			if (!IsValid(Comp)) return;
-			if (const USkeletalMesh* Mesh = Comp->GetSkeletalMeshAsset())
-			{
-				Comp->ActiveMorphTargets.Reset();
-				Comp->MorphTargetWeights.SetNumZeroed(Mesh->GetMorphTargets().Num());
-				if (USkeletalMeshComponent* LeaderSMC = Cast<USkeletalMeshComponent>(Comp->LeaderPoseComponent.Get()); IsValid(LeaderSMC))
-				{
-					if (LeaderSMC->GetMorphTargetCurves().Num() > 0)
-					{
-						FAnimationRuntime::AppendActiveMorphTargets(Mesh, LeaderSMC->GetMorphTargetCurves(), Comp->ActiveMorphTargets, Comp->MorphTargetWeights);
-					}
-				}
-				if (Comp->GetMorphTargetCurves().Num() > 0)
-				{
-					FAnimationRuntime::AppendActiveMorphTargets(Mesh, Comp->GetMorphTargetCurves(), Comp->ActiveMorphTargets, Comp->MorphTargetWeights);
-				}
-			}
-		}
-
 		static void ApplyMorphWeightAndFlush(
 			USkeletalMeshComponent* SkelComp,
 			const TMap<FName, float>& SavedCurves,
@@ -91,72 +71,17 @@ namespace ADO_NS
 			{
 				if (KVP.Key != MorphName)
 				{
-					SkelComp->SetMorphTarget(KVP.Key, KVP.Value);
+					SkelComp->SetMorphTarget(KVP.Key, KVP.Value, false);
 				}
 			}
 			if (!MorphName.IsNone())
 			{
-				SkelComp->SetMorphTarget(MorphName, Weight);
+				SkelComp->SetMorphTarget(MorphName, Weight, false);
 			}
-			SkelComp->RefreshBoneTransforms(nullptr);
-			RebuildActiveMorphWeightsPreservingLeader(SkelComp);
-			SkelComp->UpdateComponentToWorld();
-			SkelComp->FinalizeBoneTransform();
-			SkelComp->MarkRenderDynamicDataDirty();
-			if (UWorld* W = SkelComp->GetWorld())
-			{
-				W->SendAllEndOfFrameUpdates();
-			}
+			// Preserve explicit SetMorphTarget weights without calling RefreshBoneTransforms()->RefreshCurves(),
+			// flip editable space bases cleanly, and propagate updated morph curves to LeaderPose followers.
+			RefreshComponentMorphCurvesWithoutAnimEval(SkelComp, /*bAlsoRefreshLeaderFollowers=*/true, /*bFlushEndOfFrame=*/true);
 			Session.InvalidateComponentCache(SkelComp);
-		}
-
-		static FVector ClosestPointOnTriangle3D(const FVector& P, const FVector& A, const FVector& B, const FVector& C)
-		{
-			const FVector AB = B - A;
-			const FVector AC = C - A;
-			const FVector AP = P - A;
-			const double D1 = FVector::DotProduct(AB, AP);
-			const double D2 = FVector::DotProduct(AC, AP);
-			if (D1 <= 0.0 && D2 <= 0.0) return A;
-
-			const FVector BP = P - B;
-			const double D3 = FVector::DotProduct(AB, BP);
-			const double D4 = FVector::DotProduct(AC, BP);
-			if (D3 >= 0.0 && D4 <= D3) return B;
-
-			const double VC = D1 * D4 - D3 * D2;
-			if (VC <= 0.0 && D1 >= 0.0 && D3 <= 0.0)
-			{
-				const double Denom = D1 - D3;
-				const double V = (FMath::Abs(Denom) > 1.0e-12) ? (D1 / Denom) : 0.0;
-				return A + AB * V;
-			}
-
-			const FVector CP = P - C;
-			const double D5 = FVector::DotProduct(AB, CP);
-			const double D6 = FVector::DotProduct(AC, CP);
-			if (D6 >= 0.0 && D5 <= D6) return C;
-
-			const double VB = D5 * D2 - D1 * D6;
-			if (VB <= 0.0 && D2 >= 0.0 && D6 <= 0.0)
-			{
-				const double Denom = D2 - D6;
-				const double W = (FMath::Abs(Denom) > 1.0e-12) ? (D2 / Denom) : 0.0;
-				return A + AC * W;
-			}
-
-			const double VA = D3 * D6 - D5 * D4;
-			if (VA <= 0.0 && (D4 - D3) >= 0.0 && (D5 - D6) >= 0.0)
-			{
-				const double Denom = (D4 - D3) + (D5 - D6);
-				const double W = (FMath::Abs(Denom) > 1.0e-12) ? ((D4 - D3) / Denom) : 0.0;
-				return B + (C - B) * W;
-			}
-
-			const double Sum = VA + VB + VC;
-			if (FMath::Abs(Sum) <= 1.0e-12) return A;
-			const double Inv = 1.0 / Sum;
-			return A + AB * (VB * Inv) + AC * (VC * Inv);
 		}
 
 		struct FRoiTri
@@ -695,7 +620,7 @@ namespace ADO_NS
 		USkeletalMeshComponent* BodySkel = Cast<USkeletalMeshComponent>(BodyPrim);
 		USkeletalMeshComponent* GarmentSkel = Cast<USkeletalMeshComponent>(GarmentPrim);
 
-		// Snapshot live morph curves so evaluation is 100% non-destructive
+		// Snapshot live morph curves & guard notify/cloth flags so evaluation is 100% non-destructive
 		TMap<FName, float> SavedBodyMorphs;
 		TMap<FName, float> SavedGarmentMorphs;
 		if (BodySkel && !bBodyTemp) SavedBodyMorphs = BodySkel->GetMorphTargetCurves();
@@ -703,6 +628,37 @@ namespace ADO_NS
 		TWeakObjectPtr<USkeletalMeshComponent> WeakBodySkel = (!bBodyTemp) ? BodySkel : nullptr;
 		TWeakObjectPtr<USkeletalMeshComponent> WeakGarmentSkel = (!bGarmentTemp) ? GarmentSkel : nullptr;
 		const bool bMutatesMorphs = !Config.OptionalTransitionMorphName.IsNone();
+
+		const bool bGarmentHasClothSim = (GarmentSkel != nullptr && !GarmentSkel->bDisableClothSimulation &&
+			(GarmentSkel->GetClothingSimulationInteractor() != nullptr ||
+				(GarmentSkel->GetSkeletalMeshAsset() != nullptr &&
+				 !GarmentSkel->GetSkeletalMeshAsset()->IsCompiling() &&
+				 GarmentSkel->GetSkeletalMeshAsset()->GetMeshClothingAssets().Num() > 0)));
+
+		// Outer EOF flush runs LAST (C++ LIFO) AFTER GarmentAuditGuard & BodyAuditGuard restore flags & RecreateClothingActors!
+		ON_SCOPE_EXIT
+		{
+			if (!bMutatesMorphs) return;
+			if (UWorld* W = WeakBodySkel.IsValid() ? WeakBodySkel->GetWorld() : (WeakGarmentSkel.IsValid() ? WeakGarmentSkel->GetWorld() : nullptr); IsValid(W))
+			{
+				W->SendAllEndOfFrameUpdates();
+			}
+		};
+
+		FSkeletalAuditGuardOptions BodyGuardOpts;
+		BodyGuardOpts.bEnableEditorAnimation = true;
+		BodyGuardOpts.bSuppressNotifies = true;
+		BodyGuardOpts.bDisableURO = false;
+		BodyGuardOpts.bUnpauseAnims = false;
+		BodyGuardOpts.bForceAlwaysTickPose = false;
+		FScopedSkeletalAuditGuard BodyAuditGuard((bMutatesMorphs && !bBodyTemp) ? BodySkel : nullptr, BodyGuardOpts);
+
+		FSkeletalAuditGuardOptions GarmentGuardOpts = BodyGuardOpts;
+		GarmentGuardOpts.bEnableEditorCloth = bGarmentHasClothSim;
+		GarmentGuardOpts.bForceAlwaysTickPose = bGarmentHasClothSim;
+		GarmentGuardOpts.bCreateTempClothActorsIfNeeded = bGarmentHasClothSim;
+		GarmentGuardOpts.bRecreateClothOnRestore = (bGarmentHasClothSim && !bGarmentTemp);
+		FScopedSkeletalAuditGuard GarmentAuditGuard(bMutatesMorphs ? GarmentSkel : nullptr, GarmentGuardOpts);
 
 		ON_SCOPE_EXIT
 		{
@@ -713,13 +669,9 @@ namespace ADO_NS
 				Comp->ClearMorphTargets();
 				for (const TPair<FName, float>& KVP : Curves)
 				{
-					Comp->SetMorphTarget(KVP.Key, KVP.Value);
+					Comp->SetMorphTarget(KVP.Key, KVP.Value, false);
 				}
-				Comp->RefreshBoneTransforms(nullptr);
-				RebuildActiveMorphWeightsPreservingLeader(Comp);
-				Comp->RefreshFollowerComponents();
-				Comp->FinalizeBoneTransform();
-				Comp->MarkRenderDynamicDataDirty();
+				RefreshComponentMorphCurvesWithoutAnimEval(Comp, /*bAlsoRefreshLeaderFollowers=*/true, /*bFlushEndOfFrame=*/false);
 			};
 			if (WeakBodySkel.IsValid()) RestoreComp(WeakBodySkel.Get(), SavedBodyMorphs);
 			if (WeakGarmentSkel.IsValid()) RestoreComp(WeakGarmentSkel.Get(), SavedGarmentMorphs);
@@ -775,7 +727,22 @@ namespace ADO_NS
 		if (bMutatesMorphs)
 		{
 			if (BodySkel) ApplyMorphWeightAndFlush(BodySkel, SavedBodyMorphs, Config.OptionalTransitionMorphName, 0.0f, Session);
-			if (GarmentSkel) ApplyMorphWeightAndFlush(GarmentSkel, SavedGarmentMorphs, Config.OptionalTransitionMorphName, 0.0f, Session);
+			if (GarmentSkel)
+			{
+				ApplyMorphWeightAndFlush(GarmentSkel, SavedGarmentMorphs, Config.OptionalTransitionMorphName, 0.0f, Session);
+				if (bGarmentHasClothSim && IsValid(GarmentSkel))
+				{
+					// Reset & settle cloth at State A (0.0) so non-zero pre-audit State-B morph weights don't bleed into State A!
+					GarmentSkel->RecreateClothingActors();
+					GarmentSkel->UpdateClothTransform();
+					StepSkeletalClothSimulationSync(GarmentSkel, 6, 1.0f / 60.0f);
+					if (UWorld* W = GarmentSkel->GetWorld(); IsValid(W))
+					{
+						W->SendAllEndOfFrameUpdates();
+					}
+					Session.InvalidateComponentCache(GarmentSkel);
+				}
+			}
 		}
 
 		TArray<UPrimitiveComponent*> StateAPrims = { BodyPrim };
@@ -808,7 +775,20 @@ namespace ADO_NS
 		if (bMutatesMorphs)
 		{
 			if (BodySkel) ApplyMorphWeightAndFlush(BodySkel, SavedBodyMorphs, Config.OptionalTransitionMorphName, Config.StateBMorphWeight, Session);
-			if (GarmentSkel) ApplyMorphWeightAndFlush(GarmentSkel, SavedGarmentMorphs, Config.OptionalTransitionMorphName, Config.StateBMorphWeight, Session);
+			if (GarmentSkel)
+			{
+				ApplyMorphWeightAndFlush(GarmentSkel, SavedGarmentMorphs, Config.OptionalTransitionMorphName, Config.StateBMorphWeight, Session);
+				if (bGarmentHasClothSim && IsValid(GarmentSkel))
+				{
+					GarmentSkel->UpdateClothTransform();
+					StepSkeletalClothSimulationSync(GarmentSkel, 12, 1.0f / 60.0f);
+					if (UWorld* W = GarmentSkel->GetWorld(); IsValid(W))
+					{
+						W->SendAllEndOfFrameUpdates();
+					}
+					Session.InvalidateComponentCache(GarmentSkel);
+				}
+			}
 			Session.PrepareFrameForComponents(StateAPrims);
 			if (const FActualGpuMeshReadbackData* PB = Session.GetOrReadGeometry(BodyPrim))
 			{
@@ -1191,11 +1171,21 @@ namespace ADO_NS
 		// 2. Garment-to-Body 3D Tip Air-Pocket Gap & Medial Overhang Tenting Ledge
 		if (bHasDistinctGarment && BodyBTris.Num() >= 2)
 		{
-			auto QuerySignedClearanceToBodyMm = [&](const FVector& GarmentPt, FVector* OutBodyTriNormal = nullptr) -> double
+			// Prefer same-hemisphere body triangles (Dot >= -0.25) so tight cleavage/axilla overhangs never jump
+			// across an air gap onto an opposing body wall; fall back to unconstrained only if none exist.
+			auto QuerySignedClearanceToBodyMm = [&](const FVector& GarmentPt, const FVector* ExpectedOutwardN, FVector* OutBodyTriNormal = nullptr) -> double
 			{
-				double BestD2 = DBL_MAX;
-				FVector BestCP = GarmentPt;
-				FVector BestN = ApexNormal;
+				double SameHemiBestD2 = DBL_MAX;
+				FVector SameHemiBestCP = GarmentPt;
+				FVector SameHemiBestN = ApexNormal;
+
+				double AnyBestD2 = DBL_MAX;
+				FVector AnyBestCP = GarmentPt;
+				FVector AnyBestN = ApexNormal;
+
+				const bool bFilterNormal = (ExpectedOutwardN != nullptr && !ExpectedOutwardN->IsNearlyZero());
+				const FVector UnitExpectedN = bFilterNormal ? ExpectedOutwardN->GetSafeNormal() : FVector::ZeroVector;
+
 				for (const FRoiTri& BT : BodyBTris)
 				{
 					const FVector CP = ClosestPointOnTriangle3D(
@@ -1204,17 +1194,27 @@ namespace ADO_NS
 						BodyGeomB.WorldPositions[BT.I1],
 						BodyGeomB.WorldPositions[BT.I2]);
 					const double D2 = FVector::DistSquared(GarmentPt, CP);
-					if (D2 < BestD2)
+					if (D2 < AnyBestD2)
 					{
-						BestD2 = D2;
-						BestCP = CP;
-						BestN = BT.FaceNormal;
+						AnyBestD2 = D2;
+						AnyBestCP = CP;
+						AnyBestN = BT.FaceNormal;
+					}
+					if (bFilterNormal && FVector::DotProduct(BT.FaceNormal, UnitExpectedN) >= -0.25 && D2 < SameHemiBestD2)
+					{
+						SameHemiBestD2 = D2;
+						SameHemiBestCP = CP;
+						SameHemiBestN = BT.FaceNormal;
 					}
 				}
-				if (OutBodyTriNormal) *OutBodyTriNormal = BestN;
-				const FVector Diff = GarmentPt - BestCP;
-				const double Sign = (FVector::DotProduct(Diff, BestN) >= 0.0) ? 1.0 : -1.0;
-				return Sign * FMath::Sqrt(BestD2) * 10.0;
+				const bool bUseSameHemi = (bFilterNormal && SameHemiBestD2 < DBL_MAX);
+				const double ChosenD2 = bUseSameHemi ? SameHemiBestD2 : AnyBestD2;
+				const FVector& ChosenCP = bUseSameHemi ? SameHemiBestCP : AnyBestCP;
+				const FVector& ChosenN = bUseSameHemi ? SameHemiBestN : AnyBestN;
+				if (OutBodyTriNormal) *OutBodyTriNormal = ChosenN;
+				const FVector Diff = GarmentPt - ChosenCP;
+				const double Sign = (FVector::DotProduct(Diff, ChosenN) >= 0.0) ? 1.0 : -1.0;
+				return Sign * FMath::Sqrt(ChosenD2) * 10.0;
 			};
 
 			// Crown tip air-pocket gap (r <= 0.35 * DetectedRadCm)
@@ -1224,7 +1224,8 @@ namespace ADO_NS
 			{
 				if (S.R <= TipCapR)
 				{
-					TipGapsMm.Add(QuerySignedClearanceToBodyMm(SurfB.WorldPositions[S.VertIdx]));
+					const FVector* VertN = SurfB.WorldNormals.IsValidIndex(S.VertIdx) ? &SurfB.WorldNormals[S.VertIdx] : &ApexNormal;
+					TipGapsMm.Add(QuerySignedClearanceToBodyMm(SurfB.WorldPositions[S.VertIdx], VertN));
 				}
 			}
 			// Also sample triangle centroids near the crown so coarse single-triangle tent caps bridging across the tip are caught!
@@ -1236,7 +1237,7 @@ namespace ADO_NS
 				const double V = FVector::DotProduct(Rel, TangentV);
 				if (U * U + V * V <= TipCapR * TipCapR)
 				{
-					TipGapsMm.Add(QuerySignedClearanceToBodyMm(Cent));
+					TipGapsMm.Add(QuerySignedClearanceToBodyMm(Cent, &GT.FaceNormal));
 				}
 			}
 			if (TipGapsMm.Num() > 0)
@@ -1263,7 +1264,7 @@ namespace ADO_NS
 				if (R < DetectedRadCm * 0.45 || R > DetectedRadCm * 1.55) continue;
 
 				FVector BodyN = ApexNormal;
-				const double GapMm = QuerySignedClearanceToBodyMm(Cent, &BodyN);
+				const double GapMm = QuerySignedClearanceToBodyMm(Cent, &GT.FaceNormal, &BodyN);
 				if (GapMm >= 1.5)
 				{
 					MaxLedgeSlopeDeg = FMath::Max(MaxLedgeSlopeDeg, AngleBetweenDeg(GT.FaceNormal, BodyN));

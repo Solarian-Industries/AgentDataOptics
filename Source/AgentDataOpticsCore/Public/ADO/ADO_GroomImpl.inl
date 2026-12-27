@@ -5,6 +5,7 @@
 
 #pragma once
 
+#include "ADO/ADO_OpticsShared.h"
 #include "ADO/ADO_PngStrip.h"
 #include "ADO/ADO_RhiGuards.h"
 #include "ADO/ADO_Types.h"
@@ -1529,6 +1530,7 @@ namespace ADO_NS
 								double BestD2 = DBL_MAX;
 								int32 BestT = INDEX_NONE;
 								FVector BestCP = FVector::ZeroVector;
+								TArray<int32, TInlineAllocator<64>> LocalSkullTriCands;
 								for (int64 dz = -1; dz <= 1; ++dz)
 								{
 									for (int64 dy = -1; dy <= 1; ++dy)
@@ -1539,6 +1541,7 @@ namespace ADO_NS
 											{
 												for (int32 ti : *Bucket)
 												{
+													LocalSkullTriCands.AddUnique(ti);
 													const FSkullTri& ST = SkullTris[ti];
 													const FVector CP = FMath::ClosestPointOnTriangleToPoint(SP, ST.P0, ST.P1, ST.P2);
 													const double D2 = FVector::DistSquared(SP, CP);
@@ -1574,11 +1577,31 @@ namespace ADO_NS
 										const double SignedCm = FVector::DotProduct(SP - BestCP, InterpN);
 										if (SignedCm < -0.25) // > 2.5 mm inward penetration into closed cranium/ear
 										{
-											++Report.InteriorSkullPenetratingPointCount;
-											Report.MaxInteriorSkullPenetrationMm = FMath::Max(
-												Report.MaxInteriorSkullPenetrationMm,
-												static_cast<float>(-SignedCm * 10.0));
-											AddDefectMarkerCapped(SP, 3u);
+											// 1D signed solid-winding confirmation along SP -> BestCP prevents strands sitting
+											// OUTSIDE behind a thin ear pinna or in an ear-to-skull crevice from false-flagging!
+											const FVector OutRayDir = (BestCP - SP).GetSafeNormal();
+											const bool bConfirmedInsideSkull = ConfirmInteriorPointBySignedRayWinding(
+												SP,
+												OutRayDir,
+												4.5,
+												LocalSkullTriCands,
+												[&SkullTris](int32 TIdx, FVector& OutP0, FVector& OutP1, FVector& OutP2, FVector& OutN) -> bool
+												{
+													const FSkullTri& Tri = SkullTris[TIdx];
+													OutP0 = Tri.P0;
+													OutP1 = Tri.P1;
+													OutP2 = Tri.P2;
+													OutN = Tri.FaceN;
+													return !OutN.IsNearlyZero();
+												});
+											if (bConfirmedInsideSkull)
+											{
+												++Report.InteriorSkullPenetratingPointCount;
+												Report.MaxInteriorSkullPenetrationMm = FMath::Max(
+													Report.MaxInteriorSkullPenetrationMm,
+													static_cast<float>(-SignedCm * 10.0));
+												AddDefectMarkerCapped(SP, 3u);
+											}
 										}
 									}
 								}
