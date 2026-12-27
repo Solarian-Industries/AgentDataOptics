@@ -716,7 +716,14 @@ namespace ADO_NS
 		DeriveSkeletonAxesAndThighs(RefSkel, RefCS, CharUp, CharLeft, CharFwd, ThighLIdx, ThighRIdx, CalfLIdx, CalfRIdx, PelvisIdx);
 
 		// Determine active pose CS (optional animation asset -> live component pose -> RefCS)
+		// Keep cloth geometry and thigh bones strictly pose-matched:
+		//  - When OptionalAnimationAsset is provided, sample it at mid-clip (0.5 * PlayLength), skip unrelated live
+		//    FClothSimulData from ClothComp's arbitrary live frame, and LBS-skin PhysMesh.Vertices into EvalPoseCS.
+		//  - When OptionalAnimationAsset is omitted on ClothComp, use live FClothSimulData matched to LiveCS, or
+		//    LBS-skin paused PhysMesh.Vertices into LiveCS so cloth and thighs ALWAYS share the exact same pose!
 		TArray<FTransform> EvalPoseCS = RefCS;
+		bool bHasExplicitAnimPose = false;
+		bool bPoseDiffersFromRef = false;
 		if (OptionalAnimationAsset != nullptr)
 		{
 			const float SampleT = IsValid(OptionalAnimationAsset) ? (FMath::Max(OptionalAnimationAsset->GetPlayLength(), 0.0f) * 0.5f) : 0.0f;
@@ -728,6 +735,8 @@ namespace ADO_NS
 						IsValid(OptionalAnimationAsset) ? *OptionalAnimationAsset->GetName() : TEXT("<invalid>"),
 						*ClothMesh->GetName()));
 			}
+			bHasExplicitAnimPose = true;
+			bPoseDiffersFromRef = true;
 		}
 		else if (ClothComp)
 		{
@@ -735,6 +744,27 @@ namespace ADO_NS
 			if (TryGetLivePoseCS(ClothComp, ClothMesh, RefCS, LiveCS))
 			{
 				EvalPoseCS = MoveTemp(LiveCS);
+				bPoseDiffersFromRef = true;
+			}
+		}
+
+		// Precompute RefCS^-1 * EvalPoseCS skinning matrices for LBS-posing compiled sim meshes when live sim data is absent
+		TArray<FMatrix44f> RefToEvalMats;
+		if (bPoseDiffersFromRef && NumBones > 0 && EvalPoseCS.Num() == NumBones)
+		{
+			RefToEvalMats.Init(FMatrix44f::Identity, NumBones);
+			for (int32 b = 0; b < NumBones; ++b)
+			{
+				const FMatrix RefMat = RefCS[b].ToMatrixWithScale();
+				const double RefDet = RefMat.Determinant();
+				if (FMath::IsFinite(RefDet) && FMath::Abs(RefDet) > 1.0e-12)
+				{
+					const FMatrix SkinM = RefMat.Inverse() * EvalPoseCS[b].ToMatrixWithScale();
+					if (!SkinM.ContainsNaN())
+					{
+						RefToEvalMats[b] = FMatrix44f(SkinM);
+					}
+				}
 			}
 		}
 
@@ -754,10 +784,11 @@ namespace ADO_NS
 			}
 		}
 
-		// Read live FClothSimulData if available on ClothComp (UE 5.9 ChaosClothingSimulation.cpp:787-821:
-		// Data.Positions are in ReferenceBoneSpace; Data.ComponentRelativeTransform transforms into Component Space!).
+		// Read live FClothSimulData if available on ClothComp ONLY when no explicit OptionalAnimationAsset override
+		// was requested (UE 5.9 ChaosClothingSimulation.cpp:787-821: Data.Positions are in ReferenceBoneSpace;
+		// Data.ComponentRelativeTransform transforms into Component Space!).
 		TMap<int32, FClothSimulData> LiveSimDataCopy;
-		if (ClothComp)
+		if (ClothComp && !bHasExplicitAnimPose)
 		{
 			const TMap<int32, FClothSimulData>& SimMap = ClothComp->GetCurrentClothingData_AnyThread();
 			for (const auto& KV : SimMap)
@@ -1280,19 +1311,60 @@ namespace ADO_NS
 			}
 			const bool bUseLiveSimVerts = (LiveSim && LiveSim->Positions.Num() == NumSimV && bLiveSimLodMatches);
 			if (bUseLiveSimVerts) bConsumedAnyLiveSim = true;
+			const bool bSkinSimToEvalPose = (!bUseLiveSimVerts && bPoseDiffersFromRef && RefToEvalMats.Num() == NumBones && PhysMesh.BoneData.Num() == NumSimV);
 			for (int32 v = 0; v < NumSimV; ++v)
 			{
 				const FVector3f RestP = PhysMesh.Vertices[v];
 				FVector3f LiveP = RestP;
+				FVector3f LiveN = SimNorms[v];
 				if (bUseLiveSimVerts && !LiveSim->Positions[v].ContainsNaN())
 				{
 					// UE 5.9 ChaosClothingSimulation.cpp:787-821: ComponentRelativeTransform maps ReferenceBoneSpace -> Component Space!
 					const FVector CompP = LiveSim->ComponentRelativeTransform.TransformPosition(FVector(LiveSim->Positions[v]));
 					if (!CompP.ContainsNaN()) LiveP = FVector3f(CompP);
 				}
+				else if (bSkinSimToEvalPose && !RestP.ContainsNaN())
+				{
+					// Match UE 5.9 ChaosClothingSimulationAccessoryMesh.cpp:153-180 LBS skinning via FClothVertBoneData + UsedBoneIndices
+					const FClothVertBoneData& BD = PhysMesh.BoneData[v];
+					const int32 InfCount = FMath::Clamp(BD.NumInfluences, 0, static_cast<int32>(FClothVertBoneData::MaxTotalInfluences));
+					FVector3f AccP = FVector3f::ZeroVector;
+					FVector3f AccN = FVector3f::ZeroVector;
+					float SumW = 0.0f;
+					for (int32 k = 0; k < InfCount; ++k)
+					{
+						const float W = BD.BoneWeights[k];
+						if (!FMath::IsFinite(W) || W <= 0.0f) continue;
+						const int32 UsedIdx = static_cast<int32>(BD.BoneIndices[k]);
+						int32 SkelBoneIdx = INDEX_NONE;
+						if (Asset->UsedBoneIndices.IsValidIndex(UsedIdx) && RefToEvalMats.IsValidIndex(Asset->UsedBoneIndices[UsedIdx]))
+						{
+							SkelBoneIdx = Asset->UsedBoneIndices[UsedIdx];
+						}
+						else if (Asset->UsedBoneNames.IsValidIndex(UsedIdx))
+						{
+							SkelBoneIdx = RefSkel.FindBoneIndex(Asset->UsedBoneNames[UsedIdx]);
+						}
+						if (RefToEvalMats.IsValidIndex(SkelBoneIdx))
+						{
+							AccP += RefToEvalMats[SkelBoneIdx].TransformPosition(RestP) * W;
+							if (!LiveN.IsNearlyZero())
+							{
+								AccN += RefToEvalMats[SkelBoneIdx].TransformVector(LiveN) * W;
+							}
+							SumW += W;
+						}
+					}
+					if (SumW > 1.0e-5f)
+					{
+						const FVector3f PosedP = AccP / SumW;
+						if (!PosedP.ContainsNaN()) LiveP = PosedP;
+						if (!AccN.ContainsNaN() && AccN.SizeSquared() > 1.0e-6f) LiveN = AccN.GetSafeNormal();
+					}
+				}
 				CombinedRestPos.Add(RestP);
 				CombinedLivePos.Add(LiveP);
-				CombinedNormals.Add(SimNorms[v]);
+				CombinedNormals.Add(LiveN);
 				CombinedIsDynamic.Add(!IsKinematic[v]);
 				CombinedIsInnerWall.Add(AssetInnerFlag[v]);
 			}
@@ -1790,21 +1862,42 @@ namespace ADO_NS
 
 		if (ThighLIdx != INDEX_NONE && ThighRIdx != INDEX_NONE && NumEvalV >= 12)
 		{
+			// Track pelvis rotation delta into EvalPoseCS so stride/turn animations slice along the posed body frame
+			FVector SuctionUp = CharUp;
+			FVector SuctionLeft = CharLeft;
+			FVector SuctionFwd = CharFwd;
+			if (bPoseDiffersFromRef && PelvisIdx != INDEX_NONE && RefCS.IsValidIndex(PelvisIdx) && EvalPoseCS.IsValidIndex(PelvisIdx))
+			{
+				const FQuat PelvisDeltaRot = EvalPoseCS[PelvisIdx].GetRotation() * RefCS[PelvisIdx].GetRotation().Inverse();
+				if (!PelvisDeltaRot.ContainsNaN())
+				{
+					const FVector RUp = PelvisDeltaRot.RotateVector(CharUp);
+					const FVector RLeft = PelvisDeltaRot.RotateVector(CharLeft);
+					const FVector RFwd = PelvisDeltaRot.RotateVector(CharFwd);
+					if (RUp.SizeSquared() > 0.5 && RLeft.SizeSquared() > 0.5 && RFwd.SizeSquared() > 0.5)
+					{
+						SuctionUp = RUp.GetSafeNormal();
+						SuctionLeft = RLeft.GetSafeNormal();
+						SuctionFwd = RFwd.GetSafeNormal();
+					}
+				}
+			}
+
 			const FVector HipL = EvalPoseCS[ThighLIdx].GetLocation();
 			const FVector HipR = EvalPoseCS[ThighRIdx].GetLocation();
-			const FVector KneeL = (CalfLIdx != INDEX_NONE) ? EvalPoseCS[CalfLIdx].GetLocation() : (HipL - CharUp * 40.0);
-			const FVector KneeR = (CalfRIdx != INDEX_NONE) ? EvalPoseCS[CalfRIdx].GetLocation() : (HipR - CharUp * 40.0);
+			const FVector KneeL = (CalfLIdx != INDEX_NONE) ? EvalPoseCS[CalfLIdx].GetLocation() : (HipL - SuctionUp * 40.0);
+			const FVector KneeR = (CalfRIdx != INDEX_NONE) ? EvalPoseCS[CalfRIdx].GetLocation() : (HipR - SuctionUp * 40.0);
 			const FVector MidThighL = 0.5 * (HipL + KneeL);
 			const FVector MidThighR = 0.5 * (HipR + KneeR);
 
-			const double ThighSpanL = FMath::Abs(FVector::DotProduct(HipL - KneeL, CharUp));
-			const double ThighSpanR = FMath::Abs(FVector::DotProduct(HipR - KneeR, CharUp));
-			const double MinThighZ = FMath::Max(FVector::DotProduct(KneeL, CharUp), FVector::DotProduct(KneeR, CharUp)) + 4.0;
-			const double MaxThighZ = FMath::Min(FVector::DotProduct(HipL, CharUp), FVector::DotProduct(HipR, CharUp)) - 4.0;
+			const double ThighSpanL = FMath::Abs(FVector::DotProduct(HipL - KneeL, SuctionUp));
+			const double ThighSpanR = FMath::Abs(FVector::DotProduct(HipR - KneeR, SuctionUp));
+			const double MinThighZ = FMath::Max(FVector::DotProduct(KneeL, SuctionUp), FVector::DotProduct(KneeR, SuctionUp)) + 4.0;
+			const double MaxThighZ = FMath::Min(FVector::DotProduct(HipL, SuctionUp), FVector::DotProduct(HipR, SuctionUp)) - 4.0;
 
 			if (MaxThighZ > MinThighZ + 6.0 && ThighSpanL > 10.0 && ThighSpanR > 10.0)
 			{
-				const double SagittalSplitCm = FMath::Abs(FVector::DotProduct(MidThighL - MidThighR, CharFwd));
+				const double SagittalSplitCm = FMath::Abs(FVector::DotProduct(MidThighL - MidThighR, SuctionFwd));
 				Report.LiveSagittalThighSplitCm = static_cast<float>(SagittalSplitCm);
 				// Scale allowable bridge concavity proportionally with live sagittal thigh split so wide single-leg strides never false-fire!
 				const double AllowedSuctionMm = static_cast<double>(FMath::Max(Config.MaxAllowedInterThighSuctionMm, 5.0f)) + SagittalSplitCm * 3.0;
@@ -1812,8 +1905,8 @@ namespace ADO_NS
 
 				const FVector MidOrigin = 0.5 * (MidThighL + MidThighR);
 				const double SliceZ = 0.5 * (MinThighZ + MaxThighZ);
-				SliceThighL = FVector2D(FVector::DotProduct(MidThighL - MidOrigin, CharLeft), FVector::DotProduct(MidThighL - MidOrigin, CharFwd));
-				SliceThighR = FVector2D(FVector::DotProduct(MidThighR - MidOrigin, CharLeft), FVector::DotProduct(MidThighR - MidOrigin, CharFwd));
+				SliceThighL = FVector2D(FVector::DotProduct(MidThighL - MidOrigin, SuctionLeft), FVector::DotProduct(MidThighL - MidOrigin, SuctionFwd));
+				SliceThighR = FVector2D(FVector::DotProduct(MidThighR - MidOrigin, SuctionLeft), FVector::DotProduct(MidThighR - MidOrigin, SuctionFwd));
 				bHasSliceThighs = true;
 
 				const double LatMin = FMath::Min(SliceThighL.X, SliceThighR.X) + 1.5;
@@ -1839,14 +1932,14 @@ namespace ADO_NS
 						if (bUseEvalSimMasks && (CombinedIsInnerWall[i0] || CombinedIsInnerWall[i1] || CombinedIsInnerWall[i2])) continue;
 						const FVector P0(EvalPos[i0]), P1(EvalPos[i1]), P2(EvalPos[i2]);
 						if (P0.ContainsNaN() || P1.ContainsNaN() || P2.ContainsNaN()) continue;
-						const double Zc = FVector::DotProduct((P0 + P1 + P2) / 3.0, CharUp);
+						const double Zc = FVector::DotProduct((P0 + P1 + P2) / 3.0, SuctionUp);
 						if (Zc < MinThighZ || Zc > MaxThighZ) continue;
 						const FVector TriN = FVector::CrossProduct(P2 - P0, P1 - P0).GetSafeNormal();
-						if (TriN.IsNearlyZero() || FMath::Abs(FVector::DotProduct(TriN, CharFwd)) <= 0.40) continue;
+						if (TriN.IsNearlyZero() || FMath::Abs(FVector::DotProduct(TriN, SuctionFwd)) <= 0.40) continue;
 
-						const double x0 = FVector::DotProduct(P0 - MidOrigin, CharLeft);
-						const double x1 = FVector::DotProduct(P1 - MidOrigin, CharLeft);
-						const double x2 = FVector::DotProduct(P2 - MidOrigin, CharLeft);
+						const double x0 = FVector::DotProduct(P0 - MidOrigin, SuctionLeft);
+						const double x1 = FVector::DotProduct(P1 - MidOrigin, SuctionLeft);
+						const double x2 = FVector::DotProduct(P2 - MidOrigin, SuctionLeft);
 						const double TriMinX = FMath::Min3(x0, x1, x2);
 						const double TriMaxX = FMath::Max3(x0, x1, x2);
 						const int32 SIdx = FMath::Clamp(FMath::FloorToInt((Zc - MinThighZ) / SlabH), 0, NumSlabs - 1);
@@ -1868,12 +1961,12 @@ namespace ADO_NS
 						const double ZLo = MinThighZ + static_cast<double>(s) * SlabH;
 						const double ZHi = ZLo + SlabH;
 						const double ZMid = 0.5 * (ZLo + ZHi);
-						const double FracL = FMath::Clamp((FVector::DotProduct(HipL, CharUp) - ZMid) / FMath::Max(FVector::DotProduct(HipL - KneeL, CharUp), 1.0), 0.0, 1.0);
-						const double FracR = FMath::Clamp((FVector::DotProduct(HipR, CharUp) - ZMid) / FMath::Max(FVector::DotProduct(HipR - KneeR, CharUp), 1.0), 0.0, 1.0);
+						const double FracL = FMath::Clamp((FVector::DotProduct(HipL, SuctionUp) - ZMid) / FMath::Max(FVector::DotProduct(HipL - KneeL, SuctionUp), 1.0), 0.0, 1.0);
+						const double FracR = FMath::Clamp((FVector::DotProduct(HipR, SuctionUp) - ZMid) / FMath::Max(FVector::DotProduct(HipR - KneeR, SuctionUp), 1.0), 0.0, 1.0);
 						const FVector AxisL = FMath::Lerp(HipL, KneeL, FracL);
 						const FVector AxisR = FMath::Lerp(HipR, KneeR, FracR);
-						const double XL = FVector::DotProduct(AxisL - MidOrigin, CharLeft);
-						const double XR = FVector::DotProduct(AxisR - MidOrigin, CharLeft);
+						const double XL = FVector::DotProduct(AxisL - MidOrigin, SuctionLeft);
+						const double XR = FVector::DotProduct(AxisR - MidOrigin, SuctionLeft);
 						if (FMath::Abs(XL - XR) < 4.0) continue;
 
 						// Measure anterior & posterior cloth envelope over Left thigh and Right thigh in this slab
@@ -1885,11 +1978,11 @@ namespace ADO_NS
 							if (bUseEvalSimMasks && CombinedIsInnerWall[v]) continue;
 							const FVector P(EvalPos[v]);
 							if (P.ContainsNaN()) continue;
-							const double Z = FVector::DotProduct(P, CharUp);
+							const double Z = FVector::DotProduct(P, SuctionUp);
 							if (Z < ZLo || Z > ZHi) continue;
 							SlabVerts.Add(v);
-							const double X = FVector::DotProduct(P - MidOrigin, CharLeft);
-							const double Y = FVector::DotProduct(P - MidOrigin, CharFwd);
+							const double X = FVector::DotProduct(P - MidOrigin, SuctionLeft);
+							const double Y = FVector::DotProduct(P - MidOrigin, SuctionFwd);
 							if (FMath::Abs(Z - SliceZ) <= SlabH * 0.65)
 							{
 								SliceClothPts.Add(FVector2D(X, Y));
@@ -1914,14 +2007,14 @@ namespace ADO_NS
 						for (const int32 v : SlabVerts)
 						{
 							const FVector P(EvalPos[v]);
-							const double X = FVector::DotProduct(P - MidOrigin, CharLeft);
+							const double X = FVector::DotProduct(P - MidOrigin, SuctionLeft);
 							if (X <= CorridorLo || X >= CorridorHi) continue;
 							const double T = (X - XR) / (XL - XR);
 							const double ChordFrontY = FMath::Lerp(FrontR, FrontL, T);
 							const double ChordBackY = FMath::Lerp(BackR, BackL, T);
 							const double MidChordY = 0.5 * (ChordFrontY + ChordBackY);
-							const double Y = FVector::DotProduct(P - MidOrigin, CharFwd);
-							const double Z = FVector::DotProduct(P, CharUp);
+							const double Y = FVector::DotProduct(P - MidOrigin, SuctionFwd);
+							const double Z = FVector::DotProduct(P, SuctionUp);
 
 							// Anterior suction = cloth pulled behind the anterior thigh-to-thigh chord; Posterior = pulled ahead of back chord
 							double SuctionMm = 0.0;

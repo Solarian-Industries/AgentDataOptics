@@ -9900,7 +9900,7 @@ bool FADOSilhouetteAndTrimFidelityTest::RunTest(const FString& Parameters)
 		TestTrue(FString::Printf(TEXT("Case 5: HemLocalizedSnagArchMm >= 45 mm (actual %.1f)"), Rep.HemLocalizedSnagArchMm), Rep.HemLocalizedSnagArchMm >= 45.0f);
 	}
 
-	// Case 6: Fail-closed nullptr & CDO -> SILHOUETTE_INVALID_TARGET
+	// Case 6: Fail-closed nullptr, CDO, and unreadable reference mesh -> SILHOUETTE_INVALID_TARGET / SILHOUETTE_UNREADABLE_REFERENCE
 	{
 		const FADOSilhouetteAndTrimReport NullRep = Sub->AuditSilhouetteAndTrimFidelity(nullptr);
 		TestFalse(TEXT("Case 6a (nullptr): fails closed"), NullRep.bPassed);
@@ -9909,6 +9909,64 @@ bool FADOSilhouetteAndTrimFidelityTest::RunTest(const FString& Parameters)
 		const FADOSilhouetteAndTrimReport CdoRep = Sub->AuditSilhouetteAndTrimFidelity(UStaticMesh::StaticClass()->GetDefaultObject());
 		TestFalse(TEXT("Case 6b (CDO): fails closed"), CdoRep.bPassed);
 		TestEqual(TEXT("Case 6b: SILHOUETTE_INVALID_TARGET"), CdoRep.FailureCode, FString(TEXT("SILHOUETTE_INVALID_TARGET")));
+
+		const FADOSilhouetteAndTrimReport BadRefCdoRep = Sub->AuditSilhouetteAndTrimFidelity(
+			CleanRefGarment.Get(), UStaticMesh::StaticClass()->GetDefaultObject());
+		TestFalse(TEXT("Case 6c (CDO reference): fails closed"), BadRefCdoRep.bPassed);
+		TestEqual(TEXT("Case 6c: SILHOUETTE_UNREADABLE_REFERENCE"), BadRefCdoRep.FailureCode, FString(TEXT("SILHOUETTE_UNREADABLE_REFERENCE")));
+
+		TStrongObjectPtr<UStaticMesh> EmptyRef(NewObject<UStaticMesh>(
+			GetTransientPackage(),
+			MakeUniqueObjectName(GetTransientPackage(), UStaticMesh::StaticClass(), TEXT("ADO_Sil_EmptyRef")),
+			RF_Transient));
+		const FADOSilhouetteAndTrimReport EmptyRefRep = Sub->AuditSilhouetteAndTrimFidelity(CleanRefGarment.Get(), EmptyRef.Get());
+		TestFalse(TEXT("Case 6d (empty unreadable reference): fails closed"), EmptyRefRep.bPassed);
+		TestEqual(TEXT("Case 6d: SILHOUETTE_UNREADABLE_REFERENCE"), EmptyRefRep.FailureCode, FString(TEXT("SILHOUETTE_UNREADABLE_REFERENCE")));
+	}
+
+	// Case 7: Component audit honors requested ActiveLOD (LOD0 clean vs LOD1 shelf defect on UStaticMeshComponent)
+	{
+		TStrongObjectPtr<UStaticMesh> TwoLodMesh(NewObject<UStaticMesh>(
+			GetTransientPackage(),
+			MakeUniqueObjectName(GetTransientPackage(), UStaticMesh::StaticClass(), TEXT("ADO_Sil_TwoLod")),
+			RF_Transient));
+		TwoLodMesh->GetStaticMaterials().Add(FStaticMaterial(UMaterial::GetDefaultMaterial(MD_Surface), TEXT("Cloth")));
+		TwoLodMesh->SetNumSourceModels(2);
+		for (int32 LodIdx = 0; LodIdx < 2; ++LodIdx)
+		{
+			FStaticMeshSourceModel& DstSrc = TwoLodMesh->GetSourceModel(LodIdx);
+			DstSrc.BuildSettings.bRecomputeNormals = false;
+			DstSrc.BuildSettings.bRecomputeTangents = false;
+			DstSrc.ReductionSettings.BaseLODModel = LodIdx;
+			DstSrc.ReductionSettings.PercentTriangles = 1.0f;
+			TStrongObjectPtr<UStaticMesh> SrcMesh(BuildGarmentMesh(
+				FString::Printf(TEXT("ADO_Sil_LodSrc%d"), LodIdx),
+				false,
+				(LodIdx == 1) ? 3.5f : 0.0f,
+				0.0f, 1.0f, false, 0.0f));
+			if (const FMeshDescription* SrcMD = SrcMesh->GetMeshDescription(0))
+			{
+				FMeshDescription* DstMD = TwoLodMesh->CreateMeshDescription(LodIdx);
+				*DstMD = *SrcMD;
+				TwoLodMesh->CommitMeshDescription(LodIdx);
+			}
+		}
+		TwoLodMesh->Build(true);
+
+		TStrongObjectPtr<UStaticMeshComponent> LodComp(NewObject<UStaticMeshComponent>(
+			GetTransientPackage(),
+			MakeUniqueObjectName(GetTransientPackage(), UStaticMeshComponent::StaticClass(), TEXT("ADO_Sil_LodComp")),
+			RF_Transient));
+		LodComp->SetStaticMesh(TwoLodMesh.Get());
+
+		const FADOSilhouetteAndTrimReport Lod0Rep = Sub->AuditSilhouetteAndTrimFidelity(LodComp.Get(), nullptr, 0);
+		TestTrue(FString::Printf(TEXT("Case 7a (UStaticMeshComponent ActiveLOD=0 clean): passes (%s)"), *Lod0Rep.SummaryLog), Lod0Rep.bPassed);
+		TestEqual(TEXT("Case 7a: EvaluatedLod == 0"), Lod0Rep.EvaluatedLod, 0);
+
+		const FADOSilhouetteAndTrimReport Lod1Rep = Sub->AuditSilhouetteAndTrimFidelity(LodComp.Get(), nullptr, 1);
+		TestFalse(FString::Printf(TEXT("Case 7b (UStaticMeshComponent ActiveLOD=1 shelf): fails (%s)"), *Lod1Rep.SummaryLog), Lod1Rep.bPassed);
+		TestEqual(TEXT("Case 7b: EvaluatedLod == 1"), Lod1Rep.EvaluatedLod, 1);
+		TestTrue(TEXT("Case 7b: LOD1 detects SILHOUETTE_SLOPE_REVERSAL_SHELF"), Lod1Rep.FailureCodes.Contains(TEXT("SILHOUETTE_SLOPE_REVERSAL_SHELF")));
 	}
 
 	return true;
@@ -10299,6 +10357,46 @@ bool FADOClothSolverAndSubClothSlipTest::RunTest(const FString& Parameters)
 			WideRep.AllowedInterThighSuctionMm >= 60.0f);
 		TestFalse(FString::Printf(TEXT("Case 6b (42 mm dip under wide stride does NOT false-fire suction; %s)"), *WideRep.SummaryLog),
 			WideRep.FailureCodes.Contains(TEXT("CLOTH_STRIDE_INTER_THIGH_SUCTION")));
+
+		// Case 6c: Pelvis translated +30 cm X and yawed +45 deg Z in OptionalAnimationAsset -> LBS-posed cloth MUST track
+		// the animated pelvis/thigh pose so 62 mm suction is STILL accurately measured and flagged (not missed via rest mismatch!)
+		TStrongObjectPtr<UAnimSequence> ShiftedTurnAnim(NewObject<UAnimSequence>(
+			GetTransientPackage(),
+			MakeUniqueObjectName(GetTransientPackage(), UAnimSequence::StaticClass(), TEXT("ADO_CS_ShiftedTurnAnim")),
+			RF_Transient));
+		ShiftedTurnAnim->SetSkeleton(Skel.Get());
+		{
+			IAnimationDataController& Ctrl = ShiftedTurnAnim->GetController();
+			Ctrl.OpenBracket(FText::FromString(TEXT("BuildShiftedTurnAnim")));
+			Ctrl.InitializeModel();
+			Ctrl.SetFrameRate(FFrameRate(10, 1));
+			Ctrl.SetNumberOfFrames(FFrameNumber(10));
+			const FReferenceSkeleton& Ref = Skel->GetReferenceSkeleton();
+			const int32 PelvisBone = Ref.FindBoneIndex(TEXT("pelvis"));
+			const FTransform RefPelvis = Ref.GetRefBonePose()[PelvisBone];
+			Ctrl.AddBoneCurve(TEXT("pelvis"));
+			TArray<FVector3f> PosKeys;
+			TArray<FQuat4f> RotKeys;
+			TArray<FVector3f> ScaleKeys;
+			const FQuat Yaw45(FVector::ZAxisVector, FMath::DegreesToRadians(45.0));
+			for (int32 f = 0; f <= 10; ++f)
+			{
+				const float S = FMath::Sin(PI * static_cast<float>(f) / 10.0f);
+				PosKeys.Add(FVector3f(RefPelvis.GetLocation() + FVector(30.0 * S, 0.0, 0.0)));
+				RotKeys.Add(FQuat4f(FQuat::Slerp(RefPelvis.GetRotation(), Yaw45 * RefPelvis.GetRotation(), S)));
+				ScaleKeys.Add(FVector3f::OneVector);
+			}
+			Ctrl.SetBoneTrackKeys(TEXT("pelvis"), PosKeys, RotKeys, ScaleKeys);
+			Ctrl.NotifyPopulated();
+			Ctrl.CloseBracket();
+		}
+		const FADOClothSolverOpticsReport ShiftedRep = Sub->AuditClothSolverAndSubClothSlip(SuctionMesh.Get(), nullptr, ShiftedTurnAnim.Get());
+		TestTrue(FString::Printf(TEXT("Case 6c (shifted+turned anim pose-matched suction measured; %s)"), *ShiftedRep.SummaryLog),
+			ShiftedRep.bMeasuredInterThighSuction);
+		TestTrue(TEXT("Case 6c: FailureCodes contains CLOTH_STRIDE_INTER_THIGH_SUCTION"),
+			ShiftedRep.FailureCodes.Contains(TEXT("CLOTH_STRIDE_INTER_THIGH_SUCTION")));
+		TestTrue(FString::Printf(TEXT("Case 6c: WorstInterThighSuctionMm >= 40 mm (actual %.1f)"), ShiftedRep.WorstInterThighSuctionMm),
+			ShiftedRep.WorstInterThighSuctionMm >= 40.0f);
 	}
 
 	// Case 7: Fail-closed invalid target, clothless mesh, and UAnimMontage (no check(false) crash!)

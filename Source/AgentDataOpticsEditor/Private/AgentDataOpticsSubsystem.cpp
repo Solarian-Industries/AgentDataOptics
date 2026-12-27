@@ -3499,13 +3499,21 @@ FADOSilhouetteAndTrimReport UAgentDataOpticsSubsystem::AuditSilhouetteAndTrimFid
 	int32 StripResolution)
 {
 	FADOSilhouetteAndTrimReport Out;
-	if (IsRejectedTemplateObject(TargetMeshOrComponent) ||
-		IsRejectedTemplateObject(OptionalReferenceUnalteredMeshOrComponent))
+	if (IsRejectedTemplateObject(TargetMeshOrComponent))
 	{
 		Out.bPassed = false;
 		Out.FailureCode = TEXT("SILHOUETTE_INVALID_TARGET");
 		Out.FailureCodes.Add(TEXT("SILHOUETTE_INVALID_TARGET"));
 		Out.SummaryLog = TEXT("[AgentDataOptics — SilhouetteTrim] Rejected invalid or CDO/Blueprint template target.");
+		return Out;
+	}
+	if (OptionalReferenceUnalteredMeshOrComponent != nullptr &&
+		IsRejectedTemplateObject(OptionalReferenceUnalteredMeshOrComponent))
+	{
+		Out.bPassed = false;
+		Out.FailureCode = TEXT("SILHOUETTE_UNREADABLE_REFERENCE");
+		Out.FailureCodes.Add(TEXT("SILHOUETTE_UNREADABLE_REFERENCE"));
+		Out.SummaryLog = TEXT("[AgentDataOptics — SilhouetteTrim] Rejected invalid or CDO/Blueprint template reference mesh.");
 		return Out;
 	}
 #if ADO_WITH_SILHOUETTE_TRIM_OPTICS
@@ -3812,7 +3820,7 @@ FString UAgentDataOpticsSubsystem::GetAgentCapabilitiesJson() const
 	Lenses.Add(MakeLens(TEXT("compare_frame_performance_optics"), TEXT("Wave-to-wave before/after comparison of two RunFramePerformanceDataOptics JSON reports (file paths or inline JSON), returning speedup factor, frame/GPU/draw/deformer deltas, top improved/regressed GPU self-time passes, and regression flag"), TEXT("ms deltas, speedup ratio, counts"), TEXT("Returns valid, regressed, speedup_factor, top_improved_passes, top_regressed_passes")));
 	Lenses.Add(MakeLens(TEXT("audit_skeletal_skin_weights_and_deformation_stages"), TEXT("3-Stage Deformation Attribution (Stage A RestPose vs Stage B PosedLBS via live/anim/synthetic stress poses ArmsDown_Idle/ArmsOverhead/Stride vs Stage C LiveGPU/Cloth/Deformer VRAM) + cross-region skin-weight contamination audit (co-weighted disjoint bone pairs & 3D bone-capsule spatial host mismatches + unnormalized/zero weights) + pure-C++ 4-panel orthographic diagnostic strip PNG"), TEXT("0..1 weights, stretch ratio, deg creases, cm centroids"), TEXT("SKIN_WEIGHT_INVALID_TARGET, SKIN_WEIGHT_UNREADABLE_DATA, STAGE_A_REST_POSE_DEFECT, SKIN_WEIGHT_UNNORMALIZED_OR_ZERO, SKIN_WEIGHT_CROSS_REGION_LEAK, STAGE_B_LBS_FOLD_OR_STRETCH_SPIKE, STAGE_C_SIM_OR_DEFORMER_FOLD_OR_STRETCH_SPIKE")));
 	Lenses.Add(MakeLens(TEXT("audit_physics_asset_colliders"), TEXT("3D UPhysicsAsset collider-vs-skin & motion envelope audit across Sphere/Sphyl/TaperedCapsule/Box/Convex primitives (+ optional companion/follower PA): detects oversized protruding capsules, uncovered skin gaps, skin-referenced longitudinal step cliffs, stacked duplicate overlaps, and mid-air motion protrusion + pure-C++ 4-panel orthographic strip PNG"), TEXT("mm protrusion/uncovered/step/midair, sec time, cm locations"), TEXT("PHYSICS_ASSET_INVALID_TARGET, PHYSICS_ASSET_MISSING, PHYSICS_ASSET_EMPTY, PHYSICS_ASSET_UNREADABLE_MESH, PHYSICS_ASSET_UNREADABLE_ANIMATION, COLLIDER_SKIN_OVERSHOOT_BULGE, COLLIDER_UNCOVERED_LIMB_GAP, COLLIDER_LONGITUDINAL_STEP_CLIFF, COLLIDER_DUPLICATE_OVERLAP, COLLIDER_MIDAIR_PROTRUSION_IN_MOTION")));
-	Lenses.Add(MakeLens(TEXT("audit_silhouette_and_trim_fidelity"), TEXT("Vertical outer silhouette continuity (R_left(Z), R_right(Z), Y_front(Z), Y_back(Z)) and opening/trim/hem rim loop audit across BOTH single-walled 1-manifold borders AND watertight double-walled 155..180 deg fold rims: detects horizontal hip/sub-gluteal shelves, high-frequency shin/skirt ripples, V-neck width drift (vs optional stature-normalized reference) or apex bowtie crossovers, and localized hem snag arches or rolled-back hem curls + pure-C++ 4-panel strip PNG"), TEXT("mm shelf/ripple/snag, cm widths/heights, deg curl, 0..1 drift"), TEXT("SILHOUETTE_INVALID_TARGET, SILHOUETTE_UNREADABLE_MESH, SILHOUETTE_SLOPE_REVERSAL_SHELF, SILHOUETTE_LIMB_RIPPLE_OSCILLATION, TRIM_OPENING_WIDTH_DRIFT_OR_CROSSOVER, HEM_LEVELNESS_OR_SNAG_ARCH")));
+	Lenses.Add(MakeLens(TEXT("audit_silhouette_and_trim_fidelity"), TEXT("Vertical outer silhouette continuity (R_left(Z), R_right(Z), Y_front(Z), Y_back(Z)) and opening/trim/hem rim loop audit across BOTH single-walled 1-manifold borders AND watertight double-walled 155..180 deg fold rims: detects horizontal hip/sub-gluteal shelves, high-frequency shin/skirt ripples, V-neck width drift (vs optional stature-normalized reference) or apex bowtie crossovers, and localized hem snag arches or rolled-back hem curls + pure-C++ 4-panel strip PNG"), TEXT("mm shelf/ripple/snag, cm widths/heights, deg curl, 0..1 drift"), TEXT("SILHOUETTE_INVALID_TARGET, SILHOUETTE_UNREADABLE_MESH, SILHOUETTE_UNREADABLE_REFERENCE, SILHOUETTE_SLOPE_REVERSAL_SHELF, SILHOUETTE_LIMB_RIPPLE_OSCILLATION, TRIM_OPENING_WIDTH_DRIFT_OR_CROSSOVER, HEM_LEVELNESS_OR_SNAG_ARCH")));
 	Lenses.Add(MakeLens(TEXT("audit_cloth_solver_and_sub_cloth_slip"), TEXT("Compiled UClothingAssetCommon weight-map & Geodesic/Euclidean tether graph audit + zero-link reflected ChaosClothConfig parameters + live FClothSimulData / GPU VRAM self-fold gash, decoupled body-vs-cloth tangential slip, and stride-coplanar inter-thigh suction audit (scales allowance with live sagittal thigh split) + pure-C++ 4-panel strip PNG"), TEXT("0..1 ratios, deg crease, mm suction, cm split/locations"), TEXT("CLOTH_SOLVER_INVALID_TARGET, CLOTH_SOLVER_NO_CLOTH_DATA, CLOTH_SOLVER_UNREADABLE_ANIMATION, CLOTH_TETHER_ANCHORED_TO_LIMB, CLOTH_DOUBLE_WALL_PIN_DESYNC, CLOTH_ZERO_SLACK_OVER_DYNAMIC_TISSUE, CLOTH_SELF_FOLD_GASH_OR_HEM_CURL, CLOTH_SUBCLOTH_SLIP_GLUED, CLOTH_STRIDE_INTER_THIGH_SUCTION")));
 	Lenses.Add(MakeLens(TEXT("run_external_learned_character_optics"), TEXT("Optional GameAssetPipeline Tier-2 bridge (InsightFace + DINOv2 + LPIPS + DSINE + MediaPipe Hands)"), TEXT("cosine, deg, ratios"), TEXT("FACE_DETECTION_COLLAPSE, FACE_IDENTITY_DRIFT, FACE_NORMAL_RELIEF_CAMOUFLAGE, HAND_ANATOMY_COLLAPSE")));
 	Lenses.Add(MakeLens(TEXT("build_blind_critic_packet"), TEXT("Optional GameAssetPipeline Tier-3 sanitized neutral packet builder (zero filename/verdict leaks)"), TEXT("max 4 strips <= 2048px"), TEXT("Returns success, packet_id, packet_directory, prompt_file_path, verdict_schema_path")));

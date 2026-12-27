@@ -864,8 +864,9 @@ public:
 	 * unaltered reference mesh, anterior V-neck apex bowtie crossovers, and localized hem snag arches or rolled-back
 	 * hem curls. Emits a pure-C++ 4-panel orthographic diagnostic strip PNG (Live GPU & -NullRHI).
 	 * Units: mm (shelf step, ripple amplitude, hem snag arch/drop), cm (widths/heights), deg (hem curl), ratio 0..1 (drift).
-	 * Failure codes: SILHOUETTE_INVALID_TARGET, SILHOUETTE_UNREADABLE_MESH, SILHOUETTE_SLOPE_REVERSAL_SHELF,
-	 * SILHOUETTE_LIMB_RIPPLE_OSCILLATION, TRIM_OPENING_WIDTH_DRIFT_OR_CROSSOVER, HEM_LEVELNESS_OR_SNAG_ARCH, or NONE.
+	 * Failure codes: SILHOUETTE_INVALID_TARGET, SILHOUETTE_UNREADABLE_MESH, SILHOUETTE_UNREADABLE_REFERENCE,
+	 * SILHOUETTE_SLOPE_REVERSAL_SHELF, SILHOUETTE_LIMB_RIPPLE_OSCILLATION, TRIM_OPENING_WIDTH_DRIFT_OR_CROSSOVER,
+	 * HEM_LEVELNESS_OR_SNAG_ARCH, or NONE.
 	 */
 	UFUNCTION(BlueprintCallable, Category = "AgentDataOptics|SilhouetteTrim", meta = (AICallable, AIAccessMode = "Read"))
 	FADOSilhouetteAndTrimReport AuditSilhouetteAndTrimFidelity(

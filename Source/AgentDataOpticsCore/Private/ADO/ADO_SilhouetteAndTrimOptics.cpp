@@ -9,6 +9,7 @@
 #include "ADO/ADO_PngStrip.h"
 #include "ADO/ADO_RhiGuards.h"
 
+#include "Components/InstancedStaticMeshComponent.h"
 #include "Components/PrimitiveComponent.h"
 #include "Components/SkeletalMeshComponent.h"
 #include "Components/SkinnedMeshComponent.h"
@@ -20,6 +21,7 @@
 #include "HAL/FileManager.h"
 #include "Misc/App.h"
 #include "Misc/Paths.h"
+#include "Misc/ScopeExit.h"
 #include "ReferenceSkeleton.h"
 #include "Rendering/SkeletalMeshLODRenderData.h"
 #include "Rendering/SkeletalMeshRenderData.h"
@@ -250,6 +252,15 @@ namespace ADO_NS
 			}
 		}
 
+		// Reads raw USkinnedMeshComponent::ForcedLodModel bypassing r.ForceLOD CVar (matching ADO_SkinWeightOptics / ADO_SeamDiff).
+		static int32 GetRawForcedLodModel(const USkinnedMeshComponent* Comp)
+		{
+			if (!Comp) return 0;
+			PRAGMA_DISABLE_DEPRECATION_WARNINGS
+			return Comp->ForcedLodModel;
+			PRAGMA_ENABLE_DEPRECATION_WARNINGS
+		}
+
 		static FExtractedGarmentSurface ExtractGarmentSurface(UObject* Target, int32 RequestedLod)
 		{
 			FExtractedGarmentSurface Out;
@@ -261,7 +272,84 @@ namespace ADO_NS
 			// 1. Live UPrimitiveComponent path (USkeletalMeshComponent / USkinnedMeshComponent / UStaticMeshComponent)
 			if (UPrimitiveComponent* PrimComp = Cast<UPrimitiveComponent>(Target))
 			{
-				if (const USkinnedMeshComponent* SkinnedComp = Cast<USkinnedMeshComponent>(PrimComp))
+				const FTransform CompToWorld = PrimComp->GetComponentTransform();
+				const FMatrix InitCompMat = CompToWorld.ToMatrixWithScale();
+				const double InitDet = InitCompMat.Determinant();
+				if (!FMath::IsFinite(InitDet) || FMath::Abs(InitDet) <= 1.0e-12)
+				{
+					return Out;
+				}
+
+				// 1a. UStaticMeshComponent / UInstancedStaticMeshComponent: honor RequestedLod directly in Component Space
+				if (UStaticMeshComponent* SMComp = Cast<UStaticMeshComponent>(PrimComp))
+				{
+					UStaticMesh* SM = SMComp->GetStaticMesh();
+					if (!SM) return Out;
+					if (UInstancedStaticMeshComponent* ISMComp = Cast<UInstancedStaticMeshComponent>(SMComp))
+					{
+						const int32 NumInst = ISMComp->GetInstanceCount();
+						if (NumInst <= 0) return Out;
+						FExtractedGarmentSurface BaseSurf = ExtractGarmentSurface(SM, RequestedLod);
+						if (!BaseSurf.bValid || BaseSurf.Positions.Num() < 3 || BaseSurf.Indices.Num() < 3) return Out;
+
+						const FMatrix WorldToComp = InitCompMat.Inverse();
+						const uint64 NumBaseV = static_cast<uint64>(BaseSurf.Positions.Num());
+						const uint64 NumBaseI = static_cast<uint64>(BaseSurf.Indices.Num());
+						constexpr uint64 MaxRepVerts = 4000000ull;
+						constexpr uint64 MaxRepIdx = 12000000ull;
+						const int32 MaxByV = static_cast<int32>(FMath::Min<uint64>(MaxRepVerts / FMath::Max<uint64>(NumBaseV, 1ull), 4096ull));
+						const int32 MaxByI = static_cast<int32>(FMath::Min<uint64>(MaxRepIdx / FMath::Max<uint64>(NumBaseI, 1ull), 4096ull));
+						const int32 EmitInst = FMath::Clamp(FMath::Min(NumInst, FMath::Min(MaxByV, MaxByI)), 0, 4096);
+						if (EmitInst <= 0) return Out;
+
+						Out.ActiveLOD = BaseSurf.ActiveLOD;
+						Out.bMirroredTransform = false;
+						Out.Positions.Reserve(EmitInst * BaseSurf.Positions.Num());
+						Out.VertexNormals.Reserve(EmitInst * BaseSurf.Positions.Num());
+						Out.ValidVertexMask.Reserve(EmitInst * BaseSurf.Positions.Num());
+						Out.Indices.Reserve(EmitInst * BaseSurf.Indices.Num());
+						for (int32 InstIdx = 0; InstIdx < EmitInst; ++InstIdx)
+						{
+							FTransform InstWorld = FTransform::Identity;
+							if (!ISMComp->GetInstanceTransform(InstIdx, InstWorld, /*bWorldSpace=*/true) || InstWorld.ContainsNaN()) continue;
+							const FMatrix InstToComp = InstWorld.ToMatrixWithScale() * WorldToComp;
+							const double InstDet = InstToComp.Determinant();
+							if (!FMath::IsFinite(InstDet) || FMath::Abs(InstDet) <= 1.0e-12) continue;
+							const FMatrix InstNormMat = InstToComp.Inverse().GetTransposed();
+							const bool bFlipWinding = (InstDet < 0.0);
+							const uint32 BaseVOff = static_cast<uint32>(Out.Positions.Num());
+							for (int32 v = 0; v < BaseSurf.Positions.Num(); ++v)
+							{
+								const FVector InstP = InstToComp.TransformPosition(FVector(BaseSurf.Positions[v]));
+								Out.Positions.Add(FVector3f(InstP));
+								FVector N = InstNormMat.TransformVector(FVector(BaseSurf.VertexNormals[v]));
+								Out.VertexNormals.Add(N.Normalize() ? FVector3f(N) : FVector3f::ZeroVector);
+								Out.ValidVertexMask.Add(BaseSurf.ValidVertexMask.IsValidIndex(v) ? BaseSurf.ValidVertexMask[v] : true);
+							}
+							for (int32 t = 0; t + 2 < BaseSurf.Indices.Num(); t += 3)
+							{
+								const uint32 i0 = BaseVOff + BaseSurf.Indices[t];
+								const uint32 i1 = BaseVOff + BaseSurf.Indices[t + (bFlipWinding ? 2 : 1)];
+								const uint32 i2 = BaseVOff + BaseSurf.Indices[t + (bFlipWinding ? 1 : 2)];
+								Out.Indices.Add(i0); Out.Indices.Add(i1); Out.Indices.Add(i2);
+							}
+						}
+						Out.bValid = (Out.Positions.Num() >= 3 && Out.Indices.Num() >= 3);
+						return Out;
+					}
+					return ExtractGarmentSurface(SM, RequestedLod);
+				}
+
+				// 1b. USkinnedMeshComponent: temporarily force RequestedLod (clamped) with ON_SCOPE_EXIT restore
+				USkinnedMeshComponent* SkinnedComp = Cast<USkinnedMeshComponent>(PrimComp);
+				TWeakObjectPtr<USkinnedMeshComponent> WeakSkinned(SkinnedComp);
+				int32 SafeRequestedSkinnedLod = FMath::Max(0, RequestedLod);
+				int32 OrigRawForcedLod = 0;
+				int32 OrigPredictedLod = 0;
+				bool bOrigOverrideMinLod = false;
+				int32 OrigMinLodModel = 0;
+				bool bTemporarilyForcedLod = false;
+				if (SkinnedComp)
 				{
 					if (const USkinnedAsset* Asset = SkinnedComp->GetSkinnedAsset())
 					{
@@ -270,17 +358,55 @@ namespace ADO_NS
 							Out.CharUp, Out.CharLeft, Out.CharFwd,
 							Out.bHasSkeletonLandmarks, Out.NeckHeightZ, Out.PelvisHeightZ, Out.KneeHeightZ);
 					}
+					const FSkeletalMeshRenderData* SkelRD = SkinnedComp->GetSkeletalMeshRenderData();
+					const int32 NumRenderLods = SkelRD ? SkelRD->LODRenderData.Num() : 0;
+					const USkeletalMesh* SkelAsset = Cast<USkeletalMesh>(SkinnedComp->GetSkinnedAsset());
+					const int32 NumAssetLods = SkelAsset ? SkelAsset->GetLODNum() : NumRenderLods;
+					const int32 MaxSkinnedLod = FMath::Max(FMath::Max(NumRenderLods, NumAssetLods) - 1, 0);
+					SafeRequestedSkinnedLod = FMath::Clamp(RequestedLod, 0, MaxSkinnedLod);
+					OrigRawForcedLod = GetRawForcedLodModel(SkinnedComp);
+					OrigPredictedLod = SkinnedComp->GetPredictedLODLevel();
+					bOrigOverrideMinLod = SkinnedComp->bOverrideMinLod;
+					OrigMinLodModel = SkinnedComp->MinLodModel;
+					const int32 DesiredForcedLod = SafeRequestedSkinnedLod + 1;
+					bTemporarilyForcedLod = (OrigRawForcedLod != DesiredForcedLod) || (OrigPredictedLod != SafeRequestedSkinnedLod);
+					if (bTemporarilyForcedLod)
+					{
+						SkinnedComp->bOverrideMinLod = true;
+						SkinnedComp->MinLodModel = 0;
+						SkinnedComp->SetForcedLOD(DesiredForcedLod);
+						SkinnedComp->SetPredictedLODLevel(SafeRequestedSkinnedLod);
+						SkinnedComp->UpdateLODStatus();
+						if (SkinnedComp->IsRegistered())
+						{
+							SkinnedComp->RecreateRenderState_Concurrent();
+						}
+					}
 				}
+				ON_SCOPE_EXIT
+				{
+					if (bTemporarilyForcedLod && WeakSkinned.IsValid())
+					{
+						WeakSkinned->SetForcedLOD(OrigRawForcedLod);
+						WeakSkinned->bOverrideMinLod = bOrigOverrideMinLod;
+						WeakSkinned->MinLodModel = OrigMinLodModel;
+						WeakSkinned->SetPredictedLODLevel(OrigPredictedLod);
+						WeakSkinned->UpdateLODStatus();
+						if (WeakSkinned->IsRegistered())
+						{
+							WeakSkinned->RecreateRenderState_Concurrent();
+						}
+					}
+				};
 
-				const FTransform CompToWorld = PrimComp->GetComponentTransform();
-				Out.bMirroredTransform = (CompToWorld.GetDeterminant() < 0.0);
+				Out.bMirroredTransform = (InitDet < 0.0);
 
 				FActualGpuMeshReadbackData Readback;
 				bool bGotReadback = false;
 				TWeakObjectPtr<UPrimitiveComponent> WeakPrim(PrimComp);
 				const bool bHardwareRhi = (!GUsingNullRHI && GDynamicRHI != nullptr && FApp::CanEverRender());
 				if (bHardwareRhi &&
-					PrimComp->IsA<USkinnedMeshComponent>() &&
+					SkinnedComp != nullptr &&
 					PrimComp->GetWorld() != nullptr &&
 					PrimComp->IsRegistered())
 				{
@@ -294,8 +420,13 @@ namespace ADO_NS
 					{
 						if (const FActualGpuMeshReadbackData* GpuPtr = Session.GetOrReadGeometry(WeakPrim.Get()))
 						{
-							Readback = *GpuPtr;
-							bGotReadback = (Readback.WorldPositions.Num() >= 3 && Readback.Indices.Num() >= 3);
+							if (GpuPtr->ActiveLOD == SafeRequestedSkinnedLod &&
+								GpuPtr->WorldPositions.Num() >= 3 &&
+								GpuPtr->Indices.Num() >= 3)
+							{
+								Readback = *GpuPtr;
+								bGotReadback = true;
+							}
 						}
 					}
 				}
@@ -1819,59 +1950,83 @@ namespace ADO_NS
 		}
 
 		// 5. Optional stature-normalized comparison against unaltered reference garment mesh
-		if (OptionalReferenceUnalteredMeshOrComponent != nullptr &&
-			IsValid(OptionalReferenceUnalteredMeshOrComponent) &&
-			!OptionalReferenceUnalteredMeshOrComponent->HasAnyFlags(RF_ClassDefaultObject | RF_ArchetypeObject))
+		// Fail closed with SILHOUETTE_UNREADABLE_REFERENCE whenever a reference is explicitly provided
+		// but invalid, unreadable, degenerate, or lacks a comparable neckline loop when Target has one.
+		if (OptionalReferenceUnalteredMeshOrComponent != nullptr)
 		{
+			if (!IsValid(OptionalReferenceUnalteredMeshOrComponent) ||
+				OptionalReferenceUnalteredMeshOrComponent->HasAnyFlags(RF_ClassDefaultObject | RF_ArchetypeObject))
+			{
+				return FailClosed(
+					TEXT("SILHOUETTE_UNREADABLE_REFERENCE"),
+					TEXT("OptionalReferenceUnalteredMeshOrComponent is invalid, pending kill, or a CDO/archetype."));
+			}
 			Report.ReferenceName = OptionalReferenceUnalteredMeshOrComponent->GetName();
 			FExtractedGarmentSurface RefSurf = ExtractGarmentSurface(OptionalReferenceUnalteredMeshOrComponent, FMath::Max(0, Config.ActiveLOD));
-			if (RefSurf.bValid && RefSurf.Indices.Num() >= 3)
+			if (!RefSurf.bValid || RefSurf.Indices.Num() < 3)
 			{
-				// Harmonize axis frame when comparing a rigged skeletal target against an unrigged static reference
-				if (Surf.bHasSkeletonLandmarks && !RefSurf.bHasSkeletonLandmarks)
+				return FailClosed(
+					TEXT("SILHOUETTE_UNREADABLE_REFERENCE"),
+					FString::Printf(TEXT("Could not read valid mesh triangles from OptionalReferenceUnalteredMeshOrComponent %s."), *Report.ReferenceName));
+			}
+
+			// Harmonize axis frame when comparing a rigged skeletal target against an unrigged static reference
+			if (Surf.bHasSkeletonLandmarks && !RefSurf.bHasSkeletonLandmarks)
+			{
+				RefSurf.CharUp = Surf.CharUp;
+				RefSurf.CharLeft = Surf.CharLeft;
+				RefSurf.CharFwd = Surf.CharFwd;
+			}
+			EnsureVertexNormals(RefSurf);
+			const FDoubleWallClassification RefWall = ClassifyWallsAndWeld(RefSurf);
+			FVector RefSum = FVector::ZeroVector;
+			int32 RefCount = 0;
+			double RefMinZ = DBL_MAX, RefMaxZ = -DBL_MAX;
+			for (int32 v = 0; v < RefSurf.Positions.Num(); ++v)
+			{
+				if (!RefSurf.ValidVertexMask[v]) continue;
+				if (RefWall.bIsDoubleWalled && RefWall.InnerVertSet.Contains(v)) continue;
+				const FVector3f& Pf = RefSurf.Positions[v];
+				if (Pf.ContainsNaN() || Pf.GetAbsMax() >= 1.0e5f) continue;
+				const FVector P(Pf);
+				RefSum += P;
+				++RefCount;
+				const double Z = FVector::DotProduct(P, RefSurf.CharUp);
+				RefMinZ = FMath::Min(RefMinZ, Z);
+				RefMaxZ = FMath::Max(RefMaxZ, Z);
+			}
+			const double RefSpanZ = RefMaxZ - RefMinZ;
+			if (RefCount < 12 || RefSpanZ <= 2.0)
+			{
+				return FailClosed(
+					TEXT("SILHOUETTE_UNREADABLE_REFERENCE"),
+					FString::Printf(TEXT("OptionalReferenceUnalteredMeshOrComponent %s has too few valid outer vertices (%d) or height span (%.2f cm)."),
+						*Report.ReferenceName, RefCount, RefSpanZ));
+			}
+			const FVector RefCentroid = RefSum / static_cast<double>(RefCount);
+			TArray<FExtractedRimLoopDetail> RefLoops;
+			ExtractAndClassifyRimLoops(RefSurf, RefWall, RefCentroid, RefMinZ, RefMaxZ, RefLoops);
+			const double StatureScale = FMath::Clamp(SpanZ / RefSpanZ, 0.35, 2.50);
+			bool bFoundRefNeckline = false;
+			for (const FExtractedRimLoopDetail& RL : RefLoops)
+			{
+				if (RL.Summary.LoopRole == TEXT("Neckline") && RL.Summary.OpeningWidthCm > 1.0f)
 				{
-					RefSurf.CharUp = Surf.CharUp;
-					RefSurf.CharLeft = Surf.CharLeft;
-					RefSurf.CharFwd = Surf.CharFwd;
-				}
-				EnsureVertexNormals(RefSurf);
-				const FDoubleWallClassification RefWall = ClassifyWallsAndWeld(RefSurf);
-				FVector RefSum = FVector::ZeroVector;
-				int32 RefCount = 0;
-				double RefMinZ = DBL_MAX, RefMaxZ = -DBL_MAX;
-				for (int32 v = 0; v < RefSurf.Positions.Num(); ++v)
-				{
-					if (!RefSurf.ValidVertexMask[v]) continue;
-					if (RefWall.bIsDoubleWalled && RefWall.InnerVertSet.Contains(v)) continue;
-					const FVector3f& Pf = RefSurf.Positions[v];
-					if (Pf.ContainsNaN() || Pf.GetAbsMax() >= 1.0e5f) continue;
-					const FVector P(Pf);
-					RefSum += P;
-					++RefCount;
-					const double Z = FVector::DotProduct(P, RefSurf.CharUp);
-					RefMinZ = FMath::Min(RefMinZ, Z);
-					RefMaxZ = FMath::Max(RefMaxZ, Z);
-				}
-				const double RefSpanZ = RefMaxZ - RefMinZ;
-				if (RefCount >= 12 && RefSpanZ > 2.0)
-				{
-					const FVector RefCentroid = RefSum / static_cast<double>(RefCount);
-					TArray<FExtractedRimLoopDetail> RefLoops;
-					ExtractAndClassifyRimLoops(RefSurf, RefWall, RefCentroid, RefMinZ, RefMaxZ, RefLoops);
-					const double StatureScale = FMath::Clamp(SpanZ / RefSpanZ, 0.35, 2.50);
-					for (const FExtractedRimLoopDetail& RL : RefLoops)
+					bFoundRefNeckline = true;
+					Report.ReferenceNecklineWidthCm = static_cast<float>(static_cast<double>(RL.Summary.OpeningWidthCm) * StatureScale);
+					if (Report.bDetectedNecklineLoop && Report.ReferenceNecklineWidthCm > 1.0f)
 					{
-						if (RL.Summary.LoopRole == TEXT("Neckline") && RL.Summary.OpeningWidthCm > 1.0f)
-						{
-							Report.ReferenceNecklineWidthCm = static_cast<float>(static_cast<double>(RL.Summary.OpeningWidthCm) * StatureScale);
-							if (Report.bDetectedNecklineLoop && Report.ReferenceNecklineWidthCm > 1.0f)
-							{
-								Report.NecklineWidthDriftRatio = FMath::Abs(Report.NecklineOpeningWidthCm - Report.ReferenceNecklineWidthCm) / Report.ReferenceNecklineWidthCm;
-							}
-							break;
-						}
+						Report.NecklineWidthDriftRatio = FMath::Abs(Report.NecklineOpeningWidthCm - Report.ReferenceNecklineWidthCm) / Report.ReferenceNecklineWidthCm;
 					}
+					break;
 				}
+			}
+			if (Report.bDetectedNecklineLoop && !bFoundRefNeckline)
+			{
+				return FailClosed(
+					TEXT("SILHOUETTE_UNREADABLE_REFERENCE"),
+					FString::Printf(TEXT("OptionalReferenceUnalteredMeshOrComponent %s has no detectable neckline rim loop for drift comparison against %s."),
+						*Report.ReferenceName, *Report.TargetName));
 			}
 		}
 
