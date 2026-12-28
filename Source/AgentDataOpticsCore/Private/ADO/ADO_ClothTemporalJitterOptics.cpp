@@ -762,8 +762,12 @@ namespace ADO_NS
 		Report.AnimationName = OptionalAnimationAsset ? OptionalAnimationAsset->GetName() : TEXT("LivePose");
 
 		const bool bHasAnim = (OptionalAnimationAsset != nullptr && IsValid(BodySkel));
+		USkeletalMeshComponent* AnimDriver = bHasAnim
+			? ResolveExternalAnimationDriverComponent(BodySkel, Config.OptionalAnimationDriverComponent)
+			: BodySkel;
+		const bool bHasExternalDriver = (bHasAnim && IsValid(AnimDriver) && AnimDriver != BodySkel);
 		const bool bGarmentIsSeparateSkel = (IsValid(GarmentSkel) && GarmentSkel != BodySkel);
-		const bool bScrubGarmentDirect = bHasAnim && bGarmentIsSeparateSkel && !GarmentSkel->LeaderPoseComponent.IsValid() &&
+		const bool bScrubGarmentDirect = bHasAnim && bGarmentIsSeparateSkel && GarmentSkel != AnimDriver && !GarmentSkel->LeaderPoseComponent.IsValid() &&
 			!(GarmentSkel->GetAnimationMode() == EAnimationMode::AnimationBlueprint && GarmentSkel->GetAnimInstance() != nullptr);
 
 		// Snapshot animation, ForcedLOD & UChaosClothComponent SimulateInEditor states so everything restores cleanly!
@@ -833,8 +837,15 @@ namespace ADO_NS
 			}
 			return S;
 		};
-		const FAnimCompSnapshot PrevBodySnap = bHasAnim ? SaveAnimSnap(BodySkel) : FAnimCompSnapshot();
+		const FAnimCompSnapshot PrevDriverSnap = bHasAnim ? SaveAnimSnap(AnimDriver) : FAnimCompSnapshot();
 		const FAnimCompSnapshot PrevGarmSnap = bScrubGarmentDirect ? SaveAnimSnap(GarmentSkel) : FAnimCompSnapshot();
+
+		FSkeletalAuditGuardOptions DriverGuardOpts;
+		DriverGuardOpts.bEnableEditorAnimation = true;
+		DriverGuardOpts.bEnableEditorCloth = false;
+		DriverGuardOpts.bForceEnableAnimation = true;
+		FScopedSkeletalAuditGuard ExternalDriverGuard;
+		if (bHasExternalDriver && AnimDriver != GarmentSkel) ExternalDriverGuard.Attach(AnimDriver, DriverGuardOpts);
 
 		FSkeletalAuditGuardOptions BodyGuardOpts;
 		BodyGuardOpts.bEnableEditorAnimation = true;
@@ -848,7 +859,7 @@ namespace ADO_NS
 		FSkeletalAuditGuardOptions GarmGuardOpts;
 		GarmGuardOpts.bEnableEditorAnimation = true;
 		GarmGuardOpts.bEnableEditorCloth = true;
-		GarmGuardOpts.bForceEnableAnimation = bScrubGarmentDirect || (IsValid(GarmentSkel) && (GarmentSkel->GetAnimInstance() != nullptr || GarmentSkel->GetPostProcessInstance() != nullptr));
+		GarmGuardOpts.bForceEnableAnimation = bScrubGarmentDirect || (bHasExternalDriver && GarmentSkel == AnimDriver) || (IsValid(GarmentSkel) && (GarmentSkel->GetAnimInstance() != nullptr || GarmentSkel->GetPostProcessInstance() != nullptr));
 		GarmGuardOpts.bCreateTempClothActorsIfNeeded = true;
 		GarmGuardOpts.bRecreateClothOnRestore = Config.bRestoreStateOnExit;
 		FScopedSkeletalAuditGuard GarmGuard;
@@ -861,6 +872,7 @@ namespace ADO_NS
 		}
 		ScopedClothSync.OverrideInt(TEXT("p.ClothPhysics.WaitForParallelClothTask"), 0);
 
+		TWeakObjectPtr<USkeletalMeshComponent> WeakAnimDriver(AnimDriver);
 		TWeakObjectPtr<USkeletalMeshComponent> WeakBodySkel(BodySkel);
 		TWeakObjectPtr<USkinnedMeshComponent> WeakBodySkinned(BodySkinned);
 		TWeakObjectPtr<USkeletalMeshComponent> WeakGarmSkel(GarmentSkel);
@@ -908,7 +920,25 @@ namespace ADO_NS
 			};
 			if (Config.bRestoreStateOnExit)
 			{
-				if (bHasAnim) RestoreAnimSnap(WeakBodySkel.Get(), PrevBodySnap);
+				if (bHasAnim)
+				{
+					RestoreAnimSnap(WeakAnimDriver.Get(), PrevDriverSnap);
+					if (bHasExternalDriver)
+					{
+						if (USkeletalMeshComponent* B = WeakBodySkel.Get(); IsValid(B))
+						{
+							B->TickAnimation(0.0f, false);
+							if (USkeletalMeshComponent* B2 = WeakBodySkel.Get(); IsValid(B2))
+							{
+								B2->RefreshBoneTransforms(nullptr);
+								if (USkeletalMeshComponent* B3 = WeakBodySkel.Get(); IsValid(B3))
+								{
+									FinalizeBoneTransformsAndRefreshFollowers(B3, /*bMarkRenderDirty=*/true);
+								}
+							}
+						}
+					}
+				}
 				if (bScrubGarmentDirect) RestoreAnimSnap(WeakGarmSkel.Get(), PrevGarmSnap);
 			}
 			USkinnedMeshComponent* BSk = WeakBodySkinned.Get();
@@ -949,7 +979,7 @@ namespace ADO_NS
 			C->SetAnimation(OptionalAnimationAsset);
 			C->Stop();
 		};
-		if (bHasAnim) InitScrubSingleNode(BodySkel);
+		if (bHasAnim) InitScrubSingleNode(AnimDriver);
 		if (bScrubGarmentDirect) InitScrubSingleNode(GarmentSkel);
 
 		const float SafeFps = FMath::Clamp(Config.TargetFps, 15.0f, 240.0f);
@@ -979,10 +1009,25 @@ namespace ADO_NS
 
 		auto StepFrame = [&](float AnimT, float StepDt)
 		{
+			if (bHasExternalDriver)
+			{
+				if (USkeletalMeshComponent* D = WeakAnimDriver.Get(); IsValid(D) && D->IsRegistered())
+				{
+					D->SetPosition(AnimT, false);
+					D->TickAnimation(StepDt, false);
+					if (!WeakAnimDriver.IsValid()) return;
+					D->RefreshBoneTransforms(nullptr);
+					if (!WeakAnimDriver.IsValid()) return;
+					D->UpdateComponentToWorld();
+					D->FinalizeBoneTransform();
+					if (!WeakAnimDriver.IsValid()) return;
+					D->MarkRenderDynamicDataDirty();
+				}
+			}
 			USkeletalMeshComponent* B = WeakBodySkel.Get();
 			if (IsValid(B) && B->IsRegistered())
 			{
-				if (bHasAnim)
+				if (bHasAnim && !bHasExternalDriver)
 				{
 					B->SetPosition(AnimT, false);
 				}
@@ -1019,19 +1064,22 @@ namespace ADO_NS
 			}
 			if (USkeletalMeshComponent* G = WeakGarmSkel.Get(); IsValid(G) && G->IsRegistered() && G != WeakBodySkel.Get())
 			{
-				if (bScrubGarmentDirect)
+				if (G != WeakAnimDriver.Get())
 				{
-					G->SetPosition(AnimT, false);
+					if (bScrubGarmentDirect)
+					{
+						G->SetPosition(AnimT, false);
+					}
+					if (bScrubGarmentDirect || G->GetAnimInstance() != nullptr || G->GetPostProcessInstance() != nullptr)
+					{
+						G->TickAnimation(StepDt, false);
+						if (!WeakGarmSkel.IsValid()) return;
+						G->RefreshBoneTransforms(nullptr);
+						if (!WeakGarmSkel.IsValid()) return;
+					}
+					G->UpdateComponentToWorld();
+					G->FinalizeBoneTransform();
 				}
-				if (bScrubGarmentDirect || G->GetAnimInstance() != nullptr || G->GetPostProcessInstance() != nullptr)
-				{
-					G->TickAnimation(StepDt, false);
-					if (!WeakGarmSkel.IsValid()) return;
-					G->RefreshBoneTransforms(nullptr);
-					if (!WeakGarmSkel.IsValid()) return;
-				}
-				G->UpdateComponentToWorld();
-				G->FinalizeBoneTransform();
 				G = WeakGarmSkel.Get();
 				if (IsValid(G) && G->IsRegistered())
 				{

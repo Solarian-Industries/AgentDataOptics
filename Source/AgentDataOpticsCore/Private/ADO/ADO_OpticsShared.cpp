@@ -17,6 +17,7 @@
 #include "GameFramework/Actor.h"
 #include "Materials/MaterialInterface.h"
 #include "UObject/Package.h"
+#include "UObject/UnrealType.h"
 
 namespace ADO_NS
 {
@@ -1389,6 +1390,195 @@ namespace ADO_NS
 			}
 		}
 		return nullptr;
+	}
+
+	USkeletalMeshComponent* ResolveExternalAnimationDriverComponent(
+		USkeletalMeshComponent* BodyComp,
+		USkeletalMeshComponent* OptionalExplicitDriver)
+	{
+		if (!IsValid(BodyComp))
+		{
+			return nullptr;
+		}
+		UWorld* BodyWorld = BodyComp->GetWorld();
+		auto IsValidDriverComp = [&](const USkeletalMeshComponent* Cand) -> bool
+		{
+			return IsValid(Cand) &&
+				!Cand->IsTemplate() &&
+				Cand->IsRegistered() &&
+				Cand->GetSkeletalMeshAsset() != nullptr &&
+				BodyWorld != nullptr &&
+				Cand->GetWorld() == BodyWorld;
+		};
+		auto ChaseLeaderPose = [&](USkeletalMeshComponent* StartComp) -> USkeletalMeshComponent*
+		{
+			USkeletalMeshComponent* Cur = StartComp;
+			for (int32 Hop = 0; Hop < 8 && IsValid(Cur); ++Hop)
+			{
+				USkeletalMeshComponent* Leader = Cast<USkeletalMeshComponent>(Cur->LeaderPoseComponent.Get());
+				if (!IsValid(Leader) || Leader == Cur || !IsValidDriverComp(Leader))
+				{
+					break;
+				}
+				Cur = Leader;
+			}
+			return Cur;
+		};
+
+		if (IsValidDriverComp(OptionalExplicitDriver))
+		{
+			return ChaseLeaderPose(OptionalExplicitDriver);
+		}
+
+		// Auto-discover an active IKRetarget / CopyPoseFromMesh source component via zero-link UE reflection
+		// on BodyComp's AnimInstance & LinkedAnimInstances (matches stock UE 5.9 FAnimNode_RetargetPoseFromMesh,
+		// FAnimNode_CopyPoseFromMesh including bUseAttachedParent / ParentSkeletalMeshComponent modes, and custom
+		// native C++ IK-retarget AnimInstances without linking IKRig or AnimGraphRuntime).
+		if (BodyComp->GetAnimationMode() == EAnimationMode::AnimationBlueprint)
+		{
+			TArray<const UObject*, TInlineAllocator<8>> AnimObjectsToScan;
+			if (const UAnimInstance* MainInst = BodyComp->GetAnimInstance(); IsValid(MainInst))
+			{
+				AnimObjectsToScan.Add(MainInst);
+			}
+			PRAGMA_DISABLE_DEPRECATION_WARNINGS
+			for (const UAnimInstance* LinkedInst : AsConst(*BodyComp).GetLinkedAnimInstances())
+			{
+				if (IsValid(LinkedInst))
+				{
+					AnimObjectsToScan.AddUnique(LinkedInst);
+				}
+			}
+			PRAGMA_ENABLE_DEPRECATION_WARNINGS
+			// When AnimInstance is not yet initialized (e.g. bEnableAnimation==false in an unopened Editor level),
+			// inspect the AnimClass CDO for parent-mode CopyPose/Retarget nodes so we still avoid clobbering BodyComp!
+			if (AnimObjectsToScan.Num() == 0 && BodyComp->GetAnimClass() != nullptr)
+			{
+				if (const UObject* CdoObj = BodyComp->GetAnimClass()->GetDefaultObject(); IsValid(CdoObj))
+				{
+					AnimObjectsToScan.Add(CdoObj);
+				}
+			}
+
+			TArray<USkeletalMeshComponent*, TInlineAllocator<4>> Candidates;
+			auto ConsiderCand = [&](USkeletalMeshComponent* RawCand)
+			{
+				if (!IsValidDriverComp(RawCand)) return;
+				USkeletalMeshComponent* Resolved = ChaseLeaderPose(RawCand);
+				if (IsValidDriverComp(Resolved) && Resolved != BodyComp)
+				{
+					Candidates.AddUnique(Resolved);
+				}
+			};
+			auto FindAttachedParentSkelDriver = [&]() -> USkeletalMeshComponent*
+			{
+				for (USceneComponent* Parent = BodyComp->GetAttachParent(); IsValid(Parent); Parent = Parent->GetAttachParent())
+				{
+					if (USkeletalMeshComponent* ParentSkel = Cast<USkeletalMeshComponent>(Parent);
+						ParentSkel != BodyComp && IsValidDriverComp(ParentSkel))
+					{
+						return ParentSkel;
+					}
+				}
+				return nullptr;
+			};
+
+			auto ScanContainerForSourceMesh = [&](const UStruct* StructType, const void* ContainerPtr)
+			{
+				if (!StructType || !ContainerPtr) return;
+
+				// Check stock UE 5.9 FAnimNode_RetargetPoseFromMesh::RetargetFrom (0=ParentSkeletalMeshComponent,
+				// 1=CustomSkeletalMeshComponent, 2=SourcePosePin) and FAnimNode_CopyPoseFromMesh::bUseAttachedParent.
+				int64 RetargetFromVal = -1;
+				bool bUseAttachedParent = false;
+				bool bFoundExplicitSourceProp = false;
+				bool bFoundNonNullSourceOnStruct = false;
+
+				for (TFieldIterator<FProperty> It(StructType, EFieldIteratorFlags::IncludeSuper); It; ++It)
+				{
+					const FProperty* Prop = *It;
+					const FString PropName = Prop->GetName();
+					if (PropName.Equals(TEXT("RetargetFrom"), ESearchCase::IgnoreCase))
+					{
+						if (const FEnumProperty* EnumProp = CastField<FEnumProperty>(Prop))
+						{
+							if (const FNumericProperty* Under = EnumProp->GetUnderlyingProperty())
+							{
+								RetargetFromVal = Under->GetSignedIntPropertyValue(Prop->ContainerPtrToValuePtr<void>(ContainerPtr));
+							}
+						}
+						else if (const FByteProperty* ByteProp = CastField<FByteProperty>(Prop))
+						{
+							RetargetFromVal = static_cast<int64>(ByteProp->GetPropertyValue_InContainer(ContainerPtr));
+						}
+					}
+					else if (PropName.Equals(TEXT("bUseAttachedParent"), ESearchCase::IgnoreCase))
+					{
+						if (const FBoolProperty* BoolProp = CastField<FBoolProperty>(Prop))
+						{
+							bUseAttachedParent = BoolProp->GetPropertyValue_InContainer(ContainerPtr);
+						}
+					}
+				}
+
+				// UE 5.9 AnimNode_RetargetPoseFromMesh: SourcePosePin (2) ignores SourceMeshComponent completely.
+				if (RetargetFromVal == 2)
+				{
+					return;
+				}
+
+				for (TFieldIterator<FProperty> It(StructType, EFieldIteratorFlags::IncludeSuper); It; ++It)
+				{
+					const FProperty* Prop = *It;
+					const FString PropName = Prop->GetName();
+					if (!PropName.Equals(TEXT("SourceMeshComponent"), ESearchCase::IgnoreCase))
+					{
+						continue;
+					}
+					if (const FObjectPropertyBase* ObjProp = CastField<FObjectPropertyBase>(Prop))
+					{
+						bFoundExplicitSourceProp = true;
+						for (int32 Elem = 0; Elem < ObjProp->ArrayDim; ++Elem)
+						{
+							UObject* ValObj = ObjProp->GetObjectPropertyValue(ObjProp->ContainerPtrToValuePtr<void>(ContainerPtr, Elem));
+							if (USkeletalMeshComponent* SkelObj = Cast<USkeletalMeshComponent>(ValObj); IsValidDriverComp(SkelObj) && SkelObj != BodyComp)
+							{
+								bFoundNonNullSourceOnStruct = true;
+								ConsiderCand(SkelObj);
+							}
+						}
+					}
+				}
+
+				if (bFoundExplicitSourceProp && !bFoundNonNullSourceOnStruct && (RetargetFromVal == 0 || bUseAttachedParent))
+				{
+					ConsiderCand(FindAttachedParentSkelDriver());
+				}
+			};
+
+			for (const UObject* AnimObj : AnimObjectsToScan)
+			{
+				ScanContainerForSourceMesh(AnimObj->GetClass(), AnimObj);
+				for (TFieldIterator<FStructProperty> StructIt(AnimObj->GetClass(), EFieldIteratorFlags::IncludeSuper); StructIt; ++StructIt)
+				{
+					const FStructProperty* StructProp = *StructIt;
+					if (!StructProp || !StructProp->Struct) continue;
+					for (int32 Elem = 0; Elem < StructProp->ArrayDim; ++Elem)
+					{
+						const void* StructVal = StructProp->ContainerPtrToValuePtr<void>(AnimObj, Elem);
+						ScanContainerForSourceMesh(StructProp->Struct, StructVal);
+					}
+				}
+			}
+
+			// Require a unique match so ambiguous multi-source blend graphs never silently pick index 0.
+			if (Candidates.Num() == 1)
+			{
+				return Candidates[0];
+			}
+		}
+
+		return BodyComp;
 	}
 
 	int32 TickActorNonSkeletalHelperComponents(

@@ -43,6 +43,18 @@ namespace ADO_NS
 	ADO_API USkinnedMeshComponent* FindCompanionBodySkinnedComponent(const UPrimitiveComponent* GarmentComponent);
 
 	/**
+	 * Resolves the USkeletalMeshComponent that should be scrubbed in AnimationSingleNode mode when driving
+	 * an explicit UAnimSequenceBase on BodyComp. Returns OptionalExplicitDriver when valid & registered, or
+	 * auto-discovers a unique live sibling SourceMeshComponent via zero-link reflection over BodyComp's
+	 * AnimationBlueprint AnimInstance (covering stock UE 5.9 FAnimNode_RetargetPoseFromMesh /
+	 * FAnimNode_CopyPoseFromMesh and custom C++ IK-retarget AnimInstances) so animated audits scrub the
+	 * retarget source rather than clobbering BodyComp's IKRetarget AnimInstance. Falls back to BodyComp.
+	 */
+	ADO_API USkeletalMeshComponent* ResolveExternalAnimationDriverComponent(
+		USkeletalMeshComponent* BodyComp,
+		USkeletalMeshComponent* OptionalExplicitDriver = nullptr);
+
+	/**
 	 * Safely ticks registered active non-scene helper UActorComponents on OwnerActor (e.g. physics/cloth/rig helper
 	 * components that drive dynamic colliders or post-process data) while excluding gameplay/AI/movement/input/audio/UI
 	 * components. Holds weak pointers across every TickComponent call.

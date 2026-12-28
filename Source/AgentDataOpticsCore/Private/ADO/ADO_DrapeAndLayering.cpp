@@ -442,20 +442,32 @@ namespace ADO_NS
 		USkinnedMeshComponent* CompanionFaceComp = BodySkinned ? FindCompanionFaceSkinnedComponent(BodySkinned) : nullptr;
 
 		const bool bScrubbingStrideAnim = (OptionalStrideAnimation != nullptr && IsValid(OptionalStrideAnimation) && BodySkel != nullptr);
-		const EAnimationMode::Type PrevAnimMode = BodySkel ? BodySkel->GetAnimationMode() : EAnimationMode::AnimationBlueprint;
-		const FSingleAnimationPlayData PrevAnimData = BodySkel ? BodySkel->AnimationData : FSingleAnimationPlayData();
-		const bool bPrevEnableAnim = BodySkel ? static_cast<bool>(BodySkel->bEnableAnimation) : true;
-		const bool bHadPrevAnimInst = (BodySkel && BodySkel->GetAnimInstance() != nullptr);
-		const bool bHadPrevPostProc = (BodySkel && BodySkel->GetPostProcessInstance() != nullptr);
-		const bool bPrevSuppressNotifies = BodySkel ? static_cast<bool>(BodySkel->bSuppressNotifyEventDispatch) : false;
-		const bool bPrevAnimInEditor = GetSkelUpdateAnimationInEditor(BodySkel);
-		UAnimSingleNodeInstance* PrevSNI = (BodySkel && PrevAnimMode == EAnimationMode::AnimationSingleNode) ? BodySkel->GetSingleNodeInstance() : nullptr;
+		USkeletalMeshComponent* AnimDriver = bScrubbingStrideAnim
+			? ResolveExternalAnimationDriverComponent(BodySkel, Config.OptionalAnimationDriverComponent)
+			: BodySkel;
+		const bool bHasExternalDriver = (bScrubbingStrideAnim && IsValid(AnimDriver) && AnimDriver != BodySkel);
+		const EAnimationMode::Type PrevAnimMode = AnimDriver ? AnimDriver->GetAnimationMode() : EAnimationMode::AnimationBlueprint;
+		const FSingleAnimationPlayData PrevAnimData = AnimDriver ? AnimDriver->AnimationData : FSingleAnimationPlayData();
+		const bool bPrevEnableAnim = AnimDriver ? static_cast<bool>(AnimDriver->bEnableAnimation) : true;
+		const bool bPrevDriverEnableUro = AnimDriver ? static_cast<bool>(AnimDriver->bEnableUpdateRateOptimizations) : false;
+		const EVisibilityBasedAnimTickOption PrevDriverVisTick = AnimDriver ? AnimDriver->VisibilityBasedAnimTickOption : EVisibilityBasedAnimTickOption::AlwaysTickPoseAndRefreshBones;
+		const bool bHadPrevAnimInst = (AnimDriver && AnimDriver->GetAnimInstance() != nullptr);
+		const bool bHadPrevPostProc = (AnimDriver && AnimDriver->GetPostProcessInstance() != nullptr);
+		const bool bPrevSuppressNotifies = AnimDriver ? static_cast<bool>(AnimDriver->bSuppressNotifyEventDispatch) : false;
+		const bool bPrevAnimInEditor = GetSkelUpdateAnimationInEditor(AnimDriver);
+		UAnimSingleNodeInstance* PrevSNI = (AnimDriver && PrevAnimMode == EAnimationMode::AnimationSingleNode) ? AnimDriver->GetSingleNodeInstance() : nullptr;
 		const bool bHadPrevSNI = (PrevSNI != nullptr);
 		TWeakObjectPtr<UAnimationAsset> PrevSNIAsset = PrevSNI ? PrevSNI->GetCurrentAsset() : PrevAnimData.AnimToPlay.Get();
 		const float PrevSNITime = PrevSNI ? PrevSNI->GetCurrentTime() : PrevAnimData.SavedPosition;
 		const bool bPrevSNIPlaying = PrevSNI ? PrevSNI->IsPlaying() : PrevAnimData.bSavedPlaying;
 		const bool bPrevSNILooping = PrevSNI ? PrevSNI->IsLooping() : PrevAnimData.bSavedLooping;
 		const float PrevSNIPlayRate = PrevSNI ? PrevSNI->GetPlayRate() : PrevAnimData.SavedPlayRate;
+
+		const bool bPrevBodyEnableAnimForExt = BodySkel ? static_cast<bool>(BodySkel->bEnableAnimation) : true;
+		const bool bPrevBodyEnableUroForExt = BodySkel ? static_cast<bool>(BodySkel->bEnableUpdateRateOptimizations) : false;
+		const bool bPrevBodySuppressForExt = BodySkel ? static_cast<bool>(BodySkel->bSuppressNotifyEventDispatch) : false;
+		const bool bPrevBodyAnimInEditorForExt = GetSkelUpdateAnimationInEditor(BodySkel);
+		const EVisibilityBasedAnimTickOption PrevBodyVisTickForExt = BodySkel ? BodySkel->VisibilityBasedAnimTickOption : EVisibilityBasedAnimTickOption::AlwaysTickPoseAndRefreshBones;
 
 		struct FSavedSkelClothState
 		{
@@ -528,6 +540,7 @@ namespace ADO_NS
 		ScopedClothSync.OverrideInt(TEXT("p.ChaosCloth.UseTimeStepSmoothing"), 0);
 		ScopedClothSync.OverrideInt(TEXT("p.ClothPhysics.WaitForParallelClothTask"), 0);
 
+		TWeakObjectPtr<USkeletalMeshComponent> WeakAnimDriver(AnimDriver);
 		TWeakObjectPtr<USkeletalMeshComponent> WeakBodySkel(BodySkel);
 		TWeakObjectPtr<UPrimitiveComponent> WeakBodyPrim(BodyComponent);
 		TWeakObjectPtr<UPrimitiveComponent> WeakGarmentPrim(GarmentComponent);
@@ -542,51 +555,85 @@ namespace ADO_NS
 		{
 			if (bScrubbingStrideAnim)
 			{
-				if (USkeletalMeshComponent* Body = WeakBodySkel.Get(); IsValid(Body))
+				if (USkeletalMeshComponent* Driver = WeakAnimDriver.Get(); IsValid(Driver))
 				{
 					if (PrevAnimMode == EAnimationMode::AnimationSingleNode)
 					{
-						if (Body->GetAnimationMode() != EAnimationMode::AnimationSingleNode)
+						if (Driver->GetAnimationMode() != EAnimationMode::AnimationSingleNode)
 						{
-							Body->SetAnimationMode(EAnimationMode::AnimationSingleNode);
+							Driver->SetAnimationMode(EAnimationMode::AnimationSingleNode);
 						}
-						Body->AnimationData = PrevAnimData;
-						Body->SetAnimation(bHadPrevSNI ? PrevSNIAsset.Get() : PrevAnimData.AnimToPlay.Get());
-						Body->SetPlayRate(PrevSNIPlayRate);
-						Body->SetPosition(PrevSNITime, false);
-						if (bPrevSNIPlaying) Body->Play(bPrevSNILooping);
+						Driver->AnimationData = PrevAnimData;
+						Driver->SetAnimation(bHadPrevSNI ? PrevSNIAsset.Get() : PrevAnimData.AnimToPlay.Get());
+						Driver->SetPlayRate(PrevSNIPlayRate);
+						Driver->SetPosition(PrevSNITime, false);
+						if (bPrevSNIPlaying) Driver->Play(bPrevSNILooping);
 						else
 						{
-							Body->Stop();
-							if (UAnimSingleNodeInstance* RestSNI = Body->GetSingleNodeInstance()) RestSNI->SetLooping(bPrevSNILooping);
+							Driver->Stop();
+							if (UAnimSingleNodeInstance* RestSNI = Driver->GetSingleNodeInstance()) RestSNI->SetLooping(bPrevSNILooping);
 						}
 					}
 					else
 					{
-						Body->AnimationData = PrevAnimData;
-						Body->SetAnimationMode(PrevAnimMode);
+						Driver->AnimationData = PrevAnimData;
+						Driver->SetAnimationMode(PrevAnimMode);
 					}
-					// Keep bUpdateAnimationInEditor & bSuppressNotifyEventDispatch active during the restore tick,
-					// and finalize/flip space bases BEFORE refreshing LeaderPose followers!
-					Body->TickAnimation(0.0f, false);
-					Body->RefreshBoneTransforms(nullptr);
-					FinalizeBoneTransformsAndRefreshFollowers(Body, /*bMarkRenderDirty=*/true);
-					SetSkelUpdateAnimationInEditor(Body, bPrevAnimInEditor);
-					Body->bSuppressNotifyEventDispatch = bPrevSuppressNotifies;
-					Body->bEnableAnimation = bPrevEnableAnim;
+					// Keep bUpdateAnimationInEditor, bSuppressNotifyEventDispatch, bEnableAnimation & AnimInstances active
+					// on Driver until AFTER Body's external-driver restore tick finishes (CopyPose/Retarget PreUpdate reads Driver!).
+					Driver->TickAnimation(0.0f, false);
+					if (USkeletalMeshComponent* D2 = WeakAnimDriver.Get(); IsValid(D2))
+					{
+						D2->RefreshBoneTransforms(nullptr);
+						if (USkeletalMeshComponent* D3 = WeakAnimDriver.Get(); IsValid(D3))
+						{
+							FinalizeBoneTransformsAndRefreshFollowers(D3, /*bMarkRenderDirty=*/true);
+						}
+					}
+				}
+				if (bHasExternalDriver)
+				{
+					if (USkeletalMeshComponent* Body = WeakBodySkel.Get(); IsValid(Body))
+					{
+						Body->TickAnimation(0.0f, false);
+						if (USkeletalMeshComponent* B2 = WeakBodySkel.Get(); IsValid(B2))
+						{
+							B2->RefreshBoneTransforms(nullptr);
+							if (USkeletalMeshComponent* B3 = WeakBodySkel.Get(); IsValid(B3))
+							{
+								FinalizeBoneTransformsAndRefreshFollowers(B3, /*bMarkRenderDirty=*/true);
+							}
+						}
+						if (USkeletalMeshComponent* B4 = WeakBodySkel.Get(); IsValid(B4))
+						{
+							SetSkelUpdateAnimationInEditor(B4, bPrevBodyAnimInEditorForExt);
+							B4->bSuppressNotifyEventDispatch = bPrevBodySuppressForExt;
+							B4->bEnableUpdateRateOptimizations = bPrevBodyEnableUroForExt;
+							B4->VisibilityBasedAnimTickOption = PrevBodyVisTickForExt;
+							B4->bEnableAnimation = bPrevBodyEnableAnimForExt;
+						}
+					}
+				}
+				if (USkeletalMeshComponent* DFinal = WeakAnimDriver.Get(); IsValid(DFinal))
+				{
+					SetSkelUpdateAnimationInEditor(DFinal, bPrevAnimInEditor);
+					DFinal->bSuppressNotifyEventDispatch = bPrevSuppressNotifies;
+					DFinal->bEnableUpdateRateOptimizations = bPrevDriverEnableUro;
+					DFinal->VisibilityBasedAnimTickOption = PrevDriverVisTick;
+					DFinal->bEnableAnimation = bPrevEnableAnim;
 					if (!bPrevEnableAnim && !bHadPrevAnimInst)
 					{
-						Body->ClearAnimScriptInstance();
+						DFinal->ClearAnimScriptInstance();
 					}
 					if (!bPrevEnableAnim && !bHadPrevPostProc)
 					{
-						if (UAnimInstance* TempPP = Body->GetPostProcessInstance())
+						if (UAnimInstance* TempPP = DFinal->GetPostProcessInstance())
 						{
 							TempPP->UninitializeAnimation();
 							if (const FObjectPropertyBase* PPProp = CastField<FObjectPropertyBase>(
 								USkeletalMeshComponent::StaticClass()->FindPropertyByName(TEXT("PostProcessAnimInstance"))))
 							{
-								PPProp->SetObjectPropertyValue_InContainer(Body, nullptr);
+								PPProp->SetObjectPropertyValue_InContainer(DFinal, nullptr);
 							}
 						}
 					}
@@ -648,18 +695,28 @@ namespace ADO_NS
 			SkelC->WaitForExistingParallelClothSimulation_GameThread();
 		};
 
-		if (bScrubbingStrideAnim && IsValid(BodySkel))
+		if (bScrubbingStrideAnim && IsValid(BodySkel) && IsValid(AnimDriver))
 		{
-			BodySkel->bSuppressNotifyEventDispatch = true;
-			BodySkel->bEnableAnimation = true;
-			SetSkelUpdateAnimationInEditor(BodySkel, true);
-			BodySkel->SetAnimationMode(EAnimationMode::AnimationSingleNode);
-			if (BodySkel->GetSingleNodeInstance() == nullptr && BodySkel->GetSkeletalMeshAsset() != nullptr)
+			AnimDriver->bSuppressNotifyEventDispatch = true;
+			AnimDriver->bEnableAnimation = true;
+			AnimDriver->bEnableUpdateRateOptimizations = false;
+			AnimDriver->VisibilityBasedAnimTickOption = EVisibilityBasedAnimTickOption::AlwaysTickPoseAndRefreshBones;
+			SetSkelUpdateAnimationInEditor(AnimDriver, true);
+			AnimDriver->SetAnimationMode(EAnimationMode::AnimationSingleNode);
+			if (AnimDriver->GetSingleNodeInstance() == nullptr && AnimDriver->GetSkeletalMeshAsset() != nullptr)
 			{
-				BodySkel->InitAnim(/*bForceReinit=*/true);
+				AnimDriver->InitAnim(/*bForceReinit=*/true);
 			}
-			BodySkel->SetAnimation(OptionalStrideAnimation);
-			BodySkel->Stop();
+			AnimDriver->SetAnimation(OptionalStrideAnimation);
+			AnimDriver->Stop();
+			if (bHasExternalDriver)
+			{
+				BodySkel->bSuppressNotifyEventDispatch = true;
+				BodySkel->bEnableAnimation = true;
+				BodySkel->bEnableUpdateRateOptimizations = false;
+				BodySkel->VisibilityBasedAnimTickOption = EVisibilityBasedAnimTickOption::AlwaysTickPoseAndRefreshBones;
+				SetSkelUpdateAnimationInEditor(BodySkel, true);
+			}
 			if (BodySkel->GetSkeletalMeshAsset() && BodySkel->GetSkeletalMeshAsset()->GetPostProcessAnimBlueprint())
 			{
 				if (UAnimInstance* BodyPP = BodySkel->GetPostProcessInstance())
@@ -701,12 +758,38 @@ namespace ADO_NS
 					for (int32 s = 0; s < 20; ++s)
 					{
 						const float CandT = (static_cast<float>(s) / 20.0f) * ClipLen;
-						BodySkel->SetPosition(CandT, false);
-						BodySkel->TickAnimation(0.0f, false);
-						BodySkel->RefreshBoneTransforms(nullptr);
+						if (bHasExternalDriver)
+						{
+							if (USkeletalMeshComponent* D = WeakAnimDriver.Get(); IsValid(D))
+							{
+								D->SetPosition(CandT, false);
+								D->TickAnimation(0.0f, false);
+								if (USkeletalMeshComponent* D2 = WeakAnimDriver.Get(); IsValid(D2))
+								{
+									D2->RefreshBoneTransforms(nullptr);
+									if (USkeletalMeshComponent* D3 = WeakAnimDriver.Get(); IsValid(D3))
+									{
+										D3->UpdateComponentToWorld();
+										D3->FinalizeBoneTransform();
+									}
+								}
+							}
+						}
+						USkeletalMeshComponent* BScan = WeakBodySkel.Get();
+						if (!IsValid(BScan)) break;
+						if (!bHasExternalDriver)
+						{
+							BScan->SetPosition(CandT, false);
+						}
+						BScan->TickAnimation(0.0f, false);
+						BScan = WeakBodySkel.Get();
+						if (!IsValid(BScan)) break;
+						BScan->RefreshBoneTransforms(nullptr);
+						BScan = WeakBodySkel.Get();
+						if (!IsValid(BScan)) break;
 						FVector PL = FVector::ZeroVector, PR = FVector::ZeroVector;
-						if (TryGetValidBoneWorldLocation(BodySkel, LegL, PL, false) &&
-							TryGetValidBoneWorldLocation(BodySkel, LegR, PR, false))
+						if (TryGetValidBoneWorldLocation(BScan, LegL, PL, false) &&
+							TryGetValidBoneWorldLocation(BScan, LegR, PR, false))
 						{
 							const double Split = FMath::Abs(FVector::DotProduct(PL - PR, EstFwd));
 							if (Split > BestSagSplit)
@@ -732,16 +815,46 @@ namespace ADO_NS
 
 			auto AdvanceOneSubstep = [&](float AnimTimeSec)
 			{
+				if (bHasExternalDriver)
+				{
+					if (USkeletalMeshComponent* D = WeakAnimDriver.Get(); IsValid(D))
+					{
+						D->SetPosition(AnimTimeSec, false);
+						D->TickAnimation(SubDt, false);
+						D = WeakAnimDriver.Get();
+						if (!IsValid(D)) return;
+						D->RefreshBoneTransforms(nullptr);
+						D = WeakAnimDriver.Get();
+						if (!IsValid(D)) return;
+						D->UpdateComponentToWorld();
+						D->FinalizeBoneTransform();
+					}
+				}
 				USkeletalMeshComponent* Body = WeakBodySkel.Get();
 				if (!IsValid(Body)) return;
-				Body->SetPosition(AnimTimeSec, false);
+				if (!bHasExternalDriver)
+				{
+					Body->SetPosition(AnimTimeSec, false);
+				}
 				Body->TickAnimation(SubDt, false);
+				Body = WeakBodySkel.Get();
+				if (!IsValid(Body)) return;
 				Body->RefreshBoneTransforms(nullptr);
+				Body = WeakBodySkel.Get();
+				if (!IsValid(Body)) return;
 				Body->RefreshFollowerComponents();
+				Body = WeakBodySkel.Get();
+				if (!IsValid(Body)) return;
 				Body->UpdateComponentToWorld();
 				Body->FinalizeBoneTransform();
+				Body = WeakBodySkel.Get();
+				if (!IsValid(Body)) return;
 				TickActorNonSkeletalHelperComponents(Body->GetOwner(), SubDt);
+				Body = WeakBodySkel.Get();
+				if (!IsValid(Body)) return;
 				StepSkelClothComp(Body, SubDt);
+				Body = WeakBodySkel.Get();
+				if (!IsValid(Body)) return;
 				Body->MarkRenderTransformDirty();
 				Body->MarkRenderDynamicDataDirty();
 

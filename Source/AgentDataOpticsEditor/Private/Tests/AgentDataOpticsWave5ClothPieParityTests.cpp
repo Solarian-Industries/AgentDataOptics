@@ -3,6 +3,9 @@
 #include "Misc/AutomationTest.h"
 
 #include "ADO/ADO_ClothTemporalJitterOptics.h"
+#include "ADO/ADO_DrapeAndLayering.h"
+#include "ADO/ADO_OpticsShared.h"
+#include "ADO/ADO_StrideRatchetOptics.h"
 #include "AgentDataOpticsSubsystem.h"
 
 #include "Animation/AnimData/IAnimationDataController.h"
@@ -923,6 +926,75 @@ bool FAgentDataOpticsWave5ClothPieParityTest::RunTest(const FString& Parameters)
 			FrontSnagRep.AnteriorSectorNetHemRiseMm, FrontSnagRep.NetHemRatchetRiseMm),
 			FrontSnagRep.AnteriorSectorNetHemRiseMm >= 55.0f &&
 			FrontSnagRep.FailureCodes.Contains(TEXT("GARMENT_STRIDE_HEM_RIDEUP_RATCHET")));
+
+		// =========================================================================
+		// 6. External IKRetarget / CopyPose Animation Driver Preservation (Core)
+		// =========================================================================
+		{
+			FPreviewScene::ConstructionValues ExtCV;
+			ExtCV.SetTransactional(false);
+			ExtCV.SetCreatePhysicsScene(false);
+			FPreviewScene ExtScene(ExtCV);
+			UWorld* ExtWorld = ExtScene.GetWorld();
+			AActor* ExtHost = ExtWorld ? ExtWorld->SpawnActor<AActor>() : nullptr;
+			if (ExtHost)
+			{
+				USkeletalMeshComponent* DriverComp = NewObject<USkeletalMeshComponent>(ExtHost, TEXT("IKRetargetSourceDriver"));
+				DriverComp->SetSkeletalMeshAsset(WalkBodyMesh.Get());
+				DriverComp->SetAnimationMode(EAnimationMode::AnimationSingleNode);
+				DriverComp->SetVisibility(false);
+				ExtHost->SetRootComponent(DriverComp);
+				DriverComp->RegisterComponent();
+
+				USkeletalMeshComponent* RetargetBodyComp = NewObject<USkeletalMeshComponent>(ExtHost, TEXT("RetargetedBlendableBody"));
+				RetargetBodyComp->SetSkeletalMeshAsset(WalkBodyMesh.Get());
+				RetargetBodyComp->SetAnimationMode(EAnimationMode::AnimationBlueprint);
+				RetargetBodyComp->SetupAttachment(DriverComp);
+				RetargetBodyComp->RegisterComponent();
+
+				USkeletalMeshComponent* FollowerGarmentComp = NewObject<USkeletalMeshComponent>(ExtHost, TEXT("FollowerSkirt"));
+				FollowerGarmentComp->SetSkeletalMeshAsset(FrontSnagSkirt.Get());
+				FollowerGarmentComp->SetLeaderPoseComponent(RetargetBodyComp);
+				FollowerGarmentComp->SetupAttachment(RetargetBodyComp);
+				FollowerGarmentComp->RegisterComponent();
+
+				TestEqual(TEXT("6a ResolveExternalAnimationDriverComponent honors explicit driver"),
+					AgentDataOpticsCore::ResolveExternalAnimationDriverComponent(RetargetBodyComp, DriverComp), DriverComp);
+
+				AgentDataOpticsCore::FClothTemporalJitterConfig JitCfg;
+				JitCfg.MeasuredFrameCount = 6;
+				JitCfg.WarmupSettleSec = 0.0f;
+				JitCfg.OptionalAnimationDriverComponent = DriverComp;
+				const AgentDataOpticsCore::FClothTemporalJitterReport JitExtRep =
+					AgentDataOpticsCore::RunClothTemporalJitterOptics(RetargetBodyComp, FollowerGarmentComp, WideStrideAnim.Get(), JitCfg);
+				TestTrue(TEXT("6b TemporalJitter with external driver completes and preserves Body AnimationBlueprint mode"),
+					JitExtRep.EvaluatedFrameCount >= 3 &&
+					RetargetBodyComp->GetAnimationMode() == EAnimationMode::AnimationBlueprint &&
+					DriverComp->GetAnimationMode() == EAnimationMode::AnimationSingleNode);
+
+				AgentDataOpticsCore::FStrideRatchetOpticsConfig RatCfg;
+				RatCfg.InitialSettleSec = 0.05f;
+				RatCfg.TotalWalkDurationSec = 0.5f;
+				RatCfg.CheckpointCount = 4;
+				RatCfg.OptionalAnimationDriverComponent = DriverComp;
+				const AgentDataOpticsCore::FStrideRatchetOpticsReport RatExtRep =
+					AgentDataOpticsCore::RunMultiStrideGarmentRatchetOptics(RetargetBodyComp, FollowerGarmentComp, WideStrideAnim.Get(), RatCfg);
+				TestTrue(TEXT("6c StrideRatchet with external driver completes and preserves Body AnimationBlueprint mode"),
+					RatExtRep.EvaluatedCheckpointCount >= 4 &&
+					RetargetBodyComp->GetAnimationMode() == EAnimationMode::AnimationBlueprint &&
+					DriverComp->GetAnimationMode() == EAnimationMode::AnimationSingleNode);
+
+				AgentDataOpticsCore::FDrapeAndLayeringConfig DrapeCfg;
+				DrapeCfg.Resolution = 128;
+				DrapeCfg.OptionalAnimationDriverComponent = DriverComp;
+				const AgentDataOpticsCore::FDrapeAndLayeringReport DrapeExtRep =
+					AgentDataOpticsCore::RunDrapeAndLayeringDataOptics(RetargetBodyComp, FollowerGarmentComp, nullptr, WideStrideAnim.Get(), DrapeCfg);
+				TestTrue(TEXT("6d DrapeAndLayering with external driver completes and preserves Body AnimationBlueprint mode"),
+					DrapeExtRep.bSuccess &&
+					RetargetBodyComp->GetAnimationMode() == EAnimationMode::AnimationBlueprint &&
+					DriverComp->GetAnimationMode() == EAnimationMode::AnimationSingleNode);
+			}
+		}
 	}
 
 	return true;

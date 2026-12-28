@@ -16,6 +16,7 @@
 
 class UAnimSequenceBase;
 class UPrimitiveComponent;
+class USkeletalMeshComponent;
 
 namespace ADO_NS
 {
@@ -59,6 +60,9 @@ namespace ADO_NS
 
 		/** Minimum expected ribcage-relative local bust-mound anterior relief travel (mm) during walk-cycle breast sway (>= 6 mm excursion) on unbelted woven garments so dead/frozen mid-air bust pockets flag BODICE_DEAD_FROZEN_SWAY_POCKET (default 1.2 mm; <= 0 disables). */
 		float MinExpectedLocalBustSwayReliefMm = 1.2f;
+
+		/** Optional external IKRetarget / CopyPoseFromMesh source driver USkeletalMeshComponent to scrub instead of overwriting Body's AnimationMode (auto-discovered via reflection when null). */
+		USkeletalMeshComponent* OptionalAnimationDriverComponent = nullptr;
 	};
 
 	struct FDrapeAndLayeringReport
