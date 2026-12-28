@@ -1399,9 +1399,11 @@ namespace ADO_NS
 			TArray<FTransform> PreDriverCS, PreClothCS, PrePoseCS;
 			TArray<FTransform> T0DriverCS, T0ClothCS, T0PoseCS;
 			bool bDriverMovedDuringWalk = false;
-			bool bTargetMovedDuringWalk = false;
+			bool bClothMovedDuringWalk = false;
+			bool bPoseMovedDuringWalk = false;
 			bool bDriverChangedFromPreStep = false;
-			bool bTargetChangedFromPreStep = false;
+			bool bClothChangedFromPreStep = false;
+			bool bPoseChangedFromPreStep = false;
 
 			auto SnapshotChain = [&](TArray<FTransform>& OutDrv, TArray<FTransform>& OutCl, TArray<FTransform>& OutPo)
 			{
@@ -1432,7 +1434,6 @@ namespace ADO_NS
 			{
 				SnapshotChain(PreDriverCS, PreClothCS, PrePoseCS);
 			}
-			const bool bHadReadablePreTargetPose = (PreClothCS.Num() > 0) || (PrePoseCS.Num() > 0);
 
 			auto InitScrub = [&](USkeletalMeshComponent* C)
 			{
@@ -1560,11 +1561,14 @@ namespace ADO_NS
 				{
 					bDriverChangedFromPreStep = true;
 				}
-				// Only count genuine changes against actually-captured pre-step snapshots (never compare missing snapshots to RefCS).
-				if ((PreClothCS.Num() > 0 && CurCl.Num() > 0 && DoPosesDiffer(PreClothCS, CurCl)) ||
-					(PrePoseCS.Num() > 0 && CurPo.Num() > 0 && DoPosesDiffer(PrePoseCS, CurPo)))
+				// Track per-component pre-step deltas strictly against genuinely captured pre-step snapshots.
+				if (PreClothCS.Num() > 0 && CurCl.Num() > 0 && DoPosesDiffer(PreClothCS, CurCl))
 				{
-					bTargetChangedFromPreStep = true;
+					bClothChangedFromPreStep = true;
+				}
+				if (PrePoseCS.Num() > 0 && CurPo.Num() > 0 && DoPosesDiffer(PrePoseCS, CurPo))
+				{
+					bPoseChangedFromPreStep = true;
 				}
 			};
 
@@ -1584,11 +1588,8 @@ namespace ADO_NS
 					TArray<FTransform> CurDrv, CurCl, CurPo;
 					SnapshotChain(CurDrv, CurCl, CurPo);
 					if (T0DriverCS.Num() > 0 && CurDrv.Num() > 0 && DoPosesDiffer(T0DriverCS, CurDrv)) bDriverMovedDuringWalk = true;
-					if ((T0ClothCS.Num() > 0 && CurCl.Num() > 0 && DoPosesDiffer(T0ClothCS, CurCl)) ||
-						(T0PoseCS.Num() > 0 && CurPo.Num() > 0 && DoPosesDiffer(T0PoseCS, CurPo)))
-					{
-						bTargetMovedDuringWalk = true;
-					}
+					if (T0ClothCS.Num() > 0 && CurCl.Num() > 0 && DoPosesDiffer(T0ClothCS, CurCl)) bClothMovedDuringWalk = true;
+					if (T0PoseCS.Num() > 0 && CurPo.Num() > 0 && DoPosesDiffer(T0PoseCS, CurPo)) bPoseMovedDuringWalk = true;
 					CheckPreStepDelta(CurDrv, CurCl, CurPo);
 				}
 			}
@@ -1605,18 +1606,27 @@ namespace ADO_NS
 				}
 				USkeletalMeshComponent* PostDrv = WeakDriver.Get();
 				USkeletalMeshComponent* PostPose = WeakPoseTarget.Get();
-				const bool bTargetHasVerifiedLink =
-					(PostDrv != nullptr) &&
-					((PostPose == PostDrv) ||
-					 (C == PostDrv) ||
+				const bool bClothLinkedToDriver = (PostDrv != nullptr) &&
+					((C == PostDrv) ||
 					 (C->LeaderPoseComponent.Get() == PostDrv) ||
-					 (PostPose != nullptr && PostPose->LeaderPoseComponent.Get() == PostDrv) ||
-					 (ResolveExternalAnimationDriverComponent(C, nullptr) == PostDrv) ||
-					 (PostPose != nullptr && ResolveExternalAnimationDriverComponent(PostPose, nullptr) == PostDrv));
+					 (ResolveExternalAnimationDriverComponent(C, nullptr) == PostDrv));
+				const bool bPoseTargetLinkedToDriver = (PostDrv != nullptr && PostPose != nullptr && PostPose != C) &&
+					((PostPose == PostDrv) ||
+					 (PostPose->LeaderPoseComponent.Get() == PostDrv) ||
+					 (ResolveExternalAnimationDriverComponent(PostPose, nullptr) == PostDrv));
+				const bool bTargetHasVerifiedLink = bClothLinkedToDriver || bPoseTargetLinkedToDriver;
+				const bool bLinkedMovedDuringWalk =
+					(bClothLinkedToDriver && bClothMovedDuringWalk) ||
+					(bPoseTargetLinkedToDriver && bPoseMovedDuringWalk);
+				const bool bLinkedPreSnapshotStale =
+					bDriverChangedFromPreStep &&
+					!(bClothLinkedToDriver && bClothChangedFromPreStep) &&
+					!(bPoseTargetLinkedToDriver && bPoseChangedFromPreStep) &&
+					((bPoseTargetLinkedToDriver && PrePoseCS.Num() > 0) ||
+					 (!bPoseTargetLinkedToDriver && bClothLinkedToDriver && PreClothCS.Num() > 0));
 				const bool bLiveRetargetVerified = !bCrossSkelNeedsLiveRetargetPose ||
-					(bDriverMovedDuringWalk
-						? bTargetMovedDuringWalk
-						: (bTargetHasVerifiedLink && (!bDriverChangedFromPreStep || !bHadReadablePreTargetPose || bTargetChangedFromPreStep)));
+					(bTargetHasVerifiedLink &&
+						(bDriverMovedDuringWalk ? bLinkedMovedDuringWalk : !bLinkedPreSnapshotStale));
 				if ((LiveSimDataCopy.Num() > 0 || bCrossSkelNeedsLiveRetargetPose) && bLiveRetargetVerified)
 				{
 					const bool bRequireNonRefPose = !bCrossSkelNeedsLiveRetargetPose;
