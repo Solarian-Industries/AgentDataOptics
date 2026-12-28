@@ -1228,8 +1228,10 @@ namespace ADO_NS
 					IntermediateGuards.Emplace(IC, IOpts);
 				}
 			}
+			const bool bClothHasAnimBlueprint = (ClothComp->GetAnimationMode() == EAnimationMode::AnimationBlueprint &&
+				(ClothComp->GetAnimInstance() != nullptr || ClothComp->GetAnimClass() != nullptr));
 			const bool bScrubClothDirect = (ClothComp != PoseTargetComp && ClothComp != AnimDriver && !ClothComp->LeaderPoseComponent.IsValid() &&
-				!(ClothComp->GetAnimationMode() == EAnimationMode::AnimationBlueprint && ClothComp->GetAnimInstance() != nullptr));
+				!bClothHasAnimBlueprint);
 
 			const EAnimationMode::Type PrevDriverMode = AnimDriver->GetAnimationMode();
 			const FSingleAnimationPlayData PrevDriverData = AnimDriver->AnimationData;
@@ -1275,6 +1277,7 @@ namespace ADO_NS
 			ClothGuardOpts.bEnableEditorAnimation = true;
 			ClothGuardOpts.bEnableEditorCloth = true;
 			ClothGuardOpts.bForceEnableAnimation = bScrubClothDirect ||
+				bClothHasAnimBlueprint ||
 				(bHasExternalDriver && PoseTargetComp == ClothComp) ||
 				ClothComp->GetAnimInstance() != nullptr || ClothComp->GetPostProcessInstance() != nullptr;
 			ClothGuardOpts.bCreateTempClothActorsIfNeeded = true;
@@ -1377,17 +1380,6 @@ namespace ADO_NS
 				}
 			};
 
-			const bool bTargetHasRetargetLink =
-				(PoseTargetComp == AnimDriver) ||
-				(ClothComp == AnimDriver) ||
-				(IntermediateAnimComps.Num() > 0) ||
-				(PoseTargetComp->GetAnimInstance() != nullptr) ||
-				(PoseTargetComp->GetPostProcessInstance() != nullptr) ||
-				(ClothComp->GetAnimInstance() != nullptr) ||
-				(ClothComp->GetPostProcessInstance() != nullptr) ||
-				(ClothComp->LeaderPoseComponent.Get() == AnimDriver) ||
-				(PoseTargetComp->LeaderPoseComponent.Get() == AnimDriver);
-
 			TArray<FTransform> PoseRefCS;
 			if (IsValid(PoseTargetComp) && PoseTargetComp != ClothComp && PoseTargetComp->GetSkeletalMeshAsset())
 			{
@@ -1440,6 +1432,7 @@ namespace ADO_NS
 			{
 				SnapshotChain(PreDriverCS, PreClothCS, PrePoseCS);
 			}
+			const bool bHadReadablePreTargetPose = (PreClothCS.Num() > 0) || (PrePoseCS.Num() > 0);
 
 			auto InitScrub = [&](USkeletalMeshComponent* C)
 			{
@@ -1449,8 +1442,26 @@ namespace ADO_NS
 				C->SetAnimation(OptionalAnimationAsset);
 				C->Stop();
 			};
+			auto EnsureAnimInstanceIfBlueprint = [](USkeletalMeshComponent* C)
+			{
+				if (IsValid(C) && !C->LeaderPoseComponent.IsValid() &&
+					C->GetAnimationMode() == EAnimationMode::AnimationBlueprint &&
+					C->GetAnimClass() != nullptr && C->GetAnimInstance() == nullptr)
+				{
+					C->InitAnim(false);
+				}
+			};
 			InitScrub(AnimDriver);
+			for (const TWeakObjectPtr<USkeletalMeshComponent>& WeakIC : WeakIntermediateComps)
+			{
+				EnsureAnimInstanceIfBlueprint(WeakIC.Get());
+			}
+			if (bHasExternalDriver)
+			{
+				EnsureAnimInstanceIfBlueprint(WeakPoseTarget.Get());
+			}
 			if (bScrubClothDirect) InitScrub(ClothComp);
+			else EnsureAnimInstanceIfBlueprint(WeakCloth.Get());
 
 			const float TargetSampleT = FMath::Max(OptionalAnimationAsset->GetPlayLength(), 0.0f) * 0.5f;
 			constexpr float StepDt = 1.0f / 60.0f;
@@ -1549,21 +1560,11 @@ namespace ADO_NS
 				{
 					bDriverChangedFromPreStep = true;
 				}
-				const bool bTargetWasUninitialized = (PreClothCS.Num() == 0 && PrePoseCS.Num() == 0);
-				if (bTargetWasUninitialized && (CurCl.Num() > 0 || CurPo.Num() > 0))
+				// Only count genuine changes against actually-captured pre-step snapshots (never compare missing snapshots to RefCS).
+				if ((PreClothCS.Num() > 0 && CurCl.Num() > 0 && DoPosesDiffer(PreClothCS, CurCl)) ||
+					(PrePoseCS.Num() > 0 && CurPo.Num() > 0 && DoPosesDiffer(PrePoseCS, CurPo)))
 				{
-					// Target held no pre-step pose (e.g. animation disabled pre-audit), so a freshly evaluated pose cannot be stale.
 					bTargetChangedFromPreStep = true;
-				}
-				else
-				{
-					const TArray<FTransform>& BaseCl = (PreClothCS.Num() > 0) ? PreClothCS : RefCS;
-					const TArray<FTransform>& BasePo = (PrePoseCS.Num() > 0) ? PrePoseCS : PoseRefCS;
-					if ((CurCl.Num() > 0 && BaseCl.Num() > 0 && DoPosesDiffer(BaseCl, CurCl)) ||
-						(CurPo.Num() > 0 && BasePo.Num() > 0 && DoPosesDiffer(BasePo, CurPo)))
-					{
-						bTargetChangedFromPreStep = true;
-					}
 				}
 			};
 
@@ -1602,10 +1603,20 @@ namespace ADO_NS
 						LiveSimDataCopy.Add(KV.Key, KV.Value);
 					}
 				}
+				USkeletalMeshComponent* PostDrv = WeakDriver.Get();
+				USkeletalMeshComponent* PostPose = WeakPoseTarget.Get();
+				const bool bTargetHasVerifiedLink =
+					(PostDrv != nullptr) &&
+					((PostPose == PostDrv) ||
+					 (C == PostDrv) ||
+					 (C->LeaderPoseComponent.Get() == PostDrv) ||
+					 (PostPose != nullptr && PostPose->LeaderPoseComponent.Get() == PostDrv) ||
+					 (ResolveExternalAnimationDriverComponent(C, nullptr) == PostDrv) ||
+					 (PostPose != nullptr && ResolveExternalAnimationDriverComponent(PostPose, nullptr) == PostDrv));
 				const bool bLiveRetargetVerified = !bCrossSkelNeedsLiveRetargetPose ||
-					(bTargetHasRetargetLink &&
-						(!bDriverMovedDuringWalk || bTargetMovedDuringWalk) &&
-						(bDriverMovedDuringWalk || !bDriverChangedFromPreStep || bTargetChangedFromPreStep));
+					(bDriverMovedDuringWalk
+						? bTargetMovedDuringWalk
+						: (bTargetHasVerifiedLink && (!bDriverChangedFromPreStep || !bHadReadablePreTargetPose || bTargetChangedFromPreStep)));
 				if ((LiveSimDataCopy.Num() > 0 || bCrossSkelNeedsLiveRetargetPose) && bLiveRetargetVerified)
 				{
 					const bool bRequireNonRefPose = !bCrossSkelNeedsLiveRetargetPose;
