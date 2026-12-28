@@ -1214,15 +1214,23 @@ namespace ADO_NS
 		Report.GarmentTargetName = GarmentSkinned ? GarmentSkinned->GetName() : GarmentMesh->GetName();
 		Report.AnimationName = LocomotionAnimation->GetName();
 
-		// Verify animation skeleton compatibility with BodyMesh
+		// Verify animation skeleton compatibility against external IKRetarget driver (when live-stepping) or BodyMesh
 		const FReferenceSkeleton& BodyRefSkel = BodyMesh->GetRefSkeleton();
+		UWorld* PreLiveWorld = GarmentSkinned ? GarmentSkinned->GetWorld() : (BodySkel ? BodySkel->GetWorld() : nullptr);
+		USkeletalMeshComponent* PreAnimDriver = (IsValid(BodySkel) && IsValid(GarmentSkinned) && IsValid(PreLiveWorld))
+			? ResolveExternalAnimationDriverComponent(BodySkel, Config.OptionalAnimationDriverComponent)
+			: nullptr;
+		const USkeletalMesh* AnimCompatMesh = (IsValid(PreAnimDriver) && PreAnimDriver != BodySkel && PreAnimDriver->GetSkeletalMeshAsset())
+			? PreAnimDriver->GetSkeletalMeshAsset()
+			: BodyMesh;
+		const FReferenceSkeleton& AnimCompatRefSkel = AnimCompatMesh->GetRefSkeleton();
 		if (const USkeleton* AnimSkel = LocomotionAnimation->GetSkeleton())
 		{
 			const FReferenceSkeleton& AnimRef = AnimSkel->GetReferenceSkeleton();
 			int32 SharedBones = 0;
 			for (int32 b = 0; b < AnimRef.GetNum(); ++b)
 			{
-				if (BodyRefSkel.FindBoneIndex(AnimRef.GetBoneName(b)) != INDEX_NONE)
+				if (AnimCompatRefSkel.FindBoneIndex(AnimRef.GetBoneName(b)) != INDEX_NONE)
 				{
 					++SharedBones;
 				}
@@ -1230,7 +1238,7 @@ namespace ADO_NS
 			if (SharedBones < 2)
 			{
 				return FailWith(TEXT("STRIDE_RATCHET_INVALID_INPUT"),
-					FString::Printf(TEXT("Animation '%s' skeleton shares < 2 bones with '%s'."), *Report.AnimationName, *BodyMesh->GetName()));
+					FString::Printf(TEXT("Animation '%s' skeleton shares < 2 bones with '%s'."), *Report.AnimationName, *AnimCompatMesh->GetName()));
 			}
 		}
 
@@ -1889,12 +1897,35 @@ namespace ADO_NS
 				WeakC->MarkRenderDynamicDataDirty();
 			};
 
-			const FSavedAnimComp SavedBodyAnim = CaptureAnimState(BodySkel);
+			TArray<USkeletalMeshComponent*> IntermediateAnimComps;
+			USkeletalMeshComponent* AnimDriver = ResolveExternalAnimationDriverComponent(BodySkel, Config.OptionalAnimationDriverComponent, &IntermediateAnimComps);
+			const bool bHasExternalDriver = (IsValid(AnimDriver) && AnimDriver != BodySkel);
+			const FSavedAnimComp SavedDriverAnim = CaptureAnimState(AnimDriver);
+			const bool bPrevBodyEnableAnimForExt = (BodySkel->bEnableAnimation != 0);
+			const bool bPrevBodyEnableUroForExt = (BodySkel->bEnableUpdateRateOptimizations != 0);
 			const bool bGarmentIsSeparateSkel = (IsValid(GarmentSkel) && GarmentSkel != BodySkel);
 			const bool bGarmentHasOwnAnimBP = bGarmentIsSeparateSkel &&
 				(GarmentSkel->GetAnimationMode() == EAnimationMode::AnimationBlueprint && GarmentSkel->GetAnimInstance() != nullptr);
-			const bool bScrubGarmentDirectly = bGarmentIsSeparateSkel && !bGarmentHasOwnAnimBP && !GarmentSkel->LeaderPoseComponent.IsValid();
+			const bool bScrubGarmentDirectly = bGarmentIsSeparateSkel && GarmentSkel != AnimDriver && !bGarmentHasOwnAnimBP && !GarmentSkel->LeaderPoseComponent.IsValid();
 			const FSavedAnimComp SavedGarmentAnim = bScrubGarmentDirectly ? CaptureAnimState(GarmentSkel) : FSavedAnimComp();
+
+			FSkeletalAuditGuardOptions ExtDriverGuardOpts;
+			ExtDriverGuardOpts.bEnableEditorAnimation = true;
+			ExtDriverGuardOpts.bEnableEditorCloth = false;
+			ExtDriverGuardOpts.bForceEnableAnimation = true;
+			FScopedSkeletalAuditGuard ExtDriverGuard;
+			if (bHasExternalDriver && AnimDriver != GarmentSkel) ExtDriverGuard.Attach(AnimDriver, ExtDriverGuardOpts);
+
+			TArray<TWeakObjectPtr<USkeletalMeshComponent>> WeakIntermediateComps;
+			TArray<FScopedSkeletalAuditGuard> IntermediateGuards;
+			for (USkeletalMeshComponent* IC : IntermediateAnimComps)
+			{
+				if (IsValid(IC) && IC != AnimDriver && IC != BodySkel && IC != GarmentSkel)
+				{
+					WeakIntermediateComps.Add(IC);
+					IntermediateGuards.Emplace(IC, ExtDriverGuardOpts);
+				}
+			}
 
 			struct FSavedClothComp
 			{
@@ -1959,6 +1990,7 @@ namespace ADO_NS
 			}
 			ScopedClothSync.OverrideInt(TEXT("p.ClothPhysics.WaitForParallelClothTask"), 0);
 
+			TWeakObjectPtr<USkeletalMeshComponent> WeakAnimDriver(AnimDriver);
 			TWeakObjectPtr<USkeletalMeshComponent> WeakBody(BodySkel);
 			TWeakObjectPtr<USkeletalMeshComponent> WeakGarmentSkel(GarmentSkel);
 			TWeakObjectPtr<USkinnedMeshComponent> WeakGarmentSkinned(GarmentSkinned);
@@ -1989,7 +2021,37 @@ namespace ADO_NS
 							C->UpdateLODStatus();
 						}
 					}
-					RestoreAnimState(SavedBodyAnim);
+					RestoreAnimState(SavedDriverAnim);
+					for (const TWeakObjectPtr<USkeletalMeshComponent>& WeakIC : WeakIntermediateComps)
+					{
+						if (USkeletalMeshComponent* IC = WeakIC.Get(); IsValid(IC))
+						{
+							IC->TickAnimation(0.0f, false);
+							if (USkeletalMeshComponent* IC2 = WeakIC.Get(); IsValid(IC2))
+							{
+								IC2->RefreshBoneTransforms(nullptr);
+								if (USkeletalMeshComponent* IC3 = WeakIC.Get(); IsValid(IC3))
+								{
+									FinalizeBoneTransformsAndRefreshFollowers(IC3, /*bMarkRenderDirty=*/true);
+								}
+							}
+						}
+					}
+					if (bHasExternalDriver)
+					{
+						if (USkeletalMeshComponent* B = WeakBody.Get(); IsValid(B))
+						{
+							B->TickAnimation(0.0f, false);
+							if (USkeletalMeshComponent* B2 = WeakBody.Get(); IsValid(B2))
+							{
+								B2->RefreshBoneTransforms(nullptr);
+								if (USkeletalMeshComponent* B3 = WeakBody.Get(); IsValid(B3))
+								{
+									FinalizeBoneTransformsAndRefreshFollowers(B3, /*bMarkRenderDirty=*/true);
+								}
+							}
+						}
+					}
 					if (bScrubGarmentDirectly) RestoreAnimState(SavedGarmentAnim);
 				}
 				// Always restore internal notify-suppression and tick-dispatch flags BEFORE RecreateClothingActors()
@@ -2010,10 +2072,18 @@ namespace ADO_NS
 						}
 					}
 				}
-				if (USkeletalMeshComponent* B = SavedBodyAnim.Comp.Get(); IsValid(B))
+				if (bHasExternalDriver)
 				{
-					B->bSuppressNotifyEventDispatch = SavedBodyAnim.bPrevSuppress;
-					SetSkelUpdateAnimationInEditor(B, SavedBodyAnim.bPrevAnimInEditor);
+					if (USkeletalMeshComponent* B = WeakBody.Get(); IsValid(B))
+					{
+						B->bEnableAnimation = bPrevBodyEnableAnimForExt;
+						B->bEnableUpdateRateOptimizations = bPrevBodyEnableUroForExt;
+					}
+				}
+				if (USkeletalMeshComponent* D = SavedDriverAnim.Comp.Get(); IsValid(D))
+				{
+					D->bSuppressNotifyEventDispatch = SavedDriverAnim.bPrevSuppress;
+					SetSkelUpdateAnimationInEditor(D, SavedDriverAnim.bPrevAnimInEditor);
 				}
 				if (bScrubGarmentDirectly)
 				{
@@ -2040,14 +2110,54 @@ namespace ADO_NS
 				C->SetAnimation(LocomotionAnimation);
 				C->Stop();
 			};
-			InitSingleNodeScrub(BodySkel);
+			InitSingleNodeScrub(AnimDriver);
+			if (bHasExternalDriver && IsValid(BodySkel) && BodySkel->IsRegistered())
+			{
+				BodySkel->bSuppressNotifyEventDispatch = true;
+				BodySkel->bEnableAnimation = true;
+				BodySkel->bEnableUpdateRateOptimizations = false;
+				BodySkel->VisibilityBasedAnimTickOption = EVisibilityBasedAnimTickOption::AlwaysTickPoseAndRefreshBones;
+				SetSkelUpdateAnimationInEditor(BodySkel, true);
+			}
 			if (bScrubGarmentDirectly) InitSingleNodeScrub(GarmentSkel);
 
 			auto StepOneSubstep = [&](float AnimClipTimeSec, float StepDeltaSec)
 			{
+				if (bHasExternalDriver)
+				{
+					if (USkeletalMeshComponent* D = WeakAnimDriver.Get(); IsValid(D) && D->IsRegistered())
+					{
+						D->SetPosition(AnimClipTimeSec, false);
+						D->TickAnimation(StepDeltaSec, false);
+						if (!WeakAnimDriver.IsValid()) return;
+						D->RefreshBoneTransforms(nullptr);
+						if (!WeakAnimDriver.IsValid()) return;
+						D->UpdateComponentToWorld();
+						D->FinalizeBoneTransform();
+						if (!WeakAnimDriver.IsValid()) return;
+					}
+					for (const TWeakObjectPtr<USkeletalMeshComponent>& WeakIC : WeakIntermediateComps)
+					{
+						if (USkeletalMeshComponent* IC = WeakIC.Get(); IsValid(IC) && IC->IsRegistered())
+						{
+							IC->TickAnimation(StepDeltaSec, false);
+							if (!WeakIC.IsValid()) return;
+							IC->RefreshBoneTransforms(nullptr);
+							if (!WeakIC.IsValid()) return;
+							IC->RefreshFollowerComponents();
+							if (!WeakIC.IsValid()) return;
+							IC->UpdateComponentToWorld();
+							IC->FinalizeBoneTransform();
+							if (!WeakIC.IsValid()) return;
+						}
+					}
+				}
 				USkeletalMeshComponent* B = WeakBody.Get();
 				if (!IsValid(B) || !B->IsRegistered()) return;
-				B->SetPosition(AnimClipTimeSec, false);
+				if (!bHasExternalDriver)
+				{
+					B->SetPosition(AnimClipTimeSec, false);
+				}
 				B->TickAnimation(StepDeltaSec, false);
 				if (!WeakBody.IsValid()) return;
 				B->RefreshBoneTransforms(nullptr);
@@ -2073,18 +2183,21 @@ namespace ADO_NS
 				{
 					if (USkeletalMeshComponent* GSkel = WeakGarmentSkel.Get(); IsValid(GSkel) && GSkel != WeakBody.Get())
 					{
-						if (bScrubGarmentDirectly)
+						if (GSkel != WeakAnimDriver.Get())
 						{
-							GSkel->SetPosition(AnimClipTimeSec, false);
-						}
-						if (bScrubGarmentDirectly || bGarmentHasOwnAnimBP || GSkel->GetPostProcessInstance() != nullptr)
-						{
-							GSkel->TickAnimation(StepDeltaSec, false);
-							if (!WeakGarmentSkel.IsValid()) return;
-							GSkel->RefreshBoneTransforms(nullptr);
-							if (!WeakGarmentSkel.IsValid()) return;
-							GSkel->UpdateComponentToWorld();
-							GSkel->FinalizeBoneTransform();
+							if (bScrubGarmentDirectly)
+							{
+								GSkel->SetPosition(AnimClipTimeSec, false);
+							}
+							if (bScrubGarmentDirectly || bGarmentHasOwnAnimBP || GSkel->GetPostProcessInstance() != nullptr)
+							{
+								GSkel->TickAnimation(StepDeltaSec, false);
+								if (!WeakGarmentSkel.IsValid()) return;
+								GSkel->RefreshBoneTransforms(nullptr);
+								if (!WeakGarmentSkel.IsValid()) return;
+								GSkel->UpdateComponentToWorld();
+								GSkel->FinalizeBoneTransform();
+							}
 						}
 						GSkel = WeakGarmentSkel.Get();
 						if (IsValid(GSkel) && !GSkel->bDisableClothSimulation && GSkel->GetClothingSimulationInteractor() != nullptr)

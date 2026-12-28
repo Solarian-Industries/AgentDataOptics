@@ -16,6 +16,7 @@
 
 class UAnimSequenceBase;
 class UObject;
+class USkeletalMeshComponent;
 
 namespace ADO_NS
 {
@@ -59,6 +60,9 @@ namespace ADO_NS
 
 		/** Per-panel square pixel resolution for the diagnostic strip PNG (default 384). */
 		int32 StripResolution = 384;
+
+		/** Optional external IKRetarget / CopyPoseFromMesh source driver USkeletalMeshComponent to scrub instead of overwriting Body's AnimationMode (auto-discovered via reflection when null). */
+		USkeletalMeshComponent* OptionalAnimationDriverComponent = nullptr;
 	};
 
 	struct FClothTemporalJitterReport
