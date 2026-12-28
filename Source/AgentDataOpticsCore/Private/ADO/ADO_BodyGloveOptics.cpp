@@ -1777,7 +1777,9 @@ namespace ADO_NS
 						}
 					}
 				}
-				if (SetterFn && SetterFn->ParmsSize > 0 && SetterFn->GetReturnProperty() == nullptr)
+				const FProperty* SetterRetProp = SetterFn ? SetterFn->GetReturnProperty() : nullptr;
+				const bool bSetterReturnSafePod = (SetterRetProp == nullptr || CastField<FBoolProperty>(SetterRetProp) != nullptr || CastField<FNumericProperty>(SetterRetProp) != nullptr);
+				if (SetterFn && SetterFn->ParmsSize > 0 && bSetterReturnSafePod)
 				{
 					TArray<uint8> Parms;
 					Parms.SetNumZeroed(SetterFn->ParmsSize);
@@ -1812,19 +1814,153 @@ namespace ADO_NS
 			OutHandle = FReflectedControlHandle();
 			if (!IsValid(OwnerActor) || ControlName.IsNone()) return false;
 			const FString CtrlStr = ControlName.ToString();
-			const FString SetterStr = FString::Printf(TEXT("Set%s"), *CtrlStr);
-			const FString GetterStr = FString::Printf(TEXT("Get%s"), *CtrlStr);
-			const FString IsGetterStr = FString::Printf(TEXT("Is%s"), *CtrlStr);
+			const bool bHasUEBoolPrefix = (CtrlStr.Len() >= 2 && CtrlStr[0] == TEXT('b') && FChar::IsUpper(CtrlStr[1]));
+			const FString BareCtrlStr = bHasUEBoolPrefix ? CtrlStr.Mid(1) : FString();
+			const FName PrefixedBoolName(*FString::Printf(TEXT("b%s"), *CtrlStr));
 
+			TArray<UActorComponent*> RegisteredComps;
 			for (UActorComponent* Comp : OwnerActor->GetComponents())
 			{
-				if (!IsValid(Comp) || !Comp->IsRegistered()) continue;
-				const FProperty* Prop = Comp->GetClass()->FindPropertyByName(ControlName);
-				if (!Prop)
+				if (IsValid(Comp) && Comp->IsRegistered())
 				{
-					Prop = Comp->GetClass()->FindPropertyByName(FName(*FString::Printf(TEXT("b%s"), *CtrlStr)));
+					RegisteredComps.Add(Comp);
 				}
-				if (Prop)
+			}
+
+			// Pass 1: Prefer Set<ControlName>(scalar/bool) UFunction FIRST (and Set<BareName>(bool) when ControlName
+			// carries UE's C++ b<Upper> bool prefix) so setter side effects (morph/deformer synchronization) are never
+			// bypassed by a raw UPROPERTY write. Permits void or trivially destructible POD scalar/bool return values,
+			// and requires a type-matched readable pre-audit state so exit restoration NEVER writes a bogus 0.0.
+			bool bSawNonBoolSetter = false;
+			auto TryBindSetter = [&](UActorComponent* Comp, const FString& StemStr, bool bRequireBoolOnly) -> bool
+			{
+				UFunction* Fn = Comp->FindFunction(FName(*FString::Printf(TEXT("Set%s"), *StemStr)));
+				if (!Fn || Fn->ParmsSize == 0) return false;
+				const FProperty* RetProp = Fn->GetReturnProperty();
+				if (RetProp && !CastField<FBoolProperty>(RetProp) && !CastField<FNumericProperty>(RetProp)) return false;
+
+				int32 InputParms = 0;
+				bool bAllParmsPlainPodScalar = true;
+				bool bHasOutParm = false;
+				bool bSetterTakesBool = false;
+				for (TFieldIterator<FProperty> It(Fn); It; ++It)
+				{
+					if (!It->HasAnyPropertyFlags(CPF_Parm)) continue; // Ignore Blueprint local variables (offsets >= ParmsSize!)
+					if (*It == RetProp) continue; // Plain-POD return value is safe in TArray<uint8> Parms
+					if (It->HasAnyPropertyFlags(CPF_OutParm | CPF_ReturnParm))
+					{
+						bHasOutParm = true;
+						continue;
+					}
+					++InputParms;
+					if (CastField<FBoolProperty>(*It))
+					{
+						bSetterTakesBool = true;
+					}
+					else if (!CastField<FNumericProperty>(*It))
+					{
+						bAllParmsPlainPodScalar = false;
+					}
+				}
+				if (InputParms != 1 || bHasOutParm || !bAllParmsPlainPodScalar) return false;
+				if (bRequireBoolOnly && !bSetterTakesBool) return false;
+				if (!bRequireBoolOnly && !bSetterTakesBool)
+				{
+					bSawNonBoolSetter = true;
+				}
+
+				auto TryReadGetter = [&](const FString& GetFnName, double& OutSavedVal) -> bool
+				{
+					UFunction* GetFn = Comp->FindFunction(FName(*GetFnName));
+					if (!GetFn || GetFn->ParmsSize == 0) return false;
+					const FProperty* GetRetProp = GetFn->GetReturnProperty();
+					if (!GetRetProp) return false;
+					const FBoolProperty* RetBP = CastField<FBoolProperty>(GetRetProp);
+					const FNumericProperty* RetNP = CastField<FNumericProperty>(GetRetProp);
+					if (bSetterTakesBool ? (RetBP == nullptr) : (RetNP == nullptr)) return false;
+					for (TFieldIterator<FProperty> It(GetFn); It; ++It)
+					{
+						if (!It->HasAnyPropertyFlags(CPF_Parm)) continue;
+						if (*It != GetRetProp) return false; // Must be strictly 0-input + 1 scalar return
+					}
+					TArray<uint8> RetParms;
+					RetParms.SetNumZeroed(GetFn->ParmsSize);
+					Comp->ProcessEvent(GetFn, RetParms.GetData());
+					if (RetBP)
+					{
+						OutSavedVal = RetBP->GetPropertyValue_InContainer(RetParms.GetData()) ? 1.0 : 0.0;
+						return true;
+					}
+					OutSavedVal = RetNP->IsFloatingPoint()
+						? RetNP->GetFloatingPointPropertyValue(GetRetProp->ContainerPtrToValuePtr<void>(RetParms.GetData()))
+						: static_cast<double>(RetNP->GetSignedIntPropertyValue(GetRetProp->ContainerPtrToValuePtr<void>(RetParms.GetData())));
+					return true;
+				};
+				auto TryReadBackingProp = [&](double& OutSavedVal) -> bool
+				{
+					if (const FProperty* ExactProp = Comp->GetClass()->FindPropertyByName(ControlName))
+					{
+						if (bSetterTakesBool)
+						{
+							if (const FBoolProperty* BP = CastField<FBoolProperty>(ExactProp))
+							{
+								OutSavedVal = BP->GetPropertyValue_InContainer(Comp) ? 1.0 : 0.0;
+								return true;
+							}
+						}
+						else if (const FNumericProperty* NP = CastField<FNumericProperty>(ExactProp))
+						{
+							OutSavedVal = NP->IsFloatingPoint()
+								? NP->GetFloatingPointPropertyValue(ExactProp->ContainerPtrToValuePtr<void>(Comp))
+								: static_cast<double>(NP->GetSignedIntPropertyValue(ExactProp->ContainerPtrToValuePtr<void>(Comp)));
+							return true;
+						}
+					}
+					if (bSetterTakesBool)
+					{
+						const FName BoolFallbackName = bRequireBoolOnly ? FName(*StemStr) : PrefixedBoolName;
+						if (const FBoolProperty* FallbackBP = CastField<FBoolProperty>(Comp->GetClass()->FindPropertyByName(BoolFallbackName)))
+						{
+							OutSavedVal = FallbackBP->GetPropertyValue_InContainer(Comp) ? 1.0 : 0.0;
+							return true;
+						}
+					}
+					return false;
+				};
+
+				const FString GetterStr = FString::Printf(TEXT("Get%s"), *StemStr);
+				const FString IsGetterStr = FString::Printf(TEXT("Is%s"), *StemStr);
+				double ReadVal = 0.0;
+				if (TryReadGetter(GetterStr, ReadVal) ||
+					TryReadGetter(IsGetterStr, ReadVal) ||
+					TryReadBackingProp(ReadVal))
+				{
+					OutHandle.TargetComp = Comp;
+					OutHandle.SetterFn = Fn;
+					OutHandle.bIsBool = bSetterTakesBool;
+					OutHandle.SavedValue = ReadVal;
+					OutHandle.bValid = true;
+					return true;
+				}
+				return false;
+			};
+
+			for (UActorComponent* Comp : RegisteredComps)
+			{
+				if (TryBindSetter(Comp, CtrlStr, /*bRequireBoolOnly=*/false))
+				{
+					return true;
+				}
+				if (bHasUEBoolPrefix && TryBindSetter(Comp, BareCtrlStr, /*bRequireBoolOnly=*/true))
+				{
+					return true;
+				}
+			}
+
+			// Pass 2: Exact property lookup (ControlName) when no restorable Set<ControlName> UFunction exists.
+			for (UActorComponent* Comp : RegisteredComps)
+			{
+				if (const FProperty* Prop = Comp->GetClass()->FindPropertyByName(ControlName))
 				{
 					if (const FBoolProperty* BP = CastField<FBoolProperty>(Prop))
 					{
@@ -1846,71 +1982,22 @@ namespace ADO_NS
 						return true;
 					}
 				}
-				if (UFunction* Fn = Comp->FindFunction(FName(*SetterStr)))
+			}
+
+			// Pass 3: Python-style stripped-'b' fallback — strictly FBoolProperty ONLY (never shadows setters,
+			// never probes bb* on already-b-prefixed names, and skipped when a numeric Set<Name> already existed).
+			if (!bSawNonBoolSetter && !bHasUEBoolPrefix)
+			{
+				for (UActorComponent* Comp : RegisteredComps)
 				{
-					if (Fn->GetReturnProperty() != nullptr || Fn->ParmsSize == 0) continue;
-					int32 InputParms = 0;
-					bool bAllParmsPlainPodScalar = true;
-					bool bHasOutParm = false;
-					for (TFieldIterator<FProperty> It(Fn); It; ++It)
+					if (const FBoolProperty* PrefixedBP = CastField<FBoolProperty>(Comp->GetClass()->FindPropertyByName(PrefixedBoolName)))
 					{
-						if (!It->HasAnyPropertyFlags(CPF_Parm)) continue; // Ignore Blueprint local variables (offsets >= ParmsSize!)
-						if (It->HasAnyPropertyFlags(CPF_OutParm | CPF_ReturnParm))
-						{
-							bHasOutParm = true;
-							continue;
-						}
-						++InputParms;
-						if (!CastField<FBoolProperty>(*It) && !CastField<FNumericProperty>(*It))
-						{
-							bAllParmsPlainPodScalar = false;
-						}
-					}
-					if (InputParms == 1 && !bHasOutParm && bAllParmsPlainPodScalar)
-					{
-						// Require a readable zero-arg Get<Name> / Is<Name> getter so exit restoration NEVER overwrites
-						// an unknown pre-audit value with a hardcoded 0.0!
-						auto TryReadGetter = [&](const FString& GetFnName, double& OutSavedVal, bool& OutIsBool) -> bool
-						{
-							UFunction* GetFn = Comp->FindFunction(FName(*GetFnName));
-							if (!GetFn || GetFn->ParmsSize == 0) return false;
-							const FProperty* RetProp = GetFn->GetReturnProperty();
-							if (!RetProp || (!CastField<FBoolProperty>(RetProp) && !CastField<FNumericProperty>(RetProp))) return false;
-							for (TFieldIterator<FProperty> It(GetFn); It; ++It)
-							{
-								if (!It->HasAnyPropertyFlags(CPF_Parm)) continue;
-								if (*It != RetProp) return false; // Must be strictly 0-input + 1 scalar return
-							}
-							TArray<uint8> RetParms;
-							RetParms.SetNumZeroed(GetFn->ParmsSize);
-							Comp->ProcessEvent(GetFn, RetParms.GetData());
-							if (const FBoolProperty* BP = CastField<FBoolProperty>(RetProp))
-							{
-								OutIsBool = true;
-								OutSavedVal = BP->GetPropertyValue_InContainer(RetParms.GetData()) ? 1.0 : 0.0;
-								return true;
-							}
-							if (const FNumericProperty* NP = CastField<FNumericProperty>(RetProp))
-							{
-								OutIsBool = false;
-								OutSavedVal = NP->IsFloatingPoint()
-									? NP->GetFloatingPointPropertyValue(RetProp->ContainerPtrToValuePtr<void>(RetParms.GetData()))
-									: static_cast<double>(NP->GetSignedIntPropertyValue(RetProp->ContainerPtrToValuePtr<void>(RetParms.GetData())));
-								return true;
-							}
-							return false;
-						};
-						double ReadVal = 0.0;
-						bool bReadBool = false;
-						if (TryReadGetter(GetterStr, ReadVal, bReadBool) || TryReadGetter(IsGetterStr, ReadVal, bReadBool))
-						{
-							OutHandle.TargetComp = Comp;
-							OutHandle.SetterFn = Fn;
-							OutHandle.bIsBool = bReadBool;
-							OutHandle.SavedValue = ReadVal;
-							OutHandle.bValid = true;
-							return true;
-						}
+						OutHandle.TargetComp = Comp;
+						OutHandle.Prop = PrefixedBP;
+						OutHandle.bIsBool = true;
+						OutHandle.SavedValue = PrefixedBP->GetPropertyValue_InContainer(Comp) ? 1.0 : 0.0;
+						OutHandle.bValid = true;
+						return true;
 					}
 				}
 			}
