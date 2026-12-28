@@ -9,6 +9,7 @@
 
 #include "CoreMinimal.h"
 #include "ADO/ADO_Config.h"
+#include "ADO/ADO_Types.h"
 
 #ifndef ADO_WITH_BARE_SKIN_OPTICS
 	#define ADO_WITH_BARE_SKIN_OPTICS 1
@@ -98,7 +99,9 @@ namespace ADO_NS
 		FString WorstStuccoSubZoneLabel;
 
 		TArray<FBareSkinZoneMetric> ZoneMetrics;
+		TArray<FOpticsVertexOffender> TopOffenders;
 		FString DiagnosticStripPngPath;
+		FString SummaryJson;
 		FString SummaryLog;
 	};
 

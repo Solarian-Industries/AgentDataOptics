@@ -4,6 +4,7 @@
 
 #if ADO_WITH_BARE_SKIN_OPTICS
 
+#include "ADO/ADO_OpticsShared.h"
 #include "ADO/ADO_PngStrip.h"
 #include "ADO/ADO_RhiGuards.h"
 
@@ -962,32 +963,21 @@ namespace ADO_NS
 			SmoothGeoPtrs.Add(&SmoothGeoStorage[m]);
 		}
 
-		// Derive skeleton-aware anatomical axes (UpAxis, RightAxis, FwdAxis)
-		FVector UpAxis(0.0, 0.0, 1.0);
-		FVector LeftAxis(1.0, 0.0, 0.0);
-		FVector FwdAxis(0.0, 1.0, 0.0);
+		// Derive pose- & rig-invariant anatomical frame (UpAxis, LeftAxis, FwdAxis) with RefPose forward-polarity verification
+		FIntrinsicCharacterFrame CharFrame;
+		CharFrame.Origin = SkinComps[0]->GetComponentLocation();
+		CharFrame.UpAxis = FVector::UpVector;
+		CharFrame.LeftAxis = FVector::ForwardVector;
+		CharFrame.FwdAxis = FVector::RightVector;
 		FHumanoidSkeletonLandmarks LM;
 		if (PrimarySkinned)
 		{
+			CharFrame = DeriveIntrinsicCharacterFrame(PrimarySkinned, /*bAllowRefPoseFallback=*/true);
 			ResolveHumanoidSkeletonLandmarks(PrimarySkinned, LM, /*bAllowRefPoseFallback=*/true);
-			if (LM.bHasPelvis && (LM.bHasNeck || LM.bHasSpineTop))
-			{
-				const FVector Top = LM.bHasNeck ? LM.NeckLoc : LM.SpineTopLoc;
-				const FVector CandUp = (Top - LM.PelvisLoc).GetSafeNormal();
-				if (!CandUp.IsNearlyZero()) UpAxis = CandUp;
-			}
-			if (LM.bHasClavicles || LM.bHasUpperArms)
-			{
-				const FVector RawLeft = LM.bHasClavicles ? (LM.ClavicleLLoc - LM.ClavicleRLoc) : (LM.UpperArmLLoc - LM.UpperArmRLoc);
-				const FVector OrthoLeft = (RawLeft - UpAxis * FVector::DotProduct(RawLeft, UpAxis)).GetSafeNormal();
-				if (!OrthoLeft.IsNearlyZero())
-				{
-					LeftAxis = OrthoLeft;
-					const FVector CandFwd = FVector::CrossProduct(UpAxis, LeftAxis).GetSafeNormal();
-					if (!CandFwd.IsNearlyZero()) FwdAxis = CandFwd;
-				}
-			}
 		}
+		FVector UpAxis = CharFrame.UpAxis;
+		FVector LeftAxis = CharFrame.LeftAxis;
+		FVector FwdAxis = CharFrame.FwdAxis;
 
 		// Compute full mesh bounds along anatomical axes
 		double MinZ = 1.0e18, MaxZ = -1.0e18;
@@ -1019,7 +1009,7 @@ namespace ADO_NS
 		const FVector MeshCenter = CentroidAccum / static_cast<double>(TotalValidV);
 
 		// When no skeleton landmarks existed, choose LeftAxis / FwdAxis from principal lateral vs anteroposterior extent
-		if (!LM.bHasClavicles && !LM.bHasUpperArms)
+		if (!CharFrame.bDerivedFromSkeleton)
 		{
 			const FVector BaseTransformFwd = SkinComps[0]->GetComponentTransform().GetUnitAxis(EAxis::Y);
 			const FVector BaseTransformLeft = SkinComps[0]->GetComponentTransform().GetUnitAxis(EAxis::X);
@@ -1060,19 +1050,61 @@ namespace ADO_NS
 			}
 		}
 
+		CharFrame.UpAxis = UpAxis;
+		CharFrame.LeftAxis = LeftAxis;
+		CharFrame.FwdAxis = FwdAxis;
+
+		FAnatomicalBustRegion BustRegion;
+		if (PrimarySkinned && RawMeshes.Num() > 0 && ValidGeomComps.Num() == RawMeshes.Num())
+		{
+			const FActualGpuMeshReadbackData* BodyGeomForBust = nullptr;
+			const FActualGpuMeshReadbackData* FaceGeomForBust = nullptr;
+			for (int32 vi = 0; vi < ValidGeomComps.Num(); ++vi)
+			{
+				if (ValidGeomComps[vi] == PrimarySkinned)
+				{
+					BodyGeomForBust = RawMeshes[vi];
+				}
+				else if (!FaceGeomForBust && IsValid(ValidGeomComps[vi]))
+				{
+					const FString Low = ValidGeomComps[vi]->GetName().ToLower();
+					if (Low.Contains(TEXT("face")) || Low.Contains(TEXT("head")))
+					{
+						FaceGeomForBust = RawMeshes[vi];
+					}
+				}
+			}
+			if (!BodyGeomForBust)
+			{
+				BodyGeomForBust = RawMeshes[0];
+			}
+			if (BodyGeomForBust)
+			{
+				ResolveAnatomicalBustRegion(PrimarySkinned, *BodyGeomForBust, FaceGeomForBust, CharFrame, BustRegion);
+			}
+		}
+
 		const double FullHeightCm = MaxZ - MinZ;
+		// Smooth non-cliff fallback for non-skeleton / cropped static meshes
+		const double FullBodyAlpha = FMath::SmoothStep(70.0, 125.0, FullHeightCm);
+		const double FallbackPelvisZ = MinZ + FMath::Lerp(0.34, 0.52, FullBodyAlpha) * FullHeightCm;
+		const double FallbackNeckZ = MinZ + FMath::Lerp(0.90, 0.84, FullBodyAlpha) * FullHeightCm;
+		const double OriginUp = FVector::DotProduct(CharFrame.Origin, UpAxis);
+
 		const double PelvisZ = LM.bHasPelvis
 			? FVector::DotProduct(LM.PelvisLoc, UpAxis)
-			: ((FullHeightCm > 95.0) ? (MinZ + 0.52 * FullHeightCm) : (MinZ + 0.34 * FullHeightCm));
+			: ((BustRegion.bValid && BustRegion.bDerivedFromSkeleton) ? (OriginUp + BustRegion.PelvisUp) : FallbackPelvisZ);
 		const double NeckZ = (LM.bHasNeck || LM.bHasSpineTop)
 			? FVector::DotProduct(LM.bHasNeck ? LM.NeckLoc : LM.SpineTopLoc, UpAxis)
-			: ((FullHeightCm > 95.0) ? (MinZ + 0.84 * FullHeightCm) : (MinZ + 0.90 * FullHeightCm));
+			: ((BustRegion.bValid && BustRegion.bDerivedFromSkeleton) ? (OriginUp + BustRegion.ClavicleUp + 3.0) : FallbackNeckZ);
 
 		const double TorsoLen = FMath::Max(14.0, NeckZ - PelvisZ);
 		const double ThighLowZ = FMath::Max(MinZ, PelvisZ - 0.82 * TorsoLen);
 		const double BriefLegZ = PelvisZ - 0.22 * TorsoLen;
 		const double WaistbandZ = PelvisZ + 0.16 * TorsoLen;
-		const double UnderbustZ = PelvisZ + 0.46 * TorsoLen;
+		const double UnderbustZ = (BustRegion.bValid && BustRegion.bDerivedFromSkeleton)
+			? (OriginUp + BustRegion.UnderbustUp)
+			: (PelvisZ + 0.46 * TorsoLen);
 		const double ChestHighZ = FMath::Min(MaxZ, NeckZ + 0.04 * TorsoLen);
 
 		// Measure trunk half-width around waist/pelvis [BriefLegZ .. UnderbustZ] to exclude lowered arms/hands
@@ -1767,6 +1799,86 @@ namespace ADO_NS
 		}
 
 		Report.bPassed = (Report.FailureCodes.Num() == 0);
+
+		{
+			if (bHasFallbackMat)
+			{
+				FOpticsVertexOffender Off;
+				Off.IssueType = TEXT("WORLD_GRID_FALLBACK_MATERIAL");
+				Off.RegionName = TEXT("SkinMaterial");
+				Off.LocationCm = RoiCenter;
+				Off.SeverityMm = 100.0f;
+				Off.Detail = TEXT("Skin component renders WorldGrid/fallback checkerboard material.");
+				Report.TopOffenders.Add(MoveTemp(Off));
+			}
+			for (const FString& Param : Report.ActiveUnderwearOrBodyHiderParams)
+			{
+				FOpticsVertexOffender Off;
+				Off.IssueType = TEXT("SKIN_ACTIVE_UNDERWEAR_MASK_OR_BODY_HIDER");
+				Off.RegionName = TEXT("MaterialParam");
+				Off.LocationCm = RoiCenter;
+				Off.SeverityMm = 50.0f;
+				Off.Detail = FString::Printf(TEXT("Active underwear/body-hider parameter: %s"), *Param);
+				Report.TopOffenders.Add(MoveTemp(Off));
+			}
+			if (Report.FailureCodes.Contains(TEXT("SKIN_BAKED_GREY_UNDERWEAR_ALBEDO")))
+			{
+				FOpticsVertexOffender Off;
+				Off.IssueType = TEXT("SKIN_BAKED_GREY_UNDERWEAR_ALBEDO");
+				Off.RegionName = TEXT("PelvisGroinGlutes");
+				Off.LocationCm = MeshCenter + UpAxis * (PelvisZ - FVector::DotProduct(MeshCenter, UpAxis));
+				Off.SeverityMm = FMath::Max((1.0f - Report.PelvisToSkinChromaRatio) * 100.0f, Report.PelvisToSkinAlbedoDelta * 100.0f);
+				Off.SecondaryMetricMm = Report.PelvisToSkinAlbedoDelta;
+				Off.Detail = FString::Printf(TEXT("Pelvis chroma ratio=%.2f (delta=%.3f vs bare skin)."), Report.PelvisToSkinChromaRatio, Report.PelvisToSkinAlbedoDelta);
+				Report.TopOffenders.Add(MoveTemp(Off));
+			}
+			if (Report.FailureCodes.Contains(TEXT("SKIN_BAKED_GARMENT_NORMAL_OR_ROUGHNESS_IMPRESSION")))
+			{
+				FOpticsVertexOffender Off;
+				Off.IssueType = TEXT("SKIN_BAKED_GARMENT_NORMAL_OR_ROUGHNESS_IMPRESSION");
+				Off.RegionName = Report.WorstGarmentImpressionHorizon.IsEmpty() ? TEXT("GarmentHorizon") : Report.WorstGarmentImpressionHorizon;
+				Off.LocationCm = RoiCenter;
+				Off.SeverityMm = FMath::Max(Report.MaxGarmentHorizonNormalStepDeg, Report.MaxGarmentHorizonRoughnessStep * 100.0f);
+				Off.SecondaryMetricMm = Report.MaxGarmentHorizonRoughnessStep;
+				Off.Detail = FString::Printf(TEXT("Baked garment seam on %s: normStep=%.1f deg, roughStep=%.2f."),
+					*Off.RegionName, Report.MaxGarmentHorizonNormalStepDeg, Report.MaxGarmentHorizonRoughnessStep);
+				Report.TopOffenders.Add(MoveTemp(Off));
+			}
+			if (Report.FailureCodes.Contains(TEXT("SKIN_LOCALIZED_NORMAL_STUCCO_HOTSPOT")))
+			{
+				FOpticsVertexOffender Off;
+				Off.IssueType = TEXT("SKIN_LOCALIZED_NORMAL_STUCCO_HOTSPOT");
+				Off.RegionName = Report.WorstStuccoSubZoneLabel.IsEmpty() ? TEXT("SubPatch") : Report.WorstStuccoSubZoneLabel;
+				Off.LocationCm = RoiCenter;
+				Off.SeverityMm = Report.MaxSubZoneNormalStuccoDeg;
+				Off.SecondaryMetricMm = Report.MedianSubZoneNormalRoughnessDeg;
+				Off.Detail = FString::Printf(TEXT("Localized normal stucco hotspot %.1f deg (median %.1f deg) at %s."),
+					Report.MaxSubZoneNormalStuccoDeg, Report.MedianSubZoneNormalRoughnessDeg, *Off.RegionName);
+				Report.TopOffenders.Add(MoveTemp(Off));
+			}
+			FinalizeTopOpticsOffenders(Report.TopOffenders, 16);
+			const FOpticsJsonMetric Metrics[] = {
+				FOpticsJsonMetric::Str(TEXT("targetName"), Report.TargetName),
+				FOpticsJsonMetric::Bool(TEXT("usedHardwareRhi"), Report.bUsedHardwareRhi),
+				FOpticsJsonMetric::Number(TEXT("inspectedSkinComponentCount"), Report.InspectedSkinComponentCount),
+				FOpticsJsonMetric::Number(TEXT("referenceSkinChroma"), Report.ReferenceSkinChroma),
+				FOpticsJsonMetric::Number(TEXT("pelvisZoneChroma"), Report.PelvisZoneChroma),
+				FOpticsJsonMetric::Number(TEXT("pelvisToSkinChromaRatio"), Report.PelvisToSkinChromaRatio),
+				FOpticsJsonMetric::Number(TEXT("pelvisToSkinAlbedoDelta"), Report.PelvisToSkinAlbedoDelta),
+				FOpticsJsonMetric::Number(TEXT("maxGarmentHorizonNormalStepDeg"), Report.MaxGarmentHorizonNormalStepDeg),
+				FOpticsJsonMetric::Number(TEXT("maxGarmentHorizonRoughnessStep"), Report.MaxGarmentHorizonRoughnessStep),
+				FOpticsJsonMetric::Number(TEXT("maxSubZoneNormalStuccoDeg"), Report.MaxSubZoneNormalStuccoDeg),
+				FOpticsJsonMetric::Number(TEXT("activeUnderwearParamCount"), Report.ActiveUnderwearOrBodyHiderParams.Num())
+			};
+			Report.SummaryJson = BuildOpticsSummaryJson(
+				TEXT("AuditCharacterBareSkinAndTexturePurity"),
+				Report.bPassed,
+				Report.FailureCode,
+				Report.FailureCodes,
+				Metrics,
+				Report.TopOffenders,
+				16);
+		}
 
 		if (!Config.OptionalDiagnosticStripPngPath.IsEmpty())
 		{

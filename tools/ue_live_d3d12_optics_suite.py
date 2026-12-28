@@ -1376,6 +1376,88 @@ def run_suite() -> None:
                 f"ep({ep_detail}) prot(hw={prot_rigid.used_hardware_rhi} passed={prot_rigid.passed} code={prot_rigid.failure_code} json={prot_json_ok} roiSane={prot_roi_sane} stat={prot_rigid.body_static_apex_prominence_mm:.1f}mm minClr={prot_rigid.state_b_min_clearance_mm:.1f}mm) groomNull={groom_grav_null.failure_code} surface={w6_surface_ok}",
             )
 
+        # 24. Wave 7B Live GPU Calibration: Purely BLEND_Translucent MeshFourAngle & ContourSymmetry Depth-Proxy + Tier-1 SummaryJson/TopOffenders Surface
+        trans_sphere = _spawn_static_mesh(
+            actor_sub,
+            "/Engine/BasicShapes/Sphere.Sphere",
+            base + unreal.Vector(0.0, 2200.0, 120.0),
+            unreal.Vector(1.0, 1.0, 1.0),
+            "ADO_Wave7B_TranslucentSphere",
+        )
+        spawned.append(trans_sphere)
+        trans_mat = unreal.new_object(unreal.Material)
+        trans_mat.set_editor_property("blend_mode", unreal.BlendMode.BLEND_TRANSLUCENT)
+        trans_mat.set_editor_property("two_sided", True)
+        t_col = unreal.MaterialEditingLibrary.create_material_expression(trans_mat, unreal.MaterialExpressionConstant3Vector, -250, 0)
+        t_col.set_editor_property("constant", unreal.LinearColor(0.30, 0.45, 0.60, 1.0))
+        unreal.MaterialEditingLibrary.connect_material_property(t_col, "", unreal.MaterialProperty.MP_BASE_COLOR)
+        t_op = unreal.MaterialEditingLibrary.create_material_expression(trans_mat, unreal.MaterialExpressionConstant, -250, 120)
+        t_op.set_editor_property("r", 0.55)
+        unreal.MaterialEditingLibrary.connect_material_property(t_op, "", unreal.MaterialProperty.MP_OPACITY)
+        unreal.MaterialEditingLibrary.recompile_material(trans_mat)
+        trans_sphere.static_mesh_component.set_material(0, trans_mat)
+
+        w7b_four_dir = out_dir / "24_wave7b_translucent_four_angle"
+        w7b_four = ado.run_mesh_four_angle_data_optics(
+            trans_sphere.static_mesh_component,
+            base + unreal.Vector(0.0, 2200.0, 120.0),
+            unreal.Vector(0.0, 1.0, 0.0),
+            50.0,
+            w7b_four_dir.as_posix(),
+            "sheer_sphere",
+            32.0,
+            None,
+            256,
+        )
+        w7b_four_paths = [
+            Path(w7b_four.front_strip_png_path),
+            Path(w7b_four.side_strip_png_path),
+            Path(w7b_four.overhead_strip_png_path),
+            Path(w7b_four.under_view_strip_png_path),
+        ]
+        for fp in w7b_four_paths:
+            if _png_ok(fp):
+                generated_pngs.append(str(fp))
+        w7b_min_fg_px = min((st.gbuffer_target_foreground_pixel_count for st in w7b_four.view_stamps), default=0)
+        w7b_trans_rough_clean = all((st.gbuffer_roughness_mean < 0.0 for st in w7b_four.view_stamps))
+
+        p_w7b_contour = out_dir / "24b_wave7b_translucent_contour.png"
+        w7b_contour = ado.run_contour_and_symmetry_data_optics(trans_sphere, 256, p_w7b_contour.as_posix(), "", 256)
+        if _png_ok(p_w7b_contour):
+            generated_pngs.append(str(p_w7b_contour))
+
+        w7b_json_ok = False
+        try:
+            j_four = json.loads(w7b_four.summary_json)
+            j_mesh = json.loads(mstamp.summary_json)
+            j_cont = json.loads(w7b_contour.summary_json)
+            w7b_json_ok = (
+                j_four.get("lensName") == "RunMeshFourAngleDataOptics"
+                and j_mesh.get("lensName") == "RunMeshDataOptics"
+                and j_cont.get("lensName") == "RunContourAndSymmetryDataOptics"
+                and hasattr(w7b_four, "top_offenders")
+                and hasattr(mstamp, "top_offenders")
+                and hasattr(w7b_contour, "top_offenders")
+            )
+        except Exception:
+            w7b_json_ok = False
+
+        record(
+            "24_wave7b_translucent_depth_proxy_and_summary_json_live_gpu",
+            bool(w7b_four.used_hardware_rhi)
+            and w7b_four.evaluated_view_count == 4
+            and w7b_four.failure_code != "MESH_EMPTY_OR_NOT_VISIBLE"
+            and w7b_min_fg_px > 100
+            and w7b_trans_rough_clean
+            and all(_png_ok(fp) for fp in w7b_four_paths)
+            and bool(w7b_contour.used_hardware_rhi)
+            and w7b_contour.total_height_cm > 50.0
+            and w7b_contour.surface3d_mirror_asymmetry_p95_mm < 5.0
+            and _png_ok(p_w7b_contour)
+            and w7b_json_ok,
+            f"four(hw={w7b_four.used_hardware_rhi} views={w7b_four.evaluated_view_count} code={w7b_four.failure_code} minFgPx={w7b_min_fg_px} roughSentinel={w7b_trans_rough_clean}) contour(hw={w7b_contour.used_hardware_rhi} h={w7b_contour.total_height_cm:.1f}cm asym3D={w7b_contour.surface3d_mirror_asymmetry_p95_mm:.2f}mm) json={w7b_json_ok}",
+        )
+
     except Exception as exc:
         record("unhandled_exception", False, f"{type(exc).__name__}: {exc}\n{traceback.format_exc()}")
     finally:

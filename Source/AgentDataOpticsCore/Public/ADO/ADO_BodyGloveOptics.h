@@ -104,7 +104,9 @@ namespace ADO_NS
 		/** Radial drift (mm) between unlit BaseColor pigment border ring and 3D sulcus curvature ring (-1 when no pigment contrast ring exists). */
 		float PigmentToSulcusDriftMm = -1.0f;
 
+		TArray<FOpticsVertexOffender> TopOffenders;
 		FString DiagnosticStripPngPath;
+		FString SummaryJson;
 		FString SummaryLog;
 	};
 

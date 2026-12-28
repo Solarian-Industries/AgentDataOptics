@@ -11,11 +11,15 @@
 #include "Components/PrimitiveComponent.h"
 #include "Components/SceneComponent.h"
 #include "Components/SkeletalMeshComponent.h"
+#include "Dom/JsonObject.h"
+#include "Dom/JsonValue.h"
 #include "Engine/SkeletalMesh.h"
 #include "Engine/SkinnedAsset.h"
 #include "Engine/World.h"
 #include "GameFramework/Actor.h"
 #include "Materials/MaterialInterface.h"
+#include "Serialization/JsonSerializer.h"
+#include "Serialization/JsonWriter.h"
 #include "UObject/Package.h"
 #include "UObject/UnrealType.h"
 
@@ -887,7 +891,8 @@ namespace ADO_NS
 		int32 Res,
 		float MaxValidDepth,
 		bool bPreserveExistingHdr,
-		TBitArray<>* OutFilledTranslucentMask)
+		TBitArray<>* OutFilledTranslucentMask,
+		float CloserDepthBiasCm)
 	{
 		if (TranslucentGeoms.Num() == 0 || Res <= 0) return false;
 		const int32 TotalPx = Res * Res;
@@ -919,7 +924,8 @@ namespace ADO_NS
 			if (!FMath::IsFinite(SwD) || SwD <= 0.5f || SwD >= MaxValidDepth) continue;
 			const float GpuD = InOutComposite.DepthPixels[i].R;
 			const bool bGpuIsBackground = (!FMath::IsFinite(GpuD) || GpuD <= 0.5f || GpuD >= MaxValidDepth);
-			if (bGpuIsBackground || SwD < GpuD)
+			const bool bSwStrictlyCloser = (CloserDepthBiasCm >= 0.0f) && ((SwD + CloserDepthBiasCm) < GpuD);
+			if (bGpuIsBackground || bSwStrictlyCloser)
 			{
 				InOutComposite.DepthPixels[i].R = SwD;
 				if (bHasNorm)
@@ -2531,5 +2537,143 @@ namespace ADO_NS
 		OutRegion.BustApexCapRadiusCm = FMath::Clamp((OutRegion.BustBandMaxUp - OutRegion.UnderbustUp) * 0.28, 1.8, 4.5);
 		OutRegion.bValid = true;
 		return true;
+	}
+
+	// -------------------------------------------------------------------------
+	// 5. Structured Offender Sorting & Machine-Readable SummaryJson Serialization
+	// -------------------------------------------------------------------------
+
+	void PushBoundedOpticsOffender(
+		TArray<FOpticsVertexOffender>& InOutOffenders,
+		FOpticsVertexOffender&& Candidate,
+		int32 MaxBuffer)
+	{
+		const int32 SafeMax = FMath::Clamp(MaxBuffer, 1, 256);
+		if (InOutOffenders.Num() < SafeMax)
+		{
+			InOutOffenders.Add(MoveTemp(Candidate));
+			return;
+		}
+		const float CandAbs = FMath::IsFinite(Candidate.SeverityMm) ? FMath::Abs(Candidate.SeverityMm) : 0.0f;
+		int32 MinIdx = INDEX_NONE;
+		float MinAbs = CandAbs;
+		for (int32 i = 0; i < InOutOffenders.Num(); ++i)
+		{
+			const float CurAbs = FMath::IsFinite(InOutOffenders[i].SeverityMm) ? FMath::Abs(InOutOffenders[i].SeverityMm) : 0.0f;
+			if (CurAbs < MinAbs)
+			{
+				MinAbs = CurAbs;
+				MinIdx = i;
+			}
+		}
+		if (MinIdx != INDEX_NONE)
+		{
+			InOutOffenders[MinIdx] = MoveTemp(Candidate);
+		}
+	}
+
+	void FinalizeTopOpticsOffenders(
+		TArray<FOpticsVertexOffender>& InOutOffenders,
+		int32 MaxKeep)
+	{
+		const int32 SafeKeep = FMath::Clamp(MaxKeep, 0, 128);
+		InOutOffenders.Sort([](const FOpticsVertexOffender& A, const FOpticsVertexOffender& B)
+		{
+			const double AbsA = FMath::IsFinite(A.SeverityMm) ? FMath::Abs(static_cast<double>(A.SeverityMm)) : 0.0;
+			const double AbsB = FMath::IsFinite(B.SeverityMm) ? FMath::Abs(static_cast<double>(B.SeverityMm)) : 0.0;
+			// Quantized 0.1 um integer bucket enforces strict weak ordering (transitive, no epsilon cycles).
+			const int64 QA = FMath::RoundToInt64(FMath::Min(AbsA, 1.0e12) * 10000.0);
+			const int64 QB = FMath::RoundToInt64(FMath::Min(AbsB, 1.0e12) * 10000.0);
+			if (QA != QB)
+			{
+				return QA > QB;
+			}
+			if (A.VertexIndex != B.VertexIndex)
+			{
+				return A.VertexIndex < B.VertexIndex;
+			}
+			if (A.FrameIndex != B.FrameIndex)
+			{
+				return A.FrameIndex < B.FrameIndex;
+			}
+			return A.IssueType < B.IssueType;
+		});
+		if (InOutOffenders.Num() > SafeKeep)
+		{
+			InOutOffenders.SetNum(SafeKeep);
+		}
+	}
+
+	FString BuildOpticsSummaryJson(
+		const TCHAR* LensName,
+		bool bPassed,
+		const FString& FailureCode,
+		const TArray<FString>& FailureCodes,
+		TArrayView<const FOpticsJsonMetric> Metrics,
+		TArrayView<const FOpticsVertexOffender> TopOffenders,
+		int32 MaxOffenders)
+	{
+		auto SafeNum = [](double V) -> double { return FMath::IsFinite(V) ? V : 0.0; };
+
+		TSharedRef<FJsonObject> Root = MakeShared<FJsonObject>();
+		Root->SetStringField(TEXT("lensName"), LensName ? LensName : TEXT(""));
+		Root->SetBoolField(TEXT("passed"), bPassed);
+		Root->SetStringField(TEXT("failureCode"), FailureCode.IsEmpty() ? TEXT("NONE") : FailureCode);
+
+		TArray<TSharedPtr<FJsonValue>> CodesArr;
+		CodesArr.Reserve(FailureCodes.Num());
+		for (const FString& Code : FailureCodes)
+		{
+			CodesArr.Add(MakeShared<FJsonValueString>(Code));
+		}
+		Root->SetArrayField(TEXT("failureCodes"), CodesArr);
+
+		for (const FOpticsJsonMetric& M : Metrics)
+		{
+			if (M.Key.IsEmpty()) continue;
+			if (M.ValueKind == 0)
+			{
+				Root->SetNumberField(M.Key, SafeNum(M.NumberValue));
+			}
+			else if (M.ValueKind == 1)
+			{
+				Root->SetStringField(M.Key, M.StringValue);
+			}
+			else
+			{
+				Root->SetBoolField(M.Key, M.bBoolValue);
+			}
+		}
+
+		const int32 EmitCount = FMath::Min(TopOffenders.Num(), FMath::Clamp(MaxOffenders, 0, 128));
+		TArray<TSharedPtr<FJsonValue>> OffArr;
+		OffArr.Reserve(EmitCount);
+		for (int32 i = 0; i < EmitCount; ++i)
+		{
+			const FOpticsVertexOffender& Off = TopOffenders[i];
+			TSharedRef<FJsonObject> O = MakeShared<FJsonObject>();
+			O->SetNumberField(TEXT("vertexIndex"), Off.VertexIndex);
+			O->SetNumberField(TEXT("frameIndex"), Off.FrameIndex);
+			O->SetStringField(TEXT("issueType"), Off.IssueType);
+			O->SetStringField(TEXT("regionName"), Off.RegionName);
+			O->SetStringField(TEXT("boneName"), Off.BoneName);
+			TArray<TSharedPtr<FJsonValue>> LocArr;
+			LocArr.Add(MakeShared<FJsonValueNumber>(SafeNum(Off.LocationCm.X)));
+			LocArr.Add(MakeShared<FJsonValueNumber>(SafeNum(Off.LocationCm.Y)));
+			LocArr.Add(MakeShared<FJsonValueNumber>(SafeNum(Off.LocationCm.Z)));
+			O->SetArrayField(TEXT("locationCm"), LocArr);
+			O->SetNumberField(TEXT("severityMm"), SafeNum(Off.SeverityMm));
+			O->SetNumberField(TEXT("secondaryMetricMm"), SafeNum(Off.SecondaryMetricMm));
+			O->SetBoolField(TEXT("isBurialRescue"), Off.bIsBurialRescue);
+			O->SetStringField(TEXT("detail"), Off.Detail);
+			OffArr.Add(MakeShared<FJsonValueObject>(O));
+		}
+		Root->SetArrayField(TEXT("topOffenders"), OffArr);
+
+		FString OutJson;
+		TSharedRef<TJsonWriter<TCHAR, TCondensedJsonPrintPolicy<TCHAR>>> Writer =
+			TJsonWriterFactory<TCHAR, TCondensedJsonPrintPolicy<TCHAR>>::Create(&OutJson);
+		FJsonSerializer::Serialize(Root, Writer);
+		return OutJson;
 	}
 }

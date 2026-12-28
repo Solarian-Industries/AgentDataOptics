@@ -1269,9 +1269,42 @@ namespace ADO_NS
 								const FVector FinalN = BestNormalSum.GetSafeNormal();
 								if (!FinalN.IsNearlyZero())
 								{
-									const float SignedMm = static_cast<float>(FVector::DotProduct(GP - BestQ, FinalN) * 10.0);
+									float SignedMm = static_cast<float>(FVector::DotProduct(GP - BestQ, FinalN) * 10.0);
 									if (FMath::IsFinite(SignedMm))
 									{
+										// Confirm interior penetration via 1D signed ray winding so points outside thin shells
+										// or opposing cleavage/axilla/ear crevices never false-fire from a single tangent plane dot test.
+										if (SignedMm < -0.5f && LocalBodyTris.Num() >= 4 && VisitedTris.Num() > 0)
+										{
+											TArray<int32, TInlineAllocator<64>> CandTris;
+											CandTris.Reserve(VisitedTris.Num());
+											for (int32 TIdx : VisitedTris)
+											{
+												CandTris.Add(TIdx);
+											}
+											FVector RayDir = (BestQ - GP).GetSafeNormal();
+											if (RayDir.IsNearlyZero()) RayDir = FinalN;
+											const double MaxRayCm = FMath::Max(FMath::Sqrt(MaxBodyProxSq) * 2.0, 8.0);
+											const bool bConfirmedInterior = ConfirmInteriorPointBySignedRayWinding(
+												GP,
+												RayDir,
+												MaxRayCm,
+												CandTris,
+												[&](int32 TriIdx, FVector& OutP0, FVector& OutP1, FVector& OutP2, FVector& OutUnitN) -> bool
+												{
+													if (!LocalBodyTris.IsValidIndex(TriIdx)) return false;
+													const FLocalBodyTri& T = LocalBodyTris[TriIdx];
+													OutP0 = T.A;
+													OutP1 = T.B;
+													OutP2 = T.C;
+													OutUnitN = T.OutNormal;
+													return !OutUnitN.IsNearlyZero();
+												});
+											if (!bConfirmedInterior)
+											{
+												SignedMm = FMath::Abs(SignedMm);
+											}
+										}
 										const bool bTargetIsOpenRim = TargetOpenVertMask.IsValidIndex(gv) && TargetOpenVertMask[gv];
 										const bool bExcludeOpenCollarFalsePoke =
 											(SignedMm < -0.5f) &&
@@ -1287,6 +1320,15 @@ namespace ADO_NS
 											if (SignedMm < -0.5f)
 											{
 												++PokeCount;
+												FOpticsVertexOffender Off;
+												Off.VertexIndex = gv;
+												Off.IssueType = TEXT("MESH_GARMENT_POKE_THROUGH");
+												Off.RegionName = TEXT("FocusROI");
+												Off.LocationCm = GP;
+												Off.SeverityMm = FMath::Abs(SignedMm);
+												Off.SecondaryMetricMm = SignedMm;
+												Off.Detail = FString::Printf(TEXT("Vertex %d penetrates body surface by %.2f mm."), gv, FMath::Abs(SignedMm));
+												PushBoundedOpticsOffender(Stamp.TopOffenders, MoveTemp(Off), 64);
 											}
 										}
 									}
@@ -1361,39 +1403,91 @@ namespace ADO_NS
 		}
 
 		const FAovFrame& RawMetricsAov = bCapturedTargetOnly ? TargetOnlyAov : Aov;
+		// Snapshot unmodified opaque/masked GPU depths BEFORE MergeSoftwareTranslucentIntoAovFrame mutates Aov
+		// (when !bCapturedTargetOnly, RawMetricsAov aliases Aov!).
+		TArray<float> PreMergeRawGpuDepths;
+		if (bHasHardwareRhi && Stamp.bCapturedGbufferAovs && RawMetricsAov.DepthPixels.Num() == RawMetricsAov.Width * RawMetricsAov.Height)
+		{
+			PreMergeRawGpuDepths.SetNumUninitialized(RawMetricsAov.DepthPixels.Num());
+			for (int32 pi = 0; pi < RawMetricsAov.DepthPixels.Num(); ++pi)
+			{
+				PreMergeRawGpuDepths[pi] = RawMetricsAov.DepthPixels[pi].R;
+			}
+		}
 		FAovFrame DitherPatchedMetricsAov;
 		const FAovFrame* MetricsAovPtr = &RawMetricsAov;
 		if (bHasHardwareRhi &&
 			Stamp.bCapturedGbufferAovs &&
 			TargetGpuPtr != nullptr &&
 			TargetGpuPtr->Indices.Num() >= 3 &&
-			ComponentUsesDitheredMaskedOpacity(TargetComponent) &&
 			RawMetricsAov.DepthPixels.Num() == RawMetricsAov.Width * RawMetricsAov.Height)
 		{
-			// Screen-door DitherOpacityMask intentionally discards ~50% of checkerboard pixels in SCS_SceneDepth;
-			// supplement dither holes from live GPU VRAM triangle coverage so real mesh tears still fire while dither sheer passes!
-			DitherPatchedMetricsAov = RawMetricsAov;
-			FAovFrame SoftCover;
-			TArray<const FActualGpuMeshReadbackData*> SingleG = { TargetGpuPtr };
-			FCaptureSession::SoftwareRasterizeAovFrame(SingleG, EvalCamLoc, EvalCamRot, /*bOrtho=*/false, SafeFov, RawMetricsAov.Width, SoftCover);
-			const int32 NumPx = RawMetricsAov.Width * RawMetricsAov.Height;
-			if (SoftCover.DepthPixels.Num() == NumPx && SoftCover.NormalPixels.Num() == NumPx)
+			const bool bTargetIsDithered = ComponentUsesDitheredMaskedOpacity(TargetComponent);
+			const bool bTargetHasTranslucent = DoesComponentUseAnyTranslucentMaterial(TargetComponent);
+			if (bTargetHasTranslucent)
 			{
-				for (int32 pi = 0; pi < NumPx; ++pi)
+				// UE 5.9 omits BLEND_Translucent / sheer / glass materials from opaque SCS_SceneDepth;
+				// supplement depth & geometric normals from live GPU VRAM while preserving live GPU HDR shading
+				// and protecting opaque normal-mapped pixels on mixed meshes (e.g. MetaHuman Face tearlines) with a 0.25 cm bias!
+				const float TranslucentBiasCm = IsComponentPurelyTranslucentMaterial(TargetComponent) ? 0.0f : 0.25f;
+				const TArray<const FActualGpuMeshReadbackData*> SingleG = { TargetGpuPtr };
+				DitherPatchedMetricsAov = RawMetricsAov;
+				MergeSoftwareTranslucentIntoAovFrame(
+					DitherPatchedMetricsAov,
+					SingleG,
+					EvalCamLoc,
+					EvalCamRot,
+					/*bOrthographic=*/false,
+					SafeFov,
+					RawMetricsAov.Width,
+					5.0e5f,
+					/*bPreserveExistingHdr=*/true,
+					nullptr,
+					TranslucentBiasCm);
+				MetricsAovPtr = &DitherPatchedMetricsAov;
+				if (Aov.DepthPixels.Num() == Aov.Width * Aov.Height)
 				{
-					const float GpuD = DitherPatchedMetricsAov.DepthPixels[pi].R;
-					const float SwD = SoftCover.DepthPixels[pi].R;
-					if (FMath::IsFinite(SwD) && SwD > 0.5f && SwD < 5.0e5f &&
-						(!FMath::IsFinite(GpuD) || GpuD <= 0.5f || GpuD >= 5.0e5f || SwD + 0.25f < GpuD))
+					MergeSoftwareTranslucentIntoAovFrame(
+						Aov,
+						SingleG,
+						EvalCamLoc,
+						EvalCamRot,
+						/*bOrthographic=*/false,
+						SafeFov,
+						Aov.Width,
+						5.0e5f,
+						/*bPreserveExistingHdr=*/true,
+						nullptr,
+						TranslucentBiasCm);
+				}
+			}
+			else if (bTargetIsDithered)
+			{
+				// Screen-door DitherOpacityMask intentionally discards ~50% of checkerboard pixels in SCS_SceneDepth;
+				// supplement dither holes from live GPU VRAM triangle coverage so real mesh tears still fire while dither sheer passes!
+				DitherPatchedMetricsAov = RawMetricsAov;
+				FAovFrame SoftCover;
+				TArray<const FActualGpuMeshReadbackData*> SingleG = { TargetGpuPtr };
+				FCaptureSession::SoftwareRasterizeAovFrame(SingleG, EvalCamLoc, EvalCamRot, /*bOrtho=*/false, SafeFov, RawMetricsAov.Width, SoftCover);
+				const int32 NumPx = RawMetricsAov.Width * RawMetricsAov.Height;
+				if (SoftCover.DepthPixels.Num() == NumPx && SoftCover.NormalPixels.Num() == NumPx)
+				{
+					for (int32 pi = 0; pi < NumPx; ++pi)
 					{
-						DitherPatchedMetricsAov.DepthPixels[pi] = SoftCover.DepthPixels[pi];
-						if (DitherPatchedMetricsAov.NormalPixels.Num() == NumPx)
+						const float GpuD = DitherPatchedMetricsAov.DepthPixels[pi].R;
+						const float SwD = SoftCover.DepthPixels[pi].R;
+						if (FMath::IsFinite(SwD) && SwD > 0.5f && SwD < 5.0e5f &&
+							(!FMath::IsFinite(GpuD) || GpuD <= 0.5f || GpuD >= 5.0e5f || SwD + 0.25f < GpuD))
 						{
-							DitherPatchedMetricsAov.NormalPixels[pi] = SoftCover.NormalPixels[pi];
+							DitherPatchedMetricsAov.DepthPixels[pi] = SoftCover.DepthPixels[pi];
+							if (DitherPatchedMetricsAov.NormalPixels.Num() == NumPx)
+							{
+								DitherPatchedMetricsAov.NormalPixels[pi] = SoftCover.NormalPixels[pi];
+							}
 						}
 					}
+					MetricsAovPtr = &DitherPatchedMetricsAov;
 				}
-				MetricsAovPtr = &DitherPatchedMetricsAov;
 			}
 		}
 		const FAovFrame& MetricsAov = *MetricsAovPtr;
@@ -1680,12 +1774,20 @@ namespace ADO_NS
 				TArray<UPrimitiveComponent*> SingleTarget = { TargetComponent };
 				TArray<FLinearColor> RoughPixels;
 				if (Session.CaptureBufferVisualizationPass(SingleTarget, EvalCamLoc, EvalCamRot, /*bOrtho=*/false, SafeFov, FName(TEXT("Roughness")), RoughPixels) &&
-					RoughPixels.Num() == TotalPx)
+					RoughPixels.Num() == TotalPx &&
+					PreMergeRawGpuDepths.Num() == TotalPx)
 				{
+					// Gate deferred Roughness sampling strictly on pre-merge opaque/masked GPU depth hits
+					// so software-filled translucent / dither-hole pixels never inject clear-value 0.0f roughness!
+					auto IsOpaqueGpuRoughFg = [&](int32 PixIdx) -> bool
+					{
+						const float RawD = PreMergeRawGpuDepths[PixIdx];
+						return FMath::IsFinite(RawD) && RawD > 0.5f && RawD < MaxFgD;
+					};
 					TArray<float> RoughSamples;
 					for (int32 pi = 0; pi < TotalPx; ++pi)
 					{
-						if (PixInMicroPatch[pi])
+						if (PixInMicroPatch[pi] && IsOpaqueGpuRoughFg(pi))
 						{
 							const float RVal = RoughPixels[pi].R;
 							if (FMath::IsFinite(RVal)) RoughSamples.Add(FMath::Clamp(RVal, 0.0f, 1.0f));
@@ -1696,7 +1798,7 @@ namespace ADO_NS
 						RoughSamples.Reset();
 						for (int32 pi = 0; pi < TotalPx; ++pi)
 						{
-							if (IsFg[pi])
+							if (IsFg[pi] && IsOpaqueGpuRoughFg(pi))
 							{
 								const float RVal = RoughPixels[pi].R;
 								if (FMath::IsFinite(RVal)) RoughSamples.Add(FMath::Clamp(RVal, 0.0f, 1.0f));
@@ -1788,6 +1890,75 @@ namespace ADO_NS
 					Stamp.DiagnosticStripPngPath = FPaths::ConvertRelativePathToFull(OptionalDiagnosticStripPngPath);
 				}
 			}
+		}
+
+		if (Stamp.GpuFoldedOrDegenerateTriangleCount > 0)
+		{
+			FOpticsVertexOffender Off;
+			Off.IssueType = TEXT("MESH_FOLDED_OR_DEGENERATE_TRIANGLES");
+			Off.RegionName = TEXT("FocusROI");
+			Off.LocationCm = Stamp.GpuApexWorldLocation;
+			Off.SeverityMm = static_cast<float>(Stamp.GpuFoldedOrDegenerateTriangleCount);
+			Off.SecondaryMetricMm = Stamp.GpuMaxDihedralCreaseDeg;
+			Off.Detail = FString::Printf(TEXT("%d folded/degenerate triangles (max dihedral %.1f deg)."), Stamp.GpuFoldedOrDegenerateTriangleCount, Stamp.GpuMaxDihedralCreaseDeg);
+			Stamp.TopOffenders.Add(MoveTemp(Off));
+		}
+		if (Stamp.GpuInvertedVertexNormalCount > 0)
+		{
+			FOpticsVertexOffender Off;
+			Off.IssueType = TEXT("MESH_INVERTED_OR_STALE_SHADING_NORMALS");
+			Off.RegionName = TEXT("FocusROI");
+			Off.LocationCm = Stamp.GpuApexWorldLocation;
+			Off.SeverityMm = static_cast<float>(Stamp.GpuInvertedVertexNormalCount);
+			Off.SecondaryMetricMm = Stamp.GpuShadingVsSmoothGeoNormalP95Deg;
+			Off.Detail = FString::Printf(TEXT("%d inverted vertex normals (ShadingVsGeoP95=%.1f deg)."), Stamp.GpuInvertedVertexNormalCount, Stamp.GpuShadingVsSmoothGeoNormalP95Deg);
+			Stamp.TopOffenders.Add(MoveTemp(Off));
+		}
+		if (Stamp.bGbufferFallbackMaterialDetected)
+		{
+			FOpticsVertexOffender Off;
+			Off.IssueType = TEXT("WORLD_GRID_FALLBACK_MATERIAL");
+			Off.RegionName = TEXT("GBuffer");
+			Off.LocationCm = Stamp.GpuApexWorldLocation;
+			Off.SeverityMm = Stamp.GbufferFallbackCheckerboardScore * 100.0f;
+			Off.Detail = FString::Printf(TEXT("Fallback/WorldGridMaterial detected (checkerboardScore=%.3f)."), Stamp.GbufferFallbackCheckerboardScore);
+			Stamp.TopOffenders.Add(MoveTemp(Off));
+		}
+		FinalizeTopOpticsOffenders(Stamp.TopOffenders, 16);
+		{
+			TArray<FString> StampCodes;
+			if (Stamp.RenderedVertexCount == 0 || Stamp.GbufferTargetForegroundPixelCount == 0) StampCodes.Add(TEXT("MESH_EMPTY_OR_NOT_VISIBLE"));
+			if (Stamp.bGbufferFallbackMaterialDetected) StampCodes.Add(TEXT("WORLD_GRID_FALLBACK_MATERIAL"));
+			if (Stamp.GpuPokeThroughVertexCount > 0) StampCodes.Add(TEXT("MESH_GARMENT_POKE_THROUGH"));
+			if (Stamp.GpuFoldedOrDegenerateTriangleCount > 0) StampCodes.Add(TEXT("MESH_FOLDED_OR_DEGENERATE_TRIANGLES"));
+			if (Stamp.GpuInvertedVertexNormalCount > 0) StampCodes.Add(TEXT("MESH_INVERTED_OR_STALE_SHADING_NORMALS"));
+			if (Stamp.GbufferBackgroundPinholePixelCount > 8) StampCodes.Add(TEXT("MESH_SURFACE_PINHOLES"));
+			const FString PrimaryStampCode = (StampCodes.Num() > 0) ? StampCodes[0] : TEXT("NONE");
+			const FOpticsJsonMetric Metrics[] = {
+				FOpticsJsonMetric::Str(TEXT("componentName"), TargetComponent->GetName()),
+				FOpticsJsonMetric::Bool(TEXT("readActualGpuVram"), Stamp.bReadActualGpuSkinCacheVram),
+				FOpticsJsonMetric::Number(TEXT("activeLod"), Stamp.ActiveRenderedLOD),
+				FOpticsJsonMetric::Number(TEXT("renderedVertexCount"), Stamp.RenderedVertexCount),
+				FOpticsJsonMetric::Number(TEXT("foldedTriangles"), Stamp.GpuFoldedOrDegenerateTriangleCount),
+				FOpticsJsonMetric::Number(TEXT("invertedVertexNormals"), Stamp.GpuInvertedVertexNormalCount),
+				FOpticsJsonMetric::Number(TEXT("maxDihedralDeg"), Stamp.GpuMaxDihedralCreaseDeg),
+				FOpticsJsonMetric::Number(TEXT("maxEdgeStretchRatio"), Stamp.GpuMaxEdgeStretchRatio),
+				FOpticsJsonMetric::Number(TEXT("minEdgeCompressionRatio"), Stamp.GpuMinEdgeCompressionRatio),
+				FOpticsJsonMetric::Number(TEXT("pokeThroughVertexCount"), Stamp.GpuPokeThroughVertexCount),
+				FOpticsJsonMetric::Number(TEXT("minClearanceMm"), Stamp.GpuMinGarmentToBodyClearanceMm),
+				FOpticsJsonMetric::Number(TEXT("foregroundPixels"), Stamp.GbufferTargetForegroundPixelCount),
+				FOpticsJsonMetric::Number(TEXT("pinholePixels"), Stamp.GbufferBackgroundPinholePixelCount),
+				FOpticsJsonMetric::Number(TEXT("microNormalRoughnessDeg"), Stamp.GbufferMicroNormalRoughnessDeg),
+				FOpticsJsonMetric::Bool(TEXT("fallbackMaterialDetected"), Stamp.bGbufferFallbackMaterialDetected)
+			};
+			Stamp.SummaryJson = BuildOpticsSummaryJson(
+				TEXT("RunMeshDataOptics"),
+				StampCodes.Num() == 0,
+				PrimaryStampCode,
+				StampCodes,
+				Metrics,
+				Stamp.TopOffenders,
+				16);
 		}
 
 		Stamp.SummaryLog = FString::Printf(
@@ -1920,27 +2091,28 @@ namespace ADO_NS
 
 		FVector FrontDir = ForwardHint.GetSafeNormal();
 		FVector SideDir = FVector::ZeroVector;
+		FVector UpDir = FVector::UpVector;
 		if (FrontDir.IsNearlyZero())
 		{
-			if (const USkinnedMeshComponent* SkinnedC = Cast<USkinnedMeshComponent>(TargetComponent))
+			const USkinnedMeshComponent* FrameSkinned = Cast<USkinnedMeshComponent>(TargetComponent);
+			if (!FrameSkinned)
 			{
-				FVector ClavL = FVector::ZeroVector, ClavR = FVector::ZeroVector;
-				if (TryGetValidBoneWorldLocation(SkinnedC, FName(TEXT("clavicle_l")), ClavL, /*bAllowRefPoseFallback=*/true) &&
-					TryGetValidBoneWorldLocation(SkinnedC, FName(TEXT("clavicle_r")), ClavR, /*bAllowRefPoseFallback=*/true))
-				{
-					FVector Lat = ClavL - ClavR;
-					Lat.Z = 0.0;
-					if (Lat.Normalize())
-					{
-						const FTransform CompXf = SkinnedC->GetComponentTransform();
-						const FVector WorldX = CompXf.TransformVector(FVector::ForwardVector);
-						const FVector WorldY = CompXf.TransformVector(FVector::RightVector);
-						const double HorizDet = WorldX.X * WorldY.Y - WorldX.Y * WorldY.X;
-						const double HandedSign = (HorizDet < -1.0e-6) ? -1.0 : 1.0;
-						SideDir = Lat;
-						FrontDir = (FVector::CrossProduct(FVector::UpVector, SideDir) * HandedSign).GetSafeNormal();
-					}
-				}
+				FrameSkinned = Cast<USkinnedMeshComponent>(OptionalUnderlyingBodyComponent);
+			}
+			FIntrinsicCharacterFrame CharFrame;
+			if (FrameSkinned)
+			{
+				CharFrame = DeriveIntrinsicCharacterFrame(FrameSkinned, /*bAllowRefPoseFallback=*/true);
+			}
+			else if (TargetComponent->GetOwner())
+			{
+				CharFrame = DeriveActorLookdevFrame(TargetComponent->GetOwner());
+			}
+			if (CharFrame.bDerivedFromSkeleton || (!CharFrame.FwdAxis.IsNearlyZero() && TargetComponent->GetOwner() != nullptr))
+			{
+				FrontDir = CharFrame.FwdAxis;
+				SideDir = CharFrame.LeftAxis;
+				UpDir = CharFrame.UpAxis;
 			}
 		}
 		if (FrontDir.IsNearlyZero())
@@ -1955,13 +2127,12 @@ namespace ADO_NS
 		}
 		if (SideDir.IsNearlyZero())
 		{
-			SideDir = FVector::CrossProduct(FrontDir, FVector::UpVector).GetSafeNormal();
+			SideDir = FVector::CrossProduct(FrontDir, UpDir).GetSafeNormal();
 			if (SideDir.IsNearlyZero())
 			{
 				SideDir = FVector::ForwardVector;
 			}
 		}
-		const FVector UpDir = FVector::UpVector;
 
 		FString FullOutDir;
 		if (!OutputDirectory.IsEmpty())
@@ -2169,6 +2340,60 @@ namespace ADO_NS
 		else if (bHasNonFiniteMetric) Report.FailureCode = TEXT("MESH_NON_FINITE_METRICS");
 
 		Report.bPassed = (Report.EvaluatedViewCount == 4 && Report.FailureCode.IsEmpty() && !bHasNonFiniteMetric);
+		{
+			const TCHAR* ViewNames[4] = { TEXT("Front"), TEXT("Side"), TEXT("Overhead"), TEXT("UnderView") };
+			for (int32 vi = 0; vi < Report.ViewStamps.Num(); ++vi)
+			{
+				const TCHAR* VName = (vi < 4) ? ViewNames[vi] : TEXT("View");
+				for (FOpticsVertexOffender Off : Report.ViewStamps[vi].TopOffenders)
+				{
+					Off.FrameIndex = vi;
+					if (Off.RegionName.IsEmpty() || Off.RegionName == TEXT("FocusROI"))
+					{
+						Off.RegionName = VName;
+					}
+					Report.TopOffenders.Add(MoveTemp(Off));
+				}
+			}
+			if (Report.bDetectedNonIdempotentDeformer)
+			{
+				FOpticsVertexOffender Off;
+				Off.IssueType = TEXT("DEFORMER_NON_IDEMPOTENT_MULTI_VIEW_ACCUMULATION");
+				Off.RegionName = TEXT("MultiView");
+				Off.SeverityMm = Report.MaxMultiViewStaticDriftMm;
+				Off.SecondaryMetricMm = static_cast<float>(Report.FlippedTangentHandednessVertexCount);
+				Off.Detail = FString::Printf(TEXT("Static multi-view GPU drift=%.2f mm, flipped tangent handedness verts=%d."),
+					Report.MaxMultiViewStaticDriftMm, Report.FlippedTangentHandednessVertexCount);
+				Report.TopOffenders.Add(MoveTemp(Off));
+			}
+			FinalizeTopOpticsOffenders(Report.TopOffenders, 16);
+			TArray<FString> FourCodes;
+			if (!Report.FailureCode.IsEmpty() && Report.FailureCode != TEXT("NONE")) FourCodes.Add(Report.FailureCode);
+			const FOpticsJsonMetric Metrics[] = {
+				FOpticsJsonMetric::Str(TEXT("componentName"), Report.ComponentName),
+				FOpticsJsonMetric::Bool(TEXT("usedHardwareRhi"), Report.bUsedHardwareRhi),
+				FOpticsJsonMetric::Number(TEXT("evaluatedViewCount"), Report.EvaluatedViewCount),
+				FOpticsJsonMetric::Str(TEXT("worstViewName"), Report.WorstViewName),
+				FOpticsJsonMetric::Number(TEXT("worstFoldedTriangleCount"), Report.WorstFoldedTriangleCount),
+				FOpticsJsonMetric::Number(TEXT("worstInvertedVertexNormalCount"), Report.WorstInvertedVertexNormalCount),
+				FOpticsJsonMetric::Number(TEXT("worstDihedralCreaseDeg"), Report.WorstDihedralCreaseDeg),
+				FOpticsJsonMetric::Number(TEXT("worstEdgeStretchRatio"), Report.WorstEdgeStretchRatio),
+				FOpticsJsonMetric::Number(TEXT("minEdgeCompressionRatio"), Report.MinEdgeCompressionRatio),
+				FOpticsJsonMetric::Number(TEXT("minClearanceMm"), Report.MinGarmentToBodyClearanceMm),
+				FOpticsJsonMetric::Number(TEXT("totalPokeThroughVertexCount"), Report.TotalPokeThroughVertexCount),
+				FOpticsJsonMetric::Number(TEXT("totalBackgroundPinholePixels"), Report.TotalBackgroundPinholePixels),
+				FOpticsJsonMetric::Number(TEXT("maxMultiViewStaticDriftMm"), Report.MaxMultiViewStaticDriftMm),
+				FOpticsJsonMetric::Bool(TEXT("fallbackMaterialDetected"), Report.bFallbackMaterialDetected)
+			};
+			Report.SummaryJson = BuildOpticsSummaryJson(
+				TEXT("RunMeshFourAngleDataOptics"),
+				Report.bPassed,
+				Report.FailureCode.IsEmpty() ? TEXT("NONE") : Report.FailureCode,
+				FourCodes,
+				Metrics,
+				Report.TopOffenders,
+				16);
+		}
 		Report.SummaryLog = FString::Printf(
 			TEXT("[AgentDataOptics — FourAngleMesh] %s (%s, 4V: Front/Side/Overhead/UnderView, RHI=%s) | WorstView=%s Folded=%d Dihedral=%.1fdeg Strain=[%.2fx..%.2fx] PokeVerts=%d Pinholes=%d Fallback=%s"),
 			*Report.ComponentName,
@@ -3097,6 +3322,55 @@ namespace ADO_NS
 		}
 
 		// AnimDriver state is restored automatically by ON_SCOPE_EXIT above.
+		{
+			for (int32 fi = 0; fi < Report.FrameStamps.Num(); ++fi)
+			{
+				const FAnimationFrameStamp& FS = Report.FrameStamps[fi];
+				for (FOpticsVertexOffender Off : FS.MeshStamp.TopOffenders)
+				{
+					Off.FrameIndex = fi;
+					Report.TopOffenders.Add(MoveTemp(Off));
+				}
+				if (FS.LocalMaxVertexJumpMm > 5.0f)
+				{
+					FOpticsVertexOffender JumpOff;
+					JumpOff.FrameIndex = fi;
+					JumpOff.IssueType = TEXT("ANIM_VERTEX_JUMP_SPIKE");
+					JumpOff.RegionName = FocusSocketOrBoneName.ToString();
+					JumpOff.LocationCm = FS.FocusWorldLocation;
+					JumpOff.SeverityMm = FS.LocalMaxVertexJumpMm;
+					JumpOff.SecondaryMetricMm = FS.LocalMaxVertexSpeedCmPerSec;
+					JumpOff.Detail = FString::Printf(TEXT("Frame %d (t=%.2fs) local vertex jump=%.2f mm (speed=%.1f cm/s)."),
+						fi, FS.TimeSec, FS.LocalMaxVertexJumpMm, FS.LocalMaxVertexSpeedCmPerSec);
+					Report.TopOffenders.Add(MoveTemp(JumpOff));
+				}
+			}
+			FinalizeTopOpticsOffenders(Report.TopOffenders, 16);
+			TArray<FString> AnimCodes;
+			if (Report.TotalFoldedTriangleFrames > 0) AnimCodes.Add(TEXT("ANIM_FOLDED_TRIANGLES"));
+			if (Report.TotalPokeThroughFrames > 0) AnimCodes.Add(TEXT("ANIM_GARMENT_POKE_THROUGH"));
+			const bool bAnimClean = (AnimCodes.Num() == 0 && Report.SampledFrameCount > 0);
+			const FOpticsJsonMetric Metrics[] = {
+				FOpticsJsonMetric::Str(TEXT("componentName"), Report.ComponentName),
+				FOpticsJsonMetric::Str(TEXT("animationAssetName"), Report.AnimationAssetName),
+				FOpticsJsonMetric::Number(TEXT("sampledFrameCount"), Report.SampledFrameCount),
+				FOpticsJsonMetric::Number(TEXT("totalFoldedTriangleFrames"), Report.TotalFoldedTriangleFrames),
+				FOpticsJsonMetric::Number(TEXT("peakFoldedTriangleCount"), Report.PeakFoldedTriangleCount),
+				FOpticsJsonMetric::Number(TEXT("peakDihedralCreaseDeg"), Report.PeakDihedralCreaseDeg),
+				FOpticsJsonMetric::Number(TEXT("peakEdgeStretchRatio"), Report.PeakEdgeStretchRatio),
+				FOpticsJsonMetric::Number(TEXT("minEdgeCompressionRatio"), Report.MinEdgeCompressionRatio),
+				FOpticsJsonMetric::Number(TEXT("peakLocalVertexJumpMm"), Report.PeakLocalVertexJumpMm),
+				FOpticsJsonMetric::Number(TEXT("totalPokeThroughFrames"), Report.TotalPokeThroughFrames)
+			};
+			Report.SummaryJson = BuildOpticsSummaryJson(
+				TEXT("RunAnimationDataOptics"),
+				bAnimClean,
+				(AnimCodes.Num() > 0) ? AnimCodes[0] : TEXT("NONE"),
+				AnimCodes,
+				Metrics,
+				Report.TopOffenders,
+				16);
+		}
 
 		Report.SummaryLog = FString::Printf(
 			TEXT("[AgentDataOptics — Animation] %s on %s (%d frames, %.2f..%.2fs / %.2fs, Focus=%s r=%.1fcm) | FoldedFrames=%d (Peak=%d @ %.2fs), PeakDihedral=%.1fdeg, Strain=[%.2fx..%.2fx], PeakLocalJump=%.2fmm, PokeFrames=%d, Keyframes=%d, Strips=%d"),

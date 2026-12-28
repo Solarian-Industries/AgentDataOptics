@@ -5,21 +5,29 @@
 // and 1D signed-winding ear-pinna/crevice guards).
 
 #include "AgentDataOpticsSubsystem.h"
+#include "ADO/ADO_BareSkinOptics.h"
+#include "ADO/ADO_BodyGloveOptics.h"
+#include "ADO/ADO_ContourSymmetry.h"
 #include "ADO/ADO_DeformationDiff.h"
 #include "ADO/ADO_Destructible.h"
+#include "ADO/ADO_GarmentFit.h"
 #include "ADO/ADO_IntraMeshDynamicsOptics.h"
 #include "ADO/ADO_LocomotionVat.h"
 #include "ADO/ADO_LodPoseParity.h"
 #include "ADO/ADO_LumenLookdev.h"
+#include "ADO/ADO_MorphologyOptics.h"
 #include "ADO/ADO_OpticsShared.h"
 #include "ADO/ADO_RhiGuards.h"
 #include "ADO/ADO_SeamDiff.h"
+#include "ADO/ADO_SilhouetteAndTrimOptics.h"
+#include "ADO/ADO_SkinCache.h"
 
 #include "Animation/MorphTarget.h"
 #include "Animation/Skeleton.h"
 #include "Components/DynamicMeshComponent.h"
 #include "Components/SkeletalMeshComponent.h"
 #include "Components/StaticMeshComponent.h"
+#include "Dom/JsonObject.h"
 #include "DynamicMesh/DynamicMesh3.h"
 #include "Engine/SkeletalMesh.h"
 #include "Engine/StaticMesh.h"
@@ -33,6 +41,8 @@
 #include "PreviewScene.h"
 #include "ReferenceSkeleton.h"
 #include "Rendering/SkeletalMeshModel.h"
+#include "Serialization/JsonReader.h"
+#include "Serialization/JsonSerializer.h"
 #include "SkeletalMeshAttributes.h"
 #include "UObject/StrongObjectPtr.h"
 
@@ -258,6 +268,215 @@ namespace SharedCoreHardeningTestInternal
 		Mesh->CommitMeshDescription(0);
 		Mesh->Build();
 		return Mesh;
+	}
+
+	// Builds a humanoid skeletal torso mesh (Z=5..150 cm, pelvis=90, spine_03=130, neck_01=150, head=160)
+	// with smooth bilateral anterior bust mounds centered at Z=130 cm, plus optional +28 cm head block
+	// (or standalone open skirt tube from Z=55..92 cm) for Wave 7B ROI & rim classification parity tests.
+	static TStrongObjectPtr<USkeletalMesh> BuildWave7BHumanoidTorsoOrSkirtMesh(
+		const FString& Name,
+		bool bIncludeHeadBlock,
+		bool bStandaloneSkirtOnly,
+		UMaterialInterface* OptionalMat = nullptr)
+	{
+		TStrongObjectPtr<USkeleton> Skel(NewObject<USkeleton>(
+			GetTransientPackage(),
+			MakeUniqueObjectName(GetTransientPackage(), USkeleton::StaticClass(), FName(*(Name + TEXT("_Skel")))),
+			RF_Transient));
+		TStrongObjectPtr<USkeletalMesh> Mesh(NewObject<USkeletalMesh>(
+			GetTransientPackage(),
+			MakeUniqueObjectName(GetTransientPackage(), USkeletalMesh::StaticClass(), FName(*Name)),
+			RF_Transient));
+
+		{
+			FReferenceSkeletonModifier RefMod(Mesh->GetRefSkeleton(), Skel.Get());
+			auto AddBone = [&](const TCHAR* BName, int32 ParentIdx, const FVector& LocalPos) -> int32
+			{
+				const int32 Idx = Mesh->GetRefSkeleton().GetRawBoneNum();
+				RefMod.Add(FMeshBoneInfo(FName(BName), BName, ParentIdx), FTransform(FQuat::Identity, LocalPos));
+				return Idx;
+			};
+			const int32 Root = AddBone(TEXT("root"), INDEX_NONE, FVector::ZeroVector);
+			const int32 Pelvis = AddBone(TEXT("pelvis"), Root, FVector(0.0, 0.0, 90.0));
+			const int32 Spine = AddBone(TEXT("spine_03"), Pelvis, FVector(0.0, 0.0, 40.0));
+			const int32 Neck = AddBone(TEXT("neck_01"), Spine, FVector(0.0, 0.0, 20.0));
+			const int32 Head = AddBone(TEXT("head"), Neck, FVector(0.0, 0.0, 10.0));
+			AddBone(TEXT("eye_l"), Head, FVector(3.5, 8.0, 2.0));
+			AddBone(TEXT("eye_r"), Head, FVector(-3.5, 8.0, 2.0));
+			AddBone(TEXT("clavicle_l"), Spine, FVector(15.0, 0.0, 15.0));
+			AddBone(TEXT("clavicle_r"), Spine, FVector(-15.0, 0.0, 15.0));
+			const int32 FootL = AddBone(TEXT("foot_l"), Pelvis, FVector(10.0, 0.0, -85.0));
+			AddBone(TEXT("ball_l"), FootL, FVector(0.0, 12.0, -3.0));
+		}
+
+		Mesh->SetSkeleton(Skel.Get());
+		Skel->MergeAllBonesToBoneTree(Mesh.Get());
+		Mesh->CalculateInvRefMatrices();
+		UMaterialInterface* UseMat = OptionalMat ? OptionalMat : UMaterial::GetDefaultMaterial(MD_Surface);
+		Mesh->GetMaterials().Add(FSkeletalMaterial(UseMat, true, false, TEXT("Slot0"), TEXT("Slot0")));
+
+		FSkeletalMeshLODInfo& LodInfo = Mesh->AddLODInfo();
+		LodInfo.bAllowCPUAccess = true;
+		LodInfo.BuildSettings.bRecomputeNormals = true;
+		LodInfo.BuildSettings.bRecomputeTangents = true;
+		LodInfo.ReductionSettings.NumOfTrianglesPercentage = 1.0f;
+		LodInfo.ReductionSettings.NumOfVertPercentage = 1.0f;
+		if (FSkeletalMeshModel* ImpModel = Mesh->GetImportedModel(); ImpModel && ImpModel->LODModels.Num() == 0)
+		{
+			ImpModel->LODModels.Add(new FSkeletalMeshLODModel());
+		}
+
+		FMeshDescription MD;
+		FSkeletalMeshAttributes Attrs(MD);
+		Attrs.Register();
+		const FReferenceSkeleton& Ref = Mesh->GetRefSkeleton();
+		auto BNames = Attrs.GetBoneNames();
+		auto BParents = Attrs.GetBoneParentIndices();
+		auto BPoses = Attrs.GetBonePoses();
+		for (int32 b = 0; b < Ref.GetRawBoneNum(); ++b)
+		{
+			const FBoneID BID = Attrs.CreateBone();
+			BNames[BID] = Ref.GetBoneName(b);
+			BParents[BID] = Ref.GetRawParentIndex(b);
+			BPoses[BID] = Ref.GetRawRefBonePose()[b];
+		}
+
+		const FPolygonGroupID PG = MD.CreatePolygonGroup();
+		Attrs.GetPolygonGroupMaterialSlotNames()[PG] = FName(TEXT("Slot0"));
+		auto PosAttr = Attrs.GetVertexPositions();
+		auto SkinAttr = Attrs.GetVertexSkinWeights();
+		auto NormAttr = Attrs.GetVertexInstanceNormals();
+		auto UVAttr = Attrs.GetVertexInstanceUVs();
+		UVAttr.SetNumChannels(1);
+
+		const int32 NumSeg = 24;
+		const int32 NumRings = bStandaloneSkirtOnly ? 10 : 28;
+		const double ZStart = bStandaloneSkirtOnly ? 55.0 : 5.0;
+		const double ZEnd = bStandaloneSkirtOnly ? 92.0 : 150.0;
+
+		TArray<TArray<FVertexID>> Rings;
+		Rings.SetNum(NumRings);
+		for (int32 r = 0; r < NumRings; ++r)
+		{
+			const double Frac = static_cast<double>(r) / static_cast<double>(NumRings - 1);
+			const double Z = FMath::Lerp(ZStart, ZEnd, Frac);
+			Rings[r].SetNum(NumSeg);
+			for (int32 s = 0; s < NumSeg; ++s)
+			{
+				const double Ang = (2.0 * UE_DOUBLE_PI * static_cast<double>(s)) / static_cast<double>(NumSeg);
+				const double CosA = FMath::Cos(Ang);
+				const double SinA = FMath::Sin(Ang);
+
+				double Rx = bStandaloneSkirtOnly ? FMath::Lerp(22.0, 15.0, Frac) : 14.5;
+				double Ry = bStandaloneSkirtOnly ? FMath::Lerp(19.0, 12.0, Frac) : 10.5;
+				if (!bStandaloneSkirtOnly)
+				{
+					// Smooth anatomical narrowing at waist (Z~108) and widening at shoulders (Z~142) & hips (Z~90)
+					const double WaistDip = FMath::Exp(-FMath::Square((Z - 108.0) / 14.0));
+					const double HipWiden = FMath::Exp(-FMath::Square((Z - 90.0) / 16.0));
+					Rx = 14.5 - 2.2 * WaistDip + 3.0 * HipWiden;
+					Ry = 10.5 - 1.2 * WaistDip + 1.5 * HipWiden;
+				}
+
+				double X = Rx * CosA;
+				double Y = Ry * SinA;
+				if (!bStandaloneSkirtOnly && SinA > 0.0)
+				{
+					// Bilateral anterior bust mounds centered at X=+-8.5 cm, Z=130 cm, projecting +7.5 cm in +Y
+					const double DZ = Z - 130.0;
+					const double MoundL = FMath::Exp(-(FMath::Square((X - 8.5) / 6.0) + FMath::Square(DZ / 6.5)));
+					const double MoundR = FMath::Exp(-(FMath::Square((X + 8.5) / 6.0) + FMath::Square(DZ / 6.5)));
+					Y += 7.5 * (MoundL + MoundR) * SinA;
+				}
+
+				const FVertexID VId = MD.CreateVertex();
+				PosAttr[VId] = FVector3f(static_cast<float>(X), static_cast<float>(Y), static_cast<float>(Z));
+				const int32 BoneIdx = (Z < 115.0) ? 1 : 2; // pelvis or spine_03
+				UE::AnimationCore::FBoneWeight BW(BoneIdx, 1.0f);
+				SkinAttr.Set(VId, UE::AnimationCore::FBoneWeights::Create({ BW }));
+				Rings[r][s] = VId;
+			}
+		}
+
+		auto EmitTri = [&](FVertexID A, FVertexID B, FVertexID C)
+		{
+			const FVector PA(PosAttr[A]);
+			const FVector PB(PosAttr[B]);
+			const FVector PC(PosAttr[C]);
+			const FVector OutDir = FVector(PA.X + PB.X + PC.X, PA.Y + PB.Y + PC.Y, 0.0).GetSafeNormal();
+			const FVector Cross = FVector::CrossProduct(PC - PA, PB - PA);
+			const bool bFlip = (FVector::DotProduct(Cross, OutDir) < 0.0);
+			FVertexInstanceID I0 = MD.CreateVertexInstance(A);
+			FVertexInstanceID I1 = MD.CreateVertexInstance(bFlip ? C : B);
+			FVertexInstanceID I2 = MD.CreateVertexInstance(bFlip ? B : C);
+			const FVector3f N3(OutDir.IsNearlyZero() ? FVector(0, 1, 0) : OutDir);
+			NormAttr[I0] = NormAttr[I1] = NormAttr[I2] = N3;
+			UVAttr.Set(I0, 0, FVector2f(0.1f, 0.1f));
+			UVAttr.Set(I1, 0, FVector2f(0.9f, 0.1f));
+			UVAttr.Set(I2, 0, FVector2f(0.9f, 0.9f));
+			MD.CreatePolygon(PG, { I0, I1, I2 });
+		};
+
+		for (int32 r = 0; r + 1 < NumRings; ++r)
+		{
+			for (int32 s = 0; s < NumSeg; ++s)
+			{
+				const int32 sNext = (s + 1) % NumSeg;
+				EmitTri(Rings[r][s], Rings[r][sNext], Rings[r + 1][sNext]);
+				EmitTri(Rings[r][s], Rings[r + 1][sNext], Rings[r + 1][s]);
+			}
+		}
+
+		if (bIncludeHeadBlock && !bStandaloneSkirtOnly)
+		{
+			// Add a cylindrical head from Z=150..178 cm (+28 cm taller total bbox!)
+			const int32 HeadRings = 6;
+			TArray<TArray<FVertexID>> HRings;
+			HRings.SetNum(HeadRings);
+			for (int32 r = 0; r < HeadRings; ++r)
+			{
+				const double Frac = static_cast<double>(r) / static_cast<double>(HeadRings - 1);
+				const double Z = FMath::Lerp(150.0, 178.0, Frac);
+				const double Rad = 8.5 * FMath::Sin(FMath::Clamp(Frac * 0.85 + 0.12, 0.12, 0.96) * UE_DOUBLE_PI);
+				HRings[r].SetNum(NumSeg);
+				for (int32 s = 0; s < NumSeg; ++s)
+				{
+					const double Ang = (2.0 * UE_DOUBLE_PI * static_cast<double>(s)) / static_cast<double>(NumSeg);
+					const FVertexID VId = MD.CreateVertex();
+					PosAttr[VId] = FVector3f(
+						static_cast<float>(Rad * FMath::Cos(Ang)),
+						static_cast<float>(Rad * FMath::Sin(Ang)),
+						static_cast<float>(Z));
+					UE::AnimationCore::FBoneWeight BW(4, 1.0f); // head
+					SkinAttr.Set(VId, UE::AnimationCore::FBoneWeights::Create({ BW }));
+					HRings[r][s] = VId;
+				}
+			}
+			for (int32 r = 0; r + 1 < HeadRings; ++r)
+			{
+				for (int32 s = 0; s < NumSeg; ++s)
+				{
+					const int32 sNext = (s + 1) % NumSeg;
+					EmitTri(HRings[r][s], HRings[r][sNext], HRings[r + 1][sNext]);
+					EmitTri(HRings[r][s], HRings[r + 1][sNext], HRings[r + 1][s]);
+				}
+			}
+		}
+
+		Mesh->CreateMeshDescription(0, MoveTemp(MD));
+		Mesh->CommitMeshDescription(0);
+		Mesh->Build();
+		return Mesh;
+	}
+
+	static bool ParseSummaryJsonHelper(const FString& JsonStr, TSharedPtr<FJsonObject>& OutObj)
+	{
+		if (JsonStr.IsEmpty())
+		{
+			return false;
+		}
+		const TSharedRef<TJsonReader<>> Reader = TJsonReaderFactory<>::Create(JsonStr);
+		return FJsonSerializer::Deserialize(Reader, OutObj) && OutObj.IsValid();
 	}
 }
 
@@ -742,6 +961,235 @@ bool FAgentDataOpticsSharedCoreHardeningTest::RunTest(const FString& Parameters)
 		TestTrue(TEXT("5c LodPoseParity restored bPauseAnims=true"), BodyComp->bPauseAnims != 0);
 		TestFalse(TEXT("5c LodPoseParity reports bDetectedMeshDeformerLodDropOff=false when no deformer"), LodRep.bDetectedMeshDeformerLodDropOff);
 		TestEqual(TEXT("5c LodPoseParity reports MeshDeformerDropOffLod=-1 when no deformer"), LodRep.MeshDeformerDropOffLod, -1);
+	}
+
+	// -------------------------------------------------------------------------
+	// 6. Wave 7B Hardening: FinalizeTopOpticsOffenders & BuildOpticsSummaryJson,
+	//    Headless Modular Body ROI Parity (ContourSymmetry & MorphologyOptics),
+	//    Standalone Skirt Waistband vs Neckline Classification (SilhouetteAndTrim),
+	//    Translucent Depth-Proxy in MeshOptics, and Tier-1 SummaryJson Parity
+	// -------------------------------------------------------------------------
+	{
+		// 6a: PushBoundedOpticsOffender late-peak retention, FinalizeTopOpticsOffenders strict weak ordering & BuildOpticsSummaryJson NaN/Inf sanitization
+		TArray<ADO_NS::FOpticsVertexOffender> RawOffenders;
+		for (int32 i = 0; i < 6; ++i)
+		{
+			ADO_NS::FOpticsVertexOffender O;
+			O.VertexIndex = 100 + i;
+			O.IssueType = TEXT("TEST_ISSUE");
+			O.SeverityMm = (i == 3) ? -25.0f : static_cast<float>(i * 3.0f);
+			O.LocationCm = (i == 2) ? FVector(NAN, INFINITY, -INFINITY) : FVector(1.0, 2.0, 3.0);
+			RawOffenders.Add(O);
+		}
+		ADO_NS::FinalizeTopOpticsOffenders(RawOffenders, 4);
+		TestEqual(TEXT("6a FinalizeTopOpticsOffenders trims to MaxKeep=4"), RawOffenders.Num(), 4);
+		TestEqual(TEXT("6a Highest |SeverityMm| (-25 mm) sorts first"), RawOffenders[0].VertexIndex, 103);
+		TestEqual(TEXT("6a Second highest |SeverityMm| (15 mm) sorts second"), RawOffenders[1].VertexIndex, 105);
+
+		// Verify strict-weak-ordering stability on closely spaced values that broke epsilon comparators
+		TArray<ADO_NS::FOpticsVertexOffender> CloseOffenders;
+		{
+			ADO_NS::FOpticsVertexOffender A; A.VertexIndex = 10; A.SeverityMm = 1.00016f; A.IssueType = TEXT("T");
+			ADO_NS::FOpticsVertexOffender B; B.VertexIndex = 5;  B.SeverityMm = 1.00008f; B.IssueType = TEXT("T");
+			ADO_NS::FOpticsVertexOffender C; C.VertexIndex = 1;  C.SeverityMm = 1.00000f; C.IssueType = TEXT("T");
+			CloseOffenders = { C, B, A };
+			ADO_NS::FinalizeTopOpticsOffenders(CloseOffenders, 16);
+			TestEqual(TEXT("6a Strict weak ordering puts 1.00016 first"), CloseOffenders[0].VertexIndex, 10);
+			TestEqual(TEXT("6a Strict weak ordering puts 1.00008 second"), CloseOffenders[1].VertexIndex, 5);
+			TestEqual(TEXT("6a Strict weak ordering puts 1.00000 third"), CloseOffenders[2].VertexIndex, 1);
+		}
+
+		// Verify PushBoundedOpticsOffender retains a late 99 mm peak offender after filling 64 tiny 1 mm entries
+		TArray<ADO_NS::FOpticsVertexOffender> BoundedOffenders;
+		for (int32 i = 0; i < 64; ++i)
+		{
+			ADO_NS::FOpticsVertexOffender SmallOff;
+			SmallOff.VertexIndex = i;
+			SmallOff.SeverityMm = 1.0f;
+			SmallOff.IssueType = TEXT("TINY");
+			ADO_NS::PushBoundedOpticsOffender(BoundedOffenders, MoveTemp(SmallOff), 64);
+		}
+		{
+			ADO_NS::FOpticsVertexOffender LatePeak;
+			LatePeak.VertexIndex = 9999;
+			LatePeak.SeverityMm = 99.0f;
+			LatePeak.IssueType = TEXT("LATE_PEAK");
+			ADO_NS::PushBoundedOpticsOffender(BoundedOffenders, MoveTemp(LatePeak), 64);
+			ADO_NS::FinalizeTopOpticsOffenders(BoundedOffenders, 16);
+			TestEqual(TEXT("6a PushBoundedOpticsOffender preserves late 99 mm peak offender"), BoundedOffenders[0].VertexIndex, 9999);
+		}
+
+		// Verify CloserDepthBiasCm protects opaque GPU normal-mapped pixels on mixed meshes (e.g. MetaHuman Face tearlines)
+		{
+			ADO_NS::FActualGpuMeshReadbackData MixQuad;
+			MixQuad.WorldPositions = { FVector(-25, 0, -25), FVector(25, 0, -25), FVector(25, 0, 25), FVector(-25, 0, 25) };
+			MixQuad.WorldNormals = { FVector(0, 1, 0), FVector(0, 1, 0), FVector(0, 1, 0), FVector(0, 1, 0) };
+			MixQuad.Indices = { 0, 2, 1, 0, 3, 2 };
+			MixQuad.ValidSectionVertexMask.Init(true, 4);
+
+			const int32 MRes = 32;
+			ADO_NS::FAovFrame MixFrame;
+			MixFrame.Width = MRes;
+			MixFrame.Height = MRes;
+			// GPU rendered opaque surface at depth 100.05 cm (0.05 cm farther than software 100.0 cm jitter!) with normal (0.3, 0.9, 0.3)
+			MixFrame.DepthPixels.Init(FLinearColor(100.05f, 0.0f, 0.0f, 1.0f), MRes * MRes);
+			MixFrame.NormalPixels.Init(FLinearColor(0.3f, 0.9f, 0.3f, 1.0f), MRes * MRes);
+			MixFrame.BaseColorPixels.Init(FLinearColor(0.5f, 0.4f, 0.3f, 1.0f), MRes * MRes);
+			const FVector MCamLoc(0.0, 100.0, 0.0);
+			const FRotator MCamRot = (FVector::ZeroVector - MCamLoc).Rotation();
+			const int32 MCenter = (MRes / 2) * MRes + (MRes / 2);
+			ADO_NS::MergeSoftwareTranslucentIntoAovFrame(MixFrame, { &MixQuad }, MCamLoc, MCamRot, false, 35.0f, MRes, 500.0f, true, nullptr, 0.25f);
+			TestTrue(TEXT("6a CloserDepthBiasCm=0.25 protects opaque GPU normal map from 0.05 cm raster jitter"),
+				FMath::IsNearlyEqual(MixFrame.NormalPixels[MCenter].R, 0.3f, 0.01f));
+		}
+
+		const TArray<ADO_NS::FOpticsJsonMetric> TestMetrics = {
+			ADO_NS::FOpticsJsonMetric::Number(TEXT("finiteVal"), 12.5),
+			ADO_NS::FOpticsJsonMetric::Number(TEXT("nanVal"), static_cast<double>(NAN)),
+			ADO_NS::FOpticsJsonMetric::Number(TEXT("infVal"), static_cast<double>(INFINITY)),
+			ADO_NS::FOpticsJsonMetric::Str(TEXT("tag"), TEXT("wave7b")),
+			ADO_NS::FOpticsJsonMetric::Bool(TEXT("flag"), true),
+		};
+		const TArray<FString> TestCodes = { TEXT("SAMPLE_CODE") };
+		const FString BuiltJson = ADO_NS::BuildOpticsSummaryJson(
+			TEXT("UnitCalibration"), false, TEXT("SAMPLE_CODE"), TestCodes, TestMetrics, RawOffenders, 4);
+		TSharedPtr<FJsonObject> ParsedJson;
+		TestTrue(TEXT("6a BuildOpticsSummaryJson produces valid parseable JSON even with NaN/Inf inputs"),
+			ParseSummaryJsonHelper(BuiltJson, ParsedJson));
+		if (ParsedJson.IsValid())
+		{
+			TestEqual(TEXT("6a lensName matches"), ParsedJson->GetStringField(TEXT("lensName")), FString(TEXT("UnitCalibration")));
+			TestFalse(TEXT("6a passed matches"), ParsedJson->GetBoolField(TEXT("passed")));
+			TestTrue(TEXT("6a finiteVal preserved"), FMath::IsNearlyEqual(ParsedJson->GetNumberField(TEXT("finiteVal")), 12.5, 0.01));
+			TestTrue(TEXT("6a nanVal sanitized to 0.0"), FMath::IsNearlyZero(ParsedJson->GetNumberField(TEXT("nanVal")), 0.01));
+			TestTrue(TEXT("6a infVal sanitized to 0.0"), FMath::IsNearlyZero(ParsedJson->GetNumberField(TEXT("infVal")), 0.01));
+			const TArray<TSharedPtr<FJsonValue>>* OffArr = nullptr;
+			TestTrue(TEXT("6a topOffenders array present with 4 entries"),
+				ParsedJson->TryGetArrayField(TEXT("topOffenders"), OffArr) && OffArr && OffArr->Num() == 4);
+		}
+
+		// 6b: Headless Modular Body ROI Anchoring Parity in ContourSymmetry & MorphologyOptics
+		UMaterialInterface* NonFallbackMat = LoadObject<UMaterialInterface>(nullptr, TEXT("/Engine/BasicShapes/BasicShapeMaterial.BasicShapeMaterial"));
+		TStrongObjectPtr<USkeletalMesh> HeadlessBodyMesh = BuildWave7BHumanoidTorsoOrSkirtMesh(TEXT("Wave7B_HeadlessBody"), false, false, NonFallbackMat);
+		TStrongObjectPtr<USkeletalMesh> FullBodyMesh = BuildWave7BHumanoidTorsoOrSkirtMesh(TEXT("Wave7B_FullBody"), true, false, NonFallbackMat);
+
+		AActor* HeadlessAct = Scene.GetWorld()->SpawnActor<AActor>();
+		USkeletalMeshComponent* HeadlessComp = NewObject<USkeletalMeshComponent>(HeadlessAct, TEXT("Body"));
+		HeadlessComp->SetSkeletalMesh(HeadlessBodyMesh.Get());
+		HeadlessAct->SetRootComponent(HeadlessComp);
+		HeadlessComp->RegisterComponent();
+		HeadlessComp->AllocateTransformData();
+
+		AActor* FullAct = Scene.GetWorld()->SpawnActor<AActor>();
+		USkeletalMeshComponent* FullComp = NewObject<USkeletalMeshComponent>(FullAct, TEXT("Body"));
+		FullComp->SetSkeletalMesh(FullBodyMesh.Get());
+		FullAct->SetRootComponent(FullComp);
+		FullComp->RegisterComponent();
+		FullComp->AllocateTransformData();
+
+		const ADO_NS::FContourAndSymmetryReport HeadlessContour = ADO_NS::RunContourAndSymmetryDataOptics(HeadlessComp, 128);
+		const ADO_NS::FContourAndSymmetryReport FullContour = ADO_NS::RunContourAndSymmetryDataOptics(FullComp, 128);
+		float HeadlessBustBandZ = -1.0f;
+		float FullBustBandZ = -1.0f;
+		for (const ADO_NS::FContourCrossSectionBand& B : HeadlessContour.CrossSectionBands)
+		{
+			if (B.BandName.ToString().Contains(TEXT("Bust"))) { HeadlessBustBandZ = B.WorldZCm; break; }
+		}
+		for (const ADO_NS::FContourCrossSectionBand& B : FullContour.CrossSectionBands)
+		{
+			if (B.BandName.ToString().Contains(TEXT("Bust"))) { FullBustBandZ = B.WorldZCm; break; }
+		}
+		TestTrue(FString::Printf(TEXT("6b ContourSymmetry Bust band anchored consistently headless (%.1f cm) vs full-with-head (%.1f cm)"),
+			HeadlessBustBandZ, FullBustBandZ),
+			HeadlessBustBandZ > 110.0f && FullBustBandZ > 110.0f && FMath::Abs(HeadlessBustBandZ - FullBustBandZ) <= 3.0f);
+		TSharedPtr<FJsonObject> ContourJson;
+		TestTrue(TEXT("6b ContourSymmetry SummaryJson valid JSON"),
+			ParseSummaryJsonHelper(HeadlessContour.SummaryJson, ContourJson) &&
+			ContourJson->GetStringField(TEXT("lensName")) == TEXT("RunContourAndSymmetryDataOptics"));
+
+		const ADO_NS::FMorphologyOpticsReport HeadlessMorph = ADO_NS::AuditAnatomicalCrossSectionsAndContinuumOptics(HeadlessComp);
+		const ADO_NS::FMorphologyOpticsReport FullMorph = ADO_NS::AuditAnatomicalCrossSectionsAndContinuumOptics(FullComp);
+		TestTrue(FString::Printf(TEXT("6b MorphologyOptics SliceApexElevationCm parity headless (%.1f cm) vs full-with-head (%.1f cm)"),
+			HeadlessMorph.SliceApexElevationCm, FullMorph.SliceApexElevationCm),
+			HeadlessMorph.HorizontalLoopSegmentCount > 0 &&
+			FullMorph.HorizontalLoopSegmentCount > 0 &&
+			FMath::Abs(HeadlessMorph.SliceApexElevationCm - FullMorph.SliceApexElevationCm) <= 2.0f);
+		TSharedPtr<FJsonObject> MorphJson;
+		TestTrue(TEXT("6b MorphologyOptics SummaryJson valid JSON"),
+			ParseSummaryJsonHelper(HeadlessMorph.SummaryJson, MorphJson) &&
+			MorphJson->GetStringField(TEXT("lensName")) == TEXT("AuditAnatomicalCrossSectionsAndContinuumOptics"));
+
+		// 6c: Standalone Skirt Rim Classification (SilhouetteAndTrimOptics): top rim at Z=92 cm MUST be Waistband, NOT Neckline!
+		TStrongObjectPtr<USkeletalMesh> SkirtMesh = BuildWave7BHumanoidTorsoOrSkirtMesh(TEXT("Wave7B_StandaloneSkirt"), false, true, NonFallbackMat);
+		AActor* SkirtAct = Scene.GetWorld()->SpawnActor<AActor>();
+		USkeletalMeshComponent* SkirtComp = NewObject<USkeletalMeshComponent>(SkirtAct, TEXT("Skirt"));
+		SkirtComp->SetSkeletalMesh(SkirtMesh.Get());
+		SkirtAct->SetRootComponent(SkirtComp);
+		SkirtComp->RegisterComponent();
+		SkirtComp->AllocateTransformData();
+
+		const ADO_NS::FSilhouetteAndTrimReport SkirtRep = ADO_NS::AuditSilhouetteAndTrimFidelity(SkirtComp);
+		bool bSawWaistband = false;
+		bool bSawHem = false;
+		for (const ADO_NS::FTrimRimLoopSummary& Loop : SkirtRep.RimLoops)
+		{
+			if (Loop.LoopRole == TEXT("Waistband")) { bSawWaistband = true; }
+			if (Loop.LoopRole == TEXT("Hem")) { bSawHem = true; }
+		}
+		TestTrue(TEXT("6c Standalone skirt top open rim classified as Waistband"), bSawWaistband);
+		TestFalse(TEXT("6c Standalone skirt does NOT misclassify Waistband as Neckline"), SkirtRep.bDetectedNecklineLoop);
+		TestTrue(TEXT("6c Standalone skirt bottom open rim classified as Hem"), bSawHem && SkirtRep.bDetectedHemLoop);
+
+		// 6d: Translucent MeshFourAngle depth-proxy + Tier-1 SummaryJson parity across untouched lenses
+		TStrongObjectPtr<UMaterial> SheerMat(NewObject<UMaterial>(GetTransientPackage(), NAME_None, RF_Transient));
+		SheerMat->BlendMode = BLEND_Translucent;
+		SheerMat->TwoSided = true;
+		UMaterialExpressionConstant3Vector* SheerCol = NewObject<UMaterialExpressionConstant3Vector>(SheerMat.Get());
+		SheerCol->Constant = FLinearColor(0.32f, 0.44f, 0.56f, 1.0f);
+		SheerMat->GetExpressionCollection().AddExpression(SheerCol);
+		SheerMat->GetEditorOnlyData()->BaseColor.Connect(0, SheerCol);
+		SheerMat->PreEditChange(nullptr);
+		SheerMat->PostEditChange();
+
+		AActor* SheerOwner = nullptr;
+		TArray<FSimpleQuadMeshSpec> SheerBox = {
+			{ FVector(0, 18, 0), FVector::XAxisVector, FVector::ZAxisVector, FVector(0, 1, 0), 18.0, 18.0 },
+			{ FVector(0, -18, 0), FVector::XAxisVector, FVector::ZAxisVector, FVector(0, -1, 0), 18.0, 18.0 },
+			{ FVector(18, 0, 0), FVector::YAxisVector, FVector::ZAxisVector, FVector(1, 0, 0), 18.0, 18.0 },
+			{ FVector(-18, 0, 0), FVector::YAxisVector, FVector::ZAxisVector, FVector(-1, 0, 0), 18.0, 18.0 },
+			{ FVector(0, 0, 18), FVector::XAxisVector, FVector::YAxisVector, FVector(0, 0, 1), 18.0, 18.0 },
+			{ FVector(0, 0, -18), FVector::XAxisVector, FVector::YAxisVector, FVector(0, 0, -1), 18.0, 18.0 },
+		};
+		UDynamicMeshComponent* SheerComp = SpawnDynamicQuadsComponent(Scene, SheerOwner, SheerBox, SheerMat.Get());
+		const ADO_NS::FFourAngleMeshReport SheerFour = ADO_NS::RunMeshFourAngleDataOptics(
+			SheerComp, FVector::ZeroVector, FVector(0.0, 1.0, 0.0), 25.0f, TEXT(""), TEXT(""), 35.0f, nullptr, 128);
+		TestEqual(TEXT("6d Translucent MeshFourAngle evaluates all 4 views"), SheerFour.EvaluatedViewCount, 4);
+		TestNotEqual(TEXT("6d Translucent MeshFourAngle never returns MESH_EMPTY_OR_NOT_VISIBLE"),
+			SheerFour.FailureCode, FString(TEXT("MESH_EMPTY_OR_NOT_VISIBLE")));
+		TSharedPtr<FJsonObject> FourJson, BareJson, GloveJson, IntraJson, PieJson, DeformJson, SettleJson;
+		TestTrue(TEXT("6d MeshFourAngle SummaryJson valid"), ParseSummaryJsonHelper(SheerFour.SummaryJson, FourJson));
+		TestTrue(TEXT("6d MeshDataOptics ViewStamp[0] SummaryJson valid"),
+			SheerFour.ViewStamps.Num() > 0 && ParseSummaryJsonHelper(SheerFour.ViewStamps[0].SummaryJson, DeformJson));
+
+		const ADO_NS::FBareSkinOpticsReport BareRep = ADO_NS::AuditCharacterBareSkinAndTexturePurity(HeadlessComp);
+		TestTrue(TEXT("6d BareSkinOptics SummaryJson valid"), ParseSummaryJsonHelper(BareRep.SummaryJson, BareJson));
+
+		const ADO_NS::FBodyGloveOpticsReport GloveRep = ADO_NS::RunTransitionalGarmentConformityOptics(HeadlessComp, nullptr, nullptr);
+		TestTrue(TEXT("6d BodyGloveOptics SummaryJson valid"), ParseSummaryJsonHelper(GloveRep.SummaryJson, GloveJson));
+
+		ADO_NS::FIntraMeshDynamicsConfig IntraCfg7B;
+		IntraCfg7B.TemporalSubsteps = 2;
+		const ADO_NS::FIntraMeshDynamicsReport IntraRep7B = ADO_NS::AuditIntraMeshCollisionAndTissueDynamicsOptics(HeadlessComp, nullptr, IntraCfg7B);
+		TestTrue(TEXT("6d IntraMeshDynamics SummaryJson valid"), ParseSummaryJsonHelper(IntraRep7B.SummaryJson, IntraJson));
+
+		const ADO_NS::FPieLifecycleReadinessReport PieRep7B = ADO_NS::AuditPieLifecycleAndPackageSyncOptics(HeadlessAct, TEXT(""), false, Scene.GetWorld());
+		TestTrue(TEXT("6d PieLifecycleSync SummaryJson valid"), ParseSummaryJsonHelper(PieRep7B.SummaryJson, PieJson));
+
+		const ADO_NS::FSurfaceDeformationDiffReport DefRep7B = ADO_NS::CompareMeshSurfaceDeformationOptics(HeadlessComp, FullComp, FVector::ZeroVector, 0.0f, 1.0f, 0.0f, 96, TEXT(""));
+		TestTrue(TEXT("6d SurfaceDeformationDiff SummaryJson valid"), ParseSummaryJsonHelper(DefRep7B.SummaryJson, DeformJson));
+
+		const ADO_NS::FClothSettleDeltaReport SettleRep7B = ADO_NS::RunClothSettleDeltaOptics(HeadlessComp, SkirtComp, 2, 1.0f / 60.0f);
+		TestTrue(TEXT("6d ClothSettleDelta SummaryJson valid"), ParseSummaryJsonHelper(SettleRep7B.SummaryJson, SettleJson));
 	}
 
 	return true;

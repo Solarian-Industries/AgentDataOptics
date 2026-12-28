@@ -1755,6 +1755,32 @@ namespace ADO_NS
 			if (BeltGpu) SoftMeshes.Add(BeltGpu);
 			FCaptureSession::SoftwareRasterizeAovFrame(SoftMeshes, CamLoc, CamRot, /*bOrthographic=*/false, CamFovDeg, SafeRes, Aov);
 		}
+		else if (Session.HasHardwareRhi())
+		{
+			// Supplement sheer/translucent drape garments or belts into Aov depth & geometric normals while keeping live GPU HDR
+			// and protecting opaque normal-mapped pixels on mixed components with a 0.25 cm bias!
+			TArray<const FActualGpuMeshReadbackData*> PureTransDrapeGeoms;
+			TArray<const FActualGpuMeshReadbackData*> MixedTransDrapeGeoms;
+			auto CollectDrapeTrans = [&](UPrimitiveComponent* Comp, const FActualGpuMeshReadbackData* Geom)
+			{
+				if (IsValid(Comp) && Geom && Geom->Indices.Num() >= 3 && DoesComponentUseAnyTranslucentMaterial(Comp))
+				{
+					(IsComponentPurelyTranslucentMaterial(Comp) ? PureTransDrapeGeoms : MixedTransDrapeGeoms).Add(Geom);
+				}
+			};
+			CollectDrapeTrans(GarmentComponent, GarmentGpu);
+			CollectDrapeTrans(OptionalCinchBeltComponent, BeltGpu);
+			CollectDrapeTrans(BodyComponent, BodyGpu);
+			const float MaxDrapeD = static_cast<float>(CamDistCm + BoundsRadius * 4.0);
+			if (PureTransDrapeGeoms.Num() > 0)
+			{
+				MergeSoftwareTranslucentIntoAovFrame(Aov, PureTransDrapeGeoms, CamLoc, CamRot, /*bOrthographic=*/false, CamFovDeg, SafeRes, MaxDrapeD, /*bPreserveExistingHdr=*/true, nullptr, 0.0f);
+			}
+			if (MixedTransDrapeGeoms.Num() > 0)
+			{
+				MergeSoftwareTranslucentIntoAovFrame(Aov, MixedTransDrapeGeoms, CamLoc, CamRot, /*bOrthographic=*/false, CamFovDeg, SafeRes, MaxDrapeD, /*bPreserveExistingHdr=*/true, nullptr, 0.25f);
+			}
+		}
 
 		Report.bSuccess = true;
 		Report.bUsedHardwareRhi = Session.HasHardwareRhi() && GarmentGpu->bReadFromGpuVram;

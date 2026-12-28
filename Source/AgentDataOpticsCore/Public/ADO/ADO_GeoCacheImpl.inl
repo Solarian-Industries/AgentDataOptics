@@ -626,17 +626,84 @@ namespace ADO_NS
 
 			Report.bPassed = (NonFiniteVertexCount == 0 && Report.ComparedVertexCount > 0 && Report.FailureCode == TEXT("NONE"));
 
+			{
+				const float OffenderFloorMm = (MaxAllowedErrorMm > 0.0f) ? FMath::Min(MaxAllowedErrorMm * 0.5f, 1.0f) : 0.5f;
+				for (int32 v = 0; v < PerVertErrMm.Num() && v < TargetGeom->WorldPositions.Num(); ++v)
+				{
+					const float EMm = PerVertErrMm[v];
+					if (FMath::IsFinite(EMm) && EMm > OffenderFloorMm)
+					{
+						FOpticsVertexOffender Off;
+						Off.VertexIndex = v;
+						Off.IssueType = (MaxAllowedErrorMm > 0.0f && EMm > MaxAllowedErrorMm)
+							? TEXT("GEOCACHE_MAX_ERROR_EXCEEDED")
+							: TEXT("GEOCACHE_SURFACE_DEVIATION");
+						Off.RegionName = TEXT("Surface");
+						Off.LocationCm = TargetGeom->WorldPositions[v];
+						Off.SeverityMm = EMm;
+						Off.SecondaryMetricMm = Report.RmseMm;
+						Off.Detail = FString::Printf(TEXT("Vertex %d deviates %.2f mm from ground-truth GeometryCache."), v, EMm);
+						Report.TopOffenders.Add(MoveTemp(Off));
+					}
+				}
+				FinalizeTopOpticsOffenders(Report.TopOffenders, 16);
+				TArray<FString> GeoCodes;
+				if (!Report.FailureCode.IsEmpty() && Report.FailureCode != TEXT("NONE")) GeoCodes.Add(Report.FailureCode);
+				const FOpticsJsonMetric Metrics[] = {
+					FOpticsJsonMetric::Str(TEXT("componentName"), Report.ComponentName),
+					FOpticsJsonMetric::Str(TEXT("geometryCacheName"), Report.GeometryCacheName),
+					FOpticsJsonMetric::Bool(TEXT("usedHardwareRhi"), Report.bUsedHardwareRhi),
+					FOpticsJsonMetric::Bool(TEXT("usedExactVertexIndexMatch"), Report.bUsedExactVertexIndexMatch),
+					FOpticsJsonMetric::Number(TEXT("comparedVertexCount"), Report.ComparedVertexCount),
+					FOpticsJsonMetric::Number(TEXT("rmseMm"), Report.RmseMm),
+					FOpticsJsonMetric::Number(TEXT("meanErrorMm"), Report.MeanErrorMm),
+					FOpticsJsonMetric::Number(TEXT("p95ErrorMm"), Report.P95ErrorMm),
+					FOpticsJsonMetric::Number(TEXT("maxErrorMm"), Report.MaxErrorMm),
+					FOpticsJsonMetric::Number(TEXT("meanNormalErrorDeg"), Report.MeanNormalErrorDeg),
+					FOpticsJsonMetric::Number(TEXT("maxNormalErrorDeg"), Report.MaxNormalErrorDeg)
+				};
+				Report.SummaryJson = BuildOpticsSummaryJson(
+					TEXT("CompareMeshToGeometryCacheOptics"),
+					Report.bPassed,
+					Report.FailureCode.IsEmpty() ? TEXT("NONE") : Report.FailureCode,
+					GeoCodes,
+					Metrics,
+					Report.TopOffenders,
+					16);
+			}
+
 			if (!OptionalDiagnosticStripPngPath.IsEmpty() && Bounds.IsValid)
 			{
 				const FVector Center = Bounds.GetCenter();
 				const float Span = FMath::Max(static_cast<float>(Bounds.GetSize().GetMax()), 20.0f);
-				const FVector CamDir = TargetComponent->GetComponentQuat().RotateVector(FVector::RightVector).GetSafeNormal();
-				const FVector CamLoc = Center + CamDir * FMath::Max(Span * 2.4f, 90.0f);
-				const FRotator CamRot = (Center - CamLoc).Rotation();
+				FIntrinsicCharacterFrame CamFrame;
+				bool bHasCamFrame = false;
+				if (const USkinnedMeshComponent* SkComp = Cast<USkinnedMeshComponent>(TargetComponent))
+				{
+					CamFrame = DeriveIntrinsicCharacterFrame(SkComp, /*bAllowRefPoseFallback=*/true);
+					bHasCamFrame = true;
+				}
+				else if (TargetComponent->GetOwner())
+				{
+					CamFrame = DeriveActorLookdevFrame(TargetComponent->GetOwner());
+					bHasCamFrame = true;
+				}
+				const FVector CamDir = (bHasCamFrame && !CamFrame.FwdAxis.IsNearlyZero())
+					? CamFrame.FwdAxis
+					: TargetComponent->GetComponentQuat().RotateVector(FVector::RightVector).GetSafeNormal();
+				const FVector CamUp = (bHasCamFrame && !CamFrame.UpAxis.IsNearlyZero()) ? CamFrame.UpAxis : FVector::UpVector;
+				const float CamDist = FMath::Max(Span * 2.4f, 90.0f);
+				const FVector CamLoc = Center + CamDir * CamDist;
+				const FRotator CamRot = FRotationMatrix::MakeFromXZ((Center - CamLoc).GetSafeNormal(), CamUp).Rotator();
 				FAovFrame Aov;
 				if (Session.HasHardwareRhi())
 				{
 					Session.CaptureAovFrame(Comps, CamLoc, CamRot, /*bOrtho=*/true, Span * 1.25f, /*bBase=*/true, /*bHdr=*/true, Aov);
+					if (TargetGeom && TargetGeom->Indices.Num() >= 3 && DoesComponentUseAnyTranslucentMaterial(TargetComponent))
+					{
+						const float GeoTransBias = IsComponentPurelyTranslucentMaterial(TargetComponent) ? 0.0f : 0.25f;
+						MergeSoftwareTranslucentIntoAovFrame(Aov, { TargetGeom }, CamLoc, CamRot, /*bOrthographic=*/true, Span * 1.25f, SafeRes, CamDist + Span * 2.0f, /*bPreserveExistingHdr=*/true, nullptr, GeoTransBias);
+					}
 				}
 				else
 				{

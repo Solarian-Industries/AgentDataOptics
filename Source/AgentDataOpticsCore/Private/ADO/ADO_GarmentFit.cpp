@@ -2794,6 +2794,55 @@ namespace ADO_NS
 			Report.FailureCode = PostFit.FailureCode;
 		}
 
+		Report.TopOffenders = PostFit.TopOffenders;
+		if (Report.bDetectedColliderInflationHover)
+		{
+			FOpticsVertexOffender Off;
+			Off.IssueType = TEXT("COLLIDER_CAPSULE_INFLATION_HOVER");
+			Off.RegionName = TEXT("SupportZones");
+			Off.LocationCm = ClothComponent->GetComponentLocation();
+			Off.SeverityMm = Report.SupportZoneClearanceDeltaMm;
+			Off.SecondaryMetricMm = Report.PostSimSupportClearanceP50Mm;
+			Off.Detail = FString::Printf(TEXT("Support-zone P50 clearance inflated by %+.2f mm (%.1f -> %.1f mm)."),
+				Report.SupportZoneClearanceDeltaMm, Report.PreSimSupportClearanceP50Mm, Report.PostSimSupportClearanceP50Mm);
+			Report.TopOffenders.Add(MoveTemp(Off));
+		}
+		if (Report.bDetectedFrozenRigidCloth)
+		{
+			FOpticsVertexOffender Off;
+			Off.IssueType = TEXT("FROZEN_RIGID_CLOTH_SIM");
+			Off.RegionName = TEXT("FreeDrape");
+			Off.LocationCm = ClothComponent->GetComponentLocation();
+			Off.SeverityMm = FMath::Max(0.0f, MinExpectedFreeDrapeSagMm - FMath::Max(Report.FreeDrapeSagDeltaMm, FreeDrapeDispP75Mm));
+			Off.SecondaryMetricMm = Report.FreeDrapeSagDeltaMm;
+			Off.Detail = FString::Printf(TEXT("Frozen/rigid cloth sim: sag=%.2f mm, P75 disp=%.2f mm over %d substeps."),
+				Report.FreeDrapeSagDeltaMm, FreeDrapeDispP75Mm, Report.SimulatedSubsteps);
+			Report.TopOffenders.Add(MoveTemp(Off));
+		}
+		FinalizeTopOpticsOffenders(Report.TopOffenders, 16);
+		{
+			TArray<FString> SettleCodes;
+			if (!Report.FailureCode.IsEmpty() && Report.FailureCode != TEXT("NONE")) SettleCodes.Add(Report.FailureCode);
+			const FOpticsJsonMetric Metrics[] = {
+				FOpticsJsonMetric::Str(TEXT("clothComponentName"), Report.ClothComponentName),
+				FOpticsJsonMetric::Number(TEXT("simulatedSubsteps"), Report.SimulatedSubsteps),
+				FOpticsJsonMetric::Number(TEXT("preSimSupportClearanceP50Mm"), Report.PreSimSupportClearanceP50Mm),
+				FOpticsJsonMetric::Number(TEXT("postSimSupportClearanceP50Mm"), Report.PostSimSupportClearanceP50Mm),
+				FOpticsJsonMetric::Number(TEXT("supportZoneClearanceDeltaMm"), Report.SupportZoneClearanceDeltaMm),
+				FOpticsJsonMetric::Number(TEXT("freeDrapeSagDeltaMm"), Report.FreeDrapeSagDeltaMm),
+				FOpticsJsonMetric::Bool(TEXT("detectedColliderInflationHover"), Report.bDetectedColliderInflationHover),
+				FOpticsJsonMetric::Bool(TEXT("detectedFrozenRigidCloth"), Report.bDetectedFrozenRigidCloth)
+			};
+			Report.SummaryJson = BuildOpticsSummaryJson(
+				TEXT("RunClothSettleDeltaOptics"),
+				Report.bPassed,
+				Report.FailureCode.IsEmpty() ? TEXT("NONE") : Report.FailureCode,
+				SettleCodes,
+				Metrics,
+				Report.TopOffenders,
+				16);
+		}
+
 		Report.SummaryLog = FString::Printf(
 			TEXT("[AgentDataOptics — ClothSettle] %s (%d substeps%s) | Verdict=%s (%s) | SupportP50: %.1fmm -> %.1fmm (Delta=%+.1fmm) | SkirtSag=%.2fmm DrapeDispP75=%.2fmm"),
 			*Report.ClothComponentName,

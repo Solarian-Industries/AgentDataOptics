@@ -7,6 +7,7 @@
 
 #include "CoreMinimal.h"
 #include "ADO/ADO_Config.h"
+#include "ADO/ADO_Types.h"
 
 #ifndef ADO_WITH_MORPHOLOGY_OPTICS
 	#define ADO_WITH_MORPHOLOGY_OPTICS 1
@@ -114,8 +115,10 @@ namespace ADO_NS
 
 		bool bContinuumMonotonic = true;
 		TArray<FMorphContinuumTierSample> ContinuumTiers;
+		TArray<FOpticsVertexOffender> TopOffenders;
 
 		FString DiagnosticStripPngPath;
+		FString SummaryJson;
 		FString SummaryLog;
 	};
 

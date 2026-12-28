@@ -87,6 +87,16 @@ namespace ADO_NS
 				OutComp = Comp;
 				return true;
 			}
+			if (USkinnedAsset* SkinnedCloth = Cast<USkinnedAsset>(Obj))
+			{
+				if (USkinnedMeshComponent* Comp = SpawnTransientChaosClothComponent(SkinnedCloth, *OwnedScene))
+				{
+					Comp->SetWorldTransform(SpawnTransform);
+					Comp->UpdateBounds();
+					OutComp = Comp;
+					return true;
+				}
+			}
 			return false;
 		}
 	}
@@ -643,6 +653,18 @@ namespace ADO_NS
 			{
 				++Report.PinnedBorderVertexCount;
 				Report.PinnedBorderMaxDriftMm = FMath::Max(Report.PinnedBorderMaxDriftMm, DispMm);
+				if (DispMm > MaxAllowedPinnedBorderDriftMm)
+				{
+					FOpticsVertexOffender Off;
+					Off.VertexIndex = v;
+					Off.IssueType = TEXT("DEFORM_PINNED_BORDER_DRIFT");
+					Off.RegionName = TEXT("PinnedBorder");
+					Off.LocationCm = DP;
+					Off.SeverityMm = DispMm;
+					Off.SecondaryMetricMm = MaxAllowedPinnedBorderDriftMm;
+					Off.Detail = FString::Printf(TEXT("Pinned border vertex %d drifted %.2f mm (limit %.2f mm)."), v, DispMm, MaxAllowedPinnedBorderDriftMm);
+					PushBoundedOpticsOffender(Report.TopOffenders, MoveTemp(Off), 64);
+				}
 			}
 			else
 			{
@@ -705,14 +727,93 @@ namespace ADO_NS
 
 		Report.bPassed = (Report.FailureCode == TEXT("NONE"));
 
+		{
+			if (Report.TopOffenders.Num() < 16 && Report.PeakDisplacementMm > 0.1f)
+			{
+				const float DispFloorMm = FMath::Max(Report.P95DisplacementMm, 0.5f);
+				for (int32 v = 0; v < PerVertDispMm.Num() && v < DefGeom->WorldPositions.Num(); ++v)
+				{
+					const float DMm = PerVertDispMm[v];
+					if (FMath::IsFinite(DMm) && DMm >= DispFloorMm)
+					{
+						FOpticsVertexOffender Off;
+						Off.VertexIndex = v;
+						Off.IssueType = TEXT("DEFORM_PEAK_DISPLACEMENT");
+						Off.RegionName = TEXT("DeformedSurface");
+						Off.LocationCm = DefGeom->WorldPositions[v];
+						Off.SeverityMm = DMm;
+						Off.SecondaryMetricMm = Report.MeanDisplacementMm;
+						Off.Detail = FString::Printf(TEXT("Vertex %d displaced %.2f mm."), v, DMm);
+						PushBoundedOpticsOffender(Report.TopOffenders, MoveTemp(Off), 64);
+					}
+				}
+			}
+			if (Report.FoldedOrDegenerateTriangleCount > 0)
+			{
+				FOpticsVertexOffender Off;
+				Off.IssueType = TEXT("DEFORM_FOLDED_TRIANGLES");
+				Off.RegionName = TEXT("DeformedSurface");
+				Off.LocationCm = Report.WorstDisplacementWorldLocation;
+				Off.SeverityMm = static_cast<float>(Report.FoldedOrDegenerateTriangleCount) * 10.0f;
+				Off.Detail = FString::Printf(TEXT("%d folded or degenerate triangles detected."), Report.FoldedOrDegenerateTriangleCount);
+				Report.TopOffenders.Add(MoveTemp(Off));
+			}
+			FinalizeTopOpticsOffenders(Report.TopOffenders, 16);
+			TArray<FString> DefCodes;
+			if (!Report.FailureCode.IsEmpty() && Report.FailureCode != TEXT("NONE")) DefCodes.Add(Report.FailureCode);
+			const FOpticsJsonMetric Metrics[] = {
+				FOpticsJsonMetric::Str(TEXT("baselineName"), Report.BaselineName),
+				FOpticsJsonMetric::Str(TEXT("deformedName"), Report.DeformedName),
+				FOpticsJsonMetric::Bool(TEXT("usedHardwareRhi"), Report.bUsedHardwareRhi),
+				FOpticsJsonMetric::Number(TEXT("displacedVertexCount"), Report.DisplacedVertexCount),
+				FOpticsJsonMetric::Number(TEXT("peakDisplacementMm"), Report.PeakDisplacementMm),
+				FOpticsJsonMetric::Number(TEXT("p95DisplacementMm"), Report.P95DisplacementMm),
+				FOpticsJsonMetric::Number(TEXT("meanDisplacementMm"), Report.MeanDisplacementMm),
+				FOpticsJsonMetric::Number(TEXT("displacedVolumeCm3"), Report.DisplacedVolumeCm3),
+				FOpticsJsonMetric::Number(TEXT("rimNormalTiltGainDeg"), Report.RimNormalTiltGainDeg),
+				FOpticsJsonMetric::Number(TEXT("pinnedBorderMaxDriftMm"), Report.PinnedBorderMaxDriftMm),
+				FOpticsJsonMetric::Number(TEXT("foldedOrDegenerateTriangleCount"), Report.FoldedOrDegenerateTriangleCount),
+				FOpticsJsonMetric::Bool(TEXT("fallbackMaterialDetected"), Report.bFallbackMaterialDetected)
+			};
+			Report.SummaryJson = BuildOpticsSummaryJson(
+				TEXT("CompareMeshSurfaceDeformationOptics"),
+				Report.bPassed,
+				Report.FailureCode.IsEmpty() ? TEXT("NONE") : Report.FailureCode,
+				DefCodes,
+				Metrics,
+				Report.TopOffenders,
+				16);
+		}
+
+		FIntrinsicCharacterFrame DiffCamFrame;
+		bool bHasDiffCamFrame = false;
+		if (const USkinnedMeshComponent* DefSk = Cast<USkinnedMeshComponent>(DefComp))
+		{
+			DiffCamFrame = DeriveIntrinsicCharacterFrame(DefSk, /*bAllowRefPoseFallback=*/true);
+			bHasDiffCamFrame = true;
+		}
+		else if (DefComp && DefComp->GetOwner())
+		{
+			DiffCamFrame = DeriveActorLookdevFrame(DefComp->GetOwner());
+			bHasDiffCamFrame = true;
+		}
+		const FVector CamFwdAxis = (bHasDiffCamFrame && !DiffCamFrame.FwdAxis.IsNearlyZero())
+			? DiffCamFrame.FwdAxis
+			: (DefComp ? DefComp->GetComponentQuat().RotateVector(FVector::RightVector).GetSafeNormal() : FVector::RightVector);
+		const FVector CamUpAxis = (bHasDiffCamFrame && !DiffCamFrame.UpAxis.IsNearlyZero())
+			? DiffCamFrame.UpAxis
+			: FVector::UpVector;
+
 		if (Bounds.IsValid && DefSession.HasHardwareRhi() && BaseSession.HasHardwareRhi())
 		{
 			const FVector Center = Bounds.GetCenter();
 			const float Span = FMath::Max(static_cast<float>(Bounds.GetSize().GetMax()), 20.0f);
-			const FVector RCamLoc = Center + FVector(0.0, Span * 1.8, Span * 1.4);
-			const FRotator RCamRot = (Center - RCamLoc).Rotation();
+			const FVector RCamLoc = Center + CamFwdAxis * (Span * 1.8) + CamUpAxis * (Span * 1.4);
+			const FRotator RCamRot = FRotationMatrix::MakeFromXZ((Center - RCamLoc).GetSafeNormal(), CamUpAxis).Rotator();
 			const float OrthoW = Span * 1.35f;
 
+			// Deferred G-Buffer Roughness only has valid data on opaque/masked pixels written by GPU SceneDepth;
+			// never merge software translucent depth here or background clear 0.0 pixels will poison the roughness mean.
 			auto EvalRoughMean = [&](FCaptureSession& Sess, UPrimitiveComponent* Comp) -> float
 			{
 				FAovFrame DepthAov;
@@ -749,12 +850,17 @@ namespace ADO_NS
 		{
 			const FVector Center = Bounds.GetCenter();
 			const float Span = FMath::Max(static_cast<float>(Bounds.GetSize().GetMax()), 20.0f);
-			const FVector CamLoc = Center + FVector(0.0, Span * 1.8, Span * 1.4);
-			const FRotator CamRot = (Center - CamLoc).Rotation();
+			const FVector CamLoc = Center + CamFwdAxis * (Span * 1.8) + CamUpAxis * (Span * 1.4);
+			const FRotator CamRot = FRotationMatrix::MakeFromXZ((Center - CamLoc).GetSafeNormal(), CamUpAxis).Rotator();
 			FAovFrame Aov;
 			if (DefSession.HasHardwareRhi())
 			{
 				DefSession.CaptureAovFrame({ DefComp }, CamLoc, CamRot, /*bOrtho=*/true, Span * 1.35f, /*bBase=*/true, /*bHdr=*/true, Aov);
+				if (DefGeom && DefGeom->Indices.Num() >= 3 && DoesComponentUseAnyTranslucentMaterial(DefComp))
+				{
+					const float DefBias = IsComponentPurelyTranslucentMaterial(DefComp) ? 0.0f : 0.25f;
+					MergeSoftwareTranslucentIntoAovFrame(Aov, { DefGeom }, CamLoc, CamRot, /*bOrthographic=*/true, Span * 1.35f, SafeRes, Span * 6.0f + 100.0f, /*bPreserveExistingHdr=*/true, nullptr, DefBias);
+				}
 			}
 			else
 			{

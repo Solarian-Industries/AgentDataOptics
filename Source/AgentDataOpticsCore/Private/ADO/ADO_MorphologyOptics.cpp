@@ -775,22 +775,23 @@ namespace ADO_NS
 		}
 
 		// Derive intrinsic character frame (WorldOrigin, LeftAxis, FwdAxis, UpAxis) with anatomical polarity check
-		FVector UpAxis = EvalPrim->GetComponentTransform().GetUnitAxis(EAxis::Z).GetSafeNormal();
-		FVector LeftAxis = EvalPrim->GetComponentTransform().GetUnitAxis(EAxis::X).GetSafeNormal();
-		FVector FwdAxis = EvalPrim->GetComponentTransform().GetUnitAxis(EAxis::Y).GetSafeNormal();
-		if (UpAxis.IsNearlyZero()) UpAxis = FVector::UpVector;
-		if (LeftAxis.IsNearlyZero()) LeftAxis = FVector::ForwardVector;
-		if (FwdAxis.IsNearlyZero()) FwdAxis = FVector::RightVector;
-		FVector WorldOrigin = EvalPrim->GetComponentLocation();
+		FIntrinsicCharacterFrame CharFrame;
+		CharFrame.Origin = EvalPrim->GetComponentLocation();
+		CharFrame.UpAxis = EvalPrim->GetComponentTransform().GetUnitAxis(EAxis::Z).GetSafeNormal();
+		CharFrame.LeftAxis = EvalPrim->GetComponentTransform().GetUnitAxis(EAxis::X).GetSafeNormal();
+		CharFrame.FwdAxis = EvalPrim->GetComponentTransform().GetUnitAxis(EAxis::Y).GetSafeNormal();
+		if (CharFrame.UpAxis.IsNearlyZero()) CharFrame.UpAxis = FVector::UpVector;
+		if (CharFrame.LeftAxis.IsNearlyZero()) CharFrame.LeftAxis = FVector::ForwardVector;
+		if (CharFrame.FwdAxis.IsNearlyZero()) CharFrame.FwdAxis = FVector::RightVector;
 
 		if (EvalSkinned)
 		{
-			const FIntrinsicCharacterFrame CharFrame = DeriveIntrinsicCharacterFrame(EvalSkinned, /*bAllowRefPoseFallback=*/true);
-			WorldOrigin = CharFrame.Origin;
-			UpAxis = CharFrame.UpAxis;
-			LeftAxis = CharFrame.LeftAxis;
-			FwdAxis = CharFrame.FwdAxis;
+			CharFrame = DeriveIntrinsicCharacterFrame(EvalSkinned, /*bAllowRefPoseFallback=*/true);
 		}
+		const FVector WorldOrigin = CharFrame.Origin;
+		const FVector UpAxis = CharFrame.UpAxis;
+		const FVector LeftAxis = CharFrame.LeftAxis;
+		const FVector FwdAxis = CharFrame.FwdAxis;
 
 		const int32 SafeRes = FMath::Clamp(Config.StripResolution, 192, 1024);
 		FCaptureSession Session(EvalPrim->GetWorld(), SafeRes);
@@ -872,11 +873,16 @@ namespace ADO_NS
 			PrepList.AddUnique(EvalPrim);
 			SortComponentsBodyFaceFirst(PrepList);
 			Session.PrepareFrameForComponents(PrepList);
+			const FActualGpuMeshReadbackData* PreFaceGeom = nullptr;
 			for (UPrimitiveComponent* P : PrepList)
 			{
 				if (IsValid(P) && P != EvalPrim)
 				{
-					(void)Session.GetOrReadGeometry(P);
+					const FActualGpuMeshReadbackData* PreG = Session.GetOrReadGeometry(P);
+					if (P == PreFace)
+					{
+						PreFaceGeom = PreG;
+					}
 				}
 			}
 			const FActualGpuMeshReadbackData* Geom = Session.GetOrReadGeometry(EvalPrim);
@@ -958,16 +964,34 @@ namespace ADO_NS
 			}
 			else
 			{
-				// For full humanoid meshes (SpanElev > 90 cm), search upper torso [0.55..0.86]; for cropped busts/mannequins, search [0.22..0.86]
-				const double BandLo = (SpanElev > 90.0) ? (MinElev + 0.55 * SpanElev) : (MinElev + 0.22 * SpanElev);
-				const double BandHi = MinElev + 0.86 * SpanElev;
+				// Prefer skeleton-landmark-anchored anatomical bust band (immune to headless modular MetaHuman truncation!);
+				// fall back to a smooth height-span blend with zero binary threshold cliff for cropped static mannequins.
+				FAnatomicalBustRegion BustRegion;
+				ResolveAnatomicalBustRegion(EvalSkinned, *Geom, PreFaceGeom, CharFrame, BustRegion);
+				double BandLo = 0.0;
+				double BandHi = 0.0;
+				double LatScanLimit = MaxAbsLat * 0.72;
+				if (BustRegion.bValid && BustRegion.bDerivedFromSkeleton)
+				{
+					BandLo = BustRegion.BustBandMinUp;
+					BandHi = BustRegion.BustBandMaxUp;
+					ApexElev = BustRegion.BustApexUp;
+					LatScanLimit = FMath::Min(LatScanLimit, BustRegion.TorsoHalfWidthCm * 0.85);
+				}
+				else
+				{
+					const double FullBodyAlpha = FMath::SmoothStep(60.0, 120.0, SpanElev);
+					const double BandLoFrac = FMath::Lerp(0.22, 0.55, FullBodyAlpha);
+					BandLo = MinElev + BandLoFrac * SpanElev;
+					BandHi = MinElev + 0.86 * SpanElev;
+				}
 				double BestFwd = -1.0e18;
 				for (int32 v = 0; v < NumV; ++v)
 				{
 					if (!ValidTorsoV[v]) continue;
 					const FVector& LP = LocalPos[v];
 					if (LP.Z < BandLo || LP.Z > BandHi) continue;
-					if (FMath::Abs(LP.X) <= MaxAbsLat * 0.72 && LP.Y > BestFwd)
+					if (FMath::Abs(LP.X) <= LatScanLimit && LP.Y > BestFwd)
 					{
 						BestFwd = LP.Y;
 						ApexElev = LP.Z;
@@ -1622,6 +1646,84 @@ namespace ADO_NS
 
 		Report.FailureCode = (Report.FailureCodes.Num() > 0) ? Report.FailureCodes[0] : TEXT("NONE");
 		Report.bPassed = (Report.FailureCodes.Num() == 0);
+
+		{
+			const FVector SliceLoc = WorldOrigin + UpAxis * static_cast<double>(Report.SliceApexElevationCm);
+			auto PushMorphOffender = [&](const TCHAR* Issue, const TCHAR* Region, float Sev, float Sec, const FString& Detail)
+			{
+				FOpticsVertexOffender Off;
+				Off.IssueType = Issue;
+				Off.RegionName = Region;
+				Off.LocationCm = SliceLoc;
+				Off.SeverityMm = Sev;
+				Off.SecondaryMetricMm = Sec;
+				Off.Detail = Detail;
+				Report.TopOffenders.Add(MoveTemp(Off));
+			};
+			if (Report.FailureCodes.Contains(TEXT("MORPH_FLAT_HORIZONTAL_UNDERSIDE_PLANK")))
+			{
+				PushMorphOffender(TEXT("MORPH_FLAT_HORIZONTAL_UNDERSIDE_PLANK"), TEXT("SagittalUnderside"), Report.BottomFlatPlankSpanMm, Config.MaxAllowedBottomFlatPlankMm,
+					FString::Printf(TEXT("Flat horizontal underside plank span=%.1f mm (limit %.1f mm)."), Report.BottomFlatPlankSpanMm, Config.MaxAllowedBottomFlatPlankMm));
+			}
+			if (Report.FailureCodes.Contains(TEXT("MORPH_EXCESSIVE_LATERAL_APEX_SPLAY")))
+			{
+				PushMorphOffender(TEXT("MORPH_EXCESSIVE_LATERAL_APEX_SPLAY"), TEXT("HorizontalApex"), Report.BilateralApexSplayAngleDeg, Config.MaxAllowedApexSplayDeg,
+					FString::Printf(TEXT("Bilateral apex splay=%.1f deg (limit %.1f deg)."), Report.BilateralApexSplayAngleDeg, Config.MaxAllowedApexSplayDeg));
+			}
+			if (Report.FailureCodes.Contains(TEXT("MORPH_UPPER_PECTORAL_C1_SLOPE_KINK")))
+			{
+				PushMorphOffender(TEXT("MORPH_UPPER_PECTORAL_C1_SLOPE_KINK"), TEXT("UpperPectoral"), Report.UpperBoundaryC1KinkDeg, Config.MaxAllowedUpperPecKinkDeg,
+					FString::Printf(TEXT("Upper pectoral C1 slope kink=%.1f deg (limit %.1f deg)."), Report.UpperBoundaryC1KinkDeg, Config.MaxAllowedUpperPecKinkDeg));
+			}
+			if (Report.FailureCodes.Contains(TEXT("MORPH_SAGITTAL_SKI_RAMP_BEAK")))
+			{
+				PushMorphOffender(TEXT("MORPH_SAGITTAL_SKI_RAMP_BEAK"), TEXT("SagittalApex"), FMath::Max(0.0f, Config.MinAllowedApexIncludedAngleDeg - Report.ApexSagittalBeakAngleDeg), Report.ApexSagittalBeakAngleDeg,
+					FString::Printf(TEXT("Pointy sagittal apex included angle=%.1f deg (min %.1f deg)."), Report.ApexSagittalBeakAngleDeg, Config.MinAllowedApexIncludedAngleDeg));
+			}
+			if (Report.FailureCodes.Contains(TEXT("MORPH_INTRA_MOUND_CONCAVE_SADDLE_DENT")))
+			{
+				PushMorphOffender(TEXT("MORPH_INTRA_MOUND_CONCAVE_SADDLE_DENT"), TEXT("HorizontalMound"), Report.IntraMoundConcaveDentMm, Config.MaxAllowedIntraMoundDentMm,
+					FString::Printf(TEXT("Intra-mound concave dent=%.2f mm (limit %.2f mm)."), Report.IntraMoundConcaveDentMm, Config.MaxAllowedIntraMoundDentMm));
+			}
+			if (Report.FailureCodes.Contains(TEXT("MORPH_PERIPHERAL_SIDE_CURVE_DEFLATION")))
+			{
+				PushMorphOffender(TEXT("MORPH_PERIPHERAL_SIDE_CURVE_DEFLATION"), TEXT("LateralTransition"), static_cast<float>(Report.PeripheralGhostHaloInflectionCount) * 10.0f, 0.0f,
+					FString::Printf(TEXT("%d peripheral curvature-sign inflection reversals."), Report.PeripheralGhostHaloInflectionCount));
+			}
+			if (Report.FailureCodes.Contains(TEXT("MORPH_TORPEDO_FLAT_SIDE_WALLS")))
+			{
+				PushMorphOffender(TEXT("MORPH_TORPEDO_FLAT_SIDE_WALLS"), TEXT("LateralWall"), Report.LateralWallFlatnessRatio * 100.0f, 72.0f,
+					FString::Printf(TEXT("Flat lateral wall ratio=%.2f (> 0.72)."), Report.LateralWallFlatnessRatio));
+			}
+			if (Report.FailureCodes.Contains(TEXT("MORPH_CONTINUUM_VOLUME_NON_MONOTONIC")))
+			{
+				PushMorphOffender(TEXT("MORPH_CONTINUUM_VOLUME_NON_MONOTONIC"), TEXT("MorphContinuum"), Report.TotalMoundVolumeMl, 0.0f,
+					TEXT("Ordered MorphTarget continuum volume decreased across tiers."));
+			}
+			FinalizeTopOpticsOffenders(Report.TopOffenders, 16);
+			const FOpticsJsonMetric Metrics[] = {
+				FOpticsJsonMetric::Str(TEXT("targetName"), Report.TargetName),
+				FOpticsJsonMetric::Bool(TEXT("usedHardwareRhi"), Report.bUsedHardwareRhi),
+				FOpticsJsonMetric::Number(TEXT("evaluatedLod"), Report.EvaluatedLod),
+				FOpticsJsonMetric::Number(TEXT("sliceApexElevationCm"), Report.SliceApexElevationCm),
+				FOpticsJsonMetric::Number(TEXT("bilateralApexSplayAngleDeg"), Report.BilateralApexSplayAngleDeg),
+				FOpticsJsonMetric::Number(TEXT("intraMoundConcaveDentMm"), Report.IntraMoundConcaveDentMm),
+				FOpticsJsonMetric::Number(TEXT("bottomFlatPlankSpanMm"), Report.BottomFlatPlankSpanMm),
+				FOpticsJsonMetric::Number(TEXT("upperBoundaryC1KinkDeg"), Report.UpperBoundaryC1KinkDeg),
+				FOpticsJsonMetric::Number(TEXT("apexSagittalBeakAngleDeg"), Report.ApexSagittalBeakAngleDeg),
+				FOpticsJsonMetric::Number(TEXT("imfOverhangDropCm"), Report.ImfOverhangDropCm),
+				FOpticsJsonMetric::Number(TEXT("totalMoundVolumeMl"), Report.TotalMoundVolumeMl),
+				FOpticsJsonMetric::Bool(TEXT("continuumMonotonic"), Report.bContinuumMonotonic)
+			};
+			Report.SummaryJson = BuildOpticsSummaryJson(
+				TEXT("AuditAnatomicalCrossSectionsAndContinuumOptics"),
+				Report.bPassed,
+				Report.FailureCode,
+				Report.FailureCodes,
+				Metrics,
+				Report.TopOffenders,
+				16);
+		}
 
 		if (!Config.OptionalDiagnosticStripPngPath.IsEmpty())
 		{
