@@ -5578,12 +5578,16 @@ namespace ADO_NS
 							}
 						}
 					}
-					// Reset & re-prime Groom Niagara simulation onto the restored upright pose!
+					// Reset & re-prime Groom Niagara simulation and any dressed cloth onto the restored upright pose!
 					if (UGroomComponent* GC = WeakGroom.Get(); IsValid(GC) && GC->IsRegistered())
 					{
 						GC->UpdateComponentToWorld();
 						GC->ResetSimulation();
 						FlushAndPrimeGroomNiagaraSimulation(GC, {});
+					}
+					if (USkeletalMeshComponent* BCloth = WeakBodySkel.Get(); IsValid(BCloth))
+					{
+						ResetActorClothSimulationsAfterPoseRestore(BCloth->GetOwner(), BCloth);
 					}
 				}
 				if (UWorld* W = WeakWorld.Get(); IsValid(W)) W->SendAllEndOfFrameUpdates();

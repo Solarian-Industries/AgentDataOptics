@@ -5,6 +5,7 @@
 
 #if ADO_WITH_LOD_POSE_PARITY
 
+#include "ADO/ADO_OpticsShared.h"
 #include "ADO/ADO_RhiGuards.h"
 #include "ADO/ADO_SkinCache.h"
 #include "Animation/AnimInstance.h"
@@ -802,7 +803,57 @@ namespace ADO_NS
 			return Report;
 		}
 
-		// Save original component state (and owner LODSync state) so audit is 100% read-only and non-destructive
+		// Resolve external IKRetarget / CopyPoseFromMesh / LeaderPose driver when scrubbing an explicit animation
+		// so multi-hop MetaHuman rigs and LeaderPose followers scrub the root driver without clobbering AnimBPs!
+		TArray<USkeletalMeshComponent*> IntermediateAnimComps;
+		USkeletalMeshComponent* ResolvedAnimDriver = OptionalAnimationAsset
+			? ResolveExternalAnimationDriverComponent(TargetComponent, nullptr, &IntermediateAnimComps)
+			: TargetComponent;
+		if (!IsValid(ResolvedAnimDriver)) ResolvedAnimDriver = TargetComponent;
+		const bool bUseExternalAnimDriver = (OptionalAnimationAsset != nullptr && ResolvedAnimDriver != TargetComponent);
+		TWeakObjectPtr<USkeletalMeshComponent> WeakAnimDriver(ResolvedAnimDriver);
+
+		// Snapshot ScrubComp's original state BEFORE ExternalDriverGuards mutates bEnableAnimation / flags!
+		USkeletalMeshComponent* ScrubComp = bUseExternalAnimDriver ? ResolvedAnimDriver : TargetComponent;
+		const EAnimationMode::Type OrigAnimMode = ScrubComp->GetAnimationMode();
+		const FSingleAnimationPlayData OrigAnimData = ScrubComp->AnimationData;
+		UAnimSingleNodeInstance* OrigSNI = (OrigAnimMode == EAnimationMode::AnimationSingleNode) ? ScrubComp->GetSingleNodeInstance() : nullptr;
+		const bool bHadOrigSNI = (OrigSNI != nullptr);
+		TWeakObjectPtr<UAnimationAsset> OrigSNIAsset = OrigSNI ? OrigSNI->GetCurrentAsset() : OrigAnimData.AnimToPlay.Get();
+		const float OrigSNITime = OrigSNI ? OrigSNI->GetCurrentTime() : OrigAnimData.SavedPosition;
+		const bool bOrigSNIPlaying = OrigSNI ? OrigSNI->IsPlaying() : OrigAnimData.bSavedPlaying;
+		const bool bOrigSNILooping = OrigSNI ? OrigSNI->IsLooping() : OrigAnimData.bSavedLooping;
+		const float OrigSNIPlayRate = OrigSNI ? OrigSNI->GetPlayRate() : OrigAnimData.SavedPlayRate;
+		const bool bOrigHadAnimScriptInstance = (ScrubComp->GetAnimInstance() != nullptr);
+		const bool bOrigDriverEnableAnim = ScrubComp->bEnableAnimation;
+		const TArray<FTransform> OrigDriverComponentSpaceTransforms =
+			(bUseExternalAnimDriver && !bOrigDriverEnableAnim && !ResolvedAnimDriver->LeaderPoseComponent.IsValid())
+				? ResolvedAnimDriver->GetComponentSpaceTransforms()
+				: TArray<FTransform>();
+
+		TArray<TWeakObjectPtr<USkeletalMeshComponent>> WeakIntermediateComps;
+		TArray<FScopedSkeletalAuditGuard> ExternalDriverGuards;
+		if (bUseExternalAnimDriver)
+		{
+			FSkeletalAuditGuardOptions ExtOpts;
+			ExtOpts.bEnableEditorAnimation = true;
+			ExtOpts.bSuppressNotifies = true;
+			ExtOpts.bDisableURO = true;
+			ExtOpts.bUnpauseAnims = true;
+			ExtOpts.bForceAlwaysTickPose = true;
+			ExtOpts.bForceEnableAnimation = true;
+			ExternalDriverGuards.Emplace(ResolvedAnimDriver, ExtOpts);
+			for (USkeletalMeshComponent* IC : IntermediateAnimComps)
+			{
+				if (IsValid(IC) && IC != ResolvedAnimDriver && IC != TargetComponent)
+				{
+					WeakIntermediateComps.Add(IC);
+					ExternalDriverGuards.Emplace(IC, ExtOpts);
+				}
+			}
+		}
+
+		// Save original target component state (and owner LODSync state) so audit is 100% read-only and non-destructive
 		TWeakObjectPtr<USkeletalMeshComponent> WeakTarget(TargetComponent);
 		ULODSyncComponent* OwnerLodSync = TargetComponent->GetOwner() ? TargetComponent->GetOwner()->FindComponentByClass<ULODSyncComponent>() : nullptr;
 		TWeakObjectPtr<ULODSyncComponent> WeakOwnerLodSync(OwnerLodSync);
@@ -813,24 +864,16 @@ namespace ADO_NS
 		const int32 OrigPredictedLod = TargetComponent->GetPredictedLODLevel();
 		const bool bOrigOverrideMinLod = TargetComponent->bOverrideMinLod;
 		const int32 OrigMinLodModel = TargetComponent->MinLodModel;
-		const EAnimationMode::Type OrigAnimMode = TargetComponent->GetAnimationMode();
-		const FSingleAnimationPlayData OrigAnimData = TargetComponent->AnimationData;
-		UAnimSingleNodeInstance* OrigSNI = (OrigAnimMode == EAnimationMode::AnimationSingleNode) ? TargetComponent->GetSingleNodeInstance() : nullptr;
-		const bool bHadOrigSNI = (OrigSNI != nullptr);
-		TWeakObjectPtr<UAnimationAsset> OrigSNIAsset = OrigSNI ? OrigSNI->GetCurrentAsset() : OrigAnimData.AnimToPlay.Get();
-		const float OrigSNITime = OrigSNI ? OrigSNI->GetCurrentTime() : OrigAnimData.SavedPosition;
-		const bool bOrigSNIPlaying = OrigSNI ? OrigSNI->IsPlaying() : OrigAnimData.bSavedPlaying;
-		const bool bOrigSNILooping = OrigSNI ? OrigSNI->IsLooping() : OrigAnimData.bSavedLooping;
-		const float OrigSNIPlayRate = OrigSNI ? OrigSNI->GetPlayRate() : OrigAnimData.SavedPlayRate;
 		const EVisibilityBasedAnimTickOption OrigVisTick = TargetComponent->VisibilityBasedAnimTickOption;
 #if WITH_EDITOR
 		const bool bOrigUpdateAnimInEditor = TargetComponent->GetUpdateAnimationInEditor();
 #endif
 		const bool bOrigDisablePostProcess = TargetComponent->GetDisablePostProcessBlueprint();
 		const bool bOrigEnableURO = TargetComponent->bEnableUpdateRateOptimizations;
+		const bool bOrigSuppressNotifies = static_cast<bool>(TargetComponent->bSuppressNotifyEventDispatch);
+		const bool bOrigPauseAnims = static_cast<bool>(TargetComponent->bPauseAnims);
 		const bool bOrigEnableAnim = TargetComponent->bEnableAnimation;
 		const bool bOrigForceRefPose = TargetComponent->bForceRefpose;
-		const bool bOrigHadAnimScriptInstance = (TargetComponent->GetAnimInstance() != nullptr);
 		const bool bOrigHadPostProcessInstance = (TargetComponent->PostProcessAnimInstance != nullptr);
 		const bool bTemporarilyEnableAnim = (OptionalAnimationAsset != nullptr) && !bOrigEnableAnim;
 		const TArray<FTransform> OrigComponentSpaceTransforms =
@@ -1072,64 +1115,113 @@ namespace ADO_NS
 			LiveTarget->SetPredictedLODLevel(OrigPredictedLod);
 			if (OptionalAnimationAsset)
 			{
-				LiveTarget->bEnableAnimation = true;
-				if (OrigAnimMode == EAnimationMode::AnimationSingleNode)
+				USkeletalMeshComponent* LiveScrub = bUseExternalAnimDriver ? WeakAnimDriver.Get() : LiveTarget;
+				if (IsValid(LiveScrub))
 				{
-					if (!bOrigEnableAnim && !bOrigHadAnimScriptInstance)
+					LiveScrub->bEnableAnimation = true;
+					const bool bScrubHadOrigEnable = bUseExternalAnimDriver ? bOrigDriverEnableAnim : bOrigEnableAnim;
+					if (OrigAnimMode == EAnimationMode::AnimationSingleNode)
 					{
-						LiveTarget->AnimationData = OrigAnimData;
-						LiveTarget->ClearAnimScriptInstance();
-					}
-					else
-					{
-						if (LiveTarget->GetAnimationMode() != EAnimationMode::AnimationSingleNode)
+						if (!bScrubHadOrigEnable && !bOrigHadAnimScriptInstance)
 						{
-							LiveTarget->SetAnimationMode(EAnimationMode::AnimationSingleNode);
-						}
-						LiveTarget->AnimationData = OrigAnimData;
-						UAnimationAsset* RestoreAsset = bHadOrigSNI ? OrigSNIAsset.Get() : OrigAnimData.AnimToPlay.Get();
-						LiveTarget->SetAnimation(RestoreAsset);
-						LiveTarget->SetPlayRate(OrigSNIPlayRate);
-						LiveTarget->SetPosition(OrigSNITime, /*bFireNotifies=*/false);
-						if (bOrigSNIPlaying)
-						{
-							LiveTarget->Play(bOrigSNILooping);
+							LiveScrub->AnimationData = OrigAnimData;
+							LiveScrub->ClearAnimScriptInstance();
 						}
 						else
 						{
-							LiveTarget->Stop();
-							if (UAnimSingleNodeInstance* RestoredSNI = LiveTarget->GetSingleNodeInstance())
+							if (LiveScrub->GetAnimationMode() != EAnimationMode::AnimationSingleNode)
 							{
-								RestoredSNI->SetLooping(bOrigSNILooping);
+								LiveScrub->SetAnimationMode(EAnimationMode::AnimationSingleNode);
+							}
+							LiveScrub->AnimationData = OrigAnimData;
+							UAnimationAsset* RestoreAsset = bHadOrigSNI ? OrigSNIAsset.Get() : OrigAnimData.AnimToPlay.Get();
+							LiveScrub->SetAnimation(RestoreAsset);
+							LiveScrub->SetPlayRate(OrigSNIPlayRate);
+							LiveScrub->SetPosition(OrigSNITime, /*bFireNotifies=*/false);
+							if (bOrigSNIPlaying)
+							{
+								LiveScrub->Play(bOrigSNILooping);
+							}
+							else
+							{
+								LiveScrub->Stop();
+								if (UAnimSingleNodeInstance* RestoredSNI = LiveScrub->GetSingleNodeInstance())
+								{
+									RestoredSNI->SetLooping(bOrigSNILooping);
+								}
+							}
+						}
+					}
+					else
+					{
+						LiveScrub->AnimationData = OrigAnimData;
+						if (!bScrubHadOrigEnable && !bOrigHadAnimScriptInstance)
+						{
+							if (LiveScrub->GetAnimationMode() != OrigAnimMode)
+							{
+								static_cast<LodParityDetail::FSkeletalMeshProtectedAccessor*>(LiveScrub)->RestoreAnimationModeSilently(OrigAnimMode);
+							}
+							else
+							{
+								LiveScrub->ClearAnimScriptInstance();
+							}
+						}
+						else if (LiveScrub->GetAnimationMode() != OrigAnimMode)
+						{
+							LiveScrub->SetAnimationMode(OrigAnimMode);
+							if (!WeakTarget.IsValid())
+							{
+								return;
+							}
+						}
+					}
+					if (bUseExternalAnimDriver)
+					{
+						if (USkeletalMeshComponent* D = WeakAnimDriver.Get(); IsValid(D))
+						{
+							if (bOrigDriverEnableAnim)
+							{
+								D->TickPose(0.0f, /*bNeedsValidRootMotion=*/false);
+								if (USkeletalMeshComponent* D2 = WeakAnimDriver.Get(); IsValid(D2))
+								{
+									D2->RefreshBoneTransforms();
+									if (USkeletalMeshComponent* D3 = WeakAnimDriver.Get(); IsValid(D3))
+									{
+										FinalizeBoneTransformsAndRefreshFollowers(D3, /*bMarkRenderDirty=*/true);
+									}
+								}
+							}
+							else
+							{
+								// Restore disabled driver's exact pre-audit CS pose instead of re-evaluating animation!
+								if (!WriteComponentSpaceTransformsAndRefreshFollowers(D, OrigDriverComponentSpaceTransforms))
+								{
+									FinalizeBoneTransformsAndRefreshFollowers(D, /*bMarkRenderDirty=*/true);
+								}
+							}
+						}
+						for (const TWeakObjectPtr<USkeletalMeshComponent>& WeakIC : WeakIntermediateComps)
+						{
+							if (USkeletalMeshComponent* IC = WeakIC.Get(); IsValid(IC))
+							{
+								IC->TickPose(0.0f, /*bNeedsValidRootMotion=*/false);
+								if (USkeletalMeshComponent* IC2 = WeakIC.Get(); IsValid(IC2))
+								{
+									IC2->RefreshBoneTransforms();
+									if (USkeletalMeshComponent* IC3 = WeakIC.Get(); IsValid(IC3))
+									{
+										FinalizeBoneTransformsAndRefreshFollowers(IC3, /*bMarkRenderDirty=*/true);
+									}
+								}
 							}
 						}
 					}
 				}
-				else
+				if (!WeakTarget.IsValid())
 				{
-					LiveTarget->AnimationData = OrigAnimData;
-					if (!bOrigEnableAnim && !bOrigHadAnimScriptInstance)
-					{
-						if (LiveTarget->GetAnimationMode() != OrigAnimMode)
-						{
-							// Restore OrigAnimMode silently without calling SetAnimationMode() -> InitializeAnimScriptInstance(true)
-							// so neither AnimClass nor PostProcessAnimInstance spawns/fires BeginPlay or OnAnimInitialized.
-							static_cast<LodParityDetail::FSkeletalMeshProtectedAccessor*>(LiveTarget)->RestoreAnimationModeSilently(OrigAnimMode);
-						}
-						else
-						{
-							LiveTarget->ClearAnimScriptInstance();
-						}
-					}
-					else if (LiveTarget->GetAnimationMode() != OrigAnimMode)
-					{
-						LiveTarget->SetAnimationMode(OrigAnimMode);
-						if (!WeakTarget.IsValid())
-						{
-							return;
-						}
-					}
+					return;
 				}
+				LiveTarget = WeakTarget.Get();
 				if (!bOrigEnableAnim && !bOrigHadPostProcessInstance && LiveTarget->PostProcessAnimInstance)
 				{
 					LiveTarget->PostProcessAnimInstance->EndNotifyStates();
@@ -1203,12 +1295,23 @@ namespace ADO_NS
 				LiveTarget->bForceRefpose = bOrigForceRefPose;
 				LiveTarget->SetDisablePostProcessBlueprint(bOrigDisablePostProcess);
 			}
+			if (OptionalAnimationAsset)
+			{
+				ResetActorClothSimulationsAfterPoseRestore(LiveTarget->GetOwner(), LiveTarget);
+				if (!WeakTarget.IsValid())
+				{
+					return;
+				}
+				LiveTarget = WeakTarget.Get();
+			}
 			LiveTarget->bEnableAnimation = bOrigEnableAnim;
 			LiveTarget->VisibilityBasedAnimTickOption = OrigVisTick;
 #if WITH_EDITOR
 			LiveTarget->SetUpdateAnimationInEditor(bOrigUpdateAnimInEditor);
 #endif
 			LiveTarget->bEnableUpdateRateOptimizations = bOrigEnableURO;
+			LiveTarget->bSuppressNotifyEventDispatch = bOrigSuppressNotifies;
+			LiveTarget->bPauseAnims = bOrigPauseAnims;
 			LiveTarget->UpdateLODStatus();
 			LiveTarget->MarkRenderStateDirty();
 			if (LiveTarget->IsRegistered())
@@ -1233,6 +1336,8 @@ namespace ADO_NS
 #endif
 			TargetComponent->SetDisablePostProcessBlueprint(false);
 			TargetComponent->bEnableUpdateRateOptimizations = false;
+			TargetComponent->bSuppressNotifyEventDispatch = true;
+			TargetComponent->bPauseAnims = false;
 		}
 
 		auto EvaluateAtLod = [&](int32 LodIdx)
@@ -1254,22 +1359,31 @@ namespace ADO_NS
 			}
 			if (OptionalAnimationAsset)
 			{
-				// Explicit setup (instead of OverrideAnimationData) because SetAnimationMode is a no-op when
-				// TargetComponent is already in AnimationSingleNode, which otherwise ignores OptionalAnimationAsset/SampleTimeSec
-				// and advances any playing clip by 32 ms per LOD! Also initialize SNI if the component was registered
-				// with bEnableAnimation=false while already in AnimationSingleNode mode (AnimScriptInstance==nullptr).
-				if (LiveTarget->GetAnimationMode() != EAnimationMode::AnimationSingleNode)
+				if (USkeletalMeshComponent* LiveScrub = bUseExternalAnimDriver ? WeakAnimDriver.Get() : WeakTarget.Get(); IsValid(LiveScrub))
 				{
-					LiveTarget->SetAnimationMode(EAnimationMode::AnimationSingleNode);
+					// Explicit setup (instead of OverrideAnimationData) because SetAnimationMode is a no-op when
+					// ScrubComp is already in AnimationSingleNode, which otherwise ignores OptionalAnimationAsset/SampleTimeSec
+					// and advances any playing clip by 32 ms per LOD! Also initialize SNI if the component was registered
+					// with bEnableAnimation=false while already in AnimationSingleNode mode (AnimScriptInstance==nullptr).
+					if (LiveScrub->GetAnimationMode() != EAnimationMode::AnimationSingleNode)
+					{
+						LiveScrub->SetAnimationMode(EAnimationMode::AnimationSingleNode);
+					}
+					else if (!LiveScrub->GetSingleNodeInstance())
+					{
+						LiveScrub->InitializeAnimScriptInstance(/*bForceReinit=*/true);
+					}
+					LiveScrub = bUseExternalAnimDriver ? WeakAnimDriver.Get() : WeakTarget.Get();
+					if (IsValid(LiveScrub))
+					{
+						LiveScrub->SetAnimation(OptionalAnimationAsset);
+						LiveScrub->SetPlayRate(0.0f);
+						LiveScrub->Stop();
+						LiveScrub->SetPosition(SampleTimeSec, /*bFireNotifies=*/false);
+					}
 				}
-				else if (!LiveTarget->GetSingleNodeInstance())
-				{
-					LiveTarget->InitializeAnimScriptInstance(/*bForceReinit=*/true);
-				}
-				LiveTarget->SetAnimation(OptionalAnimationAsset);
-				LiveTarget->SetPlayRate(0.0f);
-				LiveTarget->Stop();
-				LiveTarget->SetPosition(SampleTimeSec, /*bFireNotifies=*/false);
+				LiveTarget = WeakTarget.Get();
+				if (!IsValid(LiveTarget)) return;
 			}
 			// Visibility pulse + explicit UpdateLODStatus/RecreateRenderState_Concurrent forces SkinnedMeshComponent
 			// & PostProcessAnimInstance (RigLogic) to re-evaluate RequiredBones and DNA variable joints at LodIdx
@@ -1286,11 +1400,43 @@ namespace ADO_NS
 			{
 				// Use zero dt when sampling the live animation so LOD 0..N-1 compare the exact same timestamp!
 				const float EvalDt = OptionalAnimationAsset ? 0.016f : 0.0f;
-				LiveTarget->TickPose(EvalDt, /*bNeedsValidRootMotion=*/false);
-				LiveTarget->RefreshBoneTransforms();
+				auto TickChainOnce = [&]()
+				{
+					if (bUseExternalAnimDriver)
+					{
+						if (USkeletalMeshComponent* D = WeakAnimDriver.Get(); IsValid(D))
+						{
+							D->TickPose(EvalDt, /*bNeedsValidRootMotion=*/false);
+							if (USkeletalMeshComponent* D2 = WeakAnimDriver.Get(); IsValid(D2))
+							{
+								D2->RefreshBoneTransforms();
+								FinalizeBoneTransformsAndRefreshFollowers(D2, /*bMarkRenderDirty=*/true);
+							}
+						}
+						for (const TWeakObjectPtr<USkeletalMeshComponent>& WeakIC : WeakIntermediateComps)
+						{
+							if (USkeletalMeshComponent* IC = WeakIC.Get(); IsValid(IC))
+							{
+								IC->TickPose(EvalDt, /*bNeedsValidRootMotion=*/false);
+								if (USkeletalMeshComponent* IC2 = WeakIC.Get(); IsValid(IC2))
+								{
+									IC2->RefreshBoneTransforms();
+									FinalizeBoneTransformsAndRefreshFollowers(IC2, /*bMarkRenderDirty=*/true);
+								}
+							}
+						}
+					}
+					if (!WeakTarget.IsValid()) return;
+					LiveTarget = WeakTarget.Get();
+					LiveTarget->TickPose(EvalDt, /*bNeedsValidRootMotion=*/false);
+					if (!WeakTarget.IsValid()) return;
+					LiveTarget->RefreshBoneTransforms();
+					if (!WeakTarget.IsValid()) return;
+					FinalizeBoneTransformsAndRefreshFollowers(LiveTarget, /*bMarkRenderDirty=*/true);
+				};
+				TickChainOnce();
 				if (!WeakTarget.IsValid()) return;
-				LiveTarget->TickPose(EvalDt, /*bNeedsValidRootMotion=*/false);
-				LiveTarget->RefreshBoneTransforms();
+				TickChainOnce();
 			}
 		};
 
@@ -1342,11 +1488,25 @@ namespace ADO_NS
 		TMap<FName, FVector> Lod0RelPosCm;
 		TMap<FName, int32> Lod0WeightCounts;
 		int32 Lod0PresentCount = 0;
+		bool bHasActiveDeformerAtLod0 = false;
 
 		for (int32 LodIdx = 0; LodIdx < Report.NumLods; ++LodIdx)
 		{
 			EvaluateAtLod(LodIdx);
 			if (!WeakTarget.IsValid()) break;
+
+			const bool bDeformerActiveAtLod =
+				(TargetComponent->GetMeshDeformerInstanceForLOD(LodIdx) != nullptr) ||
+				TargetComponent->HasMeshDeformer(LodIdx);
+			if (LodIdx == 0)
+			{
+				bHasActiveDeformerAtLod0 = bDeformerActiveAtLod;
+			}
+			else if (bHasActiveDeformerAtLod0 && !bDeformerActiveAtLod && !Report.bDetectedMeshDeformerLodDropOff)
+			{
+				Report.bDetectedMeshDeformerLodDropOff = true;
+				Report.MeshDeformerDropOffLod = LodIdx;
+			}
 
 			const USkinnedMeshComponent* LodTransformSource = TargetComponent->LeaderPoseComponent.IsValid()
 				? TargetComponent->LeaderPoseComponent.Get()
@@ -1525,7 +1685,7 @@ namespace ADO_NS
 		// Component state is restored automatically via ON_SCOPE_EXIT above.
 		Report.bPassed = Report.FailureCodes.IsEmpty();
 		Report.SummaryLog = FString::Printf(
-			TEXT("[AgentDataOptics — LodPoseParity] %s (%s) | LODs=%d RefBone=%s | MaxDrift=%.2fmm (Vertical=%.2fmm) Worst=%s@LOD%d | Stripped=%d WeightDropped=%d | Failures=[%s]"),
+			TEXT("[AgentDataOptics — LodPoseParity] %s (%s) | LODs=%d RefBone=%s | MaxDrift=%.2fmm (Vertical=%.2fmm) Worst=%s@LOD%d | Stripped=%d WeightDropped=%d | DeformerDropOff=%s(LOD%d) | Failures=[%s]"),
 			*Report.MeshName,
 			Report.bPassed ? TEXT("PASS") : TEXT("FAIL"),
 			Report.NumLods,
@@ -1536,6 +1696,8 @@ namespace ADO_NS
 			Report.WorstLodIndex,
 			Report.StrippedBoneNames.Num(),
 			Report.WeightDroppedLodsSummary.Num(),
+			Report.bDetectedMeshDeformerLodDropOff ? TEXT("YES") : TEXT("NO"),
+			Report.MeshDeformerDropOffLod,
 			*FString::Join(Report.FailureCodes, TEXT(", ")));
 
 		return Report;

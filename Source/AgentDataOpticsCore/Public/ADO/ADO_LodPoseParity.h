@@ -45,6 +45,10 @@ namespace ADO_NS
 		FString WorstBoneName;
 		TArray<FString> StrippedBoneNames;
 		TArray<FString> WeightDroppedLodsSummary;
+		/** True when LOD 0 has an active GPU UMeshDeformer that drops off at a coarser LOD (MeshDeformerDropOffLod). */
+		bool bDetectedMeshDeformerLodDropOff = false;
+		/** First LOD index (> 0) where an active LOD-0 GPU UMeshDeformer stops running (-1 if none). */
+		int32 MeshDeformerDropOffLod = -1;
 		TArray<FString> FailureCodes;
 		TArray<FLodBoneDriftSample> Samples;
 		FString DiagnosticStripPngPath;

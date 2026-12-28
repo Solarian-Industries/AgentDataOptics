@@ -1838,14 +1838,31 @@ namespace ADO_NS
 			Stamp.SummaryLog = TEXT("[AgentDataOptics — Mesh] Failed: TargetComponent is null.");
 			return Stamp;
 		}
+		UPrimitiveComponent* EffectiveBody = OptionalUnderlyingBodyComponent
+			? OptionalUnderlyingBodyComponent
+			: FindCompanionBodySkinnedComponent(TargetComponent);
+		USkinnedMeshComponent* CompanionFace = EffectiveBody
+			? FindCompanionFaceSkinnedComponent(EffectiveBody)
+			: nullptr;
 		FGCObjectScopeGuard TargetGuard(TargetComponent);
-		FGCObjectScopeGuard BodyGuard(OptionalUnderlyingBodyComponent);
+		FGCObjectScopeGuard BodyGuard(EffectiveBody);
 		const FVector ResolvedFocus = SkinCacheInternal::ResolveFocusWithOptionalBone(
 			TargetComponent, OptionalUnderlyingBodyComponent, WorldFocusPoint, OptionalFocusBoneName);
 		FCaptureSession Session(TargetComponent->GetWorld(), Resolution);
-		TArray<UPrimitiveComponent*> Comps = { TargetComponent };
-		if (OptionalUnderlyingBodyComponent) Comps.Add(OptionalUnderlyingBodyComponent);
+		TArray<UPrimitiveComponent*> Comps;
+		if (IsValid(EffectiveBody) && EffectiveBody != TargetComponent) Comps.AddUnique(EffectiveBody);
+		if (IsValid(CompanionFace) && CompanionFace != TargetComponent) Comps.AddUnique(CompanionFace);
+		Comps.AddUnique(TargetComponent);
+		SortComponentsBodyFaceFirst(Comps);
 		Session.PrepareFrameForComponents(Comps);
+		if (Session.HasHardwareRhi() && EffectiveBody != OptionalUnderlyingBodyComponent && IsValid(EffectiveBody) && EffectiveBody != TargetComponent)
+		{
+			(void)Session.GetOrReadGeometry(EffectiveBody);
+			if (IsValid(CompanionFace) && CompanionFace != TargetComponent)
+			{
+				(void)Session.GetOrReadGeometry(CompanionFace);
+			}
+		}
 		return EvaluateMeshWithSession(
 			Session,
 			TargetComponent,
@@ -1969,9 +1986,32 @@ namespace ADO_NS
 
 		FCaptureSession Session(TargetComponent->GetWorld(), SafeRes);
 		Report.bUsedHardwareRhi = Session.HasHardwareRhi();
-		TArray<UPrimitiveComponent*> Comps = { TargetComponent };
-		if (OptionalUnderlyingBodyComponent) Comps.Add(OptionalUnderlyingBodyComponent);
+		UPrimitiveComponent* EffectiveBodyForDispatch = OptionalUnderlyingBodyComponent
+			? OptionalUnderlyingBodyComponent
+			: FindCompanionBodySkinnedComponent(TargetComponent);
+		USkinnedMeshComponent* CompanionFaceForDispatch = EffectiveBodyForDispatch
+			? FindCompanionFaceSkinnedComponent(EffectiveBodyForDispatch)
+			: nullptr;
+		TArray<UPrimitiveComponent*> Comps;
+		if (IsValid(EffectiveBodyForDispatch) && EffectiveBodyForDispatch != TargetComponent) Comps.AddUnique(EffectiveBodyForDispatch);
+		if (IsValid(CompanionFaceForDispatch) && CompanionFaceForDispatch != TargetComponent) Comps.AddUnique(CompanionFaceForDispatch);
+		Comps.AddUnique(TargetComponent);
+		SortComponentsBodyFaceFirst(Comps);
 		Session.PrepareFrameForComponents(Comps);
+
+		// Dispatch Body and companion Face FGPUSkinCache strictly BEFORE TargetComponent's PreGpu idempotence snapshot
+		// so any active GPU UMeshDeformer / FSceneViewExtension on TargetComponent reads fresh current-frame Body VRAM!
+		if (Report.bUsedHardwareRhi)
+		{
+			if (IsValid(EffectiveBodyForDispatch) && EffectiveBodyForDispatch != TargetComponent)
+			{
+				(void)Session.GetOrReadGeometry(EffectiveBodyForDispatch);
+			}
+			if (IsValid(CompanionFaceForDispatch) && CompanionFaceForDispatch != TargetComponent)
+			{
+				(void)Session.GetOrReadGeometry(CompanionFaceForDispatch);
+			}
+		}
 
 		// Snapshot GPU SkinCache VRAM before View 1 on paused/editor worlds so non-idempotent RDG deformers
 		// accumulating 4x across multi-view dispatches or corrupting |TanZ.w| handedness are caught automatically.
@@ -2183,24 +2223,36 @@ namespace ADO_NS
 		const FVector SafeLocalOut = LocalOutwardAxis.IsNearlyZero() ? FVector(0.0, 1.0, 0.0) : LocalOutwardAxis.GetSafeNormal();
 		const float SafeSubstepHz = FMath::Clamp(SubstepHz, 0.0f, 240.0f);
 
-		USkeletalMeshComponent* AnimDriver = OptionalRetargetDriverResolver(TargetComponent, AnimationAsset);
+		USkeletalMeshComponent* CustomResolvedDriver = OptionalRetargetDriverResolver(TargetComponent, AnimationAsset);
+		TArray<USkeletalMeshComponent*> IntermediateAnimComps;
+		USkeletalMeshComponent* AnimDriver = ResolveExternalAnimationDriverComponent(
+			TargetComponent,
+			(CustomResolvedDriver && CustomResolvedDriver != TargetComponent) ? CustomResolvedDriver : nullptr,
+			&IntermediateAnimComps);
 		if (!AnimDriver) AnimDriver = TargetComponent;
-		// Direct/vendored callers without a custom resolver still need LeaderPoseComponent resolution when
-		// TargetComponent is a modular follower (e.g. outfit/Face following Body).
-		if (AnimDriver == TargetComponent)
-		{
-			if (USkeletalMeshComponent* LeaderSkel = Cast<USkeletalMeshComponent>(TargetComponent->LeaderPoseComponent.Get()))
-			{
-				if (LeaderSkel->GetSkeletalMeshAsset() != nullptr)
-				{
-					AnimDriver = LeaderSkel;
-				}
-			}
-		}
 		FGCObjectScopeGuard AnimDriverGuard(AnimDriver);
 		TWeakObjectPtr<USkeletalMeshComponent> WeakAnimDriver(AnimDriver);
 		TWeakObjectPtr<USkeletalMeshComponent> WeakTargetComponent(TargetComponent);
 		TWeakObjectPtr<UWorld> WeakTargetWorld(TargetComponent->GetWorld());
+		TArray<TWeakObjectPtr<USkeletalMeshComponent>> WeakIntermediateComps;
+		TArray<FScopedSkeletalAuditGuard> IntermediateGuards;
+		{
+			FSkeletalAuditGuardOptions IntermOpts;
+			IntermOpts.bEnableEditorAnimation = true;
+			IntermOpts.bSuppressNotifies = true;
+			IntermOpts.bDisableURO = true;
+			IntermOpts.bUnpauseAnims = true;
+			IntermOpts.bForceAlwaysTickPose = true;
+			IntermOpts.bForceEnableAnimation = true;
+			for (USkeletalMeshComponent* IC : IntermediateAnimComps)
+			{
+				if (IsValid(IC) && IC != AnimDriver && IC != TargetComponent)
+				{
+					WeakIntermediateComps.Add(IC);
+					IntermediateGuards.Emplace(IC, IntermOpts);
+				}
+			}
+		}
 
 		TArray<TWeakObjectPtr<USkinnedMeshComponent>> FollowerSkinnedComps;
 		TArray<TWeakObjectPtr<USkeletalMeshComponent>> SiblingSkelComps;
@@ -2212,6 +2264,7 @@ namespace ADO_NS
 			{
 				USkinnedMeshComponent* Skinned = Cast<USkinnedMeshComponent>(Prim);
 				if (!Skinned || Skinned == TargetComponent || Skinned == AnimDriver || Skinned->ComponentHasTag(TEXT("PP_Internal_IKRetargetSource"))) continue;
+				if (IntermediateAnimComps.Contains(Cast<USkeletalMeshComponent>(Skinned))) continue;
 				if (Skinned->LeaderPoseComponent.Get() == TargetComponent || Skinned->LeaderPoseComponent.Get() == AnimDriver)
 				{
 					FollowerSkinnedComps.Add(Skinned);
@@ -2230,6 +2283,10 @@ namespace ADO_NS
 		const FSingleAnimationPlayData PrevAnimData = AnimDriver->AnimationData;
 		const bool bPrevDriverEnableAnim = AnimDriver->bEnableAnimation;
 		const bool bPrevTargetEnableAnim = TargetComponent->bEnableAnimation;
+		const bool bPrevDriverPauseAnims = static_cast<bool>(AnimDriver->bPauseAnims);
+		const bool bPrevTargetPauseAnims = static_cast<bool>(TargetComponent->bPauseAnims);
+		const bool bPrevDriverEnableURO = static_cast<bool>(AnimDriver->bEnableUpdateRateOptimizations);
+		const bool bPrevTargetEnableURO = static_cast<bool>(TargetComponent->bEnableUpdateRateOptimizations);
 		const bool bPrevDriverSuppressNotifies = static_cast<bool>(AnimDriver->bSuppressNotifyEventDispatch);
 		const bool bPrevTargetSuppressNotifies = static_cast<bool>(TargetComponent->bSuppressNotifyEventDispatch);
 		const bool bPrevDriverUpdateInEditor = GetSkelUpdateAnimationInEditor(AnimDriver);
@@ -2323,56 +2380,100 @@ namespace ADO_NS
 					Driver->AnimationData = PrevAnimData;
 					Driver->SetAnimationMode(PrevAnimMode);
 				}
-				Driver->TickAnimation(0.0f, false);
-				Driver->RefreshBoneTransforms(nullptr);
-				FinalizeBoneTransformsAndRefreshFollowers(Driver, /*bMarkRenderDirty=*/true);
-				SetSkelUpdateAnimationInEditor(Driver, bPrevDriverUpdateInEditor);
-				Driver->bSuppressNotifyEventDispatch = bPrevDriverSuppressNotifies;
-				Driver->bEnableAnimation = bPrevDriverEnableAnim;
-				if (!bPrevDriverEnableAnim && !bHadPrevDriverAnimInstance)
+				if (USkeletalMeshComponent* DTick = WeakAnimDriver.Get(); IsValid(DTick))
 				{
-					Driver->ClearAnimScriptInstance();
-				}
-				if (!bPrevDriverEnableAnim && !bHadPrevDriverPostProc)
-				{
-					if (UAnimInstance* TempDriverPostProc = Driver->GetPostProcessInstance())
+					DTick->TickAnimation(0.0f, false);
+					if (USkeletalMeshComponent* DRef = WeakAnimDriver.Get(); IsValid(DRef))
 					{
-						TempDriverPostProc->UninitializeAnimation();
-						if (const FObjectPropertyBase* PostProcProp = CastField<FObjectPropertyBase>(
-							USkeletalMeshComponent::StaticClass()->FindPropertyByName(TEXT("PostProcessAnimInstance"))))
+						DRef->RefreshBoneTransforms(nullptr);
+						if (USkeletalMeshComponent* DFin = WeakAnimDriver.Get(); IsValid(DFin))
 						{
-							PostProcProp->SetObjectPropertyValue_InContainer(Driver, nullptr);
+							FinalizeBoneTransformsAndRefreshFollowers(DFin, /*bMarkRenderDirty=*/true);
 						}
 					}
 				}
-				if (Driver != Target)
+				for (const TWeakObjectPtr<USkeletalMeshComponent>& WeakIC : WeakIntermediateComps)
 				{
-					SetSkelUpdateClothInEditor(Driver, bPrevDriverClothInEditor);
-					Driver->VisibilityBasedAnimTickOption = PrevDriverVisTick;
-					Driver->bWaitForParallelClothTask = bPrevDriverWaitParallelCloth;
-					if (bCreatedTempDriverClothActors)
+					if (USkeletalMeshComponent* IC = WeakIC.Get(); IsValid(IC))
 					{
-						Driver->RecreateClothingActors();
+						IC->TickAnimation(0.0f, false);
+						if (USkeletalMeshComponent* IC2 = WeakIC.Get(); IsValid(IC2))
+						{
+							IC2->RefreshBoneTransforms(nullptr);
+							if (USkeletalMeshComponent* IC3 = WeakIC.Get(); IsValid(IC3))
+							{
+								FinalizeBoneTransformsAndRefreshFollowers(IC3, /*bMarkRenderDirty=*/true);
+							}
+						}
+					}
+				}
+				if (USkeletalMeshComponent* Tgt = WeakTargetComponent.Get(); IsValid(Tgt) && Tgt != WeakAnimDriver.Get())
+				{
+					Tgt->TickAnimation(0.0f, false);
+					if (USkeletalMeshComponent* Tgt2 = WeakTargetComponent.Get(); IsValid(Tgt2))
+					{
+						Tgt2->RefreshBoneTransforms(nullptr);
+						if (USkeletalMeshComponent* Tgt3 = WeakTargetComponent.Get(); IsValid(Tgt3))
+						{
+							FinalizeBoneTransformsAndRefreshFollowers(Tgt3, /*bMarkRenderDirty=*/true);
+						}
+					}
+				}
+				if (USkeletalMeshComponent* DRest = WeakAnimDriver.Get(); IsValid(DRest))
+				{
+					SetSkelUpdateAnimationInEditor(DRest, bPrevDriverUpdateInEditor);
+					DRest->bSuppressNotifyEventDispatch = bPrevDriverSuppressNotifies;
+					DRest->bPauseAnims = bPrevDriverPauseAnims;
+					DRest->bEnableUpdateRateOptimizations = bPrevDriverEnableURO;
+					DRest->bEnableAnimation = bPrevDriverEnableAnim;
+					if (!bPrevDriverEnableAnim && !bHadPrevDriverAnimInstance)
+					{
+						DRest->ClearAnimScriptInstance();
+					}
+					if (!bPrevDriverEnableAnim && !bHadPrevDriverPostProc)
+					{
+						if (UAnimInstance* TempDriverPostProc = DRest->GetPostProcessInstance())
+						{
+							TempDriverPostProc->UninitializeAnimation();
+							if (const FObjectPropertyBase* PostProcProp = CastField<FObjectPropertyBase>(
+								USkeletalMeshComponent::StaticClass()->FindPropertyByName(TEXT("PostProcessAnimInstance"))))
+							{
+								PostProcProp->SetObjectPropertyValue_InContainer(DRest, nullptr);
+							}
+						}
+					}
+					if (DRest != WeakTargetComponent.Get())
+					{
+						SetSkelUpdateClothInEditor(DRest, bPrevDriverClothInEditor);
+						DRest->VisibilityBasedAnimTickOption = PrevDriverVisTick;
+						DRest->bWaitForParallelClothTask = bPrevDriverWaitParallelCloth;
+						if (bCreatedTempDriverClothActors)
+						{
+							DRest->RecreateClothingActors();
+						}
+						else
+						{
+							ResetClothSimulationAfterPoseRestore(DRest);
+						}
 					}
 				}
 			}
-			if (Target)
+			if (USkeletalMeshComponent* TRest = WeakTargetComponent.Get(); IsValid(TRest))
 			{
-				if (Target != Driver)
+				if (TRest != WeakAnimDriver.Get())
 				{
-					Target->TickAnimation(0.0f, false);
-					Target->RefreshBoneTransforms(nullptr);
-					FinalizeBoneTransformsAndRefreshFollowers(Target, /*bMarkRenderDirty=*/true);
-					SetSkelUpdateAnimationInEditor(Target, bPrevTargetUpdateInEditor);
-					Target->bSuppressNotifyEventDispatch = bPrevTargetSuppressNotifies;
-					Target->bEnableAnimation = bPrevTargetEnableAnim;
+					SetSkelUpdateAnimationInEditor(TRest, bPrevTargetUpdateInEditor);
+					TRest->bSuppressNotifyEventDispatch = bPrevTargetSuppressNotifies;
+					TRest->bPauseAnims = bPrevTargetPauseAnims;
+					TRest->bEnableUpdateRateOptimizations = bPrevTargetEnableURO;
+					TRest->bEnableAnimation = bPrevTargetEnableAnim;
 					if (!bPrevTargetEnableAnim && !bHadPrevTargetAnimInstance)
 					{
-						Target->ClearAnimScriptInstance();
+						TRest->ClearAnimScriptInstance();
 					}
 					if (!bPrevTargetEnableAnim && !bHadPrevTargetPostProc)
 					{
-						if (UAnimInstance* TempPostProc = Target->GetPostProcessInstance())
+						if (UAnimInstance* TempPostProc = TRest->GetPostProcessInstance())
 						{
 							// ClearAnimScriptInstance does not clear PostProcessAnimInstance (SkeletalMeshComponent.cpp:1424-1441),
 							// and SetDisablePostProcessBlueprint only toggles a flag without destroying it.
@@ -2380,47 +2481,71 @@ namespace ADO_NS
 							if (const FObjectPropertyBase* PostProcProp = CastField<FObjectPropertyBase>(
 								USkeletalMeshComponent::StaticClass()->FindPropertyByName(TEXT("PostProcessAnimInstance"))))
 							{
-								PostProcProp->SetObjectPropertyValue_InContainer(Target, nullptr);
+								PostProcProp->SetObjectPropertyValue_InContainer(TRest, nullptr);
 							}
 						}
 					}
 				}
-				SetSkelUpdateClothInEditor(Target, bPrevTargetClothInEditor);
-				Target->VisibilityBasedAnimTickOption = PrevTargetVisTick;
-				Target->bWaitForParallelClothTask = bPrevTargetWaitParallelCloth;
+				SetSkelUpdateClothInEditor(TRest, bPrevTargetClothInEditor);
+				TRest->VisibilityBasedAnimTickOption = PrevTargetVisTick;
+				TRest->bWaitForParallelClothTask = bPrevTargetWaitParallelCloth;
 				if (bCreatedTempTargetClothActors)
 				{
 					// RecreateClothingActors() releases temporary Editor cloth instances when bUpdateClothInEditor is restored to false
-					Target->RecreateClothingActors();
+					TRest->RecreateClothingActors();
+				}
+				else
+				{
+					ResetClothSimulationAfterPoseRestore(TRest);
 				}
 			}
 			for (const TWeakObjectPtr<USkinnedMeshComponent>& FolWeak : FollowerSkinnedComps)
 			{
-				if (USkinnedMeshComponent* Fol = FolWeak.Get(); Fol && Fol->IsRegistered())
+				if (USkinnedMeshComponent* Fol = FolWeak.Get(); IsValid(Fol) && Fol->IsRegistered())
 				{
 					Fol->UpdateComponentToWorld();
-					Fol->MarkRenderTransformDirty();
-					Fol->MarkRenderDynamicDataDirty();
+					ResetClothSimulationAfterPoseRestore(Fol);
+					if (USkinnedMeshComponent* Fol2 = FolWeak.Get(); IsValid(Fol2))
+					{
+						Fol2->MarkRenderTransformDirty();
+						Fol2->MarkRenderDynamicDataDirty();
+					}
 				}
 			}
 			for (const FSavedSibClothState& Saved : SavedSibClothStates)
 			{
-				if (USkeletalMeshComponent* Sib = Saved.Comp.Get())
+				if (USkeletalMeshComponent* Sib = Saved.Comp.Get(); IsValid(Sib))
 				{
-					SetSkelUpdateClothInEditor(Sib, Saved.bUpdateClothInEditor);
-					Sib->VisibilityBasedAnimTickOption = Saved.VisTickOption;
-					Sib->bWaitForParallelClothTask = Saved.bWaitForParallelClothTask;
-					if (Saved.bCreatedTempClothActors)
-					{
-						Sib->RecreateClothingActors();
-					}
 					if (Sib->IsRegistered() && Sib->GetSkeletalMeshAsset())
 					{
 						Sib->TickAnimation(0.0f, false);
-						Sib->RefreshBoneTransforms(nullptr);
-						FinalizeBoneTransformsAndRefreshFollowers(Sib, /*bMarkRenderDirty=*/true);
+						if (USkeletalMeshComponent* Sib2 = Saved.Comp.Get(); IsValid(Sib2))
+						{
+							Sib2->RefreshBoneTransforms(nullptr);
+							if (USkeletalMeshComponent* Sib3 = Saved.Comp.Get(); IsValid(Sib3))
+							{
+								FinalizeBoneTransformsAndRefreshFollowers(Sib3, /*bMarkRenderDirty=*/true);
+							}
+						}
 					}
-					Sib->bSuppressNotifyEventDispatch = Saved.bSuppressNotifies;
+					if (USkeletalMeshComponent* Sib4 = Saved.Comp.Get(); IsValid(Sib4))
+					{
+						SetSkelUpdateClothInEditor(Sib4, Saved.bUpdateClothInEditor);
+						Sib4->VisibilityBasedAnimTickOption = Saved.VisTickOption;
+						Sib4->bWaitForParallelClothTask = Saved.bWaitForParallelClothTask;
+						if (Saved.bCreatedTempClothActors)
+						{
+							Sib4->RecreateClothingActors();
+						}
+						else
+						{
+							ResetClothSimulationAfterPoseRestore(Sib4);
+						}
+						if (USkeletalMeshComponent* Sib5 = Saved.Comp.Get(); IsValid(Sib5))
+						{
+							Sib5->bSuppressNotifyEventDispatch = Saved.bSuppressNotifies;
+						}
+					}
 				}
 			}
 			if (UWorld* RestoreWorld = WeakTargetWorld.Get())
@@ -2432,7 +2557,11 @@ namespace ADO_NS
 		// Suppress AnimNotify dispatch (VFX/Audio/Gameplay notifies) during read-only diagnostic scrubbing
 		// so animations like Ability_Dash never leak permanent ParticleSystemComponents onto the audited actor!
 		AnimDriver->bSuppressNotifyEventDispatch = true;
+		AnimDriver->bPauseAnims = false;
+		AnimDriver->bEnableUpdateRateOptimizations = false;
 		TargetComponent->bSuppressNotifyEventDispatch = true;
+		TargetComponent->bPauseAnims = false;
+		TargetComponent->bEnableUpdateRateOptimizations = false;
 		for (const TWeakObjectPtr<USkeletalMeshComponent>& SibWeak : SiblingSkelComps)
 		{
 			if (USkeletalMeshComponent* Sib = SibWeak.Get())
@@ -2560,22 +2689,54 @@ namespace ADO_NS
 				if (AnimDriver != TargetComponent)
 				{
 					AnimDriver->TickAnimation(SubDt, false);
+					if (!WeakAnimDriver.IsValid() || !WeakTargetComponent.IsValid()) break;
 					AnimDriver->RefreshBoneTransforms(nullptr);
-					AnimDriver->RefreshFollowerComponents();
+					if (!WeakAnimDriver.IsValid() || !WeakTargetComponent.IsValid()) break;
 					AnimDriver->UpdateComponentToWorld();
-					AnimDriver->FinalizeBoneTransform();
-					StepSkelClothIfActive(AnimDriver, SubDt);
-					AnimDriver->MarkRenderTransformDirty();
-					AnimDriver->MarkRenderDynamicDataDirty();
+					FinalizeBoneTransformsAndRefreshFollowers(AnimDriver, /*bMarkRenderDirty=*/true);
+					if (!WeakAnimDriver.IsValid() || !WeakTargetComponent.IsValid()) break;
+					StepSkelClothIfActive(WeakAnimDriver.Get(), SubDt);
+					if (USkeletalMeshComponent* DPost = WeakAnimDriver.Get(); IsValid(DPost))
+					{
+						DPost->MarkRenderTransformDirty();
+						DPost->MarkRenderDynamicDataDirty();
+					}
 				}
+				for (const TWeakObjectPtr<USkeletalMeshComponent>& WeakIC : WeakIntermediateComps)
+				{
+					if (USkeletalMeshComponent* IC = WeakIC.Get(); IsValid(IC) && IC->IsRegistered())
+					{
+						IC->TickAnimation(SubDt, false);
+						if (!WeakIC.IsValid()) break;
+						IC->RefreshBoneTransforms(nullptr);
+						if (!WeakIC.IsValid()) break;
+						IC->UpdateComponentToWorld();
+						FinalizeBoneTransformsAndRefreshFollowers(IC, /*bMarkRenderDirty=*/true);
+						if (USkeletalMeshComponent* ICPost = WeakIC.Get(); IsValid(ICPost))
+						{
+							ICPost->MarkRenderTransformDirty();
+						}
+					}
+				}
+				if (!WeakTargetComponent.IsValid()) break;
 				TargetComponent->TickAnimation(SubDt, false);
+				if (!WeakTargetComponent.IsValid()) break;
 				TargetComponent->RefreshBoneTransforms(nullptr);
-				TargetComponent->RefreshFollowerComponents();
+				if (!WeakTargetComponent.IsValid()) break;
 				TargetComponent->UpdateComponentToWorld();
-				TargetComponent->FinalizeBoneTransform();
-				StepSkelClothIfActive(TargetComponent, SubDt);
-				TargetComponent->MarkRenderTransformDirty();
-				TargetComponent->MarkRenderDynamicDataDirty();
+				FinalizeBoneTransformsAndRefreshFollowers(TargetComponent, /*bMarkRenderDirty=*/true);
+				if (!WeakTargetComponent.IsValid()) break;
+				if (SubDt > 0.0f)
+				{
+					TickActorNonSkeletalHelperComponents(TargetComponent->GetOwner(), SubDt);
+					if (!WeakTargetComponent.IsValid()) break;
+				}
+				StepSkelClothIfActive(WeakTargetComponent.Get(), SubDt);
+				if (USkeletalMeshComponent* TPost = WeakTargetComponent.Get(); IsValid(TPost))
+				{
+					TPost->MarkRenderTransformDirty();
+					TPost->MarkRenderDynamicDataDirty();
+				}
 
 				for (const TWeakObjectPtr<USkinnedMeshComponent>& FolWeak : FollowerSkinnedComps)
 				{
@@ -2583,14 +2744,14 @@ namespace ADO_NS
 					{
 						if (SubDt > 0.0f && IsChaosClothComponent(Fol))
 						{
-							// UChaosClothComponent waits synchronously inside TickComponent only when WaitForParallelClothTask=1
-							FScopedIntCVarOverrides LocalChaosWait(/*bInFlushBeforeAndAfter=*/false);
-							LocalChaosWait.OverrideInt(TEXT("p.ClothPhysics.WaitForParallelClothTask"), 1);
-							static_cast<UActorComponent*>(Fol)->TickComponent(SubDt, LEVELTICK_All, nullptr);
+							StepChaosClothComponentSync(Fol, SubDt);
 						}
-						Fol->UpdateComponentToWorld();
-						Fol->MarkRenderTransformDirty();
-						Fol->MarkRenderDynamicDataDirty();
+						if (USkinnedMeshComponent* Fol2 = FolWeak.Get(); IsValid(Fol2))
+						{
+							Fol2->UpdateComponentToWorld();
+							Fol2->MarkRenderTransformDirty();
+							Fol2->MarkRenderDynamicDataDirty();
+						}
 					}
 				}
 				for (const TWeakObjectPtr<USkeletalMeshComponent>& SibWeak : SiblingSkelComps)
@@ -2598,13 +2759,18 @@ namespace ADO_NS
 					if (USkeletalMeshComponent* Sib = SibWeak.Get(); Sib && Sib->IsRegistered() && Sib->GetSkeletalMeshAsset())
 					{
 						Sib->TickAnimation(SubDt, false);
+						if (!SibWeak.IsValid()) continue;
 						Sib->RefreshBoneTransforms(nullptr);
-						Sib->RefreshFollowerComponents();
+						if (!SibWeak.IsValid()) continue;
 						Sib->UpdateComponentToWorld();
-						Sib->FinalizeBoneTransform();
-						StepSkelClothIfActive(Sib, SubDt);
-						Sib->MarkRenderTransformDirty();
-						Sib->MarkRenderDynamicDataDirty();
+						FinalizeBoneTransformsAndRefreshFollowers(Sib, /*bMarkRenderDirty=*/true);
+						if (!SibWeak.IsValid()) continue;
+						StepSkelClothIfActive(SibWeak.Get(), SubDt);
+						if (USkeletalMeshComponent* SibPost = SibWeak.Get(); IsValid(SibPost))
+						{
+							SibPost->MarkRenderTransformDirty();
+							SibPost->MarkRenderDynamicDataDirty();
+						}
 					}
 				}
 			}
@@ -2652,8 +2818,15 @@ namespace ADO_NS
 		};
 
 		FCaptureSession Session(TargetWorld, 256);
-		TArray<UPrimitiveComponent*> FrameComps = { TargetComponent };
-		if (OptionalUnderlyingBodyComponent) FrameComps.Add(OptionalUnderlyingBodyComponent);
+		UPrimitiveComponent* EffectiveBodyAnim = OptionalUnderlyingBodyComponent
+			? OptionalUnderlyingBodyComponent
+			: FindCompanionBodySkinnedComponent(TargetComponent);
+		USkinnedMeshComponent* CompanionFaceAnim = EffectiveBodyAnim
+			? FindCompanionFaceSkinnedComponent(EffectiveBodyAnim)
+			: nullptr;
+		TWeakObjectPtr<UPrimitiveComponent> WeakEffectiveBodyAnim(EffectiveBodyAnim);
+		TWeakObjectPtr<USkinnedMeshComponent> WeakCompanionFaceAnim(CompanionFaceAnim);
+		TWeakObjectPtr<UPrimitiveComponent> WeakExplicitBodyAnim(OptionalUnderlyingBodyComponent);
 
 		TArray<FVector> BaselineWorldPositions;
 		TArray<FVector> PrevLocalPositions;
@@ -2678,7 +2851,34 @@ namespace ADO_NS
 			const float FrameDt = FMath::Max(T - PrevTimeSec, 1.0e-4f);
 
 			StepToAnimTime(PrevTimeSec, T, s == 0);
+			if (!WeakTargetComponent.IsValid()) break;
+			USkeletalMeshComponent* LiveTgt = WeakTargetComponent.Get();
+			UPrimitiveComponent* LiveEffBody = WeakEffectiveBodyAnim.Get();
+			USkinnedMeshComponent* LiveCompFace = WeakCompanionFaceAnim.Get();
+			UPrimitiveComponent* LiveExplicitBody = WeakExplicitBodyAnim.Get();
+
+			TArray<UPrimitiveComponent*> FrameComps;
+			if (IsValid(LiveEffBody) && LiveEffBody != LiveTgt) FrameComps.AddUnique(LiveEffBody);
+			if (IsValid(LiveCompFace) && LiveCompFace != LiveTgt) FrameComps.AddUnique(LiveCompFace);
+			FrameComps.AddUnique(LiveTgt);
+			SortComponentsBodyFaceFirst(FrameComps);
 			Session.PrepareFrameForComponents(FrameComps);
+			// When Body was auto-discovered (OptionalUnderlyingBodyComponent == nullptr), explicitly dispatch
+			// Body & Face SkinCache VRAM BEFORE EvaluateMeshWithSession so GPU UMeshDeformers read current-frame Body!
+			if (Session.HasHardwareRhi() && LiveEffBody != LiveExplicitBody)
+			{
+				if (IsValid(LiveEffBody) && LiveEffBody != LiveTgt)
+				{
+					(void)Session.GetOrReadGeometry(LiveEffBody);
+				}
+				if (IsValid(LiveCompFace) && LiveCompFace != LiveTgt)
+				{
+					(void)Session.GetOrReadGeometry(LiveCompFace);
+				}
+				if (!WeakTargetComponent.IsValid()) break;
+				LiveTgt = WeakTargetComponent.Get();
+				LiveExplicitBody = WeakExplicitBodyAnim.Get();
+			}
 
 			FTransform FocusXf;
 			FVector FocusPt, OutAxis;
@@ -2689,7 +2889,7 @@ namespace ADO_NS
 			FS.FocusWorldLocation = FocusPt;
 			FS.MeshStamp = EvaluateMeshWithSession(
 				Session,
-				TargetComponent,
+				LiveTgt,
 				FocusPt,
 				OutAxis,
 				SafeRadiusCm,
@@ -2697,7 +2897,7 @@ namespace ADO_NS
 				FVector::ZeroVector,
 				FRotator::ZeroRotator,
 				28.0f,
-				OptionalUnderlyingBodyComponent,
+				LiveExplicitBody,
 				BaselineWorldPositions.Num() > 0 ? &BaselineWorldPositions : nullptr);
 
 			// Compute jump & speed strictly inside FocusXf's local frame (so rigid locomotion never false-triggers!)
@@ -2808,7 +3008,25 @@ namespace ADO_NS
 				const FAnimationFrameStamp& KFS = Report.FrameStamps[KIdx];
 				StepToAnimTime(ReplayPrevT, KFS.TimeSec, k == 0);
 				ReplayPrevT = KFS.TimeSec;
-				Session.PrepareFrameForComponents(FrameComps);
+				if (!WeakTargetComponent.IsValid()) break;
+				USkeletalMeshComponent* LiveKTgt = WeakTargetComponent.Get();
+				UPrimitiveComponent* LiveKEffBody = WeakEffectiveBodyAnim.Get();
+				USkinnedMeshComponent* LiveKFace = WeakCompanionFaceAnim.Get();
+				UPrimitiveComponent* LiveKExplicitBody = WeakExplicitBodyAnim.Get();
+				TArray<UPrimitiveComponent*> KeyFrameComps;
+				if (IsValid(LiveKEffBody) && LiveKEffBody != LiveKTgt) KeyFrameComps.AddUnique(LiveKEffBody);
+				if (IsValid(LiveKFace) && LiveKFace != LiveKTgt) KeyFrameComps.AddUnique(LiveKFace);
+				KeyFrameComps.AddUnique(LiveKTgt);
+				SortComponentsBodyFaceFirst(KeyFrameComps);
+				Session.PrepareFrameForComponents(KeyFrameComps);
+				if (Session.HasHardwareRhi() && LiveKEffBody != LiveKExplicitBody)
+				{
+					if (IsValid(LiveKEffBody) && LiveKEffBody != LiveKTgt) (void)Session.GetOrReadGeometry(LiveKEffBody);
+					if (IsValid(LiveKFace) && LiveKFace != LiveKTgt) (void)Session.GetOrReadGeometry(LiveKFace);
+					if (!WeakTargetComponent.IsValid()) break;
+					LiveKTgt = WeakTargetComponent.Get();
+					LiveKExplicitBody = WeakExplicitBodyAnim.Get();
+				}
 
 				FTransform FocusXf;
 				FVector FocusPt, OutAxis;
@@ -2816,19 +3034,22 @@ namespace ADO_NS
 
 				const FVector CamLoc = FocusPt + OutAxis * FMath::Max(SafeRadiusCm * 4.2f, 55.0f);
 				const FRotator CamRot = (FocusPt - CamLoc).Rotation();
-				if (Session.HasHardwareRhi() && TargetWorld)
+				if (Session.HasHardwareRhi() && WeakTargetWorld.IsValid())
 				{
 					const FString KeyframePng = FPaths::Combine(FullOutDir, FString::Printf(TEXT("anim_keyframe_%s_f%02d_t%.2fs.png"), *AnimationAsset->GetName(), KIdx, KFS.TimeSec));
-					if (CaptureFullDetailShowcaseScreenshot(TargetWorld, KeyframePng, CamLoc, CamRot, 32.0f, 1920, 1080, 12, 0.15f))
+					if (CaptureFullDetailShowcaseScreenshot(WeakTargetWorld.Get(), KeyframePng, CamLoc, CamRot, 32.0f, 1920, 1080, 12, 0.15f))
 					{
 						Report.SavedKeyframePaths.Add(FPaths::ConvertRelativePathToFull(KeyframePng));
 					}
 				}
+				if (!WeakTargetComponent.IsValid()) break;
+				LiveKTgt = WeakTargetComponent.Get();
+				LiveKExplicitBody = WeakExplicitBodyAnim.Get();
 
 				const FString StripPath = FPaths::Combine(FullOutDir, FString::Printf(TEXT("anim_strip_%s_f%02d_t%.2fs.png"), *AnimationAsset->GetName(), KIdx, KFS.TimeSec));
 				const FMeshValidationStamp StripStamp = EvaluateMeshWithSession(
-					Session, TargetComponent, FocusPt, OutAxis, SafeRadiusCm, StripPath,
-					CamLoc, CamRot, 28.0f, OptionalUnderlyingBodyComponent,
+					Session, LiveKTgt, FocusPt, OutAxis, SafeRadiusCm, StripPath,
+					CamLoc, CamRot, 28.0f, LiveKExplicitBody,
 					BaselineWorldPositions.Num() > 0 ? &BaselineWorldPositions : nullptr);
 				if (!StripStamp.DiagnosticStripPngPath.IsEmpty())
 				{

@@ -97,8 +97,24 @@ namespace ADO_NS
 			const int32 SafeRes = FMath::Clamp(Resolution, 128, 1024);
 			FCaptureSession Session(TargetComponent->GetWorld(), SafeRes);
 			Report.bUsedHardwareRhi = Session.HasHardwareRhi();
-			TArray<UPrimitiveComponent*> Comps = { TargetComponent };
+			USkinnedMeshComponent* PreBody = FindCompanionBodySkinnedComponent(TargetComponent);
+			USkinnedMeshComponent* PreFace = PreBody ? FindCompanionFaceSkinnedComponent(PreBody) : nullptr;
+			TArray<UPrimitiveComponent*> Comps;
+			if (IsValid(PreBody) && PreBody != TargetComponent) Comps.AddUnique(PreBody);
+			if (IsValid(PreFace) && PreFace != TargetComponent) Comps.AddUnique(PreFace);
+			Comps.AddUnique(TargetComponent);
+			SortComponentsBodyFaceFirst(Comps);
 			Session.PrepareFrameForComponents(Comps);
+			if (Session.HasHardwareRhi())
+			{
+				for (UPrimitiveComponent* PreC : Comps)
+				{
+					if (IsValid(PreC) && PreC != TargetComponent)
+					{
+						(void)Session.GetOrReadGeometry(PreC);
+					}
+				}
+			}
 
 			const FActualGpuMeshReadbackData* TargetGeom = Session.GetOrReadGeometry(TargetComponent);
 			if (!TargetGeom || TargetGeom->WorldPositions.Num() == 0)

@@ -765,6 +765,7 @@ namespace ADO_NS
 		TWeakObjectPtr<USkeletalMeshComponent> WeakGarmSkel(GarmentSkel);
 		TWeakObjectPtr<USkinnedMeshComponent> WeakGarmSkinned(GarmentSkinned);
 		TWeakObjectPtr<UWorld> WeakWorld(LiveWorld);
+		FScopedChaosClothSimInEditorGuard ChaosSimEditorGuard(GarmentSkinned);
 
 		ON_SCOPE_EXIT
 		{
@@ -844,6 +845,10 @@ namespace ADO_NS
 				if (USkinnedMeshComponent* GReset = WeakGarmSkinned.Get(); IsValid(GReset))
 				{
 					ResetClothSimulationAfterPoseRestore(GReset);
+				}
+				if (USkinnedMeshComponent* BReset = WeakBodySkinned.Get(); IsValid(BReset) && BReset != WeakGarmSkinned.Get())
+				{
+					ResetClothSimulationAfterPoseRestore(BReset);
 				}
 			}
 			if (UWorld* W = WeakWorld.Get(); IsValid(W)) W->SendAllEndOfFrameUpdates();
@@ -956,13 +961,9 @@ namespace ADO_NS
 			else if (USkinnedMeshComponent* GChaos = WeakGarmSkinned.Get(); IsValid(GChaos) && GChaos->IsRegistered() &&
 				!WeakGarmSkel.IsValid() && IsChaosClothComponent(GChaos))
 			{
-				FScopedIntCVarOverrides WaitScope(/*bInFlushBeforeAndAfter=*/false);
-				WaitScope.OverrideInt(TEXT("p.ClothPhysics.WaitForParallelClothTask"), 1);
-				static_cast<UActorComponent*>(GChaos)->TickComponent(Dt, LEVELTICK_All, &GChaos->PrimaryComponentTick);
-				if (USkinnedMeshComponent* GChaos2 = WeakGarmSkinned.Get(); IsValid(GChaos2))
+				if (StepChaosClothComponentSync(GChaos, Dt) && WeakGarmSkinned.IsValid())
 				{
 					Report.bSteppedLiveClothSimulation = true;
-					GChaos2->MarkRenderDynamicDataDirty();
 				}
 			}
 		};

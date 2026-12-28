@@ -266,6 +266,8 @@ namespace ADO_NS
 			return Report;
 		}
 
+		SortComponentsBodyFaceFirst(Comps);
+
 		FCaptureSession Session(TargetActor->GetWorld(), SafeRes);
 		Session.ConfigureLookdevLightingFromProjectSettings();
 		Report.bUsedHardwareRhi = Session.HasHardwareRhi();

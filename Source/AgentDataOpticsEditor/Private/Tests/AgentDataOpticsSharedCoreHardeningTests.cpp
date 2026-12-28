@@ -9,9 +9,11 @@
 #include "ADO/ADO_Destructible.h"
 #include "ADO/ADO_IntraMeshDynamicsOptics.h"
 #include "ADO/ADO_LocomotionVat.h"
+#include "ADO/ADO_LodPoseParity.h"
 #include "ADO/ADO_LumenLookdev.h"
 #include "ADO/ADO_OpticsShared.h"
 #include "ADO/ADO_RhiGuards.h"
+#include "ADO/ADO_SeamDiff.h"
 
 #include "Animation/MorphTarget.h"
 #include "Animation/Skeleton.h"
@@ -650,6 +652,96 @@ bool FAgentDataOpticsSharedCoreHardeningTest::RunTest(const FString& Parameters)
 		TestTrue(TEXT("4c IntraMeshDynamics restored bPauseAnims=true"), IntraComp->bPauseAnims != 0);
 		TestTrue(TEXT("4c IntraMeshDynamics restored URO=true"), IntraComp->bEnableUpdateRateOptimizations != 0);
 		TestFalse(TEXT("4c IntraMeshDynamics restored bSuppressNotifyEventDispatch=false"), IntraComp->bSuppressNotifyEventDispatch != 0);
+	}
+
+	// -------------------------------------------------------------------------
+	// 5. Wave 7A Hardening: Body-First GPU Dispatch Sort, SeamDiff LWC 64-bit Hash,
+	//    LodPoseParity Notify Suppression & Deformer Telemetry
+	// -------------------------------------------------------------------------
+	{
+		// 5a: SortComponentsBodyFaceFirst places Body & Face ahead of Garment/Cloth components stably
+		TStrongObjectPtr<USkeletalMesh> SkMesh = BuildHumanoidLandmarkSkeletonMesh(TEXT("Wave7ASortMesh"), false, false, false);
+		AActor* SortActor = Scene.GetWorld()->SpawnActor<AActor>();
+		USkeletalMeshComponent* GarmentComp = NewObject<USkeletalMeshComponent>(SortActor, TEXT("Garment_Tunic"));
+		USkeletalMeshComponent* BodyComp = NewObject<USkeletalMeshComponent>(SortActor, TEXT("Body"));
+		USkeletalMeshComponent* FaceComp = NewObject<USkeletalMeshComponent>(SortActor, TEXT("Face"));
+		USkeletalMeshComponent* BeltComp = NewObject<USkeletalMeshComponent>(SortActor, TEXT("Belt_Cloth"));
+		GarmentComp->SetSkeletalMesh(SkMesh.Get());
+		BodyComp->SetSkeletalMesh(SkMesh.Get());
+		FaceComp->SetSkeletalMesh(SkMesh.Get());
+		BeltComp->SetSkeletalMesh(SkMesh.Get());
+		SortActor->SetRootComponent(BodyComp);
+		GarmentComp->SetupAttachment(BodyComp);
+		FaceComp->SetupAttachment(BodyComp);
+		BeltComp->SetupAttachment(BodyComp);
+		BodyComp->RegisterComponent();
+		GarmentComp->RegisterComponent();
+		FaceComp->RegisterComponent();
+		BeltComp->RegisterComponent();
+
+		TArray<UPrimitiveComponent*> Comps = { GarmentComp, BeltComp, BodyComp, FaceComp };
+		ADO_NS::SortComponentsBodyFaceFirst(Comps);
+		TestEqual(TEXT("5a Body sorts first (idx 0)"), Comps[0], static_cast<UPrimitiveComponent*>(BodyComp));
+		TestEqual(TEXT("5a Face sorts second (idx 1)"), Comps[1], static_cast<UPrimitiveComponent*>(FaceComp));
+		TestEqual(TEXT("5a Garment_Tunic preserves relative order after Body/Face (idx 2)"), Comps[2], static_cast<UPrimitiveComponent*>(GarmentComp));
+		TestEqual(TEXT("5a Belt_Cloth preserves relative order last (idx 3)"), Comps[3], static_cast<UPrimitiveComponent*>(BeltComp));
+
+		// Generic-named leader body (e.g. CharacterMesh0) with translucent eye/tearline slot still sorts strictly before follower!
+		AActor* GenActor = Scene.GetWorld()->SpawnActor<AActor>();
+		USkeletalMeshComponent* GenericBody = NewObject<USkeletalMeshComponent>(GenActor, TEXT("CharacterMesh0"));
+		USkeletalMeshComponent* GenericFollower = NewObject<USkeletalMeshComponent>(GenActor, TEXT("OuterLayer_Mesh"));
+		GenericBody->SetSkeletalMesh(SkMesh.Get());
+		GenericFollower->SetSkeletalMesh(SkMesh.Get());
+		GenActor->SetRootComponent(GenericBody);
+		GenericFollower->SetupAttachment(GenericBody);
+		GenericFollower->SetLeaderPoseComponent(GenericBody);
+		GenericBody->RegisterComponent();
+		GenericFollower->RegisterComponent();
+		TArray<UPrimitiveComponent*> GenComps = { GenericFollower, GenericBody };
+		ADO_NS::SortComponentsBodyFaceFirst(GenComps);
+		TestEqual(TEXT("5a Generic CharacterMesh0 driver sorts strictly before follower"), GenComps[0], static_cast<UPrimitiveComponent*>(GenericBody));
+
+		// 3-layer dependency chain (OuterBelt -> InnerTunic -> Body): InnerTunic referenced by OuterBelt still sorts AFTER Body!
+		USkeletalMeshComponent* LayerBelt = NewObject<USkeletalMeshComponent>(GenActor, TEXT("OuterBelt_Garment"));
+		LayerBelt->SetSkeletalMesh(SkMesh.Get());
+		LayerBelt->SetupAttachment(GenericFollower);
+		LayerBelt->SetLeaderPoseComponent(GenericFollower);
+		LayerBelt->RegisterComponent();
+		TArray<UPrimitiveComponent*> ChainComps = { GenericFollower, LayerBelt, GenericBody };
+		ADO_NS::SortComponentsBodyFaceFirst(ChainComps);
+		TestEqual(TEXT("5a 3-layer chain Body sorts first"), ChainComps[0], static_cast<UPrimitiveComponent*>(GenericBody));
+		TestEqual(TEXT("5a 3-layer chain InnerTunic sorts second"), ChainComps[1], static_cast<UPrimitiveComponent*>(GenericFollower));
+		TestEqual(TEXT("5a 3-layer chain OuterBelt sorts third"), ChainComps[2], static_cast<UPrimitiveComponent*>(LayerBelt));
+
+		// 5b: SeamDiff LWC 64-bit welding & spatial hash at +500 km (+50,000,000 cm > INT32_MAX * 0.015 cm)
+		UMaterialInterface* NonFallbackMat = LoadObject<UMaterialInterface>(nullptr, TEXT("/Engine/BasicShapes/BasicShapeMaterial.BasicShapeMaterial"));
+		const FVector LwcOrigin(50000000.0, 50000000.0, 1000.0);
+		AActor* LwcOwnerA = nullptr;
+		AActor* LwcOwnerB = nullptr;
+		TArray<FSimpleQuadMeshSpec> LwcQuadA = {
+			{ LwcOrigin + FVector(0.0, 0.0, -5.0), FVector::XAxisVector, FVector::ZAxisVector, FVector(0.0, 1.0, 0.0), 10.0, 5.0 },
+		};
+		TArray<FSimpleQuadMeshSpec> LwcQuadB = {
+			{ LwcOrigin + FVector(0.0, 0.0, 5.0), FVector::XAxisVector, FVector::ZAxisVector, FVector(0.0, 1.0, 0.0), 10.0, 5.0 },
+		};
+		UDynamicMeshComponent* LwcCompA = SpawnDynamicQuadsComponent(Scene, LwcOwnerA, LwcQuadA, NonFallbackMat);
+		UDynamicMeshComponent* LwcCompB = SpawnDynamicQuadsComponent(Scene, LwcOwnerB, LwcQuadB, NonFallbackMat);
+		const ADO_NS::FModularSeamDifferentialReport LwcSeamRep = ADO_NS::RunModularSeamDifferentialOptics(
+			LwcCompA, LwcCompB, 128, TEXT(""), /*bAuditAllLods=*/false, 5.0f, 15.0f, 0.1f, 35.0f);
+		TestTrue(FString::Printf(TEXT("5b SeamDiff LWC +500km pairs open seam vertices without int32 overflow (paired=%d, maxGap=%.3fmm)"),
+			LwcSeamRep.PairedSeamVertexCount, LwcSeamRep.VramPositionGapMaxMm),
+			LwcSeamRep.PairedSeamVertexCount >= 2 && LwcSeamRep.VramPositionGapMaxMm < 0.25f);
+
+		// 5c: LodPoseParity restores bSuppressNotifyEventDispatch & bPauseAnims and sets deformer drop-off cleanly
+		BodyComp->AllocateTransformData();
+		BodyComp->bSuppressNotifyEventDispatch = false;
+		BodyComp->bPauseAnims = true;
+		const ADO_NS::FSkeletalLodPoseParityReport LodRep = ADO_NS::AuditSkeletalMeshLodPoseParity(
+			BodyComp, nullptr, 0.0f, { FName(TEXT("clavicle_l")), FName(TEXT("clavicle_r")) }, FName(TEXT("pelvis")));
+		TestFalse(TEXT("5c LodPoseParity restored bSuppressNotifyEventDispatch=false"), BodyComp->bSuppressNotifyEventDispatch != 0);
+		TestTrue(TEXT("5c LodPoseParity restored bPauseAnims=true"), BodyComp->bPauseAnims != 0);
+		TestFalse(TEXT("5c LodPoseParity reports bDetectedMeshDeformerLodDropOff=false when no deformer"), LodRep.bDetectedMeshDeformerLodDropOff);
+		TestEqual(TEXT("5c LodPoseParity reports MeshDeformerDropOffLod=-1 when no deformer"), LodRep.MeshDeformerDropOffLod, -1);
 	}
 
 	return true;

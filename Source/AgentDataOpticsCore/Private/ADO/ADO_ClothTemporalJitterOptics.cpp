@@ -1184,7 +1184,27 @@ namespace ADO_NS
 						}
 					}
 				}
-				if (bScrubGarmentDirect) RestoreAnimSnap(WeakGarmSkel.Get(), PrevGarmSnap);
+				if (bScrubGarmentDirect)
+				{
+					RestoreAnimSnap(WeakGarmSkel.Get(), PrevGarmSnap);
+				}
+				else if (USkeletalMeshComponent* GAnimBp = WeakGarmSkel.Get();
+					IsValid(GAnimBp) && GAnimBp != WeakBodySkel.Get() && GAnimBp != WeakAnimDriver.Get() &&
+					!GAnimBp->LeaderPoseComponent.IsValid() &&
+					(GAnimBp->GetAnimInstance() != nullptr || GAnimBp->GetPostProcessInstance() != nullptr))
+				{
+					// Re-evaluate CopyPoseFromMesh / IKRetarget garment back onto the restored Body pose
+					// BEFORE teleport-resetting live cloth so cloth never snaps onto a stale mid-walk garment pose!
+					GAnimBp->TickAnimation(0.0f, false);
+					if (USkeletalMeshComponent* GAnimBp2 = WeakGarmSkel.Get(); IsValid(GAnimBp2))
+					{
+						GAnimBp2->RefreshBoneTransforms(nullptr);
+						if (USkeletalMeshComponent* GAnimBp3 = WeakGarmSkel.Get(); IsValid(GAnimBp3))
+						{
+							FinalizeBoneTransformsAndRefreshFollowers(GAnimBp3, /*bMarkRenderDirty=*/true);
+						}
+					}
+				}
 				// Teleport-reset live cloth particles onto the restored pose so subsequent lenses
 				// (e.g. DrapeAndLayering) never inherit stale mid-walk cloth velocity or displacement!
 				if (USkinnedMeshComponent* GReset = WeakGarmSkinned.Get(); IsValid(GReset))
@@ -1281,9 +1301,8 @@ namespace ADO_NS
 					D->RefreshBoneTransforms(nullptr);
 					if (!WeakAnimDriver.IsValid()) return;
 					D->UpdateComponentToWorld();
-					D->FinalizeBoneTransform();
+					FinalizeBoneTransformsAndRefreshFollowers(D, /*bMarkRenderDirty=*/true);
 					if (!WeakAnimDriver.IsValid()) return;
-					D->MarkRenderDynamicDataDirty();
 				}
 				for (const TWeakObjectPtr<USkeletalMeshComponent>& WeakIC : WeakIntermediateComps)
 				{
@@ -1293,12 +1312,9 @@ namespace ADO_NS
 						if (!WeakIC.IsValid()) return;
 						IC->RefreshBoneTransforms(nullptr);
 						if (!WeakIC.IsValid()) return;
-						IC->RefreshFollowerComponents();
-						if (!WeakIC.IsValid()) return;
 						IC->UpdateComponentToWorld();
-						IC->FinalizeBoneTransform();
+						FinalizeBoneTransformsAndRefreshFollowers(IC, /*bMarkRenderDirty=*/true);
 						if (!WeakIC.IsValid()) return;
-						IC->MarkRenderDynamicDataDirty();
 					}
 				}
 			}
@@ -1315,10 +1331,8 @@ namespace ADO_NS
 					if (!WeakBodySkel.IsValid()) return;
 					B->RefreshBoneTransforms(nullptr);
 					if (!WeakBodySkel.IsValid()) return;
-					B->RefreshFollowerComponents();
-					if (!WeakBodySkel.IsValid()) return;
 					B->UpdateComponentToWorld();
-					B->FinalizeBoneTransform();
+					FinalizeBoneTransformsAndRefreshFollowers(B, /*bMarkRenderDirty=*/true);
 					if (!WeakBodySkel.IsValid()) return;
 				}
 				TickActorNonSkeletalHelperComponents(B->GetOwner(), StepDt);

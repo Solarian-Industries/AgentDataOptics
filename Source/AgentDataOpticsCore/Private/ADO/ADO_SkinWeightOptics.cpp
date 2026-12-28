@@ -5,6 +5,7 @@
 
 #if ADO_WITH_SKIN_WEIGHT_OPTICS
 
+#include "ADO/ADO_OpticsShared.h"
 #include "ADO/ADO_PngStrip.h"
 #include "ADO/ADO_RhiGuards.h"
 
@@ -2839,6 +2840,10 @@ namespace ADO_NS
 		TArray<FVector3f> StageCLocalPositions;
 		TArray<float> StageCVertStretch;
 		TArray<bool> StageCFoldedTris;
+		bool bLiveFromGpuVram = false;
+		bool bActiveGpuDeformerOnLod = false;
+		bool bEvaluatedCpuPreDeformer = false;
+		bool bLiveCpuWithoutDeformerSpike = false;
 		if (SkinnedComp && Mesh.bVerticesInRenderOrder)
 		{
 			TWeakObjectPtr<USkinnedMeshComponent> WeakSkinned(SkinnedComp);
@@ -2880,16 +2885,29 @@ namespace ADO_NS
 
 			FActualGpuMeshReadbackData LiveGeom;
 			bool bGotLiveGeom = false;
-			bool bLiveFromGpuVram = false;
+			bActiveGpuDeformerOnLod = (SkinnedComp->GetMeshDeformerInstanceForLOD(Mesh.ActiveLOD) != nullptr) ||
+				SkinnedComp->HasMeshDeformer(Mesh.ActiveLOD);
 
 			if (Report.bUsedHardwareRhi && SkinnedComp->GetWorld() != nullptr && SkinnedComp->IsRegistered())
 			{
-				// FCaptureSession::PrepareFrameForComponents + GetOrReadGeometry dispatches FGPUSkinCache
-				// before VRAM readback (matching ADO_SkinCache & ADO_SeamDiff).
+				// Dispatch companion Body and Face FGPUSkinCache strictly BEFORE SkinnedComp so any active
+				// GPU UMeshDeformer / FSceneViewExtension reading Body VRAM sees current-frame geometry!
+				USkinnedMeshComponent* PreBody = FindCompanionBodySkinnedComponent(SkinnedComp);
+				USkinnedMeshComponent* PreFace = PreBody ? FindCompanionFaceSkinnedComponent(PreBody) : FindCompanionFaceSkinnedComponent(SkinnedComp);
 				FCaptureSession Session(SkinnedComp->GetWorld(), 256, /*bInEnableHardwareRhi=*/true);
 				TArray<UPrimitiveComponent*> Comps;
-				Comps.Add(SkinnedComp);
+				if (IsValid(PreBody) && PreBody != SkinnedComp) Comps.AddUnique(PreBody);
+				if (IsValid(PreFace) && PreFace != SkinnedComp) Comps.AddUnique(PreFace);
+				Comps.AddUnique(SkinnedComp);
+				SortComponentsBodyFaceFirst(Comps);
 				Session.PrepareFrameForComponents(Comps);
+				for (UPrimitiveComponent* PreComp : Comps)
+				{
+					if (IsValid(PreComp) && PreComp != SkinnedComp)
+					{
+						(void)Session.GetOrReadGeometry(PreComp);
+					}
+				}
 				if (WeakSkinned.IsValid())
 				{
 					if (const FActualGpuMeshReadbackData* GpuPtr = Session.GetOrReadGeometry(WeakSkinned.Get()))
@@ -2941,7 +2959,9 @@ namespace ADO_NS
 					}
 
 					Report.StageC_LiveGpuOrSim = EvaluateStageGeometry(
-						bLiveFromGpuVram ? TEXT("LiveGPU_VRAM") : TEXT("LiveComponent_CPU"),
+						bLiveFromGpuVram
+							? (bActiveGpuDeformerOnLod ? TEXT("LiveGPU_VRAM_MeshDeformer") : TEXT("LiveGPU_VRAM"))
+							: TEXT("LiveComponent_CPU"),
 						Mesh,
 						Sk,
 						VertToCanon,
@@ -2953,6 +2973,58 @@ namespace ADO_NS
 						&StageCVertStretch,
 						&StageCFoldedTris,
 						/*OutBonePairMaxStretch=*/nullptr);
+
+					// When an active GPU UMeshDeformer runs on this LOD, also evaluate pre-deformer CPU cloth/morph
+					// geometry so Stage C distinguishes STAGE_C_GPU_MESH_DEFORMER from STAGE_C_CHAOS_CLOTH!
+					if (bLiveFromGpuVram && bActiveGpuDeformerOnLod && WeakSkinned.IsValid())
+					{
+						FActualGpuMeshReadbackData CpuPreDeformer;
+						if (ExtractActualWorldGeometryForPrimitive(WeakSkinned.Get(), CpuPreDeformer) &&
+							CpuPreDeformer.ActiveLOD == Mesh.ActiveLOD &&
+							CpuPreDeformer.WorldPositions.Num() == Mesh.RestPositions.Num())
+						{
+							bEvaluatedCpuPreDeformer = true;
+							TArray<FVector3f> CpuLocalPos;
+							CpuLocalPos.SetNumUninitialized(Mesh.RestPositions.Num());
+							for (int32 v = 0; v < Mesh.RestPositions.Num(); ++v)
+							{
+								const FVector& WP = CpuPreDeformer.WorldPositions[v];
+								if (!FMath::IsFinite(WP.X) || !FMath::IsFinite(WP.Y) || !FMath::IsFinite(WP.Z))
+								{
+									CpuLocalPos[v] = FVector3f(NAN, NAN, NAN);
+								}
+								else
+								{
+									const FVector4 LocalPos4 = InvCompMat.TransformPosition(WP);
+									CpuLocalPos[v] = FVector3f(
+										static_cast<float>(LocalPos4.X),
+										static_cast<float>(LocalPos4.Y),
+										static_cast<float>(LocalPos4.Z));
+								}
+							}
+							const FDeformationStageMetrics CpuMetrics = EvaluateStageGeometry(
+								TEXT("PreDeformer_CPU"),
+								Mesh,
+								Sk,
+								VertToCanon,
+								CpuLocalPos,
+								(LivePerVertMats.Num() == Mesh.RestPositions.Num()) ? &LivePerVertMats : nullptr,
+								/*bIsRestStage=*/false,
+								SafeMaxStretch,
+								SafeMaxDihedral,
+								nullptr,
+								nullptr,
+								nullptr);
+							const FDeformationStageMetrics& BaseLbsRef = LiveLbsStageMetrics.bEvaluated ? LiveLbsStageMetrics : Report.StageA_RestPose;
+							const int32 CpuFoldDelta = FMath::Max(0, CpuMetrics.FoldedOrInvertedTriangleCount -
+								FMath::Max(Report.StageA_RestPose.FoldedOrInvertedTriangleCount, BaseLbsRef.FoldedOrInvertedTriangleCount));
+							bLiveCpuWithoutDeformerSpike =
+								(CpuFoldDelta > SafeMaxFolded) ||
+								(CpuMetrics.MaxEdgeStretchRatio > FMath::Max(SafeMaxStretch, BaseLbsRef.MaxEdgeStretchRatio + 0.15f) && CpuMetrics.StretchedEdgeCount > 0) ||
+								(CpuMetrics.MaxDihedralCreaseDeg > SafeMaxDihedral &&
+								 CpuMetrics.SharpCreaseEdgeCount > FMath::Max(Report.StageA_RestPose.SharpCreaseEdgeCount, BaseLbsRef.SharpCreaseEdgeCount) + 4);
+						}
+					}
 				}
 			}
 		}
@@ -3001,7 +3073,16 @@ namespace ADO_NS
 		if (bLeakBad) AddCode(TEXT("SKIN_WEIGHT_CROSS_REGION_LEAK"));
 		if (bHelperScaleBad) AddCode(TEXT("SKIN_WEIGHT_HELPER_BONE_SCALE_BUCKLE"));
 		if (bStageBSpike) AddCode(TEXT("STAGE_B_LBS_FOLD_OR_STRETCH_SPIKE"));
-		if (bStageCSpike) AddCode(TEXT("STAGE_C_SIM_OR_DEFORMER_FOLD_OR_STRETCH_SPIKE"));
+		if (bStageCSpike)
+		{
+			AddCode(TEXT("STAGE_C_SIM_OR_DEFORMER_FOLD_OR_STRETCH_SPIKE"));
+			if (bStageCSpike && bActiveGpuDeformerOnLod && bLiveFromGpuVram && bEvaluatedCpuPreDeformer && Report.StageC_LiveGpuOrSim.bEvaluated)
+			{
+				Report.StageC_LiveGpuOrSim.StageLabel = bLiveCpuWithoutDeformerSpike
+					? TEXT("LiveGPU_VRAM_ClothOrMorphPreDeformer")
+					: TEXT("LiveGPU_VRAM_GpuMeshDeformerOnly");
+			}
+		}
 
 		if (Report.FailureCodes.Num() == 0)
 		{

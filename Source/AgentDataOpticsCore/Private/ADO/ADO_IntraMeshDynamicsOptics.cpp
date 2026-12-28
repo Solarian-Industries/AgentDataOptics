@@ -1443,15 +1443,22 @@ namespace ADO_NS
 		// 3. Optional 120 Hz Soft-Tissue & Intra-Mesh Temporal Sweep
 		TArray<float> ApexTrajectory1DMm;
 		USkeletalMeshComponent* SkelComp = Cast<USkeletalMeshComponent>(SkinnedComp);
+		TArray<USkeletalMeshComponent*> IntermediateAnimComps;
+		USkeletalMeshComponent* AnimDriver = SkelComp
+			? ResolveExternalAnimationDriverComponent(SkelComp, nullptr, &IntermediateAnimComps)
+			: nullptr;
+		if (!AnimDriver) AnimDriver = SkelComp;
+		const bool bHasExternalDriver = (SkelComp != nullptr && AnimDriver != nullptr && AnimDriver != SkelComp);
 		const bool bCanStepTemporal = (Config.TemporalSubsteps > 1 && SkelComp != nullptr &&
 			(OptionalAnimationAsset != nullptr || SkelComp->GetAnimInstance() != nullptr || SkelComp->PostProcessAnimInstance != nullptr));
 
 		if (bCanStepTemporal)
 		{
-			const EAnimationMode::Type SavedAnimMode = SkelComp->GetAnimationMode();
-			const FSingleAnimationPlayData SavedAnimData = SkelComp->AnimationData;
+			const EAnimationMode::Type SavedAnimMode = AnimDriver->GetAnimationMode();
+			const FSingleAnimationPlayData SavedAnimData = AnimDriver->AnimationData;
 			const TArray<FTransform> SavedCS = SkelComp->GetComponentSpaceTransforms();
-			UAnimSingleNodeInstance* PrevSNI = (SavedAnimMode == EAnimationMode::AnimationSingleNode) ? SkelComp->GetSingleNodeInstance() : nullptr;
+			const TArray<FTransform> SavedDriverCS = bHasExternalDriver ? AnimDriver->GetComponentSpaceTransforms() : TArray<FTransform>();
+			UAnimSingleNodeInstance* PrevSNI = (SavedAnimMode == EAnimationMode::AnimationSingleNode) ? AnimDriver->GetSingleNodeInstance() : nullptr;
 			const bool bHadPrevSNI = (PrevSNI != nullptr);
 			const float SavedPos = PrevSNI ? PrevSNI->GetCurrentTime() : 0.0f;
 			const float SavedPlayRate = PrevSNI ? PrevSNI->GetPlayRate() : SavedAnimData.SavedPlayRate;
@@ -1463,15 +1470,31 @@ namespace ADO_NS
 			// while bUpdateAnimationInEditor/bSuppressNotifyEventDispatch remain active, then AuditGuard restores all flags.
 			FSkeletalAuditGuardOptions TemporalGuardOpts;
 			TemporalGuardOpts.bEnableEditorAnimation = true;
+			TemporalGuardOpts.bEnableEditorCloth = true;
 			TemporalGuardOpts.bSuppressNotifies = true;
 			TemporalGuardOpts.bDisableURO = true;
 			TemporalGuardOpts.bUnpauseAnims = true;
 			TemporalGuardOpts.bForceAlwaysTickPose = true;
 			TemporalGuardOpts.bForceEnableAnimation = true;
+			FScopedSkeletalAuditGuard TemporalDriverGuard((!bIsOwnedTemp && bHasExternalDriver) ? AnimDriver : nullptr, TemporalGuardOpts);
+			TArray<TWeakObjectPtr<USkeletalMeshComponent>> WeakInterms;
+			TArray<FScopedSkeletalAuditGuard> TemporalIntermGuards;
+			if (!bIsOwnedTemp && bHasExternalDriver)
+			{
+				for (USkeletalMeshComponent* IC : IntermediateAnimComps)
+				{
+					if (IsValid(IC) && IC != AnimDriver && IC != SkelComp)
+					{
+						WeakInterms.Add(IC);
+						TemporalIntermGuards.Emplace(IC, TemporalGuardOpts);
+					}
+				}
+			}
 			FScopedSkeletalAuditGuard TemporalAuditGuard(bIsOwnedTemp ? nullptr : SkelComp, TemporalGuardOpts);
 			if (bIsOwnedTemp)
 			{
 				SetSkelUpdateAnimationInEditor(SkelComp, true);
+				SetSkelUpdateClothInEditor(SkelComp, true);
 				SkelComp->bSuppressNotifyEventDispatch = true;
 				SkelComp->bEnableUpdateRateOptimizations = false;
 				SkelComp->bPauseAnims = false;
@@ -1479,46 +1502,85 @@ namespace ADO_NS
 				SkelComp->bEnableAnimation = true;
 			}
 
+			TWeakObjectPtr<USkeletalMeshComponent> WeakDriver(AnimDriver);
 			TWeakObjectPtr<USkeletalMeshComponent> WeakSkel(SkelComp);
 			ON_SCOPE_EXIT
 			{
 				if (bIsOwnedTemp) return;
-				if (USkeletalMeshComponent* C = WeakSkel.Get(); IsValid(C))
+				if (USkeletalMeshComponent* D = WeakDriver.Get(); IsValid(D))
 				{
 					if (OptionalAnimationAsset != nullptr)
 					{
 						if (SavedAnimMode == EAnimationMode::AnimationSingleNode)
 						{
-							if (C->GetAnimationMode() != EAnimationMode::AnimationSingleNode)
+							if (D->GetAnimationMode() != EAnimationMode::AnimationSingleNode)
 							{
-								C->SetAnimationMode(EAnimationMode::AnimationSingleNode);
+								D->SetAnimationMode(EAnimationMode::AnimationSingleNode);
 							}
-							C->AnimationData = SavedAnimData;
-							C->SetAnimation(bHadPrevSNI ? SavedSingleAsset.Get() : SavedAnimData.AnimToPlay.Get());
-							C->SetPlayRate(SavedPlayRate);
-							C->SetPosition(SavedPos, false);
-							if (bSavedPlaying)
+							if (USkeletalMeshComponent* D2 = WeakDriver.Get(); IsValid(D2))
 							{
-								C->Play(bSavedLooping);
-							}
-							else
-							{
-								C->Stop();
-								if (UAnimSingleNodeInstance* RestSNI = C->GetSingleNodeInstance())
+								D2->AnimationData = SavedAnimData;
+								D2->SetAnimation(bHadPrevSNI ? SavedSingleAsset.Get() : SavedAnimData.AnimToPlay.Get());
+								D2->SetPlayRate(SavedPlayRate);
+								D2->SetPosition(SavedPos, false);
+								if (bSavedPlaying)
 								{
-									RestSNI->SetLooping(bSavedLooping);
+									D2->Play(bSavedLooping);
+								}
+								else
+								{
+									D2->Stop();
+									if (UAnimSingleNodeInstance* RestSNI = D2->GetSingleNodeInstance())
+									{
+										RestSNI->SetLooping(bSavedLooping);
+									}
 								}
 							}
 						}
 						else
 						{
-							C->AnimationData = SavedAnimData;
-							C->SetAnimationMode(SavedAnimMode);
+							D->AnimationData = SavedAnimData;
+							D->SetAnimationMode(SavedAnimMode);
 						}
 					}
+					if (bHasExternalDriver)
+					{
+						if (USkeletalMeshComponent* D3 = WeakDriver.Get(); IsValid(D3))
+						{
+							if (!WriteComponentSpaceTransformsAndRefreshFollowers(D3, SavedDriverCS))
+							{
+								FinalizeBoneTransformsAndRefreshFollowers(D3, /*bMarkRenderDirty=*/true);
+							}
+						}
+					}
+				}
+				if (bHasExternalDriver)
+				{
+					for (const TWeakObjectPtr<USkeletalMeshComponent>& WeakIC : WeakInterms)
+					{
+						if (USkeletalMeshComponent* IC = WeakIC.Get(); IsValid(IC))
+						{
+							IC->TickAnimation(0.0f, false);
+							if (USkeletalMeshComponent* IC2 = WeakIC.Get(); IsValid(IC2))
+							{
+								IC2->RefreshBoneTransforms(nullptr);
+								if (USkeletalMeshComponent* IC3 = WeakIC.Get(); IsValid(IC3))
+								{
+									FinalizeBoneTransformsAndRefreshFollowers(IC3, /*bMarkRenderDirty=*/true);
+								}
+							}
+						}
+					}
+				}
+				if (USkeletalMeshComponent* C = WeakSkel.Get(); IsValid(C))
+				{
 					if (!WriteComponentSpaceTransformsAndRefreshFollowers(C, SavedCS))
 					{
 						FinalizeBoneTransformsAndRefreshFollowers(C, /*bMarkRenderDirty=*/true);
+					}
+					if (USkeletalMeshComponent* C2 = WeakSkel.Get(); IsValid(C2))
+					{
+						ResetActorClothSimulationsAfterPoseRestore(C2->GetOwner(), C2);
 					}
 				}
 			};
@@ -1526,10 +1588,15 @@ namespace ADO_NS
 			const float Dt = 1.0f / 120.0f;
 			float AnimPlayLen = 0.0f;
 			float EffectiveRate = 1.0f;
-			if (OptionalAnimationAsset != nullptr)
+			if (OptionalAnimationAsset != nullptr && IsValid(AnimDriver))
 			{
-				SkelComp->SetAnimationMode(EAnimationMode::AnimationSingleNode);
-				SkelComp->SetAnimation(OptionalAnimationAsset);
+				AnimDriver->SetAnimationMode(EAnimationMode::AnimationSingleNode);
+				if (AnimDriver->GetSingleNodeInstance() == nullptr && AnimDriver->GetSkeletalMeshAsset() != nullptr)
+				{
+					AnimDriver->InitAnim(/*bForceReinit=*/true);
+				}
+				AnimDriver->SetAnimation(OptionalAnimationAsset);
+				AnimDriver->Stop();
 				AnimPlayLen = OptionalAnimationAsset->GetPlayLength();
 				// Safe zero RateScale fallback (never clamp RateScale==0 to 1e-3!)
 				EffectiveRate = (FMath::Abs(OptionalAnimationAsset->RateScale) > 1.0e-4f)
@@ -1548,13 +1615,43 @@ namespace ADO_NS
 
 			for (int32 StepIdx = 0; StepIdx < TotalSteps; ++StepIdx)
 			{
-				if (!WeakSkel.IsValid()) break;
+				if (!WeakSkel.IsValid() || !WeakDriver.IsValid()) break;
 				SkelComp = WeakSkel.Get();
-				if (OptionalAnimationAsset != nullptr)
+				AnimDriver = WeakDriver.Get();
+				const float ScrubTime = (OptionalAnimationAsset != nullptr && AnimPlayLen > 1.0e-4f)
+					? FMath::Fmod(static_cast<float>(StepIdx) * Dt * EffectiveRate, AnimPlayLen)
+					: 0.0f;
+
+				if (bHasExternalDriver)
 				{
-					const float ScrubTime = (AnimPlayLen > 1.0e-4f)
-						? FMath::Fmod(static_cast<float>(StepIdx) * Dt * EffectiveRate, AnimPlayLen)
-						: 0.0f;
+					if (OptionalAnimationAsset != nullptr)
+					{
+						AnimDriver->SetPosition(ScrubTime, false);
+					}
+					AnimDriver->TickAnimation(Dt, false);
+					if (!WeakDriver.IsValid() || !WeakSkel.IsValid()) break;
+					AnimDriver->RefreshBoneTransforms(nullptr);
+					if (!WeakDriver.IsValid() || !WeakSkel.IsValid()) break;
+					AnimDriver->UpdateComponentToWorld();
+					FinalizeBoneTransformsAndRefreshFollowers(AnimDriver, /*bMarkRenderDirty=*/true);
+					for (const TWeakObjectPtr<USkeletalMeshComponent>& WeakIC : WeakInterms)
+					{
+						if (USkeletalMeshComponent* IC = WeakIC.Get(); IsValid(IC) && IC->IsRegistered())
+						{
+							IC->TickAnimation(Dt, false);
+							if (!WeakIC.IsValid()) break;
+							IC->RefreshBoneTransforms(nullptr);
+							if (!WeakIC.IsValid()) break;
+							IC->UpdateComponentToWorld();
+							FinalizeBoneTransformsAndRefreshFollowers(IC, /*bMarkRenderDirty=*/true);
+						}
+					}
+					if (!WeakSkel.IsValid()) break;
+					SkelComp = WeakSkel.Get();
+					SkelComp->TickAnimation(Dt, false);
+				}
+				else if (OptionalAnimationAsset != nullptr)
+				{
 					SkelComp->SetPosition(ScrubTime, false);
 					// Note: UE 5.9 USkeletalMeshComponent::TickAnimation already ticks PostProcessAnimInstance via TickAnimInstances;
 					// do NOT call PostProcessAnimInstance->UpdateAnimation(Dt) a second time or soft-tissue solvers advance by 2*Dt!
@@ -1568,8 +1665,18 @@ namespace ADO_NS
 				SkelComp->RefreshBoneTransforms(nullptr);
 				if (!WeakSkel.IsValid()) break;
 				SkelComp->UpdateComponentToWorld();
-				SkelComp->FinalizeBoneTransform();
-				SkelComp->MarkRenderDynamicDataDirty();
+				FinalizeBoneTransformsAndRefreshFollowers(SkelComp, /*bMarkRenderDirty=*/true);
+				if (!WeakSkel.IsValid()) break;
+				SkelComp = WeakSkel.Get();
+				TickActorNonSkeletalHelperComponents(SkelComp->GetOwner(), Dt);
+				if (!WeakSkel.IsValid()) break;
+				SkelComp = WeakSkel.Get();
+				if (!SkelComp->bDisableClothSimulation && SkelComp->GetClothingSimulationInteractor() != nullptr)
+				{
+					StepSkeletalClothSimulationSync(SkelComp, 1, Dt);
+					if (!WeakSkel.IsValid()) break;
+					SkelComp = WeakSkel.Get();
+				}
 				++Report.EvaluatedTemporalFrames;
 
 				Session.InvalidateComponentCache(SkelComp);

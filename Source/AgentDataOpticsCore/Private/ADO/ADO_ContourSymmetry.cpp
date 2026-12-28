@@ -1,6 +1,7 @@
 // Copyright 2026 Solarian Industries LLC. All Rights Reserved.
 
 #include "ADO/ADO_ContourSymmetry.h"
+#include "ADO/ADO_OpticsShared.h"
 #include "ADO/ADO_PngStrip.h"
 #include "ADO/ADO_RhiGuards.h"
 
@@ -319,9 +320,30 @@ namespace ADO_NS
 			return Report;
 		}
 
+		SortComponentsBodyFaceFirst(Comps);
+		// Pre-dispatch underlying Body & Face when auditing a single modular Garment so GPU UMeshDeformers read fresh Body VRAM.
+		TArray<UPrimitiveComponent*> PreDispatchComps;
+		if (Comps.Num() == 1 && IsValid(Comps[0]))
+		{
+			USkinnedMeshComponent* PreBody = FindCompanionBodySkinnedComponent(Comps[0]);
+			USkinnedMeshComponent* PreFace = PreBody ? FindCompanionFaceSkinnedComponent(PreBody) : nullptr;
+			if (IsValid(PreBody) && PreBody != Comps[0]) PreDispatchComps.AddUnique(PreBody);
+			if (IsValid(PreFace) && PreFace != Comps[0]) PreDispatchComps.AddUnique(PreFace);
+		}
+		TArray<UPrimitiveComponent*> PrepComps = PreDispatchComps;
+		for (UPrimitiveComponent* C : Comps) PrepComps.AddUnique(C);
+		SortComponentsBodyFaceFirst(PrepComps);
+
 		FCaptureSession Session(EvalWorld, SafeRes);
 		Report.bUsedHardwareRhi = Session.HasHardwareRhi();
-		Session.PrepareFrameForComponents(Comps);
+		Session.PrepareFrameForComponents(PrepComps);
+		for (UPrimitiveComponent* PreC : PreDispatchComps)
+		{
+			if (IsValid(PreC))
+			{
+				(void)Session.GetOrReadGeometry(PreC);
+			}
+		}
 
 		TArray<const FActualGpuMeshReadbackData*> Geoms;
 		FBox Bounds(ForceInit);

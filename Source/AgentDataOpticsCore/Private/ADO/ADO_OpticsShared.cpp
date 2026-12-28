@@ -23,6 +23,235 @@ namespace ADO_NS
 {
 	namespace OpticsSharedInternal
 	{
+		static bool CallChaosZeroArgBoolGetter(UObject* Obj, const TCHAR* FnName, bool& OutValue)
+		{
+			if (!IsValid(Obj)) return false;
+			UFunction* Fn = Obj->FindFunction(FnName);
+			if (!Fn || Fn->ParmsSize == 0) return false;
+			FProperty* RetProp = Fn->GetReturnProperty();
+			if (!RetProp)
+			{
+				for (TFieldIterator<FProperty> It(Fn); It; ++It)
+				{
+					if (It->HasAnyPropertyFlags(CPF_ReturnParm | CPF_OutParm))
+					{
+						RetProp = *It;
+						break;
+					}
+				}
+			}
+			FBoolProperty* BoolRet = CastField<FBoolProperty>(RetProp);
+			if (!BoolRet) return false;
+			TArray<uint8> Parms;
+			Parms.AddZeroed(Fn->ParmsSize);
+			Obj->ProcessEvent(Fn, Parms.GetData());
+			OutValue = BoolRet->GetPropertyValue_InContainer(Parms.GetData());
+			return true;
+		}
+
+		static bool CallChaosOneBoolSetter(UObject* Obj, const TCHAR* FnName, bool bValue)
+		{
+			if (!IsValid(Obj)) return false;
+			UFunction* Fn = Obj->FindFunction(FnName);
+			if (!Fn || Fn->ParmsSize == 0) return false;
+			FBoolProperty* BoolParm = nullptr;
+			for (TFieldIterator<FProperty> It(Fn); It; ++It)
+			{
+				if (It->HasAnyPropertyFlags(CPF_Parm) && !It->HasAnyPropertyFlags(CPF_ReturnParm))
+				{
+					BoolParm = CastField<FBoolProperty>(*It);
+					break;
+				}
+			}
+			if (!BoolParm) return false;
+			TArray<uint8> Parms;
+			Parms.AddZeroed(Fn->ParmsSize);
+			BoolParm->SetPropertyValue_InContainer(Parms.GetData(), bValue);
+			Obj->ProcessEvent(Fn, Parms.GetData());
+			return true;
+		}
+
+		static bool IsValidSkelDriverComp(const USkeletalMeshComponent* Cand, const UWorld* ExpectedWorld)
+		{
+			return IsValid(Cand) &&
+				!Cand->IsTemplate() &&
+				Cand->IsRegistered() &&
+				Cand->GetSkeletalMeshAsset() != nullptr &&
+				ExpectedWorld != nullptr &&
+				Cand->GetWorld() == ExpectedWorld;
+		}
+
+		// Single-hop discovery of a unique external SourceMeshComponent on TargetComp's AnimBP
+		// (covering stock UE 5.9 FAnimNode_RetargetPoseFromMesh, FAnimNode_CopyPoseFromMesh, LinkedAnimInstances,
+		// CDO fallback, and PostProcessAnimInstance fallback when main/linked instances yield no candidates).
+		static USkeletalMeshComponent* FindDirectAnimBpSourceComp(
+			const USkeletalMeshComponent* TargetComp,
+			const UWorld* ExpectedWorld)
+		{
+			if (!IsValid(TargetComp))
+			{
+				return nullptr;
+			}
+			const bool bIsAnimBpMode = (TargetComp->GetAnimationMode() == EAnimationMode::AnimationBlueprint);
+			const UAnimInstance* PostProcInst = TargetComp->GetPostProcessInstance();
+			if (!bIsAnimBpMode && !IsValid(PostProcInst))
+			{
+				return nullptr;
+			}
+
+			TArray<const UObject*, TInlineAllocator<8>> PrimaryAnimObjects;
+			if (bIsAnimBpMode)
+			{
+				if (const UAnimInstance* MainInst = TargetComp->GetAnimInstance(); IsValid(MainInst))
+				{
+					PrimaryAnimObjects.Add(MainInst);
+				}
+				PRAGMA_DISABLE_DEPRECATION_WARNINGS
+				for (const UAnimInstance* LinkedInst : TargetComp->GetLinkedAnimInstances())
+				{
+					if (IsValid(LinkedInst))
+					{
+						PrimaryAnimObjects.AddUnique(LinkedInst);
+					}
+				}
+				PRAGMA_ENABLE_DEPRECATION_WARNINGS
+				if (PrimaryAnimObjects.Num() == 0 && TargetComp->AnimClass != nullptr)
+				{
+					if (const UObject* CdoObj = TargetComp->AnimClass->GetDefaultObject(); IsValid(CdoObj))
+					{
+						PrimaryAnimObjects.Add(CdoObj);
+					}
+				}
+			}
+
+			auto ScanAnimObjectsForUniqueSource = [&](const TArrayView<const UObject* const>& AnimObjs) -> USkeletalMeshComponent*
+			{
+				TArray<USkeletalMeshComponent*, TInlineAllocator<4>> Candidates;
+				auto ConsiderCand = [&](USkeletalMeshComponent* RawCand)
+				{
+					if (IsValidSkelDriverComp(RawCand, ExpectedWorld) && RawCand != TargetComp)
+					{
+						Candidates.AddUnique(RawCand);
+					}
+				};
+				auto FindAttachedParentSkelDriver = [&]() -> USkeletalMeshComponent*
+				{
+					for (USceneComponent* Parent = TargetComp->GetAttachParent(); IsValid(Parent); Parent = Parent->GetAttachParent())
+					{
+						if (USkeletalMeshComponent* ParentSkel = Cast<USkeletalMeshComponent>(Parent);
+							ParentSkel != TargetComp && IsValidSkelDriverComp(ParentSkel, ExpectedWorld))
+						{
+							return ParentSkel;
+						}
+					}
+					return nullptr;
+				};
+				auto ScanContainerForSourceMesh = [&](const UStruct* StructType, const void* ContainerPtr)
+				{
+					if (!StructType || !ContainerPtr) return;
+
+					int64 RetargetFromVal = -1;
+					bool bUseAttachedParent = false;
+					bool bFoundExplicitSourceProp = false;
+					bool bFoundNonNullSourceOnStruct = false;
+
+					for (TFieldIterator<FProperty> It(StructType, EFieldIteratorFlags::IncludeSuper); It; ++It)
+					{
+						const FProperty* Prop = *It;
+						const FString PropName = Prop->GetName();
+						if (PropName.Equals(TEXT("RetargetFrom"), ESearchCase::IgnoreCase))
+						{
+							if (const FEnumProperty* EnumProp = CastField<FEnumProperty>(Prop))
+							{
+								if (const FNumericProperty* Under = EnumProp->GetUnderlyingProperty())
+								{
+									RetargetFromVal = Under->GetSignedIntPropertyValue(Prop->ContainerPtrToValuePtr<void>(ContainerPtr));
+								}
+							}
+							else if (const FByteProperty* ByteProp = CastField<FByteProperty>(Prop))
+							{
+								RetargetFromVal = static_cast<int64>(ByteProp->GetPropertyValue_InContainer(ContainerPtr));
+							}
+						}
+						else if (PropName.Equals(TEXT("bUseAttachedParent"), ESearchCase::IgnoreCase))
+						{
+							if (const FBoolProperty* BoolProp = CastField<FBoolProperty>(Prop))
+							{
+								bUseAttachedParent = BoolProp->GetPropertyValue_InContainer(ContainerPtr);
+							}
+						}
+					}
+
+					// UE 5.9 AnimNode_RetargetPoseFromMesh: SourcePosePin (2) ignores SourceMeshComponent completely.
+					if (RetargetFromVal == 2)
+					{
+						return;
+					}
+
+					for (TFieldIterator<FProperty> It(StructType, EFieldIteratorFlags::IncludeSuper); It; ++It)
+					{
+						const FProperty* Prop = *It;
+						const FString PropName = Prop->GetName();
+						if (!PropName.Equals(TEXT("SourceMeshComponent"), ESearchCase::IgnoreCase))
+						{
+							continue;
+						}
+						if (const FObjectPropertyBase* ObjProp = CastField<FObjectPropertyBase>(Prop))
+						{
+							bFoundExplicitSourceProp = true;
+							for (int32 Elem = 0; Elem < ObjProp->ArrayDim; ++Elem)
+							{
+								UObject* ValObj = ObjProp->GetObjectPropertyValue(ObjProp->ContainerPtrToValuePtr<void>(ContainerPtr, Elem));
+								if (USkeletalMeshComponent* SkelObj = Cast<USkeletalMeshComponent>(ValObj);
+									IsValidSkelDriverComp(SkelObj, ExpectedWorld) && SkelObj != TargetComp)
+								{
+									bFoundNonNullSourceOnStruct = true;
+									ConsiderCand(SkelObj);
+								}
+							}
+						}
+					}
+
+					if (bFoundExplicitSourceProp && !bFoundNonNullSourceOnStruct && (RetargetFromVal == 0 || bUseAttachedParent))
+					{
+						ConsiderCand(FindAttachedParentSkelDriver());
+					}
+				};
+
+				for (const UObject* AnimObj : AnimObjs)
+				{
+					ScanContainerForSourceMesh(AnimObj->GetClass(), AnimObj);
+					for (TFieldIterator<FStructProperty> StructIt(AnimObj->GetClass(), EFieldIteratorFlags::IncludeSuper); StructIt; ++StructIt)
+					{
+						const FStructProperty* StructProp = *StructIt;
+						if (!StructProp || !StructProp->Struct) continue;
+						for (int32 Elem = 0; Elem < StructProp->ArrayDim; ++Elem)
+						{
+							const void* StructVal = StructProp->ContainerPtrToValuePtr<void>(AnimObj, Elem);
+							ScanContainerForSourceMesh(StructProp->Struct, StructVal);
+						}
+					}
+				}
+				return (Candidates.Num() == 1) ? Candidates[0] : nullptr;
+			};
+
+			if (PrimaryAnimObjects.Num() > 0)
+			{
+				if (USkeletalMeshComponent* PrimaryMatch = ScanAnimObjectsForUniqueSource(PrimaryAnimObjects))
+				{
+					return PrimaryMatch;
+				}
+			}
+			// Fallback to PostProcessAnimInstance (e.g. MetaHuman ABP_Face_PostProcess hosting CopyPoseFromMesh)
+			// only when primary/linked AnimInstances yielded no unique driver so a secondary PP node cannot create a tie.
+			if (IsValid(PostProcInst))
+			{
+				const UObject* PostProcArr[1] = { PostProcInst };
+				return ScanAnimObjectsForUniqueSource(MakeArrayView(PostProcArr, 1));
+			}
+			return nullptr;
+		}
+
 		struct FSkinnedMeshSpaceBaseAccessor : public USkinnedMeshComponent
 		{
 			static bool WriteAndFlip(USkinnedMeshComponent* Comp, const TArray<FTransform>& NewTransforms)
@@ -1410,6 +1639,18 @@ namespace ADO_NS
 			{
 				return UniqueSrc;
 			}
+			// Zero-link AnimBP CopyPoseFromMesh / IKRetarget body lookup (catches modular Chaos Cloth garments
+			// copying pose from a body component named "Mesh"/"CharacterMesh0" without collision sources attached yet).
+			if (USkeletalMeshComponent* AnimSrc = OpticsSharedInternal::FindDirectAnimBpSourceComp(Skel, Skel->GetWorld());
+				IsValid(AnimSrc) && AnimSrc != GarmentComponent &&
+				AnimSrc->GetOwner() == Skel->GetOwner() &&
+				AnimSrc->IsVisible() &&
+				!AnimSrc->ComponentHasTag(TEXT("PP_Internal_IKRetargetSource")) &&
+				AnimSrc->GetSkeletalMeshAsset() != nullptr &&
+				AnimSrc->GetSkeletalMeshAsset()->GetMeshClothingAssets().Num() == 0)
+			{
+				return AnimSrc;
+			}
 		}
 		if (AActor* Owner = GarmentComponent->GetOwner())
 		{
@@ -1457,176 +1698,55 @@ namespace ADO_NS
 		UWorld* BodyWorld = BodyComp->GetWorld();
 		auto IsValidDriverComp = [&](const USkeletalMeshComponent* Cand) -> bool
 		{
-			return IsValid(Cand) &&
-				!Cand->IsTemplate() &&
-				Cand->IsRegistered() &&
-				Cand->GetSkeletalMeshAsset() != nullptr &&
-				BodyWorld != nullptr &&
-				Cand->GetWorld() == BodyWorld;
+			return OpticsSharedInternal::IsValidSkelDriverComp(Cand, BodyWorld);
 		};
-
-		// Single-hop discovery of a unique external SourceMeshComponent on TargetComp's AnimBP (IKRetarget / CopyPoseFromMesh).
-		auto FindDirectAnimBpSource = [&](USkeletalMeshComponent* TargetComp) -> USkeletalMeshComponent*
+		auto ChaseSkinnedLeaderToSkel = [&](USkeletalMeshComponent* StartComp, const TSet<const USkeletalMeshComponent*>& VisitedSet) -> USkeletalMeshComponent*
 		{
-			if (!IsValid(TargetComp) || TargetComp->GetAnimationMode() != EAnimationMode::AnimationBlueprint)
+			if (!IsValid(StartComp)) return nullptr;
+			USkinnedMeshComponent* CurSkinned = StartComp->LeaderPoseComponent.Get();
+			TSet<const USkinnedMeshComponent*> LocalSeen;
+			LocalSeen.Add(StartComp);
+			for (int32 LeaderHop = 0; LeaderHop < 8 && IsValid(CurSkinned); ++LeaderHop)
 			{
-				return nullptr;
+				if (LocalSeen.Contains(CurSkinned)) break;
+				LocalSeen.Add(CurSkinned);
+				if (USkeletalMeshComponent* LeaderSkel = Cast<USkeletalMeshComponent>(CurSkinned))
+				{
+					if (IsValidDriverComp(LeaderSkel) && !VisitedSet.Contains(LeaderSkel))
+					{
+						return LeaderSkel;
+					}
+					break;
+				}
+				CurSkinned = CurSkinned->LeaderPoseComponent.Get();
 			}
-			TArray<const UObject*, TInlineAllocator<8>> AnimObjectsToScan;
-			if (const UAnimInstance* MainInst = TargetComp->GetAnimInstance(); IsValid(MainInst))
-			{
-				AnimObjectsToScan.Add(MainInst);
-			}
-			PRAGMA_DISABLE_DEPRECATION_WARNINGS
-			for (const UAnimInstance* LinkedInst : AsConst(*TargetComp).GetLinkedAnimInstances())
-			{
-				if (IsValid(LinkedInst))
-				{
-					AnimObjectsToScan.AddUnique(LinkedInst);
-				}
-			}
-			PRAGMA_ENABLE_DEPRECATION_WARNINGS
-			if (AnimObjectsToScan.Num() == 0 && TargetComp->GetAnimClass() != nullptr)
-			{
-				if (const UObject* CdoObj = TargetComp->GetAnimClass()->GetDefaultObject(); IsValid(CdoObj))
-				{
-					AnimObjectsToScan.Add(CdoObj);
-				}
-			}
-
-			TArray<USkeletalMeshComponent*, TInlineAllocator<4>> Candidates;
-			auto ConsiderCand = [&](USkeletalMeshComponent* RawCand)
-			{
-				if (IsValidDriverComp(RawCand) && RawCand != TargetComp)
-				{
-					Candidates.AddUnique(RawCand);
-				}
-			};
-			auto FindAttachedParentSkelDriver = [&]() -> USkeletalMeshComponent*
-			{
-				for (USceneComponent* Parent = TargetComp->GetAttachParent(); IsValid(Parent); Parent = Parent->GetAttachParent())
-				{
-					if (USkeletalMeshComponent* ParentSkel = Cast<USkeletalMeshComponent>(Parent);
-						ParentSkel != TargetComp && IsValidDriverComp(ParentSkel))
-					{
-						return ParentSkel;
-					}
-				}
-				return nullptr;
-			};
-
-			auto ScanContainerForSourceMesh = [&](const UStruct* StructType, const void* ContainerPtr)
-			{
-				if (!StructType || !ContainerPtr) return;
-
-				int64 RetargetFromVal = -1;
-				bool bUseAttachedParent = false;
-				bool bFoundExplicitSourceProp = false;
-				bool bFoundNonNullSourceOnStruct = false;
-
-				for (TFieldIterator<FProperty> It(StructType, EFieldIteratorFlags::IncludeSuper); It; ++It)
-				{
-					const FProperty* Prop = *It;
-					const FString PropName = Prop->GetName();
-					if (PropName.Equals(TEXT("RetargetFrom"), ESearchCase::IgnoreCase))
-					{
-						if (const FEnumProperty* EnumProp = CastField<FEnumProperty>(Prop))
-						{
-							if (const FNumericProperty* Under = EnumProp->GetUnderlyingProperty())
-							{
-								RetargetFromVal = Under->GetSignedIntPropertyValue(Prop->ContainerPtrToValuePtr<void>(ContainerPtr));
-							}
-						}
-						else if (const FByteProperty* ByteProp = CastField<FByteProperty>(Prop))
-						{
-							RetargetFromVal = static_cast<int64>(ByteProp->GetPropertyValue_InContainer(ContainerPtr));
-						}
-					}
-					else if (PropName.Equals(TEXT("bUseAttachedParent"), ESearchCase::IgnoreCase))
-					{
-						if (const FBoolProperty* BoolProp = CastField<FBoolProperty>(Prop))
-						{
-							bUseAttachedParent = BoolProp->GetPropertyValue_InContainer(ContainerPtr);
-						}
-					}
-				}
-
-				// UE 5.9 AnimNode_RetargetPoseFromMesh: SourcePosePin (2) ignores SourceMeshComponent completely.
-				if (RetargetFromVal == 2)
-				{
-					return;
-				}
-
-				for (TFieldIterator<FProperty> It(StructType, EFieldIteratorFlags::IncludeSuper); It; ++It)
-				{
-					const FProperty* Prop = *It;
-					const FString PropName = Prop->GetName();
-					if (!PropName.Equals(TEXT("SourceMeshComponent"), ESearchCase::IgnoreCase))
-					{
-						continue;
-					}
-					if (const FObjectPropertyBase* ObjProp = CastField<FObjectPropertyBase>(Prop))
-					{
-						bFoundExplicitSourceProp = true;
-						for (int32 Elem = 0; Elem < ObjProp->ArrayDim; ++Elem)
-						{
-							UObject* ValObj = ObjProp->GetObjectPropertyValue(ObjProp->ContainerPtrToValuePtr<void>(ContainerPtr, Elem));
-							if (USkeletalMeshComponent* SkelObj = Cast<USkeletalMeshComponent>(ValObj);
-								IsValidDriverComp(SkelObj) && SkelObj != TargetComp)
-							{
-								bFoundNonNullSourceOnStruct = true;
-								ConsiderCand(SkelObj);
-							}
-						}
-					}
-				}
-
-				if (bFoundExplicitSourceProp && !bFoundNonNullSourceOnStruct && (RetargetFromVal == 0 || bUseAttachedParent))
-				{
-					ConsiderCand(FindAttachedParentSkelDriver());
-				}
-			};
-
-			for (const UObject* AnimObj : AnimObjectsToScan)
-			{
-				ScanContainerForSourceMesh(AnimObj->GetClass(), AnimObj);
-				for (TFieldIterator<FStructProperty> StructIt(AnimObj->GetClass(), EFieldIteratorFlags::IncludeSuper); StructIt; ++StructIt)
-				{
-					const FStructProperty* StructProp = *StructIt;
-					if (!StructProp || !StructProp->Struct) continue;
-					for (int32 Elem = 0; Elem < StructProp->ArrayDim; ++Elem)
-					{
-						const void* StructVal = StructProp->ContainerPtrToValuePtr<void>(AnimObj, Elem);
-						ScanContainerForSourceMesh(StructProp->Struct, StructVal);
-					}
-				}
-			}
-
-			// Require a unique match so ambiguous multi-source blend graphs never silently pick index 0.
-			return (Candidates.Num() == 1) ? Candidates[0] : nullptr;
+			return nullptr;
 		};
 
-		// Transitively chase LeaderPoseComponent + AnimBP IKRetarget/CopyPoseFromMesh chains to the root driver
+		// Transitively chase LeaderPoseComponent + AnimBP IKRetarget/CopyPoseFromMesh chains from BodyComp upward
 		// (cycle-guarded, max 8 hops) so multi-hop rigs (e.g. Garment -> CopyPose Body -> IKRetarget RootDriver)
-		// scrub the true root driver without overwriting intermediate AnimBPs!
+		// capture ALL intermediate AnimBPs even when OptionalExplicitDriver is passed!
 		TSet<const USkeletalMeshComponent*> Visited;
 		TArray<USkeletalMeshComponent*, TInlineAllocator<8>> DownstreamToUpstreamIntermediates;
-		USkeletalMeshComponent* Cur = IsValidDriverComp(OptionalExplicitDriver) ? OptionalExplicitDriver : BodyComp;
-		if (Cur != BodyComp)
-		{
-			Visited.Add(BodyComp);
-		}
+		const bool bHasExplicitDriver = IsValidDriverComp(OptionalExplicitDriver) && OptionalExplicitDriver != BodyComp;
+
+		USkeletalMeshComponent* Cur = BodyComp;
+		bool bReachedExplicitAlongBodyChain = false;
 		for (int32 Hop = 0; Hop < 8 && IsValid(Cur); ++Hop)
 		{
+			if (bHasExplicitDriver && Cur == OptionalExplicitDriver)
+			{
+				bReachedExplicitAlongBodyChain = true;
+				break;
+			}
 			Visited.Add(Cur);
-			// Chase any LeaderPoseComponent first (UE 5.9 skips SingleNode eval on followers!)
-			if (USkeletalMeshComponent* Leader = Cast<USkeletalMeshComponent>(Cur->LeaderPoseComponent.Get());
-				IsValidDriverComp(Leader) && !Visited.Contains(Leader))
+			// Chase any LeaderPoseComponent chain first (UE 5.9 skips SingleNode eval on followers!)
+			if (USkeletalMeshComponent* Leader = ChaseSkinnedLeaderToSkel(Cur, Visited))
 			{
 				Cur = Leader;
 				continue;
 			}
-			USkeletalMeshComponent* UpstreamSrc = FindDirectAnimBpSource(Cur);
+			USkeletalMeshComponent* UpstreamSrc = OpticsSharedInternal::FindDirectAnimBpSourceComp(Cur, BodyWorld);
 			if (IsValidDriverComp(UpstreamSrc) && !Visited.Contains(UpstreamSrc))
 			{
 				if (Cur != BodyComp)
@@ -1639,12 +1759,61 @@ namespace ADO_NS
 			break;
 		}
 
+		if (bHasExplicitDriver)
+		{
+			// If BodyComp's own upstream walk ended at an intermediate same-owner AnimBP (e.g. Garment -> CopyPose Body
+			// where Body uses a non-reflected custom C++ driver fed by OptionalExplicitDriver), retain Body as an intermediate!
+			if (!bReachedExplicitAlongBodyChain && IsValid(Cur) && Cur != BodyComp && Cur != OptionalExplicitDriver &&
+				Cur->GetOwner() == BodyComp->GetOwner() &&
+				(Cur->GetAnimationMode() == EAnimationMode::AnimationBlueprint || Cur->GetPostProcessInstance() != nullptr))
+			{
+				DownstreamToUpstreamIntermediates.AddUnique(Cur);
+			}
+			// Continue chasing upstream from OptionalExplicitDriver using a fresh visited set when BodyComp's walk
+			// didn't already reach OptionalExplicitDriver so shared ancestors (e.g. Garment->Body->Root & AltMid->Root)
+			// still resolve cleanly to Root without halting prematurely at AltMid!
+			TSet<const USkeletalMeshComponent*> ExplicitVisited;
+			ExplicitVisited.Add(BodyComp);
+			TArray<USkeletalMeshComponent*, TInlineAllocator<8>> ExplicitDownstreamToUpstream;
+			Cur = OptionalExplicitDriver;
+			for (int32 Hop = 0; Hop < 8 && IsValid(Cur); ++Hop)
+			{
+				ExplicitVisited.Add(Cur);
+				if (USkeletalMeshComponent* Leader = ChaseSkinnedLeaderToSkel(Cur, ExplicitVisited))
+				{
+					Cur = Leader;
+					continue;
+				}
+				USkeletalMeshComponent* UpstreamSrc = OpticsSharedInternal::FindDirectAnimBpSourceComp(Cur, BodyWorld);
+				if (IsValidDriverComp(UpstreamSrc) && !ExplicitVisited.Contains(UpstreamSrc))
+				{
+					if (Cur != BodyComp)
+					{
+						ExplicitDownstreamToUpstream.AddUnique(Cur);
+					}
+					Cur = UpstreamSrc;
+					continue;
+				}
+				break;
+			}
+			// Append upstream-of-explicit intermediates AFTER body-to-explicit intermediates so reversing emits
+			// strict upstream-to-downstream order: Root -> ExplicitInterms -> BodyInterms -> BodyComp.
+			for (USkeletalMeshComponent* ExpIC : ExplicitDownstreamToUpstream)
+			{
+				DownstreamToUpstreamIntermediates.Remove(ExpIC);
+				DownstreamToUpstreamIntermediates.Add(ExpIC);
+			}
+		}
+
 		if (OutIntermediateAnimComps && DownstreamToUpstreamIntermediates.Num() > 0)
 		{
 			// Reverse to upstream-to-downstream tick order: RootDriver -> Interm[0] -> ... -> BodyComp
 			for (int32 i = DownstreamToUpstreamIntermediates.Num() - 1; i >= 0; --i)
 			{
-				OutIntermediateAnimComps->Add(DownstreamToUpstreamIntermediates[i]);
+				if (DownstreamToUpstreamIntermediates[i] != Cur && DownstreamToUpstreamIntermediates[i] != BodyComp)
+				{
+					OutIntermediateAnimComps->AddUnique(DownstreamToUpstreamIntermediates[i]);
+				}
 			}
 		}
 
@@ -1793,6 +1962,285 @@ namespace ADO_NS
 		return (OutBodyGeom != nullptr && OutGarmentGeom != nullptr);
 	}
 
+	FScopedChaosClothSimInEditorGuard::FScopedChaosClothSimInEditorGuard(USkinnedMeshComponent* InComp)
+	{
+		Attach(InComp);
+	}
+
+	FScopedChaosClothSimInEditorGuard::~FScopedChaosClothSimInEditorGuard()
+	{
+		Restore();
+	}
+
+	FScopedChaosClothSimInEditorGuard::FScopedChaosClothSimInEditorGuard(FScopedChaosClothSimInEditorGuard&& Other) noexcept
+		: WeakComp(Other.WeakComp)
+		, bAttached(Other.bAttached)
+		, bPrevSimInEditor(Other.bPrevSimInEditor)
+		, bChangedSimInEditor(Other.bChangedSimInEditor)
+	{
+		Other.bAttached = false;
+		Other.bChangedSimInEditor = false;
+		Other.WeakComp.Reset();
+	}
+
+	FScopedChaosClothSimInEditorGuard& FScopedChaosClothSimInEditorGuard::operator=(FScopedChaosClothSimInEditorGuard&& Other) noexcept
+	{
+		if (this != &Other)
+		{
+			Restore();
+			WeakComp = Other.WeakComp;
+			bAttached = Other.bAttached;
+			bPrevSimInEditor = Other.bPrevSimInEditor;
+			bChangedSimInEditor = Other.bChangedSimInEditor;
+			Other.bAttached = false;
+			Other.bChangedSimInEditor = false;
+			Other.WeakComp.Reset();
+		}
+		return *this;
+	}
+
+	void FScopedChaosClothSimInEditorGuard::Attach(USkinnedMeshComponent* InComp)
+	{
+		Restore();
+		if (!IsValid(InComp) || !IsChaosClothComponent(InComp))
+		{
+			return;
+		}
+		UWorld* CompWorld = InComp->GetWorld();
+		if (CompWorld != nullptr && CompWorld->IsGameWorld())
+		{
+			return;
+		}
+		// UE 5.9 UChaosClothComponent::bSimulateInEditor is a UPROPERTY (Getter = GetSimulateInEditor is NOT a UFUNCTION),
+		// while SetSimulateInEditor(bool) IS a UFUNCTION that also updates bTickInEditor (ClothComponent.cpp:820-827).
+		bool bPrev = false;
+		bool bReadPrev = false;
+		if (const FBoolProperty* SimProp = CastField<FBoolProperty>(InComp->GetClass()->FindPropertyByName(TEXT("bSimulateInEditor"))))
+		{
+			bPrev = SimProp->GetPropertyValue_InContainer(InComp);
+			bReadPrev = true;
+		}
+		else
+		{
+			bReadPrev = OpticsSharedInternal::CallChaosZeroArgBoolGetter(InComp, TEXT("GetSimulateInEditor"), bPrev);
+		}
+		if (bReadPrev)
+		{
+			WeakComp = InComp;
+			bAttached = true;
+			bPrevSimInEditor = bPrev;
+			bChangedSimInEditor = !bPrev;
+			if (!bPrev)
+			{
+				OpticsSharedInternal::CallChaosOneBoolSetter(InComp, TEXT("SetSimulateInEditor"), true);
+			}
+		}
+	}
+
+	void FScopedChaosClothSimInEditorGuard::Restore()
+	{
+		if (!bAttached)
+		{
+			return;
+		}
+		bAttached = false;
+		if (bChangedSimInEditor)
+		{
+			if (USkinnedMeshComponent* LiveComp = WeakComp.Get(); IsValid(LiveComp))
+			{
+				OpticsSharedInternal::CallChaosOneBoolSetter(LiveComp, TEXT("SetSimulateInEditor"), bPrevSimInEditor);
+			}
+		}
+		bChangedSimInEditor = false;
+		WeakComp.Reset();
+	}
+
+	bool StepChaosClothComponentSync(USkinnedMeshComponent* Comp, float SubDt)
+	{
+		if (!IsValid(Comp) || !Comp->IsRegistered() || !IsChaosClothComponent(Comp) || SubDt <= 0.0f)
+		{
+			return false;
+		}
+		TWeakObjectPtr<USkinnedMeshComponent> WeakComp(Comp);
+		FScopedChaosClothSimInEditorGuard EditorSimGuard(Comp);
+		FScopedIntCVarOverrides SyncScope(/*bInFlushBeforeAndAfter=*/false);
+		SyncScope.OverrideInt(TEXT("p.ChaosCloth.UseTimeStepSmoothing"), 0);
+		SyncScope.OverrideInt(TEXT("p.ClothPhysics.WaitForParallelClothTask"), 1);
+		static_cast<UActorComponent*>(Comp)->TickComponent(SubDt, LEVELTICK_All, &Comp->PrimaryComponentTick);
+		if (USkinnedMeshComponent* LiveComp = WeakComp.Get(); IsValid(LiveComp))
+		{
+			LiveComp->MarkRenderDynamicDataDirty();
+		}
+		return true;
+	}
+
+	void SortComponentsBodyFaceFirst(TArray<UPrimitiveComponent*>& InOutComps)
+	{
+		const int32 N = InOutComps.Num();
+		if (N <= 1)
+		{
+			return;
+		}
+
+		// Compute base semantic priority (used to tie-break independent components with zero unmet dependencies):
+		//   0: Body / Face / Head / Torso / Skin skinned mesh (regardless of MLDeformer or translucent eye slots)
+		//   1: Other non-garment opaque skinned mesh
+		//   2: Non-garment skinned mesh with MeshDeformer / mixed translucent slots, or opaque non-skinned prop
+		//   3: Garments, UChaosClothComponent, Groom, or purely translucent overlays
+		//   4: Null / invalid entries
+		auto ComputeBaseRank = [](const UPrimitiveComponent* Prim) -> int32
+		{
+			if (!IsValid(Prim)) return 4;
+			if (IsChaosClothComponent(Prim)) return 3;
+			const FString ClsLow = Prim->GetClass() ? Prim->GetClass()->GetName().ToLower() : FString();
+			if (ClsLow.Contains(TEXT("groom"))) return 3;
+			if (const USkinnedMeshComponent* Sk = Cast<USkinnedMeshComponent>(Prim))
+			{
+				const USkeletalMeshComponent* Skel = Cast<USkeletalMeshComponent>(Sk);
+				const bool bHasClothingAssets = (Skel && Skel->GetSkeletalMeshAsset() &&
+					Skel->GetSkeletalMeshAsset()->GetMeshClothingAssets().Num() > 0);
+				FString Low = Sk->GetName().ToLower();
+				if (const USkinnedAsset* SkAsset = Sk->GetSkinnedAsset())
+				{
+					Low += TEXT(" ");
+					Low += SkAsset->GetName().ToLower();
+				}
+				const bool bLooksLikeGarment = bHasClothingAssets ||
+					Low.Contains(TEXT("cloth")) || Low.Contains(TEXT("garment")) ||
+					Low.Contains(TEXT("outfit")) || Low.Contains(TEXT("tunic")) ||
+					Low.Contains(TEXT("dress")) || Low.Contains(TEXT("shirt")) ||
+					Low.Contains(TEXT("skirt")) || Low.Contains(TEXT("pants")) ||
+					Low.Contains(TEXT("jacket")) || Low.Contains(TEXT("coat")) ||
+					Low.Contains(TEXT("cloak")) || Low.Contains(TEXT("cape")) ||
+					Low.Contains(TEXT("armor")) || Low.Contains(TEXT("belt")) ||
+					Low.Contains(TEXT("robe")) || Low.Contains(TEXT("bodice")) ||
+					Low.Contains(TEXT("sleeve")) || Low.Contains(TEXT("hood"));
+				if (bLooksLikeGarment || IsComponentPurelyTranslucentMaterial(Prim)) return 3;
+				const bool bLooksLikeBodyOrFace =
+					HasAlphaToken(Low, TEXT("body")) || HasAlphaToken(Low, TEXT("face")) ||
+					HasAlphaToken(Low, TEXT("head")) || HasAlphaToken(Low, TEXT("torso")) ||
+					HasAlphaToken(Low, TEXT("skin"));
+				if (bLooksLikeBodyOrFace) return 0;
+				if (Sk->HasMeshDeformer() || DoesComponentUseAnyTranslucentMaterial(Prim)) return 2;
+				return 1;
+			}
+			if (DoesComponentUseAnyTranslucentMaterial(Prim)) return 3;
+			return 2;
+		};
+
+		TArray<int32> BaseRanks;
+		BaseRanks.SetNumUninitialized(N);
+		TMap<const UPrimitiveComponent*, TArray<int32, TInlineAllocator<1>>> CompToIndices;
+		CompToIndices.Reserve(N);
+		for (int32 i = 0; i < N; ++i)
+		{
+			BaseRanks[i] = ComputeBaseRank(InOutComps[i]);
+			if (IsValid(InOutComps[i]))
+			{
+				CompToIndices.FindOrAdd(InOutComps[i]).Add(i);
+			}
+		}
+
+		// Build directed dependency graph: DriverIdx -> DependentIdx whenever Dependent references Driver
+		// via LeaderPoseComponent, GetClothCollisionSources(), AnimBP CopyPoseFromMesh/IKRetarget, or
+		// FindCompanionBodySkinnedComponent. Topological sort guarantees every driver/body (and multi-layer
+		// inner garment like Body -> InnerTunic -> Belt) dispatches strictly BEFORE its dependents!
+		TArray<TArray<int32, TInlineAllocator<4>>> Dependents;
+		Dependents.SetNum(N);
+		TArray<int32> InDegree;
+		InDegree.Init(0, N);
+
+		auto AddDriverEdge = [&](const UPrimitiveComponent* DriverPrim, int32 DepIdx)
+		{
+			if (!IsValid(DriverPrim) || DriverPrim == InOutComps[DepIdx]) return;
+			if (const auto* DriverIndices = CompToIndices.Find(DriverPrim))
+			{
+				for (int32 DrvIdx : *DriverIndices)
+				{
+					if (DrvIdx != DepIdx && !Dependents[DrvIdx].Contains(DepIdx))
+					{
+						Dependents[DrvIdx].Add(DepIdx);
+						++InDegree[DepIdx];
+					}
+				}
+			}
+		};
+
+		for (int32 i = 0; i < N; ++i)
+		{
+			UPrimitiveComponent* Prim = InOutComps[i];
+			if (!IsValid(Prim)) continue;
+			if (const USkinnedMeshComponent* Sk = Cast<USkinnedMeshComponent>(Prim))
+			{
+				USkinnedMeshComponent* CurLeader = Sk->LeaderPoseComponent.Get();
+				TSet<const USkinnedMeshComponent*> SeenLeaders;
+				SeenLeaders.Add(Sk);
+				for (int32 Hop = 0; Hop < 8 && IsValid(CurLeader); ++Hop)
+				{
+					if (SeenLeaders.Contains(CurLeader)) break;
+					SeenLeaders.Add(CurLeader);
+					if (CompToIndices.Contains(CurLeader))
+					{
+						AddDriverEdge(CurLeader, i);
+						break; // Direct in-list leader suffices; transitive edges follow from CurLeader's own entry.
+					}
+					CurLeader = CurLeader->LeaderPoseComponent.Get();
+				}
+				if (const USkeletalMeshComponent* Skel = Cast<USkeletalMeshComponent>(Sk))
+				{
+					for (const FClothCollisionSource& Src : Skel->GetClothCollisionSources())
+					{
+						AddDriverEdge(Src.SourceComponent.Get(), i);
+					}
+					AddDriverEdge(OpticsSharedInternal::FindDirectAnimBpSourceComp(Skel, Skel->GetWorld()), i);
+				}
+				AddDriverEdge(FindCompanionBodySkinnedComponent(Prim), i);
+			}
+		}
+
+		// Deterministic priority-queue Kahn's topological sort breaking ties stably by (BaseRank, OriginalIndex).
+		TArray<bool> Emitted;
+		Emitted.Init(false, N);
+		TArray<UPrimitiveComponent*> Sorted;
+		Sorted.Reserve(N);
+
+		for (int32 Step = 0; Step < N; ++Step)
+		{
+			int32 BestIdx = INDEX_NONE;
+			for (int32 i = 0; i < N; ++i)
+			{
+				if (Emitted[i] || InDegree[i] != 0) continue;
+				if (BestIdx == INDEX_NONE || BaseRanks[i] < BaseRanks[BestIdx])
+				{
+					BestIdx = i;
+				}
+			}
+			if (BestIdx == INDEX_NONE)
+			{
+				// Cycle fallback: pick lowest (BaseRank, OriginalIndex) among remaining nodes.
+				for (int32 i = 0; i < N; ++i)
+				{
+					if (Emitted[i]) continue;
+					if (BestIdx == INDEX_NONE || BaseRanks[i] < BaseRanks[BestIdx])
+					{
+						BestIdx = i;
+					}
+				}
+			}
+			Emitted[BestIdx] = true;
+			Sorted.Add(InOutComps[BestIdx]);
+			for (int32 DepIdx : Dependents[BestIdx])
+			{
+				if (!Emitted[DepIdx] && InDegree[DepIdx] > 0)
+				{
+					--InDegree[DepIdx];
+				}
+			}
+		}
+
+		InOutComps = MoveTemp(Sorted);
+	}
+
 	void ResetClothSimulationAfterPoseRestore(
 		USkinnedMeshComponent* Comp,
 		float SettleDt)
@@ -1833,6 +2281,7 @@ namespace ADO_NS
 		}
 		if (IsChaosClothComponent(Comp))
 		{
+			FScopedChaosClothSimInEditorGuard EditorSimGuard(Comp);
 			if (UFunction* ResetFn = Comp->FindFunction(TEXT("ForceNextUpdateTeleportAndReset")))
 			{
 				if (ResetFn->NumParms == 0)
@@ -1843,6 +2292,7 @@ namespace ADO_NS
 			if (USkinnedMeshComponent* CompAfter = WeakComp.Get(); IsValid(CompAfter))
 			{
 				FScopedIntCVarOverrides SyncScope(/*bInFlushBeforeAndAfter=*/false);
+				SyncScope.OverrideInt(TEXT("p.ChaosCloth.UseTimeStepSmoothing"), 0);
 				SyncScope.OverrideInt(TEXT("p.ClothPhysics.WaitForParallelClothTask"), 1);
 				const float SafeDt = FMath::Clamp(SettleDt, 1.0f / 240.0f, 1.0f / 30.0f);
 				static_cast<UActorComponent*>(CompAfter)->TickComponent(SafeDt, LEVELTICK_All, &CompAfter->PrimaryComponentTick);
@@ -1851,6 +2301,39 @@ namespace ADO_NS
 					CompAfter2->MarkRenderDynamicDataDirty();
 				}
 			}
+		}
+	}
+
+	void ResetActorClothSimulationsAfterPoseRestore(
+		AActor* OwnerActor,
+		USkinnedMeshComponent* FallbackComp,
+		float SettleDt)
+	{
+		if (IsValid(OwnerActor))
+		{
+			TArray<UPrimitiveComponent*> OwnerPrims;
+			CollectActorHierarchyPrimitiveComponents(OwnerActor, OwnerPrims, /*bIncludeAttachedChildActors=*/true);
+			TArray<TWeakObjectPtr<USkinnedMeshComponent>> WeakSkinnedList;
+			WeakSkinnedList.Reserve(OwnerPrims.Num());
+			for (UPrimitiveComponent* OP : OwnerPrims)
+			{
+				if (USkinnedMeshComponent* OSk = Cast<USkinnedMeshComponent>(OP); IsValid(OSk))
+				{
+					WeakSkinnedList.Add(OSk);
+				}
+			}
+			for (const TWeakObjectPtr<USkinnedMeshComponent>& WeakSk : WeakSkinnedList)
+			{
+				if (USkinnedMeshComponent* LiveSk = WeakSk.Get(); IsValid(LiveSk))
+				{
+					ResetClothSimulationAfterPoseRestore(LiveSk, SettleDt);
+				}
+			}
+			return;
+		}
+		if (IsValid(FallbackComp))
+		{
+			ResetClothSimulationAfterPoseRestore(FallbackComp, SettleDt);
 		}
 	}
 

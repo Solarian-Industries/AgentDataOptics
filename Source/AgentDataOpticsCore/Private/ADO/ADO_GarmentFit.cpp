@@ -2179,6 +2179,8 @@ namespace ADO_NS
 			? SkelCloth->VisibilityBasedAnimTickOption
 			: EVisibilityBasedAnimTickOption::AlwaysTickPoseAndRefreshBones;
 		const bool bPrevWaitForParallelClothTask = SkelCloth ? SkelCloth->bWaitForParallelClothTask : false;
+		const bool bPrevSuppressNotifies = SkelCloth ? static_cast<bool>(SkelCloth->bSuppressNotifyEventDispatch) : false;
+		FScopedChaosClothSimInEditorGuard ChaosSimEditorGuard(bIsSimTargetChaosCloth ? Cast<USkinnedMeshComponent>(SimTargetComp) : nullptr);
 		int32 PrevForcedLodModel = 0;
 		int32 PrevPredictedLod = 0;
 		float PrevMaxDistanceFactor = 0.0f;
@@ -2220,6 +2222,7 @@ namespace ADO_NS
 				// then synchronize explicitly via WaitForExistingParallelClothSimulation_GameThread().
 				ScopedClothSync.OverrideInt(TEXT("p.ClothPhysics.WaitForParallelClothTask"), 0);
 				SkelCloth->bWaitForParallelClothTask = false;
+				SkelCloth->bSuppressNotifyEventDispatch = true;
 #if WITH_EDITOR
 				SkelCloth->SetUpdateClothInEditor(true);
 #endif
@@ -2437,6 +2440,7 @@ namespace ADO_NS
 				if (USkeletalMeshComponent* LiveSkelCloth = Cast<USkeletalMeshComponent>(LiveSim))
 				{
 					LiveSkelCloth->bWaitForParallelClothTask = bPrevWaitForParallelClothTask;
+					LiveSkelCloth->bSuppressNotifyEventDispatch = bPrevSuppressNotifies;
 #if WITH_EDITOR
 					LiveSkelCloth->SetUpdateClothInEditor(bPrevUpdateClothInEditor);
 #endif
@@ -2600,6 +2604,13 @@ namespace ADO_NS
 				{
 					UPrimitiveComponent* LiveSim = WeakSimClothComp.Get();
 					UWorld* LiveWorld = WeakClothWorld.Get();
+					if (!IsValid(LiveSim) || !IsValid(LiveWorld))
+					{
+						break;
+					}
+					TickActorNonSkeletalHelperComponents(LiveSim->GetOwner(), SafeDt);
+					LiveSim = WeakSimClothComp.Get();
+					LiveWorld = WeakClothWorld.Get();
 					if (!IsValid(LiveSim) || !IsValid(LiveWorld))
 					{
 						break;

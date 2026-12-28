@@ -665,6 +665,11 @@ namespace ADO_NS
 		GarmentGuardOpts.bCreateTempClothActorsIfNeeded = bGarmentHasClothSim;
 		GarmentGuardOpts.bRecreateClothOnRestore = (bGarmentHasClothSim && !bGarmentTemp);
 		FScopedSkeletalAuditGuard GarmentAuditGuard(bMutatesMorphs ? GarmentSkel : nullptr, GarmentGuardOpts);
+		FScopedChaosClothSimInEditorGuard ChaosSimEditorGuard(bMutatesMorphs ? Cast<USkinnedMeshComponent>(GarmentPrim) : nullptr);
+		TWeakObjectPtr<UPrimitiveComponent> WeakBodyPrim(BodyPrim);
+		TWeakObjectPtr<UPrimitiveComponent> WeakGarmentPrim(GarmentPrim);
+		TWeakObjectPtr<USkinnedMeshComponent> WeakGarmentSkinned(Cast<USkinnedMeshComponent>(GarmentPrim));
+		TWeakObjectPtr<UWorld> WeakAuditWorld(BodyPrim->GetWorld());
 
 		ON_SCOPE_EXIT
 		{
@@ -681,6 +686,18 @@ namespace ADO_NS
 			};
 			if (WeakBodySkel.IsValid()) RestoreComp(WeakBodySkel.Get(), SavedBodyMorphs);
 			if (WeakGarmentSkel.IsValid()) RestoreComp(WeakGarmentSkel.Get(), SavedGarmentMorphs);
+			if (UPrimitiveComponent* BP = WeakBodyPrim.Get(); IsValid(BP))
+			{
+				TickActorNonSkeletalHelperComponents(BP->GetOwner(), 1.0f / 60.0f);
+			}
+			if (USkinnedMeshComponent* GReset = WeakGarmentSkinned.Get(); IsValid(GReset) && IsChaosClothComponent(GReset))
+			{
+				ResetClothSimulationAfterPoseRestore(GReset);
+			}
+			if (UWorld* W = WeakAuditWorld.Get(); IsValid(W))
+			{
+				W->SendAllEndOfFrameUpdates();
+			}
 		};
 
 		const int32 SafeRes = FMath::Clamp(Config.Resolution, 128, 1024);
@@ -729,33 +746,87 @@ namespace ADO_NS
 			}
 		}
 
+		USkinnedMeshComponent* CompanionFace = FindCompanionFaceSkinnedComponent(BodyPrim);
+		TWeakObjectPtr<USkinnedMeshComponent> WeakCompanionFace(CompanionFace);
+
 		// Read State A (weight = 0 when morph transition requested)
 		if (bMutatesMorphs)
 		{
-			if (BodySkel) ApplyMorphWeightAndFlush(BodySkel, SavedBodyMorphs, Config.OptionalTransitionMorphName, 0.0f, Session);
-			if (GarmentSkel)
+			if (USkeletalMeshComponent* LiveBodySkel = WeakBodySkel.Get(); IsValid(LiveBodySkel))
 			{
-				ApplyMorphWeightAndFlush(GarmentSkel, SavedGarmentMorphs, Config.OptionalTransitionMorphName, 0.0f, Session);
-				if (bGarmentHasClothSim && IsValid(GarmentSkel))
+				ApplyMorphWeightAndFlush(LiveBodySkel, SavedBodyMorphs, Config.OptionalTransitionMorphName, 0.0f, Session);
+			}
+			if (UPrimitiveComponent* LiveBodyP = WeakBodyPrim.Get(); IsValid(LiveBodyP))
+			{
+				TickActorNonSkeletalHelperComponents(LiveBodyP->GetOwner(), 1.0f / 60.0f);
+			}
+			if (USkeletalMeshComponent* LiveGarmSkel = WeakGarmentSkel.Get(); IsValid(LiveGarmSkel))
+			{
+				ApplyMorphWeightAndFlush(LiveGarmSkel, SavedGarmentMorphs, Config.OptionalTransitionMorphName, 0.0f, Session);
+				if (bGarmentHasClothSim && WeakGarmentSkel.IsValid())
 				{
+					LiveGarmSkel = WeakGarmentSkel.Get();
 					// Reset & settle cloth at State A (0.0) so non-zero pre-audit State-B morph weights don't bleed into State A!
-					GarmentSkel->RecreateClothingActors();
-					GarmentSkel->UpdateClothTransform();
-					StepSkeletalClothSimulationSync(GarmentSkel, 6, 1.0f / 60.0f);
-					if (UWorld* W = GarmentSkel->GetWorld(); IsValid(W))
+					LiveGarmSkel->RecreateClothingActors();
+					LiveGarmSkel->UpdateClothTransform();
+					StepSkeletalClothSimulationSync(LiveGarmSkel, 6, 1.0f / 60.0f);
+					if (USkeletalMeshComponent* LiveGarmSkel2 = WeakGarmentSkel.Get(); IsValid(LiveGarmSkel2))
+					{
+						if (UWorld* W = LiveGarmSkel2->GetWorld(); IsValid(W))
+						{
+							W->SendAllEndOfFrameUpdates();
+						}
+						if (WeakGarmentSkel.IsValid()) Session.InvalidateComponentCache(WeakGarmentSkel.Get());
+					}
+				}
+			}
+			else if (USkinnedMeshComponent* GarmentChaos = WeakGarmentSkinned.Get();
+				IsValid(GarmentChaos) && IsChaosClothComponent(GarmentChaos))
+			{
+				ResetClothSimulationAfterPoseRestore(GarmentChaos);
+				for (int32 s = 0; s < 6; ++s)
+				{
+					if (USkinnedMeshComponent* LiveChaos = WeakGarmentSkinned.Get(); IsValid(LiveChaos))
+					{
+						StepChaosClothComponentSync(LiveChaos, 1.0f / 60.0f);
+					}
+				}
+				if (USkinnedMeshComponent* LiveChaos2 = WeakGarmentSkinned.Get(); IsValid(LiveChaos2))
+				{
+					if (UWorld* W = LiveChaos2->GetWorld(); IsValid(W))
 					{
 						W->SendAllEndOfFrameUpdates();
 					}
-					Session.InvalidateComponentCache(GarmentSkel);
+					if (WeakGarmentSkinned.IsValid()) Session.InvalidateComponentCache(WeakGarmentSkinned.Get());
 				}
 			}
 		}
 
-		TArray<UPrimitiveComponent*> StateAPrims = { BodyPrim };
-		if (GarmentPrim) StateAPrims.Add(GarmentPrim);
-		Session.PrepareFrameForComponents(StateAPrims);
-		const FActualGpuMeshReadbackData* PtrBodyA = Session.GetOrReadGeometry(BodyPrim);
-		const FActualGpuMeshReadbackData* PtrGarmA = GarmentPrim ? Session.GetOrReadGeometry(GarmentPrim) : nullptr;
+		BodyPrim = WeakBodyPrim.Get();
+		GarmentPrim = WeakGarmentPrim.Get();
+		BodySkel = WeakBodySkel.Get();
+		GarmentSkel = WeakGarmentSkel.Get();
+		CompanionFace = WeakCompanionFace.Get();
+		if (!IsValid(BodyPrim))
+		{
+			Report.FailureCode = TEXT("CONFORM_INVALID_INPUT");
+			Report.FailureCodes.Add(Report.FailureCode);
+			Report.SummaryLog = TEXT("[ADO BodyGloveOptics] Body component invalidated during State-A transition.");
+			return Report;
+		}
+		const FActualGpuMeshReadbackData* PtrBodyA = nullptr;
+		const FActualGpuMeshReadbackData* PtrGarmA = nullptr;
+		if (IsValid(GarmentPrim))
+		{
+			DispatchAndReadBodyBeforeGarmentGpuGeometry(Session, BodyPrim, GarmentPrim, CompanionFace, PtrBodyA, PtrGarmA, nullptr, /*bPrepareSession=*/true);
+		}
+		else
+		{
+			TArray<UPrimitiveComponent*> StateAPrims = { BodyPrim };
+			if (IsValid(CompanionFace) && CompanionFace != BodyPrim) StateAPrims.Add(CompanionFace);
+			Session.PrepareFrameForComponents(StateAPrims);
+			PtrBodyA = Session.GetOrReadGeometry(BodyPrim);
+		}
 		if (!PtrBodyA || PtrBodyA->WorldPositions.Num() < 3 || PtrBodyA->Indices.Num() < 3)
 		{
 			Report.FailureCode = TEXT("CONFORM_INVALID_INPUT");
@@ -780,44 +851,90 @@ namespace ADO_NS
 
 		if (bMutatesMorphs)
 		{
-			if (BodySkel) ApplyMorphWeightAndFlush(BodySkel, SavedBodyMorphs, Config.OptionalTransitionMorphName, Config.StateBMorphWeight, Session);
-			if (GarmentSkel)
+			if (USkeletalMeshComponent* LiveBodySkel = WeakBodySkel.Get(); IsValid(LiveBodySkel))
 			{
-				ApplyMorphWeightAndFlush(GarmentSkel, SavedGarmentMorphs, Config.OptionalTransitionMorphName, Config.StateBMorphWeight, Session);
-				if (bGarmentHasClothSim && IsValid(GarmentSkel))
+				ApplyMorphWeightAndFlush(LiveBodySkel, SavedBodyMorphs, Config.OptionalTransitionMorphName, Config.StateBMorphWeight, Session);
+			}
+			if (UPrimitiveComponent* LiveBodyP = WeakBodyPrim.Get(); IsValid(LiveBodyP))
+			{
+				TickActorNonSkeletalHelperComponents(LiveBodyP->GetOwner(), 1.0f / 60.0f);
+			}
+			if (USkeletalMeshComponent* LiveGarmSkel = WeakGarmentSkel.Get(); IsValid(LiveGarmSkel))
+			{
+				ApplyMorphWeightAndFlush(LiveGarmSkel, SavedGarmentMorphs, Config.OptionalTransitionMorphName, Config.StateBMorphWeight, Session);
+				if (bGarmentHasClothSim && WeakGarmentSkel.IsValid())
 				{
-					GarmentSkel->UpdateClothTransform();
-					StepSkeletalClothSimulationSync(GarmentSkel, 12, 1.0f / 60.0f);
-					if (UWorld* W = GarmentSkel->GetWorld(); IsValid(W))
+					LiveGarmSkel = WeakGarmentSkel.Get();
+					LiveGarmSkel->UpdateClothTransform();
+					StepSkeletalClothSimulationSync(LiveGarmSkel, 12, 1.0f / 60.0f);
+					if (USkeletalMeshComponent* LiveGarmSkel2 = WeakGarmentSkel.Get(); IsValid(LiveGarmSkel2))
+					{
+						if (UWorld* W = LiveGarmSkel2->GetWorld(); IsValid(W))
+						{
+							W->SendAllEndOfFrameUpdates();
+						}
+						if (WeakGarmentSkel.IsValid()) Session.InvalidateComponentCache(WeakGarmentSkel.Get());
+					}
+				}
+			}
+			else if (USkinnedMeshComponent* GarmentChaos = WeakGarmentSkinned.Get();
+				IsValid(GarmentChaos) && IsChaosClothComponent(GarmentChaos))
+			{
+				for (int32 s = 0; s < 12; ++s)
+				{
+					if (USkinnedMeshComponent* LiveChaos = WeakGarmentSkinned.Get(); IsValid(LiveChaos))
+					{
+						StepChaosClothComponentSync(LiveChaos, 1.0f / 60.0f);
+					}
+				}
+				if (USkinnedMeshComponent* LiveChaos2 = WeakGarmentSkinned.Get(); IsValid(LiveChaos2))
+				{
+					if (UWorld* W = LiveChaos2->GetWorld(); IsValid(W))
 					{
 						W->SendAllEndOfFrameUpdates();
 					}
-					Session.InvalidateComponentCache(GarmentSkel);
+					if (WeakGarmentSkinned.IsValid()) Session.InvalidateComponentCache(WeakGarmentSkinned.Get());
 				}
 			}
-			Session.PrepareFrameForComponents(StateAPrims);
-			if (const FActualGpuMeshReadbackData* PB = Session.GetOrReadGeometry(BodyPrim))
+			BodyPrim = WeakBodyPrim.Get();
+			GarmentPrim = WeakGarmentPrim.Get();
+			CompanionFace = WeakCompanionFace.Get();
+			if (!IsValid(BodyPrim))
 			{
-				BodyGeomB = *PB;
+				Report.FailureCode = TEXT("CONFORM_INVALID_INPUT");
+				Report.FailureCodes.Add(Report.FailureCode);
+				Report.SummaryLog = TEXT("[ADO BodyGloveOptics] Body component invalidated during State-B transition.");
+				return Report;
 			}
-			if (GarmentPrim)
+			StateBEvalPrim = IsValid(GarmentPrim) ? GarmentPrim : BodyPrim;
+			if (IsValid(BodyPrim) && IsValid(GarmentPrim))
 			{
-				if (const FActualGpuMeshReadbackData* PG = Session.GetOrReadGeometry(GarmentPrim))
+				const FActualGpuMeshReadbackData* PB = nullptr;
+				const FActualGpuMeshReadbackData* PG = nullptr;
+				if (DispatchAndReadBodyBeforeGarmentGpuGeometry(Session, BodyPrim, GarmentPrim, CompanionFace, PB, PG, nullptr, /*bPrepareSession=*/true))
 				{
+					BodyGeomB = *PB;
 					GarmentGeomB = *PG;
 				}
 			}
-			else
+			else if (IsValid(BodyPrim))
 			{
-				GarmentGeomB = BodyGeomB;
+				TArray<UPrimitiveComponent*> StateBPrims = { BodyPrim };
+				if (IsValid(CompanionFace) && CompanionFace != BodyPrim) StateBPrims.Add(CompanionFace);
+				Session.PrepareFrameForComponents(StateBPrims);
+				if (const FActualGpuMeshReadbackData* PB = Session.GetOrReadGeometry(BodyPrim))
+				{
+					BodyGeomB = *PB;
+					GarmentGeomB = BodyGeomB;
+				}
 			}
 		}
 
 		if (OverrideBPrim)
 		{
-			TArray<UPrimitiveComponent*> OvList = { OverrideBPrim };
-			Session.PrepareFrameForComponents(OvList);
-			const FActualGpuMeshReadbackData* POv = Session.GetOrReadGeometry(OverrideBPrim);
+			const FActualGpuMeshReadbackData* POvBody = nullptr;
+			const FActualGpuMeshReadbackData* POv = nullptr;
+			DispatchAndReadBodyBeforeGarmentGpuGeometry(Session, BodyPrim, OverrideBPrim, CompanionFace, POvBody, POv, nullptr, /*bPrepareSession=*/true);
 			if (!POv || POv->WorldPositions.Num() < 3 || POv->Indices.Num() < 3)
 			{
 				Report.FailureCode = TEXT("CONFORM_INVALID_INPUT");
@@ -1287,23 +1404,25 @@ namespace ADO_NS
 			double FlatCrownArea = 0.0;
 			int32 CrownTriCount = 0;
 
-			// 27-neighbor canonical vertex IDs so UV seams don't double-count spanning edges
+			// O(N) 27-neighbor canonical vertex IDs so UV seams don't double-count spanning edges
 			TMap<int32, int32> LocalCanon;
 			TArray<int32> RoiVertList = RoiVertSet.Array();
+			TArray<FVector> RoiVertPositions;
+			RoiVertPositions.Reserve(RoiVertList.Num());
+			for (int32 Vi : RoiVertList)
+			{
+				RoiVertPositions.Add(SurfB.WorldPositions[Vi]);
+			}
+			TArray<int32> RoiVertToCanon;
+			TArray<FVector> RoiCanonPos;
+			BuildWeldedVertexClusters27(RoiVertPositions, nullptr, 0.02, RoiVertToCanon, RoiCanonPos);
+			LocalCanon.Reserve(RoiVertList.Num());
 			for (int32 i = 0; i < RoiVertList.Num(); ++i)
 			{
-				const int32 Vi = RoiVertList[i];
-				int32 CId = Vi;
-				for (int32 j = 0; j < i; ++j)
-				{
-					const int32 Vj = RoiVertList[j];
-					if (FVector::DistSquared(SurfB.WorldPositions[Vi], SurfB.WorldPositions[Vj]) <= 0.02 * 0.02)
-					{
-						CId = LocalCanon[Vj];
-						break;
-					}
-				}
-				LocalCanon.Add(Vi, CId);
+				const int32 CanonId = (RoiVertToCanon.IsValidIndex(i) && RoiVertToCanon[i] != INDEX_NONE)
+					? RoiVertToCanon[i]
+					: i;
+				LocalCanon.Add(RoiVertList[i], CanonId);
 			}
 
 			TSet<uint64> DomeEdges;
@@ -2252,10 +2371,7 @@ namespace ADO_NS
 				}
 				else if (USkinnedMeshComponent* GChaos = WeakGarmentSkinned.Get(); IsValid(GChaos) && GChaos->IsRegistered() && IsChaosClothComponent(GChaos))
 				{
-					FScopedIntCVarOverrides WaitScope(/*bInFlushBeforeAndAfter=*/false);
-					WaitScope.OverrideInt(TEXT("p.ClothPhysics.WaitForParallelClothTask"), 1);
-					static_cast<UActorComponent*>(GChaos)->TickComponent(SubDt, LEVELTICK_All, &GChaos->PrimaryComponentTick);
-					if (WeakGarmentSkinned.IsValid()) WeakGarmentSkinned->MarkRenderDynamicDataDirty();
+					StepChaosClothComponentSync(GChaos, SubDt);
 				}
 			}
 			if (WeakBodyPrim.IsValid()) Session.InvalidateComponentCache(WeakBodyPrim.Get());
