@@ -41,6 +41,18 @@ namespace ADO_NS
 		/** Base max allowed inter-thigh concavity (mm) behind the thigh-to-thigh chord (automatically scales up with live sagittal thigh split so wide strides never false-fire). */
 		float MaxAllowedInterThighSuctionMm = 28.0f;
 
+		/** When true and both a live USkeletalMeshComponent and OptionalAnimationAsset are supplied, steps Chaos Cloth smoothly to mid-clip before reading live FClothSimulData (fixing LiveSim=0 on animated audits; default true). */
+		bool bStepLiveClothForAnimation = true;
+
+		/** When true, flags CLOTH_EXTERNAL_COLLIDER_NO_SUBSTEP_INTERP if AddClothCollisionSource attaches external UPhysicsAsset colliders to animated limb/soft-tissue bones (UE 5.9 ExtractCollisions strips BoneIndex=INDEX_NONE, disabling Chaos substep interpolation & CCD; default true). */
+		bool bFlagDynamicExternalClothColliders = true;
+
+		/** Low-FPS stress floor (Hz) used to estimate animated limb travel per Chaos Cloth substep against SubdivisionCount (default 30.0 FPS). */
+		float LowFpsStressTargetFps = 30.0f;
+
+		/** Max allowed animated limb travel per Chaos Cloth substep (cm) at LowFpsStressTargetFps before flagging CLOTH_FIXED_SUBSTEPS_LOW_FPS_TUNNEL_RISK (default 3.0 cm; <= 0 disables). */
+		float MaxAllowedLowFpsSubstepTravelCm = 3.0f;
+
 		/** Optional output path for a pure-C++ 4-panel orthographic diagnostic strip PNG (Pin/Tethers / Live Sim / Self-Fold Heatmap / Inter-Thigh Slice & Slip). */
 		FString OptionalDiagnosticStripPngPath;
 
@@ -66,7 +78,7 @@ namespace ADO_NS
 		bool bReadLiveClothSimData = false;
 		FString TargetName;
 		FString UnderlyingBodyName;
-		/** Primary failure code (or NONE): CLOTH_SOLVER_INVALID_TARGET, CLOTH_SOLVER_NO_CLOTH_DATA, CLOTH_SOLVER_UNREADABLE_ANIMATION, CLOTH_CAUSTIC_MESH_TO_MESH_BARYCENTRICS, CLOTH_MAPPING_INVERTED_SIM_NORMAL_SIGN, CLOTH_POST_BIND_REST_TO_PROXY_DRIFT, CLOTH_MAPPING_UNWELDED_SEAM_TEAR_RISK, CLOTH_MAPPING_ISOLATED_STATIC_PIN_PUCKER, CLOTH_MAPPING_ABRUPT_KINEMATIC_TRANSITION_CLIFF, CLOTH_HIDDEN_COMPONENT_SIMULATING_LEAK, CLOTH_UNPROXIED_HIGH_POLY_SIM_MESH, CLOTH_EXP_STIFFNESS_DEAD_ZONE, CLOTH_ANIM_DRIVE_BONE_SWAY_CONTAMINATION, CLOTH_SELF_COLLISION_DISABLED_ON_FREE_SKIRT, CLOTH_TETHER_ANCHORED_TO_LIMB, CLOTH_DOUBLE_WALL_PIN_DESYNC, CLOTH_ZERO_SLACK_OVER_DYNAMIC_TISSUE, CLOTH_SELF_FOLD_GASH_OR_HEM_CURL, CLOTH_SUBCLOTH_SLIP_GLUED, CLOTH_STRIDE_INTER_THIGH_SUCTION. */
+		/** Primary failure code (or NONE): CLOTH_SOLVER_INVALID_TARGET, CLOTH_SOLVER_NO_CLOTH_DATA, CLOTH_SOLVER_UNREADABLE_ANIMATION, CLOTH_CAUSTIC_MESH_TO_MESH_BARYCENTRICS, CLOTH_MAPPING_INVERTED_SIM_NORMAL_SIGN, CLOTH_POST_BIND_REST_TO_PROXY_DRIFT, CLOTH_MAPPING_UNWELDED_SEAM_TEAR_RISK, CLOTH_MAPPING_ISOLATED_STATIC_PIN_PUCKER, CLOTH_MAPPING_ABRUPT_KINEMATIC_TRANSITION_CLIFF, CLOTH_HIDDEN_COMPONENT_SIMULATING_LEAK, CLOTH_UNPROXIED_HIGH_POLY_SIM_MESH, CLOTH_EXP_STIFFNESS_DEAD_ZONE, CLOTH_ANIM_DRIVE_BONE_SWAY_CONTAMINATION, CLOTH_SELF_COLLISION_DISABLED_ON_FREE_SKIRT, CLOTH_EXTERNAL_COLLIDER_NO_SUBSTEP_INTERP, CLOTH_FIXED_SUBSTEPS_LOW_FPS_TUNNEL_RISK, CLOTH_TETHER_ANCHORED_TO_LIMB, CLOTH_DOUBLE_WALL_PIN_DESYNC, CLOTH_ZERO_SLACK_OVER_DYNAMIC_TISSUE, CLOTH_SELF_FOLD_GASH_OR_HEM_CURL, CLOTH_SUBCLOTH_SLIP_GLUED, CLOTH_STRIDE_INTER_THIGH_SUCTION. */
 		FString FailureCode = TEXT("NONE");
 		TArray<FString> FailureCodes;
 
@@ -145,6 +157,17 @@ namespace ADO_NS
 		float AllowedInterThighSuctionMm = 28.0f;
 		float WorstInterThighSuctionMm = 0.0f;
 		int32 InterThighSuctionVertCount = 0;
+
+		/** UE 5.9 AddClothCollisionSource external-collider zero-substep-interpolation & runtime overshoot audit. */
+		int32 ExternalCollisionSourceCount = 0;
+		int32 ExternalCollisionPrimitiveCount = 0;
+		int32 ExternalDynamicBoneCollisionCount = 0;
+		float WorstExternalColliderSkinOvershootMm = 0.0f;
+		FString WorstExternalColliderBoneName;
+
+		/** Low-FPS fixed-substeps tunneling risk audit against OptionalAnimationAsset peak limb speed. */
+		float PeakAnimatedLimbSpeedCmPerSec = 0.0f;
+		float EstimatedLowFpsTravelPerSubstepCm = 0.0f;
 
 		TArray<FClothSolverOffender> TopOffenders;
 		FString DiagnosticStripPngPath;

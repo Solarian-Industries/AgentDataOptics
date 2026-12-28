@@ -1,0 +1,1467 @@
+// Copyright 2026 Solarian Industries LLC. All Rights Reserved.
+// Pure-C++ Consecutive Rendered-Frame Cloth Temporal Jitter, Shading-Normal Flicker &
+// CPU-Solver vs. GPU-Deformer Attribution Optics Lens (ZERO UHT macros).
+
+#include "ADO/ADO_ClothTemporalJitterOptics.h"
+
+#if ADO_WITH_CLOTH_TEMPORAL_JITTER
+
+#include "ADO/ADO_OpticsShared.h"
+#include "ADO/ADO_PngStrip.h"
+#include "ADO/ADO_RhiGuards.h"
+
+#include "Animation/AnimInstance.h"
+#include "Animation/AnimMontage.h"
+#include "Animation/AnimSequenceBase.h"
+#include "Animation/AnimSingleNodeInstance.h"
+#include "ClothingSystemRuntimeTypes.h"
+#include "Components/PrimitiveComponent.h"
+#include "Components/SkeletalMeshComponent.h"
+#include "Components/SkinnedMeshComponent.h"
+#include "Dom/JsonObject.h"
+#include "Engine/SkeletalMesh.h"
+#include "Engine/SkinnedAsset.h"
+#include "Engine/World.h"
+#include "HAL/FileManager.h"
+#include "HAL/IConsoleManager.h"
+#include "Misc/App.h"
+#include "Misc/Paths.h"
+#include "Misc/ScopeExit.h"
+#include "PhysicsEngine/PhysicsAsset.h"
+#include "RenderingThread.h"
+#include "RHI.h"
+#include "SceneInterface.h"
+#include "Serialization/JsonSerializer.h"
+#include "Serialization/JsonWriter.h"
+#include "UObject/UnrealType.h"
+
+namespace ADO_NS
+{
+	namespace ClothTemporalJitterInternal
+	{
+		static float PercentileSorted(const TArray<float>& Sorted, float Q)
+		{
+			if (Sorted.Num() == 0) return 0.0f;
+			const float Clamped = FMath::Clamp(Q, 0.0f, 1.0f);
+			const float Pos = Clamped * static_cast<float>(Sorted.Num() - 1);
+			const int32 Lo = FMath::Clamp(FMath::FloorToInt32(Pos), 0, Sorted.Num() - 1);
+			const int32 Hi = FMath::Clamp(Lo + 1, 0, Sorted.Num() - 1);
+			return FMath::Lerp(Sorted[Lo], Sorted[Hi], Pos - static_cast<float>(Lo));
+		}
+
+		struct FSequenceJitterStats
+		{
+			float GlobalRmsMm = 0.0f;
+			float GlobalP95Mm = 0.0f;
+			float GlobalPeakSnapMm = 0.0f;
+			float BustRmsMm = 0.0f;
+			float BustP95Mm = 0.0f;
+			float BustPeakSnapMm = 0.0f;
+			float BustSignFlipRate = 0.0f;
+			float BustNormalP95Deg = 0.0f;
+			float PeakNormalDeg = 0.0f;
+			TArray<float> PerVertRmsMm;
+			TArray<float> FrameBustSnapMm;
+		};
+
+		static void CallChaosBoolSetter(UObject* Obj, const TCHAR* FuncName, bool bVal)
+		{
+			if (!IsValid(Obj)) return;
+			if (UFunction* Fn = Obj->FindFunction(FName(FuncName)))
+			{
+				if (Fn->NumParms == 1 && Fn->ParmsSize >= sizeof(bool))
+				{
+					TArray<uint8> Parms;
+					Parms.SetNumZeroed(Fn->ParmsSize);
+					for (TFieldIterator<FProperty> It(Fn); It; ++It)
+					{
+						if (FBoolProperty* BP = CastField<FBoolProperty>(*It))
+						{
+							BP->SetPropertyValue_InContainer(Parms.GetData(), bVal);
+							break;
+						}
+					}
+					Obj->ProcessEvent(Fn, Parms.GetData());
+				}
+			}
+		}
+
+		static bool ReadChaosBoolProp(const UObject* Obj, const TCHAR* PropName, bool& OutVal)
+		{
+			if (!IsValid(Obj)) return false;
+			if (const FBoolProperty* BP = FindFProperty<FBoolProperty>(Obj->GetClass(), PropName))
+			{
+				OutVal = BP->GetPropertyValue_InContainer(Obj);
+				return true;
+			}
+			return false;
+		}
+
+		static FSequenceJitterStats ComputeSequenceJitter(
+			const TArray<TArray<FVector>>& Frames,
+			const TArray<TArray<FVector>>* OptionalNormals,
+			const TArray<FTransform>* OptionalRefTransforms,
+			const TBitArray<>* OptionalBustMask,
+			float MinJitterStepMm,
+			const TArray<double>* OptionalFrameTimesSec = nullptr,
+			const TBitArray<>* OptionalValidVertMask = nullptr,
+			const TBitArray<>* OptionalSkipCenterFrameMask = nullptr)
+		{
+			FSequenceJitterStats Stats;
+			const int32 NumFrames = Frames.Num();
+			if (NumFrames < 3) return Stats;
+			const int32 NumVerts = Frames[0].Num();
+			if (NumVerts == 0) return Stats;
+
+			Stats.PerVertRmsMm.Init(0.0f, NumVerts);
+			Stats.FrameBustSnapMm.Init(0.0f, NumFrames);
+
+			const bool bHasRefXf = (OptionalRefTransforms != nullptr && OptionalRefTransforms->Num() == NumFrames);
+			const bool bHasNormals = (OptionalNormals != nullptr && OptionalNormals->Num() == NumFrames);
+			const bool bHasBustMask = (OptionalBustMask != nullptr && OptionalBustMask->Num() == NumVerts);
+			const bool bHasTimes = (OptionalFrameTimesSec != nullptr && OptionalFrameTimesSec->Num() == NumFrames);
+			const bool bHasValidVertMask = (OptionalValidVertMask != nullptr && OptionalValidVertMask->Num() == NumVerts);
+			const bool bHasSkipFrameMask = (OptionalSkipCenterFrameMask != nullptr && OptionalSkipCenterFrameMask->Num() == NumFrames);
+
+			// Transform every frame into rigid-motion-invariant local space (tracking per-vertex validity so
+			// NaN / short frames are strictly skipped instead of teleporting to (0,0,0)!).
+			TArray<TArray<FVector>> LocalFrames;
+			TArray<TBitArray<>> LocalValid;
+			LocalFrames.SetNum(NumFrames);
+			LocalValid.SetNum(NumFrames);
+			for (int32 f = 0; f < NumFrames; ++f)
+			{
+				const int32 CurN = FMath::Min(NumVerts, Frames[f].Num());
+				LocalFrames[f].SetNumZeroed(NumVerts);
+				LocalValid[f].Init(false, NumVerts);
+				if (bHasRefXf)
+				{
+					const FTransform& RefXf = (*OptionalRefTransforms)[f];
+					for (int32 v = 0; v < CurN; ++v)
+					{
+						if (bHasValidVertMask && !(*OptionalValidVertMask)[v]) continue;
+						if (!Frames[f][v].ContainsNaN())
+						{
+							LocalFrames[f][v] = RefXf.InverseTransformPositionNoScale(Frames[f][v]);
+							LocalValid[f][v] = !LocalFrames[f][v].ContainsNaN();
+						}
+					}
+				}
+				else
+				{
+					FVector Centroid = FVector::ZeroVector;
+					int32 ValidCnt = 0;
+					for (int32 v = 0; v < CurN; ++v)
+					{
+						if (bHasValidVertMask && !(*OptionalValidVertMask)[v]) continue;
+						if (!Frames[f][v].ContainsNaN())
+						{
+							Centroid += Frames[f][v];
+							++ValidCnt;
+						}
+					}
+					if (ValidCnt > 0) Centroid /= static_cast<double>(ValidCnt);
+					for (int32 v = 0; v < CurN; ++v)
+					{
+						if (bHasValidVertMask && !(*OptionalValidVertMask)[v]) continue;
+						if (!Frames[f][v].ContainsNaN())
+						{
+							LocalFrames[f][v] = Frames[f][v] - Centroid;
+							LocalValid[f][v] = !LocalFrames[f][v].ContainsNaN();
+						}
+					}
+				}
+			}
+
+			TArray<float> AllVertRms;
+			TArray<float> BustVertRms;
+			TArray<float> BustNormalJittersDeg;
+			AllVertRms.Reserve(NumVerts);
+			BustVertRms.Reserve(NumVerts / 4 + 16);
+
+			double GlobalSumSq = 0.0;
+			int64 GlobalCount = 0;
+			double BustSumSq = 0.0;
+			int64 BustCount = 0;
+			int64 BustSignFlipHits = 0;
+			int64 BustSignFlipTrials = 0;
+			const double MinStepCm = static_cast<double>(FMath::Max(MinJitterStepMm, 0.05f)) * 0.1;
+
+			for (int32 v = 0; v < NumVerts; ++v)
+			{
+				if (bHasValidVertMask && !(*OptionalValidVertMask)[v]) continue;
+				const bool bInBust = bHasBustMask ? (*OptionalBustMask)[v] : true;
+				double VertSumSq = 0.0;
+				int32 VertSamples = 0;
+
+				for (int32 f = 1; f + 1 < NumFrames; ++f)
+				{
+					if (bHasSkipFrameMask && (*OptionalSkipCenterFrameMask)[f]) continue;
+					if (!LocalValid[f - 1][v] || !LocalValid[f][v] || !LocalValid[f + 1][v]) continue;
+					const FVector& PPrev = LocalFrames[f - 1][v];
+					const FVector& PCur = LocalFrames[f][v];
+					const FVector& PNext = LocalFrames[f + 1][v];
+					if (PPrev.ContainsNaN() || PCur.ContainsNaN() || PNext.ContainsNaN()) continue;
+
+					// Variable-dt-invariant linear-interpolation deviation:
+					// P_interp = (1 - Alpha) * P[f-1] + Alpha * P[f+1], where Alpha = (t[f] - t[f-1]) / (t[f+1] - t[f-1]).
+					// Evaluates to 0.000 mm for smooth constant-velocity motion EVEN across 1.75x PIE frame-time hitch spikes,
+					// exact S mm for a 1-frame snap impulse S, and exact 2*A mm peak-to-peak excursion for +/-A mm ping-pong jitter!
+					double Alpha = 0.5;
+					if (bHasTimes)
+					{
+						const double Dt1 = (*OptionalFrameTimesSec)[f] - (*OptionalFrameTimesSec)[f - 1];
+						const double Dt2 = (*OptionalFrameTimesSec)[f + 1] - (*OptionalFrameTimesSec)[f];
+						if (Dt1 > 1.0e-6 && Dt2 > 1.0e-6)
+						{
+							Alpha = FMath::Clamp(Dt1 / (Dt1 + Dt2), 0.05, 0.95);
+						}
+					}
+					const FVector V1 = PCur - PPrev;
+					const FVector V2 = PNext - PCur;
+					const FVector PInterp = FMath::Lerp(PPrev, PNext, Alpha);
+					const FVector DevVec = PCur - PInterp;
+					const float JitterMm = static_cast<float>(DevVec.Size() * 10.0);
+					if (!FMath::IsFinite(JitterMm)) continue;
+
+					VertSumSq += static_cast<double>(JitterMm) * static_cast<double>(JitterMm);
+					++VertSamples;
+					GlobalSumSq += static_cast<double>(JitterMm) * static_cast<double>(JitterMm);
+					++GlobalCount;
+					Stats.GlobalPeakSnapMm = FMath::Max(Stats.GlobalPeakSnapMm, JitterMm);
+
+					if (bInBust)
+					{
+						BustSumSq += static_cast<double>(JitterMm) * static_cast<double>(JitterMm);
+						++BustCount;
+						Stats.BustPeakSnapMm = FMath::Max(Stats.BustPeakSnapMm, JitterMm);
+						Stats.FrameBustSnapMm[f] = FMath::Max(Stats.FrameBustSnapMm[f], JitterMm);
+
+						const double L1 = V1.Size();
+						const double L2 = V2.Size();
+						if (L1 >= MinStepCm && L2 >= MinStepCm)
+						{
+							++BustSignFlipTrials;
+							if (FVector::DotProduct(V1, V2) < -0.35 * L1 * L2)
+							{
+								++BustSignFlipHits;
+							}
+						}
+					}
+
+					if (bHasNormals && (*OptionalNormals)[f - 1].IsValidIndex(v) &&
+						(*OptionalNormals)[f].IsValidIndex(v) && (*OptionalNormals)[f + 1].IsValidIndex(v))
+					{
+						FVector NPrev = (*OptionalNormals)[f - 1][v];
+						FVector NCur = (*OptionalNormals)[f][v];
+						FVector NNext = (*OptionalNormals)[f + 1][v];
+						if (bHasRefXf)
+						{
+							NPrev = (*OptionalRefTransforms)[f - 1].InverseTransformVectorNoScale(NPrev);
+							NCur = (*OptionalRefTransforms)[f].InverseTransformVectorNoScale(NCur);
+							NNext = (*OptionalRefTransforms)[f + 1].InverseTransformVectorNoScale(NNext);
+						}
+						NPrev = NPrev.GetSafeNormal();
+						NCur = NCur.GetSafeNormal();
+						NNext = NNext.GetSafeNormal();
+						if (!NPrev.IsNearlyZero() && !NCur.IsNearlyZero() && !NNext.IsNearlyZero())
+						{
+							// Compare NCur against time-weighted linear blend so smooth rotation scores ~0 deg even across variable-dt hitches!
+							const FVector MidN = FMath::Lerp(NPrev, NNext, Alpha).GetSafeNormal();
+							if (!MidN.IsNearlyZero())
+							{
+								const float FlickerDeg = static_cast<float>(FMath::RadiansToDegrees(
+									FMath::Acos(FMath::Clamp(FVector::DotProduct(NCur, MidN), -1.0, 1.0))));
+								if (FMath::IsFinite(FlickerDeg))
+								{
+									Stats.PeakNormalDeg = FMath::Max(Stats.PeakNormalDeg, FlickerDeg);
+									if (bInBust)
+									{
+										BustNormalJittersDeg.Add(FlickerDeg);
+									}
+								}
+							}
+						}
+					}
+				}
+
+				if (VertSamples > 0)
+				{
+					const float VRms = static_cast<float>(FMath::Sqrt(VertSumSq / static_cast<double>(VertSamples)));
+					Stats.PerVertRmsMm[v] = VRms;
+					AllVertRms.Add(VRms);
+					if (bInBust) BustVertRms.Add(VRms);
+				}
+			}
+
+			if (GlobalCount > 0)
+			{
+				Stats.GlobalRmsMm = static_cast<float>(FMath::Sqrt(GlobalSumSq / static_cast<double>(GlobalCount)));
+			}
+			if (BustCount > 0)
+			{
+				Stats.BustRmsMm = static_cast<float>(FMath::Sqrt(BustSumSq / static_cast<double>(BustCount)));
+			}
+			if (BustSignFlipTrials > 0)
+			{
+				Stats.BustSignFlipRate = static_cast<float>(static_cast<double>(BustSignFlipHits) / static_cast<double>(BustSignFlipTrials));
+			}
+			if (AllVertRms.Num() > 0)
+			{
+				AllVertRms.Sort();
+				Stats.GlobalP95Mm = PercentileSorted(AllVertRms, 0.95f);
+			}
+			if (BustVertRms.Num() > 0)
+			{
+				BustVertRms.Sort();
+				Stats.BustP95Mm = PercentileSorted(BustVertRms, 0.95f);
+			}
+			if (BustNormalJittersDeg.Num() > 0)
+			{
+				BustNormalJittersDeg.Sort();
+				Stats.BustNormalP95Deg = PercentileSorted(BustNormalJittersDeg, 0.95f);
+			}
+			return Stats;
+		}
+
+		static void PopulateReportJson(FClothTemporalJitterReport& Report)
+		{
+			TSharedRef<FJsonObject> Root = MakeShared<FJsonObject>();
+			Root->SetBoolField(TEXT("passed"), Report.bPassed);
+			Root->SetBoolField(TEXT("used_hardware_rhi"), Report.bUsedHardwareRhi);
+			Root->SetBoolField(TEXT("stepped_live_cloth_simulation"), Report.bSteppedLiveClothSimulation);
+			Root->SetBoolField(TEXT("read_post_deformer_gpu_vram"), Report.bReadPostDeformerGpuVram);
+			Root->SetStringField(TEXT("body_target"), Report.BodyTargetName);
+			Root->SetStringField(TEXT("garment_target"), Report.GarmentTargetName);
+			Root->SetStringField(TEXT("animation_name"), Report.AnimationName);
+			Root->SetStringField(TEXT("failure_code"), Report.FailureCode);
+			TArray<TSharedPtr<FJsonValue>> CodesArr;
+			for (const FString& C : Report.FailureCodes) CodesArr.Add(MakeShared<FJsonValueString>(C));
+			Root->SetArrayField(TEXT("failure_codes"), CodesArr);
+			Root->SetNumberField(TEXT("evaluated_frame_count"), Report.EvaluatedFrameCount);
+			Root->SetNumberField(TEXT("audited_vertex_count"), Report.AuditedVertexCount);
+			Root->SetNumberField(TEXT("bust_roi_vertex_count"), Report.BustRoiVertexCount);
+			Root->SetNumberField(TEXT("global_rms_jitter_mm"), Report.GlobalRmsJitterMm);
+			Root->SetNumberField(TEXT("global_p95_jitter_mm"), Report.GlobalP95JitterMm);
+			Root->SetNumberField(TEXT("global_peak_snap_mm"), Report.GlobalPeakSnapMm);
+			Root->SetNumberField(TEXT("bust_rms_jitter_mm"), Report.BustRmsJitterMm);
+			Root->SetNumberField(TEXT("bust_p95_jitter_mm"), Report.BustP95JitterMm);
+			Root->SetNumberField(TEXT("bust_peak_snap_mm"), Report.BustPeakSnapMm);
+			Root->SetNumberField(TEXT("bust_sign_flip_chatter_rate"), Report.BustSignFlipChatterRate);
+			Root->SetNumberField(TEXT("pre_deformer_bust_rms_jitter_mm"), Report.PreDeformerBustRmsJitterMm);
+			Root->SetNumberField(TEXT("pre_deformer_bust_peak_snap_mm"), Report.PreDeformerBustPeakSnapMm);
+			Root->SetNumberField(TEXT("post_deformer_bust_rms_jitter_mm"), Report.PostDeformerBustRmsJitterMm);
+			Root->SetNumberField(TEXT("post_deformer_bust_peak_snap_mm"), Report.PostDeformerBustPeakSnapMm);
+			Root->SetNumberField(TEXT("gpu_deformer_added_jitter_mm"), Report.GpuDeformerAddedJitterMm);
+			Root->SetStringField(TEXT("primary_jitter_source"), Report.PrimaryJitterSource);
+			Root->SetNumberField(TEXT("bust_normal_flicker_p95_deg"), Report.BustNormalFlickerP95Deg);
+			Root->SetNumberField(TEXT("peak_normal_flicker_deg"), Report.PeakNormalFlickerDeg);
+			Root->SetStringField(TEXT("worst_jitter_region"), Report.WorstJitterRegion);
+			Root->SetStringField(TEXT("diagnostic_strip_png_path"), Report.DiagnosticStripPngPath);
+
+			FString OutStr;
+			TSharedRef<TJsonWriter<>> Writer = TJsonWriterFactory<>::Create(&OutStr);
+			FJsonSerializer::Serialize(Root, Writer);
+			Report.SummaryJson = MoveTemp(OutStr);
+		}
+
+		static bool ComposeJitterStripPng(
+			const FString& OutputPath,
+			int32 PanelRes,
+			const FClothTemporalJitterReport& Report,
+			const TArray<FVector>& SamplePositions,
+			const TArray<float>& PerVertRmsMm,
+			const FIntrinsicCharacterFrame& Frame,
+			float MaxScaleMm)
+		{
+			const int32 Res = FMath::Clamp(PanelRes, 192, 768);
+			const int32 HeaderH = 30;
+			const int32 FooterH = 44;
+			const int32 CanvasW = Res * 4;
+			const int32 CanvasH = HeaderH + Res + FooterH;
+			TArray<FColor> Canvas;
+			Canvas.Init(FColor(16, 19, 25, 255), CanvasW * CanvasH);
+			for (int32 y = 0; y < HeaderH; ++y)
+				for (int32 x = 0; x < CanvasW; ++x)
+					Canvas[y * CanvasW + x] = FColor(26, 30, 38, 255);
+
+			FBox Bounds(ForceInit);
+			for (const FVector& P : SamplePositions)
+			{
+				if (!P.ContainsNaN()) Bounds += P;
+			}
+			const FVector Center = Bounds.IsValid ? Bounds.GetCenter() : Frame.Origin;
+			const double HalfSpan = Bounds.IsValid ? FMath::Max(Bounds.GetExtent().GetMax() * 1.15, 20.0) : 60.0;
+			const double PxPerCm = static_cast<double>(Res - 20) / (2.0 * HalfSpan);
+			const float SafeScaleMm = FMath::Max(MaxScaleMm, 1.5f);
+
+			auto PlotHeatmap = [&](int32 PanelIdx, bool bSideView)
+			{
+				const int32 X0 = PanelIdx * Res;
+				const int32 CX = X0 + Res / 2;
+				const int32 CY = HeaderH + Res / 2;
+				const FVector HAxis = bSideView ? Frame.FwdAxis : Frame.LeftAxis;
+				for (int32 v = 0; v < SamplePositions.Num(); ++v)
+				{
+					const FVector Rel = SamplePositions[v] - Center;
+					if (Rel.ContainsNaN()) continue;
+					const int32 PX = FMath::Clamp(CX + FMath::RoundToInt(FVector::DotProduct(Rel, HAxis) * PxPerCm), X0 + 3, X0 + Res - 4);
+					const int32 PY = FMath::Clamp(CY - FMath::RoundToInt(FVector::DotProduct(Rel, Frame.UpAxis) * PxPerCm), HeaderH + 3, HeaderH + Res - 4);
+					const float JMm = PerVertRmsMm.IsValidIndex(v) ? PerVertRmsMm[v] : 0.0f;
+					const float T = FMath::Clamp(JMm / SafeScaleMm, 0.0f, 1.0f);
+					FColor Col;
+					if (T < 0.5f)
+					{
+						const float U = T * 2.0f;
+						Col = FColor(
+							static_cast<uint8>(FMath::Lerp(50.0f, 250.0f, U)),
+							static_cast<uint8>(FMath::Lerp(145.0f, 225.0f, U)),
+							static_cast<uint8>(FMath::Lerp(240.0f, 75.0f, U)),
+							255);
+					}
+					else
+					{
+						const float U = (T - 0.5f) * 2.0f;
+						Col = FColor(
+							255,
+							static_cast<uint8>(FMath::Lerp(225.0f, 52.0f, U)),
+							static_cast<uint8>(FMath::Lerp(75.0f, 52.0f, U)),
+							255);
+					}
+					for (int32 dy = -1; dy <= 1; ++dy)
+						for (int32 dx = -1; dx <= 1; ++dx)
+							Canvas[(PY + dy) * CanvasW + (PX + dx)] = Col;
+				}
+			};
+			PlotHeatmap(0, false);
+			PlotHeatmap(1, true);
+
+			// Panel 3: CPU Pre-Deformer vs GPU Post-Deformer Attribution Bar Chart
+			{
+				const int32 X0 = Res * 2;
+				const int32 Margin = 24;
+				const int32 BarBaseY = HeaderH + Res - 36;
+				const int32 MaxBarH = FMath::Max(Res - 88, 32);
+				const float PeakBarVal = FMath::Max3(Report.PreDeformerBustRmsJitterMm, Report.PostDeformerBustRmsJitterMm, SafeScaleMm);
+				auto DrawBar = [&](int32 Bx0, int32 Bx1, float ValMm, const FColor& Col, const FString& Lbl)
+				{
+					const int32 H = FMath::Clamp(FMath::RoundToInt((ValMm / PeakBarVal) * static_cast<float>(MaxBarH)), 2, MaxBarH);
+					for (int32 y = BarBaseY - H; y <= BarBaseY; ++y)
+						for (int32 x = Bx0; x <= Bx1; ++x)
+							if (x >= X0 + 2 && x < X0 + Res - 2 && y >= HeaderH + 4 && y < HeaderH + Res - 4)
+								Canvas[y * CanvasW + x] = Col;
+					DrawBitmapText(Canvas, CanvasW, CanvasH, Lbl, Bx0, BarBaseY + 6, FColor(220, 228, 240, 255), 1);
+					DrawBitmapText(Canvas, CanvasW, CanvasH, FString::Printf(TEXT("%.2f"), ValMm), Bx0, FMath::Max(HeaderH + 8, BarBaseY - H - 14), Col, 1);
+				};
+				const int32 BarW = FMath::Max((Res - Margin * 4) / 3, 20);
+				DrawBar(X0 + Margin, X0 + Margin + BarW, Report.PreDeformerBustRmsJitterMm, FColor(88, 195, 255, 255), TEXT("CPU"));
+				DrawBar(X0 + Margin * 2 + BarW, X0 + Margin * 2 + BarW * 2, Report.PostDeformerBustRmsJitterMm, FColor(255, 115, 88, 255), TEXT("GPU"));
+				DrawBar(X0 + Margin * 3 + BarW * 2, X0 + Margin * 3 + BarW * 3, Report.GpuDeformerAddedJitterMm, FColor(255, 210, 80, 255), TEXT("DIFF"));
+				DrawBitmapText(Canvas, CanvasW, CanvasH, FString::Printf(TEXT("SRC: %s"), *Report.PrimaryJitterSource), X0 + 12, HeaderH + 10, FColor(240, 244, 250, 255), 1);
+			}
+
+			// Panel 4: Frame-by-Frame Bust Snap Waveform (Cyan = CPU pre-deformer, Orange/Red = GPU rendered)
+			{
+				const int32 X0 = Res * 3;
+				const int32 GX0 = X0 + 16;
+				const int32 GX1 = X0 + Res - 14;
+				const int32 GY0 = HeaderH + 22;
+				const int32 GY1 = HeaderH + Res - 22;
+				DrawRectOutline(Canvas, CanvasW, CanvasH, GX0, GY0, GX1, GY1, FColor(54, 62, 76, 255), 1);
+
+				float MaxWave = FMath::Max(SafeScaleMm, 2.0f);
+				for (float V : Report.FrameBustSnapTraceMm) MaxWave = FMath::Max(MaxWave, V);
+				for (float V : Report.FramePreDeformerBustSnapTraceMm) MaxWave = FMath::Max(MaxWave, V);
+
+				auto PlotTrace = [&](const TArray<float>& Trace, const FColor& Col)
+				{
+					if (Trace.Num() < 2) return;
+					for (int32 i = 0; i + 1 < Trace.Num(); ++i)
+					{
+						const int32 PX0 = GX0 + FMath::RoundToInt((static_cast<float>(i) / static_cast<float>(Trace.Num() - 1)) * static_cast<float>(GX1 - GX0));
+						const int32 PX1 = GX0 + FMath::RoundToInt((static_cast<float>(i + 1) / static_cast<float>(Trace.Num() - 1)) * static_cast<float>(GX1 - GX0));
+						const int32 PY0 = GY1 - FMath::RoundToInt(FMath::Clamp(Trace[i] / MaxWave, 0.0f, 1.0f) * static_cast<float>(GY1 - GY0));
+						const int32 PY1 = GY1 - FMath::RoundToInt(FMath::Clamp(Trace[i + 1] / MaxWave, 0.0f, 1.0f) * static_cast<float>(GY1 - GY0));
+						DrawLineSegment(Canvas, CanvasW, CanvasH, PX0, PY0, PX1, PY1, Col, 2);
+					}
+				};
+				PlotTrace(Report.FramePreDeformerBustSnapTraceMm, FColor(88, 195, 255, 255));
+				PlotTrace(Report.FrameBustSnapTraceMm, FColor(255, 110, 75, 255));
+				DrawBitmapText(Canvas, CanvasW, CanvasH, FString::Printf(TEXT("PEAK %.1fMM NFLICK %.1fDEG"), Report.BustPeakSnapMm, Report.BustNormalFlickerP95Deg), GX0 + 4, HeaderH + 6, FColor(225, 232, 242, 255), 1);
+			}
+
+			for (int32 p = 0; p < 4; ++p)
+			{
+				DrawRectOutline(Canvas, CanvasW, CanvasH, p * Res, HeaderH, (p + 1) * Res - 1, HeaderH + Res - 1, FColor(58, 66, 82, 255), 1);
+			}
+			DrawBitmapText(Canvas, CanvasW, CanvasH, TEXT("1: FRONT JITTER MAP"), 8, 8, FColor(240, 244, 250, 255), 1);
+			DrawBitmapText(Canvas, CanvasW, CanvasH, TEXT("2: SIDE JITTER MAP"), Res + 8, 8, FColor(240, 244, 250, 255), 1);
+			DrawBitmapText(Canvas, CanvasW, CanvasH, TEXT("3: CPU VS GPU ATTRIB"), Res * 2 + 8, 8, FColor(255, 215, 120, 255), 1);
+			DrawBitmapText(Canvas, CanvasW, CanvasH, TEXT("4: BUST SNAP WAVEFORM"), Res * 3 + 8, 8, FColor(120, 235, 255, 255), 1);
+
+			const FString Footer = FString::Printf(
+				TEXT("CLOTH JITTER %s (%s) | BUST_RMS=%.2fMM(PEAK=%.2fMM) CPU=%.2fMM GPU=%.2fMM | FLIP=%.0f%% | NFLICK_P95=%.1fDEG | SRC=%s"),
+				Report.bPassed ? TEXT("PASS") : TEXT("FAIL"),
+				*Report.FailureCode,
+				Report.BustRmsJitterMm,
+				Report.BustPeakSnapMm,
+				Report.PreDeformerBustRmsJitterMm,
+				Report.PostDeformerBustRmsJitterMm,
+				Report.BustSignFlipChatterRate * 100.0f,
+				Report.BustNormalFlickerP95Deg,
+				*Report.PrimaryJitterSource);
+			DrawBitmapText(Canvas, CanvasW, CanvasH, Footer, 10, HeaderH + Res + 14,
+				Report.bPassed ? FColor(84, 232, 136, 255) : FColor(255, 96, 96, 255), 1);
+
+			const FString FullPath = FPaths::ConvertRelativePathToFull(OutputPath);
+			IFileManager::Get().MakeDirectory(*FPaths::GetPath(FullPath), true);
+			return SaveColorBufferToPng(FullPath, CanvasW, CanvasH, Canvas);
+		}
+	}
+
+	FClothTemporalJitterReport EvaluateClothTemporalJitterFromFrames(
+		const TArray<TArray<FVector>>& RenderedFramePositions,
+		const TArray<TArray<FVector>>* OptionalRenderedFrameNormals,
+		const TArray<TArray<FVector>>* OptionalPreDeformerCpuPositions,
+		const TArray<FTransform>* OptionalFrameReferenceTransforms,
+		const TBitArray<>* OptionalBustRoiMask,
+		const FClothTemporalJitterConfig& Config,
+		const TArray<double>* OptionalFrameTimesSec)
+	{
+		FClothTemporalJitterReport Report;
+		if (RenderedFramePositions.Num() < 3 || RenderedFramePositions[0].Num() == 0)
+		{
+			Report.FailureCode = TEXT("JITTER_INVALID_INPUT");
+			Report.FailureCodes.Add(TEXT("JITTER_INVALID_INPUT"));
+			Report.SummaryLog = TEXT("[AgentDataOptics — ClothTemporalJitter] FAIL (JITTER_INVALID_INPUT): Requires >= 3 frames with >= 1 vertex.");
+			ClothTemporalJitterInternal::PopulateReportJson(Report);
+			return Report;
+		}
+
+		Report.EvaluatedFrameCount = RenderedFramePositions.Num();
+		Report.AuditedVertexCount = RenderedFramePositions[0].Num();
+		if (OptionalBustRoiMask && OptionalBustRoiMask->Num() == Report.AuditedVertexCount)
+		{
+			for (int32 v = 0; v < Report.AuditedVertexCount; ++v)
+			{
+				if ((*OptionalBustRoiMask)[v]) ++Report.BustRoiVertexCount;
+			}
+		}
+		else
+		{
+			Report.BustRoiVertexCount = Report.AuditedVertexCount;
+		}
+
+		const ClothTemporalJitterInternal::FSequenceJitterStats PostStats = ClothTemporalJitterInternal::ComputeSequenceJitter(
+			RenderedFramePositions,
+			OptionalRenderedFrameNormals,
+			OptionalFrameReferenceTransforms,
+			OptionalBustRoiMask,
+			Config.MinJitterStepMm,
+			OptionalFrameTimesSec);
+
+		Report.GlobalRmsJitterMm = PostStats.GlobalRmsMm;
+		Report.GlobalP95JitterMm = PostStats.GlobalP95Mm;
+		Report.GlobalPeakSnapMm = PostStats.GlobalPeakSnapMm;
+		Report.BustRmsJitterMm = PostStats.BustRmsMm;
+		Report.BustP95JitterMm = PostStats.BustP95Mm;
+		Report.BustPeakSnapMm = PostStats.BustPeakSnapMm;
+		Report.BustSignFlipChatterRate = PostStats.BustSignFlipRate;
+		Report.PostDeformerBustRmsJitterMm = PostStats.BustRmsMm;
+		Report.PostDeformerBustPeakSnapMm = PostStats.BustPeakSnapMm;
+		Report.BustNormalFlickerP95Deg = PostStats.BustNormalP95Deg;
+		Report.PeakNormalFlickerDeg = PostStats.PeakNormalDeg;
+		Report.FrameBustSnapTraceMm = PostStats.FrameBustSnapMm;
+
+		bool bHasPreCpu = false;
+		float PreGlobalRmsMm = 0.0f;
+		float PreGlobalPeakMm = 0.0f;
+		if (OptionalPreDeformerCpuPositions && OptionalPreDeformerCpuPositions->Num() == RenderedFramePositions.Num() &&
+			(*OptionalPreDeformerCpuPositions)[0].Num() > 0)
+		{
+			const TBitArray<>* CpuMask = (OptionalBustRoiMask && OptionalBustRoiMask->Num() == (*OptionalPreDeformerCpuPositions)[0].Num())
+				? OptionalBustRoiMask
+				: nullptr;
+			const ClothTemporalJitterInternal::FSequenceJitterStats PreStats = ClothTemporalJitterInternal::ComputeSequenceJitter(
+				*OptionalPreDeformerCpuPositions,
+				nullptr,
+				OptionalFrameReferenceTransforms,
+				CpuMask,
+				Config.MinJitterStepMm,
+				OptionalFrameTimesSec);
+			Report.PreDeformerBustRmsJitterMm = PreStats.BustRmsMm;
+			Report.PreDeformerBustPeakSnapMm = PreStats.BustPeakSnapMm;
+			PreGlobalRmsMm = PreStats.GlobalRmsMm;
+			PreGlobalPeakMm = PreStats.GlobalPeakSnapMm;
+			Report.FramePreDeformerBustSnapTraceMm = PreStats.FrameBustSnapMm;
+			Report.GpuDeformerAddedJitterMm = FMath::Max(0.0f, Report.PostDeformerBustRmsJitterMm - Report.PreDeformerBustRmsJitterMm);
+			bHasPreCpu = true;
+		}
+
+		const bool bBustRmsFail = (Config.MaxAllowedBustRmsJitterMm > 0.0f && Report.BustRmsJitterMm > Config.MaxAllowedBustRmsJitterMm);
+		const bool bGlobalRmsFail = (Config.MaxAllowedBustRmsJitterMm > 0.0f && Report.GlobalRmsJitterMm > Config.MaxAllowedBustRmsJitterMm * 2.0f);
+		const bool bGlobalPeakFail = (Config.MaxAllowedPeakFrameSnapMm > 0.0f &&
+			Report.GlobalPeakSnapMm > Config.MaxAllowedPeakFrameSnapMm * 2.0f &&
+			(Config.MaxAllowedBustRmsJitterMm <= 0.0f || Report.GlobalP95JitterMm > Config.MaxAllowedBustRmsJitterMm * 1.5f));
+		const bool bPeakSnapFail = (Config.MaxAllowedPeakFrameSnapMm > 0.0f &&
+			(Report.BustPeakSnapMm > Config.MaxAllowedPeakFrameSnapMm || bGlobalPeakFail));
+		const bool bNormalFlickerFail = (Config.MaxAllowedNormalFlickerP95Deg > 0.0f && Report.BustNormalFlickerP95Deg > Config.MaxAllowedNormalFlickerP95Deg);
+
+		const bool bAnyPositionalJitter = (bBustRmsFail || bGlobalRmsFail || bPeakSnapFail);
+		if (bAnyPositionalJitter)
+		{
+			if (!bHasPreCpu)
+			{
+				Report.PrimaryJitterSource = TEXT("Unknown");
+				Report.FailureCodes.AddUnique(TEXT("CLOTH_UNATTRIBUTED_TEMPORAL_JITTER"));
+			}
+			else
+			{
+				const bool bCpuBustJitters =
+					(Config.MaxAllowedBustRmsJitterMm > 0.0f && Report.PreDeformerBustRmsJitterMm > Config.MaxAllowedBustRmsJitterMm) ||
+					(Config.MaxAllowedPeakFrameSnapMm > 0.0f && Report.PreDeformerBustPeakSnapMm > Config.MaxAllowedPeakFrameSnapMm);
+				const bool bCpuGlobalJitters =
+					(Config.MaxAllowedBustRmsJitterMm > 0.0f && PreGlobalRmsMm > Config.MaxAllowedBustRmsJitterMm * 2.0f) ||
+					(Config.MaxAllowedPeakFrameSnapMm > 0.0f && PreGlobalPeakMm > Config.MaxAllowedPeakFrameSnapMm * 2.0f);
+				const bool bCpuItselfJitters = bCpuBustJitters || bCpuGlobalJitters;
+
+				const float GlobalGpuAddedRmsMm = FMath::Max(0.0f, Report.GlobalRmsJitterMm - PreGlobalRmsMm);
+				const float GlobalGpuAddedPeakMm = FMath::Max(0.0f, Report.GlobalPeakSnapMm - PreGlobalPeakMm);
+				const float RmsDeltaThresh = FMath::Max(0.45f, Config.MaxAllowedBustRmsJitterMm * 0.35f);
+				const float PeakDeltaThresh = FMath::Max(1.2f, Config.MaxAllowedPeakFrameSnapMm * 0.35f);
+				const bool bGpuAddedMajorJitter =
+					(Report.GpuDeformerAddedJitterMm >= RmsDeltaThresh) ||
+					((Report.PostDeformerBustPeakSnapMm - Report.PreDeformerBustPeakSnapMm) >= PeakDeltaThresh) ||
+					(GlobalGpuAddedRmsMm >= RmsDeltaThresh * 1.5f) ||
+					(GlobalGpuAddedPeakMm >= PeakDeltaThresh * 1.5f);
+
+				if (bGpuAddedMajorJitter && !bCpuItselfJitters)
+				{
+					Report.PrimaryJitterSource = TEXT("GpuDeformer");
+					Report.FailureCodes.AddUnique(TEXT("CLOTH_GPU_DEFORMER_TEMPORAL_JITTER"));
+				}
+				else if (bGpuAddedMajorJitter && bCpuItselfJitters)
+				{
+					Report.PrimaryJitterSource = TEXT("BothCpuAndGpu");
+					Report.FailureCodes.AddUnique(TEXT("CLOTH_GPU_DEFORMER_TEMPORAL_JITTER"));
+					Report.FailureCodes.AddUnique(TEXT("CLOTH_CPU_SOLVER_TEMPORAL_JITTER"));
+				}
+				else
+				{
+					Report.PrimaryJitterSource = TEXT("CpuClothSolver");
+					Report.FailureCodes.AddUnique(TEXT("CLOTH_CPU_SOLVER_TEMPORAL_JITTER"));
+				}
+			}
+		}
+
+		if (bNormalFlickerFail)
+		{
+			if (Report.PrimaryJitterSource == TEXT("None"))
+			{
+				Report.PrimaryJitterSource = TEXT("ShadingNormals");
+			}
+			Report.FailureCodes.AddUnique(TEXT("CLOTH_SHADING_NORMAL_FLICKER_JITTER"));
+		}
+
+		Report.WorstJitterRegion = (Report.BustRmsJitterMm >= Report.GlobalRmsJitterMm * 0.85f && Report.BustRoiVertexCount > 0)
+			? TEXT("Bust")
+			: TEXT("Garment");
+
+		Report.bPassed = (Report.FailureCodes.Num() == 0);
+		Report.FailureCode = Report.bPassed ? TEXT("NONE") : Report.FailureCodes[0];
+
+		if (!Config.OptionalDiagnosticStripPngPath.IsEmpty() && RenderedFramePositions.Num() > 0)
+		{
+			FIntrinsicCharacterFrame IdentityFrame;
+			if (ClothTemporalJitterInternal::ComposeJitterStripPng(
+				Config.OptionalDiagnosticStripPngPath,
+				Config.StripResolution,
+				Report,
+				RenderedFramePositions.Last(),
+				PostStats.PerVertRmsMm,
+				IdentityFrame,
+				FMath::Max(Config.MaxAllowedBustRmsJitterMm * 1.5f, 2.0f)))
+			{
+				Report.DiagnosticStripPngPath = FPaths::ConvertRelativePathToFull(Config.OptionalDiagnosticStripPngPath);
+			}
+		}
+
+		Report.SummaryLog = FString::Printf(
+			TEXT("[AgentDataOptics — ClothTemporalJitter] %s (%s) Frames=%d Verts=%d(Bust=%d) RHI=%s GpuVram=%d | BustRMS=%.2fmm(P95=%.2fmm,Peak=%.2fmm,Flip=%.0f%%) | CpuRMS=%.2fmm GpuAdded=%.2fmm | NormFlickerP95=%.1fdeg(Peak=%.1fdeg) | Source=%s"),
+			Report.bPassed ? TEXT("PASS") : TEXT("FAIL"),
+			*Report.FailureCode,
+			Report.EvaluatedFrameCount,
+			Report.AuditedVertexCount,
+			Report.BustRoiVertexCount,
+			Report.bUsedHardwareRhi ? TEXT("GPU") : TEXT("CPU"),
+			Report.bReadPostDeformerGpuVram ? 1 : 0,
+			Report.BustRmsJitterMm,
+			Report.BustP95JitterMm,
+			Report.BustPeakSnapMm,
+			Report.BustSignFlipChatterRate * 100.0f,
+			Report.PreDeformerBustRmsJitterMm,
+			Report.GpuDeformerAddedJitterMm,
+			Report.BustNormalFlickerP95Deg,
+			Report.PeakNormalFlickerDeg,
+			*Report.PrimaryJitterSource);
+
+		ClothTemporalJitterInternal::PopulateReportJson(Report);
+		return Report;
+	}
+
+	FClothTemporalJitterReport RunClothTemporalJitterOptics(
+		UObject* BodyMeshOrComponent,
+		UObject* GarmentMeshOrComponent,
+		UAnimSequenceBase* OptionalAnimationAsset,
+		const FClothTemporalJitterConfig& Config)
+	{
+		FClothTemporalJitterReport Report;
+		auto FailWith = [&](const TCHAR* Code, const FString& Msg) -> FClothTemporalJitterReport
+		{
+			Report.bPassed = false;
+			Report.FailureCode = Code;
+			Report.FailureCodes.AddUnique(Code);
+			Report.SummaryLog = FString::Printf(TEXT("[AgentDataOptics — ClothTemporalJitter] FAIL (%s): %s"), Code, *Msg);
+			ClothTemporalJitterInternal::PopulateReportJson(Report);
+			return Report;
+		};
+
+		USkinnedMeshComponent* BodySkinned = Cast<USkinnedMeshComponent>(BodyMeshOrComponent);
+		USkeletalMeshComponent* BodySkel = Cast<USkeletalMeshComponent>(BodyMeshOrComponent);
+		if (!BodySkel && BodySkinned && BodySkinned->LeaderPoseComponent.IsValid())
+		{
+			BodySkel = Cast<USkeletalMeshComponent>(BodySkinned->LeaderPoseComponent.Get());
+		}
+		USkinnedMeshComponent* GarmentSkinned = Cast<USkinnedMeshComponent>(GarmentMeshOrComponent);
+		USkeletalMeshComponent* GarmentSkel = Cast<USkeletalMeshComponent>(GarmentMeshOrComponent);
+
+		if (!IsValid(BodySkinned) || !IsValid(GarmentSkinned) ||
+			BodySkinned->IsTemplate() || GarmentSkinned->IsTemplate() ||
+			!BodySkinned->IsRegistered() || !GarmentSkinned->IsRegistered())
+		{
+			return FailWith(TEXT("JITTER_INVALID_INPUT"), TEXT("Body and Garment must be live registered USkinnedMeshComponents."));
+		}
+
+		if (OptionalAnimationAsset != nullptr)
+		{
+			if (!IsValid(OptionalAnimationAsset) || OptionalAnimationAsset->IsA<UAnimMontage>() ||
+				OptionalAnimationAsset->IsValidAdditive() || OptionalAnimationAsset->GetPlayLength() <= 0.01f)
+			{
+				return FailWith(TEXT("JITTER_INVALID_INPUT"), TEXT("OptionalAnimationAsset must be a valid non-additive UAnimSequenceBase with PlayLength > 0.01s."));
+			}
+		}
+
+		UWorld* LiveWorld = GarmentSkinned->GetWorld() ? GarmentSkinned->GetWorld() : BodySkinned->GetWorld();
+		if (!IsValid(LiveWorld))
+		{
+			return FailWith(TEXT("JITTER_INVALID_INPUT"), TEXT("Components are not attached to a valid UWorld."));
+		}
+
+		Report.BodyTargetName = BodySkinned->GetName();
+		Report.GarmentTargetName = GarmentSkinned->GetName();
+		Report.AnimationName = OptionalAnimationAsset ? OptionalAnimationAsset->GetName() : TEXT("LivePose");
+
+		const bool bHasAnim = (OptionalAnimationAsset != nullptr && IsValid(BodySkel));
+		const bool bGarmentIsSeparateSkel = (IsValid(GarmentSkel) && GarmentSkel != BodySkel);
+		const bool bScrubGarmentDirect = bHasAnim && bGarmentIsSeparateSkel && !GarmentSkel->LeaderPoseComponent.IsValid() &&
+			!(GarmentSkel->GetAnimationMode() == EAnimationMode::AnimationBlueprint && GarmentSkel->GetAnimInstance() != nullptr);
+
+		// Snapshot animation, ForcedLOD & UChaosClothComponent SimulateInEditor states so everything restores cleanly!
+		const IConsoleVariable* GlobalForceLodVar = IConsoleManager::Get().FindConsoleVariable(TEXT("r.SkeletalMeshForceLOD"));
+		const bool bGlobalForceLodActive = (GlobalForceLodVar != nullptr && GlobalForceLodVar->GetInt() >= 0);
+		const int32 PrevBodyForcedLod = BodySkinned->GetForcedLOD();
+		const int32 PrevGarmForcedLod = GarmentSkinned->GetForcedLOD();
+		const int32 TargetForcedLod = FMath::Max(0, Config.ActiveLOD) + 1;
+		if (!bGlobalForceLodActive)
+		{
+			BodySkinned->SetForcedLOD(TargetForcedLod);
+			if (GarmentSkinned != BodySkinned) GarmentSkinned->SetForcedLOD(TargetForcedLod);
+		}
+		// Sync PredictedLODLevel immediately so SendRenderDynamicData_Concurrent (GPU SkinCache) and
+		// ExtractActualWorldGeometryForPrimitive (CPU baseline) evaluate the exact same LOD (SkinnedMeshComponent.cpp:1577-1595).
+		if (USkinnedMeshComponent* BodyLeader = Cast<USkinnedMeshComponent>(BodySkinned->LeaderPoseComponent.Get()); IsValid(BodyLeader))
+		{
+			BodyLeader->UpdateLODStatus();
+		}
+		BodySkinned->UpdateLODStatus();
+		if (GarmentSkinned != BodySkinned)
+		{
+			if (USkinnedMeshComponent* ThirdLeader = Cast<USkinnedMeshComponent>(GarmentSkinned->LeaderPoseComponent.Get());
+				IsValid(ThirdLeader) && ThirdLeader != BodySkinned)
+			{
+				ThirdLeader->UpdateLODStatus();
+			}
+			GarmentSkinned->UpdateLODStatus();
+		}
+
+		bool bChangedChaosSimInEditor = false;
+		if (!LiveWorld->IsGameWorld() && IsChaosClothComponent(GarmentSkinned))
+		{
+			bool bPrevSimInEditor = false;
+			if (ClothTemporalJitterInternal::ReadChaosBoolProp(GarmentSkinned, TEXT("bSimulateInEditor"), bPrevSimInEditor) && !bPrevSimInEditor)
+			{
+				ClothTemporalJitterInternal::CallChaosBoolSetter(GarmentSkinned, TEXT("SetSimulateInEditor"), true);
+				bChangedChaosSimInEditor = true;
+			}
+		}
+
+		struct FAnimCompSnapshot
+		{
+			EAnimationMode::Type Mode = EAnimationMode::AnimationBlueprint;
+			FSingleAnimationPlayData Data;
+			bool bHadSNI = false;
+			TWeakObjectPtr<UAnimationAsset> Asset;
+			float Time = 0.0f;
+			float Rate = 1.0f;
+			bool bPlay = false;
+			bool bLoop = false;
+		};
+		auto SaveAnimSnap = [](USkeletalMeshComponent* C) -> FAnimCompSnapshot
+		{
+			FAnimCompSnapshot S;
+			if (!IsValid(C)) return S;
+			S.Mode = C->GetAnimationMode();
+			S.Data = C->AnimationData;
+			if (UAnimSingleNodeInstance* SNI = (S.Mode == EAnimationMode::AnimationSingleNode) ? C->GetSingleNodeInstance() : nullptr)
+			{
+				S.bHadSNI = true;
+				S.Asset = SNI->GetCurrentAsset();
+				S.Time = SNI->GetCurrentTime();
+				S.bPlay = SNI->IsPlaying();
+				S.bLoop = SNI->IsLooping();
+				S.Rate = SNI->GetPlayRate();
+			}
+			return S;
+		};
+		const FAnimCompSnapshot PrevBodySnap = bHasAnim ? SaveAnimSnap(BodySkel) : FAnimCompSnapshot();
+		const FAnimCompSnapshot PrevGarmSnap = bScrubGarmentDirect ? SaveAnimSnap(GarmentSkel) : FAnimCompSnapshot();
+
+		FSkeletalAuditGuardOptions BodyGuardOpts;
+		BodyGuardOpts.bEnableEditorAnimation = true;
+		BodyGuardOpts.bEnableEditorCloth = (BodySkel == GarmentSkel);
+		BodyGuardOpts.bForceEnableAnimation = bHasAnim || (IsValid(BodySkel) && (BodySkel->GetPostProcessInstance() != nullptr || BodySkel->GetAnimInstance() != nullptr));
+		BodyGuardOpts.bCreateTempClothActorsIfNeeded = (BodySkel == GarmentSkel);
+		BodyGuardOpts.bRecreateClothOnRestore = Config.bRestoreStateOnExit && (BodySkel == GarmentSkel);
+		FScopedSkeletalAuditGuard BodyGuard;
+		if (IsValid(BodySkel)) BodyGuard.Attach(BodySkel, BodyGuardOpts);
+
+		FSkeletalAuditGuardOptions GarmGuardOpts;
+		GarmGuardOpts.bEnableEditorAnimation = true;
+		GarmGuardOpts.bEnableEditorCloth = true;
+		GarmGuardOpts.bForceEnableAnimation = bScrubGarmentDirect || (IsValid(GarmentSkel) && (GarmentSkel->GetAnimInstance() != nullptr || GarmentSkel->GetPostProcessInstance() != nullptr));
+		GarmGuardOpts.bCreateTempClothActorsIfNeeded = true;
+		GarmGuardOpts.bRecreateClothOnRestore = Config.bRestoreStateOnExit;
+		FScopedSkeletalAuditGuard GarmGuard;
+		if (bGarmentIsSeparateSkel) GarmGuard.Attach(GarmentSkel, GarmGuardOpts);
+
+		FScopedIntCVarOverrides ScopedClothSync(/*bInFlushBeforeAndAfter=*/false);
+		if (!Config.bPreserveTimeStepSmoothing)
+		{
+			ScopedClothSync.OverrideInt(TEXT("p.ChaosCloth.UseTimeStepSmoothing"), 0);
+		}
+		ScopedClothSync.OverrideInt(TEXT("p.ClothPhysics.WaitForParallelClothTask"), 0);
+
+		TWeakObjectPtr<USkeletalMeshComponent> WeakBodySkel(BodySkel);
+		TWeakObjectPtr<USkinnedMeshComponent> WeakBodySkinned(BodySkinned);
+		TWeakObjectPtr<USkeletalMeshComponent> WeakGarmSkel(GarmentSkel);
+		TWeakObjectPtr<USkinnedMeshComponent> WeakGarmSkinned(GarmentSkinned);
+		TWeakObjectPtr<UWorld> WeakWorld(LiveWorld);
+
+		ON_SCOPE_EXIT
+		{
+			if (USkeletalMeshComponent* G = WeakGarmSkel.Get(); IsValid(G))
+			{
+				G->WaitForExistingParallelClothSimulation_GameThread();
+			}
+			if (USkeletalMeshComponent* B = WeakBodySkel.Get(); IsValid(B))
+			{
+				B->WaitForExistingParallelClothSimulation_GameThread();
+			}
+			if (bChangedChaosSimInEditor)
+			{
+				if (USkinnedMeshComponent* GChaos = WeakGarmSkinned.Get(); IsValid(GChaos))
+				{
+					ClothTemporalJitterInternal::CallChaosBoolSetter(GChaos, TEXT("SetSimulateInEditor"), false);
+				}
+			}
+			auto RestoreAnimSnap = [](USkeletalMeshComponent* C, const FAnimCompSnapshot& S)
+			{
+				if (!IsValid(C)) return;
+				if (S.Mode == EAnimationMode::AnimationSingleNode)
+				{
+					C->SetAnimationMode(EAnimationMode::AnimationSingleNode);
+					C->AnimationData = S.Data;
+					C->SetAnimation(S.bHadSNI ? S.Asset.Get() : S.Data.AnimToPlay.Get());
+					C->SetPlayRate(S.Rate);
+					C->SetPosition(S.Time, false);
+					if (S.bPlay) C->Play(S.bLoop);
+					else C->Stop();
+				}
+				else
+				{
+					C->AnimationData = S.Data;
+					C->SetAnimationMode(S.Mode);
+				}
+				C->TickAnimation(0.0f, false);
+				C->RefreshBoneTransforms(nullptr);
+				FinalizeBoneTransformsAndRefreshFollowers(C, /*bMarkRenderDirty=*/true);
+			};
+			if (Config.bRestoreStateOnExit)
+			{
+				if (bHasAnim) RestoreAnimSnap(WeakBodySkel.Get(), PrevBodySnap);
+				if (bScrubGarmentDirect) RestoreAnimSnap(WeakGarmSkel.Get(), PrevGarmSnap);
+			}
+			USkinnedMeshComponent* BSk = WeakBodySkinned.Get();
+			USkinnedMeshComponent* GSk = WeakGarmSkinned.Get();
+			if (!bGlobalForceLodActive)
+			{
+				if (IsValid(BSk)) BSk->SetForcedLOD(PrevBodyForcedLod);
+				if (IsValid(GSk) && GSk != BSk) GSk->SetForcedLOD(PrevGarmForcedLod);
+			}
+			if (IsValid(BSk))
+			{
+				if (USkinnedMeshComponent* BodyLeader = Cast<USkinnedMeshComponent>(BSk->LeaderPoseComponent.Get()); IsValid(BodyLeader))
+				{
+					BodyLeader->UpdateLODStatus();
+				}
+				BSk->UpdateLODStatus();
+			}
+			if (IsValid(GSk) && GSk != BSk)
+			{
+				if (USkinnedMeshComponent* ThirdLeader = Cast<USkinnedMeshComponent>(GSk->LeaderPoseComponent.Get());
+					IsValid(ThirdLeader) && ThirdLeader != BSk)
+				{
+					ThirdLeader->UpdateLODStatus();
+				}
+				GSk->UpdateLODStatus();
+			}
+			if (UWorld* W = WeakWorld.Get(); IsValid(W))
+			{
+				W->SendAllEndOfFrameUpdates();
+			}
+		};
+
+		auto InitScrubSingleNode = [&](USkeletalMeshComponent* C)
+		{
+			if (!IsValid(C)) return;
+			C->SetAnimationMode(EAnimationMode::AnimationSingleNode);
+			if (C->GetSingleNodeInstance() == nullptr) C->InitAnim(true);
+			C->SetAnimation(OptionalAnimationAsset);
+			C->Stop();
+		};
+		if (bHasAnim) InitScrubSingleNode(BodySkel);
+		if (bScrubGarmentDirect) InitScrubSingleNode(GarmentSkel);
+
+		const float SafeFps = FMath::Clamp(Config.TargetFps, 15.0f, 240.0f);
+		const float BaseDt = 1.0f / SafeFps;
+		const int32 NumFrames = FMath::Clamp(Config.MeasuredFrameCount, 6, 120);
+		const float WarmupSec = FMath::Clamp(Config.WarmupSettleSec, 0.0f, 2.0f);
+		const float ClipLen = bHasAnim ? FMath::Max(OptionalAnimationAsset->GetPlayLength(), 0.02f) : 1.0f;
+
+		const bool bHardwareRhi = (!GUsingNullRHI && GDynamicRHI != nullptr && FApp::CanEverRender());
+		Report.bUsedHardwareRhi = bHardwareRhi;
+		FCaptureSession Session(LiveWorld, 256, /*bInEnableHardwareRhi=*/bHardwareRhi);
+		USkinnedMeshComponent* CompanionFace = FindCompanionFaceSkinnedComponent(BodySkinned);
+		TWeakObjectPtr<USkinnedMeshComponent> WeakFace(CompanionFace);
+
+		// Resolve torso reference bone (spine_04/spine_03/pelvis) so jitter metric is strictly torso-local!
+		int32 TorsoRefBoneIdx = INDEX_NONE;
+		if (IsValid(BodySkel) && BodySkel->GetSkeletalMeshAsset())
+		{
+			const FReferenceSkeleton& RefS = BodySkel->GetSkeletalMeshAsset()->GetRefSkeleton();
+			const TCHAR* CandBones[] = { TEXT("spine_04"), TEXT("spine_03"), TEXT("Spine2"), TEXT("spine_02"), TEXT("pelvis"), TEXT("Hips") };
+			for (const TCHAR* BN : CandBones)
+			{
+				TorsoRefBoneIdx = RefS.FindBoneIndex(FName(BN));
+				if (TorsoRefBoneIdx != INDEX_NONE) break;
+			}
+		}
+
+		auto StepFrame = [&](float AnimT, float StepDt)
+		{
+			USkeletalMeshComponent* B = WeakBodySkel.Get();
+			if (IsValid(B) && B->IsRegistered())
+			{
+				if (bHasAnim)
+				{
+					B->SetPosition(AnimT, false);
+				}
+				if (bHasAnim || B->GetPostProcessInstance() != nullptr || B->GetAnimInstance() != nullptr)
+				{
+					B->TickAnimation(StepDt, false);
+					if (!WeakBodySkel.IsValid()) return;
+					B->RefreshBoneTransforms(nullptr);
+					if (!WeakBodySkel.IsValid()) return;
+					B->RefreshFollowerComponents();
+					if (!WeakBodySkel.IsValid()) return;
+					B->UpdateComponentToWorld();
+					B->FinalizeBoneTransform();
+					if (!WeakBodySkel.IsValid()) return;
+				}
+				TickActorNonSkeletalHelperComponents(B->GetOwner(), StepDt);
+				B = WeakBodySkel.Get();
+				if (IsValid(B) && B->IsRegistered())
+				{
+					if (!B->bDisableClothSimulation && B->GetClothingSimulationInteractor() != nullptr)
+					{
+						B->TickClothing(StepDt, B->ClothTickFunction);
+						if (WeakBodySkel.IsValid())
+						{
+							B->WaitForExistingParallelClothSimulation_GameThread();
+						}
+						if (WeakBodySkel.Get() == WeakGarmSkel.Get()) Report.bSteppedLiveClothSimulation = true;
+					}
+					if (USkeletalMeshComponent* BDirty = WeakBodySkel.Get(); IsValid(BDirty))
+					{
+						BDirty->MarkRenderDynamicDataDirty();
+					}
+				}
+			}
+			if (USkeletalMeshComponent* G = WeakGarmSkel.Get(); IsValid(G) && G->IsRegistered() && G != WeakBodySkel.Get())
+			{
+				if (bScrubGarmentDirect)
+				{
+					G->SetPosition(AnimT, false);
+				}
+				if (bScrubGarmentDirect || G->GetAnimInstance() != nullptr || G->GetPostProcessInstance() != nullptr)
+				{
+					G->TickAnimation(StepDt, false);
+					if (!WeakGarmSkel.IsValid()) return;
+					G->RefreshBoneTransforms(nullptr);
+					if (!WeakGarmSkel.IsValid()) return;
+				}
+				G->UpdateComponentToWorld();
+				G->FinalizeBoneTransform();
+				G = WeakGarmSkel.Get();
+				if (IsValid(G) && G->IsRegistered())
+				{
+					if (!G->bDisableClothSimulation && G->GetClothingSimulationInteractor() != nullptr)
+					{
+						G->TickClothing(StepDt, G->ClothTickFunction);
+						if (WeakGarmSkel.IsValid())
+						{
+							G->WaitForExistingParallelClothSimulation_GameThread();
+						}
+						Report.bSteppedLiveClothSimulation = true;
+					}
+					if (USkeletalMeshComponent* GDirty = WeakGarmSkel.Get(); IsValid(GDirty))
+					{
+						GDirty->MarkRenderDynamicDataDirty();
+					}
+				}
+			}
+			else if (USkinnedMeshComponent* GChaos = WeakGarmSkinned.Get(); IsValid(GChaos) && IsChaosClothComponent(GChaos))
+			{
+				FScopedIntCVarOverrides LocalWait(/*bInFlushBeforeAndAfter=*/false);
+				LocalWait.OverrideInt(TEXT("p.ClothPhysics.WaitForParallelClothTask"), 1);
+				static_cast<UActorComponent*>(GChaos)->TickComponent(StepDt, LEVELTICK_All, &GChaos->PrimaryComponentTick);
+				if (USkinnedMeshComponent* GChaosAfter = WeakGarmSkinned.Get(); IsValid(GChaosAfter))
+				{
+					GChaosAfter->MarkRenderDynamicDataDirty();
+					Report.bSteppedLiveClothSimulation = true;
+				}
+			}
+		};
+
+		// Warmup settle
+		const int32 WarmSteps = FMath::RoundToInt32(WarmupSec * SafeFps);
+		for (int32 w = 0; w < WarmSteps; ++w)
+		{
+			StepFrame(0.0f, BaseDt);
+		}
+
+		// Record N consecutive rendered frames (dispatching Body+Face strictly BEFORE Garment each frame!)
+		TArray<TArray<FVector>> RenderedFrames;
+		TArray<TArray<FVector>> RenderedNormals;
+		TArray<TArray<FVector>> CpuFrames;
+		TArray<FTransform> RefTransforms;
+		TArray<double> FrameTimesSec;
+		TBitArray<> SkipDiscontinuityFrames;
+		TBitArray<> ValidSectionMask;
+		RenderedFrames.Reserve(NumFrames);
+		RenderedNormals.Reserve(NumFrames);
+		CpuFrames.Reserve(NumFrames);
+		RefTransforms.Reserve(NumFrames);
+		FrameTimesSec.Reserve(NumFrames);
+
+		FIntrinsicCharacterFrame CharFrame = DeriveIntrinsicCharacterFrame(BodySkinned, true);
+		TBitArray<> BustRoiMask;
+		bool bBuiltBustMask = false;
+		int32 ExpectedActiveLod = INDEX_NONE;
+		bool bExpectedRenderOrder = false;
+		bool bExpectedGpuVram = false;
+		bool bPendingLoopWrap = false;
+		float CurAnimT = 0.0f;
+		double ElapsedCaptureSec = 0.0;
+
+		for (int32 f = 0; f < NumFrames; ++f)
+		{
+			if (!WeakBodySkinned.IsValid() || !WeakGarmSkinned.IsValid()) break;
+
+			float ThisDt = BaseDt;
+			if (Config.bEnablePieHitchSpikes && f > 0 && (f % 10 == 0))
+			{
+				ThisDt = FMath::Clamp(BaseDt * 1.75f, BaseDt, 0.050f);
+			}
+			ElapsedCaptureSec += static_cast<double>(ThisDt);
+			const bool bWrappedLoop = bHasAnim && (CurAnimT + ThisDt >= ClipLen);
+			CurAnimT = bHasAnim ? FMath::Fmod(CurAnimT + ThisDt, ClipLen) : 0.0f;
+			StepFrame(CurAnimT, ThisDt);
+
+			if (!WeakBodySkinned.IsValid() || !WeakGarmSkinned.IsValid()) break;
+
+			// Advance engine/scene frame counter in unpaused live game/PIE worlds (in Editor worlds,
+			// PrepareFrameForComponents already increments GFrameCounter & Scene frame once per frame!).
+			if (UWorld* W = WeakWorld.Get(); IsValid(W))
+			{
+				if (W->IsGameWorld() && !W->IsPaused())
+				{
+					++GFrameCounter;
+					if (W->Scene) W->Scene->IncrementFrameNumber();
+				}
+				W->SendAllEndOfFrameUpdates();
+			}
+
+			// 0. Prepare SkinCache / follower / morph state ONCE BEFORE both CPU and GPU captures so
+			// EnsureComponentSkinCacheReady cannot mutate garment transforms between CpuG and GarmGpu!
+			{
+				TArray<UPrimitiveComponent*> PrepComps;
+				PrepComps.Add(WeakBodySkinned.Get());
+				if (WeakFace.IsValid() && WeakFace.Get() != WeakBodySkinned.Get() && WeakFace.Get() != WeakGarmSkinned.Get())
+				{
+					PrepComps.Add(WeakFace.Get());
+				}
+				if (WeakGarmSkinned.Get() != WeakBodySkinned.Get())
+				{
+					PrepComps.Add(WeakGarmSkinned.Get());
+				}
+				Session.PrepareFrameForComponents(PrepComps);
+			}
+			if (!WeakBodySkinned.IsValid() || !WeakGarmSkinned.IsValid()) break;
+
+			// 1. Pre-deformer CPU geometry at the exact prepared state (includes live Chaos Cloth without GPU MeshDeformer / SceneViewExtension)
+			FActualGpuMeshReadbackData CpuG;
+			const bool bGotCpu = WeakGarmSkinned.IsValid() &&
+				ExtractActualWorldGeometryForPrimitive(WeakGarmSkinned.Get(), CpuG) && CpuG.WorldPositions.Num() > 0;
+
+			// 2. Post-deformer live GPU FGPUSkinCache VRAM (Body + Face strictly BEFORE Garment!)
+			const FActualGpuMeshReadbackData* BodyGpu = nullptr;
+			const FActualGpuMeshReadbackData* GarmGpu = nullptr;
+			const bool bGotGpuRead = DispatchAndReadBodyBeforeGarmentGpuGeometry(
+				Session,
+				WeakBodySkinned.Get(),
+				WeakGarmSkinned.Get(),
+				WeakFace.Get(),
+				BodyGpu,
+				GarmGpu,
+				nullptr,
+				/*bPrepareSession=*/false) && GarmGpu != nullptr && GarmGpu->WorldPositions.Num() > 0;
+			// On Hardware RHI, require genuine post-deformer GPU VRAM for bGotGpu so a silent software fallback
+			// cannot masquerade as post-deformer GPU output or mix vertex layouts mid-sequence.
+			const bool bGotGpu = bGotGpuRead && (!bHardwareRhi || GarmGpu->bReadFromGpuVram);
+
+			if (!WeakBodySkinned.IsValid() || !WeakGarmSkinned.IsValid()) break;
+
+			// If cold frame 0 (or 0..1) on Hardware RHI fell back to CPU before GPU SkinCache warmed up,
+			// reset the < 3-frame CPU prefix as soon as genuine GPU VRAM arrives (provided >= 3 frames remain)!
+			if (bHardwareRhi && bBuiltBustMask && !bExpectedGpuVram && bGotGpu && GarmGpu->bReadFromGpuVram &&
+				RenderedFrames.Num() < 3 && (NumFrames - f) >= 3)
+			{
+				RenderedFrames.Reset();
+				RenderedNormals.Reset();
+				CpuFrames.Reset();
+				RefTransforms.Reset();
+				FrameTimesSec.Reset();
+				SkipDiscontinuityFrames.Reset();
+				ValidSectionMask.Empty();
+				BustRoiMask.Empty();
+				bBuiltBustMask = false;
+				ExpectedActiveLod = INDEX_NONE;
+				bExpectedRenderOrder = false;
+				bExpectedGpuVram = false;
+				bPendingLoopWrap = false;
+			}
+
+			// Once >= 3 CPU-fallback frames are latched on Hardware RHI, stay on CpuG instead of choosing
+			// GarmGpu only to reject it at the source-kind consistency gate.
+			const bool bUseGpuForFrame = bGotGpu && (!bHardwareRhi || !bBuiltBustMask || bExpectedGpuVram);
+			if (!bUseGpuForFrame && !bGotCpu)
+			{
+				bPendingLoopWrap |= bWrappedLoop;
+				continue;
+			}
+			const FActualGpuMeshReadbackData& ActiveG = bUseGpuForFrame ? *GarmGpu : CpuG;
+
+			// Build anterior bust/chest ROI mask & ValidSectionVertexMask on first captured frame
+			if (!bBuiltBustMask)
+			{
+				ExpectedActiveLod = ActiveG.ActiveLOD;
+				bExpectedRenderOrder = ActiveG.bVerticesInRenderOrder;
+				bExpectedGpuVram = ActiveG.bReadFromGpuVram;
+				if (ActiveG.ValidSectionVertexMask.Num() == ActiveG.WorldPositions.Num())
+				{
+					ValidSectionMask.Init(false, ActiveG.ValidSectionVertexMask.Num());
+					for (int32 vm = 0; vm < ActiveG.ValidSectionVertexMask.Num(); ++vm)
+					{
+						ValidSectionMask[vm] = ActiveG.ValidSectionVertexMask[vm];
+					}
+				}
+				CharFrame = DeriveIntrinsicCharacterFrame(WeakBodySkinned.Get(), true);
+				FBox BodyBox(ForceInit);
+				if (BodyGpu)
+				{
+					for (const FVector& P : BodyGpu->WorldPositions) if (!P.ContainsNaN()) BodyBox += P;
+				}
+				else
+				{
+					BodyBox = WeakBodySkinned->Bounds.GetBox();
+				}
+				double MinUp = DBL_MAX, MaxUp = -DBL_MAX;
+				if (BodyGpu && BodyGpu->WorldPositions.Num() > 0)
+				{
+					for (const FVector& P : BodyGpu->WorldPositions)
+					{
+						if (P.ContainsNaN()) continue;
+						const double U = FVector::DotProduct(P - CharFrame.Origin, CharFrame.UpAxis);
+						MinUp = FMath::Min(MinUp, U);
+						MaxUp = FMath::Max(MaxUp, U);
+					}
+				}
+				const double SpanUp = (MaxUp > MinUp) ? FMath::Max(MaxUp - MinUp, 20.0) : FMath::Max(BodyBox.GetSize().Z, 20.0);
+				if (MinUp >= 1.0e20)
+				{
+					MinUp = FVector::DotProduct(BodyBox.Min - CharFrame.Origin, CharFrame.UpAxis);
+					MaxUp = MinUp + SpanUp;
+				}
+				const double BustLoUp = MinUp + SpanUp * 0.56;
+				const double BustHiUp = MinUp + SpanUp * 0.80;
+				BustRoiMask.Init(false, ActiveG.WorldPositions.Num());
+				int32 BustHits = 0;
+				for (int32 v = 0; v < ActiveG.WorldPositions.Num(); ++v)
+				{
+					if (ActiveG.ValidSectionVertexMask.IsValidIndex(v) && !ActiveG.ValidSectionVertexMask[v]) continue;
+					const FVector Rel = ActiveG.WorldPositions[v] - CharFrame.Origin;
+					const double U = FVector::DotProduct(Rel, CharFrame.UpAxis);
+					const double F = FVector::DotProduct(Rel, CharFrame.FwdAxis);
+					const double LA = FMath::Abs(FVector::DotProduct(Rel, CharFrame.LeftAxis));
+					if (U >= BustLoUp && U <= BustHiUp && F > 0.5 && LA <= 18.0)
+					{
+						BustRoiMask[v] = true;
+						++BustHits;
+					}
+				}
+				if (BustHits < 4)
+				{
+					BustRoiMask.Init(true, ActiveG.WorldPositions.Num());
+				}
+				bBuiltBustMask = true;
+			}
+
+			// Enforce strict LOD, render-order, source-kind, and vertex-count consistency across consecutive frames
+			if (RenderedFrames.Num() > 0 &&
+				(ActiveG.WorldPositions.Num() != RenderedFrames[0].Num() ||
+				 ActiveG.ActiveLOD != ExpectedActiveLod ||
+				 ActiveG.bVerticesInRenderOrder != bExpectedRenderOrder ||
+				 ActiveG.bReadFromGpuVram != bExpectedGpuVram))
+			{
+				bPendingLoopWrap |= bWrappedLoop;
+				continue;
+			}
+
+			if (ActiveG.bReadFromGpuVram)
+			{
+				Report.bReadPostDeformerGpuVram = true;
+			}
+
+			FTransform FrameRefXf = WeakGarmSkinned->GetComponentTransform();
+			if (TorsoRefBoneIdx != INDEX_NONE && WeakBodySkel.IsValid())
+			{
+				FTransform BoneW;
+				if (TryGetValidBoneWorldTransform(WeakBodySkel.Get(), TorsoRefBoneIdx, BoneW, /*bAllowRefPoseFallback=*/true))
+				{
+					FrameRefXf = BoneW;
+				}
+			}
+
+			const bool bCommitLoopWrap = (bWrappedLoop || bPendingLoopWrap);
+			bPendingLoopWrap = false;
+
+			RenderedFrames.Add(ActiveG.WorldPositions);
+			RenderedNormals.Add(ActiveG.WorldNormals);
+			// Only pair pre-deformer CPU baseline when LOD, vertex-order, and vertex count match ActiveG identically!
+			if (bGotCpu &&
+				CpuG.ActiveLOD == ActiveG.ActiveLOD &&
+				CpuG.bVerticesInRenderOrder == ActiveG.bVerticesInRenderOrder &&
+				CpuG.WorldPositions.Num() == ActiveG.WorldPositions.Num())
+			{
+				CpuFrames.Add(CpuG.WorldPositions);
+			}
+			RefTransforms.Add(FrameRefXf);
+			FrameTimesSec.Add(ElapsedCaptureSec);
+			SkipDiscontinuityFrames.Add(bCommitLoopWrap);
+			// If this committed frame (or an intervening skipped frame) wrapped the animation clip,
+			// the 2nd difference centered on the previous committed frame also straddles the wrap seam!
+			if (bCommitLoopWrap && SkipDiscontinuityFrames.Num() >= 2)
+			{
+				SkipDiscontinuityFrames[SkipDiscontinuityFrames.Num() - 2] = true;
+			}
+		}
+
+		if (RenderedFrames.Num() < 3)
+		{
+			return FailWith(TEXT("JITTER_UNREADABLE_GEOMETRY"), TEXT("Captured < 3 valid consecutive geometry frames."));
+		}
+
+		const bool bHasValidNormals = (RenderedNormals.Num() == RenderedFrames.Num() && RenderedNormals[0].Num() == RenderedFrames[0].Num());
+		const bool bHasMatchedCpu = (CpuFrames.Num() == RenderedFrames.Num() && CpuFrames[0].Num() == RenderedFrames[0].Num());
+
+		// Zero out any disabled LOD section vertices from BustRoiMask and pass ValidSectionMask + SkipDiscontinuityFrames!
+		if (ValidSectionMask.Num() == BustRoiMask.Num())
+		{
+			for (int32 v = 0; v < BustRoiMask.Num(); ++v)
+			{
+				if (!ValidSectionMask[v]) BustRoiMask[v] = false;
+			}
+		}
+
+		// Pass empty png path to EvaluateClothTemporalJitterFromFrames so we compose the strip below using true CharFrame!
+		FClothTemporalJitterConfig EvalCfg = Config;
+		EvalCfg.OptionalDiagnosticStripPngPath.Reset();
+		const TBitArray<>* ValidMaskPtr = (ValidSectionMask.Num() == RenderedFrames[0].Num()) ? &ValidSectionMask : nullptr;
+		const TBitArray<>* SkipMaskPtr = (SkipDiscontinuityFrames.Num() == RenderedFrames.Num()) ? &SkipDiscontinuityFrames : nullptr;
+
+		// Evaluate directly with ValidSectionMask & loop-wrap discontinuity mask
+		FClothTemporalJitterReport OutReport = EvaluateClothTemporalJitterFromFrames(
+			RenderedFrames,
+			bHasValidNormals ? &RenderedNormals : nullptr,
+			bHasMatchedCpu ? &CpuFrames : nullptr,
+			&RefTransforms,
+			bBuiltBustMask ? &BustRoiMask : nullptr,
+			EvalCfg,
+			&FrameTimesSec);
+		if (ValidMaskPtr != nullptr || SkipMaskPtr != nullptr)
+		{
+			// Re-evaluate stats cleanly honoring ValidSectionMask & SkipDiscontinuityFrames when present
+			const ClothTemporalJitterInternal::FSequenceJitterStats FilteredPost = ClothTemporalJitterInternal::ComputeSequenceJitter(
+				RenderedFrames, bHasValidNormals ? &RenderedNormals : nullptr, &RefTransforms,
+				bBuiltBustMask ? &BustRoiMask : nullptr, Config.MinJitterStepMm, &FrameTimesSec, ValidMaskPtr, SkipMaskPtr);
+			OutReport.GlobalRmsJitterMm = FilteredPost.GlobalRmsMm;
+			OutReport.GlobalP95JitterMm = FilteredPost.GlobalP95Mm;
+			OutReport.GlobalPeakSnapMm = FilteredPost.GlobalPeakSnapMm;
+			OutReport.BustRmsJitterMm = FilteredPost.BustRmsMm;
+			OutReport.BustP95JitterMm = FilteredPost.BustP95Mm;
+			OutReport.BustPeakSnapMm = FilteredPost.BustPeakSnapMm;
+			OutReport.BustSignFlipChatterRate = FilteredPost.BustSignFlipRate;
+			OutReport.PostDeformerBustRmsJitterMm = FilteredPost.BustRmsMm;
+			OutReport.PostDeformerBustPeakSnapMm = FilteredPost.BustPeakSnapMm;
+			OutReport.BustNormalFlickerP95Deg = FilteredPost.BustNormalP95Deg;
+			OutReport.PeakNormalFlickerDeg = FilteredPost.PeakNormalDeg;
+			OutReport.FrameBustSnapTraceMm = FilteredPost.FrameBustSnapMm;
+			float FilteredPreGlobalRms = 0.0f, FilteredPreGlobalPeak = 0.0f;
+			if (bHasMatchedCpu)
+			{
+				const ClothTemporalJitterInternal::FSequenceJitterStats FilteredPre = ClothTemporalJitterInternal::ComputeSequenceJitter(
+					CpuFrames, nullptr, &RefTransforms,
+					bBuiltBustMask ? &BustRoiMask : nullptr, Config.MinJitterStepMm, &FrameTimesSec, ValidMaskPtr, SkipMaskPtr);
+				OutReport.PreDeformerBustRmsJitterMm = FilteredPre.BustRmsMm;
+				OutReport.PreDeformerBustPeakSnapMm = FilteredPre.BustPeakSnapMm;
+				FilteredPreGlobalRms = FilteredPre.GlobalRmsMm;
+				FilteredPreGlobalPeak = FilteredPre.GlobalPeakSnapMm;
+				OutReport.FramePreDeformerBustSnapTraceMm = FilteredPre.FrameBustSnapMm;
+				OutReport.GpuDeformerAddedJitterMm = FMath::Max(0.0f, OutReport.PostDeformerBustRmsJitterMm - OutReport.PreDeformerBustRmsJitterMm);
+			}
+			OutReport.FailureCodes.Reset();
+			OutReport.PrimaryJitterSource = TEXT("None");
+			const bool bBustRmsF = (Config.MaxAllowedBustRmsJitterMm > 0.0f && OutReport.BustRmsJitterMm > Config.MaxAllowedBustRmsJitterMm);
+			const bool bGlobalRmsF = (Config.MaxAllowedBustRmsJitterMm > 0.0f && OutReport.GlobalRmsJitterMm > Config.MaxAllowedBustRmsJitterMm * 2.0f);
+			const bool bGlobalPeakF = (Config.MaxAllowedPeakFrameSnapMm > 0.0f &&
+				OutReport.GlobalPeakSnapMm > Config.MaxAllowedPeakFrameSnapMm * 2.0f &&
+				(Config.MaxAllowedBustRmsJitterMm <= 0.0f || OutReport.GlobalP95JitterMm > Config.MaxAllowedBustRmsJitterMm * 1.5f));
+			const bool bPeakSnapF = (Config.MaxAllowedPeakFrameSnapMm > 0.0f && (OutReport.BustPeakSnapMm > Config.MaxAllowedPeakFrameSnapMm || bGlobalPeakF));
+			const bool bNormF = (Config.MaxAllowedNormalFlickerP95Deg > 0.0f && OutReport.BustNormalFlickerP95Deg > Config.MaxAllowedNormalFlickerP95Deg);
+			if (bBustRmsF || bGlobalRmsF || bPeakSnapF)
+			{
+				if (!bHasMatchedCpu)
+				{
+					OutReport.PrimaryJitterSource = TEXT("Unknown");
+					OutReport.FailureCodes.AddUnique(TEXT("CLOTH_UNATTRIBUTED_TEMPORAL_JITTER"));
+				}
+				else
+				{
+					const bool bCpuJ =
+						(Config.MaxAllowedBustRmsJitterMm > 0.0f && (OutReport.PreDeformerBustRmsJitterMm > Config.MaxAllowedBustRmsJitterMm || FilteredPreGlobalRms > Config.MaxAllowedBustRmsJitterMm * 2.0f)) ||
+						(Config.MaxAllowedPeakFrameSnapMm > 0.0f && (OutReport.PreDeformerBustPeakSnapMm > Config.MaxAllowedPeakFrameSnapMm || FilteredPreGlobalPeak > Config.MaxAllowedPeakFrameSnapMm * 2.0f));
+					const float RmsDT = FMath::Max(0.45f, Config.MaxAllowedBustRmsJitterMm * 0.35f);
+					const float PeakDT = FMath::Max(1.2f, Config.MaxAllowedPeakFrameSnapMm * 0.35f);
+					const bool bGpuJ =
+						OutReport.GpuDeformerAddedJitterMm >= RmsDT ||
+						(OutReport.PostDeformerBustPeakSnapMm - OutReport.PreDeformerBustPeakSnapMm) >= PeakDT ||
+						FMath::Max(0.0f, OutReport.GlobalRmsJitterMm - FilteredPreGlobalRms) >= RmsDT * 1.5f ||
+						FMath::Max(0.0f, OutReport.GlobalPeakSnapMm - FilteredPreGlobalPeak) >= PeakDT * 1.5f;
+					if (bGpuJ && !bCpuJ) { OutReport.PrimaryJitterSource = TEXT("GpuDeformer"); OutReport.FailureCodes.AddUnique(TEXT("CLOTH_GPU_DEFORMER_TEMPORAL_JITTER")); }
+					else if (bGpuJ && bCpuJ) { OutReport.PrimaryJitterSource = TEXT("BothCpuAndGpu"); OutReport.FailureCodes.AddUnique(TEXT("CLOTH_GPU_DEFORMER_TEMPORAL_JITTER")); OutReport.FailureCodes.AddUnique(TEXT("CLOTH_CPU_SOLVER_TEMPORAL_JITTER")); }
+					else { OutReport.PrimaryJitterSource = TEXT("CpuClothSolver"); OutReport.FailureCodes.AddUnique(TEXT("CLOTH_CPU_SOLVER_TEMPORAL_JITTER")); }
+				}
+			}
+			if (bNormF)
+			{
+				if (OutReport.PrimaryJitterSource == TEXT("None")) OutReport.PrimaryJitterSource = TEXT("ShadingNormals");
+				OutReport.FailureCodes.AddUnique(TEXT("CLOTH_SHADING_NORMAL_FLICKER_JITTER"));
+			}
+			OutReport.bPassed = (OutReport.FailureCodes.Num() == 0);
+			OutReport.FailureCode = OutReport.bPassed ? TEXT("NONE") : OutReport.FailureCodes[0];
+		}
+
+		OutReport.bUsedHardwareRhi = Report.bUsedHardwareRhi;
+		OutReport.bSteppedLiveClothSimulation = Report.bSteppedLiveClothSimulation;
+		OutReport.bReadPostDeformerGpuVram = Report.bReadPostDeformerGpuVram;
+		OutReport.BodyTargetName = Report.BodyTargetName;
+		OutReport.GarmentTargetName = Report.GarmentTargetName;
+		OutReport.AnimationName = Report.AnimationName;
+
+		if (!Config.OptionalDiagnosticStripPngPath.IsEmpty())
+		{
+			const ClothTemporalJitterInternal::FSequenceJitterStats FinalStats = ClothTemporalJitterInternal::ComputeSequenceJitter(
+				RenderedFrames, nullptr, &RefTransforms, bBuiltBustMask ? &BustRoiMask : nullptr, Config.MinJitterStepMm, &FrameTimesSec, ValidMaskPtr, SkipMaskPtr);
+			if (ClothTemporalJitterInternal::ComposeJitterStripPng(
+				Config.OptionalDiagnosticStripPngPath,
+				Config.StripResolution,
+				OutReport,
+				RenderedFrames.Last(),
+				FinalStats.PerVertRmsMm,
+				CharFrame,
+				FMath::Max(Config.MaxAllowedBustRmsJitterMm * 1.5f, 2.0f)))
+			{
+				OutReport.DiagnosticStripPngPath = FPaths::ConvertRelativePathToFull(Config.OptionalDiagnosticStripPngPath);
+			}
+		}
+
+		OutReport.SummaryLog = FString::Printf(
+			TEXT("[AgentDataOptics — ClothTemporalJitter] %s (%s) Body=%s Garment=%s Anim=%s Frames=%d Verts=%d(Bust=%d) RHI=%s LiveCloth=%d GpuVram=%d | BustRMS=%.2fmm(P95=%.2fmm,Peak=%.2fmm,Flip=%.0f%%) | CpuRMS=%.2fmm GpuAdded=%.2fmm | NormFlickerP95=%.1fdeg(Peak=%.1fdeg) | Source=%s"),
+			OutReport.bPassed ? TEXT("PASS") : TEXT("FAIL"),
+			*OutReport.FailureCode,
+			*OutReport.BodyTargetName,
+			*OutReport.GarmentTargetName,
+			*OutReport.AnimationName,
+			OutReport.EvaluatedFrameCount,
+			OutReport.AuditedVertexCount,
+			OutReport.BustRoiVertexCount,
+			OutReport.bUsedHardwareRhi ? TEXT("GPU") : TEXT("CPU"),
+			OutReport.bSteppedLiveClothSimulation ? 1 : 0,
+			OutReport.bReadPostDeformerGpuVram ? 1 : 0,
+			OutReport.BustRmsJitterMm,
+			OutReport.BustP95JitterMm,
+			OutReport.BustPeakSnapMm,
+			OutReport.BustSignFlipChatterRate * 100.0f,
+			OutReport.PreDeformerBustRmsJitterMm,
+			OutReport.GpuDeformerAddedJitterMm,
+			OutReport.BustNormalFlickerP95Deg,
+			OutReport.PeakNormalFlickerDeg,
+			*OutReport.PrimaryJitterSource);
+
+		ClothTemporalJitterInternal::PopulateReportJson(OutReport);
+		return OutReport;
+	}
+}
+
+#endif // ADO_WITH_CLOTH_TEMPORAL_JITTER

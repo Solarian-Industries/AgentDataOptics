@@ -51,6 +51,12 @@ namespace ADO_NS
 		/** Whether to restore morph curve weights and cloth simulation state on exit when stepping live components (default true). */
 		bool bRestoreStateOnExit = true;
 
+		/** When true, ticks Body's PostProcessAnimInstance (and registered actor sim helper components) during live transient stepping while keeping OptionalTargetMorphName locked so dynamic breast/morph colliders stay synchronized (default true). */
+		bool bTickPostProcessAnimDuringTransient = true;
+
+		/** When true on Hardware RHI, reads post-deformer GPU FGPUSkinCache VRAM (with Body dispatched before Cloth) at Early & Settled checkpoints so SceneViewExtension/MeshDeformer clearances are reflected (default true). */
+		bool bUseGpuVramReadback = true;
+
 		/** Optional output path for a pure-C++ 4-panel diagnostic strip PNG (Early 83ms Clay / Settled Clay & Strain / Sagittal MaxDistance-Collider-Cloth Cutaway / Substep Trajectory). */
 		FString OptionalDiagnosticStripPngPath;
 
@@ -72,6 +78,7 @@ namespace ADO_NS
 		bool bPassed = false;
 		bool bUsedHardwareRhi = false;
 		bool bRanLiveTransientSimulation = false;
+		bool bUsedGpuVramCheckpoints = false;
 		FString BodyTargetName;
 		FString ClothTargetName;
 		FString EvaluatedMorphName;

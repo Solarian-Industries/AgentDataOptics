@@ -23,14 +23,26 @@ namespace ADO_NS
 		/** SkeletalMesh LOD index to audit (default 0). */
 		int32 ActiveLOD = 0;
 
-		/** Initial standing/frame-0 warmup duration (sec) before multi-stride walk checkpoints start so baseline hem height & bell width reflect gravity-settled rest length (default 0.25s). */
-		float InitialSettleSec = 0.25f;
+		/** Initial standing/frame-0 warmup duration (sec) before multi-stride walk checkpoints start so baseline hem height & bell width reflect gravity-settled rest length (default 0.65s). */
+		float InitialSettleSec = 0.65f;
 
-		/** Total continuous locomotion walk duration (sec) stepped without cloth resets so multi-stride hem ratcheting manifests (default 4.8s). */
+		/** When true, extends t=0 gravity warmup in 0.15s bursts up to 1.50s until |dHemZ/dt| < 8 mm/s so baselines are never snapped mid-drop (default true). */
+		bool bWaitForGravityEquilibrium = true;
+
+		/** Total continuous locomotion walk duration (sec) stepped without cloth resets so multi-stride hem ratcheting manifests (<= 0 auto-selects 3 full animation loops clamped to [4.8, 16.0]s; default 4.8s). */
 		float TotalWalkDurationSec = 4.80f;
 
-		/** Physics sub-stepping frequency in Hz across the entire continuous walk (default 120.0 Hz). */
+		/** Physics sub-stepping frequency in Hz across the entire continuous walk (default 120.0 Hz; ignored in favor of TargetPieFps when bEnablePieHitchStressProfile is true). */
 		float SubstepHz = 120.0f;
+
+		/** When true, simulates realistic variable-dt PIE frame stepping at TargetPieFps with periodic hitch spikes (1.85x dt) AND preserves UE 5.9's default p.ChaosCloth.UseTimeStepSmoothing=1 so low-FPS leg catching reproduces headless (default false). */
+		bool bEnablePieHitchStressProfile = false;
+
+		/** Target PIE frame rate (Hz) used when bEnablePieHitchStressProfile is true (default 45.0 FPS). */
+		float TargetPieFps = 45.0f;
+
+		/** When true on Hardware RHI, reads post-deformer GPU FGPUSkinCache VRAM (with Body+Face dispatched before Garment) at every checkpoint so active Body MorphTargets and SceneViewExtension/MeshDeformer clearances are captured (default true). */
+		bool bUseGpuVramReadback = true;
 
 		/** Number of evenly-spaced multi-stride measurement checkpoints across [0 .. TotalWalkDurationSec] (4..24, default 8). */
 		int32 CheckpointCount = 8;
@@ -41,6 +53,9 @@ namespace ADO_NS
 		/** Max allowed irreversible upward ratchet rise (mm) of pelvis-normalized late-walk cycle hem trough/mean above settled baseline before flagging GARMENT_STRIDE_HEM_RIDEUP_RATCHET (default 45.0 mm). */
 		float MaxAllowedNetHemRiseMm = 45.0f;
 
+		/** Max allowed localized anterior-sector upward hem ratchet rise (mm) so front knee-snag catch cannot hide inside a 360-deg hem mean (default 55.0 mm; <= 0 disables). */
+		float MaxAllowedAnteriorHemRiseMm = 55.0f;
+
 		/** Max allowed downward hem sag (mm) below the detected sole/floor plane (foot step-over ratchet hazard) before flagging GARMENT_HEM_FLOOR_SAG_STEP_OVER (default 18.0 mm). */
 		float MaxAllowedFloorSubmergenceMm = 18.0f;
 
@@ -49,6 +64,9 @@ namespace ADO_NS
 
 		/** Maximum allowed fraction (0..1) of 12 azimuthal sectors around a lower leg (calf/shin) wrapped tightly (< 15 mm) simultaneously by collapsed skirt fabric (default 0.68). */
 		float MaxAllowedShinWrapArcFraction = 0.68f;
+
+		/** Minimum allowed ratio of closed-skirt hem circumference to peak locomotion stride envelope (2 * PeakLegSep + 20 cm) on full-length skirts before flagging GARMENT_HEM_GIRTH_TOO_NARROW_FOR_STRIDE (default 0.85; <= 0 disables). */
+		float MinAllowedHemGirthToStrideRatio = 0.85f;
 
 		/** Whether to restore component animation & cloth states on exit (default true). */
 		bool bRestoreStateOnExit = true;
@@ -65,6 +83,10 @@ namespace ADO_NS
 		float TimeSec = 0.0f;
 		/** Pelvis-bob-compensated hem mean elevation above detected floor plane (cm). */
 		float PelvisCompensatedHemMeanZCm = 0.0f;
+		/** Pelvis-bob-compensated anterior-sector (Fwd > 0) hem elevation above detected floor plane (cm). */
+		float PelvisCompensatedAnteriorHemZCm = 0.0f;
+		/** Peak outward anterior waist-pouch bulge observed at this walk checkpoint (mm). */
+		float WaistPouchBulgeMm = 0.0f;
 		/** Raw 5th-percentile lowest hem elevation above detected floor plane (cm; < 0 = sagged below floor into foot path). */
 		float RawHemP05AboveFloorCm = 0.0f;
 		/** Lateral opening width of the lower hem loop (cm). */
@@ -82,6 +104,8 @@ namespace ADO_NS
 		bool bPassed = false;
 		bool bUsedHardwareRhi = false;
 		bool bSteppedLiveClothSimulation = false;
+		bool bUsedGpuVramCheckpoints = false;
+		bool bUsedPieHitchProfile = false;
 		bool bDetectedBifurcatedTrousers = false;
 		FString BodyTargetName;
 		FString GarmentTargetName;
@@ -94,7 +118,8 @@ namespace ADO_NS
 		 * GARMENT_HEM_FLOOR_SAG_STEP_OVER,
 		 * GARMENT_STRIDE_HEM_RIDEUP_RATCHET,
 		 * GARMENT_LOWER_LEG_WRAP_COLLAPSE,
-		 * GARMENT_FOOT_OR_SHIN_HEM_TUNNELING.
+		 * GARMENT_FOOT_OR_SHIN_HEM_TUNNELING,
+		 * GARMENT_HEM_GIRTH_TOO_NARROW_FOR_STRIDE.
 		 */
 		FString FailureCode = TEXT("NONE");
 		TArray<FString> FailureCodes;
@@ -109,6 +134,18 @@ namespace ADO_NS
 
 		/** Late-walk cycle trough-to-baseline irreversible upward hem ratchet rise (mm; periodic stride kicks that return to ankle score ~0 mm). */
 		float NetHemRatchetRiseMm = 0.0f;
+
+		/** Late-walk anterior-sector (front knee-snag) upward hem ratchet rise (mm). */
+		float AnteriorSectorNetHemRiseMm = 0.0f;
+
+		/** Closed-skirt hem loop circumference (cm) vs peak locomotion stride envelope ratio. */
+		float MeasuredHemCircumferenceCm = 0.0f;
+		float PeakKneeStrideSepCm = 0.0f;
+		float PeakAnkleStrideSepCm = 0.0f;
+		float HemGirthToStrideEnvelopeRatio = 1.0f;
+
+		/** Peak walking anterior waist-pouch outward bulge across all checkpoints (mm). */
+		float PeakWalkWaistPouchBulgeMm = 0.0f;
 
 		/** Linear regression upward hem drift slope across the walk (mm/sec). */
 		float HemElevationSlopeMmPerSec = 0.0f;

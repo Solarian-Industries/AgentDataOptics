@@ -13,11 +13,14 @@
 #include "ADO/ADO_Types.h"
 
 class AActor;
+class UActorComponent;
 class UPrimitiveComponent;
 class USkeletalMeshComponent;
 
 namespace ADO_NS
 {
+	class FCaptureSession;
+
 	// -------------------------------------------------------------------------
 	// 1. UE 5.9 Editor-World Skeletal / Cloth / Morph / Space-Base Synchronizers
 	// -------------------------------------------------------------------------
@@ -26,6 +29,43 @@ namespace ADO_NS
 	ADO_API void SetSkelUpdateAnimationInEditor(USkeletalMeshComponent* Comp, bool bValue);
 	ADO_API bool GetSkelUpdateClothInEditor(const USkeletalMeshComponent* Comp);
 	ADO_API void SetSkelUpdateClothInEditor(USkeletalMeshComponent* Comp, bool bValue);
+
+	/**
+	 * Auto-discovers a unique visible sibling Face/Head USkinnedMeshComponent on BodyComponent's actor hierarchy
+	 * (requiring MatchCount == 1 so ambiguous multi-head actors never silently pick index 0).
+	 */
+	ADO_API USkinnedMeshComponent* FindCompanionFaceSkinnedComponent(const UPrimitiveComponent* BodyComponent);
+
+	/**
+	 * Auto-discovers the underlying Body USkinnedMeshComponent for a modular GarmentComponent
+	 * (checking LeaderPoseComponent, USkeletalMeshComponent::GetClothCollisionSources(), and unique sibling Body match).
+	 */
+	ADO_API USkinnedMeshComponent* FindCompanionBodySkinnedComponent(const UPrimitiveComponent* GarmentComponent);
+
+	/**
+	 * Safely ticks registered active non-scene helper UActorComponents on OwnerActor (e.g. physics/cloth/rig helper
+	 * components that drive dynamic colliders or post-process data) while excluding gameplay/AI/movement/input/audio/UI
+	 * components. Holds weak pointers across every TickComponent call.
+	 */
+	ADO_API int32 TickActorNonSkeletalHelperComponents(
+		AActor* OwnerActor,
+		float SubDt,
+		const TArray<const UActorComponent*>* OptionalExcluded = nullptr);
+
+	/**
+	 * Prepares and dispatches Body (and optional Face) strictly BEFORE Garment inside Session so any UE 5.9
+	 * FSceneViewExtension or UMeshDeformer on Garment reading Body/Face FGPUSkinCache VRAM always sees
+	 * current-frame Body/Face geometry rather than stale previous-frame buffers.
+	 */
+	ADO_API bool DispatchAndReadBodyBeforeGarmentGpuGeometry(
+		FCaptureSession& Session,
+		UPrimitiveComponent* BodyComp,
+		UPrimitiveComponent* GarmentComp,
+		UPrimitiveComponent* OptionalFaceComp,
+		const FActualGpuMeshReadbackData*& OutBodyGeom,
+		const FActualGpuMeshReadbackData*& OutGarmentGeom,
+		const FActualGpuMeshReadbackData** OutOptionalFaceGeom = nullptr,
+		bool bPrepareSession = true);
 
 	/**
 	 * Finalizes bone transforms (flipping double-buffered space bases if dirty) BEFORE

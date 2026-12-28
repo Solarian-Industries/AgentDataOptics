@@ -39,6 +39,7 @@
 #include "PhysicsEngine/PhysicsAsset.h"
 #include "RHI.h"
 #include "ReferenceSkeleton.h"
+#include "SceneInterface.h"
 #include "Rendering/SkeletalMeshLODRenderData.h"
 #include "Rendering/SkeletalMeshRenderData.h"
 #include "Rendering/SkinWeightVertexBuffer.h"
@@ -1126,6 +1127,8 @@ namespace ADO_NS
 				Root->SetBoolField(TEXT("passed"), Report.bPassed);
 				Root->SetBoolField(TEXT("used_hardware_rhi"), Report.bUsedHardwareRhi);
 				Root->SetBoolField(TEXT("stepped_live_cloth_simulation"), Report.bSteppedLiveClothSimulation);
+				Root->SetBoolField(TEXT("used_gpu_vram_checkpoints"), Report.bUsedGpuVramCheckpoints);
+				Root->SetBoolField(TEXT("used_pie_hitch_profile"), Report.bUsedPieHitchProfile);
 				Root->SetBoolField(TEXT("detected_bifurcated_trousers"), Report.bDetectedBifurcatedTrousers);
 				Root->SetStringField(TEXT("body_target"), Report.BodyTargetName);
 				Root->SetStringField(TEXT("garment_target"), Report.GarmentTargetName);
@@ -1140,11 +1143,17 @@ namespace ADO_NS
 				Root->SetNumberField(TEXT("baseline_hem_mean_above_floor_cm"), Report.BaselineHemMeanAboveFloorCm);
 				Root->SetNumberField(TEXT("baseline_hem_lateral_width_cm"), Report.BaselineHemLateralWidthCm);
 				Root->SetNumberField(TEXT("net_hem_ratchet_rise_mm"), Report.NetHemRatchetRiseMm);
+				Root->SetNumberField(TEXT("anterior_sector_net_hem_rise_mm"), Report.AnteriorSectorNetHemRiseMm);
 				Root->SetNumberField(TEXT("hem_elevation_slope_mm_per_sec"), Report.HemElevationSlopeMmPerSec);
 				Root->SetNumberField(TEXT("worst_floor_submergence_mm"), Report.WorstFloorSubmergenceMm);
 				Root->SetNumberField(TEXT("min_late_bell_width_retention_ratio"), Report.MinLateBellWidthRetentionRatio);
 				Root->SetNumberField(TEXT("peak_shin_wrap_arc_fraction"), Report.PeakShinWrapArcFraction);
 				Root->SetNumberField(TEXT("peak_lower_leg_tunneling_vertex_count"), Report.PeakLowerLegTunnelingVertexCount);
+				Root->SetNumberField(TEXT("measured_hem_circumference_cm"), Report.MeasuredHemCircumferenceCm);
+				Root->SetNumberField(TEXT("peak_knee_stride_sep_cm"), Report.PeakKneeStrideSepCm);
+				Root->SetNumberField(TEXT("peak_ankle_stride_sep_cm"), Report.PeakAnkleStrideSepCm);
+				Root->SetNumberField(TEXT("hem_girth_to_stride_envelope_ratio"), Report.HemGirthToStrideEnvelopeRatio);
+				Root->SetNumberField(TEXT("peak_walk_waist_pouch_bulge_mm"), Report.PeakWalkWaistPouchBulgeMm);
 				Root->SetStringField(TEXT("diagnostic_strip_png_path"), Report.DiagnosticStripPngPath);
 
 				FString OutStr;
@@ -1339,11 +1348,18 @@ namespace ADO_NS
 		}
 
 		const int32 NumCheckpoints = FMath::Clamp(Config.CheckpointCount, 4, 24);
-		const float SafeHz = FMath::Clamp(Config.SubstepHz, 30.0f, 240.0f);
-		const float SubDt = 1.0f / SafeHz;
-		const float SafeWalkDur = FMath::Clamp(Config.TotalWalkDurationSec, 0.40f, 20.0f);
-		const float SafeWarmupDur = FMath::Clamp(Config.InitialSettleSec, 0.0f, 2.0f);
 		const float ClipLen = FMath::Max(LocomotionAnimation->GetPlayLength(), 0.02f);
+		const bool bPieHitchMode = Config.bEnablePieHitchStressProfile;
+		Report.bUsedPieHitchProfile = bPieHitchMode;
+		const float SafeHz = bPieHitchMode
+			? FMath::Clamp(Config.TargetPieFps, 15.0f, 120.0f)
+			: FMath::Clamp(Config.SubstepHz, 20.0f, 240.0f);
+		const float SubDt = 1.0f / SafeHz;
+		const float RequestedWalkDur = (Config.TotalWalkDurationSec <= 0.0f)
+			? FMath::Clamp(ClipLen * 3.0f, 4.80f, 16.0f)
+			: Config.TotalWalkDurationSec;
+		const float SafeWalkDur = FMath::Clamp(RequestedWalkDur, 0.40f, 30.0f);
+		const float SafeWarmupDur = FMath::Clamp(Config.InitialSettleSec, 0.0f, 2.5f);
 
 		if (!GUsingNullRHI && GDynamicRHI != nullptr && FApp::CanEverRender() &&
 			GarmentSkinned != nullptr && GarmentSkinned->GetWorld() != nullptr && GarmentSkinned->IsRegistered())
@@ -1358,6 +1374,7 @@ namespace ADO_NS
 		double BasePelvisZ = 0.0;
 		double BaselineHemAbsZ = GarmentMinZ;
 		bool bBaselineClosedSkirtTube = false;
+		float PeakHemHeightStrideSepCm = 0.0f;
 
 		auto RecordCheckpoint = [&](
 			int32 CheckpointIdx,
@@ -1400,10 +1417,14 @@ namespace ADO_NS
 			const double PelvisBobDeltaCm = LivePelvisZ - BasePelvisZ;
 
 			TArray<float> HemAboveFloor;
+			TArray<float> AnteriorHemAboveFloor;
 			TArray<float> HemLats;
 			HemAboveFloor.Reserve(HemVertices.Num());
+			AnteriorHemAboveFloor.Reserve(HemVertices.Num());
 			HemLats.Reserve(HemVertices.Num());
 			double SumHemAboveFloor = 0.0;
+			double SumAnteriorHemAboveFloor = 0.0;
+			const FVector PelvisPtAtSample = (LM.PelvisIdx != INDEX_NONE) ? TransformBodyBonePt(LM.PelvisIdx) : FVector::ZeroVector;
 
 			for (const int32 hv : HemVertices)
 			{
@@ -1413,21 +1434,111 @@ namespace ADO_NS
 				HemAboveFloor.Add(AboveFloor);
 				SumHemAboveFloor += static_cast<double>(AboveFloor);
 				HemLats.Add(static_cast<float>(FVector::DotProduct(P, CharLeft)));
+				if (FVector::DotProduct(P - PelvisPtAtSample, CharFwd) > 1.0)
+				{
+					AnteriorHemAboveFloor.Add(AboveFloor);
+					SumAnteriorHemAboveFloor += static_cast<double>(AboveFloor);
+				}
 			}
 			if (HemAboveFloor.Num() == 0) return;
 			HemAboveFloor.Sort();
 			HemLats.Sort();
 
 			const float MeanAboveFloorCm = static_cast<float>(SumHemAboveFloor / static_cast<double>(HemAboveFloor.Num()));
+			const float AnteriorMeanAboveFloorCm = (AnteriorHemAboveFloor.Num() >= 3)
+				? static_cast<float>(SumAnteriorHemAboveFloor / static_cast<double>(AnteriorHemAboveFloor.Num()))
+				: MeanAboveFloorCm;
 			const float RawP05AboveFloorCm = PercentileSorted(HemAboveFloor, 0.05f);
 			const float rawP10AboveFloorCm = PercentileSorted(HemAboveFloor, 0.10f);
 			const float LatWidthCm = FMath::Max(0.1f, PercentileSorted(HemLats, 0.95f) - PercentileSorted(HemLats, 0.05f));
+
+			// Track peak knee, ankle, AND interpolated hem-elevation stride separation across checkpoints for hem girth check
+			if (LM.CalfL != INDEX_NONE && LM.CalfR != INDEX_NONE)
+			{
+				const float KneeSep = static_cast<float>(FVector::Distance(TransformBodyBonePt(LM.CalfL), TransformBodyBonePt(LM.CalfR)));
+				Report.PeakKneeStrideSepCm = FMath::Max(Report.PeakKneeStrideSepCm, KneeSep);
+			}
+			if (LM.FootL != INDEX_NONE && LM.FootR != INDEX_NONE)
+			{
+				const float AnkleSep = static_cast<float>(FVector::Distance(TransformBodyBonePt(LM.FootL), TransformBodyBonePt(LM.FootR)));
+				Report.PeakAnkleStrideSepCm = FMath::Max(Report.PeakAnkleStrideSepCm, AnkleSep);
+			}
+			if (CheckpointIdx > 0 && LM.ThighL != INDEX_NONE && LM.ThighR != INDEX_NONE && LM.CalfL != INDEX_NONE && LM.CalfR != INDEX_NONE)
+			{
+				auto SampleLegAtZ = [&](int32 HipIdx, int32 KneeIdx, int32 FootIdx, double TargetZ, FVector& OutPt) -> bool
+				{
+					const FVector PHip = TransformBodyBonePt(HipIdx);
+					const FVector PKnee = TransformBodyBonePt(KneeIdx);
+					const double ZHip = FVector::DotProduct(PHip, CharUp);
+					const double ZKnee = FVector::DotProduct(PKnee, CharUp);
+					if (TargetZ <= ZHip && TargetZ >= ZKnee && FMath::Abs(ZHip - ZKnee) > 1.0)
+					{
+						const double T = FMath::Clamp((ZHip - TargetZ) / (ZHip - ZKnee), 0.0, 1.0);
+						OutPt = FMath::Lerp(PHip, PKnee, T);
+						return true;
+					}
+					if (FootIdx != INDEX_NONE)
+					{
+						const FVector PFoot = TransformBodyBonePt(FootIdx);
+						const double ZFoot = FVector::DotProduct(PFoot, CharUp);
+						if (TargetZ <= ZKnee && FMath::Abs(ZKnee - ZFoot) > 1.0)
+						{
+							const double T = FMath::Clamp((ZKnee - TargetZ) / (ZKnee - ZFoot), 0.0, 1.0);
+							OutPt = FMath::Lerp(PKnee, PFoot, T);
+							return true;
+						}
+					}
+					return false;
+				};
+				FVector LeftAtHem = FVector::ZeroVector, RightAtHem = FVector::ZeroVector;
+				if (SampleLegAtZ(LM.ThighL, LM.CalfL, LM.FootL, BaselineHemAbsZ, LeftAtHem) &&
+					SampleLegAtZ(LM.ThighR, LM.CalfR, LM.FootR, BaselineHemAbsZ, RightAtHem))
+				{
+					PeakHemHeightStrideSepCm = FMath::Max(PeakHemHeightStrideSepCm, static_cast<float>(FVector::Distance(LeftAtHem, RightAtHem)));
+				}
+			}
 
 			if (CheckpointIdx == 0)
 			{
 				Report.BaselineHemMeanAboveFloorCm = MeanAboveFloorCm;
 				Report.BaselineHemLateralWidthCm = LatWidthCm;
 				BaselineHemAbsZ = static_cast<double>(Report.DetectedFloorZCm) + static_cast<double>(MeanAboveFloorCm);
+
+				// Measure closed-skirt hem loop circumference via 24 azimuthal sector mean points
+				if (!Report.bDetectedBifurcatedTrousers)
+				{
+					FVector2D HemMean2D[24];
+					int32 HemSecCnt[24] = {};
+					for (int32 s = 0; s < 24; ++s) HemMean2D[s] = FVector2D::ZeroVector;
+					for (const int32 hv : HemVertices)
+					{
+						if (!LiveGarmentPos.IsValidIndex(hv) || LiveGarmentPos[hv].ContainsNaN()) continue;
+						const FVector RelH = FVector(LiveGarmentPos[hv]) - PelvisPtAtSample;
+						const double HL = FVector::DotProduct(RelH, CharLeft);
+						const double HF = FVector::DotProduct(RelH, CharFwd);
+						double Ang = FMath::Atan2(HF, HL) + PI;
+						const int32 Sec = FMath::Clamp(FMath::FloorToInt32(static_cast<float>(Ang / (2.0 * PI) * 24.0)), 0, 23);
+						HemMean2D[Sec] += FVector2D(HL, HF);
+						++HemSecCnt[Sec];
+					}
+					TArray<FVector2D> OrderedLoop;
+					for (int32 s = 0; s < 24; ++s)
+					{
+						if (HemSecCnt[s] > 0)
+						{
+							OrderedLoop.Add(HemMean2D[s] / static_cast<double>(HemSecCnt[s]));
+						}
+					}
+					if (OrderedLoop.Num() >= 12)
+					{
+						double PerimCm = 0.0;
+						for (int32 i = 0; i < OrderedLoop.Num(); ++i)
+						{
+							PerimCm += FVector2D::Distance(OrderedLoop[i], OrderedLoop[(i + 1) % OrderedLoop.Num()]);
+						}
+						Report.MeasuredHemCircumferenceCm = static_cast<float>(PerimCm);
+					}
+				}
 
 				// Check if baseline garment forms a closed 360-deg skirt tube around the legs (vs open-front coat/cape)
 				if (!Report.bDetectedBifurcatedTrousers)
@@ -1594,15 +1705,68 @@ namespace ADO_NS
 				}
 			}
 
+			// Measure mid-walk anterior waist-pouch outward bulge across [PelvisZ + 2..28 cm]
+			float SampleWaistPouchMm = 0.0f;
+			if (LM.PelvisIdx != INDEX_NONE && (GarmentMaxZ - LivePelvisZ) >= 24.0)
+			{
+				const double WBotZ = LivePelvisZ + 2.0;
+				const double WTopZ = FMath::Min(GarmentMaxZ - 8.0, LivePelvisZ + 28.0);
+				if (WTopZ - WBotZ >= 10.0)
+				{
+					constexpr int32 NumWBins = 8;
+					const double WStep = (WTopZ - WBotZ) / static_cast<double>(NumWBins);
+					TArray<float> BinFwds[NumWBins];
+					for (int32 gv = 0; gv < LiveGarmentPos.Num(); ++gv)
+					{
+						if (!OuterGarmentMask[gv] || IsArmGarmentVert[gv] || LiveGarmentPos[gv].ContainsNaN()) continue;
+						const FVector RelG = FVector(LiveGarmentPos[gv]) - PelvisPtAtSample;
+						const double GZ = FVector::DotProduct(FVector(LiveGarmentPos[gv]), CharUp);
+						if (GZ < WBotZ || GZ > WTopZ) continue;
+						if (FMath::Abs(FVector::DotProduct(RelG, CharLeft)) > 12.0) continue;
+						const float GF = static_cast<float>(FVector::DotProduct(RelG, CharFwd));
+						if (GF <= 1.0f) continue;
+						const int32 B = FMath::Clamp(FMath::FloorToInt((WTopZ - GZ) / WStep), 0, NumWBins - 1);
+						BinFwds[B].Add(GF);
+					}
+					float BinP85[NumWBins] = {};
+					bool BinOk[NumWBins] = {};
+					int32 FirstB = INDEX_NONE, LastB = INDEX_NONE;
+					for (int32 b = 0; b < NumWBins; ++b)
+					{
+						if (BinFwds[b].Num() >= 3)
+						{
+							BinFwds[b].Sort();
+							BinP85[b] = PercentileSorted(BinFwds[b], 0.85f);
+							BinOk[b] = true;
+							if (FirstB == INDEX_NONE) FirstB = b;
+							LastB = b;
+						}
+					}
+					if (FirstB != INDEX_NONE && LastB >= FirstB + 3)
+					{
+						for (int32 b = FirstB + 1; b < LastB; ++b)
+						{
+							if (!BinOk[b]) continue;
+							const float A = static_cast<float>(b - FirstB) / static_cast<float>(LastB - FirstB);
+							const float Chord = FMath::Lerp(BinP85[FirstB], BinP85[LastB], A);
+							SampleWaistPouchMm = FMath::Max(SampleWaistPouchMm, FMath::Max(0.0f, (BinP85[b] - Chord) * 10.0f));
+						}
+					}
+				}
+			}
+
 			FStrideRatchetCheckpointSample Samp;
 			Samp.TimeSec = WalkTimeSec;
 			Samp.PelvisCompensatedHemMeanZCm = MeanAboveFloorCm - static_cast<float>(PelvisBobDeltaCm);
+			Samp.PelvisCompensatedAnteriorHemZCm = AnteriorMeanAboveFloorCm - static_cast<float>(PelvisBobDeltaCm);
+			Samp.WaistPouchBulgeMm = SampleWaistPouchMm;
 			Samp.RawHemP05AboveFloorCm = RawP05AboveFloorCm;
 			Samp.HemLateralWidthCm = LatWidthCm;
 			Samp.BellWidthRetentionRatio = LatWidthCm / FMath::Max(Report.BaselineHemLateralWidthCm, 1.0f);
 			Samp.PeakShinWrapArcFraction = CheckpointPeakShinWrap;
 			Samp.LowerLegTunnelingVertexCount = TunnelVerts;
 			Report.Checkpoints.Add(Samp);
+			Report.PeakWalkWaistPouchBulgeMm = FMath::Max(Report.PeakWalkWaistPouchBulgeMm, SampleWaistPouchMm);
 
 			if (RawP05AboveFloorCm < 0.0f)
 			{
@@ -1787,7 +1951,12 @@ namespace ADO_NS
 			}
 
 			FScopedIntCVarOverrides ScopedClothSync(/*bInFlushBeforeAndAfter=*/false);
-			ScopedClothSync.OverrideInt(TEXT("p.ChaosCloth.UseTimeStepSmoothing"), 0);
+			// In PIE hitch stress mode, preserve UE 5.9's default p.ChaosCloth.UseTimeStepSmoothing=1 so
+			// variable-dt lag & leg-catching reproduces identically to live PIE!
+			if (!bPieHitchMode)
+			{
+				ScopedClothSync.OverrideInt(TEXT("p.ChaosCloth.UseTimeStepSmoothing"), 0);
+			}
 			ScopedClothSync.OverrideInt(TEXT("p.ClothPhysics.WaitForParallelClothTask"), 0);
 
 			TWeakObjectPtr<USkeletalMeshComponent> WeakBody(BodySkel);
@@ -1874,25 +2043,35 @@ namespace ADO_NS
 			InitSingleNodeScrub(BodySkel);
 			if (bScrubGarmentDirectly) InitSingleNodeScrub(GarmentSkel);
 
-			auto StepOneSubstep = [&](float AnimClipTimeSec)
+			auto StepOneSubstep = [&](float AnimClipTimeSec, float StepDeltaSec)
 			{
 				USkeletalMeshComponent* B = WeakBody.Get();
 				if (!IsValid(B) || !B->IsRegistered()) return;
 				B->SetPosition(AnimClipTimeSec, false);
-				B->TickAnimation(SubDt, false);
+				B->TickAnimation(StepDeltaSec, false);
+				if (!WeakBody.IsValid()) return;
 				B->RefreshBoneTransforms(nullptr);
+				if (!WeakBody.IsValid()) return;
 				B->RefreshFollowerComponents();
+				if (!WeakBody.IsValid()) return;
 				B->UpdateComponentToWorld();
 				B->FinalizeBoneTransform();
+				if (!WeakBody.IsValid()) return;
+				TickActorNonSkeletalHelperComponents(B->GetOwner(), StepDeltaSec);
+				B = WeakBody.Get();
+				if (!IsValid(B) || !B->IsRegistered()) return;
 				if (!B->bDisableClothSimulation && B->GetClothingSimulationInteractor() != nullptr)
 				{
-					B->TickClothing(SubDt, B->ClothTickFunction);
-					B->WaitForExistingParallelClothSimulation_GameThread();
+					B->TickClothing(StepDeltaSec, B->ClothTickFunction);
+					if (WeakBody.IsValid())
+					{
+						B->WaitForExistingParallelClothSimulation_GameThread();
+					}
 				}
 
 				if (USkinnedMeshComponent* GSkinned = WeakGarmentSkinned.Get(); IsValid(GSkinned) && GSkinned->IsRegistered())
 				{
-					if (USkeletalMeshComponent* GSkel = WeakGarmentSkel.Get(); IsValid(GSkel) && GSkel != B)
+					if (USkeletalMeshComponent* GSkel = WeakGarmentSkel.Get(); IsValid(GSkel) && GSkel != WeakBody.Get())
 					{
 						if (bScrubGarmentDirectly)
 						{
@@ -1900,24 +2079,67 @@ namespace ADO_NS
 						}
 						if (bScrubGarmentDirectly || bGarmentHasOwnAnimBP || GSkel->GetPostProcessInstance() != nullptr)
 						{
-							GSkel->TickAnimation(SubDt, false);
+							GSkel->TickAnimation(StepDeltaSec, false);
+							if (!WeakGarmentSkel.IsValid()) return;
 							GSkel->RefreshBoneTransforms(nullptr);
+							if (!WeakGarmentSkel.IsValid()) return;
 							GSkel->UpdateComponentToWorld();
 							GSkel->FinalizeBoneTransform();
 						}
-						if (!GSkel->bDisableClothSimulation && GSkel->GetClothingSimulationInteractor() != nullptr)
+						GSkel = WeakGarmentSkel.Get();
+						if (IsValid(GSkel) && !GSkel->bDisableClothSimulation && GSkel->GetClothingSimulationInteractor() != nullptr)
 						{
-							GSkel->TickClothing(SubDt, GSkel->ClothTickFunction);
-							GSkel->WaitForExistingParallelClothSimulation_GameThread();
+							GSkel->TickClothing(StepDeltaSec, GSkel->ClothTickFunction);
+							if (WeakGarmentSkel.IsValid())
+							{
+								GSkel->WaitForExistingParallelClothSimulation_GameThread();
+							}
 							Report.bSteppedLiveClothSimulation = true;
 						}
 					}
-					else if (GSkinned == B && B->GetClothingSimulationInteractor() != nullptr)
+					else if (GSkinned == WeakBody.Get() && WeakBody.IsValid() && WeakBody->GetClothingSimulationInteractor() != nullptr)
 					{
 						Report.bSteppedLiveClothSimulation = true;
 					}
 				}
 				++Report.TotalSimulatedSubsteps;
+			};
+
+			TUniquePtr<FCaptureSession> GpuCheckpointSession;
+			TWeakObjectPtr<USkinnedMeshComponent> WeakCompanionFaceForGpu;
+			if (Config.bUseGpuVramReadback && Report.bUsedHardwareRhi && IsValid(LiveWorld))
+			{
+				GpuCheckpointSession = MakeUnique<FCaptureSession>(LiveWorld, 256, /*bInEnableHardwareRhi=*/true);
+				WeakCompanionFaceForGpu = FindCompanionFaceSkinnedComponent(BodySkel);
+			}
+
+			auto MeasureQuickCurrentHemZCm = [&]() -> double
+			{
+				if (!WeakGarmentSkel.IsValid()) return 0.0;
+				TArray<FTransform> LiveBodyCS, LiveGarmentCS;
+				ResolveLiveSkinnedPoseCS(WeakBody.Get(), BodyMesh, {}, nullptr, FTransform::Identity, LiveBodyCS);
+				ResolveLiveSkinnedPoseCS(WeakGarmentSkinned.Get(), GarmentMesh, LiveBodyCS, BodyMesh, BodyToGarment, LiveGarmentCS);
+				TArray<FVector3f> LiveGarmentPos, LiveGarmentNorm;
+				SkinRawSurfaceToSpace(RawGarmentSurf, GarmentMesh, LiveGarmentCS, FTransform::Identity, LiveGarmentPos, LiveGarmentNorm);
+				TMap<int32, FClothSimulData> SimMap;
+				FMatrix DummyL2W = FMatrix::Identity;
+				float ClothBlendW = 0.0f;
+				WeakGarmentSkel->GetUpdateClothSimulationData_AnyThread(SimMap, DummyL2W, ClothBlendW);
+				if (ClothBlendW > 1.0e-3f && SimMap.Num() > 0)
+				{
+					ReconstructMappedRenderClothFromLiveSim(GarmentMesh, RawGarmentSurf.ActiveLOD, SimMap, LiveGarmentPos);
+				}
+				double SumZ = 0.0;
+				int32 Cnt = 0;
+				for (const int32 hv : HemVertices)
+				{
+					if (LiveGarmentPos.IsValidIndex(hv) && !LiveGarmentPos[hv].ContainsNaN())
+					{
+						SumZ += FVector::DotProduct(FVector(LiveGarmentPos[hv]), CharUp);
+						++Cnt;
+					}
+				}
+				return (Cnt > 0) ? (SumZ / static_cast<double>(Cnt)) : 0.0;
 			};
 
 			auto SampleCurrentLiveState = [&](int32 CheckpointIdx, float WalkT)
@@ -1933,49 +2155,138 @@ namespace ADO_NS
 				TArray<FVector3f> LiveGarmentPos, LiveGarmentNorm;
 				SkinRawSurfaceToSpace(RawGarmentSurf, GarmentMesh, LiveGarmentCS, FTransform::Identity, LiveGarmentPos, LiveGarmentNorm);
 
-				if (USkeletalMeshComponent* GSkel = WeakGarmentSkel.Get(); IsValid(GSkel))
+				bool bReadCheckpointFromGpu = false;
+				if (GpuCheckpointSession.IsValid() && WeakBody.IsValid() && WeakGarmentSkinned.IsValid())
 				{
-					TMap<int32, FClothSimulData> SimMap;
-					FMatrix DummyL2W = FMatrix::Identity;
-					float ClothBlendW = 0.0f;
-					GSkel->GetUpdateClothSimulationData_AnyThread(SimMap, DummyL2W, ClothBlendW);
-					if (ClothBlendW > 1.0e-3f && SimMap.Num() > 0)
+					// Advance engine/scene frame counter in live unpaused PIE so multi-checkpoint SVEs never deduplicate!
+					if (UWorld* W = WeakWorld.Get(); IsValid(W) && W->IsGameWorld() && !W->IsPaused())
 					{
-						if (ReconstructMappedRenderClothFromLiveSim(GarmentMesh, RawGarmentSurf.ActiveLOD, SimMap, LiveGarmentPos))
+						++GFrameCounter;
+						if (W->Scene) W->Scene->IncrementFrameNumber();
+					}
+					const FActualGpuMeshReadbackData* BodyGpu = nullptr;
+					const FActualGpuMeshReadbackData* GarmentGpu = nullptr;
+					if (DispatchAndReadBodyBeforeGarmentGpuGeometry(
+						*GpuCheckpointSession, WeakBody.Get(), WeakGarmentSkinned.Get(), WeakCompanionFaceForGpu.Get(),
+						BodyGpu, GarmentGpu, nullptr, /*bPrepareSession=*/true) &&
+						BodyGpu && GarmentGpu && GarmentGpu->bReadFromGpuVram &&
+						BodyGpu->bVerticesInRenderOrder && GarmentGpu->bVerticesInRenderOrder &&
+						BodyGpu->ActiveLOD == RawBodySurf.ActiveLOD && GarmentGpu->ActiveLOD == RawGarmentSurf.ActiveLOD &&
+						BodyGpu->WorldPositions.Num() == RawBodySurf.RestPos.Num() &&
+						GarmentGpu->WorldPositions.Num() == RawGarmentSurf.RestPos.Num() &&
+						WeakGarmentSkinned.IsValid())
+					{
+						const FTransform GarmentW2L = WeakGarmentSkinned->GetComponentTransform().Inverse();
+						for (int32 bv = 0; bv < LiveBodyPos.Num(); ++bv)
 						{
-							Report.bSteppedLiveClothSimulation = true;
+							if (!BodyGpu->WorldPositions[bv].ContainsNaN())
+							{
+								LiveBodyPos[bv] = FVector3f(GarmentW2L.TransformPosition(BodyGpu->WorldPositions[bv]));
+							}
+							if (BodyGpu->WorldNormals.IsValidIndex(bv) && !BodyGpu->WorldNormals[bv].ContainsNaN())
+							{
+								LiveBodyNorm[bv] = FVector3f(GarmentW2L.TransformVectorNoScale(BodyGpu->WorldNormals[bv]).GetSafeNormal());
+							}
+						}
+						for (int32 gv = 0; gv < LiveGarmentPos.Num(); ++gv)
+						{
+							if (!GarmentGpu->WorldPositions[gv].ContainsNaN())
+							{
+								LiveGarmentPos[gv] = FVector3f(GarmentW2L.TransformPosition(GarmentGpu->WorldPositions[gv]));
+							}
+						}
+						bReadCheckpointFromGpu = true;
+						Report.bUsedGpuVramCheckpoints = true;
+					}
+				}
+
+				if (!bReadCheckpointFromGpu)
+				{
+					if (USkeletalMeshComponent* GSkel = WeakGarmentSkel.Get(); IsValid(GSkel))
+					{
+						TMap<int32, FClothSimulData> SimMap;
+						FMatrix DummyL2W = FMatrix::Identity;
+						float ClothBlendW = 0.0f;
+						GSkel->GetUpdateClothSimulationData_AnyThread(SimMap, DummyL2W, ClothBlendW);
+						if (ClothBlendW > 1.0e-3f && SimMap.Num() > 0)
+						{
+							if (ReconstructMappedRenderClothFromLiveSim(GarmentMesh, RawGarmentSurf.ActiveLOD, SimMap, LiveGarmentPos))
+							{
+								Report.bSteppedLiveClothSimulation = true;
+							}
 						}
 					}
 				}
 				RecordCheckpoint(CheckpointIdx, WalkT, LiveBodyCS, LiveBodyPos, LiveBodyNorm, LiveGarmentPos);
 			};
 
-			// 1. Initial gravity warmup at t = 0 so baseline reflects settled hem height & bell width
+			// 1. Initial gravity warmup at t = 0 + equilibrium convergence check so baseline is never snapped mid-drop!
 			const int32 WarmupSteps = FMath::Max(1, FMath::RoundToInt32(SafeWarmupDur * SafeHz));
 			for (int32 w = 0; w < WarmupSteps; ++w)
 			{
-				StepOneSubstep(0.0f);
+				StepOneSubstep(0.0f, SubDt);
+			}
+			if (Config.bWaitForGravityEquilibrium && Report.bSteppedLiveClothSimulation)
+			{
+				double PrevHemZ = MeasureQuickCurrentHemZCm();
+				float ExtraWarmSec = 0.0f;
+				const int32 BurstSteps = FMath::Max(1, FMath::RoundToInt32(0.15f * SafeHz));
+				while (ExtraWarmSec < 1.50f)
+				{
+					for (int32 w = 0; w < BurstSteps; ++w) StepOneSubstep(0.0f, SubDt);
+					ExtraWarmSec += static_cast<float>(BurstSteps) * SubDt;
+					const double CurHemZ = MeasureQuickCurrentHemZCm();
+					if (FMath::Abs(CurHemZ - PrevHemZ) < 0.12) // < 8 mm/s equilibrium velocity
+					{
+						break;
+					}
+					PrevHemZ = CurHemZ;
+				}
 			}
 			SampleCurrentLiveState(0, 0.0f);
 
 			// 2. Continuous multi-stride walk with ZERO cloth resets!
-			const int32 TotalWalkSteps = FMath::Max(NumCheckpoints - 1, FMath::RoundToInt32(SafeWalkDur * SafeHz));
+			// In PIE hitch stress mode, inject realistic 1.85x frame-time hitch pulses every 12 frames.
+			float AccumulatedWalkT = 0.0f;
 			int32 NextCheckpoint = 1;
-			for (int32 step = 1; step <= TotalWalkSteps; ++step)
+			int32 WalkFrameIdx = 0;
+			const int32 MaxSafetySteps = FMath::Max(NumCheckpoints * 2, FMath::CeilToInt32(SafeWalkDur * SafeHz * 1.5f) + 8);
+			while (AccumulatedWalkT < SafeWalkDur - 1.0e-4f && WalkFrameIdx < MaxSafetySteps)
 			{
-				const float WalkT = static_cast<float>(step) * SubDt;
-				const float ClipT = (SafeWalkDur <= ClipLen + 1.0e-3f)
-					? FMath::Min(WalkT, ClipLen)
-					: FMath::Fmod(WalkT, ClipLen);
-				StepOneSubstep(ClipT);
-
-				const int32 TargetStepForCheckpoint = FMath::Max(1, FMath::RoundToInt32(
-					(static_cast<float>(NextCheckpoint) / static_cast<float>(NumCheckpoints - 1)) * static_cast<float>(TotalWalkSteps)));
-				if (NextCheckpoint < NumCheckpoints && (step >= TargetStepForCheckpoint || step == TotalWalkSteps))
+				++WalkFrameIdx;
+				float ThisDt = SubDt;
+				if (bPieHitchMode && (WalkFrameIdx % 12 == 0))
 				{
-					SampleCurrentLiveState(NextCheckpoint, WalkT);
-					++NextCheckpoint;
+					ThisDt = FMath::Clamp(SubDt * 1.85f, SubDt, 0.050f);
 				}
+				if (AccumulatedWalkT + ThisDt > SafeWalkDur)
+				{
+					ThisDt = FMath::Max(1.0e-3f, SafeWalkDur - AccumulatedWalkT);
+				}
+				AccumulatedWalkT += ThisDt;
+				const float ClipT = (SafeWalkDur <= ClipLen + 1.0e-3f)
+					? FMath::Min(AccumulatedWalkT, ClipLen)
+					: FMath::Fmod(AccumulatedWalkT, ClipLen);
+				StepOneSubstep(ClipT, ThisDt);
+
+				const float TargetCheckpointT = (NextCheckpoint < NumCheckpoints)
+					? (static_cast<float>(NextCheckpoint) / static_cast<float>(NumCheckpoints - 1)) * SafeWalkDur
+					: SafeWalkDur;
+				if (NextCheckpoint < NumCheckpoints && (AccumulatedWalkT + 1.0e-4f >= TargetCheckpointT || AccumulatedWalkT >= SafeWalkDur - 1.0e-4f))
+				{
+					SampleCurrentLiveState(NextCheckpoint, AccumulatedWalkT);
+					++NextCheckpoint;
+					// Under very low PIE FPS + high CheckpointCount, advance past any skipped intermediate slots
+					while (NextCheckpoint < NumCheckpoints - 1 &&
+						AccumulatedWalkT + 1.0e-4f >= (static_cast<float>(NextCheckpoint) / static_cast<float>(NumCheckpoints - 1)) * SafeWalkDur)
+					{
+						++NextCheckpoint;
+					}
+				}
+			}
+			if (NextCheckpoint < NumCheckpoints && Report.Checkpoints.Num() < NumCheckpoints)
+			{
+				SampleCurrentLiveState(NumCheckpoints - 1, AccumulatedWalkT);
 			}
 		}
 		else
@@ -2010,21 +2321,51 @@ namespace ADO_NS
 			return FailWith(TEXT("STRIDE_RATCHET_UNREADABLE_GEOMETRY"), TEXT("Failed to record >= 2 valid walk checkpoints."));
 		}
 
-		// Compute late-walk trough-to-baseline irreversible ratchet rise & linear regression drift slope
+		// Compute late-walk trough-to-baseline irreversible ratchet rise (360-deg mean + anterior sector) & linear drift slope
 		const float BaselineCompZ = Report.Checkpoints[0].PelvisCompensatedHemMeanZCm;
+		const float BaselineAntCompZ = Report.Checkpoints[0].PelvisCompensatedAnteriorHemZCm;
 		const int32 LateStartIdx = FMath::Max(1, Report.EvaluatedCheckpointCount / 2);
 		float MinLateCompZ = FLT_MAX;
+		float MinLateAntCompZ = FLT_MAX;
 		float MinLateBellRet = 1.0f;
 		for (int32 c = LateStartIdx; c < Report.EvaluatedCheckpointCount; ++c)
 		{
 			MinLateCompZ = FMath::Min(MinLateCompZ, Report.Checkpoints[c].PelvisCompensatedHemMeanZCm);
+			MinLateAntCompZ = FMath::Min(MinLateAntCompZ, Report.Checkpoints[c].PelvisCompensatedAnteriorHemZCm);
 			MinLateBellRet = FMath::Min(MinLateBellRet, Report.Checkpoints[c].BellWidthRetentionRatio);
 		}
 		if (MinLateCompZ < FLT_MAX)
 		{
 			Report.NetHemRatchetRiseMm = FMath::Max(0.0f, (MinLateCompZ - BaselineCompZ) * 10.0f);
 		}
+		if (MinLateAntCompZ < FLT_MAX)
+		{
+			Report.AnteriorSectorNetHemRiseMm = FMath::Max(0.0f, (MinLateAntCompZ - BaselineAntCompZ) * 10.0f);
+		}
 		Report.MinLateBellWidthRetentionRatio = MinLateBellRet;
+
+		// Closed-skirt hem circumference vs peak stride envelope ratio — strictly gated on hems that actually
+		// reach below mid-thigh (knee/shin/ankle skirts) so shirts, hip tunics, and mini-skirts above the knee never false-fire!
+		bool bAuditedHemGirthForSkirt = false;
+		if (bBaselineClosedSkirtTube && !Report.bDetectedBifurcatedTrousers && Report.MeasuredHemCircumferenceCm > 5.0f)
+		{
+			double MidThighAboveFloorCm = 52.0;
+			if (LM.ThighL != INDEX_NONE && LM.CalfL != INDEX_NONE)
+			{
+				const double ZHip = FVector::DotProduct(BodyRefCS[LM.ThighL].GetLocation(), CharUp) - static_cast<double>(Report.DetectedFloorZCm);
+				const double ZKnee = FVector::DotProduct(BodyRefCS[LM.CalfL].GetLocation(), CharUp) - static_cast<double>(Report.DetectedFloorZCm);
+				if (ZHip > ZKnee + 6.0)
+				{
+					MidThighAboveFloorCm = FMath::Lerp(ZKnee, ZHip, 0.35);
+				}
+			}
+			if (static_cast<double>(Report.BaselineHemMeanAboveFloorCm) <= MidThighAboveFloorCm && PeakHemHeightStrideSepCm >= 12.0f)
+			{
+				const float RequiredMinGirthCm = 2.0f * PeakHemHeightStrideSepCm + 20.0f; // 2x leg separation at hem height + 2x shin diameter
+				Report.HemGirthToStrideEnvelopeRatio = Report.MeasuredHemCircumferenceCm / FMath::Max(RequiredMinGirthCm, 10.0f);
+				bAuditedHemGirthForSkirt = true;
+			}
+		}
 
 		// Linear regression slope of PelvisCompensatedHemMeanZCm (in mm) vs TimeSec
 		{
@@ -2048,9 +2389,16 @@ namespace ADO_NS
 		{
 			Report.FailureCodes.AddUnique(TEXT("GARMENT_HEM_FLOOR_SAG_STEP_OVER"));
 		}
-		if (Report.NetHemRatchetRiseMm > FMath::Max(Config.MaxAllowedNetHemRiseMm, 1.0f))
+		if (Report.NetHemRatchetRiseMm > FMath::Max(Config.MaxAllowedNetHemRiseMm, 1.0f) ||
+			(Config.MaxAllowedAnteriorHemRiseMm > 0.0f && Report.AnteriorSectorNetHemRiseMm > Config.MaxAllowedAnteriorHemRiseMm))
 		{
 			Report.FailureCodes.AddUnique(TEXT("GARMENT_STRIDE_HEM_RIDEUP_RATCHET"));
+		}
+		if (bAuditedHemGirthForSkirt &&
+			Config.MinAllowedHemGirthToStrideRatio > 0.0f &&
+			Report.HemGirthToStrideEnvelopeRatio < Config.MinAllowedHemGirthToStrideRatio)
+		{
+			Report.FailureCodes.AddUnique(TEXT("GARMENT_HEM_GIRTH_TOO_NARROW_FOR_STRIDE"));
 		}
 		if (!Report.bDetectedBifurcatedTrousers &&
 			(Report.MinLateBellWidthRetentionRatio < Config.MinAllowedBellWidthRetentionRatio ||
@@ -2124,7 +2472,7 @@ namespace ADO_NS
 		}
 
 		Report.SummaryLog = FString::Printf(
-			TEXT("[AgentDataOptics — StrideRatchet] %s (%s) Body=%s Garment=%s Anim=%s Checkpoints=%d Substeps=%d LiveCloth=%d FloorZ=%.1fcm BaseHem=%.1fcm(W=%.1fcm) NetRise=%.1fmm Slope=%.1fmm/s FloorSag=%.1fmm LateBellRet=%.2f ShinWrap=%.2f TunnelVerts=%d"),
+			TEXT("[AgentDataOptics — StrideRatchet] %s (%s) Body=%s Garment=%s Anim=%s Checkpoints=%d Substeps=%d LiveCloth=%d GpuVram=%d PieHitch=%d FloorZ=%.1fcm BaseHem=%.1fcm(W=%.1fcm,Girth=%.1fcm,GirthRatio=%.2f) NetRise=%.1fmm(Ant=%.1fmm) Slope=%.1fmm/s FloorSag=%.1fmm LateBellRet=%.2f ShinWrap=%.2f TunnelVerts=%d WaistPouch=%.1fmm"),
 			Report.bPassed ? TEXT("PASS") : TEXT("FAIL"),
 			*Report.FailureCode,
 			*Report.BodyTargetName,
@@ -2133,15 +2481,21 @@ namespace ADO_NS
 			Report.EvaluatedCheckpointCount,
 			Report.TotalSimulatedSubsteps,
 			Report.bSteppedLiveClothSimulation ? 1 : 0,
+			Report.bUsedGpuVramCheckpoints ? 1 : 0,
+			Report.bUsedPieHitchProfile ? 1 : 0,
 			Report.DetectedFloorZCm,
 			Report.BaselineHemMeanAboveFloorCm,
 			Report.BaselineHemLateralWidthCm,
+			Report.MeasuredHemCircumferenceCm,
+			Report.HemGirthToStrideEnvelopeRatio,
 			Report.NetHemRatchetRiseMm,
+			Report.AnteriorSectorNetHemRiseMm,
 			Report.HemElevationSlopeMmPerSec,
 			Report.WorstFloorSubmergenceMm,
 			Report.MinLateBellWidthRetentionRatio,
 			Report.PeakShinWrapArcFraction,
-			Report.PeakLowerLegTunnelingVertexCount);
+			Report.PeakLowerLegTunnelingVertexCount,
+			Report.PeakWalkWaistPouchBulgeMm);
 
 		FinalizeJsonAndReturn(true);
 		return Report;

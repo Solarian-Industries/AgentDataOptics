@@ -6,6 +6,7 @@
 
 #if ADO_WITH_SILHOUETTE_TRIM_OPTICS
 
+#include "ADO/ADO_OpticsShared.h"
 #include "ADO/ADO_PngStrip.h"
 #include "ADO/ADO_RhiGuards.h"
 
@@ -446,10 +447,26 @@ namespace ADO_NS
 				{
 					// FCaptureSession::PrepareFrameForComponents + GetOrReadGeometry dispatches FGPUSkinCache
 					// before VRAM readback (matching ADO_SkinCache & ADO_SkinWeightOptics).
+					// Auto-discover companion Body/Face on the same actor and dispatch them strictly BEFORE
+					// WeakPrim so any FSceneViewExtension GPU deformer (e.g., cloth skin-contact) reads fresh Body VRAM!
+					USkinnedMeshComponent* CompanionBody = FindCompanionBodySkinnedComponent(PrimComp);
+					USkinnedMeshComponent* CompanionFace = IsValid(CompanionBody) ? FindCompanionFaceSkinnedComponent(CompanionBody) : nullptr;
+					TWeakObjectPtr<USkinnedMeshComponent> WeakCompBody(CompanionBody);
+					TWeakObjectPtr<USkinnedMeshComponent> WeakCompFace(CompanionFace);
 					FCaptureSession Session(PrimComp->GetWorld(), 256, /*bInEnableHardwareRhi=*/true);
 					TArray<UPrimitiveComponent*> Comps;
+					if (IsValid(CompanionBody) && CompanionBody != PrimComp) Comps.Add(CompanionBody);
+					if (IsValid(CompanionFace) && CompanionFace != PrimComp && CompanionFace != CompanionBody) Comps.Add(CompanionFace);
 					Comps.Add(PrimComp);
 					Session.PrepareFrameForComponents(Comps);
+					if (WeakCompBody.IsValid() && WeakCompBody.Get() != WeakPrim.Get())
+					{
+						(void)Session.GetOrReadGeometry(WeakCompBody.Get());
+					}
+					if (WeakCompFace.IsValid() && WeakCompFace.Get() != WeakPrim.Get() && WeakCompFace.Get() != WeakCompBody.Get())
+					{
+						(void)Session.GetOrReadGeometry(WeakCompFace.Get());
+					}
 					if (WeakPrim.IsValid())
 					{
 						if (const FActualGpuMeshReadbackData* GpuPtr = Session.GetOrReadGeometry(WeakPrim.Get()))

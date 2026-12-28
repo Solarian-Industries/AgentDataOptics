@@ -1,0 +1,156 @@
+// Copyright 2026 Solarian Industries LLC. All Rights Reserved.
+// Pure-C++ Consecutive Rendered-Frame Cloth Temporal Jitter, Shading-Normal Flicker &
+// CPU-Solver vs. GPU-Deformer Attribution Optics Lens
+// (ZERO UHT macros, ZERO ChaosCloth plugin link dependency, vendor-safe via ADO_NS / ADO_API).
+
+#pragma once
+
+#include "CoreMinimal.h"
+#include "ADO/ADO_Config.h"
+
+#ifndef ADO_WITH_CLOTH_TEMPORAL_JITTER
+	#define ADO_WITH_CLOTH_TEMPORAL_JITTER 1
+#endif
+
+#if ADO_WITH_CLOTH_TEMPORAL_JITTER
+
+class UAnimSequenceBase;
+class UObject;
+
+namespace ADO_NS
+{
+	struct FClothTemporalJitterConfig
+	{
+		/** SkeletalMesh LOD index to audit (default 0). */
+		int32 ActiveLOD = 0;
+
+		/** Initial settle duration (sec) before recording consecutive frames so initial gravity drop does not register as jitter (default 0.35s). */
+		float WarmupSettleSec = 0.35f;
+
+		/** Number of consecutive rendered frames to capture and differentiate (6..120, default 30). */
+		int32 MeasuredFrameCount = 30;
+
+		/** Target frame rate (Hz) for consecutive frame stepping (default 45.0 FPS matching heavy live PIE; set 60/120 for smoother profiles). */
+		float TargetFps = 45.0f;
+
+		/** When true, injects periodic 1.75x frame-time hitch pulses (every 10 frames) to surface PIE variable-dt jitter (default true). */
+		bool bEnablePieHitchSpikes = true;
+
+		/** When true, preserves UE 5.9's default p.ChaosCloth.UseTimeStepSmoothing=1 during variable-dt stepping; when false, forces 0 for fixed-dt determinism (default true). */
+		bool bPreserveTimeStepSmoothing = true;
+
+		/** Minimum single-frame local vertex step (mm) required to count toward sign-reversing chatter rate (default 0.35 mm). */
+		float MinJitterStepMm = 0.35f;
+
+		/** Maximum allowed RMS 2nd-difference acceleration jitter (mm) in the anterior bust/chest ROI before failing (default 1.25 mm). */
+		float MaxAllowedBustRmsJitterMm = 1.25f;
+
+		/** Maximum allowed peak single-frame non-smooth snap (mm) before failing (default 3.50 mm). */
+		float MaxAllowedPeakFrameSnapMm = 3.50f;
+
+		/** Maximum allowed P95 frame-to-frame shading-normal angular jitter (deg) before flagging CLOTH_SHADING_NORMAL_FLICKER_JITTER (default 12.0 deg; <= 0 disables). */
+		float MaxAllowedNormalFlickerP95Deg = 12.0f;
+
+		/** Whether to restore animation and cloth simulation states on exit (default true). */
+		bool bRestoreStateOnExit = true;
+
+		/** Optional output path for a pure-C++ 4-panel diagnostic strip PNG (Front Jitter Heatmap / Side Jitter Heatmap / CPU vs GPU Attribution / Frame-by-Frame Bust Waveform). */
+		FString OptionalDiagnosticStripPngPath;
+
+		/** Per-panel square pixel resolution for the diagnostic strip PNG (default 384). */
+		int32 StripResolution = 384;
+	};
+
+	struct FClothTemporalJitterReport
+	{
+		bool bPassed = false;
+		bool bUsedHardwareRhi = false;
+		bool bSteppedLiveClothSimulation = false;
+		bool bReadPostDeformerGpuVram = false;
+		FString BodyTargetName;
+		FString GarmentTargetName;
+		FString AnimationName;
+
+		/**
+		 * Primary failure code (or NONE):
+		 * JITTER_INVALID_INPUT,
+		 * JITTER_UNREADABLE_GEOMETRY,
+		 * CLOTH_GPU_DEFORMER_TEMPORAL_JITTER,
+		 * CLOTH_CPU_SOLVER_TEMPORAL_JITTER,
+		 * CLOTH_UNATTRIBUTED_TEMPORAL_JITTER,
+		 * CLOTH_SHADING_NORMAL_FLICKER_JITTER.
+		 */
+		FString FailureCode = TEXT("NONE");
+		TArray<FString> FailureCodes;
+
+		int32 EvaluatedFrameCount = 0;
+		int32 AuditedVertexCount = 0;
+		int32 BustRoiVertexCount = 0;
+
+		/** Global torso-local 2nd-difference temporal jitter metrics across all garment vertices (mm). */
+		float GlobalRmsJitterMm = 0.0f;
+		float GlobalP95JitterMm = 0.0f;
+		float GlobalPeakSnapMm = 0.0f;
+
+		/** Anterior bust/chest ROI 2nd-difference temporal jitter metrics (mm) & sign-reversal chatter rate (0..1). */
+		float BustRmsJitterMm = 0.0f;
+		float BustP95JitterMm = 0.0f;
+		float BustPeakSnapMm = 0.0f;
+		float BustSignFlipChatterRate = 0.0f;
+
+		/** CPU pre-deformer vs GPU post-deformer bust jitter attribution (mm). */
+		float PreDeformerBustRmsJitterMm = 0.0f;
+		float PreDeformerBustPeakSnapMm = 0.0f;
+		float PostDeformerBustRmsJitterMm = 0.0f;
+		float PostDeformerBustPeakSnapMm = 0.0f;
+		float GpuDeformerAddedJitterMm = 0.0f;
+
+		/** Attribution label: None, GpuDeformer, CpuClothSolver, BothCpuAndGpu, ShadingNormals, or Unknown (when pre-deformer CPU baseline was unavailable). */
+		FString PrimaryJitterSource = TEXT("None");
+
+		/** Frame-to-frame shading normal angular jitter in the bust/chest ROI (deg). */
+		float BustNormalFlickerP95Deg = 0.0f;
+		float PeakNormalFlickerDeg = 0.0f;
+
+		/** Region with peak temporal jitter: Bust, Waist, Shoulders, Skirt, or None. */
+		FString WorstJitterRegion = TEXT("None");
+
+		/** Per-frame peak bust snap waveform (mm) for rendered GPU (or active) vertices and pre-deformer CPU baseline. */
+		TArray<float> FrameBustSnapTraceMm;
+		TArray<float> FramePreDeformerBustSnapTraceMm;
+
+		FString DiagnosticStripPngPath;
+		FString SummaryJson;
+		FString SummaryLog;
+	};
+
+	/**
+	 * Steps a live character + garment across N consecutive rendered frames (incrementing GFrameCounter & Scene frame
+	 * number on every frame and dispatching Body + companion Face strictly BEFORE Garment so GPU UMeshDeformer and
+	 * FSceneViewExtension passes execute live on every frame) while simultaneously capturing pre-deformer CPU Chaos
+	 * Cloth positions. Computes torso-local (rigid-motion-invariant) 2nd-difference temporal acceleration jitter,
+	 * sign-reversal chatter rate, and shading-normal flicker to deterministically separate CPU Chaos Cloth / collider
+	 * teleport jitter from GPU deformer snapping. Works in both Live GPU and -NullRHI.
+	 */
+	ADO_API FClothTemporalJitterReport RunClothTemporalJitterOptics(
+		UObject* BodyMeshOrComponent,
+		UObject* GarmentMeshOrComponent,
+		UAnimSequenceBase* OptionalAnimationAsset = nullptr,
+		const FClothTemporalJitterConfig& Config = FClothTemporalJitterConfig());
+
+	/**
+	 * Deterministic pure-math temporal jitter evaluator over pre-recorded consecutive frame vertex/normal sequences
+	 * (in torso-local or component space, with optional per-frame reference transforms subtracted for rigid-motion
+	 * invariance). Used both internally by RunClothTemporalJitterOptics and for analytical calibration tests.
+	 */
+	ADO_API FClothTemporalJitterReport EvaluateClothTemporalJitterFromFrames(
+		const TArray<TArray<FVector>>& RenderedFramePositions,
+		const TArray<TArray<FVector>>* OptionalRenderedFrameNormals,
+		const TArray<TArray<FVector>>* OptionalPreDeformerCpuPositions,
+		const TArray<FTransform>* OptionalFrameReferenceTransforms,
+		const TBitArray<>* OptionalBustRoiMask,
+		const FClothTemporalJitterConfig& Config = FClothTemporalJitterConfig(),
+		const TArray<double>* OptionalFrameTimesSec = nullptr);
+}
+
+#endif // ADO_WITH_CLOTH_TEMPORAL_JITTER

@@ -34,4 +34,18 @@ namespace ADO_NS
 		float MinExpectedFreeDrapeSagMm = 2.0f,
 		const FString& GarmentStyle = TEXT("custom"),
 		const TArray<UPrimitiveComponent*>& OptionalAdditionalSupportComponents = TArray<UPrimitiveComponent*>());
+
+	/**
+	 * Single-call GPU-deformer ablation diff comparing pre-deformer CPU Chaos Cloth / skinned garment positions
+	 * against live post-deformer GPU FGPUSkinCache VRAM (covering any UMeshDeformer or FSceneViewExtension without
+	 * manual CVar toggling). Measures peak/P95 GPU push displacement (mm), normal flip / inversion count,
+	 * pre-vs-post poke-through counts, and pre-vs-post anterior bust-apex clearance.
+	 */
+	ADO_API FGarmentDeformerAblationReport RunGarmentDeformerAblationOptics(
+		UPrimitiveComponent* BodyComponent,
+		UPrimitiveComponent* GarmentComponent,
+		const FString& OptionalStripPngPath = TEXT(""),
+		int32 Resolution = 384,
+		float MaxAllowedDeformerPushMm = 25.0f,
+		float MaxAllowedNormalFlipDeg = 75.0f);
 }

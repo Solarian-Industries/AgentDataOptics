@@ -1686,10 +1686,26 @@ namespace ADO_NS
 			const int32 NumRenderLods = (RD != nullptr) ? RD->LODRenderData.Num() : 0;
 			const int32 NumAssetLods = SkelAssetCheck ? SkelAssetCheck->GetLODNum() : NumRenderLods;
 			const int32 MaxLodIdx = FMath::Max(FMath::Max(NumRenderLods, NumAssetLods) - 1, 0);
+			const int32 MinLodIdx = (SkinnedComp->GetSkinnedAsset() != nullptr && RD != nullptr && RD->LODRenderData.Num() > 0)
+				? FMath::Clamp(SkinnedComp->ComputeMinLOD(), 0, MaxLodIdx)
+				: 0;
 			const int32 ForcedLodOneBased = SkinnedComp->GetForcedLOD();
-			const int32 RequestedLod = (ForcedLodOneBased > 0)
-				? FMath::Clamp(ForcedLodOneBased - 1, 0, MaxLodIdx)
-				: FMath::Clamp(SkinnedComp->GetPredictedLODLevel(), 0, MaxLodIdx);
+			int32 RequestedLod = (ForcedLodOneBased > 0)
+				? FMath::Clamp(ForcedLodOneBased - 1, MinLodIdx, MaxLodIdx)
+				: FMath::Clamp(SkinnedComp->GetPredictedLODLevel(), MinLodIdx, MaxLodIdx);
+			if (RD && SkinnedComp->GetSkinnedAsset() && SkinnedComp->GetMeshObject() != nullptr)
+			{
+				const bool bStreamable = SkinnedComp->GetSkinnedAsset()->IsStreamable();
+				if (bStreamable || !IStreamingManager::Get().IsRenderAssetStreamingEnabled(EStreamableRenderAssetType::SkeletalMesh))
+				{
+					RequestedLod = FMath::Max<int32>(RequestedLod, RD->PendingFirstLODIdx);
+				}
+				if (bStreamable)
+				{
+					RequestedLod = FMath::Max<int32>(RequestedLod, RD->CurrentFirstLODIdx);
+				}
+				RequestedLod = FMath::Clamp(RequestedLod, 0, MaxLodIdx);
+			}
 			const int32 FallbackLod = (SkelAssetCheck && SkelAssetCheck->IsValidLODIndex(RequestedLod) && SkelAssetCheck->HasMeshDescription(RequestedLod))
 				? RequestedLod
 				: 0;

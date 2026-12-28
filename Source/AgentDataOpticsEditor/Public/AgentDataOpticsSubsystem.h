@@ -338,13 +338,16 @@ public:
 	/**
 	 * Two-sided 3D garment-to-body spatial-grid metrology stratified across 7 anatomical zones
 	 * (CollarRim, Shoulders, UpperBack, UpperChest, Sleeves, WaistHips, SkirtDrape) + 3D open-boundary
-	 * collar rim loop detection, underbust drape check, skirt lampshade check, and optional multi-layer
+	 * collar rim loop detection, automatic companion Face discovery on headless modular bodies, dedicated
+	 * anterior bust-apex contact cap (GARMENT_BUST_APEX_AIR_BUFFER), waist/abdomen folded-lip check
+	 * (GARMENT_WAIST_POUCH_FOLD_LIP), underbust drape check, skirt lampshade check, and optional multi-layer
 	 * support surfaces (inner shirt + body union).
 	 * GarmentStyle: "custom" (uses explicit mm args) | "fitted" | "tunic" | "robe" | "cape".
 	 * Sign convention (mm): < PokeThroughFloorMm = skin poke-through; support zone P90 > bound = floating garment.
 	 * Failure codes: INVALID_INPUT, GARMENT_NO_EVALUATED_GEOMETRY, GARMENT_FLOATING_AND_POKE_THROUGH,
 	 * COLLAR_RING_HOVER, GARMENT_FLOATING_SHOULDERS, GARMENT_FLOATING_SUPPORT_ZONE,
-	 * GARMENT_BODY_POKE_THROUGH, GARMENT_SKIRT_LAMPSHADE_BALLOON, or PASS.
+	 * GARMENT_BODY_POKE_THROUGH, GARMENT_BUST_APEX_AIR_BUFFER, GARMENT_WAIST_POUCH_FOLD_LIP,
+	 * GARMENT_SKIRT_LAMPSHADE_BALLOON, or PASS.
 	 */
 	UFUNCTION(BlueprintCallable, Category = "AgentDataOptics|Garment", meta = (AICallable, AIAccessMode = "Read"))
 	FADOGarmentFitReport RunGarmentFitDataOptics(
@@ -365,7 +368,8 @@ public:
 	 * GarmentStyle: "fitted" | "tunic" | "robe" | "cape" | "custom".
 	 * Failure codes: INVALID_INPUT, GARMENT_NO_EVALUATED_GEOMETRY, GARMENT_FLOATING_AND_POKE_THROUGH,
 	 * COLLAR_RING_HOVER, GARMENT_FLOATING_SHOULDERS, GARMENT_FLOATING_SUPPORT_ZONE,
-	 * GARMENT_BODY_POKE_THROUGH, GARMENT_SKIRT_LAMPSHADE_BALLOON, or PASS.
+	 * GARMENT_BODY_POKE_THROUGH, GARMENT_BUST_APEX_AIR_BUFFER, GARMENT_WAIST_POUCH_FOLD_LIP,
+	 * GARMENT_SKIRT_LAMPSHADE_BALLOON, or PASS.
 	 */
 	UFUNCTION(BlueprintCallable, Category = "AgentDataOptics|Garment", meta = (AICallable, AIAccessMode = "Read"))
 	FADOGarmentFitReport RunMultiLayerGarmentFitDataOptics(
@@ -910,6 +914,7 @@ public:
 	 * CLOTH_MAPPING_UNWELDED_SEAM_TEAR_RISK, CLOTH_MAPPING_ISOLATED_STATIC_PIN_PUCKER, CLOTH_MAPPING_ABRUPT_KINEMATIC_TRANSITION_CLIFF,
 	 * CLOTH_HIDDEN_COMPONENT_SIMULATING_LEAK, CLOTH_UNPROXIED_HIGH_POLY_SIM_MESH, CLOTH_EXP_STIFFNESS_DEAD_ZONE,
 	 * CLOTH_ANIM_DRIVE_BONE_SWAY_CONTAMINATION, CLOTH_SELF_COLLISION_DISABLED_ON_FREE_SKIRT,
+	 * CLOTH_EXTERNAL_COLLIDER_NO_SUBSTEP_INTERP, CLOTH_FIXED_SUBSTEPS_LOW_FPS_TUNNEL_RISK,
 	 * CLOTH_TETHER_ANCHORED_TO_LIMB, CLOTH_DOUBLE_WALL_PIN_DESYNC, CLOTH_ZERO_SLACK_OVER_DYNAMIC_TISSUE,
 	 * CLOTH_SELF_FOLD_GASH_OR_HEM_CURL, CLOTH_SUBCLOTH_SLIP_GLUED, CLOTH_STRIDE_INTER_THIGH_SUCTION, or NONE.
 	 */
@@ -926,18 +931,24 @@ public:
 		float MinExpectedSubClothSlipRatio = 0.10f,
 		float MaxAllowedInterThighSuctionMm = 28.0f,
 		const FString& OptionalDiagnosticStripPngPath = TEXT(""),
-		int32 StripResolution = 384);
+		int32 StripResolution = 384,
+		bool bStepLiveClothForAnimation = true,
+		bool bFlagDynamicExternalClothColliders = true,
+		float LowFpsStressTargetFps = 30.0f,
+		float MaxAllowedLowFpsSubstepTravelCm = 3.0f);
 
 	/**
 	 * Audits woven garment drape, two-sided sternum-bridge tension (catching BOTH skin-painted vacuum clefts < 0.25 AND
 	 * outward convex bows > 1.04 / +3.0 mm ahead of the straight L-R bust-apex tangent chord), unbelted underbust drape-lip
-	 * departure angle from vertical gravity plumb, stride-weighted inter-thigh curtain concavity, azimuthal gore-flute
-	 * convexity, 120 Hz walk-cycle ribcage-relative breast-vs-bodice lateral slip ("Medieval Sway" vs glued bodice), and
-	 * optional cinch-belt waist hoop flushness & inner poke-through. Emits a pure-C++ 4-panel Polar Slice & Sagittal Cutaway PNG.
-	 * Units: mm (concavity, outward bow, saddle, sway, cinch gap), ratio 0..1+ (sternum span, gore convexity, lateral drag), deg (lip departure), sec (stride time).
+	 * departure angle from vertical gravity plumb, anterior waist/abdomen outward pouch buckle & lower fold-lip overhang
+	 * (WAIST_POUCH_BUCKLE_OVERHANG), stride-weighted inter-thigh curtain concavity, azimuthal gore-flute convexity,
+	 * two-sided 120 Hz walk-cycle ribcage-relative Medieval Sway (flagging BOTH glued bodice drag > 0.45 AND dead/frozen
+	 * mid-air bust pockets lacking local mound relief < MinExpectedLocalBustSwayReliefMm), and optional cinch-belt waist
+	 * hoop flushness & inner poke-through. Emits a pure-C++ 4-panel Polar Slice & Sagittal Cutaway PNG.
+	 * Units: mm (concavity, outward bow, saddle, waist pouch bulge, sway, local bust relief, cinch gap), ratio 0..1+ (sternum span, gore convexity, lateral drag), deg (lip departure, waist pouch lip), sec (stride time).
 	 * Failure codes: DRAPE_INVALID_INPUT, DRAPE_COMPONENT_DESTROYED, GARMENT_BODY_POKE_THROUGH, CINCH_INNER_POKE_THROUGH,
 	 * CINCH_FLOATING_BAND, SKIRT_INTER_THIGH_SUCTION, WOVEN_BUST_VACUUM_CLEFT, STERNUM_BRIDGE_OUTWARD_BOW,
-	 * UNBELTED_IMF_SHRINK_WRAP, BODICE_LATERAL_SWAY_GLUE, or NONE.
+	 * UNBELTED_IMF_SHRINK_WRAP, WAIST_POUCH_BUCKLE_OVERHANG, BODICE_LATERAL_SWAY_GLUE, BODICE_DEAD_FROZEN_SWAY_POCKET, or NONE.
 	 */
 	UFUNCTION(BlueprintCallable, Category = "AgentDataOptics|Drape", meta = (AICallable, AIAccessMode = "Read"))
 	FADODrapeAndLayeringReport RunDrapeAndLayeringDataOptics(
@@ -954,7 +965,10 @@ public:
 		float MaxAllowedSternumBridgeOutwardBowMm = 3.0f,
 		float MaxAllowedUnbeltedLipDepartureDeg = 32.0f,
 		float MaxAllowedBodiceLateralDragRatio = 0.45f,
-		float MaxAllowedCinchHorizonGapP90Mm = 18.0f);
+		float MaxAllowedCinchHorizonGapP90Mm = 18.0f,
+		float MaxAllowedWaistPouchBulgeMm = 16.0f,
+		float MaxAllowedWaistPouchLipDeg = 38.0f,
+		float MinExpectedLocalBustSwayReliefMm = 1.2f);
 
 	/**
 	 * Slices exact 3D mesh triangles (excluding upperarm/forearm/hand skin-weighted & lateral arm-island triangles)
@@ -1141,7 +1155,7 @@ public:
 	 * Units: mm (irreversible net hem rise, floor submergence), mm/sec (hem elevation drift slope), cm (floor elevation, hem height & lateral width), ratio 0..1 (bell width retention, 12-sector shin wrap fraction), sec (warmup & walk duration), Hz (substeps).
 	 * Failure codes: STRIDE_RATCHET_INVALID_INPUT, STRIDE_RATCHET_UNREADABLE_GEOMETRY, GARMENT_HEM_FLOOR_SAG_STEP_OVER,
 	 * GARMENT_STRIDE_HEM_RIDEUP_RATCHET, GARMENT_LOWER_LEG_WRAP_COLLAPSE, GARMENT_FOOT_OR_SHIN_HEM_TUNNELING,
-	 * STRIDE_RATCHET_DISABLED, or NONE.
+	 * GARMENT_HEM_GIRTH_TOO_NARROW_FOR_STRIDE, STRIDE_RATCHET_DISABLED, or NONE.
 	 */
 	UFUNCTION(BlueprintCallable, Category = "AgentDataOptics|StrideRatchet", meta = (AICallable, AIAccessMode = "Read"))
 	FADOStrideRatchetOpticsReport RunMultiStrideGarmentRatchetOptics(
@@ -1149,7 +1163,7 @@ public:
 		UObject* GarmentMeshOrComponent,
 		UAnimSequenceBase* LocomotionAnimation,
 		int32 ActiveLOD = 0,
-		float InitialSettleSec = 0.25f,
+		float InitialSettleSec = 0.65f,
 		float TotalWalkDurationSec = 4.80f,
 		float SubstepHz = 120.0f,
 		int32 CheckpointCount = 8,
@@ -1158,6 +1172,60 @@ public:
 		float MaxAllowedFloorSubmergenceMm = 18.0f,
 		float MinAllowedBellWidthRetentionRatio = 0.62f,
 		float MaxAllowedShinWrapArcFraction = 0.68f,
+		bool bRestoreStateOnExit = true,
+		const FString& OptionalDiagnosticStripPngPath = TEXT(""),
+		int32 StripResolution = 384,
+		bool bEnablePieHitchStressProfile = false,
+		float TargetPieFps = 45.0f,
+		bool bUseGpuVramReadback = true,
+		float MaxAllowedAnteriorHemRiseMm = 55.0f,
+		float MinAllowedHemGirthToStrideRatio = 0.85f);
+
+	/**
+	 * Single-call GPU-deformer ablation diff comparing pre-deformer CPU Chaos Cloth / skinned garment positions against
+	 * live post-deformer GPU FGPUSkinCache VRAM (with Body + companion Face dispatched strictly BEFORE Garment, covering
+	 * any UMeshDeformer or FSceneViewExtension with zero manual CVar toggles). Measures peak/P95 GPU push offset (mm),
+	 * shading-normal flip / inversion count, pre-vs-post poke-through counts, and pre-vs-post anterior bust-apex gap (mm)
+	 * + pure-C++ 4-panel CPU-vs-GPU diff strip PNG.
+	 * Units: mm (displacement, bust-apex gap), deg (normal flip), counts.
+	 * Failure codes: DEFORMER_ABLATION_INVALID_INPUT, DEFORMER_ABLATION_UNREADABLE_GEOMETRY, DEFORMER_RESIDUAL_POKE_THROUGH,
+	 * DEFORMER_SHADING_NORMAL_INVERSION, DEFORMER_EXCESSIVE_GPU_PUSH_OFFSET, or NONE.
+	 */
+	UFUNCTION(BlueprintCallable, Category = "AgentDataOptics|GarmentFit", meta = (AICallable, AIAccessMode = "Read"))
+	FADOGarmentDeformerAblationReport RunGarmentDeformerAblationOptics(
+		UPrimitiveComponent* BodyComponent,
+		UPrimitiveComponent* GarmentComponent,
+		const FString& OptionalDiagnosticStripPngPath = TEXT(""),
+		int32 Resolution = 384,
+		float MaxAllowedDeformerPushMm = 25.0f,
+		float MaxAllowedNormalFlipDeg = 75.0f);
+
+	/**
+	 * Steps a live character + garment across N consecutive rendered frames (incrementing GFrameCounter & Scene frame
+	 * number on every frame and dispatching Body + companion Face strictly BEFORE Garment so GPU UMeshDeformer and
+	 * FSceneViewExtension passes execute live on every frame) while simultaneously capturing pre-deformer CPU Chaos Cloth
+	 * positions. Computes torso-local (rigid-motion-invariant) 2nd-difference acceleration jitter, sign-reversal chatter
+	 * rate, and shading-normal flicker to deterministically separate CPU Chaos Cloth / external collider teleport jitter
+	 * from GPU deformer snapping. Emits a pure-C++ 4-panel Front/Side Jitter Heatmap, CPU-vs-GPU Attribution, and
+	 * Frame-by-Frame Bust Waveform PNG (Live GPU & -NullRHI).
+	 * Units: mm (RMS/P95/peak jitter, GPU added jitter), deg (normal flicker), ratio 0..1 (sign-flip chatter rate), Hz (TargetFps), sec (warmup).
+	 * Failure codes: JITTER_INVALID_INPUT, JITTER_UNREADABLE_GEOMETRY, CLOTH_GPU_DEFORMER_TEMPORAL_JITTER,
+	 * CLOTH_CPU_SOLVER_TEMPORAL_JITTER, CLOTH_UNATTRIBUTED_TEMPORAL_JITTER, CLOTH_SHADING_NORMAL_FLICKER_JITTER, CLOTH_JITTER_DISABLED, or NONE.
+	 */
+	UFUNCTION(BlueprintCallable, Category = "AgentDataOptics|ClothJitter", meta = (AICallable, AIAccessMode = "Read"))
+	FADOClothTemporalJitterReport RunClothTemporalJitterOptics(
+		UObject* BodyMeshOrComponent,
+		UObject* GarmentMeshOrComponent,
+		UAnimSequenceBase* OptionalAnimationAsset = nullptr,
+		int32 ActiveLOD = 0,
+		float WarmupSettleSec = 0.35f,
+		int32 MeasuredFrameCount = 30,
+		float TargetFps = 45.0f,
+		bool bEnablePieHitchSpikes = true,
+		bool bPreserveTimeStepSmoothing = true,
+		float MaxAllowedBustRmsJitterMm = 1.25f,
+		float MaxAllowedPeakFrameSnapMm = 3.50f,
+		float MaxAllowedNormalFlickerP95Deg = 12.0f,
 		bool bRestoreStateOnExit = true,
 		const FString& OptionalDiagnosticStripPngPath = TEXT(""),
 		int32 StripResolution = 384);
