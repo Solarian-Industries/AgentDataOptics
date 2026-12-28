@@ -7,6 +7,7 @@
 
 #include "CoreMinimal.h"
 #include "ADO/ADO_Config.h"
+#include "ADO/ADO_Types.h"
 
 #ifndef ADO_WITH_DRAPE_AND_LAYERING
 	#define ADO_WITH_DRAPE_AND_LAYERING 1
@@ -61,6 +62,15 @@ namespace ADO_NS
 		/** Minimum expected ribcage-relative local bust-mound anterior relief travel (mm) during walk-cycle breast sway (>= 6 mm excursion) on unbelted woven garments so dead/frozen mid-air bust pockets flag BODICE_DEAD_FROZEN_SWAY_POCKET (default 1.2 mm; <= 0 disables). */
 		float MinExpectedLocalBustSwayReliefMm = 1.2f;
 
+		/** Max allowed sub-apex forward overextension (mm) where cloth BELOW the live breast apex juts further forward than the apex itself before kinking inward, flagging SUB_APEX_FLAT_WEDGE_OVEREXTENSION (default 5.0 mm; <= 0 disables). */
+		float MaxAllowedSubApexOverextensionMm = 5.0f;
+
+		/** Max allowed sharp inward break-off corner turn angle (deg) beneath a sub-apex overhang ramp (>= 8 mm standoff ramp) before flagging SUB_APEX_FLAT_WEDGE_OVEREXTENSION (default 28.0 deg; <= 0 disables). */
+		float MaxAllowedSubApexBreakCornerDeg = 28.0f;
+
+		/** Minimum expected correlated tracking ratio (0..1) of the live cloth drape break-off point relative to live moving breast apex excursion (>= 4 mm) during animation before flagging STATIC_DRAPE_POINT_PINNED_TO_SPINE (default 0.35; <= 0 disables). */
+		float MinExpectedDrapePointTrackingRatio = 0.35f;
+
 		/** Optional external IKRetarget / CopyPoseFromMesh source driver USkeletalMeshComponent to scrub instead of overwriting Body's AnimationMode (auto-discovered via reflection when null). */
 		USkeletalMeshComponent* OptionalAnimationDriverComponent = nullptr;
 	};
@@ -74,7 +84,7 @@ namespace ADO_NS
 		FString GarmentComponentName;
 		FString CinchBeltComponentName;
 
-		/** Primary failure code (or NONE): DRAPE_INVALID_INPUT, DRAPE_COMPONENT_DESTROYED, GARMENT_BODY_POKE_THROUGH, CINCH_INNER_POKE_THROUGH, CINCH_FLOATING_BAND, SKIRT_INTER_THIGH_SUCTION, WOVEN_BUST_VACUUM_CLEFT, STERNUM_BRIDGE_OUTWARD_BOW, UNBELTED_IMF_SHRINK_WRAP, WAIST_POUCH_BUCKLE_OVERHANG, BODICE_LATERAL_SWAY_GLUE, BODICE_DEAD_FROZEN_SWAY_POCKET. */
+		/** Primary failure code (or NONE): DRAPE_INVALID_INPUT, DRAPE_COMPONENT_DESTROYED, GARMENT_BODY_POKE_THROUGH, CINCH_INNER_POKE_THROUGH, CINCH_FLOATING_BAND, SKIRT_INTER_THIGH_SUCTION, WOVEN_BUST_VACUUM_CLEFT, STERNUM_BRIDGE_OUTWARD_BOW, UNBELTED_IMF_SHRINK_WRAP, WAIST_POUCH_BUCKLE_OVERHANG, SUB_APEX_FLAT_WEDGE_OVEREXTENSION, STATIC_DRAPE_POINT_PINNED_TO_SPINE, BODICE_LATERAL_SWAY_GLUE, BODICE_DEAD_FROZEN_SWAY_POCKET. */
 		FString FailureCode = TEXT("NONE");
 		TArray<FString> FailureCodes;
 
@@ -120,6 +130,18 @@ namespace ADO_NS
 		/** Count of anterior waist/abdomen backward-folded pouch-lip triangles (filtered against double-wall inner linings). */
 		int32 WaistPouchFoldTriCount = 0;
 
+		/** Sub-apex flat overextension wedge & coarse silhouette faceting metrics along left/right breast sagittal meridians. */
+		float SubApexForwardOverextensionMm = 0.0f;
+		float SubApexWedgeStandoffRampMm = 0.0f;
+		float SubApexBreakOffCornerDeg = 0.0f;
+		float UpperBustSilhouetteFacetMaxDeg = 0.0f;
+
+		/** Dynamic animation drape-point alignment tracking (detects AnimDrive pinning the anterior drape lip to static spine_04 while breasts move behind it). */
+		float BreastApexDynamicExcursionMm = 0.0f;
+		float ClothDrapePointTravelMm = 0.0f;
+		float DrapePointTrackingRatio = 1.0f;
+		float PeakDrapePointLagMm = 0.0f;
+
 		/** 90th-percentile radial gap (mm) between an optional cinch belt's inner waist hoop and the underlying garment along the cinch horizon. */
 		float CinchHorizonGapP90Mm = 0.0f;
 
@@ -132,7 +154,9 @@ namespace ADO_NS
 		bool bDetectedBifurcatedLowerGarment = false;
 		bool bDetectedOpenVerticalFront = false;
 
+		TArray<FOpticsVertexOffender> TopOffenders;
 		FString DiagnosticStripPngPath;
+		FString SummaryJson;
 		FString SummaryLog;
 	};
 

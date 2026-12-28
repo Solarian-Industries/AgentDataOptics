@@ -22,6 +22,7 @@
 #include "AnimationRuntime.h"
 #include "BoneContainer.h"
 #include "BonePose.h"
+#include "ClothCollisionSource.h"
 #include "ClothingAsset.h"
 #include "Components/PrimitiveComponent.h"
 #include "Components/SkeletalMeshComponent.h"
@@ -2611,10 +2612,69 @@ namespace ADO_NS
 
 		// 4. Uncovered skin check on collider-covered bones (prevents cloth/ragdoll poke-through from undersized capsules)
 		TSet<int32> CoveredBones;
+		TBitArray<> IsSoftTissueBone(false, FMath::Max(NumBones, 1));
+		for (int32 b = 0; b < NumBones; ++b)
+		{
+			const FString BLow = RefSkel.GetBoneName(b).ToString().ToLower();
+			if (BLow.Contains(TEXT("breast")) || BLow.Contains(TEXT("pec")) || BLow.Contains(TEXT("glute")) ||
+				BLow.Contains(TEXT("nipple")) || BLow.StartsWith(TEXT("pp_breast")) || BLow.Contains(TEXT("breastdyn")) ||
+				BLow.Contains(TEXT("pp_glute")))
+			{
+				IsSoftTissueBone[b] = true;
+			}
+		}
+
+		TSet<int32> SoftTissueDynamicCoveredBones;
 		for (const FColliderPrimitiveInstance& Prim : AllPrims)
 		{
 			CoveredBones.Add(Prim.BoneIndex);
+			if (IsSoftTissueBone.IsValidIndex(Prim.BoneIndex) && IsSoftTissueBone[Prim.BoneIndex])
+			{
+				SoftTissueDynamicCoveredBones.Add(Prim.BoneIndex);
+			}
 		}
+		// Only credit soft-tissue child bones that ACTUALLY have a dedicated USkeletalBodySetup in PrimaryPA,
+		// CompanionPA, or an active cloth collision source PhysicsAsset on the audited garment (e.g. dynamic
+		// PP_BreastDyn_* slots whose static RestPose radius may be retracted/zero — NEVER blindly exempt bones
+		// that have no body setup at all!).
+		auto RegisterSoftTissueSetupsFromPA = [&](const UPhysicsAsset* InPA)
+		{
+			if (!IsValid(InPA)) return;
+			for (const TObjectPtr<USkeletalBodySetup>& Setup : InPA->SkeletalBodySetups)
+			{
+				if (!IsValid(Setup)) continue;
+				const int32 BIdx = RefSkel.FindBoneIndex(Setup->BoneName);
+				if (BIdx != INDEX_NONE && IsSoftTissueBone.IsValidIndex(BIdx) && IsSoftTissueBone[BIdx])
+				{
+					SoftTissueDynamicCoveredBones.Add(BIdx);
+				}
+			}
+		};
+		RegisterSoftTissueSetupsFromPA(PrimaryPA);
+		RegisterSoftTissueSetupsFromPA(CompanionPA);
+		if (const USkeletalMeshComponent* GarmentSkelForSources = Cast<USkeletalMeshComponent>(OptionalGarmentMeshOrComponent))
+		{
+			for (const FClothCollisionSource& Src : GarmentSkelForSources->GetClothCollisionSources())
+			{
+				RegisterSoftTissueSetupsFromPA(Src.SourcePhysicsAsset.Get());
+			}
+		}
+
+		// Credit dynamic soft-tissue parent torso bones ONLY when DomBone is NOT itself a soft-tissue bone
+		// (so uncovered skin on breast/pec/glute bones themselves still fails COLLIDER_UNCOVERED_LIMB_GAP!),
+		// while spine_04 anterior breast skin weighted partially to spine_04 + a covered pp_Breast child does not false-fail.
+		auto VertexHasDedicatedSoftTissueBoneWeight = [&](int32 VertIdx) -> bool
+		{
+			if (SoftTissueDynamicCoveredBones.Num() == 0 || !Mesh.Influences.IsValidIndex(VertIdx)) return false;
+			for (const FBoneWeightPair& BW : Mesh.Influences[VertIdx])
+			{
+				if (BW.Weight >= 0.05f && SoftTissueDynamicCoveredBones.Contains(BW.BoneIndex))
+				{
+					return true;
+				}
+			}
+			return false;
+		};
 		const double GarmentReachMarginCm = FMath::Max(2.5, static_cast<double>(EffectiveGarmentThicknessCm) * 3.0);
 		FVector WorstUncoveredPos = FVector::ZeroVector;
 		for (int32 v = 0; v < Mesh.RestPositions.Num(); ++v)
@@ -2622,6 +2682,11 @@ namespace ADO_NS
 			if (!Mesh.ValidVertexMask[v] || Mesh.Influences[v].Num() == 0) continue;
 			const int32 DomBone = Mesh.Influences[v][0].BoneIndex;
 			if (!CoveredBones.Contains(DomBone)) continue;
+			const bool bDomIsSoftTissue = IsSoftTissueBone.IsValidIndex(DomBone) && IsSoftTissueBone[DomBone];
+			if (!bDomIsSoftTissue && VertexHasDedicatedSoftTissueBoneWeight(v))
+			{
+				continue;
+			}
 			const FVector3f& Pf = Mesh.RestPositions[v];
 			if (Pf.ContainsNaN() || Pf.GetAbsMax() >= 1.0e5f) continue;
 			const FVector P(Pf);

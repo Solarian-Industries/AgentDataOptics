@@ -19,6 +19,7 @@ public class AgentDataOpticsGroom : ModuleRules
 		{
 			"AgentDataOpticsCore",
 			"AnimationCore",
+			"Json",
 			"MeshDescription",
 			"RenderCore",
 			"RHI",

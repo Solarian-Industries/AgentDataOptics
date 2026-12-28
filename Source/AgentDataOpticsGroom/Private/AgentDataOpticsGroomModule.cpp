@@ -21,6 +21,7 @@ void FAgentDataOpticsGroomModule::StartupModule()
 	Hooks.DoesMaterialSlotRequireHairStrandsUsage = &ADO_NS::GroomImpl::DoesGroomMaterialSlotRequireHairStrandsUsageImpl;
 	Hooks.HasZeroRbfGlobalInterpCrashHazard = &ADO_NS::GroomImpl::HasZeroRbfGlobalInterpolationRdgCrashHazardImpl;
 	Hooks.RebuildBindingAndRefreshComponent = &ADO_NS::GroomImpl::RebuildGroomBindingAndRefreshComponentImpl;
+	Hooks.AuditGroomGravityDrape = &ADO_NS::GroomImpl::AuditGroomGravityDrapeOpticsImpl;
 	ADO_NS::RegisterGroomBackend(Hooks);
 }
 

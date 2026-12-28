@@ -14,16 +14,22 @@
 #include "Components/SkeletalMeshComponent.h"
 #include "Components/SkinnedMeshComponent.h"
 #include "Components/StaticMeshComponent.h"
+#include "Dom/JsonObject.h"
 #include "Engine/SkeletalMesh.h"
 #include "Engine/StaticMesh.h"
 #include "Engine/Texture2D.h"
 #include "Engine/World.h"
 #include "GameFramework/Actor.h"
+#include "HAL/FileManager.h"
 #include "ImageCore.h"
 #include "Materials/MaterialInterface.h"
+#include "Misc/Paths.h"
 #include "Misc/ScopeExit.h"
 #include "PreviewScene.h"
 #include "Rendering/SkeletalMeshRenderData.h"
+#include "Serialization/JsonSerializer.h"
+#include "Serialization/JsonWriter.h"
+#include "UObject/UnrealType.h"
 #if WITH_EDITOR
 #include "TextureCompiler.h"
 #endif
@@ -1732,6 +1738,902 @@ namespace ADO_NS
 			Report.CollapsedOrExplodedMorphLodCount,
 			Report.PigmentToSulcusDriftMm);
 
+		return Report;
+	}
+
+	namespace DressedProtrusionInternal
+	{
+		struct FReflectedControlHandle
+		{
+			TWeakObjectPtr<UActorComponent> TargetComp;
+			const FProperty* Prop = nullptr;
+			UFunction* SetterFn = nullptr;
+			bool bIsBool = false;
+			double SavedValue = 0.0;
+			bool bValid = false;
+
+			bool ApplyValue(float Val) const
+			{
+				UActorComponent* C = TargetComp.Get();
+				if (!bValid || !IsValid(C)) return false;
+				if (Prop)
+				{
+					if (const FBoolProperty* BP = CastField<FBoolProperty>(Prop))
+					{
+						BP->SetPropertyValue_InContainer(C, Val >= 0.5f);
+						return true;
+					}
+					if (const FNumericProperty* NP = CastField<FNumericProperty>(Prop))
+					{
+						if (NP->IsFloatingPoint())
+						{
+							NP->SetFloatingPointPropertyValue(Prop->ContainerPtrToValuePtr<void>(C), static_cast<double>(Val));
+							return true;
+						}
+						if (NP->IsInteger())
+						{
+							NP->SetIntPropertyValue(Prop->ContainerPtrToValuePtr<void>(C), static_cast<int64>(FMath::RoundToInt(Val)));
+							return true;
+						}
+					}
+				}
+				if (SetterFn && SetterFn->ParmsSize > 0 && SetterFn->GetReturnProperty() == nullptr)
+				{
+					TArray<uint8> Parms;
+					Parms.SetNumZeroed(SetterFn->ParmsSize);
+					bool bWroteArg = false;
+					for (TFieldIterator<FProperty> It(SetterFn); It; ++It)
+					{
+						if (!It->HasAnyPropertyFlags(CPF_Parm) || It->HasAnyPropertyFlags(CPF_OutParm | CPF_ReturnParm)) continue;
+						if (const FBoolProperty* BP = CastField<FBoolProperty>(*It))
+						{
+							BP->SetPropertyValue_InContainer(Parms.GetData(), Val >= 0.5f);
+							bWroteArg = true;
+							break;
+						}
+						if (const FNumericProperty* NP = CastField<FNumericProperty>(*It))
+						{
+							if (NP->IsFloatingPoint()) NP->SetFloatingPointPropertyValue(It->ContainerPtrToValuePtr<void>(Parms.GetData()), static_cast<double>(Val));
+							else if (NP->IsInteger()) NP->SetIntPropertyValue(It->ContainerPtrToValuePtr<void>(Parms.GetData()), static_cast<int64>(FMath::RoundToInt(Val)));
+							bWroteArg = true;
+							break;
+						}
+					}
+					if (!bWroteArg) return false;
+					C->ProcessEvent(SetterFn, Parms.GetData());
+					return true;
+				}
+				return false;
+			}
+		};
+
+		static bool FindReflectedActorControl(AActor* OwnerActor, FName ControlName, FReflectedControlHandle& OutHandle)
+		{
+			OutHandle = FReflectedControlHandle();
+			if (!IsValid(OwnerActor) || ControlName.IsNone()) return false;
+			const FString CtrlStr = ControlName.ToString();
+			const FString SetterStr = FString::Printf(TEXT("Set%s"), *CtrlStr);
+			const FString GetterStr = FString::Printf(TEXT("Get%s"), *CtrlStr);
+			const FString IsGetterStr = FString::Printf(TEXT("Is%s"), *CtrlStr);
+
+			for (UActorComponent* Comp : OwnerActor->GetComponents())
+			{
+				if (!IsValid(Comp) || !Comp->IsRegistered()) continue;
+				if (const FProperty* Prop = Comp->GetClass()->FindPropertyByName(ControlName))
+				{
+					if (const FBoolProperty* BP = CastField<FBoolProperty>(Prop))
+					{
+						OutHandle.TargetComp = Comp;
+						OutHandle.Prop = Prop;
+						OutHandle.bIsBool = true;
+						OutHandle.SavedValue = BP->GetPropertyValue_InContainer(Comp) ? 1.0 : 0.0;
+						OutHandle.bValid = true;
+						return true;
+					}
+					if (const FNumericProperty* NP = CastField<FNumericProperty>(Prop))
+					{
+						OutHandle.TargetComp = Comp;
+						OutHandle.Prop = Prop;
+						OutHandle.SavedValue = NP->IsFloatingPoint()
+							? NP->GetFloatingPointPropertyValue(Prop->ContainerPtrToValuePtr<void>(Comp))
+							: static_cast<double>(NP->GetSignedIntPropertyValue(Prop->ContainerPtrToValuePtr<void>(Comp)));
+						OutHandle.bValid = true;
+						return true;
+					}
+				}
+				if (UFunction* Fn = Comp->FindFunction(FName(*SetterStr)))
+				{
+					if (Fn->GetReturnProperty() != nullptr || Fn->ParmsSize == 0) continue;
+					int32 InputParms = 0;
+					bool bAllParmsPlainPodScalar = true;
+					bool bHasOutParm = false;
+					for (TFieldIterator<FProperty> It(Fn); It; ++It)
+					{
+						if (!It->HasAnyPropertyFlags(CPF_Parm)) continue; // Ignore Blueprint local variables (offsets >= ParmsSize!)
+						if (It->HasAnyPropertyFlags(CPF_OutParm | CPF_ReturnParm))
+						{
+							bHasOutParm = true;
+							continue;
+						}
+						++InputParms;
+						if (!CastField<FBoolProperty>(*It) && !CastField<FNumericProperty>(*It))
+						{
+							bAllParmsPlainPodScalar = false;
+						}
+					}
+					if (InputParms == 1 && !bHasOutParm && bAllParmsPlainPodScalar)
+					{
+						OutHandle.TargetComp = Comp;
+						OutHandle.SetterFn = Fn;
+						OutHandle.SavedValue = 0.0;
+						// Snapshot existing live value via zero-arg Get<Name> / Is<Name> when available
+						auto TryReadGetter = [&](const FString& GetFnName) -> bool
+						{
+							UFunction* GetFn = Comp->FindFunction(FName(*GetFnName));
+							if (!GetFn || GetFn->ParmsSize == 0) return false;
+							const FProperty* RetProp = GetFn->GetReturnProperty();
+							if (!RetProp || (!CastField<FBoolProperty>(RetProp) && !CastField<FNumericProperty>(RetProp))) return false;
+							for (TFieldIterator<FProperty> It(GetFn); It; ++It)
+							{
+								if (!It->HasAnyPropertyFlags(CPF_Parm)) continue;
+								if (*It != RetProp) return false; // Must be strictly 0-input + 1 scalar return
+							}
+							TArray<uint8> RetParms;
+							RetParms.SetNumZeroed(GetFn->ParmsSize);
+							Comp->ProcessEvent(GetFn, RetParms.GetData());
+							if (const FBoolProperty* BP = CastField<FBoolProperty>(RetProp))
+							{
+								OutHandle.bIsBool = true;
+								OutHandle.SavedValue = BP->GetPropertyValue_InContainer(RetParms.GetData()) ? 1.0 : 0.0;
+								return true;
+							}
+							if (const FNumericProperty* NP = CastField<FNumericProperty>(RetProp))
+							{
+								OutHandle.SavedValue = NP->IsFloatingPoint()
+									? NP->GetFloatingPointPropertyValue(RetProp->ContainerPtrToValuePtr<void>(RetParms.GetData()))
+									: static_cast<double>(NP->GetSignedIntPropertyValue(RetProp->ContainerPtrToValuePtr<void>(RetParms.GetData())));
+								return true;
+							}
+							return false;
+						};
+						if (!TryReadGetter(GetterStr))
+						{
+							TryReadGetter(IsGetterStr);
+						}
+						OutHandle.bValid = true;
+						return true;
+					}
+				}
+			}
+			return false;
+		}
+
+		static void PopulateProtrusionJson(FDressedProtrusionPreservationReport& Report)
+		{
+			TSharedRef<FJsonObject> Root = MakeShared<FJsonObject>();
+			Root->SetBoolField(TEXT("passed"), Report.bPassed);
+			Root->SetBoolField(TEXT("used_hardware_rhi"), Report.bUsedHardwareRhi);
+			Root->SetBoolField(TEXT("toggled_via_morph"), Report.bToggledStateViaMorph);
+			Root->SetBoolField(TEXT("toggled_via_component_reflection"), Report.bToggledStateViaComponentReflection);
+			Root->SetStringField(TEXT("body_target"), Report.BodyTargetName);
+			Root->SetStringField(TEXT("garment_target"), Report.GarmentTargetName);
+			Root->SetStringField(TEXT("state_b_control"), Report.StateBControlName);
+			Root->SetStringField(TEXT("failure_code"), Report.FailureCode);
+			TArray<TSharedPtr<FJsonValue>> CodesArr;
+			for (const FString& C : Report.FailureCodes) CodesArr.Add(MakeShared<FJsonValueString>(C));
+			Root->SetArrayField(TEXT("failure_codes"), CodesArr);
+			Root->SetNumberField(TEXT("body_state_b_apex_relief_gain_mm"), Report.BodyStateBApexReliefGainMm);
+			Root->SetNumberField(TEXT("body_static_apex_prominence_mm"), Report.BodyStaticApexProminenceMm);
+			Root->SetNumberField(TEXT("garment_state_b_printing_gain_mm"), Report.GarmentStateBPrintingGainMm);
+			Root->SetNumberField(TEXT("garment_state_b_normal_tilt_gain_deg"), Report.GarmentStateBNormalTiltGainDeg);
+			Root->SetNumberField(TEXT("expected_min_garment_printing_mm"), Report.ExpectedMinGarmentPrintingMm);
+			Root->SetNumberField(TEXT("state_b_min_clearance_mm"), Report.StateBMinClearanceMm);
+			Root->SetNumberField(TEXT("state_b_apex_poke_vertex_count"), Report.StateBApexPokeVertexCount);
+			TArray<TSharedPtr<FJsonValue>> OffArr;
+			for (const FOpticsVertexOffender& Off : Report.TopOffenders)
+			{
+				TSharedRef<FJsonObject> JO = MakeShared<FJsonObject>();
+				JO->SetNumberField(TEXT("vertex_index"), Off.VertexIndex);
+				JO->SetStringField(TEXT("issue_type"), Off.IssueType);
+				JO->SetStringField(TEXT("region"), Off.RegionName);
+				JO->SetNumberField(TEXT("severity_mm"), Off.SeverityMm);
+				JO->SetNumberField(TEXT("secondary_metric_mm"), Off.SecondaryMetricMm);
+				JO->SetNumberField(TEXT("x_cm"), Off.LocationCm.X);
+				JO->SetNumberField(TEXT("y_cm"), Off.LocationCm.Y);
+				JO->SetNumberField(TEXT("z_cm"), Off.LocationCm.Z);
+				JO->SetStringField(TEXT("detail"), Off.Detail);
+				OffArr.Add(MakeShared<FJsonValueObject>(JO));
+			}
+			Root->SetArrayField(TEXT("top_offenders"), OffArr);
+			Root->SetStringField(TEXT("diagnostic_strip_png_path"), Report.DiagnosticStripPngPath);
+			TSharedRef<TJsonWriter<>> Writer = TJsonWriterFactory<>::Create(&Report.SummaryJson);
+			FJsonSerializer::Serialize(Root, Writer);
+		}
+	}
+
+	FDressedProtrusionPreservationReport AuditDressedProtrusionAndAnatomyPreservation(
+		UObject* BodyMeshOrComponent,
+		UObject* GarmentMeshOrComponent,
+		const FDressedProtrusionPreservationConfig& Config)
+	{
+		FDressedProtrusionPreservationReport Report;
+		auto FailWith = [&](const TCHAR* Code, const FString& Msg) -> FDressedProtrusionPreservationReport
+		{
+			Report.bPassed = false;
+			Report.FailureCode = Code;
+			Report.FailureCodes.AddUnique(Code);
+			Report.SummaryLog = FString::Printf(TEXT("[AgentDataOptics — DressedProtrusion] FAIL (%s): %s"), Code, *Msg);
+			DressedProtrusionInternal::PopulateProtrusionJson(Report);
+			return Report;
+		};
+
+		UPrimitiveComponent* BodyPrim = Cast<UPrimitiveComponent>(BodyMeshOrComponent);
+		UPrimitiveComponent* GarmentPrim = Cast<UPrimitiveComponent>(GarmentMeshOrComponent);
+		if (!IsValid(BodyPrim) || !IsValid(GarmentPrim) || BodyPrim == GarmentPrim ||
+			BodyPrim->IsTemplate() || GarmentPrim->IsTemplate() || !BodyPrim->IsRegistered() || !GarmentPrim->IsRegistered())
+		{
+			return FailWith(TEXT("PROTRUSION_INVALID_INPUT"), TEXT("Body and Garment must be distinct live registered UPrimitiveComponents."));
+		}
+		UWorld* LiveWorld = GarmentPrim->GetWorld() ? GarmentPrim->GetWorld() : BodyPrim->GetWorld();
+		if (!IsValid(LiveWorld))
+		{
+			return FailWith(TEXT("PROTRUSION_INVALID_INPUT"), TEXT("Components are not attached to a valid UWorld."));
+		}
+
+		Report.BodyTargetName = BodyPrim->GetName();
+		Report.GarmentTargetName = GarmentPrim->GetName();
+		Report.StateBControlName = Config.StateBControlName.IsNone() ? TEXT("LiveState") : Config.StateBControlName.ToString();
+
+		USkeletalMeshComponent* BodySkel = Cast<USkeletalMeshComponent>(BodyPrim);
+		USkinnedMeshComponent* BodySkinned = Cast<USkinnedMeshComponent>(BodyPrim);
+		USkeletalMeshComponent* GarmentSkel = Cast<USkeletalMeshComponent>(GarmentPrim);
+		USkinnedMeshComponent* GarmentSkinned = Cast<USkinnedMeshComponent>(GarmentPrim);
+		USkinnedMeshComponent* FaceSkinned = BodySkinned ? FindCompanionFaceSkinnedComponent(BodySkinned) : nullptr;
+
+		const bool bHardwareRhi = (!GUsingNullRHI && GDynamicRHI != nullptr && FApp::CanEverRender());
+		Report.bUsedHardwareRhi = bHardwareRhi;
+		FCaptureSession Session(LiveWorld, FMath::Clamp(Config.Resolution, 192, 768), /*bInEnableHardwareRhi=*/bHardwareRhi);
+
+		// Determine how StateBControlName drives State A <-> State B (MorphTarget OR reflected ActorComponent control!)
+		bool bUseBodyMorph = false;
+		bool bUseGarmentMorph = false;
+		TMap<FName, float> SavedBodyCurves, SavedGarmentCurves;
+		if (!Config.StateBControlName.IsNone())
+		{
+			if (BodySkel && BodySkel->GetSkeletalMeshAsset() &&
+				BodyGloveOpticsInternal::FindMorphTargetSafe(BodySkel->GetSkeletalMeshAsset(), Config.StateBControlName) != nullptr)
+			{
+				bUseBodyMorph = true;
+				SavedBodyCurves = BodySkel->GetMorphTargetCurves();
+			}
+			if (GarmentSkel && GarmentSkel->GetSkeletalMeshAsset() &&
+				BodyGloveOpticsInternal::FindMorphTargetSafe(GarmentSkel->GetSkeletalMeshAsset(), Config.StateBControlName) != nullptr)
+			{
+				bUseGarmentMorph = true;
+				SavedGarmentCurves = GarmentSkel->GetMorphTargetCurves();
+			}
+		}
+		DressedProtrusionInternal::FReflectedControlHandle ReflectedCtrl;
+		if (!Config.StateBControlName.IsNone() && !bUseBodyMorph && !bUseGarmentMorph)
+		{
+			if (DressedProtrusionInternal::FindReflectedActorControl(BodyPrim->GetOwner(), Config.StateBControlName, ReflectedCtrl))
+			{
+				Report.bToggledStateViaComponentReflection = true;
+			}
+		}
+		Report.bToggledStateViaMorph = (bUseBodyMorph || bUseGarmentMorph);
+		if (!Config.StateBControlName.IsNone() && !Report.bToggledStateViaMorph && !Report.bToggledStateViaComponentReflection)
+		{
+			return FailWith(TEXT("PROTRUSION_INVALID_INPUT"),
+				FString::Printf(TEXT("StateBControlName '%s' was not found as a MorphTarget on Body/Garment or as a reflected scalar/bool property or Set%s() function on Body's actor components."),
+					*Config.StateBControlName.ToString(), *Config.StateBControlName.ToString()));
+		}
+
+		// Guard Body & Garment skeletal/cloth editor stepping and suppress notifies cleanly via RAII
+		FSkeletalAuditGuardOptions BodyGuardOpts;
+		BodyGuardOpts.bEnableEditorAnimation = true;
+		BodyGuardOpts.bSuppressNotifies = true;
+		FScopedSkeletalAuditGuard BodyAuditGuard;
+		if (IsValid(BodySkel)) BodyAuditGuard.Attach(BodySkel, BodyGuardOpts);
+
+		FSkeletalAuditGuardOptions GarmGuardOpts;
+		GarmGuardOpts.bEnableEditorAnimation = true;
+		GarmGuardOpts.bEnableEditorCloth = true;
+		GarmGuardOpts.bSuppressNotifies = true;
+		GarmGuardOpts.bCreateTempClothActorsIfNeeded = true;
+		GarmGuardOpts.bRecreateClothOnRestore = true;
+		FScopedSkeletalAuditGuard GarmentAuditGuard;
+		if (IsValid(GarmentSkel) && GarmentSkel != BodySkel) GarmentAuditGuard.Attach(GarmentSkel, GarmGuardOpts);
+
+		TWeakObjectPtr<UPrimitiveComponent> WeakBodyPrim(BodyPrim);
+		TWeakObjectPtr<UPrimitiveComponent> WeakGarmentPrim(GarmentPrim);
+		TWeakObjectPtr<USkeletalMeshComponent> WeakBodySkel(BodySkel);
+		TWeakObjectPtr<USkeletalMeshComponent> WeakGarmentSkel(GarmentSkel);
+		TWeakObjectPtr<USkinnedMeshComponent> WeakGarmentSkinned(GarmentSkinned);
+		TWeakObjectPtr<USkinnedMeshComponent> WeakFace(FaceSkinned);
+		TWeakObjectPtr<UWorld> WeakWorld(LiveWorld);
+
+		ON_SCOPE_EXIT
+		{
+			if (bUseBodyMorph)
+			{
+				if (USkeletalMeshComponent* B = WeakBodySkel.Get(); IsValid(B))
+				{
+					B->ClearMorphTargets();
+					for (const TPair<FName, float>& KVP : SavedBodyCurves) B->SetMorphTarget(KVP.Key, KVP.Value, false);
+					RefreshComponentMorphCurvesWithoutAnimEval(B, /*bAlsoRefreshLeaderFollowers=*/true, /*bFlushEndOfFrame=*/true);
+				}
+			}
+			if (bUseGarmentMorph)
+			{
+				if (USkeletalMeshComponent* G = WeakGarmentSkel.Get(); IsValid(G))
+				{
+					G->ClearMorphTargets();
+					for (const TPair<FName, float>& KVP : SavedGarmentCurves) G->SetMorphTarget(KVP.Key, KVP.Value, false);
+					RefreshComponentMorphCurvesWithoutAnimEval(G, /*bAlsoRefreshLeaderFollowers=*/false, /*bFlushEndOfFrame=*/true);
+				}
+			}
+			if (ReflectedCtrl.bValid)
+			{
+				ReflectedCtrl.ApplyValue(static_cast<float>(ReflectedCtrl.SavedValue));
+				if (USkeletalMeshComponent* B = WeakBodySkel.Get(); IsValid(B))
+				{
+					TickActorNonSkeletalHelperComponents(B->GetOwner(), 1.0f / 60.0f);
+					if (USkeletalMeshComponent* B2 = WeakBodySkel.Get(); IsValid(B2))
+					{
+						B2->TickAnimation(0.0f, false);
+						if (USkeletalMeshComponent* B3 = WeakBodySkel.Get(); IsValid(B3))
+						{
+							B3->RefreshBoneTransforms(nullptr);
+							FinalizeBoneTransformsAndRefreshFollowers(B3, /*bMarkRenderDirty=*/true);
+						}
+					}
+				}
+			}
+			if (USkinnedMeshComponent* GReset = WeakGarmentSkinned.Get(); IsValid(GReset))
+			{
+				ResetClothSimulationAfterPoseRestore(GReset);
+			}
+			if (UWorld* W = WeakWorld.Get(); IsValid(W))
+			{
+				W->SendAllEndOfFrameUpdates();
+			}
+		};
+
+		auto ApplyControlStateAndSettle = [&](float TargetVal)
+		{
+			if (bUseBodyMorph && WeakBodySkel.IsValid())
+			{
+				BodyGloveOpticsInternal::ApplyMorphWeightAndFlush(WeakBodySkel.Get(), SavedBodyCurves, Config.StateBControlName, TargetVal, Session);
+			}
+			if (bUseGarmentMorph && WeakGarmentSkel.IsValid())
+			{
+				BodyGloveOpticsInternal::ApplyMorphWeightAndFlush(WeakGarmentSkel.Get(), SavedGarmentCurves, Config.StateBControlName, TargetVal, Session);
+			}
+			if (ReflectedCtrl.bValid)
+			{
+				ReflectedCtrl.ApplyValue(TargetVal);
+			}
+			const int32 Substeps = FMath::Clamp(Config.SettleSubsteps, 1, 60);
+			const float SubDt = 1.0f / 120.0f;
+			for (int32 s = 0; s < Substeps; ++s)
+			{
+				if (UPrimitiveComponent* BP = WeakBodyPrim.Get(); IsValid(BP))
+				{
+					TickActorNonSkeletalHelperComponents(BP->GetOwner(), SubDt);
+				}
+				if (USkeletalMeshComponent* B = WeakBodySkel.Get(); IsValid(B) && B->IsRegistered())
+				{
+					if (B->GetPostProcessInstance() != nullptr || B->GetAnimInstance() != nullptr)
+					{
+						// Evaluate AnimBP/PostProcess at dt=0.0f so the base animation playhead stays frozen between State A and State B!
+						B->TickAnimation(0.0f, false);
+						if (USkeletalMeshComponent* B2 = WeakBodySkel.Get(); IsValid(B2))
+						{
+							B2->RefreshBoneTransforms(nullptr);
+							if (bUseBodyMorph)
+							{
+								RefreshComponentMorphCurvesWithoutAnimEval(B2, /*bAlsoRefreshLeaderFollowers=*/true, /*bFlushEndOfFrame=*/false);
+							}
+							else
+							{
+								FinalizeBoneTransformsAndRefreshFollowers(B2, /*bMarkRenderDirty=*/true);
+							}
+						}
+					}
+				}
+				if (bUseGarmentMorph)
+				{
+					if (USkeletalMeshComponent* G = WeakGarmentSkel.Get(); IsValid(G) && G->IsRegistered())
+					{
+						RefreshComponentMorphCurvesWithoutAnimEval(G, /*bAlsoRefreshLeaderFollowers=*/false, /*bFlushEndOfFrame=*/false);
+					}
+				}
+				if (USkeletalMeshComponent* G = WeakGarmentSkel.Get(); IsValid(G) && G->IsRegistered() &&
+					!G->bDisableClothSimulation && G->GetClothingSimulationInteractor() != nullptr)
+				{
+					StepSkeletalClothSimulationSync(G, 1, SubDt);
+				}
+				else if (USkinnedMeshComponent* GChaos = WeakGarmentSkinned.Get(); IsValid(GChaos) && GChaos->IsRegistered() && IsChaosClothComponent(GChaos))
+				{
+					FScopedIntCVarOverrides WaitScope(/*bInFlushBeforeAndAfter=*/false);
+					WaitScope.OverrideInt(TEXT("p.ClothPhysics.WaitForParallelClothTask"), 1);
+					static_cast<UActorComponent*>(GChaos)->TickComponent(SubDt, LEVELTICK_All, &GChaos->PrimaryComponentTick);
+					if (WeakGarmentSkinned.IsValid()) WeakGarmentSkinned->MarkRenderDynamicDataDirty();
+				}
+			}
+			if (WeakBodyPrim.IsValid()) Session.InvalidateComponentCache(WeakBodyPrim.Get());
+			if (WeakGarmentPrim.IsValid()) Session.InvalidateComponentCache(WeakGarmentPrim.Get());
+			if (WeakFace.IsValid()) Session.InvalidateComponentCache(WeakFace.Get());
+			if (UWorld* W = WeakWorld.Get(); IsValid(W)) W->SendAllEndOfFrameUpdates();
+		};
+
+		auto CapturePair = [&](FActualGpuMeshReadbackData& OutBody, FActualGpuMeshReadbackData& OutGarment, FActualGpuMeshReadbackData* OutOptionalFace) -> bool
+		{
+			if (!WeakBodyPrim.IsValid() || !WeakGarmentPrim.IsValid()) return false;
+			const FActualGpuMeshReadbackData* BPtr = nullptr;
+			const FActualGpuMeshReadbackData* GPtr = nullptr;
+			const FActualGpuMeshReadbackData* FPtr = nullptr;
+			if (!DispatchAndReadBodyBeforeGarmentGpuGeometry(Session, WeakBodyPrim.Get(), WeakGarmentPrim.Get(), WeakFace.Get(), BPtr, GPtr, &FPtr, /*bPrepareSession=*/true) ||
+				!BPtr || !GPtr || BPtr->WorldPositions.Num() == 0 || GPtr->WorldPositions.Num() == 0)
+			{
+				return false;
+			}
+			OutBody = *BPtr;
+			OutGarment = *GPtr;
+			if (OutOptionalFace && FPtr) *OutOptionalFace = *FPtr;
+			return true;
+		};
+
+		FActualGpuMeshReadbackData BodyA, GarmentA, BodyB, GarmentB, FaceGeom;
+		const bool bHasDualState = (Report.bToggledStateViaMorph || Report.bToggledStateViaComponentReflection);
+		if (bHasDualState)
+		{
+			ApplyControlStateAndSettle(Config.StateAValue);
+			if (!CapturePair(BodyA, GarmentA, &FaceGeom))
+			{
+				return FailWith(TEXT("PROTRUSION_UNREADABLE_GEOMETRY"), TEXT("Unable to read State-A Body/Garment geometry."));
+			}
+			ApplyControlStateAndSettle(Config.StateBValue);
+			if (!CapturePair(BodyB, GarmentB, nullptr))
+			{
+				return FailWith(TEXT("PROTRUSION_UNREADABLE_GEOMETRY"), TEXT("Unable to read State-B Body/Garment geometry."));
+			}
+		}
+		else
+		{
+			if (!CapturePair(BodyB, GarmentB, &FaceGeom))
+			{
+				return FailWith(TEXT("PROTRUSION_UNREADABLE_GEOMETRY"), TEXT("Unable to read live Body/Garment geometry."));
+			}
+			BodyA = BodyB;
+			GarmentA = GarmentB;
+		}
+
+		// Locate anatomical apex center & outward normal (prefer OptionalFocusBoneName -> FocusCenterWorld ->
+		// skeleton-landmark bilateral breast apex via ResolveAnatomicalBustRegion -> peak State A->B displacement!)
+		const FIntrinsicCharacterFrame CharFrame = DeriveIntrinsicCharacterFrame(BodySkinned, true);
+		FAnatomicalBustRegion BustRegion;
+		ResolveAnatomicalBustRegion(BodySkinned, BodyB, FaceGeom.WorldPositions.Num() > 0 ? &FaceGeom : nullptr, CharFrame, BustRegion);
+
+		FVector ApexCenter = FVector::ZeroVector;
+		FVector ApexNormal = CharFrame.FwdAxis;
+		bool bFoundApex = false;
+		bool bApexCameFromBone = false;
+		if (!Config.OptionalFocusBoneName.IsNone() && IsValid(BodySkinned))
+		{
+			FVector BoneLoc = FVector::ZeroVector;
+			if (TryGetValidBoneWorldLocation(BodySkinned, Config.OptionalFocusBoneName, BoneLoc, true))
+			{
+				ApexCenter = BoneLoc + Config.FocusCenterWorld;
+				bFoundApex = true;
+				bApexCameFromBone = true;
+			}
+		}
+		if (!bFoundApex && !Config.FocusCenterWorld.IsNearlyZero())
+		{
+			ApexCenter = Config.FocusCenterWorld;
+			bFoundApex = true;
+		}
+		if (!bFoundApex && bHasDualState && BodyA.WorldPositions.Num() == BodyB.WorldPositions.Num())
+		{
+			double BestDisp2 = 0.04 * 0.04; // >= 0.4 mm
+			int32 BestIdx = INDEX_NONE;
+			for (int32 v = 0; v < BodyB.WorldPositions.Num(); ++v)
+			{
+				if (BodyB.ValidSectionVertexMask.IsValidIndex(v) && !BodyB.ValidSectionVertexMask[v]) continue;
+				const double D2 = FVector::DistSquared(BodyA.WorldPositions[v], BodyB.WorldPositions[v]);
+				if (D2 > BestDisp2)
+				{
+					BestDisp2 = D2;
+					BestIdx = v;
+				}
+			}
+			if (BestIdx != INDEX_NONE)
+			{
+				ApexCenter = BodyB.WorldPositions[BestIdx];
+				if (BodyB.WorldNormals.IsValidIndex(BestIdx) && !BodyB.WorldNormals[BestIdx].IsNearlyZero())
+				{
+					ApexNormal = BodyB.WorldNormals[BestIdx].GetSafeNormal();
+				}
+				bFoundApex = true;
+			}
+		}
+		if (!bFoundApex && BustRegion.bValid)
+		{
+			// Pick left breast apex (or whichever bilateral apex is more forward); fall back cleanly to BustApexUp/SternumFwd if non-bilateral!
+			const bool bUseLeft = (!BustRegion.bHasBilateralApex || BustRegion.LeftApexFwd >= BustRegion.RightApexFwd);
+			const double AUp = BustRegion.bHasBilateralApex
+				? (bUseLeft ? BustRegion.LeftApexUp : BustRegion.RightApexUp)
+				: BustRegion.BustApexUp;
+			const double ALat = BustRegion.bHasBilateralApex
+				? (bUseLeft ? BustRegion.LeftApexLat : BustRegion.RightApexLat)
+				: 0.0;
+			const double AFwd = BustRegion.bHasBilateralApex
+				? (bUseLeft ? BustRegion.LeftApexFwd : BustRegion.RightApexFwd)
+				: BustRegion.BodySternumFwd;
+			ApexCenter = CharFrame.Origin + CharFrame.UpAxis * AUp + CharFrame.LeftAxis * ALat + CharFrame.FwdAxis * AFwd;
+			bFoundApex = true;
+		}
+		if (!bFoundApex)
+		{
+			FBox BBox(ForceInit);
+			for (const FVector& P : BodyB.WorldPositions) if (!P.ContainsNaN()) BBox += P;
+			ApexCenter = BBox.IsValid ? BBox.GetCenter() : FVector::ZeroVector;
+		}
+
+		const double RoiRadCm = FMath::Clamp(static_cast<double>(Config.FocusRadiusCm), 2.5, 16.0);
+
+		// When anchored to an interior skeleton bone (e.g. spine_02 or pp_LeftBreast whose pivot sits inside the torso),
+		// project ApexCenter forward along ApexNormal onto the frontmost anterior BodyB skin surface vertex so the 3D
+		// ROI sphere & Sheer X-Ray camera sit on the real exterior chest surface rather than deep inside the spine!
+		if (bApexCameFromBone)
+		{
+			FVector ProjU = FVector::CrossProduct(CharFrame.UpAxis, ApexNormal).GetSafeNormal();
+			if (ProjU.IsNearlyZero()) ProjU = FVector::CrossProduct(FVector::RightVector, ApexNormal).GetSafeNormal();
+			const FVector ProjV = FVector::CrossProduct(ApexNormal, ProjU).GetSafeNormal();
+			const double ProjCylRad = FMath::Max(RoiRadCm * 0.55, 2.5);
+			double BestH = -DBL_MAX;
+			int32 BestSurfIdx = INDEX_NONE;
+			for (int32 v = 0; v < BodyB.WorldPositions.Num(); ++v)
+			{
+				if (BodyB.ValidSectionVertexMask.IsValidIndex(v) && !BodyB.ValidSectionVertexMask[v]) continue;
+				const FVector& BP = BodyB.WorldPositions[v];
+				if (BP.ContainsNaN()) continue;
+				if (BodyB.WorldNormals.IsValidIndex(v) && FVector::DotProduct(BodyB.WorldNormals[v], ApexNormal) < 0.20) continue;
+				const FVector Rel = BP - ApexCenter;
+				const double R = FVector2D(FVector::DotProduct(Rel, ProjU), FVector::DotProduct(Rel, ProjV)).Size();
+				if (R > ProjCylRad) continue;
+				const double H = FVector::DotProduct(Rel, ApexNormal);
+				if (H >= -RoiRadCm * 0.5 && H <= 30.0 && H > BestH)
+				{
+					BestH = H;
+					BestSurfIdx = v;
+				}
+			}
+			if (BestSurfIdx != INDEX_NONE)
+			{
+				ApexCenter = BodyB.WorldPositions[BestSurfIdx];
+			}
+		}
+		Report.EvaluatedApexWorld = ApexCenter;
+
+		// Refine ApexNormal from nearby anterior BodyB vertex normals
+		{
+			FVector NormSum = FVector::ZeroVector;
+			const double CoreRadSq = FMath::Square(FMath::Min(RoiRadCm * 0.45, 2.5));
+			for (int32 v = 0; v < BodyB.WorldPositions.Num(); ++v)
+			{
+				if (BodyB.ValidSectionVertexMask.IsValidIndex(v) && !BodyB.ValidSectionVertexMask[v]) continue;
+				if (FVector::DistSquared(BodyB.WorldPositions[v], ApexCenter) <= CoreRadSq &&
+					BodyB.WorldNormals.IsValidIndex(v) &&
+					FVector::DotProduct(BodyB.WorldNormals[v], ApexNormal) >= 0.0)
+				{
+					NormSum += BodyB.WorldNormals[v];
+				}
+			}
+			if (!NormSum.IsNearlyZero())
+			{
+				ApexNormal = NormSum.GetSafeNormal();
+			}
+		}
+		FVector TangentU = FVector::CrossProduct(CharFrame.UpAxis, ApexNormal).GetSafeNormal();
+		if (TangentU.IsNearlyZero()) TangentU = FVector::CrossProduct(FVector::RightVector, ApexNormal).GetSafeNormal();
+		const FVector TangentV = FVector::CrossProduct(ApexNormal, TangentU).GetSafeNormal();
+
+		// 1. Measure bare Body State-A -> State-B apex relief gain & static State-B apex prominence underneath garment!
+		// Enforce 3D depth gate (|H| <= RoiRadCm * 1.5) & front-hemisphere normal gate so back-of-body vertices never contaminate!
+		const bool bMatchedBodyTop = (BodyA.WorldPositions.Num() == BodyB.WorldPositions.Num());
+		const double MaxRoiDepthCm = RoiRadCm * 1.5;
+		double PeakBodyDispMm = 0.0;
+		double MaxBodyApexH = -1.0e9;
+		TArray<double> BodyPerimHs;
+		for (int32 v = 0; v < BodyB.WorldPositions.Num(); ++v)
+		{
+			if (BodyB.ValidSectionVertexMask.IsValidIndex(v) && !BodyB.ValidSectionVertexMask[v]) continue;
+			if (BodyB.WorldNormals.IsValidIndex(v) && FVector::DotProduct(BodyB.WorldNormals[v], ApexNormal) < 0.0) continue;
+			const FVector Rel = BodyB.WorldPositions[v] - ApexCenter;
+			const double H = FVector::DotProduct(Rel, ApexNormal);
+			if (FMath::Abs(H) > MaxRoiDepthCm) continue;
+			const double R = FVector2D(FVector::DotProduct(Rel, TangentU), FVector::DotProduct(Rel, TangentV)).Size();
+			if (R > RoiRadCm) continue;
+			if (R <= RoiRadCm * 0.35)
+			{
+				MaxBodyApexH = FMath::Max(MaxBodyApexH, H);
+			}
+			else if (R >= RoiRadCm * 0.55 && R <= RoiRadCm * 0.95)
+			{
+				BodyPerimHs.Add(H);
+			}
+			if (bHasDualState && bMatchedBodyTop && R <= RoiRadCm * 0.60)
+			{
+				const double OutDispMm = FVector::DotProduct(BodyB.WorldPositions[v] - BodyA.WorldPositions[v], ApexNormal) * 10.0;
+				PeakBodyDispMm = FMath::Max(PeakBodyDispMm, OutDispMm);
+			}
+		}
+		Report.BodyStateBApexReliefGainMm = static_cast<float>(PeakBodyDispMm);
+		if (MaxBodyApexH > -1.0e8 && BodyPerimHs.Num() >= 4)
+		{
+			BodyPerimHs.Sort();
+			const double MedPerimH = BodyPerimHs[BodyPerimHs.Num() / 2];
+			Report.BodyStaticApexProminenceMm = static_cast<float>(FMath::Max(0.0, (MaxBodyApexH - MedPerimH) * 10.0));
+		}
+
+		// 2. Measure Garment State-A -> State-B local printing relief gain, normal tilt gain, and State-B signed clearance / poke!
+		TArray<BodyGloveOpticsInternal::FRoiTri> BodyBTris, GarmentBTris;
+		BodyGloveOpticsInternal::GatherRoiTriangles(BodyB, ApexCenter, RoiRadCm, ApexNormal, BodyBTris);
+		BodyGloveOpticsInternal::GatherRoiTriangles(GarmentB, ApexCenter, RoiRadCm, ApexNormal, GarmentBTris);
+
+		const bool bMatchedGarmTop = (GarmentA.WorldPositions.Num() == GarmentB.WorldPositions.Num());
+		double PeakGarmDispMm = 0.0;
+		float PeakGarmNormTiltDeg = 0.0f;
+		double MinSignedClearanceMm = DBL_MAX;
+		int32 ApexPokeVerts = 0;
+
+		for (int32 gv = 0; gv < GarmentB.WorldPositions.Num(); ++gv)
+		{
+			if (GarmentB.ValidSectionVertexMask.IsValidIndex(gv) && !GarmentB.ValidSectionVertexMask[gv]) continue;
+			const FVector& GP = GarmentB.WorldPositions[gv];
+			const FVector Rel = GP - ApexCenter;
+			const double H = FVector::DotProduct(Rel, ApexNormal);
+			if (FMath::Abs(H) > MaxRoiDepthCm) continue;
+			const double R = FVector2D(FVector::DotProduct(Rel, TangentU), FVector::DotProduct(Rel, TangentV)).Size();
+			if (R > RoiRadCm) continue;
+			if (GarmentB.WorldNormals.IsValidIndex(gv) && FVector::DotProduct(GarmentB.WorldNormals[gv], ApexNormal) < 0.0) continue;
+
+			if (bHasDualState && bMatchedGarmTop && R <= RoiRadCm * 0.65)
+			{
+				const double OutDispMm = FVector::DotProduct(GP - GarmentA.WorldPositions[gv], ApexNormal) * 10.0;
+				PeakGarmDispMm = FMath::Max(PeakGarmDispMm, OutDispMm);
+				if (GarmentA.WorldNormals.IsValidIndex(gv) && GarmentB.WorldNormals.IsValidIndex(gv))
+				{
+					PeakGarmNormTiltDeg = FMath::Max(PeakGarmNormTiltDeg,
+						BodyGloveOpticsInternal::AngleBetweenDeg(GarmentA.WorldNormals[gv], GarmentB.WorldNormals[gv]));
+				}
+			}
+
+			// Exact signed 3D clearance to State-B body triangles inside ROI
+			if (BodyBTris.Num() >= 1 && R <= RoiRadCm * 0.75)
+			{
+				double BestD2 = DBL_MAX;
+				FVector BestCP = GP;
+				FVector BestN = ApexNormal;
+				for (const BodyGloveOpticsInternal::FRoiTri& BT : BodyBTris)
+				{
+					const FVector CP = ClosestPointOnTriangle3D(GP, BodyB.WorldPositions[BT.I0], BodyB.WorldPositions[BT.I1], BodyB.WorldPositions[BT.I2]);
+					const double D2 = FVector::DistSquared(GP, CP);
+					if (D2 < BestD2)
+					{
+						BestD2 = D2;
+						BestCP = CP;
+						BestN = BT.FaceNormal;
+					}
+				}
+				const double Sign = (FVector::DotProduct(GP - BestCP, BestN) >= 0.0) ? 1.0 : -1.0;
+				const double ClrMm = Sign * FMath::Sqrt(BestD2) * 10.0;
+				MinSignedClearanceMm = FMath::Min(MinSignedClearanceMm, ClrMm);
+				if (ClrMm < -0.50)
+				{
+					++ApexPokeVerts;
+					if (Report.TopOffenders.Num() < 8)
+					{
+						FOpticsVertexOffender Off;
+						Off.VertexIndex = gv;
+						Off.IssueType = TEXT("PROTRUSION_POKE");
+						Off.RegionName = TEXT("ApexROI");
+						Off.LocationCm = GP;
+						Off.SeverityMm = static_cast<float>(-ClrMm);
+						Off.SecondaryMetricMm = static_cast<float>(ClrMm);
+						Off.Detail = FString::Printf(TEXT("GarmentV=%d Clear=%.2fmm at StateB apex World=(%.1f,%.1f,%.1f)"), gv, ClrMm, GP.X, GP.Y, GP.Z);
+						Report.TopOffenders.Add(MoveTemp(Off));
+					}
+				}
+			}
+		}
+
+		Report.GarmentStateBPrintingGainMm = static_cast<float>(PeakGarmDispMm);
+		Report.GarmentStateBNormalTiltGainDeg = PeakGarmNormTiltDeg;
+		Report.StateBMinClearanceMm = (MinSignedClearanceMm < DBL_MAX * 0.5) ? static_cast<float>(MinSignedClearanceMm) : 0.0f;
+		Report.StateBApexPokeVertexCount = ApexPokeVerts;
+
+		// Continuous fabric-resistance-scaled expected soft printing floor (0 for rigid/molded shells >= 0.85,
+		// smooth proportional ramp for sheer/thin/unlined fabrics — zero binary cliffs!)
+		const float ClampedRes = FMath::Clamp(Config.ExpectedFabricProtrusionResistance, 0.0f, 1.0f);
+		const float EffectiveBodyReliefMm = bHasDualState ? Report.BodyStateBApexReliefGainMm : Report.BodyStaticApexProminenceMm;
+		if (Config.MinExpectedGarmentPrintingGainMm >= 0.0f)
+		{
+			Report.ExpectedMinGarmentPrintingMm = Config.MinExpectedGarmentPrintingGainMm;
+		}
+		else if (!Config.bExpectRigidShellSuppression && ClampedRes < 0.85f && EffectiveBodyReliefMm >= 1.5f)
+		{
+			const float SoftPrintAlpha = 1.0f - FMath::SmoothStep(0.15f, 0.85f, ClampedRes);
+			Report.ExpectedMinGarmentPrintingMm = FMath::Max(0.25f * SoftPrintAlpha, EffectiveBodyReliefMm * 0.35f * SoftPrintAlpha);
+		}
+
+		// Evaluate failure gates
+		if (Report.StateBApexPokeVertexCount > 0)
+		{
+			Report.FailureCodes.AddUnique(TEXT("GARMENT_PROTRUSION_POKE_THROUGH"));
+		}
+		if (!Config.bExpectRigidShellSuppression && ClampedRes < 0.85f && Config.MinExpectedBareBodyReliefGainMm > 0.0f)
+		{
+			const bool bBodySuppressed = bHasDualState
+				? (Report.BodyStateBApexReliefGainMm < Config.MinExpectedBareBodyReliefGainMm)
+				: (Report.BodyStaticApexProminenceMm < Config.MinExpectedBareBodyReliefGainMm);
+			if (bBodySuppressed)
+			{
+				Report.FailureCodes.AddUnique(TEXT("GARMENT_ILLEGAL_BARE_BODY_ANATOMY_SUPPRESSION"));
+				FOpticsVertexOffender Off;
+				Off.IssueType = TEXT("BARE_BODY_ANATOMY_SUPPRESSED");
+				Off.RegionName = TEXT("BodyApexUnderGarment");
+				Off.LocationCm = ApexCenter;
+				Off.SeverityMm = Config.MinExpectedBareBodyReliefGainMm - EffectiveBodyReliefMm;
+				Off.SecondaryMetricMm = EffectiveBodyReliefMm;
+				Off.Detail = FString::Printf(
+					TEXT("Bare body apex relief %.2fmm < min %.2fmm underneath non-rigid garment (Res=%.2f)"),
+					EffectiveBodyReliefMm, Config.MinExpectedBareBodyReliefGainMm, ClampedRes);
+				Report.TopOffenders.Add(MoveTemp(Off));
+			}
+		}
+		if (bHasDualState && !Config.bExpectRigidShellSuppression &&
+			Report.ExpectedMinGarmentPrintingMm > 0.0f &&
+			Report.BodyStateBApexReliefGainMm >= FMath::Max(1.0f, Config.MinExpectedBareBodyReliefGainMm) &&
+			Report.GarmentStateBPrintingGainMm < Report.ExpectedMinGarmentPrintingMm &&
+			Report.GarmentStateBNormalTiltGainDeg < 2.5f)
+		{
+			Report.FailureCodes.AddUnique(TEXT("GARMENT_NIPPLE_PRINTING_UNRESPONSIVE"));
+		}
+
+		Report.bPassed = (Report.FailureCodes.Num() == 0);
+		Report.FailureCode = Report.bPassed ? TEXT("NONE") : Report.FailureCodes[0];
+
+		// Optional 4-panel pure-C++ diagnostic strip PNG
+		if (!Config.OptionalDiagnosticStripPngPath.IsEmpty())
+		{
+			const int32 Res = FMath::Clamp(Config.Resolution, 192, 512);
+			const int32 HeaderH = 30, FooterH = 40;
+			const int32 W = Res * 4, H = HeaderH + Res + FooterH;
+			TArray<FColor> Canvas;
+			Canvas.Init(FColor(18, 20, 26, 255), W * H);
+			for (int32 y = 0; y < HeaderH; ++y)
+				for (int32 x = 0; x < W; ++x)
+					Canvas[y * W + x] = FColor(28, 32, 40, 255);
+
+			const double HalfO = RoiRadCm;
+			const FVector CamLoc = ApexCenter + ApexNormal * FMath::Max(RoiRadCm * 4.0, 24.0);
+			const FRotator CamRot = FRotationMatrix::MakeFromXZ(-ApexNormal, TangentV).Rotator();
+			const FRotationMatrix RMat(CamRot);
+			const FVector CamFwd = RMat.GetScaledAxis(EAxis::X);
+			const FVector CamRight = RMat.GetScaledAxis(EAxis::Y);
+			const FVector CamUp = RMat.GetScaledAxis(EAxis::Z);
+
+			TArray<BodyGloveOpticsInternal::FRoiTri> BodyATris, GarmentATris;
+			BodyGloveOpticsInternal::GatherRoiTriangles(BodyA, ApexCenter, RoiRadCm, ApexNormal, BodyATris);
+			BodyGloveOpticsInternal::GatherRoiTriangles(GarmentA, ApexCenter, RoiRadCm, ApexNormal, GarmentATris);
+
+			BodyGloveOpticsInternal::FMacroRasterLayer LBodyA, LGarmA, LBodyB, LGarmB;
+			BodyGloveOpticsInternal::RasterizeMacroLayer(BodyA, BodyATris, CamLoc, CamFwd, CamRight, CamUp, HalfO, ApexCenter, ApexNormal, Res, LBodyA);
+			BodyGloveOpticsInternal::RasterizeMacroLayer(GarmentA, GarmentATris, CamLoc, CamFwd, CamRight, CamUp, HalfO, ApexCenter, ApexNormal, Res, LGarmA);
+			BodyGloveOpticsInternal::RasterizeMacroLayer(BodyB, BodyBTris, CamLoc, CamFwd, CamRight, CamUp, HalfO, ApexCenter, ApexNormal, Res, LBodyB);
+			BodyGloveOpticsInternal::RasterizeMacroLayer(GarmentB, GarmentBTris, CamLoc, CamFwd, CamRight, CamUp, HalfO, ApexCenter, ApexNormal, Res, LGarmB);
+
+			const FVector KeyDir = (-CamFwd * 0.72 + CamRight * 0.35 + CamUp * 0.58).GetSafeNormal();
+			auto RenderSheerXRayPanel = [&](int32 PanelIdx, const BodyGloveOpticsInternal::FMacroRasterLayer& LB, const BodyGloveOpticsInternal::FMacroRasterLayer& LG)
+			{
+				const int32 X0 = PanelIdx * Res;
+				for (int32 y = 0; y < Res; ++y)
+				{
+					for (int32 x = 0; x < Res; ++x)
+					{
+						const int32 pi = y * Res + x;
+						FVector Col(0.08, 0.09, 0.12);
+						if (LB.Hit[pi])
+						{
+							const float NdL = FMath::Clamp(static_cast<float>(FVector::DotProduct(LB.Normal[pi], KeyDir)), 0.12f, 1.0f);
+							Col = FVector(0.86f * NdL, 0.64f * NdL, 0.54f * NdL);
+						}
+						if (LG.Hit[pi])
+						{
+							const float NdL = FMath::Clamp(static_cast<float>(FVector::DotProduct(LG.Normal[pi], KeyDir)), 0.15f, 1.0f);
+							const bool bPoke = (LB.Hit[pi] && LB.DepthCm[pi] + 0.05f < LG.DepthCm[pi]);
+							const FVector GCol = bPoke ? FVector(1.0, 0.15, 0.15) : FVector(0.45 * NdL, 0.72 * NdL, 0.96 * NdL);
+							Col = FMath::Lerp(Col, GCol, bPoke ? 0.85 : 0.48);
+						}
+						Canvas[(HeaderH + y) * W + (X0 + x)] = FColor(
+							static_cast<uint8>(FMath::Clamp(Col.X * 255.0, 0.0, 255.0)),
+							static_cast<uint8>(FMath::Clamp(Col.Y * 255.0, 0.0, 255.0)),
+							static_cast<uint8>(FMath::Clamp(Col.Z * 255.0, 0.0, 255.0)), 255);
+					}
+				}
+			};
+			auto RenderDeltaHeatPanel = [&](int32 PanelIdx, const BodyGloveOpticsInternal::FMacroRasterLayer& LA, const BodyGloveOpticsInternal::FMacroRasterLayer& LB, float ScaleMm)
+			{
+				const int32 X0 = PanelIdx * Res;
+				const float SafeS = FMath::Max(ScaleMm, 1.5f);
+				for (int32 y = 0; y < Res; ++y)
+				{
+					for (int32 x = 0; x < Res; ++x)
+					{
+						const int32 pi = y * Res + x;
+						if (!LB.Hit[pi]) continue;
+						const float DMm = LA.Hit[pi] ? FMath::Max(0.0f, (LB.HeightCm[pi] - LA.HeightCm[pi]) * 10.0f) : 0.0f;
+						const float T = FMath::Clamp(DMm / SafeS, 0.0f, 1.0f);
+						const FColor Col(
+							static_cast<uint8>(FMath::Lerp(28.0f, 255.0f, T)),
+							static_cast<uint8>(FMath::Lerp(48.0f, (T < 0.5f ? 220.0f : 90.0f), T)),
+							static_cast<uint8>(FMath::Lerp(92.0f, 40.0f, T)), 255);
+						Canvas[(HeaderH + y) * W + (X0 + x)] = Col;
+					}
+				}
+			};
+
+			RenderSheerXRayPanel(0, LBodyA, LGarmA);
+			RenderSheerXRayPanel(1, LBodyB, LGarmB);
+			RenderDeltaHeatPanel(2, LBodyA, LBodyB, 5.0f);
+			RenderDeltaHeatPanel(3, LGarmA, LGarmB, 3.0f);
+
+			for (int32 p = 0; p < 4; ++p)
+				DrawRectOutline(Canvas, W, H, p * Res, HeaderH, (p + 1) * Res - 1, HeaderH + Res - 1, FColor(58, 66, 82, 255), 1);
+			DrawBitmapText(Canvas, W, H, TEXT("1: STATE-A SHEER XRAY"), 8, 8, FColor(235, 240, 248, 255), 1);
+			DrawBitmapText(Canvas, W, H, TEXT("2: STATE-B SHEER XRAY"), Res + 8, 8, FColor(235, 240, 248, 255), 1);
+			DrawBitmapText(Canvas, W, H, TEXT("3: BODY B-A RELIEF"), Res * 2 + 8, 8, FColor(255, 210, 120, 255), 1);
+			DrawBitmapText(Canvas, W, H, TEXT("4: CLOTH B-A PRINT"), Res * 3 + 8, 8, FColor(120, 235, 255, 255), 1);
+			const FString Footer = FString::Printf(
+				TEXT("PROTRUSION %s (%s) | BODY_GAIN=%.2fMM(STAT=%.2fMM) | CLOTH_PRINT=%.2fMM(EXP>=%.2fMM,NTILT=%.1fDEG) | MIN_CLR=%.2fMM POKE=%d"),
+				Report.bPassed ? TEXT("PASS") : TEXT("FAIL"),
+				*Report.FailureCode,
+				Report.BodyStateBApexReliefGainMm,
+				Report.BodyStaticApexProminenceMm,
+				Report.GarmentStateBPrintingGainMm,
+				Report.ExpectedMinGarmentPrintingMm,
+				Report.GarmentStateBNormalTiltGainDeg,
+				Report.StateBMinClearanceMm,
+				Report.StateBApexPokeVertexCount);
+			DrawBitmapText(Canvas, W, H, Footer, 10, HeaderH + Res + 12, Report.bPassed ? FColor(84, 232, 136, 255) : FColor(255, 96, 96, 255), 1);
+			const FString FullPath = FPaths::ConvertRelativePathToFull(Config.OptionalDiagnosticStripPngPath);
+			IFileManager::Get().MakeDirectory(*FPaths::GetPath(FullPath), true);
+			if (SaveColorBufferToPng(FullPath, W, H, Canvas))
+			{
+				Report.DiagnosticStripPngPath = FullPath;
+			}
+		}
+
+		Report.SummaryLog = FString::Printf(
+			TEXT("[AgentDataOptics — DressedProtrusion] %s (%s) Body=%s Garment=%s Ctrl=%s RHI=%s | BodyGain=%.2fmm(Static=%.2fmm) | ClothPrint=%.2fmm(Exp>=%.2fmm, NormTilt=%.1fdeg) | MinClr=%.2fmm PokeV=%d"),
+			Report.bPassed ? TEXT("PASS") : TEXT("FAIL"),
+			*Report.FailureCode,
+			*Report.BodyTargetName,
+			*Report.GarmentTargetName,
+			*Report.StateBControlName,
+			Report.bUsedHardwareRhi ? TEXT("GPU") : TEXT("CPU"),
+			Report.BodyStateBApexReliefGainMm,
+			Report.BodyStaticApexProminenceMm,
+			Report.GarmentStateBPrintingGainMm,
+			Report.ExpectedMinGarmentPrintingMm,
+			Report.GarmentStateBNormalTiltGainDeg,
+			Report.StateBMinClearanceMm,
+			Report.StateBApexPokeVertexCount);
+		DressedProtrusionInternal::PopulateProtrusionJson(Report);
 		return Report;
 	}
 }

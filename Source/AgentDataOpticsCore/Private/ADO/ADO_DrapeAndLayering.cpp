@@ -17,6 +17,7 @@
 #include "Components/PrimitiveComponent.h"
 #include "Components/SkeletalMeshComponent.h"
 #include "Components/SkinnedMeshComponent.h"
+#include "Dom/JsonObject.h"
 #include "Engine/SkeletalMesh.h"
 #include "Engine/SkinnedAsset.h"
 #include "Engine/World.h"
@@ -25,6 +26,8 @@
 #include "Misc/Paths.h"
 #include "Misc/ScopeExit.h"
 #include "RenderingThread.h"
+#include "Serialization/JsonSerializer.h"
+#include "Serialization/JsonWriter.h"
 #include "UObject/UnrealType.h"
 
 namespace ADO_NS
@@ -987,12 +990,16 @@ namespace ADO_NS
 			int32 SwayBreastRIdx = INDEX_NONE;
 			FVector SwayRibLeftLocal(1.0, 0.0, 0.0);
 			FVector SwayRibFwdLocal(0.0, 1.0, 0.0);
+			FVector SwayRibUpLocal(0.0, 0.0, 1.0);
 			struct FBodiceSimSample { int32 AssetIdx = 0; int32 ParticleIdx = 0; };
 			TArray<FBodiceSimSample> CentralBodiceSimSamples;
 			TArray<FBodiceSimSample> LeftDomeSimSamples;
 			TArray<FBodiceSimSample> RightDomeSimSamples;
+			TArray<FBodiceSimSample> AnteriorBustBandSimSamples;
+			TArray<int32> CentralBodiceRenderVerts;
 			TArray<int32> LeftDomeRenderVerts;
 			TArray<int32> RightDomeRenderVerts;
+			TArray<int32> AnteriorBustBandRenderVerts;
 			if (USkeletalMeshComponent* Body = WeakBodySkel.Get(); IsValid(Body) && Body->GetSkeletalMeshAsset())
 			{
 				const FReferenceSkeleton& BRef = Body->GetSkeletalMeshAsset()->GetRefSkeleton();
@@ -1038,6 +1045,10 @@ namespace ADO_NS
 					{
 						SwayRibFwdLocal = RibW.InverseTransformVectorNoScale(FwdW).GetSafeNormal();
 					}
+					if (!UpW.IsNearlyZero())
+					{
+						SwayRibUpLocal = RibW.InverseTransformVectorNoScale(UpW).GetSafeNormal();
+					}
 					const double HalfSpanCm = FMath::Max(0.45 * FVector::Dist(BLW, BRW), 4.5);
 					const double DomeRadCm = FMath::Clamp(HalfSpanCm * 0.65, 3.2, 6.8);
 
@@ -1056,25 +1067,36 @@ namespace ADO_NS
 								{
 									const FVector PW = SD.Transform.TransformPosition(FVector(SD.Positions[pv]));
 									const FVector Rel = PW - MidBreastW;
-									if (FMath::Abs(FVector::DotProduct(Rel, UpW)) <= 6.5 &&
-										FMath::Abs(FVector::DotProduct(Rel, LeftW)) <= HalfSpanCm &&
-										FVector::DotProduct(PW - RibW.GetLocation(), FwdW) > 1.5)
+									const double RelUp = FVector::DotProduct(Rel, UpW);
+									const double RelLat = FVector::DotProduct(Rel, LeftW);
+									const double RelFwdRib = FVector::DotProduct(PW - RibW.GetLocation(), FwdW);
+									const FVector RelL = PW - BLW;
+									const double LatL = FVector::DotProduct(RelL, LeftW);
+									const double UpL = FVector::DotProduct(RelL, UpW);
+									const bool bInLeftDome = (LatL * LatL + UpL * UpL) <= DomeRadCm * DomeRadCm;
+									const FVector RelR = PW - BRW;
+									const double LatR = FVector::DotProduct(RelR, LeftW);
+									const double UpR = FVector::DotProduct(RelR, UpW);
+									const bool bInRightDome = (LatR * LatR + UpR * UpR) <= DomeRadCm * DomeRadCm;
+									// Restrict CentralBodice strictly to the sternum / upper-chest anchor DISJOINT from
+									// both breast domes so subtracting rigid bodice sway never cancels live dome relief!
+									if (!bInLeftDome && !bInRightDome && RelFwdRib > 1.5 &&
+										((FMath::Abs(RelUp) <= 6.5 && FMath::Abs(RelLat) <= HalfSpanCm * 0.35) ||
+										 (RelUp >= 4.0 && RelUp <= 9.5 && FMath::Abs(RelLat) <= HalfSpanCm * 0.90)))
 									{
 										CentralBodiceSimSamples.Add({ SimKV.Key, pv });
 									}
-									if (FVector::DotProduct(PW - RibW.GetLocation(), FwdW) > 2.5)
+									if (FMath::Abs(RelUp) <= 10.5 && FMath::Abs(RelLat) <= HalfSpanCm * 2.2 && RelFwdRib > 2.5)
 									{
-										const FVector RelL = PW - BLW;
-										const double LatL = FVector::DotProduct(RelL, LeftW);
-										const double UpL = FVector::DotProduct(RelL, UpW);
-										if ((LatL * LatL + UpL * UpL) <= DomeRadCm * DomeRadCm)
+										AnteriorBustBandSimSamples.Add({ SimKV.Key, pv });
+									}
+									if (RelFwdRib > 2.5)
+									{
+										if (bInLeftDome)
 										{
 											LeftDomeSimSamples.Add({ SimKV.Key, pv });
 										}
-										const FVector RelR = PW - BRW;
-										const double LatR = FVector::DotProduct(RelR, LeftW);
-										const double UpR = FVector::DotProduct(RelR, UpW);
-										if ((LatR * LatR + UpR * UpR) <= DomeRadCm * DomeRadCm)
+										if (bInRightDome)
 										{
 											RightDomeSimSamples.Add({ SimKV.Key, pv });
 										}
@@ -1082,9 +1104,6 @@ namespace ADO_NS
 								}
 							}
 						}
-						// When garment has no live Chaos Cloth particles over the domes (pure skinned bodice or non-cloth),
-						// collect skinned render vertices directly over left/right breast domes so rigid vs swaying bodices
-						// are accurately distinguished and skirts/pants (zero dome vertices) never false-fire!
 						if (LeftDomeSimSamples.Num() < 2 && RightDomeSimSamples.Num() < 2)
 						{
 							FActualGpuMeshReadbackData InitGarmGeom;
@@ -1094,18 +1113,34 @@ namespace ADO_NS
 								{
 									if (InitGarmGeom.ValidSectionVertexMask.IsValidIndex(gv) && !InitGarmGeom.ValidSectionVertexMask[gv]) continue;
 									const FVector& PW = InitGarmGeom.WorldPositions[gv];
-									if (PW.ContainsNaN() || FVector::DotProduct(PW - RibW.GetLocation(), FwdW) <= 2.5) continue;
+									const double RelFwdRib = FVector::DotProduct(PW - RibW.GetLocation(), FwdW);
+									if (PW.ContainsNaN() || RelFwdRib <= 2.5) continue;
+									const FVector Rel = PW - MidBreastW;
+									const double RelUp = FVector::DotProduct(Rel, UpW);
+									const double RelLat = FVector::DotProduct(Rel, LeftW);
 									const FVector RelL = PW - BLW;
 									const double LatL = FVector::DotProduct(RelL, LeftW);
 									const double UpL = FVector::DotProduct(RelL, UpW);
-									if ((LatL * LatL + UpL * UpL) <= DomeRadCm * DomeRadCm)
-									{
-										LeftDomeRenderVerts.Add(gv);
-									}
+									const bool bInLeftDome = (LatL * LatL + UpL * UpL) <= DomeRadCm * DomeRadCm;
 									const FVector RelR = PW - BRW;
 									const double LatR = FVector::DotProduct(RelR, LeftW);
 									const double UpR = FVector::DotProduct(RelR, UpW);
-									if ((LatR * LatR + UpR * UpR) <= DomeRadCm * DomeRadCm)
+									const bool bInRightDome = (LatR * LatR + UpR * UpR) <= DomeRadCm * DomeRadCm;
+									if (!bInLeftDome && !bInRightDome &&
+										((FMath::Abs(RelUp) <= 6.5 && FMath::Abs(RelLat) <= HalfSpanCm * 0.35) ||
+										 (RelUp >= 4.0 && RelUp <= 9.5 && FMath::Abs(RelLat) <= HalfSpanCm * 0.90)))
+									{
+										CentralBodiceRenderVerts.Add(gv);
+									}
+									if (FMath::Abs(RelUp) <= 10.5 && FMath::Abs(RelLat) <= HalfSpanCm * 2.2)
+									{
+										AnteriorBustBandRenderVerts.Add(gv);
+									}
+									if (bInLeftDome)
+									{
+										LeftDomeRenderVerts.Add(gv);
+									}
+									if (bInRightDome)
 									{
 										RightDomeRenderVerts.Add(gv);
 									}
@@ -1118,10 +1153,13 @@ namespace ADO_NS
 
 			double MinBreastLatCm = 1.0e18, MaxBreastLatCm = -1.0e18;
 			double MinBodiceLatCm = 1.0e18, MaxBodiceLatCm = -1.0e18;
-			double MinLeftDomeFwdCm = 1.0e18, MaxLeftDomeFwdCm = -1.0e18;
-			double MinRightDomeFwdCm = 1.0e18, MaxRightDomeFwdCm = -1.0e18;
-			double MinLeftDomeLatCm = 1.0e18, MaxLeftDomeLatCm = -1.0e18;
-			double MinRightDomeLatCm = 1.0e18, MaxRightDomeLatCm = -1.0e18;
+			double MinLeftDiffFwdCm = 1.0e18, MaxLeftDiffFwdCm = -1.0e18;
+			double MinRightDiffFwdCm = 1.0e18, MaxRightDiffFwdCm = -1.0e18;
+			double MinLeftDiffLatCm = 1.0e18, MaxLeftDiffLatCm = -1.0e18;
+			double MinRightDiffLatCm = 1.0e18, MaxRightDiffLatCm = -1.0e18;
+			TArray<FVector> LiveBreastApexTraceRib;
+			TArray<FVector> LiveClothDrapePointTraceRib;
+			bool bMeasuredDrapePointTracking = false;
 			auto SampleRibRelativeLateralSway = [&]()
 			{
 				USkeletalMeshComponent* Body = WeakBodySkel.Get();
@@ -1135,9 +1173,15 @@ namespace ADO_NS
 				}
 				const FVector RibLeftW = RibW.TransformVectorNoScale(SwayRibLeftLocal).GetSafeNormal();
 				const FVector RibFwdW = RibW.TransformVectorNoScale(SwayRibFwdLocal).GetSafeNormal();
+				const FVector RibUpW = RibW.TransformVectorNoScale(SwayRibUpLocal).GetSafeNormal();
 				if (RibLeftW.IsNearlyZero()) return;
 				const FVector MidBreastW = 0.5 * (BLXf.GetLocation() + BRXf.GetLocation());
-				const double BreastLat = FVector::DotProduct(MidBreastW - RibW.GetLocation(), RibLeftW);
+				const FVector MidBreastRel = MidBreastW - RibW.GetLocation();
+				const double BreastLat = FVector::DotProduct(MidBreastRel, RibLeftW);
+				const FVector BreastApexRib(
+					BreastLat,
+					FVector::DotProduct(MidBreastRel, RibFwdW),
+					FVector::DotProduct(MidBreastRel, RibUpW));
 				MinBreastLatCm = FMath::Min(MinBreastLatCm, BreastLat);
 				MaxBreastLatCm = FMath::Max(MaxBreastLatCm, BreastLat);
 
@@ -1149,29 +1193,37 @@ namespace ADO_NS
 				GSkinned->GetUpdateClothSimulationData_AnyThread(SimMap, LocalToWorldMat, ClothBlendW);
 				if (ClothBlendW > 0.01f)
 				{
+					double CentralMeanFwd = 0.0;
+					double CentralMeanLat = 0.0;
+					bool bHasCentralMean = false;
 					if (CentralBodiceSimSamples.Num() >= 2)
 					{
-						double BodiceLatSum = 0.0;
+						double BodiceLatSum = 0.0, BodiceFwdSum = 0.0;
 						int32 BodiceCnt = 0;
 						for (const FBodiceSimSample& Sample : CentralBodiceSimSamples)
 						{
 							if (const FClothSimulData* SD = SimMap.Find(Sample.AssetIdx); SD && SD->Positions.IsValidIndex(Sample.ParticleIdx))
 							{
-								const FVector PW = SD->Transform.TransformPosition(FVector(SD->Positions[Sample.ParticleIdx]));
-								BodiceLatSum += FVector::DotProduct(PW - RibW.GetLocation(), RibLeftW);
+								const FVector RelR = SD->Transform.TransformPosition(FVector(SD->Positions[Sample.ParticleIdx])) - RibW.GetLocation();
+								BodiceLatSum += FVector::DotProduct(RelR, RibLeftW);
+								BodiceFwdSum += FVector::DotProduct(RelR, RibFwdW);
 								++BodiceCnt;
 							}
 						}
 						if (BodiceCnt >= 2)
 						{
-							const double BodiceLat = BodiceLatSum / static_cast<double>(BodiceCnt);
-							MinBodiceLatCm = FMath::Min(MinBodiceLatCm, BodiceLat);
-							MaxBodiceLatCm = FMath::Max(MaxBodiceLatCm, BodiceLat);
+							CentralMeanLat = BodiceLatSum / static_cast<double>(BodiceCnt);
+							CentralMeanFwd = BodiceFwdSum / static_cast<double>(BodiceCnt);
+							bHasCentralMean = true;
+							MinBodiceLatCm = FMath::Min(MinBodiceLatCm, CentralMeanLat);
+							MaxBodiceLatCm = FMath::Max(MaxBodiceLatCm, CentralMeanLat);
 						}
 					}
 
 					if (!RibFwdW.IsNearlyZero())
 					{
+						// Subtract rigid central-bodice rib-relative motion so rigid whole-bodice walk bobbing
+						// cancels to 0.0 mm and a truly frozen bust pocket deterministically fires BODICE_DEAD_FROZEN_SWAY_POCKET!
 						auto AccumDomeStats = [&](const TArray<FBodiceSimSample>& DomeSamples, double& MinF, double& MaxF, double& MinL, double& MaxL)
 						{
 							if (DomeSamples.Num() < 2) return;
@@ -1190,16 +1242,59 @@ namespace ADO_NS
 							if (Cnt >= 2)
 							{
 								bMeasuredBustDomeSway = true;
-								const double MeanF = FwdSum / static_cast<double>(Cnt);
-								const double MeanL = LatSum / static_cast<double>(Cnt);
+								const double MeanF = (FwdSum / static_cast<double>(Cnt)) - (bHasCentralMean ? CentralMeanFwd : 0.0);
+								const double MeanL = (LatSum / static_cast<double>(Cnt)) - (bHasCentralMean ? CentralMeanLat : 0.0);
 								MinF = FMath::Min(MinF, MeanF);
 								MaxF = FMath::Max(MaxF, MeanF);
 								MinL = FMath::Min(MinL, MeanL);
 								MaxL = FMath::Max(MaxL, MeanL);
 							}
 						};
-						AccumDomeStats(LeftDomeSimSamples, MinLeftDomeFwdCm, MaxLeftDomeFwdCm, MinLeftDomeLatCm, MaxLeftDomeLatCm);
-						AccumDomeStats(RightDomeSimSamples, MinRightDomeFwdCm, MaxRightDomeFwdCm, MinRightDomeLatCm, MaxRightDomeLatCm);
+						AccumDomeStats(LeftDomeSimSamples, MinLeftDiffFwdCm, MaxLeftDiffFwdCm, MinLeftDiffLatCm, MaxLeftDiffLatCm);
+						AccumDomeStats(RightDomeSimSamples, MinRightDiffFwdCm, MaxRightDiffFwdCm, MinRightDiffLatCm, MaxRightDiffLatCm);
+
+						// Track bilateral midpoint of left & right forward-most cloth drape-break peaks in ribcage space
+						// (averaging per-side TopK prevents 1 mm torso yaw from whipping a single TopK peak 16-20 cm L<->R!).
+						if (AnteriorBustBandSimSamples.Num() >= 6 && !RibUpW.IsNearlyZero())
+						{
+							struct FDrapePeakCand { FVector RibPt; double Fwd; };
+							TArray<FDrapePeakCand> LeftCands, RightCands, AllCands;
+							AllCands.Reserve(AnteriorBustBandSimSamples.Num());
+							for (const FBodiceSimSample& Sample : AnteriorBustBandSimSamples)
+							{
+								if (const FClothSimulData* SD = SimMap.Find(Sample.AssetIdx); SD && SD->Positions.IsValidIndex(Sample.ParticleIdx))
+								{
+									const FVector RelR = SD->Transform.TransformPosition(FVector(SD->Positions[Sample.ParticleIdx])) - RibW.GetLocation();
+									const double Lv = FVector::DotProduct(RelR, RibLeftW);
+									const double Fv = FVector::DotProduct(RelR, RibFwdW);
+									const FDrapePeakCand C{ FVector(Lv, Fv, FVector::DotProduct(RelR, RibUpW)), Fv };
+									AllCands.Add(C);
+									if (Lv > 0.5) LeftCands.Add(C);
+									else if (Lv < -0.5) RightCands.Add(C);
+								}
+							}
+							auto MeanTopK = [](TArray<FDrapePeakCand>& Arr) -> FVector
+							{
+								Arr.Sort([](const FDrapePeakCand& A, const FDrapePeakCand& B) { return A.Fwd > B.Fwd; });
+								const int32 TopK = FMath::Clamp(Arr.Num() / 8, 2, 10);
+								FVector Sum = FVector::ZeroVector;
+								for (int32 k = 0; k < TopK; ++k) Sum += Arr[k].RibPt;
+								return Sum / static_cast<double>(TopK);
+							};
+							if (LeftCands.Num() >= 3 && RightCands.Num() >= 3)
+							{
+								const FVector DrapePt = 0.5 * (MeanTopK(LeftCands) + MeanTopK(RightCands));
+								LiveBreastApexTraceRib.Add(BreastApexRib);
+								LiveClothDrapePointTraceRib.Add(DrapePt);
+								bMeasuredDrapePointTracking = true;
+							}
+							else if (AllCands.Num() >= 6)
+							{
+								LiveBreastApexTraceRib.Add(BreastApexRib);
+								LiveClothDrapePointTraceRib.Add(MeanTopK(AllCands));
+								bMeasuredDrapePointTracking = true;
+							}
+						}
 					}
 				}
 				else if (!RibFwdW.IsNearlyZero() && (LeftDomeRenderVerts.Num() >= 2 || RightDomeRenderVerts.Num() >= 2))
@@ -1207,6 +1302,29 @@ namespace ADO_NS
 					FActualGpuMeshReadbackData CurGarmGeom;
 					if (ExtractActualWorldGeometryForPrimitive(GSkinned, CurGarmGeom))
 					{
+						double CentralMeanFwd = 0.0, CentralMeanLat = 0.0;
+						bool bHasCentralMean = false;
+						if (CentralBodiceRenderVerts.Num() >= 2)
+						{
+							double FSum = 0.0, LSum = 0.0;
+							int32 CCnt = 0;
+							for (int32 vi : CentralBodiceRenderVerts)
+							{
+								if (!CurGarmGeom.WorldPositions.IsValidIndex(vi) || CurGarmGeom.WorldPositions[vi].ContainsNaN()) continue;
+								const FVector RelR = CurGarmGeom.WorldPositions[vi] - RibW.GetLocation();
+								FSum += FVector::DotProduct(RelR, RibFwdW);
+								LSum += FVector::DotProduct(RelR, RibLeftW);
+								++CCnt;
+							}
+							if (CCnt >= 2)
+							{
+								CentralMeanFwd = FSum / static_cast<double>(CCnt);
+								CentralMeanLat = LSum / static_cast<double>(CCnt);
+								bHasCentralMean = true;
+								MinBodiceLatCm = FMath::Min(MinBodiceLatCm, CentralMeanLat);
+								MaxBodiceLatCm = FMath::Max(MaxBodiceLatCm, CentralMeanLat);
+							}
+						}
 						auto AccumRenderDome = [&](const TArray<int32>& Verts, double& MinF, double& MaxF, double& MinL, double& MaxL)
 						{
 							if (Verts.Num() < 2) return;
@@ -1223,22 +1341,66 @@ namespace ADO_NS
 							if (Cnt >= 2)
 							{
 								bMeasuredBustDomeSway = true;
-								const double MeanF = FwdSum / static_cast<double>(Cnt);
-								const double MeanL = LatSum / static_cast<double>(Cnt);
+								const double MeanF = (FwdSum / static_cast<double>(Cnt)) - (bHasCentralMean ? CentralMeanFwd : 0.0);
+								const double MeanL = (LatSum / static_cast<double>(Cnt)) - (bHasCentralMean ? CentralMeanLat : 0.0);
 								MinF = FMath::Min(MinF, MeanF);
 								MaxF = FMath::Max(MaxF, MeanF);
 								MinL = FMath::Min(MinL, MeanL);
 								MaxL = FMath::Max(MaxL, MeanL);
 							}
 						};
-						AccumRenderDome(LeftDomeRenderVerts, MinLeftDomeFwdCm, MaxLeftDomeFwdCm, MinLeftDomeLatCm, MaxLeftDomeLatCm);
-						AccumRenderDome(RightDomeRenderVerts, MinRightDomeFwdCm, MaxRightDomeFwdCm, MinRightDomeLatCm, MaxRightDomeLatCm);
+						AccumRenderDome(LeftDomeRenderVerts, MinLeftDiffFwdCm, MaxLeftDiffFwdCm, MinLeftDiffLatCm, MaxLeftDiffLatCm);
+						AccumRenderDome(RightDomeRenderVerts, MinRightDiffFwdCm, MaxRightDiffFwdCm, MinRightDiffLatCm, MaxRightDiffLatCm);
+
+						if (AnteriorBustBandRenderVerts.Num() >= 6 && !RibUpW.IsNearlyZero())
+						{
+							struct FDrapePeakCand { FVector RibPt; double Fwd; };
+							TArray<FDrapePeakCand> LeftCands, RightCands, AllCands;
+							AllCands.Reserve(AnteriorBustBandRenderVerts.Num());
+							for (int32 vi : AnteriorBustBandRenderVerts)
+							{
+								if (!CurGarmGeom.WorldPositions.IsValidIndex(vi) || CurGarmGeom.WorldPositions[vi].ContainsNaN()) continue;
+								const FVector RelR = CurGarmGeom.WorldPositions[vi] - RibW.GetLocation();
+								const double Lv = FVector::DotProduct(RelR, RibLeftW);
+								const double Fv = FVector::DotProduct(RelR, RibFwdW);
+								const FDrapePeakCand C{ FVector(Lv, Fv, FVector::DotProduct(RelR, RibUpW)), Fv };
+								AllCands.Add(C);
+								if (Lv > 0.5) LeftCands.Add(C);
+								else if (Lv < -0.5) RightCands.Add(C);
+							}
+							auto MeanTopK = [](TArray<FDrapePeakCand>& Arr) -> FVector
+							{
+								Arr.Sort([](const FDrapePeakCand& A, const FDrapePeakCand& B) { return A.Fwd > B.Fwd; });
+								const int32 TopK = FMath::Clamp(Arr.Num() / 8, 2, 10);
+								FVector Sum = FVector::ZeroVector;
+								for (int32 k = 0; k < TopK; ++k) Sum += Arr[k].RibPt;
+								return Sum / static_cast<double>(TopK);
+							};
+							if (LeftCands.Num() >= 3 && RightCands.Num() >= 3)
+							{
+								const FVector DrapePt = 0.5 * (MeanTopK(LeftCands) + MeanTopK(RightCands));
+								LiveBreastApexTraceRib.Add(BreastApexRib);
+								LiveClothDrapePointTraceRib.Add(DrapePt);
+								bMeasuredDrapePointTracking = true;
+							}
+							else if (AllCands.Num() >= 6)
+							{
+								LiveBreastApexTraceRib.Add(BreastApexRib);
+								LiveClothDrapePointTraceRib.Add(MeanTopK(AllCands));
+								bMeasuredDrapePointTracking = true;
+							}
+						}
 					}
 				}
 			};
 			SampleRibRelativeLateralSway();
 
+			// Also sample quick multi-phase mid-walk waist pouch (bulge + bottom overhang lip angle) across 4 stride phases
+			// Deferred into Section 2b so open-front coats/robes suppress mid-walk waist pouch cleanly too!
+			float MidWalkPeakWaistPouchMm = 0.0f;
+			float MidWalkPeakWaistLipDeg = 0.0f;
 			const int32 SweepSteps = FMath::Clamp(FMath::CeilToInt(FMath::Max(LeadInDuration, SubDt) * 120.0f), 1, 600);
+			const int32 WaistSampleStride = FMath::Max(1, SweepSteps / 4);
 			for (int32 s = 1; s <= SweepSteps; ++s)
 			{
 				const float Alpha = static_cast<float>(s) / static_cast<float>(SweepSteps);
@@ -1247,6 +1409,107 @@ namespace ADO_NS
 					: FMath::Lerp(LeadInStartSec, TargetStrideSec, Alpha);
 				AdvanceOneSubstep(EvalSec);
 				SampleRibRelativeLateralSway();
+				if ((s % WaistSampleStride == 0) && OptionalCinchBeltComponent == nullptr && WeakBodySkel.IsValid() && WeakGarmentSkinned.IsValid())
+				{
+					FActualGpuMeshReadbackData TmpBody, TmpGarm;
+					if (ExtractActualWorldGeometryForPrimitive(WeakBodySkel.Get(), TmpBody) &&
+						ExtractActualWorldGeometryForPrimitive(WeakGarmentSkinned.Get(), TmpGarm))
+					{
+						const FIntrinsicCharacterFrame TmpF = DeriveIntrinsicCharacterFrame(WeakBodySkel.Get(), true);
+						FAnatomicalBustRegion TmpBust;
+						if (ResolveAnatomicalBustRegion(WeakBodySkel.Get(), TmpBody, nullptr, TmpF, TmpBust) && TmpBust.bValid)
+						{
+							const double WBTop = TmpBust.UnderbustUp - 2.0;
+							const double WBBot = TmpBust.PelvisUp - 2.0;
+							if (WBTop - WBBot >= 8.0)
+							{
+								constexpr int32 NW = 8;
+								const double WSt = (WBTop - WBBot) / static_cast<double>(NW);
+								TArray<float> GFwds[NW], BFwds[NW];
+								for (int32 gv = 0; gv < TmpGarm.WorldPositions.Num(); ++gv)
+								{
+									if (TmpGarm.ValidSectionVertexMask.IsValidIndex(gv) && !TmpGarm.ValidSectionVertexMask[gv]) continue;
+									const FVector R = TmpGarm.WorldPositions[gv] - TmpF.Origin;
+									const double U = FVector::DotProduct(R, TmpF.UpAxis);
+									if (U < WBBot || U > WBTop || FMath::Abs(FVector::DotProduct(R, TmpF.LeftAxis)) > TmpBust.BustApexLatHalfSepCm * 1.25) continue;
+									const float Fv = static_cast<float>(FVector::DotProduct(R, TmpF.FwdAxis));
+									if (Fv > 0.5f) GFwds[FMath::Clamp(FMath::FloorToInt((WBTop - U) / WSt), 0, NW - 1)].Add(Fv);
+								}
+								for (int32 bv = 0; bv < TmpBody.WorldPositions.Num(); ++bv)
+								{
+									if (TmpBody.ValidSectionVertexMask.IsValidIndex(bv) && !TmpBody.ValidSectionVertexMask[bv]) continue;
+									const FVector R = TmpBody.WorldPositions[bv] - TmpF.Origin;
+									const double U = FVector::DotProduct(R, TmpF.UpAxis);
+									if (U < WBBot || U > WBTop || FMath::Abs(FVector::DotProduct(R, TmpF.LeftAxis)) > TmpBust.BustApexLatHalfSepCm * 1.25) continue;
+									const float Fv = static_cast<float>(FVector::DotProduct(R, TmpF.FwdAxis));
+									if (Fv > 0.5f) BFwds[FMath::Clamp(FMath::FloorToInt((WBTop - U) / WSt), 0, NW - 1)].Add(Fv);
+								}
+								float GP[NW] = {}, BP[NW] = {};
+								bool GOk[NW] = {}, BOk[NW] = {};
+								int32 F0 = INDEX_NONE, F1 = INDEX_NONE;
+								for (int32 k = 0; k < NW; ++k)
+								{
+									if (GFwds[k].Num() >= 3) { GP[k] = DrapeAndLayeringInternal::EvaluateSortedPercentile(GFwds[k], 0.85f); GOk[k] = true; if (F0 == INDEX_NONE) F0 = k; F1 = k; }
+									if (BFwds[k].Num() >= 3) { BP[k] = DrapeAndLayeringInternal::EvaluateSortedPercentile(BFwds[k], 0.85f); BOk[k] = true; }
+								}
+								if (F0 != INDEX_NONE && F1 >= F0 + 3)
+								{
+									for (int32 k = F0 + 1; k < F1; ++k)
+									{
+										if (!GOk[k]) continue;
+										// Require strict local outward peak flanked by deeper valleys above & below (matches Section 2b!)
+										int32 MinA = INDEX_NONE;
+										for (int32 sa = F0; sa < k; ++sa)
+										{
+											if (GOk[sa] && (MinA == INDEX_NONE || GP[sa] < GP[MinA])) MinA = sa;
+										}
+										int32 MinB = INDEX_NONE;
+										for (int32 sb = k + 1; sb <= F1; ++sb)
+										{
+											if (GOk[sb] && (MinB == INDEX_NONE || GP[sb] < GP[MinB])) MinB = sb;
+										}
+										if (MinA == INDEX_NONE || MinB == INDEX_NONE) continue;
+										if (GP[k] <= GP[MinA] + 0.15f || GP[k] <= GP[MinB] + 0.15f) continue;
+
+										const float A = static_cast<float>(k - MinA) / static_cast<float>(MinB - MinA);
+										float BMm = FMath::Max(0.0f, (GP[k] - FMath::Lerp(GP[MinA], GP[MinB], A)) * 10.0f);
+										if (BOk[k] && BOk[MinA] && BOk[MinB])
+										{
+											BMm = FMath::Max(0.0f, BMm - FMath::Max(0.0f, (BP[k] - FMath::Lerp(BP[MinA], BP[MinB], A)) * 10.0f));
+										}
+										if (BMm > MidWalkPeakWaistPouchMm)
+										{
+											MidWalkPeakWaistPouchMm = BMm;
+										}
+										if (BMm >= 6.0f)
+										{
+											for (int32 sj = k + 1; sj <= FMath::Min(k + 2, F1); ++sj)
+											{
+												if (!GOk[sj]) continue;
+												const double DropCm = static_cast<double>(sj - k) * WSt;
+												const double InDropCm = static_cast<double>(GP[k] - GP[sj]);
+												if (InDropCm > 0.35 && DropCm > 0.5)
+												{
+													const float LipDeg = static_cast<float>(FMath::RadiansToDegrees(FMath::Atan2(InDropCm, DropCm)));
+													MidWalkPeakWaistLipDeg = FMath::Max(MidWalkPeakWaistLipDeg, LipDeg);
+												}
+											}
+										}
+									}
+								}
+							}
+						}
+					}
+				}
+			}
+			// Store mid-walk peak metrics in Report temporarily; Section 2b enforces !bDetectedOpenVerticalFront before finalizing!
+			if (MidWalkPeakWaistPouchMm > Report.WaistPouchOutwardBulgeMm)
+			{
+				Report.WaistPouchOutwardBulgeMm = MidWalkPeakWaistPouchMm;
+			}
+			if (MidWalkPeakWaistLipDeg > Report.WaistPouchBottomLipDeg)
+			{
+				Report.WaistPouchBottomLipDeg = MidWalkPeakWaistLipDeg;
 			}
 			if (MaxBreastLatCm >= MinBreastLatCm)
 			{
@@ -1259,20 +1522,61 @@ namespace ADO_NS
 						: 0.0f;
 				}
 				double BestDomeTravelCm = 0.0;
-				if (MaxLeftDomeFwdCm >= MinLeftDomeFwdCm)
+				if (MaxLeftDiffFwdCm >= MinLeftDiffFwdCm)
 				{
 					BestDomeTravelCm = FMath::Max(BestDomeTravelCm,
-						FMath::Sqrt(FMath::Square(MaxLeftDomeFwdCm - MinLeftDomeFwdCm) + FMath::Square(MaxLeftDomeLatCm - MinLeftDomeLatCm)));
+						FMath::Sqrt(FMath::Square(MaxLeftDiffFwdCm - MinLeftDiffFwdCm) + FMath::Square(MaxLeftDiffLatCm - MinLeftDiffLatCm)));
 				}
-				if (MaxRightDomeFwdCm >= MinRightDomeFwdCm)
+				if (MaxRightDiffFwdCm >= MinRightDiffFwdCm)
 				{
 					BestDomeTravelCm = FMath::Max(BestDomeTravelCm,
-						FMath::Sqrt(FMath::Square(MaxRightDomeFwdCm - MinRightDomeFwdCm) + FMath::Square(MaxRightDomeLatCm - MinRightDomeLatCm)));
+						FMath::Sqrt(FMath::Square(MaxRightDiffFwdCm - MinRightDiffFwdCm) + FMath::Square(MaxRightDiffLatCm - MinRightDiffLatCm)));
 				}
 				Report.LocalBustMoundReliefExcursionMm = static_cast<float>(BestDomeTravelCm * 10.0);
 				Report.LocalBustMoundReliefRatio = (Report.BreastLateralSwayExcursionMm >= 1.0f)
 					? (Report.LocalBustMoundReliefExcursionMm / Report.BreastLateralSwayExcursionMm)
 					: 0.0f;
+			}
+			if (bMeasuredDrapePointTracking && LiveBreastApexTraceRib.Num() >= 4 && LiveClothDrapePointTraceRib.Num() == LiveBreastApexTraceRib.Num())
+			{
+				const int32 N = LiveBreastApexTraceRib.Num();
+				FVector BMin = LiveBreastApexTraceRib[0], BMax = LiveBreastApexTraceRib[0];
+				for (int32 i = 1; i < N; ++i)
+				{
+					BMin = BMin.ComponentMin(LiveBreastApexTraceRib[i]);
+					BMax = BMax.ComponentMax(LiveBreastApexTraceRib[i]);
+				}
+				const double BExcurCm = (BMax - BMin).Size();
+				Report.BreastApexDynamicExcursionMm = static_cast<float>(BExcurCm * 10.0);
+
+				// Correlated projection of cloth drape-point travel along live breast displacement trajectory
+				FVector BMean = FVector::ZeroVector, CMean = FVector::ZeroVector;
+				for (int32 i = 0; i < N; ++i) { BMean += LiveBreastApexTraceRib[i]; CMean += LiveClothDrapePointTraceRib[i]; }
+				BMean /= static_cast<double>(N);
+				CMean /= static_cast<double>(N);
+				double CovSum = 0.0, BVarSum = 0.0;
+				const FVector RestRelOffset = LiveClothDrapePointTraceRib[0] - LiveBreastApexTraceRib[0];
+				double MaxLagCm = 0.0;
+				double CTravelCm = 0.0;
+				FVector CMin = LiveClothDrapePointTraceRib[0], CMax = LiveClothDrapePointTraceRib[0];
+				for (int32 i = 0; i < N; ++i)
+				{
+					const FVector DB = LiveBreastApexTraceRib[i] - BMean;
+					const FVector DC = LiveClothDrapePointTraceRib[i] - CMean;
+					CovSum += FVector::DotProduct(DB, DC);
+					BVarSum += DB.SizeSquared();
+					const double Lag = ((LiveClothDrapePointTraceRib[i] - LiveBreastApexTraceRib[i]) - RestRelOffset).Size();
+					MaxLagCm = FMath::Max(MaxLagCm, Lag);
+					CMin = CMin.ComponentMin(LiveClothDrapePointTraceRib[i]);
+					CMax = CMax.ComponentMax(LiveClothDrapePointTraceRib[i]);
+				}
+				CTravelCm = (CMax - CMin).Size();
+				Report.ClothDrapePointTravelMm = static_cast<float>(CTravelCm * 10.0);
+				Report.PeakDrapePointLagMm = static_cast<float>(MaxLagCm * 10.0);
+				if (BVarSum > 1.0e-5)
+				{
+					Report.DrapePointTrackingRatio = static_cast<float>(FMath::Clamp(CovSum / BVarSum, 0.0, 1.5));
+				}
 			}
 			if (UWorld* W = WeakWorld.Get(); IsValid(W))
 			{
@@ -1758,10 +2062,169 @@ namespace ADO_NS
 			}
 		}
 
+		// 2a. Sub-Apex Flat Overextension Wedge, Break-Off Corner & Upper-Bust Silhouette Faceting Scan
+		// Uses world-gravity-plumb forward axis (PlumbFwd perpendicular to WorldZ) so natural 5-6 deg forward
+		// walking torso lean never false-fires as forward sub-apex overextension, and requires >= 3 samples per
+		// overlapping vertical slab to reject single-vertex outlier noise!
+		bool bFailedSubApexFlatWedge = false;
+		if (!Report.bDetectedOpenVerticalFront && GarmentMaxElev >= BustElev + 2.0 && GarmentMinElev <= BustElev - 8.0)
+		{
+			const FVector PlumbUp = FVector::UpVector;
+			FVector PlumbFwd = (FwdAxis - PlumbUp * FVector::DotProduct(FwdAxis, PlumbUp)).GetSafeNormal();
+			if (PlumbFwd.IsNearlyZero()) PlumbFwd = FwdAxis;
+
+			const double MeridianStepCm = 1.0;
+			const double SliceHalfHeightCm = 1.35; // overlapping slab guarantees >= 3 samples even on 2.5 cm coarse rings
+			constexpr int32 NumMeridSlices = 14; // [BustElev + 5.0 cm .. BustElev - 9.0 cm]
+			const double MeridTopElev = BustElev + 5.0;
+			const int32 ApexSliceIdx = 5; // slice centered right at BustElev
+			for (int32 Side = 0; Side < 2; ++Side)
+			{
+				const double TargetLat = (Side == 0) ? BustMoundSepHalf : -BustMoundSepHalf;
+				TArray<float> GSliceFwds[NumMeridSlices];
+				TArray<float> BSliceFwds[NumMeridSlices];
+				for (int32 gv = 0; gv < GarmentGpu->WorldPositions.Num(); ++gv)
+				{
+					if (!IsValidVert(*GarmentGpu, gv)) continue;
+					if (GarmentGpu->WorldNormals.IsValidIndex(gv) && FVector::DotProduct(GarmentGpu->WorldNormals[gv], FwdAxis) < 0.08) continue;
+					const FVector Rel = GarmentGpu->WorldPositions[gv] - WorldOrigin;
+					if (FMath::Abs(FVector::DotProduct(Rel, LeftAxis) - TargetLat) > 3.0) continue;
+					const double Elev = FVector::DotProduct(Rel, UpAxis);
+					if (Elev > MeridTopElev + SliceHalfHeightCm || Elev < MeridTopElev - NumMeridSlices * MeridianStepCm - SliceHalfHeightCm) continue;
+					const float Fwd = static_cast<float>(FVector::DotProduct(Rel, PlumbFwd));
+					if (Fwd <= 0.5f) continue;
+					for (int32 s = 0; s < NumMeridSlices; ++s)
+					{
+						const double CenterE = MeridTopElev - (static_cast<double>(s) + 0.5) * MeridianStepCm;
+						if (FMath::Abs(Elev - CenterE) <= SliceHalfHeightCm)
+						{
+							GSliceFwds[s].Add(Fwd);
+						}
+					}
+				}
+				for (int32 bv = 0; bv < BodyGpu->WorldPositions.Num(); ++bv)
+				{
+					if (!IsValidVert(*BodyGpu, bv)) continue;
+					if (BodyGpu->WorldNormals.IsValidIndex(bv) && FVector::DotProduct(BodyGpu->WorldNormals[bv], FwdAxis) < 0.08) continue;
+					const FVector Rel = BodyGpu->WorldPositions[bv] - WorldOrigin;
+					if (FMath::Abs(FVector::DotProduct(Rel, LeftAxis) - TargetLat) > 3.0) continue;
+					const double Elev = FVector::DotProduct(Rel, UpAxis);
+					if (Elev > MeridTopElev + SliceHalfHeightCm || Elev < MeridTopElev - NumMeridSlices * MeridianStepCm - SliceHalfHeightCm) continue;
+					const float Fwd = static_cast<float>(FVector::DotProduct(Rel, PlumbFwd));
+					if (Fwd <= 0.5f) continue;
+					for (int32 s = 0; s < NumMeridSlices; ++s)
+					{
+						const double CenterE = MeridTopElev - (static_cast<double>(s) + 0.5) * MeridianStepCm;
+						if (FMath::Abs(Elev - CenterE) <= SliceHalfHeightCm)
+						{
+							BSliceFwds[s].Add(Fwd);
+						}
+					}
+				}
+
+				float GFwd[NumMeridSlices] = {}, BFwd[NumMeridSlices] = {};
+				bool GOk[NumMeridSlices] = {}, BOk[NumMeridSlices] = {};
+				for (int32 s = 0; s < NumMeridSlices; ++s)
+				{
+					if (GSliceFwds[s].Num() >= 3) { GFwd[s] = DrapeAndLayeringInternal::EvaluateSortedPercentile(GSliceFwds[s], 0.90f); GOk[s] = true; }
+					if (BSliceFwds[s].Num() >= 3) { BFwd[s] = DrapeAndLayeringInternal::EvaluateSortedPercentile(BSliceFwds[s], 0.90f); BOk[s] = true; }
+				}
+
+				// Locate true live body meridian peak (in case BustElev is slightly offset from this breast's peak)
+				int32 BodyPeakS = ApexSliceIdx;
+				float BestBodyPeakF = -1.0e9f;
+				for (int32 s = 2; s <= 7; ++s)
+				{
+					if (BOk[s] && BFwd[s] > BestBodyPeakF) { BestBodyPeakF = BFwd[s]; BodyPeakS = s; }
+				}
+				if (!GOk[BodyPeakS] || !BOk[BodyPeakS]) continue;
+				const float ApexGarmentFwd = GFwd[BodyPeakS];
+				const float ApexStandoffCm = GFwd[BodyPeakS] - BFwd[BodyPeakS];
+
+				// Upper bust silhouette polygon faceting check above BodyPeakS
+				for (int32 s = 1; s < BodyPeakS; ++s)
+				{
+					if (!GOk[s - 1] || !GOk[s] || !GOk[s + 1]) continue;
+					const FVector2D V0(GFwd[s] - GFwd[s - 1], -MeridianStepCm);
+					const FVector2D V1(GFwd[s + 1] - GFwd[s], -MeridianStepCm);
+					const double D = FMath::Clamp(FVector2D::DotProduct(V0.GetSafeNormal(), V1.GetSafeNormal()), -1.0, 1.0);
+					const float TurnDeg = static_cast<float>(FMath::RadiansToDegrees(FMath::Acos(D)));
+					Report.UpperBustSilhouetteFacetMaxDeg = FMath::Max(Report.UpperBustSilhouetteFacetMaxDeg, TurnDeg);
+				}
+
+				// Sub-apex forward overextension & sharp inward break-off corner directly below BodyPeakS (<= 6.0 cm)
+				float SideBestOverExtMm = 0.0f;
+				float SideBestRampMm = 0.0f;
+				float SideBestCornerDeg = 0.0f;
+				int32 WorstCornerS = BodyPeakS;
+				for (int32 s = BodyPeakS + 1; s < NumMeridSlices - 1; ++s)
+				{
+					if (!GOk[s]) continue;
+					const double BelowCm = static_cast<double>(s - BodyPeakS) * MeridianStepCm;
+					if (BelowCm > 6.0) break;
+					// Forward extension past the apex itself while body is already curving back inward!
+					const float OverExtMm = FMath::Max(0.0f, (GFwd[s] - ApexGarmentFwd) * 10.0f);
+					SideBestOverExtMm = FMath::Max(SideBestOverExtMm, OverExtMm);
+					if (BOk[s] && BFwd[s] < BestBodyPeakF - 0.35f)
+					{
+						const float CurStandoffCm = GFwd[s] - BFwd[s];
+						const float RampMm = FMath::Max(0.0f, (CurStandoffCm - ApexStandoffCm) * 10.0f);
+						SideBestRampMm = FMath::Max(SideBestRampMm, RampMm);
+					}
+					// Sharp inward break-off corner: cloth goes straight/forward into s, then snaps abruptly backward at s+1!
+					if (GOk[s - 1] && GOk[s + 1])
+					{
+						const float SlopeIn = GFwd[s] - GFwd[s - 1];
+						const float SlopeOut = GFwd[s + 1] - GFwd[s];
+						if (SlopeIn >= -0.15f && SlopeOut < -0.35f)
+						{
+							const FVector2D VIn(SlopeIn, -MeridianStepCm);
+							const FVector2D VOut(SlopeOut, -MeridianStepCm);
+							const double D = FMath::Clamp(FVector2D::DotProduct(VIn.GetSafeNormal(), VOut.GetSafeNormal()), -1.0, 1.0);
+							const float CornerDeg = static_cast<float>(FMath::RadiansToDegrees(FMath::Acos(D)));
+							if (CornerDeg > SideBestCornerDeg)
+							{
+								SideBestCornerDeg = CornerDeg;
+								WorstCornerS = s;
+							}
+						}
+					}
+				}
+				Report.SubApexForwardOverextensionMm = FMath::Max(Report.SubApexForwardOverextensionMm, SideBestOverExtMm);
+				Report.SubApexWedgeStandoffRampMm = FMath::Max(Report.SubApexWedgeStandoffRampMm, SideBestRampMm);
+				Report.SubApexBreakOffCornerDeg = FMath::Max(Report.SubApexBreakOffCornerDeg, SideBestCornerDeg);
+
+				const bool bOverExtTripped = (Config.MaxAllowedSubApexOverextensionMm > 0.0f && SideBestOverExtMm > Config.MaxAllowedSubApexOverextensionMm);
+				const bool bWedgeCornerTripped = (OptionalCinchBeltComponent == nullptr &&
+					Config.MaxAllowedSubApexBreakCornerDeg > 0.0f && SideBestRampMm >= 8.0f && SideBestCornerDeg > Config.MaxAllowedSubApexBreakCornerDeg);
+				if (bOverExtTripped || bWedgeCornerTripped)
+				{
+					bFailedSubApexFlatWedge = true;
+					FOpticsVertexOffender Off;
+					Off.IssueType = TEXT("SUB_APEX_FLAT_WEDGE");
+					Off.RegionName = (Side == 0) ? TEXT("LeftBustSubApex") : TEXT("RightBustSubApex");
+					const double CornerElev = MeridTopElev - (static_cast<double>(WorstCornerS) + 0.5) * MeridianStepCm;
+					Off.LocationCm = WorldOrigin + LeftAxis * TargetLat + UpAxis * CornerElev + PlumbFwd * static_cast<double>(GFwd[WorstCornerS]);
+					Off.SeverityMm = FMath::Max(SideBestOverExtMm, SideBestRampMm);
+					Off.SecondaryMetricMm = SideBestCornerDeg;
+					Off.Detail = FString::Printf(
+						TEXT("%s OverExt=%.1fmm StandoffRamp=%.1fmm BreakCorner=%.1fdeg UpperFacet=%.1fdeg"),
+						*Off.RegionName, SideBestOverExtMm, SideBestRampMm, SideBestCornerDeg, Report.UpperBustSilhouetteFacetMaxDeg);
+					Report.TopOffenders.Add(MoveTemp(Off));
+				}
+			}
+		}
+
 		// 2b. Anterior Waist / Abdomen Outward Pouch Buckle & Lower Overhang Fold-Lip Scan
 		// Catches horizontal protruding midriff pouches with sharp backward folds above the lower belly (which
 		// UnderbustLipDepartureDeg clamps to 0 deg because pouch LowerFwd > UpperFwd!).
 		bool bFailedWaistPouchBuckle = false;
+		if (OptionalCinchBeltComponent != nullptr || Report.bDetectedOpenVerticalFront)
+		{
+			// Clear any mid-walk sampled waist pouch telemetry on belted or open-front garments
+			Report.WaistPouchOutwardBulgeMm = 0.0f;
+			Report.WaistPouchBottomLipDeg = 0.0f;
+		}
 		const double PelvisElev = bOriginIsPelvis ? 0.0 : (BodyMinElev + 0.50 * BodySpanCm);
 		const double WaistBandTop = BustElev - FMath::Max(BustLowerRadiusCm * 1.65, 5.5);
 		const double WaistBandBot = FMath::Max(BodyMinElev + 2.0, FMath::Min(PelvisElev - 4.0, WaistBandTop - 18.0));
@@ -2629,8 +3092,10 @@ namespace ADO_NS
 											if (FVector::DotProduct(GT.OutN, BN) < 0.55) continue;
 											double HitT = 0.0;
 											if (!RaycastShellTri(BP, BN, GT, HitT)) continue;
-											if (HitT >= -0.045 && HitT <= 4.50) bHasOuterWallOutsideSkin = true;
-											else if (HitT < -0.045 && HitT >= -1.40) bHasSubmergedOuterWallUnderSkin = true;
+											// -0.10 cm (-1.0 mm) parity with GarmentFit & Ablation so coarse trapezius triangles
+											// at -0.45 mm grazing never false-fire GARMENT_BODY_POKE_THROUGH!
+											if (HitT >= -0.10 && HitT <= 4.50) bHasOuterWallOutsideSkin = true;
+											else if (HitT < -0.10 && HitT >= -1.40) bHasSubmergedOuterWallUnderSkin = true;
 										}
 									}
 								}
@@ -2641,6 +3106,17 @@ namespace ADO_NS
 					if (bHasSubmergedOuterWallUnderSkin && !bHasOuterWallOutsideSkin)
 					{
 						++Report.BodyPokeThroughVertexCount;
+						if (Report.TopOffenders.Num() < 24)
+						{
+							FOpticsVertexOffender Off;
+							Off.VertexIndex = bv;
+							Off.IssueType = TEXT("BODY_POKE");
+							Off.RegionName = (Elev > BustElev + 6.0) ? TEXT("ShoulderOrUpperChest") : ((Elev < BustElev - 12.0) ? TEXT("LowerBody") : TEXT("Bust"));
+							Off.LocationCm = BP;
+							Off.SeverityMm = 1.5f;
+							Off.Detail = FString::Printf(TEXT("BodyV=%d Elev=%.1fcm World=(%.1f,%.1f,%.1f) Norm=(%.2f,%.2f,%.2f)"), bv, Elev, BP.X, BP.Y, BP.Z, BN.X, BN.Y, BN.Z);
+							Report.TopOffenders.Add(MoveTemp(Off));
+						}
 					}
 				}
 			};
@@ -2667,6 +3143,15 @@ namespace ADO_NS
 			(Config.MinExpectedLocalBustSwayReliefMm > 0.0f) &&
 			(Report.LocalBustMoundReliefExcursionMm < Config.MinExpectedLocalBustSwayReliefMm);
 
+		// Dynamic drape-point tracking gate: cloth silhouette break point must realign with live moving breasts
+		// rather than staying pinned to static ref-pose spine_04 via excessive AnimDriveStiffness!
+		const bool bFailedStaticDrapePoint = (OptionalCinchBeltComponent == nullptr) &&
+			!Report.bDetectedOpenVerticalFront &&
+			(Report.BreastApexDynamicExcursionMm >= 4.0f) &&
+			(Config.MinExpectedDrapePointTrackingRatio > 0.0f) &&
+			(Report.DrapePointTrackingRatio < Config.MinExpectedDrapePointTrackingRatio) &&
+			(Report.PeakDrapePointLagMm >= 3.5f);
+
 		if (bFailedBodyPoke) Report.FailureCodes.Add(TEXT("GARMENT_BODY_POKE_THROUGH"));
 		if (bFailedCinchPoke) Report.FailureCodes.Add(TEXT("CINCH_INNER_POKE_THROUGH"));
 		if (bFailedCinchFloating) Report.FailureCodes.Add(TEXT("CINCH_FLOATING_BAND"));
@@ -2675,11 +3160,57 @@ namespace ADO_NS
 		if (bFailedSternumOutwardBow) Report.FailureCodes.Add(TEXT("STERNUM_BRIDGE_OUTWARD_BOW"));
 		if (bFailedUnderbustShrinkWrap) Report.FailureCodes.Add(TEXT("UNBELTED_IMF_SHRINK_WRAP"));
 		if (bFailedWaistPouchBuckle) Report.FailureCodes.Add(TEXT("WAIST_POUCH_BUCKLE_OVERHANG"));
+		if (bFailedSubApexFlatWedge) Report.FailureCodes.Add(TEXT("SUB_APEX_FLAT_WEDGE_OVEREXTENSION"));
+		if (bFailedStaticDrapePoint) Report.FailureCodes.Add(TEXT("STATIC_DRAPE_POINT_PINNED_TO_SPINE"));
 		if (bFailedBodiceLateralGlue) Report.FailureCodes.Add(TEXT("BODICE_LATERAL_SWAY_GLUE"));
 		if (bFailedDeadFrozenSwayPocket) Report.FailureCodes.Add(TEXT("BODICE_DEAD_FROZEN_SWAY_POCKET"));
 
 		Report.FailureCode = (Report.FailureCodes.Num() > 0) ? Report.FailureCodes[0] : TEXT("NONE");
 		Report.bPassed = (Report.FailureCodes.Num() == 0);
+		if (Report.TopOffenders.Num() > 8) Report.TopOffenders.SetNum(8);
+
+		{
+			TSharedRef<FJsonObject> JRoot = MakeShared<FJsonObject>();
+			JRoot->SetBoolField(TEXT("passed"), Report.bPassed);
+			JRoot->SetStringField(TEXT("failure_code"), Report.FailureCode);
+			TArray<TSharedPtr<FJsonValue>> JCodes;
+			for (const FString& C : Report.FailureCodes) JCodes.Add(MakeShared<FJsonValueString>(C));
+			JRoot->SetArrayField(TEXT("failure_codes"), JCodes);
+			JRoot->SetNumberField(TEXT("sternum_bridge_span_ratio"), Report.SternumBridgeSpanRatio);
+			JRoot->SetNumberField(TEXT("sternum_bridge_outward_bow_mm"), Report.SternumBridgeOutwardBowMm);
+			JRoot->SetNumberField(TEXT("underbust_lip_departure_deg"), Report.UnderbustLipDepartureDeg);
+			JRoot->SetNumberField(TEXT("waist_pouch_outward_bulge_mm"), Report.WaistPouchOutwardBulgeMm);
+			JRoot->SetNumberField(TEXT("waist_pouch_bottom_lip_deg"), Report.WaistPouchBottomLipDeg);
+			JRoot->SetNumberField(TEXT("sub_apex_forward_overextension_mm"), Report.SubApexForwardOverextensionMm);
+			JRoot->SetNumberField(TEXT("sub_apex_wedge_standoff_ramp_mm"), Report.SubApexWedgeStandoffRampMm);
+			JRoot->SetNumberField(TEXT("sub_apex_break_off_corner_deg"), Report.SubApexBreakOffCornerDeg);
+			JRoot->SetNumberField(TEXT("upper_bust_silhouette_facet_max_deg"), Report.UpperBustSilhouetteFacetMaxDeg);
+			JRoot->SetNumberField(TEXT("breast_apex_dynamic_excursion_mm"), Report.BreastApexDynamicExcursionMm);
+			JRoot->SetNumberField(TEXT("cloth_drape_point_travel_mm"), Report.ClothDrapePointTravelMm);
+			JRoot->SetNumberField(TEXT("drape_point_tracking_ratio"), Report.DrapePointTrackingRatio);
+			JRoot->SetNumberField(TEXT("peak_drape_point_lag_mm"), Report.PeakDrapePointLagMm);
+			JRoot->SetNumberField(TEXT("bodice_lateral_drag_ratio"), Report.BodiceLateralDragRatio);
+			JRoot->SetNumberField(TEXT("local_bust_mound_relief_excursion_mm"), Report.LocalBustMoundReliefExcursionMm);
+			JRoot->SetNumberField(TEXT("body_poke_through_vertex_count"), Report.BodyPokeThroughVertexCount);
+			TArray<TSharedPtr<FJsonValue>> JOffs;
+			for (const FOpticsVertexOffender& Off : Report.TopOffenders)
+			{
+				TSharedRef<FJsonObject> JO = MakeShared<FJsonObject>();
+				JO->SetNumberField(TEXT("vertex_index"), Off.VertexIndex);
+				JO->SetStringField(TEXT("issue_type"), Off.IssueType);
+				JO->SetStringField(TEXT("region"), Off.RegionName);
+				JO->SetNumberField(TEXT("severity_mm"), Off.SeverityMm);
+				JO->SetNumberField(TEXT("secondary_metric_mm"), Off.SecondaryMetricMm);
+				JO->SetNumberField(TEXT("x_cm"), Off.LocationCm.X);
+				JO->SetNumberField(TEXT("y_cm"), Off.LocationCm.Y);
+				JO->SetNumberField(TEXT("z_cm"), Off.LocationCm.Z);
+				JO->SetStringField(TEXT("detail"), Off.Detail);
+				JOffs.Add(MakeShared<FJsonValueObject>(JO));
+			}
+			JRoot->SetArrayField(TEXT("top_offenders"), JOffs);
+			TSharedRef<TJsonWriter<>> JWriter = TJsonWriterFactory<>::Create(&Report.SummaryJson);
+			FJsonSerializer::Serialize(JRoot, JWriter);
+		}
 
 		if (!Config.OptionalDiagnosticStripPngPath.IsEmpty())
 		{
@@ -2692,7 +3223,7 @@ namespace ADO_NS
 		}
 
 		Report.SummaryLog = FString::Printf(
-			TEXT("[AgentDataOptics — Drape & Layering] %s (%s) RHI=%s | SternumBridge=%.2f (Bow=%.1f mm, Saddle=%.1f mm) | LipDeparture=%.1f deg | WaistPouch=%.1f mm (Lip=%.1f deg, Folds=%d) | InterThighDip=%.2f mm | GoreFlute=%.2f | BreastSlip=%.1f->%.1f mm (ratio=%.2f, LocalRelief=%.1f mm) | CinchGapP90=%.2f mm (CinchPoke=%d) | BodyPoke=%d"),
+			TEXT("[AgentDataOptics — Drape & Layering] %s (%s) RHI=%s | SternumBridge=%.2f (Bow=%.1f mm, Saddle=%.1f mm) | LipDeparture=%.1f deg | SubApexWedge(OverExt=%.1f mm, Ramp=%.1f mm, Corner=%.1f deg, Facet=%.1f deg) | DrapeTrack=%.2f(Lag=%.1f mm, Excur=%.1f mm) | WaistPouch=%.1f mm (Lip=%.1f deg, Folds=%d) | InterThighDip=%.2f mm | GoreFlute=%.2f | BreastSlip=%.1f->%.1f mm (ratio=%.2f, LocalRelief=%.1f mm) | CinchGapP90=%.2f mm (CinchPoke=%d) | BodyPoke=%d"),
 			Report.bPassed ? TEXT("PASS") : TEXT("FAIL"),
 			*Report.FailureCode,
 			Report.bUsedHardwareRhi ? TEXT("HardwareGPU") : TEXT("SoftwareCPU"),
@@ -2700,6 +3231,13 @@ namespace ADO_NS
 			Report.SternumBridgeOutwardBowMm,
 			Report.SternumBridgeMidSaddleMm,
 			Report.UnderbustLipDepartureDeg,
+			Report.SubApexForwardOverextensionMm,
+			Report.SubApexWedgeStandoffRampMm,
+			Report.SubApexBreakOffCornerDeg,
+			Report.UpperBustSilhouetteFacetMaxDeg,
+			Report.DrapePointTrackingRatio,
+			Report.PeakDrapePointLagMm,
+			Report.BreastApexDynamicExcursionMm,
 			Report.WaistPouchOutwardBulgeMm,
 			Report.WaistPouchBottomLipDeg,
 			Report.WaistPouchFoldTriCount,

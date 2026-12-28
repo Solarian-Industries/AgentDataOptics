@@ -6,6 +6,7 @@
 
 #include "CoreMinimal.h"
 #include "ADO/ADO_Config.h"
+#include "ADO/ADO_Types.h"
 
 #ifndef ADO_WITH_STRIDE_RATCHET_OPTICS
 	#define ADO_WITH_STRIDE_RATCHET_OPTICS 1
@@ -69,6 +70,9 @@ namespace ADO_NS
 		/** Minimum allowed ratio of closed-skirt hem circumference to peak locomotion stride envelope (2 * PeakLegSep + 20 cm) on full-length skirts before flagging GARMENT_HEM_GIRTH_TOO_NARROW_FOR_STRIDE (default 0.85; <= 0 disables). */
 		float MinAllowedHemGirthToStrideRatio = 0.85f;
 
+		/** Maximum allowed walking anterior waist-pouch outward bulge (mm, body-abdomen-subtracted, strictly below underbust) before flagging GARMENT_WALK_WAIST_POUCH_BUCKLE (default 16.0 mm; <= 0 disables). */
+		float MaxAllowedWalkWaistPouchMm = 16.0f;
+
 		/** Whether to restore component animation & cloth states on exit (default true). */
 		bool bRestoreStateOnExit = true;
 
@@ -123,7 +127,8 @@ namespace ADO_NS
 		 * GARMENT_STRIDE_HEM_RIDEUP_RATCHET,
 		 * GARMENT_LOWER_LEG_WRAP_COLLAPSE,
 		 * GARMENT_FOOT_OR_SHIN_HEM_TUNNELING,
-		 * GARMENT_HEM_GIRTH_TOO_NARROW_FOR_STRIDE.
+		 * GARMENT_HEM_GIRTH_TOO_NARROW_FOR_STRIDE,
+		 * GARMENT_WALK_WAIST_POUCH_BUCKLE.
 		 */
 		FString FailureCode = TEXT("NONE");
 		TArray<FString> FailureCodes;
@@ -167,6 +172,7 @@ namespace ADO_NS
 		int32 PeakLowerLegTunnelingVertexCount = 0;
 
 		TArray<FStrideRatchetCheckpointSample> Checkpoints;
+		TArray<FOpticsVertexOffender> TopOffenders;
 		FString DiagnosticStripPngPath;
 		FString SummaryJson;
 		FString SummaryLog;

@@ -119,6 +119,15 @@ namespace ADO_NS
 		int32 Substeps,
 		float SubDt);
 
+	/**
+	 * Teleports & resets live cloth particles on Comp (both USkeletalMeshComponent legacy cloth and
+	 * reflection-detected UChaosClothComponent) back onto the currently restored skeletal pose so
+	 * consecutive Data Optics lens calls never inherit stale mid-walk cloth velocity or displacement.
+	 */
+	ADO_API void ResetClothSimulationAfterPoseRestore(
+		USkinnedMeshComponent* Comp,
+		float SettleDt = 1.0f / 60.0f);
+
 	struct FSkeletalAuditGuardOptions
 	{
 		bool bEnableEditorAnimation = true;
@@ -246,6 +255,45 @@ namespace ADO_NS
 	 * actor's own world orientation (identity actor -> Fwd=+Y, Up=+Z for exact backward compatibility).
 	 */
 	ADO_API FIntrinsicCharacterFrame DeriveActorLookdevFrame(const AActor* TargetActor);
+
+	/**
+	 * Skeleton-landmark-anchored anatomical bust / chest ROI & bilateral breast-apex descriptors in Frame coordinates
+	 * (relative to Frame.Origin along Frame.UpAxis / Frame.LeftAxis / Frame.FwdAxis).
+	 * Immune to headless modular MetaHuman Body meshes lacking a companion Face component (never shifts 15 cm into
+	 * hips/fingertips when head geometry is absent!).
+	 */
+	struct FAnatomicalBustRegion
+	{
+		bool bValid = false;
+		bool bDerivedFromSkeleton = false;
+		double PelvisUp = 0.0;
+		double ClavicleUp = 0.0;
+		double TorsoSpanCm = 0.0;
+		double TorsoHalfWidthCm = 14.0;
+		double UnderbustUp = 0.0;
+		double BustBandMinUp = 0.0;
+		double BustBandMaxUp = 0.0;
+		double CollarUp = 0.0;
+		double BustApexUp = 0.0;
+		double BustApexLatHalfSepCm = 8.0;
+		double BustApexCapRadiusCm = 3.2;
+		bool bHasBilateralApex = false;
+		double LeftApexUp = 0.0;
+		double LeftApexLat = 0.0;
+		double LeftApexFwd = 0.0;
+		double RightApexUp = 0.0;
+		double RightApexLat = 0.0;
+		double RightApexFwd = 0.0;
+		double BodySternumFwd = 0.0;
+		float BodyBustProminenceMm = 0.0f;
+	};
+
+	ADO_API bool ResolveAnatomicalBustRegion(
+		const USkinnedMeshComponent* BodySkinned,
+		const FActualGpuMeshReadbackData& BodyGeom,
+		const FActualGpuMeshReadbackData* OptionalFaceGeom,
+		const FIntrinsicCharacterFrame& Frame,
+		FAnatomicalBustRegion& OutRegion);
 
 	// -------------------------------------------------------------------------
 	// 4. Welded Spatial, Normal-Gated & 1D Solid-Winding Geometry Primitives

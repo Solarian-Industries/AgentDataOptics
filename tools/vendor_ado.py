@@ -169,6 +169,10 @@ SLICE_FILES: Dict[str, List[str]] = {
         "ADO_ClothTemporalJitterOptics.h",
         "ADO_ClothTemporalJitterOptics.cpp",
     ],
+    "extreme_pose_optics": [
+        "ADO_ExtremePoseOptics.h",
+        "ADO_ExtremePoseOptics.cpp",
+    ],
 }
 
 
