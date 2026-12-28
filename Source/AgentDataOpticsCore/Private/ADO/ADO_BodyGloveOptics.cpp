@@ -1819,7 +1819,12 @@ namespace ADO_NS
 			for (UActorComponent* Comp : OwnerActor->GetComponents())
 			{
 				if (!IsValid(Comp) || !Comp->IsRegistered()) continue;
-				if (const FProperty* Prop = Comp->GetClass()->FindPropertyByName(ControlName))
+				const FProperty* Prop = Comp->GetClass()->FindPropertyByName(ControlName);
+				if (!Prop)
+				{
+					Prop = Comp->GetClass()->FindPropertyByName(FName(*FString::Printf(TEXT("b%s"), *CtrlStr)));
+				}
+				if (Prop)
 				{
 					if (const FBoolProperty* BP = CastField<FBoolProperty>(Prop))
 					{
@@ -1863,11 +1868,9 @@ namespace ADO_NS
 					}
 					if (InputParms == 1 && !bHasOutParm && bAllParmsPlainPodScalar)
 					{
-						OutHandle.TargetComp = Comp;
-						OutHandle.SetterFn = Fn;
-						OutHandle.SavedValue = 0.0;
-						// Snapshot existing live value via zero-arg Get<Name> / Is<Name> when available
-						auto TryReadGetter = [&](const FString& GetFnName) -> bool
+						// Require a readable zero-arg Get<Name> / Is<Name> getter so exit restoration NEVER overwrites
+						// an unknown pre-audit value with a hardcoded 0.0!
+						auto TryReadGetter = [&](const FString& GetFnName, double& OutSavedVal, bool& OutIsBool) -> bool
 						{
 							UFunction* GetFn = Comp->FindFunction(FName(*GetFnName));
 							if (!GetFn || GetFn->ParmsSize == 0) return false;
@@ -1883,25 +1886,31 @@ namespace ADO_NS
 							Comp->ProcessEvent(GetFn, RetParms.GetData());
 							if (const FBoolProperty* BP = CastField<FBoolProperty>(RetProp))
 							{
-								OutHandle.bIsBool = true;
-								OutHandle.SavedValue = BP->GetPropertyValue_InContainer(RetParms.GetData()) ? 1.0 : 0.0;
+								OutIsBool = true;
+								OutSavedVal = BP->GetPropertyValue_InContainer(RetParms.GetData()) ? 1.0 : 0.0;
 								return true;
 							}
 							if (const FNumericProperty* NP = CastField<FNumericProperty>(RetProp))
 							{
-								OutHandle.SavedValue = NP->IsFloatingPoint()
+								OutIsBool = false;
+								OutSavedVal = NP->IsFloatingPoint()
 									? NP->GetFloatingPointPropertyValue(RetProp->ContainerPtrToValuePtr<void>(RetParms.GetData()))
 									: static_cast<double>(NP->GetSignedIntPropertyValue(RetProp->ContainerPtrToValuePtr<void>(RetParms.GetData())));
 								return true;
 							}
 							return false;
 						};
-						if (!TryReadGetter(GetterStr))
+						double ReadVal = 0.0;
+						bool bReadBool = false;
+						if (TryReadGetter(GetterStr, ReadVal, bReadBool) || TryReadGetter(IsGetterStr, ReadVal, bReadBool))
 						{
-							TryReadGetter(IsGetterStr);
+							OutHandle.TargetComp = Comp;
+							OutHandle.SetterFn = Fn;
+							OutHandle.bIsBool = bReadBool;
+							OutHandle.SavedValue = ReadVal;
+							OutHandle.bValid = true;
+							return true;
 						}
-						OutHandle.bValid = true;
-						return true;
 					}
 				}
 			}

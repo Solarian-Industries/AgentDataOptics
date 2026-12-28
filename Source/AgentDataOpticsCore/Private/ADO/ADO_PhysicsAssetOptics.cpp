@@ -2660,18 +2660,45 @@ namespace ADO_NS
 			}
 		}
 
-		// Credit dynamic soft-tissue parent torso bones ONLY when DomBone is NOT itself a soft-tissue bone
-		// (so uncovered skin on breast/pec/glute bones themselves still fails COLLIDER_UNCOVERED_LIMB_GAP!),
-		// while spine_04 anterior breast skin weighted partially to spine_04 + a covered pp_Breast child does not false-fail.
-		auto VertexHasDedicatedSoftTissueBoneWeight = [&](int32 VertIdx) -> bool
+		// Credit parent torso/pelvis bones ONLY when:
+		//  1) DomBone is NOT itself a soft-tissue bone (so uncovered skin on breast/pec/glute bones still fails!),
+		//  2) DomBone is an ancestor torso/pelvis bone of the covered child soft-tissue bone (never unrelated limbs!),
+		//  3) the vertex carries >= 0.15 weight on that child soft-tissue bone AND lies on the same side of DomBone
+		//     as the child soft-tissue bone (so back-of-spine vertices with stray weights are never exempted!).
+		auto IsTorsoOrPelvisAncestorOf = [&](int32 AncestorIdx, int32 ChildIdx) -> bool
+		{
+			if (AncestorIdx == INDEX_NONE || ChildIdx == INDEX_NONE || AncestorIdx == ChildIdx) return false;
+			const TArray<FString> AncToks = TokenizeName(RefSkel.GetBoneName(AncestorIdx));
+			if (!HasAnyToken(AncToks, { TEXT("spine"), TEXT("pelvis"), TEXT("hips"), TEXT("chest"), TEXT("torso"), TEXT("rib"), TEXT("clavicle") }))
+			{
+				return false;
+			}
+			int32 Cur = RefSkel.GetParentIndex(ChildIdx);
+			int32 Guard = 0;
+			while (Cur != INDEX_NONE && Guard++ < 64)
+			{
+				if (Cur == AncestorIdx) return true;
+				Cur = RefSkel.GetParentIndex(Cur);
+			}
+			return false;
+		};
+		auto VertexCoveredByChildSoftTissueSlot = [&](int32 VertIdx, int32 DomBone, const FVector& VertPosCS) -> bool
 		{
 			if (SoftTissueDynamicCoveredBones.Num() == 0 || !Mesh.Influences.IsValidIndex(VertIdx)) return false;
+			const FVector ParentPos = RefCS.IsValidIndex(DomBone) ? RefCS[DomBone].GetLocation() : FVector::ZeroVector;
 			for (const FBoneWeightPair& BW : Mesh.Influences[VertIdx])
 			{
-				if (BW.Weight >= 0.05f && SoftTissueDynamicCoveredBones.Contains(BW.BoneIndex))
+				if (BW.Weight < 0.15f || !SoftTissueDynamicCoveredBones.Contains(BW.BoneIndex)) continue;
+				if (!IsTorsoOrPelvisAncestorOf(DomBone, BW.BoneIndex)) continue;
+				if (RefCS.IsValidIndex(BW.BoneIndex))
 				{
-					return true;
+					const FVector ChildDir = RefCS[BW.BoneIndex].GetLocation() - ParentPos;
+					if (ChildDir.SizeSquared() > 1.0 && FVector::DotProduct(VertPosCS - ParentPos, ChildDir) <= 0.0)
+					{
+						continue;
+					}
 				}
+				return true;
 			}
 			return false;
 		};
@@ -2682,14 +2709,14 @@ namespace ADO_NS
 			if (!Mesh.ValidVertexMask[v] || Mesh.Influences[v].Num() == 0) continue;
 			const int32 DomBone = Mesh.Influences[v][0].BoneIndex;
 			if (!CoveredBones.Contains(DomBone)) continue;
-			const bool bDomIsSoftTissue = IsSoftTissueBone.IsValidIndex(DomBone) && IsSoftTissueBone[DomBone];
-			if (!bDomIsSoftTissue && VertexHasDedicatedSoftTissueBoneWeight(v))
-			{
-				continue;
-			}
 			const FVector3f& Pf = Mesh.RestPositions[v];
 			if (Pf.ContainsNaN() || Pf.GetAbsMax() >= 1.0e5f) continue;
 			const FVector P(Pf);
+			const bool bDomIsSoftTissue = IsSoftTissueBone.IsValidIndex(DomBone) && IsSoftTissueBone[DomBone];
+			if (!bDomIsSoftTissue && VertexCoveredByChildSoftTissueSlot(v, DomBone, P))
+			{
+				continue;
+			}
 
 			if (bHasGarmentScope)
 			{
