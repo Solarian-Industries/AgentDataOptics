@@ -1036,20 +1036,48 @@ namespace ADO_NS
 		}
 		else
 		{
-			// Single-state geometry fallback: find nearest surface normal around SeedFocus (or mesh centroid + anterior peak)
+			// Single-state geometry fallback: anchor to skeleton-verified anatomical bust ROI via intrinsic character frame
+			// when available (immune to headless MetaHuman truncation & rotated/Mixamo rigs), otherwise use mesh bounds center.
+			const USkinnedMeshComponent* BodySkinned = Cast<USkinnedMeshComponent>(BodyPrim);
+			FIntrinsicCharacterFrame CharFrame;
+			if (BodySkinned)
+			{
+				CharFrame = DeriveIntrinsicCharacterFrame(BodySkinned, /*bAllowRefPoseFallback=*/true);
+			}
+			else if (BodyPrim && BodyPrim->GetOwner())
+			{
+				CharFrame = DeriveActorLookdevFrame(BodyPrim->GetOwner());
+			}
+			const FVector FallbackFwd = !CharFrame.FwdAxis.IsNearlyZero() ? CharFrame.FwdAxis : FVector(0.0, 1.0, 0.0);
+
 			if (!bHasExplicitSeed)
 			{
-				FBox Bounds(ForceInit);
-				for (int32 v = 0; v < BodyGeomB.WorldPositions.Num(); ++v)
+				const FActualGpuMeshReadbackData* FaceGeomForBust = IsValid(CompanionFace) ? Session.GetOrReadGeometry(CompanionFace) : nullptr;
+				FAnatomicalBustRegion BustRegion;
+				if (BodySkinned && ResolveAnatomicalBustRegion(BodySkinned, BodyGeomB, FaceGeomForBust, CharFrame, BustRegion) &&
+					BustRegion.bValid && BustRegion.bDerivedFromSkeleton)
 				{
-					if (BodyGeomB.ValidSectionVertexMask.IsValidIndex(v) && !BodyGeomB.ValidSectionVertexMask[v]) continue;
-					const FVector& PV = BodyGeomB.WorldPositions[v];
-					if (FMath::IsFinite(PV.X) && FMath::IsFinite(PV.Y) && FMath::IsFinite(PV.Z))
-					{
-						Bounds += PV;
-					}
+					const double ApexLat = BustRegion.bHasBilateralApex ? BustRegion.LeftApexLat : BustRegion.BustApexLatHalfSepCm;
+					const double ApexFwd = BustRegion.bHasBilateralApex ? BustRegion.LeftApexFwd : BustRegion.BodySternumFwd;
+					SeedFocus = CharFrame.Origin +
+						CharFrame.UpAxis * BustRegion.BustApexUp +
+						CharFrame.LeftAxis * ApexLat +
+						CharFrame.FwdAxis * ApexFwd;
 				}
-				SeedFocus = Bounds.IsValid ? Bounds.GetCenter() : FVector::ZeroVector;
+				else
+				{
+					FBox Bounds(ForceInit);
+					for (int32 v = 0; v < BodyGeomB.WorldPositions.Num(); ++v)
+					{
+						if (BodyGeomB.ValidSectionVertexMask.IsValidIndex(v) && !BodyGeomB.ValidSectionVertexMask[v]) continue;
+						const FVector& PV = BodyGeomB.WorldPositions[v];
+						if (FMath::IsFinite(PV.X) && FMath::IsFinite(PV.Y) && FMath::IsFinite(PV.Z))
+						{
+							Bounds += PV;
+						}
+					}
+					SeedFocus = Bounds.IsValid ? Bounds.GetCenter() : FVector::ZeroVector;
+				}
 			}
 			FVector NormalAccum = FVector::ZeroVector;
 			int32 NearCount = 0;
@@ -1063,7 +1091,7 @@ namespace ADO_NS
 				}
 			}
 			ApexNormal = NormalAccum.GetSafeNormal();
-			if (ApexNormal.IsNearlyZero()) ApexNormal = FVector(0.0, 1.0, 0.0);
+			if (ApexNormal.IsNearlyZero()) ApexNormal = FallbackFwd;
 
 			double BestH = -1.0e18;
 			Report.EvaluatedApexWorld = SeedFocus;
@@ -1083,7 +1111,15 @@ namespace ADO_NS
 
 		if (ApexNormal.IsNearlyZero())
 		{
-			ApexNormal = FVector(0.0, 1.0, 0.0);
+			if (const USkinnedMeshComponent* BodySk = Cast<USkinnedMeshComponent>(BodyPrim))
+			{
+				const FIntrinsicCharacterFrame FallbackFrame = DeriveIntrinsicCharacterFrame(BodySk, /*bAllowRefPoseFallback=*/true);
+				ApexNormal = !FallbackFrame.FwdAxis.IsNearlyZero() ? FallbackFrame.FwdAxis : FVector(0.0, 1.0, 0.0);
+			}
+			else
+			{
+				ApexNormal = FVector(0.0, 1.0, 0.0);
+			}
 		}
 
 		// Build orthonormal polar tangent plane (TangentU, TangentV, ApexNormal)
@@ -1294,8 +1330,25 @@ namespace ADO_NS
 		// 2. Garment-to-Body 3D Tip Air-Pocket Gap & Medial Overhang Tenting Ledge
 		if (bHasDistinctGarment && BodyBTris.Num() >= 2)
 		{
+			TArray<int32> BodyBTriIdxList;
+			BodyBTriIdxList.SetNumUninitialized(BodyBTris.Num());
+			for (int32 ti = 0; ti < BodyBTris.Num(); ++ti)
+			{
+				BodyBTriIdxList[ti] = ti;
+			}
+			auto GetBodyBTri = [&](int32 TriIdx, FVector& OutP0, FVector& OutP1, FVector& OutP2, FVector& OutUnitN) -> bool
+			{
+				if (!BodyBTris.IsValidIndex(TriIdx)) return false;
+				const FRoiTri& BT = BodyBTris[TriIdx];
+				OutP0 = BodyGeomB.WorldPositions[BT.I0];
+				OutP1 = BodyGeomB.WorldPositions[BT.I1];
+				OutP2 = BodyGeomB.WorldPositions[BT.I2];
+				OutUnitN = BT.FaceNormal;
+				return !OutUnitN.IsNearlyZero();
+			};
+
 			// Prefer same-hemisphere body triangles (Dot >= -0.25) so tight cleavage/axilla overhangs never jump
-			// across an air gap onto an opposing body wall; fall back to unconstrained only if none exist.
+			// across an air gap onto an opposing body wall; confirm negative interior signs via signed ray winding.
 			auto QuerySignedClearanceToBodyMm = [&](const FVector& GarmentPt, const FVector* ExpectedOutwardN, FVector* OutBodyTriNormal = nullptr) -> double
 			{
 				double SameHemiBestD2 = DBL_MAX;
@@ -1336,7 +1389,18 @@ namespace ADO_NS
 				const FVector& ChosenN = bUseSameHemi ? SameHemiBestN : AnyBestN;
 				if (OutBodyTriNormal) *OutBodyTriNormal = ChosenN;
 				const FVector Diff = GarmentPt - ChosenCP;
-				const double Sign = (FVector::DotProduct(Diff, ChosenN) >= 0.0) ? 1.0 : -1.0;
+				double Sign = (FVector::DotProduct(Diff, ChosenN) >= 0.0) ? 1.0 : -1.0;
+				if (Sign < 0.0 && ChosenD2 > 0.01 * 0.01 && BodyBTris.Num() >= 4)
+				{
+					FVector RayDir = (ChosenCP - GarmentPt).GetSafeNormal();
+					if (RayDir.IsNearlyZero()) RayDir = ChosenN;
+					const bool bConfirmedInterior = ConfirmInteriorPointBySignedRayWinding(
+						GarmentPt, RayDir, RoiRadiusCm * 2.0, BodyBTriIdxList, GetBodyBTri);
+					if (!bConfirmedInterior)
+					{
+						Sign = 1.0;
+					}
+				}
 				return Sign * FMath::Sqrt(ChosenD2) * 10.0;
 			};
 
@@ -1804,6 +1868,86 @@ namespace ADO_NS
 		}
 
 		Report.bPassed = (Report.FailureCodes.Num() == 0);
+
+		{
+			auto PushGloveOff = [&](const TCHAR* Issue, const TCHAR* Region, float Sev, float Sec, const FString& Detail)
+			{
+				FOpticsVertexOffender Off;
+				Off.IssueType = Issue;
+				Off.RegionName = Region;
+				Off.LocationCm = Report.EvaluatedApexWorld;
+				Off.SeverityMm = Sev;
+				Off.SecondaryMetricMm = Sec;
+				Off.Detail = Detail;
+				Report.TopOffenders.Add(MoveTemp(Off));
+			};
+			if (Report.FailureCodes.Contains(TEXT("CONFORM_APEX_TIP_AIR_POCKET_OR_LEDGE")))
+			{
+				PushGloveOff(TEXT("CONFORM_APEX_TIP_AIR_POCKET_OR_LEDGE"), TEXT("ApexTip"), FMath::Abs(Report.TipAirPocketGapMm), Report.TipAirPocketGapMm,
+					FString::Printf(TEXT("Apex tip gap=%.2f mm, medial overhang ledge=%.1f deg."), Report.TipAirPocketGapMm, Report.MedialOverhangLedgeSlopeDeg));
+			}
+			if (Report.FailureCodes.Contains(TEXT("CONFORM_RADIAL_SLACK_WEDGE_BUNCHING")))
+			{
+				PushGloveOff(TEXT("CONFORM_RADIAL_SLACK_WEDGE_BUNCHING"), TEXT("AnnularSkirt"), Report.MaxRadialSlackAmplitudeMm, static_cast<float>(Report.RadialSlackWedgeWaveCount),
+					FString::Printf(TEXT("%d radial slack-wedge waves (amp=%.2f mm)."), Report.RadialSlackWedgeWaveCount, Report.MaxRadialSlackAmplitudeMm));
+			}
+			if (Report.FailureCodes.Contains(TEXT("CONFORM_BOTTLE_CAP_CROWN_PLATEAU")))
+			{
+				PushGloveOff(TEXT("CONFORM_BOTTLE_CAP_CROWN_PLATEAU"), TEXT("ApexCrown"), Report.CrownPlateauFlatnessRatio * 100.0f, 68.0f,
+					FString::Printf(TEXT("Crown plateau flatness=%.2f (> 0.68)."), Report.CrownPlateauFlatnessRatio));
+			}
+			if (Report.FailureCodes.Contains(TEXT("CONFORM_COARSE_ORIGAMI_APEX_FACETING")))
+			{
+				PushGloveOff(TEXT("CONFORM_COARSE_ORIGAMI_APEX_FACETING"), TEXT("ApexCrown"), static_cast<float>(FMath::Max(0, 4 - Report.ApexSpanningEdgeCount)) * 10.0f, static_cast<float>(Report.ApexSpanningEdgeCount),
+					FString::Printf(TEXT("Coarse origami apex faceting: only %d spanning edges (< 4)."), Report.ApexSpanningEdgeCount));
+			}
+			if (Report.FailureCodes.Contains(TEXT("CONFORM_VACUUM_BUTTON_BASE_UNDERCUT")))
+			{
+				PushGloveOff(TEXT("CONFORM_VACUUM_BUTTON_BASE_UNDERCUT"), TEXT("BaseSulcus"), Report.MaxBaseUndercutAngleDeg, 75.0f,
+					FString::Printf(TEXT("Vacuum-button base undercut angle=%.1f deg (> 75 deg)."), Report.MaxBaseUndercutAngleDeg));
+			}
+			if (Report.FailureCodes.Contains(TEXT("CONFORM_UNROTATED_SHADING_NORMALS")))
+			{
+				PushGloveOff(TEXT("CONFORM_UNROTATED_SHADING_NORMALS"), TEXT("ApexNormals"), Report.GeometricSlopeGainDeg - Report.ShadingNormalTiltGainDeg, Report.NormalToGeoTiltGainRatio,
+					FString::Printf(TEXT("Shading normal tilt gain=%.1f deg vs geo gain=%.1f deg (ratio=%.2f)."), Report.ShadingNormalTiltGainDeg, Report.GeometricSlopeGainDeg, Report.NormalToGeoTiltGainRatio));
+			}
+			if (Report.FailureCodes.Contains(TEXT("CONFORM_MORPH_LOD_REMAP_COLLAPSE")))
+			{
+				PushGloveOff(TEXT("CONFORM_MORPH_LOD_REMAP_COLLAPSE"), TEXT("MorphLODs"), static_cast<float>(Report.CollapsedOrExplodedMorphLodCount) * 10.0f, 0.0f,
+					FString::Printf(TEXT("%d higher LODs collapsed/exploded MorphLODModels."), Report.CollapsedOrExplodedMorphLodCount));
+			}
+			if (Report.FailureCodes.Contains(TEXT("CONFORM_PIGMENT_TO_SULCUS_DRIFT")))
+			{
+				PushGloveOff(TEXT("CONFORM_PIGMENT_TO_SULCUS_DRIFT"), TEXT("PigmentRing"), Report.PigmentToSulcusDriftMm, Config.MaxAllowedPigmentToSulcusDriftMm,
+					FString::Printf(TEXT("Pigment-to-sulcus drift=%.2f mm."), Report.PigmentToSulcusDriftMm));
+			}
+			FinalizeTopOpticsOffenders(Report.TopOffenders, 16);
+			const FOpticsJsonMetric Metrics[] = {
+				FOpticsJsonMetric::Str(TEXT("bodyTargetName"), Report.BodyTargetName),
+				FOpticsJsonMetric::Str(TEXT("garmentTargetName"), Report.GarmentTargetName),
+				FOpticsJsonMetric::Bool(TEXT("usedHardwareRhi"), Report.bUsedHardwareRhi),
+				FOpticsJsonMetric::Number(TEXT("stateBApexReliefGainMm"), Report.StateBApexReliefGainMm),
+				FOpticsJsonMetric::Number(TEXT("detectedApexRadiusCm"), Report.DetectedApexRadiusCm),
+				FOpticsJsonMetric::Number(TEXT("tipAirPocketGapMm"), Report.TipAirPocketGapMm),
+				FOpticsJsonMetric::Number(TEXT("medialOverhangLedgeSlopeDeg"), Report.MedialOverhangLedgeSlopeDeg),
+				FOpticsJsonMetric::Number(TEXT("radialSlackWedgeWaveCount"), Report.RadialSlackWedgeWaveCount),
+				FOpticsJsonMetric::Number(TEXT("maxRadialSlackAmplitudeMm"), Report.MaxRadialSlackAmplitudeMm),
+				FOpticsJsonMetric::Number(TEXT("crownPlateauFlatnessRatio"), Report.CrownPlateauFlatnessRatio),
+				FOpticsJsonMetric::Number(TEXT("apexSpanningEdgeCount"), Report.ApexSpanningEdgeCount),
+				FOpticsJsonMetric::Number(TEXT("maxBaseUndercutAngleDeg"), Report.MaxBaseUndercutAngleDeg),
+				FOpticsJsonMetric::Number(TEXT("normalToGeoTiltGainRatio"), Report.NormalToGeoTiltGainRatio),
+				FOpticsJsonMetric::Number(TEXT("collapsedOrExplodedMorphLodCount"), Report.CollapsedOrExplodedMorphLodCount),
+				FOpticsJsonMetric::Number(TEXT("pigmentToSulcusDriftMm"), Report.PigmentToSulcusDriftMm)
+			};
+			Report.SummaryJson = BuildOpticsSummaryJson(
+				TEXT("RunTransitionalGarmentConformityOptics"),
+				Report.bPassed,
+				Report.FailureCode,
+				Report.FailureCodes,
+				Metrics,
+				Report.TopOffenders,
+				16);
+		}
 
 		if (!Config.OptionalDiagnosticStripPngPath.IsEmpty())
 		{

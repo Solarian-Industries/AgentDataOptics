@@ -2091,13 +2091,16 @@ namespace ADO_NS
 
 		USkinnedMeshComponent* ClothSkinned = Cast<USkinnedMeshComponent>(ClothGarmentMeshOrComponent);
 		USkeletalMeshComponent* ClothSkel = Cast<USkeletalMeshComponent>(ClothGarmentMeshOrComponent);
-		const USkeletalMesh* ClothMesh = ClothSkinned
-			? Cast<USkeletalMesh>(ClothSkinned->GetSkinnedAsset())
-			: Cast<USkeletalMesh>(ClothGarmentMeshOrComponent);
+		const USkinnedAsset* ClothMesh = ClothSkinned
+			? ClothSkinned->GetSkinnedAsset()
+			: Cast<USkinnedAsset>(ClothGarmentMeshOrComponent);
+		const USkeletalMesh* ClothAsSkelMesh = Cast<USkeletalMesh>(ClothMesh);
+		const bool bIsDataflowChaosCloth = (ClothSkinned != nullptr && ClothSkel == nullptr && IsChaosClothComponent(ClothSkinned)) ||
+			(ClothMesh != nullptr && ClothAsSkelMesh == nullptr);
 
 		if (!IsValid(BodyMesh) || !IsValid(ClothMesh) || BodyMesh->IsCompiling() || ClothMesh->IsCompiling())
 		{
-			return FailInput(TEXT("CLOTH_MORPH_INVALID_INPUT"), TEXT("BodyMeshOrComponent and ClothGarmentMeshOrComponent must resolve to compiled USkeletalMesh assets."));
+			return FailInput(TEXT("CLOTH_MORPH_INVALID_INPUT"), TEXT("BodyMeshOrComponent must resolve to a compiled USkeletalMesh and ClothGarmentMeshOrComponent to a compiled USkeletalMesh or USkinnedAsset (UChaosClothAsset)."));
 		}
 
 		Report.BodyTargetName = BodySkinned ? BodySkinned->GetName() : BodyMesh->GetName();
@@ -2110,18 +2113,21 @@ namespace ADO_NS
 		}
 
 		TArray<TPair<int32, UClothingAssetCommon*>> CommonAssets;
-		const TArray<UClothingAssetBase*>& MeshClothes = ClothMesh->GetMeshClothingAssets();
-		for (int32 RawIdx = 0; RawIdx < MeshClothes.Num(); ++RawIdx)
+		if (ClothAsSkelMesh)
 		{
-			if (UClothingAssetCommon* Common = Cast<UClothingAssetCommon>(MeshClothes[RawIdx]))
+			const TArray<UClothingAssetBase*>& MeshClothes = ClothAsSkelMesh->GetMeshClothingAssets();
+			for (int32 RawIdx = 0; RawIdx < MeshClothes.Num(); ++RawIdx)
 			{
-				if (Common->LodData.Num() > 0)
+				if (UClothingAssetCommon* Common = Cast<UClothingAssetCommon>(MeshClothes[RawIdx]))
 				{
-					CommonAssets.Emplace(RawIdx, Common);
+					if (Common->LodData.Num() > 0)
+					{
+						CommonAssets.Emplace(RawIdx, Common);
+					}
 				}
 			}
 		}
-		if (CommonAssets.Num() == 0)
+		if (CommonAssets.Num() == 0 && !bIsDataflowChaosCloth)
 		{
 			return FailInput(TEXT("CLOTH_MORPH_NO_CLOTH_DATA"),
 				FString::Printf(TEXT("No compiled UClothingAssetCommon found on %s."), *Report.ClothTargetName));
@@ -2319,6 +2325,109 @@ namespace ADO_NS
 			int32 NumSimV = 0;
 		};
 		TArray<FClothAssetSimSlice> AssetSlices;
+
+		// Dataflow UChaosClothComponent / UChaosClothAsset fallback: extract active render-LOD mesh so morph-expansion
+		// poke/clearance and live StepChaosClothComponentSync transient simulation work with zero link dependency on ChaosClothAssetEngine!
+		if (bIsDataflowChaosCloth && CommonAssets.Num() == 0)
+		{
+			if (const FSkeletalMeshRenderData* DataflowRD = ClothMesh->GetResourceForRendering(); DataflowRD && DataflowRD->LODRenderData.Num() > 0)
+			{
+				const int32 SafeDFClothLod = FMath::Clamp(Config.ActiveLOD, 0, DataflowRD->LODRenderData.Num() - 1);
+				Report.EvaluatedLod = SafeDFClothLod;
+				const FSkeletalMeshLODRenderData& DFLodRD = DataflowRD->LODRenderData[SafeDFClothLod];
+				const FPositionVertexBuffer& DFPosVB = DFLodRD.StaticVertexBuffers.PositionVertexBuffer;
+				const FStaticMeshVertexBuffer& DFSMVB = DFLodRD.StaticVertexBuffers.StaticMeshVertexBuffer;
+				const uint32 NumDFV = DFPosVB.GetNumVertices();
+				const bool bCanReadDFPos = (NumDFV >= 3 && DFPosVB.GetVertexData() != nullptr && (!FPlatformProperties::RequiresCookedData() || DFPosVB.GetAllowCPUAccess()));
+				const FRawStaticIndexBuffer16or32Interface* DFIB = IsMultiSizeIndexContainerCPUAccessible(DFLodRD.MultiSizeIndexContainer)
+					? DFLodRD.MultiSizeIndexContainer.GetIndexBuffer()
+					: nullptr;
+				if (bCanReadDFPos && DFIB && DFIB->Num() >= 3)
+				{
+					const bool bCanReadDFNorm = IsStaticMeshTangentsCPUAccessible(DFSMVB, NumDFV);
+					CombinedRestPos.Reserve(NumDFV);
+					CombinedAnimPos.Reserve(NumDFV);
+					CombinedRestNorm.Reserve(NumDFV);
+					CombinedOutNorm.Reserve(NumDFV);
+					CombinedMaxDist.Reserve(NumDFV);
+					CombinedReqOutwardReach.Reserve(NumDFV);
+					CombinedIsInner.Init(false, NumDFV);
+					for (uint32 v = 0; v < NumDFV; ++v)
+					{
+						const FVector3f P = DFPosVB.VertexPosition(v);
+						const FVector3f N = bCanReadDFNorm ? FVector3f(DFSMVB.VertexTangentZ(v)).GetSafeNormal() : FVector3f(0.0f, 1.0f, 0.0f);
+						CombinedRestPos.Add(P);
+						CombinedAnimPos.Add(P);
+						CombinedRestNorm.Add(N);
+						CombinedOutNorm.Add(N);
+						CombinedMaxDist.Add(50.0f);
+						CombinedReqOutwardReach.Add(0.0f);
+					}
+					// Skin CombinedAnimPos into the live cloth pose (matching BaseBody/TargetBody space) when posed!
+					if (bHasLiveClothPose && ClothRefToEvalMats.Num() > 0)
+					{
+						const FSkinWeightVertexBuffer* DFSkinVB = DFLodRD.GetSkinWeightVertexBuffer();
+						if (IsSkinWeightsCPUAccessible(DFSkinVB, NumDFV))
+						{
+							const uint32 MaxInf = DFSkinVB->GetMaxBoneInfluences();
+							for (const FSkelMeshRenderSection& Sec : DFLodRD.RenderSections)
+							{
+								if (Sec.bDisabled) continue;
+								for (uint32 lv = 0; lv < Sec.NumVertices; ++lv)
+								{
+									const uint32 gv = Sec.BaseVertexIndex + lv;
+									if (gv >= NumDFV) continue;
+									const FVector3f SrcP = CombinedAnimPos[gv];
+									FVector3f SkinnedP = FVector3f::ZeroVector;
+									float SumW = 0.0f;
+									for (uint32 inf = 0; inf < MaxInf; ++inf)
+									{
+										const uint16 RawW = DFSkinVB->GetBoneWeight(gv, inf);
+										if (RawW == 0) continue;
+										const float W = static_cast<float>(RawW) / 65535.0f;
+										const uint16 SecBone = DFSkinVB->GetBoneIndex(gv, inf);
+										if (!Sec.BoneMap.IsValidIndex(SecBone)) continue;
+										const int32 MeshBone = Sec.BoneMap[SecBone];
+										if (!ClothRefToEvalMats.IsValidIndex(MeshBone)) continue;
+										SkinnedP += ClothRefToEvalMats[MeshBone].TransformPosition(SrcP) * W;
+										SumW += W;
+									}
+									if (SumW > 1.0e-4f && !SkinnedP.ContainsNaN())
+									{
+										CombinedAnimPos[gv] = SkinnedP / SumW;
+									}
+								}
+							}
+						}
+					}
+					for (const FSkelMeshRenderSection& Sec : DFLodRD.RenderSections)
+					{
+						if (Sec.bDisabled || Sec.NumTriangles == 0) continue;
+						const uint32 StartI = Sec.BaseIndex;
+						const uint32 EndI = FMath::Min<uint32>(StartI + Sec.NumTriangles * 3u, static_cast<uint32>(DFIB->Num()));
+						for (uint32 i = StartI; i + 2 < EndI; i += 3)
+						{
+							const uint32 i0 = DFIB->Get(i), i1 = DFIB->Get(i + 1), i2 = DFIB->Get(i + 2);
+							if (i0 < NumDFV && i1 < NumDFV && i2 < NumDFV)
+							{
+								CombinedClothIndices.Add(i0);
+								CombinedClothIndices.Add(i1);
+								CombinedClothIndices.Add(i2);
+							}
+						}
+					}
+					if (CombinedAnimPos.Num() >= 3 && CombinedClothIndices.Num() >= 3)
+					{
+						RecomputeSmoothNormals(CombinedAnimPos, CombinedClothIndices, CombinedOutNorm);
+					}
+				}
+			}
+			if (CombinedAnimPos.Num() < 3 || CombinedClothIndices.Num() < 3)
+			{
+				return FailInput(TEXT("CLOTH_MORPH_NO_CLOTH_DATA"),
+					FString::Printf(TEXT("Failed to read render mesh geometry from Dataflow UChaosClothAsset %s."), *Report.ClothTargetName));
+			}
+		}
 
 		for (const TPair<int32, UClothingAssetCommon*>& Pair : CommonAssets)
 		{
@@ -3414,6 +3523,133 @@ namespace ADO_NS
 				}
 				Report.bRanLiveTransientSimulation = (bCapturedLiveEarly || bCapturedLiveSettled);
 			}
+		}
+		else if (bIsDataflowChaosCloth && IsValid(ClothSkinned) && IsValid(BodySkel) &&
+			BodySkel->IsRegistered() && ClothSkinned->IsRegistered() && IsValid(ClothSkinned->GetWorld()))
+		{
+			UWorld* DataflowWorld = ClothSkinned->GetWorld();
+			const TMap<FName, float> SavedBodyMorphs = BodySkel->GetMorphTargetCurves();
+			FScopedChaosClothSimInEditorGuard DataflowSimGuard(ClothSkinned);
+			FSkeletalAuditGuardOptions BodyGuardOpts;
+			BodyGuardOpts.bEnableEditorAnimation = true;
+			BodyGuardOpts.bSuppressNotifies = true;
+			BodyGuardOpts.bDisableURO = true;
+			BodyGuardOpts.bForceAlwaysTickPose = true;
+			FScopedSkeletalAuditGuard BodyAuditGuard(BodySkel, BodyGuardOpts);
+			TWeakObjectPtr<USkeletalMeshComponent> WeakDFBody(BodySkel);
+			TWeakObjectPtr<USkinnedMeshComponent> WeakDFCloth(ClothSkinned);
+			TWeakObjectPtr<UWorld> WeakDFWorld(DataflowWorld);
+			ON_SCOPE_EXIT
+			{
+				if (Config.bRestoreStateOnExit)
+				{
+					if (USkeletalMeshComponent* B = WeakDFBody.Get(); IsValid(B))
+					{
+						B->ClearMorphTargets();
+						for (const auto& KV : SavedBodyMorphs)
+						{
+							B->SetMorphTarget(KV.Key, KV.Value, false);
+						}
+						RefreshComponentMorphCurvesWithoutAnimEval(B, /*bAlsoRefreshLeaderFollowers=*/true, /*bFlushEndOfFrame=*/false);
+					}
+					if (USkinnedMeshComponent* C = WeakDFCloth.Get(); IsValid(C))
+					{
+						ResetClothSimulationAfterPoseRestore(C);
+					}
+				}
+				if (UWorld* W = WeakDFWorld.Get(); IsValid(W))
+				{
+					W->SendAllEndOfFrameUpdates();
+				}
+			};
+
+			const float SafeHz = FMath::Clamp(Config.SubstepHz, 30.0f, 240.0f);
+			const float SubDt = 1.0f / SafeHz;
+			const int32 EarlySteps = FMath::Max(1, FMath::RoundToInt32(FMath::Max(Config.EarlyTransientSettleSec, SubDt) * SafeHz));
+			const int32 TotalSteps = FMath::Max(EarlySteps + 1, FMath::RoundToInt32(FMath::Clamp(Config.FullSettleDurationSec, 0.10f, 5.0f) * SafeHz));
+
+			TUniquePtr<FCaptureSession> DFGpuSession;
+			TWeakObjectPtr<USkinnedMeshComponent> WeakDFFace(FindCompanionFaceSkinnedComponent(BodySkel));
+			if (Config.bUseGpuVramReadback && !GUsingNullRHI && GDynamicRHI != nullptr && FApp::CanEverRender())
+			{
+				DFGpuSession = MakeUnique<FCaptureSession>(DataflowWorld, 256, /*bInEnableHardwareRhi=*/true);
+			}
+			auto ReadDataflowPositionsInto = [&](TArray<FVector3f>& OutPos, TBitArray<>& OutMask) -> bool
+			{
+				OutMask.Init(false, TotalClothV);
+				USkinnedMeshComponent* C = WeakDFCloth.Get();
+				USkeletalMeshComponent* B = WeakDFBody.Get();
+				if (!IsValid(C) || !IsValid(B)) return false;
+				FActualGpuMeshReadbackData ReadData;
+				bool bGot = false;
+				if (DFGpuSession.IsValid())
+				{
+					const FActualGpuMeshReadbackData* BG = nullptr;
+					const FActualGpuMeshReadbackData* CG = nullptr;
+					if (DispatchAndReadBodyBeforeGarmentGpuGeometry(*DFGpuSession, B, C, WeakDFFace.Get(), BG, CG, nullptr, /*bPrepareSession=*/true) &&
+						CG && CG->WorldPositions.Num() == TotalClothV)
+					{
+						ReadData = *CG;
+						bGot = true;
+						if (CG->bReadFromGpuVram) Report.bUsedGpuVramCheckpoints = true;
+					}
+				}
+				if (!bGot && WeakDFCloth.IsValid())
+				{
+					if (ExtractActualWorldGeometryForPrimitive(WeakDFCloth.Get(), ReadData) && ReadData.WorldPositions.Num() == TotalClothV)
+					{
+						bGot = true;
+					}
+				}
+				if (!bGot || !WeakDFCloth.IsValid()) return false;
+				const FTransform ClothW2L = WeakDFCloth->GetComponentTransform().Inverse();
+				for (int32 v = 0; v < TotalClothV; ++v)
+				{
+					if (!ReadData.WorldPositions[v].ContainsNaN())
+					{
+						const FVector LP = ClothW2L.TransformPosition(ReadData.WorldPositions[v]);
+						if (!LP.ContainsNaN())
+						{
+							OutPos[v] = FVector3f(LP);
+							OutMask[v] = true;
+						}
+					}
+				}
+				return true;
+			};
+
+			if (!Config.OptionalTargetMorphName.IsNone())
+			{
+				BodySkel->SetMorphTarget(Config.OptionalTargetMorphName, Config.BaseMorphWeight, false);
+				RefreshComponentMorphCurvesWithoutAnimEval(BodySkel, /*bAlsoRefreshLeaderFollowers=*/true, /*bFlushEndOfFrame=*/false);
+				for (int32 w = 0; w < 6 && WeakDFCloth.IsValid(); ++w)
+				{
+					StepChaosClothComponentSync(WeakDFCloth.Get(), SubDt);
+				}
+				if (WeakDFBody.IsValid())
+				{
+					WeakDFBody->SetMorphTarget(Config.OptionalTargetMorphName, Config.TargetMorphWeight, false);
+					RefreshComponentMorphCurvesWithoutAnimEval(WeakDFBody.Get(), /*bAlsoRefreshLeaderFollowers=*/true, /*bFlushEndOfFrame=*/false);
+				}
+			}
+			for (int32 step = 1; step <= TotalSteps && WeakDFCloth.IsValid(); ++step)
+			{
+				if (WeakDFBody.IsValid())
+				{
+					TickActorNonSkeletalHelperComponents(WeakDFBody->GetOwner(), SubDt);
+				}
+				if (!WeakDFCloth.IsValid()) break;
+				StepChaosClothComponentSync(WeakDFCloth.Get(), SubDt);
+				if (step == EarlySteps)
+				{
+					bCapturedLiveEarly = ReadDataflowPositionsInto(EarlyClothPos, EarlyLiveVertMask);
+				}
+				if (step == TotalSteps)
+				{
+					bCapturedLiveSettled = ReadDataflowPositionsInto(SettledClothPos, SettledLiveVertMask);
+				}
+			}
+			Report.bRanLiveTransientSimulation = (bCapturedLiveEarly || bCapturedLiveSettled);
 		}
 
 		// Populate synthetic 2-point trajectory if live simulation did not run (asset-only / -NullRHI static audit)

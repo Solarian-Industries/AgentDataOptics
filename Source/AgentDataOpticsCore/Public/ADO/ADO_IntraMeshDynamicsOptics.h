@@ -7,6 +7,7 @@
 
 #include "CoreMinimal.h"
 #include "ADO/ADO_Config.h"
+#include "ADO/ADO_Types.h"
 
 #ifndef ADO_WITH_INTRAMESH_DYNAMICS_OPTICS
 	#define ADO_WITH_INTRAMESH_DYNAMICS_OPTICS 1
@@ -94,7 +95,9 @@ namespace ADO_NS
 		float MaxPeripheralBlisterShearDeg = 0.0f;
 		float MaxFlushGarmentPanelFlapMm = 0.0f;
 
+		TArray<FOpticsVertexOffender> TopOffenders;
 		FString DiagnosticStripPngPath;
+		FString SummaryJson;
 		FString SummaryLog;
 	};
 
@@ -125,6 +128,7 @@ namespace ADO_NS
 		int32 LockedInputControllerCount = 0;
 		TArray<FString> ControllerInputWarnings;
 
+		FString SummaryJson;
 		FString SummaryLog;
 	};
 

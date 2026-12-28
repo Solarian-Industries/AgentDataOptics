@@ -60,6 +60,20 @@ namespace ADO_NS
 		TArray<FLinearColor> HdrColorPixels;  // RGB = Linear SceneColorHDR
 	};
 
+	struct FOpticsVertexOffender
+	{
+		int32 VertexIndex = INDEX_NONE;
+		int32 FrameIndex = -1;
+		FString IssueType;
+		FString RegionName;
+		FString BoneName;
+		FVector LocationCm = FVector::ZeroVector;
+		float SeverityMm = 0.0f;
+		float SecondaryMetricMm = 0.0f;
+		bool bIsBurialRescue = false;
+		FString Detail;
+	};
+
 	struct FMeshValidationStamp
 	{
 		bool bReadActualGpuSkinCacheVram = false;
@@ -105,7 +119,9 @@ namespace ADO_NS
 		float GbufferSubsurfaceLuminanceRatio = 0.0f;
 		int32 OpenBoundaryExcludedPokeCount = 0;
 		bool bRoiCroppedAtFrameBorder = false;
+		TArray<FOpticsVertexOffender> TopOffenders;
 		FString DiagnosticStripPngPath;
+		FString SummaryJson;
 		FString SummaryLog;
 	};
 
@@ -135,6 +151,8 @@ namespace ADO_NS
 		FString OverheadStripPngPath;
 		FString UnderViewStripPngPath;
 		TArray<FMeshValidationStamp> ViewStamps;
+		TArray<FOpticsVertexOffender> TopOffenders;
+		FString SummaryJson;
 		FString SummaryLog;
 	};
 
@@ -167,6 +185,8 @@ namespace ADO_NS
 		TArray<FAnimationFrameStamp> FrameStamps;
 		TArray<FString> SavedKeyframePaths;
 		TArray<FString> SavedDataOpticsStripPaths;
+		TArray<FOpticsVertexOffender> TopOffenders;
+		FString SummaryJson;
 		FString SummaryLog;
 	};
 
@@ -248,20 +268,6 @@ namespace ADO_NS
 		bool bFailedHover = false;
 	};
 
-	struct FOpticsVertexOffender
-	{
-		int32 VertexIndex = INDEX_NONE;
-		int32 FrameIndex = -1;
-		FString IssueType;
-		FString RegionName;
-		FString BoneName;
-		FVector LocationCm = FVector::ZeroVector;
-		float SeverityMm = 0.0f;
-		float SecondaryMetricMm = 0.0f;
-		bool bIsBurialRescue = false;
-		FString Detail;
-	};
-
 	struct FGarmentFitReport
 	{
 		FString BodyComponentName;
@@ -340,6 +346,8 @@ namespace ADO_NS
 		float PostSimSupportClearanceP50Mm = 0.0f;
 		float SupportZoneClearanceDeltaMm = 0.0f;
 		float FreeDrapeSagDeltaMm = 0.0f;
+		TArray<FOpticsVertexOffender> TopOffenders;
+		FString SummaryJson;
 		FString SummaryLog;
 	};
 
@@ -382,8 +390,10 @@ namespace ADO_NS
 		TArray<FContourCrossSectionBand> CrossSectionBands;
 		TArray<float> FrontWidthProfileCm;
 		TArray<float> SideDepthProfileCm;
+		TArray<FOpticsVertexOffender> TopOffenders;
 		FString DiagnosticStripPngPath;
 		FString FaceRoiMatcapStripPngPath;
+		FString SummaryJson;
 		FString SummaryLog;
 	};
 
@@ -414,7 +424,9 @@ namespace ADO_NS
 		int32 UncookedStrandsLodMismatchCount = 0;
 		int32 CardLodHeadgearPokeVertexCount = 0;
 		int32 WideShotHairPixelCount = 0;
+		TArray<FOpticsVertexOffender> TopOffenders;
 		FString DiagnosticStripPngPath;
+		FString SummaryJson;
 		FString SummaryLog;
 	};
 

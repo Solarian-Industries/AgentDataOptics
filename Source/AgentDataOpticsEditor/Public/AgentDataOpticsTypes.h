@@ -6,6 +6,48 @@
 #include "AgentDataOpticsTypes.generated.h"
 
 USTRUCT(BlueprintType)
+struct AGENTDATAOPTICSEDITOR_API FADOOpticsVertexOffender
+{
+	GENERATED_BODY()
+
+	/** Render/simulation vertex index (or INDEX_NONE for zone/checkpoint-level offenders). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	int32 VertexIndex = INDEX_NONE;
+
+	/** Frame or checkpoint index where the defect peaked (-1 for static single-frame audits). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	int32 FrameIndex = -1;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	FString IssueType;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	FString RegionName;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	FString BoneName;
+
+	/** World-space or component-space defect location (cm). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	FVector LocationCm = FVector::ZeroVector;
+
+	/** Primary severity magnitude (mm, >= 0; signed clearance is reported in SecondaryMetricMm). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	float SeverityMm = 0.0f;
+
+	/** Secondary metric (mm; e.g. post-deformer clearance, pre-deformer snap, or secondary standoff ramp). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	float SecondaryMetricMm = 0.0f;
+
+	/** True when a GPU deformer displacement was classified as legitimate burial rescue rather than air-gap over-push. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	bool bIsBurialRescue = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	FString Detail;
+};
+
+USTRUCT(BlueprintType)
 struct AGENTDATAOPTICSEDITOR_API FADOMeshValidationStamp
 {
 	GENERATED_BODY()
@@ -158,8 +200,16 @@ struct AGENTDATAOPTICSEDITOR_API FADOMeshValidationStamp
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
 	bool bRoiCroppedAtFrameBorder = false;
 
+	/** Top offending vertices/regions sorted by severity (mm). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	TArray<FADOOpticsVertexOffender> TopOffenders;
+
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
 	FString DiagnosticStripPngPath;
+
+	/** Machine-readable JSON summary including scalar metrics and topOffenders[]. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	FString SummaryJson;
 
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
 	FString SummaryLog;
@@ -249,6 +299,14 @@ struct AGENTDATAOPTICSEDITOR_API FADOFourAngleMeshReport
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
 	TArray<FADOMeshValidationStamp> ViewStamps;
 
+	/** Top offending vertices/views aggregated across all 4 angles, sorted by severity. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	TArray<FADOOpticsVertexOffender> TopOffenders;
+
+	/** Machine-readable JSON summary including scalar metrics and topOffenders[]. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	FString SummaryJson;
+
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
 	FString SummaryLog;
 };
@@ -334,6 +392,14 @@ struct AGENTDATAOPTICSEDITOR_API FADOAnimationValidationReport
 
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
 	TArray<FString> SavedDataOpticsStripPaths;
+
+	/** Top offending vertices/frames aggregated across sampled animation frames, sorted by severity. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	TArray<FADOOpticsVertexOffender> TopOffenders;
+
+	/** Machine-readable JSON summary including scalar metrics and topOffenders[]. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	FString SummaryJson;
 
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
 	FString SummaryLog;
@@ -560,48 +626,6 @@ struct AGENTDATAOPTICSEDITOR_API FADOGarmentZoneFitMetric
 };
 
 USTRUCT(BlueprintType)
-struct AGENTDATAOPTICSEDITOR_API FADOOpticsVertexOffender
-{
-	GENERATED_BODY()
-
-	/** Render/simulation vertex index (or INDEX_NONE for zone/checkpoint-level offenders). */
-	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
-	int32 VertexIndex = INDEX_NONE;
-
-	/** Frame or checkpoint index where the defect peaked (-1 for static single-frame audits). */
-	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
-	int32 FrameIndex = -1;
-
-	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
-	FString IssueType;
-
-	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
-	FString RegionName;
-
-	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
-	FString BoneName;
-
-	/** World-space or component-space defect location (cm). */
-	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
-	FVector LocationCm = FVector::ZeroVector;
-
-	/** Primary severity magnitude (mm, >= 0; signed clearance is reported in SecondaryMetricMm). */
-	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
-	float SeverityMm = 0.0f;
-
-	/** Secondary metric (mm; e.g. post-deformer clearance, pre-deformer snap, or secondary standoff ramp). */
-	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
-	float SecondaryMetricMm = 0.0f;
-
-	/** True when a GPU deformer displacement was classified as legitimate burial rescue rather than air-gap over-push. */
-	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
-	bool bIsBurialRescue = false;
-
-	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
-	FString Detail;
-};
-
-USTRUCT(BlueprintType)
 struct AGENTDATAOPTICSEDITOR_API FADOGarmentFitReport
 {
 	GENERATED_BODY()
@@ -764,6 +788,14 @@ struct AGENTDATAOPTICSEDITOR_API FADOClothSettleDeltaReport
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
 	float FreeDrapeSagDeltaMm = 0.0f;
 
+	/** Top offending post-settle vertices/zones (including inflation hover and frozen cloth entries). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	TArray<FADOOpticsVertexOffender> TopOffenders;
+
+	/** Machine-readable JSON summary including scalar metrics and topOffenders[]. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	FString SummaryJson;
+
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
 	FString SummaryLog;
 };
@@ -889,11 +921,19 @@ struct AGENTDATAOPTICSEDITOR_API FADOContourAndSymmetryReport
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
 	TArray<float> SideDepthProfileCm;
 
+	/** Top contour/symmetry/weight-cliff anomaly offenders sorted by severity. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	TArray<FADOOpticsVertexOffender> TopOffenders;
+
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
 	FString DiagnosticStripPngPath;
 
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
 	FString FaceRoiMatcapStripPngPath;
+
+	/** Machine-readable JSON summary including scalar metrics and topOffenders[]. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	FString SummaryJson;
 
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
 	FString SummaryLog;
@@ -992,8 +1032,16 @@ struct AGENTDATAOPTICSEDITOR_API FADOGroomValidationReport
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
 	int32 WideShotHairPixelCount = 0;
 
+	/** Top groom strand/headgear/skull defect offenders sorted by severity. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	TArray<FADOOpticsVertexOffender> TopOffenders;
+
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
 	FString DiagnosticStripPngPath;
+
+	/** Machine-readable JSON summary including scalar metrics and topOffenders[]. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	FString SummaryJson;
 
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
 	FString SummaryLog;
@@ -2338,8 +2386,16 @@ struct AGENTDATAOPTICSEDITOR_API FADOGeometryCacheRmseReport
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|GeometryCache")
 	float MaxNormalErrorDeg = 0.0f;
 
+	/** Top highest-deviation vertices compared against the ground-truth GeometryCache. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|GeometryCache")
+	TArray<FADOOpticsVertexOffender> TopOffenders;
+
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|GeometryCache")
 	FString DiagnosticStripPngPath;
+
+	/** Machine-readable JSON summary including scalar metrics and topOffenders[]. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|GeometryCache")
+	FString SummaryJson;
 
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|GeometryCache")
 	FString SummaryLog;
@@ -2435,8 +2491,16 @@ struct AGENTDATAOPTICSEDITOR_API FADOSurfaceDeformationDiffReport
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Deformation")
 	FVector WorstDisplacementWorldLocation = FVector::ZeroVector;
 
+	/** Top pinned-border drift, folded-triangle, or peak-displacement vertex offenders. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Deformation")
+	TArray<FADOOpticsVertexOffender> TopOffenders;
+
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Deformation")
 	FString DiagnosticStripPngPath;
+
+	/** Machine-readable JSON summary including scalar metrics and topOffenders[]. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Deformation")
+	FString SummaryJson;
 
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Deformation")
 	FString SummaryLog;
@@ -4733,8 +4797,16 @@ struct AGENTDATAOPTICSEDITOR_API FADOMorphologyOpticsReport
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Morphology")
 	TArray<FADOMorphContinuumTierSample> ContinuumTiers;
 
+	/** Top morphology/continuum defect offenders sorted by severity. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Morphology")
+	TArray<FADOOpticsVertexOffender> TopOffenders;
+
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Morphology")
 	FString DiagnosticStripPngPath;
+
+	/** Machine-readable JSON summary including scalar metrics and topOffenders[]. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Morphology")
+	FString SummaryJson;
 
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Morphology")
 	FString SummaryLog;
@@ -4842,8 +4914,16 @@ struct AGENTDATAOPTICSEDITOR_API FADOBareSkinOpticsReport
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|BareSkin")
 	TArray<FADOBareSkinZoneMetric> ZoneMetrics;
 
+	/** Top bare-skin / baked-underwear / horizon-seam / stucco offenders sorted by severity. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|BareSkin")
+	TArray<FADOOpticsVertexOffender> TopOffenders;
+
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|BareSkin")
 	FString DiagnosticStripPngPath;
+
+	/** Machine-readable JSON summary including scalar metrics and topOffenders[]. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|BareSkin")
+	FString SummaryJson;
 
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|BareSkin")
 	FString SummaryLog;
@@ -4935,8 +5015,16 @@ struct AGENTDATAOPTICSEDITOR_API FADOBodyGloveOpticsReport
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|BodyGlove")
 	float PigmentToSulcusDriftMm = -1.0f;
 
+	/** Top macro conformity offenders sorted by severity. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|BodyGlove")
+	TArray<FADOOpticsVertexOffender> TopOffenders;
+
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|BodyGlove")
 	FString DiagnosticStripPngPath;
+
+	/** Machine-readable JSON summary including scalar metrics and topOffenders[]. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|BodyGlove")
+	FString SummaryJson;
 
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|BodyGlove")
 	FString SummaryLog;
@@ -5157,8 +5245,16 @@ struct AGENTDATAOPTICSEDITOR_API FADOIntraMeshDynamicsReport
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|IntraMeshDynamics")
 	float MaxFlushGarmentPanelFlapMm = 0.0f;
 
+	/** Top intra-mesh penetration, double-wall bleed, and soft-tissue dynamics offenders sorted by severity. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|IntraMeshDynamics")
+	TArray<FADOOpticsVertexOffender> TopOffenders;
+
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|IntraMeshDynamics")
 	FString DiagnosticStripPngPath;
+
+	/** Machine-readable JSON summary including scalar metrics and topOffenders[]. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|IntraMeshDynamics")
+	FString SummaryJson;
 
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|IntraMeshDynamics")
 	FString SummaryLog;
@@ -5221,6 +5317,10 @@ struct AGENTDATAOPTICSEDITOR_API FADOPieLifecycleReadinessReport
 
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|PieReadiness")
 	TArray<FString> ControllerInputWarnings;
+
+	/** Machine-readable JSON summary of PIE lifecycle, package sync, and follower readiness checks. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|PieReadiness")
+	FString SummaryJson;
 
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|PieReadiness")
 	FString SummaryLog;

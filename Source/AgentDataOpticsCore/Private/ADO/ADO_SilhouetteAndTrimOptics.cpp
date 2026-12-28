@@ -536,6 +536,63 @@ namespace ADO_NS
 					}
 					Out.ActiveLOD = Readback.ActiveLOD;
 					Out.bUsedHardwareRhi = Readback.bReadFromGpuVram;
+					// Upgrade component-space character frame & anatomical landmark heights to live animated pose
+					// via DeriveIntrinsicCharacterFrame (handles bowed/leaning animations, Mixamo -Y, and mirrored rigs).
+					if (const USkinnedMeshComponent* LiveSk = WeakSkinned.Get(); IsValid(LiveSk))
+					{
+						const FIntrinsicCharacterFrame LiveFrame = DeriveIntrinsicCharacterFrame(LiveSk, /*bAllowRefPoseFallback=*/true);
+						if (LiveFrame.bDerivedFromSkeleton)
+						{
+							FVector LiveUpCS = WorldToCompMat.TransformVector(LiveFrame.UpAxis).GetSafeNormal();
+							FVector LiveLeftCS = WorldToCompMat.TransformVector(LiveFrame.LeftAxis);
+							FVector LiveFwdCS = WorldToCompMat.TransformVector(LiveFrame.FwdAxis);
+							if (!LiveUpCS.IsNearlyZero())
+							{
+								LiveLeftCS -= LiveUpCS * FVector::DotProduct(LiveLeftCS, LiveUpCS);
+								if (LiveLeftCS.Normalize())
+								{
+									LiveFwdCS -= LiveUpCS * FVector::DotProduct(LiveFwdCS, LiveUpCS);
+									LiveFwdCS -= LiveLeftCS * FVector::DotProduct(LiveFwdCS, LiveLeftCS);
+									if (LiveFwdCS.Normalize())
+									{
+										Out.CharUp = LiveUpCS;
+										Out.CharLeft = LiveLeftCS;
+										Out.CharFwd = LiveFwdCS;
+									}
+								}
+							}
+						}
+						FHumanoidSkeletonLandmarks LiveLM;
+						ResolveHumanoidSkeletonLandmarks(LiveSk, LiveLM, /*bAllowRefPoseFallback=*/true);
+						if (LiveLM.bHasPelvis && (LiveLM.bHasNeck || LiveLM.bHasSpineTop))
+						{
+							const FVector PelvCS = WorldToCompMat.TransformPosition(LiveLM.PelvisLoc);
+							const FVector NeckCS = WorldToCompMat.TransformPosition(LiveLM.bHasNeck ? LiveLM.NeckLoc : LiveLM.SpineTopLoc);
+							const double LivePelvZ = FVector::DotProduct(PelvCS, Out.CharUp);
+							const double LiveNeckZ = FVector::DotProduct(NeckCS, Out.CharUp);
+							if (LiveNeckZ > LivePelvZ + 10.0)
+							{
+								Out.bHasSkeletonLandmarks = true;
+								Out.PelvisHeightZ = LivePelvZ;
+								Out.NeckHeightZ = LiveNeckZ;
+								FVector CalfLW = FVector::ZeroVector, CalfRW = FVector::ZeroVector;
+								const bool bGotCalfL = TryGetValidBoneWorldLocation(LiveSk, TEXT("calf_l"), CalfLW, true) ||
+									TryGetValidBoneWorldLocation(LiveSk, TEXT("LeftLeg"), CalfLW, true);
+								const bool bGotCalfR = TryGetValidBoneWorldLocation(LiveSk, TEXT("calf_r"), CalfRW, true) ||
+									TryGetValidBoneWorldLocation(LiveSk, TEXT("RightLeg"), CalfRW, true);
+								if (bGotCalfL && bGotCalfR)
+								{
+									const double CLZ = FVector::DotProduct(WorldToCompMat.TransformPosition(CalfLW), Out.CharUp);
+									const double CRZ = FVector::DotProduct(WorldToCompMat.TransformPosition(CalfRW), Out.CharUp);
+									Out.KneeHeightZ = 0.5 * (CLZ + CRZ);
+								}
+								else
+								{
+									Out.KneeHeightZ = LivePelvZ - 0.85 * (LiveNeckZ - LivePelvZ);
+								}
+							}
+						}
+					}
 					Out.bValid = true;
 					return Out;
 				}
@@ -1336,13 +1393,17 @@ namespace ADO_NS
 				Detail.Summary.OpeningDepthCm = static_cast<float>(MaxF - MinF);
 				Detail.Summary.HeightSpanCm = static_cast<float>(LoopMaxZ - LoopMinZ);
 				const double NormZ = (MeanZ - MinZ) / SpanZ;
+				const bool bHasAnatSkel = Surf.bHasSkeletonLandmarks && (Surf.NeckHeightZ > Surf.PelvisHeightZ + 12.0);
+				const double AnatTorsoSpan = bHasAnatSkel ? (Surf.NeckHeightZ - Surf.PelvisHeightZ) : 0.0;
+				const double AnatTorsoFrac = bHasAnatSkel ? ((MeanZ - Surf.PelvisHeightZ) / AnatTorsoSpan) : NormZ;
 				// Localized snag arch = peak upward pull above median loop height (mm), detrended by best-fit stride tilt plane
-				// ONLY on lower hem candidates (NormZ <= 0.35) proportional to sagittal stride elongation (OpeningDepth / OpeningWidth > 1.12)
+				// ONLY on lower hem candidates (NormZ <= 0.35 and below waist when skeleton landmarks exist) proportional to sagittal stride elongation (OpeningDepth / OpeningWidth > 1.12)
 				// so circular standing skirts catch any upward pull at 100% raw height while wide walking strides don't false-fire on global hem swing tilt!
 				const double RawSnagArchCm = FMath::Max(LoopMaxZ - MedianZ, 0.0);
 				double EffectiveSnagArchCm = RawSnagArchCm;
 				const double DepthToWidth = static_cast<double>(Detail.Summary.OpeningDepthCm) / FMath::Max(static_cast<double>(Detail.Summary.OpeningWidthCm), 4.0);
-				const double StrideTiltAlpha = (NormZ <= 0.35) ? FMath::SmoothStep(1.12, 1.48, DepthToWidth) : 0.0;
+				const bool bStrideTiltEligible = (NormZ <= 0.35) && (!bHasAnatSkel || AnatTorsoFrac <= 0.15);
+				const double StrideTiltAlpha = bStrideTiltEligible ? FMath::SmoothStep(1.12, 1.48, DepthToWidth) : 0.0;
 				if (StrideTiltAlpha > 1.0e-4 && Detail.OrderedPoints.Num() >= 6)
 				{
 					// Least-squares 2-variable linear tilt plane Z_hat = MeanZ + bL*(L - MeanL) + bF*(F - MeanF)
@@ -1502,15 +1563,18 @@ namespace ADO_NS
 				}
 				Detail.Summary.MaxBackRollCurlDeg = SustainedCurlDeg;
 
-				// Role classification by normalized height, lateral offset, and vertical-vs-horizontal opening orientation
+				// Role classification by skeleton-anchored height (when available), garment-local NormZ, lateral offset, and vertical-vs-horizontal opening orientation
 				const double LatOffset = FVector::DotProduct(Detail.Centroid - MeshCentroid, Surf.CharLeft);
 				const bool bIsSleevelessArmholeGeometry =
 					(NormZ >= 0.50 && NormZ <= 0.92) &&
+					(!bHasAnatSkel || AnatTorsoFrac >= 0.38) &&
 					(FMath::Abs(LatOffset) >= MidTorsoMaxAbsLat * 0.45 && FMath::Abs(LatOffset) <= MidTorsoMaxAbsLat * 1.38) &&
 					(Detail.Summary.HeightSpanCm >= FMath::Max(Detail.Summary.OpeningWidthCm * 0.60f, 4.0f));
-				if (NormZ >= 0.70 && FMath::Abs(LatOffset) < FMath::Max(MidTorsoMaxAbsLat * 0.55, static_cast<double>(Detail.Summary.OpeningWidthCm) * 0.45))
+				const bool bCentralOpening = FMath::Abs(LatOffset) < FMath::Max(MidTorsoMaxAbsLat * 0.55, static_cast<double>(Detail.Summary.OpeningWidthCm) * 0.45);
+				if (NormZ >= 0.70 && bCentralOpening)
 				{
-					Detail.Summary.LoopRole = TEXT("Neckline");
+					// Standalone skirts/trousers have their top rim at the waist (AnatTorsoFrac < 0.48) — never misclassify a waistband as a Neckline!
+					Detail.Summary.LoopRole = (!bHasAnatSkel || AnatTorsoFrac >= 0.48) ? TEXT("Neckline") : TEXT("Waistband");
 				}
 				else if (NormZ <= 0.30 && FMath::Abs(LatOffset) < FMath::Max(MidTorsoMaxAbsLat * 0.65, static_cast<double>(Detail.Summary.OpeningWidthCm) * 0.40))
 				{
@@ -2200,6 +2264,17 @@ namespace ADO_NS
 		TArray<FLineSegOverlay3D> FrontOverlays;
 		TArray<FLineSegOverlay3D> SideOverlays;
 
+		const bool bHasBandSkel = Surf.bHasSkeletonLandmarks && (Surf.NeckHeightZ > Surf.PelvisHeightZ + 12.0);
+		const double SkelShoulderCapZ = bHasBandSkel
+			? (Surf.PelvisHeightZ + 0.68 * (Surf.NeckHeightZ - Surf.PelvisHeightZ))
+			: DBL_MAX;
+		auto IsUpperShoulderCapBand = [&](const FSilhouetteBandSample& B, float FallbackNormThreshold = 0.78f) -> bool
+		{
+			return bHasBandSkel
+				? (static_cast<double>(B.HeightZCm) > SkelShoulderCapZ)
+				: (B.NormalizedHeight > FallbackNormThreshold);
+		};
+
 		auto AnalyzeProfile = [&](
 			const TCHAR* ProfileName,
 			TFunctionRef<float(const FSilhouetteBandSample&)> GetValCm,
@@ -2217,13 +2292,13 @@ namespace ADO_NS
 			}
 
 			// 3a. Abrupt horizontal shelf / slope-reversal ledge check (exclude outermost top/bottom 1 band where collars/hems end,
-			//     and ignore upper shoulder cap > 0.78 normalized height on Left/Right profiles where arm/sleeve roots naturally jut out!)
+			//     and ignore upper shoulder cap on Left/Right profiles where arm/sleeve roots naturally jut out!)
 			const bool bIsLateralProfile = (FCString::Strcmp(ProfileName, TEXT("Left")) == 0 || FCString::Strcmp(ProfileName, TEXT("Right")) == 0);
 			const int32 StartB = 1;
 			const int32 EndB = Bands.Num() - 1;
 			for (int32 i = StartB; i < EndB; ++i)
 			{
-				if (bIsLateralProfile && Bands[i].NormalizedHeight > 0.78f) continue;
+				if (bIsLateralProfile && IsUpperShoulderCapBand(Bands[i], 0.78f)) continue;
 				// Exclude bands intersecting an angled/sloped bottom hem opening transition (e.g. walking stride hem kick)
 				if (DetectedHemBandCeilingZ > -DBL_MAX * 0.5 &&
 					static_cast<double>(Bands[i - 1].HeightZCm) <= DetectedHemBandCeilingZ + BandH * 0.75)
@@ -2280,7 +2355,7 @@ namespace ADO_NS
 
 			for (int32 i = 1; i < Bands.Num(); ++i)
 			{
-				if (bIsLateralProfile && Bands[i].NormalizedHeight > 0.78f) break;
+				if (bIsLateralProfile && IsUpperShoulderCapBand(Bands[i], 0.78f)) break;
 				if (DetectedHemBandCeilingZ > -DBL_MAX * 0.5 &&
 					static_cast<double>(Bands[i].HeightZCm) <= DetectedHemBandCeilingZ + BandH * 0.75)
 				{
@@ -2358,7 +2433,7 @@ namespace ADO_NS
 			TArray<float> TorsoSignedDiffsMm;
 			for (int32 i = 1; i + 1 < Bands.Num(); ++i)
 			{
-				if (Bands[i].NormalizedHeight > 0.78f) continue; // exclude upper shoulder/arm caps
+				if (IsUpperShoulderCapBand(Bands[i], 0.78f)) continue; // exclude upper shoulder/arm caps
 				TorsoSignedDiffsMm.Add((Bands[i].LeftExtentCm - Bands[i].RightExtentCm) * 10.0f);
 			}
 			float GlobalMedianSignedDiffMm = 0.0f;
@@ -2371,12 +2446,12 @@ namespace ADO_NS
 
 			for (int32 i = 1; i + 1 < Bands.Num(); ++i)
 			{
-				if (Bands[i].NormalizedHeight > 0.78f) continue;
+				if (IsUpperShoulderCapBand(Bands[i], 0.78f)) continue;
 				const float SignedCurMm = (Bands[i].LeftExtentCm - Bands[i].RightExtentCm) * 10.0f;
 				TArray<float, TInlineAllocator<6>> NbrSignedMm;
 				for (int32 d = -3; d <= 3; ++d)
 				{
-					if (d == 0 || !Bands.IsValidIndex(i + d) || Bands[i + d].NormalizedHeight > 0.80f) continue;
+					if (d == 0 || !Bands.IsValidIndex(i + d) || IsUpperShoulderCapBand(Bands[i + d], 0.80f)) continue;
 					NbrSignedMm.Add((Bands[i + d].LeftExtentCm - Bands[i + d].RightExtentCm) * 10.0f);
 				}
 				float LocalTrendMm = GlobalMedianSignedDiffMm;

@@ -406,6 +406,62 @@ namespace ADO_NS
 		FVector LateralAxis = FVector::ForwardVector;
 		FVector ForwardAxis = FVector::RightVector;
 		ResolveHorizontalBasisFromTransform(Comps[0]->GetComponentTransform(), LateralAxis, ForwardAxis);
+		FIntrinsicCharacterFrame CharFrame;
+		CharFrame.Origin = Bounds.GetCenter();
+		CharFrame.UpAxis = UpAxis;
+		CharFrame.LeftAxis = LateralAxis;
+		CharFrame.FwdAxis = ForwardAxis;
+		bool bHasIntrinsicCharFrame = false;
+		const USkinnedMeshComponent* PrimaryBustSkinned = nullptr;
+		const FActualGpuMeshReadbackData* PrimaryBustGeom = nullptr;
+		const FActualGpuMeshReadbackData* CompanionFaceGeomForBust = nullptr;
+		for (int32 ci = 0; ci < Comps.Num(); ++ci)
+		{
+			const USkinnedMeshComponent* SkelC = Cast<USkinnedMeshComponent>(Comps[ci]);
+			if (!IsValid(SkelC) || !SkelC->GetSkinnedAsset()) continue;
+			const FString CompLow = SkelC->GetName().ToLower();
+			const bool bLooksFace = CompLow.Contains(TEXT("face")) || CompLow.Contains(TEXT("head"));
+			if (bLooksFace && !CompanionFaceGeomForBust && Geoms.IsValidIndex(ci) && Geoms[ci])
+			{
+				CompanionFaceGeomForBust = Geoms[ci];
+			}
+			if (!bLooksFace && !PrimaryBustSkinned && Geoms.IsValidIndex(ci) && Geoms[ci])
+			{
+				PrimaryBustSkinned = SkelC;
+				PrimaryBustGeom = Geoms[ci];
+			}
+			const FIntrinsicCharacterFrame CandFrame = DeriveIntrinsicCharacterFrame(SkelC, /*bAllowRefPoseFallback=*/true);
+			if (CandFrame.bDerivedFromSkeleton && (!bHasIntrinsicCharFrame || (CandFrame.bPolarityVerified && !CharFrame.bPolarityVerified)))
+			{
+				CharFrame = CandFrame;
+				bHasIntrinsicCharFrame = true;
+			}
+		}
+		if (!PrimaryBustSkinned)
+		{
+			for (int32 ci = 0; ci < Comps.Num(); ++ci)
+			{
+				if (const USkinnedMeshComponent* SkelC = Cast<USkinnedMeshComponent>(Comps[ci]); IsValid(SkelC) && Geoms.IsValidIndex(ci) && Geoms[ci])
+				{
+					PrimaryBustSkinned = SkelC;
+					PrimaryBustGeom = Geoms[ci];
+					break;
+				}
+			}
+		}
+		if (!CompanionFaceGeomForBust && PrimaryBustSkinned)
+		{
+			if (USkinnedMeshComponent* AutoFace = FindCompanionFaceSkinnedComponent(PrimaryBustSkinned); IsValid(AutoFace))
+			{
+				CompanionFaceGeomForBust = Session.GetOrReadGeometry(AutoFace);
+			}
+		}
+		if (bHasIntrinsicCharFrame)
+		{
+			UpAxis = CharFrame.UpAxis;
+			LateralAxis = CharFrame.LeftAxis;
+			ForwardAxis = CharFrame.FwdAxis;
+		}
 		FVector HeadWorldLocation = FVector::ZeroVector;
 		FVector HeadLateralAxis = LateralAxis;
 		FVector RefClavicleLateralAxis = FVector::ZeroVector;
@@ -417,8 +473,8 @@ namespace ADO_NS
 		bool bHasExactEyeHeadAxis = false;
 		bool bHasClavicleMid = false;
 		bool bHasPelvisBone = false;
-		bool bResolvedClavicles = false;
-		bool bResolvedFallbackSkel = false;
+		bool bResolvedClavicles = bHasIntrinsicCharFrame;
+		bool bResolvedFallbackSkel = bHasIntrinsicCharFrame;
 
 		double HeadHandedness = ComputeHorizHandedness(Comps[0]->GetComponentTransform());
 		for (UPrimitiveComponent* C : Comps)
@@ -430,45 +486,45 @@ namespace ADO_NS
 				FHumanoidSkeletonLandmarks Landmarks;
 				ResolveHumanoidSkeletonLandmarks(SkelC, Landmarks, /*bAllowRefPoseFallback=*/true);
 
-				if (!bResolvedClavicles)
+				if (!bHasClavicleMid && (Landmarks.bHasClavicles || Landmarks.bHasUpperArms))
 				{
-					if (Landmarks.bHasClavicles || Landmarks.bHasUpperArms)
+					const FVector LeftPt = Landmarks.bHasClavicles ? Landmarks.ClavicleLLoc : Landmarks.UpperArmLLoc;
+					const FVector RightPt = Landmarks.bHasClavicles ? Landmarks.ClavicleRLoc : Landmarks.UpperArmRLoc;
+					const int32 LIdx = Landmarks.bHasClavicles ? Landmarks.ClavicleLBoneIndex : Landmarks.UpperArmLBoneIndex;
+					const int32 RIdx = Landmarks.bHasClavicles ? Landmarks.ClavicleRBoneIndex : Landmarks.UpperArmRBoneIndex;
+					ClavicleMidWorld = 0.5 * (LeftPt + RightPt);
+					bHasClavicleMid = true;
+					if (!bResolvedClavicles)
 					{
-						const FVector LeftPt = Landmarks.bHasClavicles ? Landmarks.ClavicleLLoc : Landmarks.UpperArmLLoc;
-						const FVector RightPt = Landmarks.bHasClavicles ? Landmarks.ClavicleRLoc : Landmarks.UpperArmRLoc;
-						const int32 LIdx = Landmarks.bHasClavicles ? Landmarks.ClavicleLBoneIndex : Landmarks.UpperArmLBoneIndex;
-						const int32 RIdx = Landmarks.bHasClavicles ? Landmarks.ClavicleRBoneIndex : Landmarks.UpperArmRBoneIndex;
-						ClavicleMidWorld = 0.5 * (LeftPt + RightPt);
-						bHasClavicleMid = true;
 						FVector Lat = LeftPt - RightPt;
-						Lat.Z = 0.0;
+						Lat -= UpAxis * FVector::DotProduct(Lat, UpAxis);
 						if (Lat.Normalize())
 						{
 							LateralAxis = Lat;
 							ForwardAxis = (FVector::CrossProduct(UpAxis, LateralAxis) * SkelHandedness).GetSafeNormal();
 							bResolvedClavicles = true;
 						}
-						if (const USkinnedAsset* ClavAsset = SkelC->GetSkinnedAsset())
+					}
+					if (const USkinnedAsset* ClavAsset = SkelC->GetSkinnedAsset())
+					{
+						const FReferenceSkeleton& ClavRef = ClavAsset->GetRefSkeleton();
+						if (LIdx >= 0 && RIdx >= 0 && LIdx < ClavRef.GetRawBoneNum() && RIdx < ClavRef.GetRawBoneNum())
 						{
-							const FReferenceSkeleton& ClavRef = ClavAsset->GetRefSkeleton();
-							if (LIdx >= 0 && RIdx >= 0 && LIdx < ClavRef.GetRawBoneNum() && RIdx < ClavRef.GetRawBoneNum())
+							const FVector RefCL = FAnimationRuntime::GetComponentSpaceTransformRefPose(ClavRef, LIdx).GetLocation();
+							const FVector RefCR = FAnimationRuntime::GetComponentSpaceTransformRefPose(ClavRef, RIdx).GetLocation();
+							const FVector RefLatW = SkelXf.TransformVector(RefCL - RefCR).GetSafeNormal();
+							if (!RefLatW.ContainsNaN() && !RefLatW.IsNearlyZero())
 							{
-								const FVector RefCL = FAnimationRuntime::GetComponentSpaceTransformRefPose(ClavRef, LIdx).GetLocation();
-								const FVector RefCR = FAnimationRuntime::GetComponentSpaceTransformRefPose(ClavRef, RIdx).GetLocation();
-								const FVector RefLatW = SkelXf.TransformVector(RefCL - RefCR).GetSafeNormal();
-								if (!RefLatW.ContainsNaN() && !RefLatW.IsNearlyZero())
-								{
-									RefClavicleLateralAxis = RefLatW;
-									bHasRefClavicleLateralAxis = true;
-								}
+								RefClavicleLateralAxis = RefLatW;
+								bHasRefClavicleLateralAxis = true;
 							}
 						}
 					}
-					else if (!bResolvedFallbackSkel)
-					{
-						ResolveHorizontalBasisFromTransform(SkelXf, LateralAxis, ForwardAxis);
-						bResolvedFallbackSkel = true;
-					}
+				}
+				else if (!bResolvedClavicles && !bResolvedFallbackSkel)
+				{
+					ResolveHorizontalBasisFromTransform(SkelXf, LateralAxis, ForwardAxis);
+					bResolvedFallbackSkel = true;
 				}
 				if (!bHasPelvisBone && Landmarks.bHasPelvis)
 				{
@@ -537,7 +593,7 @@ namespace ADO_NS
 						}
 					}
 				}
-				if (bResolvedClavicles && bHasExactEyeHeadAxis && bHasPelvisBone)
+				if (bHasClavicleMid && bHasExactEyeHeadAxis && bHasPelvisBone)
 				{
 					break;
 				}
@@ -547,6 +603,19 @@ namespace ADO_NS
 		{
 			HeadLateralAxis = LateralAxis;
 		}
+		if (!bHasIntrinsicCharFrame)
+		{
+			CharFrame.Origin = Bounds.GetCenter();
+			CharFrame.UpAxis = UpAxis;
+			CharFrame.LeftAxis = LateralAxis;
+			CharFrame.FwdAxis = ForwardAxis;
+		}
+
+		FAnatomicalBustRegion BustRegion;
+		if (PrimaryBustSkinned && PrimaryBustGeom && PrimaryBustGeom->WorldPositions.Num() > 0)
+		{
+			ResolveAnatomicalBustRegion(PrimaryBustSkinned, *PrimaryBustGeom, CompanionFaceGeomForBust, CharFrame, BustRegion);
+		}
 
 		const FVector Center = Bounds.GetCenter();
 		const FVector Size = Bounds.GetSize();
@@ -555,21 +624,45 @@ namespace ADO_NS
 		const float CamDist = FMath::Max(MaxSpan * 2.5f, 120.0f);
 
 		const FVector FrontCamLoc = Center + ForwardAxis * CamDist;
-		const FRotator FrontCamRot = (-ForwardAxis).Rotation();
+		const FRotator FrontCamRot = FRotationMatrix::MakeFromXZ(-ForwardAxis, UpAxis).Rotator();
 		const FVector SideCamLoc = Center + LateralAxis * CamDist;
-		const FRotator SideCamRot = (-LateralAxis).Rotation();
+		const FRotator SideCamRot = FRotationMatrix::MakeFromXZ(-LateralAxis, UpAxis).Rotator();
 
 		const float MaxValidDepth = CamDist + MaxSpan * 2.0f;
 		auto IsValidFg = [MaxValidDepth](float D) -> bool { return FMath::IsFinite(D) && D > 0.5f && D < MaxValidDepth; };
 		bool bHasAnyGeomTris = false;
-		for (const FActualGpuMeshReadbackData* G : Geoms)
+		TArray<const FActualGpuMeshReadbackData*> PureTranslucentGeoms;
+		TArray<const FActualGpuMeshReadbackData*> MixedTranslucentGeoms;
+		for (int32 gi = 0; gi < Geoms.Num(); ++gi)
 		{
+			const FActualGpuMeshReadbackData* G = Geoms[gi];
 			if (G && G->Indices.Num() >= 3)
 			{
 				bHasAnyGeomTris = true;
-				break;
+				if (Comps.IsValidIndex(gi) && IsValid(Comps[gi]) && DoesComponentUseAnyTranslucentMaterial(Comps[gi]))
+				{
+					if (IsComponentPurelyTranslucentMaterial(Comps[gi]))
+					{
+						PureTranslucentGeoms.Add(G);
+					}
+					else
+					{
+						MixedTranslucentGeoms.Add(G);
+					}
+				}
 			}
 		}
+		auto MergeContourTranslucent = [&](FAovFrame& InOutFrame, const FVector& InCamLoc, const FRotator& InCamRot, float InOrthoW, int32 InRes, float InMaxD, bool bBgOnlyForMixed)
+		{
+			if (PureTranslucentGeoms.Num() > 0)
+			{
+				MergeSoftwareTranslucentIntoAovFrame(InOutFrame, PureTranslucentGeoms, InCamLoc, InCamRot, /*bOrthographic=*/true, InOrthoW, InRes, InMaxD, /*bPreserveExistingHdr=*/true, nullptr, 0.0f);
+			}
+			if (MixedTranslucentGeoms.Num() > 0)
+			{
+				MergeSoftwareTranslucentIntoAovFrame(InOutFrame, MixedTranslucentGeoms, InCamLoc, InCamRot, /*bOrthographic=*/true, InOrthoW, InRes, InMaxD, /*bPreserveExistingHdr=*/true, nullptr, bBgOnlyForMixed ? -1.0f : 0.25f);
+			}
+		};
 		auto HasAnyValidFg = [](const FAovFrame& Frame, float MaxD) -> bool
 		{
 			for (const FLinearColor& D : Frame.DepthPixels)
@@ -584,6 +677,8 @@ namespace ADO_NS
 		{
 			Session.CaptureAovFrame(Comps, FrontCamLoc, FrontCamRot, /*bOrtho=*/true, OrthoWidth, /*bBase=*/true, /*bHdr=*/!OptionalDiagnosticStripPngPath.IsEmpty(), FrontAov);
 			Session.CaptureAovFrame(Comps, SideCamLoc, SideCamRot, /*bOrtho=*/true, OrthoWidth, /*bBase=*/false, /*bHdr=*/false, SideAov);
+			MergeContourTranslucent(FrontAov, FrontCamLoc, FrontCamRot, OrthoWidth, SafeRes, MaxValidDepth, /*bBgOnlyForMixed=*/false);
+			MergeContourTranslucent(SideAov, SideCamLoc, SideCamRot, OrthoWidth, SafeRes, MaxValidDepth, /*bBgOnlyForMixed=*/false);
 			// Purely translucent/sheer targets are omitted from UE 5.9 opaque SCS_SceneDepth; fall back to software rasterization of Geoms.
 			if (bHasAnyGeomTris && !HasAnyValidFg(FrontAov, MaxValidDepth))
 			{
@@ -667,6 +762,62 @@ namespace ADO_NS
 				Report.HipPeakWidthCm = MaxInRange(Report.FrontWidthProfileCm, 13, 17);
 				Report.NeckMinWidthCm = MinNonZeroInRange(Report.FrontWidthProfileCm, 26, 29);
 
+				const double HalfOrthoUp = FMath::Max(static_cast<double>(OrthoWidth) * 0.5, 1.0e-4);
+				const double OriginRelCenterUp = FVector::DotProduct(CharFrame.Origin - Center, UpAxis);
+				auto ProjectFrameUpToRow = [&](double FrameElevUp) -> int32
+				{
+					const double VNdc = (OriginRelCenterUp + FrameElevUp) / HalfOrthoUp;
+					return FMath::Clamp(FMath::RoundToInt32((0.5 - VNdc * 0.5) * static_cast<double>(SafeRes) - 0.5), 0, SafeRes - 1);
+				};
+
+				// Anchor anatomical silhouette profile readouts to skeleton landmarks (immune to headless modular MetaHuman truncation!)
+				if (BustRegion.bValid && BustRegion.bDerivedFromSkeleton)
+				{
+					auto MeasureRowSpanRange = [&](const FAovFrame& SrcAov, double UpLo, double UpHi, bool bTakeMax) -> float
+					{
+						const int32 RowTop = FMath::Clamp(ProjectFrameUpToRow(UpHi), MinFgRow, MaxFgRow);
+						const int32 RowBot = FMath::Clamp(ProjectFrameUpToRow(UpLo), MinFgRow, MaxFgRow);
+						const int32 R0 = FMath::Min(RowTop, RowBot);
+						const int32 R1 = FMath::Max(RowTop, RowBot);
+						float BestVal = bTakeMax ? 0.0f : 1.0e6f;
+						bool bFound = false;
+						for (int32 r = R0; r <= R1; ++r)
+						{
+							int32 Lx = SafeRes, Rx = -1;
+							const int32 RowOff = r * SafeRes;
+							for (int32 x = 0; x < SafeRes; ++x)
+							{
+								if (IsValidFg(SrcAov.DepthPixels[RowOff + x].R))
+								{
+									Lx = FMath::Min(Lx, x);
+									Rx = FMath::Max(Rx, x);
+								}
+							}
+							if (Rx >= Lx)
+							{
+								const float SpanCm = static_cast<float>(Rx - Lx + 1) * CmPerPx;
+								if (SpanCm > 0.1f)
+								{
+									BestVal = bTakeMax ? FMath::Max(BestVal, SpanCm) : FMath::Min(BestVal, SpanCm);
+									bFound = true;
+								}
+							}
+						}
+						return bFound ? BestVal : 0.0f;
+					};
+					const double TSpan = BustRegion.TorsoSpanCm;
+					const float AnatShldr = MeasureRowSpanRange(FrontAov, BustRegion.ClavicleUp - TSpan * 0.10, BustRegion.ClavicleUp + TSpan * 0.06, true);
+					const float AnatBust = MeasureRowSpanRange(SideAov, BustRegion.BustBandMinUp, BustRegion.BustBandMaxUp, true);
+					const float AnatWaist = MeasureRowSpanRange(FrontAov, BustRegion.PelvisUp + TSpan * 0.14, BustRegion.PelvisUp + TSpan * 0.36, false);
+					const float AnatHip = MeasureRowSpanRange(FrontAov, BustRegion.PelvisUp - TSpan * 0.14, BustRegion.PelvisUp + TSpan * 0.06, true);
+					const float AnatNeck = MeasureRowSpanRange(FrontAov, BustRegion.ClavicleUp + TSpan * 0.04, BustRegion.ClavicleUp + TSpan * 0.20, false);
+					if (AnatShldr > 0.1f) Report.ShoulderPeakWidthCm = AnatShldr;
+					if (AnatBust > 0.1f) Report.BustPeakDepthCm = AnatBust;
+					if (AnatWaist > 0.1f) Report.WaistMinWidthCm = AnatWaist;
+					if (AnatHip > 0.1f) Report.HipPeakWidthCm = AnatHip;
+					if (AnatNeck > 0.1f) Report.NeckMinWidthCm = AnatNeck;
+				}
+
 				// Bilateral Front depth & normal symmetry + vertical single-ring weight-cliff detection
 				TArray<float> AsymSamplesMm;
 				AnomalyMask.Init(false, SafeRes * SafeRes);
@@ -729,18 +880,34 @@ namespace ADO_NS
 				// Restrict vertical single-ring weight-cliff check to the interior torso band (excludes chin/nose/collar/cuff/hem overhangs)
 				int32 CliffMinRow = FMath::Clamp(MinFgRow + FMath::RoundToInt32(FgSpanRows * 0.18f), 3, SafeRes - 4);
 				int32 CliffMaxRow = FMath::Clamp(MinFgRow + FMath::RoundToInt32(FgSpanRows * 0.55f), CliffMinRow, SafeRes - 4);
-				if (bHasClavicleMid && bHasPelvisBone && ClavicleMidWorld.Z > PelvisWorldLocation.Z + 5.0)
+				if (BustRegion.bValid && BustRegion.bDerivedFromSkeleton)
 				{
-					const double HalfOrthoZ = FMath::Max(static_cast<double>(OrthoWidth) * 0.5, 1.0e-4);
-					const double TorsoSpanZ = ClavicleMidWorld.Z - PelvisWorldLocation.Z;
-					const double TopZ = ClavicleMidWorld.Z - TorsoSpanZ * 0.08;
-					const double BotZ = PelvisWorldLocation.Z + TorsoSpanZ * 0.08;
-					const int32 RowTop = FMath::RoundToInt32((0.5 - ((TopZ - Center.Z) / HalfOrthoZ) * 0.5) * static_cast<double>(SafeRes) - 0.5);
-					const int32 RowBot = FMath::RoundToInt32((0.5 - ((BotZ - Center.Z) / HalfOrthoZ) * 0.5) * static_cast<double>(SafeRes) - 0.5);
+					const double TopUp = BustRegion.ClavicleUp - BustRegion.TorsoSpanCm * 0.08;
+					const double BotUp = BustRegion.PelvisUp + BustRegion.TorsoSpanCm * 0.08;
+					const int32 RowTop = ProjectFrameUpToRow(TopUp);
+					const int32 RowBot = ProjectFrameUpToRow(BotUp);
 					if (RowBot > RowTop + 4)
 					{
 						CliffMinRow = FMath::Clamp(RowTop, FMath::Max(MinFgRow + 3, 3), SafeRes - 4);
 						CliffMaxRow = FMath::Clamp(RowBot, CliffMinRow, FMath::Min(MaxFgRow - 3, SafeRes - 4));
+					}
+				}
+				else if (bHasClavicleMid && bHasPelvisBone)
+				{
+					const double ClavUpW = FVector::DotProduct(ClavicleMidWorld - Center, UpAxis);
+					const double PelvUpW = FVector::DotProduct(PelvisWorldLocation - Center, UpAxis);
+					if (ClavUpW > PelvUpW + 5.0)
+					{
+						const double TorsoSpanUp = ClavUpW - PelvUpW;
+						const double TopUpW = ClavUpW - TorsoSpanUp * 0.08;
+						const double BotUpW = PelvUpW + TorsoSpanUp * 0.08;
+						const int32 RowTop = FMath::RoundToInt32((0.5 - (TopUpW / HalfOrthoUp) * 0.5) * static_cast<double>(SafeRes) - 0.5);
+						const int32 RowBot = FMath::RoundToInt32((0.5 - (BotUpW / HalfOrthoUp) * 0.5) * static_cast<double>(SafeRes) - 0.5);
+						if (RowBot > RowTop + 4)
+						{
+							CliffMinRow = FMath::Clamp(RowTop, FMath::Max(MinFgRow + 3, 3), SafeRes - 4);
+							CliffMaxRow = FMath::Clamp(RowBot, CliffMinRow, FMath::Min(MaxFgRow - 3, SafeRes - 4));
+						}
 					}
 				}
 
@@ -777,7 +944,7 @@ namespace ADO_NS
 										const double CliffCmPerPx = static_cast<double>(OrthoWidth) / static_cast<double>(SafeRes);
 										const FVector AvgN = (CurN + UpN).GetSafeNormal();
 										const double NProjFwd = FMath::Max(FVector::DotProduct(AvgN, ForwardAxis), 0.35);
-										const float ExpectedSlopeStepMm = static_cast<float>((CliffCmPerPx * 10.0 * FMath::Abs(AvgN.Z)) / NProjFwd);
+										const float ExpectedSlopeStepMm = static_cast<float>((CliffCmPerPx * 10.0 * FMath::Abs(FVector::DotProduct(AvgN, UpAxis))) / NProjFwd);
 										const float ResidualStepMm = FMath::Max(0.0f, StepMm - ExpectedSlopeStepMm);
 										Report.MaxVerticalWeightCliffStepMm = FMath::Max(Report.MaxVerticalWeightCliffStepMm, ResidualStepMm);
 									}
@@ -920,7 +1087,7 @@ namespace ADO_NS
 				}
 				Report.BilateralSilhouetteOverlapIoU = (UnionFg > 0) ? (static_cast<float>(IntersectFg) / static_cast<float>(UnionFg)) : 1.0f;
 
-				// Horizontal Z-slice cross-section contour solver (counts prominent peaks, flags central sternum ridge & flat box-shelf)
+				// Horizontal cross-section contour solver along UpAxis (counts prominent peaks, flags central sternum ridge & flat box-shelf)
 				struct FBandDef { const TCHAR* Name; float HeightPct; float TorsoSpanFracFromPelvis; bool bCheckChestAnomalies; };
 				const FBandDef BandDefs[5] = {
 					{ TEXT("ChestBust_72Pct"),     0.72f,  0.62f, true  },
@@ -929,29 +1096,45 @@ namespace ADO_NS
 					{ TEXT("HipsGlutes_50Pct"),    0.50f, -0.05f, false },
 					{ TEXT("UpperThighs_42Pct"),   0.42f, -0.30f, false }
 				};
-				const bool bUseAnatomicalBandZ = (bHasClavicleMid && bHasPelvisBone && ClavicleMidWorld.Z > PelvisWorldLocation.Z + 10.0);
-				const double TorsoBandSpanZ = bUseAnatomicalBandZ ? (ClavicleMidWorld.Z - PelvisWorldLocation.Z) : 0.0;
+				double MinBoundsUp = DBL_MAX, MaxBoundsUp = -DBL_MAX;
+				const FVector BoundsExt = Bounds.GetExtent();
+				const double HalfBoundsSpanUp =
+					FMath::Abs(UpAxis.X) * BoundsExt.X +
+					FMath::Abs(UpAxis.Y) * BoundsExt.Y +
+					FMath::Abs(UpAxis.Z) * BoundsExt.Z;
+				MinBoundsUp = -HalfBoundsSpanUp;
+				MaxBoundsUp = HalfBoundsSpanUp;
+				const double BoundsSpanUp = FMath::Max(MaxBoundsUp - MinBoundsUp, 1.0);
+				const bool bUseBustRegionBand = (BustRegion.bValid && BustRegion.bDerivedFromSkeleton);
+				const double ClavUpRelCenter = bHasClavicleMid ? FVector::DotProduct(ClavicleMidWorld - Center, UpAxis) : 0.0;
+				const double PelvUpRelCenter = bHasPelvisBone ? FVector::DotProduct(PelvisWorldLocation - Center, UpAxis) : 0.0;
+				const bool bUseAnatomicalBandUp = (!bUseBustRegionBand && bHasClavicleMid && bHasPelvisBone && ClavUpRelCenter > PelvUpRelCenter + 10.0);
+				const double TorsoBandSpanUp = bUseAnatomicalBandUp ? (ClavUpRelCenter - PelvUpRelCenter) : 0.0;
 				const double HalfOrtho = static_cast<double>(OrthoWidth) * 0.5;
-				for (const FBandDef& BD : BandDefs)
+				for (int32 bdIdx = 0; bdIdx < 5; ++bdIdx)
 				{
+					const FBandDef& BD = BandDefs[bdIdx];
 					FContourCrossSectionBand Band;
 					Band.BandName = FName(BD.Name);
 					Band.NormalizedHeightPct = BD.HeightPct * 100.0f;
-					if (bUseAnatomicalBandZ)
+					double BandRelCenterUp = MinBoundsUp + BoundsSpanUp * static_cast<double>(BD.HeightPct);
+					if (bUseBustRegionBand)
 					{
-						const double AnatZ = PelvisWorldLocation.Z + TorsoBandSpanZ * static_cast<double>(BD.TorsoSpanFracFromPelvis);
-						Band.WorldZCm = static_cast<float>(FMath::Clamp(AnatZ, Bounds.Min.Z + 2.0, Bounds.Max.Z - 2.0));
-						if (Size.Z > 1.0)
-						{
-							Band.NormalizedHeightPct = static_cast<float>(FMath::Clamp((static_cast<double>(Band.WorldZCm) - Bounds.Min.Z) / Size.Z, 0.0, 1.0) * 100.0);
-						}
+						double AnatFrameUp = BustRegion.PelvisUp + BustRegion.TorsoSpanCm * static_cast<double>(BD.TorsoSpanFracFromPelvis);
+						if (bdIdx == 0) AnatFrameUp = BustRegion.BustApexUp;
+						else if (bdIdx == 1) AnatFrameUp = BustRegion.UnderbustUp;
+						BandRelCenterUp = FMath::Clamp(OriginRelCenterUp + AnatFrameUp, MinBoundsUp + 2.0, MaxBoundsUp - 2.0);
+						Band.NormalizedHeightPct = static_cast<float>(FMath::Clamp((BandRelCenterUp - MinBoundsUp) / BoundsSpanUp, 0.0, 1.0) * 100.0);
 					}
-					else
+					else if (bUseAnatomicalBandUp)
 					{
-						Band.WorldZCm = static_cast<float>(Bounds.Min.Z + Size.Z * BD.HeightPct);
+						const double AnatRelUp = PelvUpRelCenter + TorsoBandSpanUp * static_cast<double>(BD.TorsoSpanFracFromPelvis);
+						BandRelCenterUp = FMath::Clamp(AnatRelUp, MinBoundsUp + 2.0, MaxBoundsUp - 2.0);
+						Band.NormalizedHeightPct = static_cast<float>(FMath::Clamp((BandRelCenterUp - MinBoundsUp) / BoundsSpanUp, 0.0, 1.0) * 100.0);
 					}
+					Band.WorldZCm = static_cast<float>((Center + UpAxis * BandRelCenterUp).Z);
 
-					const double VNdc = (static_cast<double>(Band.WorldZCm) - Center.Z) / FMath::Max(HalfOrtho, 1.0e-4);
+					const double VNdc = BandRelCenterUp / FMath::Max(HalfOrtho, 1.0e-4);
 					const int32 TargetRow = FMath::Clamp(FMath::RoundToInt32((0.5 - VNdc * 0.5) * static_cast<double>(SafeRes) - 0.5), 2, SafeRes - 3);
 
 					TArray<float> ProfileMm;
@@ -1565,13 +1748,17 @@ namespace ADO_NS
 			FVector FaceFwd = ForwardAxis;
 			if (bHasHeadLateralAxis)
 			{
-				FVector CandLat = HeadLateralAxis;
-				CandLat.Z = 0.0;
+				FVector CandLat = HeadLateralAxis - UpAxis * FVector::DotProduct(HeadLateralAxis, UpAxis);
 				if (CandLat.Normalize())
 				{
-					const FVector CandFwd = (FVector::CrossProduct(UpAxis, CandLat) * HeadHandedness).GetSafeNormal();
+					FVector CandFwd = (FVector::CrossProduct(UpAxis, CandLat) * HeadHandedness).GetSafeNormal();
 					if (!CandFwd.IsNearlyZero())
 					{
+						if (FVector::DotProduct(CandFwd, ForwardAxis) < -0.7)
+						{
+							CandFwd = -CandFwd;
+							CandLat = -CandLat;
+						}
 						FaceLat = CandLat;
 						FaceFwd = CandFwd;
 					}
@@ -1599,11 +1786,14 @@ namespace ADO_NS
 				const double FaceProj = FVector::DotProduct(FaceCenter - Center, Dir);
 				const float ViewFaceCamDist = FMath::Max(BaseFaceCamDist, static_cast<float>((BoundsHalfProj - FaceProj) + 60.0));
 				const FVector FCamLoc = FaceCenter + Dir * ViewFaceCamDist;
-				const FRotator FCamRot = (-Dir).Rotation();
+				const FRotator FCamRot = FRotationMatrix::MakeFromXZ(-Dir, UpAxis).Rotator();
+				const float FaceMaxValidD = ViewFaceCamDist + MaxSpan * 2.0f;
 				if (FaceSession.HasHardwareRhi())
 				{
 					FaceSession.CaptureAovFrame(Comps, FCamLoc, FCamRot, /*bOrtho=*/true, FaceOrthoW, /*bBase=*/true, /*bHdr=*/true, FaceFrames[i]);
-					if (bHasAnyGeomTris && !HasAnyValidFg(FaceFrames[i], ViewFaceCamDist + MaxSpan * 2.0f))
+					// Protect opaque Face GPU normal-mapped skin from mixed tearline/eyelash software normal overwrites.
+					MergeContourTranslucent(FaceFrames[i], FCamLoc, FCamRot, FaceOrthoW, SafeFaceRes, FaceMaxValidD, /*bBgOnlyForMixed=*/true);
+					if (bHasAnyGeomTris && !HasAnyValidFg(FaceFrames[i], FaceMaxValidD))
 					{
 						FCaptureSession::SoftwareRasterizeAovFrame(Geoms, FCamLoc, FCamRot, /*bOrtho=*/true, FaceOrthoW, SafeFaceRes, FaceFrames[i]);
 					}
@@ -1625,6 +1815,83 @@ namespace ADO_NS
 			{
 				Report.FaceRoiMatcapStripPngPath = FPaths::ConvertRelativePathToFull(OptionalFaceRoiMatcapPngPath);
 			}
+		}
+
+		for (const FContourCrossSectionBand& Band : Report.CrossSectionBands)
+		{
+			if (Band.bCentralRidgeAnomaly || Band.bFlatBoxShelfAnomaly)
+			{
+				FOpticsVertexOffender Off;
+				Off.IssueType = Band.bCentralRidgeAnomaly ? TEXT("CONTOUR_CENTRAL_RIDGE_ANOMALY") : TEXT("CONTOUR_FLAT_BOX_SHELF_ANOMALY");
+				Off.RegionName = Band.BandName.ToString();
+				Off.LocationCm = FVector(Center.X, Center.Y, Band.WorldZCm);
+				Off.SeverityMm = Band.bCentralRidgeAnomaly ? FMath::Abs(Band.CentralValleyDepthMm) : (Band.FlatShelfSpanRatio * 100.0f);
+				Off.Detail = FString::Printf(TEXT("Band %s (Z=%.1f cm): peaks=%d valley=%.2f mm flatSpan=%.2f."),
+					*Band.BandName.ToString(), Band.WorldZCm, Band.DetectedProminentPeakCount, Band.CentralValleyDepthMm, Band.FlatShelfSpanRatio);
+				Report.TopOffenders.Add(MoveTemp(Off));
+			}
+		}
+		if (Report.MaxVerticalWeightCliffStepMm > 12.0f)
+		{
+			FOpticsVertexOffender Off;
+			Off.IssueType = TEXT("CONTOUR_VERTICAL_WEIGHT_CLIFF");
+			Off.RegionName = TEXT("TorsoFront");
+			Off.LocationCm = Center;
+			Off.SeverityMm = Report.MaxVerticalWeightCliffStepMm;
+			Off.Detail = FString::Printf(TEXT("Vertical single-ring weight cliff step=%.2f mm."), Report.MaxVerticalWeightCliffStepMm);
+			Report.TopOffenders.Add(MoveTemp(Off));
+		}
+		if (Report.Surface3DMirrorAsymmetryP95Mm > 8.0f || Report.Face3DMirrorAsymmetryP95Mm > 5.0f)
+		{
+			FOpticsVertexOffender Off;
+			Off.IssueType = TEXT("CONTOUR_3D_MIRROR_ASYMMETRY");
+			Off.RegionName = (Report.Face3DMirrorAsymmetryP95Mm > 5.0f) ? TEXT("Face") : TEXT("FullBody");
+			Off.LocationCm = bHasHeadBone ? HeadWorldLocation : Center;
+			Off.SeverityMm = FMath::Max(Report.Surface3DMirrorAsymmetryP95Mm, Report.Face3DMirrorAsymmetryP95Mm);
+			Off.SecondaryMetricMm = Report.BilateralDepthAsymmetryP95Mm;
+			Off.Detail = FString::Printf(TEXT("3D mirror asymmetry P95=%.2f mm (Face P95=%.2f mm, 2D P95=%.2f mm)."),
+				Report.Surface3DMirrorAsymmetryP95Mm, Report.Face3DMirrorAsymmetryP95Mm, Report.BilateralDepthAsymmetryP95Mm);
+			Report.TopOffenders.Add(MoveTemp(Off));
+		}
+		if (Report.MaxLocalizedNormalAsymmetryPatchDeg > 18.0f)
+		{
+			FOpticsVertexOffender Off;
+			Off.IssueType = TEXT("CONTOUR_LOCALIZED_NORMAL_ASYMMETRY");
+			Off.RegionName = TEXT("FrontPatch");
+			Off.LocationCm = Center;
+			Off.SeverityMm = Report.MaxLocalizedNormalAsymmetryPatchDeg;
+			Off.Detail = FString::Printf(TEXT("Localized normal asymmetry patch mean=%.1f deg."), Report.MaxLocalizedNormalAsymmetryPatchDeg);
+			Report.TopOffenders.Add(MoveTemp(Off));
+		}
+		FinalizeTopOpticsOffenders(Report.TopOffenders, 16);
+		{
+			const FString PrimaryCode = Report.bPass1VisualSanityClean
+				? TEXT("NONE")
+				: ((Report.DetectedSanityAnomalies.Num() > 0) ? TEXT("CONTOUR_PASS1_SANITY_ANOMALY") : TEXT("CONTOUR_ANOMALY"));
+			const FOpticsJsonMetric Metrics[] = {
+				FOpticsJsonMetric::Bool(TEXT("usedHardwareRhi"), Report.bUsedHardwareRhi),
+				FOpticsJsonMetric::Bool(TEXT("pass1VisualSanityClean"), Report.bPass1VisualSanityClean),
+				FOpticsJsonMetric::Number(TEXT("totalHeightCm"), Report.TotalHeightCm),
+				FOpticsJsonMetric::Number(TEXT("shoulderPeakWidthCm"), Report.ShoulderPeakWidthCm),
+				FOpticsJsonMetric::Number(TEXT("bustPeakDepthCm"), Report.BustPeakDepthCm),
+				FOpticsJsonMetric::Number(TEXT("waistMinWidthCm"), Report.WaistMinWidthCm),
+				FOpticsJsonMetric::Number(TEXT("hipPeakWidthCm"), Report.HipPeakWidthCm),
+				FOpticsJsonMetric::Number(TEXT("neckMinWidthCm"), Report.NeckMinWidthCm),
+				FOpticsJsonMetric::Number(TEXT("bilateralSilhouetteOverlapIoU"), Report.BilateralSilhouetteOverlapIoU),
+				FOpticsJsonMetric::Number(TEXT("bilateralDepthAsymmetryP95Mm"), Report.BilateralDepthAsymmetryP95Mm),
+				FOpticsJsonMetric::Number(TEXT("maxVerticalWeightCliffStepMm"), Report.MaxVerticalWeightCliffStepMm),
+				FOpticsJsonMetric::Number(TEXT("surface3DMirrorAsymmetryP95Mm"), Report.Surface3DMirrorAsymmetryP95Mm),
+				FOpticsJsonMetric::Number(TEXT("face3DMirrorAsymmetryP95Mm"), Report.Face3DMirrorAsymmetryP95Mm),
+				FOpticsJsonMetric::Number(TEXT("faceLaplacianRoughnessP90Mm"), Report.FaceLaplacianRoughnessP90Mm)
+			};
+			Report.SummaryJson = BuildOpticsSummaryJson(
+				TEXT("RunContourAndSymmetryDataOptics"),
+				Report.bPass1VisualSanityClean,
+				PrimaryCode,
+				Report.DetectedSanityAnomalies,
+				Metrics,
+				Report.TopOffenders,
+				16);
 		}
 
 		Report.SummaryLog = FString::Printf(

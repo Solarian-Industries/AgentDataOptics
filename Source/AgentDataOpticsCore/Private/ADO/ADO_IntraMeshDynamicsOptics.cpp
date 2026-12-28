@@ -542,7 +542,7 @@ namespace ADO_NS
 
 		TUniquePtr<FPreviewScene> TempPreviewScene;
 		USkinnedMeshComponent* SkinnedComp = nullptr;
-		USkeletalMesh* SkelMesh = nullptr;
+		USkinnedAsset* SkelMesh = nullptr;
 
 		if (AActor* Act = Cast<AActor>(TargetMeshOrComponent))
 		{
@@ -553,7 +553,7 @@ namespace ADO_NS
 			{
 				if (USkinnedMeshComponent* Sk = Cast<USkinnedMeshComponent>(P); IsValid(Sk))
 				{
-					if (USkeletalMesh* M = Cast<USkeletalMesh>(Sk->GetSkinnedAsset()))
+					if (USkinnedAsset* M = Sk->GetSkinnedAsset())
 					{
 						const FString Low = Sk->GetName().ToLower();
 						const bool bIsHeadOrHair = Low.Contains(TEXT("face")) || Low.Contains(TEXT("head")) || Low.Contains(TEXT("hair")) || Low.Contains(TEXT("beard"));
@@ -575,7 +575,7 @@ namespace ADO_NS
 		else if (USkinnedMeshComponent* Sk = Cast<USkinnedMeshComponent>(TargetMeshOrComponent))
 		{
 			SkinnedComp = Sk;
-			SkelMesh = Cast<USkeletalMesh>(Sk->GetSkinnedAsset());
+			SkelMesh = Sk->GetSkinnedAsset();
 		}
 		else if (USkeletalMesh* RawMesh = Cast<USkeletalMesh>(TargetMeshOrComponent))
 		{
@@ -587,12 +587,21 @@ namespace ADO_NS
 			TempComp->RefreshBoneTransforms(nullptr);
 			SkinnedComp = TempComp;
 		}
+		else if (USkinnedAsset* RawSkinned = Cast<USkinnedAsset>(TargetMeshOrComponent))
+		{
+			TempPreviewScene = MakeUnique<FPreviewScene>(FPreviewScene::ConstructionValues().SetCreateDefaultLighting(false));
+			if (USkinnedMeshComponent* TempDF = SpawnTransientChaosClothComponent(RawSkinned, *TempPreviewScene))
+			{
+				SkinnedComp = TempDF;
+				SkelMesh = RawSkinned;
+			}
+		}
 
 		if (!SkinnedComp || !SkelMesh)
 		{
 			Report.FailureCode = TEXT("INTRAMESH_INVALID_TARGET");
 			Report.FailureCodes.Add(Report.FailureCode);
-			Report.SummaryLog = FString::Printf(TEXT("[ADO IntraMeshDynamics] Could not resolve USkinnedMeshComponent/USkeletalMesh on '%s'."), *Report.TargetName);
+			Report.SummaryLog = FString::Printf(TEXT("[ADO IntraMeshDynamics] Could not resolve USkinnedMeshComponent/USkinnedAsset on '%s'."), *Report.TargetName);
 			return Report;
 		}
 
@@ -1368,20 +1377,44 @@ namespace ADO_NS
 					if (IsAuxVert[v])
 					{
 						++FrameAuxPenCount;
+						const int32 BIdx = DominantAuxBone[v];
+						const FString BoneStr = (BIdx >= 0 && BIdx < RefSkel.GetNum()) ? RefSkel.GetBoneName(BIdx).ToString() : FString();
 						if (PenMm > Report.MaxAuxChainPenetrationMm)
 						{
 							Report.MaxAuxChainPenetrationMm = PenMm;
-							const int32 BIdx = DominantAuxBone[v];
-							if (BIdx >= 0 && BIdx < RefSkel.GetNum())
+							if (!BoneStr.IsEmpty())
 							{
-								Report.WorstAuxChainBoneName = RefSkel.GetBoneName(BIdx).ToString();
+								Report.WorstAuxChainBoneName = BoneStr;
 							}
+						}
+						{
+							FOpticsVertexOffender Off;
+							Off.VertexIndex = v;
+							Off.FrameIndex = Report.EvaluatedTemporalFrames;
+							Off.IssueType = TEXT("INTRAMESH_AUX_CHAIN_BODY_PENETRATION");
+							Off.RegionName = TEXT("AuxiliaryChain");
+							Off.BoneName = BoneStr;
+							Off.LocationCm = Geom.WorldPositions[v];
+							Off.SeverityMm = PenMm;
+							Off.Detail = FString::Printf(TEXT("Aux-chain vertex %d (bone=%s) penetrates core hull by %.2f mm."), v, *BoneStr, PenMm);
+							PushBoundedOpticsOffender(Report.TopOffenders, MoveTemp(Off), 64);
 						}
 					}
 					else if (IsClothVert[v])
 					{
 						++FrameClothPenCount;
 						Report.MaxEmbeddedClothPenetrationMm = FMath::Max(Report.MaxEmbeddedClothPenetrationMm, PenMm);
+						{
+							FOpticsVertexOffender Off;
+							Off.VertexIndex = v;
+							Off.FrameIndex = Report.EvaluatedTemporalFrames;
+							Off.IssueType = TEXT("INTRAMESH_EMBEDDED_CLOTH_BODY_PENETRATION");
+							Off.RegionName = TEXT("EmbeddedCloth");
+							Off.LocationCm = Geom.WorldPositions[v];
+							Off.SeverityMm = PenMm;
+							Off.Detail = FString::Printf(TEXT("Embedded cloth vertex %d penetrates core hull by %.2f mm."), v, PenMm);
+							PushBoundedOpticsOffender(Report.TopOffenders, MoveTemp(Off), 64);
+						}
 					}
 				}
 			}
@@ -1418,6 +1451,17 @@ namespace ADO_NS
 					++FrameBleedCount;
 					WorstFramePenetratingMask[Pair.InnerVert] = true;
 					Report.MaxDoubleWallBleedMm = FMath::Max(Report.MaxDoubleWallBleedMm, OutwardBleedMm);
+					{
+						FOpticsVertexOffender Off;
+						Off.VertexIndex = Pair.InnerVert;
+						Off.FrameIndex = Report.EvaluatedTemporalFrames;
+						Off.IssueType = TEXT("INTRAMESH_DOUBLE_WALL_INNER_LINING_BLEED");
+						Off.RegionName = TEXT("DoubleWall");
+						Off.LocationCm = PInner;
+						Off.SeverityMm = OutwardBleedMm;
+						Off.Detail = FString::Printf(TEXT("Inner-lining vertex %d bleeds %.2f mm outside outer shell."), Pair.InnerVert, OutwardBleedMm);
+						PushBoundedOpticsOffender(Report.TopOffenders, MoveTemp(Off), 64);
+					}
 				}
 			}
 			Report.DoubleWallBleedVertexCount = FMath::Max(Report.DoubleWallBleedVertexCount, FrameBleedCount);
@@ -1443,20 +1487,30 @@ namespace ADO_NS
 		// 3. Optional 120 Hz Soft-Tissue & Intra-Mesh Temporal Sweep
 		TArray<float> ApexTrajectory1DMm;
 		USkeletalMeshComponent* SkelComp = Cast<USkeletalMeshComponent>(SkinnedComp);
+		const bool bTargetIsChaosCloth = (SkinnedComp != nullptr && SkelComp == nullptr && IsChaosClothComponent(SkinnedComp));
+		USkeletalMeshComponent* MotionSkelComp = SkelComp;
+		if (!MotionSkelComp && bTargetIsChaosCloth)
+		{
+			MotionSkelComp = Cast<USkeletalMeshComponent>(SkinnedComp->LeaderPoseComponent.Get());
+			if (!MotionSkelComp)
+			{
+				MotionSkelComp = Cast<USkeletalMeshComponent>(FindCompanionBodySkinnedComponent(SkinnedComp));
+			}
+		}
 		TArray<USkeletalMeshComponent*> IntermediateAnimComps;
-		USkeletalMeshComponent* AnimDriver = SkelComp
-			? ResolveExternalAnimationDriverComponent(SkelComp, nullptr, &IntermediateAnimComps)
+		USkeletalMeshComponent* AnimDriver = MotionSkelComp
+			? ResolveExternalAnimationDriverComponent(MotionSkelComp, nullptr, &IntermediateAnimComps)
 			: nullptr;
-		if (!AnimDriver) AnimDriver = SkelComp;
-		const bool bHasExternalDriver = (SkelComp != nullptr && AnimDriver != nullptr && AnimDriver != SkelComp);
-		const bool bCanStepTemporal = (Config.TemporalSubsteps > 1 && SkelComp != nullptr &&
-			(OptionalAnimationAsset != nullptr || SkelComp->GetAnimInstance() != nullptr || SkelComp->PostProcessAnimInstance != nullptr));
+		if (!AnimDriver) AnimDriver = MotionSkelComp;
+		const bool bHasExternalDriver = (MotionSkelComp != nullptr && AnimDriver != nullptr && AnimDriver != MotionSkelComp);
+		const bool bCanStepTemporal = (Config.TemporalSubsteps > 1 && MotionSkelComp != nullptr &&
+			(OptionalAnimationAsset != nullptr || MotionSkelComp->GetAnimInstance() != nullptr || MotionSkelComp->PostProcessAnimInstance != nullptr));
 
 		if (bCanStepTemporal)
 		{
 			const EAnimationMode::Type SavedAnimMode = AnimDriver->GetAnimationMode();
 			const FSingleAnimationPlayData SavedAnimData = AnimDriver->AnimationData;
-			const TArray<FTransform> SavedCS = SkelComp->GetComponentSpaceTransforms();
+			const TArray<FTransform> SavedCS = MotionSkelComp->GetComponentSpaceTransforms();
 			const TArray<FTransform> SavedDriverCS = bHasExternalDriver ? AnimDriver->GetComponentSpaceTransforms() : TArray<FTransform>();
 			UAnimSingleNodeInstance* PrevSNI = (SavedAnimMode == EAnimationMode::AnimationSingleNode) ? AnimDriver->GetSingleNodeInstance() : nullptr;
 			const bool bHadPrevSNI = (PrevSNI != nullptr);
@@ -1483,27 +1537,34 @@ namespace ADO_NS
 			{
 				for (USkeletalMeshComponent* IC : IntermediateAnimComps)
 				{
-					if (IsValid(IC) && IC != AnimDriver && IC != SkelComp)
+					if (IsValid(IC) && IC != AnimDriver && IC != MotionSkelComp)
 					{
 						WeakInterms.Add(IC);
 						TemporalIntermGuards.Emplace(IC, TemporalGuardOpts);
 					}
 				}
 			}
-			FScopedSkeletalAuditGuard TemporalAuditGuard(bIsOwnedTemp ? nullptr : SkelComp, TemporalGuardOpts);
+			FScopedSkeletalAuditGuard TemporalAuditGuard(bIsOwnedTemp ? nullptr : MotionSkelComp, TemporalGuardOpts);
+			FScopedChaosClothSimInEditorGuard TemporalChaosClothGuard((!bIsOwnedTemp && bTargetIsChaosCloth) ? SkinnedComp : nullptr);
 			if (bIsOwnedTemp)
 			{
-				SetSkelUpdateAnimationInEditor(SkelComp, true);
-				SetSkelUpdateClothInEditor(SkelComp, true);
-				SkelComp->bSuppressNotifyEventDispatch = true;
-				SkelComp->bEnableUpdateRateOptimizations = false;
-				SkelComp->bPauseAnims = false;
-				SkelComp->VisibilityBasedAnimTickOption = EVisibilityBasedAnimTickOption::AlwaysTickPoseAndRefreshBones;
-				SkelComp->bEnableAnimation = true;
+				SetSkelUpdateAnimationInEditor(MotionSkelComp, true);
+				SetSkelUpdateClothInEditor(MotionSkelComp, true);
+				MotionSkelComp->bSuppressNotifyEventDispatch = true;
+				MotionSkelComp->bEnableUpdateRateOptimizations = false;
+				MotionSkelComp->bPauseAnims = false;
+				MotionSkelComp->VisibilityBasedAnimTickOption = EVisibilityBasedAnimTickOption::AlwaysTickPoseAndRefreshBones;
+				MotionSkelComp->bEnableAnimation = true;
 			}
 
 			TWeakObjectPtr<USkeletalMeshComponent> WeakDriver(AnimDriver);
-			TWeakObjectPtr<USkeletalMeshComponent> WeakSkel(SkelComp);
+			TWeakObjectPtr<USkeletalMeshComponent> WeakSkel(MotionSkelComp);
+			TWeakObjectPtr<USkinnedMeshComponent> WeakTargetSkinned(SkinnedComp);
+			if (MotionSkelComp != SkinnedComp)
+			{
+				PrepList.AddUnique(MotionSkelComp);
+				SortComponentsBodyFaceFirst(PrepList);
+			}
 			ON_SCOPE_EXIT
 			{
 				if (bIsOwnedTemp) return;
@@ -1583,6 +1644,13 @@ namespace ADO_NS
 						ResetActorClothSimulationsAfterPoseRestore(C2->GetOwner(), C2);
 					}
 				}
+				if (bTargetIsChaosCloth)
+				{
+					if (USkinnedMeshComponent* TSk = WeakTargetSkinned.Get(); IsValid(TSk))
+					{
+						ResetClothSimulationAfterPoseRestore(TSk);
+					}
+				}
 			};
 
 			const float Dt = 1.0f / 120.0f;
@@ -1615,8 +1683,8 @@ namespace ADO_NS
 
 			for (int32 StepIdx = 0; StepIdx < TotalSteps; ++StepIdx)
 			{
-				if (!WeakSkel.IsValid() || !WeakDriver.IsValid()) break;
-				SkelComp = WeakSkel.Get();
+				if (!WeakSkel.IsValid() || !WeakDriver.IsValid() || !WeakTargetSkinned.IsValid()) break;
+				MotionSkelComp = WeakSkel.Get();
 				AnimDriver = WeakDriver.Get();
 				const float ScrubTime = (OptionalAnimationAsset != nullptr && AnimPlayLen > 1.0e-4f)
 					? FMath::Fmod(static_cast<float>(StepIdx) * Dt * EffectiveRate, AnimPlayLen)
@@ -1647,41 +1715,59 @@ namespace ADO_NS
 						}
 					}
 					if (!WeakSkel.IsValid()) break;
-					SkelComp = WeakSkel.Get();
-					SkelComp->TickAnimation(Dt, false);
+					MotionSkelComp = WeakSkel.Get();
+					MotionSkelComp->TickAnimation(Dt, false);
 				}
 				else if (OptionalAnimationAsset != nullptr)
 				{
-					SkelComp->SetPosition(ScrubTime, false);
+					MotionSkelComp->SetPosition(ScrubTime, false);
 					// Note: UE 5.9 USkeletalMeshComponent::TickAnimation already ticks PostProcessAnimInstance via TickAnimInstances;
 					// do NOT call PostProcessAnimInstance->UpdateAnimation(Dt) a second time or soft-tissue solvers advance by 2*Dt!
-					SkelComp->TickAnimation(Dt, false);
+					MotionSkelComp->TickAnimation(Dt, false);
 				}
 				else
 				{
-					SkelComp->TickAnimation(Dt, false);
+					MotionSkelComp->TickAnimation(Dt, false);
 				}
 				if (!WeakSkel.IsValid()) break;
-				SkelComp->RefreshBoneTransforms(nullptr);
+				MotionSkelComp->RefreshBoneTransforms(nullptr);
 				if (!WeakSkel.IsValid()) break;
-				SkelComp->UpdateComponentToWorld();
-				FinalizeBoneTransformsAndRefreshFollowers(SkelComp, /*bMarkRenderDirty=*/true);
+				MotionSkelComp->UpdateComponentToWorld();
+				FinalizeBoneTransformsAndRefreshFollowers(MotionSkelComp, /*bMarkRenderDirty=*/true);
 				if (!WeakSkel.IsValid()) break;
-				SkelComp = WeakSkel.Get();
-				TickActorNonSkeletalHelperComponents(SkelComp->GetOwner(), Dt);
-				if (!WeakSkel.IsValid()) break;
-				SkelComp = WeakSkel.Get();
-				if (!SkelComp->bDisableClothSimulation && SkelComp->GetClothingSimulationInteractor() != nullptr)
+				MotionSkelComp = WeakSkel.Get();
+				TickActorNonSkeletalHelperComponents(MotionSkelComp->GetOwner(), Dt);
+				if (!WeakSkel.IsValid() || !WeakTargetSkinned.IsValid()) break;
+				MotionSkelComp = WeakSkel.Get();
+				if (!MotionSkelComp->bDisableClothSimulation && MotionSkelComp->GetClothingSimulationInteractor() != nullptr)
 				{
-					StepSkeletalClothSimulationSync(SkelComp, 1, Dt);
-					if (!WeakSkel.IsValid()) break;
-					SkelComp = WeakSkel.Get();
+					StepSkeletalClothSimulationSync(MotionSkelComp, 1, Dt);
+					if (!WeakSkel.IsValid() || !WeakTargetSkinned.IsValid()) break;
+					MotionSkelComp = WeakSkel.Get();
+				}
+				if (bTargetIsChaosCloth)
+				{
+					if (USkinnedMeshComponent* LiveChaos = WeakTargetSkinned.Get(); IsValid(LiveChaos))
+					{
+						StepChaosClothComponentSync(LiveChaos, Dt);
+					}
+					if (!WeakTargetSkinned.IsValid()) break;
 				}
 				++Report.EvaluatedTemporalFrames;
 
-				Session.InvalidateComponentCache(SkelComp);
+				USkinnedMeshComponent* LiveEvalComp = WeakTargetSkinned.Get();
+				if (!IsValid(LiveEvalComp)) break;
+				if (WeakSkel.IsValid() && WeakSkel.Get() != LiveEvalComp)
+				{
+					Session.InvalidateComponentCache(WeakSkel.Get());
+				}
+				Session.InvalidateComponentCache(LiveEvalComp);
 				Session.PrepareFrameForComponents(PrepList);
-				const FActualGpuMeshReadbackData* StepGeom = Session.GetOrReadGeometry(SkelComp);
+				if (WeakSkel.IsValid() && WeakSkel.Get() != LiveEvalComp)
+				{
+					(void)Session.GetOrReadGeometry(WeakSkel.Get());
+				}
+				const FActualGpuMeshReadbackData* StepGeom = Session.GetOrReadGeometry(LiveEvalComp);
 				if (!StepGeom || StepGeom->WorldPositions.Num() != NumRenderVerts) continue;
 
 				if (StepIdx % 4 == 0 || StepIdx == TotalSteps - 1)
@@ -1691,8 +1777,28 @@ namespace ADO_NS
 
 				if (PrimaryTissueParentBone != INDEX_NONE && TissueCoreVertIndices.Num() > 0)
 				{
-					FTransform ParentWorldXf = SkelComp->GetComponentTransform();
-					TryGetValidBoneWorldTransform(SkelComp, PrimaryTissueParentBone, ParentWorldXf, true);
+					FTransform ParentWorldXf = LiveEvalComp->GetComponentTransform();
+					// Skip non-LeaderPose UChaosClothComponent's RefPose-only transforms and require live pose
+					// (bAllowRefPoseFallback=false) before falling back to WeakSkel by bone name, then RefPose last!
+					bool bGotLiveParentXf = false;
+					if (!bTargetIsChaosCloth || LiveEvalComp->LeaderPoseComponent.IsValid())
+					{
+						bGotLiveParentXf = TryGetValidBoneWorldTransform(LiveEvalComp, PrimaryTissueParentBone, ParentWorldXf, /*bAllowRefPoseFallback=*/false);
+					}
+					if (!bGotLiveParentXf && WeakSkel.IsValid())
+					{
+						const int32 MotionParentBone = (PrimaryTissueParentBone >= 0 && PrimaryTissueParentBone < RefSkel.GetNum())
+							? WeakSkel->GetBoneIndex(RefSkel.GetBoneName(PrimaryTissueParentBone))
+							: INDEX_NONE;
+						if (MotionParentBone != INDEX_NONE)
+						{
+							bGotLiveParentXf = TryGetValidBoneWorldTransform(WeakSkel.Get(), MotionParentBone, ParentWorldXf, /*bAllowRefPoseFallback=*/false);
+						}
+					}
+					if (!bGotLiveParentXf)
+					{
+						TryGetValidBoneWorldTransform(LiveEvalComp, PrimaryTissueParentBone, ParentWorldXf, /*bAllowRefPoseFallback=*/true);
+					}
 
 					if (bHasPrevParentLoc)
 					{
@@ -1900,6 +2006,74 @@ namespace ADO_NS
 		}
 
 		Report.bPassed = (Report.FailureCodes.Num() == 0);
+
+		{
+			if (Report.FailureCodes.Contains(TEXT("TISSUE_EXCURSION_EXCEEDS_ANATOMICAL_RELIEF")))
+			{
+				FOpticsVertexOffender Off;
+				Off.IssueType = TEXT("TISSUE_EXCURSION_EXCEEDS_ANATOMICAL_RELIEF");
+				Off.RegionName = TEXT("SoftTissue");
+				Off.SeverityMm = Report.PeakParentLocalExcursionMm;
+				Off.SecondaryMetricMm = Report.MeasuredAnatomicalRestReliefMm;
+				Off.Detail = FString::Printf(TEXT("Peak parent-local excursion=%.1f mm vs rest relief=%.1f mm (ratio=%.2f)."),
+					Report.PeakParentLocalExcursionMm, Report.MeasuredAnatomicalRestReliefMm, Report.ExcursionToRestReliefRatio);
+				Report.TopOffenders.Add(MoveTemp(Off));
+			}
+			if (Report.FailureCodes.Contains(TEXT("TISSUE_UNDERDAMPED_OSCILLATION_JIGGLE")))
+			{
+				FOpticsVertexOffender Off;
+				Off.IssueType = TEXT("TISSUE_UNDERDAMPED_OSCILLATION_JIGGLE");
+				Off.RegionName = TEXT("SoftTissue");
+				Off.SeverityMm = static_cast<float>(Report.PostImpulseRingCycles) * 10.0f;
+				Off.SecondaryMetricMm = Report.EstimatedDampingRatioZeta;
+				Off.Detail = FString::Printf(TEXT("Underdamped jiggle: %d ring cycles, zeta=%.2f."),
+					Report.PostImpulseRingCycles, Report.EstimatedDampingRatioZeta);
+				Report.TopOffenders.Add(MoveTemp(Off));
+			}
+			if (Report.FailureCodes.Contains(TEXT("TISSUE_BLISTER_SHEAR_CORE_DECOHESION")))
+			{
+				FOpticsVertexOffender Off;
+				Off.IssueType = TEXT("TISSUE_BLISTER_SHEAR_CORE_DECOHESION");
+				Off.RegionName = TEXT("SoftTissue");
+				Off.SeverityMm = Report.MaxPeripheralBlisterShearDeg;
+				Off.Detail = FString::Printf(TEXT("Peripheral blister shear=%.1f deg."), Report.MaxPeripheralBlisterShearDeg);
+				Report.TopOffenders.Add(MoveTemp(Off));
+			}
+			if (Report.FailureCodes.Contains(TEXT("TISSUE_FLUSH_PANEL_FLAPPING")))
+			{
+				FOpticsVertexOffender Off;
+				Off.IssueType = TEXT("TISSUE_FLUSH_PANEL_FLAPPING");
+				Off.RegionName = TEXT("FlushPanel");
+				Off.SeverityMm = Report.MaxFlushGarmentPanelFlapMm;
+				Off.Detail = FString::Printf(TEXT("Flush panel flap separation=%.1f mm."), Report.MaxFlushGarmentPanelFlapMm);
+				Report.TopOffenders.Add(MoveTemp(Off));
+			}
+			FinalizeTopOpticsOffenders(Report.TopOffenders, 16);
+			const FOpticsJsonMetric Metrics[] = {
+				FOpticsJsonMetric::Str(TEXT("targetName"), Report.TargetName),
+				FOpticsJsonMetric::Bool(TEXT("usedHardwareRhi"), Report.bUsedHardwareRhi),
+				FOpticsJsonMetric::Number(TEXT("evaluatedLod"), Report.EvaluatedLod),
+				FOpticsJsonMetric::Number(TEXT("evaluatedTemporalFrames"), Report.EvaluatedTemporalFrames),
+				FOpticsJsonMetric::Number(TEXT("auxChainPenetratingVertexCount"), Report.AuxChainPenetratingVertexCount),
+				FOpticsJsonMetric::Number(TEXT("maxAuxChainPenetrationMm"), Report.MaxAuxChainPenetrationMm),
+				FOpticsJsonMetric::Number(TEXT("embeddedClothPenetratingVertexCount"), Report.EmbeddedClothPenetratingVertexCount),
+				FOpticsJsonMetric::Number(TEXT("maxEmbeddedClothPenetrationMm"), Report.MaxEmbeddedClothPenetrationMm),
+				FOpticsJsonMetric::Number(TEXT("doubleWallBleedVertexCount"), Report.DoubleWallBleedVertexCount),
+				FOpticsJsonMetric::Number(TEXT("maxDoubleWallBleedMm"), Report.MaxDoubleWallBleedMm),
+				FOpticsJsonMetric::Number(TEXT("peakParentLocalExcursionMm"), Report.PeakParentLocalExcursionMm),
+				FOpticsJsonMetric::Number(TEXT("estimatedDampingRatioZeta"), Report.EstimatedDampingRatioZeta),
+				FOpticsJsonMetric::Number(TEXT("maxPeripheralBlisterShearDeg"), Report.MaxPeripheralBlisterShearDeg),
+				FOpticsJsonMetric::Number(TEXT("maxFlushGarmentPanelFlapMm"), Report.MaxFlushGarmentPanelFlapMm)
+			};
+			Report.SummaryJson = BuildOpticsSummaryJson(
+				TEXT("AuditIntraMeshCollisionAndTissueDynamicsOptics"),
+				Report.bPassed,
+				Report.FailureCode,
+				Report.FailureCodes,
+				Metrics,
+				Report.TopOffenders,
+				16);
+		}
 
 		if (!Config.OptionalDiagnosticStripPngPath.IsEmpty())
 		{
@@ -2402,6 +2576,26 @@ namespace ADO_NS
 		}
 
 		Report.bPassed = (Report.FailureCodes.Num() == 0);
+		{
+			const FOpticsJsonMetric Metrics[] = {
+				FOpticsJsonMetric::Str(TEXT("targetScopeName"), Report.TargetScopeName),
+				FOpticsJsonMetric::Number(TEXT("inspectedActorCount"), Report.InspectedActorCount),
+				FOpticsJsonMetric::Number(TEXT("inspectedGamePackageCount"), Report.InspectedGamePackageCount),
+				FOpticsJsonMetric::Number(TEXT("dirtyUnsavedPackageCount"), Report.DirtyUnsavedPackageCount),
+				FOpticsJsonMetric::Number(TEXT("staleVerificationFileCount"), Report.StaleVerificationFileCount),
+				FOpticsJsonMetric::Number(TEXT("duplicateRigArtifactCount"), Report.DuplicateRigArtifactCount),
+				FOpticsJsonMetric::Number(TEXT("unsyncedFollowerComponentCount"), Report.UnsyncedFollowerComponentCount),
+				FOpticsJsonMetric::Number(TEXT("lockedInputControllerCount"), Report.LockedInputControllerCount)
+			};
+			Report.SummaryJson = BuildOpticsSummaryJson(
+				TEXT("AuditPieLifecycleAndPackageSyncOptics"),
+				Report.bPassed,
+				Report.FailureCode,
+				Report.FailureCodes,
+				Metrics,
+				TArrayView<const FOpticsVertexOffender>(),
+				0);
+		}
 		Report.SummaryLog = FString::Printf(
 			TEXT("[ADO PieLifecycleSync] Scope=%s (%d actors, %d /Game/ pkgs): %s | DirtyPkgs=%d StaleFiles=%d DupRig=%d UnsyncedFollowers=%d LockedControllers=%d"),
 			*Report.TargetScopeName,

@@ -450,60 +450,11 @@ namespace ADO_NS
 			return Report;
 		}
 
-		// Determine canonical horizontal anatomical front & lateral axes with negative-scale handedness parity
-		auto ComputeHorizHandedness = [](const FTransform& Xf) -> double
-		{
-			const double DetSign = (Xf.GetDeterminant() < 0.0) ? -1.0 : 1.0;
-			const double UpSign = (Xf.TransformVector(FVector::UpVector).Z < 0.0) ? -1.0 : 1.0;
-			return DetSign * UpSign;
-		};
-		auto ResolveHorizontalBasis = [&ComputeHorizHandedness](const FTransform& Xf, FVector& OutSide, FVector& OutFront)
-		{
-			const double Handedness = ComputeHorizHandedness(Xf);
-			FVector Lat = Xf.TransformVector(FVector::ForwardVector);
-			Lat.Z = 0.0;
-			if (!Lat.Normalize())
-			{
-				FVector Fwd = Xf.TransformVector(FVector::RightVector);
-				Fwd.Z = 0.0;
-				Lat = Fwd.Normalize() ? (FVector::CrossProduct(Fwd, FVector::UpVector) * Handedness).GetSafeNormal() : FVector::ForwardVector;
-			}
-			OutSide = Lat;
-			OutFront = (FVector::CrossProduct(FVector::UpVector, OutSide) * Handedness).GetSafeNormal();
-			if (OutFront.IsNearlyZero()) OutFront = FVector::RightVector;
-		};
-		FVector CanonicalSideDir = FVector::ForwardVector;
-		FVector CanonicalFrontDir = FVector::RightVector;
-		ResolveHorizontalBasis(TargetActor->GetActorTransform(), CanonicalSideDir, CanonicalFrontDir);
-		bool bResolvedFallbackSkel = false;
-		for (UPrimitiveComponent* Comp : VisibleComps)
-		{
-			if (const USkinnedMeshComponent* SkelC = Cast<USkinnedMeshComponent>(Comp))
-			{
-				const FTransform SkelXf = SkelC->GetComponentTransform();
-				const double SkelHandedness = ComputeHorizHandedness(SkelXf);
-				FHumanoidSkeletonLandmarks Landmarks;
-				ResolveHumanoidSkeletonLandmarks(SkelC, Landmarks, /*bAllowRefPoseFallback=*/true);
-				if (Landmarks.bHasClavicles || Landmarks.bHasUpperArms)
-				{
-					FVector Lat = Landmarks.bHasClavicles
-						? (Landmarks.ClavicleLLoc - Landmarks.ClavicleRLoc)
-						: (Landmarks.UpperArmLLoc - Landmarks.UpperArmRLoc);
-					Lat.Z = 0.0;
-					if (Lat.Normalize())
-					{
-						CanonicalSideDir = Lat;
-						CanonicalFrontDir = (FVector::CrossProduct(FVector::UpVector, CanonicalSideDir) * SkelHandedness).GetSafeNormal();
-						break;
-					}
-				}
-				if (!bResolvedFallbackSkel)
-				{
-					ResolveHorizontalBasis(SkelXf, CanonicalSideDir, CanonicalFrontDir);
-					bResolvedFallbackSkel = true;
-				}
-			}
-		}
+		// Determine pose- & rig-invariant canonical anatomical front, lateral, and up axes
+		const FIntrinsicCharacterFrame ActorFrame = DeriveActorLookdevFrame(TargetActor);
+		const FVector CanonicalUpDir = !ActorFrame.UpAxis.IsNearlyZero() ? ActorFrame.UpAxis : FVector::UpVector;
+		const FVector CanonicalSideDir = !ActorFrame.LeftAxis.IsNearlyZero() ? ActorFrame.LeftAxis : FVector::ForwardVector;
+		const FVector CanonicalFrontDir = !ActorFrame.FwdAxis.IsNearlyZero() ? ActorFrame.FwdAxis : FVector::RightVector;
 
 		const FVector Center = CombinedBounds.GetCenter();
 		const FVector Size = CombinedBounds.GetSize();
@@ -519,16 +470,16 @@ namespace ADO_NS
 		};
 
 		TArray<FSphereViewSpec> SphereViews;
-		SphereViews.Add({ TEXT("Front"), CanonicalFrontDir, FVector::UpVector });
+		SphereViews.Add({ TEXT("Front"), CanonicalFrontDir, CanonicalUpDir });
 		if (bIncludeFourCanonicalViews)
 		{
-			SphereViews.Add({ TEXT("FrontLeft45"),  (CanonicalFrontDir * 0.7071 + CanonicalSideDir * 0.7071).GetSafeNormal(), FVector::UpVector });
-			SphereViews.Add({ TEXT("FrontRight45"), (CanonicalFrontDir * 0.7071 - CanonicalSideDir * 0.7071).GetSafeNormal(), FVector::UpVector });
-			SphereViews.Add({ TEXT("Left"),         CanonicalSideDir, FVector::UpVector });
-			SphereViews.Add({ TEXT("Right"),        -CanonicalSideDir, FVector::UpVector });
-			SphereViews.Add({ TEXT("Back"),         -CanonicalFrontDir, FVector::UpVector });
-			SphereViews.Add({ TEXT("Overhead"),     (CanonicalFrontDir * 0.3420 + FVector::UpVector * 0.9397).GetSafeNormal(), -CanonicalFrontDir });
-			SphereViews.Add({ TEXT("UnderView"),    (CanonicalFrontDir * 0.5736 - FVector::UpVector * 0.8192).GetSafeNormal(), CanonicalFrontDir });
+			SphereViews.Add({ TEXT("FrontLeft45"),  (CanonicalFrontDir * 0.7071 + CanonicalSideDir * 0.7071).GetSafeNormal(), CanonicalUpDir });
+			SphereViews.Add({ TEXT("FrontRight45"), (CanonicalFrontDir * 0.7071 - CanonicalSideDir * 0.7071).GetSafeNormal(), CanonicalUpDir });
+			SphereViews.Add({ TEXT("Left"),         CanonicalSideDir, CanonicalUpDir });
+			SphereViews.Add({ TEXT("Right"),        -CanonicalSideDir, CanonicalUpDir });
+			SphereViews.Add({ TEXT("Back"),         -CanonicalFrontDir, CanonicalUpDir });
+			SphereViews.Add({ TEXT("Overhead"),     (CanonicalFrontDir * 0.3420 + CanonicalUpDir * 0.9397).GetSafeNormal(), -CanonicalFrontDir });
+			SphereViews.Add({ TEXT("UnderView"),    (CanonicalFrontDir * 0.5736 - CanonicalUpDir * 0.8192).GetSafeNormal(), CanonicalFrontDir });
 		}
 		Report.EvaluatedViewCount = SphereViews.Num();
 
@@ -536,15 +487,20 @@ namespace ADO_NS
 		LayerRanks.SetNum(VisibleComps.Num());
 		TArray<bool> CompIsPurelyTranslucent;
 		CompIsPurelyTranslucent.SetNum(VisibleComps.Num());
+		TArray<bool> CompHasMixedTranslucentGarment;
+		CompHasMixedTranslucentGarment.Init(false, VisibleComps.Num());
 		TArray<bool> CompIsDitheredMasked;
 		CompIsDitheredMasked.Init(false, VisibleComps.Num());
 		TArray<bool> CompIsTwoSided;
 		CompIsTwoSided.Init(false, VisibleComps.Num());
 		TArray<const FActualGpuMeshReadbackData*> PurelyTranslucentGeoms;
+		TArray<const FActualGpuMeshReadbackData*> MixedTranslucentGarmentGeoms;
 		for (int32 i = 0; i < VisibleComps.Num(); ++i)
 		{
 			LayerRanks[i] = ClassifyComponentLayerRank(VisibleComps[i]);
 			CompIsPurelyTranslucent[i] = IsComponentPurelyTranslucentMaterial(VisibleComps[i]);
+			const bool bAnyTranslucent = DoesComponentUseAnyTranslucentMaterial(VisibleComps[i]);
+			CompHasMixedTranslucentGarment[i] = (!CompIsPurelyTranslucent[i] && bAnyTranslucent && LayerRanks[i] >= 1);
 			CompIsDitheredMasked[i] = ComponentUsesDitheredMaskedOpacity(VisibleComps[i]);
 			CompIsTwoSided[i] = MultiComponentInternal::DoesComponentUseAnyTwoSidedMaterial(VisibleComps[i]);
 			if (CompIsDitheredMasked[i])
@@ -554,6 +510,10 @@ namespace ADO_NS
 			if (CompIsPurelyTranslucent[i] && CompGeoms[i] != nullptr && CompGeoms[i]->Indices.Num() >= 3)
 			{
 				PurelyTranslucentGeoms.Add(CompGeoms[i]);
+			}
+			else if (CompHasMixedTranslucentGarment[i] && CompGeoms[i] != nullptr && CompGeoms[i]->Indices.Num() >= 3)
+			{
+				MixedTranslucentGarmentGeoms.Add(CompGeoms[i]);
 			}
 		}
 
@@ -929,7 +889,12 @@ namespace ADO_NS
 				{
 					Session.CaptureAovFrame(BuildLiveVisibleComps(), CamLoc, CamRot, /*bOrtho=*/true, OrthoWidth, /*bBase=*/true, /*bHdr=*/!OptionalDiagnosticStripPngPath.IsEmpty(), CompAllAov);
 					MergeSoftwareTranslucentIntoAovFrame(
-						CompAllAov, PurelyTranslucentGeoms, CamLoc, CamRot, /*bOrthographic=*/true, OrthoWidth, SafeRes, MaxValidDepth);
+						CompAllAov, PurelyTranslucentGeoms, CamLoc, CamRot, /*bOrthographic=*/true, OrthoWidth, SafeRes, MaxValidDepth, /*bPreserveExistingHdr=*/true, nullptr, 0.0f);
+					if (MixedTranslucentGarmentGeoms.Num() > 0)
+					{
+						MergeSoftwareTranslucentIntoAovFrame(
+							CompAllAov, MixedTranslucentGarmentGeoms, CamLoc, CamRot, /*bOrthographic=*/true, OrthoWidth, SafeRes, MaxValidDepth, /*bPreserveExistingHdr=*/true, nullptr, 0.25f);
+					}
 				}
 				for (int32 c = 0; c < VisibleComps.Num(); ++c)
 				{
@@ -957,6 +922,29 @@ namespace ADO_NS
 							if (!bAnyFg)
 							{
 								bUseSoftwareForComp = true;
+							}
+							else if (CompHasMixedTranslucentGarment[c])
+							{
+								// Mixed opaque+translucent garment (e.g. opaque bodice + sheer skirt): keep opaque GPU depth/normals
+								// intact while filling background (and >2.5 mm closer sheer-overlay) pixels from live GPU VRAM!
+								FAovFrame MixedCover;
+								TArray<const FActualGpuMeshReadbackData*> SingleGeom = { CompGeoms[c] };
+								FCaptureSession::SoftwareRasterizeAovFrame(SingleGeom, CamLoc, CamRot, /*bOrtho=*/true, OrthoWidth, SafeRes, MixedCover);
+								if (MixedCover.DepthPixels.Num() == TotalPx && MixedCover.NormalPixels.Num() == TotalPx &&
+									PerCompAov[c].NormalPixels.Num() == TotalPx)
+								{
+									for (int32 pi = 0; pi < TotalPx; ++pi)
+									{
+										const float SoftD = MixedCover.DepthPixels[pi].R;
+										if (!IsValidFgDepth(SoftD)) continue;
+										const float GpuD = PerCompAov[c].DepthPixels[pi].R;
+										if (!IsValidFgDepth(GpuD) || (SoftD + 0.25f < GpuD))
+										{
+											PerCompAov[c].DepthPixels[pi] = MixedCover.DepthPixels[pi];
+											PerCompAov[c].NormalPixels[pi] = MixedCover.NormalPixels[pi];
+										}
+									}
+								}
 							}
 							else if (CompIsDitheredMasked[c])
 							{
@@ -1833,8 +1821,14 @@ namespace ADO_NS
 					if (Session.HasHardwareRhi())
 					{
 						Session.CaptureAovFrame(BuildLiveVisibleComps(), WorstViewCamLoc, WorstViewCamRot, /*bOrtho=*/true, OrthoWidth, /*bBase=*/true, /*bHdr=*/true, WorstCompositeAov);
+						const float WorstMaxD = CamDist + MaxSpan * 2.0f;
 						MergeSoftwareTranslucentIntoAovFrame(
-							WorstCompositeAov, PurelyTranslucentGeoms, WorstViewCamLoc, WorstViewCamRot, /*bOrthographic=*/true, OrthoWidth, SafeRes, CamDist + MaxSpan * 2.0f);
+							WorstCompositeAov, PurelyTranslucentGeoms, WorstViewCamLoc, WorstViewCamRot, /*bOrthographic=*/true, OrthoWidth, SafeRes, WorstMaxD, /*bPreserveExistingHdr=*/true, nullptr, 0.0f);
+						if (MixedTranslucentGarmentGeoms.Num() > 0)
+						{
+							MergeSoftwareTranslucentIntoAovFrame(
+								WorstCompositeAov, MixedTranslucentGarmentGeoms, WorstViewCamLoc, WorstViewCamRot, /*bOrthographic=*/true, OrthoWidth, SafeRes, WorstMaxD, /*bPreserveExistingHdr=*/true, nullptr, 0.25f);
+						}
 					}
 
 					const FString WorstFooter = FString::Printf(
@@ -1880,8 +1874,14 @@ namespace ADO_NS
 					if (Session.HasHardwareRhi())
 					{
 						Session.CaptureAovFrame(BuildLiveVisibleComps(), ZoomCamLoc, ZoomCamRot, /*bOrtho=*/true, 24.0f, /*bBase=*/true, /*bHdr=*/true, ZoomAov);
+						const float ZoomMaxD = static_cast<float>(ZoomDist) + MaxSpan * 2.0f;
 						MergeSoftwareTranslucentIntoAovFrame(
-							ZoomAov, PurelyTranslucentGeoms, ZoomCamLoc, ZoomCamRot, /*bOrthographic=*/true, 24.0f, SafeRes, static_cast<float>(ZoomDist) + MaxSpan * 2.0f);
+							ZoomAov, PurelyTranslucentGeoms, ZoomCamLoc, ZoomCamRot, /*bOrthographic=*/true, 24.0f, SafeRes, ZoomMaxD, /*bPreserveExistingHdr=*/true, nullptr, 0.0f);
+						if (MixedTranslucentGarmentGeoms.Num() > 0)
+						{
+							MergeSoftwareTranslucentIntoAovFrame(
+								ZoomAov, MixedTranslucentGarmentGeoms, ZoomCamLoc, ZoomCamRot, /*bOrthographic=*/true, 24.0f, SafeRes, ZoomMaxD, /*bPreserveExistingHdr=*/true, nullptr, 0.25f);
+						}
 					}
 					else
 					{

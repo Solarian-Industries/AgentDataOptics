@@ -6,6 +6,7 @@
 
 #if ADO_WITH_PHYSICS_ASSET_OPTICS
 
+#include "ADO/ADO_OpticsShared.h"
 #include "ADO/ADO_PngStrip.h"
 #include "ADO/ADO_RhiGuards.h"
 
@@ -1498,7 +1499,161 @@ namespace ADO_NS
 
 			const double UnsignedCm = FMath::Sqrt(BestD2);
 			const FVector Delta = QueryPos - BestClosest;
-			const double DotN = FVector::DotProduct(Delta, SurfN);
+			double DotN = FVector::DotProduct(Delta, SurfN);
+			// Confirm negative interior signs with 1D signed ray winding so capsule samples sitting outside a thin shell
+			// or concave crevice (axilla/groin/cleavage) never false-flip inside due to a single triangle normal dot test.
+			if (DotN < 0.0 && UnsignedCm > 0.05 && Grid.Tris.Num() >= 4)
+			{
+				++CurStamp;
+				if (CurStamp == 0u)
+				{
+					FMemory::Memzero(VisitStamp.GetData(), static_cast<SIZE_T>(VisitStamp.Num()) * sizeof(uint32));
+					CurStamp = 1u;
+				}
+				FVector RayDir = (BestClosest - QueryPos).GetSafeNormal();
+				if (RayDir.IsNearlyZero()) RayDir = SurfN;
+				const double MaxRayCm = FMath::Max(UnsignedCm * 4.0 + 4.0, 12.0);
+
+				TArray<int32, TInlineAllocator<96>> WindCandTris;
+				const FIntVector BestCell = QuantizeCell(BestClosest, Grid.CellSizeCm);
+				const int32 Pad = 2;
+				const FIntVector MinC(FMath::Min(QC.X, BestCell.X) - Pad, FMath::Min(QC.Y, BestCell.Y) - Pad, FMath::Min(QC.Z, BestCell.Z) - Pad);
+				const FIntVector MaxC(FMath::Max(QC.X, BestCell.X) + Pad, FMath::Max(QC.Y, BestCell.Y) + Pad, FMath::Max(QC.Z, BestCell.Z) + Pad);
+				const int64 CellVol = static_cast<int64>(MaxC.X - MinC.X + 1) * static_cast<int64>(MaxC.Y - MinC.Y + 1) * static_cast<int64>(MaxC.Z - MinC.Z + 1);
+
+				auto GetGridTri = [&](int32 TriIdx, FVector& OutP0, FVector& OutP1, FVector& OutP2, FVector& OutUnitN) -> bool
+				{
+					if (!Grid.Tris.IsValidIndex(TriIdx)) return false;
+					const FMeshTri& MT = Grid.Tris[TriIdx];
+					OutP0 = MT.P0;
+					OutP1 = MT.P1;
+					OutP2 = MT.P2;
+					OutUnitN = MT.FaceNorm;
+					return !OutUnitN.IsNearlyZero();
+				};
+				auto GatherRayAabbTris = [&](TArray<int32, TInlineAllocator<96>>& OutTris)
+				{
+					OutTris.Reset();
+					const FVector RayEndA = QueryPos + RayDir * MaxRayCm;
+					const FVector RayEndB = (!SurfN.IsNearlyZero()) ? (QueryPos + SurfN * MaxRayCm) : RayEndA;
+					const FVector SegMin = QueryPos.ComponentMin(RayEndA).ComponentMin(RayEndB) - FVector(0.5);
+					const FVector SegMax = QueryPos.ComponentMax(RayEndA).ComponentMax(RayEndB) + FVector(0.5);
+					for (int32 TIdx = 0; TIdx < Grid.Tris.Num(); ++TIdx)
+					{
+						const FMeshTri& MT = Grid.Tris[TIdx];
+						const FVector TMin = MT.P0.ComponentMin(MT.P1).ComponentMin(MT.P2);
+						const FVector TMax = MT.P0.ComponentMax(MT.P1).ComponentMax(MT.P2);
+						if (TMax.X >= SegMin.X && TMin.X <= SegMax.X &&
+							TMax.Y >= SegMin.Y && TMin.Y <= SegMax.Y &&
+							TMax.Z >= SegMin.Z && TMin.Z <= SegMax.Z)
+						{
+							OutTris.Add(TIdx);
+						}
+					}
+				};
+				auto ComputeRayBoxExitDist = [](const FVector& Origin, const FVector& Dir, const FVector& BoxMin, const FVector& BoxMax, double MaxLimit) -> double
+				{
+					double TExit = MaxLimit;
+					auto ClampAxis = [&](double O, double D, double Mn, double Mx)
+					{
+						if (FMath::Abs(D) > 1.0e-8)
+						{
+							const double Bound = (D > 0.0) ? Mx : Mn;
+							const double T = (Bound - O) / D;
+							TExit = FMath::Min(TExit, FMath::Max(0.0, T));
+						}
+					};
+					ClampAxis(Origin.X, Dir.X, BoxMin.X, BoxMax.X);
+					ClampAxis(Origin.Y, Dir.Y, BoxMin.Y, BoxMax.Y);
+					ClampAxis(Origin.Z, Dir.Z, BoxMin.Z, BoxMax.Z);
+					return TExit;
+				};
+				auto RunDualWindingRays = [&](const TArray<int32, TInlineAllocator<96>>& CandTris, double MaxRayA, double MaxRayB) -> bool
+				{
+					if (CandTris.Num() == 0) return false;
+					if (MaxRayA > 1.0e-4 && ConfirmInteriorPointBySignedRayWinding(QueryPos, RayDir, MaxRayA, CandTris, GetGridTri))
+					{
+						return true;
+					}
+					if (MaxRayB > 1.0e-4 && !SurfN.IsNearlyZero() && FVector::DotProduct(RayDir, SurfN) < 0.98)
+					{
+						return ConfirmInteriorPointBySignedRayWinding(QueryPos, SurfN, MaxRayB, CandTris, GetGridTri);
+					}
+					return false;
+				};
+
+				bool bUsedFastPath = false;
+				double FastMaxRayA = MaxRayCm;
+				double FastMaxRayB = MaxRayCm;
+				if (CellVol <= 729 && UnsignedCm <= 6.0 * Grid.CellSizeCm)
+				{
+					bUsedFastPath = true;
+					// Clamp fast-path rays strictly inside the [MinC, MaxC+1] world AABB where WindCandTris is 100% complete
+					// (preventing distant Grid.OversizedTris outside the local box from creating false unpaired exits!).
+					const FVector LocalBoxMin(
+						static_cast<double>(MinC.X) * Grid.CellSizeCm,
+						static_cast<double>(MinC.Y) * Grid.CellSizeCm,
+						static_cast<double>(MinC.Z) * Grid.CellSizeCm);
+					const FVector LocalBoxMax(
+						static_cast<double>(MaxC.X + 1) * Grid.CellSizeCm,
+						static_cast<double>(MaxC.Y + 1) * Grid.CellSizeCm,
+						static_cast<double>(MaxC.Z + 1) * Grid.CellSizeCm);
+					FastMaxRayA = ComputeRayBoxExitDist(QueryPos, RayDir, LocalBoxMin, LocalBoxMax, MaxRayCm);
+					FastMaxRayB = (!SurfN.IsNearlyZero())
+						? ComputeRayBoxExitDist(QueryPos, SurfN, LocalBoxMin, LocalBoxMax, MaxRayCm)
+						: 0.0;
+					for (int32 cx = MinC.X; cx <= MaxC.X; ++cx)
+					{
+						for (int32 cy = MinC.Y; cy <= MaxC.Y; ++cy)
+						{
+							for (int32 cz = MinC.Z; cz <= MaxC.Z; ++cz)
+							{
+								if (const TArray<int32>* Bucket = Grid.Grid.Find(FIntVector(cx, cy, cz)))
+								{
+									for (const int32 TIdx : *Bucket)
+									{
+										if (VisitStamp[TIdx] != CurStamp)
+										{
+											VisitStamp[TIdx] = CurStamp;
+											WindCandTris.Add(TIdx);
+										}
+									}
+								}
+							}
+						}
+					}
+					for (const int32 TIdx : Grid.OversizedTris)
+					{
+						if (VisitStamp[TIdx] != CurStamp)
+						{
+							VisitStamp[TIdx] = CurStamp;
+							WindCandTris.Add(TIdx);
+						}
+					}
+					if (Grid.Tris.IsValidIndex(BestTriIdx) && VisitStamp[BestTriIdx] != CurStamp)
+					{
+						VisitStamp[BestTriIdx] = CurStamp;
+						WindCandTris.Add(BestTriIdx);
+					}
+				}
+				else
+				{
+					GatherRayAabbTris(WindCandTris);
+				}
+
+				bool bConfirmedInterior = RunDualWindingRays(WindCandTris, bUsedFastPath ? FastMaxRayA : MaxRayCm, bUsedFastPath ? FastMaxRayB : MaxRayCm);
+				// If the bounded local-cell fast path failed to confirm interior (e.g. Ray 1 hit a grazing bevel/saddle
+				// edge and Ray 2 along SurfN exited past MaxC), re-check against the full ray-segment AABB before flipping sign!
+				if (!bConfirmedInterior && bUsedFastPath)
+				{
+					GatherRayAabbTris(WindCandTris);
+					bConfirmedInterior = RunDualWindingRays(WindCandTris, MaxRayCm, MaxRayCm);
+				}
+				if (WindCandTris.Num() > 0 && !bConfirmedInterior)
+				{
+					DotN = FMath::Abs(DotN);
+				}
+			}
 			// Use true unsigned magnitude with sign determined by SurfN (accurate even on grazing corner rays!)
 			OutUnsignedDistCm = static_cast<float>(UnsignedCm);
 			OutSignedDistCm = (UnsignedCm > 1.0e-5)

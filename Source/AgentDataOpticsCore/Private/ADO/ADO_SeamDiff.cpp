@@ -1497,6 +1497,20 @@ namespace ADO_NS
 		const TArray<const FActualGpuMeshReadbackData*> GeomBoth = { GeomA, GeomB };
 		const TArray<const FActualGpuMeshReadbackData*> GeomOnlyA = { GeomA };
 		const TArray<const FActualGpuMeshReadbackData*> GeomOnlyB = { GeomB };
+		const bool bCompAPurelyTrans = IsComponentPurelyTranslucentMaterial(ComponentA);
+		const bool bCompBPurelyTrans = IsComponentPurelyTranslucentMaterial(ComponentB);
+		const bool bCompAHasTranslucent = bCompAPurelyTrans || DoesComponentUseAnyTranslucentMaterial(ComponentA);
+		const bool bCompBHasTranslucent = bCompBPurelyTrans || DoesComponentUseAnyTranslucentMaterial(ComponentB);
+		TArray<const FActualGpuMeshReadbackData*> PureTranslucentBothGeoms;
+		TArray<const FActualGpuMeshReadbackData*> MixedTranslucentBothGeoms;
+		if (bCompAHasTranslucent && GeomA && GeomA->Indices.Num() >= 3)
+		{
+			(bCompAPurelyTrans ? PureTranslucentBothGeoms : MixedTranslucentBothGeoms).Add(GeomA);
+		}
+		if (bCompBHasTranslucent && GeomB && GeomB->Indices.Num() >= 3)
+		{
+			(bCompBPurelyTrans ? PureTranslucentBothGeoms : MixedTranslucentBothGeoms).Add(GeomB);
+		}
 
 		const int32 TotalPx = SafeRes * SafeRes;
 		const float MaxValidDepth = SeamCamDist + SeamOrthoWidth * 3.0f;
@@ -1526,6 +1540,24 @@ namespace ADO_NS
 				Session.CaptureAovFrame(BothComps, CamLoc, CamRot, /*bOrtho=*/true, SeamOrthoWidth, /*bBase=*/true, /*bHdr=*/false, CompAllAov);
 				Session.CaptureAovFrame(OnlyA, CamLoc, CamRot, /*bOrtho=*/true, SeamOrthoWidth, /*bBase=*/false, /*bHdr=*/false, AovA);
 				Session.CaptureAovFrame(OnlyB, CamLoc, CamRot, /*bOrtho=*/true, SeamOrthoWidth, /*bBase=*/false, /*bHdr=*/false, AovB);
+				// For mixed opaque+translucent meshes (e.g. MetaHuman Face with tearlines/cornea), fill ONLY GPU background pixels
+				// (CloserDepthBiasCm = -1.0f) so real GPU normal-mapped skin seams & ownership are NEVER clobbered!
+				if (PureTranslucentBothGeoms.Num() > 0)
+				{
+					MergeSoftwareTranslucentIntoAovFrame(CompAllAov, PureTranslucentBothGeoms, CamLoc, CamRot, /*bOrthographic=*/true, SeamOrthoWidth, SafeRes, MaxValidDepth, /*bPreserveExistingHdr=*/true, nullptr, 0.0f);
+				}
+				if (MixedTranslucentBothGeoms.Num() > 0)
+				{
+					MergeSoftwareTranslucentIntoAovFrame(CompAllAov, MixedTranslucentBothGeoms, CamLoc, CamRot, /*bOrthographic=*/true, SeamOrthoWidth, SafeRes, MaxValidDepth, /*bPreserveExistingHdr=*/true, nullptr, -1.0f);
+				}
+				if (bCompAHasTranslucent && GeomA && GeomA->Indices.Num() >= 3)
+				{
+					MergeSoftwareTranslucentIntoAovFrame(AovA, GeomOnlyA, CamLoc, CamRot, /*bOrthographic=*/true, SeamOrthoWidth, SafeRes, MaxValidDepth, /*bPreserveExistingHdr=*/true, nullptr, bCompAPurelyTrans ? 0.0f : -1.0f);
+				}
+				if (bCompBHasTranslucent && GeomB && GeomB->Indices.Num() >= 3)
+				{
+					MergeSoftwareTranslucentIntoAovFrame(AovB, GeomOnlyB, CamLoc, CamRot, /*bOrthographic=*/true, SeamOrthoWidth, SafeRes, MaxValidDepth, /*bPreserveExistingHdr=*/true, nullptr, bCompBPurelyTrans ? 0.0f : -1.0f);
+				}
 
 				FCaptureShowFlagOverrides FlagsBase;
 				FlagsBase.bSubsurfaceScattering = true;

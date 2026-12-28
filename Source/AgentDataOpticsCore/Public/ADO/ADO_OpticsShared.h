@@ -263,6 +263,10 @@ namespace ADO_NS
 	 * geometric NormalPixels. Supports both orthographic (OrthoWidth) and perspective (FOV degrees) cameras.
 	 * When bPreserveExistingHdr is true, live GPU HdrColorPixels are left intact so Lumen/Lookdev HDR checks
 	 * measure real GPU shading on translucent pixels.
+	 * CloserDepthBiasCm controls overwriting already-populated opaque GPU depth pixels:
+	 *   - < 0.0f: fill background pixels ONLY (never overwrite opaque GPU normal-mapped pixels, e.g. MetaHuman Face seams).
+	 *   - 0.0f: overwrite when SwD < GpuD (use for purely translucent components).
+	 *   - > 0.0f (e.g. 0.25f): overwrite only when SwD + CloserDepthBiasCm < GpuD (protects opaque pixels on mixed meshes from GPU-vs-CPU raster depth jitter).
 	 */
 	ADO_API bool MergeSoftwareTranslucentIntoAovFrame(
 		FAovFrame& InOutComposite,
@@ -274,7 +278,8 @@ namespace ADO_NS
 		int32 Res,
 		float MaxValidDepth,
 		bool bPreserveExistingHdr = true,
-		TBitArray<>* OutFilledTranslucentMask = nullptr);
+		TBitArray<>* OutFilledTranslucentMask = nullptr,
+		float CloserDepthBiasCm = 0.0f);
 
 	// -------------------------------------------------------------------------
 	// 3. Intrinsic Skeleton & Actor Coordinate Frames (Facing/Pose-Invariant)
@@ -411,4 +416,74 @@ namespace ADO_NS
 		double MaxRayDistCm,
 		TArrayView<const int32> CandidateTriIndices,
 		const TFunctionRef<bool(int32 TriIdx, FVector& OutP0, FVector& OutP1, FVector& OutP2, FVector& OutUnitNormal)>& GetTriangleFn);
+
+	// -------------------------------------------------------------------------
+	// 5. Structured Offender Sorting & Machine-Readable SummaryJson Serialization
+	// -------------------------------------------------------------------------
+
+	/**
+	 * Maintains a bounded buffer of highest-|SeverityMm| offenders while streaming through vertices/frames
+	 * (evicting the lowest-severity entry once InOutOffenders.Num() >= MaxBuffer) so late peak-severity
+	 * defects are never silently dropped by an early capacity cap before FinalizeTopOpticsOffenders runs.
+	 */
+	ADO_API void PushBoundedOpticsOffender(
+		TArray<FOpticsVertexOffender>& InOutOffenders,
+		FOpticsVertexOffender&& Candidate,
+		int32 MaxBuffer = 64);
+
+	/**
+	 * Deterministically sorts InOutOffenders descending by |SeverityMm| (tie-broken by VertexIndex, FrameIndex,
+	 * IssueType) and trims to MaxKeep entries so every ADO lens emits bounded, reproducible TopOffenders.
+	 */
+	ADO_API void FinalizeTopOpticsOffenders(
+		TArray<FOpticsVertexOffender>& InOutOffenders,
+		int32 MaxKeep = 16);
+
+	struct FOpticsJsonMetric
+	{
+		FString Key;
+		double NumberValue = 0.0;
+		FString StringValue;
+		bool bBoolValue = false;
+		uint8 ValueKind = 0; // 0=Number, 1=String, 2=Bool
+
+		static FOpticsJsonMetric Number(const TCHAR* InKey, double Val)
+		{
+			FOpticsJsonMetric M;
+			M.Key = InKey;
+			M.NumberValue = Val;
+			M.ValueKind = 0;
+			return M;
+		}
+		static FOpticsJsonMetric Str(const TCHAR* InKey, const FString& Val)
+		{
+			FOpticsJsonMetric M;
+			M.Key = InKey;
+			M.StringValue = Val;
+			M.ValueKind = 1;
+			return M;
+		}
+		static FOpticsJsonMetric Bool(const TCHAR* InKey, bool Val)
+		{
+			FOpticsJsonMetric M;
+			M.Key = InKey;
+			M.bBoolValue = Val;
+			M.ValueKind = 2;
+			return M;
+		}
+	};
+
+	/**
+	 * Serializes a machine-readable JSON summary (lensName, passed, failureCode, failureCodes[], scalar metrics,
+	 * and topOffenders[]) with finite-float sanitization and zero public Json header dependencies (safe for
+	 * zero-collision vendoring and LoadingPhase=None optional adapter modules).
+	 */
+	ADO_API FString BuildOpticsSummaryJson(
+		const TCHAR* LensName,
+		bool bPassed,
+		const FString& FailureCode,
+		const TArray<FString>& FailureCodes,
+		TArrayView<const FOpticsJsonMetric> Metrics,
+		TArrayView<const FOpticsVertexOffender> TopOffenders,
+		int32 MaxOffenders = 16);
 }

@@ -44,7 +44,9 @@ namespace ADO_NS
 		FVector WorstErrorWorldLocation = FVector::ZeroVector;
 		float MeanNormalErrorDeg = 0.0f;
 		float MaxNormalErrorDeg = 0.0f;
+		TArray<FOpticsVertexOffender> TopOffenders;
 		FString DiagnosticStripPngPath;
+		FString SummaryJson;
 		FString SummaryLog;
 	};
 
@@ -78,7 +80,9 @@ namespace ADO_NS
 		float DeformedRoughnessMean = -1.0f;
 		float RoughnessStrainDelta = 0.0f;
 		FVector WorstDisplacementWorldLocation = FVector::ZeroVector;
+		TArray<FOpticsVertexOffender> TopOffenders;
 		FString DiagnosticStripPngPath;
+		FString SummaryJson;
 		FString SummaryLog;
 	};
 

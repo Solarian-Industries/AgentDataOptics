@@ -2400,55 +2400,59 @@ namespace ADO_NS
 		}
 
 		FVector UpAxis = FVector::UpVector;
-		auto ComputeHorizHandedness = [](const FTransform& Xf) -> double
+		FVector LateralAxis = FVector::ForwardVector;
+		FVector ForwardAxis = FVector::RightVector;
+		FIntrinsicCharacterFrame CharFrame;
+		bool bHasIntrinsicFrame = false;
+		if (const AActor* TargetAct = Cast<AActor>(TargetAssetOrActor))
 		{
-			const double DetSign = (Xf.GetDeterminant() < 0.0) ? -1.0 : 1.0;
-			const double UpSign = (Xf.TransformVector(FVector::UpVector).Z < 0.0) ? -1.0 : 1.0;
-			return DetSign * UpSign;
-		};
-		auto ResolveHorizontalBasis = [&UpAxis, &ComputeHorizHandedness](const FTransform& Xf, FVector& OutLat, FVector& OutFwd)
+			CharFrame = DeriveActorLookdevFrame(TargetAct);
+			bHasIntrinsicFrame = true;
+		}
+		for (UPrimitiveComponent* C : Comps)
 		{
-			const double Handedness = ComputeHorizHandedness(Xf);
-			FVector Lat = Xf.TransformVector(FVector::ForwardVector);
+			if (const USkinnedMeshComponent* SkelC = Cast<USkinnedMeshComponent>(C); IsValid(SkelC) && SkelC->GetSkinnedAsset())
+			{
+				const FIntrinsicCharacterFrame Cand = DeriveIntrinsicCharacterFrame(SkelC, /*bAllowRefPoseFallback=*/true);
+				if (Cand.bDerivedFromSkeleton && (!bHasIntrinsicFrame || !CharFrame.bDerivedFromSkeleton || (Cand.bPolarityVerified && !CharFrame.bPolarityVerified)))
+				{
+					CharFrame = Cand;
+					bHasIntrinsicFrame = true;
+				}
+			}
+		}
+		if (bHasIntrinsicFrame)
+		{
+			UpAxis = CharFrame.UpAxis;
+			LateralAxis = CharFrame.LeftAxis;
+			ForwardAxis = CharFrame.FwdAxis;
+		}
+		else
+		{
+			const FTransform BaseXf = Comps[0]->GetComponentTransform();
+			const double DetSign = (BaseXf.GetDeterminant() < 0.0) ? -1.0 : 1.0;
+			const double UpSign = (BaseXf.TransformVector(FVector::UpVector).Z < 0.0) ? -1.0 : 1.0;
+			const double Handedness = DetSign * UpSign;
+			FVector Lat = BaseXf.TransformVector(FVector::ForwardVector);
 			Lat.Z = 0.0;
 			if (!Lat.Normalize())
 			{
-				FVector Fwd = Xf.TransformVector(FVector::RightVector);
+				FVector Fwd = BaseXf.TransformVector(FVector::RightVector);
 				Fwd.Z = 0.0;
 				Lat = Fwd.Normalize() ? (FVector::CrossProduct(Fwd, UpAxis) * Handedness).GetSafeNormal() : FVector::ForwardVector;
 			}
-			OutLat = Lat;
-			OutFwd = (FVector::CrossProduct(UpAxis, OutLat) * Handedness).GetSafeNormal();
-			if (OutFwd.IsNearlyZero()) OutFwd = FVector::RightVector;
-		};
-		FVector LateralAxis = FVector::ForwardVector;
-		FVector ForwardAxis = FVector::RightVector;
-		ResolveHorizontalBasis(Comps[0]->GetComponentTransform(), LateralAxis, ForwardAxis);
-		bool bResolvedFallbackSkel = false;
-		for (UPrimitiveComponent* C : Comps)
+			LateralAxis = Lat;
+			ForwardAxis = (FVector::CrossProduct(UpAxis, LateralAxis) * Handedness).GetSafeNormal();
+			if (ForwardAxis.IsNearlyZero()) ForwardAxis = FVector::RightVector;
+		}
+
+		TArray<const FActualGpuMeshReadbackData*> PureTranslucentGeoms;
+		TArray<const FActualGpuMeshReadbackData*> MixedTranslucentGeoms;
+		for (int32 gi = 0; gi < Comps.Num() && gi < Geoms.Num(); ++gi)
 		{
-			if (const USkinnedMeshComponent* SkelC = Cast<USkinnedMeshComponent>(C))
+			if (IsValid(Comps[gi]) && Geoms[gi] && Geoms[gi]->Indices.Num() >= 3 && DoesComponentUseAnyTranslucentMaterial(Comps[gi]))
 			{
-				const FTransform SkelXf = SkelC->GetComponentTransform();
-				const double SkelHandedness = ComputeHorizHandedness(SkelXf);
-				FVector ClavL = FVector::ZeroVector, ClavR = FVector::ZeroVector;
-				if (TryGetValidBoneWorldLocation(SkelC, FName(TEXT("clavicle_l")), ClavL, /*bAllowRefPoseFallback=*/true) &&
-					TryGetValidBoneWorldLocation(SkelC, FName(TEXT("clavicle_r")), ClavR, /*bAllowRefPoseFallback=*/true))
-				{
-					FVector Lat = ClavL - ClavR;
-					Lat.Z = 0.0;
-					if (Lat.Normalize())
-					{
-						LateralAxis = Lat;
-						ForwardAxis = (FVector::CrossProduct(UpAxis, LateralAxis) * SkelHandedness).GetSafeNormal();
-						break;
-					}
-				}
-				else if (!bResolvedFallbackSkel)
-				{
-					ResolveHorizontalBasis(SkelXf, LateralAxis, ForwardAxis);
-					bResolvedFallbackSkel = true;
-				}
+				(IsComponentPurelyTranslucentMaterial(Comps[gi]) ? PureTranslucentGeoms : MixedTranslucentGeoms).Add(Geoms[gi]);
 			}
 		}
 
@@ -2491,10 +2495,36 @@ namespace ADO_NS
 			FAovFrame Frame;
 			bool bUsedGpuForView = false;
 			bool bCapturedFrame = false;
+			const float ViewMaxValidDepth = CamDist + MaxSpan * 2.0f;
 			if (Session.HasHardwareRhi())
 			{
 				bCapturedFrame = Session.CaptureAovFrame(Comps, CamLoc, CamRot, /*bOrtho=*/true, OrthoWidth, /*bBase=*/true, /*bHdr=*/true, Frame);
 				bUsedGpuForView = bCapturedFrame;
+				if (bCapturedFrame && PureTranslucentGeoms.Num() > 0)
+				{
+					MergeSoftwareTranslucentIntoAovFrame(Frame, PureTranslucentGeoms, CamLoc, CamRot, /*bOrthographic=*/true, OrthoWidth, EffectiveRes, ViewMaxValidDepth, /*bPreserveExistingHdr=*/true, nullptr, 0.0f);
+				}
+				if (bCapturedFrame && MixedTranslucentGeoms.Num() > 0)
+				{
+					MergeSoftwareTranslucentIntoAovFrame(Frame, MixedTranslucentGeoms, CamLoc, CamRot, /*bOrthographic=*/true, OrthoWidth, EffectiveRes, ViewMaxValidDepth, /*bPreserveExistingHdr=*/true, nullptr, 0.25f);
+				}
+				if (bCapturedFrame && Geoms.Num() > 0)
+				{
+					bool bAnyFg = false;
+					for (const FLinearColor& D : Frame.DepthPixels)
+					{
+						if (FMath::IsFinite(D.R) && D.R > 0.5f && D.R < ViewMaxValidDepth)
+						{
+							bAnyFg = true;
+							break;
+						}
+					}
+					if (!bAnyFg)
+					{
+						FCaptureSession::SoftwareRasterizeAovFrame(Geoms, CamLoc, CamRot, /*bOrtho=*/true, OrthoWidth, EffectiveRes, Frame);
+						bUsedGpuForView = false;
+					}
+				}
 			}
 			if (!bCapturedFrame)
 			{

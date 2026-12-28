@@ -195,7 +195,7 @@ namespace ADO_NS
 			OutLM.CharFwd = F;
 		}
 
-		static bool ExtractRawSkinnedSurface(const USkeletalMesh* SkelMesh, int32 RequestedLod, FRawSkinnedSurface& OutSurf)
+		static bool ExtractRawSkinnedSurface(const USkinnedAsset* SkelMesh, int32 RequestedLod, FRawSkinnedSurface& OutSurf)
 		{
 			OutSurf = FRawSkinnedSurface();
 			if (!SkelMesh) return false;
@@ -287,11 +287,13 @@ namespace ADO_NS
 			}
 
 #if WITH_EDITOR
-			const int32 SafeLod = FMath::Clamp(RequestedLod, 0, FMath::Max(0, SkelMesh->GetLODNum() - 1));
-			OutSurf.ActiveLOD = SafeLod;
-			if (SkelMesh->IsValidLODIndex(SafeLod) && SkelMesh->HasMeshDescription(SafeLod))
+			if (const USkeletalMesh* AsSkelMesh = Cast<USkeletalMesh>(SkelMesh))
 			{
-				if (const FMeshDescription* MD = SkelMesh->GetMeshDescription(SafeLod); MD && !MD->IsEmpty())
+				const int32 SafeLod = FMath::Clamp(RequestedLod, 0, FMath::Max(0, AsSkelMesh->GetLODNum() - 1));
+				OutSurf.ActiveLOD = SafeLod;
+				if (AsSkelMesh->IsValidLODIndex(SafeLod) && AsSkelMesh->HasMeshDescription(SafeLod))
+				{
+					if (const FMeshDescription* MD = AsSkelMesh->GetMeshDescription(SafeLod); MD && !MD->IsEmpty())
 				{
 					FSkeletalMeshConstAttributes Attrs(*MD);
 					const TVertexAttributesConstRef<FVector3f> VPos = Attrs.GetVertexPositions();
@@ -349,6 +351,7 @@ namespace ADO_NS
 						for (FVector3f& N : OutSurf.RestNormals) N = N.GetSafeNormal();
 						return OutSurf.Indices.Num() >= 3;
 					}
+					}
 				}
 			}
 #endif
@@ -357,7 +360,7 @@ namespace ADO_NS
 
 		static bool EvaluateAnimSequencePoseCS(
 			UAnimSequenceBase* AnimAsset,
-			const USkeletalMesh* TargetMesh,
+			const USkinnedAsset* TargetMesh,
 			double TimeSec,
 			TArray<FTransform>& OutBoneCS)
 		{
@@ -420,7 +423,7 @@ namespace ADO_NS
 
 		static void SkinRawSurfaceToSpace(
 			const FRawSkinnedSurface& Surf,
-			const USkeletalMesh* SkelMesh,
+			const USkinnedAsset* SkelMesh,
 			const TArray<FTransform>& BoneCS,
 			const FTransform& CompToTargetSpace,
 			TArray<FVector3f>& OutPos,
@@ -482,9 +485,9 @@ namespace ADO_NS
 
 		static void ResolveLiveSkinnedPoseCS(
 			const USkinnedMeshComponent* Comp,
-			const USkeletalMesh* SkelMesh,
+			const USkinnedAsset* SkelMesh,
 			const TArray<FTransform>& FallbackBodyCS,
-			const USkeletalMesh* FallbackBodyMesh,
+			const USkinnedAsset* FallbackBodyMesh,
 			const FTransform& FallbackBodyToComp,
 			TArray<FTransform>& OutBoneCS)
 		{
@@ -1219,13 +1222,15 @@ namespace ADO_NS
 
 		USkinnedMeshComponent* GarmentSkinned = Cast<USkinnedMeshComponent>(GarmentMeshOrComponent);
 		USkeletalMeshComponent* GarmentSkel = Cast<USkeletalMeshComponent>(GarmentMeshOrComponent);
-		const USkeletalMesh* GarmentMesh = GarmentSkinned
-			? Cast<USkeletalMesh>(GarmentSkinned->GetSkinnedAsset())
-			: Cast<USkeletalMesh>(GarmentMeshOrComponent);
+		const USkinnedAsset* GarmentMesh = GarmentSkinned
+			? GarmentSkinned->GetSkinnedAsset()
+			: Cast<USkinnedAsset>(GarmentMeshOrComponent);
+		const USkeletalMesh* GarmentAsSkelMesh = Cast<USkeletalMesh>(GarmentMesh);
+		const bool bGarmentIsChaosClothComp = (GarmentSkinned != nullptr && GarmentSkel == nullptr && IsChaosClothComponent(GarmentSkinned));
 
 		if (!IsValid(BodyMesh) || !IsValid(GarmentMesh) || BodyMesh->IsCompiling() || GarmentMesh->IsCompiling())
 		{
-			return FailWith(TEXT("STRIDE_RATCHET_INVALID_INPUT"), TEXT("Body and Garment must resolve to valid compiled USkeletalMesh assets."));
+			return FailWith(TEXT("STRIDE_RATCHET_INVALID_INPUT"), TEXT("Body must resolve to a compiled USkeletalMesh and Garment to a compiled USkeletalMesh or USkinnedAsset (UChaosClothAsset)."));
 		}
 
 		Report.BodyTargetName = BodySkinned ? BodySkinned->GetName() : BodyMesh->GetName();
@@ -2166,6 +2171,7 @@ namespace ADO_NS
 			TWeakObjectPtr<USkinnedMeshComponent> WeakGarmentSkinned(GarmentSkinned);
 			TWeakObjectPtr<UPhysicsAsset> WeakTempPA(TempAddedGarmentPA);
 			TWeakObjectPtr<UWorld> WeakWorld(LiveWorld);
+			FScopedChaosClothSimInEditorGuard ChaosClothGarmentGuard(bGarmentIsChaosClothComp ? GarmentSkinned : nullptr);
 
 			ON_SCOPE_EXIT
 			{
@@ -2259,6 +2265,13 @@ namespace ADO_NS
 							C->RecreateClothingActors();
 							C->UpdateClothTransform();
 						}
+					}
+				}
+				if (Config.bRestoreStateOnExit && bGarmentIsChaosClothComp)
+				{
+					if (USkinnedMeshComponent* GChaos = WeakGarmentSkinned.Get(); IsValid(GChaos))
+					{
+						ResetClothSimulationAfterPoseRestore(GChaos);
 					}
 				}
 				if (bHasExternalDriver)
@@ -2399,6 +2412,13 @@ namespace ADO_NS
 					{
 						Report.bSteppedLiveClothSimulation = true;
 					}
+					else if (bGarmentIsChaosClothComp && IsValid(GSkinned))
+					{
+						if (StepChaosClothComponentSync(GSkinned, StepDeltaSec))
+						{
+							Report.bSteppedLiveClothSimulation = true;
+						}
+					}
 				}
 				++Report.TotalSimulatedSubsteps;
 			};
@@ -2413,19 +2433,38 @@ namespace ADO_NS
 
 			auto MeasureQuickCurrentHemZCm = [&]() -> double
 			{
-				if (!WeakGarmentSkel.IsValid()) return 0.0;
+				if (!WeakGarmentSkinned.IsValid()) return 0.0;
 				TArray<FTransform> LiveBodyCS, LiveGarmentCS;
 				ResolveLiveSkinnedPoseCS(WeakBody.Get(), BodyMesh, {}, nullptr, FTransform::Identity, LiveBodyCS);
 				ResolveLiveSkinnedPoseCS(WeakGarmentSkinned.Get(), GarmentMesh, LiveBodyCS, BodyMesh, BodyToGarment, LiveGarmentCS);
 				TArray<FVector3f> LiveGarmentPos, LiveGarmentNorm;
 				SkinRawSurfaceToSpace(RawGarmentSurf, GarmentMesh, LiveGarmentCS, FTransform::Identity, LiveGarmentPos, LiveGarmentNorm);
-				TMap<int32, FClothSimulData> SimMap;
-				FMatrix DummyL2W = FMatrix::Identity;
-				float ClothBlendW = 0.0f;
-				WeakGarmentSkel->GetUpdateClothSimulationData_AnyThread(SimMap, DummyL2W, ClothBlendW);
-				if (ClothBlendW > 1.0e-3f && SimMap.Num() > 0)
+				if (WeakGarmentSkel.IsValid() && GarmentAsSkelMesh != nullptr)
 				{
-					ReconstructMappedRenderClothFromLiveSim(GarmentMesh, RawGarmentSurf.ActiveLOD, SimMap, LiveGarmentPos);
+					TMap<int32, FClothSimulData> SimMap;
+					FMatrix DummyL2W = FMatrix::Identity;
+					float ClothBlendW = 0.0f;
+					WeakGarmentSkel->GetUpdateClothSimulationData_AnyThread(SimMap, DummyL2W, ClothBlendW);
+					if (ClothBlendW > 1.0e-3f && SimMap.Num() > 0)
+					{
+						ReconstructMappedRenderClothFromLiveSim(GarmentAsSkelMesh, RawGarmentSurf.ActiveLOD, SimMap, LiveGarmentPos);
+					}
+				}
+				else if (bGarmentIsChaosClothComp)
+				{
+					FActualGpuMeshReadbackData ChaosRead;
+					if (ExtractActualWorldGeometryForPrimitive(WeakGarmentSkinned.Get(), ChaosRead) &&
+						ChaosRead.WorldPositions.Num() == LiveGarmentPos.Num())
+					{
+						const FTransform GarmentW2L = WeakGarmentSkinned->GetComponentTransform().Inverse();
+						for (int32 gv = 0; gv < LiveGarmentPos.Num(); ++gv)
+						{
+							if (!ChaosRead.WorldPositions[gv].ContainsNaN())
+							{
+								LiveGarmentPos[gv] = FVector3f(GarmentW2L.TransformPosition(ChaosRead.WorldPositions[gv]));
+							}
+						}
+					}
 				}
 				double SumZ = 0.0;
 				int32 Cnt = 0;
@@ -2500,7 +2539,7 @@ namespace ADO_NS
 
 				if (!bReadCheckpointFromGpu)
 				{
-					if (USkeletalMeshComponent* GSkel = WeakGarmentSkel.Get(); IsValid(GSkel))
+					if (USkeletalMeshComponent* GSkel = WeakGarmentSkel.Get(); IsValid(GSkel) && GarmentAsSkelMesh != nullptr)
 					{
 						TMap<int32, FClothSimulData> SimMap;
 						FMatrix DummyL2W = FMatrix::Identity;
@@ -2508,9 +2547,25 @@ namespace ADO_NS
 						GSkel->GetUpdateClothSimulationData_AnyThread(SimMap, DummyL2W, ClothBlendW);
 						if (ClothBlendW > 1.0e-3f && SimMap.Num() > 0)
 						{
-							if (ReconstructMappedRenderClothFromLiveSim(GarmentMesh, RawGarmentSurf.ActiveLOD, SimMap, LiveGarmentPos))
+							if (ReconstructMappedRenderClothFromLiveSim(GarmentAsSkelMesh, RawGarmentSurf.ActiveLOD, SimMap, LiveGarmentPos))
 							{
 								Report.bSteppedLiveClothSimulation = true;
+							}
+						}
+					}
+					else if (bGarmentIsChaosClothComp && WeakGarmentSkinned.IsValid())
+					{
+						FActualGpuMeshReadbackData ChaosRead;
+						if (ExtractActualWorldGeometryForPrimitive(WeakGarmentSkinned.Get(), ChaosRead) &&
+							ChaosRead.WorldPositions.Num() == LiveGarmentPos.Num())
+						{
+							const FTransform GarmentW2L = WeakGarmentSkinned->GetComponentTransform().Inverse();
+							for (int32 gv = 0; gv < LiveGarmentPos.Num(); ++gv)
+							{
+								if (!ChaosRead.WorldPositions[gv].ContainsNaN())
+								{
+									LiveGarmentPos[gv] = FVector3f(GarmentW2L.TransformPosition(ChaosRead.WorldPositions[gv]));
+								}
 							}
 						}
 					}

@@ -1096,14 +1096,27 @@ namespace ADO_NS
 						Bounds += HelmB;
 					}
 				}
-				auto ComputeGroomCam = [](const FBox& InBounds, FVector& OutCamLoc, FRotator& OutCamRot, float& OutDist, float& OutFov)
+				FIntrinsicCharacterFrame GroomCamFrame;
+				if (const USkinnedMeshComponent* AttachSk = Cast<USkinnedMeshComponent>(GroomComponent->GetAttachParent()))
+				{
+					GroomCamFrame = DeriveIntrinsicCharacterFrame(AttachSk, /*bAllowRefPoseFallback=*/true);
+				}
+				else if (GroomComponent->GetOwner())
+				{
+					GroomCamFrame = DeriveActorLookdevFrame(GroomComponent->GetOwner());
+				}
+				const FVector GCamLeft = !GroomCamFrame.LeftAxis.IsNearlyZero() ? GroomCamFrame.LeftAxis : FVector::ForwardVector;
+				const FVector GCamFwd = !GroomCamFrame.FwdAxis.IsNearlyZero() ? GroomCamFrame.FwdAxis : FVector::RightVector;
+				const FVector GCamUp = !GroomCamFrame.UpAxis.IsNearlyZero() ? GroomCamFrame.UpAxis : FVector::UpVector;
+
+				auto ComputeGroomCam = [&](const FBox& InBounds, FVector& OutCamLoc, FRotator& OutCamRot, float& OutDist, float& OutFov)
 				{
 					const FVector C = InBounds.GetCenter();
 					const float S = FMath::Max(static_cast<float>(InBounds.GetSize().GetMax()), 22.0f);
 					OutFov = 32.0f;
 					OutDist = (S * 0.68f) / FMath::Max(FMath::Tan(FMath::DegreesToRadians(OutFov * 0.5f)), 0.1f);
-					OutCamLoc = C + FVector(OutDist * 0.45, OutDist * 0.92, S * 0.12);
-					OutCamRot = (C - OutCamLoc).Rotation();
+					OutCamLoc = C + GCamLeft * (OutDist * 0.45) + GCamFwd * (OutDist * 0.92) + GCamUp * (S * 0.12);
+					OutCamRot = FRotationMatrix::MakeFromXZ((C - OutCamLoc).GetSafeNormal(), GCamUp).Rotator();
 				};
 
 				FVector CamLoc = FVector::ZeroVector;
@@ -3654,22 +3667,22 @@ namespace ADO_NS
 						? ActiveCamDist
 						: ((SpanS * 0.72f) / FMath::Max(FMath::Tan(FMath::DegreesToRadians(PanelFov * 0.5f)), 0.1f));
 
-					FVector FwdAxis = GroomComponent->GetComponentTransform().TransformVector(FVector::ForwardVector);
-					FVector UpAxis = HeadUpAxis;
+					FIntrinsicCharacterFrame StripFrame;
+					bool bHasStripFrame = false;
 					if (PrimaryHeadParent)
 					{
-						FHumanoidSkeletonLandmarks StripLM;
-						ResolveHumanoidSkeletonLandmarks(PrimaryHeadParent, StripLM, /*bAllowRefPoseFallback=*/true);
-						if (StripLM.bHasClavicles)
-						{
-							const FVector LatL = (StripLM.ClavicleLLoc - StripLM.ClavicleRLoc).GetSafeNormal();
-							if (!LatL.IsNearlyZero())
-							{
-								const double Handed = (PrimaryHeadParent->GetComponentTransform().GetDeterminant() < 0.0) ? -1.0 : 1.0;
-								FwdAxis = (FVector::CrossProduct(UpAxis, LatL) * Handed).GetSafeNormal();
-							}
-						}
+						StripFrame = DeriveIntrinsicCharacterFrame(PrimaryHeadParent, /*bAllowRefPoseFallback=*/true);
+						bHasStripFrame = true;
 					}
+					else if (GroomComponent->GetOwner())
+					{
+						StripFrame = DeriveActorLookdevFrame(GroomComponent->GetOwner());
+						bHasStripFrame = true;
+					}
+					FVector UpAxis = (bHasStripFrame && !StripFrame.UpAxis.IsNearlyZero()) ? StripFrame.UpAxis : HeadUpAxis;
+					FVector FwdAxis = (bHasStripFrame && !StripFrame.FwdAxis.IsNearlyZero())
+						? StripFrame.FwdAxis
+						: GroomComponent->GetComponentTransform().TransformVector(FVector::RightVector);
 					FwdAxis -= UpAxis * FVector::DotProduct(FwdAxis, UpAxis);
 					if (!FwdAxis.Normalize()) FwdAxis = FVector(0.42, 0.91, 0.0).GetSafeNormal();
 					const FVector RightAxis = FVector::CrossProduct(UpAxis, FwdAxis).GetSafeNormal();
@@ -3701,19 +3714,32 @@ namespace ADO_NS
 					Canvas.Init(FColor(14, 16, 22, 255), CanvasW * CanvasH);
 
 					TArray<const FActualGpuMeshReadbackData*> SwMeshes;
-					if (HeadGeom) SwMeshes.Add(HeadGeom);
+					TArray<const FActualGpuMeshReadbackData*> PureTranslucentStripGeoms;
+					TArray<const FActualGpuMeshReadbackData*> MixedTranslucentStripGeoms;
+					if (HeadGeom)
+					{
+						SwMeshes.Add(HeadGeom);
+						if (PrimaryHeadParent && IsComponentPurelyTranslucentMaterial(PrimaryHeadParent) && HeadGeom->Indices.Num() >= 3)
+						{
+							PureTranslucentStripGeoms.Add(HeadGeom);
+						}
+					}
 					if (OptionalHeadgearComponent)
 					{
 						if (const FActualGpuMeshReadbackData* HG = Session.GetOrReadGeometry(OptionalHeadgearComponent))
 						{
 							SwMeshes.Add(HG);
+							if (DoesComponentUseAnyTranslucentMaterial(OptionalHeadgearComponent) && HG->Indices.Num() >= 3)
+							{
+								(IsComponentPurelyTranslucentMaterial(OptionalHeadgearComponent) ? PureTranslucentStripGeoms : MixedTranslucentStripGeoms).Add(HG);
+							}
 						}
 					}
 
 					for (int32 pv = 0; pv < 4; ++pv)
 					{
 						const FVector VCamLoc = FocusC + ViewDirs[pv] * PanelDist;
-						const FRotator VCamRot = (FocusC - VCamLoc).Rotation();
+						const FRotator VCamRot = FRotationMatrix::MakeFromXZ((FocusC - VCamLoc).GetSafeNormal(), UpAxis).Rotator();
 						const FRotationMatrix VBasis(VCamRot);
 						const FVector CamF = VBasis.GetScaledAxis(EAxis::X);
 						const FVector CamR = VBasis.GetScaledAxis(EAxis::Y);
@@ -3725,7 +3751,18 @@ namespace ADO_NS
 							Session.CaptureAovFrame(StripShowComps, VCamLoc, VCamRot, /*bOrtho=*/false, PanelFov, /*bBase=*/false, /*bHdr=*/true, PanelAov, /*bEnableHair=*/true) &&
 							PanelAov.HdrColorPixels.Num() == SafeRes * SafeRes;
 
-						if (!bHwPanel && SwMeshes.Num() > 0)
+						if (bHwPanel)
+						{
+							if (PureTranslucentStripGeoms.Num() > 0)
+							{
+								MergeSoftwareTranslucentIntoAovFrame(PanelAov, PureTranslucentStripGeoms, VCamLoc, VCamRot, /*bOrthographic=*/false, PanelFov, SafeRes, PanelDist * 3.0f, /*bPreserveExistingHdr=*/true, nullptr, 0.0f);
+							}
+							if (MixedTranslucentStripGeoms.Num() > 0)
+							{
+								MergeSoftwareTranslucentIntoAovFrame(PanelAov, MixedTranslucentStripGeoms, VCamLoc, VCamRot, /*bOrthographic=*/false, PanelFov, SafeRes, PanelDist * 3.0f, /*bPreserveExistingHdr=*/true, nullptr, 0.25f);
+							}
+						}
+						else if (!bHwPanel && SwMeshes.Num() > 0)
 						{
 							FCaptureSession::SoftwareRasterizeAovFrame(SwMeshes, VCamLoc, VCamRot, /*bOrtho=*/false, PanelFov, SafeRes, PanelAov);
 						}
@@ -3866,6 +3903,38 @@ namespace ADO_NS
 						Report.DiagnosticStripPngPath = FPaths::ConvertRelativePathToFull(OptionalDiagnosticStripPngPath);
 					}
 				}
+				for (int32 mi = 0; mi < DefectMarkers.Num() && Report.TopOffenders.Num() < 64; ++mi)
+				{
+					const FGroomDefectMarker& M = DefectMarkers[mi];
+					FOpticsVertexOffender Off;
+					Off.LocationCm = M.WorldPos;
+					if (M.Kind == 0u)
+					{
+						Off.IssueType = TEXT("GROOM_HEADGEAR_POKE_THROUGH");
+						Off.RegionName = TEXT("HeadgearDome");
+						Off.SeverityMm = Report.MaxHeadgearPokeThroughMm;
+					}
+					else if (M.Kind == 1u)
+					{
+						Off.IssueType = TEXT("GROOM_HEADGEAR_STRAP_PENETRATION");
+						Off.RegionName = TEXT("HeadgearStrap");
+						Off.SeverityMm = FMath::Max(Report.MaxHeadgearPokeThroughMm, 2.0f);
+					}
+					else if (M.Kind == 2u)
+					{
+						Off.IssueType = TEXT("GROOM_RIM_SHELF_KINK");
+						Off.RegionName = TEXT("HeadgearRim");
+						Off.SeverityMm = static_cast<float>(Report.RimShelfKinkStrandCount);
+					}
+					else
+					{
+						Off.IssueType = TEXT("GROOM_INTERIOR_SKULL_PENETRATION");
+						Off.RegionName = TEXT("SkullInterior");
+						Off.SeverityMm = Report.MaxInteriorSkullPenetrationMm;
+					}
+					Off.Detail = FString::Printf(TEXT("Groom defect marker (%s) at (%.1f, %.1f, %.1f) cm."), *Off.IssueType, M.WorldPos.X, M.WorldPos.Y, M.WorldPos.Z);
+					Report.TopOffenders.Add(MoveTemp(Off));
+				}
 			}
 			else
 			{
@@ -3909,6 +3978,65 @@ namespace ADO_NS
 						Report.DiagnosticStripPngPath = FPaths::ConvertRelativePathToFull(OptionalDiagnosticStripPngPath);
 					}
 				}
+			}
+
+			if (Report.ExplodedStrandSegmentCount > 0)
+			{
+				FOpticsVertexOffender Off;
+				Off.IssueType = TEXT("GROOM_EXPLODED_STRANDS");
+				Off.RegionName = TEXT("Strands");
+				Off.LocationCm = Report.GpuStrandsWorldBounds.IsValid ? Report.GpuStrandsWorldBounds.GetCenter() : GroomComponent->GetComponentLocation();
+				Off.SeverityMm = Report.MaxStrandStepLengthCm * 10.0f;
+				Off.Detail = FString::Printf(TEXT("%d exploded strand segments (max step %.2f cm)."), Report.ExplodedStrandSegmentCount, Report.MaxStrandStepLengthCm);
+				Report.TopOffenders.Add(MoveTemp(Off));
+			}
+			if (Report.DetachedScalpRootCount > 0)
+			{
+				FOpticsVertexOffender Off;
+				Off.IssueType = TEXT("GROOM_SCALP_ROOT_DETACHMENT");
+				Off.RegionName = TEXT("ScalpRoots");
+				Off.LocationCm = Report.GpuStrandsWorldBounds.IsValid ? Report.GpuStrandsWorldBounds.GetCenter() : GroomComponent->GetComponentLocation();
+				Off.SeverityMm = Report.MaxScalpRootDistanceMm;
+				Off.Detail = FString::Printf(TEXT("%d detached scalp roots (max %.2f mm)."), Report.DetachedScalpRootCount, Report.MaxScalpRootDistanceMm);
+				Report.TopOffenders.Add(MoveTemp(Off));
+			}
+			if (Report.CrossMeshBindingRefPoseOffsetMm > 15.0f)
+			{
+				FOpticsVertexOffender Off;
+				Off.IssueType = TEXT("GROOM_CROSS_MESH_BINDING_REFPOSE_OFFSET");
+				Off.RegionName = TEXT("Binding");
+				Off.LocationCm = GroomComponent->GetComponentLocation();
+				Off.SeverityMm = Report.CrossMeshBindingRefPoseOffsetMm;
+				Off.Detail = FString::Printf(TEXT("Source-to-target RefPose head offset=%.1f mm."), Report.CrossMeshBindingRefPoseOffsetMm);
+				Report.TopOffenders.Add(MoveTemp(Off));
+			}
+			FinalizeTopOpticsOffenders(Report.TopOffenders, 16);
+			{
+				const FString PrimaryCode = (Report.FailureCodes.Num() > 0) ? Report.FailureCodes[0] : TEXT("NONE");
+				const FOpticsJsonMetric Metrics[] = {
+					FOpticsJsonMetric::Str(TEXT("componentName"), GroomComponent->GetName()),
+					FOpticsJsonMetric::Bool(TEXT("readActualGpuStrandVram"), Report.bReadActualGpuStrandVram),
+					FOpticsJsonMetric::Number(TEXT("evaluatedGroupCount"), Report.EvaluatedGroupCount),
+					FOpticsJsonMetric::Number(TEXT("totalControlPoints"), Report.TotalGpuControlPointCount),
+					FOpticsJsonMetric::Number(TEXT("maxStrandStepLengthCm"), Report.MaxStrandStepLengthCm),
+					FOpticsJsonMetric::Number(TEXT("explodedStrandSegments"), Report.ExplodedStrandSegmentCount),
+					FOpticsJsonMetric::Number(TEXT("differentialHairPixels"), Report.DifferentialHairPixelCount),
+					FOpticsJsonMetric::Number(TEXT("headgearPokePoints"), Report.HeadgearExteriorPokeThroughPointCount),
+					FOpticsJsonMetric::Number(TEXT("maxHeadgearPokeMm"), Report.MaxHeadgearPokeThroughMm),
+					FOpticsJsonMetric::Number(TEXT("interiorSkullPenetratingPoints"), Report.InteriorSkullPenetratingPointCount),
+					FOpticsJsonMetric::Number(TEXT("maxInteriorSkullPenetrationMm"), Report.MaxInteriorSkullPenetrationMm),
+					FOpticsJsonMetric::Number(TEXT("detachedScalpRootCount"), Report.DetachedScalpRootCount),
+					FOpticsJsonMetric::Number(TEXT("crossMeshBindingRefPoseOffsetMm"), Report.CrossMeshBindingRefPoseOffsetMm),
+					FOpticsJsonMetric::Bool(TEXT("hairMaterialValid"), Report.bHairMaterialValid)
+				};
+				Report.SummaryJson = BuildOpticsSummaryJson(
+					TEXT("InspectGroomDataOptics"),
+					Report.bPassed,
+					PrimaryCode,
+					Report.FailureCodes,
+					Metrics,
+					Report.TopOffenders,
+					16);
 			}
 
 			Report.SummaryLog = FString::Printf(
