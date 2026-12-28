@@ -701,6 +701,18 @@ bool FAgentDataOpticsSharedCoreHardeningTest::RunTest(const FString& Parameters)
 		ADO_NS::SortComponentsBodyFaceFirst(GenComps);
 		TestEqual(TEXT("5a Generic CharacterMesh0 driver sorts strictly before follower"), GenComps[0], static_cast<UPrimitiveComponent*>(GenericBody));
 
+		// 3-layer dependency chain (OuterBelt -> InnerTunic -> Body): InnerTunic referenced by OuterBelt still sorts AFTER Body!
+		USkeletalMeshComponent* LayerBelt = NewObject<USkeletalMeshComponent>(GenActor, TEXT("OuterBelt_Garment"));
+		LayerBelt->SetSkeletalMesh(SkMesh.Get());
+		LayerBelt->SetupAttachment(GenericFollower);
+		LayerBelt->SetLeaderPoseComponent(GenericFollower);
+		LayerBelt->RegisterComponent();
+		TArray<UPrimitiveComponent*> ChainComps = { GenericFollower, LayerBelt, GenericBody };
+		ADO_NS::SortComponentsBodyFaceFirst(ChainComps);
+		TestEqual(TEXT("5a 3-layer chain Body sorts first"), ChainComps[0], static_cast<UPrimitiveComponent*>(GenericBody));
+		TestEqual(TEXT("5a 3-layer chain InnerTunic sorts second"), ChainComps[1], static_cast<UPrimitiveComponent*>(GenericFollower));
+		TestEqual(TEXT("5a 3-layer chain OuterBelt sorts third"), ChainComps[2], static_cast<UPrimitiveComponent*>(LayerBelt));
+
 		// 5b: SeamDiff LWC 64-bit welding & spatial hash at +500 km (+50,000,000 cm > INT32_MAX * 0.015 cm)
 		UMaterialInterface* NonFallbackMat = LoadObject<UMaterialInterface>(nullptr, TEXT("/Engine/BasicShapes/BasicShapeMaterial.BasicShapeMaterial"));
 		const FVector LwcOrigin(50000000.0, 50000000.0, 1000.0);

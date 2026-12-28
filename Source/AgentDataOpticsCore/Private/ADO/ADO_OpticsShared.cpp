@@ -4,7 +4,6 @@
 #include "ADO/ADO_OpticsShared.h"
 #include "ADO/ADO_RhiGuards.h"
 
-#include "Algo/StableSort.h"
 #include "Animation/AnimInstance.h"
 #include "AnimationRuntime.h"
 #include "ClothCollisionSource.h"
@@ -2077,58 +2076,26 @@ namespace ADO_NS
 
 	void SortComponentsBodyFaceFirst(TArray<UPrimitiveComponent*>& InOutComps)
 	{
-		if (InOutComps.Num() <= 1)
+		const int32 N = InOutComps.Num();
+		if (N <= 1)
 		{
 			return;
 		}
-		// Detect components explicitly acting as a pose/cloth/body driver for any other component in InOutComps
-		// so even generically named bodies (e.g. "CharacterMesh0") with an MLDeformer or translucent eye slot
-		// always dispatch GPU SkinCache VRAM strictly BEFORE any garment or follower reading from them!
-		TSet<const UPrimitiveComponent*> ReferencedBodyOrDrivers;
-		for (UPrimitiveComponent* Prim : InOutComps)
-		{
-			if (!IsValid(Prim)) continue;
-			if (const USkinnedMeshComponent* Sk = Cast<USkinnedMeshComponent>(Prim))
-			{
-				USkinnedMeshComponent* CurLeader = Sk->LeaderPoseComponent.Get();
-				for (int32 Hop = 0; Hop < 8 && IsValid(CurLeader); ++Hop)
-				{
-					if (CurLeader == Prim || ReferencedBodyOrDrivers.Contains(CurLeader)) break;
-					ReferencedBodyOrDrivers.Add(CurLeader);
-					CurLeader = CurLeader->LeaderPoseComponent.Get();
-				}
-				if (const USkeletalMeshComponent* Skel = Cast<USkeletalMeshComponent>(Sk))
-				{
-					for (const FClothCollisionSource& Src : Skel->GetClothCollisionSources())
-					{
-						if (USkeletalMeshComponent* SrcComp = Src.SourceComponent.Get(); IsValid(SrcComp) && SrcComp != Prim)
-						{
-							ReferencedBodyOrDrivers.Add(SrcComp);
-						}
-					}
-					if (USkeletalMeshComponent* AnimSrc = OpticsSharedInternal::FindDirectAnimBpSourceComp(Skel, Skel->GetWorld());
-						IsValid(AnimSrc) && AnimSrc != Prim)
-					{
-						ReferencedBodyOrDrivers.Add(AnimSrc);
-					}
-				}
-				if (USkinnedMeshComponent* CompBody = FindCompanionBodySkinnedComponent(Prim);
-					IsValid(CompBody) && CompBody != Prim)
-				{
-					ReferencedBodyOrDrivers.Add(CompBody);
-				}
-			}
-		}
 
-		auto ClassifyDispatchRank = [&ReferencedBodyOrDrivers](const UPrimitiveComponent* Prim) -> int32
+		// Compute base semantic priority (used to tie-break independent components with zero unmet dependencies):
+		//   0: Body / Face / Head / Torso / Skin skinned mesh (regardless of MLDeformer or translucent eye slots)
+		//   1: Other non-garment opaque skinned mesh
+		//   2: Non-garment skinned mesh with MeshDeformer / mixed translucent slots, or opaque non-skinned prop
+		//   3: Garments, UChaosClothComponent, Groom, or purely translucent overlays
+		//   4: Null / invalid entries
+		auto ComputeBaseRank = [](const UPrimitiveComponent* Prim) -> int32
 		{
-			if (!IsValid(Prim)) return 5;
-			if (IsChaosClothComponent(Prim)) return 4;
+			if (!IsValid(Prim)) return 4;
+			if (IsChaosClothComponent(Prim)) return 3;
 			const FString ClsLow = Prim->GetClass() ? Prim->GetClass()->GetName().ToLower() : FString();
-			if (ClsLow.Contains(TEXT("groom"))) return 4;
+			if (ClsLow.Contains(TEXT("groom"))) return 3;
 			if (const USkinnedMeshComponent* Sk = Cast<USkinnedMeshComponent>(Prim))
 			{
-				if (ReferencedBodyOrDrivers.Contains(Prim)) return 0;
 				const USkeletalMeshComponent* Skel = Cast<USkeletalMeshComponent>(Sk);
 				const bool bHasClothingAssets = (Skel && Skel->GetSkeletalMeshAsset() &&
 					Skel->GetSkeletalMeshAsset()->GetMeshClothingAssets().Num() > 0);
@@ -2148,22 +2115,130 @@ namespace ADO_NS
 					Low.Contains(TEXT("armor")) || Low.Contains(TEXT("belt")) ||
 					Low.Contains(TEXT("robe")) || Low.Contains(TEXT("bodice")) ||
 					Low.Contains(TEXT("sleeve")) || Low.Contains(TEXT("hood"));
-				if (bLooksLikeGarment || IsComponentPurelyTranslucentMaterial(Prim)) return 4;
+				if (bLooksLikeGarment || IsComponentPurelyTranslucentMaterial(Prim)) return 3;
 				const bool bLooksLikeBodyOrFace =
 					HasAlphaToken(Low, TEXT("body")) || HasAlphaToken(Low, TEXT("face")) ||
 					HasAlphaToken(Low, TEXT("head")) || HasAlphaToken(Low, TEXT("torso")) ||
 					HasAlphaToken(Low, TEXT("skin"));
-				if (bLooksLikeBodyOrFace) return 1;
-				if (Sk->HasMeshDeformer() || DoesComponentUseAnyTranslucentMaterial(Prim)) return 3;
-				return 2;
+				if (bLooksLikeBodyOrFace) return 0;
+				if (Sk->HasMeshDeformer() || DoesComponentUseAnyTranslucentMaterial(Prim)) return 2;
+				return 1;
 			}
-			if (DoesComponentUseAnyTranslucentMaterial(Prim)) return 4;
-			return 3;
+			if (DoesComponentUseAnyTranslucentMaterial(Prim)) return 3;
+			return 2;
 		};
-		Algo::StableSort(InOutComps, [&](const UPrimitiveComponent* A, const UPrimitiveComponent* B)
+
+		TArray<int32> BaseRanks;
+		BaseRanks.SetNumUninitialized(N);
+		TMap<const UPrimitiveComponent*, TArray<int32, TInlineAllocator<1>>> CompToIndices;
+		CompToIndices.Reserve(N);
+		for (int32 i = 0; i < N; ++i)
 		{
-			return ClassifyDispatchRank(A) < ClassifyDispatchRank(B);
-		});
+			BaseRanks[i] = ComputeBaseRank(InOutComps[i]);
+			if (IsValid(InOutComps[i]))
+			{
+				CompToIndices.FindOrAdd(InOutComps[i]).Add(i);
+			}
+		}
+
+		// Build directed dependency graph: DriverIdx -> DependentIdx whenever Dependent references Driver
+		// via LeaderPoseComponent, GetClothCollisionSources(), AnimBP CopyPoseFromMesh/IKRetarget, or
+		// FindCompanionBodySkinnedComponent. Topological sort guarantees every driver/body (and multi-layer
+		// inner garment like Body -> InnerTunic -> Belt) dispatches strictly BEFORE its dependents!
+		TArray<TArray<int32, TInlineAllocator<4>>> Dependents;
+		Dependents.SetNum(N);
+		TArray<int32> InDegree;
+		InDegree.Init(0, N);
+
+		auto AddDriverEdge = [&](const UPrimitiveComponent* DriverPrim, int32 DepIdx)
+		{
+			if (!IsValid(DriverPrim) || DriverPrim == InOutComps[DepIdx]) return;
+			if (const auto* DriverIndices = CompToIndices.Find(DriverPrim))
+			{
+				for (int32 DrvIdx : *DriverIndices)
+				{
+					if (DrvIdx != DepIdx && !Dependents[DrvIdx].Contains(DepIdx))
+					{
+						Dependents[DrvIdx].Add(DepIdx);
+						++InDegree[DepIdx];
+					}
+				}
+			}
+		};
+
+		for (int32 i = 0; i < N; ++i)
+		{
+			UPrimitiveComponent* Prim = InOutComps[i];
+			if (!IsValid(Prim)) continue;
+			if (const USkinnedMeshComponent* Sk = Cast<USkinnedMeshComponent>(Prim))
+			{
+				USkinnedMeshComponent* CurLeader = Sk->LeaderPoseComponent.Get();
+				TSet<const USkinnedMeshComponent*> SeenLeaders;
+				SeenLeaders.Add(Sk);
+				for (int32 Hop = 0; Hop < 8 && IsValid(CurLeader); ++Hop)
+				{
+					if (SeenLeaders.Contains(CurLeader)) break;
+					SeenLeaders.Add(CurLeader);
+					if (CompToIndices.Contains(CurLeader))
+					{
+						AddDriverEdge(CurLeader, i);
+						break; // Direct in-list leader suffices; transitive edges follow from CurLeader's own entry.
+					}
+					CurLeader = CurLeader->LeaderPoseComponent.Get();
+				}
+				if (const USkeletalMeshComponent* Skel = Cast<USkeletalMeshComponent>(Sk))
+				{
+					for (const FClothCollisionSource& Src : Skel->GetClothCollisionSources())
+					{
+						AddDriverEdge(Src.SourceComponent.Get(), i);
+					}
+					AddDriverEdge(OpticsSharedInternal::FindDirectAnimBpSourceComp(Skel, Skel->GetWorld()), i);
+				}
+				AddDriverEdge(FindCompanionBodySkinnedComponent(Prim), i);
+			}
+		}
+
+		// Deterministic priority-queue Kahn's topological sort breaking ties stably by (BaseRank, OriginalIndex).
+		TArray<bool> Emitted;
+		Emitted.Init(false, N);
+		TArray<UPrimitiveComponent*> Sorted;
+		Sorted.Reserve(N);
+
+		for (int32 Step = 0; Step < N; ++Step)
+		{
+			int32 BestIdx = INDEX_NONE;
+			for (int32 i = 0; i < N; ++i)
+			{
+				if (Emitted[i] || InDegree[i] != 0) continue;
+				if (BestIdx == INDEX_NONE || BaseRanks[i] < BaseRanks[BestIdx])
+				{
+					BestIdx = i;
+				}
+			}
+			if (BestIdx == INDEX_NONE)
+			{
+				// Cycle fallback: pick lowest (BaseRank, OriginalIndex) among remaining nodes.
+				for (int32 i = 0; i < N; ++i)
+				{
+					if (Emitted[i]) continue;
+					if (BestIdx == INDEX_NONE || BaseRanks[i] < BaseRanks[BestIdx])
+					{
+						BestIdx = i;
+					}
+				}
+			}
+			Emitted[BestIdx] = true;
+			Sorted.Add(InOutComps[BestIdx]);
+			for (int32 DepIdx : Dependents[BestIdx])
+			{
+				if (!Emitted[DepIdx] && InDegree[DepIdx] > 0)
+				{
+					--InDegree[DepIdx];
+				}
+			}
+		}
+
+		InOutComps = MoveTemp(Sorted);
 	}
 
 	void ResetClothSimulationAfterPoseRestore(
