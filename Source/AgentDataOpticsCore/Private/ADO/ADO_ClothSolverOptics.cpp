@@ -1303,6 +1303,7 @@ namespace ADO_NS
 			TWeakObjectPtr<USkeletalMeshComponent> WeakDriver(AnimDriver);
 			TWeakObjectPtr<USkeletalMeshComponent> WeakPoseTarget(PoseTargetComp);
 			TWeakObjectPtr<USkeletalMeshComponent> WeakCloth(ClothComp);
+			TWeakObjectPtr<USkeletalMeshComponent> WeakExplicitDriver(Config.OptionalAnimationDriverComponent);
 			TWeakObjectPtr<UPhysicsAsset> WeakTempPA(TempAddedPA);
 			TWeakObjectPtr<UWorld> WeakWorld(ClothComp->GetWorld());
 
@@ -1606,14 +1607,32 @@ namespace ADO_NS
 				}
 				USkeletalMeshComponent* PostDrv = WeakDriver.Get();
 				USkeletalMeshComponent* PostPose = WeakPoseTarget.Get();
+				USkeletalMeshComponent* ExplicitDrv = WeakExplicitDriver.Get();
+				const bool bExplicitDriverMatch = (PostDrv != nullptr && IsValid(ExplicitDrv) &&
+					(ExplicitDrv == PostDrv || ResolveExternalAnimationDriverComponent(ExplicitDrv, nullptr) == PostDrv));
+				auto CanCompRetarget = [](const USkeletalMeshComponent* Comp) -> bool
+				{
+					if (!IsValid(Comp)) return false;
+					const USkeletalMeshComponent* EvalComp = Comp;
+					if (const USkeletalMeshComponent* Leader = Cast<USkeletalMeshComponent>(Comp->LeaderPoseComponent.Get()); IsValid(Leader))
+					{
+						EvalComp = Leader;
+					}
+					return (EvalComp->GetAnimationMode() == EAnimationMode::AnimationBlueprint && EvalComp->GetAnimInstance() != nullptr) ||
+						EvalComp->GetPostProcessInstance() != nullptr;
+				};
+				const bool bClothCanRetarget = CanCompRetarget(C);
+				const bool bPoseCanRetarget = CanCompRetarget(PostPose);
 				const bool bClothLinkedToDriver = (PostDrv != nullptr) &&
 					((C == PostDrv) ||
 					 (C->LeaderPoseComponent.Get() == PostDrv) ||
-					 (ResolveExternalAnimationDriverComponent(C, nullptr) == PostDrv));
+					 (ResolveExternalAnimationDriverComponent(C, nullptr) == PostDrv) ||
+					 (bExplicitDriverMatch && bClothCanRetarget));
 				const bool bPoseTargetLinkedToDriver = (PostDrv != nullptr && PostPose != nullptr && PostPose != C) &&
 					((PostPose == PostDrv) ||
 					 (PostPose->LeaderPoseComponent.Get() == PostDrv) ||
-					 (ResolveExternalAnimationDriverComponent(PostPose, nullptr) == PostDrv));
+					 (ResolveExternalAnimationDriverComponent(PostPose, nullptr) == PostDrv) ||
+					 (bExplicitDriverMatch && bPoseCanRetarget));
 				const bool bTargetHasVerifiedLink = bClothLinkedToDriver || bPoseTargetLinkedToDriver;
 				const bool bLinkedMovedDuringWalk =
 					(bClothLinkedToDriver && bClothMovedDuringWalk) ||
@@ -1623,7 +1642,7 @@ namespace ADO_NS
 					!(bClothLinkedToDriver && bClothChangedFromPreStep) &&
 					!(bPoseTargetLinkedToDriver && bPoseChangedFromPreStep) &&
 					((bPoseTargetLinkedToDriver && PrePoseCS.Num() > 0) ||
-					 (!bPoseTargetLinkedToDriver && bClothLinkedToDriver && PreClothCS.Num() > 0));
+					 (bClothLinkedToDriver && PreClothCS.Num() > 0));
 				const bool bLiveRetargetVerified = !bCrossSkelNeedsLiveRetargetPose ||
 					(bTargetHasVerifiedLink &&
 						(bDriverMovedDuringWalk ? bLinkedMovedDuringWalk : !bLinkedPreSnapshotStale));
