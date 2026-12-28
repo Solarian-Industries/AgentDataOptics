@@ -2933,6 +2933,8 @@ namespace ADO_NS
 			const int32 PrevBodyForcedLod = BodySkel->GetForcedLOD();
 			const int32 PrevClothForcedLod = ClothSkel->GetForcedLOD();
 			const bool bPrevBodyEnableAnim = (BodySkel->bEnableAnimation != 0);
+			const bool bPrevBodyEnableUro = (BodySkel->bEnableUpdateRateOptimizations != 0);
+			const EVisibilityBasedAnimTickOption PrevBodyVisTick = BodySkel->VisibilityBasedAnimTickOption;
 			const bool bPrevBodySuppress = (BodySkel->bSuppressNotifyEventDispatch != 0);
 			const bool bPrevBodyAnimInEditor = GetSkelUpdateAnimationInEditor(BodySkel);
 			const bool bPrevClothAnimInEditor = GetSkelUpdateAnimationInEditor(ClothSkel);
@@ -3029,6 +3031,8 @@ namespace ADO_NS
 				if (USkeletalMeshComponent* BFinal = WeakBody.Get(); IsValid(BFinal))
 				{
 					BFinal->bEnableAnimation = bPrevBodyEnableAnim;
+					BFinal->bEnableUpdateRateOptimizations = bPrevBodyEnableUro;
+					BFinal->VisibilityBasedAnimTickOption = PrevBodyVisTick;
 					BFinal->bSuppressNotifyEventDispatch = bPrevBodySuppress;
 					SetSkelUpdateAnimationInEditor(BFinal, bPrevBodyAnimInEditor);
 				}
@@ -3059,6 +3063,9 @@ namespace ADO_NS
 			if (Config.bTickPostProcessAnimDuringTransient && BodySkel->GetPostProcessInstance() != nullptr)
 			{
 				BodySkel->bEnableAnimation = true;
+				BodySkel->bEnableUpdateRateOptimizations = false;
+				// UE 5.9 AnimInstance.cpp:786-825 early-outs UpdateAnimation when OnlyTickMontagesWhenNotRendered && !bRecentlyRendered!
+				BodySkel->VisibilityBasedAnimTickOption = EVisibilityBasedAnimTickOption::AlwaysTickPoseAndRefreshBones;
 			}
 			BodySkel->SetForcedLOD(TargetBody.ActiveLOD + 1);
 			BodySkel->UpdateLODStatus();
@@ -3103,23 +3110,51 @@ namespace ADO_NS
 				return bCopiedAny;
 			};
 
-			// Step Body PostProcessAnimInstance + sibling sim helper components while locking OptionalTargetMorphName
-			// so dynamic morph-driven breast/body colliders stay synchronized during live transient stepping.
+			// Step ONLY Body's PostProcessAnimInstance + sibling sim helper components while locking OptionalTargetMorphName
+			// (without advancing the main AnimScriptInstance pose mid-transient!).
+			// Verified against UE 5.9 SkeletalMeshComponent.cpp:1707-1725, 1782-1785, 2968-2984, 5194-5268.
 			auto StepBodyPostProcessAndHelpers = [&](float LockedMorphWeight)
 			{
 				USkeletalMeshComponent* B = WeakBody.Get();
 				if (!IsValid(B) || !Config.bTickPostProcessAnimDuringTransient) return;
-				if (B->GetPostProcessInstance() != nullptr)
+				USkeletalMesh* BodyMeshAsset = B->GetSkeletalMeshAsset();
+				bool bBodyMeshCompiling = false;
+#if WITH_EDITOR
+				bBodyMeshCompiling = (BodyMeshAsset != nullptr && BodyMeshAsset->IsCompiling());
+#endif
+				if (BodyMeshAsset != nullptr && !bBodyMeshCompiling && B->ShouldUpdatePostProcessInstance())
 				{
-					B->TickAnimation(SubDt, false);
+					if (!Config.OptionalTargetMorphName.IsNone())
+					{
+						B->SetMorphTarget(Config.OptionalTargetMorphName, LockedMorphWeight, false);
+					}
+					RefreshComponentMorphCurvesWithoutAnimEval(B, /*bAlsoRefreshLeaderFollowers=*/false, /*bFlushEndOfFrame=*/false);
+					if (!WeakBody.IsValid()) return;
+					if (!B->bRequiredBonesUpToDate)
+					{
+						B->RecalcRequiredBones(B->GetPredictedLODLevel());
+						if (!WeakBody.IsValid()) return;
+					}
+					// If AnimScriptInstance has never been updated yet, RefreshBoneTransforms() would call TickAnimation(0, false);
+					// prime it once with dt=0 BEFORE stepping PostProcessAnimInstance by SubDt.
+					if (UAnimInstance* MainInst = B->GetAnimInstance();
+						IsValid(MainInst) && !MainInst->NeedsUpdate() && !MainInst->GetUpdateCounter().HasEverBeenUpdated())
+					{
+						B->TickAnimation(0.0f, /*bNeedsValidRootMotion=*/false);
+						if (!WeakBody.IsValid()) return;
+					}
+					if (UAnimInstance* PostProc = B->GetPostProcessInstance(); IsValid(PostProc) && B->ShouldUpdatePostProcessInstance())
+					{
+						PostProc->UpdateAnimation(SubDt, /*bNeedsValidRootMotion=*/false);
+						if (!WeakBody.IsValid()) return;
+					}
+					B->RefreshBoneTransforms(nullptr);
 					if (!WeakBody.IsValid()) return;
 					if (!Config.OptionalTargetMorphName.IsNone())
 					{
 						B->SetMorphTarget(Config.OptionalTargetMorphName, LockedMorphWeight, false);
 					}
 					RefreshComponentMorphCurvesWithoutAnimEval(B, /*bAlsoRefreshLeaderFollowers=*/true, /*bFlushEndOfFrame=*/false);
-					if (!WeakBody.IsValid()) return;
-					B->RefreshBoneTransforms(nullptr);
 					if (!WeakBody.IsValid()) return;
 					B->UpdateComponentToWorld();
 					B->FinalizeBoneTransform();

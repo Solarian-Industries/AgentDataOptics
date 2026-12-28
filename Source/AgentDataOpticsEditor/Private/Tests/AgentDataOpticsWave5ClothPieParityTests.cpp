@@ -339,6 +339,15 @@ bool FAgentDataOpticsWave5ClothPieParityTest::RunTest(const FString& Parameters)
 		TestEqual(TEXT("1c PrimaryJitterSource == CpuClothSolver"),
 			CpuAttrRep.PrimaryJitterSource, FString(TEXT("CpuClothSolver")));
 
+		// 1c2: Missing CPU baseline -> CLOTH_UNATTRIBUTED_TEMPORAL_JITTER + PrimaryJitterSource == Unknown (never misblames CPU solver!)
+		const ADO_NS::FClothTemporalJitterReport UnattrRep = ADO_NS::EvaluateClothTemporalJitterFromFrames(
+			GpuJitterFrames, &SmoothNormals, nullptr, &RigidRefXfs, &BustMask, PureCfg);
+		TestFalse(TEXT("1c2 Missing CPU baseline fails"), UnattrRep.bPassed);
+		TestEqual(TEXT("1c2 FailureCode == CLOTH_UNATTRIBUTED_TEMPORAL_JITTER"),
+			UnattrRep.FailureCode, FString(TEXT("CLOTH_UNATTRIBUTED_TEMPORAL_JITTER")));
+		TestEqual(TEXT("1c2 PrimaryJitterSource == Unknown"),
+			UnattrRep.PrimaryJitterSource, FString(TEXT("Unknown")));
+
 		// 1d: Smooth positions with alternating +/-14 deg normal flicker (28 deg vs midpoint!) -> CLOTH_SHADING_NORMAL_FLICKER_JITTER
 		TArray<TArray<FVector>> FlickerNormals = SmoothNormals;
 		for (int32 f = 0; f < NumFrames; ++f)

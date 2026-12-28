@@ -77,6 +77,7 @@ namespace ADO_NS
 		 * JITTER_UNREADABLE_GEOMETRY,
 		 * CLOTH_GPU_DEFORMER_TEMPORAL_JITTER,
 		 * CLOTH_CPU_SOLVER_TEMPORAL_JITTER,
+		 * CLOTH_UNATTRIBUTED_TEMPORAL_JITTER,
 		 * CLOTH_SHADING_NORMAL_FLICKER_JITTER.
 		 */
 		FString FailureCode = TEXT("NONE");
@@ -104,7 +105,7 @@ namespace ADO_NS
 		float PostDeformerBustPeakSnapMm = 0.0f;
 		float GpuDeformerAddedJitterMm = 0.0f;
 
-		/** Attribution label: None, GpuDeformer, CpuClothSolver, BothCpuAndGpu, or ShadingNormals. */
+		/** Attribution label: None, GpuDeformer, CpuClothSolver, BothCpuAndGpu, ShadingNormals, or Unknown (when pre-deformer CPU baseline was unavailable). */
 		FString PrimaryJitterSource = TEXT("None");
 
 		/** Frame-to-frame shading normal angular jitter in the bust/chest ROI (deg). */

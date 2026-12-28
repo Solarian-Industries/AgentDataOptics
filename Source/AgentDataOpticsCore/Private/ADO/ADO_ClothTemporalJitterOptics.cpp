@@ -23,6 +23,7 @@
 #include "Engine/SkinnedAsset.h"
 #include "Engine/World.h"
 #include "HAL/FileManager.h"
+#include "HAL/IConsoleManager.h"
 #include "Misc/App.h"
 #include "Misc/Paths.h"
 #include "Misc/ScopeExit.h"
@@ -612,7 +613,7 @@ namespace ADO_NS
 			if (!bHasPreCpu)
 			{
 				Report.PrimaryJitterSource = TEXT("Unknown");
-				Report.FailureCodes.AddUnique(TEXT("CLOTH_CPU_SOLVER_TEMPORAL_JITTER"));
+				Report.FailureCodes.AddUnique(TEXT("CLOTH_UNATTRIBUTED_TEMPORAL_JITTER"));
 			}
 			else
 			{
@@ -766,11 +767,32 @@ namespace ADO_NS
 			!(GarmentSkel->GetAnimationMode() == EAnimationMode::AnimationBlueprint && GarmentSkel->GetAnimInstance() != nullptr);
 
 		// Snapshot animation, ForcedLOD & UChaosClothComponent SimulateInEditor states so everything restores cleanly!
+		const IConsoleVariable* GlobalForceLodVar = IConsoleManager::Get().FindConsoleVariable(TEXT("r.SkeletalMeshForceLOD"));
+		const bool bGlobalForceLodActive = (GlobalForceLodVar != nullptr && GlobalForceLodVar->GetInt() >= 0);
 		const int32 PrevBodyForcedLod = BodySkinned->GetForcedLOD();
 		const int32 PrevGarmForcedLod = GarmentSkinned->GetForcedLOD();
 		const int32 TargetForcedLod = FMath::Max(0, Config.ActiveLOD) + 1;
-		BodySkinned->SetForcedLOD(TargetForcedLod);
-		if (GarmentSkinned != BodySkinned) GarmentSkinned->SetForcedLOD(TargetForcedLod);
+		if (!bGlobalForceLodActive)
+		{
+			BodySkinned->SetForcedLOD(TargetForcedLod);
+			if (GarmentSkinned != BodySkinned) GarmentSkinned->SetForcedLOD(TargetForcedLod);
+		}
+		// Sync PredictedLODLevel immediately so SendRenderDynamicData_Concurrent (GPU SkinCache) and
+		// ExtractActualWorldGeometryForPrimitive (CPU baseline) evaluate the exact same LOD (SkinnedMeshComponent.cpp:1577-1595).
+		if (USkinnedMeshComponent* BodyLeader = Cast<USkinnedMeshComponent>(BodySkinned->LeaderPoseComponent.Get()); IsValid(BodyLeader))
+		{
+			BodyLeader->UpdateLODStatus();
+		}
+		BodySkinned->UpdateLODStatus();
+		if (GarmentSkinned != BodySkinned)
+		{
+			if (USkinnedMeshComponent* ThirdLeader = Cast<USkinnedMeshComponent>(GarmentSkinned->LeaderPoseComponent.Get());
+				IsValid(ThirdLeader) && ThirdLeader != BodySkinned)
+			{
+				ThirdLeader->UpdateLODStatus();
+			}
+			GarmentSkinned->UpdateLODStatus();
+		}
 
 		bool bChangedChaosSimInEditor = false;
 		if (!LiveWorld->IsGameWorld() && IsChaosClothComponent(GarmentSkinned))
@@ -889,8 +911,30 @@ namespace ADO_NS
 				if (bHasAnim) RestoreAnimSnap(WeakBodySkel.Get(), PrevBodySnap);
 				if (bScrubGarmentDirect) RestoreAnimSnap(WeakGarmSkel.Get(), PrevGarmSnap);
 			}
-			if (USkinnedMeshComponent* BSk = WeakBodySkinned.Get(); IsValid(BSk)) BSk->SetForcedLOD(PrevBodyForcedLod);
-			if (USkinnedMeshComponent* GSk = WeakGarmSkinned.Get(); IsValid(GSk) && GSk != WeakBodySkinned.Get()) GSk->SetForcedLOD(PrevGarmForcedLod);
+			USkinnedMeshComponent* BSk = WeakBodySkinned.Get();
+			USkinnedMeshComponent* GSk = WeakGarmSkinned.Get();
+			if (!bGlobalForceLodActive)
+			{
+				if (IsValid(BSk)) BSk->SetForcedLOD(PrevBodyForcedLod);
+				if (IsValid(GSk) && GSk != BSk) GSk->SetForcedLOD(PrevGarmForcedLod);
+			}
+			if (IsValid(BSk))
+			{
+				if (USkinnedMeshComponent* BodyLeader = Cast<USkinnedMeshComponent>(BSk->LeaderPoseComponent.Get()); IsValid(BodyLeader))
+				{
+					BodyLeader->UpdateLODStatus();
+				}
+				BSk->UpdateLODStatus();
+			}
+			if (IsValid(GSk) && GSk != BSk)
+			{
+				if (USkinnedMeshComponent* ThirdLeader = Cast<USkinnedMeshComponent>(GSk->LeaderPoseComponent.Get());
+					IsValid(ThirdLeader) && ThirdLeader != BSk)
+				{
+					ThirdLeader->UpdateLODStatus();
+				}
+				GSk->UpdateLODStatus();
+			}
 			if (UWorld* W = WeakWorld.Get(); IsValid(W))
 			{
 				W->SendAllEndOfFrameUpdates();
@@ -1043,6 +1087,10 @@ namespace ADO_NS
 		FIntrinsicCharacterFrame CharFrame = DeriveIntrinsicCharacterFrame(BodySkinned, true);
 		TBitArray<> BustRoiMask;
 		bool bBuiltBustMask = false;
+		int32 ExpectedActiveLod = INDEX_NONE;
+		bool bExpectedRenderOrder = false;
+		bool bExpectedGpuVram = false;
+		bool bPendingLoopWrap = false;
 		float CurAnimT = 0.0f;
 		double ElapsedCaptureSec = 0.0;
 
@@ -1074,7 +1122,24 @@ namespace ADO_NS
 				W->SendAllEndOfFrameUpdates();
 			}
 
-			// 1. Pre-deformer CPU geometry (includes live Chaos Cloth without GPU MeshDeformer / SceneViewExtension)
+			// 0. Prepare SkinCache / follower / morph state ONCE BEFORE both CPU and GPU captures so
+			// EnsureComponentSkinCacheReady cannot mutate garment transforms between CpuG and GarmGpu!
+			{
+				TArray<UPrimitiveComponent*> PrepComps;
+				PrepComps.Add(WeakBodySkinned.Get());
+				if (WeakFace.IsValid() && WeakFace.Get() != WeakBodySkinned.Get() && WeakFace.Get() != WeakGarmSkinned.Get())
+				{
+					PrepComps.Add(WeakFace.Get());
+				}
+				if (WeakGarmSkinned.Get() != WeakBodySkinned.Get())
+				{
+					PrepComps.Add(WeakGarmSkinned.Get());
+				}
+				Session.PrepareFrameForComponents(PrepComps);
+			}
+			if (!WeakBodySkinned.IsValid() || !WeakGarmSkinned.IsValid()) break;
+
+			// 1. Pre-deformer CPU geometry at the exact prepared state (includes live Chaos Cloth without GPU MeshDeformer / SceneViewExtension)
 			FActualGpuMeshReadbackData CpuG;
 			const bool bGotCpu = WeakGarmSkinned.IsValid() &&
 				ExtractActualWorldGeometryForPrimitive(WeakGarmSkinned.Get(), CpuG) && CpuG.WorldPositions.Num() > 0;
@@ -1082,7 +1147,7 @@ namespace ADO_NS
 			// 2. Post-deformer live GPU FGPUSkinCache VRAM (Body + Face strictly BEFORE Garment!)
 			const FActualGpuMeshReadbackData* BodyGpu = nullptr;
 			const FActualGpuMeshReadbackData* GarmGpu = nullptr;
-			const bool bGotGpu = DispatchAndReadBodyBeforeGarmentGpuGeometry(
+			const bool bGotGpuRead = DispatchAndReadBodyBeforeGarmentGpuGeometry(
 				Session,
 				WeakBodySkinned.Get(),
 				WeakGarmSkinned.Get(),
@@ -1090,19 +1155,49 @@ namespace ADO_NS
 				BodyGpu,
 				GarmGpu,
 				nullptr,
-				/*bPrepareSession=*/true) && GarmGpu != nullptr && GarmGpu->WorldPositions.Num() > 0;
+				/*bPrepareSession=*/false) && GarmGpu != nullptr && GarmGpu->WorldPositions.Num() > 0;
+			// On Hardware RHI, require genuine post-deformer GPU VRAM for bGotGpu so a silent software fallback
+			// cannot masquerade as post-deformer GPU output or mix vertex layouts mid-sequence.
+			const bool bGotGpu = bGotGpuRead && (!bHardwareRhi || GarmGpu->bReadFromGpuVram);
 
 			if (!WeakBodySkinned.IsValid() || !WeakGarmSkinned.IsValid()) break;
-			if (!bGotGpu && !bGotCpu) continue;
-			const FActualGpuMeshReadbackData& ActiveG = bGotGpu ? *GarmGpu : CpuG;
-			if (bGotGpu && GarmGpu->bReadFromGpuVram)
+
+			// If cold frame 0 (or 0..1) on Hardware RHI fell back to CPU before GPU SkinCache warmed up,
+			// reset the < 3-frame CPU prefix as soon as genuine GPU VRAM arrives (provided >= 3 frames remain)!
+			if (bHardwareRhi && bBuiltBustMask && !bExpectedGpuVram && bGotGpu && GarmGpu->bReadFromGpuVram &&
+				RenderedFrames.Num() < 3 && (NumFrames - f) >= 3)
 			{
-				Report.bReadPostDeformerGpuVram = true;
+				RenderedFrames.Reset();
+				RenderedNormals.Reset();
+				CpuFrames.Reset();
+				RefTransforms.Reset();
+				FrameTimesSec.Reset();
+				SkipDiscontinuityFrames.Reset();
+				ValidSectionMask.Empty();
+				BustRoiMask.Empty();
+				bBuiltBustMask = false;
+				ExpectedActiveLod = INDEX_NONE;
+				bExpectedRenderOrder = false;
+				bExpectedGpuVram = false;
+				bPendingLoopWrap = false;
 			}
+
+			// Once >= 3 CPU-fallback frames are latched on Hardware RHI, stay on CpuG instead of choosing
+			// GarmGpu only to reject it at the source-kind consistency gate.
+			const bool bUseGpuForFrame = bGotGpu && (!bHardwareRhi || !bBuiltBustMask || bExpectedGpuVram);
+			if (!bUseGpuForFrame && !bGotCpu)
+			{
+				bPendingLoopWrap |= bWrappedLoop;
+				continue;
+			}
+			const FActualGpuMeshReadbackData& ActiveG = bUseGpuForFrame ? *GarmGpu : CpuG;
 
 			// Build anterior bust/chest ROI mask & ValidSectionVertexMask on first captured frame
 			if (!bBuiltBustMask)
 			{
+				ExpectedActiveLod = ActiveG.ActiveLOD;
+				bExpectedRenderOrder = ActiveG.bVerticesInRenderOrder;
+				bExpectedGpuVram = ActiveG.bReadFromGpuVram;
 				if (ActiveG.ValidSectionVertexMask.Num() == ActiveG.WorldPositions.Num())
 				{
 					ValidSectionMask.Init(false, ActiveG.ValidSectionVertexMask.Num());
@@ -1162,9 +1257,20 @@ namespace ADO_NS
 				bBuiltBustMask = true;
 			}
 
-			if (RenderedFrames.Num() > 0 && ActiveG.WorldPositions.Num() != RenderedFrames[0].Num())
+			// Enforce strict LOD, render-order, source-kind, and vertex-count consistency across consecutive frames
+			if (RenderedFrames.Num() > 0 &&
+				(ActiveG.WorldPositions.Num() != RenderedFrames[0].Num() ||
+				 ActiveG.ActiveLOD != ExpectedActiveLod ||
+				 ActiveG.bVerticesInRenderOrder != bExpectedRenderOrder ||
+				 ActiveG.bReadFromGpuVram != bExpectedGpuVram))
 			{
+				bPendingLoopWrap |= bWrappedLoop;
 				continue;
+			}
+
+			if (ActiveG.bReadFromGpuVram)
+			{
+				Report.bReadPostDeformerGpuVram = true;
 			}
 
 			FTransform FrameRefXf = WeakGarmSkinned->GetComponentTransform();
@@ -1177,17 +1283,25 @@ namespace ADO_NS
 				}
 			}
 
+			const bool bCommitLoopWrap = (bWrappedLoop || bPendingLoopWrap);
+			bPendingLoopWrap = false;
+
 			RenderedFrames.Add(ActiveG.WorldPositions);
 			RenderedNormals.Add(ActiveG.WorldNormals);
-			if (bGotCpu && CpuG.WorldPositions.Num() == ActiveG.WorldPositions.Num())
+			// Only pair pre-deformer CPU baseline when LOD, vertex-order, and vertex count match ActiveG identically!
+			if (bGotCpu &&
+				CpuG.ActiveLOD == ActiveG.ActiveLOD &&
+				CpuG.bVerticesInRenderOrder == ActiveG.bVerticesInRenderOrder &&
+				CpuG.WorldPositions.Num() == ActiveG.WorldPositions.Num())
 			{
 				CpuFrames.Add(CpuG.WorldPositions);
 			}
 			RefTransforms.Add(FrameRefXf);
 			FrameTimesSec.Add(ElapsedCaptureSec);
-			SkipDiscontinuityFrames.Add(bWrappedLoop);
-			// If frame f wrapped the animation clip, the 2nd difference centered on f-1 also straddles the wrap seam!
-			if (bWrappedLoop && SkipDiscontinuityFrames.Num() >= 2)
+			SkipDiscontinuityFrames.Add(bCommitLoopWrap);
+			// If this committed frame (or an intervening skipped frame) wrapped the animation clip,
+			// the 2nd difference centered on the previous committed frame also straddles the wrap seam!
+			if (bCommitLoopWrap && SkipDiscontinuityFrames.Num() >= 2)
 			{
 				SkipDiscontinuityFrames[SkipDiscontinuityFrames.Num() - 2] = true;
 			}
@@ -1270,7 +1384,7 @@ namespace ADO_NS
 				if (!bHasMatchedCpu)
 				{
 					OutReport.PrimaryJitterSource = TEXT("Unknown");
-					OutReport.FailureCodes.AddUnique(TEXT("CLOTH_CPU_SOLVER_TEMPORAL_JITTER"));
+					OutReport.FailureCodes.AddUnique(TEXT("CLOTH_UNATTRIBUTED_TEMPORAL_JITTER"));
 				}
 				else
 				{

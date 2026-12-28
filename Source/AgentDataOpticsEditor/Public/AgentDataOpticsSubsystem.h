@@ -1210,7 +1210,7 @@ public:
 	 * Frame-by-Frame Bust Waveform PNG (Live GPU & -NullRHI).
 	 * Units: mm (RMS/P95/peak jitter, GPU added jitter), deg (normal flicker), ratio 0..1 (sign-flip chatter rate), Hz (TargetFps), sec (warmup).
 	 * Failure codes: JITTER_INVALID_INPUT, JITTER_UNREADABLE_GEOMETRY, CLOTH_GPU_DEFORMER_TEMPORAL_JITTER,
-	 * CLOTH_CPU_SOLVER_TEMPORAL_JITTER, CLOTH_SHADING_NORMAL_FLICKER_JITTER, CLOTH_JITTER_DISABLED, or NONE.
+	 * CLOTH_CPU_SOLVER_TEMPORAL_JITTER, CLOTH_UNATTRIBUTED_TEMPORAL_JITTER, CLOTH_SHADING_NORMAL_FLICKER_JITTER, CLOTH_JITTER_DISABLED, or NONE.
 	 */
 	UFUNCTION(BlueprintCallable, Category = "AgentDataOptics|ClothJitter", meta = (AICallable, AIAccessMode = "Read"))
 	FADOClothTemporalJitterReport RunClothTemporalJitterOptics(

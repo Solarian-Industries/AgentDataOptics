@@ -7,11 +7,15 @@
 
 #include "Components/PrimitiveComponent.h"
 #include "Components/SkeletalMeshComponent.h"
+#include "ContentStreaming.h"
 #include "Engine/SkeletalMesh.h"
+#include "Engine/SkinnedAsset.h"
 #include "Engine/World.h"
 #include "HAL/FileManager.h"
+#include "HAL/IConsoleManager.h"
 #include "Misc/Paths.h"
 #include "Misc/ScopeExit.h"
+#include "Rendering/SkeletalMeshRenderData.h"
 #include "RenderingThread.h"
 #include "UObject/GCObjectScopeGuard.h"
 
@@ -2706,10 +2710,105 @@ namespace ADO_NS
 		Report.BodyComponentName = BodyComponent->GetName();
 		Report.GarmentComponentName = GarmentComponent->GetName();
 
-		// 1. Post-deformer live GPU FGPUSkinCache geometry (Body + companion Face strictly BEFORE Garment).
-		TWeakObjectPtr<USkinnedMeshComponent> WeakCompanionFace = FindCompanionFaceSkinnedComponent(BodyComponent);
-		FCaptureSession Session(GarmentComponent->GetWorld(), FMath::Clamp(Resolution, 128, 1024));
+		// Lock Garment ForcedLOD to the exact effective LOD UE 5.9 SendRenderDynamicData_Concurrent renders
+		// (SkinnedMeshComponent.cpp:1577-1595) and sync PredictedLODLevel BEFORE preparing SkinCache and capturing
+		// both CPU and GPU snapshots — ensuring CPU-vs-GPU displacement is strictly a same-LOD, same-state deformer delta!
+		USkinnedMeshComponent* GSkinnedInit = Cast<USkinnedMeshComponent>(WeakGarment.Get());
+		const IConsoleVariable* GlobalForceLodVar = IConsoleManager::Get().FindConsoleVariable(TEXT("r.SkeletalMeshForceLOD"));
+		const bool bGlobalForceLodActive = (GlobalForceLodVar != nullptr && GlobalForceLodVar->GetInt() >= 0);
+		const int32 PrevForcedLod = GSkinnedInit ? GSkinnedInit->GetForcedLOD() : 0;
+		bool bChangedForcedLod = false;
+		if (GSkinnedInit)
+		{
+			if (!bGlobalForceLodActive)
+			{
+				USkinnedAsset* GAsset = GSkinnedInit->GetSkinnedAsset();
+				const FSkeletalMeshRenderData* GRD = GSkinnedInit->GetSkeletalMeshRenderData();
+				if (GAsset && GRD && GRD->LODRenderData.Num() > 0)
+				{
+					const int32 MaxLodIndex = GRD->LODRenderData.Num() - 1;
+					const int32 MinLodIndex = FMath::Clamp(GSkinnedInit->ComputeMinLOD(), 0, MaxLodIndex);
+					// Preserve caller's explicit ForcedLOD when already set (instead of clobbering it with a stale PredictedLODLevel).
+					const int32 BaseLod = (PrevForcedLod > 0) ? (PrevForcedLod - 1) : GSkinnedInit->GetPredictedLODLevel();
+					int32 EffectiveGpuLod = FMath::Clamp(BaseLod, MinLodIndex, MaxLodIndex);
+					if (GSkinnedInit->GetMeshObject() != nullptr)
+					{
+						const bool bStreamable = GAsset->IsStreamable();
+						if (bStreamable || !IStreamingManager::Get().IsRenderAssetStreamingEnabled(EStreamableRenderAssetType::SkeletalMesh))
+						{
+							EffectiveGpuLod = FMath::Max<int32>(EffectiveGpuLod, GRD->PendingFirstLODIdx);
+						}
+						if (bStreamable)
+						{
+							EffectiveGpuLod = FMath::Max<int32>(EffectiveGpuLod, GRD->CurrentFirstLODIdx);
+						}
+					}
+					EffectiveGpuLod = FMath::Clamp(EffectiveGpuLod, 0, MaxLodIndex);
+					const int32 DesiredForcedLod = EffectiveGpuLod + 1;
+					if (PrevForcedLod != DesiredForcedLod)
+					{
+						GSkinnedInit->SetForcedLOD(DesiredForcedLod);
+						bChangedForcedLod = true;
+					}
+				}
+			}
+			if (USkinnedMeshComponent* GLeader = Cast<USkinnedMeshComponent>(GSkinnedInit->LeaderPoseComponent.Get()); IsValid(GLeader))
+			{
+				GLeader->UpdateLODStatus();
+			}
+			GSkinnedInit->UpdateLODStatus();
+		}
+		ON_SCOPE_EXIT
+		{
+			if (bChangedForcedLod)
+			{
+				if (USkinnedMeshComponent* GRestore = Cast<USkinnedMeshComponent>(WeakGarment.Get()); IsValid(GRestore))
+				{
+					GRestore->SetForcedLOD(PrevForcedLod);
+					if (USkinnedMeshComponent* GLeader = Cast<USkinnedMeshComponent>(GRestore->LeaderPoseComponent.Get()); IsValid(GLeader))
+					{
+						GLeader->UpdateLODStatus();
+					}
+					GRestore->UpdateLODStatus();
+				}
+			}
+		};
+
+		// Prepare SkinCache/follower/morph state ONCE BEFORE both CPU and GPU captures so EnsureComponentSkinCacheReady
+		// cannot mutate garment bones/morphs between CpuGarmentGeom and GarmentGpu!
+		TWeakObjectPtr<USkinnedMeshComponent> WeakCompanionFace = FindCompanionFaceSkinnedComponent(WeakBody.Get());
+		FCaptureSession Session(WeakGarment->GetWorld(), FMath::Clamp(Resolution, 128, 1024));
 		Report.bUsedHardwareRhi = Session.HasHardwareRhi();
+		{
+			TArray<UPrimitiveComponent*> PrepComps;
+			PrepComps.Add(WeakBody.Get());
+			if (WeakCompanionFace.IsValid() && WeakCompanionFace.Get() != WeakBody.Get() && WeakCompanionFace.Get() != WeakGarment.Get())
+			{
+				PrepComps.Add(WeakCompanionFace.Get());
+			}
+			if (WeakGarment.Get() != WeakBody.Get())
+			{
+				PrepComps.Add(WeakGarment.Get());
+			}
+			Session.PrepareFrameForComponents(PrepComps);
+		}
+		if (!WeakBody.IsValid() || !WeakGarment.IsValid())
+		{
+			Report.FailureCode = TEXT("DEFORMER_ABLATION_UNREADABLE_GEOMETRY");
+			Report.SummaryLog = TEXT("[AgentDataOptics — DeformerAblation] Failed: Body or Garment became invalid during frame preparation.");
+			return Report;
+		}
+
+		// 1. Pre-deformer CPU geometry at the exact prepared & locked LOD (includes live Chaos Cloth without GPU MeshDeformer / SceneViewExtension).
+		FActualGpuMeshReadbackData CpuGarmentGeom;
+		if (!ExtractActualWorldGeometryForPrimitive(WeakGarment.Get(), CpuGarmentGeom) || CpuGarmentGeom.WorldPositions.Num() == 0)
+		{
+			Report.FailureCode = TEXT("DEFORMER_ABLATION_UNREADABLE_GEOMETRY");
+			Report.SummaryLog = TEXT("[AgentDataOptics — DeformerAblation] Failed: Unable to extract pre-deformer CPU geometry.");
+			return Report;
+		}
+
+		// 2. Post-deformer live GPU FGPUSkinCache geometry at the exact same prepared & locked LOD (Body + companion Face strictly BEFORE Garment).
 		const FActualGpuMeshReadbackData* BodyGpu = nullptr;
 		const FActualGpuMeshReadbackData* GarmentGpu = nullptr;
 		const FActualGpuMeshReadbackData* FaceGpu = nullptr;
@@ -2721,7 +2820,7 @@ namespace ADO_NS
 			BodyGpu,
 			GarmentGpu,
 			&FaceGpu,
-			/*bPrepareSession=*/true) ||
+			/*bPrepareSession=*/false) ||
 			!BodyGpu || !GarmentGpu || BodyGpu->WorldPositions.Num() == 0 || GarmentGpu->WorldPositions.Num() == 0)
 		{
 			Report.FailureCode = TEXT("DEFORMER_ABLATION_UNREADABLE_GEOMETRY");
@@ -2733,31 +2832,6 @@ namespace ADO_NS
 			Report.FailureCode = TEXT("DEFORMER_ABLATION_UNREADABLE_GEOMETRY");
 			Report.SummaryLog = TEXT("[AgentDataOptics — DeformerAblation] Failed: Body or Garment became invalid during GPU capture.");
 			return Report;
-		}
-
-		// 2. Pre-deformer CPU geometry extracted at the exact same LOD as GarmentGpu (includes live Chaos Cloth
-		// simulation data without GPU MeshDeformer / SceneViewExtension). Verify strict LOD, render-order & vertex count parity!
-		FActualGpuMeshReadbackData CpuGarmentGeom;
-		{
-			USkinnedMeshComponent* GSkinned = Cast<USkinnedMeshComponent>(WeakGarment.Get());
-			const int32 PrevForcedLod = GSkinned ? GSkinned->GetForcedLOD() : 0;
-			if (GSkinned && GarmentGpu->ActiveLOD >= 0)
-			{
-				GSkinned->SetForcedLOD(GarmentGpu->ActiveLOD + 1);
-			}
-			ON_SCOPE_EXIT
-			{
-				if (USkinnedMeshComponent* GRestore = Cast<USkinnedMeshComponent>(WeakGarment.Get()); IsValid(GRestore))
-				{
-					GRestore->SetForcedLOD(PrevForcedLod);
-				}
-			};
-			if (!ExtractActualWorldGeometryForPrimitive(WeakGarment.Get(), CpuGarmentGeom) || CpuGarmentGeom.WorldPositions.Num() == 0)
-			{
-				Report.FailureCode = TEXT("DEFORMER_ABLATION_UNREADABLE_GEOMETRY");
-				Report.SummaryLog = TEXT("[AgentDataOptics — DeformerAblation] Failed: Unable to extract pre-deformer CPU geometry.");
-				return Report;
-			}
 		}
 		if (CpuGarmentGeom.ActiveLOD != GarmentGpu->ActiveLOD ||
 			CpuGarmentGeom.bVerticesInRenderOrder != GarmentGpu->bVerticesInRenderOrder ||

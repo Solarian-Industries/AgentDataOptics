@@ -5523,7 +5523,7 @@ struct AGENTDATAOPTICSEDITOR_API FADOClothTemporalJitterReport
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothJitter")
 	FString AnimationName;
 
-	/** Primary failure code (JITTER_INVALID_INPUT, JITTER_UNREADABLE_GEOMETRY, CLOTH_GPU_DEFORMER_TEMPORAL_JITTER, CLOTH_CPU_SOLVER_TEMPORAL_JITTER, CLOTH_SHADING_NORMAL_FLICKER_JITTER, CLOTH_JITTER_DISABLED, or NONE). */
+	/** Primary failure code (JITTER_INVALID_INPUT, JITTER_UNREADABLE_GEOMETRY, CLOTH_GPU_DEFORMER_TEMPORAL_JITTER, CLOTH_CPU_SOLVER_TEMPORAL_JITTER, CLOTH_UNATTRIBUTED_TEMPORAL_JITTER, CLOTH_SHADING_NORMAL_FLICKER_JITTER, CLOTH_JITTER_DISABLED, or NONE). */
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothJitter")
 	FString FailureCode = TEXT("NONE");
 
@@ -5578,7 +5578,7 @@ struct AGENTDATAOPTICSEDITOR_API FADOClothTemporalJitterReport
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothJitter")
 	float GpuDeformerAddedJitterMm = 0.0f;
 
-	/** Attribution label: None, GpuDeformer, CpuClothSolver, BothCpuAndGpu, or ShadingNormals. */
+	/** Attribution label: None, GpuDeformer, CpuClothSolver, BothCpuAndGpu, ShadingNormals, or Unknown (when pre-deformer CPU baseline was unavailable). */
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothJitter")
 	FString PrimaryJitterSource = TEXT("None");
 
