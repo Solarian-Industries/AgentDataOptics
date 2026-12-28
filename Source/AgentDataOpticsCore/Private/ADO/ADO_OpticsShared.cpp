@@ -44,76 +44,149 @@ namespace ADO_NS
 			}
 		};
 
-		static bool FindFootAndToeWorldLocations(
+		// Evaluates rig front/back chirality strictly from RefSkeleton bind pose transformed by ComponentTransform
+		// (preserving negative-scale / mirrored actor handedness while remaining 100% immune to extreme live poses
+		// such as All-Fours head-look or Kneeling-in-Prayer plantarflexed toes behind the shins!).
+		static bool EvaluateRefPoseForwardPolarity(
 			const USkinnedMeshComponent* SkinnedComp,
-			bool bAllowRefPoseFallback,
-			FVector& OutFootWorld,
-			FVector& OutToeWorld)
+			bool& OutFlipHandedness)
 		{
+			OutFlipHandedness = false;
 			if (!IsValid(SkinnedComp)) return false;
 			const USkinnedAsset* Asset = SkinnedComp->GetSkinnedAsset();
 			if (!Asset) return false;
-
-			static const TPair<const TCHAR*, const TCHAR*> KnownPairs[] = {
-				{ TEXT("foot_l"), TEXT("ball_l") },
-				{ TEXT("foot_r"), TEXT("ball_r") },
-				{ TEXT("LeftFoot"), TEXT("LeftToeBase") },
-				{ TEXT("RightFoot"), TEXT("RightToeBase") },
-				{ TEXT("mixamorig:LeftFoot"), TEXT("mixamorig:LeftToeBase") },
-				{ TEXT("mixamorig:RightFoot"), TEXT("mixamorig:RightToeBase") },
-				{ TEXT("CC_Base_L_Foot"), TEXT("CC_Base_L_ToeBase") },
-				{ TEXT("CC_Base_R_Foot"), TEXT("CC_Base_R_ToeBase") },
-				{ TEXT("Bip01_L_Foot"), TEXT("Bip01_L_Toe0") },
-				{ TEXT("Bip01_R_Foot"), TEXT("Bip01_R_Toe0") },
-				{ TEXT("foot.L"), TEXT("toe.L") },
-				{ TEXT("foot.R"), TEXT("toe.R") },
-				{ TEXT("DEF-foot.L"), TEXT("DEF-toe.L") },
-				{ TEXT("DEF-foot.R"), TEXT("DEF-toe.R") },
-			};
-
-			for (const TPair<const TCHAR*, const TCHAR*>& Pair : KnownPairs)
-			{
-				FVector FootLoc = FVector::ZeroVector;
-				FVector ToeLoc = FVector::ZeroVector;
-				if (TryGetValidBoneWorldLocation(SkinnedComp, FName(Pair.Key), FootLoc, bAllowRefPoseFallback) &&
-					TryGetValidBoneWorldLocation(SkinnedComp, FName(Pair.Value), ToeLoc, bAllowRefPoseFallback) &&
-					FVector::DistSquared(FootLoc, ToeLoc) > 1.0)
-				{
-					OutFootWorld = FootLoc;
-					OutToeWorld = ToeLoc;
-					return true;
-				}
-			}
-
-			// Fallback: scan RefSkeleton for matching left/right foot + ball/toe pair
 			const FReferenceSkeleton& RefSkel = Asset->GetRefSkeleton();
-			int32 FootL = INDEX_NONE, BallL = INDEX_NONE, FootR = INDEX_NONE, BallR = INDEX_NONE;
-			for (int32 b = 0; b < RefSkel.GetRawBoneNum(); ++b)
+			const int32 NumBones = RefSkel.GetRawBoneNum();
+			if (NumBones <= 0) return false;
+
+			const TArray<FTransform>& RefLocal = RefSkel.GetRawRefBonePose();
+			TArray<FTransform> RefCS;
+			RefCS.SetNum(NumBones);
+			for (int32 b = 0; b < NumBones; ++b)
 			{
-				const FString Low = RefSkel.GetBoneName(b).ToString().ToLower();
-				if (Low.Contains(TEXT("ik")) || Low.Contains(TEXT("vb")) || Low.Contains(TEXT("target"))) continue;
-				const bool bIsL = Low.Contains(TEXT("left")) || Low.EndsWith(TEXT("_l")) || Low.EndsWith(TEXT(".l")) || Low.Contains(TEXT("_l_"));
-				const bool bIsR = Low.Contains(TEXT("right")) || Low.EndsWith(TEXT("_r")) || Low.EndsWith(TEXT(".r")) || Low.Contains(TEXT("_r_"));
-				if (FootL == INDEX_NONE && bIsL && !bIsR && Low.Contains(TEXT("foot"))) FootL = b;
-				else if (FootR == INDEX_NONE && bIsR && !bIsL && Low.Contains(TEXT("foot"))) FootR = b;
-				else if (BallL == INDEX_NONE && bIsL && !bIsR && (Low.Contains(TEXT("ball")) || Low.Contains(TEXT("toe")))) BallL = b;
-				else if (BallR == INDEX_NONE && bIsR && !bIsL && (Low.Contains(TEXT("ball")) || Low.Contains(TEXT("toe")))) BallR = b;
+				const int32 P = RefSkel.GetRawParentIndex(b);
+				RefCS[b] = (P != INDEX_NONE && P < b)
+					? (RefLocal[b] * RefCS[P])
+					: (RefLocal.IsValidIndex(b) ? RefLocal[b] : FTransform::Identity);
 			}
-			auto TryPairIdx = [&](int32 FIdx, int32 TIdx) -> bool
+			const FTransform CompXf = SkinnedComp->GetComponentTransform();
+			auto RefWorldLoc = [&](int32 Idx) -> FVector
 			{
-				if (FIdx == INDEX_NONE || TIdx == INDEX_NONE) return false;
-				FTransform FXf, TXf;
-				if (TryGetValidBoneWorldTransform(SkinnedComp, FIdx, FXf, bAllowRefPoseFallback) &&
-					TryGetValidBoneWorldTransform(SkinnedComp, TIdx, TXf, bAllowRefPoseFallback) &&
-					FVector::DistSquared(FXf.GetLocation(), TXf.GetLocation()) > 1.0)
-				{
-					OutFootWorld = FXf.GetLocation();
-					OutToeWorld = TXf.GetLocation();
-					return true;
-				}
-				return false;
+				return CompXf.TransformPosition(RefCS[Idx].GetLocation());
 			};
-			return TryPairIdx(FootL, BallL) || TryPairIdx(FootR, BallR);
+			auto FindBoneByNames = [&](std::initializer_list<const TCHAR*> Names) -> int32
+			{
+				for (const TCHAR* N : Names)
+				{
+					const int32 Idx = RefSkel.FindBoneIndex(FName(N));
+					if (Idx != INDEX_NONE) return Idx;
+				}
+				return INDEX_NONE;
+			};
+
+			const int32 PelvisIdx = FindBoneByNames({ TEXT("pelvis"), TEXT("Hips"), TEXT("mixamorig:Hips"), TEXT("CC_Base_Hip"), TEXT("Bip01_Pelvis"), TEXT("hips") });
+			int32 TopIdx = FindBoneByNames({ TEXT("neck_01"), TEXT("Neck"), TEXT("mixamorig:Neck"), TEXT("CC_Base_NeckTwist01"), TEXT("Bip01_Neck"), TEXT("neck"), TEXT("spine_05"), TEXT("spine_04"), TEXT("spine_03"), TEXT("Spine2") });
+			int32 LeftLatIdx = FindBoneByNames({ TEXT("clavicle_l"), TEXT("LeftShoulder"), TEXT("mixamorig:LeftShoulder"), TEXT("upperarm_l"), TEXT("LeftArm"), TEXT("mixamorig:LeftArm"), TEXT("shoulder.L"), TEXT("upper_arm.L") });
+			int32 RightLatIdx = FindBoneByNames({ TEXT("clavicle_r"), TEXT("RightShoulder"), TEXT("mixamorig:RightShoulder"), TEXT("upperarm_r"), TEXT("RightArm"), TEXT("mixamorig:RightArm"), TEXT("shoulder.R"), TEXT("upper_arm.R") });
+
+			FVector RefUp = CompXf.GetUnitAxis(EAxis::Z).GetSafeNormal();
+			if (PelvisIdx != INDEX_NONE && TopIdx != INDEX_NONE)
+			{
+				const FVector CandUp = (RefWorldLoc(TopIdx) - RefWorldLoc(PelvisIdx)).GetSafeNormal();
+				if (!CandUp.IsNearlyZero()) RefUp = CandUp;
+			}
+			FVector RefLeft = CompXf.GetUnitAxis(EAxis::X).GetSafeNormal();
+			if (LeftLatIdx != INDEX_NONE && RightLatIdx != INDEX_NONE)
+			{
+				const FVector RawL = RefWorldLoc(LeftLatIdx) - RefWorldLoc(RightLatIdx);
+				const FVector OrthoL = (RawL - RefUp * FVector::DotProduct(RawL, RefUp)).GetSafeNormal();
+				if (!OrthoL.IsNearlyZero()) RefLeft = OrthoL;
+			}
+			const FVector RefFwdCand = FVector::CrossProduct(RefUp, RefLeft).GetSafeNormal();
+			if (RefFwdCand.IsNearlyZero()) return false;
+
+			// 1. Check RefPose EyeMid vs Head/Neck
+			FVector PolarityHint = FVector::ZeroVector;
+			const int32 EyeL = FindBoneByNames({ TEXT("FACIAL_L_Eye"), TEXT("eye_l"), TEXT("LeftEye"), TEXT("mixamorig:LeftEye"), TEXT("CC_Base_L_Eye"), TEXT("eye.L") });
+			const int32 EyeR = FindBoneByNames({ TEXT("FACIAL_R_Eye"), TEXT("eye_r"), TEXT("RightEye"), TEXT("mixamorig:RightEye"), TEXT("CC_Base_R_Eye"), TEXT("eye.R") });
+			const int32 HeadIdx = FindBoneByNames({ TEXT("head"), TEXT("Head"), TEXT("mixamorig:Head"), TEXT("CC_Base_Head"), TEXT("Bip01_Head") });
+			if (EyeL != INDEX_NONE && EyeR != INDEX_NONE && (HeadIdx != INDEX_NONE || TopIdx != INDEX_NONE))
+			{
+				const FVector EyeMid = 0.5 * (RefWorldLoc(EyeL) + RefWorldLoc(EyeR));
+				const FVector RefPt = RefWorldLoc(HeadIdx != INDEX_NONE ? HeadIdx : TopIdx);
+				FVector EyeFwd = EyeMid - RefPt;
+				EyeFwd -= RefUp * FVector::DotProduct(EyeFwd, RefUp);
+				if (EyeFwd.SizeSquared() > 0.25)
+				{
+					PolarityHint = EyeFwd.GetSafeNormal();
+				}
+			}
+
+			// 2. Check RefPose Foot -> Ball/Toe pair
+			if (PolarityHint.IsNearlyZero())
+			{
+				static const TPair<const TCHAR*, const TCHAR*> KnownPairs[] = {
+					{ TEXT("foot_l"), TEXT("ball_l") },
+					{ TEXT("foot_r"), TEXT("ball_r") },
+					{ TEXT("LeftFoot"), TEXT("LeftToeBase") },
+					{ TEXT("RightFoot"), TEXT("RightToeBase") },
+					{ TEXT("mixamorig:LeftFoot"), TEXT("mixamorig:LeftToeBase") },
+					{ TEXT("mixamorig:RightFoot"), TEXT("mixamorig:RightToeBase") },
+					{ TEXT("CC_Base_L_Foot"), TEXT("CC_Base_L_ToeBase") },
+					{ TEXT("CC_Base_R_Foot"), TEXT("CC_Base_R_ToeBase") },
+					{ TEXT("Bip01_L_Foot"), TEXT("Bip01_L_Toe0") },
+					{ TEXT("Bip01_R_Foot"), TEXT("Bip01_R_Toe0") },
+					{ TEXT("foot.L"), TEXT("toe.L") },
+					{ TEXT("foot.R"), TEXT("toe.R") },
+					{ TEXT("DEF-foot.L"), TEXT("DEF-toe.L") },
+					{ TEXT("DEF-foot.R"), TEXT("DEF-toe.R") },
+				};
+				auto TryRefFootPair = [&](int32 FIdx, int32 TIdx) -> bool
+				{
+					if (FIdx == INDEX_NONE || TIdx == INDEX_NONE) return false;
+					FVector ToeFwd = RefWorldLoc(TIdx) - RefWorldLoc(FIdx);
+					ToeFwd -= RefUp * FVector::DotProduct(ToeFwd, RefUp);
+					if (ToeFwd.SizeSquared() > 1.0)
+					{
+						PolarityHint = ToeFwd.GetSafeNormal();
+						return true;
+					}
+					return false;
+				};
+				for (const TPair<const TCHAR*, const TCHAR*>& Pair : KnownPairs)
+				{
+					if (TryRefFootPair(RefSkel.FindBoneIndex(FName(Pair.Key)), RefSkel.FindBoneIndex(FName(Pair.Value))))
+					{
+						break;
+					}
+				}
+				if (PolarityHint.IsNearlyZero())
+				{
+					int32 FootL = INDEX_NONE, BallL = INDEX_NONE, FootR = INDEX_NONE, BallR = INDEX_NONE;
+					for (int32 b = 0; b < NumBones; ++b)
+					{
+						const FString Low = RefSkel.GetBoneName(b).ToString().ToLower();
+						if (Low.Contains(TEXT("ik")) || Low.Contains(TEXT("vb")) || Low.Contains(TEXT("target"))) continue;
+						const bool bIsL = Low.Contains(TEXT("left")) || Low.EndsWith(TEXT("_l")) || Low.EndsWith(TEXT(".l")) || Low.Contains(TEXT("_l_"));
+						const bool bIsR = Low.Contains(TEXT("right")) || Low.EndsWith(TEXT("_r")) || Low.EndsWith(TEXT(".r")) || Low.Contains(TEXT("_r_"));
+						if (FootL == INDEX_NONE && bIsL && !bIsR && Low.Contains(TEXT("foot"))) FootL = b;
+						else if (FootR == INDEX_NONE && bIsR && !bIsL && Low.Contains(TEXT("foot"))) FootR = b;
+						else if (BallL == INDEX_NONE && bIsL && !bIsR && (Low.Contains(TEXT("ball")) || Low.Contains(TEXT("toe")))) BallL = b;
+						else if (BallR == INDEX_NONE && bIsR && !bIsL && (Low.Contains(TEXT("ball")) || Low.Contains(TEXT("toe")))) BallR = b;
+					}
+					if (!TryRefFootPair(FootL, BallL))
+					{
+						TryRefFootPair(FootR, BallR);
+					}
+				}
+			}
+
+			if (PolarityHint.IsNearlyZero())
+			{
+				return false;
+			}
+			OutFlipHandedness = (FVector::DotProduct(PolarityHint, RefFwdCand) < -0.20);
+			return true;
 		}
 	} // namespace OpticsSharedInternal
 
@@ -696,38 +769,14 @@ namespace ADO_NS
 			}
 		}
 
-		// Verify forward polarity via anatomical front landmarks (Eyes relative to Head/Neck, then Toe/Ball relative to Foot)
-		// so mirrored, negative-scaled, or reversed-axis rigs never swap Front and Back!
-		FVector PolarityHint = FVector::ZeroVector;
-		if (LM.bHasEyes && (LM.bHasHead || LM.bHasNeck))
-		{
-			const FVector EyeMid = 0.5 * (LM.EyeLLoc + LM.EyeRLoc);
-			const FVector RefPt = LM.bHasHead ? LM.HeadWorldTransform.GetLocation() : LM.NeckLoc;
-			FVector EyeFwd = EyeMid - RefPt;
-			EyeFwd -= Frame.UpAxis * FVector::DotProduct(EyeFwd, Frame.UpAxis);
-			if (EyeFwd.SizeSquared() > 0.25)
-			{
-				PolarityHint = EyeFwd.GetSafeNormal();
-			}
-		}
-		if (PolarityHint.IsNearlyZero())
-		{
-			FVector FootWorld = FVector::ZeroVector;
-			FVector ToeWorld = FVector::ZeroVector;
-			if (OpticsSharedInternal::FindFootAndToeWorldLocations(SkinnedComp, bAllowRefPoseFallback, FootWorld, ToeWorld))
-			{
-				FVector ToeFwd = ToeWorld - FootWorld;
-				ToeFwd -= Frame.UpAxis * FVector::DotProduct(ToeFwd, Frame.UpAxis);
-				if (ToeFwd.SizeSquared() > 1.0)
-				{
-					PolarityHint = ToeFwd.GetSafeNormal();
-				}
-			}
-		}
-		if (!PolarityHint.IsNearlyZero())
+		// Verify forward/back rig chirality strictly from RefPose landmarks transformed by ComponentTransform
+		// (preserves mirrored/negative-scale actor handedness while remaining 100% immune to extreme live poses
+		// such as All-Fours head-look or Kneeling-in-Prayer plantarflexed insteps resting behind the shins!).
+		bool bFlipHandedness = false;
+		if (OpticsSharedInternal::EvaluateRefPoseForwardPolarity(SkinnedComp, bFlipHandedness))
 		{
 			Frame.bPolarityVerified = true;
-			if (FVector::DotProduct(PolarityHint, Frame.FwdAxis) < -0.20)
+			if (bFlipHandedness)
 			{
 				Frame.FwdAxis = -Frame.FwdAxis;
 				Frame.LeftAxis = -Frame.LeftAxis;
@@ -1742,5 +1791,262 @@ namespace ADO_NS
 			: Session.GetOrReadGeometry(WeakGarment.Get());
 
 		return (OutBodyGeom != nullptr && OutGarmentGeom != nullptr);
+	}
+
+	void ResetClothSimulationAfterPoseRestore(
+		USkinnedMeshComponent* Comp,
+		float SettleDt)
+	{
+		if (!IsValid(Comp) || !Comp->IsRegistered())
+		{
+			return;
+		}
+		TWeakObjectPtr<USkinnedMeshComponent> WeakComp(Comp);
+		if (USkeletalMeshComponent* SkelC = Cast<USkeletalMeshComponent>(Comp))
+		{
+			if (SkelC->bDisableClothSimulation || SkelC->GetClothingSimulationInteractor() == nullptr)
+			{
+				return;
+			}
+			SkelC->WaitForExistingParallelClothSimulation_GameThread();
+			SkelC->ForceClothNextUpdateTeleportAndReset();
+			const bool bPrevWait = (SkelC->bWaitForParallelClothTask != 0);
+			const bool bPrevClothInEd = GetSkelUpdateClothInEditor(SkelC);
+			const EVisibilityBasedAnimTickOption PrevVisTick = SkelC->VisibilityBasedAnimTickOption;
+			FScopedIntCVarOverrides SyncScope(/*bInFlushBeforeAndAfter=*/false);
+			SyncScope.OverrideInt(TEXT("p.ChaosCloth.UseTimeStepSmoothing"), 0);
+			SyncScope.OverrideInt(TEXT("p.ClothPhysics.WaitForParallelClothTask"), 0);
+			SkelC->bWaitForParallelClothTask = false;
+			SkelC->VisibilityBasedAnimTickOption = EVisibilityBasedAnimTickOption::AlwaysTickPoseAndRefreshBones;
+			SetSkelUpdateClothInEditor(SkelC, true);
+			const float SafeDt = FMath::Clamp(SettleDt, 1.0f / 240.0f, 1.0f / 30.0f);
+			SkelC->TickClothing(SafeDt, SkelC->ClothTickFunction);
+			if (USkeletalMeshComponent* SkelAfter = Cast<USkeletalMeshComponent>(WeakComp.Get()); IsValid(SkelAfter))
+			{
+				SkelAfter->WaitForExistingParallelClothSimulation_GameThread();
+				SkelAfter->bWaitForParallelClothTask = bPrevWait;
+				SkelAfter->VisibilityBasedAnimTickOption = PrevVisTick;
+				SetSkelUpdateClothInEditor(SkelAfter, bPrevClothInEd);
+				SkelAfter->MarkRenderDynamicDataDirty();
+			}
+			return;
+		}
+		if (IsChaosClothComponent(Comp))
+		{
+			if (UFunction* ResetFn = Comp->FindFunction(TEXT("ForceNextUpdateTeleportAndReset")))
+			{
+				if (ResetFn->NumParms == 0)
+				{
+					Comp->ProcessEvent(ResetFn, nullptr);
+				}
+			}
+			if (USkinnedMeshComponent* CompAfter = WeakComp.Get(); IsValid(CompAfter))
+			{
+				FScopedIntCVarOverrides SyncScope(/*bInFlushBeforeAndAfter=*/false);
+				SyncScope.OverrideInt(TEXT("p.ClothPhysics.WaitForParallelClothTask"), 1);
+				const float SafeDt = FMath::Clamp(SettleDt, 1.0f / 240.0f, 1.0f / 30.0f);
+				static_cast<UActorComponent*>(CompAfter)->TickComponent(SafeDt, LEVELTICK_All, &CompAfter->PrimaryComponentTick);
+				if (USkinnedMeshComponent* CompAfter2 = WeakComp.Get(); IsValid(CompAfter2))
+				{
+					CompAfter2->MarkRenderDynamicDataDirty();
+				}
+			}
+		}
+	}
+
+	bool ResolveAnatomicalBustRegion(
+		const USkinnedMeshComponent* BodySkinned,
+		const FActualGpuMeshReadbackData& BodyGeom,
+		const FActualGpuMeshReadbackData* OptionalFaceGeom,
+		const FIntrinsicCharacterFrame& Frame,
+		FAnatomicalBustRegion& OutRegion)
+	{
+		OutRegion = FAnatomicalBustRegion();
+		if (BodyGeom.WorldPositions.Num() == 0)
+		{
+			return false;
+		}
+
+		const FVector Origin = Frame.Origin;
+		const FVector UpAxis = Frame.UpAxis.GetSafeNormal();
+		const FVector LeftAxis = Frame.LeftAxis.GetSafeNormal();
+		const FVector FwdAxis = Frame.FwdAxis.GetSafeNormal();
+		if (UpAxis.IsNearlyZero() || LeftAxis.IsNearlyZero() || FwdAxis.IsNearlyZero())
+		{
+			return false;
+		}
+
+		double MinBodyUp = DBL_MAX, MaxBodyUp = -DBL_MAX;
+		double MinBodyLat = DBL_MAX, MaxBodyLat = -DBL_MAX;
+		auto AccumGeom = [&](const FActualGpuMeshReadbackData& G)
+		{
+			for (int32 i = 0; i < G.WorldPositions.Num(); ++i)
+			{
+				if (G.ValidSectionVertexMask.IsValidIndex(i) && !G.ValidSectionVertexMask[i]) continue;
+				const FVector& P = G.WorldPositions[i];
+				if (P.ContainsNaN()) continue;
+				const FVector Rel = P - Origin;
+				const double U = FVector::DotProduct(Rel, UpAxis);
+				const double L = FVector::DotProduct(Rel, LeftAxis);
+				MinBodyUp = FMath::Min(MinBodyUp, U);
+				MaxBodyUp = FMath::Max(MaxBodyUp, U);
+				MinBodyLat = FMath::Min(MinBodyLat, L);
+				MaxBodyLat = FMath::Max(MaxBodyLat, L);
+			}
+		};
+		AccumGeom(BodyGeom);
+		if (OptionalFaceGeom && OptionalFaceGeom->WorldPositions.Num() > 0)
+		{
+			AccumGeom(*OptionalFaceGeom);
+		}
+		if (MinBodyUp >= MaxBodyUp)
+		{
+			return false;
+		}
+
+		const double BodyHeightUp = FMath::Max(MaxBodyUp - MinBodyUp, 20.0);
+		const double BodyLatSpan = FMath::Max(MaxBodyLat - MinBodyLat, 16.0);
+		OutRegion.TorsoHalfWidthCm = FMath::Clamp(BodyLatSpan * 0.28, 11.0, 22.0);
+		OutRegion.CollarUp = MinBodyUp + BodyHeightUp * 0.77;
+		OutRegion.UnderbustUp = MinBodyUp + BodyHeightUp * 0.58;
+		OutRegion.BustApexUp = MinBodyUp + BodyHeightUp * 0.68;
+		OutRegion.BustBandMinUp = OutRegion.UnderbustUp;
+		OutRegion.BustBandMaxUp = MinBodyUp + BodyHeightUp * 0.76;
+		OutRegion.PelvisUp = MinBodyUp + BodyHeightUp * 0.50;
+		OutRegion.ClavicleUp = MinBodyUp + BodyHeightUp * 0.80;
+		OutRegion.TorsoSpanCm = FMath::Max(OutRegion.ClavicleUp - OutRegion.PelvisUp, 20.0);
+
+		if (IsValid(BodySkinned))
+		{
+			FHumanoidSkeletonLandmarks LM;
+			ResolveHumanoidSkeletonLandmarks(BodySkinned, LM, /*bAllowRefPoseFallback=*/true);
+			if (LM.bHasPelvis)
+			{
+				const double PelvisUp = FVector::DotProduct(LM.PelvisLoc - Origin, UpAxis);
+				double ClavUp = DBL_MAX;
+				bool bHasUpper = false;
+				if (LM.bHasClavicles)
+				{
+					ClavUp = FVector::DotProduct(0.5 * (LM.ClavicleLLoc + LM.ClavicleRLoc) - Origin, UpAxis);
+					bHasUpper = true;
+					const double ClavSpan = FMath::Abs(FVector::DotProduct(LM.ClavicleLLoc - LM.ClavicleRLoc, LeftAxis));
+					if (ClavSpan > 6.0)
+					{
+						OutRegion.TorsoHalfWidthCm = FMath::Clamp(ClavSpan * 0.72, 11.0, 22.0);
+					}
+				}
+				else if (LM.bHasNeck)
+				{
+					ClavUp = FVector::DotProduct(LM.NeckLoc - Origin, UpAxis) - 3.0;
+					bHasUpper = true;
+				}
+				// Also refine torso half-width using upperarm_l/r when available (exact shoulder half-span!)
+				FVector ArmL = FVector::ZeroVector, ArmR = FVector::ZeroVector;
+				const bool bGotArmL = TryGetValidBoneWorldLocation(BodySkinned, TEXT("upperarm_l"), ArmL, true) ||
+					TryGetValidBoneWorldLocation(BodySkinned, TEXT("LeftArm"), ArmL, true) ||
+					TryGetValidBoneWorldLocation(BodySkinned, TEXT("mixamorig:LeftArm"), ArmL, true);
+				const bool bGotArmR = TryGetValidBoneWorldLocation(BodySkinned, TEXT("upperarm_r"), ArmR, true) ||
+					TryGetValidBoneWorldLocation(BodySkinned, TEXT("RightArm"), ArmR, true) ||
+					TryGetValidBoneWorldLocation(BodySkinned, TEXT("mixamorig:RightArm"), ArmR, true);
+				if (bGotArmL && bGotArmR)
+				{
+					const double ArmSpan = FMath::Abs(FVector::DotProduct(ArmL - ArmR, LeftAxis));
+					if (ArmSpan > 16.0)
+					{
+						OutRegion.TorsoHalfWidthCm = FMath::Clamp(ArmSpan * 0.50, 11.0, 22.0);
+					}
+					if (!bHasUpper)
+					{
+						ClavUp = FVector::DotProduct(0.5 * (ArmL + ArmR) - Origin, UpAxis);
+						bHasUpper = true;
+					}
+				}
+
+				if (bHasUpper)
+				{
+					const double TorsoSpan = ClavUp - PelvisUp;
+					if (TorsoSpan > 10.0)
+					{
+						OutRegion.bDerivedFromSkeleton = true;
+						OutRegion.PelvisUp = PelvisUp;
+						OutRegion.ClavicleUp = ClavUp;
+						OutRegion.TorsoSpanCm = TorsoSpan;
+						OutRegion.CollarUp = ClavUp - TorsoSpan * 0.04;
+						OutRegion.UnderbustUp = PelvisUp + TorsoSpan * 0.44;
+						OutRegion.BustApexUp = PelvisUp + TorsoSpan * 0.62;
+						OutRegion.BustBandMinUp = OutRegion.UnderbustUp;
+						OutRegion.BustBandMaxUp = FMath::Max(OutRegion.BustApexUp + (OutRegion.CollarUp - OutRegion.UnderbustUp) * 0.40, OutRegion.UnderbustUp + 6.0);
+					}
+				}
+			}
+		}
+
+		// Scan BodyGeom within the verified [BustBandMinUp .. BustBandMaxUp] window to locate exact bilateral
+		// anterior breast apexes (immune to arms/hips/headless truncation!)
+		double SternumFwd = -DBL_MAX;
+		double LatPeakFwd = -DBL_MAX;
+		double LeftFwd = -DBL_MAX, LeftUp = OutRegion.BustApexUp, LeftLat = 8.0;
+		double RightFwd = -DBL_MAX, RightUp = OutRegion.BustApexUp, RightLat = -8.0;
+		for (int32 i = 0; i < BodyGeom.WorldPositions.Num(); ++i)
+		{
+			if (BodyGeom.ValidSectionVertexMask.IsValidIndex(i) && !BodyGeom.ValidSectionVertexMask[i]) continue;
+			const FVector& P = BodyGeom.WorldPositions[i];
+			if (P.ContainsNaN()) continue;
+			const FVector Rel = P - Origin;
+			const double U = FVector::DotProduct(Rel, UpAxis);
+			if (U < OutRegion.BustBandMinUp || U > OutRegion.BustBandMaxUp) continue;
+			const double F = FVector::DotProduct(Rel, FwdAxis);
+			if (F <= 0.0) continue;
+			const double L = FVector::DotProduct(Rel, LeftAxis);
+			const double LA = FMath::Abs(L);
+			if (LA <= OutRegion.TorsoHalfWidthCm * 0.14)
+			{
+				SternumFwd = FMath::Max(SternumFwd, F);
+			}
+			else if (LA >= OutRegion.TorsoHalfWidthCm * 0.18 && LA <= OutRegion.TorsoHalfWidthCm * 0.78)
+			{
+				LatPeakFwd = FMath::Max(LatPeakFwd, F);
+				if (L > 0.0 && F > LeftFwd)
+				{
+					LeftFwd = F;
+					LeftUp = U;
+					LeftLat = L;
+				}
+				else if (L < 0.0 && F > RightFwd)
+				{
+					RightFwd = F;
+					RightUp = U;
+					RightLat = L;
+				}
+			}
+		}
+
+		if (SternumFwd > -DBL_MAX * 0.5)
+		{
+			OutRegion.BodySternumFwd = SternumFwd;
+		}
+		if (LatPeakFwd > -DBL_MAX * 0.5 && SternumFwd > -DBL_MAX * 0.5)
+		{
+			OutRegion.BodyBustProminenceMm = static_cast<float>(FMath::Max(0.0, (LatPeakFwd - SternumFwd) * 10.0));
+		}
+		if (LeftFwd > -DBL_MAX * 0.5 && RightFwd > -DBL_MAX * 0.5)
+		{
+			OutRegion.LeftApexUp = LeftUp;
+			OutRegion.LeftApexLat = LeftLat;
+			OutRegion.LeftApexFwd = LeftFwd;
+			OutRegion.RightApexUp = RightUp;
+			OutRegion.RightApexLat = RightLat;
+			OutRegion.RightApexFwd = RightFwd;
+			OutRegion.BustApexUp = 0.5 * (LeftUp + RightUp);
+			OutRegion.BustApexLatHalfSepCm = FMath::Clamp(0.5 * (LeftLat - RightLat), 4.5, 14.0);
+			OutRegion.bHasBilateralApex = (OutRegion.BodyBustProminenceMm >= 12.0f);
+		}
+		else
+		{
+			OutRegion.BustApexLatHalfSepCm = FMath::Clamp(OutRegion.TorsoHalfWidthCm * 0.50, 5.0, 12.5);
+		}
+		OutRegion.BustApexCapRadiusCm = FMath::Clamp((OutRegion.BustBandMaxUp - OutRegion.UnderbustUp) * 0.28, 1.8, 4.5);
+		OutRegion.bValid = true;
+		return true;
 	}
 }

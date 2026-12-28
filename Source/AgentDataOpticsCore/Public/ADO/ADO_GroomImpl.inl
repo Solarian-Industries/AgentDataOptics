@@ -10,8 +10,15 @@
 #include "ADO/ADO_RhiGuards.h"
 #include "ADO/ADO_Types.h"
 
+#include "Animation/AnimInstance.h"
+#include "Animation/AnimMontage.h"
+#include "Animation/AnimSequenceBase.h"
+#include "Animation/AnimSingleNodeInstance.h"
 #include "AssetCompilingManager.h"
 #include "Components/PrimitiveComponent.h"
+#include "Components/SkeletalMeshComponent.h"
+#include "Components/SkinnedMeshComponent.h"
+#include "Dom/JsonObject.h"
 #include "Engine/SkeletalMesh.h"
 #include "Engine/StaticMesh.h"
 #include "Engine/World.h"
@@ -27,6 +34,7 @@
 #include "GroomDeformerBuilder.h"
 #include "GroomInstance.h"
 #include "GroomResources.h"
+#include "HAL/FileManager.h"
 #include "HAL/IConsoleManager.h"
 #include "HairAttributes.h"
 #include "HairDescription.h"
@@ -44,6 +52,9 @@
 #include "RenderGraphBuilder.h"
 #include "RenderGraphUtils.h"
 #include "RenderingThread.h"
+#include "SceneInterface.h"
+#include "Serialization/JsonSerializer.h"
+#include "Serialization/JsonWriter.h"
 #include "UObject/GCObjectScopeGuard.h"
 #include "UObject/Package.h"
 #if WITH_EDITOR
@@ -5238,6 +5249,969 @@ namespace ADO_NS
 				bDeferredRiggedMeshRebuild ? TEXT(" [Note: RiggedSkeletalMesh rebuild deferred; requires persisted /Game/ groom + HairStrandsEditor + bSaveModifiedAssets=true]") : TEXT(""));
 
 			return Report;
+		}
+
+		inline void SerializeGroomGravityReportJson(FGroomGravityDrapeReport& Report)
+		{
+			TSharedRef<FJsonObject> Root = MakeShared<FJsonObject>();
+			Root->SetBoolField(TEXT("passed"), Report.bPassed);
+			Root->SetBoolField(TEXT("used_hardware_rhi"), Report.bUsedHardwareRhi);
+			Root->SetBoolField(TEXT("read_actual_gpu_strand_vram"), Report.bReadActualGpuStrandVram);
+			Root->SetStringField(TEXT("groom_target"), Report.GroomTargetName);
+			Root->SetStringField(TEXT("body_target"), Report.BodyTargetName);
+			Root->SetStringField(TEXT("animation_name"), Report.AnimationName);
+			Root->SetStringField(TEXT("failure_code"), Report.FailureCode);
+			TArray<TSharedPtr<FJsonValue>> JCodes;
+			for (const FString& C : Report.FailureCodes) JCodes.Add(MakeShared<FJsonValueString>(C));
+			Root->SetArrayField(TEXT("failure_codes"), JCodes);
+			Root->SetNumberField(TEXT("evaluated_checkpoint_count"), Report.EvaluatedCheckpointCount);
+			Root->SetNumberField(TEXT("audited_strand_count"), Report.AuditedStrandCount);
+			Root->SetNumberField(TEXT("mean_free_strand_length_cm"), Report.MeanFreeStrandLengthCm);
+			Root->SetNumberField(TEXT("peak_head_pitch_down_deg"), Report.PeakHeadPitchDownDeg);
+			Root->SetNumberField(TEXT("peak_gravity_tip_shift_mm"), Report.PeakGravityTipShiftMm);
+			Root->SetNumberField(TEXT("peak_gravity_alignment_ratio"), Report.PeakGravityAlignmentRatio);
+			Root->SetNumberField(TEXT("peak_dynamic_penetrating_point_count"), Report.PeakDynamicPenetratingPointCount);
+			Root->SetNumberField(TEXT("peak_dynamic_penetrating_ratio"), Report.PeakDynamicPenetratingRatio);
+			Root->SetNumberField(TEXT("worst_dynamic_penetration_mm"), Report.WorstDynamicPenetrationMm);
+			Root->SetNumberField(TEXT("standup_residual_face_delta"), Report.StandUpResidualFaceDelta);
+			Root->SetNumberField(TEXT("peak_exploded_strand_segment_count"), Report.PeakExplodedStrandSegmentCount);
+			Root->SetNumberField(TEXT("max_scalp_root_detachment_mm"), Report.MaxScalpRootDetachmentMm);
+			TArray<TSharedPtr<FJsonValue>> OffArr;
+			for (const FOpticsVertexOffender& Off : Report.TopOffenders)
+			{
+				TSharedRef<FJsonObject> JO = MakeShared<FJsonObject>();
+				JO->SetNumberField(TEXT("vertex_index"), Off.VertexIndex);
+				JO->SetNumberField(TEXT("frame_index"), Off.FrameIndex);
+				JO->SetStringField(TEXT("issue_type"), Off.IssueType);
+				JO->SetStringField(TEXT("region"), Off.RegionName);
+				JO->SetNumberField(TEXT("severity_mm"), Off.SeverityMm);
+				JO->SetNumberField(TEXT("x_cm"), Off.LocationCm.X);
+				JO->SetNumberField(TEXT("y_cm"), Off.LocationCm.Y);
+				JO->SetNumberField(TEXT("z_cm"), Off.LocationCm.Z);
+				JO->SetStringField(TEXT("detail"), Off.Detail);
+				OffArr.Add(MakeShared<FJsonValueObject>(JO));
+			}
+			Root->SetArrayField(TEXT("top_offenders"), OffArr);
+			Root->SetStringField(TEXT("diagnostic_strip_png_path"), Report.DiagnosticStripPngPath);
+			Report.SummaryJson.Reset();
+			TSharedRef<TJsonWriter<>> Writer = TJsonWriterFactory<>::Create(&Report.SummaryJson);
+			FJsonSerializer::Serialize(Root, Writer);
+		}
+
+		// Explicitly steps UGroomComponent's Niagara HairStrands GPU physics one substep (zero Niagara link dependency).
+		// UE 5.9 UGroomComponent::TickComponent does NOT advance Niagara GPU compute ticks, and SceneCapture2D skips
+		// GPU particle ticks — calling AdvanceSimulation(1, Dt) + FNiagaraGpuComputeDispatch::Tick(World, 0.0f) ensures
+		// simulated strands actually respond to gravity and animated head/body colliders during offline/headless audits!
+		inline void StepGroomNiagaraSimulationOneSubstep(UGroomComponent* GroomComp, float Dt)
+		{
+			if (!IsValid(GroomComp) || !GroomComp->IsRegistered() || IsRunningCommandlet()) return;
+			const bool bHasHardwareRhi = !GUsingNullRHI && GDynamicRHI != nullptr && FApp::CanEverRender();
+			if (!bHasHardwareRhi) return;
+			UWorld* World = GroomComp->GetWorld();
+			if (!IsValid(World)) return;
+
+			const FArrayProperty* NiagaraArrProp = CastField<FArrayProperty>(
+				UGroomComponent::StaticClass()->FindPropertyByName(TEXT("NiagaraComponents")));
+			const FObjectPropertyBase* ElemObjProp = NiagaraArrProp ? CastField<FObjectPropertyBase>(NiagaraArrProp->Inner) : nullptr;
+			if (!NiagaraArrProp || !ElemObjProp) return;
+
+			struct FAdvanceSimParams
+			{
+				int32 TickCount;
+				float TickDeltaSeconds;
+			};
+
+			TWeakObjectPtr<UGroomComponent> WeakGroom(GroomComp);
+			TWeakObjectPtr<UWorld> WeakW(World);
+			FScriptArrayHelper ArrHelper(NiagaraArrProp, NiagaraArrProp->ContainerPtrToValuePtr<void>(GroomComp));
+			TArray<TWeakObjectPtr<UPrimitiveComponent>> ActiveNiagaraComps;
+			for (int32 i = 0; i < ArrHelper.Num(); ++i)
+			{
+				UPrimitiveComponent* NC = Cast<UPrimitiveComponent>(ElemObjProp->GetObjectPropertyValue(ArrHelper.GetRawPtr(i)));
+				if (IsValid(NC) && NC->IsRegistered() && NC->IsActive() && NC->GetWorld() == World)
+				{
+					ActiveNiagaraComps.Add(NC);
+				}
+			}
+			if (ActiveNiagaraComps.IsEmpty()) return;
+
+			FScopedIntCVarOverrides ScopedFlush(/*bInFlushBeforeAndAfter=*/false);
+			ScopedFlush.OverrideInt(TEXT("fx.Niagara.Batcher.TickFlush.Mode"), 1);
+			ScopedFlush.OverrideInt(TEXT("fx.Niagara.Batcher.TickFlush.MaxQueuedFrames"), 1);
+
+			bool bSteppedAny = false;
+			const float SafeDt = FMath::Clamp(Dt, 1.0f / 240.0f, 1.0f / 20.0f);
+			for (const TWeakObjectPtr<UPrimitiveComponent>& WeakNC : ActiveNiagaraComps)
+			{
+				if (UPrimitiveComponent* NC = WeakNC.Get(); IsValid(NC) && NC->IsRegistered())
+				{
+					if (UFunction* AdvFn = NC->FindFunction(TEXT("AdvanceSimulation")))
+					{
+						if (AdvFn->ParmsSize == sizeof(FAdvanceSimParams) && AdvFn->GetReturnProperty() == nullptr)
+						{
+							FAdvanceSimParams Params{ 1, SafeDt };
+							NC->ProcessEvent(AdvFn, &Params);
+							if (UPrimitiveComponent* NC2 = WeakNC.Get(); IsValid(NC2))
+							{
+								NC2->MarkRenderDynamicDataDirty();
+							}
+							bSteppedAny = true;
+						}
+					}
+				}
+			}
+			if (bSteppedAny)
+			{
+				if (UWorld* LiveW = WeakW.Get(); IsValid(LiveW))
+				{
+					LiveW->SendAllEndOfFrameUpdates();
+					if (LiveW->FXSystem != nullptr)
+					{
+						static const FName NiagaraBatcherName(TEXT("FNiagaraGpuComputeDispatch"));
+						if (FFXSystemInterface* NiagaraBatcher = LiveW->FXSystem->GetInterface(NiagaraBatcherName))
+						{
+							NiagaraBatcher->Tick(LiveW, 0.0f);
+						}
+					}
+				}
+				FlushRenderingCommands();
+			}
+		}
+
+		inline FGroomGravityDrapeReport AuditGroomGravityDrapeOpticsImpl(
+			UPrimitiveComponent* InGroomComp,
+			UPrimitiveComponent* BodyOrHeadMeshComponent,
+			UAnimSequenceBase* OptionalAnimationAsset,
+			const FGroomGravityDrapeConfig& Config)
+		{
+			FGroomGravityDrapeReport Report;
+			auto FailWith = [&](const TCHAR* Code, const FString& Msg) -> FGroomGravityDrapeReport
+			{
+				Report.bPassed = false;
+				Report.FailureCode = Code;
+				Report.FailureCodes.AddUnique(Code);
+				Report.SummaryLog = FString::Printf(TEXT("[AgentDataOptics — GroomGravity] FAIL (%s): %s"), Code, *Msg);
+				SerializeGroomGravityReportJson(Report);
+				return Report;
+			};
+
+			UGroomComponent* GroomComp = Cast<UGroomComponent>(InGroomComp);
+			if (!IsValid(GroomComp) || GroomComp->IsTemplate() || !GroomComp->IsRegistered() || !GroomComp->GroomAsset)
+			{
+				return FailWith(TEXT("GROOM_INVALID_COMPONENT"), TEXT("GroomComponent must be a live registered UGroomComponent with a valid GroomAsset."));
+			}
+			USkinnedMeshComponent* BodySkinned = Cast<USkinnedMeshComponent>(BodyOrHeadMeshComponent);
+			USkeletalMeshComponent* BodySkel = Cast<USkeletalMeshComponent>(BodyOrHeadMeshComponent);
+			if (!BodySkel && BodySkinned && BodySkinned->LeaderPoseComponent.IsValid())
+			{
+				BodySkel = Cast<USkeletalMeshComponent>(BodySkinned->LeaderPoseComponent.Get());
+			}
+			if (!IsValid(BodySkinned) || BodySkinned->IsTemplate() || !BodySkinned->IsRegistered())
+			{
+				return FailWith(TEXT("GROOM_GRAVITY_INVALID_INPUT"), TEXT("BodyOrHeadMeshComponent must be a live registered USkinnedMeshComponent."));
+			}
+			if (OptionalAnimationAsset != nullptr &&
+				(!IsValid(OptionalAnimationAsset) || OptionalAnimationAsset->IsA<UAnimMontage>() ||
+				 OptionalAnimationAsset->IsValidAdditive() || OptionalAnimationAsset->GetPlayLength() <= 0.01f))
+			{
+				return FailWith(TEXT("GROOM_GRAVITY_INVALID_INPUT"), TEXT("OptionalAnimationAsset must be a valid non-additive UAnimSequenceBase with PlayLength > 0.01s."));
+			}
+			UWorld* LiveWorld = GroomComp->GetWorld() ? GroomComp->GetWorld() : BodySkinned->GetWorld();
+			if (!IsValid(LiveWorld))
+			{
+				return FailWith(TEXT("GROOM_GRAVITY_INVALID_INPUT"), TEXT("Components are not registered in a valid UWorld."));
+			}
+
+			Report.GroomTargetName = GroomComp->GetName();
+			Report.BodyTargetName = BodySkinned->GetName();
+			Report.AnimationName = OptionalAnimationAsset ? OptionalAnimationAsset->GetName() : TEXT("LivePose");
+
+			// Resolve Head/Face skeletal component and companion body/face mesh for collision checks
+			USkinnedMeshComponent* CompanionFace = FindCompanionFaceSkinnedComponent(BodySkinned);
+			USkinnedMeshComponent* HeadOwnerSkinned = IsValid(CompanionFace) ? CompanionFace : BodySkinned;
+			int32 HeadBoneIdx = INDEX_NONE;
+			if (IsValid(HeadOwnerSkinned) && HeadOwnerSkinned->GetSkinnedAsset())
+			{
+				const FReferenceSkeleton& HRef = HeadOwnerSkinned->GetSkinnedAsset()->GetRefSkeleton();
+				const TCHAR* HeadNames[] = { TEXT("head"), TEXT("Head"), TEXT("mixamorig:Head"), TEXT("neck_02"), TEXT("neck_01") };
+				for (const TCHAR* HN : HeadNames)
+				{
+					HeadBoneIdx = HRef.FindBoneIndex(FName(HN));
+					if (HeadBoneIdx != INDEX_NONE) break;
+				}
+			}
+
+			const bool bHasAnim = (OptionalAnimationAsset != nullptr && IsValid(BodySkel));
+			TArray<USkeletalMeshComponent*> IntermediateComps;
+			USkeletalMeshComponent* AnimDriver = bHasAnim
+				? ResolveExternalAnimationDriverComponent(BodySkel, Config.OptionalAnimationDriverComponent, &IntermediateComps)
+				: BodySkel;
+			const bool bHasExternalDriver = (bHasAnim && IsValid(AnimDriver) && AnimDriver != BodySkel);
+
+			struct FAnimSnap
+			{
+				EAnimationMode::Type Mode = EAnimationMode::AnimationBlueprint;
+				FSingleAnimationPlayData Data;
+				bool bHadSNI = false;
+				TWeakObjectPtr<UAnimationAsset> Asset;
+				float Time = 0.0f;
+				float Rate = 1.0f;
+				bool bPlay = false;
+				bool bLoop = false;
+			};
+			auto SaveSnap = [](USkeletalMeshComponent* C) -> FAnimSnap
+			{
+				FAnimSnap S;
+				if (!IsValid(C)) return S;
+				S.Mode = C->GetAnimationMode();
+				S.Data = C->AnimationData;
+				if (UAnimSingleNodeInstance* SNI = (S.Mode == EAnimationMode::AnimationSingleNode) ? C->GetSingleNodeInstance() : nullptr)
+				{
+					S.bHadSNI = true;
+					S.Asset = SNI->GetCurrentAsset();
+					S.Time = SNI->GetCurrentTime();
+					S.bPlay = SNI->IsPlaying();
+					S.bLoop = SNI->IsLooping();
+					S.Rate = SNI->GetPlayRate();
+				}
+				return S;
+			};
+			const FAnimSnap PrevDriverSnap = bHasAnim ? SaveSnap(AnimDriver) : FAnimSnap();
+
+			FSkeletalAuditGuardOptions GuardOpts;
+			GuardOpts.bEnableEditorAnimation = true;
+			GuardOpts.bForceEnableAnimation = bHasAnim;
+			FScopedSkeletalAuditGuard DriverGuard;
+			if (bHasExternalDriver) DriverGuard.Attach(AnimDriver, GuardOpts);
+			TArray<TWeakObjectPtr<USkeletalMeshComponent>> WeakInterms;
+			TArray<FScopedSkeletalAuditGuard> IntermGuards;
+			for (USkeletalMeshComponent* IC : IntermediateComps)
+			{
+				if (IsValid(IC) && IC != AnimDriver && IC != BodySkel)
+				{
+					WeakInterms.Add(IC);
+					IntermGuards.Emplace(IC, GuardOpts);
+				}
+			}
+			FScopedSkeletalAuditGuard BodyGuard;
+			if (IsValid(BodySkel)) BodyGuard.Attach(BodySkel, GuardOpts);
+
+			// Guard & tick a separate CopyPoseFromMesh CompanionFace (standard split MetaHuman Face_AnimBP)
+			// when Body was passed as BodyOrHeadMeshComponent so Face + attached Hair actually pitch with Body!
+			USkeletalMeshComponent* CompanionFaceSkel = Cast<USkeletalMeshComponent>(CompanionFace);
+			const bool bTickSeparateCompanionFace = (bHasAnim && IsValid(CompanionFaceSkel) &&
+				CompanionFaceSkel != BodySkel && CompanionFaceSkel != AnimDriver &&
+				!IntermediateComps.Contains(CompanionFaceSkel) &&
+				!CompanionFaceSkel->LeaderPoseComponent.IsValid());
+			FScopedSkeletalAuditGuard CompanionFaceGuard;
+			if (bTickSeparateCompanionFace) CompanionFaceGuard.Attach(CompanionFaceSkel, GuardOpts);
+
+			TWeakObjectPtr<UGroomComponent> WeakGroom(GroomComp);
+			TWeakObjectPtr<USkeletalMeshComponent> WeakDriver(AnimDriver);
+			TWeakObjectPtr<USkeletalMeshComponent> WeakBodySkel(BodySkel);
+			TWeakObjectPtr<USkinnedMeshComponent> WeakBodySkinned(BodySkinned);
+			TWeakObjectPtr<USkinnedMeshComponent> WeakFace(CompanionFace);
+			TWeakObjectPtr<USkeletalMeshComponent> WeakFaceSkel(CompanionFaceSkel);
+			TWeakObjectPtr<UWorld> WeakWorld(LiveWorld);
+
+			ON_SCOPE_EXIT
+			{
+				if (Config.bRestoreStateOnExit && bHasAnim)
+				{
+					if (USkeletalMeshComponent* D = WeakDriver.Get(); IsValid(D))
+					{
+						if (PrevDriverSnap.Mode == EAnimationMode::AnimationSingleNode)
+						{
+							D->SetAnimationMode(EAnimationMode::AnimationSingleNode);
+							D->AnimationData = PrevDriverSnap.Data;
+							D->SetAnimation(PrevDriverSnap.bHadSNI ? PrevDriverSnap.Asset.Get() : PrevDriverSnap.Data.AnimToPlay.Get());
+							D->SetPlayRate(PrevDriverSnap.Rate);
+							D->SetPosition(PrevDriverSnap.Time, false);
+							if (PrevDriverSnap.bPlay) D->Play(PrevDriverSnap.bLoop);
+							else D->Stop();
+						}
+						else
+						{
+							D->AnimationData = PrevDriverSnap.Data;
+							D->SetAnimationMode(PrevDriverSnap.Mode);
+						}
+						D->TickAnimation(0.0f, false);
+						if (USkeletalMeshComponent* D2 = WeakDriver.Get(); IsValid(D2))
+						{
+							D2->RefreshBoneTransforms(nullptr);
+							FinalizeBoneTransformsAndRefreshFollowers(D2, true);
+						}
+					}
+					for (const TWeakObjectPtr<USkeletalMeshComponent>& WeakIC : WeakInterms)
+					{
+						if (USkeletalMeshComponent* IC = WeakIC.Get(); IsValid(IC))
+						{
+							IC->TickAnimation(0.0f, false);
+							if (USkeletalMeshComponent* IC2 = WeakIC.Get(); IsValid(IC2))
+							{
+								IC2->RefreshBoneTransforms(nullptr);
+								FinalizeBoneTransformsAndRefreshFollowers(IC2, true);
+							}
+						}
+					}
+					if (bHasExternalDriver)
+					{
+						if (USkeletalMeshComponent* B = WeakBodySkel.Get(); IsValid(B))
+						{
+							B->TickAnimation(0.0f, false);
+							if (USkeletalMeshComponent* B2 = WeakBodySkel.Get(); IsValid(B2))
+							{
+								B2->RefreshBoneTransforms(nullptr);
+								FinalizeBoneTransformsAndRefreshFollowers(B2, true);
+							}
+						}
+					}
+					if (bTickSeparateCompanionFace)
+					{
+						if (USkeletalMeshComponent* F = WeakFaceSkel.Get(); IsValid(F))
+						{
+							F->TickAnimation(0.0f, false);
+							if (USkeletalMeshComponent* F2 = WeakFaceSkel.Get(); IsValid(F2))
+							{
+								F2->RefreshBoneTransforms(nullptr);
+								FinalizeBoneTransformsAndRefreshFollowers(F2, true);
+							}
+						}
+					}
+					// Reset & re-prime Groom Niagara simulation onto the restored upright pose!
+					if (UGroomComponent* GC = WeakGroom.Get(); IsValid(GC) && GC->IsRegistered())
+					{
+						GC->UpdateComponentToWorld();
+						GC->ResetSimulation();
+						FlushAndPrimeGroomNiagaraSimulation(GC, {});
+					}
+				}
+				if (UWorld* W = WeakWorld.Get(); IsValid(W)) W->SendAllEndOfFrameUpdates();
+			};
+
+			if (bHasAnim && IsValid(AnimDriver))
+			{
+				AnimDriver->SetAnimationMode(EAnimationMode::AnimationSingleNode);
+				if (AnimDriver->GetSingleNodeInstance() == nullptr) AnimDriver->InitAnim(true);
+				AnimDriver->SetAnimation(OptionalAnimationAsset);
+				AnimDriver->Stop();
+			}
+
+			const bool bHardwareRhi = (!GUsingNullRHI && GDynamicRHI != nullptr && FApp::CanEverRender());
+			const bool bZeroRbfCrashHazard = HasZeroRbfGlobalInterpolationRdgCrashHazard(GroomComp, nullptr);
+			const float ClipLen = bHasAnim ? FMath::Max(OptionalAnimationAsset->GetPlayLength(), 0.05f) : 0.25f;
+			const float SafeHz = FMath::Clamp(Config.SubstepHz, 20.0f, 120.0f);
+			const int32 NumCheckpoints = bHasAnim ? FMath::Clamp(Config.CheckpointCount, 4, 24) : 2;
+			FCaptureSession Session(LiveWorld, 128, /*bInEnableHardwareRhi=*/(bHardwareRhi && !bZeroRbfCrashHazard));
+
+			if (bHardwareRhi && !bZeroRbfCrashHazard)
+			{
+				TArray<bool> ReadyGroups;
+				CollectReadyGroomGuideGroups(GroomComp, ReadyGroups);
+				TArray<UPrimitiveComponent*> WarmupComps;
+				WarmupComps.Add(GroomComp);
+				if (IsValid(BodySkinned)) WarmupComps.AddUnique(BodySkinned);
+				if (IsValid(CompanionFace)) WarmupComps.AddUnique(CompanionFace);
+				const FBox WarmBox = GroomComp->Bounds.GetBox().IsValid ? GroomComp->Bounds.GetBox() : FBox(GroomComp->GetComponentLocation() - FVector(25.0), GroomComp->GetComponentLocation() + FVector(25.0));
+				const FVector WarmC = WarmBox.GetCenter();
+				const FVector WarmCam = WarmC + FVector(0.0, 90.0, 10.0);
+				Session.WarmupVirtualTextures(WarmupComps, WarmCam, (WarmC - WarmCam).Rotation(), false, 38.0f, 1, /*bEnableHairStrands=*/true);
+				FlushAndPrimeGroomNiagaraSimulation(GroomComp, ReadyGroups);
+				if (!WeakGroom.IsValid() || !WeakBodySkinned.IsValid())
+				{
+					return FailWith(TEXT("GROOM_INVALID_COMPONENT"), TEXT("Groom or Body became invalid during GPU simulation warmup."));
+				}
+			}
+
+			auto StepPoseAndGroom = [&](float AnimT, float Dt)
+			{
+				if (bHasAnim)
+				{
+					if (bHasExternalDriver)
+					{
+						if (USkeletalMeshComponent* D = WeakDriver.Get(); IsValid(D) && D->IsRegistered())
+						{
+							D->SetPosition(AnimT, false);
+							D->TickAnimation(Dt, false);
+							if (!WeakDriver.IsValid()) return;
+							D->RefreshBoneTransforms(nullptr);
+							if (!WeakDriver.IsValid()) return;
+							FinalizeBoneTransformsAndRefreshFollowers(D, false);
+						}
+						for (const TWeakObjectPtr<USkeletalMeshComponent>& WeakIC : WeakInterms)
+						{
+							if (USkeletalMeshComponent* IC = WeakIC.Get(); IsValid(IC) && IC->IsRegistered())
+							{
+								IC->TickAnimation(Dt, false);
+								if (!WeakIC.IsValid()) return;
+								IC->RefreshBoneTransforms(nullptr);
+								if (!WeakIC.IsValid()) return;
+								FinalizeBoneTransformsAndRefreshFollowers(IC, false);
+							}
+						}
+					}
+					if (USkeletalMeshComponent* B = WeakBodySkel.Get(); IsValid(B) && B->IsRegistered())
+					{
+						if (!bHasExternalDriver) B->SetPosition(AnimT, false);
+						B->TickAnimation(Dt, false);
+						if (!WeakBodySkel.IsValid()) return;
+						B->RefreshBoneTransforms(nullptr);
+						if (!WeakBodySkel.IsValid()) return;
+						FinalizeBoneTransformsAndRefreshFollowers(B, true);
+						TickActorNonSkeletalHelperComponents(B->GetOwner(), Dt);
+					}
+					if (bTickSeparateCompanionFace)
+					{
+						if (USkeletalMeshComponent* F = WeakFaceSkel.Get(); IsValid(F) && F->IsRegistered())
+						{
+							F->TickAnimation(Dt, false);
+							if (!WeakFaceSkel.IsValid()) return;
+							F->RefreshBoneTransforms(nullptr);
+							if (!WeakFaceSkel.IsValid()) return;
+							FinalizeBoneTransformsAndRefreshFollowers(F, true);
+						}
+					}
+				}
+				if (UGroomComponent* GC = WeakGroom.Get(); IsValid(GC) && GC->IsRegistered())
+				{
+					GC->UpdateComponentToWorld();
+					static_cast<UActorComponent*>(GC)->TickComponent(Dt, LEVELTICK_All, &GC->PrimaryComponentTick);
+					if (UGroomComponent* GC2 = WeakGroom.Get(); IsValid(GC2) && GC2->IsRegistered() && !bZeroRbfCrashHazard)
+					{
+						StepGroomNiagaraSimulationOneSubstep(GC2, Dt);
+					}
+				}
+				if (UWorld* W = WeakWorld.Get(); IsValid(W))
+				{
+					++GFrameCounter;
+					if (W->Scene) W->Scene->IncrementFrameNumber();
+					W->SendAllEndOfFrameUpdates();
+				}
+			};
+
+			TArray<FGroomGravityCheckpointInput> Checkpoints;
+			Checkpoints.Reserve(NumCheckpoints);
+			TArray<FOpticsVertexOffender> AllOffenders;
+			TMap<int32, FVector> BaselineHeadLocalTips;
+			TMap<int32, FVector> BaselineHeadLocalRoots;
+			int32 BaselineStrandCount = 0;
+			double SumFreeStrandLenCm = 0.0;
+			int32 FreeStrandLenSamples = 0;
+			int32 AuditedStrands = 0;
+			bool bReadAnyDeformedGpu = false;
+			FVector BaselineHeadUpLocal = FVector::UpVector;
+			FVector BaselineHeadFwdLocal = FVector::RightVector;
+			FVector PlotSideFwdAxis = FVector::RightVector;
+			TArray<FVector> SnapStrands[3];
+			TArray<FVector> SnapHeadPts[3];
+			float BestPitchSnap = -1.0f;
+
+			for (int32 cp = 0; cp < NumCheckpoints; ++cp)
+			{
+				const float TargetT = (NumCheckpoints > 1)
+					? (static_cast<float>(cp) / static_cast<float>(NumCheckpoints - 1)) * ClipLen
+					: 0.0f;
+				if (cp > 0)
+				{
+					const float PrevT = (static_cast<float>(cp - 1) / static_cast<float>(NumCheckpoints - 1)) * ClipLen;
+					const int32 Steps = FMath::Max(1, FMath::CeilToInt((TargetT - PrevT) * SafeHz));
+					const float Dt = (TargetT - PrevT) / static_cast<float>(Steps);
+					for (int32 s = 1; s <= Steps; ++s)
+					{
+						StepPoseAndGroom(FMath::Lerp(PrevT, TargetT, static_cast<float>(s) / static_cast<float>(Steps)), Dt);
+					}
+				}
+				else
+				{
+					StepPoseAndGroom(0.0f, 1.0f / SafeHz);
+				}
+
+				if (!WeakGroom.IsValid() || !WeakBodySkinned.IsValid()) break;
+
+				bool bRenderedGpuHair = false;
+				if (bHardwareRhi && !bZeroRbfCrashHazard)
+				{
+					TArray<UPrimitiveComponent*> ShowComps;
+					ShowComps.Add(WeakGroom.Get());
+					ShowComps.AddUnique(WeakBodySkinned.Get());
+					if (WeakFace.IsValid()) ShowComps.AddUnique(WeakFace.Get());
+					FBox CurBox = WeakGroom->Bounds.GetBox();
+					if (!CurBox.IsValid || CurBox.GetSize().Size() < 1.0)
+					{
+						CurBox = FBox(WeakGroom->GetComponentLocation() - FVector(25.0), WeakGroom->GetComponentLocation() + FVector(25.0));
+					}
+					const FVector Ctr = CurBox.GetCenter();
+					const double Dist = FMath::Max(CurBox.GetSize().GetMax() * 2.2, 65.0);
+					const FVector CamLoc = Ctr + FVector(Dist * 0.45, Dist * 0.85, 10.0);
+					FAovFrame DummyAov;
+					bRenderedGpuHair = Session.CaptureAovFrame(ShowComps, CamLoc, (Ctr - CamLoc).Rotation(), false, 38.0f, false, true, DummyAov, /*bEnableHair=*/true);
+					if (!WeakGroom.IsValid() || !WeakBodySkinned.IsValid()) break;
+				}
+
+				// Capture current GPU/CPU strand geometry
+				FActualGpuGroomReadbackData GroomData;
+				bool bDeformed = false;
+				if (!ReadActualGpuGroomStrandsInternal(WeakGroom.Get(), GroomData, &bDeformed, nullptr, /*bJustRenderedViaSceneCapture=*/bRenderedGpuHair) ||
+					GroomData.WorldPoints.Num() < 2)
+				{
+					continue;
+				}
+				if (bDeformed) bReadAnyDeformedGpu = true;
+
+				// Read live Head transform & face/body geometry for penetration checks
+				FTransform HeadXf = WeakGroom->GetComponentTransform();
+				USkinnedMeshComponent* CurHeadOwner = WeakFace.IsValid() ? WeakFace.Get() : WeakBodySkinned.Get();
+				if (HeadBoneIdx != INDEX_NONE && IsValid(CurHeadOwner))
+				{
+					TryGetValidBoneWorldTransform(CurHeadOwner, HeadBoneIdx, HeadXf, true);
+				}
+				const FIntrinsicCharacterFrame CurFrame = DeriveIntrinsicCharacterFrame(WeakBodySkinned.Get(), true);
+				if (cp == 0)
+				{
+					PlotSideFwdAxis = CurFrame.FwdAxis.GetSafeNormal();
+					if (PlotSideFwdAxis.IsNearlyZero()) PlotSideFwdAxis = FVector::RightVector;
+					BaselineHeadUpLocal = HeadXf.InverseTransformVectorNoScale(FVector::UpVector).GetSafeNormal();
+					BaselineHeadFwdLocal = HeadXf.InverseTransformVectorNoScale(CurFrame.FwdAxis).GetSafeNormal();
+					if (BaselineHeadUpLocal.IsNearlyZero()) BaselineHeadUpLocal = FVector::UpVector;
+					if (BaselineHeadFwdLocal.IsNearlyZero()) BaselineHeadFwdLocal = FVector::RightVector;
+				}
+				const FVector CurHeadUpW = HeadXf.TransformVectorNoScale(BaselineHeadUpLocal).GetSafeNormal();
+				const FVector CurHeadFwdW = HeadXf.TransformVectorNoScale(BaselineHeadFwdLocal).GetSafeNormal();
+				const float PitchDownDeg = static_cast<float>(FMath::RadiansToDegrees(
+					FMath::Acos(FMath::Clamp(FVector::DotProduct(CurHeadUpW, FVector::UpVector), -1.0, 1.0))));
+
+				// Partition strand ranges via PointTypes (1 = Root, 2 = End)
+				TArray<TPair<int32, int32>> StrandRanges;
+				int32 CurStart = 0;
+				for (int32 i = 0; i < GroomData.WorldPoints.Num(); ++i)
+				{
+					const uint8 PT = GroomData.PointTypes.IsValidIndex(i) ? GroomData.PointTypes[i] : 0u;
+					if (PT == 1u && i > CurStart)
+					{
+						StrandRanges.Emplace(CurStart, i);
+						CurStart = i;
+					}
+					else if (PT == 2u)
+					{
+						StrandRanges.Emplace(CurStart, i + 1);
+						CurStart = i + 1;
+					}
+				}
+				if (CurStart < GroomData.WorldPoints.Num()) StrandRanges.Emplace(CurStart, GroomData.WorldPoints.Num());
+				if (StrandRanges.Num() == 0) continue;
+				if (cp == 0) BaselineStrandCount = StrandRanges.Num();
+
+				const int32 StrandStep = FMath::Max(1, StrandRanges.Num() / 512);
+				FGroomGravityCheckpointInput CIn;
+				CIn.TimeSec = TargetT;
+				CIn.HeadPitchDownDeg = PitchDownDeg;
+
+				// Extract real head/face + upper-body (+ external body driver when caller passed Face!)
+				// surface triangles & normal-gated point cloud for true 1D signed-winding skull/face/shoulder penetration!
+				FActualGpuMeshReadbackData HeadGeo, BodyGeo, DriverGeo;
+				ExtractActualWorldGeometryForPrimitive(CurHeadOwner, HeadGeo);
+				const bool bHasSeparateBody = (WeakBodySkinned.IsValid() && WeakBodySkinned.Get() != CurHeadOwner);
+				if (bHasSeparateBody)
+				{
+					ExtractActualWorldGeometryForPrimitive(WeakBodySkinned.Get(), BodyGeo);
+				}
+				const bool bHasSeparateDriverBody = (bHasExternalDriver && WeakDriver.IsValid() &&
+					WeakDriver.Get() != CurHeadOwner && WeakDriver.Get() != WeakBodySkinned.Get());
+				if (bHasSeparateDriverBody)
+				{
+					ExtractActualWorldGeometryForPrimitive(WeakDriver.Get(), DriverGeo);
+				}
+
+				FVector HeadCenterW = HeadXf.GetLocation();
+				double HeadEstRadCm = 9.0;
+				if (HeadGeo.WorldPositions.Num() >= 16)
+				{
+					FBox HB(ForceInit);
+					for (int32 vi = 0; vi < HeadGeo.WorldPositions.Num(); vi += FMath::Max(1, HeadGeo.WorldPositions.Num() / 512))
+					{
+						const FVector& HP = HeadGeo.WorldPositions[vi];
+						if (FMath::IsFinite(HP.X) && FMath::IsFinite(HP.Y) && FMath::IsFinite(HP.Z) &&
+							FVector::DistSquared(HP, HeadXf.GetLocation()) <= 24.0 * 24.0)
+						{
+							HB += HP;
+						}
+					}
+					if (HB.IsValid)
+					{
+						HeadCenterW = HB.GetCenter();
+						HeadEstRadCm = FMath::Clamp(HB.GetExtent().GetMin() * 0.82, 5.5, 11.5);
+					}
+				}
+
+				struct FCollisionSurfTri { FVector P0, P1, P2, OutN; };
+				TArray<FCollisionSurfTri> SurfTris;
+				TMap<FIntVector, TArray<int32, TInlineAllocator<8>>> SurfTriGrid;
+				TArray<FVector> CloudPts, CloudNorms;
+				constexpr double SurfCellCm = 3.5;
+				const double MaxCollisionDistSq = 48.0 * 48.0; // covers full head, face, neck, and upper shoulders/chest
+				auto AccumSurfaceMesh = [&](const FActualGpuMeshReadbackData& MeshData)
+				{
+					for (int32 vi = 0; vi < MeshData.WorldPositions.Num(); ++vi)
+					{
+						if (MeshData.ValidSectionVertexMask.IsValidIndex(vi) && !MeshData.ValidSectionVertexMask[vi]) continue;
+						const FVector& P = MeshData.WorldPositions[vi];
+						if (!FMath::IsFinite(P.X) || !FMath::IsFinite(P.Y) || !FMath::IsFinite(P.Z)) continue;
+						if (FVector::DistSquared(P, HeadCenterW) > MaxCollisionDistSq) continue;
+						const FVector N = (MeshData.WorldNormals.IsValidIndex(vi) && !MeshData.WorldNormals[vi].IsNearlyZero())
+							? MeshData.WorldNormals[vi].GetSafeNormal()
+							: (P - HeadCenterW).GetSafeNormal();
+						CloudPts.Add(P);
+						CloudNorms.Add(N);
+					}
+					for (int32 t = 0; t + 2 < MeshData.Indices.Num(); t += 3)
+					{
+						const int32 I0 = static_cast<int32>(MeshData.Indices[t]);
+						const int32 I1 = static_cast<int32>(MeshData.Indices[t + 1]);
+						const int32 I2 = static_cast<int32>(MeshData.Indices[t + 2]);
+						if (!MeshData.WorldPositions.IsValidIndex(I0) || !MeshData.WorldPositions.IsValidIndex(I1) || !MeshData.WorldPositions.IsValidIndex(I2)) continue;
+						if (MeshData.ValidSectionVertexMask.IsValidIndex(I0) && !MeshData.ValidSectionVertexMask[I0]) continue;
+						if (MeshData.ValidSectionVertexMask.IsValidIndex(I1) && !MeshData.ValidSectionVertexMask[I1]) continue;
+						if (MeshData.ValidSectionVertexMask.IsValidIndex(I2) && !MeshData.ValidSectionVertexMask[I2]) continue;
+						const FVector& P0 = MeshData.WorldPositions[I0];
+						const FVector& P1 = MeshData.WorldPositions[I1];
+						const FVector& P2 = MeshData.WorldPositions[I2];
+						if (!FMath::IsFinite(P0.X) || !FMath::IsFinite(P1.X) || !FMath::IsFinite(P2.X)) continue;
+						const FVector Cent = (P0 + P1 + P2) / 3.0;
+						if (FVector::DistSquared(Cent, HeadCenterW) > MaxCollisionDistSq) continue;
+						FVector FN = FVector::CrossProduct(P2 - P0, P1 - P0).GetSafeNormal();
+						if (FN.IsNearlyZero()) continue;
+						if (MeshData.WorldNormals.IsValidIndex(I0) && MeshData.WorldNormals.IsValidIndex(I1) && MeshData.WorldNormals.IsValidIndex(I2))
+						{
+							const FVector AvgN = (MeshData.WorldNormals[I0] + MeshData.WorldNormals[I1] + MeshData.WorldNormals[I2]).GetSafeNormal();
+							if (!AvgN.IsNearlyZero() && FVector::DotProduct(FN, AvgN) < 0.0) FN = -FN;
+						}
+						const int32 TIdx = SurfTris.Add({ P0, P1, P2, FN });
+						const FBox TB = (FBox(ForceInit) + P0 + P1 + P2).ExpandBy(0.2);
+						const FVector RMin = TB.Min - HeadCenterW;
+						const FVector RMax = TB.Max - HeadCenterW;
+						const FIntVector CMin(FMath::FloorToInt(RMin.X / SurfCellCm), FMath::FloorToInt(RMin.Y / SurfCellCm), FMath::FloorToInt(RMin.Z / SurfCellCm));
+						const FIntVector CMax(FMath::FloorToInt(RMax.X / SurfCellCm), FMath::FloorToInt(RMax.Y / SurfCellCm), FMath::FloorToInt(RMax.Z / SurfCellCm));
+						if ((CMax.X - CMin.X) > 20 || (CMax.Y - CMin.Y) > 20 || (CMax.Z - CMin.Z) > 20) continue;
+						for (int32 cz = CMin.Z; cz <= CMax.Z; ++cz)
+							for (int32 cy = CMin.Y; cy <= CMax.Y; ++cy)
+								for (int32 cx = CMin.X; cx <= CMax.X; ++cx)
+									SurfTriGrid.FindOrAdd(FIntVector(cx, cy, cz)).Add(TIdx);
+					}
+				};
+				AccumSurfaceMesh(HeadGeo);
+				if (bHasSeparateBody) AccumSurfaceMesh(BodyGeo);
+				if (bHasSeparateDriverBody) AccumSurfaceMesh(DriverGeo);
+
+				FNormalGatedPointCloud SurfCloud;
+				const bool bHasRealSurfaceMesh = (CloudPts.Num() >= 16 && SurfTris.Num() >= 8);
+				if (bHasRealSurfaceMesh)
+				{
+					SurfCloud.Build(CloudPts, CloudNorms, 2.5);
+				}
+
+				auto IsFiniteVec = [](const FVector& V) -> bool
+				{
+					return FMath::IsFinite(V.X) && FMath::IsFinite(V.Y) && FMath::IsFinite(V.Z);
+				};
+
+				double SumTipShiftMm = 0.0;
+				int32 TipShiftCnt = 0;
+				int32 GravAlignedTips = 0;
+				int32 AnteriorFaceStrands = 0;
+				int32 SampledStrands = 0;
+				TArray<int32> RayCandTris;
+				TSet<int32> SeenRayTris;
+				const bool bStrandCountMatchesBaseline = (StrandRanges.Num() == BaselineStrandCount);
+
+				for (int32 sr = 0; sr < StrandRanges.Num(); sr += StrandStep)
+				{
+					const int32 S0 = StrandRanges[sr].Key;
+					const int32 S1 = StrandRanges[sr].Value;
+					if (S1 - S0 < 2) continue;
+
+					const FVector& RootW = GroomData.WorldPoints[S0];
+					if (!IsFiniteVec(RootW)) continue;
+
+					// Handle HairLengthScale < 1.0 trimmed (+Inf) tips by locating the last finite vertex on the strand!
+					int32 TipIdx = S1 - 1;
+					while (TipIdx > S0 && !IsFiniteVec(GroomData.WorldPoints[TipIdx]))
+					{
+						--TipIdx;
+					}
+					if (TipIdx <= S0) continue;
+					const FVector& TipW = GroomData.WorldPoints[TipIdx];
+					++SampledStrands;
+
+					double StrandLenCm = 0.0;
+					for (int32 p = S0; p < TipIdx; ++p)
+					{
+						const FVector& PA = GroomData.WorldPoints[p];
+						const FVector& PB = GroomData.WorldPoints[p + 1];
+						if (!IsFiniteVec(PA) || !IsFiniteVec(PB)) continue;
+						const double SegCm = FVector::Distance(PA, PB);
+						StrandLenCm += SegCm;
+						if (SegCm > 12.0) ++CIn.ExplodedStrandSegmentCount;
+					}
+					if (cp == 0)
+					{
+						SumFreeStrandLenCm += StrandLenCm;
+						++FreeStrandLenSamples;
+					}
+
+					const FVector RootLocal = HeadXf.InverseTransformPositionNoScale(RootW);
+					const FVector TipLocal = HeadXf.InverseTransformPositionNoScale(TipW);
+					if (cp == 0)
+					{
+						BaselineHeadLocalRoots.Add(sr, RootLocal);
+						BaselineHeadLocalTips.Add(sr, TipLocal);
+					}
+					else if (bStrandCountMatchesBaseline)
+					{
+						if (const FVector* BaseRoot = BaselineHeadLocalRoots.Find(sr))
+						{
+							const double RootDriftMm = FVector::Distance(RootLocal, *BaseRoot) * 10.0;
+							CIn.MaxScalpRootDetachmentMm = FMath::Max(CIn.MaxScalpRootDetachmentMm, static_cast<float>(RootDriftMm));
+						}
+						if (const FVector* BaseTip = BaselineHeadLocalTips.Find(sr))
+						{
+							const FVector TipDeltaW = HeadXf.TransformVectorNoScale(TipLocal - *BaseTip);
+							const double DownShiftMm = FMath::Max(0.0, -TipDeltaW.Z * 10.0);
+							SumTipShiftMm += DownShiftMm;
+							++TipShiftCnt;
+						}
+					}
+
+					const FVector RootToTipDir = (TipW - RootW).GetSafeNormal();
+					if (!RootToTipDir.IsNearlyZero() && FVector::DotProduct(RootToTipDir, -FVector::UpVector) >= 0.573) // <= 55 deg from -Z
+					{
+						++GravAlignedTips;
+					}
+
+					// Check if tip hangs across the anterior face mask zone (in front of head center & below eye/brow)
+					const FVector TipRelH = TipW - HeadCenterW;
+					if (FVector::DotProduct(TipRelH, CurHeadFwdW) > HeadEstRadCm * 0.55 &&
+						FMath::Abs(FVector::DotProduct(TipRelH, CurHeadUpW)) <= HeadEstRadCm * 1.15)
+					{
+						++AnteriorFaceStrands;
+					}
+
+					// Real surface-normal + 1D signed-winding interior penetration audit on non-root finite strand vertices!
+					for (int32 p = S0 + 1; p <= TipIdx; ++p)
+					{
+						const FVector& PW = GroomData.WorldPoints[p];
+						if (!IsFiniteVec(PW)) continue;
+						++CIn.TotalAuditedPointCount;
+
+						if (bHasRealSurfaceMesh)
+						{
+							if (FVector::DistSquared(PW, HeadCenterW) > MaxCollisionDistSq) continue;
+							double NearDistCm = 0.0;
+							const int32 NearIdx = SurfCloud.QueryNearestIndex(PW, NearDistCm, 3, nullptr, ENearestNormalPolicy::ClosestEuclidean);
+							if (NearIdx == INDEX_NONE || NearDistCm > 7.5) continue;
+							const FVector& SurfP = SurfCloud.Points[NearIdx];
+							const FVector& SurfN = SurfCloud.Normals[NearIdx];
+							const double SignedDepthCm = FVector::DotProduct(PW - SurfP, SurfN);
+							if (SignedDepthCm < -0.20) // > 2.0 mm behind nearest head/face/body skin surface
+							{
+								// Confirm genuine interior penetration via 1D signed solid-winding ray along SurfN
+								RayCandTris.Reset();
+								SeenRayTris.Reset();
+								for (int32 step = 0; step <= 6; ++step)
+								{
+									const FVector SRel = (PW + SurfN * (static_cast<double>(step) * 3.0)) - HeadCenterW;
+									const FIntVector C(FMath::FloorToInt(SRel.X / SurfCellCm), FMath::FloorToInt(SRel.Y / SurfCellCm), FMath::FloorToInt(SRel.Z / SurfCellCm));
+									for (int32 dz = -1; dz <= 1; ++dz)
+										for (int32 dy = -1; dy <= 1; ++dy)
+											for (int32 dx = -1; dx <= 1; ++dx)
+												if (const auto* Bucket = SurfTriGrid.Find(C + FIntVector(dx, dy, dz)))
+													for (int32 TI : *Bucket)
+													{
+														bool bAlready = false;
+														SeenRayTris.Add(TI, &bAlready);
+														if (!bAlready) RayCandTris.Add(TI);
+													}
+								}
+								if (RayCandTris.Num() > 0 && ConfirmInteriorPointBySignedRayWinding(
+									PW, SurfN, 22.0, RayCandTris,
+									[&](int32 TI, FVector& O0, FVector& O1, FVector& O2, FVector& ON) -> bool
+									{
+										O0 = SurfTris[TI].P0; O1 = SurfTris[TI].P1; O2 = SurfTris[TI].P2; ON = SurfTris[TI].OutN;
+										return true;
+									}))
+								{
+									++CIn.DynamicPenetratingPointCount;
+									const float PenMm = static_cast<float>(-SignedDepthCm * 10.0);
+									CIn.WorstPenetrationMm = FMath::Max(CIn.WorstPenetrationMm, PenMm);
+									FOpticsVertexOffender Off;
+									Off.VertexIndex = p;
+									Off.FrameIndex = cp;
+									Off.IssueType = TEXT("GROOM_DYNAMIC_PENETRATION");
+									Off.RegionName = TEXT("HeadOrUpperBody");
+									Off.LocationCm = PW;
+									Off.SeverityMm = PenMm;
+									Off.SecondaryMetricMm = -PenMm;
+									Off.Detail = FString::Printf(TEXT("cp=%d(t=%.2fs) strand=%d pt=%d Pen=%.1fmm World=(%.1f,%.1f,%.1f)"),
+										cp, TargetT, sr, p, PenMm, PW.X, PW.Y, PW.Z);
+									if (AllOffenders.Num() < 8)
+									{
+										AllOffenders.Add(MoveTemp(Off));
+									}
+									else
+									{
+										int32 MinIdx = 0;
+										for (int32 oi = 1; oi < AllOffenders.Num(); ++oi)
+										{
+											if (AllOffenders[oi].SeverityMm < AllOffenders[MinIdx].SeverityMm) MinIdx = oi;
+										}
+										if (Off.SeverityMm > AllOffenders[MinIdx].SeverityMm)
+										{
+											AllOffenders[MinIdx] = MoveTemp(Off);
+										}
+									}
+								}
+							}
+						}
+					}
+				}
+
+				AuditedStrands = FMath::Max(AuditedStrands, SampledStrands);
+				if (TipShiftCnt > 0) CIn.GravityTipShiftMm = static_cast<float>(SumTipShiftMm / static_cast<double>(TipShiftCnt));
+				if (SampledStrands > 0)
+				{
+					CIn.GravityAlignmentRatio = static_cast<float>(GravAlignedTips) / static_cast<float>(SampledStrands);
+					CIn.AnteriorFaceStrandFraction = static_cast<float>(AnteriorFaceStrands) / static_cast<float>(SampledStrands);
+				}
+
+				if (cp == 0) { SnapStrands[0] = GroomData.WorldPoints; SnapHeadPts[0] = HeadGeo.WorldPositions; }
+				if (PitchDownDeg > BestPitchSnap) { BestPitchSnap = PitchDownDeg; SnapStrands[1] = GroomData.WorldPoints; SnapHeadPts[1] = HeadGeo.WorldPositions; }
+				if (cp == NumCheckpoints - 1) { SnapStrands[2] = GroomData.WorldPoints; SnapHeadPts[2] = HeadGeo.WorldPositions; }
+
+				Checkpoints.Add(CIn);
+			}
+
+			const float MeanLenCm = (FreeStrandLenSamples > 0) ? static_cast<float>(SumFreeStrandLenCm / static_cast<double>(FreeStrandLenSamples)) : 0.0f;
+			FGroomGravityDrapeReport FinalRep = EvaluateGroomGravityDrapeFromCheckpoints(Checkpoints, MeanLenCm, Config);
+			FinalRep.bUsedHardwareRhi = bHardwareRhi;
+			FinalRep.bReadActualGpuStrandVram = bReadAnyDeformedGpu;
+			FinalRep.GroomTargetName = Report.GroomTargetName;
+			FinalRep.BodyTargetName = Report.BodyTargetName;
+			FinalRep.AnimationName = Report.AnimationName;
+			FinalRep.AuditedStrandCount = AuditedStrands;
+			AllOffenders.Sort([](const FOpticsVertexOffender& A, const FOpticsVertexOffender& B) { return A.SeverityMm > B.SeverityMm; });
+			if (AllOffenders.Num() > 8) AllOffenders.SetNum(8);
+			FinalRep.TopOffenders = MoveTemp(AllOffenders);
+
+			if (!Config.OptionalDiagnosticStripPngPath.IsEmpty() && SnapStrands[0].Num() > 0)
+			{
+				const int32 Res = FMath::Clamp(Config.StripResolution, 192, 512);
+				const int32 HeaderH = 28, FooterH = 40;
+				const int32 W = Res * 4, H = HeaderH + Res + FooterH;
+				TArray<FColor> Canvas;
+				Canvas.Init(FColor(16, 19, 25, 255), W * H);
+				for (int32 y = 0; y < HeaderH; ++y)
+					for (int32 x = 0; x < W; ++x)
+						Canvas[y * W + x] = FColor(26, 30, 38, 255);
+
+				auto PlotHairPanel = [&](int32 PIdx, const TArray<FVector>& HeadPts, const TArray<FVector>& Strands)
+				{
+					const int32 X0 = PIdx * Res;
+					FBox B(ForceInit);
+					for (int32 i = 0; i < Strands.Num(); i += FMath::Max(1, Strands.Num() / 2048))
+						if (FMath::IsFinite(Strands[i].X) && FMath::IsFinite(Strands[i].Y) && FMath::IsFinite(Strands[i].Z)) B += Strands[i];
+					if (!B.IsValid) return;
+					const FVector Ctr = B.GetCenter();
+					const double HalfS = FMath::Max(B.GetExtent().GetMax() * 1.25, 18.0);
+					const double PxPerCm = static_cast<double>(Res - 20) / (2.0 * HalfS);
+					const int32 CX = X0 + Res / 2, CY = HeaderH + Res / 2;
+					for (int32 i = 0; i < HeadPts.Num(); i += FMath::Max(1, HeadPts.Num() / 3000))
+					{
+						if (!FMath::IsFinite(HeadPts[i].X) || FVector::DistSquared(HeadPts[i], Ctr) > HalfS * HalfS * 2.5) continue;
+						const FVector Rel = HeadPts[i] - Ctr;
+						const int32 PX = FMath::Clamp(CX + FMath::RoundToInt(FVector::DotProduct(Rel, PlotSideFwdAxis) * PxPerCm), X0 + 2, X0 + Res - 3);
+						const int32 PY = FMath::Clamp(CY - FMath::RoundToInt(Rel.Z * PxPerCm), HeaderH + 2, HeaderH + Res - 3);
+						Canvas[PY * W + PX] = FColor(195, 160, 138, 255);
+					}
+					for (int32 i = 0; i < Strands.Num(); i += FMath::Max(1, Strands.Num() / 6000))
+					{
+						if (!FMath::IsFinite(Strands[i].X) || !FMath::IsFinite(Strands[i].Y) || !FMath::IsFinite(Strands[i].Z)) continue;
+						const FVector Rel = Strands[i] - Ctr;
+						const int32 PX = FMath::Clamp(CX + FMath::RoundToInt(FVector::DotProduct(Rel, PlotSideFwdAxis) * PxPerCm), X0 + 2, X0 + Res - 3);
+						const int32 PY = FMath::Clamp(CY - FMath::RoundToInt(Rel.Z * PxPerCm), HeaderH + 2, HeaderH + Res - 3);
+						Canvas[PY * W + PX] = FColor(110, 215, 255, 255);
+					}
+				};
+				PlotHairPanel(0, SnapHeadPts[0], SnapStrands[0]);
+				PlotHairPanel(1, SnapHeadPts[1], SnapStrands[1]);
+				PlotHairPanel(2, SnapHeadPts[2], SnapStrands[2]);
+
+				// Panel 4: Head pitch & gravity tip shift graph
+				const int32 GX0 = Res * 3 + 16, GX1 = Res * 4 - 14;
+				const int32 GY0 = HeaderH + 20, GY1 = HeaderH + Res - 20;
+				DrawRectOutline(Canvas, W, H, GX0, GY0, GX1, GY1, FColor(56, 64, 78, 255), 1);
+				if (Checkpoints.Num() >= 2)
+				{
+					for (int32 i = 0; i + 1 < Checkpoints.Num(); ++i)
+					{
+						const int32 PX0 = GX0 + FMath::RoundToInt((static_cast<float>(i) / (Checkpoints.Num() - 1)) * (GX1 - GX0));
+						const int32 PX1 = GX0 + FMath::RoundToInt((static_cast<float>(i + 1) / (Checkpoints.Num() - 1)) * (GX1 - GX0));
+						const int32 YP0 = GY1 - FMath::RoundToInt(FMath::Clamp(Checkpoints[i].HeadPitchDownDeg / 100.0f, 0.0f, 1.0f) * (GY1 - GY0));
+						const int32 YP1 = GY1 - FMath::RoundToInt(FMath::Clamp(Checkpoints[i + 1].HeadPitchDownDeg / 100.0f, 0.0f, 1.0f) * (GY1 - GY0));
+						DrawLineSegment(Canvas, W, H, PX0, YP0, PX1, YP1, FColor(255, 215, 75, 255), 2);
+						const int32 YS0 = GY1 - FMath::RoundToInt(FMath::Clamp(Checkpoints[i].GravityTipShiftMm / 40.0f, 0.0f, 1.0f) * (GY1 - GY0));
+						const int32 YS1 = GY1 - FMath::RoundToInt(FMath::Clamp(Checkpoints[i + 1].GravityTipShiftMm / 40.0f, 0.0f, 1.0f) * (GY1 - GY0));
+						DrawLineSegment(Canvas, W, H, PX0, YS0, PX1, YS1, FColor(88, 215, 255, 255), 2);
+					}
+				}
+				for (int32 p = 0; p < 4; ++p)
+					DrawRectOutline(Canvas, W, H, p * Res, HeaderH, (p + 1) * Res - 1, HeaderH + Res - 1, FColor(58, 66, 82, 255), 1);
+				DrawBitmapText(Canvas, W, H, TEXT("1: UPRIGHT HAIR"), 8, 8, FColor(240, 244, 250, 255), 1);
+				DrawBitmapText(Canvas, W, H, TEXT("2: PEAK BOW / ALL4S"), Res + 8, 8, FColor(240, 244, 250, 255), 1);
+				DrawBitmapText(Canvas, W, H, TEXT("3: STANDUP RECOVERY"), Res * 2 + 8, 8, FColor(255, 215, 120, 255), 1);
+				DrawBitmapText(Canvas, W, H, TEXT("4: PITCH VS TIP SHIFT"), Res * 3 + 8, 8, FColor(120, 235, 255, 255), 1);
+				const FString Footer = FString::Printf(
+					TEXT("GROOM GRAVITY %s (%s) | LEN=%.1fCM PITCH=%.0fDEG TIPSHIFT=%.1fMM ALIGN=%.0f%% PEN=%d(%.1fMM) FACE_DELTA=%.2f"),
+					FinalRep.bPassed ? TEXT("PASS") : TEXT("FAIL"),
+					*FinalRep.FailureCode,
+					FinalRep.MeanFreeStrandLengthCm,
+					FinalRep.PeakHeadPitchDownDeg,
+					FinalRep.PeakGravityTipShiftMm,
+					FinalRep.PeakGravityAlignmentRatio * 100.0f,
+					FinalRep.PeakDynamicPenetratingPointCount,
+					FinalRep.WorstDynamicPenetrationMm,
+					FinalRep.StandUpResidualFaceDelta);
+				DrawBitmapText(Canvas, W, H, Footer, 10, HeaderH + Res + 12,
+					FinalRep.bPassed ? FColor(84, 232, 136, 255) : FColor(255, 96, 96, 255), 1);
+				const FString FullPath = FPaths::ConvertRelativePathToFull(Config.OptionalDiagnosticStripPngPath);
+				IFileManager::Get().MakeDirectory(*FPaths::GetPath(FullPath), true);
+				if (SaveColorBufferToPng(FullPath, W, H, Canvas))
+				{
+					FinalRep.DiagnosticStripPngPath = FullPath;
+				}
+			}
+
+			FinalRep.SummaryLog = FString::Printf(
+				TEXT("[AgentDataOptics — GroomGravity] %s (%s) Groom=%s Body=%s Anim=%s Checkpoints=%d Strands=%d Len=%.1fcm RHI=%s GpuVram=%d | PeakPitch=%.1fdeg TipShift=%.1fmm Align=%.0f%% | DynPen=%d(%.2f%%,%.1fmm) | StandUpFaceDelta=%.2f | Exploded=%d RootDrift=%.1fmm"),
+				FinalRep.bPassed ? TEXT("PASS") : TEXT("FAIL"),
+				*FinalRep.FailureCode,
+				*FinalRep.GroomTargetName,
+				*FinalRep.BodyTargetName,
+				*FinalRep.AnimationName,
+				FinalRep.EvaluatedCheckpointCount,
+				FinalRep.AuditedStrandCount,
+				FinalRep.MeanFreeStrandLengthCm,
+				FinalRep.bUsedHardwareRhi ? TEXT("GPU") : TEXT("CPU"),
+				FinalRep.bReadActualGpuStrandVram ? 1 : 0,
+				FinalRep.PeakHeadPitchDownDeg,
+				FinalRep.PeakGravityTipShiftMm,
+				FinalRep.PeakGravityAlignmentRatio * 100.0f,
+				FinalRep.PeakDynamicPenetratingPointCount,
+				FinalRep.PeakDynamicPenetratingRatio * 100.0f,
+				FinalRep.WorstDynamicPenetrationMm,
+				FinalRep.StandUpResidualFaceDelta,
+				FinalRep.PeakExplodedStrandSegmentCount,
+				FinalRep.MaxScalpRootDetachmentMm);
+			SerializeGroomGravityReportJson(FinalRep);
+			return FinalRep;
 		}
 	}
 }

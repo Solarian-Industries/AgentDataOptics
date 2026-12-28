@@ -62,6 +62,7 @@ namespace ADO_NS
 			FVector CharLeft = FVector::XAxisVector;
 			FVector CharFwd = FVector::YAxisVector;
 			int32 PelvisIdx = INDEX_NONE;
+			int32 NeckIdx = INDEX_NONE;
 			int32 ThighL = INDEX_NONE;
 			int32 ThighR = INDEX_NONE;
 			int32 CalfL = INDEX_NONE;
@@ -163,6 +164,7 @@ namespace ADO_NS
 
 			if (OutLM.PelvisIdx != INDEX_NONE && NeckIdx != INDEX_NONE)
 			{
+				OutLM.NeckIdx = NeckIdx;
 				const FVector U = (BoneCS[NeckIdx].GetTranslation() - BoneCS[OutLM.PelvisIdx].GetTranslation()).GetSafeNormal();
 				if (!U.IsNearlyZero()) OutLM.CharUp = U;
 			}
@@ -1154,6 +1156,22 @@ namespace ADO_NS
 				Root->SetNumberField(TEXT("peak_ankle_stride_sep_cm"), Report.PeakAnkleStrideSepCm);
 				Root->SetNumberField(TEXT("hem_girth_to_stride_envelope_ratio"), Report.HemGirthToStrideEnvelopeRatio);
 				Root->SetNumberField(TEXT("peak_walk_waist_pouch_bulge_mm"), Report.PeakWalkWaistPouchBulgeMm);
+				TArray<TSharedPtr<FJsonValue>> OffArr;
+				for (const FOpticsVertexOffender& Off : Report.TopOffenders)
+				{
+					TSharedRef<FJsonObject> O = MakeShared<FJsonObject>();
+					O->SetNumberField(TEXT("vertex_index"), Off.VertexIndex);
+					O->SetNumberField(TEXT("frame_index"), Off.FrameIndex);
+					O->SetStringField(TEXT("issue_type"), Off.IssueType);
+					O->SetStringField(TEXT("region"), Off.RegionName);
+					O->SetNumberField(TEXT("severity_mm"), Off.SeverityMm);
+					O->SetNumberField(TEXT("x_cm"), Off.LocationCm.X);
+					O->SetNumberField(TEXT("y_cm"), Off.LocationCm.Y);
+					O->SetNumberField(TEXT("z_cm"), Off.LocationCm.Z);
+					O->SetStringField(TEXT("detail"), Off.Detail);
+					OffArr.Add(MakeShared<FJsonValueObject>(O));
+				}
+				Root->SetArrayField(TEXT("top_offenders"), OffArr);
 				Root->SetStringField(TEXT("diagnostic_strip_png_path"), Report.DiagnosticStripPngPath);
 
 				FString OutStr;
@@ -1512,39 +1530,54 @@ namespace ADO_NS
 				Report.BaselineHemLateralWidthCm = LatWidthCm;
 				BaselineHemAbsZ = static_cast<double>(Report.DetectedFloorZCm) + static_cast<double>(MeanAboveFloorCm);
 
-				// Measure closed-skirt hem loop circumference via 24 azimuthal sector mean points
+				// Measure pose-invariant closed-skirt hem loop circumference from the rest-pose garment mesh
+				// (immune to frame-0 stride pose or gravity collapse, avoiding 30+ cm swings on the identical mesh!).
 				if (!Report.bDetectedBifurcatedTrousers)
 				{
-					FVector2D HemMean2D[24];
-					int32 HemSecCnt[24] = {};
-					for (int32 s = 0; s < 24; ++s) HemMean2D[s] = FVector2D::ZeroVector;
+					FVector RestHemCenter = FVector::ZeroVector;
+					int32 RestHemCnt = 0;
 					for (const int32 hv : HemVertices)
 					{
-						if (!LiveGarmentPos.IsValidIndex(hv) || LiveGarmentPos[hv].ContainsNaN()) continue;
-						const FVector RelH = FVector(LiveGarmentPos[hv]) - PelvisPtAtSample;
-						const double HL = FVector::DotProduct(RelH, CharLeft);
-						const double HF = FVector::DotProduct(RelH, CharFwd);
-						double Ang = FMath::Atan2(HF, HL) + PI;
-						const int32 Sec = FMath::Clamp(FMath::FloorToInt32(static_cast<float>(Ang / (2.0 * PI) * 24.0)), 0, 23);
-						HemMean2D[Sec] += FVector2D(HL, HF);
-						++HemSecCnt[Sec];
-					}
-					TArray<FVector2D> OrderedLoop;
-					for (int32 s = 0; s < 24; ++s)
-					{
-						if (HemSecCnt[s] > 0)
+						if (RawGarmentSurf.RestPos.IsValidIndex(hv) && !RawGarmentSurf.RestPos[hv].ContainsNaN())
 						{
-							OrderedLoop.Add(HemMean2D[s] / static_cast<double>(HemSecCnt[s]));
+							RestHemCenter += FVector(RawGarmentSurf.RestPos[hv]);
+							++RestHemCnt;
 						}
 					}
-					if (OrderedLoop.Num() >= 12)
+					if (RestHemCnt >= 12)
 					{
-						double PerimCm = 0.0;
-						for (int32 i = 0; i < OrderedLoop.Num(); ++i)
+						RestHemCenter /= static_cast<double>(RestHemCnt);
+						FVector2D HemMean2D[24];
+						int32 HemSecCnt[24] = {};
+						for (int32 s = 0; s < 24; ++s) HemMean2D[s] = FVector2D::ZeroVector;
+						for (const int32 hv : HemVertices)
 						{
-							PerimCm += FVector2D::Distance(OrderedLoop[i], OrderedLoop[(i + 1) % OrderedLoop.Num()]);
+							if (!RawGarmentSurf.RestPos.IsValidIndex(hv) || RawGarmentSurf.RestPos[hv].ContainsNaN()) continue;
+							const FVector RelH = FVector(RawGarmentSurf.RestPos[hv]) - RestHemCenter;
+							const double HL = FVector::DotProduct(RelH, CharLeft);
+							const double HF = FVector::DotProduct(RelH, CharFwd);
+							const double Ang = FMath::Atan2(HF, HL) + PI;
+							const int32 Sec = FMath::Clamp(FMath::FloorToInt32(static_cast<float>(Ang / (2.0 * PI) * 24.0)), 0, 23);
+							HemMean2D[Sec] += FVector2D(HL, HF);
+							++HemSecCnt[Sec];
 						}
-						Report.MeasuredHemCircumferenceCm = static_cast<float>(PerimCm);
+						TArray<FVector2D> OrderedLoop;
+						for (int32 s = 0; s < 24; ++s)
+						{
+							if (HemSecCnt[s] > 0)
+							{
+								OrderedLoop.Add(HemMean2D[s] / static_cast<double>(HemSecCnt[s]));
+							}
+						}
+						if (OrderedLoop.Num() >= 12)
+						{
+							double PerimCm = 0.0;
+							for (int32 i = 0; i < OrderedLoop.Num(); ++i)
+							{
+								PerimCm += FVector2D::Distance(OrderedLoop[i], OrderedLoop[(i + 1) % OrderedLoop.Num()]);
+							}
+							Report.MeasuredHemCircumferenceCm = static_cast<float>(PerimCm);
+						}
 					}
 				}
 
@@ -1573,64 +1606,89 @@ namespace ADO_NS
 				}
 			}
 
-			// Evaluate 12-sector azimuthal shin wrap around left & right lower legs
+			// Evaluate per-height-slice 12-sector azimuthal shin wrap around left & right lower legs
+			// (evaluates 3 thin calf slices independently and assigns each cloth vertex strictly to its nearest leg
+			// so two adjacent legs standing normally never union-saturate to 9/12..12/12!).
 			float CheckpointPeakShinWrap = 0.0f;
 			const int32 CalfIndices[2] = { LM.CalfL, LM.CalfR };
 			const int32 FootIndices[2] = { LM.FootL, LM.FootR };
+			const bool bHasBothShins = (LM.CalfL != INDEX_NONE && LM.FootL != INDEX_NONE && LM.CalfR != INDEX_NONE && LM.FootR != INDEX_NONE);
+			FVector ShinKnee[2] = { FVector::ZeroVector, FVector::ZeroVector };
+			FVector ShinAnkle[2] = { FVector::ZeroVector, FVector::ZeroVector };
+			FVector ShinDirArr[2] = { -CharUp, -CharUp };
+			double ShinLenArr[2] = { 0.0, 0.0 };
+			for (int32 s = 0; s < 2; ++s)
+			{
+				if (CalfIndices[s] != INDEX_NONE && FootIndices[s] != INDEX_NONE)
+				{
+					ShinKnee[s] = TransformBodyBonePt(CalfIndices[s]);
+					ShinAnkle[s] = TransformBodyBonePt(FootIndices[s]);
+					const FVector SV = ShinAnkle[s] - ShinKnee[s];
+					ShinLenArr[s] = SV.Size();
+					if (ShinLenArr[s] >= 6.0) ShinDirArr[s] = SV / ShinLenArr[s];
+				}
+			}
 			for (int32 side = 0; side < 2; ++side)
 			{
-				if (CalfIndices[side] == INDEX_NONE || FootIndices[side] == INDEX_NONE) continue;
-				const FVector KneeP = TransformBodyBonePt(CalfIndices[side]);
-				const FVector AnkleP = TransformBodyBonePt(FootIndices[side]);
-				const FVector ShinVec = AnkleP - KneeP;
-				const double ShinLen = ShinVec.Size();
-				if (ShinLen < 6.0) continue;
-				const FVector ShinDir = ShinVec / ShinLen;
+				if (ShinLenArr[side] < 6.0) continue;
+				const FVector& KneeP = ShinKnee[side];
+				const FVector& AnkleP = ShinAnkle[side];
+				const FVector& ShinDir = ShinDirArr[side];
+				const double ShinLen = ShinLenArr[side];
+				const int32 OtherSide = 1 - side;
 				const FVector ShinMid = 0.5 * (KneeP + AnkleP);
 				const double ShinMidAboveFloor = FVector::DotProduct(ShinMid, CharUp) - static_cast<double>(Report.DetectedFloorZCm);
 
 				// Only audit shin wrap if the baseline garment actually hangs down into shin range!
 				if (static_cast<double>(Report.BaselineHemMeanAboveFloorCm) > ShinMidAboveFloor + 6.0) continue;
 
-				// Estimate shin skin radius from lower-leg body vertices near this shin axis
 				TArray<float> SkinRads;
 				for (const int32 bv : LowerLegAndFootBodyVerts)
 				{
 					if (BodyVertIsFoot[bv] || !LiveBodyPos.IsValidIndex(bv)) continue;
 					const FVector BP(LiveBodyPos[bv]);
 					const double T = FVector::DotProduct(BP - KneeP, ShinDir) / ShinLen;
-					if (T < 0.20 || T > 0.80) continue;
+					if (T < 0.25 || T > 0.75) continue;
 					const FVector Perp = (BP - KneeP) - ShinDir * (T * ShinLen);
 					const double R = Perp.Size();
-					if (R > 1.5 && R < 11.0) SkinRads.Add(static_cast<float>(R));
+					if (R > 1.5 && R < 10.5) SkinRads.Add(static_cast<float>(R));
 				}
 				SkinRads.Sort();
-				const double EstShinRadCm = (SkinRads.Num() >= 4) ? static_cast<double>(PercentileSorted(SkinRads, 0.70f)) : 4.8;
-				const double WrapDistLimitCm = EstShinRadCm + 1.5; // within 15 mm of shin skin
+				const double EstShinRadCm = (SkinRads.Num() >= 4) ? static_cast<double>(PercentileSorted(SkinRads, 0.70f)) : 4.5;
+				const double WrapDistLimitCm = EstShinRadCm + 1.25; // within 12.5 mm of shin skin
 
 				FVector BasisA = FVector::CrossProduct(ShinDir, CharFwd).GetSafeNormal();
 				if (BasisA.IsNearlyZero()) BasisA = CharLeft;
 				const FVector BasisB = FVector::CrossProduct(ShinDir, BasisA).GetSafeNormal();
 
-				uint32 WrappedBits = 0;
+				uint32 SliceWrappedBits[3] = { 0u, 0u, 0u };
 				for (int32 gv = 0; gv < LiveGarmentPos.Num(); ++gv)
 				{
 					if (!OuterGarmentMask[gv] || IsArmGarmentVert[gv] || LiveGarmentPos[gv].ContainsNaN()) continue;
 					const FVector GP(LiveGarmentPos[gv]);
 					const double T = FVector::DotProduct(GP - KneeP, ShinDir) / ShinLen;
-					if (T < 0.20 || T > 0.80) continue;
+					if (T < 0.25 || T >= 0.75) continue;
 					const FVector Perp = (GP - KneeP) - ShinDir * (T * ShinLen);
-					const double R = Perp.Size();
-					if (R <= WrapDistLimitCm)
+					const double R2 = Perp.SizeSquared();
+					if (R2 > WrapDistLimitCm * WrapDistLimitCm) continue;
+					// Ensure this garment vertex belongs strictly to THIS leg's side rather than the adjacent opposite leg
+					if (bHasBothShins && ShinLenArr[OtherSide] >= 6.0)
 					{
-						const double Ang = FMath::Atan2(FVector::DotProduct(Perp, BasisB), FVector::DotProduct(Perp, BasisA)) + PI;
-						const int32 Sec = FMath::Clamp(FMath::FloorToInt32(static_cast<float>(Ang / (2.0 * PI) * 12.0)), 0, 11);
-						WrappedBits |= (1u << Sec);
+						const double TOth = FMath::Clamp(FVector::DotProduct(GP - ShinKnee[OtherSide], ShinDirArr[OtherSide]) / ShinLenArr[OtherSide], 0.0, 1.0);
+						const FVector ClosestOth = ShinKnee[OtherSide] + ShinDirArr[OtherSide] * (TOth * ShinLenArr[OtherSide]);
+						if (FVector::DistSquared(GP, ClosestOth) < R2) continue;
 					}
+					const int32 SliceIdx = FMath::Clamp(FMath::FloorToInt((T - 0.25) / (0.50 / 3.0)), 0, 2);
+					const double Ang = FMath::Atan2(FVector::DotProduct(Perp, BasisB), FVector::DotProduct(Perp, BasisA)) + PI;
+					const int32 Sec = FMath::Clamp(FMath::FloorToInt32(static_cast<float>(Ang / (2.0 * PI) * 12.0)), 0, 11);
+					SliceWrappedBits[SliceIdx] |= (1u << Sec);
 				}
-				int32 WrappedCount = 0;
-				for (int32 s = 0; s < 12; ++s) if (WrappedBits & (1u << s)) ++WrappedCount;
-				CheckpointPeakShinWrap = FMath::Max(CheckpointPeakShinWrap, static_cast<float>(WrappedCount) / 12.0f);
+				for (int32 sl = 0; sl < 3; ++sl)
+				{
+					int32 WrappedCount = 0;
+					for (int32 s = 0; s < 12; ++s) if (SliceWrappedBits[sl] & (1u << s)) ++WrappedCount;
+					CheckpointPeakShinWrap = FMath::Max(CheckpointPeakShinWrap, static_cast<float>(WrappedCount) / 12.0f);
+				}
 			}
 
 			// Evaluate lower-leg & dorsal-instep vertices tunneling outside an enclosing closed skirt shell
@@ -1665,9 +1723,8 @@ namespace ADO_NS
 					if (BodyRad < 1.0) continue;
 					const FVector2D BodyDir2D(BL / BodyRad, BF / BodyRad);
 
-					// Require BZ to sit strictly above this azimuthal sector's lower-edge hem opening (P20 of live HemVertices
-					// within +-25 deg, +1.5 cm clearance) so bare ankles/feet beneath a stride-tilted front hem are never
-					// misclassified as wall tunneling, without letting the top of the 6 cm HemVertices band suppress real pokes.
+					// Require BZ to sit cleanly above this azimuthal sector's hem opening (P35 + 2.0 cm clearance)
+					// so bare ankles/heels peeking beneath a stride-tilted hem do not false-fire as wall tunneling.
 					SectorHemZs.Reset();
 					for (const int32 hv : HemVertices)
 					{
@@ -1686,8 +1743,8 @@ namespace ADO_NS
 					if (SectorHemZs.Num() > 0)
 					{
 						SectorHemZs.Sort();
-						const double SectorBottomEdgeZ = static_cast<double>(PercentileSorted(SectorHemZs, 0.20f));
-						EffectiveSectorHemFloorZ = FMath::Max(GlobalHemCoverFloorZ, SectorBottomEdgeZ + 1.5);
+						const double SectorBottomEdgeZ = static_cast<double>(PercentileSorted(SectorHemZs, 0.35f));
+						EffectiveSectorHemFloorZ = FMath::Max(GlobalHemCoverFloorZ, SectorBottomEdgeZ + 2.0);
 					}
 					if (BZ < EffectiveSectorHemFloorZ) continue;
 
@@ -1696,68 +1753,164 @@ namespace ADO_NS
 					{
 						if (!OuterGarmentMask[gv] || IsArmGarmentVert[gv] || LiveGarmentPos[gv].ContainsNaN()) continue;
 						const FVector GP(LiveGarmentPos[gv]);
-						if (FMath::Abs(FVector::DotProduct(GP, CharUp) - BZ) > 2.8) continue;
+						if (FMath::Abs(FVector::DotProduct(GP, CharUp) - BZ) > 2.2) continue;
 						const double GL = FVector::DotProduct(GP - PelvisCenter, CharLeft);
 						const double GF = FVector::DotProduct(GP - PelvisCenter, CharFwd);
 						const double GRad = FMath::Sqrt(GL * GL + GF * GF);
 						if (GRad < 0.5) continue;
-						if ((GL * BodyDir2D.X + GF * BodyDir2D.Y) / GRad >= 0.866) // within +-30 deg cone
+						if ((GL * BodyDir2D.X + GF * BodyDir2D.Y) / GRad >= 0.906) // within +-25 deg cone
 						{
 							MaxSkirtRadInSector = FMath::Max(MaxSkirtRadInSector, GRad);
 						}
 					}
-					if (MaxSkirtRadInSector > 0.0 && BodyRad > MaxSkirtRadInSector + 0.45)
+					if (MaxSkirtRadInSector > 0.0 && BodyRad > MaxSkirtRadInSector + 0.80)
 					{
 						++TunnelVerts;
+						if (Report.TopOffenders.Num() < 24)
+						{
+							FOpticsVertexOffender Off;
+							Off.VertexIndex = bv;
+							Off.FrameIndex = CheckpointIdx;
+							Off.IssueType = TEXT("LOWER_LEG_TUNNEL");
+							Off.RegionName = BodyVertIsFoot[bv] ? TEXT("Foot") : TEXT("Shin");
+							Off.LocationCm = BP;
+							Off.SeverityMm = static_cast<float>((BodyRad - MaxSkirtRadInSector) * 10.0);
+							Off.SecondaryMetricMm = static_cast<float>((BZ - EffectiveSectorHemFloorZ) * 10.0);
+							Off.Detail = FString::Printf(
+								TEXT("cp=%d v=%d %s Breakthrough=%.1fmm AboveHem=%.1fmm Pos=(%.1f,%.1f,%.1f)"),
+								CheckpointIdx, bv, *Off.RegionName, Off.SeverityMm, Off.SecondaryMetricMm, BP.X, BP.Y, BP.Z);
+							Report.TopOffenders.Add(MoveTemp(Off));
+						}
 					}
 				}
 			}
 
-			// Measure mid-walk anterior waist-pouch outward bulge across [PelvisZ + 2..28 cm]
+			// Measure mid-walk anterior waist-pouch outward bulge strictly BELOW the underbust horizon
+			// (derived from skeleton Pelvis->Neck span, NEVER hardcoded +28 cm which reaches XL lower breasts!),
+			// excluding open-front coats/capes (absent midline vertices) and subtracting live Body anterior abdomen bulge!
 			float SampleWaistPouchMm = 0.0f;
-			if (LM.PelvisIdx != INDEX_NONE && (GarmentMaxZ - LivePelvisZ) >= 24.0)
+			FVector SampleWaistPouchPos = FVector::ZeroVector;
+			if (LM.PelvisIdx != INDEX_NONE && (GarmentMaxZ - LivePelvisZ) >= 20.0)
 			{
-				const double WBotZ = LivePelvisZ + 2.0;
-				const double WTopZ = FMath::Min(GarmentMaxZ - 8.0, LivePelvisZ + 28.0);
-				if (WTopZ - WBotZ >= 10.0)
+				double TorsoSpanCm = 48.0;
+				if (LM.NeckIdx != INDEX_NONE)
+				{
+					const double LiveNeckZ = FVector::DotProduct(TransformBodyBonePt(LM.NeckIdx), CharUp);
+					if (LiveNeckZ - LivePelvisZ > 20.0)
+					{
+						TorsoSpanCm = LiveNeckZ - LivePelvisZ;
+					}
+				}
+				const double WBotZ = LivePelvisZ + 1.5;
+				// Strictly below underbust (~0.40 * Pelvis->Neck span, capped <= 20 cm above pelvis!)
+				const double WTopZ = FMath::Min(GarmentMaxZ - 14.0, LivePelvisZ + FMath::Clamp(TorsoSpanCm * 0.40, 12.0, 20.0));
+				if (WTopZ - WBotZ >= 8.0)
 				{
 					constexpr int32 NumWBins = 8;
 					const double WStep = (WTopZ - WBotZ) / static_cast<double>(NumWBins);
 					TArray<float> BinFwds[NumWBins];
+					TArray<float> BodyBinFwds[NumWBins];
+					int32 MidlineCenterCounts[NumWBins] = {};
 					for (int32 gv = 0; gv < LiveGarmentPos.Num(); ++gv)
 					{
 						if (!OuterGarmentMask[gv] || IsArmGarmentVert[gv] || LiveGarmentPos[gv].ContainsNaN()) continue;
 						const FVector RelG = FVector(LiveGarmentPos[gv]) - PelvisPtAtSample;
 						const double GZ = FVector::DotProduct(FVector(LiveGarmentPos[gv]), CharUp);
 						if (GZ < WBotZ || GZ > WTopZ) continue;
-						if (FMath::Abs(FVector::DotProduct(RelG, CharLeft)) > 12.0) continue;
+						const double GLatAbs = FMath::Abs(FVector::DotProduct(RelG, CharLeft));
+						if (GLatAbs > 11.5) continue;
 						const float GF = static_cast<float>(FVector::DotProduct(RelG, CharFwd));
 						if (GF <= 1.0f) continue;
 						const int32 B = FMath::Clamp(FMath::FloorToInt((WTopZ - GZ) / WStep), 0, NumWBins - 1);
 						BinFwds[B].Add(GF);
+						if (GLatAbs <= 3.5) ++MidlineCenterCounts[B];
 					}
-					float BinP85[NumWBins] = {};
-					bool BinOk[NumWBins] = {};
-					int32 FirstB = INDEX_NONE, LastB = INDEX_NONE;
+					int32 OccupiedMidlineBins = 0;
 					for (int32 b = 0; b < NumWBins; ++b)
 					{
-						if (BinFwds[b].Num() >= 3)
-						{
-							BinFwds[b].Sort();
-							BinP85[b] = PercentileSorted(BinFwds[b], 0.85f);
-							BinOk[b] = true;
-							if (FirstB == INDEX_NONE) FirstB = b;
-							LastB = b;
-						}
+						if (MidlineCenterCounts[b] >= 1) ++OccupiedMidlineBins;
 					}
-					if (FirstB != INDEX_NONE && LastB >= FirstB + 3)
+					const bool bOpenVerticalWaistFront = (OccupiedMidlineBins < 4);
+					if (!bOpenVerticalWaistFront)
 					{
-						for (int32 b = FirstB + 1; b < LastB; ++b)
+						for (int32 bv = 0; bv < LiveBodyPos.Num(); ++bv)
 						{
-							if (!BinOk[b]) continue;
-							const float A = static_cast<float>(b - FirstB) / static_cast<float>(LastB - FirstB);
-							const float Chord = FMath::Lerp(BinP85[FirstB], BinP85[LastB], A);
-							SampleWaistPouchMm = FMath::Max(SampleWaistPouchMm, FMath::Max(0.0f, (BinP85[b] - Chord) * 10.0f));
+							if (!BodySkinMask[bv] || LiveBodyPos[bv].ContainsNaN()) continue;
+							const FVector RelB = FVector(LiveBodyPos[bv]) - PelvisPtAtSample;
+							const double BZ = FVector::DotProduct(FVector(LiveBodyPos[bv]), CharUp);
+							if (BZ < WBotZ || BZ > WTopZ) continue;
+							if (FMath::Abs(FVector::DotProduct(RelB, CharLeft)) > 11.5) continue;
+							const float BF = static_cast<float>(FVector::DotProduct(RelB, CharFwd));
+							if (BF <= 0.5f) continue;
+							const int32 B = FMath::Clamp(FMath::FloorToInt((WTopZ - BZ) / WStep), 0, NumWBins - 1);
+							BodyBinFwds[B].Add(BF);
+						}
+						float BinP85[NumWBins] = {};
+						bool BinOk[NumWBins] = {};
+						float BodyBinP85[NumWBins] = {};
+						bool BodyBinOk[NumWBins] = {};
+						int32 FirstB = INDEX_NONE, LastB = INDEX_NONE;
+						for (int32 b = 0; b < NumWBins; ++b)
+						{
+							if (BinFwds[b].Num() >= 3)
+							{
+								BinFwds[b].Sort();
+								BinP85[b] = PercentileSorted(BinFwds[b], 0.85f);
+								BinOk[b] = true;
+								if (FirstB == INDEX_NONE) FirstB = b;
+								LastB = b;
+							}
+							if (BodyBinFwds[b].Num() >= 3)
+							{
+								BodyBinFwds[b].Sort();
+								BodyBinP85[b] = PercentileSorted(BodyBinFwds[b], 0.85f);
+								BodyBinOk[b] = true;
+							}
+						}
+						if (FirstB != INDEX_NONE && LastB >= FirstB + 3)
+						{
+							for (int32 b = FirstB + 1; b < LastB; ++b)
+							{
+								if (!BinOk[b]) continue;
+								// Require a strict local outward peak flanked by deeper valleys above AND below
+								// (matching DrapeAndLayering Section 2b so smooth monotonic loose drapes score 0 mm!).
+								int32 MinAboveIdx = INDEX_NONE;
+								for (int32 sa = FirstB; sa < b; ++sa)
+								{
+									if (BinOk[sa] && (MinAboveIdx == INDEX_NONE || BinP85[sa] < BinP85[MinAboveIdx]))
+									{
+										MinAboveIdx = sa;
+									}
+								}
+								int32 MinBelowIdx = INDEX_NONE;
+								for (int32 sb = b + 1; sb <= LastB; ++sb)
+								{
+									if (BinOk[sb] && (MinBelowIdx == INDEX_NONE || BinP85[sb] < BinP85[MinBelowIdx]))
+									{
+										MinBelowIdx = sb;
+									}
+								}
+								if (MinAboveIdx == INDEX_NONE || MinBelowIdx == INDEX_NONE) continue;
+								if (BinP85[b] <= BinP85[MinAboveIdx] + 0.15f || BinP85[b] <= BinP85[MinBelowIdx] + 0.15f)
+								{
+									continue;
+								}
+								const float A = static_cast<float>(b - MinAboveIdx) / static_cast<float>(MinBelowIdx - MinAboveIdx);
+								const float Chord = FMath::Lerp(BinP85[MinAboveIdx], BinP85[MinBelowIdx], A);
+								float BulgeMm = FMath::Max(0.0f, (BinP85[b] - Chord) * 10.0f);
+								if (BodyBinOk[b] && BodyBinOk[MinAboveIdx] && BodyBinOk[MinBelowIdx])
+								{
+									const float BodyChord = FMath::Lerp(BodyBinP85[MinAboveIdx], BodyBinP85[MinBelowIdx], A);
+									const float BodyBellyMm = FMath::Max(0.0f, (BodyBinP85[b] - BodyChord) * 10.0f);
+									BulgeMm = FMath::Max(0.0f, BulgeMm - BodyBellyMm);
+								}
+								if (BulgeMm > SampleWaistPouchMm)
+								{
+									SampleWaistPouchMm = BulgeMm;
+									const double PeakZ = WTopZ - (static_cast<double>(b) + 0.5) * WStep;
+									SampleWaistPouchPos = PelvisPtAtSample + CharUp * (PeakZ - LivePelvisZ) + CharFwd * static_cast<double>(BinP85[b]);
+								}
+							}
 						}
 					}
 				}
@@ -1774,7 +1927,24 @@ namespace ADO_NS
 			Samp.PeakShinWrapArcFraction = CheckpointPeakShinWrap;
 			Samp.LowerLegTunnelingVertexCount = TunnelVerts;
 			Report.Checkpoints.Add(Samp);
-			Report.PeakWalkWaistPouchBulgeMm = FMath::Max(Report.PeakWalkWaistPouchBulgeMm, SampleWaistPouchMm);
+			if (SampleWaistPouchMm > Report.PeakWalkWaistPouchBulgeMm)
+			{
+				Report.PeakWalkWaistPouchBulgeMm = SampleWaistPouchMm;
+				if (Config.MaxAllowedWalkWaistPouchMm > 0.0f && SampleWaistPouchMm > Config.MaxAllowedWalkWaistPouchMm && Report.TopOffenders.Num() < 24)
+				{
+					FOpticsVertexOffender Off;
+					Off.FrameIndex = CheckpointIdx;
+					Off.IssueType = TEXT("WAIST_POUCH_BUCKLE");
+					Off.RegionName = TEXT("AnteriorWaist");
+					Off.LocationCm = SampleWaistPouchPos;
+					Off.SeverityMm = SampleWaistPouchMm;
+					Off.Detail = FString::Printf(
+						TEXT("cp=%d(t=%.2fs) AnteriorWaistPouch Bulge=%.1fmm > Max=%.1fmm Pos=(%.1f,%.1f,%.1f)"),
+						CheckpointIdx, WalkTimeSec, SampleWaistPouchMm, Config.MaxAllowedWalkWaistPouchMm,
+						SampleWaistPouchPos.X, SampleWaistPouchPos.Y, SampleWaistPouchPos.Z);
+					Report.TopOffenders.Add(MoveTemp(Off));
+				}
+			}
 
 			if (RawP05AboveFloorCm < 0.0f)
 			{
@@ -2522,6 +2692,20 @@ namespace ADO_NS
 		if (Report.PeakLowerLegTunnelingVertexCount >= 4)
 		{
 			Report.FailureCodes.AddUnique(TEXT("GARMENT_FOOT_OR_SHIN_HEM_TUNNELING"));
+		}
+		if (Config.MaxAllowedWalkWaistPouchMm > 0.0f && Report.PeakWalkWaistPouchBulgeMm > Config.MaxAllowedWalkWaistPouchMm)
+		{
+			Report.FailureCodes.AddUnique(TEXT("GARMENT_WALK_WAIST_POUCH_BUCKLE"));
+		}
+
+		// Sort and trim TopOffenders to worst 8
+		Report.TopOffenders.Sort([](const FOpticsVertexOffender& A, const FOpticsVertexOffender& B)
+		{
+			return A.SeverityMm > B.SeverityMm;
+		});
+		if (Report.TopOffenders.Num() > 8)
+		{
+			Report.TopOffenders.SetNum(8);
 		}
 
 		Report.bPassed = (Report.FailureCodes.Num() == 0);

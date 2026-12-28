@@ -47,5 +47,6 @@ namespace ADO_NS
 		const FString& OptionalStripPngPath = TEXT(""),
 		int32 Resolution = 384,
 		float MaxAllowedDeformerPushMm = 25.0f,
-		float MaxAllowedNormalFlipDeg = 75.0f);
+		float MaxAllowedNormalFlipDeg = 75.0f,
+		float MaxAllowedRescuePostClearanceMm = 8.0f);
 }

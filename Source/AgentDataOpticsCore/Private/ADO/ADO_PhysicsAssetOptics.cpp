@@ -22,6 +22,7 @@
 #include "AnimationRuntime.h"
 #include "BoneContainer.h"
 #include "BonePose.h"
+#include "ClothCollisionSource.h"
 #include "ClothingAsset.h"
 #include "Components/PrimitiveComponent.h"
 #include "Components/SkeletalMeshComponent.h"
@@ -183,6 +184,30 @@ namespace ADO_NS
 				for (const TCHAR* Tgt : Targets)
 				{
 					if (Tok == Tgt) return true;
+				}
+			}
+			return false;
+		}
+
+		// Matches exact tokens OR tokens with trailing digit suffixes (e.g. "Spine1", "spine01", "CC_Base_Spine01").
+		static bool HasAnyStemToken(const TArray<FString>& Toks, std::initializer_list<const TCHAR*> Targets)
+		{
+			for (const FString& Tok : Toks)
+			{
+				for (const TCHAR* Tgt : Targets)
+				{
+					const int32 TgtLen = FCString::Strlen(Tgt);
+					if (Tok.Len() < TgtLen || !Tok.StartsWith(Tgt)) continue;
+					bool bSuffixAllDigits = true;
+					for (int32 i = TgtLen; i < Tok.Len(); ++i)
+					{
+						if (!FChar::IsDigit(Tok[i]))
+						{
+							bSuffixAllDigits = false;
+							break;
+						}
+					}
+					if (bSuffixAllDigits) return true;
 				}
 			}
 			return false;
@@ -2463,7 +2488,7 @@ namespace ADO_NS
 				return false;
 			}
 			const TArray<FString> BToks = TokenizeName(BoneName);
-			const bool bIsAxialBridgeBone = HasAnyToken(BToks, { TEXT("pelvis"), TEXT("hips"), TEXT("hip"), TEXT("spine"), TEXT("chest"), TEXT("torso"), TEXT("rib"), TEXT("clavicle") });
+			const bool bIsAxialBridgeBone = HasAnyStemToken(BToks, { TEXT("pelvis"), TEXT("hips"), TEXT("hip"), TEXT("spine"), TEXT("chest"), TEXT("torso"), TEXT("rib"), TEXT("clavicle") });
 			if (!bIsAxialBridgeBone) return false;
 			int32 SIdx = FMath::Clamp(FMath::FloorToInt((Z - BodyMinZ) / SlabHCm), 0, NumBodySlabs - 1);
 			if (BodySlabs[SIdx].Hull2D.Num() < 3)
@@ -2611,10 +2636,148 @@ namespace ADO_NS
 
 		// 4. Uncovered skin check on collider-covered bones (prevents cloth/ragdoll poke-through from undersized capsules)
 		TSet<int32> CoveredBones;
+		TBitArray<> IsSoftTissueBone(false, FMath::Max(NumBones, 1));
+		for (int32 b = 0; b < NumBones; ++b)
+		{
+			const FString BLow = RefSkel.GetBoneName(b).ToString().ToLower();
+			if (BLow.Contains(TEXT("breast")) || BLow.Contains(TEXT("pec")) || BLow.Contains(TEXT("glute")) ||
+				BLow.Contains(TEXT("nipple")) || BLow.StartsWith(TEXT("pp_breast")) || BLow.Contains(TEXT("breastdyn")) ||
+				BLow.Contains(TEXT("pp_glute")))
+			{
+				IsSoftTissueBone[b] = true;
+			}
+		}
+
+		TSet<int32> SoftTissueDynamicCoveredBones;
 		for (const FColliderPrimitiveInstance& Prim : AllPrims)
 		{
 			CoveredBones.Add(Prim.BoneIndex);
+			if (IsSoftTissueBone.IsValidIndex(Prim.BoneIndex) && IsSoftTissueBone[Prim.BoneIndex])
+			{
+				SoftTissueDynamicCoveredBones.Add(Prim.BoneIndex);
+			}
 		}
+		// Only credit soft-tissue child bones that ACTUALLY have a dedicated USkeletalBodySetup in PrimaryPA,
+		// CompanionPA, or an active cloth collision source PhysicsAsset on the audited garment (e.g. dynamic
+		// PP_BreastDyn_* slots whose static RestPose radius may be retracted/zero — NEVER blindly exempt bones
+		// that have no body setup at all!).
+		auto RegisterSoftTissueSetupsFromPA = [&](const UPhysicsAsset* InPA)
+		{
+			if (!IsValid(InPA)) return;
+			for (const TObjectPtr<USkeletalBodySetup>& Setup : InPA->SkeletalBodySetups)
+			{
+				if (!IsValid(Setup)) continue;
+				const int32 BIdx = RefSkel.FindBoneIndex(Setup->BoneName);
+				if (BIdx != INDEX_NONE && IsSoftTissueBone.IsValidIndex(BIdx) && IsSoftTissueBone[BIdx])
+				{
+					SoftTissueDynamicCoveredBones.Add(BIdx);
+				}
+			}
+		};
+		RegisterSoftTissueSetupsFromPA(PrimaryPA);
+		RegisterSoftTissueSetupsFromPA(CompanionPA);
+		if (const USkeletalMeshComponent* GarmentSkelForSources = Cast<USkeletalMeshComponent>(OptionalGarmentMeshOrComponent))
+		{
+			for (const FClothCollisionSource& Src : GarmentSkelForSources->GetClothCollisionSources())
+			{
+				RegisterSoftTissueSetupsFromPA(Src.SourcePhysicsAsset.Get());
+			}
+		}
+
+		// Credit parent torso/pelvis bones ONLY when:
+		//  1) DomBone is NOT itself a soft-tissue bone (so uncovered skin on breast/pec/glute bones still fails!),
+		//  2) DomBone is an ancestor torso/pelvis bone of the covered child soft-tissue bone (supporting digit suffixes
+		//     such as Spine1 / spine01 / CC_Base_Spine01 while excluding unrelated limbs),
+		//  3) the vertex carries >= 0.15 weight on that child soft-tissue bone, lies on the same horizontal & front/back
+		//     hemisphere relative to the child's immediate spine/pelvis parent (projected perpendicular to CharUp so
+		//     vertical pelvis->breast elevation NEVER lets posterior back vertices pass!), AND sits within the child's
+		//     derived vertical soft-tissue band.
+		auto IsTorsoOrPelvisAncestorOf = [&](int32 AncestorIdx, int32 ChildIdx) -> bool
+		{
+			if (AncestorIdx == INDEX_NONE || ChildIdx == INDEX_NONE || AncestorIdx == ChildIdx) return false;
+			const TArray<FString> AncToks = TokenizeName(RefSkel.GetBoneName(AncestorIdx));
+			if (!HasAnyStemToken(AncToks, { TEXT("spine"), TEXT("pelvis"), TEXT("hips"), TEXT("hip"), TEXT("chest"), TEXT("torso"), TEXT("rib"), TEXT("clavicle") }))
+			{
+				return false;
+			}
+			int32 Cur = RefSkel.GetParentIndex(ChildIdx);
+			int32 Guard = 0;
+			while (Cur != INDEX_NONE && Guard++ < 64)
+			{
+				if (Cur == AncestorIdx) return true;
+				Cur = RefSkel.GetParentIndex(Cur);
+			}
+			return false;
+		};
+		const double DerivedCharHeightCm = (BodyMaxZ > BodyMinZ + 10.0) ? (BodyMaxZ - BodyMinZ) : FMath::Max(RestGrid.Bounds.GetSize().Z, 40.0);
+		const double MinSoftTissueHorizCm = FMath::Clamp(DerivedCharHeightCm * 0.006, 0.15, 1.0);
+		const double MinSoftTissueHorizSq = MinSoftTissueHorizCm * MinSoftTissueHorizCm;
+		auto VertexCoveredByChildSoftTissueSlot = [&](int32 VertIdx, int32 DomBone, const FVector& VertPosCS) -> bool
+		{
+			if (SoftTissueDynamicCoveredBones.Num() == 0 || !Mesh.Influences.IsValidIndex(VertIdx)) return false;
+			for (const FBoneWeightPair& BW : Mesh.Influences[VertIdx])
+			{
+				if (BW.Weight < 0.15f || !SoftTissueDynamicCoveredBones.Contains(BW.BoneIndex)) continue;
+				if (!IsTorsoOrPelvisAncestorOf(DomBone, BW.BoneIndex)) continue;
+				if (!RefCS.IsValidIndex(BW.BoneIndex)) continue;
+
+				const FVector ChildPos = RefCS[BW.BoneIndex].GetLocation();
+				// Walk up from BW.BoneIndex (stopping after DomBone) to pick the nearest non-soft-tissue axial
+				// torso/pelvis ancestor with non-degenerate horizontal offset from ChildPos (handles co-located
+				// helper bones AND nested soft-tissue chains like spine_04 -> pp_LeftBreast -> pp_NippleL).
+				int32 RefAnchorIdx = DomBone;
+				int32 Cur = RefSkel.GetParentIndex(BW.BoneIndex);
+				int32 Guard = 0;
+				while (Cur != INDEX_NONE && Guard++ < 64)
+				{
+					const bool bCurIsSoftTissue = IsSoftTissueBone.IsValidIndex(Cur) && IsSoftTissueBone[Cur];
+					if (!bCurIsSoftTissue && RefCS.IsValidIndex(Cur))
+					{
+						const TArray<FString> CurToks = TokenizeName(RefSkel.GetBoneName(Cur));
+						if (HasAnyStemToken(CurToks, { TEXT("spine"), TEXT("pelvis"), TEXT("hips"), TEXT("hip"), TEXT("chest"), TEXT("torso"), TEXT("rib"), TEXT("clavicle") }))
+						{
+							const FVector CandOff = ChildPos - RefCS[Cur].GetLocation();
+							const FVector CandHoriz = CandOff - CharUp * FVector::DotProduct(CandOff, CharUp);
+							if (CandHoriz.SizeSquared() > MinSoftTissueHorizSq)
+							{
+								RefAnchorIdx = Cur;
+								break;
+							}
+						}
+					}
+					if (Cur == DomBone) break;
+					Cur = RefSkel.GetParentIndex(Cur);
+				}
+				if (!RefCS.IsValidIndex(RefAnchorIdx)) continue;
+
+				const FVector AnchorPos = RefCS[RefAnchorIdx].GetLocation();
+				const FVector ChildOff = ChildPos - AnchorPos;
+				const FVector VertOff = VertPosCS - AnchorPos;
+				const FVector ChildHoriz = ChildOff - CharUp * FVector::DotProduct(ChildOff, CharUp);
+				const FVector VertHoriz = VertOff - CharUp * FVector::DotProduct(VertOff, CharUp);
+				// Fail closed if horizontal offset is degenerate (cannot separate anterior vs posterior hemisphere)
+				if (ChildHoriz.SizeSquared() <= MinSoftTissueHorizSq)
+				{
+					continue;
+				}
+				if (FVector::DotProduct(VertHoriz, ChildHoriz) <= 0.0)
+				{
+					continue;
+				}
+				const double ChildFwd = FVector::DotProduct(ChildHoriz, CharFwd);
+				if (FMath::Abs(ChildFwd) > MinSoftTissueHorizCm && (FVector::DotProduct(VertHoriz, CharFwd) * ChildFwd) <= 0.0)
+				{
+					continue;
+				}
+				const double MaxVertBandCm = FMath::Max(DerivedCharHeightCm * 0.14, ChildHoriz.Size() * 1.5);
+				if (FMath::Abs(FVector::DotProduct(VertPosCS - ChildPos, CharUp)) > MaxVertBandCm)
+				{
+					continue;
+				}
+				return true;
+			}
+			return false;
+		};
 		const double GarmentReachMarginCm = FMath::Max(2.5, static_cast<double>(EffectiveGarmentThicknessCm) * 3.0);
 		FVector WorstUncoveredPos = FVector::ZeroVector;
 		for (int32 v = 0; v < Mesh.RestPositions.Num(); ++v)
@@ -2625,6 +2788,11 @@ namespace ADO_NS
 			const FVector3f& Pf = Mesh.RestPositions[v];
 			if (Pf.ContainsNaN() || Pf.GetAbsMax() >= 1.0e5f) continue;
 			const FVector P(Pf);
+			const bool bDomIsSoftTissue = IsSoftTissueBone.IsValidIndex(DomBone) && IsSoftTissueBone[DomBone];
+			if (!bDomIsSoftTissue && VertexCoveredByChildSoftTissueSlot(v, DomBone, P))
+			{
+				continue;
+			}
 
 			if (bHasGarmentScope)
 			{

@@ -10,6 +10,7 @@
 
 #include "CoreMinimal.h"
 #include "ADO/ADO_Config.h"
+#include "ADO/ADO_Types.h"
 
 #ifndef ADO_WITH_BODY_GLOVE_OPTICS
 	#define ADO_WITH_BODY_GLOVE_OPTICS 1
@@ -119,6 +120,97 @@ namespace ADO_NS
 		UObject* OptionalGarmentMeshOrComponent = nullptr,
 		UObject* OptionalStateBGarmentOverride = nullptr,
 		const FBodyGloveOpticsConfig& Config = FBodyGloveOpticsConfig());
+
+	struct FDressedProtrusionPreservationConfig
+	{
+		/** Optional MorphTarget name OR reflected numeric/bool property/setter name on any ActorComponent on Body's Owner Actor (e.g. "ColdVasoconstriction", "VasoconstrictionAlpha", "pp_NippleErect") toggled from StateAValue -> StateBValue and restored on exit. */
+		FName StateBControlName = NAME_None;
+		float StateAValue = 0.0f;
+		float StateBValue = 1.0f;
+
+		/** Optional bone anchoring the apex ROI (e.g. "pp_NippleL", "pp_LeftBreast"); NAME_None uses FocusCenterWorld or auto-locates bilateral breast apex via skeleton landmarks. */
+		FName OptionalFocusBoneName = NAME_None;
+		FVector FocusCenterWorld = FVector::ZeroVector;
+
+		/** Local macro ROI radius (cm) around the anatomical apex (default 6.0 cm). */
+		float FocusRadiusCm = 6.0f;
+
+		/** Fabric protrusion resistance [0..1] (0 = sheer/thin knit, ~0.68 = unlined woven linen, >= 0.88 = rigid/molded/padded shell). */
+		float ExpectedFabricProtrusionResistance = 0.50f;
+
+		/** Set true ONLY for rigid/molded/padded shells (bras, corsets, plate armor) where flattening the underlying body anatomy is physically intended (default false). */
+		bool bExpectRigidShellSuppression = false;
+
+		/** Minimum expected State A -> State B outward apex relief gain (mm) on the bare Body mesh underneath a non-rigid garment before flagging GARMENT_ILLEGAL_BARE_BODY_ANATOMY_SUPPRESSION (default 1.2 mm; <= 0 disables). */
+		float MinExpectedBareBodyReliefGainMm = 1.2f;
+
+		/** Optional explicit minimum expected garment soft-printing relief gain (mm) in State B (< 0 auto-derives continuously from (1 - Resistance) * BodyReliefGain; 0 disables printing check). */
+		float MinExpectedGarmentPrintingGainMm = -1.0f;
+
+		/** Physics/cloth settle substeps (120 Hz) run after toggling State A / State B (default 12). */
+		int32 SettleSubsteps = 12;
+
+		/** Per-panel square pixel resolution for the 4-panel diagnostic strip PNG (default 384). */
+		int32 Resolution = 384;
+
+		/** Optional output path for a pure-C++ 4-panel PNG (State-A Sheer X-Ray / State-B Sheer X-Ray / Bare-Body B-A Relief Map / Garment B-A Printing & Poke Map). */
+		FString OptionalDiagnosticStripPngPath;
+	};
+
+	struct FDressedProtrusionPreservationReport
+	{
+		bool bPassed = false;
+		bool bUsedHardwareRhi = false;
+		bool bToggledStateViaMorph = false;
+		bool bToggledStateViaComponentReflection = false;
+		FString BodyTargetName;
+		FString GarmentTargetName;
+		FString StateBControlName;
+		FVector EvaluatedApexWorld = FVector::ZeroVector;
+
+		/**
+		 * Primary failure code (or NONE):
+		 * PROTRUSION_INVALID_INPUT,
+		 * PROTRUSION_UNREADABLE_GEOMETRY,
+		 * GARMENT_ILLEGAL_BARE_BODY_ANATOMY_SUPPRESSION,
+		 * GARMENT_NIPPLE_PRINTING_UNRESPONSIVE,
+		 * GARMENT_PROTRUSION_POKE_THROUGH.
+		 */
+		FString FailureCode = TEXT("NONE");
+		TArray<FString> FailureCodes;
+
+		/** State A -> State B peak 3D outward apex protrusion delta (mm) on the bare Body mesh underneath the garment. */
+		float BodyStateBApexReliefGainMm = 0.0f;
+		/** Static State-B local apex prominence (mm) over the surrounding base ring on the Body mesh. */
+		float BodyStaticApexProminenceMm = 0.0f;
+
+		/** State A -> State B local outward printing relief delta (mm) and normal-tilt gain (deg) on the Garment shell over the apex. */
+		float GarmentStateBPrintingGainMm = 0.0f;
+		float GarmentStateBNormalTiltGainDeg = 0.0f;
+		float ExpectedMinGarmentPrintingMm = 0.0f;
+
+		/** Minimum signed 3D garment-to-body clearance (mm) in State B (< -0.5 mm = poke-through) and count of poked apex vertices. */
+		float StateBMinClearanceMm = 0.0f;
+		int32 StateBApexPokeVertexCount = 0;
+
+		TArray<FOpticsVertexOffender> TopOffenders;
+		FString DiagnosticStripPngPath;
+		FString SummaryJson;
+		FString SummaryLog;
+	};
+
+	/**
+	 * Audits dual-state (Warm/Relaxed State A <-> Vasoconstriction/Erect State B) bare-body anatomy preservation AND
+	 * fabric-resistance-scaled soft cloth printing underneath a dressed garment. Reads BodyGpu VRAM directly beneath
+	 * GarmentGpu (zero link dependency on soft-body/cloth plugins — toggles MorphTargets or reflected ActorComponent
+	 * float/bool properties/setters and restores on exit) to catch unlined/loose garments illegally retracting or
+	 * deleting underlying body anatomy (GARMENT_ILLEGAL_BARE_BODY_ANATOMY_SUPPRESSION), unresponsive sheer/thin cloth
+	 * printing (GARMENT_NIPPLE_PRINTING_UNRESPONSIVE), or erect apex poke-through (GARMENT_PROTRUSION_POKE_THROUGH).
+	 */
+	ADO_API FDressedProtrusionPreservationReport AuditDressedProtrusionAndAnatomyPreservation(
+		UObject* BodyMeshOrComponent,
+		UObject* GarmentMeshOrComponent,
+		const FDressedProtrusionPreservationConfig& Config = FDressedProtrusionPreservationConfig());
 }
 
 #endif // ADO_WITH_BODY_GLOVE_OPTICS

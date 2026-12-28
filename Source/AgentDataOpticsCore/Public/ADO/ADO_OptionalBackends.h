@@ -9,6 +9,7 @@
 #include "ADO/ADO_Config.h"
 #include "ADO/ADO_Types.h"
 
+class UAnimSequenceBase;
 class UObject;
 class UPrimitiveComponent;
 
@@ -61,6 +62,12 @@ namespace ADO_NS
 			UObject* BindingAssetObj,
 			UActorComponent* GroomComponentObj);
 
+		using FAuditGroomGravityDrapeFn = FGroomGravityDrapeReport(*)(
+			UPrimitiveComponent* GroomComponent,
+			UPrimitiveComponent* BodyOrHeadMeshComponent,
+			UAnimSequenceBase* OptionalAnimationAsset,
+			const FGroomGravityDrapeConfig& Config);
+
 		FInspectGroomFn InspectGroom = nullptr;
 		FReadGroomStrandsFn ReadStrands = nullptr;
 		FInspectGroomAssetFn InspectGroomAsset = nullptr;
@@ -69,6 +76,7 @@ namespace ADO_NS
 		FDoesGroomMaterialSlotRequireHairStrandsUsageFn DoesMaterialSlotRequireHairStrandsUsage = nullptr;
 		FHasZeroRbfGlobalInterpCrashHazardFn HasZeroRbfGlobalInterpCrashHazard = nullptr;
 		FRebuildGroomBindingAndRefreshComponentFn RebuildBindingAndRefreshComponent = nullptr;
+		FAuditGroomGravityDrapeFn AuditGroomGravityDrape = nullptr;
 	};
 
 	struct FGeoCacheBackendHooks

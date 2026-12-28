@@ -8,6 +8,7 @@
 #include "Components/PrimitiveComponent.h"
 #include "Components/SkeletalMeshComponent.h"
 #include "ContentStreaming.h"
+#include "Dom/JsonObject.h"
 #include "Engine/SkeletalMesh.h"
 #include "Engine/SkinnedAsset.h"
 #include "Engine/World.h"
@@ -17,6 +18,8 @@
 #include "Misc/ScopeExit.h"
 #include "Rendering/SkeletalMeshRenderData.h"
 #include "RenderingThread.h"
+#include "Serialization/JsonSerializer.h"
+#include "Serialization/JsonWriter.h"
 #include "UObject/GCObjectScopeGuard.h"
 
 namespace ADO_NS
@@ -1252,6 +1255,38 @@ namespace ADO_NS
 				}
 			}
 
+			// Scale loose-garment UpperBack support ceiling smoothly from measured live stride / arm-swing
+			// displacement (0 mm in standing idle -> up to +6 mm during mid-stride spine arch / scapular protraction).
+			if (bLooseUpperDrape && StyleLower == TEXT("tunic"))
+			{
+				if (const USkinnedMeshComponent* BodySkinnedForPose = Cast<USkinnedMeshComponent>(WeakBody.Get()); IsValid(BodySkinnedForPose))
+				{
+					FVector KneeL = FVector::ZeroVector, KneeR = FVector::ZeroVector;
+					FVector ArmL = FVector::ZeroVector, ArmR = FVector::ZeroVector;
+					double DynamicMotionCm = 0.0;
+					const bool bGotKnees =
+						(TryGetValidBoneWorldLocation(BodySkinnedForPose, TEXT("calf_l"), KneeL, false) ||
+						 TryGetValidBoneWorldLocation(BodySkinnedForPose, TEXT("LeftLeg"), KneeL, false)) &&
+						(TryGetValidBoneWorldLocation(BodySkinnedForPose, TEXT("calf_r"), KneeR, false) ||
+						 TryGetValidBoneWorldLocation(BodySkinnedForPose, TEXT("RightLeg"), KneeR, false));
+					if (bGotKnees)
+					{
+						DynamicMotionCm = FMath::Max(DynamicMotionCm, FMath::Abs(FVector::DotProduct(KneeL - KneeR, ForwardAxis)));
+					}
+					const bool bGotArms =
+						(TryGetValidBoneWorldLocation(BodySkinnedForPose, TEXT("lowerarm_l"), ArmL, false) ||
+						 TryGetValidBoneWorldLocation(BodySkinnedForPose, TEXT("LeftForeArm"), ArmL, false)) &&
+						(TryGetValidBoneWorldLocation(BodySkinnedForPose, TEXT("lowerarm_r"), ArmR, false) ||
+						 TryGetValidBoneWorldLocation(BodySkinnedForPose, TEXT("RightForeArm"), ArmR, false));
+					if (bGotArms)
+					{
+						DynamicMotionCm = FMath::Max(DynamicMotionCm, FMath::Abs(FVector::DotProduct(ArmL - ArmR, ForwardAxis)));
+					}
+					const float DynamicBackBonusMm = static_cast<float>(FMath::SmoothStep(8.0, 32.0, DynamicMotionCm) * 6.0);
+					EffUpperBackMax += DynamicBackBonusMm;
+				}
+			}
+
 			enum EZoneIdx : int32
 			{
 				Zone_CollarRim = 0,
@@ -1338,8 +1373,17 @@ namespace ADO_NS
 				? static_cast<float>(FMath::Max(0.0, (BodyBustLateralPeakFwd - BodyBustSternumFwd) * 10.0))
 				: 0.0f;
 			const bool bHasBilateralBodyApex = (BodyBustProminenceMm >= 12.0f && BodyLeftApexFwd > -DBL_MAX * 0.5 && BodyRightApexFwd > -DBL_MAX * 0.5);
+			const double BustApexHalfSepCm = bHasBilateralBodyApex ? FMath::Clamp(0.5 * (BodyLeftApexLat - BodyRightApexLat), 4.5, 14.0) : (TorsoHalfWidth * 0.45);
 			const double BustApexCapRadiusCm = FMath::Clamp((BustBandMaxUp - UnderbustZMin) * 0.28, 1.8, 4.5);
 			const double BustApexCapRadiusSq = BustApexCapRadiusCm * BustApexCapRadiusCm;
+			// On prominent bilateral busts under loose woven drape, exclude the central inter-bust cleavage valley bridge
+			// (which naturally bridges straight across L-R crests!) from BustConvexCrestSamples so skin-flush XL drape
+			// (ApexP50 <= 5 mm) does not false-fail GARMENT_BUST_AIR_BUBBLE_HALO!
+			const double BustCrestMinLatAbs = (bHasBilateralBodyApex && bLooseUpperDrape && BodyBustProminenceMm >= 25.0f)
+				? FMath::Max(TorsoHalfWidth * 0.18, BustApexHalfSepCm * 0.58)
+				: (TorsoHalfWidth * 0.18);
+			TArray<FOpticsVertexOffender> FitOffenders;
+			FitOffenders.Reserve(32);
 
 			for (int32 w = 0; w < NumWelded; ++w)
 			{
@@ -1381,7 +1425,7 @@ namespace ADO_NS
 					{
 						GarmentBustSternumFwd = FMath::Max(GarmentBustSternumFwd, FwdProj);
 					}
-					else if (LatAbs >= TorsoHalfWidth * 0.18 && LatAbs <= TorsoHalfWidth * 0.78)
+					else if (LatAbs >= BustCrestMinLatAbs && LatAbs <= TorsoHalfWidth * 0.78)
 					{
 						BustConvexCrestSamples.Add(SignedMm);
 						GarmentBustLateralPeakFwd = FMath::Max(GarmentBustLateralPeakFwd, FwdProj);
@@ -1438,10 +1482,31 @@ namespace ADO_NS
 				if (SignedMm < PokeThroughFloorMm)
 				{
 					++PokeCount;
+					FOpticsVertexOffender Off;
+					Off.VertexIndex = w;
+					Off.IssueType = TEXT("POKE_THROUGH");
+					Off.RegionName = ZoneNames[Zone];
+					Off.LocationCm = P;
+					Off.SeverityMm = -SignedMm;
+					Off.SecondaryMetricMm = SignedMm;
+					Off.Detail = FString::Printf(TEXT("WeldedV=%d Zone=%s Clear=%.2fmm World=(%.1f,%.1f,%.1f)"), w, ZoneNames[Zone], SignedMm, P.X, P.Y, P.Z);
+					FitOffenders.Add(MoveTemp(Off));
 				}
 				if (ZoneIsSupport[Zone] && SignedMm > ZoneUpperP90Mm[Zone])
 				{
 					++HoverCount;
+					if (FitOffenders.Num() < 64)
+					{
+						FOpticsVertexOffender Off;
+						Off.VertexIndex = w;
+						Off.IssueType = TEXT("SUPPORT_HOVER");
+						Off.RegionName = ZoneNames[Zone];
+						Off.LocationCm = P;
+						Off.SeverityMm = SignedMm - ZoneUpperP90Mm[Zone];
+						Off.SecondaryMetricMm = SignedMm;
+						Off.Detail = FString::Printf(TEXT("WeldedV=%d Zone=%s Clear=%.2fmm (limit %.1fmm) World=(%.1f,%.1f,%.1f)"), w, ZoneNames[Zone], SignedMm, ZoneUpperP90Mm[Zone], P.X, P.Y, P.Z);
+						FitOffenders.Add(MoveTemp(Off));
+					}
 				}
 			}
 
@@ -1878,6 +1943,53 @@ namespace ADO_NS
 				{
 					Report.CutawayStripPngPath = FPaths::ConvertRelativePathToFull(OptionalCutawayStripPngPath);
 				}
+			}
+
+			FitOffenders.Sort([](const FOpticsVertexOffender& A, const FOpticsVertexOffender& B)
+			{
+				const bool bAPoke = (A.IssueType == TEXT("POKE_THROUGH"));
+				const bool bBPoke = (B.IssueType == TEXT("POKE_THROUGH"));
+				if (bAPoke != bBPoke) return bAPoke;
+				return A.SeverityMm > B.SeverityMm;
+			});
+			for (int32 i = 0; i < FMath::Min(FitOffenders.Num(), 8); ++i)
+			{
+				Report.TopOffenders.Add(FitOffenders[i]);
+			}
+
+			{
+				TSharedRef<FJsonObject> JRoot = MakeShared<FJsonObject>();
+				JRoot->SetBoolField(TEXT("passed"), Report.bPassed);
+				JRoot->SetStringField(TEXT("failure_code"), Report.FailureCode);
+				JRoot->SetStringField(TEXT("style"), Report.AppliedGarmentStyle);
+				JRoot->SetBoolField(TEXT("auto_included_companion_face"), Report.bAutoIncludedCompanionFace);
+				JRoot->SetNumberField(TEXT("collar_rim_gap_p90_mm"), Report.CollarRimGapP90Mm);
+				JRoot->SetNumberField(TEXT("shoulder_support_p90_mm"), Report.ShoulderSupportP90Mm);
+				JRoot->SetNumberField(TEXT("upper_back_p90_mm"), Report.UpperBackP90Mm);
+				JRoot->SetNumberField(TEXT("upper_chest_p90_mm"), Report.UpperChestP90Mm);
+				JRoot->SetNumberField(TEXT("bust_apex_cap_gap_p50_mm"), Report.BustApexCapGapP50Mm);
+				JRoot->SetNumberField(TEXT("bust_apex_cap_gap_p90_mm"), Report.BustApexCapGapP90Mm);
+				JRoot->SetNumberField(TEXT("bust_convex_crest_gap_p90_mm"), Report.BustConvexCrestGapP90Mm);
+				JRoot->SetNumberField(TEXT("total_poke_through_vertex_count"), Report.TotalPokeThroughVertexCount);
+				JRoot->SetNumberField(TEXT("sub_triangle_chord_poke_count"), Report.SubTriangleChordPokeCount);
+				TArray<TSharedPtr<FJsonValue>> JOffs;
+				for (const FOpticsVertexOffender& Off : Report.TopOffenders)
+				{
+					TSharedRef<FJsonObject> JO = MakeShared<FJsonObject>();
+					JO->SetNumberField(TEXT("vertex_index"), Off.VertexIndex);
+					JO->SetStringField(TEXT("issue_type"), Off.IssueType);
+					JO->SetStringField(TEXT("region"), Off.RegionName);
+					JO->SetNumberField(TEXT("severity_mm"), Off.SeverityMm);
+					JO->SetNumberField(TEXT("clearance_mm"), Off.SecondaryMetricMm);
+					JO->SetNumberField(TEXT("x_cm"), Off.LocationCm.X);
+					JO->SetNumberField(TEXT("y_cm"), Off.LocationCm.Y);
+					JO->SetNumberField(TEXT("z_cm"), Off.LocationCm.Z);
+					JO->SetStringField(TEXT("detail"), Off.Detail);
+					JOffs.Add(MakeShared<FJsonValueObject>(JO));
+				}
+				JRoot->SetArrayField(TEXT("top_offenders"), JOffs);
+				TSharedRef<TJsonWriter<>> JWriter = TJsonWriterFactory<>::Create(&Report.SummaryJson);
+				FJsonSerializer::Serialize(JRoot, JWriter);
 			}
 
 			Report.SummaryLog = FString::Printf(
@@ -2693,7 +2805,8 @@ namespace ADO_NS
 		const FString& OptionalStripPngPath,
 		int32 Resolution,
 		float MaxAllowedDeformerPushMm,
-		float MaxAllowedNormalFlipDeg)
+		float MaxAllowedNormalFlipDeg,
+		float MaxAllowedRescuePostClearanceMm)
 	{
 		FGarmentDeformerAblationReport Report;
 		if (!IsValid(BodyComponent) || !IsValid(GarmentComponent))
@@ -2869,42 +2982,12 @@ namespace ADO_NS
 		const FIntrinsicCharacterFrame Frame = DeriveIntrinsicCharacterFrame(Cast<USkinnedMeshComponent>(WeakBody.Get()), true);
 		const FVector Origin = Frame.bDerivedFromSkeleton ? Frame.Origin : (BodyBounds.IsValid ? BodyBounds.GetCenter() : FVector::ZeroVector);
 
-		// Locate anterior chest/bust apex peak on Body for pre-vs-post apex gap delta
-		double BodyMinUp = DBL_MAX, BodyMaxUp = -DBL_MAX;
-		for (int32 i = 0; i < BodyGpu->WorldPositions.Num(); ++i)
-		{
-			if (BodyGpu->ValidSectionVertexMask.IsValidIndex(i) && !BodyGpu->ValidSectionVertexMask[i]) continue;
-			if (BodyGpu->WorldPositions[i].ContainsNaN()) continue;
-			const double U = FVector::DotProduct(BodyGpu->WorldPositions[i] - Origin, Frame.UpAxis);
-			BodyMinUp = FMath::Min(BodyMinUp, U);
-			BodyMaxUp = FMath::Max(BodyMaxUp, U);
-		}
-		if (BodyMinUp > BodyMaxUp)
-		{
-			BodyMinUp = -0.5 * BodyHeight;
-			BodyMaxUp = 0.5 * BodyHeight;
-		}
-		const double BodySpanUp = FMath::Max(BodyMaxUp - BodyMinUp, 20.0);
-		const double BustLoUp = BodyMinUp + BodySpanUp * 0.56;
-		const double BustHiUp = BodyMinUp + BodySpanUp * 0.80;
-		const double CollarNeckUp = BodyMinUp + BodySpanUp * 0.80;
-		double BestBustFwd = -DBL_MAX, BustApexUp = 0.5 * (BustLoUp + BustHiUp), BustApexLatAbs = 8.0;
-		for (int32 i = 0; i < BodyGpu->WorldPositions.Num(); ++i)
-		{
-			if (BodyGpu->ValidSectionVertexMask.IsValidIndex(i) && !BodyGpu->ValidSectionVertexMask[i]) continue;
-			if (BodyGpu->WorldPositions[i].ContainsNaN()) continue;
-			const FVector Rel = BodyGpu->WorldPositions[i] - Origin;
-			const double U = FVector::DotProduct(Rel, Frame.UpAxis);
-			if (U < BustLoUp || U > BustHiUp) continue;
-			const double F = FVector::DotProduct(Rel, Frame.FwdAxis);
-			const double LA = FMath::Abs(FVector::DotProduct(Rel, Frame.LeftAxis));
-			if (F > BestBustFwd && LA >= 2.0 && LA <= 16.0)
-			{
-				BestBustFwd = F;
-				BustApexUp = U;
-				BustApexLatAbs = LA;
-			}
-		}
+		// Resolve skeleton-landmark-anchored bilateral breast apexes (immune to headless MetaHuman Body bounds!)
+		FAnatomicalBustRegion BustRegion;
+		ResolveAnatomicalBustRegion(Cast<USkinnedMeshComponent>(WeakBody.Get()), *BodyGpu, FaceGpu, Frame, BustRegion);
+		const double CollarNeckUp = BustRegion.bValid ? BustRegion.CollarUp : (BodyHeight * 0.30);
+		const double BustApexCapRadiusSq = BustRegion.bValid ? FMath::Square(BustRegion.BustApexCapRadiusCm) : (3.5 * 3.5);
+		const float SafeRescuePostClrMm = FMath::Max(MaxAllowedRescuePostClearanceMm, 1.0f);
 
 		const int32 NumCommon = GarmentGpu->WorldPositions.Num();
 		const bool bStandaloneHeadlessNeckFilter = (FaceGpu == nullptr);
@@ -2913,6 +2996,8 @@ namespace ADO_NS
 		TArray<float> PreApexClearMm, PostApexClearMm;
 		TArray<float> PerVertDispMm;
 		PerVertDispMm.Init(0.0f, GarmentGpu->WorldPositions.Num());
+		TArray<FOpticsVertexOffender> AblOffenders;
+		AblOffenders.Reserve(32);
 
 		for (int32 v = 0; v < NumCommon; ++v)
 		{
@@ -2935,13 +3020,14 @@ namespace ADO_NS
 				}
 			}
 
+			float FlipDeg = 0.0f;
 			if (CpuGarmentGeom.WorldNormals.IsValidIndex(v) && GarmentGpu->WorldNormals.IsValidIndex(v))
 			{
 				const FVector PreN = CpuGarmentGeom.WorldNormals[v].GetSafeNormal();
 				const FVector PostN = GarmentGpu->WorldNormals[v].GetSafeNormal();
 				if (!PreN.IsNearlyZero() && !PostN.IsNearlyZero())
 				{
-					const float FlipDeg = static_cast<float>(FMath::RadiansToDegrees(
+					FlipDeg = static_cast<float>(FMath::RadiansToDegrees(
 						FMath::Acos(FMath::Clamp(FVector::DotProduct(PreN, PostN), -1.0, 1.0))));
 					Report.MaxDeformerNormalFlipDeg = FMath::Max(Report.MaxDeformerNormalFlipDeg, FlipDeg);
 					if (FlipDeg >= 105.0f)
@@ -2963,17 +3049,113 @@ namespace ADO_NS
 				FVector::DotProduct(PostP - Origin, Frame.UpAxis) >= CollarNeckUp - 2.5 &&
 				FVector::DotProduct(PostP - PostClosest, Frame.UpAxis) > 0.20;
 			if (bGotPre && !bSkipPreNeckRim && PreClear < -1.0f) ++Report.PreDeformerPokeVertexCount;
-			if (bGotPost && !bSkipPostNeckRim && PostClear < -1.0f) ++Report.PostDeformerPokeVertexCount;
+			const bool bIsPostPoke = (bGotPost && !bSkipPostNeckRim && PostClear < -1.0f);
+			if (bIsPostPoke) ++Report.PostDeformerPokeVertexCount;
+
+			// Separate legitimate pre-deformer burial rescue (e.g. PreClr=-27mm armpit LBS shear -> PostClr=+2mm seated)
+			// from excessive air-gap over-push (pushing already-outside cloth, overshooting far past skin, or tangential
+			// explosion!) using a continuous rescue budget with zero binary cliff at -1.0 mm.
+			bool bVertexBurialRescue = false;
+			float AirGapPushMm = 0.0f;
+			if (FMath::IsFinite(DispMm) && DispMm >= 0.25f)
+			{
+				const float BurialDepthMm = (bGotPre && PreClear < 0.0f) ? -PreClear : 0.0f;
+				const float RescueBudgetMm = BurialDepthMm + FMath::SmoothStep(0.0f, 1.0f, BurialDepthMm) * SafeRescuePostClrMm;
+				const float PostOvershootMm = (bGotPre && bGotPost && PreClear < 0.0f)
+					? FMath::Max(0.0f, PostClear - SafeRescuePostClrMm)
+					: 0.0f;
+				AirGapPushMm = FMath::Max(FMath::Max(0.0f, DispMm - RescueBudgetMm), PostOvershootMm);
+				if (bGotPre && bGotPost && PreClear < -1.0f && PostClear >= -0.5f && PostClear <= SafeRescuePostClrMm && DispMm <= RescueBudgetMm)
+				{
+					bVertexBurialRescue = true;
+					++Report.BurialRescueVertexCount;
+					Report.MaxBurialRescueDisplacementMm = FMath::Max(Report.MaxBurialRescueDisplacementMm, DispMm);
+				}
+				else
+				{
+					if (AirGapPushMm > Report.MaxAirGapOverPushMm)
+					{
+						Report.MaxAirGapOverPushMm = AirGapPushMm;
+					}
+					if (MaxAllowedDeformerPushMm > 0.0f && AirGapPushMm > MaxAllowedDeformerPushMm)
+					{
+						++Report.AirGapOverPushVertexCount;
+					}
+				}
+			}
+
+			if (bIsPostPoke || FlipDeg >= 75.0f || DispMm >= 12.0f)
+			{
+				const FVector RelPostO = PostP - Origin;
+				const double UO = FVector::DotProduct(RelPostO, Frame.UpAxis);
+				const double LO = FVector::DotProduct(RelPostO, Frame.LeftAxis);
+				const double FO = FVector::DotProduct(RelPostO, Frame.FwdAxis);
+				FOpticsVertexOffender Off;
+				Off.VertexIndex = v;
+				Off.LocationCm = PostP;
+				Off.bIsBurialRescue = bVertexBurialRescue;
+				if (bIsPostPoke)
+				{
+					Off.IssueType = TEXT("RESIDUAL_POKE");
+					Off.SeverityMm = -PostClear;
+				}
+				else if (FlipDeg >= 75.0f)
+				{
+					Off.IssueType = TEXT("NORMAL_FLIP");
+					Off.SeverityMm = FlipDeg;
+				}
+				else if (bVertexBurialRescue)
+				{
+					Off.IssueType = TEXT("BURIAL_RESCUE");
+					Off.SeverityMm = DispMm;
+				}
+				else
+				{
+					Off.IssueType = TEXT("AIR_GAP_OVERPUSH");
+					Off.SeverityMm = AirGapPushMm;
+				}
+				Off.SecondaryMetricMm = bGotPost ? PostClear : 0.0f;
+				Off.RegionName = (BustRegion.bValid && UO >= BustRegion.UnderbustUp && UO <= BustRegion.CollarUp && FO > 0.0 && FMath::Abs(LO) <= BustRegion.TorsoHalfWidthCm * 0.92)
+					? TEXT("Bust")
+					: ((BustRegion.bValid && FMath::Abs(LO) > BustRegion.TorsoHalfWidthCm * 0.85 && UO >= BustRegion.UnderbustUp - 6.0) ? TEXT("AxillaOrSleeve") : TEXT("Garment"));
+				Off.Detail = FString::Printf(
+					TEXT("v=%d %s Disp=%.2fmm PreClr=%.2fmm PostClr=%.2fmm Flip=%.1fdeg Rel(L=%.1f,F=%.1f,U=%.1f) World=(%.1f,%.1f,%.1f)"),
+					v, *Off.IssueType, DispMm, PreClear, PostClear, FlipDeg, LO, FO, UO, PostP.X, PostP.Y, PostP.Z);
+				AblOffenders.Add(MoveTemp(Off));
+			}
 
 			const FVector RelPost = PostP - Origin;
 			const double U = FVector::DotProduct(RelPost, Frame.UpAxis);
 			const double F = FVector::DotProduct(RelPost, Frame.FwdAxis);
-			const double LA = FMath::Abs(FVector::DotProduct(RelPost, Frame.LeftAxis));
-			if (F > 0.0 && FMath::Abs(U - BustApexUp) <= 3.5 && FMath::Abs(LA - BustApexLatAbs) <= 4.0)
+			const double L = FVector::DotProduct(RelPost, Frame.LeftAxis);
+			bool bInBustApexCap = false;
+			if (BustRegion.bValid && BustRegion.bHasBilateralApex && F > 0.0)
+			{
+				const double D2L = FMath::Square(U - BustRegion.LeftApexUp) + FMath::Square(L - BustRegion.LeftApexLat);
+				const double D2R = FMath::Square(U - BustRegion.RightApexUp) + FMath::Square(L - BustRegion.RightApexLat);
+				bInBustApexCap = (D2L <= BustApexCapRadiusSq || D2R <= BustApexCapRadiusSq);
+			}
+			else if (BustRegion.bValid && F > 0.0)
+			{
+				bInBustApexCap = (FMath::Abs(U - BustRegion.BustApexUp) <= 3.5 && FMath::Abs(FMath::Abs(L) - BustRegion.BustApexLatHalfSepCm) <= 4.0);
+			}
+			if (bInBustApexCap)
 			{
 				if (bGotPre) PreApexClearMm.Add(PreClear);
 				if (bGotPost) PostApexClearMm.Add(PostClear);
 			}
+		}
+
+		AblOffenders.Sort([](const FOpticsVertexOffender& A, const FOpticsVertexOffender& B)
+		{
+			const int32 PriA = (A.IssueType == TEXT("RESIDUAL_POKE")) ? 3 : ((A.IssueType == TEXT("NORMAL_FLIP")) ? 2 : (A.bIsBurialRescue ? 0 : 1));
+			const int32 PriB = (B.IssueType == TEXT("RESIDUAL_POKE")) ? 3 : ((B.IssueType == TEXT("NORMAL_FLIP")) ? 2 : (B.bIsBurialRescue ? 0 : 1));
+			if (PriA != PriB) return PriA > PriB;
+			return A.SeverityMm > B.SeverityMm;
+		});
+		for (int32 i = 0; i < FMath::Min(AblOffenders.Num(), 8); ++i)
+		{
+			Report.TopOffenders.Add(AblOffenders[i]);
 		}
 
 		if (DispMmList.Num() > 0)
@@ -3004,7 +3186,7 @@ namespace ADO_NS
 			Report.bPassed = false;
 			Report.FailureCode = TEXT("DEFORMER_SHADING_NORMAL_INVERSION");
 		}
-		else if (MaxAllowedDeformerPushMm > 0.0f && Report.MaxDeformerDisplacementMm > MaxAllowedDeformerPushMm)
+		else if (MaxAllowedDeformerPushMm > 0.0f && Report.MaxAirGapOverPushMm > MaxAllowedDeformerPushMm)
 		{
 			Report.bPassed = false;
 			Report.FailureCode = TEXT("DEFORMER_EXCESSIVE_GPU_PUSH_OFFSET");
@@ -3111,13 +3293,57 @@ namespace ADO_NS
 			}
 		}
 
+		{
+			TSharedRef<FJsonObject> JRoot = MakeShared<FJsonObject>();
+			JRoot->SetBoolField(TEXT("passed"), Report.bPassed);
+			JRoot->SetBoolField(TEXT("used_hardware_rhi"), Report.bUsedHardwareRhi);
+			JRoot->SetBoolField(TEXT("detected_active_gpu_deformer"), Report.bDetectedActiveGpuDeformer);
+			JRoot->SetStringField(TEXT("failure_code"), Report.FailureCode);
+			JRoot->SetNumberField(TEXT("compared_vertex_count"), Report.ComparedVertexCount);
+			JRoot->SetNumberField(TEXT("deformed_vertex_count"), Report.DeformedVertexCount);
+			JRoot->SetNumberField(TEXT("max_deformer_displacement_mm"), Report.MaxDeformerDisplacementMm);
+			JRoot->SetNumberField(TEXT("p95_deformer_displacement_mm"), Report.P95DeformerDisplacementMm);
+			JRoot->SetNumberField(TEXT("max_air_gap_over_push_mm"), Report.MaxAirGapOverPushMm);
+			JRoot->SetNumberField(TEXT("max_burial_rescue_displacement_mm"), Report.MaxBurialRescueDisplacementMm);
+			JRoot->SetNumberField(TEXT("burial_rescue_vertex_count"), Report.BurialRescueVertexCount);
+			JRoot->SetNumberField(TEXT("air_gap_over_push_vertex_count"), Report.AirGapOverPushVertexCount);
+			JRoot->SetNumberField(TEXT("bust_apex_pre_deformer_gap_mm"), Report.BustApexPreDeformerGapMm);
+			JRoot->SetNumberField(TEXT("bust_apex_post_deformer_gap_mm"), Report.BustApexPostDeformerGapMm);
+			JRoot->SetNumberField(TEXT("pre_deformer_poke_vertex_count"), Report.PreDeformerPokeVertexCount);
+			JRoot->SetNumberField(TEXT("post_deformer_poke_vertex_count"), Report.PostDeformerPokeVertexCount);
+			JRoot->SetNumberField(TEXT("max_deformer_normal_flip_deg"), Report.MaxDeformerNormalFlipDeg);
+			JRoot->SetNumberField(TEXT("deformer_inverted_normal_count"), Report.DeformerInvertedNormalCount);
+			TArray<TSharedPtr<FJsonValue>> JOffs;
+			for (const FOpticsVertexOffender& Off : Report.TopOffenders)
+			{
+				TSharedRef<FJsonObject> JO = MakeShared<FJsonObject>();
+				JO->SetNumberField(TEXT("vertex_index"), Off.VertexIndex);
+				JO->SetStringField(TEXT("issue_type"), Off.IssueType);
+				JO->SetStringField(TEXT("region"), Off.RegionName);
+				JO->SetBoolField(TEXT("is_burial_rescue"), Off.bIsBurialRescue);
+				JO->SetNumberField(TEXT("severity_mm"), Off.SeverityMm);
+				JO->SetNumberField(TEXT("post_clearance_mm"), Off.SecondaryMetricMm);
+				JO->SetNumberField(TEXT("x_cm"), Off.LocationCm.X);
+				JO->SetNumberField(TEXT("y_cm"), Off.LocationCm.Y);
+				JO->SetNumberField(TEXT("z_cm"), Off.LocationCm.Z);
+				JO->SetStringField(TEXT("detail"), Off.Detail);
+				JOffs.Add(MakeShared<FJsonValueObject>(JO));
+			}
+			JRoot->SetArrayField(TEXT("top_offenders"), JOffs);
+			TSharedRef<TJsonWriter<>> JWriter = TJsonWriterFactory<>::Create(&Report.SummaryJson);
+			FJsonSerializer::Serialize(JRoot, JWriter);
+		}
+
 		Report.SummaryLog = FString::Printf(
-			TEXT("[AgentDataOptics — DeformerAblation] %s (%s) RHI=%s Active=%d | MaxPush=%.2fmm P95=%.2fmm DefVerts=%d/%d | BustApexGap=%.1f->%.1fmm | Poke=%d->%d | MaxNormFlip=%.1fdeg(Inv=%d)"),
+			TEXT("[AgentDataOptics — DeformerAblation] %s (%s) RHI=%s Active=%d | MaxPush=%.2fmm(AirOver=%.2fmm,Rescue=%.2fmm/%dV) P95=%.2fmm DefVerts=%d/%d | BustApexGap=%.1f->%.1fmm | Poke=%d->%d | MaxNormFlip=%.1fdeg(Inv=%d)"),
 			Report.bPassed ? TEXT("PASS") : TEXT("FAIL"),
 			*Report.FailureCode,
 			Report.bUsedHardwareRhi ? TEXT("HardwareGPU") : TEXT("SoftwareCPU"),
 			Report.bDetectedActiveGpuDeformer ? 1 : 0,
 			Report.MaxDeformerDisplacementMm,
+			Report.MaxAirGapOverPushMm,
+			Report.MaxBurialRescueDisplacementMm,
+			Report.BurialRescueVertexCount,
 			Report.P95DeformerDisplacementMm,
 			Report.DeformedVertexCount,
 			Report.ComparedVertexCount,

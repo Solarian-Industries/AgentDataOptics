@@ -248,6 +248,20 @@ namespace ADO_NS
 		bool bFailedHover = false;
 	};
 
+	struct FOpticsVertexOffender
+	{
+		int32 VertexIndex = INDEX_NONE;
+		int32 FrameIndex = -1;
+		FString IssueType;
+		FString RegionName;
+		FString BoneName;
+		FVector LocationCm = FVector::ZeroVector;
+		float SeverityMm = 0.0f;
+		float SecondaryMetricMm = 0.0f;
+		bool bIsBurialRescue = false;
+		FString Detail;
+	};
+
 	struct FGarmentFitReport
 	{
 		FString BodyComponentName;
@@ -280,7 +294,9 @@ namespace ADO_NS
 		float HipTrochanterGapP90Mm = 0.0f;
 		bool bDetectedFlatMorphPhantomCup = false;
 		TArray<FGarmentZoneFitMetric> ZoneMetrics;
+		TArray<FOpticsVertexOffender> TopOffenders;
 		FString CutawayStripPngPath;
+		FString SummaryJson;
 		FString SummaryLog;
 	};
 
@@ -296,13 +312,19 @@ namespace ADO_NS
 		int32 DeformedVertexCount = 0;
 		float MaxDeformerDisplacementMm = 0.0f;
 		float P95DeformerDisplacementMm = 0.0f;
+		float MaxAirGapOverPushMm = 0.0f;
+		float MaxBurialRescueDisplacementMm = 0.0f;
+		int32 BurialRescueVertexCount = 0;
+		int32 AirGapOverPushVertexCount = 0;
 		float BustApexPreDeformerGapMm = 0.0f;
 		float BustApexPostDeformerGapMm = 0.0f;
 		int32 PreDeformerPokeVertexCount = 0;
 		int32 PostDeformerPokeVertexCount = 0;
 		float MaxDeformerNormalFlipDeg = 0.0f;
 		int32 DeformerInvertedNormalCount = 0;
+		TArray<FOpticsVertexOffender> TopOffenders;
 		FString DiagnosticStripPngPath;
+		FString SummaryJson;
 		FString SummaryLog;
 	};
 
@@ -441,6 +463,78 @@ namespace ADO_NS
 		int32 AfterMinSimGuides = 0;
 		int32 BeforeMinRbfSamples = 0;
 		int32 AfterMinRbfSamples = 0;
+		FString SummaryLog;
+	};
+
+	struct FGroomGravityDrapeConfig
+	{
+		/** Number of evenly-spaced checkpoints across the animation clip (4..24, default 10). */
+		int32 CheckpointCount = 10;
+		/** Physics sub-stepping rate (Hz) between checkpoints (default 60.0 Hz). */
+		float SubstepHz = 60.0f;
+		/** Minimum head pitch down from upright (deg) required to enforce free-strand gravity cascade (default 40.0 deg). */
+		float MinHeadPitchForGravityCheckDeg = 40.0f;
+		/** Minimum free strand length (cm) required before expecting visible gravity drape shift (default 10.0 cm). */
+		float MinFreeStrandLengthCm = 10.0f;
+		/** Minimum head-local downward gravity tip shift (mm) expected when head pitches >= MinHeadPitchForGravityCheckDeg before flagging GROOM_GRAVITY_FROZEN_RIGID_LACQUER (default 8.0 mm; <= 0 disables). */
+		float MinExpectedGravityTipShiftMm = 8.0f;
+		/** Maximum allowed fraction (0..1) of audited strand points penetrating interior skull/face/neck/shoulder geometry before flagging GROOM_DYNAMIC_HEAD_OR_BODY_PENETRATION (default 0.015). */
+		float MaxAllowedDynamicPenetrationRatio = 0.015f;
+		/** Maximum allowed post-standup residual anterior face-zone strand fraction delta above upright baseline before flagging GROOM_STANDUP_RECOVERY_ENTANGLEMENT (default 0.18). */
+		float MaxAllowedStandUpResidualFaceFractionDelta = 0.18f;
+		/** Whether to restore animation and groom state on exit (default true). */
+		bool bRestoreStateOnExit = true;
+		/** Optional output path for a pure-C++ 4-panel gravity-inversion groom diagnostic strip PNG. */
+		FString OptionalDiagnosticStripPngPath;
+		/** Per-panel square pixel resolution for the diagnostic strip PNG (default 384). */
+		int32 StripResolution = 384;
+		/** Optional external IKRetarget / CopyPoseFromMesh animation driver USkeletalMeshComponent (auto-discovered when null). */
+		class USkeletalMeshComponent* OptionalAnimationDriverComponent = nullptr;
+	};
+
+	struct FGroomGravityDrapeReport
+	{
+		bool bPassed = false;
+		bool bUsedHardwareRhi = false;
+		bool bReadActualGpuStrandVram = false;
+		FString GroomTargetName;
+		FString BodyTargetName;
+		FString AnimationName;
+		/** Primary failure code (or NONE): GROOM_PLUGIN_NOT_ENABLED, GROOM_INVALID_COMPONENT, GROOM_GRAVITY_INVALID_INPUT, GROOM_GRAVITY_FROZEN_RIGID_LACQUER, GROOM_DYNAMIC_HEAD_OR_BODY_PENETRATION, GROOM_STANDUP_RECOVERY_ENTANGLEMENT, GROOM_EXPLODED_STRANDS, GROOM_SCALP_ROOT_DETACHMENT. */
+		FString FailureCode = TEXT("NONE");
+		TArray<FString> FailureCodes;
+
+		int32 EvaluatedCheckpointCount = 0;
+		int32 AuditedStrandCount = 0;
+		float MeanFreeStrandLengthCm = 0.0f;
+		float PeakHeadPitchDownDeg = 0.0f;
+		float PeakHeadPitchTimeSec = 0.0f;
+		bool bReachedGravityInversionPhase = false;
+		bool bDetectedStandUpRecoveryPhase = false;
+
+		/** Head-local tip shift (mm) toward world -Z at peak head pitch (low shift despite >=40 deg bow & >=10 cm hair = frozen rigid lacquer). */
+		float PeakGravityTipShiftMm = 0.0f;
+		/** Fraction of free strand tips aligned within 55 deg of world -Z at peak head pitch (0..1). */
+		float PeakGravityAlignmentRatio = 0.0f;
+
+		/** Dynamic skull/face/neck/shoulder interior penetration across all checkpoints. */
+		int32 PeakDynamicPenetratingPointCount = 0;
+		float PeakDynamicPenetratingRatio = 0.0f;
+		float WorstDynamicPenetrationMm = 0.0f;
+		float WorstPenetrationTimeSec = 0.0f;
+
+		/** Exploded strand segments & scalp root detachment across all checkpoints. */
+		int32 PeakExplodedStrandSegmentCount = 0;
+		float MaxScalpRootDetachmentMm = 0.0f;
+
+		/** Post-standup anterior face-zone strand fraction delta above upright baseline (catches permanent face entanglement). */
+		float BaselineAnteriorFaceStrandFraction = 0.0f;
+		float PostStandUpAnteriorFaceStrandFraction = 0.0f;
+		float StandUpResidualFaceDelta = 0.0f;
+
+		TArray<FOpticsVertexOffender> TopOffenders;
+		FString DiagnosticStripPngPath;
+		FString SummaryJson;
 		FString SummaryLog;
 	};
 

@@ -1,0 +1,200 @@
+// Copyright 2026 Solarian Industries LLC. All Rights Reserved.
+// Pure-C++ Extreme-Pose, Gravity-Inverted Cloth Tenting ("On All Fours"), 90-deg Hip-Flexion Skirt Physics
+// ("Velma" Honest-Physics vs Solver-Bug Separation), Kneeling-in-Prayer Floor Pooling & Stand-Up Recovery Optics Lens
+// (ZERO UHT macros, ZERO ChaosCloth plugin link dependency, vendor-safe via ADO_NS / ADO_API).
+
+#pragma once
+
+#include "CoreMinimal.h"
+#include "ADO/ADO_Config.h"
+#include "ADO/ADO_Types.h"
+
+#ifndef ADO_WITH_EXTREME_POSE_OPTICS
+	#define ADO_WITH_EXTREME_POSE_OPTICS 1
+#endif
+
+#if ADO_WITH_EXTREME_POSE_OPTICS
+
+class UAnimSequenceBase;
+class UObject;
+class USkeletalMeshComponent;
+
+namespace ADO_NS
+{
+	struct FExtremePoseOpticsConfig
+	{
+		/** SkeletalMesh LOD index to audit (default 0). */
+		int32 ActiveLOD = 0;
+
+		/** Garment style hint: "fitted" disables loose-bodice downward gravity-tenting failure; "tunic", "robe", or "loose" enforces gravity tenting (default "tunic"). */
+		FString GarmentStyle = TEXT("tunic");
+
+		/** Gravity settle warmup duration (sec) at t = 0 before stepping the extreme-pose trajectory (default 0.45s). */
+		float InitialSettleSec = 0.45f;
+
+		/** Physics sub-stepping frequency (Hz) across the entire continuous trajectory with zero mid-clip cloth resets (default 120.0 Hz). */
+		float SubstepHz = 120.0f;
+
+		/** Number of evenly-spaced checkpoints across [0 .. ClipLen] (6..32, default 12). */
+		int32 CheckpointCount = 12;
+
+		/** When true on Hardware RHI, reads post-deformer GPU FGPUSkinCache VRAM at every checkpoint (default true). */
+		bool bUseGpuVramReadback = true;
+
+		/** Optional vertical offset (cm) added to the auto-detected lowest foot/sole floor plane (default 0.0 cm). */
+		float FloorElevationOffsetCm = 0.0f;
+
+		/** Minimum torso pitch from vertical upright (deg) required to enforce loose-bodice gravity tenting (default 55.0 deg). */
+		float MinTorsoPitchForGravityTentDeg = 55.0f;
+
+		/** Minimum expected downward (-WorldZ) loose-bodice gravity tenting sag (mm) above upright anterior standoff when torso pitches >= MinTorsoPitchForGravityTentDeg before flagging BODICE_GRAVITY_TENTING_FROZEN_BY_ANIMDRIVE (default 6.0 mm; <= 0 disables). */
+		float MinExpectedLooseGravityTentMm = 6.0f;
+
+		/** Minimum expected downward (-WorldZ) rear-hem drape drop angle (deg below horizontal) behind pitched hips (>= 45 deg torso pitch or >= 70 deg hip flexion) before flagging SKIRT_STIFF_BOARD_GRAVITY_DEFY (default 22.0 deg; <= 0 disables). */
+		float MinExpectedRearHemDropDeg = 22.0f;
+
+		/** Maximum allowed anterior groin/pelvis-fold cloth standoff balloon delta (mm) at >= 70 deg hip flexion vs upright baseline before flagging EXTREME_POSE_PELVIS_COLLIDER_BALLOON (default 35.0 mm; <= 0 disables). */
+		float MaxAllowedPelvisBalloonDeltaMm = 35.0f;
+
+		/** Maximum allowed downward hem submergence (mm) below FloorZ during kneeling/all-fours before flagging GARMENT_FLOOR_POOL_TUNNELING (default 15.0 mm; <= 0 disables). */
+		float MaxAllowedFloorSubmergenceMm = 15.0f;
+
+		/** Maximum allowed stand-up transition peak vertex snap/snag jump (mm) during kneel-to-stand recovery before flagging GARMENT_STANDUP_HEM_SNAG_EXPLOSION (default 45.0 mm; <= 0 disables). */
+		float MaxAllowedStandUpSnapMm = 45.0f;
+
+		/** Maximum allowed post-standup residual upward hem rise (mm) above upright baseline after returning to standing before flagging GARMENT_STANDUP_HEM_SNAG_EXPLOSION (default 60.0 mm; <= 0 disables). */
+		float MaxAllowedPostStandUpResidualRiseMm = 60.0f;
+
+		/** Whether to restore animation and cloth simulation states on exit (default true). */
+		bool bRestoreStateOnExit = true;
+
+		/** Optional output path for a pure-C++ 4-panel diagnostic strip PNG (Peak Pitch Side / Floor-Pool Kneel Side / Stand-Up Recovery / Multi-Phase Pose & Defect Graph). */
+		FString OptionalDiagnosticStripPngPath;
+
+		/** Per-panel square pixel resolution for the diagnostic strip PNG (default 384). */
+		int32 StripResolution = 384;
+
+		/** Optional external IKRetarget / CopyPoseFromMesh animation driver USkeletalMeshComponent (auto-discovered when null). */
+		USkeletalMeshComponent* OptionalAnimationDriverComponent = nullptr;
+	};
+
+	struct FExtremePoseCheckpointSample
+	{
+		float TimeSec = 0.0f;
+		float TorsoPitchFromUpDeg = 0.0f;
+		/** True when anterior torso normal faces downward toward world -Z (Dot(TorsoFwd, -WorldZ) > 0.35), distinguishing forward bow/all-fours from backward arch. */
+		bool bTorsoFacingDown = true;
+		float MaxHipFlexionDeg = 0.0f;
+		float MaxKneeFlexionDeg = 0.0f;
+		float PelvisHeightAboveFloorCm = 0.0f;
+		/** Downward (-WorldZ) loose bodice gravity tent drop (mm) relative to upright anterior chest standoff. */
+		float BodiceGravityTentDropMm = 0.0f;
+		/** Downward angle (deg below horizontal) of the rear skirt hem behind pitched hips. */
+		float RearHemGravityDropDeg = 90.0f;
+		/** Informational telemetry only: smooth rear-hem ride-up / exposure rise along upper thighs at high hip flexion (mm; NOT a failure on honest short-skirt physics). */
+		float RearSkirtExposureRiseMm = 0.0f;
+		/** Anterior groin/pelvis-fold cloth standoff delta vs upright baseline (mm). */
+		float PelvisFoldBalloonDeltaMm = 0.0f;
+		/** Lowest hem P05 submergence below FloorZ (mm; > 0 = below floor). */
+		float FloorSubmergenceMm = 0.0f;
+		/** Horizontal floor-pool spread radius (cm) of hem vertices resting within 0..4 cm above FloorZ. */
+		float FloorPoolSpreadCm = 0.0f;
+		/** Pelvis-normalized hem elevation above FloorZ (cm). */
+		float HemMeanAboveFloorCm = 0.0f;
+		/** Glute/thigh/pelvis vertices poking through the skirt seat wall at this checkpoint. */
+		int32 SeatOrThighPokeVertCount = 0;
+		/** Knee/shin vertices poking through the anterior skirt wall at this checkpoint. */
+		int32 KneeOrShinPokeVertCount = 0;
+		/** Single-step peak hem vertex snap jump (mm) since the previous checkpoint during stand-up recovery. */
+		float HemTransitionSnapMm = 0.0f;
+	};
+
+	struct FExtremePoseOpticsReport
+	{
+		bool bPassed = false;
+		bool bUsedHardwareRhi = false;
+		bool bSteppedLiveClothSimulation = false;
+		bool bUsedGpuVramCheckpoints = false;
+		FString BodyTargetName;
+		FString GarmentTargetName;
+		FString AnimationName;
+		FString AppliedGarmentStyle = TEXT("tunic");
+
+		/**
+		 * Primary failure code (or NONE):
+		 * EXTREME_POSE_INVALID_INPUT,
+		 * EXTREME_POSE_UNREADABLE_GEOMETRY,
+		 * BODICE_GRAVITY_TENTING_FROZEN_BY_ANIMDRIVE,
+		 * SKIRT_STIFF_BOARD_GRAVITY_DEFY,
+		 * EXTREME_POSE_SEAT_OR_THIGH_POKE_THROUGH,
+		 * EXTREME_POSE_PELVIS_COLLIDER_BALLOON,
+		 * GARMENT_FLOOR_POOL_TUNNELING,
+		 * EXTREME_POSE_KNEE_OR_SHIN_TUNNELING,
+		 * GARMENT_STANDUP_HEM_SNAG_EXPLOSION.
+		 */
+		FString FailureCode = TEXT("NONE");
+		TArray<FString> FailureCodes;
+
+		int32 EvaluatedCheckpointCount = 0;
+		int32 TotalSimulatedSubsteps = 0;
+		float DetectedFloorZCm = 0.0f;
+		float BaselinePelvisHeightCm = 0.0f;
+		float BaselineHemAboveFloorCm = 0.0f;
+
+		/** Auto-detected pose phases reached during the animation clip. */
+		float PeakTorsoPitchFromUpDeg = 0.0f;
+		float PeakHipFlexionDeg = 0.0f;
+		float PeakKneeFlexionDeg = 0.0f;
+		bool bReachedGravityInvertedPhase = false;
+		bool bReachedFloorContactKneelPhase = false;
+		bool bReachedStandUpRecoveryPhase = false;
+
+		/** Gravity-inverted bodice tenting & rear-skirt board-hover metrics. */
+		float PeakBodiceGravityTentDropMm = 0.0f;
+		float MinRearHemGravityDropDeg = 90.0f;
+		/** Informational telemetry only: honest smooth rear-hem ride-up along thighs under 90-deg hip flexion (mm). */
+		float PeakInformationalRearSkirtExposureMm = 0.0f;
+		float PeakPelvisFoldBalloonDeltaMm = 0.0f;
+
+		/** Kneeling / floor-contact & stand-up recovery metrics. */
+		float WorstFloorSubmergenceMm = 0.0f;
+		float PeakFloorPoolSpreadCm = 0.0f;
+		int32 PeakSeatOrThighPokeVertCount = 0;
+		int32 PeakKneeOrShinPokeVertCount = 0;
+		float StandUpPeakHemSnapMm = 0.0f;
+		float PostStandUpResidualHemRiseMm = 0.0f;
+
+		TArray<FExtremePoseCheckpointSample> Checkpoints;
+		TArray<FOpticsVertexOffender> TopOffenders;
+		FString DiagnosticStripPngPath;
+		FString SummaryJson;
+		FString SummaryLog;
+	};
+
+	/**
+	 * Continuously steps a character + garment across an extreme-pose animation trajectory (e.g. All-Fours
+	 * stand -> kneel -> hands-and-knees -> stand-up, or Kneeling in Prayer stand -> kneel -> sit-on-heels -> stand-up)
+	 * with zero mid-clip cloth resets, auto-detecting gravity-inverted torso pitch, 90+ deg hip flexion, 100+ deg knee
+	 * floor contact, and stand-up recovery phases directly from skeleton geometry. Separates physically honest short-skirt
+	 * ride-up from genuine solver errors (AnimDrive gravity-tenting freeze, stiff rear-hem board hover, seat/thigh/knee
+	 * poke-through, groin collider ballooning, floor-pool tunneling, and stand-up hem snag explosions).
+	 */
+	ADO_API FExtremePoseOpticsReport RunExtremePoseClothAndFloorOptics(
+		UObject* BodyMeshOrComponent,
+		UObject* GarmentMeshOrComponent,
+		UAnimSequenceBase* ExtremePoseAnimation,
+		const FExtremePoseOpticsConfig& Config = FExtremePoseOpticsConfig());
+
+	/**
+	 * Deterministic pure-math evaluator over pre-recorded checkpoint summaries (used both internally and for
+	 * analytical unit-test calibration of every extreme-pose failure mode).
+	 */
+	ADO_API FExtremePoseOpticsReport EvaluateExtremePoseFromCheckpoints(
+		const TArray<FExtremePoseCheckpointSample>& Checkpoints,
+		float BaselinePelvisHeightCm,
+		float BaselineHemAboveFloorCm,
+		bool bHasRearSkirtExtensionAtPitch,
+		const FExtremePoseOpticsConfig& Config = FExtremePoseOpticsConfig());
+}
+
+#endif // ADO_WITH_EXTREME_POSE_OPTICS

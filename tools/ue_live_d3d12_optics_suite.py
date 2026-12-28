@@ -1268,6 +1268,114 @@ def run_suite() -> None:
                 f"pieStride({pie_stride_detail}) pngs={sum(_png_ok(wp) for wp in w5_pngs)}/3",
             )
 
+            # 23. Wave 6 Live GPU Calibration: ExtremePose, DressedProtrusion, GroomGravity & Wave 6 Offender/JSON Surface
+            p_w6_extreme = out_dir / "23a_wave6_extreme_pose_384.png"
+            p_w6_protrusion = out_dir / "23b_wave6_dressed_protrusion_384.png"
+
+            ep_null = ado.run_extreme_pose_cloth_and_floor_optics(None, None, None)
+            ep_ok = True
+            ep_detail = "walk_anim_missing"
+            if tpp_walk is not None:
+                ep_rep = ado.run_extreme_pose_cloth_and_floor_optics(
+                    sil_comp,
+                    w3_garment_comp,
+                    tpp_walk,
+                    0,
+                    "tunic",
+                    0.10,
+                    120.0,
+                    6,
+                    True,
+                    0.0,
+                    55.0,
+                    6.0,
+                    22.0,
+                    35.0,
+                    15.0,
+                    45.0,
+                    60.0,
+                    True,
+                    p_w6_extreme.as_posix(),
+                    384,
+                )
+                if _png_ok(p_w6_extreme):
+                    generated_pngs.append(str(p_w6_extreme))
+                ep_json_ok = False
+                try:
+                    ep_parsed = json.loads(ep_rep.summary_json)
+                    ep_json_ok = "peak_torso_pitch_from_up_deg" in ep_parsed and "evaluated_checkpoint_count" in ep_parsed
+                except Exception:
+                    ep_json_ok = False
+                ep_ok = (
+                    bool(ep_rep.used_hardware_rhi)
+                    and bool(ep_rep.used_gpu_vram_checkpoints)
+                    and ep_rep.evaluated_checkpoint_count == 6
+                    and ep_json_ok
+                    and _png_ok(p_w6_extreme)
+                )
+                ep_detail = f"hw={ep_rep.used_hardware_rhi} vram={ep_rep.used_gpu_vram_checkpoints} ckpt={ep_rep.evaluated_checkpoint_count} pitch={ep_rep.peak_torso_pitch_from_up_deg:.1f}deg code={ep_rep.failure_code}"
+
+            prot_null = ado.audit_dressed_protrusion_and_anatomy_preservation(None, None)
+            prot_rigid = ado.audit_dressed_protrusion_and_anatomy_preservation(
+                sil_comp,
+                w3_garment_comp,
+                unreal.Name("None"),
+                0.0,
+                1.0,
+                unreal.Name("spine_02"),
+                unreal.Vector(0.0, 0.0, 0.0),
+                10.0,
+                0.95,
+                True,
+                1.2,
+                -1.0,
+                2,
+                256,
+                p_w6_protrusion.as_posix(),
+            )
+            if _png_ok(p_w6_protrusion):
+                generated_pngs.append(str(p_w6_protrusion))
+            prot_json_ok = False
+            try:
+                prot_parsed = json.loads(prot_rigid.summary_json)
+                prot_json_ok = "body_state_b_apex_relief_gain_mm" in prot_parsed and "garment_state_b_printing_gain_mm" in prot_parsed
+            except Exception:
+                prot_json_ok = False
+            prot_roi_sane = (
+                prot_rigid.body_static_apex_prominence_mm < 150.0
+                and prot_rigid.state_b_min_clearance_mm > -50.0
+            )
+
+            groom_grav_null = ado.audit_groom_gravity_drape_optics(None, None)
+            w6_surface_ok = (
+                bool(caps.get("compiled_slices", {}).get("extreme_pose_optics"))
+                and hasattr(jitter_rep, "conversation_bust_pixel_shimmer_px")
+                and hasattr(jitter_rep, "bust_primary_jitter_source")
+                and hasattr(jitter_rep, "top_offenders")
+                and hasattr(ablation_rep, "max_air_gap_over_push_mm")
+                and hasattr(ablation_rep, "burial_rescue_vertex_count")
+                and hasattr(ablation_rep, "summary_json")
+                and hasattr(drape_w5_rep, "sub_apex_forward_overextension_mm")
+                and hasattr(drape_w5_rep, "drape_point_tracking_ratio")
+                and hasattr(drape_w5_rep, "summary_json")
+            )
+            record(
+                "23_wave6_extreme_pose_protrusion_groom_and_offenders_live_gpu",
+                (not bool(ep_null.passed))
+                and ep_null.failure_code == "EXTREME_POSE_INVALID_INPUT"
+                and ep_ok
+                and (not bool(prot_null.passed))
+                and prot_null.failure_code == "PROTRUSION_INVALID_INPUT"
+                and bool(prot_rigid.used_hardware_rhi)
+                and prot_json_ok
+                and prot_roi_sane
+                and _png_ok(p_w6_protrusion)
+                and (not bool(groom_grav_null.passed))
+                and groom_grav_null.failure_code in ("GROOM_PLUGIN_NOT_ENABLED", "GROOM_INVALID_COMPONENT", "GROOM_GRAVITY_INVALID_INPUT")
+                and w6_surface_ok,
+                f"ep({ep_detail}) prot(hw={prot_rigid.used_hardware_rhi} passed={prot_rigid.passed} code={prot_rigid.failure_code} json={prot_json_ok} roiSane={prot_roi_sane} stat={prot_rigid.body_static_apex_prominence_mm:.1f}mm minClr={prot_rigid.state_b_min_clearance_mm:.1f}mm) groomNull={groom_grav_null.failure_code} surface={w6_surface_ok}",
+            )
+
     except Exception as exc:
         record("unhandled_exception", False, f"{type(exc).__name__}: {exc}\n{traceback.format_exc()}")
     finally:

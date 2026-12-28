@@ -461,6 +461,34 @@ public:
 		bool bSaveModifiedAssets = false);
 
 	/**
+	 * Steps a UGroomComponent + animated character across upright -> head-bowed / all-fours (40..90 deg pitch) ->
+	 * stand-up recovery checkpoints to verify long hair responds naturally to world -Z gravity (catching
+	 * GROOM_GRAVITY_FROZEN_RIGID_LACQUER), collides cleanly against live skull/face/jaw/neck/shoulder geometry
+	 * without interior penetration (GROOM_DYNAMIC_HEAD_OR_BODY_PENETRATION), and slides cleanly back off the face
+	 * upon standing up (GROOM_STANDUP_RECOVERY_ENTANGLEMENT) with zero exploded strands or scalp root detachment.
+	 * Accepts any UGroomComponent (passed as UPrimitiveComponent* so HairStrands stays strictly opt-in).
+	 * Units: cm (free strand length), mm (gravity tip shift, penetration, root detachment), deg (head pitch), 0..1 ratios.
+	 * Failure codes: GROOM_PLUGIN_NOT_ENABLED, GROOM_INVALID_COMPONENT, GROOM_GRAVITY_INVALID_INPUT,
+	 * GROOM_GRAVITY_FROZEN_RIGID_LACQUER, GROOM_DYNAMIC_HEAD_OR_BODY_PENETRATION,
+	 * GROOM_STANDUP_RECOVERY_ENTANGLEMENT, GROOM_EXPLODED_STRANDS, GROOM_SCALP_ROOT_DETACHMENT, or NONE.
+	 */
+	UFUNCTION(BlueprintCallable, Category = "AgentDataOptics|Groom", meta = (AICallable, AIAccessMode = "Read"))
+	FADOGroomGravityDrapeReport AuditGroomGravityDrapeOptics(
+		UPrimitiveComponent* GroomComponent,
+		UPrimitiveComponent* BodyOrHeadMeshComponent,
+		UAnimSequenceBase* OptionalAnimationAsset = nullptr,
+		int32 CheckpointCount = 10,
+		float SubstepHz = 60.0f,
+		float MinHeadPitchForGravityCheckDeg = 40.0f,
+		float MinFreeStrandLengthCm = 10.0f,
+		float MinExpectedGravityTipShiftMm = 8.0f,
+		float MaxAllowedDynamicPenetrationRatio = 0.015f,
+		float MaxAllowedStandUpResidualFaceFractionDelta = 0.18f,
+		bool bRestoreStateOnExit = true,
+		const FString& OptionalDiagnosticStripPngPath = TEXT(""),
+		int32 StripResolution = 384);
+
+	/**
 	 * Audits MetaHuman Body vs. Face RefSkeleton & live pose drift (UE 5.9 Known Issue #3:
 	 * Whole-Rig Head Pose Driven by Unmatched Body via CopyPoseFromMesh). Zero RigLogic link dependency.
 	 * Units: mm (head shift, RefSkeleton delta, neck shear), deg (head & RBF driver rotation offset).
@@ -940,15 +968,19 @@ public:
 	/**
 	 * Audits woven garment drape, two-sided sternum-bridge tension (catching BOTH skin-painted vacuum clefts < 0.25 AND
 	 * outward convex bows > 1.04 / +3.0 mm ahead of the straight L-R bust-apex tangent chord), unbelted underbust drape-lip
-	 * departure angle from vertical gravity plumb, anterior waist/abdomen outward pouch buckle & lower fold-lip overhang
-	 * (WAIST_POUCH_BUCKLE_OVERHANG), stride-weighted inter-thigh curtain concavity, azimuthal gore-flute convexity,
-	 * two-sided 120 Hz walk-cycle ribcage-relative Medieval Sway (flagging BOTH glued bodice drag > 0.45 AND dead/frozen
-	 * mid-air bust pockets lacking local mound relief < MinExpectedLocalBustSwayReliefMm), and optional cinch-belt waist
-	 * hoop flushness & inner poke-through. Emits a pure-C++ 4-panel Polar Slice & Sagittal Cutaway PNG.
-	 * Units: mm (concavity, outward bow, saddle, waist pouch bulge, sway, local bust relief, cinch gap), ratio 0..1+ (sternum span, gore convexity, lateral drag), deg (lip departure, waist pouch lip), sec (stride time).
+	 * departure angle from vertical gravity plumb, sub-apex flat overextension wedges & break-off corners
+	 * (SUB_APEX_FLAT_WEDGE_OVEREXTENSION), dynamic animation drape-point alignment tracking
+	 * (STATIC_DRAPE_POINT_PINNED_TO_SPINE), multi-phase walking/standing anterior waist/abdomen outward pouch buckle & lower
+	 * fold-lip overhang (WAIST_POUCH_BUCKLE_OVERHANG), stride-weighted inter-thigh curtain concavity, azimuthal gore-flute
+	 * convexity, two-sided 120 Hz walk-cycle ribcage-relative Medieval Sway (subtracting rigid central-bodice bobbing to catch
+	 * BOTH glued bodice drag > 0.45 AND dead/frozen mid-air bust pockets < MinExpectedLocalBustSwayReliefMm), and optional
+	 * cinch-belt waist hoop flushness & inner poke-through. Emits TopOffenders, SummaryJson, and a 4-panel Polar Slice &
+	 * Sagittal Cutaway PNG.
+	 * Units: mm (concavity, outward bow, saddle, sub-apex overextension, waist pouch bulge, sway, local bust relief, cinch gap), ratio 0..1+ (sternum span, tracking ratio, gore convexity, lateral drag), deg (lip departure, break corner, facet, waist pouch lip), sec (stride time).
 	 * Failure codes: DRAPE_INVALID_INPUT, DRAPE_COMPONENT_DESTROYED, GARMENT_BODY_POKE_THROUGH, CINCH_INNER_POKE_THROUGH,
 	 * CINCH_FLOATING_BAND, SKIRT_INTER_THIGH_SUCTION, WOVEN_BUST_VACUUM_CLEFT, STERNUM_BRIDGE_OUTWARD_BOW,
-	 * UNBELTED_IMF_SHRINK_WRAP, WAIST_POUCH_BUCKLE_OVERHANG, BODICE_LATERAL_SWAY_GLUE, BODICE_DEAD_FROZEN_SWAY_POCKET, or NONE.
+	 * UNBELTED_IMF_SHRINK_WRAP, WAIST_POUCH_BUCKLE_OVERHANG, SUB_APEX_FLAT_WEDGE_OVEREXTENSION,
+	 * STATIC_DRAPE_POINT_PINNED_TO_SPINE, BODICE_LATERAL_SWAY_GLUE, BODICE_DEAD_FROZEN_SWAY_POCKET, or NONE.
 	 */
 	UFUNCTION(BlueprintCallable, Category = "AgentDataOptics|Drape", meta = (AICallable, AIAccessMode = "Read"))
 	FADODrapeAndLayeringReport RunDrapeAndLayeringDataOptics(
@@ -968,7 +1000,10 @@ public:
 		float MaxAllowedCinchHorizonGapP90Mm = 18.0f,
 		float MaxAllowedWaistPouchBulgeMm = 16.0f,
 		float MaxAllowedWaistPouchLipDeg = 38.0f,
-		float MinExpectedLocalBustSwayReliefMm = 1.2f);
+		float MinExpectedLocalBustSwayReliefMm = 1.2f,
+		float MaxAllowedSubApexOverextensionMm = 5.0f,
+		float MaxAllowedSubApexBreakCornerDeg = 28.0f,
+		float MinExpectedDrapePointTrackingRatio = 0.35f);
 
 	/**
 	 * Slices exact 3D mesh triangles (excluding upperarm/forearm/hand skin-weighted & lateral arm-island triangles)
@@ -1044,6 +1079,37 @@ public:
 		float MaxAllowedRadialSlackAmplitudeMm = 1.2f,
 		float MaxAllowedTipAirPocketMm = 2.2f,
 		float MaxAllowedPigmentToSulcusDriftMm = 3.0f,
+		int32 Resolution = 384,
+		const FString& OptionalDiagnosticStripPngPath = TEXT(""));
+
+	/**
+	 * Audits dual-state (Warm/Relaxed State A <-> Vasoconstriction/Erect State B) bare-body anatomy preservation AND
+	 * fabric-resistance-scaled soft cloth printing underneath a dressed garment. Reads BodyGpu VRAM directly beneath
+	 * GarmentGpu (zero link dependency on soft-body/cloth plugins — toggles MorphTargets or reflected ActorComponent
+	 * float/bool properties/setters and restores on exit) to catch unlined/loose garments illegally retracting or
+	 * deleting underlying body anatomy (GARMENT_ILLEGAL_BARE_BODY_ANATOMY_SUPPRESSION), unresponsive sheer/thin cloth
+	 * printing (GARMENT_NIPPLE_PRINTING_UNRESPONSIVE), or erect apex poke-through (GARMENT_PROTRUSION_POKE_THROUGH).
+	 * Emits TopOffenders, SummaryJson, and a 4-panel Digital Sheer X-Ray + B-A Relief/Print Heatmap PNG.
+	 * Units: mm (relief gain, prominence, printing gain, clearance), cm (FocusRadiusCm, locations), deg (normal tilt), 0..1 resistance.
+	 * Failure codes: PROTRUSION_INVALID_INPUT, PROTRUSION_UNREADABLE_GEOMETRY,
+	 * GARMENT_ILLEGAL_BARE_BODY_ANATOMY_SUPPRESSION, GARMENT_NIPPLE_PRINTING_UNRESPONSIVE,
+	 * GARMENT_PROTRUSION_POKE_THROUGH, BODY_GLOVE_DISABLED, or NONE.
+	 */
+	UFUNCTION(BlueprintCallable, Category = "AgentDataOptics|BodyGlove", meta = (AICallable, AIAccessMode = "Read"))
+	FADODressedProtrusionPreservationReport AuditDressedProtrusionAndAnatomyPreservation(
+		UObject* BodyMeshOrComponent,
+		UObject* GarmentMeshOrComponent,
+		FName StateBControlName = NAME_None,
+		float StateAValue = 0.0f,
+		float StateBValue = 1.0f,
+		FName OptionalFocusBoneName = NAME_None,
+		FVector FocusCenterWorld = FVector(0.0, 0.0, 0.0),
+		float FocusRadiusCm = 6.0f,
+		float ExpectedFabricProtrusionResistance = 0.50f,
+		bool bExpectRigidShellSuppression = false,
+		float MinExpectedBareBodyReliefGainMm = 1.2f,
+		float MinExpectedGarmentPrintingGainMm = -1.0f,
+		int32 SettleSubsteps = 12,
 		int32 Resolution = 384,
 		const FString& OptionalDiagnosticStripPngPath = TEXT(""));
 
@@ -1155,7 +1221,7 @@ public:
 	 * Units: mm (irreversible net hem rise, floor submergence), mm/sec (hem elevation drift slope), cm (floor elevation, hem height & lateral width), ratio 0..1 (bell width retention, 12-sector shin wrap fraction), sec (warmup & walk duration), Hz (substeps).
 	 * Failure codes: STRIDE_RATCHET_INVALID_INPUT, STRIDE_RATCHET_UNREADABLE_GEOMETRY, GARMENT_HEM_FLOOR_SAG_STEP_OVER,
 	 * GARMENT_STRIDE_HEM_RIDEUP_RATCHET, GARMENT_LOWER_LEG_WRAP_COLLAPSE, GARMENT_FOOT_OR_SHIN_HEM_TUNNELING,
-	 * GARMENT_HEM_GIRTH_TOO_NARROW_FOR_STRIDE, STRIDE_RATCHET_DISABLED, or NONE.
+	 * GARMENT_HEM_GIRTH_TOO_NARROW_FOR_STRIDE, GARMENT_WALK_WAIST_POUCH_BUCKLE, STRIDE_RATCHET_DISABLED, or NONE.
 	 */
 	UFUNCTION(BlueprintCallable, Category = "AgentDataOptics|StrideRatchet", meta = (AICallable, AIAccessMode = "Read"))
 	FADOStrideRatchetOpticsReport RunMultiStrideGarmentRatchetOptics(
@@ -1179,15 +1245,17 @@ public:
 		float TargetPieFps = 45.0f,
 		bool bUseGpuVramReadback = true,
 		float MaxAllowedAnteriorHemRiseMm = 55.0f,
-		float MinAllowedHemGirthToStrideRatio = 0.85f);
+		float MinAllowedHemGirthToStrideRatio = 0.85f,
+		float MaxAllowedWalkWaistPouchMm = 16.0f);
 
 	/**
 	 * Single-call GPU-deformer ablation diff comparing pre-deformer CPU Chaos Cloth / skinned garment positions against
 	 * live post-deformer GPU FGPUSkinCache VRAM (with Body + companion Face dispatched strictly BEFORE Garment, covering
-	 * any UMeshDeformer or FSceneViewExtension with zero manual CVar toggles). Measures peak/P95 GPU push offset (mm),
-	 * shading-normal flip / inversion count, pre-vs-post poke-through counts, and pre-vs-post anterior bust-apex gap (mm)
-	 * + pure-C++ 4-panel CPU-vs-GPU diff strip PNG.
-	 * Units: mm (displacement, bust-apex gap), deg (normal flip), counts.
+	 * any UMeshDeformer or FSceneViewExtension with zero manual CVar toggles). Distinguishes legitimate kinematic burial
+	 * rescue (PreClr < -1 mm -> PostClr <= MaxAllowedRescuePostClearanceMm) from excessive air-gap over-push, measuring
+	 * peak/P95 GPU push offset (mm), shading-normal flip / inversion count, pre-vs-post poke-through counts, and
+	 * pre-vs-post anterior bust-apex gap (mm) + TopOffenders + SummaryJson + 4-panel CPU-vs-GPU diff strip PNG.
+	 * Units: mm (displacement, rescue clearance, bust-apex gap), deg (normal flip), counts.
 	 * Failure codes: DEFORMER_ABLATION_INVALID_INPUT, DEFORMER_ABLATION_UNREADABLE_GEOMETRY, DEFORMER_RESIDUAL_POKE_THROUGH,
 	 * DEFORMER_SHADING_NORMAL_INVERSION, DEFORMER_EXCESSIVE_GPU_PUSH_OFFSET, or NONE.
 	 */
@@ -1198,19 +1266,22 @@ public:
 		const FString& OptionalDiagnosticStripPngPath = TEXT(""),
 		int32 Resolution = 384,
 		float MaxAllowedDeformerPushMm = 25.0f,
-		float MaxAllowedNormalFlipDeg = 75.0f);
+		float MaxAllowedNormalFlipDeg = 75.0f,
+		float MaxAllowedRescuePostClearanceMm = 8.0f);
 
 	/**
 	 * Steps a live character + garment across N consecutive rendered frames (incrementing GFrameCounter & Scene frame
 	 * number on every frame and dispatching Body + companion Face strictly BEFORE Garment so GPU UMeshDeformer and
 	 * FSceneViewExtension passes execute live on every frame) while simultaneously capturing pre-deformer CPU Chaos Cloth
 	 * positions. Computes torso-local (rigid-motion-invariant) 2nd-difference acceleration jitter, sign-reversal chatter
-	 * rate, and shading-normal flicker to deterministically separate CPU Chaos Cloth / external collider teleport jitter
-	 * from GPU deformer snapping. Emits a pure-C++ 4-panel Front/Side Jitter Heatmap, CPU-vs-GPU Attribution, and
-	 * Frame-by-Frame Bust Waveform PNG (Live GPU & -NullRHI).
-	 * Units: mm (RMS/P95/peak jitter, GPU added jitter), deg (normal flicker), ratio 0..1 (sign-flip chatter rate), Hz (TargetFps), sec (warmup).
+	 * rate, NPC conversation-distance projected pixel shimmer (CLOTH_CONVERSATION_DISTANCE_BUST_JITTER), GPU contact
+	 * toggle counts, and shading-normal flicker to deterministically separate CPU Chaos Cloth / external collider teleport
+	 * jitter from GPU deformer snapping (isolated from unrelated hem/wrist spikes). Emits TopOffenders, SummaryJson, and
+	 * a pure-C++ 4-panel Front/Side Jitter Heatmap, CPU-vs-GPU Attribution, and Frame-by-Frame Bust Waveform PNG.
+	 * Units: mm (RMS/P95/peak jitter, GPU added jitter), px (conversation shimmer), deg (normal flicker), ratio 0..1 (chatter), Hz (TargetFps), sec (warmup).
 	 * Failure codes: JITTER_INVALID_INPUT, JITTER_UNREADABLE_GEOMETRY, CLOTH_GPU_DEFORMER_TEMPORAL_JITTER,
-	 * CLOTH_CPU_SOLVER_TEMPORAL_JITTER, CLOTH_UNATTRIBUTED_TEMPORAL_JITTER, CLOTH_SHADING_NORMAL_FLICKER_JITTER, CLOTH_JITTER_DISABLED, or NONE.
+	 * CLOTH_CPU_SOLVER_TEMPORAL_JITTER, CLOTH_UNATTRIBUTED_TEMPORAL_JITTER, CLOTH_CONVERSATION_DISTANCE_BUST_JITTER,
+	 * CLOTH_SHADING_NORMAL_FLICKER_JITTER, CLOTH_JITTER_DISABLED, or NONE.
 	 */
 	UFUNCTION(BlueprintCallable, Category = "AgentDataOptics|ClothJitter", meta = (AICallable, AIAccessMode = "Read"))
 	FADOClothTemporalJitterReport RunClothTemporalJitterOptics(
@@ -1226,6 +1297,50 @@ public:
 		float MaxAllowedBustRmsJitterMm = 1.25f,
 		float MaxAllowedPeakFrameSnapMm = 3.50f,
 		float MaxAllowedNormalFlickerP95Deg = 12.0f,
+		bool bRestoreStateOnExit = true,
+		const FString& OptionalDiagnosticStripPngPath = TEXT(""),
+		int32 StripResolution = 384,
+		bool bEnableConversationDistanceGate = true,
+		float ConversationCameraDistanceCm = 100.0f,
+		float ConversationCameraFovDeg = 55.0f,
+		int32 ConversationViewportHeightPx = 1080,
+		float MaxAllowedConversationBustRmsMm = 0.60f,
+		float MaxAllowedConversationPixelShimmerPx = 1.80f);
+
+	/**
+	 * Continuously steps a character + garment across an extreme-pose animation trajectory (e.g. All-Fours
+	 * stand -> kneel -> hands-and-knees -> stand-up, or Kneeling in Prayer stand -> kneel -> sit-on-heels -> stand-up)
+	 * with zero mid-clip cloth resets, auto-detecting gravity-inverted torso pitch, 90+ deg hip flexion, 100+ deg knee
+	 * floor contact, and stand-up recovery phases directly from skeleton geometry. Separates physically honest short-skirt
+	 * ride-up (PeakInformationalRearSkirtExposureMm telemetry only) from genuine solver errors (AnimDrive gravity-tenting
+	 * freeze, stiff rear-hem board hover, seat/thigh/knee poke-through, groin collider ballooning, floor-pool tunneling,
+	 * and stand-up hem snag explosions). Emits TopOffenders, SummaryJson, and a 4-panel Extreme-Pose strip PNG.
+	 * Units: deg (torso pitch, hip/knee flexion, rear hem drop), mm (gravity tent drop, balloon, floor submergence, snap, residual rise), cm (floor Z, pool spread), Hz (substeps), sec (settle).
+	 * Failure codes: EXTREME_POSE_INVALID_INPUT, EXTREME_POSE_UNREADABLE_GEOMETRY,
+	 * BODICE_GRAVITY_TENTING_FROZEN_BY_ANIMDRIVE, SKIRT_STIFF_BOARD_GRAVITY_DEFY,
+	 * EXTREME_POSE_SEAT_OR_THIGH_POKE_THROUGH, EXTREME_POSE_PELVIS_COLLIDER_BALLOON,
+	 * GARMENT_FLOOR_POOL_TUNNELING, EXTREME_POSE_KNEE_OR_SHIN_TUNNELING,
+	 * GARMENT_STANDUP_HEM_SNAG_EXPLOSION, EXTREME_POSE_DISABLED, or NONE.
+	 */
+	UFUNCTION(BlueprintCallable, Category = "AgentDataOptics|ExtremePose", meta = (AICallable, AIAccessMode = "Read"))
+	FADOExtremePoseOpticsReport RunExtremePoseClothAndFloorOptics(
+		UObject* BodyMeshOrComponent,
+		UObject* GarmentMeshOrComponent,
+		UAnimSequenceBase* ExtremePoseAnimation,
+		int32 ActiveLOD = 0,
+		const FString& GarmentStyle = TEXT("tunic"),
+		float InitialSettleSec = 0.45f,
+		float SubstepHz = 120.0f,
+		int32 CheckpointCount = 12,
+		bool bUseGpuVramReadback = true,
+		float FloorElevationOffsetCm = 0.0f,
+		float MinTorsoPitchForGravityTentDeg = 55.0f,
+		float MinExpectedLooseGravityTentMm = 6.0f,
+		float MinExpectedRearHemDropDeg = 22.0f,
+		float MaxAllowedPelvisBalloonDeltaMm = 35.0f,
+		float MaxAllowedFloorSubmergenceMm = 15.0f,
+		float MaxAllowedStandUpSnapMm = 45.0f,
+		float MaxAllowedPostStandUpResidualRiseMm = 60.0f,
 		bool bRestoreStateOnExit = true,
 		const FString& OptionalDiagnosticStripPngPath = TEXT(""),
 		int32 StripResolution = 384);

@@ -7,6 +7,7 @@
 
 #include "CoreMinimal.h"
 #include "ADO/ADO_Config.h"
+#include "ADO/ADO_Types.h"
 
 #ifndef ADO_WITH_CLOTH_TEMPORAL_JITTER
 	#define ADO_WITH_CLOTH_TEMPORAL_JITTER 1
@@ -52,6 +53,24 @@ namespace ADO_NS
 		/** Maximum allowed P95 frame-to-frame shading-normal angular jitter (deg) before flagging CLOTH_SHADING_NORMAL_FLICKER_JITTER (default 12.0 deg; <= 0 disables). */
 		float MaxAllowedNormalFlickerP95Deg = 12.0f;
 
+		/** When true, enforces a tighter NPC conversation-distance close-up bust jitter gate (catching ~1.0-1.2 mm chatter visible at dialogue framing; default true). */
+		bool bEnableConversationDistanceGate = true;
+
+		/** Reference NPC conversation camera distance (cm) for projected screen-space pixel shimmer (default 100.0 cm = 1.0 m). */
+		float ConversationCameraDistanceCm = 100.0f;
+
+		/** Reference camera vertical FOV (deg) for conversation-distance pixel shimmer projection (default 55.0 deg). */
+		float ConversationCameraFovDeg = 55.0f;
+
+		/** Reference viewport height (px) for conversation-distance pixel shimmer projection (default 1080 px). */
+		int32 ConversationViewportHeightPx = 1080;
+
+		/** Maximum allowed true-bust RMS jitter (mm) at NPC conversation distance before flagging CLOTH_CONVERSATION_DISTANCE_BUST_JITTER (default 0.60 mm; <= 0 disables). */
+		float MaxAllowedConversationBustRmsMm = 0.60f;
+
+		/** Maximum allowed projected bust P95 pixel shimmer (px) at NPC conversation distance before flagging CLOTH_CONVERSATION_DISTANCE_BUST_JITTER (default 1.80 px; <= 0 disables). */
+		float MaxAllowedConversationPixelShimmerPx = 1.80f;
+
 		/** Whether to restore animation and cloth simulation states on exit (default true). */
 		bool bRestoreStateOnExit = true;
 
@@ -82,6 +101,7 @@ namespace ADO_NS
 		 * CLOTH_GPU_DEFORMER_TEMPORAL_JITTER,
 		 * CLOTH_CPU_SOLVER_TEMPORAL_JITTER,
 		 * CLOTH_UNATTRIBUTED_TEMPORAL_JITTER,
+		 * CLOTH_CONVERSATION_DISTANCE_BUST_JITTER,
 		 * CLOTH_SHADING_NORMAL_FLICKER_JITTER.
 		 */
 		FString FailureCode = TEXT("NONE");
@@ -102,6 +122,10 @@ namespace ADO_NS
 		float BustPeakSnapMm = 0.0f;
 		float BustSignFlipChatterRate = 0.0f;
 
+		/** Projected screen-space P95 pixel shimmer (px) in the bust ROI at NPC conversation distance & GPU contact binary-toggle frame count. */
+		float ConversationBustPixelShimmerPx = 0.0f;
+		int32 BustGpuContactToggleCount = 0;
+
 		/** CPU pre-deformer vs GPU post-deformer bust jitter attribution (mm). */
 		float PreDeformerBustRmsJitterMm = 0.0f;
 		float PreDeformerBustPeakSnapMm = 0.0f;
@@ -112,16 +136,23 @@ namespace ADO_NS
 		/** Attribution label: None, GpuDeformer, CpuClothSolver, BothCpuAndGpu, ShadingNormals, or Unknown (when pre-deformer CPU baseline was unavailable). */
 		FString PrimaryJitterSource = TEXT("None");
 
-		/** Frame-to-frame shading normal angular jitter in the bust/chest ROI (deg). */
+		/** Bust-ROI-only attribution label (isolated from unrelated hem/wrist spikes). */
+		FString BustPrimaryJitterSource = TEXT("None");
+
+		/** Frame-to-frame shading normal angular jitter in the bust/chest ROI (deg) & global peak (deg). */
 		float BustNormalFlickerP95Deg = 0.0f;
+		float BustPeakNormalFlickerDeg = 0.0f;
 		float PeakNormalFlickerDeg = 0.0f;
 
-		/** Region with peak temporal jitter: Bust, Waist, Shoulders, Skirt, or None. */
+		/** Region with peak temporal jitter: Bust, Shoulders, Waist, Skirt, Sleeves, Garment, or None. */
 		FString WorstJitterRegion = TEXT("None");
 
 		/** Per-frame peak bust snap waveform (mm) for rendered GPU (or active) vertices and pre-deformer CPU baseline. */
 		TArray<float> FrameBustSnapTraceMm;
 		TArray<float> FramePreDeformerBustSnapTraceMm;
+
+		/** Ranked worst offending vertices with exact vertex index, frame index, world location (cm), region, and pre/post snap (mm). */
+		TArray<FOpticsVertexOffender> TopOffenders;
 
 		FString DiagnosticStripPngPath;
 		FString SummaryJson;
