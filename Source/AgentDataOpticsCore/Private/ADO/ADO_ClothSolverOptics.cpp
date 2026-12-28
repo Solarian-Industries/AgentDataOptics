@@ -604,7 +604,8 @@ namespace ADO_NS
 			const USkinnedMeshComponent* SkelComp,
 			const USkeletalMesh* SkelMesh,
 			const TArray<FTransform>& RefCS,
-			TArray<FTransform>& OutLiveCS)
+			TArray<FTransform>& OutLiveCS,
+			bool bRequireNonRef = true)
 		{
 			if (!SkelComp || !SkelMesh) return false;
 			const USkinnedMeshComponent* PoseProvider = SkelComp->LeaderPoseComponent.IsValid()
@@ -629,12 +630,14 @@ namespace ADO_NS
 			OutLiveCS = RefCS;
 			TBitArray<> Resolved(false, NumBones);
 			bool bDiffers = false;
+			int32 DirectResolvedCount = 0;
 
-			auto Record = [&](int32 b, FTransform TM)
+			auto Record = [&](int32 b, FTransform TM, bool bDirect = false)
 			{
 				TM.NormalizeRotation();
 				OutLiveCS[b] = TM;
 				Resolved[b] = true;
+				if (bDirect) ++DirectResolvedCount;
 				if (FVector::DistSquared(TM.GetLocation(), RefCS[b].GetLocation()) > 0.25 ||
 					TM.GetRotation().AngularDistance(RefCS[b].GetRotation()) > FMath::DegreesToRadians(3.0))
 				{
@@ -652,14 +655,14 @@ namespace ADO_NS
 						if (LI >= 0 && LI < ProviderCount && (!bHasValidMask || ValidMask[LI]))
 						{
 							const FTransform& TM = PoseProvider->GetComponentSpaceTransforms()[LI];
-							if (!TM.ContainsNaN()) Record(b, TM);
+							if (!TM.ContainsNaN()) Record(b, TM, true);
 						}
 					}
 				}
 				else if (b < ProviderCount && (!bHasValidMask || ValidMask[b]))
 				{
 					const FTransform& TM = PoseProvider->GetComponentSpaceTransforms()[b];
-					if (!TM.ContainsNaN()) Record(b, TM);
+					if (!TM.ContainsNaN()) Record(b, TM, true);
 				}
 			}
 			for (int32 b = 0; b < RawCount; ++b)
@@ -704,7 +707,23 @@ namespace ADO_NS
 					if (!bProgress) break;
 				}
 			}
-			return bDiffers;
+			return bRequireNonRef ? bDiffers : (DirectResolvedCount > 0);
+		}
+
+		static bool DoPosesDiffer(const TArray<FTransform>& A, const TArray<FTransform>& B)
+		{
+			const int32 N = FMath::Min(A.Num(), B.Num());
+			const double RotTolRad = FMath::DegreesToRadians(0.25);
+			for (int32 i = 0; i < N; ++i)
+			{
+				if (A[i].ContainsNaN() || B[i].ContainsNaN()) continue;
+				if (FVector::DistSquared(A[i].GetLocation(), B[i].GetLocation()) > 0.0025 ||
+					A[i].GetRotation().AngularDistance(B[i].GetRotation()) > RotTolRad)
+				{
+					return true;
+				}
+			}
+			return false;
 		}
 
 		struct FSimPointDot
@@ -1358,6 +1377,70 @@ namespace ADO_NS
 				}
 			};
 
+			const bool bTargetHasRetargetLink =
+				(PoseTargetComp == AnimDriver) ||
+				(ClothComp == AnimDriver) ||
+				(IntermediateAnimComps.Num() > 0) ||
+				(PoseTargetComp->GetAnimInstance() != nullptr) ||
+				(PoseTargetComp->GetPostProcessInstance() != nullptr) ||
+				(ClothComp->GetAnimInstance() != nullptr) ||
+				(ClothComp->GetPostProcessInstance() != nullptr) ||
+				(ClothComp->LeaderPoseComponent.Get() == AnimDriver) ||
+				(PoseTargetComp->LeaderPoseComponent.Get() == AnimDriver);
+
+			TArray<FTransform> PoseRefCS;
+			if (IsValid(PoseTargetComp) && PoseTargetComp != ClothComp && PoseTargetComp->GetSkeletalMeshAsset())
+			{
+				const FReferenceSkeleton& PoseRef = PoseTargetComp->GetSkeletalMeshAsset()->GetRefSkeleton();
+				PoseRefCS.SetNum(PoseRef.GetNum());
+				const TArray<FTransform>& PoseRefLocal = PoseRef.GetRefBonePose();
+				for (int32 bb = 0; bb < PoseRef.GetNum(); ++bb)
+				{
+					const int32 BP = PoseRef.GetParentIndex(bb);
+					PoseRefCS[bb] = (BP != INDEX_NONE && BP < bb && PoseRefLocal.IsValidIndex(bb))
+						? (PoseRefLocal[bb] * PoseRefCS[BP])
+						: (PoseRefLocal.IsValidIndex(bb) ? PoseRefLocal[bb] : FTransform::Identity);
+					PoseRefCS[bb].NormalizeRotation();
+				}
+			}
+
+			TArray<FTransform> PreDriverCS, PreClothCS, PrePoseCS;
+			TArray<FTransform> T0DriverCS, T0ClothCS, T0PoseCS;
+			bool bDriverMovedDuringWalk = false;
+			bool bTargetMovedDuringWalk = false;
+			bool bDriverChangedFromPreStep = false;
+			bool bTargetChangedFromPreStep = false;
+
+			auto SnapshotChain = [&](TArray<FTransform>& OutDrv, TArray<FTransform>& OutCl, TArray<FTransform>& OutPo)
+			{
+				OutDrv.Reset();
+				OutCl.Reset();
+				OutPo.Reset();
+				if (USkeletalMeshComponent* D = WeakDriver.Get(); IsValid(D) && D->GetNumComponentSpaceTransforms() > 0)
+				{
+					OutDrv = D->GetComponentSpaceTransforms();
+				}
+				if (USkeletalMeshComponent* C = WeakCloth.Get(); IsValid(C))
+				{
+					if (!TryGetLivePoseCS(C, ClothMesh, RefCS, OutCl, /*bRequireNonRef=*/false))
+					{
+						OutCl.Reset();
+					}
+				}
+				if (USkeletalMeshComponent* P = WeakPoseTarget.Get(); IsValid(P) && P != WeakCloth.Get() && P->GetSkeletalMeshAsset() && PoseRefCS.Num() > 0)
+				{
+					if (!TryGetLivePoseCS(P, P->GetSkeletalMeshAsset(), PoseRefCS, OutPo, /*bRequireNonRef=*/false))
+					{
+						OutPo.Reset();
+					}
+				}
+			};
+			// Snapshot BEFORE InitScrub resets AnimDriver from AnimationBlueprint -> AnimationSingleNode.
+			if (bCrossSkelNeedsLiveRetargetPose)
+			{
+				SnapshotChain(PreDriverCS, PreClothCS, PrePoseCS);
+			}
+
 			auto InitScrub = [&](USkeletalMeshComponent* C)
 			{
 				if (!IsValid(C)) return;
@@ -1460,11 +1543,53 @@ namespace ADO_NS
 				}
 			};
 
+			auto CheckPreStepDelta = [&](const TArray<FTransform>& CurDrv, const TArray<FTransform>& CurCl, const TArray<FTransform>& CurPo)
+			{
+				if (PreDriverCS.Num() > 0 && CurDrv.Num() > 0 && DoPosesDiffer(PreDriverCS, CurDrv))
+				{
+					bDriverChangedFromPreStep = true;
+				}
+				const bool bTargetWasUninitialized = (PreClothCS.Num() == 0 && PrePoseCS.Num() == 0);
+				if (bTargetWasUninitialized && (CurCl.Num() > 0 || CurPo.Num() > 0))
+				{
+					// Target held no pre-step pose (e.g. animation disabled pre-audit), so a freshly evaluated pose cannot be stale.
+					bTargetChangedFromPreStep = true;
+				}
+				else
+				{
+					const TArray<FTransform>& BaseCl = (PreClothCS.Num() > 0) ? PreClothCS : RefCS;
+					const TArray<FTransform>& BasePo = (PrePoseCS.Num() > 0) ? PrePoseCS : PoseRefCS;
+					if ((CurCl.Num() > 0 && BaseCl.Num() > 0 && DoPosesDiffer(BaseCl, CurCl)) ||
+						(CurPo.Num() > 0 && BasePo.Num() > 0 && DoPosesDiffer(BasePo, CurPo)))
+					{
+						bTargetChangedFromPreStep = true;
+					}
+				}
+			};
+
 			for (int32 w = 0; w < WarmSteps; ++w) StepOnce(0.0f);
+			if (bCrossSkelNeedsLiveRetargetPose)
+			{
+				SnapshotChain(T0DriverCS, T0ClothCS, T0PoseCS);
+				CheckPreStepDelta(T0DriverCS, T0ClothCS, T0PoseCS);
+			}
+			const int32 MidWalkCheckStep = FMath::Max(1, WalkSteps / 2);
 			for (int32 s = 1; s <= WalkSteps; ++s)
 			{
 				const float Alpha = static_cast<float>(s) / static_cast<float>(WalkSteps);
 				StepOnce(TargetSampleT * Alpha);
+				if (bCrossSkelNeedsLiveRetargetPose && (s == MidWalkCheckStep || s == WalkSteps))
+				{
+					TArray<FTransform> CurDrv, CurCl, CurPo;
+					SnapshotChain(CurDrv, CurCl, CurPo);
+					if (T0DriverCS.Num() > 0 && CurDrv.Num() > 0 && DoPosesDiffer(T0DriverCS, CurDrv)) bDriverMovedDuringWalk = true;
+					if ((T0ClothCS.Num() > 0 && CurCl.Num() > 0 && DoPosesDiffer(T0ClothCS, CurCl)) ||
+						(T0PoseCS.Num() > 0 && CurPo.Num() > 0 && DoPosesDiffer(T0PoseCS, CurPo)))
+					{
+						bTargetMovedDuringWalk = true;
+					}
+					CheckPreStepDelta(CurDrv, CurCl, CurPo);
+				}
 			}
 
 			if (USkeletalMeshComponent* C = WeakCloth.Get(); IsValid(C))
@@ -1477,10 +1602,15 @@ namespace ADO_NS
 						LiveSimDataCopy.Add(KV.Key, KV.Value);
 					}
 				}
-				if (LiveSimDataCopy.Num() > 0 || bCrossSkelNeedsLiveRetargetPose)
+				const bool bLiveRetargetVerified = !bCrossSkelNeedsLiveRetargetPose ||
+					(bTargetHasRetargetLink &&
+						(!bDriverMovedDuringWalk || bTargetMovedDuringWalk) &&
+						(bDriverMovedDuringWalk || !bDriverChangedFromPreStep || bTargetChangedFromPreStep));
+				if ((LiveSimDataCopy.Num() > 0 || bCrossSkelNeedsLiveRetargetPose) && bLiveRetargetVerified)
 				{
+					const bool bRequireNonRefPose = !bCrossSkelNeedsLiveRetargetPose;
 					TArray<FTransform> LiveSteppedCS;
-					if (TryGetLivePoseCS(C, ClothMesh, RefCS, LiveSteppedCS))
+					if (TryGetLivePoseCS(C, ClothMesh, RefCS, LiveSteppedCS, bRequireNonRefPose))
 					{
 						EvalPoseCS = MoveTemp(LiveSteppedCS);
 						bCapturedLiveRetargetPose = true;
@@ -1491,19 +1621,21 @@ namespace ADO_NS
 					{
 						const USkeletalMesh* PoseMesh = P->GetSkeletalMeshAsset();
 						const FReferenceSkeleton& PoseRef = PoseMesh->GetRefSkeleton();
-						TArray<FTransform> PoseRefCS;
-						PoseRefCS.SetNum(PoseRef.GetNum());
-						const TArray<FTransform>& PoseRefLocal = PoseRef.GetRefBonePose();
-						for (int32 bb = 0; bb < PoseRef.GetNum(); ++bb)
+						if (PoseRefCS.Num() != PoseRef.GetNum())
 						{
-							const int32 BP = PoseRef.GetParentIndex(bb);
-							PoseRefCS[bb] = (BP != INDEX_NONE && BP < bb && PoseRefLocal.IsValidIndex(bb))
-								? (PoseRefLocal[bb] * PoseRefCS[BP])
-								: (PoseRefLocal.IsValidIndex(bb) ? PoseRefLocal[bb] : FTransform::Identity);
-							PoseRefCS[bb].NormalizeRotation();
+							PoseRefCS.SetNum(PoseRef.GetNum());
+							const TArray<FTransform>& PoseRefLocal = PoseRef.GetRefBonePose();
+							for (int32 bb = 0; bb < PoseRef.GetNum(); ++bb)
+							{
+								const int32 BP = PoseRef.GetParentIndex(bb);
+								PoseRefCS[bb] = (BP != INDEX_NONE && BP < bb && PoseRefLocal.IsValidIndex(bb))
+									? (PoseRefLocal[bb] * PoseRefCS[BP])
+									: (PoseRefLocal.IsValidIndex(bb) ? PoseRefLocal[bb] : FTransform::Identity);
+								PoseRefCS[bb].NormalizeRotation();
+							}
 						}
 						TArray<FTransform> PoseLiveCS;
-						if (TryGetLivePoseCS(P, PoseMesh, PoseRefCS, PoseLiveCS))
+						if (TryGetLivePoseCS(P, PoseMesh, PoseRefCS, PoseLiveCS, bRequireNonRefPose))
 						{
 							const FTransform PoseToClothCS = P->GetComponentTransform().GetRelativeTransform(C->GetComponentTransform());
 							if (!PoseToClothCS.ContainsNaN())
@@ -4654,6 +4786,8 @@ namespace ADO_NS
 
 							double TargetCalfCm = MeasurePairSpanCm(RefCS, PelvisIdx, CalfLIdx, CalfRIdx);
 							double TargetThighCm = MeasurePairSpanCm(RefCS, PelvisIdx, ThighLIdx, ThighRIdx);
+							bool bCalfFromPoseTarget = false;
+							bool bThighFromPoseTarget = false;
 							if (TargetCalfCm <= 5.0 || TargetThighCm <= 5.0)
 							{
 								if (USkeletalMeshComponent* PTarget = WeakPrePoseTarget.Get(); IsValid(PTarget) && PTarget->GetSkeletalMeshAsset())
@@ -4673,30 +4807,54 @@ namespace ADO_NS
 									FVector PUp, PLeft, PFwd;
 									int32 PTL, PTR, PCL, PCR, PPelv;
 									DeriveSkeletonAxesAndThighs(PRef, PRefCS, PUp, PLeft, PFwd, PTL, PTR, PCL, PCR, PPelv);
-									if (TargetCalfCm <= 5.0) TargetCalfCm = MeasurePairSpanCm(PRefCS, PPelv, PCL, PCR);
-									if (TargetThighCm <= 5.0) TargetThighCm = MeasurePairSpanCm(PRefCS, PPelv, PTL, PTR);
+									if (TargetCalfCm <= 5.0)
+									{
+										TargetCalfCm = MeasurePairSpanCm(PRefCS, PPelv, PCL, PCR);
+										bCalfFromPoseTarget = (TargetCalfCm > 5.0);
+									}
+									if (TargetThighCm <= 5.0)
+									{
+										TargetThighCm = MeasurePairSpanCm(PRefCS, PPelv, PTL, PTR);
+										bThighFromPoseTarget = (TargetThighCm > 5.0);
+									}
 								}
 							}
 							const double DriverCalfCm = MeasurePairSpanCm(SpeedRefCS, SPelvis, SCalfL, SCalfR);
 							const double DriverThighCm = MeasurePairSpanCm(SpeedRefCS, SPelvis, SThighL, SThighR);
+							bool bUsedPoseTargetMetric = false;
 							if (TargetCalfCm > 5.0 && DriverCalfCm > 5.0)
 							{
 								PropRatio = TargetCalfCm / DriverCalfCm;
+								bUsedPoseTargetMetric = bCalfFromPoseTarget;
 							}
 							else if (TargetThighCm > 5.0 && DriverThighCm > 5.0)
 							{
 								PropRatio = TargetThighCm / DriverThighCm;
+								bUsedPoseTargetMetric = bThighFromPoseTarget;
+							}
+							// Map PoseTarget-local ref span into ClothMesh-local space when component scales differ.
+							if (bUsedPoseTargetMetric)
+							{
+								if (USkeletalMeshComponent* PTarget = WeakPrePoseTarget.Get(); IsValid(PTarget))
+								{
+									if (USkeletalMeshComponent* CScaleComp = WeakClothComp.Get(); IsValid(CScaleComp))
+									{
+										const double PScale = PTarget->GetComponentScale().GetAbsMax();
+										const double CScale = CScaleComp->GetComponentScale().GetAbsMax();
+										if (FMath::IsFinite(PScale) && FMath::IsFinite(CScale) && PScale > 1.0e-3 && CScale > 1.0e-3)
+										{
+											PropRatio *= (PScale / CScale);
+										}
+									}
+								}
 							}
 						}
 					}
 				}
-				double TargetCompScale = 1.0;
-				if (USkeletalMeshComponent* CScaleComp = WeakClothComp.Get(); IsValid(CScaleComp))
-				{
-					const double S = CScaleComp->GetComponentScale().GetAbsMax();
-					if (FMath::IsFinite(S) && S > 1.0e-3) TargetCompScale = S;
-				}
-				const float RetargetSpeedScale = FMath::Clamp(static_cast<float>(PropRatio * TargetCompScale), 0.25f, 4.0f);
+				// Preserve unscaled ClothMesh-space travel on same-skeleton clips; only scale cross-skeleton driver speeds into ClothMesh space.
+				const float RetargetSpeedScale = (SpeedMesh != ClothMesh)
+					? FMath::Clamp(static_cast<float>(PropRatio), 0.1f, 10.0f)
+					: 1.0f;
 				if (SpeedMesh && (SCalfL != INDEX_NONE || SCalfR != INDEX_NONE || SThighL != INDEX_NONE || SThighR != INDEX_NONE))
 				{
 					constexpr int32 SpeedSamples = 12;
