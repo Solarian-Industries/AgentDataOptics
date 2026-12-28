@@ -347,6 +347,21 @@ namespace ADO_NS
 			return Report;
 		}
 
+		// Sort Body/Face skinned meshes ahead of Garment/Cloth/Deformer components so GPU SkinCache VRAM
+		// dispatches Body & Face strictly before any active GPU UMeshDeformer on Garments.
+		SortComponentsBodyFaceFirst(VisibleComps);
+		SortComponentsBodyFaceFirst(FallbackCheckComps);
+		WeakVisibleComps.Reset(VisibleComps.Num());
+		for (UPrimitiveComponent* P : VisibleComps)
+		{
+			WeakVisibleComps.Add(P);
+		}
+		WeakFallbackCheckComps.Reset(FallbackCheckComps.Num());
+		for (UPrimitiveComponent* P : FallbackCheckComps)
+		{
+			WeakFallbackCheckComps.Add(P);
+		}
+
 		FCaptureSession Session(TargetActor->GetWorld(), SafeRes);
 		Report.bUsedHardwareRhi = Session.HasHardwareRhi();
 		Session.PrepareFrameForComponents(FallbackCheckComps);

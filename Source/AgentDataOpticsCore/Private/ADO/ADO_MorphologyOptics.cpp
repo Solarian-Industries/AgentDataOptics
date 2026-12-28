@@ -716,6 +716,20 @@ namespace ADO_NS
 						SkC->SetMorphTarget(KV.Key, KV.Value, false);
 					}
 					RefreshComponentMorphCurvesWithoutAnimEval(SkC, /*bAlsoRefreshLeaderFollowers=*/true, /*bFlushEndOfFrame=*/true);
+					if (!Config.OptionalOrderedMorphTiersCsv.IsEmpty())
+					{
+						if (USkeletalMeshComponent* SkC2 = WeakSkel.Get(); IsValid(SkC2))
+						{
+							if (AActor* OwnerAct = SkC2->GetOwner(); IsValid(OwnerAct))
+							{
+								TickActorNonSkeletalHelperComponents(OwnerAct, 1.0f / 60.0f);
+							}
+							if (USkeletalMeshComponent* SkC3 = WeakSkel.Get(); IsValid(SkC3))
+							{
+								ResetActorClothSimulationsAfterPoseRestore(SkC3->GetOwner(), SkC3);
+							}
+						}
+					}
 				}
 			}
 		};
@@ -839,12 +853,32 @@ namespace ADO_NS
 					EvalSkel->SetMorphTarget(Spec.MorphName, Spec.Weight, false);
 				}
 				RefreshComponentMorphCurvesWithoutAnimEval(EvalSkel, /*bAlsoRefreshLeaderFollowers=*/true, /*bFlushEndOfFrame=*/true);
+				if (USkeletalMeshComponent* LiveEvalSkel = WeakSkel.Get(); IsValid(LiveEvalSkel))
+				{
+					TickActorNonSkeletalHelperComponents(LiveEvalSkel->GetOwner(), 1.0f / 60.0f);
+				}
 				if (!WeakSkel.IsValid() || !WeakPrim.IsValid()) break;
+				EvalPrim = WeakPrim.Get();
+				EvalSkinned = WeakSkinned.Get();
+				EvalSkel = WeakSkel.Get();
 				Session.InvalidateComponentCache(EvalPrim);
 			}
 
-			TArray<UPrimitiveComponent*> PrepList = { EvalPrim };
+			USkinnedMeshComponent* PreBody = FindCompanionBodySkinnedComponent(EvalPrim);
+			USkinnedMeshComponent* PreFace = PreBody ? FindCompanionFaceSkinnedComponent(PreBody) : FindCompanionFaceSkinnedComponent(EvalPrim);
+			TArray<UPrimitiveComponent*> PrepList;
+			if (IsValid(PreBody) && PreBody != EvalPrim) PrepList.AddUnique(PreBody);
+			if (IsValid(PreFace) && PreFace != EvalPrim) PrepList.AddUnique(PreFace);
+			PrepList.AddUnique(EvalPrim);
+			SortComponentsBodyFaceFirst(PrepList);
 			Session.PrepareFrameForComponents(PrepList);
+			for (UPrimitiveComponent* P : PrepList)
+			{
+				if (IsValid(P) && P != EvalPrim)
+				{
+					(void)Session.GetOrReadGeometry(P);
+				}
+			}
 			const FActualGpuMeshReadbackData* Geom = Session.GetOrReadGeometry(EvalPrim);
 			if (!Geom || Geom->WorldPositions.Num() < 8 || Geom->Indices.Num() < 12)
 			{

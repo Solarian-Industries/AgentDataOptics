@@ -48,38 +48,6 @@ namespace ADO_NS
 			return FMath::Lerp(Values[Lo], Values[Hi], ExactIdx - static_cast<float>(Lo));
 		}
 
-		static bool CallZeroArgBoolGetter(UObject* Obj, const TCHAR* FnName, bool& OutVal)
-		{
-			if (!IsValid(Obj) || !Obj->GetClass()) return false;
-			UFunction* Fn = Obj->GetClass()->FindFunctionByName(FnName);
-			if (!Fn || Fn->ParmsSize <= 0) return false;
-			FBoolProperty* RetProp = CastField<FBoolProperty>(Fn->GetReturnProperty());
-			if (!RetProp) return false;
-			TArray<uint8, TInlineAllocator<16>> Parms;
-			Parms.SetNumZeroed(Fn->ParmsSize);
-			Obj->ProcessEvent(Fn, Parms.GetData());
-			OutVal = RetProp->GetPropertyValue_InContainer(Parms.GetData());
-			return true;
-		}
-
-		static void CallOneBoolSetter(UObject* Obj, const TCHAR* FnName, bool bVal)
-		{
-			if (!IsValid(Obj) || !Obj->GetClass()) return;
-			UFunction* Fn = Obj->GetClass()->FindFunctionByName(FnName);
-			if (!Fn) return;
-			TArray<uint8, TInlineAllocator<16>> Parms;
-			Parms.SetNumZeroed(FMath::Max<int32>(Fn->ParmsSize, 1));
-			for (TFieldIterator<FBoolProperty> It(Fn); It; ++It)
-			{
-				if (It->HasAnyPropertyFlags(CPF_Parm) && !It->HasAnyPropertyFlags(CPF_ReturnParm))
-				{
-					It->SetPropertyValue_InContainer(Parms.GetData(), bVal);
-					Obj->ProcessEvent(Fn, Parms.GetData());
-					return;
-				}
-			}
-		}
-
 		static void CallZeroArgVoidMethod(UObject* Obj, const TCHAR* FnName)
 		{
 			if (!IsValid(Obj) || !Obj->GetClass()) return;
@@ -469,6 +437,7 @@ namespace ADO_NS
 		const EAnimationMode::Type PrevAnimMode = AnimDriver ? AnimDriver->GetAnimationMode() : EAnimationMode::AnimationBlueprint;
 		const FSingleAnimationPlayData PrevAnimData = AnimDriver ? AnimDriver->AnimationData : FSingleAnimationPlayData();
 		const bool bPrevEnableAnim = AnimDriver ? static_cast<bool>(AnimDriver->bEnableAnimation) : true;
+		const bool bPrevDriverPauseAnims = AnimDriver ? static_cast<bool>(AnimDriver->bPauseAnims) : false;
 		const bool bPrevDriverEnableUro = AnimDriver ? static_cast<bool>(AnimDriver->bEnableUpdateRateOptimizations) : false;
 		const EVisibilityBasedAnimTickOption PrevDriverVisTick = AnimDriver ? AnimDriver->VisibilityBasedAnimTickOption : EVisibilityBasedAnimTickOption::AlwaysTickPoseAndRefreshBones;
 		const bool bHadPrevAnimInst = (AnimDriver && AnimDriver->GetAnimInstance() != nullptr);
@@ -484,6 +453,7 @@ namespace ADO_NS
 		const float PrevSNIPlayRate = PrevSNI ? PrevSNI->GetPlayRate() : PrevAnimData.SavedPlayRate;
 
 		const bool bPrevBodyEnableAnimForExt = BodySkel ? static_cast<bool>(BodySkel->bEnableAnimation) : true;
+		const bool bPrevBodyPauseAnimsForExt = BodySkel ? static_cast<bool>(BodySkel->bPauseAnims) : false;
 		const bool bPrevBodyEnableUroForExt = BodySkel ? static_cast<bool>(BodySkel->bEnableUpdateRateOptimizations) : false;
 		const bool bPrevBodySuppressForExt = BodySkel ? static_cast<bool>(BodySkel->bSuppressNotifyEventDispatch) : false;
 		const bool bPrevBodyAnimInEditorForExt = GetSkelUpdateAnimationInEditor(BodySkel);
@@ -521,37 +491,17 @@ namespace ADO_NS
 		SaveSkelClothState(GarmentSkel);
 		SaveSkelClothState(BeltSkel);
 
-		struct FSavedChaosClothCompState
-		{
-			TWeakObjectPtr<USkinnedMeshComponent> Comp;
-			bool bPrevSimInEditor = false;
-			bool bChangedSimInEditor = false;
-		};
-		TArray<FSavedChaosClothCompState> SavedChaosClothComps;
-		const bool bIsNonGamePreviewWorld = !World->IsGameWorld();
+		TArray<TWeakObjectPtr<USkinnedMeshComponent>> SavedChaosClothComps;
+		TArray<FScopedChaosClothSimInEditorGuard> ChaosClothSimGuards;
 		auto SaveAndPrepChaosClothComp = [&](USkinnedMeshComponent* SkinnedC)
 		{
 			if (!SkinnedC || !IsChaosClothComponent(SkinnedC) || !SkinnedC->GetSkinnedAsset()) return;
-			for (const FSavedChaosClothCompState& E : SavedChaosClothComps)
+			for (const TWeakObjectPtr<USkinnedMeshComponent>& E : SavedChaosClothComps)
 			{
-				if (E.Comp.Get() == SkinnedC) return;
+				if (E.Get() == SkinnedC) return;
 			}
-			FSavedChaosClothCompState St;
-			St.Comp = SkinnedC;
-			if (bIsNonGamePreviewWorld)
-			{
-				bool bPrev = false;
-				if (DrapeAndLayeringInternal::CallZeroArgBoolGetter(SkinnedC, TEXT("GetSimulateInEditor"), bPrev))
-				{
-					St.bPrevSimInEditor = bPrev;
-					St.bChangedSimInEditor = !bPrev;
-					if (!bPrev)
-					{
-						DrapeAndLayeringInternal::CallOneBoolSetter(SkinnedC, TEXT("SetSimulateInEditor"), true);
-					}
-				}
-			}
-			SavedChaosClothComps.Add(St);
+			SavedChaosClothComps.Add(SkinnedC);
+			ChaosClothSimGuards.Emplace(SkinnedC);
 		};
 		SaveAndPrepChaosClothComp(GarmentSkinned);
 		SaveAndPrepChaosClothComp(BeltSkinned);
@@ -644,6 +594,7 @@ namespace ADO_NS
 							SetSkelUpdateAnimationInEditor(B4, bPrevBodyAnimInEditorForExt);
 							B4->bSuppressNotifyEventDispatch = bPrevBodySuppressForExt;
 							B4->bEnableUpdateRateOptimizations = bPrevBodyEnableUroForExt;
+							B4->bPauseAnims = bPrevBodyPauseAnimsForExt;
 							B4->VisibilityBasedAnimTickOption = PrevBodyVisTickForExt;
 							B4->bEnableAnimation = bPrevBodyEnableAnimForExt;
 						}
@@ -654,6 +605,7 @@ namespace ADO_NS
 					SetSkelUpdateAnimationInEditor(DFinal, bPrevAnimInEditor);
 					DFinal->bSuppressNotifyEventDispatch = bPrevSuppressNotifies;
 					DFinal->bEnableUpdateRateOptimizations = bPrevDriverEnableUro;
+					DFinal->bPauseAnims = bPrevDriverPauseAnims;
 					DFinal->VisibilityBasedAnimTickOption = PrevDriverVisTick;
 					DFinal->bEnableAnimation = bPrevEnableAnim;
 					if (!bPrevEnableAnim && !bHadPrevAnimInst)
@@ -673,6 +625,25 @@ namespace ADO_NS
 						}
 					}
 				}
+				// Re-evaluate any non-leader CopyPoseFromMesh garment/belt onto the restored Body BEFORE resetting cloth!
+				for (const FSavedSkelClothState& S : SavedClothComps)
+				{
+					if (USkeletalMeshComponent* C = S.Comp.Get();
+						IsValid(C) && C != WeakBodySkel.Get() && C != WeakAnimDriver.Get() &&
+						!C->LeaderPoseComponent.IsValid() &&
+						(C->GetAnimInstance() != nullptr || C->GetPostProcessInstance() != nullptr))
+					{
+						C->TickAnimation(0.0f, false);
+						if (USkeletalMeshComponent* C2 = S.Comp.Get(); IsValid(C2))
+						{
+							C2->RefreshBoneTransforms(nullptr);
+							if (USkeletalMeshComponent* C3 = S.Comp.Get(); IsValid(C3))
+							{
+								FinalizeBoneTransformsAndRefreshFollowers(C3, /*bMarkRenderDirty=*/true);
+							}
+						}
+					}
+				}
 			}
 			for (const FSavedSkelClothState& S : SavedClothComps)
 			{
@@ -687,13 +658,17 @@ namespace ADO_NS
 					{
 						C->RecreateClothingActors();
 					}
+					else if (bScrubbingStrideAnim)
+					{
+						ResetClothSimulationAfterPoseRestore(C);
+					}
 				}
 			}
-			for (const FSavedChaosClothCompState& SC : SavedChaosClothComps)
+			for (const TWeakObjectPtr<USkinnedMeshComponent>& WeakCC : SavedChaosClothComps)
 			{
-				if (USkinnedMeshComponent* CC = SC.Comp.Get(); IsValid(CC) && SC.bChangedSimInEditor)
+				if (USkinnedMeshComponent* CC = WeakCC.Get(); IsValid(CC) && bScrubbingStrideAnim)
 				{
-					DrapeAndLayeringInternal::CallOneBoolSetter(CC, TEXT("SetSimulateInEditor"), SC.bPrevSimInEditor);
+					ResetClothSimulationAfterPoseRestore(CC);
 				}
 			}
 			if (UWorld* W = WeakWorld.Get(); IsValid(W))
@@ -734,6 +709,7 @@ namespace ADO_NS
 		{
 			AnimDriver->bSuppressNotifyEventDispatch = true;
 			AnimDriver->bEnableAnimation = true;
+			AnimDriver->bPauseAnims = false;
 			AnimDriver->bEnableUpdateRateOptimizations = false;
 			AnimDriver->VisibilityBasedAnimTickOption = EVisibilityBasedAnimTickOption::AlwaysTickPoseAndRefreshBones;
 			SetSkelUpdateAnimationInEditor(AnimDriver, true);
@@ -748,6 +724,7 @@ namespace ADO_NS
 			{
 				BodySkel->bSuppressNotifyEventDispatch = true;
 				BodySkel->bEnableAnimation = true;
+				BodySkel->bPauseAnims = false;
 				BodySkel->bEnableUpdateRateOptimizations = false;
 				BodySkel->VisibilityBasedAnimTickOption = EVisibilityBasedAnimTickOption::AlwaysTickPoseAndRefreshBones;
 				SetSkelUpdateAnimationInEditor(BodySkel, true);
@@ -878,7 +855,7 @@ namespace ADO_NS
 						D = WeakAnimDriver.Get();
 						if (!IsValid(D)) return;
 						D->UpdateComponentToWorld();
-						D->FinalizeBoneTransform();
+						FinalizeBoneTransformsAndRefreshFollowers(D, /*bMarkRenderDirty=*/false);
 					}
 					for (const TWeakObjectPtr<USkeletalMeshComponent>& WeakIC : WeakIntermediateComps)
 					{
@@ -888,10 +865,8 @@ namespace ADO_NS
 							if (!WeakIC.IsValid()) return;
 							IC->RefreshBoneTransforms(nullptr);
 							if (!WeakIC.IsValid()) return;
-							IC->RefreshFollowerComponents();
-							if (!WeakIC.IsValid()) return;
 							IC->UpdateComponentToWorld();
-							IC->FinalizeBoneTransform();
+							FinalizeBoneTransformsAndRefreshFollowers(IC, /*bMarkRenderDirty=*/false);
 							if (!WeakIC.IsValid()) return;
 						}
 					}
@@ -908,11 +883,8 @@ namespace ADO_NS
 				Body->RefreshBoneTransforms(nullptr);
 				Body = WeakBodySkel.Get();
 				if (!IsValid(Body)) return;
-				Body->RefreshFollowerComponents();
-				Body = WeakBodySkel.Get();
-				if (!IsValid(Body)) return;
 				Body->UpdateComponentToWorld();
-				Body->FinalizeBoneTransform();
+				FinalizeBoneTransformsAndRefreshFollowers(Body, /*bMarkRenderDirty=*/false);
 				Body = WeakBodySkel.Get();
 				if (!IsValid(Body)) return;
 				TickActorNonSkeletalHelperComponents(Body->GetOwner(), SubDt);
@@ -1593,10 +1565,10 @@ namespace ADO_NS
 				if (S.bCreatedTempCloth && S.Comp.Get() == GarmentSkel) bNeedInitialSettle = true;
 				if (S.bCreatedTempCloth && S.Comp.Get() == Cast<USkeletalMeshComponent>(WeakBeltSkinned.Get())) bNeedBeltSettle = true;
 			}
-			for (const FSavedChaosClothCompState& SC : SavedChaosClothComps)
+			for (const FScopedChaosClothSimInEditorGuard& CG : ChaosClothSimGuards)
 			{
-				if (SC.bChangedSimInEditor && SC.Comp.Get() == GarmentSkinned) bNeedInitialSettle = true;
-				if (SC.bChangedSimInEditor && SC.Comp.Get() == WeakBeltSkinned.Get()) bNeedBeltSettle = true;
+				if (CG.DidChangeSimInEditor() && CG.GetComponent() == GarmentSkinned) bNeedInitialSettle = true;
+				if (CG.DidChangeSimInEditor() && CG.GetComponent() == WeakBeltSkinned.Get()) bNeedBeltSettle = true;
 			}
 			if ((bNeedInitialSettle && WeakGarmentSkinned.IsValid()) || (bNeedBeltSettle && WeakBeltSkinned.IsValid()))
 			{
@@ -1663,10 +1635,41 @@ namespace ADO_NS
 		FCaptureSession Session(World, SafeRes);
 		TArray<UPrimitiveComponent*> SessionComps;
 		SessionComps.Add(BodyComponent);
-		SessionComps.AddUnique(GarmentComponent);
 		if (IsValid(CompanionFaceComp)) SessionComps.AddUnique(CompanionFaceComp);
+		SessionComps.AddUnique(GarmentComponent);
 		if (IsValid(OptionalCinchBeltComponent)) SessionComps.AddUnique(OptionalCinchBeltComponent);
 		Session.PrepareFrameForComponents(SessionComps);
+
+		// Dispatch Body and Face FGPUSkinCache strictly BEFORE Garment and BEFORE CaptureAovFrame so any active
+		// GPU UMeshDeformer / FSceneViewExtension on Garment reads fresh current-frame Body/Face VRAM in both
+		// numerical metrics and the rendered diagnostic strip AOVs!
+		const FActualGpuMeshReadbackData* BodyGpu = nullptr;
+		const FActualGpuMeshReadbackData* FaceGpu = nullptr;
+		const FActualGpuMeshReadbackData* GarmentGpu = nullptr;
+		DispatchAndReadBodyBeforeGarmentGpuGeometry(
+			Session,
+			BodyComponent,
+			GarmentComponent,
+			CompanionFaceComp,
+			BodyGpu,
+			GarmentGpu,
+			&FaceGpu,
+			/*bPrepareSession=*/false);
+		BodyComponent = WeakBodyPrim.Get();
+		GarmentComponent = WeakGarmentPrim.Get();
+		OptionalCinchBeltComponent = WeakBeltPrim.Get();
+		CompanionFaceComp = WeakCompanionFace.Get();
+		BodySkinned = Cast<USkinnedMeshComponent>(BodyComponent);
+		if (!IsValid(BodyComponent) || !IsValid(GarmentComponent))
+		{
+			Report.bSuccess = false;
+			Report.bPassed = false;
+			Report.FailureCode = TEXT("DRAPE_COMPONENT_DESTROYED");
+			Report.FailureCodes.Add(TEXT("DRAPE_COMPONENT_DESTROYED"));
+			Report.SummaryLog = TEXT("[AgentDataOptics — Drape] Failed: BodyComponent or GarmentComponent became invalid during GPU geometry dispatch.");
+			return Report;
+		}
+		const FActualGpuMeshReadbackData* BeltGpu = IsValid(OptionalCinchBeltComponent) ? Session.GetOrReadGeometry(OptionalCinchBeltComponent) : nullptr;
 
 		// Derive character-intrinsic World axes (Up, Left, Fwd) from skeleton landmarks
 		FVector UpAxis = BodyComponent->GetComponentTransform().GetUnitAxis(EAxis::Z).GetSafeNormal();
@@ -1734,11 +1737,6 @@ namespace ADO_NS
 			Report.SummaryLog = TEXT("[AgentDataOptics — Drape] Failed: BodyComponent or GarmentComponent became invalid during CaptureAovFrame.");
 			return Report;
 		}
-
-		const FActualGpuMeshReadbackData* BodyGpu = Session.GetOrReadGeometry(BodyComponent);
-		const FActualGpuMeshReadbackData* FaceGpu = IsValid(CompanionFaceComp) ? Session.GetOrReadGeometry(CompanionFaceComp) : nullptr;
-		const FActualGpuMeshReadbackData* GarmentGpu = Session.GetOrReadGeometry(GarmentComponent);
-		const FActualGpuMeshReadbackData* BeltGpu = IsValid(OptionalCinchBeltComponent) ? Session.GetOrReadGeometry(OptionalCinchBeltComponent) : nullptr;
 
 		if (!BodyGpu || !GarmentGpu || BodyGpu->WorldPositions.Num() < 8 || GarmentGpu->WorldPositions.Num() < 8)
 		{

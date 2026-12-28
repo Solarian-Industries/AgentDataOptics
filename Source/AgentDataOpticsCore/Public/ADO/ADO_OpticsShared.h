@@ -120,12 +120,63 @@ namespace ADO_NS
 		float SubDt);
 
 	/**
+	 * RAII guard that temporarily enables UChaosClothComponent::SetSimulateInEditor(true) on non-game
+	 * Editor worlds via zero-link UE reflection and restores the prior flag on exit.
+	 */
+	class ADO_API FScopedChaosClothSimInEditorGuard
+	{
+	public:
+		FScopedChaosClothSimInEditorGuard() = default;
+		explicit FScopedChaosClothSimInEditorGuard(USkinnedMeshComponent* InComp);
+		~FScopedChaosClothSimInEditorGuard();
+
+		FScopedChaosClothSimInEditorGuard(const FScopedChaosClothSimInEditorGuard&) = delete;
+		FScopedChaosClothSimInEditorGuard& operator=(const FScopedChaosClothSimInEditorGuard&) = delete;
+		FScopedChaosClothSimInEditorGuard(FScopedChaosClothSimInEditorGuard&& Other) noexcept;
+		FScopedChaosClothSimInEditorGuard& operator=(FScopedChaosClothSimInEditorGuard&& Other) noexcept;
+
+		void Attach(USkinnedMeshComponent* InComp);
+		void Restore();
+		bool DidChangeSimInEditor() const { return bChangedSimInEditor; }
+		USkinnedMeshComponent* GetComponent() const { return WeakComp.Get(); }
+
+	private:
+		TWeakObjectPtr<USkinnedMeshComponent> WeakComp;
+		bool bAttached = false;
+		bool bPrevSimInEditor = false;
+		bool bChangedSimInEditor = false;
+	};
+
+	/**
+	 * Synchronously ticks a UChaosClothComponent (Dataflow cloth) for SubDt seconds with deterministic
+	 * single-step timing and Editor simulation guard (p.ClothPhysics.WaitForParallelClothTask=1).
+	 */
+	ADO_API bool StepChaosClothComponentSync(
+		USkinnedMeshComponent* Comp,
+		float SubDt);
+
+	/**
+	 * Stable-sorts a list of UPrimitiveComponents so underlying Body/Face skinned meshes dispatch GPU
+	 * SkinCache VRAM strictly BEFORE Garments, Cloth, Groom, and GPU UMeshDeformer overlay components.
+	 */
+	ADO_API void SortComponentsBodyFaceFirst(TArray<UPrimitiveComponent*>& InOutComps);
+
+	/**
 	 * Teleports & resets live cloth particles on Comp (both USkeletalMeshComponent legacy cloth and
 	 * reflection-detected UChaosClothComponent) back onto the currently restored skeletal pose so
 	 * consecutive Data Optics lens calls never inherit stale mid-walk cloth velocity or displacement.
 	 */
 	ADO_API void ResetClothSimulationAfterPoseRestore(
 		USkinnedMeshComponent* Comp,
+		float SettleDt = 1.0f / 60.0f);
+
+	/**
+	 * Weak-pointer-safe helper that resets live cloth simulations across OwnerActor's component hierarchy
+	 * (or FallbackComp when OwnerActor is null) after pose/morph restoration.
+	 */
+	ADO_API void ResetActorClothSimulationsAfterPoseRestore(
+		AActor* OwnerActor,
+		USkinnedMeshComponent* FallbackComp = nullptr,
 		float SettleDt = 1.0f / 60.0f);
 
 	struct FSkeletalAuditGuardOptions

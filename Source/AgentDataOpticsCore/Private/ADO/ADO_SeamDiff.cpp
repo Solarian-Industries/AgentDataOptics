@@ -570,53 +570,22 @@ namespace ADO_NS
 			const int32 NumV = Mesh.WorldPositions.Num();
 			if (NumV == 0 || Mesh.Indices.Num() < 3) return;
 
-			// 27-neighbor distance welding at 0.15 mm (0.015 cm) to avoid cell-boundary UV-seam splits
+			// 27-neighbor distance welding at 0.15 mm (0.015 cm) via LWC-safe FInt64Vector shared primitive
 			constexpr double WeldTolCm = 0.015;
-			constexpr double WeldTolSq = WeldTolCm * WeldTolCm;
-			constexpr double InvCell = 1.0 / WeldTolCm;
-			TMap<FIntVector, TArray<int32, TInlineAllocator<4>>> CellToWeldIds;
-			CellToWeldIds.Reserve(NumV);
-			TArray<FVector> WeldPositions;
-			WeldPositions.Reserve(NumV);
-			TArray<int32> VertToWeld;
-			VertToWeld.Init(INDEX_NONE, NumV);
-
-			for (int32 v = 0; v < NumV; ++v)
+			TBitArray<> ValidMaskBits;
+			const TBitArray<>* ValidMaskPtr = nullptr;
+			if (Mesh.ValidSectionVertexMask.Num() == NumV)
 			{
-				if (Mesh.ValidSectionVertexMask.IsValidIndex(v) && !Mesh.ValidSectionVertexMask[v]) continue;
-				const FVector& P = Mesh.WorldPositions[v];
-				const FIntVector Base(
-					FMath::FloorToInt(P.X * InvCell),
-					FMath::FloorToInt(P.Y * InvCell),
-					FMath::FloorToInt(P.Z * InvCell));
-				int32 FoundWeld = INDEX_NONE;
-				for (int32 dz = -1; dz <= 1 && FoundWeld == INDEX_NONE; ++dz)
+				ValidMaskBits.Init(true, NumV);
+				for (int32 v = 0; v < NumV; ++v)
 				{
-					for (int32 dy = -1; dy <= 1 && FoundWeld == INDEX_NONE; ++dy)
-					{
-						for (int32 dx = -1; dx <= 1 && FoundWeld == INDEX_NONE; ++dx)
-						{
-							if (const TArray<int32, TInlineAllocator<4>>* Bucket = CellToWeldIds.Find(Base + FIntVector(dx, dy, dz)))
-							{
-								for (int32 Cand : *Bucket)
-								{
-									if (FVector::DistSquared(P, WeldPositions[Cand]) <= WeldTolSq)
-									{
-										FoundWeld = Cand;
-										break;
-									}
-								}
-							}
-						}
-					}
+					ValidMaskBits[v] = Mesh.ValidSectionVertexMask[v];
 				}
-				if (FoundWeld == INDEX_NONE)
-				{
-					FoundWeld = WeldPositions.Add(P);
-					CellToWeldIds.FindOrAdd(Base).Add(FoundWeld);
-				}
-				VertToWeld[v] = FoundWeld;
+				ValidMaskPtr = &ValidMaskBits;
 			}
+			TArray<FVector> WeldPositions;
+			TArray<int32> VertToWeld;
+			BuildWeldedVertexClusters27(Mesh.WorldPositions, ValidMaskPtr, WeldTolCm, VertToWeld, WeldPositions);
 
 			TMap<uint64, int32> EdgeCounts;
 			EdgeCounts.Reserve(Mesh.Indices.Num());
@@ -728,19 +697,23 @@ namespace ADO_NS
 
 			if (CandA.Num() == 0 || CandB.Num() == 0) return Out;
 
-			// Spatial hash CandB at cell size = MaxSearchCm so O(N) lookup stays instant even on 80k-vert MetaHumans
+			// LWC-safe origin-shifted 64-bit spatial hash at cell size = MaxSearchCm so O(N) lookup stays instant on 80k-vert MetaHumans
 			const double CellSize = FMath::Max(MaxSearchCm, 0.5);
 			const double InvCell = 1.0 / CellSize;
-			TMap<FIntVector, TArray<int32>> GridB;
+			const FVector GridOrigin = MeshB.WorldPositions[CandB[0]];
+			auto ToGridCell64 = [&](const FVector& Pt) -> FInt64Vector
+			{
+				const FVector Rel = Pt - GridOrigin;
+				return FInt64Vector(
+					FMath::FloorToInt64(Rel.X * InvCell),
+					FMath::FloorToInt64(Rel.Y * InvCell),
+					FMath::FloorToInt64(Rel.Z * InvCell));
+			};
+			TMap<FInt64Vector, TArray<int32>> GridB;
 			GridB.Reserve(CandB.Num());
 			for (int32 vb : CandB)
 			{
-				const FVector& PB = MeshB.WorldPositions[vb];
-				const FIntVector C(
-					FMath::FloorToInt(PB.X * InvCell),
-					FMath::FloorToInt(PB.Y * InvCell),
-					FMath::FloorToInt(PB.Z * InvCell));
-				GridB.FindOrAdd(C).Add(vb);
+				GridB.FindOrAdd(ToGridCell64(MeshB.WorldPositions[vb])).Add(vb);
 			}
 
 			TArray<float> GapsMm;
@@ -787,21 +760,18 @@ namespace ADO_NS
 			for (int32 va : CandA)
 			{
 				const FVector& PA = MeshA.WorldPositions[va];
-				const FIntVector BaseC(
-					FMath::FloorToInt(PA.X * InvCell),
-					FMath::FloorToInt(PA.Y * InvCell),
-					FMath::FloorToInt(PA.Z * InvCell));
+				const FInt64Vector BaseC = ToGridCell64(PA);
 
 				double BestDistSq = MaxSearchSq;
 				int32 BestVB = INDEX_NONE;
 				double BestAlign = -1.0e9;
-				for (int32 dz = -1; dz <= 1; ++dz)
+				for (int64 dz = -1; dz <= 1; ++dz)
 				{
-					for (int32 dy = -1; dy <= 1; ++dy)
+					for (int64 dy = -1; dy <= 1; ++dy)
 					{
-						for (int32 dx = -1; dx <= 1; ++dx)
+						for (int64 dx = -1; dx <= 1; ++dx)
 						{
-							if (const TArray<int32>* Bucket = GridB.Find(BaseC + FIntVector(dx, dy, dz)))
+							if (const TArray<int32>* Bucket = GridB.Find(FInt64Vector(BaseC.X + dx, BaseC.Y + dy, BaseC.Z + dz)))
 							{
 								for (int32 vb : *Bucket)
 								{
@@ -1279,10 +1249,12 @@ namespace ADO_NS
 		TWeakObjectPtr<UPrimitiveComponent> WeakCompA(ComponentA);
 		TWeakObjectPtr<UPrimitiveComponent> WeakCompB(ComponentB);
 
-		// In non-game Editor worlds (single-frame Python/MCP animation evaluation), refresh driver then follower so
-		// attached CopyPoseFromMesh followers (e.g. ABP_Face) evaluate the driver's updated pose; keep PIE untouched!
+		// In non-game Editor worlds (single-frame Python/MCP animation evaluation), refresh upstream IKRetarget driver
+		// -> intermediates -> driver -> follower so attached CopyPoseFromMesh followers (e.g. ABP_Face) evaluate fresh poses; keep PIE untouched!
 		if (!bIsGameWorld && FirstSkel && SecondSkel)
 		{
+			TArray<USkeletalMeshComponent*> UpstreamInterms;
+			USkeletalMeshComponent* UpstreamDriver = ResolveExternalAnimationDriverComponent(FirstSkel, nullptr, &UpstreamInterms);
 			FSkeletalAuditGuardOptions SeamTickOpts;
 			SeamTickOpts.bEnableEditorAnimation = true;
 			SeamTickOpts.bSuppressNotifies = true;
@@ -1290,17 +1262,50 @@ namespace ADO_NS
 			SeamTickOpts.bUnpauseAnims = true;
 			SeamTickOpts.bForceAlwaysTickPose = true;
 			SeamTickOpts.bForceEnableAnimation = false; // Read-only audit respects bEnableAnimation=false
+			FScopedSkeletalAuditGuard GuardUpstream((IsValid(UpstreamDriver) && UpstreamDriver != FirstSkel && UpstreamDriver != SecondSkel) ? UpstreamDriver : nullptr, SeamTickOpts);
+			TArray<FScopedSkeletalAuditGuard> GuardUpstreamInterms;
+			for (USkeletalMeshComponent* IC : UpstreamInterms)
+			{
+				if (IsValid(IC) && IC != FirstSkel && IC != SecondSkel && IC != UpstreamDriver)
+				{
+					GuardUpstreamInterms.Emplace(IC, SeamTickOpts);
+				}
+			}
 			FScopedSkeletalAuditGuard GuardFirst(FirstSkel, SeamTickOpts);
 			FScopedSkeletalAuditGuard GuardSecond((SecondSkel != FirstSkel) ? SecondSkel : nullptr, SeamTickOpts);
 
-			FirstSkel->TickAnimation(0.0f, false);
-			FirstSkel->RefreshBoneTransforms();
-			FinalizeBoneTransformsAndRefreshFollowers(FirstSkel, /*bMarkRenderDirty=*/true);
+			auto RefreshEditorSkelIfValid = [](USkeletalMeshComponent* C)
+			{
+				if (!IsValid(C) || !C->IsRegistered()) return;
+				TWeakObjectPtr<USkeletalMeshComponent> WC(C);
+				C->TickAnimation(0.0f, false);
+				if (USkeletalMeshComponent* C2 = WC.Get(); IsValid(C2))
+				{
+					C2->RefreshBoneTransforms();
+					if (USkeletalMeshComponent* C3 = WC.Get(); IsValid(C3))
+					{
+						FinalizeBoneTransformsAndRefreshFollowers(C3, /*bMarkRenderDirty=*/true);
+					}
+				}
+			};
+			if (IsValid(UpstreamDriver) && UpstreamDriver != FirstSkel && UpstreamDriver != SecondSkel)
+			{
+				RefreshEditorSkelIfValid(UpstreamDriver);
+			}
+			for (USkeletalMeshComponent* IC : UpstreamInterms)
+			{
+				if (IsValid(IC) && IC != FirstSkel && IC != SecondSkel && IC != UpstreamDriver)
+				{
+					RefreshEditorSkelIfValid(IC);
+				}
+			}
+			if (WeakCompA.IsValid() && WeakCompB.IsValid() && IsValid(FirstSkel))
+			{
+				RefreshEditorSkelIfValid(FirstSkel);
+			}
 			if (WeakCompA.IsValid() && WeakCompB.IsValid() && IsValid(SecondSkel))
 			{
-				SecondSkel->TickAnimation(0.0f, false);
-				SecondSkel->RefreshBoneTransforms();
-				FinalizeBoneTransformsAndRefreshFollowers(SecondSkel, /*bMarkRenderDirty=*/true);
+				RefreshEditorSkelIfValid(SecondSkel);
 			}
 		}
 		if (!WeakCompA.IsValid() || !WeakCompB.IsValid())
@@ -1370,6 +1375,14 @@ namespace ADO_NS
 		}
 
 		TArray<UPrimitiveComponent*> BothComps = { ComponentA, ComponentB };
+		if (bBDrivesA)
+		{
+			BothComps = { ComponentB, ComponentA };
+		}
+		else if (!bADrivesB)
+		{
+			SortComponentsBodyFaceFirst(BothComps);
+		}
 		Session.PrepareFrameForComponents(BothComps);
 		if (bCallerForcedLod && Session.HasHardwareRhi())
 		{
@@ -1383,8 +1396,20 @@ namespace ADO_NS
 			Session.InvalidateComponentCache();
 		}
 
-		const FActualGpuMeshReadbackData* GeomA = Session.GetOrReadGeometry(ComponentA);
-		const FActualGpuMeshReadbackData* GeomB = Session.GetOrReadGeometry(ComponentB);
+		// Dispatch Body/driver strictly BEFORE follower/Garment so any GPU UMeshDeformer reads current-frame VRAM.
+		const bool bDispatchBFirst = (BothComps.Num() >= 2 && BothComps[0] == ComponentB);
+		const FActualGpuMeshReadbackData* GeomA = nullptr;
+		const FActualGpuMeshReadbackData* GeomB = nullptr;
+		if (bDispatchBFirst)
+		{
+			GeomB = Session.GetOrReadGeometry(ComponentB);
+			GeomA = Session.GetOrReadGeometry(ComponentA);
+		}
+		else
+		{
+			GeomA = Session.GetOrReadGeometry(ComponentA);
+			GeomB = Session.GetOrReadGeometry(ComponentB);
+		}
 		if (!GeomA || !GeomB)
 		{
 			Report.PrimarySeamCause = TEXT("GEOMETRY_READBACK_FAILED");
@@ -2110,8 +2135,18 @@ namespace ADO_NS
 						Session.CaptureAovFrame(BothComps, WarmCamLoc, WarmCamRot, true, 60.0f, false, false, LodWarmAov);
 					}
 
-					const FActualGpuMeshReadbackData* LodGA = Session.GetOrReadGeometry(ComponentA);
-					const FActualGpuMeshReadbackData* LodGB = Session.GetOrReadGeometry(ComponentB);
+					const FActualGpuMeshReadbackData* LodGA = nullptr;
+					const FActualGpuMeshReadbackData* LodGB = nullptr;
+					if (bDispatchBFirst)
+					{
+						LodGB = Session.GetOrReadGeometry(ComponentB);
+						LodGA = Session.GetOrReadGeometry(ComponentA);
+					}
+					else
+					{
+						LodGA = Session.GetOrReadGeometry(ComponentA);
+						LodGB = Session.GetOrReadGeometry(ComponentB);
+					}
 					if (LodGA && LodGB)
 					{
 						const FPairedSeamAudit LodAudit = AuditPairedSeamGeometry(*LodGA, *LodGB, SeamPairMaxSearchMm);

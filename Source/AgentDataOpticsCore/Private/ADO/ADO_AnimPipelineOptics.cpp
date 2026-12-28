@@ -4,6 +4,7 @@
 
 #if ADO_WITH_ANIM_PIPELINE_OPTICS
 
+#include "ADO/ADO_OpticsShared.h"
 #include "ADO/ADO_PngStrip.h"
 #include "ADO/ADO_RhiGuards.h"
 
@@ -1171,15 +1172,23 @@ namespace ADO_NS
 				TWeakObjectPtr<USkeletalMeshComponent> WeakComp(PrimaryComp);
 				ON_SCOPE_EXIT
 				{
-					if (USkeletalMeshComponent* C = WeakComp.Get(); IsValid(C) && SavedCS.Num() == C->GetEditableComponentSpaceTransforms().Num())
+					if (USkeletalMeshComponent* C = WeakComp.Get(); IsValid(C))
 					{
-						C->GetEditableComponentSpaceTransforms() = SavedCS;
-						C->FinalizeBoneTransform();
-						if (IsValid(C->PostProcessAnimInstance))
+						if (!WriteComponentSpaceTransformsAndRefreshFollowers(C, SavedCS))
 						{
-							C->PostProcessAnimInstance->UpdateAnimation(0.0f, false);
+							FinalizeBoneTransformsAndRefreshFollowers(C, /*bMarkRenderDirty=*/true);
 						}
-						C->MarkRenderDynamicDataDirty();
+						if (USkeletalMeshComponent* C2 = WeakComp.Get(); IsValid(C2))
+						{
+							if (IsValid(C2->PostProcessAnimInstance))
+							{
+								C2->PostProcessAnimInstance->UpdateAnimation(0.0f, false);
+							}
+							if (USkeletalMeshComponent* C3 = WeakComp.Get(); IsValid(C3))
+							{
+								C3->MarkRenderDynamicDataDirty();
+							}
+						}
 					}
 				};
 

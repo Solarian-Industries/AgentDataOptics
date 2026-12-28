@@ -429,7 +429,8 @@ namespace ADO_NS
 			{
 				return false;
 			}
-			return Skinned->HasMeshDeformer() || (Skinned->GetMeshDeformerInstance() != nullptr);
+			const int32 ActiveLod = FMath::Max(0, Skinned->GetPredictedLODLevel());
+			return (Skinned->GetMeshDeformerInstanceForLOD(ActiveLod) != nullptr) || Skinned->HasMeshDeformer(ActiveLod);
 		}
 
 		struct FResolvedCameraAndViewport

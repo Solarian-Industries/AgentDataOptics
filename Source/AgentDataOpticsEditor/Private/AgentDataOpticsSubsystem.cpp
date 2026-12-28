@@ -2060,6 +2060,8 @@ FADOSkeletalLodPoseParityReport UAgentDataOpticsSubsystem::AuditSkeletalMeshLodP
 	Out.WorstBoneName = In.WorstBoneName;
 	Out.StrippedBoneNames = In.StrippedBoneNames;
 	Out.WeightDroppedLodsSummary = In.WeightDroppedLodsSummary;
+	Out.bDetectedMeshDeformerLodDropOff = In.bDetectedMeshDeformerLodDropOff;
+	Out.MeshDeformerDropOffLod = In.MeshDeformerDropOffLod;
 	Out.FailureCodes = In.FailureCodes;
 	for (const ADO_NS::FLodBoneDriftSample& S : In.Samples)
 	{

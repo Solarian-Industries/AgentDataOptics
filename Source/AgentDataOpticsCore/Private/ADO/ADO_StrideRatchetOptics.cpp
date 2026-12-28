@@ -2222,7 +2222,26 @@ namespace ADO_NS
 							}
 						}
 					}
-					if (bScrubGarmentDirectly) RestoreAnimState(SavedGarmentAnim);
+					if (bScrubGarmentDirectly)
+					{
+						RestoreAnimState(SavedGarmentAnim);
+					}
+					else if (USkeletalMeshComponent* GAnimBp = WeakGarmentSkel.Get();
+						IsValid(GAnimBp) && GAnimBp != WeakBody.Get() && GAnimBp != WeakAnimDriver.Get() &&
+						!GAnimBp->LeaderPoseComponent.IsValid() &&
+						(GAnimBp->GetAnimInstance() != nullptr || GAnimBp->GetPostProcessInstance() != nullptr))
+					{
+						// Re-evaluate CopyPoseFromMesh garment onto restored Body BEFORE recreating/resetting cloth!
+						GAnimBp->TickAnimation(0.0f, false);
+						if (USkeletalMeshComponent* GAnimBp2 = WeakGarmentSkel.Get(); IsValid(GAnimBp2))
+						{
+							GAnimBp2->RefreshBoneTransforms(nullptr);
+							if (USkeletalMeshComponent* GAnimBp3 = WeakGarmentSkel.Get(); IsValid(GAnimBp3))
+							{
+								FinalizeBoneTransformsAndRefreshFollowers(GAnimBp3, /*bMarkRenderDirty=*/true);
+							}
+						}
+					}
 				}
 				// Always restore internal notify-suppression and tick-dispatch flags BEFORE RecreateClothingActors()
 				// (UE 5.9 RecreateClothingActors inspects bUpdateClothInEditor to release transient Editor clothing actors).
@@ -2303,7 +2322,7 @@ namespace ADO_NS
 						D->RefreshBoneTransforms(nullptr);
 						if (!WeakAnimDriver.IsValid()) return;
 						D->UpdateComponentToWorld();
-						D->FinalizeBoneTransform();
+						FinalizeBoneTransformsAndRefreshFollowers(D, /*bMarkRenderDirty=*/false);
 						if (!WeakAnimDriver.IsValid()) return;
 					}
 					for (const TWeakObjectPtr<USkeletalMeshComponent>& WeakIC : WeakIntermediateComps)
@@ -2314,10 +2333,8 @@ namespace ADO_NS
 							if (!WeakIC.IsValid()) return;
 							IC->RefreshBoneTransforms(nullptr);
 							if (!WeakIC.IsValid()) return;
-							IC->RefreshFollowerComponents();
-							if (!WeakIC.IsValid()) return;
 							IC->UpdateComponentToWorld();
-							IC->FinalizeBoneTransform();
+							FinalizeBoneTransformsAndRefreshFollowers(IC, /*bMarkRenderDirty=*/false);
 							if (!WeakIC.IsValid()) return;
 						}
 					}
@@ -2332,10 +2349,8 @@ namespace ADO_NS
 				if (!WeakBody.IsValid()) return;
 				B->RefreshBoneTransforms(nullptr);
 				if (!WeakBody.IsValid()) return;
-				B->RefreshFollowerComponents();
-				if (!WeakBody.IsValid()) return;
 				B->UpdateComponentToWorld();
-				B->FinalizeBoneTransform();
+				FinalizeBoneTransformsAndRefreshFollowers(B, /*bMarkRenderDirty=*/false);
 				if (!WeakBody.IsValid()) return;
 				TickActorNonSkeletalHelperComponents(B->GetOwner(), StepDeltaSec);
 				B = WeakBody.Get();

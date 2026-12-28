@@ -192,8 +192,29 @@ namespace ADO_NS
 		FCaptureSession DefSession(DefComp->GetWorld(), SafeRes);
 		Report.bUsedHardwareRhi = DefSession.HasHardwareRhi();
 
-		BaseSession.PrepareFrameForComponents({ BaseComp });
-		DefSession.PrepareFrameForComponents({ DefComp });
+		auto PrepareAndPreDispatchCompanion = [](FCaptureSession& S, UPrimitiveComponent* TargetPrim)
+		{
+			USkinnedMeshComponent* PreBody = FindCompanionBodySkinnedComponent(TargetPrim);
+			USkinnedMeshComponent* PreFace = PreBody ? FindCompanionFaceSkinnedComponent(PreBody) : nullptr;
+			TArray<UPrimitiveComponent*> Prep;
+			if (IsValid(PreBody) && PreBody != TargetPrim) Prep.AddUnique(PreBody);
+			if (IsValid(PreFace) && PreFace != TargetPrim) Prep.AddUnique(PreFace);
+			Prep.AddUnique(TargetPrim);
+			SortComponentsBodyFaceFirst(Prep);
+			S.PrepareFrameForComponents(Prep);
+			if (S.HasHardwareRhi())
+			{
+				for (UPrimitiveComponent* PreC : Prep)
+				{
+					if (IsValid(PreC) && PreC != TargetPrim)
+					{
+						(void)S.GetOrReadGeometry(PreC);
+					}
+				}
+			}
+		};
+		PrepareAndPreDispatchCompanion(BaseSession, BaseComp);
+		PrepareAndPreDispatchCompanion(DefSession, DefComp);
 		Report.bFallbackMaterialDetected = CheckComponentHasFallbackOrInvalidMaterial(DefComp, DefSession.HasHardwareRhi());
 		const FActualGpuMeshReadbackData* BaseGeom = BaseSession.GetOrReadGeometry(BaseComp);
 		const FActualGpuMeshReadbackData* DefGeom = DefSession.GetOrReadGeometry(DefComp);

@@ -1000,7 +1000,7 @@ namespace ADO_NS
 		USkeletalMeshComponent* PrePoseTargetComp = Cast<USkeletalMeshComponent>(OptionalUnderlyingBodyComponent);
 		if (!IsValid(PrePoseTargetComp) && ClothComp)
 		{
-			PrePoseTargetComp = Cast<USkeletalMeshComponent>(ClothComp->LeaderPoseComponent.Get());
+			PrePoseTargetComp = Cast<USkeletalMeshComponent>(FindCompanionBodySkinnedComponent(ClothComp));
 		}
 		if (!IsValid(PrePoseTargetComp))
 		{
@@ -1009,8 +1009,8 @@ namespace ADO_NS
 		USkeletalMeshComponent* PreResolvedDriverComp = IsValid(PrePoseTargetComp)
 			? ResolveExternalAnimationDriverComponent(PrePoseTargetComp, Config.OptionalAnimationDriverComponent)
 			: nullptr;
-		const bool bHasPreExternalDriver = (IsValid(PreResolvedDriverComp) && IsValid(PrePoseTargetComp) &&
-			PreResolvedDriverComp != PrePoseTargetComp && PreResolvedDriverComp->GetSkeletalMeshAsset() != nullptr);
+		const bool bHasPreExternalDriver = (IsValid(PreResolvedDriverComp) &&
+			PreResolvedDriverComp != ClothComp && PreResolvedDriverComp->GetSkeletalMeshAsset() != nullptr);
 		TWeakObjectPtr<USkeletalMeshComponent> WeakPreExternalDriver(bHasPreExternalDriver ? PreResolvedDriverComp : nullptr);
 		TWeakObjectPtr<USkeletalMeshComponent> WeakPrePoseTarget(PrePoseTargetComp);
 
@@ -1206,7 +1206,7 @@ namespace ADO_NS
 			USkeletalMeshComponent* PoseTargetComp = Cast<USkeletalMeshComponent>(OptionalUnderlyingBodyComponent);
 			if (!IsValid(PoseTargetComp))
 			{
-				PoseTargetComp = Cast<USkeletalMeshComponent>(ClothComp->LeaderPoseComponent.Get());
+				PoseTargetComp = Cast<USkeletalMeshComponent>(FindCompanionBodySkinnedComponent(ClothComp));
 			}
 			if (!IsValid(PoseTargetComp))
 			{
@@ -1375,6 +1375,26 @@ namespace ADO_NS
 				{
 					RestoreAnimComp(WeakCloth.Get(), PrevClothMode, PrevClothData, bHadClothSNI, PrevClothAnim.Get(), PrevClothTime, bPrevClothPlaying, bPrevClothLooping, PrevClothRate);
 				}
+				else if (USkeletalMeshComponent* CAnimBp = WeakCloth.Get();
+					IsValid(CAnimBp) && CAnimBp != WeakPoseTarget.Get() && CAnimBp != WeakDriver.Get() &&
+					!CAnimBp->LeaderPoseComponent.IsValid() &&
+					(CAnimBp->GetAnimInstance() != nullptr || CAnimBp->GetPostProcessInstance() != nullptr))
+				{
+					// Re-evaluate CopyPoseFromMesh cloth garment back onto restored Body BEFORE cloth reset!
+					CAnimBp->TickAnimation(0.0f, false);
+					if (USkeletalMeshComponent* CAnimBp2 = WeakCloth.Get(); IsValid(CAnimBp2))
+					{
+						CAnimBp2->RefreshBoneTransforms(nullptr);
+						if (USkeletalMeshComponent* CAnimBp3 = WeakCloth.Get(); IsValid(CAnimBp3))
+						{
+							FinalizeBoneTransformsAndRefreshFollowers(CAnimBp3, /*bMarkRenderDirty=*/true);
+						}
+					}
+				}
+				if (USkinnedMeshComponent* CReset = WeakCloth.Get(); IsValid(CReset))
+				{
+					ResetClothSimulationAfterPoseRestore(CReset);
+				}
 				if (UWorld* W = WeakWorld.Get(); IsValid(W))
 				{
 					W->SendAllEndOfFrameUpdates();
@@ -1479,10 +1499,8 @@ namespace ADO_NS
 				if (!WeakDriver.IsValid()) return;
 				D->RefreshBoneTransforms(nullptr);
 				if (!WeakDriver.IsValid()) return;
-				D->RefreshFollowerComponents();
-				if (!WeakDriver.IsValid()) return;
 				D->UpdateComponentToWorld();
-				D->FinalizeBoneTransform();
+				FinalizeBoneTransformsAndRefreshFollowers(D, /*bMarkRenderDirty=*/false);
 				if (!WeakDriver.IsValid()) return;
 
 				for (const TWeakObjectPtr<USkeletalMeshComponent>& WeakIC : WeakIntermediateComps)
@@ -1493,10 +1511,8 @@ namespace ADO_NS
 						if (!WeakIC.IsValid()) return;
 						IC->RefreshBoneTransforms(nullptr);
 						if (!WeakIC.IsValid()) return;
-						IC->RefreshFollowerComponents();
-						if (!WeakIC.IsValid()) return;
 						IC->UpdateComponentToWorld();
-						IC->FinalizeBoneTransform();
+						FinalizeBoneTransformsAndRefreshFollowers(IC, /*bMarkRenderDirty=*/false);
 						if (!WeakIC.IsValid()) return;
 					}
 				}
@@ -1509,10 +1525,8 @@ namespace ADO_NS
 						if (!WeakPoseTarget.IsValid()) return;
 						P->RefreshBoneTransforms(nullptr);
 						if (!WeakPoseTarget.IsValid()) return;
-						P->RefreshFollowerComponents();
-						if (!WeakPoseTarget.IsValid()) return;
 						P->UpdateComponentToWorld();
-						P->FinalizeBoneTransform();
+						FinalizeBoneTransformsAndRefreshFollowers(P, /*bMarkRenderDirty=*/false);
 						if (!WeakPoseTarget.IsValid()) return;
 					}
 				}
@@ -3169,9 +3183,25 @@ namespace ADO_NS
 			if (bHardwareRhi && WeakClothComp->GetWorld() != nullptr && WeakClothComp->IsRegistered())
 			{
 				FCaptureSession Session(WeakClothComp->GetWorld(), 256, /*bInEnableHardwareRhi=*/true);
+				USkinnedMeshComponent* PreBody = Cast<USkinnedMeshComponent>(OptionalUnderlyingBodyComponent);
+				if (!IsValid(PreBody))
+				{
+					PreBody = FindCompanionBodySkinnedComponent(WeakClothComp.Get());
+				}
+				USkinnedMeshComponent* PreFace = PreBody ? FindCompanionFaceSkinnedComponent(PreBody) : nullptr;
 				TArray<UPrimitiveComponent*> Comps;
-				Comps.Add(WeakClothComp.Get());
+				if (IsValid(PreBody) && PreBody != WeakClothComp.Get()) Comps.AddUnique(PreBody);
+				if (IsValid(PreFace) && PreFace != WeakClothComp.Get()) Comps.AddUnique(PreFace);
+				Comps.AddUnique(WeakClothComp.Get());
 				Session.PrepareFrameForComponents(Comps);
+				if (IsValid(PreBody) && PreBody != WeakClothComp.Get())
+				{
+					(void)Session.GetOrReadGeometry(PreBody);
+				}
+				if (IsValid(PreFace) && PreFace != WeakClothComp.Get())
+				{
+					(void)Session.GetOrReadGeometry(PreFace);
+				}
 				if (WeakClothComp.IsValid())
 				{
 					if (const FActualGpuMeshReadbackData* GpuPtr = Session.GetOrReadGeometry(WeakClothComp.Get()))

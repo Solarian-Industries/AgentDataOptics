@@ -50,13 +50,50 @@ namespace ADO_NS
 
 		USkinnedMeshComponent* SkinnedComp = Cast<USkinnedMeshComponent>(TargetComponent);
 		USkeletalMeshComponent* TargetSkelComp = Cast<USkeletalMeshComponent>(TargetComponent);
-		// Follower components (USkeletalMeshComponent AND UChaosClothComponent, which inherits USkinnedMeshComponent)
-		// copy bones from LeaderPoseComponent; drive animation on the leader while reading back TargetComponent's geometry!
-		USkeletalMeshComponent* SkelComp = (SkinnedComp && Cast<USkeletalMeshComponent>(SkinnedComp->LeaderPoseComponent.Get()))
-			? Cast<USkeletalMeshComponent>(SkinnedComp->LeaderPoseComponent.Get())
-			: TargetSkelComp;
+		// Resolve transitive LeaderPoseComponent + zero-link IKRetarget / CopyPoseFromMesh animation drivers!
+		USkeletalMeshComponent* BaseForDriver = TargetSkelComp;
+		if (!BaseForDriver && SkinnedComp)
+		{
+			USkinnedMeshComponent* CurL = SkinnedComp->LeaderPoseComponent.Get();
+			for (int32 Hop = 0; Hop < 8 && IsValid(CurL); ++Hop)
+			{
+				if (USkeletalMeshComponent* LSkel = Cast<USkeletalMeshComponent>(CurL))
+				{
+					BaseForDriver = LSkel;
+					break;
+				}
+				CurL = CurL->LeaderPoseComponent.Get();
+			}
+		}
+		TArray<USkeletalMeshComponent*> IntermediateAnimComps;
+		USkeletalMeshComponent* SkelComp = BaseForDriver
+			? ResolveExternalAnimationDriverComponent(BaseForDriver, nullptr, &IntermediateAnimComps)
+			: nullptr;
+		const bool bHasExternalDriver = (SkelComp != nullptr && BaseForDriver != nullptr && SkelComp != BaseForDriver);
 		TWeakObjectPtr<USkinnedMeshComponent> WeakSkinnedComp(SkinnedComp);
 		TWeakObjectPtr<USkeletalMeshComponent> WeakSkelComp(SkelComp);
+		TWeakObjectPtr<USkeletalMeshComponent> WeakBaseSkelComp(BaseForDriver);
+		TArray<TWeakObjectPtr<USkeletalMeshComponent>> WeakIntermediateComps;
+		TArray<FScopedSkeletalAuditGuard> ExtraChainGuards;
+		if (bHasExternalDriver)
+		{
+			FSkeletalAuditGuardOptions ChainOpts;
+			ChainOpts.bEnableEditorAnimation = true;
+			ChainOpts.bSuppressNotifies = true;
+			ChainOpts.bDisableURO = true;
+			ChainOpts.bUnpauseAnims = true;
+			ChainOpts.bForceAlwaysTickPose = true;
+			ChainOpts.bForceEnableAnimation = (OptionalAnimationAsset != nullptr);
+			for (USkeletalMeshComponent* IC : IntermediateAnimComps)
+			{
+				if (IsValid(IC) && IC != SkelComp && IC != BaseForDriver)
+				{
+					WeakIntermediateComps.Add(IC);
+					ExtraChainGuards.Emplace(IC, ChainOpts);
+				}
+			}
+			ExtraChainGuards.Emplace(BaseForDriver, ChainOpts);
+		}
 		const EAnimationMode::Type SavedAnimMode = SkelComp ? SkelComp->GetAnimationMode() : EAnimationMode::AnimationBlueprint;
 		const FSingleAnimationPlayData SavedAnimData = SkelComp ? SkelComp->AnimationData : FSingleAnimationPlayData();
 #if WITH_EDITOR
@@ -66,6 +103,7 @@ namespace ADO_NS
 		const bool bSavedSuppressNotifies = SkelComp ? static_cast<bool>(SkelComp->bSuppressNotifyEventDispatch) : false;
 		const bool bSavedEnableURO = SkelComp ? static_cast<bool>(SkelComp->bEnableUpdateRateOptimizations) : false;
 		const bool bSavedPauseAnims = SkelComp ? static_cast<bool>(SkelComp->bPauseAnims) : false;
+		const EVisibilityBasedAnimTickOption SavedVisTick = SkelComp ? SkelComp->VisibilityBasedAnimTickOption : EVisibilityBasedAnimTickOption::AlwaysTickPoseAndRefreshBones;
 		const float SavedGlobalAnimRateScale = SkelComp ? SkelComp->GlobalAnimRateScale : 1.0f;
 		UAnimSingleNodeInstance* SavedSNI = (SkelComp && SavedAnimMode == EAnimationMode::AnimationSingleNode) ? SkelComp->GetSingleNodeInstance() : nullptr;
 		const bool bHadSavedSNI = (SavedSNI != nullptr);
@@ -135,18 +173,56 @@ namespace ADO_NS
 							LiveSkel->ConsumeRootMotion();
 						}
 						FinalizeBoneTransformsAndRefreshFollowers(LiveSkel, /*bMarkRenderDirty=*/true);
-						if (USkinnedMeshComponent* LiveSkinned = WeakSkinnedComp.Get(); IsValid(LiveSkinned) && LiveSkinned != LiveSkel)
+						if (bHasExternalDriver)
+						{
+							for (const TWeakObjectPtr<USkeletalMeshComponent>& WeakIC : WeakIntermediateComps)
+							{
+								if (USkeletalMeshComponent* IC = WeakIC.Get(); IsValid(IC))
+								{
+									IC->TickAnimation(0.0f, false);
+									if (USkeletalMeshComponent* IC2 = WeakIC.Get(); IsValid(IC2))
+									{
+										IC2->RefreshBoneTransforms();
+										if (USkeletalMeshComponent* IC3 = WeakIC.Get(); IsValid(IC3))
+										{
+											FinalizeBoneTransformsAndRefreshFollowers(IC3, /*bMarkRenderDirty=*/true);
+										}
+									}
+								}
+							}
+							if (USkeletalMeshComponent* BaseSkel = WeakBaseSkelComp.Get(); IsValid(BaseSkel) && BaseSkel != WeakSkelComp.Get())
+							{
+								BaseSkel->TickAnimation(0.0f, false);
+								if (USkeletalMeshComponent* BaseSkel2 = WeakBaseSkelComp.Get(); IsValid(BaseSkel2))
+								{
+									BaseSkel2->RefreshBoneTransforms();
+									if (USkeletalMeshComponent* BaseSkel3 = WeakBaseSkelComp.Get(); IsValid(BaseSkel3))
+									{
+										FinalizeBoneTransformsAndRefreshFollowers(BaseSkel3, /*bMarkRenderDirty=*/true);
+									}
+								}
+							}
+						}
+						if (USkinnedMeshComponent* LiveSkinned = WeakSkinnedComp.Get(); IsValid(LiveSkinned) && LiveSkinned != WeakSkelComp.Get())
 						{
 							LiveSkinned->MarkRenderDynamicDataDirty();
 						}
+						if (USkeletalMeshComponent* SkelForReset = WeakSkelComp.Get(); IsValid(SkelForReset))
+						{
+							ResetActorClothSimulationsAfterPoseRestore(SkelForReset->GetOwner(), SkelForReset);
+						}
+						if (USkeletalMeshComponent* LiveSkelFinal = WeakSkelComp.Get(); IsValid(LiveSkelFinal))
+						{
 #if WITH_EDITOR
-						LiveSkel->SetUpdateAnimationInEditor(bSavedUpdateInEditor);
+							LiveSkelFinal->SetUpdateAnimationInEditor(bSavedUpdateInEditor);
 #endif
-						LiveSkel->bEnableAnimation = bSavedEnableAnimation;
-						LiveSkel->bSuppressNotifyEventDispatch = bSavedSuppressNotifies;
-						LiveSkel->bEnableUpdateRateOptimizations = bSavedEnableURO;
-						LiveSkel->bPauseAnims = bSavedPauseAnims;
-						LiveSkel->GlobalAnimRateScale = SavedGlobalAnimRateScale;
+							LiveSkelFinal->bEnableAnimation = bSavedEnableAnimation;
+							LiveSkelFinal->bSuppressNotifyEventDispatch = bSavedSuppressNotifies;
+							LiveSkelFinal->bEnableUpdateRateOptimizations = bSavedEnableURO;
+							LiveSkelFinal->bPauseAnims = bSavedPauseAnims;
+							LiveSkelFinal->VisibilityBasedAnimTickOption = SavedVisTick;
+							LiveSkelFinal->GlobalAnimRateScale = SavedGlobalAnimRateScale;
+						}
 					}
 				}
 			}
@@ -169,6 +245,7 @@ namespace ADO_NS
 			SkelComp->bSuppressNotifyEventDispatch = true;
 			SkelComp->bEnableUpdateRateOptimizations = false;
 			SkelComp->bPauseAnims = false;
+			SkelComp->VisibilityBasedAnimTickOption = EVisibilityBasedAnimTickOption::AlwaysTickPoseAndRefreshBones;
 			if (SkelComp->GlobalAnimRateScale <= 0.0f)
 			{
 				SkelComp->GlobalAnimRateScale = 1.0f;
@@ -185,6 +262,10 @@ namespace ADO_NS
 				const float SafeAssetRate = (AbsAssetRate > 1.0e-3f) ? AbsAssetRate : 1.0f;
 				ExplicitAnimEffRate = SafeAssetRate * FMath::Max(SkelComp->GlobalAnimRateScale, 1.0e-3f);
 				SkelComp->SetAnimationMode(EAnimationMode::AnimationSingleNode);
+				if (SkelComp->GetSingleNodeInstance() == nullptr && SkelComp->GetSkeletalMeshAsset() != nullptr)
+				{
+					SkelComp->InitAnim(/*bForceReinit=*/true);
+				}
 				SkelComp->PlayAnimation(OptionalAnimationAsset, false);
 			}
 		}
@@ -514,9 +595,45 @@ namespace ADO_NS
 				SkelComp->TickAnimation(0.0f, false);
 				if (!WeakTargetComp.IsValid() || !WeakSkelComp.IsValid()) break;
 				SkelComp->RefreshBoneTransforms();
-				SkelComp->RefreshFollowerComponents();
+				if (!WeakTargetComp.IsValid() || !WeakSkelComp.IsValid()) break;
 				SkelComp->UpdateComponentToWorld();
-				SkelComp->MarkRenderDynamicDataDirty();
+				FinalizeBoneTransformsAndRefreshFollowers(SkelComp, /*bMarkRenderDirty=*/true);
+				if (bHasExternalDriver)
+				{
+					for (const TWeakObjectPtr<USkeletalMeshComponent>& WeakIC : WeakIntermediateComps)
+					{
+						if (USkeletalMeshComponent* IC = WeakIC.Get(); IsValid(IC) && IC->IsRegistered())
+						{
+							IC->TickAnimation(0.0f, false);
+							if (!WeakIC.IsValid()) break;
+							IC->RefreshBoneTransforms();
+							if (!WeakIC.IsValid()) break;
+							IC->UpdateComponentToWorld();
+							FinalizeBoneTransformsAndRefreshFollowers(IC, /*bMarkRenderDirty=*/true);
+						}
+					}
+					if (USkeletalMeshComponent* BaseSkel = WeakBaseSkelComp.Get(); IsValid(BaseSkel) && BaseSkel != SkelComp)
+					{
+						BaseSkel->TickAnimation(0.0f, false);
+						if (USkeletalMeshComponent* BaseSkel2 = WeakBaseSkelComp.Get(); IsValid(BaseSkel2))
+						{
+							BaseSkel2->RefreshBoneTransforms();
+							if (USkeletalMeshComponent* BaseSkel3 = WeakBaseSkelComp.Get(); IsValid(BaseSkel3))
+							{
+								BaseSkel3->UpdateComponentToWorld();
+								FinalizeBoneTransformsAndRefreshFollowers(BaseSkel3, /*bMarkRenderDirty=*/true);
+							}
+						}
+					}
+				}
+				if (p > 0)
+				{
+					if (UPrimitiveComponent* LiveTgtForHelp = WeakTargetComp.Get(); IsValid(LiveTgtForHelp))
+					{
+						TickActorNonSkeletalHelperComponents(LiveTgtForHelp->GetOwner(), StepSec);
+					}
+					if (!WeakTargetComp.IsValid()) break;
+				}
 				if (WeakSkinnedComp.IsValid() && SkinnedComp != SkelComp)
 				{
 					SkinnedComp->MarkRenderDynamicDataDirty();
@@ -561,9 +678,45 @@ namespace ADO_NS
 						bHasAnimBpRootMotion = true;
 					}
 				}
-				SkelComp->RefreshFollowerComponents();
 				SkelComp->UpdateComponentToWorld();
-				SkelComp->MarkRenderDynamicDataDirty();
+				FinalizeBoneTransformsAndRefreshFollowers(SkelComp, /*bMarkRenderDirty=*/true);
+				if (bHasExternalDriver)
+				{
+					const float ChainDt = (p > 0) ? StepSec : 0.0f;
+					for (const TWeakObjectPtr<USkeletalMeshComponent>& WeakIC : WeakIntermediateComps)
+					{
+						if (USkeletalMeshComponent* IC = WeakIC.Get(); IsValid(IC) && IC->IsRegistered())
+						{
+							IC->TickAnimation(ChainDt, false);
+							if (!WeakIC.IsValid()) break;
+							IC->RefreshBoneTransforms();
+							if (!WeakIC.IsValid()) break;
+							IC->UpdateComponentToWorld();
+							FinalizeBoneTransformsAndRefreshFollowers(IC, /*bMarkRenderDirty=*/true);
+						}
+					}
+					if (USkeletalMeshComponent* BaseSkel = WeakBaseSkelComp.Get(); IsValid(BaseSkel) && BaseSkel != SkelComp)
+					{
+						BaseSkel->TickAnimation(ChainDt, false);
+						if (USkeletalMeshComponent* BaseSkel2 = WeakBaseSkelComp.Get(); IsValid(BaseSkel2))
+						{
+							BaseSkel2->RefreshBoneTransforms();
+							if (USkeletalMeshComponent* BaseSkel3 = WeakBaseSkelComp.Get(); IsValid(BaseSkel3))
+							{
+								BaseSkel3->UpdateComponentToWorld();
+								FinalizeBoneTransformsAndRefreshFollowers(BaseSkel3, /*bMarkRenderDirty=*/true);
+							}
+						}
+					}
+				}
+				if (p > 0)
+				{
+					if (UPrimitiveComponent* LiveTgtForHelp = WeakTargetComp.Get(); IsValid(LiveTgtForHelp))
+					{
+						TickActorNonSkeletalHelperComponents(LiveTgtForHelp->GetOwner(), StepSec);
+					}
+					if (!WeakTargetComp.IsValid()) break;
+				}
 				if (WeakSkinnedComp.IsValid() && SkinnedComp != SkelComp)
 				{
 					SkinnedComp->MarkRenderDynamicDataDirty();
@@ -597,12 +750,27 @@ namespace ADO_NS
 			FActualGpuMeshReadbackData Geom;
 			if (Session.HasHardwareRhi() && SkinnedComp)
 			{
-				Session.PrepareFrameForComponents(TargetList);
+				USkinnedMeshComponent* PreBody = FindCompanionBodySkinnedComponent(TargetComponent);
+				USkinnedMeshComponent* PreFace = PreBody ? FindCompanionFaceSkinnedComponent(PreBody) : nullptr;
+				TArray<UPrimitiveComponent*> PrepList;
+				if (IsValid(PreBody) && PreBody != TargetComponent) PrepList.AddUnique(PreBody);
+				if (IsValid(PreFace) && PreFace != TargetComponent) PrepList.AddUnique(PreFace);
+				PrepList.AddUnique(TargetComponent);
+				SortComponentsBodyFaceFirst(PrepList);
+				Session.PrepareFrameForComponents(PrepList);
+				for (UPrimitiveComponent* PreC : PrepList)
+				{
+					if (IsValid(PreC) && PreC != TargetComponent)
+					{
+						Session.InvalidateComponentCache(PreC);
+						(void)Session.GetOrReadGeometry(PreC);
+					}
+				}
 				const FBox B = TargetComponent->Bounds.GetBox();
 				const FVector C = B.IsValid ? B.GetCenter() : TargetComponent->GetComponentLocation();
 				const FVector WarmCam = C + FVector(0.0, 120.0, 0.0);
 				FAovFrame WarmAov;
-				Session.CaptureAovFrame(TargetList, WarmCam, (C - WarmCam).Rotation(), true, 160.0f, false, false, WarmAov);
+				Session.CaptureAovFrame(PrepList, WarmCam, (C - WarmCam).Rotation(), true, 160.0f, false, false, WarmAov);
 				Session.InvalidateComponentCache(TargetComponent);
 				if (const FActualGpuMeshReadbackData* GpuG = Session.GetOrReadGeometry(TargetComponent))
 				{

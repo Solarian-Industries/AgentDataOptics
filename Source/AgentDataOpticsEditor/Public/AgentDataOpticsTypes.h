@@ -2520,6 +2520,14 @@ struct AGENTDATAOPTICSEDITOR_API FADOSkeletalLodPoseParityReport
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|LodParity")
 	TArray<FString> WeightDroppedLodsSummary;
 
+	/** True when LOD 0 has an active GPU UMeshDeformer that drops off at a coarser LOD (MeshDeformerDropOffLod). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|LodParity")
+	bool bDetectedMeshDeformerLodDropOff = false;
+
+	/** First LOD index (> 0) where an active LOD-0 GPU UMeshDeformer stops running (-1 if none). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|LodParity")
+	int32 MeshDeformerDropOffLod = -1;
+
 	/** Failure codes: LOD_PARITY_INVALID_COMPONENT, LOD_PARITY_NO_AUDITED_BONES, METAHUMAN_BREAST_LOD_POSE_DRIFT, METAHUMAN_BREAST_LOD_WEIGHTS_DROPPED, SKELETAL_LOD_BONE_STRIPPED, SKELETAL_LOD_CORRECTIVE_DRIFT. */
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|LodParity")
 	TArray<FString> FailureCodes;

@@ -4,6 +4,7 @@
 
 #if ADO_WITH_TOPOLOGY_AUDIT
 
+#include "ADO/ADO_OpticsShared.h"
 #include "ADO/ADO_OptionalBackends.h"
 #include "ADO/ADO_PngStrip.h"
 #include "ADO/ADO_RhiGuards.h"
@@ -2366,6 +2367,7 @@ namespace ADO_NS
 			return Result;
 		}
 
+		SortComponentsBodyFaceFirst(Comps);
 		FCaptureSession Session(EvalWorld, ClampedRes);
 		Result.bUsedHardwareRhi = Session.HasHardwareRhi();
 		Session.PrepareFrameForComponents(Comps);
