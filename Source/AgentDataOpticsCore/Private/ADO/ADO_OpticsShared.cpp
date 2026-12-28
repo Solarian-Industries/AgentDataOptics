@@ -1394,8 +1394,13 @@ namespace ADO_NS
 
 	USkeletalMeshComponent* ResolveExternalAnimationDriverComponent(
 		USkeletalMeshComponent* BodyComp,
-		USkeletalMeshComponent* OptionalExplicitDriver)
+		USkeletalMeshComponent* OptionalExplicitDriver,
+		TArray<USkeletalMeshComponent*>* OutIntermediateAnimComps)
 	{
+		if (OutIntermediateAnimComps)
+		{
+			OutIntermediateAnimComps->Reset();
+		}
 		if (!IsValid(BodyComp))
 		{
 			return nullptr;
@@ -1410,39 +1415,21 @@ namespace ADO_NS
 				BodyWorld != nullptr &&
 				Cand->GetWorld() == BodyWorld;
 		};
-		auto ChaseLeaderPose = [&](USkeletalMeshComponent* StartComp) -> USkeletalMeshComponent*
+
+		// Single-hop discovery of a unique external SourceMeshComponent on TargetComp's AnimBP (IKRetarget / CopyPoseFromMesh).
+		auto FindDirectAnimBpSource = [&](USkeletalMeshComponent* TargetComp) -> USkeletalMeshComponent*
 		{
-			USkeletalMeshComponent* Cur = StartComp;
-			for (int32 Hop = 0; Hop < 8 && IsValid(Cur); ++Hop)
+			if (!IsValid(TargetComp) || TargetComp->GetAnimationMode() != EAnimationMode::AnimationBlueprint)
 			{
-				USkeletalMeshComponent* Leader = Cast<USkeletalMeshComponent>(Cur->LeaderPoseComponent.Get());
-				if (!IsValid(Leader) || Leader == Cur || !IsValidDriverComp(Leader))
-				{
-					break;
-				}
-				Cur = Leader;
+				return nullptr;
 			}
-			return Cur;
-		};
-
-		if (IsValidDriverComp(OptionalExplicitDriver))
-		{
-			return ChaseLeaderPose(OptionalExplicitDriver);
-		}
-
-		// Auto-discover an active IKRetarget / CopyPoseFromMesh source component via zero-link UE reflection
-		// on BodyComp's AnimInstance & LinkedAnimInstances (matches stock UE 5.9 FAnimNode_RetargetPoseFromMesh,
-		// FAnimNode_CopyPoseFromMesh including bUseAttachedParent / ParentSkeletalMeshComponent modes, and custom
-		// native C++ IK-retarget AnimInstances without linking IKRig or AnimGraphRuntime).
-		if (BodyComp->GetAnimationMode() == EAnimationMode::AnimationBlueprint)
-		{
 			TArray<const UObject*, TInlineAllocator<8>> AnimObjectsToScan;
-			if (const UAnimInstance* MainInst = BodyComp->GetAnimInstance(); IsValid(MainInst))
+			if (const UAnimInstance* MainInst = TargetComp->GetAnimInstance(); IsValid(MainInst))
 			{
 				AnimObjectsToScan.Add(MainInst);
 			}
 			PRAGMA_DISABLE_DEPRECATION_WARNINGS
-			for (const UAnimInstance* LinkedInst : AsConst(*BodyComp).GetLinkedAnimInstances())
+			for (const UAnimInstance* LinkedInst : AsConst(*TargetComp).GetLinkedAnimInstances())
 			{
 				if (IsValid(LinkedInst))
 				{
@@ -1450,11 +1437,9 @@ namespace ADO_NS
 				}
 			}
 			PRAGMA_ENABLE_DEPRECATION_WARNINGS
-			// When AnimInstance is not yet initialized (e.g. bEnableAnimation==false in an unopened Editor level),
-			// inspect the AnimClass CDO for parent-mode CopyPose/Retarget nodes so we still avoid clobbering BodyComp!
-			if (AnimObjectsToScan.Num() == 0 && BodyComp->GetAnimClass() != nullptr)
+			if (AnimObjectsToScan.Num() == 0 && TargetComp->GetAnimClass() != nullptr)
 			{
-				if (const UObject* CdoObj = BodyComp->GetAnimClass()->GetDefaultObject(); IsValid(CdoObj))
+				if (const UObject* CdoObj = TargetComp->GetAnimClass()->GetDefaultObject(); IsValid(CdoObj))
 				{
 					AnimObjectsToScan.Add(CdoObj);
 				}
@@ -1463,19 +1448,17 @@ namespace ADO_NS
 			TArray<USkeletalMeshComponent*, TInlineAllocator<4>> Candidates;
 			auto ConsiderCand = [&](USkeletalMeshComponent* RawCand)
 			{
-				if (!IsValidDriverComp(RawCand)) return;
-				USkeletalMeshComponent* Resolved = ChaseLeaderPose(RawCand);
-				if (IsValidDriverComp(Resolved) && Resolved != BodyComp)
+				if (IsValidDriverComp(RawCand) && RawCand != TargetComp)
 				{
-					Candidates.AddUnique(Resolved);
+					Candidates.AddUnique(RawCand);
 				}
 			};
 			auto FindAttachedParentSkelDriver = [&]() -> USkeletalMeshComponent*
 			{
-				for (USceneComponent* Parent = BodyComp->GetAttachParent(); IsValid(Parent); Parent = Parent->GetAttachParent())
+				for (USceneComponent* Parent = TargetComp->GetAttachParent(); IsValid(Parent); Parent = Parent->GetAttachParent())
 				{
 					if (USkeletalMeshComponent* ParentSkel = Cast<USkeletalMeshComponent>(Parent);
-						ParentSkel != BodyComp && IsValidDriverComp(ParentSkel))
+						ParentSkel != TargetComp && IsValidDriverComp(ParentSkel))
 					{
 						return ParentSkel;
 					}
@@ -1487,8 +1470,6 @@ namespace ADO_NS
 			{
 				if (!StructType || !ContainerPtr) return;
 
-				// Check stock UE 5.9 FAnimNode_RetargetPoseFromMesh::RetargetFrom (0=ParentSkeletalMeshComponent,
-				// 1=CustomSkeletalMeshComponent, 2=SourcePosePin) and FAnimNode_CopyPoseFromMesh::bUseAttachedParent.
 				int64 RetargetFromVal = -1;
 				bool bUseAttachedParent = false;
 				bool bFoundExplicitSourceProp = false;
@@ -1541,7 +1522,8 @@ namespace ADO_NS
 						for (int32 Elem = 0; Elem < ObjProp->ArrayDim; ++Elem)
 						{
 							UObject* ValObj = ObjProp->GetObjectPropertyValue(ObjProp->ContainerPtrToValuePtr<void>(ContainerPtr, Elem));
-							if (USkeletalMeshComponent* SkelObj = Cast<USkeletalMeshComponent>(ValObj); IsValidDriverComp(SkelObj) && SkelObj != BodyComp)
+							if (USkeletalMeshComponent* SkelObj = Cast<USkeletalMeshComponent>(ValObj);
+								IsValidDriverComp(SkelObj) && SkelObj != TargetComp)
 							{
 								bFoundNonNullSourceOnStruct = true;
 								ConsiderCand(SkelObj);
@@ -1572,13 +1554,52 @@ namespace ADO_NS
 			}
 
 			// Require a unique match so ambiguous multi-source blend graphs never silently pick index 0.
-			if (Candidates.Num() == 1)
+			return (Candidates.Num() == 1) ? Candidates[0] : nullptr;
+		};
+
+		// Transitively chase LeaderPoseComponent + AnimBP IKRetarget/CopyPoseFromMesh chains to the root driver
+		// (cycle-guarded, max 8 hops) so multi-hop rigs (e.g. Garment -> CopyPose Body -> IKRetarget RootDriver)
+		// scrub the true root driver without overwriting intermediate AnimBPs!
+		TSet<const USkeletalMeshComponent*> Visited;
+		TArray<USkeletalMeshComponent*, TInlineAllocator<8>> DownstreamToUpstreamIntermediates;
+		USkeletalMeshComponent* Cur = IsValidDriverComp(OptionalExplicitDriver) ? OptionalExplicitDriver : BodyComp;
+		if (Cur != BodyComp)
+		{
+			Visited.Add(BodyComp);
+		}
+		for (int32 Hop = 0; Hop < 8 && IsValid(Cur); ++Hop)
+		{
+			Visited.Add(Cur);
+			// Chase any LeaderPoseComponent first (UE 5.9 skips SingleNode eval on followers!)
+			if (USkeletalMeshComponent* Leader = Cast<USkeletalMeshComponent>(Cur->LeaderPoseComponent.Get());
+				IsValidDriverComp(Leader) && !Visited.Contains(Leader))
 			{
-				return Candidates[0];
+				Cur = Leader;
+				continue;
+			}
+			USkeletalMeshComponent* UpstreamSrc = FindDirectAnimBpSource(Cur);
+			if (IsValidDriverComp(UpstreamSrc) && !Visited.Contains(UpstreamSrc))
+			{
+				if (Cur != BodyComp)
+				{
+					DownstreamToUpstreamIntermediates.AddUnique(Cur);
+				}
+				Cur = UpstreamSrc;
+				continue;
+			}
+			break;
+		}
+
+		if (OutIntermediateAnimComps && DownstreamToUpstreamIntermediates.Num() > 0)
+		{
+			// Reverse to upstream-to-downstream tick order: RootDriver -> Interm[0] -> ... -> BodyComp
+			for (int32 i = DownstreamToUpstreamIntermediates.Num() - 1; i >= 0; --i)
+			{
+				OutIntermediateAnimComps->Add(DownstreamToUpstreamIntermediates[i]);
 			}
 		}
 
-		return BodyComp;
+		return IsValid(Cur) ? Cur : BodyComp;
 	}
 
 	int32 TickActorNonSkeletalHelperComponents(

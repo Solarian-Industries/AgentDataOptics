@@ -43,16 +43,17 @@ namespace ADO_NS
 	ADO_API USkinnedMeshComponent* FindCompanionBodySkinnedComponent(const UPrimitiveComponent* GarmentComponent);
 
 	/**
-	 * Resolves the USkeletalMeshComponent that should be scrubbed in AnimationSingleNode mode when driving
-	 * an explicit UAnimSequenceBase on BodyComp. Returns OptionalExplicitDriver when valid & registered, or
-	 * auto-discovers a unique live sibling SourceMeshComponent via zero-link reflection over BodyComp's
-	 * AnimationBlueprint AnimInstance (covering stock UE 5.9 FAnimNode_RetargetPoseFromMesh /
-	 * FAnimNode_CopyPoseFromMesh and custom C++ IK-retarget AnimInstances) so animated audits scrub the
-	 * retarget source rather than clobbering BodyComp's IKRetarget AnimInstance. Falls back to BodyComp.
+	 * Resolves the root USkeletalMeshComponent that should be scrubbed in AnimationSingleNode mode when driving
+	 * an explicit UAnimSequenceBase on BodyComp. Transitively follows LeaderPoseComponent and zero-link UE reflection
+	 * over AnimInstance / LinkedAnimInstances / CDO (covering stock UE 5.9 FAnimNode_RetargetPoseFromMesh,
+	 * FAnimNode_CopyPoseFromMesh, and custom C++ IK-retarget chains) so multi-hop rigs scrub the root driver rather
+	 * than clobbering intermediate AnimBPs. Optionally outputs intermediate AnimationBlueprint components in
+	 * upstream-to-downstream tick order via OutIntermediateAnimComps. Falls back to BodyComp.
 	 */
 	ADO_API USkeletalMeshComponent* ResolveExternalAnimationDriverComponent(
 		USkeletalMeshComponent* BodyComp,
-		USkeletalMeshComponent* OptionalExplicitDriver = nullptr);
+		USkeletalMeshComponent* OptionalExplicitDriver = nullptr,
+		TArray<USkeletalMeshComponent*>* OutIntermediateAnimComps = nullptr);
 
 	/**
 	 * Safely ticks registered active non-scene helper UActorComponents on OwnerActor (e.g. physics/cloth/rig helper

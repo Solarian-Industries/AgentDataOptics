@@ -442,10 +442,27 @@ namespace ADO_NS
 		USkinnedMeshComponent* CompanionFaceComp = BodySkinned ? FindCompanionFaceSkinnedComponent(BodySkinned) : nullptr;
 
 		const bool bScrubbingStrideAnim = (OptionalStrideAnimation != nullptr && IsValid(OptionalStrideAnimation) && BodySkel != nullptr);
+		TArray<USkeletalMeshComponent*> IntermediateAnimComps;
 		USkeletalMeshComponent* AnimDriver = bScrubbingStrideAnim
-			? ResolveExternalAnimationDriverComponent(BodySkel, Config.OptionalAnimationDriverComponent)
+			? ResolveExternalAnimationDriverComponent(BodySkel, Config.OptionalAnimationDriverComponent, &IntermediateAnimComps)
 			: BodySkel;
 		const bool bHasExternalDriver = (bScrubbingStrideAnim && IsValid(AnimDriver) && AnimDriver != BodySkel);
+		TArray<TWeakObjectPtr<USkeletalMeshComponent>> WeakIntermediateComps;
+		TArray<FScopedSkeletalAuditGuard> IntermediateGuards;
+		if (bHasExternalDriver)
+		{
+			FSkeletalAuditGuardOptions IOpts;
+			IOpts.bEnableEditorAnimation = true;
+			IOpts.bForceEnableAnimation = true;
+			for (USkeletalMeshComponent* IC : IntermediateAnimComps)
+			{
+				if (IsValid(IC) && IC != AnimDriver && IC != BodySkel && IC != GarmentSkel && IC != BeltSkel)
+				{
+					WeakIntermediateComps.Add(IC);
+					IntermediateGuards.Emplace(IC, IOpts);
+				}
+			}
+		}
 		const EAnimationMode::Type PrevAnimMode = AnimDriver ? AnimDriver->GetAnimationMode() : EAnimationMode::AnimationBlueprint;
 		const FSingleAnimationPlayData PrevAnimData = AnimDriver ? AnimDriver->AnimationData : FSingleAnimationPlayData();
 		const bool bPrevEnableAnim = AnimDriver ? static_cast<bool>(AnimDriver->bEnableAnimation) : true;
@@ -593,6 +610,21 @@ namespace ADO_NS
 				}
 				if (bHasExternalDriver)
 				{
+					for (const TWeakObjectPtr<USkeletalMeshComponent>& WeakIC : WeakIntermediateComps)
+					{
+						if (USkeletalMeshComponent* IC = WeakIC.Get(); IsValid(IC))
+						{
+							IC->TickAnimation(0.0f, false);
+							if (USkeletalMeshComponent* IC2 = WeakIC.Get(); IsValid(IC2))
+							{
+								IC2->RefreshBoneTransforms(nullptr);
+								if (USkeletalMeshComponent* IC3 = WeakIC.Get(); IsValid(IC3))
+								{
+									FinalizeBoneTransformsAndRefreshFollowers(IC3, /*bMarkRenderDirty=*/true);
+								}
+							}
+						}
+					}
 					if (USkeletalMeshComponent* Body = WeakBodySkel.Get(); IsValid(Body))
 					{
 						Body->TickAnimation(0.0f, false);
@@ -774,6 +806,22 @@ namespace ADO_NS
 									}
 								}
 							}
+							for (const TWeakObjectPtr<USkeletalMeshComponent>& WeakIC : WeakIntermediateComps)
+							{
+								if (USkeletalMeshComponent* IC = WeakIC.Get(); IsValid(IC))
+								{
+									IC->TickAnimation(0.0f, false);
+									if (USkeletalMeshComponent* IC2 = WeakIC.Get(); IsValid(IC2))
+									{
+										IC2->RefreshBoneTransforms(nullptr);
+										if (USkeletalMeshComponent* IC3 = WeakIC.Get(); IsValid(IC3))
+										{
+											IC3->UpdateComponentToWorld();
+											IC3->FinalizeBoneTransform();
+										}
+									}
+								}
+							}
 						}
 						USkeletalMeshComponent* BScan = WeakBodySkel.Get();
 						if (!IsValid(BScan)) break;
@@ -828,6 +876,21 @@ namespace ADO_NS
 						if (!IsValid(D)) return;
 						D->UpdateComponentToWorld();
 						D->FinalizeBoneTransform();
+					}
+					for (const TWeakObjectPtr<USkeletalMeshComponent>& WeakIC : WeakIntermediateComps)
+					{
+						if (USkeletalMeshComponent* IC = WeakIC.Get(); IsValid(IC))
+						{
+							IC->TickAnimation(SubDt, false);
+							if (!WeakIC.IsValid()) return;
+							IC->RefreshBoneTransforms(nullptr);
+							if (!WeakIC.IsValid()) return;
+							IC->RefreshFollowerComponents();
+							if (!WeakIC.IsValid()) return;
+							IC->UpdateComponentToWorld();
+							IC->FinalizeBoneTransform();
+							if (!WeakIC.IsValid()) return;
+						}
 					}
 				}
 				USkeletalMeshComponent* Body = WeakBodySkel.Get();
