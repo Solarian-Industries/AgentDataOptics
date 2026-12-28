@@ -6,12 +6,17 @@
 
 #include "Animation/AnimInstance.h"
 #include "AnimationRuntime.h"
+#include "ClothCollisionSource.h"
+#include "Components/ActorComponent.h"
 #include "Components/PrimitiveComponent.h"
+#include "Components/SceneComponent.h"
 #include "Components/SkeletalMeshComponent.h"
 #include "Engine/SkeletalMesh.h"
+#include "Engine/SkinnedAsset.h"
 #include "Engine/World.h"
 #include "GameFramework/Actor.h"
 #include "Materials/MaterialInterface.h"
+#include "UObject/Package.h"
 
 namespace ADO_NS
 {
@@ -1263,5 +1268,268 @@ namespace ADO_NS
 		}
 
 		return MaxPrefixNetExits >= 1;
+	}
+
+	static bool HasAlphaToken(const FString& LowerText, const TCHAR* Token)
+	{
+		const int32 TokLen = FCString::Strlen(Token);
+		if (TokLen <= 0 || LowerText.Len() < TokLen) return false;
+		int32 Pos = 0;
+		while (Pos <= LowerText.Len() - TokLen)
+		{
+			const int32 Found = LowerText.Find(Token, ESearchCase::CaseSensitive, ESearchDir::FromStart, Pos);
+			if (Found == INDEX_NONE) return false;
+			const bool bLeftOk = (Found == 0) || !FChar::IsAlpha(LowerText[Found - 1]);
+			const bool bRightOk = (Found + TokLen >= LowerText.Len()) || !FChar::IsAlpha(LowerText[Found + TokLen]);
+			if (bLeftOk && bRightOk) return true;
+			Pos = Found + 1;
+		}
+		return false;
+	}
+
+	USkinnedMeshComponent* FindCompanionFaceSkinnedComponent(const UPrimitiveComponent* BodyComponent)
+	{
+		if (!IsValid(BodyComponent) || !BodyComponent->GetOwner())
+		{
+			return nullptr;
+		}
+		TArray<UPrimitiveComponent*> Prims;
+		CollectActorHierarchyPrimitiveComponents(BodyComponent->GetOwner(), Prims, /*bIncludeAttachedChildActors=*/true);
+		USkinnedMeshComponent* Best = nullptr;
+		int32 MatchCount = 0;
+		for (UPrimitiveComponent* P : Prims)
+		{
+			USkinnedMeshComponent* Sk = Cast<USkinnedMeshComponent>(P);
+			if (!IsValid(Sk) || Sk == BodyComponent || !Sk->IsVisible() || !Sk->GetSkinnedAsset()) continue;
+			if (Sk->ComponentHasTag(TEXT("PP_Internal_IKRetargetSource"))) continue;
+			const FString Low = (Sk->GetName() + TEXT(" ") + Sk->GetSkinnedAsset()->GetName()).ToLower();
+			if (HasAlphaToken(Low, TEXT("face")) || HasAlphaToken(Low, TEXT("head")))
+			{
+				if (!Low.Contains(TEXT("hair")) && !Low.Contains(TEXT("groom")) &&
+					!Low.Contains(TEXT("eyelash")) && !Low.Contains(TEXT("eyebrow")) &&
+					!Low.Contains(TEXT("beard")) && !Low.Contains(TEXT("mustache")) &&
+					!Low.Contains(TEXT("fuzz")) && !Low.Contains(TEXT("helmet")) &&
+					!Low.Contains(TEXT("hat")) && !Low.Contains(TEXT("mask")) &&
+					!Low.Contains(TEXT("headband")) && !Low.Contains(TEXT("headscarf")) &&
+					!Low.Contains(TEXT("headgear")) && !Low.Contains(TEXT("headpiece")) &&
+					!Low.Contains(TEXT("faceplate")) && !Low.Contains(TEXT("surface")))
+				{
+					Best = Sk;
+					++MatchCount;
+				}
+			}
+		}
+		return (MatchCount == 1) ? Best : nullptr;
+	}
+
+	USkinnedMeshComponent* FindCompanionBodySkinnedComponent(const UPrimitiveComponent* GarmentComponent)
+	{
+		if (!IsValid(GarmentComponent))
+		{
+			return nullptr;
+		}
+		if (const USkinnedMeshComponent* Skinned = Cast<USkinnedMeshComponent>(GarmentComponent))
+		{
+			if (USkinnedMeshComponent* Leader = Skinned->LeaderPoseComponent.Get();
+				IsValid(Leader) && Leader != GarmentComponent && Leader->GetSkinnedAsset() != nullptr)
+			{
+				return Leader;
+			}
+		}
+		if (const USkeletalMeshComponent* Skel = Cast<USkeletalMeshComponent>(GarmentComponent))
+		{
+			const TArray<FClothCollisionSource>& Sources = Skel->GetClothCollisionSources();
+			USkinnedMeshComponent* UniqueSrc = nullptr;
+			for (const FClothCollisionSource& Src : Sources)
+			{
+				USkeletalMeshComponent* SrcComp = Src.SourceComponent.Get();
+				if (IsValid(SrcComp) && SrcComp != GarmentComponent && SrcComp->GetSkinnedAsset() != nullptr)
+				{
+					if (UniqueSrc == nullptr)
+					{
+						UniqueSrc = SrcComp;
+					}
+					else if (UniqueSrc != SrcComp)
+					{
+						UniqueSrc = nullptr;
+						break;
+					}
+				}
+			}
+			if (UniqueSrc != nullptr)
+			{
+				return UniqueSrc;
+			}
+		}
+		if (AActor* Owner = GarmentComponent->GetOwner())
+		{
+			TArray<UPrimitiveComponent*> Prims;
+			CollectActorHierarchyPrimitiveComponents(Owner, Prims, /*bIncludeAttachedChildActors=*/true);
+			USkinnedMeshComponent* Best = nullptr;
+			int32 MatchCount = 0;
+			for (UPrimitiveComponent* P : Prims)
+			{
+				USkinnedMeshComponent* Sk = Cast<USkinnedMeshComponent>(P);
+				if (!IsValid(Sk) || Sk == GarmentComponent || !Sk->IsVisible() || !Sk->GetSkinnedAsset()) continue;
+				if (Sk->ComponentHasTag(TEXT("PP_Internal_IKRetargetSource"))) continue;
+				const FString Low = (Sk->GetName() + TEXT(" ") + Sk->GetSkinnedAsset()->GetName()).ToLower();
+				if (HasAlphaToken(Low, TEXT("body")) &&
+					!Low.Contains(TEXT("cloth")) && !Low.Contains(TEXT("outfit")) &&
+					!Low.Contains(TEXT("garment")) && !Low.Contains(TEXT("tunic")) &&
+					!Low.Contains(TEXT("dress")) && !Low.Contains(TEXT("shirt")) &&
+					!Low.Contains(TEXT("armor")) && !Low.Contains(TEXT("suit")))
+				{
+					Best = Sk;
+					++MatchCount;
+				}
+			}
+			if (MatchCount == 1)
+			{
+				return Best;
+			}
+		}
+		return nullptr;
+	}
+
+	int32 TickActorNonSkeletalHelperComponents(
+		AActor* OwnerActor,
+		float SubDt,
+		const TArray<const UActorComponent*>* OptionalExcluded)
+	{
+		if (!IsValid(OwnerActor) || SubDt <= 0.0f)
+		{
+			return 0;
+		}
+		UWorld* ActorWorld = OwnerActor->GetWorld();
+		const bool bIsGameWorld = (ActorWorld != nullptr && ActorWorld->IsGameWorld());
+		TArray<TWeakObjectPtr<UActorComponent>> Candidates;
+		for (UActorComponent* Comp : OwnerActor->GetComponents())
+		{
+			if (!IsValid(Comp) || Comp->IsA<USceneComponent>()) continue;
+			if (!Comp->IsRegistered() || !Comp->IsActive()) continue;
+			if (!Comp->PrimaryComponentTick.bCanEverTick || !Comp->IsComponentTickEnabled()) continue;
+			if (OptionalExcluded && OptionalExcluded->Contains(Comp)) continue;
+
+			const UClass* Cls = Comp->GetClass();
+			if (!Cls) continue;
+			// In game/PIE worlds require BeginPlay(); in Editor worlds require bTickInEditor so we never invoke
+			// ReceiveTick / latent actions on uninitialized Blueprint runtime components!
+			if (bIsGameWorld ? !Comp->HasBegunPlay() : !Comp->bTickInEditor)
+			{
+				continue;
+			}
+			const FString ClsName = Cls->GetName().ToLower();
+			const FString PkgName = Cls->GetPackage() ? Cls->GetPackage()->GetName().ToLower() : FString();
+			// Skip gameplay/AI/movement/input/audio/UI/network/sequencer/LOD-sync components; tick only physics/cloth/rig/deformer helpers.
+			if (PkgName.Contains(TEXT("aimodule")) || PkgName.Contains(TEXT("navigationsystem")) ||
+				PkgName.Contains(TEXT("moviescene")) || PkgName.Contains(TEXT("umg")) ||
+				PkgName.Contains(TEXT("mediaassets")) || PkgName.Contains(TEXT("gameplayabilities")) ||
+				PkgName.Contains(TEXT("enhancedinput")) || PkgName.Contains(TEXT("chaosvehicles")))
+			{
+				continue;
+			}
+			if (ClsName.Contains(TEXT("movement")) || ClsName.Contains(TEXT("input")) ||
+				ClsName.Contains(TEXT("timeline")) || ClsName.Contains(TEXT("ability")) ||
+				ClsName.Contains(TEXT("audio")) || ClsName.Contains(TEXT("widget")) ||
+				ClsName.Contains(TEXT("replication")) || ClsName.Contains(TEXT("network")) ||
+				ClsName.Contains(TEXT("controller")) || ClsName.Contains(TEXT("camera")) ||
+				ClsName.Contains(TEXT("lodsync")) || ClsName.Contains(TEXT("behavior")) ||
+				ClsName.Contains(TEXT("blackboard")) || ClsName.Contains(TEXT("statetree")) ||
+				ClsName.Contains(TEXT("trigger")) || ClsName.Contains(TEXT("nav")))
+			{
+				continue;
+			}
+			const bool bLooksLikeSimHelper =
+				ClsName.Contains(TEXT("physics")) || ClsName.Contains(TEXT("softbody")) ||
+				ClsName.Contains(TEXT("cloth")) || ClsName.Contains(TEXT("deformer")) ||
+				ClsName.Contains(TEXT("morph")) || ClsName.Contains(TEXT("jiggle")) ||
+				ClsName.Contains(TEXT("spring")) || ClsName.Contains(TEXT("dynamics")) ||
+				ClsName.Contains(TEXT("muscle")) || ClsName.Contains(TEXT("controlrig")) ||
+				ClsName.Contains(TEXT("riglogic")) || HasAlphaToken(ClsName, TEXT("rig"));
+			if (!bLooksLikeSimHelper)
+			{
+				continue;
+			}
+			Candidates.Add(Comp);
+		}
+
+		int32 TickedCount = 0;
+		for (const TWeakObjectPtr<UActorComponent>& WeakComp : Candidates)
+		{
+			if (UActorComponent* Comp = WeakComp.Get(); IsValid(Comp) && Comp->IsRegistered())
+			{
+				Comp->TickComponent(SubDt, LEVELTICK_All, &Comp->PrimaryComponentTick);
+				++TickedCount;
+			}
+		}
+		return TickedCount;
+	}
+
+	bool DispatchAndReadBodyBeforeGarmentGpuGeometry(
+		FCaptureSession& Session,
+		UPrimitiveComponent* BodyComp,
+		UPrimitiveComponent* GarmentComp,
+		UPrimitiveComponent* OptionalFaceComp,
+		const FActualGpuMeshReadbackData*& OutBodyGeom,
+		const FActualGpuMeshReadbackData*& OutGarmentGeom,
+		const FActualGpuMeshReadbackData** OutOptionalFaceGeom,
+		bool bPrepareSession)
+	{
+		OutBodyGeom = nullptr;
+		OutGarmentGeom = nullptr;
+		if (OutOptionalFaceGeom)
+		{
+			*OutOptionalFaceGeom = nullptr;
+		}
+		if (!IsValid(BodyComp) || !IsValid(GarmentComp))
+		{
+			return false;
+		}
+
+		TWeakObjectPtr<UPrimitiveComponent> WeakBody(BodyComp);
+		TWeakObjectPtr<UPrimitiveComponent> WeakGarment(GarmentComp);
+		TWeakObjectPtr<UPrimitiveComponent> WeakFace(OptionalFaceComp);
+
+		if (bPrepareSession)
+		{
+			TArray<UPrimitiveComponent*> Comps;
+			Comps.Add(BodyComp);
+			if (IsValid(OptionalFaceComp) && OptionalFaceComp != BodyComp && OptionalFaceComp != GarmentComp)
+			{
+				Comps.Add(OptionalFaceComp);
+			}
+			if (GarmentComp != BodyComp)
+			{
+				Comps.Add(GarmentComp);
+			}
+			Session.PrepareFrameForComponents(Comps);
+		}
+
+		if (!WeakBody.IsValid() || !WeakGarment.IsValid())
+		{
+			return false;
+		}
+
+		// Dispatch Body and Face FGPUSkinCache strictly BEFORE Garment so any FSceneViewExtension or
+		// UMeshDeformer on Garment reading Body/Face VRAM sees fresh current-frame obstacle geometry!
+		OutBodyGeom = Session.GetOrReadGeometry(WeakBody.Get());
+		const FActualGpuMeshReadbackData* FaceGeom = nullptr;
+		if (WeakFace.IsValid() && WeakFace.Get() != WeakBody.Get() && WeakFace.Get() != WeakGarment.Get())
+		{
+			FaceGeom = Session.GetOrReadGeometry(WeakFace.Get());
+		}
+		if (OutOptionalFaceGeom)
+		{
+			*OutOptionalFaceGeom = FaceGeom;
+		}
+		if (!WeakGarment.IsValid())
+		{
+			return false;
+		}
+		OutGarmentGeom = (WeakGarment.Get() == WeakBody.Get())
+			? OutBodyGeom
+			: Session.GetOrReadGeometry(WeakGarment.Get());
+
+		return (OutBodyGeom != nullptr && OutGarmentGeom != nullptr);
 	}
 }

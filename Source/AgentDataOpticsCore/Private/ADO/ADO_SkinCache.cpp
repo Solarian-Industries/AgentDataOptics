@@ -251,16 +251,43 @@ namespace ADO_NS
 			? (AutoLookDir.IsNearlyZero() ? (-EvalOutAxis).Rotation() : AutoLookDir.Rotation())
 			: OptionalCameraRotation;
 
+		TWeakObjectPtr<UPrimitiveComponent> WeakTarget(TargetComponent);
+		TWeakObjectPtr<UPrimitiveComponent> WeakBody(OptionalUnderlyingBodyComponent);
 		const bool bHasHardwareRhi = Session.HasHardwareRhi();
 		if (bHasHardwareRhi)
 		{
+			// Dispatch underlying Body (and companion Face) FGPUSkinCache strictly BEFORE TargetComponent so
+			// any FSceneViewExtension / UMeshDeformer reading Body VRAM sees current-frame geometry!
+			if (WeakBody.IsValid() && WeakBody.Get() != WeakTarget.Get())
+			{
+				(void)Session.GetOrReadGeometry(WeakBody.Get());
+				if (WeakBody.IsValid())
+				{
+					TWeakObjectPtr<USkinnedMeshComponent> WeakCompanionFace = FindCompanionFaceSkinnedComponent(WeakBody.Get());
+					if (WeakCompanionFace.IsValid() && WeakCompanionFace.Get() != WeakTarget.Get())
+					{
+						Session.InvalidateComponentCache(WeakCompanionFace.Get());
+						(void)Session.GetOrReadGeometry(WeakCompanionFace.Get());
+					}
+				}
+			}
 			TArray<UPrimitiveComponent*> WarmComps;
-			WarmComps.Add(TargetComponent);
-			if (OptionalUnderlyingBodyComponent) WarmComps.Add(OptionalUnderlyingBodyComponent);
-			FAovFrame WarmAov;
-			Session.CaptureAovFrame(WarmComps, EvalCamLoc, EvalCamRot, /*bOrtho=*/false, SafeFov, /*bBase=*/false, /*bHdr=*/false, WarmAov);
+			if (WeakBody.IsValid()) WarmComps.AddUnique(WeakBody.Get());
+			if (WeakTarget.IsValid()) WarmComps.AddUnique(WeakTarget.Get());
+			if (WarmComps.Num() > 0)
+			{
+				FAovFrame WarmAov;
+				Session.CaptureAovFrame(WarmComps, EvalCamLoc, EvalCamRot, /*bOrtho=*/false, SafeFov, /*bBase=*/false, /*bHdr=*/false, WarmAov);
+			}
 		}
 
+		TargetComponent = WeakTarget.Get();
+		OptionalUnderlyingBodyComponent = WeakBody.Get();
+		TargetSkinned = Cast<USkinnedMeshComponent>(TargetComponent);
+		if (!IsValid(TargetComponent))
+		{
+			return Stamp;
+		}
 		const FActualGpuMeshReadbackData* TargetGpuPtr = Session.GetOrReadGeometry(TargetComponent);
 		TArray<float> PerVertStrain;
 		TArray<float> PerVertExcursionMm;

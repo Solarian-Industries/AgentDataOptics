@@ -38,6 +38,7 @@
 #include "PointWeightMap.h"
 #include "RHI.h"
 #include "ReferenceSkeleton.h"
+#include "SceneInterface.h"
 #include "Rendering/SkeletalMeshLODRenderData.h"
 #include "Rendering/SkeletalMeshRenderData.h"
 #include "Rendering/SkinWeightVertexBuffer.h"
@@ -2294,6 +2295,8 @@ namespace ADO_NS
 
 		// Collect combined outer-wall cloth particles, MaxDistance, TetherScale, tethers, and reflected CollisionThickness
 		TArray<FVector3f> CombinedAnimPos;
+		TArray<FVector3f> CombinedRestPos;
+		TArray<FVector3f> CombinedRestNorm;
 		TArray<FVector3f> CombinedOutNorm;
 		TArray<float> CombinedMaxDist;
 		TArray<float> CombinedReqOutwardReach;
@@ -2455,6 +2458,8 @@ namespace ADO_NS
 				if (bNearBase && FVector::DotProduct(OutDir, BaseSN) < 0.0) OutDir = -OutDir;
 
 				CombinedAnimPos.Add(AnimP);
+				CombinedRestPos.Add(PhysMesh.Vertices[v]);
+				CombinedRestNorm.Add(AssetOutNorms[v].GetSafeNormal());
 				CombinedOutNorm.Add(FVector3f(OutDir));
 				CombinedMaxDist.Add(MD);
 				CombinedReqOutwardReach.Add(0.0f);
@@ -2927,6 +2932,7 @@ namespace ADO_NS
 			const TMap<FName, float> SavedMorphCurves = BodySkel->GetMorphTargetCurves();
 			const int32 PrevBodyForcedLod = BodySkel->GetForcedLOD();
 			const int32 PrevClothForcedLod = ClothSkel->GetForcedLOD();
+			const bool bPrevBodyEnableAnim = (BodySkel->bEnableAnimation != 0);
 			const bool bPrevBodySuppress = (BodySkel->bSuppressNotifyEventDispatch != 0);
 			const bool bPrevBodyAnimInEditor = GetSkelUpdateAnimationInEditor(BodySkel);
 			const bool bPrevClothAnimInEditor = GetSkelUpdateAnimationInEditor(ClothSkel);
@@ -3022,6 +3028,7 @@ namespace ADO_NS
 				// (UE 5.9 RecreateClothingActors inspects bUpdateClothInEditor to release transient Editor clothing actors).
 				if (USkeletalMeshComponent* BFinal = WeakBody.Get(); IsValid(BFinal))
 				{
+					BFinal->bEnableAnimation = bPrevBodyEnableAnim;
 					BFinal->bSuppressNotifyEventDispatch = bPrevBodySuppress;
 					SetSkelUpdateAnimationInEditor(BFinal, bPrevBodyAnimInEditor);
 				}
@@ -3049,6 +3056,10 @@ namespace ADO_NS
 
 			BodySkel->bSuppressNotifyEventDispatch = true;
 			SetSkelUpdateAnimationInEditor(BodySkel, true);
+			if (Config.bTickPostProcessAnimDuringTransient && BodySkel->GetPostProcessInstance() != nullptr)
+			{
+				BodySkel->bEnableAnimation = true;
+			}
 			BodySkel->SetForcedLOD(TargetBody.ActiveLOD + 1);
 			BodySkel->UpdateLODStatus();
 			ClothSkel->SetForcedLOD(FMath::Max(0, Config.ActiveLOD) + 1);
@@ -3092,6 +3103,149 @@ namespace ADO_NS
 				return bCopiedAny;
 			};
 
+			// Step Body PostProcessAnimInstance + sibling sim helper components while locking OptionalTargetMorphName
+			// so dynamic morph-driven breast/body colliders stay synchronized during live transient stepping.
+			auto StepBodyPostProcessAndHelpers = [&](float LockedMorphWeight)
+			{
+				USkeletalMeshComponent* B = WeakBody.Get();
+				if (!IsValid(B) || !Config.bTickPostProcessAnimDuringTransient) return;
+				if (B->GetPostProcessInstance() != nullptr)
+				{
+					B->TickAnimation(SubDt, false);
+					if (!WeakBody.IsValid()) return;
+					if (!Config.OptionalTargetMorphName.IsNone())
+					{
+						B->SetMorphTarget(Config.OptionalTargetMorphName, LockedMorphWeight, false);
+					}
+					RefreshComponentMorphCurvesWithoutAnimEval(B, /*bAlsoRefreshLeaderFollowers=*/true, /*bFlushEndOfFrame=*/false);
+					if (!WeakBody.IsValid()) return;
+					B->RefreshBoneTransforms(nullptr);
+					if (!WeakBody.IsValid()) return;
+					B->UpdateComponentToWorld();
+					B->FinalizeBoneTransform();
+					if (!WeakBody.IsValid()) return;
+					B->RefreshFollowerComponents();
+				}
+				if (USkeletalMeshComponent* BAfter = WeakBody.Get(); IsValid(BAfter))
+				{
+					TickActorNonSkeletalHelperComponents(BAfter->GetOwner(), SubDt);
+				}
+			};
+
+			// Optional GPU VRAM checkpoint overlay (dispatches Body + Face strictly BEFORE Cloth so SceneViewExtension
+			// / MeshDeformer skin-contact offsets are reflected in Early & Settled checkpoints on Hardware RHI).
+			// Match unskinned rest-pose PhysicalMeshData vertices + normals against unskinned LOD PositionVertexBuffer
+			// so posed characters never mismatch coordinates or cross-match opposite double-wall linings!
+			TUniquePtr<FCaptureSession> GpuSession;
+			TWeakObjectPtr<USkinnedMeshComponent> WeakCompanionFaceForGpu;
+			TArray<int32> SimVertToRenderVert;
+			int32 EvalRenderLod = 0;
+			int32 ExpectedRenderVertCount = 0;
+			if (Config.bUseGpuVramReadback && Report.bUsedHardwareRhi && IsValid(LiveWorld))
+			{
+				GpuSession = MakeUnique<FCaptureSession>(LiveWorld, 256, /*bInEnableHardwareRhi=*/true);
+				WeakCompanionFaceForGpu = FindCompanionFaceSkinnedComponent(BodySkel);
+				const FSkeletalMeshRenderData* ClothRD = ClothMesh->GetResourceForRendering();
+				EvalRenderLod = FMath::Clamp(Config.ActiveLOD, 0, ClothRD ? FMath::Max(0, ClothRD->LODRenderData.Num() - 1) : 0);
+				if (ClothRD && ClothRD->LODRenderData.IsValidIndex(EvalRenderLod))
+				{
+					const FSkeletalMeshLODRenderData& ClothLodRD = ClothRD->LODRenderData[EvalRenderLod];
+					const FPositionVertexBuffer& PosVB = ClothLodRD.StaticVertexBuffers.PositionVertexBuffer;
+					const FStaticMeshVertexBuffer& SMVB = ClothLodRD.StaticVertexBuffers.StaticMeshVertexBuffer;
+					const uint32 NumRV = PosVB.GetNumVertices();
+					const bool bHasRenderNormals = (SMVB.GetNumVertices() == NumRV && SMVB.GetTangentData() != nullptr);
+					if (NumRV > 0 && PosVB.GetVertexData() != nullptr)
+					{
+						ExpectedRenderVertCount = static_cast<int32>(NumRV);
+						TMap<FIntVector, TArray<int32, TInlineAllocator<4>>> RenderGrid;
+						constexpr float GCell = 0.5f;
+						for (uint32 rv = 0; rv < NumRV; ++rv)
+						{
+							const FVector3f RP = PosVB.VertexPosition(rv);
+							if (RP.ContainsNaN()) continue;
+							RenderGrid.FindOrAdd(FIntVector(
+								FMath::FloorToInt(RP.X / GCell),
+								FMath::FloorToInt(RP.Y / GCell),
+								FMath::FloorToInt(RP.Z / GCell))).Add(static_cast<int32>(rv));
+						}
+						SimVertToRenderVert.Init(INDEX_NONE, TotalClothV);
+						for (int32 sv = 0; sv < TotalClothV; ++sv)
+						{
+							const FVector3f SP = CombinedRestPos.IsValidIndex(sv) ? CombinedRestPos[sv] : FVector3f::ZeroVector;
+							const FVector3f SN = CombinedRestNorm.IsValidIndex(sv) ? CombinedRestNorm[sv] : FVector3f::ZeroVector;
+							if (SP.ContainsNaN()) continue;
+							const FIntVector C(FMath::FloorToInt(SP.X / GCell), FMath::FloorToInt(SP.Y / GCell), FMath::FloorToInt(SP.Z / GCell));
+							int32 BestRV = INDEX_NONE;
+							float BestD2 = 0.25f * 0.25f;
+							for (int32 dz = -1; dz <= 1; ++dz)
+								for (int32 dy = -1; dy <= 1; ++dy)
+									for (int32 dx = -1; dx <= 1; ++dx)
+										if (const auto* Bkt = RenderGrid.Find(C + FIntVector(dx, dy, dz)))
+											for (int32 rv : *Bkt)
+											{
+												const float D2 = FVector3f::DistSquared(SP, PosVB.VertexPosition(static_cast<uint32>(rv)));
+												if (D2 >= BestD2) continue;
+												if (bHasRenderNormals && !SN.IsNearlyZero())
+												{
+													const FVector3f RN = FVector3f(SMVB.VertexTangentZ(static_cast<uint32>(rv))).GetSafeNormal();
+													if (!RN.IsNearlyZero() && FVector3f::DotProduct(SN, RN) < 0.25f) continue;
+												}
+												BestD2 = D2;
+												BestRV = rv;
+											}
+							SimVertToRenderVert[sv] = BestRV;
+						}
+					}
+				}
+			}
+
+			auto OverlayGpuVramIntoSimPositions = [&](TArray<FVector3f>& InOutPos, TBitArray<>& InOutMask)
+			{
+				if (!GpuSession.IsValid() || !WeakBody.IsValid() || !WeakCloth.IsValid() ||
+					SimVertToRenderVert.Num() != TotalClothV || ExpectedRenderVertCount <= 0)
+				{
+					return;
+				}
+				// Advance frame counter in unpaused live PIE so consecutive checkpoint dispatches run frame-deduped SVEs!
+				if (UWorld* W = WeakWorld.Get(); IsValid(W) && W->IsGameWorld() && !W->IsPaused())
+				{
+					++GFrameCounter;
+					if (W->Scene) W->Scene->IncrementFrameNumber();
+				}
+				const FActualGpuMeshReadbackData* BodyG = nullptr;
+				const FActualGpuMeshReadbackData* ClothG = nullptr;
+				if (!DispatchAndReadBodyBeforeGarmentGpuGeometry(
+					*GpuSession, WeakBody.Get(), WeakCloth.Get(), WeakCompanionFaceForGpu.Get(), BodyG, ClothG, nullptr, /*bPrepareSession=*/true) ||
+					!ClothG || !ClothG->bReadFromGpuVram || !ClothG->bVerticesInRenderOrder ||
+					ClothG->ActiveLOD != EvalRenderLod ||
+					ClothG->WorldPositions.Num() != ExpectedRenderVertCount ||
+					!WeakCloth.IsValid())
+				{
+					return;
+				}
+				const FTransform ClothW2L = WeakCloth->GetComponentTransform().Inverse();
+				int32 MappedCount = 0;
+				for (int32 sv = 0; sv < TotalClothV; ++sv)
+				{
+					const int32 rv = SimVertToRenderVert[sv];
+					if (rv != INDEX_NONE && ClothG->WorldPositions.IsValidIndex(rv) &&
+						(!ClothG->ValidSectionVertexMask.IsValidIndex(rv) || ClothG->ValidSectionVertexMask[rv]))
+					{
+						const FVector LocP = ClothW2L.TransformPosition(ClothG->WorldPositions[rv]);
+						if (!LocP.ContainsNaN())
+						{
+							InOutPos[sv] = FVector3f(LocP);
+							InOutMask[sv] = true;
+							++MappedCount;
+						}
+					}
+				}
+				if (MappedCount >= 8)
+				{
+					Report.bUsedGpuVramCheckpoints = true;
+				}
+			};
+
 			// Warm up at Base state before snapping to Target state when an explicit morph transition was requested
 			// (apply morph weights directly without TickAnimation/EvaluateAnimation so an active AnimInstance neither overwrites MorphTargetCurves nor advances pose)
 			if (!Config.OptionalTargetMorphName.IsNone())
@@ -3114,6 +3268,8 @@ namespace ADO_NS
 				{
 					for (int32 w = 0; w < 6 && WeakCloth.IsValid(); ++w)
 					{
+						StepBodyPostProcessAndHelpers(Config.BaseMorphWeight);
+						if (!WeakCloth.IsValid()) break;
 						WeakCloth->TickClothing(SubDt, WeakCloth->ClothTickFunction);
 						WeakCloth->WaitForExistingParallelClothSimulation_GameThread();
 					}
@@ -3161,6 +3317,8 @@ namespace ADO_NS
 				TBitArray<> TempStepMask(false, TotalClothV);
 				for (int32 step = 1; step <= TotalSteps && WeakCloth.IsValid(); ++step)
 				{
+					StepBodyPostProcessAndHelpers(Config.TargetMorphWeight);
+					if (!WeakCloth.IsValid()) break;
 					WeakCloth->TickClothing(SubDt, WeakCloth->ClothTickFunction);
 					WeakCloth->WaitForExistingParallelClothSimulation_GameThread();
 
@@ -3170,6 +3328,10 @@ namespace ADO_NS
 					{
 						if (ReadLiveClothPositionsInto(TempStepPos, TempStepMask))
 						{
+							if (bIsEarly || bIsFinal)
+							{
+								OverlayGpuVramIntoSimPositions(TempStepPos, TempStepMask);
+							}
 							if (bIsEarly)
 							{
 								EarlyClothPos = TempStepPos;

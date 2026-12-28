@@ -578,6 +578,10 @@ struct AGENTDATAOPTICSEDITOR_API FADOGarmentFitReport
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
 	int32 SupportSurfaceComponentCount = 1;
 
+	/** True when a companion Face/Head mesh on BodyComponent's actor was auto-included so headless neck seams do not false-fire. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	bool bAutoIncludedCompanionFace = false;
+
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
 	bool bUsedHardwareRhi = false;
 
@@ -595,7 +599,7 @@ struct AGENTDATAOPTICSEDITOR_API FADOGarmentFitReport
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
 	bool bDetectedSkirtLampshade = false;
 
-	/** Failure codes: INVALID_INPUT, GARMENT_NO_EVALUATED_GEOMETRY, GARMENT_FLOATING_AND_POKE_THROUGH, COLLAR_RING_HOVER, GARMENT_FLOATING_SHOULDERS, GARMENT_FLOATING_SUPPORT_ZONE, GARMENT_BODY_POKE_THROUGH, GARMENT_TRIANGLE_CHORD_POKE_THROUGH, GARMENT_BUST_AIR_BUBBLE_HALO, GARMENT_UPPER_BUST_TABLETOP_SHELF, GARMENT_UNDERBUST_FOLDED_FLAP, GARMENT_HIP_SADDLEBAG_FLOAT, GARMENT_FLAT_MORPH_PHANTOM_CUP_TENTPOLE, GARMENT_SKIRT_LAMPSHADE_BALLOON, or PASS. */
+	/** Failure codes: INVALID_INPUT, GARMENT_NO_EVALUATED_GEOMETRY, GARMENT_FLOATING_AND_POKE_THROUGH, COLLAR_RING_HOVER, GARMENT_FLOATING_SHOULDERS, GARMENT_FLOATING_SUPPORT_ZONE, GARMENT_BODY_POKE_THROUGH, GARMENT_TRIANGLE_CHORD_POKE_THROUGH, GARMENT_BUST_APEX_AIR_BUFFER, GARMENT_BUST_AIR_BUBBLE_HALO, GARMENT_UPPER_BUST_TABLETOP_SHELF, GARMENT_UNDERBUST_FOLDED_FLAP, GARMENT_WAIST_POUCH_FOLD_LIP, GARMENT_HIP_SADDLEBAG_FLOAT, GARMENT_FLAT_MORPH_PHANTOM_CUP_TENTPOLE, GARMENT_SKIRT_LAMPSHADE_BALLOON, or PASS. */
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
 	FString FailureCode;
 
@@ -637,6 +641,14 @@ struct AGENTDATAOPTICSEDITOR_API FADOGarmentFitReport
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
 	float BustConvexCrestGapP90Mm = 0.0f;
 
+	/** Median signed garment-to-body gap (mm) strictly over the tight anterior breast-apex contact cap (GARMENT_BUST_APEX_AIR_BUFFER). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	float BustApexCapGapP50Mm = 0.0f;
+
+	/** 90th-percentile signed garment-to-body gap (mm) strictly over the tight anterior breast-apex contact cap (GARMENT_BUST_APEX_AIR_BUFFER). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	float BustApexCapGapP90Mm = 0.0f;
+
 	/** Mean upper-bust fabric pitch angle from horizontal (deg; near-flat shelf over steep chest trips GARMENT_UPPER_BUST_TABLETOP_SHELF). */
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
 	float UpperBustSlopeShelfDeg = 0.0f;
@@ -644,6 +656,10 @@ struct AGENTDATAOPTICSEDITOR_API FADOGarmentFitReport
 	/** Count of exposed inverted anterior underbust garment triangles folded inward/upward (excluding double-wall inner linings; >= 3 trips GARMENT_UNDERBUST_FOLDED_FLAP). */
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
 	int32 UnderbustFoldedFlapCount = 0;
+
+	/** Count of exposed anterior waist/abdomen outward-pouch folded overhang lip triangles (excluding double-wall inner linings; >= 3 trips GARMENT_WAIST_POUCH_FOLD_LIP). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	int32 WaistFoldedFlapCount = 0;
 
 	/** 90th-percentile lateral hip trochanter crest clearance (mm; GARMENT_HIP_SADDLEBAG_FLOAT). */
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
@@ -4338,6 +4354,33 @@ struct AGENTDATAOPTICSEDITOR_API FADOClothSolverOpticsReport
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothSolver")
 	int32 InterThighSuctionVertCount = 0;
 
+	/** Count of registered AddClothCollisionSource entries on the garment component. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothSolver")
+	int32 ExternalCollisionSourceCount = 0;
+
+	/** Total sphere/capsule primitives across all registered AddClothCollisionSource entries. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothSolver")
+	int32 ExternalCollisionPrimitiveCount = 0;
+
+	/** External AddClothCollisionSource primitives attached to animated limb/torso/soft-tissue bones (UE 5.9 ExtractCollisions strips BoneIndex=INDEX_NONE -> zero substep interpolation & zero CCD; CLOTH_EXTERNAL_COLLIDER_NO_SUBSTEP_INTERP). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothSolver")
+	int32 ExternalDynamicBoneCollisionCount = 0;
+
+	/** Worst outward protrusion (mm) of any external AddClothCollisionSource collider surface beyond the live underlying body skin. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothSolver")
+	float WorstExternalColliderSkinOvershootMm = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothSolver")
+	FString WorstExternalColliderBoneName;
+
+	/** Peak thigh/calf animated bone speed (cm/s) measured across OptionalAnimationAsset. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothSolver")
+	float PeakAnimatedLimbSpeedCmPerSec = 0.0f;
+
+	/** Estimated limb displacement per Chaos Cloth substep (cm) at LowFpsStressTargetFps given SubdivisionCount (CLOTH_FIXED_SUBSTEPS_LOW_FPS_TUNNEL_RISK). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothSolver")
+	float EstimatedLowFpsTravelPerSubstepCm = 0.0f;
+
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothSolver")
 	TArray<FADOClothSolverOffender> TopOffenders;
 
@@ -4378,7 +4421,7 @@ struct AGENTDATAOPTICSEDITOR_API FADODrapeAndLayeringReport
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Drape")
 	FString CinchBeltComponentName;
 
-	/** Primary failure code (DRAPE_INVALID_INPUT, DRAPE_COMPONENT_DESTROYED, GARMENT_BODY_POKE_THROUGH, CINCH_INNER_POKE_THROUGH, CINCH_FLOATING_BAND, SKIRT_INTER_THIGH_SUCTION, WOVEN_BUST_VACUUM_CLEFT, STERNUM_BRIDGE_OUTWARD_BOW, UNBELTED_IMF_SHRINK_WRAP, BODICE_LATERAL_SWAY_GLUE, or NONE). */
+	/** Primary failure code (DRAPE_INVALID_INPUT, DRAPE_COMPONENT_DESTROYED, GARMENT_BODY_POKE_THROUGH, CINCH_INNER_POKE_THROUGH, CINCH_FLOATING_BAND, SKIRT_INTER_THIGH_SUCTION, WOVEN_BUST_VACUUM_CLEFT, STERNUM_BRIDGE_OUTWARD_BOW, UNBELTED_IMF_SHRINK_WRAP, WAIST_POUCH_BUCKLE_OVERHANG, BODICE_LATERAL_SWAY_GLUE, BODICE_DEAD_FROZEN_SWAY_POCKET, or NONE). */
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Drape")
 	FString FailureCode = TEXT("NONE");
 
@@ -4420,6 +4463,26 @@ struct AGENTDATAOPTICSEDITOR_API FADODrapeAndLayeringReport
 	/** Ratio BodiceLateralDragMm / BreastLateralSwayExcursionMm (0 = free tangential slip; > 0.45 = bodice glued to lateral breast sway). */
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Drape")
 	float BodiceLateralDragRatio = 0.0f;
+
+	/** Peak-to-peak ribcage-relative local anterior/surface relief travel (mm) on cloth directly over the moving left/right breast domes during walk sway (low values despite >= 6 mm breast sway trip BODICE_DEAD_FROZEN_SWAY_POCKET). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Drape")
+	float LocalBustMoundReliefExcursionMm = 0.0f;
+
+	/** Ratio LocalBustMoundReliefExcursionMm / BreastLateralSwayExcursionMm. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Drape")
+	float LocalBustMoundReliefRatio = 0.0f;
+
+	/** Peak outward anterior waist/abdomen pouch bulge (mm) ahead of the underbust-to-pelvis plumb chord (WAIST_POUCH_BUCKLE_OVERHANG). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Drape")
+	float WaistPouchOutwardBulgeMm = 0.0f;
+
+	/** Sharp inward/backward lower fold-lip angle (deg) immediately beneath a protruding anterior waist pouch. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Drape")
+	float WaistPouchBottomLipDeg = 0.0f;
+
+	/** Count of anterior waist/abdomen backward-folded pouch-lip triangles (double-wall filtered). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Drape")
+	int32 WaistPouchFoldTriCount = 0;
 
 	/** 90th-percentile radial gap (mm) between an optional cinch belt's inner waist hoop and the underlying garment. */
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Drape")
@@ -5110,6 +5173,9 @@ struct AGENTDATAOPTICSEDITOR_API FADOClothMorphTransientReport
 	bool bRanLiveTransientSimulation = false;
 
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothMorphTransient")
+	bool bUsedGpuVramCheckpoints = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothMorphTransient")
 	FString BodyTargetName;
 
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothMorphTransient")
@@ -5217,6 +5283,14 @@ struct AGENTDATAOPTICSEDITOR_API FADOStrideRatchetCheckpointSample
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|StrideRatchet")
 	float PelvisCompensatedHemMeanZCm = 0.0f;
 
+	/** Pelvis-bob-compensated anterior-sector (Fwd > 0) hem mean elevation above detected floor plane (cm). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|StrideRatchet")
+	float PelvisCompensatedAnteriorHemZCm = 0.0f;
+
+	/** Peak outward anterior waist-pouch bulge observed at this walk checkpoint (mm). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|StrideRatchet")
+	float WaistPouchBulgeMm = 0.0f;
+
 	/** Raw 5th-percentile lowest hem elevation above detected floor plane (cm; < 0 = sagged below floor into foot path). */
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|StrideRatchet")
 	float RawHemP05AboveFloorCm = 0.0f;
@@ -5251,6 +5325,12 @@ struct AGENTDATAOPTICSEDITOR_API FADOStrideRatchetOpticsReport
 
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|StrideRatchet")
 	bool bSteppedLiveClothSimulation = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|StrideRatchet")
+	bool bUsedGpuVramCheckpoints = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|StrideRatchet")
+	bool bUsedPieHitchProfile = false;
 
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|StrideRatchet")
 	bool bDetectedBifurcatedTrousers = false;
@@ -5291,6 +5371,30 @@ struct AGENTDATAOPTICSEDITOR_API FADOStrideRatchetOpticsReport
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|StrideRatchet")
 	float NetHemRatchetRiseMm = 0.0f;
 
+	/** Late-walk anterior-sector (front knee-snag) irreversible upward hem ratchet rise (mm). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|StrideRatchet")
+	float AnteriorSectorNetHemRiseMm = 0.0f;
+
+	/** Measured closed-skirt hem loop circumference (cm). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|StrideRatchet")
+	float MeasuredHemCircumferenceCm = 0.0f;
+
+	/** Peak knee-to-knee stride separation (cm) across walk checkpoints. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|StrideRatchet")
+	float PeakKneeStrideSepCm = 0.0f;
+
+	/** Peak ankle-to-ankle stride separation (cm) across walk checkpoints. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|StrideRatchet")
+	float PeakAnkleStrideSepCm = 0.0f;
+
+	/** Ratio of closed-skirt hem circumference to peak locomotion stride envelope (< MinAllowedHemGirthToStrideRatio trips GARMENT_HEM_GIRTH_TOO_NARROW_FOR_STRIDE). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|StrideRatchet")
+	float HemGirthToStrideEnvelopeRatio = 1.0f;
+
+	/** Peak walking anterior waist-pouch outward bulge across all checkpoints (mm). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|StrideRatchet")
+	float PeakWalkWaistPouchBulgeMm = 0.0f;
+
 	/** Linear regression upward hem drift slope across the walk (mm/sec). */
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|StrideRatchet")
 	float HemElevationSlopeMmPerSec = 0.0f;
@@ -5321,5 +5425,185 @@ struct AGENTDATAOPTICSEDITOR_API FADOStrideRatchetOpticsReport
 	FString SummaryJson;
 
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|StrideRatchet")
+	FString SummaryLog;
+};
+
+// =============================================================================
+// GPU-Deformer Ablation Diff & Consecutive-Frame Cloth Temporal Jitter Optics
+// =============================================================================
+
+USTRUCT(BlueprintType)
+struct AGENTDATAOPTICSEDITOR_API FADOGarmentDeformerAblationReport
+{
+	GENERATED_BODY()
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|GarmentFit")
+	FString BodyComponentName;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|GarmentFit")
+	FString GarmentComponentName;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|GarmentFit")
+	bool bUsedHardwareRhi = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|GarmentFit")
+	bool bDetectedActiveGpuDeformer = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|GarmentFit")
+	bool bPassed = false;
+
+	/** Failure code (DEFORMER_ABLATION_INVALID_INPUT, DEFORMER_ABLATION_UNREADABLE_GEOMETRY, DEFORMER_RESIDUAL_POKE_THROUGH, DEFORMER_SHADING_NORMAL_INVERSION, DEFORMER_EXCESSIVE_GPU_PUSH_OFFSET, or NONE). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|GarmentFit")
+	FString FailureCode = TEXT("NONE");
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|GarmentFit")
+	int32 ComparedVertexCount = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|GarmentFit")
+	int32 DeformedVertexCount = 0;
+
+	/** Peak 3D vertex displacement (mm) added by GPU MeshDeformer / SceneViewExtension over CPU Chaos Cloth. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|GarmentFit")
+	float MaxDeformerDisplacementMm = 0.0f;
+
+	/** 95th-percentile 3D GPU deformer displacement (mm). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|GarmentFit")
+	float P95DeformerDisplacementMm = 0.0f;
+
+	/** Median anterior bust-apex clearance (mm) BEFORE vs AFTER GPU deformer. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|GarmentFit")
+	float BustApexPreDeformerGapMm = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|GarmentFit")
+	float BustApexPostDeformerGapMm = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|GarmentFit")
+	int32 PreDeformerPokeVertexCount = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|GarmentFit")
+	int32 PostDeformerPokeVertexCount = 0;
+
+	/** Peak normal angular rotation (deg) introduced by the GPU deformer. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|GarmentFit")
+	float MaxDeformerNormalFlipDeg = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|GarmentFit")
+	int32 DeformerInvertedNormalCount = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|GarmentFit")
+	FString DiagnosticStripPngPath;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|GarmentFit")
+	FString SummaryLog;
+};
+
+USTRUCT(BlueprintType)
+struct AGENTDATAOPTICSEDITOR_API FADOClothTemporalJitterReport
+{
+	GENERATED_BODY()
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothJitter")
+	bool bPassed = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothJitter")
+	bool bUsedHardwareRhi = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothJitter")
+	bool bSteppedLiveClothSimulation = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothJitter")
+	bool bReadPostDeformerGpuVram = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothJitter")
+	FString BodyTargetName;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothJitter")
+	FString GarmentTargetName;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothJitter")
+	FString AnimationName;
+
+	/** Primary failure code (JITTER_INVALID_INPUT, JITTER_UNREADABLE_GEOMETRY, CLOTH_GPU_DEFORMER_TEMPORAL_JITTER, CLOTH_CPU_SOLVER_TEMPORAL_JITTER, CLOTH_SHADING_NORMAL_FLICKER_JITTER, CLOTH_JITTER_DISABLED, or NONE). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothJitter")
+	FString FailureCode = TEXT("NONE");
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothJitter")
+	TArray<FString> FailureCodes;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothJitter")
+	int32 EvaluatedFrameCount = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothJitter")
+	int32 AuditedVertexCount = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothJitter")
+	int32 BustRoiVertexCount = 0;
+
+	/** Global torso-local 2nd-difference temporal jitter metrics across all garment vertices (mm). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothJitter")
+	float GlobalRmsJitterMm = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothJitter")
+	float GlobalP95JitterMm = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothJitter")
+	float GlobalPeakSnapMm = 0.0f;
+
+	/** Anterior bust/chest ROI 2nd-difference temporal jitter metrics (mm) & sign-reversal chatter rate (0..1). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothJitter")
+	float BustRmsJitterMm = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothJitter")
+	float BustP95JitterMm = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothJitter")
+	float BustPeakSnapMm = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothJitter")
+	float BustSignFlipChatterRate = 0.0f;
+
+	/** CPU pre-deformer vs GPU post-deformer bust jitter attribution (mm). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothJitter")
+	float PreDeformerBustRmsJitterMm = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothJitter")
+	float PreDeformerBustPeakSnapMm = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothJitter")
+	float PostDeformerBustRmsJitterMm = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothJitter")
+	float PostDeformerBustPeakSnapMm = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothJitter")
+	float GpuDeformerAddedJitterMm = 0.0f;
+
+	/** Attribution label: None, GpuDeformer, CpuClothSolver, BothCpuAndGpu, or ShadingNormals. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothJitter")
+	FString PrimaryJitterSource = TEXT("None");
+
+	/** Frame-to-frame shading normal angular jitter in the bust/chest ROI (deg). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothJitter")
+	float BustNormalFlickerP95Deg = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothJitter")
+	float PeakNormalFlickerDeg = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothJitter")
+	FString WorstJitterRegion = TEXT("None");
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothJitter")
+	TArray<float> FrameBustSnapTraceMm;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothJitter")
+	TArray<float> FramePreDeformerBustSnapTraceMm;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothJitter")
+	FString DiagnosticStripPngPath;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothJitter")
+	FString SummaryJson;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothJitter")
 	FString SummaryLog;
 };

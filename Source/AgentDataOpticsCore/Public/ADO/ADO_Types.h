@@ -254,6 +254,7 @@ namespace ADO_NS
 		FString GarmentComponentName;
 		FString AppliedGarmentStyle = TEXT("custom");
 		int32 SupportSurfaceComponentCount = 1;
+		bool bAutoIncludedCompanionFace = false;
 		bool bUsedHardwareRhi = false;
 		bool bPassed = false;
 		bool bDetectedFloatingGarment = false;
@@ -271,12 +272,37 @@ namespace ADO_NS
 		int32 SubTriangleChordPokeCount = 0;
 		float WorstChordPokeMm = 0.0f;
 		float BustConvexCrestGapP90Mm = 0.0f;
+		float BustApexCapGapP50Mm = 0.0f;
+		float BustApexCapGapP90Mm = 0.0f;
 		float UpperBustSlopeShelfDeg = 0.0f;
 		int32 UnderbustFoldedFlapCount = 0;
+		int32 WaistFoldedFlapCount = 0;
 		float HipTrochanterGapP90Mm = 0.0f;
 		bool bDetectedFlatMorphPhantomCup = false;
 		TArray<FGarmentZoneFitMetric> ZoneMetrics;
 		FString CutawayStripPngPath;
+		FString SummaryLog;
+	};
+
+	struct FGarmentDeformerAblationReport
+	{
+		FString BodyComponentName;
+		FString GarmentComponentName;
+		bool bUsedHardwareRhi = false;
+		bool bDetectedActiveGpuDeformer = false;
+		bool bPassed = false;
+		FString FailureCode = TEXT("NONE");
+		int32 ComparedVertexCount = 0;
+		int32 DeformedVertexCount = 0;
+		float MaxDeformerDisplacementMm = 0.0f;
+		float P95DeformerDisplacementMm = 0.0f;
+		float BustApexPreDeformerGapMm = 0.0f;
+		float BustApexPostDeformerGapMm = 0.0f;
+		int32 PreDeformerPokeVertexCount = 0;
+		int32 PostDeformerPokeVertexCount = 0;
+		float MaxDeformerNormalFlipDeg = 0.0f;
+		int32 DeformerInvertedNormalCount = 0;
+		FString DiagnosticStripPngPath;
 		FString SummaryLog;
 	};
 

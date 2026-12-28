@@ -50,6 +50,15 @@ namespace ADO_NS
 
 		/** Max allowed radial 90th-percentile gap (mm) between an optional cinch belt and the underlying garment before flagging CINCH_FLOATING_BAND (default 18.0 mm). */
 		float MaxAllowedCinchHorizonGapP90Mm = 18.0f;
+
+		/** Max allowed anterior waist/abdomen outward pouch bulge (mm) ahead of the bust-to-pelvis plumb chord before flagging WAIST_POUCH_BUCKLE_OVERHANG when paired with a sharp lower fold lip (default 16.0 mm; <= 0 disables). */
+		float MaxAllowedWaistPouchBulgeMm = 16.0f;
+
+		/** Max allowed backward/inward lower fold-lip angle (deg) beneath a protruding waist pouch before flagging WAIST_POUCH_BUCKLE_OVERHANG (default 38.0 deg; <= 0 disables). */
+		float MaxAllowedWaistPouchLipDeg = 38.0f;
+
+		/** Minimum expected ribcage-relative local bust-mound anterior relief travel (mm) during walk-cycle breast sway (>= 6 mm excursion) on unbelted woven garments so dead/frozen mid-air bust pockets flag BODICE_DEAD_FROZEN_SWAY_POCKET (default 1.2 mm; <= 0 disables). */
+		float MinExpectedLocalBustSwayReliefMm = 1.2f;
 	};
 
 	struct FDrapeAndLayeringReport
@@ -61,7 +70,7 @@ namespace ADO_NS
 		FString GarmentComponentName;
 		FString CinchBeltComponentName;
 
-		/** Primary failure code (or NONE): DRAPE_INVALID_INPUT, DRAPE_COMPONENT_DESTROYED, GARMENT_BODY_POKE_THROUGH, CINCH_INNER_POKE_THROUGH, CINCH_FLOATING_BAND, SKIRT_INTER_THIGH_SUCTION, WOVEN_BUST_VACUUM_CLEFT, STERNUM_BRIDGE_OUTWARD_BOW, UNBELTED_IMF_SHRINK_WRAP, BODICE_LATERAL_SWAY_GLUE. */
+		/** Primary failure code (or NONE): DRAPE_INVALID_INPUT, DRAPE_COMPONENT_DESTROYED, GARMENT_BODY_POKE_THROUGH, CINCH_INNER_POKE_THROUGH, CINCH_FLOATING_BAND, SKIRT_INTER_THIGH_SUCTION, WOVEN_BUST_VACUUM_CLEFT, STERNUM_BRIDGE_OUTWARD_BOW, UNBELTED_IMF_SHRINK_WRAP, WAIST_POUCH_BUCKLE_OVERHANG, BODICE_LATERAL_SWAY_GLUE, BODICE_DEAD_FROZEN_SWAY_POCKET. */
 		FString FailureCode = TEXT("NONE");
 		TArray<FString> FailureCodes;
 
@@ -91,6 +100,21 @@ namespace ADO_NS
 
 		/** Ratio BodiceLateralDragMm / BreastLateralSwayExcursionMm (0 = free tangential slip / Medieval Sway; > 0.45 = bodice glued to lateral breast sway). */
 		float BodiceLateralDragRatio = 0.0f;
+
+		/** Peak-to-peak ribcage-relative local anterior/surface relief travel (mm) on cloth directly over the moving left/right breast domes during the walk sweep (catches frozen mid-air pockets when ~0 despite large breast sway). */
+		float LocalBustMoundReliefExcursionMm = 0.0f;
+
+		/** Ratio LocalBustMoundReliefExcursionMm / BreastLateralSwayExcursionMm. */
+		float LocalBustMoundReliefRatio = 0.0f;
+
+		/** Peak outward anterior waist/abdomen pouch bulge (mm) beyond the underbust-to-pelvis chord across standing or walking stride phases. */
+		float WaistPouchOutwardBulgeMm = 0.0f;
+
+		/** Peak sharp inward/backward bottom fold-lip angle (deg) immediately beneath a protruding anterior waist pouch. */
+		float WaistPouchBottomLipDeg = 0.0f;
+
+		/** Count of anterior waist/abdomen backward-folded pouch-lip triangles (filtered against double-wall inner linings). */
+		int32 WaistPouchFoldTriCount = 0;
 
 		/** 90th-percentile radial gap (mm) between an optional cinch belt's inner waist hoop and the underlying garment along the cinch horizon. */
 		float CinchHorizonGapP90Mm = 0.0f;

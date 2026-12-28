@@ -6,20 +6,24 @@
 
 #if ADO_WITH_CLOTH_SOLVER_OPTICS
 
+#include "ADO/ADO_OpticsShared.h"
 #include "ADO/ADO_PngStrip.h"
 #include "ADO/ADO_RhiGuards.h"
 
 #include "Animation/AnimAttributes.h"
 #include "Animation/AnimComposite.h"
 #include "Animation/AnimCurveTypes.h"
+#include "Animation/AnimInstance.h"
 #include "Animation/AnimationPoseData.h"
 #include "Animation/AnimSequence.h"
 #include "Animation/AnimSequenceBase.h"
+#include "Animation/AnimSingleNodeInstance.h"
 #include "Animation/AnimStreamable.h"
 #include "Animation/AttributesRuntime.h"
 #include "Animation/Skeleton.h"
 #include "BoneContainer.h"
 #include "BonePose.h"
+#include "ClothCollisionSource.h"
 #include "ClothLODData.h"
 #include "ClothPhysicalMeshData.h"
 #include "ClothTetherData.h"
@@ -31,14 +35,19 @@
 #include "Dom/JsonObject.h"
 #include "Engine/SkeletalMesh.h"
 #include "Engine/SkinnedAsset.h"
+#include "Engine/World.h"
 #include "HAL/FileManager.h"
 #include "Misc/App.h"
 #include "Misc/MemStack.h"
 #include "Misc/Paths.h"
+#include "Misc/ScopeExit.h"
+#include "PhysicsEngine/PhysicsAsset.h"
+#include "PhysicsEngine/SkeletalBodySetup.h"
 #include "PointWeightMap.h"
 #include "ReferenceSkeleton.h"
 #include "Rendering/SkeletalMeshLODRenderData.h"
 #include "Rendering/SkeletalMeshRenderData.h"
+#include "RenderingThread.h"
 #include "RHI.h"
 #include "Serialization/JsonSerializer.h"
 #include "Serialization/JsonWriter.h"
@@ -1105,9 +1114,14 @@ namespace ADO_NS
 			}
 		}
 
-		// Read live FClothSimulData if available on ClothComp ONLY when no explicit OptionalAnimationAsset override
-		// was requested (UE 5.9 ChaosClothingSimulation.cpp:787-821: Data.Positions are in ReferenceBoneSpace;
-		// Data.ComponentRelativeTransform transforms into Component Space!).
+		// Hold weak pointers across animated live-cloth stepping and optional GPU captures so no raw UObject* can dangle!
+		TWeakObjectPtr<USkeletalMeshComponent> WeakClothComp(ClothComp);
+		TWeakObjectPtr<UObject> WeakBodyObj(OptionalUnderlyingBodyComponent);
+
+		// Read live FClothSimulData if available on ClothComp.
+		// When OptionalAnimationAsset is supplied on a live registered ClothComp and Config.bStepLiveClothForAnimation
+		// is true, smoothly scrub & tick Chaos Cloth to SampleT (restoring animation & cloth cleanly via ON_SCOPE_EXIT)
+		// so animated cloth audits inspect LIVE simulated cloth (LiveSim=1) instead of rigid un-simulated LBS stretching!
 		TMap<int32, FClothSimulData> LiveSimDataCopy;
 		if (ClothComp && !bHasExplicitAnimPose)
 		{
@@ -1119,6 +1133,269 @@ namespace ADO_NS
 					LiveSimDataCopy.Add(KV.Key, KV.Value);
 				}
 			}
+		}
+		else if (ClothComp && bHasExplicitAnimPose && Config.bStepLiveClothForAnimation &&
+			CommonAssets.Num() > 0 && ClothComp->IsRegistered() && IsValid(ClothComp->GetWorld()) &&
+			!ClothComp->bDisableClothSimulation && IsValid(OptionalAnimationAsset))
+		{
+			USkeletalMeshComponent* AnimDriver = Cast<USkeletalMeshComponent>(OptionalUnderlyingBodyComponent);
+			if (!IsValid(AnimDriver))
+			{
+				AnimDriver = Cast<USkeletalMeshComponent>(ClothComp->LeaderPoseComponent.Get());
+			}
+			if (!IsValid(AnimDriver))
+			{
+				AnimDriver = ClothComp;
+			}
+			const bool bScrubClothDirect = (ClothComp != AnimDriver && !ClothComp->LeaderPoseComponent.IsValid() &&
+				!(ClothComp->GetAnimationMode() == EAnimationMode::AnimationBlueprint && ClothComp->GetAnimInstance() != nullptr));
+
+			const EAnimationMode::Type PrevDriverMode = AnimDriver->GetAnimationMode();
+			const FSingleAnimationPlayData PrevDriverData = AnimDriver->AnimationData;
+			UAnimSingleNodeInstance* PrevDriverSNI = (PrevDriverMode == EAnimationMode::AnimationSingleNode) ? AnimDriver->GetSingleNodeInstance() : nullptr;
+			const bool bHadDriverSNI = (PrevDriverSNI != nullptr);
+			TWeakObjectPtr<UAnimationAsset> PrevDriverAnim = PrevDriverSNI ? PrevDriverSNI->GetCurrentAsset() : PrevDriverData.AnimToPlay.Get();
+			const float PrevDriverTime = PrevDriverSNI ? PrevDriverSNI->GetCurrentTime() : PrevDriverData.SavedPosition;
+			const bool bPrevDriverPlaying = PrevDriverSNI ? PrevDriverSNI->IsPlaying() : PrevDriverData.bSavedPlaying;
+			const bool bPrevDriverLooping = PrevDriverSNI ? PrevDriverSNI->IsLooping() : PrevDriverData.bSavedLooping;
+			const float PrevDriverRate = PrevDriverSNI ? PrevDriverSNI->GetPlayRate() : PrevDriverData.SavedPlayRate;
+
+			const EAnimationMode::Type PrevClothMode = ClothComp->GetAnimationMode();
+			const FSingleAnimationPlayData PrevClothData = ClothComp->AnimationData;
+			UAnimSingleNodeInstance* PrevClothSNI = (PrevClothMode == EAnimationMode::AnimationSingleNode) ? ClothComp->GetSingleNodeInstance() : nullptr;
+			const bool bHadClothSNI = (PrevClothSNI != nullptr);
+			TWeakObjectPtr<UAnimationAsset> PrevClothAnim = PrevClothSNI ? PrevClothSNI->GetCurrentAsset() : PrevClothData.AnimToPlay.Get();
+			const float PrevClothTime = PrevClothSNI ? PrevClothSNI->GetCurrentTime() : PrevClothData.SavedPosition;
+			const bool bPrevClothPlaying = PrevClothSNI ? PrevClothSNI->IsPlaying() : PrevClothData.bSavedPlaying;
+			const bool bPrevClothLooping = PrevClothSNI ? PrevClothSNI->IsLooping() : PrevClothData.bSavedLooping;
+			const float PrevClothRate = PrevClothSNI ? PrevClothSNI->GetPlayRate() : PrevClothData.SavedPlayRate;
+
+			FSkeletalAuditGuardOptions DriverGuardOpts;
+			DriverGuardOpts.bEnableEditorAnimation = true;
+			DriverGuardOpts.bEnableEditorCloth = (AnimDriver == ClothComp);
+			DriverGuardOpts.bForceEnableAnimation = true;
+			DriverGuardOpts.bCreateTempClothActorsIfNeeded = (AnimDriver == ClothComp);
+			DriverGuardOpts.bRecreateClothOnRestore = (AnimDriver == ClothComp);
+			FScopedSkeletalAuditGuard DriverGuard(AnimDriver, DriverGuardOpts);
+
+			FSkeletalAuditGuardOptions ClothGuardOpts;
+			ClothGuardOpts.bEnableEditorAnimation = true;
+			ClothGuardOpts.bEnableEditorCloth = true;
+			ClothGuardOpts.bForceEnableAnimation = bScrubClothDirect || ClothComp->GetAnimInstance() != nullptr || ClothComp->GetPostProcessInstance() != nullptr;
+			ClothGuardOpts.bCreateTempClothActorsIfNeeded = true;
+			ClothGuardOpts.bRecreateClothOnRestore = true;
+			FScopedSkeletalAuditGuard ClothGuard;
+			if (ClothComp != AnimDriver)
+			{
+				ClothGuard.Attach(ClothComp, ClothGuardOpts);
+			}
+
+			UPhysicsAsset* TempAddedPA = nullptr;
+			if (ClothComp != AnimDriver && ClothComp->GetClothCollisionSources().Num() == 0 && IsValid(AnimDriver->GetPhysicsAsset()))
+			{
+				TempAddedPA = AnimDriver->GetPhysicsAsset();
+				ClothComp->AddClothCollisionSource(AnimDriver, TempAddedPA);
+				ClothComp->UpdateClothTransform();
+			}
+
+			FScopedIntCVarOverrides ScopedClothSync(/*bInFlushBeforeAndAfter=*/false);
+			ScopedClothSync.OverrideInt(TEXT("p.ChaosCloth.UseTimeStepSmoothing"), 0);
+			ScopedClothSync.OverrideInt(TEXT("p.ClothPhysics.WaitForParallelClothTask"), 0);
+
+			TWeakObjectPtr<USkeletalMeshComponent> WeakDriver(AnimDriver);
+			TWeakObjectPtr<USkeletalMeshComponent> WeakCloth(ClothComp);
+			TWeakObjectPtr<UPhysicsAsset> WeakTempPA(TempAddedPA);
+			TWeakObjectPtr<UWorld> WeakWorld(ClothComp->GetWorld());
+
+			ON_SCOPE_EXIT
+			{
+				if (USkeletalMeshComponent* C = WeakCloth.Get(); IsValid(C))
+				{
+					C->WaitForExistingParallelClothSimulation_GameThread();
+					if (UPhysicsAsset* PA = WeakTempPA.Get(); IsValid(PA) && WeakDriver.IsValid())
+					{
+						C->RemoveClothCollisionSource(WeakDriver.Get(), PA);
+					}
+				}
+				auto RestoreAnimComp = [](USkeletalMeshComponent* C, EAnimationMode::Type Mode, const FSingleAnimationPlayData& Data,
+					bool bHadSNI, UAnimationAsset* Asset, float Time, bool bPlay, bool bLoop, float Rate)
+				{
+					if (!IsValid(C)) return;
+					if (Mode == EAnimationMode::AnimationSingleNode)
+					{
+						C->SetAnimationMode(EAnimationMode::AnimationSingleNode);
+						C->AnimationData = Data;
+						C->SetAnimation(bHadSNI ? Asset : Data.AnimToPlay.Get());
+						C->SetPlayRate(Rate);
+						C->SetPosition(Time, false);
+						if (bPlay) C->Play(bLoop);
+						else C->Stop();
+					}
+					else
+					{
+						C->AnimationData = Data;
+						C->SetAnimationMode(Mode);
+					}
+					C->TickAnimation(0.0f, false);
+					C->RefreshBoneTransforms(nullptr);
+					FinalizeBoneTransformsAndRefreshFollowers(C, /*bMarkRenderDirty=*/true);
+				};
+				RestoreAnimComp(WeakDriver.Get(), PrevDriverMode, PrevDriverData, bHadDriverSNI, PrevDriverAnim.Get(), PrevDriverTime, bPrevDriverPlaying, bPrevDriverLooping, PrevDriverRate);
+				if (bScrubClothDirect)
+				{
+					RestoreAnimComp(WeakCloth.Get(), PrevClothMode, PrevClothData, bHadClothSNI, PrevClothAnim.Get(), PrevClothTime, bPrevClothPlaying, bPrevClothLooping, PrevClothRate);
+				}
+				if (UWorld* W = WeakWorld.Get(); IsValid(W))
+				{
+					W->SendAllEndOfFrameUpdates();
+				}
+			};
+
+			auto InitScrub = [&](USkeletalMeshComponent* C)
+			{
+				if (!IsValid(C)) return;
+				C->SetAnimationMode(EAnimationMode::AnimationSingleNode);
+				if (C->GetSingleNodeInstance() == nullptr) C->InitAnim(true);
+				C->SetAnimation(OptionalAnimationAsset);
+				C->Stop();
+			};
+			InitScrub(AnimDriver);
+			if (bScrubClothDirect) InitScrub(ClothComp);
+
+			const float TargetSampleT = FMath::Max(OptionalAnimationAsset->GetPlayLength(), 0.0f) * 0.5f;
+			constexpr float StepDt = 1.0f / 60.0f;
+			const int32 WarmSteps = 15;
+			const int32 WalkSteps = FMath::Clamp(FMath::CeilToInt32(FMath::Max(TargetSampleT, StepDt) / StepDt), 1, 240);
+
+			auto StepOnce = [&](float TSec)
+			{
+				USkeletalMeshComponent* D = WeakDriver.Get();
+				if (!IsValid(D) || !WeakCloth.IsValid()) return;
+				D->SetPosition(TSec, false);
+				D->TickAnimation(StepDt, false);
+				if (!WeakDriver.IsValid()) return;
+				D->RefreshBoneTransforms(nullptr);
+				if (!WeakDriver.IsValid()) return;
+				D->RefreshFollowerComponents();
+				if (!WeakDriver.IsValid()) return;
+				D->UpdateComponentToWorld();
+				D->FinalizeBoneTransform();
+				if (!WeakDriver.IsValid()) return;
+				TickActorNonSkeletalHelperComponents(D->GetOwner(), StepDt);
+				D = WeakDriver.Get();
+				USkeletalMeshComponent* C = WeakCloth.Get();
+				if (!IsValid(C)) return;
+				if (C != D)
+				{
+					if (bScrubClothDirect)
+					{
+						C->SetPosition(TSec, false);
+						C->TickAnimation(StepDt, false);
+						if (!WeakCloth.IsValid()) return;
+						C->RefreshBoneTransforms(nullptr);
+						if (!WeakCloth.IsValid()) return;
+						C->UpdateComponentToWorld();
+						C->FinalizeBoneTransform();
+					}
+					else if (C->GetAnimInstance() != nullptr || C->GetPostProcessInstance() != nullptr)
+					{
+						C->TickAnimation(StepDt, false);
+						if (!WeakCloth.IsValid()) return;
+						C->RefreshBoneTransforms(nullptr);
+						if (!WeakCloth.IsValid()) return;
+						C->UpdateComponentToWorld();
+						C->FinalizeBoneTransform();
+					}
+				}
+				C = WeakCloth.Get();
+				if (IsValid(C) && C->GetClothingSimulationInteractor() != nullptr)
+				{
+					C->TickClothing(StepDt, C->ClothTickFunction);
+					if (WeakCloth.IsValid())
+					{
+						C->WaitForExistingParallelClothSimulation_GameThread();
+					}
+				}
+			};
+
+			for (int32 w = 0; w < WarmSteps; ++w) StepOnce(0.0f);
+			for (int32 s = 1; s <= WalkSteps; ++s)
+			{
+				const float Alpha = static_cast<float>(s) / static_cast<float>(WalkSteps);
+				StepOnce(TargetSampleT * Alpha);
+			}
+
+			if (USkeletalMeshComponent* C = WeakCloth.Get(); IsValid(C))
+			{
+				const TMap<int32, FClothSimulData>& SimMap = C->GetCurrentClothingData_AnyThread();
+				for (const auto& KV : SimMap)
+				{
+					if (KV.Value.Positions.Num() >= 3)
+					{
+						LiveSimDataCopy.Add(KV.Key, KV.Value);
+					}
+				}
+				if (LiveSimDataCopy.Num() > 0)
+				{
+					TArray<FTransform> LiveSteppedCS;
+					if (TryGetLivePoseCS(C, ClothMesh, RefCS, LiveSteppedCS))
+					{
+						EvalPoseCS = MoveTemp(LiveSteppedCS);
+					}
+					// Re-supplement unposed lower-limb bones from AnimDriver in ClothComp CS (for CopyPoseFromMesh / upper-body cloth rigs)
+					if (USkeletalMeshComponent* D = WeakDriver.Get(); IsValid(D) && D != C && D->GetSkeletalMeshAsset())
+					{
+						const USkeletalMesh* DrvMesh = D->GetSkeletalMeshAsset();
+						const FReferenceSkeleton& DrvRef = DrvMesh->GetRefSkeleton();
+						TArray<FTransform> DrvRefCS;
+						DrvRefCS.SetNum(DrvRef.GetNum());
+						const TArray<FTransform>& DrvRefLocal = DrvRef.GetRefBonePose();
+						for (int32 bb = 0; bb < DrvRef.GetNum(); ++bb)
+						{
+							const int32 BP = DrvRef.GetParentIndex(bb);
+							DrvRefCS[bb] = (BP != INDEX_NONE && BP < bb && DrvRefLocal.IsValidIndex(bb))
+								? (DrvRefLocal[bb] * DrvRefCS[BP])
+								: (DrvRefLocal.IsValidIndex(bb) ? DrvRefLocal[bb] : FTransform::Identity);
+							DrvRefCS[bb].NormalizeRotation();
+						}
+						TArray<FTransform> DrvLiveCS;
+						if (TryGetLivePoseCS(D, DrvMesh, DrvRefCS, DrvLiveCS))
+						{
+							const FTransform DrvToClothCS = D->GetComponentTransform().GetRelativeTransform(C->GetComponentTransform());
+							if (!DrvToClothCS.ContainsNaN())
+							{
+								for (int32 cb = 0; cb < NumBones; ++cb)
+								{
+									const int32 DB = DrvRef.FindBoneIndex(RefSkel.GetBoneName(cb));
+									if (DrvLiveCS.IsValidIndex(DB) && !DrvLiveCS[DB].ContainsNaN() &&
+										FVector::DistSquared(EvalPoseCS[cb].GetLocation(), RefCS[cb].GetLocation()) < 0.04)
+									{
+										FTransform MappedTM = DrvLiveCS[DB] * DrvToClothCS;
+										MappedTM.NormalizeRotation();
+										if (!MappedTM.ContainsNaN()) EvalPoseCS[cb] = MappedTM;
+									}
+								}
+							}
+						}
+					}
+					// Refresh RefToEvalMats from the live stepped pose so rest-vs-live matrices stay exact
+					for (int32 b = 0; b < NumBones; ++b)
+					{
+						const FMatrix RefMat = RefCS[b].ToMatrixWithScale();
+						const double RefDet = RefMat.Determinant();
+						if (FMath::IsFinite(RefDet) && FMath::Abs(RefDet) > 1.0e-12)
+						{
+							const FMatrix SkinM = RefMat.Inverse() * EvalPoseCS[b].ToMatrixWithScale();
+							if (!SkinM.ContainsNaN())
+							{
+								RefToEvalMats[b] = FMatrix44f(SkinM);
+							}
+						}
+					}
+				}
+			}
+			ClothComp = WeakClothComp.Get();
+			OptionalUnderlyingBodyComponent = WeakBodyObj.Get();
 		}
 
 		if (CommonAssets.Num() == 0 && LiveSimDataCopy.Num() == 0)
@@ -1831,23 +2108,23 @@ namespace ADO_NS
 		Report.bReadLiveClothSimData = bConsumedAnyLiveSim;
 
 		// 1D. Hidden-Component Active Cloth Simulation Leak + Raw Unclamped FMeshToMeshVertData (ClothMappingDataLODs) Integrity Audit
-		if (ClothComp != nullptr)
+		if (USkeletalMeshComponent* LiveClothComp = WeakClothComp.Get(); IsValid(LiveClothComp))
 		{
-			const AActor* ClothOwner = ClothComp->GetOwner();
+			const AActor* ClothOwner = LiveClothComp->GetOwner();
 			// Check runtime/scene visibility only (exclude temporary Editor viewport 'H' IsHiddenEd() toggles during level inspection).
 			const bool bOwnerHidden = (ClothOwner != nullptr) && ClothOwner->IsHidden();
-			const bool bCompHidden = !ClothComp->IsVisible() || ClothComp->bHiddenInGame || bOwnerHidden;
-			const bool bClothUnsuspended = !ClothComp->bDisableClothSimulation && !ClothComp->IsClothingSimulationSuspended();
-			const bool bTicksWhileHidden = (ClothComp->VisibilityBasedAnimTickOption == EVisibilityBasedAnimTickOption::AlwaysTickPoseAndRefreshBones);
+			const bool bCompHidden = !LiveClothComp->IsVisible() || LiveClothComp->bHiddenInGame || bOwnerHidden;
+			const bool bClothUnsuspended = !LiveClothComp->bDisableClothSimulation && !LiveClothComp->IsClothingSimulationSuspended();
+			const bool bTicksWhileHidden = (LiveClothComp->VisibilityBasedAnimTickOption == EVisibilityBasedAnimTickOption::AlwaysTickPoseAndRefreshBones);
 			if (bCompHidden && bClothUnsuspended && bTicksWhileHidden && Report.DynamicVertexCount > 0)
 			{
 				Report.bHiddenComponentSimulatingLeak = true;
 				FClothSolverOffender Off;
-				Off.AssetOrSectionName = ClothComp->GetName();
+				Off.AssetOrSectionName = LiveClothComp->GetName();
 				Off.IssueType = TEXT("HIDDEN_CLOTH_SIM_LEAK");
 				Off.SeverityValue = static_cast<float>(Report.DynamicVertexCount);
 				Off.Detail = FString::Printf(TEXT("Hidden component %s keeps Chaos Cloth active (bDisableClothSimulation=false, AlwaysTickPoseAndRefreshBones) across %d dynamic particles."),
-					*ClothComp->GetName(), Report.DynamicVertexCount);
+					*LiveClothComp->GetName(), Report.DynamicVertexCount);
 				Offenders.Add(MoveTemp(Off));
 			}
 		}
@@ -2548,10 +2825,6 @@ namespace ADO_NS
 		{
 			Report.DoubleWallPinDesyncRatio = static_cast<float>(Report.DoubleWallPinDesyncCount) / static_cast<float>(Report.PairedDoubleWallVertCount);
 		}
-
-		// Hold weak pointers to both ClothComp and OptionalUnderlyingBodyComponent across GPU PrepareFrameForComponents()
-		TWeakObjectPtr<USkeletalMeshComponent> WeakClothComp(ClothComp);
-		TWeakObjectPtr<UObject> WeakBodyObj(OptionalUnderlyingBodyComponent);
 
 		// Optional Live GPU VRAM readback fallback on ClothComp ONLY when no compiled sim mesh exists
 		// (when bHasValidSimMesh is true, EvalPos/EvalIdx use CombinedLivePos/CombinedIndices directly so
@@ -4017,6 +4290,244 @@ namespace ADO_NS
 		{
 			Report.FailureCodes.AddUnique(TEXT("CLOTH_SUBCLOTH_SLIP_GLUED"));
 		}
+		// 5b. UE 5.9 AddClothCollisionSource External-Collider Zero-Substep-Interpolation & Runtime Skin-Overshoot Audit
+		if (USkeletalMeshComponent* ExtClothComp = WeakClothComp.Get(); IsValid(ExtClothComp))
+		{
+			const TArray<FClothCollisionSource>& ExtSources = ExtClothComp->GetClothCollisionSources();
+			FActualGpuMeshReadbackData BodySkinForExtAudit;
+			bool bHasBodySkinForExtAudit = false;
+			TMap<FIntVector, TArray<int32, TInlineAllocator<8>>> ExtSkinGrid;
+			constexpr double ExtSkinCellCm = 3.0;
+			if (UPrimitiveComponent* BodyPrimForExt = Cast<UPrimitiveComponent>(WeakBodyObj.Get()); IsValid(BodyPrimForExt))
+			{
+				bHasBodySkinForExtAudit = ExtractActualWorldGeometryForPrimitive(BodyPrimForExt, BodySkinForExtAudit) &&
+					BodySkinForExtAudit.WorldPositions.Num() >= 16;
+				if (bHasBodySkinForExtAudit)
+				{
+					for (int32 sv = 0; sv < BodySkinForExtAudit.WorldPositions.Num(); ++sv)
+					{
+						if (BodySkinForExtAudit.ValidSectionVertexMask.IsValidIndex(sv) && !BodySkinForExtAudit.ValidSectionVertexMask[sv]) continue;
+						const FVector& SP = BodySkinForExtAudit.WorldPositions[sv];
+						if (SP.ContainsNaN()) continue;
+						ExtSkinGrid.FindOrAdd(FIntVector(
+							FMath::FloorToInt(SP.X / ExtSkinCellCm),
+							FMath::FloorToInt(SP.Y / ExtSkinCellCm),
+							FMath::FloorToInt(SP.Z / ExtSkinCellCm))).Add(sv);
+					}
+				}
+			}
+			for (const FClothCollisionSource& Src : ExtSources)
+			{
+				USkeletalMeshComponent* SrcSkel = Src.SourceComponent.Get();
+				UPhysicsAsset* SrcPA = Src.SourcePhysicsAsset.Get();
+				if (!IsValid(SrcSkel) || !IsValid(SrcPA)) continue;
+				++Report.ExternalCollisionSourceCount;
+				for (const TObjectPtr<USkeletalBodySetup>& BodySetupPtr : SrcPA->SkeletalBodySetups)
+				{
+					const USkeletalBodySetup* BS = BodySetupPtr.Get();
+					if (!IsValid(BS)) continue;
+					const int32 NumSpheres = BS->AggGeom.SphereElems.Num();
+					const int32 NumSphyls = BS->AggGeom.SphylElems.Num();
+					const int32 NumTapered = BS->AggGeom.TaperedCapsuleElems.Num();
+					const int32 PrimCount = NumSpheres + NumSphyls + NumTapered;
+					if (PrimCount == 0) continue;
+					Report.ExternalCollisionPrimitiveCount += PrimCount;
+
+					const FString BoneLow = BS->BoneName.ToString().ToLower();
+					const bool bIsDynamicMovingBone =
+						!BoneLow.Equals(TEXT("root")) &&
+						!BoneLow.Contains(TEXT("armor")) &&
+						(BoneLow.Contains(TEXT("thigh")) || BoneLow.Contains(TEXT("calf")) || BoneLow.Contains(TEXT("foot")) ||
+						 BoneLow.Contains(TEXT("knee")) || BoneLow.Contains(TEXT("shin")) || BoneLow.Contains(TEXT("upleg")) ||
+						 BoneLow.Contains(TEXT("leg")) || BoneLow.Contains(TEXT("hips")) || BoneLow.Contains(TEXT("breast")) ||
+						 BoneLow.Contains(TEXT("pp_")) || BoneLow.Contains(TEXT("pectoral")) || BoneLow.Contains(TEXT("clavicle")) ||
+						 BoneLow.Contains(TEXT("shoulder")) || BoneLow.Contains(TEXT("chest")) || BoneLow.Contains(TEXT("spine")) ||
+						 BoneLow.Contains(TEXT("pelvis")) || BoneLow.Contains(TEXT("arm")) || BoneLow.Contains(TEXT("hand")));
+					if (bIsDynamicMovingBone)
+					{
+						Report.ExternalDynamicBoneCollisionCount += PrimCount;
+					}
+
+					const int32 BoneIdx = SrcSkel->GetBoneIndex(BS->BoneName);
+					FTransform BoneWorldXf;
+					if (bHasBodySkinForExtAudit && BoneIdx != INDEX_NONE &&
+						TryGetValidBoneWorldTransform(SrcSkel, BoneIdx, BoneWorldXf, /*bAllowRefPoseFallback=*/true))
+					{
+						const double UniformScale = FMath::Max(static_cast<double>(BoneWorldXf.GetScale3D().GetAbsMax()), 1.0e-3);
+						auto EvalExternalSurfacePt = [&](const FVector& SurfPtW, const FVector& OutDirRaw)
+						{
+							const FVector OutDir = OutDirRaw.GetSafeNormal();
+							if (OutDir.IsNearlyZero() || SurfPtW.ContainsNaN()) return;
+							const FIntVector C(
+								FMath::FloorToInt(SurfPtW.X / ExtSkinCellCm),
+								FMath::FloorToInt(SurfPtW.Y / ExtSkinCellCm),
+								FMath::FloorToInt(SurfPtW.Z / ExtSkinCellCm));
+							double BestDistSq = 1.0e18;
+							FVector NearestSkin = SurfPtW;
+							for (int32 rRad = 1; rRad <= 4 && BestDistSq > 1.0e16; rRad *= 2)
+							{
+								for (int32 dz = -rRad; dz <= rRad; ++dz)
+									for (int32 dy = -rRad; dy <= rRad; ++dy)
+										for (int32 dx = -rRad; dx <= rRad; ++dx)
+											if (const auto* Bkt = ExtSkinGrid.Find(C + FIntVector(dx, dy, dz)))
+												for (int32 sv : *Bkt)
+												{
+													const FVector& SP = BodySkinForExtAudit.WorldPositions[sv];
+													const double D2 = FVector::DistSquared(SurfPtW, SP);
+													if (D2 < BestDistSq) { BestDistSq = D2; NearestSkin = SP; }
+												}
+							}
+							if (BestDistSq < 1.0e16)
+							{
+								const double SignedOvershootCm = FVector::DotProduct(SurfPtW - NearestSkin, OutDir);
+								const float OvershootMm = static_cast<float>(SignedOvershootCm * 10.0);
+								if (OvershootMm > Report.WorstExternalColliderSkinOvershootMm)
+								{
+									Report.WorstExternalColliderSkinOvershootMm = OvershootMm;
+									Report.WorstExternalColliderBoneName = BS->BoneName.ToString();
+								}
+							}
+						};
+
+						static const FVector SphereDirs[6] = {
+							FVector(1,0,0), FVector(-1,0,0), FVector(0,1,0), FVector(0,-1,0), FVector(0,0,1), FVector(0,0,-1)
+						};
+						for (const FKSphereElem& Sph : BS->AggGeom.SphereElems)
+						{
+							const FVector CW = BoneWorldXf.TransformPosition(Sph.Center);
+							const double R = static_cast<double>(Sph.Radius) * UniformScale;
+							for (const FVector& D : SphereDirs) EvalExternalSurfacePt(CW + D * R, D);
+						}
+						for (const FKSphylElem& Cap : BS->AggGeom.SphylElems)
+						{
+							const FTransform CapW = Cap.GetTransform() * BoneWorldXf;
+							const FVector CW = CapW.GetLocation();
+							const FVector AxisW = CapW.GetUnitAxis(EAxis::Z).GetSafeNormal();
+							const FVector RadA = CapW.GetUnitAxis(EAxis::X).GetSafeNormal();
+							const FVector RadB = CapW.GetUnitAxis(EAxis::Y).GetSafeNormal();
+							const double R = static_cast<double>(Cap.Radius) * UniformScale;
+							const double HalfL = static_cast<double>(Cap.Length) * 0.5 * UniformScale;
+							const FVector RadialDirs[4] = { RadA, -RadA, RadB, -RadB };
+							for (const double S : { -1.0, 0.0, 1.0 })
+							{
+								const FVector RingC = CW + AxisW * (S * HalfL);
+								for (const FVector& D : RadialDirs) EvalExternalSurfacePt(RingC + D * R, D);
+							}
+							EvalExternalSurfacePt(CW + AxisW * (HalfL + R), AxisW);
+							EvalExternalSurfacePt(CW - AxisW * (HalfL + R), -AxisW);
+						}
+						for (const FKTaperedCapsuleElem& TCap : BS->AggGeom.TaperedCapsuleElems)
+						{
+							const FTransform CapW = TCap.GetTransform() * BoneWorldXf;
+							const FVector CW = CapW.GetLocation();
+							const FVector AxisW = CapW.GetUnitAxis(EAxis::Z).GetSafeNormal();
+							const FVector RadA = CapW.GetUnitAxis(EAxis::X).GetSafeNormal();
+							const FVector RadB = CapW.GetUnitAxis(EAxis::Y).GetSafeNormal();
+							const double R0 = static_cast<double>(TCap.Radius0) * UniformScale;
+							const double R1 = static_cast<double>(TCap.Radius1) * UniformScale;
+							const double HalfL = static_cast<double>(TCap.Length) * 0.5 * UniformScale;
+							const FVector RadialDirs[4] = { RadA, -RadA, RadB, -RadB };
+							for (const FVector& D : RadialDirs)
+							{
+								EvalExternalSurfacePt(CW + AxisW * HalfL + D * R0, D);
+								EvalExternalSurfacePt(CW + D * (0.5 * (R0 + R1)), D);
+								EvalExternalSurfacePt(CW - AxisW * HalfL + D * R1, D);
+							}
+							EvalExternalSurfacePt(CW + AxisW * (HalfL + R0), AxisW);
+							EvalExternalSurfacePt(CW - AxisW * (HalfL + R1), -AxisW);
+						}
+					}
+				}
+			}
+		}
+
+		// 5c. Low-FPS Fixed-Substeps Tunneling Risk Audit (UE 5.9 DynamicSubstepDeltaTime defaults to 0 -> fixed SubdivisionCount)
+		if (OptionalAnimationAsset != nullptr && IsValid(OptionalAnimationAsset))
+		{
+			const float PlayLen = OptionalAnimationAsset->GetPlayLength();
+			if (PlayLen > 0.05f && (CalfLIdx != INDEX_NONE || CalfRIdx != INDEX_NONE || ThighLIdx != INDEX_NONE || ThighRIdx != INDEX_NONE))
+			{
+				constexpr int32 SpeedSamples = 12;
+				const float SampleStepSec = PlayLen / static_cast<float>(SpeedSamples);
+				TArray<FTransform> PrevCS;
+				float PrevSampleT = 0.0f;
+				bool bHasPrev = false;
+				const int32 TrackedBones[4] = { ThighLIdx, ThighRIdx, CalfLIdx, CalfRIdx };
+				for (int32 si = 0; si <= SpeedSamples; ++si)
+				{
+					const float CurSampleT = FMath::Min(PlayLen, static_cast<float>(si) * SampleStepSec);
+					TArray<FTransform> CurCS;
+					if (!TryEvaluateAnimPoseCS(ClothMesh, OptionalAnimationAsset, CurSampleT, RefCS, CurCS))
+					{
+						continue;
+					}
+					const float ActualDt = CurSampleT - PrevSampleT;
+					if (bHasPrev && ActualDt > 1.0e-4f)
+					{
+						const FVector CurOrigin = (PelvisIdx != INDEX_NONE && CurCS.IsValidIndex(PelvisIdx)) ? CurCS[PelvisIdx].GetLocation() : FVector::ZeroVector;
+						const FVector PrevOrigin = (PelvisIdx != INDEX_NONE && PrevCS.IsValidIndex(PelvisIdx)) ? PrevCS[PelvisIdx].GetLocation() : FVector::ZeroVector;
+						for (const int32 BIdx : TrackedBones)
+						{
+							if (BIdx != INDEX_NONE && CurCS.IsValidIndex(BIdx) && PrevCS.IsValidIndex(BIdx))
+							{
+								const FVector CurRel = CurCS[BIdx].GetLocation() - CurOrigin;
+								const FVector PrevRel = PrevCS[BIdx].GetLocation() - PrevOrigin;
+								const float SpeedCmS = static_cast<float>(FVector::Distance(CurRel, PrevRel) / ActualDt);
+								if (FMath::IsFinite(SpeedCmS))
+								{
+									Report.PeakAnimatedLimbSpeedCmPerSec = FMath::Max(Report.PeakAnimatedLimbSpeedCmPerSec, SpeedCmS);
+								}
+							}
+						}
+					}
+					PrevCS = MoveTemp(CurCS);
+					PrevSampleT = CurSampleT;
+					bHasPrev = true;
+				}
+				const int32 EffSubdivs = (Report.ReflectedSolverSubdivisionCount > 0) ? Report.ReflectedSolverSubdivisionCount : 1;
+				const float TargetFps = FMath::Max(Config.LowFpsStressTargetFps, 10.0f);
+				Report.EstimatedLowFpsTravelPerSubstepCm = (Report.PeakAnimatedLimbSpeedCmPerSec / TargetFps) / static_cast<float>(EffSubdivs);
+			}
+		}
+
+		if (Config.bFlagDynamicExternalClothColliders && Report.ExternalDynamicBoneCollisionCount > 0)
+		{
+			Report.FailureCodes.AddUnique(TEXT("CLOTH_EXTERNAL_COLLIDER_NO_SUBSTEP_INTERP"));
+			FClothSolverOffender Off;
+			Off.AssetOrSectionName = Report.TargetName;
+			Off.IssueType = TEXT("EXTERNAL_COLLIDER_NO_SUBSTEP_INTERP");
+			Off.BoneName = Report.WorstExternalColliderBoneName.IsEmpty() ? TEXT("ExternalClothCollisionSource") : Report.WorstExternalColliderBoneName;
+			Off.SeverityValue = (Report.WorstExternalColliderSkinOvershootMm > 0.0f)
+				? Report.WorstExternalColliderSkinOvershootMm
+				: static_cast<float>(Report.ExternalDynamicBoneCollisionCount);
+			Off.Detail = FString::Printf(
+				TEXT("%d dynamic-bone primitives across %d AddClothCollisionSource(s) (UE 5.9 ExtractCollisions strips BoneIndex=INDEX_NONE -> zero substep interpolation & zero CCD; worst skin overshoot=%.1f mm on %s)."),
+				Report.ExternalDynamicBoneCollisionCount,
+				Report.ExternalCollisionSourceCount,
+				Report.WorstExternalColliderSkinOvershootMm,
+				*Off.BoneName);
+			Offenders.Add(Off);
+		}
+		if (Config.MaxAllowedLowFpsSubstepTravelCm > 0.0f &&
+			Report.ReflectedSolverSubdivisionCount > 0 &&
+			Report.PeakAnimatedLimbSpeedCmPerSec >= 40.0f &&
+			Report.EstimatedLowFpsTravelPerSubstepCm > Config.MaxAllowedLowFpsSubstepTravelCm)
+		{
+			Report.FailureCodes.AddUnique(TEXT("CLOTH_FIXED_SUBSTEPS_LOW_FPS_TUNNEL_RISK"));
+			FClothSolverOffender Off;
+			Off.AssetOrSectionName = Report.TargetName;
+			Off.IssueType = TEXT("FIXED_SUBSTEPS_LOW_FPS_TUNNEL_RISK");
+			Off.BoneName = TEXT("calf/thigh");
+			Off.SeverityValue = Report.EstimatedLowFpsTravelPerSubstepCm;
+			Off.Detail = FString::Printf(
+				TEXT("Peak limb speed %.1f cm/s with SubdivisionCount=%d yields %.2f cm/substep at %.0f FPS (> %.2f cm limit)."),
+				Report.PeakAnimatedLimbSpeedCmPerSec,
+				Report.ReflectedSolverSubdivisionCount,
+				Report.EstimatedLowFpsTravelPerSubstepCm,
+				Config.LowFpsStressTargetFps,
+				Config.MaxAllowedLowFpsSubstepTravelCm);
+			Offenders.Add(Off);
+		}
 		if (Report.bMeasuredInterThighSuction && Report.InterThighSuctionVertCount >= 3 && Report.WorstInterThighSuctionMm > Report.AllowedInterThighSuctionMm)
 		{
 			Report.FailureCodes.AddUnique(TEXT("CLOTH_STRIDE_INTER_THIGH_SUCTION"));
@@ -4163,6 +4674,13 @@ namespace ADO_NS
 		Root->SetNumberField(TEXT("allowedInterThighSuctionMm"), Report.AllowedInterThighSuctionMm);
 		Root->SetNumberField(TEXT("worstInterThighSuctionMm"), Report.WorstInterThighSuctionMm);
 		Root->SetNumberField(TEXT("interThighSuctionVertCount"), Report.InterThighSuctionVertCount);
+		Root->SetNumberField(TEXT("externalCollisionSourceCount"), Report.ExternalCollisionSourceCount);
+		Root->SetNumberField(TEXT("externalCollisionPrimitiveCount"), Report.ExternalCollisionPrimitiveCount);
+		Root->SetNumberField(TEXT("externalDynamicBoneCollisionCount"), Report.ExternalDynamicBoneCollisionCount);
+		Root->SetNumberField(TEXT("worstExternalColliderSkinOvershootMm"), Report.WorstExternalColliderSkinOvershootMm);
+		Root->SetStringField(TEXT("worstExternalColliderBoneName"), Report.WorstExternalColliderBoneName);
+		Root->SetNumberField(TEXT("peakAnimatedLimbSpeedCmPerSec"), Report.PeakAnimatedLimbSpeedCmPerSec);
+		Root->SetNumberField(TEXT("estimatedLowFpsTravelPerSubstepCm"), Report.EstimatedLowFpsTravelPerSubstepCm);
 
 		TArray<TSharedPtr<FJsonValue>> CodesArr;
 		for (const FString& C : Report.FailureCodes) CodesArr.Add(MakeShared<FJsonValueString>(C));
@@ -4185,7 +4703,7 @@ namespace ADO_NS
 		FJsonSerializer::Serialize(Root, Writer);
 
 		Report.SummaryLog = FString::Printf(
-			TEXT("[AgentDataOptics — ClothSolverOptics] %s (%s) | Target=%s Assets=%d SimV=%d(Kin=%d,Dyn=%d) LiveSim=%d | LimbTeth=%.1f%%(%d/%d,%s) Desync=%.1f%%(%d/%d) ZeroSlack=%d | Fold=%.1fdeg(%d) Slip=%.2f(meas=%d) Suction=%.1fmm/%0.1fmm(%dV)"),
+			TEXT("[AgentDataOptics — ClothSolverOptics] %s (%s) | Target=%s Assets=%d SimV=%d(Kin=%d,Dyn=%d) LiveSim=%d | LimbTeth=%.1f%%(%d/%d,%s) Desync=%.1f%%(%d/%d) ZeroSlack=%d ExtDynCol=%d(Ovr=%.1fmm) LowFpsStep=%.2fcm | Fold=%.1fdeg(%d) Slip=%.2f(meas=%d) Suction=%.1fmm/%0.1fmm(%dV)"),
 			Report.bPassed ? TEXT("PASS") : TEXT("FAIL"),
 			*Report.FailureCode,
 			*Report.TargetName,
@@ -4202,6 +4720,9 @@ namespace ADO_NS
 			Report.DoubleWallPinDesyncCount,
 			Report.PairedDoubleWallVertCount,
 			Report.ZeroSlackDynamicTissueVertCount,
+			Report.ExternalDynamicBoneCollisionCount,
+			Report.WorstExternalColliderSkinOvershootMm,
+			Report.EstimatedLowFpsTravelPerSubstepCm,
 			Report.WorstSelfFoldCreaseDeg,
 			Report.SelfFoldGashEdgeCount,
 			Report.SubClothTangentialSlipRatio,

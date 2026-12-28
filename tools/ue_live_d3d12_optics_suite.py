@@ -1149,6 +1149,125 @@ def run_suite() -> None:
             f"vat(hw={glass_vat.used_hardware_rhi} disp={glass_vat.peak_mean_displacement_cm:.2f}cm slide={glass_vat.peak_foot_slide_cm_per_sec:.1f} frozen={glass_vat.detected_frozen_motion} code={glass_vat.failure_code})",
         )
 
+        # 22. Wave 5 PIE-Parity Cloth Temporal Jitter, GPU Deformer Ablation, PIE Hitch Stride & Per-Slice Drape Live GPU Calibration
+        if sil_comp is not None and w3_garment_comp is not None:
+            p_w5_jitter = out_dir / "22a_wave5_cloth_temporal_jitter_384.png"
+            p_w5_ablation = out_dir / "22b_wave5_garment_deformer_ablation_384.png"
+            p_w5_drape = out_dir / "22c_wave5_drape_polar_zoom_384.png"
+            p_w5_pie_stride = out_dir / "22d_wave5_stride_pie_hitch_384.png"
+
+            jitter_null = ado.run_cloth_temporal_jitter_optics(None, None)
+            jitter_rep = ado.run_cloth_temporal_jitter_optics(
+                sil_comp,
+                w3_garment_comp,
+                tpp_walk,
+                0,
+                0.10,
+                10,
+                45.0,
+                True,
+                True,
+                1.25,
+                3.50,
+                12.0,
+                True,
+                p_w5_jitter.as_posix(),
+                384,
+            )
+
+            ablation_null = ado.run_garment_deformer_ablation_optics(None, None)
+            ablation_rep = ado.run_garment_deformer_ablation_optics(
+                sil_comp,
+                w3_garment_comp,
+                p_w5_ablation.as_posix(),
+                384,
+                25.0,
+                75.0,
+            )
+
+            drape_w5_rep = ado.run_drape_and_layering_data_optics(
+                sil_comp,
+                w3_garment_comp,
+                None,
+                tpp_walk,
+                -1.0,
+                p_w5_drape.as_posix(),
+                384,
+            )
+
+            pie_stride_ok = True
+            pie_stride_detail = "walk_anim_missing"
+            if tpp_walk is not None:
+                pie_stride_rep = ado.run_multi_stride_garment_ratchet_optics(
+                    sil_comp,
+                    w3_garment_comp,
+                    tpp_walk,
+                    0,
+                    0.15,
+                    1.60,
+                    120.0,
+                    6,
+                    0.0,
+                    45.0,
+                    18.0,
+                    0.62,
+                    0.68,
+                    True,
+                    p_w5_pie_stride.as_posix(),
+                    384,
+                    True,   # enable_pie_hitch_stress_profile
+                    45.0,   # target_pie_fps
+                    True,   # use_gpu_vram_readback
+                    55.0,   # max_anterior_hem_rise_mm
+                    0.85,   # min_hem_girth_to_stride_ratio (verifies non-skirt Quinn proxy doesn't false-fire!)
+                )
+                if _png_ok(p_w5_pie_stride):
+                    generated_pngs.append(str(p_w5_pie_stride))
+                pie_stride_ok = (
+                    bool(pie_stride_rep.used_hardware_rhi)
+                    and bool(pie_stride_rep.used_pie_hitch_profile)
+                    and bool(pie_stride_rep.used_gpu_vram_checkpoints)
+                    and pie_stride_rep.evaluated_checkpoint_count == 6
+                    and _png_ok(p_w5_pie_stride)
+                )
+                pie_stride_detail = (
+                    f"hw={pie_stride_rep.used_hardware_rhi} pie={pie_stride_rep.used_pie_hitch_profile} "
+                    f"vram={pie_stride_rep.used_gpu_vram_checkpoints} girth={pie_stride_rep.measured_hem_circumference_cm:.1f}cm "
+                    f"antRise={pie_stride_rep.anterior_sector_net_hem_rise_mm:.1f}mm"
+                )
+
+            w5_pngs = [p_w5_jitter, p_w5_ablation, p_w5_drape]
+            for wp in w5_pngs:
+                if _png_ok(wp):
+                    generated_pngs.append(str(wp))
+
+            # Analytical calibration on calm rigid-skinned live GPU proxy:
+            # smooth animated mannequin (no oscillating cloth deformer) must read low jitter (< 1.5 mm) & small CPU-vs-GPU ablation diff (< 5 mm)!
+            record(
+                "22_wave5_cloth_pie_parity_jitter_and_deformer_ablation_live_gpu",
+                (not bool(jitter_null.passed))
+                and jitter_null.failure_code == "JITTER_INVALID_INPUT"
+                and bool(jitter_rep.used_hardware_rhi)
+                and bool(jitter_rep.read_post_deformer_gpu_vram)
+                and jitter_rep.evaluated_frame_count == 10
+                and jitter_rep.audited_vertex_count > 100
+                and jitter_rep.bust_rms_jitter_mm < 1.5
+                and (not bool(ablation_null.passed))
+                and ablation_null.failure_code == "DEFORMER_ABLATION_INVALID_INPUT"
+                and bool(ablation_rep.used_hardware_rhi)
+                and ablation_rep.compared_vertex_count > 100
+                and ablation_rep.p95_deformer_displacement_mm < 5.0
+                and bool(drape_w5_rep.success)
+                and bool(drape_w5_rep.used_hardware_rhi)
+                and hasattr(drape_w5_rep, "waist_pouch_outward_bulge_mm")
+                and hasattr(drape_w5_rep, "local_bust_mound_relief_excursion_mm")
+                and pie_stride_ok
+                and all(_png_ok(wp) for wp in w5_pngs),
+                f"jitter(hw={jitter_rep.used_hardware_rhi} vram={jitter_rep.read_post_deformer_gpu_vram} frames={jitter_rep.evaluated_frame_count} bustRms={jitter_rep.bust_rms_jitter_mm:.2f}mm peak={jitter_rep.bust_peak_snap_mm:.2f}mm src={jitter_rep.primary_jitter_source}) "
+                f"ablation(hw={ablation_rep.used_hardware_rhi} verts={ablation_rep.compared_vertex_count} p95Push={ablation_rep.p95_deformer_displacement_mm:.2f}mm flip={ablation_rep.deformer_inverted_normal_count}) "
+                f"pieStride({pie_stride_detail}) pngs={sum(_png_ok(wp) for wp in w5_pngs)}/3",
+            )
+
     except Exception as exc:
         record("unhandled_exception", False, f"{type(exc).__name__}: {exc}\n{traceback.format_exc()}")
     finally:
