@@ -686,6 +686,21 @@ bool FAgentDataOpticsSharedCoreHardeningTest::RunTest(const FString& Parameters)
 		TestEqual(TEXT("5a Garment_Tunic preserves relative order after Body/Face (idx 2)"), Comps[2], static_cast<UPrimitiveComponent*>(GarmentComp));
 		TestEqual(TEXT("5a Belt_Cloth preserves relative order last (idx 3)"), Comps[3], static_cast<UPrimitiveComponent*>(BeltComp));
 
+		// Generic-named leader body (e.g. CharacterMesh0) with translucent eye/tearline slot still sorts strictly before follower!
+		AActor* GenActor = Scene.GetWorld()->SpawnActor<AActor>();
+		USkeletalMeshComponent* GenericBody = NewObject<USkeletalMeshComponent>(GenActor, TEXT("CharacterMesh0"));
+		USkeletalMeshComponent* GenericFollower = NewObject<USkeletalMeshComponent>(GenActor, TEXT("OuterLayer_Mesh"));
+		GenericBody->SetSkeletalMesh(SkMesh.Get());
+		GenericFollower->SetSkeletalMesh(SkMesh.Get());
+		GenActor->SetRootComponent(GenericBody);
+		GenericFollower->SetupAttachment(GenericBody);
+		GenericFollower->SetLeaderPoseComponent(GenericBody);
+		GenericBody->RegisterComponent();
+		GenericFollower->RegisterComponent();
+		TArray<UPrimitiveComponent*> GenComps = { GenericFollower, GenericBody };
+		ADO_NS::SortComponentsBodyFaceFirst(GenComps);
+		TestEqual(TEXT("5a Generic CharacterMesh0 driver sorts strictly before follower"), GenComps[0], static_cast<UPrimitiveComponent*>(GenericBody));
+
 		// 5b: SeamDiff LWC 64-bit welding & spatial hash at +500 km (+50,000,000 cm > INT32_MAX * 0.015 cm)
 		UMaterialInterface* NonFallbackMat = LoadObject<UMaterialInterface>(nullptr, TEXT("/Engine/BasicShapes/BasicShapeMaterial.BasicShapeMaterial"));
 		const FVector LwcOrigin(50000000.0, 50000000.0, 1000.0);

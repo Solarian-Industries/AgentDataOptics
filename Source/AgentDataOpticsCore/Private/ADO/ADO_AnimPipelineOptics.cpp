@@ -1172,12 +1172,8 @@ namespace ADO_NS
 				TWeakObjectPtr<USkeletalMeshComponent> WeakComp(PrimaryComp);
 				ON_SCOPE_EXIT
 				{
-					if (USkeletalMeshComponent* C = WeakComp.Get(); IsValid(C))
+					if (USkeletalMeshComponent* C = WeakComp.Get(); IsValid(C) && WriteComponentSpaceTransformsAndRefreshFollowers(C, SavedCS))
 					{
-						if (!WriteComponentSpaceTransformsAndRefreshFollowers(C, SavedCS))
-						{
-							FinalizeBoneTransformsAndRefreshFollowers(C, /*bMarkRenderDirty=*/true);
-						}
 						if (USkeletalMeshComponent* C2 = WeakComp.Get(); IsValid(C2))
 						{
 							if (IsValid(C2->PostProcessAnimInstance))

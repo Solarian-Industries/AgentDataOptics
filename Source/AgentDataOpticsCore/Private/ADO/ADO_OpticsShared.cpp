@@ -2081,14 +2081,54 @@ namespace ADO_NS
 		{
 			return;
 		}
-		auto ClassifyDispatchRank = [](const UPrimitiveComponent* Prim) -> int32
+		// Detect components explicitly acting as a pose/cloth/body driver for any other component in InOutComps
+		// so even generically named bodies (e.g. "CharacterMesh0") with an MLDeformer or translucent eye slot
+		// always dispatch GPU SkinCache VRAM strictly BEFORE any garment or follower reading from them!
+		TSet<const UPrimitiveComponent*> ReferencedBodyOrDrivers;
+		for (UPrimitiveComponent* Prim : InOutComps)
 		{
-			if (!IsValid(Prim)) return 3;
-			if (IsChaosClothComponent(Prim)) return 2;
-			const FString ClsLow = Prim->GetClass() ? Prim->GetClass()->GetName().ToLower() : FString();
-			if (ClsLow.Contains(TEXT("groom"))) return 2;
+			if (!IsValid(Prim)) continue;
 			if (const USkinnedMeshComponent* Sk = Cast<USkinnedMeshComponent>(Prim))
 			{
+				USkinnedMeshComponent* CurLeader = Sk->LeaderPoseComponent.Get();
+				for (int32 Hop = 0; Hop < 8 && IsValid(CurLeader); ++Hop)
+				{
+					if (CurLeader == Prim || ReferencedBodyOrDrivers.Contains(CurLeader)) break;
+					ReferencedBodyOrDrivers.Add(CurLeader);
+					CurLeader = CurLeader->LeaderPoseComponent.Get();
+				}
+				if (const USkeletalMeshComponent* Skel = Cast<USkeletalMeshComponent>(Sk))
+				{
+					for (const FClothCollisionSource& Src : Skel->GetClothCollisionSources())
+					{
+						if (USkeletalMeshComponent* SrcComp = Src.SourceComponent.Get(); IsValid(SrcComp) && SrcComp != Prim)
+						{
+							ReferencedBodyOrDrivers.Add(SrcComp);
+						}
+					}
+					if (USkeletalMeshComponent* AnimSrc = OpticsSharedInternal::FindDirectAnimBpSourceComp(Skel, Skel->GetWorld());
+						IsValid(AnimSrc) && AnimSrc != Prim)
+					{
+						ReferencedBodyOrDrivers.Add(AnimSrc);
+					}
+				}
+				if (USkinnedMeshComponent* CompBody = FindCompanionBodySkinnedComponent(Prim);
+					IsValid(CompBody) && CompBody != Prim)
+				{
+					ReferencedBodyOrDrivers.Add(CompBody);
+				}
+			}
+		}
+
+		auto ClassifyDispatchRank = [&ReferencedBodyOrDrivers](const UPrimitiveComponent* Prim) -> int32
+		{
+			if (!IsValid(Prim)) return 5;
+			if (IsChaosClothComponent(Prim)) return 4;
+			const FString ClsLow = Prim->GetClass() ? Prim->GetClass()->GetName().ToLower() : FString();
+			if (ClsLow.Contains(TEXT("groom"))) return 4;
+			if (const USkinnedMeshComponent* Sk = Cast<USkinnedMeshComponent>(Prim))
+			{
+				if (ReferencedBodyOrDrivers.Contains(Prim)) return 0;
 				const USkeletalMeshComponent* Skel = Cast<USkeletalMeshComponent>(Sk);
 				const bool bHasClothingAssets = (Skel && Skel->GetSkeletalMeshAsset() &&
 					Skel->GetSkeletalMeshAsset()->GetMeshClothingAssets().Num() > 0);
@@ -2108,16 +2148,17 @@ namespace ADO_NS
 					Low.Contains(TEXT("armor")) || Low.Contains(TEXT("belt")) ||
 					Low.Contains(TEXT("robe")) || Low.Contains(TEXT("bodice")) ||
 					Low.Contains(TEXT("sleeve")) || Low.Contains(TEXT("hood"));
-				const bool bLooksLikeBodyOrFace = !bLooksLikeGarment &&
-					(HasAlphaToken(Low, TEXT("body")) || HasAlphaToken(Low, TEXT("face")) ||
-					 HasAlphaToken(Low, TEXT("head")) || HasAlphaToken(Low, TEXT("torso")) ||
-					 HasAlphaToken(Low, TEXT("skin")));
-				if (bLooksLikeBodyOrFace) return 0;
-				if (bLooksLikeGarment || Sk->HasMeshDeformer() || DoesComponentUseAnyTranslucentMaterial(Prim)) return 2;
-				return 0;
+				if (bLooksLikeGarment || IsComponentPurelyTranslucentMaterial(Prim)) return 4;
+				const bool bLooksLikeBodyOrFace =
+					HasAlphaToken(Low, TEXT("body")) || HasAlphaToken(Low, TEXT("face")) ||
+					HasAlphaToken(Low, TEXT("head")) || HasAlphaToken(Low, TEXT("torso")) ||
+					HasAlphaToken(Low, TEXT("skin"));
+				if (bLooksLikeBodyOrFace) return 1;
+				if (Sk->HasMeshDeformer() || DoesComponentUseAnyTranslucentMaterial(Prim)) return 3;
+				return 2;
 			}
-			if (DoesComponentUseAnyTranslucentMaterial(Prim)) return 2;
-			return 1;
+			if (DoesComponentUseAnyTranslucentMaterial(Prim)) return 4;
+			return 3;
 		};
 		Algo::StableSort(InOutComps, [&](const UPrimitiveComponent* A, const UPrimitiveComponent* B)
 		{
