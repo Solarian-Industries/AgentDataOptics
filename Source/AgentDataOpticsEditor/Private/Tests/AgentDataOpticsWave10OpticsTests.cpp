@@ -673,8 +673,31 @@ bool FAgentDataOpticsWave10OpticsTest::RunTest(const FString& Parameters)
 			return UE::AnimationCore::FBoneWeights::Create({ UE::AnimationCore::FBoneWeight(B, 1.0f) });
 		};
 
+		// Closed crew-neck tunic: realistic 3.5 cm front jugular collar dip below shoulder top (Z = 132 cm vs 135.5 cm)
+		// Must NOT be classified as a low-cut aperture (Bugbot regression guard!).
 		TStrongObjectPtr<USkeletalMesh> ClosedTunicMesh = BuildWave10SkelTubeMesh(
-			TEXT("W10_ClosedTunic"), Skel.Get(), ClothMat.Get(), 28, 36, GarmentPosFn, GarmentWeightFn);
+			TEXT("W10_ClosedCrewNeckTunic"), Skel.Get(), ClothMat.Get(), 28, 36, GarmentPosFn, GarmentWeightFn,
+			[](int32, int32, float ZFracMid, float AngMid) -> bool
+			{
+				const float ZMid = FMath::Lerp(88.0f, 135.5f, ZFracMid);
+				const float SinA = FMath::Sin(AngMid);
+				const float XMid = 14.3f * FMath::Cos(AngMid);
+				const float CrewRimZ = 132.0f + 3.5f * FMath::Square(FMath::Clamp(FMath::Abs(XMid) / 8.0f, 0.0f, 1.0f));
+				return (SinA > 0.35f) && (FMath::Abs(XMid) < 8.0f) && (ZMid > CrewRimZ);
+			});
+
+		// Ultra-coarse closed garment (only 6 radial segments rotated by 30 deg so ZERO vertices land inside |X| <= 6 cm,
+		// yet triangle edges cross X = 0): must NOT be misclassified as an open-front garment (Bugbot regression guard!).
+		TStrongObjectPtr<USkeletalMesh> CoarseClosedMesh = BuildWave10SkelTubeMesh(
+			TEXT("W10_CoarseClosedTunic"), Skel.Get(), ClothMat.Get(), 6, 6,
+			[](int32, int32 s, float ZF, float) -> FVector3f
+			{
+				// Angles at 0, 60, 120, 180, 240, 300 deg -> X = +-14.3, +-7.15 cm (zero vertices inside |X| <= 6 cm!)
+				const float RotAng = (2.0f * PI * static_cast<float>(s)) / 6.0f;
+				const float Z = FMath::Lerp(88.0f, 135.5f, ZF);
+				return FVector3f(14.3f * FMath::Cos(RotAng), 14.5f * FMath::Sin(RotAng), Z);
+			},
+			GarmentWeightFn);
 
 		// Low-cut scoop top: identical shoulder height (Z = 135.5 cm) EXCEPT anterior-medial chest quads cut out above Z = 121.0 cm!
 		TStrongObjectPtr<USkeletalMesh> LowCutTopMesh = BuildWave10SkelTubeMesh(
@@ -717,16 +740,28 @@ bool FAgentDataOpticsWave10OpticsTest::RunTest(const FString& Parameters)
 			BodyMesh.Get(), PA.Get(), nullptr, nullptr, 0, 2, 15.0f, 80.0f, 50.0f, 50.0f,
 			TEXT(""), 256, ClosedTunicMesh.Get(), 0.5f, /*MaxAllowedSternumBridgeAboveApertureMm=*/5.0f);
 
+		const FADOPhysicsAssetOpticsReport RepCoarse = Sub->AuditPhysicsAssetColliders(
+			BodyMesh.Get(), PA.Get(), nullptr, nullptr, 0, 2, 15.0f, 80.0f, 50.0f, 50.0f,
+			TEXT(""), 256, CoarseClosedMesh.Get(), 0.5f, /*MaxAllowedSternumBridgeAboveApertureMm=*/5.0f);
+
 		const FADOPhysicsAssetOpticsReport RepLowCut = Sub->AuditPhysicsAssetColliders(
 			BodyMesh.Get(), PA.Get(), nullptr, nullptr, 0, 2, 15.0f, 80.0f, 50.0f, 50.0f,
 			TEXT(""), 256, LowCutTopMesh.Get(), 0.5f, /*MaxAllowedSternumBridgeAboveApertureMm=*/5.0f);
 
-		TestTrue(FString::Printf(TEXT("3a Closed tunic exempts sternum bridge cleanly (exempt=%d exposedPrims=%d exposedMm=%.1f code=%s)"),
-			RepClosed.ConcavityBridgeExemptSampleCount, RepClosed.SternumBridgeExposedPrimitiveCount,
-			RepClosed.SternumBridgeExposedAboveApertureMm, *RepClosed.FailureCode),
+		TestTrue(FString::Printf(TEXT("3a Closed crew-neck tunic (3.5cm dip) NOT classified as low-cut & exempts bridge (detAp=%d exempt=%d exposedPrims=%d code=%s)"),
+			RepClosed.bDetectedAnteriorNecklineAperture ? 1 : 0, RepClosed.ConcavityBridgeExemptSampleCount,
+			RepClosed.SternumBridgeExposedPrimitiveCount, *RepClosed.FailureCode),
+			!RepClosed.bDetectedAnteriorNecklineAperture &&
 			RepClosed.ConcavityBridgeExemptSampleCount > 0 &&
 			RepClosed.SternumBridgeExposedPrimitiveCount == 0 &&
 			!RepClosed.FailureCodes.Contains(TEXT("COLLIDER_STERNUM_BRIDGE_EXPOSED_ABOVE_APERTURE")));
+
+		TestTrue(FString::Printf(TEXT("3a2 Coarse closed tunic (zero vertices inside sternum corridor) NOT misclassified as open-front (detAp=%d apZ=%.1fcm exposedPrims=%d)"),
+			RepCoarse.bDetectedAnteriorNecklineAperture ? 1 : 0, RepCoarse.DetectedAnteriorNecklineApertureZCm,
+			RepCoarse.SternumBridgeExposedPrimitiveCount),
+			!RepCoarse.bDetectedAnteriorNecklineAperture &&
+			RepCoarse.SternumBridgeExposedPrimitiveCount == 0 &&
+			!RepCoarse.FailureCodes.Contains(TEXT("COLLIDER_STERNUM_BRIDGE_EXPOSED_ABOVE_APERTURE")));
 
 		TSharedPtr<FJsonObject> JLow;
 		TestTrue(FString::Printf(TEXT("3b Low-cut scoop top flags COLLIDER_STERNUM_BRIDGE_EXPOSED_ABOVE_APERTURE (detAp=%d apZ=%.1fcm exposedMm=%.1f prims=%d code=%s)"),

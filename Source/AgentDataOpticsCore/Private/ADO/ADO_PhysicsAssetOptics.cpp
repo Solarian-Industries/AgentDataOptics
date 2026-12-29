@@ -2666,13 +2666,18 @@ namespace ADO_NS
 			}
 		}
 		const double SternumCorridorHalfLatCm = FMath::Clamp(ChestHalfLatCm * 0.28, 2.5, 6.5);
+		// Torso-scale-invariant minimum drop below shoulder/collar peak GarmentMaxZ to distinguish a genuine
+		// low-cut aperture (scoop / deep V / plunge, typically 7..18 cm below shoulder top) from an ordinary
+		// closed crew-neck collar whose front jugular rim naturally dips 2..4.5 cm below the shoulder/back collar.
+		const double MinLowCutApertureDropCm = FMath::Clamp(ChestHalfLatCm * 0.45, 5.5, 9.0);
 		double DetectedAnteriorApertureZ = GarmentMaxZ;
 		bool bDetectedAnteriorAperture = false;
 		if (bHasGarmentScope && GarmentPos.Num() >= 8)
 		{
 			double MaxAntMedZ = -DBL_MAX;
 			int32 AntMedCount = 0;
-			int32 UpperLateralCount = 0;
+			int32 UpperLeftCount = 0;
+			int32 UpperRightCount = 0;
 			const double UpperQuarterZ = GarmentMinZ + 0.65 * (GarmentMaxZ - GarmentMinZ);
 			for (const FVector3f& GPf : GarmentPos)
 			{
@@ -2691,18 +2696,81 @@ namespace ADO_NS
 					}
 					else if (GZ >= UpperQuarterZ)
 					{
-						++UpperLateralCount;
+						if (Lat > 0.0) ++UpperLeftCount;
+						else ++UpperRightCount;
+					}
+				}
+			}
+			// Also clip anterior garment triangle edges against [-SternumCorridorHalfLatCm, +SternumCorridorHalfLatCm]
+			// so coarse or sparse closed garments whose vertices straddle the sternum corridor without landing inside it
+			// are NEVER falsely classified as open-front!
+			for (int32 t = 0; t + 2 < GarmentIdx.Num(); t += 3)
+			{
+				const uint32 I0 = GarmentIdx[t];
+				const uint32 I1 = GarmentIdx[t + 1];
+				const uint32 I2 = GarmentIdx[t + 2];
+				if (!GarmentPos.IsValidIndex(I0) || !GarmentPos.IsValidIndex(I1) || !GarmentPos.IsValidIndex(I2)) continue;
+				const FVector3f& P0f = GarmentPos[I0];
+				const FVector3f& P1f = GarmentPos[I1];
+				const FVector3f& P2f = GarmentPos[I2];
+				if (P0f.ContainsNaN() || P1f.ContainsNaN() || P2f.ContainsNaN() ||
+					P0f.GetAbsMax() >= 1.0e5f || P1f.GetAbsMax() >= 1.0e5f || P2f.GetAbsMax() >= 1.0e5f)
+				{
+					continue;
+				}
+				const FVector Pts[3] = { FVector(P0f), FVector(P1f), FVector(P2f) };
+				double Lats[3], Fwds[3], GZs[3];
+				for (int32 k = 0; k < 3; ++k)
+				{
+					const FVector Rel = Pts[k] - BodyMidOrigin;
+					Lats[k] = FVector::DotProduct(Rel, CharLeft);
+					Fwds[k] = FVector::DotProduct(Rel, CharFwd);
+					GZs[k] = FVector::DotProduct(Pts[k], CharUp);
+				}
+				if (FMath::Max3(Fwds[0], Fwds[1], Fwds[2]) < ChestMidFwd) continue;
+				for (int32 e = 0; e < 3; ++e)
+				{
+					const int32 n = (e + 1) % 3;
+					const double LA = Lats[e], LB = Lats[n];
+					if (FMath::Min(LA, LB) > SternumCorridorHalfLatCm || FMath::Max(LA, LB) < -SternumCorridorHalfLatCm) continue;
+					// Clip edge [e -> n] to Lat in [-SternumCorridorHalfLatCm, +SternumCorridorHalfLatCm]
+					double TLo = 0.0, THi = 1.0;
+					const double DL = LB - LA;
+					if (FMath::Abs(DL) > 1.0e-6)
+					{
+						double T0 = (-SternumCorridorHalfLatCm - LA) / DL;
+						double T1 = (SternumCorridorHalfLatCm - LA) / DL;
+						if (T0 > T1) Swap(T0, T1);
+						TLo = FMath::Max(TLo, T0);
+						THi = FMath::Min(THi, T1);
+					}
+					if (TLo <= THi + 1.0e-6)
+					{
+						const double ClampedLo = FMath::Clamp(TLo, 0.0, 1.0);
+						const double ClampedHi = FMath::Clamp(THi, 0.0, 1.0);
+						const double FwdLo = FMath::Lerp(Fwds[e], Fwds[n], ClampedLo);
+						const double FwdHi = FMath::Lerp(Fwds[e], Fwds[n], ClampedHi);
+						if (FwdLo >= ChestMidFwd)
+						{
+							MaxAntMedZ = FMath::Max(MaxAntMedZ, FMath::Lerp(GZs[e], GZs[n], ClampedLo));
+							++AntMedCount;
+						}
+						if (FwdHi >= ChestMidFwd)
+						{
+							MaxAntMedZ = FMath::Max(MaxAntMedZ, FMath::Lerp(GZs[e], GZs[n], ClampedHi));
+							++AntMedCount;
+						}
 					}
 				}
 			}
 			if (AntMedCount > 0)
 			{
 				DetectedAnteriorApertureZ = MaxAntMedZ;
-				bDetectedAnteriorAperture = (GarmentMaxZ - DetectedAnteriorApertureZ >= 1.5);
+				bDetectedAnteriorAperture = (GarmentMaxZ - DetectedAnteriorApertureZ >= MinLowCutApertureDropCm);
 			}
-			else if (UpperLateralCount >= 4)
+			else if (UpperLeftCount >= 2 && UpperRightCount >= 2)
 			{
-				// Completely open front (vest / bikini / bare cleavage corridor): aperture extends all the way down to GarmentMinZ
+				// Truly open bilateral front (vest / bikini / open jacket with both L & R upper anterior panels and zero medial triangles)
 				DetectedAnteriorApertureZ = GarmentMinZ;
 				bDetectedAnteriorAperture = true;
 			}
