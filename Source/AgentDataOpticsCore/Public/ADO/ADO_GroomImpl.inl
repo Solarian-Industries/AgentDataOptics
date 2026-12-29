@@ -1191,7 +1191,7 @@ namespace ADO_NS
 				}
 				RebuildValidComponentLists();
 
-				bool bGotWithHair = Session.CaptureAovFrame(ShowComps, CamLoc, CamRot, /*bOrtho=*/false, FovDeg, /*bBase=*/true, /*bHdr=*/true, WithHairAov, /*bEnableHair=*/true);
+				bool bGotWithHair = Session.CaptureAovFrame(ShowComps, CamLoc, CamRot, /*bOrtho=*/false, FovDeg, /*bBase=*/true, /*bHdr=*/true, WithHairAov, /*bEnableHair=*/true, /*bDisableEnvironmentBackdrop=*/true);
 
 				// Always re-read GPU strand VRAM after HairStrands render so live DeformedResource
 				// (skinning / simulation / RBF deformation) supersedes any pre-render static RestResource read.
@@ -1225,12 +1225,12 @@ namespace ADO_NS
 							}
 							Bounds = LiveBounds;
 							ComputeGroomCam(Bounds, CamLoc, CamRot, Dist, FovDeg);
-							bGotWithHair = Session.CaptureAovFrame(ShowComps, CamLoc, CamRot, /*bOrtho=*/false, FovDeg, /*bBase=*/true, /*bHdr=*/true, WithHairAov, /*bEnableHair=*/true);
+							bGotWithHair = Session.CaptureAovFrame(ShowComps, CamLoc, CamRot, /*bOrtho=*/false, FovDeg, /*bBase=*/true, /*bHdr=*/true, WithHairAov, /*bEnableHair=*/true, /*bDisableEnvironmentBackdrop=*/true);
 						}
 					}
 				}
 
-				const bool bGotNoHair = Session.CaptureAovFrame(ShowComps, CamLoc, CamRot, /*bOrtho=*/false, FovDeg, /*bBase=*/false, /*bHdr=*/true, WithoutHairAov, /*bEnableHair=*/false);
+				const bool bGotNoHair = Session.CaptureAovFrame(ShowComps, CamLoc, CamRot, /*bOrtho=*/false, FovDeg, /*bBase=*/false, /*bHdr=*/true, WithoutHairAov, /*bEnableHair=*/false, /*bDisableEnvironmentBackdrop=*/true);
 				const int32 ExpectedTotalPx = SafeRes * SafeRes;
 				if (bGotWithHair && bGotNoHair &&
 					WithHairAov.HdrColorPixels.Num() == ExpectedTotalPx &&
@@ -1289,23 +1289,38 @@ namespace ADO_NS
 						if (ColorDiff > 0.015f || bHairHitOverEmptyBg || (FMath::IsFinite(DepthDiff) && DepthDiff > 0.05f && DepthDiff < 500.0f))
 						{
 							++Report.DifferentialHairPixelCount;
-							if (FMath::IsFinite(A.R) && FMath::IsFinite(A.G) && FMath::IsFinite(A.B))
+							const bool bAFinite = FMath::IsFinite(A.R) && FMath::IsFinite(A.G) && FMath::IsFinite(A.B);
+							const bool bBFinite = FMath::IsFinite(B.R) && FMath::IsFinite(B.G) && FMath::IsFinite(B.B);
+							if (bAFinite && bBFinite)
 							{
-								const float MaxCh = FMath::Max3(A.R, A.G, A.B);
-								const float LumaA = 0.2126f * FMath::Max(A.R, 0.0f) + 0.7152f * FMath::Max(A.G, 0.0f) + 0.0722f * FMath::Max(A.B, 0.0f);
-								const float LumaB = (FMath::IsFinite(B.R) && FMath::IsFinite(B.G) && FMath::IsFinite(B.B))
-									? (0.2126f * FMath::Max(B.R, 0.0f) + 0.7152f * FMath::Max(B.G, 0.0f) + 0.0722f * FMath::Max(B.B, 0.0f))
-									: 0.0f;
-								// Exclude hair-shadowed skin pixels, sky-dome far-plane depth mismatches, and already-bright background pixels.
+								const float AR = FMath::Max(A.R, 0.0f);
+								const float AG = FMath::Max(A.G, 0.0f);
+								const float AB = FMath::Max(A.B, 0.0f);
+								const float BR = FMath::Max(B.R, 0.0f);
+								const float BG = FMath::Max(B.G, 0.0f);
+								const float BB = FMath::Max(B.B, 0.0f);
+								const float PosColorDiff = FMath::Abs(AR - BR) + FMath::Abs(AG - BG) + FMath::Abs(AB - BB);
+								const float MaxCh = FMath::Max3(AR, AG, AB);
+								const float LumaA = 0.2126f * AR + 0.7152f * AG + 0.0722f * AB;
+								const float LumaB = 0.2126f * BR + 0.7152f * BG + 0.0722f * BB;
+								// Exclude hair-shadowed skin pixels, sky-dome far-plane depth mismatches, and low-coverage bright-background bleed.
 								const bool bHairInFront = bHairFgDepth && FMath::IsFinite(DB) && DA < DB - 0.05f;
 								const bool bHairBrightened = bHairFgDepth && (LumaA > LumaB + FMath::Max3(0.10f, MedianFgLuma * 0.35f, LumaB * 0.5f));
-								if (bHairHitOverEmptyBg || bHairInFront || bHairBrightened)
+								const bool bVisibleHairCoverage = (LumaB <= 0.05f) || (PosColorDiff > 0.05f);
+								if ((bHairHitOverEmptyBg || bHairInFront || bHairBrightened) && bVisibleHairCoverage)
 								{
 									++HairOwnedPixelCount;
-									PeakHairLuma = FMath::Max(PeakHairLuma, LumaA);
-									if (MaxCh >= SpecularMaxChThreshold && LumaA >= SpecularLumaThreshold)
+									// By alpha compositing A = alpha*C_hair + (1-alpha)*B, LumaA > LumaB proves Luma_hair >= LumaA
+									// with zero sky/backdrop bleed and zero threshold cliff; over cleared black backdrop (LumaB <= 0.05f)
+									// hair radiance is directly observed with zero background contribution.
+									const bool bHairAttributedLuma = (LumaB <= 0.05f) || (LumaA > LumaB * 1.05f + 0.05f);
+									if (bHairAttributedLuma)
 									{
-										++BlownSpecularHairPx;
+										PeakHairLuma = FMath::Max(PeakHairLuma, LumaA);
+										if (MaxCh >= SpecularMaxChThreshold && LumaA >= SpecularLumaThreshold)
+										{
+											++BlownSpecularHairPx;
+										}
 									}
 								}
 							}
@@ -1342,8 +1357,8 @@ namespace ADO_NS
 					const FVector WideCamLoc = Center + (OutDir.IsNearlyZero() ? FVector(0.45, 0.92, 0.12).GetSafeNormal() : OutDir) * WideDist;
 					const FRotator WideCamRot = (Center - WideCamLoc).Rotation();
 					FAovFrame WideWithHair, WideNoHair;
-					if (Session.CaptureAovFrame(ShowComps, WideCamLoc, WideCamRot, /*bOrtho=*/false, FovDeg, /*bBase=*/false, /*bHdr=*/true, WideWithHair, /*bEnableHair=*/true) &&
-						Session.CaptureAovFrame(ShowComps, WideCamLoc, WideCamRot, /*bOrtho=*/false, FovDeg, /*bBase=*/false, /*bHdr=*/true, WideNoHair, /*bEnableHair=*/false) &&
+					if (Session.CaptureAovFrame(ShowComps, WideCamLoc, WideCamRot, /*bOrtho=*/false, FovDeg, /*bBase=*/false, /*bHdr=*/true, WideWithHair, /*bEnableHair=*/true, /*bDisableEnvironmentBackdrop=*/true) &&
+						Session.CaptureAovFrame(ShowComps, WideCamLoc, WideCamRot, /*bOrtho=*/false, FovDeg, /*bBase=*/false, /*bHdr=*/true, WideNoHair, /*bEnableHair=*/false, /*bDisableEnvironmentBackdrop=*/true) &&
 						WideWithHair.HdrColorPixels.Num() == ExpectedTotalPx &&
 						WideNoHair.HdrColorPixels.Num() == ExpectedTotalPx &&
 						WideWithHair.DepthPixels.Num() == ExpectedTotalPx &&
