@@ -5,6 +5,7 @@
 #include "ADO/ADO_RhiGuards.h"
 
 #include "Animation/AnimInstance.h"
+#include "Animation/AnimSequenceBase.h"
 #include "AnimationRuntime.h"
 #include "ClothCollisionSource.h"
 #include "Components/ActorComponent.h"
@@ -457,6 +458,107 @@ namespace ADO_NS
 		{
 			Comp->SetUpdateClothInEditor(bValue);
 		}
+	}
+
+	float GetSafeAnimRateScale(const UAnimSequenceBase* Anim)
+	{
+		if (!IsValid(Anim) || !FMath::IsFinite(Anim->RateScale))
+		{
+			return 1.0f;
+		}
+		const float AbsRate = FMath::Abs(Anim->RateScale);
+		// Fallback to 1.0 on zero/sub-epsilon RateScale (never divide by 1e-3); clamp valid non-zero playback rates
+		// to [0.05, 20.0] (20x slow-mo to 20x fast-forward malformed-asset sanity bound).
+		return (AbsRate > 1.0e-4f) ? FMath::Clamp(AbsRate, 0.05f, 20.0f) : 1.0f;
+	}
+
+	FScopedCompanionFaceSync::FScopedCompanionFaceSync(
+		USkinnedMeshComponent* BodyComp,
+		const USkeletalMeshComponent* AnimDriver,
+		const TArray<USkeletalMeshComponent*>* OptionalIntermediates,
+		const USkinnedMeshComponent* OptionalExcludeComp)
+	{
+		Attach(BodyComp, AnimDriver, OptionalIntermediates, OptionalExcludeComp);
+	}
+
+	void FScopedCompanionFaceSync::Attach(
+		USkinnedMeshComponent* BodyComp,
+		const USkeletalMeshComponent* AnimDriver,
+		const TArray<USkeletalMeshComponent*>* OptionalIntermediates,
+		const USkinnedMeshComponent* OptionalExcludeComp)
+	{
+		Restore();
+		if (!IsValid(BodyComp))
+		{
+			return;
+		}
+		USkeletalMeshComponent* FaceSkel = Cast<USkeletalMeshComponent>(FindCompanionFaceSkinnedComponent(BodyComp));
+		if (!IsValid(FaceSkel) || !FaceSkel->IsRegistered())
+		{
+			return;
+		}
+		if (FaceSkel == BodyComp || FaceSkel == AnimDriver || FaceSkel == OptionalExcludeComp)
+		{
+			return;
+		}
+		if (FaceSkel->LeaderPoseComponent.IsValid())
+		{
+			return;
+		}
+		if (OptionalIntermediates != nullptr && OptionalIntermediates->Contains(FaceSkel))
+		{
+			return;
+		}
+		if (FaceSkel->GetAnimInstance() == nullptr && FaceSkel->GetPostProcessInstance() == nullptr)
+		{
+			return;
+		}
+		FSkeletalAuditGuardOptions FaceOpts;
+		FaceOpts.bEnableEditorAnimation = true;
+		FaceOpts.bEnableEditorCloth = false;
+		FaceOpts.bForceEnableAnimation = true;
+		FaceOpts.bSuppressNotifies = true;
+		FaceOpts.bDisableURO = true;
+		FaceOpts.bUnpauseAnims = true;
+		FaceOpts.bForceAlwaysTickPose = true;
+		FaceGuard.Attach(FaceSkel, FaceOpts);
+		WeakFaceSkel = FaceSkel;
+		bShouldSync = true;
+	}
+
+	void FScopedCompanionFaceSync::Restore()
+	{
+		FaceGuard.Restore();
+		WeakFaceSkel.Reset();
+		bShouldSync = false;
+	}
+
+	void FScopedCompanionFaceSync::SyncPoseFromBody(bool bMarkRenderDirty)
+	{
+		if (!bShouldSync)
+		{
+			return;
+		}
+		USkeletalMeshComponent* Face = WeakFaceSkel.Get();
+		if (!IsValid(Face) || !Face->IsRegistered())
+		{
+			return;
+		}
+		// Pass DeltaTime = 0.0f so FAnimNode_CopyPoseFromMesh copies Body's live ComponentSpaceTransforms
+		// cleanly without double-advancing facial animation curves or timers.
+		Face->TickAnimation(0.0f, false);
+		Face = WeakFaceSkel.Get();
+		if (!IsValid(Face) || !Face->IsRegistered())
+		{
+			return;
+		}
+		Face->RefreshBoneTransforms(nullptr);
+		Face = WeakFaceSkel.Get();
+		if (!IsValid(Face) || !Face->IsRegistered())
+		{
+			return;
+		}
+		FinalizeBoneTransformsAndRefreshFollowers(Face, bMarkRenderDirty);
 	}
 
 	void FinalizeBoneTransformsAndRefreshFollowers(USkinnedMeshComponent* Comp, bool bMarkRenderDirty)
@@ -1847,9 +1949,12 @@ namespace ADO_NS
 
 			const UClass* Cls = Comp->GetClass();
 			if (!Cls) continue;
-			// In game/PIE worlds require BeginPlay(); in Editor worlds require bTickInEditor so we never invoke
-			// ReceiveTick / latent actions on uninitialized Blueprint runtime components!
-			if (bIsGameWorld ? !Comp->HasBegunPlay() : !Comp->bTickInEditor)
+			// In game/PIE worlds require BeginPlay(); in Editor worlds require bTickInEditor OR a native C++
+			// component whose CDO explicitly sets bTickInEditor=true (handling saved .umap instances that
+			// carried stale serialized bTickInEditor=false while never invoking uninitialized Blueprint ReceiveTick!).
+			const UActorComponent* CdoComp = Cast<UActorComponent>(Cls->GetDefaultObject());
+			const bool bNativeCdoTicksInEditor = Cls->IsNative() && (CdoComp != nullptr) && CdoComp->bTickInEditor;
+			if (bIsGameWorld ? !Comp->HasBegunPlay() : (!Comp->bTickInEditor && !bNativeCdoTicksInEditor))
 			{
 				continue;
 			}

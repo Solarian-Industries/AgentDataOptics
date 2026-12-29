@@ -133,7 +133,13 @@ namespace ADO_NS
 					continue;
 				}
 				const FVector Cent = (P0 + P1 + P2) / 3.0;
-				if (FVector::DistSquared(Cent, FocusCenter) > RadSq) continue;
+				if (FVector::DistSquared(Cent, FocusCenter) > RadSq)
+				{
+					const double RoiR = RoiRadiusCm * 1.25;
+					const FBox TriBox = (FBox(ForceInit) + P0 + P1 + P2);
+					if (!TriBox.ExpandBy(RoiR).IsInside(FocusCenter)) continue;
+					if (FVector::DistSquared(ClosestPointOnTriangle3D(FocusCenter, P0, P1, P2), FocusCenter) > RadSq) continue;
+				}
 
 				FVector Cross = FVector::CrossProduct(P2 - P0, P1 - P0);
 				const double Len = Cross.Size();
@@ -146,10 +152,6 @@ namespace ADO_NS
 					{
 						FN = -FN;
 					}
-				}
-				else if (!HintOutwardNormal.IsNearlyZero() && FVector::DotProduct(FN, HintOutwardNormal) < -0.5)
-				{
-					FN = -FN;
 				}
 				// Reject opposite-side back/torso-rear triangles facing > 105 deg away from the apex outward direction
 				if (!HintOutwardNormal.IsNearlyZero() && FVector::DotProduct(FN, HintOutwardNormal) < -0.25)
@@ -2791,21 +2793,157 @@ namespace ADO_NS
 				if (ClrMm < -0.50)
 				{
 					++ApexPokeVerts;
-					if (Report.TopOffenders.Num() < 8)
+					FOpticsVertexOffender Off;
+					Off.VertexIndex = gv;
+					Off.IssueType = TEXT("PROTRUSION_POKE");
+					Off.RegionName = TEXT("ApexROI");
+					Off.LocationCm = GP;
+					Off.SeverityMm = static_cast<float>(-ClrMm);
+					Off.SecondaryMetricMm = static_cast<float>(ClrMm);
+					Off.Detail = FString::Printf(TEXT("GarmentV=%d Clear=%.2fmm at StateB apex World=(%.1f,%.1f,%.1f)"), gv, ClrMm, GP.X, GP.Y, GP.Z);
+					PushBoundedOpticsOffender(Report.TopOffenders, MoveTemp(Off), 32);
+				}
+			}
+		}
+
+		// 2b. Symmetric reverse BodyB apex vertex -> GarmentBTris query!
+		// Catches narrow erect nipple tips piercing straight through the interior of coarse garment triangles
+		// where no garment vertex itself lies inside the nipple volume (previously missed by one-sided query).
+		// Uses exact Moller-Trumbore ray intersection along +/-ApexNormal so bare skin outside open necklines
+		// never false-positives, while any covered body vertex protruding > 0.50 mm past a garment triangle fails!
+		if (GarmentBTris.Num() >= 1)
+		{
+			auto RayHitsTriSignedT = [](
+				const FVector& RayOrig,
+				const FVector& RayDir,
+				const FVector& V0,
+				const FVector& V1,
+				const FVector& V2,
+				double& OutT) -> bool
+			{
+				const FVector E1 = V1 - V0;
+				const FVector E2 = V2 - V0;
+				const FVector H = FVector::CrossProduct(RayDir, E2);
+				const double Det = FVector::DotProduct(E1, H);
+				if (FMath::Abs(Det) < 1.0e-8) return false;
+				const double InvDet = 1.0 / Det;
+				const FVector S = RayOrig - V0;
+				const double U = InvDet * FVector::DotProduct(S, H);
+				if (U < -1.0e-4 || U > 1.0 + 1.0e-4) return false;
+				const FVector Q = FVector::CrossProduct(S, E1);
+				const double V = InvDet * FVector::DotProduct(RayDir, Q);
+				if (V < -1.0e-4 || U + V > 1.0 + 1.0e-4) return false;
+				OutT = InvDet * FVector::DotProduct(E2, Q);
+				return FMath::IsFinite(OutT);
+			};
+
+			for (int32 bv = 0; bv < BodyB.WorldPositions.Num(); ++bv)
+			{
+				if (BodyB.ValidSectionVertexMask.IsValidIndex(bv) && !BodyB.ValidSectionVertexMask[bv]) continue;
+				if (BodyB.WorldNormals.IsValidIndex(bv) && FVector::DotProduct(BodyB.WorldNormals[bv], ApexNormal) < 0.0) continue;
+				const FVector& BP = BodyB.WorldPositions[bv];
+				const FVector Rel = BP - ApexCenter;
+				const double H = FVector::DotProduct(Rel, ApexNormal);
+				if (FMath::Abs(H) > MaxRoiDepthCm) continue;
+				const double R = FVector2D(FVector::DotProduct(Rel, TangentU), FVector::DotProduct(Rel, TangentV)).Size();
+				if (R > RoiRadCm * 0.65) continue;
+
+				// Find the outermost (largest t) front-hemisphere garment triangle covering BP along +/-ApexNormal.
+				// Any front-hemisphere triangle (Dot > 0.0) with HitT >= -0.05 cm cleanly shields BP (including steep
+				// ptotic slopes with Dot in (0, 0.25]), while only clearly outward-facing triangles (Dot > 0.25) can
+				// trigger a negative-HitT pierce so oblique/grazing linings beside open necklines never false-fire!
+				bool bShieldedByFrontCover = false;
+				double OutermostCoverT = -DBL_MAX;
+				bool bHitPierceCandidate = false;
+				double OutermostPierceT = -DBL_MAX;
+				int32 OutermostPierceTriIdx = INDEX_NONE;
+				for (int32 gi = 0; gi < GarmentBTris.Num(); ++gi)
+				{
+					const BodyGloveOpticsInternal::FRoiTri& GT = GarmentBTris[gi];
+					const double NormCos = FVector::DotProduct(GT.FaceNormal, ApexNormal);
+					if (NormCos <= 0.0) continue;
+					double HitT = 0.0;
+					if (RayHitsTriSignedT(BP, ApexNormal, GarmentB.WorldPositions[GT.I0], GarmentB.WorldPositions[GT.I1], GarmentB.WorldPositions[GT.I2], HitT))
 					{
+						if (FMath::Abs(HitT) <= MaxRoiDepthCm)
+						{
+							if (HitT >= -0.05)
+							{
+								bShieldedByFrontCover = true;
+								OutermostCoverT = FMath::Max(OutermostCoverT, HitT);
+							}
+							else if (NormCos > 0.25 && HitT > OutermostPierceT)
+							{
+								bHitPierceCandidate = true;
+								OutermostPierceT = HitT;
+								OutermostPierceTriIdx = gi;
+							}
+						}
+					}
+				}
+				if (bShieldedByFrontCover)
+				{
+					// Covered cleanly — also update MinSignedClearanceMm with positive ray clearance if tighter
+					MinSignedClearanceMm = FMath::Min(MinSignedClearanceMm, OutermostCoverT * 10.0);
+					continue;
+				}
+				if (!bHitPierceCandidate || OutermostPierceTriIdx == INDEX_NONE) continue;
+
+				const double MaxPokeDepthCm = FMath::Min(MaxRoiDepthCm, 3.5);
+				if (OutermostPierceT < -0.05 && OutermostPierceT >= -MaxPokeDepthCm)
+				{
+					// Exact SIGNED 3D closest-point clearance to front-hemisphere GarmentBTris (Dot > 0.0 so steep
+					// covering slopes can exonerate BP, and summed edge/vertex pseudonormals break shared-edge ties
+					// deterministically on convex garment ridges!).
+					double BestGarmD2 = DBL_MAX;
+					FVector BestGarmCP = FVector::ZeroVector;
+					FVector BestNormalSum = FVector::ZeroVector;
+					for (int32 gi = 0; gi < GarmentBTris.Num(); ++gi)
+					{
+						const BodyGloveOpticsInternal::FRoiTri& GT = GarmentBTris[gi];
+						if (FVector::DotProduct(GT.FaceNormal, ApexNormal) <= 0.0) continue;
+						const FVector CP = ClosestPointOnTriangle3D(BP, GarmentB.WorldPositions[GT.I0], GarmentB.WorldPositions[GT.I1], GarmentB.WorldPositions[GT.I2]);
+						const double D2 = FVector::DistSquared(BP, CP);
+						if (D2 + 1.0e-8 < BestGarmD2)
+						{
+							BestGarmD2 = D2;
+							BestGarmCP = CP;
+							BestNormalSum = GT.FaceNormal;
+						}
+						else if (FMath::Abs(D2 - BestGarmD2) <= 1.0e-8)
+						{
+							BestNormalSum += GT.FaceNormal;
+						}
+					}
+					if (BestGarmD2 >= DBL_MAX * 0.5 || BestNormalSum.IsNearlyZero()) continue;
+					const double SignedBestSideCm = FVector::DotProduct(BP - BestGarmCP, BestNormalSum.GetSafeNormal());
+					if (SignedBestSideCm <= 0.0) continue;
+
+					const double HitNormalCos = FVector::DotProduct(ApexNormal, GarmentBTris[OutermostPierceTriIdx].FaceNormal);
+					const double HitPlaneDistCm = (-OutermostPierceT) * FMath::Max(HitNormalCos, 0.25);
+					const double PenDistCm = FMath::Min(FMath::Sqrt(BestGarmD2), HitPlaneDistCm);
+					const double RevClrMm = -PenDistCm * 10.0;
+					MinSignedClearanceMm = FMath::Min(MinSignedClearanceMm, RevClrMm);
+					if (RevClrMm < -0.50)
+					{
+						++ApexPokeVerts;
 						FOpticsVertexOffender Off;
-						Off.VertexIndex = gv;
-						Off.IssueType = TEXT("PROTRUSION_POKE");
+						Off.VertexIndex = bv;
+						Off.IssueType = TEXT("REVERSE_BODY_APEX_POKE");
 						Off.RegionName = TEXT("ApexROI");
-						Off.LocationCm = GP;
-						Off.SeverityMm = static_cast<float>(-ClrMm);
-						Off.SecondaryMetricMm = static_cast<float>(ClrMm);
-						Off.Detail = FString::Printf(TEXT("GarmentV=%d Clear=%.2fmm at StateB apex World=(%.1f,%.1f,%.1f)"), gv, ClrMm, GP.X, GP.Y, GP.Z);
-						Report.TopOffenders.Add(MoveTemp(Off));
+						Off.LocationCm = BP;
+						Off.SeverityMm = static_cast<float>(-RevClrMm);
+						Off.SecondaryMetricMm = static_cast<float>(RevClrMm);
+						Off.Detail = FString::Printf(
+							TEXT("BodyApexV=%d pierced garment triangle interior by %.2fmm (rayT=%.2fmm) World=(%.1f,%.1f,%.1f)"),
+							bv, -RevClrMm, OutermostPierceT * 10.0, BP.X, BP.Y, BP.Z);
+						PushBoundedOpticsOffender(Report.TopOffenders, MoveTemp(Off), 32);
 					}
 				}
 			}
 		}
+
+		FinalizeTopOpticsOffenders(Report.TopOffenders, 16);
 
 		Report.GarmentStateBPrintingGainMm = static_cast<float>(PeakGarmDispMm);
 		Report.GarmentStateBNormalTiltGainDeg = PeakGarmNormTiltDeg;

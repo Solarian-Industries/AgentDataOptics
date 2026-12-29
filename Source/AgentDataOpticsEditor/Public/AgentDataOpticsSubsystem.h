@@ -841,6 +841,30 @@ public:
 		float RegressionThresholdPct = 10.0f);
 
 	/**
+	 * Deterministic reversible A/B performance delta gate for a single garment, outfit, or hero component:
+	 * compares Visible+Active vs Hidden+ClothSuspended in one call (plus automatic MeshDeformer-only and
+	 * ChaosCloth-sim-only sub-bucket isolation and ProfileGPU pass diffs), restoring every visibility, tick,
+	 * MeshDeformer (incl. MeshDeformerInstanceSettings), and ChaosCloth suspension flag on exit.
+	 * Units: ms (frame/GPU/GameThread/RenderThread deltas; positive AddedFrameMs = cost added by TargetComponent), FPS, draw/prim counts.
+	 * Failure codes: PERF_COMPONENT_INVALID_TARGET, PERF_COMPONENT_FRAME_COST_EXCEEDED, PERF_COMPONENT_GPU_COST_EXCEEDED,
+	 * PERF_COMPONENT_GAMETHREAD_COST_EXCEEDED, PERF_COMPONENT_FPS_FLOOR_BREACHED, or NONE.
+	 */
+	UFUNCTION(BlueprintCallable, Category = "AgentDataOptics|Performance", meta = (AICallable, AIAccessMode = "Read"))
+	FADOComponentPerfDeltaReport RunComponentVisibilityPerformanceDeltaOptics(
+		UPrimitiveComponent* TargetComponent,
+		int32 WarmupFrames = 3,
+		int32 SampleFrames = 10,
+		float MaxAllowedAddedFrameMs = 8.0f,
+		float MaxAllowedAddedGpuMs = 6.0f,
+		float MaxAllowedAddedGameThreadMs = 4.0f,
+		float MinVisibleFpsFloor = 30.0f,
+		bool bIsolateDeformerAndClothSubBuckets = true,
+		bool bUseExplicitCamera = false,
+		FVector OptionalCameraLocation = FVector(0.0, 0.0, 0.0),
+		FRotator OptionalCameraRotation = FRotator(0.0, 0.0, 0.0),
+		float CameraFovDeg = 60.0f);
+
+	/**
 	 * Audits skeletal skin-weight contamination and isolates mesh deformation anomalies across three deterministic stages:
 	 *   Stage A (RestPose)           -> baked/refitted bind-pose geometry defects before skinning
 	 *   Stage B (PosedLBS)           -> pure CPU LBS under live pose, optional UAnimSequence/UAnimComposite, and/or
@@ -1270,18 +1294,17 @@ public:
 		float MaxAllowedRescuePostClearanceMm = 8.0f);
 
 	/**
-	 * Steps a live character + garment across N consecutive rendered frames (incrementing GFrameCounter & Scene frame
-	 * number on every frame and dispatching Body + companion Face strictly BEFORE Garment so GPU UMeshDeformer and
-	 * FSceneViewExtension passes execute live on every frame) while simultaneously capturing pre-deformer CPU Chaos Cloth
-	 * positions. Computes torso-local (rigid-motion-invariant) 2nd-difference acceleration jitter, sign-reversal chatter
-	 * rate, NPC conversation-distance projected pixel shimmer (CLOTH_CONVERSATION_DISTANCE_BUST_JITTER), GPU contact
-	 * toggle counts, and shading-normal flicker to deterministically separate CPU Chaos Cloth / external collider teleport
-	 * jitter from GPU deformer snapping (isolated from unrelated hem/wrist spikes). Emits TopOffenders, SummaryJson, and
-	 * a pure-C++ 4-panel Front/Side Jitter Heatmap, CPU-vs-GPU Attribution, and Frame-by-Frame Bust Waveform PNG.
+	 * Steps a live character + garment across N consecutive rendered frames (honoring anim RateScale & configurable
+	 * TimeDilation e.g. 0.40/0.20/0.08 slow-mo, incrementing GFrameCounter & Scene frame number, syncing companion Face,
+	 * and dispatching Body + Face strictly BEFORE Garment) while simultaneously capturing pre-deformer CPU Chaos Cloth
+	 * and bare-body bust VRAM positions. Computes multi-zone bone-local (UpperTorso/Pelvis/Root, eliminating spine_04
+	 * lever-arm projection onto ankle hems) 2nd-difference acceleration jitter, sign-reversal chatter rate, NPC
+	 * conversation-distance pixel shimmer, and shading-normal flicker to separate bare-body SBP tissue oscillation
+	 * (BodyDriven / CLOTH_BODY_TISSUE_DRIVEN_JITTER) vs CPU Chaos Cloth solver vs GPU UMeshDeformer snapping.
 	 * Units: mm (RMS/P95/peak jitter, GPU added jitter), px (conversation shimmer), deg (normal flicker), ratio 0..1 (chatter), Hz (TargetFps), sec (warmup).
 	 * Failure codes: JITTER_INVALID_INPUT, JITTER_UNREADABLE_GEOMETRY, CLOTH_GPU_DEFORMER_TEMPORAL_JITTER,
-	 * CLOTH_CPU_SOLVER_TEMPORAL_JITTER, CLOTH_UNATTRIBUTED_TEMPORAL_JITTER, CLOTH_CONVERSATION_DISTANCE_BUST_JITTER,
-	 * CLOTH_SHADING_NORMAL_FLICKER_JITTER, CLOTH_JITTER_DISABLED, or NONE.
+	 * CLOTH_CPU_SOLVER_TEMPORAL_JITTER, CLOTH_BODY_TISSUE_DRIVEN_JITTER, CLOTH_UNATTRIBUTED_TEMPORAL_JITTER,
+	 * CLOTH_CONVERSATION_DISTANCE_BUST_JITTER, CLOTH_SHADING_NORMAL_FLICKER_JITTER, CLOTH_JITTER_DISABLED, or NONE.
 	 */
 	UFUNCTION(BlueprintCallable, Category = "AgentDataOptics|ClothJitter", meta = (AICallable, AIAccessMode = "Read"))
 	FADOClothTemporalJitterReport RunClothTemporalJitterOptics(
@@ -1305,20 +1328,24 @@ public:
 		float ConversationCameraFovDeg = 55.0f,
 		int32 ConversationViewportHeightPx = 1080,
 		float MaxAllowedConversationBustRmsMm = 0.60f,
-		float MaxAllowedConversationPixelShimmerPx = 1.80f);
+		float MaxAllowedConversationPixelShimmerPx = 1.80f,
+		float TimeDilation = 1.0f,
+		float MaxAllowedGlobalRmsJitterMm = 2.50f,
+		float MaxAllowedGlobalPeakSnapMm = 7.00f,
+		float MaxAllowedGlobalP95ForPeakGateMm = 1.875f);
 
 	/**
-	 * Continuously steps a character + garment across an extreme-pose animation trajectory (e.g. All-Fours
-	 * stand -> kneel -> hands-and-knees -> stand-up, or Kneeling in Prayer stand -> kneel -> sit-on-heels -> stand-up)
-	 * with zero mid-clip cloth resets, auto-detecting gravity-inverted torso pitch, 90+ deg hip flexion, 100+ deg knee
-	 * floor contact, and stand-up recovery phases directly from skeleton geometry. Separates physically honest short-skirt
-	 * ride-up (PeakInformationalRearSkirtExposureMm telemetry only) from genuine solver errors (AnimDrive gravity-tenting
-	 * freeze, stiff rear-hem board hover, seat/thigh/knee poke-through, groin collider ballooning, floor-pool tunneling,
-	 * and stand-up hem snag explosions). Emits TopOffenders, SummaryJson, and a 4-panel Extreme-Pose strip PNG.
-	 * Units: deg (torso pitch, hip/knee flexion, rear hem drop), mm (gravity tent drop, balloon, floor submergence, snap, residual rise), cm (floor Z, pool spread), Hz (substeps), sec (settle).
+	 * Continuously steps a character + garment across an extreme-pose animation trajectory (honoring anim RateScale &
+	 * companion Face sync, zero mid-clip cloth resets), auto-detecting gravity-inverted torso pitch, 90+ deg hip flexion,
+	 * 100+ deg knee floor contact, and stand-up recovery phases directly from skeleton geometry. Separates physically honest
+	 * short-skirt ride-up and downward gravity drape of loose tunics from genuine solver errors: AnimDrive gravity-tenting
+	 * freeze, stiff rear-hem board hover, rigid posterior rear-glute horizontal shelf overhang (EXTREME_POSE_REAR_PELVIS_SHELF_OVERHANG),
+	 * seat/thigh vs upper-torso/axilla vs knee/shin poke-through, groin collider ballooning, floor-pool tunneling, and stand-up snags.
+	 * Units: deg (torso pitch, hip/knee flexion, rear hem drop), mm (gravity tent drop, rear shelf, balloon, floor submergence, snap, residual rise), cm (floor Z, pool spread), Hz (substeps), sec (settle).
 	 * Failure codes: EXTREME_POSE_INVALID_INPUT, EXTREME_POSE_UNREADABLE_GEOMETRY,
 	 * BODICE_GRAVITY_TENTING_FROZEN_BY_ANIMDRIVE, SKIRT_STIFF_BOARD_GRAVITY_DEFY,
-	 * EXTREME_POSE_SEAT_OR_THIGH_POKE_THROUGH, EXTREME_POSE_PELVIS_COLLIDER_BALLOON,
+	 * EXTREME_POSE_REAR_PELVIS_SHELF_OVERHANG, EXTREME_POSE_SEAT_OR_THIGH_POKE_THROUGH,
+	 * EXTREME_POSE_UPPER_TORSO_OR_AXILLA_POKE_THROUGH, EXTREME_POSE_PELVIS_COLLIDER_BALLOON,
 	 * GARMENT_FLOOR_POOL_TUNNELING, EXTREME_POSE_KNEE_OR_SHIN_TUNNELING,
 	 * GARMENT_STANDUP_HEM_SNAG_EXPLOSION, EXTREME_POSE_DISABLED, or NONE.
 	 */
@@ -1343,7 +1370,8 @@ public:
 		float MaxAllowedPostStandUpResidualRiseMm = 60.0f,
 		bool bRestoreStateOnExit = true,
 		const FString& OptionalDiagnosticStripPngPath = TEXT(""),
-		int32 StripResolution = 384);
+		int32 StripResolution = 384,
+		float MaxAllowedPosteriorPelvisShelfMm = 55.0f);
 
 	/**
 	 * Optional Bridge to GameAssetPipeline Tier-2 Learned Optics (scripts/data_optics.py character).

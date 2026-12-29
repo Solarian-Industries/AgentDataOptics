@@ -1458,6 +1458,62 @@ def run_suite() -> None:
             f"four(hw={w7b_four.used_hardware_rhi} views={w7b_four.evaluated_view_count} code={w7b_four.failure_code} minFgPx={w7b_min_fg_px} roughSentinel={w7b_trans_rough_clean}) contour(hw={w7b_contour.used_hardware_rhi} h={w7b_contour.total_height_cm:.1f}cm asym3D={w7b_contour.surface3d_mirror_asymmetry_p95_mm:.2f}mm) json={w7b_json_ok}",
         )
 
+        # 25. Wave 8 Live GPU Calibration: Component Visibility Perf A/B Delta + New Wave 8 Jitter / ExtremePose Surface
+        w8_perf_sphere = _spawn_static_mesh(
+            actor_sub,
+            "/Engine/BasicShapes/Sphere.Sphere",
+            base + unreal.Vector(0.0, 2600.0, 120.0),
+            unreal.Vector(1.2, 1.2, 1.2),
+            "ADO_Wave8_PerfDeltaSphere",
+        )
+        spawned.append(w8_perf_sphere)
+        w8_comp_perf = ado.run_component_visibility_performance_delta_optics(
+            w8_perf_sphere.static_mesh_component,
+            2,
+            6,
+            100.0,
+            100.0,
+            100.0,
+            0.0,
+            True,
+        )
+        w8_comp_json_ok = False
+        try:
+            j_cperf = json.loads(w8_comp_perf.summary_json)
+            w8_comp_json_ok = (
+                j_cperf.get("target_component") == w8_comp_perf.target_component_name
+                and "added_frame_ms" in j_cperf
+                and "primary_cost_bucket" in j_cperf
+            )
+        except Exception:
+            w8_comp_json_ok = False
+        w8_caps_has_comp_perf = any(
+            entry.get("python_method") == "run_component_visibility_performance_delta_optics"
+            for entry in caps.get("lenses", [])
+        )
+        w8_null_ep = ado.run_extreme_pose_cloth_and_floor_optics(None, None, None)
+        w8_null_jit = ado.run_cloth_temporal_jitter_optics(
+            None, None, None, 0, 0.35, 10, 45.0, True, True, 1.25, 3.5, 12.0, True, "", 384, True, 100.0, 55.0, 1080, 0.60, 1.80, 0.20, 2.50, 7.00, 1.875
+        )
+        w8_fields_ok = (
+            hasattr(w8_null_ep, "peak_posterior_pelvis_shelf_mm")
+            and hasattr(w8_null_ep, "peak_upper_torso_or_axilla_poke_vert_count")
+            and hasattr(w8_null_jit, "body_bust_rms_jitter_mm")
+            and hasattr(w8_null_jit, "applied_time_dilation")
+        )
+        record(
+            "25_wave8_component_perf_delta_and_surface_live_gpu",
+            bool(w8_comp_perf.used_hardware_rhi)
+            and bool(w8_comp_perf.passed)
+            and w8_comp_perf.visible_median_frame_ms > 0.0
+            and w8_comp_perf.hidden_median_frame_ms > 0.0
+            and bool(w8_perf_sphere.static_mesh_component.is_visible())
+            and w8_comp_json_ok
+            and w8_caps_has_comp_perf
+            and w8_fields_ok,
+            f"compPerf(hw={w8_comp_perf.used_hardware_rhi} passed={w8_comp_perf.passed} vis={w8_comp_perf.visible_median_frame_ms:.2f}ms hid={w8_comp_perf.hidden_median_frame_ms:.2f}ms dFrame={w8_comp_perf.added_frame_ms:+.2f}ms dGpu={w8_comp_perf.added_gpu_ms:+.2f}ms bucket={w8_comp_perf.primary_cost_bucket} visRestored={w8_perf_sphere.static_mesh_component.is_visible()} json={w8_comp_json_ok}) caps={w8_caps_has_comp_perf} fields={w8_fields_ok}",
+        )
+
     except Exception as exc:
         record("unhandled_exception", False, f"{type(exc).__name__}: {exc}\n{traceback.format_exc()}")
     finally:

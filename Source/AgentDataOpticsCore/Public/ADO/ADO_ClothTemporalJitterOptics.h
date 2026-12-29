@@ -35,6 +35,9 @@ namespace ADO_NS
 		/** Target frame rate (Hz) for consecutive frame stepping (default 45.0 FPS matching heavy live PIE; set 60/120 for smoother profiles). */
 		float TargetFps = 45.0f;
 
+		/** Simulation/animation time dilation multiplier (default 1.0 = real-time; set 0.40 / 0.20 / 0.08 to audit slow-motion breast/cloth jitter matching Showcase [T] slow-mo). */
+		float TimeDilation = 1.0f;
+
 		/** When true, injects periodic 1.75x frame-time hitch pulses (every 10 frames) to surface PIE variable-dt jitter (default true). */
 		bool bEnablePieHitchSpikes = true;
 
@@ -47,8 +50,17 @@ namespace ADO_NS
 		/** Maximum allowed RMS 2nd-difference acceleration jitter (mm) in the anterior bust/chest ROI before failing (default 1.25 mm). */
 		float MaxAllowedBustRmsJitterMm = 1.25f;
 
-		/** Maximum allowed peak single-frame non-smooth snap (mm) before failing (default 3.50 mm). */
+		/** Maximum allowed peak single-frame non-smooth snap (mm) in the bust ROI before failing (default 3.50 mm). */
 		float MaxAllowedPeakFrameSnapMm = 3.50f;
+
+		/** Decoupled maximum allowed whole-garment global RMS jitter (mm) across skirt/hem/sleeves (default 2.50 mm; <= 0 disables). */
+		float MaxAllowedGlobalRmsJitterMm = 2.50f;
+
+		/** Decoupled maximum allowed whole-garment global peak single-frame snap (mm) paired with MaxAllowedGlobalP95ForPeakGateMm (default 7.00 mm; <= 0 disables). */
+		float MaxAllowedGlobalPeakSnapMm = 7.00f;
+
+		/** Decoupled minimum global P95 RMS jitter (mm) required alongside MaxAllowedGlobalPeakSnapMm before failing on an isolated global snap (default 1.875 mm; <= 0 disables P95 floor). */
+		float MaxAllowedGlobalP95ForPeakGateMm = 1.875f;
 
 		/** Maximum allowed P95 frame-to-frame shading-normal angular jitter (deg) before flagging CLOTH_SHADING_NORMAL_FLICKER_JITTER (default 12.0 deg; <= 0 disables). */
 		float MaxAllowedNormalFlickerP95Deg = 12.0f;
@@ -100,6 +112,7 @@ namespace ADO_NS
 		 * JITTER_UNREADABLE_GEOMETRY,
 		 * CLOTH_GPU_DEFORMER_TEMPORAL_JITTER,
 		 * CLOTH_CPU_SOLVER_TEMPORAL_JITTER,
+		 * CLOTH_BODY_TISSUE_DRIVEN_JITTER,
 		 * CLOTH_UNATTRIBUTED_TEMPORAL_JITTER,
 		 * CLOTH_CONVERSATION_DISTANCE_BUST_JITTER,
 		 * CLOTH_SHADING_NORMAL_FLICKER_JITTER.
@@ -110,8 +123,9 @@ namespace ADO_NS
 		int32 EvaluatedFrameCount = 0;
 		int32 AuditedVertexCount = 0;
 		int32 BustRoiVertexCount = 0;
+		float AppliedTimeDilation = 1.0f;
 
-		/** Global torso-local 2nd-difference temporal jitter metrics across all garment vertices (mm). */
+		/** Global bone-zone-local 2nd-difference temporal jitter metrics across all garment vertices (mm). */
 		float GlobalRmsJitterMm = 0.0f;
 		float GlobalP95JitterMm = 0.0f;
 		float GlobalPeakSnapMm = 0.0f;
@@ -121,6 +135,12 @@ namespace ADO_NS
 		float BustP95JitterMm = 0.0f;
 		float BustPeakSnapMm = 0.0f;
 		float BustSignFlipChatterRate = 0.0f;
+
+		/** Simultaneous bare-body bust ROI temporal jitter metrics (mm & sign-flip rate) separating underlying SBP tissue oscillation ("BodyDriven") from Chaos Cloth / GPU deformer jitter. */
+		float BodyBustRmsJitterMm = 0.0f;
+		float BodyBustP95JitterMm = 0.0f;
+		float BodyBustPeakSnapMm = 0.0f;
+		float BodyBustSignFlipChatterRate = 0.0f;
 
 		/** Projected screen-space P95 pixel shimmer (px) in the bust ROI at NPC conversation distance & GPU contact binary-toggle frame count. */
 		float ConversationBustPixelShimmerPx = 0.0f;
@@ -133,7 +153,7 @@ namespace ADO_NS
 		float PostDeformerBustPeakSnapMm = 0.0f;
 		float GpuDeformerAddedJitterMm = 0.0f;
 
-		/** Attribution label: None, GpuDeformer, CpuClothSolver, BothCpuAndGpu, ShadingNormals, or Unknown (when pre-deformer CPU baseline was unavailable). */
+		/** Attribution label: None, GpuDeformer, CpuClothSolver, BodyDriven, BodyAndGpu, BothCpuAndGpu, ShadingNormals, or Unknown (when pre-deformer CPU baseline was unavailable). */
 		FString PrimaryJitterSource = TEXT("None");
 
 		/** Bust-ROI-only attribution label (isolated from unrelated hem/wrist spikes). */
@@ -185,7 +205,9 @@ namespace ADO_NS
 		const TArray<FTransform>* OptionalFrameReferenceTransforms,
 		const TBitArray<>* OptionalBustRoiMask,
 		const FClothTemporalJitterConfig& Config = FClothTemporalJitterConfig(),
-		const TArray<double>* OptionalFrameTimesSec = nullptr);
+		const TArray<double>* OptionalFrameTimesSec = nullptr,
+		const TArray<TArray<FVector>>* OptionalBodyBustPositions = nullptr,
+		const TBitArray<>* OptionalBodyBustMask = nullptr);
 }
 
 #endif // ADO_WITH_CLOTH_TEMPORAL_JITTER

@@ -197,9 +197,18 @@ namespace ADO_NS
 
 		Report.BaselineAnteriorFaceStrandFraction = Checkpoints[0].AnteriorFaceStrandFraction;
 		int32 PeakPitchIdx = 0;
+		bool bAnyExplicitStrandCounts = false;
+		int32 MaxValidStrands = 0;
+		int32 TotalNonFiniteStrands = 0;
 		for (int32 i = 0; i < Checkpoints.Num(); ++i)
 		{
 			const FGroomGravityCheckpointInput& C = Checkpoints[i];
+			if (C.ValidSampledStrandCount >= 0)
+			{
+				bAnyExplicitStrandCounts = true;
+				MaxValidStrands = FMath::Max(MaxValidStrands, C.ValidSampledStrandCount);
+			}
+			TotalNonFiniteStrands += FMath::Max(0, C.NonFiniteStrandCount);
 			if (C.HeadPitchDownDeg > Report.PeakHeadPitchDownDeg)
 			{
 				Report.PeakHeadPitchDownDeg = C.HeadPitchDownDeg;
@@ -228,6 +237,10 @@ namespace ADO_NS
 			Report.PeakExplodedStrandSegmentCount = FMath::Max(Report.PeakExplodedStrandSegmentCount, C.ExplodedStrandSegmentCount);
 			Report.MaxScalpRootDetachmentMm = FMath::Max(Report.MaxScalpRootDetachmentMm, C.MaxScalpRootDetachmentMm);
 		}
+		if (bAnyExplicitStrandCounts)
+		{
+			Report.AuditedStrandCount = MaxValidStrands;
+		}
 
 		// Stand-up recovery: after peak pitch >= MinHeadPitchForGravityCheckDeg, head returns upright (<= 18 deg)
 		if (Report.bReachedGravityInversionPhase)
@@ -244,9 +257,14 @@ namespace ADO_NS
 			}
 		}
 
-		if (Report.PeakExplodedStrandSegmentCount > 0)
+		if (Report.PeakExplodedStrandSegmentCount > 0 || TotalNonFiniteStrands > 0)
 		{
+			Report.PeakExplodedStrandSegmentCount = FMath::Max(Report.PeakExplodedStrandSegmentCount, TotalNonFiniteStrands);
 			Report.FailureCodes.AddUnique(TEXT("GROOM_EXPLODED_STRANDS"));
+		}
+		if (bAnyExplicitStrandCounts && MaxValidStrands == 0)
+		{
+			Report.FailureCodes.AddUnique(TEXT("GROOM_GRAVITY_NO_VALID_STRANDS"));
 		}
 		if (Report.MaxScalpRootDetachmentMm > 15.0f)
 		{

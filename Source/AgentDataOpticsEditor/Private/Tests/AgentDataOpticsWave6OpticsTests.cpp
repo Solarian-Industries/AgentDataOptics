@@ -884,9 +884,10 @@ bool FAgentDataOpticsWave6OpticsTest::RunTest(const FString& Parameters)
 			TestEqual(TEXT("5d FailureCode == EXTREME_POSE_SEAT_OR_THIGH_POKE_THROUGH"), Rep.FailureCode, FString(TEXT("EXTREME_POSE_SEAT_OR_THIGH_POKE_THROUGH")));
 		}
 
-		// 5e: Pelvis groin collider balloon (52 mm > 35 mm) -> EXTREME_POSE_PELVIS_COLLIDER_BALLOON
+		// 5e: Pelvis groin collider balloon (52 mm > 35 mm on upright crouch/kneel where +TorsoFwd is horizontal, not gravity-down) -> EXTREME_POSE_PELVIS_COLLIDER_BALLOON
 		{
 			TArray<ADO_NS::FExtremePoseCheckpointSample> Balloon = MakeHealthyAllFoursCheckpoints();
+			Balloon[2].TorsoPitchFromUpDeg = 25.0f;
 			Balloon[2].PelvisFoldBalloonDeltaMm = 52.0f;
 			const ADO_NS::FExtremePoseOpticsReport Rep = ADO_NS::EvaluateExtremePoseFromCheckpoints(Balloon, 92.0f, 18.0f, true, EpCfg);
 			TestEqual(TEXT("5e FailureCode == EXTREME_POSE_PELVIS_COLLIDER_BALLOON"), Rep.FailureCode, FString(TEXT("EXTREME_POSE_PELVIS_COLLIDER_BALLOON")));

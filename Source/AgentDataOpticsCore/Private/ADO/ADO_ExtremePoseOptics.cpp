@@ -319,9 +319,17 @@ namespace ADO_NS
 			Root->SetNumberField(TEXT("min_rear_hem_gravity_drop_deg"), Report.MinRearHemGravityDropDeg);
 			Root->SetNumberField(TEXT("peak_informational_rear_skirt_exposure_mm"), Report.PeakInformationalRearSkirtExposureMm);
 			Root->SetNumberField(TEXT("peak_pelvis_fold_balloon_delta_mm"), Report.PeakPelvisFoldBalloonDeltaMm);
+			float PeakPelvisGravityDrapeDropMm = 0.0f;
+			for (const FExtremePoseCheckpointSample& Cp : Report.Checkpoints)
+			{
+				PeakPelvisGravityDrapeDropMm = FMath::Max(PeakPelvisGravityDrapeDropMm, Cp.PelvisGravityDrapeDropMm);
+			}
+			Root->SetNumberField(TEXT("peak_pelvis_gravity_drape_drop_mm"), PeakPelvisGravityDrapeDropMm);
+			Root->SetNumberField(TEXT("peak_posterior_pelvis_shelf_mm"), Report.PeakPosteriorPelvisShelfMm);
 			Root->SetNumberField(TEXT("worst_floor_submergence_mm"), Report.WorstFloorSubmergenceMm);
 			Root->SetNumberField(TEXT("peak_floor_pool_spread_cm"), Report.PeakFloorPoolSpreadCm);
 			Root->SetNumberField(TEXT("peak_seat_or_thigh_poke_vert_count"), Report.PeakSeatOrThighPokeVertCount);
+			Root->SetNumberField(TEXT("peak_upper_torso_or_axilla_poke_vert_count"), Report.PeakUpperTorsoOrAxillaPokeVertCount);
 			Root->SetNumberField(TEXT("peak_knee_or_shin_poke_vert_count"), Report.PeakKneeOrShinPokeVertCount);
 			Root->SetNumberField(TEXT("standup_peak_hem_snap_mm"), Report.StandUpPeakHemSnapMm);
 			Root->SetNumberField(TEXT("post_standup_residual_hem_rise_mm"), Report.PostStandUpResidualHemRiseMm);
@@ -404,6 +412,15 @@ namespace ADO_NS
 			};
 
 			PlotSide(0, SnapBody[0], SnapGarm[0]);
+			if (Report.PeakPosteriorPelvisShelfMm > 0.5f)
+			{
+				const FColor ShelfCol = Report.FailureCodes.Contains(TEXT("EXTREME_POSE_REAR_PELVIS_SHELF_OVERHANG"))
+					? FColor(255, 86, 86, 255)
+					: FColor(120, 230, 175, 255);
+				DrawBitmapText(Canvas, W, H,
+					FString::Printf(TEXT("REAR SHELF: %.0fMM"), Report.PeakPosteriorPelvisShelfMm),
+					8, HeaderH + 6, ShelfCol, 1);
+			}
 			PlotSide(1, SnapBody[1], SnapGarm[1]);
 			PlotSide(2, SnapBody[2], SnapGarm[2]);
 
@@ -442,17 +459,17 @@ namespace ADO_NS
 			DrawBitmapText(Canvas, W, H, TEXT("4: PHASE TRAJECTORY"), Res * 3 + 8, 8, FColor(120, 235, 255, 255), 1);
 
 			const FString Footer = FString::Printf(
-				TEXT("EXTREME POSE %s (%s) | PITCH=%.0fDEG HIP=%.0fDEG KNEE=%.0fDEG | TENT=%.1fMM BOARD=%.0fDEG FLRSUB=%.1fMM SNAP=%.1fMM POKE=%d/%d"),
+				TEXT("EXTREME POSE %s (%s) | PITCH=%.0fDEG HIP=%.0fDEG | TENT=%.1fMM SHELF=%.1fMM FLRSUB=%.1fMM SNAP=%.1fMM POKE=%d/%d/%d"),
 				Report.bPassed ? TEXT("PASS") : TEXT("FAIL"),
 				*Report.FailureCode,
 				Report.PeakTorsoPitchFromUpDeg,
 				Report.PeakHipFlexionDeg,
-				Report.PeakKneeFlexionDeg,
 				Report.PeakBodiceGravityTentDropMm,
-				Report.MinRearHemGravityDropDeg,
+				Report.PeakPosteriorPelvisShelfMm,
 				Report.WorstFloorSubmergenceMm,
 				Report.StandUpPeakHemSnapMm,
 				Report.PeakSeatOrThighPokeVertCount,
+				Report.PeakUpperTorsoOrAxillaPokeVertCount,
 				Report.PeakKneeOrShinPokeVertCount);
 			DrawBitmapText(Canvas, W, H, Footer, 10, HeaderH + Res + 14,
 				Report.bPassed ? FColor(84, 232, 136, 255) : FColor(255, 96, 96, 255), 1);
@@ -499,6 +516,7 @@ namespace ADO_NS
 			Report.WorstFloorSubmergenceMm = FMath::Max(Report.WorstFloorSubmergenceMm, S.FloorSubmergenceMm);
 			Report.PeakFloorPoolSpreadCm = FMath::Max(Report.PeakFloorPoolSpreadCm, S.FloorPoolSpreadCm);
 			Report.PeakSeatOrThighPokeVertCount = FMath::Max(Report.PeakSeatOrThighPokeVertCount, S.SeatOrThighPokeVertCount);
+			Report.PeakUpperTorsoOrAxillaPokeVertCount = FMath::Max(Report.PeakUpperTorsoOrAxillaPokeVertCount, S.UpperTorsoOrAxillaPokeVertCount);
 			Report.PeakKneeOrShinPokeVertCount = FMath::Max(Report.PeakKneeOrShinPokeVertCount, S.KneeOrShinPokeVertCount);
 
 			if (S.TorsoPitchFromUpDeg >= Config.MinTorsoPitchForGravityTentDeg && S.bTorsoFacingDown)
@@ -509,8 +527,14 @@ namespace ADO_NS
 			if (S.TorsoPitchFromUpDeg >= 45.0f || S.MaxHipFlexionDeg >= 70.0f)
 			{
 				Report.MinRearHemGravityDropDeg = FMath::Min(Report.MinRearHemGravityDropDeg, S.RearHemGravityDropDeg);
+				Report.PeakPosteriorPelvisShelfMm = FMath::Max(Report.PeakPosteriorPelvisShelfMm, S.PosteriorPelvisShelfOverhangMm);
 			}
-			if (S.MaxHipFlexionDeg >= 70.0f)
+			// On a gravity-inverted loose tunic/robe (TorsoPitch >= MinPitch & TorsoFacingDown), +TorsoFwd points
+			// straight down (-WorldZ), so downward fabric sag at belly/pelvis is honest gravity drape rather than a
+			// rigid pelvis collider ballooning forward! Only score collider ballooning on non-inverted poses or fitted garments.
+			const bool bGravityAlignedLoosePelvisDrape =
+				bIsLooseUpper && S.bTorsoFacingDown && (S.TorsoPitchFromUpDeg >= Config.MinTorsoPitchForGravityTentDeg);
+			if (S.MaxHipFlexionDeg >= 70.0f && !bGravityAlignedLoosePelvisDrape)
 			{
 				Report.PeakPelvisFoldBalloonDeltaMm = FMath::Max(Report.PeakPelvisFoldBalloonDeltaMm, S.PelvisFoldBalloonDeltaMm);
 			}
@@ -557,9 +581,19 @@ namespace ADO_NS
 		{
 			Report.FailureCodes.AddUnique(TEXT("SKIRT_STIFF_BOARD_GRAVITY_DEFY"));
 		}
+		if ((Report.PeakTorsoPitchFromUpDeg >= 45.0f || Report.PeakHipFlexionDeg >= 70.0f) &&
+			Config.MaxAllowedPosteriorPelvisShelfMm > 0.0f &&
+			Report.PeakPosteriorPelvisShelfMm > Config.MaxAllowedPosteriorPelvisShelfMm)
+		{
+			Report.FailureCodes.AddUnique(TEXT("EXTREME_POSE_REAR_PELVIS_SHELF_OVERHANG"));
+		}
 		if (Report.PeakSeatOrThighPokeVertCount >= 3)
 		{
 			Report.FailureCodes.AddUnique(TEXT("EXTREME_POSE_SEAT_OR_THIGH_POKE_THROUGH"));
+		}
+		if (Report.PeakUpperTorsoOrAxillaPokeVertCount >= 3)
+		{
+			Report.FailureCodes.AddUnique(TEXT("EXTREME_POSE_UPPER_TORSO_OR_AXILLA_POKE_THROUGH"));
 		}
 		if (Report.PeakHipFlexionDeg >= 70.0f &&
 			Config.MaxAllowedPelvisBalloonDeltaMm > 0.0f &&
@@ -712,6 +746,8 @@ namespace ADO_NS
 		FScopedSkeletalAuditGuard GarmGuard;
 		if (bGarmentIsSeparateSkel) GarmGuard.Attach(GarmentSkel, GarmOpts);
 
+		FScopedCompanionFaceSync CompanionFaceSync(BodySkinned, AnimDriver, &IntermediateAnimComps, GarmentSkinned);
+
 		FScopedIntCVarOverrides ScopedClothSync(/*bInFlushBeforeAndAfter=*/false);
 		ScopedClothSync.OverrideInt(TEXT("p.ChaosCloth.UseTimeStepSmoothing"), 0);
 		ScopedClothSync.OverrideInt(TEXT("p.ClothPhysics.WaitForParallelClothTask"), 0);
@@ -842,6 +878,7 @@ namespace ADO_NS
 						}
 					}
 				}
+				CompanionFaceSync.SyncPoseFromBody(/*bMarkRenderDirty=*/true);
 				if (USkinnedMeshComponent* GReset = WeakGarmSkinned.Get(); IsValid(GReset))
 				{
 					ResetClothSimulationAfterPoseRestore(GReset);
@@ -866,6 +903,7 @@ namespace ADO_NS
 		if (bScrubGarmentDirect) InitScrub(GarmentSkel);
 
 		const float ClipLen = FMath::Max(ExtremePoseAnimation->GetPlayLength(), 0.05f);
+		const float SafeRateScale = GetSafeAnimRateScale(ExtremePoseAnimation);
 		const float SafeHz = FMath::Clamp(Config.SubstepHz, 30.0f, 240.0f);
 		const float SubDt = 1.0f / SafeHz;
 		const int32 NumCheckpoints = FMath::Clamp(Config.CheckpointCount, 6, 32);
@@ -910,6 +948,10 @@ namespace ADO_NS
 				B->RefreshBoneTransforms(nullptr);
 				if (!WeakBodySkel.IsValid()) return;
 				FinalizeBoneTransformsAndRefreshFollowers(B, /*bMarkRenderDirty=*/true);
+				if (!WeakBodySkel.IsValid()) return;
+				CompanionFaceSync.SyncPoseFromBody(/*bMarkRenderDirty=*/true);
+				B = WeakBodySkel.Get();
+				if (!IsValid(B)) return;
 				TickActorNonSkeletalHelperComponents(B->GetOwner(), Dt);
 				if (USkeletalMeshComponent* B2 = WeakBodySkel.Get(); IsValid(B2))
 				{
@@ -984,6 +1026,7 @@ namespace ADO_NS
 		float BaselineHemAboveFloor = 10.0f;
 		float BaselineAnteriorChestStandoffCm = 2.0f;
 		float BaselinePelvisFoldStandoffCm = 2.0f;
+		float BaselinePosteriorPelvisStandoffCm = 2.0f;
 		float BaselineRearHemToKneeDistCm = 0.0f;
 		bool bHasRearSkirtExtensionAtPitch = false;
 		TArray<int32> HemVertIndices;
@@ -1054,8 +1097,11 @@ namespace ADO_NS
 			if (cp > 0)
 			{
 				const float PrevT = (static_cast<float>(cp - 1) / static_cast<float>(NumCheckpoints - 1)) * ClipLen;
-				const int32 Steps = FMath::Max(1, FMath::CeilToInt((TargetT - PrevT) * SafeHz));
-				const float StepDt = (TargetT - PrevT) / static_cast<float>(Steps);
+				const float WallDelta = (TargetT - PrevT) / SafeRateScale;
+				// Up to 24000 substeps/checkpoint (200s @ 120Hz) preserves BOTH StepDt <= 1/SafeHz and exact
+				// Steps * StepDt == WallDelta across long clips and slow RateScale without dropping simulation time.
+				const int32 Steps = FMath::Clamp(FMath::CeilToInt(FMath::Min(WallDelta * SafeHz, 24000.0f)), 1, 24000);
+				const float StepDt = WallDelta / static_cast<float>(Steps);
 				for (int32 s = 1; s <= Steps; ++s)
 				{
 					StepSubstep(FMath::Lerp(PrevT, TargetT, static_cast<float>(s) / static_cast<float>(Steps)), StepDt);
@@ -1312,7 +1358,95 @@ namespace ADO_NS
 					}
 					else
 					{
-						Samp.PelvisFoldBalloonDeltaMm = FMath::Max(0.0f, (CurPelvStandCm - BaselinePelvisFoldStandoffCm) * 10.0f);
+						const float DeltaMm = FMath::Max(0.0f, (CurPelvStandCm - BaselinePelvisFoldStandoffCm) * 10.0f);
+						const bool bIsGravityAlignedLoose = !Report.AppliedGarmentStyle.Equals(TEXT("fitted"), ESearchCase::IgnoreCase) &&
+							Samp.bTorsoFacingDown && (TorsoPitchDeg >= Config.MinTorsoPitchForGravityTentDeg);
+						if (bIsGravityAlignedLoose)
+						{
+							Samp.PelvisGravityDrapeDropMm = DeltaMm;
+						}
+						else
+						{
+							Samp.PelvisFoldBalloonDeltaMm = DeltaMm;
+						}
+					}
+				}
+			}
+
+			// Upright baseline & active horizontal rear-glute/hip shelf overhang ("phantom second butt" jut on all-fours)
+			// Measured strictly in the upper glute/hip band above the floor pool along HorizBackDir.
+			if (bGotPelvis)
+			{
+				const double BandMinZ = FMath::Max(PelvisW.Z - 18.0, FloorZ + 10.0);
+				const double BandMaxZ = PelvisW.Z + 12.0;
+				const FVector NegTorsoXY(-TorsoAxis.X, -TorsoAxis.Y, 0.0);
+				const FVector HorizBackDir = (cp > 0 && Samp.bTorsoFacingDown && NegTorsoXY.Size() >= 0.25)
+					? NegTorsoXY.GetSafeNormal()
+					: FVector(-TorsoFwd.X, -TorsoFwd.Y, 0.0).GetSafeNormal();
+				if (!HorizBackDir.IsNearlyZero() && BandMaxZ > BandMinZ + 2.0)
+				{
+					TArray<float> BodyBacks, GarmBacks;
+					FVector WorstShelfPtW = PelvisW;
+					double BestShelfBack = -DBL_MAX;
+					for (int32 bv = 0; bv < BodyGeo.WorldPositions.Num(); ++bv)
+					{
+						if (BodyGeo.ValidSectionVertexMask.IsValidIndex(bv) && !BodyGeo.ValidSectionVertexMask[bv]) continue;
+						if (bUseBodyBoneMask && BodyArmHeadVertMask[bv]) continue;
+						const FVector& BP = BodyGeo.WorldPositions[bv];
+						if (BP.ContainsNaN() || BP.Z < BandMinZ || BP.Z > BandMaxZ) continue;
+						const FVector RelP = BP - PelvisW;
+						if (FMath::Abs(FVector::DotProduct(RelP, TorsoLeft)) > 18.0) continue;
+						const float BackCm = static_cast<float>(FVector::DotProduct(RelP, HorizBackDir));
+						if (BackCm > 0.0f) BodyBacks.Add(BackCm);
+					}
+					for (int32 gv = 0; gv < GarmGeo.WorldPositions.Num(); ++gv)
+					{
+						if (GarmGeo.ValidSectionVertexMask.IsValidIndex(gv) && !GarmGeo.ValidSectionVertexMask[gv]) continue;
+						if (bUseGarmBoneMask && GarmArmHeadVertMask[gv]) continue;
+						const FVector& GP = GarmGeo.WorldPositions[gv];
+						if (GP.ContainsNaN() || GP.Z < BandMinZ || GP.Z > BandMaxZ) continue;
+						const FVector RelP = GP - PelvisW;
+						if (FMath::Abs(FVector::DotProduct(RelP, TorsoLeft)) > 18.0) continue;
+						const float BackCm = static_cast<float>(FVector::DotProduct(RelP, HorizBackDir));
+						if (BackCm > 0.0f)
+						{
+							GarmBacks.Add(BackCm);
+							if (static_cast<double>(BackCm) > BestShelfBack)
+							{
+								BestShelfBack = static_cast<double>(BackCm);
+								WorstShelfPtW = GP;
+							}
+						}
+					}
+					if (BodyBacks.Num() >= 4 && GarmBacks.Num() >= 4)
+					{
+						BodyBacks.Sort();
+						GarmBacks.Sort();
+						const float CurRearStandCm = ExtremePoseInternal::PercentileSorted(GarmBacks, 0.90f) -
+							ExtremePoseInternal::PercentileSorted(BodyBacks, 0.90f);
+						if (cp == 0)
+						{
+							BaselinePosteriorPelvisStandoffCm = CurRearStandCm;
+						}
+						else if ((TorsoPitchDeg >= 45.0f && Samp.bTorsoFacingDown) || MaxHipFlex >= 70.0f)
+						{
+							const float ShelfMm = FMath::Max(0.0f, (CurRearStandCm - FMath::Max(BaselinePosteriorPelvisStandoffCm, 0.0f)) * 10.0f);
+							Samp.PosteriorPelvisShelfOverhangMm = ShelfMm;
+							if (Config.MaxAllowedPosteriorPelvisShelfMm > 0.0f && ShelfMm > Config.MaxAllowedPosteriorPelvisShelfMm)
+							{
+								FOpticsVertexOffender Off;
+								Off.FrameIndex = cp;
+								Off.IssueType = TEXT("REAR_PELVIS_SHELF_OVERHANG");
+								Off.RegionName = TEXT("PosteriorPelvisShelf");
+								Off.LocationCm = WorstShelfPtW;
+								Off.SeverityMm = ShelfMm;
+								Off.SecondaryMetricMm = CurRearStandCm * 10.0f;
+								Off.Detail = FString::Printf(
+									TEXT("cp=%d(t=%.2fs) RearPelvisShelfDelta=%.1fmm(Abs=%.1fmm) World=(%.1f,%.1f,%.1f)"),
+									cp, TargetT, ShelfMm, CurRearStandCm * 10.0f, WorstShelfPtW.X, WorstShelfPtW.Y, WorstShelfPtW.Z);
+								PushBoundedOpticsOffender(AllOffenders, MoveTemp(Off), 32);
+							}
+						}
 					}
 				}
 			}
@@ -1395,36 +1529,32 @@ namespace ADO_NS
 					float PenMm = 0.0f;
 					if (GarmGrid.IsBodyPointPokingOutOfGarment(BP, BN, PenMm))
 					{
-						const bool bIsKneeOrShin = (bGotKneeL && FVector::DistSquared(BP, KneeLW) <= 22.0 * 22.0) ||
-							(bGotKneeR && FVector::DistSquared(BP, KneeRW) <= 22.0 * 22.0) ||
-							(BP.Z < PelvisToKneeMidZ);
+						const bool bNearKneeBone = (bGotKneeL && FVector::DistSquared(BP, KneeLW) <= 22.0 * 22.0) ||
+							(bGotKneeR && FVector::DistSquared(BP, KneeRW) <= 22.0 * 22.0);
+						const double TorsoLenCm = (bGotPelvis && bGotNeck) ? FVector::Distance(PelvisW, NeckW) : 50.0;
+						const double AlongTorsoCm = bGotPelvis ? FVector::DotProduct(BP - PelvisW, TorsoAxis) : 0.0;
+						// Evaluate UpperTorsoOrAxilla BEFORE the PelvisToKneeMidZ fallback so low-bow / child's-pose
+						// chest & axilla pokes below PelvisToKneeMidZ are never misclassified as KneeOrShin!
+						const bool bIsUpperTorsoOrAxilla = !bNearKneeBone && bGotPelvis && bGotNeck && (AlongTorsoCm > TorsoLenCm * 0.38);
+						const bool bIsKneeOrShin = bNearKneeBone || (!bIsUpperTorsoOrAxilla && (BP.Z < PelvisToKneeMidZ));
+
 						if (bIsKneeOrShin) ++Samp.KneeOrShinPokeVertCount;
+						else if (bIsUpperTorsoOrAxilla) ++Samp.UpperTorsoOrAxillaPokeVertCount;
 						else ++Samp.SeatOrThighPokeVertCount;
 
 						FOpticsVertexOffender Off;
 						Off.VertexIndex = bv;
 						Off.FrameIndex = cp;
-						Off.IssueType = bIsKneeOrShin ? TEXT("KNEE_SHIN_POKE") : TEXT("SEAT_THIGH_POKE");
-						Off.RegionName = bIsKneeOrShin ? TEXT("KneeOrShin") : TEXT("SeatOrThigh");
+						Off.IssueType = bIsKneeOrShin
+							? TEXT("KNEE_SHIN_POKE")
+							: (bIsUpperTorsoOrAxilla ? TEXT("UPPER_TORSO_AXILLA_POKE") : TEXT("SEAT_THIGH_POKE"));
+						Off.RegionName = bIsKneeOrShin
+							? TEXT("KneeOrShin")
+							: (bIsUpperTorsoOrAxilla ? TEXT("UpperTorsoOrAxilla") : TEXT("SeatOrThigh"));
 						Off.LocationCm = BP;
 						Off.SeverityMm = PenMm;
 						Off.Detail = FString::Printf(TEXT("cp=%d(t=%.2fs) %s v=%d Pen=%.1fmm World=(%.1f,%.1f,%.1f)"), cp, TargetT, *Off.IssueType, bv, PenMm, BP.X, BP.Y, BP.Z);
-						if (AllOffenders.Num() < 8)
-						{
-							AllOffenders.Add(MoveTemp(Off));
-						}
-						else
-						{
-							int32 MinIdx = 0;
-							for (int32 oi = 1; oi < AllOffenders.Num(); ++oi)
-							{
-								if (AllOffenders[oi].SeverityMm < AllOffenders[MinIdx].SeverityMm) MinIdx = oi;
-							}
-							if (Off.SeverityMm > AllOffenders[MinIdx].SeverityMm)
-							{
-								AllOffenders[MinIdx] = MoveTemp(Off);
-							}
-						}
+						PushBoundedOpticsOffender(AllOffenders, MoveTemp(Off), 32);
 					}
 				}
 			}
@@ -1467,8 +1597,7 @@ namespace ADO_NS
 		FinalReport.GarmentTargetName = Report.GarmentTargetName;
 		FinalReport.AnimationName = Report.AnimationName;
 
-		AllOffenders.Sort([](const FOpticsVertexOffender& A, const FOpticsVertexOffender& B) { return A.SeverityMm > B.SeverityMm; });
-		if (AllOffenders.Num() > 8) AllOffenders.SetNum(8);
+		FinalizeTopOpticsOffenders(AllOffenders, 16);
 		FinalReport.TopOffenders = MoveTemp(AllOffenders);
 
 		if (!Config.OptionalDiagnosticStripPngPath.IsEmpty() && SnapBody[0].Num() > 0)
@@ -1487,7 +1616,7 @@ namespace ADO_NS
 		}
 
 		FinalReport.SummaryLog = FString::Printf(
-			TEXT("[AgentDataOptics — ExtremePose] %s (%s) Body=%s Garment=%s Anim=%s Style=%s Checkpoints=%d RHI=%s LiveCloth=%d | PeakPitch=%.1fdeg Hip=%.1fdeg Knee=%.1fdeg | GravTent=%.1fmm RearDrop=%.1fdeg(InfoExp=%.1fmm) PelvBal=%.1fmm | FloorSub=%.1fmm(Pool=%.1fcm) StandSnap=%.1fmm(ResRise=%.1fmm) | PokeSeat=%d Knee=%d"),
+			TEXT("[AgentDataOptics — ExtremePose] %s (%s) Body=%s Garment=%s Anim=%s Style=%s Checkpoints=%d RHI=%s LiveCloth=%d | PeakPitch=%.1fdeg Hip=%.1fdeg Knee=%.1fdeg | GravTent=%.1fmm RearDrop=%.1fdeg(InfoExp=%.1fmm) RearShelf=%.1fmm PelvBal=%.1fmm | FloorSub=%.1fmm(Pool=%.1fcm) StandSnap=%.1fmm(ResRise=%.1fmm) | PokeSeat=%d UpperAxilla=%d Knee=%d"),
 			FinalReport.bPassed ? TEXT("PASS") : TEXT("FAIL"),
 			*FinalReport.FailureCode,
 			*FinalReport.BodyTargetName,
@@ -1503,12 +1632,14 @@ namespace ADO_NS
 			FinalReport.PeakBodiceGravityTentDropMm,
 			FinalReport.MinRearHemGravityDropDeg,
 			FinalReport.PeakInformationalRearSkirtExposureMm,
+			FinalReport.PeakPosteriorPelvisShelfMm,
 			FinalReport.PeakPelvisFoldBalloonDeltaMm,
 			FinalReport.WorstFloorSubmergenceMm,
 			FinalReport.PeakFloorPoolSpreadCm,
 			FinalReport.StandUpPeakHemSnapMm,
 			FinalReport.PostStandUpResidualHemRiseMm,
 			FinalReport.PeakSeatOrThighPokeVertCount,
+			FinalReport.PeakUpperTorsoOrAxillaPokeVertCount,
 			FinalReport.PeakKneeOrShinPokeVertCount);
 		ExtremePoseInternal::PopulateReportJson(FinalReport);
 		return FinalReport;

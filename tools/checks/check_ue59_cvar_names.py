@@ -60,6 +60,7 @@ VERIFIED_UE59_CVARS: dict[str, str] = {
     "r.GenerateMeshDistanceFields": "Source/Runtime/Engine/Private/DistanceFieldAtlas.cpp",
     "r.GeometryCollection.Nanite": "Source/Runtime/Experimental/GeometryCollectionEngine/Private/GeometryCollection/GeometryCollectionComponent.cpp",
     "r.HZBOcclusion": "Source/Runtime/Renderer/Private/SceneVisibility.cpp",
+    "r.HairStrands.AutoLOD.Bias": "Plugins/Runtime/HairStrands/Source/HairStrandsCore/Private/GroomManager.cpp",
     "r.HairStrands.SwapType": "Plugins/Runtime/HairStrands/Source/HairStrandsCore/Private/GroomManager.cpp",
     "r.HairStrands.WriteGBufferData": "Source/Runtime/Renderer/Private/HairStrands/HairStrandsComposition.cpp",
     "r.LocalExposure": "Source/Runtime/Core/Private/HAL/ConsoleManager.cpp",
