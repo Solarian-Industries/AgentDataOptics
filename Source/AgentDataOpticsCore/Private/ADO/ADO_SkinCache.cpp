@@ -2903,10 +2903,9 @@ namespace ADO_NS
 				? (bNeedsPhysicsSettle ? 0.15f : 0.0f)
 				: (FMath::Max(TargetTime - PrevTime, 0.0f) / SafeRateScale);
 			const int32 SubSteps = (SafeSubstepHz > 0.0f && SpanDt > 1.0e-4f)
-				? FMath::Clamp(FMath::CeilToInt32(FMath::Min(SpanDt * SafeSubstepHz, 2400.0f)), 1, 2400)
+				? FMath::Clamp(FMath::CeilToInt32(FMath::Min(SpanDt * SafeSubstepHz, 24000.0f)), 1, 24000)
 				: 1;
-			const float RawSubDt = (SubSteps > 0 && SpanDt > 0.0f) ? (SpanDt / static_cast<float>(SubSteps)) : 0.0f;
-			const float SubDt = (SafeSubstepHz > 0.0f) ? FMath::Min(RawSubDt, 1.0f / SafeSubstepHz) : RawSubDt;
+			const float SubDt = (SubSteps > 0 && SpanDt > 0.0f) ? (SpanDt / static_cast<float>(SubSteps)) : 0.0f;
 
 			for (int32 sub = 0; sub < SubSteps; ++sub)
 			{

@@ -467,7 +467,9 @@ namespace ADO_NS
 			return 1.0f;
 		}
 		const float AbsRate = FMath::Abs(Anim->RateScale);
-		return (AbsRate > 1.0e-4f) ? AbsRate : 1.0f;
+		// Fallback to 1.0 on zero/sub-epsilon RateScale (never divide by 1e-3); clamp valid non-zero playback rates
+		// to [0.05, 20.0] (20x slow-mo to 20x fast-forward malformed-asset sanity bound).
+		return (AbsRate > 1.0e-4f) ? FMath::Clamp(AbsRate, 0.05f, 20.0f) : 1.0f;
 	}
 
 	FScopedCompanionFaceSync::FScopedCompanionFaceSync(
