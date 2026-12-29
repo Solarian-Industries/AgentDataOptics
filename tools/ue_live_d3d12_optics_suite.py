@@ -1660,6 +1660,87 @@ def run_suite() -> None:
             f"coldAbl({w9_cold_detail}) surface={w9_surface_ok}",
         )
 
+        # 27. Wave 10 Live GPU Calibration:
+        #     (a) New Wave 10 UFUNCTIONs discovered in GetAgentCapabilitiesJson() (audit_anatomical_pose_delta_optics, run_open_neckline_lean_and_rim_glide_optics)
+        #     (b) Live-GPU Morphology clinical UP:LP / base-footprint / per-breast mL + Two-Mesh 1G Pose-Delta calibration with PNG strip
+        #     (c) Aperture-aware PhysicsAsset collider surface + Open-Neckline fail-closed & report field parity
+        w10_caps_ok = (
+            "audit_anatomical_pose_delta_optics" in lens_names
+            and "run_open_neckline_lean_and_rim_glide_optics" in lens_names
+        )
+        w10_morph_ok = True
+        w10_pd_ok = True
+        w10_morph_detail = "static_only"
+        if tpp_mesh is not None:
+            w10_morph = ado.audit_anatomical_cross_sections_and_continuum_optics(
+                tpp_mesh, 0, -1000.0, "", 45.0, 35.0, 35.0, 60.0, 4.0, "", 256, 0.0, 0.0
+            )
+            w10_morph_json_ok = False
+            try:
+                j_w10_m = json.loads(w10_morph.summary_json)
+                w10_morph_json_ok = (
+                    "upperPoleFraction" in j_w10_m
+                    and "upperPoleShelfBulgeMm" in j_w10_m
+                    and "baseFootprintWidthCm" in j_w10_m
+                    and "lateralSidewinderReachRatio" in j_w10_m
+                    and "meanSingleMoundVolumeMl" in j_w10_m
+                )
+            except Exception:
+                w10_morph_json_ok = False
+            w10_morph_ok = (
+                bool(w10_morph.used_hardware_rhi)
+                and w10_morph.horizontal_loop_segment_count > 10
+                and hasattr(w10_morph, "upper_pole_fraction")
+                and hasattr(w10_morph, "upper_pole_shelf_bulge_mm")
+                and hasattr(w10_morph, "base_footprint_width_cm")
+                and hasattr(w10_morph, "lateral_sidewinder_reach_ratio")
+                and hasattr(w10_morph, "mean_single_mound_volume_ml")
+                and w10_morph_json_ok
+            )
+            p_w10_pd = out_dir / "27_wave10_pose_delta_strip.png"
+            w10_pd = ado.audit_anatomical_pose_delta_optics(
+                tpp_mesh, None, None, 0, "ArmsOverhead", 0.0, -1.0, 140.0, 0.0, 180.0, 25.0, True, p_w10_pd.as_posix(), 256
+            )
+            if _png_ok(p_w10_pd):
+                generated_pngs.append(str(p_w10_pd))
+            w10_pd_json_ok = False
+            try:
+                j_w10_pd = json.loads(w10_pd.summary_json)
+                w10_pd_json_ok = "meanApexLiftMm" in j_w10_pd and "upperPoleStretchRatio" in j_w10_pd
+            except Exception:
+                w10_pd_json_ok = False
+            w10_pd_ok = (
+                bool(w10_pd.used_hardware_rhi)
+                and bool(w10_pd.passed)
+                and w10_pd.detected_arm_raise_delta_deg >= 75.0
+                and _png_ok(p_w10_pd)
+                and w10_pd_json_ok
+            )
+            w10_morph_detail = f"morph(hw={w10_morph.used_hardware_rhi} upFrac={w10_morph.upper_pole_fraction:.2f} baseW={w10_morph.base_footprint_width_cm:.1f}cm) pd(hw={w10_pd.used_hardware_rhi} passed={w10_pd.passed} armDeg={w10_pd.detected_arm_raise_delta_deg:.0f} lift={w10_pd.mean_apex_lift_mm:.1f}mm)"
+
+        w10_pa_null = ado.audit_physics_asset_colliders(
+            None, None, None, None, 0, 2, 15.0, 20.0, 18.0, 35.0, "", 256, None, 0.0, 5.0
+        )
+        w10_on_null = ado.run_open_neckline_lean_and_rim_glide_optics(
+            None, None, None, 0, 0.40, 120.0, 14, True, 28.0, 16.0, 8.0, 18.0, 72.0, 0, True, "", 256
+        )
+        w10_surface_ok = (
+            (not bool(w10_pa_null.passed))
+            and hasattr(w10_pa_null, "detected_anterior_neckline_aperture")
+            and hasattr(w10_pa_null, "sternum_bridge_exposed_above_aperture_mm")
+            and hasattr(w10_pa_null, "sternum_bridge_exposed_primitive_count")
+            and (not bool(w10_on_null.passed))
+            and w10_on_null.failure_code == "OPEN_NECKLINE_INVALID_INPUT"
+            and hasattr(w10_on_null, "peak_anterior_neckline_gape_mm")
+            and hasattr(w10_on_null, "peak_shoulder_saddle_gap_p90_mm")
+            and hasattr(w10_on_null, "honestly_caught_under_bust_on_stand_up")
+        )
+        record(
+            "27_wave10_morphology_aperture_neckline_live_gpu",
+            w10_caps_ok and w10_morph_ok and w10_pd_ok and w10_surface_ok,
+            f"caps={w10_caps_ok} {w10_morph_detail} surface={w10_surface_ok}",
+        )
+
     except Exception as exc:
         record("unhandled_exception", False, f"{type(exc).__name__}: {exc}\n{traceback.format_exc()}")
     finally:

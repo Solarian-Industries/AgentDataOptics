@@ -233,6 +233,167 @@ namespace ADO_NS
 		float BaselineHemAboveFloorCm,
 		bool bHasRearSkirtExtensionAtPitch,
 		const FExtremePoseOpticsConfig& Config = FExtremePoseOpticsConfig());
+
+	// =========================================================================
+	// Loose Low-Cut Top + Asymmetric Forward-Lean Open-Neckline & Rim-Glide Optics
+	// (Dishwashing / Folding Laundry 30-60 deg Forward Lean + Twist + Stand-Up Recovery)
+	// =========================================================================
+
+	struct FOpenNecklineOpticsConfig
+	{
+		/** SkeletalMesh LOD index to audit (default 0). */
+		int32 ActiveLOD = 0;
+
+		/** Initial upright gravity settle warmup duration (sec) at t = 0 before stepping the clip (default 0.40s). */
+		float InitialSettleSec = 0.40f;
+
+		/** Physics sub-stepping frequency (Hz) across the continuous trajectory with zero mid-clip cloth resets (default 120.0 Hz). */
+		float SubstepHz = 120.0f;
+
+		/** Number of evenly-spaced checkpoints across [0 .. ClipLen] (6..32, default 14). */
+		int32 CheckpointCount = 14;
+
+		/** When true on Hardware RHI, reads post-deformer GPU FGPUSkinCache VRAM at every checkpoint (default true). */
+		bool bUseGpuVramReadback = true;
+
+		/** Minimum forward torso pitch (deg) required to activate free anterior neckline gape checks (default 28.0 deg — covers 30-60 deg household forward leans). */
+		float MinTorsoPitchForGapeDeg = 28.0f;
+
+		/** Maximum allowed 90th-percentile shoulder-saddle anchor clearance above body shoulders (mm) before flagging NECKLINE_SHOULDER_SADDLE_FLOATING (default 16.0 mm; <= 0 disables). */
+		float MaxAllowedShoulderSaddleGapMm = 16.0f;
+
+		/** Minimum expected gravity-driven outward/downward separation (mm) of the free anterior neckline rim during forward lean before flagging NECKLINE_ANTERIOR_GAPE_FROZEN_BY_PINNING (default 8.0 mm; <= 0 disables for snug fitted tops). */
+		float MinExpectedAnteriorGapeMm = 8.0f;
+
+		/** Maximum allowed single-step torso-local 1D neckline-rim displacement jump near the chest/apex (mm) before flagging NECKLINE_RIM_DEFORMER_TELEPORT_SNAP (default 18.0 mm; <= 0 disables). */
+		float MaxAllowedRimSingleStepSnapMm = 18.0f;
+
+		/** Maximum allowed sharp 1D neckline-rim discrete bend angle (deg) around a live breast apex before flagging NECKLINE_RIM_APEX_VHOOK_SNAG (default 72.0 deg; <= 0 disables). */
+		float MaxAllowedRimSnagKinkDeg = 72.0f;
+
+		/** Maximum allowed 1D anterior neckline border edge segments piercing straight through interior breast/chest triangles before flagging NECKLINE_RIM_BREAST_PHASE_THROUGH (default 0; < 0 disables). */
+		int32 MaxAllowedRimEdgePierceCount = 0;
+
+		/** Whether to restore animation and cloth simulation states on exit (default true). */
+		bool bRestoreStateOnExit = true;
+
+		/** Optional output path for a pure-C++ 4-panel orthographic diagnostic strip PNG. */
+		FString OptionalDiagnosticStripPngPath;
+
+		/** Per-panel square pixel resolution for the diagnostic strip PNG (default 384). */
+		int32 StripResolution = 384;
+
+		/** Optional external IKRetarget / CopyPoseFromMesh animation driver USkeletalMeshComponent (auto-discovered when null). */
+		USkeletalMeshComponent* OptionalAnimationDriverComponent = nullptr;
+	};
+
+	struct FOpenNecklineCheckpointSample
+	{
+		float TimeSec = 0.0f;
+		float TorsoPitchFromUpDeg = 0.0f;
+		/** True when anterior torso normal tilts downward toward -WorldZ (distinguishing forward lean from backward arch). */
+		bool bTorsoFacingDown = true;
+		/** Asymmetric torso/shoulder axial twist angle (deg) relative to upright baseline. */
+		float TorsoAxialTwistDeg = 0.0f;
+		/** 90th-percentile 3D clearance of shoulder-saddle neckline rim vertices over body shoulders (mm). */
+		float ShoulderSaddleGapP90Mm = 0.0f;
+		/** Gravity-driven outward/downward separation of the free anterior neckline rim from anterior chest wall vs upright baseline (mm). */
+		float AnteriorNecklineGapeMm = 0.0f;
+		/** Signed margin (mm) of closest 1D anterior neckline rim vertex relative to live Left SBP breast apex (> 0 = covered superiorly/medially, ~0 = grazing, < 0 = slipped past apex laterally/inferiorly). */
+		float LeftRimToApexMarginMm = 0.0f;
+		/** Signed margin (mm) of closest 1D anterior neckline rim vertex relative to live Right SBP breast apex (> 0 = covered, ~0 = grazing, < 0 = slipped past). */
+		float RightRimToApexMarginMm = 0.0f;
+		/** Peak single-step torso-local displacement jump (mm) of anterior neckline rim vertices near chest/apex (catches GPU deformer teleport-snaps). */
+		float RimSingleStepSnapMm = 0.0f;
+		/** Peak discrete 1D polyline bend angle (deg) along the anterior neckline rim within 8 cm of either live breast apex (catches V-hook snags). */
+		float RimApexSnagKinkDeg = 0.0f;
+		/** Count of 1D anterior neckline border edge segments piercing straight through interior body breast/chest triangles (catches chord sawing through apex even when endpoints sit outside). */
+		int32 RimEdgeBreastPierceCount = 0;
+		/** Deepest 1D rim-edge penetration behind the body chest/breast surface normal (mm). */
+		float WorstRimEdgePierceDepthMm = 0.0f;
+		bool bAnySideGrazingApex = false;
+		bool bAnySideSlippedPastApex = false;
+	};
+
+	struct FOpenNecklineOpticsReport
+	{
+		bool bPassed = false;
+		bool bUsedHardwareRhi = false;
+		bool bSteppedLiveClothSimulation = false;
+		bool bUsedGpuVramCheckpoints = false;
+		FString BodyTargetName;
+		FString GarmentTargetName;
+		FString AnimationName;
+
+		/**
+		 * Primary failure code (or NONE):
+		 * OPEN_NECKLINE_INVALID_INPUT,
+		 * OPEN_NECKLINE_UNREADABLE_GEOMETRY,
+		 * OPEN_NECKLINE_NO_RIM_LOOP_FOUND,
+		 * NECKLINE_SHOULDER_SADDLE_FLOATING,
+		 * NECKLINE_ANTERIOR_GAPE_FROZEN_BY_PINNING,
+		 * NECKLINE_RIM_DEFORMER_TELEPORT_SNAP,
+		 * NECKLINE_RIM_APEX_VHOOK_SNAG,
+		 * NECKLINE_RIM_BREAST_PHASE_THROUGH,
+		 * NECKLINE_RIM_STANDUP_PHASE_THROUGH.
+		 */
+		FString FailureCode = TEXT("NONE");
+		TArray<FString> FailureCodes;
+
+		int32 EvaluatedCheckpointCount = 0;
+		int32 TotalSimulatedSubsteps = 0;
+		int32 DetectedNecklineRimVertexCount = 0;
+		int32 AnteriorRimVertexCount = 0;
+		int32 ShoulderSaddleVertexCount = 0;
+
+		float PeakTorsoPitchFromUpDeg = 0.0f;
+		float PeakTorsoAxialTwistDeg = 0.0f;
+		bool bReachedForwardLeanPhase = false;
+		bool bReachedStandUpRecoveryPhase = false;
+
+		float PeakShoulderSaddleGapP90Mm = 0.0f;
+		float PeakAnteriorNecklineGapeMm = 0.0f;
+		/** Informational: lowest signed margin of the anterior neckline rim relative to live SBP apices (mm; negative = slipped past apex). */
+		float MinRimToApexMarginMm = 0.0f;
+		float PeakRimSingleStepSnapMm = 0.0f;
+		float PeakRimApexSnagKinkDeg = 0.0f;
+		int32 PeakRimEdgeBreastPierceCount = 0;
+		float WorstRimEdgePierceDepthMm = 0.0f;
+
+		/** Informational "Low-Cut Top Velma Rule" behavioral flags (physically honest drape/slip/catch are NEVER failures by themselves). */
+		bool bDetectedApexGrazing = false;
+		bool bDetectedRimSlippedPastApex = false;
+		bool bRecoveredCleanlyOnStandUp = false;
+		bool bHonestlyCaughtUnderBustOnStandUp = false;
+
+		TArray<FOpenNecklineCheckpointSample> Checkpoints;
+		TArray<FOpticsVertexOffender> TopOffenders;
+		FString DiagnosticStripPngPath;
+		FString SummaryJson;
+		FString SummaryLog;
+	};
+
+	/**
+	 * Deterministic pure-math evaluator over pre-recorded open-neckline lean/twist/stand-up checkpoints
+	 * (used internally by RunOpenNecklineLeanAndRimGlideOptics and for analytical unit-test calibration).
+	 */
+	ADO_API FOpenNecklineOpticsReport EvaluateOpenNecklineFromCheckpoints(
+		const TArray<FOpenNecklineCheckpointSample>& Checkpoints,
+		const FOpenNecklineOpticsConfig& Config = FOpenNecklineOpticsConfig());
+
+	/**
+	 * Continuously steps a loose low-cut top (scoop neck / deep V / oversized tee) + live SBP character across
+	 * asymmetric 30-60 deg forward-lean tasks (dishwashing, folding laundry, leaning + twisting) and stand-up recovery.
+	 * Splits the 1D neckline rim into seated Shoulder Saddles vs free Anterior Neckline Gape, tracks rim trajectory
+	 * against live moving SBP breast apices (catching GPU deformer teleport-snaps & V-hook snags), tests 1D neckline
+	 * border edge segments against live body triangles for chord phase-through, and separates physically honest
+	 * slip/catch-under-bust from illegal stand-up phase-through tunneling.
+	 */
+	ADO_API FOpenNecklineOpticsReport RunOpenNecklineLeanAndRimGlideOptics(
+		UObject* BodyMeshOrComponent,
+		UObject* GarmentMeshOrComponent,
+		UAnimSequenceBase* LeanTaskAnimation,
+		const FOpenNecklineOpticsConfig& Config = FOpenNecklineOpticsConfig());
 }
 
 #endif // ADO_WITH_EXTREME_POSE_OPTICS

@@ -2634,8 +2634,89 @@ namespace ADO_NS
 			}
 		}
 		const double BridgeGarmentMarginCm = FMath::Max(static_cast<double>(EffectiveGarmentThicknessCm) * 3.0, 4.5);
-		auto IsAxialConcavityBridgeSample = [&](const FName BoneName, const FVector& SampleCS) -> bool
+
+		// Aperture-aware sternum bridge detection: compute the garment's actual 3D anterior-medial neckline rim elevation
+		// (strictly on the anterior chest corridor |Lat| <= SternumCorridorHalfLatCm, Fwd >= ChestMidFwd) so a PP_SternumBridge
+		// collider protruding into an open low-cut scoop/V-neck aperture above the fabric rim is caught instead of exempted!
+		double ChestHalfLatCm = 12.0;
+		double ChestMidFwd = 0.0;
 		{
+			TArray<double> UpperHalfLats, UpperMidFwds;
+			const double UpperBandLo = bHasGarmentScope
+				? FMath::Max(BodyMinZ + 0.50 * FMath::Max(BodyMaxZ - BodyMinZ, 10.0), GarmentMinZ + 0.40 * FMath::Max(GarmentMaxZ - GarmentMinZ, 10.0))
+				: (BodyMinZ + 0.55 * FMath::Max(BodyMaxZ - BodyMinZ, 10.0));
+			const double UpperBandHi = bHasGarmentScope ? GarmentMaxZ : (BodyMinZ + 0.90 * FMath::Max(BodyMaxZ - BodyMinZ, 10.0));
+			for (int32 si = 0; si < NumBodySlabs; ++si)
+			{
+				const double SlabZ = BodyMinZ + (static_cast<double>(si) + 0.5) * SlabHCm;
+				if (SlabZ < UpperBandLo || SlabZ > UpperBandHi) continue;
+				const FBodyHorizSlabBounds& SB = BodySlabs[si];
+				if (SB.MaxLat > SB.MinLat + 4.0 && SB.MaxFwd > SB.MinFwd + 2.0)
+				{
+					UpperHalfLats.Add(0.5 * (SB.MaxLat - SB.MinLat));
+					UpperMidFwds.Add(0.5 * (SB.MinFwd + SB.MaxFwd));
+				}
+			}
+			if (UpperHalfLats.Num() > 0)
+			{
+				UpperHalfLats.Sort();
+				UpperMidFwds.Sort();
+				ChestHalfLatCm = FMath::Max(UpperHalfLats[UpperHalfLats.Num() / 2], 5.0);
+				ChestMidFwd = UpperMidFwds[UpperMidFwds.Num() / 2];
+			}
+		}
+		const double SternumCorridorHalfLatCm = FMath::Clamp(ChestHalfLatCm * 0.28, 2.5, 6.5);
+		double DetectedAnteriorApertureZ = GarmentMaxZ;
+		bool bDetectedAnteriorAperture = false;
+		if (bHasGarmentScope && GarmentPos.Num() >= 8)
+		{
+			double MaxAntMedZ = -DBL_MAX;
+			int32 AntMedCount = 0;
+			int32 UpperLateralCount = 0;
+			const double UpperQuarterZ = GarmentMinZ + 0.65 * (GarmentMaxZ - GarmentMinZ);
+			for (const FVector3f& GPf : GarmentPos)
+			{
+				if (GPf.ContainsNaN() || GPf.GetAbsMax() >= 1.0e5f) continue;
+				const FVector GP(GPf);
+				const FVector Rel = GP - BodyMidOrigin;
+				const double Lat = FVector::DotProduct(Rel, CharLeft);
+				const double Fwd = FVector::DotProduct(Rel, CharFwd);
+				const double GZ = FVector::DotProduct(GP, CharUp);
+				if (Fwd >= ChestMidFwd)
+				{
+					if (FMath::Abs(Lat) <= SternumCorridorHalfLatCm)
+					{
+						MaxAntMedZ = FMath::Max(MaxAntMedZ, GZ);
+						++AntMedCount;
+					}
+					else if (GZ >= UpperQuarterZ)
+					{
+						++UpperLateralCount;
+					}
+				}
+			}
+			if (AntMedCount > 0)
+			{
+				DetectedAnteriorApertureZ = MaxAntMedZ;
+				bDetectedAnteriorAperture = (GarmentMaxZ - DetectedAnteriorApertureZ >= 1.5);
+			}
+			else if (UpperLateralCount >= 4)
+			{
+				// Completely open front (vest / bikini / bare cleavage corridor): aperture extends all the way down to GarmentMinZ
+				DetectedAnteriorApertureZ = GarmentMinZ;
+				bDetectedAnteriorAperture = true;
+			}
+			Report.bDetectedAnteriorNecklineAperture = bDetectedAnteriorAperture;
+			Report.DetectedAnteriorNecklineApertureZCm = static_cast<float>(DetectedAnteriorApertureZ);
+		}
+		const double SafeMaxBridgeAboveApertureCm = (Config.MaxAllowedSternumBridgeAboveApertureMm > 0.0f)
+			? (static_cast<double>(Config.MaxAllowedSternumBridgeAboveApertureMm) * 0.1)
+			: DBL_MAX;
+
+		auto EvaluateConcavityBridgeSample = [&](const FName BoneName, const FVector& SampleCS, bool& bOutExposedAboveAperture, float& OutExposedMm) -> bool
+		{
+			bOutExposedAboveAperture = false;
+			OutExposedMm = 0.0f;
 			if (!bHasGarmentScope || NumBodySlabs <= 0) return false;
 			const double Z = FVector::DotProduct(SampleCS, CharUp);
 			if (Z < GarmentMinZ - BridgeGarmentMarginCm || Z > GarmentMaxZ + BridgeGarmentMarginCm)
@@ -2643,7 +2724,8 @@ namespace ADO_NS
 				return false;
 			}
 			const TArray<FString> BToks = TokenizeName(BoneName);
-			const bool bIsAxialBridgeBone = HasAnyStemToken(BToks, { TEXT("pelvis"), TEXT("hips"), TEXT("hip"), TEXT("spine"), TEXT("chest"), TEXT("torso"), TEXT("rib"), TEXT("clavicle") });
+			const bool bIsUpperChestBridgeBone = HasAnyStemToken(BToks, { TEXT("spine"), TEXT("chest"), TEXT("torso"), TEXT("rib"), TEXT("clavicle"), TEXT("sternum"), TEXT("bridge") });
+			const bool bIsAxialBridgeBone = bIsUpperChestBridgeBone || HasAnyStemToken(BToks, { TEXT("pelvis"), TEXT("hips"), TEXT("hip") });
 			if (!bIsAxialBridgeBone) return false;
 			int32 SIdx = FMath::Clamp(FMath::FloorToInt((Z - BodyMinZ) / SlabHCm), 0, NumBodySlabs - 1);
 			if (BodySlabs[SIdx].Hull2D.Num() < 3)
@@ -2678,7 +2760,32 @@ namespace ADO_NS
 				MinEdgeDistSq = FMath::Min(MinEdgeDistSq, FVector2D::DistSquared(Pt, A + AB * T));
 			}
 			// Sample sits strictly inside (or within <= 4.0 mm tangency of) the single local Z-slab's outer 2D convex hull
-			return bInsideHull || (MinEdgeDistSq <= 0.40 * 0.40);
+			const bool bIsBridgeInsideHull = bInsideHull || (MinEdgeDistSq <= 0.40 * 0.40);
+			if (!bIsBridgeInsideHull)
+			{
+				return false;
+			}
+			// On low-cut / open-neckline tops, a sternum/chest bridge protruding anteriorly ABOVE the actual 3D anterior
+			// neckline rim (where no cloth exists!) artificially props the collar rim off the chest — DO NOT exempt it!
+			if (bDetectedAnteriorAperture && bIsUpperChestBridgeBone && Config.MaxAllowedSternumBridgeAboveApertureMm > 0.0f)
+			{
+				const double LocalMidFwd = 0.5 * (SB.MinFwd + SB.MaxFwd);
+				if (Fwd >= LocalMidFwd &&
+					FMath::Abs(Lat) <= SternumCorridorHalfLatCm * 1.15 &&
+					Z > DetectedAnteriorApertureZ + SafeMaxBridgeAboveApertureCm)
+				{
+					bOutExposedAboveAperture = true;
+					OutExposedMm = static_cast<float>((Z - DetectedAnteriorApertureZ) * 10.0);
+					return false;
+				}
+			}
+			return true;
+		};
+		auto IsAxialConcavityBridgeSample = [&](const FName BoneName, const FVector& SampleCS) -> bool
+		{
+			bool bUnusedExp = false;
+			float UnusedMm = 0.0f;
+			return EvaluateConcavityBridgeSample(BoneName, SampleCS, bUnusedExp, UnusedMm);
 		};
 
 		TArray<float> AllProtrusionSamplesMm;
@@ -2717,6 +2824,8 @@ namespace ADO_NS
 			float PrimWorstProtrusionMm = -FLT_MAX;
 			FVector PrimWorstPos = Prim.CenterCS;
 			bool bEvaluatedAnySample = false;
+			float PrimWorstApertureExposedMm = 0.0f;
+			FVector PrimWorstAperturePos = Prim.CenterCS;
 
 			for (const FVector& SPos : Prim.SurfaceSamplesCS)
 			{
@@ -2733,11 +2842,21 @@ namespace ADO_NS
 				}
 				bEvaluatedAnySample = true;
 				float ProtrusionMm = SignedCm * 10.0f;
-				if (ProtrusionMm > SafeMaxProtrusionMm * 0.5f && IsAxialConcavityBridgeSample(Prim.BoneName, SPos))
+				if (ProtrusionMm > SafeMaxProtrusionMm * 0.5f)
 				{
-					++Report.ConcavityBridgeExemptSampleCount;
-					RestVisualDots.Add({ SPos, FColor(65, 210, 185, 195), 1 }); // concavity-bridge teal
-					continue;
+					bool bExposedAboveAperture = false;
+					float ExposedMm = 0.0f;
+					if (EvaluateConcavityBridgeSample(Prim.BoneName, SPos, bExposedAboveAperture, ExposedMm))
+					{
+						++Report.ConcavityBridgeExemptSampleCount;
+						RestVisualDots.Add({ SPos, FColor(65, 210, 185, 195), 1 }); // concavity-bridge teal
+						continue;
+					}
+					if (bExposedAboveAperture && ExposedMm > PrimWorstApertureExposedMm)
+					{
+						PrimWorstApertureExposedMm = ExposedMm;
+						PrimWorstAperturePos = SPos;
+					}
 				}
 				AllProtrusionSamplesMm.Add(FMath::Max(ProtrusionMm, 0.0f));
 				if (ProtrusionMm > PrimWorstProtrusionMm)
@@ -2758,6 +2877,25 @@ namespace ADO_NS
 					DotCol = FColor(250, 185, 40, 210); // caution amber
 				}
 				RestVisualDots.Add({ SPos, DotCol, DotR });
+			}
+
+			if (PrimWorstApertureExposedMm > 0.0f)
+			{
+				++Report.SternumBridgeExposedPrimitiveCount;
+				Report.SternumBridgeExposedAboveApertureMm = FMath::Max(Report.SternumBridgeExposedAboveApertureMm, PrimWorstApertureExposedMm);
+				FPhysicsAssetColliderOffender Off;
+				Off.BoneName = Prim.BoneName.ToString();
+				Off.PrimitiveType = Prim.PrimitiveTypeName;
+				Off.PrimitiveIndex = Prim.PrimitiveIndex;
+				Off.SourceAssetName = Prim.SourceAssetName;
+				Off.IssueType = TEXT("STERNUM_BRIDGE_ABOVE_APERTURE");
+				Off.SeverityMm = PrimWorstApertureExposedMm;
+				Off.LocationCm = PrimWorstAperturePos;
+				Off.Detail = FString::Printf(
+					TEXT("%s[%d] on %s (%s) sternum concavity bridge protrudes %.1f mm above garment anterior neckline aperture Z=%.1f cm (limit %.1f mm; props open low-cut collar off chest)."),
+					*Prim.PrimitiveTypeName, Prim.PrimitiveIndex, *Off.BoneName, *Prim.SourceAssetName,
+					PrimWorstApertureExposedMm, Report.DetectedAnteriorNecklineApertureZCm, Config.MaxAllowedSternumBridgeAboveApertureMm);
+				Offenders.Add(MoveTemp(Off));
 			}
 
 			if (bEvaluatedAnySample && PrimWorstProtrusionMm > Report.WorstColliderSkinProtrusionMm)
@@ -3892,6 +4030,7 @@ namespace ADO_NS
 		if (Report.CenterOutsideGarmentPrimitiveCount > 0) Report.FailureCodes.AddUnique(TEXT("COLLIDER_CENTER_OUTSIDE_REST_GARMENT_NORMAL_FLIP"));
 		if (Report.CrossBonePinchPairCount > 0) Report.FailureCodes.AddUnique(TEXT("COLLIDER_CROSS_BONE_PINCH_TRAP"));
 		if (Report.TrappedInsideGarmentPrimitiveCount > 0) Report.FailureCodes.AddUnique(TEXT("COLLIDER_TRAPPED_INSIDE_GARMENT_AT_FRAME0"));
+		if (Report.SternumBridgeExposedPrimitiveCount > 0) Report.FailureCodes.AddUnique(TEXT("COLLIDER_STERNUM_BRIDGE_EXPOSED_ABOVE_APERTURE"));
 		if (Report.GuillotineTruncatedTaperedCapsuleCount > 0) Report.FailureCodes.AddUnique(TEXT("COLLIDER_TAPERED_CAPSULE_GUILLOTINE_TRUNCATION"));
 		if (Report.OvershootPrimitiveCount > 0) Report.FailureCodes.AddUnique(TEXT("COLLIDER_SKIN_OVERSHOOT_BULGE"));
 		if (Report.MotionMidAirPrimitiveCount > 0) Report.FailureCodes.AddUnique(TEXT("COLLIDER_MIDAIR_PROTRUSION_IN_MOTION"));
@@ -4025,6 +4164,10 @@ namespace ADO_NS
 		Root->SetNumberField(TEXT("trappedInsideGarmentPrimitiveCount"), Report.TrappedInsideGarmentPrimitiveCount);
 		Root->SetNumberField(TEXT("concavityBridgeExemptSampleCount"), Report.ConcavityBridgeExemptSampleCount);
 		Root->SetNumberField(TEXT("outOfGarmentExcludedSkinVertexCount"), Report.OutOfGarmentExcludedSkinVertexCount);
+		Root->SetBoolField(TEXT("detectedAnteriorNecklineAperture"), Report.bDetectedAnteriorNecklineAperture);
+		Root->SetNumberField(TEXT("detectedAnteriorNecklineApertureZCm"), Report.DetectedAnteriorNecklineApertureZCm);
+		Root->SetNumberField(TEXT("sternumBridgeExposedAboveApertureMm"), Report.SternumBridgeExposedAboveApertureMm);
+		Root->SetNumberField(TEXT("sternumBridgeExposedPrimitiveCount"), Report.SternumBridgeExposedPrimitiveCount);
 		Root->SetNumberField(TEXT("worstMotionMidAirGapMm"), Report.WorstMotionMidAirGapMm);
 		Root->SetNumberField(TEXT("worstMotionFrameTimeSec"), Report.WorstMotionFrameTimeSec);
 		Root->SetNumberField(TEXT("motionMidAirPrimitiveCount"), Report.MotionMidAirPrimitiveCount);

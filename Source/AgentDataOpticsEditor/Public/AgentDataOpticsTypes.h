@@ -3864,7 +3864,7 @@ struct AGENTDATAOPTICSEDITOR_API FADOPhysicsAssetColliderOffender
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|PhysicsAsset")
 	FString SourceAssetName;
 
-	/** SKIN_OVERSHOOT, UNCOVERED_SKIN, STEP_CLIFF, DUPLICATE_OVERLAP, or MIDAIR_IN_MOTION. */
+	/** SKIN_OVERSHOOT, UNCOVERED_SKIN, STEP_CLIFF, DUPLICATE_OVERLAP, MIDAIR_IN_MOTION, or STERNUM_BRIDGE_ABOVE_APERTURE. */
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|PhysicsAsset")
 	FString IssueType;
 
@@ -3900,7 +3900,7 @@ struct AGENTDATAOPTICSEDITOR_API FADOPhysicsAssetOpticsReport
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|PhysicsAsset")
 	FString CompanionPhysicsAssetName;
 
-	/** Primary failure code (or NONE): PHYSICS_ASSET_INVALID_TARGET, PHYSICS_ASSET_MISSING, PHYSICS_ASSET_EMPTY, PHYSICS_ASSET_UNREADABLE_MESH, PHYSICS_ASSET_UNREADABLE_ANIMATION, COLLIDER_TAPERED_CAPSULE_GUILLOTINE_TRUNCATION, COLLIDER_CENTER_OUTSIDE_REST_GARMENT_NORMAL_FLIP, COLLIDER_CROSS_BONE_PINCH_TRAP, COLLIDER_TRAPPED_INSIDE_GARMENT_AT_FRAME0, COLLIDER_SKIN_OVERSHOOT_BULGE, COLLIDER_UNCOVERED_LIMB_GAP, COLLIDER_LONGITUDINAL_STEP_CLIFF, COLLIDER_DUPLICATE_OVERLAP, COLLIDER_MIDAIR_PROTRUSION_IN_MOTION. */
+	/** Primary failure code (or NONE): PHYSICS_ASSET_INVALID_TARGET, PHYSICS_ASSET_MISSING, PHYSICS_ASSET_EMPTY, PHYSICS_ASSET_UNREADABLE_MESH, PHYSICS_ASSET_UNREADABLE_ANIMATION, COLLIDER_TAPERED_CAPSULE_GUILLOTINE_TRUNCATION, COLLIDER_CENTER_OUTSIDE_REST_GARMENT_NORMAL_FLIP, COLLIDER_CROSS_BONE_PINCH_TRAP, COLLIDER_TRAPPED_INSIDE_GARMENT_AT_FRAME0, COLLIDER_STERNUM_BRIDGE_EXPOSED_ABOVE_APERTURE, COLLIDER_SKIN_OVERSHOOT_BULGE, COLLIDER_UNCOVERED_LIMB_GAP, COLLIDER_LONGITUDINAL_STEP_CLIFF, COLLIDER_DUPLICATE_OVERLAP, COLLIDER_MIDAIR_PROTRUSION_IN_MOTION. */
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|PhysicsAsset")
 	FString FailureCode;
 
@@ -3993,6 +3993,22 @@ struct AGENTDATAOPTICSEDITOR_API FADOPhysicsAssetOpticsReport
 	/** Count of skin vertices outside garment reach (bare toes/fingers/head or downward plantar sole) excluded from uncovered-skin counts when OptionalGarmentMeshOrComponent is supplied. */
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|PhysicsAsset")
 	int32 OutOfGarmentExcludedSkinVertexCount = 0;
+
+	/** True when OptionalGarmentMeshOrComponent has a detected anterior neckline aperture below its upper shoulder top. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|PhysicsAsset")
+	bool bDetectedAnteriorNecklineAperture = false;
+
+	/** Detected component-space elevation along character UpAxis (cm) of the garment's anterior-medial neckline rim. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|PhysicsAsset")
+	float DetectedAnteriorNecklineApertureZCm = 0.0f;
+
+	/** Peak vertical exposure (mm) of an anterior-medial sternum/chest concavity-bridge collider protruding above the garment's open anterior neckline aperture (propping a low-cut collar off the chest). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|PhysicsAsset")
+	float SternumBridgeExposedAboveApertureMm = 0.0f;
+
+	/** Count of collider primitives with anterior-medial bridge samples exposed above the garment's open neckline aperture. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|PhysicsAsset")
+	int32 SternumBridgeExposedPrimitiveCount = 0;
 
 	/** Maximum distance (mm) any collider surface sweeps into mid-air away from live posed skin during animation or live component pose. */
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|PhysicsAsset")
@@ -4726,6 +4742,22 @@ struct AGENTDATAOPTICSEDITOR_API FADOMorphContinuumTierSample
 	/** Peak anterior projection (cm) from torso midline. */
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Morphology")
 	float AnteriorProjectionCm = 0.0f;
+
+	/** Clinical upper-pole sagittal fraction UP/(UP+LP) (0..1; natural ~0.45..0.52 vs artificial implant-shelf > 0.58). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Morphology")
+	float UpperPoleFraction = 0.0f;
+
+	/** Peak perpendicular outward bulge (mm) of the upper-pole sagittal contour above the upper-entry-to-apex chord. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Morphology")
+	float UpperPoleShelfBulgeMm = 0.0f;
+
+	/** Horizontal caliper base footprint width of each mound from medial to lateral root (cm, averaged L/R). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Morphology")
+	float BaseFootprintWidthCm = 0.0f;
+
+	/** Ratio of lateral mound root reach to ribcage flank half-width (|LatRoot.X| / RibHalfLat; measures lateral sidewinder coverage). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Morphology")
+	float LateralSidewinderReachRatio = 0.0f;
 };
 
 /**
@@ -4749,7 +4781,7 @@ struct AGENTDATAOPTICSEDITOR_API FADOMorphologyOpticsReport
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Morphology")
 	int32 EvaluatedLod = 0;
 
-	/** Primary failure code (MORPH_OPTICS_INVALID_TARGET, MORPH_OPTICS_NO_TORSO_CONTOUR, MORPH_EXCESSIVE_LATERAL_APEX_SPLAY, MORPH_FLAT_HORIZONTAL_UNDERSIDE_PLANK, MORPH_UPPER_PECTORAL_C1_SLOPE_KINK, MORPH_SAGITTAL_SKI_RAMP_BEAK, MORPH_INTRA_MOUND_CONCAVE_SADDLE_DENT, MORPH_PERIPHERAL_SIDE_CURVE_DEFLATION, MORPH_TORPEDO_FLAT_SIDE_WALLS, MORPH_CONTINUUM_VOLUME_NON_MONOTONIC, or NONE). */
+	/** Primary failure code (MORPH_OPTICS_INVALID_TARGET, MORPH_OPTICS_NO_TORSO_CONTOUR, MORPH_EXCESSIVE_LATERAL_APEX_SPLAY, MORPH_FLAT_HORIZONTAL_UNDERSIDE_PLANK, MORPH_UPPER_PECTORAL_C1_SLOPE_KINK, MORPH_UPPER_POLE_IMPLANT_SHELF_RATIO, MORPH_SAGITTAL_SKI_RAMP_BEAK, MORPH_INTRA_MOUND_CONCAVE_SADDLE_DENT, MORPH_PERIPHERAL_SIDE_CURVE_DEFLATION, MORPH_TORPEDO_FLAT_SIDE_WALLS, MORPH_CONTINUUM_VOLUME_NON_MONOTONIC, or NONE). */
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Morphology")
 	FString FailureCode = TEXT("NONE");
 
@@ -4807,9 +4839,37 @@ struct AGENTDATAOPTICSEDITOR_API FADOMorphologyOpticsReport
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Morphology")
 	float InferolateralImfCornerSharpnessDeg = 0.0f;
 
-	/** Enclosed 3D anterior mound prism volume above the ribcage chest-wall baseline (mL == cm^3). */
+	/** Enclosed 3D anterior mound prism volume above the ribcage chest-wall baseline (mL == cm^3; Total = Left + Right). */
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Morphology")
 	float TotalMoundVolumeMl = 0.0f;
+
+	/** Left single-mound enclosed volume (mL == cm^3). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Morphology")
+	float LeftMoundVolumeMl = 0.0f;
+
+	/** Right single-mound enclosed volume (mL == cm^3). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Morphology")
+	float RightMoundVolumeMl = 0.0f;
+
+	/** Mean single-mound enclosed volume (mL == cm^3; 0.5 * (Left + Right), directly comparable to clinical per-breast mL tiers). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Morphology")
+	float MeanSingleMoundVolumeMl = 0.0f;
+
+	/** Clinical upper-pole sagittal fraction UP/(UP+LP) (0..1; natural ~0.45..0.52 vs artificial implant-shelf > 0.58). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Morphology")
+	float UpperPoleFraction = 0.0f;
+
+	/** Peak perpendicular outward bulge (mm) of the upper-pole sagittal contour above the upper-entry-to-apex straight chord (clinical shelf > 14 mm). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Morphology")
+	float UpperPoleShelfBulgeMm = 0.0f;
+
+	/** Horizontal caliper base footprint width of each mound from medial to lateral root (cm, averaged L/R). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Morphology")
+	float BaseFootprintWidthCm = 0.0f;
+
+	/** Ratio of lateral mound root reach to ribcage flank half-width (|LatRoot.X| / RibHalfLat; ~0.70..0.85 narrow tube vs ~0.95..1.08 anatomical sidewinder wrap). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Morphology")
+	float LateralSidewinderReachRatio = 0.0f;
 
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Morphology")
 	bool bContinuumMonotonic = true;
@@ -4825,6 +4885,111 @@ struct AGENTDATAOPTICSEDITOR_API FADOMorphologyOpticsReport
 	FString DiagnosticStripPngPath;
 
 	/** Machine-readable JSON summary including scalar metrics and topOffenders[]. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Morphology")
+	FString SummaryJson;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Morphology")
+	FString SummaryLog;
+};
+
+/**
+ * Same-woman / same-character 1G anatomical pose-delta biomechanics report (Neutral -> ArmsOverhead or ForwardLean):
+ * aligns both states into an invariant upper-ribcage frame and measures torso-local apex lift (mm), anterior gravity
+ * pendulation (mm), IMF vertical shift (mm), upper-pole fascia stretch ratio, and bilateral L/R symmetry.
+ */
+USTRUCT(BlueprintType)
+struct AGENTDATAOPTICSEDITOR_API FADOAnatomicalPoseDeltaReport
+{
+	GENERATED_BODY()
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Morphology")
+	bool bPassed = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Morphology")
+	bool bUsedHardwareRhi = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Morphology")
+	FString NeutralTargetName;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Morphology")
+	FString PosedTargetName;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Morphology")
+	FString AppliedPoseDeltaMode = TEXT("Auto");
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Morphology")
+	int32 EvaluatedLod = 0;
+
+	/** Primary failure code (POSE_DELTA_INVALID_INPUT, POSE_DELTA_UNREADABLE_GEOMETRY, POSE_DELTA_FROZEN_RIGID_TISSUE, POSE_DELTA_EXCESSIVE_TISSUE_EXPLOSION, POSE_DELTA_BILATERAL_ASYMMETRY, MORPH_OPTICS_DISABLED, or NONE). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Morphology")
+	FString FailureCode = TEXT("NONE");
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Morphology")
+	TArray<FString> FailureCodes;
+
+	/** Auto-detected arm elevation delta (deg) between Neutral and Posed states. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Morphology")
+	float DetectedArmRaiseDeltaDeg = 0.0f;
+
+	/** Auto-detected forward torso pitch delta (deg) between Neutral and Posed states. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Morphology")
+	float DetectedTorsoPitchDeltaDeg = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Morphology")
+	float EvaluatedPosedTimeSec = 0.0f;
+
+	/** Torso-local vertical apex shift (+ = upward pectoral-fascia lift on ArmsOverhead, - = downward drop; mm). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Morphology")
+	float LeftApexLiftMm = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Morphology")
+	float RightApexLiftMm = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Morphology")
+	float MeanApexLiftMm = 0.0f;
+
+	/** Torso-local anterior apex pendulation off ribcage (+ = forward gravity hang on ForwardLean; mm). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Morphology")
+	float LeftApexAnteriorPendulationMm = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Morphology")
+	float RightApexAnteriorPendulationMm = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Morphology")
+	float MeanApexAnteriorPendulationMm = 0.0f;
+
+	/** Torso-local outward lateral apex shift (+ = outward lateral migration; mm). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Morphology")
+	float LeftApexLateralShiftMm = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Morphology")
+	float RightApexLateralShiftMm = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Morphology")
+	float MeanApexLateralShiftMm = 0.0f;
+
+	/** Mean 3D torso-local apex displacement magnitude between Neutral and Posed (mm). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Morphology")
+	float MeanApexTotalShiftMm = 0.0f;
+
+	/** Mean vertical shift of the tucked IMF crease along torso UpAxis (mm). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Morphology")
+	float MeanImfVerticalShiftMm = 0.0f;
+
+	/** Upper-pole sagittal arc stretch ratio (Posed / Neutral; > 1.0 = pectoral fascia / tail-of-Spence stretch). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Morphology")
+	float UpperPoleStretchRatio = 1.0f;
+
+	/** Bilateral L/R asymmetry in 3D apex displacement magnitude (mm). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Morphology")
+	float BilateralApexShiftAsymmetryMm = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Morphology")
+	TArray<FADOOpticsVertexOffender> TopOffenders;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Morphology")
+	FString DiagnosticStripPngPath;
+
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Morphology")
 	FString SummaryJson;
 
@@ -6197,6 +6362,179 @@ struct AGENTDATAOPTICSEDITOR_API FADOExtremePoseOpticsReport
 
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
 	TArray<FADOExtremePoseCheckpointSample> Checkpoints;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
+	TArray<FADOOpticsVertexOffender> TopOffenders;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
+	FString DiagnosticStripPngPath;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
+	FString SummaryJson;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
+	FString SummaryLog;
+};
+
+// =============================================================================
+// Loose Low-Cut Top + Asymmetric Forward-Lean Open-Neckline & Rim-Glide Optics
+// =============================================================================
+
+USTRUCT(BlueprintType)
+struct AGENTDATAOPTICSEDITOR_API FADOOpenNecklineCheckpointSample
+{
+	GENERATED_BODY()
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
+	float TimeSec = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
+	float TorsoPitchFromUpDeg = 0.0f;
+
+	/** True when anterior torso normal tilts downward toward -WorldZ (distinguishing forward lean from backward arch). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
+	bool bTorsoFacingDown = true;
+
+	/** Asymmetric torso/shoulder axial twist angle (deg) relative to upright baseline. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
+	float TorsoAxialTwistDeg = 0.0f;
+
+	/** 90th-percentile 3D clearance of shoulder-saddle neckline rim vertices over body shoulders (mm). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
+	float ShoulderSaddleGapP90Mm = 0.0f;
+
+	/** Gravity-driven outward/downward separation of the free anterior neckline rim from anterior chest wall vs upright baseline (mm). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
+	float AnteriorNecklineGapeMm = 0.0f;
+
+	/** Signed margin (mm) of closest 1D anterior neckline rim vertex relative to live Left SBP breast apex (> 0 covered, ~0 grazing, < 0 slipped past). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
+	float LeftRimToApexMarginMm = 0.0f;
+
+	/** Signed margin (mm) of closest 1D anterior neckline rim vertex relative to live Right SBP breast apex (> 0 covered, ~0 grazing, < 0 slipped past). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
+	float RightRimToApexMarginMm = 0.0f;
+
+	/** Peak single-step torso-local displacement jump (mm) of anterior neckline rim vertices near chest/apex. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
+	float RimSingleStepSnapMm = 0.0f;
+
+	/** Peak discrete 1D polyline bend angle (deg) along the anterior neckline rim within 8 cm of either live breast apex. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
+	float RimApexSnagKinkDeg = 0.0f;
+
+	/** Count of 1D anterior neckline border edge segments piercing straight through interior body chest/breast triangles. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
+	int32 RimEdgeBreastPierceCount = 0;
+
+	/** Deepest 1D rim-edge penetration behind the body chest/breast surface normal (mm). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
+	float WorstRimEdgePierceDepthMm = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
+	bool bAnySideGrazingApex = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
+	bool bAnySideSlippedPastApex = false;
+};
+
+USTRUCT(BlueprintType)
+struct AGENTDATAOPTICSEDITOR_API FADOOpenNecklineOpticsReport
+{
+	GENERATED_BODY()
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
+	bool bPassed = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
+	bool bUsedHardwareRhi = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
+	bool bSteppedLiveClothSimulation = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
+	bool bUsedGpuVramCheckpoints = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
+	FString BodyTargetName;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
+	FString GarmentTargetName;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
+	FString AnimationName;
+
+	/** Primary failure code (OPEN_NECKLINE_INVALID_INPUT, OPEN_NECKLINE_UNREADABLE_GEOMETRY, OPEN_NECKLINE_NO_RIM_LOOP_FOUND, NECKLINE_SHOULDER_SADDLE_FLOATING, NECKLINE_ANTERIOR_GAPE_FROZEN_BY_PINNING, NECKLINE_RIM_DEFORMER_TELEPORT_SNAP, NECKLINE_RIM_APEX_VHOOK_SNAG, NECKLINE_RIM_BREAST_PHASE_THROUGH, NECKLINE_RIM_STANDUP_PHASE_THROUGH, EXTREME_POSE_DISABLED, or NONE). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
+	FString FailureCode = TEXT("NONE");
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
+	TArray<FString> FailureCodes;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
+	int32 EvaluatedCheckpointCount = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
+	int32 TotalSimulatedSubsteps = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
+	int32 DetectedNecklineRimVertexCount = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
+	int32 AnteriorRimVertexCount = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
+	int32 ShoulderSaddleVertexCount = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
+	float PeakTorsoPitchFromUpDeg = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
+	float PeakTorsoAxialTwistDeg = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
+	bool bReachedForwardLeanPhase = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
+	bool bReachedStandUpRecoveryPhase = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
+	float PeakShoulderSaddleGapP90Mm = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
+	float PeakAnteriorNecklineGapeMm = 0.0f;
+
+	/** Informational: lowest signed margin of the anterior neckline rim relative to live SBP apices (mm; negative = slipped past apex). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
+	float MinRimToApexMarginMm = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
+	float PeakRimSingleStepSnapMm = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
+	float PeakRimApexSnagKinkDeg = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
+	int32 PeakRimEdgeBreastPierceCount = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
+	float WorstRimEdgePierceDepthMm = 0.0f;
+
+	/** Informational Low-Cut Top Velma Rule flags: physically honest drape/slip/catch are never failures by themselves. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
+	bool bDetectedApexGrazing = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
+	bool bDetectedRimSlippedPastApex = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
+	bool bRecoveredCleanlyOnStandUp = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
+	bool bHonestlyCaughtUnderBustOnStandUp = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
+	TArray<FADOOpenNecklineCheckpointSample> Checkpoints;
 
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
 	TArray<FADOOpticsVertexOffender> TopOffenders;

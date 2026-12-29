@@ -42,6 +42,9 @@ namespace ADO_NS
 		/** Optional Chaos Cloth collision thickness (cm; <= 0 auto-reflects from garment UClothingAssetCommon or defaults to 0.5 cm) used for cross-bone pinch trap checks. */
 		float ClothCollisionThicknessCm = 0.0f;
 
+		/** Max allowed protrusion (mm) of an anterior-medial sternum/chest concavity-bridge collider above the garment's actual 3D anterior neckline aperture before flagging COLLIDER_STERNUM_BRIDGE_EXPOSED_ABOVE_APERTURE (<= 0 disables, default 5.0 mm). */
+		float MaxAllowedSternumBridgeAboveApertureMm = 5.0f;
+
 		/** Optional output path for a 4-panel pure-C++ orthographic diagnostic strip PNG (Front / Side / Back / Motion-or-Top). */
 		FString OptionalDiagnosticStripPngPath;
 
@@ -72,7 +75,7 @@ namespace ADO_NS
 		FString TargetName;
 		FString PhysicsAssetName;
 		FString CompanionPhysicsAssetName;
-		/** Primary failure code (or NONE): PHYSICS_ASSET_INVALID_TARGET, PHYSICS_ASSET_MISSING, PHYSICS_ASSET_EMPTY, PHYSICS_ASSET_UNREADABLE_MESH, PHYSICS_ASSET_UNREADABLE_ANIMATION, COLLIDER_TAPERED_CAPSULE_GUILLOTINE_TRUNCATION, COLLIDER_CENTER_OUTSIDE_REST_GARMENT_NORMAL_FLIP, COLLIDER_CROSS_BONE_PINCH_TRAP, COLLIDER_TRAPPED_INSIDE_GARMENT_AT_FRAME0, COLLIDER_SKIN_OVERSHOOT_BULGE, COLLIDER_UNCOVERED_LIMB_GAP, COLLIDER_LONGITUDINAL_STEP_CLIFF, COLLIDER_DUPLICATE_OVERLAP, COLLIDER_MIDAIR_PROTRUSION_IN_MOTION. */
+		/** Primary failure code (or NONE): PHYSICS_ASSET_INVALID_TARGET, PHYSICS_ASSET_MISSING, PHYSICS_ASSET_EMPTY, PHYSICS_ASSET_UNREADABLE_MESH, PHYSICS_ASSET_UNREADABLE_ANIMATION, COLLIDER_TAPERED_CAPSULE_GUILLOTINE_TRUNCATION, COLLIDER_CENTER_OUTSIDE_REST_GARMENT_NORMAL_FLIP, COLLIDER_CROSS_BONE_PINCH_TRAP, COLLIDER_TRAPPED_INSIDE_GARMENT_AT_FRAME0, COLLIDER_STERNUM_BRIDGE_EXPOSED_ABOVE_APERTURE, COLLIDER_SKIN_OVERSHOOT_BULGE, COLLIDER_UNCOVERED_LIMB_GAP, COLLIDER_LONGITUDINAL_STEP_CLIFF, COLLIDER_DUPLICATE_OVERLAP, COLLIDER_MIDAIR_PROTRUSION_IN_MOTION. */
 		FString FailureCode = TEXT("NONE");
 		TArray<FString> FailureCodes;
 		bool bUsedHardwareRhi = false;
@@ -118,6 +121,15 @@ namespace ADO_NS
 		/** Count of garment-scoped concavity-bridge collider samples (groin/inter-thigh/sternum valleys inside local convex body hull) and out-of-garment skin vertices excluded when OptionalGarmentMeshOrComponent is supplied. */
 		int32 ConcavityBridgeExemptSampleCount = 0;
 		int32 OutOfGarmentExcludedSkinVertexCount = 0;
+
+		/** True when OptionalGarmentMeshOrComponent has a detected anterior neckline aperture below its upper shoulder top. */
+		bool bDetectedAnteriorNecklineAperture = false;
+		/** Detected component-space elevation along character UpAxis (cm) of the garment's anterior-medial neckline rim. */
+		float DetectedAnteriorNecklineApertureZCm = 0.0f;
+		/** Peak vertical exposure (mm) of an anterior-medial sternum/chest concavity-bridge collider protruding above the garment's open anterior neckline aperture (propping a low-cut collar off the chest). */
+		float SternumBridgeExposedAboveApertureMm = 0.0f;
+		/** Count of collider primitives with anterior-medial bridge samples exposed above the garment's open neckline aperture. */
+		int32 SternumBridgeExposedPrimitiveCount = 0;
 
 		/** Maximum distance (mm) any collider surface sweeps into mid-air away from live posed skin during animation or live component pose. */
 		float WorstMotionMidAirGapMm = 0.0f;

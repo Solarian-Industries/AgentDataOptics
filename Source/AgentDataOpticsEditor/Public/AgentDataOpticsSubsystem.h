@@ -910,12 +910,14 @@ public:
 	 * Evaluates Sphere, Sphyl, TaperedCapsule (exact UE 5.9 FTaperedCapsule::PhiWithNormal guillotine truncation check), Box,
 	 * and Convex primitives to catch oversized/protruding capsules, uncovered skin gaps, longitudinal multi-capsule step cliffs,
 	 * stacked duplicate colliders, mid-air motion capsules, collider centers outside rest garments (180-deg normal flip),
-	 * < 2*ClothCollisionThicknessCm cross-bone pinch valleys, and distal arm/hand capsules trapped inside closed garment cones.
+	 * < 2*ClothCollisionThicknessCm cross-bone pinch valleys, distal arm/hand capsules trapped inside closed garment cones,
+	 * and anterior-medial sternum concavity-bridge colliders protruding above a low-cut garment's open 3D neckline aperture
+	 * (COLLIDER_STERNUM_BRIDGE_EXPOSED_ABOVE_APERTURE).
 	 * Emits a pure-C++ 4-panel orthographic diagnostic strip PNG (GPU & -NullRHI).
-	 * Units: mm (protrusion > 0 outside skin, uncovered skin, step cliff, motion mid-air gap), cm (ClothCollisionThicknessCm, locations), sec (frame time).
+	 * Units: mm (protrusion > 0 outside skin, uncovered skin, step cliff, motion mid-air gap, sternum bridge above aperture), cm (ClothCollisionThicknessCm, locations, aperture Z), sec (frame time).
 	 * Failure codes: PHYSICS_ASSET_INVALID_TARGET, PHYSICS_ASSET_MISSING, PHYSICS_ASSET_EMPTY, PHYSICS_ASSET_UNREADABLE_MESH, PHYSICS_ASSET_UNREADABLE_ANIMATION,
 	 * COLLIDER_TAPERED_CAPSULE_GUILLOTINE_TRUNCATION, COLLIDER_CENTER_OUTSIDE_REST_GARMENT_NORMAL_FLIP, COLLIDER_CROSS_BONE_PINCH_TRAP,
-	 * COLLIDER_TRAPPED_INSIDE_GARMENT_AT_FRAME0, COLLIDER_SKIN_OVERSHOOT_BULGE, COLLIDER_UNCOVERED_LIMB_GAP,
+	 * COLLIDER_TRAPPED_INSIDE_GARMENT_AT_FRAME0, COLLIDER_STERNUM_BRIDGE_EXPOSED_ABOVE_APERTURE, COLLIDER_SKIN_OVERSHOOT_BULGE, COLLIDER_UNCOVERED_LIMB_GAP,
 	 * COLLIDER_LONGITUDINAL_STEP_CLIFF, COLLIDER_DUPLICATE_OVERLAP, COLLIDER_MIDAIR_PROTRUSION_IN_MOTION, or NONE.
 	 */
 	UFUNCTION(BlueprintCallable, Category = "AgentDataOptics|PhysicsAsset", meta = (AICallable, AIAccessMode = "Read"))
@@ -933,7 +935,8 @@ public:
 		const FString& OptionalDiagnosticStripPngPath = TEXT(""),
 		int32 StripResolution = 384,
 		UObject* OptionalGarmentMeshOrComponent = nullptr,
-		float ClothCollisionThicknessCm = 0.0f);
+		float ClothCollisionThicknessCm = 0.0f,
+		float MaxAllowedSternumBridgeAboveApertureMm = 5.0f);
 
 	/**
 	 * Audits a garment or character mesh/component's vertical outer silhouette continuity (R_left(Z), R_right(Z),
@@ -1043,13 +1046,15 @@ public:
 	 * to build arm-free horizontal torso loops AND double-valued overhang sagittal meridian chains that walk continuously
 	 * around tucked under-breast/IMF overhangs where front depth buffers are blind. Optionally sweeps a comma-separated
 	 * MorphTarget continuum in one FCaptureSession (e.g. "Flat,Small,Medium,Large,ExtraLarge" or "Base:0,Bust:0.5,Bust:1",
-	 * restoring curve weights on exit) to verify strictly monotonic enclosed mL prism volume growth. Emits a pure-C++ 4-panel
-	 * scientific cross-section & multi-tier continuum overlay PNG (Live GPU & -NullRHI).
-	 * Units: deg (splay, C1 pec kink, sagittal beak included angle, IMF corner sharpness), mm (bottom flat plank, intra-mound dent), cm (elevation [pelvis-relative or world Z], IMF overhang drop), mL == cm^3 (enclosed mound volume).
+	 * restoring curve weights on exit) to verify strictly monotonic enclosed mL prism volume growth, clinical Upper-Pole
+	 * fraction UP/(UP+LP) & upper-pole shelf bulge (optional opt-in gate MORPH_UPPER_POLE_IMPLANT_SHELF_RATIO), caliper
+	 * base footprint width (cm), and lateral sidewinder reach ratio. Emits a pure-C++ 4-panel scientific cross-section &
+	 * multi-tier continuum overlay PNG (Live GPU & -NullRHI).
+	 * Units: deg (splay, C1 pec kink, sagittal beak included angle, IMF corner sharpness), mm (bottom flat plank, intra-mound dent, upper-pole shelf bulge), cm (elevation [pelvis-relative or world Z], IMF overhang drop, base footprint width), 0..1 (UpperPoleFraction, LateralWallFlatnessRatio), mL == cm^3 (total/left/right/mean-single mound volume).
 	 * Failure codes: MORPH_OPTICS_INVALID_TARGET, MORPH_OPTICS_NO_TORSO_CONTOUR, MORPH_EXCESSIVE_LATERAL_APEX_SPLAY,
-	 * MORPH_FLAT_HORIZONTAL_UNDERSIDE_PLANK, MORPH_UPPER_PECTORAL_C1_SLOPE_KINK, MORPH_SAGITTAL_SKI_RAMP_BEAK,
-	 * MORPH_INTRA_MOUND_CONCAVE_SADDLE_DENT, MORPH_PERIPHERAL_SIDE_CURVE_DEFLATION, MORPH_TORPEDO_FLAT_SIDE_WALLS,
-	 * MORPH_CONTINUUM_VOLUME_NON_MONOTONIC, or NONE.
+	 * MORPH_FLAT_HORIZONTAL_UNDERSIDE_PLANK, MORPH_UPPER_PECTORAL_C1_SLOPE_KINK, MORPH_UPPER_POLE_IMPLANT_SHELF_RATIO,
+	 * MORPH_SAGITTAL_SKI_RAMP_BEAK, MORPH_INTRA_MOUND_CONCAVE_SADDLE_DENT, MORPH_PERIPHERAL_SIDE_CURVE_DEFLATION,
+	 * MORPH_TORPEDO_FLAT_SIDE_WALLS, MORPH_CONTINUUM_VOLUME_NON_MONOTONIC, or NONE.
 	 */
 	UFUNCTION(BlueprintCallable, Category = "AgentDataOptics|Morphology", meta = (AICallable, AIAccessMode = "Read"))
 	FADOMorphologyOpticsReport AuditAnatomicalCrossSectionsAndContinuumOptics(
@@ -1062,6 +1067,36 @@ public:
 		float MaxAllowedUpperPecKinkDeg = 26.0f,
 		float MinAllowedApexIncludedAngleDeg = 72.0f,
 		float MaxAllowedIntraMoundDentMm = 2.5f,
+		const FString& OptionalDiagnosticStripPngPath = TEXT(""),
+		int32 StripResolution = 384,
+		float MaxAllowedUpperPoleFraction = 0.0f,
+		float MaxAllowedUpperPoleShelfBulgeMm = 0.0f);
+
+	/**
+	 * Same-woman / same-character 1G pose-delta biomechanics ruler (Neutral -> ArmsOverhead or ForwardLean):
+	 * aligns Neutral and Posed states into an invariant upper-ribcage frame (subtracting rigid torso pitch & translation)
+	 * and slices exact arm-free 3D triangles to measure torso-local apex lift (+ upward mm), anterior gravity pendulation
+	 * (+ forward mm), lateral shift (mm), IMF vertical shift (mm), upper-pole fascia stretch ratio, and bilateral L/R symmetry.
+	 * Works on BOTH paired 3D scans (Neutral + Posed UStaticMesh / USkeletalMesh) AND live rigged characters evaluated via
+	 * an animation clip or synthetic overhead arm-raise pose. Emits a pure-C++ 4-panel Neutral-vs-Posed overlay PNG.
+	 * Units: mm (apex lift, anterior pendulation, lateral shift, total 3D shift, IMF shift, bilateral asymmetry), deg (arm raise & torso pitch deltas), ratio (UpperPoleStretchRatio), sec (animation times).
+	 * Failure codes: POSE_DELTA_INVALID_INPUT, POSE_DELTA_UNREADABLE_GEOMETRY, POSE_DELTA_FROZEN_RIGID_TISSUE,
+	 * POSE_DELTA_EXCESSIVE_TISSUE_EXPLOSION, POSE_DELTA_BILATERAL_ASYMMETRY, MORPH_OPTICS_DISABLED, or NONE.
+	 */
+	UFUNCTION(BlueprintCallable, Category = "AgentDataOptics|Morphology", meta = (AICallable, AIAccessMode = "Read"))
+	FADOAnatomicalPoseDeltaReport AuditAnatomicalPoseDeltaOptics(
+		UObject* NeutralTargetMeshOrComponent,
+		UObject* OptionalPosedTargetMeshOrComponent = nullptr,
+		UAnimSequenceBase* OptionalPoseAnimation = nullptr,
+		int32 ActiveLOD = 0,
+		const FString& PoseEvalMode = TEXT("Auto"),
+		float NeutralTimeSec = 0.0f,
+		float PosedTimeSec = -1.0f,
+		float SyntheticArmRaiseDeg = 140.0f,
+		float MinExpectedApexShiftMm = 0.0f,
+		float MaxAllowedApexShiftMm = 180.0f,
+		float MaxAllowedBilateralAsymmetryMm = 25.0f,
+		bool bRestoreStateOnExit = true,
 		const FString& OptionalDiagnosticStripPngPath = TEXT(""),
 		int32 StripResolution = 384);
 
@@ -1392,6 +1427,43 @@ public:
 		float MaxAllowedQuadrupedHandFloorGapMm = 20.0f,
 		float MaxAllowedQuadrupedThumbBelowPalmMm = 12.0f,
 		int32 MaxAllowedFloorHemSelfIntersectionCount = 6);
+
+	/**
+	 * Continuously steps a loose low-cut top (scoop neck / deep V / oversized tee) + live SBP character across
+	 * asymmetric 30-60 deg forward-lean tasks (dishwashing, folding laundry, leaning + twisting) and stand-up recovery
+	 * with zero mid-clip cloth resets. Splits the 1D neckline rim loop into seated Shoulder Saddles (catching hover
+	 * NECKLINE_SHOULDER_SADDLE_FLOATING) vs free Anterior Neckline Gape under gravity (catching full-ring pinning
+	 * NECKLINE_ANTERIOR_GAPE_FROZEN_BY_PINNING), tracks rim trajectory against live moving SBP breast apices (catching
+	 * GPU deformer single-step teleport snaps NECKLINE_RIM_DEFORMER_TELEPORT_SNAP and sharp 1D apex V-hook snags
+	 * NECKLINE_RIM_APEX_VHOOK_SNAG), tests 1D anterior neckline border edges against torso-only body triangles for
+	 * chord phase-through (NECKLINE_RIM_BREAST_PHASE_THROUGH), and enforces the Low-Cut Top Velma Rule separating
+	 * physically honest slip & catch-under-bust (bHonestlyCaughtUnderBustOnStandUp) from illegal stand-up phase-through
+	 * (NECKLINE_RIM_STANDUP_PHASE_THROUGH). Emits a pure-C++ 4-panel orthographic diagnostic strip PNG.
+	 * Units: deg (torso pitch, axial twist, rim snag kink), mm (shoulder saddle gap, anterior gape, rim-to-apex margin, single-step snap, pierce depth), Hz (substeps), sec (settle).
+	 * Failure codes: OPEN_NECKLINE_INVALID_INPUT, OPEN_NECKLINE_UNREADABLE_GEOMETRY, OPEN_NECKLINE_NO_RIM_LOOP_FOUND,
+	 * NECKLINE_SHOULDER_SADDLE_FLOATING, NECKLINE_ANTERIOR_GAPE_FROZEN_BY_PINNING, NECKLINE_RIM_DEFORMER_TELEPORT_SNAP,
+	 * NECKLINE_RIM_APEX_VHOOK_SNAG, NECKLINE_RIM_BREAST_PHASE_THROUGH, NECKLINE_RIM_STANDUP_PHASE_THROUGH,
+	 * EXTREME_POSE_DISABLED, or NONE.
+	 */
+	UFUNCTION(BlueprintCallable, Category = "AgentDataOptics|ExtremePose", meta = (AICallable, AIAccessMode = "Read"))
+	FADOOpenNecklineOpticsReport RunOpenNecklineLeanAndRimGlideOptics(
+		UObject* BodyMeshOrComponent,
+		UObject* GarmentMeshOrComponent,
+		UAnimSequenceBase* LeanTaskAnimation,
+		int32 ActiveLOD = 0,
+		float InitialSettleSec = 0.40f,
+		float SubstepHz = 120.0f,
+		int32 CheckpointCount = 14,
+		bool bUseGpuVramReadback = true,
+		float MinTorsoPitchForGapeDeg = 28.0f,
+		float MaxAllowedShoulderSaddleGapMm = 16.0f,
+		float MinExpectedAnteriorGapeMm = 8.0f,
+		float MaxAllowedRimSingleStepSnapMm = 18.0f,
+		float MaxAllowedRimSnagKinkDeg = 72.0f,
+		int32 MaxAllowedRimEdgePierceCount = 0,
+		bool bRestoreStateOnExit = true,
+		const FString& OptionalDiagnosticStripPngPath = TEXT(""),
+		int32 StripResolution = 384);
 
 	/**
 	 * Optional Bridge to GameAssetPipeline Tier-2 Learned Optics (scripts/data_optics.py character).
