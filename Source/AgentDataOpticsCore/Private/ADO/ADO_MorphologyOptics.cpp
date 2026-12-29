@@ -9,6 +9,8 @@
 #include "ADO/ADO_RhiGuards.h"
 #include "ADO/ADO_Types.h"
 
+#include "Animation/AnimSequenceBase.h"
+#include "Animation/AnimSingleNodeInstance.h"
 #include "Animation/MorphTarget.h"
 #include "AnimationRuntime.h"
 #include "Components/PrimitiveComponent.h"
@@ -533,7 +535,9 @@ namespace ADO_NS
 			DrawMetricRow(FString::Printf(TEXT("DENT: %.2f MM  HALO: %d"), Report.IntraMoundConcaveDentMm, Report.PeripheralGhostHaloInflectionCount),
 				Report.FailureCodes.Contains(TEXT("MORPH_INTRA_MOUND_CONCAVE_SADDLE_DENT")) ||
 				Report.FailureCodes.Contains(TEXT("MORPH_PERIPHERAL_SIDE_CURVE_DEFLATION")));
-			DrawMetricRow(FString::Printf(TEXT("IMF DROP: %.2f CM  VOL: %.0f ML"), Report.ImfOverhangDropCm, Report.TotalMoundVolumeMl),
+			DrawMetricRow(FString::Printf(TEXT("UP:LP %.2f BULGE %.1fMM BW %.1fCM"), Report.UpperPoleFraction, Report.UpperPoleShelfBulgeMm, Report.BaseFootprintWidthCm),
+				Report.FailureCodes.Contains(TEXT("MORPH_UPPER_POLE_IMPLANT_SHELF_RATIO")));
+			DrawMetricRow(FString::Printf(TEXT("IMF DROP: %.2f CM  VOL: %.0f ML"), Report.ImfOverhangDropCm, Report.MeanSingleMoundVolumeMl),
 				!Report.bContinuumMonotonic);
 
 			const int32 HdrScale = (PanelRes >= 280) ? 2 : 1;
@@ -556,12 +560,13 @@ namespace ADO_NS
 				Report.UpperBoundaryC1KinkDeg,
 				Report.ApexSagittalBeakAngleDeg);
 			const FString Line2 = FString::Printf(
-				TEXT("DENT=%.2fMM HALO=%d WALLFLAT=%.2f IMFDROP=%.2fCM VOL=%.1fML TIERS=%d"),
+				TEXT("DENT=%.2fMM UPLP=%.2f BULGE=%.1fMM BW=%.1fCM VOL=%.0fML(1x=%.0f) TIERS=%d"),
 				Report.IntraMoundConcaveDentMm,
-				Report.PeripheralGhostHaloInflectionCount,
-				Report.LateralWallFlatnessRatio,
-				Report.ImfOverhangDropCm,
+				Report.UpperPoleFraction,
+				Report.UpperPoleShelfBulgeMm,
+				Report.BaseFootprintWidthCm,
 				Report.TotalMoundVolumeMl,
+				Report.MeanSingleMoundVolumeMl,
 				Report.ContinuumTiers.Num());
 			const int32 Scale1 = (Line1.Len() * 12 + 28 <= CanvasW) ? 2 : 1;
 			const int32 Scale2 = (Line2.Len() * 12 + 28 <= CanvasW) ? 2 : 1;
@@ -819,6 +824,10 @@ namespace ADO_NS
 			float RightVolMl = 0.0f;
 			float TotalVolMl = 0.0f;
 			float AnteriorProjCm = 0.0f;
+			float UpperPoleFraction = 0.0f;
+			float UpperPoleShelfBulgeMm = 0.0f;
+			float BaseFootprintWidthCm = 0.0f;
+			float LateralSidewinderReachRatio = 0.0f;
 		};
 
 		FSingleTierEvalResult WorstOrFinalEval;
@@ -1139,13 +1148,17 @@ namespace ADO_NS
 				double& OutApexLat,
 				FVector2D& OutBaseMid,
 				FVector2D& OutApexTip,
-				FVector2D& OutMeridianDir2D) -> double
+				FVector2D& OutMeridianDir2D,
+				double& OutBaseWidthCm,
+				double& OutSidewinderRatio) -> double
 			{
 				const double SignX = bIsLeft ? 1.0 : -1.0;
 				OutApexLat = SignX * (RibHalfLat * 0.45);
 				OutBaseMid = FVector2D(OutApexLat, MidTorsoFwd + RibAntDepth * 0.85);
 				OutApexTip = OutBaseMid;
 				OutMeridianDir2D = FVector2D(0.0, 1.0);
+				OutBaseWidthCm = 0.0;
+				OutSidewinderRatio = 0.0;
 				if (PerimPtsMedToLat.Num() < 4) return 0.0;
 
 				// Deduplicate only consecutive near-coincident perimeter vertices so double-valued lateral overhangs remain intact!
@@ -1242,6 +1255,18 @@ namespace ADO_NS
 					MoundOnly.Sort([](const FVector2D& A, const FVector2D& B) { return A.X < B.X; });
 					const double DentMm = MorphologyOpticsInternal::ComputeMaxConcaveDeficitBelowUpperHullCm(MoundOnly) * 10.0;
 					Eval.IntraDentMm = FMath::Max(Eval.IntraDentMm, static_cast<float>(DentMm));
+
+					// Horizontal caliper base footprint width (cm) & lateral "sidewinder" ribcage wrap ratio
+					const double BasePromFloor = FMath::Max(BestProm * 0.15, 0.15);
+					int32 LoBase = BestIdx;
+					while (LoBase > 0 && EnvProms[LoBase - 1] >= BasePromFloor) --LoBase;
+					int32 HiBase = BestIdx;
+					while (HiBase + 1 < Env.Num() && EnvProms[HiBase + 1] >= BasePromFloor) ++HiBase;
+					if (HiBase > LoBase)
+					{
+						OutBaseWidthCm = FVector2D::Distance(Env[LoBase], Env[HiBase]);
+						OutSidewinderRatio = (RibHalfLat > 1.0) ? (FMath::Abs(Env[HiBase].X) / RibHalfLat) : 0.0;
+					}
 				}
 
 				// Peripheral ghost-halo inflection reversals & lateral-wall flatness along the outer lateral wall (BestIdx -> LatRoot)
@@ -1287,12 +1312,18 @@ namespace ADO_NS
 			double ApexLatL = RibHalfLat * 0.42;
 			double ApexLatR = -RibHalfLat * 0.42;
 			FVector2D MeridianDirL(0.0, 1.0), MeridianDirR(0.0, 1.0);
-			const double SplayL = AnalyzeMoundHorizHalf(LeftAntPts, true, ApexLatL, Viz.LeftBaseMid, Viz.LeftApexTip, MeridianDirL);
-			const double SplayR = AnalyzeMoundHorizHalf(RightAntPts, false, ApexLatR, Viz.RightBaseMid, Viz.RightApexTip, MeridianDirR);
+			double BaseWidthL = 0.0, BaseWidthR = 0.0;
+			double SidewinderL = 0.0, SidewinderR = 0.0;
+			const double SplayL = AnalyzeMoundHorizHalf(LeftAntPts, true, ApexLatL, Viz.LeftBaseMid, Viz.LeftApexTip, MeridianDirL, BaseWidthL, SidewinderL);
+			const double SplayR = AnalyzeMoundHorizHalf(RightAntPts, false, ApexLatR, Viz.RightBaseMid, Viz.RightApexTip, MeridianDirR, BaseWidthR, SidewinderR);
 			Eval.SplayDeg = static_cast<float>((SplayL > 0.0 && SplayR > 0.0) ? (0.5 * (SplayL + SplayR)) : FMath::Max(SplayL, SplayR));
+			Eval.BaseFootprintWidthCm = static_cast<float>((BaseWidthL > 0.0 && BaseWidthR > 0.0) ? (0.5 * (BaseWidthL + BaseWidthR)) : FMath::Max(BaseWidthL, BaseWidthR));
+			Eval.LateralSidewinderReachRatio = static_cast<float>((SidewinderL > 0.0 && SidewinderR > 0.0) ? (0.5 * (SidewinderL + SidewinderR)) : FMath::Max(SidewinderL, SidewinderR));
 
 			// Slice Left & Right Mound Meridian Planes (reduces to sagittal Lat == ApexLat when MeridianDir == (0, 1),
 			// and rotates cleanly with splayed mounds so flat underside planks & IMF overhangs are never grazed sideways!)
+			double SumUpFrac = 0.0;
+			int32 ValidUpFracCnt = 0;
 			auto AnalyzeSagittalMeridian = [&](
 				const FVector2D& PlaneAnchor2D,
 				const FVector2D& BaseRib2D,
@@ -1467,11 +1498,87 @@ namespace ADO_NS
 					{
 						Eval.ImfOverhangCm = FMath::Max(Eval.ImfOverhangCm, static_cast<float>(MaxPostLowImfElev - MinUndersideElev));
 					}
+
+					// 3b. Clinical Upper-Pole : Lower-Pole sagittal anterior area fraction UP/(UP+LP) & upper-pole shelf bulge (mm)
+					// Walk upward from ApexIdx to the upper pectoral mound entry root and downward to the lower IMF root using
+					// the same local ribcage chest-wall baseline (<= 15% relief), integrating signed Green's theorem anterior area
+					// above vs below the horizontal apex meridian (so double-valued tucked IMF overhang air pockets subtract cleanly
+					// instead of double-counting; Mallucci & Branford 2012 clinical definition: natural ~0.42..0.52, shelf > 0.56).
+					const double SternumAlongMeridian = SternumMinAntFwd * MeridianDir2D.Y;
+					const double BaseRefFwd = FMath::Min(BaseRibProj, SternumAlongMeridian);
+					const double MaxUpSearchCm = FMath::Clamp(TorsoHalfLat * 0.90, 7.0, 18.0);
+					int32 UpperEntryIdx = ApexIdx;
+					for (int32 i = ApexIdx - 1; i >= 0; --i)
+					{
+						if (Chain[i].Y - ApexPt.Y > MaxUpSearchCm) break;
+						UpperEntryIdx = i;
+						if ((Chain[i].X - BaseRefFwd) <= MoundReliefEst * 0.15)
+						{
+							break;
+						}
+					}
+					int32 LowerRootIdx = ApexIdx;
+					const double MaxLoSearchCm = FMath::Clamp(TorsoHalfLat * 1.05, 8.0, 22.0);
+					for (int32 i = ApexIdx + 1; i < Chain.Num(); ++i)
+					{
+						if (ApexPt.Y - Chain[i].Y > MaxLoSearchCm) break;
+						LowerRootIdx = i;
+						if ((Chain[i].X - BaseRefFwd) <= MoundReliefEst * 0.15)
+						{
+							break;
+						}
+						if (i > ApexIdx + 2 && Chain[i].Y > MinUndersideElev + 0.05 && Chain[i].X < ApexPt.X - 0.3 &&
+							(PeakFwd - Chain[i].X) >= MoundReliefEst * 0.65)
+						{
+							break;
+						}
+					}
+					double UpperAreaCm2 = 0.0;
+					for (int32 i = UpperEntryIdx; i < ApexIdx; ++i)
+					{
+						// Signed dZ (descending from UpperEntry -> Apex -> positive)
+						const double DZ = Chain[i].Y - Chain[i + 1].Y;
+						const double MeanProj = 0.5 * (FMath::Max(Chain[i].X - BaseRefFwd, 0.0) + FMath::Max(Chain[i + 1].X - BaseRefFwd, 0.0));
+						UpperAreaCm2 += DZ * MeanProj;
+					}
+					double LowerAreaCm2 = 0.0;
+					for (int32 i = ApexIdx; i < LowerRootIdx; ++i)
+					{
+						// Signed dZ (descending down lower pole -> positive; ascending back into tucked IMF overhang -> negative air subtraction!)
+						const double DZ = Chain[i].Y - Chain[i + 1].Y;
+						const double MeanProj = 0.5 * (FMath::Max(Chain[i].X - BaseRefFwd, 0.0) + FMath::Max(Chain[i + 1].X - BaseRefFwd, 0.0));
+						LowerAreaCm2 += DZ * MeanProj;
+					}
+					UpperAreaCm2 = FMath::Max(UpperAreaCm2, 0.0);
+					LowerAreaCm2 = FMath::Max(LowerAreaCm2, 0.0);
+					if (UpperAreaCm2 + LowerAreaCm2 >= 1.5)
+					{
+						SumUpFrac += UpperAreaCm2 / (UpperAreaCm2 + LowerAreaCm2);
+						++ValidUpFracCnt;
+					}
+					const FVector2D UpChord = ApexPt - Chain[UpperEntryIdx];
+					if (UpperEntryIdx < ApexIdx - 1 && UpChord.SizeSquared() >= 1.5 * 1.5)
+					{
+						FVector2D OutN(-UpChord.Y, UpChord.X);
+						OutN.Normalize();
+						if (OutN.X < 0.0) OutN = -OutN; // Ensure +Fwd (anterior outward) normal
+						double MaxBulgeCm = 0.0;
+						for (int32 i = UpperEntryIdx + 1; i < ApexIdx; ++i)
+						{
+							const double BulgeCm = FVector2D::DotProduct(Chain[i] - Chain[UpperEntryIdx], OutN);
+							if (BulgeCm > MaxBulgeCm) MaxBulgeCm = BulgeCm;
+						}
+						Eval.UpperPoleShelfBulgeMm = FMath::Max(Eval.UpperPoleShelfBulgeMm, static_cast<float>(MaxBulgeCm * 10.0));
+					}
 				}
 			};
 
 			AnalyzeSagittalMeridian(Viz.LeftApexTip, Viz.LeftBaseMid, MeridianDirL, Viz.LeftSagChain, Eval.LeftSagSegs);
 			AnalyzeSagittalMeridian(Viz.RightApexTip, Viz.RightBaseMid, MeridianDirR, Viz.RightSagChain, Eval.RightSagSegs);
+			if (ValidUpFracCnt > 0)
+			{
+				Eval.UpperPoleFraction = static_cast<float>(SumUpFrac / static_cast<double>(ValidUpFracCnt));
+			}
 
 			// 4. Enclosed 3D anterior mound prism volume above ribcage chest-wall baseline (mL == cm^3)
 			{
@@ -1550,6 +1657,10 @@ namespace ADO_NS
 			TierSample.BottomFlatPlankSpanMm = Eval.BottomPlankMm;
 			TierSample.ImfOverhangDropCm = Eval.ImfOverhangCm;
 			TierSample.AnteriorProjectionCm = Eval.AnteriorProjCm;
+			TierSample.UpperPoleFraction = Eval.UpperPoleFraction;
+			TierSample.UpperPoleShelfBulgeMm = Eval.UpperPoleShelfBulgeMm;
+			TierSample.BaseFootprintWidthCm = Eval.BaseFootprintWidthCm;
+			TierSample.LateralSidewinderReachRatio = Eval.LateralSidewinderReachRatio;
 			Report.ContinuumTiers.Add(TierSample);
 
 			if (!bHasAnyValidEval)
@@ -1573,7 +1684,13 @@ namespace ADO_NS
 				WorstOrFinalEval.ApexBeakDeg = FMath::Min(WorstOrFinalEval.ApexBeakDeg, Eval.ApexBeakDeg);
 				WorstOrFinalEval.ImfOverhangCm = FMath::Max(WorstOrFinalEval.ImfOverhangCm, Eval.ImfOverhangCm);
 				WorstOrFinalEval.ImfCornerSharpnessDeg = FMath::Max(WorstOrFinalEval.ImfCornerSharpnessDeg, Eval.ImfCornerSharpnessDeg);
+				WorstOrFinalEval.LeftVolMl = Eval.LeftVolMl;
+				WorstOrFinalEval.RightVolMl = Eval.RightVolMl;
 				WorstOrFinalEval.TotalVolMl = Eval.TotalVolMl;
+				WorstOrFinalEval.UpperPoleFraction = FMath::Max(WorstOrFinalEval.UpperPoleFraction, Eval.UpperPoleFraction);
+				WorstOrFinalEval.UpperPoleShelfBulgeMm = FMath::Max(WorstOrFinalEval.UpperPoleShelfBulgeMm, Eval.UpperPoleShelfBulgeMm);
+				WorstOrFinalEval.BaseFootprintWidthCm = Eval.BaseFootprintWidthCm;
+				WorstOrFinalEval.LateralSidewinderReachRatio = Eval.LateralSidewinderReachRatio;
 			}
 		}
 
@@ -1599,7 +1716,14 @@ namespace ADO_NS
 		Report.ApexSagittalBeakAngleDeg = WorstOrFinalEval.ApexBeakDeg;
 		Report.ImfOverhangDropCm = WorstOrFinalEval.ImfOverhangCm;
 		Report.InferolateralImfCornerSharpnessDeg = WorstOrFinalEval.ImfCornerSharpnessDeg;
+		Report.LeftMoundVolumeMl = WorstOrFinalEval.LeftVolMl;
+		Report.RightMoundVolumeMl = WorstOrFinalEval.RightVolMl;
 		Report.TotalMoundVolumeMl = WorstOrFinalEval.TotalVolMl;
+		Report.MeanSingleMoundVolumeMl = 0.5f * (WorstOrFinalEval.LeftVolMl + WorstOrFinalEval.RightVolMl);
+		Report.UpperPoleFraction = WorstOrFinalEval.UpperPoleFraction;
+		Report.UpperPoleShelfBulgeMm = WorstOrFinalEval.UpperPoleShelfBulgeMm;
+		Report.BaseFootprintWidthCm = WorstOrFinalEval.BaseFootprintWidthCm;
+		Report.LateralSidewinderReachRatio = WorstOrFinalEval.LateralSidewinderReachRatio;
 
 		Report.bContinuumMonotonic = true;
 		for (int32 i = 1; i < Report.ContinuumTiers.Num(); ++i)
@@ -1622,6 +1746,11 @@ namespace ADO_NS
 		if (Config.MaxAllowedUpperPecKinkDeg > 0.0f && Report.UpperBoundaryC1KinkDeg > Config.MaxAllowedUpperPecKinkDeg)
 		{
 			Report.FailureCodes.Add(TEXT("MORPH_UPPER_PECTORAL_C1_SLOPE_KINK"));
+		}
+		if ((Config.MaxAllowedUpperPoleFraction > 0.0f && Report.UpperPoleFraction > Config.MaxAllowedUpperPoleFraction) ||
+			(Config.MaxAllowedUpperPoleShelfBulgeMm > 0.0f && Report.UpperPoleShelfBulgeMm > Config.MaxAllowedUpperPoleShelfBulgeMm))
+		{
+			Report.FailureCodes.Add(TEXT("MORPH_UPPER_POLE_IMPLANT_SHELF_RATIO"));
 		}
 		if (Config.MinAllowedApexIncludedAngleDeg > 0.0f && Report.ApexSagittalBeakAngleDeg < Config.MinAllowedApexIncludedAngleDeg)
 		{
@@ -1675,6 +1804,14 @@ namespace ADO_NS
 				PushMorphOffender(TEXT("MORPH_UPPER_PECTORAL_C1_SLOPE_KINK"), TEXT("UpperPectoral"), Report.UpperBoundaryC1KinkDeg, Config.MaxAllowedUpperPecKinkDeg,
 					FString::Printf(TEXT("Upper pectoral C1 slope kink=%.1f deg (limit %.1f deg)."), Report.UpperBoundaryC1KinkDeg, Config.MaxAllowedUpperPecKinkDeg));
 			}
+			if (Report.FailureCodes.Contains(TEXT("MORPH_UPPER_POLE_IMPLANT_SHELF_RATIO")))
+			{
+				PushMorphOffender(TEXT("MORPH_UPPER_POLE_IMPLANT_SHELF_RATIO"), TEXT("UpperPoleSagittal"),
+					FMath::Max(Report.UpperPoleShelfBulgeMm, Report.UpperPoleFraction * 100.0f),
+					Config.MaxAllowedUpperPoleShelfBulgeMm > 0.0f ? Config.MaxAllowedUpperPoleShelfBulgeMm : Config.MaxAllowedUpperPoleFraction * 100.0f,
+					FString::Printf(TEXT("Upper-pole implant shelf ratio: UP:LP=%.3f (limit %.3f), ShelfBulge=%.1f mm (limit %.1f mm)."),
+						Report.UpperPoleFraction, Config.MaxAllowedUpperPoleFraction, Report.UpperPoleShelfBulgeMm, Config.MaxAllowedUpperPoleShelfBulgeMm));
+			}
 			if (Report.FailureCodes.Contains(TEXT("MORPH_SAGITTAL_SKI_RAMP_BEAK")))
 			{
 				PushMorphOffender(TEXT("MORPH_SAGITTAL_SKI_RAMP_BEAK"), TEXT("SagittalApex"), FMath::Max(0.0f, Config.MinAllowedApexIncludedAngleDeg - Report.ApexSagittalBeakAngleDeg), Report.ApexSagittalBeakAngleDeg,
@@ -1713,6 +1850,13 @@ namespace ADO_NS
 				FOpticsJsonMetric::Number(TEXT("apexSagittalBeakAngleDeg"), Report.ApexSagittalBeakAngleDeg),
 				FOpticsJsonMetric::Number(TEXT("imfOverhangDropCm"), Report.ImfOverhangDropCm),
 				FOpticsJsonMetric::Number(TEXT("totalMoundVolumeMl"), Report.TotalMoundVolumeMl),
+				FOpticsJsonMetric::Number(TEXT("leftMoundVolumeMl"), Report.LeftMoundVolumeMl),
+				FOpticsJsonMetric::Number(TEXT("rightMoundVolumeMl"), Report.RightMoundVolumeMl),
+				FOpticsJsonMetric::Number(TEXT("meanSingleMoundVolumeMl"), Report.MeanSingleMoundVolumeMl),
+				FOpticsJsonMetric::Number(TEXT("upperPoleFraction"), Report.UpperPoleFraction),
+				FOpticsJsonMetric::Number(TEXT("upperPoleShelfBulgeMm"), Report.UpperPoleShelfBulgeMm),
+				FOpticsJsonMetric::Number(TEXT("baseFootprintWidthCm"), Report.BaseFootprintWidthCm),
+				FOpticsJsonMetric::Number(TEXT("lateralSidewinderReachRatio"), Report.LateralSidewinderReachRatio),
 				FOpticsJsonMetric::Bool(TEXT("continuumMonotonic"), Report.bContinuumMonotonic)
 			};
 			Report.SummaryJson = BuildOpticsSummaryJson(
@@ -1736,7 +1880,7 @@ namespace ADO_NS
 		}
 
 		Report.SummaryLog = FString::Printf(
-			TEXT("[AgentDataOptics — MorphologyOptics] %s (%s) Target=%s LOD=%d | Splay=%.1f deg | BottomPlank=%.1f mm | UpperKink=%.1f deg | Beak=%.1f deg | Dent=%.2f mm | Halo=%d | WallFlat=%.2f | ImfDrop=%.2f cm | Vol=%.1f mL (Tiers=%d, Monotonic=%s)"),
+			TEXT("[AgentDataOptics — MorphologyOptics] %s (%s) Target=%s LOD=%d | Splay=%.1f deg | BottomPlank=%.1f mm | UpperKink=%.1f deg | UP:LP=%.2f (Bulge=%.1f mm) | BW=%.1f cm (LatReach=%.2f) | Beak=%.1f deg | Dent=%.2f mm | Halo=%d | WallFlat=%.2f | ImfDrop=%.2f cm | Vol=%.1f mL (1x=%.1f mL, Tiers=%d, Monotonic=%s)"),
 			Report.bPassed ? TEXT("PASS") : TEXT("FAIL"),
 			*Report.FailureCode,
 			*Report.TargetName,
@@ -1744,15 +1888,1074 @@ namespace ADO_NS
 			Report.BilateralApexSplayAngleDeg,
 			Report.BottomFlatPlankSpanMm,
 			Report.UpperBoundaryC1KinkDeg,
+			Report.UpperPoleFraction,
+			Report.UpperPoleShelfBulgeMm,
+			Report.BaseFootprintWidthCm,
+			Report.LateralSidewinderReachRatio,
 			Report.ApexSagittalBeakAngleDeg,
 			Report.IntraMoundConcaveDentMm,
 			Report.PeripheralGhostHaloInflectionCount,
 			Report.LateralWallFlatnessRatio,
 			Report.ImfOverhangDropCm,
 			Report.TotalMoundVolumeMl,
+			Report.MeanSingleMoundVolumeMl,
 			Report.ContinuumTiers.Num(),
 			Report.bContinuumMonotonic ? TEXT("YES") : TEXT("NO"));
 		return Report;
+	}
+
+	FAnatomicalPoseDeltaReport EvaluateAnatomicalPoseDeltaFromLandmarks(
+		const FAnatomicalPoseStateLandmarks& Neutral,
+		const FAnatomicalPoseStateLandmarks& Posed,
+		const FAnatomicalPoseDeltaConfig& Config)
+	{
+		FAnatomicalPoseDeltaReport Report;
+		if (!Neutral.bValid || !Posed.bValid ||
+			Neutral.LeftApexLocalCm.ContainsNaN() || Neutral.RightApexLocalCm.ContainsNaN() ||
+			Posed.LeftApexLocalCm.ContainsNaN() || Posed.RightApexLocalCm.ContainsNaN())
+		{
+			Report.bPassed = false;
+			Report.FailureCode = TEXT("POSE_DELTA_UNREADABLE_GEOMETRY");
+			Report.FailureCodes.Add(TEXT("POSE_DELTA_UNREADABLE_GEOMETRY"));
+			Report.SummaryLog = TEXT("[AgentDataOptics — PoseDelta] FAIL (POSE_DELTA_UNREADABLE_GEOMETRY): Neutral or Posed landmarks invalid.");
+			return Report;
+		}
+
+		Report.DetectedArmRaiseDeltaDeg = Posed.ArmElevationDeg - Neutral.ArmElevationDeg;
+		Report.DetectedTorsoPitchDeltaDeg = Posed.TorsoPitchFromUpDeg - Neutral.TorsoPitchFromUpDeg;
+
+		const FVector DeltaLCm = Posed.LeftApexLocalCm - Neutral.LeftApexLocalCm;
+		const FVector DeltaRCm = Posed.RightApexLocalCm - Neutral.RightApexLocalCm;
+
+		Report.LeftApexLiftMm = static_cast<float>(DeltaLCm.Z * 10.0);
+		Report.RightApexLiftMm = static_cast<float>(DeltaRCm.Z * 10.0);
+		Report.MeanApexLiftMm = 0.5f * (Report.LeftApexLiftMm + Report.RightApexLiftMm);
+
+		Report.LeftApexAnteriorPendulationMm = static_cast<float>(DeltaLCm.Y * 10.0);
+		Report.RightApexAnteriorPendulationMm = static_cast<float>(DeltaRCm.Y * 10.0);
+		Report.MeanApexAnteriorPendulationMm = 0.5f * (Report.LeftApexAnteriorPendulationMm + Report.RightApexAnteriorPendulationMm);
+
+		// +X = Left, -X = Right -> outward lateral shift is positive on both sides
+		Report.LeftApexLateralShiftMm = static_cast<float>((FMath::Abs(Posed.LeftApexLocalCm.X) - FMath::Abs(Neutral.LeftApexLocalCm.X)) * 10.0);
+		Report.RightApexLateralShiftMm = static_cast<float>((FMath::Abs(Posed.RightApexLocalCm.X) - FMath::Abs(Neutral.RightApexLocalCm.X)) * 10.0);
+		Report.MeanApexLateralShiftMm = 0.5f * (Report.LeftApexLateralShiftMm + Report.RightApexLateralShiftMm);
+
+		const float ShiftLMm = static_cast<float>(DeltaLCm.Size() * 10.0);
+		const float ShiftRMm = static_cast<float>(DeltaRCm.Size() * 10.0);
+		Report.MeanApexTotalShiftMm = 0.5f * (ShiftLMm + ShiftRMm);
+		Report.BilateralApexShiftAsymmetryMm = FMath::Abs(ShiftLMm - ShiftRMm);
+
+		const float ImfShiftL = (Posed.LeftImfElevCm - Neutral.LeftImfElevCm) * 10.0f;
+		const float ImfShiftR = (Posed.RightImfElevCm - Neutral.RightImfElevCm) * 10.0f;
+		Report.MeanImfVerticalShiftMm = 0.5f * (ImfShiftL + ImfShiftR);
+		Report.UpperPoleStretchRatio = (Neutral.MeanUpperPoleArcCm > 0.5f && Posed.MeanUpperPoleArcCm > 0.5f)
+			? (Posed.MeanUpperPoleArcCm / Neutral.MeanUpperPoleArcCm)
+			: 1.0f;
+
+		if (Config.MinExpectedApexShiftMm > 0.0f && Report.MeanApexTotalShiftMm < Config.MinExpectedApexShiftMm)
+		{
+			Report.FailureCodes.Add(TEXT("POSE_DELTA_FROZEN_RIGID_TISSUE"));
+			FOpticsVertexOffender Off;
+			Off.IssueType = TEXT("POSE_DELTA_FROZEN_RIGID_TISSUE");
+			Off.RegionName = TEXT("BilateralApex");
+			Off.LocationCm = Posed.LeftApexLocalCm;
+			Off.SeverityMm = Config.MinExpectedApexShiftMm - Report.MeanApexTotalShiftMm;
+			Off.SecondaryMetricMm = Report.MeanApexTotalShiftMm;
+			Off.Detail = FString::Printf(TEXT("Mean 1G apex shift=%.1f mm < min expected %.1f mm (frozen rigid chest tissue)."),
+				Report.MeanApexTotalShiftMm, Config.MinExpectedApexShiftMm);
+			Report.TopOffenders.Add(MoveTemp(Off));
+		}
+		if (Config.MaxAllowedApexShiftMm > 0.0f && Report.MeanApexTotalShiftMm > Config.MaxAllowedApexShiftMm)
+		{
+			Report.FailureCodes.Add(TEXT("POSE_DELTA_EXCESSIVE_TISSUE_EXPLOSION"));
+			FOpticsVertexOffender Off;
+			Off.IssueType = TEXT("POSE_DELTA_EXCESSIVE_TISSUE_EXPLOSION");
+			Off.RegionName = TEXT("BilateralApex");
+			Off.LocationCm = Posed.LeftApexLocalCm;
+			Off.SeverityMm = Report.MeanApexTotalShiftMm;
+			Off.SecondaryMetricMm = Config.MaxAllowedApexShiftMm;
+			Off.Detail = FString::Printf(TEXT("Mean 1G apex shift=%.1f mm > max allowed %.1f mm (tissue displacement explosion)."),
+				Report.MeanApexTotalShiftMm, Config.MaxAllowedApexShiftMm);
+			Report.TopOffenders.Add(MoveTemp(Off));
+		}
+		if (Config.MaxAllowedBilateralAsymmetryMm > 0.0f && Report.BilateralApexShiftAsymmetryMm > Config.MaxAllowedBilateralAsymmetryMm)
+		{
+			Report.FailureCodes.Add(TEXT("POSE_DELTA_BILATERAL_ASYMMETRY"));
+			FOpticsVertexOffender Off;
+			Off.IssueType = TEXT("POSE_DELTA_BILATERAL_ASYMMETRY");
+			Off.RegionName = (ShiftLMm >= ShiftRMm) ? TEXT("LeftApex") : TEXT("RightApex");
+			Off.LocationCm = (ShiftLMm >= ShiftRMm) ? Posed.LeftApexLocalCm : Posed.RightApexLocalCm;
+			Off.SeverityMm = Report.BilateralApexShiftAsymmetryMm;
+			Off.SecondaryMetricMm = Config.MaxAllowedBilateralAsymmetryMm;
+			Off.Detail = FString::Printf(TEXT("Bilateral L=%.1fmm vs R=%.1fmm apex shift asymmetry=%.1fmm > %.1fmm."),
+				ShiftLMm, ShiftRMm, Report.BilateralApexShiftAsymmetryMm, Config.MaxAllowedBilateralAsymmetryMm);
+			Report.TopOffenders.Add(MoveTemp(Off));
+		}
+
+		Report.FailureCode = (Report.FailureCodes.Num() > 0) ? Report.FailureCodes[0] : TEXT("NONE");
+		Report.bPassed = (Report.FailureCodes.Num() == 0);
+		FinalizeTopOpticsOffenders(Report.TopOffenders, 16);
+
+		const FOpticsJsonMetric Metrics[] = {
+			FOpticsJsonMetric::Number(TEXT("detectedArmRaiseDeltaDeg"), Report.DetectedArmRaiseDeltaDeg),
+			FOpticsJsonMetric::Number(TEXT("detectedTorsoPitchDeltaDeg"), Report.DetectedTorsoPitchDeltaDeg),
+			FOpticsJsonMetric::Number(TEXT("meanApexLiftMm"), Report.MeanApexLiftMm),
+			FOpticsJsonMetric::Number(TEXT("meanApexAnteriorPendulationMm"), Report.MeanApexAnteriorPendulationMm),
+			FOpticsJsonMetric::Number(TEXT("meanApexLateralShiftMm"), Report.MeanApexLateralShiftMm),
+			FOpticsJsonMetric::Number(TEXT("meanApexTotalShiftMm"), Report.MeanApexTotalShiftMm),
+			FOpticsJsonMetric::Number(TEXT("meanImfVerticalShiftMm"), Report.MeanImfVerticalShiftMm),
+			FOpticsJsonMetric::Number(TEXT("upperPoleStretchRatio"), Report.UpperPoleStretchRatio),
+			FOpticsJsonMetric::Number(TEXT("bilateralApexShiftAsymmetryMm"), Report.BilateralApexShiftAsymmetryMm)
+		};
+		Report.SummaryJson = BuildOpticsSummaryJson(
+			TEXT("AuditAnatomicalPoseDeltaOptics"),
+			Report.bPassed,
+			Report.FailureCode,
+			Report.FailureCodes,
+			Metrics,
+			Report.TopOffenders,
+			16);
+		Report.SummaryLog = FString::Printf(
+			TEXT("[AgentDataOptics — PoseDelta] %s (%s) | ArmDelta=%.1f deg PitchDelta=%.1f deg | Lift=%.1f mm (L=%.1f R=%.1f) | AntPend=%.1f mm | LatShift=%.1f mm | TotalShift=%.1f mm | ImfShift=%.1f mm | UpStretch=%.2fx | Asym=%.1f mm"),
+			Report.bPassed ? TEXT("PASS") : TEXT("FAIL"),
+			*Report.FailureCode,
+			Report.DetectedArmRaiseDeltaDeg,
+			Report.DetectedTorsoPitchDeltaDeg,
+			Report.MeanApexLiftMm,
+			Report.LeftApexLiftMm,
+			Report.RightApexLiftMm,
+			Report.MeanApexAnteriorPendulationMm,
+			Report.MeanApexLateralShiftMm,
+			Report.MeanApexTotalShiftMm,
+			Report.MeanImfVerticalShiftMm,
+			Report.UpperPoleStretchRatio,
+			Report.BilateralApexShiftAsymmetryMm);
+		return Report;
+	}
+
+	FAnatomicalPoseDeltaReport AuditAnatomicalPoseDeltaOptics(
+		UObject* NeutralTargetMeshOrComponent,
+		UObject* OptionalPosedTargetMeshOrComponent,
+		UAnimSequenceBase* OptionalPoseAnimation,
+		const FAnatomicalPoseDeltaConfig& Config)
+	{
+		FAnatomicalPoseDeltaReport Report;
+		auto FailClosed = [&Report](const TCHAR* Code, const FString& Msg) -> FAnatomicalPoseDeltaReport
+		{
+			Report.bPassed = false;
+			Report.FailureCode = Code;
+			Report.FailureCodes.AddUnique(Code);
+			Report.SummaryLog = FString::Printf(TEXT("[AgentDataOptics — PoseDelta] FAIL (%s): %s"), Code, *Msg);
+			return Report;
+		};
+
+		if (!IsValid(NeutralTargetMeshOrComponent) ||
+			((NeutralTargetMeshOrComponent->IsA<AActor>() || NeutralTargetMeshOrComponent->IsA<UActorComponent>()) && NeutralTargetMeshOrComponent->IsTemplate()))
+		{
+			return FailClosed(TEXT("POSE_DELTA_INVALID_INPUT"), TEXT("NeutralTargetMeshOrComponent is null or a CDO/template."));
+		}
+		if (OptionalPosedTargetMeshOrComponent != nullptr &&
+			(!IsValid(OptionalPosedTargetMeshOrComponent) ||
+				((OptionalPosedTargetMeshOrComponent->IsA<AActor>() || OptionalPosedTargetMeshOrComponent->IsA<UActorComponent>()) && OptionalPosedTargetMeshOrComponent->IsTemplate())))
+		{
+			return FailClosed(TEXT("POSE_DELTA_INVALID_INPUT"), TEXT("OptionalPosedTargetMeshOrComponent is pending kill or a CDO/template."));
+		}
+		if (OptionalPoseAnimation != nullptr && (!IsValid(OptionalPoseAnimation) || OptionalPoseAnimation->IsTemplate()))
+		{
+			return FailClosed(TEXT("POSE_DELTA_INVALID_INPUT"), TEXT("OptionalPoseAnimation is invalid or a template."));
+		}
+
+		Report.NeutralTargetName = NeutralTargetMeshOrComponent->GetName();
+		Report.PosedTargetName = OptionalPosedTargetMeshOrComponent ? OptionalPosedTargetMeshOrComponent->GetName() : NeutralTargetMeshOrComponent->GetName();
+
+		auto ResolveTargetComponent = [&](UObject* Target, TUniquePtr<FPreviewScene>& OutOwnedScene) -> UPrimitiveComponent*
+		{
+			if (!IsValid(Target)) return nullptr;
+			if (UPrimitiveComponent* Prim = Cast<UPrimitiveComponent>(Target)) return Prim;
+			if (AActor* Act = Cast<AActor>(Target))
+			{
+				TArray<UPrimitiveComponent*> Prims;
+				CollectActorHierarchyPrimitiveComponents(Act, Prims, true);
+				int32 BestScore = INT_MIN;
+				UPrimitiveComponent* Best = nullptr;
+				for (UPrimitiveComponent* P : Prims)
+				{
+					if (!IsValid(P)) continue;
+					if (USkeletalMeshComponent* SkC = Cast<USkeletalMeshComponent>(P); SkC && SkC->GetSkeletalMeshAsset())
+					{
+						const FString Low = SkC->GetName().ToLower();
+						const bool bIsHeadOrHair = Low.Contains(TEXT("face")) || Low.Contains(TEXT("head")) || Low.Contains(TEXT("hair")) || Low.Contains(TEXT("beard"));
+						const int32 Score = (SkC->IsVisible() ? 10000 : 0) + (!bIsHeadOrHair ? 5000 : 0) +
+							(!SkC->LeaderPoseComponent.IsValid() ? 2000 : 0) + (ClassifyComponentLayerRank(SkC) == 0 ? 1000 : 0);
+						if (Score > BestScore) { BestScore = Score; Best = SkC; }
+					}
+					else if (!Best && P->IsVisible())
+					{
+						Best = P;
+					}
+				}
+				return Best;
+			}
+			if (USkeletalMesh* SM = Cast<USkeletalMesh>(Target))
+			{
+				FPreviewScene::ConstructionValues CV;
+				CV.SetTransactional(false);
+				CV.SetCreatePhysicsScene(false);
+				OutOwnedScene = MakeUnique<FPreviewScene>(CV);
+				AActor* Host = OutOwnedScene->GetWorld()->SpawnActor<AActor>();
+				USkeletalMeshComponent* SkC = NewObject<USkeletalMeshComponent>(Host, TEXT("PoseDeltaTempSkel"));
+				SkC->SetSkeletalMesh(SM);
+				if (Config.ActiveLOD > 0) SkC->SetForcedLOD(Config.ActiveLOD + 1);
+				Host->SetRootComponent(SkC);
+				SkC->RegisterComponent();
+				return SkC;
+			}
+			if (UStaticMesh* StM = Cast<UStaticMesh>(Target))
+			{
+				FPreviewScene::ConstructionValues CV;
+				CV.SetTransactional(false);
+				CV.SetCreatePhysicsScene(false);
+				OutOwnedScene = MakeUnique<FPreviewScene>(CV);
+				AActor* Host = OutOwnedScene->GetWorld()->SpawnActor<AActor>();
+				UStaticMeshComponent* SMC = NewObject<UStaticMeshComponent>(Host, TEXT("PoseDeltaTempStatic"));
+				SMC->SetStaticMesh(StM);
+				if (Config.ActiveLOD > 0) SMC->ForcedLodModel = Config.ActiveLOD + 1;
+				Host->SetRootComponent(SMC);
+				SMC->RegisterComponent();
+				return SMC;
+			}
+			return nullptr;
+		};
+
+		auto ExtractPoseLandmarksFromGeom = [&](
+			UPrimitiveComponent* Prim,
+			const FActualGpuMeshReadbackData& Geom,
+			FAnatomicalPoseStateLandmarks& OutLM,
+			MorphologyOpticsInternal::FSingleStateSliceViz& OutViz,
+			bool bForceStaticArmsInvariantZ) -> bool
+		{
+			OutLM = FAnatomicalPoseStateLandmarks();
+			if (!IsValid(Prim) || Geom.WorldPositions.Num() < 8 || Geom.Indices.Num() < 12) return false;
+
+			const USkinnedMeshComponent* Skinned = Cast<USkinnedMeshComponent>(Prim);
+			FIntrinsicCharacterFrame Frame;
+			if (Skinned)
+			{
+				Frame = DeriveIntrinsicCharacterFrame(Skinned, /*bAllowRefPoseFallback=*/true);
+			}
+			else
+			{
+				const FTransform Xf = Prim->GetComponentTransform();
+				Frame.Origin = Xf.GetLocation();
+				Frame.UpAxis = Xf.GetUnitAxis(EAxis::Z).GetSafeNormal();
+				Frame.LeftAxis = Xf.GetUnitAxis(EAxis::X).GetSafeNormal();
+				Frame.FwdAxis = Xf.GetUnitAxis(EAxis::Y).GetSafeNormal();
+				if (Frame.UpAxis.IsNearlyZero()) Frame.UpAxis = FVector::UpVector;
+				if (Frame.LeftAxis.IsNearlyZero()) Frame.LeftAxis = FVector::ForwardVector;
+				if (Frame.FwdAxis.IsNearlyZero()) Frame.FwdAxis = FVector::RightVector;
+			}
+
+			// Measure torso pitch and upper-arm elevation from live bones when skeletal
+			if (Skinned && Skinned->GetSkinnedAsset() && Skinned->GetNumComponentSpaceTransforms() > 0)
+			{
+				OutLM.TorsoPitchFromUpDeg = static_cast<float>(FMath::RadiansToDegrees(FMath::Acos(
+					FMath::Clamp(FVector::DotProduct(Frame.UpAxis.GetSafeNormal(), FVector::UpVector), -1.0, 1.0))));
+				const FReferenceSkeleton& RefSkel = Skinned->GetSkinnedAsset()->GetRefSkeleton();
+				int32 UpperArmL = INDEX_NONE, LowerArmL = INDEX_NONE, UpperArmR = INDEX_NONE, LowerArmR = INDEX_NONE;
+				for (int32 b = 0; b < RefSkel.GetNum(); ++b)
+				{
+					const FString Low = RefSkel.GetBoneName(b).ToString().ToLower();
+					const bool bL = Low.EndsWith(TEXT("_l")) || Low.Contains(TEXT("left"));
+					const bool bR = Low.EndsWith(TEXT("_r")) || Low.Contains(TEXT("right"));
+					if (Low.Contains(TEXT("upperarm")))
+					{
+						if (bL && UpperArmL == INDEX_NONE) UpperArmL = b;
+						else if (bR && UpperArmR == INDEX_NONE) UpperArmR = b;
+					}
+					else if (Low.Contains(TEXT("lowerarm")) || Low.Contains(TEXT("forearm")))
+					{
+						if (bL && LowerArmL == INDEX_NONE) LowerArmL = b;
+						else if (bR && LowerArmR == INDEX_NONE) LowerArmR = b;
+					}
+				}
+				auto ArmElev = [&](int32 UIdx, int32 LIdx) -> float
+				{
+					if (UIdx == INDEX_NONE || LIdx == INDEX_NONE ||
+						UIdx >= Skinned->GetNumComponentSpaceTransforms() || LIdx >= Skinned->GetNumComponentSpaceTransforms())
+					{
+						return 0.0f;
+					}
+					const FVector PU = Skinned->GetBoneTransform(UIdx, Skinned->GetComponentTransform()).GetLocation();
+					const FVector PL = Skinned->GetBoneTransform(LIdx, Skinned->GetComponentTransform()).GetLocation();
+					const FVector Dir = (PL - PU).GetSafeNormal();
+					if (Dir.IsNearlyZero()) return 0.0f;
+					// 0 deg = arm hanging down (-UpAxis), 90 deg = horizontal T-pose, 180 deg = straight overhead (+UpAxis)
+					return static_cast<float>(FMath::RadiansToDegrees(FMath::Acos(FMath::Clamp(FVector::DotProduct(Dir, -Frame.UpAxis), -1.0, 1.0))));
+				};
+				const float EL = ArmElev(UpperArmL, LowerArmL);
+				const float ER = ArmElev(UpperArmR, LowerArmR);
+				OutLM.ArmElevationDeg = (EL > 0.0f && ER > 0.0f) ? (0.5f * (EL + ER)) : FMath::Max(EL, ER);
+			}
+
+			TBitArray<> IsArmVert;
+			MorphologyOpticsInternal::BuildArmVertexMask(Skinned, Geom.ActiveLOD, Geom.WorldPositions.Num(), IsArmVert);
+
+			const int32 NumV = Geom.WorldPositions.Num();
+			TArray<FVector> LocalPos;
+			LocalPos.Init(FVector::ZeroVector, NumV);
+			TBitArray<> ValidV(false, NumV);
+			double MinElev = 1.0e18, MaxElev = -1.0e18, MaxAbsLat = 4.0;
+			for (int32 v = 0; v < NumV; ++v)
+			{
+				if (Geom.ValidSectionVertexMask.IsValidIndex(v) && !Geom.ValidSectionVertexMask[v]) continue;
+				if (IsArmVert.IsValidIndex(v) && IsArmVert[v]) continue;
+				const FVector& WP = Geom.WorldPositions[v];
+				if (!FMath::IsFinite(WP.X) || !FMath::IsFinite(WP.Y) || !FMath::IsFinite(WP.Z) || WP.GetAbsMax() > 1.0e7) continue;
+				const FVector Rel = WP - Frame.Origin;
+				const FVector LP(FVector::DotProduct(Rel, Frame.LeftAxis), FVector::DotProduct(Rel, Frame.FwdAxis), FVector::DotProduct(Rel, Frame.UpAxis));
+				LocalPos[v] = LP;
+				ValidV[v] = true;
+				MinElev = FMath::Min(MinElev, LP.Z);
+				MaxElev = FMath::Max(MaxElev, LP.Z);
+				MaxAbsLat = FMath::Max(MaxAbsLat, FMath::Abs(LP.X));
+			}
+			if (MinElev > MaxElev) return false;
+
+			struct FTri3 { int32 I0, I1, I2; };
+			TArray<FTri3> Tris;
+			Tris.Reserve(Geom.Indices.Num() / 3);
+			for (int32 t = 0; t + 2 < Geom.Indices.Num(); t += 3)
+			{
+				const int32 I0 = static_cast<int32>(Geom.Indices[t]);
+				const int32 I1 = static_cast<int32>(Geom.Indices[t + 1]);
+				const int32 I2 = static_cast<int32>(Geom.Indices[t + 2]);
+				if (!LocalPos.IsValidIndex(I0) || !LocalPos.IsValidIndex(I1) || !LocalPos.IsValidIndex(I2)) continue;
+				if (!ValidV[I0] || !ValidV[I1] || !ValidV[I2]) continue;
+				Tris.Add({ I0, I1, I2 });
+			}
+			if (Tris.Num() < 8) return false;
+
+			// For static scans (no skeleton), find arms-invariant vertical chest band by detecting the midline torso
+			// upper termination (neck constriction) so overhead raised arms cannot bias SpanElev!
+			double BandLo = MinElev + 0.50 * FMath::Max(MaxElev - MinElev, 10.0);
+			double BandHi = MinElev + 0.86 * FMath::Max(MaxElev - MinElev, 10.0);
+			double RefElevOrigin = 0.0;
+			double LatScanLimit = MaxAbsLat * 0.72;
+			if (Skinned && Frame.bDerivedFromSkeleton)
+			{
+				FAnatomicalBustRegion BustRegion;
+				ResolveAnatomicalBustRegion(Skinned, Geom, nullptr, Frame, BustRegion);
+				if (BustRegion.bValid && BustRegion.bDerivedFromSkeleton)
+				{
+					BandLo = BustRegion.BustBandMinUp;
+					BandHi = BustRegion.BustBandMaxUp;
+					LatScanLimit = FMath::Min(LatScanLimit, BustRegion.TorsoHalfWidthCm * 0.85);
+				}
+			}
+			else if (bForceStaticArmsInvariantZ)
+			{
+				// Measure midline central-core Z extent strictly within |Lat| <= 10 cm (immune to arms raised laterally/overhead)
+				double CoreMaxZ = MinElev;
+				for (int32 v = 0; v < NumV; ++v)
+				{
+					if (!ValidV[v]) continue;
+					if (FMath::Abs(LocalPos[v].X) <= 10.0)
+					{
+						CoreMaxZ = FMath::Max(CoreMaxZ, LocalPos[v].Z);
+					}
+				}
+				const double CoreSpan = FMath::Max(CoreMaxZ - MinElev, 10.0);
+				const double FullBodyAlpha = FMath::SmoothStep(60.0, 120.0, CoreSpan);
+				BandLo = MinElev + FMath::Lerp(0.22, 0.55, FullBodyAlpha) * CoreSpan;
+				BandHi = MinElev + 0.86 * CoreSpan;
+			}
+			// Always anchor both targets to sole/base MinElev when comparing in static/mixed TwoMesh mode
+			// so a skeletal mesh (pelvis-origin Z) paired against a static 3D scan (sole-origin Z) never incurs a ~950mm offset!
+			if (bForceStaticArmsInvariantZ)
+			{
+				RefElevOrigin = MinElev;
+			}
+
+			double ApexElev = 0.5 * (BandLo + BandHi);
+			double BestFwd = -1.0e18;
+			for (int32 v = 0; v < NumV; ++v)
+			{
+				if (!ValidV[v]) continue;
+				const FVector& LP = LocalPos[v];
+				if (LP.Z < BandLo || LP.Z > BandHi || FMath::Abs(LP.X) > LatScanLimit) continue;
+				if (LP.Y > BestFwd)
+				{
+					BestFwd = LP.Y;
+					ApexElev = LP.Z;
+				}
+			}
+
+			// Slice horizontal loop at ApexElev
+			TArray<MorphologyOpticsInternal::FSeg2D> HSegs;
+			for (const FTri3& T : Tris)
+			{
+				MorphologyOpticsInternal::FSeg2D S;
+				if (MorphologyOpticsInternal::SliceTriangleWithAxisPlane(LocalPos[T.I0], LocalPos[T.I1], LocalPos[T.I2], 2, ApexElev, S))
+				{
+					HSegs.Add(S);
+				}
+			}
+			TArray<TArray<FVector2D>> HChains;
+			MorphologyOpticsInternal::ChainSegments2D(HSegs, 0.08, HChains);
+			int32 BestH = INDEX_NONE;
+			double BestHScore = -1.0e18;
+			for (int32 ci = 0; ci < HChains.Num(); ++ci)
+			{
+				if (HChains[ci].Num() < 6) continue;
+				double MinL = 1.0e18, MaxL = -1.0e18;
+				for (const FVector2D& P : HChains[ci]) { MinL = FMath::Min(MinL, P.X); MaxL = FMath::Max(MaxL, P.X); }
+				const bool bMid = (MinL <= 1.5 && MaxL >= -1.5);
+				const double Sc = (bMid ? 10000.0 : -5000.0) + static_cast<double>(HChains[ci].Num()) + (MaxL - MinL) * 10.0;
+				if (Sc > BestHScore) { BestHScore = Sc; BestH = ci; }
+			}
+			if (BestH == INDEX_NONE) return false;
+			const TArray<FVector2D>& Loop = HChains[BestH];
+			OutViz.HorizTorsoLoop = Loop;
+			OutViz.ApexElev = ApexElev;
+
+			double MinF = 1.0e18, MaxF = -1.0e18, MinL = 1.0e18, MaxL = -1.0e18;
+			for (const FVector2D& P : Loop)
+			{
+				MinF = FMath::Min(MinF, P.Y); MaxF = FMath::Max(MaxF, P.Y);
+				MinL = FMath::Min(MinL, P.X); MaxL = FMath::Max(MaxL, P.X);
+			}
+			const double MidF = 0.5 * (MinF + MaxF);
+			const double HalfLat = FMath::Max(0.5 * (MaxL - MinL), 6.0);
+			double SternumFwd = MaxF;
+			FVector2D BestTipL(HalfLat * 0.42, MidF), BestTipR(-HalfLat * 0.42, MidF);
+			bool bGotL = false, bGotR = false;
+			for (const FVector2D& P : Loop)
+			{
+				if (P.Y < MidF) continue;
+				if (FMath::Abs(P.X) <= HalfLat * 0.14) SternumFwd = FMath::Min(SternumFwd, P.Y);
+				if (P.X >= HalfLat * 0.08 && P.X <= HalfLat * 0.88 && (!bGotL || P.Y > BestTipL.Y))
+				{
+					BestTipL = P; bGotL = true;
+				}
+				if (P.X <= -HalfLat * 0.08 && P.X >= -HalfLat * 0.88 && (!bGotR || P.Y > BestTipR.Y))
+				{
+					BestTipR = P; bGotR = true;
+				}
+			}
+			if (!bGotL && !bGotR) return false;
+			if (!bGotL) BestTipL = FVector2D(-BestTipR.X, BestTipR.Y);
+			if (!bGotR) BestTipR = FVector2D(-BestTipL.X, BestTipL.Y);
+			OutViz.LeftApexTip = BestTipL;
+			OutViz.RightApexTip = BestTipR;
+			OutViz.LeftBaseMid = FVector2D(BestTipL.X, SternumFwd);
+			OutViz.RightBaseMid = FVector2D(BestTipR.X, SternumFwd);
+
+			// Refine exact 3D Apex, IMF elevation, and upper-pole arc length from Left & Right sagittal meridian slices!
+			// Anchor static-mesh anterior-posterior FwdOrigin strictly to the posterior spine back-wall (MinF)
+			// rather than MidF = 0.5*(MinF+MaxF), because MidF drifts forward by 50% of any breast pendulation!
+			const double BackSpineFwdOrigin = bForceStaticArmsInvariantZ ? MinF : 0.0;
+			auto ExtractSideMeridian = [&](double SliceLat, FVector& OutApex3D, float& OutImfElev, float& OutUpperArc, TArray<FVector2D>& OutChain)
+			{
+				OutApex3D = FVector(SliceLat, (SliceLat >= 0.0 ? BestTipL.Y : BestTipR.Y) - BackSpineFwdOrigin, ApexElev - RefElevOrigin);
+				OutImfElev = static_cast<float>(ApexElev - RefElevOrigin - 5.0);
+				OutUpperArc = 0.0f;
+				TArray<MorphologyOpticsInternal::FSeg2D> SSegs;
+				const double WinLo = ApexElev - FMath::Max(HalfLat * 1.15, 14.0);
+				const double WinHi = ApexElev + FMath::Max(HalfLat * 1.15, 14.0);
+				for (const FTri3& T : Tris)
+				{
+					const FVector& A = LocalPos[T.I0];
+					const FVector& B = LocalPos[T.I1];
+					const FVector& C = LocalPos[T.I2];
+					if (FMath::Max3(A.Z, B.Z, C.Z) < WinLo || FMath::Min3(A.Z, B.Z, C.Z) > WinHi) continue;
+					if (FMath::Max3(A.Y, B.Y, C.Y) < MidF - 2.0) continue;
+					MorphologyOpticsInternal::FSeg2D Seg;
+					if (MorphologyOpticsInternal::SliceTriangleWithAxisPlane(A, B, C, 0, SliceLat, Seg)) SSegs.Add(Seg);
+				}
+				TArray<TArray<FVector2D>> SChains;
+				MorphologyOpticsInternal::ChainSegments2D(SSegs, 0.08, SChains);
+				int32 BestC = INDEX_NONE;
+				double BestMaxF = -1.0e18;
+				for (int32 ci = 0; ci < SChains.Num(); ++ci)
+				{
+					if (SChains[ci].Num() < 5) continue;
+					for (const FVector2D& P : SChains[ci])
+					{
+						if (P.X > BestMaxF) { BestMaxF = P.X; BestC = ci; }
+					}
+				}
+				if (BestC == INDEX_NONE) return;
+				TArray<FVector2D> Ch = SChains[BestC];
+				if (Ch.Last().Y > Ch[0].Y) Algo::Reverse(Ch);
+				OutChain = Ch;
+				int32 AIdx = 0;
+				double PeakF = -1.0e18;
+				for (int32 i = 0; i < Ch.Num(); ++i)
+				{
+					if (Ch[i].X > PeakF) { PeakF = Ch[i].X; AIdx = i; }
+				}
+				FVector2D APt = Ch[AIdx];
+				// Sub-ring 3-point parabolic refinement of (Fwd, Elev) peak so coarse vertical ring spacing resolves mm-accurate lift!
+				if (AIdx > 0 && AIdx + 1 < Ch.Num())
+				{
+					const double Z0 = Ch[AIdx - 1].Y, F0 = Ch[AIdx - 1].X;
+					const double Z1 = Ch[AIdx].Y,     F1 = Ch[AIdx].X;
+					const double Z2 = Ch[AIdx + 1].Y, F2 = Ch[AIdx + 1].X;
+					const double D01 = Z0 - Z1;
+					const double D12 = Z1 - Z2;
+					const double D02 = Z0 - Z2;
+					if (FMath::Abs(D01) > 1.0e-4 && FMath::Abs(D12) > 1.0e-4 && FMath::Abs(D02) > 1.0e-4)
+					{
+						const double AQuad = ((F0 - F1) / D01 - (F1 - F2) / D12) / D02;
+						if (AQuad < -1.0e-5)
+						{
+							const double BQuad = (F0 - F1) / D01 - AQuad * (Z0 + Z1);
+							const double ZPeak = -0.5 * BQuad / AQuad;
+							const double ZMin = FMath::Min3(Z0, Z1, Z2);
+							const double ZMax = FMath::Max3(Z0, Z1, Z2);
+							if (ZPeak >= ZMin && ZPeak <= ZMax)
+							{
+								const double FPeak = F1 + (ZPeak - Z1) * (AQuad * (ZPeak + Z1) + BQuad);
+								if (FPeak >= F1)
+								{
+									APt.X = FPeak;
+									APt.Y = ZPeak;
+								}
+							}
+						}
+					}
+				}
+				OutApex3D = FVector(SliceLat, APt.X - BackSpineFwdOrigin, APt.Y - RefElevOrigin);
+
+				const double Relief = FMath::Max(PeakF - SternumFwd, 0.5);
+				// Upper-pole arc length from upper entry root to apex
+				const double MaxUpCm = FMath::Clamp(HalfLat * 0.90, 7.0, 18.0);
+				int32 UpIdx = AIdx;
+				for (int32 i = AIdx - 1; i >= 0; --i)
+				{
+					if (Ch[i].Y - APt.Y > MaxUpCm) break;
+					UpIdx = i;
+					if ((Ch[i].X - SternumFwd) <= Relief * 0.15) break;
+				}
+				double Arc = 0.0;
+				for (int32 i = UpIdx; i < AIdx; ++i) Arc += FVector2D::Distance(Ch[i], Ch[i + 1]);
+				OutUpperArc = static_cast<float>(Arc);
+
+				// IMF crease elevation: lowest point or tucked crease root below apex
+				double MinLowElev = APt.Y;
+				double ImfRootElev = APt.Y;
+				bool bFoundImf = false;
+				for (int32 i = AIdx; i + 1 < Ch.Num(); ++i)
+				{
+					const FVector2D& A = Ch[i];
+					const FVector2D& B = Ch[i + 1];
+					if (B.Y < MinLowElev) { MinLowElev = B.Y; ImfRootElev = B.Y; }
+					else if (B.Y > MinLowElev + 0.05 && B.X < APt.X - 0.3) { ImfRootElev = FMath::Max(ImfRootElev, B.Y); bFoundImf = true; }
+					const FVector2D D = B - A;
+					if (i > AIdx + 2 && D.Y < -0.15 && FMath::Abs(D.X) < 0.20 * FMath::Abs(D.Y) && (PeakF - B.X) >= Relief * 0.65)
+					{
+						if (!bFoundImf) ImfRootElev = A.Y;
+						break;
+					}
+				}
+				OutImfElev = static_cast<float>(ImfRootElev - RefElevOrigin);
+			};
+
+			float ArcL = 0.0f, ArcR = 0.0f;
+			ExtractSideMeridian(BestTipL.X, OutLM.LeftApexLocalCm, OutLM.LeftImfElevCm, ArcL, OutViz.LeftSagChain);
+			ExtractSideMeridian(BestTipR.X, OutLM.RightApexLocalCm, OutLM.RightImfElevCm, ArcR, OutViz.RightSagChain);
+			OutLM.MeanUpperPoleArcCm = (ArcL > 0.0f && ArcR > 0.0f) ? (0.5f * (ArcL + ArcR)) : FMath::Max(ArcL, ArcR);
+			OutLM.bValid = true;
+			return true;
+		};
+
+		TUniquePtr<FPreviewScene> OwnedNeutralScene, OwnedPosedScene;
+		UPrimitiveComponent* NeutralPrim = ResolveTargetComponent(NeutralTargetMeshOrComponent, OwnedNeutralScene);
+		if (!IsValid(NeutralPrim) || !IsValid(NeutralPrim->GetWorld()))
+		{
+			return FailClosed(TEXT("POSE_DELTA_INVALID_INPUT"), TEXT("Could not resolve a valid registered Neutral target component."));
+		}
+
+		const bool bTwoMeshMode = (OptionalPosedTargetMeshOrComponent != nullptr);
+		const int32 SafeRes = FMath::Clamp(Config.StripResolution, 192, 1024);
+		FAnatomicalPoseStateLandmarks NeutralLM, PosedLM;
+		MorphologyOpticsInternal::FSingleStateSliceViz NeutralViz, PosedViz;
+		bool bGotNeutral = false, bGotPosed = false;
+
+		if (bTwoMeshMode)
+		{
+			Report.AppliedPoseDeltaMode = TEXT("TwoMeshComparison");
+			UPrimitiveComponent* PosedPrim = ResolveTargetComponent(OptionalPosedTargetMeshOrComponent, OwnedPosedScene);
+			if (!IsValid(PosedPrim) || !IsValid(PosedPrim->GetWorld()))
+			{
+				return FailClosed(TEXT("POSE_DELTA_INVALID_INPUT"), TEXT("Could not resolve a valid registered Posed target component."));
+			}
+			const bool bStaticAlign = (Cast<USkinnedMeshComponent>(NeutralPrim) == nullptr || Cast<USkinnedMeshComponent>(PosedPrim) == nullptr);
+			TWeakObjectPtr<UPrimitiveComponent> WeakNeutralPrim(NeutralPrim);
+			TWeakObjectPtr<UPrimitiveComponent> WeakPosedPrim(PosedPrim);
+			{
+				FCaptureSession SessN(NeutralPrim->GetWorld(), SafeRes);
+				SessN.PrepareFrameForComponents({ NeutralPrim });
+				if (UPrimitiveComponent* NP = WeakNeutralPrim.Get(); IsValid(NP))
+				{
+					if (const FActualGpuMeshReadbackData* GN = SessN.GetOrReadGeometry(NP); GN && WeakNeutralPrim.IsValid())
+					{
+						Report.bUsedHardwareRhi = Report.bUsedHardwareRhi || (SessN.HasHardwareRhi() && GN->bReadFromGpuVram);
+						Report.EvaluatedLod = GN->ActiveLOD;
+						bGotNeutral = ExtractPoseLandmarksFromGeom(WeakNeutralPrim.Get(), *GN, NeutralLM, NeutralViz, bStaticAlign);
+					}
+				}
+			}
+			if (UPrimitiveComponent* PP = WeakPosedPrim.Get(); IsValid(PP) && IsValid(PP->GetWorld()))
+			{
+				FCaptureSession SessP(PP->GetWorld(), SafeRes);
+				SessP.PrepareFrameForComponents({ PP });
+				if (UPrimitiveComponent* PP2 = WeakPosedPrim.Get(); IsValid(PP2))
+				{
+					if (const FActualGpuMeshReadbackData* GP = SessP.GetOrReadGeometry(PP2); GP && WeakPosedPrim.IsValid())
+					{
+						Report.bUsedHardwareRhi = Report.bUsedHardwareRhi || (SessP.HasHardwareRhi() && GP->bReadFromGpuVram);
+						bGotPosed = ExtractPoseLandmarksFromGeom(WeakPosedPrim.Get(), *GP, PosedLM, PosedViz, bStaticAlign);
+					}
+				}
+			}
+		}
+		else
+		{
+			USkeletalMeshComponent* SkelComp = Cast<USkeletalMeshComponent>(NeutralPrim);
+			if (!IsValid(SkelComp) || !SkelComp->GetSkeletalMeshAsset())
+			{
+				return FailClosed(TEXT("POSE_DELTA_INVALID_INPUT"), TEXT("Single-target pose delta requires a USkeletalMesh/USkeletalMeshComponent (or pass OptionalPosedTargetMeshOrComponent for static mesh comparison)."));
+			}
+			const bool bIsOwnedTemp = OwnedNeutralScene.IsValid();
+			const int32 PrevForcedLod = SkelComp->GetForcedLOD();
+			if (Config.ActiveLOD > 0) SkelComp->SetForcedLOD(Config.ActiveLOD + 1);
+
+			struct FAnimSnap
+			{
+				EAnimationMode::Type Mode = EAnimationMode::AnimationBlueprint;
+				FSingleAnimationPlayData Data;
+				TWeakObjectPtr<UAnimationAsset> Asset;
+				float Time = 0.0f;
+				float Rate = 1.0f;
+				bool bPlay = false;
+				bool bLoop = false;
+				bool bHadSNI = false;
+			} PrevSnap;
+			PrevSnap.Mode = SkelComp->GetAnimationMode();
+			PrevSnap.Data = SkelComp->AnimationData;
+			if (UAnimSingleNodeInstance* SNI = SkelComp->GetSingleNodeInstance())
+			{
+				PrevSnap.bHadSNI = true;
+				PrevSnap.Asset = SNI->GetCurrentAsset();
+				PrevSnap.Time = SNI->GetCurrentTime();
+				PrevSnap.Rate = SNI->GetPlayRate();
+				PrevSnap.bPlay = SNI->IsPlaying();
+				PrevSnap.bLoop = SNI->IsLooping();
+			}
+			TWeakObjectPtr<USkeletalMeshComponent> WeakSkel(SkelComp);
+			FSkeletalAuditGuardOptions GuardOpts;
+			GuardOpts.bEnableEditorAnimation = true;
+			GuardOpts.bSuppressNotifies = true;
+			FScopedSkeletalAuditGuard AuditGuard((!bIsOwnedTemp) ? SkelComp : nullptr, GuardOpts);
+			ON_SCOPE_EXIT
+			{
+				if (!bIsOwnedTemp)
+				{
+					if (USkeletalMeshComponent* S = WeakSkel.Get(); IsValid(S))
+					{
+						if (S->GetForcedLOD() != PrevForcedLod) { S->SetForcedLOD(PrevForcedLod); S->UpdateLODStatus(); }
+						if (Config.bRestoreStateOnExit)
+						{
+							if (PrevSnap.Mode == EAnimationMode::AnimationSingleNode)
+							{
+								S->SetAnimationMode(EAnimationMode::AnimationSingleNode);
+								S->AnimationData = PrevSnap.Data;
+								S->SetAnimation(PrevSnap.bHadSNI ? PrevSnap.Asset.Get() : PrevSnap.Data.AnimToPlay.Get());
+								S->SetPlayRate(PrevSnap.Rate);
+								S->SetPosition(PrevSnap.Time, false);
+								if (PrevSnap.bPlay) S->Play(PrevSnap.bLoop); else S->Stop();
+							}
+							else
+							{
+								S->AnimationData = PrevSnap.Data;
+								S->SetAnimationMode(PrevSnap.Mode);
+							}
+							S->TickAnimation(0.0f, false);
+							if (USkeletalMeshComponent* S2 = WeakSkel.Get(); IsValid(S2))
+							{
+								S2->RefreshBoneTransforms(nullptr);
+								if (USkeletalMeshComponent* S3 = WeakSkel.Get(); IsValid(S3))
+								{
+									FinalizeBoneTransformsAndRefreshFollowers(S3, true);
+									if (USkeletalMeshComponent* S4 = WeakSkel.Get(); IsValid(S4)) ResetClothSimulationAfterPoseRestore(S4);
+								}
+							}
+						}
+					}
+				}
+			};
+
+			FCaptureSession Sess(SkelComp->GetWorld(), SafeRes);
+			if (OptionalPoseAnimation != nullptr)
+			{
+				const float ClipLen = FMath::Max(OptionalPoseAnimation->GetPlayLength(), 0.05f);
+				const float SafeNeutralT = FMath::Clamp(Config.NeutralTimeSec, 0.0f, ClipLen);
+				SkelComp->SetAnimationMode(EAnimationMode::AnimationSingleNode);
+				if (!SkelComp->GetSingleNodeInstance()) SkelComp->InitAnim(true);
+				SkelComp->SetAnimation(OptionalPoseAnimation);
+				SkelComp->Stop();
+
+				auto EvalAtTime = [&](float T)
+				{
+					if (USkeletalMeshComponent* S = WeakSkel.Get(); IsValid(S))
+					{
+						S->SetPosition(T, false);
+						S->TickAnimation(0.0f, false);
+						if (!WeakSkel.IsValid()) return;
+						S->RefreshBoneTransforms(nullptr);
+						if (!WeakSkel.IsValid()) return;
+						FinalizeBoneTransformsAndRefreshFollowers(S, true);
+					}
+				};
+				EvalAtTime(SafeNeutralT);
+				if (!WeakSkel.IsValid()) return FailClosed(TEXT("POSE_DELTA_UNREADABLE_GEOMETRY"), TEXT("Component became invalid during neutral evaluation."));
+				Sess.InvalidateComponentCache(WeakSkel.Get());
+				Sess.PrepareFrameForComponents({ WeakSkel.Get() });
+				if (WeakSkel.IsValid())
+				{
+					if (const FActualGpuMeshReadbackData* GN = Sess.GetOrReadGeometry(WeakSkel.Get()); GN && WeakSkel.IsValid())
+					{
+						Report.bUsedHardwareRhi = Sess.HasHardwareRhi() && GN->bReadFromGpuVram;
+						Report.EvaluatedLod = GN->ActiveLOD;
+						bGotNeutral = ExtractPoseLandmarksFromGeom(WeakSkel.Get(), *GN, NeutralLM, NeutralViz, false);
+					}
+				}
+
+				float TargetPosedT = Config.PosedTimeSec;
+				const FString ModeLow = Config.PoseEvalMode.ToLower();
+				if (TargetPosedT >= 0.0f)
+				{
+					TargetPosedT = FMath::Clamp(TargetPosedT, 0.0f, ClipLen);
+					Report.AppliedPoseDeltaMode = TEXT("AnimationExplicitTime");
+				}
+				else
+				{
+					const bool bPreferLean = ModeLow.Contains(TEXT("lean")) || ModeLow.Contains(TEXT("pitch"));
+					const bool bPreferArms = ModeLow.Contains(TEXT("arm")) || ModeLow.Contains(TEXT("overhead"));
+					float BestArmScore = -1.0f, BestArmT = ClipLen * 0.5f;
+					float BestPitchScore = -1.0f, BestPitchT = ClipLen * 0.5f;
+					constexpr int32 ScanSamples = 12;
+					for (int32 si = 1; si <= ScanSamples; ++si)
+					{
+						const float CandT = ClipLen * (static_cast<float>(si) / static_cast<float>(ScanSamples));
+						EvalAtTime(CandT);
+						if (!WeakSkel.IsValid()) break;
+						const FIntrinsicCharacterFrame CF = DeriveIntrinsicCharacterFrame(WeakSkel.Get(), true);
+						const float PitchDeg = static_cast<float>(FMath::RadiansToDegrees(FMath::Acos(
+							FMath::Clamp(FVector::DotProduct(CF.UpAxis.GetSafeNormal(), FVector::UpVector), -1.0, 1.0))));
+						// Lightweight bone-only scan for primary upperarm -> lowerarm elevation
+						const FReferenceSkeleton& RefSkel = WeakSkel->GetSkeletalMeshAsset()->GetRefSkeleton();
+						int32 UAL = INDEX_NONE, LAL = INDEX_NONE, UAR = INDEX_NONE, LAR = INDEX_NONE;
+						for (int32 b = 0; b < RefSkel.GetNum(); ++b)
+						{
+							const FString Low = RefSkel.GetBoneName(b).ToString().ToLower();
+							if (Low.Contains(TEXT("twist")) || Low.Contains(TEXT("corr")) || Low.Contains(TEXT("ik_")) || Low.Contains(TEXT("vb_"))) continue;
+							const bool bL = Low.EndsWith(TEXT("_l")) || Low.Contains(TEXT("left"));
+							const bool bR = Low.EndsWith(TEXT("_r")) || Low.Contains(TEXT("right"));
+							if (Low.Contains(TEXT("upperarm"))) { if (bL && UAL == INDEX_NONE) UAL = b; else if (bR && UAR == INDEX_NONE) UAR = b; }
+							else if (Low.Contains(TEXT("lowerarm")) || Low.Contains(TEXT("forearm"))) { if (bL && LAL == INDEX_NONE) LAL = b; else if (bR && LAR == INDEX_NONE) LAR = b; }
+						}
+						auto BoneArmEl = [&](int32 U, int32 L) -> float
+						{
+							if (U == INDEX_NONE || L == INDEX_NONE || U >= WeakSkel->GetNumComponentSpaceTransforms() || L >= WeakSkel->GetNumComponentSpaceTransforms()) return 0.0f;
+							const FVector D = (WeakSkel->GetBoneTransform(L, WeakSkel->GetComponentTransform()).GetLocation() - WeakSkel->GetBoneTransform(U, WeakSkel->GetComponentTransform()).GetLocation()).GetSafeNormal();
+							return D.IsNearlyZero() ? 0.0f : static_cast<float>(FMath::RadiansToDegrees(FMath::Acos(FMath::Clamp(FVector::DotProduct(D, -CF.UpAxis), -1.0, 1.0))));
+						};
+						const float ArmDeg = FMath::Max(BoneArmEl(UAL, LAL), BoneArmEl(UAR, LAR));
+						if (ArmDeg > BestArmScore) { BestArmScore = ArmDeg; BestArmT = CandT; }
+						if (PitchDeg > BestPitchScore) { BestPitchScore = PitchDeg; BestPitchT = CandT; }
+					}
+					if (bPreferLean || (!bPreferArms && BestPitchScore >= 25.0f && BestPitchScore * 1.5f >= BestArmScore))
+					{
+						TargetPosedT = BestPitchT;
+						Report.AppliedPoseDeltaMode = TEXT("AnimationPeakForwardLean");
+					}
+					else
+					{
+						TargetPosedT = BestArmT;
+						Report.AppliedPoseDeltaMode = TEXT("AnimationPeakArmRaise");
+					}
+				}
+				Report.EvaluatedPosedTimeSec = TargetPosedT;
+				EvalAtTime(TargetPosedT);
+				if (!WeakSkel.IsValid()) return FailClosed(TEXT("POSE_DELTA_UNREADABLE_GEOMETRY"), TEXT("Component became invalid during posed evaluation."));
+				if (UWorld* W = WeakSkel->GetWorld(); IsValid(W) && W->IsGameWorld() && !W->IsPaused())
+				{
+					++GFrameCounter;
+					if (W->Scene) W->Scene->IncrementFrameNumber();
+				}
+				Sess.InvalidateComponentCache(WeakSkel.Get());
+				Sess.PrepareFrameForComponents({ WeakSkel.Get() });
+				if (WeakSkel.IsValid())
+				{
+					if (const FActualGpuMeshReadbackData* GP = Sess.GetOrReadGeometry(WeakSkel.Get()); GP && WeakSkel.IsValid())
+					{
+						Report.bUsedHardwareRhi = Report.bUsedHardwareRhi || (Sess.HasHardwareRhi() && GP->bReadFromGpuVram);
+						bGotPosed = ExtractPoseLandmarksFromGeom(WeakSkel.Get(), *GP, PosedLM, PosedViz, false);
+					}
+				}
+			}
+			else
+			{
+				// Synthetic ArmsOverhead pose directly on the skeletal mesh's component-space bone transforms
+				Report.AppliedPoseDeltaMode = TEXT("SyntheticArmsOverhead");
+				SkelComp->RefreshBoneTransforms(nullptr);
+				if (!WeakSkel.IsValid()) return FailClosed(TEXT("POSE_DELTA_UNREADABLE_GEOMETRY"), TEXT("Component became invalid during neutral refresh."));
+				FinalizeBoneTransformsAndRefreshFollowers(WeakSkel.Get(), true);
+				if (!WeakSkel.IsValid()) return FailClosed(TEXT("POSE_DELTA_UNREADABLE_GEOMETRY"), TEXT("Component became invalid during neutral finalize."));
+				Sess.PrepareFrameForComponents({ WeakSkel.Get() });
+				if (!WeakSkel.IsValid()) return FailClosed(TEXT("POSE_DELTA_UNREADABLE_GEOMETRY"), TEXT("Component became invalid during neutral capture."));
+				if (const FActualGpuMeshReadbackData* GN = Sess.GetOrReadGeometry(WeakSkel.Get()); GN && WeakSkel.IsValid())
+				{
+					Report.bUsedHardwareRhi = Sess.HasHardwareRhi() && GN->bReadFromGpuVram;
+					Report.EvaluatedLod = GN->ActiveLOD;
+					bGotNeutral = ExtractPoseLandmarksFromGeom(WeakSkel.Get(), *GN, NeutralLM, NeutralViz, false);
+				}
+				if (!WeakSkel.IsValid()) return FailClosed(TEXT("POSE_DELTA_UNREADABLE_GEOMETRY"), TEXT("Component became invalid before synthetic pose."));
+
+				const FReferenceSkeleton& RefSkel = WeakSkel->GetSkeletalMeshAsset()->GetRefSkeleton();
+				const TArray<FTransform>& BaseRefLocal = RefSkel.GetRefBonePose();
+				const int32 NumB = BaseRefLocal.Num();
+
+				// Resolve ONLY the single primary ClavicleL/R, UpperArmL/R, and LowerArmL/R bones — never touch
+				// clavicle_pec_l/r (MetaHuman breast correctives!), clavicle_scap/out, or upperarm_twist/bicep/tricep/corrective!
+				auto IsHelperOrCorrectiveBone = [](const FString& Low) -> bool
+				{
+					return Low.Contains(TEXT("twist")) || Low.Contains(TEXT("pec")) || Low.Contains(TEXT("scap")) ||
+						Low.Contains(TEXT("corr")) || Low.Contains(TEXT("bicep")) || Low.Contains(TEXT("tricep")) ||
+						Low.Contains(TEXT("_fwd")) || Low.Contains(TEXT("fwd_")) ||
+						Low.Contains(TEXT("_bck")) || Low.Contains(TEXT("bck_")) ||
+						Low.Contains(TEXT("_out")) || Low.Contains(TEXT("out_")) ||
+						Low.Contains(TEXT("_in_")) || Low.EndsWith(TEXT("_in")) ||
+						Low.Contains(TEXT("ik_")) || Low.Contains(TEXT("_ik")) ||
+						Low.Contains(TEXT("vb_")) || Low.Contains(TEXT("helper")) ||
+						Low.Contains(TEXT("drv")) || Low.Contains(TEXT("ctrl"));
+				};
+				int32 ClavL = INDEX_NONE, ClavR = INDEX_NONE;
+				int32 UpperL = INDEX_NONE, UpperR = INDEX_NONE;
+				int32 LowerL = INDEX_NONE, LowerR = INDEX_NONE;
+				for (int32 b = 0; b < NumB; ++b)
+				{
+					const FString Low = RefSkel.GetBoneName(b).ToString().ToLower();
+					if (IsHelperOrCorrectiveBone(Low)) continue;
+					const bool bL = Low.EndsWith(TEXT("_l")) || Low.EndsWith(TEXT(".l")) || Low.Contains(TEXT("left"));
+					const bool bR = Low.EndsWith(TEXT("_r")) || Low.EndsWith(TEXT(".r")) || Low.Contains(TEXT("right"));
+					if (!bL && !bR) continue;
+					if (Low.Contains(TEXT("clavicle")) || Low.Contains(TEXT("shoulder")))
+					{
+						if (bL && ClavL == INDEX_NONE) ClavL = b;
+						else if (bR && ClavR == INDEX_NONE) ClavR = b;
+					}
+					else if (Low.Contains(TEXT("upperarm")))
+					{
+						if (bL && UpperL == INDEX_NONE) UpperL = b;
+						else if (bR && UpperR == INDEX_NONE) UpperR = b;
+					}
+					else if (Low.Contains(TEXT("lowerarm")) || Low.Contains(TEXT("forearm")))
+					{
+						if (bL && LowerL == INDEX_NONE) LowerL = b;
+						else if (bR && LowerR == INDEX_NONE) LowerR = b;
+					}
+				}
+
+				TArray<FTransform> NeutralCS;
+				NeutralCS.SetNum(NumB);
+				for (int32 b = 0; b < NumB; ++b)
+				{
+					const int32 P = RefSkel.GetParentIndex(b);
+					NeutralCS[b] = (P >= 0 && P < b) ? (BaseRefLocal[b] * NeutralCS[P]) : BaseRefLocal[b];
+				}
+
+				const FIntrinsicCharacterFrame BaseFrame = DeriveIntrinsicCharacterFrame(WeakSkel.Get(), true);
+				const FTransform CompXf = WeakSkel->GetComponentTransform();
+				const FVector FwdLocal = CompXf.InverseTransformVectorNoScale(BaseFrame.FwdAxis).GetSafeNormal();
+				const FVector UpLocal = CompXf.InverseTransformVectorNoScale(BaseFrame.UpAxis).GetSafeNormal();
+				const FVector SafeFwdCS = FwdLocal.IsNearlyZero() ? FVector::RightVector : FwdLocal;
+				const FVector SafeUpCS = UpLocal.IsNearlyZero() ? FVector::UpVector : UpLocal;
+
+				// Derive exact rig-agnostic sign AND clamped abduction delta (<= 175 deg total elevation from -Up)
+				// directly from NeutralCS upperarm->lowerarm direction so A-pose and T-pose rigs never fold past 180 deg!
+				const float RequestedDeg = FMath::Clamp(Config.SyntheticArmRaiseDeg, 20.0f, 175.0f);
+				auto ComputeSideRaise = [&](int32 UIdx, int32 LIdx, float DefaultSign, float& OutSign, float& OutClampedDeg)
+				{
+					OutSign = DefaultSign;
+					OutClampedDeg = RequestedDeg;
+					if (UIdx != INDEX_NONE && LIdx != INDEX_NONE && UIdx < NumB && LIdx < NumB)
+					{
+						const FVector ArmDir = (NeutralCS[LIdx].GetLocation() - NeutralCS[UIdx].GetLocation()).GetSafeNormal();
+						if (!ArmDir.IsNearlyZero())
+						{
+							const float NeutralElevDeg = static_cast<float>(FMath::RadiansToDegrees(
+								FMath::Acos(FMath::Clamp(FVector::DotProduct(ArmDir, -SafeUpCS), -1.0, 1.0))));
+							OutClampedDeg = FMath::Clamp(FMath::Min(RequestedDeg, 175.0f - NeutralElevDeg), 0.0f, RequestedDeg);
+							const FVector PlusDir = FQuat(SafeFwdCS, FMath::DegreesToRadians(OutClampedDeg * 0.5f)).RotateVector(ArmDir);
+							const FVector MinusDir = FQuat(SafeFwdCS, FMath::DegreesToRadians(-OutClampedDeg * 0.5f)).RotateVector(ArmDir);
+							OutSign = (FVector::DotProduct(PlusDir, SafeUpCS) >= FVector::DotProduct(MinusDir, SafeUpCS)) ? 1.0f : -1.0f;
+						}
+					}
+				};
+				float SignL = -1.0f, DegL = RequestedDeg;
+				float SignR = 1.0f, DegR = RequestedDeg;
+				ComputeSideRaise(UpperL, LowerL, -1.0f, SignL, DegL);
+				ComputeSideRaise(UpperR, LowerR, 1.0f, SignR, DegR);
+
+				TArray<FTransform> CompPose;
+				CompPose.SetNum(NumB);
+				for (int32 b = 0; b < NumB; ++b)
+				{
+					FTransform Loc = BaseRefLocal[b];
+					const int32 P = RefSkel.GetParentIndex(b);
+					float ApplyDeg = 0.0f;
+					if (b == ClavL) ApplyDeg = SignL * (DegL * 0.18f);
+					else if (b == ClavR) ApplyDeg = SignR * (DegR * 0.18f);
+					else if (b == UpperL) ApplyDeg = SignL * (DegL * 0.82f);
+					else if (b == UpperR) ApplyDeg = SignR * (DegR * 0.82f);
+
+					if (FMath::Abs(ApplyDeg) > 0.01f)
+					{
+						const FVector FwdParent = (P >= 0 && P < b)
+							? CompPose[P].InverseTransformVectorNoScale(SafeFwdCS).GetSafeNormal()
+							: SafeFwdCS;
+						const FQuat DeltaQ(FwdParent.IsNearlyZero() ? SafeFwdCS : FwdParent, FMath::DegreesToRadians(ApplyDeg));
+						Loc.SetRotation((DeltaQ * Loc.GetRotation()).GetNormalized());
+					}
+					CompPose[b] = (P >= 0 && P < b) ? (Loc * CompPose[P]) : Loc;
+				}
+				if (WriteComponentSpaceTransformsAndRefreshFollowers(WeakSkel.Get(), CompPose))
+				{
+					if (UWorld* W = WeakSkel->GetWorld(); IsValid(W) && W->IsGameWorld() && !W->IsPaused())
+					{
+						++GFrameCounter;
+						if (W->Scene) W->Scene->IncrementFrameNumber();
+					}
+					Sess.InvalidateComponentCache(WeakSkel.Get());
+					Sess.PrepareFrameForComponents({ WeakSkel.Get() });
+					if (WeakSkel.IsValid())
+					{
+						if (const FActualGpuMeshReadbackData* GP = Sess.GetOrReadGeometry(WeakSkel.Get()); GP && WeakSkel.IsValid())
+						{
+							bGotPosed = ExtractPoseLandmarksFromGeom(WeakSkel.Get(), *GP, PosedLM, PosedViz, false);
+						}
+					}
+				}
+			}
+		}
+
+		if (!bGotNeutral || !bGotPosed)
+		{
+			return FailClosed(TEXT("POSE_DELTA_UNREADABLE_GEOMETRY"), TEXT("Failed to extract arm-free torso contours from Neutral or Posed state."));
+		}
+
+		FAnatomicalPoseDeltaReport EvalRep = EvaluateAnatomicalPoseDeltaFromLandmarks(NeutralLM, PosedLM, Config);
+		EvalRep.bUsedHardwareRhi = Report.bUsedHardwareRhi;
+		EvalRep.NeutralTargetName = Report.NeutralTargetName;
+		EvalRep.PosedTargetName = Report.PosedTargetName;
+		EvalRep.AppliedPoseDeltaMode = Report.AppliedPoseDeltaMode;
+		EvalRep.EvaluatedLod = Report.EvaluatedLod;
+		EvalRep.EvaluatedPosedTimeSec = Report.EvaluatedPosedTimeSec;
+
+		if (!Config.OptionalDiagnosticStripPngPath.IsEmpty())
+		{
+			const FString FullPng = FPaths::ConvertRelativePathToFull(Config.OptionalDiagnosticStripPngPath);
+			IFileManager::Get().MakeDirectory(*FPaths::GetPath(FullPng), true);
+			const int32 CanvasW = SafeRes * 4;
+			const int32 FooterH = 72;
+			const int32 CanvasH = SafeRes + FooterH;
+			TArray<FColor> Canvas;
+			Canvas.Init(FColor(14, 17, 23, 255), CanvasW * CanvasH);
+			for (int32 y = SafeRes; y < CanvasH; ++y)
+			{
+				for (int32 x = 0; x < CanvasW; ++x) Canvas[y * CanvasW + x] = FColor(10, 12, 17, 255);
+			}
+			const MorphologyOpticsInternal::FSingleStateSliceViz PairViz[2] = { NeutralViz, PosedViz };
+			const FColor PairCols[2] = { FColor(110, 195, 255, 255), FColor(255, 195, 78, 255) };
+			auto PlotPair = [&](int32 PanelIdx, bool bFlipY, TFunctionRef<const TArray<FVector2D>&(const MorphologyOpticsInternal::FSingleStateSliceViz&)> GetPoly)
+			{
+				FBox2D Box(ForceInit);
+				for (int32 k = 0; k < 2; ++k) for (const FVector2D& P : GetPoly(PairViz[k])) Box += P;
+				if (!Box.bIsValid) return;
+				const FVector2D Sz = Box.GetSize();
+				const double Span = FMath::Max(FMath::Max(Sz.X, Sz.Y), 4.0) * 1.18;
+				const FVector2D Ctr = Box.GetCenter();
+				const int32 X0 = PanelIdx * SafeRes;
+				auto MapPt = [&](const FVector2D& Pt, int32& OX, int32& OY)
+				{
+					const double NX = (Pt.X - Ctr.X) / Span + 0.5;
+					const double NY = (Pt.Y - Ctr.Y) / Span + 0.5;
+					OX = FMath::Clamp(X0 + 18 + FMath::RoundToInt(NX * (SafeRes - 36)), X0 + 2, X0 + SafeRes - 3);
+					OY = FMath::Clamp(28 + FMath::RoundToInt((bFlipY ? NY : (1.0 - NY)) * (SafeRes - 42)), 26, SafeRes - 4);
+				};
+				for (int32 k = 0; k < 2; ++k)
+				{
+					const TArray<FVector2D>& Poly = GetPoly(PairViz[k]);
+					for (int32 i = 0; i + 1 < Poly.Num(); ++i)
+					{
+						int32 AX = 0, AY = 0, BX = 0, BY = 0;
+						MapPt(Poly[i], AX, AY);
+						MapPt(Poly[i + 1], BX, BY);
+						DrawLineSegment(Canvas, CanvasW, CanvasH, AX, AY, BX, BY, PairCols[k], k == 1 ? 2 : 1);
+					}
+				}
+			};
+			PlotPair(0, true, [](const auto& V) -> const TArray<FVector2D>& { return V.HorizTorsoLoop; });
+			PlotPair(1, false, [](const auto& V) -> const TArray<FVector2D>& { return V.LeftSagChain; });
+			PlotPair(2, false, [](const auto& V) -> const TArray<FVector2D>& { return V.RightSagChain; });
+			const int32 P4X = SafeRes * 3 + 12;
+			int32 RowY = 44;
+			auto DrawRow = [&](const FString& Txt, FColor Col)
+			{
+				if (RowY + 14 < SafeRes) DrawBitmapText(Canvas, CanvasW, CanvasH, Txt, P4X, RowY, Col, 1);
+				RowY += 18;
+			};
+			DrawRow(TEXT("BLUE=NEUTRAL  GOLD=POSED"), FColor(200, 215, 235, 255));
+			DrawRow(FString::Printf(TEXT("ARM DELTA: %.1f DEG"), EvalRep.DetectedArmRaiseDeltaDeg), FColor(210, 224, 240, 255));
+			DrawRow(FString::Printf(TEXT("PITCH DELTA: %.1f DEG"), EvalRep.DetectedTorsoPitchDeltaDeg), FColor(210, 224, 240, 255));
+			DrawRow(FString::Printf(TEXT("APEX LIFT: %+.1f MM"), EvalRep.MeanApexLiftMm), FColor(120, 232, 165, 255));
+			DrawRow(FString::Printf(TEXT("ANT PEND: %+.1f MM"), EvalRep.MeanApexAnteriorPendulationMm), FColor(255, 210, 110, 255));
+			DrawRow(FString::Printf(TEXT("LAT SHIFT: %+.1f MM"), EvalRep.MeanApexLateralShiftMm), FColor(190, 215, 245, 255));
+			DrawRow(FString::Printf(TEXT("TOTAL 3D: %.1f MM"), EvalRep.MeanApexTotalShiftMm),
+				EvalRep.FailureCodes.Contains(TEXT("POSE_DELTA_FROZEN_RIGID_TISSUE")) || EvalRep.FailureCodes.Contains(TEXT("POSE_DELTA_EXCESSIVE_TISSUE_EXPLOSION"))
+					? FColor(255, 100, 100, 255) : FColor(235, 242, 250, 255));
+			DrawRow(FString::Printf(TEXT("IMF SHIFT: %+.1f MM"), EvalRep.MeanImfVerticalShiftMm), FColor(195, 215, 235, 255));
+			DrawRow(FString::Printf(TEXT("UP STRETCH: %.2fX"), EvalRep.UpperPoleStretchRatio), FColor(195, 215, 235, 255));
+			DrawRow(FString::Printf(TEXT("L/R ASYM: %.1f MM"), EvalRep.BilateralApexShiftAsymmetryMm),
+				EvalRep.FailureCodes.Contains(TEXT("POSE_DELTA_BILATERAL_ASYMMETRY")) ? FColor(255, 100, 100, 255) : FColor(195, 215, 235, 255));
+			const int32 HdrScale = (SafeRes >= 280) ? 2 : 1;
+			for (int32 p = 0; p < 4; ++p)
+			{
+				DrawRectOutline(Canvas, CanvasW, CanvasH, p * SafeRes, 0, (p + 1) * SafeRes - 1, SafeRes - 1, FColor(58, 66, 82, 255), 2);
+			}
+			DrawBitmapText(Canvas, CanvasW, CanvasH, TEXT("1 HORIZ N vs P"), 10, 10, FColor(240, 244, 250, 255), HdrScale);
+			DrawBitmapText(Canvas, CanvasW, CanvasH, TEXT("2 LEFT SAG N vs P"), SafeRes + 10, 10, FColor(240, 244, 250, 255), HdrScale);
+			DrawBitmapText(Canvas, CanvasW, CanvasH, TEXT("3 RIGHT SAG N vs P"), SafeRes * 2 + 10, 10, FColor(240, 244, 250, 255), HdrScale);
+			DrawBitmapText(Canvas, CanvasW, CanvasH, TEXT("4 1G POSE DELTA"), SafeRes * 3 + 10, 10, FColor(240, 244, 250, 255), HdrScale);
+			const FColor StatusCol = EvalRep.bPassed ? FColor(84, 232, 136, 255) : FColor(255, 96, 96, 255);
+			const FString L1 = FString::Printf(TEXT("1G POSE DELTA %s (%s) MODE=%s LIFT=%+.1fMM PEND=%+.1fMM TOTAL=%.1fMM"),
+				EvalRep.bPassed ? TEXT("PASS") : TEXT("FAIL"), *EvalRep.FailureCode, *EvalRep.AppliedPoseDeltaMode,
+				EvalRep.MeanApexLiftMm, EvalRep.MeanApexAnteriorPendulationMm, EvalRep.MeanApexTotalShiftMm);
+			const FString L2 = FString::Printf(TEXT("ARM=%.1fDEG PITCH=%.1fDEG IMF=%+.1fMM STRETCH=%.2fX ASYM=%.1fMM"),
+				EvalRep.DetectedArmRaiseDeltaDeg, EvalRep.DetectedTorsoPitchDeltaDeg,
+				EvalRep.MeanImfVerticalShiftMm, EvalRep.UpperPoleStretchRatio, EvalRep.BilateralApexShiftAsymmetryMm);
+			DrawBitmapText(Canvas, CanvasW, CanvasH, L1, 14, SafeRes + 12, StatusCol, (L1.Len() * 12 + 28 <= CanvasW) ? 2 : 1);
+			DrawBitmapText(Canvas, CanvasW, CanvasH, L2, 14, SafeRes + 38, FColor(210, 218, 230, 255), (L2.Len() * 12 + 28 <= CanvasW) ? 2 : 1);
+			if (SaveColorBufferToPng(FullPng, CanvasW, CanvasH, Canvas))
+			{
+				EvalRep.DiagnosticStripPngPath = FullPng;
+			}
+		}
+
+		return EvalRep;
 	}
 }
 

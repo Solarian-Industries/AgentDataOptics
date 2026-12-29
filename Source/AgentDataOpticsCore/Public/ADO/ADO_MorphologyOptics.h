@@ -15,6 +15,7 @@
 
 #if ADO_WITH_MORPHOLOGY_OPTICS
 
+class UAnimSequenceBase;
 class UObject;
 
 namespace ADO_NS
@@ -45,6 +46,12 @@ namespace ADO_NS
 		/** Max allowed inward concave dent (mm) behind an individual mound's anterior horizontal convex arc before flagging MORPH_INTRA_MOUND_CONCAVE_SADDLE_DENT (default 2.5 mm). */
 		float MaxAllowedIntraMoundDentMm = 2.5f;
 
+		/** Optional max allowed clinical Upper-Pole sagittal fraction UP/(UP+LP) in [0..1] (natural ~0.45..0.52; implant-shelf > 0.58) before flagging MORPH_UPPER_POLE_IMPLANT_SHELF_RATIO (<= 0 disables, default 0.0). */
+		float MaxAllowedUpperPoleFraction = 0.0f;
+
+		/** Optional max allowed upper-pole sagittal shelf bulge (mm) protruding anteriorly past the upper-entry-to-apex straight chord before flagging MORPH_UPPER_POLE_IMPLANT_SHELF_RATIO (<= 0 disables, default 0.0; clinical shelf > 14.0 mm). */
+		float MaxAllowedUpperPoleShelfBulgeMm = 0.0f;
+
 		/** Optional output path for a pure-C++ 4-panel scientific cross-section & continuum overlay PNG. */
 		FString OptionalDiagnosticStripPngPath;
 
@@ -64,6 +71,14 @@ namespace ADO_NS
 		float BottomFlatPlankSpanMm = 0.0f;
 		float ImfOverhangDropCm = 0.0f;
 		float AnteriorProjectionCm = 0.0f;
+		/** Clinical upper-pole sagittal fraction UP/(UP+LP) (0..1; natural ~0.45..0.52 vs artificial implant-shelf > 0.58). */
+		float UpperPoleFraction = 0.0f;
+		/** Peak perpendicular outward bulge (mm) of the upper-pole sagittal contour above the upper-entry-to-apex chord. */
+		float UpperPoleShelfBulgeMm = 0.0f;
+		/** Horizontal caliper base footprint width of each mound from medial to lateral root (cm, averaged L/R). */
+		float BaseFootprintWidthCm = 0.0f;
+		/** Ratio of lateral mound root distance to ribcage flank half-width (|LatRoot.X| / RibHalfLat; measures lateral "sidewinder" coverage). */
+		float LateralSidewinderReachRatio = 0.0f;
 	};
 
 	struct FMorphologyOpticsReport
@@ -73,7 +88,7 @@ namespace ADO_NS
 		FString TargetName;
 		int32 EvaluatedLod = 0;
 
-		/** Primary failure code (or NONE): MORPH_OPTICS_INVALID_TARGET, MORPH_OPTICS_NO_TORSO_CONTOUR, MORPH_EXCESSIVE_LATERAL_APEX_SPLAY, MORPH_FLAT_HORIZONTAL_UNDERSIDE_PLANK, MORPH_UPPER_PECTORAL_C1_SLOPE_KINK, MORPH_SAGITTAL_SKI_RAMP_BEAK, MORPH_INTRA_MOUND_CONCAVE_SADDLE_DENT, MORPH_PERIPHERAL_SIDE_CURVE_DEFLATION, MORPH_TORPEDO_FLAT_SIDE_WALLS, MORPH_CONTINUUM_VOLUME_NON_MONOTONIC. */
+		/** Primary failure code (or NONE): MORPH_OPTICS_INVALID_TARGET, MORPH_OPTICS_NO_TORSO_CONTOUR, MORPH_EXCESSIVE_LATERAL_APEX_SPLAY, MORPH_FLAT_HORIZONTAL_UNDERSIDE_PLANK, MORPH_UPPER_PECTORAL_C1_SLOPE_KINK, MORPH_UPPER_POLE_IMPLANT_SHELF_RATIO, MORPH_SAGITTAL_SKI_RAMP_BEAK, MORPH_INTRA_MOUND_CONCAVE_SADDLE_DENT, MORPH_PERIPHERAL_SIDE_CURVE_DEFLATION, MORPH_TORPEDO_FLAT_SIDE_WALLS, MORPH_CONTINUUM_VOLUME_NON_MONOTONIC. */
 		FString FailureCode = TEXT("NONE");
 		TArray<FString> FailureCodes;
 
@@ -110,8 +125,24 @@ namespace ADO_NS
 		/** Exterior turn angle (deg) at the tucked IMF sulcus root. */
 		float InferolateralImfCornerSharpnessDeg = 0.0f;
 
-		/** Enclosed 3D anterior mound prism volume above the ribcage chest-wall baseline (mL == cm^3). */
+		/** Enclosed 3D anterior mound prism volume above the ribcage chest-wall baseline (mL == cm^3; Total = Left + Right). */
 		float TotalMoundVolumeMl = 0.0f;
+		float LeftMoundVolumeMl = 0.0f;
+		float RightMoundVolumeMl = 0.0f;
+		/** Mean single-mound enclosed volume (mL == cm^3; 0.5 * (Left + Right), directly comparable to clinical per-breast mL tiers). */
+		float MeanSingleMoundVolumeMl = 0.0f;
+
+		/** Clinical Upper-Pole sagittal fraction UP/(UP+LP) (0..1; natural ~0.45..0.52 vs artificial implant-shelf > 0.58). */
+		float UpperPoleFraction = 0.0f;
+
+		/** Peak perpendicular outward bulge (mm) of the upper-pole sagittal contour above the upper-entry-to-apex straight chord (clinical shelf > 14 mm). */
+		float UpperPoleShelfBulgeMm = 0.0f;
+
+		/** Horizontal caliper base footprint width of each mound from medial to lateral root (cm, averaged L/R). */
+		float BaseFootprintWidthCm = 0.0f;
+
+		/** Ratio of lateral mound root reach to ribcage flank half-width (|LatRoot.X| / RibHalfLat; ~0.70..0.85 narrow tube vs ~0.95..1.08 anatomical sidewinder wrap). */
+		float LateralSidewinderReachRatio = 0.0f;
 
 		bool bContinuumMonotonic = true;
 		TArray<FMorphContinuumTierSample> ContinuumTiers;
@@ -126,11 +157,139 @@ namespace ADO_NS
 	 * Slices exact 3D mesh triangles (excluding upperarm/forearm/hand skin-weighted & lateral arm-island triangles)
 	 * to construct arm-free horizontal torso loops AND double-valued sagittal meridian chains that walk continuously
 	 * around tucked under-breast/IMF overhangs where front depth buffers are blind. Optionally sweeps an ordered
-	 * MorphTarget continuum in one FCaptureSession (restoring curve weights on exit) to verify mL volume monotonicity.
+	 * MorphTarget continuum in one FCaptureSession (restoring curve weights on exit) to verify mL volume monotonicity,
+	 * UP:LP clinical ratio, upper-pole shelf bulge, caliper base footprint width, and lateral sidewinder coverage.
 	 */
 	ADO_API FMorphologyOpticsReport AuditAnatomicalCrossSectionsAndContinuumOptics(
 		UObject* TargetMeshOrComponent,
 		const FMorphologyOpticsConfig& Config = FMorphologyOpticsConfig());
+
+	/**
+	 * Configuration for same-woman / same-character 1G pose-delta biomechanics (Neutral -> ArmsOverhead or ForwardLean):
+	 * supports BOTH two separate scans/meshes (e.g., paired Neutral & ArmsOverhead/ForwardLean 3DScanStore UStaticMesh assets)
+	 * AND a single rigged USkeletalMeshComponent / USkeletalMesh evaluated across an animation clip or synthetic arm-raise pose.
+	 */
+	struct FAnatomicalPoseDeltaConfig
+	{
+		/** SkeletalMesh / StaticMesh LOD index to slice (default 0). */
+		int32 ActiveLOD = 0;
+
+		/** Pose evaluation mode: "Auto" (uses OptionalPosedTarget if provided, else animation peak or SyntheticArmsOverhead), "TwoMesh", "ArmsOverhead", "ForwardLean", or "ExplicitTime". */
+		FString PoseEvalMode = TEXT("Auto");
+
+		/** Neutral baseline animation time (sec, default 0.0) when evaluating an animation clip on a single skeletal target. */
+		float NeutralTimeSec = 0.0f;
+
+		/** Explicit posed animation time (sec; < 0 auto-discovers peak arm elevation for ArmsOverhead or peak forward torso pitch for ForwardLean). */
+		float PosedTimeSec = -1.0f;
+
+		/** Synthetic overhead arm abduction angle (deg, default 140.0) when no second mesh or animation is provided on a skeletal target. */
+		float SyntheticArmRaiseDeg = 140.0f;
+
+		/** Minimum expected 3D torso-local apex tissue shift (mm) before flagging POSE_DELTA_FROZEN_RIGID_TISSUE (<= 0 disables, default 0.0). */
+		float MinExpectedApexShiftMm = 0.0f;
+
+		/** Maximum allowed 3D torso-local apex tissue shift (mm) before flagging POSE_DELTA_EXCESSIVE_TISSUE_EXPLOSION (<= 0 disables, default 180.0 mm). */
+		float MaxAllowedApexShiftMm = 180.0f;
+
+		/** Maximum allowed L/R bilateral apex shift magnitude asymmetry (mm) before flagging POSE_DELTA_BILATERAL_ASYMMETRY (<= 0 disables, default 25.0 mm). */
+		float MaxAllowedBilateralAsymmetryMm = 25.0f;
+
+		/** Whether to restore live skeletal component animation/pose state on exit (default true). */
+		bool bRestoreStateOnExit = true;
+
+		/** Optional output path for a pure-C++ 4-panel Neutral-vs-Posed overlay & 1G shift vector strip PNG. */
+		FString OptionalDiagnosticStripPngPath;
+
+		/** Per-panel square pixel resolution for the diagnostic strip PNG (default 384). */
+		int32 StripResolution = 384;
+	};
+
+	/** Torso-local anatomical landmarks extracted from one pose state (cm in ribcage-local (Lat, Fwd, Elev) frame). */
+	struct FAnatomicalPoseStateLandmarks
+	{
+		bool bValid = false;
+		FVector LeftApexLocalCm = FVector::ZeroVector;
+		FVector RightApexLocalCm = FVector::ZeroVector;
+		float LeftImfElevCm = 0.0f;
+		float RightImfElevCm = 0.0f;
+		float MeanUpperPoleArcCm = 0.0f;
+		float ArmElevationDeg = 0.0f;
+		float TorsoPitchFromUpDeg = 0.0f;
+	};
+
+	struct FAnatomicalPoseDeltaReport
+	{
+		bool bPassed = false;
+		bool bUsedHardwareRhi = false;
+		FString NeutralTargetName;
+		FString PosedTargetName;
+		FString AppliedPoseDeltaMode = TEXT("Auto");
+		int32 EvaluatedLod = 0;
+
+		/** Primary failure code (or NONE): POSE_DELTA_INVALID_INPUT, POSE_DELTA_UNREADABLE_GEOMETRY, POSE_DELTA_FROZEN_RIGID_TISSUE, POSE_DELTA_EXCESSIVE_TISSUE_EXPLOSION, POSE_DELTA_BILATERAL_ASYMMETRY. */
+		FString FailureCode = TEXT("NONE");
+		TArray<FString> FailureCodes;
+
+		/** Auto-detected arm elevation delta (deg) and forward torso pitch delta (deg) between Neutral and Posed states. */
+		float DetectedArmRaiseDeltaDeg = 0.0f;
+		float DetectedTorsoPitchDeltaDeg = 0.0f;
+		float EvaluatedPosedTimeSec = 0.0f;
+
+		/** Torso-local vertical apex shift (+ = upward pectoral-fascia lift on ArmsOverhead, - = downward drop; mm). */
+		float LeftApexLiftMm = 0.0f;
+		float RightApexLiftMm = 0.0f;
+		float MeanApexLiftMm = 0.0f;
+
+		/** Torso-local anterior apex pendulation off ribcage (+ = forward gravity hang on ForwardLean; mm). */
+		float LeftApexAnteriorPendulationMm = 0.0f;
+		float RightApexAnteriorPendulationMm = 0.0f;
+		float MeanApexAnteriorPendulationMm = 0.0f;
+
+		/** Torso-local outward lateral apex shift (+ = outward lateral migration; mm). */
+		float LeftApexLateralShiftMm = 0.0f;
+		float RightApexLateralShiftMm = 0.0f;
+		float MeanApexLateralShiftMm = 0.0f;
+
+		/** Mean 3D torso-local apex displacement magnitude between Neutral and Posed (mm). */
+		float MeanApexTotalShiftMm = 0.0f;
+
+		/** Mean vertical shift of the tucked IMF crease along torso UpAxis (mm; verifies IMF fascia anchor vs Cooper's ligament mobility). */
+		float MeanImfVerticalShiftMm = 0.0f;
+
+		/** Upper-pole sagittal arc stretch ratio (Posed / Neutral; > 1.0 = pectoral fascia / tail-of-Spence stretch). */
+		float UpperPoleStretchRatio = 1.0f;
+
+		/** Bilateral L/R asymmetry in 3D apex displacement magnitude (mm). */
+		float BilateralApexShiftAsymmetryMm = 0.0f;
+
+		TArray<FOpticsVertexOffender> TopOffenders;
+		FString DiagnosticStripPngPath;
+		FString SummaryJson;
+		FString SummaryLog;
+	};
+
+	/**
+	 * Deterministic pure-math evaluator over pre-extracted Neutral & Posed ribcage-local anatomical landmarks
+	 * (used internally by AuditAnatomicalPoseDeltaOptics and for analytical unit-test calibration).
+	 */
+	ADO_API FAnatomicalPoseDeltaReport EvaluateAnatomicalPoseDeltaFromLandmarks(
+		const FAnatomicalPoseStateLandmarks& Neutral,
+		const FAnatomicalPoseStateLandmarks& Posed,
+		const FAnatomicalPoseDeltaConfig& Config = FAnatomicalPoseDeltaConfig());
+
+	/**
+	 * Same-woman / same-character 1G pose-delta biomechanics ruler (Neutral -> ArmsOverhead or ForwardLean):
+	 * aligns both states into an invariant upper-ribcage torso frame (subtracting rigid torso pitch & translation)
+	 * and slices exact arm-free 3D triangles to measure torso-local apex lift (mm), anterior gravity pendulation (mm),
+	 * IMF vertical shift (mm), upper-pole fascia stretch ratio, and bilateral L/R symmetry.
+	 * Works on both paired 3D scans (Neutral + Posed UStaticMesh/USkeletalMesh) and live rigged characters.
+	 */
+	ADO_API FAnatomicalPoseDeltaReport AuditAnatomicalPoseDeltaOptics(
+		UObject* NeutralTargetMeshOrComponent,
+		UObject* OptionalPosedTargetMeshOrComponent = nullptr,
+		UAnimSequenceBase* OptionalPoseAnimation = nullptr,
+		const FAnatomicalPoseDeltaConfig& Config = FAnatomicalPoseDeltaConfig());
 }
 
 #endif // ADO_WITH_MORPHOLOGY_OPTICS
