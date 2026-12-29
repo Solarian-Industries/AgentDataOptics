@@ -1284,9 +1284,14 @@ namespace ADO_NS
 						const float DA = WithHairAov.DepthPixels[i].R;
 						const float DB = WithoutHairAov.DepthPixels[i].R;
 						const float DepthDiff = FMath::Abs(DA - DB);
+						const bool bEmptyBg = (!FMath::IsFinite(DB) || DB >= MaxHairFgDepth);
 						const bool bHairFgDepth = (FMath::IsFinite(DA) && DA > 0.5f && DA < MaxHairFgDepth);
-						const bool bHairHitOverEmptyBg = bHairFgDepth && (!FMath::IsFinite(DB) || DB >= MaxHairFgDepth);
-						if (ColorDiff > 0.015f || bHairHitOverEmptyBg || (FMath::IsFinite(DepthDiff) && DepthDiff > 0.05f && DepthDiff < 500.0f))
+						const bool bHairHitOverEmptyBg = bHairFgDepth && bEmptyBg;
+						const bool bClearedEmptyBg = bEmptyBg &&
+							FMath::IsFinite(B.R) && FMath::IsFinite(B.G) && FMath::IsFinite(B.B) &&
+							(FMath::Abs(B.R) + FMath::Abs(B.G) + FMath::Abs(B.B)) <= 1.0e-4f;
+						const float MinCloseColorDiff = bClearedEmptyBg ? 0.001f : 0.015f;
+						if (ColorDiff > MinCloseColorDiff || bHairHitOverEmptyBg || (FMath::IsFinite(DepthDiff) && DepthDiff > 0.05f && DepthDiff < 500.0f))
 						{
 							++Report.DifferentialHairPixelCount;
 							const bool bAFinite = FMath::IsFinite(A.R) && FMath::IsFinite(A.G) && FMath::IsFinite(A.B);
@@ -1306,14 +1311,14 @@ namespace ADO_NS
 								// Exclude hair-shadowed skin pixels, sky-dome far-plane depth mismatches, and low-coverage bright-background bleed.
 								const bool bHairInFront = bHairFgDepth && FMath::IsFinite(DB) && DA < DB - 0.05f;
 								const bool bHairBrightened = bHairFgDepth && (LumaA > LumaB + FMath::Max3(0.10f, MedianFgLuma * 0.35f, LumaB * 0.5f));
-								const bool bVisibleHairCoverage = (LumaB <= 0.05f) || (PosColorDiff > 0.05f);
+								const bool bVisibleHairCoverage = (LumaB <= 0.01f) || (PosColorDiff >= LumaB * 0.03f);
 								if ((bHairHitOverEmptyBg || bHairInFront || bHairBrightened) && bVisibleHairCoverage)
 								{
 									++HairOwnedPixelCount;
 									// By alpha compositing A = alpha*C_hair + (1-alpha)*B, LumaA > LumaB proves Luma_hair >= LumaA
-									// with zero sky/backdrop bleed and zero threshold cliff; over cleared black backdrop (LumaB <= 0.05f)
+									// with zero sky/backdrop bleed and zero threshold cliff; over cleared black backdrop (LumaB <= 0.01f)
 									// hair radiance is directly observed with zero background contribution.
-									const bool bHairAttributedLuma = (LumaB <= 0.05f) || (LumaA > LumaB * 1.05f + 0.05f);
+									const bool bHairAttributedLuma = (LumaB <= 0.01f) || (LumaA > LumaB * 1.05f + 0.05f);
 									if (bHairAttributedLuma)
 									{
 										PeakHairLuma = FMath::Max(PeakHairLuma, LumaA);
@@ -1372,10 +1377,17 @@ namespace ADO_NS
 							const float ColorDiff = FMath::Abs(A.R - B.R) + FMath::Abs(A.G - B.G) + FMath::Abs(A.B - B.B);
 							const float DA = WideWithHair.DepthPixels[i].R;
 							const float DB = WideNoHair.DepthPixels[i].R;
-							const bool bWideHitOverBg =
-								(FMath::IsFinite(DA) && DA > 0.5f && DA < WideMaxFg) &&
-								(!FMath::IsFinite(DB) || DB >= WideMaxFg);
-							if (ColorDiff > 0.015f || bWideHitOverBg || (FMath::IsFinite(DA - DB) && FMath::Abs(DA - DB) > 0.05f && FMath::Abs(DA - DB) < 500.0f))
+							const bool bEmptyBg = (!FMath::IsFinite(DB) || DB >= WideMaxFg);
+							const bool bWideHitOverBg = (FMath::IsFinite(DA) && DA > 0.5f && DA < WideMaxFg) && bEmptyBg;
+							// With bDisableEnvironmentBackdrop=true, empty sky pixels clear to exact (0,0,0) with zero
+							// VolumetricFog/VolumetricCloud temporal jitter. Require B itself to be cleared black (<= 1e-4f)
+							// so lit depth-less translucent headgear/visors keep the full 0.015f noise margin while distant
+							// dark depth-less translucent hair cards over cleared sky are still detected cleanly at 0.001f.
+							const bool bClearedEmptyBg = bEmptyBg &&
+								FMath::IsFinite(B.R) && FMath::IsFinite(B.G) && FMath::IsFinite(B.B) &&
+								(FMath::Abs(B.R) + FMath::Abs(B.G) + FMath::Abs(B.B)) <= 1.0e-4f;
+							const float MinWideColorDiff = bClearedEmptyBg ? 0.001f : 0.015f;
+							if (ColorDiff > MinWideColorDiff || bWideHitOverBg || (FMath::IsFinite(DA - DB) && FMath::Abs(DA - DB) > 0.05f && FMath::Abs(DA - DB) < 500.0f))
 							{
 								++Report.WideShotHairPixelCount;
 							}
