@@ -228,18 +228,24 @@ namespace ADO_NS
 
 		struct FSimpleTriGrid
 		{
-			struct FTri { FVector P0, P1, P2, OutN; };
+			struct FTri { FVector P0, P1, P2, OutN; bool bNearHemOrFloor = false; };
 			TArray<FTri> Tris;
 			TMap<FIntVector, TArray<int32, TInlineAllocator<8>>> Cells;
 			FVector Origin = FVector::ZeroVector;
 			double CellSizeCm = 3.5;
 
-			void Build(const FActualGpuMeshReadbackData& Mesh, const FVector& InOrigin, double InCellCm = 3.5)
+			void Build(
+				const FActualGpuMeshReadbackData& Mesh,
+				const FVector& InOrigin,
+				double InCellCm = 3.5,
+				const TBitArray<>* HemNeighborVerts = nullptr,
+				double FloorPoolMaxZ = -DBL_MAX)
 			{
 				Tris.Reset();
 				Cells.Reset();
 				Origin = InOrigin;
 				CellSizeCm = FMath::Max(InCellCm, 1.0);
+				const bool bHasHemMask = (HemNeighborVerts != nullptr && HemNeighborVerts->Num() == Mesh.WorldPositions.Num());
 				for (int32 t = 0; t + 2 < Mesh.Indices.Num(); t += 3)
 				{
 					const int32 I0 = static_cast<int32>(Mesh.Indices[t]);
@@ -260,7 +266,9 @@ namespace ADO_NS
 						const FVector AvgN = (Mesh.WorldNormals[I0] + Mesh.WorldNormals[I1] + Mesh.WorldNormals[I2]).GetSafeNormal();
 						if (!AvgN.IsNearlyZero() && FVector::DotProduct(FN, AvgN) < 0.0) FN = -FN;
 					}
-					const int32 TIdx = Tris.Add({ P0, P1, P2, FN });
+					const bool bNearHem = bHasHemMask && ((*HemNeighborVerts)[I0] || (*HemNeighborVerts)[I1] || (*HemNeighborVerts)[I2]);
+					const bool bOnFloor = (FMath::Max3(P0.Z, P1.Z, P2.Z) <= FloorPoolMaxZ);
+					const int32 TIdx = Tris.Add({ P0, P1, P2, FN, bNearHem || bOnFloor });
 					const FBox B = (FBox(ForceInit) + P0 + P1 + P2).ExpandBy(0.25);
 					const FVector RMin = B.Min - Origin;
 					const FVector RMax = B.Max - Origin;
@@ -275,8 +283,11 @@ namespace ADO_NS
 			}
 
 			// Returns true if query point BP (with outward normal BN) has a same-facing shell triangle strictly behind it
-			// within [-1.5 cm .. -0.15 cm] and NO outer shell triangle outside it within [-0.15 cm .. +6.0 cm].
-			bool IsBodyPointPokingOutOfGarment(const FVector& BP, const FVector& BN, float& OutPenDepthMm) const
+			// within [-1.80 cm .. -0.15 cm] and NO outer shell triangle outside it within [-0.15 cm .. +6.0 cm].
+			// When bIgnoreHemOrFloorTris is true (used for bare foot/ankle/toe vertices), triangles along the open bottom
+			// hem border or resting flat in the floor pool do not count as submerged pokes, while interior non-hem garment
+			// triangles pierced by a foot still fail.
+			bool IsBodyPointPokingOutOfGarment(const FVector& BP, const FVector& BN, float& OutPenDepthMm, bool bIgnoreHemOrFloorTris = false) const
 			{
 				OutPenDepthMm = 0.0f;
 				if (Tris.Num() == 0 || BN.IsNearlyZero()) return false;
@@ -325,7 +336,7 @@ namespace ADO_NS
 										double HitT = 0.0;
 										if (!RayTri(BP, BN, GT, HitT)) continue;
 										if (HitT >= -0.15 && HitT <= 6.0) { bHasOuter = true; break; }
-										if (HitT < -0.15 && HitT >= -1.80)
+										if (HitT < -0.15 && HitT >= -1.80 && !(bIgnoreHemOrFloorTris && GT.bNearHemOrFloor))
 										{
 											bHasSubmerged = true;
 											DeepestNegCm = FMath::Min(DeepestNegCm, HitT);
@@ -1702,11 +1713,17 @@ namespace ADO_NS
 				}
 			}
 
-			// Seat/Thigh & Knee/Shin poke-through audit at active pose checkpoints (strictly excluding arms/hands/head & bare feet beyond open hem!)
+			// Seat/Thigh & Knee/Shin poke-through audit at active pose checkpoints (strictly excluding arms/hands/head;
+			// bare feet ignore open bottom-hem border & floor-pooled skirt triangles while interior foot pokes still fail!)
 			if (cp > 0 && (TorsoPitchDeg >= 30.0f || MaxHipFlex >= 55.0f || MaxKneeFlex >= 75.0f))
 			{
 				ExtremePoseInternal::FSimpleTriGrid GarmGrid;
-				GarmGrid.Build(GarmGeo, PelvisW, 3.5);
+				GarmGrid.Build(
+					GarmGeo,
+					PelvisW,
+					3.5,
+					(HemThreeHopNeighborVerts.Num() == GarmGeo.WorldPositions.Num()) ? &HemThreeHopNeighborVerts : nullptr,
+					FloorZ + 6.0);
 				const double PelvisToKneeMidZ = (bGotPelvis && bGotKneeL) ? 0.5 * (PelvisW.Z + KneeLW.Z) : (FloorZ + 55.0);
 				for (int32 bv = 0; bv < BodyGeo.WorldPositions.Num(); ++bv)
 				{
@@ -1720,14 +1737,12 @@ namespace ADO_NS
 					// Audit pelvis/glute/thigh/knee/shin range strictly above hem opening
 					if (BP.Z < FloorZ + 4.0) continue;
 					if (bGotPelvis && FVector::DistSquared(BP, PelvisW) > 95.0 * 95.0) continue;
-					// Skip vertices near open hem boundary (3.0 cm for body/shin; 12.0 cm near floor for bare feet
-					// extending out of an open skirt hem, while raised feet piercing interior garment fabric still fail!)
-					const double HemClearRadiusSq = (bIsFootVert && BP.Z <= FloorZ + 16.0) ? (12.0 * 12.0) : (3.0 * 3.0);
+					// Skip vertices directly on the open hem boundary (3.0 cm)
 					bool bNearHem = false;
 					for (int32 hi = 0; hi < HemVertIndices.Num(); hi += FMath::Max(1, HemVertIndices.Num() / 64))
 					{
 						const int32 hv = HemVertIndices[hi];
-						if (GarmGeo.WorldPositions.IsValidIndex(hv) && FVector::DistSquared(BP, GarmGeo.WorldPositions[hv]) <= HemClearRadiusSq)
+						if (GarmGeo.WorldPositions.IsValidIndex(hv) && FVector::DistSquared(BP, GarmGeo.WorldPositions[hv]) <= 3.0 * 3.0)
 						{
 							bNearHem = true;
 							break;
@@ -1736,7 +1751,7 @@ namespace ADO_NS
 					if (bNearHem) continue;
 
 					float PenMm = 0.0f;
-					if (GarmGrid.IsBodyPointPokingOutOfGarment(BP, BN, PenMm))
+					if (GarmGrid.IsBodyPointPokingOutOfGarment(BP, BN, PenMm, /*bIgnoreHemOrFloorTris=*/bIsFootVert))
 					{
 						const bool bNearKneeBone = (bGotKneeL && FVector::DistSquared(BP, KneeLW) <= 22.0 * 22.0) ||
 							(bGotKneeR && FVector::DistSquared(BP, KneeRW) <= 22.0 * 22.0);
@@ -1777,10 +1792,9 @@ namespace ADO_NS
 					Samp.PelvisHeightAboveFloorCm <= BaselinePelvisH * 0.75f || MaxKneeFlex >= 55.0f);
 				const double TorsoRefZ = bGotPelvis ? FMath::Min(TorsoMidW.Z, PelvisW.Z) : TorsoMidW.Z;
 				const double MaxLoweredHandZ = FMath::Max(FloorZ + 12.0, FMath::Min(FloorZ + 35.0, TorsoRefZ - 6.0));
-				const bool bBothBelowTorso = (HandLW.Z < TorsoRefZ && HandRW.Z < TorsoRefZ);
-				const bool bHandLLowered = (HandLW.Z <= MaxLoweredHandZ);
-				const bool bHandRLowered = (HandRW.Z <= MaxLoweredHandZ);
-				if (bPelvisLoweredOrKneeling && bBothBelowTorso && (bHandLLowered || bHandRLowered))
+				const bool bBothHandsLowered = (HandLW.Z < TorsoRefZ && HandRW.Z < TorsoRefZ &&
+					HandLW.Z <= MaxLoweredHandZ && HandRW.Z <= MaxLoweredHandZ);
+				if (bPelvisLoweredOrKneeling && bBothHandsLowered)
 				{
 					Samp.bQuadrupedHandsLowered = true;
 					auto EvalOneHand = [&](const TBitArray<>& PalmMask, const TBitArray<>& ThumbMask, const TCHAR* SideTag)
@@ -1849,10 +1863,11 @@ namespace ADO_NS
 							}
 						}
 					};
-					// Only audit hands that have actually entered the lowered quadruped support zone so an
-					// actively reaching hand during an asymmetric transition does not false-flag a grounded hand.
-					if (bHandLLowered) EvalOneHand(BodyPalmVertMaskL, BodyThumbVertMaskL, TEXT("L"));
-					if (bHandRLowered) EvalOneHand(BodyPalmVertMaskR, BodyThumbVertMaskR, TEXT("R"));
+					// Both hands are verified inside the lowered quadruped support zone (<= MaxLoweredHandZ),
+					// so both hands are audited cleanly (catches both dual-hand and single-hand floating gaps
+					// up to 35 cm without false-flagging asymmetric reach/transition poses).
+					EvalOneHand(BodyPalmVertMaskL, BodyThumbVertMaskL, TEXT("L"));
+					EvalOneHand(BodyPalmVertMaskR, BodyThumbVertMaskR, TEXT("R"));
 				}
 			}
 
