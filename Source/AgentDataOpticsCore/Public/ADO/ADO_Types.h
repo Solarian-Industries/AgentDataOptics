@@ -280,6 +280,9 @@ namespace ADO_NS
 		bool bDetectedFloatingGarment = false;
 		bool bDetectedUnderbustShrinkWrap = false;
 		bool bDetectedSkirtLampshade = false;
+		/** True when torso pitches >= 45 deg downward (e.g. All-Fours / deep bow); standing chest-hover gates defer to ExtremePoseOptics on loose styles. */
+		bool bDetectedGravityInvertedPose = false;
+		float DetectedTorsoPitchFromUpDeg = 0.0f;
 		FString FailureCode;
 		float CollarRimGapP90Mm = 0.0f;
 		float ShoulderSupportP90Mm = 0.0f;
@@ -322,6 +325,9 @@ namespace ADO_NS
 		float MaxBurialRescueDisplacementMm = 0.0f;
 		int32 BurialRescueVertexCount = 0;
 		int32 AirGapOverPushVertexCount = 0;
+		/** Peak non-burial-rescue GPU displacement (mm) on collar/neckline rim and its 1-ring bevel (catches collapsed V-neck shading wedges). */
+		float MaxCollarRimOverPushMm = 0.0f;
+		int32 CollarRimOverPushVertexCount = 0;
 		float BustApexPreDeformerGapMm = 0.0f;
 		float BustApexPostDeformerGapMm = 0.0f;
 		int32 PreDeformerPokeVertexCount = 0;
@@ -424,6 +430,10 @@ namespace ADO_NS
 		int32 UncookedStrandsLodMismatchCount = 0;
 		int32 CardLodHeadgearPokeVertexCount = 0;
 		int32 WideShotHairPixelCount = 0;
+		/** Fraction (0..1) of foreground hair-owned pixels exceeding exposure-invariant specular blowout floor max(3.0 linear, 10x median lit head radiance). */
+		float BlownSpecularHairPixelFraction = 0.0f;
+		/** Peak linear HDR luminance observed on visible differential hair pixels. */
+		float PeakHairLinearLuminance = 0.0f;
 		TArray<FOpticsVertexOffender> TopOffenders;
 		FString DiagnosticStripPngPath;
 		FString SummaryJson;
@@ -484,6 +494,10 @@ namespace ADO_NS
 		int32 CheckpointCount = 10;
 		/** Physics sub-stepping rate (Hz) between checkpoints (default 60.0 Hz). */
 		float SubstepHz = 60.0f;
+		/** Upright gravity-settle warmup duration (sec) at t = 0 before recording cp = 0 baseline tips so Frame-0 rest drop does not inflate GravityTipShiftMm (default 0.35s). */
+		float UprightSettleWarmupSec = 0.35f;
+		/** When false (default), missing/unpitched animations that never reach MinHeadPitchForGravityCheckDeg fail closed with GROOM_GRAVITY_NO_HEAD_PITCH instead of silently passing static LivePose. */
+		bool bAllowStaticLivePose = false;
 		/** Minimum head pitch down from upright (deg) required to enforce free-strand gravity cascade (default 40.0 deg). */
 		float MinHeadPitchForGravityCheckDeg = 40.0f;
 		/** Minimum free strand length (cm) required before expecting visible gravity drape shift (default 10.0 cm). */
@@ -512,7 +526,7 @@ namespace ADO_NS
 		FString GroomTargetName;
 		FString BodyTargetName;
 		FString AnimationName;
-		/** Primary failure code (or NONE): GROOM_PLUGIN_NOT_ENABLED, GROOM_INVALID_COMPONENT, GROOM_GRAVITY_INVALID_INPUT, GROOM_GRAVITY_NO_VALID_STRANDS, GROOM_GRAVITY_FROZEN_RIGID_LACQUER, GROOM_DYNAMIC_HEAD_OR_BODY_PENETRATION, GROOM_STANDUP_RECOVERY_ENTANGLEMENT, GROOM_EXPLODED_STRANDS, GROOM_SCALP_ROOT_DETACHMENT. */
+		/** Primary failure code (or NONE): GROOM_PLUGIN_NOT_ENABLED, GROOM_INVALID_COMPONENT, GROOM_GRAVITY_INVALID_INPUT, GROOM_GRAVITY_NO_HEAD_PITCH, GROOM_GRAVITY_NO_VALID_STRANDS, GROOM_GRAVITY_FROZEN_RIGID_LACQUER, GROOM_DYNAMIC_HEAD_OR_BODY_PENETRATION, GROOM_STANDUP_RECOVERY_ENTANGLEMENT, GROOM_EXPLODED_STRANDS, GROOM_SCALP_ROOT_DETACHMENT. */
 		FString FailureCode = TEXT("NONE");
 		TArray<FString> FailureCodes;
 

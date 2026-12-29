@@ -164,15 +164,21 @@ namespace ADO_NS
 				bHasOrigin = false;
 			}
 
-			void AddMesh(const FActualGpuMeshReadbackData& BodyGeom)
+			void AddMesh(const FActualGpuMeshReadbackData& BodyGeom, const TBitArray<>* OptionalExcludedVertMask = nullptr)
 			{
 				if (BodyGeom.WorldPositions.Num() == 0 || BodyGeom.Indices.Num() < 3) return;
+				auto IsVertAllowed = [&](int32 VIdx) -> bool
+				{
+					if (!BodyGeom.WorldPositions.IsValidIndex(VIdx)) return false;
+					if (BodyGeom.ValidSectionVertexMask.IsValidIndex(VIdx) && !BodyGeom.ValidSectionVertexMask[VIdx]) return false;
+					if (OptionalExcludedVertMask && OptionalExcludedVertMask->IsValidIndex(VIdx) && (*OptionalExcludedVertMask)[VIdx]) return false;
+					return !BodyGeom.WorldPositions[VIdx].ContainsNaN();
+				};
 				if (!bHasOrigin)
 				{
 					for (int32 i = 0; i < BodyGeom.WorldPositions.Num(); ++i)
 					{
-						if ((!BodyGeom.ValidSectionVertexMask.IsValidIndex(i) || BodyGeom.ValidSectionVertexMask[i]) &&
-							!BodyGeom.WorldPositions[i].ContainsNaN())
+						if (IsVertAllowed(i))
 						{
 							Origin = BodyGeom.WorldPositions[i];
 							bHasOrigin = true;
@@ -201,6 +207,7 @@ namespace ADO_NS
 					const int32 I0 = static_cast<int32>(BodyGeom.Indices[t]);
 					const int32 I1 = static_cast<int32>(BodyGeom.Indices[t + 1]);
 					const int32 I2 = static_cast<int32>(BodyGeom.Indices[t + 2]);
+					if (!IsVertAllowed(I0) || !IsVertAllowed(I1) || !IsVertAllowed(I2)) continue;
 					if (!OrigToWelded.IsValidIndex(I0) || !OrigToWelded.IsValidIndex(I1) || !OrigToWelded.IsValidIndex(I2)) continue;
 					const int32 W0 = OrigToWelded[I0], W1 = OrigToWelded[I1], W2 = OrigToWelded[I2];
 					if (W0 == INDEX_NONE || W1 == INDEX_NONE || W2 == INDEX_NONE || W0 == W1 || W1 == W2 || W2 == W0) continue;
@@ -225,10 +232,7 @@ namespace ADO_NS
 					const int32 I0 = static_cast<int32>(BodyGeom.Indices[t]);
 					const int32 I1 = static_cast<int32>(BodyGeom.Indices[t + 1]);
 					const int32 I2 = static_cast<int32>(BodyGeom.Indices[t + 2]);
-					if (!BodyGeom.WorldPositions.IsValidIndex(I0) || !BodyGeom.WorldPositions.IsValidIndex(I1) || !BodyGeom.WorldPositions.IsValidIndex(I2)) continue;
-					if (BodyGeom.ValidSectionVertexMask.IsValidIndex(I0) && !BodyGeom.ValidSectionVertexMask[I0]) continue;
-					if (BodyGeom.ValidSectionVertexMask.IsValidIndex(I1) && !BodyGeom.ValidSectionVertexMask[I1]) continue;
-					if (BodyGeom.ValidSectionVertexMask.IsValidIndex(I2) && !BodyGeom.ValidSectionVertexMask[I2]) continue;
+					if (!IsVertAllowed(I0) || !IsVertAllowed(I1) || !IsVertAllowed(I2)) continue;
 
 					FBodyTri Tri;
 					Tri.A = BodyGeom.WorldPositions[I0];
@@ -309,10 +313,10 @@ namespace ADO_NS
 				}
 			}
 
-			void Build(const FActualGpuMeshReadbackData& BodyGeom, double InCellSizeCm = 5.0)
+			void Build(const FActualGpuMeshReadbackData& BodyGeom, double InCellSizeCm = 5.0, const TBitArray<>* OptionalExcludedVertMask = nullptr)
 			{
 				Reset(InCellSizeCm);
-				AddMesh(BodyGeom);
+				AddMesh(BodyGeom, OptionalExcludedVertMask);
 			}
 
 			FInt64Vector ToCell(const FVector& P) const
@@ -946,6 +950,7 @@ namespace ADO_NS
 			}
 			// Auto-discover companion Face/Head mesh on modular headless MetaHuman actors so truncated neck-seam
 			// cuts never cause boy-who-cried-wolf CollarP90 hover or hollow-neck chord pokes.
+			TWeakObjectPtr<USkinnedMeshComponent> AutoCompanionFaceComp;
 			if (USkinnedMeshComponent* CompanionFace = FindCompanionFaceSkinnedComponent(BodyComponent);
 				IsValid(CompanionFace) && CompanionFace != BodyComponent && CompanionFace != GarmentComponent &&
 				!WeakExtraSupports.Contains(CompanionFace))
@@ -953,6 +958,7 @@ namespace ADO_NS
 				Comps.AddUnique(CompanionFace);
 				WeakExtraSupports.Add(CompanionFace);
 				ExtraGuards.Add(MakeUnique<FGCObjectScopeGuard>(CompanionFace));
+				AutoCompanionFaceComp = CompanionFace;
 				Report.bAutoIncludedCompanionFace = true;
 			}
 			Comps.AddUnique(GarmentComponent);
@@ -971,6 +977,7 @@ namespace ADO_NS
 			// FSceneViewExtension GPU deformer (e.g., cloth skin-contact) reads fresh current-frame obstacle VRAM.
 			const FActualGpuMeshReadbackData* BodyGeom = Session.GetOrReadGeometry(WeakBody.Get());
 			TArray<const FActualGpuMeshReadbackData*> ExtraSupportGeoms;
+			TArray<TWeakObjectPtr<UPrimitiveComponent>> ExtraSupportComps;
 			for (const TWeakObjectPtr<UPrimitiveComponent>& WeakExtra : WeakExtraSupports)
 			{
 				if (UPrimitiveComponent* Extra = WeakExtra.Get(); IsValid(Extra))
@@ -980,6 +987,7 @@ namespace ADO_NS
 						if (ExtraGeom->WorldPositions.Num() > 0 && ExtraGeom->Indices.Num() >= 3)
 						{
 							ExtraSupportGeoms.Add(ExtraGeom);
+							ExtraSupportComps.Add(Extra);
 						}
 					}
 				}
@@ -1135,16 +1143,41 @@ namespace ADO_NS
 			}
 			ForwardAxis = (FVector::CrossProduct(UpAxis, LateralAxis) * BodyHandedness).GetSafeNormal();
 
-			// Build 3D uniform grid over body + optional inner-garment/face support triangles
+			// Detect gravity-inverted torso poses (e.g., All-Fours / deep forward bow >= 45 deg facing down toward -WorldZ)
+			// so standing-fit anterior chest hover gates do not false-fail physically correct downward gravity tenting.
+			Report.DetectedTorsoPitchFromUpDeg = static_cast<float>(FMath::RadiansToDegrees(
+				FMath::Acos(FMath::Clamp(FVector::DotProduct(UpAxis, FVector::UpVector), -1.0, 1.0))));
+			const bool bTorsoFacingDown = (FVector::DotProduct(ForwardAxis, -FVector::UpVector) > 0.35);
+			Report.bDetectedGravityInvertedPose = (Report.DetectedTorsoPitchFromUpDeg >= 45.0f && bTorsoFacingDown);
+
+			// Build 3D uniform grid over body + optional inner-garment/face support triangles,
+			// excluding MetaHuman invisible M_Hide / Face internal shell slots (LODMaterialMap-aware).
 			GarmentFitInternal::FBodyTriGrid BodyGrid;
 			const double BodyHeight = FMath::Max(BodyBounds.GetSize().Z, 20.0);
-			BodyGrid.Build(*BodyGeom, FMath::Clamp(BodyHeight / 32.0, 2.0, 8.0));
+			TBitArray<> BodyHiddenMask;
+			const bool bHasBodyHiddenMask = BodyGeom->bVerticesInRenderOrder &&
+				BuildExcludedHiddenMaterialVertexMask(WeakBody.Get(), BodyGeom->ActiveLOD, BodyHiddenMask, /*bIsCompanionFaceMesh=*/false) &&
+				(BodyHiddenMask.Num() == BodyGeom->WorldPositions.Num());
+			if (!bHasBodyHiddenMask) BodyHiddenMask.Empty();
+			BodyGrid.Build(*BodyGeom, FMath::Clamp(BodyHeight / 32.0, 2.0, 8.0), bHasBodyHiddenMask ? &BodyHiddenMask : nullptr);
 			Report.SupportSurfaceComponentCount = 1;
-			for (const FActualGpuMeshReadbackData* ExtraG : ExtraSupportGeoms)
+			TArray<TBitArray<>> ExtraHiddenMasks;
+			ExtraHiddenMasks.SetNum(ExtraSupportGeoms.Num());
+			for (int32 ei = 0; ei < ExtraSupportGeoms.Num(); ++ei)
 			{
-				if (ExtraG)
+				if (const FActualGpuMeshReadbackData* ExtraG = ExtraSupportGeoms[ei])
 				{
-					BodyGrid.AddMesh(*ExtraG);
+					bool bHasExtraHidden = false;
+					if (ExtraG->bVerticesInRenderOrder && ExtraSupportComps.IsValidIndex(ei) && ExtraSupportComps[ei].IsValid())
+					{
+						const FString ELow = ExtraSupportComps[ei]->GetName().ToLower();
+						const bool bLooksFace = (AutoCompanionFaceComp.IsValid() && ExtraSupportComps[ei].Get() == AutoCompanionFaceComp.Get()) ||
+							ELow.Contains(TEXT("face")) || ELow.Contains(TEXT("head"));
+						bHasExtraHidden = BuildExcludedHiddenMaterialVertexMask(ExtraSupportComps[ei].Get(), ExtraG->ActiveLOD, ExtraHiddenMasks[ei], bLooksFace) &&
+							(ExtraHiddenMasks[ei].Num() == ExtraG->WorldPositions.Num());
+					}
+					if (!bHasExtraHidden) ExtraHiddenMasks[ei].Empty();
+					BodyGrid.AddMesh(*ExtraG, bHasExtraHidden ? &ExtraHiddenMasks[ei] : nullptr);
 					++Report.SupportSurfaceComponentCount;
 				}
 			}
@@ -1188,11 +1221,12 @@ namespace ADO_NS
 
 			double MinBodyLat = DBL_MAX, MaxBodyLat = -DBL_MAX;
 			double MinBodyUp = DBL_MAX, MaxBodyUp = -DBL_MAX;
-			auto AccumUpLat = [&](const FActualGpuMeshReadbackData& G)
+			auto AccumUpLat = [&](const FActualGpuMeshReadbackData& G, const TBitArray<>* OptionalHiddenMask)
 			{
 				for (int32 i = 0; i < G.WorldPositions.Num(); ++i)
 				{
 					if (G.ValidSectionVertexMask.IsValidIndex(i) && !G.ValidSectionVertexMask[i]) continue;
+					if (OptionalHiddenMask && OptionalHiddenMask->IsValidIndex(i) && (*OptionalHiddenMask)[i]) continue;
 					const FVector& BP = G.WorldPositions[i];
 					if (BP.ContainsNaN()) continue;
 					const FVector RelB = BP - TorsoCenter;
@@ -1204,10 +1238,14 @@ namespace ADO_NS
 					MaxBodyUp = FMath::Max(MaxBodyUp, Up);
 				}
 			};
-			AccumUpLat(*BodyGeom);
-			for (const FActualGpuMeshReadbackData* ExtraG : ExtraSupportGeoms)
+			AccumUpLat(*BodyGeom, bHasBodyHiddenMask ? &BodyHiddenMask : nullptr);
+			for (int32 ei = 0; ei < ExtraSupportGeoms.Num(); ++ei)
 			{
-				if (ExtraG) AccumUpLat(*ExtraG);
+				if (const FActualGpuMeshReadbackData* ExtraG = ExtraSupportGeoms[ei])
+				{
+					const TBitArray<>* MaskPtr = (ExtraHiddenMasks.IsValidIndex(ei) && ExtraHiddenMasks[ei].Num() > 0) ? &ExtraHiddenMasks[ei] : nullptr;
+					AccumUpLat(*ExtraG, MaskPtr);
+				}
 			}
 			const double BodyLatSpan = (MaxBodyLat > MinBodyLat) ? (MaxBodyLat - MinBodyLat) : BodyBounds.GetSize().X;
 			const double TorsoHalfWidth = bHasSkelTorsoHalfWidth ? SkelTorsoHalfWidth : FMath::Max(BodyLatSpan * 0.28, 12.0);
@@ -1303,7 +1341,8 @@ namespace ADO_NS
 				TEXT("CollarRim"), TEXT("Shoulders"), TEXT("UpperBack"), TEXT("UpperChest"),
 				TEXT("Sleeves"), TEXT("WaistHips"), TEXT("SkirtDrape")
 			};
-			const bool ZoneIsSupport[Zone_Count] = { true, true, true, bUpperChestIsSupport, false, false, false };
+			const bool bUpperChestSupportActive = bUpperChestIsSupport && !(Report.bDetectedGravityInvertedPose && bLooseUpperDrape);
+			const bool ZoneIsSupport[Zone_Count] = { true, true, true, bUpperChestSupportActive, false, false, false };
 			const float ZoneUpperP90Mm[Zone_Count] = {
 				EffCollarMax, EffShoulderMax, EffUpperBackMax, EffUpperChestMax,
 				EffSleevesMax, EffWaistHipsMax, EffSkirtLampshadeMax
@@ -1339,6 +1378,7 @@ namespace ADO_NS
 			for (int32 bi = 0; bi < BodyGeom->WorldPositions.Num(); ++bi)
 			{
 				if (BodyGeom->ValidSectionVertexMask.IsValidIndex(bi) && !BodyGeom->ValidSectionVertexMask[bi]) continue;
+				if (bHasBodyHiddenMask && BodyHiddenMask.IsValidIndex(bi) && BodyHiddenMask[bi]) continue;
 				const FVector& BP = BodyGeom->WorldPositions[bi];
 				if (BP.ContainsNaN()) continue;
 				const FVector RelB = BP - TorsoCenter;
@@ -1807,8 +1847,9 @@ namespace ADO_NS
 			const bool bHasAnyPoke = (bHasVertexPoke || bHasChordOnlyPoke);
 			const bool bIsCapeStyle = Report.AppliedGarmentStyle.Equals(TEXT("cape"), ESearchCase::IgnoreCase);
 			const bool bIsRobeStyle = Report.AppliedGarmentStyle.Equals(TEXT("robe"), ESearchCase::IgnoreCase);
+			const bool bGravityInvertedLooseExempt = (Report.bDetectedGravityInvertedPose && bLooseUpperDrape);
 			const float BustAirBubbleLimitMm = FMath::Max(EffUpperChestMax * 1.45f, bLooseUpperDrape ? 42.0f : 32.0f);
-			const bool bHasBustAirBubble = !bIsCapeStyle && !bIsRobeStyle &&
+			const bool bHasBustAirBubble = !bIsCapeStyle && !bIsRobeStyle && !bGravityInvertedLooseExempt &&
 				(BustConvexCrestSamples.Num() >= 8) &&
 				(Report.BustConvexCrestGapP90Mm > BustAirBubbleLimitMm);
 			// Tight anterior bust-apex contact cap: even loose woven tunics hang FROM the front-most breast apex
@@ -1819,11 +1860,11 @@ namespace ADO_NS
 			const float ApexCapP90LimitMm = (StyleLower == TEXT("fitted"))
 				? 16.0f
 				: (StyleLower == TEXT("tunic") ? 20.0f : FMath::Max(20.0f, EffUpperChestMax * 0.90f));
-			const bool bHasBustApexAirBuffer = !bIsCapeStyle && !bIsRobeStyle &&
+			const bool bHasBustApexAirBuffer = !bIsCapeStyle && !bIsRobeStyle && !bGravityInvertedLooseExempt &&
 				bHasBilateralBodyApex &&
 				(BustApexCapSamples.Num() >= 6) &&
 				(Report.BustApexCapGapP50Mm > ApexCapP50LimitMm || Report.BustApexCapGapP90Mm > ApexCapP90LimitMm);
-			const bool bHasTabletopShelf = !bIsCapeStyle &&
+			const bool bHasTabletopShelf = !bIsCapeStyle && !bGravityInvertedLooseExempt &&
 				(BodyBustProminenceMm >= 25.0f) &&
 				(Report.UpperBustSlopeShelfDeg > 72.0f) &&
 				(Report.BustConvexCrestGapP90Mm > 18.0f);
@@ -1963,6 +2004,8 @@ namespace ADO_NS
 				JRoot->SetStringField(TEXT("failure_code"), Report.FailureCode);
 				JRoot->SetStringField(TEXT("style"), Report.AppliedGarmentStyle);
 				JRoot->SetBoolField(TEXT("auto_included_companion_face"), Report.bAutoIncludedCompanionFace);
+				JRoot->SetBoolField(TEXT("detected_gravity_inverted_pose"), Report.bDetectedGravityInvertedPose);
+				JRoot->SetNumberField(TEXT("detected_torso_pitch_from_up_deg"), Report.DetectedTorsoPitchFromUpDeg);
 				JRoot->SetNumberField(TEXT("collar_rim_gap_p90_mm"), Report.CollarRimGapP90Mm);
 				JRoot->SetNumberField(TEXT("shoulder_support_p90_mm"), Report.ShoulderSupportP90Mm);
 				JRoot->SetNumberField(TEXT("upper_back_p90_mm"), Report.UpperBackP90Mm);
@@ -1993,11 +2036,12 @@ namespace ADO_NS
 			}
 
 			Report.SummaryLog = FString::Printf(
-				TEXT("[AgentDataOptics — GarmentFit] %s over %s (%s%s) | Verdict=%s (%s) | CollarP90=%.1fmm ShldrP90=%.1fmm BackP90=%.1fmm ChestP90=%.1fmm BustApexP50=%.1fmm(P90=%.1fmm) BustCrestP90=%.1fmm HipTrochP90=%.1fmm UnderbustP50=%.1fmm%s | PokeVerts=%d ChordPokes=%d(%.1fmm) WaistFlaps=%d HoverVerts=%d Zones=%d"),
+				TEXT("[AgentDataOptics — GarmentFit] %s over %s (%s%s%s) | Verdict=%s (%s) | CollarP90=%.1fmm ShldrP90=%.1fmm BackP90=%.1fmm ChestP90=%.1fmm BustApexP50=%.1fmm(P90=%.1fmm) BustCrestP90=%.1fmm HipTrochP90=%.1fmm UnderbustP50=%.1fmm%s | PokeVerts=%d ChordPokes=%d(%.1fmm) WaistFlaps=%d HoverVerts=%d Zones=%d"),
 				*Report.GarmentComponentName,
 				*Report.BodyComponentName,
 				*Report.AppliedGarmentStyle,
 				Report.bAutoIncludedCompanionFace ? TEXT("+AutoFace") : TEXT(""),
+				Report.bDetectedGravityInvertedPose ? TEXT(",GravityInverted:UseExtremePose") : TEXT(""),
 				Report.bPassed ? TEXT("PASS") : TEXT("FAIL"),
 				*Report.FailureCode,
 				Report.CollarRimGapP90Mm,
@@ -2866,7 +2910,8 @@ namespace ADO_NS
 		int32 Resolution,
 		float MaxAllowedDeformerPushMm,
 		float MaxAllowedNormalFlipDeg,
-		float MaxAllowedRescuePostClearanceMm)
+		float MaxAllowedRescuePostClearanceMm,
+		float MaxAllowedCollarRimOverPushMm)
 	{
 		FGarmentDeformerAblationReport Report;
 		if (!IsValid(BodyComponent) || !IsValid(GarmentComponent))
@@ -2883,13 +2928,24 @@ namespace ADO_NS
 		Report.BodyComponentName = BodyComponent->GetName();
 		Report.GarmentComponentName = GarmentComponent->GetName();
 
-		// Lock Garment ForcedLOD to the exact effective LOD UE 5.9 SendRenderDynamicData_Concurrent renders
-		// (SkinnedMeshComponent.cpp:1577-1595) and sync PredictedLODLevel BEFORE preparing SkinCache and capturing
-		// both CPU and GPU snapshots — ensuring CPU-vs-GPU displacement is strictly a same-LOD, same-state deformer delta!
+		// Lock Garment rendered LOD via ILODSyncInterface::SetForceRenderedLOD (UE 5.9 SkinnedMeshComponent.cpp:4827)
+		// instead of SetForcedLOD(), because SetForcedLOD() calls SetForceStreamedLOD() -> MarkRenderStateDirty()
+		// which destroys FPrimitiveSceneProxy and wipes warmed FGPUSkinCache entries!
 		USkinnedMeshComponent* GSkinnedInit = Cast<USkinnedMeshComponent>(WeakGarment.Get());
 		const IConsoleVariable* GlobalForceLodVar = IConsoleManager::Get().FindConsoleVariable(TEXT("r.SkeletalMeshForceLOD"));
 		const bool bGlobalForceLodActive = (GlobalForceLodVar != nullptr && GlobalForceLodVar->GetInt() >= 0);
-		const int32 PrevForcedLod = GSkinnedInit ? GSkinnedInit->GetForcedLOD() : 0;
+		int32 PrevForcedLod = 0;
+		if (GSkinnedInit)
+		{
+			if (const FIntProperty* ForcedLodProp = FindFProperty<FIntProperty>(USkinnedMeshComponent::StaticClass(), TEXT("ForcedLodModel")))
+			{
+				PrevForcedLod = ForcedLodProp->GetPropertyValue_InContainer(GSkinnedInit);
+			}
+			else
+			{
+				PrevForcedLod = GSkinnedInit->GetForcedLOD();
+			}
+		}
 		bool bChangedForcedLod = false;
 		if (GSkinnedInit)
 		{
@@ -2920,7 +2976,7 @@ namespace ADO_NS
 					const int32 DesiredForcedLod = EffectiveGpuLod + 1;
 					if (PrevForcedLod != DesiredForcedLod)
 					{
-						GSkinnedInit->SetForcedLOD(DesiredForcedLod);
+						static_cast<ILODSyncInterface*>(GSkinnedInit)->SetForceRenderedLOD(EffectiveGpuLod);
 						bChangedForcedLod = true;
 					}
 				}
@@ -2937,7 +2993,7 @@ namespace ADO_NS
 			{
 				if (USkinnedMeshComponent* GRestore = Cast<USkinnedMeshComponent>(WeakGarment.Get()); IsValid(GRestore))
 				{
-					GRestore->SetForcedLOD(PrevForcedLod);
+					static_cast<ILODSyncInterface*>(GRestore)->SetForceRenderedLOD(PrevForcedLod - 1);
 					if (USkinnedMeshComponent* GLeader = Cast<USkinnedMeshComponent>(GRestore->LeaderPoseComponent.Get()); IsValid(GLeader))
 					{
 						GLeader->UpdateLODStatus();
@@ -3018,7 +3074,7 @@ namespace ADO_NS
 			return Report;
 		}
 
-		// Build signed-clearance BodyGrid (Body + auto companion Face) for pre-vs-post poke & bust-apex comparison
+		// Build signed-clearance BodyGrid (Body + auto companion Face), excluding MetaHuman M_Hide / Face internal shells
 		GarmentFitInternal::FBodyTriGrid BodyGrid;
 		FBox BodyBounds(ForceInit);
 		for (const FVector& P : BodyGpu->WorldPositions)
@@ -3033,10 +3089,20 @@ namespace ADO_NS
 			}
 		}
 		const double BodyHeight = BodyBounds.IsValid ? FMath::Max(BodyBounds.GetSize().Z, 20.0) : 165.0;
-		BodyGrid.Build(*BodyGpu, FMath::Clamp(BodyHeight / 32.0, 2.0, 8.0));
+		TBitArray<> AblBodyHiddenMask;
+		const bool bHasAblBodyHidden = BodyGpu->bVerticesInRenderOrder &&
+			BuildExcludedHiddenMaterialVertexMask(WeakBody.Get(), BodyGpu->ActiveLOD, AblBodyHiddenMask, /*bIsCompanionFaceMesh=*/false) &&
+			(AblBodyHiddenMask.Num() == BodyGpu->WorldPositions.Num());
+		if (!bHasAblBodyHidden) AblBodyHiddenMask.Empty();
+		BodyGrid.Build(*BodyGpu, FMath::Clamp(BodyHeight / 32.0, 2.0, 8.0), bHasAblBodyHidden ? &AblBodyHiddenMask : nullptr);
 		if (FaceGpu && FaceGpu->Indices.Num() >= 3)
 		{
-			BodyGrid.AddMesh(*FaceGpu);
+			TBitArray<> AblFaceHiddenMask;
+			const bool bHasAblFaceHidden = FaceGpu->bVerticesInRenderOrder && WeakCompanionFace.IsValid() &&
+				BuildExcludedHiddenMaterialVertexMask(WeakCompanionFace.Get(), FaceGpu->ActiveLOD, AblFaceHiddenMask, /*bIsCompanionFaceMesh=*/true) &&
+				(AblFaceHiddenMask.Num() == FaceGpu->WorldPositions.Num());
+			if (!bHasAblFaceHidden) AblFaceHiddenMask.Empty();
+			BodyGrid.AddMesh(*FaceGpu, bHasAblFaceHidden ? &AblFaceHiddenMask : nullptr);
 		}
 
 		const FIntrinsicCharacterFrame Frame = DeriveIntrinsicCharacterFrame(Cast<USkinnedMeshComponent>(WeakBody.Get()), true);
@@ -3051,6 +3117,82 @@ namespace ADO_NS
 
 		const int32 NumCommon = GarmentGpu->WorldPositions.Num();
 		const bool bStandaloneHeadlessNeckFilter = (FaceGpu == nullptr);
+
+		// Identify collar/neckline open-boundary rim vertices AND their 1-ring bevel neighbors via 27-neighbor
+		// welding so localized neckline bevel slides (e.g. 16 mm sideways collar push with 0 deg normal flip)
+		// are caught by MaxAllowedCollarRimOverPushMm instead of hiding beneath the global 25 mm AirOver gate!
+		TBitArray<> CollarRimVertMask(false, NumCommon);
+		if (CpuGarmentGeom.Indices.Num() >= 3)
+		{
+			TArray<int32> GOrigToWelded;
+			TArray<FVector> GWeldedPts;
+			GarmentFitInternal::WeldMeshPositions27Neighbor(CpuGarmentGeom, Origin, 0.05, GOrigToWelded, GWeldedPts);
+			auto MakeEdgeKey = [](int32 A, int32 B) -> uint64
+			{
+				const uint32 Lo = static_cast<uint32>(FMath::Min(A, B));
+				const uint32 Hi = static_cast<uint32>(FMath::Max(A, B));
+				return (static_cast<uint64>(Lo) << 32) | Hi;
+			};
+			TMap<uint64, int32> EdgeInc;
+			EdgeInc.Reserve(CpuGarmentGeom.Indices.Num());
+			for (int32 t = 0; t + 2 < CpuGarmentGeom.Indices.Num(); t += 3)
+			{
+				const int32 I0 = static_cast<int32>(CpuGarmentGeom.Indices[t]);
+				const int32 I1 = static_cast<int32>(CpuGarmentGeom.Indices[t + 1]);
+				const int32 I2 = static_cast<int32>(CpuGarmentGeom.Indices[t + 2]);
+				if (!GOrigToWelded.IsValidIndex(I0) || !GOrigToWelded.IsValidIndex(I1) || !GOrigToWelded.IsValidIndex(I2)) continue;
+				const int32 W0 = GOrigToWelded[I0], W1 = GOrigToWelded[I1], W2 = GOrigToWelded[I2];
+				if (W0 == INDEX_NONE || W1 == INDEX_NONE || W2 == INDEX_NONE || W0 == W1 || W1 == W2 || W2 == W0) continue;
+				++EdgeInc.FindOrAdd(MakeEdgeKey(W0, W1));
+				++EdgeInc.FindOrAdd(MakeEdgeKey(W1, W2));
+				++EdgeInc.FindOrAdd(MakeEdgeKey(W2, W0));
+			}
+			const double NeckBandMinUp = BustRegion.bValid ? BustRegion.BustApexUp : (CollarNeckUp - 16.0);
+			const double NeckBandMaxLat = BustRegion.bValid ? (BustRegion.TorsoHalfWidthCm * 0.85) : 16.0;
+			TSet<int32> CollarBoundaryWelded;
+			for (const TPair<uint64, int32>& KV : EdgeInc)
+			{
+				if (KV.Value != 1) continue;
+				const int32 WA = static_cast<int32>(KV.Key >> 32);
+				const int32 WB = static_cast<int32>(KV.Key & 0xFFFFFFFFu);
+				auto InNeckRim = [&](int32 W) -> bool
+				{
+					if (!GWeldedPts.IsValidIndex(W)) return false;
+					const FVector Rel = GWeldedPts[W] - Origin;
+					const double U = FVector::DotProduct(Rel, Frame.UpAxis);
+					const double LA = FMath::Abs(FVector::DotProduct(Rel, Frame.LeftAxis));
+					return (U >= NeckBandMinUp && LA <= NeckBandMaxLat);
+				};
+				if (InNeckRim(WA)) CollarBoundaryWelded.Add(WA);
+				if (InNeckRim(WB)) CollarBoundaryWelded.Add(WB);
+			}
+			// Expand by 1 topological ring to cover inner/outer V-neck bevel vertices immediately adjacent to the rim
+			TSet<int32> CollarOneRingWelded = CollarBoundaryWelded;
+			if (CollarBoundaryWelded.Num() > 0)
+			{
+				for (int32 t = 0; t + 2 < CpuGarmentGeom.Indices.Num(); t += 3)
+				{
+					const int32 I0 = static_cast<int32>(CpuGarmentGeom.Indices[t]);
+					const int32 I1 = static_cast<int32>(CpuGarmentGeom.Indices[t + 1]);
+					const int32 I2 = static_cast<int32>(CpuGarmentGeom.Indices[t + 2]);
+					if (!GOrigToWelded.IsValidIndex(I0) || !GOrigToWelded.IsValidIndex(I1) || !GOrigToWelded.IsValidIndex(I2)) continue;
+					const int32 W0 = GOrigToWelded[I0], W1 = GOrigToWelded[I1], W2 = GOrigToWelded[I2];
+					if (CollarBoundaryWelded.Contains(W0) || CollarBoundaryWelded.Contains(W1) || CollarBoundaryWelded.Contains(W2))
+					{
+						if (W0 != INDEX_NONE) CollarOneRingWelded.Add(W0);
+						if (W1 != INDEX_NONE) CollarOneRingWelded.Add(W1);
+						if (W2 != INDEX_NONE) CollarOneRingWelded.Add(W2);
+					}
+				}
+				for (int32 v = 0; v < NumCommon; ++v)
+				{
+					if (GOrigToWelded.IsValidIndex(v) && CollarOneRingWelded.Contains(GOrigToWelded[v]))
+					{
+						CollarRimVertMask[v] = true;
+					}
+				}
+			}
+		}
 		TArray<float> DispMmList;
 		DispMmList.Reserve(NumCommon);
 		TArray<float> PreApexClearMm, PostApexClearMm;
@@ -3141,10 +3283,20 @@ namespace ADO_NS
 					{
 						++Report.AirGapOverPushVertexCount;
 					}
+					if (CollarRimVertMask.IsValidIndex(v) && CollarRimVertMask[v])
+					{
+						Report.MaxCollarRimOverPushMm = FMath::Max(Report.MaxCollarRimOverPushMm, AirGapPushMm);
+						if (MaxAllowedCollarRimOverPushMm > 0.0f && AirGapPushMm > MaxAllowedCollarRimOverPushMm)
+						{
+							++Report.CollarRimOverPushVertexCount;
+						}
+					}
 				}
 			}
 
-			if (bIsPostPoke || FlipDeg >= 75.0f || DispMm >= 12.0f)
+			const bool bIsCollarRimOverPush = (!bVertexBurialRescue && CollarRimVertMask.IsValidIndex(v) && CollarRimVertMask[v] &&
+				MaxAllowedCollarRimOverPushMm > 0.0f && AirGapPushMm > MaxAllowedCollarRimOverPushMm);
+			if (bIsPostPoke || FlipDeg >= 75.0f || bIsCollarRimOverPush || DispMm >= 12.0f)
 			{
 				const FVector RelPostO = PostP - Origin;
 				const double UO = FVector::DotProduct(RelPostO, Frame.UpAxis);
@@ -3164,6 +3316,11 @@ namespace ADO_NS
 					Off.IssueType = TEXT("NORMAL_FLIP");
 					Off.SeverityMm = FlipDeg;
 				}
+				else if (bIsCollarRimOverPush)
+				{
+					Off.IssueType = TEXT("COLLAR_RIM_OVERPUSH");
+					Off.SeverityMm = AirGapPushMm;
+				}
 				else if (bVertexBurialRescue)
 				{
 					Off.IssueType = TEXT("BURIAL_RESCUE");
@@ -3175,9 +3332,11 @@ namespace ADO_NS
 					Off.SeverityMm = AirGapPushMm;
 				}
 				Off.SecondaryMetricMm = bGotPost ? PostClear : 0.0f;
-				Off.RegionName = (BustRegion.bValid && UO >= BustRegion.UnderbustUp && UO <= BustRegion.CollarUp && FO > 0.0 && FMath::Abs(LO) <= BustRegion.TorsoHalfWidthCm * 0.92)
-					? TEXT("Bust")
-					: ((BustRegion.bValid && FMath::Abs(LO) > BustRegion.TorsoHalfWidthCm * 0.85 && UO >= BustRegion.UnderbustUp - 6.0) ? TEXT("AxillaOrSleeve") : TEXT("Garment"));
+				Off.RegionName = bIsCollarRimOverPush
+					? TEXT("CollarRim")
+					: ((BustRegion.bValid && UO >= BustRegion.UnderbustUp && UO <= BustRegion.CollarUp && FO > 0.0 && FMath::Abs(LO) <= BustRegion.TorsoHalfWidthCm * 0.92)
+						? TEXT("Bust")
+						: ((BustRegion.bValid && FMath::Abs(LO) > BustRegion.TorsoHalfWidthCm * 0.85 && UO >= BustRegion.UnderbustUp - 6.0) ? TEXT("AxillaOrSleeve") : TEXT("Garment")));
 				Off.Detail = FString::Printf(
 					TEXT("v=%d %s Disp=%.2fmm PreClr=%.2fmm PostClr=%.2fmm Flip=%.1fdeg Rel(L=%.1f,F=%.1f,U=%.1f) World=(%.1f,%.1f,%.1f)"),
 					v, *Off.IssueType, DispMm, PreClear, PostClear, FlipDeg, LO, FO, UO, PostP.X, PostP.Y, PostP.Z);
@@ -3208,8 +3367,15 @@ namespace ADO_NS
 
 		AblOffenders.Sort([](const FOpticsVertexOffender& A, const FOpticsVertexOffender& B)
 		{
-			const int32 PriA = (A.IssueType == TEXT("RESIDUAL_POKE")) ? 3 : ((A.IssueType == TEXT("NORMAL_FLIP")) ? 2 : (A.bIsBurialRescue ? 0 : 1));
-			const int32 PriB = (B.IssueType == TEXT("RESIDUAL_POKE")) ? 3 : ((B.IssueType == TEXT("NORMAL_FLIP")) ? 2 : (B.bIsBurialRescue ? 0 : 1));
+			auto GetPri = [](const FOpticsVertexOffender& O) -> int32
+			{
+				if (O.IssueType == TEXT("RESIDUAL_POKE")) return 4;
+				if (O.IssueType == TEXT("NORMAL_FLIP")) return 3;
+				if (O.IssueType == TEXT("COLLAR_RIM_OVERPUSH")) return 2;
+				return O.bIsBurialRescue ? 0 : 1;
+			};
+			const int32 PriA = GetPri(A);
+			const int32 PriB = GetPri(B);
 			if (PriA != PriB) return PriA > PriB;
 			return A.SeverityMm > B.SeverityMm;
 		});
@@ -3250,6 +3416,11 @@ namespace ADO_NS
 		{
 			Report.bPassed = false;
 			Report.FailureCode = TEXT("DEFORMER_EXCESSIVE_GPU_PUSH_OFFSET");
+		}
+		else if (MaxAllowedCollarRimOverPushMm > 0.0f && Report.MaxCollarRimOverPushMm > MaxAllowedCollarRimOverPushMm)
+		{
+			Report.bPassed = false;
+			Report.FailureCode = TEXT("DEFORMER_COLLAR_RIM_OVERPUSH");
 		}
 		else
 		{
@@ -3367,6 +3538,8 @@ namespace ADO_NS
 			JRoot->SetNumberField(TEXT("max_burial_rescue_displacement_mm"), Report.MaxBurialRescueDisplacementMm);
 			JRoot->SetNumberField(TEXT("burial_rescue_vertex_count"), Report.BurialRescueVertexCount);
 			JRoot->SetNumberField(TEXT("air_gap_over_push_vertex_count"), Report.AirGapOverPushVertexCount);
+			JRoot->SetNumberField(TEXT("max_collar_rim_over_push_mm"), Report.MaxCollarRimOverPushMm);
+			JRoot->SetNumberField(TEXT("collar_rim_over_push_vertex_count"), Report.CollarRimOverPushVertexCount);
 			JRoot->SetNumberField(TEXT("bust_apex_pre_deformer_gap_mm"), Report.BustApexPreDeformerGapMm);
 			JRoot->SetNumberField(TEXT("bust_apex_post_deformer_gap_mm"), Report.BustApexPostDeformerGapMm);
 			JRoot->SetNumberField(TEXT("pre_deformer_poke_vertex_count"), Report.PreDeformerPokeVertexCount);
@@ -3395,13 +3568,15 @@ namespace ADO_NS
 		}
 
 		Report.SummaryLog = FString::Printf(
-			TEXT("[AgentDataOptics — DeformerAblation] %s (%s) RHI=%s Active=%d | MaxPush=%.2fmm(AirOver=%.2fmm,Rescue=%.2fmm/%dV) P95=%.2fmm DefVerts=%d/%d | BustApexGap=%.1f->%.1fmm | Poke=%d->%d | MaxNormFlip=%.1fdeg(Inv=%d)"),
+			TEXT("[AgentDataOptics — DeformerAblation] %s (%s) RHI=%s Active=%d | MaxPush=%.2fmm(AirOver=%.2fmm,CollarOver=%.2fmm/%dV,Rescue=%.2fmm/%dV) P95=%.2fmm DefVerts=%d/%d | BustApexGap=%.1f->%.1fmm | Poke=%d->%d | MaxNormFlip=%.1fdeg(Inv=%d)"),
 			Report.bPassed ? TEXT("PASS") : TEXT("FAIL"),
 			*Report.FailureCode,
 			Report.bUsedHardwareRhi ? TEXT("HardwareGPU") : TEXT("SoftwareCPU"),
 			Report.bDetectedActiveGpuDeformer ? 1 : 0,
 			Report.MaxDeformerDisplacementMm,
 			Report.MaxAirGapOverPushMm,
+			Report.MaxCollarRimOverPushMm,
+			Report.CollarRimOverPushVertexCount,
 			Report.MaxBurialRescueDisplacementMm,
 			Report.BurialRescueVertexCount,
 			Report.P95DeformerDisplacementMm,

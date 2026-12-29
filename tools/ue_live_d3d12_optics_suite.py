@@ -1514,6 +1514,152 @@ def run_suite() -> None:
             f"compPerf(hw={w8_comp_perf.used_hardware_rhi} passed={w8_comp_perf.passed} vis={w8_comp_perf.visible_median_frame_ms:.2f}ms hid={w8_comp_perf.hidden_median_frame_ms:.2f}ms dFrame={w8_comp_perf.added_frame_ms:+.2f}ms dGpu={w8_comp_perf.added_gpu_ms:+.2f}ms bucket={w8_comp_perf.primary_cost_bucket} visRestored={w8_perf_sphere.static_mesh_component.is_visible()} json={w8_comp_json_ok}) caps={w8_caps_has_comp_perf} fields={w8_fields_ok}",
         )
 
+        # 26. Wave 9 Live GPU Calibration:
+        #     (a) Multi-frame median ProfileGPU pass diff with untruncated baseline (BaselineDispatchCount==0 -> BaselineSelfMs==0.0)
+        #     (b) Gravity-inverted loose-tunic GarmentFit (85-deg pitch -> detected_gravity_inverted_pose==True, defers standing chest hover)
+        #     (c) Cold-SkinCache DeformerAblation + CollarRimOverPush fields + Wave 9 ExtremePose / Groom surface
+        w9_comp_perf = ado.run_component_visibility_performance_delta_optics(
+            w8_perf_sphere.static_mesh_component,
+            2,
+            6,
+            100.0,
+            100.0,
+            100.0,
+            0.0,
+            True,
+            False,
+            unreal.Vector(0.0, 0.0, 0.0),
+            unreal.Rotator(0.0, 0.0, 0.0),
+            60.0,
+            3,
+        )
+        w9_zero_fake_baseline = all(
+            (p.baseline_dispatch_count > 0 or abs(p.baseline_self_ms) < 1.0e-5)
+            for p in w9_comp_perf.top_added_gpu_passes
+        )
+        w9_perf_json_ok = False
+        try:
+            j_w9_perf = json.loads(w9_comp_perf.summary_json)
+            w9_perf_json_ok = (
+                "added_scene_extension_or_skin_cache_gpu_ms" in j_w9_perf
+                and j_w9_perf.get("profile_gpu_sample_count", 0) >= 1
+            )
+        except Exception:
+            w9_perf_json_ok = False
+
+        # Gravity-inverted loose tunic analytical fixture: cylinder body + outer cylinder offset +4 cm along local +Y,
+        # pitched 85 deg forward (Roll=-85 deg so local +Z pitches toward +Y and local +Y faces world -Z).
+        w9_inv_origin = base + unreal.Vector(0.0, 3000.0, 140.0)
+        w9_inv_body = _spawn_static_mesh(
+            actor_sub,
+            "/Engine/BasicShapes/Cylinder.Cylinder",
+            w9_inv_origin,
+            unreal.Vector(0.30, 0.30, 1.20),
+            "ADO_Wave9_InvertedBody",
+        )
+        w9_inv_tunic = _spawn_static_mesh(
+            actor_sub,
+            "/Engine/BasicShapes/Cylinder.Cylinder",
+            w9_inv_origin + unreal.Vector(0.0, 0.0, -2.5),
+            unreal.Vector(0.32, 0.38, 1.20),
+            "ADO_Wave9_InvertedTunic",
+        )
+        spawned.extend([w9_inv_body, w9_inv_tunic])
+        inv_rot = unreal.Rotator(85.0, 0.0, 0.0)  # Unreal Python Rotator(roll, pitch, yaw): Roll=+85 pitches +Z toward +Y, +Y toward -Z
+        w9_inv_body.set_actor_rotation(inv_rot, False)
+        w9_inv_tunic.set_actor_rotation(inv_rot, False)
+        w9_inv_fit = ado.run_garment_fit_data_optics(
+            w9_inv_body.static_mesh_component,
+            w9_inv_tunic.static_mesh_component,
+            "",
+            256,
+            18.0,
+            14.0,
+            22.0,
+            28.0,
+            -1.0,
+            "tunic",
+        )
+        w9_inv_chest_deferred = all(
+            not bool(z.failed_hover)
+            for z in w9_inv_fit.zone_metrics
+            if z.zone_name == "UpperChest"
+        )
+
+        # Cold-start DeformerAblation check on brand-new skeletal pair if tpp_mesh is present (else static fallback)
+        w9_cold_ablation_ok = True
+        w9_cold_detail = "static_only"
+        if tpp_mesh is not None:
+            w9_cold_body_act = actor_sub.spawn_actor_from_class(
+                unreal.SkeletalMeshActor, base + unreal.Vector(0.0, 3400.0, 0.0)
+            )
+            w9_cold_garm_act = actor_sub.spawn_actor_from_class(
+                unreal.SkeletalMeshActor, base + unreal.Vector(0.0, 3400.0, 0.0)
+            )
+            spawned.extend([w9_cold_body_act, w9_cold_garm_act])
+            w9_cold_body_act.skeletal_mesh_component.set_skeletal_mesh_asset(tpp_mesh)
+            w9_cold_garm_act.skeletal_mesh_component.set_skeletal_mesh_asset(tpp_mesh)
+            w9_cold_garm_act.set_actor_scale3d(unreal.Vector(1.015, 1.015, 1.015))
+            w9_cold_abl = ado.run_garment_deformer_ablation_optics(
+                w9_cold_body_act.skeletal_mesh_component,
+                w9_cold_garm_act.skeletal_mesh_component,
+                "",
+                256,
+                25.0,
+                75.0,
+                8.0,
+                10.0,
+            )
+            w9_abl_json_ok = False
+            try:
+                j_w9_abl = json.loads(w9_cold_abl.summary_json)
+                w9_abl_json_ok = "max_collar_rim_over_push_mm" in j_w9_abl
+            except Exception:
+                w9_abl_json_ok = False
+            w9_cold_ablation_ok = (
+                bool(w9_cold_abl.used_hardware_rhi)
+                and w9_cold_abl.compared_vertex_count > 100
+                and w9_cold_abl.max_collar_rim_over_push_mm < 5.0
+                and w9_abl_json_ok
+            )
+            w9_cold_detail = f"verts={w9_cold_abl.compared_vertex_count} collarPush={w9_cold_abl.max_collar_rim_over_push_mm:.2f}mm json={w9_abl_json_ok}"
+
+        w9_ep_null = ado.run_extreme_pose_cloth_and_floor_optics(
+            None, None, None, 0, "tunic", 0.45, 120.0, 12, True, 0.0, 55.0, 6.0, 22.0, 35.0, 15.0, 45.0, 60.0, True, "", 384, 55.0, 20.0, 12.0, 6
+        )
+        w9_groom_grav_null = ado.audit_groom_gravity_drape_optics(
+            None, None, None, 10, 60.0, 40.0, 10.0, 8.0, 0.015, 0.18, True, "", 384, 0.35, False
+        )
+        w9_groom_insp_null = ado.inspect_groom_data_optics(None)
+        w9_surface_ok = (
+            hasattr(w9_ep_null, "reached_quadruped_hand_support_phase")
+            and hasattr(w9_ep_null, "peak_quadruped_hand_floor_gap_mm")
+            and hasattr(w9_ep_null, "peak_quadruped_thumb_below_palm_mm")
+            and hasattr(w9_ep_null, "peak_floor_hem_self_intersection_count")
+            and hasattr(w9_groom_insp_null, "blown_specular_hair_pixel_fraction")
+            and hasattr(w9_groom_insp_null, "peak_hair_linear_luminance")
+            and (not bool(w9_groom_grav_null.passed))
+        )
+
+        record(
+            "26_wave9_perf_median_inverted_fit_cold_ablation_and_surface_live_gpu",
+            bool(w9_comp_perf.used_hardware_rhi)
+            and bool(w9_comp_perf.passed)
+            and w9_comp_perf.profile_gpu_sample_count >= 1
+            and w9_zero_fake_baseline
+            and w9_perf_json_ok
+            and bool(w9_inv_fit.used_hardware_rhi)
+            and bool(w9_inv_fit.detected_gravity_inverted_pose)
+            and (80.0 <= w9_inv_fit.detected_torso_pitch_from_up_deg <= 90.0)
+            and w9_inv_chest_deferred
+            and w9_inv_fit.failure_code not in ("GARMENT_FLOATING_SUPPORT_ZONE", "GARMENT_BUST_APEX_AIR_BUFFER")
+            and w9_cold_ablation_ok
+            and w9_surface_ok,
+            f"perf(samples={w9_comp_perf.profile_gpu_sample_count} zeroFakeBase={w9_zero_fake_baseline} sceneExtMs={w9_comp_perf.added_scene_extension_or_skin_cache_gpu_ms:.2f} json={w9_perf_json_ok}) "
+            f"invFit(inv={w9_inv_fit.detected_gravity_inverted_pose} pitch={w9_inv_fit.detected_torso_pitch_from_up_deg:.1f}deg code={w9_inv_fit.failure_code}) "
+            f"coldAbl({w9_cold_detail}) surface={w9_surface_ok}",
+        )
+
     except Exception as exc:
         record("unhandled_exception", False, f"{type(exc).__name__}: {exc}\n{traceback.format_exc()}")
     finally:

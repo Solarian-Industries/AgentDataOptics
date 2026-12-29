@@ -118,7 +118,8 @@ namespace ADO_NS
 			const FSequenceJitterStats* OptionalPreStats,
 			const TBitArray<>* OptionalBustMask,
 			const FIntrinsicCharacterFrame* OptionalCharFrame,
-			const FAnatomicalBustRegion* OptionalBustRegion)
+			const FAnatomicalBustRegion* OptionalBustRegion,
+			bool bBustFailed)
 		{
 			Report.TopOffenders.Reset();
 			const int32 NumV = PostStats.PerVertPeakSnapMm.Num();
@@ -149,18 +150,50 @@ namespace ADO_NS
 				C.PeakFrame = PostStats.PerVertPeakFrame.IsValidIndex(v) ? PostStats.PerVertPeakFrame[v] : -1;
 				Cands.Add(C);
 			}
+			// Sort strictly by PostPeakMm descending so pure global worst offenders (e.g., 78.9 mm Skirt snaps)
+			// are never hidden behind passing 1.5 mm Bust vertices! Reserve up to 4 global slots + up to 4 bust
+			// slots (bust first ONLY when Bust itself breached a gate; global worst first otherwise).
 			Cands.Sort([](const FCandOff& A, const FCandOff& B)
 			{
-				if (A.bInBust != B.bInBust && (A.bInBust ? A.PostPeakMm >= 1.0f : B.PostPeakMm >= 1.0f))
+				const float PA = FMath::IsFinite(A.PostPeakMm) ? A.PostPeakMm : 0.0f;
+				const float PB = FMath::IsFinite(B.PostPeakMm) ? B.PostPeakMm : 0.0f;
+				if (PA != PB)
 				{
-					return A.bInBust;
+					return PA > PB;
 				}
-				return A.PostPeakMm > B.PostPeakMm;
+				return A.VertIdx < B.VertIdx;
 			});
-			const int32 Limit = FMath::Min(Cands.Num(), 8);
-			for (int32 i = 0; i < Limit; ++i)
+
+			TArray<FCandOff> Selected;
+			Selected.Reserve(8);
+			TSet<int32> SeenVerts;
+			auto AddMatching = [&](bool bRequireBust, int32 MaxAdd)
 			{
-				const FCandOff& C = Cands[i];
+				int32 Added = 0;
+				for (const FCandOff& C : Cands)
+				{
+					if (Added >= MaxAdd || Selected.Num() >= 8) break;
+					if (bRequireBust && !C.bInBust) continue;
+					if (SeenVerts.Contains(C.VertIdx)) continue;
+					SeenVerts.Add(C.VertIdx);
+					Selected.Add(C);
+					++Added;
+				}
+			};
+			if (bBustFailed)
+			{
+				AddMatching(/*bRequireBust=*/true, 5);
+				AddMatching(/*bRequireBust=*/false, 8);
+			}
+			else
+			{
+				AddMatching(/*bRequireBust=*/false, 5);
+				AddMatching(/*bRequireBust=*/true, 8);
+				AddMatching(/*bRequireBust=*/false, 8);
+			}
+
+			for (const FCandOff& C : Selected)
+			{
 				const int32 SafeF = RenderedFrames.IsValidIndex(C.PeakFrame) ? C.PeakFrame : (RenderedFrames.Num() - 1);
 				const FVector WorldP = RenderedFrames[SafeF].IsValidIndex(C.VertIdx) ? RenderedFrames[SafeF][C.VertIdx] : FVector::ZeroVector;
 				FOpticsVertexOffender Off;
@@ -179,19 +212,15 @@ namespace ADO_NS
 				Report.TopOffenders.Add(MoveTemp(Off));
 			}
 
-			if (Report.BustRmsJitterMm > 0.0f && Report.BustRmsJitterMm >= Report.GlobalRmsJitterMm * 0.85f && Report.BustRoiVertexCount > 0)
+			if (bBustFailed && Report.BustRoiVertexCount > 0 &&
+				Report.BustRmsJitterMm >= Report.GlobalRmsJitterMm * 0.85f)
 			{
 				Report.WorstJitterRegion = TEXT("Bust");
 			}
 			else if (Cands.Num() > 0)
 			{
-				// Pick true highest global peak across ALL candidates (not just bust-prioritized TopOffenders)
-				int32 BestCandIdx = 0;
-				for (int32 i = 1; i < Cands.Num(); ++i)
-				{
-					if (Cands[i].PostPeakMm > Cands[BestCandIdx].PostPeakMm) BestCandIdx = i;
-				}
-				const FCandOff& BC = Cands[BestCandIdx];
+				// Cands is already sorted strictly by PostPeakMm descending, so Cands[0] is true global worst.
+				const FCandOff& BC = Cands[0];
 				const int32 SafeF = RenderedFrames.IsValidIndex(BC.PeakFrame) ? BC.PeakFrame : (RenderedFrames.Num() - 1);
 				const FVector WorldP = RenderedFrames[SafeF].IsValidIndex(BC.VertIdx) ? RenderedFrames[SafeF][BC.VertIdx] : FVector::ZeroVector;
 				Report.WorstJitterRegion = ClassifyJitterVertexRegion(WorldP, BC.bInBust, OptionalCharFrame, OptionalBustRegion);
@@ -242,6 +271,13 @@ namespace ADO_NS
 			FTransform RootXf = FTransform::Identity;
 		};
 
+		// Smooth continuous multi-zone blend weights eliminating hard Pelvis-vs-Root horizontal cutoff bands on skirts.
+		struct FVertRefZoneBlend
+		{
+			float PelvisAlpha = 0.0f; // 0 = UpperTorso, 1 = Pelvis
+			float RootAlpha = 0.0f;   // 0 = UpperTorso/Pelvis blend, 1 = Root
+		};
+
 		static FSequenceJitterStats ComputeSequenceJitter(
 			const TArray<TArray<FVector>>& Frames,
 			const TArray<TArray<FVector>>* OptionalNormals,
@@ -252,7 +288,7 @@ namespace ADO_NS
 			const TBitArray<>* OptionalValidVertMask = nullptr,
 			const TBitArray<>* OptionalSkipCenterFrameMask = nullptr,
 			const TArray<FMultiZoneFrameRef>* OptionalMultiZoneRefs = nullptr,
-			const TArray<uint8>* OptionalVertRefZone = nullptr)
+			const TArray<FVertRefZoneBlend>* OptionalVertRefBlend = nullptr)
 		{
 			FSequenceJitterStats Stats;
 			const int32 NumFrames = Frames.Num();
@@ -266,7 +302,7 @@ namespace ADO_NS
 			Stats.FrameBustSnapMm.Init(0.0f, NumFrames);
 
 			const bool bHasMultiZone = (OptionalMultiZoneRefs != nullptr && OptionalMultiZoneRefs->Num() == NumFrames &&
-				OptionalVertRefZone != nullptr && OptionalVertRefZone->Num() == NumVerts);
+				OptionalVertRefBlend != nullptr && OptionalVertRefBlend->Num() == NumVerts);
 			const bool bHasRefXf = !bHasMultiZone && (OptionalRefTransforms != nullptr && OptionalRefTransforms->Num() == NumFrames);
 			const bool bHasNormals = (OptionalNormals != nullptr && OptionalNormals->Num() == NumFrames);
 			const bool bHasBustMask = (OptionalBustMask != nullptr && OptionalBustMask->Num() == NumVerts);
@@ -274,13 +310,63 @@ namespace ADO_NS
 			const bool bHasValidVertMask = (OptionalValidVertMask != nullptr && OptionalValidVertMask->Num() == NumVerts);
 			const bool bHasSkipFrameMask = (OptionalSkipCenterFrameMask != nullptr && OptionalSkipCenterFrameMask->Num() == NumFrames);
 
-			auto SelectZoneRef = [&](int32 FrameIdx, int32 VertIdx) -> const FTransform&
+			// Precompute frame-0-relative rigid SE(3) motion deltas per zone (exact for any constant Scale3D)
+			// with temporal shortest-arc quaternion alignment so all three zones share Identity orientation at f=0,
+			// preventing static Pelvis-vs-Root bind-pose axis mixing and 180-deg single-frame antipode slerp flips!
+			TArray<FMultiZoneFrameRef> ZoneRelDeltas;
+			if (bHasMultiZone)
 			{
-				const FMultiZoneFrameRef& MR = (*OptionalMultiZoneRefs)[FrameIdx];
-				const uint8 Z = (*OptionalVertRefZone)[VertIdx];
-				if (Z == 1u) return MR.PelvisXf;
-				if (Z == 2u) return MR.RootXf;
-				return MR.UpperTorsoXf;
+				ZoneRelDeltas.SetNum(NumFrames);
+				const FTransform& BaseUpper = (*OptionalMultiZoneRefs)[0].UpperTorsoXf;
+				const FTransform& BasePelvis = (*OptionalMultiZoneRefs)[0].PelvisXf;
+				const FTransform& BaseRoot = (*OptionalMultiZoneRefs)[0].RootXf;
+				auto MakeRel = [](const FTransform& Cur, const FTransform& Base, const FQuat* PrevQ) -> FTransform
+				{
+					// Pure rigid SE(3) relative transform: DeltaR = CurR * BaseR^-1, DeltaT = CurT - DeltaR * BaseT
+					// Avoids FTransform::Inverse() scale division so non-unit Scale3D never injects lever-arm drift!
+					FQuat RelQ = (Cur.GetRotation() * Base.GetRotation().Inverse()).GetNormalized();
+					if (PrevQ != nullptr)
+					{
+						RelQ.EnforceShortestArcWith(*PrevQ);
+					}
+					const FVector RelT = Cur.GetLocation() - RelQ.RotateVector(Base.GetLocation());
+					return FTransform(RelQ, RelT, FVector::OneVector);
+				};
+				for (int32 f = 0; f < NumFrames; ++f)
+				{
+					const FMultiZoneFrameRef& Cur = (*OptionalMultiZoneRefs)[f];
+					const FQuat PrevUQ = (f > 0) ? ZoneRelDeltas[f - 1].UpperTorsoXf.GetRotation() : FQuat::Identity;
+					const FQuat PrevPQ = (f > 0) ? ZoneRelDeltas[f - 1].PelvisXf.GetRotation() : FQuat::Identity;
+					const FQuat PrevRQ = (f > 0) ? ZoneRelDeltas[f - 1].RootXf.GetRotation() : FQuat::Identity;
+					ZoneRelDeltas[f].UpperTorsoXf = MakeRel(Cur.UpperTorsoXf, BaseUpper, (f > 0) ? &PrevUQ : nullptr);
+					ZoneRelDeltas[f].PelvisXf = MakeRel(Cur.PelvisXf, BasePelvis, (f > 0) ? &PrevPQ : nullptr);
+					ZoneRelDeltas[f].RootXf = MakeRel(Cur.RootXf, BaseRoot, (f > 0) ? &PrevRQ : nullptr);
+				}
+			}
+
+			auto EvalBlendedZoneRef = [&](int32 FrameIdx, int32 VertIdx) -> FTransform
+			{
+				const FMultiZoneFrameRef& MR = ZoneRelDeltas[FrameIdx];
+				const FVertRefZoneBlend& B = (*OptionalVertRefBlend)[VertIdx];
+				if (B.PelvisAlpha <= 1.0e-4f && B.RootAlpha <= 1.0e-4f) return MR.UpperTorsoXf;
+				if (B.RootAlpha >= 1.0f - 1.0e-4f) return MR.RootXf;
+				if (B.PelvisAlpha >= 1.0f - 1.0e-4f && B.RootAlpha <= 1.0e-4f) return MR.PelvisXf;
+				FTransform Out = MR.UpperTorsoXf;
+				if (B.PelvisAlpha > 1.0e-4f)
+				{
+					FQuat PelvQ = MR.PelvisXf.GetRotation();
+					PelvQ.EnforceShortestArcWith(Out.GetRotation());
+					Out.SetLocation(FMath::Lerp(Out.GetLocation(), MR.PelvisXf.GetLocation(), static_cast<double>(B.PelvisAlpha)));
+					Out.SetRotation(FQuat::Slerp(Out.GetRotation(), PelvQ, static_cast<double>(B.PelvisAlpha)));
+				}
+				if (B.RootAlpha > 1.0e-4f)
+				{
+					FQuat RootQ = MR.RootXf.GetRotation();
+					RootQ.EnforceShortestArcWith(Out.GetRotation());
+					Out.SetLocation(FMath::Lerp(Out.GetLocation(), MR.RootXf.GetLocation(), static_cast<double>(B.RootAlpha)));
+					Out.SetRotation(FQuat::Slerp(Out.GetRotation(), RootQ, static_cast<double>(B.RootAlpha)));
+				}
+				return Out;
 			};
 
 			// Transform every frame into rigid-motion-invariant local space (tracking per-vertex validity so
@@ -301,7 +387,7 @@ namespace ADO_NS
 						if (bHasValidVertMask && !(*OptionalValidVertMask)[v]) continue;
 						if (!Frames[f][v].ContainsNaN())
 						{
-							const FTransform& RefXf = SelectZoneRef(f, v);
+							const FTransform RefXf = EvalBlendedZoneRef(f, v);
 							LocalFrames[f][v] = RefXf.InverseTransformPositionNoScale(Frames[f][v]);
 							LocalValid[f][v] = !LocalFrames[f][v].ContainsNaN();
 						}
@@ -435,9 +521,9 @@ namespace ADO_NS
 						FVector NNext = (*OptionalNormals)[f + 1][v];
 						if (bHasMultiZone)
 						{
-							NPrev = SelectZoneRef(f - 1, v).InverseTransformVectorNoScale(NPrev);
-							NCur = SelectZoneRef(f, v).InverseTransformVectorNoScale(NCur);
-							NNext = SelectZoneRef(f + 1, v).InverseTransformVectorNoScale(NNext);
+							NPrev = EvalBlendedZoneRef(f - 1, v).InverseTransformVectorNoScale(NPrev);
+							NCur = EvalBlendedZoneRef(f, v).InverseTransformVectorNoScale(NCur);
+							NNext = EvalBlendedZoneRef(f + 1, v).InverseTransformVectorNoScale(NNext);
 						}
 						else if (bHasRefXf)
 						{
@@ -746,7 +832,7 @@ namespace ADO_NS
 			const TBitArray<>* OptionalValidVertMask,
 			const TBitArray<>* OptionalSkipCenterFrameMask,
 			const TArray<FMultiZoneFrameRef>* OptionalMultiZoneRefs,
-			const TArray<uint8>* OptionalVertRefZone,
+			const TArray<FVertRefZoneBlend>* OptionalVertRefBlend,
 			const TArray<TArray<FVector>>* OptionalBodyBustPositions,
 			const TBitArray<>* OptionalBodyBustMask,
 			const TBitArray<>* OptionalBodyValidVertMask,
@@ -793,7 +879,7 @@ namespace ADO_NS
 				OptionalValidVertMask,
 				OptionalSkipCenterFrameMask,
 				OptionalMultiZoneRefs,
-				OptionalVertRefZone);
+				OptionalVertRefBlend);
 			if (OutPostStats) *OutPostStats = PostStats;
 
 			Report.GlobalRmsJitterMm = PostStats.GlobalRmsMm;
@@ -821,7 +907,7 @@ namespace ADO_NS
 				const bool bCpuMatchesCount = ((*OptionalPreDeformerCpuPositions)[0].Num() == RenderedFramePositions[0].Num());
 				const TBitArray<>* CpuMask = (OptionalBustRoiMask && bCpuMatchesCount) ? OptionalBustRoiMask : nullptr;
 				const TBitArray<>* CpuValidMask = (OptionalValidVertMask && bCpuMatchesCount) ? OptionalValidVertMask : nullptr;
-				const TArray<uint8>* CpuZoneMask = (OptionalVertRefZone && bCpuMatchesCount) ? OptionalVertRefZone : nullptr;
+				const TArray<FVertRefZoneBlend>* CpuZoneBlend = (OptionalVertRefBlend && bCpuMatchesCount) ? OptionalVertRefBlend : nullptr;
 				PreStatsStorage = ComputeSequenceJitter(
 					*OptionalPreDeformerCpuPositions,
 					nullptr,
@@ -831,8 +917,8 @@ namespace ADO_NS
 					OptionalFrameTimesSec,
 					CpuValidMask,
 					OptionalSkipCenterFrameMask,
-					(CpuZoneMask != nullptr) ? OptionalMultiZoneRefs : nullptr,
-					CpuZoneMask);
+					(CpuZoneBlend != nullptr) ? OptionalMultiZoneRefs : nullptr,
+					CpuZoneBlend);
 				Report.PreDeformerBustRmsJitterMm = PreStatsStorage.BustRmsMm;
 				Report.PreDeformerBustPeakSnapMm = PreStatsStorage.BustPeakSnapMm;
 				PreGlobalRmsMm = PreStatsStorage.GlobalRmsMm;
@@ -1038,9 +1124,10 @@ namespace ADO_NS
 				Report.FailureCodes.AddUnique(TEXT("CLOTH_SHADING_NORMAL_FLICKER_JITTER"));
 			}
 
+			const bool bAnyBustGateFailed = (bBustRmsFail || bBustPeakFail || bConversationBustFail);
 			PopulateTopJitterOffenders(
 				Report, RenderedFramePositions, PostStats, bHasPreCpu ? &PreStatsStorage : nullptr,
-				OptionalBustRoiMask, OptionalCharFrame, OptionalBustRegion);
+				OptionalBustRoiMask, OptionalCharFrame, OptionalBustRegion, bAnyBustGateFailed);
 
 			Report.bPassed = (Report.FailureCodes.Num() == 0);
 			Report.FailureCode = Report.bPassed ? TEXT("NONE") : Report.FailureCodes[0];
@@ -1613,11 +1700,19 @@ namespace ADO_NS
 			}
 		};
 
-		// Warmup settle
+		// Warmup settle: run full 1x gravity settle, then append a brief slow-mo tail when SafeTimeDilation < 0.99
+		// so p.ChaosCloth.UseTimeStepSmoothing=1 converges SmoothedDeltaTime without cannibalizing 1x gravity settle!
 		const int32 WarmSteps = FMath::RoundToInt32(WarmupSec * SafeFps);
+		const int32 SlowMoTailSteps = (SafeTimeDilation < 0.99f && WarmSteps > 0)
+			? FMath::Clamp(WarmSteps / 2, 6, 12)
+			: 0;
 		for (int32 w = 0; w < WarmSteps; ++w)
 		{
 			StepFrame(0.0f, BaseDt);
+		}
+		for (int32 w = 0; w < SlowMoTailSteps; ++w)
+		{
+			StepFrame(0.0f, BaseDt * SafeTimeDilation);
 		}
 
 		// Record N consecutive rendered frames (dispatching Body+Face strictly BEFORE Garment each frame!)
@@ -1626,7 +1721,7 @@ namespace ADO_NS
 		TArray<TArray<FVector>> CpuFrames;
 		TArray<TArray<FVector>> BodyFrames;
 		TArray<ClothTemporalJitterInternal::FMultiZoneFrameRef> MultiZoneRefs;
-		TArray<uint8> VertRefZone;
+		TArray<ClothTemporalJitterInternal::FVertRefZoneBlend> VertRefBlends;
 		TArray<double> FrameTimesSec;
 		TBitArray<> SkipDiscontinuityFrames;
 		TBitArray<> ValidSectionMask;
@@ -1663,7 +1758,10 @@ namespace ADO_NS
 			{
 				ThisDt = FMath::Clamp(BaseDt * 1.75f, BaseDt, 0.050f);
 			}
-			const float EffectiveStepDt = ThisDt * SafeTimeDilation;
+			// Clamp fast-forward + hitch dt AFTER applying SafeTimeDilation so 2.0x + hitch never injects a 0.100s physics bomb!
+			const float EffectiveStepDt = (SafeTimeDilation > 1.0f)
+				? FMath::Min(ThisDt * SafeTimeDilation, FMath::Max(0.050f, BaseDt * SafeTimeDilation))
+				: (ThisDt * SafeTimeDilation);
 			const float AnimAdvance = EffectiveStepDt * SafeRateScale;
 			ElapsedCaptureSec += static_cast<double>(EffectiveStepDt);
 			const bool bWrappedLoop = bHasAnim && (CurAnimT + AnimAdvance >= ClipLen);
@@ -1735,7 +1833,7 @@ namespace ADO_NS
 				CpuFrames.Reset();
 				BodyFrames.Reset();
 				MultiZoneRefs.Reset();
-				VertRefZone.Reset();
+				VertRefBlends.Reset();
 				FrameTimesSec.Reset();
 				SkipDiscontinuityFrames.Reset();
 				ValidSectionMask.Empty();
@@ -1830,11 +1928,12 @@ namespace ADO_NS
 						BustRoiMask.Init(true, ActiveG.WorldPositions.Num());
 					}
 				}
-				// Assign per-vertex reference bone zone once on frame 0:
-				//   0 = UpperTorso (spine_04/spine_03) for waist/bodice/bust/shoulders
-				//   1 = Pelvis (pelvis/Hips) for upper-hip/upper-thigh skirt zone
-				//   2 = Root (ComponentTransform) for lower-skirt/ankle hem (eliminating spine_04 lever-arm arc!)
-				VertRefZone.Init(0u, ActiveG.WorldPositions.Num());
+				// Assign smooth C^1 per-vertex multi-zone reference blends once on frame 0:
+				//   Bust/bodice -> 100% UpperTorso (spine_04/spine_03)
+				//   Upper waist -> pelvis smoothly blends UpperTorso -> Pelvis across [PelvisCutUp+4 .. PelvisCutUp-8]
+				//   Mid/lower skirt -> smoothly blends Pelvis -> Root across [PelvisCutUp-14 .. PelvisCutUp-30]
+				// Eliminates both spine_04 lever-arm arcs on ankle hems AND sharp horizontal Pelvis/Root cutoff seams!
+				VertRefBlends.Init(ClothTemporalJitterInternal::FVertRefZoneBlend{}, ActiveG.WorldPositions.Num());
 				const double PelvisCutUp = BustRegion.bValid
 					? BustRegion.PelvisUp
 					: (FVector::DotProduct(WeakBodySkinned->Bounds.GetBox().Min - CharFrame.Origin, CharFrame.UpAxis) +
@@ -1843,18 +1942,14 @@ namespace ADO_NS
 				{
 					if (BustRoiMask.IsValidIndex(v) && BustRoiMask[v])
 					{
-						VertRefZone[v] = 0u;
+						VertRefBlends[v] = { 0.0f, 0.0f };
 						continue;
 					}
 					const double U = FVector::DotProduct(ActiveG.WorldPositions[v] - CharFrame.Origin, CharFrame.UpAxis);
-					if (U < PelvisCutUp - 25.0)
-					{
-						VertRefZone[v] = 2u;
-					}
-					else if (U < PelvisCutUp - 4.0)
-					{
-						VertRefZone[v] = 1u;
-					}
+					// Note: UE 5.9 FMath::SmoothStep(A, B, X) requires A < B (returns 0 if X < A, 1 if X >= B).
+					const float PelvAlpha = static_cast<float>(1.0 - FMath::SmoothStep(PelvisCutUp - 8.0, PelvisCutUp + 4.0, U));
+					const float RootAlpha = static_cast<float>(1.0 - FMath::SmoothStep(PelvisCutUp - 30.0, PelvisCutUp - 14.0, U));
+					VertRefBlends[v] = { PelvAlpha, RootAlpha };
 				}
 				// Build matching anterior bust ROI mask on BodyGpu to separate SBP bare-breast oscillation ("BodyDriven")!
 				if (BodyGpu && BodyGpu->WorldPositions.Num() > 0)
@@ -2008,7 +2103,7 @@ namespace ADO_NS
 			ValidMaskPtr,
 			SkipMaskPtr,
 			&MultiZoneRefs,
-			(VertRefZone.Num() == RenderedFrames[0].Num()) ? &VertRefZone : nullptr,
+			(VertRefBlends.Num() == RenderedFrames[0].Num()) ? &VertRefBlends : nullptr,
 			bHasMatchedBody ? &BodyFrames : nullptr,
 			bHasMatchedBody ? &BodyBustRoiMask : nullptr,
 			BodyValidMaskPtr,

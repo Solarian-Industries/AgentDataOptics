@@ -4507,6 +4507,197 @@ namespace ADO_NS
 		return CompareFramePerformanceReports(BaseRep, CurrRep, RegressionThresholdPct);
 	}
 
+	void AggregateProfileGpuPassSamplesMedian(
+		const TArray<TArray<FPerfGpuPassEntry>>& PerFramePasses,
+		TArray<FPerfGpuPassEntry>& OutMedianPasses)
+	{
+		using namespace PerfOpticsInternal;
+		OutMedianPasses.Reset();
+		const int32 NumSamples = PerFramePasses.Num();
+		if (NumSamples == 0)
+		{
+			return;
+		}
+		if (NumSamples == 1)
+		{
+			OutMedianPasses = PerFramePasses[0];
+			return;
+		}
+
+		struct FAccumPass
+		{
+			FPerfGpuPassEntry Template;
+			TArray<float> SelfSamples;
+			TArray<float> IncSamples;
+			TArray<float> DispatchSamples;
+		};
+		TMap<FString, FAccumPass> ByKey;
+		for (int32 s = 0; s < NumSamples; ++s)
+		{
+			for (const FPerfGpuPassEntry& P : PerFramePasses[s])
+			{
+				const FString NormPath = StripVolatileFramePrefix(P.FullPath.IsEmpty() ? P.EventName : P.FullPath);
+				const FString Key = P.Queue + TEXT("|") + NormPath;
+				FAccumPass& Acc = ByKey.FindOrAdd(Key);
+				if (Acc.SelfSamples.Num() == 0)
+				{
+					Acc.Template = P;
+					Acc.Template.FullPath = NormPath;
+					Acc.SelfSamples.Init(0.0f, NumSamples);
+					Acc.IncSamples.Init(0.0f, NumSamples);
+					Acc.DispatchSamples.Init(0.0f, NumSamples);
+				}
+				Acc.SelfSamples[s] += P.ExclusiveSelfMs;
+				Acc.IncSamples[s] += P.InclusiveMs;
+				Acc.DispatchSamples[s] += static_cast<float>(P.DispatchCount);
+			}
+		}
+
+		OutMedianPasses.Reserve(ByKey.Num());
+		for (TPair<FString, FAccumPass>& Pair : ByKey)
+		{
+			FAccumPass& Acc = Pair.Value;
+			FPerfGpuPassEntry Entry = Acc.Template;
+			Entry.ExclusiveSelfMs = ComputePercentile(Acc.SelfSamples, 0.50f);
+			Entry.InclusiveMs = ComputePercentile(Acc.IncSamples, 0.50f);
+			Entry.DispatchCount = FMath::Max(0, FMath::RoundToInt32(ComputePercentile(Acc.DispatchSamples, 0.50f)));
+			if (Entry.DispatchCount > 0 || Entry.ExclusiveSelfMs > 1.0e-4f || Entry.InclusiveMs > 1.0e-4f)
+			{
+				OutMedianPasses.Add(MoveTemp(Entry));
+			}
+		}
+		OutMedianPasses.Sort([](const FPerfGpuPassEntry& A, const FPerfGpuPassEntry& B)
+		{
+			const float SA = FMath::IsFinite(A.ExclusiveSelfMs) ? A.ExclusiveSelfMs : 0.0f;
+			const float SB = FMath::IsFinite(B.ExclusiveSelfMs) ? B.ExclusiveSelfMs : 0.0f;
+			if (SA != SB)
+			{
+				return SA > SB;
+			}
+			return A.FullPath < B.FullPath;
+		});
+	}
+
+	void EvaluateComponentPerfPassDeltasAndBucket(
+		const TArray<FPerfGpuPassEntry>& VisiblePasses,
+		const TArray<FPerfGpuPassEntry>& HiddenPasses,
+		FComponentPerfDeltaReport& InOutReport)
+	{
+		using namespace PerfOpticsInternal;
+		InOutReport.TopAddedGpuPasses.Reset();
+		InOutReport.AddedSceneExtensionOrSkinCacheGpuMs = 0.0f;
+
+		const bool bIsClothOrDeformerTarget = InOutReport.bHasActiveClothSim || InOutReport.bHasMeshDeformer;
+		auto IsSceneExtensionOrSkinCacheDeformerPass = [bIsClothOrDeformerTarget](const FString& FullPath, const FString& EventName) -> bool
+		{
+			const FString Combined = (FullPath + TEXT("/") + EventName).ToLower();
+			if (Combined.Contains(TEXT("shadowdepths")) || Combined.Contains(TEXT("basepass")))
+			{
+				return false;
+			}
+			// Only attribute generic UpdateAllPrimitiveSceneInfos to cloth/deformer post-processing when the target
+			// actually owns active cloth or a MeshDeformer (never misclassify plain StaticMeshes!).
+			if (Combined.Contains(TEXT("updateallprimitivesceneinfos")))
+			{
+				return bIsClothOrDeformerTarget;
+			}
+			return Combined.Contains(TEXT("clothskincontact")) ||
+				Combined.Contains(TEXT("skincache")) ||
+				Combined.Contains(TEXT("meshdeformer")) ||
+				Combined.Contains(TEXT("deformer")) ||
+				Combined.Contains(TEXT("sceneviewextension"));
+		};
+
+		// Require BOTH VisiblePasses and HiddenPasses to be populated so a partial ProfileGPU capture failure
+		// never diffs against an empty baseline and blames the entire scene on TargetComponent!
+		if (!VisiblePasses.IsEmpty() && !HiddenPasses.IsEmpty())
+		{
+			TMap<FString, const FPerfGpuPassEntry*> HidMap;
+			for (const FPerfGpuPassEntry& P : HiddenPasses)
+			{
+				const FString Key = P.Queue + TEXT("|") + StripVolatileFramePrefix(P.FullPath.IsEmpty() ? P.EventName : P.FullPath);
+				HidMap.Add(Key, &P);
+			}
+			TArray<FPerfPassDeltaEntry> AddedPasses;
+			for (const FPerfGpuPassEntry& VP : VisiblePasses)
+			{
+				const FString NormPath = StripVolatileFramePrefix(VP.FullPath.IsEmpty() ? VP.EventName : VP.FullPath);
+				const FString Key = VP.Queue + TEXT("|") + NormPath;
+				const FPerfGpuPassEntry* HP = HidMap.FindRef(Key);
+				// Untruncated pass map: an absent hidden pass truly had 0 dispatches and 0.0 ms baseline self-time!
+				const float BaseSelf = HP ? HP->ExclusiveSelfMs : 0.0f;
+				const float DeltaSelf = VP.ExclusiveSelfMs - BaseSelf;
+				if (DeltaSelf > 0.02f && IsSceneExtensionOrSkinCacheDeformerPass(NormPath, VP.EventName))
+				{
+					InOutReport.AddedSceneExtensionOrSkinCacheGpuMs += DeltaSelf;
+				}
+				if (DeltaSelf > 0.05f)
+				{
+					FPerfPassDeltaEntry D;
+					D.EventName = VP.EventName;
+					D.FullPath = NormPath;
+					D.Queue = VP.Queue;
+					D.BaselineSelfMs = BaseSelf;
+					D.CurrentSelfMs = VP.ExclusiveSelfMs;
+					D.DeltaSelfMs = DeltaSelf;
+					D.DeltaInclusiveMs = HP ? (VP.InclusiveMs - HP->InclusiveMs) : VP.InclusiveMs;
+					D.BaselineDispatchCount = HP ? HP->DispatchCount : 0;
+					D.CurrentDispatchCount = VP.DispatchCount;
+					AddedPasses.Add(MoveTemp(D));
+				}
+			}
+			AddedPasses.Sort([](const FPerfPassDeltaEntry& A, const FPerfPassDeltaEntry& B)
+			{
+				return A.DeltaSelfMs > B.DeltaSelfMs;
+			});
+			const int32 KeepN = FMath::Min(8, AddedPasses.Num());
+			for (int32 i = 0; i < KeepN; ++i)
+			{
+				InOutReport.TopAddedGpuPasses.Add(MoveTemp(AddedPasses[i]));
+			}
+		}
+
+		// Classify dominant cost bucket (strictly separating GPU post-cloth / FSceneViewExtension deformer passes
+		// from ChaosClothCpu GameThread simulation cost, with no hard GT cliff and gated to cloth/deformer targets).
+		const bool bClothDeltaIsGpuDriven =
+			InOutReport.bHasActiveClothSim &&
+			InOutReport.bUsedHardwareRhi &&
+			InOutReport.ClothSimOnlyDeltaGpuMs >= FMath::Max(1.0f, InOutReport.AddedGpuMs * 0.45f) &&
+			InOutReport.ClothSimOnlyDeltaGpuMs > FMath::Max(InOutReport.ClothSimOnlyDeltaGameThreadMs, 0.0f) * 2.0f;
+		const bool bSceneExtGpuDominates =
+			bIsClothOrDeformerTarget &&
+			InOutReport.AddedSceneExtensionOrSkinCacheGpuMs >= FMath::Max(1.0f, InOutReport.AddedGpuMs * 0.35f);
+
+		if (InOutReport.AddedFrameMs < 0.5f && InOutReport.AddedGpuMs < 0.5f && InOutReport.AddedGameThreadMs < 0.5f)
+		{
+			InOutReport.PrimaryCostBucket = TEXT("Negligible");
+		}
+		else if (InOutReport.bHasMeshDeformer &&
+			(InOutReport.DeformerOnlyDeltaGpuMs >= FMath::Max(1.0f, InOutReport.AddedGpuMs * 0.45f) ||
+			 InOutReport.DeformerOnlyDeltaFrameMs >= FMath::Max(1.0f, InOutReport.AddedFrameMs * 0.45f)))
+		{
+			InOutReport.PrimaryCostBucket = TEXT("MeshDeformer");
+		}
+		else if (bSceneExtGpuDominates || bClothDeltaIsGpuDriven)
+		{
+			InOutReport.PrimaryCostBucket = TEXT("ClothGpuOrPostDeformer");
+		}
+		else if (InOutReport.bHasActiveClothSim &&
+			(InOutReport.ClothSimOnlyDeltaGameThreadMs >= FMath::Max(1.0f, InOutReport.AddedGameThreadMs * 0.45f) ||
+			 (!InOutReport.bUsedHardwareRhi && InOutReport.ClothSimOnlyDeltaFrameMs >= FMath::Max(1.0f, InOutReport.AddedFrameMs * 0.45f))))
+		{
+			InOutReport.PrimaryCostBucket = TEXT("ChaosClothCpu");
+		}
+		else if (InOutReport.AddedGameThreadMs > InOutReport.AddedGpuMs && InOutReport.AddedGameThreadMs >= 1.5f)
+		{
+			InOutReport.PrimaryCostBucket = TEXT("GameThreadHelper");
+		}
+		else
+		{
+			InOutReport.PrimaryCostBucket = TEXT("ShaderOrGeometry");
+		}
+	}
+
 	FComponentPerfDeltaReport RunComponentVisibilityPerformanceDeltaOptics(
 		UPrimitiveComponent* TargetComponent,
 		const FComponentPerfDeltaConfig& Config)
@@ -4554,6 +4745,8 @@ namespace ADO_NS
 			Root->SetNumberField(TEXT("cloth_sim_only_delta_frame_ms"), Rep.ClothSimOnlyDeltaFrameMs);
 			Root->SetNumberField(TEXT("cloth_sim_only_delta_game_thread_ms"), Rep.ClothSimOnlyDeltaGameThreadMs);
 			Root->SetNumberField(TEXT("cloth_sim_only_delta_gpu_ms"), Rep.ClothSimOnlyDeltaGpuMs);
+			Root->SetNumberField(TEXT("added_scene_extension_or_skin_cache_gpu_ms"), Rep.AddedSceneExtensionOrSkinCacheGpuMs);
+			Root->SetNumberField(TEXT("profile_gpu_sample_count"), Rep.ProfileGpuSampleCount);
 			Root->SetStringField(TEXT("primary_cost_bucket"), Rep.PrimaryCostBucket);
 			TArray<TSharedPtr<FJsonValue>> PassArr;
 			for (const FPerfPassDeltaEntry& PD : Rep.TopAddedGpuPasses)
@@ -4878,14 +5071,27 @@ namespace ADO_NS
 
 		TArray<FPerfGpuPassEntry> VisPasses;
 #if WITH_PROFILEGPU
+		const int32 DesiredProfileSamples = FMath::Clamp(Config.ProfileGpuPassSamples, 1, 5);
 		if (bHardwareRhi)
 		{
-			FString VisProfJson;
-			if (CaptureProfileGpuJsonForOneFrame(WeakWorld, Ctx, HeadlessCaptureComp.Get(), VisProfJson))
+			TArray<TArray<FPerfGpuPassEntry>> VisSampleTrees;
+			VisSampleTrees.Reserve(DesiredProfileSamples);
+			for (int32 ps = 0; ps < DesiredProfileSamples; ++ps)
 			{
-				float DummyTotal = 0.0f;
-				ParseProfileGpuJsonTree(VisProfJson, DummyTotal, VisPasses, 32, nullptr);
+				FString VisProfJson;
+				if (CaptureProfileGpuJsonForOneFrame(WeakWorld, Ctx, HeadlessCaptureComp.Get(), VisProfJson))
+				{
+					float DummyTotal = 0.0f;
+					TArray<FPerfGpuPassEntry> FramePasses;
+					// MaxTopPasses = 0 (untruncated) so every active pass has exact self-time with zero floor bias!
+					if (ParseProfileGpuJsonTree(VisProfJson, DummyTotal, FramePasses, /*MaxTopPasses=*/0, nullptr))
+					{
+						VisSampleTrees.Add(MoveTemp(FramePasses));
+					}
+				}
 			}
+			AggregateProfileGpuPassSamplesMedian(VisSampleTrees, VisPasses);
+			Report.ProfileGpuSampleCount = VisSampleTrees.Num();
 		}
 #endif
 
@@ -4915,15 +5121,28 @@ namespace ADO_NS
 		Report.HiddenPrimitives = HidBatch.LastPrimitives;
 
 		TArray<FPerfGpuPassEntry> HidPasses;
-		float HidTruncFloor = 0.0f;
 #if WITH_PROFILEGPU
 		if (bHardwareRhi)
 		{
-			FString HidProfJson;
-			if (CaptureProfileGpuJsonForOneFrame(WeakWorld, Ctx, HeadlessCaptureComp.Get(), HidProfJson))
+			TArray<TArray<FPerfGpuPassEntry>> HidSampleTrees;
+			HidSampleTrees.Reserve(DesiredProfileSamples);
+			for (int32 ps = 0; ps < DesiredProfileSamples; ++ps)
 			{
-				float DummyTotal = 0.0f;
-				ParseProfileGpuJsonTree(HidProfJson, DummyTotal, HidPasses, 32, &HidTruncFloor);
+				FString HidProfJson;
+				if (CaptureProfileGpuJsonForOneFrame(WeakWorld, Ctx, HeadlessCaptureComp.Get(), HidProfJson))
+				{
+					float DummyTotal = 0.0f;
+					TArray<FPerfGpuPassEntry> FramePasses;
+					if (ParseProfileGpuJsonTree(HidProfJson, DummyTotal, FramePasses, /*MaxTopPasses=*/0, nullptr))
+					{
+						HidSampleTrees.Add(MoveTemp(FramePasses));
+					}
+				}
+			}
+			AggregateProfileGpuPassSamplesMedian(HidSampleTrees, HidPasses);
+			if (Report.ProfileGpuSampleCount > 0)
+			{
+				Report.ProfileGpuSampleCount = FMath::Min(Report.ProfileGpuSampleCount, HidSampleTrees.Num());
 			}
 		}
 #endif
@@ -4993,73 +5212,12 @@ namespace ADO_NS
 		Report.AddedDrawCalls = Report.VisibleDrawCalls - Report.HiddenDrawCalls;
 		Report.AddedPrimitives = Report.VisiblePrimitives - Report.HiddenPrimitives;
 
-		if (!VisPasses.IsEmpty() && !HidPasses.IsEmpty())
+		if (Report.ProfileGpuSampleCount <= 0)
 		{
-			TMap<FString, const FPerfGpuPassEntry*> HidMap;
-			for (const FPerfGpuPassEntry& P : HidPasses)
-			{
-				const FString Key = P.Queue + TEXT("|") + StripVolatileFramePrefix(P.FullPath.IsEmpty() ? P.EventName : P.FullPath);
-				HidMap.Add(Key, &P);
-			}
-			TArray<FPerfPassDeltaEntry> AddedPasses;
-			for (const FPerfGpuPassEntry& VP : VisPasses)
-			{
-				const FString NormPath = StripVolatileFramePrefix(VP.FullPath.IsEmpty() ? VP.EventName : VP.FullPath);
-				const FString Key = VP.Queue + TEXT("|") + NormPath;
-				const FPerfGpuPassEntry* HP = HidMap.FindRef(Key);
-				const float BaseSelf = HP ? HP->ExclusiveSelfMs : HidTruncFloor;
-				const float DeltaSelf = VP.ExclusiveSelfMs - BaseSelf;
-				if (DeltaSelf > 0.05f)
-				{
-					FPerfPassDeltaEntry D;
-					D.EventName = VP.EventName;
-					D.FullPath = NormPath;
-					D.Queue = VP.Queue;
-					D.BaselineSelfMs = BaseSelf;
-					D.CurrentSelfMs = VP.ExclusiveSelfMs;
-					D.DeltaSelfMs = DeltaSelf;
-					D.DeltaInclusiveMs = HP ? (VP.InclusiveMs - HP->InclusiveMs) : VP.InclusiveMs;
-					D.BaselineDispatchCount = HP ? HP->DispatchCount : 0;
-					D.CurrentDispatchCount = VP.DispatchCount;
-					AddedPasses.Add(MoveTemp(D));
-				}
-			}
-			AddedPasses.Sort([](const FPerfPassDeltaEntry& A, const FPerfPassDeltaEntry& B)
-			{
-				return A.DeltaSelfMs > B.DeltaSelfMs;
-			});
-			const int32 KeepN = FMath::Min(8, AddedPasses.Num());
-			for (int32 i = 0; i < KeepN; ++i)
-			{
-				Report.TopAddedGpuPasses.Add(MoveTemp(AddedPasses[i]));
-			}
+			VisPasses.Reset();
+			HidPasses.Reset();
 		}
-
-		// Classify dominant cost bucket
-		if (Report.AddedFrameMs < 0.5f && Report.AddedGpuMs < 0.5f && Report.AddedGameThreadMs < 0.5f)
-		{
-			Report.PrimaryCostBucket = TEXT("Negligible");
-		}
-		else if (Report.bHasMeshDeformer &&
-			(Report.DeformerOnlyDeltaGpuMs >= FMath::Max(1.0f, Report.AddedGpuMs * 0.45f) ||
-			 Report.DeformerOnlyDeltaFrameMs >= FMath::Max(1.0f, Report.AddedFrameMs * 0.45f)))
-		{
-			Report.PrimaryCostBucket = TEXT("MeshDeformer");
-		}
-		else if (Report.bHasActiveClothSim &&
-			(Report.ClothSimOnlyDeltaGameThreadMs >= FMath::Max(1.0f, Report.AddedGameThreadMs * 0.45f) ||
-			 Report.ClothSimOnlyDeltaFrameMs >= FMath::Max(1.0f, Report.AddedFrameMs * 0.45f)))
-		{
-			Report.PrimaryCostBucket = TEXT("ChaosClothCpu");
-		}
-		else if (Report.AddedGameThreadMs > Report.AddedGpuMs && Report.AddedGameThreadMs >= 1.5f)
-		{
-			Report.PrimaryCostBucket = TEXT("GameThreadHelper");
-		}
-		else
-		{
-			Report.PrimaryCostBucket = TEXT("ShaderOrGeometry");
-		}
+		EvaluateComponentPerfPassDeltasAndBucket(VisPasses, HidPasses, Report);
 
 		// Evaluate pass/fail gates
 		if (Config.MaxAllowedAddedFrameMs > 0.0f && Report.AddedFrameMs > Config.MaxAllowedAddedFrameMs)
@@ -5086,7 +5244,7 @@ namespace ADO_NS
 			? FString::Printf(TEXT("%s (+%.2fms)"), *Report.TopAddedGpuPasses[0].EventName, Report.TopAddedGpuPasses[0].DeltaSelfMs)
 			: TEXT("None");
 		Report.SummaryLog = FString::Printf(
-			TEXT("[AgentDataOptics — ComponentPerfDelta] %s (%s) Target=%s(%s) Mode=%s | Vis=%.2fms(%.1fFPS) Hid=%.2fms(%.1fFPS) | AddedFrame=%+.2fms(FPSDrop=%+.1f) GPU=%+.2fms GT=%+.2fms Draws=%+d | Deformer=%+.2fms(GPU %+.2fms) ClothSim=%+.2fms(GT %+.2fms) | Bucket=%s TopPass=%s"),
+			TEXT("[AgentDataOptics — ComponentPerfDelta] %s (%s) Target=%s(%s) Mode=%s | Vis=%.2fms(%.1fFPS) Hid=%.2fms(%.1fFPS) | AddedFrame=%+.2fms(FPSDrop=%+.1f) GPU=%+.2fms GT=%+.2fms Draws=%+d | Deformer=%+.2fms(GPU %+.2fms) SVE_SkinCacheGPU=%+.2fms ClothSim=%+.2fms(GT %+.2fms,GPU %+.2fms) | Bucket=%s TopPass=%s(n=%d)"),
 			Report.bPassed ? TEXT("PASS") : TEXT("FAIL"),
 			*Report.FailureCode,
 			*Report.TargetComponentName,
@@ -5103,10 +5261,13 @@ namespace ADO_NS
 			Report.AddedDrawCalls,
 			Report.DeformerOnlyDeltaFrameMs,
 			Report.DeformerOnlyDeltaGpuMs,
+			Report.AddedSceneExtensionOrSkinCacheGpuMs,
 			Report.ClothSimOnlyDeltaFrameMs,
 			Report.ClothSimOnlyDeltaGameThreadMs,
+			Report.ClothSimOnlyDeltaGpuMs,
 			*Report.PrimaryCostBucket,
-			*TopPassStr);
+			*TopPassStr,
+			Report.ProfileGpuSampleCount);
 		SerializeCompPerfJson(Report);
 		return Report;
 	}

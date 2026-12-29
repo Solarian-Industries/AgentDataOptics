@@ -3600,15 +3600,52 @@ namespace ADO_NS
 					FlushRenderingCommands();
 				};
 
+				auto HasWarmSkinCacheEntry = [&]() -> bool
+				{
+					const FSkeletalMeshObject* CurMeshObj = Skinned->GetMeshObject();
+					if (!CurMeshObj) return false;
+					bool bWarm = false;
+					ENQUEUE_RENDER_COMMAND(ADOProbeWarmSkinCache)(
+						[CurMeshObj, &bWarm](FRHICommandListImmediate& RHICmdList)
+						{
+							FCachedGeometry TmpGeom;
+							FRDGBuilder GraphBuilder(RHICmdList, RDG_EVENT_NAME("ADO_ProbeWarmSkinCache"));
+							// UE 5.9 SkeletalRenderGPUSkin.cpp:2865-2874 adds default sections with null PositionBuffer
+							// before allocation, so verify at least one section actually has an allocated PositionBuffer!
+							if (CurMeshObj && CurMeshObj->GetCachedGeometry(GraphBuilder, TmpGeom))
+							{
+								for (const FCachedGeometry::Section& Sec : TmpGeom.Sections)
+								{
+									if (Sec.PositionBuffer != nullptr)
+									{
+										bWarm = true;
+										break;
+									}
+								}
+							}
+							GraphBuilder.Execute();
+						});
+					FlushRenderingCommands();
+					return bWarm;
+				};
+
 				const bool bNeedsFreshDispatch =
 					PendingGpuSkinDispatchComps.Contains(Skinned) ||
 					(bAllPendingGpuSkinDispatch && !DispatchedSinceInvalidateAll.Contains(Skinned));
 				if (bNeedsFreshDispatch)
 				{
-					// Execute FScene::Update() -> SkeletalMeshUpdater->Submit() -> FGPUSkinCache::Dispatch() BEFORE
-					// reading VRAM so already-enabled SkinCache components never return stale previous-frame positions!
+					// Execute EnsureComponentSkinCacheReady BEFORE probing HasWarmSkinCacheEntry because flipping
+					// SkinCacheUsage to Enabled calls RecreateRenderState_Concurrent() and destroys any old entry!
+					// On a cold/newly-recreated component with zero allocated FGPUSkinCache buffer, prime allocation on
+					// pass 1 and dispatch pass 2 cleanly so FSceneViewExtension post-cloth deformers see the entry.
 					EnsureComponentSkinCacheReady(Skinned);
+					const bool bHadWarmEntry = IsValid(Skinned) && HasWarmSkinCacheEntry();
 					DispatchSkinCacheCapture();
+					if (!bHadWarmEntry && IsValid(Skinned))
+					{
+						Skinned->MarkRenderDynamicDataDirty();
+						DispatchSkinCacheCapture();
+					}
 					PendingGpuSkinDispatchComps.Remove(Skinned);
 					DispatchedSinceInvalidateAll.Add(Skinned);
 					bOk = ReadActualGpuSkinCacheGeometryForComponent(Skinned, *Data);
@@ -3620,6 +3657,11 @@ namespace ADO_NS
 					{
 						EnsureComponentSkinCacheReady(Skinned);
 						DispatchSkinCacheCapture();
+						if (IsValid(Skinned))
+						{
+							Skinned->MarkRenderDynamicDataDirty();
+							DispatchSkinCacheCapture();
+						}
 						PendingGpuSkinDispatchComps.Remove(Skinned);
 						DispatchedSinceInvalidateAll.Add(Skinned);
 						bOk = ReadActualGpuSkinCacheGeometryForComponent(Skinned, *Data);

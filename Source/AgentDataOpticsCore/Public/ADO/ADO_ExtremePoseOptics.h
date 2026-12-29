@@ -68,6 +68,15 @@ namespace ADO_NS
 		/** Maximum allowed post-standup residual upward hem rise (mm) above upright baseline after returning to standing before flagging GARMENT_STANDUP_HEM_SNAG_EXPLOSION (default 60.0 mm; <= 0 disables). */
 		float MaxAllowedPostStandUpResidualRiseMm = 60.0f;
 
+		/** Maximum allowed quadruped/all-fours palm-to-floor hovering gap (mm) when hands are lowered into floor support before flagging EXTREME_POSE_FLOATING_HANDS_GAP (default 20.0 mm; <= 0 disables). */
+		float MaxAllowedQuadrupedHandFloorGapMm = 20.0f;
+
+		/** Maximum allowed downward thumb protrusion (mm) below palm/finger lowest plane during quadruped floor support (catches vertical thumb kickstands; default 12.0 mm; <= 0 disables). */
+		float MaxAllowedQuadrupedThumbBelowPalmMm = 12.0f;
+
+		/** Maximum allowed floor-pooled hem border edges piercing non-adjacent upper skirt triangles before flagging EXTREME_POSE_FLOOR_HEM_SELF_INTERSECTION (default 6; <= 0 disables). */
+		int32 MaxAllowedFloorHemSelfIntersectionCount = 6;
+
 		/** Whether to restore animation and cloth simulation states on exit (default true). */
 		bool bRestoreStateOnExit = true;
 
@@ -116,6 +125,14 @@ namespace ADO_NS
 		int32 KneeOrShinPokeVertCount = 0;
 		/** Single-step peak hem vertex snap jump (mm) since the previous checkpoint during stand-up recovery. */
 		float HemTransitionSnapMm = 0.0f;
+		/** True when both hands are lowered into floor-support quadruped stance (distinguishing All-Fours from raised-hand KneelPrayer). */
+		bool bQuadrupedHandsLowered = false;
+		/** Worst left/right lowest palm-to-floor vertical gap (mm) during quadruped hand support. */
+		float QuadrupedHandFloorGapMm = 0.0f;
+		/** Worst left/right thumb-below-palm vertical drop (mm) during quadruped hand support (catches downward thumb kickstands). */
+		float QuadrupedThumbBelowPalmMm = 0.0f;
+		/** Number of floor-pooled bottom-hem border edges piercing non-adjacent upper-skirt triangles at this checkpoint. */
+		int32 FloorHemSelfIntersectionCount = 0;
 	};
 
 	struct FExtremePoseOpticsReport
@@ -140,6 +157,8 @@ namespace ADO_NS
 		 * EXTREME_POSE_UPPER_TORSO_OR_AXILLA_POKE_THROUGH,
 		 * EXTREME_POSE_PELVIS_COLLIDER_BALLOON,
 		 * GARMENT_FLOOR_POOL_TUNNELING,
+		 * EXTREME_POSE_FLOOR_HEM_SELF_INTERSECTION,
+		 * EXTREME_POSE_FLOATING_HANDS_GAP,
 		 * EXTREME_POSE_KNEE_OR_SHIN_TUNNELING,
 		 * GARMENT_STANDUP_HEM_SNAG_EXPLOSION.
 		 */
@@ -158,6 +177,7 @@ namespace ADO_NS
 		float PeakKneeFlexionDeg = 0.0f;
 		bool bReachedGravityInvertedPhase = false;
 		bool bReachedFloorContactKneelPhase = false;
+		bool bReachedQuadrupedHandSupportPhase = false;
 		bool bReachedStandUpRecoveryPhase = false;
 
 		/** Gravity-inverted bodice tenting, rear-skirt board-hover, & rear-glute horizontal shelf metrics. */
@@ -177,6 +197,10 @@ namespace ADO_NS
 		int32 PeakKneeOrShinPokeVertCount = 0;
 		float StandUpPeakHemSnapMm = 0.0f;
 		float PostStandUpResidualHemRiseMm = 0.0f;
+		/** Quadruped hand grounding & floor-pooled cloth-on-cloth self-intersection metrics. */
+		float PeakQuadrupedHandFloorGapMm = 0.0f;
+		float PeakQuadrupedThumbBelowPalmMm = 0.0f;
+		int32 PeakFloorHemSelfIntersectionCount = 0;
 
 		TArray<FExtremePoseCheckpointSample> Checkpoints;
 		TArray<FOpticsVertexOffender> TopOffenders;
