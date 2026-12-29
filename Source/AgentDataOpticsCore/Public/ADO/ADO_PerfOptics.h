@@ -252,6 +252,8 @@ namespace ADO_NS
 		float MinVisibleFpsFloor = 30.0f;
 		/** When true, also isolates MeshDeformer-only and ChaosCloth-sim-only cost deltas on TargetComponent (default true). */
 		bool bIsolateDeformerAndClothSubBuckets = true;
+		/** Number of ProfileGPU frames to median-aggregate per visibility state (1..5, default 3) so 1-frame transient spikes cannot hijack TopAddedGpuPasses. */
+		int32 ProfileGpuPassSamples = 3;
 		bool bOverrideBackgroundThrottleAndVsync = true;
 		bool bHasExplicitCamera = false;
 		FVector CameraLocation = FVector::ZeroVector;
@@ -312,14 +314,35 @@ namespace ADO_NS
 		float ClothSimOnlyDeltaFrameMs = 0.0f;
 		float ClothSimOnlyDeltaGameThreadMs = 0.0f;
 		float ClothSimOnlyDeltaGpuMs = 0.0f;
+		/** Total added GPU self-time (ms) from FSceneViewExtension / SkinCache / ClothSkinContact / Deformer passes (catches non-UMeshDeformer post-cloth GPU compute passes). */
+		float AddedSceneExtensionOrSkinCacheGpuMs = 0.0f;
+		/** Number of ProfileGPU frames median-aggregated per visibility state. */
+		int32 ProfileGpuSampleCount = 0;
 
-		/** Dominant cost bucket: MeshDeformer, ChaosClothCpu, ShaderOrGeometry, GameThreadHelper, or Negligible. */
+		/** Dominant cost bucket: MeshDeformer, ClothGpuOrPostDeformer, ChaosClothCpu, ShaderOrGeometry, GameThreadHelper, or Negligible. */
 		FString PrimaryCostBucket = TEXT("Negligible");
 		/** Top ProfileGPU passes ranked by Visible - Hidden self-time delta (ms). */
 		TArray<FPerfPassDeltaEntry> TopAddedGpuPasses;
 		FString SummaryJson;
 		FString SummaryLog;
 	};
+
+	/**
+	 * Deterministic helper: aggregates multiple untruncated ProfileGPU pass lists by per-pass median across frames
+	 * (zero-filling missing frames so 1-frame transient spikes drop out cleanly).
+	 */
+	ADO_API void AggregateProfileGpuPassSamplesMedian(
+		const TArray<TArray<FPerfGpuPassEntry>>& PerFramePasses,
+		TArray<FPerfGpuPassEntry>& OutMedianPasses);
+
+	/**
+	 * Deterministic helper: computes untruncated Visible - Hidden pass deltas, sums FSceneViewExtension/SkinCache/Deformer
+	 * GPU self-time, and classifies PrimaryCostBucket (separating GPU post-cloth compute from ChaosClothCpu GameThread cost).
+	 */
+	ADO_API void EvaluateComponentPerfPassDeltasAndBucket(
+		const TArray<FPerfGpuPassEntry>& VisiblePasses,
+		const TArray<FPerfGpuPassEntry>& HiddenPasses,
+		FComponentPerfDeltaReport& InOutReport);
 
 	/**
 	 * Deterministic reversible A/B performance delta gate for a single garment, outfit, or hero component:

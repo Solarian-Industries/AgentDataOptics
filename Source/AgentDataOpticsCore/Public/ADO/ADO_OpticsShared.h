@@ -44,6 +44,23 @@ namespace ADO_NS
 	ADO_API USkinnedMeshComponent* FindCompanionFaceSkinnedComponent(const UPrimitiveComponent* BodyComponent);
 
 	/**
+	 * Returns true when a material/slot name identifies a hidden internal MetaHuman slot (e.g. M_Hide / MID_M_Hide_*
+	 * or companion-Face internal eye/lash/tearline/cartilage/saliva/teeth shells) that should not act as solid body
+	 * skin collision geometry.
+	 */
+	ADO_API bool IsExcludedMetaHumanInternalSlotName(const FString& SlotOrMaterialName, bool bIsCompanionFaceMesh = true);
+
+	/**
+	 * Builds a per-render-vertex exclusion mask (true = hidden/excluded internal MetaHuman section such as M_Hide)
+	 * honoring UE 5.9 FSkeletalMeshLODInfo::LODMaterialMap remapping.
+	 */
+	ADO_API bool BuildExcludedHiddenMaterialVertexMask(
+		const UPrimitiveComponent* Comp,
+		int32 ActiveLod,
+		TBitArray<>& OutExcludedMask,
+		bool bIsCompanionFaceMesh = true);
+
+	/**
 	 * Auto-discovers the underlying Body USkinnedMeshComponent for a modular GarmentComponent
 	 * (checking LeaderPoseComponent, USkeletalMeshComponent::GetClothCollisionSources(), and unique sibling Body match).
 	 */

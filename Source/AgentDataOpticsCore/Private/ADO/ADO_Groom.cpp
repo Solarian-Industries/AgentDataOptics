@@ -266,6 +266,10 @@ namespace ADO_NS
 		{
 			Report.FailureCodes.AddUnique(TEXT("GROOM_GRAVITY_NO_VALID_STRANDS"));
 		}
+		if (!Report.bReachedGravityInversionPhase && !Config.bAllowStaticLivePose && Config.MinHeadPitchForGravityCheckDeg > 0.0f)
+		{
+			Report.FailureCodes.AddUnique(TEXT("GROOM_GRAVITY_NO_HEAD_PITCH"));
+		}
 		if (Report.MaxScalpRootDetachmentMm > 15.0f)
 		{
 			Report.FailureCodes.AddUnique(TEXT("GROOM_SCALP_ROOT_DETACHMENT"));

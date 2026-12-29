@@ -48,5 +48,6 @@ namespace ADO_NS
 		int32 Resolution = 384,
 		float MaxAllowedDeformerPushMm = 25.0f,
 		float MaxAllowedNormalFlipDeg = 75.0f,
-		float MaxAllowedRescuePostClearanceMm = 8.0f);
+		float MaxAllowedRescuePostClearanceMm = 8.0f,
+		float MaxAllowedCollarRimOverPushMm = 10.0f);
 }

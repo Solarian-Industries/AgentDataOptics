@@ -12,13 +12,17 @@
 #include "Components/PrimitiveComponent.h"
 #include "Components/SceneComponent.h"
 #include "Components/SkeletalMeshComponent.h"
+#include "Components/StaticMeshComponent.h"
 #include "Dom/JsonObject.h"
 #include "Dom/JsonValue.h"
 #include "Engine/SkeletalMesh.h"
 #include "Engine/SkinnedAsset.h"
+#include "Engine/StaticMesh.h"
 #include "Engine/World.h"
 #include "GameFramework/Actor.h"
 #include "Materials/MaterialInterface.h"
+#include "Rendering/SkeletalMeshRenderData.h"
+#include "StaticMeshResources.h"
 #include "Serialization/JsonSerializer.h"
 #include "Serialization/JsonWriter.h"
 #include "UObject/Package.h"
@@ -1707,6 +1711,185 @@ namespace ADO_NS
 			}
 		}
 		return (MatchCount == 1) ? Best : nullptr;
+	}
+
+	bool IsExcludedMetaHumanInternalSlotName(const FString& SlotOrMaterialName, bool bIsCompanionFaceMesh)
+	{
+		if (SlotOrMaterialName.IsEmpty())
+		{
+			return false;
+		}
+		const FString Low = SlotOrMaterialName.ToLower();
+		// Always exclude MetaHuman explicit invisible M_Hide / MID_M_Hide_* geometry (opacity-masked 0 internal patches)
+		// without matching legitimate materials like "cowhide" or "leather_hide".
+		if (Low.Contains(TEXT("m_hide")) || Low.Contains(TEXT("mi_hide")) || Low.Contains(TEXT("mid_hide")) ||
+			(bIsCompanionFaceMesh && HasAlphaToken(Low, TEXT("hide"))))
+		{
+			return true;
+		}
+		if (!bIsCompanionFaceMesh)
+		{
+			return false;
+		}
+		return Low.Contains(TEXT("eyeocclusion")) || Low.Contains(TEXT("eyeshell")) ||
+			Low.Contains(TEXT("eyeedge")) || Low.Contains(TEXT("eyerefractive")) ||
+			Low.Contains(TEXT("tearline")) || Low.Contains(TEXT("cartilage")) ||
+			Low.Contains(TEXT("saliva")) || Low.Contains(TEXT("eyelash")) ||
+			Low.Contains(TEXT("eyebrow")) || Low.Contains(TEXT("teeth")) ||
+			Low.Contains(TEXT("fuzz"));
+	}
+
+	bool BuildExcludedHiddenMaterialVertexMask(
+		const UPrimitiveComponent* Comp,
+		int32 ActiveLod,
+		TBitArray<>& OutExcludedMask,
+		bool bIsCompanionFaceMesh)
+	{
+		OutExcludedMask.Empty();
+		if (!IsValid(Comp))
+		{
+			return false;
+		}
+		if (const USkinnedMeshComponent* Skinned = Cast<USkinnedMeshComponent>(Comp))
+		{
+			const USkeletalMesh* SkelMesh = Cast<USkeletalMesh>(Skinned->GetSkinnedAsset());
+			if (!IsValid(SkelMesh))
+			{
+				return false;
+			}
+			const FSkeletalMeshRenderData* RD = SkelMesh->GetResourceForRendering();
+			if (!RD || RD->LODRenderData.Num() == 0)
+			{
+				return false;
+			}
+			const int32 LodIdx = FMath::Clamp(ActiveLod, 0, RD->LODRenderData.Num() - 1);
+			const FSkeletalMeshLODRenderData& LodRD = RD->LODRenderData[LodIdx];
+			const int32 NumVerts = static_cast<int32>(LodRD.GetNumVertices());
+			if (NumVerts <= 0)
+			{
+				return false;
+			}
+
+			const FSkeletalMeshLODInfo* LodInfo = SkelMesh->GetLODInfo(LodIdx);
+			const TArray<FSkeletalMaterial>& MeshMats = SkelMesh->GetMaterials();
+			bool bAnyExcluded = false;
+			OutExcludedMask.Init(false, NumVerts);
+
+			for (int32 SectionIdx = 0; SectionIdx < LodRD.RenderSections.Num(); ++SectionIdx)
+			{
+				const FSkelMeshRenderSection& Sec = LodRD.RenderSections[SectionIdx];
+				int32 MatSlotIdx = static_cast<int32>(Sec.MaterialIndex);
+				// UE 5.9 SkeletalMeshSceneProxy.cpp:218-228: LODMaterialMap is indexed by SectionIdx (NOT Sec.MaterialIndex).
+				if (LodInfo && LodInfo->LODMaterialMap.IsValidIndex(SectionIdx) &&
+					MeshMats.IsValidIndex(LodInfo->LODMaterialMap[SectionIdx]))
+				{
+					MatSlotIdx = LodInfo->LODMaterialMap[SectionIdx];
+				}
+				FString CombinedName;
+				if (MeshMats.IsValidIndex(MatSlotIdx))
+				{
+					CombinedName += MeshMats[MatSlotIdx].MaterialSlotName.ToString();
+					CombinedName += TEXT(" ");
+				}
+				const UMaterialInterface* ActiveMat = Skinned->GetMaterial(MatSlotIdx);
+				if (!ActiveMat && MeshMats.IsValidIndex(MatSlotIdx))
+				{
+					ActiveMat = MeshMats[MatSlotIdx].MaterialInterface;
+				}
+				if (ActiveMat)
+				{
+					CombinedName += ActiveMat->GetName();
+				}
+				if (IsExcludedMetaHumanInternalSlotName(CombinedName, bIsCompanionFaceMesh))
+				{
+					const int32 StartV = FMath::Clamp(static_cast<int32>(Sec.BaseVertexIndex), 0, NumVerts);
+					const int32 EndV = FMath::Clamp(static_cast<int32>(Sec.BaseVertexIndex + Sec.NumVertices), 0, NumVerts);
+					for (int32 v = StartV; v < EndV; ++v)
+					{
+						OutExcludedMask[v] = true;
+					}
+					bAnyExcluded = true;
+				}
+			}
+			if (!bAnyExcluded)
+			{
+				OutExcludedMask.Empty();
+			}
+			return bAnyExcluded;
+		}
+		if (const UStaticMeshComponent* StaticComp = Cast<UStaticMeshComponent>(Comp))
+		{
+			const UStaticMesh* SM = StaticComp->GetStaticMesh();
+			if (!IsValid(SM) || !SM->GetRenderData() || SM->GetRenderData()->LODResources.Num() == 0)
+			{
+				return false;
+			}
+			const int32 LodIdx = FMath::Clamp(ActiveLod, 0, SM->GetRenderData()->LODResources.Num() - 1);
+			const FStaticMeshLODResources& LodRes = SM->GetRenderData()->LODResources[LodIdx];
+			const int32 NumVerts = static_cast<int32>(LodRes.VertexBuffers.PositionVertexBuffer.GetNumVertices());
+			if (NumVerts <= 0)
+			{
+				return false;
+			}
+			const FIndexArrayView IdxView = LodRes.IndexBuffer.GetArrayView();
+			const TArray<FStaticMaterial>& StaticMats = SM->GetStaticMaterials();
+			TBitArray<> ExcludedVerts(false, NumVerts);
+			TBitArray<> VisibleVerts(false, NumVerts);
+			bool bAnyExcludedSection = false;
+			for (const FStaticMeshSection& Sec : LodRes.Sections)
+			{
+				const int32 MatSlotIdx = Sec.MaterialIndex;
+				FString CombinedName;
+				if (StaticMats.IsValidIndex(MatSlotIdx))
+				{
+					CombinedName += StaticMats[MatSlotIdx].MaterialSlotName.ToString();
+					CombinedName += TEXT(" ");
+				}
+				const UMaterialInterface* ActiveMat = StaticComp->GetMaterial(MatSlotIdx);
+				if (!ActiveMat && StaticMats.IsValidIndex(MatSlotIdx))
+				{
+					ActiveMat = StaticMats[MatSlotIdx].MaterialInterface;
+				}
+				if (ActiveMat)
+				{
+					CombinedName += ActiveMat->GetName();
+				}
+				const bool bExcl = IsExcludedMetaHumanInternalSlotName(CombinedName, bIsCompanionFaceMesh);
+				bAnyExcludedSection |= bExcl;
+				const uint32 IdxCount = Sec.NumTriangles * 3u;
+				for (uint32 k = 0; k < IdxCount; ++k)
+				{
+					const uint32 IndexPos = Sec.FirstIndex + k;
+					if (IndexPos >= static_cast<uint32>(IdxView.Num())) break;
+					const int32 VIdx = static_cast<int32>(IdxView[IndexPos]);
+					if (VIdx >= 0 && VIdx < NumVerts)
+					{
+						if (bExcl) ExcludedVerts[VIdx] = true;
+						else VisibleVerts[VIdx] = true;
+					}
+				}
+			}
+			if (!bAnyExcludedSection)
+			{
+				return false;
+			}
+			OutExcludedMask.Init(false, NumVerts);
+			bool bAnyFinalExcluded = false;
+			for (int32 v = 0; v < NumVerts; ++v)
+			{
+				if (ExcludedVerts[v] && !VisibleVerts[v])
+				{
+					OutExcludedMask[v] = true;
+					bAnyFinalExcluded = true;
+				}
+			}
+			if (!bAnyFinalExcluded)
+			{
+				OutExcludedMask.Empty();
+			}
+			return bAnyFinalExcluded;
+		}
+		return false;
 	}
 
 	USkinnedMeshComponent* FindCompanionBodySkinnedComponent(const UPrimitiveComponent* GarmentComponent)

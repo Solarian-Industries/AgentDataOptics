@@ -411,12 +411,13 @@ public:
 		int32 FaceRoiResolution = 512);
 
 	/**
-	 * Audits Niagara HairStrands GPU VRAM control points + differential hair visibility pass + zero-RBF GlobalInterpolation
-	 * D3D12 RDG crash guard (exploded strand segments, headgear poke-through in mm, crown compression in mm).
+	 * Audits Niagara HairStrands GPU VRAM control points + differential hair visibility pass + pre-tonemap linear HDR
+	 * specular blowout check (GROOM_HAIR_SPECULAR_BLOWOUT) + zero-RBF GlobalInterpolation D3D12 RDG crash guard
+	 * (exploded strand segments, headgear poke-through in mm, crown compression in mm).
 	 * Accepts any UGroomComponent (passed as UPrimitiveComponent* so HairStrands stays strictly opt-in).
 	 * Auto-activates when UE's built-in HairStrands plugin is enabled; otherwise reports GROOM_PLUGIN_NOT_ENABLED.
 	 * Failure codes: GROOM_PLUGIN_NOT_ENABLED, GROOM_INVALID_COMPONENT, GROOM_GLOBAL_INTERP_ZERO_RBF_RDG_CRASH_HAZARD,
-	 * WORLD_GRID_FALLBACK_MATERIAL, GROOM_EXPLODED_STRANDS, GROOM_HEADGEAR_POKE_THROUGH.
+	 * GROOM_HAIR_SPECULAR_BLOWOUT, WORLD_GRID_FALLBACK_MATERIAL, GROOM_EXPLODED_STRANDS, GROOM_HEADGEAR_POKE_THROUGH.
 	 */
 	UFUNCTION(BlueprintCallable, Category = "AgentDataOptics|Groom", meta = (AICallable, AIAccessMode = "Read"))
 	FADOGroomValidationReport InspectGroomDataOptics(
@@ -461,16 +462,19 @@ public:
 		bool bSaveModifiedAssets = false);
 
 	/**
-	 * Steps a UGroomComponent + animated character across upright -> head-bowed / all-fours (40..90 deg pitch) ->
-	 * stand-up recovery checkpoints to verify long hair responds naturally to world -Z gravity (catching
-	 * GROOM_GRAVITY_FROZEN_RIGID_LACQUER), collides cleanly against live skull/face/jaw/neck/shoulder geometry
-	 * without interior penetration (GROOM_DYNAMIC_HEAD_OR_BODY_PENETRATION), and slides cleanly back off the face
-	 * upon standing up (GROOM_STANDUP_RECOVERY_ENTANGLEMENT) with zero exploded strands or scalp root detachment.
+	 * Steps a UGroomComponent + animated character across upright (after UprightSettleWarmupSec settle so Frame-0 rest drop
+	 * does not inflate tip shift) -> head-bowed / all-fours (40..90 deg pitch) -> stand-up recovery checkpoints to verify
+	 * long hair responds naturally to world -Z gravity (catching GROOM_GRAVITY_FROZEN_RIGID_LACQUER), collides cleanly against
+	 * live skull/face/jaw/neck/shoulder geometry without interior penetration (GROOM_DYNAMIC_HEAD_OR_BODY_PENETRATION),
+	 * and slides cleanly back off the face upon standing up (GROOM_STANDUP_RECOVERY_ENTANGLEMENT) with zero exploded strands
+	 * or scalp root detachment. Fails closed with GROOM_GRAVITY_NO_HEAD_PITCH when OptionalAnimationAsset is null or never
+	 * reaches MinHeadPitchForGravityCheckDeg unless bAllowStaticLivePose=true.
 	 * Accepts any UGroomComponent (passed as UPrimitiveComponent* so HairStrands stays strictly opt-in).
-	 * Units: cm (free strand length), mm (gravity tip shift, penetration, root detachment), deg (head pitch), 0..1 ratios.
+	 * Units: cm (free strand length), mm (gravity tip shift, penetration, root detachment), deg (head pitch), sec (warmup), 0..1 ratios.
 	 * Failure codes: GROOM_PLUGIN_NOT_ENABLED, GROOM_INVALID_COMPONENT, GROOM_GRAVITY_INVALID_INPUT,
-	 * GROOM_GRAVITY_FROZEN_RIGID_LACQUER, GROOM_DYNAMIC_HEAD_OR_BODY_PENETRATION,
-	 * GROOM_STANDUP_RECOVERY_ENTANGLEMENT, GROOM_EXPLODED_STRANDS, GROOM_SCALP_ROOT_DETACHMENT, or NONE.
+	 * GROOM_GRAVITY_NO_HEAD_PITCH, GROOM_GRAVITY_NO_VALID_STRANDS, GROOM_GRAVITY_FROZEN_RIGID_LACQUER,
+	 * GROOM_DYNAMIC_HEAD_OR_BODY_PENETRATION, GROOM_STANDUP_RECOVERY_ENTANGLEMENT, GROOM_EXPLODED_STRANDS,
+	 * GROOM_SCALP_ROOT_DETACHMENT, or NONE.
 	 */
 	UFUNCTION(BlueprintCallable, Category = "AgentDataOptics|Groom", meta = (AICallable, AIAccessMode = "Read"))
 	FADOGroomGravityDrapeReport AuditGroomGravityDrapeOptics(
@@ -486,7 +490,9 @@ public:
 		float MaxAllowedStandUpResidualFaceFractionDelta = 0.18f,
 		bool bRestoreStateOnExit = true,
 		const FString& OptionalDiagnosticStripPngPath = TEXT(""),
-		int32 StripResolution = 384);
+		int32 StripResolution = 384,
+		float UprightSettleWarmupSec = 0.35f,
+		bool bAllowStaticLivePose = false);
 
 	/**
 	 * Audits MetaHuman Body vs. Face RefSkeleton & live pose drift (UE 5.9 Known Issue #3:
@@ -843,8 +849,10 @@ public:
 	/**
 	 * Deterministic reversible A/B performance delta gate for a single garment, outfit, or hero component:
 	 * compares Visible+Active vs Hidden+ClothSuspended in one call (plus automatic MeshDeformer-only and
-	 * ChaosCloth-sim-only sub-bucket isolation and ProfileGPU pass diffs), restoring every visibility, tick,
-	 * MeshDeformer (incl. MeshDeformerInstanceSettings), and ChaosCloth suspension flag on exit.
+	 * ChaosCloth-sim-only sub-bucket isolation and untruncated median-aggregated ProfileGPU pass diffs across
+	 * ProfileGpuPassSamples frames), separating GPU FSceneViewExtension/SkinCache/post-cloth compute
+	 * (ClothGpuOrPostDeformer) from CPU Chaos Cloth GameThread cost (ChaosClothCpu) and restoring every
+	 * visibility, tick, MeshDeformer (incl. MeshDeformerInstanceSettings), and ChaosCloth suspension flag on exit.
 	 * Units: ms (frame/GPU/GameThread/RenderThread deltas; positive AddedFrameMs = cost added by TargetComponent), FPS, draw/prim counts.
 	 * Failure codes: PERF_COMPONENT_INVALID_TARGET, PERF_COMPONENT_FRAME_COST_EXCEEDED, PERF_COMPONENT_GPU_COST_EXCEEDED,
 	 * PERF_COMPONENT_GAMETHREAD_COST_EXCEEDED, PERF_COMPONENT_FPS_FLOOR_BREACHED, or NONE.
@@ -862,7 +870,8 @@ public:
 		bool bUseExplicitCamera = false,
 		FVector OptionalCameraLocation = FVector(0.0, 0.0, 0.0),
 		FRotator OptionalCameraRotation = FRotator(0.0, 0.0, 0.0),
-		float CameraFovDeg = 60.0f);
+		float CameraFovDeg = 60.0f,
+		int32 ProfileGpuPassSamples = 3);
 
 	/**
 	 * Audits skeletal skin-weight contamination and isolates mesh deformation anomalies across three deterministic stages:
@@ -1274,14 +1283,16 @@ public:
 
 	/**
 	 * Single-call GPU-deformer ablation diff comparing pre-deformer CPU Chaos Cloth / skinned garment positions against
-	 * live post-deformer GPU FGPUSkinCache VRAM (with Body + companion Face dispatched strictly BEFORE Garment, covering
-	 * any UMeshDeformer or FSceneViewExtension with zero manual CVar toggles). Distinguishes legitimate kinematic burial
-	 * rescue (PreClr < -1 mm -> PostClr <= MaxAllowedRescuePostClearanceMm) from excessive air-gap over-push, measuring
-	 * peak/P95 GPU push offset (mm), shading-normal flip / inversion count, pre-vs-post poke-through counts, and
-	 * pre-vs-post anterior bust-apex gap (mm) + TopOffenders + SummaryJson + 4-panel CPU-vs-GPU diff strip PNG.
-	 * Units: mm (displacement, rescue clearance, bust-apex gap), deg (normal flip), counts.
+	 * live post-deformer GPU FGPUSkinCache VRAM (with Body + companion Face dispatched strictly BEFORE Garment, excluding
+	 * MetaHuman M_Hide / internal Face slots, preserving live SkinCache via SetForceRenderedLOD, and covering any
+	 * UMeshDeformer or FSceneViewExtension with zero manual CVar toggles). Distinguishes legitimate kinematic burial
+	 * rescue (PreClr < -1 mm -> PostClr <= MaxAllowedRescuePostClearanceMm) from excessive air-gap over-push and
+	 * collar/neckline rim bevel over-push (DEFORMER_COLLAR_RIM_OVERPUSH), measuring peak/P95 GPU push offset (mm),
+	 * shading-normal flip / inversion count, pre-vs-post poke-through counts, and pre-vs-post anterior bust-apex gap (mm)
+	 * + TopOffenders + SummaryJson + 4-panel CPU-vs-GPU diff strip PNG.
+	 * Units: mm (displacement, rescue clearance, collar over-push, bust-apex gap), deg (normal flip), counts.
 	 * Failure codes: DEFORMER_ABLATION_INVALID_INPUT, DEFORMER_ABLATION_UNREADABLE_GEOMETRY, DEFORMER_RESIDUAL_POKE_THROUGH,
-	 * DEFORMER_SHADING_NORMAL_INVERSION, DEFORMER_EXCESSIVE_GPU_PUSH_OFFSET, or NONE.
+	 * DEFORMER_SHADING_NORMAL_INVERSION, DEFORMER_EXCESSIVE_GPU_PUSH_OFFSET, DEFORMER_COLLAR_RIM_OVERPUSH, or NONE.
 	 */
 	UFUNCTION(BlueprintCallable, Category = "AgentDataOptics|GarmentFit", meta = (AICallable, AIAccessMode = "Read"))
 	FADOGarmentDeformerAblationReport RunGarmentDeformerAblationOptics(
@@ -1291,7 +1302,8 @@ public:
 		int32 Resolution = 384,
 		float MaxAllowedDeformerPushMm = 25.0f,
 		float MaxAllowedNormalFlipDeg = 75.0f,
-		float MaxAllowedRescuePostClearanceMm = 8.0f);
+		float MaxAllowedRescuePostClearanceMm = 8.0f,
+		float MaxAllowedCollarRimOverPushMm = 10.0f);
 
 	/**
 	 * Steps a live character + garment across N consecutive rendered frames (honoring anim RateScale & configurable
@@ -1335,18 +1347,23 @@ public:
 		float MaxAllowedGlobalP95ForPeakGateMm = 1.875f);
 
 	/**
-	 * Continuously steps a character + garment across an extreme-pose animation trajectory (honoring anim RateScale &
-	 * companion Face sync, zero mid-clip cloth resets), auto-detecting gravity-inverted torso pitch, 90+ deg hip flexion,
-	 * 100+ deg knee floor contact, and stand-up recovery phases directly from skeleton geometry. Separates physically honest
-	 * short-skirt ride-up and downward gravity drape of loose tunics from genuine solver errors: AnimDrive gravity-tenting
-	 * freeze, stiff rear-hem board hover, rigid posterior rear-glute horizontal shelf overhang (EXTREME_POSE_REAR_PELVIS_SHELF_OVERHANG),
-	 * seat/thigh vs upper-torso/axilla vs knee/shin poke-through, groin collider ballooning, floor-pool tunneling, and stand-up snags.
-	 * Units: deg (torso pitch, hip/knee flexion, rear hem drop), mm (gravity tent drop, rear shelf, balloon, floor submergence, snap, residual rise), cm (floor Z, pool spread), Hz (substeps), sec (settle).
+	 * Continuously steps a character + garment across an extreme-pose animation trajectory (starting from a clean t = 0
+	 * pose & cloth reset before warmup, honoring anim RateScale & companion Face sync, zero mid-clip cloth resets),
+	 * auto-detecting gravity-inverted torso pitch, 90+ deg hip flexion, 100+ deg knee floor contact, quadruped hand support,
+	 * and stand-up recovery phases directly from skeleton geometry. Separates physically honest short-skirt ride-up and
+	 * downward gravity drape of loose tunics from genuine solver errors: AnimDrive gravity-tenting freeze, stiff rear-hem
+	 * board hover, rigid posterior rear-glute horizontal shelf overhang (EXTREME_POSE_REAR_PELVIS_SHELF_OVERHANG),
+	 * seat/thigh vs upper-torso/axilla vs knee/shin poke-through (excluding bare feet extending past open hems), groin
+	 * collider ballooning, floor-pool tunneling, floor-pooled hem cloth-on-cloth self-intersection
+	 * (EXTREME_POSE_FLOOR_HEM_SELF_INTERSECTION), quadruped floating palms / thumb kickstands
+	 * (EXTREME_POSE_FLOATING_HANDS_GAP), and stand-up snags.
+	 * Units: deg (torso pitch, hip/knee flexion, rear hem drop), mm (gravity tent drop, rear shelf, balloon, floor submergence, hand gap, thumb drop, snap, residual rise), cm (floor Z, pool spread), Hz (substeps), sec (settle).
 	 * Failure codes: EXTREME_POSE_INVALID_INPUT, EXTREME_POSE_UNREADABLE_GEOMETRY,
 	 * BODICE_GRAVITY_TENTING_FROZEN_BY_ANIMDRIVE, SKIRT_STIFF_BOARD_GRAVITY_DEFY,
 	 * EXTREME_POSE_REAR_PELVIS_SHELF_OVERHANG, EXTREME_POSE_SEAT_OR_THIGH_POKE_THROUGH,
 	 * EXTREME_POSE_UPPER_TORSO_OR_AXILLA_POKE_THROUGH, EXTREME_POSE_PELVIS_COLLIDER_BALLOON,
-	 * GARMENT_FLOOR_POOL_TUNNELING, EXTREME_POSE_KNEE_OR_SHIN_TUNNELING,
+	 * GARMENT_FLOOR_POOL_TUNNELING, EXTREME_POSE_FLOOR_HEM_SELF_INTERSECTION,
+	 * EXTREME_POSE_FLOATING_HANDS_GAP, EXTREME_POSE_KNEE_OR_SHIN_TUNNELING,
 	 * GARMENT_STANDUP_HEM_SNAG_EXPLOSION, EXTREME_POSE_DISABLED, or NONE.
 	 */
 	UFUNCTION(BlueprintCallable, Category = "AgentDataOptics|ExtremePose", meta = (AICallable, AIAccessMode = "Read"))
@@ -1371,7 +1388,10 @@ public:
 		bool bRestoreStateOnExit = true,
 		const FString& OptionalDiagnosticStripPngPath = TEXT(""),
 		int32 StripResolution = 384,
-		float MaxAllowedPosteriorPelvisShelfMm = 55.0f);
+		float MaxAllowedPosteriorPelvisShelfMm = 55.0f,
+		float MaxAllowedQuadrupedHandFloorGapMm = 20.0f,
+		float MaxAllowedQuadrupedThumbBelowPalmMm = 12.0f,
+		int32 MaxAllowedFloorHemSelfIntersectionCount = 6);
 
 	/**
 	 * Optional Bridge to GameAssetPipeline Tier-2 Learned Optics (scripts/data_optics.py character).

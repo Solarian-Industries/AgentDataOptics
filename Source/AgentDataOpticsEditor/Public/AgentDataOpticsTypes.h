@@ -665,6 +665,14 @@ struct AGENTDATAOPTICSEDITOR_API FADOGarmentFitReport
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
 	bool bDetectedSkirtLampshade = false;
 
+	/** True when torso pitches >= 45 deg downward (e.g. All-Fours / deep bow); standing chest-hover gates defer to ExtremePoseOptics on loose styles. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	bool bDetectedGravityInvertedPose = false;
+
+	/** Measured torso pitch angle from vertical upright (deg; 0 = standing upright, 90 = horizontal tabletop). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	float DetectedTorsoPitchFromUpDeg = 0.0f;
+
 	/** Failure codes: INVALID_INPUT, GARMENT_NO_EVALUATED_GEOMETRY, GARMENT_FLOATING_AND_POKE_THROUGH, COLLAR_RING_HOVER, GARMENT_FLOATING_SHOULDERS, GARMENT_FLOATING_SUPPORT_ZONE, GARMENT_BODY_POKE_THROUGH, GARMENT_TRIANGLE_CHORD_POKE_THROUGH, GARMENT_BUST_APEX_AIR_BUFFER, GARMENT_BUST_AIR_BUBBLE_HALO, GARMENT_UPPER_BUST_TABLETOP_SHELF, GARMENT_UNDERBUST_FOLDED_FLAP, GARMENT_WAIST_POUCH_FOLD_LIP, GARMENT_HIP_SADDLEBAG_FLOAT, GARMENT_FLAT_MORPH_PHANTOM_CUP_TENTPOLE, GARMENT_SKIRT_LAMPSHADE_BALLOON, or PASS. */
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
 	FString FailureCode;
@@ -948,7 +956,7 @@ struct AGENTDATAOPTICSEDITOR_API FADOGroomValidationReport
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
 	bool bPassed = false;
 
-	/** Failure codes: GROOM_PLUGIN_NOT_ENABLED, GROOM_INVALID_COMPONENT, GROOM_GLOBAL_INTERP_ZERO_RBF_RDG_CRASH_HAZARD, GROOM_CROSS_MESH_BINDING_REFPOSE_OFFSET, GROOM_STRANDS_LOD_EXCEEDS_COOKED_CLUSTER_MAXLOD, GROOM_BOUND_ZERO_VISIBLE_PIXELS, GROOM_DISTANCE_LOD_BALD_COLLAPSE, GROOM_HEADGEAR_CARD_LOD_POKE_DESYNC, GROOM_SCALP_ROOT_DETACHMENT, GROOM_INTERIOR_SKULL_OR_EAR_PENETRATION, GROOM_HEADGEAR_STRAP_INTERPENETRATION, HEADGEAR_FLOATING_OR_MISSCALED, HEADGEAR_OCCLUDES_EYES, HEADGEAR_CRANIUM_OR_EAR_CLIP, GROOM_RIM_SHELF_KINK, GROOM_UPDO_MULLET_DIRECTION_INVERSION, WORLD_GRID_FALLBACK_MATERIAL, GROOM_EXPLODED_STRANDS, GROOM_HEADGEAR_POKE_THROUGH. */
+	/** Failure codes: GROOM_PLUGIN_NOT_ENABLED, GROOM_INVALID_COMPONENT, GROOM_GLOBAL_INTERP_ZERO_RBF_RDG_CRASH_HAZARD, GROOM_CROSS_MESH_BINDING_REFPOSE_OFFSET, GROOM_STRANDS_LOD_EXCEEDS_COOKED_CLUSTER_MAXLOD, GROOM_BOUND_ZERO_VISIBLE_PIXELS, GROOM_DISTANCE_LOD_BALD_COLLAPSE, GROOM_HAIR_SPECULAR_BLOWOUT, GROOM_HEADGEAR_CARD_LOD_POKE_DESYNC, GROOM_SCALP_ROOT_DETACHMENT, GROOM_INTERIOR_SKULL_OR_EAR_PENETRATION, GROOM_HEADGEAR_STRAP_INTERPENETRATION, HEADGEAR_FLOATING_OR_MISSCALED, HEADGEAR_OCCLUDES_EYES, HEADGEAR_CRANIUM_OR_EAR_CLIP, GROOM_RIM_SHELF_KINK, GROOM_UPDO_MULLET_DIRECTION_INVERSION, WORLD_GRID_FALLBACK_MATERIAL, GROOM_EXPLODED_STRANDS, GROOM_HEADGEAR_POKE_THROUGH. */
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
 	TArray<FString> FailureCodes;
 
@@ -1031,6 +1039,14 @@ struct AGENTDATAOPTICSEDITOR_API FADOGroomValidationReport
 	/** 3.2x wide-shot differential hair pixel count catching distance LOD baldness collapse (GROOM_DISTANCE_LOD_BALD_COLLAPSE). */
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
 	int32 WideShotHairPixelCount = 0;
+
+	/** Fraction (0..1) of foreground hair-owned pixels exceeding exposure-invariant specular blowout floor max(3.0 linear, 10x median lit head radiance; > 0.15 trips GROOM_HAIR_SPECULAR_BLOWOUT). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	float BlownSpecularHairPixelFraction = 0.0f;
+
+	/** Peak pre-tonemap linear HDR luminance observed on visible differential hair pixels. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	float PeakHairLinearLuminance = 0.0f;
 
 	/** Top groom strand/headgear/skull defect offenders sorted by severity. */
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
@@ -5656,7 +5672,7 @@ struct AGENTDATAOPTICSEDITOR_API FADOGarmentDeformerAblationReport
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|GarmentFit")
 	bool bPassed = false;
 
-	/** Failure code (DEFORMER_ABLATION_INVALID_INPUT, DEFORMER_ABLATION_UNREADABLE_GEOMETRY, DEFORMER_RESIDUAL_POKE_THROUGH, DEFORMER_SHADING_NORMAL_INVERSION, DEFORMER_EXCESSIVE_GPU_PUSH_OFFSET, or NONE). */
+	/** Failure code (DEFORMER_ABLATION_INVALID_INPUT, DEFORMER_ABLATION_UNREADABLE_GEOMETRY, DEFORMER_RESIDUAL_POKE_THROUGH, DEFORMER_SHADING_NORMAL_INVERSION, DEFORMER_EXCESSIVE_GPU_PUSH_OFFSET, DEFORMER_COLLAR_RIM_OVERPUSH, or NONE). */
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|GarmentFit")
 	FString FailureCode = TEXT("NONE");
 
@@ -5689,6 +5705,14 @@ struct AGENTDATAOPTICSEDITOR_API FADOGarmentDeformerAblationReport
 	/** Count of already-exterior vertices pushed excessively further into air (> MaxAllowedDeformerPushMm). */
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|GarmentFit")
 	int32 AirGapOverPushVertexCount = 0;
+
+	/** Peak non-burial-rescue GPU deformer push (mm) on collar/neckline rim and its 1-ring bevel (> MaxAllowedCollarRimOverPushMm trips DEFORMER_COLLAR_RIM_OVERPUSH). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|GarmentFit")
+	float MaxCollarRimOverPushMm = 0.0f;
+
+	/** Count of collar/neckline rim & 1-ring bevel vertices pushed beyond MaxAllowedCollarRimOverPushMm. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|GarmentFit")
+	int32 CollarRimOverPushVertexCount = 0;
 
 	/** Median anterior bust-apex clearance (mm) BEFORE vs AFTER GPU deformer. */
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|GarmentFit")
@@ -6029,6 +6053,22 @@ struct AGENTDATAOPTICSEDITOR_API FADOExtremePoseCheckpointSample
 	/** Peak single-step hem vertex snap jump (mm) since the previous checkpoint during stand-up recovery. */
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
 	float HemTransitionSnapMm = 0.0f;
+
+	/** True when both hands are lowered into floor-support quadruped stance (distinguishing All-Fours from raised-hand KneelPrayer). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
+	bool bQuadrupedHandsLowered = false;
+
+	/** Worst left/right lowest palm-to-floor vertical gap (mm) during quadruped hand support. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
+	float QuadrupedHandFloorGapMm = 0.0f;
+
+	/** Worst left/right thumb-below-palm vertical drop (mm) during quadruped hand support (catches downward thumb kickstands). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
+	float QuadrupedThumbBelowPalmMm = 0.0f;
+
+	/** Number of floor-pooled bottom-hem border edges piercing non-adjacent upper-skirt triangles at this checkpoint. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
+	int32 FloorHemSelfIntersectionCount = 0;
 };
 
 USTRUCT(BlueprintType)
@@ -6060,7 +6100,7 @@ struct AGENTDATAOPTICSEDITOR_API FADOExtremePoseOpticsReport
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
 	FString AppliedGarmentStyle = TEXT("tunic");
 
-	/** Primary failure code (EXTREME_POSE_INVALID_INPUT, EXTREME_POSE_UNREADABLE_GEOMETRY, BODICE_GRAVITY_TENTING_FROZEN_BY_ANIMDRIVE, SKIRT_STIFF_BOARD_GRAVITY_DEFY, EXTREME_POSE_REAR_PELVIS_SHELF_OVERHANG, EXTREME_POSE_SEAT_OR_THIGH_POKE_THROUGH, EXTREME_POSE_UPPER_TORSO_OR_AXILLA_POKE_THROUGH, EXTREME_POSE_PELVIS_COLLIDER_BALLOON, GARMENT_FLOOR_POOL_TUNNELING, EXTREME_POSE_KNEE_OR_SHIN_TUNNELING, GARMENT_STANDUP_HEM_SNAG_EXPLOSION, EXTREME_POSE_DISABLED, or NONE). */
+	/** Primary failure code (EXTREME_POSE_INVALID_INPUT, EXTREME_POSE_UNREADABLE_GEOMETRY, BODICE_GRAVITY_TENTING_FROZEN_BY_ANIMDRIVE, SKIRT_STIFF_BOARD_GRAVITY_DEFY, EXTREME_POSE_REAR_PELVIS_SHELF_OVERHANG, EXTREME_POSE_SEAT_OR_THIGH_POKE_THROUGH, EXTREME_POSE_UPPER_TORSO_OR_AXILLA_POKE_THROUGH, EXTREME_POSE_PELVIS_COLLIDER_BALLOON, GARMENT_FLOOR_POOL_TUNNELING, EXTREME_POSE_FLOOR_HEM_SELF_INTERSECTION, EXTREME_POSE_FLOATING_HANDS_GAP, EXTREME_POSE_KNEE_OR_SHIN_TUNNELING, GARMENT_STANDUP_HEM_SNAG_EXPLOSION, EXTREME_POSE_DISABLED, or NONE). */
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
 	FString FailureCode = TEXT("NONE");
 
@@ -6096,6 +6136,10 @@ struct AGENTDATAOPTICSEDITOR_API FADOExtremePoseOpticsReport
 
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
 	bool bReachedFloorContactKneelPhase = false;
+
+	/** True when quadruped All-Fours floor hand support was reached (hands lowered near floor while torso pitched >= 55 deg downward). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
+	bool bReachedQuadrupedHandSupportPhase = false;
 
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
 	bool bReachedStandUpRecoveryPhase = false;
@@ -6138,6 +6182,18 @@ struct AGENTDATAOPTICSEDITOR_API FADOExtremePoseOpticsReport
 
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
 	float PostStandUpResidualHemRiseMm = 0.0f;
+
+	/** Peak quadruped palm-to-floor hovering gap (mm; > MaxAllowedQuadrupedHandFloorGapMm trips EXTREME_POSE_FLOATING_HANDS_GAP). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
+	float PeakQuadrupedHandFloorGapMm = 0.0f;
+
+	/** Peak downward thumb protrusion below palm plane during quadruped support (mm; > MaxAllowedQuadrupedThumbBelowPalmMm trips EXTREME_POSE_FLOATING_HANDS_GAP). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
+	float PeakQuadrupedThumbBelowPalmMm = 0.0f;
+
+	/** Peak count of floor-pooled bottom-hem border edges piercing non-adjacent upper-skirt triangles (> MaxAllowedFloorHemSelfIntersectionCount trips EXTREME_POSE_FLOOR_HEM_SELF_INTERSECTION). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
+	int32 PeakFloorHemSelfIntersectionCount = 0;
 
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
 	TArray<FADOExtremePoseCheckpointSample> Checkpoints;
@@ -6182,7 +6238,7 @@ struct AGENTDATAOPTICSEDITOR_API FADOGroomGravityDrapeReport
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Groom")
 	FString AnimationName;
 
-	/** Primary failure code (GROOM_PLUGIN_NOT_ENABLED, GROOM_INVALID_COMPONENT, GROOM_GRAVITY_INVALID_INPUT, GROOM_GRAVITY_NO_VALID_STRANDS, GROOM_GRAVITY_FROZEN_RIGID_LACQUER, GROOM_DYNAMIC_HEAD_OR_BODY_PENETRATION, GROOM_STANDUP_RECOVERY_ENTANGLEMENT, GROOM_EXPLODED_STRANDS, GROOM_SCALP_ROOT_DETACHMENT, or NONE). */
+	/** Primary failure code (GROOM_PLUGIN_NOT_ENABLED, GROOM_INVALID_COMPONENT, GROOM_GRAVITY_INVALID_INPUT, GROOM_GRAVITY_NO_HEAD_PITCH, GROOM_GRAVITY_NO_VALID_STRANDS, GROOM_GRAVITY_FROZEN_RIGID_LACQUER, GROOM_DYNAMIC_HEAD_OR_BODY_PENETRATION, GROOM_STANDUP_RECOVERY_ENTANGLEMENT, GROOM_EXPLODED_STRANDS, GROOM_SCALP_ROOT_DETACHMENT, or NONE). */
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Groom")
 	FString FailureCode = TEXT("NONE");
 
@@ -6377,7 +6433,15 @@ struct AGENTDATAOPTICSEDITOR_API FADOComponentPerfDeltaReport
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
 	float ClothSimOnlyDeltaGpuMs = 0.0f;
 
-	/** Dominant cost bucket: MeshDeformer, ChaosClothCpu, ShaderOrGeometry, GameThreadHelper, or Negligible. */
+	/** Total added GPU self-time (ms) from FSceneViewExtension / SkinCache / ClothSkinContact / Deformer passes (separates GPU post-cloth compute from ChaosClothCpu GameThread cost). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
+	float AddedSceneExtensionOrSkinCacheGpuMs = 0.0f;
+
+	/** Number of untruncated ProfileGPU frames median-aggregated per visibility state. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
+	int32 ProfileGpuSampleCount = 0;
+
+	/** Dominant cost bucket: MeshDeformer, ClothGpuOrPostDeformer, ChaosClothCpu, ShaderOrGeometry, GameThreadHelper, or Negligible. */
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
 	FString PrimaryCostBucket = TEXT("Negligible");
 

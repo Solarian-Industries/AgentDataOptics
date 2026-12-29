@@ -1240,6 +1240,42 @@ namespace ADO_NS
 				{
 					Report.bReadDifferentialHairPass = true;
 					const float MaxHairFgDepth = Dist * 3.0f;
+
+					// Compute median lit foreground radiance in WithoutHairAov so specular blowout detection is
+					// exposure-invariant across both dim negative-EV studio scenes and 50,000-lux unexposed SunSky maps
+					// (UE 5.9 SCS_SceneColorSceneDepth forces PreExposure=1.0 without AutoExposure / EV100).
+					TArray<float> FgRefLumas;
+					FgRefLumas.Reserve(ExpectedTotalPx / 4);
+					for (int32 i = 0; i < ExpectedTotalPx; ++i)
+					{
+						const float DB = WithoutHairAov.DepthPixels[i].R;
+						if (FMath::IsFinite(DB) && DB > 0.5f && DB < MaxHairFgDepth)
+						{
+							const FLinearColor& B = WithoutHairAov.HdrColorPixels[i];
+							if (FMath::IsFinite(B.R) && FMath::IsFinite(B.G) && FMath::IsFinite(B.B))
+							{
+								const float LumaB = 0.2126f * FMath::Max(B.R, 0.0f) + 0.7152f * FMath::Max(B.G, 0.0f) + 0.0722f * FMath::Max(B.B, 0.0f);
+								if (LumaB > 0.01f)
+								{
+									FgRefLumas.Add(LumaB);
+								}
+							}
+						}
+					}
+					float MedianFgLuma = 0.0f;
+					if (FgRefLumas.Num() >= 16)
+					{
+						FgRefLumas.Sort();
+						MedianFgLuma = FgRefLumas[FgRefLumas.Num() / 2];
+					}
+					// Continuous exposure-invariant floor (never discontinuous at low dark-helmet MedianFgLuma, and
+					// scales smoothly on 50,000-lux unexposed SunSky maps: max(3.0 linear, 10x median lit foreground)).
+					const float SpecularLumaThreshold = FMath::Max(3.0f, MedianFgLuma * 10.0f);
+					const float SpecularMaxChThreshold = SpecularLumaThreshold * 1.25f;
+
+					int32 HairOwnedPixelCount = 0;
+					int32 BlownSpecularHairPx = 0;
+					float PeakHairLuma = 0.0f;
 					for (int32 i = 0; i < ExpectedTotalPx; ++i)
 					{
 						const FLinearColor& A = WithHairAov.HdrColorPixels[i];
@@ -1248,13 +1284,40 @@ namespace ADO_NS
 						const float DA = WithHairAov.DepthPixels[i].R;
 						const float DB = WithoutHairAov.DepthPixels[i].R;
 						const float DepthDiff = FMath::Abs(DA - DB);
-						const bool bHairHitOverEmptyBg =
-							(FMath::IsFinite(DA) && DA > 0.5f && DA < MaxHairFgDepth) &&
-							(!FMath::IsFinite(DB) || DB >= MaxHairFgDepth);
+						const bool bHairFgDepth = (FMath::IsFinite(DA) && DA > 0.5f && DA < MaxHairFgDepth);
+						const bool bHairHitOverEmptyBg = bHairFgDepth && (!FMath::IsFinite(DB) || DB >= MaxHairFgDepth);
 						if (ColorDiff > 0.015f || bHairHitOverEmptyBg || (FMath::IsFinite(DepthDiff) && DepthDiff > 0.05f && DepthDiff < 500.0f))
 						{
 							++Report.DifferentialHairPixelCount;
+							if (FMath::IsFinite(A.R) && FMath::IsFinite(A.G) && FMath::IsFinite(A.B))
+							{
+								const float MaxCh = FMath::Max3(A.R, A.G, A.B);
+								const float LumaA = 0.2126f * FMath::Max(A.R, 0.0f) + 0.7152f * FMath::Max(A.G, 0.0f) + 0.0722f * FMath::Max(A.B, 0.0f);
+								const float LumaB = (FMath::IsFinite(B.R) && FMath::IsFinite(B.G) && FMath::IsFinite(B.B))
+									? (0.2126f * FMath::Max(B.R, 0.0f) + 0.7152f * FMath::Max(B.G, 0.0f) + 0.0722f * FMath::Max(B.B, 0.0f))
+									: 0.0f;
+								// Exclude hair-shadowed skin pixels, sky-dome far-plane depth mismatches, and already-bright background pixels.
+								const bool bHairInFront = bHairFgDepth && FMath::IsFinite(DB) && DA < DB - 0.05f;
+								const bool bHairBrightened = bHairFgDepth && (LumaA > LumaB + FMath::Max3(0.10f, MedianFgLuma * 0.35f, LumaB * 0.5f));
+								if (bHairHitOverEmptyBg || bHairInFront || bHairBrightened)
+								{
+									++HairOwnedPixelCount;
+									PeakHairLuma = FMath::Max(PeakHairLuma, LumaA);
+									if (MaxCh >= SpecularMaxChThreshold && LumaA >= SpecularLumaThreshold)
+									{
+										++BlownSpecularHairPx;
+									}
+								}
+							}
 						}
+					}
+					Report.PeakHairLinearLuminance = PeakHairLuma;
+					Report.BlownSpecularHairPixelFraction = (HairOwnedPixelCount > 0)
+						? (static_cast<float>(BlownSpecularHairPx) / static_cast<float>(HairOwnedPixelCount))
+						: 0.0f;
+					if (HairOwnedPixelCount >= 64 && Report.BlownSpecularHairPixelFraction > 0.15f)
+					{
+						Report.FailureCodes.AddUnique(TEXT("GROOM_HAIR_SPECULAR_BLOWOUT"));
 					}
 				}
 
@@ -4065,6 +4128,17 @@ namespace ADO_NS
 				Off.Detail = FString::Printf(TEXT("Source-to-target RefPose head offset=%.1f mm."), Report.CrossMeshBindingRefPoseOffsetMm);
 				Report.TopOffenders.Add(MoveTemp(Off));
 			}
+			if (Report.FailureCodes.Contains(TEXT("GROOM_HAIR_SPECULAR_BLOWOUT")))
+			{
+				FOpticsVertexOffender Off;
+				Off.IssueType = TEXT("GROOM_HAIR_SPECULAR_BLOWOUT");
+				Off.RegionName = TEXT("HairShading");
+				Off.LocationCm = Report.GpuStrandsWorldBounds.IsValid ? Report.GpuStrandsWorldBounds.GetCenter() : GroomComponent->GetComponentLocation();
+				Off.SeverityMm = Report.BlownSpecularHairPixelFraction * 100.0f;
+				Off.SecondaryMetricMm = Report.PeakHairLinearLuminance;
+				Off.Detail = FString::Printf(TEXT("%.1f%% of hair pixels clipped white (PeakLinearLuma=%.2f)."), Report.BlownSpecularHairPixelFraction * 100.0f, Report.PeakHairLinearLuminance);
+				Report.TopOffenders.Add(MoveTemp(Off));
+			}
 			FinalizeTopOpticsOffenders(Report.TopOffenders, 16);
 			{
 				const FString PrimaryCode = (Report.FailureCodes.Num() > 0) ? Report.FailureCodes[0] : TEXT("NONE");
@@ -4076,6 +4150,8 @@ namespace ADO_NS
 					FOpticsJsonMetric::Number(TEXT("maxStrandStepLengthCm"), Report.MaxStrandStepLengthCm),
 					FOpticsJsonMetric::Number(TEXT("explodedStrandSegments"), Report.ExplodedStrandSegmentCount),
 					FOpticsJsonMetric::Number(TEXT("differentialHairPixels"), Report.DifferentialHairPixelCount),
+					FOpticsJsonMetric::Number(TEXT("blownSpecularHairPixelFraction"), Report.BlownSpecularHairPixelFraction),
+					FOpticsJsonMetric::Number(TEXT("peakHairLinearLuminance"), Report.PeakHairLinearLuminance),
 					FOpticsJsonMetric::Number(TEXT("headgearPokePoints"), Report.HeadgearExteriorPokeThroughPointCount),
 					FOpticsJsonMetric::Number(TEXT("maxHeadgearPokeMm"), Report.MaxHeadgearPokeThroughMm),
 					FOpticsJsonMetric::Number(TEXT("interiorSkullPenetratingPoints"), Report.InteriorSkullPenetratingPointCount),
@@ -4095,7 +4171,7 @@ namespace ADO_NS
 			}
 
 			Report.SummaryLog = FString::Printf(
-				TEXT("[AgentDataOptics — Groom] %s (%s) | Groups=%d Pts=%d VRAM=%s MatValid=%s | MaxStep=%.2fcm Exploded=%d | DiffHairPx=%d WidePx=%d | HelmetPoke=%d (%.2fmm) StrapPoke=%d Kink=%d SkullClip=%d (%.2fmm) SrcOff=%.1fmm%s"),
+				TEXT("[AgentDataOptics — Groom] %s (%s) | Groups=%d Pts=%d VRAM=%s MatValid=%s | MaxStep=%.2fcm Exploded=%d | DiffHairPx=%d WidePx=%d SpecBlow=%.1f%%(PkLuma=%.1f) | HelmetPoke=%d (%.2fmm) StrapPoke=%d Kink=%d SkullClip=%d (%.2fmm) SrcOff=%.1fmm%s"),
 				*GroomComponent->GetName(),
 				Report.bPassed ? TEXT("PASS") : TEXT("FAIL"),
 				Report.EvaluatedGroupCount,
@@ -4106,6 +4182,8 @@ namespace ADO_NS
 				Report.ExplodedStrandSegmentCount,
 				Report.DifferentialHairPixelCount,
 				Report.WideShotHairPixelCount,
+				Report.BlownSpecularHairPixelFraction * 100.0f,
+				Report.PeakHairLinearLuminance,
 				Report.HeadgearExteriorPokeThroughPointCount,
 				Report.MaxHeadgearPokeThroughMm,
 				Report.HeadgearStrapPenetratingPointCount,
@@ -5609,6 +5687,10 @@ namespace ADO_NS
 			{
 				return FailWith(TEXT("GROOM_GRAVITY_INVALID_INPUT"), TEXT("BodyOrHeadMeshComponent must be a live registered USkinnedMeshComponent."));
 			}
+			if (OptionalAnimationAsset == nullptr && !Config.bAllowStaticLivePose && Config.MinHeadPitchForGravityCheckDeg > 0.0f)
+			{
+				return FailWith(TEXT("GROOM_GRAVITY_NO_HEAD_PITCH"), TEXT("OptionalAnimationAsset is null (e.g. unresolved asset path) and bAllowStaticLivePose is false; provide a bowing/all-fours UAnimSequenceBase or set bAllowStaticLivePose=true."));
+			}
 			if (OptionalAnimationAsset != nullptr &&
 				(!IsValid(OptionalAnimationAsset) || OptionalAnimationAsset->IsA<UAnimMontage>() ||
 				 OptionalAnimationAsset->IsValidAdditive() || OptionalAnimationAsset->GetPlayLength() <= 0.01f))
@@ -5996,7 +6078,14 @@ namespace ADO_NS
 				}
 				else
 				{
-					StepPoseAndGroom(0.0f, 1.0f / SafeHz);
+					// Settle upright Niagara hair under world gravity BEFORE recording cp=0 baseline tips so Frame-0
+					// rest-pose gravity drop does not falsely inflate GravityTipShiftMm before head bowing begins!
+					const float WarmSec = bHasAnim ? FMath::Clamp(Config.UprightSettleWarmupSec, 0.0f, 2.0f) : 0.0f;
+					const int32 WarmSteps = FMath::Max(1, FMath::RoundToInt32(WarmSec * SafeHz));
+					for (int32 ws = 0; ws < WarmSteps; ++ws)
+					{
+						StepPoseAndGroom(0.0f, 1.0f / SafeHz);
+					}
 				}
 
 				if (!WeakGroom.IsValid() || !WeakBodySkinned.IsValid()) break;
@@ -6122,11 +6211,17 @@ namespace ADO_NS
 				TArray<FVector> CloudPts, CloudNorms;
 				constexpr double SurfCellCm = 3.5;
 				const double MaxCollisionDistSq = 48.0 * 48.0; // covers full head, face, neck, and upper shoulders/chest
-				auto AccumSurfaceMesh = [&](const FActualGpuMeshReadbackData& MeshData)
+				auto AccumSurfaceMesh = [&](const FActualGpuMeshReadbackData& MeshData, const UPrimitiveComponent* SourceComp, bool bIsFaceOrHead)
 				{
+					TBitArray<> ExcludedHiddenMask;
+					const bool bHasExcludedHidden = MeshData.bVerticesInRenderOrder && IsValid(SourceComp) &&
+						BuildExcludedHiddenMaterialVertexMask(SourceComp, MeshData.ActiveLOD, ExcludedHiddenMask, bIsFaceOrHead) &&
+						(ExcludedHiddenMask.Num() == MeshData.WorldPositions.Num());
+					if (!bHasExcludedHidden) ExcludedHiddenMask.Empty();
 					for (int32 vi = 0; vi < MeshData.WorldPositions.Num(); ++vi)
 					{
 						if (MeshData.ValidSectionVertexMask.IsValidIndex(vi) && !MeshData.ValidSectionVertexMask[vi]) continue;
+						if (bHasExcludedHidden && ExcludedHiddenMask.IsValidIndex(vi) && ExcludedHiddenMask[vi]) continue;
 						const FVector& P = MeshData.WorldPositions[vi];
 						if (!FMath::IsFinite(P.X) || !FMath::IsFinite(P.Y) || !FMath::IsFinite(P.Z)) continue;
 						if (FVector::DistSquared(P, HeadCenterW) > MaxCollisionDistSq) continue;
@@ -6145,6 +6240,13 @@ namespace ADO_NS
 						if (MeshData.ValidSectionVertexMask.IsValidIndex(I0) && !MeshData.ValidSectionVertexMask[I0]) continue;
 						if (MeshData.ValidSectionVertexMask.IsValidIndex(I1) && !MeshData.ValidSectionVertexMask[I1]) continue;
 						if (MeshData.ValidSectionVertexMask.IsValidIndex(I2) && !MeshData.ValidSectionVertexMask[I2]) continue;
+						if (bHasExcludedHidden &&
+							((ExcludedHiddenMask.IsValidIndex(I0) && ExcludedHiddenMask[I0]) ||
+							 (ExcludedHiddenMask.IsValidIndex(I1) && ExcludedHiddenMask[I1]) ||
+							 (ExcludedHiddenMask.IsValidIndex(I2) && ExcludedHiddenMask[I2])))
+						{
+							continue;
+						}
 						const FVector& P0 = MeshData.WorldPositions[I0];
 						const FVector& P1 = MeshData.WorldPositions[I1];
 						const FVector& P2 = MeshData.WorldPositions[I2];
@@ -6171,9 +6273,9 @@ namespace ADO_NS
 									SurfTriGrid.FindOrAdd(FIntVector(cx, cy, cz)).Add(TIdx);
 					}
 				};
-				AccumSurfaceMesh(HeadGeo);
-				if (bHasSeparateBody) AccumSurfaceMesh(BodyGeo);
-				if (bHasSeparateDriverBody) AccumSurfaceMesh(DriverGeo);
+				AccumSurfaceMesh(HeadGeo, CurHeadOwner, /*bIsFaceOrHead=*/true);
+				if (bHasSeparateBody) AccumSurfaceMesh(BodyGeo, WeakBodySkinned.Get(), /*bIsFaceOrHead=*/false);
+				if (bHasSeparateDriverBody) AccumSurfaceMesh(DriverGeo, WeakDriver.Get(), /*bIsFaceOrHead=*/false);
 
 				FNormalGatedPointCloud SurfCloud;
 				const bool bHasRealSurfaceMesh = (CloudPts.Num() >= 16 && SurfTris.Num() >= 8);
@@ -6492,6 +6594,7 @@ namespace ADO_NS
 				DrawRectOutline(Canvas, W, H, GX0, GY0, GX1, GY1, FColor(56, 64, 78, 255), 1);
 				if (Checkpoints.Num() >= 2)
 				{
+					const float TipPlotMaxMm = FMath::Max(40.0f, FinalRep.PeakGravityTipShiftMm * 1.15f);
 					for (int32 i = 0; i + 1 < Checkpoints.Num(); ++i)
 					{
 						const int32 PX0 = GX0 + FMath::RoundToInt((static_cast<float>(i) / (Checkpoints.Num() - 1)) * (GX1 - GX0));
@@ -6499,8 +6602,8 @@ namespace ADO_NS
 						const int32 YP0 = GY1 - FMath::RoundToInt(FMath::Clamp(Checkpoints[i].HeadPitchDownDeg / 100.0f, 0.0f, 1.0f) * (GY1 - GY0));
 						const int32 YP1 = GY1 - FMath::RoundToInt(FMath::Clamp(Checkpoints[i + 1].HeadPitchDownDeg / 100.0f, 0.0f, 1.0f) * (GY1 - GY0));
 						DrawLineSegment(Canvas, W, H, PX0, YP0, PX1, YP1, FColor(255, 215, 75, 255), 2);
-						const int32 YS0 = GY1 - FMath::RoundToInt(FMath::Clamp(Checkpoints[i].GravityTipShiftMm / 40.0f, 0.0f, 1.0f) * (GY1 - GY0));
-						const int32 YS1 = GY1 - FMath::RoundToInt(FMath::Clamp(Checkpoints[i + 1].GravityTipShiftMm / 40.0f, 0.0f, 1.0f) * (GY1 - GY0));
+						const int32 YS0 = GY1 - FMath::RoundToInt(FMath::Clamp(Checkpoints[i].GravityTipShiftMm / TipPlotMaxMm, 0.0f, 1.0f) * (GY1 - GY0));
+						const int32 YS1 = GY1 - FMath::RoundToInt(FMath::Clamp(Checkpoints[i + 1].GravityTipShiftMm / TipPlotMaxMm, 0.0f, 1.0f) * (GY1 - GY0));
 						DrawLineSegment(Canvas, W, H, PX0, YS0, PX1, YS1, FColor(88, 215, 255, 255), 2);
 					}
 				}
