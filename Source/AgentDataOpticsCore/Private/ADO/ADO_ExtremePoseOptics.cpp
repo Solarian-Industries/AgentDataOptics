@@ -1712,7 +1712,7 @@ namespace ADO_NS
 				{
 					if (BodyGeo.ValidSectionVertexMask.IsValidIndex(bv) && !BodyGeo.ValidSectionVertexMask[bv]) continue;
 					if (bUseBodyBoneMask && BodyArmHeadVertMask[bv]) continue;
-					if (bUseBodyFootMask && BodyFootVertMask[bv]) continue; // Exclude bare feet/instep/toes extending past open bottom hem
+					const bool bIsFootVert = bUseBodyFootMask && BodyFootVertMask[bv];
 					if (!BodyGeo.WorldNormals.IsValidIndex(bv)) continue;
 					const FVector& BP = BodyGeo.WorldPositions[bv];
 					const FVector BN = BodyGeo.WorldNormals[bv].GetSafeNormal();
@@ -1720,12 +1720,14 @@ namespace ADO_NS
 					// Audit pelvis/glute/thigh/knee/shin range strictly above hem opening
 					if (BP.Z < FloorZ + 4.0) continue;
 					if (bGotPelvis && FVector::DistSquared(BP, PelvisW) > 95.0 * 95.0) continue;
-					// Skip vertices near open hem boundary (within 3.0 cm of hem ring)
+					// Skip vertices near open hem boundary (3.0 cm for body/shin; 12.0 cm near floor for bare feet
+					// extending out of an open skirt hem, while raised feet piercing interior garment fabric still fail!)
+					const double HemClearRadiusSq = (bIsFootVert && BP.Z <= FloorZ + 16.0) ? (12.0 * 12.0) : (3.0 * 3.0);
 					bool bNearHem = false;
-					for (int32 hi = 0; hi < HemVertIndices.Num(); hi += FMath::Max(1, HemVertIndices.Num() / 48))
+					for (int32 hi = 0; hi < HemVertIndices.Num(); hi += FMath::Max(1, HemVertIndices.Num() / 64))
 					{
 						const int32 hv = HemVertIndices[hi];
-						if (GarmGeo.WorldPositions.IsValidIndex(hv) && FVector::DistSquared(BP, GarmGeo.WorldPositions[hv]) <= 3.0 * 3.0)
+						if (GarmGeo.WorldPositions.IsValidIndex(hv) && FVector::DistSquared(BP, GarmGeo.WorldPositions[hv]) <= HemClearRadiusSq)
 						{
 							bNearHem = true;
 							break;
@@ -1776,8 +1778,9 @@ namespace ADO_NS
 				const double TorsoRefZ = bGotPelvis ? FMath::Min(TorsoMidW.Z, PelvisW.Z) : TorsoMidW.Z;
 				const double MaxLoweredHandZ = FMath::Max(FloorZ + 12.0, FMath::Min(FloorZ + 35.0, TorsoRefZ - 6.0));
 				const bool bBothBelowTorso = (HandLW.Z < TorsoRefZ && HandRW.Z < TorsoRefZ);
-				const bool bAtLeastOneLowered = (HandLW.Z <= MaxLoweredHandZ || HandRW.Z <= MaxLoweredHandZ);
-				if (bPelvisLoweredOrKneeling && bBothBelowTorso && bAtLeastOneLowered)
+				const bool bHandLLowered = (HandLW.Z <= MaxLoweredHandZ);
+				const bool bHandRLowered = (HandRW.Z <= MaxLoweredHandZ);
+				if (bPelvisLoweredOrKneeling && bBothBelowTorso && (bHandLLowered || bHandRLowered))
 				{
 					Samp.bQuadrupedHandsLowered = true;
 					auto EvalOneHand = [&](const TBitArray<>& PalmMask, const TBitArray<>& ThumbMask, const TCHAR* SideTag)
@@ -1846,8 +1849,10 @@ namespace ADO_NS
 							}
 						}
 					};
-					EvalOneHand(BodyPalmVertMaskL, BodyThumbVertMaskL, TEXT("L"));
-					EvalOneHand(BodyPalmVertMaskR, BodyThumbVertMaskR, TEXT("R"));
+					// Only audit hands that have actually entered the lowered quadruped support zone so an
+					// actively reaching hand during an asymmetric transition does not false-flag a grounded hand.
+					if (bHandLLowered) EvalOneHand(BodyPalmVertMaskL, BodyThumbVertMaskL, TEXT("L"));
+					if (bHandRLowered) EvalOneHand(BodyPalmVertMaskR, BodyThumbVertMaskR, TEXT("R"));
 				}
 			}
 
