@@ -1323,6 +1323,7 @@ namespace ADO_NS
 			TWeakObjectPtr<USkeletalMeshComponent> WeakExplicitDriver(Config.OptionalAnimationDriverComponent);
 			TWeakObjectPtr<UPhysicsAsset> WeakTempPA(TempAddedPA);
 			TWeakObjectPtr<UWorld> WeakWorld(ClothComp->GetWorld());
+			FScopedCompanionFaceSync CompanionFaceSync(PoseTargetComp, AnimDriver, &IntermediateAnimComps, ClothComp);
 
 			ON_SCOPE_EXIT
 			{
@@ -1388,6 +1389,7 @@ namespace ADO_NS
 						}
 					}
 				}
+				CompanionFaceSync.SyncPoseFromBody(/*bMarkRenderDirty=*/true);
 				if (bScrubClothDirect)
 				{
 					RestoreAnimComp(WeakCloth.Get(), PrevClothMode, PrevClothData, bHadClothSNI, PrevClothAnim.Get(), PrevClothTime, bPrevClothPlaying, bPrevClothLooping, PrevClothRate);
@@ -1503,9 +1505,11 @@ namespace ADO_NS
 			else EnsureAnimInstanceIfBlueprint(WeakCloth.Get());
 
 			const float TargetSampleT = FMath::Max(OptionalAnimationAsset->GetPlayLength(), 0.0f) * 0.5f;
+			const float SafeRateScale = GetSafeAnimRateScale(OptionalAnimationAsset);
+			const float WallSpanSec = FMath::Max(TargetSampleT / SafeRateScale, 1.0f / 60.0f);
 			constexpr float StepDt = 1.0f / 60.0f;
 			const int32 WarmSteps = 15;
-			const int32 WalkSteps = FMath::Clamp(FMath::CeilToInt32(FMath::Max(TargetSampleT, StepDt) / StepDt), 1, 240);
+			const int32 WalkSteps = FMath::Clamp(FMath::CeilToInt32(WallSpanSec / StepDt), 1, 240);
 
 			auto StepOnce = [&](float TSec)
 			{
@@ -1547,9 +1551,13 @@ namespace ADO_NS
 						if (!WeakPoseTarget.IsValid()) return;
 					}
 				}
-				if (USkeletalMeshComponent* HelperOwnerComp = WeakPoseTarget.Get(); IsValid(HelperOwnerComp))
+				if (WeakPoseTarget.IsValid())
 				{
-					TickActorNonSkeletalHelperComponents(HelperOwnerComp->GetOwner(), StepDt);
+					CompanionFaceSync.SyncPoseFromBody(/*bMarkRenderDirty=*/false);
+					if (USkeletalMeshComponent* HelperOwnerComp = WeakPoseTarget.Get(); IsValid(HelperOwnerComp))
+					{
+						TickActorNonSkeletalHelperComponents(HelperOwnerComp->GetOwner(), StepDt);
+					}
 				}
 				USkeletalMeshComponent* PFinal = WeakPoseTarget.Get();
 				USkeletalMeshComponent* C = WeakCloth.Get();
@@ -2476,6 +2484,7 @@ namespace ADO_NS
 				FScopedChaosClothSimInEditorGuard DFSimGuard(LiveDFCloth);
 				TUniquePtr<FScopedSkeletalAuditGuard> DFDrvGuard;
 				TUniquePtr<FScopedSkeletalAuditGuard> DFPoseGuard;
+				FScopedCompanionFaceSync DFCompanionFaceSync;
 				TWeakObjectPtr<USkeletalMeshComponent> WeakDFDrv;
 				EAnimationMode::Type PrevDFMode = EAnimationMode::AnimationBlueprint;
 				FSingleAnimationPlayData PrevDFData;
@@ -2496,6 +2505,7 @@ namespace ADO_NS
 							PT->RefreshBoneTransforms(nullptr);
 							FinalizeBoneTransformsAndRefreshFollowers(PT, /*bMarkRenderDirty=*/true);
 						}
+						DFCompanionFaceSync.SyncPoseFromBody(/*bMarkRenderDirty=*/true);
 						if (USkinnedMeshComponent* C = WeakClothSkinned.Get(); IsValid(C))
 						{
 							ResetClothSimulationAfterPoseRestore(C);
@@ -2528,9 +2538,11 @@ namespace ADO_NS
 						DFDriver->SetAnimation(OptionalAnimationAsset);
 						DFDriver->Stop();
 						const float ClipLen = FMath::Max(OptionalAnimationAsset->GetPlayLength(), 0.05f);
+						const float SafeRateScaleDF = GetSafeAnimRateScale(OptionalAnimationAsset);
 						const float TargetT = ClipLen * 0.5f;
 						const float StepDt = 1.0f / 60.0f;
-						const int32 NumSteps = FMath::Clamp(FMath::RoundToInt32(TargetT / StepDt), 4, 60);
+						const int32 NumSteps = FMath::Clamp(FMath::RoundToInt32((TargetT / SafeRateScaleDF) / StepDt), 4, 60);
+						DFCompanionFaceSync.Attach(DFPoseTarget, DFDriver, nullptr, ClothSkinned);
 						for (int32 s = 1; s <= NumSteps && WeakDFDrv.IsValid() && WeakClothSkinned.IsValid(); ++s)
 						{
 							const float TCur = TargetT * (static_cast<float>(s) / static_cast<float>(NumSteps));
@@ -2548,6 +2560,7 @@ namespace ADO_NS
 								WeakPrePoseTarget->UpdateComponentToWorld();
 								FinalizeBoneTransformsAndRefreshFollowers(WeakPrePoseTarget.Get(), /*bMarkRenderDirty=*/false);
 							}
+							DFCompanionFaceSync.SyncPoseFromBody(/*bMarkRenderDirty=*/false);
 							if (WeakClothSkinned.IsValid())
 							{
 								StepChaosClothComponentSync(WeakClothSkinned.Get(), StepDt);

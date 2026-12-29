@@ -1380,6 +1380,8 @@ namespace ADO_NS
 
 		const int32 NumCheckpoints = FMath::Clamp(Config.CheckpointCount, 4, 24);
 		const float ClipLen = FMath::Max(LocomotionAnimation->GetPlayLength(), 0.02f);
+		const float SafeRateScale = GetSafeAnimRateScale(LocomotionAnimation);
+		const float EffectiveCycleWallSec = ClipLen / SafeRateScale;
 		const bool bPieHitchMode = Config.bEnablePieHitchStressProfile;
 		Report.bUsedPieHitchProfile = bPieHitchMode;
 		const float SafeHz = bPieHitchMode
@@ -1387,7 +1389,7 @@ namespace ADO_NS
 			: FMath::Clamp(Config.SubstepHz, 20.0f, 240.0f);
 		const float SubDt = 1.0f / SafeHz;
 		const float RequestedWalkDur = (Config.TotalWalkDurationSec <= 0.0f)
-			? FMath::Clamp(ClipLen * 3.0f, 4.80f, 16.0f)
+			? FMath::Clamp(EffectiveCycleWallSec * 3.0f, 4.80f, 16.0f)
 			: Config.TotalWalkDurationSec;
 		const float SafeWalkDur = FMath::Clamp(RequestedWalkDur, 0.40f, 30.0f);
 		const float SafeWarmupDur = FMath::Clamp(Config.InitialSettleSec, 0.0f, 2.5f);
@@ -2172,6 +2174,7 @@ namespace ADO_NS
 			TWeakObjectPtr<UPhysicsAsset> WeakTempPA(TempAddedGarmentPA);
 			TWeakObjectPtr<UWorld> WeakWorld(LiveWorld);
 			FScopedChaosClothSimInEditorGuard ChaosClothGarmentGuard(bGarmentIsChaosClothComp ? GarmentSkinned : nullptr);
+			FScopedCompanionFaceSync CompanionFaceSync(BodySkel, AnimDriver, &IntermediateAnimComps, GarmentSkinned);
 
 			ON_SCOPE_EXIT
 			{
@@ -2274,6 +2277,10 @@ namespace ADO_NS
 						ResetClothSimulationAfterPoseRestore(GChaos);
 					}
 				}
+				if (Config.bRestoreStateOnExit)
+				{
+					CompanionFaceSync.SyncPoseFromBody(/*bMarkRenderDirty=*/true);
+				}
 				if (bHasExternalDriver)
 				{
 					if (USkeletalMeshComponent* B = WeakBody.Get(); IsValid(B))
@@ -2365,6 +2372,9 @@ namespace ADO_NS
 				B->UpdateComponentToWorld();
 				FinalizeBoneTransformsAndRefreshFollowers(B, /*bMarkRenderDirty=*/false);
 				if (!WeakBody.IsValid()) return;
+				CompanionFaceSync.SyncPoseFromBody(/*bMarkRenderDirty=*/false);
+				B = WeakBody.Get();
+				if (!IsValid(B)) return;
 				TickActorNonSkeletalHelperComponents(B->GetOwner(), StepDeltaSec);
 				B = WeakBody.Get();
 				if (!IsValid(B) || !B->IsRegistered()) return;
@@ -2617,9 +2627,10 @@ namespace ADO_NS
 					ThisDt = FMath::Max(1.0e-3f, SafeWalkDur - AccumulatedWalkT);
 				}
 				AccumulatedWalkT += ThisDt;
-				const float ClipT = (SafeWalkDur <= ClipLen + 1.0e-3f)
-					? FMath::Min(AccumulatedWalkT, ClipLen)
-					: FMath::Fmod(AccumulatedWalkT, ClipLen);
+				const float AnimCursorSec = AccumulatedWalkT * SafeRateScale;
+				const float ClipT = (SafeWalkDur * SafeRateScale <= ClipLen + 1.0e-3f)
+					? FMath::Min(AnimCursorSec, ClipLen)
+					: FMath::Fmod(AnimCursorSec, ClipLen);
 				StepOneSubstep(ClipT, ThisDt);
 
 				const float TargetCheckpointT = (NextCheckpoint < NumCheckpoints)

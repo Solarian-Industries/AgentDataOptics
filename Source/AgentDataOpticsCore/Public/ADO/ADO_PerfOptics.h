@@ -17,6 +17,7 @@
 
 #if ADO_WITH_PERF_OPTICS
 
+class UPrimitiveComponent;
 class UWorld;
 
 namespace ADO_NS
@@ -43,6 +44,7 @@ namespace ADO_NS
 		float AblatedMedianFrameMs = 0.0f;
 		float DeltaFrameMs = 0.0f;
 		float DeltaGpuMs = 0.0f;
+		float DeltaGameThreadMs = 0.0f;
 		float CostSharePct = 0.0f;
 	};
 
@@ -235,6 +237,98 @@ namespace ADO_NS
 		const FPerfOpticsReport& Baseline,
 		const FPerfOpticsReport& Current,
 		float RegressionThresholdPct = 10.0f);
+
+	struct FComponentPerfDeltaConfig
+	{
+		int32 WarmupFrames = 3;
+		int32 SampleFrames = 10;
+		/** Maximum allowed added median frame time (ms) when TargetComponent is visible vs hidden (default 8.0 ms; <= 0 disables). */
+		float MaxAllowedAddedFrameMs = 8.0f;
+		/** Maximum allowed added median GPU time (ms) when TargetComponent is visible vs hidden (default 6.0 ms; <= 0 disables). */
+		float MaxAllowedAddedGpuMs = 6.0f;
+		/** Maximum allowed added median GameThread time (ms) when TargetComponent is visible vs hidden (default 4.0 ms; <= 0 disables). */
+		float MaxAllowedAddedGameThreadMs = 4.0f;
+		/** Minimum acceptable visible FPS floor (default 30.0 FPS; fails only if target contributed >= 2.0 ms and visible FPS < floor; <= 0 disables). */
+		float MinVisibleFpsFloor = 30.0f;
+		/** When true, also isolates MeshDeformer-only and ChaosCloth-sim-only cost deltas on TargetComponent (default true). */
+		bool bIsolateDeformerAndClothSubBuckets = true;
+		bool bOverrideBackgroundThrottleAndVsync = true;
+		bool bHasExplicitCamera = false;
+		FVector CameraLocation = FVector::ZeroVector;
+		FRotator CameraRotation = FRotator::ZeroRotator;
+		float CameraFovDeg = 60.0f;
+	};
+
+	struct FComponentPerfDeltaReport
+	{
+		bool bPassed = false;
+		bool bUsedHardwareRhi = false;
+		FString ExecutionMode;
+		FString TargetComponentName;
+		FString OwnerActorName;
+		/**
+		 * Primary failure code (or NONE):
+		 * PERF_COMPONENT_INVALID_TARGET,
+		 * PERF_COMPONENT_FRAME_COST_EXCEEDED,
+		 * PERF_COMPONENT_GPU_COST_EXCEEDED,
+		 * PERF_COMPONENT_GAMETHREAD_COST_EXCEEDED,
+		 * PERF_COMPONENT_FPS_FLOOR_BREACHED.
+		 */
+		FString FailureCode = TEXT("NONE");
+		TArray<FString> FailureCodes;
+
+		/** State A: TargetComponent visible + active. */
+		float VisibleMedianFrameMs = 0.0f;
+		float VisibleMedianFps = 0.0f;
+		float VisibleMedianGpuMs = 0.0f;
+		float VisibleMedianGameThreadMs = 0.0f;
+		float VisibleMedianRenderThreadMs = 0.0f;
+		int32 VisibleDrawCalls = 0;
+		int32 VisiblePrimitives = 0;
+
+		/** State B: TargetComponent hidden + cloth suspended. */
+		float HiddenMedianFrameMs = 0.0f;
+		float HiddenMedianFps = 0.0f;
+		float HiddenMedianGpuMs = 0.0f;
+		float HiddenMedianGameThreadMs = 0.0f;
+		float HiddenMedianRenderThreadMs = 0.0f;
+		int32 HiddenDrawCalls = 0;
+		int32 HiddenPrimitives = 0;
+
+		/** Visibility cost deltas (Visible - Hidden; positive = cost added by TargetComponent). */
+		float AddedFrameMs = 0.0f;
+		float AddedGpuMs = 0.0f;
+		float AddedGameThreadMs = 0.0f;
+		float AddedRenderThreadMs = 0.0f;
+		float FpsDropFromHidden = 0.0f;
+		int32 AddedDrawCalls = 0;
+		int32 AddedPrimitives = 0;
+
+		/** Sub-bucket isolation on TargetComponent (MeshDeformer OFF vs Cloth Sim Suspended). */
+		bool bHasMeshDeformer = false;
+		bool bHasActiveClothSim = false;
+		float DeformerOnlyDeltaFrameMs = 0.0f;
+		float DeformerOnlyDeltaGpuMs = 0.0f;
+		float ClothSimOnlyDeltaFrameMs = 0.0f;
+		float ClothSimOnlyDeltaGameThreadMs = 0.0f;
+		float ClothSimOnlyDeltaGpuMs = 0.0f;
+
+		/** Dominant cost bucket: MeshDeformer, ChaosClothCpu, ShaderOrGeometry, GameThreadHelper, or Negligible. */
+		FString PrimaryCostBucket = TEXT("Negligible");
+		/** Top ProfileGPU passes ranked by Visible - Hidden self-time delta (ms). */
+		TArray<FPerfPassDeltaEntry> TopAddedGpuPasses;
+		FString SummaryJson;
+		FString SummaryLog;
+	};
+
+	/**
+	 * Deterministic reversible A/B performance delta gate for a single garment, outfit, or hero component:
+	 * compares Visible+Active vs Hidden+ClothSuspended (plus automatic MeshDeformer-only and ChaosCloth-sim-only
+	 * sub-bucket isolation and ProfileGPU pass diffs), restoring every visibility/deformer/cloth flag cleanly on exit.
+	 */
+	ADO_API FComponentPerfDeltaReport RunComponentVisibilityPerformanceDeltaOptics(
+		UPrimitiveComponent* TargetComponent,
+		const FComponentPerfDeltaConfig& Config = FComponentPerfDeltaConfig());
 }
 
 #endif // ADO_WITH_PERF_OPTICS

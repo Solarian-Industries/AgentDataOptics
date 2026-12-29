@@ -3301,6 +3301,10 @@ struct AGENTDATAOPTICSEDITOR_API FADOPerfSubsystemAblationEntry
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
 	float DeltaGpuMs = 0.0f;
 
+	/** Saved GameThread time (ms): BaselineGameThread - AblatedGameThread (surfaces ChaosCloth CPU sim cost). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
+	float DeltaGameThreadMs = 0.0f;
+
 	/** Share of total baseline frame time saved when disabling this bucket (0..100%). */
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
 	float CostSharePct = 0.0f;
@@ -3356,7 +3360,7 @@ struct AGENTDATAOPTICSEDITOR_API FADOPerfOpticsReport
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
 	FString ExecutionMode;
 
-	/** Primary failure code (or NONE): PERF_INVALID_WORLD, PERF_GPU_FRAME_BUDGET_EXCEEDED, PERF_GAME_THREAD_BOUND, PERF_RENDER_THREAD_BOUND, PERF_FRAME_HITCH_SPIKE, PERF_SINGLE_PASS_DOMINANCE, PERF_OFFSCREEN_ACTOR_COST_LEAK, PERF_TEXTURE_STREAMING_OVER_BUDGET, PERF_SHADER_COMPLEXITY_HOTSPOT, PERF_QUAD_OVERDRAW_HOTSPOT, PERF_PSO_COMPILES_PENDING. */
+	/** Primary failure code (or NONE): PERF_INVALID_WORLD, PERF_GPU_FRAME_BUDGET_EXCEEDED, PERF_GAME_THREAD_BOUND, PERF_RENDER_THREAD_BOUND, PERF_FRAME_HITCH_SPIKE, PERF_SINGLE_PASS_DOMINANCE, PERF_OFFSCREEN_ACTOR_COST_LEAK, PERF_HIDDEN_COMPONENT_SIMULATION_LEAK, PERF_UNFRUSTUM_CULLED_COMPUTE_DISPATCH, PERF_TEXTURE_STREAMING_OVER_BUDGET, PERF_SHADER_COMPLEXITY_HOTSPOT, PERF_QUAD_OVERDRAW_HOTSPOT, PERF_PSO_COMPILES_PENDING. */
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
 	FString FailureCode;
 
@@ -5746,7 +5750,7 @@ struct AGENTDATAOPTICSEDITOR_API FADOClothTemporalJitterReport
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothJitter")
 	FString AnimationName;
 
-	/** Primary failure code (JITTER_INVALID_INPUT, JITTER_UNREADABLE_GEOMETRY, CLOTH_GPU_DEFORMER_TEMPORAL_JITTER, CLOTH_CPU_SOLVER_TEMPORAL_JITTER, CLOTH_UNATTRIBUTED_TEMPORAL_JITTER, CLOTH_CONVERSATION_DISTANCE_BUST_JITTER, CLOTH_SHADING_NORMAL_FLICKER_JITTER, CLOTH_JITTER_DISABLED, or NONE). */
+	/** Primary failure code (JITTER_INVALID_INPUT, JITTER_UNREADABLE_GEOMETRY, CLOTH_GPU_DEFORMER_TEMPORAL_JITTER, CLOTH_CPU_SOLVER_TEMPORAL_JITTER, CLOTH_BODY_TISSUE_DRIVEN_JITTER, CLOTH_UNATTRIBUTED_TEMPORAL_JITTER, CLOTH_CONVERSATION_DISTANCE_BUST_JITTER, CLOTH_SHADING_NORMAL_FLICKER_JITTER, CLOTH_JITTER_DISABLED, or NONE). */
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothJitter")
 	FString FailureCode = TEXT("NONE");
 
@@ -5762,7 +5766,11 @@ struct AGENTDATAOPTICSEDITOR_API FADOClothTemporalJitterReport
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothJitter")
 	int32 BustRoiVertexCount = 0;
 
-	/** Global torso-local 2nd-difference temporal jitter metrics across all garment vertices (mm). */
+	/** Applied simulation/animation time dilation multiplier (1.0 = real-time; e.g. 0.20 or 0.08 for slow-mo audit). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothJitter")
+	float AppliedTimeDilation = 1.0f;
+
+	/** Global multi-zone bone-local 2nd-difference temporal jitter metrics across all garment vertices (mm). */
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothJitter")
 	float GlobalRmsJitterMm = 0.0f;
 
@@ -5784,6 +5792,19 @@ struct AGENTDATAOPTICSEDITOR_API FADOClothTemporalJitterReport
 
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothJitter")
 	float BustSignFlipChatterRate = 0.0f;
+
+	/** Simultaneous bare-body bust ROI temporal jitter (mm) separating SBP breast tissue oscillation (BodyDriven) from cloth solver / GPU deformer jitter. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothJitter")
+	float BodyBustRmsJitterMm = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothJitter")
+	float BodyBustP95JitterMm = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothJitter")
+	float BodyBustPeakSnapMm = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothJitter")
+	float BodyBustSignFlipChatterRate = 0.0f;
 
 	/** Projected screen-space P95 pixel shimmer (px) in the bust ROI at NPC conversation camera distance (CLOTH_CONVERSATION_DISTANCE_BUST_JITTER). */
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothJitter")
@@ -5809,7 +5830,7 @@ struct AGENTDATAOPTICSEDITOR_API FADOClothTemporalJitterReport
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothJitter")
 	float GpuDeformerAddedJitterMm = 0.0f;
 
-	/** Attribution label: None, GpuDeformer, CpuClothSolver, BothCpuAndGpu, ShadingNormals, or Unknown (when pre-deformer CPU baseline was unavailable). */
+	/** Attribution label: None, GpuDeformer, CpuClothSolver, BodyDriven, BodyAndGpu, BothCpuAndGpu, ShadingNormals, or Unknown. */
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothJitter")
 	FString PrimaryJitterSource = TEXT("None");
 
@@ -5976,6 +5997,14 @@ struct AGENTDATAOPTICSEDITOR_API FADOExtremePoseCheckpointSample
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
 	float PelvisFoldBalloonDeltaMm = 0.0f;
 
+	/** Informational downward (-WorldZ) gravity drape at pelvis/belly on gravity-inverted loose tunics/robes (mm; separated from collider ballooning). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
+	float PelvisGravityDrapeDropMm = 0.0f;
+
+	/** Horizontal posterior rear-glute/hip shelf overhang delta above the floor pool along HorizBackDir (mm; catches rigid "phantom second butt" jut on all-fours). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
+	float PosteriorPelvisShelfOverhangMm = 0.0f;
+
 	/** Lowest hem P05 submergence below FloorZ (mm; > 0 = below floor). */
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
 	float FloorSubmergenceMm = 0.0f;
@@ -5989,6 +6018,10 @@ struct AGENTDATAOPTICSEDITOR_API FADOExtremePoseCheckpointSample
 
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
 	int32 SeatOrThighPokeVertCount = 0;
+
+	/** Upper-torso/chest/axilla vertices poking through bodice/sleeve walls (separated from SeatOrThigh). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
+	int32 UpperTorsoOrAxillaPokeVertCount = 0;
 
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
 	int32 KneeOrShinPokeVertCount = 0;
@@ -6027,7 +6060,7 @@ struct AGENTDATAOPTICSEDITOR_API FADOExtremePoseOpticsReport
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
 	FString AppliedGarmentStyle = TEXT("tunic");
 
-	/** Primary failure code (EXTREME_POSE_INVALID_INPUT, EXTREME_POSE_UNREADABLE_GEOMETRY, BODICE_GRAVITY_TENTING_FROZEN_BY_ANIMDRIVE, SKIRT_STIFF_BOARD_GRAVITY_DEFY, EXTREME_POSE_SEAT_OR_THIGH_POKE_THROUGH, EXTREME_POSE_PELVIS_COLLIDER_BALLOON, GARMENT_FLOOR_POOL_TUNNELING, EXTREME_POSE_KNEE_OR_SHIN_TUNNELING, GARMENT_STANDUP_HEM_SNAG_EXPLOSION, EXTREME_POSE_DISABLED, or NONE). */
+	/** Primary failure code (EXTREME_POSE_INVALID_INPUT, EXTREME_POSE_UNREADABLE_GEOMETRY, BODICE_GRAVITY_TENTING_FROZEN_BY_ANIMDRIVE, SKIRT_STIFF_BOARD_GRAVITY_DEFY, EXTREME_POSE_REAR_PELVIS_SHELF_OVERHANG, EXTREME_POSE_SEAT_OR_THIGH_POKE_THROUGH, EXTREME_POSE_UPPER_TORSO_OR_AXILLA_POKE_THROUGH, EXTREME_POSE_PELVIS_COLLIDER_BALLOON, GARMENT_FLOOR_POOL_TUNNELING, EXTREME_POSE_KNEE_OR_SHIN_TUNNELING, GARMENT_STANDUP_HEM_SNAG_EXPLOSION, EXTREME_POSE_DISABLED, or NONE). */
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
 	FString FailureCode = TEXT("NONE");
 
@@ -6080,6 +6113,10 @@ struct AGENTDATAOPTICSEDITOR_API FADOExtremePoseOpticsReport
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
 	float PeakPelvisFoldBalloonDeltaMm = 0.0f;
 
+	/** Peak horizontal posterior rear-glute/hip shelf overhang delta above floor pool (mm; > 55 mm catches rigid "phantom second butt" jut on all-fours). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
+	float PeakPosteriorPelvisShelfMm = 0.0f;
+
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
 	float WorstFloorSubmergenceMm = 0.0f;
 
@@ -6088,6 +6125,10 @@ struct AGENTDATAOPTICSEDITOR_API FADOExtremePoseOpticsReport
 
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
 	int32 PeakSeatOrThighPokeVertCount = 0;
+
+	/** Peak upper-torso/chest/axilla poke vertex count (separated from SeatOrThigh). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
+	int32 PeakUpperTorsoOrAxillaPokeVertCount = 0;
 
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
 	int32 PeakKneeOrShinPokeVertCount = 0;
@@ -6141,7 +6182,7 @@ struct AGENTDATAOPTICSEDITOR_API FADOGroomGravityDrapeReport
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Groom")
 	FString AnimationName;
 
-	/** Primary failure code (GROOM_PLUGIN_NOT_ENABLED, GROOM_INVALID_COMPONENT, GROOM_GRAVITY_INVALID_INPUT, GROOM_GRAVITY_FROZEN_RIGID_LACQUER, GROOM_DYNAMIC_HEAD_OR_BODY_PENETRATION, GROOM_STANDUP_RECOVERY_ENTANGLEMENT, GROOM_EXPLODED_STRANDS, GROOM_SCALP_ROOT_DETACHMENT, or NONE). */
+	/** Primary failure code (GROOM_PLUGIN_NOT_ENABLED, GROOM_INVALID_COMPONENT, GROOM_GRAVITY_INVALID_INPUT, GROOM_GRAVITY_NO_VALID_STRANDS, GROOM_GRAVITY_FROZEN_RIGID_LACQUER, GROOM_DYNAMIC_HEAD_OR_BODY_PENETRATION, GROOM_STANDUP_RECOVERY_ENTANGLEMENT, GROOM_EXPLODED_STRANDS, GROOM_SCALP_ROOT_DETACHMENT, or NONE). */
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Groom")
 	FString FailureCode = TEXT("NONE");
 
@@ -6214,5 +6255,139 @@ struct AGENTDATAOPTICSEDITOR_API FADOGroomGravityDrapeReport
 	FString SummaryJson;
 
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Groom")
+	FString SummaryLog;
+};
+
+// =============================================================================
+// Targeted Component / Outfit Visibility A/B Performance Delta Optics
+// =============================================================================
+
+USTRUCT(BlueprintType)
+struct AGENTDATAOPTICSEDITOR_API FADOComponentPerfDeltaReport
+{
+	GENERATED_BODY()
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
+	bool bPassed = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
+	bool bUsedHardwareRhi = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
+	FString ExecutionMode;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
+	FString TargetComponentName;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
+	FString OwnerActorName;
+
+	/** Primary failure code (PERF_COMPONENT_INVALID_TARGET, PERF_COMPONENT_FRAME_COST_EXCEEDED, PERF_COMPONENT_GPU_COST_EXCEEDED, PERF_COMPONENT_GAMETHREAD_COST_EXCEEDED, PERF_COMPONENT_FPS_FLOOR_BREACHED, or NONE). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
+	FString FailureCode = TEXT("NONE");
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
+	TArray<FString> FailureCodes;
+
+	/** State A (TargetComponent visible & simulating): median frame time (ms), FPS, GPU ms, GameThread ms, RenderThread ms, draw calls, primitives. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
+	float VisibleMedianFrameMs = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
+	float VisibleMedianFps = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
+	float VisibleMedianGpuMs = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
+	float VisibleMedianGameThreadMs = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
+	float VisibleMedianRenderThreadMs = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
+	int32 VisibleDrawCalls = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
+	int32 VisiblePrimitives = 0;
+
+	/** State B (TargetComponent hidden & cloth suspended): median frame time (ms), FPS, GPU ms, GameThread ms, RenderThread ms, draw calls, primitives. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
+	float HiddenMedianFrameMs = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
+	float HiddenMedianFps = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
+	float HiddenMedianGpuMs = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
+	float HiddenMedianGameThreadMs = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
+	float HiddenMedianRenderThreadMs = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
+	int32 HiddenDrawCalls = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
+	int32 HiddenPrimitives = 0;
+
+	/** Visibility cost deltas (Visible - Hidden; positive = ms/FPS drop added by TargetComponent). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
+	float AddedFrameMs = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
+	float AddedGpuMs = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
+	float AddedGameThreadMs = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
+	float AddedRenderThreadMs = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
+	float FpsDropFromHidden = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
+	int32 AddedDrawCalls = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
+	int32 AddedPrimitives = 0;
+
+	/** Sub-bucket isolation on TargetComponent: MeshDeformer OFF only vs ChaosCloth Simulation Suspended only. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
+	bool bHasMeshDeformer = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
+	bool bHasActiveClothSim = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
+	float DeformerOnlyDeltaFrameMs = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
+	float DeformerOnlyDeltaGpuMs = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
+	float ClothSimOnlyDeltaFrameMs = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
+	float ClothSimOnlyDeltaGameThreadMs = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
+	float ClothSimOnlyDeltaGpuMs = 0.0f;
+
+	/** Dominant cost bucket: MeshDeformer, ChaosClothCpu, ShaderOrGeometry, GameThreadHelper, or Negligible. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
+	FString PrimaryCostBucket = TEXT("Negligible");
+
+	/** Top ProfileGPU passes ranked by Visible - Hidden exclusive self-time delta (ms). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
+	TArray<FADOPerfPassDeltaEntry> TopAddedGpuPasses;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
+	FString SummaryJson;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
 	FString SummaryLog;
 };

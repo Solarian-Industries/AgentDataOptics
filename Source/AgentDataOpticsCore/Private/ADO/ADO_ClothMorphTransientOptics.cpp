@@ -3087,6 +3087,7 @@ namespace ADO_NS
 			TWeakObjectPtr<UPhysicsAsset> WeakTempPA(TempAddedPA);
 			TWeakObjectPtr<UPhysicsAsset> WeakPrevSinglePA(PrevSingleMeshPAOverride);
 			TWeakObjectPtr<UWorld> WeakWorld(LiveWorld);
+			FScopedCompanionFaceSync CompanionFaceSync(BodySkel, nullptr, nullptr, ClothSkel);
 
 			ON_SCOPE_EXIT
 			{
@@ -3119,6 +3120,7 @@ namespace ADO_NS
 						}
 						RefreshComponentMorphCurvesWithoutAnimEval(B);
 					}
+					CompanionFaceSync.SyncPoseFromBody(/*bMarkRenderDirty=*/true);
 					C = WeakCloth.Get();
 					B = WeakBody.Get();
 					if (IsValid(C))
@@ -3270,6 +3272,7 @@ namespace ADO_NS
 					if (!WeakBody.IsValid()) return;
 					B->RefreshFollowerComponents();
 				}
+				CompanionFaceSync.SyncPoseFromBody(/*bMarkRenderDirty=*/true);
 				if (USkeletalMeshComponent* BAfter = WeakBody.Get(); IsValid(BAfter))
 				{
 					TickActorNonSkeletalHelperComponents(BAfter->GetOwner(), SubDt);

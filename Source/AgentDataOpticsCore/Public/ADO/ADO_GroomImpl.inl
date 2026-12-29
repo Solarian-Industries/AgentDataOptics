@@ -455,6 +455,111 @@ namespace ADO_NS
 			}
 		}
 
+		// Forward declaration for pre-flight zero-RBF guard before primary HairStrands view dispatch.
+		inline bool HasZeroRbfGlobalInterpolationRdgCrashHazard(
+			const UGroomComponent* GroomComp,
+			TArray<int32>* OutAffectedGroups = nullptr);
+
+		// Mirror Guides.DeformedResource::Current -> Previous for specified groups so multi-pass SceneCapture AOVs
+		// never swap onto stale/un-primed Previous buffers under r.HairStrands.SwapType==0 (BeginOfFrame) or 1 (EndOfFrame).
+		inline void MirrorGroomGuideCurrentToPrevious(
+			UGroomComponent* GroomComp,
+			TArrayView<const int32> GroupIndices)
+		{
+			if (!IsValid(GroomComp) || GroupIndices.IsEmpty()) return;
+			const bool bHasHardwareRhi = !GUsingNullRHI && GDynamicRHI != nullptr && FApp::CanEverRender();
+			if (!bHasHardwareRhi) return;
+
+			struct FGuideMirrorCopy
+			{
+				TRefCountPtr<FRDGPooledBuffer> Src;
+				TRefCountPtr<FRDGPooledBuffer> Dst;
+			};
+			TArray<FGuideMirrorCopy> MirrorCopies;
+			const uint32 LiveGroupCount = GroomComp->GetGroupCount();
+			for (int32 GroupIndex : GroupIndices)
+			{
+				if (GroupIndex < 0 || static_cast<uint32>(GroupIndex) >= LiveGroupCount) continue;
+				const FHairGroupInstance* Inst = GroomComp->GetGroupInstance(GroupIndex);
+				if (!Inst || !Inst->Guides.IsValid() || !Inst->Guides.DeformedResource || !Inst->Guides.DeformedResource->bIsInitialized) continue;
+				FHairStrandsDeformedResource* DefRes = Inst->Guides.DeformedResource;
+				DefRes->SetPositionOffset(
+					FHairStrandsDeformedResource::EFrameType::Previous,
+					DefRes->GetPositionOffset(FHairStrandsDeformedResource::EFrameType::Current));
+
+				auto QueueMirror = [&MirrorCopies](const FRDGExternalBuffer& SrcExt, const FRDGExternalBuffer& DstExt)
+				{
+					if (SrcExt.Buffer.IsValid() && DstExt.Buffer.IsValid() && SrcExt.Buffer != DstExt.Buffer)
+					{
+						const uint64 CopyBytes = FMath::Min<uint64>(SrcExt.Buffer->GetSize(), DstExt.Buffer->GetSize());
+						if (CopyBytes > 0)
+						{
+							MirrorCopies.Add({ SrcExt.Buffer, DstExt.Buffer });
+						}
+					}
+				};
+				QueueMirror(
+					DefRes->GetBuffer(FHairStrandsDeformedResource::EFrameType::Current),
+					DefRes->GetBuffer(FHairStrandsDeformedResource::EFrameType::Previous));
+				QueueMirror(
+					DefRes->GetPositionOffsetBuffer(FHairStrandsDeformedResource::EFrameType::Current),
+					DefRes->GetPositionOffsetBuffer(FHairStrandsDeformedResource::EFrameType::Previous));
+			}
+			if (!MirrorCopies.IsEmpty())
+			{
+				ENQUEUE_RENDER_COMMAND(ADODataOpticsMirrorPrimedGroomGuides)(
+					[Copies = MoveTemp(MirrorCopies)](FRHICommandListImmediate& RHICmdList)
+					{
+						FRDGBuilder GraphBuilder(RHICmdList);
+						for (const FGuideMirrorCopy& Copy : Copies)
+						{
+							if (!Copy.Src.IsValid() || !Copy.Dst.IsValid()) continue;
+							const uint64 CopyBytes = FMath::Min<uint64>(Copy.Src->GetSize(), Copy.Dst->GetSize());
+							if (CopyBytes == 0) continue;
+							FRDGBufferRef SrcBuf = GraphBuilder.RegisterExternalBuffer(Copy.Src);
+							FRDGBufferRef DstBuf = GraphBuilder.RegisterExternalBuffer(Copy.Dst);
+							AddCopyBufferPass(GraphBuilder, DstBuf, 0, SrcBuf, 0, CopyBytes);
+							GraphBuilder.SetBufferAccessFinal(SrcBuf, ERHIAccess::SRVMask);
+							GraphBuilder.SetBufferAccessFinal(DstBuf, ERHIAccess::SRVMask);
+						}
+						GraphBuilder.Execute();
+					});
+				FlushRenderingCommands();
+			}
+		}
+
+		// Dispatches a lightweight 64x64 non-SceneCapture primary FSceneViewFamily pass (AllowGPUParticleUpdate()==true)
+		// for GroomComp + its bound parent skeletal meshes so UE 5.9 executes EHairStrandsBookmark::ProcessGuideInterpolation
+		// (populating Guides.DeformedRootResource triangles & RBF sample weights) BEFORE Niagara HairStrands DI executes.
+		inline void DispatchPrimaryGuideInterpolationForBoundGroom(UGroomComponent* GroomComp)
+		{
+			if (!IsValid(GroomComp) || !GroomComp->IsRegistered() || IsRunningCommandlet()) return;
+			if (!GroomComp->BindingAsset) return;
+			if (HasZeroRbfGlobalInterpolationRdgCrashHazard(GroomComp, nullptr)) return;
+			UWorld* World = GroomComp->GetWorld();
+			if (!IsValid(World)) return;
+
+			TArray<USkinnedMeshComponent*> BoundParents;
+			ResolveBoundParentSkinnedComponents(GroomComp, BoundParents);
+			TArray<UPrimitiveComponent*> ShowOnlyComps;
+			ShowOnlyComps.Add(GroomComp);
+			for (USkinnedMeshComponent* Parent : BoundParents)
+			{
+				if (IsValid(Parent) && Parent->IsRegistered())
+				{
+					ShowOnlyComps.AddUnique(Parent);
+				}
+			}
+			const FBox GBox = GroomComp->Bounds.GetBox().IsValid
+				? GroomComp->Bounds.GetBox()
+				: FBox(GroomComp->GetComponentLocation() - FVector(25.0), GroomComp->GetComponentLocation() + FVector(25.0));
+			const FVector Center = GBox.GetCenter();
+			const double Dist = FMath::Max(GBox.GetSize().GetMax() * 2.2, 85.0);
+			const FVector CamLoc = Center + FVector(0.0, Dist, 12.0);
+			const FRotator CamRot = (Center - CamLoc).Rotation();
+			DispatchOffscreenPrimaryViewForHairAndParticles(World, ShowOnlyComps, CamLoc, CamRot, 40.0f);
+		}
+
 		// Synchronously compile and prime any Niagara simulation components owned by UGroomComponent
 		// (e.g. /HairStrands/Emitters/StableSpringsSystem or StableRodsSystem) with zero Niagara link dependency.
 		// UE 5.9 UNiagaraSystem is not registered with FAssetCompilingManager, so a freshly spawned simulated groom
@@ -478,6 +583,12 @@ namespace ADO_NS
 			bGroomHidden |= (Owner && Owner->IsHiddenEd());
 #endif
 			if (bGroomHidden) return;
+
+			// Populate Guides.DeformedRootResource (triangles + RBF weights) via a non-SceneCapture primary pass BEFORE
+			// Niagara HairStrands DI primes guide buffers — SceneCapture2D sets bIsSceneCapture=true which skips
+			// EHairStrandsBookmark::ProcessGuideInterpolation (SceneVisibility.cpp:5080) and leaves DeformedRootResource zeroed!
+			DispatchPrimaryGuideInterpolationForBoundGroom(GroomComp);
+			if (!IsValid(GroomComp)) return;
 
 			const FArrayProperty* NiagaraArrProp = CastField<FArrayProperty>(
 				UGroomComponent::StaticClass()->FindPropertyByName(TEXT("NiagaraComponents")));
@@ -627,63 +738,7 @@ namespace ADO_NS
 				// never swap onto un-primed Previous buffers under r.HairStrands.SwapType==0 (BeginOfFrame) or 1 (EndOfFrame).
 				if (!PrimedGroupIndices.IsEmpty() && WeakGroom.IsValid())
 				{
-					struct FGuideMirrorCopy
-					{
-						TRefCountPtr<FRDGPooledBuffer> Src;
-						TRefCountPtr<FRDGPooledBuffer> Dst;
-					};
-					TArray<FGuideMirrorCopy> MirrorCopies;
-					UGroomComponent* LiveGroom = WeakGroom.Get();
-					const uint32 LiveGroupCount = LiveGroom->GetGroupCount();
-					for (int32 GroupIndex : PrimedGroupIndices)
-					{
-						if (GroupIndex < 0 || static_cast<uint32>(GroupIndex) >= LiveGroupCount) continue;
-						const FHairGroupInstance* Inst = LiveGroom->GetGroupInstance(GroupIndex);
-						if (!Inst || !Inst->Guides.IsValid() || !Inst->Guides.DeformedResource || !Inst->Guides.DeformedResource->bIsInitialized) continue;
-						FHairStrandsDeformedResource* DefRes = Inst->Guides.DeformedResource;
-						DefRes->SetPositionOffset(
-							FHairStrandsDeformedResource::EFrameType::Previous,
-							DefRes->GetPositionOffset(FHairStrandsDeformedResource::EFrameType::Current));
-
-						auto QueueMirror = [&MirrorCopies](const FRDGExternalBuffer& SrcExt, const FRDGExternalBuffer& DstExt)
-						{
-							if (SrcExt.Buffer.IsValid() && DstExt.Buffer.IsValid() && SrcExt.Buffer != DstExt.Buffer)
-							{
-								const uint64 CopyBytes = FMath::Min<uint64>(SrcExt.Buffer->GetSize(), DstExt.Buffer->GetSize());
-								if (CopyBytes > 0)
-								{
-									MirrorCopies.Add({ SrcExt.Buffer, DstExt.Buffer });
-								}
-							}
-						};
-						QueueMirror(
-							DefRes->GetBuffer(FHairStrandsDeformedResource::EFrameType::Current),
-							DefRes->GetBuffer(FHairStrandsDeformedResource::EFrameType::Previous));
-						QueueMirror(
-							DefRes->GetPositionOffsetBuffer(FHairStrandsDeformedResource::EFrameType::Current),
-							DefRes->GetPositionOffsetBuffer(FHairStrandsDeformedResource::EFrameType::Previous));
-					}
-					if (!MirrorCopies.IsEmpty())
-					{
-						ENQUEUE_RENDER_COMMAND(ADODataOpticsMirrorPrimedGroomGuides)(
-							[Copies = MoveTemp(MirrorCopies)](FRHICommandListImmediate& RHICmdList)
-							{
-								FRDGBuilder GraphBuilder(RHICmdList);
-								for (const FGuideMirrorCopy& Copy : Copies)
-								{
-									if (!Copy.Src.IsValid() || !Copy.Dst.IsValid()) continue;
-									const uint64 CopyBytes = FMath::Min<uint64>(Copy.Src->GetSize(), Copy.Dst->GetSize());
-									if (CopyBytes == 0) continue;
-									FRDGBufferRef SrcBuf = GraphBuilder.RegisterExternalBuffer(Copy.Src);
-									FRDGBufferRef DstBuf = GraphBuilder.RegisterExternalBuffer(Copy.Dst);
-									AddCopyBufferPass(GraphBuilder, DstBuf, 0, SrcBuf, 0, CopyBytes);
-									GraphBuilder.SetBufferAccessFinal(SrcBuf, ERHIAccess::SRVMask);
-									GraphBuilder.SetBufferAccessFinal(DstBuf, ERHIAccess::SRVMask);
-								}
-								GraphBuilder.Execute();
-							});
-						FlushRenderingCommands();
-					}
+					MirrorGroomGuideCurrentToPrevious(WeakGroom.Get(), PrimedGroupIndices);
 				}
 			}
 		}
@@ -694,7 +749,7 @@ namespace ADO_NS
 		// across ALL LODs (even !LODSettings.bVisible!) whenever BindingType == Skinning && IsGlobalInterpolationEnable(GroupIt, LODIt).
 		inline bool HasZeroRbfGlobalInterpolationRdgCrashHazard(
 			const UGroomComponent* GroomComp,
-			TArray<int32>* OutAffectedGroups = nullptr)
+			TArray<int32>* OutAffectedGroups)
 		{
 			if (OutAffectedGroups) OutAffectedGroups->Reset();
 			if (!IsValid(GroomComp)) return false;
@@ -5452,26 +5507,36 @@ namespace ADO_NS
 			TWeakObjectPtr<UGroomComponent> WeakGroom(GroomComp);
 			TWeakObjectPtr<UWorld> WeakW(World);
 			FScriptArrayHelper ArrHelper(NiagaraArrProp, NiagaraArrProp->ContainerPtrToValuePtr<void>(GroomComp));
-			TArray<TWeakObjectPtr<UPrimitiveComponent>> ActiveNiagaraComps;
+			struct FActiveSimGroup
+			{
+				int32 GroupIndex = INDEX_NONE;
+				TWeakObjectPtr<UPrimitiveComponent> Comp;
+			};
+			TArray<FActiveSimGroup> ActiveNiagaraComps;
 			for (int32 i = 0; i < ArrHelper.Num(); ++i)
 			{
 				UPrimitiveComponent* NC = Cast<UPrimitiveComponent>(ElemObjProp->GetObjectPropertyValue(ArrHelper.GetRawPtr(i)));
 				if (IsValid(NC) && NC->IsRegistered() && NC->IsActive() && NC->GetWorld() == World)
 				{
-					ActiveNiagaraComps.Add(NC);
+					ActiveNiagaraComps.Add({ i, NC });
 				}
 			}
 			if (ActiveNiagaraComps.IsEmpty()) return;
+
+			// Refresh bound Guides.DeformedRootResource triangles & RBF sample weights via non-SceneCapture primary pass
+			// BEFORE stepping Niagara HairStrands DI so skull roots track the live animated head pose cleanly!
+			DispatchPrimaryGuideInterpolationForBoundGroom(GroomComp);
+			if (!WeakGroom.IsValid()) return;
 
 			FScopedIntCVarOverrides ScopedFlush(/*bInFlushBeforeAndAfter=*/false);
 			ScopedFlush.OverrideInt(TEXT("fx.Niagara.Batcher.TickFlush.Mode"), 1);
 			ScopedFlush.OverrideInt(TEXT("fx.Niagara.Batcher.TickFlush.MaxQueuedFrames"), 1);
 
-			bool bSteppedAny = false;
+			TArray<int32> SteppedGroupIndices;
 			const float SafeDt = FMath::Clamp(Dt, 1.0f / 240.0f, 1.0f / 20.0f);
-			for (const TWeakObjectPtr<UPrimitiveComponent>& WeakNC : ActiveNiagaraComps)
+			for (const FActiveSimGroup& Entry : ActiveNiagaraComps)
 			{
-				if (UPrimitiveComponent* NC = WeakNC.Get(); IsValid(NC) && NC->IsRegistered())
+				if (UPrimitiveComponent* NC = Entry.Comp.Get(); IsValid(NC) && NC->IsRegistered())
 				{
 					if (UFunction* AdvFn = NC->FindFunction(TEXT("AdvanceSimulation")))
 					{
@@ -5479,16 +5544,16 @@ namespace ADO_NS
 						{
 							FAdvanceSimParams Params{ 1, SafeDt };
 							NC->ProcessEvent(AdvFn, &Params);
-							if (UPrimitiveComponent* NC2 = WeakNC.Get(); IsValid(NC2))
+							if (UPrimitiveComponent* NC2 = Entry.Comp.Get(); IsValid(NC2))
 							{
 								NC2->MarkRenderDynamicDataDirty();
 							}
-							bSteppedAny = true;
+							SteppedGroupIndices.AddUnique(Entry.GroupIndex);
 						}
 					}
 				}
 			}
-			if (bSteppedAny)
+			if (!SteppedGroupIndices.IsEmpty())
 			{
 				if (UWorld* LiveW = WeakW.Get(); IsValid(LiveW))
 				{
@@ -5503,6 +5568,12 @@ namespace ADO_NS
 					}
 				}
 				FlushRenderingCommands();
+				// Mirror Current -> Previous after every Niagara substep so multi-pass SceneCapture AOVs never swap
+				// onto stale t=0 Previous guide buffers (matching FlushAndPrimeGroomNiagaraSimulation)!
+				if (UGroomComponent* LiveGroom = WeakGroom.Get(); IsValid(LiveGroom))
+				{
+					MirrorGroomGuideCurrentToPrevious(LiveGroom, SteppedGroupIndices);
+				}
 			}
 		}
 
@@ -5634,6 +5705,13 @@ namespace ADO_NS
 			FScopedSkeletalAuditGuard CompanionFaceGuard;
 			if (bTickSeparateCompanionFace) CompanionFaceGuard.Attach(CompanionFaceSkel, GuardOpts);
 
+			// Lock UE 5.9 Hair Continuous AutoLOD across checkpoints (GroomManager.cpp:2659,2767) so camera distance
+			// changes during bowing/standing never drop active curve count and break baseline strand index pairing!
+			const int32 PrevGroomForcedLod = GroomComp->GetForcedLOD();
+			FScopedIntCVarOverrides ScopedHairAutoLod(/*bInFlushBeforeAndAfter=*/false);
+			ScopedHairAutoLod.OverrideFloatIfNotEqual(TEXT("r.HairStrands.AutoLOD.Bias"), 1.0f);
+			GroomComp->SetForcedLOD(0);
+
 			TWeakObjectPtr<UGroomComponent> WeakGroom(GroomComp);
 			TWeakObjectPtr<USkeletalMeshComponent> WeakDriver(AnimDriver);
 			TWeakObjectPtr<USkeletalMeshComponent> WeakBodySkel(BodySkel);
@@ -5644,6 +5722,61 @@ namespace ADO_NS
 
 			ON_SCOPE_EXIT
 			{
+				if (UGroomComponent* GCLod = WeakGroom.Get(); IsValid(GCLod))
+				{
+					GCLod->SetForcedLOD(PrevGroomForcedLod);
+					// UE 5.9 GroomComponent.cpp:1903-1909 returns early without enqueuing FHairComponentSendLODIndex
+					// when CurrLODIndex < 0, leaving render-thread Instance->Debug.LODForcedIndex stuck at 0 until
+					// the next TickComponent(). Push the unforced LOD index & selection type directly to RT without
+					// invoking TickComponent() (which would mutate bInitSimulation/PrevBoneMatrix/Niagara state!).
+					if (PrevGroomForcedLod < 0 && !GUsingNullRHI && GDynamicRHI != nullptr && FApp::CanEverRender())
+					{
+						TArray<TRefCountPtr<FHairGroupInstance>> LocalInstances;
+						const uint32 NumGroups = GCLod->GetGroupCount();
+						LocalInstances.Reserve(NumGroups);
+						for (uint32 g = 0; g < NumGroups; ++g)
+						{
+							if (FHairGroupInstance* Inst = GCLod->GetGroupInstance(static_cast<int32>(g)))
+							{
+								LocalInstances.Add(Inst);
+							}
+						}
+						if (!LocalInstances.IsEmpty())
+						{
+							bool bNeedSim = false;
+							if (UGroomAsset* GA = GCLod->GroomAsset.Get())
+							{
+								const int32 AssetGroupCount = GA->GetHairGroupsPlatformData().Num();
+								const uint32 AssetLodCount = static_cast<uint32>(GA->GetLODCount());
+								for (int32 gi = 0; gi < AssetGroupCount && !bNeedSim; ++gi)
+								{
+									for (uint32 li = 0; li < AssetLodCount; ++li)
+									{
+										if (GCLod->IsSimulationEnable(gi, static_cast<int32>(li)))
+										{
+											bNeedSim = true;
+											break;
+										}
+									}
+								}
+							}
+							const EHairLODSelectionType LocalSelType = bNeedSim ? EHairLODSelectionType::Predicted : EHairLODSelectionType::Immediate;
+							ENQUEUE_RENDER_COMMAND(ADODataOpticsRestoreGroomUnforcedLod)(
+								[Instances = MoveTemp(LocalInstances), LocalSelType](FRHICommandListImmediate& RHICmdList)
+								{
+									for (const TRefCountPtr<FHairGroupInstance>& Instance : Instances)
+									{
+										if (Instance.IsValid())
+										{
+											Instance->Debug.LODForcedIndex = -1.0f;
+											Instance->Debug.LODSelectionTypeForDebug = LocalSelType;
+										}
+									}
+								});
+							FlushRenderingCommands();
+						}
+					}
+				}
 				if (Config.bRestoreStateOnExit && bHasAnim)
 				{
 					if (USkeletalMeshComponent* D = WeakDriver.Get(); IsValid(D))
@@ -5732,9 +5865,15 @@ namespace ADO_NS
 			const bool bHardwareRhi = (!GUsingNullRHI && GDynamicRHI != nullptr && FApp::CanEverRender());
 			const bool bZeroRbfCrashHazard = HasZeroRbfGlobalInterpolationRdgCrashHazard(GroomComp, nullptr);
 			const float ClipLen = bHasAnim ? FMath::Max(OptionalAnimationAsset->GetPlayLength(), 0.05f) : 0.25f;
+			const float SafeRateScale = bHasAnim ? GetSafeAnimRateScale(OptionalAnimationAsset) : 1.0f;
 			const float SafeHz = FMath::Clamp(Config.SubstepHz, 20.0f, 120.0f);
 			const int32 NumCheckpoints = bHasAnim ? FMath::Clamp(Config.CheckpointCount, 4, 24) : 2;
 			FCaptureSession Session(LiveWorld, 128, /*bInEnableHardwareRhi=*/(bHardwareRhi && !bZeroRbfCrashHazard));
+
+			const FBox BaselineGroomBox = GroomComp->Bounds.GetBox().IsValid
+				? GroomComp->Bounds.GetBox()
+				: FBox(GroomComp->GetComponentLocation() - FVector(25.0), GroomComp->GetComponentLocation() + FVector(25.0));
+			const double FixedCaptureDist = FMath::Max(BaselineGroomBox.GetSize().GetMax() * 2.2, 65.0);
 
 			if (bHardwareRhi && !bZeroRbfCrashHazard)
 			{
@@ -5796,7 +5935,8 @@ namespace ADO_NS
 					{
 						if (USkeletalMeshComponent* F = WeakFaceSkel.Get(); IsValid(F) && F->IsRegistered())
 						{
-							F->TickAnimation(Dt, false);
+							// Pass 0.0f so CopyPoseFromMesh copies Body's live bones without double-advancing facial curves!
+							F->TickAnimation(0.0f, false);
 							if (!WeakFaceSkel.IsValid()) return;
 							F->RefreshBoneTransforms(nullptr);
 							if (!WeakFaceSkel.IsValid()) return;
@@ -5846,8 +5986,9 @@ namespace ADO_NS
 				if (cp > 0)
 				{
 					const float PrevT = (static_cast<float>(cp - 1) / static_cast<float>(NumCheckpoints - 1)) * ClipLen;
-					const int32 Steps = FMath::Max(1, FMath::CeilToInt((TargetT - PrevT) * SafeHz));
-					const float Dt = (TargetT - PrevT) / static_cast<float>(Steps);
+					const float WallDelta = (TargetT - PrevT) / SafeRateScale;
+					const int32 Steps = FMath::Clamp(FMath::CeilToInt(WallDelta * SafeHz), 1, 180);
+					const float Dt = WallDelta / static_cast<float>(Steps);
 					for (int32 s = 1; s <= Steps; ++s)
 					{
 						StepPoseAndGroom(FMath::Lerp(PrevT, TargetT, static_cast<float>(s) / static_cast<float>(Steps)), Dt);
@@ -5873,8 +6014,7 @@ namespace ADO_NS
 						CurBox = FBox(WeakGroom->GetComponentLocation() - FVector(25.0), WeakGroom->GetComponentLocation() + FVector(25.0));
 					}
 					const FVector Ctr = CurBox.GetCenter();
-					const double Dist = FMath::Max(CurBox.GetSize().GetMax() * 2.2, 65.0);
-					const FVector CamLoc = Ctr + FVector(Dist * 0.45, Dist * 0.85, 10.0);
+					const FVector CamLoc = Ctr + FVector(FixedCaptureDist * 0.45, FixedCaptureDist * 0.85, 10.0);
 					FAovFrame DummyAov;
 					bRenderedGpuHair = Session.CaptureAovFrame(ShowComps, CamLoc, (Ctr - CamLoc).Rotation(), false, 38.0f, false, true, DummyAov, /*bEnableHair=*/true);
 					if (!WeakGroom.IsValid() || !WeakBodySkinned.IsValid()) break;
@@ -5882,8 +6022,9 @@ namespace ADO_NS
 
 				// Capture current GPU/CPU strand geometry
 				FActualGpuGroomReadbackData GroomData;
+				TArray<float> PointGroupLengthScales;
 				bool bDeformed = false;
-				if (!ReadActualGpuGroomStrandsInternal(WeakGroom.Get(), GroomData, &bDeformed, nullptr, /*bJustRenderedViaSceneCapture=*/bRenderedGpuHair) ||
+				if (!ReadActualGpuGroomStrandsInternal(WeakGroom.Get(), GroomData, &bDeformed, &PointGroupLengthScales, /*bJustRenderedViaSceneCapture=*/bRenderedGpuHair) ||
 					GroomData.WorldPoints.Num() < 2)
 				{
 					continue;
@@ -6045,12 +6186,28 @@ namespace ADO_NS
 				{
 					return FMath::IsFinite(V.X) && FMath::IsFinite(V.Y) && FMath::IsFinite(V.Z);
 				};
+				// UE 5.9 HairStrandsInterpolation.usf:586, 809 intentionally writes (+Inf, +Inf, +Inf) for vertices
+				// trimmed by that group's HairLengthScale < 1.0 (never confuse trimmed short strands with NaN explosions!).
+				auto IsIntentionalLengthTrim = [&PointGroupLengthScales, &GroomData](int32 Idx, const FVector& P) -> bool
+				{
+					if (P.ContainsNaN() || !GroomData.PointUCoords.IsValidIndex(Idx)) return false;
+					const float GroupLenScale = PointGroupLengthScales.IsValidIndex(Idx) ? PointGroupLengthScales[Idx] : 1.0f;
+					if (GroupLenScale >= 1.0f) return false;
+					const bool bAllPosInf =
+						(std::isinf(P.X) && P.X > 0.0) &&
+						(std::isinf(P.Y) && P.Y > 0.0) &&
+						(std::isinf(P.Z) && P.Z > 0.0);
+					if (!bAllPosInf) return false;
+					const float U = static_cast<float>(GroomData.PointUCoords[Idx]) / 255.0f;
+					return (U >= GroupLenScale - (1.0f / 255.0f));
+				};
 
 				double SumTipShiftMm = 0.0;
 				int32 TipShiftCnt = 0;
 				int32 GravAlignedTips = 0;
 				int32 AnteriorFaceStrands = 0;
 				int32 SampledStrands = 0;
+				int32 NonFiniteStrands = 0;
 				TArray<int32> RayCandTris;
 				TSet<int32> SeenRayTris;
 				const bool bStrandCountMatchesBaseline = (StrandRanges.Num() == BaselineStrandCount);
@@ -6062,15 +6219,39 @@ namespace ADO_NS
 					if (S1 - S0 < 2) continue;
 
 					const FVector& RootW = GroomData.WorldPoints[S0];
-					if (!IsFiniteVec(RootW)) continue;
+					if (!IsFiniteVec(RootW))
+					{
+						++NonFiniteStrands;
+						++CIn.ExplodedStrandSegmentCount;
+						continue;
+					}
 
 					// Handle HairLengthScale < 1.0 trimmed (+Inf) tips by locating the last finite vertex on the strand!
+					// If NO finite segment exists (e.g. NaN explosion from unpopulated DeformedRootResource), count as
+					// non-finite/exploded UNLESS every non-finite tail point is an intentional HairLengthScale < 1.0 trim.
 					int32 TipIdx = S1 - 1;
+					bool bAnyUnexplainedNonFiniteTail = false;
 					while (TipIdx > S0 && !IsFiniteVec(GroomData.WorldPoints[TipIdx]))
 					{
+						if (!IsIntentionalLengthTrim(TipIdx, GroomData.WorldPoints[TipIdx]))
+						{
+							bAnyUnexplainedNonFiniteTail = true;
+						}
 						--TipIdx;
 					}
-					if (TipIdx <= S0) continue;
+					if (TipIdx <= S0)
+					{
+						if (bAnyUnexplainedNonFiniteTail)
+						{
+							++NonFiniteStrands;
+							++CIn.ExplodedStrandSegmentCount;
+						}
+						continue;
+					}
+					if (bAnyUnexplainedNonFiniteTail)
+					{
+						++CIn.ExplodedStrandSegmentCount;
+					}
 					const FVector& TipW = GroomData.WorldPoints[TipIdx];
 					++SampledStrands;
 
@@ -6079,7 +6260,11 @@ namespace ADO_NS
 					{
 						const FVector& PA = GroomData.WorldPoints[p];
 						const FVector& PB = GroomData.WorldPoints[p + 1];
-						if (!IsFiniteVec(PA) || !IsFiniteVec(PB)) continue;
+						if (!IsFiniteVec(PA) || !IsFiniteVec(PB))
+						{
+							++CIn.ExplodedStrandSegmentCount;
+							continue;
+						}
 						const double SegCm = FVector::Distance(PA, PB);
 						StrandLenCm += SegCm;
 						if (SegCm > 12.0) ++CIn.ExplodedStrandSegmentCount;
@@ -6097,14 +6282,37 @@ namespace ADO_NS
 						BaselineHeadLocalRoots.Add(sr, RootLocal);
 						BaselineHeadLocalTips.Add(sr, TipLocal);
 					}
-					else if (bStrandCountMatchesBaseline)
+					else
 					{
-						if (const FVector* BaseRoot = BaselineHeadLocalRoots.Find(sr))
+						const FVector* BaseRoot = bStrandCountMatchesBaseline ? BaselineHeadLocalRoots.Find(sr) : nullptr;
+						const FVector* BaseTip = bStrandCountMatchesBaseline ? BaselineHeadLocalTips.Find(sr) : nullptr;
+						// Fallback when Hair Continuous LOD still changed active strand count despite AutoLOD lock:
+						// match by nearest baseline head-local root position (within 1.5 cm) instead of silently zeroing GravityTipShiftMm!
+						if ((!BaseRoot || !BaseTip) && BaselineHeadLocalRoots.Num() > 0)
+						{
+							int32 BestBaseKey = INDEX_NONE;
+							double BestRootDistSq = 1.5 * 1.5;
+							for (const TPair<int32, FVector>& Pair : BaselineHeadLocalRoots)
+							{
+								const double D2 = FVector::DistSquared(RootLocal, Pair.Value);
+								if (D2 < BestRootDistSq)
+								{
+									BestRootDistSq = D2;
+									BestBaseKey = Pair.Key;
+								}
+							}
+							if (BestBaseKey != INDEX_NONE)
+							{
+								BaseRoot = BaselineHeadLocalRoots.Find(BestBaseKey);
+								BaseTip = BaselineHeadLocalTips.Find(BestBaseKey);
+							}
+						}
+						if (BaseRoot)
 						{
 							const double RootDriftMm = FVector::Distance(RootLocal, *BaseRoot) * 10.0;
 							CIn.MaxScalpRootDetachmentMm = FMath::Max(CIn.MaxScalpRootDetachmentMm, static_cast<float>(RootDriftMm));
 						}
-						if (const FVector* BaseTip = BaselineHeadLocalTips.Find(sr))
+						if (BaseTip)
 						{
 							const FVector TipDeltaW = HeadXf.TransformVectorNoScale(TipLocal - *BaseTip);
 							const double DownShiftMm = FMath::Max(0.0, -TipDeltaW.Z * 10.0);
@@ -6207,6 +6415,8 @@ namespace ADO_NS
 				}
 
 				AuditedStrands = FMath::Max(AuditedStrands, SampledStrands);
+				CIn.ValidSampledStrandCount = SampledStrands;
+				CIn.NonFiniteStrandCount = NonFiniteStrands;
 				if (TipShiftCnt > 0) CIn.GravityTipShiftMm = static_cast<float>(SumTipShiftMm / static_cast<double>(TipShiftCnt));
 				if (SampledStrands > 0)
 				{

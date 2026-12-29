@@ -330,6 +330,19 @@ namespace ADO_NS
 		float& OutRequiredMb,
 		float& OutOverBudgetMb);
 
+	/**
+	 * Renders a lightweight offscreen non-SceneCapture primary FSceneViewFamily pass (64x64, AllowGPUParticleUpdate=true)
+	 * so UE 5.9 runs EHairStrandsBookmark::ProcessGuideInterpolation (updating Guides.DeformedRootResource triangles &
+	 * RBF sample weights) and FXSystem->PreInitViews(true) before Niagara HairStrands simulation or SceneCapture2D captures.
+	 * Pass OptionalShowOnlyComps to restrict rendering to only the target groom + bound parent skeletal meshes.
+	 */
+	ADO_API bool DispatchOffscreenPrimaryViewForHairAndParticles(
+		UWorld* World,
+		const TArray<UPrimitiveComponent*>& OptionalShowOnlyComps,
+		const FVector& CamLoc,
+		const FRotator& CamRot,
+		float FovDegrees = 40.0f);
+
 	ADO_API bool CaptureFullDetailShowcaseScreenshot(
 		UWorld* World,
 		const FString& OutputPngPath,

@@ -2269,6 +2269,7 @@ namespace ADO_NS
 			int32 AffectedCount,
 			float BaselineMedianFrameMs,
 			float BaselineMedianGpuMs,
+			float BaselineMedianGameThreadMs,
 			const TWeakObjectPtr<UWorld>& WeakWorld,
 			const FResolvedCameraAndViewport& Ctx,
 			USceneCaptureComponent2D* HeadlessCaptureComp,
@@ -2332,10 +2333,12 @@ namespace ADO_NS
 			}
 			const float AblatedFrameMs = ComputePercentile(AblatedBatch.FrameMs, 0.50f);
 			const float AblatedGpuMs = ComputePercentile(AblatedBatch.GpuMs, 0.50f);
+			const float AblatedGtMs = ComputePercentile(AblatedBatch.GameThreadMs, 0.50f);
 
 			Entry.AblatedMedianFrameMs = AblatedFrameMs;
 			Entry.DeltaFrameMs = BaselineMedianFrameMs - AblatedFrameMs;
 			Entry.DeltaGpuMs = BaselineMedianGpuMs - AblatedGpuMs;
+			Entry.DeltaGameThreadMs = BaselineMedianGameThreadMs - AblatedGtMs;
 			Entry.CostSharePct = (BaselineMedianFrameMs > 0.01f)
 				? (FMath::Max(0.0f, Entry.DeltaFrameMs) / BaselineMedianFrameMs * 100.0f)
 				: 0.0f;
@@ -2720,6 +2723,7 @@ namespace ADO_NS
 				Obj->SetNumberField(TEXT("ablated_median_frame_ms"), A.AblatedMedianFrameMs);
 				Obj->SetNumberField(TEXT("delta_frame_ms"), A.DeltaFrameMs);
 				Obj->SetNumberField(TEXT("delta_gpu_ms"), A.DeltaGpuMs);
+				Obj->SetNumberField(TEXT("delta_game_thread_ms"), A.DeltaGameThreadMs);
 				Obj->SetNumberField(TEXT("cost_share_pct"), A.CostSharePct);
 				Out.Add(MakeShared<FJsonValueObject>(Obj));
 			}
@@ -2948,6 +2952,7 @@ namespace ADO_NS
 				if (Obj->TryGetNumberField(TEXT("ablated_median_frame_ms"), D) && FMath::IsFinite(D)) A.AblatedMedianFrameMs = static_cast<float>(D);
 				if (Obj->TryGetNumberField(TEXT("delta_frame_ms"), D) && FMath::IsFinite(D)) A.DeltaFrameMs = static_cast<float>(D);
 				if (Obj->TryGetNumberField(TEXT("delta_gpu_ms"), D) && FMath::IsFinite(D)) A.DeltaGpuMs = static_cast<float>(D);
+				if (Obj->TryGetNumberField(TEXT("delta_game_thread_ms"), D) && FMath::IsFinite(D)) A.DeltaGameThreadMs = static_cast<float>(D);
 				if (Obj->TryGetNumberField(TEXT("cost_share_pct"), D) && FMath::IsFinite(D)) A.CostSharePct = static_cast<float>(D);
 				Dst.Add(MoveTemp(A));
 			}
@@ -3378,6 +3383,7 @@ namespace ADO_NS
 					OffscreenCount,
 					Report.MedianFrameMs,
 					Report.MedianGpuMs,
+					Report.MedianGameThreadMs,
 					WeakWorld,
 					Ctx,
 					HeadlessCaptureComp.Get(),
@@ -3475,6 +3481,7 @@ namespace ADO_NS
 					Inventory.MeshDeformerComponents.Num(),
 					Report.MedianFrameMs,
 					Report.MedianGpuMs,
+					Report.MedianGameThreadMs,
 					WeakWorld,
 					Ctx,
 					HeadlessCaptureComp.Get(),
@@ -3557,6 +3564,7 @@ namespace ADO_NS
 					Inventory.ClothComponents.Num(),
 					Report.MedianFrameMs,
 					Report.MedianGpuMs,
+					Report.MedianGameThreadMs,
 					WeakWorld,
 					Ctx,
 					HeadlessCaptureComp.Get(),
@@ -3634,6 +3642,7 @@ namespace ADO_NS
 					Inventory.GroomComponents.Num(),
 					Report.MedianFrameMs,
 					Report.MedianGpuMs,
+					Report.MedianGameThreadMs,
 					WeakWorld,
 					Ctx,
 					HeadlessCaptureComp.Get(),
@@ -3683,6 +3692,7 @@ namespace ADO_NS
 					Inventory.NiagaraComponents.Num(),
 					Report.MedianFrameMs,
 					Report.MedianGpuMs,
+					Report.MedianGameThreadMs,
 					WeakWorld,
 					Ctx,
 					HeadlessCaptureComp.Get(),
@@ -3741,6 +3751,7 @@ namespace ADO_NS
 					Inventory.DynamicShadowLightComponents.Num(),
 					Report.MedianFrameMs,
 					Report.MedianGpuMs,
+					Report.MedianGameThreadMs,
 					WeakWorld,
 					Ctx,
 					HeadlessCaptureComp.Get(),
@@ -3784,6 +3795,7 @@ namespace ADO_NS
 					Inventory.HiddenSimulatingClothComponents.Num(),
 					Report.MedianFrameMs,
 					Report.MedianGpuMs,
+					Report.MedianGameThreadMs,
 					WeakWorld,
 					Ctx,
 					HeadlessCaptureComp.Get(),
@@ -3871,6 +3883,7 @@ namespace ADO_NS
 					Cand.ComponentCount,
 					Report.MedianFrameMs,
 					Report.MedianGpuMs,
+					Report.MedianGameThreadMs,
 					WeakWorld,
 					Ctx,
 					HeadlessCaptureComp.Get(),
@@ -4492,6 +4505,610 @@ namespace ADO_NS
 			return Err;
 		}
 		return CompareFramePerformanceReports(BaseRep, CurrRep, RegressionThresholdPct);
+	}
+
+	FComponentPerfDeltaReport RunComponentVisibilityPerformanceDeltaOptics(
+		UPrimitiveComponent* TargetComponent,
+		const FComponentPerfDeltaConfig& Config)
+	{
+		using namespace PerfOpticsInternal;
+
+		FComponentPerfDeltaReport Report;
+		auto SerializeCompPerfJson = [](FComponentPerfDeltaReport& Rep)
+		{
+			TSharedRef<FJsonObject> Root = MakeShared<FJsonObject>();
+			Root->SetBoolField(TEXT("passed"), Rep.bPassed);
+			Root->SetBoolField(TEXT("used_hardware_rhi"), Rep.bUsedHardwareRhi);
+			Root->SetStringField(TEXT("execution_mode"), Rep.ExecutionMode);
+			Root->SetStringField(TEXT("target_component"), Rep.TargetComponentName);
+			Root->SetStringField(TEXT("owner_actor"), Rep.OwnerActorName);
+			Root->SetStringField(TEXT("failure_code"), Rep.FailureCode);
+			TArray<TSharedPtr<FJsonValue>> CodesArr;
+			for (const FString& C : Rep.FailureCodes) CodesArr.Add(MakeShared<FJsonValueString>(C));
+			Root->SetArrayField(TEXT("failure_codes"), CodesArr);
+			Root->SetNumberField(TEXT("visible_median_frame_ms"), Rep.VisibleMedianFrameMs);
+			Root->SetNumberField(TEXT("visible_median_fps"), Rep.VisibleMedianFps);
+			Root->SetNumberField(TEXT("visible_median_gpu_ms"), Rep.VisibleMedianGpuMs);
+			Root->SetNumberField(TEXT("visible_median_game_thread_ms"), Rep.VisibleMedianGameThreadMs);
+			Root->SetNumberField(TEXT("visible_median_render_thread_ms"), Rep.VisibleMedianRenderThreadMs);
+			Root->SetNumberField(TEXT("visible_draw_calls"), Rep.VisibleDrawCalls);
+			Root->SetNumberField(TEXT("visible_primitives"), Rep.VisiblePrimitives);
+			Root->SetNumberField(TEXT("hidden_median_frame_ms"), Rep.HiddenMedianFrameMs);
+			Root->SetNumberField(TEXT("hidden_median_fps"), Rep.HiddenMedianFps);
+			Root->SetNumberField(TEXT("hidden_median_gpu_ms"), Rep.HiddenMedianGpuMs);
+			Root->SetNumberField(TEXT("hidden_median_game_thread_ms"), Rep.HiddenMedianGameThreadMs);
+			Root->SetNumberField(TEXT("hidden_median_render_thread_ms"), Rep.HiddenMedianRenderThreadMs);
+			Root->SetNumberField(TEXT("hidden_draw_calls"), Rep.HiddenDrawCalls);
+			Root->SetNumberField(TEXT("hidden_primitives"), Rep.HiddenPrimitives);
+			Root->SetNumberField(TEXT("added_frame_ms"), Rep.AddedFrameMs);
+			Root->SetNumberField(TEXT("added_gpu_ms"), Rep.AddedGpuMs);
+			Root->SetNumberField(TEXT("added_game_thread_ms"), Rep.AddedGameThreadMs);
+			Root->SetNumberField(TEXT("added_render_thread_ms"), Rep.AddedRenderThreadMs);
+			Root->SetNumberField(TEXT("fps_drop_from_hidden"), Rep.FpsDropFromHidden);
+			Root->SetNumberField(TEXT("added_draw_calls"), Rep.AddedDrawCalls);
+			Root->SetNumberField(TEXT("added_primitives"), Rep.AddedPrimitives);
+			Root->SetBoolField(TEXT("has_mesh_deformer"), Rep.bHasMeshDeformer);
+			Root->SetBoolField(TEXT("has_active_cloth_sim"), Rep.bHasActiveClothSim);
+			Root->SetNumberField(TEXT("deformer_only_delta_frame_ms"), Rep.DeformerOnlyDeltaFrameMs);
+			Root->SetNumberField(TEXT("deformer_only_delta_gpu_ms"), Rep.DeformerOnlyDeltaGpuMs);
+			Root->SetNumberField(TEXT("cloth_sim_only_delta_frame_ms"), Rep.ClothSimOnlyDeltaFrameMs);
+			Root->SetNumberField(TEXT("cloth_sim_only_delta_game_thread_ms"), Rep.ClothSimOnlyDeltaGameThreadMs);
+			Root->SetNumberField(TEXT("cloth_sim_only_delta_gpu_ms"), Rep.ClothSimOnlyDeltaGpuMs);
+			Root->SetStringField(TEXT("primary_cost_bucket"), Rep.PrimaryCostBucket);
+			TArray<TSharedPtr<FJsonValue>> PassArr;
+			for (const FPerfPassDeltaEntry& PD : Rep.TopAddedGpuPasses)
+			{
+				TSharedRef<FJsonObject> PO = MakeShared<FJsonObject>();
+				PO->SetStringField(TEXT("event_name"), PD.EventName);
+				PO->SetStringField(TEXT("full_path"), PD.FullPath);
+				PO->SetStringField(TEXT("queue"), PD.Queue);
+				PO->SetNumberField(TEXT("hidden_self_ms"), PD.BaselineSelfMs);
+				PO->SetNumberField(TEXT("visible_self_ms"), PD.CurrentSelfMs);
+				PO->SetNumberField(TEXT("added_self_ms"), PD.DeltaSelfMs);
+				PO->SetNumberField(TEXT("added_inclusive_ms"), PD.DeltaInclusiveMs);
+				PassArr.Add(MakeShared<FJsonValueObject>(PO));
+			}
+			Root->SetArrayField(TEXT("top_added_gpu_passes"), PassArr);
+			Rep.SummaryJson.Reset();
+			const TSharedRef<TJsonWriter<>> Writer = TJsonWriterFactory<>::Create(&Rep.SummaryJson);
+			FJsonSerializer::Serialize(Root, Writer);
+		};
+
+		auto FailComp = [&](const TCHAR* Code, const FString& Msg) -> FComponentPerfDeltaReport
+		{
+			Report.bPassed = false;
+			Report.FailureCode = Code;
+			Report.FailureCodes.AddUnique(Code);
+			Report.SummaryLog = FString::Printf(TEXT("[AgentDataOptics — ComponentPerfDelta] FAIL (%s): %s"), Code, *Msg);
+			SerializeCompPerfJson(Report);
+			return Report;
+		};
+
+		if (!IsValid(TargetComponent) || TargetComponent->IsTemplate() || !TargetComponent->IsRegistered())
+		{
+			return FailComp(TEXT("PERF_COMPONENT_INVALID_TARGET"), TEXT("TargetComponent must be a live registered UPrimitiveComponent."));
+		}
+		UWorld* World = TargetComponent->GetWorld();
+		if (!IsValid(World))
+		{
+			return FailComp(TEXT("PERF_COMPONENT_INVALID_TARGET"), TEXT("TargetComponent does not belong to a valid UWorld."));
+		}
+
+		Report.TargetComponentName = TargetComponent->GetName();
+		Report.OwnerActorName = TargetComponent->GetOwner() ? TargetComponent->GetOwner()->GetName() : TEXT("None");
+		const bool bHardwareRhi = !GUsingNullRHI && (GDynamicRHI != nullptr) && FApp::CanEverRender();
+		Report.bUsedHardwareRhi = bHardwareRhi;
+
+		const int32 WarmupFrames = FMath::Clamp(Config.WarmupFrames, 0, 24);
+		const int32 SampleFrames = FMath::Clamp(Config.SampleFrames, 2, 60);
+
+		// Build execution camera context; auto-frame TargetComponent when caller did not specify an explicit camera
+		// so headless -RenderOffscreen runs actually render the target garment/actor inside the frustum!
+		FPerfOpticsConfig ExecCfg;
+		ExecCfg.bHasExplicitCamera = Config.bHasExplicitCamera;
+		ExecCfg.CameraLocation = Config.CameraLocation;
+		ExecCfg.CameraRotation = Config.CameraRotation;
+		ExecCfg.CameraFovDeg = Config.CameraFovDeg;
+		if (!ExecCfg.bHasExplicitCamera)
+		{
+			const FBox TargetBox = TargetComponent->Bounds.GetBox();
+			if (TargetBox.IsValid && TargetBox.GetSize().Size() > 1.0)
+			{
+				const FVector Ctr = TargetBox.GetCenter();
+				const double Span = FMath::Max(TargetBox.GetSize().GetMax(), 40.0);
+				const FVector FwdDir = TargetComponent->GetOwner()
+					? (TargetComponent->GetOwner()->GetActorForwardVector() + TargetComponent->GetOwner()->GetActorRightVector()).GetSafeNormal()
+					: (TargetComponent->GetForwardVector() + TargetComponent->GetRightVector()).GetSafeNormal();
+				const FVector CamDir = FwdDir.IsNearlyZero() ? FVector::RightVector : FwdDir.GetSafeNormal();
+				const double Dist = Span * 1.65;
+				ExecCfg.bHasExplicitCamera = true;
+				ExecCfg.CameraLocation = Ctr + CamDir * Dist + FVector(0.0, 0.0, Span * 0.08);
+				ExecCfg.CameraRotation = (Ctr - ExecCfg.CameraLocation).Rotation();
+				ExecCfg.CameraFovDeg = 45.0f;
+			}
+		}
+
+		FScopedIntCVarOverrides ScopedPerfCVars(/*bInFlushBeforeAndAfter=*/false);
+#if WITH_EDITOR
+		bool bSavedThrottleBg = false;
+		bool bOverrodeThrottleBg = false;
+#endif
+		if (Config.bOverrideBackgroundThrottleAndVsync)
+		{
+			ScopedPerfCVars.OverrideIntIfNotEqual(TEXT("r.VSync"), 0);
+			ScopedPerfCVars.OverrideIntIfNotEqual(TEXT("r.VSyncEditor"), 0);
+			if (GetCVarFloatOrDefault(TEXT("t.MaxFPS"), 0.0f) > 0.0f)
+			{
+				ScopedPerfCVars.OverrideFloatIfNotEqual(TEXT("t.MaxFPS"), 0.0f);
+			}
+#if WITH_EDITOR
+			if (UEditorPerformanceSettings* PerfSettings = GetMutableDefault<UEditorPerformanceSettings>())
+			{
+				bSavedThrottleBg = (PerfSettings->bThrottleCPUWhenNotForeground != 0);
+				if (bSavedThrottleBg)
+				{
+					PerfSettings->bThrottleCPUWhenNotForeground = false;
+					bOverrodeThrottleBg = true;
+				}
+			}
+#endif
+		}
+
+		const FResolvedCameraAndViewport Ctx = ResolveExecutionContext(World, ExecCfg, bHardwareRhi);
+		Report.ExecutionMode = Ctx.ExecutionMode;
+
+#if WITH_EDITOR
+		bool bRestoredEditorCam = false;
+		FVector SavedEditorCamLoc = FVector::ZeroVector;
+		FRotator SavedEditorCamRot = FRotator::ZeroRotator;
+		float SavedEditorCamFov = 90.0f;
+		if (ExecCfg.bHasExplicitCamera && Ctx.EditorViewportClient != nullptr && GEditor != nullptr &&
+			GEditor->GetLevelViewportClients().Contains(Ctx.EditorViewportClient))
+		{
+			SavedEditorCamLoc = Ctx.EditorViewportClient->GetViewLocation();
+			SavedEditorCamRot = Ctx.EditorViewportClient->GetViewRotation();
+			SavedEditorCamFov = Ctx.EditorViewportClient->ViewFOV;
+			Ctx.EditorViewportClient->SetViewLocation(Ctx.CamLoc);
+			Ctx.EditorViewportClient->SetViewRotation(Ctx.CamRot);
+			Ctx.EditorViewportClient->ViewFOV = Ctx.FovDeg;
+			bRestoredEditorCam = true;
+		}
+#endif
+
+		const bool bRayTracingEnabled =
+			(GetCVarIntOrDefault(TEXT("r.RayTracing"), 0) != 0) &&
+			(GetCVarIntOrDefault(TEXT("r.RayTracing.Enable"), 1) != 0);
+
+		TStrongObjectPtr<UTextureRenderTarget2D> HeadlessRT;
+		TStrongObjectPtr<USceneCaptureComponent2D> HeadlessCaptureComp;
+		if (bHardwareRhi && Ctx.ResolveLiveViewport() == nullptr && World->Scene != nullptr)
+		{
+			HeadlessRT.Reset(NewObject<UTextureRenderTarget2D>(GetTransientPackage(), NAME_None, RF_Transient));
+			HeadlessRT->RenderTargetFormat = ETextureRenderTargetFormat::RTF_RGBA16f;
+			HeadlessRT->ClearColor = FLinearColor::Black;
+			HeadlessRT->bAutoGenerateMips = false;
+			HeadlessRT->InitAutoFormat(FMath::Clamp(Ctx.ViewportResolution.X, 256, 3840), FMath::Clamp(Ctx.ViewportResolution.Y, 256, 2160));
+			HeadlessRT->UpdateResourceImmediate(true);
+
+			HeadlessCaptureComp.Reset(NewObject<USceneCaptureComponent2D>(World, NAME_None, RF_Transient));
+			HeadlessCaptureComp->ProjectionType = ECameraProjectionMode::Perspective;
+			HeadlessCaptureComp->FOVAngle = Ctx.FovDeg;
+			HeadlessCaptureComp->CaptureSource = ESceneCaptureSource::SCS_FinalToneCurveHDR;
+			HeadlessCaptureComp->bCaptureEveryFrame = false;
+			HeadlessCaptureComp->bCaptureOnMovement = false;
+			HeadlessCaptureComp->bAlwaysPersistRenderingState = true;
+			HeadlessCaptureComp->bUseRayTracingIfEnabled = bRayTracingEnabled;
+			HeadlessCaptureComp->TextureTarget = HeadlessRT.Get();
+			HeadlessCaptureComp->ShowFlags = FEngineShowFlags(ESFIM_Game);
+			ApplyViewMode(VMI_Lit, /*bPerspective=*/true, HeadlessCaptureComp->ShowFlags);
+			HeadlessCaptureComp->ShowFlags.SetMotionBlur(false);
+			HeadlessCaptureComp->PostProcessBlendWeight = 1.0f;
+			HeadlessCaptureComp->PostProcessSettings.bOverride_DynamicGlobalIlluminationMethod = true;
+			HeadlessCaptureComp->PostProcessSettings.DynamicGlobalIlluminationMethod =
+				static_cast<EDynamicGlobalIlluminationMethod::Type>(FMath::Clamp(GetCVarIntOrDefault(TEXT("r.DynamicGlobalIlluminationMethod"), 1), 0, 3));
+			HeadlessCaptureComp->PostProcessSettings.bOverride_ReflectionMethod = true;
+			HeadlessCaptureComp->PostProcessSettings.ReflectionMethod =
+				static_cast<EReflectionMethod::Type>(FMath::Clamp(GetCVarIntOrDefault(TEXT("r.ReflectionMethod"), 1), 0, 2));
+			HeadlessCaptureComp->RegisterComponentWithWorld(World);
+			HeadlessCaptureComp->SetWorldLocationAndRotation(Ctx.CamLoc, Ctx.CamRot);
+		}
+
+		// Snapshot TargetComponent's initial visibility, tick, cloth, and deformer state so ON_SCOPE_EXIT restores everything!
+		TWeakObjectPtr<UWorld> WeakWorld(World);
+		TWeakObjectPtr<UPrimitiveComponent> WeakTarget(TargetComponent);
+		USkinnedMeshComponent* TargetSkinned = Cast<USkinnedMeshComponent>(TargetComponent);
+		USkeletalMeshComponent* TargetSkel = Cast<USkeletalMeshComponent>(TargetComponent);
+		const bool bTargetIsChaosCloth = IsChaosClothComponent(TargetComponent);
+		const bool bInitVisibleFlag = TargetComponent->GetVisibleFlag();
+		const bool bInitHiddenInGame = (TargetComponent->bHiddenInGame != 0);
+		const bool bInitTickEnabled = TargetComponent->IsComponentTickEnabled();
+		bool bInitClothSuspended = false;
+		if (TargetSkel != nullptr)
+		{
+			bInitClothSuspended = TargetSkel->IsClothingSimulationSuspended();
+			Report.bHasActiveClothSim = (!TargetSkel->bDisableClothSimulation && TargetSkel->GetClothingSimulationInteractor() != nullptr);
+		}
+		else if (bTargetIsChaosCloth)
+		{
+			InvokeZeroArgBoolUFunction(TargetComponent, TEXT("IsSimulationSuspended"), bInitClothSuspended);
+			Report.bHasActiveClothSim = true;
+		}
+
+		const FBoolProperty* SetDeformerProp = FindFProperty<FBoolProperty>(USkinnedMeshComponent::StaticClass(), TEXT("bSetMeshDeformer"));
+		const FBoolProperty* AlwaysUseProp = FindFProperty<FBoolProperty>(USkinnedMeshComponent::StaticClass(), TEXT("bAlwaysUseMeshDeformer"));
+		const FObjectPropertyBase* DeformerObjProp = FindFProperty<FObjectPropertyBase>(USkinnedMeshComponent::StaticClass(), TEXT("MeshDeformer"));
+		const FObjectPropertyBase* SettingsObjProp = FindFProperty<FObjectPropertyBase>(USkinnedMeshComponent::StaticClass(), TEXT("MeshDeformerInstanceSettings"));
+		FSavedDeformerState SavedDeformer;
+		if (TargetSkinned != nullptr)
+		{
+			SavedDeformer.Comp = TargetSkinned;
+			SavedDeformer.SavedDeformer = TargetSkinned->GetComponentMeshDeformer();
+			SavedDeformer.bSavedSetMeshDeformer = SetDeformerProp ? SetDeformerProp->GetPropertyValue_InContainer(TargetSkinned) : SavedDeformer.SavedDeformer.IsValid();
+			SavedDeformer.bSavedAlwaysUseMeshDeformer = AlwaysUseProp ? AlwaysUseProp->GetPropertyValue_InContainer(TargetSkinned) : TargetSkinned->GetAlwaysUseMeshDeformer();
+			SavedDeformer.SavedOriginalSettings.Reset(TargetSkinned->GetMeshDeformerInstanceSettings());
+			Report.bHasMeshDeformer = (SavedDeformer.SavedDeformer.IsValid() || HasValidActiveMeshDeformer(TargetSkinned, World->IsGameWorld()));
+		}
+
+		auto RestoreDeformer = [&]()
+		{
+			if (USkinnedMeshComponent* Sk = SavedDeformer.Comp.Get())
+			{
+				if (SetDeformerProp && AlwaysUseProp && DeformerObjProp && SettingsObjProp)
+				{
+					AlwaysUseProp->SetPropertyValue_InContainer(Sk, SavedDeformer.bSavedAlwaysUseMeshDeformer);
+					SetDeformerProp->SetPropertyValue_InContainer(Sk, SavedDeformer.bSavedSetMeshDeformer);
+					DeformerObjProp->SetObjectPropertyValue_InContainer(Sk, SavedDeformer.SavedDeformer.Get());
+					SettingsObjProp->SetObjectPropertyValue_InContainer(Sk, SavedDeformer.SavedOriginalSettings.Get());
+					if (Sk->IsRegistered()) Sk->ReregisterComponent();
+					else Sk->MarkRenderStateDirty();
+				}
+				else
+				{
+					Sk->SetAlwaysUseMeshDeformer(SavedDeformer.bSavedAlwaysUseMeshDeformer);
+					if (SavedDeformer.bSavedSetMeshDeformer) Sk->SetMeshDeformer(SavedDeformer.SavedDeformer.Get());
+					else Sk->UnsetMeshDeformer();
+				}
+			}
+		};
+
+		auto SetClothSuspended = [&](bool bSuspend)
+		{
+			if (UPrimitiveComponent* T = WeakTarget.Get(); IsValid(T))
+			{
+				if (USkeletalMeshComponent* Sk = Cast<USkeletalMeshComponent>(T))
+				{
+					if (bSuspend) Sk->SuspendClothingSimulation();
+					else Sk->ResumeClothingSimulation();
+				}
+				else if (bTargetIsChaosCloth)
+				{
+					InvokeZeroArgVoidUFunction(T, bSuspend ? TEXT("SuspendSimulation") : TEXT("ResumeSimulation"));
+				}
+			}
+		};
+
+		const bool bBracketOuterEngineLoopFrame = bHardwareRhi && !IsRunningCommandlet();
+		if (bBracketOuterEngineLoopFrame)
+		{
+			ENQUEUE_RENDER_COMMAND(ADOPerfCompCloseEnclosingFrame)(
+				[](FRHICommandListImmediate& RHICmdList)
+				{
+					FCoreDelegates::OnEndFrameRT.Broadcast();
+					RHICmdList.EndFrame();
+				});
+			FlushRenderingCommands();
+		}
+
+		bool bModifiedDeformer = false;
+		ON_SCOPE_EXIT
+		{
+			if (bModifiedDeformer)
+			{
+				RestoreDeformer();
+			}
+			if (UPrimitiveComponent* T = WeakTarget.Get(); IsValid(T))
+			{
+				T->SetVisibility(bInitVisibleFlag, /*bPropagateToChildren=*/false);
+				T->SetHiddenInGame(bInitHiddenInGame, /*bPropagateToChildren=*/false);
+				T->SetComponentTickEnabled(bInitTickEnabled);
+				SetClothSuspended(bInitClothSuspended);
+			}
+#if WITH_EDITOR
+			if (bRestoredEditorCam && Ctx.EditorViewportClient != nullptr && GEditor != nullptr &&
+				GEditor->GetLevelViewportClients().Contains(Ctx.EditorViewportClient))
+			{
+				Ctx.EditorViewportClient->SetViewLocation(SavedEditorCamLoc);
+				Ctx.EditorViewportClient->SetViewRotation(SavedEditorCamRot);
+				Ctx.EditorViewportClient->ViewFOV = SavedEditorCamFov;
+			}
+			if (bOverrodeThrottleBg)
+			{
+				if (UEditorPerformanceSettings* PerfSettings = GetMutableDefault<UEditorPerformanceSettings>())
+				{
+					PerfSettings->bThrottleCPUWhenNotForeground = bSavedThrottleBg;
+				}
+			}
+#endif
+			if (HeadlessCaptureComp.IsValid())
+			{
+				HeadlessCaptureComp->TextureTarget = nullptr;
+				HeadlessCaptureComp->DestroyComponent();
+			}
+			if (HeadlessRT.IsValid())
+			{
+				HeadlessRT->ReleaseResource();
+			}
+			if (bBracketOuterEngineLoopFrame)
+			{
+				++GFrameCounter;
+				const uint64 ReopenCounter = GFrameCounter;
+				ENQUEUE_RENDER_COMMAND(ADOPerfCompReopenEnclosingFrame)(
+					[ReopenCounter](FRHICommandListImmediate& RHICmdList)
+					{
+						GFrameCounterRenderThread = ReopenCounter;
+						++GFrameNumberRenderThread;
+						FCoreDelegates::OnBeginFrameRT.Broadcast();
+					});
+			}
+			if (UWorld* W = WeakWorld.Get()) W->SendAllEndOfFrameUpdates();
+			if (bHardwareRhi) FlushRenderingCommands();
+		};
+
+		// State A: Target Visible + Active
+		if (!bInitVisibleFlag) TargetComponent->SetVisibility(true, false);
+		if (bInitHiddenInGame) TargetComponent->SetHiddenInGame(false, false);
+		if (!bInitTickEnabled) TargetComponent->SetComponentTickEnabled(true);
+		if (bInitClothSuspended) SetClothSuspended(false);
+		World->SendAllEndOfFrameUpdates();
+		if (bHardwareRhi) FlushRenderingCommands();
+
+		const FFrameTimingBatch VisBatch = RunTimingBatch(
+			WeakWorld, Ctx, HeadlessCaptureComp.Get(), bHardwareRhi, WarmupFrames, SampleFrames);
+		if (VisBatch.bWorldInvalidated || !WeakWorld.IsValid() || !WeakTarget.IsValid() || VisBatch.FrameMs.Num() == 0)
+		{
+			return FailComp(TEXT("PERF_COMPONENT_INVALID_TARGET"), TEXT("World or TargetComponent became invalid during Visible measurement."));
+		}
+		Report.VisibleMedianFrameMs = ComputePercentile(VisBatch.FrameMs, 0.50f);
+		Report.VisibleMedianFps = (Report.VisibleMedianFrameMs > 1.0e-3f) ? (1000.0f / Report.VisibleMedianFrameMs) : 0.0f;
+		Report.VisibleMedianGpuMs = ComputePercentile(VisBatch.GpuMs, 0.50f);
+		Report.VisibleMedianGameThreadMs = ComputePercentile(VisBatch.GameThreadMs, 0.50f);
+		Report.VisibleMedianRenderThreadMs = ComputePercentile(VisBatch.RenderThreadMs, 0.50f);
+		Report.VisibleDrawCalls = VisBatch.LastDrawCalls;
+		Report.VisiblePrimitives = VisBatch.LastPrimitives;
+
+		TArray<FPerfGpuPassEntry> VisPasses;
+#if WITH_PROFILEGPU
+		if (bHardwareRhi)
+		{
+			FString VisProfJson;
+			if (CaptureProfileGpuJsonForOneFrame(WeakWorld, Ctx, HeadlessCaptureComp.Get(), VisProfJson))
+			{
+				float DummyTotal = 0.0f;
+				ParseProfileGpuJsonTree(VisProfJson, DummyTotal, VisPasses, 32, nullptr);
+			}
+		}
+#endif
+
+		// State B: Target Hidden + Cloth Suspended + Tick Disabled
+		if (UPrimitiveComponent* T = WeakTarget.Get(); IsValid(T))
+		{
+			T->SetVisibility(false, false);
+			T->SetHiddenInGame(true, false);
+			T->SetComponentTickEnabled(false);
+			SetClothSuspended(true);
+		}
+		if (UWorld* W = WeakWorld.Get()) W->SendAllEndOfFrameUpdates();
+		if (bHardwareRhi) FlushRenderingCommands();
+
+		const FFrameTimingBatch HidBatch = RunTimingBatch(
+			WeakWorld, Ctx, HeadlessCaptureComp.Get(), bHardwareRhi, WarmupFrames, SampleFrames);
+		if (HidBatch.bWorldInvalidated || !WeakWorld.IsValid() || !WeakTarget.IsValid() || HidBatch.FrameMs.Num() == 0)
+		{
+			return FailComp(TEXT("PERF_COMPONENT_INVALID_TARGET"), TEXT("World or TargetComponent became invalid during Hidden measurement."));
+		}
+		Report.HiddenMedianFrameMs = ComputePercentile(HidBatch.FrameMs, 0.50f);
+		Report.HiddenMedianFps = (Report.HiddenMedianFrameMs > 1.0e-3f) ? (1000.0f / Report.HiddenMedianFrameMs) : 0.0f;
+		Report.HiddenMedianGpuMs = ComputePercentile(HidBatch.GpuMs, 0.50f);
+		Report.HiddenMedianGameThreadMs = ComputePercentile(HidBatch.GameThreadMs, 0.50f);
+		Report.HiddenMedianRenderThreadMs = ComputePercentile(HidBatch.RenderThreadMs, 0.50f);
+		Report.HiddenDrawCalls = HidBatch.LastDrawCalls;
+		Report.HiddenPrimitives = HidBatch.LastPrimitives;
+
+		TArray<FPerfGpuPassEntry> HidPasses;
+		float HidTruncFloor = 0.0f;
+#if WITH_PROFILEGPU
+		if (bHardwareRhi)
+		{
+			FString HidProfJson;
+			if (CaptureProfileGpuJsonForOneFrame(WeakWorld, Ctx, HeadlessCaptureComp.Get(), HidProfJson))
+			{
+				float DummyTotal = 0.0f;
+				ParseProfileGpuJsonTree(HidProfJson, DummyTotal, HidPasses, 32, &HidTruncFloor);
+			}
+		}
+#endif
+
+		// Restore Target Visible + Active before sub-bucket isolation
+		if (UPrimitiveComponent* T = WeakTarget.Get(); IsValid(T))
+		{
+			T->SetVisibility(true, false);
+			T->SetHiddenInGame(false, false);
+			T->SetComponentTickEnabled(true);
+			SetClothSuspended(false);
+		}
+		if (UWorld* W = WeakWorld.Get()) W->SendAllEndOfFrameUpdates();
+		if (bHardwareRhi) FlushRenderingCommands();
+
+		// Sub-bucket C1: MeshDeformer OFF only (mesh stays visible & cloth stays simulating)
+		const int32 SubWarm = FMath::Clamp(WarmupFrames, 1, 4);
+		const int32 SubSamp = FMath::Clamp(SampleFrames / 2, 3, 12);
+		if (Config.bIsolateDeformerAndClothSubBuckets && Report.bHasMeshDeformer && SavedDeformer.Comp.IsValid())
+		{
+			if (USkinnedMeshComponent* Sk = SavedDeformer.Comp.Get())
+			{
+				if (AlwaysUseProp) AlwaysUseProp->SetPropertyValue_InContainer(Sk, false);
+				Sk->SetMeshDeformer(nullptr);
+				bModifiedDeformer = true;
+			}
+			if (UWorld* W = WeakWorld.Get()) W->SendAllEndOfFrameUpdates();
+			if (bHardwareRhi) FlushRenderingCommands();
+
+			const FFrameTimingBatch NoDefBatch = RunTimingBatch(
+				WeakWorld, Ctx, HeadlessCaptureComp.Get(), bHardwareRhi, SubWarm, SubSamp);
+			if (!NoDefBatch.bWorldInvalidated && NoDefBatch.FrameMs.Num() > 0)
+			{
+				Report.DeformerOnlyDeltaFrameMs = Report.VisibleMedianFrameMs - ComputePercentile(NoDefBatch.FrameMs, 0.50f);
+				Report.DeformerOnlyDeltaGpuMs = Report.VisibleMedianGpuMs - ComputePercentile(NoDefBatch.GpuMs, 0.50f);
+			}
+			RestoreDeformer();
+			bModifiedDeformer = false;
+			if (UWorld* W = WeakWorld.Get()) W->SendAllEndOfFrameUpdates();
+			if (bHardwareRhi) FlushRenderingCommands();
+		}
+
+		// Sub-bucket C2: ChaosCloth Simulation Suspended only (mesh stays visible & deformer stays active)
+		if (Config.bIsolateDeformerAndClothSubBuckets && Report.bHasActiveClothSim && WeakTarget.IsValid())
+		{
+			SetClothSuspended(true);
+			if (UWorld* W = WeakWorld.Get()) W->SendAllEndOfFrameUpdates();
+			if (bHardwareRhi) FlushRenderingCommands();
+
+			const FFrameTimingBatch NoClothBatch = RunTimingBatch(
+				WeakWorld, Ctx, HeadlessCaptureComp.Get(), bHardwareRhi, SubWarm, SubSamp);
+			if (!NoClothBatch.bWorldInvalidated && NoClothBatch.FrameMs.Num() > 0)
+			{
+				Report.ClothSimOnlyDeltaFrameMs = Report.VisibleMedianFrameMs - ComputePercentile(NoClothBatch.FrameMs, 0.50f);
+				Report.ClothSimOnlyDeltaGameThreadMs = Report.VisibleMedianGameThreadMs - ComputePercentile(NoClothBatch.GameThreadMs, 0.50f);
+				Report.ClothSimOnlyDeltaGpuMs = Report.VisibleMedianGpuMs - ComputePercentile(NoClothBatch.GpuMs, 0.50f);
+			}
+			SetClothSuspended(false);
+		}
+
+		// Compute visibility cost deltas & ProfileGPU pass attribution
+		Report.AddedFrameMs = Report.VisibleMedianFrameMs - Report.HiddenMedianFrameMs;
+		Report.AddedGpuMs = Report.VisibleMedianGpuMs - Report.HiddenMedianGpuMs;
+		Report.AddedGameThreadMs = Report.VisibleMedianGameThreadMs - Report.HiddenMedianGameThreadMs;
+		Report.AddedRenderThreadMs = Report.VisibleMedianRenderThreadMs - Report.HiddenMedianRenderThreadMs;
+		Report.FpsDropFromHidden = Report.HiddenMedianFps - Report.VisibleMedianFps;
+		Report.AddedDrawCalls = Report.VisibleDrawCalls - Report.HiddenDrawCalls;
+		Report.AddedPrimitives = Report.VisiblePrimitives - Report.HiddenPrimitives;
+
+		if (!VisPasses.IsEmpty() && !HidPasses.IsEmpty())
+		{
+			TMap<FString, const FPerfGpuPassEntry*> HidMap;
+			for (const FPerfGpuPassEntry& P : HidPasses)
+			{
+				const FString Key = P.Queue + TEXT("|") + StripVolatileFramePrefix(P.FullPath.IsEmpty() ? P.EventName : P.FullPath);
+				HidMap.Add(Key, &P);
+			}
+			TArray<FPerfPassDeltaEntry> AddedPasses;
+			for (const FPerfGpuPassEntry& VP : VisPasses)
+			{
+				const FString NormPath = StripVolatileFramePrefix(VP.FullPath.IsEmpty() ? VP.EventName : VP.FullPath);
+				const FString Key = VP.Queue + TEXT("|") + NormPath;
+				const FPerfGpuPassEntry* HP = HidMap.FindRef(Key);
+				const float BaseSelf = HP ? HP->ExclusiveSelfMs : HidTruncFloor;
+				const float DeltaSelf = VP.ExclusiveSelfMs - BaseSelf;
+				if (DeltaSelf > 0.05f)
+				{
+					FPerfPassDeltaEntry D;
+					D.EventName = VP.EventName;
+					D.FullPath = NormPath;
+					D.Queue = VP.Queue;
+					D.BaselineSelfMs = BaseSelf;
+					D.CurrentSelfMs = VP.ExclusiveSelfMs;
+					D.DeltaSelfMs = DeltaSelf;
+					D.DeltaInclusiveMs = HP ? (VP.InclusiveMs - HP->InclusiveMs) : VP.InclusiveMs;
+					D.BaselineDispatchCount = HP ? HP->DispatchCount : 0;
+					D.CurrentDispatchCount = VP.DispatchCount;
+					AddedPasses.Add(MoveTemp(D));
+				}
+			}
+			AddedPasses.Sort([](const FPerfPassDeltaEntry& A, const FPerfPassDeltaEntry& B)
+			{
+				return A.DeltaSelfMs > B.DeltaSelfMs;
+			});
+			const int32 KeepN = FMath::Min(8, AddedPasses.Num());
+			for (int32 i = 0; i < KeepN; ++i)
+			{
+				Report.TopAddedGpuPasses.Add(MoveTemp(AddedPasses[i]));
+			}
+		}
+
+		// Classify dominant cost bucket
+		if (Report.AddedFrameMs < 0.5f && Report.AddedGpuMs < 0.5f && Report.AddedGameThreadMs < 0.5f)
+		{
+			Report.PrimaryCostBucket = TEXT("Negligible");
+		}
+		else if (Report.bHasMeshDeformer &&
+			(Report.DeformerOnlyDeltaGpuMs >= FMath::Max(1.0f, Report.AddedGpuMs * 0.45f) ||
+			 Report.DeformerOnlyDeltaFrameMs >= FMath::Max(1.0f, Report.AddedFrameMs * 0.45f)))
+		{
+			Report.PrimaryCostBucket = TEXT("MeshDeformer");
+		}
+		else if (Report.bHasActiveClothSim &&
+			(Report.ClothSimOnlyDeltaGameThreadMs >= FMath::Max(1.0f, Report.AddedGameThreadMs * 0.45f) ||
+			 Report.ClothSimOnlyDeltaFrameMs >= FMath::Max(1.0f, Report.AddedFrameMs * 0.45f)))
+		{
+			Report.PrimaryCostBucket = TEXT("ChaosClothCpu");
+		}
+		else if (Report.AddedGameThreadMs > Report.AddedGpuMs && Report.AddedGameThreadMs >= 1.5f)
+		{
+			Report.PrimaryCostBucket = TEXT("GameThreadHelper");
+		}
+		else
+		{
+			Report.PrimaryCostBucket = TEXT("ShaderOrGeometry");
+		}
+
+		// Evaluate pass/fail gates
+		if (Config.MaxAllowedAddedFrameMs > 0.0f && Report.AddedFrameMs > Config.MaxAllowedAddedFrameMs)
+		{
+			Report.FailureCodes.AddUnique(TEXT("PERF_COMPONENT_FRAME_COST_EXCEEDED"));
+		}
+		if (Config.MaxAllowedAddedGpuMs > 0.0f && Report.AddedGpuMs > Config.MaxAllowedAddedGpuMs)
+		{
+			Report.FailureCodes.AddUnique(TEXT("PERF_COMPONENT_GPU_COST_EXCEEDED"));
+		}
+		if (Config.MaxAllowedAddedGameThreadMs > 0.0f && Report.AddedGameThreadMs > Config.MaxAllowedAddedGameThreadMs)
+		{
+			Report.FailureCodes.AddUnique(TEXT("PERF_COMPONENT_GAMETHREAD_COST_EXCEEDED"));
+		}
+		if (Config.MinVisibleFpsFloor > 0.0f && Report.VisibleMedianFps > 0.0f &&
+			Report.VisibleMedianFps < Config.MinVisibleFpsFloor && Report.AddedFrameMs >= 2.0f)
+		{
+			Report.FailureCodes.AddUnique(TEXT("PERF_COMPONENT_FPS_FLOOR_BREACHED"));
+		}
+
+		Report.bPassed = (Report.FailureCodes.Num() == 0);
+		Report.FailureCode = Report.bPassed ? TEXT("NONE") : Report.FailureCodes[0];
+		const FString TopPassStr = (Report.TopAddedGpuPasses.Num() > 0)
+			? FString::Printf(TEXT("%s (+%.2fms)"), *Report.TopAddedGpuPasses[0].EventName, Report.TopAddedGpuPasses[0].DeltaSelfMs)
+			: TEXT("None");
+		Report.SummaryLog = FString::Printf(
+			TEXT("[AgentDataOptics — ComponentPerfDelta] %s (%s) Target=%s(%s) Mode=%s | Vis=%.2fms(%.1fFPS) Hid=%.2fms(%.1fFPS) | AddedFrame=%+.2fms(FPSDrop=%+.1f) GPU=%+.2fms GT=%+.2fms Draws=%+d | Deformer=%+.2fms(GPU %+.2fms) ClothSim=%+.2fms(GT %+.2fms) | Bucket=%s TopPass=%s"),
+			Report.bPassed ? TEXT("PASS") : TEXT("FAIL"),
+			*Report.FailureCode,
+			*Report.TargetComponentName,
+			*Report.OwnerActorName,
+			*Report.ExecutionMode,
+			Report.VisibleMedianFrameMs,
+			Report.VisibleMedianFps,
+			Report.HiddenMedianFrameMs,
+			Report.HiddenMedianFps,
+			Report.AddedFrameMs,
+			Report.FpsDropFromHidden,
+			Report.AddedGpuMs,
+			Report.AddedGameThreadMs,
+			Report.AddedDrawCalls,
+			Report.DeformerOnlyDeltaFrameMs,
+			Report.DeformerOnlyDeltaGpuMs,
+			Report.ClothSimOnlyDeltaFrameMs,
+			Report.ClothSimOnlyDeltaGameThreadMs,
+			*Report.PrimaryCostBucket,
+			*TopPassStr);
+		SerializeCompPerfJson(Report);
+		return Report;
 	}
 }
 

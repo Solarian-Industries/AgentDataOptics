@@ -520,6 +520,11 @@ namespace ADO_NS
 		TWeakObjectPtr<USkinnedMeshComponent> WeakBeltSkinned(BeltSkinned);
 		TWeakObjectPtr<UWorld> WeakWorld(World);
 		bool bMeasuredBustDomeSway = false;
+		FScopedCompanionFaceSync CompanionFaceSync(
+			bScrubbingStrideAnim ? BodySkinned : nullptr,
+			AnimDriver,
+			&IntermediateAnimComps,
+			GarmentSkinned);
 
 		ON_SCOPE_EXIT
 		{
@@ -644,6 +649,8 @@ namespace ADO_NS
 						}
 					}
 				}
+				// Re-sync separate CopyPoseFromMesh companion Face back onto restored Body pose!
+				CompanionFaceSync.SyncPoseFromBody(/*bMarkRenderDirty=*/true);
 			}
 			for (const FSavedSkelClothState& S : SavedClothComps)
 			{
@@ -738,6 +745,7 @@ namespace ADO_NS
 			}
 
 			const float ClipLen = FMath::Max(OptionalStrideAnimation->GetPlayLength(), 0.02f);
+			const float SafeRateScale = GetSafeAnimRateScale(OptionalStrideAnimation);
 			float TargetStrideSec = Config.StrideSampleTimeSec;
 			if (TargetStrideSec < 0.0f)
 			{
@@ -885,6 +893,9 @@ namespace ADO_NS
 				if (!IsValid(Body)) return;
 				Body->UpdateComponentToWorld();
 				FinalizeBoneTransformsAndRefreshFollowers(Body, /*bMarkRenderDirty=*/false);
+				Body = WeakBodySkel.Get();
+				if (!IsValid(Body)) return;
+				CompanionFaceSync.SyncPoseFromBody(/*bMarkRenderDirty=*/false);
 				Body = WeakBodySkel.Get();
 				if (!IsValid(Body)) return;
 				TickActorNonSkeletalHelperComponents(Body->GetOwner(), SubDt);
@@ -1371,7 +1382,8 @@ namespace ADO_NS
 			// Deferred into Section 2b so open-front coats/robes suppress mid-walk waist pouch cleanly too!
 			float MidWalkPeakWaistPouchMm = 0.0f;
 			float MidWalkPeakWaistLipDeg = 0.0f;
-			const int32 SweepSteps = FMath::Clamp(FMath::CeilToInt(FMath::Max(LeadInDuration, SubDt) * 120.0f), 1, 600);
+			const float WallLeadInSec = LeadInDuration / SafeRateScale;
+			const int32 SweepSteps = FMath::Clamp(FMath::CeilToInt(FMath::Max(WallLeadInSec, SubDt) * 120.0f), 1, 600);
 			const int32 WaistSampleStride = FMath::Max(1, SweepSteps / 4);
 			for (int32 s = 1; s <= SweepSteps; ++s)
 			{

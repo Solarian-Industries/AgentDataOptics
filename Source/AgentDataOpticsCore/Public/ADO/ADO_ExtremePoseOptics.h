@@ -53,8 +53,11 @@ namespace ADO_NS
 		/** Minimum expected downward (-WorldZ) rear-hem drape drop angle (deg below horizontal) behind pitched hips (>= 45 deg torso pitch or >= 70 deg hip flexion) before flagging SKIRT_STIFF_BOARD_GRAVITY_DEFY (default 22.0 deg; <= 0 disables). */
 		float MinExpectedRearHemDropDeg = 22.0f;
 
-		/** Maximum allowed anterior groin/pelvis-fold cloth standoff balloon delta (mm) at >= 70 deg hip flexion vs upright baseline before flagging EXTREME_POSE_PELVIS_COLLIDER_BALLOON (default 35.0 mm; <= 0 disables). */
+		/** Maximum allowed anterior groin/pelvis-fold cloth standoff balloon delta (mm) at >= 70 deg hip flexion vs upright baseline before flagging EXTREME_POSE_PELVIS_COLLIDER_BALLOON (default 35.0 mm; <= 0 disables). Separated from gravity-aligned downward drape on loose tunics/robes. */
 		float MaxAllowedPelvisBalloonDeltaMm = 35.0f;
+
+		/** Maximum allowed horizontal posterior rear-glute shelf overhang delta (mm) in the upper glute/hip band above the floor pool before flagging EXTREME_POSE_REAR_PELVIS_SHELF_OVERHANG (catches rigid "phantom second butt" horizontal jut on all-fours; default 55.0 mm; <= 0 disables). */
+		float MaxAllowedPosteriorPelvisShelfMm = 55.0f;
 
 		/** Maximum allowed downward hem submergence (mm) below FloorZ during kneeling/all-fours before flagging GARMENT_FLOOR_POOL_TUNNELING (default 15.0 mm; <= 0 disables). */
 		float MaxAllowedFloorSubmergenceMm = 15.0f;
@@ -95,6 +98,10 @@ namespace ADO_NS
 		float RearSkirtExposureRiseMm = 0.0f;
 		/** Anterior groin/pelvis-fold cloth standoff delta vs upright baseline (mm). */
 		float PelvisFoldBalloonDeltaMm = 0.0f;
+		/** Informational downward (-WorldZ) gravity drape at pelvis/belly on gravity-inverted loose tunics/robes (mm; separated from collider ballooning). */
+		float PelvisGravityDrapeDropMm = 0.0f;
+		/** Horizontal posterior rear-glute/hip shelf overhang delta (mm) above the floor pool along HorizBackDir (catches "phantom second butt" shelf on all-fours). */
+		float PosteriorPelvisShelfOverhangMm = 0.0f;
 		/** Lowest hem P05 submergence below FloorZ (mm; > 0 = below floor). */
 		float FloorSubmergenceMm = 0.0f;
 		/** Horizontal floor-pool spread radius (cm) of hem vertices resting within 0..4 cm above FloorZ. */
@@ -103,6 +110,8 @@ namespace ADO_NS
 		float HemMeanAboveFloorCm = 0.0f;
 		/** Glute/thigh/pelvis vertices poking through the skirt seat wall at this checkpoint. */
 		int32 SeatOrThighPokeVertCount = 0;
+		/** Upper-torso/chest/axilla vertices poking through the bodice/sleeve wall at this checkpoint (separated from SeatOrThigh). */
+		int32 UpperTorsoOrAxillaPokeVertCount = 0;
 		/** Knee/shin vertices poking through the anterior skirt wall at this checkpoint. */
 		int32 KneeOrShinPokeVertCount = 0;
 		/** Single-step peak hem vertex snap jump (mm) since the previous checkpoint during stand-up recovery. */
@@ -126,7 +135,9 @@ namespace ADO_NS
 		 * EXTREME_POSE_UNREADABLE_GEOMETRY,
 		 * BODICE_GRAVITY_TENTING_FROZEN_BY_ANIMDRIVE,
 		 * SKIRT_STIFF_BOARD_GRAVITY_DEFY,
+		 * EXTREME_POSE_REAR_PELVIS_SHELF_OVERHANG,
 		 * EXTREME_POSE_SEAT_OR_THIGH_POKE_THROUGH,
+		 * EXTREME_POSE_UPPER_TORSO_OR_AXILLA_POKE_THROUGH,
 		 * EXTREME_POSE_PELVIS_COLLIDER_BALLOON,
 		 * GARMENT_FLOOR_POOL_TUNNELING,
 		 * EXTREME_POSE_KNEE_OR_SHIN_TUNNELING,
@@ -149,17 +160,20 @@ namespace ADO_NS
 		bool bReachedFloorContactKneelPhase = false;
 		bool bReachedStandUpRecoveryPhase = false;
 
-		/** Gravity-inverted bodice tenting & rear-skirt board-hover metrics. */
+		/** Gravity-inverted bodice tenting, rear-skirt board-hover, & rear-glute horizontal shelf metrics. */
 		float PeakBodiceGravityTentDropMm = 0.0f;
 		float MinRearHemGravityDropDeg = 90.0f;
 		/** Informational telemetry only: honest smooth rear-hem ride-up along thighs under 90-deg hip flexion (mm). */
 		float PeakInformationalRearSkirtExposureMm = 0.0f;
 		float PeakPelvisFoldBalloonDeltaMm = 0.0f;
+		/** Peak horizontal rear-glute/hip shelf overhang delta above floor pool (mm; > 55 mm catches "phantom second butt" jut on all-fours). */
+		float PeakPosteriorPelvisShelfMm = 0.0f;
 
 		/** Kneeling / floor-contact & stand-up recovery metrics. */
 		float WorstFloorSubmergenceMm = 0.0f;
 		float PeakFloorPoolSpreadCm = 0.0f;
 		int32 PeakSeatOrThighPokeVertCount = 0;
+		int32 PeakUpperTorsoOrAxillaPokeVertCount = 0;
 		int32 PeakKneeOrShinPokeVertCount = 0;
 		float StandUpPeakHemSnapMm = 0.0f;
 		float PostStandUpResidualHemRiseMm = 0.0f;

@@ -2441,6 +2441,7 @@ namespace ADO_NS
 		Report.AnimationAssetName = AnimationAsset->GetName();
 
 		const float FullLengthSec = FMath::Max(AnimationAsset->GetPlayLength(), 0.01f);
+		const float SafeRateScale = GetSafeAnimRateScale(AnimationAsset);
 		const float SafeStartSec = FMath::Clamp(StartTimeSec, 0.0f, FullLengthSec);
 		const float SafeEndSec = (EndTimeSec > SafeStartSec) ? FMath::Min(EndTimeSec, FullLengthSec) : FullLengthSec;
 		const int32 SafeSamples = FMath::Clamp(NumTimeSamples, 2, 120);
@@ -2900,7 +2901,7 @@ namespace ADO_NS
 			}
 			const float SpanDt = bIsFirstFrame
 				? (bNeedsPhysicsSettle ? 0.15f : 0.0f)
-				: FMath::Max(TargetTime - PrevTime, 0.0f);
+				: (FMath::Max(TargetTime - PrevTime, 0.0f) / SafeRateScale);
 			const int32 SubSteps = (SafeSubstepHz > 0.0f && SpanDt > 1.0e-4f)
 				? FMath::Clamp(FMath::CeilToInt32(SpanDt * SafeSubstepHz), 1, 360)
 				: 1;

@@ -9,6 +9,7 @@
 #include "Async/TaskGraphInterfaces.h"
 #include "BufferVisualizationData.h"
 #include "CachedGeometry.h"
+#include "CanvasTypes.h"
 #include "ClothingSystemRuntimeTypes.h"
 #include "Components/DynamicMeshComponent.h"
 #include "Components/InstancedStaticMeshComponent.h"
@@ -27,10 +28,12 @@
 #include "Engine/StaticMesh.h"
 #include "Engine/Texture2D.h"
 #include "Engine/TextureRenderTarget2D.h"
+#include "EngineModule.h"
 #include "EngineUtils.h"
 #include "GameFramework/Actor.h"
 #include "HAL/IConsoleManager.h"
 #include "HAL/PlatformProcess.h"
+#include "LegacyScreenPercentageDriver.h"
 #include "MaterialShared.h"
 #include "Materials/Material.h"
 #include "Materials/MaterialInterface.h"
@@ -46,6 +49,7 @@
 #include "RHIGPUReadback.h"
 #include "RawIndexBuffer.h"
 #include "RenderGraphBuilder.h"
+#include "RendererInterface.h"
 #include "Rendering/SkeletalMeshLODRenderData.h"
 #include "Rendering/SkeletalMeshRenderData.h"
 #include "RenderingThread.h"
@@ -56,6 +60,8 @@
 #include "StaticMeshAttributes.h"
 #include "StaticMeshResources.h"
 #include "TextureCompiler.h"
+#include "TextureResource.h"
+#include "UObject/UObjectHash.h"
 #include "UObject/UnrealType.h"
 
 #if ADO_WITH_GEOMETRY_COLLECTION
@@ -4536,6 +4542,201 @@ namespace ADO_NS
 		}
 	}
 
+	bool DispatchOffscreenPrimaryViewForHairAndParticles(
+		UWorld* World,
+		const TArray<UPrimitiveComponent*>& OptionalShowOnlyComps,
+		const FVector& CamLoc,
+		const FRotator& CamRot,
+		float FovDegrees)
+	{
+		if (!IsValid(World) || !World->Scene || GUsingNullRHI || GDynamicRHI == nullptr || !FApp::CanEverRender())
+		{
+			return false;
+		}
+		if (IsRunningCommandlet())
+		{
+			return false;
+		}
+
+		// UE 5.9 Engine Invariant (SceneVisibility.cpp:5067 -> HairStrandsInterface.cpp:549):
+		// CreateHairStrandsBookmarkParameters(..., /*bComputeVisibleInstances=*/false) runs ProcessGuideInterpolation
+		// across Scene->HairStrandsSceneData.RegisteredProxies WORLD-WIDE, ignoring ShowOnlyPrimitives, IsHidden(),
+		// IsHiddenEd(), IsVisible(), UGroomComponent subclasses, and actorless registered components! Fail closed if
+		// ANY registered GroomComponent (or subclass) in World has a zero-RBF global interpolation RDG crash hazard.
+		{
+			FGroomBackendHooks GroomHooks;
+			const bool bHasGroomHooks = TryGetGroomBackend(GroomHooks);
+			const UClass* NativeGroomCls = FindFirstObject<UClass>(TEXT("GroomComponent"), EFindFirstObjectOptions::NativeFirst);
+			auto IsGroomPrim = [NativeGroomCls](const UPrimitiveComponent* Prim) -> bool
+			{
+				if (!IsValid(Prim)) return false;
+				return (NativeGroomCls != nullptr && Prim->IsA(NativeGroomCls)) ||
+					Prim->GetClass()->GetName().Contains(TEXT("GroomComponent"), ESearchCase::IgnoreCase);
+			};
+			auto IsUnsafeGroomPrim = [&](UPrimitiveComponent* Prim) -> bool
+			{
+				if (!IsValid(Prim) || !Prim->IsRegistered() || !IsGroomPrim(Prim)) return false;
+				return !bHasGroomHooks || !GroomHooks.HasZeroRbfGlobalInterpCrashHazard ||
+					GroomHooks.HasZeroRbfGlobalInterpCrashHazard(Prim, nullptr);
+			};
+			for (UPrimitiveComponent* Prim : OptionalShowOnlyComps)
+			{
+				if (IsUnsafeGroomPrim(Prim))
+				{
+					return false;
+				}
+			}
+			if (NativeGroomCls != nullptr)
+			{
+				bool bFoundUnsafeInWorld = false;
+				ForEachObjectOfClass(NativeGroomCls, [&](UObject* Obj)
+				{
+					if (bFoundUnsafeInWorld) return;
+					UPrimitiveComponent* Prim = Cast<UPrimitiveComponent>(Obj);
+					if (IsValid(Prim) && !Prim->IsTemplate() && Prim->IsRegistered() && Prim->GetWorld() == World)
+					{
+						if (IsUnsafeGroomPrim(Prim))
+						{
+							bFoundUnsafeInWorld = true;
+						}
+					}
+				}, /*bIncludeDerivedClasses=*/true);
+				if (bFoundUnsafeInWorld)
+				{
+					return false;
+				}
+			}
+			else
+			{
+				for (TActorIterator<AActor> It(World); It; ++It)
+				{
+					AActor* Act = *It;
+					if (!IsValid(Act)) continue;
+					TInlineComponentArray<UPrimitiveComponent*> Prims(Act);
+					for (UPrimitiveComponent* Prim : Prims)
+					{
+						if (IsUnsafeGroomPrim(Prim))
+						{
+							return false;
+						}
+					}
+				}
+			}
+		}
+
+		constexpr int32 TinyRes = 64;
+		TStrongObjectPtr<UTextureRenderTarget2D> TinyRT(NewObject<UTextureRenderTarget2D>(GetTransientPackage(), NAME_None, RF_Transient));
+		TinyRT->RenderTargetFormat = ETextureRenderTargetFormat::RTF_RGBA8;
+		TinyRT->ClearColor = FLinearColor::Black;
+		TinyRT->bAutoGenerateMips = false;
+		TinyRT->InitAutoFormat(TinyRes, TinyRes);
+		TinyRT->UpdateResourceImmediate(true);
+
+		FTextureRenderTargetResource* RTRes = TinyRT->GameThread_GetRenderTargetResource();
+		if (!RTRes)
+		{
+			TinyRT->ReleaseResource();
+			return false;
+		}
+
+		FSceneViewStateReference ViewState;
+		ViewState.Allocate(World->GetFeatureLevel());
+
+		ON_SCOPE_EXIT
+		{
+			FlushRenderingCommands();
+			ViewState.Destroy();
+			if (TinyRT.IsValid())
+			{
+				TinyRT->ReleaseResource();
+			}
+			FlushRenderingCommands();
+		};
+
+		FEngineShowFlags ShowFlags(ESFIM_Game);
+		ShowFlags.SetHair(true);
+		ShowFlags.SetPostProcessing(false);
+		ShowFlags.SetLumenGlobalIllumination(false);
+		ShowFlags.SetLumenReflections(false);
+		ShowFlags.SetDynamicShadows(false);
+		ShowFlags.SetAntiAliasing(false);
+		ShowFlags.SetTemporalAA(false);
+		ShowFlags.SetMotionBlur(false);
+		ShowFlags.SetBloom(false);
+		ShowFlags.SetVolumetricFog(false);
+		ShowFlags.SetAtmosphere(false);
+		ShowFlags.SetCloud(false);
+		ShowFlags.SetFog(false);
+		ShowFlags.SetScreenPercentage(false);
+
+		{
+			FSceneViewFamilyContext ViewFamily(
+				FSceneViewFamily::ConstructionValues(
+					RTRes,
+					World->Scene,
+					ShowFlags)
+				.SetTime(World->GetTime())
+				.SetRealtimeUpdate(true)
+				.SetResolveScene(false));
+			ViewFamily.SetScreenPercentageInterface(new FLegacyScreenPercentageDriver(ViewFamily, 1.0f));
+
+			const float HalfFovRad = FMath::DegreesToRadians(FMath::Clamp(FovDegrees * 0.5f, 5.0f, 80.0f));
+			const FMatrix ProjectionMatrix = FReversedZPerspectiveMatrix(HalfFovRad, 1.0f, 1.0f, 1.0f);
+			const FMatrix ViewRotationMatrix = FInverseRotationMatrix(CamRot) * FMatrix(
+				FPlane(0, 0, 1, 0),
+				FPlane(1, 0, 0, 0),
+				FPlane(0, 1, 0, 0),
+				FPlane(0, 0, 0, 1));
+
+			FSceneViewInitOptions ViewInitOptions;
+			ViewInitOptions.ViewFamily = &ViewFamily;
+			ViewInitOptions.SetViewRectangle(FIntRect(0, 0, TinyRes, TinyRes));
+			ViewInitOptions.ViewOrigin = CamLoc;
+			ViewInitOptions.ViewLocation = CamLoc;
+			ViewInitOptions.ViewRotation = CamRot;
+			ViewInitOptions.ViewRotationMatrix = ViewRotationMatrix;
+			ViewInitOptions.ProjectionMatrix = ProjectionMatrix;
+			ViewInitOptions.BackgroundColor = FLinearColor::Black;
+			ViewInitOptions.SceneViewStateInterface = ViewState.GetReference();
+			ViewInitOptions.FOV = FMath::Clamp(FovDegrees, 10.0f, 160.0f);
+			ViewInitOptions.DesiredFOV = ViewInitOptions.FOV;
+			// Explicitly keep bIsSceneCapture == false so FSceneView::AllowGPUParticleUpdate() returns true
+			// and UE 5.9 executes EHairStrandsBookmark::ProcessGuideInterpolation + FXSystem->PreInitViews(true)!
+			ViewInitOptions.bIsSceneCapture = false;
+			ViewInitOptions.bIsPlanarReflection = false;
+			ViewInitOptions.bIsReflectionCapture = false;
+			if (World->GetWorldSettings())
+			{
+				ViewInitOptions.WorldToMetersScale = World->GetWorldSettings()->WorldToMeters;
+			}
+
+			if (OptionalShowOnlyComps.Num() > 0)
+			{
+				TSet<FPrimitiveComponentId> ShowIds;
+				for (UPrimitiveComponent* Comp : OptionalShowOnlyComps)
+				{
+					if (IsValid(Comp) && Comp->IsRegistered())
+					{
+						ShowIds.Add(Comp->GetPrimitiveSceneId());
+					}
+				}
+				if (ShowIds.Num() > 0)
+				{
+					ViewInitOptions.ShowOnlyPrimitives = MoveTemp(ShowIds);
+				}
+			}
+
+			FSceneView* NewView = new FSceneView(ViewInitOptions);
+			ViewFamily.Views.Add(NewView);
+			NewView->StartFinalPostprocessSettings(ViewInitOptions.ViewOrigin);
+			NewView->EndFinalPostprocessSettings(ViewInitOptions);
+
+			FCanvas Canvas(RTRes, nullptr, World, World->GetFeatureLevel(), FCanvas::CDM_DeferDrawing);
+			GetRendererModule().BeginRenderingViewFamily(&Canvas, &ViewFamily);
+		}
+		return true;
+	}
+
 	bool CaptureFullDetailShowcaseScreenshot(
 		UWorld* World,
 		const FString& OutputPngPath,
@@ -4705,6 +4906,37 @@ namespace ADO_NS
 
 		CaptureComp->RegisterComponentWithWorld(World);
 		CaptureComp->SetWorldLocationAndRotation(CameraLocation, CameraRotation);
+
+		// If the world contains any visible registered UGroomComponent (including subclasses & actorless components),
+		// dispatch ONE lightweight non-SceneCapture primary pass so UE 5.9 runs ProcessGuideInterpolation (updating
+		// Guides.DeformedRootResource for RBF-bound simulated grooms) before SceneCapture2D renders.
+		// DispatchOffscreenPrimaryViewForHairAndParticles enforces a fail-closed world-wide zero-RBF RDG crash guard.
+		if (!IsRunningCommandlet())
+		{
+			bool bHasAnyVisibleGroom = false;
+			if (const UClass* NativeGroomCls = FindFirstObject<UClass>(TEXT("GroomComponent"), EFindFirstObjectOptions::NativeFirst))
+			{
+				ForEachObjectOfClass(NativeGroomCls, [&](UObject* Obj)
+				{
+					if (bHasAnyVisibleGroom) return;
+					UPrimitiveComponent* Prim = Cast<UPrimitiveComponent>(Obj);
+					if (!IsValid(Prim) || Prim->IsTemplate() || !Prim->IsRegistered() || Prim->GetWorld() != World || !Prim->IsVisible()) return;
+					if (AActor* Act = Prim->GetOwner())
+					{
+						if (Act->IsHidden()) return;
+#if WITH_EDITOR
+						if (Act->IsHiddenEd()) return;
+#endif
+					}
+					bHasAnyVisibleGroom = true;
+				}, /*bIncludeDerivedClasses=*/true);
+			}
+			if (bHasAnyVisibleGroom)
+			{
+				TArray<UPrimitiveComponent*> EmptyShowOnly;
+				DispatchOffscreenPrimaryViewForHairAndParticles(World, EmptyShowOnly, CameraLocation, CameraRotation, ClampedFov);
+			}
+		}
 
 		const float HalfFovRad = FMath::DegreesToRadians(FMath::Clamp(ClampedFov * 0.5f, 2.0f, 85.0f));
 		const float FovScreenSize = static_cast<float>(ClampedW) / FMath::Max(FMath::Tan(HalfFovRad), 0.05f);

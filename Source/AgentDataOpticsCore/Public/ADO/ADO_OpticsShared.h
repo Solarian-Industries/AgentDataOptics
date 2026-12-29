@@ -14,6 +14,7 @@
 
 class AActor;
 class UActorComponent;
+class UAnimSequenceBase;
 class UPrimitiveComponent;
 class USkeletalMeshComponent;
 
@@ -29,6 +30,12 @@ namespace ADO_NS
 	ADO_API void SetSkelUpdateAnimationInEditor(USkeletalMeshComponent* Comp, bool bValue);
 	ADO_API bool GetSkelUpdateClothInEditor(const USkeletalMeshComponent* Comp);
 	ADO_API void SetSkelUpdateClothInEditor(USkeletalMeshComponent* Comp, bool bValue);
+
+	/**
+	 * Returns a safe positive playback rate scale for Anim (|Anim->RateScale|), falling back cleanly to 1.0f
+	 * whenever Anim is null, non-finite, or RateScale == 0.0f (never clamping 0.0f to 1e-3f).
+	 */
+	ADO_API float GetSafeAnimRateScale(const UAnimSequenceBase* Anim);
 
 	/**
 	 * Auto-discovers a unique visible sibling Face/Head USkinnedMeshComponent on BodyComponent's actor hierarchy
@@ -245,6 +252,67 @@ namespace ADO_NS
 		bool bPrevAnimInEditor = false;
 		bool bPrevClothInEditor = false;
 		bool bCreatedTempCloth = false;
+	};
+
+	/**
+	 * RAII helper that discovers and synchronizes a separate CopyPoseFromMesh companion Face
+	 * USkeletalMeshComponent (standard split MetaHuman Face_AnimBP) in lockstep with Body stepping
+	 * without double-advancing facial animation curves (evaluates Face with DeltaTime = 0.0f after Body
+	 * finalizes its bone transforms). No-ops safely when Face uses LeaderPoseComponent or is already
+	 * ticked as Body/AnimDriver/Intermediate/Garment.
+	 */
+	class ADO_API FScopedCompanionFaceSync
+	{
+	public:
+		FScopedCompanionFaceSync() = default;
+		explicit FScopedCompanionFaceSync(
+			USkinnedMeshComponent* BodyComp,
+			const USkeletalMeshComponent* AnimDriver = nullptr,
+			const TArray<USkeletalMeshComponent*>* OptionalIntermediates = nullptr,
+			const USkinnedMeshComponent* OptionalExcludeComp = nullptr);
+		~FScopedCompanionFaceSync() = default;
+
+		FScopedCompanionFaceSync(const FScopedCompanionFaceSync&) = delete;
+		FScopedCompanionFaceSync& operator=(const FScopedCompanionFaceSync&) = delete;
+		FScopedCompanionFaceSync(FScopedCompanionFaceSync&& Other) noexcept
+			: WeakFaceSkel(MoveTemp(Other.WeakFaceSkel))
+			, FaceGuard(MoveTemp(Other.FaceGuard))
+			, bShouldSync(Other.bShouldSync)
+		{
+			Other.WeakFaceSkel.Reset();
+			Other.bShouldSync = false;
+		}
+		FScopedCompanionFaceSync& operator=(FScopedCompanionFaceSync&& Other) noexcept
+		{
+			if (this != &Other)
+			{
+				Restore();
+				WeakFaceSkel = MoveTemp(Other.WeakFaceSkel);
+				FaceGuard = MoveTemp(Other.FaceGuard);
+				bShouldSync = Other.bShouldSync;
+				Other.WeakFaceSkel.Reset();
+				Other.bShouldSync = false;
+			}
+			return *this;
+		}
+
+		void Attach(
+			USkinnedMeshComponent* BodyComp,
+			const USkeletalMeshComponent* AnimDriver = nullptr,
+			const TArray<USkeletalMeshComponent*>* OptionalIntermediates = nullptr,
+			const USkinnedMeshComponent* OptionalExcludeComp = nullptr);
+		void Restore();
+
+		bool IsActive() const { return bShouldSync && WeakFaceSkel.IsValid(); }
+		USkeletalMeshComponent* GetFaceComponent() const { return WeakFaceSkel.Get(); }
+
+		/** Evaluates CopyPoseFromMesh on Face using 0.0f delta after Body's bone transforms finalize. */
+		void SyncPoseFromBody(bool bMarkRenderDirty = true);
+
+	private:
+		TWeakObjectPtr<USkeletalMeshComponent> WeakFaceSkel;
+		FScopedSkeletalAuditGuard FaceGuard;
+		bool bShouldSync = false;
 	};
 
 	// -------------------------------------------------------------------------

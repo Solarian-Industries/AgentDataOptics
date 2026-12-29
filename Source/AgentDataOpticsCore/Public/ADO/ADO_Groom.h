@@ -64,6 +64,10 @@ namespace ADO_NS
 		int32 ExplodedStrandSegmentCount = 0;
 		float MaxScalpRootDetachmentMm = 0.0f;
 		float AnteriorFaceStrandFraction = 0.0f;
+		/** Valid finite strands sampled at this checkpoint (-1 = unspecified legacy caller; 0 = zero valid strands -> fail closed!). */
+		int32 ValidSampledStrandCount = -1;
+		/** Strands with non-finite (NaN/Inf) roots or zero finite segments at this checkpoint. */
+		int32 NonFiniteStrandCount = 0;
 	};
 
 	/** Pure-math deterministic evaluator for animated groom gravity-drape metrics (always available even without HairStrands). */
