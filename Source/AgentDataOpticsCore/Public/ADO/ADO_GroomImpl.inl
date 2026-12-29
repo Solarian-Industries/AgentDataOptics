@@ -5987,8 +5987,8 @@ namespace ADO_NS
 				{
 					const float PrevT = (static_cast<float>(cp - 1) / static_cast<float>(NumCheckpoints - 1)) * ClipLen;
 					const float WallDelta = (TargetT - PrevT) / SafeRateScale;
-					const int32 Steps = FMath::Clamp(FMath::CeilToInt(WallDelta * SafeHz), 1, 180);
-					const float Dt = WallDelta / static_cast<float>(Steps);
+					const int32 Steps = FMath::Clamp(FMath::CeilToInt(FMath::Min(WallDelta * SafeHz, 1200.0f)), 1, 1200);
+					const float Dt = FMath::Min(WallDelta / static_cast<float>(Steps), 1.0f / SafeHz);
 					for (int32 s = 1; s <= Steps; ++s)
 					{
 						StepPoseAndGroom(FMath::Lerp(PrevT, TargetT, static_cast<float>(s) / static_cast<float>(Steps)), Dt);

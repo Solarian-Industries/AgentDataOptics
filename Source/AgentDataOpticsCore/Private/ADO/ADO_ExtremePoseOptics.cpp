@@ -1098,8 +1098,10 @@ namespace ADO_NS
 			{
 				const float PrevT = (static_cast<float>(cp - 1) / static_cast<float>(NumCheckpoints - 1)) * ClipLen;
 				const float WallDelta = (TargetT - PrevT) / SafeRateScale;
-				const int32 Steps = FMath::Clamp(FMath::CeilToInt(WallDelta * SafeHz), 1, 240);
-				const float StepDt = WallDelta / static_cast<float>(Steps);
+				// Allow up to 2400 substeps per checkpoint (20s @ 120Hz) so long clips or slow RateScale < 1 never
+				// coarsen StepDt above 1/SafeHz; clamp StepDt to SubDt if an extreme pathological RateScale hits the ceiling.
+				const int32 Steps = FMath::Clamp(FMath::CeilToInt(FMath::Min(WallDelta * SafeHz, 2400.0f)), 1, 2400);
+				const float StepDt = FMath::Min(WallDelta / static_cast<float>(Steps), SubDt);
 				for (int32 s = 1; s <= Steps; ++s)
 				{
 					StepSubstep(FMath::Lerp(PrevT, TargetT, static_cast<float>(s) / static_cast<float>(Steps)), StepDt);

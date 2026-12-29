@@ -153,10 +153,6 @@ namespace ADO_NS
 						FN = -FN;
 					}
 				}
-				else if (!HintOutwardNormal.IsNearlyZero() && FVector::DotProduct(FN, HintOutwardNormal) < -0.5)
-				{
-					FN = -FN;
-				}
 				// Reject opposite-side back/torso-rear triangles facing > 105 deg away from the apex outward direction
 				if (!HintOutwardNormal.IsNearlyZero() && FVector::DotProduct(FN, HintOutwardNormal) < -0.25)
 				{
@@ -2852,38 +2848,80 @@ namespace ADO_NS
 				const double R = FVector2D(FVector::DotProduct(Rel, TangentU), FVector::DotProduct(Rel, TangentV)).Size();
 				if (R > RoiRadCm * 0.65) continue;
 
-				// Find the outermost (largest t) garment triangle covering BP along +/-ApexNormal.
-				// If a garment triangle exists above BP (t >= -0.05 cm), BP is covered (clearance >= -0.5 mm).
-				// If the outermost garment triangle lies strictly BEHIND BP (t < -0.05 cm within MaxRoiDepthCm),
-				// then this bare-body apex vertex pierced straight out through that garment triangle!
-				bool bHitAnyCoveringTri = false;
-				double OutermostHitT = -DBL_MAX;
-				for (const BodyGloveOpticsInternal::FRoiTri& GT : GarmentBTris)
+				// Find the outermost (largest t) front-hemisphere garment triangle covering BP along +/-ApexNormal.
+				// Any front-hemisphere triangle (Dot > 0.0) with HitT >= -0.05 cm cleanly shields BP (including steep
+				// ptotic slopes with Dot in (0, 0.25]), while only clearly outward-facing triangles (Dot > 0.25) can
+				// trigger a negative-HitT pierce so oblique/grazing linings beside open necklines never false-fire!
+				bool bShieldedByFrontCover = false;
+				double OutermostCoverT = -DBL_MAX;
+				bool bHitPierceCandidate = false;
+				double OutermostPierceT = -DBL_MAX;
+				int32 OutermostPierceTriIdx = INDEX_NONE;
+				for (int32 gi = 0; gi < GarmentBTris.Num(); ++gi)
 				{
+					const BodyGloveOpticsInternal::FRoiTri& GT = GarmentBTris[gi];
+					const double NormCos = FVector::DotProduct(GT.FaceNormal, ApexNormal);
+					if (NormCos <= 0.0) continue;
 					double HitT = 0.0;
 					if (RayHitsTriSignedT(BP, ApexNormal, GarmentB.WorldPositions[GT.I0], GarmentB.WorldPositions[GT.I1], GarmentB.WorldPositions[GT.I2], HitT))
 					{
 						if (FMath::Abs(HitT) <= MaxRoiDepthCm)
 						{
-							bHitAnyCoveringTri = true;
-							OutermostHitT = FMath::Max(OutermostHitT, HitT);
+							if (HitT >= -0.05)
+							{
+								bShieldedByFrontCover = true;
+								OutermostCoverT = FMath::Max(OutermostCoverT, HitT);
+							}
+							else if (NormCos > 0.25 && HitT > OutermostPierceT)
+							{
+								bHitPierceCandidate = true;
+								OutermostPierceT = HitT;
+								OutermostPierceTriIdx = gi;
+							}
 						}
 					}
 				}
-				if (!bHitAnyCoveringTri) continue;
-
-				if (OutermostHitT < -0.05)
+				if (bShieldedByFrontCover)
 				{
-					// Exact 3D closest distance to GarmentBTris so grazing slopes report true orthogonal penetration depth!
+					// Covered cleanly — also update MinSignedClearanceMm with positive ray clearance if tighter
+					MinSignedClearanceMm = FMath::Min(MinSignedClearanceMm, OutermostCoverT * 10.0);
+					continue;
+				}
+				if (!bHitPierceCandidate || OutermostPierceTriIdx == INDEX_NONE) continue;
+
+				const double MaxPokeDepthCm = FMath::Min(MaxRoiDepthCm, 3.5);
+				if (OutermostPierceT < -0.05 && OutermostPierceT >= -MaxPokeDepthCm)
+				{
+					// Exact SIGNED 3D closest-point clearance to front-hemisphere GarmentBTris (Dot > 0.0 so steep
+					// covering slopes can exonerate BP, and summed edge/vertex pseudonormals break shared-edge ties
+					// deterministically on convex garment ridges!).
 					double BestGarmD2 = DBL_MAX;
-					for (const BodyGloveOpticsInternal::FRoiTri& GT : GarmentBTris)
+					FVector BestGarmCP = FVector::ZeroVector;
+					FVector BestNormalSum = FVector::ZeroVector;
+					for (int32 gi = 0; gi < GarmentBTris.Num(); ++gi)
 					{
+						const BodyGloveOpticsInternal::FRoiTri& GT = GarmentBTris[gi];
+						if (FVector::DotProduct(GT.FaceNormal, ApexNormal) <= 0.0) continue;
 						const FVector CP = ClosestPointOnTriangle3D(BP, GarmentB.WorldPositions[GT.I0], GarmentB.WorldPositions[GT.I1], GarmentB.WorldPositions[GT.I2]);
-						BestGarmD2 = FMath::Min(BestGarmD2, FVector::DistSquared(BP, CP));
+						const double D2 = FVector::DistSquared(BP, CP);
+						if (D2 + 1.0e-8 < BestGarmD2)
+						{
+							BestGarmD2 = D2;
+							BestGarmCP = CP;
+							BestNormalSum = GT.FaceNormal;
+						}
+						else if (FMath::Abs(D2 - BestGarmD2) <= 1.0e-8)
+						{
+							BestNormalSum += GT.FaceNormal;
+						}
 					}
-					const double PenDistCm = (BestGarmD2 < DBL_MAX * 0.5)
-						? FMath::Min(FMath::Sqrt(BestGarmD2), -OutermostHitT)
-						: (-OutermostHitT);
+					if (BestGarmD2 >= DBL_MAX * 0.5 || BestNormalSum.IsNearlyZero()) continue;
+					const double SignedBestSideCm = FVector::DotProduct(BP - BestGarmCP, BestNormalSum.GetSafeNormal());
+					if (SignedBestSideCm <= 0.0) continue;
+
+					const double HitNormalCos = FVector::DotProduct(ApexNormal, GarmentBTris[OutermostPierceTriIdx].FaceNormal);
+					const double HitPlaneDistCm = (-OutermostPierceT) * FMath::Max(HitNormalCos, 0.25);
+					const double PenDistCm = FMath::Min(FMath::Sqrt(BestGarmD2), HitPlaneDistCm);
 					const double RevClrMm = -PenDistCm * 10.0;
 					MinSignedClearanceMm = FMath::Min(MinSignedClearanceMm, RevClrMm);
 					if (RevClrMm < -0.50)
@@ -2898,14 +2936,9 @@ namespace ADO_NS
 						Off.SecondaryMetricMm = static_cast<float>(RevClrMm);
 						Off.Detail = FString::Printf(
 							TEXT("BodyApexV=%d pierced garment triangle interior by %.2fmm (rayT=%.2fmm) World=(%.1f,%.1f,%.1f)"),
-							bv, -RevClrMm, OutermostHitT * 10.0, BP.X, BP.Y, BP.Z);
+							bv, -RevClrMm, OutermostPierceT * 10.0, BP.X, BP.Y, BP.Z);
 						PushBoundedOpticsOffender(Report.TopOffenders, MoveTemp(Off), 32);
 					}
-				}
-				else
-				{
-					// Covered cleanly — also update MinSignedClearanceMm with positive ray clearance if tighter
-					MinSignedClearanceMm = FMath::Min(MinSignedClearanceMm, OutermostHitT * 10.0);
 				}
 			}
 		}

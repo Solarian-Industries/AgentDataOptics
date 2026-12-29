@@ -286,6 +286,31 @@ bool FAgentDataOpticsWave8OpticsTest::RunTest(const FString& Parameters)
 				return FVector3f(X, 0.40f, Z);
 			});
 
+		// Grazing oblique lining quad beside/behind the bare nipple (all 4 corners at Z=+/-3 sit at Y>=+0.10 > BodyY=0
+		// so Section 2a has 0 forward pokes, while plane crosses X=0 at Y=+0.59 cm behind tip Y=+1.50 with
+		// Dot(FN, ApexNormal) ~ +0.20: survives GatherRoiTriangles >= -0.25, yet MUST NOT false-fire reverse pierce!).
+		TStrongObjectPtr<UStaticMesh> ObliqueLiningMesh = BuildWave8StaticMeshFromGrid(
+			TEXT("W8_ObliqueLiningCloth"), DefaultMat, 2, 2,
+			[](int32 r, int32 c) -> FVector3f
+			{
+				const float X = (c == 0) ? -0.60f : 0.10f; // dX=+0.70, dY=-3.40 -> normal ~ (+0.980, +0.201, 0)
+				const float Y = (c == 0) ? 3.50f : 0.10f;
+				const float Z = (r == 0) ? -3.0f : 3.0f;
+				return FVector3f(X, Y, Z);
+			});
+
+		// Front-facing (+Y) convex garment ridge behind the piercing nipple (2 steep faces with Dot = +0.5 meeting at
+		// X=0 ridge edge directly behind the tip -> verifies shared-edge pseudonormal tie-break catches the pierce!).
+		TStrongObjectPtr<UStaticMesh> ConvexRidgeMesh = BuildWave8StaticMeshFromGrid(
+			TEXT("W8_ConvexRidgeCloth"), DefaultMat, 2, 3,
+			[](int32 r, int32 c) -> FVector3f
+			{
+				const float X = (c == 0) ? -1.5f : ((c == 1) ? 0.0f : 1.5f);
+				const float Y = (c == 1) ? 0.45f : (0.45f - 1.5f * 1.73205f); // 60 deg ridge -> Dot(N, +Y) = +0.50
+				const float Z = (r == 0) ? -3.0f : 3.0f;
+				return FVector3f(X, Y, Z);
+			});
+
 		AActor* TestAct = W->SpawnActor<AActor>();
 		UStaticMeshComponent* BodyC = NewObject<UStaticMeshComponent>(TestAct, TEXT("BodyNipple"));
 		BodyC->SetStaticMesh(BodyApexMesh.Get());
@@ -301,6 +326,16 @@ bool FAgentDataOpticsWave8OpticsTest::RunTest(const FString& Parameters)
 		OpenNeckC->SetStaticMesh(OpenNeckClothMesh.Get());
 		OpenNeckC->SetupAttachment(BodyC);
 		OpenNeckC->RegisterComponent();
+
+		UStaticMeshComponent* ObliqueLiningC = NewObject<UStaticMeshComponent>(TestAct, TEXT("ObliqueLiningCloth"));
+		ObliqueLiningC->SetStaticMesh(ObliqueLiningMesh.Get());
+		ObliqueLiningC->SetupAttachment(BodyC);
+		ObliqueLiningC->RegisterComponent();
+
+		UStaticMeshComponent* ConvexRidgeC = NewObject<UStaticMeshComponent>(TestAct, TEXT("ConvexRidgeCloth"));
+		ConvexRidgeC->SetStaticMesh(ConvexRidgeMesh.Get());
+		ConvexRidgeC->SetupAttachment(BodyC);
+		ConvexRidgeC->RegisterComponent();
 
 		ADO_NS::FDressedProtrusionPreservationConfig ProtCfg;
 		ProtCfg.FocusCenterWorld = FVector(0.0, 1.5, 0.0);
@@ -322,6 +357,19 @@ bool FAgentDataOpticsWave8OpticsTest::RunTest(const FString& Parameters)
 		TestFalse(FString::Printf(TEXT("4b Bare nipple outside open-neckline cloth does NOT false-fire poke (code=%s verts=%d)"),
 			*OpenRep.FailureCode, OpenRep.StateBApexPokeVertexCount),
 			OpenRep.FailureCodes.Contains(TEXT("GARMENT_PROTRUSION_POKE_THROUGH")));
+
+		const ADO_NS::FDressedProtrusionPreservationReport LiningRep =
+			ADO_NS::AuditDressedProtrusionAndAnatomyPreservation(BodyC, ObliqueLiningC, ProtCfg);
+		TestFalse(FString::Printf(TEXT("4c Grazing oblique lining (Dot~0.14) behind bare skin does NOT false-fire poke (code=%s verts=%d)"),
+			*LiningRep.FailureCode, LiningRep.StateBApexPokeVertexCount),
+			LiningRep.FailureCodes.Contains(TEXT("GARMENT_PROTRUSION_POKE_THROUGH")));
+
+		const ADO_NS::FDressedProtrusionPreservationReport RidgeRep =
+			ADO_NS::AuditDressedProtrusionAndAnatomyPreservation(BodyC, ConvexRidgeC, ProtCfg);
+		TestTrue(FString::Printf(TEXT("4d Piercing tip over convex garment ridge catches GARMENT_PROTRUSION_POKE_THROUGH via pseudonormal tie-break (code=%s verts=%d minClr=%.2fmm)"),
+			*RidgeRep.FailureCode, RidgeRep.StateBApexPokeVertexCount, RidgeRep.StateBMinClearanceMm),
+			RidgeRep.FailureCodes.Contains(TEXT("GARMENT_PROTRUSION_POKE_THROUGH")) &&
+			RidgeRep.StateBApexPokeVertexCount >= 1);
 
 		TestAct->Destroy();
 	}
