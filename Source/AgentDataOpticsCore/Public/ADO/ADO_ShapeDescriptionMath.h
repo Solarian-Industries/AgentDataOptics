@@ -439,12 +439,20 @@ namespace ShapeDescription
 				if (M > Most) { Most = M; Best = L; }
 			}
 			if (Most < 3.0) return O;
+			const auto Mine = [&](const Detail::FOutlinePoint& Q) { return Q.Moved > Edge && (S.bMiddle || Q.P.X * S.Sign > 0); };
 			if (Length(Best.front().P - Best.back().P) < 1e-9)
 			{
-				size_t Low = 0; for (size_t i = 0; i < Best.size(); ++i) if (Best[i].P.Y < Best[Low].P.Y) Low = i;
-				Best.pop_back(); std::rotate(Best.begin(), Best.begin() + Low % Best.size(), Best.end());
+				// a loop: open it in the middle of its longest still stretch, whichever way the form faces; at the back if all of it moved
+				Best.pop_back(); const size_t m = Best.size(); size_t Low = 0, From = m; for (size_t i = 0; i < m; ++i) { if (Best[i].P.Y < Best[Low].P.Y) Low = i; if (From == m && Mine(Best[i])) From = i; }
+				double Run = 0, Longest = 0; size_t Start = From;
+				for (size_t k = 1; k <= m && From < m; ++k)
+				{
+					const size_t i = (From + k) % m; Run += Length(Best[i].P - Best[(i + m - 1) % m].P); if (!Mine(Best[i])) continue;
+					if (Run > Longest && (Start + 1) % m != i) { Longest = Run; double Half = 0; size_t j = Start; while (Half < Run / 2) { Half += Length(Best[(j + 1) % m].P - Best[j].P); j = (j + 1) % m; } Low = j; }
+					Run = 0; Start = i;
+				}
+				std::rotate(Best.begin(), Best.begin() + Low, Best.end());
 			}
-			const auto Mine = [&](const Detail::FOutlinePoint& Q) { return Q.Moved > Edge && (S.bMiddle || Q.P.X * S.Sign > 0); };
 			int a = 0, b = static_cast<int>(Best.size()) - 1; while (a < b && !Mine(Best[a])) ++a; while (b > a && !Mine(Best[b])) --b;
 			double Ex = 0; while (a > 0 && Ex < 2.0) { Ex += Length(Best[a].P - Best[a - 1].P); --a; } Ex = 0; while (b + 1 < static_cast<int>(Best.size()) && Ex < 2.0) { Ex += Length(Best[b].P - Best[b + 1].P); ++b; }
 			Best = std::vector<Detail::FOutlinePoint>(Best.begin() + a, Best.begin() + b + 1);

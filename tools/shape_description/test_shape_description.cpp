@@ -116,5 +116,26 @@ int main(int Argc, char**)
 		if (bVerbose && One(R)) { const FRegion& G = R.Tiers[0].Regions[0]; std::printf("     turned %.0f: edge %.1f cm, straight %.2f, turn %.0f\n", Turn, G.SeenEdgeCm, G.SeenStraight, G.SeenTurnDeg); }
 	}
 	Check("straight sides of an edge that closes on itself", bAll);
+	// The same second level on a small closed ball, turned from the front to the side and beyond: every cut is a loop
+	const auto Ball = [](double Turn, bool bLevel)
+	{
+		FInput In; FTier Full{"Full", {}}; const int NA = 180, NB = 90; const double Rad = 3.14159265358979 / 180, R0 = 7;
+		for (int b = 0; b <= NB; ++b) for (int a = 0; a < NA; ++a)
+		{
+			const double La = (b * 180. / NB - 90) * Rad, Lo = a * 360. / NA * Rad; const FVec3 N(std::cos(La) * std::sin(Lo), std::cos(La) * std::cos(Lo), std::sin(La));
+			const double Off = std::remainder(Lo - Turn * Rad, 360 * Rad), U = R0 * Off * std::cos(La), Z = R0 * La, R = std::hypot(U, Z);
+			const double H = Dome(U, Z, 8.5, 8.5, 7.5) + (bLevel && Z < 0 ? .2 * std::exp(-Sq((R - 5) / .8)) : 0);
+			In.Reference.push_back(N * R0); In.Normals.push_back(N); Full.P.push_back(N * (R0 + H)); if (R < .01) In.Markers.push_back(static_cast<int>(In.Reference.size()) - 1);
+			if (b < NB) { const int p = b * NA + a, q = b * NA + (a + 1) % NA; In.Tris.push_back({p, p + NA, q}); In.Tris.push_back({q, p + NA, q + NA}); }
+		}
+		In.Tiers = {Full}; return DescribeShape(In);
+	};
+	bAll = true;
+	for (double Turn : {60., 90., 130.}) for (bool bLevel : {false, true})
+	{
+		const FResult R = Ball(Turn, bLevel); bool Is = false; for (const FNote& X : R.Notes) Is |= X.Code == "SHAPE_SECOND_LEVEL"; bAll &= One(R) && Is == bLevel;
+		if (bVerbose && One(R)) { const FRegion& G = R.Tiers[0].Regions[0]; std::printf("     turned %.0f: second level %.2f, %.1f to fold, faces %.0f %s\n", Turn, G.TerraceShare, G.TerraceFoldCm, G.FacingOutDeg, R.Frame.c_str()); }
+	}
+	Check("a second level on a closed form that faces sideways", bAll);
 	return Bad ? 1 : 0;
 }
