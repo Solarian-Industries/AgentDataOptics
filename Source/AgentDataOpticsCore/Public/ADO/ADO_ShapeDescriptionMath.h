@@ -13,6 +13,7 @@
 #include <cmath>
 #include <cstdarg>
 #include <cstdint>
+#include <cstring>
 #include <cstdio>
 #include <functional>
 #include <map>
@@ -62,6 +63,8 @@ namespace ShapeDescription
 		double RidgeWideCm = 2.8;         // a wider bend is a tightly rounded front, not a ridge: it stays in the outline's words
 		double HollowMm = 2.0;            // hollow between two bulges of one outline
 		double DepartureMm = 2.5;         // local bump or dent against the smoothed form
+		double EdgeStraight = 0.75;       // two straight stretches against the whole edge seen from the front; an ellipse has about 0.3
+		double EdgeTurnDeg = 40.0;        // and the least turn between them
 	};
 
 	struct FTier { std::string Name; FPositions P; };
@@ -100,6 +103,16 @@ namespace ShapeDescription
 
 	struct FDeparture { double Mm = 0.0; double WideCm = 0.0; double OutCm = 0.0; double UpCm = 0.0; std::string Where; bool bLowerEdge = false; };
 
+	/** A stretch that reads as a straight line from the front: an outline of the form, or a sharp bend running across it. */
+	struct FLine
+	{
+		const char* Kind = "";            // "outer outline", "inner outline", "lower outline", "upper outline", "crease" (bends outward) or "groove" (bends inward)
+		double LengthCm = 0.0, OffCm = 0.0; // and how far it strays from straight
+		double FromOutCm = 0.0, FromUpCm = 0.0, ToOutCm = 0.0, ToUpCm = 0.0; // from the centre, seen from the front
+		double BendDegPerCm = 0.0, WideCm = 0.0; // creases and grooves: added by the morph, on average along the line
+		double Share = 0.0;               // length against the width of the form
+	};
+
 	struct FRegion
 	{
 		std::string Side;                 // "left", "right" or "middle"
@@ -121,6 +134,9 @@ namespace ShapeDescription
 		double LedgeDeg = 0.0, LedgeShare = 0.0; std::string LedgeWhere;
 		std::vector<FSection> Sections;
 		std::vector<FDeparture> Departures;
+		std::vector<FLine> Lines;         // longest first
+		// the edge seen from the front, where the skin turns out of sight: its length, the share taken by its two longest straight stretches, and the corner between them, sideways and up in the character frame
+		double SeenEdgeCm = 0.0, SeenStraight = 0.0, SeenTurnDeg = 0.0, SeenCornerOutCm = 0.0, SeenCornerUpCm = 0.0;
 		size_t SentenceCount = 0;         // how many of the tier's sentences are about this region
 	};
 
@@ -394,9 +410,17 @@ namespace ShapeDescription
 			}
 		}
 
-		FSection Outline(const FPositions& P, const FPositions& N, const FPositions& B0, const std::vector<double>& H, const FSide& S, bool bLevel, double Offset, const FVec3& C, const FVec3& Side, double Edge) const
+		/** One cut through a region, resampled evenly from inner to outer or from bottom to top. */
+		struct FTrace
 		{
-			FSection O; O.bLevel = bLevel; O.AtCm = Offset;
+			double Step = 0.2;
+			std::vector<double> X, Y, NX, NY, X0, Y0, Hs, K, K0; // position, normal, reference position, height, and bend in deg/cm now and in the reference
+			int Num() const { return static_cast<int>(X.size()); }
+		};
+
+		FTrace Trace(const FPositions& P, const FPositions& N, const FPositions& B0, const std::vector<double>& H, const FSide& S, bool bLevel, double Offset, const FVec3& C, const FVec3& Side, double Edge) const
+		{
+			FTrace O; auto &X = O.X, &Y = O.Y, &NX = O.NX, &NY = O.NY, &X0 = O.X0, &Y0 = O.Y0, &Hs = O.Hs;
 			const FVec3 Plane = bLevel ? FVec3(0, 0, 1) : Side, E1 = bLevel ? FVec3(1, 0, 0) : FVec3(-Side.Y * S.Sign, Side.X * S.Sign, 0), E2 = bLevel ? FVec3(0, 1, 0) : FVec3(0, 0, 1);
 			std::vector<Detail::FOutlinePoint> Best; double Most = 0;
 			for (auto& L : Detail::Cut(P, N, B0, H, T, Plane, Dot(C, Plane) + Offset + 1e-5))
@@ -418,7 +442,7 @@ namespace ShapeDescription
 			// run from inner to outer, or from bottom to top
 			const double Along = bLevel ? (Best.back().P.X - Best.front().P.X) * S.Sign : Best.back().P.Z - Best.front().P.Z; if (Along < 0) std::reverse(Best.begin(), Best.end());
 
-			const double Step = 0.2; std::vector<double> X, Y, NX, NY, X0, Y0, Hs; double Left = 0;
+			const double Step = O.Step; double Left = 0;
 			const auto Put = [&](const FVec3& p, const FVec3& n, const FVec3& p0, double h) { X.push_back(Dot(p, E1)); Y.push_back(Dot(p, E2)); NX.push_back(Dot(n, E1)); NY.push_back(Dot(n, E2)); X0.push_back(Dot(p0, E1)); Y0.push_back(Dot(p0, E2)); Hs.push_back(h); };
 			Put(Best[0].P, Best[0].N, Best[0].Before, Best[0].Moved);
 			for (size_t i = 1; i < Best.size(); ++i)
@@ -427,7 +451,7 @@ namespace ShapeDescription
 				while (At2 <= L) { const double w = At2 / L; Put(A.P + (B.P - A.P) * w, A.N + (B.N - A.N) * w, A.Before + (B.Before - A.Before) * w, A.Moved + (B.Moved - A.Moved) * w); At2 += Step; }
 				Left = L - (At2 - Step);
 			}
-			const int n = static_cast<int>(X.size()); if (n < 20) return O;
+			const int n = O.Num(); if (n < 20) return FTrace();
 			// degrees per cm of this outline; for the reference, how much the same skin already turned there
 			const auto Bends = [&](std::vector<double>& U, std::vector<double>& V)
 			{
@@ -441,7 +465,16 @@ namespace ShapeDescription
 				}
 				return Detail::Blur(B, 0.5 / Step);
 			};
-			const std::vector<double> K = Bends(X, Y), K0 = Bends(X0, Y0);
+			O.K = Bends(X, Y); O.K0 = Bends(X0, Y0);
+			return O;
+		}
+
+		FSection Outline(const FPositions& P, const FPositions& N, const FPositions& B0, const std::vector<double>& H, const FSide& S, bool bLevel, double Offset, const FVec3& C, const FVec3& Side, double Edge) const
+		{
+			FSection O; O.bLevel = bLevel; O.AtCm = Offset;
+			const FTrace R = Trace(P, N, B0, H, S, bLevel, Offset, C, Side, Edge); const int n = R.Num(); if (n == 0) return O;
+			const double Step = R.Step; const auto &X = R.X, &Y = R.Y, &NX = R.NX, &NY = R.NY, &X0 = R.X0, &Y0 = R.Y0, &Hs = R.Hs, &K = R.K, &K0 = R.K0;
+			const FVec3 E1 = bLevel ? FVec3(1, 0, 0) : FVec3(-Side.Y * S.Sign, Side.X * S.Sign, 0), E2 = bLevel ? FVec3(0, 1, 0) : FVec3(0, 0, 1);
 			int Mid = 0; double D = 1e18; for (int i = 0; i < n; ++i) { const double d = std::hypot(X[i] - Dot(C, E1), Y[i] - Dot(C, E2)); if (d < D) { D = d; Mid = i; } }
 			const auto S0 = [&](int i) { return (i - Mid) * Step; };
 			// the rounded part lies between the two feet, where the outline turns inward to meet the surface around it
@@ -548,11 +581,120 @@ namespace ShapeDescription
 				for (double k : {-0.6, -0.3, 0.0, 0.3, 0.6}) { FSection O = Outline(P, PN, B0, H, S, true, k * (k < 0 ? G.LowerCm : G.UpperCm), C, Out, Edge); if (O.LengthCm > 0) G.Sections.push_back(O); }
 				for (double k : {-0.6, -0.3, 0.0, 0.3, 0.6}) { FSection O = Outline(P, PN, B0, H, S, false, k * (k < 0 ? G.InnerCm : G.OuterCm), C, Out, Edge); if (O.LengthCm > 0) G.Sections.push_back(O); }
 				Fold(P, PN, H, S, C, Out, G);
+				Lines(P, PN, B0, H, S, C, Edge, Peak, G);
 			}
 			EdgeOutline(Tier, S, G);
 			Ledges(H, S, G, Peak);
 			FindDepartures(P, PN, A, H, S, C, Out, Up, Edge, G);
 			return G;
+		}
+
+		/**
+		 * Straight stretches a viewer in front would see. Rounded forms have none: the outline and every bend across them curve.
+		 * Cuts every 0.5 cm, level and upright; where neighbouring cuts bend sharply at nearly the same place, that is one line on
+		 * the skin. Where the skin turns out of sight, that is the outline.
+		 */
+		void Lines(const FPositions& P, const FPositions& N, const FPositions& B0, const std::vector<double>& H, const FSide& S, const FVec3& C, double Edge, double Peak, FRegion& G) const
+		{
+			struct FPt { double Out, Up, Bend, Wide; };
+			struct FTrack { const char* Kind; std::vector<FPt> Pts; int Last; };
+			const double Gap = 0.5, Raised = std::max(0.3, 0.1 * Peak), Width = std::max(1.0, G.InnerCm + G.OuterCm); std::vector<FTrack> Done;
+			for (const bool bLevel : {true, false})
+			{
+				std::vector<FTrack> Open; const double From = -(bLevel ? G.LowerCm : G.InnerCm) - 2, To = (bLevel ? G.UpperCm : G.OuterCm) + 2; int Cut = 0;
+				for (double At = From; At <= To; At += Gap, ++Cut)
+				{
+					const FTrace R = Trace(P, N, B0, H, S, bLevel, At, C, FVec3(S.Sign, 0, 0), Edge); const int n = R.Num();
+					const auto Point = [&](int i, double Bend, double Wide) { return bLevel ? FPt{(R.X[i] - C.X) * S.Sign, At, Bend, Wide} : FPt{At, R.Y[i] - C.Z, Bend, Wide}; };
+					std::vector<std::pair<const char*, FPt>> Found;
+					int a = 0, b = n - 1; while (a < n && R.Hs[a] < Raised) ++a; while (b > a && R.Hs[b] < Raised) --b;
+					if (b - a > 8)
+					{
+						// the outline: the furthest point sideways (or up and down), if the skin turns back behind it
+						const auto Reach = [&](int i) { return bLevel ? R.X[i] * S.Sign : R.Y[i]; }; int Lo = a, Hi = a; for (int i = a; i <= b; ++i) { if (Reach(i) < Reach(Lo)) Lo = i; if (Reach(i) > Reach(Hi)) Hi = i; }
+						if (Hi > a + 2 && Hi < b - 2) Found.push_back({bLevel ? "outer outline" : "upper outline", Point(Hi, 0, 0)});
+						if (Lo > a + 2 && Lo < b - 2) Found.push_back({bLevel ? "inner outline" : "lower outline", Point(Lo, 0, 0)});
+						for (const double Sg : {1.0, -1.0}) for (int i = 2; i + 2 < n; ++i)
+						{
+							const auto Added = [&](int k) { return Sg * (R.K[k] - R.K0[k]); }; const double A = Added(i);
+							if (A < 6 || Sg * R.K[i] < 4 || A < Added(i - 1) || A <= Added(i + 1)) continue;
+							int p = i, q = i; while (p > 0 && Added(p - 1) > 0.5 * A) --p; while (q + 1 < n && Added(q + 1) > 0.5 * A) ++q;
+							// facing away from the viewer: not seen as a line
+							const double Nf = bLevel ? R.NY[i] : R.NX[i]; if (Nf < 0.1) continue;
+							Found.push_back({Sg > 0 ? "crease" : "groove", Point(i, A, (q - p + 1) * R.Step)});
+						}
+					}
+					for (const auto& X : Found)
+					{
+						FTrack* Best = nullptr; double D = 1.5 * Gap + 0.2;
+						for (FTrack& K : Open) if (!std::strcmp(K.Kind, X.first) && K.Last < Cut && Cut - K.Last <= 2) { const FPt& L = K.Pts.back(); const double d = bLevel ? std::fabs(X.second.Out - L.Out) : std::fabs(X.second.Up - L.Up); if (d < D) { D = d; Best = &K; } }
+						if (Best) { Best->Pts.push_back(X.second); Best->Last = Cut; } else Open.push_back({X.first, {X.second}, Cut});
+					}
+				}
+				Done.insert(Done.end(), Open.begin(), Open.end());
+			}
+			std::vector<std::pair<double, double>> Seen; for (const FTrack& K : Done) if (std::strstr(K.Kind, "outline")) for (const FPt& X : K.Pts) Seen.push_back({X.Out, X.Up});
+			SeenEdge(Seen, G);
+			for (const FTrack& K : Done)
+			{
+				// longest stretch that strays from its chord by no more than 3% of its length; an arc of a circle that long would stray by three times as much
+				const int n = static_cast<int>(K.Pts.size()); FLine Best;
+				for (int i = 0; i < n; ++i) for (int j = i + 4; j < n; ++j)
+				{
+					const FPt &A = K.Pts[i], &B = K.Pts[j]; const double dx = B.Out - A.Out, dy = B.Up - A.Up, L = std::hypot(dx, dy); if (L <= Best.LengthCm) continue;
+					double Off = 0, Bend = 0, Wide = 0; for (int k = i; k <= j; ++k) { Off = std::max(Off, std::fabs((K.Pts[k].Out - A.Out) * dy - (K.Pts[k].Up - A.Up) * dx) / L); Bend += K.Pts[k].Bend; Wide += K.Pts[k].Wide; }
+					if (Off > 0.03 * L) continue;
+					Best.Kind = K.Kind; Best.LengthCm = L; Best.OffCm = Off; Best.FromOutCm = A.Out; Best.FromUpCm = A.Up; Best.ToOutCm = B.Out; Best.ToUpCm = B.Up; Best.BendDegPerCm = Bend / (j - i + 1); Best.WideCm = Wide / (j - i + 1); Best.Share = L / Width;
+				}
+				if (Best.LengthCm > 3) G.Lines.push_back(Best);
+			}
+			std::sort(G.Lines.begin(), G.Lines.end(), [](const FLine& A, const FLine& B) { return A.LengthCm > B.LengthCm; });
+		}
+
+		/** How much of the edge seen from the front is two straight stretches, and how far it turns between them. Points are (outward, up) from the centre. */
+		void SeenEdge(const std::vector<std::pair<double, double>>& Points, FRegion& G) const
+		{
+			// in order around the centre, starting after the widest gap. Not around the middle of the reach: a form can run on far behind the edge, which puts that middle on or outside it
+			std::vector<std::array<double, 3>> Q;
+			for (const auto& X : Points) Q.push_back({std::atan2(X.second, X.first), X.first, X.second});
+			if (Q.size() < 8) return;
+			std::sort(Q.begin(), Q.end()); size_t First = 0; double Widest = Q[0][0] + 2 * 3.14159265358979 - Q.back()[0];
+			for (size_t i = 1; i < Q.size(); ++i) if (Q[i][0] - Q[i - 1][0] > Widest) { Widest = Q[i][0] - Q[i - 1][0]; First = i; }
+			const auto Apart = [](const std::array<double, 3>& A, const std::array<double, 3>& B) { return std::hypot(A[1] - B[1], A[2] - B[2]); };
+			// an edge that runs all the way around has no gap: start at its furthest point, which never lies inside a straight stretch
+			if (Apart(Q[First], Q[(First + Q.size() - 1) % Q.size()]) < 3) for (size_t i = 0; i < Q.size(); ++i) if (std::hypot(Q[i][1], Q[i][2]) > std::hypot(Q[First][1], Q[First][2])) First = i;
+			std::rotate(Q.begin(), Q.begin() + static_cast<std::ptrdiff_t>(First), Q.end());
+			// the longest unbroken run; level and upright cuts both see the corner, so points closer than 0.4 cm count once
+			std::vector<std::array<double, 3>> E, Run; double Length = 0, RunLength = 0;
+			for (const auto& X : Q)
+			{
+				const double d = Run.empty() ? 0 : Apart(X, Run.back());
+				if (!Run.empty() && d < 0.4) continue;
+				if (d > 3) { Run.clear(); RunLength = 0; }
+				RunLength += Run.empty() ? 0 : d; Run.push_back(X);
+				if (RunLength > Length) { Length = RunLength; E = Run; }
+			}
+			const int n = static_cast<int>(E.size()); G.SeenEdgeCm = Length; if (n < 8) return;
+			// the cuts place each point to about a millimetre; even that out over a neighbour to either side
+			const std::vector<std::array<double, 3>> Raw = E; for (int i = 1; i + 1 < n; ++i) for (int k : {1, 2}) E[i][k] = 0.25 * Raw[i - 1][k] + 0.5 * Raw[i][k] + 0.25 * Raw[i + 1][k];
+			// longest straight stretch that ends by i, and that starts at i or later
+			struct FRun { double L = 0; int A = 0, B = 0; }; std::vector<FRun> Before(static_cast<size_t>(n)), After(static_cast<size_t>(n));
+			for (int i = 0; i < n; ++i) for (int j = i + 3; j < n; ++j)
+			{
+				const double L = Apart(E[i], E[j]), dx = E[j][1] - E[i][1], dy = E[j][2] - E[i][2]; if (L <= Before[j].L && L <= After[i].L) continue;
+				double Off = 0; for (int k = i; k <= j; ++k) Off = std::max(Off, std::fabs((E[k][1] - E[i][1]) * dy - (E[k][2] - E[i][2]) * dx) / L);
+				if (Off > 0.03 * L) continue;
+				if (L > Before[j].L) Before[j] = {L, i, j};
+				if (L > After[i].L) After[i] = {L, i, j};
+			}
+			for (int i = 1; i < n; ++i) if (Before[i - 1].L > Before[i].L) Before[i] = Before[i - 1];
+			for (int i = n - 2; i >= 0; --i) if (After[i + 1].L > After[i].L) After[i] = After[i + 1];
+			for (int i = 0; i < n; ++i)
+			{
+				const FRun &A = Before[i], &B = After[i]; if (std::min(A.L, B.L) < 0.2 * Length || A.L + B.L <= G.SeenStraight * Length) continue;
+				const double Turn = Degrees(std::atan2(E[B.B][2] - E[B.A][2], E[B.B][1] - E[B.A][1]) - std::atan2(E[A.B][2] - E[A.A][2], E[A.B][1] - E[A.A][1]));
+				G.SeenStraight = (A.L + B.L) / Length; G.SeenTurnDeg = std::fabs(std::remainder(Turn, 360.0)); G.SeenCornerOutCm = (E[A.B][1] + E[B.A][1]) / 2; G.SeenCornerUpCm = (E[A.B][2] + E[B.A][2]) / 2;
+			}
 		}
 
 		/** Sharpest inward turn below the centre: angle between the skin 0.5 cm to either side, along the upright outline through the centre. */
@@ -674,6 +816,9 @@ namespace ShapeDescription
 			if (Sc) Note("SHAPE_SECOND_CORNER", Detail::Fmt("expect a second corner instead of one rounded form: %d level outline(s), clearest %+.1f cm from the centre on the outline at height %+.1f, after a stretch %.1f cm long that is nearly straight", Many, Sc->SecondCornerAtCm, Sc->AtCm, Sc->FlatCm));
 			if (Rd && Ridges > 1) Note("SHAPE_RIDGE", Detail::Fmt("expect a ridge or pointed look: the level outline at height %+.1f bends %.0f deg/cm within %.1f cm near the centre, against an average of %.0f", Rd->AtCm, Rd->MaxBend, Rd->MaxBendWideCm, Rd->MeanBend));
 			if (Ho) Note("SHAPE_HOLLOW", Detail::Fmt("expect a hollow %.1f mm deep, %+.1f cm along the %s outline at %+.1f", Ho->HollowMm, Ho->HollowAtCm, Ho->bLevel ? "level" : "upright", Ho->AtCm));
+			// a short edge is nearly straight on any form
+			if (G.SeenEdgeCm > 0.6 * (G.InnerCm + G.OuterCm) && G.SeenStraight > L.EdgeStraight && G.SeenTurnDeg > L.EdgeTurnDeg)
+				Note("SHAPE_STRAIGHT_EDGE", Detail::Fmt("expect two fairly straight lines instead of one curve in the edge seen from the front: they make up %.0f%% of it and meet at a %.0f deg corner; seen from straight ahead, the corner is %s from the centre", 100 * G.SeenStraight, G.SeenTurnDeg, Offset(G.SeenCornerOutCm, G.SeenCornerUpCm).c_str()));
 			for (const FDeparture& D : G.Departures) if (!D.bLowerEdge && std::fabs(D.Mm) > L.DepartureMm) { Note("SHAPE_LOCAL_BUMP", Detail::Fmt("expect a %s of %.1f mm, %s", D.Mm > 0 ? "bump" : "dent", std::fabs(D.Mm), D.Where.c_str())); break; }
 		}
 
