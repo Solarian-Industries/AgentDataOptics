@@ -221,7 +221,10 @@ bool FAgentDataOpticsShapeDescriptionTest::RunTest(const FString& Parameters)
 		NoData->GetMorphLODModels()[1].Vertices.Add(Delta);
 	}
 	Mesh->RegisterMorphTarget(NoData, /*bInvalidateRenderData=*/false);
-	TestEqual(TEXT("A morph without data at this LOD is refused"), Lens->DescribeMorphShape(Mesh.Get(), TEXT("Clean,NoData")).FailureCode, FString(TEXT("SHAPE_NO_TIERS")));
+	Mesh->InitMorphTargets(); // so that the lens finds it by name
+	const FADOShapeDescriptionReport NoLodData = Lens->DescribeMorphShape(Mesh.Get(), TEXT("Clean,NoData"));
+	TestEqual(TEXT("A morph without data at this LOD is refused"), NoLodData.FailureCode, FString(TEXT("SHAPE_NO_TIERS")));
+	TestTrue(FString::Printf(TEXT("and the reason is the LOD, not a missing morph (%s)"), *NoLodData.SummaryLog), NoLodData.SummaryLog.Contains(TEXT("has no data at LOD 0")));
 	TestEqual(TEXT("An unreadable weight is refused"), Lens->DescribeMorphShape(Mesh.Get(), TEXT("Clean:half")).FailureCode, FString(TEXT("SHAPE_NO_TIERS")));
 
 	// An actor whose face has more morphs than its body: the mesh that has the named morph is the one described
