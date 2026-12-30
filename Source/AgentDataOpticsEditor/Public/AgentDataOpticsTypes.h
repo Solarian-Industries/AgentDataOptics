@@ -673,7 +673,7 @@ struct AGENTDATAOPTICSEDITOR_API FADOGarmentFitReport
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
 	float DetectedTorsoPitchFromUpDeg = 0.0f;
 
-	/** Failure codes: INVALID_INPUT, GARMENT_NO_EVALUATED_GEOMETRY, GARMENT_FLOATING_AND_POKE_THROUGH, COLLAR_RING_HOVER, GARMENT_FLOATING_SHOULDERS, GARMENT_FLOATING_SUPPORT_ZONE, GARMENT_BODY_POKE_THROUGH, GARMENT_TRIANGLE_CHORD_POKE_THROUGH, GARMENT_BUST_APEX_AIR_BUFFER, GARMENT_BUST_AIR_BUBBLE_HALO, GARMENT_UPPER_BUST_TABLETOP_SHELF, GARMENT_UNDERBUST_FOLDED_FLAP, GARMENT_WAIST_POUCH_FOLD_LIP, GARMENT_HIP_SADDLEBAG_FLOAT, GARMENT_FLAT_MORPH_PHANTOM_CUP_TENTPOLE, GARMENT_SKIRT_LAMPSHADE_BALLOON, or PASS. */
+	/** Failure codes: INVALID_INPUT, GARMENT_NO_EVALUATED_GEOMETRY, GARMENT_FLOATING_AND_POKE_THROUGH, GARMENT_FLOATING_SUPPORT_ZONE, GARMENT_BODY_POKE_THROUGH, GARMENT_TRIANGLE_CHORD_POKE_THROUGH, GARMENT_BUST_APEX_AIR_BUFFER, GARMENT_BUST_AIR_BUBBLE_HALO, GARMENT_UPPER_BUST_TABLETOP_SHELF, CLOTH_BUCKLED_OR_FOLDED, GARMENT_FLAT_MORPH_PHANTOM_CUP_TENTPOLE, GARMENT_SKIRT_LAMPSHADE_BALLOON, or PASS. */
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
 	FString FailureCode;
 
@@ -727,15 +727,23 @@ struct AGENTDATAOPTICSEDITOR_API FADOGarmentFitReport
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
 	float UpperBustSlopeShelfDeg = 0.0f;
 
-	/** Count of exposed inverted anterior underbust garment triangles folded inward/upward (excluding double-wall inner linings; >= 3 trips GARMENT_UNDERBUST_FOLDED_FLAP). */
+	/** Count of exposed inverted anterior underbust garment triangles folded inward/upward (excluding double-wall inner linings; >= 3 trips CLOTH_BUCKLED_OR_FOLDED). */
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
 	int32 UnderbustFoldedFlapCount = 0;
 
-	/** Count of exposed anterior waist/abdomen outward-pouch folded overhang lip triangles (excluding double-wall inner linings; >= 3 trips GARMENT_WAIST_POUCH_FOLD_LIP). */
+	/** Count of exposed anterior waist/abdomen outward-pouch folded overhang lip triangles (excluding double-wall inner linings; trips CLOTH_BUCKLED_OR_FOLDED at 5, or at 3 with a bulge over 16 mm). */
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
 	int32 WaistFoldedFlapCount = 0;
 
-	/** 90th-percentile lateral hip trochanter crest clearance (mm; GARMENT_HIP_SADDLEBAG_FLOAT). */
+	/** How far the waist front bulges out past the body below it (mm). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	float WaistPouchBulgeMm = 0.0f;
+
+	/** How sharply cloth tucks back under that bulge (deg). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	float WaistPouchLipDeg = 0.0f;
+
+	/** 90th-percentile lateral hip trochanter crest clearance (mm; GARMENT_FLOATING_SUPPORT_ZONE). */
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
 	float HipTrochanterGapP90Mm = 0.0f;
 
@@ -777,7 +785,7 @@ struct AGENTDATAOPTICSEDITOR_API FADOClothSettleDeltaReport
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
 	bool bDetectedFrozenRigidCloth = false;
 
-	/** Failure codes: INVALID_INPUT, COLLIDER_CAPSULE_INFLATION_HOVER, FROZEN_RIGID_CLOTH_SIM, or forwarded PostFit code (GARMENT_NO_EVALUATED_GEOMETRY, COLLAR_RING_HOVER, GARMENT_FLOATING_SHOULDERS, GARMENT_FLOATING_SUPPORT_ZONE, GARMENT_BODY_POKE_THROUGH, GARMENT_SKIRT_LAMPSHADE_BALLOON, GARMENT_FLOATING_AND_POKE_THROUGH, PASS). */
+	/** Failure codes: INVALID_INPUT, COLLIDER_CAPSULE_INFLATION_HOVER, FROZEN_RIGID_CLOTH_SIM, or forwarded PostFit code (GARMENT_NO_EVALUATED_GEOMETRY, GARMENT_FLOATING_SUPPORT_ZONE, GARMENT_BODY_POKE_THROUGH, GARMENT_SKIRT_LAMPSHADE_BALLOON, GARMENT_FLOATING_AND_POKE_THROUGH, PASS). */
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
 	FString FailureCode;
 
@@ -4257,7 +4265,7 @@ struct AGENTDATAOPTICSEDITOR_API FADOSilhouetteAndTrimReport
 };
 
 // =============================================================================
-// Chaos Cloth Weight-Map / Tether Graph, Self-Fold Gash, Sub-Cloth Slip & Stride Suction
+// Chaos Cloth Weight-Map / Tether Graph, Self-Fold Gash & Sub-Cloth Slip
 // =============================================================================
 
 USTRUCT(BlueprintType)
@@ -4268,14 +4276,14 @@ struct AGENTDATAOPTICSEDITOR_API FADOClothSolverOffender
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothSolver")
 	FString AssetOrSectionName;
 
-	/** Issue type: LIMB_TETHER, DOUBLE_WALL_PIN_DESYNC, ZERO_SLACK_TISSUE, SELF_FOLD_GASH, SUBCLOTH_SLIP_GLUED, or INTER_THIGH_SUCTION. */
+	/** Issue type: LIMB_TETHER, DOUBLE_WALL_PIN_DESYNC, ZERO_SLACK_TISSUE, SELF_FOLD_GASH, or SUBCLOTH_SLIP_GLUED. */
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothSolver")
 	FString IssueType;
 
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothSolver")
 	FString BoneName;
 
-	/** Magnitude in issue-specific units (ratio 0..1, deg crease, or mm suction). */
+	/** Magnitude in issue-specific units (ratio 0..1, deg crease, or mm). */
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothSolver")
 	float SeverityValue = 0.0f;
 
@@ -4307,7 +4315,7 @@ struct AGENTDATAOPTICSEDITOR_API FADOClothSolverOpticsReport
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothSolver")
 	FString UnderlyingBodyName;
 
-	/** Primary failure code (or NONE): CLOTH_SOLVER_INVALID_TARGET, CLOTH_SOLVER_NO_CLOTH_DATA, CLOTH_SOLVER_UNREADABLE_ANIMATION, CLOTH_CAUSTIC_MESH_TO_MESH_BARYCENTRICS, CLOTH_MAPPING_INVERTED_SIM_NORMAL_SIGN, CLOTH_POST_BIND_REST_TO_PROXY_DRIFT, CLOTH_MAPPING_UNWELDED_SEAM_TEAR_RISK, CLOTH_MAPPING_ISOLATED_STATIC_PIN_PUCKER, CLOTH_MAPPING_ABRUPT_KINEMATIC_TRANSITION_CLIFF, CLOTH_HIDDEN_COMPONENT_SIMULATING_LEAK, CLOTH_UNPROXIED_HIGH_POLY_SIM_MESH, CLOTH_EXP_STIFFNESS_DEAD_ZONE, CLOTH_ANIM_DRIVE_BONE_SWAY_CONTAMINATION, CLOTH_SELF_COLLISION_DISABLED_ON_FREE_SKIRT, CLOTH_TETHER_ANCHORED_TO_LIMB, CLOTH_DOUBLE_WALL_PIN_DESYNC, CLOTH_ZERO_SLACK_OVER_DYNAMIC_TISSUE, CLOTH_SELF_FOLD_GASH_OR_HEM_CURL, CLOTH_SUBCLOTH_SLIP_GLUED, CLOTH_STRIDE_INTER_THIGH_SUCTION. */
+	/** Primary failure code (or NONE): CLOTH_SOLVER_INVALID_TARGET, CLOTH_SOLVER_NO_CLOTH_DATA, CLOTH_SOLVER_UNREADABLE_ANIMATION, CLOTH_CAUSTIC_MESH_TO_MESH_BARYCENTRICS, CLOTH_MAPPING_INVERTED_SIM_NORMAL_SIGN, CLOTH_POST_BIND_REST_TO_PROXY_DRIFT, CLOTH_MAPPING_UNWELDED_SEAM_TEAR_RISK, CLOTH_MAPPING_ISOLATED_STATIC_PIN_PUCKER, CLOTH_MAPPING_ABRUPT_KINEMATIC_TRANSITION_CLIFF, CLOTH_HIDDEN_COMPONENT_SIMULATING_LEAK, CLOTH_UNPROXIED_HIGH_POLY_SIM_MESH, CLOTH_EXP_STIFFNESS_DEAD_ZONE, CLOTH_ANIM_DRIVE_BONE_SWAY_CONTAMINATION, CLOTH_SELF_COLLISION_DISABLED_ON_FREE_SKIRT, CLOTH_TETHER_ANCHORED_TO_LIMB, CLOTH_DOUBLE_WALL_PIN_DESYNC, CLOTH_ZERO_SLACK_OVER_DYNAMIC_TISSUE, CLOTH_SELF_FOLD_GASH_OR_HEM_CURL, CLOTH_SUBCLOTH_SLIP_GLUED. */
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothSolver")
 	FString FailureCode;
 
@@ -4497,24 +4505,6 @@ struct AGENTDATAOPTICSEDITOR_API FADOClothSolverOpticsReport
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothSolver")
 	float SubClothTangentialSlipRatio = 1.0f;
 
-	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothSolver")
-	bool bMeasuredInterThighSuction = false;
-
-	/** Live sagittal split distance (cm) between left and right thigh centroids (scales allowed inter-thigh concavity smoothly). */
-	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothSolver")
-	float LiveSagittalThighSplitCm = 0.0f;
-
-	/** Effective stride-scaled inter-thigh concavity allowance (mm). */
-	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothSolver")
-	float AllowedInterThighSuctionMm = 28.0f;
-
-	/** Worst measured inter-thigh concavity depth (mm) behind the thigh-to-thigh chord. */
-	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothSolver")
-	float WorstInterThighSuctionMm = 0.0f;
-
-	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothSolver")
-	int32 InterThighSuctionVertCount = 0;
-
 	/** Count of registered AddClothCollisionSource entries on the garment component. */
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothSolver")
 	int32 ExternalCollisionSourceCount = 0;
@@ -4582,7 +4572,7 @@ struct AGENTDATAOPTICSEDITOR_API FADODrapeAndLayeringReport
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Drape")
 	FString CinchBeltComponentName;
 
-	/** Primary failure code (DRAPE_INVALID_INPUT, DRAPE_COMPONENT_DESTROYED, GARMENT_BODY_POKE_THROUGH, CINCH_INNER_POKE_THROUGH, CINCH_FLOATING_BAND, SKIRT_INTER_THIGH_SUCTION, WOVEN_BUST_VACUUM_CLEFT, STERNUM_BRIDGE_OUTWARD_BOW, UNBELTED_IMF_SHRINK_WRAP, WAIST_POUCH_BUCKLE_OVERHANG, SUB_APEX_FLAT_WEDGE_OVEREXTENSION, STATIC_DRAPE_POINT_PINNED_TO_SPINE, BODICE_LATERAL_SWAY_GLUE, BODICE_DEAD_FROZEN_SWAY_POCKET, or NONE). */
+	/** Primary failure code (DRAPE_INVALID_INPUT, DRAPE_COMPONENT_DESTROYED, GARMENT_BODY_POKE_THROUGH, CINCH_INNER_POKE_THROUGH, CINCH_FLOATING_BAND, CLOTH_PULLED_BETWEEN_LEGS, WOVEN_BUST_VACUUM_CLEFT, STERNUM_BRIDGE_OUTWARD_BOW, UNBELTED_IMF_SHRINK_WRAP, CLOTH_BUCKLED_OR_FOLDED, SUB_APEX_FLAT_WEDGE_OVEREXTENSION, STATIC_DRAPE_POINT_PINNED_TO_SPINE, BODICE_LATERAL_SWAY_GLUE, CLOTH_NOT_MOVING_FREELY, or NONE). */
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Drape")
 	FString FailureCode = TEXT("NONE");
 
@@ -4625,7 +4615,7 @@ struct AGENTDATAOPTICSEDITOR_API FADODrapeAndLayeringReport
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Drape")
 	float BodiceLateralDragRatio = 0.0f;
 
-	/** Peak-to-peak ribcage-relative local anterior/surface relief travel (mm) on cloth directly over the moving left/right breast domes during walk sway (low values despite >= 6 mm breast sway trip BODICE_DEAD_FROZEN_SWAY_POCKET). */
+	/** Peak-to-peak ribcage-relative local anterior/surface relief travel (mm) on cloth directly over the moving left/right breast domes during walk sway (low values despite >= 6 mm breast sway trip CLOTH_NOT_MOVING_FREELY). */
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Drape")
 	float LocalBustMoundReliefExcursionMm = 0.0f;
 
@@ -4633,7 +4623,7 @@ struct AGENTDATAOPTICSEDITOR_API FADODrapeAndLayeringReport
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Drape")
 	float LocalBustMoundReliefRatio = 0.0f;
 
-	/** Peak outward anterior waist/abdomen pouch bulge (mm) ahead of the underbust-to-pelvis plumb chord (WAIST_POUCH_BUCKLE_OVERHANG). */
+	/** Peak outward anterior waist/abdomen pouch bulge (mm) ahead of the underbust-to-pelvis plumb chord (CLOTH_BUCKLED_OR_FOLDED). */
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Drape")
 	float WaistPouchOutwardBulgeMm = 0.0f;
 
@@ -5877,7 +5867,7 @@ struct AGENTDATAOPTICSEDITOR_API FADOStrideRatchetOpticsReport
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|StrideRatchet")
 	FString AnimationName;
 
-	/** Primary failure code (STRIDE_RATCHET_INVALID_INPUT, STRIDE_RATCHET_UNREADABLE_GEOMETRY, GARMENT_HEM_FLOOR_SAG_STEP_OVER, GARMENT_STRIDE_HEM_RIDEUP_RATCHET, GARMENT_HEM_GIRTH_TOO_NARROW_FOR_STRIDE, GARMENT_LOWER_LEG_WRAP_COLLAPSE, GARMENT_FOOT_OR_SHIN_HEM_TUNNELING, GARMENT_WALK_WAIST_POUCH_BUCKLE, PLAY_STOPPED_EARLY, PLAY_MOTION_OVERRIDDEN, STRIDE_RATCHET_DISABLED, or NONE). */
+	/** Primary failure code (STRIDE_RATCHET_INVALID_INPUT, STRIDE_RATCHET_UNREADABLE_GEOMETRY, GARMENT_HEM_FLOOR_SAG_STEP_OVER, GARMENT_STRIDE_HEM_RIDEUP_RATCHET, GARMENT_HEM_GIRTH_TOO_NARROW_FOR_STRIDE, GARMENT_LOWER_LEG_WRAP_COLLAPSE, GARMENT_BODY_POKE_THROUGH, CLOTH_BUCKLED_OR_FOLDED, PLAY_STOPPED_EARLY, PLAY_MOTION_OVERRIDDEN, STRIDE_RATCHET_DISABLED, or NONE). */
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|StrideRatchet")
 	FString FailureCode = TEXT("NONE");
 
@@ -5927,6 +5917,10 @@ struct AGENTDATAOPTICSEDITOR_API FADOStrideRatchetOpticsReport
 	/** Peak walking anterior waist-pouch outward bulge across all checkpoints (mm). */
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|StrideRatchet")
 	float PeakWalkWaistPouchBulgeMm = 0.0f;
+
+	/** Checkpoints at which the waist front was buckled or folded over. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|StrideRatchet")
+	int32 WaistPouchBuckledCheckpointCount = 0;
 
 	/** Linear regression upward hem drift slope across the walk (mm/sec). */
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|StrideRatchet")
@@ -6438,15 +6432,17 @@ struct AGENTDATAOPTICSEDITOR_API FADOExtremePoseCheckpointSample
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
 	float HemMeanAboveFloorCm = 0.0f;
 
+	/** Skin vertices poking through the cloth, anywhere except the arms, hands and head. */
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
-	int32 SeatOrThighPokeVertCount = 0;
+	int32 BodyPokeVertCount = 0;
 
-	/** Upper-torso/chest/axilla vertices poking through bodice/sleeve walls (separated from SeatOrThigh). */
+	/** Deepest of those (mm under the skin). */
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
-	int32 UpperTorsoOrAxillaPokeVertCount = 0;
+	float DeepestPokeMm = 0.0f;
 
+	/** Bone nearest to the deepest one. */
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
-	int32 KneeOrShinPokeVertCount = 0;
+	FString DeepestPokeNearestBone;
 
 	/** Peak single-step hem vertex snap jump (mm) since the previous checkpoint during stand-up recovery. */
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
@@ -6499,6 +6495,144 @@ struct AGENTDATAOPTICSEDITOR_API FADOExtremePoseCheckpointSample
 };
 
 USTRUCT(BlueprintType)
+struct AGENTDATAOPTICSEDITOR_API FADONecklineCheckpointSample
+{
+	GENERATED_BODY()
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
+	float TimeSec = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
+	float TorsoPitchFromUpDeg = 0.0f;
+
+	/** True when anterior torso normal tilts downward toward -WorldZ (distinguishing forward lean from backward arch). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
+	bool bTorsoFacingDown = true;
+
+	/** Asymmetric torso/shoulder axial twist angle (deg) relative to upright baseline. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
+	float TorsoAxialTwistDeg = 0.0f;
+
+	/** 90th-percentile 3D clearance of shoulder-saddle neckline rim vertices over body shoulders (mm). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
+	float ShoulderSaddleGapP90Mm = 0.0f;
+
+	/** Gravity-driven outward/downward separation of the free anterior neckline rim from anterior chest wall vs upright baseline (mm). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
+	float AnteriorNecklineGapeMm = 0.0f;
+
+	/** Signed margin (mm) of closest 1D anterior neckline rim vertex relative to live Left SBP breast apex (> 0 covered, ~0 grazing, < 0 slipped past). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
+	float LeftRimToApexMarginMm = 0.0f;
+
+	/** Signed margin (mm) of closest 1D anterior neckline rim vertex relative to live Right SBP breast apex (> 0 covered, ~0 grazing, < 0 slipped past). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
+	float RightRimToApexMarginMm = 0.0f;
+
+	/** Peak single-step torso-local displacement jump (mm) of anterior neckline rim vertices near chest/apex. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
+	float RimSingleStepSnapMm = 0.0f;
+
+	/** Peak discrete 1D polyline bend angle (deg) along the anterior neckline rim within 8 cm of either live breast apex. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
+	float RimApexSnagKinkDeg = 0.0f;
+
+	/** Count of 1D anterior neckline border edge segments piercing straight through interior body chest/breast triangles. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
+	int32 RimEdgeBreastPierceCount = 0;
+
+	/** Deepest 1D rim-edge penetration behind the body chest/breast surface normal (mm). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
+	float WorstRimEdgePierceDepthMm = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
+	bool bAnySideGrazingApex = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
+	bool bAnySideSlippedPastApex = false;
+};
+
+USTRUCT(BlueprintType)
+struct AGENTDATAOPTICSEDITOR_API FADONecklineCheckResult
+{
+	GENERATED_BODY()
+
+	/** False when the neckline check was off, or when no neckline edge was found (then FailureCodes says so). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
+	bool bEvaluated = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
+	bool bPassed = false;
+
+	/** Also added to the pose report's own FailureCodes: OPEN_NECKLINE_NO_RIM_LOOP_FOUND, EXTREME_POSE_UNREADABLE_GEOMETRY, GARMENT_FLOATING_SUPPORT_ZONE, CLOTH_NOT_MOVING_FREELY, NECKLINE_RIM_DEFORMER_TELEPORT_SNAP, NECKLINE_RIM_APEX_VHOOK_SNAG, NECKLINE_RIM_BREAST_PHASE_THROUGH, NECKLINE_RIM_STANDUP_PHASE_THROUGH. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
+	TArray<FString> FailureCodes;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
+	int32 DetectedNecklineRimVertexCount = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
+	int32 AnteriorRimVertexCount = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
+	int32 ShoulderSaddleVertexCount = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
+	float PeakTorsoPitchFromUpDeg = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
+	float PeakTorsoAxialTwistDeg = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
+	bool bReachedForwardLeanPhase = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
+	bool bReachedStandUpRecoveryPhase = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
+	float PeakShoulderSaddleGapP90Mm = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
+	float PeakAnteriorNecklineGapeMm = 0.0f;
+
+	/** Informational: lowest signed margin of the anterior neckline rim relative to live SBP apices (mm; negative = slipped past apex). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
+	float MinRimToApexMarginMm = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
+	float PeakRimSingleStepSnapMm = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
+	float PeakRimApexSnagKinkDeg = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
+	int32 PeakRimEdgeBreastPierceCount = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
+	float WorstRimEdgePierceDepthMm = 0.0f;
+
+	/** Informational Low-Cut Top Velma Rule flags: physically honest drape/slip/catch are never failures by themselves. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
+	bool bDetectedApexGrazing = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
+	bool bDetectedRimSlippedPastApex = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
+	bool bRecoveredCleanlyOnStandUp = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
+	bool bHonestlyCaughtUnderBustOnStandUp = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
+	TArray<FADONecklineCheckpointSample> Checkpoints;
+
+	/** "<pose strip name>_neckline.png" beside the pose strip, when a strip path was given. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
+	FString DiagnosticStripPngPath;
+};
+
+USTRUCT(BlueprintType)
 struct AGENTDATAOPTICSEDITOR_API FADOExtremePoseOpticsReport
 {
 	GENERATED_BODY()
@@ -6546,7 +6680,7 @@ struct AGENTDATAOPTICSEDITOR_API FADOExtremePoseOpticsReport
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
 	FString AppliedGarmentStyle = TEXT("tunic");
 
-	/** Primary failure code (EXTREME_POSE_INVALID_INPUT, EXTREME_POSE_UNREADABLE_GEOMETRY, BODICE_GRAVITY_TENTING_FROZEN_BY_ANIMDRIVE, SKIRT_STIFF_BOARD_GRAVITY_DEFY, EXTREME_POSE_REAR_PELVIS_SHELF_OVERHANG, EXTREME_POSE_UPWARD_SURFACE_GRAVITY_LOFT, EXTREME_POSE_SEAT_OR_THIGH_POKE_THROUGH, EXTREME_POSE_UPPER_TORSO_OR_AXILLA_POKE_THROUGH, EXTREME_POSE_PELVIS_COLLIDER_BALLOON, GARMENT_FLOOR_POOL_TUNNELING, EXTREME_POSE_FLOOR_HEM_SELF_INTERSECTION, EXTREME_POSE_FLOATING_HANDS_GAP, EXTREME_POSE_KNEE_OR_SHIN_TUNNELING, GARMENT_STANDUP_HEM_SNAG_EXPLOSION, CLOTH_SOLVER_INSIDE_BODY, PLAY_STOPPED_EARLY, PLAY_MOTION_OVERRIDDEN, EXTREME_POSE_DISABLED, or NONE). */
+	/** Primary failure code (EXTREME_POSE_INVALID_INPUT, EXTREME_POSE_UNREADABLE_GEOMETRY, CLOTH_NOT_MOVING_FREELY, SKIRT_STIFF_BOARD_GRAVITY_DEFY, EXTREME_POSE_REAR_PELVIS_SHELF_OVERHANG, EXTREME_POSE_UPWARD_SURFACE_GRAVITY_LOFT, GARMENT_BODY_POKE_THROUGH, EXTREME_POSE_PELVIS_COLLIDER_BALLOON, GARMENT_FLOOR_POOL_TUNNELING, EXTREME_POSE_FLOOR_HEM_SELF_INTERSECTION, EXTREME_POSE_FLOATING_HANDS_GAP, GARMENT_STANDUP_HEM_SNAG_EXPLOSION, CLOTH_SOLVER_INSIDE_BODY, PLAY_STOPPED_EARLY, PLAY_MOTION_OVERRIDDEN, EXTREME_POSE_DISABLED, or NONE). */
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
 	FString FailureCode = TEXT("NONE");
 
@@ -6660,15 +6794,16 @@ struct AGENTDATAOPTICSEDITOR_API FADOExtremePoseOpticsReport
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
 	float PeakFloorPoolSpreadCm = 0.0f;
 
+	/** Most skin vertices poking through the cloth at any one checkpoint (> MaxAllowedBodyPokeVertCount trips GARMENT_BODY_POKE_THROUGH). */
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
-	int32 PeakSeatOrThighPokeVertCount = 0;
+	int32 PeakBodyPokeVertCount = 0;
 
-	/** Peak upper-torso/chest/axilla poke vertex count (separated from SeatOrThigh). */
+	/** Deepest skin poke at any checkpoint (mm) and the bone nearest to it. */
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
-	int32 PeakUpperTorsoOrAxillaPokeVertCount = 0;
+	float DeepestPokeMm = 0.0f;
 
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
-	int32 PeakKneeOrShinPokeVertCount = 0;
+	FString DeepestPokeNearestBone;
 
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
 	float StandUpPeakHemSnapMm = 0.0f;
@@ -6688,181 +6823,12 @@ struct AGENTDATAOPTICSEDITOR_API FADOExtremePoseOpticsReport
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
 	int32 PeakFloorHemSelfIntersectionCount = 0;
 
+	/** Open-neckline readings, filled when bCheckOpenNeckline is on. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
+	FADONecklineCheckResult Neckline;
+
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
 	TArray<FADOExtremePoseCheckpointSample> Checkpoints;
-
-	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
-	TArray<FADOOpticsVertexOffender> TopOffenders;
-
-	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
-	FString DiagnosticStripPngPath;
-
-	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
-	FString SummaryJson;
-
-	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
-	FString SummaryLog;
-};
-
-// =============================================================================
-// Loose Low-Cut Top + Asymmetric Forward-Lean Open-Neckline & Rim-Glide Optics
-// =============================================================================
-
-USTRUCT(BlueprintType)
-struct AGENTDATAOPTICSEDITOR_API FADOOpenNecklineCheckpointSample
-{
-	GENERATED_BODY()
-
-	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
-	float TimeSec = 0.0f;
-
-	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
-	float TorsoPitchFromUpDeg = 0.0f;
-
-	/** True when anterior torso normal tilts downward toward -WorldZ (distinguishing forward lean from backward arch). */
-	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
-	bool bTorsoFacingDown = true;
-
-	/** Asymmetric torso/shoulder axial twist angle (deg) relative to upright baseline. */
-	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
-	float TorsoAxialTwistDeg = 0.0f;
-
-	/** 90th-percentile 3D clearance of shoulder-saddle neckline rim vertices over body shoulders (mm). */
-	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
-	float ShoulderSaddleGapP90Mm = 0.0f;
-
-	/** Gravity-driven outward/downward separation of the free anterior neckline rim from anterior chest wall vs upright baseline (mm). */
-	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
-	float AnteriorNecklineGapeMm = 0.0f;
-
-	/** Signed margin (mm) of closest 1D anterior neckline rim vertex relative to live Left SBP breast apex (> 0 covered, ~0 grazing, < 0 slipped past). */
-	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
-	float LeftRimToApexMarginMm = 0.0f;
-
-	/** Signed margin (mm) of closest 1D anterior neckline rim vertex relative to live Right SBP breast apex (> 0 covered, ~0 grazing, < 0 slipped past). */
-	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
-	float RightRimToApexMarginMm = 0.0f;
-
-	/** Peak single-step torso-local displacement jump (mm) of anterior neckline rim vertices near chest/apex. */
-	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
-	float RimSingleStepSnapMm = 0.0f;
-
-	/** Peak discrete 1D polyline bend angle (deg) along the anterior neckline rim within 8 cm of either live breast apex. */
-	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
-	float RimApexSnagKinkDeg = 0.0f;
-
-	/** Count of 1D anterior neckline border edge segments piercing straight through interior body chest/breast triangles. */
-	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
-	int32 RimEdgeBreastPierceCount = 0;
-
-	/** Deepest 1D rim-edge penetration behind the body chest/breast surface normal (mm). */
-	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
-	float WorstRimEdgePierceDepthMm = 0.0f;
-
-	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
-	bool bAnySideGrazingApex = false;
-
-	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
-	bool bAnySideSlippedPastApex = false;
-};
-
-USTRUCT(BlueprintType)
-struct AGENTDATAOPTICSEDITOR_API FADOOpenNecklineOpticsReport
-{
-	GENERATED_BODY()
-
-	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
-	bool bPassed = false;
-
-	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
-	bool bUsedHardwareRhi = false;
-
-	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
-	bool bSteppedLiveClothSimulation = false;
-
-	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
-	bool bUsedGpuVramCheckpoints = false;
-
-	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
-	FString BodyTargetName;
-
-	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
-	FString GarmentTargetName;
-
-	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
-	FString AnimationName;
-
-	/** Primary failure code (OPEN_NECKLINE_INVALID_INPUT, OPEN_NECKLINE_UNREADABLE_GEOMETRY, OPEN_NECKLINE_NO_RIM_LOOP_FOUND, NECKLINE_SHOULDER_SADDLE_FLOATING, NECKLINE_ANTERIOR_GAPE_FROZEN_BY_PINNING, NECKLINE_RIM_DEFORMER_TELEPORT_SNAP, NECKLINE_RIM_APEX_VHOOK_SNAG, NECKLINE_RIM_BREAST_PHASE_THROUGH, NECKLINE_RIM_STANDUP_PHASE_THROUGH, EXTREME_POSE_DISABLED, or NONE). */
-	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
-	FString FailureCode = TEXT("NONE");
-
-	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
-	TArray<FString> FailureCodes;
-
-	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
-	int32 EvaluatedCheckpointCount = 0;
-
-	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
-	int32 TotalSimulatedSubsteps = 0;
-
-	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
-	int32 DetectedNecklineRimVertexCount = 0;
-
-	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
-	int32 AnteriorRimVertexCount = 0;
-
-	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
-	int32 ShoulderSaddleVertexCount = 0;
-
-	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
-	float PeakTorsoPitchFromUpDeg = 0.0f;
-
-	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
-	float PeakTorsoAxialTwistDeg = 0.0f;
-
-	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
-	bool bReachedForwardLeanPhase = false;
-
-	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
-	bool bReachedStandUpRecoveryPhase = false;
-
-	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
-	float PeakShoulderSaddleGapP90Mm = 0.0f;
-
-	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
-	float PeakAnteriorNecklineGapeMm = 0.0f;
-
-	/** Informational: lowest signed margin of the anterior neckline rim relative to live SBP apices (mm; negative = slipped past apex). */
-	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
-	float MinRimToApexMarginMm = 0.0f;
-
-	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
-	float PeakRimSingleStepSnapMm = 0.0f;
-
-	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
-	float PeakRimApexSnagKinkDeg = 0.0f;
-
-	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
-	int32 PeakRimEdgeBreastPierceCount = 0;
-
-	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
-	float WorstRimEdgePierceDepthMm = 0.0f;
-
-	/** Informational Low-Cut Top Velma Rule flags: physically honest drape/slip/catch are never failures by themselves. */
-	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
-	bool bDetectedApexGrazing = false;
-
-	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
-	bool bDetectedRimSlippedPastApex = false;
-
-	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
-	bool bRecoveredCleanlyOnStandUp = false;
-
-	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
-	bool bHonestlyCaughtUnderBustOnStandUp = false;
-
-	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
-	TArray<FADOOpenNecklineCheckpointSample> Checkpoints;
 
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
 	TArray<FADOOpticsVertexOffender> TopOffenders;

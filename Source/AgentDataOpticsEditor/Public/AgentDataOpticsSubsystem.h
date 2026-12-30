@@ -340,13 +340,13 @@ public:
 	 * (CollarRim, Shoulders, UpperBack, UpperChest, Sleeves, WaistHips, SkirtDrape) + 3D open-boundary
 	 * collar rim loop detection, automatic companion Face discovery on headless modular bodies, dedicated
 	 * anterior bust-apex contact cap (GARMENT_BUST_APEX_AIR_BUFFER), waist/abdomen folded-lip check
-	 * (GARMENT_WAIST_POUCH_FOLD_LIP), underbust drape check, skirt lampshade check, and optional multi-layer
+	 * (CLOTH_BUCKLED_OR_FOLDED), underbust drape check, skirt lampshade check, and optional multi-layer
 	 * support surfaces (inner shirt + body union).
 	 * GarmentStyle: "custom" (uses explicit mm args) | "fitted" | "tunic" | "robe" | "cape".
 	 * Sign convention (mm): < PokeThroughFloorMm = skin poke-through; support zone P90 > bound = floating garment.
 	 * Failure codes: INVALID_INPUT, GARMENT_NO_EVALUATED_GEOMETRY, GARMENT_FLOATING_AND_POKE_THROUGH,
-	 * COLLAR_RING_HOVER, GARMENT_FLOATING_SHOULDERS, GARMENT_FLOATING_SUPPORT_ZONE,
-	 * GARMENT_BODY_POKE_THROUGH, GARMENT_BUST_APEX_AIR_BUFFER, GARMENT_WAIST_POUCH_FOLD_LIP,
+	 * GARMENT_FLOATING_SUPPORT_ZONE,
+	 * GARMENT_BODY_POKE_THROUGH, GARMENT_BUST_APEX_AIR_BUFFER, CLOTH_BUCKLED_OR_FOLDED,
 	 * GARMENT_SKIRT_LAMPSHADE_BALLOON, or PASS.
 	 */
 	UFUNCTION(BlueprintCallable, Category = "AgentDataOptics|Garment", meta = (AICallable, AIAccessMode = "Read"))
@@ -367,8 +367,8 @@ public:
 	 * against the union of BodyComponent + AdditionalSupportComponents (inner shirt/under-tunic/body).
 	 * GarmentStyle: "fitted" | "tunic" | "robe" | "cape" | "custom".
 	 * Failure codes: INVALID_INPUT, GARMENT_NO_EVALUATED_GEOMETRY, GARMENT_FLOATING_AND_POKE_THROUGH,
-	 * COLLAR_RING_HOVER, GARMENT_FLOATING_SHOULDERS, GARMENT_FLOATING_SUPPORT_ZONE,
-	 * GARMENT_BODY_POKE_THROUGH, GARMENT_BUST_APEX_AIR_BUFFER, GARMENT_WAIST_POUCH_FOLD_LIP,
+	 * GARMENT_FLOATING_SUPPORT_ZONE,
+	 * GARMENT_BODY_POKE_THROUGH, GARMENT_BUST_APEX_AIR_BUFFER, CLOTH_BUCKLED_OR_FOLDED,
 	 * GARMENT_SKIRT_LAMPSHADE_BALLOON, or PASS.
 	 */
 	UFUNCTION(BlueprintCallable, Category = "AgentDataOptics|Garment", meta = (AICallable, AIAccessMode = "Read"))
@@ -385,7 +385,7 @@ public:
 	 * Compares pre-sim vs post-sim Chaos Cloth geometry after PreSettleSubsteps physics steps.
 	 * Failure codes: INVALID_INPUT, COLLIDER_CAPSULE_INFLATION_HOVER (support clearance inflated > MaxAllowedInflationHoverDeltaMm),
 	 * FROZEN_RIGID_CLOTH_SIM (free drape failed to sag >= MinExpectedFreeDrapeSagMm), plus forwarded PostFit codes
-	 * (GARMENT_NO_EVALUATED_GEOMETRY, COLLAR_RING_HOVER, GARMENT_FLOATING_SHOULDERS, GARMENT_FLOATING_SUPPORT_ZONE,
+	 * (GARMENT_NO_EVALUATED_GEOMETRY, GARMENT_FLOATING_SUPPORT_ZONE,
 	 * GARMENT_BODY_POKE_THROUGH, GARMENT_SKIRT_LAMPSHADE_BALLOON, GARMENT_FLOATING_AND_POKE_THROUGH, PASS).
 	 */
 	UFUNCTION(BlueprintCallable, Category = "AgentDataOptics|Garment", meta = (AICallable, AIAccessMode = "Read"))
@@ -975,10 +975,9 @@ public:
 	 * AnimDriveStiffness over dynamic tissue), AND live simulated cloth geometry (GetCurrentClothingData_AnyThread()
 	 * transformed via ComponentRelativeTransform into Component Space, or GPU VRAM fallback) for limb-anchored tethers,
 	 * double-wall kinematic/dynamic pin desync, zero-slack tissue pinning, self-fold gashes or rolled-hem curls,
-	 * glued sub-cloth tangential slip against an optional moving body component, and stride-coplanar inter-thigh vacuum
-	 * suction (smoothly scaling allowance with live sagittal thigh split so wide strides never false-fire). Emits a
-	 * pure-C++ 4-panel orthographic diagnostic strip PNG (zero ChaosCloth plugin link dependency; Live GPU & -NullRHI).
-	 * Units: ratio 0..1 (limb tether, pin desync, slip), deg (self-fold crease), mm (inter-thigh suction, post-bind drift), cm (locations/split).
+	 * and glued sub-cloth tangential slip against an optional moving body component. For cloth pulled in between the thighs,
+	 * use RunDrapeAndLayeringDataOptics. Emits a pure-C++ 3-panel orthographic diagnostic strip PNG (zero ChaosCloth plugin link dependency; Live GPU & -NullRHI).
+	 * Units: ratio 0..1 (limb tether, pin desync, slip), deg (self-fold crease), mm (post-bind drift), cm (locations).
 	 * Failure codes: CLOTH_SOLVER_INVALID_TARGET, CLOTH_SOLVER_NO_CLOTH_DATA, CLOTH_SOLVER_UNREADABLE_ANIMATION,
 	 * CLOTH_CAUSTIC_MESH_TO_MESH_BARYCENTRICS, CLOTH_MAPPING_INVERTED_SIM_NORMAL_SIGN, CLOTH_POST_BIND_REST_TO_PROXY_DRIFT,
 	 * CLOTH_MAPPING_UNWELDED_SEAM_TEAR_RISK, CLOTH_MAPPING_ISOLATED_STATIC_PIN_PUCKER, CLOTH_MAPPING_ABRUPT_KINEMATIC_TRANSITION_CLIFF,
@@ -986,7 +985,7 @@ public:
 	 * CLOTH_ANIM_DRIVE_BONE_SWAY_CONTAMINATION, CLOTH_SELF_COLLISION_DISABLED_ON_FREE_SKIRT,
 	 * CLOTH_EXTERNAL_COLLIDER_NO_SUBSTEP_INTERP, CLOTH_FIXED_SUBSTEPS_LOW_FPS_TUNNEL_RISK,
 	 * CLOTH_TETHER_ANCHORED_TO_LIMB, CLOTH_DOUBLE_WALL_PIN_DESYNC, CLOTH_ZERO_SLACK_OVER_DYNAMIC_TISSUE,
-	 * CLOTH_SELF_FOLD_GASH_OR_HEM_CURL, CLOTH_SUBCLOTH_SLIP_GLUED, CLOTH_STRIDE_INTER_THIGH_SUCTION, or NONE.
+	 * CLOTH_SELF_FOLD_GASH_OR_HEM_CURL, CLOTH_SUBCLOTH_SLIP_GLUED, or NONE.
 	 */
 	UFUNCTION(BlueprintCallable, Category = "AgentDataOptics|ClothSolver", meta = (AICallable, AIAccessMode = "Read"))
 	FADOClothSolverOpticsReport AuditClothSolverAndSubClothSlip(
@@ -999,7 +998,6 @@ public:
 		float MaxAllowedDynamicTissueFriction = 0.90f,
 		float MaxAllowedSelfFoldCreaseDeg = 135.0f,
 		float MinExpectedSubClothSlipRatio = 0.10f,
-		float MaxAllowedInterThighSuctionMm = 28.0f,
 		const FString& OptionalDiagnosticStripPngPath = TEXT(""),
 		int32 StripResolution = 384,
 		bool bStepLiveClothForAnimation = true,
@@ -1013,16 +1011,16 @@ public:
 	 * departure angle from vertical gravity plumb, sub-apex flat overextension wedges & break-off corners
 	 * (SUB_APEX_FLAT_WEDGE_OVEREXTENSION), dynamic animation drape-point alignment tracking
 	 * (STATIC_DRAPE_POINT_PINNED_TO_SPINE), multi-phase walking/standing anterior waist/abdomen outward pouch buckle & lower
-	 * fold-lip overhang (WAIST_POUCH_BUCKLE_OVERHANG), stride-weighted inter-thigh curtain concavity, azimuthal gore-flute
+	 * fold-lip overhang (CLOTH_BUCKLED_OR_FOLDED), stride-weighted inter-thigh curtain concavity, azimuthal gore-flute
 	 * convexity, two-sided 120 Hz walk-cycle ribcage-relative Medieval Sway (subtracting rigid central-bodice bobbing to catch
 	 * BOTH glued bodice drag > 0.45 AND dead/frozen mid-air bust pockets < MinExpectedLocalBustSwayReliefMm), and optional
 	 * cinch-belt waist hoop flushness & inner poke-through. Emits TopOffenders, SummaryJson, and a 4-panel Polar Slice &
 	 * Sagittal Cutaway PNG.
 	 * Units: mm (concavity, outward bow, saddle, sub-apex overextension, waist pouch bulge, sway, local bust relief, cinch gap), ratio 0..1+ (sternum span, tracking ratio, gore convexity, lateral drag), deg (lip departure, break corner, facet, waist pouch lip), sec (stride time).
 	 * Failure codes: DRAPE_INVALID_INPUT, DRAPE_COMPONENT_DESTROYED, GARMENT_BODY_POKE_THROUGH, CINCH_INNER_POKE_THROUGH,
-	 * CINCH_FLOATING_BAND, SKIRT_INTER_THIGH_SUCTION, WOVEN_BUST_VACUUM_CLEFT, STERNUM_BRIDGE_OUTWARD_BOW,
-	 * UNBELTED_IMF_SHRINK_WRAP, WAIST_POUCH_BUCKLE_OVERHANG, SUB_APEX_FLAT_WEDGE_OVEREXTENSION,
-	 * STATIC_DRAPE_POINT_PINNED_TO_SPINE, BODICE_LATERAL_SWAY_GLUE, BODICE_DEAD_FROZEN_SWAY_POCKET, or NONE.
+	 * CINCH_FLOATING_BAND, CLOTH_PULLED_BETWEEN_LEGS, WOVEN_BUST_VACUUM_CLEFT, STERNUM_BRIDGE_OUTWARD_BOW,
+	 * UNBELTED_IMF_SHRINK_WRAP, CLOTH_BUCKLED_OR_FOLDED, SUB_APEX_FLAT_WEDGE_OVEREXTENSION,
+	 * STATIC_DRAPE_POINT_PINNED_TO_SPINE, BODICE_LATERAL_SWAY_GLUE, CLOTH_NOT_MOVING_FREELY, or NONE.
 	 */
 	UFUNCTION(BlueprintCallable, Category = "AgentDataOptics|Drape", meta = (AICallable, AIAccessMode = "Read"))
 	FADODrapeAndLayeringReport RunDrapeAndLayeringDataOptics(
@@ -1320,8 +1318,8 @@ public:
 	 * settings, and turns the player's view to the body meanwhile (set bStepRealPlay=false to step only the two components).
 	 * Units: mm (irreversible net hem rise, floor submergence), mm/sec (hem elevation drift slope), cm (floor elevation, hem height & lateral width), ratio 0..1 (bell width retention, 12-sector shin wrap fraction), sec (warmup & walk duration), Hz (substeps).
 	 * Failure codes: STRIDE_RATCHET_INVALID_INPUT, STRIDE_RATCHET_UNREADABLE_GEOMETRY, GARMENT_HEM_FLOOR_SAG_STEP_OVER,
-	 * GARMENT_STRIDE_HEM_RIDEUP_RATCHET, GARMENT_LOWER_LEG_WRAP_COLLAPSE, GARMENT_FOOT_OR_SHIN_HEM_TUNNELING,
-	 * GARMENT_HEM_GIRTH_TOO_NARROW_FOR_STRIDE, GARMENT_WALK_WAIST_POUCH_BUCKLE, PLAY_STOPPED_EARLY, PLAY_MOTION_OVERRIDDEN,
+	 * GARMENT_STRIDE_HEM_RIDEUP_RATCHET, GARMENT_LOWER_LEG_WRAP_COLLAPSE, GARMENT_BODY_POKE_THROUGH,
+	 * GARMENT_HEM_GIRTH_TOO_NARROW_FOR_STRIDE, CLOTH_BUCKLED_OR_FOLDED, PLAY_STOPPED_EARLY, PLAY_MOTION_OVERRIDDEN,
 	 * STRIDE_RATCHET_DISABLED, or NONE.
 	 */
 	UFUNCTION(BlueprintCallable, Category = "AgentDataOptics|StrideRatchet", meta = (AICallable, AIAccessMode = "Read"))
@@ -1434,24 +1432,30 @@ public:
 	 * and stand-up recovery phases directly from skeleton geometry. Separates physically honest short-skirt ride-up and
 	 * downward gravity drape of loose tunics from genuine solver errors: AnimDrive gravity-tenting freeze, stiff rear-hem
 	 * board hover, rigid posterior rear-glute horizontal shelf overhang (EXTREME_POSE_REAR_PELVIS_SHELF_OVERHANG),
-	 * seat/thigh vs upper-torso/axilla vs knee/shin poke-through (excluding bare feet extending past open hems), groin
+	 * skin poking through the cloth anywhere but the arms, hands and head (GARMENT_BODY_POKE_THROUGH, with the nearest bone;
+	 * bare feet past an open hem are ignored), groin
 	 * collider ballooning, floor-pool tunneling, floor-pooled hem cloth-on-cloth self-intersection
 	 * (EXTREME_POSE_FLOOR_HEM_SELF_INTERSECTION), quadruped floating palms / thumb kickstands
 	 * (EXTREME_POSE_FLOATING_HANDS_GAP), and stand-up snags. In every pose it also measures cloth floating above any skin
 	 * that faces up, wherever that is on the body (EXTREME_POSE_UPWARD_SURFACE_GRAVITY_LOFT), minus hollows cloth can bridge.
 	 * It also reports how deep the raw cloth simulation sits inside the body before any GPU clean-up pass hides it
 	 * (CLOTH_SOLVER_INSIDE_BODY), next to the same figure for the drawn garment.
+	 * Set bCheckOpenNeckline=true for a low-cut or oversized top, with a clip that leans 30-60 deg and stands up again. It
+	 * follows the edge of the neckline: hovering off the shoulders (GARMENT_FLOATING_SUPPORT_ZONE), a front that does not
+	 * hang free in the lean (CLOTH_NOT_MOVING_FREELY), jumps (NECKLINE_RIM_DEFORMER_TELEPORT_SNAP), sharp snags
+	 * (NECKLINE_RIM_APEX_VHOOK_SNAG) and edges cutting through the chest (NECKLINE_RIM_BREAST_PHASE_THROUGH, or
+	 * NECKLINE_RIM_STANDUP_PHASE_THROUGH while standing up). Cloth that slips past a breast and stays caught is honest
+	 * physics and never fails. Readings are in Neckline, with a second picture named "..._neckline.png".
 	 * In a running Play world it steps the whole game at PlayFps on the same clip every run, with the game's own cloth
 	 * settings, and turns the player's view to the body meanwhile (set bStepRealPlay=false to step only the two components).
 	 * Units: deg (torso pitch, hip/knee flexion, rear hem drop), mm (gravity tent drop, rear shelf, balloon, floor submergence, hand gap, thumb drop, snap, residual rise), cm (floor Z, pool spread), Hz (substeps), sec (settle).
 	 * Failure codes: EXTREME_POSE_INVALID_INPUT, EXTREME_POSE_UNREADABLE_GEOMETRY,
-	 * BODICE_GRAVITY_TENTING_FROZEN_BY_ANIMDRIVE, SKIRT_STIFF_BOARD_GRAVITY_DEFY,
-	 * EXTREME_POSE_REAR_PELVIS_SHELF_OVERHANG, EXTREME_POSE_UPWARD_SURFACE_GRAVITY_LOFT, EXTREME_POSE_SEAT_OR_THIGH_POKE_THROUGH,
-	 * EXTREME_POSE_UPPER_TORSO_OR_AXILLA_POKE_THROUGH, EXTREME_POSE_PELVIS_COLLIDER_BALLOON,
+	 * CLOTH_NOT_MOVING_FREELY, SKIRT_STIFF_BOARD_GRAVITY_DEFY,
+	 * EXTREME_POSE_REAR_PELVIS_SHELF_OVERHANG, EXTREME_POSE_UPWARD_SURFACE_GRAVITY_LOFT, GARMENT_BODY_POKE_THROUGH, EXTREME_POSE_PELVIS_COLLIDER_BALLOON,
 	 * GARMENT_FLOOR_POOL_TUNNELING, EXTREME_POSE_FLOOR_HEM_SELF_INTERSECTION,
-	 * EXTREME_POSE_FLOATING_HANDS_GAP, EXTREME_POSE_KNEE_OR_SHIN_TUNNELING,
+	 * EXTREME_POSE_FLOATING_HANDS_GAP,
 	 * GARMENT_STANDUP_HEM_SNAG_EXPLOSION, CLOTH_SOLVER_INSIDE_BODY, PLAY_STOPPED_EARLY, PLAY_MOTION_OVERRIDDEN,
-	 * EXTREME_POSE_DISABLED, or NONE.
+	 * OPEN_NECKLINE_NO_RIM_LOOP_FOUND, EXTREME_POSE_DISABLED, or NONE.
 	 */
 	UFUNCTION(BlueprintCallable, Category = "AgentDataOptics|ExtremePose", meta = (AICallable, AIAccessMode = "Read"))
 	FADOExtremePoseOpticsReport RunExtremePoseClothAndFloorOptics(
@@ -1482,44 +1486,15 @@ public:
 		float MaxAllowedUpwardSurfaceLoftMm = 20.0f,
 		bool bStepRealPlay = true,
 		float PlayFps = 60.0f,
-		float MaxAllowedRawInsidePct = 1.0f);
-
-	/**
-	 * Continuously steps a loose low-cut top (scoop neck / deep V / oversized tee) + live SBP character across
-	 * asymmetric 30-60 deg forward-lean tasks (dishwashing, folding laundry, leaning + twisting) and stand-up recovery
-	 * with zero mid-clip cloth resets. Splits the 1D neckline rim loop into seated Shoulder Saddles (catching hover
-	 * NECKLINE_SHOULDER_SADDLE_FLOATING) vs free Anterior Neckline Gape under gravity (catching full-ring pinning
-	 * NECKLINE_ANTERIOR_GAPE_FROZEN_BY_PINNING), tracks rim trajectory against live moving SBP breast apices (catching
-	 * GPU deformer single-step teleport snaps NECKLINE_RIM_DEFORMER_TELEPORT_SNAP and sharp 1D apex V-hook snags
-	 * NECKLINE_RIM_APEX_VHOOK_SNAG), tests 1D anterior neckline border edges against torso-only body triangles for
-	 * chord phase-through (NECKLINE_RIM_BREAST_PHASE_THROUGH), and enforces the Low-Cut Top Velma Rule separating
-	 * physically honest slip & catch-under-bust (bHonestlyCaughtUnderBustOnStandUp) from illegal stand-up phase-through
-	 * (NECKLINE_RIM_STANDUP_PHASE_THROUGH). Emits a pure-C++ 4-panel orthographic diagnostic strip PNG.
-	 * Units: deg (torso pitch, axial twist, rim snag kink), mm (shoulder saddle gap, anterior gape, rim-to-apex margin, single-step snap, pierce depth), Hz (substeps), sec (settle).
-	 * Failure codes: OPEN_NECKLINE_INVALID_INPUT, OPEN_NECKLINE_UNREADABLE_GEOMETRY, OPEN_NECKLINE_NO_RIM_LOOP_FOUND,
-	 * NECKLINE_SHOULDER_SADDLE_FLOATING, NECKLINE_ANTERIOR_GAPE_FROZEN_BY_PINNING, NECKLINE_RIM_DEFORMER_TELEPORT_SNAP,
-	 * NECKLINE_RIM_APEX_VHOOK_SNAG, NECKLINE_RIM_BREAST_PHASE_THROUGH, NECKLINE_RIM_STANDUP_PHASE_THROUGH,
-	 * EXTREME_POSE_DISABLED, or NONE.
-	 */
-	UFUNCTION(BlueprintCallable, Category = "AgentDataOptics|ExtremePose", meta = (AICallable, AIAccessMode = "Read"))
-	FADOOpenNecklineOpticsReport RunOpenNecklineLeanAndRimGlideOptics(
-		UObject* BodyMeshOrComponent,
-		UObject* GarmentMeshOrComponent,
-		UAnimSequenceBase* LeanTaskAnimation,
-		int32 ActiveLOD = 0,
-		float InitialSettleSec = 0.40f,
-		float SubstepHz = 120.0f,
-		int32 CheckpointCount = 14,
-		bool bUseGpuVramReadback = true,
+		float MaxAllowedRawInsidePct = 1.0f,
+		int32 MaxAllowedBodyPokeVertCount = 2,
+		bool bCheckOpenNeckline = false,
 		float MinTorsoPitchForGapeDeg = 28.0f,
 		float MaxAllowedShoulderSaddleGapMm = 16.0f,
 		float MinExpectedAnteriorGapeMm = 8.0f,
 		float MaxAllowedRimSingleStepSnapMm = 18.0f,
 		float MaxAllowedRimSnagKinkDeg = 72.0f,
-		int32 MaxAllowedRimEdgePierceCount = 0,
-		bool bRestoreStateOnExit = true,
-		const FString& OptionalDiagnosticStripPngPath = TEXT(""),
-		int32 StripResolution = 384);
+		int32 MaxAllowedRimEdgePierceCount = 0);
 
 	/**
 	 * Optional Bridge to GameAssetPipeline Tier-2 Learned Optics (scripts/data_optics.py character).

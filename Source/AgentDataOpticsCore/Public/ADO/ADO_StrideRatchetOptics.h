@@ -80,7 +80,7 @@ namespace ADO_NS
 		/** Minimum allowed ratio of closed-skirt hem circumference to peak locomotion stride envelope (2 * PeakLegSep + 20 cm) on full-length skirts before flagging GARMENT_HEM_GIRTH_TOO_NARROW_FOR_STRIDE (default 0.85; <= 0 disables). */
 		float MinAllowedHemGirthToStrideRatio = 0.85f;
 
-		/** Maximum allowed walking anterior waist-pouch outward bulge (mm, body-abdomen-subtracted, strictly below underbust) before flagging GARMENT_WALK_WAIST_POUCH_BUCKLE (default 16.0 mm; <= 0 disables). */
+		/** Maximum allowed walking anterior waist-pouch outward bulge (mm, body-abdomen-subtracted, strictly below underbust) before flagging CLOTH_BUCKLED_OR_FOLDED (default 16.0 mm; <= 0 disables). */
 		float MaxAllowedWalkWaistPouchMm = 16.0f;
 
 		/** Whether to restore component animation & cloth states on exit (default true). */
@@ -136,9 +136,9 @@ namespace ADO_NS
 		 * GARMENT_HEM_FLOOR_SAG_STEP_OVER,
 		 * GARMENT_STRIDE_HEM_RIDEUP_RATCHET,
 		 * GARMENT_LOWER_LEG_WRAP_COLLAPSE,
-		 * GARMENT_FOOT_OR_SHIN_HEM_TUNNELING,
+		 * GARMENT_BODY_POKE_THROUGH,
 		 * GARMENT_HEM_GIRTH_TOO_NARROW_FOR_STRIDE,
-		 * GARMENT_WALK_WAIST_POUCH_BUCKLE,
+		 * CLOTH_BUCKLED_OR_FOLDED,
 		 * PLAY_STOPPED_EARLY,
 		 * PLAY_MOTION_OVERRIDDEN.
 		 */
@@ -167,6 +167,9 @@ namespace ADO_NS
 
 		/** Peak walking anterior waist-pouch outward bulge across all checkpoints (mm). */
 		float PeakWalkWaistPouchBulgeMm = 0.0f;
+
+		/** Checkpoints where the shared pouch check failed (bulge over the limit with a sharp lip or folds, or 5+ folded triangles). */
+		int32 WaistPouchBuckledCheckpointCount = 0;
 
 		/** Linear regression upward hem drift slope across the walk (mm/sec). */
 		float HemElevationSlopeMmPerSec = 0.0f;
@@ -200,7 +203,7 @@ namespace ADO_NS
 	 *    monotonic knee-bound ride-up from periodic stride kick that returns to ankle level),
 	 * 2) Gravity floor-sag below sole level into the swinging foot's step-over path (GARMENT_HEM_FLOOR_SAG_STEP_OVER),
 	 * 3) Lower-leg azimuthal skirt wrapping & A-line bell-width collapse (GARMENT_LOWER_LEG_WRAP_COLLAPSE), and
-	 * 4) Uncovered shin / dorsal-instep tunneling outside the skirt hem loop (GARMENT_FOOT_OR_SHIN_HEM_TUNNELING).
+	 * 4) Uncovered shin / dorsal-instep tunneling outside the skirt hem loop (GARMENT_BODY_POKE_THROUGH).
 	 * Works in both Live GPU and -NullRHI.
 	 */
 	ADO_API FStrideRatchetOpticsReport RunMultiStrideGarmentRatchetOptics(

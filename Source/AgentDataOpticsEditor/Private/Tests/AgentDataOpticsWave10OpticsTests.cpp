@@ -6,9 +6,9 @@
 //     Neutral -> ArmsOverhead/ForwardLean AuditAnatomicalPoseDeltaOptics calibration + PNG strip + failure modes.
 //  3. ADO_PhysicsAssetOptics: aperture-aware PP_SternumBridge audit — high closed tunic exempts sternum concavity bridge cleanly,
 //     while low-cut scoop/V-neck garment exposes the bridge above the anterior neckline rim (COLLIDER_STERNUM_BRIDGE_EXPOSED_ABOVE_APERTURE).
-//  4. ADO_ExtremePoseOptics (Open-Neckline Rim-Glide): EvaluateOpenNecklineFromCheckpoints (clean lean+gape PASS, honest slip+catch
+//  4. ADO_ExtremePoseOptics (Open-Neckline Rim-Glide): EvaluateNecklineFromCheckpoints (clean lean+gape PASS, honest slip+catch
 //     "Low-Cut Top Velma Rule" PASS, pinned anterior gape, floating shoulder saddle, deformer teleport snap, V-hook snag, 1D edge chord
-//     pierce, illegal stand-up phase-through) + live skeletal RunOpenNecklineLeanAndRimGlideOptics with forward-lean animation + PNG strip.
+//     pierce, illegal stand-up phase-through) + live skeletal RunExtremePoseClothAndFloorOptics(bCheckOpenNeckline) with forward-lean animation + PNG strip.
 
 #include "Misc/AutomationTest.h"
 
@@ -876,13 +876,13 @@ bool FAgentDataOpticsWave10OpticsTest::RunTest(const FString& Parameters)
 		{
 			auto MakeCleanSequence = []()
 			{
-				TArray<ADO_NS::FOpenNecklineCheckpointSample> Samps;
+				TArray<ADO_NS::FNecklineCheckpointSample> Samps;
 				constexpr int32 N = 10;
 				for (int32 i = 0; i < N; ++i)
 				{
 					const float A = static_cast<float>(i) / static_cast<float>(N - 1);
 					const float Lean = FMath::Sin(PI * A);
-					ADO_NS::FOpenNecklineCheckpointSample S;
+					ADO_NS::FNecklineCheckpointSample S;
 					S.TimeSec = A * 1.2f;
 					S.TorsoPitchFromUpDeg = 46.0f * Lean;
 					S.bTorsoFacingDown = true;
@@ -901,67 +901,68 @@ bool FAgentDataOpticsWave10OpticsTest::RunTest(const FString& Parameters)
 				return Samps;
 			};
 
-			const ADO_NS::FOpenNecklineOpticsConfig OnCfg;
+			auto FirstCode = [](const ADO_NS::FNecklineCheckResult& R) { return R.FailureCodes.Num() > 0 ? R.FailureCodes[0] : FString(TEXT("NONE")); };
+			const ADO_NS::FNecklineCheckConfig OnCfg;
 
 			// 4a. Clean loose low-cut top + grazing + stand-up recovery PASS
-			const TArray<ADO_NS::FOpenNecklineCheckpointSample> CleanSeq = MakeCleanSequence();
-			const ADO_NS::FOpenNecklineOpticsReport OnClean = ADO_NS::EvaluateOpenNecklineFromCheckpoints(CleanSeq, OnCfg);
+			const TArray<ADO_NS::FNecklineCheckpointSample> CleanSeq = MakeCleanSequence();
+			const ADO_NS::FNecklineCheckResult OnClean = ADO_NS::EvaluateNecklineFromCheckpoints(CleanSeq, OnCfg);
 			TestTrue(FString::Printf(TEXT("4a Clean open-neckline lean+gape PASS (gape=%.1fmm grazing=%d recov=%d code=%s)"),
-				OnClean.PeakAnteriorNecklineGapeMm, OnClean.bDetectedApexGrazing ? 1 : 0, OnClean.bRecoveredCleanlyOnStandUp ? 1 : 0, *OnClean.FailureCode),
+				OnClean.PeakAnteriorNecklineGapeMm, OnClean.bDetectedApexGrazing ? 1 : 0, OnClean.bRecoveredCleanlyOnStandUp ? 1 : 0, *FirstCode(OnClean)),
 				OnClean.bPassed && OnClean.bReachedForwardLeanPhase && OnClean.bReachedStandUpRecoveryPhase &&
 				OnClean.bDetectedApexGrazing && OnClean.bRecoveredCleanlyOnStandUp && !OnClean.bHonestlyCaughtUnderBustOnStandUp);
 
 			// 4b. Low-Cut Top Velma Rule: honest slip past apex + stays honestly caught under bust on stand-up (zero pierce/snap) -> PASS!
-			TArray<ADO_NS::FOpenNecklineCheckpointSample> HonestCatchSeq = MakeCleanSequence();
+			TArray<ADO_NS::FNecklineCheckpointSample> HonestCatchSeq = MakeCleanSequence();
 			for (int32 i = 4; i < HonestCatchSeq.Num(); ++i)
 			{
 				HonestCatchSeq[i].LeftRimToApexMarginMm = -14.0f;
 				HonestCatchSeq[i].bAnySideSlippedPastApex = true;
 			}
-			const ADO_NS::FOpenNecklineOpticsReport OnHonest = ADO_NS::EvaluateOpenNecklineFromCheckpoints(HonestCatchSeq, OnCfg);
+			const ADO_NS::FNecklineCheckResult OnHonest = ADO_NS::EvaluateNecklineFromCheckpoints(HonestCatchSeq, OnCfg);
 			TestTrue(FString::Printf(TEXT("4b Honest slip+catch under bust on stand-up PASSES (slipped=%d caught=%d code=%s)"),
-				OnHonest.bDetectedRimSlippedPastApex ? 1 : 0, OnHonest.bHonestlyCaughtUnderBustOnStandUp ? 1 : 0, *OnHonest.FailureCode),
+				OnHonest.bDetectedRimSlippedPastApex ? 1 : 0, OnHonest.bHonestlyCaughtUnderBustOnStandUp ? 1 : 0, *FirstCode(OnHonest)),
 				OnHonest.bPassed && OnHonest.bDetectedRimSlippedPastApex &&
 				OnHonest.bHonestlyCaughtUnderBustOnStandUp && !OnHonest.bRecoveredCleanlyOnStandUp);
 
 			// 4c. Pinned anterior neckline rim refuses to gape under gravity
-			TArray<ADO_NS::FOpenNecklineCheckpointSample> PinnedSeq = MakeCleanSequence();
+			TArray<ADO_NS::FNecklineCheckpointSample> PinnedSeq = MakeCleanSequence();
 			for (auto& S : PinnedSeq) { S.AnteriorNecklineGapeMm = 1.2f; }
-			const ADO_NS::FOpenNecklineOpticsReport OnPinned = ADO_NS::EvaluateOpenNecklineFromCheckpoints(PinnedSeq, OnCfg);
-			TestTrue(TEXT("4c Frozen pinned front neckline fails NECKLINE_ANTERIOR_GAPE_FROZEN_BY_PINNING"),
-				!OnPinned.bPassed && OnPinned.FailureCode == TEXT("NECKLINE_ANTERIOR_GAPE_FROZEN_BY_PINNING"));
+			const ADO_NS::FNecklineCheckResult OnPinned = ADO_NS::EvaluateNecklineFromCheckpoints(PinnedSeq, OnCfg);
+			TestTrue(TEXT("4c Frozen pinned front neckline fails CLOTH_NOT_MOVING_FREELY"),
+				!OnPinned.bPassed && FirstCode(OnPinned) == TEXT("CLOTH_NOT_MOVING_FREELY"));
 
 			// 4d. Floating shoulder saddle
-			TArray<ADO_NS::FOpenNecklineCheckpointSample> FloatSaddleSeq = MakeCleanSequence();
+			TArray<ADO_NS::FNecklineCheckpointSample> FloatSaddleSeq = MakeCleanSequence();
 			FloatSaddleSeq[2].ShoulderSaddleGapP90Mm = 26.0f;
-			const ADO_NS::FOpenNecklineOpticsReport OnFloat = ADO_NS::EvaluateOpenNecklineFromCheckpoints(FloatSaddleSeq, OnCfg);
-			TestTrue(TEXT("4d Floating shoulder saddle fails NECKLINE_SHOULDER_SADDLE_FLOATING"),
-				!OnFloat.bPassed && OnFloat.FailureCode == TEXT("NECKLINE_SHOULDER_SADDLE_FLOATING"));
+			const ADO_NS::FNecklineCheckResult OnFloat = ADO_NS::EvaluateNecklineFromCheckpoints(FloatSaddleSeq, OnCfg);
+			TestTrue(TEXT("4d Floating shoulder saddle fails GARMENT_FLOATING_SUPPORT_ZONE"),
+				!OnFloat.bPassed && FirstCode(OnFloat) == TEXT("GARMENT_FLOATING_SUPPORT_ZONE"));
 
 			// 4e. GPU deformer single-step teleport snap
-			TArray<ADO_NS::FOpenNecklineCheckpointSample> SnapSeq = MakeCleanSequence();
+			TArray<ADO_NS::FNecklineCheckpointSample> SnapSeq = MakeCleanSequence();
 			SnapSeq[5].RimSingleStepSnapMm = 32.0f;
-			const ADO_NS::FOpenNecklineOpticsReport OnSnap = ADO_NS::EvaluateOpenNecklineFromCheckpoints(SnapSeq, OnCfg);
+			const ADO_NS::FNecklineCheckResult OnSnap = ADO_NS::EvaluateNecklineFromCheckpoints(SnapSeq, OnCfg);
 			TestTrue(TEXT("4e Deformer single-step teleport snap fails NECKLINE_RIM_DEFORMER_TELEPORT_SNAP"),
-				!OnSnap.bPassed && OnSnap.FailureCode == TEXT("NECKLINE_RIM_DEFORMER_TELEPORT_SNAP"));
+				!OnSnap.bPassed && FirstCode(OnSnap) == TEXT("NECKLINE_RIM_DEFORMER_TELEPORT_SNAP"));
 
 			// 4f. Sharp 1D rim apex V-hook snag
-			TArray<ADO_NS::FOpenNecklineCheckpointSample> VHookSeq = MakeCleanSequence();
+			TArray<ADO_NS::FNecklineCheckpointSample> VHookSeq = MakeCleanSequence();
 			VHookSeq[5].RimApexSnagKinkDeg = 98.0f;
-			const ADO_NS::FOpenNecklineOpticsReport OnVHook = ADO_NS::EvaluateOpenNecklineFromCheckpoints(VHookSeq, OnCfg);
+			const ADO_NS::FNecklineCheckResult OnVHook = ADO_NS::EvaluateNecklineFromCheckpoints(VHookSeq, OnCfg);
 			TestTrue(TEXT("4f Apex V-hook snag fails NECKLINE_RIM_APEX_VHOOK_SNAG"),
-				!OnVHook.bPassed && OnVHook.FailureCode == TEXT("NECKLINE_RIM_APEX_VHOOK_SNAG"));
+				!OnVHook.bPassed && FirstCode(OnVHook) == TEXT("NECKLINE_RIM_APEX_VHOOK_SNAG"));
 
 			// 4g. 1D rim edge chord piercing breast triangle during forward lean
-			TArray<ADO_NS::FOpenNecklineCheckpointSample> PierceSeq = MakeCleanSequence();
+			TArray<ADO_NS::FNecklineCheckpointSample> PierceSeq = MakeCleanSequence();
 			PierceSeq[4].RimEdgeBreastPierceCount = 3;
 			PierceSeq[4].WorstRimEdgePierceDepthMm = 9.5f;
-			const ADO_NS::FOpenNecklineOpticsReport OnPierce = ADO_NS::EvaluateOpenNecklineFromCheckpoints(PierceSeq, OnCfg);
+			const ADO_NS::FNecklineCheckResult OnPierce = ADO_NS::EvaluateNecklineFromCheckpoints(PierceSeq, OnCfg);
 			TestTrue(TEXT("4g 1D rim edge pierce fails NECKLINE_RIM_BREAST_PHASE_THROUGH"),
-				!OnPierce.bPassed && OnPierce.FailureCode == TEXT("NECKLINE_RIM_BREAST_PHASE_THROUGH"));
+				!OnPierce.bPassed && FirstCode(OnPierce) == TEXT("NECKLINE_RIM_BREAST_PHASE_THROUGH"));
 
 			// 4h. Illegal stand-up phase-through (slips past apex during lean, then teleports/pierces back over breast on stand-up)
-			TArray<ADO_NS::FOpenNecklineCheckpointSample> IllegalStandUpSeq = MakeCleanSequence();
+			TArray<ADO_NS::FNecklineCheckpointSample> IllegalStandUpSeq = MakeCleanSequence();
 			IllegalStandUpSeq[4].LeftRimToApexMarginMm = -15.0f;
 			IllegalStandUpSeq[4].bAnySideSlippedPastApex = true;
 			IllegalStandUpSeq[5].LeftRimToApexMarginMm = -15.0f;
@@ -972,8 +973,8 @@ bool FAgentDataOpticsWave10OpticsTest::RunTest(const FString& Parameters)
 			IllegalStandUpSeq[7].RimSingleStepSnapMm = 28.0f; // teleports back across apex during stand-up!
 			IllegalStandUpSeq[8].LeftRimToApexMarginMm = 20.0f;
 			IllegalStandUpSeq[9].LeftRimToApexMarginMm = 20.0f;
-			const ADO_NS::FOpenNecklineOpticsReport OnStandUp = ADO_NS::EvaluateOpenNecklineFromCheckpoints(IllegalStandUpSeq, OnCfg);
-			TestTrue(FString::Printf(TEXT("4h Illegal stand-up teleport fails NECKLINE_RIM_STANDUP_PHASE_THROUGH (code=%s)"), *OnStandUp.FailureCode),
+			const ADO_NS::FNecklineCheckResult OnStandUp = ADO_NS::EvaluateNecklineFromCheckpoints(IllegalStandUpSeq, OnCfg);
+			TestTrue(FString::Printf(TEXT("4h Illegal stand-up teleport fails NECKLINE_RIM_STANDUP_PHASE_THROUGH (code=%s)"), *FirstCode(OnStandUp)),
 				!OnStandUp.bPassed && OnStandUp.FailureCodes.Contains(TEXT("NECKLINE_RIM_STANDUP_PHASE_THROUGH")));
 
 			// 4i. Live skeletal component + forward-lean animation through UAgentDataOpticsSubsystem
@@ -995,14 +996,22 @@ bool FAgentDataOpticsWave10OpticsTest::RunTest(const FString& Parameters)
 			GarmentComp->FinalizeBoneTransform();
 
 			const FString OpenNeckPng = FPaths::Combine(TempDir, TEXT("w10_open_neckline.png"));
-			const FADOOpenNecklineOpticsReport OnLive = Sub->RunOpenNecklineLeanAndRimGlideOptics(
-				BodyComp, GarmentComp, LeanAnim.Get(), 0, 0.05f, 60.0f, 8, false,
-				28.0f, 16.0f, 8.0f, 18.0f, 72.0f, 0, true, OpenNeckPng, 256);
-
+			const FString StripPng = FPaths::Combine(TempDir, TEXT("w10_lean.png"));
+			const FString NecklinePng = FPaths::Combine(TempDir, TEXT("w10_lean_neckline.png"));
+			auto RunLean = [&](bool bCheckOpenNeckline)
+			{
+				return Sub->RunExtremePoseClothAndFloorOptics(
+					BodyComp, GarmentComp, LeanAnim.Get(), 0, TEXT("fitted"), 0.05f, 60.0f, 8, false, 0.0f,
+					55.0f, 6.0f, 22.0f, 35.0f, 15.0f, 45.0f, 60.0f, true, StripPng, 256,
+					55.0f, 20.0f, 12.0f, 6, 20.0f, false, 60.0f, 1.0f, 2, bCheckOpenNeckline);
+			};
+			const FADOExtremePoseOpticsReport LiveRep = RunLean(true);
+			const FADONecklineCheckResult& OnLive = LiveRep.Neckline;
 			TSharedPtr<FJsonObject> JLive;
-			TestTrue(FString::Printf(TEXT("4i Live skeletal open-neckline extracts smooth rim & catches rigid LBS pinned front gape (rim=%d ant=%d shldr=%d pitch=%.1f gape=%.1f kink=%.1f pierce=%d code=%s)"),
+			TestTrue(FString::Printf(TEXT("4i Pose lens with the neckline check extracts the rim & catches a front rigid with the chest (rim=%d ant=%d shldr=%d pitch=%.1f gape=%.1f kink=%.1f pierce=%d; %s)"),
 				OnLive.DetectedNecklineRimVertexCount, OnLive.AnteriorRimVertexCount, OnLive.ShoulderSaddleVertexCount,
-				OnLive.PeakTorsoPitchFromUpDeg, OnLive.PeakAnteriorNecklineGapeMm, OnLive.PeakRimApexSnagKinkDeg, OnLive.PeakRimEdgeBreastPierceCount, *OnLive.FailureCode),
+				OnLive.PeakTorsoPitchFromUpDeg, OnLive.PeakAnteriorNecklineGapeMm, OnLive.PeakRimApexSnagKinkDeg, OnLive.PeakRimEdgeBreastPierceCount, *LiveRep.SummaryLog),
+				OnLive.bEvaluated &&
 				OnLive.DetectedNecklineRimVertexCount >= 6 &&
 				OnLive.AnteriorRimVertexCount >= 3 &&
 				OnLive.ShoulderSaddleVertexCount >= 2 &&
@@ -1012,16 +1021,21 @@ bool FAgentDataOpticsWave10OpticsTest::RunTest(const FString& Parameters)
 				OnLive.PeakRimEdgeBreastPierceCount == 0 &&
 				OnLive.PeakRimApexSnagKinkDeg < 60.0f &&
 				OnLive.PeakShoulderSaddleGapP90Mm <= 16.0f &&
-				!OnLive.bPassed &&
-				OnLive.FailureCode == TEXT("NECKLINE_ANTERIOR_GAPE_FROZEN_BY_PINNING") &&
-				IFileManager::Get().FileSize(*OpenNeckPng) > 1024 &&
-				IsValidJsonObj(OnLive.SummaryJson, JLive) &&
-				JLive->HasField(TEXT("peak_anterior_neckline_gape_mm")));
+				!OnLive.bPassed && !LiveRep.bPassed &&
+				OnLive.FailureCodes.Contains(TEXT("CLOTH_NOT_MOVING_FREELY")) &&
+				LiveRep.FailureCodes.Contains(TEXT("CLOTH_NOT_MOVING_FREELY")));
+			TestTrue(TEXT("4i Says where: a not-moving entry with the nearest bone"), LiveRep.TopOffenders.ContainsByPredicate([](const FADOOpticsVertexOffender& O)
+			{
+				return O.IssueType == TEXT("CLOTH_NOT_MOVING") && !O.BoneName.IsEmpty();
+			}));
+			TestTrue(TEXT("4i Writes both pictures and a neckline JSON block"),
+				IFileManager::Get().FileSize(*StripPng) > 1024 && IFileManager::Get().FileSize(*NecklinePng) > 1024 &&
+				IsValidJsonObj(LiveRep.SummaryJson, JLive) && JLive->HasField(TEXT("neckline")));
 
-			// 4j. Null inputs fail closed
-			const FADOOpenNecklineOpticsReport OnNull = Sub->RunOpenNecklineLeanAndRimGlideOptics(nullptr, nullptr, nullptr);
-			TestTrue(TEXT("4j Null input fails closed with OPEN_NECKLINE_INVALID_INPUT"),
-				!OnNull.bPassed && OnNull.FailureCode == TEXT("OPEN_NECKLINE_INVALID_INPUT"));
+			// 4j. Off by default: same clip, no neckline verdict
+			const FADOExtremePoseOpticsReport OffRep = RunLean(false);
+			TestTrue(TEXT("4j Neckline check off: nothing judged"),
+				!OffRep.Neckline.bEvaluated && OffRep.Neckline.FailureCodes.Num() == 0 && !OffRep.FailureCodes.Contains(TEXT("CLOTH_NOT_MOVING_FREELY")));
 		}
 	}
 

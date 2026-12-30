@@ -1362,6 +1362,8 @@ namespace ADO_NS
 			TArray<float> BustConvexCrestSamples;
 			TArray<float> BustApexCapSamples;
 			TArray<float> HipTrochanterSamples;
+			float WorstHipSideGapMm = 0.0f;
+			FVector WorstHipSidePos = FVector::ZeroVector;
 			double GarmentBustLateralPeakFwd = -DBL_MAX;
 			double GarmentBustSternumFwd = -DBL_MAX;
 			int32 PokeCount = 0;
@@ -1483,6 +1485,11 @@ namespace ADO_NS
 				if (UpProj >= WaistHipsZMin && UpProj < UnderbustZMin && LatAbs >= TorsoHalfWidth * 0.72 && LatAbs <= TorsoHalfWidth * 1.45)
 				{
 					HipTrochanterSamples.Add(SignedMm);
+					if (SignedMm > WorstHipSideGapMm)
+					{
+						WorstHipSideGapMm = SignedMm;
+						WorstHipSidePos = P;
+					}
 				}
 
 				EZoneIdx Zone = Zone_WaistHips;
@@ -1571,6 +1578,8 @@ namespace ADO_NS
 			Report.TotalPokeThroughVertexCount = PokeCount;
 			Report.TotalSupportHoverVertexCount = HoverCount;
 
+			FVector UnderbustFoldPos = FVector::ZeroVector;
+			FClothPouchReading Pouch;
 			// 13-point Lipschitz-culled sub-triangle chord poke-through + upper-bust tabletop shelf & underbust folded flap scan.
 			{
 				static constexpr double ChordBarys[10][3] = {
@@ -1584,9 +1593,8 @@ namespace ADO_NS
 				TArray<float> UpperBustSlopeSamplesDeg;
 				const double UpperBustShelfMinUp = 0.5 * (UnderbustZMin + BustBandMaxUp);
 				const double UpperBustShelfMaxUp = CollarZMin;
-				struct FUnderbustTriSample { FVector P0, P1, P2; FVector Cent; FVector Norm; bool bIsWaistBand = false; };
-				TArray<FUnderbustTriSample> OutwardUnderbustTris;
-				TArray<FUnderbustTriSample> CandidateFlapTris;
+				TArray<FClothFoldTri> OutwardUnderbustTris;
+				TArray<FClothFoldTri> CandidateFlapTris;
 
 				for (int32 t = 0; t + 2 < GarmentGeom->Indices.Num(); t += 3)
 				{
@@ -1658,7 +1666,7 @@ namespace ADO_NS
 						{
 							if (UpC >= WaistHipsZMin - 2.0 && UpC <= UnderbustZMax + 1.5 && FVector::DotProduct(TriN, ForwardAxis) > 0.15)
 							{
-								OutwardUnderbustTris.Add({ P0, P1, P2, Centroid, TriN, UpC < UnderbustZMin - 2.0 });
+								OutwardUnderbustTris.Add({ P0, P1, P2, Centroid, TriN });
 							}
 							// Candidate inverted underbust folded flap (filtered below against double-wall inner linings!).
 							if (LatAbsC <= TorsoHalfWidth * 0.80 &&
@@ -1666,16 +1674,7 @@ namespace ADO_NS
 								FVector::DotProduct(TriN, ForwardAxis) < -0.25 &&
 								FVector::DotProduct(TriN, UpAxis) > 0.30)
 							{
-								CandidateFlapTris.Add({ P0, P1, P2, Centroid, TriN, /*bIsWaistBand=*/false });
-							}
-							// Candidate anterior waist/abdomen pouch overhang fold lip (catches buckled pouches tucked sharply
-							// backward above the lower belly while still filtering double-wall inner linings!).
-							else if (LatAbsC <= TorsoHalfWidth * 0.78 &&
-								UpC >= WaistHipsZMin && UpC < UnderbustZMin - 2.0 &&
-								FVector::DotProduct(TriN, ForwardAxis) < -0.25 &&
-								(FVector::DotProduct(TriN, UpAxis) > 0.25 || FVector::DotProduct(TriN, UpAxis) < -0.35))
-							{
-								CandidateFlapTris.Add({ P0, P1, P2, Centroid, TriN, /*bIsWaistBand=*/true });
+								CandidateFlapTris.Add({ P0, P1, P2, Centroid, TriN });
 							}
 							// Measure upper-bust garment slope from vertical (0 deg = vertical wall, 90 deg = horizontal tabletop shelf).
 							if (LatAbsC <= TorsoHalfWidth * 0.80 &&
@@ -1690,68 +1689,21 @@ namespace ADO_NS
 					}
 				}
 
-				if (CandidateFlapTris.Num() > 0)
-				{
-					constexpr double FlapCellCm = 2.0;
-					TMap<FInt64Vector, TArray<int32>> OutwardGrid;
-					for (int32 oi = 0; oi < OutwardUnderbustTris.Num(); ++oi)
-					{
-						const FVector& OC = OutwardUnderbustTris[oi].Cent;
-						OutwardGrid.FindOrAdd(FInt64Vector(
-							FMath::FloorToInt64((OC.X - TorsoCenter.X) / FlapCellCm),
-							FMath::FloorToInt64((OC.Y - TorsoCenter.Y) / FlapCellCm),
-							FMath::FloorToInt64((OC.Z - TorsoCenter.Z) / FlapCellCm))).Add(oi);
-					}
-					for (const FUnderbustTriSample& Cand : CandidateFlapTris)
-					{
-						bool bCoveredByDoubleWallOuterShell = false;
-						const FInt64Vector CK(
-							FMath::FloorToInt64((Cand.Cent.X - TorsoCenter.X) / FlapCellCm),
-							FMath::FloorToInt64((Cand.Cent.Y - TorsoCenter.Y) / FlapCellCm),
-							FMath::FloorToInt64((Cand.Cent.Z - TorsoCenter.Z) / FlapCellCm));
-						for (int64 dz = -1; dz <= 1 && !bCoveredByDoubleWallOuterShell; ++dz)
-						{
-							for (int64 dy = -1; dy <= 1 && !bCoveredByDoubleWallOuterShell; ++dy)
-							{
-								for (int64 dx = -1; dx <= 1 && !bCoveredByDoubleWallOuterShell; ++dx)
-								{
-									const TArray<int32>* Bucket = OutwardGrid.Find(CK + FInt64Vector(dx, dy, dz));
-									if (!Bucket) continue;
-									for (int32 oi : *Bucket)
-									{
-										const FUnderbustTriSample& OutT = OutwardUnderbustTris[oi];
-										if (FVector::DotProduct(Cand.Norm, OutT.Norm) > -0.45) continue;
-										// Point-to-triangle distance handles diagonal-flipped / coarser inner linings without
-										// needing a wide centroid search that would swallow 10..25 mm folded cloth pouches!
-										const FVector ClosestOnOut = FMath::ClosestPointOnTriangleToPoint(Cand.Cent, OutT.P0, OutT.P1, OutT.P2);
-										const FVector Delta = ClosestOnOut - Cand.Cent;
-										const double Along = FVector::DotProduct(Delta, OutT.Norm);
-										if (Along >= -0.05 && Along <= 0.85)
-										{
-											const double TangSq = FMath::Max(0.0, Delta.SizeSquared() - Along * Along);
-											if (TangSq <= 0.50 * 0.50)
-											{
-												bCoveredByDoubleWallOuterShell = true;
-												break;
-											}
-										}
-									}
-								}
-							}
-						}
-						if (!bCoveredByDoubleWallOuterShell)
-						{
-							if (Cand.bIsWaistBand)
-							{
-								++Report.WaistFoldedFlapCount;
-							}
-							else
-							{
-								++Report.UnderbustFoldedFlapCount;
-							}
-						}
-					}
-				}
+				Report.UnderbustFoldedFlapCount = CountClothFoldsNotLining(CandidateFlapTris, OutwardUnderbustTris, TorsoCenter, &UnderbustFoldPos);
+
+				// Cloth buckled into a pouch at the front of the waist: the shared check drape and the walking lens use.
+				FClothPouchBand Band;
+				Band.Origin = TorsoCenter;
+				Band.Up = UpAxis;
+				Band.Left = LateralAxis;
+				Band.Fwd = ForwardAxis;
+				Band.TopUpCm = UnderbustZMin - 2.0;
+				Band.BottomUpCm = WaistHipsZMin;
+				Band.MaxAbsLeftCm = TorsoHalfWidth * 0.78;
+				Pouch = MeasureClothPouch(*GarmentGeom, *BodyGeom, Band);
+				Report.WaistFoldedFlapCount = Pouch.FoldTriCount;
+				Report.WaistPouchBulgeMm = Pouch.BulgeMm;
+				Report.WaistPouchLipDeg = Pouch.LipDeg;
 
 				if (UpperBustSlopeSamplesDeg.Num() >= 6)
 				{
@@ -1869,7 +1821,7 @@ namespace ADO_NS
 				(Report.UpperBustSlopeShelfDeg > 72.0f) &&
 				(Report.BustConvexCrestGapP90Mm > 18.0f);
 			const bool bHasUnderbustFlap = (Report.UnderbustFoldedFlapCount >= 3);
-			const bool bHasWaistFoldLip = !bIsCapeStyle && !bIsRobeStyle && (Report.WaistFoldedFlapCount >= 3);
+			const bool bHasWaistFoldLip = !bIsCapeStyle && !bIsRobeStyle && FClothPouchLimits().IsBuckled(Pouch);
 			const float HipSaddlebagLimitMm = FMath::Max(EffWaistHipsMax * 1.65f + 15.0f, 58.0f);
 			const bool bHasHipSaddlebag = !bIsCapeStyle && !bIsRobeStyle &&
 				(HipTrochanterSamples.Num() >= 8) &&
@@ -1888,9 +1840,7 @@ namespace ADO_NS
 			else if (Report.bDetectedFloatingGarment)
 			{
 				Report.bPassed = false;
-				if (Report.CollarRimGapP90Mm > EffCollarMax) Report.FailureCode = TEXT("COLLAR_RING_HOVER");
-				else if (Report.ShoulderSupportP90Mm > EffShoulderMax) Report.FailureCode = TEXT("GARMENT_FLOATING_SHOULDERS");
-				else Report.FailureCode = TEXT("GARMENT_FLOATING_SUPPORT_ZONE");
+				Report.FailureCode = TEXT("GARMENT_FLOATING_SUPPORT_ZONE");
 			}
 			else if (bHasVertexPoke)
 			{
@@ -1907,15 +1857,10 @@ namespace ADO_NS
 				Report.bPassed = false;
 				Report.FailureCode = TEXT("GARMENT_FLAT_MORPH_PHANTOM_CUP_TENTPOLE");
 			}
-			else if (bHasUnderbustFlap)
+			else if (bHasUnderbustFlap || bHasWaistFoldLip)
 			{
 				Report.bPassed = false;
-				Report.FailureCode = TEXT("GARMENT_UNDERBUST_FOLDED_FLAP");
-			}
-			else if (bHasWaistFoldLip)
-			{
-				Report.bPassed = false;
-				Report.FailureCode = TEXT("GARMENT_WAIST_POUCH_FOLD_LIP");
+				Report.FailureCode = TEXT("CLOTH_BUCKLED_OR_FOLDED");
 			}
 			else if (bHasTabletopShelf)
 			{
@@ -1935,7 +1880,7 @@ namespace ADO_NS
 			else if (bHasHipSaddlebag)
 			{
 				Report.bPassed = false;
-				Report.FailureCode = TEXT("GARMENT_HIP_SADDLEBAG_FLOAT");
+				Report.FailureCode = TEXT("GARMENT_FLOATING_SUPPORT_ZONE");
 			}
 			else if (Report.bDetectedSkirtLampshade)
 			{
@@ -1986,6 +1931,32 @@ namespace ADO_NS
 				}
 			}
 
+			// Faults judged from a whole band still say where: one entry each, at the worst spot.
+			auto AddBandOffender = [&](const TCHAR* IssueType, const FVector& Pos, float SeverityMm, const FString& Detail)
+			{
+				FOpticsVertexOffender Off;
+				Off.IssueType = IssueType;
+				Off.LocationCm = Pos;
+				Off.SeverityMm = SeverityMm;
+				Off.Detail = Detail;
+				FitOffenders.Add(MoveTemp(Off));
+			};
+			if (bHasUnderbustFlap)
+			{
+				AddBandOffender(TEXT("CLOTH_BUCKLED"), UnderbustFoldPos, static_cast<float>(Report.UnderbustFoldedFlapCount),
+					FString::Printf(TEXT("%d folded-under triangles (severity is that count)"), Report.UnderbustFoldedFlapCount));
+			}
+			if (bHasWaistFoldLip)
+			{
+				AddBandOffender(TEXT("CLOTH_BUCKLED"), Pouch.Location, Pouch.BulgeMm,
+					FString::Printf(TEXT("Bulge=%.1fmm Lip=%.1fdeg FoldTris=%d"), Pouch.BulgeMm, Pouch.LipDeg, Pouch.FoldTriCount));
+			}
+			if (bHasHipSaddlebag)
+			{
+				AddBandOffender(TEXT("SUPPORT_HOVER"), WorstHipSidePos, WorstHipSideGapMm - HipSaddlebagLimitMm,
+					FString::Printf(TEXT("SideGapP90=%.1fmm (limit %.1fmm)"), Report.HipTrochanterGapP90Mm, HipSaddlebagLimitMm));
+			}
+
 			FitOffenders.Sort([](const FOpticsVertexOffender& A, const FOpticsVertexOffender& B)
 			{
 				const bool bAPoke = (A.IssueType == TEXT("POKE_THROUGH"));
@@ -1995,7 +1966,9 @@ namespace ADO_NS
 			});
 			for (int32 i = 0; i < FMath::Min(FitOffenders.Num(), 8); ++i)
 			{
-				Report.TopOffenders.Add(FitOffenders[i]);
+				FOpticsVertexOffender& Off = Report.TopOffenders.Add_GetRef(FitOffenders[i]);
+				Off.BoneName = FindNearestBoneName(Cast<USkinnedMeshComponent>(WeakBody.Get()), Off.LocationCm);
+				if (Off.RegionName.IsEmpty()) Off.RegionName = Off.BoneName;
 			}
 
 			{
@@ -2022,6 +1995,7 @@ namespace ADO_NS
 					JO->SetNumberField(TEXT("vertex_index"), Off.VertexIndex);
 					JO->SetStringField(TEXT("issue_type"), Off.IssueType);
 					JO->SetStringField(TEXT("region"), Off.RegionName);
+					JO->SetStringField(TEXT("bone"), Off.BoneName);
 					JO->SetNumberField(TEXT("severity_mm"), Off.SeverityMm);
 					JO->SetNumberField(TEXT("clearance_mm"), Off.SecondaryMetricMm);
 					JO->SetNumberField(TEXT("x_cm"), Off.LocationCm.X);

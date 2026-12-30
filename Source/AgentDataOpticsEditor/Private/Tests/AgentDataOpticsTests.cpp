@@ -9926,7 +9926,7 @@ bool FADOSilhouetteAndTrimFidelityTest::RunTest(const FString& Parameters)
 		TestEqual(TEXT("Case 6d: SILHOUETTE_UNREADABLE_REFERENCE"), EmptyRefRep.FailureCode, FString(TEXT("SILHOUETTE_UNREADABLE_REFERENCE")));
 	}
 
-	// Case 7: Component audit honors requested ActiveLOD (LOD0 clean vs LOD1 shelf defect on UStaticMeshComponent)
+	// Case 6: Component audit honors requested ActiveLOD (LOD0 clean vs LOD1 shelf defect on UStaticMeshComponent)
 	{
 		TStrongObjectPtr<UStaticMesh> TwoLodMesh(NewObject<UStaticMesh>(
 			GetTransientPackage(),
@@ -9962,15 +9962,15 @@ bool FADOSilhouetteAndTrimFidelityTest::RunTest(const FString& Parameters)
 		LodComp->SetStaticMesh(TwoLodMesh.Get());
 
 		const FADOSilhouetteAndTrimReport Lod0Rep = Sub->AuditSilhouetteAndTrimFidelity(LodComp.Get(), nullptr, 0);
-		TestTrue(FString::Printf(TEXT("Case 7a (UStaticMeshComponent ActiveLOD=0 clean): passes (%s)"), *Lod0Rep.SummaryLog), Lod0Rep.bPassed);
-		TestEqual(TEXT("Case 7a: EvaluatedLod == 0"), Lod0Rep.EvaluatedLod, 0);
+		TestTrue(FString::Printf(TEXT("Case 6a (UStaticMeshComponent ActiveLOD=0 clean): passes (%s)"), *Lod0Rep.SummaryLog), Lod0Rep.bPassed);
+		TestEqual(TEXT("Case 6a: EvaluatedLod == 0"), Lod0Rep.EvaluatedLod, 0);
 
 		const FADOSilhouetteAndTrimReport Lod1Rep = Sub->AuditSilhouetteAndTrimFidelity(LodComp.Get(), nullptr, 1);
-		TestFalse(FString::Printf(TEXT("Case 7b (UStaticMeshComponent ActiveLOD=1 shelf): fails (%s)"), *Lod1Rep.SummaryLog), Lod1Rep.bPassed);
-		TestEqual(TEXT("Case 7b: EvaluatedLod == 1"), Lod1Rep.EvaluatedLod, 1);
-		TestTrue(TEXT("Case 7b: LOD1 detects SILHOUETTE_SLOPE_REVERSAL_SHELF"), Lod1Rep.FailureCodes.Contains(TEXT("SILHOUETTE_SLOPE_REVERSAL_SHELF")));
+		TestFalse(FString::Printf(TEXT("Case 6b (UStaticMeshComponent ActiveLOD=1 shelf): fails (%s)"), *Lod1Rep.SummaryLog), Lod1Rep.bPassed);
+		TestEqual(TEXT("Case 6b: EvaluatedLod == 1"), Lod1Rep.EvaluatedLod, 1);
+		TestTrue(TEXT("Case 6b: LOD1 detects SILHOUETTE_SLOPE_REVERSAL_SHELF"), Lod1Rep.FailureCodes.Contains(TEXT("SILHOUETTE_SLOPE_REVERSAL_SHELF")));
 
-		// Case 7c: USplineMeshComponent spline deformation (pinching top EndScale X to 0.35x) is evaluated rather than
+		// Case 6c: USplineMeshComponent spline deformation (pinching top EndScale X to 0.35x) is evaluated rather than
 		// falling back to undeformed StaticMesh geometry -> detects TRIM_OPENING_WIDTH_DRIFT_OR_CROSSOVER vs CleanRefGarment!
 		TStrongObjectPtr<USplineMeshComponent> SplineComp(NewObject<USplineMeshComponent>(
 			GetTransientPackage(),
@@ -9987,10 +9987,10 @@ bool FADOSilhouetteAndTrimFidelityTest::RunTest(const FString& Parameters)
 		SplineComp->SetStartScale(FVector2D(1.0, 1.0), false);
 		SplineComp->SetEndScale(FVector2D(0.35, 1.0), false);
 		const FADOSilhouetteAndTrimReport SplineRep = Sub->AuditSilhouetteAndTrimFidelity(SplineComp.Get(), CleanRefGarment.Get(), 0);
-		TestFalse(FString::Printf(TEXT("Case 7c (USplineMeshComponent 0.35x top pinch): fails (%s)"), *SplineRep.SummaryLog), SplineRep.bPassed);
-		TestTrue(TEXT("Case 7c: spline-deformed neckline drift triggers TRIM_OPENING_WIDTH_DRIFT_OR_CROSSOVER"),
+		TestFalse(FString::Printf(TEXT("Case 6c (USplineMeshComponent 0.35x top pinch): fails (%s)"), *SplineRep.SummaryLog), SplineRep.bPassed);
+		TestTrue(TEXT("Case 6c: spline-deformed neckline drift triggers TRIM_OPENING_WIDTH_DRIFT_OR_CROSSOVER"),
 			SplineRep.FailureCodes.Contains(TEXT("TRIM_OPENING_WIDTH_DRIFT_OR_CROSSOVER")));
-		TestTrue(FString::Printf(TEXT("Case 7c: NecklineWidthDriftRatio >= 0.45 (actual %.2f)"), SplineRep.NecklineWidthDriftRatio),
+		TestTrue(FString::Printf(TEXT("Case 6c: NecklineWidthDriftRatio >= 0.45 (actual %.2f)"), SplineRep.NecklineWidthDriftRatio),
 			SplineRep.NecklineWidthDriftRatio >= 0.45f);
 	}
 
@@ -10001,7 +10001,7 @@ bool FADOSilhouetteAndTrimFidelityTest::RunTest(const FString& Parameters)
 #if ADO_WITH_CLOTH_SOLVER_OPTICS
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(
 	FADOClothSolverAndSubClothSlipTest,
-	"AgentDataOptics.ClothSolver.TethersPinsFoldsAndSuctionAudit",
+	"AgentDataOptics.ClothSolver.TethersPinsAndFoldsAudit",
 	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
 
 bool FADOClothSolverAndSubClothSlipTest::RunTest(const FString& Parameters)
@@ -10038,8 +10038,7 @@ bool FADOClothSolverAndSubClothSlipTest::RunTest(const FString& Parameters)
 		bool bTetherToLowerArm,
 		bool bDoubleWallPinDesync,
 		bool bZeroSlackAnimDrive,
-		bool bFoldHemBack170Deg,
-		float InterThighSuctionCm) -> USkeletalMesh*
+		bool bFoldHemBack170Deg) -> USkeletalMesh*
 	{
 		USkeletalMesh* Mesh = NewObject<USkeletalMesh>(
 			GetTransientPackage(),
@@ -10148,13 +10147,6 @@ bool FADOClothSolverAndSubClothSlipTest::RunTest(const FString& Parameters)
 				float X = Rx * CosA;
 				float Y = Ry * SinA;
 				float VZ = Z;
-
-				// Optional inter-thigh anterior vacuum concavity in thigh corridor (X in [-7..+7], Y > 0, Z in [58..86])
-				if (InterThighSuctionCm > 0.0f && Y > 0.0f && Z >= 58.0f && Z <= 86.0f && FMath::Abs(X) <= 7.5f)
-				{
-					const float XFalloff = FMath::Cos((FMath::Abs(X) / 7.5f) * 0.5f * PI);
-					Y -= InterThighSuctionCm * XFalloff;
-				}
 
 				// Optional sharp 170-deg rolled-hem back-fold on bottom ring r==0 (fold ring 0 UP behind ring 1)
 				if (bFoldHemBack170Deg && r == 0)
@@ -10266,19 +10258,18 @@ bool FADOClothSolverAndSubClothSlipTest::RunTest(const FString& Parameters)
 	IFileManager::Get().MakeDirectory(*TempDir, true);
 	ON_SCOPE_EXIT { ADOTestHelpers::CleanTestDir(TempDir); };
 
-	// Case 1: Clean shoulder-anchored cloth -> PASS + 4-panel strip PNG
+	// Case 1: Clean shoulder-anchored cloth -> PASS + 3-panel strip PNG
 	{
-		TStrongObjectPtr<USkeletalMesh> CleanMesh(BuildSkelMeshWithCloth(TEXT("ADO_CS_Clean"), true, false, false, false, false, 0.0f));
+		TStrongObjectPtr<USkeletalMesh> CleanMesh(BuildSkelMeshWithCloth(TEXT("ADO_CS_Clean"), true, false, false, false, false));
 		const FString StripPath = FPaths::Combine(TempDir, TEXT("cs_clean.png"));
 		const FADOClothSolverOpticsReport Rep = Sub->AuditClothSolverAndSubClothSlip(
-			CleanMesh.Get(), nullptr, nullptr, 0, 0.05f, 0.05f, 0.90f, 135.0f, 0.10f, 28.0f, StripPath, 256);
+			CleanMesh.Get(), nullptr, nullptr, 0, 0.05f, 0.05f, 0.90f, 135.0f, 0.10f, StripPath, 256);
 		TestTrue(FString::Printf(TEXT("Case 1 (Clean shoulder-anchored cloth): passes (%s)"), *Rep.SummaryLog), Rep.bPassed);
 		TestEqual(TEXT("Case 1: FailureCode == NONE"), Rep.FailureCode, FString(TEXT("NONE")));
 		TestEqual(TEXT("Case 1: AuditedClothingAssetCount == 1"), Rep.AuditedClothingAssetCount, 1);
 		TestTrue(TEXT("Case 1: AuditedTorsoSkirtTetherCount >= 100"), Rep.AuditedTorsoSkirtTetherCount >= 100);
 		TestEqual(TEXT("Case 1: LimbAnchoredTetherCount == 0"), Rep.LimbAnchoredTetherCount, 0);
-		TestTrue(TEXT("Case 1: bMeasuredInterThighSuction == true"), Rep.bMeasuredInterThighSuction);
-		TestTrue(TEXT("Case 1: 4-panel strip PNG written (> 2 KB)"), IFileManager::Get().FileSize(*StripPath) > 2048);
+		TestTrue(TEXT("Case 1: 3-panel strip PNG written (> 2 KB)"), IFileManager::Get().FileSize(*StripPath) > 2048);
 
 		TSharedPtr<FJsonObject> ParsedJson;
 		const TSharedRef<TJsonReader<>> JsonReader = TJsonReaderFactory<>::Create(Rep.SummaryJson);
@@ -10293,7 +10284,7 @@ bool FADOClothSolverAndSubClothSlipTest::RunTest(const FString& Parameters)
 
 	// Case 2: Torso/skirt dynamic particles tethered to lowerarm_l via UE 5.9 Geodesic Dijkstra -> CLOTH_TETHER_ANCHORED_TO_LIMB
 	{
-		TStrongObjectPtr<USkeletalMesh> BadTetherMesh(BuildSkelMeshWithCloth(TEXT("ADO_CS_LimbTether"), true, true, false, false, false, 0.0f));
+		TStrongObjectPtr<USkeletalMesh> BadTetherMesh(BuildSkelMeshWithCloth(TEXT("ADO_CS_LimbTether"), true, true, false, false, false));
 		const FADOClothSolverOpticsReport Rep = Sub->AuditClothSolverAndSubClothSlip(BadTetherMesh.Get());
 		TestFalse(FString::Printf(TEXT("Case 2 (lowerarm_l limb tether): fails (%s)"), *Rep.SummaryLog), Rep.bPassed);
 		TestTrue(TEXT("Case 2: FailureCodes contains CLOTH_TETHER_ANCHORED_TO_LIMB"), Rep.FailureCodes.Contains(TEXT("CLOTH_TETHER_ANCHORED_TO_LIMB")));
@@ -10303,7 +10294,7 @@ bool FADOClothSolverAndSubClothSlipTest::RunTest(const FString& Parameters)
 
 	// Case 3: Double-wall kinematic/dynamic pin desync -> CLOTH_DOUBLE_WALL_PIN_DESYNC
 	{
-		TStrongObjectPtr<USkeletalMesh> DesyncMesh(BuildSkelMeshWithCloth(TEXT("ADO_CS_PinDesync"), true, false, true, false, false, 0.0f));
+		TStrongObjectPtr<USkeletalMesh> DesyncMesh(BuildSkelMeshWithCloth(TEXT("ADO_CS_PinDesync"), true, false, true, false, false));
 		const FADOClothSolverOpticsReport Rep = Sub->AuditClothSolverAndSubClothSlip(DesyncMesh.Get());
 		TestFalse(FString::Printf(TEXT("Case 3 (double-wall pin desync): fails (%s)"), *Rep.SummaryLog), Rep.bPassed);
 		TestTrue(TEXT("Case 3: FailureCodes contains CLOTH_DOUBLE_WALL_PIN_DESYNC"), Rep.FailureCodes.Contains(TEXT("CLOTH_DOUBLE_WALL_PIN_DESYNC")));
@@ -10313,7 +10304,7 @@ bool FADOClothSolverAndSubClothSlipTest::RunTest(const FString& Parameters)
 
 	// Case 4: Zero-slack over dynamic tissue (AnimDriveStiffness=0.95) -> CLOTH_ZERO_SLACK_OVER_DYNAMIC_TISSUE
 	{
-		TStrongObjectPtr<USkeletalMesh> ZeroSlackMesh(BuildSkelMeshWithCloth(TEXT("ADO_CS_ZeroSlack"), true, false, false, true, false, 0.0f));
+		TStrongObjectPtr<USkeletalMesh> ZeroSlackMesh(BuildSkelMeshWithCloth(TEXT("ADO_CS_ZeroSlack"), true, false, false, true, false));
 		const FADOClothSolverOpticsReport Rep = Sub->AuditClothSolverAndSubClothSlip(ZeroSlackMesh.Get());
 		TestFalse(FString::Printf(TEXT("Case 4 (zero-slack AnimDriveStiffness=0.95): fails (%s)"), *Rep.SummaryLog), Rep.bPassed);
 		TestTrue(TEXT("Case 4: FailureCodes contains CLOTH_ZERO_SLACK_OVER_DYNAMIC_TISSUE"), Rep.FailureCodes.Contains(TEXT("CLOTH_ZERO_SLACK_OVER_DYNAMIC_TISSUE")));
@@ -10322,7 +10313,7 @@ bool FADOClothSolverAndSubClothSlipTest::RunTest(const FString& Parameters)
 
 	// Case 5: Rolled-hem 170-deg self-fold back onto itself -> CLOTH_SELF_FOLD_GASH_OR_HEM_CURL
 	{
-		TStrongObjectPtr<USkeletalMesh> FoldMesh(BuildSkelMeshWithCloth(TEXT("ADO_CS_SelfFold"), true, false, false, false, true, 0.0f));
+		TStrongObjectPtr<USkeletalMesh> FoldMesh(BuildSkelMeshWithCloth(TEXT("ADO_CS_SelfFold"), true, false, false, false, true));
 		const FADOClothSolverOpticsReport Rep = Sub->AuditClothSolverAndSubClothSlip(FoldMesh.Get());
 		TestFalse(FString::Printf(TEXT("Case 5 (170-deg rolled hem fold): fails (%s)"), *Rep.SummaryLog), Rep.bPassed);
 		TestTrue(TEXT("Case 5: FailureCodes contains CLOTH_SELF_FOLD_GASH_OR_HEM_CURL"), Rep.FailureCodes.Contains(TEXT("CLOTH_SELF_FOLD_GASH_OR_HEM_CURL")));
@@ -10330,101 +10321,7 @@ bool FADOClothSolverAndSubClothSlipTest::RunTest(const FString& Parameters)
 		TestTrue(TEXT("Case 5: SelfFoldGashEdgeCount >= 4"), Rep.SelfFoldGashEdgeCount >= 4);
 	}
 
-	// Case 6: Stride-coplanar inter-thigh suction (6a narrow stance FAILS; 6b wide stride scales allowance cleanly & PASSES)
-	{
-		TStrongObjectPtr<USkeletalMesh> SuctionMesh(BuildSkelMeshWithCloth(TEXT("ADO_CS_SuctionNarrow"), true, false, false, false, false, 6.2f));
-		const FADOClothSolverOpticsReport NarrowRep = Sub->AuditClothSolverAndSubClothSlip(SuctionMesh.Get());
-		TestFalse(FString::Printf(TEXT("Case 6a (62 mm narrow-stance inter-thigh suction): fails (%s)"), *NarrowRep.SummaryLog), NarrowRep.bPassed);
-		TestTrue(TEXT("Case 6a: FailureCodes contains CLOTH_STRIDE_INTER_THIGH_SUCTION"), NarrowRep.FailureCodes.Contains(TEXT("CLOTH_STRIDE_INTER_THIGH_SUCTION")));
-		TestTrue(FString::Printf(TEXT("Case 6a: WorstInterThighSuctionMm >= 40 mm (actual %.1f)"), NarrowRep.WorstInterThighSuctionMm), NarrowRep.WorstInterThighSuctionMm >= 40.0f);
-
-		// Build wide-stride UAnimSequence pitching thigh_l +45 deg and thigh_r -45 deg around X at t=0.5s
-		TStrongObjectPtr<UAnimSequence> WideStrideAnim(NewObject<UAnimSequence>(
-			GetTransientPackage(),
-			MakeUniqueObjectName(GetTransientPackage(), UAnimSequence::StaticClass(), TEXT("ADO_CS_WideStrideAnim")),
-			RF_Transient));
-		WideStrideAnim->SetSkeleton(Skel.Get());
-		{
-			IAnimationDataController& Ctrl = WideStrideAnim->GetController();
-			Ctrl.OpenBracket(FText::FromString(TEXT("BuildWideStrideAnim")));
-			Ctrl.InitializeModel();
-			Ctrl.SetFrameRate(FFrameRate(10, 1));
-			Ctrl.SetNumberOfFrames(FFrameNumber(10));
-			const FReferenceSkeleton& Ref = Skel->GetReferenceSkeleton();
-			auto AddTrack = [&](const FName& BoneName, const FQuat& PeakRot)
-			{
-				const int32 BIdx = Ref.FindBoneIndex(BoneName);
-				const FTransform RefT = Ref.GetRefBonePose()[BIdx];
-				Ctrl.AddBoneCurve(BoneName);
-				TArray<FVector3f> PosKeys;
-				TArray<FQuat4f> RotKeys;
-				TArray<FVector3f> ScaleKeys;
-				for (int32 f = 0; f <= 10; ++f)
-				{
-					const float S = FMath::Sin(PI * static_cast<float>(f) / 10.0f);
-					PosKeys.Add(FVector3f(RefT.GetLocation()));
-					RotKeys.Add(FQuat4f(FQuat::Slerp(RefT.GetRotation(), PeakRot * RefT.GetRotation(), S)));
-					ScaleKeys.Add(FVector3f::OneVector);
-				}
-				Ctrl.SetBoneTrackKeys(BoneName, PosKeys, RotKeys, ScaleKeys);
-			};
-			AddTrack(TEXT("thigh_l"), FQuat(FVector::XAxisVector, FMath::DegreesToRadians(45.0)));
-			AddTrack(TEXT("thigh_r"), FQuat(FVector::XAxisVector, FMath::DegreesToRadians(-45.0)));
-			Ctrl.NotifyPopulated();
-			Ctrl.CloseBracket();
-		}
-
-		TStrongObjectPtr<USkeletalMesh> ModerateDipMesh(BuildSkelMeshWithCloth(TEXT("ADO_CS_SuctionWideStride"), true, false, false, false, false, 4.2f));
-		const FADOClothSolverOpticsReport WideRep = Sub->AuditClothSolverAndSubClothSlip(ModerateDipMesh.Get(), nullptr, WideStrideAnim.Get());
-		TestTrue(FString::Printf(TEXT("Case 6b (wide stride scales LiveSagittalThighSplitCm >= 15 cm; actual %.1f cm)"), WideRep.LiveSagittalThighSplitCm),
-			WideRep.LiveSagittalThighSplitCm >= 15.0f);
-		TestTrue(FString::Printf(TEXT("Case 6b (stride-scaled AllowedInterThighSuctionMm >= 60 mm; actual %.1f mm)"), WideRep.AllowedInterThighSuctionMm),
-			WideRep.AllowedInterThighSuctionMm >= 60.0f);
-		TestFalse(FString::Printf(TEXT("Case 6b (42 mm dip under wide stride does NOT false-fire suction; %s)"), *WideRep.SummaryLog),
-			WideRep.FailureCodes.Contains(TEXT("CLOTH_STRIDE_INTER_THIGH_SUCTION")));
-
-		// Case 6c: Pelvis translated +30 cm X and yawed +45 deg Z in OptionalAnimationAsset -> LBS-posed cloth MUST track
-		// the animated pelvis/thigh pose so 62 mm suction is STILL accurately measured and flagged (not missed via rest mismatch!)
-		TStrongObjectPtr<UAnimSequence> ShiftedTurnAnim(NewObject<UAnimSequence>(
-			GetTransientPackage(),
-			MakeUniqueObjectName(GetTransientPackage(), UAnimSequence::StaticClass(), TEXT("ADO_CS_ShiftedTurnAnim")),
-			RF_Transient));
-		ShiftedTurnAnim->SetSkeleton(Skel.Get());
-		{
-			IAnimationDataController& Ctrl = ShiftedTurnAnim->GetController();
-			Ctrl.OpenBracket(FText::FromString(TEXT("BuildShiftedTurnAnim")));
-			Ctrl.InitializeModel();
-			Ctrl.SetFrameRate(FFrameRate(10, 1));
-			Ctrl.SetNumberOfFrames(FFrameNumber(10));
-			const FReferenceSkeleton& Ref = Skel->GetReferenceSkeleton();
-			const int32 PelvisBone = Ref.FindBoneIndex(TEXT("pelvis"));
-			const FTransform RefPelvis = Ref.GetRefBonePose()[PelvisBone];
-			Ctrl.AddBoneCurve(TEXT("pelvis"));
-			TArray<FVector3f> PosKeys;
-			TArray<FQuat4f> RotKeys;
-			TArray<FVector3f> ScaleKeys;
-			const FQuat Yaw45(FVector::ZAxisVector, FMath::DegreesToRadians(45.0));
-			for (int32 f = 0; f <= 10; ++f)
-			{
-				const float S = FMath::Sin(PI * static_cast<float>(f) / 10.0f);
-				PosKeys.Add(FVector3f(RefPelvis.GetLocation() + FVector(30.0 * S, 0.0, 0.0)));
-				RotKeys.Add(FQuat4f(FQuat::Slerp(RefPelvis.GetRotation(), Yaw45 * RefPelvis.GetRotation(), S)));
-				ScaleKeys.Add(FVector3f::OneVector);
-			}
-			Ctrl.SetBoneTrackKeys(TEXT("pelvis"), PosKeys, RotKeys, ScaleKeys);
-			Ctrl.NotifyPopulated();
-			Ctrl.CloseBracket();
-		}
-		const FADOClothSolverOpticsReport ShiftedRep = Sub->AuditClothSolverAndSubClothSlip(SuctionMesh.Get(), nullptr, ShiftedTurnAnim.Get());
-		TestTrue(FString::Printf(TEXT("Case 6c (shifted+turned anim pose-matched suction measured; %s)"), *ShiftedRep.SummaryLog),
-			ShiftedRep.bMeasuredInterThighSuction);
-		TestTrue(TEXT("Case 6c: FailureCodes contains CLOTH_STRIDE_INTER_THIGH_SUCTION"),
-			ShiftedRep.FailureCodes.Contains(TEXT("CLOTH_STRIDE_INTER_THIGH_SUCTION")));
-		TestTrue(FString::Printf(TEXT("Case 6c: WorstInterThighSuctionMm >= 40 mm (actual %.1f)"), ShiftedRep.WorstInterThighSuctionMm),
-			ShiftedRep.WorstInterThighSuctionMm >= 40.0f);
-	}
-
-	// Case 7: Fail-closed invalid target, clothless mesh, and UAnimMontage (no check(false) crash!)
+	// Case 6: Fail-closed invalid target, clothless mesh, and UAnimMontage (no check(false) crash!)
 	{
 		const FADOClothSolverOpticsReport NullRep = Sub->AuditClothSolverAndSubClothSlip(nullptr);
 		TestFalse(TEXT("Case 7a (nullptr): fails closed"), NullRep.bPassed);
@@ -10434,12 +10331,12 @@ bool FADOClothSolverAndSubClothSlipTest::RunTest(const FString& Parameters)
 		TestFalse(TEXT("Case 7b (CDO): fails closed"), CdoRep.bPassed);
 		TestEqual(TEXT("Case 7b: CLOTH_SOLVER_INVALID_TARGET"), CdoRep.FailureCode, FString(TEXT("CLOTH_SOLVER_INVALID_TARGET")));
 
-		TStrongObjectPtr<USkeletalMesh> ClothlessMesh(BuildSkelMeshWithCloth(TEXT("ADO_CS_NoCloth"), false, false, false, false, false, 0.0f));
+		TStrongObjectPtr<USkeletalMesh> ClothlessMesh(BuildSkelMeshWithCloth(TEXT("ADO_CS_NoCloth"), false, false, false, false, false));
 		const FADOClothSolverOpticsReport NoClothRep = Sub->AuditClothSolverAndSubClothSlip(ClothlessMesh.Get());
 		TestFalse(TEXT("Case 7c (clothless mesh): fails closed"), NoClothRep.bPassed);
 		TestEqual(TEXT("Case 7c: CLOTH_SOLVER_NO_CLOTH_DATA"), NoClothRep.FailureCode, FString(TEXT("CLOTH_SOLVER_NO_CLOTH_DATA")));
 
-		TStrongObjectPtr<USkeletalMesh> CleanMesh(BuildSkelMeshWithCloth(TEXT("ADO_CS_MontageSafe"), true, false, false, false, false, 0.0f));
+		TStrongObjectPtr<USkeletalMesh> CleanMesh(BuildSkelMeshWithCloth(TEXT("ADO_CS_MontageSafe"), true, false, false, false, false));
 		TStrongObjectPtr<UAnimMontage> Montage(NewObject<UAnimMontage>(
 			GetTransientPackage(),
 			MakeUniqueObjectName(GetTransientPackage(), UAnimMontage::StaticClass(), TEXT("ADO_CS_TestMontage")),

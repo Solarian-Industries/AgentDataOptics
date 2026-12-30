@@ -813,8 +813,7 @@ bool FAgentDataOpticsWave6OpticsTest::RunTest(const FString& Parameters)
 				S.FloorSubmergenceMm = FlSubMm;
 				S.FloorPoolSpreadCm = (PelvisH < 60.0f) ? 24.0f : 0.0f;
 				S.HemMeanAboveFloorCm = HemH;
-				S.SeatOrThighPokeVertCount = SeatP;
-				S.KneeOrShinPokeVertCount = KneeP;
+				S.BodyPokeVertCount = SeatP + KneeP;
 				S.HemTransitionSnapMm = SnapMm;
 				Cps.Add(S);
 			};
@@ -859,8 +858,8 @@ bool FAgentDataOpticsWave6OpticsTest::RunTest(const FString& Parameters)
 			Frozen[2].BodiceGravityTentDropMm = 1.0f;
 			const ADO_NS::FExtremePoseOpticsReport LooseFail = ADO_NS::EvaluateExtremePoseFromCheckpoints(Frozen, 92.0f, 18.0f, true, EpCfg);
 			TestFalse(TEXT("5b Frozen loose tunic bodice tenting fails"), LooseFail.bPassed);
-			TestEqual(TEXT("5b FailureCode == BODICE_GRAVITY_TENTING_FROZEN_BY_ANIMDRIVE"),
-				LooseFail.FailureCode, FString(TEXT("BODICE_GRAVITY_TENTING_FROZEN_BY_ANIMDRIVE")));
+			TestEqual(TEXT("5b FailureCode == CLOTH_NOT_MOVING_FREELY"),
+				LooseFail.FailureCode, FString(TEXT("CLOTH_NOT_MOVING_FREELY")));
 
 			ADO_NS::FExtremePoseOpticsConfig FitCfg = EpCfg;
 			FitCfg.GarmentStyle = TEXT("fitted");
@@ -876,12 +875,12 @@ bool FAgentDataOpticsWave6OpticsTest::RunTest(const FString& Parameters)
 			TestEqual(TEXT("5c FailureCode == SKIRT_STIFF_BOARD_GRAVITY_DEFY"), Rep.FailureCode, FString(TEXT("SKIRT_STIFF_BOARD_GRAVITY_DEFY")));
 		}
 
-		// 5d: Seat/thigh poke -> EXTREME_POSE_SEAT_OR_THIGH_POKE_THROUGH
+		// 5d: Skin poke -> GARMENT_BODY_POKE_THROUGH
 		{
 			TArray<ADO_NS::FExtremePoseCheckpointSample> SeatPoke = MakeHealthyAllFoursCheckpoints();
-			SeatPoke[2].SeatOrThighPokeVertCount = 12;
+			SeatPoke[2].BodyPokeVertCount = 12;
 			const ADO_NS::FExtremePoseOpticsReport Rep = ADO_NS::EvaluateExtremePoseFromCheckpoints(SeatPoke, 92.0f, 18.0f, true, EpCfg);
-			TestEqual(TEXT("5d FailureCode == EXTREME_POSE_SEAT_OR_THIGH_POKE_THROUGH"), Rep.FailureCode, FString(TEXT("EXTREME_POSE_SEAT_OR_THIGH_POKE_THROUGH")));
+			TestEqual(TEXT("5d FailureCode == GARMENT_BODY_POKE_THROUGH"), Rep.FailureCode, FString(TEXT("GARMENT_BODY_POKE_THROUGH")));
 		}
 
 		// 5e: Pelvis groin collider balloon (52 mm > 35 mm on upright crouch/kneel where +TorsoFwd is horizontal, not gravity-down) -> EXTREME_POSE_PELVIS_COLLIDER_BALLOON
@@ -901,12 +900,14 @@ bool FAgentDataOpticsWave6OpticsTest::RunTest(const FString& Parameters)
 			TestEqual(TEXT("5f FailureCode == GARMENT_FLOOR_POOL_TUNNELING"), Rep.FailureCode, FString(TEXT("GARMENT_FLOOR_POOL_TUNNELING")));
 		}
 
-		// 5g: Knee/shin poke -> EXTREME_POSE_KNEE_OR_SHIN_TUNNELING
+		// 5g: Two poking vertices are allowed, three are not -> GARMENT_BODY_POKE_THROUGH
 		{
 			TArray<ADO_NS::FExtremePoseCheckpointSample> KneePoke = MakeHealthyAllFoursCheckpoints();
-			KneePoke[2].KneeOrShinPokeVertCount = 9;
+			KneePoke[2].BodyPokeVertCount = 2;
+			TestTrue(TEXT("5g Two poking vertices pass"), ADO_NS::EvaluateExtremePoseFromCheckpoints(KneePoke, 92.0f, 18.0f, true, EpCfg).bPassed);
+			KneePoke[2].BodyPokeVertCount = 3;
 			const ADO_NS::FExtremePoseOpticsReport Rep = ADO_NS::EvaluateExtremePoseFromCheckpoints(KneePoke, 92.0f, 18.0f, true, EpCfg);
-			TestEqual(TEXT("5g FailureCode == EXTREME_POSE_KNEE_OR_SHIN_TUNNELING"), Rep.FailureCode, FString(TEXT("EXTREME_POSE_KNEE_OR_SHIN_TUNNELING")));
+			TestEqual(TEXT("5g FailureCode == GARMENT_BODY_POKE_THROUGH"), Rep.FailureCode, FString(TEXT("GARMENT_BODY_POKE_THROUGH")));
 		}
 
 		// 5h: Stand-up hem snag explosion (78 mm snap > 45 mm) -> GARMENT_STANDUP_HEM_SNAG_EXPLOSION

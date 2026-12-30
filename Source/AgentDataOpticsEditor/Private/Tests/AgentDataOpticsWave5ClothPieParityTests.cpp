@@ -539,7 +539,7 @@ bool FAgentDataOpticsWave5ClothPieParityTest::RunTest(const FString& Parameters)
 			BufferFitRep.BustApexCapGapP50Mm >= 16.0f &&
 			(BufferFitRep.FailureCode == TEXT("GARMENT_BUST_APEX_AIR_BUFFER") || BufferFitRep.SummaryLog.Contains(TEXT("GARMENT_BUST_APEX_AIR_BUFFER"))));
 
-		// 2c: Anterior waist backward-folded pouch lip -> GARMENT_WAIST_POUCH_FOLD_LIP!
+		// 2c: Anterior waist backward-folded pouch lip -> CLOTH_BUCKLED_OR_FOLDED!
 		GarmentComp->SetSkeletalMesh(WaistPouchBodiceMesh.Get());
 		const FADOGarmentFitReport PouchFitRep = Sub->RunGarmentFitDataOptics(
 			BodyComp, GarmentComp, TEXT(""), 256, 18.0f, 14.0f, 22.0f, 28.0f, -1.0f, TEXT("tunic"));
@@ -547,6 +547,11 @@ bool FAgentDataOpticsWave5ClothPieParityTest::RunTest(const FString& Parameters)
 		TestTrue(FString::Printf(TEXT("2c Detects waist folded pouch flaps (WaistFoldedFlapCount=%d, Code=%s)"),
 			PouchFitRep.WaistFoldedFlapCount, *PouchFitRep.FailureCode),
 			PouchFitRep.WaistFoldedFlapCount >= 3);
+		TestEqual(TEXT("2c Named by cause"), PouchFitRep.FailureCode, FString(TEXT("CLOTH_BUCKLED_OR_FOLDED")));
+		TestTrue(TEXT("2c Says where: a buckled entry with the nearest bone"), PouchFitRep.TopOffenders.ContainsByPredicate([](const FADOOpticsVertexOffender& O)
+		{
+			return O.IssueType == TEXT("CLOTH_BUCKLED") && !O.BoneName.IsEmpty();
+		}));
 
 		// 2d: Single-call GPU-Deformer Ablation Diff (clean bodice + fail-closed null + 4-panel PNG)
 		GarmentComp->SetSkeletalMesh(CleanBodiceMesh.Get());
@@ -577,7 +582,7 @@ bool FAgentDataOpticsWave5ClothPieParityTest::RunTest(const FString& Parameters)
 		// 3. ADO_DrapeAndLayering: Waist Pouch Buckle Overhang + Two-Sided Medieval Sway Dead Pocket
 		// ============================================================================================================
 		{
-			// 3a: Anterior waist pouch (+26 mm bulge + sharp lower lip) -> WAIST_POUCH_BUCKLE_OVERHANG
+			// 3a: Anterior waist pouch (+26 mm bulge + sharp lower lip) -> CLOTH_BUCKLED_OR_FOLDED
 			TStrongObjectPtr<USkeletalMesh> DrapePouchGarment = BuildTubeMesh(
 				TEXT("W5_DrapeWaistPouch"), Skel.Get(), ClothMat.Get(), 30, 32,
 				[&](int32 r, int32 s, float ZF, float Ang) -> FVector3f
@@ -614,14 +619,14 @@ bool FAgentDataOpticsWave5ClothPieParityTest::RunTest(const FString& Parameters)
 				BodyComp, GarmentComp, nullptr, nullptr, -1.0f, DrapePng, 256);
 			TestFalse(FString::Printf(TEXT("3a Waist pouch buckle overhang fails drape (%s)"), *PouchDrapeRep.SummaryLog),
 				PouchDrapeRep.bPassed);
-			TestTrue(FString::Printf(TEXT("3a Flags WAIST_POUCH_BUCKLE_OVERHANG (Bulge=%.1f mm, Lip=%.1f deg)"),
+			TestTrue(FString::Printf(TEXT("3a Flags CLOTH_BUCKLED_OR_FOLDED (Bulge=%.1f mm, Lip=%.1f deg)"),
 				PouchDrapeRep.WaistPouchOutwardBulgeMm, PouchDrapeRep.WaistPouchBottomLipDeg),
 				PouchDrapeRep.WaistPouchOutwardBulgeMm >= 16.0f &&
-				PouchDrapeRep.FailureCodes.Contains(TEXT("WAIST_POUCH_BUCKLE_OVERHANG")) &&
+				PouchDrapeRep.FailureCodes.Contains(TEXT("CLOTH_BUCKLED_OR_FOLDED")) &&
 				IFileManager::Get().FileSize(*DrapePng) > 2048);
 
 			// 3b: Dead/frozen Medieval Sway pocket — pp_LeftBreast & pp_RightBreast sway +/-1.2 cm (24 mm peak-to-peak!)
-			// while bodice cloth stays 100% rigid on spine_03 (0.0 mm local bust mound relief!) -> BODICE_DEAD_FROZEN_SWAY_POCKET!
+			// while bodice cloth stays 100% rigid on spine_03 (0.0 mm local bust mound relief!) -> CLOTH_NOT_MOVING_FREELY!
 			TStrongObjectPtr<USkeletalMesh> SwayBodyMesh = BuildTubeMesh(
 				TEXT("W5_SwayBody"), Skel.Get(), SkinMat.Get(), 28, 32, FemaleTorsoPos,
 				[&](int32, int32, const FVector3f& P)
@@ -670,11 +675,77 @@ bool FAgentDataOpticsWave5ClothPieParityTest::RunTest(const FString& Parameters)
 			GarmentComp->SetSkeletalMesh(FrozenPocketBodice.Get());
 			const FADODrapeAndLayeringReport DeadSwayRep = Sub->RunDrapeAndLayeringDataOptics(
 				BodyComp, GarmentComp, nullptr, SwayAnim.Get(), -1.0f, TEXT(""), 256);
-			TestTrue(FString::Printf(TEXT("3b Flags BODICE_DEAD_FROZEN_SWAY_POCKET (BreastSway=%.1f mm, LocalRelief=%.2f mm, Codes=%s)"),
+			TestTrue(FString::Printf(TEXT("3b Flags CLOTH_NOT_MOVING_FREELY (BreastSway=%.1f mm, LocalRelief=%.2f mm, Codes=%s)"),
 				DeadSwayRep.BreastLateralSwayExcursionMm, DeadSwayRep.LocalBustMoundReliefExcursionMm, *DeadSwayRep.SummaryLog),
 				DeadSwayRep.BreastLateralSwayExcursionMm >= 12.0f &&
 				DeadSwayRep.LocalBustMoundReliefExcursionMm < 1.2f &&
-				DeadSwayRep.FailureCodes.Contains(TEXT("BODICE_DEAD_FROZEN_SWAY_POCKET")));
+				DeadSwayRep.FailureCodes.Contains(TEXT("CLOTH_NOT_MOVING_FREELY")));
+
+			// 3c: Skirt front pulled in between the thighs -> CLOTH_PULLED_BETWEEN_LEGS; a straight skirt, or a smaller dip
+			// under a long stride where cloth runs diagonally between the legs, is normal.
+			auto BuildSkirt = [&](const TCHAR* Name, float DipCm)
+			{
+				return BuildTubeMesh(Name, Skel.Get(), ClothMat.Get(), 40, 96,
+					[DipCm](int32, int32, float ZF, float Ang) -> FVector3f
+					{
+						FVector3f P(17.0f * FMath::Cos(Ang), 13.0f * FMath::Sin(Ang), FMath::Lerp(36.0f, 104.0f, ZF));
+						if (P.Y > 0.0f && P.Z < 88.0f && FMath::Abs(P.X) <= 7.0f)
+						{
+							P.Y -= DipCm * (0.5f + 0.5f * FMath::Cos(PI * P.X / 7.0f));
+						}
+						return P;
+					},
+					[&](int32, int32, const FVector3f&)
+					{
+						return UE::AnimationCore::FBoneWeights::Create({ UE::AnimationCore::FBoneWeight(PelvisIdx, 1.0f) });
+					});
+			};
+			const TCHAR* ThighCode = TEXT("CLOTH_PULLED_BETWEEN_LEGS");
+			TStrongObjectPtr<USkeletalMesh> StraightSkirt = BuildSkirt(TEXT("W5_StraightSkirt"), 0.0f);
+			GarmentComp->SetSkeletalMesh(StraightSkirt.Get());
+			const FADODrapeAndLayeringReport StraightRep = Sub->RunDrapeAndLayeringDataOptics(BodyComp, GarmentComp, nullptr, nullptr, -1.0f, TEXT(""), 256);
+			TestFalse(FString::Printf(TEXT("3c Straight skirt is not flagged (%.1f mm; %s)"), StraightRep.InterThighInwardConcavityMm, *StraightRep.SummaryLog),
+				StraightRep.FailureCodes.Contains(ThighCode));
+			TStrongObjectPtr<USkeletalMesh> DippedSkirt = BuildSkirt(TEXT("W5_DippedSkirt"), 6.2f);
+			GarmentComp->SetSkeletalMesh(DippedSkirt.Get());
+			const FADODrapeAndLayeringReport DippedRep = Sub->RunDrapeAndLayeringDataOptics(BodyComp, GarmentComp, nullptr, nullptr, -1.0f, TEXT(""), 256);
+			TestTrue(FString::Printf(TEXT("3c 62 mm groove between the thighs is flagged (%.1f mm; %s)"), DippedRep.InterThighInwardConcavityMm, *DippedRep.SummaryLog),
+				DippedRep.InterThighInwardConcavityMm > 28.0f && DippedRep.FailureCodes.Contains(ThighCode));
+			TestTrue(TEXT("3c Says where"), DippedRep.TopOffenders.ContainsByPredicate([&](const FADOOpticsVertexOffender& O)
+			{
+				return O.IssueType == ThighCode && O.LocationCm.Y > 0.0 && FMath::Abs(O.LocationCm.X) < 5.0;
+			}));
+
+			TStrongObjectPtr<UAnimSequence> LongStride(NewObject<UAnimSequence>(GetTransientPackage(), TEXT("W5_LongStride"), RF_Transient));
+			LongStride->SetSkeleton(Skel.Get());
+			{
+				IAnimationDataController& Ctrl = LongStride->GetController();
+				Ctrl.OpenBracket(FText::FromString(TEXT("BuildW5LongStride")));
+				Ctrl.InitializeModel();
+				Ctrl.SetFrameRate(FFrameRate(10, 1));
+				Ctrl.SetNumberOfFrames(FFrameNumber(10));
+				for (const TPair<FName, double>& Leg : { TPair<FName, double>(TEXT("thigh_l"), 45.0), TPair<FName, double>(TEXT("thigh_r"), -45.0) })
+				{
+					const FTransform RefT = Ref.GetRefBonePose()[Ref.FindBoneIndex(Leg.Key)];
+					TArray<FVector3f> P, S;
+					TArray<FQuat4f> R;
+					for (int32 f = 0; f <= 10; ++f)
+					{
+						P.Add(FVector3f(RefT.GetLocation()));
+						R.Add(FQuat4f(FQuat(FVector::XAxisVector, FMath::DegreesToRadians(Leg.Value)) * RefT.GetRotation()));
+						S.Add(FVector3f::OneVector);
+					}
+					Ctrl.AddBoneCurve(Leg.Key);
+					Ctrl.SetBoneTrackKeys(Leg.Key, P, R, S);
+				}
+				Ctrl.NotifyPopulated();
+				Ctrl.CloseBracket();
+			}
+			TStrongObjectPtr<USkeletalMesh> SmallDipSkirt = BuildSkirt(TEXT("W5_SmallDipSkirt"), 4.2f);
+			GarmentComp->SetSkeletalMesh(SmallDipSkirt.Get());
+			const FADODrapeAndLayeringReport StrideRep = Sub->RunDrapeAndLayeringDataOptics(BodyComp, GarmentComp, nullptr, LongStride.Get(), 0.5f, TEXT(""), 256);
+			TestFalse(FString::Printf(TEXT("3c 42 mm dip under a long stride is normal (%.1f mm; %s)"), StrideRep.InterThighInwardConcavityMm, *StrideRep.SummaryLog),
+				StrideRep.FailureCodes.Contains(ThighCode));
 		}
 	}
 
@@ -797,7 +868,7 @@ bool FAgentDataOpticsWave5ClothPieParityTest::RunTest(const FString& Parameters)
 
 		const FADOClothSolverOpticsReport SolverRep = Sub->AuditClothSolverAndSubClothSlip(
 			SolverClothComp, SolverBodyComp, FastStrideAnim.Get(), 0,
-			0.05f, 0.05f, 0.90f, 135.0f, 0.10f, 28.0f, TEXT(""), 256,
+			0.05f, 0.05f, 0.90f, 135.0f, 0.10f, TEXT(""), 256,
 			true, true, 30.0f, 3.0f);
 		TestFalse(TEXT("4a Dynamic external AddClothCollisionSource + fast low-FPS limb swing fails"), SolverRep.bPassed);
 		TestTrue(FString::Printf(TEXT("4a Flags CLOTH_EXTERNAL_COLLIDER_NO_SUBSTEP_INTERP (Sources=%d, DynPrims=%d)"),

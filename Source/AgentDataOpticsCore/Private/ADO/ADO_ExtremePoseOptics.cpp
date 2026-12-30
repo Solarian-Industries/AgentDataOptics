@@ -318,14 +318,41 @@ namespace ADO_NS
 			AddPlayStepStatsToJson(*Root, Report.Play);
 			Root->SetNumberField(TEXT("worst_floor_submergence_mm"), Report.WorstFloorSubmergenceMm);
 			Root->SetNumberField(TEXT("peak_floor_pool_spread_cm"), Report.PeakFloorPoolSpreadCm);
-			Root->SetNumberField(TEXT("peak_seat_or_thigh_poke_vert_count"), Report.PeakSeatOrThighPokeVertCount);
-			Root->SetNumberField(TEXT("peak_upper_torso_or_axilla_poke_vert_count"), Report.PeakUpperTorsoOrAxillaPokeVertCount);
-			Root->SetNumberField(TEXT("peak_knee_or_shin_poke_vert_count"), Report.PeakKneeOrShinPokeVertCount);
+			Root->SetNumberField(TEXT("peak_body_poke_vert_count"), Report.PeakBodyPokeVertCount);
+			Root->SetStringField(TEXT("deepest_poke_nearest_bone"), Report.DeepestPokeNearestBone);
 			Root->SetNumberField(TEXT("standup_peak_hem_snap_mm"), Report.StandUpPeakHemSnapMm);
 			Root->SetNumberField(TEXT("post_standup_residual_hem_rise_mm"), Report.PostStandUpResidualHemRiseMm);
 			Root->SetNumberField(TEXT("peak_quadruped_hand_floor_gap_mm"), Report.PeakQuadrupedHandFloorGapMm);
 			Root->SetNumberField(TEXT("peak_quadruped_thumb_below_palm_mm"), Report.PeakQuadrupedThumbBelowPalmMm);
 			Root->SetNumberField(TEXT("peak_floor_hem_self_intersection_count"), Report.PeakFloorHemSelfIntersectionCount);
+			if (Report.Neckline.bEvaluated || Report.Neckline.FailureCodes.Num() > 0)
+			{
+				const FNecklineCheckResult& N = Report.Neckline;
+				TSharedRef<FJsonObject> JN = MakeShared<FJsonObject>();
+				JN->SetBoolField(TEXT("evaluated"), N.bEvaluated);
+				JN->SetBoolField(TEXT("passed"), N.bPassed);
+				TArray<TSharedPtr<FJsonValue>> NeckCodes;
+				for (const FString& C : N.FailureCodes) NeckCodes.Add(MakeShared<FJsonValueString>(C));
+				JN->SetArrayField(TEXT("failure_codes"), NeckCodes);
+				JN->SetNumberField(TEXT("rim_vertex_count"), N.DetectedNecklineRimVertexCount);
+				JN->SetNumberField(TEXT("anterior_rim_vertex_count"), N.AnteriorRimVertexCount);
+				JN->SetNumberField(TEXT("shoulder_saddle_vertex_count"), N.ShoulderSaddleVertexCount);
+				JN->SetBoolField(TEXT("reached_forward_lean_phase"), N.bReachedForwardLeanPhase);
+				JN->SetBoolField(TEXT("reached_standup_recovery_phase"), N.bReachedStandUpRecoveryPhase);
+				JN->SetNumberField(TEXT("peak_torso_axial_twist_deg"), N.PeakTorsoAxialTwistDeg);
+				JN->SetNumberField(TEXT("peak_shoulder_saddle_gap_p90_mm"), N.PeakShoulderSaddleGapP90Mm);
+				JN->SetNumberField(TEXT("peak_anterior_neckline_gape_mm"), N.PeakAnteriorNecklineGapeMm);
+				JN->SetNumberField(TEXT("min_rim_to_apex_margin_mm"), N.MinRimToApexMarginMm);
+				JN->SetNumberField(TEXT("peak_rim_single_step_snap_mm"), N.PeakRimSingleStepSnapMm);
+				JN->SetNumberField(TEXT("peak_rim_apex_snag_kink_deg"), N.PeakRimApexSnagKinkDeg);
+				JN->SetNumberField(TEXT("peak_rim_edge_breast_pierce_count"), N.PeakRimEdgeBreastPierceCount);
+				JN->SetNumberField(TEXT("worst_rim_edge_pierce_depth_mm"), N.WorstRimEdgePierceDepthMm);
+				JN->SetBoolField(TEXT("detected_rim_slipped_past_apex"), N.bDetectedRimSlippedPastApex);
+				JN->SetBoolField(TEXT("recovered_cleanly_on_stand_up"), N.bRecoveredCleanlyOnStandUp);
+				JN->SetBoolField(TEXT("honestly_caught_under_bust_on_stand_up"), N.bHonestlyCaughtUnderBustOnStandUp);
+				JN->SetStringField(TEXT("diagnostic_strip_png_path"), N.DiagnosticStripPngPath);
+				Root->SetObjectField(TEXT("neckline"), JN);
+			}
 			TArray<TSharedPtr<FJsonValue>> OffArr;
 			for (const FOpticsVertexOffender& Off : Report.TopOffenders)
 			{
@@ -334,6 +361,7 @@ namespace ADO_NS
 				JO->SetNumberField(TEXT("frame_index"), Off.FrameIndex);
 				JO->SetStringField(TEXT("issue_type"), Off.IssueType);
 				JO->SetStringField(TEXT("region"), Off.RegionName);
+				JO->SetStringField(TEXT("bone"), Off.BoneName);
 				JO->SetNumberField(TEXT("severity_mm"), Off.SeverityMm);
 				JO->SetNumberField(TEXT("x_cm"), Off.LocationCm.X);
 				JO->SetNumberField(TEXT("y_cm"), Off.LocationCm.Y);
@@ -452,7 +480,7 @@ namespace ADO_NS
 			DrawBitmapText(Canvas, W, H, TEXT("4: PHASE TRAJECTORY"), Res * 3 + 8, 8, FColor(120, 235, 255, 255), 1);
 
 			const FString Footer = FString::Printf(
-				TEXT("EXTREME POSE %s (%s) | PITCH=%.0fDEG HIP=%.0fDEG | TENT=%.1fMM SHELF=%.1fMM FLRSUB=%.1fMM SNAP=%.1fMM POKE=%d/%d/%d"),
+				TEXT("EXTREME POSE %s (%s) | PITCH=%.0fDEG HIP=%.0fDEG | TENT=%.1fMM SHELF=%.1fMM FLRSUB=%.1fMM SNAP=%.1fMM POKE=%d"),
 				Report.bPassed ? TEXT("PASS") : TEXT("FAIL"),
 				*Report.FailureCode,
 				Report.PeakTorsoPitchFromUpDeg,
@@ -461,9 +489,7 @@ namespace ADO_NS
 				Report.PeakPosteriorPelvisShelfMm,
 				Report.WorstFloorSubmergenceMm,
 				Report.StandUpPeakHemSnapMm,
-				Report.PeakSeatOrThighPokeVertCount,
-				Report.PeakUpperTorsoOrAxillaPokeVertCount,
-				Report.PeakKneeOrShinPokeVertCount);
+				Report.PeakBodyPokeVertCount);
 			DrawBitmapText(Canvas, W, H, Footer, 10, HeaderH + Res + 14,
 				Report.bPassed ? FColor(84, 232, 136, 255) : FColor(255, 96, 96, 255), 1);
 
@@ -951,9 +977,12 @@ namespace ADO_NS
 			Report.PeakInformationalRearSkirtExposureMm = FMath::Max(Report.PeakInformationalRearSkirtExposureMm, S.RearSkirtExposureRiseMm);
 			Report.WorstFloorSubmergenceMm = FMath::Max(Report.WorstFloorSubmergenceMm, S.FloorSubmergenceMm);
 			Report.PeakFloorPoolSpreadCm = FMath::Max(Report.PeakFloorPoolSpreadCm, S.FloorPoolSpreadCm);
-			Report.PeakSeatOrThighPokeVertCount = FMath::Max(Report.PeakSeatOrThighPokeVertCount, S.SeatOrThighPokeVertCount);
-			Report.PeakUpperTorsoOrAxillaPokeVertCount = FMath::Max(Report.PeakUpperTorsoOrAxillaPokeVertCount, S.UpperTorsoOrAxillaPokeVertCount);
-			Report.PeakKneeOrShinPokeVertCount = FMath::Max(Report.PeakKneeOrShinPokeVertCount, S.KneeOrShinPokeVertCount);
+			Report.PeakBodyPokeVertCount = FMath::Max(Report.PeakBodyPokeVertCount, S.BodyPokeVertCount);
+			if (S.DeepestPokeMm > Report.DeepestPokeMm)
+			{
+				Report.DeepestPokeMm = S.DeepestPokeMm;
+				Report.DeepestPokeNearestBone = S.DeepestPokeNearestBone;
+			}
 			Report.PeakFloorHemSelfIntersectionCount = FMath::Max(Report.PeakFloorHemSelfIntersectionCount, S.FloorHemSelfIntersectionCount);
 			if (S.bQuadrupedHandsLowered)
 			{
@@ -1056,7 +1085,7 @@ namespace ADO_NS
 			Config.MinExpectedLooseGravityTentMm > 0.0f &&
 			Report.PeakBodiceGravityTentDropMm < Config.MinExpectedLooseGravityTentMm)
 		{
-			Report.FailureCodes.AddUnique(TEXT("BODICE_GRAVITY_TENTING_FROZEN_BY_ANIMDRIVE"));
+			Report.FailureCodes.AddUnique(TEXT("CLOTH_NOT_MOVING_FREELY"));
 		}
 		if (bHasRearSkirtExtensionAtPitch &&
 			(Report.PeakTorsoPitchFromUpDeg >= 45.0f || Report.PeakHipFlexionDeg >= 70.0f) &&
@@ -1076,13 +1105,9 @@ namespace ADO_NS
 		{
 			Report.FailureCodes.AddUnique(TEXT("EXTREME_POSE_UPWARD_SURFACE_GRAVITY_LOFT"));
 		}
-		if (Report.PeakSeatOrThighPokeVertCount >= 3)
+		if (Config.MaxAllowedBodyPokeVertCount >= 0 && Report.PeakBodyPokeVertCount > Config.MaxAllowedBodyPokeVertCount)
 		{
-			Report.FailureCodes.AddUnique(TEXT("EXTREME_POSE_SEAT_OR_THIGH_POKE_THROUGH"));
-		}
-		if (Report.PeakUpperTorsoOrAxillaPokeVertCount >= 3)
-		{
-			Report.FailureCodes.AddUnique(TEXT("EXTREME_POSE_UPPER_TORSO_OR_AXILLA_POKE_THROUGH"));
+			Report.FailureCodes.AddUnique(TEXT("GARMENT_BODY_POKE_THROUGH"));
 		}
 		if (Report.PeakHipFlexionDeg >= 70.0f &&
 			Config.MaxAllowedPelvisBalloonDeltaMm > 0.0f &&
@@ -1106,10 +1131,6 @@ namespace ADO_NS
 		{
 			Report.FailureCodes.AddUnique(TEXT("EXTREME_POSE_FLOATING_HANDS_GAP"));
 		}
-		if (Report.PeakKneeOrShinPokeVertCount >= 4)
-		{
-			Report.FailureCodes.AddUnique(TEXT("EXTREME_POSE_KNEE_OR_SHIN_TUNNELING"));
-		}
 		if (Report.bReachedStandUpRecoveryPhase && (
 			(Config.MaxAllowedStandUpSnapMm > 0.0f && Report.StandUpPeakHemSnapMm > Config.MaxAllowedStandUpSnapMm) ||
 			(Config.MaxAllowedPostStandUpResidualRiseMm > 0.0f && Report.PostStandUpResidualHemRiseMm > Config.MaxAllowedPostStandUpResidualRiseMm)))
@@ -1125,6 +1146,1273 @@ namespace ADO_NS
 		Report.FailureCode = Report.bPassed ? TEXT("NONE") : Report.FailureCodes[0];
 		ExtremePoseInternal::PopulateReportJson(Report);
 		return Report;
+	}
+
+	namespace NecklineInternal
+	{
+		// Exact 3D Möller-Trumbore segment [A, B] vs triangle (P0, P1, P2) intersection returning t in [0.02, 0.98]
+		static bool SegmentHitsTriangleStrict(
+			const FVector& A,
+			const FVector& B,
+			const FVector& P0,
+			const FVector& P1,
+			const FVector& P2,
+			double& OutT,
+			FVector& OutHit)
+		{
+			const FVector Dir = B - A;
+			const FVector E1 = P1 - P0;
+			const FVector E2 = P2 - P0;
+			const FVector PVec = FVector::CrossProduct(Dir, E2);
+			const double Det = FVector::DotProduct(E1, PVec);
+			if (FMath::Abs(Det) < 1.0e-8) return false;
+			const double InvDet = 1.0 / Det;
+			const FVector TVec = A - P0;
+			const double U = FVector::DotProduct(TVec, PVec) * InvDet;
+			if (U < -1.0e-4 || U > 1.0001) return false;
+			const FVector QVec = FVector::CrossProduct(TVec, E1);
+			const double V = FVector::DotProduct(Dir, QVec) * InvDet;
+			if (V < -1.0e-4 || (U + V) > 1.0001) return false;
+			const double T = FVector::DotProduct(E2, QVec) * InvDet;
+			if (T >= 0.02 && T <= 0.98)
+			{
+				OutT = T;
+				OutHit = A + Dir * T;
+				return true;
+			}
+			return false;
+		}
+
+		static bool ComposeNecklineStripPng(
+			const FString& OutputPath,
+			int32 PanelRes,
+			const FNecklineCheckResult& Report,
+			const TArray<FVector>& UprightBody,
+			const TArray<FVector>& UprightRim,
+			const TArray<FVector>& LeanBody,
+			const TArray<FVector>& LeanRim,
+			const FVector& LeanLeftApex,
+			const FVector& LeanRightApex,
+			const FVector& FwdAxis,
+			const FVector& LeftAxis,
+			const FVector& UpAxis)
+		{
+			const int32 Res = FMath::Clamp(PanelRes, 192, 1024);
+			const int32 FooterH = 68;
+			const int32 W = Res * 4;
+			const int32 H = Res + FooterH;
+			TArray<FColor> Canvas;
+			Canvas.Init(FColor(14, 17, 23, 255), W * H);
+			for (int32 y = Res; y < H; ++y)
+			{
+				for (int32 x = 0; x < W; ++x) Canvas[y * W + x] = FColor(10, 12, 17, 255);
+			}
+
+			auto ProjectCloud = [&](int32 PanelIdx, const TArray<FVector>& BodyPts, const TArray<FVector>& RimPts,
+				const FVector& AxisH, const FVector& AxisV, const TCHAR* Title, FColor RimCol,
+				const FVector* OptApexL, const FVector* OptApexR)
+			{
+				const int32 X0 = PanelIdx * Res;
+				FBox2D Box(ForceInit);
+				for (const FVector& P : BodyPts) Box += FVector2D(FVector::DotProduct(P, AxisH), FVector::DotProduct(P, AxisV));
+				for (const FVector& P : RimPts) Box += FVector2D(FVector::DotProduct(P, AxisH), FVector::DotProduct(P, AxisV));
+				if (!Box.bIsValid) return;
+				const FVector2D Sz = Box.GetSize();
+				const double Span = FMath::Max(FMath::Max(Sz.X, Sz.Y), 10.0) * 1.15;
+				const FVector2D Ctr = Box.GetCenter();
+				auto MapPt = [&](const FVector& P, int32& OX, int32& OY)
+				{
+					const double NX = (FVector::DotProduct(P, AxisH) - Ctr.X) / Span + 0.5;
+					const double NY = (FVector::DotProduct(P, AxisV) - Ctr.Y) / Span + 0.5;
+					OX = FMath::Clamp(X0 + 12 + FMath::RoundToInt(NX * (Res - 24)), X0 + 2, X0 + Res - 3);
+					OY = FMath::Clamp(28 + FMath::RoundToInt((1.0 - NY) * (Res - 40)), 26, Res - 4);
+				};
+				for (int32 i = 0; i < BodyPts.Num(); i += FMath::Max(1, BodyPts.Num() / 3000))
+				{
+					int32 PX = 0, PY = 0;
+					MapPt(BodyPts[i], PX, PY);
+					Canvas[PY * W + PX] = FColor(72, 92, 118, 255);
+				}
+				auto DrawDot = [&](int32 CX, int32 CY, int32 Rad, const FColor& Col)
+				{
+					const int32 R2 = Rad * Rad;
+					for (int32 DY = -Rad; DY <= Rad; ++DY)
+					{
+						const int32 PY = CY + DY;
+						if (PY < 0 || PY >= H) continue;
+						for (int32 DX = -Rad; DX <= Rad; ++DX)
+						{
+							if (DX * DX + DY * DY > R2) continue;
+							const int32 PX = CX + DX;
+							if (PX >= 0 && PX < W) Canvas[PY * W + PX] = Col;
+						}
+					}
+				};
+				for (int32 i = 0; i < RimPts.Num(); ++i)
+				{
+					int32 AX = 0, AY = 0;
+					MapPt(RimPts[i], AX, AY);
+					DrawDot(AX, AY, 2, RimCol);
+					if (i + 1 < RimPts.Num() && FVector::DistSquared(RimPts[i], RimPts[i + 1]) <= 6.0 * 6.0)
+					{
+						int32 BX = 0, BY = 0;
+						MapPt(RimPts[i + 1], BX, BY);
+						DrawLineSegment(Canvas, W, H, AX, AY, BX, BY, RimCol, 2);
+					}
+				}
+				if (OptApexL && !OptApexL->IsNearlyZero())
+				{
+					int32 AX = 0, AY = 0;
+					MapPt(*OptApexL, AX, AY);
+					DrawDot(AX, AY, 4, FColor(255, 84, 145, 255));
+				}
+				if (OptApexR && !OptApexR->IsNearlyZero())
+				{
+					int32 AX = 0, AY = 0;
+					MapPt(*OptApexR, AX, AY);
+					DrawDot(AX, AY, 4, FColor(255, 84, 145, 255));
+				}
+				DrawBitmapText(Canvas, W, H, Title, X0 + 8, 8, FColor(240, 244, 252, 255), (Res >= 280) ? 2 : 1);
+			};
+
+			ProjectCloud(0, UprightBody, UprightRim, FwdAxis, UpAxis, TEXT("1 UPRIGHT RIM"), FColor(100, 210, 255, 255), nullptr, nullptr);
+			ProjectCloud(1, LeanBody, LeanRim, FwdAxis, UpAxis, TEXT("2 LEAN GAPE SIDE"), FColor(255, 200, 72, 255), &LeanLeftApex, &LeanRightApex);
+			ProjectCloud(2, LeanBody, LeanRim, LeftAxis, UpAxis, TEXT("3 FRONT RIM+APEX"), FColor(120, 240, 155, 255), &LeanLeftApex, &LeanRightApex);
+
+			// Panel 4: Multi-curve checkpoint timeline (Pitch deg, Anterior Gape mm, Min Margin mm, Snap mm)
+			const int32 P4X0 = Res * 3;
+			DrawBitmapText(Canvas, W, H, TEXT("4 GAPE/GLIDE TIMELINE"), P4X0 + 8, 8, FColor(240, 244, 252, 255), (Res >= 280) ? 2 : 1);
+			const int32 GX0 = P4X0 + 18, GX1 = P4X0 + Res - 14;
+			const int32 GY0 = 38, GY1 = Res - 44;
+			if (Report.Checkpoints.Num() >= 2 && GX1 > GX0 + 10 && GY1 > GY0 + 10)
+			{
+				const float MaxY = FMath::Max3(30.0f, Report.PeakAnteriorNecklineGapeMm * 1.15f, Report.PeakRimSingleStepSnapMm * 1.15f);
+				auto PlotCurve = [&](TFunctionRef<float(const FNecklineCheckpointSample&)> ValFn, FColor Col)
+				{
+					const int32 N = Report.Checkpoints.Num();
+					for (int32 i = 0; i + 1 < N; ++i)
+					{
+						const int32 X1 = GX0 + FMath::RoundToInt((static_cast<float>(i) / (N - 1)) * (GX1 - GX0));
+						const int32 X2 = GX0 + FMath::RoundToInt((static_cast<float>(i + 1) / (N - 1)) * (GX1 - GX0));
+						const float V1 = FMath::Clamp(ValFn(Report.Checkpoints[i]) / MaxY, 0.0f, 1.0f);
+						const float V2 = FMath::Clamp(ValFn(Report.Checkpoints[i + 1]) / MaxY, 0.0f, 1.0f);
+						const int32 Y1 = GY1 - FMath::RoundToInt(V1 * (GY1 - GY0));
+						const int32 Y2 = GY1 - FMath::RoundToInt(V2 * (GY1 - GY0));
+						DrawLineSegment(Canvas, W, H, X1, Y1, X2, Y2, Col, 2);
+					}
+				};
+				PlotCurve([](const auto& S) { return S.TorsoPitchFromUpDeg * 0.5f; }, FColor(110, 185, 255, 255));
+				PlotCurve([](const auto& S) { return S.AnteriorNecklineGapeMm; }, FColor(120, 240, 155, 255));
+				PlotCurve([](const auto& S) { return S.RimSingleStepSnapMm; }, FColor(255, 110, 110, 255));
+				DrawBitmapText(Canvas, W, H, TEXT("BLU=PITCH/2 GRN=GAPE RED=SNAP"), GX0, GY1 + 10, FColor(195, 210, 228, 255), 1);
+				DrawBitmapText(Canvas, W, H, FString::Printf(TEXT("MAX=%.0fMM PIERCE=%d"), MaxY, Report.PeakRimEdgeBreastPierceCount), GX0, GY1 + 24, FColor(220, 232, 245, 255), 1);
+			}
+			for (int32 p = 0; p < 4; ++p)
+			{
+				DrawRectOutline(Canvas, W, H, p * Res, 0, (p + 1) * Res - 1, Res - 1, FColor(58, 66, 82, 255), 2);
+			}
+			const FColor StatusCol = Report.bPassed ? FColor(84, 232, 136, 255) : FColor(255, 96, 96, 255);
+			const FString L1 = FString::Printf(TEXT("OPEN NECKLINE %s (%s) PITCH=%.1fDEG TWIST=%.1fDEG GAPE=%.1fMM SHLDR=%.1fMM"),
+				Report.bPassed ? TEXT("PASS") : TEXT("FAIL"), Report.FailureCodes.Num() > 0 ? *Report.FailureCodes[0] : TEXT("NONE"),
+				Report.PeakTorsoPitchFromUpDeg, Report.PeakTorsoAxialTwistDeg,
+				Report.PeakAnteriorNecklineGapeMm, Report.PeakShoulderSaddleGapP90Mm);
+			const FString L2 = FString::Printf(TEXT("MINMARGIN=%+.1fMM SNAP=%.1fMM KINK=%.1fDEG PIERCE=%d(%.1fMM) SLIP=%d CATCH=%d"),
+				Report.MinRimToApexMarginMm, Report.PeakRimSingleStepSnapMm, Report.PeakRimApexSnagKinkDeg,
+				Report.PeakRimEdgeBreastPierceCount, Report.WorstRimEdgePierceDepthMm,
+				Report.bDetectedRimSlippedPastApex ? 1 : 0, Report.bHonestlyCaughtUnderBustOnStandUp ? 1 : 0);
+			DrawBitmapText(Canvas, W, H, L1, 12, Res + 12, StatusCol, (L1.Len() * 12 + 24 <= W) ? 2 : 1);
+			DrawBitmapText(Canvas, W, H, L2, 12, Res + 38, FColor(210, 218, 230, 255), (L2.Len() * 12 + 24 <= W) ? 2 : 1);
+			const FString OutDir = FPaths::GetPath(OutputPath);
+			if (!OutDir.IsEmpty()) IFileManager::Get().MakeDirectory(*OutDir, true);
+			return SaveColorBufferToPng(OutputPath, W, H, Canvas);
+		}
+	} // namespace NecklineInternal
+
+	FNecklineCheckResult EvaluateNecklineFromCheckpoints(
+		const TArray<FNecklineCheckpointSample>& Checkpoints,
+		const FNecklineCheckConfig& Config)
+	{
+		FNecklineCheckResult Report;
+		Report.Checkpoints = Checkpoints;
+		Report.bEvaluated = true;
+		if (Checkpoints.Num() < 2)
+		{
+			Report.bPassed = false;
+			Report.FailureCodes.AddUnique(TEXT("EXTREME_POSE_UNREADABLE_GEOMETRY"));
+			return Report;
+		}
+
+		float MinMargin = FLT_MAX;
+		int32 PeakLeanIdx = 0;
+		float PeakLeanPitch = 0.0f;
+		bool bSlippedL = false, bSlippedR = false;
+		bool bStandUpPhaseThrough = false;
+
+		for (int32 i = 0; i < Checkpoints.Num(); ++i)
+		{
+			const FNecklineCheckpointSample& S = Checkpoints[i];
+			Report.PeakTorsoPitchFromUpDeg = FMath::Max(Report.PeakTorsoPitchFromUpDeg, S.TorsoPitchFromUpDeg);
+			Report.PeakTorsoAxialTwistDeg = FMath::Max(Report.PeakTorsoAxialTwistDeg, S.TorsoAxialTwistDeg);
+			Report.PeakShoulderSaddleGapP90Mm = FMath::Max(Report.PeakShoulderSaddleGapP90Mm, S.ShoulderSaddleGapP90Mm);
+			Report.PeakRimSingleStepSnapMm = FMath::Max(Report.PeakRimSingleStepSnapMm, S.RimSingleStepSnapMm);
+			Report.PeakRimApexSnagKinkDeg = FMath::Max(Report.PeakRimApexSnagKinkDeg, S.RimApexSnagKinkDeg);
+			Report.PeakRimEdgeBreastPierceCount = FMath::Max(Report.PeakRimEdgeBreastPierceCount, S.RimEdgeBreastPierceCount);
+			Report.WorstRimEdgePierceDepthMm = FMath::Max(Report.WorstRimEdgePierceDepthMm, S.WorstRimEdgePierceDepthMm);
+
+			const float CurMinMargin = FMath::Min(S.LeftRimToApexMarginMm, S.RightRimToApexMarginMm);
+			MinMargin = FMath::Min(MinMargin, CurMinMargin);
+
+			if (S.bAnySideGrazingApex || FMath::Abs(S.LeftRimToApexMarginMm) <= 12.0f || FMath::Abs(S.RightRimToApexMarginMm) <= 12.0f)
+			{
+				Report.bDetectedApexGrazing = true;
+			}
+			if (S.bAnySideSlippedPastApex || S.LeftRimToApexMarginMm < -12.0f || S.RightRimToApexMarginMm < -12.0f)
+			{
+				Report.bDetectedRimSlippedPastApex = true;
+				if (S.LeftRimToApexMarginMm < -12.0f) bSlippedL = true;
+				if (S.RightRimToApexMarginMm < -12.0f) bSlippedR = true;
+			}
+
+			if (S.TorsoPitchFromUpDeg >= Config.MinTorsoPitchForGapeDeg && S.bTorsoFacingDown)
+			{
+				Report.bReachedForwardLeanPhase = true;
+				Report.PeakAnteriorNecklineGapeMm = FMath::Max(Report.PeakAnteriorNecklineGapeMm, S.AnteriorNecklineGapeMm);
+				if (S.TorsoPitchFromUpDeg > PeakLeanPitch)
+				{
+					PeakLeanPitch = S.TorsoPitchFromUpDeg;
+					PeakLeanIdx = i;
+				}
+			}
+		}
+		Report.MinRimToApexMarginMm = (MinMargin < FLT_MAX * 0.5f) ? MinMargin : 0.0f;
+
+		// Stand-up recovery phase: after PeakLeanIdx, torso returns near upright (<= 20 deg pitch)
+		if (Report.bReachedForwardLeanPhase)
+		{
+			// Track slip monotonically up to each stand-up checkpoint so a late slip NEVER retroactively flags an earlier snap!
+			bool bSawSlipLSoFar = false;
+			bool bSawSlipRSoFar = false;
+			for (int32 i = 0; i <= PeakLeanIdx && i < Checkpoints.Num(); ++i)
+			{
+				if (Checkpoints[i].LeftRimToApexMarginMm < -12.0f) bSawSlipLSoFar = true;
+				if (Checkpoints[i].RightRimToApexMarginMm < -12.0f) bSawSlipRSoFar = true;
+			}
+			bool bStandUpHadPierceOrSnapAfterSlip = false;
+			bool bStandUpRecoveredAfterSlip = false;
+			for (int32 i = PeakLeanIdx + 1; i < Checkpoints.Num(); ++i)
+			{
+				const FNecklineCheckpointSample& Prev = Checkpoints[i - 1];
+				const FNecklineCheckpointSample& Cur = Checkpoints[i];
+				if (Cur.TorsoPitchFromUpDeg <= 20.0f)
+				{
+					Report.bReachedStandUpRecoveryPhase = true;
+				}
+				const bool bEdgePierceViolation = (Config.MaxAllowedRimEdgePierceCount >= 0 && Cur.RimEdgeBreastPierceCount > Config.MaxAllowedRimEdgePierceCount);
+				const bool bSnapViolation = (Config.MaxAllowedRimSingleStepSnapMm > 0.0f && Cur.RimSingleStepSnapMm > Config.MaxAllowedRimSingleStepSnapMm);
+				const bool bHasStepViolation = bEdgePierceViolation || bSnapViolation;
+
+				// Detect illegal single-step OR multi-step phase-through re-cover on stand-up:
+				// rim had ALREADY slipped past apex (< -12 mm) and re-covers (> +10 mm) during/by stand-up with pierce or snap!
+				const bool bLeftTeleportedBack = (Prev.LeftRimToApexMarginMm < -12.0f && Cur.LeftRimToApexMarginMm > 10.0f);
+				const bool bRightTeleportedBack = (Prev.RightRimToApexMarginMm < -12.0f && Cur.RightRimToApexMarginMm > 10.0f);
+				if ((bLeftTeleportedBack || bRightTeleportedBack) && bHasStepViolation)
+				{
+					bStandUpPhaseThrough = true;
+				}
+				if ((bSawSlipLSoFar || bSawSlipRSoFar) && bHasStepViolation)
+				{
+					bStandUpHadPierceOrSnapAfterSlip = true;
+				}
+				if ((bSawSlipLSoFar && Cur.LeftRimToApexMarginMm > 10.0f) ||
+					(bSawSlipRSoFar && Cur.RightRimToApexMarginMm > 10.0f))
+				{
+					bStandUpRecoveredAfterSlip = true;
+				}
+				if (Cur.LeftRimToApexMarginMm < -12.0f) bSawSlipLSoFar = true;
+				if (Cur.RightRimToApexMarginMm < -12.0f) bSawSlipRSoFar = true;
+			}
+			if (bStandUpHadPierceOrSnapAfterSlip && bStandUpRecoveredAfterSlip)
+			{
+				bStandUpPhaseThrough = true;
+			}
+
+			if (Report.bReachedStandUpRecoveryPhase)
+			{
+				const FNecklineCheckpointSample& FinalS = Checkpoints.Last();
+				const bool bFinalCaughtL = bSlippedL && (FinalS.LeftRimToApexMarginMm < 0.0f);
+				const bool bFinalCaughtR = bSlippedR && (FinalS.RightRimToApexMarginMm < 0.0f);
+				if ((bFinalCaughtL || bFinalCaughtR) && !bStandUpPhaseThrough && Report.PeakRimEdgeBreastPierceCount == 0)
+				{
+					Report.bHonestlyCaughtUnderBustOnStandUp = true;
+				}
+				else if (!bStandUpPhaseThrough && FinalS.LeftRimToApexMarginMm >= 0.0f && FinalS.RightRimToApexMarginMm >= 0.0f)
+				{
+					Report.bRecoveredCleanlyOnStandUp = true;
+				}
+			}
+		}
+
+		// Evaluate deterministic failure gates (honest slip/catch-under-bust NEVER fails!)
+		if (Config.MaxAllowedShoulderSaddleGapMm > 0.0f && Report.PeakShoulderSaddleGapP90Mm > Config.MaxAllowedShoulderSaddleGapMm)
+		{
+			Report.FailureCodes.AddUnique(TEXT("GARMENT_FLOATING_SUPPORT_ZONE"));
+		}
+		if (Report.bReachedForwardLeanPhase && Config.MinExpectedAnteriorGapeMm > 0.0f &&
+			Report.PeakAnteriorNecklineGapeMm < Config.MinExpectedAnteriorGapeMm)
+		{
+			Report.FailureCodes.AddUnique(TEXT("CLOTH_NOT_MOVING_FREELY"));
+		}
+		if (Config.MaxAllowedRimSingleStepSnapMm > 0.0f && Report.PeakRimSingleStepSnapMm > Config.MaxAllowedRimSingleStepSnapMm)
+		{
+			Report.FailureCodes.AddUnique(TEXT("NECKLINE_RIM_DEFORMER_TELEPORT_SNAP"));
+		}
+		if (Config.MaxAllowedRimSnagKinkDeg > 0.0f && Report.PeakRimApexSnagKinkDeg > Config.MaxAllowedRimSnagKinkDeg)
+		{
+			Report.FailureCodes.AddUnique(TEXT("NECKLINE_RIM_APEX_VHOOK_SNAG"));
+		}
+		if (Config.MaxAllowedRimEdgePierceCount >= 0 && Report.PeakRimEdgeBreastPierceCount > Config.MaxAllowedRimEdgePierceCount)
+		{
+			Report.FailureCodes.AddUnique(TEXT("NECKLINE_RIM_BREAST_PHASE_THROUGH"));
+		}
+		if (bStandUpPhaseThrough)
+		{
+			Report.FailureCodes.AddUnique(TEXT("NECKLINE_RIM_STANDUP_PHASE_THROUGH"));
+		}
+
+		Report.bPassed = (Report.FailureCodes.Num() == 0);
+		return Report;
+	}
+
+	namespace NecklineInternal
+	{
+		/**
+		 * Follows the edge of an open neckline while another lens steps the animation. Call SampleSubstep about 30 times a
+		 * second and SampleCheckpoint at each checkpoint; the first checkpoint, standing upright, is the baseline.
+		 */
+		class FNecklineTracker
+		{
+		public:
+			FNecklineTracker(
+				const FNecklineCheckConfig& InConfig,
+				USkinnedMeshComponent* BodySkinned,
+				USkeletalMeshComponent* BodySkel,
+				USkinnedMeshComponent* GarmentSkinned,
+				int32 ActiveLOD,
+				const ExtremePoseInternal::FPoseBoneSet& InBones)
+				: Config(InConfig)
+				, Bones(InBones)
+				, WeakBodySkinned(BodySkinned)
+				, WeakBodySkel(BodySkel)
+				, WeakGarmSkinned(GarmentSkinned)
+			{
+				// Exclude distal arms/hands/head (so forward-reaching dishwashing forearms never false-trigger breast pierce),
+				// while KEEPING clavicle/shoulder/neck vertices intact so shoulder-saddle clearance measures against real shoulder skin!
+				auto IsDistalArmOrHeadBone = [](const FString& Low) -> bool
+				{
+					if (Low.Contains(TEXT("clavicle")) || Low.Contains(TEXT("neck")) || Low.Contains(TEXT("pec"))) return false;
+					return Low.Contains(TEXT("arm")) || Low.Contains(TEXT("hand")) || Low.Contains(TEXT("wrist")) ||
+						Low.Contains(TEXT("finger")) || Low.Contains(TEXT("thumb")) || Low.Contains(TEXT("index")) ||
+						Low.Contains(TEXT("middle")) || Low.Contains(TEXT("ring")) || Low.Contains(TEXT("pinky")) ||
+						Low.Contains(TEXT("head")) || Low.Contains(TEXT("face")) || Low.Contains(TEXT("jaw"));
+				};
+				ExtremePoseInternal::BuildBonePredicateVertexMask(BodySkinned->GetSkinnedAsset(), FMath::Max(0, ActiveLOD), IsDistalArmOrHeadBone, BodyArmHeadVertMask);
+				ExtremePoseInternal::BuildBonePredicateVertexMask(GarmentSkinned->GetSkinnedAsset(), FMath::Max(0, ActiveLOD), IsDistalArmOrHeadBone, GarmArmHeadVertMask);
+			}
+
+			void SampleSubstep(const FActualGpuMeshReadbackData& CurCpuGarmGeo)
+			{
+				if (!AnteriorRimVerts.IsEmpty() && WeakBodySkinned.IsValid())
+				{
+					SampleRimMotion(CurCpuGarmGeo, DeriveIntrinsicCharacterFrame(WeakBodySkinned.Get(), true));
+				}
+			}
+
+			void SampleCheckpoint(int32 cp, float TargetT, const FActualGpuMeshReadbackData& BodyGeo, const FActualGpuMeshReadbackData& GarmGeo);
+
+			/** Judges the samples, moves the worst points into InOutOffenders, and writes the optional picture. */
+			FNecklineCheckResult Finish(TArray<FOpticsVertexOffender>& InOutOffenders, const FString& StripPngPath, int32 StripResolution);
+
+		private:
+			/** Largest jump of any front rim point, relative to the torso, since the last checkpoint. */
+			void SampleRimMotion(const FActualGpuMeshReadbackData& CurCpuGarmGeo, const FIntrinsicCharacterFrame& CurFrame);
+
+			FNecklineCheckConfig Config;
+			ExtremePoseInternal::FPoseBoneSet Bones;
+			TWeakObjectPtr<USkinnedMeshComponent> WeakBodySkinned;
+			TWeakObjectPtr<USkeletalMeshComponent> WeakBodySkel;
+			TWeakObjectPtr<USkinnedMeshComponent> WeakGarmSkinned;
+			TBitArray<> BodyArmHeadVertMask, GarmArmHeadVertMask;
+
+			bool bHasBaseline = false;
+			FString SetupFailure;
+			float IntervalMaxRimSnapMm = 0.0f;
+			int32 IntervalWorstSnapVert = INDEX_NONE;
+			TArray<FNecklineCheckpointSample> Checkpoints;
+			TArray<FOpticsVertexOffender> AllOffenders;
+
+			TArray<int32> OrderedRimVerts;
+			TArray<TPair<int32, int32>> AnteriorRimEdges;
+			TArray<int32> AnteriorRimVerts;
+			TArray<int32> ShoulderSaddleVerts;
+			TArray<float> BaseAnteriorRimStandoffsCm;
+			TArray<float> BaseRimCornerBendDeg;
+			FVector BaselineLeftAxis = FVector::ForwardVector;
+			TArray<FVector> PrevRimTorsoLocalPos;
+			TBitArray<> PrevRimTorsoLocalValid;
+			TArray<FVector> PrevRimGpuOffsetLocal;
+			TBitArray<> PrevRimGpuOffsetValid;
+
+			TArray<FVector> VizUprightBody, VizUprightRim, VizLeanBody, VizLeanRim;
+			FVector VizLeanLeftApex = FVector::ZeroVector, VizLeanRightApex = FVector::ZeroVector;
+			FVector VizFwdAxis = FVector::RightVector, VizLeftAxis = FVector::ForwardVector, VizUpAxis = FVector::UpVector;
+			float VizBestLeanPitch = -1.0f;
+		};
+
+		void FNecklineTracker::SampleRimMotion(const FActualGpuMeshReadbackData& CurCpuGarmGeo, const FIntrinsicCharacterFrame& CurFrame)
+		{
+			if (AnteriorRimVerts.IsEmpty()) return;
+			const FVector FOrig = CurFrame.Origin;
+			const FVector FL = CurFrame.LeftAxis.GetSafeNormal();
+			const FVector FF = CurFrame.FwdAxis.GetSafeNormal();
+			const FVector FU = CurFrame.UpAxis.GetSafeNormal();
+			for (int32 ai = 0; ai < AnteriorRimVerts.Num(); ++ai)
+			{
+				const int32 gv = AnteriorRimVerts[ai];
+				if (!CurCpuGarmGeo.WorldPositions.IsValidIndex(gv)) continue;
+				const FVector Rel = CurCpuGarmGeo.WorldPositions[gv] - FOrig;
+				const FVector LocalP(FVector::DotProduct(Rel, FL), FVector::DotProduct(Rel, FF), FVector::DotProduct(Rel, FU));
+				if (PrevRimTorsoLocalValid.IsValidIndex(ai) && PrevRimTorsoLocalValid[ai])
+				{
+					const float StepJumpMm = static_cast<float>(FVector::Distance(LocalP, PrevRimTorsoLocalPos[ai]) * 10.0);
+					if (StepJumpMm > IntervalMaxRimSnapMm)
+					{
+						IntervalMaxRimSnapMm = StepJumpMm;
+						IntervalWorstSnapVert = gv;
+					}
+				}
+				if (PrevRimTorsoLocalPos.IsValidIndex(ai))
+				{
+					PrevRimTorsoLocalPos[ai] = LocalP;
+					PrevRimTorsoLocalValid[ai] = true;
+				}
+			}
+		}
+
+		void FNecklineTracker::SampleCheckpoint(int32 cp, float TargetT, const FActualGpuMeshReadbackData& BodyGeo, const FActualGpuMeshReadbackData& GarmGeo)
+		{
+			if (!SetupFailure.IsEmpty() || !WeakBodySkinned.IsValid() || !WeakGarmSkinned.IsValid()) return;
+			if (BodyGeo.WorldPositions.Num() < 8 || GarmGeo.WorldPositions.Num() < 8) return;
+			const bool bBaseline = !bHasBaseline;
+
+			const FIntrinsicCharacterFrame CurFrame = DeriveIntrinsicCharacterFrame(WeakBodySkinned.Get(), true);
+			const FVector TorsoOrigin = CurFrame.Origin;
+			const FVector TorsoUp = CurFrame.UpAxis.GetSafeNormal();
+			const FVector TorsoLeft = CurFrame.LeftAxis.GetSafeNormal();
+			const FVector TorsoFwd = CurFrame.FwdAxis.GetSafeNormal();
+			const bool bUseBodyMask = BodyGeo.bVerticesInRenderOrder && (BodyArmHeadVertMask.Num() == BodyGeo.WorldPositions.Num());
+			const bool bUseGarmMask = GarmGeo.bVerticesInRenderOrder && (GarmArmHeadVertMask.Num() == GarmGeo.WorldPositions.Num());
+
+			// Project body vertices to torso-local (Lat, Fwd, Elev) and find live Left/Right SBP breast apices
+			double BodyMinElev = DBL_MAX, BodyMaxElev = -DBL_MAX, TorsoHalfLat = 12.0;
+			FAnatomicalBustRegion BustReg;
+			ResolveAnatomicalBustRegion(WeakBodySkinned.Get(), BodyGeo, nullptr, CurFrame, BustReg);
+			for (int32 bv = 0; bv < BodyGeo.WorldPositions.Num(); ++bv)
+			{
+				if (BodyGeo.ValidSectionVertexMask.IsValidIndex(bv) && !BodyGeo.ValidSectionVertexMask[bv]) continue;
+				if (bUseBodyMask && BodyArmHeadVertMask[bv]) continue;
+				const FVector Rel = BodyGeo.WorldPositions[bv] - TorsoOrigin;
+				const double E = FVector::DotProduct(Rel, TorsoUp);
+				BodyMinElev = FMath::Min(BodyMinElev, E);
+				BodyMaxElev = FMath::Max(BodyMaxElev, E);
+			}
+			const double BodySpan = FMath::Max(BodyMaxElev - BodyMinElev, 20.0);
+			const double BustBandLo = (BustReg.bValid && BustReg.bDerivedFromSkeleton) ? BustReg.BustBandMinUp : (BodyMinElev + 0.56 * BodySpan);
+			const double BustBandHi = (BustReg.bValid && BustReg.bDerivedFromSkeleton) ? BustReg.BustBandMaxUp : (BodyMinElev + 0.84 * BodySpan);
+			if (BustReg.bValid && BustReg.TorsoHalfWidthCm > 6.0) TorsoHalfLat = BustReg.TorsoHalfWidthCm;
+
+			FVector LeftApexW = TorsoOrigin + TorsoUp * (0.5 * (BustBandLo + BustBandHi)) + TorsoLeft * 7.5 + TorsoFwd * 10.0;
+			FVector RightApexW = TorsoOrigin + TorsoUp * (0.5 * (BustBandLo + BustBandHi)) - TorsoLeft * 7.5 + TorsoFwd * 10.0;
+			double BestLFwd = -DBL_MAX, BestRFwd = -DBL_MAX;
+			double ChestMidFwd = 0.0;
+			double ChestMinFwd = DBL_MAX, ChestMaxFwd = -DBL_MAX;
+			TArray<FVector> UpperBodyPts;
+			UpperBodyPts.Reserve(BodyGeo.WorldPositions.Num() / 3);
+			for (int32 bv = 0; bv < BodyGeo.WorldPositions.Num(); ++bv)
+			{
+				if (BodyGeo.ValidSectionVertexMask.IsValidIndex(bv) && !BodyGeo.ValidSectionVertexMask[bv]) continue;
+				if (bUseBodyMask && BodyArmHeadVertMask[bv]) continue;
+				const FVector& WP = BodyGeo.WorldPositions[bv];
+				if (WP.ContainsNaN()) continue;
+				const FVector Rel = WP - TorsoOrigin;
+				const double L = FVector::DotProduct(Rel, TorsoLeft);
+				const double F = FVector::DotProduct(Rel, TorsoFwd);
+				const double E = FVector::DotProduct(Rel, TorsoUp);
+				if (E >= BustBandLo - 10.0 && E <= BustBandHi + 18.0)
+				{
+					UpperBodyPts.Add(WP);
+				}
+				if (E >= BustBandLo && E <= BustBandHi && FMath::Abs(L) <= TorsoHalfLat * 0.92)
+				{
+					ChestMinFwd = FMath::Min(ChestMinFwd, F);
+					ChestMaxFwd = FMath::Max(ChestMaxFwd, F);
+					if (L >= 2.0 && F > BestLFwd) { BestLFwd = F; LeftApexW = WP; }
+					if (L <= -2.0 && F > BestRFwd) { BestRFwd = F; RightApexW = WP; }
+				}
+			}
+			if (ChestMaxFwd > ChestMinFwd) ChestMidFwd = 0.5 * (ChestMinFwd + ChestMaxFwd);
+
+			// At the first checkpoint: extract 1D open neckline border loop (or double-wall fold rim fallback) via 27-neighbor welding
+			if (bBaseline)
+			{
+				BaselineLeftAxis = TorsoLeft;
+				VizFwdAxis = TorsoFwd;
+				VizLeftAxis = TorsoLeft;
+				VizUpAxis = TorsoUp;
+
+				const int32 NumG = GarmGeo.WorldPositions.Num();
+				TArray<int32> GToW;
+				TArray<FVector> WPts;
+				TBitArray<> ValidMaskBits(true, NumG);
+				if (GarmGeo.ValidSectionVertexMask.Num() == NumG)
+				{
+					for (int32 gv = 0; gv < NumG; ++gv) ValidMaskBits[gv] = GarmGeo.ValidSectionVertexMask[gv];
+				}
+				BuildWeldedVertexClusters27(GarmGeo.WorldPositions, &ValidMaskBits, 0.05, GToW, WPts);
+
+				auto MakeEdgeK = [](int32 A, int32 B) -> uint64
+				{
+					return (static_cast<uint64>(static_cast<uint32>(FMath::Min(A, B))) << 32) | static_cast<uint32>(FMath::Max(A, B));
+				};
+				struct FEdgeInfo
+				{
+					int32 Count = 0;
+					int32 OrigA = INDEX_NONE, OrigB = INDEX_NONE;
+					FVector N0 = FVector::ZeroVector, N1 = FVector::ZeroVector;
+				};
+				TMap<uint64, FEdgeInfo> EdgeMap;
+				for (int32 t = 0; t + 2 < GarmGeo.Indices.Num(); t += 3)
+				{
+					const int32 I0 = static_cast<int32>(GarmGeo.Indices[t]);
+					const int32 I1 = static_cast<int32>(GarmGeo.Indices[t + 1]);
+					const int32 I2 = static_cast<int32>(GarmGeo.Indices[t + 2]);
+					if (!GToW.IsValidIndex(I0) || !GToW.IsValidIndex(I1) || !GToW.IsValidIndex(I2)) continue;
+					const int32 W0 = GToW[I0], W1 = GToW[I1], W2 = GToW[I2];
+					if (W0 == INDEX_NONE || W1 == INDEX_NONE || W2 == INDEX_NONE || W0 == W1 || W1 == W2 || W2 == W0) continue;
+					const FVector FN = FVector::CrossProduct(GarmGeo.WorldPositions[I2] - GarmGeo.WorldPositions[I0], GarmGeo.WorldPositions[I1] - GarmGeo.WorldPositions[I0]).GetSafeNormal();
+					const int32 OT[3] = { I0, I1, I2 };
+					const int32 WT[3] = { W0, W1, W2 };
+					for (int32 e = 0; e < 3; ++e)
+					{
+						const int32 W0e = WT[e];
+						const int32 W1e = WT[(e + 1) % 3];
+						const int32 O0e = OT[e];
+						const int32 O1e = OT[(e + 1) % 3];
+						const uint64 EK = MakeEdgeK(W0e, W1e);
+						FEdgeInfo& EI = EdgeMap.FindOrAdd(EK);
+						// Canonicalize OrigA -> Min(W0e, W1e) and OrigB -> Max(W0e, W1e) to match WA/WB in MakeEdgeK!
+						if (EI.Count == 0)
+						{
+							EI.OrigA = (W0e <= W1e) ? O0e : O1e;
+							EI.OrigB = (W0e <= W1e) ? O1e : O0e;
+							EI.N0 = FN;
+						}
+						else if (EI.Count == 1) { EI.N1 = FN; }
+						++EI.Count;
+					}
+				}
+
+				const double NeckBandMinElev = BustBandLo - 6.0;
+				const double NeckBandMaxLat = FMath::Max(TorsoHalfLat * 1.05, 16.0);
+				auto CollectRimEdges = [&](bool bDoubleWallFoldFallback, TArray<TPair<int32, int32>>& OutWEdges, TMap<int32, int32>& OutWToOrig)
+				{
+					OutWEdges.Reset();
+					OutWToOrig.Reset();
+					for (const TPair<uint64, FEdgeInfo>& KV : EdgeMap)
+					{
+						const FEdgeInfo& EI = KV.Value;
+						const bool bMatch = bDoubleWallFoldFallback
+							? (EI.Count == 2 && !EI.N0.IsNearlyZero() && !EI.N1.IsNearlyZero() && FVector::DotProduct(EI.N0, EI.N1) <= -0.65)
+							: (EI.Count == 1);
+						if (!bMatch) continue;
+						if (bUseGarmMask && (GarmArmHeadVertMask[EI.OrigA] || GarmArmHeadVertMask[EI.OrigB])) continue;
+						const int32 WA = static_cast<int32>(KV.Key >> 32);
+						const int32 WB = static_cast<int32>(KV.Key & 0xFFFFFFFFu);
+						const FVector Mid = 0.5 * (WPts[WA] + WPts[WB]) - TorsoOrigin;
+						const double E = FVector::DotProduct(Mid, TorsoUp);
+						const double L = FMath::Abs(FVector::DotProduct(Mid, TorsoLeft));
+						if (E < NeckBandMinElev || L > NeckBandMaxLat) continue;
+						OutWEdges.Add(TPair<int32, int32>(WA, WB));
+						OutWToOrig.FindOrAdd(WA) = EI.OrigA;
+						OutWToOrig.FindOrAdd(WB) = EI.OrigB;
+					}
+				};
+				TArray<TPair<int32, int32>> CandWEdges;
+				TMap<int32, int32> WToOrig;
+				CollectRimEdges(false, CandWEdges, WToOrig);
+				if (CandWEdges.Num() < 4)
+				{
+					CollectRimEdges(true, CandWEdges, WToOrig);
+				}
+
+				// Trace connected 1D rim components and pick the highest medial neckline loop
+				TMap<int32, TArray<int32, TInlineAllocator<4>>> RimAdj;
+				for (const TPair<int32, int32>& E : CandWEdges)
+				{
+					RimAdj.FindOrAdd(E.Key).AddUnique(E.Value);
+					RimAdj.FindOrAdd(E.Value).AddUnique(E.Key);
+				}
+				TSet<int32> VisitedW;
+				TArray<int32> BestChainW;
+				double BestChainScore = -DBL_MAX;
+				for (const auto& KV : RimAdj)
+				{
+					if (VisitedW.Contains(KV.Key)) continue;
+					TArray<int32> CompW;
+					TArray<int32> Q;
+					Q.Add(KV.Key);
+					VisitedW.Add(KV.Key);
+					for (int32 qi = 0; qi < Q.Num(); ++qi)
+					{
+						const int32 Cur = Q[qi];
+						CompW.Add(Cur);
+						if (const auto* Nbs = RimAdj.Find(Cur))
+						{
+							for (int32 Nb : *Nbs)
+							{
+								if (!VisitedW.Contains(Nb)) { VisitedW.Add(Nb); Q.Add(Nb); }
+							}
+						}
+					}
+					if (CompW.Num() < 4) continue;
+					double MinL = DBL_MAX, MaxL = -DBL_MAX, SumElev = 0.0, MaxFwd = -DBL_MAX;
+					for (int32 w : CompW)
+					{
+						const FVector Rel = WPts[w] - TorsoOrigin;
+						const double L = FVector::DotProduct(Rel, TorsoLeft);
+						MinL = FMath::Min(MinL, L);
+						MaxL = FMath::Max(MaxL, L);
+						SumElev += FVector::DotProduct(Rel, TorsoUp);
+						MaxFwd = FMath::Max(MaxFwd, FVector::DotProduct(Rel, TorsoFwd));
+					}
+					const bool bSpansMid = (MinL <= 3.5 && MaxL >= -3.5);
+					const double MeanElev = SumElev / static_cast<double>(CompW.Num());
+					const double Score = (bSpansMid ? 10000.0 : -5000.0) + MeanElev * 20.0 + static_cast<double>(CompW.Num()) * 2.0 + MaxFwd;
+					if (Score > BestChainScore)
+					{
+						BestChainScore = Score;
+						BestChainW = MoveTemp(CompW);
+					}
+				}
+				if (BestChainW.Num() < 4)
+				{
+					 					SetupFailure = TEXT("OPEN_NECKLINE_NO_RIM_LOOP_FOUND");
+					return;
+				}
+
+				// Order BestChainW along connected rim edges so consecutive vertices form 1D border segments
+				TSet<int32> CompSet(BestChainW);
+				int32 StartW = BestChainW[0];
+				for (int32 w : BestChainW)
+				{
+					if (const auto* Nbs = RimAdj.Find(w); Nbs && Nbs->Num() == 1) { StartW = w; break; }
+				}
+				TArray<int32> OrderedW;
+				OrderedW.Reserve(BestChainW.Num());
+				TSet<int32> Walked;
+				int32 CurW = StartW;
+				while (CurW != INDEX_NONE && !Walked.Contains(CurW))
+				{
+					Walked.Add(CurW);
+					OrderedW.Add(CurW);
+					int32 NextW = INDEX_NONE;
+					if (const auto* Nbs = RimAdj.Find(CurW))
+					{
+						for (int32 Nb : *Nbs)
+						{
+							if (CompSet.Contains(Nb) && !Walked.Contains(Nb)) { NextW = Nb; break; }
+						}
+					}
+					CurW = NextW;
+				}
+				double RimTopElev = -DBL_MAX, RimHalfSpanLat = 4.0;
+				for (int32 w : OrderedW)
+				{
+					if (const int32* OrigPtr = WToOrig.Find(w); OrigPtr && GarmGeo.WorldPositions.IsValidIndex(*OrigPtr))
+					{
+						OrderedRimVerts.Add(*OrigPtr);
+						const FVector Rel = GarmGeo.WorldPositions[*OrigPtr] - TorsoOrigin;
+						RimTopElev = FMath::Max(RimTopElev, FVector::DotProduct(Rel, TorsoUp));
+						RimHalfSpanLat = FMath::Max(RimHalfSpanLat, FMath::Abs(FVector::DotProduct(Rel, TorsoLeft)));
+					}
+				}
+				if (OrderedRimVerts.Num() < 4)
+				{
+					 					SetupFailure = TEXT("OPEN_NECKLINE_NO_RIM_LOOP_FOUND");
+					return;
+				}
+
+				// Split 1D neckline rim into Shoulder Saddles (anchored) vs Free Anterior Neckline Rim (allowed to gape!)
+				TBitArray<> IsAnteriorRim(false, OrderedRimVerts.Num());
+				for (int32 ri = 0; ri < OrderedRimVerts.Num(); ++ri)
+				{
+					const int32 gv = OrderedRimVerts[ri];
+					const FVector Rel = GarmGeo.WorldPositions[gv] - TorsoOrigin;
+					const double E = FVector::DotProduct(Rel, TorsoUp);
+					const double L = FMath::Abs(FVector::DotProduct(Rel, TorsoLeft));
+					const double F = FVector::DotProduct(Rel, TorsoFwd);
+					if (E >= RimTopElev - 4.5 && L >= RimHalfSpanLat * 0.42)
+					{
+						ShoulderSaddleVerts.Add(gv);
+					}
+					if (F >= ChestMidFwd && L <= RimHalfSpanLat * 0.85)
+					{
+						AnteriorRimVerts.Add(gv);
+						IsAnteriorRim[ri] = true;
+					}
+				}
+				if (AnteriorRimVerts.IsEmpty())
+				{
+					// Fallback: all anterior-most half of ordered rim vertices
+					for (int32 ri = 0; ri < OrderedRimVerts.Num(); ++ri)
+					{
+						const int32 gv = OrderedRimVerts[ri];
+						if (FVector::DotProduct(GarmGeo.WorldPositions[gv] - TorsoOrigin, TorsoFwd) >= ChestMidFwd - 2.0)
+						{
+							AnteriorRimVerts.Add(gv);
+							IsAnteriorRim[ri] = true;
+						}
+					}
+				}
+				for (int32 ri = 0; ri < OrderedRimVerts.Num(); ++ri)
+				{
+					const int32 NextRi = (ri + 1) % OrderedRimVerts.Num();
+					if (NextRi == 0 && FVector::DistSquared(GarmGeo.WorldPositions[OrderedRimVerts[ri]], GarmGeo.WorldPositions[OrderedRimVerts[0]]) > 8.0 * 8.0)
+					{
+						continue;
+					}
+					if (IsAnteriorRim[ri] || IsAnteriorRim[NextRi])
+					{
+						AnteriorRimEdges.Add(TPair<int32, int32>(OrderedRimVerts[ri], OrderedRimVerts[NextRi]));
+					}
+				}
+
+				bHasBaseline = true;
+
+			} // end baseline neckline rim extraction
+
+			// Build exact torso-only body triangle spatial grid ONCE per checkpoint for exact nearest-surface
+			// distances (zero strided subsampling gap floor on MetaHumans!) AND 1D edge-vs-triangle pierce tests!
+			FActualGpuMeshReadbackData TorsoBodyGeo;
+			TorsoBodyGeo.WorldPositions = BodyGeo.WorldPositions;
+			TorsoBodyGeo.WorldNormals = BodyGeo.WorldNormals;
+			TorsoBodyGeo.Indices = BodyGeo.Indices;
+			TorsoBodyGeo.ValidSectionVertexMask.Init(true, BodyGeo.WorldPositions.Num());
+			for (int32 bv = 0; bv < BodyGeo.WorldPositions.Num(); ++bv)
+			{
+				const bool bValidSec = !BodyGeo.ValidSectionVertexMask.IsValidIndex(bv) || BodyGeo.ValidSectionVertexMask[bv];
+				const bool bNotArmHead = !(bUseBodyMask && BodyArmHeadVertMask[bv]);
+				TorsoBodyGeo.ValidSectionVertexMask[bv] = bValidSec && bNotArmHead;
+			}
+			FSurfaceTriangleGrid BodyGrid;
+			BodyGrid.Build(TorsoBodyGeo, TorsoOrigin, 3.5);
+			FIntVector BodyGridCellMin(INT32_MAX, INT32_MAX, INT32_MAX);
+			FIntVector BodyGridCellMax(INT32_MIN, INT32_MIN, INT32_MIN);
+			for (const auto& CellKV : BodyGrid.Cells)
+			{
+				BodyGridCellMin = BodyGridCellMin.ComponentMin(CellKV.Key);
+				BodyGridCellMax = BodyGridCellMax.ComponentMax(CellKV.Key);
+			}
+			auto QueryExactBodySurfaceDistCm = [&](const FVector& PtW) -> float
+			{
+				double BestD2 = DBL_MAX;
+				const FVector RelC = PtW - TorsoOrigin;
+				const FIntVector C(FMath::FloorToInt(RelC.X / BodyGrid.CellSizeCm), FMath::FloorToInt(RelC.Y / BodyGrid.CellSizeCm), FMath::FloorToInt(RelC.Z / BodyGrid.CellSizeCm));
+				// Expand shell-by-shell (Rad = 1..3), terminating early ONLY once BestD2 is provably within the searched
+				// shell radius (Rad * CellSizeCm) so a far corner hit in Rad=1 never skips a closer triangle in Rad=2!
+				for (int32 Rad = 1; Rad <= 3; ++Rad)
+				{
+					for (int32 dz = -Rad; dz <= Rad; ++dz)
+					{
+						for (int32 dy = -Rad; dy <= Rad; ++dy)
+						{
+							for (int32 dx = -Rad; dx <= Rad; ++dx)
+							{
+								if (Rad > 1 && FMath::Abs(dx) < Rad && FMath::Abs(dy) < Rad && FMath::Abs(dz) < Rad) continue;
+								if (const auto* Bucket = BodyGrid.Cells.Find(C + FIntVector(dx, dy, dz)))
+								{
+									for (int32 TIdx : *Bucket)
+									{
+										const FSurfaceTriangleGrid::FTri& T = BodyGrid.Tris[TIdx];
+										const FVector Closest = FMath::ClosestPointOnTriangleToPoint(PtW, T.P0, T.P1, T.P2);
+										BestD2 = FMath::Min(BestD2, FVector::DistSquared(PtW, Closest));
+									}
+								}
+							}
+						}
+					}
+					const double ShellMinDist = static_cast<double>(Rad) * BodyGrid.CellSizeCm;
+					if (BestD2 <= ShellMinDist * ShellMinDist)
+					{
+						break;
+					}
+				}
+				const double MaxGridBoundSq = FMath::Square(3.0 * BodyGrid.CellSizeCm);
+				if (BestD2 > MaxGridBoundSq)
+				{
+					for (int32 bi = 0; bi < UpperBodyPts.Num(); ++bi)
+					{
+						BestD2 = FMath::Min(BestD2, FVector::DistSquared(PtW, UpperBodyPts[bi]));
+					}
+				}
+				return (BestD2 < DBL_MAX * 0.5) ? static_cast<float>(FMath::Sqrt(BestD2)) : -1.0f;
+			};
+
+			if (bBaseline)
+			{
+				// Record exact per-vertex upright baseline anterior rim standoff from body surface
+				// (using paired per-vertex deltas eliminates cleavage-valley P75-P50 bias on frozen/pinned garments!)
+				BaseAnteriorRimStandoffsCm.SetNum(AnteriorRimVerts.Num());
+				for (int32 ai = 0; ai < AnteriorRimVerts.Num(); ++ai)
+				{
+					const int32 gv = AnteriorRimVerts[ai];
+					const float D = GarmGeo.WorldPositions.IsValidIndex(gv) ? QueryExactBodySurfaceDistCm(GarmGeo.WorldPositions[gv]) : 0.0f;
+					BaseAnteriorRimStandoffsCm[ai] = FMath::Max(0.0f, D);
+				}
+
+				VizUprightBody = UpperBodyPts;
+				VizUprightRim.Reserve(OrderedRimVerts.Num());
+				for (int32 gv : OrderedRimVerts)
+				{
+					if (GarmGeo.WorldPositions.IsValidIndex(gv)) VizUprightRim.Add(GarmGeo.WorldPositions[gv]);
+				}
+				PrevRimTorsoLocalPos.Init(FVector::ZeroVector, AnteriorRimVerts.Num());
+				PrevRimTorsoLocalValid.Init(false, AnteriorRimVerts.Num());
+				PrevRimGpuOffsetLocal.Init(FVector::ZeroVector, AnteriorRimVerts.Num());
+				PrevRimGpuOffsetValid.Init(false, AnteriorRimVerts.Num());
+
+				// Record upright rest-pose bend angle at every anterior neckline corner so authored square-neck,
+				// V-neck, or coarse quad-grid corners NEVER false-fire dynamic apex V-hook snag alerts!
+				const int32 NumInitEdges = AnteriorRimEdges.Num();
+				BaseRimCornerBendDeg.Init(0.0f, NumInitEdges);
+				for (int32 ei = 0; ei < NumInitEdges; ++ei)
+				{
+					const int32 NextEi = (ei + 1) % NumInitEdges;
+					if (NextEi == 0 && NumInitEdges < 3) continue;
+					const int32 VA = AnteriorRimEdges[ei].Key;
+					const int32 VB = AnteriorRimEdges[ei].Value;
+					const int32 VC = AnteriorRimEdges[NextEi].Value;
+					if (AnteriorRimEdges[NextEi].Key != VB || VA == VC) continue;
+					if (!GarmGeo.WorldPositions.IsValidIndex(VA) || !GarmGeo.WorldPositions.IsValidIndex(VB) || !GarmGeo.WorldPositions.IsValidIndex(VC)) continue;
+					const FVector D0 = (GarmGeo.WorldPositions[VB] - GarmGeo.WorldPositions[VA]).GetSafeNormal();
+					const FVector D1 = (GarmGeo.WorldPositions[VC] - GarmGeo.WorldPositions[VB]).GetSafeNormal();
+					if (!D0.IsNearlyZero() && !D1.IsNearlyZero())
+					{
+						BaseRimCornerBendDeg[ei] = ExtremePoseInternal::AngleDegBetween(D0, D1);
+					}
+				}
+			}
+
+			// Compute checkpoint metrics
+			FNecklineCheckpointSample Samp;
+			Samp.TimeSec = TargetT;
+			// Measure BOTH full pelvis->neck torso pitch AND upper-chest (spine_04/spine_03 -> neck_01) pitch
+			// so curved-spine kitchen-sink / dishwashing forward leans register true upper-chest gravity pitch!
+			FVector EffectiveChestUp = TorsoUp;
+			float EffectivePitchDeg = ExtremePoseInternal::AngleDegBetween(TorsoUp, FVector::UpVector);
+			if (USkeletalMeshComponent* BSkel = WeakBodySkel.Get(); IsValid(BSkel) &&
+				Bones.SpineMid != INDEX_NONE && Bones.Neck != INDEX_NONE &&
+				Bones.SpineMid < BSkel->GetNumComponentSpaceTransforms() && Bones.Neck < BSkel->GetNumComponentSpaceTransforms())
+			{
+				const FTransform CompXf = BSkel->GetComponentTransform();
+				const FVector PSpine = BSkel->GetBoneTransform(Bones.SpineMid, CompXf).GetLocation();
+				const FVector PNeck = BSkel->GetBoneTransform(Bones.Neck, CompXf).GetLocation();
+				const FVector UpperVec = PNeck - PSpine;
+				if (UpperVec.SizeSquared() >= 25.0)
+				{
+					const FVector UpperDir = UpperVec.GetSafeNormal();
+					const float UpperPitchDeg = ExtremePoseInternal::AngleDegBetween(UpperDir, FVector::UpVector);
+					if (UpperPitchDeg > EffectivePitchDeg)
+					{
+						EffectivePitchDeg = UpperPitchDeg;
+						EffectiveChestUp = UpperDir;
+					}
+				}
+			}
+			// Derive upper-chest anterior normal perpendicular to EffectiveChestUp & TorsoLeft for forward-facing check
+			const FVector EffectiveChestFwd = FVector::CrossProduct(TorsoLeft, EffectiveChestUp).GetSafeNormal();
+			const FVector CheckFwd = (!EffectiveChestFwd.IsNearlyZero() && FVector::DotProduct(EffectiveChestFwd, TorsoFwd) > 0.0)
+				? EffectiveChestFwd
+				: (!EffectiveChestFwd.IsNearlyZero() ? -EffectiveChestFwd : TorsoFwd);
+			Samp.TorsoPitchFromUpDeg = EffectivePitchDeg;
+			Samp.bTorsoFacingDown = (FVector::DotProduct(CheckFwd, -FVector::UpVector) > 0.25);
+			{
+				// Torso axial twist relative to upright baseline LeftAxis projected onto horizontal plane
+				const FVector BaseLH = FVector(BaselineLeftAxis.X, BaselineLeftAxis.Y, 0.0).GetSafeNormal();
+				const FVector CurLH = FVector(TorsoLeft.X, TorsoLeft.Y, 0.0).GetSafeNormal();
+				Samp.TorsoAxialTwistDeg = (!BaseLH.IsNearlyZero() && !CurLH.IsNearlyZero())
+					? ExtremePoseInternal::AngleDegBetween(BaseLH, CurLH)
+					: 0.0f;
+			}
+
+			// 1. Shoulder-saddle P90 clearance (mm) using exact body triangle distance
+			if (ShoulderSaddleVerts.Num() > 0 && BodyGrid.Tris.Num() > 0)
+			{
+				TArray<float> ShDistsMm;
+				ShDistsMm.Reserve(ShoulderSaddleVerts.Num());
+				float WorstShDistMm = -1.0f;
+				int32 WorstShVert = INDEX_NONE;
+				for (int32 gv : ShoulderSaddleVerts)
+				{
+					if (!GarmGeo.WorldPositions.IsValidIndex(gv)) continue;
+					const float DistCm = QueryExactBodySurfaceDistCm(GarmGeo.WorldPositions[gv]);
+					if (DistCm >= 0.0f)
+					{
+						const float DistMm = DistCm * 10.0f;
+						ShDistsMm.Add(DistMm);
+						if (DistMm > WorstShDistMm) { WorstShDistMm = DistMm; WorstShVert = gv; }
+					}
+				}
+				if (ShDistsMm.Num() > 0)
+				{
+					ShDistsMm.Sort();
+					Samp.ShoulderSaddleGapP90Mm = ShDistsMm[FMath::Clamp(FMath::FloorToInt(0.90f * (ShDistsMm.Num() - 1)), 0, ShDistsMm.Num() - 1)];
+					if (Config.MaxAllowedShoulderSaddleGapMm > 0.0f && Samp.ShoulderSaddleGapP90Mm > Config.MaxAllowedShoulderSaddleGapMm)
+					{
+						FOpticsVertexOffender Off;
+						Off.VertexIndex = WorstShVert;
+						Off.FrameIndex = cp;
+						Off.IssueType = TEXT("SUPPORT_HOVER");
+						if (GarmGeo.WorldPositions.IsValidIndex(WorstShVert)) Off.LocationCm = GarmGeo.WorldPositions[WorstShVert];
+						Off.SeverityMm = Samp.ShoulderSaddleGapP90Mm;
+						Off.SecondaryMetricMm = Config.MaxAllowedShoulderSaddleGapMm;
+						Off.Detail = FString::Printf(TEXT("cp=%d(t=%.2fs) ShoulderSaddleGapP90=%.1fmm > %.1fmm"), cp, TargetT, Samp.ShoulderSaddleGapP90Mm, Config.MaxAllowedShoulderSaddleGapMm);
+						PushBoundedOpticsOffender(AllOffenders, MoveTemp(Off), 24);
+					}
+				}
+			}
+
+			// 2. Free anterior neckline gape (mm via paired per-vertex deltas), strictly CPU-to-CPU fine-substep snap (mm)
+			//    + separate checkpoint-to-checkpoint GPU deformer offset delta (prevents smooth steady-state GPU deformers
+			//    from creating fake CPU-vs-GPU teleport snaps while still catching true GPU deformer teleport snaps!),
+			//    and signed Rim-to-Apex margins (mm).
+			{
+				FActualGpuMeshReadbackData CpuSnapGarm;
+				const bool bNeedCpuCopy = GarmGeo.bReadFromGpuVram && WeakGarmSkinned.IsValid() &&
+					ExtractActualWorldGeometryForPrimitive(WeakGarmSkinned.Get(), CpuSnapGarm) &&
+					CpuSnapGarm.WorldPositions.Num() == GarmGeo.WorldPositions.Num();
+				const FActualGpuMeshReadbackData& SnapSource = bNeedCpuCopy ? CpuSnapGarm : GarmGeo;
+				SampleRimMotion(SnapSource, CurFrame);
+
+				// Track checkpoint-to-checkpoint change in (GPU - CPU) deformer offset so true GPU deformer snaps are caught
+				// without ever penalizing a smooth steady-state GPU contact offset!
+				if (bNeedCpuCopy)
+				{
+					for (int32 ai = 0; ai < AnteriorRimVerts.Num(); ++ai)
+					{
+						const int32 gv = AnteriorRimVerts[ai];
+						if (!GarmGeo.WorldPositions.IsValidIndex(gv) || !CpuSnapGarm.WorldPositions.IsValidIndex(gv)) continue;
+						const FVector DeltaW = GarmGeo.WorldPositions[gv] - CpuSnapGarm.WorldPositions[gv];
+						const FVector GpuOffLocal(
+							FVector::DotProduct(DeltaW, TorsoLeft),
+							FVector::DotProduct(DeltaW, TorsoFwd),
+							FVector::DotProduct(DeltaW, TorsoUp));
+						if (!bBaseline && PrevRimGpuOffsetValid.IsValidIndex(ai) && PrevRimGpuOffsetValid[ai])
+						{
+							const float GpuDeltaSnapMm = static_cast<float>(FVector::Distance(GpuOffLocal, PrevRimGpuOffsetLocal[ai]) * 10.0);
+							if (GpuDeltaSnapMm > IntervalMaxRimSnapMm)
+							{
+								IntervalMaxRimSnapMm = GpuDeltaSnapMm;
+								IntervalWorstSnapVert = gv;
+							}
+						}
+						if (PrevRimGpuOffsetLocal.IsValidIndex(ai))
+						{
+							PrevRimGpuOffsetLocal[ai] = GpuOffLocal;
+							PrevRimGpuOffsetValid[ai] = true;
+						}
+					}
+				}
+			}
+			Samp.RimSingleStepSnapMm = (!bBaseline) ? IntervalMaxRimSnapMm : 0.0f;
+			if (!bBaseline && Config.MaxAllowedRimSingleStepSnapMm > 0.0f && Samp.RimSingleStepSnapMm > Config.MaxAllowedRimSingleStepSnapMm && AnteriorRimVerts.Num() > 0)
+			{
+				const int32 SnapVert = GarmGeo.WorldPositions.IsValidIndex(IntervalWorstSnapVert) ? IntervalWorstSnapVert : AnteriorRimVerts[0];
+				FOpticsVertexOffender Off;
+				Off.VertexIndex = SnapVert;
+				Off.FrameIndex = cp;
+				Off.IssueType = TEXT("NECKLINE_RIM_SNAP");
+				if (GarmGeo.WorldPositions.IsValidIndex(SnapVert)) Off.LocationCm = GarmGeo.WorldPositions[SnapVert];
+				Off.SeverityMm = Samp.RimSingleStepSnapMm;
+				Off.SecondaryMetricMm = Config.MaxAllowedRimSingleStepSnapMm;
+				Off.Detail = FString::Printf(TEXT("cp=%d(t=%.2fs) Neckline rim peak ~30Hz single-step jump=%.1fmm (> %.1fmm)"), cp, TargetT, Samp.RimSingleStepSnapMm, Config.MaxAllowedRimSingleStepSnapMm);
+				PushBoundedOpticsOffender(AllOffenders, MoveTemp(Off), 24);
+			}
+
+			TArray<float> AntGapeDeltasMm;
+			AntGapeDeltasMm.Reserve(AnteriorRimVerts.Num());
+			const FVector LeftApexLocal(
+				FVector::DotProduct(LeftApexW - TorsoOrigin, TorsoLeft),
+				FVector::DotProduct(LeftApexW - TorsoOrigin, TorsoFwd),
+				FVector::DotProduct(LeftApexW - TorsoOrigin, TorsoUp));
+			const FVector RightApexLocal(
+				FVector::DotProduct(RightApexW - TorsoOrigin, TorsoLeft),
+				FVector::DotProduct(RightApexW - TorsoOrigin, TorsoFwd),
+				FVector::DotProduct(RightApexW - TorsoOrigin, TorsoUp));
+
+			double BestLeftMarginMm = 25.0;
+			double BestRightMarginMm = 25.0;
+			double BestLeftLatDistCm = DBL_MAX;
+			double BestRightLatDistCm = DBL_MAX;
+			bool bGotLeftMargin = false, bGotRightMargin = false;
+			for (int32 ai = 0; ai < AnteriorRimVerts.Num(); ++ai)
+			{
+				const int32 gv = AnteriorRimVerts[ai];
+				if (!GarmGeo.WorldPositions.IsValidIndex(gv)) continue;
+				const FVector& GP = GarmGeo.WorldPositions[gv];
+				const FVector Rel = GP - TorsoOrigin;
+				const FVector LocalP(FVector::DotProduct(Rel, TorsoLeft), FVector::DotProduct(Rel, TorsoFwd), FVector::DotProduct(Rel, TorsoUp));
+
+				// Paired per-vertex anterior standoff delta vs upright baseline (mm; zero cleavage-valley quantile bias!)
+				const float CurDistCm = QueryExactBodySurfaceDistCm(GP);
+				if (CurDistCm >= 0.0f && BaseAnteriorRimStandoffsCm.IsValidIndex(ai))
+				{
+					AntGapeDeltasMm.Add(FMath::Max(0.0f, (CurDistCm - BaseAnteriorRimStandoffsCm[ai]) * 10.0f));
+				}
+
+				// Signed Rim-to-Apex margin (mm): positive when rim sits superior/medial covering the apex; negative when slipped laterally/inferiorly past apex!
+				if (LocalP.X >= 0.0)
+				{
+					const double LatDistCm = FMath::Abs(LocalP.X - LeftApexLocal.X);
+					if (LatDistCm <= 10.0 && (!bGotLeftMargin || LatDistCm < BestLeftLatDistCm))
+					{
+						// Project rim offset relative to apex along the superior-medial cover vector (+Up + inward -Lat)
+						BestLeftMarginMm = ((LocalP.Z - LeftApexLocal.Z) * 0.85 + (LeftApexLocal.X - LocalP.X) * 0.35) * 10.0;
+						BestLeftLatDistCm = LatDistCm;
+						bGotLeftMargin = true;
+					}
+				}
+				if (LocalP.X <= 0.0)
+				{
+					const double LatDistCm = FMath::Abs(LocalP.X - RightApexLocal.X);
+					if (LatDistCm <= 10.0 && (!bGotRightMargin || LatDistCm < BestRightLatDistCm))
+					{
+						BestRightMarginMm = ((LocalP.Z - RightApexLocal.Z) * 0.85 + (LocalP.X - RightApexLocal.X) * 0.35) * 10.0;
+						BestRightLatDistCm = LatDistCm;
+						bGotRightMargin = true;
+					}
+				}
+			}
+			if (AntGapeDeltasMm.Num() > 0)
+			{
+				AntGapeDeltasMm.Sort();
+				Samp.AnteriorNecklineGapeMm = AntGapeDeltasMm[FMath::Clamp(FMath::FloorToInt(0.75f * (AntGapeDeltasMm.Num() - 1)), 0, AntGapeDeltasMm.Num() - 1)];
+			}
+			Samp.LeftRimToApexMarginMm = bGotLeftMargin ? static_cast<float>(BestLeftMarginMm) : 25.0f;
+			Samp.RightRimToApexMarginMm = bGotRightMargin ? static_cast<float>(BestRightMarginMm) : 25.0f;
+			Samp.bAnySideGrazingApex = (FMath::Abs(Samp.LeftRimToApexMarginMm) <= 12.0f || FMath::Abs(Samp.RightRimToApexMarginMm) <= 12.0f);
+			Samp.bAnySideSlippedPastApex = (Samp.LeftRimToApexMarginMm < -12.0f || Samp.RightRimToApexMarginMm < -12.0f);
+
+			// 3. 1D anterior neckline rim V-hook snag kink angle (deg) within 8 cm of either live breast apex
+			//    (includes closed-loop wrap-around (Last -> 0) so a kink at vertex 0 is never missed!)
+			const int32 NumAntEdges = AnteriorRimEdges.Num();
+			for (int32 ei = 0; ei < NumAntEdges; ++ei)
+			{
+				const int32 NextEi = (ei + 1) % NumAntEdges;
+				if (NextEi == 0 && NumAntEdges < 3) continue;
+				const int32 VA = AnteriorRimEdges[ei].Key;
+				const int32 VB = AnteriorRimEdges[ei].Value;
+				const int32 VC = AnteriorRimEdges[NextEi].Value;
+				if (AnteriorRimEdges[NextEi].Key != VB || VA == VC) continue;
+				if (!GarmGeo.WorldPositions.IsValidIndex(VA) || !GarmGeo.WorldPositions.IsValidIndex(VB) || !GarmGeo.WorldPositions.IsValidIndex(VC)) continue;
+				const FVector& PA = GarmGeo.WorldPositions[VA];
+				const FVector& PB = GarmGeo.WorldPositions[VB];
+				const FVector& PC = GarmGeo.WorldPositions[VC];
+				const bool bNearApex = (FVector::DistSquared(PB, LeftApexW) <= 8.0 * 8.0) || (FVector::DistSquared(PB, RightApexW) <= 8.0 * 8.0);
+				if (!bNearApex) continue;
+				const FVector D0 = (PB - PA).GetSafeNormal();
+				const FVector D1 = (PC - PB).GetSafeNormal();
+				if (D0.IsNearlyZero() || D1.IsNearlyZero()) continue;
+				const float RawKinkDeg = ExtremePoseInternal::AngleDegBetween(D0, D1);
+				// Subtract authored rest-pose neckline bend angle so square-neck/V-neck corners never false-fire!
+				const float BaseBendDeg = BaseRimCornerBendDeg.IsValidIndex(ei) ? BaseRimCornerBendDeg[ei] : 0.0f;
+				const float KinkDeg = FMath::Max(0.0f, RawKinkDeg - BaseBendDeg);
+				if (KinkDeg > Samp.RimApexSnagKinkDeg)
+				{
+					Samp.RimApexSnagKinkDeg = KinkDeg;
+					if (Config.MaxAllowedRimSnagKinkDeg > 0.0f && KinkDeg > Config.MaxAllowedRimSnagKinkDeg)
+					{
+						FOpticsVertexOffender Off;
+						Off.VertexIndex = VB;
+						Off.FrameIndex = cp;
+						Off.IssueType = TEXT("NECKLINE_RIM_VHOOK_SNAG");
+						Off.LocationCm = PB;
+						Off.SeverityMm = KinkDeg;
+						Off.SecondaryMetricMm = Config.MaxAllowedRimSnagKinkDeg;
+						Off.Detail = FString::Printf(TEXT("cp=%d(t=%.2fs) Neckline rim V-hook kink=%.1fdeg > %.1fdeg near breast apex"), cp, TargetT, KinkDeg, Config.MaxAllowedRimSnagKinkDeg);
+						PushBoundedOpticsOffender(AllOffenders, MoveTemp(Off), 24);
+					}
+				}
+			}
+
+			// 4. Exact 1D neckline border edge-segment vs live body breast/chest triangle pierce test
+			//    Queries the segment AABB clamped to BodyGrid's populated cell bounds [BodyGridCellMin, BodyGridCellMax]
+			//    so long chords > 7 cm never miss AND exploded cloth vertices can never freeze the editor!
+			if (AnteriorRimEdges.Num() > 0 && BodyGrid.Tris.Num() > 0 && BodyGridCellMin.X <= BodyGridCellMax.X)
+			{
+				for (const TPair<int32, int32>& Edge : AnteriorRimEdges)
+				{
+					if (!GarmGeo.WorldPositions.IsValidIndex(Edge.Key) || !GarmGeo.WorldPositions.IsValidIndex(Edge.Value)) continue;
+					const FVector& PA = GarmGeo.WorldPositions[Edge.Key];
+					const FVector& PB = GarmGeo.WorldPositions[Edge.Value];
+					if (PA.ContainsNaN() || PB.ContainsNaN() || PA.GetAbsMax() > 1.0e5 || PB.GetAbsMax() > 1.0e5) continue;
+					const FVector Mid = 0.5 * (PA + PB);
+					// Only audit anterior chest/breast zone (exclude high back-neck collar/shoulder tangency)
+					if (FVector::DotProduct(Mid - TorsoOrigin, TorsoFwd) < ChestMidFwd) continue;
+					const FVector RelMin = PA.ComponentMin(PB) - TorsoOrigin;
+					const FVector RelMax = PA.ComponentMax(PB) - TorsoOrigin;
+					const FIntVector RawMin(
+						FMath::FloorToInt(RelMin.X / BodyGrid.CellSizeCm) - 1,
+						FMath::FloorToInt(RelMin.Y / BodyGrid.CellSizeCm) - 1,
+						FMath::FloorToInt(RelMin.Z / BodyGrid.CellSizeCm) - 1);
+					const FIntVector RawMax(
+						FMath::FloorToInt(RelMax.X / BodyGrid.CellSizeCm) + 1,
+						FMath::FloorToInt(RelMax.Y / BodyGrid.CellSizeCm) + 1,
+						FMath::FloorToInt(RelMax.Z / BodyGrid.CellSizeCm) + 1);
+					const FIntVector CMin = RawMin.ComponentMax(BodyGridCellMin);
+					const FIntVector CMax = RawMax.ComponentMin(BodyGridCellMax);
+					if (CMin.X > CMax.X || CMin.Y > CMax.Y || CMin.Z > CMax.Z) continue;
+					bool bEdgePierced = false;
+					float EdgePenMm = 0.0f;
+					TSet<int32> SeenTris;
+					for (int32 cz = CMin.Z; cz <= CMax.Z && !bEdgePierced; ++cz)
+					{
+						for (int32 cy = CMin.Y; cy <= CMax.Y && !bEdgePierced; ++cy)
+						{
+							for (int32 cx = CMin.X; cx <= CMax.X && !bEdgePierced; ++cx)
+							{
+								if (const auto* Bucket = BodyGrid.Cells.Find(FIntVector(cx, cy, cz)))
+								{
+									for (int32 TIdx : *Bucket)
+									{
+										bool bAlready = false;
+										SeenTris.Add(TIdx, &bAlready);
+										if (bAlready) continue;
+										const FSurfaceTriangleGrid::FTri& BT = BodyGrid.Tris[TIdx];
+										if (FVector::DotProduct(BT.OutN, TorsoFwd) < 0.20) continue; // Anterior chest/breast triangles
+										double HitT = 0.0;
+										FVector HitP = FVector::ZeroVector;
+										if (SegmentHitsTriangleStrict(PA, PB, BT.P0, BT.P1, BT.P2, HitT, HitP))
+										{
+											// Signed penetration depth of the deeper endpoint behind the hit triangle's outward normal
+											const double DepA = -FVector::DotProduct(PA - HitP, BT.OutN);
+											const double DepB = -FVector::DotProduct(PB - HitP, BT.OutN);
+											const float PenMm = static_cast<float>(FMath::Max(DepA, DepB) * 10.0);
+											if (PenMm >= 2.0f)
+											{
+												bEdgePierced = true;
+												EdgePenMm = PenMm;
+												break;
+											}
+										}
+									}
+								}
+							}
+						}
+					}
+					if (bEdgePierced)
+					{
+						++Samp.RimEdgeBreastPierceCount;
+						Samp.WorstRimEdgePierceDepthMm = FMath::Max(Samp.WorstRimEdgePierceDepthMm, EdgePenMm);
+						FOpticsVertexOffender Off;
+						Off.VertexIndex = Edge.Key;
+						Off.FrameIndex = cp;
+						Off.IssueType = TEXT("NECKLINE_RIM_EDGE_PIERCE");
+						Off.LocationCm = Mid;
+						Off.SeverityMm = EdgePenMm;
+						Off.Detail = FString::Printf(TEXT("cp=%d(t=%.2fs) Neckline border edge [%d-%d] pierces body breast triangle (depth=%.1fmm)"), cp, TargetT, Edge.Key, Edge.Value, EdgePenMm);
+						PushBoundedOpticsOffender(AllOffenders, MoveTemp(Off), 24);
+					}
+				}
+			}
+
+			if (Samp.TorsoPitchFromUpDeg > VizBestLeanPitch)
+			{
+				VizBestLeanPitch = Samp.TorsoPitchFromUpDeg;
+				VizLeanBody = UpperBodyPts;
+				VizLeanRim.Reset();
+				VizLeanRim.Reserve(OrderedRimVerts.Num());
+				for (int32 gv : OrderedRimVerts)
+				{
+					if (GarmGeo.WorldPositions.IsValidIndex(gv)) VizLeanRim.Add(GarmGeo.WorldPositions[gv]);
+				}
+				VizLeanLeftApex = LeftApexW;
+				VizLeanRightApex = RightApexW;
+			}
+
+			Checkpoints.Add(Samp);
+			IntervalMaxRimSnapMm = 0.0f;
+			IntervalWorstSnapVert = INDEX_NONE;
+		}
+
+		FNecklineCheckResult FNecklineTracker::Finish(TArray<FOpticsVertexOffender>& InOutOffenders, const FString& StripPngPath, int32 StripResolution)
+		{
+			FNecklineCheckResult Result;
+			if (!SetupFailure.IsEmpty())
+			{
+				Result.FailureCodes.Add(SetupFailure);
+				return Result;
+			}
+			if (!bHasBaseline)
+			{
+				Result.FailureCodes.Add(TEXT("EXTREME_POSE_UNREADABLE_GEOMETRY"));
+				return Result;
+			}
+			Result = EvaluateNecklineFromCheckpoints(Checkpoints, Config);
+			Result.DetectedNecklineRimVertexCount = OrderedRimVerts.Num();
+			Result.AnteriorRimVertexCount = AnteriorRimVerts.Num();
+			Result.ShoulderSaddleVertexCount = ShoulderSaddleVerts.Num();
+			if (Result.bReachedForwardLeanPhase && Config.MinExpectedAnteriorGapeMm > 0.0f &&
+				Result.PeakAnteriorNecklineGapeMm < Config.MinExpectedAnteriorGapeMm && VizLeanRim.Num() > 0)
+			{
+				FVector FrontMost = VizLeanRim[0];
+				for (const FVector& P : VizLeanRim)
+				{
+					if (FVector::DotProduct(P - FrontMost, VizFwdAxis) > 0.0) FrontMost = P;
+				}
+				FOpticsVertexOffender Off;
+				Off.IssueType = TEXT("CLOTH_NOT_MOVING");
+				Off.LocationCm = FrontMost;
+				Off.SeverityMm = Config.MinExpectedAnteriorGapeMm - Result.PeakAnteriorNecklineGapeMm;
+				Off.Detail = FString::Printf(TEXT("front rim hangs only %.1fmm away from the chest while leaning %.1fdeg (expected at least %.1fmm)"),
+					Result.PeakAnteriorNecklineGapeMm, VizBestLeanPitch, Config.MinExpectedAnteriorGapeMm);
+				PushBoundedOpticsOffender(AllOffenders, MoveTemp(Off), 24);
+			}
+			for (FOpticsVertexOffender& Off : AllOffenders)
+			{
+				Off.BoneName = FindNearestBoneName(WeakBodySkinned.Get(), Off.LocationCm);
+				Off.RegionName = Off.BoneName;
+				PushBoundedOpticsOffender(InOutOffenders, MoveTemp(Off), 32);
+			}
+			AllOffenders.Reset();
+
+			if (!StripPngPath.IsEmpty() && VizUprightBody.Num() > 0 && ComposeNecklineStripPng(
+				StripPngPath,
+				StripResolution,
+				Result,
+				VizUprightBody,
+				VizUprightRim,
+				VizLeanBody.Num() > 0 ? VizLeanBody : VizUprightBody,
+				VizLeanRim.Num() > 0 ? VizLeanRim : VizUprightRim,
+				VizLeanLeftApex,
+				VizLeanRightApex,
+				VizFwdAxis,
+				VizLeftAxis,
+				VizUpAxis))
+			{
+				Result.DiagnosticStripPngPath = FPaths::ConvertRelativePathToFull(StripPngPath);
+			}
+			return Result;
+		}
 	}
 
 	FExtremePoseOpticsReport RunExtremePoseClothAndFloorOptics(
@@ -1579,6 +2867,9 @@ namespace ADO_NS
 		float BaselinePelvisH = 90.0f;
 		float BaselineHemAboveFloor = 10.0f;
 		float BaselineAnteriorChestStandoffCm = 2.0f;
+		float TentCheckPitchDeg = 0.0f;
+		int32 TentCheckCheckpoint = INDEX_NONE;
+		FVector TentCheckPos = FVector::ZeroVector;
 		float BaselinePelvisFoldStandoffCm = 2.0f;
 		float BaselinePosteriorPelvisStandoffCm = 2.0f;
 		float BaselineRearHemToKneeDistCm = 0.0f;
@@ -1643,6 +2934,12 @@ namespace ADO_NS
 			}
 		};
 
+		TUniquePtr<NecklineInternal::FNecklineTracker> Neckline;
+		if (Config.Neckline.bEnabled)
+		{
+			Neckline = MakeUnique<NecklineInternal::FNecklineTracker>(Config.Neckline, BodySkinned, BodySkel, GarmentSkinned, Config.ActiveLOD, Bones);
+		}
+
 		const int32 SnapSampleStride = FMath::Max(1, FMath::RoundToInt32(SafeHz / 30.0f));
 		for (int32 cp = 0; cp < NumCheckpoints; ++cp)
 		{
@@ -1663,7 +2960,7 @@ namespace ADO_NS
 					StepSubstep(FMath::Lerp(PrevT, TargetT, static_cast<float>(s) / static_cast<float>(Steps)), StepDt);
 					// Sample intermediate substeps at ~30 Hz so single-frame cloth snags during stand-up are measured
 					// at substep granularity rather than across coarse checkpoint gaps!
-					if (s < Steps && (s % SnapSampleStride == 0) && HemVertIndices.Num() > 0 && WeakGarmSkinned.IsValid())
+					if (s < Steps && (s % SnapSampleStride == 0) && (HemVertIndices.Num() > 0 || Neckline) && WeakGarmSkinned.IsValid())
 					{
 						FActualGpuMeshReadbackData MidGarm;
 						if (ExtractActualWorldGeometryForPrimitive(WeakGarmSkinned.Get(), MidGarm))
@@ -1671,6 +2968,7 @@ namespace ADO_NS
 							FVector MidPelvis = FVector::ZeroVector;
 							const bool bMidP = GetBoneWorldSafe(Bones.Pelvis, MidPelvis);
 							SampleFineHemSnap(MidGarm, MidPelvis, bMidP, IntervalMaxHemSnapMm);
+							if (Neckline) Neckline->SampleSubstep(MidGarm);
 						}
 					}
 				}
@@ -2003,6 +3301,12 @@ namespace ADO_NS
 					else if (TorsoPitchDeg >= 30.0f && Samp.bTorsoFacingDown)
 					{
 						Samp.BodiceGravityTentDropMm = FMath::Max(0.0f, (CurStandCm - BaselineAnteriorChestStandoffCm) * 10.0f);
+						if (TorsoPitchDeg > TentCheckPitchDeg)
+						{
+							TentCheckPitchDeg = TorsoPitchDeg;
+							TentCheckCheckpoint = cp;
+							TentCheckPos = TorsoMidW + TorsoFwd * ExtremePoseInternal::PercentileSorted(GarmAntFwds, 0.90f);
+						}
 					}
 				}
 				if (BodyPelvFwds.Num() >= 4 && GarmPelvFwds.Num() >= 4)
@@ -2221,7 +3525,7 @@ namespace ADO_NS
 				}
 			}
 
-			// Seat/Thigh & Knee/Shin poke-through audit at active pose checkpoints (strictly excluding arms/hands/head;
+			// Skin showing through the cloth at active pose checkpoints (strictly excluding arms/hands/head;
 			// bare feet ignore open bottom-hem border & floor-pooled skirt triangles while interior foot pokes still fail!)
 			if (cp > 0 && (TorsoPitchDeg >= 30.0f || MaxHipFlex >= 55.0f || MaxKneeFlex >= 75.0f))
 			{
@@ -2232,7 +3536,7 @@ namespace ADO_NS
 					3.5,
 					(HemThreeHopNeighborVerts.Num() == GarmGeo.WorldPositions.Num()) ? &HemThreeHopNeighborVerts : nullptr,
 					FloorZ + 6.0);
-				const double PelvisToKneeMidZ = (bGotPelvis && bGotKneeL) ? 0.5 * (PelvisW.Z + KneeLW.Z) : (FloorZ + 55.0);
+				FVector DeepestPokePos = FVector::ZeroVector;
 				for (int32 bv = 0; bv < BodyGeo.WorldPositions.Num(); ++bv)
 				{
 					if (BodyGeo.ValidSectionVertexMask.IsValidIndex(bv) && !BodyGeo.ValidSectionVertexMask[bv]) continue;
@@ -2242,7 +3546,7 @@ namespace ADO_NS
 					const FVector& BP = BodyGeo.WorldPositions[bv];
 					const FVector BN = BodyGeo.WorldNormals[bv].GetSafeNormal();
 					if (BP.ContainsNaN() || BN.IsNearlyZero()) continue;
-					// Audit pelvis/glute/thigh/knee/shin range strictly above hem opening
+					// Skip skin resting on the floor and anything far from the body centre
 					if (BP.Z < FloorZ + 4.0) continue;
 					if (bGotPelvis && FVector::DistSquared(BP, PelvisW) > 95.0 * 95.0) continue;
 					// Skip vertices directly on the open hem boundary (3.0 cm)
@@ -2261,37 +3565,29 @@ namespace ADO_NS
 					float PenMm = 0.0f;
 					if (GarmGrid.IsSkinThroughCloth(BP, BN, PenMm, /*bIgnoreHemOrFloorTris=*/bIsFootVert))
 					{
-						const bool bNearKneeBone = (bGotKneeL && FVector::DistSquared(BP, KneeLW) <= 22.0 * 22.0) ||
-							(bGotKneeR && FVector::DistSquared(BP, KneeRW) <= 22.0 * 22.0);
-						const double TorsoLenCm = (bGotPelvis && bGotNeck) ? FVector::Distance(PelvisW, NeckW) : 50.0;
-						const double AlongTorsoCm = bGotPelvis ? FVector::DotProduct(BP - PelvisW, TorsoAxis) : 0.0;
-						// Evaluate UpperTorsoOrAxilla BEFORE the PelvisToKneeMidZ fallback so low-bow / child's-pose
-						// chest & axilla pokes below PelvisToKneeMidZ are never misclassified as KneeOrShin!
-						const bool bIsUpperTorsoOrAxilla = !bNearKneeBone && bGotPelvis && bGotNeck && (AlongTorsoCm > TorsoLenCm * 0.38);
-						const bool bIsKneeOrShin = bNearKneeBone || (!bIsUpperTorsoOrAxilla && (BP.Z < PelvisToKneeMidZ));
-
-						if (bIsKneeOrShin) ++Samp.KneeOrShinPokeVertCount;
-						else if (bIsUpperTorsoOrAxilla) ++Samp.UpperTorsoOrAxillaPokeVertCount;
-						else ++Samp.SeatOrThighPokeVertCount;
+						++Samp.BodyPokeVertCount;
+						if (PenMm > Samp.DeepestPokeMm)
+						{
+							Samp.DeepestPokeMm = PenMm;
+							DeepestPokePos = BP;
+						}
 
 						FOpticsVertexOffender Off;
 						Off.VertexIndex = bv;
 						Off.FrameIndex = cp;
-						Off.IssueType = bIsKneeOrShin
-							? TEXT("KNEE_SHIN_POKE")
-							: (bIsUpperTorsoOrAxilla ? TEXT("UPPER_TORSO_AXILLA_POKE") : TEXT("SEAT_THIGH_POKE"));
-						Off.RegionName = bIsKneeOrShin
-							? TEXT("KneeOrShin")
-							: (bIsUpperTorsoOrAxilla ? TEXT("UpperTorsoOrAxilla") : TEXT("SeatOrThigh"));
+						Off.IssueType = TEXT("CLOTH_INSIDE_BODY");
 						Off.LocationCm = BP;
 						Off.SeverityMm = PenMm;
 						Off.Detail = FString::Printf(TEXT("cp=%d(t=%.2fs) %s v=%d Pen=%.1fmm World=(%.1f,%.1f,%.1f)"), cp, TargetT, *Off.IssueType, bv, PenMm, BP.X, BP.Y, BP.Z);
 						PushBoundedOpticsOffender(AllOffenders, MoveTemp(Off), 32);
 					}
 				}
+				if (Samp.BodyPokeVertCount > 0) Samp.DeepestPokeNearestBone = FindNearestBoneName(WeakBodySkinned.Get(), DeepestPokePos);
 				for (FOpticsVertexOffender& Off : AllOffenders)
 				{
-					if (Off.FrameIndex == cp && Off.BoneName.IsEmpty()) Off.BoneName = FindNearestBoneName(WeakBodySkinned.Get(), Off.LocationCm);
+					if (Off.FrameIndex != cp || !Off.BoneName.IsEmpty()) continue;
+					Off.BoneName = FindNearestBoneName(WeakBodySkinned.Get(), Off.LocationCm);
+					if (Off.RegionName.IsEmpty()) Off.RegionName = Off.BoneName;
 				}
 			}
 
@@ -2498,6 +3794,8 @@ namespace ADO_NS
 				}
 			}
 
+			if (Neckline) Neckline->SampleCheckpoint(cp, TargetT, BodyGeo, GarmGeo);
+
 			// Capture representative snapshots for 4-panel strip
 			if (TorsoPitchDeg > BestPitchForSnap)
 			{
@@ -2535,6 +3833,30 @@ namespace ADO_NS
 		FinalReport.BodyTargetName = Report.BodyTargetName;
 		FinalReport.GarmentTargetName = Report.GarmentTargetName;
 		FinalReport.AnimationName = Report.AnimationName;
+		// Before the neckline adds its own codes, so this only speaks for the chest check.
+		if (FinalReport.FailureCodes.Contains(TEXT("CLOTH_NOT_MOVING_FREELY")) && TentCheckCheckpoint != INDEX_NONE)
+		{
+			FOpticsVertexOffender Off;
+			Off.FrameIndex = TentCheckCheckpoint;
+			Off.IssueType = TEXT("CLOTH_NOT_MOVING");
+			Off.LocationCm = TentCheckPos;
+			Off.BoneName = FindNearestBoneName(WeakBodySkinned.Get(), Off.LocationCm);
+			Off.RegionName = Off.BoneName;
+			Off.SeverityMm = Config.MinExpectedLooseGravityTentMm - FinalReport.PeakBodiceGravityTentDropMm;
+			Off.Detail = FString::Printf(TEXT("cp=%d cloth hangs only %.1fmm away from the chest at %.0fdeg pitch (expected at least %.1fmm)"),
+				TentCheckCheckpoint, FinalReport.PeakBodiceGravityTentDropMm, TentCheckPitchDeg, Config.MinExpectedLooseGravityTentMm);
+			PushBoundedOpticsOffender(AllOffenders, MoveTemp(Off), 32);
+		}
+		if (Neckline)
+		{
+			const FString NecklineStripPath = Config.OptionalDiagnosticStripPngPath.IsEmpty()
+				? FString()
+				: FPaths::Combine(FPaths::GetPath(Config.OptionalDiagnosticStripPngPath), FPaths::GetBaseFilename(Config.OptionalDiagnosticStripPngPath) + TEXT("_neckline.png"));
+			FinalReport.Neckline = Neckline->Finish(AllOffenders, NecklineStripPath, Config.StripResolution);
+			for (const FString& Code : FinalReport.Neckline.FailureCodes) FinalReport.FailureCodes.AddUnique(Code);
+			FinalReport.bPassed = (FinalReport.FailureCodes.Num() == 0);
+			FinalReport.FailureCode = FinalReport.bPassed ? TEXT("NONE") : FinalReport.FailureCodes[0];
+		}
 		FinalReport.Play = PlayStepper.GetStats();
 		ApplyPlayStepVerdict(FinalReport.Play, FinalReport.bPassed, FinalReport.FailureCode, FinalReport.FailureCodes);
 
@@ -2557,7 +3879,7 @@ namespace ADO_NS
 		}
 
 		FinalReport.SummaryLog = FString::Printf(
-			TEXT("[AgentDataOptics — ExtremePose] %s (%s) Body=%s Garment=%s Anim=%s Style=%s Checkpoints=%d RHI=%s LiveCloth=%d | PeakPitch=%.1fdeg Hip=%.1fdeg Knee=%.1fdeg | GravTent=%.1fmm RearDrop=%.1fdeg(InfoExp=%.1fmm) RearShelf=%.1fmm UpLoft=%.1fmm(At=%s) PelvBal=%.1fmm | FloorSub=%.1fmm(Pool=%.1fcm,HemSelfInt=%d) HandGap=%.1fmm(Thumb=%.1fmm) StandSnap=%.1fmm(ResRise=%.1fmm) | PokeSeat=%d UpperAxilla=%d Knee=%d | RawInside=%.2f%%(Peak=%dpts,%.1fmm;Drawn=%.1fmm) RealPlay=%d"),
+			TEXT("[AgentDataOptics — ExtremePose] %s (%s) Body=%s Garment=%s Anim=%s Style=%s Checkpoints=%d RHI=%s LiveCloth=%d | PeakPitch=%.1fdeg Hip=%.1fdeg Knee=%.1fdeg | GravTent=%.1fmm RearDrop=%.1fdeg(InfoExp=%.1fmm) RearShelf=%.1fmm UpLoft=%.1fmm(At=%s) PelvBal=%.1fmm | FloorSub=%.1fmm(Pool=%.1fcm,HemSelfInt=%d) HandGap=%.1fmm(Thumb=%.1fmm) StandSnap=%.1fmm(ResRise=%.1fmm) | Poke=%d(At=%s) | RawInside=%.2f%%(Peak=%dpts,%.1fmm;Drawn=%.1fmm) RealPlay=%d"),
 			FinalReport.bPassed ? TEXT("PASS") : TEXT("FAIL"),
 			*FinalReport.FailureCode,
 			*FinalReport.BodyTargetName,
@@ -2584,1710 +3906,26 @@ namespace ADO_NS
 			FinalReport.PeakQuadrupedThumbBelowPalmMm,
 			FinalReport.StandUpPeakHemSnapMm,
 			FinalReport.PostStandUpResidualHemRiseMm,
-			FinalReport.PeakSeatOrThighPokeVertCount,
-			FinalReport.PeakUpperTorsoOrAxillaPokeVertCount,
-			FinalReport.PeakKneeOrShinPokeVertCount,
+			FinalReport.PeakBodyPokeVertCount,
+			*FinalReport.DeepestPokeNearestBone,
 			FinalReport.SustainedRawInsidePct,
 			FinalReport.PeakRawInsidePointCount,
 			FinalReport.PeakRawInsideDepthMm,
 			FinalReport.PeakRenderedInsideDepthMm,
 			FinalReport.Play.bSteppedRealPlay ? 1 : 0);
+		if (FinalReport.Neckline.bEvaluated)
+		{
+			FinalReport.SummaryLog += FString::Printf(
+				TEXT(" | Neckline=%s ShoulderGap=%.1fmm Gape=%.1fmm RimSnap=%.1fmm Kink=%.1fdeg Pierce=%d(%.1fmm)"),
+				FinalReport.Neckline.bPassed ? TEXT("PASS") : *FinalReport.Neckline.FailureCodes[0],
+				FinalReport.Neckline.PeakShoulderSaddleGapP90Mm,
+				FinalReport.Neckline.PeakAnteriorNecklineGapeMm,
+				FinalReport.Neckline.PeakRimSingleStepSnapMm,
+				FinalReport.Neckline.PeakRimApexSnagKinkDeg,
+				FinalReport.Neckline.PeakRimEdgeBreastPierceCount,
+				FinalReport.Neckline.WorstRimEdgePierceDepthMm);
+		}
 		ExtremePoseInternal::PopulateReportJson(FinalReport);
-		return FinalReport;
-	}
-
-	namespace OpenNecklineInternal
-	{
-		static void PopulateOpenNecklineJson(FOpenNecklineOpticsReport& Report)
-		{
-			TSharedRef<FJsonObject> Root = MakeShared<FJsonObject>();
-			Root->SetBoolField(TEXT("passed"), Report.bPassed);
-			Root->SetStringField(TEXT("failure_code"), Report.FailureCode);
-			TArray<TSharedPtr<FJsonValue>> Codes;
-			for (const FString& C : Report.FailureCodes) Codes.Add(MakeShared<FJsonValueString>(C));
-			Root->SetArrayField(TEXT("failure_codes"), Codes);
-			Root->SetBoolField(TEXT("used_hardware_rhi"), Report.bUsedHardwareRhi);
-			Root->SetBoolField(TEXT("stepped_live_cloth_simulation"), Report.bSteppedLiveClothSimulation);
-			Root->SetBoolField(TEXT("used_gpu_vram_checkpoints"), Report.bUsedGpuVramCheckpoints);
-			Root->SetStringField(TEXT("body_target"), Report.BodyTargetName);
-			Root->SetStringField(TEXT("garment_target"), Report.GarmentTargetName);
-			Root->SetStringField(TEXT("animation_name"), Report.AnimationName);
-			Root->SetNumberField(TEXT("evaluated_checkpoint_count"), Report.EvaluatedCheckpointCount);
-			Root->SetNumberField(TEXT("total_simulated_substeps"), Report.TotalSimulatedSubsteps);
-			Root->SetNumberField(TEXT("detected_neckline_rim_vertex_count"), Report.DetectedNecklineRimVertexCount);
-			Root->SetNumberField(TEXT("anterior_rim_vertex_count"), Report.AnteriorRimVertexCount);
-			Root->SetNumberField(TEXT("shoulder_saddle_vertex_count"), Report.ShoulderSaddleVertexCount);
-			Root->SetNumberField(TEXT("peak_torso_pitch_from_up_deg"), Report.PeakTorsoPitchFromUpDeg);
-			Root->SetNumberField(TEXT("peak_torso_axial_twist_deg"), Report.PeakTorsoAxialTwistDeg);
-			Root->SetBoolField(TEXT("reached_forward_lean_phase"), Report.bReachedForwardLeanPhase);
-			Root->SetBoolField(TEXT("reached_standup_recovery_phase"), Report.bReachedStandUpRecoveryPhase);
-			Root->SetNumberField(TEXT("peak_shoulder_saddle_gap_p90_mm"), Report.PeakShoulderSaddleGapP90Mm);
-			Root->SetNumberField(TEXT("peak_anterior_neckline_gape_mm"), Report.PeakAnteriorNecklineGapeMm);
-			Root->SetNumberField(TEXT("min_rim_to_apex_margin_mm"), Report.MinRimToApexMarginMm);
-			Root->SetNumberField(TEXT("peak_rim_single_step_snap_mm"), Report.PeakRimSingleStepSnapMm);
-			Root->SetNumberField(TEXT("peak_rim_apex_snag_kink_deg"), Report.PeakRimApexSnagKinkDeg);
-			Root->SetNumberField(TEXT("peak_rim_edge_breast_pierce_count"), Report.PeakRimEdgeBreastPierceCount);
-			Root->SetNumberField(TEXT("worst_rim_edge_pierce_depth_mm"), Report.WorstRimEdgePierceDepthMm);
-			Root->SetBoolField(TEXT("detected_apex_grazing"), Report.bDetectedApexGrazing);
-			Root->SetBoolField(TEXT("detected_rim_slipped_past_apex"), Report.bDetectedRimSlippedPastApex);
-			Root->SetBoolField(TEXT("recovered_cleanly_on_standup"), Report.bRecoveredCleanlyOnStandUp);
-			Root->SetBoolField(TEXT("honestly_caught_under_bust_on_standup"), Report.bHonestlyCaughtUnderBustOnStandUp);
-			TArray<TSharedPtr<FJsonValue>> OffArr;
-			for (const FOpticsVertexOffender& Off : Report.TopOffenders)
-			{
-				TSharedRef<FJsonObject> JO = MakeShared<FJsonObject>();
-				JO->SetNumberField(TEXT("vertex_index"), Off.VertexIndex);
-				JO->SetNumberField(TEXT("frame_index"), Off.FrameIndex);
-				JO->SetStringField(TEXT("issue_type"), Off.IssueType);
-				JO->SetStringField(TEXT("region"), Off.RegionName);
-				JO->SetNumberField(TEXT("severity_mm"), Off.SeverityMm);
-				JO->SetNumberField(TEXT("x_cm"), Off.LocationCm.X);
-				JO->SetNumberField(TEXT("y_cm"), Off.LocationCm.Y);
-				JO->SetNumberField(TEXT("z_cm"), Off.LocationCm.Z);
-				JO->SetStringField(TEXT("detail"), Off.Detail);
-				OffArr.Add(MakeShared<FJsonValueObject>(JO));
-			}
-			Root->SetArrayField(TEXT("top_offenders"), OffArr);
-			Root->SetStringField(TEXT("diagnostic_strip_png_path"), Report.DiagnosticStripPngPath);
-			TSharedRef<TJsonWriter<>> Writer = TJsonWriterFactory<>::Create(&Report.SummaryJson);
-			FJsonSerializer::Serialize(Root, Writer);
-		}
-
-		// Exact 3D Möller-Trumbore segment [A, B] vs triangle (P0, P1, P2) intersection returning t in [0.02, 0.98]
-		static bool SegmentHitsTriangleStrict(
-			const FVector& A,
-			const FVector& B,
-			const FVector& P0,
-			const FVector& P1,
-			const FVector& P2,
-			double& OutT,
-			FVector& OutHit)
-		{
-			const FVector Dir = B - A;
-			const FVector E1 = P1 - P0;
-			const FVector E2 = P2 - P0;
-			const FVector PVec = FVector::CrossProduct(Dir, E2);
-			const double Det = FVector::DotProduct(E1, PVec);
-			if (FMath::Abs(Det) < 1.0e-8) return false;
-			const double InvDet = 1.0 / Det;
-			const FVector TVec = A - P0;
-			const double U = FVector::DotProduct(TVec, PVec) * InvDet;
-			if (U < -1.0e-4 || U > 1.0001) return false;
-			const FVector QVec = FVector::CrossProduct(TVec, E1);
-			const double V = FVector::DotProduct(Dir, QVec) * InvDet;
-			if (V < -1.0e-4 || (U + V) > 1.0001) return false;
-			const double T = FVector::DotProduct(E2, QVec) * InvDet;
-			if (T >= 0.02 && T <= 0.98)
-			{
-				OutT = T;
-				OutHit = A + Dir * T;
-				return true;
-			}
-			return false;
-		}
-
-		static bool ComposeOpenNecklineStripPng(
-			const FString& OutputPath,
-			int32 PanelRes,
-			const FOpenNecklineOpticsReport& Report,
-			const TArray<FVector>& UprightBody,
-			const TArray<FVector>& UprightRim,
-			const TArray<FVector>& LeanBody,
-			const TArray<FVector>& LeanRim,
-			const FVector& LeanLeftApex,
-			const FVector& LeanRightApex,
-			const FVector& FwdAxis,
-			const FVector& LeftAxis,
-			const FVector& UpAxis)
-		{
-			const int32 Res = FMath::Clamp(PanelRes, 192, 1024);
-			const int32 FooterH = 68;
-			const int32 W = Res * 4;
-			const int32 H = Res + FooterH;
-			TArray<FColor> Canvas;
-			Canvas.Init(FColor(14, 17, 23, 255), W * H);
-			for (int32 y = Res; y < H; ++y)
-			{
-				for (int32 x = 0; x < W; ++x) Canvas[y * W + x] = FColor(10, 12, 17, 255);
-			}
-
-			auto ProjectCloud = [&](int32 PanelIdx, const TArray<FVector>& BodyPts, const TArray<FVector>& RimPts,
-				const FVector& AxisH, const FVector& AxisV, const TCHAR* Title, FColor RimCol,
-				const FVector* OptApexL, const FVector* OptApexR)
-			{
-				const int32 X0 = PanelIdx * Res;
-				FBox2D Box(ForceInit);
-				for (const FVector& P : BodyPts) Box += FVector2D(FVector::DotProduct(P, AxisH), FVector::DotProduct(P, AxisV));
-				for (const FVector& P : RimPts) Box += FVector2D(FVector::DotProduct(P, AxisH), FVector::DotProduct(P, AxisV));
-				if (!Box.bIsValid) return;
-				const FVector2D Sz = Box.GetSize();
-				const double Span = FMath::Max(FMath::Max(Sz.X, Sz.Y), 10.0) * 1.15;
-				const FVector2D Ctr = Box.GetCenter();
-				auto MapPt = [&](const FVector& P, int32& OX, int32& OY)
-				{
-					const double NX = (FVector::DotProduct(P, AxisH) - Ctr.X) / Span + 0.5;
-					const double NY = (FVector::DotProduct(P, AxisV) - Ctr.Y) / Span + 0.5;
-					OX = FMath::Clamp(X0 + 12 + FMath::RoundToInt(NX * (Res - 24)), X0 + 2, X0 + Res - 3);
-					OY = FMath::Clamp(28 + FMath::RoundToInt((1.0 - NY) * (Res - 40)), 26, Res - 4);
-				};
-				for (int32 i = 0; i < BodyPts.Num(); i += FMath::Max(1, BodyPts.Num() / 3000))
-				{
-					int32 PX = 0, PY = 0;
-					MapPt(BodyPts[i], PX, PY);
-					Canvas[PY * W + PX] = FColor(72, 92, 118, 255);
-				}
-				auto DrawDot = [&](int32 CX, int32 CY, int32 Rad, const FColor& Col)
-				{
-					const int32 R2 = Rad * Rad;
-					for (int32 DY = -Rad; DY <= Rad; ++DY)
-					{
-						const int32 PY = CY + DY;
-						if (PY < 0 || PY >= H) continue;
-						for (int32 DX = -Rad; DX <= Rad; ++DX)
-						{
-							if (DX * DX + DY * DY > R2) continue;
-							const int32 PX = CX + DX;
-							if (PX >= 0 && PX < W) Canvas[PY * W + PX] = Col;
-						}
-					}
-				};
-				for (int32 i = 0; i < RimPts.Num(); ++i)
-				{
-					int32 AX = 0, AY = 0;
-					MapPt(RimPts[i], AX, AY);
-					DrawDot(AX, AY, 2, RimCol);
-					if (i + 1 < RimPts.Num() && FVector::DistSquared(RimPts[i], RimPts[i + 1]) <= 6.0 * 6.0)
-					{
-						int32 BX = 0, BY = 0;
-						MapPt(RimPts[i + 1], BX, BY);
-						DrawLineSegment(Canvas, W, H, AX, AY, BX, BY, RimCol, 2);
-					}
-				}
-				if (OptApexL && !OptApexL->IsNearlyZero())
-				{
-					int32 AX = 0, AY = 0;
-					MapPt(*OptApexL, AX, AY);
-					DrawDot(AX, AY, 4, FColor(255, 84, 145, 255));
-				}
-				if (OptApexR && !OptApexR->IsNearlyZero())
-				{
-					int32 AX = 0, AY = 0;
-					MapPt(*OptApexR, AX, AY);
-					DrawDot(AX, AY, 4, FColor(255, 84, 145, 255));
-				}
-				DrawBitmapText(Canvas, W, H, Title, X0 + 8, 8, FColor(240, 244, 252, 255), (Res >= 280) ? 2 : 1);
-			};
-
-			ProjectCloud(0, UprightBody, UprightRim, FwdAxis, UpAxis, TEXT("1 UPRIGHT RIM"), FColor(100, 210, 255, 255), nullptr, nullptr);
-			ProjectCloud(1, LeanBody, LeanRim, FwdAxis, UpAxis, TEXT("2 LEAN GAPE SIDE"), FColor(255, 200, 72, 255), &LeanLeftApex, &LeanRightApex);
-			ProjectCloud(2, LeanBody, LeanRim, LeftAxis, UpAxis, TEXT("3 FRONT RIM+APEX"), FColor(120, 240, 155, 255), &LeanLeftApex, &LeanRightApex);
-
-			// Panel 4: Multi-curve checkpoint timeline (Pitch deg, Anterior Gape mm, Min Margin mm, Snap mm)
-			const int32 P4X0 = Res * 3;
-			DrawBitmapText(Canvas, W, H, TEXT("4 GAPE/GLIDE TIMELINE"), P4X0 + 8, 8, FColor(240, 244, 252, 255), (Res >= 280) ? 2 : 1);
-			const int32 GX0 = P4X0 + 18, GX1 = P4X0 + Res - 14;
-			const int32 GY0 = 38, GY1 = Res - 44;
-			if (Report.Checkpoints.Num() >= 2 && GX1 > GX0 + 10 && GY1 > GY0 + 10)
-			{
-				const float MaxY = FMath::Max3(30.0f, Report.PeakAnteriorNecklineGapeMm * 1.15f, Report.PeakRimSingleStepSnapMm * 1.15f);
-				auto PlotCurve = [&](TFunctionRef<float(const FOpenNecklineCheckpointSample&)> ValFn, FColor Col)
-				{
-					const int32 N = Report.Checkpoints.Num();
-					for (int32 i = 0; i + 1 < N; ++i)
-					{
-						const int32 X1 = GX0 + FMath::RoundToInt((static_cast<float>(i) / (N - 1)) * (GX1 - GX0));
-						const int32 X2 = GX0 + FMath::RoundToInt((static_cast<float>(i + 1) / (N - 1)) * (GX1 - GX0));
-						const float V1 = FMath::Clamp(ValFn(Report.Checkpoints[i]) / MaxY, 0.0f, 1.0f);
-						const float V2 = FMath::Clamp(ValFn(Report.Checkpoints[i + 1]) / MaxY, 0.0f, 1.0f);
-						const int32 Y1 = GY1 - FMath::RoundToInt(V1 * (GY1 - GY0));
-						const int32 Y2 = GY1 - FMath::RoundToInt(V2 * (GY1 - GY0));
-						DrawLineSegment(Canvas, W, H, X1, Y1, X2, Y2, Col, 2);
-					}
-				};
-				PlotCurve([](const auto& S) { return S.TorsoPitchFromUpDeg * 0.5f; }, FColor(110, 185, 255, 255));
-				PlotCurve([](const auto& S) { return S.AnteriorNecklineGapeMm; }, FColor(120, 240, 155, 255));
-				PlotCurve([](const auto& S) { return S.RimSingleStepSnapMm; }, FColor(255, 110, 110, 255));
-				DrawBitmapText(Canvas, W, H, TEXT("BLU=PITCH/2 GRN=GAPE RED=SNAP"), GX0, GY1 + 10, FColor(195, 210, 228, 255), 1);
-				DrawBitmapText(Canvas, W, H, FString::Printf(TEXT("MAX=%.0fMM PIERCE=%d"), MaxY, Report.PeakRimEdgeBreastPierceCount), GX0, GY1 + 24, FColor(220, 232, 245, 255), 1);
-			}
-			for (int32 p = 0; p < 4; ++p)
-			{
-				DrawRectOutline(Canvas, W, H, p * Res, 0, (p + 1) * Res - 1, Res - 1, FColor(58, 66, 82, 255), 2);
-			}
-			const FColor StatusCol = Report.bPassed ? FColor(84, 232, 136, 255) : FColor(255, 96, 96, 255);
-			const FString L1 = FString::Printf(TEXT("OPEN NECKLINE %s (%s) PITCH=%.1fDEG TWIST=%.1fDEG GAPE=%.1fMM SHLDR=%.1fMM"),
-				Report.bPassed ? TEXT("PASS") : TEXT("FAIL"), *Report.FailureCode,
-				Report.PeakTorsoPitchFromUpDeg, Report.PeakTorsoAxialTwistDeg,
-				Report.PeakAnteriorNecklineGapeMm, Report.PeakShoulderSaddleGapP90Mm);
-			const FString L2 = FString::Printf(TEXT("MINMARGIN=%+.1fMM SNAP=%.1fMM KINK=%.1fDEG PIERCE=%d(%.1fMM) SLIP=%d CATCH=%d"),
-				Report.MinRimToApexMarginMm, Report.PeakRimSingleStepSnapMm, Report.PeakRimApexSnagKinkDeg,
-				Report.PeakRimEdgeBreastPierceCount, Report.WorstRimEdgePierceDepthMm,
-				Report.bDetectedRimSlippedPastApex ? 1 : 0, Report.bHonestlyCaughtUnderBustOnStandUp ? 1 : 0);
-			DrawBitmapText(Canvas, W, H, L1, 12, Res + 12, StatusCol, (L1.Len() * 12 + 24 <= W) ? 2 : 1);
-			DrawBitmapText(Canvas, W, H, L2, 12, Res + 38, FColor(210, 218, 230, 255), (L2.Len() * 12 + 24 <= W) ? 2 : 1);
-			const FString OutDir = FPaths::GetPath(OutputPath);
-			if (!OutDir.IsEmpty()) IFileManager::Get().MakeDirectory(*OutDir, true);
-			return SaveColorBufferToPng(OutputPath, W, H, Canvas);
-		}
-	} // namespace OpenNecklineInternal
-
-	FOpenNecklineOpticsReport EvaluateOpenNecklineFromCheckpoints(
-		const TArray<FOpenNecklineCheckpointSample>& Checkpoints,
-		const FOpenNecklineOpticsConfig& Config)
-	{
-		FOpenNecklineOpticsReport Report;
-		Report.Checkpoints = Checkpoints;
-		Report.EvaluatedCheckpointCount = Checkpoints.Num();
-		if (Checkpoints.Num() < 2)
-		{
-			Report.bPassed = false;
-			Report.FailureCode = TEXT("OPEN_NECKLINE_INVALID_INPUT");
-			Report.FailureCodes.AddUnique(TEXT("OPEN_NECKLINE_INVALID_INPUT"));
-			OpenNecklineInternal::PopulateOpenNecklineJson(Report);
-			return Report;
-		}
-
-		float MinMargin = FLT_MAX;
-		int32 PeakLeanIdx = 0;
-		float PeakLeanPitch = 0.0f;
-		bool bSlippedL = false, bSlippedR = false;
-		bool bStandUpPhaseThrough = false;
-
-		for (int32 i = 0; i < Checkpoints.Num(); ++i)
-		{
-			const FOpenNecklineCheckpointSample& S = Checkpoints[i];
-			Report.PeakTorsoPitchFromUpDeg = FMath::Max(Report.PeakTorsoPitchFromUpDeg, S.TorsoPitchFromUpDeg);
-			Report.PeakTorsoAxialTwistDeg = FMath::Max(Report.PeakTorsoAxialTwistDeg, S.TorsoAxialTwistDeg);
-			Report.PeakShoulderSaddleGapP90Mm = FMath::Max(Report.PeakShoulderSaddleGapP90Mm, S.ShoulderSaddleGapP90Mm);
-			Report.PeakRimSingleStepSnapMm = FMath::Max(Report.PeakRimSingleStepSnapMm, S.RimSingleStepSnapMm);
-			Report.PeakRimApexSnagKinkDeg = FMath::Max(Report.PeakRimApexSnagKinkDeg, S.RimApexSnagKinkDeg);
-			Report.PeakRimEdgeBreastPierceCount = FMath::Max(Report.PeakRimEdgeBreastPierceCount, S.RimEdgeBreastPierceCount);
-			Report.WorstRimEdgePierceDepthMm = FMath::Max(Report.WorstRimEdgePierceDepthMm, S.WorstRimEdgePierceDepthMm);
-
-			const float CurMinMargin = FMath::Min(S.LeftRimToApexMarginMm, S.RightRimToApexMarginMm);
-			MinMargin = FMath::Min(MinMargin, CurMinMargin);
-
-			if (S.bAnySideGrazingApex || FMath::Abs(S.LeftRimToApexMarginMm) <= 12.0f || FMath::Abs(S.RightRimToApexMarginMm) <= 12.0f)
-			{
-				Report.bDetectedApexGrazing = true;
-			}
-			if (S.bAnySideSlippedPastApex || S.LeftRimToApexMarginMm < -12.0f || S.RightRimToApexMarginMm < -12.0f)
-			{
-				Report.bDetectedRimSlippedPastApex = true;
-				if (S.LeftRimToApexMarginMm < -12.0f) bSlippedL = true;
-				if (S.RightRimToApexMarginMm < -12.0f) bSlippedR = true;
-			}
-
-			if (S.TorsoPitchFromUpDeg >= Config.MinTorsoPitchForGapeDeg && S.bTorsoFacingDown)
-			{
-				Report.bReachedForwardLeanPhase = true;
-				Report.PeakAnteriorNecklineGapeMm = FMath::Max(Report.PeakAnteriorNecklineGapeMm, S.AnteriorNecklineGapeMm);
-				if (S.TorsoPitchFromUpDeg > PeakLeanPitch)
-				{
-					PeakLeanPitch = S.TorsoPitchFromUpDeg;
-					PeakLeanIdx = i;
-				}
-			}
-		}
-		Report.MinRimToApexMarginMm = (MinMargin < FLT_MAX * 0.5f) ? MinMargin : 0.0f;
-
-		// Stand-up recovery phase: after PeakLeanIdx, torso returns near upright (<= 20 deg pitch)
-		if (Report.bReachedForwardLeanPhase)
-		{
-			// Track slip monotonically up to each stand-up checkpoint so a late slip NEVER retroactively flags an earlier snap!
-			bool bSawSlipLSoFar = false;
-			bool bSawSlipRSoFar = false;
-			for (int32 i = 0; i <= PeakLeanIdx && i < Checkpoints.Num(); ++i)
-			{
-				if (Checkpoints[i].LeftRimToApexMarginMm < -12.0f) bSawSlipLSoFar = true;
-				if (Checkpoints[i].RightRimToApexMarginMm < -12.0f) bSawSlipRSoFar = true;
-			}
-			bool bStandUpHadPierceOrSnapAfterSlip = false;
-			bool bStandUpRecoveredAfterSlip = false;
-			for (int32 i = PeakLeanIdx + 1; i < Checkpoints.Num(); ++i)
-			{
-				const FOpenNecklineCheckpointSample& Prev = Checkpoints[i - 1];
-				const FOpenNecklineCheckpointSample& Cur = Checkpoints[i];
-				if (Cur.TorsoPitchFromUpDeg <= 20.0f)
-				{
-					Report.bReachedStandUpRecoveryPhase = true;
-				}
-				const bool bEdgePierceViolation = (Config.MaxAllowedRimEdgePierceCount >= 0 && Cur.RimEdgeBreastPierceCount > Config.MaxAllowedRimEdgePierceCount);
-				const bool bSnapViolation = (Config.MaxAllowedRimSingleStepSnapMm > 0.0f && Cur.RimSingleStepSnapMm > Config.MaxAllowedRimSingleStepSnapMm);
-				const bool bHasStepViolation = bEdgePierceViolation || bSnapViolation;
-
-				// Detect illegal single-step OR multi-step phase-through re-cover on stand-up:
-				// rim had ALREADY slipped past apex (< -12 mm) and re-covers (> +10 mm) during/by stand-up with pierce or snap!
-				const bool bLeftTeleportedBack = (Prev.LeftRimToApexMarginMm < -12.0f && Cur.LeftRimToApexMarginMm > 10.0f);
-				const bool bRightTeleportedBack = (Prev.RightRimToApexMarginMm < -12.0f && Cur.RightRimToApexMarginMm > 10.0f);
-				if ((bLeftTeleportedBack || bRightTeleportedBack) && bHasStepViolation)
-				{
-					bStandUpPhaseThrough = true;
-				}
-				if ((bSawSlipLSoFar || bSawSlipRSoFar) && bHasStepViolation)
-				{
-					bStandUpHadPierceOrSnapAfterSlip = true;
-				}
-				if ((bSawSlipLSoFar && Cur.LeftRimToApexMarginMm > 10.0f) ||
-					(bSawSlipRSoFar && Cur.RightRimToApexMarginMm > 10.0f))
-				{
-					bStandUpRecoveredAfterSlip = true;
-				}
-				if (Cur.LeftRimToApexMarginMm < -12.0f) bSawSlipLSoFar = true;
-				if (Cur.RightRimToApexMarginMm < -12.0f) bSawSlipRSoFar = true;
-			}
-			if (bStandUpHadPierceOrSnapAfterSlip && bStandUpRecoveredAfterSlip)
-			{
-				bStandUpPhaseThrough = true;
-			}
-
-			if (Report.bReachedStandUpRecoveryPhase)
-			{
-				const FOpenNecklineCheckpointSample& FinalS = Checkpoints.Last();
-				const bool bFinalCaughtL = bSlippedL && (FinalS.LeftRimToApexMarginMm < 0.0f);
-				const bool bFinalCaughtR = bSlippedR && (FinalS.RightRimToApexMarginMm < 0.0f);
-				if ((bFinalCaughtL || bFinalCaughtR) && !bStandUpPhaseThrough && Report.PeakRimEdgeBreastPierceCount == 0)
-				{
-					Report.bHonestlyCaughtUnderBustOnStandUp = true;
-				}
-				else if (!bStandUpPhaseThrough && FinalS.LeftRimToApexMarginMm >= 0.0f && FinalS.RightRimToApexMarginMm >= 0.0f)
-				{
-					Report.bRecoveredCleanlyOnStandUp = true;
-				}
-			}
-		}
-
-		// Evaluate deterministic failure gates (honest slip/catch-under-bust NEVER fails!)
-		if (Config.MaxAllowedShoulderSaddleGapMm > 0.0f && Report.PeakShoulderSaddleGapP90Mm > Config.MaxAllowedShoulderSaddleGapMm)
-		{
-			Report.FailureCodes.AddUnique(TEXT("NECKLINE_SHOULDER_SADDLE_FLOATING"));
-		}
-		if (Report.bReachedForwardLeanPhase && Config.MinExpectedAnteriorGapeMm > 0.0f &&
-			Report.PeakAnteriorNecklineGapeMm < Config.MinExpectedAnteriorGapeMm)
-		{
-			Report.FailureCodes.AddUnique(TEXT("NECKLINE_ANTERIOR_GAPE_FROZEN_BY_PINNING"));
-		}
-		if (Config.MaxAllowedRimSingleStepSnapMm > 0.0f && Report.PeakRimSingleStepSnapMm > Config.MaxAllowedRimSingleStepSnapMm)
-		{
-			Report.FailureCodes.AddUnique(TEXT("NECKLINE_RIM_DEFORMER_TELEPORT_SNAP"));
-		}
-		if (Config.MaxAllowedRimSnagKinkDeg > 0.0f && Report.PeakRimApexSnagKinkDeg > Config.MaxAllowedRimSnagKinkDeg)
-		{
-			Report.FailureCodes.AddUnique(TEXT("NECKLINE_RIM_APEX_VHOOK_SNAG"));
-		}
-		if (Config.MaxAllowedRimEdgePierceCount >= 0 && Report.PeakRimEdgeBreastPierceCount > Config.MaxAllowedRimEdgePierceCount)
-		{
-			Report.FailureCodes.AddUnique(TEXT("NECKLINE_RIM_BREAST_PHASE_THROUGH"));
-		}
-		if (bStandUpPhaseThrough)
-		{
-			Report.FailureCodes.AddUnique(TEXT("NECKLINE_RIM_STANDUP_PHASE_THROUGH"));
-		}
-
-		Report.bPassed = (Report.FailureCodes.Num() == 0);
-		Report.FailureCode = Report.bPassed ? TEXT("NONE") : Report.FailureCodes[0];
-		OpenNecklineInternal::PopulateOpenNecklineJson(Report);
-		return Report;
-	}
-
-	FOpenNecklineOpticsReport RunOpenNecklineLeanAndRimGlideOptics(
-		UObject* BodyMeshOrComponent,
-		UObject* GarmentMeshOrComponent,
-		UAnimSequenceBase* LeanTaskAnimation,
-		const FOpenNecklineOpticsConfig& Config)
-	{
-		FOpenNecklineOpticsReport Report;
-		auto FailWith = [&](const TCHAR* Code, const FString& Msg) -> FOpenNecklineOpticsReport
-		{
-			Report.bPassed = false;
-			Report.FailureCode = Code;
-			Report.FailureCodes.AddUnique(Code);
-			Report.SummaryLog = FString::Printf(TEXT("[AgentDataOptics — OpenNeckline] FAIL (%s): %s"), Code, *Msg);
-			OpenNecklineInternal::PopulateOpenNecklineJson(Report);
-			return Report;
-		};
-
-		USkinnedMeshComponent* BodySkinned = Cast<USkinnedMeshComponent>(BodyMeshOrComponent);
-		USkeletalMeshComponent* BodySkel = Cast<USkeletalMeshComponent>(BodyMeshOrComponent);
-		if (!BodySkel && BodySkinned && BodySkinned->LeaderPoseComponent.IsValid())
-		{
-			BodySkel = Cast<USkeletalMeshComponent>(BodySkinned->LeaderPoseComponent.Get());
-		}
-		USkinnedMeshComponent* GarmentSkinned = Cast<USkinnedMeshComponent>(GarmentMeshOrComponent);
-		USkeletalMeshComponent* GarmentSkel = Cast<USkeletalMeshComponent>(GarmentMeshOrComponent);
-
-		if (!IsValid(BodySkinned) || !IsValid(GarmentSkinned) || !IsValid(LeanTaskAnimation) ||
-			BodySkinned->IsTemplate() || GarmentSkinned->IsTemplate() || LeanTaskAnimation->IsTemplate() ||
-			!BodySkinned->IsRegistered() || !GarmentSkinned->IsRegistered())
-		{
-			return FailWith(TEXT("OPEN_NECKLINE_INVALID_INPUT"), TEXT("Body, Garment, and LeanTaskAnimation must be live valid registered targets."));
-		}
-		if (LeanTaskAnimation->IsA<UAnimMontage>() || LeanTaskAnimation->IsValidAdditive() || LeanTaskAnimation->GetPlayLength() <= 0.01f)
-		{
-			return FailWith(TEXT("OPEN_NECKLINE_INVALID_INPUT"), TEXT("LeanTaskAnimation must be a non-additive UAnimSequenceBase with PlayLength > 0.01s."));
-		}
-		UWorld* LiveWorld = GarmentSkinned->GetWorld() ? GarmentSkinned->GetWorld() : BodySkinned->GetWorld();
-		if (!IsValid(LiveWorld) || !IsValid(BodySkel) || !BodySkel->GetSkeletalMeshAsset())
-		{
-			return FailWith(TEXT("OPEN_NECKLINE_INVALID_INPUT"), TEXT("Components must belong to a valid UWorld with a valid Body USkeletalMesh."));
-		}
-
-		Report.BodyTargetName = BodySkinned->GetName();
-		Report.GarmentTargetName = GarmentSkinned->GetName();
-		Report.AnimationName = LeanTaskAnimation->GetName();
-
-		ExtremePoseInternal::FPoseBoneSet Bones;
-		ExtremePoseInternal::ResolvePoseBones(BodySkel->GetSkeletalMeshAsset()->GetRefSkeleton(), Bones);
-
-		TArray<USkeletalMeshComponent*> IntermediateAnimComps;
-		USkeletalMeshComponent* AnimDriver = ResolveExternalAnimationDriverComponent(BodySkel, Config.OptionalAnimationDriverComponent, &IntermediateAnimComps);
-		const bool bHasExternalDriver = (IsValid(AnimDriver) && AnimDriver != BodySkel);
-		const bool bGarmentIsSeparateSkel = (IsValid(GarmentSkel) && GarmentSkel != BodySkel);
-		const bool bScrubGarmentDirect = bGarmentIsSeparateSkel && GarmentSkel != AnimDriver && !GarmentSkel->LeaderPoseComponent.IsValid() &&
-			!(GarmentSkel->GetAnimationMode() == EAnimationMode::AnimationBlueprint && GarmentSkel->GetAnimInstance() != nullptr);
-		const bool bTickGarmentAnimBp = bGarmentIsSeparateSkel && !bScrubGarmentDirect && GarmentSkel != AnimDriver && !GarmentSkel->LeaderPoseComponent.IsValid();
-
-		struct FAnimSnap
-		{
-			EAnimationMode::Type Mode = EAnimationMode::AnimationBlueprint;
-			FSingleAnimationPlayData Data;
-			bool bHadSNI = false;
-			TWeakObjectPtr<UAnimationAsset> Asset;
-			float Time = 0.0f;
-			float Rate = 1.0f;
-			bool bPlay = false;
-			bool bLoop = false;
-		};
-		auto SaveSnap = [](USkeletalMeshComponent* C) -> FAnimSnap
-		{
-			FAnimSnap S;
-			if (!IsValid(C)) return S;
-			S.Mode = C->GetAnimationMode();
-			S.Data = C->AnimationData;
-			if (UAnimSingleNodeInstance* SNI = (S.Mode == EAnimationMode::AnimationSingleNode) ? C->GetSingleNodeInstance() : nullptr)
-			{
-				S.bHadSNI = true;
-				S.Asset = SNI->GetCurrentAsset();
-				S.Time = SNI->GetCurrentTime();
-				S.bPlay = SNI->IsPlaying();
-				S.bLoop = SNI->IsLooping();
-				S.Rate = SNI->GetPlayRate();
-			}
-			return S;
-		};
-		const FAnimSnap PrevDriverSnap = SaveSnap(AnimDriver);
-		const FAnimSnap PrevGarmSnap = bScrubGarmentDirect ? SaveSnap(GarmentSkel) : FAnimSnap();
-
-		FSkeletalAuditGuardOptions DriverOpts;
-		DriverOpts.bEnableEditorAnimation = true;
-		DriverOpts.bForceEnableAnimation = true;
-		FScopedSkeletalAuditGuard DriverGuard;
-		if (bHasExternalDriver && AnimDriver != GarmentSkel) DriverGuard.Attach(AnimDriver, DriverOpts);
-
-		TArray<TWeakObjectPtr<USkeletalMeshComponent>> WeakInterms;
-		TArray<FScopedSkeletalAuditGuard> IntermGuards;
-		for (USkeletalMeshComponent* IC : IntermediateAnimComps)
-		{
-			if (IsValid(IC) && IC != AnimDriver && IC != BodySkel && IC != GarmentSkel)
-			{
-				WeakInterms.Add(IC);
-				IntermGuards.Emplace(IC, DriverOpts);
-			}
-		}
-
-		FSkeletalAuditGuardOptions BodyOpts;
-		BodyOpts.bEnableEditorAnimation = true;
-		BodyOpts.bEnableEditorCloth = (BodySkel == GarmentSkel);
-		BodyOpts.bForceEnableAnimation = true;
-		BodyOpts.bCreateTempClothActorsIfNeeded = (BodySkel == GarmentSkel);
-		BodyOpts.bRecreateClothOnRestore = Config.bRestoreStateOnExit && (BodySkel == GarmentSkel);
-		FScopedSkeletalAuditGuard BodyGuard(BodySkel, BodyOpts);
-
-		FSkeletalAuditGuardOptions GarmOpts;
-		GarmOpts.bEnableEditorAnimation = true;
-		GarmOpts.bEnableEditorCloth = true;
-		GarmOpts.bForceEnableAnimation = bScrubGarmentDirect || bTickGarmentAnimBp || (bHasExternalDriver && GarmentSkel == AnimDriver);
-		GarmOpts.bCreateTempClothActorsIfNeeded = true;
-		GarmOpts.bRecreateClothOnRestore = Config.bRestoreStateOnExit;
-		FScopedSkeletalAuditGuard GarmGuard;
-		if (bGarmentIsSeparateSkel) GarmGuard.Attach(GarmentSkel, GarmOpts);
-
-		FScopedCompanionFaceSync CompanionFaceSync(BodySkinned, AnimDriver, &IntermediateAnimComps, GarmentSkinned);
-		FScopedIntCVarOverrides ScopedClothSync(/*bInFlushBeforeAndAfter=*/false);
-		ScopedClothSync.OverrideInt(TEXT("p.ChaosCloth.UseTimeStepSmoothing"), 0);
-		ScopedClothSync.OverrideInt(TEXT("p.ClothPhysics.WaitForParallelClothTask"), 0);
-
-		const IConsoleVariable* ForceLodCVar = IConsoleManager::Get().FindConsoleVariable(TEXT("r.SkeletalMeshForceLOD"));
-		const bool bGlobalForceLodActive = (ForceLodCVar != nullptr && ForceLodCVar->GetInt() >= 0);
-		const int32 PrevBodyForcedLod = BodySkinned->GetForcedLOD();
-		const int32 PrevGarmForcedLod = GarmentSkinned->GetForcedLOD();
-		const bool bForceSpecificLod = (!bGlobalForceLodActive && Config.ActiveLOD >= 0);
-		auto SyncAllLodStatuses = [](USkinnedMeshComponent* BComp, USkinnedMeshComponent* GComp)
-		{
-			if (IsValid(BComp)) BComp->UpdateLODStatus();
-			if (IsValid(GComp) && GComp != BComp) GComp->UpdateLODStatus();
-		};
-		if (bForceSpecificLod)
-		{
-			BodySkinned->SetForcedLOD(Config.ActiveLOD + 1);
-			if (GarmentSkinned != BodySkinned) GarmentSkinned->SetForcedLOD(Config.ActiveLOD + 1);
-		}
-		SyncAllLodStatuses(BodySkinned, GarmentSkinned);
-
-		// Exclude distal arms/hands/head (so forward-reaching dishwashing forearms never false-trigger breast pierce),
-		// while KEEPING clavicle/shoulder/neck vertices intact so shoulder-saddle clearance measures against real shoulder skin!
-		auto IsDistalArmOrHeadBone = [](const FString& Low) -> bool
-		{
-			if (Low.Contains(TEXT("clavicle")) || Low.Contains(TEXT("neck")) || Low.Contains(TEXT("pec"))) return false;
-			return Low.Contains(TEXT("arm")) || Low.Contains(TEXT("hand")) || Low.Contains(TEXT("wrist")) ||
-				Low.Contains(TEXT("finger")) || Low.Contains(TEXT("thumb")) || Low.Contains(TEXT("index")) ||
-				Low.Contains(TEXT("middle")) || Low.Contains(TEXT("ring")) || Low.Contains(TEXT("pinky")) ||
-				Low.Contains(TEXT("head")) || Low.Contains(TEXT("face")) || Low.Contains(TEXT("jaw"));
-		};
-		TBitArray<> BodyArmHeadVertMask, GarmArmHeadVertMask;
-		ExtremePoseInternal::BuildBonePredicateVertexMask(BodySkinned->GetSkinnedAsset(), FMath::Max(0, Config.ActiveLOD), IsDistalArmOrHeadBone, BodyArmHeadVertMask);
-		ExtremePoseInternal::BuildBonePredicateVertexMask(GarmentSkinned->GetSkinnedAsset(), FMath::Max(0, Config.ActiveLOD), IsDistalArmOrHeadBone, GarmArmHeadVertMask);
-
-		TWeakObjectPtr<USkeletalMeshComponent> WeakDriver(AnimDriver);
-		TWeakObjectPtr<USkeletalMeshComponent> WeakBodySkel(BodySkel);
-		TWeakObjectPtr<USkinnedMeshComponent> WeakBodySkinned(BodySkinned);
-		TWeakObjectPtr<USkeletalMeshComponent> WeakGarmSkel(GarmentSkel);
-		TWeakObjectPtr<USkinnedMeshComponent> WeakGarmSkinned(GarmentSkinned);
-		TWeakObjectPtr<UWorld> WeakWorld(LiveWorld);
-		FScopedChaosClothSimInEditorGuard ChaosSimEditorGuard(GarmentSkinned);
-
-		ON_SCOPE_EXIT
-		{
-			if (USkeletalMeshComponent* G = WeakGarmSkel.Get(); IsValid(G)) G->WaitForExistingParallelClothSimulation_GameThread();
-			if (USkeletalMeshComponent* B = WeakBodySkel.Get(); IsValid(B)) B->WaitForExistingParallelClothSimulation_GameThread();
-			if (bForceSpecificLod)
-			{
-				if (USkinnedMeshComponent* BS = WeakBodySkinned.Get(); IsValid(BS)) BS->SetForcedLOD(PrevBodyForcedLod);
-				if (USkinnedMeshComponent* GS = WeakGarmSkinned.Get(); IsValid(GS) && GS != WeakBodySkinned.Get()) GS->SetForcedLOD(PrevGarmForcedLod);
-			}
-			SyncAllLodStatuses(WeakBodySkinned.Get(), WeakGarmSkinned.Get());
-			auto RestoreSnap = [](USkeletalMeshComponent* C, const FAnimSnap& S)
-			{
-				if (!IsValid(C)) return;
-				if (S.Mode == EAnimationMode::AnimationSingleNode)
-				{
-					C->SetAnimationMode(EAnimationMode::AnimationSingleNode);
-					C->AnimationData = S.Data;
-					C->SetAnimation(S.bHadSNI ? S.Asset.Get() : S.Data.AnimToPlay.Get());
-					C->SetPlayRate(S.Rate);
-					C->SetPosition(S.Time, false);
-					if (S.bPlay) C->Play(S.bLoop); else C->Stop();
-				}
-				else
-				{
-					C->AnimationData = S.Data;
-					C->SetAnimationMode(S.Mode);
-				}
-				C->TickAnimation(0.0f, false);
-				if (!IsValid(C)) return;
-				C->RefreshBoneTransforms(nullptr);
-				if (!IsValid(C)) return;
-				FinalizeBoneTransformsAndRefreshFollowers(C, true);
-			};
-			if (Config.bRestoreStateOnExit)
-			{
-				RestoreSnap(WeakDriver.Get(), PrevDriverSnap);
-				for (const TWeakObjectPtr<USkeletalMeshComponent>& WeakIC : WeakInterms)
-				{
-					if (USkeletalMeshComponent* IC = WeakIC.Get(); IsValid(IC))
-					{
-						IC->TickAnimation(0.0f, false);
-						if (USkeletalMeshComponent* IC2 = WeakIC.Get(); IsValid(IC2))
-						{
-							IC2->RefreshBoneTransforms(nullptr);
-							FinalizeBoneTransformsAndRefreshFollowers(IC2, true);
-						}
-					}
-				}
-				if (bHasExternalDriver)
-				{
-					if (USkeletalMeshComponent* B = WeakBodySkel.Get(); IsValid(B))
-					{
-						B->TickAnimation(0.0f, false);
-						if (USkeletalMeshComponent* B2 = WeakBodySkel.Get(); IsValid(B2))
-						{
-							B2->RefreshBoneTransforms(nullptr);
-							FinalizeBoneTransformsAndRefreshFollowers(B2, true);
-						}
-					}
-				}
-				if (bScrubGarmentDirect) RestoreSnap(WeakGarmSkel.Get(), PrevGarmSnap);
-				else if (bTickGarmentAnimBp)
-				{
-					if (USkeletalMeshComponent* G = WeakGarmSkel.Get(); IsValid(G))
-					{
-						G->TickAnimation(0.0f, false);
-						if (USkeletalMeshComponent* G2 = WeakGarmSkel.Get(); IsValid(G2))
-						{
-							G2->RefreshBoneTransforms(nullptr);
-							FinalizeBoneTransformsAndRefreshFollowers(G2, true);
-						}
-					}
-				}
-				CompanionFaceSync.SyncPoseFromBody(true);
-				if (USkinnedMeshComponent* GR = WeakGarmSkinned.Get(); IsValid(GR)) ResetClothSimulationAfterPoseRestore(GR);
-				if (USkinnedMeshComponent* BR = WeakBodySkinned.Get(); IsValid(BR) && BR != WeakGarmSkinned.Get()) ResetClothSimulationAfterPoseRestore(BR);
-			}
-			if (UWorld* W = WeakWorld.Get(); IsValid(W)) W->SendAllEndOfFrameUpdates();
-		};
-
-		auto InitScrub = [&](USkeletalMeshComponent* C)
-		{
-			if (!IsValid(C)) return;
-			C->SetAnimationMode(EAnimationMode::AnimationSingleNode);
-			if (C->GetSingleNodeInstance() == nullptr) C->InitAnim(true);
-			C->SetAnimation(LeanTaskAnimation);
-			C->Stop();
-		};
-		InitScrub(AnimDriver);
-		if (bScrubGarmentDirect) InitScrub(GarmentSkel);
-
-		const float ClipLen = FMath::Max(LeanTaskAnimation->GetPlayLength(), 0.05f);
-		const float SafeRateScale = GetSafeAnimRateScale(LeanTaskAnimation);
-		const float SafeHz = FMath::Clamp(Config.SubstepHz, 30.0f, 240.0f);
-		const float SubDt = 1.0f / SafeHz;
-		const int32 NumCheckpoints = FMath::Clamp(Config.CheckpointCount, 6, 32);
-		const bool bHardwareRhi = (!GUsingNullRHI && GDynamicRHI != nullptr && FApp::CanEverRender());
-		Report.bUsedHardwareRhi = bHardwareRhi;
-		FCaptureSession Session(LiveWorld, 256, /*bInEnableHardwareRhi=*/bHardwareRhi);
-		USkinnedMeshComponent* CompanionFace = FindCompanionFaceSkinnedComponent(BodySkinned);
-		TWeakObjectPtr<USkinnedMeshComponent> WeakFace(CompanionFace);
-
-		int32 TotalSubsteps = 0;
-		auto StepSubstep = [&](float AnimT, float Dt)
-		{
-			++TotalSubsteps;
-			if (bHasExternalDriver)
-			{
-				if (USkeletalMeshComponent* D = WeakDriver.Get(); IsValid(D) && D->IsRegistered())
-				{
-					D->SetPosition(AnimT, false);
-					D->TickAnimation(Dt, false);
-					if (!WeakDriver.IsValid()) return;
-					D->RefreshBoneTransforms(nullptr);
-					if (!WeakDriver.IsValid()) return;
-					FinalizeBoneTransformsAndRefreshFollowers(D, false);
-				}
-				for (const TWeakObjectPtr<USkeletalMeshComponent>& WeakIC : WeakInterms)
-				{
-					if (USkeletalMeshComponent* IC = WeakIC.Get(); IsValid(IC) && IC->IsRegistered())
-					{
-						IC->TickAnimation(Dt, false);
-						if (!WeakIC.IsValid()) return;
-						IC->RefreshBoneTransforms(nullptr);
-						if (!WeakIC.IsValid()) return;
-						FinalizeBoneTransformsAndRefreshFollowers(IC, false);
-					}
-				}
-			}
-			if (USkeletalMeshComponent* B = WeakBodySkel.Get(); IsValid(B) && B->IsRegistered())
-			{
-				if (!bHasExternalDriver) B->SetPosition(AnimT, false);
-				B->TickAnimation(Dt, false);
-				if (!WeakBodySkel.IsValid()) return;
-				B->RefreshBoneTransforms(nullptr);
-				if (!WeakBodySkel.IsValid()) return;
-				FinalizeBoneTransformsAndRefreshFollowers(B, true);
-				if (!WeakBodySkel.IsValid()) return;
-				CompanionFaceSync.SyncPoseFromBody(true);
-				B = WeakBodySkel.Get();
-				if (!IsValid(B)) return;
-				TickActorNonSkeletalHelperComponents(B->GetOwner(), Dt);
-				if (USkeletalMeshComponent* B2 = WeakBodySkel.Get(); IsValid(B2))
-				{
-					if (!B2->bDisableClothSimulation && B2->GetClothingSimulationInteractor() != nullptr)
-					{
-						B2->TickClothing(Dt, B2->ClothTickFunction);
-						if (USkeletalMeshComponent* B3 = WeakBodySkel.Get(); IsValid(B3))
-						{
-							B3->WaitForExistingParallelClothSimulation_GameThread();
-							if (WeakBodySkel.Get() == WeakGarmSkel.Get()) Report.bSteppedLiveClothSimulation = true;
-							B3->MarkRenderDynamicDataDirty();
-						}
-					}
-					else B2->MarkRenderDynamicDataDirty();
-				}
-			}
-			if (USkeletalMeshComponent* G = WeakGarmSkel.Get(); IsValid(G) && G->IsRegistered() && G != WeakBodySkel.Get())
-			{
-				if (bScrubGarmentDirect || bTickGarmentAnimBp)
-				{
-					if (bScrubGarmentDirect) G->SetPosition(AnimT, false);
-					G->TickAnimation(Dt, false);
-					if (!WeakGarmSkel.IsValid()) return;
-					G->RefreshBoneTransforms(nullptr);
-					if (!WeakGarmSkel.IsValid()) return;
-					FinalizeBoneTransformsAndRefreshFollowers(G, true);
-				}
-				if (USkeletalMeshComponent* G2 = WeakGarmSkel.Get(); IsValid(G2))
-				{
-					if (!G2->bDisableClothSimulation && G2->GetClothingSimulationInteractor() != nullptr)
-					{
-						G2->TickClothing(Dt, G2->ClothTickFunction);
-						if (USkeletalMeshComponent* G3 = WeakGarmSkel.Get(); IsValid(G3))
-						{
-							G3->WaitForExistingParallelClothSimulation_GameThread();
-							Report.bSteppedLiveClothSimulation = true;
-							G3->MarkRenderDynamicDataDirty();
-						}
-					}
-					else G2->MarkRenderDynamicDataDirty();
-				}
-			}
-			else if (USkinnedMeshComponent* GChaos = WeakGarmSkinned.Get(); IsValid(GChaos) && GChaos->IsRegistered() &&
-				!WeakGarmSkel.IsValid() && IsChaosClothComponent(GChaos))
-			{
-				if (StepChaosClothComponentSync(GChaos, Dt) && WeakGarmSkinned.IsValid())
-				{
-					Report.bSteppedLiveClothSimulation = true;
-				}
-			}
-		};
-
-		// Clean t = 0 pose + cloth reset before upright gravity settle warmup
-		StepSubstep(0.0f, SubDt);
-		if (USkinnedMeshComponent* GR = WeakGarmSkinned.Get(); IsValid(GR)) ResetClothSimulationAfterPoseRestore(GR, SubDt);
-		if (USkinnedMeshComponent* BR = WeakBodySkinned.Get(); IsValid(BR) && BR != WeakGarmSkinned.Get()) ResetClothSimulationAfterPoseRestore(BR, SubDt);
-		const int32 WarmSteps = FMath::Clamp(FMath::RoundToInt32(FMath::Max(Config.InitialSettleSec, 0.0f) * SafeHz), 1, 240);
-		for (int32 w = 0; w < WarmSteps; ++w) StepSubstep(0.0f, SubDt);
-
-		TArray<FOpenNecklineCheckpointSample> Checkpoints;
-		Checkpoints.Reserve(NumCheckpoints);
-		TArray<FOpticsVertexOffender> AllOffenders;
-
-		TArray<int32> OrderedRimVerts;
-		TArray<TPair<int32, int32>> AnteriorRimEdges;
-		TArray<int32> AnteriorRimVerts;
-		TArray<int32> ShoulderSaddleVerts;
-		TArray<float> BaseAnteriorRimStandoffsCm;
-		TArray<float> BaseRimCornerBendDeg;
-		FVector BaselineLeftAxis = FVector::ForwardVector;
-		TArray<FVector> PrevRimTorsoLocalPos;
-		TBitArray<> PrevRimTorsoLocalValid;
-		TArray<FVector> PrevRimGpuOffsetLocal;
-		TBitArray<> PrevRimGpuOffsetValid;
-
-		// ~30 Hz fine-granularity CPU-to-CPU anterior neckline rim snap sampler (invariant to CheckpointCount and ClipLen!)
-		const int32 SnapSampleStride = FMath::Max(1, FMath::RoundToInt32(SafeHz / 30.0f));
-		auto SampleFineRimSnap = [&](const FActualGpuMeshReadbackData& CurCpuGarmGeo, const FIntrinsicCharacterFrame& CurFrame, float& InOutIntervalMaxSnapMm, int32& InOutWorstSnapVert)
-		{
-			if (AnteriorRimVerts.IsEmpty()) return;
-			const FVector FOrig = CurFrame.Origin;
-			const FVector FL = CurFrame.LeftAxis.GetSafeNormal();
-			const FVector FF = CurFrame.FwdAxis.GetSafeNormal();
-			const FVector FU = CurFrame.UpAxis.GetSafeNormal();
-			for (int32 ai = 0; ai < AnteriorRimVerts.Num(); ++ai)
-			{
-				const int32 gv = AnteriorRimVerts[ai];
-				if (!CurCpuGarmGeo.WorldPositions.IsValidIndex(gv)) continue;
-				const FVector Rel = CurCpuGarmGeo.WorldPositions[gv] - FOrig;
-				const FVector LocalP(FVector::DotProduct(Rel, FL), FVector::DotProduct(Rel, FF), FVector::DotProduct(Rel, FU));
-				if (PrevRimTorsoLocalValid.IsValidIndex(ai) && PrevRimTorsoLocalValid[ai])
-				{
-					const float StepJumpMm = static_cast<float>(FVector::Distance(LocalP, PrevRimTorsoLocalPos[ai]) * 10.0);
-					if (StepJumpMm > InOutIntervalMaxSnapMm)
-					{
-						InOutIntervalMaxSnapMm = StepJumpMm;
-						InOutWorstSnapVert = gv;
-					}
-				}
-				if (PrevRimTorsoLocalPos.IsValidIndex(ai))
-				{
-					PrevRimTorsoLocalPos[ai] = LocalP;
-					PrevRimTorsoLocalValid[ai] = true;
-				}
-			}
-		};
-
-		TArray<FVector> VizUprightBody, VizUprightRim, VizLeanBody, VizLeanRim;
-		FVector VizLeanLeftApex = FVector::ZeroVector, VizLeanRightApex = FVector::ZeroVector;
-		FVector VizFwdAxis = FVector::RightVector, VizLeftAxis = FVector::ForwardVector, VizUpAxis = FVector::UpVector;
-		float VizBestLeanPitch = -1.0f;
-
-		float CurAnimT = 0.0f;
-		for (int32 cp = 0; cp < NumCheckpoints; ++cp)
-		{
-			const float TargetT = (NumCheckpoints > 1) ? (ClipLen * static_cast<float>(cp) / static_cast<float>(NumCheckpoints - 1)) : 0.0f;
-			float IntervalMaxRimSnapMm = 0.0f;
-			int32 IntervalWorstSnapVert = INDEX_NONE;
-			if (cp > 0 && TargetT > CurAnimT)
-			{
-				const float SpanAnim = TargetT - CurAnimT;
-				const float WallSpanSec = SpanAnim / SafeRateScale;
-				const int32 Steps = FMath::Clamp(FMath::CeilToInt(FMath::Min(WallSpanSec * SafeHz, 24000.0f)), 1, 24000);
-				const float StepWallDt = WallSpanSec / static_cast<float>(Steps);
-				for (int32 s = 1; s <= Steps; ++s)
-				{
-					const float SubT = CurAnimT + SpanAnim * (static_cast<float>(s) / static_cast<float>(Steps));
-					StepSubstep(SubT, StepWallDt);
-					if (!WeakBodySkinned.IsValid() || !WeakGarmSkinned.IsValid()) break;
-					if (s < Steps && (s % SnapSampleStride == 0) && AnteriorRimVerts.Num() > 0)
-					{
-						FActualGpuMeshReadbackData MidGarm;
-						if (ExtractActualWorldGeometryForPrimitive(WeakGarmSkinned.Get(), MidGarm) && WeakBodySkinned.IsValid())
-						{
-							const FIntrinsicCharacterFrame MidFrame = DeriveIntrinsicCharacterFrame(WeakBodySkinned.Get(), true);
-							SampleFineRimSnap(MidGarm, MidFrame, IntervalMaxRimSnapMm, IntervalWorstSnapVert);
-						}
-					}
-				}
-				CurAnimT = TargetT;
-			}
-			if (!WeakBodySkinned.IsValid() || !WeakGarmSkinned.IsValid()) break;
-			if (UWorld* W = WeakWorld.Get(); IsValid(W))
-			{
-				if (W->IsGameWorld() && !W->IsPaused())
-				{
-					++GFrameCounter;
-					if (W->Scene) W->Scene->IncrementFrameNumber();
-				}
-				W->SendAllEndOfFrameUpdates();
-			}
-
-			FActualGpuMeshReadbackData BodyGeo, GarmGeo;
-			bool bGotB = false, bGotG = false;
-			if (bHardwareRhi && Config.bUseGpuVramReadback)
-			{
-				const FActualGpuMeshReadbackData* BPtr = nullptr;
-				const FActualGpuMeshReadbackData* GPtr = nullptr;
-				if (DispatchAndReadBodyBeforeGarmentGpuGeometry(Session, WeakBodySkinned.Get(), WeakGarmSkinned.Get(), WeakFace.Get(), BPtr, GPtr, nullptr, true) &&
-					BPtr && GPtr && BPtr->WorldPositions.Num() > 0 && GPtr->WorldPositions.Num() > 0)
-				{
-					BodyGeo = *BPtr;
-					GarmGeo = *GPtr;
-					bGotB = true;
-					bGotG = true;
-					if (GPtr->bReadFromGpuVram) Report.bUsedGpuVramCheckpoints = true;
-				}
-			}
-			if (!WeakBodySkinned.IsValid() || !WeakGarmSkinned.IsValid()) break;
-			if (!bGotB) bGotB = ExtractActualWorldGeometryForPrimitive(WeakBodySkinned.Get(), BodyGeo);
-			if (!bGotG) bGotG = ExtractActualWorldGeometryForPrimitive(WeakGarmSkinned.Get(), GarmGeo);
-			if (!bGotB || !bGotG || BodyGeo.WorldPositions.Num() < 8 || GarmGeo.WorldPositions.Num() < 8)
-			{
-				if (cp == 0) return FailWith(TEXT("OPEN_NECKLINE_UNREADABLE_GEOMETRY"), TEXT("Could not read valid Body and Garment geometry at baseline."));
-				continue;
-			}
-
-			const FIntrinsicCharacterFrame CurFrame = DeriveIntrinsicCharacterFrame(WeakBodySkinned.Get(), true);
-			const FVector TorsoOrigin = CurFrame.Origin;
-			const FVector TorsoUp = CurFrame.UpAxis.GetSafeNormal();
-			const FVector TorsoLeft = CurFrame.LeftAxis.GetSafeNormal();
-			const FVector TorsoFwd = CurFrame.FwdAxis.GetSafeNormal();
-			const bool bUseBodyMask = BodyGeo.bVerticesInRenderOrder && (BodyArmHeadVertMask.Num() == BodyGeo.WorldPositions.Num());
-			const bool bUseGarmMask = GarmGeo.bVerticesInRenderOrder && (GarmArmHeadVertMask.Num() == GarmGeo.WorldPositions.Num());
-
-			// Project body vertices to torso-local (Lat, Fwd, Elev) and find live Left/Right SBP breast apices
-			double BodyMinElev = DBL_MAX, BodyMaxElev = -DBL_MAX, TorsoHalfLat = 12.0;
-			FAnatomicalBustRegion BustReg;
-			ResolveAnatomicalBustRegion(WeakBodySkinned.Get(), BodyGeo, nullptr, CurFrame, BustReg);
-			for (int32 bv = 0; bv < BodyGeo.WorldPositions.Num(); ++bv)
-			{
-				if (BodyGeo.ValidSectionVertexMask.IsValidIndex(bv) && !BodyGeo.ValidSectionVertexMask[bv]) continue;
-				if (bUseBodyMask && BodyArmHeadVertMask[bv]) continue;
-				const FVector Rel = BodyGeo.WorldPositions[bv] - TorsoOrigin;
-				const double E = FVector::DotProduct(Rel, TorsoUp);
-				BodyMinElev = FMath::Min(BodyMinElev, E);
-				BodyMaxElev = FMath::Max(BodyMaxElev, E);
-			}
-			const double BodySpan = FMath::Max(BodyMaxElev - BodyMinElev, 20.0);
-			const double BustBandLo = (BustReg.bValid && BustReg.bDerivedFromSkeleton) ? BustReg.BustBandMinUp : (BodyMinElev + 0.56 * BodySpan);
-			const double BustBandHi = (BustReg.bValid && BustReg.bDerivedFromSkeleton) ? BustReg.BustBandMaxUp : (BodyMinElev + 0.84 * BodySpan);
-			if (BustReg.bValid && BustReg.TorsoHalfWidthCm > 6.0) TorsoHalfLat = BustReg.TorsoHalfWidthCm;
-
-			FVector LeftApexW = TorsoOrigin + TorsoUp * (0.5 * (BustBandLo + BustBandHi)) + TorsoLeft * 7.5 + TorsoFwd * 10.0;
-			FVector RightApexW = TorsoOrigin + TorsoUp * (0.5 * (BustBandLo + BustBandHi)) - TorsoLeft * 7.5 + TorsoFwd * 10.0;
-			double BestLFwd = -DBL_MAX, BestRFwd = -DBL_MAX;
-			double ChestMidFwd = 0.0;
-			double ChestMinFwd = DBL_MAX, ChestMaxFwd = -DBL_MAX;
-			TArray<FVector> UpperBodyPts;
-			UpperBodyPts.Reserve(BodyGeo.WorldPositions.Num() / 3);
-			for (int32 bv = 0; bv < BodyGeo.WorldPositions.Num(); ++bv)
-			{
-				if (BodyGeo.ValidSectionVertexMask.IsValidIndex(bv) && !BodyGeo.ValidSectionVertexMask[bv]) continue;
-				if (bUseBodyMask && BodyArmHeadVertMask[bv]) continue;
-				const FVector& WP = BodyGeo.WorldPositions[bv];
-				if (WP.ContainsNaN()) continue;
-				const FVector Rel = WP - TorsoOrigin;
-				const double L = FVector::DotProduct(Rel, TorsoLeft);
-				const double F = FVector::DotProduct(Rel, TorsoFwd);
-				const double E = FVector::DotProduct(Rel, TorsoUp);
-				if (E >= BustBandLo - 10.0 && E <= BustBandHi + 18.0)
-				{
-					UpperBodyPts.Add(WP);
-				}
-				if (E >= BustBandLo && E <= BustBandHi && FMath::Abs(L) <= TorsoHalfLat * 0.92)
-				{
-					ChestMinFwd = FMath::Min(ChestMinFwd, F);
-					ChestMaxFwd = FMath::Max(ChestMaxFwd, F);
-					if (L >= 2.0 && F > BestLFwd) { BestLFwd = F; LeftApexW = WP; }
-					if (L <= -2.0 && F > BestRFwd) { BestRFwd = F; RightApexW = WP; }
-				}
-			}
-			if (ChestMaxFwd > ChestMinFwd) ChestMidFwd = 0.5 * (ChestMinFwd + ChestMaxFwd);
-
-			// At cp == 0: extract 1D open neckline border loop (or double-wall fold rim fallback) via 27-neighbor welding
-			if (cp == 0)
-			{
-				BaselineLeftAxis = TorsoLeft;
-				VizFwdAxis = TorsoFwd;
-				VizLeftAxis = TorsoLeft;
-				VizUpAxis = TorsoUp;
-
-				const int32 NumG = GarmGeo.WorldPositions.Num();
-				TArray<int32> GToW;
-				TArray<FVector> WPts;
-				TBitArray<> ValidMaskBits(true, NumG);
-				if (GarmGeo.ValidSectionVertexMask.Num() == NumG)
-				{
-					for (int32 gv = 0; gv < NumG; ++gv) ValidMaskBits[gv] = GarmGeo.ValidSectionVertexMask[gv];
-				}
-				BuildWeldedVertexClusters27(GarmGeo.WorldPositions, &ValidMaskBits, 0.05, GToW, WPts);
-
-				auto MakeEdgeK = [](int32 A, int32 B) -> uint64
-				{
-					return (static_cast<uint64>(static_cast<uint32>(FMath::Min(A, B))) << 32) | static_cast<uint32>(FMath::Max(A, B));
-				};
-				struct FEdgeInfo
-				{
-					int32 Count = 0;
-					int32 OrigA = INDEX_NONE, OrigB = INDEX_NONE;
-					FVector N0 = FVector::ZeroVector, N1 = FVector::ZeroVector;
-				};
-				TMap<uint64, FEdgeInfo> EdgeMap;
-				for (int32 t = 0; t + 2 < GarmGeo.Indices.Num(); t += 3)
-				{
-					const int32 I0 = static_cast<int32>(GarmGeo.Indices[t]);
-					const int32 I1 = static_cast<int32>(GarmGeo.Indices[t + 1]);
-					const int32 I2 = static_cast<int32>(GarmGeo.Indices[t + 2]);
-					if (!GToW.IsValidIndex(I0) || !GToW.IsValidIndex(I1) || !GToW.IsValidIndex(I2)) continue;
-					const int32 W0 = GToW[I0], W1 = GToW[I1], W2 = GToW[I2];
-					if (W0 == INDEX_NONE || W1 == INDEX_NONE || W2 == INDEX_NONE || W0 == W1 || W1 == W2 || W2 == W0) continue;
-					const FVector FN = FVector::CrossProduct(GarmGeo.WorldPositions[I2] - GarmGeo.WorldPositions[I0], GarmGeo.WorldPositions[I1] - GarmGeo.WorldPositions[I0]).GetSafeNormal();
-					const int32 OT[3] = { I0, I1, I2 };
-					const int32 WT[3] = { W0, W1, W2 };
-					for (int32 e = 0; e < 3; ++e)
-					{
-						const int32 W0e = WT[e];
-						const int32 W1e = WT[(e + 1) % 3];
-						const int32 O0e = OT[e];
-						const int32 O1e = OT[(e + 1) % 3];
-						const uint64 EK = MakeEdgeK(W0e, W1e);
-						FEdgeInfo& EI = EdgeMap.FindOrAdd(EK);
-						// Canonicalize OrigA -> Min(W0e, W1e) and OrigB -> Max(W0e, W1e) to match WA/WB in MakeEdgeK!
-						if (EI.Count == 0)
-						{
-							EI.OrigA = (W0e <= W1e) ? O0e : O1e;
-							EI.OrigB = (W0e <= W1e) ? O1e : O0e;
-							EI.N0 = FN;
-						}
-						else if (EI.Count == 1) { EI.N1 = FN; }
-						++EI.Count;
-					}
-				}
-
-				const double NeckBandMinElev = BustBandLo - 6.0;
-				const double NeckBandMaxLat = FMath::Max(TorsoHalfLat * 1.05, 16.0);
-				auto CollectRimEdges = [&](bool bDoubleWallFoldFallback, TArray<TPair<int32, int32>>& OutWEdges, TMap<int32, int32>& OutWToOrig)
-				{
-					OutWEdges.Reset();
-					OutWToOrig.Reset();
-					for (const TPair<uint64, FEdgeInfo>& KV : EdgeMap)
-					{
-						const FEdgeInfo& EI = KV.Value;
-						const bool bMatch = bDoubleWallFoldFallback
-							? (EI.Count == 2 && !EI.N0.IsNearlyZero() && !EI.N1.IsNearlyZero() && FVector::DotProduct(EI.N0, EI.N1) <= -0.65)
-							: (EI.Count == 1);
-						if (!bMatch) continue;
-						if (bUseGarmMask && (GarmArmHeadVertMask[EI.OrigA] || GarmArmHeadVertMask[EI.OrigB])) continue;
-						const int32 WA = static_cast<int32>(KV.Key >> 32);
-						const int32 WB = static_cast<int32>(KV.Key & 0xFFFFFFFFu);
-						const FVector Mid = 0.5 * (WPts[WA] + WPts[WB]) - TorsoOrigin;
-						const double E = FVector::DotProduct(Mid, TorsoUp);
-						const double L = FMath::Abs(FVector::DotProduct(Mid, TorsoLeft));
-						if (E < NeckBandMinElev || L > NeckBandMaxLat) continue;
-						OutWEdges.Add(TPair<int32, int32>(WA, WB));
-						OutWToOrig.FindOrAdd(WA) = EI.OrigA;
-						OutWToOrig.FindOrAdd(WB) = EI.OrigB;
-					}
-				};
-				TArray<TPair<int32, int32>> CandWEdges;
-				TMap<int32, int32> WToOrig;
-				CollectRimEdges(false, CandWEdges, WToOrig);
-				if (CandWEdges.Num() < 4)
-				{
-					CollectRimEdges(true, CandWEdges, WToOrig);
-				}
-
-				// Trace connected 1D rim components and pick the highest medial neckline loop
-				TMap<int32, TArray<int32, TInlineAllocator<4>>> RimAdj;
-				for (const TPair<int32, int32>& E : CandWEdges)
-				{
-					RimAdj.FindOrAdd(E.Key).AddUnique(E.Value);
-					RimAdj.FindOrAdd(E.Value).AddUnique(E.Key);
-				}
-				TSet<int32> VisitedW;
-				TArray<int32> BestChainW;
-				double BestChainScore = -DBL_MAX;
-				for (const auto& KV : RimAdj)
-				{
-					if (VisitedW.Contains(KV.Key)) continue;
-					TArray<int32> CompW;
-					TArray<int32> Q;
-					Q.Add(KV.Key);
-					VisitedW.Add(KV.Key);
-					for (int32 qi = 0; qi < Q.Num(); ++qi)
-					{
-						const int32 Cur = Q[qi];
-						CompW.Add(Cur);
-						if (const auto* Nbs = RimAdj.Find(Cur))
-						{
-							for (int32 Nb : *Nbs)
-							{
-								if (!VisitedW.Contains(Nb)) { VisitedW.Add(Nb); Q.Add(Nb); }
-							}
-						}
-					}
-					if (CompW.Num() < 4) continue;
-					double MinL = DBL_MAX, MaxL = -DBL_MAX, SumElev = 0.0, MaxFwd = -DBL_MAX;
-					for (int32 w : CompW)
-					{
-						const FVector Rel = WPts[w] - TorsoOrigin;
-						const double L = FVector::DotProduct(Rel, TorsoLeft);
-						MinL = FMath::Min(MinL, L);
-						MaxL = FMath::Max(MaxL, L);
-						SumElev += FVector::DotProduct(Rel, TorsoUp);
-						MaxFwd = FMath::Max(MaxFwd, FVector::DotProduct(Rel, TorsoFwd));
-					}
-					const bool bSpansMid = (MinL <= 3.5 && MaxL >= -3.5);
-					const double MeanElev = SumElev / static_cast<double>(CompW.Num());
-					const double Score = (bSpansMid ? 10000.0 : -5000.0) + MeanElev * 20.0 + static_cast<double>(CompW.Num()) * 2.0 + MaxFwd;
-					if (Score > BestChainScore)
-					{
-						BestChainScore = Score;
-						BestChainW = MoveTemp(CompW);
-					}
-				}
-				if (BestChainW.Num() < 4)
-				{
-					return FailWith(TEXT("OPEN_NECKLINE_NO_RIM_LOOP_FOUND"), TEXT("Could not locate an open or folded 1D neckline rim loop in the upper-chest band."));
-				}
-
-				// Order BestChainW along connected rim edges so consecutive vertices form 1D border segments
-				TSet<int32> CompSet(BestChainW);
-				int32 StartW = BestChainW[0];
-				for (int32 w : BestChainW)
-				{
-					if (const auto* Nbs = RimAdj.Find(w); Nbs && Nbs->Num() == 1) { StartW = w; break; }
-				}
-				TArray<int32> OrderedW;
-				OrderedW.Reserve(BestChainW.Num());
-				TSet<int32> Walked;
-				int32 CurW = StartW;
-				while (CurW != INDEX_NONE && !Walked.Contains(CurW))
-				{
-					Walked.Add(CurW);
-					OrderedW.Add(CurW);
-					int32 NextW = INDEX_NONE;
-					if (const auto* Nbs = RimAdj.Find(CurW))
-					{
-						for (int32 Nb : *Nbs)
-						{
-							if (CompSet.Contains(Nb) && !Walked.Contains(Nb)) { NextW = Nb; break; }
-						}
-					}
-					CurW = NextW;
-				}
-				double RimTopElev = -DBL_MAX, RimHalfSpanLat = 4.0;
-				for (int32 w : OrderedW)
-				{
-					if (const int32* OrigPtr = WToOrig.Find(w); OrigPtr && GarmGeo.WorldPositions.IsValidIndex(*OrigPtr))
-					{
-						OrderedRimVerts.Add(*OrigPtr);
-						const FVector Rel = GarmGeo.WorldPositions[*OrigPtr] - TorsoOrigin;
-						RimTopElev = FMath::Max(RimTopElev, FVector::DotProduct(Rel, TorsoUp));
-						RimHalfSpanLat = FMath::Max(RimHalfSpanLat, FMath::Abs(FVector::DotProduct(Rel, TorsoLeft)));
-					}
-				}
-				if (OrderedRimVerts.Num() < 4)
-				{
-					return FailWith(TEXT("OPEN_NECKLINE_NO_RIM_LOOP_FOUND"), TEXT("Ordered neckline rim had fewer than 4 valid vertices."));
-				}
-
-				// Split 1D neckline rim into Shoulder Saddles (anchored) vs Free Anterior Neckline Rim (allowed to gape!)
-				TBitArray<> IsAnteriorRim(false, OrderedRimVerts.Num());
-				for (int32 ri = 0; ri < OrderedRimVerts.Num(); ++ri)
-				{
-					const int32 gv = OrderedRimVerts[ri];
-					const FVector Rel = GarmGeo.WorldPositions[gv] - TorsoOrigin;
-					const double E = FVector::DotProduct(Rel, TorsoUp);
-					const double L = FMath::Abs(FVector::DotProduct(Rel, TorsoLeft));
-					const double F = FVector::DotProduct(Rel, TorsoFwd);
-					if (E >= RimTopElev - 4.5 && L >= RimHalfSpanLat * 0.42)
-					{
-						ShoulderSaddleVerts.Add(gv);
-					}
-					if (F >= ChestMidFwd && L <= RimHalfSpanLat * 0.85)
-					{
-						AnteriorRimVerts.Add(gv);
-						IsAnteriorRim[ri] = true;
-					}
-				}
-				if (AnteriorRimVerts.IsEmpty())
-				{
-					// Fallback: all anterior-most half of ordered rim vertices
-					for (int32 ri = 0; ri < OrderedRimVerts.Num(); ++ri)
-					{
-						const int32 gv = OrderedRimVerts[ri];
-						if (FVector::DotProduct(GarmGeo.WorldPositions[gv] - TorsoOrigin, TorsoFwd) >= ChestMidFwd - 2.0)
-						{
-							AnteriorRimVerts.Add(gv);
-							IsAnteriorRim[ri] = true;
-						}
-					}
-				}
-				for (int32 ri = 0; ri < OrderedRimVerts.Num(); ++ri)
-				{
-					const int32 NextRi = (ri + 1) % OrderedRimVerts.Num();
-					if (NextRi == 0 && FVector::DistSquared(GarmGeo.WorldPositions[OrderedRimVerts[ri]], GarmGeo.WorldPositions[OrderedRimVerts[0]]) > 8.0 * 8.0)
-					{
-						continue;
-					}
-					if (IsAnteriorRim[ri] || IsAnteriorRim[NextRi])
-					{
-						AnteriorRimEdges.Add(TPair<int32, int32>(OrderedRimVerts[ri], OrderedRimVerts[NextRi]));
-					}
-				}
-
-				Report.DetectedNecklineRimVertexCount = OrderedRimVerts.Num();
-				Report.AnteriorRimVertexCount = AnteriorRimVerts.Num();
-				Report.ShoulderSaddleVertexCount = ShoulderSaddleVerts.Num();
-
-			} // end cp == 0 neckline rim extraction
-
-			// Build exact torso-only body triangle spatial grid ONCE per checkpoint for exact nearest-surface
-			// distances (zero strided subsampling gap floor on MetaHumans!) AND 1D edge-vs-triangle pierce tests!
-			FActualGpuMeshReadbackData TorsoBodyGeo;
-			TorsoBodyGeo.WorldPositions = BodyGeo.WorldPositions;
-			TorsoBodyGeo.WorldNormals = BodyGeo.WorldNormals;
-			TorsoBodyGeo.Indices = BodyGeo.Indices;
-			TorsoBodyGeo.ValidSectionVertexMask.Init(true, BodyGeo.WorldPositions.Num());
-			for (int32 bv = 0; bv < BodyGeo.WorldPositions.Num(); ++bv)
-			{
-				const bool bValidSec = !BodyGeo.ValidSectionVertexMask.IsValidIndex(bv) || BodyGeo.ValidSectionVertexMask[bv];
-				const bool bNotArmHead = !(bUseBodyMask && BodyArmHeadVertMask[bv]);
-				TorsoBodyGeo.ValidSectionVertexMask[bv] = bValidSec && bNotArmHead;
-			}
-			FSurfaceTriangleGrid BodyGrid;
-			BodyGrid.Build(TorsoBodyGeo, TorsoOrigin, 3.5);
-			FIntVector BodyGridCellMin(INT32_MAX, INT32_MAX, INT32_MAX);
-			FIntVector BodyGridCellMax(INT32_MIN, INT32_MIN, INT32_MIN);
-			for (const auto& CellKV : BodyGrid.Cells)
-			{
-				BodyGridCellMin = BodyGridCellMin.ComponentMin(CellKV.Key);
-				BodyGridCellMax = BodyGridCellMax.ComponentMax(CellKV.Key);
-			}
-			auto QueryExactBodySurfaceDistCm = [&](const FVector& PtW) -> float
-			{
-				double BestD2 = DBL_MAX;
-				const FVector RelC = PtW - TorsoOrigin;
-				const FIntVector C(FMath::FloorToInt(RelC.X / BodyGrid.CellSizeCm), FMath::FloorToInt(RelC.Y / BodyGrid.CellSizeCm), FMath::FloorToInt(RelC.Z / BodyGrid.CellSizeCm));
-				// Expand shell-by-shell (Rad = 1..3), terminating early ONLY once BestD2 is provably within the searched
-				// shell radius (Rad * CellSizeCm) so a far corner hit in Rad=1 never skips a closer triangle in Rad=2!
-				for (int32 Rad = 1; Rad <= 3; ++Rad)
-				{
-					for (int32 dz = -Rad; dz <= Rad; ++dz)
-					{
-						for (int32 dy = -Rad; dy <= Rad; ++dy)
-						{
-							for (int32 dx = -Rad; dx <= Rad; ++dx)
-							{
-								if (Rad > 1 && FMath::Abs(dx) < Rad && FMath::Abs(dy) < Rad && FMath::Abs(dz) < Rad) continue;
-								if (const auto* Bucket = BodyGrid.Cells.Find(C + FIntVector(dx, dy, dz)))
-								{
-									for (int32 TIdx : *Bucket)
-									{
-										const FSurfaceTriangleGrid::FTri& T = BodyGrid.Tris[TIdx];
-										const FVector Closest = FMath::ClosestPointOnTriangleToPoint(PtW, T.P0, T.P1, T.P2);
-										BestD2 = FMath::Min(BestD2, FVector::DistSquared(PtW, Closest));
-									}
-								}
-							}
-						}
-					}
-					const double ShellMinDist = static_cast<double>(Rad) * BodyGrid.CellSizeCm;
-					if (BestD2 <= ShellMinDist * ShellMinDist)
-					{
-						break;
-					}
-				}
-				const double MaxGridBoundSq = FMath::Square(3.0 * BodyGrid.CellSizeCm);
-				if (BestD2 > MaxGridBoundSq)
-				{
-					for (int32 bi = 0; bi < UpperBodyPts.Num(); ++bi)
-					{
-						BestD2 = FMath::Min(BestD2, FVector::DistSquared(PtW, UpperBodyPts[bi]));
-					}
-				}
-				return (BestD2 < DBL_MAX * 0.5) ? static_cast<float>(FMath::Sqrt(BestD2)) : -1.0f;
-			};
-
-			if (cp == 0)
-			{
-				// Record exact per-vertex upright baseline anterior rim standoff from body surface
-				// (using paired per-vertex deltas eliminates cleavage-valley P75-P50 bias on frozen/pinned garments!)
-				BaseAnteriorRimStandoffsCm.SetNum(AnteriorRimVerts.Num());
-				for (int32 ai = 0; ai < AnteriorRimVerts.Num(); ++ai)
-				{
-					const int32 gv = AnteriorRimVerts[ai];
-					const float D = GarmGeo.WorldPositions.IsValidIndex(gv) ? QueryExactBodySurfaceDistCm(GarmGeo.WorldPositions[gv]) : 0.0f;
-					BaseAnteriorRimStandoffsCm[ai] = FMath::Max(0.0f, D);
-				}
-
-				VizUprightBody = UpperBodyPts;
-				VizUprightRim.Reserve(OrderedRimVerts.Num());
-				for (int32 gv : OrderedRimVerts)
-				{
-					if (GarmGeo.WorldPositions.IsValidIndex(gv)) VizUprightRim.Add(GarmGeo.WorldPositions[gv]);
-				}
-				PrevRimTorsoLocalPos.Init(FVector::ZeroVector, AnteriorRimVerts.Num());
-				PrevRimTorsoLocalValid.Init(false, AnteriorRimVerts.Num());
-				PrevRimGpuOffsetLocal.Init(FVector::ZeroVector, AnteriorRimVerts.Num());
-				PrevRimGpuOffsetValid.Init(false, AnteriorRimVerts.Num());
-
-				// Record upright rest-pose bend angle at every anterior neckline corner so authored square-neck,
-				// V-neck, or coarse quad-grid corners NEVER false-fire dynamic apex V-hook snag alerts!
-				const int32 NumInitEdges = AnteriorRimEdges.Num();
-				BaseRimCornerBendDeg.Init(0.0f, NumInitEdges);
-				for (int32 ei = 0; ei < NumInitEdges; ++ei)
-				{
-					const int32 NextEi = (ei + 1) % NumInitEdges;
-					if (NextEi == 0 && NumInitEdges < 3) continue;
-					const int32 VA = AnteriorRimEdges[ei].Key;
-					const int32 VB = AnteriorRimEdges[ei].Value;
-					const int32 VC = AnteriorRimEdges[NextEi].Value;
-					if (AnteriorRimEdges[NextEi].Key != VB || VA == VC) continue;
-					if (!GarmGeo.WorldPositions.IsValidIndex(VA) || !GarmGeo.WorldPositions.IsValidIndex(VB) || !GarmGeo.WorldPositions.IsValidIndex(VC)) continue;
-					const FVector D0 = (GarmGeo.WorldPositions[VB] - GarmGeo.WorldPositions[VA]).GetSafeNormal();
-					const FVector D1 = (GarmGeo.WorldPositions[VC] - GarmGeo.WorldPositions[VB]).GetSafeNormal();
-					if (!D0.IsNearlyZero() && !D1.IsNearlyZero())
-					{
-						BaseRimCornerBendDeg[ei] = ExtremePoseInternal::AngleDegBetween(D0, D1);
-					}
-				}
-			}
-
-			// Compute checkpoint metrics
-			FOpenNecklineCheckpointSample Samp;
-			Samp.TimeSec = TargetT;
-			// Measure BOTH full pelvis->neck torso pitch AND upper-chest (spine_04/spine_03 -> neck_01) pitch
-			// so curved-spine kitchen-sink / dishwashing forward leans register true upper-chest gravity pitch!
-			FVector EffectiveChestUp = TorsoUp;
-			float EffectivePitchDeg = ExtremePoseInternal::AngleDegBetween(TorsoUp, FVector::UpVector);
-			if (USkeletalMeshComponent* BSkel = WeakBodySkel.Get(); IsValid(BSkel) &&
-				Bones.SpineMid != INDEX_NONE && Bones.Neck != INDEX_NONE &&
-				Bones.SpineMid < BSkel->GetNumComponentSpaceTransforms() && Bones.Neck < BSkel->GetNumComponentSpaceTransforms())
-			{
-				const FTransform CompXf = BSkel->GetComponentTransform();
-				const FVector PSpine = BSkel->GetBoneTransform(Bones.SpineMid, CompXf).GetLocation();
-				const FVector PNeck = BSkel->GetBoneTransform(Bones.Neck, CompXf).GetLocation();
-				const FVector UpperVec = PNeck - PSpine;
-				if (UpperVec.SizeSquared() >= 25.0)
-				{
-					const FVector UpperDir = UpperVec.GetSafeNormal();
-					const float UpperPitchDeg = ExtremePoseInternal::AngleDegBetween(UpperDir, FVector::UpVector);
-					if (UpperPitchDeg > EffectivePitchDeg)
-					{
-						EffectivePitchDeg = UpperPitchDeg;
-						EffectiveChestUp = UpperDir;
-					}
-				}
-			}
-			// Derive upper-chest anterior normal perpendicular to EffectiveChestUp & TorsoLeft for forward-facing check
-			const FVector EffectiveChestFwd = FVector::CrossProduct(TorsoLeft, EffectiveChestUp).GetSafeNormal();
-			const FVector CheckFwd = (!EffectiveChestFwd.IsNearlyZero() && FVector::DotProduct(EffectiveChestFwd, TorsoFwd) > 0.0)
-				? EffectiveChestFwd
-				: (!EffectiveChestFwd.IsNearlyZero() ? -EffectiveChestFwd : TorsoFwd);
-			Samp.TorsoPitchFromUpDeg = EffectivePitchDeg;
-			Samp.bTorsoFacingDown = (FVector::DotProduct(CheckFwd, -FVector::UpVector) > 0.25);
-			{
-				// Torso axial twist relative to upright baseline LeftAxis projected onto horizontal plane
-				const FVector BaseLH = FVector(BaselineLeftAxis.X, BaselineLeftAxis.Y, 0.0).GetSafeNormal();
-				const FVector CurLH = FVector(TorsoLeft.X, TorsoLeft.Y, 0.0).GetSafeNormal();
-				Samp.TorsoAxialTwistDeg = (!BaseLH.IsNearlyZero() && !CurLH.IsNearlyZero())
-					? ExtremePoseInternal::AngleDegBetween(BaseLH, CurLH)
-					: 0.0f;
-			}
-
-			// 1. Shoulder-saddle P90 clearance (mm) using exact body triangle distance
-			if (ShoulderSaddleVerts.Num() > 0 && BodyGrid.Tris.Num() > 0)
-			{
-				TArray<float> ShDistsMm;
-				ShDistsMm.Reserve(ShoulderSaddleVerts.Num());
-				float WorstShDistMm = -1.0f;
-				int32 WorstShVert = INDEX_NONE;
-				for (int32 gv : ShoulderSaddleVerts)
-				{
-					if (!GarmGeo.WorldPositions.IsValidIndex(gv)) continue;
-					const float DistCm = QueryExactBodySurfaceDistCm(GarmGeo.WorldPositions[gv]);
-					if (DistCm >= 0.0f)
-					{
-						const float DistMm = DistCm * 10.0f;
-						ShDistsMm.Add(DistMm);
-						if (DistMm > WorstShDistMm) { WorstShDistMm = DistMm; WorstShVert = gv; }
-					}
-				}
-				if (ShDistsMm.Num() > 0)
-				{
-					ShDistsMm.Sort();
-					Samp.ShoulderSaddleGapP90Mm = ShDistsMm[FMath::Clamp(FMath::FloorToInt(0.90f * (ShDistsMm.Num() - 1)), 0, ShDistsMm.Num() - 1)];
-					if (Config.MaxAllowedShoulderSaddleGapMm > 0.0f && Samp.ShoulderSaddleGapP90Mm > Config.MaxAllowedShoulderSaddleGapMm)
-					{
-						FOpticsVertexOffender Off;
-						Off.VertexIndex = WorstShVert;
-						Off.FrameIndex = cp;
-						Off.IssueType = TEXT("SHOULDER_SADDLE_FLOAT");
-						Off.RegionName = TEXT("ShoulderSaddle");
-						if (GarmGeo.WorldPositions.IsValidIndex(WorstShVert)) Off.LocationCm = GarmGeo.WorldPositions[WorstShVert];
-						Off.SeverityMm = Samp.ShoulderSaddleGapP90Mm;
-						Off.SecondaryMetricMm = Config.MaxAllowedShoulderSaddleGapMm;
-						Off.Detail = FString::Printf(TEXT("cp=%d(t=%.2fs) ShoulderSaddleGapP90=%.1fmm > %.1fmm"), cp, TargetT, Samp.ShoulderSaddleGapP90Mm, Config.MaxAllowedShoulderSaddleGapMm);
-						PushBoundedOpticsOffender(AllOffenders, MoveTemp(Off), 24);
-					}
-				}
-			}
-
-			// 2. Free anterior neckline gape (mm via paired per-vertex deltas), strictly CPU-to-CPU fine-substep snap (mm)
-			//    + separate checkpoint-to-checkpoint GPU deformer offset delta (prevents smooth steady-state GPU deformers
-			//    from creating fake CPU-vs-GPU teleport snaps while still catching true GPU deformer teleport snaps!),
-			//    and signed Rim-to-Apex margins (mm).
-			{
-				FActualGpuMeshReadbackData CpuSnapGarm;
-				const bool bNeedCpuCopy = GarmGeo.bReadFromGpuVram && WeakGarmSkinned.IsValid() &&
-					ExtractActualWorldGeometryForPrimitive(WeakGarmSkinned.Get(), CpuSnapGarm) &&
-					CpuSnapGarm.WorldPositions.Num() == GarmGeo.WorldPositions.Num();
-				const FActualGpuMeshReadbackData& SnapSource = bNeedCpuCopy ? CpuSnapGarm : GarmGeo;
-				SampleFineRimSnap(SnapSource, CurFrame, IntervalMaxRimSnapMm, IntervalWorstSnapVert);
-
-				// Track checkpoint-to-checkpoint change in (GPU - CPU) deformer offset so true GPU deformer snaps are caught
-				// without ever penalizing a smooth steady-state GPU contact offset!
-				if (bNeedCpuCopy)
-				{
-					for (int32 ai = 0; ai < AnteriorRimVerts.Num(); ++ai)
-					{
-						const int32 gv = AnteriorRimVerts[ai];
-						if (!GarmGeo.WorldPositions.IsValidIndex(gv) || !CpuSnapGarm.WorldPositions.IsValidIndex(gv)) continue;
-						const FVector DeltaW = GarmGeo.WorldPositions[gv] - CpuSnapGarm.WorldPositions[gv];
-						const FVector GpuOffLocal(
-							FVector::DotProduct(DeltaW, TorsoLeft),
-							FVector::DotProduct(DeltaW, TorsoFwd),
-							FVector::DotProduct(DeltaW, TorsoUp));
-						if (cp > 0 && PrevRimGpuOffsetValid.IsValidIndex(ai) && PrevRimGpuOffsetValid[ai])
-						{
-							const float GpuDeltaSnapMm = static_cast<float>(FVector::Distance(GpuOffLocal, PrevRimGpuOffsetLocal[ai]) * 10.0);
-							if (GpuDeltaSnapMm > IntervalMaxRimSnapMm)
-							{
-								IntervalMaxRimSnapMm = GpuDeltaSnapMm;
-								IntervalWorstSnapVert = gv;
-							}
-						}
-						if (PrevRimGpuOffsetLocal.IsValidIndex(ai))
-						{
-							PrevRimGpuOffsetLocal[ai] = GpuOffLocal;
-							PrevRimGpuOffsetValid[ai] = true;
-						}
-					}
-				}
-			}
-			Samp.RimSingleStepSnapMm = (cp > 0) ? IntervalMaxRimSnapMm : 0.0f;
-			if (cp > 0 && Config.MaxAllowedRimSingleStepSnapMm > 0.0f && Samp.RimSingleStepSnapMm > Config.MaxAllowedRimSingleStepSnapMm && AnteriorRimVerts.Num() > 0)
-			{
-				const int32 SnapVert = GarmGeo.WorldPositions.IsValidIndex(IntervalWorstSnapVert) ? IntervalWorstSnapVert : AnteriorRimVerts[0];
-				FOpticsVertexOffender Off;
-				Off.VertexIndex = SnapVert;
-				Off.FrameIndex = cp;
-				Off.IssueType = TEXT("NECKLINE_RIM_SNAP");
-				Off.RegionName = TEXT("AnteriorNecklineRim");
-				if (GarmGeo.WorldPositions.IsValidIndex(SnapVert)) Off.LocationCm = GarmGeo.WorldPositions[SnapVert];
-				Off.SeverityMm = Samp.RimSingleStepSnapMm;
-				Off.SecondaryMetricMm = Config.MaxAllowedRimSingleStepSnapMm;
-				Off.Detail = FString::Printf(TEXT("cp=%d(t=%.2fs) Neckline rim peak ~30Hz single-step jump=%.1fmm (> %.1fmm)"), cp, TargetT, Samp.RimSingleStepSnapMm, Config.MaxAllowedRimSingleStepSnapMm);
-				PushBoundedOpticsOffender(AllOffenders, MoveTemp(Off), 24);
-			}
-
-			TArray<float> AntGapeDeltasMm;
-			AntGapeDeltasMm.Reserve(AnteriorRimVerts.Num());
-			const FVector LeftApexLocal(
-				FVector::DotProduct(LeftApexW - TorsoOrigin, TorsoLeft),
-				FVector::DotProduct(LeftApexW - TorsoOrigin, TorsoFwd),
-				FVector::DotProduct(LeftApexW - TorsoOrigin, TorsoUp));
-			const FVector RightApexLocal(
-				FVector::DotProduct(RightApexW - TorsoOrigin, TorsoLeft),
-				FVector::DotProduct(RightApexW - TorsoOrigin, TorsoFwd),
-				FVector::DotProduct(RightApexW - TorsoOrigin, TorsoUp));
-
-			double BestLeftMarginMm = 25.0;
-			double BestRightMarginMm = 25.0;
-			double BestLeftLatDistCm = DBL_MAX;
-			double BestRightLatDistCm = DBL_MAX;
-			bool bGotLeftMargin = false, bGotRightMargin = false;
-			for (int32 ai = 0; ai < AnteriorRimVerts.Num(); ++ai)
-			{
-				const int32 gv = AnteriorRimVerts[ai];
-				if (!GarmGeo.WorldPositions.IsValidIndex(gv)) continue;
-				const FVector& GP = GarmGeo.WorldPositions[gv];
-				const FVector Rel = GP - TorsoOrigin;
-				const FVector LocalP(FVector::DotProduct(Rel, TorsoLeft), FVector::DotProduct(Rel, TorsoFwd), FVector::DotProduct(Rel, TorsoUp));
-
-				// Paired per-vertex anterior standoff delta vs upright baseline (mm; zero cleavage-valley quantile bias!)
-				const float CurDistCm = QueryExactBodySurfaceDistCm(GP);
-				if (CurDistCm >= 0.0f && BaseAnteriorRimStandoffsCm.IsValidIndex(ai))
-				{
-					AntGapeDeltasMm.Add(FMath::Max(0.0f, (CurDistCm - BaseAnteriorRimStandoffsCm[ai]) * 10.0f));
-				}
-
-				// Signed Rim-to-Apex margin (mm): positive when rim sits superior/medial covering the apex; negative when slipped laterally/inferiorly past apex!
-				if (LocalP.X >= 0.0)
-				{
-					const double LatDistCm = FMath::Abs(LocalP.X - LeftApexLocal.X);
-					if (LatDistCm <= 10.0 && (!bGotLeftMargin || LatDistCm < BestLeftLatDistCm))
-					{
-						// Project rim offset relative to apex along the superior-medial cover vector (+Up + inward -Lat)
-						BestLeftMarginMm = ((LocalP.Z - LeftApexLocal.Z) * 0.85 + (LeftApexLocal.X - LocalP.X) * 0.35) * 10.0;
-						BestLeftLatDistCm = LatDistCm;
-						bGotLeftMargin = true;
-					}
-				}
-				if (LocalP.X <= 0.0)
-				{
-					const double LatDistCm = FMath::Abs(LocalP.X - RightApexLocal.X);
-					if (LatDistCm <= 10.0 && (!bGotRightMargin || LatDistCm < BestRightLatDistCm))
-					{
-						BestRightMarginMm = ((LocalP.Z - RightApexLocal.Z) * 0.85 + (LocalP.X - RightApexLocal.X) * 0.35) * 10.0;
-						BestRightLatDistCm = LatDistCm;
-						bGotRightMargin = true;
-					}
-				}
-			}
-			if (AntGapeDeltasMm.Num() > 0)
-			{
-				AntGapeDeltasMm.Sort();
-				Samp.AnteriorNecklineGapeMm = AntGapeDeltasMm[FMath::Clamp(FMath::FloorToInt(0.75f * (AntGapeDeltasMm.Num() - 1)), 0, AntGapeDeltasMm.Num() - 1)];
-			}
-			Samp.LeftRimToApexMarginMm = bGotLeftMargin ? static_cast<float>(BestLeftMarginMm) : 25.0f;
-			Samp.RightRimToApexMarginMm = bGotRightMargin ? static_cast<float>(BestRightMarginMm) : 25.0f;
-			Samp.bAnySideGrazingApex = (FMath::Abs(Samp.LeftRimToApexMarginMm) <= 12.0f || FMath::Abs(Samp.RightRimToApexMarginMm) <= 12.0f);
-			Samp.bAnySideSlippedPastApex = (Samp.LeftRimToApexMarginMm < -12.0f || Samp.RightRimToApexMarginMm < -12.0f);
-
-			// 3. 1D anterior neckline rim V-hook snag kink angle (deg) within 8 cm of either live breast apex
-			//    (includes closed-loop wrap-around (Last -> 0) so a kink at vertex 0 is never missed!)
-			const int32 NumAntEdges = AnteriorRimEdges.Num();
-			for (int32 ei = 0; ei < NumAntEdges; ++ei)
-			{
-				const int32 NextEi = (ei + 1) % NumAntEdges;
-				if (NextEi == 0 && NumAntEdges < 3) continue;
-				const int32 VA = AnteriorRimEdges[ei].Key;
-				const int32 VB = AnteriorRimEdges[ei].Value;
-				const int32 VC = AnteriorRimEdges[NextEi].Value;
-				if (AnteriorRimEdges[NextEi].Key != VB || VA == VC) continue;
-				if (!GarmGeo.WorldPositions.IsValidIndex(VA) || !GarmGeo.WorldPositions.IsValidIndex(VB) || !GarmGeo.WorldPositions.IsValidIndex(VC)) continue;
-				const FVector& PA = GarmGeo.WorldPositions[VA];
-				const FVector& PB = GarmGeo.WorldPositions[VB];
-				const FVector& PC = GarmGeo.WorldPositions[VC];
-				const bool bNearApex = (FVector::DistSquared(PB, LeftApexW) <= 8.0 * 8.0) || (FVector::DistSquared(PB, RightApexW) <= 8.0 * 8.0);
-				if (!bNearApex) continue;
-				const FVector D0 = (PB - PA).GetSafeNormal();
-				const FVector D1 = (PC - PB).GetSafeNormal();
-				if (D0.IsNearlyZero() || D1.IsNearlyZero()) continue;
-				const float RawKinkDeg = ExtremePoseInternal::AngleDegBetween(D0, D1);
-				// Subtract authored rest-pose neckline bend angle so square-neck/V-neck corners never false-fire!
-				const float BaseBendDeg = BaseRimCornerBendDeg.IsValidIndex(ei) ? BaseRimCornerBendDeg[ei] : 0.0f;
-				const float KinkDeg = FMath::Max(0.0f, RawKinkDeg - BaseBendDeg);
-				if (KinkDeg > Samp.RimApexSnagKinkDeg)
-				{
-					Samp.RimApexSnagKinkDeg = KinkDeg;
-					if (Config.MaxAllowedRimSnagKinkDeg > 0.0f && KinkDeg > Config.MaxAllowedRimSnagKinkDeg)
-					{
-						FOpticsVertexOffender Off;
-						Off.VertexIndex = VB;
-						Off.FrameIndex = cp;
-						Off.IssueType = TEXT("NECKLINE_RIM_VHOOK_SNAG");
-						Off.RegionName = TEXT("ApexRim");
-						Off.LocationCm = PB;
-						Off.SeverityMm = KinkDeg;
-						Off.SecondaryMetricMm = Config.MaxAllowedRimSnagKinkDeg;
-						Off.Detail = FString::Printf(TEXT("cp=%d(t=%.2fs) Neckline rim V-hook kink=%.1fdeg > %.1fdeg near breast apex"), cp, TargetT, KinkDeg, Config.MaxAllowedRimSnagKinkDeg);
-						PushBoundedOpticsOffender(AllOffenders, MoveTemp(Off), 24);
-					}
-				}
-			}
-
-			// 4. Exact 1D neckline border edge-segment vs live body breast/chest triangle pierce test
-			//    Queries the segment AABB clamped to BodyGrid's populated cell bounds [BodyGridCellMin, BodyGridCellMax]
-			//    so long chords > 7 cm never miss AND exploded cloth vertices can never freeze the editor!
-			if (AnteriorRimEdges.Num() > 0 && BodyGrid.Tris.Num() > 0 && BodyGridCellMin.X <= BodyGridCellMax.X)
-			{
-				for (const TPair<int32, int32>& Edge : AnteriorRimEdges)
-				{
-					if (!GarmGeo.WorldPositions.IsValidIndex(Edge.Key) || !GarmGeo.WorldPositions.IsValidIndex(Edge.Value)) continue;
-					const FVector& PA = GarmGeo.WorldPositions[Edge.Key];
-					const FVector& PB = GarmGeo.WorldPositions[Edge.Value];
-					if (PA.ContainsNaN() || PB.ContainsNaN() || PA.GetAbsMax() > 1.0e5 || PB.GetAbsMax() > 1.0e5) continue;
-					const FVector Mid = 0.5 * (PA + PB);
-					// Only audit anterior chest/breast zone (exclude high back-neck collar/shoulder tangency)
-					if (FVector::DotProduct(Mid - TorsoOrigin, TorsoFwd) < ChestMidFwd) continue;
-					const FVector RelMin = PA.ComponentMin(PB) - TorsoOrigin;
-					const FVector RelMax = PA.ComponentMax(PB) - TorsoOrigin;
-					const FIntVector RawMin(
-						FMath::FloorToInt(RelMin.X / BodyGrid.CellSizeCm) - 1,
-						FMath::FloorToInt(RelMin.Y / BodyGrid.CellSizeCm) - 1,
-						FMath::FloorToInt(RelMin.Z / BodyGrid.CellSizeCm) - 1);
-					const FIntVector RawMax(
-						FMath::FloorToInt(RelMax.X / BodyGrid.CellSizeCm) + 1,
-						FMath::FloorToInt(RelMax.Y / BodyGrid.CellSizeCm) + 1,
-						FMath::FloorToInt(RelMax.Z / BodyGrid.CellSizeCm) + 1);
-					const FIntVector CMin = RawMin.ComponentMax(BodyGridCellMin);
-					const FIntVector CMax = RawMax.ComponentMin(BodyGridCellMax);
-					if (CMin.X > CMax.X || CMin.Y > CMax.Y || CMin.Z > CMax.Z) continue;
-					bool bEdgePierced = false;
-					float EdgePenMm = 0.0f;
-					TSet<int32> SeenTris;
-					for (int32 cz = CMin.Z; cz <= CMax.Z && !bEdgePierced; ++cz)
-					{
-						for (int32 cy = CMin.Y; cy <= CMax.Y && !bEdgePierced; ++cy)
-						{
-							for (int32 cx = CMin.X; cx <= CMax.X && !bEdgePierced; ++cx)
-							{
-								if (const auto* Bucket = BodyGrid.Cells.Find(FIntVector(cx, cy, cz)))
-								{
-									for (int32 TIdx : *Bucket)
-									{
-										bool bAlready = false;
-										SeenTris.Add(TIdx, &bAlready);
-										if (bAlready) continue;
-										const FSurfaceTriangleGrid::FTri& BT = BodyGrid.Tris[TIdx];
-										if (FVector::DotProduct(BT.OutN, TorsoFwd) < 0.20) continue; // Anterior chest/breast triangles
-										double HitT = 0.0;
-										FVector HitP = FVector::ZeroVector;
-										if (OpenNecklineInternal::SegmentHitsTriangleStrict(PA, PB, BT.P0, BT.P1, BT.P2, HitT, HitP))
-										{
-											// Signed penetration depth of the deeper endpoint behind the hit triangle's outward normal
-											const double DepA = -FVector::DotProduct(PA - HitP, BT.OutN);
-											const double DepB = -FVector::DotProduct(PB - HitP, BT.OutN);
-											const float PenMm = static_cast<float>(FMath::Max(DepA, DepB) * 10.0);
-											if (PenMm >= 2.0f)
-											{
-												bEdgePierced = true;
-												EdgePenMm = PenMm;
-												break;
-											}
-										}
-									}
-								}
-							}
-						}
-					}
-					if (bEdgePierced)
-					{
-						++Samp.RimEdgeBreastPierceCount;
-						Samp.WorstRimEdgePierceDepthMm = FMath::Max(Samp.WorstRimEdgePierceDepthMm, EdgePenMm);
-						FOpticsVertexOffender Off;
-						Off.VertexIndex = Edge.Key;
-						Off.FrameIndex = cp;
-						Off.IssueType = TEXT("NECKLINE_RIM_EDGE_PIERCE");
-						Off.RegionName = TEXT("AnteriorNecklineRim");
-						Off.LocationCm = Mid;
-						Off.SeverityMm = EdgePenMm;
-						Off.Detail = FString::Printf(TEXT("cp=%d(t=%.2fs) Neckline border edge [%d-%d] pierces body breast triangle (depth=%.1fmm)"), cp, TargetT, Edge.Key, Edge.Value, EdgePenMm);
-						PushBoundedOpticsOffender(AllOffenders, MoveTemp(Off), 24);
-					}
-				}
-			}
-
-			if (Samp.TorsoPitchFromUpDeg > VizBestLeanPitch)
-			{
-				VizBestLeanPitch = Samp.TorsoPitchFromUpDeg;
-				VizLeanBody = UpperBodyPts;
-				VizLeanRim.Reset();
-				VizLeanRim.Reserve(OrderedRimVerts.Num());
-				for (int32 gv : OrderedRimVerts)
-				{
-					if (GarmGeo.WorldPositions.IsValidIndex(gv)) VizLeanRim.Add(GarmGeo.WorldPositions[gv]);
-				}
-				VizLeanLeftApex = LeftApexW;
-				VizLeanRightApex = RightApexW;
-			}
-
-			Checkpoints.Add(Samp);
-		}
-
-		FOpenNecklineOpticsReport FinalReport = EvaluateOpenNecklineFromCheckpoints(Checkpoints, Config);
-		FinalReport.bUsedHardwareRhi = Report.bUsedHardwareRhi;
-		FinalReport.bSteppedLiveClothSimulation = Report.bSteppedLiveClothSimulation;
-		FinalReport.bUsedGpuVramCheckpoints = Report.bUsedGpuVramCheckpoints;
-		FinalReport.TotalSimulatedSubsteps = TotalSubsteps;
-		FinalReport.BodyTargetName = Report.BodyTargetName;
-		FinalReport.GarmentTargetName = Report.GarmentTargetName;
-		FinalReport.AnimationName = Report.AnimationName;
-		FinalReport.DetectedNecklineRimVertexCount = Report.DetectedNecklineRimVertexCount;
-		FinalReport.AnteriorRimVertexCount = Report.AnteriorRimVertexCount;
-		FinalReport.ShoulderSaddleVertexCount = Report.ShoulderSaddleVertexCount;
-
-		FinalizeTopOpticsOffenders(AllOffenders, 16);
-		FinalReport.TopOffenders = MoveTemp(AllOffenders);
-
-		if (!Config.OptionalDiagnosticStripPngPath.IsEmpty() && VizUprightBody.Num() > 0)
-		{
-			if (OpenNecklineInternal::ComposeOpenNecklineStripPng(
-				Config.OptionalDiagnosticStripPngPath,
-				Config.StripResolution,
-				FinalReport,
-				VizUprightBody,
-				VizUprightRim,
-				VizLeanBody.Num() > 0 ? VizLeanBody : VizUprightBody,
-				VizLeanRim.Num() > 0 ? VizLeanRim : VizUprightRim,
-				VizLeanLeftApex,
-				VizLeanRightApex,
-				VizFwdAxis,
-				VizLeftAxis,
-				VizUpAxis))
-			{
-				FinalReport.DiagnosticStripPngPath = FPaths::ConvertRelativePathToFull(Config.OptionalDiagnosticStripPngPath);
-			}
-		}
-
-		FinalReport.SummaryLog = FString::Printf(
-			TEXT("[AgentDataOptics — OpenNeckline] %s (%s) Body=%s Garment=%s Anim=%s Checkpoints=%d RHI=%s LiveCloth=%d | Rim=%d(Ant=%d,Shldr=%d) | Pitch=%.1fdeg Twist=%.1fdeg | ShldrGap=%.1fmm AntGape=%.1fmm | MinMargin=%+.1fmm Snap=%.1fmm Kink=%.1fdeg Pierce=%d(%.1fmm) | Graze=%d Slip=%d CleanRecov=%d HonestCatch=%d"),
-			FinalReport.bPassed ? TEXT("PASS") : TEXT("FAIL"),
-			*FinalReport.FailureCode,
-			*FinalReport.BodyTargetName,
-			*FinalReport.GarmentTargetName,
-			*FinalReport.AnimationName,
-			FinalReport.EvaluatedCheckpointCount,
-			FinalReport.bUsedHardwareRhi ? TEXT("GPU") : TEXT("CPU"),
-			FinalReport.bSteppedLiveClothSimulation ? 1 : 0,
-			FinalReport.DetectedNecklineRimVertexCount,
-			FinalReport.AnteriorRimVertexCount,
-			FinalReport.ShoulderSaddleVertexCount,
-			FinalReport.PeakTorsoPitchFromUpDeg,
-			FinalReport.PeakTorsoAxialTwistDeg,
-			FinalReport.PeakShoulderSaddleGapP90Mm,
-			FinalReport.PeakAnteriorNecklineGapeMm,
-			FinalReport.MinRimToApexMarginMm,
-			FinalReport.PeakRimSingleStepSnapMm,
-			FinalReport.PeakRimApexSnagKinkDeg,
-			FinalReport.PeakRimEdgeBreastPierceCount,
-			FinalReport.WorstRimEdgePierceDepthMm,
-			FinalReport.bDetectedApexGrazing ? 1 : 0,
-			FinalReport.bDetectedRimSlippedPastApex ? 1 : 0,
-			FinalReport.bRecoveredCleanlyOnStandUp ? 1 : 0,
-			FinalReport.bHonestlyCaughtUnderBustOnStandUp ? 1 : 0);
-		OpenNecklineInternal::PopulateOpenNecklineJson(FinalReport);
 		return FinalReport;
 	}
 }

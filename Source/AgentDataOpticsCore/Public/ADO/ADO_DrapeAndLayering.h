@@ -53,13 +53,13 @@ namespace ADO_NS
 		/** Max allowed radial 90th-percentile gap (mm) between an optional cinch belt and the underlying garment before flagging CINCH_FLOATING_BAND (default 18.0 mm). */
 		float MaxAllowedCinchHorizonGapP90Mm = 18.0f;
 
-		/** Max allowed anterior waist/abdomen outward pouch bulge (mm) ahead of the bust-to-pelvis plumb chord before flagging WAIST_POUCH_BUCKLE_OVERHANG when paired with a sharp lower fold lip (default 16.0 mm; <= 0 disables). */
+		/** Max allowed anterior waist/abdomen outward pouch bulge (mm) ahead of the bust-to-pelvis plumb chord before flagging CLOTH_BUCKLED_OR_FOLDED when paired with a sharp lower fold lip (default 16.0 mm; <= 0 disables). */
 		float MaxAllowedWaistPouchBulgeMm = 16.0f;
 
-		/** Max allowed backward/inward lower fold-lip angle (deg) beneath a protruding waist pouch before flagging WAIST_POUCH_BUCKLE_OVERHANG (default 38.0 deg; <= 0 disables). */
+		/** Max allowed backward/inward lower fold-lip angle (deg) beneath a protruding waist pouch before flagging CLOTH_BUCKLED_OR_FOLDED (default 38.0 deg; <= 0 disables). */
 		float MaxAllowedWaistPouchLipDeg = 38.0f;
 
-		/** Minimum expected ribcage-relative local bust-mound anterior relief travel (mm) during walk-cycle breast sway (>= 6 mm excursion) on unbelted woven garments so dead/frozen mid-air bust pockets flag BODICE_DEAD_FROZEN_SWAY_POCKET (default 1.2 mm; <= 0 disables). */
+		/** Minimum expected ribcage-relative local bust-mound anterior relief travel (mm) during walk-cycle breast sway (>= 6 mm excursion) on unbelted woven garments so dead/frozen mid-air bust pockets flag CLOTH_NOT_MOVING_FREELY (default 1.2 mm; <= 0 disables). */
 		float MinExpectedLocalBustSwayReliefMm = 1.2f;
 
 		/** Max allowed sub-apex forward overextension (mm) where cloth BELOW the live breast apex juts further forward than the apex itself before kinking inward, flagging SUB_APEX_FLAT_WEDGE_OVEREXTENSION (default 5.0 mm; <= 0 disables). */
@@ -84,7 +84,7 @@ namespace ADO_NS
 		FString GarmentComponentName;
 		FString CinchBeltComponentName;
 
-		/** Primary failure code (or NONE): DRAPE_INVALID_INPUT, DRAPE_COMPONENT_DESTROYED, GARMENT_BODY_POKE_THROUGH, CINCH_INNER_POKE_THROUGH, CINCH_FLOATING_BAND, SKIRT_INTER_THIGH_SUCTION, WOVEN_BUST_VACUUM_CLEFT, STERNUM_BRIDGE_OUTWARD_BOW, UNBELTED_IMF_SHRINK_WRAP, WAIST_POUCH_BUCKLE_OVERHANG, SUB_APEX_FLAT_WEDGE_OVEREXTENSION, STATIC_DRAPE_POINT_PINNED_TO_SPINE, BODICE_LATERAL_SWAY_GLUE, BODICE_DEAD_FROZEN_SWAY_POCKET. */
+		/** Primary failure code (or NONE): DRAPE_INVALID_INPUT, DRAPE_COMPONENT_DESTROYED, GARMENT_BODY_POKE_THROUGH, CINCH_INNER_POKE_THROUGH, CINCH_FLOATING_BAND, CLOTH_PULLED_BETWEEN_LEGS, WOVEN_BUST_VACUUM_CLEFT, STERNUM_BRIDGE_OUTWARD_BOW, UNBELTED_IMF_SHRINK_WRAP, CLOTH_BUCKLED_OR_FOLDED, SUB_APEX_FLAT_WEDGE_OVEREXTENSION, STATIC_DRAPE_POINT_PINNED_TO_SPINE, BODICE_LATERAL_SWAY_GLUE, CLOTH_NOT_MOVING_FREELY. */
 		FString FailureCode = TEXT("NONE");
 		TArray<FString> FailureCodes;
 

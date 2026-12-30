@@ -643,6 +643,75 @@ namespace ADO_NS
 			const FSkinThroughClothLimits& Limits = FSkinThroughClothLimits()) const;
 	};
 
+	/** One cloth triangle with its centre and drawn-side normal. */
+	struct FClothFoldTri { FVector P0, P1, P2, Cent, Norm; };
+
+	/**
+	 * Counts Candidates (cloth folded back on itself) that are not simply the inner lining of an outer cloth layer in Outward.
+	 * OutMeanLocation, when given, receives the mean centre of the counted triangles.
+	 */
+	ADO_API int32 CountClothFoldsNotLining(
+		const TArray<FClothFoldTri>& Candidates,
+		const TArray<FClothFoldTri>& Outward,
+		const FVector& Origin,
+		FVector* OutMeanLocation = nullptr);
+
+	/** Where to look for a pouch: a height band on the front of the body, in the character's own directions (unit vectors). */
+	struct FClothPouchBand
+	{
+		FVector Origin = FVector::ZeroVector;
+		FVector Up = FVector::ZAxisVector;
+		FVector Left = FVector::XAxisVector;
+		FVector Fwd = FVector::YAxisVector;
+		/** Heights above Origin along Up. */
+		double TopUpCm = 0.0;
+		double BottomUpCm = 0.0;
+		/** Cloth and skin further than this to either side of Origin are ignored. */
+		double MaxAbsLeftCm = 12.0;
+	};
+
+	struct FClothPouchReading
+	{
+		/** False when the band is under 8 cm tall, holds too little cloth, or the garment is open at the front. */
+		bool bMeasured = false;
+		bool bOpenFront = false;
+		/** How far cloth stands out past a straight line between the cloth above and below it, less the same bulge in the body. */
+		float BulgeMm = 0.0f;
+		/** Steepest inward drop just under a bulge of 6 mm or more; 0 = hangs straight down. */
+		float LipDeg = 0.0f;
+		/** Triangles folded back on themselves, linings excluded. */
+		int32 FoldTriCount = 0;
+		FVector Location = FVector::ZeroVector;
+		/** Left empty by the measurement; a caller that keeps readings from several poses fills it while each pose is live. */
+		FString NearestBone;
+	};
+
+	/** The one shared pass/fail rule for a pouch. A smooth bulge alone is loose cloth, not a fault. */
+	struct FClothPouchLimits
+	{
+		float MaxBulgeMm = 16.0f;
+		float MaxLipDeg = 38.0f;
+		int32 MinFoldTrisWithBulge = 3;
+		int32 MinFoldTrisAlone = 5;
+
+		bool IsBuckled(const FClothPouchReading& R) const
+		{
+			if (!R.bMeasured || (MaxBulgeMm <= 0.0f && MaxLipDeg <= 0.0f)) return false;
+			const bool bSharp = (MaxLipDeg <= 0.0f) || (R.LipDeg > MaxLipDeg) || (R.FoldTriCount >= MinFoldTrisWithBulge);
+			return (MaxBulgeMm > 0.0f && R.BulgeMm > MaxBulgeMm && bSharp) || (R.FoldTriCount >= MinFoldTrisAlone);
+		}
+	};
+
+	/**
+	 * The one shared measurement of cloth buckled into a pouch on the front of the body. Garment fit, drape and the walking
+	 * lens all call it, so they agree about the same frame. Cloth and Body must be in the same space as Band; vertices
+	 * masked out by ValidSectionVertexMask are ignored.
+	 */
+	ADO_API FClothPouchReading MeasureClothPouch(
+		const FActualGpuMeshReadbackData& Cloth,
+		const FActualGpuMeshReadbackData& Body,
+		const FClothPouchBand& Band);
+
 	// -------------------------------------------------------------------------
 	// 5. Structured Offender Sorting & Machine-Readable SummaryJson Serialization
 	// -------------------------------------------------------------------------

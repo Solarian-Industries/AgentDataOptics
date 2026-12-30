@@ -15,7 +15,6 @@
 #include "ClothPhysicalMeshData.h"
 #include "ClothTetherData.h"
 #include "ClothingAsset.h"
-#include "Components/PoseableMeshComponent.h"
 #include "Components/SkeletalMeshComponent.h"
 #include "Dom/JsonObject.h"
 #include "Editor.h"
@@ -466,29 +465,6 @@ bool FAgentDataOpticsWave4LensesTest::RunTest(const FString& Parameters)
 		TestTrue(FString::Printf(TEXT("2c SwayContaminatedBoneWeightVertCount >= 6 & WorstBone == pp_LeftBreast (count=%d, bone=%s)"),
 			ContamCS.SwayContaminatedBoneWeightVertCount, *ContamCS.WorstSwayContaminantBoneName),
 			ContamCS.SwayContaminatedBoneWeightVertCount >= 6 && ContamCS.WorstSwayContaminantBoneName == TEXT("pp_LeftBreast"));
-
-		// 2d: Modular cloth component in RefPose supplements live sagittal thigh split from OptionalUnderlyingBodyComponent
-		UPoseableMeshComponent* PosedBodyComp = NewObject<UPoseableMeshComponent>(GetTransientPackage(), NAME_None, RF_Transient);
-		PosedBodyComp->SetSkinnedAssetAndUpdate(GoodStiffMesh.Get());
-		Scene.AddComponent(PosedBodyComp, FTransform::Identity);
-		PosedBodyComp->SetBoneLocationByName(TEXT("thigh_l"), FVector(9.0, 16.0, 88.0), EBoneSpaces::ComponentSpace);
-		PosedBodyComp->SetBoneLocationByName(TEXT("calf_l"), FVector(9.0, 16.0, 48.0), EBoneSpaces::ComponentSpace);
-		PosedBodyComp->SetBoneLocationByName(TEXT("thigh_r"), FVector(-9.0, -16.0, 88.0), EBoneSpaces::ComponentSpace);
-		PosedBodyComp->SetBoneLocationByName(TEXT("calf_r"), FVector(-9.0, -16.0, 48.0), EBoneSpaces::ComponentSpace);
-		PosedBodyComp->RefreshBoneTransforms(nullptr);
-
-		USkeletalMeshComponent* ModClothComp = NewObject<USkeletalMeshComponent>(GetTransientPackage(), NAME_None, RF_Transient);
-		ModClothComp->SetSkeletalMesh(GoodStiffMesh.Get());
-		Scene.AddComponent(ModClothComp, FTransform::Identity);
-		ModClothComp->RefreshBoneTransforms(nullptr);
-
-		const FADOClothSolverOpticsReport SyncedStrideCS = Sub->AuditClothSolverAndSubClothSlip(ModClothComp, PosedBodyComp);
-		TestTrue(FString::Printf(TEXT("2d Underlying body 32 cm sagittal thigh split is read into ClothSolverOptics (actual %.1f cm)"),
-			SyncedStrideCS.LiveSagittalThighSplitCm),
-			SyncedStrideCS.LiveSagittalThighSplitCm >= 28.0f);
-
-		Scene.RemoveComponent(ModClothComp);
-		Scene.RemoveComponent(PosedBodyComp);
 	}
 
 	// ============================================================================================================
@@ -1675,16 +1651,16 @@ bool FAgentDataOpticsWave4LensesTest::RunTest(const FString& Parameters)
 		Scene.RemoveComponent(WalkSkirtComp);
 		Scene.RemoveComponent(WalkBodyComp);
 
-		// 7e: Wide 22-deg shin/foot swing spearing outside a narrow 15 cm un-pushed skirt bell -> GARMENT_FOOT_OR_SHIN_HEM_TUNNELING
+		// 7e: Wide 22-deg shin/foot swing spearing outside a narrow 15 cm un-pushed skirt bell -> GARMENT_BODY_POKE_THROUGH
 		TStrongObjectPtr<USkeletalMesh> NarrowSkirt = BuildAnimatedSkirtMesh(TEXT("W4_NarrowTunnelSkirt"), 12.0f, 15.0f);
 		TStrongObjectPtr<UAnimSequence> WideTunnelAnim = BuildStrideAnim(TEXT("W4_WideTunnelAnim"), 2.4f, false, 22.0f);
 		const FADOStrideRatchetOpticsReport TunnelRep = Sub->RunMultiStrideGarmentRatchetOptics(
 			WalkBodyMesh.Get(), NarrowSkirt.Get(), WideTunnelAnim.Get(), 0, 0.15f, 2.40f, 120.0f, 8);
 		TestFalse(TEXT("7e Shin/foot spearing outside narrow skirt bell fails"), TunnelRep.bPassed);
-		TestTrue(FString::Printf(TEXT("7e Flags GARMENT_FOOT_OR_SHIN_HEM_TUNNELING (TunnelVerts=%d)"),
+		TestTrue(FString::Printf(TEXT("7e Flags GARMENT_BODY_POKE_THROUGH (TunnelVerts=%d)"),
 			TunnelRep.PeakLowerLegTunnelingVertexCount),
 			TunnelRep.PeakLowerLegTunnelingVertexCount >= 4 &&
-			TunnelRep.FailureCodes.Contains(TEXT("GARMENT_FOOT_OR_SHIN_HEM_TUNNELING")));
+			TunnelRep.FailureCodes.Contains(TEXT("GARMENT_BODY_POKE_THROUGH")));
 	}
 
 	return true;
