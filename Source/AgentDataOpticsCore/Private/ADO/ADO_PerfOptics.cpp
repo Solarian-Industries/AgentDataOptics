@@ -453,6 +453,8 @@ namespace ADO_NS
 			TWeakObjectPtr<UPrimitiveComponent> WeakStepTarget;
 			/** False while the target is out of view and its own settings say it would not tick there. */
 			bool bStepTargetNow = false;
+			/** Step for the next PIE frame: what the previous timed frame took, as in real play. ProfileGPU frames reuse the last one. */
+			mutable float NextStepSeconds = 1.0f / 60.0f;
 
 			FViewport* ResolveLiveViewport() const
 			{
@@ -1059,8 +1061,6 @@ namespace ADO_NS
 			TArray<float> CollectedGpuMs;
 			/** World time (ms) advanced by each measured frame; 0 when the world was not stepped. */
 			TArray<float> StepMs;
-			/** Step for the next PIE frame: what the previous frame took, as in real play. */
-			float NextStepSeconds = 1.0f / 60.0f;
 			float LatestGpuMs = 0.0f;
 			int32 LastDrawCalls = 0;
 			int32 LastPrimitives = 0;
@@ -1147,7 +1147,7 @@ namespace ADO_NS
 			{
 				// Step PIE by what the last frame took, as real play does. Chaos Cloth runs more iterations on longer frames,
 				// so a fixed 60 Hz step under-reports the cost of anything that already pulls the game below 60 FPS.
-				StepSeconds = OutBatch ? OutBatch->NextStepSeconds : 1.0f / 60.0f;
+				StepSeconds = Ctx.NextStepSeconds;
 				World->Tick(LEVELTICK_All, StepSeconds);
 			}
 			else
@@ -1270,7 +1270,7 @@ namespace ADO_NS
 						if (bRecordTiming) OutBatch->CollectedGpuMs.Add(static_cast<float>(FMath::Max(0.0, Ms)));
 					}
 				}
-				OutBatch->NextStepSeconds = ComputePlayStepSeconds(FinalGtMs, FinalRtMs, OutBatch->LatestGpuMs);
+				Ctx.NextStepSeconds = ComputePlayStepSeconds(FinalGtMs, FinalRtMs, OutBatch->LatestGpuMs);
 				if (!bRecordTiming)
 				{
 					return;
@@ -1312,6 +1312,7 @@ namespace ADO_NS
 			int32 SampleFrames)
 		{
 			FFrameTimingBatch Batch;
+			Ctx.NextStepSeconds = 1.0f / 60.0f;
 			FRHIGPUFrameTimeHistory::FState GpuHistoryState;
 			if (bHardwareRhi)
 			{
