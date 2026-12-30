@@ -5,7 +5,7 @@ description: Extend an existing AgentDataOptics lens before adding a new one, me
 
 # Extend an Existing Lens Before Adding a New One
 
-1. **Look first.** Before writing a lens, search the lens catalog (`AgentSkills/agent-data-optics/SKILL.md`) and `Source/AgentDataOpticsCore` for the physical fault you want to measure. Name the closest existing lens in your plan.
+1. **Look first.** Before writing a lens, search the lens catalog (`Skills/SKILL.md`) and `Source/AgentDataOpticsCore` for the physical fault you want to measure. Name the closest existing lens in your plan.
 2. **Extend when the inputs match.** If a lens already looks at the same objects in the same way, add an option or a result field to it. A new body part, garment, pose, or clip is never a reason for a new lens.
 3. **Add only for a different kind of input or sampling.** State in the pull request which lens you considered and why it could not be extended.
 4. **One fault, one measurement.** Put a measurement that two lenses need in one shared function (`ADO_OpticsShared`), and call it from both with the same default limits.
