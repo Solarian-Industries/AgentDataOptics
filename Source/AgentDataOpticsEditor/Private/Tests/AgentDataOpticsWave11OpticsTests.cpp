@@ -265,6 +265,34 @@ bool FAgentDataOpticsWave11OpticsTest::RunTest(const FString& Parameters)
 		TestTrue(TEXT("3c2 Hidden runs that disagree on the verdict are not trusted"), ADO_NS::IsOffFrustumMeasurementUnsteady(6.4f, 1.5f, 16.9f, 3.0f));
 		TestTrue(TEXT("3c2 Equipped much faster than both hidden runs is not trusted"), ADO_NS::IsOffFrustumMeasurementUnsteady(6.4f, 15.0f, 16.9f, 3.0f));
 
+		TestEqual(TEXT("3c3 A fast frame still steps 1/60 s"), ADO_NS::ComputePlayStepSeconds(4.0f, 2.0f, 9.0f), 1.0f / 60.0f, 1.0e-5f);
+		TestEqual(TEXT("3c3 A slow game thread lengthens the step"), ADO_NS::ComputePlayStepSeconds(50.0f, 8.0f, 24.0f), 0.05f, 1.0e-5f);
+		TestEqual(TEXT("3c3 A slow GPU lengthens the step"), ADO_NS::ComputePlayStepSeconds(5.0f, 8.0f, 40.0f), 0.04f, 1.0e-5f);
+		TestEqual(TEXT("3c3 A hitch cannot run away"), ADO_NS::ComputePlayStepSeconds(900.0f, 0.0f, 0.0f), 0.1f, 1.0e-5f);
+
+		// Shape of a real dress: 3 ms of GPU skin-cache work next to 20 ms of CPU cloth simulation.
+		{
+			ADO_NS::FPerfGpuPassEntry Pass;
+			Pass.EventName = TEXT("ClothSkinContact");
+			Pass.FullPath = TEXT("Scene/ClothSkinContact");
+			Pass.ExclusiveSelfMs = 3.0f;
+			Pass.InclusiveMs = 3.0f;
+			Pass.DispatchCount = 1;
+			ADO_NS::FPerfGpuPassEntry Base = Pass;
+			Base.EventName = TEXT("BasePass");
+			Base.FullPath = TEXT("Scene/BasePass");
+			ADO_NS::FComponentPerfDeltaReport Dress;
+			Dress.bUsedHardwareRhi = true;
+			Dress.bHasActiveClothSim = true;
+			Dress.AddedFrameMs = 5.0f;
+			Dress.AddedGpuMs = 3.2f;
+			Dress.AddedGameThreadMs = 21.0f;
+			Dress.ClothSimOnlyDeltaGameThreadMs = 20.5f;
+			ADO_NS::EvaluateComponentPerfPassDeltasAndBucket({ Base, Pass }, { Base }, Dress);
+			TestTrue(TEXT("3c4 The GPU pass is still reported"), Dress.AddedSceneExtensionOrSkinCacheGpuMs >= 2.9f);
+			TestEqual(TEXT("3c4 The larger CPU simulation cost is named"), Dress.PrimaryCostBucket, FString(TEXT("ChaosClothCpu")));
+		}
+
 		UAgentDataOpticsSubsystem* Sub = GEditor ? GEditor->GetEditorSubsystem<UAgentDataOpticsSubsystem>() : nullptr;
 		TestNotNull(TEXT("UAgentDataOpticsSubsystem available"), Sub);
 		if (!Sub) return false;
