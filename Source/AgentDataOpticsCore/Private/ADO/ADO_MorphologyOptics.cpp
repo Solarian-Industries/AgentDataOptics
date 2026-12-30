@@ -2619,6 +2619,19 @@ namespace ADO_NS
 								WriteComponentSpaceTransformsAndRefreshFollowers(S, SavedLiveCS);
 								if (USkeletalMeshComponent* S4 = WeakSkel.Get(); IsValid(S4)) ResetClothSimulationAfterPoseRestore(S4);
 							}
+							else
+							{
+								if (S->GetAnimInstance() != nullptr) S->TickAnimation(0.0f, false);
+								if (USkeletalMeshComponent* S2 = WeakSkel.Get(); IsValid(S2))
+								{
+									S2->RefreshBoneTransforms(nullptr);
+									if (USkeletalMeshComponent* S3 = WeakSkel.Get(); IsValid(S3))
+									{
+										FinalizeBoneTransformsAndRefreshFollowers(S3, true);
+										if (USkeletalMeshComponent* S4 = WeakSkel.Get(); IsValid(S4)) ResetClothSimulationAfterPoseRestore(S4);
+									}
+								}
+							}
 						}
 					}
 				}
