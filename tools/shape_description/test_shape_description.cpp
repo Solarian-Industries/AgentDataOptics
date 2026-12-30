@@ -1,0 +1,73 @@
+// Copyright 2026 Solarian Industries LLC. All Rights Reserved.
+// Planted-fault test for ADO_ShapeDescriptionMath.h. No engine needed:
+//   g++ -std=c++17 -O2 -I Source/AgentDataOpticsCore/Public tools/shape_description/test_shape_description.cpp -o /tmp/t && /tmp/t
+#define ADO_NS AdoShapeTest
+#include "ADO/ADO_ShapeDescriptionMath.h"
+#include <cstring>
+#include <set>
+using namespace ADO_NS::ShapeDescription;
+
+struct FCase { const char* Name; std::function<double(double, double)> H; std::set<std::string> Want, Never; };
+
+// A curved wall, 40 cm wide and 36 cm high; U runs along the curve from the midline, Z up. Domes are planted at U = +-10, Z = 0.
+static FVec3 Wall(double U, double Z) { const double R = 16; return {R * std::sin(U / R), R * std::cos(U / R), Z}; }
+static double Sq(double X) { return X * X; }
+static double Dome(double U, double Z, double A, double B, double D) { const double R = Sq(U / A) + Sq(Z / B); return R < 1 ? D * (1 - R) * Sq(1 - R) * (1 + 1.5 * R) : 0; }
+
+int main(int Argc, char**)
+{
+	const bool bVerbose = Argc > 1; const double S = 0.5; const int NU = 100, NZ = 72; int Bad = 0;
+	const std::set<std::string> All = {"SHAPE_EDGE_OUTLINE", "SHAPE_INNER_LEDGE", "SHAPE_MARKER_OFF_TOP", "SHAPE_MASS_OFF_MARKER", "SHAPE_SECOND_CORNER", "SHAPE_RIDGE", "SHAPE_HOLLOW", "SHAPE_LOCAL_BUMP"};
+	const auto Clean = [](double D) { return [D](double U, double Z) { return Dome(U, Z, 9.5, 9.5, D); }; };
+	std::vector<FCase> Cases = {
+		{"clean small", Clean(1.2), {}, All}, {"clean medium", Clean(4), {}, All}, {"clean large", Clean(6), {}, All},
+		{"stops at a step", [](double U, double Z) { const double R = std::hypot(U, Z); return R < 8 ? .35 + Dome(U, Z, 8.5, 8.5, 1.2) : 0; }, {"SHAPE_EDGE_OUTLINE"}, {}},
+		{"soft shelf inside", [](double U, double Z) { const double R = std::hypot(U, Z); return .5 * Detail::Smooth01((8.8 - R) / 1.6) + Dome(U, Z, 5, 5, 1.5); }, {"SHAPE_INNER_LEDGE"}, {}},
+		{"top moved 2 cm out", [](double U, double Z) { return Dome(U - 2, Z, 9.5, 9.5, 4); }, {"SHAPE_MARKER_OFF_TOP"}, {"SHAPE_SECOND_CORNER", "SHAPE_RIDGE"}},
+		{"second bulge outside", [](double U, double Z) { return Dome(U, Z, 6.5, 8, 4) + Dome(U - 6.5, Z, 3.5, 7, 3); }, {"SHAPE_SECOND_CORNER"}, {"SHAPE_RIDGE"}},
+		{"upright ridge", [](double U, double Z) { const double R = Sq(Z / 8.5); return R < 1 ? 4.5 * Sq(1 - R) * std::max(0., 1 - std::sqrt(Sq(U / 8.) + .003)) : 0; }, {"SHAPE_RIDGE"}, {}},
+		{"dent above", [](double U, double Z) { return Dome(U, Z, 8.5, 8.5, 4) - .8 * std::exp(-(Sq(U) + Sq(Z - 4.5)) / 1.6); }, {"SHAPE_LOCAL_BUMP"}, {"SHAPE_EDGE_OUTLINE"}},
+	};
+	for (const FCase& C : Cases)
+	{
+		FInput In; FTier Half{"Half", {}}, Full{"Full", {}};
+		for (int z = 0; z <= NZ; ++z) for (int u = 0; u <= NU; ++u)
+		{
+			const double U = (u - NU / 2) * S, Z = (z - NZ / 2) * S; const FVec3 P = Wall(U, Z), N = Unit(FVec3(P.X, P.Y, 0)); const double H = C.H(std::fabs(U) - 10, Z);
+			// the marker's own relief: a small nub on a slightly raised disc
+			const double R = std::hypot(std::fabs(U) - 10, Z), M = .6 * std::exp(-R * R / .3) + .15 * Detail::Smooth01((1.7 - R) / .5);
+			In.Reference.push_back(P + N * M); Half.P.push_back(P + N * (M + .5 * H)); Full.P.push_back(P + N * (M + H));
+			if (Z == 0 && std::fabs(std::fabs(U) - 10) < 1e-9) In.Markers.push_back(static_cast<int>(In.Reference.size()) - 1);
+			if (u < NU && z < NZ) { const int a = z * (NU + 1) + u, b = a + 1, c = a + NU + 1, d = c + 1; In.Tris.push_back({a, b, c}); In.Tris.push_back({b, d, c}); }
+		}
+		In.Tiers = {Half, Full}; const FResult R = DescribeShape(In); std::set<std::string> Got; for (const FNote& N : R.Notes) if (N.Tier == "Full") Got.insert(N.Code);
+		bool Ok = R.bValid && R.Tiers[1].Regions.size() == 2; for (const auto& W : C.Want) Ok &= Got.count(W) > 0; for (const auto& W : C.Never) Ok &= Got.count(W) == 0;
+		double V = 0; for (int z = -400; z < 400; ++z) for (int u = -400; u < 400; ++u) { const double H = C.H(u * .025, z * .025); V += (H + H * H / 32) * .025 * .025; } // cylinder: a layer of height H over dU dZ
+		if (R.bValid) { const double Vm = R.Tiers[1].Regions[0].VolumeMl; Ok &= std::fabs(Vm - V) < 0.03 * V + 1; std::printf("%s  %-22s volume %.0f (true %.0f)", Ok ? "ok  " : "FAIL", C.Name, Vm, V); } else std::printf("FAIL %s %s", C.Name, R.Error.c_str());
+		for (const auto& G : Got) std::printf(" %s", G.c_str());
+		std::printf("\n"); Bad += !Ok;
+		if (bVerbose && R.bValid) { for (const auto& X : R.Tiers[1].Sentences) std::printf("     %s\n", X.c_str()); for (const auto& N : R.Notes) std::printf("     [%s %s %s] %s\n", N.Code.c_str(), N.Tier.c_str(), N.Side.c_str(), N.Text.c_str()); for (const auto& X : R.Growth) std::printf("     %s\n", X.c_str()); }
+	}
+	// Edge cases on a flat panel: which way it faces, sinking instead of growing, and a morph of a few points
+	const auto Panel = [&](bool bUp, double Depth, double Radius, bool bNormals)
+	{
+		FInput In; FTier Full{"Full", {}}; const int N = 60;
+		for (int z = 0; z <= N; ++z) for (int x = 0; x <= N; ++x)
+		{
+			const double X = (x - N / 2) * .6, Z = (z - N / 2) * .6, H = Dome(X - 1, Z - 2, Radius, Radius, Depth);
+			const auto At = [bUp](double A, double B, double C) { return bUp ? FVec3(A, -C, B) : FVec3(A, B, C); };
+			In.Reference.push_back(At(X, 0, Z)); Full.P.push_back(At(X, H, Z)); if (bNormals) In.Normals.push_back(At(0, 1, 0));
+			if (x < N && z < N) { const int a = z * (N + 1) + x, b = a + 1, c = a + N + 1, d = c + 1; In.Tris.push_back({a, b, c}); In.Tris.push_back({b, d, c}); }
+		}
+		In.Tiers = {Full}; return DescribeShape(In);
+	};
+	const auto Check = [&](const char* Name, bool Ok) { std::printf("%s  %s\n", Ok ? "ok  " : "FAIL", Name); Bad += !Ok; };
+	const auto Same = [](double A, double B, double Tol) { return std::fabs(A - B) < Tol; };
+	const FResult Front = Panel(false, 4, 10, true), Upward = Panel(true, 4, 10, true), Sunk = Panel(false, -4, 10, true), Tiny = Panel(false, .5, 1.3, true);
+	const auto One = [](const FResult& R) { return R.bValid && R.Tiers[0].Regions.size() == 1; };
+	Check("facing up reads like facing forward", One(Front) && One(Upward) && Front.Frame.empty() && !Upward.Frame.empty() && Upward.Notes.empty()
+		&& Same(Front.Tiers[0].Regions[0].OuterCm, Upward.Tiers[0].Regions[0].OuterCm, .01) && Same(Front.Tiers[0].Regions[0].UpperCm, Upward.Tiers[0].Regions[0].UpperCm, .01) && Upward.Tiers[0].Regions[0].OuterCm > 7);
+	Check("sinking is not growth", One(Sunk) && Sunk.Tiers[0].Regions[0].DepthCm == 0 && Same(Sunk.Tiers[0].Regions[0].SinkCm, 4, .1) && Same(Sunk.Tiers[0].Regions[0].VolumeMl, -Front.Tiers[0].Regions[0].VolumeMl, 5));
+	Check("a few moved points are still described", One(Tiny) && Tiny.Tiers[0].Regions[0].DepthCm > .2);
+	return Bad ? 1 : 0;
+}

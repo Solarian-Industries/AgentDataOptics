@@ -5001,6 +5001,135 @@ struct AGENTDATAOPTICSEDITOR_API FADOAnatomicalPoseDeltaReport
 	FString SummaryLog;
 };
 
+/** What a set of morph targets does to one region of the surface at one size. Offsets are from the marker, or from the highest point without one; + is outward or up. */
+USTRUCT(BlueprintType)
+struct AGENTDATAOPTICSEDITOR_API FADOShapeRegionSample
+{
+	GENERATED_BODY()
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Morphology")
+	FString TierLabel;
+
+	/** "left", "right" or "middle" (character side). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Morphology")
+	FString Side;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Morphology")
+	float VolumeMl = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Morphology")
+	float DepthCm = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Morphology")
+	float InnerReachCm = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Morphology")
+	float OuterReachCm = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Morphology")
+	float UpperReachCm = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Morphology")
+	float LowerReachCm = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Morphology")
+	float OuterVolumeShare = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Morphology")
+	float UpperVolumeShare = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Morphology")
+	float FacingOutwardDeg = 0.0f;
+
+	/** Highest point along the facing direction, with the marker's own relief bridged. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Morphology")
+	float TopOffsetOutCm = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Morphology")
+	float TopOffsetUpCm = 0.0f;
+
+	/** Middle of the front half of the form: shows mass sitting to one side even when the highest point lines up. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Morphology")
+	float FrontHalfOffsetOutCm = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Morphology")
+	float FrontHalfOffsetUpCm = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Morphology")
+	float LowerFoldDeg = 0.0f;
+
+	/** How far the skin tilts where the morph stops, away from the lower side. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Morphology")
+	float EdgeSlopeDeg = 0.0f;
+
+	/** Share of directions (0..1) in which a raised shelf shows inside the region. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Morphology")
+	float InnerLedgeShare = 0.0f;
+
+	/** The shape in words, including level and upright outlines. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Morphology")
+	TArray<FString> Sentences;
+};
+
+/** A place worth looking at, with what to expect there. Not a pass or fail. */
+USTRUCT(BlueprintType)
+struct AGENTDATAOPTICSEDITOR_API FADOShapeNote
+{
+	GENERATED_BODY()
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Morphology")
+	FString Code;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Morphology")
+	FString TierLabel;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Morphology")
+	FString Side;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Morphology")
+	FString Text;
+};
+
+/** Morph shapes described in numbers and sentences, without rendering anything. */
+USTRUCT(BlueprintType)
+struct AGENTDATAOPTICSEDITOR_API FADOShapeDescriptionReport
+{
+	GENERATED_BODY()
+
+	/** True when the shape could be measured. Notes never make it false. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Morphology")
+	bool bPassed = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Morphology")
+	FString TargetName;
+
+	/** SHAPE_INVALID_TARGET, SHAPE_NO_TIERS, SHAPE_TOPOLOGY_MISMATCH, SHAPE_MARKER_NOT_FOUND, SHAPE_NOTHING_MOVES, MORPH_OPTICS_DISABLED, or NONE. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Morphology")
+	FString FailureCode = TEXT("NONE");
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Morphology")
+	TArray<FADOShapeRegionSample> Regions;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Morphology")
+	TArray<FADOShapeNote> Notes;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Morphology")
+	TArray<FString> Growth;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Morphology")
+	TArray<FString> ChangesFromEarlier;
+
+	/** Everything above as readable text. Start here. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Morphology")
+	FString Description;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Morphology")
+	FString SummaryJson;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Morphology")
+	FString SummaryLog;
+};
+
 /** Per-zone bare-skin color, HSV chroma, roughness, and micro-normal summary. */
 USTRUCT(BlueprintType)
 struct AGENTDATAOPTICSEDITOR_API FADOBareSkinZoneMetric
