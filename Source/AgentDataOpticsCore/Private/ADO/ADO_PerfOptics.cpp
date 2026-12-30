@@ -644,6 +644,10 @@ namespace ADO_NS
 			const FMatrix ProjMatrix = FReversedZPerspectiveMatrix(HalfFovRad, SafeAspect, 1.0f, GNearClippingPlane);
 			FConvexVolume Frustum;
 			GetViewFrustumBounds(Frustum, ViewMatrix * ProjMatrix, /*bUseNearPlane=*/false);
+			// The extracted planes did not reject boxes close behind the camera when measured live (the side planes meet there), so
+			// add the camera plane explicitly. Plane normals point out of the volume.
+			Frustum.Planes.Add(FPlane(CamLoc, -CamRot.Vector()));
+			Frustum.Init();
 			return Frustum;
 		}
 
@@ -5414,7 +5418,8 @@ namespace ADO_NS
 		if (Config.bMeasureOffFrustumCost && WeakTarget.IsValid() && WeakWorld.IsValid())
 		{
 			const FBoxSphereBounds Bounds = WeakTarget->Bounds;
-			const double Radius = FMath::Max(static_cast<double>(Bounds.SphereRadius), 10.0);
+			// A box corner can reach past the bounding sphere, and the in-view test below uses the box.
+			const double Radius = FMath::Max3(static_cast<double>(Bounds.SphereRadius), Bounds.BoxExtent.Size(), 10.0);
 			FVector Away = Ctx.CamLoc - Bounds.Origin;
 			const double CamDist = Away.Size();
 			Away = (CamDist > 1.0) ? (Away / CamDist) : FVector::ForwardVector;
@@ -5514,7 +5519,7 @@ namespace ADO_NS
 			{
 				Report.OffFrustumNote = TEXT("World or target became invalid during the off-frustum measurement.");
 			}
-			else if (bHardwareRhi)
+			else
 			{
 				// Trust the camera that actually rendered, since a game may override the view target every frame.
 				FVector SeenLoc = AwayLoc;

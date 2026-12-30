@@ -163,6 +163,8 @@ Run the built-in UE Automation Test suite (`AgentDataOptics.*`) inside any UE 5.
 
 Run the repeatable **live hardware-RHI (D3D12) GPU test suite** (optional developer harness available in the GitHub repository at `tools/run_live_d3d12_tests.py`; not bundled in Fab packages — default offscreen `UnrealEditor.exe -RenderOffscreen -ExecutePythonScript=...`, or pass `--commandlet` for headless `-AllowCommandletRendering`) to exercise real GPU `RTF_RGBA32f` G-Buffers, 4-angle Mesh Optics, 8-angle full-sphere MultiComponent sweep, Modular Seam Differential attribution, multi-layer garment fit + Tailor's Cutaway PNGs, 512 px Glossy Face ROI Matcap, 4-angle polar Lumen Lookdev (+ coal/snow traps), 25° sloped-ramp Level Grounding, live Slate UMG `FWidgetRenderer` + 32:9 HUD WCAG, and real built-in Niagara VFX (`DefaultSystem` + `SimpleExplosion`):
 
+The host project must have the GPU skin cache compiled in (`r.SkinCache.CompileShaders=True` under `[/Script/Engine.RendererSettings]` in `DefaultEngine.ini`), or the GPU readback cases fail.
+
 ```powershell
 python tools/run_live_d3d12_tests.py `
     --uproject "Path\To\YourProject.uproject" `

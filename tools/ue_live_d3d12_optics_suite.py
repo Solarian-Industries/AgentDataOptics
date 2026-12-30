@@ -1507,11 +1507,12 @@ def run_suite() -> None:
             and bool(w8_comp_perf.passed)
             and w8_comp_perf.visible_median_frame_ms > 0.0
             and w8_comp_perf.hidden_median_frame_ms > 0.0
+            and bool(w8_comp_perf.off_frustum_probe_valid)
             and bool(w8_perf_sphere.static_mesh_component.is_visible())
             and w8_comp_json_ok
             and w8_caps_has_comp_perf
             and w8_fields_ok,
-            f"compPerf(hw={w8_comp_perf.used_hardware_rhi} passed={w8_comp_perf.passed} vis={w8_comp_perf.visible_median_frame_ms:.2f}ms hid={w8_comp_perf.hidden_median_frame_ms:.2f}ms dFrame={w8_comp_perf.added_frame_ms:+.2f}ms dGpu={w8_comp_perf.added_gpu_ms:+.2f}ms bucket={w8_comp_perf.primary_cost_bucket} visRestored={w8_perf_sphere.static_mesh_component.is_visible()} json={w8_comp_json_ok}) caps={w8_caps_has_comp_perf} fields={w8_fields_ok}",
+            f"compPerf(hw={w8_comp_perf.used_hardware_rhi} passed={w8_comp_perf.passed} vis={w8_comp_perf.visible_median_frame_ms:.2f}ms hid={w8_comp_perf.hidden_median_frame_ms:.2f}ms dFrame={w8_comp_perf.added_frame_ms:+.2f}ms dGpu={w8_comp_perf.added_gpu_ms:+.2f}ms bucket={w8_comp_perf.primary_cost_bucket} offView(valid={w8_comp_perf.off_frustum_probe_valid} added={w8_comp_perf.off_frustum_added_frame_ms:+.2f}ms bucket={w8_comp_perf.off_frustum_cost_bucket} note={w8_comp_perf.off_frustum_note}) visRestored={w8_perf_sphere.static_mesh_component.is_visible()} json={w8_comp_json_ok}) caps={w8_caps_has_comp_perf} fields={w8_fields_ok}",
         )
 
         # 26. Wave 9 Live GPU Calibration:
