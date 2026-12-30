@@ -1107,6 +1107,30 @@ public:
 		int32 StripResolution = 384);
 
 	/**
+	 * Describes what morph targets do to a surface in numbers and short sentences, so an agent knows what to expect without
+	 * opening a picture. For each region the morphs move (one, or a mirrored pair) and each size: volume, reach to every side,
+	 * where the highest point and the middle of the form sit against an optional marker, level and upright outlines in words
+	 * (bends, straight stretches, second corners, hollows), the edge where the morph stops, shelves inside it, local bumps and
+	 * dents, and growth between sizes. With an earlier version of the mesh it also lists what changed. Works from the rest pose
+	 * and the morph data in the asset: no rendering, no pose or world changes, any body part or prop.
+	 * Notes say where to look and what to expect there; they are not a pass or fail, and looks still need an eye.
+	 * OrderedMorphTiersCsv: morphs in growth order, "Small,Medium,Large"; "Name:0.5" and "A:0.5+B:0.5" also work.
+	 * ReferenceMorph: the shape everything grows out of (empty = no morphs). MarkerPoints: "x y z; x y z" in component space or bone names.
+	 * Units: cm, mL, deg, mm (hollows, bumps, edge step), 0..1 shares.
+	 * Notes: SHAPE_EDGE_OUTLINE, SHAPE_INNER_LEDGE, SHAPE_MARKER_OFF_TOP, SHAPE_MASS_OFF_MARKER, SHAPE_SECOND_CORNER, SHAPE_RIDGE, SHAPE_HOLLOW, SHAPE_LOCAL_BUMP, SHAPE_GROWTH_OUT_OF_ORDER.
+	 * Failure codes: SHAPE_INVALID_TARGET, SHAPE_NO_TIERS, SHAPE_TOPOLOGY_MISMATCH, SHAPE_MARKER_NOT_FOUND, SHAPE_NOTHING_MOVES, MORPH_OPTICS_DISABLED, or NONE.
+	 */
+	UFUNCTION(BlueprintCallable, Category = "AgentDataOptics|Morphology", meta = (AICallable, AIAccessMode = "Read"))
+	FADOShapeDescriptionReport DescribeMorphShape(
+		UObject* TargetMeshOrComponent,
+		const FString& OrderedMorphTiersCsv,
+		const FString& ReferenceMorph = TEXT(""),
+		const FString& MarkerPoints = TEXT(""),
+		UObject* OptionalReferenceMesh = nullptr,
+		UObject* OptionalEarlierMesh = nullptr,
+		int32 ActiveLOD = 0);
+
+	/**
 	 * Audits a character AActor, USkinnedMeshComponent/UPrimitiveComponent, or raw mesh expected to represent clean bare skin
 	 * across 5 skeleton-derived 3D anatomical zones (UpperChestShoulders, UnderbustMidriff, PelvisGroinGlutes, UpperThighs, MidBack),
 	 * unlit G-Buffers (BaseColor, WorldNormal, Roughness) + CPU TextureSource UV0/UDIM fallback under -NullRHI, and reflected

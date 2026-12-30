@@ -1,0 +1,91 @@
+// Copyright 2026 Solarian Industries LLC. All Rights Reserved.
+// Describes what a set of morph targets does to a surface, in numbers and short sentences, without rendering anything.
+// Reads the rest pose and the morph data from the asset, so no component, pose or world state is touched.
+// (ZERO UHT macros, ZERO extra UE plugin dependencies, vendor-safe via ADO_NS / ADO_API.)
+
+#pragma once
+
+#include "CoreMinimal.h"
+#include "ADO/ADO_Config.h"
+#include "ADO/ADO_MorphologyOptics.h"
+
+#if ADO_WITH_MORPHOLOGY_OPTICS
+
+class UObject;
+
+namespace ADO_NS
+{
+	struct FShapeDescriptionConfig
+	{
+		/** Morph targets in growth order, e.g. "Small,Medium,Large". "Name:0.5" applies half of one, "A+B" or "A:0.5+B:0.5" blends. */
+		FString OrderedMorphTiersCsv;
+
+		/** Morph (same syntax) that gives the surface the shape grows out of. Empty = the mesh without morphs. */
+		FString ReferenceMorph;
+
+		/** Optional surface details that should sit on top of the form, one for each region: "x y z; x y z" in component space (cm), or bone names separated by ";". Snapped to the nearest vertex. */
+		FString MarkerPoints;
+
+		/** Optional mesh with the same vertices to take the reference surface from, e.g. the body before a rework. */
+		UObject* OptionalReferenceMesh = nullptr;
+
+		/** Optional earlier version with the same vertices and morph names. Its shapes are measured the same way and the changes are listed. */
+		UObject* OptionalEarlierMesh = nullptr;
+
+		int32 ActiveLOD = 0;
+	};
+
+	/** The measured numbers of one region ("left", "right" or "middle") at one size. Offsets are from the marker, or from the highest point without one; + is outward or up. */
+	struct FShapeRegionSample
+	{
+		FString TierLabel;
+		FString Side;
+		float VolumeMl = 0.0f;
+		float DepthCm = 0.0f;
+		float InnerReachCm = 0.0f;
+		float OuterReachCm = 0.0f;
+		float UpperReachCm = 0.0f;
+		float LowerReachCm = 0.0f;
+		float OuterVolumeShare = 0.0f;
+		float UpperVolumeShare = 0.0f;
+		float FacingOutwardDeg = 0.0f;
+		float TopOffsetOutCm = 0.0f;
+		float TopOffsetUpCm = 0.0f;
+		float FrontHalfOffsetOutCm = 0.0f;
+		float FrontHalfOffsetUpCm = 0.0f;
+		float LowerFoldDeg = 0.0f;
+		float EdgeSlopeDeg = 0.0f;
+		float InnerLedgeShare = 0.0f;
+		TArray<FString> Sentences;
+	};
+
+	struct FShapeNote
+	{
+		/** SHAPE_EDGE_OUTLINE, SHAPE_INNER_LEDGE, SHAPE_MARKER_OFF_TOP, SHAPE_MASS_OFF_MARKER, SHAPE_SECOND_CORNER, SHAPE_RIDGE, SHAPE_HOLLOW, SHAPE_LOCAL_BUMP or SHAPE_GROWTH_OUT_OF_ORDER. */
+		FString Code;
+		FString TierLabel;
+		FString Side;
+		FString Text;
+	};
+
+	struct FShapeDescriptionReport
+	{
+		/** True when the shape could be measured. Notes never make it false: they say where to look, not what is acceptable. */
+		bool bPassed = false;
+		FString TargetName;
+		/** SHAPE_INVALID_TARGET, SHAPE_NO_TIERS, SHAPE_TOPOLOGY_MISMATCH, SHAPE_MARKER_NOT_FOUND, SHAPE_NOTHING_MOVES, or NONE. */
+		FString FailureCode = TEXT("NONE");
+		TArray<FShapeRegionSample> Regions;
+		TArray<FShapeNote> Notes;
+		TArray<FString> Growth;
+		TArray<FString> ChangesFromEarlier;
+		/** Everything above as readable text. */
+		FString Description;
+		FString SummaryJson;
+		FString SummaryLog;
+	};
+
+	ADO_API FShapeDescriptionReport DescribeMorphShape(UObject* TargetMeshOrComponent, const FShapeDescriptionConfig& Config);
+}
+
+#endif // ADO_WITH_MORPHOLOGY_OPTICS
