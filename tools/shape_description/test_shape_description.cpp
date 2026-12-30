@@ -7,7 +7,7 @@
 #include <set>
 using namespace ADO_NS::ShapeDescription;
 
-struct FCase { const char* Name; std::function<double(double, double)> H; std::set<std::string> Want, Never; };
+struct FCase { const char* Name; std::function<double(double, double)> H; std::set<std::string> Want, Never; double Spacing = 0.5; };
 
 // A curved wall, 40 cm wide and 36 cm high; U runs along the curve from the midline, Z up. Domes are planted at U = +-10, Z = 0.
 static FVec3 Wall(double U, double Z) { const double R = 16; return {R * std::sin(U / R), R * std::cos(U / R), Z}; }
@@ -16,7 +16,7 @@ static double Dome(double U, double Z, double A, double B, double D) { const dou
 
 int main(int Argc, char**)
 {
-	const bool bVerbose = Argc > 1; const double S = 0.5; const int NU = 100, NZ = 72; int Bad = 0;
+	const bool bVerbose = Argc > 1; int Bad = 0;
 	const std::set<std::string> All = {"SHAPE_EDGE_OUTLINE", "SHAPE_INNER_LEDGE", "SHAPE_MARKER_OFF_TOP", "SHAPE_MASS_OFF_MARKER", "SHAPE_SECOND_CORNER", "SHAPE_RIDGE", "SHAPE_HOLLOW", "SHAPE_LOCAL_BUMP", "SHAPE_STRAIGHT_EDGE"};
 	const auto Clean = [](double D) { return [D](double U, double Z) { return Dome(U, Z, 9.5, 9.5, D); }; };
 	std::vector<FCase> Cases = {
@@ -32,9 +32,11 @@ int main(int Argc, char**)
 		// the same, short on the inner side and with a thin layer reaching far outward behind that edge, so the middle of its reach lies outside the edge
 		{"straight edges, long tail", [](double U, double Z) { if (U < 0) U *= 2.5; if (Z > 0) Z *= 1.3; const double A = 40 * 3.14159265358979 / 180, Q = std::max(std::fabs(Z) * std::sin(A) + U * std::cos(A), std::hypot(U, Z) / 1.25) / 7.5; return (Q < 1 ? 6 * Sq(1 - Q * Q) * (1 + Q * Q) : 0) + Dome(U - 7, Z, 7.5, 6, 1); }, {"SHAPE_STRAIGHT_EDGE"}, {}},
 		{"sides that meet in a groove", [](double U, double Z) { return Dome(U, Z, 14, 9.5, 6); }, {}, {"SHAPE_LOCAL_BUMP"}},
+		{"a wide groove, finer mesh", [](double U, double Z) { return Dome(U, Z, 14, 9.5, 6) * (1 - .7 * std::exp(-Sq(U + 10) / .8)); }, {}, {"SHAPE_LOCAL_BUMP"}, 0.25},
 	};
 	for (const FCase& C : Cases)
 	{
+		const double S = C.Spacing; const int NU = static_cast<int>(50 / S), NZ = static_cast<int>(36 / S);
 		FInput In; FTier Half{"Half", {}}, Full{"Full", {}};
 		for (int z = 0; z <= NZ; ++z) for (int u = 0; u <= NU; ++u)
 		{
@@ -48,6 +50,7 @@ int main(int Argc, char**)
 		}
 		In.Tiers = {Half, Full}; const FResult R = DescribeShape(In); std::set<std::string> Got, Left, Right; for (const FNote& N : R.Notes) if (N.Tier == "Full") { Got.insert(N.Code); (N.Side == "left" ? Left : Right).insert(N.Code); }
 		bool Ok = Left == Right && R.bValid && R.Tiers[1].Regions.size() == 2; for (const auto& W : C.Want) Ok &= Got.count(W) > 0; for (const auto& W : C.Never) Ok &= Got.count(W) == 0;
+		if (R.bValid && std::strstr(C.Name, "groove")) for (const FRegion& G : R.Tiers[1].Regions) Ok &= G.Departures.empty(); // not even in the sentences
 		double V = 0; for (int z = -400; z < 400; ++z) for (int u = -400; u < 600; ++u) { const double H = C.H(u * .025, z * .025); V += (H + H * H / 32) * .025 * .025; } // cylinder: a layer of height H over dU dZ
 		if (R.bValid) { const double Vm = R.Tiers[1].Regions[0].VolumeMl; Ok &= std::fabs(Vm - V) < 0.03 * V + 1; std::printf("%s  %-22s volume %.0f (true %.0f)", Ok ? "ok  " : "FAIL", C.Name, Vm, V); } else std::printf("FAIL %s %s", C.Name, R.Error.c_str());
 		for (const auto& G : Got) std::printf(" %s", G.c_str());

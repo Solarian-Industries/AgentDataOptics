@@ -763,13 +763,14 @@ namespace ShapeDescription
 			const Detail::FGrid Grid(P, Mine, 1.5); FPositions D1(P.size()), D2(P.size());
 			const auto Residual = [&](const FPositions& X, FPositions& O) { for (int v : Mine) { FVec3 s; double w = 0; Grid.Near(P[v], R, [&](int j, double d2) { const double c = Dot(N[v], N[j]); if (c <= 0) return; const double k = A[j] * c * std::exp(-d2 / (2 * Sg * Sg)); s = s + X[j] * k; w += k; }); O[v] = w > 0 ? X[v] - s * (1.0 / w) : FVec3(); } };
 			Residual(P, D1); Residual(D1, D2); std::vector<double> V(P.size(), 0.0); for (int v : Mine) V[v] = 10 * Dot(D2[v], N[v]);
-			// a groove on the midline between two sides belongs to neither; its points lie a hair to one side or the other
-			std::vector<int> Order; for (int v : Mine) if ((S.bMiddle || Ref[v].X * S.Sign > 0.05) && H[v] > Edge) Order.push_back(v);
+			// a groove on the midline between two sides belongs to neither. Its points lie a hair to one side or the other, so both sides take them in, to claim the skin around them, and leave them out of the report
+			const auto Shared = [&](int v) { return !S.bMiddle && std::fabs(Ref[v].X) <= 0.05; };
+			std::vector<int> Order; for (int v : Mine) if ((S.bMiddle || Ref[v].X * S.Sign > 0 || Shared(v)) && H[v] > Edge) Order.push_back(v);
 			std::sort(Order.begin(), Order.end(), [&](int a, int b) { return std::fabs(V[a]) > std::fabs(V[b]); }); std::vector<int> Kept;
 			for (int v : Order)
 			{
-				if (std::fabs(V[v]) < 1.0 || Kept.size() >= 8) break;
-				bool bNew = true; for (int k : Kept) if (Length(P[v] - P[k]) < 3.0) bNew = false; if (!bNew) continue; Kept.push_back(v);
+				if (std::fabs(V[v]) < 1.0 || G.Departures.size() >= 8) break;
+				bool bNew = true; for (int k : Kept) if (Length(P[v] - P[k]) < 3.0) bNew = false; if (!bNew) continue; Kept.push_back(v); if (Shared(v)) continue;
 				double Ar = 0; Grid.Near(P[v], 4.0, [&](int j, double) { if (V[j] * V[v] > 0 && std::fabs(V[j]) > 0.5 * std::fabs(V[v])) Ar += A[j]; });
 				FDeparture D; D.Mm = V[v]; D.WideCm = 2 * std::sqrt(Ar / 3.14159265); const FVec3 d = P[v] - C; D.OutCm = Dot(d, Out); D.UpCm = Dot(d, Up); D.Where = Detail::Where(D.OutCm, D.UpCm, S.Sign > 0, S.bMiddle);
 				D.bLowerEdge = P[v].Z < C.Z && (H[v] < 0.5 * G.DepthCm || N[v].Z < -0.5); G.Departures.push_back(D);
