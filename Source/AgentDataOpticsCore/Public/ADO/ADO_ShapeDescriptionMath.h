@@ -55,14 +55,16 @@ namespace ShapeDescription
 		double EdgeSlopePerCm = 5.0;      // and that tilt for every cm the form stands out: a shallow form cannot hide its edge
 		double LedgeDeg = 7.0;            // how much a shelf inside the region flattens between two steeper steps
 		double LedgeShare = 0.25;         // share of directions that must show the shelf
-		double MarkerOff = 0.23;          // marker to highest point, as a share of half the form's width
-		double MassOff = 0.5;             // marker to the middle of the front half, same share
+		// Set by what a person accepted (up to 0.24) and rejected (from 0.29). The second one did not tell them apart (accepted up to 0.65), so it only notes extremes
+		double MarkerOff = 0.27;          // marker to highest point, as a share of half the form's width
+		double MassOff = 0.75;            // marker to the middle of the front half, same share
 		double SecondCornerDegPerCm = 6.0;// how far a second bend stands out from the stretch before it
 		double RidgeRatio = 1.85;         // tightest bend at the top of a level outline against that outline's average
 		double RidgeDegPerCm = 12.0;
 		double RidgeWideCm = 2.8;         // a wider bend is a tightly rounded front, not a ridge: it stays in the outline's words
 		double HollowMm = 2.0;            // hollow between two bulges of one outline
 		double DepartureMm = 2.5;         // local bump or dent against the smoothed form
+		double TerraceShare = 0.3;        // second bend on the underside, in this share of downward cuts
 		double EdgeStraight = 0.75;       // two straight stretches against the whole edge seen from the front; an ellipse has about 0.3
 		double EdgeTurnDeg = 40.0;        // and the least turn between them
 	};
@@ -132,6 +134,7 @@ namespace ShapeDescription
 		double FoldDeg = 0.0, FoldDownCm = 0.0; // sharpest inward turn below, over 1 cm, and how far below the centre
 		double EdgeSlopeDeg = 0.0, EdgeStepMm = 0.0; std::string EdgeWhere;
 		double LedgeDeg = 0.0, LedgeShare = 0.0; std::string LedgeWhere;
+		double TerraceShare = 0.0, TerraceUpCm = 0.0, TerraceFoldCm = 0.0; // a second outward bend on the underside: in what share of downward cuts, and typically how high above the centre (below is negative) and how far from the fold
 		std::vector<FSection> Sections;
 		std::vector<FDeparture> Departures;
 		std::vector<FLine> Lines;         // longest first
@@ -420,27 +423,41 @@ namespace ShapeDescription
 
 		FTrace Trace(const FPositions& P, const FPositions& N, const FPositions& B0, const std::vector<double>& H, const FSide& S, bool bLevel, double Offset, const FVec3& C, const FVec3& Side, double Edge) const
 		{
-			FTrace O; auto &X = O.X, &Y = O.Y, &NX = O.NX, &NY = O.NY, &X0 = O.X0, &Y0 = O.Y0, &Hs = O.Hs;
 			const FVec3 Plane = bLevel ? FVec3(0, 0, 1) : Side, E1 = bLevel ? FVec3(1, 0, 0) : FVec3(-Side.Y * S.Sign, Side.X * S.Sign, 0), E2 = bLevel ? FVec3(0, 1, 0) : FVec3(0, 0, 1);
+			return Trace(P, N, B0, H, S, Plane, E1, E2, bLevel ? FVec3(S.Sign, 0, 0) : E2, Dot(C, Plane) + Offset, Edge);
+		}
+
+		/** The same in any plane, drawn on the axes E1 and E2 and running towards To. */
+		FTrace Trace(const FPositions& P, const FPositions& N, const FPositions& B0, const std::vector<double>& H, const FSide& S, const FVec3& Plane, const FVec3& E1, const FVec3& E2, const FVec3& To, double At, double Edge) const
+		{
+			FTrace O; auto &X = O.X, &Y = O.Y, &NX = O.NX, &NY = O.NY, &X0 = O.X0, &Y0 = O.Y0, &Hs = O.Hs;
 			std::vector<Detail::FOutlinePoint> Best; double Most = 0;
-			for (auto& L : Detail::Cut(P, N, B0, H, T, Plane, Dot(C, Plane) + Offset + 1e-5))
+			for (auto& L : Detail::Cut(P, N, B0, H, T, Plane, At + 1e-5))
 			{
 				// keep one stretch: this side only, from the first to the last moved point, plus a little still skin
 				double M = 0; for (size_t i = 1; i < L.size(); ++i) if (L[i].Moved > Edge && (S.bMiddle || L[i].P.X * S.Sign > 0)) M += Length(L[i].P - L[i - 1].P);
 				if (M > Most) { Most = M; Best = L; }
 			}
 			if (Most < 3.0) return O;
+			const auto Mine = [&](const Detail::FOutlinePoint& Q) { return Q.Moved > Edge && (S.bMiddle || Q.P.X * S.Sign > 0); };
 			if (Length(Best.front().P - Best.back().P) < 1e-9)
 			{
-				size_t Low = 0; for (size_t i = 0; i < Best.size(); ++i) if (Best[i].P.Y < Best[Low].P.Y) Low = i;
-				Best.pop_back(); std::rotate(Best.begin(), Best.begin() + Low % Best.size(), Best.end());
+				// a loop: open it in the middle of its longest still stretch, whichever way the form faces; at the back if all of it moved
+				Best.pop_back(); const size_t m = Best.size(); size_t Low = 0, From = m; for (size_t i = 0; i < m; ++i) { if (Best[i].P.Y < Best[Low].P.Y) Low = i; if (From == m && Mine(Best[i])) From = i; }
+				double Run = 0, Longest = 0; size_t Start = From;
+				for (size_t k = 1; k <= m && From < m; ++k)
+				{
+					const size_t i = (From + k) % m; Run += Length(Best[i].P - Best[(i + m - 1) % m].P); if (!Mine(Best[i])) continue;
+					if (Run > Longest && (Start + 1) % m != i) { Longest = Run; double Half = 0; size_t j = Start; while (Half < Run / 2) { Half += Length(Best[(j + 1) % m].P - Best[j].P); j = (j + 1) % m; } Low = j; }
+					Run = 0; Start = i;
+				}
+				std::rotate(Best.begin(), Best.begin() + Low, Best.end());
 			}
-			const auto Mine = [&](const Detail::FOutlinePoint& Q) { return Q.Moved > Edge && (S.bMiddle || Q.P.X * S.Sign > 0); };
 			int a = 0, b = static_cast<int>(Best.size()) - 1; while (a < b && !Mine(Best[a])) ++a; while (b > a && !Mine(Best[b])) --b;
 			double Ex = 0; while (a > 0 && Ex < 2.0) { Ex += Length(Best[a].P - Best[a - 1].P); --a; } Ex = 0; while (b + 1 < static_cast<int>(Best.size()) && Ex < 2.0) { Ex += Length(Best[b].P - Best[b + 1].P); ++b; }
 			Best = std::vector<Detail::FOutlinePoint>(Best.begin() + a, Best.begin() + b + 1);
 			// run from inner to outer, or from bottom to top
-			const double Along = bLevel ? (Best.back().P.X - Best.front().P.X) * S.Sign : Best.back().P.Z - Best.front().P.Z; if (Along < 0) std::reverse(Best.begin(), Best.end());
+			if (Dot(Best.back().P - Best.front().P, To) < 0) std::reverse(Best.begin(), Best.end());
 
 			const double Step = O.Step; double Left = 0;
 			const auto Put = [&](const FVec3& p, const FVec3& n, const FVec3& p0, double h) { X.push_back(Dot(p, E1)); Y.push_back(Dot(p, E2)); NX.push_back(Dot(n, E1)); NY.push_back(Dot(n, E2)); X0.push_back(Dot(p0, E1)); Y0.push_back(Dot(p0, E2)); Hs.push_back(h); };
@@ -582,6 +599,7 @@ namespace ShapeDescription
 				for (double k : {-0.6, -0.3, 0.0, 0.3, 0.6}) { FSection O = Outline(P, PN, B0, H, S, false, k * (k < 0 ? G.InnerCm : G.OuterCm), C, Out, Edge); if (O.LengthCm > 0) G.Sections.push_back(O); }
 				Fold(P, PN, H, S, C, Out, G);
 				Lines(P, PN, B0, H, S, C, Edge, Peak, G);
+				Terrace(P, PN, B0, H, S, C, Out, Edge, G);
 			}
 			EdgeOutline(Tier, S, G);
 			Ledges(H, S, G, Peak);
@@ -695,6 +713,38 @@ namespace ShapeDescription
 				const double Turn = Degrees(std::atan2(E[B.B][2] - E[B.A][2], E[B.B][1] - E[B.A][1]) - std::atan2(E[A.B][2] - E[A.A][2], E[A.B][1] - E[A.A][1]));
 				G.SeenStraight = (A.L + B.L) / Length; G.SeenTurnDeg = std::fabs(std::remainder(Turn, 360.0)); G.SeenCornerOutCm = (E[A.B][1] + E[B.A][1]) / 2; G.SeenCornerUpCm = (E[A.B][2] + E[B.A][2]) / 2;
 			}
+		}
+
+		/**
+		 * A second level on the underside: from the centre down, the skin should curve evenly into the fold. Here it curves, flattens,
+		 * and curves again well before the fold, which reads as a line along the bottom. Cuts fan out downward from the centre, from
+		 * 20 deg inward to 40 deg outward, square to the way the form faces: straight ahead they would run past the fold of a form
+		 * that faces sideways.
+		 */
+		void Terrace(const FPositions& P, const FPositions& N, const FPositions& B0, const std::vector<double>& H, const FSide& S, const FVec3& C, const FVec3& Out, double Edge, FRegion& G) const
+		{
+			const FVec3 Fore(-Out.Y * S.Sign, Out.X * S.Sign, 0); std::vector<double> Up, Away; int Cuts = 0;
+			for (int a = -20; a <= 40; a += 5)
+			{
+				++Cuts; const double r = a / Degrees(1.0); const FVec3 Z(0, 0, 1), Rise = Z * std::cos(r) - Out * std::sin(r), Plane = Out * std::cos(r) + Z * std::sin(r);
+				const FTrace R = Trace(P, N, B0, H, S, Plane, Fore, Rise, Rise, Dot(C, Plane), Edge); const int n = R.Num(); if (n == 0) continue;
+				// this cut from the centre (Top) down to the fold, the tightest inward bend below it
+				const double Cx = Dot(C, Fore), Cy = Dot(C, Rise); int Top = 0; for (int i = 0; i < n; ++i) if (std::hypot(R.X[i] - Cx, R.Y[i] - Cy) < std::hypot(R.X[Top] - Cx, R.Y[Top] - Cy)) Top = i;
+				int Fd = Top; for (int i = 2; i < Top; ++i) if (R.K[i] < R.K[Fd]) Fd = i;
+				if (Fd == Top || R.K[Fd] > -5) continue;
+				// the clearest second bend: up from the fold it must rise to a peak, drop again, and rise into the main curve
+				double Best = 0; int At = -1;
+				for (int i = Fd + 1; i < Top; ++i)
+				{
+					if (R.K[i] < R.K[i - 1] || R.K[i] <= R.K[i + 1]) continue;
+					double Low = R.K[i], Rises = 0; for (int j = i; j <= Top; ++j) { if (R.K[j] > R.K[i]) { Rises = std::max(Rises, R.K[j] - Low); break; } Low = std::min(Low, R.K[j]); Rises = std::max(Rises, R.K[j] - Low); }
+					const double Clear = std::min(R.K[i] - Low, Rises); if (Clear > Best) { Best = Clear; At = i; }
+				}
+				if (Best < 0.7 || (At - Fd) * R.Step < 1.0 || At - Fd > Top - At) continue; // in the half nearer the fold
+				Up.push_back(Dot(C, Plane) * Plane.Z + R.Y[At] * Rise.Z - C.Z); Away.push_back((At - Fd) * R.Step);
+			}
+			G.TerraceShare = static_cast<double>(Up.size()) / Cuts; if (Up.empty()) return;
+			std::sort(Up.begin(), Up.end()); std::sort(Away.begin(), Away.end()); G.TerraceUpCm = Up[Up.size() / 2]; G.TerraceFoldCm = Away[Away.size() / 2];
 		}
 
 		/** Sharpest inward turn below the centre: angle between the skin 0.5 cm to either side, along the upright outline through the centre. */
@@ -823,6 +873,7 @@ namespace ShapeDescription
 			// a short edge is nearly straight on any form
 			if (G.SeenEdgeCm > 0.6 * (G.InnerCm + G.OuterCm) && G.SeenStraight > L.EdgeStraight && G.SeenTurnDeg > L.EdgeTurnDeg)
 				Note("SHAPE_STRAIGHT_EDGE", Detail::Fmt("expect two fairly straight lines instead of one curve in the edge seen from the front: they make up %.0f%% of it and meet at a %.0f deg corner; seen from straight ahead, the corner is %s from the centre", 100 * G.SeenStraight, G.SeenTurnDeg, Offset(G.SeenCornerOutCm, G.SeenCornerUpCm).c_str()));
+			if (G.TerraceShare > L.TerraceShare) Note("SHAPE_SECOND_LEVEL", Detail::Fmt("expect a line along the underside, like a second level: in %.0f%% of the cuts downward the skin flattens and bends again before the fold, typically %.1f cm from it and %.1f cm below the centre", 100 * G.TerraceShare, G.TerraceFoldCm, -G.TerraceUpCm));
 			for (const FDeparture& D : G.Departures) if (!D.bLowerEdge && std::fabs(D.Mm) > L.DepartureMm) { Note("SHAPE_LOCAL_BUMP", Detail::Fmt("expect a %s of %.1f mm, %s", D.Mm > 0 ? "bump" : "dent", std::fabs(D.Mm), D.Where.c_str())); break; }
 		}
 
