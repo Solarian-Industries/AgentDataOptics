@@ -48,5 +48,26 @@ int main(int Argc, char**)
 		std::printf("\n"); Bad += !Ok;
 		if (bVerbose && R.bValid) { for (const auto& X : R.Tiers[1].Sentences) std::printf("     %s\n", X.c_str()); for (const auto& N : R.Notes) std::printf("     [%s %s %s] %s\n", N.Code.c_str(), N.Tier.c_str(), N.Side.c_str(), N.Text.c_str()); for (const auto& X : R.Growth) std::printf("     %s\n", X.c_str()); }
 	}
+	// Edge cases on a flat panel: which way it faces, sinking instead of growing, and a morph of a few points
+	const auto Panel = [&](bool bUp, double Depth, double Radius, bool bNormals)
+	{
+		FInput In; FTier Full{"Full", {}}; const int N = 60;
+		for (int z = 0; z <= N; ++z) for (int x = 0; x <= N; ++x)
+		{
+			const double X = (x - N / 2) * .6, Z = (z - N / 2) * .6, H = Dome(X - 1, Z - 2, Radius, Radius, Depth);
+			const auto At = [bUp](double A, double B, double C) { return bUp ? FVec3(A, -C, B) : FVec3(A, B, C); };
+			In.Reference.push_back(At(X, 0, Z)); Full.P.push_back(At(X, H, Z)); if (bNormals) In.Normals.push_back(At(0, 1, 0));
+			if (x < N && z < N) { const int a = z * (N + 1) + x, b = a + 1, c = a + N + 1, d = c + 1; In.Tris.push_back({a, b, c}); In.Tris.push_back({b, d, c}); }
+		}
+		In.Tiers = {Full}; return DescribeShape(In);
+	};
+	const auto Check = [&](const char* Name, bool Ok) { std::printf("%s  %s\n", Ok ? "ok  " : "FAIL", Name); Bad += !Ok; };
+	const auto Same = [](double A, double B, double Tol) { return std::fabs(A - B) < Tol; };
+	const FResult Front = Panel(false, 4, 10, true), Upward = Panel(true, 4, 10, true), Sunk = Panel(false, -4, 10, true), Tiny = Panel(false, .5, 1.3, true);
+	const auto One = [](const FResult& R) { return R.bValid && R.Tiers[0].Regions.size() == 1; };
+	Check("facing up reads like facing forward", One(Front) && One(Upward) && Front.Frame.empty() && !Upward.Frame.empty() && Upward.Notes.empty()
+		&& Same(Front.Tiers[0].Regions[0].OuterCm, Upward.Tiers[0].Regions[0].OuterCm, .01) && Same(Front.Tiers[0].Regions[0].UpperCm, Upward.Tiers[0].Regions[0].UpperCm, .01) && Upward.Tiers[0].Regions[0].OuterCm > 7);
+	Check("sinking is not growth", One(Sunk) && Sunk.Tiers[0].Regions[0].DepthCm == 0 && Same(Sunk.Tiers[0].Regions[0].SinkCm, 4, .1) && Same(Sunk.Tiers[0].Regions[0].VolumeMl, -Front.Tiers[0].Regions[0].VolumeMl, 5));
+	Check("a few moved points are still described", One(Tiny) && Tiny.Tiers[0].Regions[0].DepthCm > .2);
 	return Bad ? 1 : 0;
 }

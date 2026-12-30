@@ -48,6 +48,7 @@ int main(int Argc, char** Argv)
 			std::printf("%s,%s,%s,%.1f,%.1f,%d,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f\n", T.Name.c_str(), G.Side.c_str(), O.bLevel ? "level" : "upright", O.AtCm, O.LengthCm, O.Bulges, O.FlatCm, O.SecondCorner, O.SecondCornerAtCm, O.MaxBend, O.MaxBendAtCm, O.MaxBendWideCm, O.MeanBend, O.HollowMm, O.HollowAtCm);
 		return 0;
 	}
+	if (!R.Frame.empty()) std::printf("%s\n", R.Frame.c_str());
 	if (!bNotes) { for (const FTierResult& T : R.Tiers) { std::printf("== %s\n", T.Name.c_str()); for (const auto& S : T.Sentences) std::printf("%s\n", S.c_str()); } std::printf("== Growth\n"); for (const auto& S : R.Growth) std::printf("%s\n", S.c_str()); }
 	std::printf("== Look here\n"); for (const FNote& X : R.Notes) std::printf("%s, %s, %s: %s\n", X.Tier.c_str(), X.Side.c_str(), X.Code.c_str(), X.Text.c_str());
 	return 0;

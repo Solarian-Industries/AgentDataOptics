@@ -71,6 +71,7 @@ namespace ShapeDescription
 		FPositions Reference;             // same vertex order as every tier
 		std::vector<FTri> Tris;
 		std::vector<FTier> Tiers;         // in growth order
+		FPositions Normals;               // optional: outward normals of the reference. Without them, what moves is taken to move mostly outward.
 		std::vector<bool> Excluded;       // optional: vertices to leave out, such as arms
 		std::vector<int> Markers;         // optional: at most one vertex for each region
 		double MovedCm = 0.02;
@@ -132,6 +133,7 @@ namespace ShapeDescription
 		std::vector<FTierResult> Tiers;
 		std::vector<std::string> Growth;
 		std::vector<FNote> Notes;
+		std::string Frame;                // set when the form faces up or down and was tipped forward to be described
 	};
 
 	namespace Detail
@@ -258,6 +260,17 @@ namespace ShapeDescription
 			for (const FTier& X : I.Tiers) if (X.P.size() != I.Reference.size()) { R.Error = "tier " + X.Name + " has a different vertex count from the reference"; return R; }
 			for (int M : I.Markers) if (M < 0 || M >= static_cast<int>(I.Reference.size())) { R.Error = "marker is not a vertex of the mesh"; return R; }
 			if (!Prepare()) { R.Error = "none of the tiers moves the surface"; return R; }
+			// "Up" and "outward" mean nothing on a form that faces straight up or down: tip it forward and say so
+			if (!bTipped && std::fabs(Facing().Z) > 0.94)
+			{
+				const bool bUpward = Facing().Z > 0; FInput In = I;
+				const auto Tip = [bUpward](FPositions& P) { for (FVec3& p : P) p = bUpward ? FVec3(p.X, p.Z, -p.Y) : FVec3(p.X, -p.Z, p.Y); };
+				Tip(In.Reference); Tip(In.Normals); for (FTier& X : In.Tiers) Tip(X.P);
+				FDescriber D(In); D.bTipped = true; R = D.Run();
+				R.Frame = bUpward ? "This form faces up. It is described as if tipped to face forward: 'up' means toward the back, 'down' toward the front."
+				                  : "This form faces down. It is described as if tipped to face forward: 'up' means toward the front, 'down' toward the back.";
+				return R;
+			}
 			for (size_t k = 0; k < Tiers.size(); ++k)
 			{
 				FTierResult X; X.Name = I.Tiers[k].Name;
@@ -273,6 +286,8 @@ namespace ShapeDescription
 	private:
 		struct FSide { std::string Name; double Sign; bool bMiddle; int Marker; };
 		const FInput& I;
+		bool bTipped = false;
+		double Dir = 1.0;                     // -1 when the tiers mostly sink into the reference
 		std::vector<FTri> T;
 		FPositions Ref, RefN;
 		std::vector<double> RefA;
@@ -280,6 +295,27 @@ namespace ShapeDescription
 		std::vector<bool> AnyMoved, Use;
 		std::vector<int> Near;                // vertices worth measuring: the moved ones and what surrounds them
 		std::vector<FSide> Sides;
+
+		FVec3 Facing() const
+		{
+			FVec3 F; for (int v : Near) F = F + RefN[v] * (RefA[v] * std::max(0.0, Dir * Dot(Tiers.back()[v] - Ref[v], RefN[v])));
+			return Length(F) > 1e-9 ? Unit(F) : F;
+		}
+
+		/** Volume between a tier and the reference; negative where the surface sinks. */
+		template <typename F> void EachVolume(const FPositions& Tier, const FSide& S, F&& Add) const
+		{
+			const auto Mine = [&](int v) { return S.bMiddle || Ref[v].X * S.Sign > 0; };
+			for (const FTri& t : T)
+			{
+				if (!Mine(t[0]) && !Mine(t[1]) && !Mine(t[2])) continue;
+				if (Length(Tier[t[0]] - Ref[t[0]]) + Length(Tier[t[1]] - Ref[t[1]]) + Length(Tier[t[2]] - Ref[t[2]]) < 1e-6) continue;
+				const FVec3 a = Ref[t[0]], b = Ref[t[1]], c = Ref[t[2]], d = Tier[t[0]] - a, e = Tier[t[1]] - b, f = Tier[t[2]] - c; double V = 0;
+				for (double q : {0.1127016654, 0.5, 0.8872983346}) { const FVec3 x = a + d * q, y = b + e * q, z = c + f * q; V += (q == 0.5 ? 4.0 / 9 : 2.5 / 9) * Dot((d + e + f) * (1.0 / 3), Cross(y - x, z - x)) * 0.5; }
+				const FVec3 m = (Tier[t[0]] + Tier[t[1]] + Tier[t[2]]) * (1.0 / 3); if (!S.bMiddle && m.X * S.Sign <= 0) continue;
+				Add(V, m);
+			}
+		}
 
 		bool Prepare()
 		{
@@ -311,19 +347,22 @@ namespace ShapeDescription
 				++Count;
 				for (const FPositions* P : {&Ref, &Tiers.back()}) { const FVec3& p = (*P)[v]; Lo = {std::min(Lo.X, p.X), std::min(Lo.Y, p.Y), std::min(Lo.Z, p.Z)}; Hi = {std::max(Hi.X, p.X), std::max(Hi.Y, p.Y), std::max(Hi.Z, p.Z)}; }
 			}
-			if (Count < 12) return false;
+			if (Count == 0) return false;
 			const double Pad = 6.0; Use.assign(N, false);
 			for (int v = 0; v < N; ++v) { const FVec3& p = Ref[v]; Use[v] = AnyMoved[v] || (p.X > Lo.X - Pad && p.X < Hi.X + Pad && p.Y > Lo.Y - Pad && p.Y < Hi.Y + Pad && p.Z > Lo.Z - Pad && p.Z < Hi.Z + Pad); }
 			T.erase(std::remove_if(T.begin(), T.end(), [&](const FTri& t) { return !(Use[t[0]] && Use[t[1]] && Use[t[2]]); }), T.end());
 			Detail::Normals(Ref, T, RefN, RefA);
-			// Outward side: the region stands off the reference along its normals in most of what moves
-			double S = 0; for (int v = 0; v < N; ++v) S += RefA[v] * Dot(Tiers.back()[v] - Ref[v], RefN[v]);
-			if (S < 0) { for (FTri& t : T) std::swap(t[1], t[2]); Detail::Normals(Ref, T, RefN, RefA); }
+			// Outward side: from the given normals, else the side most of the movement goes to
+			const auto Moved = [&] { double M = 0; for (int v = 0; v < N; ++v) M += RefA[v] * Dot(Tiers.back()[v] - Ref[v], RefN[v]); return M; };
+			double Side = 0; if (I.Normals.size() == I.Reference.size()) for (int v = 0; v < N; ++v) Side += RefA[v] * Dot(I.Normals[Rep[v]], RefN[v]);
+			if (Side == 0) Side = Moved();
+			if (Side < 0) { for (FTri& t : T) std::swap(t[1], t[2]); Detail::Normals(Ref, T, RefN, RefA); }
+			Dir = Moved() < 0 ? -1.0 : 1.0;
 			for (int v = 0; v < N; ++v) if (Use[v] && RefA[v] > 0) Near.push_back(v);
 
 			// One region or a mirrored pair? A pair has little growth on the midline.
 			double Mid = 0, Max = 0, L = 0, Rr = 0;
-			for (int v : Near) { const double h = Dot(Tiers.back()[v] - Ref[v], RefN[v]); Max = std::max(Max, h); if (std::fabs(Ref[v].X) < 1.0) Mid = std::max(Mid, h); (Ref[v].X > 0 ? L : Rr) += std::max(0.0, h) * RefA[v]; }
+			for (int v : Near) { const double h = Dir * Dot(Tiers.back()[v] - Ref[v], RefN[v]); Max = std::max(Max, h); if (std::fabs(Ref[v].X) < 1.0) Mid = std::max(Mid, h); (Ref[v].X > 0 ? L : Rr) += std::max(0.0, h) * RefA[v]; }
 			const auto MarkerOn = [&](double Sign) { for (int m : I.Markers) if (To[m] >= 0 && (Sign == 0 || I.Reference[m].X * Sign > 0)) return To[m]; return -1; };
 			const bool bPair = L > 0.2 * Rr && Rr > 0.2 * L && (Mid < 0.6 * Max || I.Markers.size() == 2);
 			if (bPair) { Sides.push_back({"left", 1.0, false, MarkerOn(1)}); Sides.push_back({"right", -1.0, false, MarkerOn(-1)}); }
@@ -377,7 +416,7 @@ namespace ShapeDescription
 			double Ex = 0; while (a > 0 && Ex < 2.0) { Ex += Length(Best[a].P - Best[a - 1].P); --a; } Ex = 0; while (b + 1 < static_cast<int>(Best.size()) && Ex < 2.0) { Ex += Length(Best[b].P - Best[b + 1].P); ++b; }
 			Best = std::vector<Detail::FOutlinePoint>(Best.begin() + a, Best.begin() + b + 1);
 			// run from inner to outer, or from bottom to top
-			const double Dir = bLevel ? (Best.back().P.X - Best.front().P.X) * S.Sign : Best.back().P.Z - Best.front().P.Z; if (Dir < 0) std::reverse(Best.begin(), Best.end());
+			const double Along = bLevel ? (Best.back().P.X - Best.front().P.X) * S.Sign : Best.back().P.Z - Best.front().P.Z; if (Along < 0) std::reverse(Best.begin(), Best.end());
 
 			const double Step = 0.2; std::vector<double> X, Y, NX, NY, X0, Y0, Hs; double Left = 0;
 			const auto Put = [&](const FVec3& p, const FVec3& n, const FVec3& p0, double h) { X.push_back(Dot(p, E1)); Y.push_back(Dot(p, E2)); NX.push_back(Dot(n, E1)); NY.push_back(Dot(n, E2)); X0.push_back(Dot(p0, E1)); Y0.push_back(Dot(p0, E2)); Hs.push_back(h); };
@@ -468,7 +507,7 @@ namespace ShapeDescription
 			}
 			for (int v : Near) if (Mine(v)) { G.MoveCm = std::max(G.MoveCm, Length(Tier[v] - Ref[v])); G.SinkCm = std::max(G.SinkCm, -Dot(Tier[v] - Ref[v], RefN[v])); }
 			G.DepthCm = Peak;
-			if (Far < 0) { EdgeOutline(Tier, S, G); return G; }
+			if (Far < 0) { EachVolume(Tier, S, [&](double V, const FVec3&) { G.VolumeMl += V; }); EdgeOutline(Tier, S, G); return G; }
 			const double Edge = std::max(0.05, 0.03 * Peak);
 
 			// facing direction and centre
@@ -493,15 +532,7 @@ namespace ShapeDescription
 			{ FVec3 M; W = 0; const double Half = 0.5 * (Best + std::max(Back, Best - 2 * Peak)); for (int v : Near) if (Mine(v) && H[v] > Edge && Dot(P[v], F) > Half) { const double w = A[v] * std::max(0.0, Dot(PN[v], F)); M = M + P[v] * w; W += w; } if (W > 0) Rel(M * (1.0 / W), G.MassOutCm, G.MassUpCm); }
 
 			// volume between the tier and the reference, split at the centre
-			for (const FTri& t : T)
-			{
-				if (!Mine(t[0]) && !Mine(t[1]) && !Mine(t[2])) continue;
-				if (Length(Tier[t[0]] - Ref[t[0]]) + Length(Tier[t[1]] - Ref[t[1]]) + Length(Tier[t[2]] - Ref[t[2]]) < 1e-6) continue;
-				const FVec3 a = Ref[t[0]], b = Ref[t[1]], c = Ref[t[2]], d = Tier[t[0]] - a, e = Tier[t[1]] - b, f = Tier[t[2]] - c; double V = 0;
-				for (double q : {0.1127016654, 0.5, 0.8872983346}) { const FVec3 x = a + d * q, y = b + e * q, z = c + f * q; V += (q == 0.5 ? 4.0 / 9 : 2.5 / 9) * Dot((d + e + f) * (1.0 / 3), Cross(y - x, z - x)) * 0.5; }
-				const FVec3 m = (Tier[t[0]] + Tier[t[1]] + Tier[t[2]]) * (1.0 / 3); if (!S.bMiddle && m.X * S.Sign <= 0) continue;
-				G.VolumeMl += V; if (Dot(m - C, Out) > 0) G.OuterShare += V; if (m.Z > C.Z) G.UpperShare += V;
-			}
+			EachVolume(Tier, S, [&](double V, const FVec3& m) { G.VolumeMl += V; if (Dot(m - C, Out) > 0) G.OuterShare += V; if (m.Z > C.Z) G.UpperShare += V; });
 			if (std::fabs(G.VolumeMl) > 1e-6) { G.OuterShare /= G.VolumeMl; G.UpperShare /= G.VolumeMl; }
 
 			// reach to each side, on the band of skin level with the centre or straight above and below it
@@ -615,7 +646,7 @@ namespace ShapeDescription
 			if (G.DepthCm < 0.05)
 			{
 				if (G.MoveCm < 0.05) { S.push_back(G.Side + ": no visible change from the reference."); return; }
-				S.push_back(Detail::Fmt("%s: nothing stands out from the reference. Points move by up to %.1f cm, sinking by up to %.1f cm. Where the change stops, the skin tilts by up to %.0f deg.", G.Side.c_str(), G.MoveCm, G.SinkCm, G.EdgeSlopeDeg));
+				S.push_back(Detail::Fmt("%s: nothing stands out from the reference. Points move by up to %.1f cm, sinking by up to %.1f cm (%.0f mL in all). Where the change stops, the skin tilts by up to %.0f deg.", G.Side.c_str(), G.MoveCm, G.SinkCm, G.VolumeMl, G.EdgeSlopeDeg));
 				if (G.EdgeSlopeDeg > L.EdgeSlopeDeg) Note("SHAPE_EDGE_OUTLINE", Detail::Fmt("expect a visible outline where the change stops: the skin tilts %.0f deg, %s", G.EdgeSlopeDeg, G.EdgeWhere.c_str()));
 				return;
 			}
@@ -651,7 +682,7 @@ namespace ShapeDescription
 			for (size_t k = 1; k < R.Tiers.size(); ++k) for (size_t s = 0; s < R.Tiers[k].Regions.size(); ++s)
 			{
 				const FRegion &A = R.Tiers[k - 1].Regions[s], &B = R.Tiers[k].Regions[s]; const std::string Pair = R.Tiers[k - 1].Name + " to " + R.Tiers[k].Name;
-				if (B.VolumeMl <= A.VolumeMl) R.Notes.push_back({"SHAPE_GROWTH_OUT_OF_ORDER", R.Tiers[k].Name, B.Side, Detail::Fmt("this size is not larger than the one before it (%.0f against %.0f mL)", B.VolumeMl, A.VolumeMl)});
+				if (Dir * B.VolumeMl <= Dir * A.VolumeMl) R.Notes.push_back({"SHAPE_GROWTH_OUT_OF_ORDER", R.Tiers[k].Name, B.Side, Detail::Fmt("this size is not larger than the one before it (%.0f against %.0f mL)", B.VolumeMl, A.VolumeMl)});
 				R.Growth.push_back(Detail::Fmt("%s, %s: volume %+.0f mL, depth %+.1f cm, reach %+.1f in, %+.1f out, %+.1f up, %+.1f down; centre moves %+.1f cm outward and %+.1f up; share outward of the centre %.0f%% to %.0f%%; middle of the front half %+.1f to %+.1f cm outward.", Pair.c_str(), B.Side.c_str(), B.VolumeMl - A.VolumeMl, B.DepthCm - A.DepthCm, B.InnerCm - A.InnerCm, B.OuterCm - A.OuterCm, B.UpperCm - A.UpperCm, B.LowerCm - A.LowerCm, B.CentreOutCm - A.CentreOutCm, B.CentreUpCm - A.CentreUpCm, 100 * A.OuterShare, 100 * B.OuterShare, A.MassOutCm, B.MassOutCm));
 			}
 		}

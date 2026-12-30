@@ -11,6 +11,8 @@
 
 #include "Animation/MorphTarget.h"
 #include "Animation/Skeleton.h"
+#include "Components/SkeletalMeshComponent.h"
+#include "GameFramework/Actor.h"
 #include "AssetCompilingManager.h"
 #include "BoneWeights.h"
 #include "Editor.h"
@@ -36,7 +38,7 @@ namespace ADOShapeDescriptionTestInternal
 	}
 
 	/** An upright panel facing +Y, 36 x 36 cm, points 0.6 cm apart, centred on Z = 100. */
-	static TStrongObjectPtr<USkeletalMesh> BuildPanel(const TCHAR* Name, USkeleton* Skeleton)
+	static TStrongObjectPtr<USkeletalMesh> BuildPanel(const TCHAR* Name, USkeleton* Skeleton, bool bOtherDiagonal = false)
 	{
 		TStrongObjectPtr<USkeletalMesh> Mesh(NewObject<USkeletalMesh>(GetTransientPackage(), MakeUniqueObjectName(GetTransientPackage(), USkeletalMesh::StaticClass(), Name), RF_Transient));
 		Mesh->SetSkeleton(Skeleton);
@@ -93,8 +95,8 @@ namespace ADOShapeDescriptionTestInternal
 			for (int32 X = 0; X < N; ++X)
 			{
 				const int32 A = Z * (N + 1) + X;
-				AddTriangle(A, A + 1, A + N + 1);
-				AddTriangle(A + 1, A + N + 2, A + N + 1);
+				AddTriangle(A, A + 1, bOtherDiagonal ? A + N + 2 : A + N + 1);
+				if (bOtherDiagonal) AddTriangle(A, A + N + 2, A + N + 1); else AddTriangle(A + 1, A + N + 2, A + N + 1);
 			}
 		}
 		Mesh->CreateMeshDescription(0, MoveTemp(Description));
@@ -196,6 +198,33 @@ bool FAgentDataOpticsShapeDescriptionTest::RunTest(const FString& Parameters)
 
 	const FADOShapeDescriptionReport Compared = Lens->DescribeMorphShape(Mesh.Get(), TEXT("Clean"), TEXT(""), TEXT(""), nullptr, Earlier.Get());
 	TestTrue(TEXT("Change in depth since the earlier mesh is listed"), Compared.ChangesFromEarlier.Num() == 1 && Compared.ChangesFromEarlier[0].Contains(TEXT("depth 3.0 to 4.0 cm")));
+
+	const TStrongObjectPtr<USkeletalMesh> Rewired = BuildPanel(TEXT("ShapePanelRewired"), Skeleton.Get(), /*bOtherDiagonal=*/true);
+	AddMorph(Rewired.Get(), TEXT("Clean"), [](float X, float Z) { return Dome(X, Z, 10.0f, 3.0f); });
+	TestEqual(TEXT("An earlier mesh with other triangles is refused"), Lens->DescribeMorphShape(Mesh.Get(), TEXT("Clean"), TEXT(""), TEXT(""), nullptr, Rewired.Get()).FailureCode, FString(TEXT("SHAPE_TOPOLOGY_MISMATCH")));
+	TestEqual(TEXT("A reference mesh with other triangles is refused"), Lens->DescribeMorphShape(Mesh.Get(), TEXT("Clean"), TEXT(""), TEXT(""), Rewired.Get()).FailureCode, FString(TEXT("SHAPE_TOPOLOGY_MISMATCH")));
+
+	AddMorph(Mesh.Get(), TEXT("Sunk"), [](float X, float Z) { return -Dome(X, Z, 10.0f, 4.0f); });
+	const FADOShapeDescriptionReport Sunk = Lens->DescribeMorphShape(Mesh.Get(), TEXT("Sunk"));
+	TestTrue(TEXT("A sinking morph is not reported as growth"), Sunk.Regions.Num() == 1 && Sunk.Regions[0].DepthCm == 0.0f && Sunk.Regions[0].VolumeMl < 0.0f);
+
+	UMorphTarget* NoData = NewObject<UMorphTarget>(Mesh.Get(), TEXT("NoData"));
+	Mesh->RegisterMorphTarget(NoData, /*bInvalidateRenderData=*/false);
+	TestEqual(TEXT("A morph without data at this LOD is refused"), Lens->DescribeMorphShape(Mesh.Get(), TEXT("Clean,NoData")).FailureCode, FString(TEXT("SHAPE_NO_TIERS")));
+	TestEqual(TEXT("An unreadable weight is refused"), Lens->DescribeMorphShape(Mesh.Get(), TEXT("Clean:half")).FailureCode, FString(TEXT("SHAPE_NO_TIERS")));
+
+	// An actor whose face has more morphs than its body: the mesh that has the named morph is the one described
+	const TStrongObjectPtr<USkeletalMesh> Face = BuildPanel(TEXT("ShapePanelFace"), Skeleton.Get());
+	for (int32 I = 0; I < 8; ++I) AddMorph(Face.Get(), *FString::Printf(TEXT("Face%d"), I), [](float X, float Z) { return Dome(X, Z, 5.0f, 1.0f); });
+	const TStrongObjectPtr<AActor> Actor(NewObject<AActor>(GetTransientPackage(), NAME_None, RF_Transient));
+	for (USkeletalMesh* Part : {Face.Get(), Mesh.Get()})
+	{
+		USkeletalMeshComponent* Component = NewObject<USkeletalMeshComponent>(Actor.Get(), NAME_None, RF_Transient);
+		Component->SetSkeletalMesh(Part);
+		Actor->AddOwnedComponent(Component);
+	}
+	const FADOShapeDescriptionReport FromActor = Lens->DescribeMorphShape(Actor.Get(), TEXT("Clean"));
+	TestTrue(FString::Printf(TEXT("The body is picked, not the face (%s)"), *FromActor.SummaryLog), FromActor.bPassed && FromActor.TargetName == Mesh->GetName());
 
 	TestEqual(TEXT("No target"), Lens->DescribeMorphShape(nullptr, TEXT("Clean")).FailureCode, FString(TEXT("SHAPE_INVALID_TARGET")));
 	TestEqual(TEXT("Unknown morph"), Lens->DescribeMorphShape(Mesh.Get(), TEXT("Missing")).FailureCode, FString(TEXT("SHAPE_NO_TIERS")));

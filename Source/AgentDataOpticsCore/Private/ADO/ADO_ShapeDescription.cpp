@@ -22,27 +22,68 @@ namespace ADO_NS
 {
 	namespace ShapeDescriptionInternal
 	{
-		static USkeletalMesh* ResolveMesh(UObject* Target)
+		/** Names in "A:0.5+B, C"; empty parts and Base/None are left out. */
+		static TArray<FName> MorphNames(const FString& Tiers)
+		{
+			TArray<FString> Parts;
+			Tiers.Replace(TEXT(","), TEXT("+")).ParseIntoArray(Parts, TEXT("+"), true);
+			TArray<FName> Names;
+			for (const FString& Part : Parts)
+			{
+				FString Name = Part, Weight;
+				Part.Split(TEXT(":"), &Name, &Weight);
+				Name.TrimStartAndEndInline();
+				if (!Name.IsEmpty() && !Name.Equals(TEXT("Base"), ESearchCase::IgnoreCase) && !Name.Equals(TEXT("None"), ESearchCase::IgnoreCase)) Names.AddUnique(FName(*Name));
+			}
+			return Names;
+		}
+
+		static USkeletalMesh* ResolveMesh(UObject* Target, const TArray<FName>& Wanted)
 		{
 			if (!IsValid(Target)) return nullptr;
 			if (USkeletalMesh* Mesh = Cast<USkeletalMesh>(Target)) return Mesh;
 			if (const USkeletalMeshComponent* Comp = Cast<USkeletalMeshComponent>(Target)) return Comp->GetSkeletalMeshAsset();
 			if (const AActor* Actor = Cast<AActor>(Target))
 			{
-				// The mesh with the most morph targets is the one whose shapes are being asked about
+				// The mesh that has the named morphs; a face usually has more morphs than the body, so their number only breaks ties
 				USkeletalMesh* Best = nullptr;
+				int32 BestFound = -1;
 				TInlineComponentArray<USkeletalMeshComponent*> Comps(Actor);
 				for (const USkeletalMeshComponent* Comp : Comps)
 				{
 					USkeletalMesh* Mesh = IsValid(Comp) ? Comp->GetSkeletalMeshAsset() : nullptr;
-					if (Mesh && (!Best || Mesh->GetMorphTargets().Num() > Best->GetMorphTargets().Num())) Best = Mesh;
+					if (!Mesh) continue;
+					int32 Found = 0;
+					for (const FName& Name : Wanted) Found += Mesh->FindMorphTarget(Name) != nullptr;
+					if (Found > BestFound || (Found == BestFound && Mesh->GetMorphTargets().Num() > Best->GetMorphTargets().Num())) { Best = Mesh; BestFound = Found; }
 				}
 				return Best;
 			}
 			return nullptr;
 		}
 
-		static bool ReadRestPose(const USkeletalMesh* Mesh, int32 Lod, TArray<FVector3f>& OutPositions, TArray<uint32>* OutIndices)
+		/** Same triangles between the same vertex numbers, in any order: only then do two meshes match point by point. */
+		static bool SameTriangles(const TArray<uint32>& A, const TArray<uint32>& B)
+		{
+			if (A.Num() != B.Num()) return false;
+			if (A == B) return true;
+			const auto Sorted = [](const TArray<uint32>& In)
+			{
+				TArray<FIntVector> Out;
+				Out.Reserve(In.Num() / 3);
+				for (int32 I = 0; I + 2 < In.Num(); I += 3)
+				{
+					FIntVector T(static_cast<int32>(In[I]), static_cast<int32>(In[I + 1]), static_cast<int32>(In[I + 2]));
+					while (T.X > T.Y || T.X > T.Z) T = FIntVector(T.Y, T.Z, T.X);
+					Out.Add(T);
+				}
+				Out.Sort([](const FIntVector& L, const FIntVector& R) { return L.X != R.X ? L.X < R.X : L.Y != R.Y ? L.Y < R.Y : L.Z < R.Z; });
+				return Out;
+			};
+			return Sorted(A) == Sorted(B);
+		}
+
+		static bool ReadRestPose(const USkeletalMesh* Mesh, int32 Lod, TArray<FVector3f>& OutPositions, TArray<uint32>& OutIndices, TArray<FVector3f>* OutNormals = nullptr)
 		{
 			const FSkeletalMeshRenderData* RenderData = Mesh ? Mesh->GetResourceForRendering() : nullptr;
 			if (!RenderData || !RenderData->LODRenderData.IsValidIndex(Lod)) return false;
@@ -51,16 +92,19 @@ namespace ADO_NS
 			if (Buffer.GetNumVertices() == 0 || !Buffer.GetVertexData()) return false;
 			OutPositions.SetNumUninitialized(static_cast<int32>(Buffer.GetNumVertices()));
 			for (int32 V = 0; V < OutPositions.Num(); ++V) OutPositions[V] = Buffer.VertexPosition(static_cast<uint32>(V));
-			if (OutIndices)
+			if (!IsMultiSizeIndexContainerCPUAccessible(LodData.MultiSizeIndexContainer)) return false;
+			LodData.MultiSizeIndexContainer.GetIndexBuffer(OutIndices);
+			if (OutIndices.Num() < 3) return false;
+			const FStaticMeshVertexBuffer& Tangents = LodData.StaticVertexBuffers.StaticMeshVertexBuffer;
+			if (OutNormals && Tangents.GetNumVertices() == Buffer.GetNumVertices() && Tangents.GetTangentData())
 			{
-				if (!IsMultiSizeIndexContainerCPUAccessible(LodData.MultiSizeIndexContainer)) return false;
-				LodData.MultiSizeIndexContainer.GetIndexBuffer(*OutIndices);
-				if (OutIndices->Num() < 3) return false;
+				OutNormals->SetNumUninitialized(OutPositions.Num());
+				for (int32 V = 0; V < OutPositions.Num(); ++V) { const FVector4f N = Tangents.VertexTangentZ(static_cast<uint32>(V)); (*OutNormals)[V] = FVector3f(N.X, N.Y, N.Z); }
 			}
 			return true;
 		}
 
-		/** Adds "A:0.5+B" to the positions. False when a named morph does not exist. */
+		/** Adds "A:0.5+B" to the positions. False when a named morph does not exist, has no data at this LOD, or has an unreadable weight. */
 		static bool AddMorphs(const USkeletalMesh* Mesh, int32 Lod, const FString& Spec, TArray<FVector3f>& InOutPositions, FString& OutError)
 		{
 			TArray<FString> Parts;
@@ -69,8 +113,9 @@ namespace ADO_NS
 			{
 				FString Name = Part, WeightText;
 				float Weight = 1.0f;
-				if (Part.Split(TEXT(":"), &Name, &WeightText)) Weight = FCString::Atof(*WeightText.TrimStartAndEnd());
+				const bool bWeighted = Part.Split(TEXT(":"), &Name, &WeightText);
 				Name.TrimStartAndEndInline();
+				WeightText.TrimStartAndEndInline();
 				if (Name.IsEmpty() || Name.Equals(TEXT("Base"), ESearchCase::IgnoreCase) || Name.Equals(TEXT("None"), ESearchCase::IgnoreCase)) continue;
 				const UMorphTarget* Morph = Mesh->FindMorphTarget(FName(*Name));
 				if (!Morph)
@@ -78,7 +123,20 @@ namespace ADO_NS
 					OutError = FString::Printf(TEXT("%s has no morph target named %s"), *Mesh->GetName(), *Name);
 					return false;
 				}
-				if (!FMath::IsFinite(Weight) || !Morph->HasDataForLOD(Lod)) continue;
+				if (bWeighted)
+				{
+					if (WeightText.IsNumeric()) Weight = FCString::Atof(*WeightText);
+					if (!WeightText.IsNumeric() || !FMath::IsFinite(Weight))
+					{
+						OutError = FString::Printf(TEXT("the weight '%s' of %s is not a number"), *WeightText, *Name);
+						return false;
+					}
+				}
+				if (!Morph->HasDataForLOD(Lod))
+				{
+					OutError = FString::Printf(TEXT("morph target %s of %s has no data at LOD %d"), *Name, *Mesh->GetName(), Lod);
+					return false;
+				}
 				for (FMorphTargetDeltaIterator It = Morph->GetDeltaIteratorForLOD(Lod); !It.AtEnd(); ++It)
 				{
 					const FMorphTargetDelta& Delta = *It;
@@ -176,7 +234,8 @@ namespace ADO_NS
 			return Report;
 		};
 
-		USkeletalMesh* Mesh = ResolveMesh(TargetMeshOrComponent);
+		const TArray<FName> Wanted = MorphNames(Config.OrderedMorphTiersCsv);
+		USkeletalMesh* Mesh = ResolveMesh(TargetMeshOrComponent, Wanted);
 		if (!Mesh) return Fail(TEXT("SHAPE_INVALID_TARGET"), TEXT("no skeletal mesh found on the target."));
 		Report.TargetName = Mesh->GetName();
 		TArray<FString> Tiers;
@@ -186,13 +245,14 @@ namespace ADO_NS
 		if (Tiers.IsEmpty()) return Fail(TEXT("SHAPE_NO_TIERS"), TEXT("name at least one morph target, in growth order."));
 
 		const int32 Lod = FMath::Max(Config.ActiveLOD, 0);
-		TArray<FVector3f> Rest;
-		TArray<uint32> Indices;
-		if (!ReadRestPose(Mesh, Lod, Rest, &Indices)) return Fail(TEXT("SHAPE_INVALID_TARGET"), TEXT("the mesh data of this LOD cannot be read on the CPU."));
-		USkeletalMesh* ReferenceMesh = Config.OptionalReferenceMesh ? ResolveMesh(Config.OptionalReferenceMesh) : Mesh;
+		TArray<FVector3f> Rest, RestNormals;
+		TArray<uint32> Indices, OtherIndices;
+		if (!ReadRestPose(Mesh, Lod, Rest, Indices, &RestNormals)) return Fail(TEXT("SHAPE_INVALID_TARGET"), TEXT("the mesh data of this LOD cannot be read on the CPU."));
+		USkeletalMesh* ReferenceMesh = Config.OptionalReferenceMesh ? ResolveMesh(Config.OptionalReferenceMesh, Config.ReferenceMorph.IsEmpty() ? Wanted : MorphNames(Config.ReferenceMorph)) : Mesh;
 		TArray<FVector3f> Reference;
-		if (!ReferenceMesh || !ReadRestPose(ReferenceMesh, Lod, Reference, nullptr)) return Fail(TEXT("SHAPE_INVALID_TARGET"), TEXT("the reference mesh cannot be read."));
+		if (!ReferenceMesh || !ReadRestPose(ReferenceMesh, Lod, Reference, OtherIndices)) return Fail(TEXT("SHAPE_INVALID_TARGET"), TEXT("the reference mesh cannot be read."));
 		if (Reference.Num() != Rest.Num()) return Fail(TEXT("SHAPE_TOPOLOGY_MISMATCH"), FString::Printf(TEXT("the reference mesh has %d vertices, the target %d."), Reference.Num(), Rest.Num()));
+		if (!SameTriangles(Indices, OtherIndices)) return Fail(TEXT("SHAPE_TOPOLOGY_MISMATCH"), TEXT("the reference mesh has the same number of vertices but different triangles, so its points cannot be matched."));
 		FString Error;
 		if (!AddMorphs(ReferenceMesh, Lod, Config.ReferenceMorph, Reference, Error)) return Fail(TEXT("SHAPE_NO_TIERS"), Error);
 
@@ -211,6 +271,7 @@ namespace ADO_NS
 
 		ShapeDescription::FInput Input;
 		Input.Reference = Convert(Reference);
+		if (RestNormals.Num() == Rest.Num()) Input.Normals = Convert(RestNormals);
 		for (int32 I = 0; I + 2 < Indices.Num(); I += 3) Input.Tris.push_back({static_cast<int>(Indices[I]), static_cast<int>(Indices[I + 1]), static_cast<int>(Indices[I + 2])});
 		if (!FindMarkers(Mesh, Config.MarkerPoints, Rest, Input.Markers, Error)) return Fail(TEXT("SHAPE_MARKER_NOT_FOUND"), Error);
 
@@ -232,16 +293,18 @@ namespace ADO_NS
 
 		if (Config.OptionalEarlierMesh)
 		{
-			const USkeletalMesh* Earlier = ResolveMesh(Config.OptionalEarlierMesh);
+			const USkeletalMesh* Earlier = ResolveMesh(Config.OptionalEarlierMesh, Wanted);
 			TArray<FVector3f> EarlierRest;
-			if (!Earlier || !ReadRestPose(Earlier, Lod, EarlierRest, nullptr)) return Fail(TEXT("SHAPE_INVALID_TARGET"), TEXT("the earlier mesh cannot be read."));
+			if (!Earlier || !ReadRestPose(Earlier, Lod, EarlierRest, OtherIndices)) return Fail(TEXT("SHAPE_INVALID_TARGET"), TEXT("the earlier mesh cannot be read."));
 			if (EarlierRest.Num() != Rest.Num()) return Fail(TEXT("SHAPE_TOPOLOGY_MISMATCH"), FString::Printf(TEXT("the earlier mesh has %d vertices, the target %d."), EarlierRest.Num(), Rest.Num()));
+			if (!SameTriangles(Indices, OtherIndices)) return Fail(TEXT("SHAPE_TOPOLOGY_MISMATCH"), TEXT("the earlier mesh has the same number of vertices but different triangles, so its points cannot be matched."));
 			ShapeDescription::FResult Before;
 			if (!Describe(Earlier, EarlierRest, Before)) return Fail(TEXT("SHAPE_NO_TIERS"), Error);
 			if (Before.bValid) for (const std::string& Line : ShapeDescription::CompareShapes(Result, Before)) Report.ChangesFromEarlier.Add(ToF(Line));
 		}
 
 		TArray<FString> Lines;
+		if (!Result.Frame.empty()) Lines.Add(ToF(Result.Frame));
 		TArray<TSharedPtr<FJsonValue>> JsonRegions, JsonNotes;
 		for (const ShapeDescription::FTierResult& Tier : Result.Tiers)
 		{
