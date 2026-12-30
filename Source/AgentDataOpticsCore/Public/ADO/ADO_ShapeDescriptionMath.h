@@ -1,0 +1,629 @@
+// Copyright 2026 Solarian Industries LLC. All Rights Reserved.
+// Measures a morphed region of a mesh and describes it in numbers and short sentences. Standard C++ only (no engine types),
+// so the same code runs inside the lens and in the stand-alone checker under tools/shape_description.
+//
+// Input positions are centimetres in a character frame: X = character left, Y = forward, Z = up.
+// Nothing here knows about body parts: a "region" is whatever the morphs move, a "marker" is any surface detail
+// that should sit on top of the form (optional), and the "reference" is the surface the region grows out of.
+
+#pragma once
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdarg>
+#include <cstdint>
+#include <cstdio>
+#include <functional>
+#include <map>
+#include <string>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+#ifndef ADO_NS
+	#include "ADO/ADO_Config.h"
+#endif
+
+namespace ADO_NS
+{
+namespace ShapeDescription
+{
+	struct FVec3
+	{
+		double X = 0.0, Y = 0.0, Z = 0.0;
+		FVec3() = default;
+		FVec3(double InX, double InY, double InZ) : X(InX), Y(InY), Z(InZ) {}
+		FVec3 operator+(const FVec3& B) const { return {X + B.X, Y + B.Y, Z + B.Z}; }
+		FVec3 operator-(const FVec3& B) const { return {X - B.X, Y - B.Y, Z - B.Z}; }
+		FVec3 operator*(double S) const { return {X * S, Y * S, Z * S}; }
+	};
+	inline double Dot(const FVec3& A, const FVec3& B) { return A.X * B.X + A.Y * B.Y + A.Z * B.Z; }
+	inline FVec3 Cross(const FVec3& A, const FVec3& B) { return {A.Y * B.Z - A.Z * B.Y, A.Z * B.X - A.X * B.Z, A.X * B.Y - A.Y * B.X}; }
+	inline double Length(const FVec3& A) { return std::sqrt(Dot(A, A)); }
+	inline FVec3 Unit(const FVec3& A) { const double L = Length(A); return L > 1e-12 ? A * (1.0 / L) : FVec3(); }
+	inline double Degrees(double Radians) { return Radians * 57.29577951308232; }
+
+	using FTri = std::array<int, 3>;
+	using FPositions = std::vector<FVec3>;
+
+	/** Limits for the "look here" notes. They only decide which measurements get a note; every number is reported either way. */
+	struct FLimits
+	{
+		double EdgeSlopeDeg = 17.0;       // tilt of the skin where the morph stops, away from the lower side
+		double LedgeDeg = 7.0;            // how much a shelf inside the region flattens between two steeper steps
+		double LedgeShare = 0.25;         // share of directions that must show the shelf
+		double MarkerOffCm = 0.5;         // marker to highest point
+		double MassOffCm = 0.8;           // marker to the middle of the front half
+		double SecondCornerDegPerCm = 6.0;// how far a second bend stands out from the stretch before it
+		double RidgeRatio = 1.85;         // tightest bend at the top of a level outline against that outline's average
+		double RidgeDegPerCm = 12.0;
+		double HollowMm = 2.0;            // hollow between two bulges of one outline
+		double DepartureMm = 2.5;         // local bump or dent against the smoothed form
+	};
+
+	struct FTier { std::string Name; FPositions P; };
+
+	struct FInput
+	{
+		FPositions Reference;             // same vertex order as every tier
+		std::vector<FTri> Tris;
+		std::vector<FTier> Tiers;         // in growth order
+		std::vector<bool> Excluded;       // optional: vertices to leave out, such as arms
+		std::vector<int> Markers;         // optional: at most one vertex for each region
+		double MovedCm = 0.02;
+		double MarkerRadiusCm = 2.0;      // relief around the marker that is bridged before the form is measured
+		FLimits Limits;
+	};
+
+	struct FSection                       // one outline, cut level or upright
+	{
+		bool bLevel = true;
+		double AtCm = 0.0;                // height (level) or sideways position (upright), relative to the centre
+		double LengthCm = 0.0;
+		int Bulges = 0;
+		double MeanBend = 0.0;            // degrees per cm where the outline is rounded
+		double MaxBend = 0.0;
+		double MaxBendAtCm = 0.0;         // along the outline from the centre; + = outward or up
+		double SecondCorner = 0.0;        // degrees per cm it stands out from the stretch before it
+		double SecondCornerAtCm = 0.0;
+		double FlatCm = 0.0;              // longest nearly straight stretch between the bends
+		double FlatAtCm = 0.0;
+		double HollowMm = 0.0;
+		double HollowAtCm = 0.0;
+		std::string Words;
+	};
+
+	struct FDeparture { double Mm = 0.0; double WideCm = 0.0; double OutCm = 0.0; double UpCm = 0.0; std::string Where; bool bLowerEdge = false; };
+
+	struct FRegion
+	{
+		std::string Side;                 // "left", "right" or "middle"
+		bool bHasMarker = false;
+		double VolumeMl = 0.0, OuterShare = 0.0, UpperShare = 0.0;
+		double DepthCm = 0.0;             // furthest the region stands off the reference
+		double InnerCm = 0.0, OuterCm = 0.0, UpperCm = 0.0, LowerCm = 0.0; // centre to each edge, straight sideways or up
+		double CentreOutCm = 0.0, CentreUpCm = 0.0; // centre in the character frame: distance from the midline, and height
+		double FacingOutDeg = 0.0, FacingUpDeg = 0.0; // the front half as a whole
+		double MarkerOutDeg = 0.0, MarkerUpDeg = 0.0; // the skin under the marker, relief removed
+		// from the centre (the marker when there is one); + = outward / up
+		double TopOutCm = 0.0, TopUpCm = 0.0;   // furthest point along the facing direction, marker relief removed
+		double MassOutCm = 0.0, MassUpCm = 0.0; // middle of the front half
+		double FarOutCm = 0.0, FarUpCm = 0.0;   // point furthest from the reference surface
+		double FoldDeg = 0.0, FoldDownCm = 0.0; // sharpest inward turn below, over 1 cm, and how far below the centre
+		double EdgeSlopeDeg = 0.0, EdgeStepMm = 0.0; std::string EdgeWhere;
+		double LedgeDeg = 0.0, LedgeShare = 0.0; std::string LedgeWhere;
+		std::vector<FSection> Sections;
+		std::vector<FDeparture> Departures;
+	};
+
+	struct FNote { std::string Code, Tier, Side, Text; };
+	struct FTierResult { std::string Name; std::vector<FRegion> Regions; std::vector<std::string> Sentences; };
+	struct FResult
+	{
+		bool bValid = false;
+		std::string Error;
+		std::vector<FTierResult> Tiers;
+		std::vector<std::string> Growth;
+		std::vector<FNote> Notes;
+	};
+
+	namespace Detail
+	{
+		inline std::string Fmt(const char* F, ...) { char B[512]; va_list A; va_start(A, F); std::vsnprintf(B, sizeof(B), F, A); va_end(A); return B; }
+
+		/** Points in cubes, for "everything within R of here". */
+		struct FGrid
+		{
+			double Cell; std::unordered_map<int64_t, std::vector<int>> Map; const FPositions& P;
+			static int64_t Key(int64_t X, int64_t Y, int64_t Z) { return (X & 0x1FFFFF) << 42 | (Y & 0x1FFFFF) << 21 | (Z & 0x1FFFFF); }
+			int64_t C(double V) const { return static_cast<int64_t>(std::floor(V / Cell)); }
+			FGrid(const FPositions& InP, const std::vector<int>& Use, double InCell) : Cell(InCell), P(InP)
+			{
+				for (int V : Use) Map[Key(C(P[V].X), C(P[V].Y), C(P[V].Z))].push_back(V);
+			}
+			template <class F> void Near(const FVec3& Q, double R, F&& Fn) const
+			{
+				const int64_t N = static_cast<int64_t>(std::ceil(R / Cell)), X = C(Q.X), Y = C(Q.Y), Z = C(Q.Z);
+				for (int64_t A = X - N; A <= X + N; ++A) for (int64_t B = Y - N; B <= Y + N; ++B) for (int64_t D = Z - N; D <= Z + N; ++D)
+				{
+					const auto It = Map.find(Key(A, B, D));
+					if (It == Map.end()) continue;
+					for (int V : It->second) { const FVec3 E = P[V] - Q; const double D2 = Dot(E, E); if (D2 <= R * R) Fn(V, D2); }
+				}
+			}
+		};
+
+		inline void Normals(const FPositions& P, const std::vector<FTri>& T, FPositions& N, std::vector<double>& Area)
+		{
+			N.assign(P.size(), FVec3()); Area.assign(P.size(), 0.0);
+			for (const FTri& t : T)
+			{
+				const FVec3 F = Cross(P[t[1]] - P[t[0]], P[t[2]] - P[t[0]]); const double A = Length(F) / 6.0;
+				for (int v : t) { N[v] = N[v] + F; Area[v] += A; }
+			}
+			for (FVec3& n : N) n = Unit(n);
+		}
+
+		/** Solves a small symmetric system in place. */
+		template <int N> bool Solve(double (&A)[N][N], double (&B)[N])
+		{
+			for (int i = 0; i < N; ++i)
+			{
+				int p = i; for (int r = i + 1; r < N; ++r) if (std::fabs(A[r][i]) > std::fabs(A[p][i])) p = r;
+				if (std::fabs(A[p][i]) < 1e-10) return false;
+				for (int c = 0; c < N; ++c) std::swap(A[i][c], A[p][c]);
+				std::swap(B[i], B[p]);
+				for (int r = 0; r < N; ++r) if (r != i) { const double F = A[r][i] / A[i][i]; for (int c = i; c < N; ++c) A[r][c] -= F * A[i][c]; B[r] -= F * B[i]; }
+			}
+			for (int i = 0; i < N; ++i) B[i] /= A[i][i];
+			return true;
+		}
+
+		inline double Smooth01(double X) { X = std::min(1.0, std::max(0.0, X)); return X * X * (3 - 2 * X); }
+
+		inline std::vector<double> Blur(const std::vector<double>& V, double SigmaSteps)
+		{
+			const int N = static_cast<int>(V.size()), R = static_cast<int>(std::ceil(3 * SigmaSteps)); std::vector<double> O(N);
+			for (int i = 0; i < N; ++i) { double S = 0, W = 0; for (int k = -R; k <= R; ++k) { const int j = i + k; if (j < 0 || j >= N) continue; const double w = std::exp(-0.5 * k * k / (SigmaSteps * SigmaSteps)); S += w * V[j]; W += w; } O[i] = S / W; }
+			return O;
+		}
+
+		/** Where something is, seen from the front: a clock position plus plain words for the side. */
+		inline std::string Where(double Out, double Up, bool bLeft, bool bMiddle)
+		{
+			const double R = std::hypot(Out, Up);
+			if (R < 0.75) return "at the centre";
+			const double A = Degrees(std::atan2(Out, Up)); // 0 = up, 90 = outward
+			const char* Name = std::fabs(A) < 22.5 ? "above" : std::fabs(A) > 157.5 ? "below" : A > 0 ? (A < 67.5 ? "upper outer" : A < 112.5 ? "outer" : "lower outer") : (A > -67.5 ? "upper inner" : A > -112.5 ? "inner" : "lower inner");
+			(void)bMiddle; (void)bLeft;
+			return Fmt("%.1f cm from the centre, %s%s", R, Name, std::fabs(A) < 22.5 || std::fabs(A) > 157.5 ? "" : " side");
+		}
+
+		struct FOutlinePoint { FVec3 P, N; double Moved; };
+
+		/** Cuts the mesh with a plane and follows the cut from triangle to triangle. */
+		inline std::vector<std::vector<FOutlinePoint>> Cut(const FPositions& P, const FPositions& N, const std::vector<double>& H, const std::vector<FTri>& T, const FVec3& Plane, double At)
+		{
+			const auto C = [&Plane](const FVec3& V) { return Dot(V, Plane); };
+			std::map<std::pair<int, int>, int> Id; std::vector<FOutlinePoint> Pts; std::vector<std::vector<int>> Adj;
+			for (const FTri& t : T)
+			{
+				int Found[2], n = 0;
+				for (int k = 0; k < 3 && n < 2; ++k)
+				{
+					int a = t[k], b = t[(k + 1) % 3]; const double da = C(P[a]) - At, db = C(P[b]) - At;
+					if ((da >= 0) == (db >= 0)) continue;
+					if (a > b) std::swap(a, b);
+					const auto Key = std::make_pair(a, b); auto It = Id.find(Key);
+					if (It == Id.end())
+					{
+						const double x = C(P[a]) - At, y = C(P[b]) - At, w = x / (x - y);
+						Pts.push_back({P[a] + (P[b] - P[a]) * w, N[a] + (N[b] - N[a]) * w, H[a] + (H[b] - H[a]) * w}); Adj.push_back({});
+						It = Id.emplace(Key, static_cast<int>(Pts.size()) - 1).first;
+					}
+					Found[n++] = It->second;
+				}
+				if (n == 2) { Adj[Found[0]].push_back(Found[1]); Adj[Found[1]].push_back(Found[0]); }
+			}
+			std::vector<std::vector<FOutlinePoint>> Out; std::vector<bool> Seen(Pts.size(), false);
+			for (int Pass = 0; Pass < 2; ++Pass) for (size_t s = 0; s < Pts.size(); ++s)
+			{
+				if (Seen[s] || (Pass == 0 && Adj[s].size() != 1)) continue;
+				std::vector<FOutlinePoint> L; int Cur = static_cast<int>(s);
+				while (Cur >= 0) { Seen[Cur] = true; L.push_back(Pts[Cur]); int Next = -1; for (int a : Adj[Cur]) if (!Seen[a]) { Next = a; break; } Cur = Next; }
+				if (Pass == 1 && L.size() > 2) L.push_back(L.front());
+				if (L.size() > 4) Out.push_back(std::move(L));
+			}
+			return Out;
+		}
+	}
+
+	/** Everything that is the same for all tiers: welded topology, regions, and the reference surface. */
+	class FDescriber
+	{
+	public:
+		explicit FDescriber(const FInput& In) : I(In) {}
+
+		FResult Run()
+		{
+			FResult R;
+			if (I.Reference.empty() || I.Tris.empty() || I.Tiers.empty()) { R.Error = "no mesh or no tiers"; return R; }
+			for (const FTier& T : I.Tiers) if (T.P.size() != I.Reference.size()) { R.Error = "tier " + T.Name + " has a different vertex count from the reference"; return R; }
+			for (int M : I.Markers) if (M < 0 || M >= static_cast<int>(I.Reference.size())) { R.Error = "marker is not a vertex of the mesh"; return R; }
+			if (!Prepare()) { R.Error = "none of the tiers moves the surface"; return R; }
+			for (size_t k = 0; k < Tiers.size(); ++k)
+			{
+				FTierResult T; T.Name = I.Tiers[k].Name;
+				for (const FSide& S : Sides) T.Regions.push_back(Measure(Tiers[k], S));
+				for (const FRegion& G : T.Regions) Describe(T, G, R.Notes);
+				R.Tiers.push_back(std::move(T));
+			}
+			Grow(R);
+			R.bValid = true;
+			return R;
+		}
+
+	private:
+		struct FSide { std::string Name; double Sign; bool bMiddle; int Marker; };
+		const FInput& I;
+		std::vector<FTri> T;
+		FPositions Ref, RefN;
+		std::vector<double> RefA;
+		std::vector<FPositions> Tiers;
+		std::vector<bool> AnyMoved, Use;
+		std::vector<int> Near;                // vertices worth measuring: the moved ones and what surrounds them
+		std::vector<FSide> Sides;
+
+		bool Prepare()
+		{
+			// Weld: render meshes repeat vertices along UV and normal seams
+			const int NIn = static_cast<int>(I.Reference.size()); std::vector<int> To(NIn, -1), Rep;
+			std::map<std::array<int64_t, 6>, int> Seen; const FPositions& Last = I.Tiers.back().P;
+			const auto Q = [](double V) { return static_cast<int64_t>(std::llround(V * 2000.0)); };
+			for (int v = 0; v < NIn; ++v)
+			{
+				if (!I.Excluded.empty() && I.Excluded[v]) continue;
+				const FVec3 &a = I.Reference[v], &b = Last[v]; const std::array<int64_t, 6> K = {Q(a.X), Q(a.Y), Q(a.Z), Q(b.X), Q(b.Y), Q(b.Z)};
+				const auto It = Seen.find(K);
+				if (It != Seen.end()) To[v] = It->second; else { To[v] = static_cast<int>(Rep.size()); Seen.emplace(K, To[v]); Rep.push_back(v); }
+			}
+			for (const FTri& t : I.Tris)
+			{
+				if (t[0] < 0 || t[1] < 0 || t[2] < 0 || t[0] >= NIn || t[1] >= NIn || t[2] >= NIn) continue;
+				const FTri u = {To[t[0]], To[t[1]], To[t[2]]};
+				if (u[0] >= 0 && u[1] >= 0 && u[2] >= 0 && u[0] != u[1] && u[1] != u[2] && u[0] != u[2]) T.push_back(u);
+			}
+			const int N = static_cast<int>(Rep.size());
+			const auto Pick = [&](const FPositions& P) { FPositions O(N); for (int v = 0; v < N; ++v) O[v] = P[Rep[v]]; return O; };
+			Ref = Pick(I.Reference); for (const FTier& X : I.Tiers) Tiers.push_back(Pick(X.P));
+			AnyMoved.assign(N, false); int Count = 0; FVec3 Lo(1e18, 1e18, 1e18), Hi(-1e18, -1e18, -1e18);
+			for (int v = 0; v < N; ++v)
+			{
+				for (const FPositions& P : Tiers) if (Length(P[v] - Ref[v]) > I.MovedCm) { AnyMoved[v] = true; break; }
+				if (!AnyMoved[v]) continue;
+				++Count;
+				for (const FPositions* P : {&Ref, &Tiers.back()}) { const FVec3& p = (*P)[v]; Lo = {std::min(Lo.X, p.X), std::min(Lo.Y, p.Y), std::min(Lo.Z, p.Z)}; Hi = {std::max(Hi.X, p.X), std::max(Hi.Y, p.Y), std::max(Hi.Z, p.Z)}; }
+			}
+			if (Count < 12) return false;
+			const double Pad = 6.0; Use.assign(N, false);
+			for (int v = 0; v < N; ++v) { const FVec3& p = Ref[v]; Use[v] = AnyMoved[v] || (p.X > Lo.X - Pad && p.X < Hi.X + Pad && p.Y > Lo.Y - Pad && p.Y < Hi.Y + Pad && p.Z > Lo.Z - Pad && p.Z < Hi.Z + Pad); }
+			T.erase(std::remove_if(T.begin(), T.end(), [&](const FTri& t) { return !(Use[t[0]] && Use[t[1]] && Use[t[2]]); }), T.end());
+			Detail::Normals(Ref, T, RefN, RefA);
+			// Outward side: the region stands off the reference along its normals in most of what moves
+			double S = 0; for (int v = 0; v < N; ++v) S += RefA[v] * Dot(Tiers.back()[v] - Ref[v], RefN[v]);
+			if (S < 0) { for (FTri& t : T) std::swap(t[1], t[2]); Detail::Normals(Ref, T, RefN, RefA); }
+			for (int v = 0; v < N; ++v) if (Use[v] && RefA[v] > 0) Near.push_back(v);
+
+			// One region or a mirrored pair? A pair has little growth on the midline.
+			double Mid = 0, Max = 0, L = 0, Rr = 0;
+			for (int v : Near) { const double h = Dot(Tiers.back()[v] - Ref[v], RefN[v]); Max = std::max(Max, h); if (std::fabs(Ref[v].X) < 1.0) Mid = std::max(Mid, h); (Ref[v].X > 0 ? L : Rr) += std::max(0.0, h) * RefA[v]; }
+			const auto MarkerOn = [&](double Sign) { for (int m : I.Markers) if (To[m] >= 0 && (Sign == 0 || I.Reference[m].X * Sign > 0)) return To[m]; return -1; };
+			const bool bPair = L > 0.2 * Rr && Rr > 0.2 * L && (Mid < 0.6 * Max || I.Markers.size() == 2);
+			if (bPair) { Sides.push_back({"left", 1.0, false, MarkerOn(1)}); Sides.push_back({"right", -1.0, false, MarkerOn(-1)}); }
+			else if (L > 5 * Rr) Sides.push_back({"left", 1.0, false, MarkerOn(0)});
+			else if (Rr > 5 * L) Sides.push_back({"right", -1.0, false, MarkerOn(0)});
+			else Sides.push_back({"middle", 1.0, true, MarkerOn(0)});
+			return true;
+		}
+
+		/** Replaces the relief around the marker by the curved surface that fits the skin around it. */
+		void BridgeMarker(FPositions& P, const FPositions& N, int M) const
+		{
+			const FVec3 C = P[M]; const double R0 = I.MarkerRadiusCm, R1 = 1.7 * R0; FVec3 W;
+			for (int v : Near) { const double d = Length(P[v] - C); if (d > 0.6 * R0 && d < 1.3 * R0 && Dot(N[v], N[M]) > 0) W = W + N[v]; }
+			W = Unit(W); if (Length(W) < 0.5) return;
+			const FVec3 U = Unit(Cross(FVec3(0, 0, 1), W)), V = Cross(W, U); double A[6][6] = {}, B[6] = {}; int n = 0;
+			for (int v : Near)
+			{
+				const FVec3 d = P[v] - C; const double r = Length(d); if (r < R0 || r > R1 || Dot(N[v], W) < 0.2) continue;
+				const double x = Dot(d, U), y = Dot(d, V), z = Dot(d, W), w = 1.0 - 0.8 * (r - R0) / (R1 - R0), f[6] = {1, x, y, x * x, x * y, y * y}; ++n;
+				for (int a = 0; a < 6; ++a) { B[a] += w * f[a] * z; for (int b = 0; b < 6; ++b) A[a][b] += w * f[a] * f[b]; }
+			}
+			if (n < 12 || !Detail::Solve(A, B)) return;
+			for (int v : Near)
+			{
+				const FVec3 d = P[v] - C; const double r = Length(d); if (r > 1.2 * R0 || Dot(N[v], W) < -0.2) continue;
+				const double x = Dot(d, U), y = Dot(d, V), k = 1.0 - Detail::Smooth01((r - 0.8 * R0) / (0.4 * R0));
+				P[v] = P[v] + W * (k * (B[0] + B[1] * x + B[2] * y + B[3] * x * x + B[4] * x * y + B[5] * y * y - Dot(d, W)));
+			}
+		}
+
+		FSection Outline(const FPositions& P, const FPositions& N, const std::vector<double>& H, const FSide& S, bool bLevel, double Offset, const FVec3& C, const FVec3& Side, double Edge) const
+		{
+			FSection O; O.bLevel = bLevel; O.AtCm = Offset;
+			const FVec3 Plane = bLevel ? FVec3(0, 0, 1) : Side, E1 = bLevel ? FVec3(1, 0, 0) : FVec3(-Side.Y * S.Sign, Side.X * S.Sign, 0), E2 = bLevel ? FVec3(0, 1, 0) : FVec3(0, 0, 1);
+			std::vector<Detail::FOutlinePoint> Best; double Most = 0;
+			for (auto& L : Detail::Cut(P, N, H, T, Plane, Dot(C, Plane) + Offset + 1e-5))
+			{
+				// keep one stretch: this side only, from the first to the last moved point, plus a little still skin
+				double M = 0; for (size_t i = 1; i < L.size(); ++i) if (L[i].Moved > Edge && (S.bMiddle || L[i].P.X * S.Sign > 0)) M += Length(L[i].P - L[i - 1].P);
+				if (M > Most) { Most = M; Best = L; }
+			}
+			if (Most < 3.0) return O;
+			if (Length(Best.front().P - Best.back().P) < 1e-9)
+			{
+				size_t Low = 0; for (size_t i = 0; i < Best.size(); ++i) if (Best[i].P.Y < Best[Low].P.Y) Low = i;
+				Best.pop_back(); std::rotate(Best.begin(), Best.begin() + Low % Best.size(), Best.end());
+			}
+			const auto Mine = [&](const Detail::FOutlinePoint& Q) { return Q.Moved > Edge && (S.bMiddle || Q.P.X * S.Sign > 0); };
+			int a = 0, b = static_cast<int>(Best.size()) - 1; while (a < b && !Mine(Best[a])) ++a; while (b > a && !Mine(Best[b])) --b;
+			double Ex = 0; while (a > 0 && Ex < 2.0) { Ex += Length(Best[a].P - Best[a - 1].P); --a; } Ex = 0; while (b + 1 < static_cast<int>(Best.size()) && Ex < 2.0) { Ex += Length(Best[b].P - Best[b + 1].P); ++b; }
+			Best = std::vector<Detail::FOutlinePoint>(Best.begin() + a, Best.begin() + b + 1);
+			// run from inner to outer, or from bottom to top
+			const double Dir = bLevel ? (Best.back().P.X - Best.front().P.X) * S.Sign : Best.back().P.Z - Best.front().P.Z; if (Dir < 0) std::reverse(Best.begin(), Best.end());
+
+			const double Step = 0.2; std::vector<double> X, Y, NX, NY; double Left = 0; FVec3 Prev = Best[0].P;
+			const auto Put = [&](const FVec3& p, const FVec3& n) { X.push_back(Dot(p, E1)); Y.push_back(Dot(p, E2)); NX.push_back(Dot(n, E1)); NY.push_back(Dot(n, E2)); };
+			Put(Best[0].P, Best[0].N);
+			for (size_t i = 1; i < Best.size(); ++i) { const double L = Length(Best[i].P - Prev); double At2 = Step - Left; while (At2 <= L) { const double w = At2 / L; Put(Prev + (Best[i].P - Prev) * w, Best[i - 1].N + (Best[i].N - Best[i - 1].N) * w); At2 += Step; } Left = L - (At2 - Step); Prev = Best[i].P; }
+			const int n = static_cast<int>(X.size()); if (n < 20) return O;
+			X = Detail::Blur(X, 0.5 / Step); Y = Detail::Blur(Y, 0.5 / Step); std::vector<double> K(n, 0.0);
+			for (int i = 1; i + 1 < n; ++i)
+			{
+				const double ax = X[i] - X[i - 1], ay = Y[i] - Y[i - 1], bx = X[i + 1] - X[i], by = Y[i + 1] - Y[i], L = 0.5 * (std::hypot(ax, ay) + std::hypot(bx, by));
+				const double Turn = std::atan2(ax * by - ay * bx, ax * bx + ay * by), Out = ax * NY[i] - ay * NX[i]; // Out > 0: outside lies to the left of travel
+				K[i] = Degrees(Turn) / std::max(L, 1e-6) * (Out > 0 ? -1.0 : 1.0);
+			}
+			K = Detail::Blur(K, 0.5 / Step);
+			int Mid = 0; double D = 1e18; for (int i = 0; i < n; ++i) { const double d = std::hypot(X[i] - Dot(C, E1), Y[i] - Dot(C, E2)); if (d < D) { D = d; Mid = i; } }
+			const auto S0 = [&](int i) { return (i - Mid) * Step; };
+			// the rounded part lies between the two feet, where the outline turns inward to meet the surface around it
+			int f = 2, l = n - 3; while (f < l && K[f] < 2.0) ++f; while (l > f && K[l] < 2.0) --l;
+			if (l - f < 8) return O;
+			O.LengthCm = (l - f) * Step; int Top = f; for (int i = f; i <= l; ++i) if (K[i] > K[Top]) Top = i;
+			{ double Turn = 0, Wide = 0; for (int i = f; i <= l; ++i) if (K[i] > 2.0) { Turn += K[i]; ++Wide; } O.MeanBend = Turn / std::max(1.0, Wide); } O.MaxBend = K[Top]; O.MaxBendAtCm = S0(Top);
+			// a second corner: another local maximum, at least 3 cm from the tightest bend, with a calmer stretch between
+			for (int i = f + 1; i < l; ++i) if (std::abs(i - Top) * Step >= 3.0 && K[i] >= K[i - 1] && K[i] >= K[i + 1])
+			{
+				double Lo = K[i]; for (int j = std::min(i, Top); j <= std::max(i, Top); ++j) Lo = std::min(Lo, K[j]);
+				if (K[i] - Lo > O.SecondCorner) { O.SecondCorner = K[i] - Lo; O.SecondCornerAtCm = S0(i); }
+			}
+			std::string W; int i = f; bool bIn = false;
+			while (i <= l)
+			{
+				const int Kind = K[i] > 2.0 ? 1 : K[i] < -2.0 ? -1 : 0; int j = i; double Turn = 0, Peak = 0; int Pk = i;
+				while (j <= l && (K[j] > 2.0 ? 1 : K[j] < -2.0 ? -1 : 0) == Kind) { Turn += K[j] * Step; if (std::fabs(K[j]) > Peak) { Peak = std::fabs(K[j]); Pk = j; } ++j; }
+				const double Len = (j - i) * Step;
+				if (Kind == 1 && Turn > 12) { if (!bIn) ++O.Bulges; bIn = true; W += Detail::Fmt("%sbends %.0f deg over %.1f cm (tightest %.0f deg/cm at %+.1f)", W.empty() ? "" : ", then ", Turn, Len, Peak, S0(Pk)); }
+				else if (Kind <= 0 && Len >= 0.8)
+				{
+					if (Kind == 0) { if (Len > O.FlatCm) { O.FlatCm = Len; O.FlatAtCm = S0((i + j) / 2); } W += Detail::Fmt("%snearly straight for %.1f cm at %+.1f", W.empty() ? "" : ", then ", Len, S0((i + j) / 2)); }
+					bIn = false;
+				}
+				i = j;
+			}
+			// hollows: how far the outline drops behind a straight edge laid across it
+			for (int p = f; p < l; )
+			{
+				if (K[p] >= 0) { ++p; continue; }
+				int q = p; while (q < l && K[q] < 0) ++q;
+				int u = p, v = q; bool bGo = true; double Deep = 0; int At3 = p;
+				while (bGo) { bGo = false; for (int k : {0, 1}) { int nu = k ? u : std::max(f, u - 1), nv = k ? std::min(l, v + 1) : v; if (nu == u && nv == v) continue; double Dm = 0; int Am = p; const double cx = X[nv] - X[nu], cy = Y[nv] - Y[nu], cl = std::max(1e-6, std::hypot(cx, cy)); for (int m = p; m <= q; ++m) { const double d = -((X[m] - X[nu]) * cy - (Y[m] - Y[nu]) * cx) / cl; const double s = cx * NY[m] - cy * NX[m] > 0 ? -1.0 : 1.0; if (s * d > Dm) { Dm = s * d; Am = m; } } if (Dm > Deep + 1e-6) { Deep = Dm; At3 = Am; u = nu; v = nv; bGo = true; } } }
+				if (Deep * 10 > O.HollowMm) { O.HollowMm = Deep * 10; O.HollowAtCm = S0(At3); }
+				p = q + 1;
+			}
+			if (O.HollowMm > 0.5) W += Detail::Fmt(", with a hollow %.1f mm deep at %+.1f", O.HollowMm, O.HollowAtCm);
+			O.Words = W;
+			return O;
+		}
+
+		FRegion Measure(const FPositions& Tier, const FSide& S) const
+		{
+			FRegion G; G.Side = S.Name; G.bHasMarker = S.Marker >= 0; const int N = static_cast<int>(Ref.size());
+			FPositions P = Tier, PN; std::vector<double> A, H(N, 0.0); Detail::Normals(P, T, PN, A);
+			FPositions B0 = Ref, B0N = RefN; // the reference with its own marker relief bridged the same way
+			if (G.bHasMarker) { BridgeMarker(P, PN, S.Marker); Detail::Normals(P, T, PN, A); BridgeMarker(B0, B0N, S.Marker); std::vector<double> Unused; Detail::Normals(B0, T, B0N, Unused); }
+			const auto Mine = [&](int v) { return S.bMiddle || Ref[v].X * S.Sign > 0; };
+			double Peak = 0; int Far = -1;
+			for (int v : Near) { H[v] = Length(Tier[v] - Ref[v]) > I.MovedCm ? Dot(P[v] - B0[v], B0N[v]) : 0.0; }
+			// distance to the reference surface, not along the morph, so sliding skin does not count as depth
+			{
+				const Detail::FGrid RG(B0, Near, 1.5);
+				for (int v : Near) { if (!Mine(v) || H[v] <= 0.05) continue; double R = 3.0, B = 1e18; int J = -1; while (J < 0 && R < 60) { RG.Near(P[v], R, [&](int j, double d2) { if (d2 < B) { B = d2; J = j; } }); R *= 2; } const double e = J < 0 ? 0.0 : B > 1.0 ? std::sqrt(B) : std::max(0.0, Dot(P[v] - B0[J], B0N[J])); if (e > Peak) { Peak = e; Far = v; } }
+			}
+			G.DepthCm = Peak; if (Far < 0) return G;
+			const double Edge = std::max(0.05, 0.03 * Peak);
+
+			// facing direction and centre
+			FVec3 F, C; double W = 0;
+			for (int v : Near) if (Mine(v) && H[v] > 0.5 * Peak) F = F + PN[v] * A[v];
+			F = Unit(F);
+			if (G.bHasMarker)
+			{
+				C = P[S.Marker]; FVec3 M;
+				for (int v : Near) if (Length(P[v] - C) < 1.3 * I.MarkerRadiusCm && Dot(PN[v], PN[S.Marker]) > 0) M = M + PN[v] * A[v];
+				M = Unit(M); G.MarkerOutDeg = Degrees(std::atan2(M.X * S.Sign, M.Y)); G.MarkerUpDeg = Degrees(std::asin(std::max(-1.0, std::min(1.0, M.Z))));
+			}
+			const FVec3 Out = Unit(Cross(F, FVec3(0, 0, 1)) * (Cross(F, FVec3(0, 0, 1)).X * S.Sign > 0 ? 1.0 : -1.0)), Up = Unit(FVec3(0, 0, 1) - F * F.Z);
+			G.FacingOutDeg = Degrees(std::atan2(F.X * S.Sign, F.Y)); G.FacingUpDeg = Degrees(std::asin(std::max(-1.0, std::min(1.0, F.Z))));
+			double Best = -1e18; for (int v : Near) if (Mine(v) && H[v] > 0.3 * Peak) Best = std::max(Best, Dot(P[v], F));
+			// the top is the middle of the last 1.5 mm, so one vertex cannot decide it
+			FVec3 Top; W = 0; for (int v : Near) if (Mine(v) && H[v] > 0.3 * Peak) { const double d = Best - Dot(P[v], F); if (d < 0.15) { const double w = A[v] * (0.15 - d); Top = Top + P[v] * w; W += w; } } if (W > 0) Top = Top * (1.0 / W);
+			if (!G.bHasMarker) C = Top;
+			const auto Rel = [&](const FVec3& p, double& O, double& U) { const FVec3 d = p - C; O = Dot(d, Out); U = Dot(d, Up); };
+			Rel(Top, G.TopOutCm, G.TopUpCm); Rel(P[Far], G.FarOutCm, G.FarUpCm); G.CentreOutCm = C.X * S.Sign; G.CentreUpCm = C.Z;
+			double Back = 1e18; for (int v : Near) if (Mine(v) && H[v] > Edge) Back = std::min(Back, Dot(Ref[v], F));
+			{ FVec3 M; W = 0; const double Half = 0.5 * (Best + std::max(Back, Best - 2 * Peak)); for (int v : Near) if (Mine(v) && H[v] > Edge && Dot(P[v], F) > Half) { const double w = A[v] * std::max(0.0, Dot(PN[v], F)); M = M + P[v] * w; W += w; } if (W > 0) Rel(M * (1.0 / W), G.MassOutCm, G.MassUpCm); }
+
+			// volume between the tier and the reference, split at the centre
+			for (const FTri& t : T)
+			{
+				if (!Mine(t[0]) && !Mine(t[1]) && !Mine(t[2])) continue;
+				if (Length(Tier[t[0]] - Ref[t[0]]) + Length(Tier[t[1]] - Ref[t[1]]) + Length(Tier[t[2]] - Ref[t[2]]) < 1e-6) continue;
+				const FVec3 a = Ref[t[0]], b = Ref[t[1]], c = Ref[t[2]], d = Tier[t[0]] - a, e = Tier[t[1]] - b, f = Tier[t[2]] - c; double V = 0;
+				for (double q : {0.1127016654, 0.5, 0.8872983346}) { const FVec3 x = a + d * q, y = b + e * q, z = c + f * q; V += (q == 0.5 ? 4.0 / 9 : 2.5 / 9) * Dot((d + e + f) * (1.0 / 3), Cross(y - x, z - x)) * 0.5; }
+				const FVec3 m = (Tier[t[0]] + Tier[t[1]] + Tier[t[2]]) * (1.0 / 3); if (!S.bMiddle && m.X * S.Sign <= 0) continue;
+				G.VolumeMl += V; if (Dot(m - C, Out) > 0) G.OuterShare += V; if (m.Z > C.Z) G.UpperShare += V;
+			}
+			if (std::fabs(G.VolumeMl) > 1e-6) { G.OuterShare /= G.VolumeMl; G.UpperShare /= G.VolumeMl; }
+
+			// reach to each side, on the band of skin level with the centre or straight above and below it
+			for (int v : Near) if (Mine(v) && H[v] > Edge)
+			{
+				const double o = Dot(P[v] - C, Out), u = P[v].Z - C.Z;
+				if (std::fabs(u) < 1.5) { G.OuterCm = std::max(G.OuterCm, o); G.InnerCm = std::max(G.InnerCm, -o); }
+				if (std::fabs(o) < 1.5) { G.UpperCm = std::max(G.UpperCm, u); G.LowerCm = std::max(G.LowerCm, -u); }
+			}
+
+			if (Peak > 1.0)
+			{
+				for (double k : {-0.6, -0.3, 0.0, 0.3, 0.6}) { FSection O = Outline(P, PN, H, S, true, k * (k < 0 ? G.LowerCm : G.UpperCm), C, Out, Edge); if (O.LengthCm > 0) G.Sections.push_back(O); }
+				for (double k : {-0.6, -0.3, 0.0, 0.3, 0.6}) { FSection O = Outline(P, PN, H, S, false, k * (k < 0 ? G.InnerCm : G.OuterCm), C, Out, Edge); if (O.LengthCm > 0) G.Sections.push_back(O); }
+				Fold(P, PN, H, S, C, Out, G);
+			}
+			EdgeOutline(Tier, S, G, C);
+			Ledges(H, S, G, Peak);
+			FindDepartures(P, PN, A, H, S, C, Out, Up, Edge, G);
+			return G;
+		}
+
+		/** Sharpest inward turn below the centre: angle between the skin 0.5 cm to either side, along the upright outline through the centre. */
+		void Fold(const FPositions& P, const FPositions& N, const std::vector<double>& H, const FSide& S, const FVec3& C, const FVec3& Side, FRegion& G) const
+		{
+			for (const auto& L : Detail::Cut(P, N, H, T, Side, Dot(C, Side) + 1e-5))
+			{
+				std::vector<double> s(L.size(), 0.0); for (size_t i = 1; i < L.size(); ++i) s[i] = s[i - 1] + Length(L[i].P - L[i - 1].P);
+				for (size_t i = 1; i + 1 < L.size(); ++i)
+				{
+					if (L[i].P.Z > C.Z || L[i].P.Z < C.Z - G.LowerCm - 3 || L[i].P.Y < C.Y - 25 || (S.bMiddle ? false : L[i].P.X * S.Sign < 0)) continue;
+					size_t a = i, b = i; while (a > 0 && s[i] - s[a] < 0.7) --a; while (b + 1 < L.size() && s[b] - s[i] < 0.7) ++b;
+					const FVec3 na = Unit(L[a].N), nb = Unit(L[b].N); const double Turn = Degrees(std::acos(std::max(-1.0, std::min(1.0, Dot(na, nb)))));
+					if (Dot(nb - na, L[b].P - L[a].P) < 0 && Turn > G.FoldDeg) { G.FoldDeg = Turn; G.FoldDownCm = C.Z - L[i].P.Z; }
+				}
+			}
+		}
+
+		/** Does the morph leave a line where it stops? After morph_outline in PhysicsDirector's BuildNaturalShape.py. */
+		void EdgeOutline(const FPositions& Tier, const FSide& S, FRegion& G, const FVec3&) const
+		{
+			FVec3 M; double W = 0; for (int v : Near) if ((S.bMiddle || Ref[v].X * S.Sign > 0) && Length(Tier[v] - Ref[v]) > I.MovedCm) { M = M + Ref[v]; ++W; }
+			if (W < 1) return;
+			M = M * (1.0 / W);
+			for (const FTri& t : T)
+			{
+				int k = 0; for (int v : t) k += Length(Tier[v] - Ref[v]) > I.MovedCm; if (k == 0 || k == 3) continue;
+				const FVec3 c = (Ref[t[0]] + Ref[t[1]] + Ref[t[2]]) * (1.0 / 3); if (!S.bMiddle && c.X * S.Sign <= 0) continue;
+				const double o = (c.X - M.X) * S.Sign, u = c.Z - M.Z; if (std::fabs(Degrees(std::atan2(o, -u))) < 60) continue; // the lower side is where a natural fold belongs
+				const FVec3 a = Unit(Cross(Ref[t[1]] - Ref[t[0]], Ref[t[2]] - Ref[t[0]])), b = Unit(Cross(Tier[t[1]] - Tier[t[0]], Tier[t[2]] - Tier[t[0]])); const double Slope = Degrees(std::acos(std::max(-1.0, std::min(1.0, Dot(a, b)))));
+				double Step = 0; for (int v : t) Step = std::max(Step, 10 * std::fabs(Dot(Tier[v] - Ref[v], a)));
+				if (Slope > G.EdgeSlopeDeg) { G.EdgeSlopeDeg = Slope; G.EdgeStepMm = Step; G.EdgeWhere = Detail::Where(o, u, S.Sign > 0, S.bMiddle); }
+			}
+		}
+
+		/** A shelf inside the region: going from the edge to the middle, the skin rises, levels off while still raised, then rises again. */
+		void Ledges(const std::vector<double>& H, const FSide& S, FRegion& G, double Peak) const
+		{
+			FVec3 C; double W = 0; for (int v : Near) if ((S.bMiddle || Ref[v].X * S.Sign > 0) && H[v] > 0.6 * Peak) { C = C + Ref[v]; ++W; } if (W < 1) return; C = C * (1.0 / W);
+			FVec3 F; for (int v : Near) if ((S.bMiddle || Ref[v].X * S.Sign > 0) && H[v] > 0.6 * Peak) F = F + RefN[v]; F = Unit(F);
+			const FVec3 O = Unit(Cross(F, FVec3(0, 0, 1)) * (Cross(F, FVec3(0, 0, 1)).X * S.Sign > 0 ? 1.0 : -1.0)), U = Unit(FVec3(0, 0, 1) - F * F.Z);
+			const Detail::FGrid Grid(Ref, Near, 1.0); int With = 0, Total = 0; const double Dr = 0.25;
+			for (int a = 0; a < 36; ++a)
+			{
+				if (a > 12 && a < 24) continue; // below: the natural fold
+				const double An = a * 0.17453292519943; std::vector<double> h; FVec3 q = C; const FVec3 D0 = O * std::sin(An) + U * std::cos(An);
+				for (int r = 0; r < 80; ++r)
+				{
+					double s = 0, w = 0; FVec3 n, m; Grid.Near(q, 1.2, [&](int v, double d2) { const double k = RefA[v] * std::exp(-d2 / (2 * 0.36)); s += k * H[v]; w += k; n = n + RefN[v] * k; m = m + Ref[v] * k; });
+					if (w <= 0) break;
+					h.push_back(s / w); n = Unit(n); m = m * (1.0 / w); q = q - n * Dot(q - m, n); FVec3 d = D0 - n * Dot(D0, n); q = q + Unit(d) * Dr; if (!S.bMiddle && q.X * S.Sign < 0) break;
+				}
+				const int n = static_cast<int>(h.size()); if (n < 12) continue; ++Total; std::vector<double> g(n, 0.0); for (int i = 2; i + 2 < n; ++i) g[i] = Degrees(std::atan((h[i - 2] - h[i + 2]) / (4 * Dr)));
+				double Bst = 0; int AtR = 0;
+				for (int i = 4; i + 4 < n; ++i) { if (h[i] < 0.08) continue; double In = 0, Ou = 0; for (int j = 2; j < i; ++j) In = std::max(In, g[j]); for (int j = i + 1; j < n; ++j) Ou = std::max(Ou, g[j]); const double v = std::min(In, Ou) - std::max(0.0, g[i]); if (v > Bst) { Bst = v; AtR = i; } }
+				if (Bst > I.Limits.LedgeDeg) ++With;
+				if (Bst > G.LedgeDeg) { G.LedgeDeg = Bst; G.LedgeWhere = Detail::Where(AtR * Dr * std::sin(An), AtR * Dr * std::cos(An), S.Sign > 0, S.bMiddle); }
+			}
+			G.LedgeShare = Total ? static_cast<double>(With) / Total : 0.0;
+		}
+
+		/** Bumps and dents at 1 to 3 cm: the surface minus itself smoothed, corrected so that evenly rounded skin gives zero. */
+		void FindDepartures(const FPositions& P, const FPositions& N, const std::vector<double>& A, const std::vector<double>& H, const FSide& S, const FVec3& C, const FVec3& Out, const FVec3& Up, double Edge, FRegion& G) const
+		{
+			const double Sg = 1.5, R = 2.5 * Sg; std::vector<int> Mine; for (int v : Near) if ((S.bMiddle || Ref[v].X * S.Sign > -5) && Length(P[v] - C) < 40) Mine.push_back(v);
+			const Detail::FGrid Grid(P, Mine, 1.5); FPositions D1(P.size()), D2(P.size());
+			const auto Residual = [&](const FPositions& X, FPositions& O) { for (int v : Mine) { FVec3 s; double w = 0; Grid.Near(P[v], R, [&](int j, double d2) { const double c = Dot(N[v], N[j]); if (c <= 0) return; const double k = A[j] * c * std::exp(-d2 / (2 * Sg * Sg)); s = s + X[j] * k; w += k; }); O[v] = w > 0 ? X[v] - s * (1.0 / w) : FVec3(); } };
+			Residual(P, D1); Residual(D1, D2); std::vector<double> V(P.size(), 0.0); for (int v : Mine) V[v] = 10 * Dot(D2[v], N[v]);
+			std::vector<int> Order; for (int v : Mine) if ((S.bMiddle || Ref[v].X * S.Sign > 0) && H[v] > Edge) Order.push_back(v);
+			std::sort(Order.begin(), Order.end(), [&](int a, int b) { return std::fabs(V[a]) > std::fabs(V[b]); }); std::vector<int> Kept;
+			for (int v : Order)
+			{
+				if (std::fabs(V[v]) < 1.0 || Kept.size() >= 8) break;
+				bool bNew = true; for (int k : Kept) if (Length(P[v] - P[k]) < 3.0) bNew = false; if (!bNew) continue; Kept.push_back(v);
+				double Ar = 0; Grid.Near(P[v], 4.0, [&](int j, double) { if (V[j] * V[v] > 0 && std::fabs(V[j]) > 0.5 * std::fabs(V[v])) Ar += A[j]; });
+				FDeparture D; D.Mm = V[v]; D.WideCm = 2 * std::sqrt(Ar / 3.14159265); const FVec3 d = P[v] - C; D.OutCm = Dot(d, Out); D.UpCm = Dot(d, Up); D.Where = Detail::Where(D.OutCm, D.UpCm, S.Sign > 0, S.bMiddle);
+				D.bLowerEdge = P[v].Z < C.Z && (H[v] < 0.5 * G.DepthCm || N[v].Z < -0.5); G.Departures.push_back(D);
+			}
+		}
+
+		static std::string Offset(double O, double U)
+		{
+			std::string A = std::fabs(O) < 0.1 ? "" : Detail::Fmt("%.1f cm %s", std::fabs(O), O > 0 ? "outward" : "inward"), B = std::fabs(U) < 0.1 ? "" : Detail::Fmt("%.1f cm %s", std::fabs(U), U > 0 ? "above" : "below");
+			return A.empty() && B.empty() ? "right at it" : A.empty() ? B : B.empty() ? A : A + " and " + B;
+		}
+
+		void Describe(FTierResult& Tr, const FRegion& G, std::vector<FNote>& Notes) const
+		{
+			const FLimits& L = I.Limits; auto& S = Tr.Sentences; const char* Ce = G.bHasMarker ? "marker" : "top";
+			const auto Note = [&](const char* Code, const std::string& Text) { Notes.push_back({Code, Tr.Name, G.Side, Text}); };
+			if (G.DepthCm < 0.05) { S.push_back(G.Side + ": no visible change from the reference."); return; }
+			S.push_back(Detail::Fmt("%s: %.0f mL, standing %.1f cm off the reference at most. From the %s it reaches %.1f cm inward, %.1f outward, %.1f up and %.1f down. It faces %.0f deg outward and %.0f deg %s.", G.Side.c_str(), G.VolumeMl, G.DepthCm, Ce, G.InnerCm, G.OuterCm, G.UpperCm, G.LowerCm, G.FacingOutDeg, std::fabs(G.FacingUpDeg), G.FacingUpDeg >= 0 ? "up" : "down"));
+			S.push_back(Detail::Fmt("%.0f%% of the volume lies outward of the %s and %.0f%% above it.", 100 * G.OuterShare, Ce, 100 * G.UpperShare));
+			if (G.bHasMarker) S.push_back("Compared with the marker, the highest point is " + Offset(G.TopOutCm, G.TopUpCm) + ", the middle of the front half is " + Offset(G.MassOutCm, G.MassUpCm) + ", and the point furthest from the reference is " + Offset(G.FarOutCm, G.FarUpCm) + Detail::Fmt(". The marker itself faces %.0f deg outward and %.0f deg %s.", G.MarkerOutDeg, std::fabs(G.MarkerUpDeg), G.MarkerUpDeg >= 0 ? "up" : "down"));
+			else S.push_back("Compared with the top, the middle of the front half is " + Offset(G.MassOutCm, G.MassUpCm) + ".");
+			if (G.FoldDeg > 5) S.push_back(Detail::Fmt("Below, the skin turns inward by up to %.0f deg within about 1.4 cm, %.1f cm under the %s.", G.FoldDeg, G.FoldDownCm, Ce)); else if (G.DepthCm > 1) S.push_back("Below, it runs out softly without a fold.");
+			S.push_back(Detail::Fmt("Where the morph stops, the skin tilts by up to %.0f deg (%.1f mm step), %s.", G.EdgeSlopeDeg, G.EdgeStepMm, G.EdgeWhere.c_str()));
+			for (const FSection& O : G.Sections) S.push_back(Detail::Fmt("%s outline %+.1f cm: ", O.bLevel ? "Level" : "Upright", O.AtCm) + (O.Words.empty() ? "no clear bend" : O.Words) + ".");
+			for (const FDeparture& D : G.Departures) if (std::fabs(D.Mm) >= 1.5) S.push_back(Detail::Fmt("%s of %.1f mm, about %.1f cm wide, %s%s.", D.Mm > 0 ? "Bump" : "Dent", std::fabs(D.Mm), D.WideCm, D.Where.c_str(), D.bLowerEdge ? " (near the lower fold, where a sharp turn is normal)" : ""));
+
+			if (G.EdgeSlopeDeg > L.EdgeSlopeDeg) Note("SHAPE_EDGE_OUTLINE", Detail::Fmt("expect a visible outline where the morph stops: the skin tilts %.0f deg, %s", G.EdgeSlopeDeg, G.EdgeWhere.c_str()));
+			if (G.LedgeShare > L.LedgeShare) Note("SHAPE_INNER_LEDGE", Detail::Fmt("expect it to look set on top of a thin layer: a raised shelf shows in %.0f%% of directions, clearest %s", 100 * G.LedgeShare, G.LedgeWhere.c_str()));
+			if (G.bHasMarker && std::hypot(G.TopOutCm, G.TopUpCm) > L.MarkerOffCm) Note("SHAPE_MARKER_OFF_TOP", "expect the marker to look out of place: the highest point is " + Offset(G.TopOutCm, G.TopUpCm) + " of it");
+			if (G.bHasMarker && std::hypot(G.MassOutCm, G.MassUpCm) > L.MassOffCm) Note("SHAPE_MASS_OFF_MARKER", "expect the marker to look off-centre on the form: the middle of the front half is " + Offset(G.MassOutCm, G.MassUpCm));
+			const FSection *Sc = nullptr, *Rd = nullptr, *Ho = nullptr; int Many = 0;
+			for (const FSection& O : G.Sections)
+			{
+				if (O.bLevel && O.SecondCorner > L.SecondCornerDegPerCm) { ++Many; if (!Sc || O.SecondCorner > Sc->SecondCorner) Sc = &O; }
+				if (O.bLevel && O.MaxBend > L.RidgeDegPerCm && O.MaxBend > L.RidgeRatio * O.MeanBend && std::fabs(O.MaxBendAtCm) < 2 && (!Rd || O.MaxBend > Rd->MaxBend)) Rd = &O;
+				if (O.HollowMm > L.HollowMm && (!Ho || O.HollowMm > Ho->HollowMm)) Ho = &O;
+			}
+			if (Sc) Note("SHAPE_SECOND_CORNER", Detail::Fmt("expect a second corner instead of one rounded form: %d level outline(s), clearest %+.1f cm from the centre on the outline at height %+.1f, after a stretch %.1f cm long that is nearly straight", Many, Sc->SecondCornerAtCm, Sc->AtCm, Sc->FlatCm));
+			if (Rd) Note("SHAPE_RIDGE", Detail::Fmt("expect a ridge or pointed look: the level outline at height %+.1f bends %.0f deg/cm near the centre against an average of %.0f", Rd->AtCm, Rd->MaxBend, Rd->MeanBend));
+			if (Ho) Note("SHAPE_HOLLOW", Detail::Fmt("expect a hollow %.1f mm deep, %+.1f cm along the %s outline at %+.1f", Ho->HollowMm, Ho->HollowAtCm, Ho->bLevel ? "level" : "upright", Ho->AtCm));
+			for (const FDeparture& D : G.Departures) if (!D.bLowerEdge && std::fabs(D.Mm) > L.DepartureMm) { Note("SHAPE_LOCAL_BUMP", Detail::Fmt("expect a %s of %.1f mm, %s", D.Mm > 0 ? "bump" : "dent", std::fabs(D.Mm), D.Where.c_str())); break; }
+		}
+
+		void Grow(FResult& R) const
+		{
+			for (size_t k = 1; k < R.Tiers.size(); ++k) for (size_t s = 0; s < R.Tiers[k].Regions.size(); ++s)
+			{
+				const FRegion &A = R.Tiers[k - 1].Regions[s], &B = R.Tiers[k].Regions[s]; const std::string Pair = R.Tiers[k - 1].Name + " to " + R.Tiers[k].Name;
+				if (B.VolumeMl <= A.VolumeMl) R.Notes.push_back({"SHAPE_GROWTH_OUT_OF_ORDER", R.Tiers[k].Name, B.Side, Detail::Fmt("this size is not larger than the one before it (%.0f against %.0f mL)", B.VolumeMl, A.VolumeMl)});
+				R.Growth.push_back(Detail::Fmt("%s, %s: volume %+.0f mL, depth %+.1f cm, reach %+.1f in, %+.1f out, %+.1f up, %+.1f down; centre moves %+.1f cm outward and %+.1f up; share outward of the centre %.0f%% to %.0f%%; middle of the front half %+.1f to %+.1f cm outward.", Pair.c_str(), B.Side.c_str(), B.VolumeMl - A.VolumeMl, B.DepthCm - A.DepthCm, B.InnerCm - A.InnerCm, B.OuterCm - A.OuterCm, B.UpperCm - A.UpperCm, B.LowerCm - A.LowerCm, B.CentreOutCm - A.CentreOutCm, B.CentreUpCm - A.CentreUpCm, 100 * A.OuterShare, 100 * B.OuterShare, A.MassOutCm, B.MassOutCm));
+			}
+		}
+	};
+
+	inline FResult DescribeShape(const FInput& In) { return FDescriber(In).Run(); }
+}
+}
