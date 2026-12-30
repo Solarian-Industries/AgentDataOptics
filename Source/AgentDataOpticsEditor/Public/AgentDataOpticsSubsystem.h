@@ -1117,7 +1117,7 @@ public:
 	 * OrderedMorphTiersCsv: morphs in growth order, "Small,Medium,Large"; "Name:0.5" and "A:0.5+B:0.5" also work.
 	 * ReferenceMorph: the shape everything grows out of (empty = no morphs). MarkerPoints: "x y z; x y z" in component space or bone names.
 	 * Units: cm, mL, deg, mm (hollows, bumps, edge step), 0..1 shares.
-	 * Notes: SHAPE_EDGE_OUTLINE, SHAPE_INNER_LEDGE, SHAPE_MARKER_OFF_TOP, SHAPE_MASS_OFF_MARKER, SHAPE_SECOND_CORNER, SHAPE_RIDGE, SHAPE_HOLLOW, SHAPE_LOCAL_BUMP, SHAPE_GROWTH_OUT_OF_ORDER.
+	 * Notes: SHAPE_EDGE_OUTLINE, SHAPE_INNER_LEDGE, SHAPE_MARKER_OFF_TOP, SHAPE_MASS_OFF_MARKER, SHAPE_SECOND_CORNER, SHAPE_RIDGE, SHAPE_HOLLOW, SHAPE_LOCAL_BUMP, SHAPE_STRAIGHT_EDGE, SHAPE_GROWTH_OUT_OF_ORDER.
 	 * Failure codes: SHAPE_INVALID_TARGET, SHAPE_NO_TIERS, SHAPE_TOPOLOGY_MISMATCH, SHAPE_MARKER_NOT_FOUND, SHAPE_NOTHING_MOVES, MORPH_OPTICS_DISABLED, or NONE.
 	 */
 	UFUNCTION(BlueprintCallable, Category = "AgentDataOptics|Morphology", meta = (AICallable, AIAccessMode = "Read"))
