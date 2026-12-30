@@ -5504,13 +5504,39 @@ namespace ADO_NS
 #endif
 			// UE treats a component as recently rendered for a full second of world time, so in PIE let more than a second
 			// (66 ticks at 60 Hz) pass or visibility-gated ticking would be misread as a leak.
-			const int32 AwayWarm = Ctx.bIsPieWorld ? FMath::Max(WarmupFrames, 66) : FMath::Max(WarmupFrames, 1);
+			const int32 AwayWarm = Ctx.bIsPieWorld ? FMath::Max(WarmupFrames, 66) : FMath::Max(WarmupFrames, 8);
+			const int32 AwayHiddenWarm = FMath::Max(WarmupFrames, 8);
+			const int32 AwaySamp = FMath::Max(SampleFrames, 10);
 			Ctx.bStepTargetNow = bStepTarget && bTicksWhileOffscreen;
 
+			auto SetEquipped = [&](bool bEquipped)
+			{
+				if (UPrimitiveComponent* T = WeakTarget.Get(); IsValid(T))
+				{
+					T->SetVisibility(bEquipped, false);
+					T->SetHiddenInGame(!bEquipped, false);
+					T->SetComponentTickEnabled(bEquipped);
+					SetClothSuspended(!bEquipped);
+				}
+				FlushTargetState();
+			};
+
+			// Measure hidden both before and after equipped. Turning the camera and GPU clock changes make frame time drift, and a
+			// single hidden run would report that drift as cost.
+			float HidAFrameMs = 0.0f;
+			float HidAGpuMs = 0.0f;
+			float HidAGtMs = 0.0f;
 			float EqFrameMs = 0.0f;
 			float EqGpuMs = 0.0f;
 			float EqGtMs = 0.0f;
-			bool bProbeOk = bTurned && RunSubBatch(AwayWarm, SampleFrames, EqFrameMs, EqGpuMs, EqGtMs);
+			bool bProbeOk = bTurned;
+			if (bProbeOk)
+			{
+				SetEquipped(false);
+				bProbeOk = RunSubBatch(AwayHiddenWarm, AwaySamp, HidAFrameMs, HidAGpuMs, HidAGtMs);
+				SetEquipped(true);
+				bProbeOk = bProbeOk && RunSubBatch(AwayWarm, AwaySamp, EqFrameMs, EqGpuMs, EqGtMs);
+			}
 			if (!bTurned)
 			{
 				Report.OffFrustumNote = TEXT("No camera could be turned away from the target.");
@@ -5557,16 +5583,13 @@ namespace ADO_NS
 					if (RunSubBatch(SubWarm, SubSamp, SubFrameMs, SubGpuMs, SubGtMs)) Report.OffFrustumShadowDeltaGpuMs = EqGpuMs - SubGpuMs;
 					SetShadowed(true);
 				}
-				if (UPrimitiveComponent* T = WeakTarget.Get(); IsValid(T))
+				SetEquipped(false);
+				if (RunSubBatch(AwayHiddenWarm, AwaySamp, SubFrameMs, SubGpuMs, SubGtMs))
 				{
-					T->SetVisibility(false, false);
-					T->SetHiddenInGame(true, false);
-					T->SetComponentTickEnabled(false);
-					SetClothSuspended(true);
-				}
-				FlushTargetState();
-				if (RunSubBatch(WarmupFrames, SampleFrames, SubFrameMs, SubGpuMs, SubGtMs))
-				{
+					// Count only the cost that shows against both hidden runs.
+					SubFrameMs = FMath::Max(SubFrameMs, HidAFrameMs);
+					SubGpuMs = FMath::Max(SubGpuMs, HidAGpuMs);
+					SubGtMs = FMath::Max(SubGtMs, HidAGtMs);
 					Report.bOffFrustumProbeValid = true;
 					Report.OffFrustumEquippedMedianFrameMs = EqFrameMs;
 					Report.OffFrustumHiddenMedianFrameMs = SubFrameMs;

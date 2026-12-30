@@ -339,7 +339,7 @@ namespace ADO_NS
 
 		/**
 		 * Off-frustum probe: the camera faces away and equipped is compared with hidden from that same view, so the cost of the
-		 * rest of the scene cancels out. Invalid when the camera could not be turned away.
+		 * rest of the scene cancels out. Hidden is measured before and after, and the slower run is used, so drift is not reported as cost. Invalid when the camera could not be turned away.
 		 */
 		bool bOffFrustumProbeValid = false;
 		FString OffFrustumNote;
