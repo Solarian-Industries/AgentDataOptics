@@ -776,6 +776,100 @@ bool FAgentDataOpticsWave10OpticsTest::RunTest(const FString& Parameters)
 			IsValidJsonObj(RepLowCut.SummaryJson, JLow) &&
 			JLow->HasField(TEXT("sternumBridgeExposedAboveApertureMm")));
 
+		// 3c. Bugbot regression guard: subtle +5 mm sternum bridge (< 0.5 * MaxAllowedProtrusionMm = 15 mm when limit=30 mm)
+		// MUST STILL trigger COLLIDER_STERNUM_BRIDGE_EXPOSED_ABOVE_APERTURE while flush/recessed TorsoCap stays clean!
+		{
+			TStrongObjectPtr<UPhysicsAsset> SubtlePA(NewObject<UPhysicsAsset>(GetTransientPackage(), NAME_None, RF_Transient));
+			USkeletalBodySetup* S4 = NewObject<USkeletalBodySetup>(SubtlePA.Get(), NAME_None, RF_Transient);
+			S4->BoneName = TEXT("spine_04");
+			FKSphylElem TorsoCap;
+			TorsoCap.Center = FVector(0.0, 0.0, 0.0);
+			TorsoCap.Radius = 9.0f;
+			TorsoCap.Length = 12.0f;
+			S4->AggGeom.SphylElems.Add(TorsoCap);
+
+			FKSphylElem SubtleBridge;
+			SubtleBridge.Center = FVector(0.0, 8.7, 4.0); // front Y = 9.7 cm -> only +5.0 mm proud of sternum skin (Y = 9.2 cm)!
+			SubtleBridge.Radius = 1.0f;
+			SubtleBridge.Length = 6.0f;
+			S4->AggGeom.SphylElems.Add(SubtleBridge);
+			SubtlePA->SkeletalBodySetups.Add(S4);
+			SubtlePA->UpdateBodySetupIndexMap();
+
+			const FADOPhysicsAssetOpticsReport RepSubtle = Sub->AuditPhysicsAssetColliders(
+				BodyMesh.Get(), SubtlePA.Get(), nullptr, nullptr, 0, 2, /*MaxAllowedProtrusionMm=*/30.0f, 80.0f, 50.0f, 50.0f,
+				TEXT(""), 256, LowCutTopMesh.Get(), 0.5f, /*MaxAllowedSternumBridgeAboveApertureMm=*/5.0f);
+			TestTrue(FString::Printf(TEXT("3c Subtle +5mm sternum bridge caught even below 0.5*MaxProtrusion=15mm (expMm=%.1f prims=%d code=%s)"),
+				RepSubtle.SternumBridgeExposedAboveApertureMm, RepSubtle.SternumBridgeExposedPrimitiveCount, *RepSubtle.FailureCode),
+				!RepSubtle.bPassed &&
+				RepSubtle.bDetectedAnteriorNecklineAperture &&
+				RepSubtle.SternumBridgeExposedPrimitiveCount == 1 &&
+				RepSubtle.SternumBridgeExposedAboveApertureMm > 15.0f &&
+				RepSubtle.FailureCodes.Contains(TEXT("COLLIDER_STERNUM_BRIDGE_EXPOSED_ABOVE_APERTURE")));
+
+			// 3c2. Adversarial regression guard: a normal skin-fitted convex upper-chest/manubrium capsule sitting
+			// +3.2 mm proud of convex skin (above the breast mounds, Z = 132..135 cm, NOT inside any cleavage concavity!)
+			// must NEVER false-fire COLLIDER_STERNUM_BRIDGE_EXPOSED_ABOVE_APERTURE!
+			TStrongObjectPtr<UPhysicsAsset> ConvexUpperPA(NewObject<UPhysicsAsset>(GetTransientPackage(), NAME_None, RF_Transient));
+			USkeletalBodySetup* S4Cvx = NewObject<USkeletalBodySetup>(ConvexUpperPA.Get(), NAME_None, RF_Transient);
+			S4Cvx->BoneName = TEXT("spine_04");
+			FKSphylElem UpperRibCap;
+			UpperRibCap.Center = FVector(0.0, 0.0, 12.0); // world Z = 134 cm (convex upper manubrium above breast mounds)
+			UpperRibCap.Radius = 9.52f; // +3.2 mm proud of Y = 9.2 cm convex skin -> strictly outside SB.Hull2D!
+			UpperRibCap.Length = 2.0f;
+			S4Cvx->AggGeom.SphylElems.Add(UpperRibCap);
+			ConvexUpperPA->SkeletalBodySetups.Add(S4Cvx);
+			ConvexUpperPA->UpdateBodySetupIndexMap();
+
+			const FADOPhysicsAssetOpticsReport RepConvexRib = Sub->AuditPhysicsAssetColliders(
+				BodyMesh.Get(), ConvexUpperPA.Get(), nullptr, nullptr, 0, 2, /*MaxAllowedProtrusionMm=*/15.0f, 80.0f, 50.0f, 50.0f,
+				TEXT(""), 256, LowCutTopMesh.Get(), 0.5f, /*MaxAllowedSternumBridgeAboveApertureMm=*/5.0f);
+			TestTrue(FString::Printf(TEXT("3c2 Convex upper-chest +3.2mm ribcage capsule does NOT false-fire aperture bridge (exposedPrims=%d expMm=%.1f code=%s)"),
+				RepConvexRib.SternumBridgeExposedPrimitiveCount, RepConvexRib.SternumBridgeExposedAboveApertureMm, *RepConvexRib.FailureCode),
+				RepConvexRib.bDetectedAnteriorNecklineAperture &&
+				RepConvexRib.SternumBridgeExposedPrimitiveCount == 0 &&
+				!RepConvexRib.FailureCodes.Contains(TEXT("COLLIDER_STERNUM_BRIDGE_EXPOSED_ABOVE_APERTURE")));
+		}
+
+		// 3d. Bugbot regression guard: SyntheticArmsOverhead preserves live non-bind pose (paused 46-deg forward lean)
+		// instead of snapping back to RefPose (which previously fabricated huge torso-pitch & breast-shift deltas!).
+		{
+			TStrongObjectPtr<UAnimSequence> PausedLeanAnim = BuildForwardLeanAndStandUpAnim(Skel.Get(), TEXT("W10_PausedLeanNonBind"), 46.0f);
+			AActor* NonBindActor = TestWorld->SpawnActor<AActor>();
+			USkeletalMeshComponent* NonBindBody = NewObject<USkeletalMeshComponent>(NonBindActor, TEXT("NonBindBody"));
+			NonBindBody->SetSkeletalMeshAsset(BodyMesh.Get());
+			NonBindActor->SetRootComponent(NonBindBody);
+			NonBindBody->RegisterComponent();
+			NonBindBody->SetAnimationMode(EAnimationMode::AnimationSingleNode);
+			NonBindBody->InitAnim(true);
+			NonBindBody->SetAnimation(PausedLeanAnim.Get());
+			NonBindBody->SetPosition(0.6f, false); // Peak 46-deg forward lean + 18-deg twist!
+			NonBindBody->Stop();
+			NonBindBody->TickAnimation(0.0f, false);
+			NonBindBody->RefreshBoneTransforms();
+			NonBindBody->FinalizeBoneTransform();
+
+			const int32 Spine4IdxLocal = BodyMesh->GetRefSkeleton().FindBoneIndex(TEXT("spine_04"));
+			const FVector PreSpine4Loc = (Spine4IdxLocal != INDEX_NONE && NonBindBody->GetComponentSpaceTransforms().IsValidIndex(Spine4IdxLocal))
+				? NonBindBody->GetComponentSpaceTransforms()[Spine4IdxLocal].GetLocation() : FVector::ZeroVector;
+
+			const FADOAnatomicalPoseDeltaReport RepLiveSyn = Sub->AuditAnatomicalPoseDeltaOptics(
+				NonBindBody, nullptr, nullptr, 0, TEXT("Auto"), 0.0f, -1.0f, 140.0f,
+				/*MinExpectedApexShiftMm=*/8.0f, 180.0f, 25.0f, true);
+			const FVector PostSpine4Loc = (Spine4IdxLocal != INDEX_NONE && NonBindBody->GetComponentSpaceTransforms().IsValidIndex(Spine4IdxLocal))
+				? NonBindBody->GetComponentSpaceTransforms()[Spine4IdxLocal].GetLocation() : FVector::ZeroVector;
+
+			TestTrue(FString::Printf(TEXT("3d SyntheticArmsOverhead preserves live non-bind lean pose & restores on exit (mode=%s pitchDelta=%.1fdeg shift=%.2fmm code=%s restoreErr=%.3fcm)"),
+				*RepLiveSyn.AppliedPoseDeltaMode, RepLiveSyn.DetectedTorsoPitchDeltaDeg, RepLiveSyn.MeanApexTotalShiftMm,
+				*RepLiveSyn.FailureCode, FVector::Dist(PreSpine4Loc, PostSpine4Loc)),
+				RepLiveSyn.AppliedPoseDeltaMode == TEXT("SyntheticArmsOverhead") &&
+				!RepLiveSyn.bPassed &&
+				RepLiveSyn.FailureCode == TEXT("POSE_DELTA_FROZEN_RIGID_TISSUE") &&
+				FMath::Abs(RepLiveSyn.DetectedTorsoPitchDeltaDeg) < 3.0f &&
+				RepLiveSyn.MeanApexTotalShiftMm < 3.0f &&
+				FVector::Dist(PreSpine4Loc, PostSpine4Loc) < 0.05);
+		}
+
 		// ============================================================================================================
 		// 4. OPEN-NECKLINE FORWARD-LEAN & RIM-GLIDE OPTICS (Pure-Math + Live Skeletal Animation)
 		// ============================================================================================================
