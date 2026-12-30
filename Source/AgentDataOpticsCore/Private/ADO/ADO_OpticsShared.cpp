@@ -1131,7 +1131,17 @@ namespace ADO_NS
 			// Re-read the viewport: game code may have closed it.
 			ViewportClient = World->GetGameViewport();
 			Viewport = ViewportClient ? ViewportClient->Viewport : nullptr;
-			if (bDraw && Viewport) Viewport->Draw(/*bShouldPresent=*/true);
+			if (bDraw && Viewport)
+			{
+#if WITH_EDITOR
+				const bool bSwitchWorld = World->IsPlayInEditor() && !GIsPlayInEditorWorld;
+				UWorld* PrevWorld = bSwitchWorld ? SetPlayInEditorWorld(World) : nullptr;
+#endif
+				Viewport->Draw(/*bShouldPresent=*/true);
+#if WITH_EDITOR
+				if (bSwitchWorld) RestoreEditorWorld(PrevWorld);
+#endif
+			}
 		}
 		if (bDraw)
 		{
@@ -1159,7 +1169,7 @@ namespace ADO_NS
 		if (WeakClip.IsValid())
 		{
 			Driver = WeakDriver.Get();
-			const UAnimSingleNodeInstance* After = (IsValid(Driver) && Driver->GetAnimationMode() == EAnimationMode::AnimationSingleNode)
+			UAnimSingleNodeInstance* After = (IsValid(Driver) && Driver->GetAnimationMode() == EAnimationMode::AnimationSingleNode)
 				? Driver->GetSingleNodeInstance() : nullptr;
 			if (!After || After->GetCurrentAsset() != WeakClip.Get() || !FMath::IsNearlyEqual(After->GetCurrentTime(), ExpectedTime, 1.0e-3f))
 			{

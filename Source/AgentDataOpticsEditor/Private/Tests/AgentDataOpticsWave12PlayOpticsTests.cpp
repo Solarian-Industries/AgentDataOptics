@@ -143,6 +143,7 @@ bool FAgentDataOpticsWave12PlayOpticsTest::RunTest(const FString& Parameters)
 			TestTrue(TEXT("2f Slow motion does not change the step"), FMath::IsNearlyEqual(World->GetTimeSeconds() - Start, 0.08, 1.0e-4));
 			TestTrue(TEXT("2g Frames counted, nothing overridden"), Stepper.GetStats().FrameCount == 4 && Stepper.GetStats().MotionMismatchFrameCount == 0);
 		}
+		World->EndPlay(EEndPlayReason::Quit);
 		GEngine->DestroyWorldContext(World);
 		World->DestroyWorld(/*bInformEngineOfWorld=*/false);
 	}

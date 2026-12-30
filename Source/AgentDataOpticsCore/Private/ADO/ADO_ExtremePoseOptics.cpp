@@ -386,8 +386,9 @@ namespace ADO_NS
 				const UClothingAssetCommon* Cloth = Cast<UClothingAssetCommon>(Assets[Index]);
 				const FClothSimulData* Live = SimData.Find(Index);
 				if (!Cloth || !Live || Live->Positions.Num() == 0) continue;
-				const FClothLODDataCommon* Lod = Cloth->LodData.FindByPredicate(
-					[Live](const FClothLODDataCommon& L) { return L.PhysicalMeshData.Vertices.Num() == Live->Positions.Num(); });
+				auto Matches = [Live](const FClothLODDataCommon& L) { return L.PhysicalMeshData.Vertices.Num() == Live->Positions.Num(); };
+				const FClothLODDataCommon* Lod = (Cloth->LodData.IsValidIndex(Live->LODIndex) && Matches(Cloth->LodData[Live->LODIndex]))
+					? &Cloth->LodData[Live->LODIndex] : Cloth->LodData.FindByPredicate(Matches);
 				if (!Lod) continue;
 				const FPointWeightMap* MaxDistance = Lod->PhysicalMeshData.FindWeightMap(EWeightMapTargetCommon::MaxDistance);
 				const bool bHasMaxDistance = MaxDistance && MaxDistance->Num() == Live->Positions.Num();
