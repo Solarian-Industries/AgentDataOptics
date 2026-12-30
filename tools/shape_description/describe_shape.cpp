@@ -4,7 +4,7 @@
 //   cl /std:c++17 /O2 /EHsc /I Source\AgentDataOpticsCore\Public tools\shape_description\describe_shape.cpp
 // File: "vertices N", N lines "x y z [skip]" (reference, cm; X = left, Y = forward, Z = up; skip = 1 leaves a vertex out),
 //   "triangles M", M lines "a b c", "markers K i j ...", then for each size "tier NAME" and N lines "x y z".
-// Usage: describe_shape <file> [--notes | --numbers]
+// Usage: describe_shape <file> [--notes | --numbers] [marker relief radius in cm]
 #define ADO_NS AdoShapeCli
 #include "ADO/ADO_ShapeDescriptionMath.h"
 #include <cstring>
@@ -24,18 +24,19 @@ int main(int Argc, char** Argv)
 		else if (Word == "tier") { FTier T; F >> T.Name; T.P.resize(N); for (FVec3& P : T.P) F >> P.X >> P.Y >> P.Z; In.Tiers.push_back(std::move(T)); }
 		else { std::fprintf(stderr, "unexpected word: %s\n", Word.c_str()); return 2; }
 	}
+	if (Argc > 3) In.MarkerRadiusCm = std::atof(Argv[3]);
 	const FResult R = DescribeShape(In); if (!R.bValid) { std::fprintf(stderr, "%s\n", R.Error.c_str()); return 1; }
 	const bool bNotes = Argc > 2 && !std::strcmp(Argv[2], "--notes"), bNumbers = Argc > 2 && !std::strcmp(Argv[2], "--numbers");
 	if (bNumbers)
 	{
-		std::printf("tier,side,volume,outer_share,upper_share,depth,inner,outer,upper,lower,facing_out,marker_out,top_out,top_up,mass_out,mass_up,far_out,far_up,fold_deg,fold_down,edge_slope,edge_step,ledge_deg,ledge_share,second_corner,second_at,ridge_max,ridge_mean,ridge_at,hollow,worst_departure\n");
+		std::printf("tier,side,move,sink,volume,outer_share,upper_share,depth,inner,outer,upper,lower,facing_out,marker_out,top_out,top_up,mass_out,mass_up,far_out,far_up,fold_deg,fold_down,edge_slope,edge_step,ledge_deg,ledge_share,second_corner,second_at,ridge_max,ridge_mean,ridge_at,hollow,worst_departure\n");
 		for (const FTierResult& T : R.Tiers) for (const FRegion& G : T.Regions)
 		{
 			double Sc = 0, ScAt = 0, Rm = 0, Rn = 0, Ra = 0, Ho = 0, De = 0;
 			for (const FSection& O : G.Sections) { if (O.bLevel && O.SecondCorner > Sc) { Sc = O.SecondCorner; ScAt = O.SecondCornerAtCm; } if (O.bLevel && std::fabs(O.MaxBendAtCm) < 2 && O.MaxBend > Rm) { Rm = O.MaxBend; Rn = O.MeanBend; Ra = O.AtCm; } Ho = std::max(Ho, O.HollowMm); }
 			for (const FDeparture& D : G.Departures) if (!D.bLowerEdge && std::fabs(D.Mm) > std::fabs(De)) De = D.Mm;
 			std::printf("%s,%s", T.Name.c_str(), G.Side.c_str());
-			for (double V : {G.VolumeMl, G.OuterShare, G.UpperShare, G.DepthCm, G.InnerCm, G.OuterCm, G.UpperCm, G.LowerCm, G.FacingOutDeg, G.MarkerOutDeg, G.TopOutCm, G.TopUpCm, G.MassOutCm, G.MassUpCm, G.FarOutCm, G.FarUpCm, G.FoldDeg, G.FoldDownCm, G.EdgeSlopeDeg, G.EdgeStepMm, G.LedgeDeg, G.LedgeShare, Sc, ScAt, Rm, Rn, Ra, Ho, De}) std::printf(",%.2f", V);
+			for (double V : {G.MoveCm, G.SinkCm, G.VolumeMl, G.OuterShare, G.UpperShare, G.DepthCm, G.InnerCm, G.OuterCm, G.UpperCm, G.LowerCm, G.FacingOutDeg, G.MarkerOutDeg, G.TopOutCm, G.TopUpCm, G.MassOutCm, G.MassUpCm, G.FarOutCm, G.FarUpCm, G.FoldDeg, G.FoldDownCm, G.EdgeSlopeDeg, G.EdgeStepMm, G.LedgeDeg, G.LedgeShare, Sc, ScAt, Rm, Rn, Ra, Ho, De}) std::printf(",%.2f", V);
 			std::printf("\n");
 		}
 		return 0;

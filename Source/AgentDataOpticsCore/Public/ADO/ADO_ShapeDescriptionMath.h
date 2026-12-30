@@ -50,11 +50,12 @@ namespace ShapeDescription
 	/** Limits for the "look here" notes. They only decide which measurements get a note; every number is reported either way. */
 	struct FLimits
 	{
-		double EdgeSlopeDeg = 17.0;       // tilt of the skin where the morph stops, away from the lower side
+		double EdgeSlopeDeg = 15.0;       // tilt of the skin where the morph stops, away from the lower side
+		double EdgeSlopePerCm = 5.0;      // and that tilt for every cm the form stands out: a shallow form cannot hide its edge
 		double LedgeDeg = 7.0;            // how much a shelf inside the region flattens between two steeper steps
 		double LedgeShare = 0.25;         // share of directions that must show the shelf
-		double MarkerOffCm = 0.5;         // marker to highest point
-		double MassOffCm = 0.8;           // marker to the middle of the front half
+		double MarkerOff = 0.23;          // marker to highest point, as a share of half the form's width
+		double MassOff = 0.5;             // marker to the middle of the front half, same share
 		double SecondCornerDegPerCm = 6.0;// how far a second bend stands out from the stretch before it
 		double RidgeRatio = 1.85;         // tightest bend at the top of a level outline against that outline's average
 		double RidgeDegPerCm = 12.0;
@@ -101,6 +102,8 @@ namespace ShapeDescription
 		std::string Side;                 // "left", "right" or "middle"
 		bool bHasMarker = false;
 		double VolumeMl = 0.0, OuterShare = 0.0, UpperShare = 0.0;
+		double MoveCm = 0.0;              // furthest any point moves, in any direction
+		double SinkCm = 0.0;              // furthest any point sinks below the reference
 		double DepthCm = 0.0;             // furthest the region stands off the reference
 		double InnerCm = 0.0, OuterCm = 0.0, UpperCm = 0.0, LowerCm = 0.0; // centre to each edge, straight sideways or up
 		double CentreOutCm = 0.0, CentreUpCm = 0.0; // centre in the character frame: distance from the midline, and height
@@ -115,6 +118,7 @@ namespace ShapeDescription
 		double LedgeDeg = 0.0, LedgeShare = 0.0; std::string LedgeWhere;
 		std::vector<FSection> Sections;
 		std::vector<FDeparture> Departures;
+		size_t SentenceCount = 0;         // how many of the tier's sentences are about this region
 	};
 
 	struct FNote { std::string Code, Tier, Side, Text; };
@@ -249,15 +253,15 @@ namespace ShapeDescription
 		{
 			FResult R;
 			if (I.Reference.empty() || I.Tris.empty() || I.Tiers.empty()) { R.Error = "no mesh or no tiers"; return R; }
-			for (const FTier& T : I.Tiers) if (T.P.size() != I.Reference.size()) { R.Error = "tier " + T.Name + " has a different vertex count from the reference"; return R; }
+			for (const FTier& X : I.Tiers) if (X.P.size() != I.Reference.size()) { R.Error = "tier " + X.Name + " has a different vertex count from the reference"; return R; }
 			for (int M : I.Markers) if (M < 0 || M >= static_cast<int>(I.Reference.size())) { R.Error = "marker is not a vertex of the mesh"; return R; }
 			if (!Prepare()) { R.Error = "none of the tiers moves the surface"; return R; }
 			for (size_t k = 0; k < Tiers.size(); ++k)
 			{
-				FTierResult T; T.Name = I.Tiers[k].Name;
-				for (const FSide& S : Sides) T.Regions.push_back(Measure(Tiers[k], S));
-				for (const FRegion& G : T.Regions) Describe(T, G, R.Notes);
-				R.Tiers.push_back(std::move(T));
+				FTierResult X; X.Name = I.Tiers[k].Name;
+				for (const FSide& S : Sides) X.Regions.push_back(Measure(Tiers[k], S));
+				for (FRegion& G : X.Regions) { const size_t First = X.Sentences.size(); Describe(X, G, R.Notes); G.SentenceCount = X.Sentences.size() - First; }
+				R.Tiers.push_back(std::move(X));
 			}
 			Grow(R);
 			R.bValid = true;
@@ -442,7 +446,9 @@ namespace ShapeDescription
 				const Detail::FGrid RG(B0, Near, 1.5);
 				for (int v : Near) { if (!Mine(v) || H[v] <= 0.05) continue; double R = 3.0, B = 1e18; int J = -1; while (J < 0 && R < 60) { RG.Near(P[v], R, [&](int j, double d2) { if (d2 < B) { B = d2; J = j; } }); R *= 2; } const double e = J < 0 ? 0.0 : B > 1.0 ? std::sqrt(B) : std::max(0.0, Dot(P[v] - B0[J], B0N[J])); if (e > Peak) { Peak = e; Far = v; } }
 			}
-			G.DepthCm = Peak; if (Far < 0) return G;
+			for (int v : Near) if (Mine(v)) { G.MoveCm = std::max(G.MoveCm, Length(Tier[v] - Ref[v])); G.SinkCm = std::max(G.SinkCm, -Dot(Tier[v] - Ref[v], RefN[v])); }
+			G.DepthCm = Peak;
+			if (Far < 0) { EdgeOutline(Tier, S, G); return G; }
 			const double Edge = std::max(0.05, 0.03 * Peak);
 
 			// facing direction and centre
@@ -492,7 +498,7 @@ namespace ShapeDescription
 				for (double k : {-0.6, -0.3, 0.0, 0.3, 0.6}) { FSection O = Outline(P, PN, H, S, false, k * (k < 0 ? G.InnerCm : G.OuterCm), C, Out, Edge); if (O.LengthCm > 0) G.Sections.push_back(O); }
 				Fold(P, PN, H, S, C, Out, G);
 			}
-			EdgeOutline(Tier, S, G, C);
+			EdgeOutline(Tier, S, G);
 			Ledges(H, S, G, Peak);
 			FindDepartures(P, PN, A, H, S, C, Out, Up, Edge, G);
 			return G;
@@ -515,7 +521,7 @@ namespace ShapeDescription
 		}
 
 		/** Does the morph leave a line where it stops? After morph_outline in PhysicsDirector's BuildNaturalShape.py. */
-		void EdgeOutline(const FPositions& Tier, const FSide& S, FRegion& G, const FVec3&) const
+		void EdgeOutline(const FPositions& Tier, const FSide& S, FRegion& G) const
 		{
 			FVec3 M; double W = 0; for (int v : Near) if ((S.bMiddle || Ref[v].X * S.Sign > 0) && Length(Tier[v] - Ref[v]) > I.MovedCm) { M = M + Ref[v]; ++W; }
 			if (W < 1) return;
@@ -586,7 +592,13 @@ namespace ShapeDescription
 		{
 			const FLimits& L = I.Limits; auto& S = Tr.Sentences; const char* Ce = G.bHasMarker ? "marker" : "top";
 			const auto Note = [&](const char* Code, const std::string& Text) { Notes.push_back({Code, Tr.Name, G.Side, Text}); };
-			if (G.DepthCm < 0.05) { S.push_back(G.Side + ": no visible change from the reference."); return; }
+			if (G.DepthCm < 0.05)
+			{
+				if (G.MoveCm < 0.05) { S.push_back(G.Side + ": no visible change from the reference."); return; }
+				S.push_back(Detail::Fmt("%s: nothing stands out from the reference. Points move by up to %.1f cm, sinking by up to %.1f cm. Where the change stops, the skin tilts by up to %.0f deg.", G.Side.c_str(), G.MoveCm, G.SinkCm, G.EdgeSlopeDeg));
+				if (G.EdgeSlopeDeg > L.EdgeSlopeDeg) Note("SHAPE_EDGE_OUTLINE", Detail::Fmt("expect a visible outline where the change stops: the skin tilts %.0f deg, %s", G.EdgeSlopeDeg, G.EdgeWhere.c_str()));
+				return;
+			}
 			S.push_back(Detail::Fmt("%s: %.0f mL, standing %.1f cm off the reference at most. From the %s it reaches %.1f cm inward, %.1f outward, %.1f up and %.1f down. It faces %.0f deg outward and %.0f deg %s.", G.Side.c_str(), G.VolumeMl, G.DepthCm, Ce, G.InnerCm, G.OuterCm, G.UpperCm, G.LowerCm, G.FacingOutDeg, std::fabs(G.FacingUpDeg), G.FacingUpDeg >= 0 ? "up" : "down"));
 			S.push_back(Detail::Fmt("%.0f%% of the volume lies outward of the %s and %.0f%% above it.", 100 * G.OuterShare, Ce, 100 * G.UpperShare));
 			if (G.bHasMarker) S.push_back("Compared with the marker, the highest point is " + Offset(G.TopOutCm, G.TopUpCm) + ", the middle of the front half is " + Offset(G.MassOutCm, G.MassUpCm) + ", and the point furthest from the reference is " + Offset(G.FarOutCm, G.FarUpCm) + Detail::Fmt(". The marker itself faces %.0f deg outward and %.0f deg %s.", G.MarkerOutDeg, std::fabs(G.MarkerUpDeg), G.MarkerUpDeg >= 0 ? "up" : "down"));
@@ -596,10 +608,11 @@ namespace ShapeDescription
 			for (const FSection& O : G.Sections) S.push_back(Detail::Fmt("%s outline %+.1f cm: ", O.bLevel ? "Level" : "Upright", O.AtCm) + (O.Words.empty() ? "no clear bend" : O.Words) + ".");
 			for (const FDeparture& D : G.Departures) if (std::fabs(D.Mm) >= 1.5) S.push_back(Detail::Fmt("%s of %.1f mm, about %.1f cm wide, %s%s.", D.Mm > 0 ? "Bump" : "Dent", std::fabs(D.Mm), D.WideCm, D.Where.c_str(), D.bLowerEdge ? " (near the lower fold, where a sharp turn is normal)" : ""));
 
-			if (G.EdgeSlopeDeg > L.EdgeSlopeDeg) Note("SHAPE_EDGE_OUTLINE", Detail::Fmt("expect a visible outline where the morph stops: the skin tilts %.0f deg, %s", G.EdgeSlopeDeg, G.EdgeWhere.c_str()));
+			if (G.EdgeSlopeDeg > L.EdgeSlopeDeg && G.EdgeSlopeDeg > L.EdgeSlopePerCm * G.DepthCm) Note("SHAPE_EDGE_OUTLINE", Detail::Fmt("expect a visible outline where the morph stops: the skin tilts %.0f deg, %s", G.EdgeSlopeDeg, G.EdgeWhere.c_str()));
 			if (G.LedgeShare > L.LedgeShare) Note("SHAPE_INNER_LEDGE", Detail::Fmt("expect it to look set on top of a thin layer: a raised shelf shows in %.0f%% of directions, clearest %s", 100 * G.LedgeShare, G.LedgeWhere.c_str()));
-			if (G.bHasMarker && std::hypot(G.TopOutCm, G.TopUpCm) > L.MarkerOffCm) Note("SHAPE_MARKER_OFF_TOP", "expect the marker to look out of place: the highest point is " + Offset(G.TopOutCm, G.TopUpCm) + " of it");
-			if (G.bHasMarker && std::hypot(G.MassOutCm, G.MassUpCm) > L.MassOffCm) Note("SHAPE_MASS_OFF_MARKER", "expect the marker to look off-centre on the form: the middle of the front half is " + Offset(G.MassOutCm, G.MassUpCm));
+			const double HalfWide = std::max(1.0, 0.5 * (G.InnerCm + G.OuterCm));
+			if (G.bHasMarker && std::hypot(G.TopOutCm, G.TopUpCm) > L.MarkerOff * HalfWide) Note("SHAPE_MARKER_OFF_TOP", "expect the marker to look out of place: the highest point is " + Offset(G.TopOutCm, G.TopUpCm) + " of it");
+			if (G.bHasMarker && std::hypot(G.MassOutCm, G.MassUpCm) > L.MassOff * HalfWide) Note("SHAPE_MASS_OFF_MARKER", "expect the marker to look off-centre on the form: the middle of the front half is " + Offset(G.MassOutCm, G.MassUpCm));
 			const FSection *Sc = nullptr, *Rd = nullptr, *Ho = nullptr; int Many = 0;
 			for (const FSection& O : G.Sections)
 			{
@@ -625,5 +638,22 @@ namespace ShapeDescription
 	};
 
 	inline FResult DescribeShape(const FInput& In) { return FDescriber(In).Run(); }
+
+	/** What changed since an earlier version measured the same way: tiers are matched by name, regions by side. */
+	inline std::vector<std::string> CompareShapes(const FResult& Now, const FResult& Before)
+	{
+		std::vector<std::string> Out;
+		for (const FTierResult& A : Now.Tiers) for (const FTierResult& B : Before.Tiers) if (A.Name == B.Name) for (const FRegion& a : A.Regions) for (const FRegion& b : B.Regions) if (a.Side == b.Side)
+		{
+			std::string S; const auto Add = [&](const char* What, double X, double Y, double Least, const char* Unit) { if (std::fabs(X - Y) >= Least) S += Detail::Fmt("%s%s %.1f to %.1f%s", S.empty() ? "" : ", ", What, Y, X, Unit); };
+			Add("volume", a.VolumeMl, b.VolumeMl, std::max(3.0, 0.02 * b.VolumeMl), " mL"); Add("depth", a.DepthCm, b.DepthCm, 0.2, " cm"); Add("inward reach", a.InnerCm, b.InnerCm, 0.4, " cm"); Add("outward reach", a.OuterCm, b.OuterCm, 0.4, " cm");
+			Add("upward reach", a.UpperCm, b.UpperCm, 0.4, " cm"); Add("downward reach", a.LowerCm, b.LowerCm, 0.4, " cm"); Add("height of the centre", a.CentreUpCm, b.CentreUpCm, 0.3, " cm"); Add("distance from the midline", a.CentreOutCm, b.CentreOutCm, 0.3, " cm");
+			Add("share outward of the centre", 100 * a.OuterShare, 100 * b.OuterShare, 3, "%"); Add("share above the centre", 100 * a.UpperShare, 100 * b.UpperShare, 3, "%"); Add("middle of the front half outward", a.MassOutCm, b.MassOutCm, 0.2, " cm"); Add("tilt where the morph stops", a.EdgeSlopeDeg, b.EdgeSlopeDeg, 4, " deg");
+			const auto Has = [&](const FResult& R, const std::string& Code) { for (const FNote& N : R.Notes) if (N.Code == Code && N.Tier == A.Name && N.Side == a.Side) return true; return false; };
+			std::string New, Gone; for (const FNote& N : Now.Notes) if (N.Tier == A.Name && N.Side == a.Side && !Has(Before, N.Code)) New += " " + N.Code; for (const FNote& N : Before.Notes) if (N.Tier == A.Name && N.Side == a.Side && !Has(Now, N.Code)) Gone += " " + N.Code;
+			Out.push_back(A.Name + ", " + a.Side + ": " + (S.empty() ? "no measurable change" : S) + "." + (New.empty() ? "" : " New notes:" + New + ".") + (Gone.empty() ? "" : " Notes that went away:" + Gone + "."));
+		}
+		return Out;
+	}
 }
 }
