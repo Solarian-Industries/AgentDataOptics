@@ -230,6 +230,12 @@ bool FAgentDataOpticsWave11OpticsTest::RunTest(const FString& Parameters)
 		ADO_NS::EvaluateOffFrustumCost(Cfg, R);
 		TestEqual(TEXT("3c Bucket"), R.OffFrustumCostBucket, FString(TEXT("ClothSim")));
 
+		TestFalse(TEXT("3c2 Steady cost is trusted"), ADO_NS::IsOffFrustumMeasurementUnsteady(6.4f, 1.5f, 1.6f, 3.0f));
+		TestFalse(TEXT("3c2 Small drift that cannot change the verdict is trusted"), ADO_NS::IsOffFrustumMeasurementUnsteady(1.6f, 1.5f, 3.5f, 3.0f));
+		TestFalse(TEXT("3c2 A borderline cost with ordinary noise is trusted"), ADO_NS::IsOffFrustumMeasurementUnsteady(4.55f, 1.5f, 1.6f, 3.0f));
+		TestTrue(TEXT("3c2 Hidden runs that disagree on the verdict are not trusted"), ADO_NS::IsOffFrustumMeasurementUnsteady(6.4f, 1.5f, 16.9f, 3.0f));
+		TestTrue(TEXT("3c2 Equipped much faster than both hidden runs is not trusted"), ADO_NS::IsOffFrustumMeasurementUnsteady(6.4f, 15.0f, 16.9f, 3.0f));
+
 		UAgentDataOpticsSubsystem* Sub = GEditor ? GEditor->GetEditorSubsystem<UAgentDataOpticsSubsystem>() : nullptr;
 		TestNotNull(TEXT("UAgentDataOpticsSubsystem available"), Sub);
 		if (!Sub) return false;

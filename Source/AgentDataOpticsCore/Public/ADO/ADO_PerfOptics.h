@@ -386,6 +386,12 @@ namespace ADO_NS
 		FComponentPerfDeltaReport& InOutReport);
 
 	/**
+	 * True when the two hidden runs disagree by over 1 ms about whether the cost breaches LimitMs, or equipped reads faster than both by
+	 * more than LimitMs. Either means the machine's speed changed during the measurement.
+	 */
+	ADO_API bool IsOffFrustumMeasurementUnsteady(float EquippedMs, float HiddenBeforeMs, float HiddenAfterMs, float LimitMs);
+
+	/**
 	 * Deterministic helper: from the measured off-frustum deltas, sets OffFrustumCostBucket and returns true when the
 	 * out-of-view cost breaches MaxAllowedOffFrustumAddedMs.
 	 */

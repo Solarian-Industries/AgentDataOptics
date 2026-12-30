@@ -4763,6 +4763,15 @@ namespace ADO_NS
 		}
 	}
 
+	bool IsOffFrustumMeasurementUnsteady(float EquippedMs, float HiddenBeforeMs, float HiddenAfterMs, float LimitMs)
+	{
+		const float Limit = (LimitMs > 0.0f) ? LimitMs : 3.0f;
+		const float AddedLow = EquippedMs - FMath::Max(HiddenBeforeMs, HiddenAfterMs);
+		const float AddedHigh = EquippedMs - FMath::Min(HiddenBeforeMs, HiddenAfterMs);
+		// Under 1 ms of disagreement is ordinary noise around a borderline cost.
+		return (AddedLow <= Limit && AddedHigh > Limit && AddedHigh - AddedLow > 1.0f) || AddedHigh < -Limit;
+	}
+
 	bool EvaluateOffFrustumCost(const FComponentPerfDeltaConfig& Config, FComponentPerfDeltaReport& InOutReport)
 	{
 		if (!InOutReport.bOffFrustumProbeValid)
@@ -5529,78 +5538,98 @@ namespace ADO_NS
 			float EqFrameMs = 0.0f;
 			float EqGpuMs = 0.0f;
 			float EqGtMs = 0.0f;
-			bool bProbeOk = bTurned;
-			if (bProbeOk)
+			// A GPU changing clock speed mid-run can hide a real cost, so retry once and then report no result rather than a pass.
+			for (int32 Attempt = 0; Attempt < 2 && !Report.bOffFrustumProbeValid; ++Attempt)
 			{
-				SetEquipped(false);
-				bProbeOk = RunSubBatch(AwayHiddenWarm, AwaySamp, HidAFrameMs, HidAGpuMs, HidAGtMs);
-				SetEquipped(true);
-				bProbeOk = bProbeOk && RunSubBatch(AwayWarm, AwaySamp, EqFrameMs, EqGpuMs, EqGtMs);
-			}
-			if (!bTurned)
-			{
-				Report.OffFrustumNote = TEXT("No camera could be turned away from the target.");
-			}
-			else if (!bProbeOk)
-			{
-				Report.OffFrustumNote = TEXT("World or target became invalid during the off-frustum measurement.");
-			}
-			else
-			{
-				// Trust the camera that actually rendered, since a game may override the view target every frame.
-				FVector SeenLoc = AwayLoc;
-				FRotator SeenRot = AwayRot;
-				if (APlayerController* PC = WeakPC.Get(); IsValid(PC)) PC->GetPlayerViewPoint(SeenLoc, SeenRot);
-				if (IsBoundsInsideFrustum(BuildCameraFrustum(SeenLoc, SeenRot, Ctx.FovDeg, Aspect), WeakTarget->Bounds))
+				bool bProbeOk = bTurned;
+				if (bProbeOk)
 				{
-					bProbeOk = false;
-					Report.OffFrustumNote = TEXT("The target stayed in view, so the game overrides the camera or the target moved.");
+					SetEquipped(false);
+					bProbeOk = RunSubBatch(AwayHiddenWarm, AwaySamp, HidAFrameMs, HidAGpuMs, HidAGtMs);
+					SetEquipped(true);
+					bProbeOk = bProbeOk && RunSubBatch(AwayWarm, AwaySamp, EqFrameMs, EqGpuMs, EqGtMs);
 				}
-			}
-
-			if (bProbeOk)
-			{
-				if (Config.bIsolateDeformerAndClothSubBuckets && Report.bHasActiveClothSim)
+				if (!bTurned)
 				{
-					SetClothSuspended(true);
-					FlushTargetState();
-					if (RunSubBatch(SubWarm, SubSamp, SubFrameMs, SubGpuMs, SubGtMs))
-					{
-						Report.OffFrustumClothSimDeltaGameThreadMs = EqGtMs - SubGtMs;
-						Report.OffFrustumClothSimDeltaGpuMs = EqGpuMs - SubGpuMs;
-					}
-					SetClothSuspended(false);
+					Report.OffFrustumNote = TEXT("No camera could be turned away from the target.");
 				}
-				if (bTestRayTracing)
+				else if (!bProbeOk)
 				{
-					SetRayTraced(false);
-					if (RunSubBatch(SubWarm, SubSamp, SubFrameMs, SubGpuMs, SubGtMs)) Report.OffFrustumRayTracingDeltaGpuMs = EqGpuMs - SubGpuMs;
-					SetRayTraced(true);
-				}
-				if (bTestShadow)
-				{
-					SetShadowed(false);
-					if (RunSubBatch(SubWarm, SubSamp, SubFrameMs, SubGpuMs, SubGtMs)) Report.OffFrustumShadowDeltaGpuMs = EqGpuMs - SubGpuMs;
-					SetShadowed(true);
-				}
-				SetEquipped(false);
-				if (RunSubBatch(AwayHiddenWarm, AwaySamp, SubFrameMs, SubGpuMs, SubGtMs))
-				{
-					// Count only the cost that shows against both hidden runs.
-					SubFrameMs = FMath::Max(SubFrameMs, HidAFrameMs);
-					SubGpuMs = FMath::Max(SubGpuMs, HidAGpuMs);
-					SubGtMs = FMath::Max(SubGtMs, HidAGtMs);
-					Report.bOffFrustumProbeValid = true;
-					Report.OffFrustumEquippedMedianFrameMs = EqFrameMs;
-					Report.OffFrustumHiddenMedianFrameMs = SubFrameMs;
-					Report.OffFrustumAddedFrameMs = EqFrameMs - SubFrameMs;
-					Report.OffFrustumAddedGpuMs = EqGpuMs - SubGpuMs;
-					Report.OffFrustumAddedGameThreadMs = EqGtMs - SubGtMs;
+					Report.OffFrustumNote = TEXT("World or target became invalid during the off-frustum measurement.");
 				}
 				else
 				{
-					Report.OffFrustumNote = TEXT("World or target became invalid during the off-frustum hidden measurement.");
+					// Trust the camera that actually rendered, since a game may override the view target every frame.
+					FVector SeenLoc = AwayLoc;
+					FRotator SeenRot = AwayRot;
+					if (APlayerController* PC = WeakPC.Get(); IsValid(PC)) PC->GetPlayerViewPoint(SeenLoc, SeenRot);
+					if (IsBoundsInsideFrustum(BuildCameraFrustum(SeenLoc, SeenRot, Ctx.FovDeg, Aspect), WeakTarget->Bounds))
+					{
+						bProbeOk = false;
+						Report.OffFrustumNote = TEXT("The target stayed in view, so the game overrides the camera or the target moved.");
+					}
 				}
+
+				if (bProbeOk)
+				{
+					if (Config.bIsolateDeformerAndClothSubBuckets && Report.bHasActiveClothSim)
+					{
+						SetClothSuspended(true);
+						FlushTargetState();
+						if (RunSubBatch(SubWarm, SubSamp, SubFrameMs, SubGpuMs, SubGtMs))
+						{
+							Report.OffFrustumClothSimDeltaGameThreadMs = EqGtMs - SubGtMs;
+							Report.OffFrustumClothSimDeltaGpuMs = EqGpuMs - SubGpuMs;
+						}
+						SetClothSuspended(false);
+					}
+					if (bTestRayTracing)
+					{
+						SetRayTraced(false);
+						if (RunSubBatch(SubWarm, SubSamp, SubFrameMs, SubGpuMs, SubGtMs)) Report.OffFrustumRayTracingDeltaGpuMs = EqGpuMs - SubGpuMs;
+						SetRayTraced(true);
+					}
+					if (bTestShadow)
+					{
+						SetShadowed(false);
+						if (RunSubBatch(SubWarm, SubSamp, SubFrameMs, SubGpuMs, SubGtMs)) Report.OffFrustumShadowDeltaGpuMs = EqGpuMs - SubGpuMs;
+						SetShadowed(true);
+					}
+					SetEquipped(false);
+					if (RunSubBatch(AwayHiddenWarm, AwaySamp, SubFrameMs, SubGpuMs, SubGtMs))
+					{
+						const float LimitMs = Config.MaxAllowedOffFrustumAddedMs;
+						if (IsOffFrustumMeasurementUnsteady(EqFrameMs, HidAFrameMs, SubFrameMs, LimitMs) ||
+							IsOffFrustumMeasurementUnsteady(EqGpuMs, HidAGpuMs, SubGpuMs, LimitMs) ||
+							IsOffFrustumMeasurementUnsteady(EqGtMs, HidAGtMs, SubGtMs, LimitMs))
+						{
+							Report.OffFrustumClothSimDeltaGameThreadMs = 0.0f;
+							Report.OffFrustumClothSimDeltaGpuMs = 0.0f;
+							Report.OffFrustumRayTracingDeltaGpuMs = 0.0f;
+							Report.OffFrustumShadowDeltaGpuMs = 0.0f;
+							Report.OffFrustumNote = FString::Printf(
+								TEXT("Timings were too unsteady to judge (hidden frame %.2f then %.2f ms, equipped %.2f ms). Run it again under steady load."),
+								HidAFrameMs, SubFrameMs, EqFrameMs);
+							continue;
+						}
+						Report.OffFrustumNote.Reset();
+						// Count only the cost that shows against both hidden runs.
+						SubFrameMs = FMath::Max(SubFrameMs, HidAFrameMs);
+						SubGpuMs = FMath::Max(SubGpuMs, HidAGpuMs);
+						SubGtMs = FMath::Max(SubGtMs, HidAGtMs);
+						Report.bOffFrustumProbeValid = true;
+						Report.OffFrustumEquippedMedianFrameMs = EqFrameMs;
+						Report.OffFrustumHiddenMedianFrameMs = SubFrameMs;
+						Report.OffFrustumAddedFrameMs = EqFrameMs - SubFrameMs;
+						Report.OffFrustumAddedGpuMs = EqGpuMs - SubGpuMs;
+						Report.OffFrustumAddedGameThreadMs = EqGtMs - SubGtMs;
+					}
+					else
+					{
+						Report.OffFrustumNote = TEXT("World or target became invalid during the off-frustum hidden measurement.");
+					}
+				}
+				break;
 			}
 		}
 		else if (!Config.bMeasureOffFrustumCost)
