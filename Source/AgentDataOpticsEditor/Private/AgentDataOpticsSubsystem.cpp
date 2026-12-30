@@ -3367,6 +3367,7 @@ FADOPerfOpticsReport UAgentDataOpticsSubsystem::RunFramePerformanceDataOptics(
 	Out.HitchRatio = In.HitchRatio;
 	Out.MedianGameThreadMs = In.MedianGameThreadMs;
 	Out.MedianRenderThreadMs = In.MedianRenderThreadMs;
+	Out.MedianStepMs = In.MedianStepMs;
 	Out.MedianRhiThreadMs = In.MedianRhiThreadMs;
 	Out.MedianGpuMs = In.MedianGpuMs;
 	Out.PrimaryBottleneckThread = In.PrimaryBottleneckThread;
@@ -3524,6 +3525,7 @@ FADOComponentPerfDeltaReport UAgentDataOpticsSubsystem::RunComponentVisibilityPe
 	Out.VisibleMedianGpuMs = In.VisibleMedianGpuMs;
 	Out.VisibleMedianGameThreadMs = In.VisibleMedianGameThreadMs;
 	Out.VisibleMedianRenderThreadMs = In.VisibleMedianRenderThreadMs;
+	Out.VisibleMedianStepMs = In.VisibleMedianStepMs;
 	Out.VisibleDrawCalls = In.VisibleDrawCalls;
 	Out.VisiblePrimitives = In.VisiblePrimitives;
 	Out.HiddenMedianFrameMs = In.HiddenMedianFrameMs;
@@ -3557,6 +3559,7 @@ FADOComponentPerfDeltaReport UAgentDataOpticsSubsystem::RunComponentVisibilityPe
 	Out.bOffFrustumProbeValid = In.bOffFrustumProbeValid;
 	Out.OffFrustumNote = In.OffFrustumNote;
 	Out.OffFrustumEquippedMedianFrameMs = In.OffFrustumEquippedMedianFrameMs;
+	Out.OffFrustumEquippedMedianStepMs = In.OffFrustumEquippedMedianStepMs;
 	Out.OffFrustumHiddenMedianFrameMs = In.OffFrustumHiddenMedianFrameMs;
 	Out.OffFrustumAddedFrameMs = In.OffFrustumAddedFrameMs;
 	Out.OffFrustumAddedGpuMs = In.OffFrustumAddedGpuMs;

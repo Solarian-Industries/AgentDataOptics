@@ -3417,6 +3417,10 @@ struct AGENTDATAOPTICSEDITOR_API FADOPerfOpticsReport
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
 	float MedianRenderThreadMs = 0.0f;
 
+	/** World time (ms) advanced per measured frame. In PIE it follows the frame time, as in real play; 0 when nothing was stepped. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
+	float MedianStepMs = 0.0f;
+
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
 	float MedianRhiThreadMs = 0.0f;
 
@@ -6794,6 +6798,10 @@ struct AGENTDATAOPTICSEDITOR_API FADOComponentPerfDeltaReport
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
 	float VisibleMedianRenderThreadMs = 0.0f;
 
+	/** World time (ms) advanced per measured frame. In PIE it follows the frame time, as in real play; 0 when nothing was stepped. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
+	float VisibleMedianStepMs = 0.0f;
+
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
 	int32 VisibleDrawCalls = 0;
 
@@ -6898,6 +6906,10 @@ struct AGENTDATAOPTICSEDITOR_API FADOComponentPerfDeltaReport
 
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
 	float OffFrustumEquippedMedianFrameMs = 0.0f;
+
+	/** World time (ms) advanced per measured frame. In PIE it follows the frame time, as in real play; 0 when nothing was stepped. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
+	float OffFrustumEquippedMedianStepMs = 0.0f;
 
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
 	float OffFrustumHiddenMedianFrameMs = 0.0f;

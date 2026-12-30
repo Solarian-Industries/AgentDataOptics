@@ -107,6 +107,8 @@ namespace ADO_NS
 		float MedianFps = 0.0f;
 		float HitchRatio = 1.0f;
 
+		/** World time (ms) advanced per measured frame. In PIE it follows the frame time; 0 when the world was not stepped. */
+		float MedianStepMs = 0.0f;
 		float MedianGameThreadMs = 0.0f;
 		float MedianRenderThreadMs = 0.0f;
 		float MedianRhiThreadMs = 0.0f;
@@ -298,6 +300,8 @@ namespace ADO_NS
 		float VisibleMedianGpuMs = 0.0f;
 		float VisibleMedianGameThreadMs = 0.0f;
 		float VisibleMedianRenderThreadMs = 0.0f;
+		/** World time (ms) advanced per measured frame. In PIE it follows the frame time; 0 when nothing was stepped. */
+		float VisibleMedianStepMs = 0.0f;
 		int32 VisibleDrawCalls = 0;
 		int32 VisiblePrimitives = 0;
 
@@ -344,6 +348,7 @@ namespace ADO_NS
 		bool bOffFrustumProbeValid = false;
 		FString OffFrustumNote;
 		float OffFrustumEquippedMedianFrameMs = 0.0f;
+		float OffFrustumEquippedMedianStepMs = 0.0f;
 		float OffFrustumHiddenMedianFrameMs = 0.0f;
 		float OffFrustumAddedFrameMs = 0.0f;
 		float OffFrustumAddedGpuMs = 0.0f;
@@ -384,6 +389,12 @@ namespace ADO_NS
 		const TArray<FPerfGpuPassEntry>& VisiblePasses,
 		const TArray<FPerfGpuPassEntry>& HiddenPasses,
 		FComponentPerfDeltaReport& InOutReport);
+
+	/**
+	 * World step (s) for the next measured PIE frame: the longest of the last frame's thread and GPU times (ms), as in real play.
+	 * Clamped to 1/60 s (so a fixed warm-up covers a known world time) and 0.1 s (so a hitch cannot run away).
+	 */
+	ADO_API float ComputePlayStepSeconds(float GameThreadMs, float RenderThreadMs, float GpuMs);
 
 	/**
 	 * True when the two hidden runs disagree by over 1 ms about whether the cost breaches LimitMs, or equipped reads faster than both by

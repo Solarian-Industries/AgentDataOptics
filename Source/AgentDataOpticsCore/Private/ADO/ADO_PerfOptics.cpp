@@ -453,6 +453,8 @@ namespace ADO_NS
 			TWeakObjectPtr<UPrimitiveComponent> WeakStepTarget;
 			/** False while the target is out of view and its own settings say it would not tick there. */
 			bool bStepTargetNow = false;
+			/** Step for the next PIE frame: what the previous timed frame took, as in real play. ProfileGPU frames reuse the last one. */
+			mutable float NextStepSeconds = 1.0f / 60.0f;
 
 			FViewport* ResolveLiveViewport() const
 			{
@@ -1057,6 +1059,9 @@ namespace ADO_NS
 			TArray<float> GpuMs;
 			// FIFO queue of all EOP hardware GPU frame times observed across the batch so coincident completions are never dropped.
 			TArray<float> CollectedGpuMs;
+			/** World time (ms) advanced by each measured frame; 0 when the world was not stepped. */
+			TArray<float> StepMs;
+			float LatestGpuMs = 0.0f;
 			int32 LastDrawCalls = 0;
 			int32 LastPrimitives = 0;
 			bool bWorldInvalidated = false;
@@ -1137,16 +1142,20 @@ namespace ADO_NS
 					});
 			}
 
+			float StepSeconds = 0.0f;
 			if (Ctx.bIsPieWorld && !World->IsPaused())
 			{
-				// Step PIE with a deterministic 60 Hz delta so cloth/deformers/animation advance realistically.
-				World->Tick(LEVELTICK_All, 1.0f / 60.0f);
+				// Step PIE by what the last frame took, as real play does. Chaos Cloth runs more iterations on longer frames,
+				// so a fixed 60 Hz step under-reports the cost of anything that already pulls the game below 60 FPS.
+				StepSeconds = Ctx.NextStepSeconds;
+				World->Tick(LEVELTICK_All, StepSeconds);
 			}
 			else
 			{
 				if (!Ctx.bIsPieWorld && Ctx.bStepTargetNow)
 				{
-					StepComponentSimulation(Ctx.WeakStepTarget, 1.0f / 60.0f);
+					StepSeconds = 1.0f / 60.0f;
+					StepComponentSimulation(Ctx.WeakStepTarget, StepSeconds);
 					World = WeakWorld.Get();
 				}
 				if (IsValid(World))
@@ -1179,7 +1188,7 @@ namespace ADO_NS
 			TSharedPtr<std::atomic<double>, ESPMode::ThreadSafe> RtElapsedMs;
 			TSharedPtr<std::atomic<double>, ESPMode::ThreadSafe> RhiElapsedMs;
 			const bool bMeasureRhiThread = bHardwareRhi && bRecordTiming && IsRunningRHIInSeparateThread();
-			if (bHardwareRhi && bRecordTiming)
+			if (bHardwareRhi && OutBatch != nullptr)
 			{
 				RtElapsedMs = MakeShared<std::atomic<double>, ESPMode::ThreadSafe>(0.0);
 				if (bMeasureRhiThread)
@@ -1238,7 +1247,7 @@ namespace ADO_NS
 				FlushRenderingCommands();
 			}
 
-			if (bRecordTiming && OutBatch != nullptr)
+			if (OutBatch != nullptr)
 			{
 				// Always use freshly measured per-frame thread times (GRenderThreadTime / GRHIThreadTime are only
 				// updated inside FSlateRHIRenderer::DrawWindow_RenderThread, so reading them here would be stale!).
@@ -1257,8 +1266,14 @@ namespace ADO_NS
 					while (GpuHistoryState->PopFrameCycles(PoppedCycles) != FRHIGPUFrameTimeHistory::EResult::Empty)
 					{
 						const double Ms = FPlatformTime::ToMilliseconds64(PoppedCycles);
-						OutBatch->CollectedGpuMs.Add(static_cast<float>(FMath::Max(0.0, Ms)));
+						if (Ms > 0.0) OutBatch->LatestGpuMs = static_cast<float>(Ms);
+						if (bRecordTiming) OutBatch->CollectedGpuMs.Add(static_cast<float>(FMath::Max(0.0, Ms)));
 					}
+				}
+				Ctx.NextStepSeconds = ComputePlayStepSeconds(FinalGtMs, FinalRtMs, OutBatch->LatestGpuMs);
+				if (!bRecordTiming)
+				{
+					return;
 				}
 
 				const double WallEndSec = FPlatformTime::Seconds();
@@ -1269,6 +1284,7 @@ namespace ADO_NS
 					: FMath::Max(FinalGtMs, WallFrameMs);
 
 				OutBatch->FrameMs.Add(EffectiveFrameMs);
+				OutBatch->StepMs.Add(StepSeconds * 1000.0f);
 				OutBatch->GameThreadMs.Add(FinalGtMs);
 				OutBatch->RenderThreadMs.Add(FinalRtMs);
 				OutBatch->RhiThreadMs.Add(FinalRhiMs);
@@ -1296,6 +1312,7 @@ namespace ADO_NS
 			int32 SampleFrames)
 		{
 			FFrameTimingBatch Batch;
+			Ctx.NextStepSeconds = 1.0f / 60.0f;
 			FRHIGPUFrameTimeHistory::FState GpuHistoryState;
 			if (bHardwareRhi)
 			{
@@ -1305,7 +1322,9 @@ namespace ADO_NS
 				}
 			}
 
-			for (int32 i = 0; i < WarmupFrames; ++i)
+			// In PIE the step follows the frame time, so give it a few frames to settle before measuring.
+			const int32 SettleFrames = Ctx.bIsPieWorld ? FMath::Max(WarmupFrames, 8) : WarmupFrames;
+			for (int32 i = 0; i < SettleFrames; ++i)
 			{
 				AdvanceWorldFrame(WeakWorld, Ctx, HeadlessCaptureComp, bHardwareRhi, /*bRecordTiming=*/false, &Batch, &GpuHistoryState);
 				if (Batch.bWorldInvalidated)
@@ -2684,6 +2703,7 @@ namespace ADO_NS
 		Root->SetNumberField(TEXT("hitch_ratio"), Report.HitchRatio);
 
 		Root->SetNumberField(TEXT("median_game_thread_ms"), Report.MedianGameThreadMs);
+		Root->SetNumberField(TEXT("median_step_ms"), Report.MedianStepMs);
 		Root->SetNumberField(TEXT("median_render_thread_ms"), Report.MedianRenderThreadMs);
 		Root->SetNumberField(TEXT("median_rhi_thread_ms"), Report.MedianRhiThreadMs);
 		Root->SetNumberField(TEXT("median_gpu_ms"), Report.MedianGpuMs);
@@ -2883,6 +2903,7 @@ namespace ADO_NS
 		ReadFloat(TEXT("median_fps"), OutReport.MedianFps);
 		ReadFloat(TEXT("hitch_ratio"), OutReport.HitchRatio);
 		ReadFloat(TEXT("median_game_thread_ms"), OutReport.MedianGameThreadMs);
+		ReadFloat(TEXT("median_step_ms"), OutReport.MedianStepMs);
 		ReadFloat(TEXT("median_render_thread_ms"), OutReport.MedianRenderThreadMs);
 		ReadFloat(TEXT("median_rhi_thread_ms"), OutReport.MedianRhiThreadMs);
 		ReadFloat(TEXT("median_gpu_ms"), OutReport.MedianGpuMs);
@@ -3280,6 +3301,7 @@ namespace ADO_NS
 		Report.HitchRatio = (Report.MedianFrameMs > 0.05f) ? (Report.P99FrameMs / Report.MedianFrameMs) : 1.0f;
 
 		Report.MedianGameThreadMs = ComputePercentile(BaseBatch.GameThreadMs, 0.50f);
+		Report.MedianStepMs = ComputePercentile(BaseBatch.StepMs, 0.50f);
 		Report.MedianRenderThreadMs = ComputePercentile(BaseBatch.RenderThreadMs, 0.50f);
 		Report.MedianRhiThreadMs = ComputePercentile(BaseBatch.RhiThreadMs, 0.50f);
 		Report.MedianGpuMs = ComputePercentile(BaseBatch.GpuMs, 0.50f);
@@ -4720,7 +4742,9 @@ namespace ADO_NS
 			InOutReport.ClothSimOnlyDeltaGpuMs > FMath::Max(InOutReport.ClothSimOnlyDeltaGameThreadMs, 0.0f) * 2.0f;
 		const bool bSceneExtGpuDominates =
 			bIsClothOrDeformerTarget &&
-			InOutReport.AddedSceneExtensionOrSkinCacheGpuMs >= FMath::Max(1.0f, InOutReport.AddedGpuMs * 0.35f);
+			InOutReport.AddedSceneExtensionOrSkinCacheGpuMs >= FMath::Max(1.0f, InOutReport.AddedGpuMs * 0.35f) &&
+			// A few ms of GPU work must not hide a larger CPU simulation cost.
+			InOutReport.AddedSceneExtensionOrSkinCacheGpuMs >= InOutReport.ClothSimOnlyDeltaGameThreadMs;
 
 		if (InOutReport.AddedFrameMs < 0.5f && InOutReport.AddedGpuMs < 0.5f && InOutReport.AddedGameThreadMs < 0.5f)
 		{
@@ -4761,6 +4785,11 @@ namespace ADO_NS
 		{
 			InOutReport.PrimaryCostBucket = TEXT("ShaderOrGeometry");
 		}
+	}
+
+	float ComputePlayStepSeconds(float GameThreadMs, float RenderThreadMs, float GpuMs)
+	{
+		return FMath::Clamp(FMath::Max3(GameThreadMs, RenderThreadMs, GpuMs) * 0.001f, 1.0f / 60.0f, 0.1f);
 	}
 
 	bool IsOffFrustumMeasurementUnsteady(float EquippedMs, float HiddenBeforeMs, float HiddenAfterMs, float LimitMs)
@@ -4827,6 +4856,7 @@ namespace ADO_NS
 			Root->SetNumberField(TEXT("visible_median_fps"), Rep.VisibleMedianFps);
 			Root->SetNumberField(TEXT("visible_median_gpu_ms"), Rep.VisibleMedianGpuMs);
 			Root->SetNumberField(TEXT("visible_median_game_thread_ms"), Rep.VisibleMedianGameThreadMs);
+			Root->SetNumberField(TEXT("visible_median_step_ms"), Rep.VisibleMedianStepMs);
 			Root->SetNumberField(TEXT("visible_median_render_thread_ms"), Rep.VisibleMedianRenderThreadMs);
 			Root->SetNumberField(TEXT("visible_draw_calls"), Rep.VisibleDrawCalls);
 			Root->SetNumberField(TEXT("visible_primitives"), Rep.VisiblePrimitives);
@@ -4861,6 +4891,7 @@ namespace ADO_NS
 			Root->SetBoolField(TEXT("off_frustum_probe_valid"), Rep.bOffFrustumProbeValid);
 			Root->SetStringField(TEXT("off_frustum_note"), Rep.OffFrustumNote);
 			Root->SetNumberField(TEXT("off_frustum_equipped_median_frame_ms"), Rep.OffFrustumEquippedMedianFrameMs);
+			Root->SetNumberField(TEXT("off_frustum_equipped_median_step_ms"), Rep.OffFrustumEquippedMedianStepMs);
 			Root->SetNumberField(TEXT("off_frustum_hidden_median_frame_ms"), Rep.OffFrustumHiddenMedianFrameMs);
 			Root->SetNumberField(TEXT("off_frustum_added_frame_ms"), Rep.OffFrustumAddedFrameMs);
 			Root->SetNumberField(TEXT("off_frustum_added_gpu_ms"), Rep.OffFrustumAddedGpuMs);
@@ -5228,6 +5259,7 @@ namespace ADO_NS
 		Report.VisibleMedianFps = (Report.VisibleMedianFrameMs > 1.0e-3f) ? (1000.0f / Report.VisibleMedianFrameMs) : 0.0f;
 		Report.VisibleMedianGpuMs = ComputePercentile(VisBatch.GpuMs, 0.50f);
 		Report.VisibleMedianGameThreadMs = ComputePercentile(VisBatch.GameThreadMs, 0.50f);
+		Report.VisibleMedianStepMs = ComputePercentile(VisBatch.StepMs, 0.50f);
 		Report.VisibleMedianRenderThreadMs = ComputePercentile(VisBatch.RenderThreadMs, 0.50f);
 		Report.VisibleDrawCalls = VisBatch.LastDrawCalls;
 		Report.VisiblePrimitives = VisBatch.LastPrimitives;
@@ -5371,6 +5403,7 @@ namespace ADO_NS
 			if (UWorld* W = WeakWorld.Get()) W->SendAllEndOfFrameUpdates();
 			if (bHardwareRhi) FlushRenderingCommands();
 		};
+		float LastSubStepMs = 0.0f;
 		auto RunSubBatch = [&](int32 Warm, int32 Samp, float& OutFrameMs, float& OutGpuMs, float& OutGtMs) -> bool
 		{
 			const FFrameTimingBatch B = RunTimingBatch(WeakWorld, Ctx, HeadlessCaptureComp.Get(), bHardwareRhi, Warm, Samp);
@@ -5378,6 +5411,7 @@ namespace ADO_NS
 			OutFrameMs = ComputePercentile(B.FrameMs, 0.50f);
 			OutGpuMs = ComputePercentile(B.GpuMs, 0.50f);
 			OutGtMs = ComputePercentile(B.GameThreadMs, 0.50f);
+			LastSubStepMs = ComputePercentile(B.StepMs, 0.50f);
 			return true;
 		};
 		auto SetRayTraced = [&](bool bOn)
@@ -5512,7 +5546,7 @@ namespace ADO_NS
 			}
 #endif
 			// UE treats a component as recently rendered for a full second of world time, so in PIE let more than a second
-			// (66 ticks at 60 Hz) pass or visibility-gated ticking would be misread as a leak.
+			// (66 ticks of at least 1/60 s) pass or visibility-gated ticking would be misread as a leak.
 			const int32 AwayWarm = Ctx.bIsPieWorld ? FMath::Max(WarmupFrames, 66) : FMath::Max(WarmupFrames, 8);
 			const int32 AwayHiddenWarm = FMath::Max(WarmupFrames, 8);
 			const int32 AwaySamp = FMath::Max(SampleFrames, 10);
@@ -5538,6 +5572,7 @@ namespace ADO_NS
 			float EqFrameMs = 0.0f;
 			float EqGpuMs = 0.0f;
 			float EqGtMs = 0.0f;
+			float EqStepMs = 0.0f;
 			// A GPU changing clock speed mid-run can hide a real cost, so retry once and then report no result rather than a pass.
 			for (int32 Attempt = 0; Attempt < 2 && !Report.bOffFrustumProbeValid; ++Attempt)
 			{
@@ -5548,6 +5583,7 @@ namespace ADO_NS
 					bProbeOk = RunSubBatch(AwayHiddenWarm, AwaySamp, HidAFrameMs, HidAGpuMs, HidAGtMs);
 					SetEquipped(true);
 					bProbeOk = bProbeOk && RunSubBatch(AwayWarm, AwaySamp, EqFrameMs, EqGpuMs, EqGtMs);
+					EqStepMs = LastSubStepMs;
 				}
 				if (!bTurned)
 				{
@@ -5619,6 +5655,7 @@ namespace ADO_NS
 						SubGtMs = FMath::Max(SubGtMs, HidAGtMs);
 						Report.bOffFrustumProbeValid = true;
 						Report.OffFrustumEquippedMedianFrameMs = EqFrameMs;
+						Report.OffFrustumEquippedMedianStepMs = EqStepMs;
 						Report.OffFrustumHiddenMedianFrameMs = SubFrameMs;
 						Report.OffFrustumAddedFrameMs = EqFrameMs - SubFrameMs;
 						Report.OffFrustumAddedGpuMs = EqGpuMs - SubGpuMs;
