@@ -73,10 +73,24 @@ int main(int Argc, char**)
 	const auto Check = [&](const char* Name, bool Ok) { std::printf("%s  %s\n", Ok ? "ok  " : "FAIL", Name); Bad += !Ok; };
 	const auto Same = [](double A, double B, double Tol) { return std::fabs(A - B) < Tol; };
 	const FResult Front = Panel(false, 4, 10, true), Upward = Panel(true, 4, 10, true), Sunk = Panel(false, -4, 10, true), Tiny = Panel(false, .5, 1.3, true);
+	const auto OneSided = [&]
+	{
+		FInput In; FTier Full{"Full", {}}; const int N = 60;
+		for (int z = 0; z <= N; ++z) for (int x = 0; x <= N; ++x)
+		{
+			const double X = (x - N / 2) * .5, Z = (z - N / 2) * .5; In.Reference.push_back(FVec3(X, 0, Z)); In.Normals.push_back(FVec3(0, 1, 0));
+			Full.P.push_back(FVec3(X, X < -.1 ? 0 : Dome(X - 5, Z, 9, 9, 4) * (1 - .8 * std::exp(-(Sq(X) + Sq(Z)) / 2)), Z));
+			if (x < N && z < N) { const int a = z * (N + 1) + x, b = a + 1, c = a + N + 1, d = c + 1; In.Tris.push_back({a, b, c}); In.Tris.push_back({b, d, c}); }
+		}
+		In.Tiers = {Full}; return DescribeShape(In);
+	};
+	const FResult Single = OneSided();
 	const auto One = [](const FResult& R) { return R.bValid && R.Tiers[0].Regions.size() == 1; };
 	Check("facing up reads like facing forward", One(Front) && One(Upward) && Front.Frame.empty() && !Upward.Frame.empty() && Upward.Notes.empty()
 		&& Same(Front.Tiers[0].Regions[0].OuterCm, Upward.Tiers[0].Regions[0].OuterCm, .01) && Same(Front.Tiers[0].Regions[0].UpperCm, Upward.Tiers[0].Regions[0].UpperCm, .01) && Upward.Tiers[0].Regions[0].OuterCm > 7);
 	Check("sinking is not growth", One(Sunk) && Sunk.Tiers[0].Regions[0].DepthCm == 0 && Same(Sunk.Tiers[0].Regions[0].SinkCm, 4, .1) && Same(Sunk.Tiers[0].Regions[0].VolumeMl, -Front.Tiers[0].Regions[0].VolumeMl, 5));
+	const auto Inner = [&] { for (const FDeparture& D : Single.Tiers[0].Regions[0].Departures) { if (bVerbose) std::printf("     %.2f mm at %.1f %.1f from %.1f\n", D.Mm, D.OutCm, D.UpCm, Single.Tiers[0].Regions[0].CentreOutCm); if (std::fabs(D.OutCm + Single.Tiers[0].Regions[0].CentreOutCm) < .6 && std::fabs(D.Mm) > 1.5) return true; } return false; };
+	Check("a form on one side keeps its dent at the midline", One(Single) && !Single.Tiers[0].Regions[0].Side.empty() && Single.Tiers[0].Regions[0].Side != "middle" && Inner());
 	Check("a few moved points are still described", One(Tiny) && Tiny.Tiers[0].Regions[0].DepthCm > .2);
 	// A slim triangle that overhangs all the way around, so its edge has no beginning or end, turned to several angles
 	const auto Triangle = [](double Turn)
