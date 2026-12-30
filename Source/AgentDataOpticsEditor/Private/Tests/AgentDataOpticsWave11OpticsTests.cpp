@@ -84,10 +84,10 @@ namespace ADOWave11TestInternal
 			auto Cloth = [&](double U, double V, bool bWobble)
 			{
 				const double M = (bWobble && (FMath::Square(U - 10.0) + V * V) < 16.0) ? 1.0 : 0.0;
-				return Skin(U, V) + FVector(
-					C.TangentialAmpMm / 20.0 * Wave * M + C.DriftMmPerSec / 10.0 * T,
-					0.0,
-					0.5 + C.NormalAmpMm / 20.0 * Wave * M + C.BuzzMm / 20.0 * ((f & 1) ? 1.0 : -1.0));
+				// Slide along the curved skin, so sliding does not also move the cloth toward or away from it.
+				const double Slide = C.TangentialAmpMm / 20.0 * Wave * M + C.DriftMmPerSec / 10.0 * T;
+				return Skin(U + Slide, V) + FVector(
+					0.0, 0.0, 0.5 + C.NormalAmpMm / 20.0 * Wave * M + C.BuzzMm / 20.0 * ((f & 1) ? 1.0 : -1.0));
 			};
 			const ADO_NS::FActualGpuMeshReadbackData BodyFrame = BuildSheet(20, 20.0, Skin);
 			Body.Add(BodyFrame.WorldPositions);
@@ -137,7 +137,8 @@ bool FAgentDataOpticsWave11OpticsTest::RunTest(const FString& Parameters)
 		FWobbleCase Slide;
 		Slide.TangentialAmpMm = 8.0;
 		const ADO_NS::FClothLowFreqWobbleStats S = RunWobble(Slide);
-		TestTrue(TEXT("1d Sliding patch flags the tangential code only"), S.FailureCodes.Contains(TangentialCode) && !S.FailureCodes.Contains(NormalCode));
+		TestTrue(FString::Printf(TEXT("1d Sliding patch flags the tangential code only (normal=%.2f tangential=%.2f)"), S.WorstNormalWobbleMm, S.WorstTangentialWobbleMm),
+			S.FailureCodes.Contains(TangentialCode) && !S.FailureCodes.Contains(NormalCode));
 
 		FWobbleCase Buzz;
 		Buzz.BuzzMm = 2.0;
