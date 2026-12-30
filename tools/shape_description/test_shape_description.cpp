@@ -29,6 +29,8 @@ int main(int Argc, char**)
 		{"dent above", [](double U, double Z) { return Dome(U, Z, 8.5, 8.5, 4) - .8 * std::exp(-(Sq(U) + Sq(Z - 4.5)) / 1.6); }, {"SHAPE_LOCAL_BUMP"}, {"SHAPE_EDGE_OUTLINE"}},
 		// on the curved wall the outer side turns out of sight, so a viewer in front sees an edge there: two straight lines meeting at a corner
 		{"two straight edges", [](double U, double Z) { const double A = 40 * 3.14159265358979 / 180, Q = std::max(std::fabs(Z) * std::sin(A) + U * std::cos(A), std::hypot(U, Z) / 1.25) / 7.5; return Q < 1 ? 6 * Sq(1 - Q * Q) * (1 + Q * Q) : 0; }, {"SHAPE_STRAIGHT_EDGE"}, {}},
+		// the same, short on the inner side and with a thin layer reaching far outward behind that edge, so the middle of its reach lies outside the edge
+		{"straight edges, long tail", [](double U, double Z) { if (U < 0) U *= 2.5; if (Z > 0) Z *= 1.3; const double A = 40 * 3.14159265358979 / 180, Q = std::max(std::fabs(Z) * std::sin(A) + U * std::cos(A), std::hypot(U, Z) / 1.25) / 7.5; return (Q < 1 ? 6 * Sq(1 - Q * Q) * (1 + Q * Q) : 0) + Dome(U - 7, Z, 7.5, 6, 1); }, {"SHAPE_STRAIGHT_EDGE"}, {}},
 	};
 	for (const FCase& C : Cases)
 	{

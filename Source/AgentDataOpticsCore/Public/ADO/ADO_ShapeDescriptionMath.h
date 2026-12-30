@@ -654,9 +654,9 @@ namespace ShapeDescription
 		/** How much of the edge seen from the front is two straight stretches, and how far it turns between them. Points are (outward, up) from the centre. */
 		void SeenEdge(const std::vector<std::pair<double, double>>& Points, FRegion& G) const
 		{
-			// in order around the form, starting after the widest gap
-			const double Co = (G.OuterCm - G.InnerCm) / 2, Cu = (G.UpperCm - G.LowerCm) / 2; std::vector<std::array<double, 3>> Q;
-			for (const auto& X : Points) Q.push_back({std::atan2(X.second - Cu, X.first - Co), X.first, X.second});
+			// in order around the centre, starting after the widest gap. Not around the middle of the reach: a form can run on far behind the edge, which puts that middle on or outside it
+			std::vector<std::array<double, 3>> Q;
+			for (const auto& X : Points) Q.push_back({std::atan2(X.second, X.first), X.first, X.second});
 			if (Q.size() < 8) return;
 			std::sort(Q.begin(), Q.end()); size_t First = 0; double Widest = Q[0][0] + 2 * 3.14159265358979 - Q.back()[0];
 			for (size_t i = 1; i < Q.size(); ++i) if (Q[i][0] - Q[i - 1][0] > Widest) { Widest = Q[i][0] - Q[i - 1][0]; First = i; }
@@ -673,6 +673,8 @@ namespace ShapeDescription
 				if (RunLength > Length) { Length = RunLength; E = Run; }
 			}
 			const int n = static_cast<int>(E.size()); G.SeenEdgeCm = Length; if (n < 8) return;
+			// the cuts place each point to about a millimetre; even that out over a neighbour to either side
+			const std::vector<std::array<double, 3>> Raw = E; for (int i = 1; i + 1 < n; ++i) for (int k : {1, 2}) E[i][k] = 0.25 * Raw[i - 1][k] + 0.5 * Raw[i][k] + 0.25 * Raw[i + 1][k];
 			// longest straight stretch that ends by i, and that starts at i or later
 			struct FRun { double L = 0; int A = 0, B = 0; }; std::vector<FRun> Before(static_cast<size_t>(n)), After(static_cast<size_t>(n));
 			for (int i = 0; i < n; ++i) for (int j = i + 3; j < n; ++j)
