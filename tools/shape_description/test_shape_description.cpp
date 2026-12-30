@@ -7,7 +7,7 @@
 #include <set>
 using namespace ADO_NS::ShapeDescription;
 
-struct FCase { const char* Name; std::function<double(double, double)> H; std::set<std::string> Want, Never; };
+struct FCase { const char* Name; std::function<double(double, double)> H; std::set<std::string> Want, Never; double Spacing = 0.5; };
 
 // A curved wall, 40 cm wide and 36 cm high; U runs along the curve from the midline, Z up. Domes are planted at U = +-10, Z = 0.
 static FVec3 Wall(double U, double Z) { const double R = 16; return {R * std::sin(U / R), R * std::cos(U / R), Z}; }
@@ -16,7 +16,7 @@ static double Dome(double U, double Z, double A, double B, double D) { const dou
 
 int main(int Argc, char**)
 {
-	const bool bVerbose = Argc > 1; const double S = 0.5; const int NU = 100, NZ = 72; int Bad = 0;
+	const bool bVerbose = Argc > 1; int Bad = 0;
 	const std::set<std::string> All = {"SHAPE_EDGE_OUTLINE", "SHAPE_INNER_LEDGE", "SHAPE_MARKER_OFF_TOP", "SHAPE_MASS_OFF_MARKER", "SHAPE_SECOND_CORNER", "SHAPE_RIDGE", "SHAPE_HOLLOW", "SHAPE_LOCAL_BUMP", "SHAPE_STRAIGHT_EDGE"};
 	const auto Clean = [](double D) { return [D](double U, double Z) { return Dome(U, Z, 9.5, 9.5, D); }; };
 	std::vector<FCase> Cases = {
@@ -31,22 +31,27 @@ int main(int Argc, char**)
 		{"two straight edges", [](double U, double Z) { const double A = 40 * 3.14159265358979 / 180, Q = std::max(std::fabs(Z) * std::sin(A) + U * std::cos(A), std::hypot(U, Z) / 1.25) / 7.5; return Q < 1 ? 6 * Sq(1 - Q * Q) * (1 + Q * Q) : 0; }, {"SHAPE_STRAIGHT_EDGE"}, {}},
 		// the same, short on the inner side and with a thin layer reaching far outward behind that edge, so the middle of its reach lies outside the edge
 		{"straight edges, long tail", [](double U, double Z) { if (U < 0) U *= 2.5; if (Z > 0) Z *= 1.3; const double A = 40 * 3.14159265358979 / 180, Q = std::max(std::fabs(Z) * std::sin(A) + U * std::cos(A), std::hypot(U, Z) / 1.25) / 7.5; return (Q < 1 ? 6 * Sq(1 - Q * Q) * (1 + Q * Q) : 0) + Dome(U - 7, Z, 7.5, 6, 1); }, {"SHAPE_STRAIGHT_EDGE"}, {}},
+		{"sides that meet in a groove", [](double U, double Z) { return Dome(U, Z, 14, 9.5, 6); }, {}, {"SHAPE_LOCAL_BUMP"}},
+		{"a wide groove, finer mesh", [](double U, double Z) { return Dome(U, Z, 14, 9.5, 6) * (1 - .7 * std::exp(-Sq(U + 10) / .8)); }, {}, {"SHAPE_LOCAL_BUMP"}, 0.25},
 	};
 	for (const FCase& C : Cases)
 	{
+		const double S = C.Spacing; const int NU = static_cast<int>(50 / S), NZ = static_cast<int>(36 / S);
 		FInput In; FTier Half{"Half", {}}, Full{"Full", {}};
 		for (int z = 0; z <= NZ; ++z) for (int u = 0; u <= NU; ++u)
 		{
-			const double U = (u - NU / 2) * S, Z = (z - NZ / 2) * S; const FVec3 P = Wall(U, Z), N = Unit(FVec3(P.X, P.Y, 0)); const double H = C.H(std::fabs(U) - 10, Z);
+			const double U = (u - NU / 2) * S, Z = (z - NZ / 2) * S; FVec3 P = Wall(U, Z); const FVec3 N = Unit(FVec3(P.X, P.Y, 0)); if (u == NU / 2) P.X -= .01; // real meshes keep their midline only roughly at zero
+			 const double H = C.H(std::fabs(U) - 10, Z);
 			// the marker's own relief: a small nub on a slightly raised disc
 			const double R = std::hypot(std::fabs(U) - 10, Z), M = .6 * std::exp(-R * R / .3) + .15 * Detail::Smooth01((1.7 - R) / .5);
 			In.Reference.push_back(P + N * M); Half.P.push_back(P + N * (M + .5 * H)); Full.P.push_back(P + N * (M + H));
 			if (Z == 0 && std::fabs(std::fabs(U) - 10) < 1e-9) In.Markers.push_back(static_cast<int>(In.Reference.size()) - 1);
-			if (u < NU && z < NZ) { const int a = z * (NU + 1) + u, b = a + 1, c = a + NU + 1, d = c + 1; In.Tris.push_back({a, b, c}); In.Tris.push_back({b, d, c}); }
+			if (u < NU && z < NZ) { const int a = z * (NU + 1) + u, b = a + 1, c = a + NU + 1, d = c + 1; if (u < NU / 2) { In.Tris.push_back({a, b, c}); In.Tris.push_back({b, d, c}); } else { In.Tris.push_back({a, b, d}); In.Tris.push_back({a, d, c}); } } // the same pattern on both sides
 		}
-		In.Tiers = {Half, Full}; const FResult R = DescribeShape(In); std::set<std::string> Got; for (const FNote& N : R.Notes) if (N.Tier == "Full") Got.insert(N.Code);
-		bool Ok = R.bValid && R.Tiers[1].Regions.size() == 2; for (const auto& W : C.Want) Ok &= Got.count(W) > 0; for (const auto& W : C.Never) Ok &= Got.count(W) == 0;
-		double V = 0; for (int z = -400; z < 400; ++z) for (int u = -400; u < 400; ++u) { const double H = C.H(u * .025, z * .025); V += (H + H * H / 32) * .025 * .025; } // cylinder: a layer of height H over dU dZ
+		In.Tiers = {Half, Full}; const FResult R = DescribeShape(In); std::set<std::string> Got, Left, Right; for (const FNote& N : R.Notes) if (N.Tier == "Full") { Got.insert(N.Code); (N.Side == "left" ? Left : Right).insert(N.Code); }
+		bool Ok = Left == Right && R.bValid && R.Tiers[1].Regions.size() == 2; for (const auto& W : C.Want) Ok &= Got.count(W) > 0; for (const auto& W : C.Never) Ok &= Got.count(W) == 0;
+		if (R.bValid && std::strstr(C.Name, "groove")) for (const FRegion& G : R.Tiers[1].Regions) for (const FDeparture& D : G.Departures) { Ok &= std::fabs(D.Mm) < 1.5; if (bVerbose) std::printf("     %.2f mm at %.1f %.1f\n", D.Mm, D.OutCm, D.UpCm); } // 1.5 mm is where the sentences start to mention them
+		double V = 0; for (int z = -400; z < 400; ++z) for (int u = -400; u < 600; ++u) { const double H = C.H(u * .025, z * .025); V += (H + H * H / 32) * .025 * .025; } // cylinder: a layer of height H over dU dZ
 		if (R.bValid) { const double Vm = R.Tiers[1].Regions[0].VolumeMl; Ok &= std::fabs(Vm - V) < 0.03 * V + 1; std::printf("%s  %-22s volume %.0f (true %.0f)", Ok ? "ok  " : "FAIL", C.Name, Vm, V); } else std::printf("FAIL %s %s", C.Name, R.Error.c_str());
 		for (const auto& G : Got) std::printf(" %s", G.c_str());
 		std::printf("\n"); Bad += !Ok;
@@ -68,10 +73,24 @@ int main(int Argc, char**)
 	const auto Check = [&](const char* Name, bool Ok) { std::printf("%s  %s\n", Ok ? "ok  " : "FAIL", Name); Bad += !Ok; };
 	const auto Same = [](double A, double B, double Tol) { return std::fabs(A - B) < Tol; };
 	const FResult Front = Panel(false, 4, 10, true), Upward = Panel(true, 4, 10, true), Sunk = Panel(false, -4, 10, true), Tiny = Panel(false, .5, 1.3, true);
+	const auto OneSided = [&]
+	{
+		FInput In; FTier Full{"Full", {}}; const int N = 60;
+		for (int z = 0; z <= N; ++z) for (int x = 0; x <= N; ++x)
+		{
+			const double X = (x - N / 2) * .5, Z = (z - N / 2) * .5; In.Reference.push_back(FVec3(X, 0, Z)); In.Normals.push_back(FVec3(0, 1, 0));
+			Full.P.push_back(FVec3(X, X < -.1 ? 0 : Dome(X - 5, Z, 9, 9, 4) * (1 - .8 * std::exp(-(Sq(X) + Sq(Z)) / 2)), Z));
+			if (x < N && z < N) { const int a = z * (N + 1) + x, b = a + 1, c = a + N + 1, d = c + 1; In.Tris.push_back({a, b, c}); In.Tris.push_back({b, d, c}); }
+		}
+		In.Tiers = {Full}; return DescribeShape(In);
+	};
+	const FResult Single = OneSided();
 	const auto One = [](const FResult& R) { return R.bValid && R.Tiers[0].Regions.size() == 1; };
 	Check("facing up reads like facing forward", One(Front) && One(Upward) && Front.Frame.empty() && !Upward.Frame.empty() && Upward.Notes.empty()
 		&& Same(Front.Tiers[0].Regions[0].OuterCm, Upward.Tiers[0].Regions[0].OuterCm, .01) && Same(Front.Tiers[0].Regions[0].UpperCm, Upward.Tiers[0].Regions[0].UpperCm, .01) && Upward.Tiers[0].Regions[0].OuterCm > 7);
 	Check("sinking is not growth", One(Sunk) && Sunk.Tiers[0].Regions[0].DepthCm == 0 && Same(Sunk.Tiers[0].Regions[0].SinkCm, 4, .1) && Same(Sunk.Tiers[0].Regions[0].VolumeMl, -Front.Tiers[0].Regions[0].VolumeMl, 5));
+	const auto Inner = [&] { for (const FDeparture& D : Single.Tiers[0].Regions[0].Departures) { if (bVerbose) std::printf("     %.2f mm at %.1f %.1f from %.1f\n", D.Mm, D.OutCm, D.UpCm, Single.Tiers[0].Regions[0].CentreOutCm); if (std::fabs(D.OutCm + Single.Tiers[0].Regions[0].CentreOutCm) < .6 && std::fabs(D.Mm) > 1.5) return true; } return false; };
+	Check("a form on one side keeps its dent at the midline", One(Single) && !Single.Tiers[0].Regions[0].Side.empty() && Single.Tiers[0].Regions[0].Side != "middle" && Inner());
 	Check("a few moved points are still described", One(Tiny) && Tiny.Tiers[0].Regions[0].DepthCm > .2);
 	// A slim triangle that overhangs all the way around, so its edge has no beginning or end, turned to several angles
 	const auto Triangle = [](double Turn)
