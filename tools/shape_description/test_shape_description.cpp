@@ -73,5 +73,26 @@ int main(int Argc, char**)
 		&& Same(Front.Tiers[0].Regions[0].OuterCm, Upward.Tiers[0].Regions[0].OuterCm, .01) && Same(Front.Tiers[0].Regions[0].UpperCm, Upward.Tiers[0].Regions[0].UpperCm, .01) && Upward.Tiers[0].Regions[0].OuterCm > 7);
 	Check("sinking is not growth", One(Sunk) && Sunk.Tiers[0].Regions[0].DepthCm == 0 && Same(Sunk.Tiers[0].Regions[0].SinkCm, 4, .1) && Same(Sunk.Tiers[0].Regions[0].VolumeMl, -Front.Tiers[0].Regions[0].VolumeMl, 5));
 	Check("a few moved points are still described", One(Tiny) && Tiny.Tiers[0].Regions[0].DepthCm > .2);
+	// A slim triangle that overhangs all the way around, so its edge has no beginning or end, turned to several angles
+	const auto Triangle = [](double Turn)
+	{
+		FInput In; FTier Full{"Full", {}}; const int N = 100; const double Rad = 3.14159265358979 / 180;
+		for (int z = 0; z <= N; ++z) for (int x = 0; x <= N; ++x)
+		{
+			const double X = x * .4, Z = (z - N / 2) * .4, U = X - 20, W = Z; double Q = 0;
+			for (const auto& Side : {std::array<double, 2>{78, 2.6}, std::array<double, 2>{-78, 2.6}, std::array<double, 2>{180, 4}}) Q = std::max(Q, (U * std::cos((Side[0] + Turn) * Rad) + W * std::sin((Side[0] + Turn) * Rad)) / Side[1]);
+			const double Wider = Q < 1 ? .9 * std::sin(Q * 180 * Rad) : 0, H = Q < 1 ? 5 * (1 - Q * Q) : 0;
+			In.Reference.push_back(FVec3(X, 0, Z)); In.Normals.push_back(FVec3(0, 1, 0)); Full.P.push_back(FVec3(X + U * Wider, H, Z + W * Wider));
+			if (x < N && z < N) { const int a = z * (N + 1) + x, b = a + 1, c = a + N + 1, d = c + 1; In.Tris.push_back({a, b, c}); In.Tris.push_back({b, d, c}); }
+		}
+		In.Tiers = {Full}; return DescribeShape(In);
+	};
+	bool bAll = true;
+	for (double Turn : {0., 100., 165., 260.})
+	{
+		const FResult R = Triangle(Turn); bool Is = false; for (const FNote& X : R.Notes) Is |= X.Code == "SHAPE_STRAIGHT_EDGE"; bAll &= Is;
+		if (bVerbose && One(R)) { const FRegion& G = R.Tiers[0].Regions[0]; std::printf("     turned %.0f: edge %.1f cm, straight %.2f, turn %.0f\n", Turn, G.SeenEdgeCm, G.SeenStraight, G.SeenTurnDeg); }
+	}
+	Check("straight sides of an edge that closes on itself", bAll);
 	return Bad ? 1 : 0;
 }

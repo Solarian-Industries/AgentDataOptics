@@ -135,7 +135,7 @@ namespace ShapeDescription
 		std::vector<FSection> Sections;
 		std::vector<FDeparture> Departures;
 		std::vector<FLine> Lines;         // longest first
-		// the edge seen from the front, where the skin turns out of sight: its length, the share taken by its two longest straight stretches, and the corner between them
+		// the edge seen from the front, where the skin turns out of sight: its length, the share taken by its two longest straight stretches, and the corner between them, sideways and up in the character frame
 		double SeenEdgeCm = 0.0, SeenStraight = 0.0, SeenTurnDeg = 0.0, SeenCornerOutCm = 0.0, SeenCornerUpCm = 0.0;
 		size_t SentenceCount = 0;         // how many of the tier's sentences are about this region
 	};
@@ -660,8 +660,10 @@ namespace ShapeDescription
 			if (Q.size() < 8) return;
 			std::sort(Q.begin(), Q.end()); size_t First = 0; double Widest = Q[0][0] + 2 * 3.14159265358979 - Q.back()[0];
 			for (size_t i = 1; i < Q.size(); ++i) if (Q[i][0] - Q[i - 1][0] > Widest) { Widest = Q[i][0] - Q[i - 1][0]; First = i; }
-			std::rotate(Q.begin(), Q.begin() + static_cast<std::ptrdiff_t>(First), Q.end());
 			const auto Apart = [](const std::array<double, 3>& A, const std::array<double, 3>& B) { return std::hypot(A[1] - B[1], A[2] - B[2]); };
+			// an edge that runs all the way around has no gap: start at its furthest point, which never lies inside a straight stretch
+			if (Apart(Q[First], Q[(First + Q.size() - 1) % Q.size()]) < 3) for (size_t i = 0; i < Q.size(); ++i) if (std::hypot(Q[i][1], Q[i][2]) > std::hypot(Q[First][1], Q[First][2])) First = i;
+			std::rotate(Q.begin(), Q.begin() + static_cast<std::ptrdiff_t>(First), Q.end());
 			// the longest unbroken run; level and upright cuts both see the corner, so points closer than 0.4 cm count once
 			std::vector<std::array<double, 3>> E, Run; double Length = 0, RunLength = 0;
 			for (const auto& X : Q)
@@ -816,7 +818,7 @@ namespace ShapeDescription
 			if (Ho) Note("SHAPE_HOLLOW", Detail::Fmt("expect a hollow %.1f mm deep, %+.1f cm along the %s outline at %+.1f", Ho->HollowMm, Ho->HollowAtCm, Ho->bLevel ? "level" : "upright", Ho->AtCm));
 			// a short edge is nearly straight on any form
 			if (G.SeenEdgeCm > 0.6 * (G.InnerCm + G.OuterCm) && G.SeenStraight > L.EdgeStraight && G.SeenTurnDeg > L.EdgeTurnDeg)
-				Note("SHAPE_STRAIGHT_EDGE", Detail::Fmt("expect two fairly straight lines instead of one curve in the edge seen from the front: they make up %.0f%% of it and meet at a %.0f deg corner, %s from the centre", 100 * G.SeenStraight, G.SeenTurnDeg, Offset(G.SeenCornerOutCm, G.SeenCornerUpCm).c_str()));
+				Note("SHAPE_STRAIGHT_EDGE", Detail::Fmt("expect two fairly straight lines instead of one curve in the edge seen from the front: they make up %.0f%% of it and meet at a %.0f deg corner; seen from straight ahead, the corner is %s from the centre", 100 * G.SeenStraight, G.SeenTurnDeg, Offset(G.SeenCornerOutCm, G.SeenCornerUpCm).c_str()));
 			for (const FDeparture& D : G.Departures) if (!D.bLowerEdge && std::fabs(D.Mm) > L.DepartureMm) { Note("SHAPE_LOCAL_BUMP", Detail::Fmt("expect a %s of %.1f mm, %s", D.Mm > 0 ? "bump" : "dent", std::fabs(D.Mm), D.Where.c_str())); break; }
 		}
 
