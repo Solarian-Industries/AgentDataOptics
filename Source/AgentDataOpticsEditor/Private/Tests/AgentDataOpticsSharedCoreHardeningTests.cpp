@@ -825,6 +825,31 @@ bool FAgentDataOpticsSharedCoreHardeningTest::RunTest(const FString& Parameters)
 				RFolded.FoldTriCount >= 5 && PouchLimits.IsBuckled(RFolded));
 			const ADO_NS::FClothPouchReading ROpen = ADO_NS::MeasureClothPouch(MakeSheet(Shelf, 4.5), FlatBody, Band);
 			TestTrue(TEXT("Garment open at the front is not judged"), ROpen.bOpenFront && !ROpen.bMeasured && !PouchLimits.IsBuckled(ROpen));
+			ADO_NS::FClothPouchLimits PouchOff;
+			PouchOff.MaxBulgeMm = 0.0f;
+			TestTrue(TEXT("A bulge limit of 0 turns the whole check off, folds included"), !PouchOff.IsBuckled(RFolded));
+
+			// A lining 3 mm behind a coarse outer layer: the outer triangle's centre is far away, but it is still its lining.
+			auto MakeFoldTri = [](const FVector& P0, const FVector& P1, const FVector& P2, const FVector& N)
+			{
+				ADO_NS::FClothFoldTri Tri;
+				Tri.P0 = P0; Tri.P1 = P1; Tri.P2 = P2; Tri.Cent = (P0 + P1 + P2) / 3.0; Tri.Norm = N;
+				return Tri;
+			};
+			auto MakeLining = [&](double OuterCm, double GapCm)
+			{
+				TArray<ADO_NS::FClothFoldTri> Outer, Inner;
+				Outer.Add(MakeFoldTri(FVector(0.0, 0.0, 0.0), FVector(OuterCm, 0.0, 0.0), FVector(0.0, 0.0, OuterCm), FVector(0.0, 1.0, 0.0)));
+				for (int32 i = 0; i < 6; ++i)
+				{
+					const FVector P(0.4 + 0.1 * i, -GapCm, 0.4);
+					Inner.Add(MakeFoldTri(P, P + FVector(0.2, 0.0, 0.0), P + FVector(0.0, 0.0, 0.2), FVector(0.0, -1.0, 0.0)));
+				}
+				return ADO_NS::CountClothFoldsNotLining(Inner, Outer, FVector::ZeroVector);
+			};
+			TestEqual(TEXT("Lining of a coarse 14 cm triangle is not a fold"), MakeLining(14.0, 0.3), 0);
+			TestEqual(TEXT("Lining of a huge stretched triangle is not a fold"), MakeLining(400.0, 0.3), 0);
+			TestEqual(TEXT("Cloth 15 mm behind that triangle is still a fold"), MakeLining(14.0, 1.5), 6);
 		}
 
 		// 3e: Closed 20 cm box with 180-deg inverted winding under remeshed/non-matching topology MUST still catch

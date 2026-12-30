@@ -1950,15 +1950,43 @@ namespace ADO_NS
 				FMath::FloorToInt((P.Y - Origin.Y) / CellCm),
 				FMath::FloorToInt((P.Z - Origin.Z) / CellCm));
 		};
+		// Filed under every cell it spans, so a large triangle is found from anywhere along it. Stretched-out ones that would
+		// fill the grid are simply always checked.
+		constexpr int64 MaxCellsPerTri = 512;
 		TMap<FIntVector, TArray<int32>> Grid;
+		TArray<int32> Oversized;
 		for (int32 oi = 0; oi < Outward.Num(); ++oi)
 		{
-			Grid.FindOrAdd(CellOf(Outward[oi].Cent)).Add(oi);
+			const FClothFoldTri& T = Outward[oi];
+			const FVector Lo(FMath::Min3(T.P0.X, T.P1.X, T.P2.X), FMath::Min3(T.P0.Y, T.P1.Y, T.P2.Y), FMath::Min3(T.P0.Z, T.P1.Z, T.P2.Z));
+			const FVector Hi(FMath::Max3(T.P0.X, T.P1.X, T.P2.X), FMath::Max3(T.P0.Y, T.P1.Y, T.P2.Y), FMath::Max3(T.P0.Z, T.P1.Z, T.P2.Z));
+			const FIntVector A = CellOf(Lo), B = CellOf(Hi);
+			if (static_cast<int64>(B.X - A.X + 1) * (B.Y - A.Y + 1) * (B.Z - A.Z + 1) > MaxCellsPerTri)
+			{
+				Oversized.Add(oi);
+				continue;
+			}
+			for (int32 z = A.Z; z <= B.Z; ++z)
+				for (int32 y = A.Y; y <= B.Y; ++y)
+					for (int32 x = A.X; x <= B.X; ++x)
+						Grid.FindOrAdd(FIntVector(x, y, z)).Add(oi);
 		}
 		// Distance is measured to the outer triangle, not its centre, so coarser or differently cut linings are still
 		// recognised without a wide search that would swallow a real 10 to 25 mm fold.
+		auto IsBackedBy = [&Outward](const FClothFoldTri& Cand, int32 oi) -> bool
+		{
+			const FClothFoldTri& Out = Outward[oi];
+			if (FVector::DotProduct(Cand.Norm, Out.Norm) > -0.45) return false;
+			const FVector Delta = FMath::ClosestPointOnTriangleToPoint(Cand.Cent, Out.P0, Out.P1, Out.P2) - Cand.Cent;
+			const double Along = FVector::DotProduct(Delta, Out.Norm);
+			return Along >= -0.05 && Along <= 0.85 && Delta.SizeSquared() - Along * Along <= 0.50 * 0.50;
+		};
 		auto IsLining = [&](const FClothFoldTri& Cand) -> bool
 		{
+			for (const int32 oi : Oversized)
+			{
+				if (IsBackedBy(Cand, oi)) return true;
+			}
 			const FIntVector CK = CellOf(Cand.Cent);
 			for (int32 dz = -1; dz <= 1; ++dz)
 				for (int32 dy = -1; dy <= 1; ++dy)
@@ -1968,11 +1996,7 @@ namespace ADO_NS
 						if (!Bucket) continue;
 						for (const int32 oi : *Bucket)
 						{
-							const FClothFoldTri& Out = Outward[oi];
-							if (FVector::DotProduct(Cand.Norm, Out.Norm) > -0.45) continue;
-							const FVector Delta = FMath::ClosestPointOnTriangleToPoint(Cand.Cent, Out.P0, Out.P1, Out.P2) - Cand.Cent;
-							const double Along = FVector::DotProduct(Delta, Out.Norm);
-							if (Along >= -0.05 && Along <= 0.85 && Delta.SizeSquared() - Along * Along <= 0.50 * 0.50) return true;
+							if (IsBackedBy(Cand, oi)) return true;
 						}
 					}
 			return false;

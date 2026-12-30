@@ -689,6 +689,7 @@ namespace ADO_NS
 	/** The one shared pass/fail rule for a pouch. A smooth bulge alone is loose cloth, not a fault. */
 	struct FClothPouchLimits
 	{
+		/** 0 or less turns the whole check off, folds included. */
 		float MaxBulgeMm = 16.0f;
 		float MaxLipDeg = 38.0f;
 		int32 MinFoldTrisWithBulge = 3;
@@ -696,9 +697,9 @@ namespace ADO_NS
 
 		bool IsBuckled(const FClothPouchReading& R) const
 		{
-			if (!R.bMeasured || (MaxBulgeMm <= 0.0f && MaxLipDeg <= 0.0f)) return false;
+			if (!R.bMeasured || MaxBulgeMm <= 0.0f) return false;
 			const bool bSharp = (MaxLipDeg <= 0.0f) || (R.LipDeg > MaxLipDeg) || (R.FoldTriCount >= MinFoldTrisWithBulge);
-			return (MaxBulgeMm > 0.0f && R.BulgeMm > MaxBulgeMm && bSharp) || (R.FoldTriCount >= MinFoldTrisAlone);
+			return (R.BulgeMm > MaxBulgeMm && bSharp) || (R.FoldTriCount >= MinFoldTrisAlone);
 		}
 	};
 
