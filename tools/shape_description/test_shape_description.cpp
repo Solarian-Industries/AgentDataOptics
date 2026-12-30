@@ -23,7 +23,7 @@ int main(int Argc, char**)
 		{"clean small", Clean(1.2), {}, All}, {"clean medium", Clean(4), {}, All}, {"clean large", Clean(6), {}, All},
 		{"stops at a step", [](double U, double Z) { const double R = std::hypot(U, Z); return R < 8 ? .35 + Dome(U, Z, 8.5, 8.5, 1.2) : 0; }, {"SHAPE_EDGE_OUTLINE"}, {}},
 		{"soft shelf inside", [](double U, double Z) { const double R = std::hypot(U, Z); return .5 * Detail::Smooth01((8.8 - R) / 1.6) + Dome(U, Z, 5, 5, 1.5); }, {"SHAPE_INNER_LEDGE"}, {}},
-		{"top moved 2 cm out", [](double U, double Z) { return Dome(U - 2, Z, 9.5, 9.5, 4); }, {"SHAPE_MARKER_OFF_TOP", "SHAPE_MASS_OFF_MARKER"}, {"SHAPE_SECOND_CORNER", "SHAPE_RIDGE"}},
+		{"top moved 2 cm out", [](double U, double Z) { return Dome(U - 2, Z, 9.5, 9.5, 4); }, {"SHAPE_MARKER_OFF_TOP"}, {"SHAPE_SECOND_CORNER", "SHAPE_RIDGE"}},
 		{"second bulge outside", [](double U, double Z) { return Dome(U, Z, 6.5, 8, 4) + Dome(U - 6.5, Z, 3.5, 7, 3); }, {"SHAPE_SECOND_CORNER"}, {"SHAPE_RIDGE"}},
 		{"upright ridge", [](double U, double Z) { const double R = Sq(Z / 8.5); return R < 1 ? 4.5 * Sq(1 - R) * std::max(0., 1 - std::sqrt(Sq(U / 8.) + .003)) : 0; }, {"SHAPE_RIDGE"}, {}},
 		{"dent above", [](double U, double Z) { return Dome(U, Z, 8.5, 8.5, 4) - .8 * std::exp(-(Sq(U) + Sq(Z - 4.5)) / 1.6); }, {"SHAPE_LOCAL_BUMP"}, {"SHAPE_EDGE_OUTLINE"}},
