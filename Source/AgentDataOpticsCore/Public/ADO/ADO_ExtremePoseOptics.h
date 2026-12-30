@@ -324,11 +324,13 @@ namespace ADO_NS
 	 * Measures how far cloth floats above skin that faces up in one posed frame. Clearance is taken along the skin normal
 	 * to the innermost roughly-horizontal cloth layer above each vertex. Where nearby covered skin stands higher on both
 	 * sides, taut cloth spans the hollow, so that bridging height is subtracted rather than reported as loft.
+	 * Skin under cloth that hangs from OptionalPinnedPoints (world cm, where cloth is fixed to the body) is not scored.
 	 */
 	ADO_API FUpwardSurfaceLoftResult EvaluateUpwardSurfaceGravityLoft(
 		const FActualGpuMeshReadbackData& Body,
 		const FActualGpuMeshReadbackData& Garment,
-		const FExtremePoseOpticsConfig& Config = FExtremePoseOpticsConfig());
+		const FExtremePoseOpticsConfig& Config = FExtremePoseOpticsConfig(),
+		const TArray<FVector>* OptionalPinnedPoints = nullptr);
 
 	/**
 	 * Measures cloth simulation points (world space, cm) inside a posed body. Inside is decided by the body's winding number,

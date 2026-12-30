@@ -607,10 +607,119 @@ namespace ADO_NS
 		}
 	}
 
+	namespace ExtremePoseInternal
+	{
+		/**
+		 * Marks cloth that hangs from where it is pinned to the body: over the last 10 cm of the shortest way from the nearest
+		 * pin, it falls at more than 45 degrees. Its weight is on the pins, so a gap below it, such as between a hem and a foot,
+		 * is not loft. Cloth that runs level stays unmarked, however far it fell before. Leaves both arrays empty without pins.
+		 */
+		static void FindHangingCloth(const FActualGpuMeshReadbackData& Garment, const TArray<FVector>& Pins, TBitArray<>& OutHanging, TBitArray<>& OutPinned)
+		{
+			constexpr double PinReachCm = 1.5;   // drawn cloth lies this close to the simulation point that drives it
+			constexpr double LocalWayCm = 10.0;
+			constexpr double MinFall = 0.70710678;   // sine of 45 degrees
+			const TArray<FVector>& P = Garment.WorldPositions;
+			const int32 Num = P.Num();
+			OutHanging.Reset();
+			OutPinned.Reset();
+
+			auto Cell = [](const FVector& V, double Size)
+			{
+				return FIntVector(FMath::FloorToInt32(V.X / Size), FMath::FloorToInt32(V.Y / Size), FMath::FloorToInt32(V.Z / Size));
+			};
+			TMultiMap<FIntVector, int32> PinCells;
+			for (int32 Pin = 0; Pin < Pins.Num(); ++Pin)
+			{
+				if (!Pins[Pin].ContainsNaN()) PinCells.Add(Cell(Pins[Pin], PinReachCm), Pin);
+			}
+			if (PinCells.Num() == 0) return;
+
+			// Join the vertices that UV seams split, so that the way over the cloth can cross a seam.
+			TMap<FVector, int32> FirstAt;
+			TArray<int32> Joined;
+			Joined.Init(INDEX_NONE, Num);
+			for (int32 V = 0; V < Num; ++V)
+			{
+				if (!P[V].ContainsNaN()) Joined[V] = FirstAt.FindOrAdd(P[V], V);
+			}
+			TArray<TArray<int32, TInlineAllocator<8>>> Next;
+			Next.SetNum(Num);
+			for (int32 T = 0; T + 2 < Garment.Indices.Num(); T += 3)
+			{
+				for (int32 Edge = 0; Edge < 3; ++Edge)
+				{
+					const int32 A = static_cast<int32>(Garment.Indices[T + Edge]);
+					const int32 B = static_cast<int32>(Garment.Indices[T + (Edge + 1) % 3]);
+					if (!P.IsValidIndex(A) || !P.IsValidIndex(B) || Joined[A] == INDEX_NONE || Joined[B] == INDEX_NONE || Joined[A] == Joined[B]) continue;
+					Next[Joined[A]].AddUnique(Joined[B]);
+					Next[Joined[B]].AddUnique(Joined[A]);
+				}
+			}
+
+			struct FStep { double Way; int32 Vert; };
+			auto Shorter = [](const FStep& A, const FStep& B) { return A.Way < B.Way; };
+			TArray<double> Way;
+			TArray<int32> Prev;
+			TArray<FStep> Heap;
+			Way.Init(DBL_MAX, Num);
+			Prev.Init(INDEX_NONE, Num);
+			for (int32 V = 0; V < Num; ++V)
+			{
+				if (Joined[V] != V) continue;
+				const FIntVector Mid = Cell(P[V], PinReachCm);
+				bool bPinned = false;
+				for (int32 Near = 0; Near < 27 && !bPinned; ++Near)
+				{
+					const FIntVector Key = Mid + FIntVector(Near % 3 - 1, Near / 3 % 3 - 1, Near / 9 - 1);
+					for (auto It = PinCells.CreateConstKeyIterator(Key); It && !bPinned; ++It)
+					{
+						bPinned = FVector::DistSquared(Pins[It.Value()], P[V]) <= PinReachCm * PinReachCm;
+					}
+				}
+				if (!bPinned) continue;
+				Way[V] = 0.0;
+				Heap.HeapPush(FStep{ 0.0, V }, Shorter);
+			}
+			if (Heap.Num() == 0) return;
+			while (Heap.Num() > 0)
+			{
+				FStep Step;
+				Heap.HeapPop(Step, Shorter);
+				if (Step.Way > Way[Step.Vert]) continue;
+				for (const int32 To : Next[Step.Vert])
+				{
+					const double NewWay = Step.Way + FVector::Dist(P[Step.Vert], P[To]);
+					if (NewWay >= Way[To]) continue;
+					Way[To] = NewWay;
+					Prev[To] = Step.Vert;
+					Heap.HeapPush(FStep{ NewWay, To }, Shorter);
+				}
+			}
+
+			OutHanging.Init(false, Num);
+			OutPinned.Init(false, Num);
+			for (int32 V = 0; V < Num; ++V)
+			{
+				const int32 J = Joined[V];
+				if (J == INDEX_NONE || Way[J] == DBL_MAX) continue;
+				if (Prev[J] == INDEX_NONE)
+				{
+					OutPinned[V] = true;
+					continue;
+				}
+				int32 From = Prev[J];
+				while (Prev[From] != INDEX_NONE && Way[J] - Way[From] < LocalWayCm) From = Prev[From];
+				OutHanging[V] = P[From].Z - P[J].Z > MinFall * (Way[J] - Way[From]);
+			}
+		}
+	}
+
 	FUpwardSurfaceLoftResult EvaluateUpwardSurfaceGravityLoft(
 		const FActualGpuMeshReadbackData& Body,
 		const FActualGpuMeshReadbackData& Garment,
-		const FExtremePoseOpticsConfig& Config)
+		const FExtremePoseOpticsConfig& Config,
+		const TArray<FVector>* OptionalPinnedPoints)
 	{
 		constexpr double TopCellCm = 1.0;
 		constexpr double ClothCellCm = 2.0;
@@ -681,6 +790,19 @@ namespace ADO_NS
 				}
 		}
 
+		TBitArray<> Hanging;
+		TBitArray<> Pinned;
+		if (OptionalPinnedPoints) ExtremePoseInternal::FindHangingCloth(Garment, *OptionalPinnedPoints, Hanging, Pinned);
+		// A triangle hangs when every corner that is free to move does.
+		auto Hangs = [&](int32 T)
+		{
+			const int32 I0 = static_cast<int32>(Garment.Indices[T]);
+			const int32 I1 = static_cast<int32>(Garment.Indices[T + 1]);
+			const int32 I2 = static_cast<int32>(Garment.Indices[T + 2]);
+			return Hanging.Num() > 0 && (Hanging[I0] || Hanging[I1] || Hanging[I2]) &&
+				(Hanging[I0] || Pinned[I0]) && (Hanging[I1] || Pinned[I1]) && (Hanging[I2] || Pinned[I2]);
+		};
+
 		// Cloth triangles that lie flat enough to rest on something, bucketed by XY column.
 		TMap<FIntPoint, TArray<int32>> ClothCells;
 		for (int32 t = 0; t + 2 < Garment.Indices.Num(); t += 3)
@@ -703,7 +825,7 @@ namespace ADO_NS
 		}
 
 		// Covered, topmost, upward-facing skin.
-		struct FSample { int32 Vert = 0; FVector P = FVector::ZeroVector; FVector N = FVector::UpVector; double GapCm = 0.0; };
+		struct FSample { int32 Vert = 0; FVector P = FVector::ZeroVector; FVector N = FVector::UpVector; double GapCm = 0.0; bool bHangs = false; };
 		TArray<FSample> Samples;
 		TMap<FIntPoint, int32> SupportAt;
 		for (int32 v = 0; v < NumB; ++v)
@@ -717,6 +839,7 @@ namespace ADO_NS
 			const TArray<int32>* Bucket = ClothCells.Find(CellXY(P.X, P.Y, ClothCellCm));
 			if (!Bucket) continue;
 			double BestGap = DBL_MAX;
+			int32 BestTri = INDEX_NONE;
 			for (int32 t : *Bucket)
 			{
 				double Z = 0.0;
@@ -725,7 +848,11 @@ namespace ADO_NS
 					Garment.WorldPositions[static_cast<int32>(Garment.Indices[t + 1])],
 					Garment.WorldPositions[static_cast<int32>(Garment.Indices[t + 2])], P.X, P.Y, Z)) continue;
 				const double Gap = Z - P.Z;
-				if (Gap >= -MaxClothBelowCm && Gap <= MaxClothAboveCm) BestGap = FMath::Min(BestGap, Gap);
+				if (Gap >= -MaxClothBelowCm && Gap <= MaxClothAboveCm && Gap < BestGap)
+				{
+					BestGap = Gap;
+					BestTri = t;
+				}
 			}
 			if (BestGap > MaxClothAboveCm) continue;
 			FSample S;
@@ -733,12 +860,19 @@ namespace ADO_NS
 			S.P = P;
 			S.N = N;
 			S.GapCm = FMath::Max(0.0, BestGap);
+			S.bHangs = Hangs(BestTri);
 			const int32 Idx = Samples.Add(S);
 			int32& Cur = SupportAt.FindOrAdd(TopKey, Idx);
 			if (Samples[Cur].P.Z < P.Z) Cur = Idx;
 		}
-		Out.SampleCount = Samples.Num();
-		if (Samples.Num() < MinPatchSamples) return Out;
+		// Skin under hanging cloth is not scored, but it still holds up cloth that bridges a hollow next to it.
+		TArray<int32> Scored;
+		for (int32 i = 0; i < Samples.Num(); ++i)
+		{
+			if (!Samples[i].bHangs) Scored.Add(i);
+		}
+		Out.SampleCount = Scored.Num();
+		if (Scored.Num() < MinPatchSamples) return Out;
 
 		// Height of the tightest straight span over the hollow containing S, from covered skin on opposite sides.
 		auto BridgeHeightCm = [&](const FSample& S) -> double
@@ -782,10 +916,10 @@ namespace ADO_NS
 		TArray<float> LoftMm;
 		TArray<float> RawMm;
 		TArray<int32> Verts;
-		const int32 Stride = FMath::Max(1, FMath::DivideAndRoundUp(Samples.Num(), MaxEvaluated));
-		for (int32 i = 0; i < Samples.Num(); i += Stride)
+		const int32 Stride = FMath::Max(1, FMath::DivideAndRoundUp(Scored.Num(), MaxEvaluated));
+		for (int32 i = 0; i < Scored.Num(); i += Stride)
 		{
-			const FSample& S = Samples[i];
+			const FSample& S = Samples[Scored[i]];
 			const double BridgeCm = (S.GapCm > 0.1) ? BridgeHeightCm(S) : 0.0;
 			Pts.Add(S.P);
 			Verts.Add(S.Vert);
@@ -2110,11 +2244,23 @@ namespace ADO_NS
 				}
 			}
 
+			TArray<FVector> RawPoints;
+			TBitArray<> RawFree;
+			if (BodySkinned != GarmentSkinned)
+			{
+				Samp.RawDepth.Note = ExtremePoseInternal::ReadRawClothPoints(WeakGarmSkel.Get(), RawPoints, RawFree);
+			}
+
 			// Cloth loft above any upward-facing skin. Region-agnostic: the same rule covers shoulders when standing, the
 			// back when on all fours and the thighs when seated.
 			if (BodySkinned != GarmentSkinned)
 			{
-				Samp.UpwardLoft = EvaluateUpwardSurfaceGravityLoft(BodyGeo, GarmGeo, Config);
+				TArray<FVector> PinnedPoints;
+				for (int32 Point = 0; Point < RawPoints.Num(); ++Point)
+				{
+					if (!RawFree[Point]) PinnedPoints.Add(RawPoints[Point]);
+				}
+				Samp.UpwardLoft = EvaluateUpwardSurfaceGravityLoft(BodyGeo, GarmGeo, Config, &PinnedPoints);
 				if (Samp.UpwardLoft.WorstBodyVertexIndex != INDEX_NONE)
 				{
 					Samp.UpwardLoftNearestBone = FindNearestBoneName(WeakBodySkinned.Get(), Samp.UpwardLoft.WorstLocationCm);
@@ -2140,9 +2286,6 @@ namespace ADO_NS
 			// Cloth the solver left inside the body, read from the simulation itself so that a GPU clean-up pass cannot hide it.
 			if (BodySkinned != GarmentSkinned)
 			{
-				TArray<FVector> RawPoints;
-				TBitArray<> RawFree;
-				Samp.RawDepth.Note = ExtremePoseInternal::ReadRawClothPoints(WeakGarmSkel.Get(), RawPoints, RawFree);
 				if (Samp.RawDepth.Note.IsEmpty())
 				{
 					Samp.RawDepth = EvaluateRawClothInsideBody(BodyGeo, RawPoints, &RawFree, &GarmGeo, Config.RawInsideToleranceMm);
