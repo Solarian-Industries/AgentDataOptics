@@ -63,7 +63,7 @@ namespace ShapeDescription
 		double RidgeWideCm = 2.8;         // a wider bend is a tightly rounded front, not a ridge: it stays in the outline's words
 		double HollowMm = 2.0;            // hollow between two bulges of one outline
 		double DepartureMm = 2.5;         // local bump or dent against the smoothed form
-		double EdgeStraight = 0.8;        // two straight stretches against the whole edge seen from the front; an ellipse has about 0.3
+		double EdgeStraight = 0.75;       // two straight stretches against the whole edge seen from the front; an ellipse has about 0.3
 		double EdgeTurnDeg = 40.0;        // and the least turn between them
 	};
 
