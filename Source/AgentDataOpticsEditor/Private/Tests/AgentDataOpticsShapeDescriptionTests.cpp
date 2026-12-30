@@ -209,6 +209,17 @@ bool FAgentDataOpticsShapeDescriptionTest::RunTest(const FString& Parameters)
 	TestTrue(TEXT("A sinking morph is not reported as growth"), Sunk.Regions.Num() == 1 && Sunk.Regions[0].DepthCm == 0.0f && Sunk.Regions[0].VolumeMl < 0.0f);
 
 	UMorphTarget* NoData = NewObject<UMorphTarget>(Mesh.Get(), TEXT("NoData"));
+	// Data at LOD 1 only: the engine refuses to register a morph that is empty everywhere
+	NoData->GetMorphLODModels().SetNum(2);
+	{
+		FMorphTargetDelta Delta;
+		Delta.SourceIdx = 0;
+		Delta.PositionDelta = FVector3f(0.0f, 1.0f, 0.0f);
+		Delta.TangentZDelta = FVector3f::ZeroVector;
+		NoData->GetMorphLODModels()[1].NumBaseMeshVerts = 1;
+		NoData->GetMorphLODModels()[1].SectionIndices.Add(0);
+		NoData->GetMorphLODModels()[1].Vertices.Add(Delta);
+	}
 	Mesh->RegisterMorphTarget(NoData, /*bInvalidateRenderData=*/false);
 	TestEqual(TEXT("A morph without data at this LOD is refused"), Lens->DescribeMorphShape(Mesh.Get(), TEXT("Clean,NoData")).FailureCode, FString(TEXT("SHAPE_NO_TIERS")));
 	TestEqual(TEXT("An unreadable weight is refused"), Lens->DescribeMorphShape(Mesh.Get(), TEXT("Clean:half")).FailureCode, FString(TEXT("SHAPE_NO_TIERS")));
