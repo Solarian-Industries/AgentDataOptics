@@ -2781,7 +2781,7 @@ namespace ADO_NS
 			? (static_cast<double>(Config.MaxAllowedSternumBridgeAboveApertureMm) * 0.1)
 			: DBL_MAX;
 
-		auto EvaluateConcavityBridgeSample = [&](const FName BoneName, const FVector& SampleCS, bool& bOutExposedAboveAperture, float& OutExposedMm) -> bool
+		auto EvaluateConcavityBridgeSample = [&](const FName BoneName, const FVector& SampleCS, bool bHasProtrusionMm, float ProtrusionMm, bool& bOutExposedAboveAperture, float& OutExposedMm) -> bool
 		{
 			bOutExposedAboveAperture = false;
 			OutExposedMm = 0.0f;
@@ -2827,8 +2827,14 @@ namespace ADO_NS
 				const double T = (LenSq > 1.0e-9) ? FMath::Clamp(FVector2D::DotProduct(Pt - A, AB) / LenSq, 0.0, 1.0) : 0.0;
 				MinEdgeDistSq = FMath::Min(MinEdgeDistSq, FVector2D::DistSquared(Pt, A + AB * T));
 			}
-			// Sample sits strictly inside (or within <= 4.0 mm tangency of) the single local Z-slab's outer 2D convex hull
-			const bool bIsBridgeInsideHull = bInsideHull || (MinEdgeDistSq <= 0.40 * 0.40);
+			// Sample sits strictly inside the local Z-slab's outer 2D convex hull, OR within <= 4.0 mm exterior tangency
+			// ONLY when the local skin is genuinely recessed >= 3.5 mm behind the convex hull chord
+			// (ProtrusionCm - MinEdgeDistCm >= 0.35 cm). On a convex upper-chest/manubrium slab where skin lies on the
+			// convex hull itself, ProtrusionCm == MinEdgeDistCm (recess ~ 0), so a normal skin-fitted ribcage collider
+			// can neither false-fire COLLIDER_STERNUM_BRIDGE_EXPOSED_ABOVE_APERTURE nor receive false bridge exemption.
+			const bool bIsBridgeInsideHull = bInsideHull ||
+				(bHasProtrusionMm && MinEdgeDistSq <= 0.40 * 0.40 &&
+				 (static_cast<double>(ProtrusionMm) * 0.1 - FMath::Sqrt(MinEdgeDistSq)) >= 0.35);
 			if (!bIsBridgeInsideHull)
 			{
 				return false;
@@ -2853,7 +2859,7 @@ namespace ADO_NS
 		{
 			bool bUnusedExp = false;
 			float UnusedMm = 0.0f;
-			return EvaluateConcavityBridgeSample(BoneName, SampleCS, bUnusedExp, UnusedMm);
+			return EvaluateConcavityBridgeSample(BoneName, SampleCS, false, 0.0f, bUnusedExp, UnusedMm);
 		};
 
 		TArray<float> AllProtrusionSamplesMm;
@@ -2910,20 +2916,31 @@ namespace ADO_NS
 				}
 				bEvaluatedAnySample = true;
 				float ProtrusionMm = SignedCm * 10.0f;
-				if (ProtrusionMm > SafeMaxProtrusionMm * 0.5f)
+				bool bSampleExposedAboveAperture = false;
+				// Check aperture exposure independently of MaxAllowedProtrusionMm whenever a collider sample sits
+				// genuinely proud (> 2.5 mm) of recessed sternum skin inside the cleavage valley (never false-firing
+				// on flush/recessed ribcage colliders <= 2.5 mm, yet catching modest 3..7 mm bridges even when
+				// MaxAllowedProtrusionMm is relaxed).
+				const float BridgeApertureCheckFloorMm = FMath::Min(SafeMaxProtrusionMm * 0.5f, 2.5f);
+				if (ProtrusionMm > BridgeApertureCheckFloorMm)
 				{
 					bool bExposedAboveAperture = false;
 					float ExposedMm = 0.0f;
-					if (EvaluateConcavityBridgeSample(Prim.BoneName, SPos, bExposedAboveAperture, ExposedMm))
+					const bool bExemptBridge = EvaluateConcavityBridgeSample(Prim.BoneName, SPos, true, ProtrusionMm, bExposedAboveAperture, ExposedMm);
+					if (bExposedAboveAperture)
+					{
+						bSampleExposedAboveAperture = true;
+						if (ExposedMm > PrimWorstApertureExposedMm)
+						{
+							PrimWorstApertureExposedMm = ExposedMm;
+							PrimWorstAperturePos = SPos;
+						}
+					}
+					if (bExemptBridge && ProtrusionMm > SafeMaxProtrusionMm * 0.5f)
 					{
 						++Report.ConcavityBridgeExemptSampleCount;
 						RestVisualDots.Add({ SPos, FColor(65, 210, 185, 195), 1 }); // concavity-bridge teal
 						continue;
-					}
-					if (bExposedAboveAperture && ExposedMm > PrimWorstApertureExposedMm)
-					{
-						PrimWorstApertureExposedMm = ExposedMm;
-						PrimWorstAperturePos = SPos;
 					}
 				}
 				AllProtrusionSamplesMm.Add(FMath::Max(ProtrusionMm, 0.0f));
@@ -2935,9 +2952,9 @@ namespace ADO_NS
 
 				FColor DotCol = FColor(55, 220, 110, 180); // flush/recessed green
 				int32 DotR = 1;
-				if (ProtrusionMm > SafeMaxProtrusionMm)
+				if (ProtrusionMm > SafeMaxProtrusionMm || bSampleExposedAboveAperture)
 				{
-					DotCol = FColor(255, 45, 45, 245); // overshoot bulge red
+					DotCol = FColor(255, 45, 45, 245); // overshoot bulge or exposed sternum-bridge red
 					DotR = 2;
 				}
 				else if (ProtrusionMm > SafeMaxProtrusionMm * 0.5f)

@@ -2528,6 +2528,25 @@ namespace ADO_NS
 				return FailClosed(TEXT("POSE_DELTA_INVALID_INPUT"), TEXT("Single-target pose delta requires a USkeletalMesh/USkeletalMeshComponent (or pass OptionalPosedTargetMeshOrComponent for static mesh comparison)."));
 			}
 			const bool bIsOwnedTemp = OwnedNeutralScene.IsValid();
+			struct FSkelBoneValidAccessor : public USkinnedMeshComponent
+			{
+				static bool IsValidLivePose(const USkinnedMeshComponent* Comp)
+				{
+					return Comp != nullptr && static_cast<const FSkelBoneValidAccessor*>(Comp)->AreBoneTransformsValid();
+				}
+			};
+			// Snapshot live ComponentSpaceTransforms BEFORE SetForcedLOD so LOD-0 bones, manual poses, and
+			// physics-blended poses are preserved cleanly across SyntheticArmsOverhead and ON_SCOPE_EXIT restore.
+			TArray<FTransform> SavedLiveCS;
+			bool bHadPreCallLiveCS = false;
+			if (const USkeletalMesh* InitMesh = SkelComp->GetSkeletalMeshAsset();
+				InitMesh &&
+				FSkelBoneValidAccessor::IsValidLivePose(SkelComp) &&
+				SkelComp->GetComponentSpaceTransforms().Num() == InitMesh->GetRefSkeleton().GetNum())
+			{
+				SavedLiveCS = SkelComp->GetComponentSpaceTransforms();
+				bHadPreCallLiveCS = true;
+			}
 			const int32 PrevForcedLod = SkelComp->GetForcedLOD();
 			if (Config.ActiveLOD > 0) SkelComp->SetForcedLOD(Config.ActiveLOD + 1);
 
@@ -2558,6 +2577,7 @@ namespace ADO_NS
 			GuardOpts.bEnableEditorAnimation = true;
 			GuardOpts.bSuppressNotifies = true;
 			FScopedSkeletalAuditGuard AuditGuard((!bIsOwnedTemp) ? SkelComp : nullptr, GuardOpts);
+			bool bModifiedAnimMode = false;
 			ON_SCOPE_EXIT
 			{
 				if (!bIsOwnedTemp)
@@ -2567,28 +2587,49 @@ namespace ADO_NS
 						if (S->GetForcedLOD() != PrevForcedLod) { S->SetForcedLOD(PrevForcedLod); S->UpdateLODStatus(); }
 						if (Config.bRestoreStateOnExit)
 						{
-							if (PrevSnap.Mode == EAnimationMode::AnimationSingleNode)
+							if (bModifiedAnimMode)
 							{
-								S->SetAnimationMode(EAnimationMode::AnimationSingleNode);
-								S->AnimationData = PrevSnap.Data;
-								S->SetAnimation(PrevSnap.bHadSNI ? PrevSnap.Asset.Get() : PrevSnap.Data.AnimToPlay.Get());
-								S->SetPlayRate(PrevSnap.Rate);
-								S->SetPosition(PrevSnap.Time, false);
-								if (PrevSnap.bPlay) S->Play(PrevSnap.bLoop); else S->Stop();
+								if (PrevSnap.Mode == EAnimationMode::AnimationSingleNode)
+								{
+									S->SetAnimationMode(EAnimationMode::AnimationSingleNode);
+									S->AnimationData = PrevSnap.Data;
+									S->SetAnimation(PrevSnap.bHadSNI ? PrevSnap.Asset.Get() : PrevSnap.Data.AnimToPlay.Get());
+									S->SetPlayRate(PrevSnap.Rate);
+									S->SetPosition(PrevSnap.Time, false);
+									if (PrevSnap.bPlay) S->Play(PrevSnap.bLoop); else S->Stop();
+								}
+								else
+								{
+									S->AnimationData = PrevSnap.Data;
+									S->SetAnimationMode(PrevSnap.Mode);
+								}
+								S->TickAnimation(0.0f, false);
+								if (USkeletalMeshComponent* S2 = WeakSkel.Get(); IsValid(S2))
+								{
+									S2->RefreshBoneTransforms(nullptr);
+									if (USkeletalMeshComponent* S3 = WeakSkel.Get(); IsValid(S3))
+									{
+										FinalizeBoneTransformsAndRefreshFollowers(S3, true);
+										if (USkeletalMeshComponent* S4 = WeakSkel.Get(); IsValid(S4)) ResetClothSimulationAfterPoseRestore(S4);
+									}
+								}
+							}
+							else if (SavedLiveCS.Num() > 0 && S->GetSkeletalMeshAsset() && SavedLiveCS.Num() == S->GetSkeletalMeshAsset()->GetRefSkeleton().GetNum())
+							{
+								WriteComponentSpaceTransformsAndRefreshFollowers(S, SavedLiveCS);
+								if (USkeletalMeshComponent* S4 = WeakSkel.Get(); IsValid(S4)) ResetClothSimulationAfterPoseRestore(S4);
 							}
 							else
 							{
-								S->AnimationData = PrevSnap.Data;
-								S->SetAnimationMode(PrevSnap.Mode);
-							}
-							S->TickAnimation(0.0f, false);
-							if (USkeletalMeshComponent* S2 = WeakSkel.Get(); IsValid(S2))
-							{
-								S2->RefreshBoneTransforms(nullptr);
-								if (USkeletalMeshComponent* S3 = WeakSkel.Get(); IsValid(S3))
+								if (S->GetAnimInstance() != nullptr) S->TickAnimation(0.0f, false);
+								if (USkeletalMeshComponent* S2 = WeakSkel.Get(); IsValid(S2))
 								{
-									FinalizeBoneTransformsAndRefreshFollowers(S3, true);
-									if (USkeletalMeshComponent* S4 = WeakSkel.Get(); IsValid(S4)) ResetClothSimulationAfterPoseRestore(S4);
+									S2->RefreshBoneTransforms(nullptr);
+									if (USkeletalMeshComponent* S3 = WeakSkel.Get(); IsValid(S3))
+									{
+										FinalizeBoneTransformsAndRefreshFollowers(S3, true);
+										if (USkeletalMeshComponent* S4 = WeakSkel.Get(); IsValid(S4)) ResetClothSimulationAfterPoseRestore(S4);
+									}
 								}
 							}
 						}
@@ -2599,6 +2640,7 @@ namespace ADO_NS
 			FCaptureSession Sess(SkelComp->GetWorld(), SafeRes);
 			if (OptionalPoseAnimation != nullptr)
 			{
+				bModifiedAnimMode = true;
 				const float ClipLen = FMath::Max(OptionalPoseAnimation->GetPlayLength(), 0.05f);
 				const float SafeNeutralT = FMath::Clamp(Config.NeutralTimeSec, 0.0f, ClipLen);
 				SkelComp->SetAnimationMode(EAnimationMode::AnimationSingleNode);
@@ -2708,12 +2750,23 @@ namespace ADO_NS
 			}
 			else
 			{
-				// Synthetic ArmsOverhead pose directly on the skeletal mesh's component-space bone transforms
+				// Synthetic ArmsOverhead pose directly on the skeletal mesh's live component-space bone transforms
+				// (preserving any non-bind live pose, manual pose, or physics-blended pose instead of snapping back to RefPose!)
 				Report.AppliedPoseDeltaMode = TEXT("SyntheticArmsOverhead");
-				SkelComp->RefreshBoneTransforms(nullptr);
-				if (!WeakSkel.IsValid()) return FailClosed(TEXT("POSE_DELTA_UNREADABLE_GEOMETRY"), TEXT("Component became invalid during neutral refresh."));
-				FinalizeBoneTransformsAndRefreshFollowers(WeakSkel.Get(), true);
-				if (!WeakSkel.IsValid()) return FailClosed(TEXT("POSE_DELTA_UNREADABLE_GEOMETRY"), TEXT("Component became invalid during neutral finalize."));
+				if (!bHadPreCallLiveCS)
+				{
+					SkelComp->RefreshBoneTransforms(nullptr);
+					if (!WeakSkel.IsValid()) return FailClosed(TEXT("POSE_DELTA_UNREADABLE_GEOMETRY"), TEXT("Component became invalid during neutral refresh."));
+					FinalizeBoneTransformsAndRefreshFollowers(WeakSkel.Get(), true);
+					if (!WeakSkel.IsValid()) return FailClosed(TEXT("POSE_DELTA_UNREADABLE_GEOMETRY"), TEXT("Component became invalid during neutral finalize."));
+					if (const USkeletalMesh* RefreshedMesh = WeakSkel->GetSkeletalMeshAsset();
+						RefreshedMesh &&
+						FSkelBoneValidAccessor::IsValidLivePose(WeakSkel.Get()) &&
+						WeakSkel->GetComponentSpaceTransforms().Num() == RefreshedMesh->GetRefSkeleton().GetNum())
+					{
+						SavedLiveCS = WeakSkel->GetComponentSpaceTransforms();
+					}
+				}
 				Sess.PrepareFrameForComponents({ WeakSkel.Get() });
 				if (!WeakSkel.IsValid()) return FailClosed(TEXT("POSE_DELTA_UNREADABLE_GEOMETRY"), TEXT("Component became invalid during neutral capture."));
 				if (const FActualGpuMeshReadbackData* GN = Sess.GetOrReadGeometry(WeakSkel.Get()); GN && WeakSkel.IsValid())
@@ -2723,8 +2776,12 @@ namespace ADO_NS
 					bGotNeutral = ExtractPoseLandmarksFromGeom(WeakSkel.Get(), *GN, NeutralLM, NeutralViz, false);
 				}
 				if (!WeakSkel.IsValid()) return FailClosed(TEXT("POSE_DELTA_UNREADABLE_GEOMETRY"), TEXT("Component became invalid before synthetic pose."));
-
-				const FReferenceSkeleton& RefSkel = WeakSkel->GetSkeletalMeshAsset()->GetRefSkeleton();
+				USkeletalMesh* LiveSkelAsset = WeakSkel->GetSkeletalMeshAsset();
+				if (!IsValid(LiveSkelAsset))
+				{
+					return FailClosed(TEXT("POSE_DELTA_UNREADABLE_GEOMETRY"), TEXT("SkeletalMesh asset cleared during neutral capture."));
+				}
+				const FReferenceSkeleton& RefSkel = LiveSkelAsset->GetRefSkeleton();
 				const TArray<FTransform>& BaseRefLocal = RefSkel.GetRefBonePose();
 				const int32 NumB = BaseRefLocal.Num();
 
@@ -2769,12 +2826,33 @@ namespace ADO_NS
 					}
 				}
 
+				// Build NeutralCS & bone-local BaseLocal from the live skeletal pose captured for NeutralLM
+				// (falling back to RefPose only when live ComponentSpaceTransforms are absent/degenerate).
 				TArray<FTransform> NeutralCS;
+				TArray<FTransform> BaseLocal;
 				NeutralCS.SetNum(NumB);
+				BaseLocal.SetNum(NumB);
+				const bool bHasLivePose = (SavedLiveCS.Num() == NumB);
 				for (int32 b = 0; b < NumB; ++b)
 				{
 					const int32 P = RefSkel.GetParentIndex(b);
-					NeutralCS[b] = (P >= 0 && P < b) ? (BaseRefLocal[b] * NeutralCS[P]) : BaseRefLocal[b];
+					if (bHasLivePose)
+					{
+						NeutralCS[b] = SavedLiveCS[b];
+						if (P >= 0 && P < b && NeutralCS[P].GetScale3D().GetAbsMin() > 1.0e-5)
+						{
+							BaseLocal[b] = NeutralCS[b].GetRelativeTransform(NeutralCS[P]);
+						}
+						else
+						{
+							BaseLocal[b] = (P >= 0 && P < b) ? BaseRefLocal[b] : NeutralCS[b];
+						}
+					}
+					else
+					{
+						BaseLocal[b] = BaseRefLocal[b];
+						NeutralCS[b] = (P >= 0 && P < b) ? (BaseLocal[b] * NeutralCS[P]) : BaseLocal[b];
+					}
 				}
 
 				const FIntrinsicCharacterFrame BaseFrame = DeriveIntrinsicCharacterFrame(WeakSkel.Get(), true);
@@ -2785,7 +2863,8 @@ namespace ADO_NS
 				const FVector SafeUpCS = UpLocal.IsNearlyZero() ? FVector::UpVector : UpLocal;
 
 				// Derive exact rig-agnostic sign AND clamped abduction delta (<= 175 deg total elevation from -Up)
-				// directly from NeutralCS upperarm->lowerarm direction so A-pose and T-pose rigs never fold past 180 deg!
+				// strictly in the coronal rotation plane (perpendicular to SafeFwdCS) from NeutralCS upperarm->lowerarm
+				// so forward-pitched live poses, A-pose, and T-pose rigs never fold past 180 deg across the midline!
 				const float RequestedDeg = FMath::Clamp(Config.SyntheticArmRaiseDeg, 20.0f, 175.0f);
 				auto ComputeSideRaise = [&](int32 UIdx, int32 LIdx, float DefaultSign, float& OutSign, float& OutClampedDeg)
 				{
@@ -2796,11 +2875,19 @@ namespace ADO_NS
 						const FVector ArmDir = (NeutralCS[LIdx].GetLocation() - NeutralCS[UIdx].GetLocation()).GetSafeNormal();
 						if (!ArmDir.IsNearlyZero())
 						{
+							const FVector ArmPerpRaw = ArmDir - SafeFwdCS * FVector::DotProduct(ArmDir, SafeFwdCS);
+							if (ArmPerpRaw.SizeSquared() < 1.0e-4)
+							{
+								// Arm points almost straight along SafeFwdCS — rotating around SafeFwdCS would only roll axially
+								OutClampedDeg = 0.0f;
+								return;
+							}
+							const FVector ArmPerp = ArmPerpRaw.GetSafeNormal();
 							const float NeutralElevDeg = static_cast<float>(FMath::RadiansToDegrees(
-								FMath::Acos(FMath::Clamp(FVector::DotProduct(ArmDir, -SafeUpCS), -1.0, 1.0))));
+								FMath::Acos(FMath::Clamp(FVector::DotProduct(ArmPerp, -SafeUpCS), -1.0, 1.0))));
 							OutClampedDeg = FMath::Clamp(FMath::Min(RequestedDeg, 175.0f - NeutralElevDeg), 0.0f, RequestedDeg);
-							const FVector PlusDir = FQuat(SafeFwdCS, FMath::DegreesToRadians(OutClampedDeg * 0.5f)).RotateVector(ArmDir);
-							const FVector MinusDir = FQuat(SafeFwdCS, FMath::DegreesToRadians(-OutClampedDeg * 0.5f)).RotateVector(ArmDir);
+							const FVector PlusDir = FQuat(SafeFwdCS, FMath::DegreesToRadians(OutClampedDeg * 0.5f)).RotateVector(ArmPerp);
+							const FVector MinusDir = FQuat(SafeFwdCS, FMath::DegreesToRadians(-OutClampedDeg * 0.5f)).RotateVector(ArmPerp);
 							OutSign = (FVector::DotProduct(PlusDir, SafeUpCS) >= FVector::DotProduct(MinusDir, SafeUpCS)) ? 1.0f : -1.0f;
 						}
 					}
@@ -2814,7 +2901,7 @@ namespace ADO_NS
 				CompPose.SetNum(NumB);
 				for (int32 b = 0; b < NumB; ++b)
 				{
-					FTransform Loc = BaseRefLocal[b];
+					FTransform Loc = BaseLocal[b];
 					const int32 P = RefSkel.GetParentIndex(b);
 					float ApplyDeg = 0.0f;
 					if (b == ClavL) ApplyDeg = SignL * (DegL * 0.18f);
