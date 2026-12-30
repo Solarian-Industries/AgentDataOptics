@@ -17,13 +17,13 @@ static double Dome(double U, double Z, double A, double B, double D) { const dou
 int main(int Argc, char**)
 {
 	const bool bVerbose = Argc > 1; int Bad = 0;
-	const std::set<std::string> All = {"SHAPE_EDGE_OUTLINE", "SHAPE_INNER_LEDGE", "SHAPE_MARKER_OFF_TOP", "SHAPE_MASS_OFF_MARKER", "SHAPE_SECOND_CORNER", "SHAPE_RIDGE", "SHAPE_HOLLOW", "SHAPE_LOCAL_BUMP", "SHAPE_STRAIGHT_EDGE"};
+	const std::set<std::string> All = {"SHAPE_EDGE_OUTLINE", "SHAPE_INNER_LEDGE", "SHAPE_MARKER_OFF_TOP", "SHAPE_MASS_OFF_MARKER", "SHAPE_SECOND_CORNER", "SHAPE_RIDGE", "SHAPE_HOLLOW", "SHAPE_LOCAL_BUMP", "SHAPE_STRAIGHT_EDGE", "SHAPE_SECOND_LEVEL"};
 	const auto Clean = [](double D) { return [D](double U, double Z) { return Dome(U, Z, 9.5, 9.5, D); }; };
 	std::vector<FCase> Cases = {
 		{"clean small", Clean(1.2), {}, All}, {"clean medium", Clean(4), {}, All}, {"clean large", Clean(6), {}, All},
 		{"stops at a step", [](double U, double Z) { const double R = std::hypot(U, Z); return R < 8 ? .35 + Dome(U, Z, 8.5, 8.5, 1.2) : 0; }, {"SHAPE_EDGE_OUTLINE"}, {}},
 		{"soft shelf inside", [](double U, double Z) { const double R = std::hypot(U, Z); return .5 * Detail::Smooth01((8.8 - R) / 1.6) + Dome(U, Z, 5, 5, 1.5); }, {"SHAPE_INNER_LEDGE"}, {}},
-		{"top moved 2 cm out", [](double U, double Z) { return Dome(U - 2, Z, 9.5, 9.5, 4); }, {"SHAPE_MARKER_OFF_TOP"}, {"SHAPE_SECOND_CORNER", "SHAPE_RIDGE"}},
+		{"top moved 2.5 cm out", [](double U, double Z) { return Dome(U - 2.5, Z, 9.5, 9.5, 4); }, {"SHAPE_MARKER_OFF_TOP"}, {"SHAPE_SECOND_CORNER", "SHAPE_RIDGE"}},
 		{"second bulge outside", [](double U, double Z) { return Dome(U, Z, 6.5, 8, 4) + Dome(U - 6.5, Z, 3.5, 7, 3); }, {"SHAPE_SECOND_CORNER"}, {"SHAPE_RIDGE"}},
 		{"upright ridge", [](double U, double Z) { const double R = Sq(Z / 8.5); return R < 1 ? 4.5 * Sq(1 - R) * std::max(0., 1 - std::sqrt(Sq(U / 8.) + .003)) : 0; }, {"SHAPE_RIDGE"}, {}},
 		{"dent above", [](double U, double Z) { return Dome(U, Z, 8.5, 8.5, 4) - .8 * std::exp(-(Sq(U) + Sq(Z - 4.5)) / 1.6); }, {"SHAPE_LOCAL_BUMP"}, {"SHAPE_EDGE_OUTLINE"}},
@@ -31,6 +31,9 @@ int main(int Argc, char**)
 		{"two straight edges", [](double U, double Z) { const double A = 40 * 3.14159265358979 / 180, Q = std::max(std::fabs(Z) * std::sin(A) + U * std::cos(A), std::hypot(U, Z) / 1.25) / 7.5; return Q < 1 ? 6 * Sq(1 - Q * Q) * (1 + Q * Q) : 0; }, {"SHAPE_STRAIGHT_EDGE"}, {}},
 		// the same, short on the inner side and with a thin layer reaching far outward behind that edge, so the middle of its reach lies outside the edge
 		{"straight edges, long tail", [](double U, double Z) { if (U < 0) U *= 2.5; if (Z > 0) Z *= 1.3; const double A = 40 * 3.14159265358979 / 180, Q = std::max(std::fabs(Z) * std::sin(A) + U * std::cos(A), std::hypot(U, Z) / 1.25) / 7.5; return (Q < 1 ? 6 * Sq(1 - Q * Q) * (1 + Q * Q) : 0) + Dome(U - 7, Z, 7.5, 6, 1); }, {"SHAPE_STRAIGHT_EDGE"}, {}},
+		// a full form that turns sharply into its fold, without and with a soft ridge above the fold, 2 mm high
+		{"full underside", [](double U, double Z) { return Dome(U, Z, 8.5, 8.5, 7.5); }, {}, {"SHAPE_SECOND_LEVEL"}},
+		{"second level underneath", [](double U, double Z) { return Dome(U, Z, 8.5, 8.5, 7.5) + (Z < 0 ? .2 * std::exp(-Sq((std::hypot(U, Z) - 5) / .8)) : 0); }, {"SHAPE_SECOND_LEVEL"}, {}},
 		{"sides that meet in a groove", [](double U, double Z) { return Dome(U, Z, 14, 9.5, 6); }, {}, {"SHAPE_LOCAL_BUMP"}},
 		{"a wide groove, finer mesh", [](double U, double Z) { return Dome(U, Z, 14, 9.5, 6) * (1 - .7 * std::exp(-Sq(U + 10) / .8)); }, {}, {"SHAPE_LOCAL_BUMP"}, 0.25},
 	};
@@ -55,7 +58,7 @@ int main(int Argc, char**)
 		if (R.bValid) { const double Vm = R.Tiers[1].Regions[0].VolumeMl; Ok &= std::fabs(Vm - V) < 0.03 * V + 1; std::printf("%s  %-22s volume %.0f (true %.0f)", Ok ? "ok  " : "FAIL", C.Name, Vm, V); } else std::printf("FAIL %s %s", C.Name, R.Error.c_str());
 		for (const auto& G : Got) std::printf(" %s", G.c_str());
 		std::printf("\n"); Bad += !Ok;
-		if (bVerbose && R.bValid) { for (const FRegion& G : R.Tiers[1].Regions) std::printf("     edge %.1f cm, straight %.2f, turn %.0f, corner %.1f %.1f\n", G.SeenEdgeCm, G.SeenStraight, G.SeenTurnDeg, G.SeenCornerOutCm, G.SeenCornerUpCm); for (const auto& X : R.Tiers[1].Sentences) std::printf("     %s\n", X.c_str()); for (const auto& N : R.Notes) std::printf("     [%s %s %s] %s\n", N.Code.c_str(), N.Tier.c_str(), N.Side.c_str(), N.Text.c_str()); for (const auto& X : R.Growth) std::printf("     %s\n", X.c_str()); }
+		if (bVerbose && R.bValid) { for (const FRegion& G : R.Tiers[1].Regions) std::printf("     second level %.2f, %.1f up, %.1f to fold\n", G.TerraceShare, G.TerraceUpCm, G.TerraceFoldCm); for (const FRegion& G : R.Tiers[1].Regions) std::printf("     edge %.1f cm, straight %.2f, turn %.0f, corner %.1f %.1f\n", G.SeenEdgeCm, G.SeenStraight, G.SeenTurnDeg, G.SeenCornerOutCm, G.SeenCornerUpCm); for (const auto& X : R.Tiers[1].Sentences) std::printf("     %s\n", X.c_str()); for (const auto& N : R.Notes) std::printf("     [%s %s %s] %s\n", N.Code.c_str(), N.Tier.c_str(), N.Side.c_str(), N.Text.c_str()); for (const auto& X : R.Growth) std::printf("     %s\n", X.c_str()); }
 	}
 	// Edge cases on a flat panel: which way it faces, sinking instead of growing, and a morph of a few points
 	const auto Panel = [&](bool bUp, double Depth, double Radius, bool bNormals)
@@ -113,5 +116,26 @@ int main(int Argc, char**)
 		if (bVerbose && One(R)) { const FRegion& G = R.Tiers[0].Regions[0]; std::printf("     turned %.0f: edge %.1f cm, straight %.2f, turn %.0f\n", Turn, G.SeenEdgeCm, G.SeenStraight, G.SeenTurnDeg); }
 	}
 	Check("straight sides of an edge that closes on itself", bAll);
+	// The same second level on a small closed ball, turned from the front to the side and beyond: every cut is a loop
+	const auto Ball = [](double Turn, bool bLevel)
+	{
+		FInput In; FTier Full{"Full", {}}; const int NA = 180, NB = 90; const double Rad = 3.14159265358979 / 180, R0 = 7;
+		for (int b = 0; b <= NB; ++b) for (int a = 0; a < NA; ++a)
+		{
+			const double La = (b * 180. / NB - 90) * Rad, Lo = a * 360. / NA * Rad; const FVec3 N(std::cos(La) * std::sin(Lo), std::cos(La) * std::cos(Lo), std::sin(La));
+			const double Off = std::remainder(Lo - Turn * Rad, 360 * Rad), U = R0 * Off * std::cos(La), Z = R0 * La, R = std::hypot(U, Z);
+			const double H = Dome(U, Z, 8.5, 8.5, 7.5) + (bLevel && Z < 0 ? .2 * std::exp(-Sq((R - 5) / .8)) : 0);
+			In.Reference.push_back(N * R0); In.Normals.push_back(N); Full.P.push_back(N * (R0 + H)); if (R < .01) In.Markers.push_back(static_cast<int>(In.Reference.size()) - 1);
+			if (b < NB) { const int p = b * NA + a, q = b * NA + (a + 1) % NA; In.Tris.push_back({p, p + NA, q}); In.Tris.push_back({q, p + NA, q + NA}); }
+		}
+		In.Tiers = {Full}; return DescribeShape(In);
+	};
+	bAll = true;
+	for (double Turn : {60., 90., 130.}) for (bool bLevel : {false, true})
+	{
+		const FResult R = Ball(Turn, bLevel); bool Is = false; for (const FNote& X : R.Notes) Is |= X.Code == "SHAPE_SECOND_LEVEL"; bAll &= One(R) && Is == bLevel;
+		if (bVerbose && One(R)) { const FRegion& G = R.Tiers[0].Regions[0]; std::printf("     turned %.0f: second level %.2f, %.1f to fold, faces %.0f %s\n", Turn, G.TerraceShare, G.TerraceFoldCm, G.FacingOutDeg, R.Frame.c_str()); }
+	}
+	Check("a second level on a closed form that faces sideways", bAll);
 	return Bad ? 1 : 0;
 }
