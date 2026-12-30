@@ -14,7 +14,7 @@ using namespace ADO_NS::ShapeDescription;
 
 int main(int Argc, char** Argv)
 {
-	if (Argc < 2) { std::fprintf(stderr, "usage: describe_shape <file> [--notes | --numbers]\n"); return 2; }
+	if (Argc < 2) { std::fprintf(stderr, "usage: describe_shape <file> [--notes | --numbers | --outlines | --lines | --edge] [marker radius]\n"); return 2; }
 	std::ifstream F(Argv[1]); FInput In; std::string Word; size_t N = 0;
 	while (F >> Word)
 	{
@@ -46,6 +46,12 @@ int main(int Argc, char** Argv)
 		std::printf("tier,side,kind,length,share,off,from_out,from_up,to_out,to_up,bend,wide\n");
 		for (const FTierResult& T : R.Tiers) for (const FRegion& G : T.Regions) for (const FLine& L : G.Lines)
 			std::printf("%s,%s,%s,%.1f,%.2f,%.2f,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f\n", T.Name.c_str(), G.Side.c_str(), L.Kind, L.LengthCm, L.Share, L.OffCm, L.FromOutCm, L.FromUpCm, L.ToOutCm, L.ToUpCm, L.BendDegPerCm, L.WideCm);
+		return 0;
+	}
+	if (Argc > 2 && !std::strcmp(Argv[2], "--edge"))
+	{
+		std::printf("tier,side,edge_cm,straight_share,turn_deg,corner_out,corner_up\n");
+		for (const FTierResult& T : R.Tiers) for (const FRegion& G : T.Regions) std::printf("%s,%s,%.1f,%.2f,%.0f,%.1f,%.1f\n", T.Name.c_str(), G.Side.c_str(), G.SeenEdgeCm, G.SeenStraight, G.SeenTurnDeg, G.SeenCornerOutCm, G.SeenCornerUpCm);
 		return 0;
 	}
 	if (Argc > 2 && !std::strcmp(Argv[2], "--outlines"))

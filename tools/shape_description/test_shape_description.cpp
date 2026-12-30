@@ -17,7 +17,7 @@ static double Dome(double U, double Z, double A, double B, double D) { const dou
 int main(int Argc, char**)
 {
 	const bool bVerbose = Argc > 1; const double S = 0.5; const int NU = 100, NZ = 72; int Bad = 0;
-	const std::set<std::string> All = {"SHAPE_EDGE_OUTLINE", "SHAPE_INNER_LEDGE", "SHAPE_MARKER_OFF_TOP", "SHAPE_MASS_OFF_MARKER", "SHAPE_SECOND_CORNER", "SHAPE_RIDGE", "SHAPE_HOLLOW", "SHAPE_LOCAL_BUMP"};
+	const std::set<std::string> All = {"SHAPE_EDGE_OUTLINE", "SHAPE_INNER_LEDGE", "SHAPE_MARKER_OFF_TOP", "SHAPE_MASS_OFF_MARKER", "SHAPE_SECOND_CORNER", "SHAPE_RIDGE", "SHAPE_HOLLOW", "SHAPE_LOCAL_BUMP", "SHAPE_STRAIGHT_EDGE"};
 	const auto Clean = [](double D) { return [D](double U, double Z) { return Dome(U, Z, 9.5, 9.5, D); }; };
 	std::vector<FCase> Cases = {
 		{"clean small", Clean(1.2), {}, All}, {"clean medium", Clean(4), {}, All}, {"clean large", Clean(6), {}, All},
@@ -27,6 +27,8 @@ int main(int Argc, char**)
 		{"second bulge outside", [](double U, double Z) { return Dome(U, Z, 6.5, 8, 4) + Dome(U - 6.5, Z, 3.5, 7, 3); }, {"SHAPE_SECOND_CORNER"}, {"SHAPE_RIDGE"}},
 		{"upright ridge", [](double U, double Z) { const double R = Sq(Z / 8.5); return R < 1 ? 4.5 * Sq(1 - R) * std::max(0., 1 - std::sqrt(Sq(U / 8.) + .003)) : 0; }, {"SHAPE_RIDGE"}, {}},
 		{"dent above", [](double U, double Z) { return Dome(U, Z, 8.5, 8.5, 4) - .8 * std::exp(-(Sq(U) + Sq(Z - 4.5)) / 1.6); }, {"SHAPE_LOCAL_BUMP"}, {"SHAPE_EDGE_OUTLINE"}},
+		// on the curved wall the outer side turns out of sight, so a viewer in front sees an edge there: two straight lines meeting at a corner
+		{"two straight edges", [](double U, double Z) { const double A = 40 * 3.14159265358979 / 180, Q = std::max(std::fabs(Z) * std::sin(A) + U * std::cos(A), std::hypot(U, Z) / 1.25) / 7.5; return Q < 1 ? 6 * Sq(1 - Q * Q) * (1 + Q * Q) : 0; }, {"SHAPE_STRAIGHT_EDGE"}, {}},
 	};
 	for (const FCase& C : Cases)
 	{
@@ -46,7 +48,7 @@ int main(int Argc, char**)
 		if (R.bValid) { const double Vm = R.Tiers[1].Regions[0].VolumeMl; Ok &= std::fabs(Vm - V) < 0.03 * V + 1; std::printf("%s  %-22s volume %.0f (true %.0f)", Ok ? "ok  " : "FAIL", C.Name, Vm, V); } else std::printf("FAIL %s %s", C.Name, R.Error.c_str());
 		for (const auto& G : Got) std::printf(" %s", G.c_str());
 		std::printf("\n"); Bad += !Ok;
-		if (bVerbose && R.bValid) { for (const auto& X : R.Tiers[1].Sentences) std::printf("     %s\n", X.c_str()); for (const auto& N : R.Notes) std::printf("     [%s %s %s] %s\n", N.Code.c_str(), N.Tier.c_str(), N.Side.c_str(), N.Text.c_str()); for (const auto& X : R.Growth) std::printf("     %s\n", X.c_str()); }
+		if (bVerbose && R.bValid) { for (const FRegion& G : R.Tiers[1].Regions) std::printf("     edge %.1f cm, straight %.2f, turn %.0f, corner %.1f %.1f\n", G.SeenEdgeCm, G.SeenStraight, G.SeenTurnDeg, G.SeenCornerOutCm, G.SeenCornerUpCm); for (const auto& X : R.Tiers[1].Sentences) std::printf("     %s\n", X.c_str()); for (const auto& N : R.Notes) std::printf("     [%s %s %s] %s\n", N.Code.c_str(), N.Tier.c_str(), N.Side.c_str(), N.Text.c_str()); for (const auto& X : R.Growth) std::printf("     %s\n", X.c_str()); }
 	}
 	// Edge cases on a flat panel: which way it faces, sinking instead of growing, and a morph of a few points
 	const auto Panel = [&](bool bUp, double Depth, double Radius, bool bNormals)
