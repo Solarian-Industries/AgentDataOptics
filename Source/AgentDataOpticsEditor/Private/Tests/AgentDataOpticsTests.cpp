@@ -6922,6 +6922,7 @@ bool FADOBugHunt4Wave2RegressionsTest::RunTest(const FString& Parameters)
 			}
 			Skel->RecreateBoneTree(Mesh);
 			Mesh->SetSkeleton(Skel);
+			Mesh->CalculateInvRefMatrices();
 
 			FSkeletalMeshLODInfo& Lod0 = Mesh->AddLODInfo();
 			Lod0.BuildSettings.bRecomputeNormals = false;
