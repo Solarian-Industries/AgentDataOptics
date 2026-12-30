@@ -235,140 +235,6 @@ namespace ADO_NS
 			return static_cast<float>(FMath::RadiansToDegrees(FMath::Acos(FMath::Clamp(FVector::DotProduct(NA, NB), -1.0, 1.0))));
 		}
 
-		struct FSimpleTriGrid
-		{
-			struct FTri { FVector P0, P1, P2, OutN; bool bNearHemOrFloor = false; };
-			TArray<FTri> Tris;
-			TMap<FIntVector, TArray<int32, TInlineAllocator<8>>> Cells;
-			FVector Origin = FVector::ZeroVector;
-			double CellSizeCm = 3.5;
-
-			void Build(
-				const FActualGpuMeshReadbackData& Mesh,
-				const FVector& InOrigin,
-				double InCellCm = 3.5,
-				const TBitArray<>* HemNeighborVerts = nullptr,
-				double FloorPoolMaxZ = -DBL_MAX)
-			{
-				Tris.Reset();
-				Cells.Reset();
-				Origin = InOrigin;
-				CellSizeCm = FMath::Max(InCellCm, 1.0);
-				const bool bHasHemMask = (HemNeighborVerts != nullptr && HemNeighborVerts->Num() == Mesh.WorldPositions.Num());
-				for (int32 t = 0; t + 2 < Mesh.Indices.Num(); t += 3)
-				{
-					const int32 I0 = static_cast<int32>(Mesh.Indices[t]);
-					const int32 I1 = static_cast<int32>(Mesh.Indices[t + 1]);
-					const int32 I2 = static_cast<int32>(Mesh.Indices[t + 2]);
-					if (!Mesh.WorldPositions.IsValidIndex(I0) || !Mesh.WorldPositions.IsValidIndex(I1) || !Mesh.WorldPositions.IsValidIndex(I2)) continue;
-					if (Mesh.ValidSectionVertexMask.IsValidIndex(I0) && !Mesh.ValidSectionVertexMask[I0]) continue;
-					if (Mesh.ValidSectionVertexMask.IsValidIndex(I1) && !Mesh.ValidSectionVertexMask[I1]) continue;
-					if (Mesh.ValidSectionVertexMask.IsValidIndex(I2) && !Mesh.ValidSectionVertexMask[I2]) continue;
-					const FVector& P0 = Mesh.WorldPositions[I0];
-					const FVector& P1 = Mesh.WorldPositions[I1];
-					const FVector& P2 = Mesh.WorldPositions[I2];
-					if (P0.ContainsNaN() || P1.ContainsNaN() || P2.ContainsNaN()) continue;
-					FVector FN = FVector::CrossProduct(P2 - P0, P1 - P0).GetSafeNormal();
-					if (FN.IsNearlyZero()) continue;
-					if (Mesh.WorldNormals.IsValidIndex(I0) && Mesh.WorldNormals.IsValidIndex(I1) && Mesh.WorldNormals.IsValidIndex(I2))
-					{
-						const FVector AvgN = (Mesh.WorldNormals[I0] + Mesh.WorldNormals[I1] + Mesh.WorldNormals[I2]).GetSafeNormal();
-						if (!AvgN.IsNearlyZero() && FVector::DotProduct(FN, AvgN) < 0.0) FN = -FN;
-					}
-					const bool bNearHem = bHasHemMask && ((*HemNeighborVerts)[I0] || (*HemNeighborVerts)[I1] || (*HemNeighborVerts)[I2]);
-					const bool bOnFloor = (FMath::Max3(P0.Z, P1.Z, P2.Z) <= FloorPoolMaxZ);
-					const int32 TIdx = Tris.Add({ P0, P1, P2, FN, bNearHem || bOnFloor });
-					const FBox B = (FBox(ForceInit) + P0 + P1 + P2).ExpandBy(0.25);
-					const FVector RMin = B.Min - Origin;
-					const FVector RMax = B.Max - Origin;
-					const FIntVector CMin(FMath::FloorToInt(RMin.X / CellSizeCm), FMath::FloorToInt(RMin.Y / CellSizeCm), FMath::FloorToInt(RMin.Z / CellSizeCm));
-					const FIntVector CMax(FMath::FloorToInt(RMax.X / CellSizeCm), FMath::FloorToInt(RMax.Y / CellSizeCm), FMath::FloorToInt(RMax.Z / CellSizeCm));
-					if ((CMax.X - CMin.X) > 24 || (CMax.Y - CMin.Y) > 24 || (CMax.Z - CMin.Z) > 24) continue;
-					for (int32 cz = CMin.Z; cz <= CMax.Z; ++cz)
-						for (int32 cy = CMin.Y; cy <= CMax.Y; ++cy)
-							for (int32 cx = CMin.X; cx <= CMax.X; ++cx)
-								Cells.FindOrAdd(FIntVector(cx, cy, cz)).Add(TIdx);
-				}
-			}
-
-			// Returns true if query point BP (with outward normal BN) has a same-facing shell triangle strictly behind it
-			// within [-1.80 cm .. -0.15 cm] and NO outer shell triangle outside it within [-0.15 cm .. +6.0 cm].
-			// When bIgnoreHemOrFloorTris is true (used for bare foot/ankle/toe vertices), triangles along the open bottom
-			// hem border or resting flat in the floor pool do not count as submerged pokes, while interior non-hem garment
-			// triangles pierced by a foot still fail.
-			bool IsBodyPointPokingOutOfGarment(const FVector& BP, const FVector& BN, float& OutPenDepthMm, bool bIgnoreHemOrFloorTris = false) const
-			{
-				OutPenDepthMm = 0.0f;
-				if (Tris.Num() == 0 || BN.IsNearlyZero()) return false;
-				TSet<int32> Tested;
-				bool bHasOuter = false;
-				bool bHasSubmerged = false;
-				double DeepestNegCm = 0.0;
-
-				auto RayTri = [](const FVector& Orig, const FVector& Dir, const FTri& Tri, double& OutT) -> bool
-				{
-					const FVector E1 = Tri.P1 - Tri.P0;
-					const FVector E2 = Tri.P2 - Tri.P0;
-					const FVector PVec = FVector::CrossProduct(Dir, E2);
-					const double Det = FVector::DotProduct(E1, PVec);
-					if (FMath::Abs(Det) < 1.0e-8) return false;
-					const double InvDet = 1.0 / Det;
-					const FVector TVec = Orig - Tri.P0;
-					const double U = FVector::DotProduct(TVec, PVec) * InvDet;
-					if (U < -1.0e-4 || U > 1.0001) return false;
-					const FVector QVec = FVector::CrossProduct(TVec, E1);
-					const double V = FVector::DotProduct(Dir, QVec) * InvDet;
-					if (V < -1.0e-4 || (U + V) > 1.0001) return false;
-					OutT = FVector::DotProduct(E2, QVec) * InvDet;
-					return true;
-				};
-
-				for (int32 step = -1; step <= 2; ++step)
-				{
-					const FVector SRel = (BP + BN * (static_cast<double>(step) * 1.5)) - Origin;
-					const FIntVector C(FMath::FloorToInt(SRel.X / CellSizeCm), FMath::FloorToInt(SRel.Y / CellSizeCm), FMath::FloorToInt(SRel.Z / CellSizeCm));
-					for (int32 dz = -1; dz <= 1; ++dz)
-					{
-						for (int32 dy = -1; dy <= 1; ++dy)
-						{
-							for (int32 dx = -1; dx <= 1; ++dx)
-							{
-								if (const auto* Bucket = Cells.Find(C + FIntVector(dx, dy, dz)))
-								{
-									for (int32 TIdx : *Bucket)
-									{
-										bool bSeen = false;
-										Tested.Add(TIdx, &bSeen);
-										if (bSeen) continue;
-										const FTri& GT = Tris[TIdx];
-										if (FVector::DotProduct(GT.OutN, BN) < 0.50) continue;
-										double HitT = 0.0;
-										if (!RayTri(BP, BN, GT, HitT)) continue;
-										if (HitT >= -0.15 && HitT <= 6.0) { bHasOuter = true; break; }
-										if (HitT < -0.15 && HitT >= -1.80 && !(bIgnoreHemOrFloorTris && GT.bNearHemOrFloor))
-										{
-											bHasSubmerged = true;
-											DeepestNegCm = FMath::Min(DeepestNegCm, HitT);
-										}
-									}
-								}
-								if (bHasOuter) break;
-							}
-							if (bHasOuter) break;
-						}
-						if (bHasOuter) break;
-					}
-					if (bHasOuter) break;
-				}
-				if (bHasSubmerged && !bHasOuter)
-				{
-					OutPenDepthMm = static_cast<float>(-DeepestNegCm * 10.0);
-					return true;
-				}
-				return false;
-			}
-		};
-
 		/**
 		 * Live simulation points (world space) of every cloth asset on Garment, before any GPU pass, and which of them are free
 		 * to move. @return an empty string, or why the points could not be read.
@@ -2359,7 +2225,7 @@ namespace ADO_NS
 			// bare feet ignore open bottom-hem border & floor-pooled skirt triangles while interior foot pokes still fail!)
 			if (cp > 0 && (TorsoPitchDeg >= 30.0f || MaxHipFlex >= 55.0f || MaxKneeFlex >= 75.0f))
 			{
-				ExtremePoseInternal::FSimpleTriGrid GarmGrid;
+				FSurfaceTriangleGrid GarmGrid;
 				GarmGrid.Build(
 					GarmGeo,
 					PelvisW,
@@ -2393,7 +2259,7 @@ namespace ADO_NS
 					if (bNearHem) continue;
 
 					float PenMm = 0.0f;
-					if (GarmGrid.IsBodyPointPokingOutOfGarment(BP, BN, PenMm, /*bIgnoreHemOrFloorTris=*/bIsFootVert))
+					if (GarmGrid.IsSkinThroughCloth(BP, BN, PenMm, /*bIgnoreHemOrFloorTris=*/bIsFootVert))
 					{
 						const bool bNearKneeBone = (bGotKneeL && FVector::DistSquared(BP, KneeLW) <= 22.0 * 22.0) ||
 							(bGotKneeR && FVector::DistSquared(BP, KneeRW) <= 22.0 * 22.0);
@@ -2422,6 +2288,10 @@ namespace ADO_NS
 						Off.Detail = FString::Printf(TEXT("cp=%d(t=%.2fs) %s v=%d Pen=%.1fmm World=(%.1f,%.1f,%.1f)"), cp, TargetT, *Off.IssueType, bv, PenMm, BP.X, BP.Y, BP.Z);
 						PushBoundedOpticsOffender(AllOffenders, MoveTemp(Off), 32);
 					}
+				}
+				for (FOpticsVertexOffender& Off : AllOffenders)
+				{
+					if (Off.FrameIndex == cp && Off.BoneName.IsEmpty()) Off.BoneName = FindNearestBoneName(WeakBodySkinned.Get(), Off.LocationCm);
 				}
 			}
 
@@ -3913,7 +3783,7 @@ namespace ADO_NS
 				const bool bNotArmHead = !(bUseBodyMask && BodyArmHeadVertMask[bv]);
 				TorsoBodyGeo.ValidSectionVertexMask[bv] = bValidSec && bNotArmHead;
 			}
-			ExtremePoseInternal::FSimpleTriGrid BodyGrid;
+			FSurfaceTriangleGrid BodyGrid;
 			BodyGrid.Build(TorsoBodyGeo, TorsoOrigin, 3.5);
 			FIntVector BodyGridCellMin(INT32_MAX, INT32_MAX, INT32_MAX);
 			FIntVector BodyGridCellMax(INT32_MIN, INT32_MIN, INT32_MIN);
@@ -3942,7 +3812,7 @@ namespace ADO_NS
 								{
 									for (int32 TIdx : *Bucket)
 									{
-										const ExtremePoseInternal::FSimpleTriGrid::FTri& T = BodyGrid.Tris[TIdx];
+										const FSurfaceTriangleGrid::FTri& T = BodyGrid.Tris[TIdx];
 										const FVector Closest = FMath::ClosestPointOnTriangleToPoint(PtW, T.P0, T.P1, T.P2);
 										BestD2 = FMath::Min(BestD2, FVector::DistSquared(PtW, Closest));
 									}
@@ -4300,7 +4170,7 @@ namespace ADO_NS
 										bool bAlready = false;
 										SeenTris.Add(TIdx, &bAlready);
 										if (bAlready) continue;
-										const ExtremePoseInternal::FSimpleTriGrid::FTri& BT = BodyGrid.Tris[TIdx];
+										const FSurfaceTriangleGrid::FTri& BT = BodyGrid.Tris[TIdx];
 										if (FVector::DotProduct(BT.OutN, TorsoFwd) < 0.20) continue; // Anterior chest/breast triangles
 										double HitT = 0.0;
 										FVector HitP = FVector::ZeroVector;

@@ -596,6 +596,53 @@ namespace ADO_NS
 		TArrayView<const int32> CandidateTriIndices,
 		const TFunctionRef<bool(int32 TriIdx, FVector& OutP0, FVector& OutP1, FVector& OutP2, FVector& OutUnitNormal)>& GetTriangleFn);
 
+	/** Limits for FSurfaceTriangleGrid::IsSkinThroughCloth. Every lens uses these defaults, so two lenses never disagree about one point. */
+	struct FSkinThroughClothLimits
+	{
+		/** Skin less than this far outside the cloth is grazing contact, not a fault. 1 mm, as in AuditGarmentFit. */
+		double MinDepthCm = 0.10;
+		/** Cloth deeper under the skin than this belongs to another part of the body or another layer. */
+		double MaxDepthCm = 1.80;
+		/** Cloth up to this far outside the skin still covers it. */
+		double CoverReachCm = 6.0;
+		/** Only cloth facing roughly the same way as the skin counts. */
+		double MinFacingDot = 0.50;
+	};
+
+	/**
+	 * Triangles of one drawn mesh in a uniform grid, for asking about the surface near a point.
+	 * IsSkinThroughCloth is the one shared answer to "does skin show through the cloth here?". A lens chooses which
+	 * skin points to ask about (its body region, its distance from hems and cuffs) and how many it tolerates.
+	 */
+	class ADO_API FSurfaceTriangleGrid
+	{
+	public:
+		struct FTri { FVector P0, P1, P2, OutN; bool bNearHemOrFloor = false; };
+		TArray<FTri> Tris;
+		TMap<FIntVector, TArray<int32, TInlineAllocator<8>>> Cells;
+		FVector Origin = FVector::ZeroVector;
+		double CellSizeCm = 3.5;
+
+		/** Triangles touching HemNeighborVerts, or lying wholly at or below FloorPoolMaxZ, are marked bNearHemOrFloor. */
+		void Build(
+			const FActualGpuMeshReadbackData& Mesh,
+			const FVector& InOrigin,
+			double InCellCm = 3.5,
+			const TBitArray<>* HemNeighborVerts = nullptr,
+			double FloorPoolMaxZ = -DBL_MAX);
+
+		/**
+		 * True when cloth facing the same way as the skin lies just under it and no cloth covers it from outside.
+		 * With bIgnoreHemOrFloorTris (bare feet), cloth marked bNearHemOrFloor cannot be the cloth under the skin.
+		 */
+		bool IsSkinThroughCloth(
+			const FVector& SkinPt,
+			const FVector& UnitSkinNormal,
+			float& OutDepthMm,
+			bool bIgnoreHemOrFloorTris = false,
+			const FSkinThroughClothLimits& Limits = FSkinThroughClothLimits()) const;
+	};
+
 	// -------------------------------------------------------------------------
 	// 5. Structured Offender Sorting & Machine-Readable SummaryJson Serialization
 	// -------------------------------------------------------------------------

@@ -5,7 +5,7 @@ description: Ensure every UE plugin, subsystem UFUNCTION, CLI lens, and new feat
 
 # Plugin & Tool Agent Discoverability (Source-Less MCP/Python Standard)
 
-Assume the AI agent driving a compiled/Fab UE plugin or CLI tool **does not have access to C++ source code** — it only sees UE Python/MCP reflection (`help(unreal.<Subsystem>)`, `UFUNCTION` tooltips), runtime self-discovery calls, and bundled `AgentSkills/`.
+Assume the AI agent driving a compiled/Fab UE plugin or CLI tool **does not have access to C++ source code** — it only sees UE Python/MCP reflection (`help(unreal.<Subsystem>)`, `UFUNCTION` tooltips), runtime self-discovery calls, and bundled `Skills/`.
 
 Whenever creating a new plugin, adding or modifying any Blueprint/Python/MCP `UFUNCTION`, adding a new `UPROPERTY` output metric, or shipping a new CLI lens:
 
@@ -16,9 +16,10 @@ Whenever creating a new plugin, adding or modifying any Blueprint/Python/MCP `UF
 2. **Runtime Self-Discovery Entry Point (`GetAgentCapabilitiesJson` / `GetAgentQuickstartGuide`)**:
    - Every agent-facing `UEditorSubsystem` MUST expose a zero-argument `GetAgentCapabilitiesJson()` (and/or `GetAgentQuickstartGuide()`) `UFUNCTION` that returns live environment facts at runtime: running UE version, GPU RHI vs. `-NullRHI` status, compiled feature flags (`ADO_WITH_*`, etc.), available tool/lens names, failure code definitions, and canonical workflows — so a source-less MCP agent can orient itself in one call.
 
-3. **Same-Turn Bundled `AgentSkills/<skill>/SKILL.md` Sync**:
-   - Ship a focused `AgentSkills/<skill>/SKILL.md` inside every plugin repository and update it **in the same turn** whenever adding new `UFUNCTION`s, lenses, presets, or failure codes.
+3. **Same-Turn Bundled `Skills/` Sync**:
+   - Ship a focused `SKILL.md` under `Skills/` in every plugin and update it **in the same turn** whenever adding new `UFUNCTION`s, lenses, presets, or failure codes.
+   - The folder must be `Skills/` in the plugin root. Unreal's native MCP (`ListSkills` / `GetSkills`) reads only that folder; `AgentSkills/` is a copy for other tools. Give each skill a `description`, or `ListSkills` may leave it out.
    - Mirror updated plugin skills to workspace `.agents/skills/` (and `.cursor/skills/` where present).
 
 4. **Fab / Binary Packaging Parity (`Config/FilterPlugin.ini`)**:
-   - Ensure every distributable plugin's `Config/FilterPlugin.ini` includes `/AgentSkills/...` (and `/docs/...`, `/README.md`) so `RunUAT BuildPlugin` and Fab releases always package the agent instructions alongside compiled binaries.
+   - Ensure every distributable plugin's `Config/FilterPlugin.ini` includes `/Skills/...` (and `/docs/...`, `/README.md`) so `RunUAT BuildPlugin` and Fab releases always package the agent instructions alongside compiled binaries.
