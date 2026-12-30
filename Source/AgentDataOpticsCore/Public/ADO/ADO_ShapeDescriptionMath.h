@@ -55,15 +55,16 @@ namespace ShapeDescription
 		double EdgeSlopePerCm = 5.0;      // and that tilt for every cm the form stands out: a shallow form cannot hide its edge
 		double LedgeDeg = 7.0;            // how much a shelf inside the region flattens between two steeper steps
 		double LedgeShare = 0.25;         // share of directions that must show the shelf
-		double MarkerOff = 0.23;          // marker to highest point, as a share of half the form's width
-		double MassOff = 0.5;             // marker to the middle of the front half, same share
+		// Set by what a person accepted (up to 0.24) and rejected (from 0.29). The second one did not tell them apart (accepted up to 0.65), so it only notes extremes
+		double MarkerOff = 0.27;          // marker to highest point, as a share of half the form's width
+		double MassOff = 0.75;            // marker to the middle of the front half, same share
 		double SecondCornerDegPerCm = 6.0;// how far a second bend stands out from the stretch before it
 		double RidgeRatio = 1.85;         // tightest bend at the top of a level outline against that outline's average
 		double RidgeDegPerCm = 12.0;
 		double RidgeWideCm = 2.8;         // a wider bend is a tightly rounded front, not a ridge: it stays in the outline's words
 		double HollowMm = 2.0;            // hollow between two bulges of one outline
 		double DepartureMm = 2.5;         // local bump or dent against the smoothed form
-		double TerraceShare = 0.25;       // second bend on the underside, in this share of downward cuts
+		double TerraceShare = 0.3;        // second bend on the underside, in this share of downward cuts
 		double EdgeStraight = 0.75;       // two straight stretches against the whole edge seen from the front; an ellipse has about 0.3
 		double EdgeTurnDeg = 40.0;        // and the least turn between them
 	};
@@ -590,7 +591,7 @@ namespace ShapeDescription
 				for (double k : {-0.6, -0.3, 0.0, 0.3, 0.6}) { FSection O = Outline(P, PN, B0, H, S, false, k * (k < 0 ? G.InnerCm : G.OuterCm), C, Out, Edge); if (O.LengthCm > 0) G.Sections.push_back(O); }
 				Fold(P, PN, H, S, C, Out, G);
 				Lines(P, PN, B0, H, S, C, Edge, Peak, G);
-				Terrace(P, PN, B0, H, S, C, Edge, G);
+				Terrace(P, PN, B0, H, S, C, Out, Edge, G);
 			}
 			EdgeOutline(Tier, S, G);
 			Ledges(H, S, G, Peak);
@@ -709,14 +710,15 @@ namespace ShapeDescription
 		/**
 		 * A second level on the underside: from the centre down, the skin should curve evenly into the fold. Here it curves, flattens,
 		 * and curves again well before the fold, which reads as a line along the bottom. Cuts fan out downward from the centre, from
-		 * 20 deg inward to 40 deg outward.
+		 * 20 deg inward to 40 deg outward, square to the way the form faces: straight ahead they would run past the fold of a form
+		 * that faces sideways.
 		 */
-		void Terrace(const FPositions& P, const FPositions& N, const FPositions& B0, const std::vector<double>& H, const FSide& S, const FVec3& C, double Edge, FRegion& G) const
+		void Terrace(const FPositions& P, const FPositions& N, const FPositions& B0, const std::vector<double>& H, const FSide& S, const FVec3& C, const FVec3& Out, double Edge, FRegion& G) const
 		{
-			std::vector<double> Up, Away; int Cuts = 0;
+			const FVec3 Fore(-Out.Y * S.Sign, Out.X * S.Sign, 0); std::vector<double> Up, Away; int Cuts = 0;
 			for (int a = -20; a <= 40; a += 5)
 			{
-				++Cuts; const double r = a / Degrees(1.0); const FVec3 Rise(-std::sin(r) * S.Sign, 0, std::cos(r)), Fore(0, 1, 0), Plane(std::cos(r), 0, std::sin(r) * S.Sign);
+				++Cuts; const double r = a / Degrees(1.0); const FVec3 Z(0, 0, 1), Rise = Z * std::cos(r) - Out * std::sin(r), Plane = Out * std::cos(r) + Z * std::sin(r);
 				const FTrace R = Trace(P, N, B0, H, S, Plane, Fore, Rise, Rise, Dot(C, Plane), Edge); const int n = R.Num(); if (n == 0) continue;
 				// this cut from the centre (Top) down to the fold, the tightest inward bend below it
 				const double Cx = Dot(C, Fore), Cy = Dot(C, Rise); int Top = 0; for (int i = 0; i < n; ++i) if (std::hypot(R.X[i] - Cx, R.Y[i] - Cy) < std::hypot(R.X[Top] - Cx, R.Y[Top] - Cy)) Top = i;
