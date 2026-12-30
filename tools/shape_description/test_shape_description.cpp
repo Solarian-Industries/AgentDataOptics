@@ -50,7 +50,7 @@ int main(int Argc, char**)
 		}
 		In.Tiers = {Half, Full}; const FResult R = DescribeShape(In); std::set<std::string> Got, Left, Right; for (const FNote& N : R.Notes) if (N.Tier == "Full") { Got.insert(N.Code); (N.Side == "left" ? Left : Right).insert(N.Code); }
 		bool Ok = Left == Right && R.bValid && R.Tiers[1].Regions.size() == 2; for (const auto& W : C.Want) Ok &= Got.count(W) > 0; for (const auto& W : C.Never) Ok &= Got.count(W) == 0;
-		if (R.bValid && std::strstr(C.Name, "groove")) for (const FRegion& G : R.Tiers[1].Regions) Ok &= G.Departures.empty(); // not even in the sentences
+		if (R.bValid && std::strstr(C.Name, "groove")) for (const FRegion& G : R.Tiers[1].Regions) for (const FDeparture& D : G.Departures) { Ok &= std::fabs(D.Mm) < 1.5; if (bVerbose) std::printf("     %.2f mm at %.1f %.1f\n", D.Mm, D.OutCm, D.UpCm); } // 1.5 mm is where the sentences start to mention them
 		double V = 0; for (int z = -400; z < 400; ++z) for (int u = -400; u < 600; ++u) { const double H = C.H(u * .025, z * .025); V += (H + H * H / 32) * .025 * .025; } // cylinder: a layer of height H over dU dZ
 		if (R.bValid) { const double Vm = R.Tiers[1].Regions[0].VolumeMl; Ok &= std::fabs(Vm - V) < 0.03 * V + 1; std::printf("%s  %-22s volume %.0f (true %.0f)", Ok ? "ok  " : "FAIL", C.Name, Vm, V); } else std::printf("FAIL %s %s", C.Name, R.Error.c_str());
 		for (const auto& G : Got) std::printf(" %s", G.c_str());
