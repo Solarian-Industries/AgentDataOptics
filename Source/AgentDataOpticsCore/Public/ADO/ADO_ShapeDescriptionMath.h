@@ -204,10 +204,10 @@ namespace ShapeDescription
 			return Fmt("%.1f cm from the centre, %s%s", R, Name, std::fabs(A) < 22.5 || std::fabs(A) > 157.5 ? "" : " side");
 		}
 
-		struct FOutlinePoint { FVec3 P, N; double Moved; };
+		struct FOutlinePoint { FVec3 P, N, Before; double Moved; }; // Before: where the same piece of skin sits on the reference
 
 		/** Cuts the mesh with a plane and follows the cut from triangle to triangle. */
-		inline std::vector<std::vector<FOutlinePoint>> Cut(const FPositions& P, const FPositions& N, const std::vector<double>& H, const std::vector<FTri>& T, const FVec3& Plane, double At)
+		inline std::vector<std::vector<FOutlinePoint>> Cut(const FPositions& P, const FPositions& N, const FPositions& B0, const std::vector<double>& H, const std::vector<FTri>& T, const FVec3& Plane, double At)
 		{
 			const auto C = [&Plane](const FVec3& V) { return Dot(V, Plane); };
 			std::map<std::pair<int, int>, int> Id; std::vector<FOutlinePoint> Pts; std::vector<std::vector<int>> Adj;
@@ -223,7 +223,7 @@ namespace ShapeDescription
 					if (It == Id.end())
 					{
 						const double x = C(P[a]) - At, y = C(P[b]) - At, w = x / (x - y);
-						Pts.push_back({P[a] + (P[b] - P[a]) * w, N[a] + (N[b] - N[a]) * w, H[a] + (H[b] - H[a]) * w}); Adj.push_back({});
+						Pts.push_back({P[a] + (P[b] - P[a]) * w, N[a] + (N[b] - N[a]) * w, B0[a] + (B0[b] - B0[a]) * w, H[a] + (H[b] - H[a]) * w}); Adj.push_back({});
 						It = Id.emplace(Key, static_cast<int>(Pts.size()) - 1).first;
 					}
 					Found[n++] = It->second;
@@ -353,12 +353,12 @@ namespace ShapeDescription
 			}
 		}
 
-		FSection Outline(const FPositions& P, const FPositions& N, const std::vector<double>& H, const FSide& S, bool bLevel, double Offset, const FVec3& C, const FVec3& Side, double Edge) const
+		FSection Outline(const FPositions& P, const FPositions& N, const FPositions& B0, const std::vector<double>& H, const FSide& S, bool bLevel, double Offset, const FVec3& C, const FVec3& Side, double Edge) const
 		{
 			FSection O; O.bLevel = bLevel; O.AtCm = Offset;
 			const FVec3 Plane = bLevel ? FVec3(0, 0, 1) : Side, E1 = bLevel ? FVec3(1, 0, 0) : FVec3(-Side.Y * S.Sign, Side.X * S.Sign, 0), E2 = bLevel ? FVec3(0, 1, 0) : FVec3(0, 0, 1);
 			std::vector<Detail::FOutlinePoint> Best; double Most = 0;
-			for (auto& L : Detail::Cut(P, N, H, T, Plane, Dot(C, Plane) + Offset + 1e-5))
+			for (auto& L : Detail::Cut(P, N, B0, H, T, Plane, Dot(C, Plane) + Offset + 1e-5))
 			{
 				// keep one stretch: this side only, from the first to the last moved point, plus a little still skin
 				double M = 0; for (size_t i = 1; i < L.size(); ++i) if (L[i].Moved > Edge && (S.bMiddle || L[i].P.X * S.Sign > 0)) M += Length(L[i].P - L[i - 1].P);
@@ -377,19 +377,30 @@ namespace ShapeDescription
 			// run from inner to outer, or from bottom to top
 			const double Dir = bLevel ? (Best.back().P.X - Best.front().P.X) * S.Sign : Best.back().P.Z - Best.front().P.Z; if (Dir < 0) std::reverse(Best.begin(), Best.end());
 
-			const double Step = 0.2; std::vector<double> X, Y, NX, NY; double Left = 0; FVec3 Prev = Best[0].P;
-			const auto Put = [&](const FVec3& p, const FVec3& n) { X.push_back(Dot(p, E1)); Y.push_back(Dot(p, E2)); NX.push_back(Dot(n, E1)); NY.push_back(Dot(n, E2)); };
-			Put(Best[0].P, Best[0].N);
-			for (size_t i = 1; i < Best.size(); ++i) { const double L = Length(Best[i].P - Prev); double At2 = Step - Left; while (At2 <= L) { const double w = At2 / L; Put(Prev + (Best[i].P - Prev) * w, Best[i - 1].N + (Best[i].N - Best[i - 1].N) * w); At2 += Step; } Left = L - (At2 - Step); Prev = Best[i].P; }
-			const int n = static_cast<int>(X.size()); if (n < 20) return O;
-			X = Detail::Blur(X, 0.5 / Step); Y = Detail::Blur(Y, 0.5 / Step); std::vector<double> K(n, 0.0);
-			for (int i = 1; i + 1 < n; ++i)
+			const double Step = 0.2; std::vector<double> X, Y, NX, NY, X0, Y0, Hs; double Left = 0;
+			const auto Put = [&](const FVec3& p, const FVec3& n, const FVec3& p0, double h) { X.push_back(Dot(p, E1)); Y.push_back(Dot(p, E2)); NX.push_back(Dot(n, E1)); NY.push_back(Dot(n, E2)); X0.push_back(Dot(p0, E1)); Y0.push_back(Dot(p0, E2)); Hs.push_back(h); };
+			Put(Best[0].P, Best[0].N, Best[0].Before, Best[0].Moved);
+			for (size_t i = 1; i < Best.size(); ++i)
 			{
-				const double ax = X[i] - X[i - 1], ay = Y[i] - Y[i - 1], bx = X[i + 1] - X[i], by = Y[i + 1] - Y[i], L = 0.5 * (std::hypot(ax, ay) + std::hypot(bx, by));
-				const double Turn = std::atan2(ax * by - ay * bx, ax * bx + ay * by), Out = ax * NY[i] - ay * NX[i]; // Out > 0: outside lies to the left of travel
-				K[i] = Degrees(Turn) / std::max(L, 1e-6) * (Out > 0 ? -1.0 : 1.0);
+				const Detail::FOutlinePoint &A = Best[i - 1], &B = Best[i]; const double L = Length(B.P - A.P); double At2 = Step - Left;
+				while (At2 <= L) { const double w = At2 / L; Put(A.P + (B.P - A.P) * w, A.N + (B.N - A.N) * w, A.Before + (B.Before - A.Before) * w, A.Moved + (B.Moved - A.Moved) * w); At2 += Step; }
+				Left = L - (At2 - Step);
 			}
-			K = Detail::Blur(K, 0.5 / Step);
+			const int n = static_cast<int>(X.size()); if (n < 20) return O;
+			// degrees per cm of this outline; for the reference, how much the same skin already turned there
+			const auto Bends = [&](std::vector<double>& U, std::vector<double>& V)
+			{
+				U = Detail::Blur(U, 0.5 / Step); V = Detail::Blur(V, 0.5 / Step); std::vector<double> B(n, 0.0);
+				for (int i = 1; i + 1 < n; ++i)
+				{
+					const double ax = U[i] - U[i - 1], ay = V[i] - V[i - 1], bx = U[i + 1] - U[i], by = V[i + 1] - V[i];
+					if (std::hypot(ax, ay) < 1e-4 || std::hypot(bx, by) < 1e-4) continue;
+					const double Turn = std::atan2(ax * by - ay * bx, ax * bx + ay * by), Out = ax * NY[i] - ay * NX[i]; // Out > 0: outside lies to the left of travel
+					B[i] = Degrees(Turn) / Step * (Out > 0 ? -1.0 : 1.0);
+				}
+				return Detail::Blur(B, 0.5 / Step);
+			};
+			const std::vector<double> K = Bends(X, Y), K0 = Bends(X0, Y0);
 			int Mid = 0; double D = 1e18; for (int i = 0; i < n; ++i) { const double d = std::hypot(X[i] - Dot(C, E1), Y[i] - Dot(C, E2)); if (d < D) { D = d; Mid = i; } }
 			const auto S0 = [&](int i) { return (i - Mid) * Step; };
 			// the rounded part lies between the two feet, where the outline turns inward to meet the surface around it
@@ -397,11 +408,15 @@ namespace ShapeDescription
 			if (l - f < 8) return O;
 			O.LengthCm = (l - f) * Step; int Top = f; for (int i = f; i <= l; ++i) if (K[i] > K[Top]) Top = i;
 			{ double Turn = 0, Wide = 0; for (int i = f; i <= l; ++i) if (K[i] > 2.0) { Turn += K[i]; ++Wide; } O.MeanBend = Turn / std::max(1.0, Wide); } O.MaxBend = K[Top]; O.MaxBendAtCm = S0(Top);
-			// a second corner: another local maximum, at least 3 cm from the tightest bend, with a calmer stretch between
-			for (int i = f + 1; i < l; ++i) if (std::abs(i - Top) * Step >= 3.0 && K[i] >= K[i - 1] && K[i] >= K[i + 1])
+			// the raised part: beyond it the outline belongs to the surface around the form, whose own bends are not faults
+			int hf = f, hl = l; { double Most2 = 0; for (int i = f; i <= l; ++i) Most2 = std::max(Most2, Hs[i]); while (hf < hl && Hs[hf] < 0.25 * Most2) ++hf; while (hl > hf && Hs[hl] < 0.25 * Most2) --hl; }
+			// a second corner: another local maximum, at least 3 cm from the tightest bend, with a calmer stretch between;
+			// less any second corner the reference already had there
+			for (int i = hf + 1; i < hl; ++i) if (std::abs(i - Top) * Step >= 3.0 && K[i] >= K[i - 1] && K[i] >= K[i + 1])
 			{
-				double Lo = K[i]; for (int j = std::min(i, Top); j <= std::max(i, Top); ++j) Lo = std::min(Lo, K[j]);
-				if (K[i] - Lo > O.SecondCorner) { O.SecondCorner = K[i] - Lo; O.SecondCornerAtCm = S0(i); }
+				double Lo = K[i], Lo0 = K0[i]; for (int j = std::min(i, Top); j <= std::max(i, Top); ++j) { Lo = std::min(Lo, K[j]); Lo0 = std::min(Lo0, K0[j]); }
+				double Was = Lo0; for (int j = std::max(0, i - 5); j <= std::min(n - 1, i + 5); ++j) Was = std::max(Was, K0[j]);
+				const double Rise = K[i] - Lo - (Was - Lo0); if (Rise > O.SecondCorner) { O.SecondCorner = Rise; O.SecondCornerAtCm = S0(i); }
 			}
 			std::string W; int i = f; bool bIn = false;
 			while (i <= l)
@@ -417,13 +432,15 @@ namespace ShapeDescription
 				}
 				i = j;
 			}
-			// hollows: how far the outline drops behind a straight edge laid across it
-			for (int p = f; p < l; )
+			// hollows: how far the outline drops behind a straight edge laid across it, inside the raised part only. The foot where
+			// the form meets the surface around it is hollow by nature. What the reference already had there is taken off.
+			for (int p = hf; p < hl; )
 			{
 				if (K[p] >= 0) { ++p; continue; }
-				int q = p; while (q < l && K[q] < 0) ++q;
+				int q = p; while (q < hl && K[q] < 0) ++q;
 				int u = p, v = q; bool bGo = true; double Deep = 0; int At3 = p;
-				while (bGo) { bGo = false; for (int k : {0, 1}) { int nu = k ? u : std::max(f, u - 1), nv = k ? std::min(l, v + 1) : v; if (nu == u && nv == v) continue; double Dm = 0; int Am = p; const double cx = X[nv] - X[nu], cy = Y[nv] - Y[nu], cl = std::max(1e-6, std::hypot(cx, cy)); for (int m = p; m <= q; ++m) { const double d = -((X[m] - X[nu]) * cy - (Y[m] - Y[nu]) * cx) / cl; const double s = cx * NY[m] - cy * NX[m] > 0 ? -1.0 : 1.0; if (s * d > Dm) { Dm = s * d; Am = m; } } if (Dm > Deep + 1e-6) { Deep = Dm; At3 = Am; u = nu; v = nv; bGo = true; } } }
+				while (bGo) { bGo = false; for (int k : {0, 1}) { int nu = k ? u : std::max(hf, u - 1), nv = k ? std::min(hl, v + 1) : v; if (nu == u && nv == v) continue; double Dm = 0; int Am = p; const double cx = X[nv] - X[nu], cy = Y[nv] - Y[nu], cl = std::max(1e-6, std::hypot(cx, cy)); for (int m = p; m <= q; ++m) { const double d = -((X[m] - X[nu]) * cy - (Y[m] - Y[nu]) * cx) / cl; const double s = cx * NY[m] - cy * NX[m] > 0 ? -1.0 : 1.0; if (s * d > Dm) { Dm = s * d; Am = m; } } if (Dm > Deep + 1e-6) { Deep = Dm; At3 = Am; u = nu; v = nv; bGo = true; } } }
+				{ const double cx = X0[v] - X0[u], cy = Y0[v] - Y0[u], cl = std::max(1e-6, std::hypot(cx, cy)), d = -((X0[At3] - X0[u]) * cy - (Y0[At3] - Y0[u]) * cx) / cl, s = cx * NY[At3] - cy * NX[At3] > 0 ? -1.0 : 1.0; Deep -= std::max(0.0, s * d); }
 				if (Deep * 10 > O.HollowMm) { O.HollowMm = Deep * 10; O.HollowAtCm = S0(At3); }
 				p = q + 1;
 			}
@@ -494,8 +511,8 @@ namespace ShapeDescription
 
 			if (Peak > 1.0)
 			{
-				for (double k : {-0.6, -0.3, 0.0, 0.3, 0.6}) { FSection O = Outline(P, PN, H, S, true, k * (k < 0 ? G.LowerCm : G.UpperCm), C, Out, Edge); if (O.LengthCm > 0) G.Sections.push_back(O); }
-				for (double k : {-0.6, -0.3, 0.0, 0.3, 0.6}) { FSection O = Outline(P, PN, H, S, false, k * (k < 0 ? G.InnerCm : G.OuterCm), C, Out, Edge); if (O.LengthCm > 0) G.Sections.push_back(O); }
+				for (double k : {-0.6, -0.3, 0.0, 0.3, 0.6}) { FSection O = Outline(P, PN, B0, H, S, true, k * (k < 0 ? G.LowerCm : G.UpperCm), C, Out, Edge); if (O.LengthCm > 0) G.Sections.push_back(O); }
+				for (double k : {-0.6, -0.3, 0.0, 0.3, 0.6}) { FSection O = Outline(P, PN, B0, H, S, false, k * (k < 0 ? G.InnerCm : G.OuterCm), C, Out, Edge); if (O.LengthCm > 0) G.Sections.push_back(O); }
 				Fold(P, PN, H, S, C, Out, G);
 			}
 			EdgeOutline(Tier, S, G);
@@ -507,7 +524,7 @@ namespace ShapeDescription
 		/** Sharpest inward turn below the centre: angle between the skin 0.5 cm to either side, along the upright outline through the centre. */
 		void Fold(const FPositions& P, const FPositions& N, const std::vector<double>& H, const FSide& S, const FVec3& C, const FVec3& Side, FRegion& G) const
 		{
-			for (const auto& L : Detail::Cut(P, N, H, T, Side, Dot(C, Side) + 1e-5))
+			for (const auto& L : Detail::Cut(P, N, P, H, T, Side, Dot(C, Side) + 1e-5))
 			{
 				std::vector<double> s(L.size(), 0.0); for (size_t i = 1; i < L.size(); ++i) s[i] = s[i - 1] + Length(L[i].P - L[i - 1].P);
 				for (size_t i = 1; i + 1 < L.size(); ++i)
@@ -613,15 +630,15 @@ namespace ShapeDescription
 			const double HalfWide = std::max(1.0, 0.5 * (G.InnerCm + G.OuterCm));
 			if (G.bHasMarker && std::hypot(G.TopOutCm, G.TopUpCm) > L.MarkerOff * HalfWide) Note("SHAPE_MARKER_OFF_TOP", "expect the marker to look out of place: the highest point is " + Offset(G.TopOutCm, G.TopUpCm) + " of it");
 			if (G.bHasMarker && std::hypot(G.MassOutCm, G.MassUpCm) > L.MassOff * HalfWide) Note("SHAPE_MASS_OFF_MARKER", "expect the marker to look off-centre on the form: the middle of the front half is " + Offset(G.MassOutCm, G.MassUpCm));
-			const FSection *Sc = nullptr, *Rd = nullptr, *Ho = nullptr; int Many = 0;
+			const FSection *Sc = nullptr, *Rd = nullptr, *Ho = nullptr; int Many = 0, Ridges = 0;
 			for (const FSection& O : G.Sections)
 			{
 				if (O.bLevel && O.SecondCorner > L.SecondCornerDegPerCm) { ++Many; if (!Sc || O.SecondCorner > Sc->SecondCorner) Sc = &O; }
-				if (O.bLevel && O.MaxBend > L.RidgeDegPerCm && O.MaxBend > L.RidgeRatio * O.MeanBend && std::fabs(O.MaxBendAtCm) < 2 && (!Rd || O.MaxBend > Rd->MaxBend)) Rd = &O;
+				if (O.bLevel && O.MaxBend > L.RidgeDegPerCm && O.MaxBend > L.RidgeRatio * O.MeanBend && std::fabs(O.MaxBendAtCm) < 2) { ++Ridges; if (!Rd || O.MaxBend > Rd->MaxBend) Rd = &O; }
 				if (O.HollowMm > L.HollowMm && (!Ho || O.HollowMm > Ho->HollowMm)) Ho = &O;
 			}
 			if (Sc) Note("SHAPE_SECOND_CORNER", Detail::Fmt("expect a second corner instead of one rounded form: %d level outline(s), clearest %+.1f cm from the centre on the outline at height %+.1f, after a stretch %.1f cm long that is nearly straight", Many, Sc->SecondCornerAtCm, Sc->AtCm, Sc->FlatCm));
-			if (Rd) Note("SHAPE_RIDGE", Detail::Fmt("expect a ridge or pointed look: the level outline at height %+.1f bends %.0f deg/cm near the centre against an average of %.0f", Rd->AtCm, Rd->MaxBend, Rd->MeanBend));
+			if (Rd && Ridges > 1) Note("SHAPE_RIDGE", Detail::Fmt("expect a ridge or pointed look: the level outline at height %+.1f bends %.0f deg/cm near the centre against an average of %.0f", Rd->AtCm, Rd->MaxBend, Rd->MeanBend));
 			if (Ho) Note("SHAPE_HOLLOW", Detail::Fmt("expect a hollow %.1f mm deep, %+.1f cm along the %s outline at %+.1f", Ho->HollowMm, Ho->HollowAtCm, Ho->bLevel ? "level" : "upright", Ho->AtCm));
 			for (const FDeparture& D : G.Departures) if (!D.bLowerEdge && std::fabs(D.Mm) > L.DepartureMm) { Note("SHAPE_LOCAL_BUMP", Detail::Fmt("expect a %s of %.1f mm, %s", D.Mm > 0 ? "bump" : "dent", std::fabs(D.Mm), D.Where.c_str())); break; }
 		}
