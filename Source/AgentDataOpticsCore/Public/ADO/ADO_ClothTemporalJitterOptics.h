@@ -83,6 +83,27 @@ namespace ADO_NS
 		/** Maximum allowed projected bust P95 pixel shimmer (px) at NPC conversation distance before flagging CLOTH_CONVERSATION_DISTANCE_BUST_JITTER (default 1.80 px; <= 0 disables). */
 		float MaxAllowedConversationPixelShimmerPx = 1.80f;
 
+		/**
+		 * When true, captures LowFreqWindowSec of extra frames after the jitter frames and measures slow (~0.5-4 Hz)
+		 * cloth-vs-skin wobble over the whole garment (default true). 2nd-difference jitter barely sees this motion.
+		 */
+		bool bEnableLowFreqWobble = true;
+
+		/** Simulated seconds captured for the slow-wobble measurement (default 2.0 s; capped at 120 extra frames, so slow-mo runs see less). */
+		float LowFreqWindowSec = 2.0f;
+
+		/** Maximum allowed slow wobble (mm peak-to-peak, worst-patch median) of cloth toward/away from the skin before flagging CLOTH_LOW_FREQ_WOBBLE_NORMAL (default 2.0 mm; <= 0 disables). */
+		float MaxAllowedLowFreqNormalWobbleMm = 2.0f;
+
+		/** Maximum allowed slow wobble (mm peak-to-peak, worst-patch median) of cloth sliding along the skin before flagging CLOTH_LOW_FREQ_WOBBLE_TANGENTIAL (default 3.0 mm; <= 0 disables). */
+		float MaxAllowedLowFreqTangentialWobbleMm = 3.0f;
+
+		/** Cloth within this distance (mm) of the skin counts as body-supported and is gated; farther cloth hangs free and is only reported (default 25.0 mm). */
+		float LowFreqContactGapMm = 25.0f;
+
+		/** The slow-wobble gates apply only while the body is near-idle: P95 skin travel (mm peak-to-peak, world space) must stay under this (default 60.0 mm; <= 0 always gates). */
+		float MaxIdleBodyTravelMm = 60.0f;
+
 		/** Whether to restore animation and cloth simulation states on exit (default true). */
 		bool bRestoreStateOnExit = true;
 
@@ -94,6 +115,41 @@ namespace ADO_NS
 
 		/** Optional external IKRetarget / CopyPoseFromMesh source driver USkeletalMeshComponent to scrub instead of overwriting Body's AnimationMode (auto-discovered via reflection when null). */
 		USkeletalMeshComponent* OptionalAnimationDriverComponent = nullptr;
+	};
+
+	/**
+	 * Slow cloth-vs-skin wobble over the whole garment. Every cloth vertex is tied to the skin triangle nearest to it at
+	 * the start of the window and measured in that triangle's own moving frame, so body motion is already subtracted.
+	 */
+	struct FClothLowFreqWobbleStats
+	{
+		bool bEvaluated = false;
+		/** Why the wobble was not evaluated or not gated (empty when it was). */
+		FString Note;
+		/** True when the body was near-idle, so the gates were applied. */
+		bool bGateApplied = false;
+		float WindowSec = 0.0f;
+		int32 SupportedVertexCount = 0;
+		int32 HangingVertexCount = 0;
+		/** Peak-to-peak mm. Worst = highest patch median (gated); P95 = over all supported vertices. */
+		float WorstNormalWobbleMm = 0.0f;
+		float WorstTangentialWobbleMm = 0.0f;
+		float P95NormalWobbleMm = 0.0f;
+		float P95TangentialWobbleMm = 0.0f;
+		/** Same worst patches measured on pre-deformer CPU cloth (-1 when unavailable). */
+		float CpuNormalWobbleMm = -1.0f;
+		float CpuTangentialWobbleMm = -1.0f;
+		/** One-way creep over the window (mm, P95). Reported separately and not gated: cloth still settling looks like this. */
+		float P95DriftMm = 0.0f;
+		/** World-space skin travel (mm peak-to-peak, P95) used for the near-idle test. */
+		float P95BodyTravelMm = 0.0f;
+		/** None, CpuClothSolver, GpuDeformer, BothCpuAndGpu, or Unknown (no CPU baseline). */
+		FString Source = TEXT("None");
+		/** Location only, never a gate input: nearest bone to the worst patch. */
+		FString WorstLocationBone;
+		int32 WorstVertexIndex = INDEX_NONE;
+		FVector WorstLocationCm = FVector::ZeroVector;
+		TArray<FString> FailureCodes;
 	};
 
 	struct FClothTemporalJitterReport
@@ -115,7 +171,9 @@ namespace ADO_NS
 		 * CLOTH_BODY_TISSUE_DRIVEN_JITTER,
 		 * CLOTH_UNATTRIBUTED_TEMPORAL_JITTER,
 		 * CLOTH_CONVERSATION_DISTANCE_BUST_JITTER,
-		 * CLOTH_SHADING_NORMAL_FLICKER_JITTER.
+		 * CLOTH_SHADING_NORMAL_FLICKER_JITTER,
+		 * CLOTH_LOW_FREQ_WOBBLE_NORMAL,
+		 * CLOTH_LOW_FREQ_WOBBLE_TANGENTIAL.
 		 */
 		FString FailureCode = TEXT("NONE");
 		TArray<FString> FailureCodes;
@@ -164,6 +222,9 @@ namespace ADO_NS
 		float BustPeakNormalFlickerDeg = 0.0f;
 		float PeakNormalFlickerDeg = 0.0f;
 
+		/** Slow (~0.5-4 Hz) cloth-vs-skin wobble over the whole garment. */
+		FClothLowFreqWobbleStats LowFreqWobble;
+
 		/** Region with peak temporal jitter: Bust, Shoulders, Waist, Skirt, Sleeves, Garment, or None. */
 		FString WorstJitterRegion = TEXT("None");
 
@@ -208,6 +269,21 @@ namespace ADO_NS
 		const TArray<double>* OptionalFrameTimesSec = nullptr,
 		const TArray<TArray<FVector>>* OptionalBodyBustPositions = nullptr,
 		const TBitArray<>* OptionalBodyBustMask = nullptr);
+
+	/**
+	 * Deterministic slow-wobble evaluator over recorded world-space frames (garment, optional pre-deformer CPU garment,
+	 * and full body with its triangle indices). Frames before StartFrame are ignored. Uses no anatomical region.
+	 */
+	ADO_API FClothLowFreqWobbleStats EvaluateClothLowFreqWobbleFromFrames(
+		const TArray<TArray<FVector>>& RenderedFramePositions,
+		const TArray<TArray<FVector>>* OptionalPreDeformerCpuPositions,
+		const TArray<TArray<FVector>>& BodyFramePositions,
+		const TArray<uint32>& BodyIndices,
+		const TArray<double>& FrameTimesSec,
+		const FClothTemporalJitterConfig& Config = FClothTemporalJitterConfig(),
+		const TBitArray<>* OptionalGarmentValidMask = nullptr,
+		const TBitArray<>* OptionalBodyValidMask = nullptr,
+		int32 StartFrame = 0);
 }
 
 #endif // ADO_WITH_CLOTH_TEMPORAL_JITTER

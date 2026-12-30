@@ -395,6 +395,11 @@ namespace ADO_NS
 			}
 			Root->SetNumberField(TEXT("peak_pelvis_gravity_drape_drop_mm"), PeakPelvisGravityDrapeDropMm);
 			Root->SetNumberField(TEXT("peak_posterior_pelvis_shelf_mm"), Report.PeakPosteriorPelvisShelfMm);
+			Root->SetNumberField(TEXT("sustained_upward_surface_loft_mm"), Report.SustainedUpwardSurfaceLoftMm);
+			Root->SetNumberField(TEXT("peak_upward_surface_loft_mm"), Report.PeakUpwardSurfaceLoftMm);
+			Root->SetNumberField(TEXT("peak_upward_surface_loft_p90_mm"), Report.PeakUpwardSurfaceLoftP90Mm);
+			Root->SetStringField(TEXT("worst_upward_loft_nearest_bone"), Report.WorstUpwardLoftNearestBone);
+			Root->SetNumberField(TEXT("worst_upward_loft_checkpoint"), Report.WorstUpwardLoftCheckpoint);
 			Root->SetNumberField(TEXT("worst_floor_submergence_mm"), Report.WorstFloorSubmergenceMm);
 			Root->SetNumberField(TEXT("peak_floor_pool_spread_cm"), Report.PeakFloorPoolSpreadCm);
 			Root->SetNumberField(TEXT("peak_seat_or_thigh_poke_vert_count"), Report.PeakSeatOrThighPokeVertCount);
@@ -552,6 +557,223 @@ namespace ADO_NS
 		}
 	}
 
+	FUpwardSurfaceLoftResult EvaluateUpwardSurfaceGravityLoft(
+		const FActualGpuMeshReadbackData& Body,
+		const FActualGpuMeshReadbackData& Garment,
+		const FExtremePoseOpticsConfig& Config)
+	{
+		constexpr double TopCellCm = 1.0;
+		constexpr double ClothCellCm = 2.0;
+		constexpr double MaxClothAboveCm = 12.0;     // farther cloth is a tent or another layer, not resting cloth
+		constexpr double MaxClothBelowCm = 1.0;      // slightly sunk cloth still counts as resting (clearance 0)
+		constexpr double MinClothUpDot = 0.35;       // near-vertical cloth hangs beside the skin, it does not rest on it
+		constexpr double TopLayerToleranceCm = 1.5;
+		constexpr int32 BridgeReachCells = 20;
+		constexpr int32 MaxEvaluated = 6000;
+		constexpr double PatchCellCm = 6.0;
+		constexpr int32 MinPatchSamples = 8;
+
+		FUpwardSurfaceLoftResult Out;
+		const int32 NumB = Body.WorldPositions.Num();
+		const int32 NumG = Garment.WorldPositions.Num();
+		if (NumB == 0 || NumG == 0 || Body.WorldNormals.Num() != NumB) return Out;
+
+		auto VertOk = [](const FActualGpuMeshReadbackData& M, int32 v) -> bool
+		{
+			return M.WorldPositions.IsValidIndex(v) && !M.WorldPositions[v].ContainsNaN() &&
+				(!M.ValidSectionVertexMask.IsValidIndex(v) || M.ValidSectionVertexMask[v]);
+		};
+		// Height of triangle ABC above (X, Y), when the point is inside its XY footprint.
+		auto HeightAt = [](const FVector& A, const FVector& B, const FVector& C, double X, double Y, double& OutZ) -> bool
+		{
+			const double Den = (B.Y - C.Y) * (A.X - C.X) + (C.X - B.X) * (A.Y - C.Y);
+			if (FMath::Abs(Den) < 1.0e-10) return false;
+			const double WA = ((B.Y - C.Y) * (X - C.X) + (C.X - B.X) * (Y - C.Y)) / Den;
+			const double WB = ((C.Y - A.Y) * (X - C.X) + (A.X - C.X) * (Y - C.Y)) / Den;
+			const double WC = 1.0 - WA - WB;
+			if (WA < -1.0e-6 || WB < -1.0e-6 || WC < -1.0e-6) return false;
+			OutZ = WA * A.Z + WB * B.Z + WC * C.Z;
+			return true;
+		};
+		auto CellXY = [](double X, double Y, double CellCm) -> FIntPoint
+		{
+			return FIntPoint(FMath::FloorToInt32(X / CellCm), FMath::FloorToInt32(Y / CellCm));
+		};
+
+		// Topmost skin height per 1 cm column, so skin shadowed by another body part above it is skipped.
+		TMap<FIntPoint, double> TopZ;
+		auto RaiseTop = [&TopZ](const FIntPoint& Key, double Z)
+		{
+			double& Cur = TopZ.FindOrAdd(Key, -DBL_MAX);
+			Cur = FMath::Max(Cur, Z);
+		};
+		for (int32 v = 0; v < NumB; ++v)
+		{
+			if (VertOk(Body, v)) RaiseTop(CellXY(Body.WorldPositions[v].X, Body.WorldPositions[v].Y, TopCellCm), Body.WorldPositions[v].Z);
+		}
+		for (int32 t = 0; t + 2 < Body.Indices.Num(); t += 3)
+		{
+			const int32 I0 = static_cast<int32>(Body.Indices[t]);
+			const int32 I1 = static_cast<int32>(Body.Indices[t + 1]);
+			const int32 I2 = static_cast<int32>(Body.Indices[t + 2]);
+			if (!VertOk(Body, I0) || !VertOk(Body, I1) || !VertOk(Body, I2)) continue;
+			const FVector& A = Body.WorldPositions[I0];
+			const FVector& B = Body.WorldPositions[I1];
+			const FVector& C = Body.WorldPositions[I2];
+			const FIntPoint Lo = CellXY(FMath::Min3(A.X, B.X, C.X), FMath::Min3(A.Y, B.Y, C.Y), TopCellCm);
+			const FIntPoint Hi = CellXY(FMath::Max3(A.X, B.X, C.X), FMath::Max3(A.Y, B.Y, C.Y), TopCellCm);
+			if (Hi.X - Lo.X > 64 || Hi.Y - Lo.Y > 64) continue;
+			for (int32 y = Lo.Y; y <= Hi.Y; ++y)
+				for (int32 x = Lo.X; x <= Hi.X; ++x)
+				{
+					double Z = 0.0;
+					if (HeightAt(A, B, C, (x + 0.5) * TopCellCm, (y + 0.5) * TopCellCm, Z)) RaiseTop(FIntPoint(x, y), Z);
+				}
+		}
+
+		// Cloth triangles that lie flat enough to rest on something, bucketed by XY column.
+		TMap<FIntPoint, TArray<int32>> ClothCells;
+		for (int32 t = 0; t + 2 < Garment.Indices.Num(); t += 3)
+		{
+			const int32 I0 = static_cast<int32>(Garment.Indices[t]);
+			const int32 I1 = static_cast<int32>(Garment.Indices[t + 1]);
+			const int32 I2 = static_cast<int32>(Garment.Indices[t + 2]);
+			if (!VertOk(Garment, I0) || !VertOk(Garment, I1) || !VertOk(Garment, I2)) continue;
+			const FVector& A = Garment.WorldPositions[I0];
+			const FVector& B = Garment.WorldPositions[I1];
+			const FVector& C = Garment.WorldPositions[I2];
+			const FVector N = FVector::CrossProduct(B - A, C - A).GetSafeNormal();
+			if (FMath::Abs(N.Z) < MinClothUpDot) continue;
+			const FIntPoint Lo = CellXY(FMath::Min3(A.X, B.X, C.X), FMath::Min3(A.Y, B.Y, C.Y), ClothCellCm);
+			const FIntPoint Hi = CellXY(FMath::Max3(A.X, B.X, C.X), FMath::Max3(A.Y, B.Y, C.Y), ClothCellCm);
+			if (Hi.X - Lo.X > 64 || Hi.Y - Lo.Y > 64) continue;
+			for (int32 y = Lo.Y; y <= Hi.Y; ++y)
+				for (int32 x = Lo.X; x <= Hi.X; ++x)
+					ClothCells.FindOrAdd(FIntPoint(x, y)).Add(t);
+		}
+
+		// Covered, topmost, upward-facing skin.
+		struct FSample { int32 Vert = 0; FVector P = FVector::ZeroVector; FVector N = FVector::UpVector; double GapCm = 0.0; };
+		TArray<FSample> Samples;
+		TMap<FIntPoint, int32> SupportAt;
+		for (int32 v = 0; v < NumB; ++v)
+		{
+			if (!VertOk(Body, v)) continue;
+			const FVector N = Body.WorldNormals[v].GetSafeNormal();
+			if (N.ContainsNaN() || N.Z < static_cast<double>(FMath::Clamp(Config.MinUpwardNormalDot, 0.1f, 0.99f))) continue;
+			const FVector& P = Body.WorldPositions[v];
+			const FIntPoint TopKey = CellXY(P.X, P.Y, TopCellCm);
+			if (const double* Top = TopZ.Find(TopKey); Top && *Top > P.Z + TopLayerToleranceCm) continue;
+			const TArray<int32>* Bucket = ClothCells.Find(CellXY(P.X, P.Y, ClothCellCm));
+			if (!Bucket) continue;
+			double BestGap = DBL_MAX;
+			for (int32 t : *Bucket)
+			{
+				double Z = 0.0;
+				if (!HeightAt(
+					Garment.WorldPositions[static_cast<int32>(Garment.Indices[t])],
+					Garment.WorldPositions[static_cast<int32>(Garment.Indices[t + 1])],
+					Garment.WorldPositions[static_cast<int32>(Garment.Indices[t + 2])], P.X, P.Y, Z)) continue;
+				const double Gap = Z - P.Z;
+				if (Gap >= -MaxClothBelowCm && Gap <= MaxClothAboveCm) BestGap = FMath::Min(BestGap, Gap);
+			}
+			if (BestGap > MaxClothAboveCm) continue;
+			FSample S;
+			S.Vert = v;
+			S.P = P;
+			S.N = N;
+			S.GapCm = FMath::Max(0.0, BestGap);
+			const int32 Idx = Samples.Add(S);
+			int32& Cur = SupportAt.FindOrAdd(TopKey, Idx);
+			if (Samples[Cur].P.Z < P.Z) Cur = Idx;
+		}
+		Out.SampleCount = Samples.Num();
+		if (Samples.Num() < MinPatchSamples) return Out;
+
+		// Height of the tightest straight span over the hollow containing S, from covered skin on opposite sides.
+		auto BridgeHeightCm = [&](const FSample& S) -> double
+		{
+			static const double Dirs[4][2] = { { 1.0, 0.0 }, { 0.0, 1.0 }, { 0.70710678, 0.70710678 }, { 0.70710678, -0.70710678 } };
+			double Best = 0.0;
+			for (const double (&D)[2] : Dirs)
+			{
+				// Lateral slope of the skin at S, used to cancel the sideways offset of a support inside its 1 cm cell.
+				const double LatSlope = -(S.N.X * -D[1] + S.N.Y * D[0]) / S.N.Z;
+				double DistPos[BridgeReachCells];
+				double RisePos[BridgeReachCells];
+				double DistNeg[BridgeReachCells];
+				double RiseNeg[BridgeReachCells];
+				int32 NumPos = 0;
+				int32 NumNeg = 0;
+				for (int32 Step = 2; Step <= BridgeReachCells; ++Step)
+				{
+					for (int32 Side = 0; Side < 2; ++Side)
+					{
+						const double Along = (Side == 0 ? 1.0 : -1.0) * Step * TopCellCm;
+						const int32* Hit = SupportAt.Find(CellXY(S.P.X + D[0] * Along, S.P.Y + D[1] * Along, TopCellCm));
+						if (!Hit) continue;
+						const FVector Rel = Samples[*Hit].P - S.P;
+						const double Dist = FMath::Abs(Rel.X * D[0] + Rel.Y * D[1]);
+						const double Lat = Rel.X * -D[1] + Rel.Y * D[0];
+						if (Dist < 0.5) continue;
+						const double Rise = Rel.Z - LatSlope * Lat;
+						if (Side == 0) { DistPos[NumPos] = Dist; RisePos[NumPos++] = Rise; }
+						else { DistNeg[NumNeg] = Dist; RiseNeg[NumNeg++] = Rise; }
+					}
+				}
+				for (int32 i = 0; i < NumPos; ++i)
+					for (int32 j = 0; j < NumNeg; ++j)
+						Best = FMath::Max(Best, (RisePos[i] * DistNeg[j] + RiseNeg[j] * DistPos[i]) / (DistPos[i] + DistNeg[j]));
+			}
+			return Best;
+		};
+
+		TArray<FVector> Pts;
+		TArray<float> LoftMm;
+		TArray<float> RawMm;
+		TArray<int32> Verts;
+		const int32 Stride = FMath::Max(1, FMath::DivideAndRoundUp(Samples.Num(), MaxEvaluated));
+		for (int32 i = 0; i < Samples.Num(); i += Stride)
+		{
+			const FSample& S = Samples[i];
+			const double BridgeCm = (S.GapCm > 0.1) ? BridgeHeightCm(S) : 0.0;
+			Pts.Add(S.P);
+			Verts.Add(S.Vert);
+			RawMm.Add(static_cast<float>(S.GapCm * S.N.Z * 10.0));
+			LoftMm.Add(static_cast<float>(FMath::Max(0.0, S.GapCm - BridgeCm) * S.N.Z * 10.0));
+		}
+		TArray<float> Sorted = LoftMm;
+		Sorted.Sort();
+		Out.LoftP90Mm = Sorted[FMath::Clamp(FMath::FloorToInt32(0.90f * static_cast<float>(Sorted.Num() - 1)), 0, Sorted.Num() - 1)];
+
+		TArray<int32> Patch;
+		if (!FindWorstPatchMedian(Pts, LoftMm, PatchCellCm, MinPatchSamples, Out.WorstPatchLoftMm, Patch))
+		{
+			// Body mesh too coarse for 6 cm patches: use the garment-wide P90 instead.
+			Out.WorstPatchLoftMm = Out.LoftP90Mm;
+			Patch.Reset();
+			for (int32 i = 0; i < Pts.Num(); ++i)
+			{
+				if (LoftMm[i] >= Out.LoftP90Mm) Patch.Add(i);
+			}
+		}
+		if (Patch.Num() > 0)
+		{
+			TArray<float> PatchRaw;
+			int32 Worst = Patch[0];
+			for (int32 k : Patch)
+			{
+				PatchRaw.Add(RawMm[k]);
+				if (LoftMm[k] > LoftMm[Worst]) Worst = k;
+			}
+			PatchRaw.Sort();
+			Out.WorstPatchRawGapMm = PatchRaw[PatchRaw.Num() / 2];
+			Out.WorstBodyVertexIndex = Verts[Worst];
+			Out.WorstLocationCm = Pts[Worst];
+		}
+		return Out;
+	}
+
 	FExtremePoseOpticsReport EvaluateExtremePoseFromCheckpoints(
 		const TArray<FExtremePoseCheckpointSample>& Checkpoints,
 		float BaselinePelvisHeightCm,
@@ -629,6 +851,23 @@ namespace ADO_NS
 			}
 		}
 
+		// Upward-facing loft must hold over two consecutive checkpoints, so cloth still falling into place is not flagged.
+		for (int32 i = 0; i < Checkpoints.Num(); ++i)
+		{
+			const FUpwardSurfaceLoftResult& Cur = Checkpoints[i].UpwardLoft;
+			if (Cur.SampleCount <= 0) continue;
+			Report.PeakUpwardSurfaceLoftMm = FMath::Max(Report.PeakUpwardSurfaceLoftMm, Cur.WorstPatchLoftMm);
+			Report.PeakUpwardSurfaceLoftP90Mm = FMath::Max(Report.PeakUpwardSurfaceLoftP90Mm, Cur.LoftP90Mm);
+			if (i == 0 || Checkpoints[i - 1].UpwardLoft.SampleCount <= 0) continue;
+			const float HeldMm = FMath::Min(Cur.WorstPatchLoftMm, Checkpoints[i - 1].UpwardLoft.WorstPatchLoftMm);
+			if (HeldMm > Report.SustainedUpwardSurfaceLoftMm)
+			{
+				Report.SustainedUpwardSurfaceLoftMm = HeldMm;
+				Report.WorstUpwardLoftCheckpoint = i;
+				Report.WorstUpwardLoftNearestBone = Checkpoints[i].UpwardLoftNearestBone;
+			}
+		}
+
 		// Stand-up recovery phase: after lowest crouched/kneeling trough, pelvis rises back to >= 82% of upright height!
 		// Normalize hem height by PelvisDeltaCm so small end-of-clip root height differences never false-fire snag rise!
 		if (bSawLowCrouchTrough && BaselinePelvisHeightCm > 30.0f)
@@ -665,6 +904,11 @@ namespace ADO_NS
 			Report.PeakPosteriorPelvisShelfMm > Config.MaxAllowedPosteriorPelvisShelfMm)
 		{
 			Report.FailureCodes.AddUnique(TEXT("EXTREME_POSE_REAR_PELVIS_SHELF_OVERHANG"));
+		}
+		if (Config.MaxAllowedUpwardSurfaceLoftMm > 0.0f &&
+			Report.SustainedUpwardSurfaceLoftMm > Config.MaxAllowedUpwardSurfaceLoftMm)
+		{
+			Report.FailureCodes.AddUnique(TEXT("EXTREME_POSE_UPWARD_SURFACE_GRAVITY_LOFT"));
 		}
 		if (Report.PeakSeatOrThighPokeVertCount >= 3)
 		{
@@ -1668,6 +1912,33 @@ namespace ADO_NS
 				}
 			}
 
+			// Cloth loft above any upward-facing skin. Region-agnostic: the same rule covers shoulders when standing, the
+			// back when on all fours and the thighs when seated.
+			if (BodySkinned != GarmentSkinned)
+			{
+				Samp.UpwardLoft = EvaluateUpwardSurfaceGravityLoft(BodyGeo, GarmGeo, Config);
+				if (Samp.UpwardLoft.WorstBodyVertexIndex != INDEX_NONE)
+				{
+					Samp.UpwardLoftNearestBone = FindNearestBoneName(WeakBodySkinned.Get(), Samp.UpwardLoft.WorstLocationCm);
+				}
+				if (Config.MaxAllowedUpwardSurfaceLoftMm > 0.0f && Samp.UpwardLoft.WorstPatchLoftMm > Config.MaxAllowedUpwardSurfaceLoftMm)
+				{
+					FOpticsVertexOffender Off;
+					Off.VertexIndex = Samp.UpwardLoft.WorstBodyVertexIndex;
+					Off.FrameIndex = cp;
+					Off.IssueType = TEXT("UPWARD_SURFACE_GRAVITY_LOFT");
+					Off.RegionName = Samp.UpwardLoftNearestBone;
+					Off.BoneName = Samp.UpwardLoftNearestBone;
+					Off.LocationCm = Samp.UpwardLoft.WorstLocationCm;
+					Off.SeverityMm = Samp.UpwardLoft.WorstPatchLoftMm;
+					Off.SecondaryMetricMm = Samp.UpwardLoft.WorstPatchRawGapMm;
+					Off.Detail = FString::Printf(
+						TEXT("cp=%d(t=%.2fs) cloth floats %.1fmm above upward-facing skin (raw gap %.1fmm) near bone %s World=(%.1f,%.1f,%.1f)"),
+						cp, TargetT, Off.SeverityMm, Off.SecondaryMetricMm, *Off.BoneName, Off.LocationCm.X, Off.LocationCm.Y, Off.LocationCm.Z);
+					PushBoundedOpticsOffender(AllOffenders, MoveTemp(Off), 32);
+				}
+			}
+
 			// 90-deg hip flexion rear-skirt board-hover & informational rear exposure rise (only on forward bow /
 			// high hip flexion — never mis-classifies front hem as "rear hem" during a backward arch!).
 			if (bGotPelvis && ((TorsoPitchDeg >= 40.0f && Samp.bTorsoFacingDown) || MaxHipFlex >= 65.0f) && HemVertIndices.Num() >= 6)
@@ -2043,7 +2314,7 @@ namespace ADO_NS
 		}
 
 		FinalReport.SummaryLog = FString::Printf(
-			TEXT("[AgentDataOptics — ExtremePose] %s (%s) Body=%s Garment=%s Anim=%s Style=%s Checkpoints=%d RHI=%s LiveCloth=%d | PeakPitch=%.1fdeg Hip=%.1fdeg Knee=%.1fdeg | GravTent=%.1fmm RearDrop=%.1fdeg(InfoExp=%.1fmm) RearShelf=%.1fmm PelvBal=%.1fmm | FloorSub=%.1fmm(Pool=%.1fcm,HemSelfInt=%d) HandGap=%.1fmm(Thumb=%.1fmm) StandSnap=%.1fmm(ResRise=%.1fmm) | PokeSeat=%d UpperAxilla=%d Knee=%d"),
+			TEXT("[AgentDataOptics — ExtremePose] %s (%s) Body=%s Garment=%s Anim=%s Style=%s Checkpoints=%d RHI=%s LiveCloth=%d | PeakPitch=%.1fdeg Hip=%.1fdeg Knee=%.1fdeg | GravTent=%.1fmm RearDrop=%.1fdeg(InfoExp=%.1fmm) RearShelf=%.1fmm UpLoft=%.1fmm(At=%s) PelvBal=%.1fmm | FloorSub=%.1fmm(Pool=%.1fcm,HemSelfInt=%d) HandGap=%.1fmm(Thumb=%.1fmm) StandSnap=%.1fmm(ResRise=%.1fmm) | PokeSeat=%d UpperAxilla=%d Knee=%d"),
 			FinalReport.bPassed ? TEXT("PASS") : TEXT("FAIL"),
 			*FinalReport.FailureCode,
 			*FinalReport.BodyTargetName,
@@ -2060,6 +2331,8 @@ namespace ADO_NS
 			FinalReport.MinRearHemGravityDropDeg,
 			FinalReport.PeakInformationalRearSkirtExposureMm,
 			FinalReport.PeakPosteriorPelvisShelfMm,
+			FinalReport.SustainedUpwardSurfaceLoftMm,
+			*FinalReport.WorstUpwardLoftNearestBone,
 			FinalReport.PeakPelvisFoldBalloonDeltaMm,
 			FinalReport.WorstFloorSubmergenceMm,
 			FinalReport.PeakFloorPoolSpreadCm,

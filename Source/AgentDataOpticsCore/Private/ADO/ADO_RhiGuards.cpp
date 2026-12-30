@@ -3052,6 +3052,25 @@ namespace ADO_NS
 		return true;
 	}
 
+	FString FindNearestBoneName(const USkinnedMeshComponent* SkinnedComp, const FVector& WorldPos)
+	{
+		FString Best;
+		if (!IsValid(SkinnedComp) || WorldPos.ContainsNaN()) return Best;
+		double BestDistSq = DBL_MAX;
+		for (int32 b = 0; b < SkinnedComp->GetNumBones(); ++b)
+		{
+			FTransform WorldXf;
+			if (!TryGetValidBoneWorldTransform(SkinnedComp, b, WorldXf)) continue;
+			const double DistSq = FVector::DistSquared(WorldXf.GetLocation(), WorldPos);
+			if (DistSq < BestDistSq)
+			{
+				BestDistSq = DistSq;
+				Best = SkinnedComp->GetBoneName(b).ToString();
+			}
+		}
+		return Best;
+	}
+
 	void ResolveHumanoidSkeletonLandmarks(
 		const USkinnedMeshComponent* SkinnedComp,
 		FHumanoidSkeletonLandmarks& OutLandmarks,

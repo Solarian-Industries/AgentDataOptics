@@ -8,8 +8,12 @@
 #include "ADO/ADO_PngStrip.h"
 #include "ADO/ADO_RhiGuards.h"
 
+#include "ADO/ADO_OpticsShared.h"
 #include "Animation/MeshDeformer.h"
 #include "Animation/MeshDeformerInstance.h"
+#include "Camera/CameraActor.h"
+#include "Camera/CameraComponent.h"
+#include "Camera/PlayerCameraManager.h"
 #include "Components/DynamicMeshComponent.h"
 #include "Components/LightComponent.h"
 #include "Components/MeshComponent.h"
@@ -445,6 +449,10 @@ namespace ADO_NS
 			FLevelEditorViewportClient* EditorViewportClient = nullptr;
 #endif
 			bool bIsPieWorld = false;
+			/** Component ticked by hand each frame when the world is not playing (component A/B lens only). */
+			TWeakObjectPtr<UPrimitiveComponent> WeakStepTarget;
+			/** False while the target is out of view and its own settings say it would not tick there. */
+			bool bStepTargetNow = false;
 
 			FViewport* ResolveLiveViewport() const
 			{
@@ -1050,6 +1058,40 @@ namespace ADO_NS
 			bool bWorldInvalidated = false;
 		};
 
+		// Ticks one component's animation and cloth in a world that is not playing. Mirrors the other cloth lenses: the
+		// level itself is never ticked, so no gameplay runs in the user's open map.
+		static void StepComponentSimulation(const TWeakObjectPtr<UPrimitiveComponent>& WeakTarget, float DeltaSec)
+		{
+			UPrimitiveComponent* Target = WeakTarget.Get();
+			if (!IsValid(Target) || !Target->IsRegistered() || !Target->IsComponentTickEnabled()) return;
+			if (USkeletalMeshComponent* Skel = Cast<USkeletalMeshComponent>(Target))
+			{
+				if (!Skel->LeaderPoseComponent.IsValid() && (Skel->GetAnimInstance() != nullptr || Skel->GetPostProcessInstance() != nullptr))
+				{
+					Skel->TickAnimation(DeltaSec, false);
+					if (!WeakTarget.IsValid()) return;
+					Skel->RefreshBoneTransforms(nullptr);
+					if (!WeakTarget.IsValid()) return;
+					Skel->FinalizeBoneTransform();
+					if (!WeakTarget.IsValid()) return;
+				}
+				if (!Skel->bDisableClothSimulation && !Skel->IsClothingSimulationSuspended() && Skel->GetClothingSimulationInteractor() != nullptr)
+				{
+					Skel->TickClothing(DeltaSec, Skel->ClothTickFunction);
+					if (!WeakTarget.IsValid()) return;
+					Skel->WaitForExistingParallelClothSimulation_GameThread();
+				}
+				Skel->MarkRenderDynamicDataDirty();
+			}
+			else if (IsChaosClothComponent(Target))
+			{
+				FScopedIntCVarOverrides LocalWait(/*bInFlushBeforeAndAfter=*/false);
+				LocalWait.OverrideInt(TEXT("p.ClothPhysics.WaitForParallelClothTask"), 1);
+				static_cast<UActorComponent*>(Target)->TickComponent(DeltaSec, LEVELTICK_All, &Target->PrimaryComponentTick);
+				if (UPrimitiveComponent* After = WeakTarget.Get(); IsValid(After)) After->MarkRenderDynamicDataDirty();
+			}
+		}
+
 		static void AdvanceWorldFrame(
 			const TWeakObjectPtr<UWorld>& WeakWorld,
 			const FResolvedCameraAndViewport& Ctx,
@@ -1098,7 +1140,15 @@ namespace ADO_NS
 			}
 			else
 			{
-				World->SendAllEndOfFrameUpdates();
+				if (!Ctx.bIsPieWorld && Ctx.bStepTargetNow)
+				{
+					StepComponentSimulation(Ctx.WeakStepTarget, 1.0f / 60.0f);
+					World = WeakWorld.Get();
+				}
+				if (IsValid(World))
+				{
+					World->SendAllEndOfFrameUpdates();
+				}
 			}
 
 			// Re-verify World and viewport after live World->Tick() (gameplay could end PIE or travel maps).
@@ -4682,6 +4732,17 @@ namespace ADO_NS
 		{
 			InOutReport.PrimaryCostBucket = TEXT("ClothGpuOrPostDeformer");
 		}
+		else if (InOutReport.RayTracingOnlyDeltaGpuMs >= FMath::Max(1.0f, InOutReport.AddedGpuMs * 0.45f) &&
+			InOutReport.RayTracingOnlyDeltaGpuMs >= InOutReport.ShadowOnlyDeltaGpuMs &&
+			InOutReport.RayTracingOnlyDeltaGpuMs > InOutReport.ClothSimOnlyDeltaGameThreadMs)
+		{
+			InOutReport.PrimaryCostBucket = TEXT("RayTracing");
+		}
+		else if (InOutReport.ShadowOnlyDeltaGpuMs >= FMath::Max(1.0f, InOutReport.AddedGpuMs * 0.45f) &&
+			InOutReport.ShadowOnlyDeltaGpuMs > InOutReport.ClothSimOnlyDeltaGameThreadMs)
+		{
+			InOutReport.PrimaryCostBucket = TEXT("Shadow");
+		}
 		else if (InOutReport.bHasActiveClothSim &&
 			(InOutReport.ClothSimOnlyDeltaGameThreadMs >= FMath::Max(1.0f, InOutReport.AddedGameThreadMs * 0.45f) ||
 			 (!InOutReport.bUsedHardwareRhi && InOutReport.ClothSimOnlyDeltaFrameMs >= FMath::Max(1.0f, InOutReport.AddedFrameMs * 0.45f))))
@@ -4696,6 +4757,38 @@ namespace ADO_NS
 		{
 			InOutReport.PrimaryCostBucket = TEXT("ShaderOrGeometry");
 		}
+	}
+
+	bool EvaluateOffFrustumCost(const FComponentPerfDeltaConfig& Config, FComponentPerfDeltaReport& InOutReport)
+	{
+		if (!InOutReport.bOffFrustumProbeValid)
+		{
+			InOutReport.OffFrustumCostBucket = TEXT("NotMeasured");
+			return false;
+		}
+		const float Added = FMath::Max3(InOutReport.OffFrustumAddedFrameMs, InOutReport.OffFrustumAddedGpuMs, InOutReport.OffFrustumAddedGameThreadMs);
+		if (Added < 0.5f)
+		{
+			InOutReport.OffFrustumCostBucket = TEXT("Negligible");
+		}
+		else
+		{
+			// Name the single switch that removes the most time, as long as it explains a real share of the cost.
+			const float ClothMs = FMath::Max(InOutReport.OffFrustumClothSimDeltaGameThreadMs, InOutReport.OffFrustumClothSimDeltaGpuMs);
+			const float RtMs = InOutReport.OffFrustumRayTracingDeltaGpuMs;
+			const float ShadowMs = InOutReport.OffFrustumShadowDeltaGpuMs;
+			const float BestMs = FMath::Max3(ClothMs, RtMs, ShadowMs);
+			if (BestMs >= FMath::Max(0.5f, Added * 0.35f))
+			{
+				InOutReport.OffFrustumCostBucket = (BestMs == ClothMs) ? TEXT("ClothSim") : ((BestMs == RtMs) ? TEXT("RayTracing") : TEXT("Shadow"));
+			}
+			else
+			{
+				InOutReport.OffFrustumCostBucket = (InOutReport.OffFrustumAddedGameThreadMs >= InOutReport.OffFrustumAddedGpuMs)
+					? TEXT("OtherGameThread") : TEXT("OtherGpu");
+			}
+		}
+		return Config.MaxAllowedOffFrustumAddedMs > 0.0f && Added > Config.MaxAllowedOffFrustumAddedMs;
 	}
 
 	FComponentPerfDeltaReport RunComponentVisibilityPerformanceDeltaOptics(
@@ -4745,6 +4838,25 @@ namespace ADO_NS
 			Root->SetNumberField(TEXT("cloth_sim_only_delta_frame_ms"), Rep.ClothSimOnlyDeltaFrameMs);
 			Root->SetNumberField(TEXT("cloth_sim_only_delta_game_thread_ms"), Rep.ClothSimOnlyDeltaGameThreadMs);
 			Root->SetNumberField(TEXT("cloth_sim_only_delta_gpu_ms"), Rep.ClothSimOnlyDeltaGpuMs);
+			Root->SetBoolField(TEXT("measured_ray_tracing_only"), Rep.bMeasuredRayTracingOnly);
+			Root->SetNumberField(TEXT("ray_tracing_only_delta_frame_ms"), Rep.RayTracingOnlyDeltaFrameMs);
+			Root->SetNumberField(TEXT("ray_tracing_only_delta_gpu_ms"), Rep.RayTracingOnlyDeltaGpuMs);
+			Root->SetBoolField(TEXT("measured_shadow_only"), Rep.bMeasuredShadowOnly);
+			Root->SetNumberField(TEXT("shadow_only_delta_frame_ms"), Rep.ShadowOnlyDeltaFrameMs);
+			Root->SetNumberField(TEXT("shadow_only_delta_gpu_ms"), Rep.ShadowOnlyDeltaGpuMs);
+			Root->SetBoolField(TEXT("stepped_target_outside_pie"), Rep.bSteppedTargetOutsidePie);
+			Root->SetBoolField(TEXT("off_frustum_probe_valid"), Rep.bOffFrustumProbeValid);
+			Root->SetStringField(TEXT("off_frustum_note"), Rep.OffFrustumNote);
+			Root->SetNumberField(TEXT("off_frustum_equipped_median_frame_ms"), Rep.OffFrustumEquippedMedianFrameMs);
+			Root->SetNumberField(TEXT("off_frustum_hidden_median_frame_ms"), Rep.OffFrustumHiddenMedianFrameMs);
+			Root->SetNumberField(TEXT("off_frustum_added_frame_ms"), Rep.OffFrustumAddedFrameMs);
+			Root->SetNumberField(TEXT("off_frustum_added_gpu_ms"), Rep.OffFrustumAddedGpuMs);
+			Root->SetNumberField(TEXT("off_frustum_added_game_thread_ms"), Rep.OffFrustumAddedGameThreadMs);
+			Root->SetNumberField(TEXT("off_frustum_cloth_sim_delta_game_thread_ms"), Rep.OffFrustumClothSimDeltaGameThreadMs);
+			Root->SetNumberField(TEXT("off_frustum_cloth_sim_delta_gpu_ms"), Rep.OffFrustumClothSimDeltaGpuMs);
+			Root->SetNumberField(TEXT("off_frustum_ray_tracing_delta_gpu_ms"), Rep.OffFrustumRayTracingDeltaGpuMs);
+			Root->SetNumberField(TEXT("off_frustum_shadow_delta_gpu_ms"), Rep.OffFrustumShadowDeltaGpuMs);
+			Root->SetStringField(TEXT("off_frustum_cost_bucket"), Rep.OffFrustumCostBucket);
 			Root->SetNumberField(TEXT("added_scene_extension_or_skin_cache_gpu_ms"), Rep.AddedSceneExtensionOrSkinCacheGpuMs);
 			Root->SetNumberField(TEXT("profile_gpu_sample_count"), Rep.ProfileGpuSampleCount);
 			Root->SetStringField(TEXT("primary_cost_bucket"), Rep.PrimaryCostBucket);
@@ -4847,7 +4959,7 @@ namespace ADO_NS
 #endif
 		}
 
-		const FResolvedCameraAndViewport Ctx = ResolveExecutionContext(World, ExecCfg, bHardwareRhi);
+		FResolvedCameraAndViewport Ctx = ResolveExecutionContext(World, ExecCfg, bHardwareRhi);
 		Report.ExecutionMode = Ctx.ExecutionMode;
 
 #if WITH_EDITOR
@@ -4915,6 +5027,41 @@ namespace ADO_NS
 		const bool bInitVisibleFlag = TargetComponent->GetVisibleFlag();
 		const bool bInitHiddenInGame = (TargetComponent->bHiddenInGame != 0);
 		const bool bInitTickEnabled = TargetComponent->IsComponentTickEnabled();
+		const bool bInitVisibleInRayTracing = (TargetComponent->bVisibleInRayTracing != 0);
+		const bool bInitCastShadow = (TargetComponent->CastShadow != 0);
+
+		// Outside play the world does not tick, so tick the target by hand or its simulation reads 0 ms. The guard must be
+		// declared before the state-restoring scope exit below so it unwinds after it.
+		const bool bStepTarget = Config.bStepTargetOutsidePie && !Ctx.bIsPieWorld && (TargetSkel != nullptr || bTargetIsChaosCloth);
+		// Off screen, UE keeps ticking a skeletal mesh only on the AlwaysTick options. Read before the guard overrides it.
+		const bool bTicksWhileOffscreen = (TargetSkel == nullptr) ||
+			(TargetSkel->VisibilityBasedAnimTickOption == EVisibilityBasedAnimTickOption::AlwaysTickPoseAndRefreshBones ||
+			 TargetSkel->VisibilityBasedAnimTickOption == EVisibilityBasedAnimTickOption::AlwaysTickPose);
+		FScopedSkeletalAuditGuard StepGuard;
+		if (bStepTarget)
+		{
+			if (TargetSkel != nullptr)
+			{
+				FSkeletalAuditGuardOptions StepOpts;
+				StepOpts.bEnableEditorAnimation = true;
+				StepOpts.bEnableEditorCloth = true;
+				StepOpts.bCreateTempClothActorsIfNeeded = true;
+				StepOpts.bRecreateClothOnRestore = true;
+				StepGuard.Attach(TargetSkel, StepOpts);
+			}
+			Ctx.WeakStepTarget = TargetComponent;
+			Ctx.bStepTargetNow = true;
+			Report.bSteppedTargetOutsidePie = true;
+		}
+		bool bChangedChaosSimInEditor = false;
+		if (bStepTarget && bTargetIsChaosCloth)
+		{
+			const FBoolProperty* SimProp = FindFProperty<FBoolProperty>(TargetComponent->GetClass(), TEXT("bSimulateInEditor"));
+			if (SimProp && !SimProp->GetPropertyValue_InContainer(TargetComponent))
+			{
+				bChangedChaosSimInEditor = InvokeOneBoolArgVoidUFunction(TargetComponent, TEXT("SetSimulateInEditor"), true);
+			}
+		}
 		bool bInitClothSuspended = false;
 		if (TargetSkel != nullptr)
 		{
@@ -5004,7 +5151,10 @@ namespace ADO_NS
 				T->SetVisibility(bInitVisibleFlag, /*bPropagateToChildren=*/false);
 				T->SetHiddenInGame(bInitHiddenInGame, /*bPropagateToChildren=*/false);
 				T->SetComponentTickEnabled(bInitTickEnabled);
+				if ((T->bVisibleInRayTracing != 0) != bInitVisibleInRayTracing) T->SetVisibleInRayTracing(bInitVisibleInRayTracing);
+				if ((T->CastShadow != 0) != bInitCastShadow) T->SetCastShadow(bInitCastShadow);
 				SetClothSuspended(bInitClothSuspended);
+				if (bChangedChaosSimInEditor) InvokeOneBoolArgVoidUFunction(T, TEXT("SetSimulateInEditor"), false);
 			}
 #if WITH_EDITOR
 			if (bRestoredEditorCam && Ctx.EditorViewportClient != nullptr && GEditor != nullptr &&
@@ -5203,6 +5353,233 @@ namespace ADO_NS
 			SetClothSuspended(false);
 		}
 
+		auto FlushTargetState = [&]()
+		{
+			if (UWorld* W = WeakWorld.Get()) W->SendAllEndOfFrameUpdates();
+			if (bHardwareRhi) FlushRenderingCommands();
+		};
+		auto RunSubBatch = [&](int32 Warm, int32 Samp, float& OutFrameMs, float& OutGpuMs, float& OutGtMs) -> bool
+		{
+			const FFrameTimingBatch B = RunTimingBatch(WeakWorld, Ctx, HeadlessCaptureComp.Get(), bHardwareRhi, Warm, Samp);
+			if (B.bWorldInvalidated || B.FrameMs.Num() == 0 || !WeakTarget.IsValid()) return false;
+			OutFrameMs = ComputePercentile(B.FrameMs, 0.50f);
+			OutGpuMs = ComputePercentile(B.GpuMs, 0.50f);
+			OutGtMs = ComputePercentile(B.GameThreadMs, 0.50f);
+			return true;
+		};
+		auto SetRayTraced = [&](bool bOn)
+		{
+			if (UPrimitiveComponent* T = WeakTarget.Get(); IsValid(T)) T->SetVisibleInRayTracing(bOn);
+			FlushTargetState();
+		};
+		auto SetShadowed = [&](bool bOn)
+		{
+			if (UPrimitiveComponent* T = WeakTarget.Get(); IsValid(T)) T->SetCastShadow(bOn);
+			FlushTargetState();
+		};
+		const bool bTestRayTracing = Config.bIsolateRayTracingAndShadowSubBuckets && bHardwareRhi && bRayTracingEnabled && bInitVisibleInRayTracing;
+		const bool bTestShadow = Config.bIsolateRayTracingAndShadowSubBuckets && bHardwareRhi && bInitCastShadow;
+		float SubFrameMs = 0.0f;
+		float SubGpuMs = 0.0f;
+		float SubGtMs = 0.0f;
+
+		// Sub-bucket C3: ray tracing visibility OFF only
+		if (bTestRayTracing && WeakTarget.IsValid())
+		{
+			SetRayTraced(false);
+			if (RunSubBatch(SubWarm, SubSamp, SubFrameMs, SubGpuMs, SubGtMs))
+			{
+				Report.bMeasuredRayTracingOnly = true;
+				Report.RayTracingOnlyDeltaFrameMs = Report.VisibleMedianFrameMs - SubFrameMs;
+				Report.RayTracingOnlyDeltaGpuMs = Report.VisibleMedianGpuMs - SubGpuMs;
+			}
+			SetRayTraced(true);
+		}
+
+		// Sub-bucket C4: shadow casting OFF only
+		if (bTestShadow && WeakTarget.IsValid())
+		{
+			SetShadowed(false);
+			if (RunSubBatch(SubWarm, SubSamp, SubFrameMs, SubGpuMs, SubGtMs))
+			{
+				Report.bMeasuredShadowOnly = true;
+				Report.ShadowOnlyDeltaFrameMs = Report.VisibleMedianFrameMs - SubFrameMs;
+				Report.ShadowOnlyDeltaGpuMs = Report.VisibleMedianGpuMs - SubGpuMs;
+			}
+			SetShadowed(true);
+		}
+
+		// State D: target still equipped, camera facing away. Compared with hidden from the same view, because turning the
+		// camera also changes what the rest of the scene costs.
+		if (Config.bMeasureOffFrustumCost && WeakTarget.IsValid() && WeakWorld.IsValid())
+		{
+			const FBoxSphereBounds Bounds = WeakTarget->Bounds;
+			const double Radius = FMath::Max(static_cast<double>(Bounds.SphereRadius), 10.0);
+			FVector Away = Ctx.CamLoc - Bounds.Origin;
+			const double CamDist = Away.Size();
+			Away = (CamDist > 1.0) ? (Away / CamDist) : FVector::ForwardVector;
+			// Keep the camera where it is unless it sits inside the target's bounds.
+			const FVector AwayLoc = (CamDist >= Radius * 1.5) ? Ctx.CamLoc : (Bounds.Origin + Away * Radius * 1.5);
+			const FRotator AwayRot = Away.Rotation();
+			const float Aspect = static_cast<float>(Ctx.ViewportResolution.X) / static_cast<float>(FMath::Max(1, Ctx.ViewportResolution.Y));
+
+			TWeakObjectPtr<APlayerController> WeakPC;
+			TWeakObjectPtr<AActor> WeakPrevViewTarget;
+			TWeakObjectPtr<ACameraActor> WeakProbeCam;
+#if WITH_EDITOR
+			FLevelEditorViewportClient* ProbeEditorClient = nullptr;
+			FVector ProbeSavedLoc = FVector::ZeroVector;
+			FRotator ProbeSavedRot = FRotator::ZeroRotator;
+#endif
+			auto RestoreProbeCamera = [&]()
+			{
+				if (APlayerController* PC = WeakPC.Get(); IsValid(PC))
+				{
+					AActor* Prev = WeakPrevViewTarget.Get();
+					PC->SetViewTarget(IsValid(Prev) ? Prev : PC->GetPawn());
+					if (PC->PlayerCameraManager) PC->PlayerCameraManager->UpdateCamera(0.0f);
+				}
+				WeakPC.Reset();
+				if (ACameraActor* Cam = WeakProbeCam.Get(); IsValid(Cam)) Cam->Destroy();
+				WeakProbeCam.Reset();
+#if WITH_EDITOR
+				if (ProbeEditorClient != nullptr && GEditor != nullptr && GEditor->GetLevelViewportClients().Contains(ProbeEditorClient))
+				{
+					ProbeEditorClient->SetViewLocation(ProbeSavedLoc);
+					ProbeEditorClient->SetViewRotation(ProbeSavedRot);
+				}
+				ProbeEditorClient = nullptr;
+#endif
+				if (HeadlessCaptureComp.IsValid()) HeadlessCaptureComp->SetWorldLocationAndRotation(Ctx.CamLoc, Ctx.CamRot);
+			};
+			ON_SCOPE_EXIT
+			{
+				RestoreProbeCamera();
+			};
+
+			bool bTurned = !bHardwareRhi; // NullRHI renders nothing, so only the tick policy matters there
+			if (HeadlessCaptureComp.IsValid())
+			{
+				HeadlessCaptureComp->SetWorldLocationAndRotation(AwayLoc, AwayRot);
+				bTurned = true;
+			}
+			else if (Ctx.WeakGameViewport.IsValid())
+			{
+				// The live player camera drives this viewport, and turning the pawn would orbit a follow camera around the
+				// character. Look through a temporary camera instead.
+				APlayerController* PC = WeakWorld->GetFirstPlayerController();
+				if (IsValid(PC) && PC->PlayerCameraManager)
+				{
+					FActorSpawnParameters SpawnParams;
+					SpawnParams.ObjectFlags |= RF_Transient;
+					SpawnParams.SpawnCollisionHandlingOverride = ESpawnActorCollisionHandlingMethod::AlwaysSpawn;
+					if (ACameraActor* Cam = WeakWorld->SpawnActor<ACameraActor>(AwayLoc, AwayRot, SpawnParams))
+					{
+						Cam->GetCameraComponent()->bConstrainAspectRatio = false;
+						Cam->GetCameraComponent()->SetFieldOfView(Ctx.FovDeg);
+						WeakProbeCam = Cam;
+						WeakPrevViewTarget = PC->GetViewTarget();
+						WeakPC = PC;
+						PC->SetViewTarget(Cam);
+						PC->PlayerCameraManager->UpdateCamera(0.0f);
+						bTurned = true;
+					}
+				}
+			}
+#if WITH_EDITOR
+			else if (Ctx.EditorViewportClient != nullptr && Ctx.ResolveLiveViewport() != nullptr)
+			{
+				ProbeEditorClient = Ctx.EditorViewportClient;
+				ProbeSavedLoc = ProbeEditorClient->GetViewLocation();
+				ProbeSavedRot = ProbeEditorClient->GetViewRotation();
+				ProbeEditorClient->SetViewLocation(AwayLoc);
+				ProbeEditorClient->SetViewRotation(AwayRot);
+				bTurned = true;
+			}
+#endif
+			// UE treats a component as recently rendered for a full second of world time, so in PIE let more than a second
+			// (66 ticks at 60 Hz) pass or visibility-gated ticking would be misread as a leak.
+			const int32 AwayWarm = Ctx.bIsPieWorld ? FMath::Max(WarmupFrames, 66) : FMath::Max(WarmupFrames, 1);
+			Ctx.bStepTargetNow = bStepTarget && bTicksWhileOffscreen;
+
+			float EqFrameMs = 0.0f;
+			float EqGpuMs = 0.0f;
+			float EqGtMs = 0.0f;
+			bool bProbeOk = bTurned && RunSubBatch(AwayWarm, SampleFrames, EqFrameMs, EqGpuMs, EqGtMs);
+			if (!bTurned)
+			{
+				Report.OffFrustumNote = TEXT("No camera could be turned away from the target.");
+			}
+			else if (!bProbeOk)
+			{
+				Report.OffFrustumNote = TEXT("World or target became invalid during the off-frustum measurement.");
+			}
+			else if (bHardwareRhi)
+			{
+				// Trust the camera that actually rendered, since a game may override the view target every frame.
+				FVector SeenLoc = AwayLoc;
+				FRotator SeenRot = AwayRot;
+				if (APlayerController* PC = WeakPC.Get(); IsValid(PC)) PC->GetPlayerViewPoint(SeenLoc, SeenRot);
+				if (IsBoundsInsideFrustum(BuildCameraFrustum(SeenLoc, SeenRot, Ctx.FovDeg, Aspect), WeakTarget->Bounds))
+				{
+					bProbeOk = false;
+					Report.OffFrustumNote = TEXT("The target stayed in view, so the game overrides the camera or the target moved.");
+				}
+			}
+
+			if (bProbeOk)
+			{
+				if (Config.bIsolateDeformerAndClothSubBuckets && Report.bHasActiveClothSim)
+				{
+					SetClothSuspended(true);
+					FlushTargetState();
+					if (RunSubBatch(SubWarm, SubSamp, SubFrameMs, SubGpuMs, SubGtMs))
+					{
+						Report.OffFrustumClothSimDeltaGameThreadMs = EqGtMs - SubGtMs;
+						Report.OffFrustumClothSimDeltaGpuMs = EqGpuMs - SubGpuMs;
+					}
+					SetClothSuspended(false);
+				}
+				if (bTestRayTracing)
+				{
+					SetRayTraced(false);
+					if (RunSubBatch(SubWarm, SubSamp, SubFrameMs, SubGpuMs, SubGtMs)) Report.OffFrustumRayTracingDeltaGpuMs = EqGpuMs - SubGpuMs;
+					SetRayTraced(true);
+				}
+				if (bTestShadow)
+				{
+					SetShadowed(false);
+					if (RunSubBatch(SubWarm, SubSamp, SubFrameMs, SubGpuMs, SubGtMs)) Report.OffFrustumShadowDeltaGpuMs = EqGpuMs - SubGpuMs;
+					SetShadowed(true);
+				}
+				if (UPrimitiveComponent* T = WeakTarget.Get(); IsValid(T))
+				{
+					T->SetVisibility(false, false);
+					T->SetHiddenInGame(true, false);
+					T->SetComponentTickEnabled(false);
+					SetClothSuspended(true);
+				}
+				FlushTargetState();
+				if (RunSubBatch(WarmupFrames, SampleFrames, SubFrameMs, SubGpuMs, SubGtMs))
+				{
+					Report.bOffFrustumProbeValid = true;
+					Report.OffFrustumEquippedMedianFrameMs = EqFrameMs;
+					Report.OffFrustumHiddenMedianFrameMs = SubFrameMs;
+					Report.OffFrustumAddedFrameMs = EqFrameMs - SubFrameMs;
+					Report.OffFrustumAddedGpuMs = EqGpuMs - SubGpuMs;
+					Report.OffFrustumAddedGameThreadMs = EqGtMs - SubGtMs;
+				}
+				else
+				{
+					Report.OffFrustumNote = TEXT("World or target became invalid during the off-frustum hidden measurement.");
+				}
+			}
+		}
+		else if (!Config.bMeasureOffFrustumCost)
+		{
+			Report.OffFrustumNote = TEXT("Disabled by bMeasureOffFrustumCost.");
+		}
+
 		// Compute visibility cost deltas & ProfileGPU pass attribution
 		Report.AddedFrameMs = Report.VisibleMedianFrameMs - Report.HiddenMedianFrameMs;
 		Report.AddedGpuMs = Report.VisibleMedianGpuMs - Report.HiddenMedianGpuMs;
@@ -5237,14 +5614,22 @@ namespace ADO_NS
 		{
 			Report.FailureCodes.AddUnique(TEXT("PERF_COMPONENT_FPS_FLOOR_BREACHED"));
 		}
+		if (EvaluateOffFrustumCost(Config, Report))
+		{
+			Report.FailureCodes.AddUnique(TEXT("PERF_COMPONENT_OFFSCREEN_EQUIPPED_COST_LEAK"));
+		}
 
 		Report.bPassed = (Report.FailureCodes.Num() == 0);
 		Report.FailureCode = Report.bPassed ? TEXT("NONE") : Report.FailureCodes[0];
 		const FString TopPassStr = (Report.TopAddedGpuPasses.Num() > 0)
 			? FString::Printf(TEXT("%s (+%.2fms)"), *Report.TopAddedGpuPasses[0].EventName, Report.TopAddedGpuPasses[0].DeltaSelfMs)
 			: TEXT("None");
+		const FString OutOfViewStr = Report.bOffFrustumProbeValid
+			? FString::Printf(TEXT("Frame=%+.2fms GPU=%+.2fms GT=%+.2fms Bucket=%s"),
+				Report.OffFrustumAddedFrameMs, Report.OffFrustumAddedGpuMs, Report.OffFrustumAddedGameThreadMs, *Report.OffFrustumCostBucket)
+			: FString::Printf(TEXT("not measured (%s)"), *Report.OffFrustumNote);
 		Report.SummaryLog = FString::Printf(
-			TEXT("[AgentDataOptics — ComponentPerfDelta] %s (%s) Target=%s(%s) Mode=%s | Vis=%.2fms(%.1fFPS) Hid=%.2fms(%.1fFPS) | AddedFrame=%+.2fms(FPSDrop=%+.1f) GPU=%+.2fms GT=%+.2fms Draws=%+d | Deformer=%+.2fms(GPU %+.2fms) SVE_SkinCacheGPU=%+.2fms ClothSim=%+.2fms(GT %+.2fms,GPU %+.2fms) | Bucket=%s TopPass=%s(n=%d)"),
+			TEXT("[AgentDataOptics — ComponentPerfDelta] %s (%s) Target=%s(%s) Mode=%s | Vis=%.2fms(%.1fFPS) Hid=%.2fms(%.1fFPS) | AddedFrame=%+.2fms(FPSDrop=%+.1f) GPU=%+.2fms GT=%+.2fms Draws=%+d | Deformer=%+.2fms(GPU %+.2fms) SVE_SkinCacheGPU=%+.2fms ClothSim=%+.2fms(GT %+.2fms,GPU %+.2fms) RT_GPU=%+.2fms Shadow_GPU=%+.2fms | Bucket=%s TopPass=%s(n=%d) | OutOfView: %s"),
 			Report.bPassed ? TEXT("PASS") : TEXT("FAIL"),
 			*Report.FailureCode,
 			*Report.TargetComponentName,
@@ -5265,9 +5650,12 @@ namespace ADO_NS
 			Report.ClothSimOnlyDeltaFrameMs,
 			Report.ClothSimOnlyDeltaGameThreadMs,
 			Report.ClothSimOnlyDeltaGpuMs,
+			Report.RayTracingOnlyDeltaGpuMs,
+			Report.ShadowOnlyDeltaGpuMs,
 			*Report.PrimaryCostBucket,
 			*TopPassStr,
-			Report.ProfileGpuSampleCount);
+			Report.ProfileGpuSampleCount,
+			*OutOfViewStr);
 		SerializeCompPerfJson(Report);
 		return Report;
 	}

@@ -1237,6 +1237,51 @@ namespace ADO_NS
 		return A + AB * (VB * Inv) + AC * (VC * Inv);
 	}
 
+	bool FindWorstPatchMedian(
+		const TArray<FVector>& Points,
+		const TArray<float>& Values,
+		double CellCm,
+		int32 MinPointsPerPatch,
+		float& OutMedian,
+		TArray<int32>& OutPatchMembers)
+	{
+		OutMedian = 0.0f;
+		OutPatchMembers.Reset();
+		if (Points.Num() == 0 || Points.Num() != Values.Num() || CellCm <= 1.0e-3) return false;
+		const int32 MinPts = FMath::Max(1, MinPointsPerPatch);
+		bool bFound = false;
+		TArray<float> Sorted;
+		for (int32 Pass = 0; Pass < 2; ++Pass)
+		{
+			const double Offset = (Pass == 0) ? 0.0 : CellCm * 0.5;
+			TMap<FIntVector, TArray<int32>> Cells;
+			for (int32 i = 0; i < Points.Num(); ++i)
+			{
+				if (Points[i].ContainsNaN() || !FMath::IsFinite(Values[i])) continue;
+				const FIntVector Key(
+					FMath::FloorToInt32((Points[i].X + Offset) / CellCm),
+					FMath::FloorToInt32((Points[i].Y + Offset) / CellCm),
+					FMath::FloorToInt32((Points[i].Z + Offset) / CellCm));
+				Cells.FindOrAdd(Key).Add(i);
+			}
+			for (const TPair<FIntVector, TArray<int32>>& Cell : Cells)
+			{
+				if (Cell.Value.Num() < MinPts) continue;
+				Sorted.Reset();
+				for (int32 Idx : Cell.Value) Sorted.Add(Values[Idx]);
+				Sorted.Sort();
+				const float Median = Sorted[Sorted.Num() / 2];
+				if (!bFound || Median > OutMedian)
+				{
+					bFound = true;
+					OutMedian = Median;
+					OutPatchMembers = Cell.Value;
+				}
+			}
+		}
+		return bFound;
+	}
+
 	void BuildWeldedVertexClusters27(
 		const TArray<FVector>& Positions,
 		const TBitArray<>* OptionalValidMask,
