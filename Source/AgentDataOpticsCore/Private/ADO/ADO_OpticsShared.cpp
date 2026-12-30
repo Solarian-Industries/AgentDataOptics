@@ -53,7 +53,8 @@ namespace ADO_NS
 		static bool IsArmChainBoneName(const FString& InName)
 		{
 			const FString Low = InName.ToLower();
-			if (Low.Contains(TEXT("clavicle")) || Low.Contains(TEXT("pec")) || Low.Contains(TEXT("breast")) || Low.Contains(TEXT("scapula")))
+			// Toe bones can carry finger names, such as indextoe_02_r.
+			if (Low.Contains(TEXT("toe")) || Low.Contains(TEXT("clavicle")) || Low.Contains(TEXT("pec")) || Low.Contains(TEXT("breast")) || Low.Contains(TEXT("scapula")))
 			{
 				return false;
 			}

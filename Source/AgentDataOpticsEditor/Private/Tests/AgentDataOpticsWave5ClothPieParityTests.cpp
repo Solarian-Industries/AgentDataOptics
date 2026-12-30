@@ -604,9 +604,9 @@ bool FAgentDataOpticsWave5ClothPieParityTest::RunTest(const FString& Parameters)
 						if (Z >= 100.0f && Z <= 112.0f)
 						{
 							const float Bell = (Z >= 103.0f)
-								? FMath::SmoothStep(112.0f, 103.5f, Z)
+								? 1.0f - FMath::SmoothStep(103.5f, 112.0f, Z)
 								: FMath::SmoothStep(100.0f, 103.0f, Z);
-							P.Y += 3.2f * Bell * Lat;
+							P.Y += 4.0f * Bell * Lat;
 						}
 					}
 					return P;
