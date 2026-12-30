@@ -105,6 +105,9 @@ namespace ADO_NS
 		FTransform& OutWorldTransform,
 		bool bAllowRefPoseFallback = false);
 
+	/** Name of the bone whose origin is nearest to WorldPos, or an empty string. Use it to say where something is, never as a gate input. */
+	ADO_API FString FindNearestBoneName(const USkinnedMeshComponent* SkinnedComp, const FVector& WorldPos);
+
 	ADO_API bool TryGetValidBoneWorldLocation(
 		const USkinnedMeshComponent* SkinnedComp,
 		FName BoneName,

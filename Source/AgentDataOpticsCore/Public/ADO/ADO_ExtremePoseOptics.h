@@ -59,6 +59,16 @@ namespace ADO_NS
 		/** Maximum allowed horizontal posterior rear-glute shelf overhang delta (mm) in the upper glute/hip band above the floor pool before flagging EXTREME_POSE_REAR_PELVIS_SHELF_OVERHANG (catches rigid "phantom second butt" horizontal jut on all-fours; default 55.0 mm; <= 0 disables). */
 		float MaxAllowedPosteriorPelvisShelfMm = 55.0f;
 
+		/**
+		 * Maximum allowed loft (mm) of cloth above skin that faces up, before flagging EXTREME_POSE_UPWARD_SURFACE_GRAVITY_LOFT
+		 * (default 20.0 mm; <= 0 disables). Gravity should lay cloth onto any skin facing up, in any pose and on any body part.
+		 * Hollows that cloth can honestly bridge are subtracted first, and the loft must persist over 2 consecutive checkpoints.
+		 */
+		float MaxAllowedUpwardSurfaceLoftMm = 20.0f;
+
+		/** Minimum Dot(BodyWorldNormal, +WorldZ) for skin to count as facing up (default 0.45). */
+		float MinUpwardNormalDot = 0.45f;
+
 		/** Maximum allowed downward hem submergence (mm) below FloorZ during kneeling/all-fours before flagging GARMENT_FLOOR_POOL_TUNNELING (default 15.0 mm; <= 0 disables). */
 		float MaxAllowedFloorSubmergenceMm = 15.0f;
 
@@ -88,6 +98,21 @@ namespace ADO_NS
 
 		/** Optional external IKRetarget / CopyPoseFromMesh animation driver USkeletalMeshComponent (auto-discovered when null). */
 		USkeletalMeshComponent* OptionalAnimationDriverComponent = nullptr;
+	};
+
+	/** Loft of cloth above upward-facing skin in one pose. Contains no anatomical region logic. */
+	struct FUpwardSurfaceLoftResult
+	{
+		/** Upward-facing skin vertices with cloth over them. 0 means nothing was measurable. */
+		int32 SampleCount = 0;
+		/** Highest patch-median clearance (mm) after subtracting honest bridging. This is the gated value. */
+		float WorstPatchLoftMm = 0.0f;
+		/** Unadjusted clearance (mm) of that same patch. */
+		float WorstPatchRawGapMm = 0.0f;
+		/** 90th-percentile bridge-adjusted clearance (mm) over all samples. */
+		float LoftP90Mm = 0.0f;
+		int32 WorstBodyVertexIndex = INDEX_NONE;
+		FVector WorstLocationCm = FVector::ZeroVector;
 	};
 
 	struct FExtremePoseCheckpointSample
@@ -133,6 +158,10 @@ namespace ADO_NS
 		float QuadrupedThumbBelowPalmMm = 0.0f;
 		/** Number of floor-pooled bottom-hem border edges piercing non-adjacent upper-skirt triangles at this checkpoint. */
 		int32 FloorHemSelfIntersectionCount = 0;
+		/** Loft of cloth above upward-facing skin at this checkpoint. */
+		FUpwardSurfaceLoftResult UpwardLoft;
+		/** Location only, never a gate input: bone nearest to the worst loft patch. */
+		FString UpwardLoftNearestBone;
 	};
 
 	struct FExtremePoseOpticsReport
@@ -153,6 +182,7 @@ namespace ADO_NS
 		 * BODICE_GRAVITY_TENTING_FROZEN_BY_ANIMDRIVE,
 		 * SKIRT_STIFF_BOARD_GRAVITY_DEFY,
 		 * EXTREME_POSE_REAR_PELVIS_SHELF_OVERHANG,
+		 * EXTREME_POSE_UPWARD_SURFACE_GRAVITY_LOFT,
 		 * EXTREME_POSE_SEAT_OR_THIGH_POKE_THROUGH,
 		 * EXTREME_POSE_UPPER_TORSO_OR_AXILLA_POKE_THROUGH,
 		 * EXTREME_POSE_PELVIS_COLLIDER_BALLOON,
@@ -189,6 +219,14 @@ namespace ADO_NS
 		/** Peak horizontal rear-glute/hip shelf overhang delta above floor pool (mm; > 55 mm catches "phantom second butt" jut on all-fours). */
 		float PeakPosteriorPelvisShelfMm = 0.0f;
 
+		/** Cloth loft above upward-facing skin (mm). Sustained = held over 2 consecutive checkpoints (gated); Peak = any single checkpoint. */
+		float SustainedUpwardSurfaceLoftMm = 0.0f;
+		float PeakUpwardSurfaceLoftMm = 0.0f;
+		float PeakUpwardSurfaceLoftP90Mm = 0.0f;
+		/** Where and when the sustained loft was worst: nearest bone and checkpoint index (-1 when none). */
+		FString WorstUpwardLoftNearestBone;
+		int32 WorstUpwardLoftCheckpoint = -1;
+
 		/** Kneeling / floor-contact & stand-up recovery metrics. */
 		float WorstFloorSubmergenceMm = 0.0f;
 		float PeakFloorPoolSpreadCm = 0.0f;
@@ -221,6 +259,16 @@ namespace ADO_NS
 		UObject* BodyMeshOrComponent,
 		UObject* GarmentMeshOrComponent,
 		UAnimSequenceBase* ExtremePoseAnimation,
+		const FExtremePoseOpticsConfig& Config = FExtremePoseOpticsConfig());
+
+	/**
+	 * Measures how far cloth floats above skin that faces up in one posed frame. Clearance is taken along the skin normal
+	 * to the innermost roughly-horizontal cloth layer above each vertex. Where nearby covered skin stands higher on both
+	 * sides, taut cloth spans the hollow, so that bridging height is subtracted rather than reported as loft.
+	 */
+	ADO_API FUpwardSurfaceLoftResult EvaluateUpwardSurfaceGravityLoft(
+		const FActualGpuMeshReadbackData& Body,
+		const FActualGpuMeshReadbackData& Garment,
 		const FExtremePoseOpticsConfig& Config = FExtremePoseOpticsConfig());
 
 	/**

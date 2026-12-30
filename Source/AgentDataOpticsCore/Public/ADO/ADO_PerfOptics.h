@@ -252,6 +252,18 @@ namespace ADO_NS
 		float MinVisibleFpsFloor = 30.0f;
 		/** When true, also isolates MeshDeformer-only and ChaosCloth-sim-only cost deltas on TargetComponent (default true). */
 		bool bIsolateDeformerAndClothSubBuckets = true;
+		/** When true, also turns only ray tracing visibility and only shadow casting off on TargetComponent to measure each (default true). */
+		bool bIsolateRayTracingAndShadowSubBuckets = true;
+		/** When true, also measures equipped vs hidden with the camera turned away from TargetComponent, which exposes cost that ignores visibility (default true). */
+		bool bMeasureOffFrustumCost = true;
+		/** Maximum added median frame, GPU or GameThread time (ms) TargetComponent may cost while out of view before flagging PERF_COMPONENT_OFFSCREEN_EQUIPPED_COST_LEAK (default 3.0 ms; <= 0 disables). */
+		float MaxAllowedOffFrustumAddedMs = 3.0f;
+		/**
+		 * When true, ticks TargetComponent's animation and cloth each measured frame in worlds that are not playing, where the
+		 * world itself does not tick and simulation would otherwise read 0 ms (default true). The cloth task is waited on inline,
+		 * so this GameThread number is an upper bound on live PIE. Only TargetComponent is ticked, never the level.
+		 */
+		bool bStepTargetOutsidePie = true;
 		/** Number of ProfileGPU frames to median-aggregate per visibility state (1..5, default 3) so 1-frame transient spikes cannot hijack TopAddedGpuPasses. */
 		int32 ProfileGpuPassSamples = 3;
 		bool bOverrideBackgroundThrottleAndVsync = true;
@@ -274,7 +286,8 @@ namespace ADO_NS
 		 * PERF_COMPONENT_FRAME_COST_EXCEEDED,
 		 * PERF_COMPONENT_GPU_COST_EXCEEDED,
 		 * PERF_COMPONENT_GAMETHREAD_COST_EXCEEDED,
-		 * PERF_COMPONENT_FPS_FLOOR_BREACHED.
+		 * PERF_COMPONENT_FPS_FLOOR_BREACHED,
+		 * PERF_COMPONENT_OFFSCREEN_EQUIPPED_COST_LEAK.
 		 */
 		FString FailureCode = TEXT("NONE");
 		TArray<FString> FailureCodes;
@@ -314,12 +327,40 @@ namespace ADO_NS
 		float ClothSimOnlyDeltaFrameMs = 0.0f;
 		float ClothSimOnlyDeltaGameThreadMs = 0.0f;
 		float ClothSimOnlyDeltaGpuMs = 0.0f;
+		/** Cost removed by turning off only ray tracing visibility / only shadow casting on TargetComponent (in view). */
+		bool bMeasuredRayTracingOnly = false;
+		float RayTracingOnlyDeltaFrameMs = 0.0f;
+		float RayTracingOnlyDeltaGpuMs = 0.0f;
+		bool bMeasuredShadowOnly = false;
+		float ShadowOnlyDeltaFrameMs = 0.0f;
+		float ShadowOnlyDeltaGpuMs = 0.0f;
+		/** True when simulation was ticked by this lens because the world is not playing. */
+		bool bSteppedTargetOutsidePie = false;
+
+		/**
+		 * Off-frustum probe: the camera faces away and equipped is compared with hidden from that same view, so the cost of the
+		 * rest of the scene cancels out. Hidden is measured before and after, and the slower run is used, so drift is not reported as cost. Invalid when the camera could not be turned away.
+		 */
+		bool bOffFrustumProbeValid = false;
+		FString OffFrustumNote;
+		float OffFrustumEquippedMedianFrameMs = 0.0f;
+		float OffFrustumHiddenMedianFrameMs = 0.0f;
+		float OffFrustumAddedFrameMs = 0.0f;
+		float OffFrustumAddedGpuMs = 0.0f;
+		float OffFrustumAddedGameThreadMs = 0.0f;
+		/** Off-frustum cost removed by each single switch: cloth suspended, ray tracing off, shadow off. */
+		float OffFrustumClothSimDeltaGameThreadMs = 0.0f;
+		float OffFrustumClothSimDeltaGpuMs = 0.0f;
+		float OffFrustumRayTracingDeltaGpuMs = 0.0f;
+		float OffFrustumShadowDeltaGpuMs = 0.0f;
+		/** Largest off-frustum cost: ClothSim, RayTracing, Shadow, OtherGameThread, OtherGpu, Negligible, or NotMeasured. */
+		FString OffFrustumCostBucket = TEXT("NotMeasured");
 		/** Total added GPU self-time (ms) from FSceneViewExtension / SkinCache / ClothSkinContact / Deformer passes (catches non-UMeshDeformer post-cloth GPU compute passes). */
 		float AddedSceneExtensionOrSkinCacheGpuMs = 0.0f;
 		/** Number of ProfileGPU frames median-aggregated per visibility state. */
 		int32 ProfileGpuSampleCount = 0;
 
-		/** Dominant cost bucket: MeshDeformer, ClothGpuOrPostDeformer, ChaosClothCpu, ShaderOrGeometry, GameThreadHelper, or Negligible. */
+		/** Dominant cost bucket: MeshDeformer, ClothGpuOrPostDeformer, RayTracing, Shadow, ChaosClothCpu, ShaderOrGeometry, GameThreadHelper, or Negligible. */
 		FString PrimaryCostBucket = TEXT("Negligible");
 		/** Top ProfileGPU passes ranked by Visible - Hidden self-time delta (ms). */
 		TArray<FPerfPassDeltaEntry> TopAddedGpuPasses;
@@ -343,6 +384,18 @@ namespace ADO_NS
 		const TArray<FPerfGpuPassEntry>& VisiblePasses,
 		const TArray<FPerfGpuPassEntry>& HiddenPasses,
 		FComponentPerfDeltaReport& InOutReport);
+
+	/**
+	 * True when the two hidden runs disagree by over 1 ms about whether the cost breaches LimitMs, or equipped reads faster than both by
+	 * more than LimitMs. Either means the machine's speed changed during the measurement.
+	 */
+	ADO_API bool IsOffFrustumMeasurementUnsteady(float EquippedMs, float HiddenBeforeMs, float HiddenAfterMs, float LimitMs);
+
+	/**
+	 * Deterministic helper: from the measured off-frustum deltas, sets OffFrustumCostBucket and returns true when the
+	 * out-of-view cost breaches MaxAllowedOffFrustumAddedMs.
+	 */
+	ADO_API bool EvaluateOffFrustumCost(const FComponentPerfDeltaConfig& Config, FComponentPerfDeltaReport& InOutReport);
 
 	/**
 	 * Deterministic reversible A/B performance delta gate for a single garment, outfit, or hero component:

@@ -637,6 +637,31 @@ namespace ADO_NS
 			Root->SetNumberField(TEXT("bust_peak_normal_flicker_deg"), Report.BustPeakNormalFlickerDeg);
 			Root->SetNumberField(TEXT("peak_normal_flicker_deg"), Report.PeakNormalFlickerDeg);
 			Root->SetStringField(TEXT("worst_jitter_region"), Report.WorstJitterRegion);
+			{
+				const FClothLowFreqWobbleStats& W = Report.LowFreqWobble;
+				TSharedRef<FJsonObject> JW = MakeShared<FJsonObject>();
+				JW->SetBoolField(TEXT("evaluated"), W.bEvaluated);
+				JW->SetBoolField(TEXT("gate_applied"), W.bGateApplied);
+				JW->SetStringField(TEXT("note"), W.Note);
+				JW->SetNumberField(TEXT("window_sec"), W.WindowSec);
+				JW->SetNumberField(TEXT("supported_vertex_count"), W.SupportedVertexCount);
+				JW->SetNumberField(TEXT("hanging_vertex_count"), W.HangingVertexCount);
+				JW->SetNumberField(TEXT("worst_normal_mm"), W.WorstNormalWobbleMm);
+				JW->SetNumberField(TEXT("worst_tangential_mm"), W.WorstTangentialWobbleMm);
+				JW->SetNumberField(TEXT("p95_normal_mm"), W.P95NormalWobbleMm);
+				JW->SetNumberField(TEXT("p95_tangential_mm"), W.P95TangentialWobbleMm);
+				JW->SetNumberField(TEXT("cpu_normal_mm"), W.CpuNormalWobbleMm);
+				JW->SetNumberField(TEXT("cpu_tangential_mm"), W.CpuTangentialWobbleMm);
+				JW->SetNumberField(TEXT("p95_drift_mm"), W.P95DriftMm);
+				JW->SetNumberField(TEXT("p95_body_travel_mm"), W.P95BodyTravelMm);
+				JW->SetStringField(TEXT("source"), W.Source);
+				JW->SetStringField(TEXT("worst_location_bone"), W.WorstLocationBone);
+				JW->SetNumberField(TEXT("worst_vertex_index"), W.WorstVertexIndex);
+				JW->SetNumberField(TEXT("worst_x_cm"), W.WorstLocationCm.X);
+				JW->SetNumberField(TEXT("worst_y_cm"), W.WorstLocationCm.Y);
+				JW->SetNumberField(TEXT("worst_z_cm"), W.WorstLocationCm.Z);
+				Root->SetObjectField(TEXT("low_freq_wobble"), JW);
+			}
 			TArray<TSharedPtr<FJsonValue>> OffArr;
 			for (const FOpticsVertexOffender& Off : Report.TopOffenders)
 			{
@@ -1135,6 +1160,432 @@ namespace ADO_NS
 		}
 	} // namespace ClothTemporalJitterInternal
 
+	FClothLowFreqWobbleStats EvaluateClothLowFreqWobbleFromFrames(
+		const TArray<TArray<FVector>>& RenderedFramePositions,
+		const TArray<TArray<FVector>>* OptionalPreDeformerCpuPositions,
+		const TArray<TArray<FVector>>& BodyFramePositions,
+		const TArray<uint32>& BodyIndices,
+		const TArray<double>& FrameTimesSec,
+		const FClothTemporalJitterConfig& Config,
+		const TBitArray<>* OptionalGarmentValidMask,
+		const TBitArray<>* OptionalBodyValidMask,
+		int32 StartFrame,
+		const TBitArray<>* OptionalLoopWrapFrames)
+	{
+		// Half width of the smoothing window. A 0.125 s box average removes frame-rate buzz (already covered by the
+		// 2nd-difference gates) and keeps ~94% of a 1.5 Hz wobble and ~64% of a 4 Hz one.
+		constexpr double HalfBoxSec = 0.0625;
+		constexpr double MinUsableWindowSec = 1.0;
+		constexpr double PatchCellCm = 5.0;
+		constexpr int32 MinPatchVerts = 6;
+
+		FClothLowFreqWobbleStats Out;
+		const int32 NumFrames = RenderedFramePositions.Num();
+		int32 F0 = FMath::Max(0, StartFrame);
+		if (BodyFramePositions.Num() != NumFrames || FrameTimesSec.Num() != NumFrames || NumFrames - F0 < 8 || BodyIndices.Num() < 3)
+		{
+			Out.Note = TEXT("Needs at least 8 frames with matching body geometry and frame times.");
+			return Out;
+		}
+		const int32 NumG = RenderedFramePositions[F0].Num();
+		const int32 NumB = BodyFramePositions[F0].Num();
+		for (int32 f = F0; f < NumFrames; ++f)
+		{
+			if (RenderedFramePositions[f].Num() != NumG || BodyFramePositions[f].Num() != NumB)
+			{
+				Out.Note = TEXT("Vertex counts changed between frames.");
+				return Out;
+			}
+		}
+
+		// An animation loop whose last pose does not match its first makes the skin jump, and the cloth then swings to catch up.
+		// That is not idle wobble, so keep only the longest stretch free of jumps and of the settling after them.
+		// Loop seams where the skin moves smoothly are left in.
+		int32 FEnd = NumFrames;
+		bool bCutAtLoopJump = false;
+		if (OptionalLoopWrapFrames && OptionalLoopWrapFrames->Num() == NumFrames)
+		{
+			constexpr double SettleSec = 0.5;
+			constexpr double MinJumpCm = 0.05;
+			const int32 Stride = FMath::Max(1, NumB / 2000);
+			auto SkinStepCm = [&](int32 f) -> double
+			{
+				TArray<double> Steps;
+				if (f < 1 || f >= NumFrames || BodyFramePositions[f - 1].Num() != NumB || BodyFramePositions[f].Num() != NumB) return 0.0;
+				for (int32 v = 0; v < NumB; v += Stride)
+				{
+					const double D = (BodyFramePositions[f][v] - BodyFramePositions[f - 1][v]).Size();
+					if (FMath::IsFinite(D)) Steps.Add(D);
+				}
+				if (Steps.Num() == 0) return 0.0;
+				Steps.Sort();
+				return Steps[(Steps.Num() - 1) * 95 / 100];
+			};
+			auto SkinSpeed = [&](int32 f) -> double
+			{
+				const double Dt = (f >= 1 && f < NumFrames) ? (FrameTimesSec[f] - FrameTimesSec[f - 1]) : 0.0;
+				return (Dt > 1.0e-6) ? (SkinStepCm(f) / Dt) : 0.0;
+			};
+			int32 SegStart = F0;
+			int32 BestStart = F0;
+			int32 BestEnd = F0;
+			auto CloseSegment = [&](int32 End)
+			{
+				if (End > SegStart && (BestEnd <= BestStart || FrameTimesSec[End - 1] - FrameTimesSec[SegStart] > FrameTimesSec[BestEnd - 1] - FrameTimesSec[BestStart]))
+				{
+					BestStart = SegStart;
+					BestEnd = End;
+				}
+			};
+			for (int32 f = 1; f < NumFrames; ++f)
+			{
+				// A jump just before the window still leaves the cloth swinging inside it.
+				if (!(*OptionalLoopWrapFrames)[f] || (f < F0 && FrameTimesSec[F0] - FrameTimesSec[f] >= SettleSec)) continue;
+				const double Dt = FrameTimesSec[f] - FrameTimesSec[f - 1];
+				const double Smooth = FMath::Max(SkinSpeed(f - 1), SkinSpeed(f + 1)) * FMath::Max(Dt, 0.0);
+				if (SkinStepCm(f) <= 2.0 * Smooth + MinJumpCm) continue;
+				bCutAtLoopJump = true;
+				CloseSegment(f);
+				int32 Next = f;
+				while (Next < NumFrames && FrameTimesSec[Next] - FrameTimesSec[f] < SettleSec) ++Next;
+				SegStart = FMath::Max(SegStart, Next);
+			}
+			CloseSegment(NumFrames);
+			if (BestEnd <= BestStart)
+			{
+				Out.Note = TEXT("The animation jumps where it loops and left no settled stretch to measure. Use a longer or seamless idle clip.");
+				return Out;
+			}
+			F0 = BestStart;
+			FEnd = BestEnd;
+		}
+
+		// Smoothed sample centers: only frames with a full averaging box on both sides.
+		struct FBoxRange { int32 Center = 0; int32 Lo = 0; int32 Hi = 0; };
+		TArray<FBoxRange> Boxes;
+		const double T0 = FrameTimesSec[F0];
+		const double T1 = FrameTimesSec[FEnd - 1];
+		for (int32 f = F0; f < FEnd; ++f)
+		{
+			const double T = FrameTimesSec[f];
+			if (T - T0 < HalfBoxSec || T1 - T < HalfBoxSec) continue;
+			FBoxRange B;
+			B.Center = f;
+			B.Lo = f;
+			B.Hi = f;
+			while (B.Lo > F0 && T - FrameTimesSec[B.Lo - 1] <= HalfBoxSec) --B.Lo;
+			while (B.Hi + 1 < FEnd && FrameTimesSec[B.Hi + 1] - T <= HalfBoxSec) ++B.Hi;
+			Boxes.Add(B);
+		}
+		if (Boxes.Num() >= 2)
+		{
+			Out.WindowSec = static_cast<float>(FrameTimesSec[Boxes.Last().Center] - FrameTimesSec[Boxes[0].Center]);
+		}
+		if (Boxes.Num() < 6 || Out.WindowSec < static_cast<float>(MinUsableWindowSec))
+		{
+			Out.Note = FString::Printf(TEXT("Captured window %.2fs is too short; slow wobble needs at least %.1fs.%s"), Out.WindowSec, MinUsableWindowSec,
+				bCutAtLoopJump ? TEXT(" The animation jumps where it loops, so use a longer or seamless idle clip.") : TEXT(""));
+			return Out;
+		}
+
+		// Tie each cloth vertex to its nearest skin triangle at the start of the window.
+		const TArray<FVector>& Body0 = BodyFramePositions[F0];
+		const TArray<FVector>& Garm0 = RenderedFramePositions[F0];
+		const double SearchCm = FMath::Max(static_cast<double>(Config.LowFreqContactGapMm), 1.0) * 0.1;
+		const double GridCm = FMath::Max(SearchCm, 2.0);
+		auto CellOf = [GridCm](const FVector& P) -> FIntVector
+		{
+			return FIntVector(FMath::FloorToInt32(P.X / GridCm), FMath::FloorToInt32(P.Y / GridCm), FMath::FloorToInt32(P.Z / GridCm));
+		};
+		auto BodyVertOk = [&](int32 v) -> bool
+		{
+			return Body0.IsValidIndex(v) && !Body0[v].ContainsNaN() &&
+				(!OptionalBodyValidMask || !OptionalBodyValidMask->IsValidIndex(v) || (*OptionalBodyValidMask)[v]);
+		};
+		TMap<FIntVector, TArray<int32>> TriCells;
+		for (int32 t = 0; t + 2 < BodyIndices.Num(); t += 3)
+		{
+			const int32 I0 = static_cast<int32>(BodyIndices[t]);
+			const int32 I1 = static_cast<int32>(BodyIndices[t + 1]);
+			const int32 I2 = static_cast<int32>(BodyIndices[t + 2]);
+			if (!BodyVertOk(I0) || !BodyVertOk(I1) || !BodyVertOk(I2)) continue;
+			if (FVector::CrossProduct(Body0[I1] - Body0[I0], Body0[I2] - Body0[I0]).Size() < 1.0e-6) continue;
+			const FBox Box = FBox(ForceInit) + Body0[I0] + Body0[I1] + Body0[I2];
+			const FIntVector Lo = CellOf(Box.Min);
+			const FIntVector Hi = CellOf(Box.Max);
+			if (Hi.X - Lo.X > 32 || Hi.Y - Lo.Y > 32 || Hi.Z - Lo.Z > 32) continue;
+			for (int32 z = Lo.Z; z <= Hi.Z; ++z)
+				for (int32 y = Lo.Y; y <= Hi.Y; ++y)
+					for (int32 x = Lo.X; x <= Hi.X; ++x)
+						TriCells.FindOrAdd(FIntVector(x, y, z)).Add(t);
+		}
+
+		struct FAnchor { int32 GarmVert = 0; int32 I0 = 0; int32 I1 = 0; int32 I2 = 0; double W0 = 0.0; double W1 = 0.0; double W2 = 0.0; };
+		TArray<FAnchor> Anchors;
+		for (int32 v = 0; v < NumG; ++v)
+		{
+			if (OptionalGarmentValidMask && OptionalGarmentValidMask->IsValidIndex(v) && !(*OptionalGarmentValidMask)[v]) continue;
+			const FVector& P = Garm0[v];
+			if (P.ContainsNaN()) continue;
+			double BestDistSq = SearchCm * SearchCm;
+			int32 BestTri = INDEX_NONE;
+			FVector BestCP = FVector::ZeroVector;
+			const FIntVector C = CellOf(P);
+			for (int32 dz = -1; dz <= 1; ++dz)
+				for (int32 dy = -1; dy <= 1; ++dy)
+					for (int32 dx = -1; dx <= 1; ++dx)
+					{
+						const TArray<int32>* Bucket = TriCells.Find(FIntVector(C.X + dx, C.Y + dy, C.Z + dz));
+						if (!Bucket) continue;
+						for (int32 t : *Bucket)
+						{
+							const FVector CP = ClosestPointOnTriangle3D(P,
+								Body0[static_cast<int32>(BodyIndices[t])],
+								Body0[static_cast<int32>(BodyIndices[t + 1])],
+								Body0[static_cast<int32>(BodyIndices[t + 2])]);
+							const double DistSq = FVector::DistSquared(P, CP);
+							if (DistSq <= BestDistSq)
+							{
+								BestDistSq = DistSq;
+								BestTri = t;
+								BestCP = CP;
+							}
+						}
+					}
+			if (BestTri == INDEX_NONE)
+			{
+				++Out.HangingVertexCount;
+				continue;
+			}
+			FAnchor A;
+			A.GarmVert = v;
+			A.I0 = static_cast<int32>(BodyIndices[BestTri]);
+			A.I1 = static_cast<int32>(BodyIndices[BestTri + 1]);
+			A.I2 = static_cast<int32>(BodyIndices[BestTri + 2]);
+			const FVector E1 = Body0[A.I1] - Body0[A.I0];
+			const FVector E2 = Body0[A.I2] - Body0[A.I0];
+			const FVector R = BestCP - Body0[A.I0];
+			const double D11 = FVector::DotProduct(E1, E1);
+			const double D12 = FVector::DotProduct(E1, E2);
+			const double D22 = FVector::DotProduct(E2, E2);
+			const double R1 = FVector::DotProduct(R, E1);
+			const double R2 = FVector::DotProduct(R, E2);
+			const double Den = D11 * D22 - D12 * D12;
+			if (Den <= 1.0e-14) continue;
+			A.W1 = (D22 * R1 - D12 * R2) / Den;
+			A.W2 = (D11 * R2 - D12 * R1) / Den;
+			A.W0 = 1.0 - A.W1 - A.W2;
+			Anchors.Add(A);
+		}
+		if (Anchors.Num() < MinPatchVerts)
+		{
+			Out.Note = TEXT("Too little cloth lies within LowFreqContactGapMm of the skin.");
+			return Out;
+		}
+
+		struct FSpans { float NormalMm = 0.0f; float TangentialMm = 0.0f; float DriftMm = 0.0f; float BodyTravelMm = 0.0f; };
+		const int32 NumBoxes = Boxes.Num();
+		TArray<FVector> Offsets;   // per frame: (tangent, bitangent, normal) offset of the cloth from its skin anchor, cm
+		TArray<FVector> AnchorPos; // per frame: world-space skin anchor, cm
+		TArray<FVector> Smooth;
+		auto Measure = [&](const TArray<TArray<FVector>>& Cloth, const FAnchor& A, FSpans& S) -> bool
+		{
+			Offsets.SetNum(NumFrames);
+			AnchorPos.SetNum(NumFrames);
+			for (int32 f = F0; f < FEnd; ++f)
+			{
+				const FVector& P = Cloth[f][A.GarmVert];
+				const FVector& B0 = BodyFramePositions[f][A.I0];
+				const FVector& B1 = BodyFramePositions[f][A.I1];
+				const FVector& B2 = BodyFramePositions[f][A.I2];
+				if (P.ContainsNaN() || B0.ContainsNaN() || B1.ContainsNaN() || B2.ContainsNaN()) return false;
+				const FVector T = (B1 - B0).GetSafeNormal();
+				const FVector N = FVector::CrossProduct(B1 - B0, B2 - B0).GetSafeNormal();
+				if (T.IsNearlyZero() || N.IsNearlyZero()) return false;
+				const FVector Bi = FVector::CrossProduct(N, T);
+				AnchorPos[f] = B0 * A.W0 + B1 * A.W1 + B2 * A.W2;
+				const FVector D = P - AnchorPos[f];
+				Offsets[f] = FVector(FVector::DotProduct(D, T), FVector::DotProduct(D, Bi), FVector::DotProduct(D, N));
+			}
+
+			auto BoxMean = [&](const TArray<FVector>& Src, const FBoxRange& B) -> FVector
+			{
+				FVector Sum = FVector::ZeroVector;
+				for (int32 k = B.Lo; k <= B.Hi; ++k) Sum += Src[k];
+				return Sum / static_cast<double>(B.Hi - B.Lo + 1);
+			};
+
+			// Smooth, then split the slow motion into a straight-line drift and the wobble left around it.
+			Smooth.SetNum(NumBoxes);
+			double MeanT = 0.0;
+			FVector MeanP = FVector::ZeroVector;
+			for (int32 i = 0; i < NumBoxes; ++i)
+			{
+				Smooth[i] = BoxMean(Offsets, Boxes[i]);
+				MeanT += FrameTimesSec[Boxes[i].Center];
+				MeanP += Smooth[i];
+			}
+			MeanT /= static_cast<double>(NumBoxes);
+			MeanP = MeanP / static_cast<double>(NumBoxes);
+			double Stt = 0.0;
+			FVector Stp = FVector::ZeroVector;
+			for (int32 i = 0; i < NumBoxes; ++i)
+			{
+				const double Dt = FrameTimesSec[Boxes[i].Center] - MeanT;
+				Stt += Dt * Dt;
+				Stp += (Smooth[i] - MeanP) * Dt;
+			}
+			const FVector Slope = (Stt > 1.0e-12) ? (Stp / Stt) : FVector::ZeroVector;
+			double NMin = DBL_MAX;
+			double NMax = -DBL_MAX;
+			constexpr int32 NumDirs = 8;
+			double DMin[NumDirs];
+			double DMax[NumDirs];
+			for (int32 d = 0; d < NumDirs; ++d)
+			{
+				DMin[d] = DBL_MAX;
+				DMax[d] = -DBL_MAX;
+			}
+			FBox BodyBox(ForceInit);
+			for (int32 i = 0; i < NumBoxes; ++i)
+			{
+				const FVector W = Smooth[i] - Slope * (FrameTimesSec[Boxes[i].Center] - MeanT);
+				NMin = FMath::Min(NMin, W.Z);
+				NMax = FMath::Max(NMax, W.Z);
+				for (int32 d = 0; d < NumDirs; ++d)
+				{
+					const double Ang = UE_DOUBLE_PI * static_cast<double>(d) / static_cast<double>(NumDirs);
+					const double Along = W.X * FMath::Cos(Ang) + W.Y * FMath::Sin(Ang);
+					DMin[d] = FMath::Min(DMin[d], Along);
+					DMax[d] = FMath::Max(DMax[d], Along);
+				}
+				BodyBox += BoxMean(AnchorPos, Boxes[i]);
+			}
+			double TangSpan = 0.0;
+			for (int32 d = 0; d < NumDirs; ++d) TangSpan = FMath::Max(TangSpan, DMax[d] - DMin[d]);
+			S.NormalMm = static_cast<float>((NMax - NMin) * 10.0);
+			S.TangentialMm = static_cast<float>(TangSpan * 10.0);
+			S.DriftMm = static_cast<float>(Slope.Size() * static_cast<double>(Out.WindowSec) * 10.0);
+			S.BodyTravelMm = static_cast<float>((BodyBox.Max - BodyBox.Min).Size() * 10.0);
+			return FMath::IsFinite(S.NormalMm) && FMath::IsFinite(S.TangentialMm);
+		};
+
+		TArray<int32> KeptAnchors;
+		TArray<FVector> KeptPos;
+		TArray<float> NormalMm;
+		TArray<float> TangentialMm;
+		TArray<float> DriftMm;
+		TArray<float> TravelMm;
+		for (int32 a = 0; a < Anchors.Num(); ++a)
+		{
+			FSpans S;
+			if (!Measure(RenderedFramePositions, Anchors[a], S)) continue;
+			KeptAnchors.Add(a);
+			KeptPos.Add(Garm0[Anchors[a].GarmVert]);
+			NormalMm.Add(S.NormalMm);
+			TangentialMm.Add(S.TangentialMm);
+			DriftMm.Add(S.DriftMm);
+			TravelMm.Add(S.BodyTravelMm);
+		}
+		Out.SupportedVertexCount = KeptAnchors.Num();
+		if (KeptAnchors.Num() < MinPatchVerts)
+		{
+			Out.Note = TEXT("Too few cloth vertices could be tracked against the skin.");
+			return Out;
+		}
+		auto P95 = [](TArray<float> Values) -> float
+		{
+			Values.Sort();
+			return Values[FMath::Clamp(FMath::FloorToInt32(0.95f * static_cast<float>(Values.Num() - 1)), 0, Values.Num() - 1)];
+		};
+		Out.P95NormalWobbleMm = P95(NormalMm);
+		Out.P95TangentialWobbleMm = P95(TangentialMm);
+		Out.P95DriftMm = P95(DriftMm);
+		Out.P95BodyTravelMm = P95(TravelMm);
+
+		TArray<int32> NormalPatch;
+		TArray<int32> TangentialPatch;
+		if (!FindWorstPatchMedian(KeptPos, NormalMm, PatchCellCm, MinPatchVerts, Out.WorstNormalWobbleMm, NormalPatch))
+		{
+			// Mesh too coarse for 5 cm patches: fall back to the garment-wide P95.
+			Out.WorstNormalWobbleMm = Out.P95NormalWobbleMm;
+		}
+		if (!FindWorstPatchMedian(KeptPos, TangentialMm, PatchCellCm, MinPatchVerts, Out.WorstTangentialWobbleMm, TangentialPatch))
+		{
+			Out.WorstTangentialWobbleMm = Out.P95TangentialWobbleMm;
+		}
+		Out.bEvaluated = true;
+
+		// Re-measure the same patches on CPU cloth to tell a solver wobble from one added by the GPU deformer.
+		const bool bHasCpu = OptionalPreDeformerCpuPositions && OptionalPreDeformerCpuPositions->Num() == NumFrames &&
+			(*OptionalPreDeformerCpuPositions)[F0].Num() == NumG;
+		auto CpuPatchMedian = [&](const TArray<int32>& Patch, bool bNormal) -> float
+		{
+			TArray<float> Vals;
+			const int32 N = (Patch.Num() > 0) ? Patch.Num() : KeptAnchors.Num();
+			for (int32 i = 0; i < N; ++i)
+			{
+				FSpans S;
+				const int32 K = (Patch.Num() > 0) ? Patch[i] : i;
+				if (Measure(*OptionalPreDeformerCpuPositions, Anchors[KeptAnchors[K]], S)) Vals.Add(bNormal ? S.NormalMm : S.TangentialMm);
+			}
+			if (Vals.Num() == 0) return -1.0f;
+			if (Patch.Num() == 0) return P95(Vals);
+			Vals.Sort();
+			return Vals[Vals.Num() / 2];
+		};
+		if (bHasCpu)
+		{
+			bool bCpuSized = true;
+			for (int32 f = F0; f < FEnd; ++f) bCpuSized &= ((*OptionalPreDeformerCpuPositions)[f].Num() == NumG);
+			if (bCpuSized)
+			{
+				Out.CpuNormalWobbleMm = CpuPatchMedian(NormalPatch, true);
+				Out.CpuTangentialWobbleMm = CpuPatchMedian(TangentialPatch, false);
+			}
+		}
+
+		const float NormalLimit = Config.MaxAllowedLowFreqNormalWobbleMm;
+		const float TangentialLimit = Config.MaxAllowedLowFreqTangentialWobbleMm;
+		const bool bNormalOver = NormalLimit > 0.0f && Out.WorstNormalWobbleMm > NormalLimit;
+		const bool bTangentialOver = TangentialLimit > 0.0f && Out.WorstTangentialWobbleMm > TangentialLimit;
+
+		// Report the location of whichever measure is worse relative to its own limit.
+		const float NormalScore = Out.WorstNormalWobbleMm / FMath::Max(NormalLimit, 0.1f);
+		const float TangentialScore = Out.WorstTangentialWobbleMm / FMath::Max(TangentialLimit, 0.1f);
+		const bool bNormalWorse = NormalScore >= TangentialScore;
+		const TArray<int32>& WorstPatch = bNormalWorse ? NormalPatch : TangentialPatch;
+		const TArray<float>& WorstValues = bNormalWorse ? NormalMm : TangentialMm;
+		int32 WorstK = (WorstPatch.Num() > 0) ? WorstPatch[0] : 0;
+		const int32 NumScan = (WorstPatch.Num() > 0) ? WorstPatch.Num() : KeptAnchors.Num();
+		for (int32 i = 0; i < NumScan; ++i)
+		{
+			const int32 K = (WorstPatch.Num() > 0) ? WorstPatch[i] : i;
+			if (WorstValues[K] > WorstValues[WorstK]) WorstK = K;
+		}
+		Out.WorstVertexIndex = Anchors[KeptAnchors[WorstK]].GarmVert;
+		Out.WorstLocationCm = KeptPos[WorstK];
+
+		Out.bGateApplied = (Config.MaxIdleBodyTravelMm <= 0.0f || Out.P95BodyTravelMm <= Config.MaxIdleBodyTravelMm);
+		if (!Out.bGateApplied)
+		{
+			Out.Note = FString::Printf(TEXT("Body is not idle (P95 skin travel %.0fmm); wobble is reported but not gated."), Out.P95BodyTravelMm);
+			return Out;
+		}
+		if (bNormalOver) Out.FailureCodes.Add(TEXT("CLOTH_LOW_FREQ_WOBBLE_NORMAL"));
+		if (bTangentialOver) Out.FailureCodes.Add(TEXT("CLOTH_LOW_FREQ_WOBBLE_TANGENTIAL"));
+		if (bNormalOver || bTangentialOver)
+		{
+			const float CpuMm = bNormalWorse ? Out.CpuNormalWobbleMm : Out.CpuTangentialWobbleMm;
+			const float RenderedMm = bNormalWorse ? Out.WorstNormalWobbleMm : Out.WorstTangentialWobbleMm;
+			if (CpuMm < 0.0f) Out.Source = TEXT("Unknown");
+			else if (CpuMm >= RenderedMm * 0.7f) Out.Source = TEXT("CpuClothSolver");
+			else if (CpuMm >= RenderedMm * 0.3f) Out.Source = TEXT("BothCpuAndGpu");
+			else Out.Source = TEXT("GpuDeformer");
+		}
+		return Out;
+	}
+
 	FClothTemporalJitterReport EvaluateClothTemporalJitterFromFrames(
 		const TArray<TArray<FVector>>& RenderedFramePositions,
 		const TArray<TArray<FVector>>* OptionalRenderedFrameNormals,
@@ -1552,7 +2003,15 @@ namespace ADO_NS
 		const float SafeTimeDilation = FMath::Clamp(Config.TimeDilation, 0.02f, 2.0f);
 		const float SafeRateScale = bHasAnim ? GetSafeAnimRateScale(OptionalAnimationAsset) : 1.0f;
 		const float BaseDt = 1.0f / SafeFps;
-		const int32 NumFrames = FMath::Clamp(Config.MeasuredFrameCount, 6, 120);
+		const int32 NumJitterFrames = FMath::Clamp(Config.MeasuredFrameCount, 6, 120);
+		// Slow wobble needs seconds of motion, so it gets its own frames after the jitter frames. The jitter metrics still
+		// see exactly NumJitterFrames, which keeps their calibration unchanged. A combined body+garment mesh has no
+		// separate skin to measure against.
+		const bool bCaptureWobble = Config.bEnableLowFreqWobble && BodySkinned != GarmentSkinned;
+		const int32 NumWobbleFrames = bCaptureWobble
+			? FMath::Clamp(FMath::CeilToInt32((FMath::Clamp(Config.LowFreqWindowSec, 1.0f, 8.0f) + 0.15f) * SafeFps / SafeTimeDilation), 8, 120)
+			: 0;
+		const int32 NumFrames = NumJitterFrames + NumWobbleFrames;
 		const float WarmupSec = FMath::Clamp(Config.WarmupSettleSec, 0.0f, 2.0f);
 		const float ClipLen = bHasAnim ? FMath::Max(OptionalAnimationAsset->GetPlayLength(), 0.02f) : 1.0f;
 
@@ -1739,6 +2198,10 @@ namespace ADO_NS
 		TBitArray<> BustRoiMask;
 		bool bBuiltBustMask = false;
 		bool bBuiltBodyBustMask = false;
+		bool bTrackBody = false;
+		TArray<uint32> BodyTriIndices;
+		int32 NumCpuInJitterWindow = 0;
+		int32 NumBodyInJitterWindow = 0;
 		int32 ExpectedActiveLod = INDEX_NONE;
 		bool bExpectedRenderOrder = false;
 		bool bExpectedGpuVram = false;
@@ -1842,6 +2305,8 @@ namespace ADO_NS
 				BodyValidSectionMask.Empty();
 				bBuiltBustMask = false;
 				bBuiltBodyBustMask = false;
+				bTrackBody = false;
+				BodyTriIndices.Reset();
 				ExpectedActiveLod = INDEX_NONE;
 				bExpectedRenderOrder = false;
 				bExpectedGpuVram = false;
@@ -1987,7 +2452,12 @@ namespace ADO_NS
 						}
 					}
 					bBuiltBodyBustMask = (BodyBustHits >= 4);
-					if (bBuiltBodyBustMask)
+					bTrackBody = bBuiltBodyBustMask || bCaptureWobble;
+					if (bCaptureWobble)
+					{
+						BodyTriIndices = BodyGpu->Indices;
+					}
+					if (bTrackBody)
 					{
 						ExpectedBodyActiveLod = BodyGpu->ActiveLOD;
 						bExpectedBodyRenderOrder = BodyGpu->bVerticesInRenderOrder;
@@ -2050,13 +2520,18 @@ namespace ADO_NS
 			{
 				CpuFrames.Add(CpuG.WorldPositions);
 			}
-			if (bBuiltBodyBustMask && BodyGpu &&
+			if (bTrackBody && BodyGpu &&
 				BodyGpu->WorldPositions.Num() == BodyBustRoiMask.Num() &&
 				BodyGpu->ActiveLOD == ExpectedBodyActiveLod &&
 				BodyGpu->bVerticesInRenderOrder == bExpectedBodyRenderOrder &&
 				BodyGpu->bReadFromGpuVram == bExpectedBodyGpuVram)
 			{
 				BodyFrames.Add(BodyGpu->WorldPositions);
+			}
+			if (RenderedFrames.Num() == NumJitterFrames)
+			{
+				NumCpuInJitterWindow = CpuFrames.Num();
+				NumBodyInJitterWindow = BodyFrames.Num();
 			}
 			MultiZoneRefs.Add(FrameRef);
 			FrameTimesSec.Add(ElapsedCaptureSec);
@@ -2072,6 +2547,55 @@ namespace ADO_NS
 		if (RenderedFrames.Num() < 3)
 		{
 			return FailWith(TEXT("JITTER_UNREADABLE_GEOMETRY"), TEXT("Captured < 3 valid consecutive geometry frames."));
+		}
+
+		// Measure slow wobble over the frames after the jitter window, then drop them so every jitter metric below sees
+		// the same frames it always did.
+		FClothLowFreqWobbleStats Wobble;
+		if (!bCaptureWobble)
+		{
+			Wobble.Note = Config.bEnableLowFreqWobble
+				? TEXT("Body and garment are the same component, so there is no separate skin to measure against.")
+				: TEXT("Disabled by bEnableLowFreqWobble.");
+		}
+		else if (BodyFrames.Num() != RenderedFrames.Num())
+		{
+			Wobble.Note = TEXT("Body geometry was not readable on every captured frame.");
+		}
+		else
+		{
+			const TBitArray<>* WobbleGarmMask = (ValidSectionMask.Num() == RenderedFrames[0].Num()) ? &ValidSectionMask : nullptr;
+			const TBitArray<>* WobbleBodyMask = (BodyValidSectionMask.Num() == BodyFrames[0].Num()) ? &BodyValidSectionMask : nullptr;
+			Wobble = EvaluateClothLowFreqWobbleFromFrames(
+				RenderedFrames,
+				(CpuFrames.Num() == RenderedFrames.Num()) ? &CpuFrames : nullptr,
+				BodyFrames,
+				BodyTriIndices,
+				FrameTimesSec,
+				Config,
+				WobbleGarmMask,
+				WobbleBodyMask,
+				FMath::Min(NumJitterFrames, RenderedFrames.Num()),
+				&SkipDiscontinuityFrames);
+			if (Wobble.bEvaluated && WeakBodySkel.IsValid())
+			{
+				Wobble.WorstLocationBone = FindNearestBoneName(WeakBodySkel.Get(), Wobble.WorstLocationCm);
+			}
+		}
+		if (RenderedFrames.Num() > NumJitterFrames)
+		{
+			// CPU / body streams can miss frames. Only a stream with no gap in the jitter window lines up frame-for-frame.
+			if (NumCpuInJitterWindow == NumJitterFrames) CpuFrames.SetNum(NumJitterFrames);
+			else CpuFrames.Reset();
+			if (NumBodyInJitterWindow == NumJitterFrames) BodyFrames.SetNum(NumJitterFrames);
+			else BodyFrames.Reset();
+			RenderedFrames.SetNum(NumJitterFrames);
+			RenderedNormals.SetNum(NumJitterFrames);
+			MultiZoneRefs.SetNum(NumJitterFrames);
+			FrameTimesSec.SetNum(NumJitterFrames);
+			TBitArray<> JitterSkip;
+			for (int32 f = 0; f < NumJitterFrames; ++f) JitterSkip.Add(SkipDiscontinuityFrames[f]);
+			SkipDiscontinuityFrames = MoveTemp(JitterSkip);
 		}
 
 		const bool bHasValidNormals = (RenderedNormals.Num() == RenderedFrames.Num() && RenderedNormals[0].Num() == RenderedFrames[0].Num());
@@ -2118,6 +2642,24 @@ namespace ADO_NS
 		OutReport.GarmentTargetName = Report.GarmentTargetName;
 		OutReport.AnimationName = Report.AnimationName;
 
+		OutReport.LowFreqWobble = Wobble;
+		if (Wobble.FailureCodes.Num() > 0)
+		{
+			for (const FString& Code : Wobble.FailureCodes) OutReport.FailureCodes.AddUnique(Code);
+			OutReport.bPassed = false;
+			OutReport.FailureCode = OutReport.FailureCodes[0];
+			FOpticsVertexOffender Off;
+			Off.VertexIndex = Wobble.WorstVertexIndex;
+			Off.IssueType = Wobble.FailureCodes[0];
+			Off.RegionName = Wobble.WorstLocationBone;
+			Off.BoneName = Wobble.WorstLocationBone;
+			Off.LocationCm = Wobble.WorstLocationCm;
+			Off.SeverityMm = FMath::Max(Wobble.WorstNormalWobbleMm, Wobble.WorstTangentialWobbleMm);
+			Off.Detail = FString::Printf(TEXT("Slow wobble over %.1fs: Normal=%.2fmm Tangential=%.2fmm Source=%s near bone %s"),
+				Wobble.WindowSec, Wobble.WorstNormalWobbleMm, Wobble.WorstTangentialWobbleMm, *Wobble.Source, *Wobble.WorstLocationBone);
+			OutReport.TopOffenders.Add(MoveTemp(Off));
+		}
+
 		if (!Config.OptionalDiagnosticStripPngPath.IsEmpty())
 		{
 			if (ClothTemporalJitterInternal::ComposeJitterStripPng(
@@ -2133,8 +2675,13 @@ namespace ADO_NS
 			}
 		}
 
+		const FString WobbleLog = Wobble.bEvaluated
+			? FString::Printf(TEXT("Normal=%.2fmm Tangential=%.2fmm Drift=%.2fmm Window=%.1fs Gated=%d Src=%s At=%s"),
+				Wobble.WorstNormalWobbleMm, Wobble.WorstTangentialWobbleMm, Wobble.P95DriftMm, Wobble.WindowSec,
+				Wobble.bGateApplied ? 1 : 0, *Wobble.Source, *Wobble.WorstLocationBone)
+			: FString::Printf(TEXT("not evaluated (%s)"), *Wobble.Note);
 		OutReport.SummaryLog = FString::Printf(
-			TEXT("[AgentDataOptics — ClothTemporalJitter] %s (%s) Body=%s Garment=%s Anim=%s Frames=%d Verts=%d(Bust=%d) TD=%.2fx RHI=%s LiveCloth=%d GpuVram=%d | BustRMS=%.2fmm(P95=%.2fmm,Peak=%.2fmm,Flip=%.0f%%,DlgPx=%.2fpx) | BodyRMS=%.2fmm(Pk=%.2fmm) CpuRMS=%.2fmm GpuAdded=%.2fmm(Toggles=%d) | NormFlickerP95=%.1fdeg(BustPk=%.1fdeg,GlobPk=%.1fdeg) | Src=%s(BustSrc=%s) Region=%s"),
+			TEXT("[AgentDataOptics — ClothTemporalJitter] %s (%s) Body=%s Garment=%s Anim=%s Frames=%d Verts=%d(Bust=%d) TD=%.2fx RHI=%s LiveCloth=%d GpuVram=%d | BustRMS=%.2fmm(P95=%.2fmm,Peak=%.2fmm,Flip=%.0f%%,DlgPx=%.2fpx) | BodyRMS=%.2fmm(Pk=%.2fmm) CpuRMS=%.2fmm GpuAdded=%.2fmm(Toggles=%d) | NormFlickerP95=%.1fdeg(BustPk=%.1fdeg,GlobPk=%.1fdeg) | Src=%s(BustSrc=%s) Region=%s | SlowWobble: %s"),
 			OutReport.bPassed ? TEXT("PASS") : TEXT("FAIL"),
 			*OutReport.FailureCode,
 			*OutReport.BodyTargetName,
@@ -2162,7 +2709,8 @@ namespace ADO_NS
 			OutReport.PeakNormalFlickerDeg,
 			*OutReport.PrimaryJitterSource,
 			*OutReport.BustPrimaryJitterSource,
-			*OutReport.WorstJitterRegion);
+			*OutReport.WorstJitterRegion,
+			*WobbleLog);
 
 		ClothTemporalJitterInternal::PopulateReportJson(OutReport);
 		return OutReport;

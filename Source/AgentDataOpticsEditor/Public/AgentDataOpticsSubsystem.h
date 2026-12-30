@@ -853,9 +853,13 @@ public:
 	 * ProfileGpuPassSamples frames), separating GPU FSceneViewExtension/SkinCache/post-cloth compute
 	 * (ClothGpuOrPostDeformer) from CPU Chaos Cloth GameThread cost (ChaosClothCpu) and restoring every
 	 * visibility, tick, MeshDeformer (incl. MeshDeformerInstanceSettings), and ChaosCloth suspension flag on exit.
+	 * Also isolates ray tracing visibility and shadow casting, and (bMeasureOffFrustumCost) turns the camera away and compares
+	 * equipped vs hidden from that same view, which exposes cost paid while TargetComponent is not visible. Outside PIE the
+	 * target alone is ticked each frame so its simulation is measured (GameThread cost is then an upper bound).
 	 * Units: ms (frame/GPU/GameThread/RenderThread deltas; positive AddedFrameMs = cost added by TargetComponent), FPS, draw/prim counts.
 	 * Failure codes: PERF_COMPONENT_INVALID_TARGET, PERF_COMPONENT_FRAME_COST_EXCEEDED, PERF_COMPONENT_GPU_COST_EXCEEDED,
-	 * PERF_COMPONENT_GAMETHREAD_COST_EXCEEDED, PERF_COMPONENT_FPS_FLOOR_BREACHED, or NONE.
+	 * PERF_COMPONENT_GAMETHREAD_COST_EXCEEDED, PERF_COMPONENT_FPS_FLOOR_BREACHED,
+	 * PERF_COMPONENT_OFFSCREEN_EQUIPPED_COST_LEAK, or NONE.
 	 */
 	UFUNCTION(BlueprintCallable, Category = "AgentDataOptics|Performance", meta = (AICallable, AIAccessMode = "Read"))
 	FADOComponentPerfDeltaReport RunComponentVisibilityPerformanceDeltaOptics(
@@ -871,7 +875,9 @@ public:
 		FVector OptionalCameraLocation = FVector(0.0, 0.0, 0.0),
 		FRotator OptionalCameraRotation = FRotator(0.0, 0.0, 0.0),
 		float CameraFovDeg = 60.0f,
-		int32 ProfileGpuPassSamples = 3);
+		int32 ProfileGpuPassSamples = 3,
+		bool bMeasureOffFrustumCost = true,
+		float MaxAllowedOffFrustumAddedMs = 3.0f);
 
 	/**
 	 * Audits skeletal skin-weight contamination and isolates mesh deformation anomalies across three deterministic stages:
@@ -1348,10 +1354,13 @@ public:
 	 * lever-arm projection onto ankle hems) 2nd-difference acceleration jitter, sign-reversal chatter rate, NPC
 	 * conversation-distance pixel shimmer, and shading-normal flicker to separate bare-body SBP tissue oscillation
 	 * (BodyDriven / CLOTH_BODY_TISSUE_DRIVEN_JITTER) vs CPU Chaos Cloth solver vs GPU UMeshDeformer snapping.
+	 * Then captures LowFreqWindowSec more and measures slow (~0.5-4 Hz) cloth wobble against the skin under it over the
+	 * whole garment, with body motion subtracted; gated only while the body is near-idle.
 	 * Units: mm (RMS/P95/peak jitter, GPU added jitter), px (conversation shimmer), deg (normal flicker), ratio 0..1 (chatter), Hz (TargetFps), sec (warmup).
 	 * Failure codes: JITTER_INVALID_INPUT, JITTER_UNREADABLE_GEOMETRY, CLOTH_GPU_DEFORMER_TEMPORAL_JITTER,
 	 * CLOTH_CPU_SOLVER_TEMPORAL_JITTER, CLOTH_BODY_TISSUE_DRIVEN_JITTER, CLOTH_UNATTRIBUTED_TEMPORAL_JITTER,
-	 * CLOTH_CONVERSATION_DISTANCE_BUST_JITTER, CLOTH_SHADING_NORMAL_FLICKER_JITTER, CLOTH_JITTER_DISABLED, or NONE.
+	 * CLOTH_CONVERSATION_DISTANCE_BUST_JITTER, CLOTH_SHADING_NORMAL_FLICKER_JITTER,
+	 * CLOTH_LOW_FREQ_WOBBLE_NORMAL, CLOTH_LOW_FREQ_WOBBLE_TANGENTIAL, CLOTH_JITTER_DISABLED, or NONE.
 	 */
 	UFUNCTION(BlueprintCallable, Category = "AgentDataOptics|ClothJitter", meta = (AICallable, AIAccessMode = "Read"))
 	FADOClothTemporalJitterReport RunClothTemporalJitterOptics(
@@ -1379,7 +1388,11 @@ public:
 		float TimeDilation = 1.0f,
 		float MaxAllowedGlobalRmsJitterMm = 2.50f,
 		float MaxAllowedGlobalPeakSnapMm = 7.00f,
-		float MaxAllowedGlobalP95ForPeakGateMm = 1.875f);
+		float MaxAllowedGlobalP95ForPeakGateMm = 1.875f,
+		bool bEnableLowFreqWobble = true,
+		float LowFreqWindowSec = 2.0f,
+		float MaxAllowedLowFreqNormalWobbleMm = 2.0f,
+		float MaxAllowedLowFreqTangentialWobbleMm = 3.0f);
 
 	/**
 	 * Continuously steps a character + garment across an extreme-pose animation trajectory (starting from a clean t = 0
@@ -1391,11 +1404,12 @@ public:
 	 * seat/thigh vs upper-torso/axilla vs knee/shin poke-through (excluding bare feet extending past open hems), groin
 	 * collider ballooning, floor-pool tunneling, floor-pooled hem cloth-on-cloth self-intersection
 	 * (EXTREME_POSE_FLOOR_HEM_SELF_INTERSECTION), quadruped floating palms / thumb kickstands
-	 * (EXTREME_POSE_FLOATING_HANDS_GAP), and stand-up snags.
+	 * (EXTREME_POSE_FLOATING_HANDS_GAP), and stand-up snags. In every pose it also measures cloth floating above any skin
+	 * that faces up, wherever that is on the body (EXTREME_POSE_UPWARD_SURFACE_GRAVITY_LOFT), minus hollows cloth can bridge.
 	 * Units: deg (torso pitch, hip/knee flexion, rear hem drop), mm (gravity tent drop, rear shelf, balloon, floor submergence, hand gap, thumb drop, snap, residual rise), cm (floor Z, pool spread), Hz (substeps), sec (settle).
 	 * Failure codes: EXTREME_POSE_INVALID_INPUT, EXTREME_POSE_UNREADABLE_GEOMETRY,
 	 * BODICE_GRAVITY_TENTING_FROZEN_BY_ANIMDRIVE, SKIRT_STIFF_BOARD_GRAVITY_DEFY,
-	 * EXTREME_POSE_REAR_PELVIS_SHELF_OVERHANG, EXTREME_POSE_SEAT_OR_THIGH_POKE_THROUGH,
+	 * EXTREME_POSE_REAR_PELVIS_SHELF_OVERHANG, EXTREME_POSE_UPWARD_SURFACE_GRAVITY_LOFT, EXTREME_POSE_SEAT_OR_THIGH_POKE_THROUGH,
 	 * EXTREME_POSE_UPPER_TORSO_OR_AXILLA_POKE_THROUGH, EXTREME_POSE_PELVIS_COLLIDER_BALLOON,
 	 * GARMENT_FLOOR_POOL_TUNNELING, EXTREME_POSE_FLOOR_HEM_SELF_INTERSECTION,
 	 * EXTREME_POSE_FLOATING_HANDS_GAP, EXTREME_POSE_KNEE_OR_SHIN_TUNNELING,
@@ -1426,7 +1440,8 @@ public:
 		float MaxAllowedPosteriorPelvisShelfMm = 55.0f,
 		float MaxAllowedQuadrupedHandFloorGapMm = 20.0f,
 		float MaxAllowedQuadrupedThumbBelowPalmMm = 12.0f,
-		int32 MaxAllowedFloorHemSelfIntersectionCount = 6);
+		int32 MaxAllowedFloorHemSelfIntersectionCount = 6,
+		float MaxAllowedUpwardSurfaceLoftMm = 20.0f);
 
 	/**
 	 * Continuously steps a loose low-cut top (scoop neck / deep V / oversized tee) + live SBP character across

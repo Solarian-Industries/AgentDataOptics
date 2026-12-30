@@ -5939,7 +5939,7 @@ struct AGENTDATAOPTICSEDITOR_API FADOClothTemporalJitterReport
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothJitter")
 	FString AnimationName;
 
-	/** Primary failure code (JITTER_INVALID_INPUT, JITTER_UNREADABLE_GEOMETRY, CLOTH_GPU_DEFORMER_TEMPORAL_JITTER, CLOTH_CPU_SOLVER_TEMPORAL_JITTER, CLOTH_BODY_TISSUE_DRIVEN_JITTER, CLOTH_UNATTRIBUTED_TEMPORAL_JITTER, CLOTH_CONVERSATION_DISTANCE_BUST_JITTER, CLOTH_SHADING_NORMAL_FLICKER_JITTER, CLOTH_JITTER_DISABLED, or NONE). */
+	/** Primary failure code (JITTER_INVALID_INPUT, JITTER_UNREADABLE_GEOMETRY, CLOTH_GPU_DEFORMER_TEMPORAL_JITTER, CLOTH_CPU_SOLVER_TEMPORAL_JITTER, CLOTH_BODY_TISSUE_DRIVEN_JITTER, CLOTH_UNATTRIBUTED_TEMPORAL_JITTER, CLOTH_CONVERSATION_DISTANCE_BUST_JITTER, CLOTH_SHADING_NORMAL_FLICKER_JITTER, CLOTH_LOW_FREQ_WOBBLE_NORMAL, CLOTH_LOW_FREQ_WOBBLE_TANGENTIAL, CLOTH_JITTER_DISABLED, or NONE). */
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothJitter")
 	FString FailureCode = TEXT("NONE");
 
@@ -6037,6 +6037,68 @@ struct AGENTDATAOPTICSEDITOR_API FADOClothTemporalJitterReport
 
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothJitter")
 	float PeakNormalFlickerDeg = 0.0f;
+
+	/** Slow (~0.5-4 Hz) cloth-vs-skin wobble over the whole garment. False when it was disabled or not measurable (see LowFreqWobbleNote). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothJitter")
+	bool bLowFreqWobbleEvaluated = false;
+
+	/** True when the body was near-idle, so the slow-wobble gates were applied. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothJitter")
+	bool bLowFreqWobbleGateApplied = false;
+
+	/** Why the slow wobble was not evaluated or not gated (empty when it was). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothJitter")
+	FString LowFreqWobbleNote;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothJitter")
+	float LowFreqWindowSec = 0.0f;
+
+	/** Vertices resting on the body (gated) vs hanging free (reported only). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothJitter")
+	int32 LowFreqSupportedVertexCount = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothJitter")
+	int32 LowFreqHangingVertexCount = 0;
+
+	/** Worst-patch slow wobble toward/away from the skin and along it (mm peak-to-peak; gated). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothJitter")
+	float WorstLowFreqNormalWobbleMm = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothJitter")
+	float WorstLowFreqTangentialWobbleMm = 0.0f;
+
+	/** P95 slow wobble over all body-supported cloth (mm peak-to-peak). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothJitter")
+	float P95LowFreqNormalWobbleMm = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothJitter")
+	float P95LowFreqTangentialWobbleMm = 0.0f;
+
+	/** The same worst patches measured on pre-deformer CPU cloth (mm; -1 when unavailable). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothJitter")
+	float CpuLowFreqNormalWobbleMm = -1.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothJitter")
+	float CpuLowFreqTangentialWobbleMm = -1.0f;
+
+	/** One-way creep over the window (mm, P95; reported, not gated). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothJitter")
+	float LowFreqDriftP95Mm = 0.0f;
+
+	/** World-space skin travel used for the near-idle test (mm peak-to-peak, P95). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothJitter")
+	float LowFreqBodyTravelP95Mm = 0.0f;
+
+	/** Attribution label: None, CpuClothSolver, GpuDeformer, BothCpuAndGpu, or Unknown. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothJitter")
+	FString LowFreqWobbleSource = TEXT("None");
+
+	/** Where the worst slow wobble is: nearest bone (a location, not a gate input) and world position (cm). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothJitter")
+	FString LowFreqWorstLocationBone;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothJitter")
+	FVector LowFreqWorstLocationCm = FVector::ZeroVector;
 
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothJitter")
 	FString WorstJitterRegion = TEXT("None");
@@ -6234,6 +6296,21 @@ struct AGENTDATAOPTICSEDITOR_API FADOExtremePoseCheckpointSample
 	/** Number of floor-pooled bottom-hem border edges piercing non-adjacent upper-skirt triangles at this checkpoint. */
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
 	int32 FloorHemSelfIntersectionCount = 0;
+
+	/** Bridge-adjusted loft (mm) of cloth above upward-facing skin at this checkpoint, and the unadjusted gap of that patch. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
+	float UpwardSurfaceLoftMm = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
+	float UpwardSurfaceRawGapMm = 0.0f;
+
+	/** Upward-facing skin vertices with cloth over them (0 = nothing measurable). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
+	int32 UpwardSurfaceSampleCount = 0;
+
+	/** Nearest bone to the worst loft patch (a location, not a gate input). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
+	FString UpwardLoftNearestBone;
 };
 
 USTRUCT(BlueprintType)
@@ -6265,7 +6342,7 @@ struct AGENTDATAOPTICSEDITOR_API FADOExtremePoseOpticsReport
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
 	FString AppliedGarmentStyle = TEXT("tunic");
 
-	/** Primary failure code (EXTREME_POSE_INVALID_INPUT, EXTREME_POSE_UNREADABLE_GEOMETRY, BODICE_GRAVITY_TENTING_FROZEN_BY_ANIMDRIVE, SKIRT_STIFF_BOARD_GRAVITY_DEFY, EXTREME_POSE_REAR_PELVIS_SHELF_OVERHANG, EXTREME_POSE_SEAT_OR_THIGH_POKE_THROUGH, EXTREME_POSE_UPPER_TORSO_OR_AXILLA_POKE_THROUGH, EXTREME_POSE_PELVIS_COLLIDER_BALLOON, GARMENT_FLOOR_POOL_TUNNELING, EXTREME_POSE_FLOOR_HEM_SELF_INTERSECTION, EXTREME_POSE_FLOATING_HANDS_GAP, EXTREME_POSE_KNEE_OR_SHIN_TUNNELING, GARMENT_STANDUP_HEM_SNAG_EXPLOSION, EXTREME_POSE_DISABLED, or NONE). */
+	/** Primary failure code (EXTREME_POSE_INVALID_INPUT, EXTREME_POSE_UNREADABLE_GEOMETRY, BODICE_GRAVITY_TENTING_FROZEN_BY_ANIMDRIVE, SKIRT_STIFF_BOARD_GRAVITY_DEFY, EXTREME_POSE_REAR_PELVIS_SHELF_OVERHANG, EXTREME_POSE_UPWARD_SURFACE_GRAVITY_LOFT, EXTREME_POSE_SEAT_OR_THIGH_POKE_THROUGH, EXTREME_POSE_UPPER_TORSO_OR_AXILLA_POKE_THROUGH, EXTREME_POSE_PELVIS_COLLIDER_BALLOON, GARMENT_FLOOR_POOL_TUNNELING, EXTREME_POSE_FLOOR_HEM_SELF_INTERSECTION, EXTREME_POSE_FLOATING_HANDS_GAP, EXTREME_POSE_KNEE_OR_SHIN_TUNNELING, GARMENT_STANDUP_HEM_SNAG_EXPLOSION, EXTREME_POSE_DISABLED, or NONE). */
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
 	FString FailureCode = TEXT("NONE");
 
@@ -6328,6 +6405,24 @@ struct AGENTDATAOPTICSEDITOR_API FADOExtremePoseOpticsReport
 
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
 	float WorstFloorSubmergenceMm = 0.0f;
+
+	/** Loft (mm) of cloth above upward-facing skin on any body part, held over 2 consecutive checkpoints (gated). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
+	float SustainedUpwardSurfaceLoftMm = 0.0f;
+
+	/** Highest single-checkpoint patch loft and P90 loft (mm; telemetry). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
+	float PeakUpwardSurfaceLoftMm = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
+	float PeakUpwardSurfaceLoftP90Mm = 0.0f;
+
+	/** Nearest bone and checkpoint index where the sustained loft was worst (-1 when none). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
+	FString WorstUpwardLoftNearestBone;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
+	int32 WorstUpwardLoftCheckpoint = -1;
 
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
 	float PeakFloorPoolSpreadCm = 0.0f;
@@ -6676,7 +6771,7 @@ struct AGENTDATAOPTICSEDITOR_API FADOComponentPerfDeltaReport
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
 	FString OwnerActorName;
 
-	/** Primary failure code (PERF_COMPONENT_INVALID_TARGET, PERF_COMPONENT_FRAME_COST_EXCEEDED, PERF_COMPONENT_GPU_COST_EXCEEDED, PERF_COMPONENT_GAMETHREAD_COST_EXCEEDED, PERF_COMPONENT_FPS_FLOOR_BREACHED, or NONE). */
+	/** Primary failure code (PERF_COMPONENT_INVALID_TARGET, PERF_COMPONENT_FRAME_COST_EXCEEDED, PERF_COMPONENT_GPU_COST_EXCEEDED, PERF_COMPONENT_GAMETHREAD_COST_EXCEEDED, PERF_COMPONENT_FPS_FLOOR_BREACHED, PERF_COMPONENT_OFFSCREEN_EQUIPPED_COST_LEAK, or NONE). */
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
 	FString FailureCode = TEXT("NONE");
 
@@ -6771,6 +6866,69 @@ struct AGENTDATAOPTICSEDITOR_API FADOComponentPerfDeltaReport
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
 	float ClothSimOnlyDeltaGpuMs = 0.0f;
 
+	/** In-view cost (ms) removed by turning off only ray tracing visibility, or only shadow casting, on TargetComponent. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
+	bool bMeasuredRayTracingOnly = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
+	float RayTracingOnlyDeltaFrameMs = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
+	float RayTracingOnlyDeltaGpuMs = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
+	bool bMeasuredShadowOnly = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
+	float ShadowOnlyDeltaFrameMs = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
+	float ShadowOnlyDeltaGpuMs = 0.0f;
+
+	/** True when this lens ticked the target itself because the world was not playing (GameThread cost is then an upper bound). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
+	bool bSteppedTargetOutsidePie = false;
+
+	/** Off-frustum probe: camera faces away, equipped compared with hidden from that same view. False when it could not run (see OffFrustumNote). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
+	bool bOffFrustumProbeValid = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
+	FString OffFrustumNote;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
+	float OffFrustumEquippedMedianFrameMs = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
+	float OffFrustumHiddenMedianFrameMs = 0.0f;
+
+	/** Cost (ms) TargetComponent adds while out of view. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
+	float OffFrustumAddedFrameMs = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
+	float OffFrustumAddedGpuMs = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
+	float OffFrustumAddedGameThreadMs = 0.0f;
+
+	/** Out-of-view cost (ms) removed by each single switch: cloth suspended, ray tracing off, shadow off. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
+	float OffFrustumClothSimDeltaGameThreadMs = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
+	float OffFrustumClothSimDeltaGpuMs = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
+	float OffFrustumRayTracingDeltaGpuMs = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
+	float OffFrustumShadowDeltaGpuMs = 0.0f;
+
+	/** Largest out-of-view cost: ClothSim, RayTracing, Shadow, OtherGameThread, OtherGpu, Negligible, or NotMeasured. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
+	FString OffFrustumCostBucket = TEXT("NotMeasured");
+
 	/** Total added GPU self-time (ms) from FSceneViewExtension / SkinCache / ClothSkinContact / Deformer passes (separates GPU post-cloth compute from ChaosClothCpu GameThread cost). */
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
 	float AddedSceneExtensionOrSkinCacheGpuMs = 0.0f;
@@ -6779,7 +6937,7 @@ struct AGENTDATAOPTICSEDITOR_API FADOComponentPerfDeltaReport
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
 	int32 ProfileGpuSampleCount = 0;
 
-	/** Dominant cost bucket: MeshDeformer, ClothGpuOrPostDeformer, ChaosClothCpu, ShaderOrGeometry, GameThreadHelper, or Negligible. */
+	/** Dominant cost bucket: MeshDeformer, ClothGpuOrPostDeformer, RayTracing, Shadow, ChaosClothCpu, ShaderOrGeometry, GameThreadHelper, or Negligible. */
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
 	FString PrimaryCostBucket = TEXT("Negligible");
 

@@ -467,6 +467,21 @@ namespace ADO_NS
 		SameHemispherePreferred,
 	};
 
+	/**
+	 * Finds the surface patch with the highest median value, with no notion of body regions.
+	 * Points are bucketed into cubic cells of CellCm (tested on two half-cell-offset lattices so a patch straddling a
+	 * cell border is still found). Using a patch median means a localized defect is not diluted by the rest of a large
+	 * garment, while a few stray vertices cannot trip a gate. Cells with fewer than MinPointsPerPatch points are ignored.
+	 * Returns false when no cell holds enough points.
+	 */
+	ADO_API bool FindWorstPatchMedian(
+		const TArray<FVector>& Points,
+		const TArray<float>& Values,
+		double CellCm,
+		int32 MinPointsPerPatch,
+		float& OutMedian,
+		TArray<int32>& OutPatchMembers);
+
 	class ADO_API FNormalGatedPointCloud
 	{
 	public:
