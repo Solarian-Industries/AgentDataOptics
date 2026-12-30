@@ -1366,10 +1366,12 @@ namespace ADO_NS
 		// Classify lower-leg & dorsal-foot body vertices for shin-wrap radius & hem tunneling checks
 		TArray<int32> LowerLegAndFootBodyVerts;
 		TBitArray<> BodyVertIsFoot(false, RawBodySurf.RestPos.Num());
+		TBitArray<> BodyVertIsArm(false, RawBodySurf.RestPos.Num());
 		for (int32 v = 0; v < RawBodySurf.RestPos.Num(); ++v)
 		{
 			if (!BodySkinMask[v] || RawBodySurf.RestPos[v].ContainsNaN()) continue;
 			const int32 DomB = RawBodySurf.DominantBoneIdx[v];
+			BodyVertIsArm[v] = BodyRefSkel.IsValidIndex(DomB) && IsArmOrHeadBoneName(BodyRefSkel.GetBoneName(DomB).ToString().ToLower());
 			if (!BodyRefSkel.IsValidIndex(DomB)) continue;
 			const FString Low = BodyRefSkel.GetBoneName(DomB).ToString().ToLower();
 			bool bFoot = false;
@@ -1800,24 +1802,10 @@ namespace ADO_NS
 
 			// Cloth buckled into a pouch at the front of the waist: the shared check garment fit and drape use.
 			FClothPouchReading Pouch;
-			if (LM.PelvisIdx != INDEX_NONE && (GarmentMaxZ - LivePelvisZ) >= 20.0)
+			FClothPouchBand Band;
+			if (LM.PelvisIdx != INDEX_NONE && LM.NeckIdx != INDEX_NONE &&
+				MakeFrontWaistBand(PelvisPtAtSample, TransformBodyBonePt(LM.NeckIdx), CharLeft, CharFwd, Band))
 			{
-				double TorsoSpanCm = 48.0;
-				if (LM.NeckIdx != INDEX_NONE)
-				{
-					const double LiveNeckZ = FVector::DotProduct(TransformBodyBonePt(LM.NeckIdx), CharUp);
-					if (LiveNeckZ - LivePelvisZ > 20.0) TorsoSpanCm = LiveNeckZ - LivePelvisZ;
-				}
-				FClothPouchBand Band;
-				Band.Origin = PelvisPtAtSample;
-				Band.Up = CharUp;
-				Band.Left = CharLeft;
-				Band.Fwd = CharFwd;
-				Band.BottomUpCm = 1.5;
-				// Below the underbust, about 0.40 of pelvis to neck.
-				Band.TopUpCm = FMath::Min(GarmentMaxZ - 14.0 - LivePelvisZ, FMath::Clamp(TorsoSpanCm * 0.40, 12.0, 20.0));
-				Band.MaxAbsLeftCm = 11.5;
-
 				auto ToMesh = [](const TArray<FVector3f>& Pos, FActualGpuMeshReadbackData& Out, TFunctionRef<bool(int32)> IsUsed)
 				{
 					Out.WorldPositions.Reserve(Pos.Num());
@@ -1830,7 +1818,7 @@ namespace ADO_NS
 				};
 				FActualGpuMeshReadbackData ClothMesh, BodyMeshNow;
 				ToMesh(LiveGarmentPos, ClothMesh, [&](int32 v) { return OuterGarmentMask[v] && !IsArmGarmentVert[v]; });
-				ToMesh(LiveBodyPos, BodyMeshNow, [&](int32 v) { return static_cast<bool>(BodySkinMask[v]); });
+				ToMesh(LiveBodyPos, BodyMeshNow, [&](int32 v) { return BodySkinMask[v] && !BodyVertIsArm[v]; });
 				ClothMesh.Indices = RawGarmentSurf.Indices;
 				Pouch = MeasureClothPouch(ClothMesh, BodyMeshNow, Band);
 			}

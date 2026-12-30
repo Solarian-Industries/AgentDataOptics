@@ -1413,7 +1413,7 @@ namespace ADO_NS
 							Band.TopUpCm = TmpBust.UnderbustUp - 2.0;
 							Band.BottomUpCm = TmpBust.PelvisUp - 2.0;
 							Band.MaxAbsLeftCm = TmpBust.BustApexLatHalfSepCm * 1.25;
-							FClothPouchReading& R = PouchReadings.Add_GetRef(MeasureClothPouch(TmpGarm, TmpBody, Band));
+							FClothPouchReading& R = PouchReadings.Add_GetRef(MeasureFrontWaistPouch(TmpGarm, WeakGarmentSkinned.Get(), TmpBody, WeakBodySkel.Get(), Band));
 							if (R.FoldTriCount > 0 || R.BulgeMm > 0.0f) R.NearestBone = FindNearestBoneName(WeakBodySkel.Get(), R.Location);
 						}
 					}
@@ -1616,6 +1616,7 @@ namespace ADO_NS
 		if (FwdAxis.IsNearlyZero()) FwdAxis = FVector::RightVector;
 		FVector WorldOrigin = BodyComponent->GetComponentLocation();
 		bool bOriginIsPelvis = false;
+		double TorsoTopElev = 0.0; // pelvis to neck along UpAxis; 0 without those bones
 
 		if (BodySkinned)
 		{
@@ -1631,6 +1632,7 @@ namespace ADO_NS
 				const FVector TopPt = LM.bHasNeck ? LM.NeckLoc : LM.SpineTopLoc;
 				const FVector CandUp = (TopPt - LM.PelvisLoc).GetSafeNormal();
 				if (!CandUp.IsNearlyZero()) UpAxis = CandUp;
+				TorsoTopElev = FVector::Distance(TopPt, LM.PelvisLoc);
 			}
 			if (LM.bHasClavicles || LM.bHasUpperArms)
 			{
@@ -1779,12 +1781,25 @@ namespace ADO_NS
 		double BustMoundSepHalf = FMath::Clamp(BodyMaxAbsLat * 0.32, 5.5, 13.5);
 		const double BustLowerRadiusCm = FMath::Clamp(BodySpanCm * 0.032, 3.2, 6.5);
 		{
-			const double ChestBandLo = BodyMinElev + 0.58 * BodySpanCm;
-			const double ChestBandHi = BodyMinElev + 0.85 * BodySpanCm;
+			double ChestBandLo = BodyMinElev + 0.58 * BodySpanCm;
+			double ChestBandHi = BodyMinElev + 0.85 * BodySpanCm;
+			// The bones say where the chest is in any pose; a share of overall height only works standing up.
+			if (bOriginIsPelvis && TorsoTopElev > 10.0)
+			{
+				ChestBandLo = 0.42 * TorsoTopElev;
+				ChestBandHi = 0.90 * TorsoTopElev;
+				BustElev = 0.60 * TorsoTopElev;
+			}
+			// A hand held in front of the body reaches further forward than the chest.
+			TBitArray<> BodyIsArm;
+			if (BodySkinned && BodyGpu->bVerticesInRenderOrder)
+			{
+				BuildArmVertexMask(BodySkinned, BodyGpu->ActiveLOD, BodyGpu->WorldPositions.Num(), BodyIsArm);
+			}
 			double BestChestFwd = -1.0e18;
 			for (int32 bv = 0; bv < BodyGpu->WorldPositions.Num(); ++bv)
 			{
-				if (!IsValidVert(*BodyGpu, bv)) continue;
+				if (!IsValidVert(*BodyGpu, bv) || (BodyIsArm.IsValidIndex(bv) && BodyIsArm[bv])) continue;
 				const FVector Rel = BodyGpu->WorldPositions[bv] - WorldOrigin;
 				const double Elev = FVector::DotProduct(Rel, UpAxis);
 				if (Elev < ChestBandLo || Elev > ChestBandHi) continue;
@@ -2191,10 +2206,8 @@ namespace ADO_NS
 			Band.TopUpCm = BustElev - FMath::Max(BustLowerRadiusCm * 1.65, 5.5);
 			Band.BottomUpCm = FMath::Max(BodyMinElev + 2.0, FMath::Min(PelvisElev - 4.0, Band.TopUpCm - 18.0));
 			Band.MaxAbsLeftCm = BustMoundSepHalf * 1.25;
-			if (GarmentMaxElev >= BustElev && GarmentMinElev <= Band.BottomUpCm + 6.0)
-			{
-				PouchReadings.Add(MeasureClothPouch(*GarmentGpu, *BodyGpu, Band));
-			}
+			PouchReadings.Add(MeasureFrontWaistPouch(
+				*GarmentGpu, Cast<USkinnedMeshComponent>(GarmentComponent), *BodyGpu, BodySkinned, Band));
 
 			FClothPouchLimits Limits;
 			Limits.MaxBulgeMm = Config.MaxAllowedWaistPouchBulgeMm;

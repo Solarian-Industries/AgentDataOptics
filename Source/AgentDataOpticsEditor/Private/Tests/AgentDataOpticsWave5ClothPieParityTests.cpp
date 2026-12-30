@@ -625,6 +625,51 @@ bool FAgentDataOpticsWave5ClothPieParityTest::RunTest(const FString& Parameters)
 				PouchDrapeRep.FailureCodes.Contains(TEXT("CLOTH_BUCKLED_OR_FOLDED")) &&
 				IFileManager::Get().FileSize(*DrapePng) > 2048);
 
+			// 3a2: A hand held in front of the waist reaches further forward than the chest. It must not move where drape and
+			// garment fit look for the pouch, or change what they read there.
+			{
+				const FADOGarmentFitReport PlainFitRep = Sub->RunGarmentFitDataOptics(BodyComp, GarmentComp);
+				const int32 LowerArmIdx = Ref.FindBoneIndex(TEXT("lowerarm_l"));
+				auto IsHandVert = [](int32 r, int32 s) { return r == 28 && s >= 6 && s <= 10; };
+				TStrongObjectPtr<USkeletalMesh> HandBodyMesh = BuildTubeMesh(
+					TEXT("W5_HandInFrontBody"), Skel.Get(), SkinMat.Get(), 28, 32,
+					[&](int32 r, int32 s, float ZF, float Ang) -> FVector3f
+					{
+						if (IsHandVert(r, s)) return FVector3f(static_cast<float>(8 - s), 30.0f, 106.0f);
+						return FemaleTorsoPos(r, s, ZF, Ang);
+					},
+					[&](int32 r, int32 s, const FVector3f& P)
+					{
+						if (IsHandVert(r, s))
+						{
+							return UE::AnimationCore::FBoneWeights::Create({ UE::AnimationCore::FBoneWeight(LowerArmIdx, 1.0f) });
+						}
+						return TorsoWeights(r, s, P);
+					});
+				BodyComp->SetSkeletalMesh(HandBodyMesh.Get());
+				const FADODrapeAndLayeringReport HandDrapeRep = Sub->RunDrapeAndLayeringDataOptics(BodyComp, GarmentComp);
+				TestTrue(FString::Printf(TEXT("3a2 Hand in front leaves drape's pouch reading alone (%.1f mm, without the hand %.1f mm)"),
+					HandDrapeRep.WaistPouchOutwardBulgeMm, PouchDrapeRep.WaistPouchOutwardBulgeMm),
+					HandDrapeRep.FailureCodes.Contains(TEXT("CLOTH_BUCKLED_OR_FOLDED")) &&
+					FMath::IsNearlyEqual(HandDrapeRep.WaistPouchOutwardBulgeMm, PouchDrapeRep.WaistPouchOutwardBulgeMm, 0.5f));
+				const FADOGarmentFitReport HandFitRep = Sub->RunGarmentFitDataOptics(BodyComp, GarmentComp);
+				TestTrue(FString::Printf(TEXT("3a2 Hand in front leaves garment fit's pouch reading alone (%.1f mm, without the hand %.1f mm)"),
+					HandFitRep.WaistPouchBulgeMm, PlainFitRep.WaistPouchBulgeMm),
+					FMath::IsNearlyEqual(HandFitRep.WaistPouchBulgeMm, PlainFitRep.WaistPouchBulgeMm, 0.5f));
+				TestTrue(FString::Printf(TEXT("3a2 Drape and garment fit read the same pouch (%.1f and %.1f mm)"),
+					PouchDrapeRep.WaistPouchOutwardBulgeMm, PlainFitRep.WaistPouchBulgeMm),
+					FMath::IsNearlyEqual(PouchDrapeRep.WaistPouchOutwardBulgeMm, PlainFitRep.WaistPouchBulgeMm, 0.5f));
+				BodyComp->SetSkeletalMesh(HeadlessBodyMesh.Get());
+
+				// Bent forward to all fours, the band follows the spine: along it, facing the floor.
+				ADO_NS::FClothPouchBand Bent;
+				TestTrue(TEXT("3a2 Band resolves with the spine level"), ADO_NS::MakeFrontWaistBand(
+					FVector(0.0, 0.0, 60.0), FVector(0.0, 44.0, 60.0), FVector(1.0, 0.0, 0.0), FVector(0.0, 0.2, -1.0), Bent));
+				TestTrue(TEXT("3a2 Band runs along the spine and faces down"),
+					Bent.Up.Equals(FVector(0.0, 1.0, 0.0), 0.001) && Bent.Fwd.Equals(FVector(0.0, 0.0, -1.0), 0.001) &&
+					Bent.BottomUpCm > 0.0 && Bent.TopUpCm < 22.0);
+			}
+
 			// 3b: Dead/frozen Medieval Sway pocket — pp_LeftBreast & pp_RightBreast sway +/-1.2 cm (24 mm peak-to-peak!)
 			// while bodice cloth stays 100% rigid on spine_03 (0.0 mm local bust mound relief!) -> CLOTH_NOT_MOVING_FREELY!
 			TStrongObjectPtr<USkeletalMesh> SwayBodyMesh = BuildTubeMesh(

@@ -40,91 +40,6 @@ namespace ADO_NS
 			FVector2D B = FVector2D::ZeroVector;
 		};
 
-		static bool IsArmChainBoneName(const FString& InName)
-		{
-			const FString Low = InName.ToLower();
-			if (Low.Contains(TEXT("clavicle")) || Low.Contains(TEXT("pec")) || Low.Contains(TEXT("breast")) || Low.Contains(TEXT("scapula")))
-			{
-				return false;
-			}
-			return Low.Contains(TEXT("upperarm")) ||
-				Low.Contains(TEXT("lowerarm")) ||
-				Low.Contains(TEXT("forearm")) ||
-				Low.Contains(TEXT("hand")) ||
-				Low.Contains(TEXT("wrist")) ||
-				Low.Contains(TEXT("elbow")) ||
-				Low.Contains(TEXT("thumb")) ||
-				Low.Contains(TEXT("index")) ||
-				Low.Contains(TEXT("middle")) ||
-				Low.Contains(TEXT("ring")) ||
-				Low.Contains(TEXT("pinky")) ||
-				Low.Contains(TEXT("finger"));
-		}
-
-		static void BuildArmVertexMask(
-			const USkinnedMeshComponent* SkinnedComp,
-			int32 LodIdx,
-			int32 NumVerts,
-			TBitArray<>& OutIsArmVert)
-		{
-			OutIsArmVert.Init(false, FMath::Max(NumVerts, 0));
-			if (!SkinnedComp || NumVerts <= 0) return;
-			const USkinnedAsset* SkAsset = SkinnedComp->GetSkinnedAsset();
-			const FSkeletalMeshRenderData* RD = SkinnedComp->GetSkeletalMeshRenderData();
-			if (!SkAsset || !RD || !RD->LODRenderData.IsValidIndex(LodIdx)) return;
-
-			const FReferenceSkeleton& RefSkel = SkAsset->GetRefSkeleton();
-			const int32 NumBones = RefSkel.GetNum();
-			TBitArray<> BoneIsArm(false, NumBones);
-			for (int32 b = 0; b < NumBones; ++b)
-			{
-				int32 Cur = b;
-				int32 Hop = 0;
-				while (Cur >= 0 && Cur < NumBones && Hop++ < NumBones)
-				{
-					if (IsArmChainBoneName(RefSkel.GetBoneName(Cur).ToString()))
-					{
-						BoneIsArm[b] = true;
-						break;
-					}
-					Cur = RefSkel.GetParentIndex(Cur);
-				}
-			}
-
-			const FSkeletalMeshLODRenderData& LodRD = RD->LODRenderData[LodIdx];
-			const FSkinWeightVertexBuffer* SW = SkinnedComp->GetSkinWeightBuffer(LodIdx);
-			if (!SW || !IsSkinWeightsCPUAccessible(SW, static_cast<uint32>(NumVerts))) return;
-			const int32 MaxInf = static_cast<int32>(SW->GetMaxBoneInfluences());
-
-			for (const FSkelMeshRenderSection& Sec : LodRD.RenderSections)
-			{
-				if (Sec.bDisabled) continue;
-				const uint32 EndV = FMath::Min<uint32>(Sec.BaseVertexIndex + Sec.NumVertices, static_cast<uint32>(NumVerts));
-				for (uint32 v = Sec.BaseVertexIndex; v < EndV; ++v)
-				{
-					float ArmW = 0.0f;
-					for (int32 inf = 0; inf < MaxInf; ++inf)
-					{
-						const uint16 RawW = SW->GetBoneWeight(v, inf);
-						if (RawW == 0) continue;
-						const uint32 LocBone = SW->GetBoneIndex(v, inf);
-						if (Sec.BoneMap.IsValidIndex(static_cast<int32>(LocBone)))
-						{
-							const int32 RefBone = static_cast<int32>(Sec.BoneMap[LocBone]);
-							if (RefBone >= 0 && RefBone < NumBones && BoneIsArm[RefBone])
-							{
-								ArmW += static_cast<float>(RawW) / 65535.0f;
-							}
-						}
-					}
-					if (ArmW >= 0.45f)
-					{
-						OutIsArmVert[static_cast<int32>(v)] = true;
-					}
-				}
-			}
-		}
-
 		// Intersects triangle (P0, P1, P2) in local (Lat, Fwd, Elev) coordinates against coordinate plane Coord[Axis] == PlaneVal
 		// and outputs segment in the remaining 2D plane:
 		//   Axis == 2 (Horizontal Elev == PlaneVal) -> 2D (X = Lat, Y = Fwd)
@@ -904,7 +819,7 @@ namespace ADO_NS
 			Report.EvaluatedLod = Geom->ActiveLOD;
 
 			TBitArray<> IsArmVert;
-			MorphologyOpticsInternal::BuildArmVertexMask(EvalSkinned, Geom->ActiveLOD, Geom->WorldPositions.Num(), IsArmVert);
+			BuildArmVertexMask(EvalSkinned, Geom->ActiveLOD, Geom->WorldPositions.Num(), IsArmVert);
 
 			const int32 NumV = Geom->WorldPositions.Num();
 			TArray<FVector> LocalPos; // (Lat, Fwd, Elev)
@@ -2198,7 +2113,7 @@ namespace ADO_NS
 			}
 
 			TBitArray<> IsArmVert;
-			MorphologyOpticsInternal::BuildArmVertexMask(Skinned, Geom.ActiveLOD, Geom.WorldPositions.Num(), IsArmVert);
+			BuildArmVertexMask(Skinned, Geom.ActiveLOD, Geom.WorldPositions.Num(), IsArmVert);
 
 			const int32 NumV = Geom.WorldPositions.Num();
 			TArray<FVector> LocalPos;

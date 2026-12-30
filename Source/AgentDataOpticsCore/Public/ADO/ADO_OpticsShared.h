@@ -713,6 +713,42 @@ namespace ADO_NS
 		const FActualGpuMeshReadbackData& Body,
 		const FClothPouchBand& Band);
 
+	/** Marks render vertices that move mostly with the upper arm, forearm or hand. All false when skin weights can't be read. */
+	ADO_API void BuildArmVertexMask(
+		const USkinnedMeshComponent* SkinnedComp,
+		int32 LodIdx,
+		int32 NumVerts,
+		TBitArray<>& OutIsArmVert);
+
+	/** Copies In with arm and hand vertices masked out. Returns false, leaving Out alone, when there are none to mask. */
+	ADO_API bool CopyWithoutArms(
+		const FActualGpuMeshReadbackData& In,
+		const USkinnedMeshComponent* Comp,
+		FActualGpuMeshReadbackData& Out);
+
+	/**
+	 * The one shared place to look for a waist pouch: the front of the body from just above the hips to just below the bust,
+	 * sized by the pelvis-to-neck distance, so it follows the body in any pose. All points and hints in one space.
+	 * Returns false, leaving Out alone, when the points are too close together.
+	 */
+	ADO_API bool MakeFrontWaistBand(
+		const FVector& Pelvis,
+		const FVector& Neck,
+		const FVector& LeftHint,
+		const FVector& FwdHint,
+		FClothPouchBand& Out);
+
+	/**
+	 * MeasureClothPouch at the front of the waist, for world-space geometry: takes the band from the body's bones, and
+	 * ignores arms, hands and sleeves. FallbackBand is used only when the body has no pelvis and neck bones.
+	 */
+	ADO_API FClothPouchReading MeasureFrontWaistPouch(
+		const FActualGpuMeshReadbackData& Cloth,
+		const USkinnedMeshComponent* ClothComp,
+		const FActualGpuMeshReadbackData& Body,
+		const USkinnedMeshComponent* BodyComp,
+		const FClothPouchBand& FallbackBand);
+
 	// -------------------------------------------------------------------------
 	// 5. Structured Offender Sorting & Machine-Readable SummaryJson Serialization
 	// -------------------------------------------------------------------------
