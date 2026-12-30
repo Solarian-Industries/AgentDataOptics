@@ -602,6 +602,7 @@ namespace ADO_NS
 			Root->SetBoolField(TEXT("used_hardware_rhi"), Report.bUsedHardwareRhi);
 			Root->SetBoolField(TEXT("stepped_live_cloth_simulation"), Report.bSteppedLiveClothSimulation);
 			Root->SetBoolField(TEXT("read_post_deformer_gpu_vram"), Report.bReadPostDeformerGpuVram);
+			AddPlayStepStatsToJson(*Root, Report.Play);
 			Root->SetStringField(TEXT("body_target"), Report.BodyTargetName);
 			Root->SetStringField(TEXT("garment_target"), Report.GarmentTargetName);
 			Root->SetStringField(TEXT("animation_name"), Report.AnimationName);
@@ -1795,8 +1796,13 @@ namespace ADO_NS
 		const FAnimCompSnapshot PrevDriverSnap = bHasAnim ? SaveAnimSnap(AnimDriver) : FAnimCompSnapshot();
 		const FAnimCompSnapshot PrevGarmSnap = bScrubGarmentDirect ? SaveAnimSnap(GarmentSkel) : FAnimCompSnapshot();
 
+		// In a running Play world, step the whole game and leave its own settings for the garment alone.
+		FScopedPlayStepper PlayStepper;
+		const bool bPlay = Config.bStepRealPlay && PlayStepper.Begin(LiveWorld, BodySkinned, GarmentSkinned);
+		if (bPlay && bHasAnim) PlayStepper.SetExpectedMotion(AnimDriver, OptionalAnimationAsset);
+
 		FSkeletalAuditGuardOptions DriverGuardOpts;
-		DriverGuardOpts.bEnableEditorAnimation = true;
+		DriverGuardOpts.bEnableEditorAnimation = !bPlay;
 		DriverGuardOpts.bEnableEditorCloth = false;
 		DriverGuardOpts.bForceEnableAnimation = true;
 		FScopedSkeletalAuditGuard ExternalDriverGuard;
@@ -1814,8 +1820,8 @@ namespace ADO_NS
 		}
 
 		FSkeletalAuditGuardOptions BodyGuardOpts;
-		BodyGuardOpts.bEnableEditorAnimation = true;
-		BodyGuardOpts.bEnableEditorCloth = (BodySkel == GarmentSkel);
+		BodyGuardOpts.bEnableEditorAnimation = !bPlay;
+		BodyGuardOpts.bEnableEditorCloth = !bPlay && (BodySkel == GarmentSkel);
 		BodyGuardOpts.bForceEnableAnimation = bHasAnim || (IsValid(BodySkel) && (BodySkel->GetPostProcessInstance() != nullptr || BodySkel->GetAnimInstance() != nullptr));
 		BodyGuardOpts.bCreateTempClothActorsIfNeeded = (BodySkel == GarmentSkel);
 		BodyGuardOpts.bRecreateClothOnRestore = Config.bRestoreStateOnExit && (BodySkel == GarmentSkel);
@@ -1823,24 +1829,25 @@ namespace ADO_NS
 		if (IsValid(BodySkel)) BodyGuard.Attach(BodySkel, BodyGuardOpts);
 
 		FSkeletalAuditGuardOptions GarmGuardOpts;
-		GarmGuardOpts.bEnableEditorAnimation = true;
-		GarmGuardOpts.bEnableEditorCloth = true;
+		GarmGuardOpts.bEnableEditorAnimation = !bPlay;
+		GarmGuardOpts.bEnableEditorCloth = !bPlay;
 		GarmGuardOpts.bForceEnableAnimation = bScrubGarmentDirect || (bHasExternalDriver && GarmentSkel == AnimDriver) || (IsValid(GarmentSkel) && (GarmentSkel->GetAnimInstance() != nullptr || GarmentSkel->GetPostProcessInstance() != nullptr));
 		GarmGuardOpts.bCreateTempClothActorsIfNeeded = true;
 		GarmGuardOpts.bRecreateClothOnRestore = Config.bRestoreStateOnExit;
 		FScopedSkeletalAuditGuard GarmGuard;
-		if (bGarmentIsSeparateSkel) GarmGuard.Attach(GarmentSkel, GarmGuardOpts);
+		if (bGarmentIsSeparateSkel && (!bPlay || bScrubGarmentDirect)) GarmGuard.Attach(GarmentSkel, GarmGuardOpts);
 
 		// Keep separate CopyPoseFromMesh companion Face (standard split MetaHuman Face_AnimBP) synchronized
 		// with Body across every frame AND on exit restore so a frozen Face collar never collides into walking cloth!
-		FScopedCompanionFaceSync CompanionFaceSync(BodySkinned, AnimDriver, &IntermediateAnimComps, GarmentSkinned);
+		FScopedCompanionFaceSync CompanionFaceSync;
+		if (!bPlay) CompanionFaceSync.Attach(BodySkinned, AnimDriver, &IntermediateAnimComps, GarmentSkinned);
 
 		FScopedIntCVarOverrides ScopedClothSync(/*bInFlushBeforeAndAfter=*/false);
-		if (!Config.bPreserveTimeStepSmoothing)
+		if (!Config.bPreserveTimeStepSmoothing && !bPlay)
 		{
 			ScopedClothSync.OverrideInt(TEXT("p.ChaosCloth.UseTimeStepSmoothing"), 0);
 		}
-		ScopedClothSync.OverrideInt(TEXT("p.ClothPhysics.WaitForParallelClothTask"), 0);
+		if (!bPlay) ScopedClothSync.OverrideInt(TEXT("p.ClothPhysics.WaitForParallelClothTask"), 0);
 
 		TWeakObjectPtr<USkeletalMeshComponent> WeakAnimDriver(AnimDriver);
 		TWeakObjectPtr<USkeletalMeshComponent> WeakBodySkel(BodySkel);
@@ -1942,11 +1949,15 @@ namespace ADO_NS
 				CompanionFaceSync.SyncPoseFromBody(/*bMarkRenderDirty=*/true);
 				// Teleport-reset live cloth particles onto the restored pose so subsequent lenses
 				// (e.g. DrapeAndLayering) never inherit stale mid-walk cloth velocity or displacement!
-				if (USkinnedMeshComponent* GReset = WeakGarmSkinned.Get(); IsValid(GReset))
+				if (bPlay)
+				{
+					PlayStepper.ResetCloth();
+				}
+				else if (USkinnedMeshComponent* GReset = WeakGarmSkinned.Get(); IsValid(GReset))
 				{
 					ResetClothSimulationAfterPoseRestore(GReset);
 				}
-				if (USkinnedMeshComponent* BReset = WeakBodySkinned.Get(); IsValid(BReset) && BReset != WeakGarmSkinned.Get())
+				if (USkinnedMeshComponent* BReset = WeakBodySkinned.Get(); !bPlay && IsValid(BReset) && BReset != WeakGarmSkinned.Get())
 				{
 					ResetClothSimulationAfterPoseRestore(BReset);
 				}
@@ -2044,6 +2055,18 @@ namespace ADO_NS
 
 		auto StepFrame = [&](float AnimT, float StepDt)
 		{
+			if (bPlay)
+			{
+				if (USkeletalMeshComponent* D = WeakAnimDriver.Get(); bHasAnim && IsValid(D)) D->SetPosition(AnimT, false);
+				if (USkeletalMeshComponent* G = WeakGarmSkel.Get(); bScrubGarmentDirect && IsValid(G)) G->SetPosition(AnimT, false);
+				if (!PlayStepper.StepFrame(StepDt)) return;
+				const USkeletalMeshComponent* G = WeakGarmSkel.Get();
+				if (!G || (!G->bDisableClothSimulation && !G->IsClothingSimulationSuspended() && G->GetClothingSimulationInteractor() != nullptr))
+				{
+					Report.bSteppedLiveClothSimulation = true;
+				}
+				return;
+			}
 			if (bHasExternalDriver)
 			{
 				if (USkeletalMeshComponent* D = WeakAnimDriver.Get(); IsValid(D) && D->IsRegistered())
@@ -2161,6 +2184,7 @@ namespace ADO_NS
 
 		// Warmup settle: run full 1x gravity settle, then append a brief slow-mo tail when SafeTimeDilation < 0.99
 		// so p.ChaosCloth.UseTimeStepSmoothing=1 converges SmoothedDeltaTime without cannibalizing 1x gravity settle!
+		if (bPlay && bHasAnim) PlayStepper.ResetCloth();
 		const int32 WarmSteps = FMath::RoundToInt32(WarmupSec * SafeFps);
 		const int32 SlowMoTailSteps = (SafeTimeDilation < 0.99f && WarmSteps > 0)
 			? FMath::Clamp(WarmSteps / 2, 6, 12)
@@ -2231,7 +2255,7 @@ namespace ADO_NS
 			CurAnimT = bHasAnim ? FMath::Fmod(CurAnimT + AnimAdvance, ClipLen) : 0.0f;
 			StepFrame(CurAnimT, EffectiveStepDt);
 
-			if (!WeakBodySkinned.IsValid() || !WeakGarmSkinned.IsValid()) break;
+			if (!WeakBodySkinned.IsValid() || !WeakGarmSkinned.IsValid() || (bPlay && !PlayStepper.IsActive())) break;
 
 			// Advance engine/scene frame counter in unpaused live game/PIE worlds (in Editor worlds,
 			// PrepareFrameForComponents already increments GFrameCounter & Scene frame once per frame!).
@@ -2546,6 +2570,7 @@ namespace ADO_NS
 
 		if (RenderedFrames.Num() < 3)
 		{
+			Report.Play = PlayStepper.GetStats();
 			return FailWith(TEXT("JITTER_UNREADABLE_GEOMETRY"), TEXT("Captured < 3 valid consecutive geometry frames."));
 		}
 
@@ -2641,6 +2666,7 @@ namespace ADO_NS
 		OutReport.BodyTargetName = Report.BodyTargetName;
 		OutReport.GarmentTargetName = Report.GarmentTargetName;
 		OutReport.AnimationName = Report.AnimationName;
+		OutReport.Play = PlayStepper.GetStats();
 
 		OutReport.LowFreqWobble = Wobble;
 		if (Wobble.FailureCodes.Num() > 0)
@@ -2659,6 +2685,8 @@ namespace ADO_NS
 				Wobble.WindowSec, Wobble.WorstNormalWobbleMm, Wobble.WorstTangentialWobbleMm, *Wobble.Source, *Wobble.WorstLocationBone);
 			OutReport.TopOffenders.Add(MoveTemp(Off));
 		}
+
+		ApplyPlayStepVerdict(OutReport.Play, OutReport.bPassed, OutReport.FailureCode, OutReport.FailureCodes);
 
 		if (!Config.OptionalDiagnosticStripPngPath.IsEmpty())
 		{

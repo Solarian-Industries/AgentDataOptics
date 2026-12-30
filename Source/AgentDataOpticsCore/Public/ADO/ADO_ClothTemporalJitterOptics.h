@@ -7,6 +7,7 @@
 
 #include "CoreMinimal.h"
 #include "ADO/ADO_Config.h"
+#include "ADO/ADO_OpticsShared.h"
 #include "ADO/ADO_Types.h"
 
 #ifndef ADO_WITH_CLOTH_TEMPORAL_JITTER
@@ -34,6 +35,12 @@ namespace ADO_NS
 
 		/** Target frame rate (Hz) for consecutive frame stepping (default 45.0 FPS matching heavy live PIE; set 60/120 for smoother profiles). */
 		float TargetFps = 45.0f;
+
+		/**
+		 * When the body and garment are in a running Play world, step the whole game instead of only those two components
+		 * (default true). Then the garment runs with the game's own tick order, cloth settings, colliders and floor.
+		 */
+		bool bStepRealPlay = true;
 
 		/** Simulation/animation time dilation multiplier (default 1.0 = real-time; set 0.40 / 0.20 / 0.08 to audit slow-motion breast/cloth jitter matching Showcase [T] slow-mo). */
 		float TimeDilation = 1.0f;
@@ -173,7 +180,9 @@ namespace ADO_NS
 		 * CLOTH_CONVERSATION_DISTANCE_BUST_JITTER,
 		 * CLOTH_SHADING_NORMAL_FLICKER_JITTER,
 		 * CLOTH_LOW_FREQ_WOBBLE_NORMAL,
-		 * CLOTH_LOW_FREQ_WOBBLE_TANGENTIAL.
+		 * CLOTH_LOW_FREQ_WOBBLE_TANGENTIAL,
+		 * PLAY_STOPPED_EARLY,
+		 * PLAY_MOTION_OVERRIDDEN.
 		 */
 		FString FailureCode = TEXT("NONE");
 		TArray<FString> FailureCodes;
@@ -221,6 +230,9 @@ namespace ADO_NS
 		float BustNormalFlickerP95Deg = 0.0f;
 		float BustPeakNormalFlickerDeg = 0.0f;
 		float PeakNormalFlickerDeg = 0.0f;
+
+		/** How real Play was stepped, if it was. */
+		FPlayStepStats Play;
 
 		/** Slow (~0.5-4 Hz) cloth-vs-skin wobble over the whole garment. */
 		FClothLowFreqWobbleStats LowFreqWobble;

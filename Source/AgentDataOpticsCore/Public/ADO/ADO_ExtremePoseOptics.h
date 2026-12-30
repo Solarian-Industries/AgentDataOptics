@@ -7,6 +7,7 @@
 
 #include "CoreMinimal.h"
 #include "ADO/ADO_Config.h"
+#include "ADO/ADO_OpticsShared.h"
 #include "ADO/ADO_Types.h"
 
 #ifndef ADO_WITH_EXTREME_POSE_OPTICS
@@ -34,6 +35,15 @@ namespace ADO_NS
 
 		/** Physics sub-stepping frequency (Hz) across the entire continuous trajectory with zero mid-clip cloth resets (default 120.0 Hz). */
 		float SubstepHz = 120.0f;
+
+		/**
+		 * When the body and garment are in a running Play world, step the whole game instead of only those two components
+		 * (default true). Then the garment runs with the game's own tick order, cloth settings, colliders and floor.
+		 */
+		bool bStepRealPlay = true;
+
+		/** Fixed frame rate (Hz) used while stepping real Play, in place of SubstepHz (default 60.0). */
+		float PlayFps = 60.0f;
 
 		/** Number of evenly-spaced checkpoints across [0 .. ClipLen] (6..32, default 12). */
 		int32 CheckpointCount = 12;
@@ -68,6 +78,16 @@ namespace ADO_NS
 
 		/** Minimum Dot(BodyWorldNormal, +WorldZ) for skin to count as facing up (default 0.45). */
 		float MinUpwardNormalDot = 0.45f;
+
+		/** A cloth simulation point counts as inside the body when it is deeper than this under the skin (default 1.0 mm). */
+		float RawInsideToleranceMm = 1.0f;
+
+		/**
+		 * Maximum allowed share (percent) of free cloth simulation points inside the body before flagging CLOTH_SOLVER_INSIDE_BODY
+		 * (default 1.0; <= 0 disables). Measured before any GPU clean-up pass, so it also catches cloth that such a pass hides.
+		 * Must hold over 2 consecutive checkpoints.
+		 */
+		float MaxAllowedRawInsidePct = 1.0f;
 
 		/** Maximum allowed downward hem submergence (mm) below FloorZ during kneeling/all-fours before flagging GARMENT_FLOOR_POOL_TUNNELING (default 15.0 mm; <= 0 disables). */
 		float MaxAllowedFloorSubmergenceMm = 15.0f;
@@ -113,6 +133,25 @@ namespace ADO_NS
 		float LoftP90Mm = 0.0f;
 		int32 WorstBodyVertexIndex = INDEX_NONE;
 		FVector WorstLocationCm = FVector::ZeroVector;
+	};
+
+	/** How far the cloth solver let the cloth into the body in one frame. Contains no anatomical region logic. */
+	struct FRawClothDepthResult
+	{
+		bool bEvaluated = false;
+		/** Why it was not evaluated (empty when it was). */
+		FString Note;
+		/** Simulation points that are free to move. Points pinned to the body are left out. */
+		int32 FreePointCount = 0;
+		int32 InsidePointCount = 0;
+		float InsidePct = 0.0f;
+		float DeepestMm = 0.0f;
+		/** The same test on the drawn garment, after any GPU clean-up. Deep raw cloth with a clean drawn garment means the clean-up hides it. */
+		int32 RenderedInsideVertexCount = 0;
+		float RenderedDeepestMm = 0.0f;
+		FVector DeepestLocationCm = FVector::ZeroVector;
+		/** Location only, never a gate input. */
+		FString NearestBone;
 	};
 
 	struct FExtremePoseCheckpointSample
@@ -162,6 +201,8 @@ namespace ADO_NS
 		FUpwardSurfaceLoftResult UpwardLoft;
 		/** Location only, never a gate input: bone nearest to the worst loft patch. */
 		FString UpwardLoftNearestBone;
+		/** Cloth inside the body at this checkpoint, before any GPU clean-up. */
+		FRawClothDepthResult RawDepth;
 	};
 
 	struct FExtremePoseOpticsReport
@@ -190,10 +231,16 @@ namespace ADO_NS
 		 * EXTREME_POSE_FLOOR_HEM_SELF_INTERSECTION,
 		 * EXTREME_POSE_FLOATING_HANDS_GAP,
 		 * EXTREME_POSE_KNEE_OR_SHIN_TUNNELING,
-		 * GARMENT_STANDUP_HEM_SNAG_EXPLOSION.
+		 * GARMENT_STANDUP_HEM_SNAG_EXPLOSION,
+		 * CLOTH_SOLVER_INSIDE_BODY,
+		 * PLAY_STOPPED_EARLY,
+		 * PLAY_MOTION_OVERRIDDEN.
 		 */
 		FString FailureCode = TEXT("NONE");
 		TArray<FString> FailureCodes;
+
+		/** How real Play was stepped, if it was. */
+		FPlayStepStats Play;
 
 		int32 EvaluatedCheckpointCount = 0;
 		int32 TotalSimulatedSubsteps = 0;
@@ -226,6 +273,18 @@ namespace ADO_NS
 		/** Where and when the sustained loft was worst: nearest bone and checkpoint index (-1 when none). */
 		FString WorstUpwardLoftNearestBone;
 		int32 WorstUpwardLoftCheckpoint = -1;
+
+		/** Cloth inside the body before any GPU clean-up. Sustained = held over 2 consecutive checkpoints (gated); Peak = any single checkpoint. */
+		bool bRawClothDepthEvaluated = false;
+		FString RawClothDepthNote;
+		float SustainedRawInsidePct = 0.0f;
+		int32 PeakRawInsidePointCount = 0;
+		float PeakRawInsideDepthMm = 0.0f;
+		/** Deepest the drawn garment gets after the clean-up (mm). */
+		float PeakRenderedInsideDepthMm = 0.0f;
+		/** Where and when the raw cloth was deepest: nearest bone and checkpoint index (-1 when none). */
+		FString DeepestRawNearestBone;
+		int32 DeepestRawCheckpoint = -1;
 
 		/** Kneeling / floor-contact & stand-up recovery metrics. */
 		float WorstFloorSubmergenceMm = 0.0f;
@@ -270,6 +329,17 @@ namespace ADO_NS
 		const FActualGpuMeshReadbackData& Body,
 		const FActualGpuMeshReadbackData& Garment,
 		const FExtremePoseOpticsConfig& Config = FExtremePoseOpticsConfig());
+
+	/**
+	 * Measures cloth simulation points (world space, cm) inside a posed body. Inside is decided by the body's winding number,
+	 * so openings such as a neck or wrist, split UV seams and points nearest a shared edge do not flip the answer.
+	 */
+	ADO_API FRawClothDepthResult EvaluateRawClothInsideBody(
+		const FActualGpuMeshReadbackData& Body,
+		const TArray<FVector>& ClothPoints,
+		const TBitArray<>* OptionalFreeMask = nullptr,
+		const FActualGpuMeshReadbackData* OptionalRenderedGarment = nullptr,
+		float ToleranceMm = 1.0f);
 
 	/**
 	 * Deterministic pure-math evaluator over pre-recorded checkpoint summaries (used both internally and for

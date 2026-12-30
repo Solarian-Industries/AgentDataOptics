@@ -394,7 +394,7 @@ namespace ADO_NS
 	 * World step (s) for the next measured PIE frame: the longest of the last frame's thread and GPU times (ms), as in real play.
 	 * Clamped to 1/60 s (so a fixed warm-up covers a known world time) and 0.1 s (so a hitch cannot run away).
 	 */
-	ADO_API float ComputePlayStepSeconds(float GameThreadMs, float RenderThreadMs, float GpuMs);
+	ADO_API float ComputePlayStepSeconds(float GameThreadMs, float RenderThreadMs, float GpuMs, float RhiThreadMs = 0.0f);
 
 	/**
 	 * True when the two hidden runs disagree by over 1 ms about whether the cost breaches LimitMs, or equipped reads faster than both by
