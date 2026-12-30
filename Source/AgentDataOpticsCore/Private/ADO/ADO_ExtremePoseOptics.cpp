@@ -14,6 +14,11 @@
 #include "Animation/AnimMontage.h"
 #include "Animation/AnimSequenceBase.h"
 #include "Animation/AnimSingleNodeInstance.h"
+#include "ClothLODData.h"
+#include "ClothPhysicalMeshData.h"
+#include "ClothTetherData.h"
+#include "ClothingAsset.h"
+#include "ClothingSystemRuntimeTypes.h"
 #include "Components/SkeletalMeshComponent.h"
 #include "Components/SkinnedMeshComponent.h"
 #include "Dom/JsonObject.h"
@@ -21,9 +26,11 @@
 #include "Engine/World.h"
 #include "HAL/FileManager.h"
 #include "HAL/IConsoleManager.h"
+#include "MeshAdapter.h"
 #include "Misc/App.h"
 #include "Misc/Paths.h"
 #include "Misc/ScopeExit.h"
+#include "PointWeightMap.h"
 #include "RHI.h"
 #include "ReferenceSkeleton.h"
 #include "Rendering/SkeletalMeshLODRenderData.h"
@@ -33,6 +40,8 @@
 #include "SceneInterface.h"
 #include "Serialization/JsonSerializer.h"
 #include "Serialization/JsonWriter.h"
+#include "Spatial/FastWinding.h"
+#include "Spatial/MeshAABBTree3.h"
 
 namespace ADO_NS
 {
@@ -360,6 +369,38 @@ namespace ADO_NS
 			}
 		};
 
+		/**
+		 * Live simulation points (world space) of every cloth asset on Garment, before any GPU pass, and which of them are free
+		 * to move. @return an empty string, or why the points could not be read.
+		 */
+		static FString ReadRawClothPoints(USkeletalMeshComponent* Garment, TArray<FVector>& OutPoints, TBitArray<>& OutFree)
+		{
+			const USkeletalMesh* Mesh = IsValid(Garment) ? Garment->GetSkeletalMeshAsset() : nullptr;
+			if (!Mesh) return TEXT("Raw cloth points can only be read from a skeletal mesh garment.");
+			Garment->WaitForExistingParallelClothSimulation_GameThread();
+			const TMap<int32, FClothSimulData>& SimData = Garment->GetCurrentClothingData_AnyThread();
+			const TArray<UClothingAssetBase*>& Assets = Mesh->GetMeshClothingAssets();
+			const FTransform GarmentToWorld = Garment->GetComponentTransform();
+			for (int32 Index = 0; Index < Assets.Num(); ++Index)
+			{
+				const UClothingAssetCommon* Cloth = Cast<UClothingAssetCommon>(Assets[Index]);
+				const FClothSimulData* Live = SimData.Find(Index);
+				if (!Cloth || !Live || Live->Positions.Num() == 0) continue;
+				auto Matches = [Live](const FClothLODDataCommon& L) { return L.PhysicalMeshData.Vertices.Num() == Live->Positions.Num(); };
+				const FClothLODDataCommon* Lod = (Cloth->LodData.IsValidIndex(Live->LODIndex) && Matches(Cloth->LodData[Live->LODIndex]))
+					? &Cloth->LodData[Live->LODIndex] : Cloth->LodData.FindByPredicate(Matches);
+				if (!Lod) continue;
+				const FPointWeightMap* MaxDistance = Lod->PhysicalMeshData.FindWeightMap(EWeightMapTargetCommon::MaxDistance);
+				const bool bHasMaxDistance = MaxDistance && MaxDistance->Num() == Live->Positions.Num();
+				for (int32 Point = 0; Point < Live->Positions.Num(); ++Point)
+				{
+					OutPoints.Add(GarmentToWorld.TransformPosition(Live->ComponentRelativeTransform.TransformPosition(FVector(Live->Positions[Point]))));
+					OutFree.Add(!bHasMaxDistance || (*MaxDistance)[Point] >= FClothTetherData::KinematicDistanceThreshold);
+				}
+			}
+			return OutPoints.Num() > 0 ? FString() : FString(TEXT("The garment's cloth is not simulating."));
+		}
+
 		static void PopulateReportJson(FExtremePoseOpticsReport& Report)
 		{
 			TSharedRef<FJsonObject> Root = MakeShared<FJsonObject>();
@@ -400,6 +441,15 @@ namespace ADO_NS
 			Root->SetNumberField(TEXT("peak_upward_surface_loft_p90_mm"), Report.PeakUpwardSurfaceLoftP90Mm);
 			Root->SetStringField(TEXT("worst_upward_loft_nearest_bone"), Report.WorstUpwardLoftNearestBone);
 			Root->SetNumberField(TEXT("worst_upward_loft_checkpoint"), Report.WorstUpwardLoftCheckpoint);
+			Root->SetBoolField(TEXT("raw_cloth_depth_evaluated"), Report.bRawClothDepthEvaluated);
+			Root->SetStringField(TEXT("raw_cloth_depth_note"), Report.RawClothDepthNote);
+			Root->SetNumberField(TEXT("sustained_raw_inside_pct"), Report.SustainedRawInsidePct);
+			Root->SetNumberField(TEXT("peak_raw_inside_point_count"), Report.PeakRawInsidePointCount);
+			Root->SetNumberField(TEXT("peak_raw_inside_depth_mm"), Report.PeakRawInsideDepthMm);
+			Root->SetNumberField(TEXT("peak_rendered_inside_depth_mm"), Report.PeakRenderedInsideDepthMm);
+			Root->SetStringField(TEXT("deepest_raw_nearest_bone"), Report.DeepestRawNearestBone);
+			Root->SetNumberField(TEXT("deepest_raw_checkpoint"), Report.DeepestRawCheckpoint);
+			AddPlayStepStatsToJson(*Root, Report.Play);
 			Root->SetNumberField(TEXT("worst_floor_submergence_mm"), Report.WorstFloorSubmergenceMm);
 			Root->SetNumberField(TEXT("peak_floor_pool_spread_cm"), Report.PeakFloorPoolSpreadCm);
 			Root->SetNumberField(TEXT("peak_seat_or_thigh_poke_vert_count"), Report.PeakSeatOrThighPokeVertCount);
@@ -557,10 +607,119 @@ namespace ADO_NS
 		}
 	}
 
+	namespace ExtremePoseInternal
+	{
+		/**
+		 * Marks cloth that hangs from where it is pinned to the body: over the last 10 cm of the shortest way from the nearest
+		 * pin, it falls at more than 45 degrees. Its weight is on the pins, so a gap below it, such as between a hem and a foot,
+		 * is not loft. Cloth that runs level stays unmarked, however far it fell before. Leaves both arrays empty without pins.
+		 */
+		static void FindHangingCloth(const FActualGpuMeshReadbackData& Garment, const TArray<FVector>& Pins, TBitArray<>& OutHanging, TBitArray<>& OutPinned)
+		{
+			constexpr double PinReachCm = 1.5;   // drawn cloth lies this close to the simulation point that drives it
+			constexpr double LocalWayCm = 10.0;
+			constexpr double MinFall = 0.70710678;   // sine of 45 degrees
+			const TArray<FVector>& P = Garment.WorldPositions;
+			const int32 Num = P.Num();
+			OutHanging.Reset();
+			OutPinned.Reset();
+
+			auto Cell = [](const FVector& V, double Size)
+			{
+				return FIntVector(FMath::FloorToInt32(V.X / Size), FMath::FloorToInt32(V.Y / Size), FMath::FloorToInt32(V.Z / Size));
+			};
+			TMultiMap<FIntVector, int32> PinCells;
+			for (int32 Pin = 0; Pin < Pins.Num(); ++Pin)
+			{
+				if (!Pins[Pin].ContainsNaN()) PinCells.Add(Cell(Pins[Pin], PinReachCm), Pin);
+			}
+			if (PinCells.Num() == 0) return;
+
+			// Join the vertices that UV seams split, so that the way over the cloth can cross a seam.
+			TMap<FVector, int32> FirstAt;
+			TArray<int32> Joined;
+			Joined.Init(INDEX_NONE, Num);
+			for (int32 V = 0; V < Num; ++V)
+			{
+				if (!P[V].ContainsNaN()) Joined[V] = FirstAt.FindOrAdd(P[V], V);
+			}
+			TArray<TArray<int32, TInlineAllocator<8>>> Next;
+			Next.SetNum(Num);
+			for (int32 T = 0; T + 2 < Garment.Indices.Num(); T += 3)
+			{
+				for (int32 Edge = 0; Edge < 3; ++Edge)
+				{
+					const int32 A = static_cast<int32>(Garment.Indices[T + Edge]);
+					const int32 B = static_cast<int32>(Garment.Indices[T + (Edge + 1) % 3]);
+					if (!P.IsValidIndex(A) || !P.IsValidIndex(B) || Joined[A] == INDEX_NONE || Joined[B] == INDEX_NONE || Joined[A] == Joined[B]) continue;
+					Next[Joined[A]].AddUnique(Joined[B]);
+					Next[Joined[B]].AddUnique(Joined[A]);
+				}
+			}
+
+			struct FStep { double Way; int32 Vert; };
+			auto Shorter = [](const FStep& A, const FStep& B) { return A.Way < B.Way; };
+			TArray<double> Way;
+			TArray<int32> Prev;
+			TArray<FStep> Heap;
+			Way.Init(DBL_MAX, Num);
+			Prev.Init(INDEX_NONE, Num);
+			for (int32 V = 0; V < Num; ++V)
+			{
+				if (Joined[V] != V) continue;
+				const FIntVector Mid = Cell(P[V], PinReachCm);
+				bool bPinned = false;
+				for (int32 Near = 0; Near < 27 && !bPinned; ++Near)
+				{
+					const FIntVector Key = Mid + FIntVector(Near % 3 - 1, Near / 3 % 3 - 1, Near / 9 - 1);
+					for (auto It = PinCells.CreateConstKeyIterator(Key); It && !bPinned; ++It)
+					{
+						bPinned = FVector::DistSquared(Pins[It.Value()], P[V]) <= PinReachCm * PinReachCm;
+					}
+				}
+				if (!bPinned) continue;
+				Way[V] = 0.0;
+				Heap.HeapPush(FStep{ 0.0, V }, Shorter);
+			}
+			if (Heap.Num() == 0) return;
+			while (Heap.Num() > 0)
+			{
+				FStep Step;
+				Heap.HeapPop(Step, Shorter);
+				if (Step.Way > Way[Step.Vert]) continue;
+				for (const int32 To : Next[Step.Vert])
+				{
+					const double NewWay = Step.Way + FVector::Dist(P[Step.Vert], P[To]);
+					if (NewWay >= Way[To]) continue;
+					Way[To] = NewWay;
+					Prev[To] = Step.Vert;
+					Heap.HeapPush(FStep{ NewWay, To }, Shorter);
+				}
+			}
+
+			OutHanging.Init(false, Num);
+			OutPinned.Init(false, Num);
+			for (int32 V = 0; V < Num; ++V)
+			{
+				const int32 J = Joined[V];
+				if (J == INDEX_NONE || Way[J] == DBL_MAX) continue;
+				if (Prev[J] == INDEX_NONE)
+				{
+					OutPinned[V] = true;
+					continue;
+				}
+				int32 From = Prev[J];
+				while (Prev[From] != INDEX_NONE && Way[J] - Way[From] < LocalWayCm) From = Prev[From];
+				OutHanging[V] = P[From].Z - P[J].Z > MinFall * (Way[J] - Way[From]);
+			}
+		}
+	}
+
 	FUpwardSurfaceLoftResult EvaluateUpwardSurfaceGravityLoft(
 		const FActualGpuMeshReadbackData& Body,
 		const FActualGpuMeshReadbackData& Garment,
-		const FExtremePoseOpticsConfig& Config)
+		const FExtremePoseOpticsConfig& Config,
+		const TArray<FVector>* OptionalPinnedPoints)
 	{
 		constexpr double TopCellCm = 1.0;
 		constexpr double ClothCellCm = 2.0;
@@ -631,6 +790,19 @@ namespace ADO_NS
 				}
 		}
 
+		TBitArray<> Hanging;
+		TBitArray<> Pinned;
+		if (OptionalPinnedPoints) ExtremePoseInternal::FindHangingCloth(Garment, *OptionalPinnedPoints, Hanging, Pinned);
+		// A triangle hangs when every corner that is free to move does.
+		auto Hangs = [&](int32 T)
+		{
+			const int32 I0 = static_cast<int32>(Garment.Indices[T]);
+			const int32 I1 = static_cast<int32>(Garment.Indices[T + 1]);
+			const int32 I2 = static_cast<int32>(Garment.Indices[T + 2]);
+			return Hanging.Num() > 0 && (Hanging[I0] || Hanging[I1] || Hanging[I2]) &&
+				(Hanging[I0] || Pinned[I0]) && (Hanging[I1] || Pinned[I1]) && (Hanging[I2] || Pinned[I2]);
+		};
+
 		// Cloth triangles that lie flat enough to rest on something, bucketed by XY column.
 		TMap<FIntPoint, TArray<int32>> ClothCells;
 		for (int32 t = 0; t + 2 < Garment.Indices.Num(); t += 3)
@@ -653,7 +825,7 @@ namespace ADO_NS
 		}
 
 		// Covered, topmost, upward-facing skin.
-		struct FSample { int32 Vert = 0; FVector P = FVector::ZeroVector; FVector N = FVector::UpVector; double GapCm = 0.0; };
+		struct FSample { int32 Vert = 0; FVector P = FVector::ZeroVector; FVector N = FVector::UpVector; double GapCm = 0.0; bool bHangs = false; };
 		TArray<FSample> Samples;
 		TMap<FIntPoint, int32> SupportAt;
 		for (int32 v = 0; v < NumB; ++v)
@@ -667,6 +839,7 @@ namespace ADO_NS
 			const TArray<int32>* Bucket = ClothCells.Find(CellXY(P.X, P.Y, ClothCellCm));
 			if (!Bucket) continue;
 			double BestGap = DBL_MAX;
+			int32 BestTri = INDEX_NONE;
 			for (int32 t : *Bucket)
 			{
 				double Z = 0.0;
@@ -675,7 +848,11 @@ namespace ADO_NS
 					Garment.WorldPositions[static_cast<int32>(Garment.Indices[t + 1])],
 					Garment.WorldPositions[static_cast<int32>(Garment.Indices[t + 2])], P.X, P.Y, Z)) continue;
 				const double Gap = Z - P.Z;
-				if (Gap >= -MaxClothBelowCm && Gap <= MaxClothAboveCm) BestGap = FMath::Min(BestGap, Gap);
+				if (Gap >= -MaxClothBelowCm && Gap <= MaxClothAboveCm && Gap < BestGap)
+				{
+					BestGap = Gap;
+					BestTri = t;
+				}
 			}
 			if (BestGap > MaxClothAboveCm) continue;
 			FSample S;
@@ -683,12 +860,19 @@ namespace ADO_NS
 			S.P = P;
 			S.N = N;
 			S.GapCm = FMath::Max(0.0, BestGap);
+			S.bHangs = Hangs(BestTri);
 			const int32 Idx = Samples.Add(S);
 			int32& Cur = SupportAt.FindOrAdd(TopKey, Idx);
 			if (Samples[Cur].P.Z < P.Z) Cur = Idx;
 		}
-		Out.SampleCount = Samples.Num();
-		if (Samples.Num() < MinPatchSamples) return Out;
+		// Skin under hanging cloth is not scored, but it still holds up cloth that bridges a hollow next to it.
+		TArray<int32> Scored;
+		for (int32 i = 0; i < Samples.Num(); ++i)
+		{
+			if (!Samples[i].bHangs) Scored.Add(i);
+		}
+		Out.SampleCount = Scored.Num();
+		if (Scored.Num() < MinPatchSamples) return Out;
 
 		// Height of the tightest straight span over the hollow containing S, from covered skin on opposite sides.
 		auto BridgeHeightCm = [&](const FSample& S) -> double
@@ -732,10 +916,10 @@ namespace ADO_NS
 		TArray<float> LoftMm;
 		TArray<float> RawMm;
 		TArray<int32> Verts;
-		const int32 Stride = FMath::Max(1, FMath::DivideAndRoundUp(Samples.Num(), MaxEvaluated));
-		for (int32 i = 0; i < Samples.Num(); i += Stride)
+		const int32 Stride = FMath::Max(1, FMath::DivideAndRoundUp(Scored.Num(), MaxEvaluated));
+		for (int32 i = 0; i < Scored.Num(); i += Stride)
 		{
-			const FSample& S = Samples[i];
+			const FSample& S = Samples[Scored[i]];
 			const double BridgeCm = (S.GapCm > 0.1) ? BridgeHeightCm(S) : 0.0;
 			Pts.Add(S.P);
 			Verts.Add(S.Vert);
@@ -772,6 +956,98 @@ namespace ADO_NS
 			Out.WorstLocationCm = Pts[Worst];
 		}
 		return Out;
+	}
+
+	FRawClothDepthResult EvaluateRawClothInsideBody(
+		const FActualGpuMeshReadbackData& Body,
+		const TArray<FVector>& ClothPoints,
+		const TBitArray<>* OptionalFreeMask,
+		const FActualGpuMeshReadbackData* OptionalRenderedGarment,
+		float ToleranceMm)
+	{
+		FRawClothDepthResult Result;
+		const TArray<FVector>& Verts = Body.WorldPositions;
+		auto IsUsable = [&](uint32 V)
+		{
+			return Verts.IsValidIndex(V) && !Verts[V].ContainsNaN() &&
+				(!Body.ValidSectionVertexMask.IsValidIndex(V) || Body.ValidSectionVertexMask[V]);
+		};
+		TArray<UE::Geometry::FIndex3i> Tris;
+		Tris.Reserve(Body.Indices.Num() / 3);
+		for (int32 T = 0; T + 2 < Body.Indices.Num(); T += 3)
+		{
+			const uint32 A = Body.Indices[T], B = Body.Indices[T + 1], C = Body.Indices[T + 2];
+			if (A != B && B != C && C != A && IsUsable(A) && IsUsable(B) && IsUsable(C))
+			{
+				Tris.Emplace(static_cast<int32>(A), static_cast<int32>(B), static_cast<int32>(C));
+			}
+		}
+		if (Tris.Num() < 4)
+		{
+			Result.Note = TEXT("The body has no readable triangles.");
+			return Result;
+		}
+
+		UE::Geometry::FTriangleMeshAdapterd Mesh;
+		Mesh.IsTriangle = [&Tris](int32 T) { return Tris.IsValidIndex(T); };
+		Mesh.IsVertex = [&Verts](int32 V) { return Verts.IsValidIndex(V); };
+		Mesh.MaxTriangleID = [&Tris]() { return Tris.Num(); };
+		Mesh.MaxVertexID = [&Verts]() { return Verts.Num(); };
+		Mesh.TriangleCount = [&Tris]() { return Tris.Num(); };
+		Mesh.VertexCount = [&Verts]() { return Verts.Num(); };
+		Mesh.GetChangeStamp = []() { return static_cast<uint64>(1); };
+		Mesh.GetTriangle = [&Tris](int32 T) { return Tris[T]; };
+		Mesh.GetVertex = [&Verts](int32 V) { return Verts[V]; };
+		UE::Geometry::TMeshAABBTree3<UE::Geometry::FTriangleMeshAdapterd> Tree(&Mesh);
+		UE::Geometry::TFastWindingTree<UE::Geometry::FTriangleMeshAdapterd> Winding(&Tree);
+
+		const double ToleranceCm = FMath::Max(ToleranceMm, 0.0f) * 0.1;
+		// Depth (cm) under the nearest skin, or 0 outside. The winding sign depends on triangle order, so only its size is used.
+		auto DepthInside = [&](const FVector& P) -> double
+		{
+			if (P.ContainsNaN() || FMath::Abs(Winding.FastWindingNumber(P)) < 0.5) return 0.0;
+			double DistSq = 0.0;
+			return Tree.FindNearestTriangle(P, DistSq) == INDEX_NONE ? 0.0 : FMath::Sqrt(DistSq);
+		};
+
+		double Deepest = 0.0;
+		for (int32 Point = 0; Point < ClothPoints.Num(); ++Point)
+		{
+			if (OptionalFreeMask && OptionalFreeMask->IsValidIndex(Point) && !(*OptionalFreeMask)[Point]) continue;
+			++Result.FreePointCount;
+			const double Depth = DepthInside(ClothPoints[Point]);
+			if (Depth <= ToleranceCm) continue;
+			++Result.InsidePointCount;
+			if (Depth > Deepest)
+			{
+				Deepest = Depth;
+				Result.DeepestLocationCm = ClothPoints[Point];
+			}
+		}
+		if (Result.FreePointCount == 0)
+		{
+			Result.Note = TEXT("Every cloth point is pinned to the body.");
+			return Result;
+		}
+		Result.bEvaluated = true;
+		Result.DeepestMm = static_cast<float>(Deepest * 10.0);
+		Result.InsidePct = 100.0f * Result.InsidePointCount / Result.FreePointCount;
+
+		if (OptionalRenderedGarment)
+		{
+			const FActualGpuMeshReadbackData& Drawn = *OptionalRenderedGarment;
+			double DrawnDeepest = 0.0;
+			for (int32 V = 0; V < Drawn.WorldPositions.Num(); ++V)
+			{
+				if (Drawn.ValidSectionVertexMask.IsValidIndex(V) && !Drawn.ValidSectionVertexMask[V]) continue;
+				const double Depth = DepthInside(Drawn.WorldPositions[V]);
+				if (Depth <= ToleranceCm) continue;
+				++Result.RenderedInsideVertexCount;
+				DrawnDeepest = FMath::Max(DrawnDeepest, Depth);
+			}
+			Result.RenderedDeepestMm = static_cast<float>(DrawnDeepest * 10.0);
+		}
+		return Result;
 	}
 
 	FExtremePoseOpticsReport EvaluateExtremePoseFromCheckpoints(
@@ -868,6 +1144,30 @@ namespace ADO_NS
 			}
 		}
 
+		// Raw cloth inside the body, with the same two-checkpoint rule.
+		for (int32 i = 0; i < Checkpoints.Num(); ++i)
+		{
+			const FRawClothDepthResult& Cur = Checkpoints[i].RawDepth;
+			if (!Cur.bEvaluated)
+			{
+				if (Report.RawClothDepthNote.IsEmpty()) Report.RawClothDepthNote = Cur.Note;
+				continue;
+			}
+			Report.bRawClothDepthEvaluated = true;
+			Report.PeakRawInsidePointCount = FMath::Max(Report.PeakRawInsidePointCount, Cur.InsidePointCount);
+			Report.PeakRenderedInsideDepthMm = FMath::Max(Report.PeakRenderedInsideDepthMm, Cur.RenderedDeepestMm);
+			if (Cur.DeepestMm > Report.PeakRawInsideDepthMm)
+			{
+				Report.PeakRawInsideDepthMm = Cur.DeepestMm;
+				Report.DeepestRawNearestBone = Cur.NearestBone;
+				Report.DeepestRawCheckpoint = i;
+			}
+			if (i > 0 && Checkpoints[i - 1].RawDepth.bEvaluated)
+			{
+				Report.SustainedRawInsidePct = FMath::Max(Report.SustainedRawInsidePct, FMath::Min(Cur.InsidePct, Checkpoints[i - 1].RawDepth.InsidePct));
+			}
+		}
+
 		// Stand-up recovery phase: after lowest crouched/kneeling trough, pelvis rises back to >= 82% of upright height!
 		// Normalize hem height by PelvisDeltaCm so small end-of-clip root height differences never false-fire snag rise!
 		if (bSawLowCrouchTrough && BaselinePelvisHeightCm > 30.0f)
@@ -949,6 +1249,10 @@ namespace ADO_NS
 			(Config.MaxAllowedPostStandUpResidualRiseMm > 0.0f && Report.PostStandUpResidualHemRiseMm > Config.MaxAllowedPostStandUpResidualRiseMm)))
 		{
 			Report.FailureCodes.AddUnique(TEXT("GARMENT_STANDUP_HEM_SNAG_EXPLOSION"));
+		}
+		if (Config.MaxAllowedRawInsidePct > 0.0f && Report.SustainedRawInsidePct > Config.MaxAllowedRawInsidePct)
+		{
+			Report.FailureCodes.AddUnique(TEXT("CLOTH_SOLVER_INSIDE_BODY"));
 		}
 
 		Report.bPassed = (Report.FailureCodes.Num() == 0);
@@ -1046,8 +1350,13 @@ namespace ADO_NS
 		const FAnimSnap PrevDriverSnap = SaveSnap(AnimDriver);
 		const FAnimSnap PrevGarmSnap = bScrubGarmentDirect ? SaveSnap(GarmentSkel) : FAnimSnap();
 
+		// In a running Play world, step the whole game and leave its own settings for the garment alone.
+		FScopedPlayStepper PlayStepper;
+		const bool bPlay = Config.bStepRealPlay && PlayStepper.Begin(LiveWorld, BodySkinned, GarmentSkinned);
+		if (bPlay) PlayStepper.SetExpectedMotion(AnimDriver, ExtremePoseAnimation);
+
 		FSkeletalAuditGuardOptions DriverOpts;
-		DriverOpts.bEnableEditorAnimation = true;
+		DriverOpts.bEnableEditorAnimation = !bPlay;
 		DriverOpts.bForceEnableAnimation = true;
 		FScopedSkeletalAuditGuard DriverGuard;
 		if (bHasExternalDriver && AnimDriver != GarmentSkel) DriverGuard.Attach(AnimDriver, DriverOpts);
@@ -1064,27 +1373,31 @@ namespace ADO_NS
 		}
 
 		FSkeletalAuditGuardOptions BodyOpts;
-		BodyOpts.bEnableEditorAnimation = true;
-		BodyOpts.bEnableEditorCloth = (BodySkel == GarmentSkel);
+		BodyOpts.bEnableEditorAnimation = !bPlay;
+		BodyOpts.bEnableEditorCloth = !bPlay && (BodySkel == GarmentSkel);
 		BodyOpts.bForceEnableAnimation = true;
 		BodyOpts.bCreateTempClothActorsIfNeeded = (BodySkel == GarmentSkel);
 		BodyOpts.bRecreateClothOnRestore = Config.bRestoreStateOnExit && (BodySkel == GarmentSkel);
 		FScopedSkeletalAuditGuard BodyGuard(BodySkel, BodyOpts);
 
 		FSkeletalAuditGuardOptions GarmOpts;
-		GarmOpts.bEnableEditorAnimation = true;
-		GarmOpts.bEnableEditorCloth = true;
+		GarmOpts.bEnableEditorAnimation = !bPlay;
+		GarmOpts.bEnableEditorCloth = !bPlay;
 		GarmOpts.bForceEnableAnimation = bScrubGarmentDirect || bTickGarmentAnimBp || (bHasExternalDriver && GarmentSkel == AnimDriver);
 		GarmOpts.bCreateTempClothActorsIfNeeded = true;
 		GarmOpts.bRecreateClothOnRestore = Config.bRestoreStateOnExit;
 		FScopedSkeletalAuditGuard GarmGuard;
-		if (bGarmentIsSeparateSkel) GarmGuard.Attach(GarmentSkel, GarmOpts);
+		if (bGarmentIsSeparateSkel && (!bPlay || bScrubGarmentDirect)) GarmGuard.Attach(GarmentSkel, GarmOpts);
 
-		FScopedCompanionFaceSync CompanionFaceSync(BodySkinned, AnimDriver, &IntermediateAnimComps, GarmentSkinned);
+		FScopedCompanionFaceSync CompanionFaceSync;
+		if (!bPlay) CompanionFaceSync.Attach(BodySkinned, AnimDriver, &IntermediateAnimComps, GarmentSkinned);
 
 		FScopedIntCVarOverrides ScopedClothSync(/*bInFlushBeforeAndAfter=*/false);
-		ScopedClothSync.OverrideInt(TEXT("p.ChaosCloth.UseTimeStepSmoothing"), 0);
-		ScopedClothSync.OverrideInt(TEXT("p.ClothPhysics.WaitForParallelClothTask"), 0);
+		if (!bPlay)
+		{
+			ScopedClothSync.OverrideInt(TEXT("p.ChaosCloth.UseTimeStepSmoothing"), 0);
+			ScopedClothSync.OverrideInt(TEXT("p.ClothPhysics.WaitForParallelClothTask"), 0);
+		}
 
 		// Honor Config.ActiveLOD cleanly per UE 5.9 SkinnedMeshComponent.cpp:112,4662-4833:
 		// never mutate ForcedLodModel when global r.SkeletalMeshForceLOD >= 0 (GetForcedLOD returns GSkeletalMeshForceLOD+1!),
@@ -1146,7 +1459,7 @@ namespace ADO_NS
 		TWeakObjectPtr<USkeletalMeshComponent> WeakGarmSkel(GarmentSkel);
 		TWeakObjectPtr<USkinnedMeshComponent> WeakGarmSkinned(GarmentSkinned);
 		TWeakObjectPtr<UWorld> WeakWorld(LiveWorld);
-		FScopedChaosClothSimInEditorGuard ChaosSimEditorGuard(GarmentSkinned);
+		FScopedChaosClothSimInEditorGuard ChaosSimEditorGuard(bPlay ? nullptr : GarmentSkinned);
 
 		ON_SCOPE_EXIT
 		{
@@ -1224,11 +1537,15 @@ namespace ADO_NS
 					}
 				}
 				CompanionFaceSync.SyncPoseFromBody(/*bMarkRenderDirty=*/true);
-				if (USkinnedMeshComponent* GReset = WeakGarmSkinned.Get(); IsValid(GReset))
+				if (bPlay)
+				{
+					PlayStepper.ResetCloth();
+				}
+				else if (USkinnedMeshComponent* GReset = WeakGarmSkinned.Get(); IsValid(GReset))
 				{
 					ResetClothSimulationAfterPoseRestore(GReset);
 				}
-				if (USkinnedMeshComponent* BReset = WeakBodySkinned.Get(); IsValid(BReset) && BReset != WeakGarmSkinned.Get())
+				if (USkinnedMeshComponent* BReset = WeakBodySkinned.Get(); !bPlay && IsValid(BReset) && BReset != WeakGarmSkinned.Get())
 				{
 					ResetClothSimulationAfterPoseRestore(BReset);
 				}
@@ -1249,7 +1566,7 @@ namespace ADO_NS
 
 		const float ClipLen = FMath::Max(ExtremePoseAnimation->GetPlayLength(), 0.05f);
 		const float SafeRateScale = GetSafeAnimRateScale(ExtremePoseAnimation);
-		const float SafeHz = FMath::Clamp(Config.SubstepHz, 30.0f, 240.0f);
+		const float SafeHz = bPlay ? FMath::Clamp(Config.PlayFps, 15.0f, 240.0f) : FMath::Clamp(Config.SubstepHz, 30.0f, 240.0f);
 		const float SubDt = 1.0f / SafeHz;
 		const int32 NumCheckpoints = FMath::Clamp(Config.CheckpointCount, 6, 32);
 		const bool bHardwareRhi = (!GUsingNullRHI && GDynamicRHI != nullptr && FApp::CanEverRender());
@@ -1262,6 +1579,16 @@ namespace ADO_NS
 		auto StepSubstep = [&](float AnimT, float Dt)
 		{
 			++TotalSubsteps;
+			if (bPlay)
+			{
+				if (USkeletalMeshComponent* D = WeakDriver.Get(); IsValid(D)) D->SetPosition(AnimT, false);
+				if (USkeletalMeshComponent* G = WeakGarmSkel.Get(); bScrubGarmentDirect && IsValid(G)) G->SetPosition(AnimT, false);
+				if (PlayStepper.StepFrame(Dt) && PlayStepper.IsGarmentSimulating())
+				{
+					Report.bSteppedLiveClothSimulation = true;
+				}
+				return;
+			}
 			if (bHasExternalDriver)
 			{
 				if (USkeletalMeshComponent* D = WeakDriver.Get(); IsValid(D) && D->IsRegistered())
@@ -1358,18 +1685,22 @@ namespace ADO_NS
 		// Clean pose-and-reset cloth to AnimT=0 BEFORE initial gravity settle warmup so sequential lens calls
 		// (e.g. KneelPrayer right after AllFours) never bleed leftover cloth momentum/folding into cp=0!
 		StepSubstep(0.0f, SubDt);
-		if (USkinnedMeshComponent* GResetInit = WeakGarmSkinned.Get(); IsValid(GResetInit))
+		if (bPlay)
+		{
+			PlayStepper.ResetCloth();
+		}
+		else if (USkinnedMeshComponent* GResetInit = WeakGarmSkinned.Get(); IsValid(GResetInit))
 		{
 			ResetClothSimulationAfterPoseRestore(GResetInit, SubDt);
 		}
-		if (USkinnedMeshComponent* BResetInit = WeakBodySkinned.Get(); IsValid(BResetInit) && BResetInit != WeakGarmSkinned.Get())
+		if (USkinnedMeshComponent* BResetInit = WeakBodySkinned.Get(); !bPlay && IsValid(BResetInit) && BResetInit != WeakGarmSkinned.Get())
 		{
 			ResetClothSimulationAfterPoseRestore(BResetInit, SubDt);
 		}
 
 		// Gravity settle warmup at t = 0
 		const int32 WarmSteps = FMath::Clamp(FMath::RoundToInt32(FMath::Max(Config.InitialSettleSec, 0.0f) * SafeHz), 1, 240);
-		for (int32 w = 0; w < WarmSteps; ++w)
+		for (int32 w = 0; w < WarmSteps && (!bPlay || PlayStepper.IsActive()); ++w)
 		{
 			StepSubstep(0.0f, SubDt);
 		}
@@ -1461,7 +1792,7 @@ namespace ADO_NS
 				// Steps * StepDt == WallDelta across long clips and slow RateScale without dropping simulation time.
 				const int32 Steps = FMath::Clamp(FMath::CeilToInt(FMath::Min(WallDelta * SafeHz, 24000.0f)), 1, 24000);
 				const float StepDt = WallDelta / static_cast<float>(Steps);
-				for (int32 s = 1; s <= Steps; ++s)
+				for (int32 s = 1; s <= Steps && (!bPlay || PlayStepper.IsActive()); ++s)
 				{
 					StepSubstep(FMath::Lerp(PrevT, TargetT, static_cast<float>(s) / static_cast<float>(Steps)), StepDt);
 					// Sample intermediate substeps at ~30 Hz so single-frame cloth snags during stand-up are measured
@@ -1479,7 +1810,7 @@ namespace ADO_NS
 				}
 			}
 
-			if (!WeakBodySkinned.IsValid() || !WeakGarmSkinned.IsValid()) break;
+			if (!WeakBodySkinned.IsValid() || !WeakGarmSkinned.IsValid() || (bPlay && !PlayStepper.IsActive())) break;
 			if (UWorld* W = WeakWorld.Get(); IsValid(W))
 			{
 				if (W->IsGameWorld() && !W->IsPaused())
@@ -1912,11 +2243,23 @@ namespace ADO_NS
 				}
 			}
 
+			TArray<FVector> RawPoints;
+			TBitArray<> RawFree;
+			if (BodySkinned != GarmentSkinned)
+			{
+				Samp.RawDepth.Note = ExtremePoseInternal::ReadRawClothPoints(WeakGarmSkel.Get(), RawPoints, RawFree);
+			}
+
 			// Cloth loft above any upward-facing skin. Region-agnostic: the same rule covers shoulders when standing, the
 			// back when on all fours and the thighs when seated.
 			if (BodySkinned != GarmentSkinned)
 			{
-				Samp.UpwardLoft = EvaluateUpwardSurfaceGravityLoft(BodyGeo, GarmGeo, Config);
+				TArray<FVector> PinnedPoints;
+				for (int32 Point = 0; Point < RawPoints.Num(); ++Point)
+				{
+					if (!RawFree[Point]) PinnedPoints.Add(RawPoints[Point]);
+				}
+				Samp.UpwardLoft = EvaluateUpwardSurfaceGravityLoft(BodyGeo, GarmGeo, Config, &PinnedPoints);
 				if (Samp.UpwardLoft.WorstBodyVertexIndex != INDEX_NONE)
 				{
 					Samp.UpwardLoftNearestBone = FindNearestBoneName(WeakBodySkinned.Get(), Samp.UpwardLoft.WorstLocationCm);
@@ -1935,6 +2278,34 @@ namespace ADO_NS
 					Off.Detail = FString::Printf(
 						TEXT("cp=%d(t=%.2fs) cloth floats %.1fmm above upward-facing skin (raw gap %.1fmm) near bone %s World=(%.1f,%.1f,%.1f)"),
 						cp, TargetT, Off.SeverityMm, Off.SecondaryMetricMm, *Off.BoneName, Off.LocationCm.X, Off.LocationCm.Y, Off.LocationCm.Z);
+					PushBoundedOpticsOffender(AllOffenders, MoveTemp(Off), 32);
+				}
+			}
+
+			// Cloth the solver left inside the body, read from the simulation itself so that a GPU clean-up pass cannot hide it.
+			if (BodySkinned != GarmentSkinned)
+			{
+				if (Samp.RawDepth.Note.IsEmpty())
+				{
+					Samp.RawDepth = EvaluateRawClothInsideBody(BodyGeo, RawPoints, &RawFree, &GarmGeo, Config.RawInsideToleranceMm);
+				}
+				if (Samp.RawDepth.InsidePointCount > 0)
+				{
+					Samp.RawDepth.NearestBone = FindNearestBoneName(WeakBodySkinned.Get(), Samp.RawDepth.DeepestLocationCm);
+				}
+				if (Config.MaxAllowedRawInsidePct > 0.0f && Samp.RawDepth.InsidePct > Config.MaxAllowedRawInsidePct)
+				{
+					FOpticsVertexOffender Off;
+					Off.FrameIndex = cp;
+					Off.IssueType = TEXT("CLOTH_SOLVER_INSIDE_BODY");
+					Off.RegionName = Samp.RawDepth.NearestBone;
+					Off.BoneName = Samp.RawDepth.NearestBone;
+					Off.LocationCm = Samp.RawDepth.DeepestLocationCm;
+					Off.SeverityMm = Samp.RawDepth.DeepestMm;
+					Off.SecondaryMetricMm = Samp.RawDepth.RenderedDeepestMm;
+					Off.Detail = FString::Printf(
+						TEXT("cp=%d(t=%.2fs) %d of %d free cloth points inside the body, up to %.1fmm deep near bone %s (drawn garment up to %.1fmm)"),
+						cp, TargetT, Samp.RawDepth.InsidePointCount, Samp.RawDepth.FreePointCount, Off.SeverityMm, *Off.BoneName, Off.SecondaryMetricMm);
 					PushBoundedOpticsOffender(AllOffenders, MoveTemp(Off), 32);
 				}
 			}
@@ -2294,6 +2665,8 @@ namespace ADO_NS
 		FinalReport.BodyTargetName = Report.BodyTargetName;
 		FinalReport.GarmentTargetName = Report.GarmentTargetName;
 		FinalReport.AnimationName = Report.AnimationName;
+		FinalReport.Play = PlayStepper.GetStats();
+		ApplyPlayStepVerdict(FinalReport.Play, FinalReport.bPassed, FinalReport.FailureCode, FinalReport.FailureCodes);
 
 		FinalizeTopOpticsOffenders(AllOffenders, 16);
 		FinalReport.TopOffenders = MoveTemp(AllOffenders);
@@ -2314,7 +2687,7 @@ namespace ADO_NS
 		}
 
 		FinalReport.SummaryLog = FString::Printf(
-			TEXT("[AgentDataOptics — ExtremePose] %s (%s) Body=%s Garment=%s Anim=%s Style=%s Checkpoints=%d RHI=%s LiveCloth=%d | PeakPitch=%.1fdeg Hip=%.1fdeg Knee=%.1fdeg | GravTent=%.1fmm RearDrop=%.1fdeg(InfoExp=%.1fmm) RearShelf=%.1fmm UpLoft=%.1fmm(At=%s) PelvBal=%.1fmm | FloorSub=%.1fmm(Pool=%.1fcm,HemSelfInt=%d) HandGap=%.1fmm(Thumb=%.1fmm) StandSnap=%.1fmm(ResRise=%.1fmm) | PokeSeat=%d UpperAxilla=%d Knee=%d"),
+			TEXT("[AgentDataOptics — ExtremePose] %s (%s) Body=%s Garment=%s Anim=%s Style=%s Checkpoints=%d RHI=%s LiveCloth=%d | PeakPitch=%.1fdeg Hip=%.1fdeg Knee=%.1fdeg | GravTent=%.1fmm RearDrop=%.1fdeg(InfoExp=%.1fmm) RearShelf=%.1fmm UpLoft=%.1fmm(At=%s) PelvBal=%.1fmm | FloorSub=%.1fmm(Pool=%.1fcm,HemSelfInt=%d) HandGap=%.1fmm(Thumb=%.1fmm) StandSnap=%.1fmm(ResRise=%.1fmm) | PokeSeat=%d UpperAxilla=%d Knee=%d | RawInside=%.2f%%(Peak=%dpts,%.1fmm;Drawn=%.1fmm) RealPlay=%d"),
 			FinalReport.bPassed ? TEXT("PASS") : TEXT("FAIL"),
 			*FinalReport.FailureCode,
 			*FinalReport.BodyTargetName,
@@ -2343,7 +2716,12 @@ namespace ADO_NS
 			FinalReport.PostStandUpResidualHemRiseMm,
 			FinalReport.PeakSeatOrThighPokeVertCount,
 			FinalReport.PeakUpperTorsoOrAxillaPokeVertCount,
-			FinalReport.PeakKneeOrShinPokeVertCount);
+			FinalReport.PeakKneeOrShinPokeVertCount,
+			FinalReport.SustainedRawInsidePct,
+			FinalReport.PeakRawInsidePointCount,
+			FinalReport.PeakRawInsideDepthMm,
+			FinalReport.PeakRenderedInsideDepthMm,
+			FinalReport.Play.bSteppedRealPlay ? 1 : 0);
 		ExtremePoseInternal::PopulateReportJson(FinalReport);
 		return FinalReport;
 	}

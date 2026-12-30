@@ -6,7 +6,10 @@
 
 #include "Animation/AnimInstance.h"
 #include "Animation/AnimSequenceBase.h"
+#include "Animation/AnimSingleNodeInstance.h"
 #include "AnimationRuntime.h"
+#include "Camera/CameraActor.h"
+#include "Camera/CameraComponent.h"
 #include "ClothCollisionSource.h"
 #include "Components/ActorComponent.h"
 #include "Components/PrimitiveComponent.h"
@@ -18,15 +21,28 @@
 #include "Engine/SkeletalMesh.h"
 #include "Engine/SkinnedAsset.h"
 #include "Engine/StaticMesh.h"
+#include "Engine/GameViewportClient.h"
 #include "Engine/World.h"
 #include "GameFramework/Actor.h"
+#include "GameFramework/PlayerController.h"
+#include "GameFramework/WorldSettings.h"
 #include "Materials/MaterialInterface.h"
+#include "Misc/App.h"
+#include "Misc/CoreDelegates.h"
+#include "RHI.h"
 #include "Rendering/SkeletalMeshRenderData.h"
+#include "RenderingThread.h"
+#include "SceneInterface.h"
 #include "StaticMeshResources.h"
 #include "Serialization/JsonSerializer.h"
 #include "Serialization/JsonWriter.h"
 #include "UObject/Package.h"
 #include "UObject/UnrealType.h"
+#include "UnrealClient.h"
+
+#if WITH_EDITOR
+#include "Editor.h"
+#endif
 
 namespace ADO_NS
 {
@@ -950,6 +966,261 @@ namespace ADO_NS
 			}
 		}
 		bCreatedTempCloth = false;
+	}
+
+	bool FScopedPlayStepper::CanStep(const UWorld* World)
+	{
+		return IsValid(World) && World->IsGameWorld() && World->HasBegunPlay() && !World->IsPaused() && !World->bInTick;
+	}
+
+	bool FScopedPlayStepper::Begin(UWorld* World, USkinnedMeshComponent* Body, USkinnedMeshComponent* Garment)
+	{
+		if (bActive || !IsValid(World) || !World->IsGameWorld() || !IsValid(Body) || !IsValid(Garment)) return false;
+		if (!CanStep(World))
+		{
+			Stats.Note = TEXT("Play is paused, has not begun, or is in the middle of a tick, so only the body and garment were stepped.");
+			return false;
+		}
+		WeakWorld = World;
+		WeakBody = Body;
+		WeakGarment = Garment;
+		Stats = FPlayStepStats();
+		Stats.bSteppedRealPlay = true;
+		bActive = true;
+
+		APlayerController* Player = World->GetFirstPlayerController();
+		if (!Player || !Player->IsLocalController())
+		{
+			Stats.Note = TEXT("No local player, so the view could not be moved to face the body.");
+			return true;
+		}
+		// Look from the front if nothing is in the way there, otherwise from the first clear side.
+		const FIntrinsicCharacterFrame Frame = DeriveIntrinsicCharacterFrame(Body, true);
+		const FBoxSphereBounds Bounds = Body->Bounds + Garment->Bounds;
+		const FVector Forward = Frame.FwdAxis.GetSafeNormal2D(UE_SMALL_NUMBER, FVector::ForwardVector);
+		const FVector Side = FVector::CrossProduct(FVector::UpVector, Forward);
+		CameraDir = Forward;
+		FCollisionQueryParams Query(SCENE_QUERY_STAT(ADOPlayCamera), /*bTraceComplex=*/false, Body->GetOwner());
+		Query.AddIgnoredActor(Garment->GetOwner());
+		for (const FVector& Dir : { Forward, Side, -Side, -Forward })
+		{
+			if (!World->LineTraceTestByChannel(Bounds.Origin, Bounds.Origin + Dir * Bounds.SphereRadius * 3.0, ECC_Visibility, Query))
+			{
+				CameraDir = Dir;
+				break;
+			}
+		}
+		FActorSpawnParameters Spawn;
+		Spawn.ObjectFlags |= RF_Transient;
+		Spawn.SpawnCollisionHandlingOverride = ESpawnActorCollisionHandlingMethod::AlwaysSpawn;
+		if (ACameraActor* Camera = World->SpawnActor<ACameraActor>(Spawn))
+		{
+			Camera->GetCameraComponent()->SetFieldOfView(50.0f);
+			Camera->GetCameraComponent()->bConstrainAspectRatio = false;
+			WeakCamera = Camera;
+			WeakPrevViewTarget = Player->GetViewTarget();
+			AimCamera();
+			Player->SetViewTarget(Camera);
+		}
+		return true;
+	}
+
+	void FScopedPlayStepper::SetExpectedMotion(USkeletalMeshComponent* AnimDriver, const UAnimSequenceBase* Clip)
+	{
+		WeakDriver = AnimDriver;
+		WeakClip = Clip;
+	}
+
+	FScopedPlayStepper::~FScopedPlayStepper()
+	{
+		UWorld* World = WeakWorld.Get();
+		ACameraActor* Camera = WeakCamera.Get();
+		if (!IsValid(World) || !IsValid(Camera)) return;
+		APlayerController* Player = World->GetFirstPlayerController();
+		if (Player && Player->GetViewTarget() == Camera)
+		{
+			AActor* Prev = WeakPrevViewTarget.Get();
+			Player->SetViewTarget(IsValid(Prev) ? Prev : static_cast<AActor*>(Player));
+		}
+		Camera->Destroy();
+	}
+
+	void FScopedPlayStepper::AimCamera()
+	{
+		ACameraActor* Camera = WeakCamera.Get();
+		const USkinnedMeshComponent* Body = WeakBody.Get();
+		const USkinnedMeshComponent* Garment = WeakGarment.Get();
+		if (!IsValid(Camera) || !IsValid(Body) || !IsValid(Garment)) return;
+		const FBoxSphereBounds Bounds = Body->Bounds + Garment->Bounds;
+		const FVector Eye = Bounds.Origin + CameraDir * FMath::Max(Bounds.SphereRadius, 60.0) * 2.6;
+		Camera->SetActorLocationAndRotation(Eye, (Bounds.Origin - Eye).Rotation());
+	}
+
+	void FScopedPlayStepper::ResetCloth()
+	{
+		USkinnedMeshComponent* Garment = WeakGarment.Get();
+		if (USkeletalMeshComponent* Skel = Cast<USkeletalMeshComponent>(Garment); IsValid(Skel))
+		{
+			Skel->WaitForExistingParallelClothSimulation_GameThread();
+			Skel->ForceClothNextUpdateTeleportAndReset();
+		}
+		else if (IsChaosClothComponent(Garment))
+		{
+			UFunction* ResetFn = Garment->FindFunction(TEXT("ForceNextUpdateTeleportAndReset"));
+			if (ResetFn && ResetFn->NumParms == 0) Garment->ProcessEvent(ResetFn, nullptr);
+		}
+	}
+
+	bool FScopedPlayStepper::IsGarmentSimulating() const
+	{
+		USkinnedMeshComponent* Garment = WeakGarment.Get();
+		if (!IsValid(Garment) || !Garment->IsRegistered()) return false;
+		if (const USkeletalMeshComponent* Skel = Cast<USkeletalMeshComponent>(Garment))
+		{
+			return !Skel->bDisableClothSimulation && !Skel->IsClothingSimulationSuspended() && Skel->GetClothingSimulationInteractor() != nullptr;
+		}
+		if (!IsChaosClothComponent(Garment)) return false;
+		auto ReadBool = [Garment](const TCHAR* Name, bool bDefault)
+		{
+			UFunction* Fn = Garment->FindFunction(Name);
+			const FBoolProperty* Return = Fn ? CastField<FBoolProperty>(Fn->GetReturnProperty()) : nullptr;
+			if (!Return || Fn->NumParms != 1) return bDefault;
+			TArray<uint8, TInlineAllocator<16>> Parms;
+			Parms.SetNumZeroed(Fn->ParmsSize);
+			Garment->ProcessEvent(Fn, Parms.GetData());
+			return Return->GetPropertyValue_InContainer(Parms.GetData());
+		};
+		return ReadBool(TEXT("IsSimulationEnabled"), true) && !ReadBool(TEXT("IsSimulationSuspended"), false);
+	}
+
+	bool FScopedPlayStepper::StepFrame(float DeltaSec)
+	{
+		UWorld* World = WeakWorld.Get();
+		if (!bActive || !CanStep(World))
+		{
+			if (bActive)
+			{
+				Stats.bStoppedEarly = true;
+				Stats.Note = TEXT("Play stopped or paused before the lens had finished.");
+			}
+			bActive = false;
+			return false;
+		}
+		// The clip time this frame must show. Read before the tick, because game code may change it during the tick.
+		const USkeletalMeshComponent* Driver = WeakDriver.Get();
+		const UAnimSingleNodeInstance* Before = IsValid(Driver) ? Driver->GetSingleNodeInstance() : nullptr;
+		const float ExpectedTime = Before ? Before->GetCurrentTime() : 0.0f;
+
+		AimCamera();
+		// Poses tick at most once per GFrameCounter value, and UWorld::Tick does not advance it.
+		++GFrameCounter;
+		UGameViewportClient* ViewportClient = World->GetGameViewport();
+		FViewport* Viewport = ViewportClient ? ViewportClient->Viewport : nullptr;
+		const bool bDraw = !GUsingNullRHI && GDynamicRHI != nullptr && FApp::CanEverRender() &&
+			Viewport != nullptr && Viewport->GetSizeXY().GetMin() > 0;
+		if (!bDraw && World->Scene) World->Scene->IncrementFrameNumber();
+		if (bDraw)
+		{
+			ENQUEUE_RENDER_COMMAND(ADOPlayStepBeginFrame)(
+				[FrameCounter = GFrameCounter](FRHICommandListImmediate&)
+				{
+					GFrameCounterRenderThread = FrameCounter;
+					++GFrameNumberRenderThread;
+					FCoreDelegates::OnBeginFrameRT.Broadcast();
+				});
+		}
+
+		// The world scales the step by its time dilation (a slow-motion key, say). Undo that, so motion and cloth stay in step.
+		const AWorldSettings* Settings = World->GetWorldSettings();
+		const float Dilation = Settings ? FMath::Max(Settings->GetEffectiveTimeDilation(), 1.0e-3f) : 1.0f;
+		{
+#if WITH_EDITOR
+			// Run game code with the Play world as GWorld, as the editor does for a real Play frame.
+			const bool bSwitchWorld = World->IsPlayInEditor() && !GIsPlayInEditorWorld;
+			UWorld* PrevWorld = bSwitchWorld ? SetPlayInEditorWorld(World) : nullptr;
+#endif
+			World->Tick(LEVELTICK_All, DeltaSec / Dilation);
+#if WITH_EDITOR
+			if (bSwitchWorld) RestoreEditorWorld(PrevWorld);
+#endif
+		}
+		World = WeakWorld.Get();
+		const bool bWorldAlive = IsValid(World) && World->HasBegunPlay();
+		if (bWorldAlive)
+		{
+			if (USkeletalMeshComponent* Body = Cast<USkeletalMeshComponent>(WeakBody.Get())) Body->WaitForExistingParallelClothSimulation_GameThread();
+			if (USkeletalMeshComponent* Garment = Cast<USkeletalMeshComponent>(WeakGarment.Get())) Garment->WaitForExistingParallelClothSimulation_GameThread();
+			// Re-read the viewport: game code may have closed it.
+			ViewportClient = World->GetGameViewport();
+			Viewport = ViewportClient ? ViewportClient->Viewport : nullptr;
+			if (bDraw && Viewport)
+			{
+#if WITH_EDITOR
+				const bool bSwitchWorld = World->IsPlayInEditor() && !GIsPlayInEditorWorld;
+				UWorld* PrevWorld = bSwitchWorld ? SetPlayInEditorWorld(World) : nullptr;
+#endif
+				Viewport->Draw(/*bShouldPresent=*/true);
+#if WITH_EDITOR
+				if (bSwitchWorld) RestoreEditorWorld(PrevWorld);
+#endif
+			}
+		}
+		if (bDraw)
+		{
+			ENQUEUE_RENDER_COMMAND(ADOPlayStepEndFrame)(
+				[](FRHICommandListImmediate& RHICmdList)
+				{
+					FCoreDelegates::OnEndFrameRT.Broadcast();
+					RHICmdList.EndFrame();
+				});
+			FlushRenderingCommands();
+		}
+		if (!bWorldAlive)
+		{
+			Stats.bStoppedEarly = true;
+			Stats.Note = TEXT("Play stopped before the lens had finished.");
+			bActive = false;
+			return false;
+		}
+
+		++Stats.FrameCount;
+		if (const USkinnedMeshComponent* Garment = WeakGarment.Get(); IsValid(Garment) && FApp::CanEverRender() && !GUsingNullRHI)
+		{
+			if (World->TimeSince(Garment->GetLastRenderTimeOnScreen()) > FMath::Max(0.25f, DeltaSec * 2.0f)) ++Stats.OffCameraFrameCount;
+		}
+		if (WeakClip.IsValid())
+		{
+			Driver = WeakDriver.Get();
+			UAnimSingleNodeInstance* After = (IsValid(Driver) && Driver->GetAnimationMode() == EAnimationMode::AnimationSingleNode)
+				? Driver->GetSingleNodeInstance() : nullptr;
+			if (!After || After->GetCurrentAsset() != WeakClip.Get() || !FMath::IsNearlyEqual(After->GetCurrentTime(), ExpectedTime, 1.0e-5f))
+			{
+				++Stats.MotionMismatchFrameCount;
+			}
+		}
+		return true;
+	}
+
+	void AddPlayStepStatsToJson(FJsonObject& Json, const FPlayStepStats& Stats)
+	{
+		Json.SetBoolField(TEXT("stepped_real_play"), Stats.bSteppedRealPlay);
+		Json.SetNumberField(TEXT("play_frame_count"), Stats.FrameCount);
+		Json.SetNumberField(TEXT("play_off_camera_frame_count"), Stats.OffCameraFrameCount);
+		Json.SetNumberField(TEXT("play_motion_mismatch_frame_count"), Stats.MotionMismatchFrameCount);
+		Json.SetBoolField(TEXT("play_stopped_early"), Stats.bStoppedEarly);
+		Json.SetStringField(TEXT("play_note"), Stats.Note);
+	}
+
+	bool ApplyPlayStepVerdict(const FPlayStepStats& Stats, bool& bInOutPassed, FString& InOutFailureCode, TArray<FString>& InOutFailureCodes)
+	{
+		if (!Stats.bStoppedEarly && Stats.MotionMismatchFrameCount <= 0) return false;
+		// First, because every other finding describes a motion nobody asked for.
+		const FString Code(Stats.bStoppedEarly ? TEXT("PLAY_STOPPED_EARLY") : TEXT("PLAY_MOTION_OVERRIDDEN"));
+		InOutFailureCodes.Remove(Code);
+		InOutFailureCodes.Insert(Code, 0);
+		InOutFailureCode = Code;
+		bInOutPassed = false;
+		return true;
 	}
 
 	// -------------------------------------------------------------------------

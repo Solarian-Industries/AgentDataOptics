@@ -1187,7 +1187,7 @@ namespace ADO_NS
 
 			TSharedPtr<std::atomic<double>, ESPMode::ThreadSafe> RtElapsedMs;
 			TSharedPtr<std::atomic<double>, ESPMode::ThreadSafe> RhiElapsedMs;
-			const bool bMeasureRhiThread = bHardwareRhi && bRecordTiming && IsRunningRHIInSeparateThread();
+			const bool bMeasureRhiThread = bHardwareRhi && OutBatch != nullptr && IsRunningRHIInSeparateThread();
 			if (bHardwareRhi && OutBatch != nullptr)
 			{
 				RtElapsedMs = MakeShared<std::atomic<double>, ESPMode::ThreadSafe>(0.0);
@@ -1270,7 +1270,14 @@ namespace ADO_NS
 						if (bRecordTiming) OutBatch->CollectedGpuMs.Add(static_cast<float>(FMath::Max(0.0, Ms)));
 					}
 				}
-				Ctx.NextStepSeconds = ComputePlayStepSeconds(FinalGtMs, FinalRtMs, OutBatch->LatestGpuMs);
+				float StepGpuMs = OutBatch->LatestGpuMs;
+				if (bHardwareRhi && StepGpuMs <= 0.0f)
+				{
+					// No per-frame GPU timings have arrived. Use the same fallback counter as the reported frame time.
+					const uint32 RawCycles = RHIGetGPUFrameCycles(0);
+					StepGpuMs = (RawCycles > 0) ? FPlatformTime::ToMilliseconds(RawCycles) : 0.0f;
+				}
+				Ctx.NextStepSeconds = ComputePlayStepSeconds(FinalGtMs, FinalRtMs, StepGpuMs, FinalRhiMs);
 				if (!bRecordTiming)
 				{
 					return;
@@ -4787,9 +4794,9 @@ namespace ADO_NS
 		}
 	}
 
-	float ComputePlayStepSeconds(float GameThreadMs, float RenderThreadMs, float GpuMs)
+	float ComputePlayStepSeconds(float GameThreadMs, float RenderThreadMs, float GpuMs, float RhiThreadMs)
 	{
-		return FMath::Clamp(FMath::Max3(GameThreadMs, RenderThreadMs, GpuMs) * 0.001f, 1.0f / 60.0f, 0.1f);
+		return FMath::Clamp(FMath::Max(FMath::Max3(GameThreadMs, RenderThreadMs, GpuMs), RhiThreadMs) * 0.001f, 1.0f / 60.0f, 0.1f);
 	}
 
 	bool IsOffFrustumMeasurementUnsteady(float EquippedMs, float HiddenBeforeMs, float HiddenAfterMs, float LimitMs)

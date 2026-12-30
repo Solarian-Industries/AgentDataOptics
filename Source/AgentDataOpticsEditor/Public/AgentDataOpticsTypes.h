@@ -5849,6 +5849,25 @@ struct AGENTDATAOPTICSEDITOR_API FADOStrideRatchetOpticsReport
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|StrideRatchet")
 	bool bDetectedBifurcatedTrousers = false;
 
+	/** True when the whole running game was stepped, instead of only the body and garment. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|StrideRatchet")
+	bool bSteppedRealPlay = false;
+
+	/** Whole game frames stepped, and how many of them had the garment off screen (games may simulate it more cheaply there). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|StrideRatchet")
+	int32 PlayFrameCount = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|StrideRatchet")
+	int32 PlayOffCameraFrameCount = 0;
+
+	/** Frames in which game code replaced or moved the requested clip (any trips PLAY_MOTION_OVERRIDDEN). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|StrideRatchet")
+	int32 PlayMotionMismatchFrameCount = 0;
+
+	/** Anything that limits how far a real Play result can be trusted (empty when nothing does). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|StrideRatchet")
+	FString PlayNote;
+
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|StrideRatchet")
 	FString BodyTargetName;
 
@@ -5858,7 +5877,7 @@ struct AGENTDATAOPTICSEDITOR_API FADOStrideRatchetOpticsReport
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|StrideRatchet")
 	FString AnimationName;
 
-	/** Primary failure code (STRIDE_RATCHET_INVALID_INPUT, STRIDE_RATCHET_UNREADABLE_GEOMETRY, GARMENT_HEM_FLOOR_SAG_STEP_OVER, GARMENT_STRIDE_HEM_RIDEUP_RATCHET, GARMENT_HEM_GIRTH_TOO_NARROW_FOR_STRIDE, GARMENT_LOWER_LEG_WRAP_COLLAPSE, GARMENT_FOOT_OR_SHIN_HEM_TUNNELING, GARMENT_WALK_WAIST_POUCH_BUCKLE, STRIDE_RATCHET_DISABLED, or NONE). */
+	/** Primary failure code (STRIDE_RATCHET_INVALID_INPUT, STRIDE_RATCHET_UNREADABLE_GEOMETRY, GARMENT_HEM_FLOOR_SAG_STEP_OVER, GARMENT_STRIDE_HEM_RIDEUP_RATCHET, GARMENT_HEM_GIRTH_TOO_NARROW_FOR_STRIDE, GARMENT_LOWER_LEG_WRAP_COLLAPSE, GARMENT_FOOT_OR_SHIN_HEM_TUNNELING, GARMENT_WALK_WAIST_POUCH_BUCKLE, PLAY_STOPPED_EARLY, PLAY_MOTION_OVERRIDDEN, STRIDE_RATCHET_DISABLED, or NONE). */
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|StrideRatchet")
 	FString FailureCode = TEXT("NONE");
 
@@ -6063,6 +6082,25 @@ struct AGENTDATAOPTICSEDITOR_API FADOClothTemporalJitterReport
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothJitter")
 	bool bReadPostDeformerGpuVram = false;
 
+	/** True when the whole running game was stepped, instead of only the body and garment. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothJitter")
+	bool bSteppedRealPlay = false;
+
+	/** Whole game frames stepped, and how many of them had the garment off screen (games may simulate it more cheaply there). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothJitter")
+	int32 PlayFrameCount = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothJitter")
+	int32 PlayOffCameraFrameCount = 0;
+
+	/** Frames in which game code replaced or moved the requested clip (any trips PLAY_MOTION_OVERRIDDEN). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothJitter")
+	int32 PlayMotionMismatchFrameCount = 0;
+
+	/** Anything that limits how far a real Play result can be trusted (empty when nothing does). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothJitter")
+	FString PlayNote;
+
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothJitter")
 	FString BodyTargetName;
 
@@ -6072,7 +6110,7 @@ struct AGENTDATAOPTICSEDITOR_API FADOClothTemporalJitterReport
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothJitter")
 	FString AnimationName;
 
-	/** Primary failure code (JITTER_INVALID_INPUT, JITTER_UNREADABLE_GEOMETRY, CLOTH_GPU_DEFORMER_TEMPORAL_JITTER, CLOTH_CPU_SOLVER_TEMPORAL_JITTER, CLOTH_BODY_TISSUE_DRIVEN_JITTER, CLOTH_UNATTRIBUTED_TEMPORAL_JITTER, CLOTH_CONVERSATION_DISTANCE_BUST_JITTER, CLOTH_SHADING_NORMAL_FLICKER_JITTER, CLOTH_LOW_FREQ_WOBBLE_NORMAL, CLOTH_LOW_FREQ_WOBBLE_TANGENTIAL, CLOTH_JITTER_DISABLED, or NONE). */
+	/** Primary failure code (JITTER_INVALID_INPUT, JITTER_UNREADABLE_GEOMETRY, CLOTH_GPU_DEFORMER_TEMPORAL_JITTER, CLOTH_CPU_SOLVER_TEMPORAL_JITTER, CLOTH_BODY_TISSUE_DRIVEN_JITTER, CLOTH_UNATTRIBUTED_TEMPORAL_JITTER, CLOTH_CONVERSATION_DISTANCE_BUST_JITTER, CLOTH_SHADING_NORMAL_FLICKER_JITTER, CLOTH_LOW_FREQ_WOBBLE_NORMAL, CLOTH_LOW_FREQ_WOBBLE_TANGENTIAL, PLAY_STOPPED_EARLY, PLAY_MOTION_OVERRIDDEN, CLOTH_JITTER_DISABLED, or NONE). */
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ClothJitter")
 	FString FailureCode = TEXT("NONE");
 
@@ -6444,6 +6482,20 @@ struct AGENTDATAOPTICSEDITOR_API FADOExtremePoseCheckpointSample
 	/** Nearest bone to the worst loft patch (a location, not a gate input). */
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
 	FString UpwardLoftNearestBone;
+
+	/** Cloth simulation points inside the body at this checkpoint, before any GPU clean-up: count, percent of free points, and deepest (mm). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
+	int32 RawInsidePointCount = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
+	float RawInsidePct = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
+	float RawInsideDepthMm = 0.0f;
+
+	/** Deepest the drawn garment gets inside the body at this checkpoint, after the clean-up (mm). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
+	float RenderedInsideDepthMm = 0.0f;
 };
 
 USTRUCT(BlueprintType)
@@ -6463,6 +6515,25 @@ struct AGENTDATAOPTICSEDITOR_API FADOExtremePoseOpticsReport
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
 	bool bUsedGpuVramCheckpoints = false;
 
+	/** True when the whole running game was stepped, instead of only the body and garment. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
+	bool bSteppedRealPlay = false;
+
+	/** Whole game frames stepped, and how many of them had the garment off screen (games may simulate it more cheaply there). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
+	int32 PlayFrameCount = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
+	int32 PlayOffCameraFrameCount = 0;
+
+	/** Frames in which game code replaced or moved the requested clip (any trips PLAY_MOTION_OVERRIDDEN). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
+	int32 PlayMotionMismatchFrameCount = 0;
+
+	/** Anything that limits how far a real Play result can be trusted (empty when nothing does). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
+	FString PlayNote;
+
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
 	FString BodyTargetName;
 
@@ -6475,7 +6546,7 @@ struct AGENTDATAOPTICSEDITOR_API FADOExtremePoseOpticsReport
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
 	FString AppliedGarmentStyle = TEXT("tunic");
 
-	/** Primary failure code (EXTREME_POSE_INVALID_INPUT, EXTREME_POSE_UNREADABLE_GEOMETRY, BODICE_GRAVITY_TENTING_FROZEN_BY_ANIMDRIVE, SKIRT_STIFF_BOARD_GRAVITY_DEFY, EXTREME_POSE_REAR_PELVIS_SHELF_OVERHANG, EXTREME_POSE_UPWARD_SURFACE_GRAVITY_LOFT, EXTREME_POSE_SEAT_OR_THIGH_POKE_THROUGH, EXTREME_POSE_UPPER_TORSO_OR_AXILLA_POKE_THROUGH, EXTREME_POSE_PELVIS_COLLIDER_BALLOON, GARMENT_FLOOR_POOL_TUNNELING, EXTREME_POSE_FLOOR_HEM_SELF_INTERSECTION, EXTREME_POSE_FLOATING_HANDS_GAP, EXTREME_POSE_KNEE_OR_SHIN_TUNNELING, GARMENT_STANDUP_HEM_SNAG_EXPLOSION, EXTREME_POSE_DISABLED, or NONE). */
+	/** Primary failure code (EXTREME_POSE_INVALID_INPUT, EXTREME_POSE_UNREADABLE_GEOMETRY, BODICE_GRAVITY_TENTING_FROZEN_BY_ANIMDRIVE, SKIRT_STIFF_BOARD_GRAVITY_DEFY, EXTREME_POSE_REAR_PELVIS_SHELF_OVERHANG, EXTREME_POSE_UPWARD_SURFACE_GRAVITY_LOFT, EXTREME_POSE_SEAT_OR_THIGH_POKE_THROUGH, EXTREME_POSE_UPPER_TORSO_OR_AXILLA_POKE_THROUGH, EXTREME_POSE_PELVIS_COLLIDER_BALLOON, GARMENT_FLOOR_POOL_TUNNELING, EXTREME_POSE_FLOOR_HEM_SELF_INTERSECTION, EXTREME_POSE_FLOATING_HANDS_GAP, EXTREME_POSE_KNEE_OR_SHIN_TUNNELING, GARMENT_STANDUP_HEM_SNAG_EXPLOSION, CLOTH_SOLVER_INSIDE_BODY, PLAY_STOPPED_EARLY, PLAY_MOTION_OVERRIDDEN, EXTREME_POSE_DISABLED, or NONE). */
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
 	FString FailureCode = TEXT("NONE");
 
@@ -6535,6 +6606,35 @@ struct AGENTDATAOPTICSEDITOR_API FADOExtremePoseOpticsReport
 	/** Peak horizontal posterior rear-glute/hip shelf overhang delta above floor pool (mm; > 55 mm catches rigid "phantom second butt" jut on all-fours). */
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
 	float PeakPosteriorPelvisShelfMm = 0.0f;
+
+	/** True when the garment's live cloth simulation points could be read; RawClothDepthNote says why not. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
+	bool bRawClothDepthEvaluated = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
+	FString RawClothDepthNote;
+
+	/** Free cloth simulation points inside the body before any GPU clean-up (percent), held over 2 consecutive checkpoints (> MaxAllowedRawInsidePct trips CLOTH_SOLVER_INSIDE_BODY). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
+	float SustainedRawInsidePct = 0.0f;
+
+	/** Highest single-checkpoint count of those points, and the deepest one (mm under the skin). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
+	int32 PeakRawInsidePointCount = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
+	float PeakRawInsideDepthMm = 0.0f;
+
+	/** Deepest the drawn garment gets inside the body after the clean-up (mm). Near 0 with a high raw depth means the clean-up is hiding it. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
+	float PeakRenderedInsideDepthMm = 0.0f;
+
+	/** Nearest bone and checkpoint index where the raw cloth was deepest (a location, not a gate input; -1 when none). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
+	FString DeepestRawNearestBone;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
+	int32 DeepestRawCheckpoint = -1;
 
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|ExtremePose")
 	float WorstFloorSubmergenceMm = 0.0f;

@@ -218,6 +218,41 @@ bool FAgentDataOpticsWave11OpticsTest::RunTest(const FString& Parameters)
 		TestEqual(TEXT("2f Skin facing down is ignored"),
 			ADO_NS::EvaluateUpwardSurfaceGravityLoft(Under, BuildSheet(16, 24.5, Raise(Dome, 3.5))).SampleCount, 0);
 
+		// A hem hanging past a foot: cloth pinned along its top edge falls 60 degrees, 4 cm clear of skin with the same slope.
+		const FSurface Hem = [](double U, double V) { return FVector(U * 0.5, V, 120.0 - 0.8660254 * (U + 24.5)); };
+		const ADO_NS::FActualGpuMeshReadbackData HemSkin = BuildSheet(25, 24.5, Raise(Hem, -4.0));
+		const ADO_NS::FActualGpuMeshReadbackData HemCloth = BuildSheet(16, 24.5, Hem);
+		const ADO_NS::FActualGpuMeshReadbackData DomeSkin = BuildSheet(25, 25.0, Dome);
+		const ADO_NS::FActualGpuMeshReadbackData DomeCloth = BuildSheet(16, 24.5, Raise(Dome, 3.5));
+		TArray<FVector> HemPins;
+		TArray<FVector> DomePins;
+		for (const FVector& Point : HemCloth.WorldPositions) if (Point.Z > 119.9) HemPins.Add(Point);
+		for (const FVector& Point : DomeCloth.WorldPositions) if (Point.X < -24.4) DomePins.Add(Point);
+		TestTrue(TEXT("2i Setup: both cloths have pins"), HemPins.Num() > 0 && DomePins.Num() > 0);
+		TestTrue(TEXT("2i Without pins the gap under a hem reads as loft"), ADO_NS::EvaluateUpwardSurfaceGravityLoft(HemSkin, HemCloth).WorstPatchLoftMm > 15.0f);
+		TestTrue(TEXT("2i Cloth hanging from its pins is not loft"), ADO_NS::EvaluateUpwardSurfaceGravityLoft(HemSkin, HemCloth, {}, &HemPins).WorstPatchLoftMm < 5.0f);
+		TestTrue(TEXT("2j Cloth held level by its pins is still loft"), ADO_NS::EvaluateUpwardSurfaceGravityLoft(DomeSkin, DomeCloth, {}, &DomePins).WorstPatchLoftMm > 28.0f);
+
+		// Falls 50 cm from its pins, then runs level 3.5 cm above a lap. The lap skin starts 10 cm past the bend.
+		const FSurface Lap = [](double U, double V) { const double S = U + 40.0; return FVector(FMath::Max(0.0, S - 50.0), V, 150.0 - FMath::Min(S, 50.0)); };
+		const FSurface LapTop = [](double U, double V) { return FVector(15.0 + U / 3.0, V, 96.5); };
+		const ADO_NS::FActualGpuMeshReadbackData LapCloth = BuildSheet(40, 40.0, Lap);
+		TArray<FVector> LapPins;
+		for (const FVector& Point : LapCloth.WorldPositions) if (Point.Z > 149.9) LapPins.Add(Point);
+		const ADO_NS::FUpwardSurfaceLoftResult OverLap = ADO_NS::EvaluateUpwardSurfaceGravityLoft(BuildSheet(15, 15.0, LapTop), LapCloth, {}, &LapPins);
+		TestTrue(FString::Printf(TEXT("2k A long fall does not excuse level cloth after it (%.1f)"), OverLap.WorstPatchLoftMm), LapPins.Num() > 0 && OverLap.WorstPatchLoftMm > 28.0f);
+
+		// Hanging cloth that touches the skin, under a second layer 8 cm up. The outer layer must not be measured in its place.
+		ADO_NS::FActualGpuMeshReadbackData TwoLayers = BuildSheet(16, 24.5, Raise(Hem, -3.7));
+		TArray<FVector> InnerPins;
+		for (const FVector& Point : TwoLayers.WorldPositions) if (Point.Z > 116.2) InnerPins.Add(Point);
+		const ADO_NS::FActualGpuMeshReadbackData Outer = BuildSheet(16, 24.5, Raise(Hem, 4.0));
+		const uint32 FirstOuter = static_cast<uint32>(TwoLayers.WorldPositions.Num());
+		TwoLayers.WorldPositions.Append(Outer.WorldPositions);
+		for (const uint32 Index : Outer.Indices) TwoLayers.Indices.Add(FirstOuter + Index);
+		TestTrue(TEXT("2l An outer layer is not measured in place of the hanging one"),
+			InnerPins.Num() > 0 && ADO_NS::EvaluateUpwardSurfaceGravityLoft(HemSkin, TwoLayers, {}, &InnerPins).WorstPatchLoftMm < 5.0f);
+
 		const FString LoftCode(TEXT("EXTREME_POSE_UPWARD_SURFACE_GRAVITY_LOFT"));
 		ADO_NS::FExtremePoseOpticsConfig Cfg;
 		TArray<ADO_NS::FExtremePoseCheckpointSample> Cps;

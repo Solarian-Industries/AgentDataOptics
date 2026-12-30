@@ -6,6 +6,7 @@
 
 #include "CoreMinimal.h"
 #include "ADO/ADO_Config.h"
+#include "ADO/ADO_OpticsShared.h"
 #include "ADO/ADO_Types.h"
 
 #ifndef ADO_WITH_STRIDE_RATCHET_OPTICS
@@ -36,6 +37,15 @@ namespace ADO_NS
 
 		/** Physics sub-stepping frequency in Hz across the entire continuous walk (default 120.0 Hz; ignored in favor of TargetPieFps when bEnablePieHitchStressProfile is true). */
 		float SubstepHz = 120.0f;
+
+		/**
+		 * When the body and garment are in a running Play world, step the whole game instead of only those two components
+		 * (default true). Then the garment runs with the game's own tick order, cloth settings, colliders and floor.
+		 */
+		bool bStepRealPlay = true;
+
+		/** Fixed frame rate (Hz) used while stepping real Play, in place of SubstepHz (default 60.0; TargetPieFps applies instead when bEnablePieHitchStressProfile is true). */
+		float PlayFps = 60.0f;
 
 		/** When true, simulates realistic variable-dt PIE frame stepping at TargetPieFps with periodic hitch spikes (1.85x dt) AND preserves UE 5.9's default p.ChaosCloth.UseTimeStepSmoothing=1 so low-FPS leg catching reproduces headless (default false). */
 		bool bEnablePieHitchStressProfile = false;
@@ -128,7 +138,9 @@ namespace ADO_NS
 		 * GARMENT_LOWER_LEG_WRAP_COLLAPSE,
 		 * GARMENT_FOOT_OR_SHIN_HEM_TUNNELING,
 		 * GARMENT_HEM_GIRTH_TOO_NARROW_FOR_STRIDE,
-		 * GARMENT_WALK_WAIST_POUCH_BUCKLE.
+		 * GARMENT_WALK_WAIST_POUCH_BUCKLE,
+		 * PLAY_STOPPED_EARLY,
+		 * PLAY_MOTION_OVERRIDDEN.
 		 */
 		FString FailureCode = TEXT("NONE");
 		TArray<FString> FailureCodes;
@@ -170,6 +182,9 @@ namespace ADO_NS
 
 		/** Peak count of lower-leg / dorsal-instep body skin vertices spearing outside the enclosing skirt bell above hem height. */
 		int32 PeakLowerLegTunnelingVertexCount = 0;
+
+		/** How real Play was stepped, if it was. */
+		FPlayStepStats Play;
 
 		TArray<FStrideRatchetCheckpointSample> Checkpoints;
 		TArray<FOpticsVertexOffender> TopOffenders;

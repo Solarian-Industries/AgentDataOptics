@@ -1134,6 +1134,7 @@ namespace ADO_NS
 				Root->SetBoolField(TEXT("stepped_live_cloth_simulation"), Report.bSteppedLiveClothSimulation);
 				Root->SetBoolField(TEXT("used_gpu_vram_checkpoints"), Report.bUsedGpuVramCheckpoints);
 				Root->SetBoolField(TEXT("used_pie_hitch_profile"), Report.bUsedPieHitchProfile);
+				AddPlayStepStatsToJson(*Root, Report.Play);
 				Root->SetBoolField(TEXT("detected_bifurcated_trousers"), Report.bDetectedBifurcatedTrousers);
 				Root->SetStringField(TEXT("body_target"), Report.BodyTargetName);
 				Root->SetStringField(TEXT("garment_target"), Report.GarmentTargetName);
@@ -1383,10 +1384,14 @@ namespace ADO_NS
 		const float SafeRateScale = GetSafeAnimRateScale(LocomotionAnimation);
 		const float EffectiveCycleWallSec = ClipLen / SafeRateScale;
 		const bool bPieHitchMode = Config.bEnablePieHitchStressProfile;
+		// In a running Play world, step the whole game and leave its own settings for the garment alone.
+		FScopedPlayStepper PlayStepper;
+		const bool bPlay = Config.bStepRealPlay && IsValid(BodySkel) && IsValid(GarmentSkinned) &&
+			PlayStepper.Begin(GarmentSkinned->GetWorld(), BodySkel, GarmentSkinned);
 		Report.bUsedPieHitchProfile = bPieHitchMode;
 		const float SafeHz = bPieHitchMode
 			? FMath::Clamp(Config.TargetPieFps, 15.0f, 120.0f)
-			: FMath::Clamp(Config.SubstepHz, 20.0f, 240.0f);
+			: (bPlay ? FMath::Clamp(Config.PlayFps, 15.0f, 240.0f) : FMath::Clamp(Config.SubstepHz, 20.0f, 240.0f));
 		const float SubDt = 1.0f / SafeHz;
 		const float RequestedWalkDur = (Config.TotalWalkDurationSec <= 0.0f)
 			? FMath::Clamp(EffectiveCycleWallSec * 3.0f, 4.80f, 16.0f)
@@ -2087,7 +2092,7 @@ namespace ADO_NS
 			const FSavedAnimComp SavedGarmentAnim = bScrubGarmentDirectly ? CaptureAnimState(GarmentSkel) : FSavedAnimComp();
 
 			FSkeletalAuditGuardOptions ExtDriverGuardOpts;
-			ExtDriverGuardOpts.bEnableEditorAnimation = true;
+			ExtDriverGuardOpts.bEnableEditorAnimation = !bPlay;
 			ExtDriverGuardOpts.bEnableEditorCloth = false;
 			ExtDriverGuardOpts.bForceEnableAnimation = true;
 			FScopedSkeletalAuditGuard ExtDriverGuard;
@@ -2130,7 +2135,7 @@ namespace ADO_NS
 				St.bSuppress = (C->bSuppressNotifyEventDispatch != 0);
 				C->SetForcedLOD(TargetActiveLod + 1);
 				C->UpdateLODStatus();
-				if (!C->bDisableClothSimulation && C->GetSkeletalMeshAsset() && C->GetSkeletalMeshAsset()->GetMeshClothingAssets().Num() > 0)
+				if (!bPlay && !C->bDisableClothSimulation && C->GetSkeletalMeshAsset() && C->GetSkeletalMeshAsset()->GetMeshClothingAssets().Num() > 0)
 				{
 					C->bSuppressNotifyEventDispatch = true;
 					C->bWaitForParallelClothTask = false;
@@ -2148,9 +2153,10 @@ namespace ADO_NS
 			};
 			PrepClothComp(BodySkel, RawBodySurf.ActiveLOD);
 			if (bGarmentIsSeparateSkel) PrepClothComp(GarmentSkel, RawGarmentSurf.ActiveLOD);
+			if (bPlay) PlayStepper.SetExpectedMotion(AnimDriver, LocomotionAnimation);
 
 			UPhysicsAsset* TempAddedGarmentPA = nullptr;
-			if (bGarmentIsSeparateSkel && GarmentSkel->IsRegistered() &&
+			if (!bPlay && bGarmentIsSeparateSkel && GarmentSkel->IsRegistered() &&
 				GarmentSkel->GetClothCollisionSources().Num() == 0 && IsValid(BodySkel->GetPhysicsAsset()))
 			{
 				TempAddedGarmentPA = BodySkel->GetPhysicsAsset();
@@ -2161,11 +2167,11 @@ namespace ADO_NS
 			FScopedIntCVarOverrides ScopedClothSync(/*bInFlushBeforeAndAfter=*/false);
 			// In PIE hitch stress mode, preserve UE 5.9's default p.ChaosCloth.UseTimeStepSmoothing=1 so
 			// variable-dt lag & leg-catching reproduces identically to live PIE!
-			if (!bPieHitchMode)
+			if (!bPieHitchMode && !bPlay)
 			{
 				ScopedClothSync.OverrideInt(TEXT("p.ChaosCloth.UseTimeStepSmoothing"), 0);
 			}
-			ScopedClothSync.OverrideInt(TEXT("p.ClothPhysics.WaitForParallelClothTask"), 0);
+			if (!bPlay) ScopedClothSync.OverrideInt(TEXT("p.ClothPhysics.WaitForParallelClothTask"), 0);
 
 			TWeakObjectPtr<USkeletalMeshComponent> WeakAnimDriver(AnimDriver);
 			TWeakObjectPtr<USkeletalMeshComponent> WeakBody(BodySkel);
@@ -2173,8 +2179,9 @@ namespace ADO_NS
 			TWeakObjectPtr<USkinnedMeshComponent> WeakGarmentSkinned(GarmentSkinned);
 			TWeakObjectPtr<UPhysicsAsset> WeakTempPA(TempAddedGarmentPA);
 			TWeakObjectPtr<UWorld> WeakWorld(LiveWorld);
-			FScopedChaosClothSimInEditorGuard ChaosClothGarmentGuard(bGarmentIsChaosClothComp ? GarmentSkinned : nullptr);
-			FScopedCompanionFaceSync CompanionFaceSync(BodySkel, AnimDriver, &IntermediateAnimComps, GarmentSkinned);
+			FScopedChaosClothSimInEditorGuard ChaosClothGarmentGuard(bGarmentIsChaosClothComp && !bPlay ? GarmentSkinned : nullptr);
+			FScopedCompanionFaceSync CompanionFaceSync;
+			if (!bPlay) CompanionFaceSync.Attach(BodySkel, AnimDriver, &IntermediateAnimComps, GarmentSkinned);
 
 			ON_SCOPE_EXIT
 			{
@@ -2263,14 +2270,18 @@ namespace ADO_NS
 						SetSkelUpdateClothInEditor(C, S.bClothInEditor);
 						C->VisibilityBasedAnimTickOption = S.VisTick;
 						C->bWaitForParallelClothTask = S.bWaitParallel;
-						if (Config.bRestoreStateOnExit)
+						if (Config.bRestoreStateOnExit && !bPlay)
 						{
 							C->RecreateClothingActors();
 							C->UpdateClothTransform();
 						}
 					}
 				}
-				if (Config.bRestoreStateOnExit && bGarmentIsChaosClothComp)
+				if (Config.bRestoreStateOnExit && bPlay)
+				{
+					PlayStepper.ResetCloth();
+				}
+				else if (Config.bRestoreStateOnExit && bGarmentIsChaosClothComp)
 				{
 					if (USkinnedMeshComponent* GChaos = WeakGarmentSkinned.Get(); IsValid(GChaos))
 					{
@@ -2281,7 +2292,7 @@ namespace ADO_NS
 				{
 					CompanionFaceSync.SyncPoseFromBody(/*bMarkRenderDirty=*/true);
 				}
-				if (bHasExternalDriver)
+				if (bHasExternalDriver || bPlay)
 				{
 					if (USkeletalMeshComponent* B = WeakBody.Get(); IsValid(B))
 					{
@@ -2329,9 +2340,28 @@ namespace ADO_NS
 				SetSkelUpdateAnimationInEditor(BodySkel, true);
 			}
 			if (bScrubGarmentDirectly) InitSingleNodeScrub(GarmentSkel);
+			if (bPlay)
+			{
+				// Off-screen bodies may skip posing, and the motion must be the same in every run.
+				for (USkeletalMeshComponent* C : { AnimDriver, BodySkel })
+				{
+					if (!IsValid(C)) continue;
+					C->VisibilityBasedAnimTickOption = EVisibilityBasedAnimTickOption::AlwaysTickPoseAndRefreshBones;
+					C->bEnableUpdateRateOptimizations = false;
+				}
+			}
 
 			auto StepOneSubstep = [&](float AnimClipTimeSec, float StepDeltaSec)
 			{
+				if (bPlay)
+				{
+					if (USkeletalMeshComponent* D = WeakAnimDriver.Get(); IsValid(D)) D->SetPosition(AnimClipTimeSec, false);
+					if (USkeletalMeshComponent* G = WeakGarmentSkel.Get(); bScrubGarmentDirectly && IsValid(G)) G->SetPosition(AnimClipTimeSec, false);
+					if (!PlayStepper.StepFrame(StepDeltaSec)) return;
+					++Report.TotalSimulatedSubsteps;
+					if (PlayStepper.IsGarmentSimulating()) Report.bSteppedLiveClothSimulation = true;
+					return;
+				}
 				if (bHasExternalDriver)
 				{
 					if (USkeletalMeshComponent* D = WeakAnimDriver.Get(); IsValid(D) && D->IsRegistered())
@@ -2584,6 +2614,7 @@ namespace ADO_NS
 			};
 
 			// 1. Initial gravity warmup at t = 0 + equilibrium convergence check so baseline is never snapped mid-drop!
+			if (bPlay) PlayStepper.ResetCloth();
 			const int32 WarmupSteps = FMath::Max(1, FMath::RoundToInt32(SafeWarmupDur * SafeHz));
 			for (int32 w = 0; w < WarmupSteps; ++w)
 			{
@@ -2594,7 +2625,7 @@ namespace ADO_NS
 				double PrevHemZ = MeasureQuickCurrentHemZCm();
 				float ExtraWarmSec = 0.0f;
 				const int32 BurstSteps = FMath::Max(1, FMath::RoundToInt32(0.15f * SafeHz));
-				while (ExtraWarmSec < 1.50f)
+				while (ExtraWarmSec < 1.50f && (!bPlay || PlayStepper.IsActive()))
 				{
 					for (int32 w = 0; w < BurstSteps; ++w) StepOneSubstep(0.0f, SubDt);
 					ExtraWarmSec += static_cast<float>(BurstSteps) * SubDt;
@@ -2614,7 +2645,7 @@ namespace ADO_NS
 			int32 NextCheckpoint = 1;
 			int32 WalkFrameIdx = 0;
 			const int32 MaxSafetySteps = FMath::Max(NumCheckpoints * 2, FMath::CeilToInt32(SafeWalkDur * SafeHz * 1.5f) + 8);
-			while (AccumulatedWalkT < SafeWalkDur - 1.0e-4f && WalkFrameIdx < MaxSafetySteps)
+			while (AccumulatedWalkT < SafeWalkDur - 1.0e-4f && WalkFrameIdx < MaxSafetySteps && (!bPlay || PlayStepper.IsActive()))
 			{
 				++WalkFrameIdx;
 				float ThisDt = SubDt;
@@ -2682,6 +2713,13 @@ namespace ADO_NS
 		Report.EvaluatedCheckpointCount = Report.Checkpoints.Num();
 		if (Report.EvaluatedCheckpointCount < 2)
 		{
+			Report.Play = PlayStepper.GetStats();
+			if (ApplyPlayStepVerdict(Report.Play, Report.bPassed, Report.FailureCode, Report.FailureCodes))
+			{
+				Report.FailureCodes.AddUnique(TEXT("STRIDE_RATCHET_UNREADABLE_GEOMETRY"));
+				const FString PlayCode = Report.FailureCode;
+				return FailWith(*PlayCode, TEXT("The requested motion did not play through, and fewer than 2 checkpoints were recorded."));
+			}
 			return FailWith(TEXT("STRIDE_RATCHET_UNREADABLE_GEOMETRY"), TEXT("Failed to record >= 2 valid walk checkpoints."));
 		}
 
@@ -2791,6 +2829,8 @@ namespace ADO_NS
 
 		Report.bPassed = (Report.FailureCodes.Num() == 0);
 		Report.FailureCode = Report.bPassed ? TEXT("NONE") : Report.FailureCodes[0];
+		Report.Play = PlayStepper.GetStats();
+		ApplyPlayStepVerdict(Report.Play, Report.bPassed, Report.FailureCode, Report.FailureCodes);
 
 		if (!Config.OptionalDiagnosticStripPngPath.IsEmpty() && bCapturedSnap[2])
 		{
@@ -2850,7 +2890,7 @@ namespace ADO_NS
 		}
 
 		Report.SummaryLog = FString::Printf(
-			TEXT("[AgentDataOptics — StrideRatchet] %s (%s) Body=%s Garment=%s Anim=%s Checkpoints=%d Substeps=%d LiveCloth=%d GpuVram=%d PieHitch=%d FloorZ=%.1fcm BaseHem=%.1fcm(W=%.1fcm,Girth=%.1fcm,GirthRatio=%.2f) NetRise=%.1fmm(Ant=%.1fmm) Slope=%.1fmm/s FloorSag=%.1fmm LateBellRet=%.2f ShinWrap=%.2f TunnelVerts=%d WaistPouch=%.1fmm"),
+			TEXT("[AgentDataOptics — StrideRatchet] %s (%s) Body=%s Garment=%s Anim=%s Checkpoints=%d Substeps=%d LiveCloth=%d GpuVram=%d PieHitch=%d RealPlay=%d FloorZ=%.1fcm BaseHem=%.1fcm(W=%.1fcm,Girth=%.1fcm,GirthRatio=%.2f) NetRise=%.1fmm(Ant=%.1fmm) Slope=%.1fmm/s FloorSag=%.1fmm LateBellRet=%.2f ShinWrap=%.2f TunnelVerts=%d WaistPouch=%.1fmm"),
 			Report.bPassed ? TEXT("PASS") : TEXT("FAIL"),
 			*Report.FailureCode,
 			*Report.BodyTargetName,
@@ -2861,6 +2901,7 @@ namespace ADO_NS
 			Report.bSteppedLiveClothSimulation ? 1 : 0,
 			Report.bUsedGpuVramCheckpoints ? 1 : 0,
 			Report.bUsedPieHitchProfile ? 1 : 0,
+			Report.Play.bSteppedRealPlay ? 1 : 0,
 			Report.DetectedFloorZCm,
 			Report.BaselineHemMeanAboveFloorCm,
 			Report.BaselineHemLateralWidthCm,

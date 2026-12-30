@@ -56,7 +56,7 @@ When you vendor Layer A into your own plugin under a private namespace (e.g. `AD
 | `cloth_morph_transient` | `ADO_ClothMorphTransientOptics.h/.cpp` | `AnimationCore`, `ClothingSystemRuntimeCommon` *(core UE Engine modules — zero UE plugin required)* |
 | `stride_ratchet_optics` | `ADO_StrideRatchetOptics.h/.cpp` | `AnimationCore`, `ClothingSystemRuntimeCommon` *(core UE Engine modules — zero UE plugin required)* |
 | `cloth_temporal_jitter` | `ADO_ClothTemporalJitterOptics.h/.cpp` | `AnimationCore`, `ClothingSystemRuntimeCommon` *(core UE Engine modules — zero UE plugin required)* |
-| `extreme_pose_optics` | `ADO_ExtremePoseOptics.h/.cpp` | `AnimationCore`, `ClothingSystemRuntimeCommon` *(core UE Engine modules — zero UE plugin required)* |
+| `extreme_pose_optics` | `ADO_ExtremePoseOptics.h/.cpp` | `AnimationCore`, `ClothingSystemRuntimeCommon`, `ClothingSystemRuntimeInterface`, `GeometryCore` *(core UE Engine modules — zero UE plugin required)* |
 
 ---
 

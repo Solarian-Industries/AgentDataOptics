@@ -13,10 +13,13 @@
 #include "ADO/ADO_Types.h"
 
 class AActor;
+class ACameraActor;
 class UActorComponent;
+class FJsonObject;
 class UAnimSequenceBase;
 class UPrimitiveComponent;
 class USkeletalMeshComponent;
+class UWorld;
 
 namespace ADO_NS
 {
@@ -331,6 +334,82 @@ namespace ADO_NS
 		FScopedSkeletalAuditGuard FaceGuard;
 		bool bShouldSync = false;
 	};
+
+	/** What happened while a lens stepped a real Play world. All zero when it did not. */
+	struct FPlayStepStats
+	{
+		/** True when the whole running game was stepped, instead of only the body and garment. */
+		bool bSteppedRealPlay = false;
+		/** Whole game frames stepped. */
+		int32 FrameCount = 0;
+		/** Frames in which the garment was not on screen. Games may simulate off-screen cloth more cheaply. Hardware ray tracing can hide such frames from this count. */
+		int32 OffCameraFrameCount = 0;
+		/** Frames in which game code replaced or moved the requested clip, so the motion was not the requested one. */
+		int32 MotionMismatchFrameCount = 0;
+		/** True when Play stopped or paused before the lens had seen the whole motion. */
+		bool bStoppedEarly = false;
+		/** Anything that limits how far the result can be trusted (empty when nothing does). */
+		FString Note;
+	};
+
+	/**
+	 * Steps a running Play (PIE or game) world by whole frames of a fixed length, for lenses that need the garment as the
+	 * game really runs it: its own tick order, cloth settings, colliders and floor. The lens sets the clip position for
+	 * every frame, so each run sees the same motion. The player's view is moved to face the body and put back at the end.
+	 */
+	class ADO_API FScopedPlayStepper
+	{
+	public:
+		FScopedPlayStepper() = default;
+		~FScopedPlayStepper();
+
+		FScopedPlayStepper(const FScopedPlayStepper&) = delete;
+		FScopedPlayStepper& operator=(const FScopedPlayStepper&) = delete;
+
+		/** True for a game world that has begun play and is neither paused nor in the middle of a tick. */
+		static bool CanStep(const UWorld* World);
+
+		/** @return false, leaving everything untouched, when World cannot be stepped. */
+		bool Begin(UWorld* World, USkinnedMeshComponent* Body, USkinnedMeshComponent* Garment);
+
+		/** The component and clip checked against game code taking the animation over. Both may be null (live pose). */
+		void SetExpectedMotion(USkeletalMeshComponent* AnimDriver, const UAnimSequenceBase* Clip);
+
+		bool IsActive() const { return bActive; }
+
+		/** Runs one game frame. @return false once the world can no longer be stepped. */
+		bool StepFrame(float DeltaSec);
+
+		/** True when the garment's own cloth simulation is enabled and running, for skeletal mesh and Chaos cloth components alike. */
+		bool IsGarmentSimulating() const;
+
+		/** Makes the garment start from the current pose with no leftover motion on the next frame, without rebuilding its cloth. */
+		void ResetCloth();
+
+		const FPlayStepStats& GetStats() const { return Stats; }
+
+	private:
+		void AimCamera();
+
+		TWeakObjectPtr<UWorld> WeakWorld;
+		TWeakObjectPtr<USkinnedMeshComponent> WeakBody;
+		TWeakObjectPtr<USkinnedMeshComponent> WeakGarment;
+		TWeakObjectPtr<USkeletalMeshComponent> WeakDriver;
+		TWeakObjectPtr<const UAnimSequenceBase> WeakClip;
+		TWeakObjectPtr<ACameraActor> WeakCamera;
+		TWeakObjectPtr<AActor> WeakPrevViewTarget;
+		FVector CameraDir = FVector::ForwardVector;
+		FPlayStepStats Stats;
+		bool bActive = false;
+	};
+
+	ADO_API void AddPlayStepStatsToJson(FJsonObject& Json, const FPlayStepStats& Stats);
+
+	/**
+	 * Fails a report whose motion was not the requested one: PLAY_STOPPED_EARLY when Play ended or paused partway,
+	 * PLAY_MOTION_OVERRIDDEN when game code took over the animation. @return true if it did.
+	 */
+	ADO_API bool ApplyPlayStepVerdict(const FPlayStepStats& Stats, bool& bInOutPassed, FString& InOutFailureCode, TArray<FString>& InOutFailureCodes);
 
 	// -------------------------------------------------------------------------
 	// 2. Translucent / Sheer / Glass Depth-Proxy AOV Helpers

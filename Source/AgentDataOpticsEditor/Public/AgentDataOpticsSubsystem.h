@@ -1316,10 +1316,13 @@ public:
 	 * gravity floor-sag below sole level into the swinging foot's step-over path, lower-leg 12-sector azimuthal skirt wrapping
 	 * & A-line bell-width collapse, and uncovered shin / dorsal-instep tunneling outside the skirt hem loop. Emits a pure-C++
 	 * 4-panel Early Stride / Mid Walk / Late Walk / Ratchet Trajectory strip PNG (Live GPU & -NullRHI).
+	 * In a running Play world it steps the whole game at PlayFps on the same clip every run, with the game's own cloth
+	 * settings, and turns the player's view to the body meanwhile (set bStepRealPlay=false to step only the two components).
 	 * Units: mm (irreversible net hem rise, floor submergence), mm/sec (hem elevation drift slope), cm (floor elevation, hem height & lateral width), ratio 0..1 (bell width retention, 12-sector shin wrap fraction), sec (warmup & walk duration), Hz (substeps).
 	 * Failure codes: STRIDE_RATCHET_INVALID_INPUT, STRIDE_RATCHET_UNREADABLE_GEOMETRY, GARMENT_HEM_FLOOR_SAG_STEP_OVER,
 	 * GARMENT_STRIDE_HEM_RIDEUP_RATCHET, GARMENT_LOWER_LEG_WRAP_COLLAPSE, GARMENT_FOOT_OR_SHIN_HEM_TUNNELING,
-	 * GARMENT_HEM_GIRTH_TOO_NARROW_FOR_STRIDE, GARMENT_WALK_WAIST_POUCH_BUCKLE, STRIDE_RATCHET_DISABLED, or NONE.
+	 * GARMENT_HEM_GIRTH_TOO_NARROW_FOR_STRIDE, GARMENT_WALK_WAIST_POUCH_BUCKLE, PLAY_STOPPED_EARLY, PLAY_MOTION_OVERRIDDEN,
+	 * STRIDE_RATCHET_DISABLED, or NONE.
 	 */
 	UFUNCTION(BlueprintCallable, Category = "AgentDataOptics|StrideRatchet", meta = (AICallable, AIAccessMode = "Read"))
 	FADOStrideRatchetOpticsReport RunMultiStrideGarmentRatchetOptics(
@@ -1344,7 +1347,9 @@ public:
 		bool bUseGpuVramReadback = true,
 		float MaxAllowedAnteriorHemRiseMm = 55.0f,
 		float MinAllowedHemGirthToStrideRatio = 0.85f,
-		float MaxAllowedWalkWaistPouchMm = 16.0f);
+		float MaxAllowedWalkWaistPouchMm = 16.0f,
+		bool bStepRealPlay = true,
+		float PlayFps = 60.0f);
 
 	/**
 	 * Single-call GPU-deformer ablation diff comparing pre-deformer CPU Chaos Cloth / skinned garment positions against
@@ -1380,11 +1385,14 @@ public:
 	 * (BodyDriven / CLOTH_BODY_TISSUE_DRIVEN_JITTER) vs CPU Chaos Cloth solver vs GPU UMeshDeformer snapping.
 	 * Then captures LowFreqWindowSec more and measures slow (~0.5-4 Hz) cloth wobble against the skin under it over the
 	 * whole garment, with body motion subtracted; gated only while the body is near-idle.
+	 * In a running Play world it steps the whole game at TargetFps, on the same clip every run when one is given, and turns
+	 * the player's view to the body meanwhile (set bStepRealPlay=false to step only the two components).
 	 * Units: mm (RMS/P95/peak jitter, GPU added jitter), px (conversation shimmer), deg (normal flicker), ratio 0..1 (chatter), Hz (TargetFps), sec (warmup).
 	 * Failure codes: JITTER_INVALID_INPUT, JITTER_UNREADABLE_GEOMETRY, CLOTH_GPU_DEFORMER_TEMPORAL_JITTER,
 	 * CLOTH_CPU_SOLVER_TEMPORAL_JITTER, CLOTH_BODY_TISSUE_DRIVEN_JITTER, CLOTH_UNATTRIBUTED_TEMPORAL_JITTER,
 	 * CLOTH_CONVERSATION_DISTANCE_BUST_JITTER, CLOTH_SHADING_NORMAL_FLICKER_JITTER,
-	 * CLOTH_LOW_FREQ_WOBBLE_NORMAL, CLOTH_LOW_FREQ_WOBBLE_TANGENTIAL, CLOTH_JITTER_DISABLED, or NONE.
+	 * CLOTH_LOW_FREQ_WOBBLE_NORMAL, CLOTH_LOW_FREQ_WOBBLE_TANGENTIAL, PLAY_STOPPED_EARLY, PLAY_MOTION_OVERRIDDEN,
+	 * CLOTH_JITTER_DISABLED, or NONE.
 	 */
 	UFUNCTION(BlueprintCallable, Category = "AgentDataOptics|ClothJitter", meta = (AICallable, AIAccessMode = "Read"))
 	FADOClothTemporalJitterReport RunClothTemporalJitterOptics(
@@ -1416,7 +1424,8 @@ public:
 		bool bEnableLowFreqWobble = true,
 		float LowFreqWindowSec = 2.0f,
 		float MaxAllowedLowFreqNormalWobbleMm = 2.0f,
-		float MaxAllowedLowFreqTangentialWobbleMm = 3.0f);
+		float MaxAllowedLowFreqTangentialWobbleMm = 3.0f,
+		bool bStepRealPlay = true);
 
 	/**
 	 * Continuously steps a character + garment across an extreme-pose animation trajectory (starting from a clean t = 0
@@ -1430,6 +1439,10 @@ public:
 	 * (EXTREME_POSE_FLOOR_HEM_SELF_INTERSECTION), quadruped floating palms / thumb kickstands
 	 * (EXTREME_POSE_FLOATING_HANDS_GAP), and stand-up snags. In every pose it also measures cloth floating above any skin
 	 * that faces up, wherever that is on the body (EXTREME_POSE_UPWARD_SURFACE_GRAVITY_LOFT), minus hollows cloth can bridge.
+	 * It also reports how deep the raw cloth simulation sits inside the body before any GPU clean-up pass hides it
+	 * (CLOTH_SOLVER_INSIDE_BODY), next to the same figure for the drawn garment.
+	 * In a running Play world it steps the whole game at PlayFps on the same clip every run, with the game's own cloth
+	 * settings, and turns the player's view to the body meanwhile (set bStepRealPlay=false to step only the two components).
 	 * Units: deg (torso pitch, hip/knee flexion, rear hem drop), mm (gravity tent drop, rear shelf, balloon, floor submergence, hand gap, thumb drop, snap, residual rise), cm (floor Z, pool spread), Hz (substeps), sec (settle).
 	 * Failure codes: EXTREME_POSE_INVALID_INPUT, EXTREME_POSE_UNREADABLE_GEOMETRY,
 	 * BODICE_GRAVITY_TENTING_FROZEN_BY_ANIMDRIVE, SKIRT_STIFF_BOARD_GRAVITY_DEFY,
@@ -1437,7 +1450,8 @@ public:
 	 * EXTREME_POSE_UPPER_TORSO_OR_AXILLA_POKE_THROUGH, EXTREME_POSE_PELVIS_COLLIDER_BALLOON,
 	 * GARMENT_FLOOR_POOL_TUNNELING, EXTREME_POSE_FLOOR_HEM_SELF_INTERSECTION,
 	 * EXTREME_POSE_FLOATING_HANDS_GAP, EXTREME_POSE_KNEE_OR_SHIN_TUNNELING,
-	 * GARMENT_STANDUP_HEM_SNAG_EXPLOSION, EXTREME_POSE_DISABLED, or NONE.
+	 * GARMENT_STANDUP_HEM_SNAG_EXPLOSION, CLOTH_SOLVER_INSIDE_BODY, PLAY_STOPPED_EARLY, PLAY_MOTION_OVERRIDDEN,
+	 * EXTREME_POSE_DISABLED, or NONE.
 	 */
 	UFUNCTION(BlueprintCallable, Category = "AgentDataOptics|ExtremePose", meta = (AICallable, AIAccessMode = "Read"))
 	FADOExtremePoseOpticsReport RunExtremePoseClothAndFloorOptics(
@@ -1465,7 +1479,10 @@ public:
 		float MaxAllowedQuadrupedHandFloorGapMm = 20.0f,
 		float MaxAllowedQuadrupedThumbBelowPalmMm = 12.0f,
 		int32 MaxAllowedFloorHemSelfIntersectionCount = 6,
-		float MaxAllowedUpwardSurfaceLoftMm = 20.0f);
+		float MaxAllowedUpwardSurfaceLoftMm = 20.0f,
+		bool bStepRealPlay = true,
+		float PlayFps = 60.0f,
+		float MaxAllowedRawInsidePct = 1.0f);
 
 	/**
 	 * Continuously steps a loose low-cut top (scoop neck / deep V / oversized tee) + live SBP character across
