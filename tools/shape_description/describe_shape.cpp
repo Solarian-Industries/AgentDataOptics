@@ -4,7 +4,7 @@
 //   cl /std:c++17 /O2 /EHsc /I Source\AgentDataOpticsCore\Public tools\shape_description\describe_shape.cpp
 // File: "vertices N", N lines "x y z [skip]" (reference, cm; X = left, Y = forward, Z = up; skip = 1 leaves a vertex out),
 //   "triangles M", M lines "a b c", "markers K i j ...", then for each size "tier NAME" and N lines "x y z".
-// Usage: describe_shape <file> [--notes | --numbers | --outlines] [marker relief radius in cm]
+// Usage: describe_shape <file> [--notes | --numbers | --outlines | --lines] [marker relief radius in cm]
 #define ADO_NS AdoShapeCli
 #include "ADO/ADO_ShapeDescriptionMath.h"
 #include <cstring>
@@ -39,6 +39,13 @@ int main(int Argc, char** Argv)
 			for (double V : {G.MoveCm, G.SinkCm, G.VolumeMl, G.OuterShare, G.UpperShare, G.DepthCm, G.InnerCm, G.OuterCm, G.UpperCm, G.LowerCm, G.FacingOutDeg, G.MarkerOutDeg, G.TopOutCm, G.TopUpCm, G.MassOutCm, G.MassUpCm, G.FarOutCm, G.FarUpCm, G.FoldDeg, G.FoldDownCm, G.EdgeSlopeDeg, G.EdgeStepMm, G.LedgeDeg, G.LedgeShare, Sc, ScAt, Rm, Rn, Ra, Ho, De}) std::printf(",%.2f", V);
 			std::printf("\n");
 		}
+		return 0;
+	}
+	if (Argc > 2 && !std::strcmp(Argv[2], "--lines"))
+	{
+		std::printf("tier,side,kind,length,share,off,from_out,from_up,to_out,to_up,bend,wide\n");
+		for (const FTierResult& T : R.Tiers) for (const FRegion& G : T.Regions) for (const FLine& L : G.Lines)
+			std::printf("%s,%s,%s,%.1f,%.2f,%.2f,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f\n", T.Name.c_str(), G.Side.c_str(), L.Kind, L.LengthCm, L.Share, L.OffCm, L.FromOutCm, L.FromUpCm, L.ToOutCm, L.ToUpCm, L.BendDegPerCm, L.WideCm);
 		return 0;
 	}
 	if (Argc > 2 && !std::strcmp(Argv[2], "--outlines"))
