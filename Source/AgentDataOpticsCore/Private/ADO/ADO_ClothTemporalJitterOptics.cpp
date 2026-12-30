@@ -2060,11 +2060,7 @@ namespace ADO_NS
 				if (USkeletalMeshComponent* D = WeakAnimDriver.Get(); bHasAnim && IsValid(D)) D->SetPosition(AnimT, false);
 				if (USkeletalMeshComponent* G = WeakGarmSkel.Get(); bScrubGarmentDirect && IsValid(G)) G->SetPosition(AnimT, false);
 				if (!PlayStepper.StepFrame(StepDt)) return;
-				const USkeletalMeshComponent* G = WeakGarmSkel.Get();
-				if (!G || (!G->bDisableClothSimulation && !G->IsClothingSimulationSuspended() && G->GetClothingSimulationInteractor() != nullptr))
-				{
-					Report.bSteppedLiveClothSimulation = true;
-				}
+				if (PlayStepper.IsGarmentSimulating()) Report.bSteppedLiveClothSimulation = true;
 				return;
 			}
 			if (bHasExternalDriver)
@@ -2571,6 +2567,12 @@ namespace ADO_NS
 		if (RenderedFrames.Num() < 3)
 		{
 			Report.Play = PlayStepper.GetStats();
+			if (ApplyPlayStepVerdict(Report.Play, Report.bPassed, Report.FailureCode, Report.FailureCodes))
+			{
+				Report.FailureCodes.AddUnique(TEXT("JITTER_UNREADABLE_GEOMETRY"));
+				const FString PlayCode = Report.FailureCode;
+				return FailWith(*PlayCode, TEXT("The requested motion did not play through, and fewer than 3 valid frames were captured."));
+			}
 			return FailWith(TEXT("JITTER_UNREADABLE_GEOMETRY"), TEXT("Captured < 3 valid consecutive geometry frames."));
 		}
 

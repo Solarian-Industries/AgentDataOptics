@@ -2359,11 +2359,7 @@ namespace ADO_NS
 					if (USkeletalMeshComponent* G = WeakGarmentSkel.Get(); bScrubGarmentDirectly && IsValid(G)) G->SetPosition(AnimClipTimeSec, false);
 					if (!PlayStepper.StepFrame(StepDeltaSec)) return;
 					++Report.TotalSimulatedSubsteps;
-					const USkeletalMeshComponent* G = WeakGarmentSkel.Get();
-					if (!G || (!G->bDisableClothSimulation && !G->IsClothingSimulationSuspended() && G->GetClothingSimulationInteractor() != nullptr))
-					{
-						Report.bSteppedLiveClothSimulation = true;
-					}
+					if (PlayStepper.IsGarmentSimulating()) Report.bSteppedLiveClothSimulation = true;
 					return;
 				}
 				if (bHasExternalDriver)
@@ -2717,6 +2713,13 @@ namespace ADO_NS
 		Report.EvaluatedCheckpointCount = Report.Checkpoints.Num();
 		if (Report.EvaluatedCheckpointCount < 2)
 		{
+			Report.Play = PlayStepper.GetStats();
+			if (ApplyPlayStepVerdict(Report.Play, Report.bPassed, Report.FailureCode, Report.FailureCodes))
+			{
+				Report.FailureCodes.AddUnique(TEXT("STRIDE_RATCHET_UNREADABLE_GEOMETRY"));
+				const FString PlayCode = Report.FailureCode;
+				return FailWith(*PlayCode, TEXT("The requested motion did not play through, and fewer than 2 checkpoints were recorded."));
+			}
 			return FailWith(TEXT("STRIDE_RATCHET_UNREADABLE_GEOMETRY"), TEXT("Failed to record >= 2 valid walk checkpoints."));
 		}
 

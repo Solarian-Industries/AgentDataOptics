@@ -138,6 +138,7 @@ bool FAgentDataOpticsWave12PlayOpticsTest::RunTest(const FString& Parameters)
 			const double Start = World->GetTimeSeconds();
 			for (int32 i = 0; i < 3; ++i) Stepper.StepFrame(0.02f);
 			TestTrue(TEXT("2e The whole world advanced by the requested steps"), FMath::IsNearlyEqual(World->GetTimeSeconds() - Start, 0.06, 1.0e-4));
+			TestFalse(TEXT("2e A mesh without cloth is not reported as simulating"), Stepper.IsGarmentSimulating());
 			World->GetWorldSettings()->SetTimeDilation(0.5f);
 			Stepper.StepFrame(0.02f);
 			TestTrue(TEXT("2f Slow motion does not change the step"), FMath::IsNearlyEqual(World->GetTimeSeconds() - Start, 0.08, 1.0e-4));

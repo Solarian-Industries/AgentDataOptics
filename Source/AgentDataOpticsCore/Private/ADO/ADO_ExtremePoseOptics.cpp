@@ -1583,8 +1583,7 @@ namespace ADO_NS
 			{
 				if (USkeletalMeshComponent* D = WeakDriver.Get(); IsValid(D)) D->SetPosition(AnimT, false);
 				if (USkeletalMeshComponent* G = WeakGarmSkel.Get(); bScrubGarmentDirect && IsValid(G)) G->SetPosition(AnimT, false);
-				if (PlayStepper.StepFrame(Dt) && WeakGarmSkinned.IsValid() && (!WeakGarmSkel.IsValid() ||
-					(!WeakGarmSkel->bDisableClothSimulation && !WeakGarmSkel->IsClothingSimulationSuspended() && WeakGarmSkel->GetClothingSimulationInteractor() != nullptr)))
+				if (PlayStepper.StepFrame(Dt) && PlayStepper.IsGarmentSimulating())
 				{
 					Report.bSteppedLiveClothSimulation = true;
 				}

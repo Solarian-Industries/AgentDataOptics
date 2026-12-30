@@ -1071,6 +1071,28 @@ namespace ADO_NS
 		}
 	}
 
+	bool FScopedPlayStepper::IsGarmentSimulating() const
+	{
+		USkinnedMeshComponent* Garment = WeakGarment.Get();
+		if (!IsValid(Garment) || !Garment->IsRegistered()) return false;
+		if (const USkeletalMeshComponent* Skel = Cast<USkeletalMeshComponent>(Garment))
+		{
+			return !Skel->bDisableClothSimulation && !Skel->IsClothingSimulationSuspended() && Skel->GetClothingSimulationInteractor() != nullptr;
+		}
+		if (!IsChaosClothComponent(Garment)) return false;
+		auto ReadBool = [Garment](const TCHAR* Name, bool bDefault)
+		{
+			UFunction* Fn = Garment->FindFunction(Name);
+			const FBoolProperty* Return = Fn ? CastField<FBoolProperty>(Fn->GetReturnProperty()) : nullptr;
+			if (!Return || Fn->NumParms != 1) return bDefault;
+			TArray<uint8, TInlineAllocator<16>> Parms;
+			Parms.SetNumZeroed(Fn->ParmsSize);
+			Garment->ProcessEvent(Fn, Parms.GetData());
+			return Return->GetPropertyValue_InContainer(Parms.GetData());
+		};
+		return ReadBool(TEXT("IsSimulationEnabled"), true) && !ReadBool(TEXT("IsSimulationSuspended"), false);
+	}
+
 	bool FScopedPlayStepper::StepFrame(float DeltaSec)
 	{
 		UWorld* World = WeakWorld.Get();
@@ -1171,7 +1193,7 @@ namespace ADO_NS
 			Driver = WeakDriver.Get();
 			UAnimSingleNodeInstance* After = (IsValid(Driver) && Driver->GetAnimationMode() == EAnimationMode::AnimationSingleNode)
 				? Driver->GetSingleNodeInstance() : nullptr;
-			if (!After || After->GetCurrentAsset() != WeakClip.Get() || !FMath::IsNearlyEqual(After->GetCurrentTime(), ExpectedTime, 1.0e-3f))
+			if (!After || After->GetCurrentAsset() != WeakClip.Get() || !FMath::IsNearlyEqual(After->GetCurrentTime(), ExpectedTime, 1.0e-5f))
 			{
 				++Stats.MotionMismatchFrameCount;
 			}

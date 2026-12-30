@@ -380,6 +380,9 @@ namespace ADO_NS
 		/** Runs one game frame. @return false once the world can no longer be stepped. */
 		bool StepFrame(float DeltaSec);
 
+		/** True when the garment's own cloth simulation is enabled and running, for skeletal mesh and Chaos cloth components alike. */
+		bool IsGarmentSimulating() const;
+
 		/** Makes the garment start from the current pose with no leftover motion on the next frame, without rebuilding its cloth. */
 		void ResetCloth();
 
