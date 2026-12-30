@@ -763,7 +763,8 @@ namespace ShapeDescription
 			const Detail::FGrid Grid(P, Mine, 1.5); FPositions D1(P.size()), D2(P.size());
 			const auto Residual = [&](const FPositions& X, FPositions& O) { for (int v : Mine) { FVec3 s; double w = 0; Grid.Near(P[v], R, [&](int j, double d2) { const double c = Dot(N[v], N[j]); if (c <= 0) return; const double k = A[j] * c * std::exp(-d2 / (2 * Sg * Sg)); s = s + X[j] * k; w += k; }); O[v] = w > 0 ? X[v] - s * (1.0 / w) : FVec3(); } };
 			Residual(P, D1); Residual(D1, D2); std::vector<double> V(P.size(), 0.0); for (int v : Mine) V[v] = 10 * Dot(D2[v], N[v]);
-			std::vector<int> Order; for (int v : Mine) if ((S.bMiddle || Ref[v].X * S.Sign > 0) && H[v] > Edge) Order.push_back(v);
+			// a groove on the midline between two sides belongs to neither; its points lie a hair to one side or the other
+			std::vector<int> Order; for (int v : Mine) if ((S.bMiddle || Ref[v].X * S.Sign > 0.05) && H[v] > Edge) Order.push_back(v);
 			std::sort(Order.begin(), Order.end(), [&](int a, int b) { return std::fabs(V[a]) > std::fabs(V[b]); }); std::vector<int> Kept;
 			for (int v : Order)
 			{

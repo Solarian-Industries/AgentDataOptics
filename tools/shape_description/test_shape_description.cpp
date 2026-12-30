@@ -31,22 +31,24 @@ int main(int Argc, char**)
 		{"two straight edges", [](double U, double Z) { const double A = 40 * 3.14159265358979 / 180, Q = std::max(std::fabs(Z) * std::sin(A) + U * std::cos(A), std::hypot(U, Z) / 1.25) / 7.5; return Q < 1 ? 6 * Sq(1 - Q * Q) * (1 + Q * Q) : 0; }, {"SHAPE_STRAIGHT_EDGE"}, {}},
 		// the same, short on the inner side and with a thin layer reaching far outward behind that edge, so the middle of its reach lies outside the edge
 		{"straight edges, long tail", [](double U, double Z) { if (U < 0) U *= 2.5; if (Z > 0) Z *= 1.3; const double A = 40 * 3.14159265358979 / 180, Q = std::max(std::fabs(Z) * std::sin(A) + U * std::cos(A), std::hypot(U, Z) / 1.25) / 7.5; return (Q < 1 ? 6 * Sq(1 - Q * Q) * (1 + Q * Q) : 0) + Dome(U - 7, Z, 7.5, 6, 1); }, {"SHAPE_STRAIGHT_EDGE"}, {}},
+		{"sides that meet in a groove", [](double U, double Z) { return Dome(U, Z, 14, 9.5, 6); }, {}, {"SHAPE_LOCAL_BUMP"}},
 	};
 	for (const FCase& C : Cases)
 	{
 		FInput In; FTier Half{"Half", {}}, Full{"Full", {}};
 		for (int z = 0; z <= NZ; ++z) for (int u = 0; u <= NU; ++u)
 		{
-			const double U = (u - NU / 2) * S, Z = (z - NZ / 2) * S; const FVec3 P = Wall(U, Z), N = Unit(FVec3(P.X, P.Y, 0)); const double H = C.H(std::fabs(U) - 10, Z);
+			const double U = (u - NU / 2) * S, Z = (z - NZ / 2) * S; FVec3 P = Wall(U, Z); const FVec3 N = Unit(FVec3(P.X, P.Y, 0)); if (u == NU / 2) P.X -= .01; // real meshes keep their midline only roughly at zero
+			 const double H = C.H(std::fabs(U) - 10, Z);
 			// the marker's own relief: a small nub on a slightly raised disc
 			const double R = std::hypot(std::fabs(U) - 10, Z), M = .6 * std::exp(-R * R / .3) + .15 * Detail::Smooth01((1.7 - R) / .5);
 			In.Reference.push_back(P + N * M); Half.P.push_back(P + N * (M + .5 * H)); Full.P.push_back(P + N * (M + H));
 			if (Z == 0 && std::fabs(std::fabs(U) - 10) < 1e-9) In.Markers.push_back(static_cast<int>(In.Reference.size()) - 1);
-			if (u < NU && z < NZ) { const int a = z * (NU + 1) + u, b = a + 1, c = a + NU + 1, d = c + 1; In.Tris.push_back({a, b, c}); In.Tris.push_back({b, d, c}); }
+			if (u < NU && z < NZ) { const int a = z * (NU + 1) + u, b = a + 1, c = a + NU + 1, d = c + 1; if (u < NU / 2) { In.Tris.push_back({a, b, c}); In.Tris.push_back({b, d, c}); } else { In.Tris.push_back({a, b, d}); In.Tris.push_back({a, d, c}); } } // the same pattern on both sides
 		}
-		In.Tiers = {Half, Full}; const FResult R = DescribeShape(In); std::set<std::string> Got; for (const FNote& N : R.Notes) if (N.Tier == "Full") Got.insert(N.Code);
-		bool Ok = R.bValid && R.Tiers[1].Regions.size() == 2; for (const auto& W : C.Want) Ok &= Got.count(W) > 0; for (const auto& W : C.Never) Ok &= Got.count(W) == 0;
-		double V = 0; for (int z = -400; z < 400; ++z) for (int u = -400; u < 400; ++u) { const double H = C.H(u * .025, z * .025); V += (H + H * H / 32) * .025 * .025; } // cylinder: a layer of height H over dU dZ
+		In.Tiers = {Half, Full}; const FResult R = DescribeShape(In); std::set<std::string> Got, Left, Right; for (const FNote& N : R.Notes) if (N.Tier == "Full") { Got.insert(N.Code); (N.Side == "left" ? Left : Right).insert(N.Code); }
+		bool Ok = Left == Right && R.bValid && R.Tiers[1].Regions.size() == 2; for (const auto& W : C.Want) Ok &= Got.count(W) > 0; for (const auto& W : C.Never) Ok &= Got.count(W) == 0;
+		double V = 0; for (int z = -400; z < 400; ++z) for (int u = -400; u < 600; ++u) { const double H = C.H(u * .025, z * .025); V += (H + H * H / 32) * .025 * .025; } // cylinder: a layer of height H over dU dZ
 		if (R.bValid) { const double Vm = R.Tiers[1].Regions[0].VolumeMl; Ok &= std::fabs(Vm - V) < 0.03 * V + 1; std::printf("%s  %-22s volume %.0f (true %.0f)", Ok ? "ok  " : "FAIL", C.Name, Vm, V); } else std::printf("FAIL %s %s", C.Name, R.Error.c_str());
 		for (const auto& G : Got) std::printf(" %s", G.c_str());
 		std::printf("\n"); Bad += !Ok;
