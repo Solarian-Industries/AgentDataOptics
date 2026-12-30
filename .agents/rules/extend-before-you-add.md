@@ -10,6 +10,6 @@ description: Extend an existing AgentDataOptics lens before adding a new one, me
 3. **Add only for a different kind of input or sampling.** State in the pull request which lens you considered and why it could not be extended.
 4. **One fault, one measurement.** Put a measurement that two lenses need in one shared function (`ADO_OpticsShared`), and call it from both with the same default limits.
 5. **Name the cause, report the place.** Name a failure code after the physical cause (cloth inside the body, cloth floating, cloth folded), not the body part. Report the place as the nearest bone and position. Codes for faults that only exist at one part, such as a head-to-body seam mismatch, may name it.
-6. **Replace without breaking callers.** When a shared check replaces an old one, keep the old call and failure code working until PhysicsDirector has moved over, then delete them.
+6. **Replace outright.** When a shared check replaces an old one, remove the old call and failure code in the same change, and update every copy of the skill that the native MCP serves (`Skills/SKILL.md` and its mirrors). The PhysicsDirector re-vendor updates its callers, scripts, tests, and skills together.
 
 Existing lenses do not all follow this yet. Do not copy their older checks; move them to a shared function when you change them.
