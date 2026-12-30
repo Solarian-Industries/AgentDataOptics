@@ -1169,7 +1169,8 @@ namespace ADO_NS
 		const FClothTemporalJitterConfig& Config,
 		const TBitArray<>* OptionalGarmentValidMask,
 		const TBitArray<>* OptionalBodyValidMask,
-		int32 StartFrame)
+		int32 StartFrame,
+		const TBitArray<>* OptionalLoopWrapFrames)
 	{
 		// Half width of the smoothing window. A 0.125 s box average removes frame-rate buzz (already covered by the
 		// 2nd-difference gates) and keeps ~94% of a 1.5 Hz wobble and ~64% of a 4 Hz one.
@@ -1180,7 +1181,7 @@ namespace ADO_NS
 
 		FClothLowFreqWobbleStats Out;
 		const int32 NumFrames = RenderedFramePositions.Num();
-		const int32 F0 = FMath::Max(0, StartFrame);
+		int32 F0 = FMath::Max(0, StartFrame);
 		if (BodyFramePositions.Num() != NumFrames || FrameTimesSec.Num() != NumFrames || NumFrames - F0 < 8 || BodyIndices.Num() < 3)
 		{
 			Out.Note = TEXT("Needs at least 8 frames with matching body geometry and frame times.");
@@ -1197,12 +1198,74 @@ namespace ADO_NS
 			}
 		}
 
+		// An animation loop whose last pose does not match its first makes the skin jump, and the cloth then swings to catch up.
+		// That is not idle wobble, so keep only the longest stretch free of jumps and of the settling after them.
+		// Loop seams where the skin moves smoothly are left in.
+		int32 FEnd = NumFrames;
+		bool bCutAtLoopJump = false;
+		if (OptionalLoopWrapFrames && OptionalLoopWrapFrames->Num() == NumFrames)
+		{
+			constexpr double SettleSec = 0.5;
+			constexpr double MinJumpCm = 0.05;
+			const int32 Stride = FMath::Max(1, NumB / 2000);
+			auto SkinStepCm = [&](int32 f) -> double
+			{
+				TArray<double> Steps;
+				if (f < 1 || f >= NumFrames || BodyFramePositions[f - 1].Num() != NumB || BodyFramePositions[f].Num() != NumB) return 0.0;
+				for (int32 v = 0; v < NumB; v += Stride)
+				{
+					const double D = (BodyFramePositions[f][v] - BodyFramePositions[f - 1][v]).Size();
+					if (FMath::IsFinite(D)) Steps.Add(D);
+				}
+				if (Steps.Num() == 0) return 0.0;
+				Steps.Sort();
+				return Steps[(Steps.Num() - 1) * 95 / 100];
+			};
+			auto SkinSpeed = [&](int32 f) -> double
+			{
+				const double Dt = (f >= 1 && f < NumFrames) ? (FrameTimesSec[f] - FrameTimesSec[f - 1]) : 0.0;
+				return (Dt > 1.0e-6) ? (SkinStepCm(f) / Dt) : 0.0;
+			};
+			int32 SegStart = F0;
+			int32 BestStart = F0;
+			int32 BestEnd = F0;
+			auto CloseSegment = [&](int32 End)
+			{
+				if (End > SegStart && (BestEnd <= BestStart || FrameTimesSec[End - 1] - FrameTimesSec[SegStart] > FrameTimesSec[BestEnd - 1] - FrameTimesSec[BestStart]))
+				{
+					BestStart = SegStart;
+					BestEnd = End;
+				}
+			};
+			for (int32 f = 1; f < NumFrames; ++f)
+			{
+				// A jump just before the window still leaves the cloth swinging inside it.
+				if (!(*OptionalLoopWrapFrames)[f] || (f < F0 && FrameTimesSec[F0] - FrameTimesSec[f] >= SettleSec)) continue;
+				const double Dt = FrameTimesSec[f] - FrameTimesSec[f - 1];
+				const double Smooth = FMath::Max(SkinSpeed(f - 1), SkinSpeed(f + 1)) * FMath::Max(Dt, 0.0);
+				if (SkinStepCm(f) <= 2.0 * Smooth + MinJumpCm) continue;
+				bCutAtLoopJump = true;
+				CloseSegment(f);
+				int32 Next = f;
+				while (Next < NumFrames && FrameTimesSec[Next] - FrameTimesSec[f] < SettleSec) ++Next;
+				SegStart = FMath::Max(SegStart, Next);
+			}
+			CloseSegment(NumFrames);
+			if (BestEnd <= BestStart)
+			{
+				Out.Note = TEXT("The animation jumps where it loops and left no settled stretch to measure. Use a longer or seamless idle clip.");
+				return Out;
+			}
+			F0 = BestStart;
+			FEnd = BestEnd;
+		}
+
 		// Smoothed sample centers: only frames with a full averaging box on both sides.
 		struct FBoxRange { int32 Center = 0; int32 Lo = 0; int32 Hi = 0; };
 		TArray<FBoxRange> Boxes;
 		const double T0 = FrameTimesSec[F0];
-		const double T1 = FrameTimesSec[NumFrames - 1];
-		for (int32 f = F0; f < NumFrames; ++f)
+		const double T1 = FrameTimesSec[FEnd - 1];
+		for (int32 f = F0; f < FEnd; ++f)
 		{
 			const double T = FrameTimesSec[f];
 			if (T - T0 < HalfBoxSec || T1 - T < HalfBoxSec) continue;
@@ -1211,7 +1274,7 @@ namespace ADO_NS
 			B.Lo = f;
 			B.Hi = f;
 			while (B.Lo > F0 && T - FrameTimesSec[B.Lo - 1] <= HalfBoxSec) --B.Lo;
-			while (B.Hi + 1 < NumFrames && FrameTimesSec[B.Hi + 1] - T <= HalfBoxSec) ++B.Hi;
+			while (B.Hi + 1 < FEnd && FrameTimesSec[B.Hi + 1] - T <= HalfBoxSec) ++B.Hi;
 			Boxes.Add(B);
 		}
 		if (Boxes.Num() >= 2)
@@ -1220,7 +1283,8 @@ namespace ADO_NS
 		}
 		if (Boxes.Num() < 6 || Out.WindowSec < static_cast<float>(MinUsableWindowSec))
 		{
-			Out.Note = FString::Printf(TEXT("Captured window %.2fs is too short; slow wobble needs at least %.1fs."), Out.WindowSec, MinUsableWindowSec);
+			Out.Note = FString::Printf(TEXT("Captured window %.2fs is too short; slow wobble needs at least %.1fs.%s"), Out.WindowSec, MinUsableWindowSec,
+				bCutAtLoopJump ? TEXT(" The animation jumps where it loops, so use a longer or seamless idle clip.") : TEXT(""));
 			return Out;
 		}
 
@@ -1328,7 +1392,7 @@ namespace ADO_NS
 		{
 			Offsets.SetNum(NumFrames);
 			AnchorPos.SetNum(NumFrames);
-			for (int32 f = F0; f < NumFrames; ++f)
+			for (int32 f = F0; f < FEnd; ++f)
 			{
 				const FVector& P = Cloth[f][A.GarmVert];
 				const FVector& B0 = BodyFramePositions[f][A.I0];
@@ -1473,7 +1537,7 @@ namespace ADO_NS
 		if (bHasCpu)
 		{
 			bool bCpuSized = true;
-			for (int32 f = F0; f < NumFrames; ++f) bCpuSized &= ((*OptionalPreDeformerCpuPositions)[f].Num() == NumG);
+			for (int32 f = F0; f < FEnd; ++f) bCpuSized &= ((*OptionalPreDeformerCpuPositions)[f].Num() == NumG);
 			if (bCpuSized)
 			{
 				Out.CpuNormalWobbleMm = CpuPatchMedian(NormalPatch, true);
@@ -2511,7 +2575,8 @@ namespace ADO_NS
 				Config,
 				WobbleGarmMask,
 				WobbleBodyMask,
-				FMath::Min(NumJitterFrames, RenderedFrames.Num()));
+				FMath::Min(NumJitterFrames, RenderedFrames.Num()),
+				&SkipDiscontinuityFrames);
 			if (Wobble.bEvaluated && WeakBodySkel.IsValid())
 			{
 				Wobble.WorstLocationBone = FindNearestBoneName(WeakBodySkel.Get(), Wobble.WorstLocationCm);

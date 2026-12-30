@@ -64,6 +64,9 @@ namespace ADOWave11TestInternal
 		double BodySwayMm = 3.0;
 		double Seconds = 2.2;
 		bool bCpuAlsoWobbles = true;
+		int32 LoopFrame = INDEX_NONE; // frame where the animation loops
+		double LoopJumpMm = 0.0;      // skin jump there; the cloth swings 8 mm while it catches up
+		bool bPassLoopMask = true;
 	};
 
 	/** Cloth 5 mm off a curved, swaying body sheet. The wobble patch is centred 10 cm along +X. */
@@ -79,15 +82,18 @@ namespace ADOWave11TestInternal
 		{
 			const double T = f / 45.0;
 			const double Wave = FMath::Sin(2.0 * UE_DOUBLE_PI * C.Hz * T);
-			const FVector Sway(C.BodySwayMm / 20.0 * FMath::Sin(2.0 * UE_DOUBLE_PI * 0.3 * T), 0.0, 100.0);
+			const double Jump = (C.LoopFrame != INDEX_NONE && f >= C.LoopFrame) ? C.LoopJumpMm / 10.0 : 0.0;
+			const FVector Sway(Jump + C.BodySwayMm / 20.0 * FMath::Sin(2.0 * UE_DOUBLE_PI * 0.3 * T), 0.0, 100.0);
 			auto Skin = [&](double U, double V) { return Sway + FVector(U, V, -(U * U + V * V) / 80.0); };
 			auto Cloth = [&](double U, double V, bool bWobble)
 			{
 				const double M = (bWobble && (FMath::Square(U - 10.0) + V * V) < 16.0) ? 1.0 : 0.0;
 				// Slide along the curved skin, so sliding does not also move the cloth toward or away from it.
+				const double SinceLoop = (C.LoopFrame != INDEX_NONE && C.LoopJumpMm > 0.0 && f >= C.LoopFrame) ? (f - C.LoopFrame) / 45.0 : -1.0;
+				const double Swing = (SinceLoop >= 0.0) ? 0.8 * FMath::Exp(-SinceLoop * 12.0) * FMath::Cos(2.0 * UE_DOUBLE_PI * 2.0 * SinceLoop) : 0.0;
 				const double Slide = C.TangentialAmpMm / 20.0 * Wave * M + C.DriftMmPerSec / 10.0 * T;
 				return Skin(U + Slide, V) + FVector(
-					0.0, 0.0, 0.5 + C.NormalAmpMm / 20.0 * Wave * M + C.BuzzMm / 20.0 * ((f & 1) ? 1.0 : -1.0));
+					0.0, 0.0, 0.5 + Swing + C.NormalAmpMm / 20.0 * Wave * M + C.BuzzMm / 20.0 * ((f & 1) ? 1.0 : -1.0));
 			};
 			const ADO_NS::FActualGpuMeshReadbackData BodyFrame = BuildSheet(20, 20.0, Skin);
 			Body.Add(BodyFrame.WorldPositions);
@@ -96,7 +102,11 @@ namespace ADOWave11TestInternal
 			Cpu.Add(BuildSheet(20, 19.0, [&](double U, double V) { return Cloth(U, V, C.bCpuAlsoWobbles); }).WorldPositions);
 			Times.Add(T);
 		}
-		return ADO_NS::EvaluateClothLowFreqWobbleFromFrames(Gpu, &Cpu, Body, BodyIndices, Times);
+		TBitArray<> Loops;
+		Loops.Init(false, Frames);
+		if (Loops.IsValidIndex(C.LoopFrame)) Loops[C.LoopFrame] = true;
+		return ADO_NS::EvaluateClothLowFreqWobbleFromFrames(Gpu, &Cpu, Body, BodyIndices, Times,
+			ADO_NS::FClothTemporalJitterConfig(), nullptr, nullptr, 0, C.bPassLoopMask ? &Loops : nullptr);
 	}
 #endif
 }
@@ -157,6 +167,25 @@ bool FAgentDataOpticsWave11OpticsTest::RunTest(const FString& Parameters)
 		FWobbleCase Short = Normal;
 		Short.Seconds = 0.7;
 		TestFalse(TEXT("1h Too short a window is reported as not evaluated"), RunWobble(Short).bEvaluated);
+
+		FWobbleCase Jump;
+		Jump.LoopFrame = 65;
+		Jump.LoopJumpMm = 20.0;
+		const ADO_NS::FClothLowFreqWobbleStats J = RunWobble(Jump);
+		TestTrue(TEXT("1i Cloth swinging after a loop jump is not idle wobble"), J.bEvaluated && J.FailureCodes.Num() == 0);
+		Jump.bPassLoopMask = false;
+		TestTrue(TEXT("1i The same swing is wobble when no loop explains it"), RunWobble(Jump).FailureCodes.Contains(NormalCode));
+
+		FWobbleCase Seamless = Normal;
+		Seamless.LoopFrame = 49;
+		const ADO_NS::FClothLowFreqWobbleStats L = RunWobble(Seamless);
+		TestTrue(TEXT("1j A seamless loop keeps the whole window and still catches wobble"), L.WindowSec > 1.8f && L.FailureCodes.Contains(NormalCode));
+
+		FWobbleCase MidJump = Jump;
+		MidJump.bPassLoopMask = true;
+		MidJump.LoopFrame = 45;
+		const ADO_NS::FClothLowFreqWobbleStats M = RunWobble(MidJump);
+		TestTrue(TEXT("1k No long enough stretch is reported, not passed as measured"), !M.bEvaluated && M.Note.Contains(TEXT("loops")));
 	}
 #endif
 

@@ -273,6 +273,8 @@ namespace ADO_NS
 	/**
 	 * Deterministic slow-wobble evaluator over recorded world-space frames (garment, optional pre-deformer CPU garment,
 	 * and full body with its triangle indices). Frames before StartFrame are ignored. Uses no anatomical region.
+	 * OptionalLoopWrapFrames marks frames where the animation looped; if the skin jumps there, the jump and the settling after
+	 * it are left out of the measurement.
 	 */
 	ADO_API FClothLowFreqWobbleStats EvaluateClothLowFreqWobbleFromFrames(
 		const TArray<TArray<FVector>>& RenderedFramePositions,
@@ -283,7 +285,8 @@ namespace ADO_NS
 		const FClothTemporalJitterConfig& Config = FClothTemporalJitterConfig(),
 		const TBitArray<>* OptionalGarmentValidMask = nullptr,
 		const TBitArray<>* OptionalBodyValidMask = nullptr,
-		int32 StartFrame = 0);
+		int32 StartFrame = 0,
+		const TBitArray<>* OptionalLoopWrapFrames = nullptr);
 }
 
 #endif // ADO_WITH_CLOTH_TEMPORAL_JITTER
