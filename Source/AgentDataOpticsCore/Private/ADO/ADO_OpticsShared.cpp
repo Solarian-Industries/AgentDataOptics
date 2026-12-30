@@ -1817,6 +1817,124 @@ namespace ADO_NS
 		return BestIdx;
 	}
 
+	void FSurfaceTriangleGrid::Build(
+		const FActualGpuMeshReadbackData& Mesh,
+		const FVector& InOrigin,
+		double InCellCm,
+		const TBitArray<>* HemNeighborVerts,
+		double FloorPoolMaxZ)
+	{
+		Tris.Reset();
+		Cells.Reset();
+		Origin = InOrigin;
+		CellSizeCm = FMath::Max(InCellCm, 1.0);
+		const bool bHasHemMask = (HemNeighborVerts != nullptr && HemNeighborVerts->Num() == Mesh.WorldPositions.Num());
+		for (int32 t = 0; t + 2 < Mesh.Indices.Num(); t += 3)
+		{
+			const int32 I0 = static_cast<int32>(Mesh.Indices[t]);
+			const int32 I1 = static_cast<int32>(Mesh.Indices[t + 1]);
+			const int32 I2 = static_cast<int32>(Mesh.Indices[t + 2]);
+			if (!Mesh.WorldPositions.IsValidIndex(I0) || !Mesh.WorldPositions.IsValidIndex(I1) || !Mesh.WorldPositions.IsValidIndex(I2)) continue;
+			if (Mesh.ValidSectionVertexMask.IsValidIndex(I0) && !Mesh.ValidSectionVertexMask[I0]) continue;
+			if (Mesh.ValidSectionVertexMask.IsValidIndex(I1) && !Mesh.ValidSectionVertexMask[I1]) continue;
+			if (Mesh.ValidSectionVertexMask.IsValidIndex(I2) && !Mesh.ValidSectionVertexMask[I2]) continue;
+			const FVector& P0 = Mesh.WorldPositions[I0];
+			const FVector& P1 = Mesh.WorldPositions[I1];
+			const FVector& P2 = Mesh.WorldPositions[I2];
+			if (P0.ContainsNaN() || P1.ContainsNaN() || P2.ContainsNaN()) continue;
+			FVector FN = FVector::CrossProduct(P2 - P0, P1 - P0).GetSafeNormal();
+			if (FN.IsNearlyZero()) continue;
+			if (Mesh.WorldNormals.IsValidIndex(I0) && Mesh.WorldNormals.IsValidIndex(I1) && Mesh.WorldNormals.IsValidIndex(I2))
+			{
+				const FVector AvgN = (Mesh.WorldNormals[I0] + Mesh.WorldNormals[I1] + Mesh.WorldNormals[I2]).GetSafeNormal();
+				if (!AvgN.IsNearlyZero() && FVector::DotProduct(FN, AvgN) < 0.0) FN = -FN;
+			}
+			const bool bNearHem = bHasHemMask && ((*HemNeighborVerts)[I0] || (*HemNeighborVerts)[I1] || (*HemNeighborVerts)[I2]);
+			const bool bOnFloor = (FMath::Max3(P0.Z, P1.Z, P2.Z) <= FloorPoolMaxZ);
+			const int32 TIdx = Tris.Add({ P0, P1, P2, FN, bNearHem || bOnFloor });
+			const FBox B = (FBox(ForceInit) + P0 + P1 + P2).ExpandBy(0.25);
+			const FVector RMin = B.Min - Origin;
+			const FVector RMax = B.Max - Origin;
+			const FIntVector CMin(FMath::FloorToInt(RMin.X / CellSizeCm), FMath::FloorToInt(RMin.Y / CellSizeCm), FMath::FloorToInt(RMin.Z / CellSizeCm));
+			const FIntVector CMax(FMath::FloorToInt(RMax.X / CellSizeCm), FMath::FloorToInt(RMax.Y / CellSizeCm), FMath::FloorToInt(RMax.Z / CellSizeCm));
+			if ((CMax.X - CMin.X) > 32 || (CMax.Y - CMin.Y) > 32 || (CMax.Z - CMin.Z) > 32) continue;
+			for (int32 cz = CMin.Z; cz <= CMax.Z; ++cz)
+				for (int32 cy = CMin.Y; cy <= CMax.Y; ++cy)
+					for (int32 cx = CMin.X; cx <= CMax.X; ++cx)
+						Cells.FindOrAdd(FIntVector(cx, cy, cz)).Add(TIdx);
+		}
+	}
+
+	bool FSurfaceTriangleGrid::IsSkinThroughCloth(
+		const FVector& SkinPt,
+		const FVector& UnitSkinNormal,
+		float& OutDepthMm,
+		bool bIgnoreHemOrFloorTris,
+		const FSkinThroughClothLimits& Limits) const
+	{
+		OutDepthMm = 0.0f;
+		if (Tris.Num() == 0 || UnitSkinNormal.IsNearlyZero()) return false;
+
+		auto RayTri = [](const FVector& Orig, const FVector& Dir, const FTri& Tri, double& OutT) -> bool
+		{
+			const FVector E1 = Tri.P1 - Tri.P0;
+			const FVector E2 = Tri.P2 - Tri.P0;
+			const FVector PVec = FVector::CrossProduct(Dir, E2);
+			const double Det = FVector::DotProduct(E1, PVec);
+			if (FMath::Abs(Det) < 1.0e-8) return false;
+			const double InvDet = 1.0 / Det;
+			const FVector TVec = Orig - Tri.P0;
+			const double U = FVector::DotProduct(TVec, PVec) * InvDet;
+			if (U < -1.0e-4 || U > 1.0001) return false;
+			const FVector QVec = FVector::CrossProduct(TVec, E1);
+			const double V = FVector::DotProduct(Dir, QVec) * InvDet;
+			if (V < -1.0e-4 || (U + V) > 1.0001) return false;
+			OutT = FVector::DotProduct(E2, QVec) * InvDet;
+			return true;
+		};
+
+		// Visit every cell the segment [-MaxDepth, +CoverReach] passes near. Stepping by half a cell and looking one cell
+		// around each step cannot miss a triangle the segment crosses.
+		TSet<int32> Tested;
+		double DeepestCm = 0.0;
+		const double StepCm = 0.5 * CellSizeCm;
+		const int32 NumSteps = FMath::CeilToInt32((Limits.MaxDepthCm + Limits.CoverReachCm) / StepCm);
+		for (int32 Step = 0; Step <= NumSteps; ++Step)
+		{
+			const double AlongCm = FMath::Min(-Limits.MaxDepthCm + static_cast<double>(Step) * StepCm, Limits.CoverReachCm);
+			const FVector Rel = SkinPt + UnitSkinNormal * AlongCm - Origin;
+			const FIntVector Cell(FMath::FloorToInt(Rel.X / CellSizeCm), FMath::FloorToInt(Rel.Y / CellSizeCm), FMath::FloorToInt(Rel.Z / CellSizeCm));
+			for (int32 dz = -1; dz <= 1; ++dz)
+			{
+				for (int32 dy = -1; dy <= 1; ++dy)
+				{
+					for (int32 dx = -1; dx <= 1; ++dx)
+					{
+						const auto* Bucket = Cells.Find(Cell + FIntVector(dx, dy, dz));
+						if (!Bucket) continue;
+						for (const int32 TIdx : *Bucket)
+						{
+							bool bSeen = false;
+							Tested.Add(TIdx, &bSeen);
+							if (bSeen) continue;
+							const FTri& Tri = Tris[TIdx];
+							if (FVector::DotProduct(Tri.OutN, UnitSkinNormal) < Limits.MinFacingDot) continue;
+							double HitT = 0.0;
+							if (!RayTri(SkinPt, UnitSkinNormal, Tri, HitT)) continue;
+							if (HitT >= -Limits.MinDepthCm && HitT <= Limits.CoverReachCm) return false; // covered
+							if (HitT < 0.0 && HitT >= -Limits.MaxDepthCm && !(bIgnoreHemOrFloorTris && Tri.bNearHemOrFloor))
+							{
+								DeepestCm = FMath::Max(DeepestCm, -HitT);
+							}
+						}
+					}
+				}
+			}
+		}
+		OutDepthMm = static_cast<float>(DeepestCm * 10.0);
+		return DeepestCm > 0.0;
+	}
+
 	bool ConfirmInteriorPointBySignedRayWinding(
 		const FVector& QueryPt,
 		const FVector& UnitRayDir,

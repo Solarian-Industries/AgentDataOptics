@@ -699,6 +699,35 @@ bool FAgentDataOpticsSharedCoreHardeningTest::RunTest(const FString& Parameters)
 			FVector(0.0, 0.1, 0.0), FVector(0.0, 1.0, 0.0), 4.5, AllTris, GetSlabTri);
 		TestTrue(TEXT("3c Strand genuinely embedded inside closed ear/skull slab IS confirmed interior"), bInsideEar);
 
+		// Shared skin-through-cloth check: skin at the origin facing +Y, flat cloth sheets facing the same way at known offsets.
+		auto SkinThrough = [](std::initializer_list<double> ClothOffsetsCm, float& OutMm, double ClothFacing = 1.0, bool bNearHem = false, bool bIgnoreHem = false) -> bool
+		{
+			ADO_NS::FActualGpuMeshReadbackData Cloth;
+			for (const double Y : ClothOffsetsCm)
+			{
+				const uint32 Base = static_cast<uint32>(Cloth.WorldPositions.Num());
+				Cloth.WorldPositions.Append({ FVector(-5, Y, -5), FVector(5, Y, -5), FVector(5, Y, 5), FVector(-5, Y, 5) });
+				for (int32 i = 0; i < 4; ++i) Cloth.WorldNormals.Add(FVector(0.0, ClothFacing, 0.0));
+				Cloth.Indices.Append({ Base, Base + 1, Base + 2, Base, Base + 2, Base + 3 });
+			}
+			const TBitArray<> HemMask(bNearHem, Cloth.WorldPositions.Num());
+			ADO_NS::FSurfaceTriangleGrid Grid;
+			Grid.Build(Cloth, FVector(1.0, 2.0, 3.0), 3.5, &HemMask);
+			return Grid.IsSkinThroughCloth(FVector(0.3, 0.0, 0.2), FVector::YAxisVector, OutMm, bIgnoreHem);
+		};
+		float SkinMm = 0.0f;
+		TestFalse(TEXT("Cloth 5 mm outside the skin: covered"), SkinThrough({ 0.5 }, SkinMm));
+		TestFalse(TEXT("Cloth 0.7 mm under the skin: grazing contact"), SkinThrough({ -0.07 }, SkinMm));
+		TestTrue(TEXT("Cloth 1.3 mm under the skin: through"), SkinThrough({ -0.13 }, SkinMm));
+		TestTrue(TEXT("Cloth 16 mm under the skin: through"), SkinThrough({ -1.6 }, SkinMm));
+		TestTrue(TEXT("Depth reads 16 mm"), FMath::IsNearlyEqual(SkinMm, 16.0f, 0.01f));
+		TestFalse(TEXT("Cloth 25 mm under the skin: another part"), SkinThrough({ -2.5 }, SkinMm));
+		TestFalse(TEXT("Lining under the skin, outer layer 5.5 cm away: covered"), SkinThrough({ -0.5, 5.5 }, SkinMm));
+		TestTrue(TEXT("Lining under the skin, outer layer 7 cm away: through"), SkinThrough({ -0.5, 7.0 }, SkinMm));
+		TestFalse(TEXT("Cloth facing the other way: not this skin's cloth"), SkinThrough({ -0.5 }, SkinMm, -1.0));
+		TestTrue(TEXT("Hem cloth under the skin: through by default"), SkinThrough({ -0.5 }, SkinMm, 1.0, true));
+		TestFalse(TEXT("Hem cloth under a bare foot: ignored on request"), SkinThrough({ -0.5 }, SkinMm, 1.0, true, true));
+
 		// 3d: End-to-end CompareMeshSurfaceDeformationOptics with reordered topology across opposing walls.
 		// Baseline has WallA at Y=0 (+Y) then WallB at Y=2.5 (-Y).
 		// Deformed puts WallB first then WallA displaced +2.0 cm to Y=2.0 (+Y, only 0.5 cm from opposing WallB!)

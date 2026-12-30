@@ -3036,61 +3036,12 @@ namespace ADO_NS
 				return false;
 			};
 
-			struct FGarmentShellTri { FVector P0, P1, P2, OutN; };
-			TArray<FGarmentShellTri> ShellTris;
-			constexpr double TriCellCm = 3.0;
-			TMap<FIntVector, TArray<int32, TInlineAllocator<8>>> ShellTriGrid;
-			for (int32 t = 0; t + 2 < GarmentGpu->Indices.Num(); t += 3)
-			{
-				const int32 I0 = static_cast<int32>(GarmentGpu->Indices[t]);
-				const int32 I1 = static_cast<int32>(GarmentGpu->Indices[t + 1]);
-				const int32 I2 = static_cast<int32>(GarmentGpu->Indices[t + 2]);
-				if (!IsValidVert(*GarmentGpu, I0) || !IsValidVert(*GarmentGpu, I1) || !IsValidVert(*GarmentGpu, I2)) continue;
-				const FVector& P0 = GarmentGpu->WorldPositions[I0];
-				const FVector& P1 = GarmentGpu->WorldPositions[I1];
-				const FVector& P2 = GarmentGpu->WorldPositions[I2];
-				FVector FN = FVector::CrossProduct(P2 - P0, P1 - P0).GetSafeNormal();
-				if (FN.IsNearlyZero()) continue;
-				if (GarmentGpu->WorldNormals.IsValidIndex(I0) && GarmentGpu->WorldNormals.IsValidIndex(I1) && GarmentGpu->WorldNormals.IsValidIndex(I2))
-				{
-					const FVector AvgVN = (GarmentGpu->WorldNormals[I0] + GarmentGpu->WorldNormals[I1] + GarmentGpu->WorldNormals[I2]).GetSafeNormal();
-					if (!AvgVN.IsNearlyZero() && FVector::DotProduct(FN, AvgVN) < 0.0) FN = -FN;
-				}
-				const FBox TriBox = (FBox(ForceInit) + P0 + P1 + P2).ExpandBy(0.2);
-				const FVector MinRel = TriBox.Min - WorldOrigin;
-				const FVector MaxRel = TriBox.Max - WorldOrigin;
-				const FIntVector CMin(FMath::FloorToInt(MinRel.X / TriCellCm), FMath::FloorToInt(MinRel.Y / TriCellCm), FMath::FloorToInt(MinRel.Z / TriCellCm));
-				const FIntVector CMax(FMath::FloorToInt(MaxRel.X / TriCellCm), FMath::FloorToInt(MaxRel.Y / TriCellCm), FMath::FloorToInt(MaxRel.Z / TriCellCm));
-				if ((CMax.X - CMin.X) > 32 || (CMax.Y - CMin.Y) > 32 || (CMax.Z - CMin.Z) > 32) continue;
-				const int32 TriIdx = ShellTris.Add({ P0, P1, P2, FN });
-				for (int32 cz = CMin.Z; cz <= CMax.Z; ++cz)
-					for (int32 cy = CMin.Y; cy <= CMax.Y; ++cy)
-						for (int32 cx = CMin.X; cx <= CMax.X; ++cx)
-							ShellTriGrid.FindOrAdd(FIntVector(cx, cy, cz)).Add(TriIdx);
-			}
+			FSurfaceTriangleGrid GarmentGrid;
+			GarmentGrid.Build(*GarmentGpu, WorldOrigin);
 
-			auto RaycastShellTri = [](const FVector& Orig, const FVector& Dir, const FGarmentShellTri& Tri, double& OutT) -> bool
-			{
-				const FVector E1 = Tri.P1 - Tri.P0;
-				const FVector E2 = Tri.P2 - Tri.P0;
-				const FVector PVec = FVector::CrossProduct(Dir, E2);
-				const double Det = FVector::DotProduct(E1, PVec);
-				if (FMath::Abs(Det) < 1.0e-8) return false;
-				const double InvDet = 1.0 / Det;
-				const FVector TVec = Orig - Tri.P0;
-				const double U = FVector::DotProduct(TVec, PVec) * InvDet;
-				if (U < -1.0e-4 || U > 1.0001) return false;
-				const FVector QVec = FVector::CrossProduct(TVec, E1);
-				const double V = FVector::DotProduct(Dir, QVec) * InvDet;
-				if (V < -1.0e-4 || (U + V) > 1.0001) return false;
-				OutT = FVector::DotProduct(E2, QVec) * InvDet;
-				return true;
-			};
-
-			auto AuditBodyGeomPoke = [&](const FActualGpuMeshReadbackData* BGeom)
+			auto AuditBodyGeomPoke = [&](const FActualGpuMeshReadbackData* BGeom, const USkinnedMeshComponent* BoneSource)
 			{
 				if (!BGeom) return;
-				TSet<int32> TestedTris;
 				for (int32 bv = 0; bv < BGeom->WorldPositions.Num(); ++bv)
 				{
 					if (!IsValidVert(*BGeom, bv) || !BGeom->WorldNormals.IsValidIndex(bv)) continue;
@@ -3101,45 +3052,8 @@ namespace ADO_NS
 					const FVector BN = BGeom->WorldNormals[bv].GetSafeNormal();
 					if (BN.IsNearlyZero()) continue;
 
-					TestedTris.Reset();
-					bool bHasOuterWallOutsideSkin = false;
-					bool bHasSubmergedOuterWallUnderSkin = false;
-					for (int32 step = -1; step <= 2; ++step)
-					{
-						const FVector SampleRel = (BP + BN * (static_cast<double>(step) * 1.35)) - WorldOrigin;
-						const FIntVector Cell(
-							FMath::FloorToInt(SampleRel.X / TriCellCm),
-							FMath::FloorToInt(SampleRel.Y / TriCellCm),
-							FMath::FloorToInt(SampleRel.Z / TriCellCm));
-						for (int32 dz = -1; dz <= 1; ++dz)
-						{
-							for (int32 dy = -1; dy <= 1; ++dy)
-							{
-								for (int32 dx = -1; dx <= 1; ++dx)
-								{
-									if (const auto* Bucket = ShellTriGrid.Find(Cell + FIntVector(dx, dy, dz)))
-									{
-										for (const int32 TIdx : *Bucket)
-										{
-											bool bAlready = false;
-											TestedTris.Add(TIdx, &bAlready);
-											if (bAlready) continue;
-											const FGarmentShellTri& GT = ShellTris[TIdx];
-											if (FVector::DotProduct(GT.OutN, BN) < 0.55) continue;
-											double HitT = 0.0;
-											if (!RaycastShellTri(BP, BN, GT, HitT)) continue;
-											// -0.10 cm (-1.0 mm) parity with GarmentFit & Ablation so coarse trapezius triangles
-											// at -0.45 mm grazing never false-fire GARMENT_BODY_POKE_THROUGH!
-											if (HitT >= -0.10 && HitT <= 4.50) bHasOuterWallOutsideSkin = true;
-											else if (HitT < -0.10 && HitT >= -1.40) bHasSubmergedOuterWallUnderSkin = true;
-										}
-									}
-								}
-							}
-						}
-						if (bHasOuterWallOutsideSkin) break;
-					}
-					if (bHasSubmergedOuterWallUnderSkin && !bHasOuterWallOutsideSkin)
+					float DepthMm = 0.0f;
+					if (GarmentGrid.IsSkinThroughCloth(BP, BN, DepthMm))
 					{
 						++Report.BodyPokeThroughVertexCount;
 						if (Report.TopOffenders.Num() < 24)
@@ -3149,15 +3063,16 @@ namespace ADO_NS
 							Off.IssueType = TEXT("BODY_POKE");
 							Off.RegionName = (Elev > BustElev + 6.0) ? TEXT("ShoulderOrUpperChest") : ((Elev < BustElev - 12.0) ? TEXT("LowerBody") : TEXT("Bust"));
 							Off.LocationCm = BP;
-							Off.SeverityMm = 1.5f;
-							Off.Detail = FString::Printf(TEXT("BodyV=%d Elev=%.1fcm World=(%.1f,%.1f,%.1f) Norm=(%.2f,%.2f,%.2f)"), bv, Elev, BP.X, BP.Y, BP.Z, BN.X, BN.Y, BN.Z);
+							Off.BoneName = FindNearestBoneName(BoneSource, BP);
+							Off.SeverityMm = DepthMm;
+							Off.Detail = FString::Printf(TEXT("BodyV=%d Depth=%.1fmm Elev=%.1fcm World=(%.1f,%.1f,%.1f) Norm=(%.2f,%.2f,%.2f)"), bv, DepthMm, Elev, BP.X, BP.Y, BP.Z, BN.X, BN.Y, BN.Z);
 							Report.TopOffenders.Add(MoveTemp(Off));
 						}
 					}
 				}
 			};
-			AuditBodyGeomPoke(BodyGpu);
-			AuditBodyGeomPoke(FaceGpu);
+			AuditBodyGeomPoke(BodyGpu, BodySkinned);
+			AuditBodyGeomPoke(FaceGpu, CompanionFaceComp);
 			if (Report.BodyPokeThroughVertexCount > 0)
 			{
 				bFailedBodyPoke = true;
