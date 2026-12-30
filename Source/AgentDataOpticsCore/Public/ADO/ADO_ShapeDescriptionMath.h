@@ -59,6 +59,7 @@ namespace ShapeDescription
 		double SecondCornerDegPerCm = 6.0;// how far a second bend stands out from the stretch before it
 		double RidgeRatio = 1.85;         // tightest bend at the top of a level outline against that outline's average
 		double RidgeDegPerCm = 12.0;
+		double RidgeWideCm = 2.8;         // a wider bend is a tightly rounded front, not a ridge: it stays in the outline's words
 		double HollowMm = 2.0;            // hollow between two bulges of one outline
 		double DepartureMm = 2.5;         // local bump or dent against the smoothed form
 	};
@@ -93,6 +94,7 @@ namespace ShapeDescription
 		double HollowMm = 0.0;
 		double HollowAtCm = 0.0;
 		std::string Words;
+		double MaxBendWideCm = 0.0;       // how long the outline stays above half of its tightest bend
 	};
 
 	struct FDeparture { double Mm = 0.0; double WideCm = 0.0; double OutCm = 0.0; double UpCm = 0.0; std::string Where; bool bLowerEdge = false; };
@@ -408,6 +410,7 @@ namespace ShapeDescription
 			if (l - f < 8) return O;
 			O.LengthCm = (l - f) * Step; int Top = f; for (int i = f; i <= l; ++i) if (K[i] > K[Top]) Top = i;
 			{ double Turn = 0, Wide = 0; for (int i = f; i <= l; ++i) if (K[i] > 2.0) { Turn += K[i]; ++Wide; } O.MeanBend = Turn / std::max(1.0, Wide); } O.MaxBend = K[Top]; O.MaxBendAtCm = S0(Top);
+			{ int p = Top, q = Top; while (p > 0 && K[p - 1] > 0.5 * K[Top]) --p; while (q + 1 < n && K[q + 1] > 0.5 * K[Top]) ++q; O.MaxBendWideCm = (q - p + 1) * Step; }
 			// the raised part: beyond it the outline belongs to the surface around the form, whose own bends are not faults
 			int hf = f, hl = l; { double Most2 = 0; for (int i = f; i <= l; ++i) Most2 = std::max(Most2, Hs[i]); while (hf < hl && Hs[hf] < 0.25 * Most2) ++hf; while (hl > hf && Hs[hl] < 0.25 * Most2) --hl; }
 			// a second corner: another local maximum, at least 3 cm from the tightest bend, with a calmer stretch between;
@@ -634,11 +637,11 @@ namespace ShapeDescription
 			for (const FSection& O : G.Sections)
 			{
 				if (O.bLevel && O.SecondCorner > L.SecondCornerDegPerCm) { ++Many; if (!Sc || O.SecondCorner > Sc->SecondCorner) Sc = &O; }
-				if (O.bLevel && O.MaxBend > L.RidgeDegPerCm && O.MaxBend > L.RidgeRatio * O.MeanBend && std::fabs(O.MaxBendAtCm) < 2) { ++Ridges; if (!Rd || O.MaxBend > Rd->MaxBend) Rd = &O; }
+				if (O.bLevel && O.MaxBend > L.RidgeDegPerCm && O.MaxBend > L.RidgeRatio * O.MeanBend && O.MaxBendWideCm < L.RidgeWideCm && std::fabs(O.MaxBendAtCm) < 2) { ++Ridges; if (!Rd || O.MaxBend > Rd->MaxBend) Rd = &O; }
 				if (O.HollowMm > L.HollowMm && (!Ho || O.HollowMm > Ho->HollowMm)) Ho = &O;
 			}
 			if (Sc) Note("SHAPE_SECOND_CORNER", Detail::Fmt("expect a second corner instead of one rounded form: %d level outline(s), clearest %+.1f cm from the centre on the outline at height %+.1f, after a stretch %.1f cm long that is nearly straight", Many, Sc->SecondCornerAtCm, Sc->AtCm, Sc->FlatCm));
-			if (Rd && Ridges > 1) Note("SHAPE_RIDGE", Detail::Fmt("expect a ridge or pointed look: the level outline at height %+.1f bends %.0f deg/cm near the centre against an average of %.0f", Rd->AtCm, Rd->MaxBend, Rd->MeanBend));
+			if (Rd && Ridges > 1) Note("SHAPE_RIDGE", Detail::Fmt("expect a ridge or pointed look: the level outline at height %+.1f bends %.0f deg/cm within %.1f cm near the centre, against an average of %.0f", Rd->AtCm, Rd->MaxBend, Rd->MaxBendWideCm, Rd->MeanBend));
 			if (Ho) Note("SHAPE_HOLLOW", Detail::Fmt("expect a hollow %.1f mm deep, %+.1f cm along the %s outline at %+.1f", Ho->HollowMm, Ho->HollowAtCm, Ho->bLevel ? "level" : "upright", Ho->AtCm));
 			for (const FDeparture& D : G.Departures) if (!D.bLowerEdge && std::fabs(D.Mm) > L.DepartureMm) { Note("SHAPE_LOCAL_BUMP", Detail::Fmt("expect a %s of %.1f mm, %s", D.Mm > 0 ? "bump" : "dent", std::fabs(D.Mm), D.Where.c_str())); break; }
 		}

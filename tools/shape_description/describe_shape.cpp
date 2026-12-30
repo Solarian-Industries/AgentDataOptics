@@ -43,9 +43,9 @@ int main(int Argc, char** Argv)
 	}
 	if (Argc > 2 && !std::strcmp(Argv[2], "--outlines"))
 	{
-		std::printf("tier,side,cut,at,length,bulges,flat,second,second_at,max,max_at,mean,hollow,hollow_at\n");
+		std::printf("tier,side,cut,at,length,bulges,flat,second,second_at,max,max_at,max_wide,mean,hollow,hollow_at\n");
 		for (const FTierResult& T : R.Tiers) for (const FRegion& G : T.Regions) for (const FSection& O : G.Sections)
-			std::printf("%s,%s,%s,%.1f,%.1f,%d,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f\n", T.Name.c_str(), G.Side.c_str(), O.bLevel ? "level" : "upright", O.AtCm, O.LengthCm, O.Bulges, O.FlatCm, O.SecondCorner, O.SecondCornerAtCm, O.MaxBend, O.MaxBendAtCm, O.MeanBend, O.HollowMm, O.HollowAtCm);
+			std::printf("%s,%s,%s,%.1f,%.1f,%d,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f\n", T.Name.c_str(), G.Side.c_str(), O.bLevel ? "level" : "upright", O.AtCm, O.LengthCm, O.Bulges, O.FlatCm, O.SecondCorner, O.SecondCornerAtCm, O.MaxBend, O.MaxBendAtCm, O.MaxBendWideCm, O.MeanBend, O.HollowMm, O.HollowAtCm);
 		return 0;
 	}
 	if (!bNotes) { for (const FTierResult& T : R.Tiers) { std::printf("== %s\n", T.Name.c_str()); for (const auto& S : T.Sentences) std::printf("%s\n", S.c_str()); } std::printf("== Growth\n"); for (const auto& S : R.Growth) std::printf("%s\n", S.c_str()); }
