@@ -1803,8 +1803,15 @@ namespace ADO_NS
 			// Cloth buckled into a pouch at the front of the waist: the shared check garment fit and drape use.
 			FClothPouchReading Pouch;
 			FClothPouchBand Band;
+			// As in MeasureFrontWaistPouch, a knee raised above its hip puts the lap in front of the waist: skip this moment.
+			auto IsHipBentPast90 = [&](int32 ThighIdx, int32 CalfIdx)
+			{
+				return ThighIdx != INDEX_NONE && CalfIdx != INDEX_NONE &&
+					FVector::DotProduct(TransformBodyBonePt(CalfIdx) - TransformBodyBonePt(ThighIdx), Band.Up) > 0.0;
+			};
 			if (LM.PelvisIdx != INDEX_NONE && LM.NeckIdx != INDEX_NONE &&
-				MakeFrontWaistBand(PelvisPtAtSample, TransformBodyBonePt(LM.NeckIdx), CharLeft, CharFwd, Band))
+				MakeFrontWaistBand(PelvisPtAtSample, TransformBodyBonePt(LM.NeckIdx), CharLeft, CharFwd, Band) &&
+				!IsHipBentPast90(LM.ThighL, LM.CalfL) && !IsHipBentPast90(LM.ThighR, LM.CalfR))
 			{
 				auto ToMesh = [](const TArray<FVector3f>& Pos, FActualGpuMeshReadbackData& Out, TFunctionRef<bool(int32)> IsUsed)
 				{

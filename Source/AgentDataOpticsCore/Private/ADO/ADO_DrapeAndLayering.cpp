@@ -1398,14 +1398,17 @@ namespace ADO_NS
 				if ((s % WaistSampleStride == 0) && OptionalCinchBeltComponent == nullptr && WeakBodySkel.IsValid() && WeakGarmentSkinned.IsValid())
 				{
 					FActualGpuMeshReadbackData TmpBody, TmpGarm;
+					// Starts as not measured, and stays that way when this pose can't be read.
+					FClothPouchReading& R = PouchReadings.AddDefaulted_GetRef();
 					if (ExtractActualWorldGeometryForPrimitive(WeakBodySkel.Get(), TmpBody) &&
 						ExtractActualWorldGeometryForPrimitive(WeakGarmentSkinned.Get(), TmpGarm))
 					{
 						const FIntrinsicCharacterFrame TmpF = DeriveIntrinsicCharacterFrame(WeakBodySkel.Get(), true);
 						FAnatomicalBustRegion TmpBust;
+						// Only used when the body has no pelvis and neck bones.
+						FClothPouchBand Band;
 						if (ResolveAnatomicalBustRegion(WeakBodySkel.Get(), TmpBody, nullptr, TmpF, TmpBust) && TmpBust.bValid)
 						{
-							FClothPouchBand Band;
 							Band.Origin = TmpF.Origin;
 							Band.Up = TmpF.UpAxis;
 							Band.Left = TmpF.LeftAxis;
@@ -1413,9 +1416,9 @@ namespace ADO_NS
 							Band.TopUpCm = TmpBust.UnderbustUp - 2.0;
 							Band.BottomUpCm = TmpBust.PelvisUp - 2.0;
 							Band.MaxAbsLeftCm = TmpBust.BustApexLatHalfSepCm * 1.25;
-							FClothPouchReading& R = PouchReadings.Add_GetRef(MeasureFrontWaistPouch(TmpGarm, WeakGarmentSkinned.Get(), TmpBody, WeakBodySkel.Get(), Band));
-							if (R.FoldTriCount > 0 || R.BulgeMm > 0.0f) R.NearestBone = FindNearestBoneName(WeakBodySkel.Get(), R.Location);
 						}
+						R = MeasureFrontWaistPouch(TmpGarm, WeakGarmentSkinned.Get(), TmpBody, WeakBodySkel.Get(), Band);
+						if (R.FoldTriCount > 0 || R.BulgeMm > 0.0f) R.NearestBone = FindNearestBoneName(WeakBodySkel.Get(), R.Location);
 					}
 				}
 			}
