@@ -735,6 +735,10 @@ struct AGENTDATAOPTICSEDITOR_API FADOGarmentFitReport
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
 	int32 WaistFoldedFlapCount = 0;
 
+	/** False when the waist could not be checked for a pouch: open front, or a hip bent past 90 degrees. The readings below are then not a pass. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	bool bWaistPouchMeasured = false;
+
 	/** How far the waist front bulges out past the body below it (mm). */
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
 	float WaistPouchBulgeMm = 0.0f;
@@ -4622,6 +4626,10 @@ struct AGENTDATAOPTICSEDITOR_API FADODrapeAndLayeringReport
 	/** Ratio LocalBustMoundReliefExcursionMm / BreastLateralSwayExcursionMm. */
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Drape")
 	float LocalBustMoundReliefRatio = 0.0f;
+
+	/** False when the waist could not be checked for a pouch in every pose sampled: open front, a belt, or a hip bent past 90 degrees. The readings below are then not a pass. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Drape")
+	bool bWaistPouchMeasured = false;
 
 	/** Peak outward anterior waist/abdomen pouch bulge (mm) ahead of the underbust-to-pelvis plumb chord (CLOTH_BUCKLED_OR_FOLDED). */
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Drape")

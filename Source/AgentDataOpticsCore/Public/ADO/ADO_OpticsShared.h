@@ -672,7 +672,7 @@ namespace ADO_NS
 
 	struct FClothPouchReading
 	{
-		/** False when the band is under 8 cm tall, holds too little cloth, or the garment is open at the front. */
+		/** False when the band is under 8 cm tall, holds too little cloth, the garment is open at the front, or a hip is bent past 90 degrees. */
 		bool bMeasured = false;
 		bool bOpenFront = false;
 		/** How far cloth stands out past a straight line between the cloth above and below it, less the same bulge in the body. */
@@ -712,6 +712,43 @@ namespace ADO_NS
 		const FActualGpuMeshReadbackData& Cloth,
 		const FActualGpuMeshReadbackData& Body,
 		const FClothPouchBand& Band);
+
+	/** Marks render vertices that move mostly with the upper arm, forearm or hand. All false when skin weights can't be read. */
+	ADO_API void BuildArmVertexMask(
+		const USkinnedMeshComponent* SkinnedComp,
+		int32 LodIdx,
+		int32 NumVerts,
+		TBitArray<>& OutIsArmVert);
+
+	/** Copies In with arm and hand vertices masked out. Returns false, leaving Out alone, when there are none to mask. */
+	ADO_API bool CopyWithoutArms(
+		const FActualGpuMeshReadbackData& In,
+		const USkinnedMeshComponent* Comp,
+		FActualGpuMeshReadbackData& Out);
+
+	/**
+	 * The one shared place to look for a waist pouch: the front of the body from just above the hips to just below the bust,
+	 * sized by the pelvis-to-neck distance, so it follows the body in any pose. All points and hints in one space.
+	 * Returns false, leaving Out alone, when the points are too close together.
+	 */
+	ADO_API bool MakeFrontWaistBand(
+		const FVector& Pelvis,
+		const FVector& Neck,
+		const FVector& LeftHint,
+		const FVector& FwdHint,
+		FClothPouchBand& Out);
+
+	/**
+	 * MeasureClothPouch at the front of the waist, for world-space geometry: takes the band from the body's bones, and
+	 * ignores arms, hands and sleeves. FallbackBand is used only when the body has no pelvis and neck bones.
+	 * Not measured (bMeasured false) with a hip bent past 90 degrees: the lap then stands further out than the belly.
+	 */
+	ADO_API FClothPouchReading MeasureFrontWaistPouch(
+		const FActualGpuMeshReadbackData& Cloth,
+		const USkinnedMeshComponent* ClothComp,
+		const FActualGpuMeshReadbackData& Body,
+		const USkinnedMeshComponent* BodyComp,
+		const FClothPouchBand& FallbackBand);
 
 	// -------------------------------------------------------------------------
 	// 5. Structured Offender Sorting & Machine-Readable SummaryJson Serialization

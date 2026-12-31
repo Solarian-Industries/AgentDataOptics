@@ -121,6 +121,9 @@ namespace ADO_NS
 		/** Ratio LocalBustMoundReliefExcursionMm / BreastLateralSwayExcursionMm. */
 		float LocalBustMoundReliefRatio = 0.0f;
 
+		/** True when the waist was checked for a pouch in every pose sampled. False: a zero below doesn't mean the waist is fine. */
+		bool bWaistPouchMeasured = false;
+
 		/** Peak outward anterior waist/abdomen pouch bulge (mm) beyond the underbust-to-pelvis chord across standing or walking stride phases. */
 		float WaistPouchOutwardBulgeMm = 0.0f;
 

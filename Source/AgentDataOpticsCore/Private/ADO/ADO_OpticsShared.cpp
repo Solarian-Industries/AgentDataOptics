@@ -30,7 +30,9 @@
 #include "Misc/App.h"
 #include "Misc/CoreDelegates.h"
 #include "RHI.h"
+#include "Rendering/SkeletalMeshLODRenderData.h"
 #include "Rendering/SkeletalMeshRenderData.h"
+#include "Rendering/SkinWeightVertexBuffer.h"
 #include "RenderingThread.h"
 #include "SceneInterface.h"
 #include "StaticMeshResources.h"
@@ -48,6 +50,26 @@ namespace ADO_NS
 {
 	namespace OpticsSharedInternal
 	{
+		static bool IsArmChainBoneName(const FString& InName)
+		{
+			const FString Low = InName.ToLower();
+			// Toe bones can carry finger names, such as pinkytoe_02_r.
+			if (Low.Contains(TEXT("toe")) || Low.Contains(TEXT("clavicle")) || Low.Contains(TEXT("pec")) || Low.Contains(TEXT("breast")) || Low.Contains(TEXT("scapula")))
+			{
+				return false;
+			}
+			// Fingers hang off a hand, and callers check parents too. "ring" and "index" alone would also match names like spring_01.
+			return Low.Contains(TEXT("upperarm")) ||
+				Low.Contains(TEXT("lowerarm")) ||
+				Low.Contains(TEXT("forearm")) ||
+				Low.Contains(TEXT("hand")) ||
+				Low.Contains(TEXT("wrist")) ||
+				Low.Contains(TEXT("elbow")) ||
+				Low.Contains(TEXT("thumb")) ||
+				Low.Contains(TEXT("pinky")) ||
+				Low.Contains(TEXT("finger"));
+		}
+
 		static bool CallChaosZeroArgBoolGetter(UObject* Obj, const TCHAR* FnName, bool& OutValue)
 		{
 			if (!IsValid(Obj)) return false;
@@ -2153,6 +2175,152 @@ namespace ADO_NS
 		Out.FoldTriCount = CountClothFoldsNotLining(Folded, Outward, Band.Origin, &FoldLocation);
 		if (Out.BulgeMm <= 0.0f) Out.Location = FoldLocation;
 		return Out;
+	}
+
+	void BuildArmVertexMask(
+		const USkinnedMeshComponent* SkinnedComp,
+		int32 LodIdx,
+		int32 NumVerts,
+		TBitArray<>& OutIsArmVert)
+	{
+		OutIsArmVert.Init(false, FMath::Max(NumVerts, 0));
+		if (!SkinnedComp || NumVerts <= 0) return;
+		const USkinnedAsset* SkAsset = SkinnedComp->GetSkinnedAsset();
+		const FSkeletalMeshRenderData* RD = SkinnedComp->GetSkeletalMeshRenderData();
+		if (!SkAsset || !RD || !RD->LODRenderData.IsValidIndex(LodIdx)) return;
+
+		const FReferenceSkeleton& RefSkel = SkAsset->GetRefSkeleton();
+		const int32 NumBones = RefSkel.GetNum();
+		TBitArray<> BoneIsArm(false, NumBones);
+		for (int32 b = 0; b < NumBones; ++b)
+		{
+			int32 Cur = b;
+			int32 Hop = 0;
+			while (Cur >= 0 && Cur < NumBones && Hop++ < NumBones)
+			{
+				if (OpticsSharedInternal::IsArmChainBoneName(RefSkel.GetBoneName(Cur).ToString()))
+				{
+					BoneIsArm[b] = true;
+					break;
+				}
+				Cur = RefSkel.GetParentIndex(Cur);
+			}
+		}
+
+		const FSkeletalMeshLODRenderData& LodRD = RD->LODRenderData[LodIdx];
+		const FSkinWeightVertexBuffer* SW = SkinnedComp->GetSkinWeightBuffer(LodIdx);
+		if (!SW || !IsSkinWeightsCPUAccessible(SW, static_cast<uint32>(NumVerts))) return;
+		const int32 MaxInf = static_cast<int32>(SW->GetMaxBoneInfluences());
+
+		for (const FSkelMeshRenderSection& Sec : LodRD.RenderSections)
+		{
+			if (Sec.bDisabled) continue;
+			const uint32 EndV = FMath::Min<uint32>(Sec.BaseVertexIndex + Sec.NumVertices, static_cast<uint32>(NumVerts));
+			for (uint32 v = Sec.BaseVertexIndex; v < EndV; ++v)
+			{
+				float ArmW = 0.0f;
+				for (int32 inf = 0; inf < MaxInf; ++inf)
+				{
+					const uint16 RawW = SW->GetBoneWeight(v, inf);
+					if (RawW == 0) continue;
+					const uint32 LocBone = SW->GetBoneIndex(v, inf);
+					if (Sec.BoneMap.IsValidIndex(static_cast<int32>(LocBone)))
+					{
+						const int32 RefBone = static_cast<int32>(Sec.BoneMap[LocBone]);
+						if (RefBone >= 0 && RefBone < NumBones && BoneIsArm[RefBone])
+						{
+							ArmW += static_cast<float>(RawW) / 65535.0f;
+						}
+					}
+				}
+				if (ArmW >= 0.45f)
+				{
+					OutIsArmVert[static_cast<int32>(v)] = true;
+				}
+			}
+		}
+	}
+
+	bool MakeFrontWaistBand(
+		const FVector& Pelvis,
+		const FVector& Neck,
+		const FVector& LeftHint,
+		const FVector& FwdHint,
+		FClothPouchBand& Out)
+	{
+		const double SpanCm = FVector::Distance(Pelvis, Neck);
+		if (!(SpanCm > 10.0)) return false;
+		const FVector Up = (Neck - Pelvis) / SpanCm;
+		const FVector Left = (LeftHint - Up * FVector::DotProduct(LeftHint, Up)).GetSafeNormal();
+		FVector Fwd = FVector::CrossProduct(Up, Left).GetSafeNormal();
+		if (Left.IsNearlyZero() || Fwd.IsNearlyZero()) return false;
+		if (FVector::DotProduct(Fwd, FwdHint) < 0.0) Fwd = -Fwd;
+		Out.Origin = Pelvis;
+		Out.Up = Up;
+		Out.Left = Left;
+		Out.Fwd = Fwd;
+		// From just above the hips to just below the bust.
+		Out.BottomUpCm = SpanCm * 0.03;
+		Out.TopUpCm = SpanCm * 0.40;
+		// Narrow enough to leave out the creases an arm presses into the sides.
+		Out.MaxAbsLeftCm = SpanCm * 0.19;
+		return true;
+	}
+
+	FClothPouchReading MeasureFrontWaistPouch(
+		const FActualGpuMeshReadbackData& Cloth,
+		const USkinnedMeshComponent* ClothComp,
+		const FActualGpuMeshReadbackData& Body,
+		const USkinnedMeshComponent* BodyComp,
+		const FClothPouchBand& FallbackBand)
+	{
+		FClothPouchBand Band = FallbackBand;
+		if (IsValid(BodyComp))
+		{
+			FHumanoidSkeletonLandmarks LM;
+			ResolveHumanoidSkeletonLandmarks(BodyComp, LM, /*bAllowRefPoseFallback=*/true);
+			if (LM.bHasPelvis && (LM.bHasNeck || LM.bHasSpineTop))
+			{
+				const FIntrinsicCharacterFrame Frame = DeriveIntrinsicCharacterFrame(BodyComp, /*bAllowRefPoseFallback=*/true);
+				MakeFrontWaistBand(LM.PelvisLoc, LM.bHasNeck ? LM.NeckLoc : LM.SpineTopLoc, Frame.LeftAxis, Frame.FwdAxis, Band);
+				// The lap would hide a pouch, so say nothing was measured instead of reading 0.
+				if (LM.bHasThighs &&
+					(FVector::DotProduct(LM.KneeLLoc - LM.ThighLLoc, Band.Up) > 0.0 ||
+					 FVector::DotProduct(LM.KneeRLoc - LM.ThighRLoc, Band.Up) > 0.0))
+				{
+					return FClothPouchReading();
+				}
+			}
+		}
+		// A hand or sleeve in front of the body is not the waist.
+		auto WithoutArms = [](const FActualGpuMeshReadbackData& In, const USkinnedMeshComponent* Comp, FActualGpuMeshReadbackData& Copy)
+			-> const FActualGpuMeshReadbackData&
+		{
+			return CopyWithoutArms(In, Comp, Copy) ? Copy : In;
+		};
+		FActualGpuMeshReadbackData ClothCopy, BodyCopy;
+		return MeasureClothPouch(WithoutArms(Cloth, ClothComp, ClothCopy), WithoutArms(Body, BodyComp, BodyCopy), Band);
+	}
+
+	bool CopyWithoutArms(
+		const FActualGpuMeshReadbackData& In,
+		const USkinnedMeshComponent* Comp,
+		FActualGpuMeshReadbackData& Out)
+	{
+		if (!IsValid(Comp) || !In.bVerticesInRenderOrder) return false;
+		TBitArray<> IsArm;
+		BuildArmVertexMask(Comp, In.ActiveLOD, In.WorldPositions.Num(), IsArm);
+		if (IsArm.Find(true) == INDEX_NONE) return false;
+		Out = In;
+		if (Out.ValidSectionVertexMask.Num() != In.WorldPositions.Num())
+		{
+			Out.ValidSectionVertexMask.Init(true, In.WorldPositions.Num());
+		}
+		for (int32 v = 0; v < IsArm.Num(); ++v)
+		{
+			if (IsArm[v]) Out.ValidSectionVertexMask[v] = false;
+		}
+		return true;
 	}
 
 	bool ConfirmInteriorPointBySignedRayWinding(

@@ -3189,6 +3189,27 @@ namespace ADO_NS
 			OutLandmarks.UpperArmLLoc, OutLandmarks.UpperArmRLoc,
 			&OutLandmarks.UpperArmLBoneIndex, &OutLandmarks.UpperArmRBoneIndex);
 
+		OutLandmarks.bHasThighs = TryAnyPair(
+			{
+				{ TEXT("thigh_l"), TEXT("thigh_r") },
+				{ TEXT("mixamorig:LeftUpLeg"), TEXT("mixamorig:RightUpLeg") },
+				{ TEXT("LeftUpperLeg"), TEXT("RightUpperLeg") },
+				{ TEXT("LeftUpLeg"), TEXT("RightUpLeg") },
+				{ TEXT("thigh.L"), TEXT("thigh.R") },
+				{ TEXT("Bip01_L_Thigh"), TEXT("Bip01_R_Thigh") }
+			},
+			OutLandmarks.ThighLLoc, OutLandmarks.ThighRLoc) &&
+			TryAnyPair(
+			{
+				{ TEXT("calf_l"), TEXT("calf_r") },
+				{ TEXT("mixamorig:LeftLeg"), TEXT("mixamorig:RightLeg") },
+				{ TEXT("LeftLowerLeg"), TEXT("RightLowerLeg") },
+				{ TEXT("LeftLeg"), TEXT("RightLeg") },
+				{ TEXT("shin.L"), TEXT("shin.R") },
+				{ TEXT("Bip01_L_Calf"), TEXT("Bip01_R_Calf") }
+			},
+			OutLandmarks.KneeLLoc, OutLandmarks.KneeRLoc);
+
 		OutLandmarks.bHasEyes = TryAnyPair(
 			{
 				{ TEXT("FACIAL_L_Eye"), TEXT("FACIAL_R_Eye") },

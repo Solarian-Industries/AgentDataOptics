@@ -1700,7 +1700,10 @@ namespace ADO_NS
 				Band.TopUpCm = UnderbustZMin - 2.0;
 				Band.BottomUpCm = WaistHipsZMin;
 				Band.MaxAbsLeftCm = TorsoHalfWidth * 0.78;
-				Pouch = MeasureClothPouch(*GarmentGeom, *BodyGeom, Band);
+				Pouch = MeasureFrontWaistPouch(
+					*GarmentGeom, Cast<USkinnedMeshComponent>(WeakGarment.Get()),
+					*BodyGeom, Cast<USkinnedMeshComponent>(WeakBody.Get()), Band);
+				Report.bWaistPouchMeasured = Pouch.bMeasured;
 				Report.WaistFoldedFlapCount = Pouch.FoldTriCount;
 				Report.WaistPouchBulgeMm = Pouch.BulgeMm;
 				Report.WaistPouchLipDeg = Pouch.LipDeg;

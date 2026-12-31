@@ -300,6 +300,7 @@ namespace ADO_NS
 		float UpperBustSlopeShelfDeg = 0.0f;
 		int32 UnderbustFoldedFlapCount = 0;
 		int32 WaistFoldedFlapCount = 0;
+		bool bWaistPouchMeasured = false;
 		float WaistPouchBulgeMm = 0.0f;
 		float WaistPouchLipDeg = 0.0f;
 		float HipTrochanterGapP90Mm = 0.0f;
