@@ -17,7 +17,7 @@ static double Dome(double U, double Z, double A, double B, double D) { const dou
 int main(int Argc, char**)
 {
 	const bool bVerbose = Argc > 1; int Bad = 0;
-	const std::set<std::string> All = {"SHAPE_EDGE_OUTLINE", "SHAPE_INNER_LEDGE", "SHAPE_MARKER_OFF_TOP", "SHAPE_MASS_OFF_MARKER", "SHAPE_SECOND_CORNER", "SHAPE_RIDGE", "SHAPE_HOLLOW", "SHAPE_LOCAL_BUMP", "SHAPE_STRAIGHT_EDGE", "SHAPE_SECOND_LEVEL"};
+	const std::set<std::string> All = {"SHAPE_EDGE_OUTLINE", "SHAPE_INNER_LEDGE", "SHAPE_MARKER_OFF_TOP", "SHAPE_MASS_OFF_MARKER", "SHAPE_SECOND_CORNER", "SHAPE_RIDGE", "SHAPE_HOLLOW", "SHAPE_LOCAL_BUMP", "SHAPE_STRAIGHT_EDGE", "SHAPE_SECOND_LEVEL", "SHAPE_TALL"};
 	const auto Clean = [](double D) { return [D](double U, double Z) { return Dome(U, Z, 9.5, 9.5, D); }; };
 	std::vector<FCase> Cases = {
 		{"clean small", Clean(1.2), {}, All}, {"clean medium", Clean(4), {}, All}, {"clean large", Clean(6), {}, All},
@@ -31,6 +31,7 @@ int main(int Argc, char**)
 		{"two straight edges", [](double U, double Z) { const double A = 40 * 3.14159265358979 / 180, Q = std::max(std::fabs(Z) * std::sin(A) + U * std::cos(A), std::hypot(U, Z) / 1.25) / 7.5; return Q < 1 ? 6 * Sq(1 - Q * Q) * (1 + Q * Q) : 0; }, {"SHAPE_STRAIGHT_EDGE"}, {}},
 		// the same, short on the inner side and with a thin layer reaching far outward behind that edge, so the middle of its reach lies outside the edge
 		{"straight edges, long tail", [](double U, double Z) { if (U < 0) U *= 2.5; if (Z > 0) Z *= 1.3; const double A = 40 * 3.14159265358979 / 180, Q = std::max(std::fabs(Z) * std::sin(A) + U * std::cos(A), std::hypot(U, Z) / 1.25) / 7.5; return (Q < 1 ? 6 * Sq(1 - Q * Q) * (1 + Q * Q) : 0) + Dome(U - 7, Z, 7.5, 6, 1); }, {"SHAPE_STRAIGHT_EDGE"}, {}},
+		{"tall and narrow", [](double U, double Z) { return Dome(U, Z, 7, 10.5, 5); }, {"SHAPE_TALL"}, {}}, {"wide and low", [](double U, double Z) { return Dome(U, Z, 9, 7, 5); }, {}, {"SHAPE_TALL"}},
 		// a full form that turns sharply into its fold, without and with a soft ridge above the fold, 2 mm high
 		{"full underside", [](double U, double Z) { return Dome(U, Z, 8.5, 8.5, 7.5); }, {}, {"SHAPE_SECOND_LEVEL"}},
 		{"second level underneath", [](double U, double Z) { return Dome(U, Z, 8.5, 8.5, 7.5) + (Z < 0 ? .2 * std::exp(-Sq((std::hypot(U, Z) - 5) / .8)) : 0); }, {"SHAPE_SECOND_LEVEL"}, {}},
@@ -95,6 +96,20 @@ int main(int Argc, char**)
 	const auto Inner = [&] { for (const FDeparture& D : Single.Tiers[0].Regions[0].Departures) { if (bVerbose) std::printf("     %.2f mm at %.1f %.1f from %.1f\n", D.Mm, D.OutCm, D.UpCm, Single.Tiers[0].Regions[0].CentreOutCm); if (std::fabs(D.OutCm + Single.Tiers[0].Regions[0].CentreOutCm) < .6 && std::fabs(D.Mm) > 1.5) return true; } return false; };
 	Check("a form on one side keeps its dent at the midline", One(Single) && !Single.Tiers[0].Regions[0].Side.empty() && Single.Tiers[0].Regions[0].Side != "middle" && Inner());
 	Check("a few moved points are still described", One(Tiny) && Tiny.Tiers[0].Regions[0].DepthCm > .2);
+	// A cap wider than the ring where it stands half as deep: its width is the cap's, not the ring's
+	const auto Mushroom = []
+	{
+		FInput In; FTier Full{"Full", {}}; const int N = 120;
+		for (int z = 0; z <= N; ++z) for (int x = 0; x <= N; ++x)
+		{
+			const double X = (x - N / 2) * .25, Z = (z - N / 2) * .25, Q = std::hypot(X, Z) / 7; In.Reference.push_back(FVec3(X + 20, 0, Z)); In.Normals.push_back(FVec3(0, 1, 0));
+			Full.P.push_back(Q < 1 ? FVec3(20 + X * (1 + 2 * std::exp(-Sq((Q - .45) / .12))), 6 * (1 - Q * Q), Z) : In.Reference.back());
+			if (x < N && z < N) { const int a = z * (N + 1) + x, b = a + 1, c = a + N + 1, d = c + 1; In.Tris.push_back({a, b, c}); In.Tris.push_back({b, d, c}); }
+		}
+		In.Tiers = {Full}; return DescribeShape(In);
+	};
+	const FResult Cap = Mushroom(); if (bVerbose && One(Cap)) std::printf("     raised %.1f high, %.1f wide\n", Cap.Tiers[0].Regions[0].RaisedHighCm, Cap.Tiers[0].Regions[0].RaisedWideCm);
+	Check("a cap wider than its neck is as wide as the cap", One(Cap) && Same(Cap.Tiers[0].Regions[0].RaisedHighCm, 9.9, .3) && Same(Cap.Tiers[0].Regions[0].RaisedWideCm, 19.4, .3));
 	// A slim triangle that overhangs all the way around, so its edge has no beginning or end, turned to several angles
 	const auto Triangle = [](double Turn)
 	{
@@ -133,17 +148,17 @@ int main(int Argc, char**)
 	bAll = true;
 	for (double Turn : {60., 90., 130.}) for (bool bLevel : {false, true})
 	{
-		const FResult R = Ball(Turn, bLevel); bool Is = false; for (const FNote& X : R.Notes) Is |= X.Code == "SHAPE_SECOND_LEVEL"; bAll &= One(R) && Is == bLevel;
+		const FResult R = Ball(Turn, bLevel); bool Is = false; for (const FNote& X : R.Notes) { Is |= X.Code == "SHAPE_SECOND_LEVEL"; bAll &= X.Code != "SHAPE_TALL"; } bAll &= One(R) && Is == bLevel; // round, so not tall however far it turns
 		if (bVerbose && One(R)) { const FRegion& G = R.Tiers[0].Regions[0]; std::printf("     turned %.0f: second level %.2f, %.1f to fold, faces %.0f %s\n", Turn, G.TerraceShare, G.TerraceFoldCm, G.FacingOutDeg, R.Frame.c_str()); }
 	}
 	Check("a second level on a closed form that faces sideways", bAll);
 	// A full form that hangs over its fold. Its outline below the marker is laid out by how much it bends: evenly down the front, then a tight
 	// turn that carries the skin under, then straight back up to the fold. With a second level, the front goes nearly straight and bends again
 	struct FHang { std::vector<double> Down, Out; double Hang = 0, LevelDown = 0; }; // against the length along the skin, from the marker to the fold
-	const auto Hanging = [](bool bLevel)
+	const auto Hanging = [](bool bLevel, double End)
 	{
 		FHang O; const double Step = .01; double Face = 0, D = 0, H = 0, Low = 0;
-		for (double s = 0; s < 16; s += Step)
+		for (double s = 0; s < End; s += Step)
 		{
 			O.Down.push_back(D); O.Out.push_back(H); if (s < 8.75) O.LevelDown = D; Low = std::max(Low, D);
 			Face += Step * (s < 11 ? !bLevel || s < 6 || s > 9.5 ? 5 : s < 7.5 ? 1 : s > 8 ? 9 : 5 : s < 13.8 ? 30 : 0); D += Step * std::cos(Face / Degrees(1)); H -= Step * std::sin(Face / Degrees(1));
@@ -152,9 +167,9 @@ int main(int Argc, char**)
 		O.Hang = Low - D; return O;
 	};
 	// Last, a tall form with that outline on its outer side: it bulges sideways past its base, and nothing hangs
-	for (int Kind : {0, 1, 2})
+	for (int Kind : {0, 1, 2, 3, 4})
 	{
-		const bool bLevel = Kind == 1, bOutward = Kind == 2; const FHang F = Hanging(bLevel); const double Rim = F.Down.back(), Deep = F.Out[0]; FInput In; FTier Full{"Full", {}}; const double S = .25; const int NU = 200, NZ = 160;
+		const bool bLevel = Kind == 1 || Kind == 4, bOutward = Kind == 2, bFar = Kind > 2; const FHang F = Hanging(bLevel, bFar ? 18.5 : 16); const double Rim = F.Down.back(), Deep = F.Out[0]; FInput In; FTier Full{"Full", {}}; const double S = .25; const int NU = 200, NZ = 160;
 		for (int z = 0; z <= NZ; ++z) for (int u = 0; u <= NU; ++u)
 		{
 			const double U = (u - NU / 2) * S, Z = (z - NZ / 2) * S, V = std::fabs(U) - 10, R = std::hypot(V, Z), Q = R / Rim; double Far = R, H = 0; const double Tall = bOutward && std::fabs(V) < Rim ? Detail::Smooth01((19 - std::fabs(Z)) / 4) : 0;
@@ -180,7 +195,7 @@ int main(int Argc, char**)
 			if (bVerbose) { std::printf("     hangs %.2f (built %.2f), second level %.2f at %.1f (planted %.1f)\n", G.HangCm, F.Hang, G.TerraceShare, G.TerraceUpCm, -F.LevelDown); for (const FSection& O : G.Sections) if (O.bLevel) std::printf("     level %+.1f: second corner %.1f at %+.1f\n", O.AtCm, O.SecondCorner, O.SecondCornerAtCm); }
 		}
 		if (bVerbose && R.bValid) { for (const auto& X : R.Tiers[0].Sentences) std::printf("     %s\n", X.c_str()); for (const FNote& X : R.Notes) std::printf("     [%s %s] %s\n", X.Code.c_str(), X.Side.c_str(), X.Text.c_str()); }
-		Check(bOutward ? "bulging outward past its base is not hanging" : bLevel ? "a second level on the front of a hanging form" : "a form that hangs over its fold", Ok);
+		Check(bFar ? bLevel ? "a second level on the front of a form that hangs far" : "a form that hangs far over its fold" : bOutward ? "bulging outward past its base is not hanging" : bLevel ? "a second level on the front of a hanging form" : "a form that hangs over its fold", Ok);
 	}
 	return Bad ? 1 : 0;
 }

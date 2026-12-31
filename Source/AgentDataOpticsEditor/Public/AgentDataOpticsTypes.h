@@ -5060,6 +5060,13 @@ struct AGENTDATAOPTICSEDITOR_API FADOShapeRegionSample
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Morphology")
 	float HangCm = 0.0f;
 
+	/** Height and width, seen from the front, of the part that stands out more than half the full depth. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Morphology")
+	float RaisedHeightCm = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Morphology")
+	float RaisedWidthCm = 0.0f;
+
 	/** How far the skin tilts where the morph stops, away from the lower side. */
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Morphology")
 	float EdgeSlopeDeg = 0.0f;
