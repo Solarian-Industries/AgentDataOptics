@@ -132,6 +132,7 @@ namespace ShapeDescription
 		double MassOutCm = 0.0, MassUpCm = 0.0; // middle of the front half
 		double FarOutCm = 0.0, FarUpCm = 0.0;   // point furthest from the reference surface
 		double FoldDeg = 0.0, FoldDownCm = 0.0; // sharpest inward turn below, over 1 cm, and how far below the centre
+		double HangCm = 0.0;              // how far the lowest point of the form lies below the fold it hides; 0 when the skin runs into the fold without passing under
 		double EdgeSlopeDeg = 0.0, EdgeStepMm = 0.0; std::string EdgeWhere;
 		double LedgeDeg = 0.0, LedgeShare = 0.0; std::string LedgeWhere;
 		double TerraceShare = 0.0, TerraceUpCm = 0.0, TerraceFoldCm = 0.0; // a second outward bend on the underside: in what share of downward cuts, and typically how high above the centre (below is negative) and how far from the fold
@@ -413,11 +414,15 @@ namespace ShapeDescription
 			}
 		}
 
+		// an outline looks straight where it bends less than this (degrees per cm) for at least this long
+		static constexpr double StraightBend = 2.0, StraightCm = 0.8;
+
 		/** One cut through a region, resampled evenly from inner to outer or from bottom to top. */
 		struct FTrace
 		{
 			double Step = 0.2;
-			std::vector<double> X, Y, NX, NY, X0, Y0, Hs, K, K0; // position, normal, reference position, height, and bend in deg/cm now and in the reference
+			std::vector<double> X, Y, NX, NY, X0, Y0, Hs, K, K0; // position (evened out over 0.5 cm), normal, reference position, height, and bend in deg/cm now and in the reference
+			std::vector<double> RawY;                            // as cut: evening out rounds off a tight fold
 			int Num() const { return static_cast<int>(X.size()); }
 		};
 
@@ -482,11 +487,14 @@ namespace ShapeDescription
 				}
 				return Detail::Blur(B, 0.5 / Step);
 			};
-			O.K = Bends(X, Y); O.K0 = Bends(X0, Y0);
+			O.RawY = Y; O.K = Bends(X, Y); O.K0 = Bends(X0, Y0);
 			return O;
 		}
 
-		FSection Outline(const FPositions& P, const FPositions& N, const FPositions& B0, const std::vector<double>& H, const FSide& S, bool bLevel, double Offset, const FVec3& C, const FVec3& Side, double Edge) const
+		/** The highest fold hidden behind a hanging part, inward and outward of the centre, as height above the centre. */
+		struct FHidden { double InnerCm = -1e18, OuterCm = -1e18; };
+
+		FSection Outline(const FPositions& P, const FPositions& N, const FPositions& B0, const std::vector<double>& H, const FSide& S, bool bLevel, double Offset, const FVec3& C, const FVec3& Side, double Edge, const FHidden& Hidden) const
 		{
 			FSection O; O.bLevel = bLevel; O.AtCm = Offset;
 			const FTrace R = Trace(P, N, B0, H, S, bLevel, Offset, C, Side, Edge); const int n = R.Num(); if (n == 0) return O;
@@ -503,21 +511,27 @@ namespace ShapeDescription
 			// the raised part: beyond it the outline belongs to the surface around the form, whose own bends are not faults
 			int hf = f, hl = l; { double Most2 = 0; for (int i = f; i <= l; ++i) Most2 = std::max(Most2, Hs[i]); while (hf < hl && Hs[hf] < 0.25 * Most2) ++hf; while (hl > hf && Hs[hl] < 0.25 * Most2) --hl; }
 			// a second corner: another local maximum, at least 3 cm from the tightest bend, with a calmer stretch between;
-			// less any second corner the reference already had there
-			for (int i = hf + 1; i < hl; ++i) if (std::abs(i - Top) * Step >= 3.0 && K[i] >= K[i - 1] && K[i] >= K[i + 1])
+			// less any second corner the reference already had there. Below its hidden fold a hanging part is cut all the way around, and
+			// where that outline turns out of sight it bends as any closed outline must: its ends are not corners
+			const auto IsEnd = [&](int i) { return bLevel && Offset < (i < Mid ? Hidden.InnerCm : Hidden.OuterCm) && NX[i] * Side.Y * -S.Sign + NY[i] * Side.X * S.Sign < 0.5 * std::hypot(NX[i], NY[i]); };
+			int Main = -1; for (int i = f; i <= l; ++i) if (!IsEnd(i) && (Main < 0 || K[i] > K[Main])) Main = i;
+			for (int i = hf + 1; i < hl && Main >= 0; ++i) if (std::abs(i - Main) * Step >= 3.0 && K[i] >= K[i - 1] && K[i] >= K[i + 1] && !IsEnd(i))
 			{
-				double Lo = K[i], Lo0 = K0[i]; for (int j = std::min(i, Top); j <= std::max(i, Top); ++j) { Lo = std::min(Lo, K[j]); Lo0 = std::min(Lo0, K0[j]); }
+				// two corners are only seen as two when the outline between them looks straight, or hollow, for a while
+				int Run = 0, Straight = 0; for (int j = std::min(i, Main); j <= std::max(i, Main); ++j) { Run = K[j] > StraightBend ? 0 : Run + 1; Straight = std::max(Straight, Run); }
+				if (Straight * Step < StraightCm) continue;
+				double Lo = K[i], Lo0 = K0[i]; for (int j = std::min(i, Main); j <= std::max(i, Main); ++j) { Lo = std::min(Lo, K[j]); Lo0 = std::min(Lo0, K0[j]); }
 				double Was = Lo0; for (int j = std::max(0, i - 5); j <= std::min(n - 1, i + 5); ++j) Was = std::max(Was, K0[j]);
 				const double Rise = K[i] - Lo - (Was - Lo0); if (Rise > O.SecondCorner) { O.SecondCorner = Rise; O.SecondCornerAtCm = S0(i); }
 			}
 			std::string W; int i = f; bool bIn = false;
 			while (i <= l)
 			{
-				const int Kind = K[i] > 2.0 ? 1 : K[i] < -2.0 ? -1 : 0; int j = i; double Turn = 0, Peak = 0; int Pk = i;
-				while (j <= l && (K[j] > 2.0 ? 1 : K[j] < -2.0 ? -1 : 0) == Kind) { Turn += K[j] * Step; if (std::fabs(K[j]) > Peak) { Peak = std::fabs(K[j]); Pk = j; } ++j; }
+				const int Kind = K[i] > StraightBend ? 1 : K[i] < -StraightBend ? -1 : 0; int j = i; double Turn = 0, Peak = 0; int Pk = i;
+				while (j <= l && (K[j] > StraightBend ? 1 : K[j] < -StraightBend ? -1 : 0) == Kind) { Turn += K[j] * Step; if (std::fabs(K[j]) > Peak) { Peak = std::fabs(K[j]); Pk = j; } ++j; }
 				const double Len = (j - i) * Step;
 				if (Kind == 1 && Turn > 12) { if (!bIn) ++O.Bulges; bIn = true; W += Detail::Fmt("%sbends %.0f deg over %.1f cm (tightest %.0f deg/cm at %+.1f)", W.empty() ? "" : ", then ", Turn, Len, Peak, S0(Pk)); }
-				else if (Kind <= 0 && Len >= 0.8)
+				else if (Kind <= 0 && Len >= StraightCm)
 				{
 					if (Kind == 0) { if (Len > O.FlatCm) { O.FlatCm = Len; O.FlatAtCm = S0((i + j) / 2); } W += Detail::Fmt("%snearly straight for %.1f cm at %+.1f", W.empty() ? "" : ", then ", Len, S0((i + j) / 2)); }
 					bIn = false;
@@ -595,11 +609,11 @@ namespace ShapeDescription
 
 			if (Peak > 1.0)
 			{
-				for (double k : {-0.6, -0.3, 0.0, 0.3, 0.6}) { FSection O = Outline(P, PN, B0, H, S, true, k * (k < 0 ? G.LowerCm : G.UpperCm), C, Out, Edge); if (O.LengthCm > 0) G.Sections.push_back(O); }
-				for (double k : {-0.6, -0.3, 0.0, 0.3, 0.6}) { FSection O = Outline(P, PN, B0, H, S, false, k * (k < 0 ? G.InnerCm : G.OuterCm), C, Out, Edge); if (O.LengthCm > 0) G.Sections.push_back(O); }
+				const FHidden Hidden = Terrace(P, PN, B0, H, S, C, Out, Edge, G);
+				for (double k : {-0.6, -0.3, 0.0, 0.3, 0.6}) { FSection O = Outline(P, PN, B0, H, S, true, k * (k < 0 ? G.LowerCm : G.UpperCm), C, Out, Edge, Hidden); if (O.LengthCm > 0) G.Sections.push_back(O); }
+				for (double k : {-0.6, -0.3, 0.0, 0.3, 0.6}) { FSection O = Outline(P, PN, B0, H, S, false, k * (k < 0 ? G.InnerCm : G.OuterCm), C, Out, Edge, Hidden); if (O.LengthCm > 0) G.Sections.push_back(O); }
 				Fold(P, PN, H, S, C, Out, G);
 				Lines(P, PN, B0, H, S, C, Edge, Peak, G);
-				Terrace(P, PN, B0, H, S, C, Out, Edge, G);
 			}
 			EdgeOutline(Tier, S, G);
 			Ledges(H, S, G, Peak);
@@ -720,31 +734,61 @@ namespace ShapeDescription
 		 * and curves again well before the fold, which reads as a line along the bottom. Cuts fan out downward from the centre, from
 		 * 20 deg inward to 40 deg outward, square to the way the form faces: straight ahead they would run past the fold of a form
 		 * that faces sideways.
+		 * A form that hangs passes under before it reaches its fold. The turn that carries the skin under is the lower edge of the form,
+		 * not a second level, and nothing beyond it is seen: there only the skin between the marker and that turn is searched.
+		 * The same cuts tell how far it hangs: going down, how far the skin climbs again.
 		 */
-		void Terrace(const FPositions& P, const FPositions& N, const FPositions& B0, const std::vector<double>& H, const FSide& S, const FVec3& C, const FVec3& Out, double Edge, FRegion& G) const
+		FHidden Terrace(const FPositions& P, const FPositions& N, const FPositions& B0, const std::vector<double>& H, const FSide& S, const FVec3& C, const FVec3& Out, double Edge, FRegion& G) const
 		{
-			const FVec3 Fore(-Out.Y * S.Sign, Out.X * S.Sign, 0); std::vector<double> Up, Away; int Cuts = 0;
+			const FVec3 Fore(-Out.Y * S.Sign, Out.X * S.Sign, 0); std::vector<double> Up, Away; int Cuts = 0; FHidden Hidden;
 			for (int a = -20; a <= 40; a += 5)
 			{
 				++Cuts; const double r = a / Degrees(1.0); const FVec3 Z(0, 0, 1), Rise = Z * std::cos(r) - Out * std::sin(r), Plane = Out * std::cos(r) + Z * std::sin(r);
 				const FTrace R = Trace(P, N, B0, H, S, Plane, Fore, Rise, Rise, Dot(C, Plane), Edge); const int n = R.Num(); if (n == 0) continue;
 				// this cut from the centre (Top) down to the fold, the tightest inward bend below it
 				const double Cx = Dot(C, Fore), Cy = Dot(C, Rise); int Top = 0; for (int i = 0; i < n; ++i) if (std::hypot(R.X[i] - Cx, R.Y[i] - Cy) < std::hypot(R.X[Top] - Cx, R.Y[Top] - Cy)) Top = i;
+				{
+					int Low = Top, High = Top; double Climb = 0; for (int i = Top; i >= 0; --i) { if (R.RawY[i] < R.RawY[Low]) Low = i; if (R.RawY[i] - R.RawY[Low] > Climb) { Climb = R.RawY[i] - R.RawY[Low]; High = i; } }
+					Climb *= Rise.Z;
+					if (Climb > 0.05) // less is within what the resampling can tell
+					{
+						G.HangCm = std::max(G.HangCm, Climb); const double At = (R.RawY[High] - Cy) * Rise.Z;
+						if (a <= 0) Hidden.InnerCm = std::max(Hidden.InnerCm, At);
+						if (a >= 0) Hidden.OuterCm = std::max(Hidden.OuterCm, At);
+					}
+				}
 				int Fd = Top; for (int i = 2; i < Top; ++i) if (R.K[i] < R.K[Fd]) Fd = i;
 				if (Fd == Top || R.K[Fd] > -5) continue;
+				// does the skin pass under, or come within 5 deg of straight down? Then search from where that turn begins, going up: where the skin
+				// bends less than half as much as at the tightest point of the turn. The main curve must then show below the skin that was
+				// bridged under the marker, whose own rounding is not the form's. Without such a place the skin goes under in one long curve,
+				// not in a turn of its own, and is searched like any other
+				int From = Fd, To = Top; const double Under = 85.0;
+				{
+					std::vector<double> Down(Top + 1); Down[Top] = Degrees(std::atan2(-R.NY[Top], R.NX[Top])); double Most = Down[Top];
+					for (int i = Top - 1; i >= Fd; --i) { Down[i] = Down[i + 1] + 0.5 * R.Step * (R.K[i] + R.K[i + 1]); Most = std::max(Most, Down[i]); }
+					if (Most >= Under)
+					{
+						const int Below = std::max(Fd, Top - (G.bHasMarker ? static_cast<int>(1.7 * I.MarkerRadiusCm / R.Step) : 0));
+						int Turn = Top; while (Turn > Fd && Down[Turn] < std::min(Most, 90.0)) --Turn;
+						for (double Tight = R.K[Turn]; Turn < Below && R.K[Turn] >= 0.5 * Tight; ++Turn) Tight = std::max(Tight, R.K[Turn]);
+						if (Turn < Below) { From = Turn; To = Below; }
+					}
+				}
 				// the clearest second bend: up from the fold it must rise to a peak, drop again, and rise into the main curve
 				double Best = 0; int At = -1;
-				for (int i = Fd + 1; i < Top; ++i)
+				for (int i = From + 1; i < To; ++i)
 				{
 					if (R.K[i] < R.K[i - 1] || R.K[i] <= R.K[i + 1]) continue;
-					double Low = R.K[i], Rises = 0; for (int j = i; j <= Top; ++j) { if (R.K[j] > R.K[i]) { Rises = std::max(Rises, R.K[j] - Low); break; } Low = std::min(Low, R.K[j]); Rises = std::max(Rises, R.K[j] - Low); }
+					double Low = R.K[i], Rises = 0; for (int j = i; j <= To; ++j) { if (R.K[j] > R.K[i]) { Rises = std::max(Rises, R.K[j] - Low); break; } Low = std::min(Low, R.K[j]); Rises = std::max(Rises, R.K[j] - Low); }
 					const double Clear = std::min(R.K[i] - Low, Rises); if (Clear > Best) { Best = Clear; At = i; }
 				}
 				if (Best < 0.7 || (At - Fd) * R.Step < 1.0 || At - Fd > Top - At) continue; // in the half nearer the fold
 				Up.push_back(Dot(C, Plane) * Plane.Z + R.Y[At] * Rise.Z - C.Z); Away.push_back((At - Fd) * R.Step);
 			}
-			G.TerraceShare = static_cast<double>(Up.size()) / Cuts; if (Up.empty()) return;
+			G.TerraceShare = static_cast<double>(Up.size()) / Cuts; if (Up.empty()) return Hidden;
 			std::sort(Up.begin(), Up.end()); std::sort(Away.begin(), Away.end()); G.TerraceUpCm = Up[Up.size() / 2]; G.TerraceFoldCm = Away[Away.size() / 2];
+			return Hidden;
 		}
 
 		/** Sharpest inward turn below the centre: angle between the skin 0.5 cm to either side, along the upright outline through the centre. */
@@ -851,6 +895,7 @@ namespace ShapeDescription
 			if (G.bHasMarker) S.push_back("Compared with the marker, the highest point is " + Offset(G.TopOutCm, G.TopUpCm) + ", the middle of the front half is " + Offset(G.MassOutCm, G.MassUpCm) + ", and the point furthest from the reference is " + Offset(G.FarOutCm, G.FarUpCm) + Detail::Fmt(". The marker itself faces %.0f deg outward and %.0f deg %s.", G.MarkerOutDeg, std::fabs(G.MarkerUpDeg), G.MarkerUpDeg >= 0 ? "up" : "down"));
 			else S.push_back("Compared with the top, the middle of the front half is " + Offset(G.MassOutCm, G.MassUpCm) + ".");
 			if (G.FoldDeg > 5) S.push_back(Detail::Fmt("Below, the skin turns inward by up to %.0f deg within about 1.4 cm, %.1f cm under the %s.", G.FoldDeg, G.FoldDownCm, Ce)); else if (G.DepthCm > 1) S.push_back("Below, it runs out softly without a fold.");
+			if (G.HangCm > 0) S.push_back(Detail::Fmt("It hangs: its lowest point is %.1f cm below the fold it hides.", G.HangCm));
 			S.push_back(Detail::Fmt("Where the morph stops, the skin tilts by up to %.0f deg (%.1f mm step), %s.", G.EdgeSlopeDeg, G.EdgeStepMm, G.EdgeWhere.c_str()));
 			for (const FSection& O : G.Sections) S.push_back(Detail::Fmt("%s outline %+.1f cm: ", O.bLevel ? "Level" : "Upright", O.AtCm) + (O.Words.empty() ? "no clear bend" : O.Words) + ".");
 			for (const FDeparture& D : G.Departures) if (std::fabs(D.Mm) >= 1.5) S.push_back(Detail::Fmt("%s of %.1f mm, about %.1f cm wide, %s%s.", D.Mm > 0 ? "Bump" : "Dent", std::fabs(D.Mm), D.WideCm, D.Where.c_str(), D.bLowerEdge ? " (near the lower fold, where a sharp turn is normal)" : ""));
@@ -898,7 +943,7 @@ namespace ShapeDescription
 		{
 			std::string S; const auto Add = [&](const char* What, double X, double Y, double Least, const char* Unit) { if (std::fabs(X - Y) >= Least) S += Detail::Fmt("%s%s %.1f to %.1f%s", S.empty() ? "" : ", ", What, Y, X, Unit); };
 			Add("volume", a.VolumeMl, b.VolumeMl, std::max(3.0, 0.02 * b.VolumeMl), " mL"); Add("depth", a.DepthCm, b.DepthCm, 0.2, " cm"); Add("inward reach", a.InnerCm, b.InnerCm, 0.4, " cm"); Add("outward reach", a.OuterCm, b.OuterCm, 0.4, " cm");
-			Add("upward reach", a.UpperCm, b.UpperCm, 0.4, " cm"); Add("downward reach", a.LowerCm, b.LowerCm, 0.4, " cm"); Add("height of the centre", a.CentreUpCm, b.CentreUpCm, 0.3, " cm"); Add("distance from the midline", a.CentreOutCm, b.CentreOutCm, 0.3, " cm");
+			Add("upward reach", a.UpperCm, b.UpperCm, 0.4, " cm"); Add("downward reach", a.LowerCm, b.LowerCm, 0.4, " cm"); Add("hang", a.HangCm, b.HangCm, 0.2, " cm"); Add("height of the centre", a.CentreUpCm, b.CentreUpCm, 0.3, " cm"); Add("distance from the midline", a.CentreOutCm, b.CentreOutCm, 0.3, " cm");
 			Add("share outward of the centre", 100 * a.OuterShare, 100 * b.OuterShare, 3, "%"); Add("share above the centre", 100 * a.UpperShare, 100 * b.UpperShare, 3, "%"); Add("middle of the front half outward", a.MassOutCm, b.MassOutCm, 0.2, " cm"); Add("tilt where the morph stops", a.EdgeSlopeDeg, b.EdgeSlopeDeg, 4, " deg");
 			const auto Has = [&](const FResult& R, const std::string& Code) { for (const FNote& N : R.Notes) if (N.Code == Code && N.Tier == A.Name && N.Side == a.Side) return true; return false; };
 			std::string New, Gone; for (const FNote& N : Now.Notes) if (N.Tier == A.Name && N.Side == a.Side && !Has(Before, N.Code)) New += " " + N.Code; for (const FNote& N : Before.Notes) if (N.Tier == A.Name && N.Side == a.Side && !Has(Now, N.Code)) Gone += " " + N.Code;
