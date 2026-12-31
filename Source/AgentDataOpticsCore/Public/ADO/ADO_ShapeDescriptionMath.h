@@ -1021,10 +1021,10 @@ namespace ShapeDescription
 		}
 
 		/** Not at the fold under the form, nor in the groove between a pair: both turn inward by nature. Where the fold was not found, all skin below the centre may be it. */
-		bool AwayFromFold(const FVec3& p, const FVec3& C, const FSide& S, const FRegion& G) const
+		bool AwayFromFold(const FVec3& p, const FVec3& C, const FSide& S, const FRegion& G, bool bAskFold = true) const
 		{
-			if (!S.bMiddle && p.X * S.Sign < 1.0) return false;
-			if (G.FoldLine.empty()) return p.Z > C.Z;
+			if (Sides.size() > 1 && p.X * S.Sign < 1.0) return false;
+			if (G.FoldLine.empty()) return !bAskFold || p.Z > C.Z;
 			for (const FFoldCut& X : G.FoldLine) if (Length(p - X.P) < 1.5) return false;
 			return true;
 		}
@@ -1043,7 +1043,7 @@ namespace ShapeDescription
 			for (size_t t = 0; t < T.size(); ++t)
 			{
 				const FVec3 p = (P[T[t][0]] + P[T[t][1]] + P[T[t][2]]) * (1.0 / 3); double Moved = 0; bool bMine = true; for (int v : T[t]) { Moved = std::max(Moved, Length(P[v] - B0[v])); bMine &= RefA[v] > 0 && (S.bMiddle || Ref[v].X * S.Sign > 0); }
-				if (!bMine || Moved < Edge || !Over(P, t) || Over(B0, t) || !AwayFromFold(p, C, S, G)) continue;
+				if (!bMine || Moved < Edge || !Over(P, t) || Over(B0, t) || !AwayFromFold(p, C, S, G, false)) continue; // a smooth fold turns no face over, so without a known fold all skin is searched
 				++G.FoldedFaces; const double a = Length(Normal(P, t)); if (a > Most) { Most = a; G.FoldedOutCm = Dot(p - C, Out); G.FoldedUpCm = Dot(p - C, Up); }
 			}
 		}

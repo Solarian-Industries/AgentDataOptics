@@ -232,20 +232,20 @@ int main(int Argc, char**)
 		Check("a crease on a form that faces upward", Ok);
 	}
 	// One point of a clean form pushed past its neighbours, so a face or two turn over: far too small for the outlines and fits
-	for (bool bPinch : {false, true})
+	for (int Kind : {0, 1, 2, 3}) // without it, above, low on a form too shallow to look for a fold on, and close to the midline: a form on one side has no groove there
 	{
-		FInput In; FTier Full{"Full", {}}; const double S = .5; const int M = 60; int At = -1;
+		const bool bPinch = Kind > 0; const double Deep = Kind == 2 ? .8 : 4, X0 = Kind == 3 ? 5 : 15, AtU = Kind == 3 ? -4 : 3, Push = Kind == 3 ? -1 : .6, AtZ = Kind == 2 ? -4 : Kind == 3 ? 0 : 4; FInput In; FTier Full{"Full", {}}; const double S = .5; const int M = 60; int At = -1;
 		for (int z = 0; z <= M; ++z) for (int u = 0; u <= M; ++u)
 		{
-			const double U = 15 + (u - M / 2) * S, Z = (z - M / 2) * S; In.Reference.push_back({U, 0, Z}); In.Normals.push_back({0, 1, 0}); Full.P.push_back({U, Dome(U - 15, Z, 9.5, 9.5, 4), Z});
+			const double U = X0 + (u - M / 2) * S, Z = (z - M / 2) * S; In.Reference.push_back({U, 0, Z}); In.Normals.push_back({0, 1, 0}); Full.P.push_back({U, Dome(U - X0, Z, 9.5, 9.5, Deep), Z});
 			if (u == M / 2 && z == M / 2) In.Markers.push_back(static_cast<int>(In.Reference.size()) - 1);
-			if (u == M / 2 + 6 && z == M / 2 + 8) At = static_cast<int>(In.Reference.size()) - 1;
+			if (std::fabs(U - X0 - AtU) < 1e-9 && std::fabs(Z - AtZ) < 1e-9) At = static_cast<int>(In.Reference.size()) - 1;
 			if (u < M && z < M) { const int a = z * (M + 1) + u, b = a + 1, c = a + M + 1, d = c + 1; In.Tris.push_back({a, b, d}); In.Tris.push_back({a, d, c}); }
 		}
-		if (bPinch) Full.P[At] = Full.P[At] + FVec3(.6, 0, 0);
+		if (bPinch) Full.P[At] = Full.P[At] + FVec3(Push, 0, 0);
 		In.Tiers = {Full}; const FResult R = DescribeShape(In); bool Is = false; for (const FNote& X : R.Notes) Is |= X.Code == "SHAPE_FOLDED_SKIN";
-		bool Ok = R.bValid && R.Tiers[0].Regions.size() == 1 && Is == bPinch; if (Ok && bPinch) { const FRegion& G = R.Tiers[0].Regions[0]; Ok = G.FoldedFaces > 0 && std::fabs(G.FoldedOutCm - 3.3) < .5 && std::fabs(G.FoldedUpCm - 4) < .5; }
-		Check(bPinch ? "a face pushed over its neighbours" : "the same form without it", Ok);
+		bool Ok = R.bValid && R.Tiers[0].Regions.size() == 1 && Is == bPinch; if (Ok && bPinch) { const FRegion& G = R.Tiers[0].Regions[0]; Ok = G.FoldedFaces > 0 && std::fabs(G.FoldedOutCm - AtU - Push / 2) < .6 && std::fabs(G.FoldedUpCm - AtZ) < .5; }
+		Check(Kind == 0 ? "no face turned over" : Kind == 1 ? "a face pushed over its neighbours" : Kind == 2 ? "the same low on a shallow form" : "the same beside the midline on a form on one side", Ok);
 	}
 	// The same outline in upright columns that shrink to both sides, the overhang sooner than the depth, so the fold behind the form is known everywhere: it rises to both ends. Then
 	// the skin turns under almost in an edge, and last the fold turns down toward the midline, where the front reaches over it
