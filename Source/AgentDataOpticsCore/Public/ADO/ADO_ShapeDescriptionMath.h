@@ -814,7 +814,8 @@ namespace ShapeDescription
 				int Fd = Top; for (int i = 2; i < Top; ++i) if (R.K[i] < R.K[Fd]) Fd = i;
 				if (Fd == Top || R.K[Fd] > -5) continue;
 				// does the skin pass under, or come within 5 deg of straight down? Then search from where that turn begins, going up: where the skin
-				// bends less than half as much as at the tightest point of the turn, or still faces less than 65 deg down and so is in view. The main curve must then show below the skin that was
+				// bends less than half as much as at the tightest point of the turn. A bend that faces less than 65 deg down is in view, and is not part
+				// of the turn if the skin bends less than half as much somewhere between the two. The main curve must then show below the skin that was
 				// bridged under the marker, whose own rounding is not the form's. Without such a place the skin goes under in one long curve,
 				// not in a turn of its own, and is searched like any other
 				int From = Fd, To = Top; const double Under = 85.0; double Usual = 0; // the bend from the centre to where the skin faces furthest down, on average
@@ -826,7 +827,12 @@ namespace ShapeDescription
 					{
 						const int Below = std::max(Fd, Top - (G.bHasMarker ? static_cast<int>(1.7 * I.MarkerRadiusCm / R.Step) : 0));
 						int Turn = Top; while (Turn > Fd && Down[Turn] < std::min(Most, 90.0)) --Turn;
-						for (double Tight = R.K[Turn]; Turn < Below && Down[Turn] >= 65 && R.K[Turn] >= 0.5 * Tight; ++Turn) Tight = std::max(Tight, R.K[Turn]);
+						int InView = -1; double Rim = R.K[Turn];
+						for (double Tight = Rim; Turn < Below && R.K[Turn] >= 0.5 * Tight; ++Turn)
+						{
+							Tight = std::max(Tight, R.K[Turn]); Rim = std::min(Rim, R.K[Turn]); if (InView < 0 && Down[Turn] < 65) InView = Turn;
+							if (InView >= 0 && R.K[Turn] > 2 * Rim) { Turn = InView; break; }
+						}
 						if (Turn < Below) { From = Turn; To = Below; }
 					}
 				}
