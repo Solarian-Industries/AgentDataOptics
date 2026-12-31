@@ -609,11 +609,12 @@ namespace ShapeDescription
 
 			if (Peak > 1.0)
 			{
-				const FHidden Hidden = Terrace(P, PN, B0, H, S, C, Out, Edge, G);
+				const FHidden Hidden = Hang(P, PN, B0, H, S, C, Out, Edge, G);
 				for (double k : {-0.6, -0.3, 0.0, 0.3, 0.6}) { FSection O = Outline(P, PN, B0, H, S, true, k * (k < 0 ? G.LowerCm : G.UpperCm), C, Out, Edge, Hidden); if (O.LengthCm > 0) G.Sections.push_back(O); }
 				for (double k : {-0.6, -0.3, 0.0, 0.3, 0.6}) { FSection O = Outline(P, PN, B0, H, S, false, k * (k < 0 ? G.InnerCm : G.OuterCm), C, Out, Edge, Hidden); if (O.LengthCm > 0) G.Sections.push_back(O); }
 				Fold(P, PN, H, S, C, Out, G);
 				Lines(P, PN, B0, H, S, C, Edge, Peak, G);
+				Terrace(P, PN, B0, H, S, C, Out, Edge, G);
 			}
 			EdgeOutline(Tier, S, G);
 			Ledges(H, S, G, Peak);
@@ -730,33 +731,43 @@ namespace ShapeDescription
 		}
 
 		/**
+		 * How far the form hangs: going down an upright cut from the front, how far the skin climbs again behind the lowest point. Only
+		 * upright cuts can tell: a slanted one also climbs where a form merely bulges sideways past its base. The number is taken near
+		 * the centre; the cuts further out only show how high the hidden fold reaches.
+		 */
+		FHidden Hang(const FPositions& P, const FPositions& N, const FPositions& B0, const std::vector<double>& H, const FSide& S, const FVec3& C, const FVec3& Out, double Edge, FRegion& G) const
+		{
+			const FVec3 Fore(-Out.Y * S.Sign, Out.X * S.Sign, 0); FHidden Hidden;
+			for (int k = -4; k <= 4; ++k)
+			{
+				const FTrace R = Trace(P, N, B0, H, S, false, 0.15 * k * (k < 0 ? G.InnerCm : G.OuterCm), C, Out, Edge); const int n = R.Num(); if (n == 0) continue;
+				const double Cx = Dot(C, Fore); int Top = 0; for (int i = 0; i < n; ++i) if (std::hypot(R.X[i] - Cx, R.Y[i] - C.Z) < std::hypot(R.X[Top] - Cx, R.Y[Top] - C.Z)) Top = i;
+				int Low = Top, High = Top; double Climb = 0; for (int i = Top; i >= 0; --i) { if (R.RawY[i] < R.RawY[Low]) Low = i; if (R.RawY[i] - R.RawY[Low] > Climb) { Climb = R.RawY[i] - R.RawY[Low]; High = i; } }
+				if (Climb <= 0.05) continue; // less is within what the resampling can tell
+				if (std::abs(k) <= 2) G.HangCm = std::max(G.HangCm, Climb);
+				if (k <= 0) Hidden.InnerCm = std::max(Hidden.InnerCm, R.RawY[High] - C.Z);
+				if (k >= 0) Hidden.OuterCm = std::max(Hidden.OuterCm, R.RawY[High] - C.Z);
+			}
+			return Hidden;
+		}
+
+		/**
 		 * A second level on the underside: from the centre down, the skin should curve evenly into the fold. Here it curves, flattens,
 		 * and curves again well before the fold, which reads as a line along the bottom. Cuts fan out downward from the centre, from
 		 * 20 deg inward to 40 deg outward, square to the way the form faces: straight ahead they would run past the fold of a form
 		 * that faces sideways.
 		 * A form that hangs passes under before it reaches its fold. The turn that carries the skin under is the lower edge of the form,
 		 * not a second level, and nothing beyond it is seen: there only the skin between the marker and that turn is searched.
-		 * The same cuts tell how far it hangs: going down, how far the skin climbs again.
 		 */
-		FHidden Terrace(const FPositions& P, const FPositions& N, const FPositions& B0, const std::vector<double>& H, const FSide& S, const FVec3& C, const FVec3& Out, double Edge, FRegion& G) const
+		void Terrace(const FPositions& P, const FPositions& N, const FPositions& B0, const std::vector<double>& H, const FSide& S, const FVec3& C, const FVec3& Out, double Edge, FRegion& G) const
 		{
-			const FVec3 Fore(-Out.Y * S.Sign, Out.X * S.Sign, 0); std::vector<double> Up, Away; int Cuts = 0; FHidden Hidden;
+			const FVec3 Fore(-Out.Y * S.Sign, Out.X * S.Sign, 0); std::vector<double> Up, Away; int Cuts = 0;
 			for (int a = -20; a <= 40; a += 5)
 			{
 				++Cuts; const double r = a / Degrees(1.0); const FVec3 Z(0, 0, 1), Rise = Z * std::cos(r) - Out * std::sin(r), Plane = Out * std::cos(r) + Z * std::sin(r);
 				const FTrace R = Trace(P, N, B0, H, S, Plane, Fore, Rise, Rise, Dot(C, Plane), Edge); const int n = R.Num(); if (n == 0) continue;
 				// this cut from the centre (Top) down to the fold, the tightest inward bend below it
 				const double Cx = Dot(C, Fore), Cy = Dot(C, Rise); int Top = 0; for (int i = 0; i < n; ++i) if (std::hypot(R.X[i] - Cx, R.Y[i] - Cy) < std::hypot(R.X[Top] - Cx, R.Y[Top] - Cy)) Top = i;
-				{
-					int Low = Top, High = Top; double Climb = 0; for (int i = Top; i >= 0; --i) { if (R.RawY[i] < R.RawY[Low]) Low = i; if (R.RawY[i] - R.RawY[Low] > Climb) { Climb = R.RawY[i] - R.RawY[Low]; High = i; } }
-					Climb *= Rise.Z;
-					if (Climb > 0.05) // less is within what the resampling can tell
-					{
-						G.HangCm = std::max(G.HangCm, Climb); const double At = (R.RawY[High] - Cy) * Rise.Z;
-						if (a <= 0) Hidden.InnerCm = std::max(Hidden.InnerCm, At);
-						if (a >= 0) Hidden.OuterCm = std::max(Hidden.OuterCm, At);
-					}
-				}
 				int Fd = Top; for (int i = 2; i < Top; ++i) if (R.K[i] < R.K[Fd]) Fd = i;
 				if (Fd == Top || R.K[Fd] > -5) continue;
 				// does the skin pass under, or come within 5 deg of straight down? Then search from where that turn begins, going up: where the skin
@@ -786,9 +797,8 @@ namespace ShapeDescription
 				if (Best < 0.7 || (At - Fd) * R.Step < 1.0 || At - Fd > Top - At) continue; // in the half nearer the fold
 				Up.push_back(Dot(C, Plane) * Plane.Z + R.Y[At] * Rise.Z - C.Z); Away.push_back((At - Fd) * R.Step);
 			}
-			G.TerraceShare = static_cast<double>(Up.size()) / Cuts; if (Up.empty()) return Hidden;
+			G.TerraceShare = static_cast<double>(Up.size()) / Cuts; if (Up.empty()) return;
 			std::sort(Up.begin(), Up.end()); std::sort(Away.begin(), Away.end()); G.TerraceUpCm = Up[Up.size() / 2]; G.TerraceFoldCm = Away[Away.size() / 2];
-			return Hidden;
 		}
 
 		/** Sharpest inward turn below the centre: angle between the skin 0.5 cm to either side, along the upright outline through the centre. */

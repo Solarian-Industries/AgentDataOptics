@@ -151,32 +151,36 @@ int main(int Argc, char**)
 		for (double& X : O.Out) X -= H; // it ends on the wall
 		O.Hang = Low - D; return O;
 	};
-	for (bool bLevel : {false, true})
+	// Last, a tall form with that outline on its outer side: it bulges sideways past its base, and nothing hangs
+	for (int Kind : {0, 1, 2})
 	{
-		const FHang F = Hanging(bLevel); const double Rim = F.Down.back(), Deep = F.Out[0]; FInput In; FTier Full{"Full", {}}; const double S = .25; const int NU = 200, NZ = 160;
+		const bool bLevel = Kind == 1, bOutward = Kind == 2; const FHang F = Hanging(bLevel); const double Rim = F.Down.back(), Deep = F.Out[0]; FInput In; FTier Full{"Full", {}}; const double S = .25; const int NU = 200, NZ = 160;
 		for (int z = 0; z <= NZ; ++z) for (int u = 0; u <= NU; ++u)
 		{
-			const double U = (u - NU / 2) * S, Z = (z - NZ / 2) * S, V = std::fabs(U) - 10, R = std::hypot(V, Z), Q = R / Rim; double Far = R, H = 0;
-			if (Q < 1)
+			const double U = (u - NU / 2) * S, Z = (z - NZ / 2) * S, V = std::fabs(U) - 10, R = std::hypot(V, Z), Q = R / Rim; double Far = R, H = 0; const double Tall = bOutward && std::fabs(V) < Rim ? Detail::Smooth01((19 - std::fabs(Z)) / 4) : 0;
+			if (!bOutward && Q < 1)
 			{
 				// a plain dome above, blending into the hanging outline below
 				const double W = R > 0 ? Detail::Smooth01((-Z / R - .1) / .6) : 0; const size_t k = static_cast<size_t>(Q * (F.Down.size() - 1));
 				Far += W * (F.Down[k] - R); H = (1 - W) * Deep * std::pow(1 - Q * Q, 1.3) + W * F.Out[k];
 			}
-			const double K = R > 0 ? Far / R : 1; const FVec3 P = Wall(U, Z), M = Wall(U < 0 ? -10 - V * K : 10 + V * K, Z * K), N = Unit(FVec3(M.X, M.Y, 0));
-			In.Reference.push_back(P); In.Normals.push_back(Unit(FVec3(P.X, P.Y, 0))); Full.P.push_back(Q < 1 ? M + N * H : P);
+			double Wide = V; const double K = R > 0 ? Far / R : 1;
+			if (Tall > 0) { const double q = std::fabs(V) / Rim; const size_t k = static_cast<size_t>(q * (F.Down.size() - 1)); H = Tall * (V > 0 ? F.Out[k] : Deep * std::pow(1 - q * q, 1.3)); if (V > 0) Wide = V + Tall * (F.Down[k] - V); }
+			else Wide = V * K;
+			const FVec3 P = Wall(U, Z), M = Wall(U < 0 ? -10 - Wide : 10 + Wide, Z * K), N = Unit(FVec3(M.X, M.Y, 0));
+			In.Reference.push_back(P); In.Normals.push_back(Unit(FVec3(P.X, P.Y, 0))); Full.P.push_back(Q < 1 || Tall > 0 ? M + N * H : P);
 			if (R < 1e-9) In.Markers.push_back(static_cast<int>(In.Reference.size()) - 1);
 			if (u < NU && z < NZ) { const int a = z * (NU + 1) + u, b = a + 1, c = a + NU + 1, d = c + 1; if (u < NU / 2) { In.Tris.push_back({a, b, c}); In.Tris.push_back({b, d, c}); } else { In.Tris.push_back({a, b, d}); In.Tris.push_back({a, d, c}); } }
 		}
 		In.Tiers = {Full}; const FResult R = DescribeShape(In); std::set<std::string> Got; for (const FNote& X : R.Notes) Got.insert(X.Code);
-		bool Ok = R.bValid && R.Tiers[0].Regions.size() == 2 && !Got.count("SHAPE_SECOND_CORNER") && (Got.count("SHAPE_SECOND_LEVEL") > 0) == bLevel;
+		bool Ok = R.bValid && R.Tiers[0].Regions.size() == 2 && (bOutward || (!Got.count("SHAPE_SECOND_CORNER") && (Got.count("SHAPE_SECOND_LEVEL") > 0) == bLevel)); // only the hang is of interest on the tall form: its blunt lower end is a level of its own
 		if (R.bValid) for (const FRegion& G : R.Tiers[0].Regions)
 		{
-			Ok &= std::fabs(G.HangCm - F.Hang) < .2 && (!bLevel || std::fabs(G.TerraceUpCm + F.LevelDown) < 1); // the planted bend, not the turn below it
-			if (bVerbose) { std::printf("     hangs %.2f (true %.2f), second level %.2f at %.1f (planted %.1f)\n", G.HangCm, F.Hang, G.TerraceShare, G.TerraceUpCm, -F.LevelDown); for (const FSection& O : G.Sections) if (O.bLevel) std::printf("     level %+.1f: second corner %.1f at %+.1f\n", O.AtCm, O.SecondCorner, O.SecondCornerAtCm); }
+			Ok &= std::fabs(G.HangCm - (bOutward ? 0 : F.Hang)) < .2 && (!bLevel || std::fabs(G.TerraceUpCm + F.LevelDown) < 1); // the planted bend, not the turn below it
+			if (bVerbose) { std::printf("     hangs %.2f (built %.2f), second level %.2f at %.1f (planted %.1f)\n", G.HangCm, F.Hang, G.TerraceShare, G.TerraceUpCm, -F.LevelDown); for (const FSection& O : G.Sections) if (O.bLevel) std::printf("     level %+.1f: second corner %.1f at %+.1f\n", O.AtCm, O.SecondCorner, O.SecondCornerAtCm); }
 		}
 		if (bVerbose && R.bValid) { for (const auto& X : R.Tiers[0].Sentences) std::printf("     %s\n", X.c_str()); for (const FNote& X : R.Notes) std::printf("     [%s %s] %s\n", X.Code.c_str(), X.Side.c_str(), X.Text.c_str()); }
-		Check(bLevel ? "a second level on the front of a hanging form" : "a form that hangs over its fold", Ok);
+		Check(bOutward ? "bulging outward past its base is not hanging" : bLevel ? "a second level on the front of a hanging form" : "a form that hangs over its fold", Ok);
 	}
 	return Bad ? 1 : 0;
 }
