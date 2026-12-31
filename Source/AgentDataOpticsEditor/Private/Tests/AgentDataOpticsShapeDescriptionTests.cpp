@@ -169,6 +169,7 @@ bool FAgentDataOpticsShapeDescriptionTest::RunTest(const FString& Parameters)
 	AddMorph(Mesh.Get(), TEXT("Clean"), [](float X, float Z) { return Dome(X, Z, 10.0f, 4.0f); });
 	AddMorph(Mesh.Get(), TEXT("OffTop"), [](float X, float Z) { return Dome(X - 3.0f, Z, 10.0f, 4.0f); });
 	AddMorph(Mesh.Get(), TEXT("Step"), [](float X, float Z) { return X * X + Z * Z < 81.0f ? 0.5f + Dome(X, Z, 10.0f, 1.5f) : 0.0f; });
+	AddMorph(Mesh.Get(), TEXT("Crease"), [](float X, float Z) { return 5.0f * FMath::Clamp((8.0f - FMath::Sqrt(X * X + Z * Z)) / 3.0f, 0.0f, 1.0f); });
 	AddMorph(Earlier.Get(), TEXT("Clean"), [](float X, float Z) { return Dome(X, Z, 10.0f, 3.0f); });
 
 	const FADOShapeDescriptionReport Clean = Lens->DescribeMorphShape(Mesh.Get(), TEXT("Clean:0.5,Clean"), TEXT(""), TEXT("marker"));
@@ -192,6 +193,16 @@ bool FAgentDataOpticsShapeDescriptionTest::RunTest(const FString& Parameters)
 
 	const FADOShapeDescriptionReport Step = Lens->DescribeMorphShape(Mesh.Get(), TEXT("Step"));
 	TestTrue(TEXT("Step at the edge is noted"), HasNote(Step, TEXT("SHAPE_EDGE_OUTLINE")));
+
+	const FADOShapeDescriptionReport Crease = Lens->DescribeMorphShape(Mesh.Get(), TEXT("Crease"));
+	TestTrue(TEXT("A sharp crease is noted"), HasNote(Crease, TEXT("SHAPE_SHARP_BEND")));
+	if (Crease.Regions.Num() == 1)
+	{
+		const FADOShapeRegionSample& Region = Crease.Regions[0];
+		TestTrue(FString::Printf(TEXT("The crease turns %.0f deg, more than the limit"), Region.SharpBendDeg), Region.SharpBendDeg > 55.0f && Crease.SummaryJson.Contains(TEXT("sharp_bend_deg")));
+		TestTrue(TEXT("One form has no skin between a pair to report"), !Region.bHasBridge && !Crease.SummaryJson.Contains(TEXT("bridge_cm")));
+		TestEqual(TEXT("Fold numbers are in the JSON only when there is a fold"), Crease.SummaryJson.Contains(TEXT("fold_inner_end_cm")), Region.bHasFold);
+	}
 
 	const FADOShapeDescriptionReport FromClean = Lens->DescribeMorphShape(Mesh.Get(), TEXT("Clean"), TEXT("Clean"));
 	TestEqual(TEXT("A morph measured against itself moves nothing"), FromClean.FailureCode, FString(TEXT("SHAPE_NOTHING_MOVES")));
