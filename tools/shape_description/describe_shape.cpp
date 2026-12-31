@@ -14,7 +14,7 @@ using namespace ADO_NS::ShapeDescription;
 
 int main(int Argc, char** Argv)
 {
-	if (Argc < 2) { std::fprintf(stderr, "usage: describe_shape <file> [--notes | --numbers | --outlines | --lines | --edge | --underside] [marker radius]\n"); return 2; }
+	if (Argc < 2) { std::fprintf(stderr, "usage: describe_shape <file> [--notes | --numbers | --outlines | --lines | --edge | --underside | --fold] [marker radius]\n"); return 2; }
 	std::ifstream F(Argv[1]); FInput In; std::string Word; size_t N = 0;
 	while (F >> Word)
 	{
@@ -29,14 +29,17 @@ int main(int Argc, char** Argv)
 	const bool bNotes = Argc > 2 && !std::strcmp(Argv[2], "--notes"), bNumbers = Argc > 2 && !std::strcmp(Argv[2], "--numbers");
 	if (bNumbers)
 	{
-		std::printf("tier,side,move,sink,volume,outer_share,upper_share,depth,inner,outer,upper,lower,facing_out,marker_out,top_out,top_up,mass_out,mass_up,far_out,far_up,fold_deg,fold_down,edge_slope,edge_step,ledge_deg,ledge_share,second_corner,second_at,ridge_max,ridge_mean,ridge_at,hollow,worst_departure,hang,raised_high,raised_wide,raised_across\n");
+		std::printf("tier,side,move,sink,volume,outer_share,upper_share,depth,inner,outer,upper,lower,facing_out,marker_out,top_out,top_up,mass_out,mass_up,far_out,far_up,fold_deg,fold_down,edge_slope,edge_step,ledge_deg,ledge_share,second_corner,second_at,ridge_max,ridge_mean,ridge_at,hollow,worst_departure,hang,raised_high,raised_wide,raised_across,sharp_bend,sharp_out,sharp_up,bridge,fold_mid,fold_inner,fold_outer,channel_depth,channel_gap\n");
 		for (const FTierResult& T : R.Tiers) for (const FRegion& G : T.Regions)
 		{
 			double Sc = 0, ScAt = 0, Rm = 0, Rn = 0, Ra = 0, Ho = 0, De = 0;
 			for (const FSection& O : G.Sections) { if (O.bLevel && O.SecondCorner > Sc) { Sc = O.SecondCorner; ScAt = O.SecondCornerAtCm; } if (O.bLevel && std::fabs(O.MaxBendAtCm) < 2 && O.MaxBend > Rm) { Rm = O.MaxBend; Rn = O.MeanBend; Ra = O.AtCm; } Ho = std::max(Ho, O.HollowMm); }
 			for (const FDeparture& D : G.Departures) if (!D.bLowerEdge && std::fabs(D.Mm) > std::fabs(De)) De = D.Mm;
 			std::printf("%s,%s", T.Name.c_str(), G.Side.c_str());
-			for (double V : {G.MoveCm, G.SinkCm, G.VolumeMl, G.OuterShare, G.UpperShare, G.DepthCm, G.InnerCm, G.OuterCm, G.UpperCm, G.LowerCm, G.FacingOutDeg, G.MarkerOutDeg, G.TopOutCm, G.TopUpCm, G.MassOutCm, G.MassUpCm, G.FarOutCm, G.FarUpCm, G.FoldDeg, G.FoldDownCm, G.EdgeSlopeDeg, G.EdgeStepMm, G.LedgeDeg, G.LedgeShare, Sc, ScAt, Rm, Rn, Ra, Ho, De, G.HangCm, G.RaisedHighCm, G.RaisedWideCm, G.RaisedAcrossCm}) std::printf(",%.2f", V);
+			for (double V : {G.MoveCm, G.SinkCm, G.VolumeMl, G.OuterShare, G.UpperShare, G.DepthCm, G.InnerCm, G.OuterCm, G.UpperCm, G.LowerCm, G.FacingOutDeg, G.MarkerOutDeg, G.TopOutCm, G.TopUpCm, G.MassOutCm, G.MassUpCm, G.FarOutCm, G.FarUpCm, G.FoldDeg, G.FoldDownCm, G.EdgeSlopeDeg, G.EdgeStepMm, G.LedgeDeg, G.LedgeShare, Sc, ScAt, Rm, Rn, Ra, Ho, De, G.HangCm, G.RaisedHighCm, G.RaisedWideCm, G.RaisedAcrossCm, G.SharpBendDeg, G.SharpBendOutCm, G.SharpBendUpCm}) std::printf(",%.2f", V);
+			// left empty where there is no pair or no fold to measure
+			if (G.bHasBridge) std::printf(",%.2f", G.BridgeCm); else std::printf(",");
+			if (G.bHasFoldEnds) std::printf(",%.2f,%.2f,%.2f,%.2f,%.1f", G.FoldMidCm, G.FoldInnerCm, G.FoldOuterCm, G.ChannelDeepCm, G.ChannelGapMm); else std::printf(",,,,,");
 			std::printf("\n");
 		}
 		return 0;
@@ -52,6 +55,12 @@ int main(int Argc, char** Argv)
 	{
 		std::printf("tier,side,second_level_share,up_cm,to_fold_cm\n");
 		for (const FTierResult& T : R.Tiers) for (const FRegion& G : T.Regions) std::printf("%s,%s,%.2f,%.1f,%.1f\n", T.Name.c_str(), G.Side.c_str(), G.TerraceShare, G.TerraceUpCm, G.TerraceFoldCm);
+		return 0;
+	}
+	if (Argc > 2 && !std::strcmp(Argv[2], "--fold"))
+	{
+		std::printf("tier,side,along,up,channel_depth,channel_gap\n");
+		for (const FTierResult& T : R.Tiers) for (const FRegion& G : T.Regions) for (const FFoldCut& O : G.FoldLine) std::printf("%s,%s,%.2f,%.2f,%.2f,%.1f\n", T.Name.c_str(), G.Side.c_str(), O.AlongCm, O.UpCm, O.DepthCm, O.GapMm);
 		return 0;
 	}
 	if (Argc > 2 && !std::strcmp(Argv[2], "--edge"))
