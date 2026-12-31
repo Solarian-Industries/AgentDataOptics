@@ -5071,6 +5071,14 @@ struct AGENTDATAOPTICSEDITOR_API FADOShapeRegionSample
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Morphology")
 	float SharpBendDeg = 0.0f;
 
+	/** The same inward, away from the fold under the form. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Morphology")
+	float CreaseDeg = 0.0f;
+
+	/** Mesh faces turned over against the skin around them, away from that fold. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Morphology")
+	int32 FoldedFaces = 0;
+
 	/** True when a fold was found below the form. Without one the next five are 0 and mean nothing. */
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Morphology")
 	bool bHasFold = false;

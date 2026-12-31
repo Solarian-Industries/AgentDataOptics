@@ -61,6 +61,10 @@ namespace ADO_NS
 		float RaisedWidthCm = 0.0f;
 		/** Sharpest outward turn over 1 cm that the morph adds to skin in view. */
 		float SharpBendDeg = 0.0f;
+		/** The same inward, away from the fold under the form. */
+		float CreaseDeg = 0.0f;
+		/** Mesh faces turned over against the skin around them, away from that fold. */
+		int32 FoldedFaces = 0;
 		/** True when a fold was found below the form. Without one the next five are 0 and mean nothing. */
 		bool bHasFold = false;
 		/** Height of the fold at its inner and outer end against its middle; below 0 it drops toward that end. */
@@ -81,7 +85,7 @@ namespace ADO_NS
 
 	struct FShapeNote
 	{
-		/** SHAPE_EDGE_OUTLINE, SHAPE_INNER_LEDGE, SHAPE_MARKER_OFF_TOP, SHAPE_MASS_OFF_MARKER, SHAPE_SECOND_CORNER, SHAPE_RIDGE, SHAPE_HOLLOW, SHAPE_LOCAL_BUMP, SHAPE_STRAIGHT_EDGE, SHAPE_SECOND_LEVEL, SHAPE_TALL, SHAPE_SHARP_BEND, SHAPE_BRIDGE, SHAPE_FOLD_WRAP or SHAPE_GROWTH_OUT_OF_ORDER. */
+		/** SHAPE_EDGE_OUTLINE, SHAPE_INNER_LEDGE, SHAPE_MARKER_OFF_TOP, SHAPE_MASS_OFF_MARKER, SHAPE_SECOND_CORNER, SHAPE_RIDGE, SHAPE_HOLLOW, SHAPE_LOCAL_BUMP, SHAPE_STRAIGHT_EDGE, SHAPE_SECOND_LEVEL, SHAPE_TALL, SHAPE_SHARP_BEND, SHAPE_BRIDGE, SHAPE_FOLD_WRAP, SHAPE_SHARP_CREASE, SHAPE_FOLDED_SKIN or SHAPE_GROWTH_OUT_OF_ORDER. */
 		FString Code;
 		FString TierLabel;
 		FString Side;

@@ -216,7 +216,7 @@ namespace ADO_NS
 		{
 			static const TCHAR* const Known[] = {
 				TEXT("SHAPE_EDGE_OUTLINE"), TEXT("SHAPE_INNER_LEDGE"), TEXT("SHAPE_MARKER_OFF_TOP"), TEXT("SHAPE_MASS_OFF_MARKER"), TEXT("SHAPE_SECOND_CORNER"),
-				TEXT("SHAPE_RIDGE"), TEXT("SHAPE_HOLLOW"), TEXT("SHAPE_LOCAL_BUMP"), TEXT("SHAPE_STRAIGHT_EDGE"), TEXT("SHAPE_SECOND_LEVEL"), TEXT("SHAPE_TALL"), TEXT("SHAPE_SHARP_BEND"), TEXT("SHAPE_BRIDGE"), TEXT("SHAPE_FOLD_WRAP"), TEXT("SHAPE_GROWTH_OUT_OF_ORDER")};
+				TEXT("SHAPE_RIDGE"), TEXT("SHAPE_HOLLOW"), TEXT("SHAPE_LOCAL_BUMP"), TEXT("SHAPE_STRAIGHT_EDGE"), TEXT("SHAPE_SECOND_LEVEL"), TEXT("SHAPE_TALL"), TEXT("SHAPE_SHARP_BEND"), TEXT("SHAPE_BRIDGE"), TEXT("SHAPE_FOLD_WRAP"), TEXT("SHAPE_SHARP_CREASE"), TEXT("SHAPE_FOLDED_SKIN"), TEXT("SHAPE_GROWTH_OUT_OF_ORDER")};
 			const FString Wanted = ToF(Code);
 			for (const TCHAR* K : Known) if (Wanted == K) return K;
 			return Wanted;
@@ -333,6 +333,8 @@ namespace ADO_NS
 				S.RaisedHeightCm = static_cast<float>(G.RaisedHighCm);
 				S.RaisedWidthCm = static_cast<float>(G.RaisedWideCm);
 				S.SharpBendDeg = static_cast<float>(G.SharpBendDeg);
+				S.CreaseDeg = static_cast<float>(G.CreaseDeg);
+				S.FoldedFaces = G.FoldedFaces;
 				S.bHasFold = G.bHasFoldEnds;
 				S.FoldInnerEndCm = static_cast<float>(G.FoldInnerCm);
 				S.FoldOuterEndCm = static_cast<float>(G.FoldOuterCm);
@@ -355,7 +357,7 @@ namespace ADO_NS
 					{TEXT("volume_ml"), S.VolumeMl}, {TEXT("depth_cm"), S.DepthCm}, {TEXT("inner_reach_cm"), S.InnerReachCm}, {TEXT("outer_reach_cm"), S.OuterReachCm},
 					{TEXT("upper_reach_cm"), S.UpperReachCm}, {TEXT("lower_reach_cm"), S.LowerReachCm}, {TEXT("outer_volume_share"), S.OuterVolumeShare}, {TEXT("upper_volume_share"), S.UpperVolumeShare},
 					{TEXT("facing_outward_deg"), S.FacingOutwardDeg}, {TEXT("top_offset_out_cm"), S.TopOffsetOutCm}, {TEXT("top_offset_up_cm"), S.TopOffsetUpCm},
-					{TEXT("front_half_offset_out_cm"), S.FrontHalfOffsetOutCm}, {TEXT("front_half_offset_up_cm"), S.FrontHalfOffsetUpCm}, {TEXT("lower_fold_deg"), S.LowerFoldDeg}, {TEXT("hang_cm"), S.HangCm}, {TEXT("raised_height_cm"), S.RaisedHeightCm}, {TEXT("raised_width_cm"), S.RaisedWidthCm}, {TEXT("sharp_bend_deg"), S.SharpBendDeg},
+					{TEXT("front_half_offset_out_cm"), S.FrontHalfOffsetOutCm}, {TEXT("front_half_offset_up_cm"), S.FrontHalfOffsetUpCm}, {TEXT("lower_fold_deg"), S.LowerFoldDeg}, {TEXT("hang_cm"), S.HangCm}, {TEXT("raised_height_cm"), S.RaisedHeightCm}, {TEXT("raised_width_cm"), S.RaisedWidthCm}, {TEXT("sharp_bend_deg"), S.SharpBendDeg}, {TEXT("crease_deg"), S.CreaseDeg}, {TEXT("folded_faces"), static_cast<float>(S.FoldedFaces)},
 					{TEXT("edge_slope_deg"), S.EdgeSlopeDeg}, {TEXT("inner_ledge_share"), S.InnerLedgeShare}};
 				for (const TPair<const TCHAR*, float>& Field : Fields) J->SetNumberField(Field.Key, Field.Value);
 				// left out where there is no fold or no pair to measure
