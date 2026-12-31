@@ -325,7 +325,7 @@ namespace ShapeDescription
 		}
 
 	private:
-		struct FSide { std::string Name; double Sign; bool bMiddle; int Marker; };
+		struct FSide { std::string Name; double Sign; bool bMiddle; int Marker; double Hand = 1.0; }; // Hand: turns outward into the way the form faces, set once that is known
 		const FInput& I;
 		bool bTipped = false;
 		double Dir = 1.0;                     // -1 when the tiers mostly sink into the reference
@@ -449,7 +449,7 @@ namespace ShapeDescription
 
 		FTrace Trace(const FPositions& P, const FPositions& N, const FPositions& B0, const std::vector<double>& H, const FSide& S, bool bLevel, double Offset, const FVec3& C, const FVec3& Side, double Edge) const
 		{
-			const FVec3 Plane = bLevel ? FVec3(0, 0, 1) : Side, E1 = bLevel ? FVec3(1, 0, 0) : FVec3(-Side.Y * S.Sign, Side.X * S.Sign, 0), E2 = bLevel ? FVec3(0, 1, 0) : FVec3(0, 0, 1);
+			const FVec3 Plane = bLevel ? FVec3(0, 0, 1) : Side, E1 = bLevel ? FVec3(1, 0, 0) : FVec3(-Side.Y * S.Hand, Side.X * S.Hand, 0), E2 = bLevel ? FVec3(0, 1, 0) : FVec3(0, 0, 1);
 			return Trace(P, N, B0, H, S, Plane, E1, E2, bLevel ? FVec3(S.Sign, 0, 0) : E2, Dot(C, Plane) + Offset, Edge);
 		}
 
@@ -520,7 +520,7 @@ namespace ShapeDescription
 			FSection O; O.bLevel = bLevel; O.AtCm = Offset;
 			const FTrace R = Trace(P, N, B0, H, S, bLevel, Offset, C, Side, Edge); const int n = R.Num(); if (n == 0) return O;
 			const double Step = R.Step; const auto &X = R.X, &Y = R.Y, &NX = R.NX, &NY = R.NY, &X0 = R.X0, &Y0 = R.Y0, &Hs = R.Hs, &K = R.K, &K0 = R.K0;
-			const FVec3 E1 = bLevel ? FVec3(1, 0, 0) : FVec3(-Side.Y * S.Sign, Side.X * S.Sign, 0), E2 = bLevel ? FVec3(0, 1, 0) : FVec3(0, 0, 1);
+			const FVec3 E1 = bLevel ? FVec3(1, 0, 0) : FVec3(-Side.Y * S.Hand, Side.X * S.Hand, 0), E2 = bLevel ? FVec3(0, 1, 0) : FVec3(0, 0, 1);
 			int Mid = 0; double D = 1e18; for (int i = 0; i < n; ++i) { const double d = std::hypot(X[i] - Dot(C, E1), Y[i] - Dot(C, E2)); if (d < D) { D = d; Mid = i; } }
 			const auto S0 = [&](int i) { return (i - Mid) * Step; };
 			// the rounded part lies between the two feet, where the outline turns inward to meet the surface around it
@@ -576,8 +576,9 @@ namespace ShapeDescription
 			return O;
 		}
 
-		FRegion Measure(const FPositions& Tier, const FSide& S) const
+		FRegion Measure(const FPositions& Tier, const FSide& Of) const
 		{
+			FSide S = Of;
 			FRegion G; G.Side = S.Name; G.bHasMarker = S.Marker >= 0; const int N = static_cast<int>(Ref.size());
 			FPositions P = Tier, PN; std::vector<double> A, H(N, 0.0), Off(N, 0.0); Detail::Normals(P, T, PN, A);
 			FPositions B0 = Ref, B0N = RefN; // the reference with its own marker relief bridged the same way
@@ -606,6 +607,7 @@ namespace ShapeDescription
 				M = Unit(M); G.MarkerOutDeg = Degrees(std::atan2(M.X * S.Sign, M.Y)); G.MarkerUpDeg = Degrees(std::asin(std::max(-1.0, std::min(1.0, M.Z))));
 			}
 			const FVec3 Out = Unit(Cross(F, FVec3(0, 0, 1)) * (Cross(F, FVec3(0, 0, 1)).X * S.Sign > 0 ? 1.0 : -1.0)), Up = Unit(FVec3(0, 0, 1) - F * F.Z);
+			S.Hand = Out.X * F.Y - Out.Y * F.X < 0 ? -1.0 : 1.0; // so an upright cut always has the front of the form ahead, also on a form that faces backward
 			G.FacingOutDeg = Degrees(std::atan2(F.X * S.Sign, F.Y)); G.FacingUpDeg = Degrees(std::asin(std::max(-1.0, std::min(1.0, F.Z))));
 			double Best = -1e18; for (int v : Near) if (Mine(v) && H[v] > 0.3 * Peak) Best = std::max(Best, Dot(P[v], F));
 			// the top is the middle of the last 1.5 mm, so one vertex cannot decide it
@@ -774,7 +776,7 @@ namespace ShapeDescription
 		 */
 		FHidden Hang(const FPositions& P, const FPositions& N, const FPositions& B0, const std::vector<double>& H, const FSide& S, const FVec3& C, const FVec3& Out, double Edge, FRegion& G) const
 		{
-			const FVec3 Fore(-Out.Y * S.Sign, Out.X * S.Sign, 0); FHidden Hidden;
+			const FVec3 Fore(-Out.Y * S.Hand, Out.X * S.Hand, 0); FHidden Hidden;
 			for (int k = -4; k <= 4; ++k)
 			{
 				const FTrace R = Trace(P, N, B0, H, S, false, 0.15 * k * (k < 0 ? G.InnerCm : G.OuterCm), C, Out, Edge); const int n = R.Num(); if (n == 0) continue;
@@ -798,7 +800,7 @@ namespace ShapeDescription
 		 */
 		void Terrace(const FPositions& P, const FPositions& N, const FPositions& B0, const std::vector<double>& H, const FSide& S, const FVec3& C, const FVec3& Out, double Edge, FRegion& G) const
 		{
-			const FVec3 Fore(-Out.Y * S.Sign, Out.X * S.Sign, 0); std::vector<double> Up, Away; int Cuts = 0;
+			const FVec3 Fore(-Out.Y * S.Hand, Out.X * S.Hand, 0); std::vector<double> Up, Away; int Cuts = 0;
 			for (int a = -20; a <= 40; a += 5)
 			{
 				++Cuts; const double r = a / Degrees(1.0); const FVec3 Z(0, 0, 1), Rise = Z * std::cos(r) - Out * std::sin(r), Plane = Out * std::cos(r) + Z * std::sin(r);
@@ -864,7 +866,7 @@ namespace ShapeDescription
 				if (Last && std::fabs(R.RawY[Fd] - C.Z - *Last) > 1.0) { int Same = -1; for (int i = 2; i < Top; ++i) if (R.K[i] < -5 && R.K[i] < 0.5 * R.K[Fd] && R.K[i] <= R.K[i - 1] && R.K[i] <= R.K[i + 1] && std::fabs(R.RawY[i] - C.Z - *Last) <= 1.0 && (Same < 0 || R.K[i] < R.K[Same])) Same = i; if (Same >= 0) Fd = Same; }
 				O.UpCm = R.RawY[Fd] - C.Z; return true;
 			};
-			const auto Square = [&](const FVec3& p, const FVec3& Along, FFoldCut& O, const double* Last) { const FVec3 Fore = Unit(FVec3(-Along.Y * S.Sign, Along.X * S.Sign, 0)), Z(0, 0, 1); return Read(Trace(P, N, B0, H, S, Along, Fore, Z, Z, Dot(p, Along), Edge), O, Last); };
+			const auto Square = [&](const FVec3& p, const FVec3& Along, FFoldCut& O, const double* Last) { const FVec3 Fore = Unit(FVec3(-Along.Y * S.Hand, Along.X * S.Hand, 0)), Z(0, 0, 1); return Read(Trace(P, N, B0, H, S, Along, Fore, Z, Z, Dot(p, Along), Edge), O, Last); };
 			FFoldCut Mid; if (!Square(C, Out, Mid, nullptr)) return;
 			// the outline of the reference at the height of the fold: the one that passes behind the centre
 			std::vector<FVec3> L; double Near2 = 1e18; size_t At = 0; const FVec3 Q(C.X, C.Y, C.Z + Mid.UpCm);

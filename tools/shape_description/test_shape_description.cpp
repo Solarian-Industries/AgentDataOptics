@@ -233,6 +233,8 @@ int main(int Argc, char**)
 	// (and a pair so wide that the two nearly meet: a groove between them, no strip)
 	for (int Kind : {0, 1, 2, 3})
 	{
+		for (bool bRear : {false, true}) // the same pair on the back of the wall reads the same
+		{
 		const bool bEdge = Kind == 1, bWrap = Kind == 2, bClose = Kind == 3; const FHang F = Hanging(false, 16, bEdge ? 120 : 30); const size_t Lowest = static_cast<size_t>(std::max_element(F.Down.begin(), F.Down.end()) - F.Down.begin()); double Opening = 0; for (size_t k = Lowest; k < F.Down.size(); ++k) if (F.Down[k] > F.Down.back() + .5 * F.Hang) Opening = 10 * F.Out[k]; // from the wall to the back of the hanging part, halfway up
 		const double Rim = F.Down.back(), Deep = F.Out[0]; FInput In; FTier Full{"Full", {}}; const double S = .25; const int NU = 200, NZ = 160;
 		for (int z = 0; z <= NZ; ++z) for (int u = 0; u <= NU; ++u)
@@ -247,15 +249,17 @@ int main(int Argc, char**)
 			In.Reference.push_back(P); In.Normals.push_back(N); Full.P.push_back(M); if (std::fabs(V) < 1e-9 && Z == 0) In.Markers.push_back(static_cast<int>(In.Reference.size()) - 1);
 			if (u < NU && z < NZ) { const int a = z * (NU + 1) + u, b = a + 1, c = a + NU + 1, d = c + 1; if (u < NU / 2) { In.Tris.push_back({a, b, c}); In.Tris.push_back({b, d, c}); } else { In.Tris.push_back({a, b, d}); In.Tris.push_back({a, d, c}); } }
 		}
+		if (bRear) { for (auto* X : {&In.Reference, &In.Normals, &Full.P}) for (FVec3& p : *X) p.Y = -p.Y; for (FTri& X : In.Tris) std::swap(X[1], X[2]); }
 		In.Tiers = {Full}; const FResult R = DescribeShape(In); std::set<std::string> Got; for (const FNote& X : R.Notes) Got.insert(X.Code);
-		bool Ok = R.bValid && R.Tiers[0].Regions.size() == 2; for (const auto& J : Joins) if (!bClose || J == "SHAPE_BRIDGE") Ok &= (Got.count(J) > 0) == (bEdge ? J == "SHAPE_SHARP_BEND" : bWrap && J == "SHAPE_FOLD_WRAP");
+		bool Ok = R.bValid && R.Tiers[0].Regions.size() == 2; Ok &= bClose || Got.count("SHAPE_SECOND_LEVEL") == 0; for (const auto& J : Joins) if (!bClose || J == "SHAPE_BRIDGE") Ok &= (Got.count(J) > 0) == (bEdge ? J == "SHAPE_SHARP_BEND" : bWrap && J == "SHAPE_FOLD_WRAP");
 		if (R.bValid) for (const FRegion& G : R.Tiers[0].Regions)
 		{
 			Ok &= G.bHasFoldEnds && G.bHasBridge && std::fabs(G.ChannelDeepCm - F.Hang) < .3 && std::fabs(G.ChannelGapMm - Opening) < 2 && std::fabs(G.FoldMidCm + Rim) < .5;
 			if (bVerbose) std::printf("     sharp %.0f at %.1f %.1f, bridge %.2f, fold at %.2f (built %.2f), ends %.2f (drops %.2f) and %.2f, opening %.2f deep (built %.2f), %.1f mm wide (built %.1f)\n", G.SharpBendDeg, G.SharpBendOutCm, G.SharpBendUpCm, G.BridgeCm, G.FoldMidCm, -Rim, G.FoldInnerCm, G.FoldInnerDropCm, G.FoldOuterCm, G.ChannelDeepCm, F.Hang, G.ChannelGapMm, Opening);
 		}
 		if (bVerbose) for (const FNote& X : R.Notes) std::printf("     [%s %s] %s\n", X.Code.c_str(), X.Side.c_str(), X.Text.c_str());
-		Check(bEdge ? "a hanging form that turns under in a sharp edge" : bWrap ? "a hanging form that wraps around the inner end of its fold" : bClose ? "two hanging forms that nearly meet are not joined" : "a hanging form with a clean fold", Ok);
+		Check((std::string(bEdge ? "a hanging form that turns under in a sharp edge" : bWrap ? "a hanging form that wraps around the inner end of its fold" : bClose ? "two hanging forms that nearly meet are not joined" : "a hanging form with a clean fold") + (bRear ? ", facing backward" : "")).c_str(), Ok);
+		}
 	}
 	return Bad ? 1 : 0;
 }
