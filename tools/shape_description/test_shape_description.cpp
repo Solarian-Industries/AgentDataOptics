@@ -96,6 +96,20 @@ int main(int Argc, char**)
 	const auto Inner = [&] { for (const FDeparture& D : Single.Tiers[0].Regions[0].Departures) { if (bVerbose) std::printf("     %.2f mm at %.1f %.1f from %.1f\n", D.Mm, D.OutCm, D.UpCm, Single.Tiers[0].Regions[0].CentreOutCm); if (std::fabs(D.OutCm + Single.Tiers[0].Regions[0].CentreOutCm) < .6 && std::fabs(D.Mm) > 1.5) return true; } return false; };
 	Check("a form on one side keeps its dent at the midline", One(Single) && !Single.Tiers[0].Regions[0].Side.empty() && Single.Tiers[0].Regions[0].Side != "middle" && Inner());
 	Check("a few moved points are still described", One(Tiny) && Tiny.Tiers[0].Regions[0].DepthCm > .2);
+	// A cap wider than the ring where it stands half as deep: its width is the cap's, not the ring's
+	const auto Mushroom = []
+	{
+		FInput In; FTier Full{"Full", {}}; const int N = 120;
+		for (int z = 0; z <= N; ++z) for (int x = 0; x <= N; ++x)
+		{
+			const double X = (x - N / 2) * .25, Z = (z - N / 2) * .25, Q = std::hypot(X, Z) / 7; In.Reference.push_back(FVec3(X + 20, 0, Z)); In.Normals.push_back(FVec3(0, 1, 0));
+			Full.P.push_back(Q < 1 ? FVec3(20 + X * (1 + 2 * std::exp(-Sq((Q - .45) / .12))), 6 * (1 - Q * Q), Z) : In.Reference.back());
+			if (x < N && z < N) { const int a = z * (N + 1) + x, b = a + 1, c = a + N + 1, d = c + 1; In.Tris.push_back({a, b, c}); In.Tris.push_back({b, d, c}); }
+		}
+		In.Tiers = {Full}; return DescribeShape(In);
+	};
+	const FResult Cap = Mushroom(); if (bVerbose && One(Cap)) std::printf("     raised %.1f high, %.1f wide\n", Cap.Tiers[0].Regions[0].RaisedHighCm, Cap.Tiers[0].Regions[0].RaisedWideCm);
+	Check("a cap wider than its neck is as wide as the cap", One(Cap) && Same(Cap.Tiers[0].Regions[0].RaisedHighCm, 9.9, .3) && Same(Cap.Tiers[0].Regions[0].RaisedWideCm, 19.4, .3));
 	// A slim triangle that overhangs all the way around, so its edge has no beginning or end, turned to several angles
 	const auto Triangle = [](double Turn)
 	{

@@ -602,10 +602,13 @@ namespace ShapeDescription
 			// how high and wide the part is that stands out more than half the full depth: the thin slopes around it hide a tall form
 			{
 				double Lo[3] = {1e18, 1e18, 1e18}, Hi[3] = {-1e18, -1e18, -1e18}; const FVec3 Axes[3] = {FVec3(0, 0, 1), FVec3(1, 0, 0), Out};
+				const auto Take = [&](const FVec3& X) { for (int i = 0; i < 3; ++i) { Lo[i] = std::min(Lo[i], Dot(X, Axes[i])); Hi[i] = std::max(Hi[i], Dot(X, Axes[i])); } };
+				for (int v : Near) if (Mine(v) && Off[v] > 0.5 * Peak) Take(P[v]);
+				// and exactly to where it ends, between the vertices
 				for (const FTri& t : T) for (int k = 0; k < 3; ++k)
 				{
 					const int a = t[k], b = t[(k + 1) % 3]; const double Ha = Off[a] - 0.5 * Peak, Hb = Off[b] - 0.5 * Peak; if (!Mine(a) || !Mine(b) || (Ha > 0) == (Hb > 0)) continue;
-					const FVec3 X = P[a] + (P[b] - P[a]) * (Ha / (Ha - Hb)); for (int i = 0; i < 3; ++i) { Lo[i] = std::min(Lo[i], Dot(X, Axes[i])); Hi[i] = std::max(Hi[i], Dot(X, Axes[i])); }
+					Take(P[a] + (P[b] - P[a]) * (Ha / (Ha - Hb)));
 				}
 				if (Hi[0] > Lo[0]) { G.RaisedHighCm = Hi[0] - Lo[0]; G.RaisedWideCm = Hi[1] - Lo[1]; G.RaisedAcrossCm = Hi[2] - Lo[2]; }
 			}
