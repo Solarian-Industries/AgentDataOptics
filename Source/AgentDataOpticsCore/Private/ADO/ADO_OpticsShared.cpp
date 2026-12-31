@@ -53,11 +53,12 @@ namespace ADO_NS
 		static bool IsArmChainBoneName(const FString& InName)
 		{
 			const FString Low = InName.ToLower();
-			// Toe bones can carry finger names, such as indextoe_02_r.
+			// Toe bones can carry finger names, such as pinkytoe_02_r.
 			if (Low.Contains(TEXT("toe")) || Low.Contains(TEXT("clavicle")) || Low.Contains(TEXT("pec")) || Low.Contains(TEXT("breast")) || Low.Contains(TEXT("scapula")))
 			{
 				return false;
 			}
+			// Fingers hang off a hand, and callers check parents too. "ring" and "index" alone would also match names like spring_01.
 			return Low.Contains(TEXT("upperarm")) ||
 				Low.Contains(TEXT("lowerarm")) ||
 				Low.Contains(TEXT("forearm")) ||
@@ -65,9 +66,6 @@ namespace ADO_NS
 				Low.Contains(TEXT("wrist")) ||
 				Low.Contains(TEXT("elbow")) ||
 				Low.Contains(TEXT("thumb")) ||
-				Low.Contains(TEXT("index")) ||
-				Low.Contains(TEXT("middle")) ||
-				Low.Contains(TEXT("ring")) ||
 				Low.Contains(TEXT("pinky")) ||
 				Low.Contains(TEXT("finger"));
 		}

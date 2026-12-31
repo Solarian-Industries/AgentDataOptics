@@ -112,7 +112,7 @@ namespace ADO_NS
 			return Low.Contains(TEXT("clavicle")) || Low.Contains(TEXT("shoulder")) || Low.Contains(TEXT("upperarm")) ||
 				Low.Contains(TEXT("lowerarm")) || Low.Contains(TEXT("forearm")) || Low.Contains(TEXT("hand")) ||
 				Low.Contains(TEXT("wrist")) || Low.Contains(TEXT("thumb")) || Low.Contains(TEXT("index")) ||
-				Low.Contains(TEXT("middle")) || Low.Contains(TEXT("ring")) || Low.Contains(TEXT("pinky")) ||
+				Low.Contains(TEXT("middle")) || (Low.Contains(TEXT("ring")) && !Low.Contains(TEXT("spring"))) || Low.Contains(TEXT("pinky")) ||
 				Low.Contains(TEXT("neck")) || Low.Contains(TEXT("head"));
 		}
 
