@@ -17,7 +17,7 @@ static double Dome(double U, double Z, double A, double B, double D) { const dou
 int main(int Argc, char**)
 {
 	const bool bVerbose = Argc > 1; int Bad = 0;
-	const std::set<std::string> All = {"SHAPE_EDGE_OUTLINE", "SHAPE_INNER_LEDGE", "SHAPE_MARKER_OFF_TOP", "SHAPE_MASS_OFF_MARKER", "SHAPE_SECOND_CORNER", "SHAPE_RIDGE", "SHAPE_HOLLOW", "SHAPE_LOCAL_BUMP", "SHAPE_STRAIGHT_EDGE", "SHAPE_SECOND_LEVEL"};
+	const std::set<std::string> All = {"SHAPE_EDGE_OUTLINE", "SHAPE_INNER_LEDGE", "SHAPE_MARKER_OFF_TOP", "SHAPE_MASS_OFF_MARKER", "SHAPE_SECOND_CORNER", "SHAPE_RIDGE", "SHAPE_HOLLOW", "SHAPE_LOCAL_BUMP", "SHAPE_STRAIGHT_EDGE", "SHAPE_SECOND_LEVEL", "SHAPE_TALL"};
 	const auto Clean = [](double D) { return [D](double U, double Z) { return Dome(U, Z, 9.5, 9.5, D); }; };
 	std::vector<FCase> Cases = {
 		{"clean small", Clean(1.2), {}, All}, {"clean medium", Clean(4), {}, All}, {"clean large", Clean(6), {}, All},
@@ -31,6 +31,7 @@ int main(int Argc, char**)
 		{"two straight edges", [](double U, double Z) { const double A = 40 * 3.14159265358979 / 180, Q = std::max(std::fabs(Z) * std::sin(A) + U * std::cos(A), std::hypot(U, Z) / 1.25) / 7.5; return Q < 1 ? 6 * Sq(1 - Q * Q) * (1 + Q * Q) : 0; }, {"SHAPE_STRAIGHT_EDGE"}, {}},
 		// the same, short on the inner side and with a thin layer reaching far outward behind that edge, so the middle of its reach lies outside the edge
 		{"straight edges, long tail", [](double U, double Z) { if (U < 0) U *= 2.5; if (Z > 0) Z *= 1.3; const double A = 40 * 3.14159265358979 / 180, Q = std::max(std::fabs(Z) * std::sin(A) + U * std::cos(A), std::hypot(U, Z) / 1.25) / 7.5; return (Q < 1 ? 6 * Sq(1 - Q * Q) * (1 + Q * Q) : 0) + Dome(U - 7, Z, 7.5, 6, 1); }, {"SHAPE_STRAIGHT_EDGE"}, {}},
+		{"tall and narrow", [](double U, double Z) { return Dome(U, Z, 7, 10.5, 5); }, {"SHAPE_TALL"}, {}}, {"wide and low", [](double U, double Z) { return Dome(U, Z, 9, 7, 5); }, {}, {"SHAPE_TALL"}},
 		// a full form that turns sharply into its fold, without and with a soft ridge above the fold, 2 mm high
 		{"full underside", [](double U, double Z) { return Dome(U, Z, 8.5, 8.5, 7.5); }, {}, {"SHAPE_SECOND_LEVEL"}},
 		{"second level underneath", [](double U, double Z) { return Dome(U, Z, 8.5, 8.5, 7.5) + (Z < 0 ? .2 * std::exp(-Sq((std::hypot(U, Z) - 5) / .8)) : 0); }, {"SHAPE_SECOND_LEVEL"}, {}},
@@ -133,7 +134,7 @@ int main(int Argc, char**)
 	bAll = true;
 	for (double Turn : {60., 90., 130.}) for (bool bLevel : {false, true})
 	{
-		const FResult R = Ball(Turn, bLevel); bool Is = false; for (const FNote& X : R.Notes) Is |= X.Code == "SHAPE_SECOND_LEVEL"; bAll &= One(R) && Is == bLevel;
+		const FResult R = Ball(Turn, bLevel); bool Is = false; for (const FNote& X : R.Notes) { Is |= X.Code == "SHAPE_SECOND_LEVEL"; bAll &= X.Code != "SHAPE_TALL"; } bAll &= One(R) && Is == bLevel; // round, so not tall however far it turns
 		if (bVerbose && One(R)) { const FRegion& G = R.Tiers[0].Regions[0]; std::printf("     turned %.0f: second level %.2f, %.1f to fold, faces %.0f %s\n", Turn, G.TerraceShare, G.TerraceFoldCm, G.FacingOutDeg, R.Frame.c_str()); }
 	}
 	Check("a second level on a closed form that faces sideways", bAll);

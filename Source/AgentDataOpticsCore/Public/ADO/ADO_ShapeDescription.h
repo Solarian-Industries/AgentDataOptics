@@ -56,6 +56,9 @@ namespace ADO_NS
 		float LowerFoldDeg = 0.0f;
 		/** How far the lowest point of the form lies below the fold it hides; 0 when it does not hang. */
 		float HangCm = 0.0f;
+		/** Height and width, seen from the front, of the part that stands out more than half the full depth. */
+		float RaisedHeightCm = 0.0f;
+		float RaisedWidthCm = 0.0f;
 		float EdgeSlopeDeg = 0.0f;
 		float InnerLedgeShare = 0.0f;
 		TArray<FString> Sentences;
@@ -63,7 +66,7 @@ namespace ADO_NS
 
 	struct FShapeNote
 	{
-		/** SHAPE_EDGE_OUTLINE, SHAPE_INNER_LEDGE, SHAPE_MARKER_OFF_TOP, SHAPE_MASS_OFF_MARKER, SHAPE_SECOND_CORNER, SHAPE_RIDGE, SHAPE_HOLLOW, SHAPE_LOCAL_BUMP, SHAPE_STRAIGHT_EDGE, SHAPE_SECOND_LEVEL or SHAPE_GROWTH_OUT_OF_ORDER. */
+		/** SHAPE_EDGE_OUTLINE, SHAPE_INNER_LEDGE, SHAPE_MARKER_OFF_TOP, SHAPE_MASS_OFF_MARKER, SHAPE_SECOND_CORNER, SHAPE_RIDGE, SHAPE_HOLLOW, SHAPE_LOCAL_BUMP, SHAPE_STRAIGHT_EDGE, SHAPE_SECOND_LEVEL, SHAPE_TALL or SHAPE_GROWTH_OUT_OF_ORDER. */
 		FString Code;
 		FString TierLabel;
 		FString Side;

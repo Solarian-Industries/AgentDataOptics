@@ -65,6 +65,9 @@ namespace ShapeDescription
 		double HollowMm = 2.0;            // hollow between two bulges of one outline
 		double DepartureMm = 2.5;         // local bump or dent against the smoothed form
 		double TerraceShare = 0.3;        // second bend on the underside, in this share of downward cuts
+		// height against width of the part that stands out more than half the full depth. Seen from the front a person accepted up to 1.38 and
+		// rejected from 1.43; a round form that faces sideways looks narrow too, so it must also be tall square to the way it faces
+		double TallFront = 1.45, TallAcross = 1.15;
 		double EdgeStraight = 0.75;       // two straight stretches against the whole edge seen from the front; an ellipse has about 0.3
 		double EdgeTurnDeg = 40.0;        // and the least turn between them
 	};
@@ -133,6 +136,7 @@ namespace ShapeDescription
 		double FarOutCm = 0.0, FarUpCm = 0.0;   // point furthest from the reference surface
 		double FoldDeg = 0.0, FoldDownCm = 0.0; // sharpest inward turn below, over 1 cm, and how far below the centre
 		double HangCm = 0.0;              // how far the lowest point of the form lies below the fold it hides; 0 when the skin runs into the fold without passing under
+		double RaisedHighCm = 0.0, RaisedWideCm = 0.0, RaisedAcrossCm = 0.0; // the part that stands out more than half the full depth: height, width seen from the front, and width square to the way it faces
 		double EdgeSlopeDeg = 0.0, EdgeStepMm = 0.0; std::string EdgeWhere;
 		double LedgeDeg = 0.0, LedgeShare = 0.0; std::string LedgeWhere;
 		double TerraceShare = 0.0, TerraceUpCm = 0.0, TerraceFoldCm = 0.0; // a second outward bend on the underside: in what share of downward cuts, and typically how high above the centre (below is negative) and how far from the fold
@@ -558,7 +562,7 @@ namespace ShapeDescription
 		FRegion Measure(const FPositions& Tier, const FSide& S) const
 		{
 			FRegion G; G.Side = S.Name; G.bHasMarker = S.Marker >= 0; const int N = static_cast<int>(Ref.size());
-			FPositions P = Tier, PN; std::vector<double> A, H(N, 0.0); Detail::Normals(P, T, PN, A);
+			FPositions P = Tier, PN; std::vector<double> A, H(N, 0.0), Off(N, 0.0); Detail::Normals(P, T, PN, A);
 			FPositions B0 = Ref, B0N = RefN; // the reference with its own marker relief bridged the same way
 			if (G.bHasMarker) { BridgeMarker(P, PN, S.Marker); Detail::Normals(P, T, PN, A); BridgeMarker(B0, B0N, S.Marker); std::vector<double> Unused; Detail::Normals(B0, T, B0N, Unused); }
 			const auto Mine = [&](int v) { return S.bMiddle || Ref[v].X * S.Sign > 0; };
@@ -567,7 +571,7 @@ namespace ShapeDescription
 			// distance to the reference surface, not along the morph, so sliding skin does not count as depth
 			{
 				const Detail::FGrid RG(B0, Near, 1.5);
-				for (int v : Near) { if (!Mine(v) || H[v] <= 0.05) continue; double R = 3.0, B = 1e18; int J = -1; while (J < 0 && R < 60) { RG.Near(P[v], R, [&](int j, double d2) { if (d2 < B) { B = d2; J = j; } }); R *= 2; } const double e = J < 0 ? 0.0 : B > 1.0 ? std::sqrt(B) : std::max(0.0, Dot(P[v] - B0[J], B0N[J])); if (e > Peak) { Peak = e; Far = v; } }
+				for (int v : Near) { if (!Mine(v) || H[v] <= 0.05) continue; double R = 3.0, B = 1e18; int J = -1; while (J < 0 && R < 60) { RG.Near(P[v], R, [&](int j, double d2) { if (d2 < B) { B = d2; J = j; } }); R *= 2; } const double e = J < 0 ? 0.0 : B > 1.0 ? std::sqrt(B) : std::max(0.0, Dot(P[v] - B0[J], B0N[J])); Off[v] = e; if (e > Peak) { Peak = e; Far = v; } }
 			}
 			for (int v : Near) if (Mine(v)) { G.MoveCm = std::max(G.MoveCm, Length(Tier[v] - Ref[v])); G.SinkCm = std::max(G.SinkCm, -Dot(Tier[v] - Ref[v], RefN[v])); }
 			G.DepthCm = Peak;
@@ -594,6 +598,17 @@ namespace ShapeDescription
 			Rel(Top, G.TopOutCm, G.TopUpCm); Rel(P[Far], G.FarOutCm, G.FarUpCm); G.CentreOutCm = C.X * S.Sign; G.CentreUpCm = C.Z;
 			double Back = 1e18; for (int v : Near) if (Mine(v) && H[v] > Edge) Back = std::min(Back, Dot(Ref[v], F));
 			{ FVec3 M; W = 0; const double Half = 0.5 * (Best + std::max(Back, Best - 2 * Peak)); for (int v : Near) if (Mine(v) && H[v] > Edge && Dot(P[v], F) > Half) { const double w = A[v] * std::max(0.0, Dot(PN[v], F)); M = M + P[v] * w; W += w; } if (W > 0) Rel(M * (1.0 / W), G.MassOutCm, G.MassUpCm); }
+
+			// how high and wide the part is that stands out more than half the full depth: the thin slopes around it hide a tall form
+			{
+				double Lo[3] = {1e18, 1e18, 1e18}, Hi[3] = {-1e18, -1e18, -1e18}; const FVec3 Axes[3] = {FVec3(0, 0, 1), FVec3(1, 0, 0), Out};
+				for (const FTri& t : T) for (int k = 0; k < 3; ++k)
+				{
+					const int a = t[k], b = t[(k + 1) % 3]; const double Ha = Off[a] - 0.5 * Peak, Hb = Off[b] - 0.5 * Peak; if (!Mine(a) || !Mine(b) || (Ha > 0) == (Hb > 0)) continue;
+					const FVec3 X = P[a] + (P[b] - P[a]) * (Ha / (Ha - Hb)); for (int i = 0; i < 3; ++i) { Lo[i] = std::min(Lo[i], Dot(X, Axes[i])); Hi[i] = std::max(Hi[i], Dot(X, Axes[i])); }
+				}
+				if (Hi[0] > Lo[0]) { G.RaisedHighCm = Hi[0] - Lo[0]; G.RaisedWideCm = Hi[1] - Lo[1]; G.RaisedAcrossCm = Hi[2] - Lo[2]; }
+			}
 
 			// volume between the tier and the reference, split at the centre
 			EachVolume(Tier, S, [&](double V, const FVec3& m) { G.VolumeMl += V; if (Dot(m - C, Out) > 0) G.OuterShare += V; if (m.Z > C.Z) G.UpperShare += V; });
@@ -905,6 +920,7 @@ namespace ShapeDescription
 			if (G.bHasMarker) S.push_back("Compared with the marker, the highest point is " + Offset(G.TopOutCm, G.TopUpCm) + ", the middle of the front half is " + Offset(G.MassOutCm, G.MassUpCm) + ", and the point furthest from the reference is " + Offset(G.FarOutCm, G.FarUpCm) + Detail::Fmt(". The marker itself faces %.0f deg outward and %.0f deg %s.", G.MarkerOutDeg, std::fabs(G.MarkerUpDeg), G.MarkerUpDeg >= 0 ? "up" : "down"));
 			else S.push_back("Compared with the top, the middle of the front half is " + Offset(G.MassOutCm, G.MassUpCm) + ".");
 			if (G.FoldDeg > 5) S.push_back(Detail::Fmt("Below, the skin turns inward by up to %.0f deg within about 1.4 cm, %.1f cm under the %s.", G.FoldDeg, G.FoldDownCm, Ce)); else if (G.DepthCm > 1) S.push_back("Below, it runs out softly without a fold.");
+			if (G.DepthCm > 1 && G.RaisedWideCm > 0) S.push_back(Detail::Fmt("Seen from the front, the part that stands out more than half its depth is %.1f cm high and %.1f cm wide.", G.RaisedHighCm, G.RaisedWideCm));
 			if (G.HangCm > 0) S.push_back(Detail::Fmt("It hangs: its lowest point is %.1f cm below the fold it hides.", G.HangCm));
 			S.push_back(Detail::Fmt("Where the morph stops, the skin tilts by up to %.0f deg (%.1f mm step), %s.", G.EdgeSlopeDeg, G.EdgeStepMm, G.EdgeWhere.c_str()));
 			for (const FSection& O : G.Sections) S.push_back(Detail::Fmt("%s outline %+.1f cm: ", O.bLevel ? "Level" : "Upright", O.AtCm) + (O.Words.empty() ? "no clear bend" : O.Words) + ".");
@@ -928,6 +944,8 @@ namespace ShapeDescription
 			// a short edge is nearly straight on any form
 			if (G.SeenEdgeCm > 0.6 * (G.InnerCm + G.OuterCm) && G.SeenStraight > L.EdgeStraight && G.SeenTurnDeg > L.EdgeTurnDeg)
 				Note("SHAPE_STRAIGHT_EDGE", Detail::Fmt("expect two fairly straight lines instead of one curve in the edge seen from the front: they make up %.0f%% of it and meet at a %.0f deg corner; seen from straight ahead, the corner is %s from the centre", 100 * G.SeenStraight, G.SeenTurnDeg, Offset(G.SeenCornerOutCm, G.SeenCornerUpCm).c_str()));
+			if (G.DepthCm > 1 && G.RaisedHighCm > L.TallFront * G.RaisedWideCm && G.RaisedHighCm > L.TallAcross * G.RaisedAcrossCm)
+				Note("SHAPE_TALL", Detail::Fmt("expect the form to look tall and narrow from the front: the part that stands out more than half its depth is %.1f cm high and %.1f cm wide, %.2f times as high as wide", G.RaisedHighCm, G.RaisedWideCm, G.RaisedHighCm / std::max(1e-6, G.RaisedWideCm)));
 			if (G.TerraceShare > L.TerraceShare) Note("SHAPE_SECOND_LEVEL", Detail::Fmt("expect a line along the underside, like a second level: in %.0f%% of the cuts downward the skin flattens and bends again before the fold, typically %.1f cm from it and %.1f cm below the centre", 100 * G.TerraceShare, G.TerraceFoldCm, -G.TerraceUpCm));
 			for (const FDeparture& D : G.Departures) if (!D.bLowerEdge && std::fabs(D.Mm) > L.DepartureMm) { Note("SHAPE_LOCAL_BUMP", Detail::Fmt("expect a %s of %.1f mm, %s", D.Mm > 0 ? "bump" : "dent", std::fabs(D.Mm), D.Where.c_str())); break; }
 		}
@@ -953,7 +971,7 @@ namespace ShapeDescription
 		{
 			std::string S; const auto Add = [&](const char* What, double X, double Y, double Least, const char* Unit) { if (std::fabs(X - Y) >= Least) S += Detail::Fmt("%s%s %.1f to %.1f%s", S.empty() ? "" : ", ", What, Y, X, Unit); };
 			Add("volume", a.VolumeMl, b.VolumeMl, std::max(3.0, 0.02 * b.VolumeMl), " mL"); Add("depth", a.DepthCm, b.DepthCm, 0.2, " cm"); Add("inward reach", a.InnerCm, b.InnerCm, 0.4, " cm"); Add("outward reach", a.OuterCm, b.OuterCm, 0.4, " cm");
-			Add("upward reach", a.UpperCm, b.UpperCm, 0.4, " cm"); Add("downward reach", a.LowerCm, b.LowerCm, 0.4, " cm"); Add("hang", a.HangCm, b.HangCm, 0.2, " cm"); Add("height of the centre", a.CentreUpCm, b.CentreUpCm, 0.3, " cm"); Add("distance from the midline", a.CentreOutCm, b.CentreOutCm, 0.3, " cm");
+			Add("upward reach", a.UpperCm, b.UpperCm, 0.4, " cm"); Add("downward reach", a.LowerCm, b.LowerCm, 0.4, " cm"); Add("hang", a.HangCm, b.HangCm, 0.2, " cm"); Add("height of the raised part", a.RaisedHighCm, b.RaisedHighCm, 0.4, " cm"); Add("width of the raised part", a.RaisedWideCm, b.RaisedWideCm, 0.4, " cm"); Add("height of the centre", a.CentreUpCm, b.CentreUpCm, 0.3, " cm"); Add("distance from the midline", a.CentreOutCm, b.CentreOutCm, 0.3, " cm");
 			Add("share outward of the centre", 100 * a.OuterShare, 100 * b.OuterShare, 3, "%"); Add("share above the centre", 100 * a.UpperShare, 100 * b.UpperShare, 3, "%"); Add("middle of the front half outward", a.MassOutCm, b.MassOutCm, 0.2, " cm"); Add("tilt where the morph stops", a.EdgeSlopeDeg, b.EdgeSlopeDeg, 4, " deg");
 			const auto Has = [&](const FResult& R, const std::string& Code) { for (const FNote& N : R.Notes) if (N.Code == Code && N.Tier == A.Name && N.Side == a.Side) return true; return false; };
 			std::string New, Gone; for (const FNote& N : Now.Notes) if (N.Tier == A.Name && N.Side == a.Side && !Has(Before, N.Code)) New += " " + N.Code; for (const FNote& N : Before.Notes) if (N.Tier == A.Name && N.Side == a.Side && !Has(Now, N.Code)) Gone += " " + N.Code;
