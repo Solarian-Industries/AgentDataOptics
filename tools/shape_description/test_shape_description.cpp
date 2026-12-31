@@ -176,13 +176,13 @@ int main(int Argc, char**)
 	// A full form that hangs over its fold. Its outline below the marker is laid out by how much it bends: evenly down the front, then a tight
 	// turn that carries the skin under, then straight back up to the fold. With a second level, the front goes nearly straight and bends again
 	struct FHang { std::vector<double> Down, Out; double Hang = 0, LevelDown = 0; }; // against the length along the skin, from the marker to the fold
-	const auto Hanging = [](bool bLevel, double End, double Tight = 30, bool bRoll = false, bool bEarly = false, bool bHollow = false) // bRoll: round at the centre, less so below, then tighter all the way under in one long roll. bEarly: the turn starts higher, where the skin still faces 40 deg down, and is tightest there. bHollow: the front dips inward before it bends again
+	const auto Hanging = [](bool bLevel, double End, double Tight = 30, bool bRoll = false, bool bEarly = false, bool bHollow = false) // bRoll: round at the centre, less so below, then tighter all the way under in one long roll. bEarly: the turn starts higher, where the skin still faces 40 deg down, and is tightest there. bHollow: the front dips inward, then bends only as much as a rounded front does
 	{
 		FHang O; const double Step = .01; double Face = 0, D = 0, H = 0, Low = 0;
 		for (double s = 0; s < End; s += Step)
 		{
 			O.Down.push_back(D); O.Out.push_back(H); if (s < 8.75) O.LevelDown = D; Low = std::max(Low, D);
-			Face += Step * (bHollow && s < 11 ? s < 6 ? 5 : s < 7.5 ? -6 : s < 8 ? 5 : s < 9.5 ? 16 : 5 : bEarly ? s < 8 ? 5 : s < 8.6 ? 36 : Face < 139 ? 20 : 0 : bRoll ? s < 1 ? 14 : s < 2 ? 14 - 7 * (s - 1) : s < 5.5 ? 7 : s < 8.5 ? 7 + 5 * (s - 5.5) / 3 : Face < 115 ? 12 : 0 : s < 11 ? !bLevel || s < 6 || s > 9.5 ? 5 : s < 7.5 ? 1 : s > 8 ? 9 : 5 : s < 11 + 84 / Tight ? Tight : 0); D += Step * std::cos(Face / Degrees(1)); H -= Step * std::sin(Face / Degrees(1));
+			Face += Step * (bHollow && s < 11 ? s < 6 ? 5 : s < 7.5 ? -6 : s < 9.5 ? 7 : 3 : bEarly ? s < 8 ? 5 : s < 8.6 ? 36 : Face < 139 ? 20 : 0 : bRoll ? s < 1 ? 14 : s < 2 ? 14 - 7 * (s - 1) : s < 5.5 ? 7 : s < 8.5 ? 7 + 5 * (s - 5.5) / 3 : Face < 115 ? 12 : 0 : s < 11 ? !bLevel || s < 6 || s > 9.5 ? 5 : s < 7.5 ? 1 : s > 8 ? 9 : 5 : s < 11 + 84 / Tight ? Tight : 0); D += Step * std::cos(Face / Degrees(1)); H -= Step * std::sin(Face / Degrees(1));
 		}
 		for (double& X : O.Out) X -= H; // it ends on the wall
 		O.Hang = Low - D; return O;
