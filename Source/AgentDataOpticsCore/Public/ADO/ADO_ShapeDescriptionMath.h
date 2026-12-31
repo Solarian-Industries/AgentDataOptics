@@ -814,28 +814,36 @@ namespace ShapeDescription
 				int Fd = Top; for (int i = 2; i < Top; ++i) if (R.K[i] < R.K[Fd]) Fd = i;
 				if (Fd == Top || R.K[Fd] > -5) continue;
 				// does the skin pass under, or come within 5 deg of straight down? Then search from where that turn begins, going up: where the skin
-				// bends less than half as much as at the tightest point of the turn. The main curve must then show below the skin that was
+				// bends less than half as much as at the tightest point of the turn. A bend that faces less than 65 deg down is in view, and is not part
+				// of the turn if the skin bends less than half as much somewhere between the two. The main curve must then show below the skin that was
 				// bridged under the marker, whose own rounding is not the form's. Without such a place the skin goes under in one long curve,
 				// not in a turn of its own, and is searched like any other
-				int From = Fd, To = Top; const double Under = 85.0;
+				int From = Fd, To = Top; const double Under = 85.0; double Usual = 0; // the bend from the centre to where the skin faces furthest down, on average
 				{
-					std::vector<double> Down(Top + 1); Down[Top] = Degrees(std::atan2(-R.NY[Top], R.NX[Top])); double Most = Down[Top];
-					for (int i = Top - 1; i >= Fd; --i) { Down[i] = Down[i + 1] + 0.5 * R.Step * (R.K[i] + R.K[i + 1]); Most = std::max(Most, Down[i]); }
+					std::vector<double> Down(Top + 1); Down[Top] = Degrees(std::atan2(-R.NY[Top], R.NX[Top])); double Most = Down[Top]; int Last = Top;
+					for (int i = Top - 1; i >= Fd; --i) { Down[i] = Down[i + 1] + 0.5 * R.Step * (R.K[i] + R.K[i + 1]); if (Down[i] > Most) { Most = Down[i]; Last = i; } }
+					if (Last < Top) Usual = (Most - Down[Top]) / ((Top - Last) * R.Step);
 					if (Most >= Under)
 					{
 						const int Below = std::max(Fd, Top - (G.bHasMarker ? static_cast<int>(1.7 * I.MarkerRadiusCm / R.Step) : 0));
 						int Turn = Top; while (Turn > Fd && Down[Turn] < std::min(Most, 90.0)) --Turn;
-						for (double Tight = R.K[Turn]; Turn < Below && R.K[Turn] >= 0.5 * Tight; ++Turn) Tight = std::max(Tight, R.K[Turn]);
+						int InView = -1; double Rim = R.K[Turn];
+						for (double Tight = Rim; Turn < Below && R.K[Turn] >= 0.5 * Tight; ++Turn)
+						{
+							Tight = std::max(Tight, R.K[Turn]); Rim = std::min(Rim, R.K[Turn]); if (InView < 0 && Down[Turn] < 65) InView = Turn;
+							if (InView >= 0 && R.K[Turn] > 2 * Rim) { Turn = InView; break; }
+						}
 						if (Turn < Below) { From = Turn; To = Below; }
 					}
 				}
-				// the clearest second bend: up from the fold it must rise to a peak, drop again, and rise into the main curve
+				// the clearest second bend: up from the fold it must rise to a peak, drop again, and rise into the main curve. In between the skin must go
+				// nearly flat, against its usual bend or against the second bend: a form that hangs also rounds at the centre and again at its rim, but never flattens between
 				double Best = 0; int At = -1;
 				for (int i = From + 1; i < To; ++i)
 				{
 					if (R.K[i] < R.K[i - 1] || R.K[i] <= R.K[i + 1]) continue;
 					double Low = R.K[i], Rises = 0; for (int j = i; j <= To; ++j) { if (R.K[j] > R.K[i]) { Rises = std::max(Rises, R.K[j] - Low); break; } Low = std::min(Low, R.K[j]); Rises = std::max(Rises, R.K[j] - Low); }
-					const double Clear = std::min(R.K[i] - Low, Rises); if (Clear > Best) { Best = Clear; At = i; }
+					const double Clear = std::min(R.K[i] - Low, Rises); if ((Low < 0.55 * Usual || Low < 0.4 * R.K[i]) && Clear > Best) { Best = Clear; At = i; }
 				}
 				if (Best < 0.7 || (At - Fd) * R.Step < 1.0 || At - From > Top - At) continue; // in the half nearer the lower end of the skin searched: the fold, or the turn that hides it
 				Up.push_back(Dot(C, Plane) * Plane.Z + R.Y[At] * Rise.Z - C.Z); Away.push_back((At - Fd) * R.Step);
