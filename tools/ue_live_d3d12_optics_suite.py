@@ -1662,13 +1662,10 @@ def run_suite() -> None:
         )
 
         # 27. Wave 10 Live GPU Calibration:
-        #     (a) New Wave 10 UFUNCTIONs discovered in GetAgentCapabilitiesJson() (audit_anatomical_pose_delta_optics, run_open_neckline_lean_and_rim_glide_optics)
+        #     (a) New Wave 10 UFUNCTIONs discovered in GetAgentCapabilitiesJson() (audit_anatomical_pose_delta_optics)
         #     (b) Live-GPU Morphology clinical UP:LP / base-footprint / per-breast mL + Two-Mesh 1G Pose-Delta calibration with PNG strip
-        #     (c) Aperture-aware PhysicsAsset collider surface + Open-Neckline fail-closed & report field parity
-        w10_caps_ok = (
-            "audit_anatomical_pose_delta_optics" in lens_names
-            and "run_open_neckline_lean_and_rim_glide_optics" in lens_names
-        )
+        #     (c) Aperture-aware PhysicsAsset collider surface + open-neckline fields of the pose lens
+        w10_caps_ok = "audit_anatomical_pose_delta_optics" in lens_names
         w10_morph_ok = True
         w10_pd_ok = True
         w10_morph_detail = "static_only"
@@ -1722,19 +1719,17 @@ def run_suite() -> None:
         w10_pa_null = ado.audit_physics_asset_colliders(
             None, None, None, None, 0, 2, 15.0, 20.0, 18.0, 35.0, "", 256, None, 0.0, 5.0
         )
-        w10_on_null = ado.run_open_neckline_lean_and_rim_glide_optics(
-            None, None, None, 0, 0.40, 120.0, 14, True, 28.0, 16.0, 8.0, 18.0, 72.0, 0, True, "", 256
-        )
+        w10_on_null = ado.run_extreme_pose_cloth_and_floor_optics(None, None, None, check_open_neckline=True)
         w10_surface_ok = (
             (not bool(w10_pa_null.passed))
             and hasattr(w10_pa_null, "detected_anterior_neckline_aperture")
             and hasattr(w10_pa_null, "sternum_bridge_exposed_above_aperture_mm")
             and hasattr(w10_pa_null, "sternum_bridge_exposed_primitive_count")
             and (not bool(w10_on_null.passed))
-            and w10_on_null.failure_code == "OPEN_NECKLINE_INVALID_INPUT"
-            and hasattr(w10_on_null, "peak_anterior_neckline_gape_mm")
-            and hasattr(w10_on_null, "peak_shoulder_saddle_gap_p90_mm")
-            and hasattr(w10_on_null, "honestly_caught_under_bust_on_stand_up")
+            and w10_on_null.failure_code == "EXTREME_POSE_INVALID_INPUT"
+            and hasattr(w10_on_null.neckline, "peak_anterior_neckline_gape_mm")
+            and hasattr(w10_on_null.neckline, "peak_shoulder_saddle_gap_p90_mm")
+            and hasattr(w10_on_null.neckline, "honestly_caught_under_bust_on_stand_up")
         )
         record(
             "27_wave10_morphology_aperture_neckline_live_gpu",

@@ -4,7 +4,7 @@
 //  2. Groom Gravity fail-closed on Strands==0 / all-NaN (GROOM_GRAVITY_NO_VALID_STRANDS + GROOM_EXPLODED_STRANDS)
 //  3. Cloth Temporal Jitter BodyDriven / BodyAndGpu attribution, decoupled global gates, & slow-mo TimeDilation
 //  4. Two-sided reverse BodyB apex -> coarse GarmentB triangle interior poke (and open-neckline non-false-positive)
-//  5. Extreme-Pose rear-glute shelf overhang ("phantom second butt"), UpperTorsoOrAxilla poke separation, & gravity-aligned pelvis drape
+//  5. Extreme-Pose rear-glute shelf overhang ("phantom second butt"), skin poke with nearest bone, & gravity-aligned pelvis drape
 //  6. Targeted Component Visibility A/B Performance Delta Optics (null fail-closed, live visibility restoration, valid JSON)
 
 #include "Misc/AutomationTest.h"
@@ -376,7 +376,7 @@ bool FAgentDataOpticsWave8OpticsTest::RunTest(const FString& Parameters)
 #endif
 
 	// ============================================================================================================
-	// 5. Extreme-Pose: Rear-Glute Shelf Overhang, UpperTorsoOrAxilla Poke Separation, & Gravity-Aligned Drape
+	// 5. Extreme-Pose: Rear-Glute Shelf Overhang, Skin Poke, & Gravity-Aligned Drape
 	// ============================================================================================================
 #if ADO_WITH_EXTREME_POSE_OPTICS
 	{
@@ -420,15 +420,20 @@ bool FAgentDataOpticsWave8OpticsTest::RunTest(const FString& Parameters)
 			TestTrue(TEXT("5a PeakPosteriorPelvisShelfMm == 95.0"), FMath::IsNearlyEqual(Rep.PeakPosteriorPelvisShelfMm, 95.0f, 0.1f));
 		}
 
-		// 5b: Upper-torso/axilla poke separates cleanly from SeatOrThigh
+		// 5b: Skin poke anywhere fails with one cause and says which bone is nearest; the allowed count is an option
 		{
 			TArray<ADO_NS::FExtremePoseCheckpointSample> AxillaCps = MakeBaseAllFours();
-			AxillaCps[1].UpperTorsoOrAxillaPokeVertCount = 5;
+			AxillaCps[1].BodyPokeVertCount = 5;
+			AxillaCps[1].DeepestPokeMm = 4.0f;
+			AxillaCps[1].DeepestPokeNearestBone = TEXT("upperarm_l");
 			const ADO_NS::FExtremePoseOpticsReport Rep = ADO_NS::EvaluateExtremePoseFromCheckpoints(AxillaCps, 92.0f, 18.0f, true, EpCfg);
-			TestFalse(TEXT("5b Upper-torso/axilla poke fails"), Rep.bPassed);
-			TestEqual(TEXT("5b FailureCode == EXTREME_POSE_UPPER_TORSO_OR_AXILLA_POKE_THROUGH"),
-				Rep.FailureCode, FString(TEXT("EXTREME_POSE_UPPER_TORSO_OR_AXILLA_POKE_THROUGH")));
-			TestEqual(TEXT("5b PeakSeatOrThighPokeVertCount == 0"), Rep.PeakSeatOrThighPokeVertCount, 0);
+			TestFalse(TEXT("5b Skin poke fails"), Rep.bPassed);
+			TestEqual(TEXT("5b FailureCode == GARMENT_BODY_POKE_THROUGH"),
+				Rep.FailureCode, FString(TEXT("GARMENT_BODY_POKE_THROUGH")));
+			TestEqual(TEXT("5b Nearest bone reported"), Rep.DeepestPokeNearestBone, FString(TEXT("upperarm_l")));
+			ADO_NS::FExtremePoseOpticsConfig LenientCfg = EpCfg;
+			LenientCfg.MaxAllowedBodyPokeVertCount = 5;
+			TestTrue(TEXT("5b Allowed count is an option"), ADO_NS::EvaluateExtremePoseFromCheckpoints(AxillaCps, 92.0f, 18.0f, true, LenientCfg).bPassed);
 		}
 
 		// 5c: Gravity-aligned downward pelvis sag on loose inverted tunic does NOT false-fire collider ballooning,

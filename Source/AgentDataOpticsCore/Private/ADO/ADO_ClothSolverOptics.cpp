@@ -1,5 +1,5 @@
 // Copyright 2026 Solarian Industries LLC. All Rights Reserved.
-// Pure-C++ Chaos Cloth Weight-Map / Tether Graph, Self-Fold Gash, Sub-Cloth Slip & Stride Suction Optics Lens
+// Pure-C++ Chaos Cloth Weight-Map / Tether Graph, Self-Fold Gash, & Sub-Cloth Slip Optics Lens
 // (ZERO UHT macros, vendor-safe via ADO_NS / ADO_API, zero link dependency on ChaosCloth plugin).
 
 #include "ADO/ADO_ClothSolverOptics.h"
@@ -878,72 +878,6 @@ namespace ADO_NS
 			}
 		}
 
-		static void RenderCrossSectionPanel(
-			const TArray<FVector2D>& ClothSlicePts,
-			const TArray<FVector2D>& SuctionPts,
-			const FVector2D& ThighLCenter,
-			const FVector2D& ThighRCenter,
-			bool bHasThighs,
-			int32 Res,
-			const FString& HeaderText,
-			const FString& SubText,
-			TArray<FColor>& OutPanel)
-		{
-			OutPanel.Init(FColor(18, 20, 26, 255), Res * Res);
-			const int32 PadTop = 30;
-			const int32 DrawH = FMath::Max(Res - PadTop - 12, 16);
-
-			FBox2D B(ForceInit);
-			for (const FVector2D& P : ClothSlicePts) B += P;
-			if (bHasThighs) { B += ThighLCenter; B += ThighRCenter; }
-			const FVector2D Center = B.bIsValid ? B.GetCenter() : FVector2D::ZeroVector;
-			const FVector2D Ext = B.bIsValid ? B.GetExtent() : FVector2D(20.0, 20.0);
-			const double HalfSpan = FMath::Max(FMath::Max(Ext.X, Ext.Y), 10.0) * 1.35;
-			const double InvSpan = 1.0 / (2.0 * HalfSpan);
-
-			auto MapPt = [&](const FVector2D& P, int32& OutX, int32& OutY)
-			{
-				OutX = FMath::RoundToInt(((P.X - Center.X) * InvSpan + 0.5) * static_cast<double>(Res - 1));
-				OutY = PadTop + FMath::RoundToInt((0.5 - (P.Y - Center.Y) * InvSpan) * static_cast<double>(DrawH - 1));
-			};
-
-			auto DrawCircle = [&](const FVector2D& C, int32 RadPx, FColor Col)
-			{
-				int32 cx, cy;
-				MapPt(C, cx, cy);
-				for (int32 dy = -RadPx; dy <= RadPx; ++dy)
-				{
-					for (int32 dx = -RadPx; dx <= RadPx; ++dx)
-					{
-						if (dx * dx + dy * dy > RadPx * RadPx) continue;
-						const int32 px = cx + dx, py = cy + dy;
-						if (px >= 0 && px < Res && py >= PadTop && py < Res) OutPanel[py * Res + px] = Col;
-					}
-				}
-			};
-
-			if (bHasThighs)
-			{
-				int32 lx, ly, rx, ry;
-				MapPt(ThighLCenter, lx, ly);
-				MapPt(ThighRCenter, rx, ry);
-				DrawLine2D(OutPanel, Res, Res, lx, ly, rx, ry, FColor(75, 200, 255, 255));
-				DrawCircle(ThighLCenter, 5, FColor(155, 165, 180, 255));
-				DrawCircle(ThighRCenter, 5, FColor(155, 165, 180, 255));
-			}
-			for (const FVector2D& P : ClothSlicePts) DrawCircle(P, 2, FColor(70, 225, 130, 255));
-			for (const FVector2D& P : SuctionPts) DrawCircle(P, 3, FColor(255, 45, 185, 255));
-
-			for (int32 y = 0; y < PadTop; ++y)
-			{
-				for (int32 x = 0; x < Res; ++x) OutPanel[y * Res + x] = FColor(14, 16, 22, 255);
-			}
-			DrawBitmapText(OutPanel, Res, Res, HeaderText, 6, 4, FColor(240, 244, 252, 255), 1);
-			if (!SubText.IsEmpty())
-			{
-				DrawBitmapText(OutPanel, Res, Res, SubText, 6, 16, FColor(175, 195, 220, 255), 1);
-			}
-		}
 	} // namespace ClothSolverInternal
 
 	FClothSolverOpticsReport AuditClothSolverAndSubClothSlip(
@@ -1777,7 +1711,7 @@ namespace ADO_NS
 		TArray<FSimLineSeg> TetherLines;
 		TArray<FSimPointDot> FoldDots;
 
-		// Combined geometry for live self-fold, slip, and inter-thigh suction evaluation
+		// Combined geometry for live self-fold and slip evaluation
 		TArray<FVector3f> CombinedRestPos;
 		TArray<FVector3f> CombinedLivePos;
 		TArray<FVector3f> CombinedNormals;
@@ -3534,7 +3468,7 @@ namespace ADO_NS
 					const bool bHasMask = (VramData.ValidSectionVertexMask.Num() == NumRV);
 					// When auditing a SkeletalMesh with compiled UClothingAssetCommon sections, restrict fallback render
 					// triangles strictly to clothing-enabled render sections so rigid non-cloth body/armor/hair sections
-					// never pollute Self-Fold Gash or Inter-Thigh Suction!
+					// never pollute Self-Fold Gash!
 					TBitArray<> ClothRenderVertMask;
 					bool bFilterToClothSections = false;
 					if (VramData.bVerticesInRenderOrder)
@@ -4661,224 +4595,7 @@ namespace ADO_NS
 			}
 		}
 
-		// 4. Stride-Coplanar Inter-Thigh Vacuum/Suction Check (attenuates cleanly with live sagittal thigh split
-		//    and verifies a continuous anterior/posterior skirt bridge spans X=0 so pants/shorts never false-fire!)
-		TArray<FVector2D> SliceClothPts;
-		TArray<FVector2D> SliceSuctionPts;
-		FVector2D SliceThighL = FVector2D::ZeroVector;
-		FVector2D SliceThighR = FVector2D::ZeroVector;
-		bool bHasSliceThighs = false;
-
-		if (ThighLIdx != INDEX_NONE && ThighRIdx != INDEX_NONE && NumEvalV >= 12)
-		{
-			// Track pelvis rotation delta into EvalPoseCS so stride/turn animations slice along the posed body frame
-			FVector SuctionUp = CharUp;
-			FVector SuctionLeft = CharLeft;
-			FVector SuctionFwd = CharFwd;
-			if (bPoseDiffersFromRef && PelvisIdx != INDEX_NONE && RefCS.IsValidIndex(PelvisIdx) && EvalPoseCS.IsValidIndex(PelvisIdx))
-			{
-				const FQuat PelvisDeltaRot = EvalPoseCS[PelvisIdx].GetRotation() * RefCS[PelvisIdx].GetRotation().Inverse();
-				if (!PelvisDeltaRot.ContainsNaN())
-				{
-					const FVector RUp = PelvisDeltaRot.RotateVector(CharUp);
-					const FVector RLeft = PelvisDeltaRot.RotateVector(CharLeft);
-					const FVector RFwd = PelvisDeltaRot.RotateVector(CharFwd);
-					if (RUp.SizeSquared() > 0.5 && RLeft.SizeSquared() > 0.5 && RFwd.SizeSquared() > 0.5)
-					{
-						SuctionUp = RUp.GetSafeNormal();
-						SuctionLeft = RLeft.GetSafeNormal();
-						SuctionFwd = RFwd.GetSafeNormal();
-					}
-				}
-			}
-
-			const FVector HipL = EvalPoseCS[ThighLIdx].GetLocation();
-			const FVector HipR = EvalPoseCS[ThighRIdx].GetLocation();
-			const FVector KneeL = (CalfLIdx != INDEX_NONE) ? EvalPoseCS[CalfLIdx].GetLocation() : (HipL - SuctionUp * 40.0);
-			const FVector KneeR = (CalfRIdx != INDEX_NONE) ? EvalPoseCS[CalfRIdx].GetLocation() : (HipR - SuctionUp * 40.0);
-			const FVector MidThighL = 0.5 * (HipL + KneeL);
-			const FVector MidThighR = 0.5 * (HipR + KneeR);
-
-			const double ThighSpanL = FMath::Abs(FVector::DotProduct(HipL - KneeL, SuctionUp));
-			const double ThighSpanR = FMath::Abs(FVector::DotProduct(HipR - KneeR, SuctionUp));
-			const double MinThighZ = FMath::Max(FVector::DotProduct(KneeL, SuctionUp), FVector::DotProduct(KneeR, SuctionUp)) + 4.0;
-			const double MaxThighZ = FMath::Min(FVector::DotProduct(HipL, SuctionUp), FVector::DotProduct(HipR, SuctionUp)) - 4.0;
-
-			if (MaxThighZ > MinThighZ + 6.0 && ThighSpanL > 10.0 && ThighSpanR > 10.0)
-			{
-				const double SagittalSplitCm = FMath::Abs(FVector::DotProduct(MidThighL - MidThighR, SuctionFwd));
-				Report.LiveSagittalThighSplitCm = static_cast<float>(SagittalSplitCm);
-				// Scale allowable bridge concavity proportionally with live sagittal thigh split so wide single-leg strides never false-fire!
-				const double AllowedSuctionMm = static_cast<double>(FMath::Max(Config.MaxAllowedInterThighSuctionMm, 5.0f)) + SagittalSplitCm * 3.0;
-				Report.AllowedInterThighSuctionMm = static_cast<float>(AllowedSuctionMm);
-
-				const FVector MidOrigin = 0.5 * (MidThighL + MidThighR);
-				const double SliceZ = 0.5 * (MinThighZ + MaxThighZ);
-				SliceThighL = FVector2D(FVector::DotProduct(MidThighL - MidOrigin, SuctionLeft), FVector::DotProduct(MidThighL - MidOrigin, SuctionFwd));
-				SliceThighR = FVector2D(FVector::DotProduct(MidThighR - MidOrigin, SuctionLeft), FVector::DotProduct(MidThighR - MidOrigin, SuctionFwd));
-				bHasSliceThighs = true;
-
-				const double LatMin = FMath::Min(SliceThighL.X, SliceThighR.X) + 1.5;
-				const double LatMax = FMath::Max(SliceThighL.X, SliceThighR.X) - 1.5;
-				if (LatMax > LatMin + 2.0)
-				{
-					// Slice thigh band into 5 horizontal slabs and compare inter-thigh cloth against the thigh-coplanar anterior/posterior chord!
-					constexpr int32 NumSlabs = 5;
-					const double SlabH = (MaxThighZ - MinThighZ) / static_cast<double>(NumSlabs);
-					FVector WorstSuctionPos = MidOrigin;
-
-					// Pre-check which slabs have a continuous anterior/posterior skirt bridge across the inter-thigh midline
-					// (supports BOTH straddling triangles AND symmetric center-seam skirts meeting at X = MidX, while
-					// rejecting two-tube pants/shorts whose separate leg tubes stay away from MidX or face laterally!).
-					TArray<bool> bSlabLeftBridge, bSlabRightBridge;
-					bSlabLeftBridge.Init(false, NumSlabs);
-					bSlabRightBridge.Init(false, NumSlabs);
-					const double GlobalMidX = 0.5 * (SliceThighL.X + SliceThighR.X);
-					for (int32 i = 0; i + 2 < EvalIdx.Num(); i += 3)
-					{
-						const uint32 i0 = EvalIdx[i], i1 = EvalIdx[i + 1], i2 = EvalIdx[i + 2];
-						if (i0 >= static_cast<uint32>(NumEvalV) || i1 >= static_cast<uint32>(NumEvalV) || i2 >= static_cast<uint32>(NumEvalV)) continue;
-						if (bUseEvalSimMasks && (CombinedIsInnerWall[i0] || CombinedIsInnerWall[i1] || CombinedIsInnerWall[i2])) continue;
-						const FVector P0(EvalPos[i0]), P1(EvalPos[i1]), P2(EvalPos[i2]);
-						if (P0.ContainsNaN() || P1.ContainsNaN() || P2.ContainsNaN()) continue;
-						const double Zc = FVector::DotProduct((P0 + P1 + P2) / 3.0, SuctionUp);
-						if (Zc < MinThighZ || Zc > MaxThighZ) continue;
-						const FVector TriN = FVector::CrossProduct(P2 - P0, P1 - P0).GetSafeNormal();
-						if (TriN.IsNearlyZero() || FMath::Abs(FVector::DotProduct(TriN, SuctionFwd)) <= 0.40) continue;
-
-						const double x0 = FVector::DotProduct(P0 - MidOrigin, SuctionLeft);
-						const double x1 = FVector::DotProduct(P1 - MidOrigin, SuctionLeft);
-						const double x2 = FVector::DotProduct(P2 - MidOrigin, SuctionLeft);
-						const double TriMinX = FMath::Min3(x0, x1, x2);
-						const double TriMaxX = FMath::Max3(x0, x1, x2);
-						const int32 SIdx = FMath::Clamp(FMath::FloorToInt((Zc - MinThighZ) / SlabH), 0, NumSlabs - 1);
-						// Triangle reaches MidX from the +X (Left) side or crosses MidX
-						if (TriMinX <= GlobalMidX + 0.5 && TriMaxX > GlobalMidX + 0.25)
-						{
-							bSlabLeftBridge[SIdx] = true;
-						}
-						// Triangle reaches MidX from the -X (Right) side or crosses MidX
-						if (TriMaxX >= GlobalMidX - 0.5 && TriMinX < GlobalMidX - 0.25)
-						{
-							bSlabRightBridge[SIdx] = true;
-						}
-					}
-
-					for (int32 s = 0; s < NumSlabs; ++s)
-					{
-						if (!bSlabLeftBridge[s] || !bSlabRightBridge[s]) continue;
-						const double ZLo = MinThighZ + static_cast<double>(s) * SlabH;
-						const double ZHi = ZLo + SlabH;
-						const double ZMid = 0.5 * (ZLo + ZHi);
-						const double FracL = FMath::Clamp((FVector::DotProduct(HipL, SuctionUp) - ZMid) / FMath::Max(FVector::DotProduct(HipL - KneeL, SuctionUp), 1.0), 0.0, 1.0);
-						const double FracR = FMath::Clamp((FVector::DotProduct(HipR, SuctionUp) - ZMid) / FMath::Max(FVector::DotProduct(HipR - KneeR, SuctionUp), 1.0), 0.0, 1.0);
-						const FVector AxisL = FMath::Lerp(HipL, KneeL, FracL);
-						const FVector AxisR = FMath::Lerp(HipR, KneeR, FracR);
-						const double XL = FVector::DotProduct(AxisL - MidOrigin, SuctionLeft);
-						const double XR = FVector::DotProduct(AxisR - MidOrigin, SuctionLeft);
-						if (FMath::Abs(XL - XR) < 4.0) continue;
-
-						// Measure anterior & posterior cloth envelope over Left thigh and Right thigh in this slab
-						double FrontL = -DBL_MAX, FrontR = -DBL_MAX;
-						double BackL = DBL_MAX, BackR = DBL_MAX;
-						TArray<int32> SlabVerts;
-						for (int32 v = 0; v < NumEvalV; ++v)
-						{
-							if (bUseEvalSimMasks && CombinedIsInnerWall[v]) continue;
-							const FVector P(EvalPos[v]);
-							if (P.ContainsNaN()) continue;
-							const double Z = FVector::DotProduct(P, SuctionUp);
-							if (Z < ZLo || Z > ZHi) continue;
-							SlabVerts.Add(v);
-							const double X = FVector::DotProduct(P - MidOrigin, SuctionLeft);
-							const double Y = FVector::DotProduct(P - MidOrigin, SuctionFwd);
-							if (FMath::Abs(Z - SliceZ) <= SlabH * 0.65)
-							{
-								SliceClothPts.Add(FVector2D(X, Y));
-							}
-							if (FMath::Abs(X - XL) <= 4.5)
-							{
-								FrontL = FMath::Max(FrontL, Y);
-								BackL = FMath::Min(BackL, Y);
-							}
-							if (FMath::Abs(X - XR) <= 4.5)
-							{
-								FrontR = FMath::Max(FrontR, Y);
-								BackR = FMath::Min(BackR, Y);
-							}
-						}
-						if (FrontL == -DBL_MAX || FrontR == -DBL_MAX || BackL == DBL_MAX || BackR == DBL_MAX) continue;
-						Report.bMeasuredInterThighSuction = true;
-
-						// Check vertices inside the inter-thigh corridor (strictly between thigh axes)
-						const double CorridorLo = FMath::Min(XL, XR) + 2.0;
-						const double CorridorHi = FMath::Max(XL, XR) - 2.0;
-						const double AxisFrontY_R = FVector::DotProduct(AxisR - MidOrigin, SuctionFwd);
-						const double AxisFrontY_L = FVector::DotProduct(AxisL - MidOrigin, SuctionFwd);
-						for (const int32 v : SlabVerts)
-						{
-							const FVector P(EvalPos[v]);
-							const double X = FVector::DotProduct(P - MidOrigin, SuctionLeft);
-							if (X <= CorridorLo || X >= CorridorHi) continue;
-							const double T = (X - XR) / (XL - XR);
-							const double ChordFrontY = FMath::Lerp(FrontR, FrontL, T);
-							const double ChordBackY = FMath::Lerp(BackR, BackL, T);
-							const double MidChordY = 0.5 * (ChordFrontY + ChordBackY);
-							const double Y = FVector::DotProduct(P - MidOrigin, SuctionFwd);
-							const double Z = FVector::DotProduct(P, SuctionUp);
-
-							// During walking strides, smoothly attenuate diagonal stride-curtain chords sitting in front of / behind
-							// the thigh-bone axis chord scaled by local thigh anterior/posterior radius (zero discontinuous cliff).
-							const double AxisBoneChordY = FMath::Lerp(AxisFrontY_R, AxisFrontY_L, T);
-							const double LocalAntRadCm = FMath::Lerp(FMath::Max(FrontR - AxisFrontY_R, 1.0), FMath::Max(FrontL - AxisFrontY_L, 1.0), T);
-							const double LocalPostRadCm = FMath::Lerp(FMath::Max(AxisFrontY_R - BackR, 1.0), FMath::Max(AxisFrontY_L - BackL, 1.0), T);
-							const double StrideBridgeAlpha = FMath::SmoothStep(6.0, 14.0, SagittalSplitCm);
-							double SuctionMm = 0.0;
-							if (Y >= MidChordY)
-							{
-								const double CurtainAlpha = StrideBridgeAlpha *
-									FMath::SmoothStep(0.30 * LocalAntRadCm, 0.70 * LocalAntRadCm, Y - AxisBoneChordY);
-								SuctionMm = FMath::Max(ChordFrontY - Y, 0.0) * 10.0 * (1.0 - CurtainAlpha);
-							}
-							else
-							{
-								const double CurtainAlpha = StrideBridgeAlpha *
-									FMath::SmoothStep(0.30 * LocalPostRadCm, 0.70 * LocalPostRadCm, AxisBoneChordY - Y);
-								SuctionMm = FMath::Max(Y - ChordBackY, 0.0) * 10.0 * (1.0 - CurtainAlpha);
-							}
-							if (SuctionMm > Report.WorstInterThighSuctionMm)
-							{
-								Report.WorstInterThighSuctionMm = static_cast<float>(SuctionMm);
-								WorstSuctionPos = P;
-							}
-							if (SuctionMm > AllowedSuctionMm)
-							{
-								++Report.InterThighSuctionVertCount;
-								if (FMath::Abs(Z - SliceZ) <= SlabH * 0.65)
-								{
-									SliceSuctionPts.Add(FVector2D(X, Y));
-								}
-							}
-						}
-					}
-
-					if (Report.InterThighSuctionVertCount >= 3 && Report.WorstInterThighSuctionMm > Report.AllowedInterThighSuctionMm)
-					{
-						FClothSolverOffender Off;
-						Off.AssetOrSectionName = Report.TargetName;
-						Off.IssueType = TEXT("INTER_THIGH_SUCTION");
-						Off.BoneName = TEXT("thigh_l/thigh_r");
-						Off.SeverityValue = Report.WorstInterThighSuctionMm;
-						Off.LocationCm = WorstSuctionPos;
-						Off.Detail = FString::Printf(TEXT("%d skirt/garment vertices vacuum-sucked %.1f mm between thighs (stride-adjusted limit %.1f mm at %.1f cm thigh split)."),
-							Report.InterThighSuctionVertCount, Report.WorstInterThighSuctionMm, Report.AllowedInterThighSuctionMm, Report.LiveSagittalThighSplitCm);
-						Offenders.Add(MoveTemp(Off));
-					}
-				}
-			}
-		}
-
-		// 5. Sort TopOffenders & assemble FailureCodes
+		// 4. Sort TopOffenders & assemble FailureCodes
 		Offenders.Sort([](const FClothSolverOffender& A, const FClothSolverOffender& B)
 		{
 			return A.SeverityValue > B.SeverityValue;
@@ -5323,20 +5040,15 @@ namespace ADO_NS
 				Config.MaxAllowedLowFpsSubstepTravelCm);
 			Offenders.Add(Off);
 		}
-		if (Report.bMeasuredInterThighSuction && Report.InterThighSuctionVertCount >= 3 && Report.WorstInterThighSuctionMm > Report.AllowedInterThighSuctionMm)
-		{
-			Report.FailureCodes.AddUnique(TEXT("CLOTH_STRIDE_INTER_THIGH_SUCTION"));
-		}
-
 		Report.bPassed = (Report.FailureCodes.Num() == 0);
 		Report.FailureCode = Report.bPassed ? TEXT("NONE") : Report.FailureCodes[0];
 
-		// 6. Optional 4-panel pure-C++ diagnostic strip PNG
+		// 5. Optional 3-panel pure-C++ diagnostic strip PNG
 		if (!Config.OptionalDiagnosticStripPngPath.IsEmpty() && NumEvalV >= 3 && EvalIdx.Num() >= 3)
 		{
 			const int32 Res = FMath::Clamp(Config.StripResolution, 160, 1024);
 			const int32 FooterH = 26;
-			const int32 StripW = Res * 4;
+			const int32 StripW = Res * 3;
 			const int32 StripH = Res + FooterH;
 
 			if (!CombinedBounds.IsValid)
@@ -5352,7 +5064,7 @@ namespace ADO_NS
 			TArray<FSimLineSeg> EmptyLines;
 			TArray<FSimPointDot> EmptyDots;
 
-			TArray<FColor> P1, P2, P3, P4;
+			TArray<FColor> P1, P2, P3;
 			RenderOrthoClothPanel(
 				RestDrawPos, RestDrawIdx, PinTetherDots, TetherLines, CombinedBounds,
 				-CharFwd, -CharLeft, CharUp, Res,
@@ -5371,16 +5083,10 @@ namespace ADO_NS
 				TEXT("3 SELF-FOLD"),
 				FString::Printf(TEXT("PEAK=%.0fDEG GASH=%d"), Report.WorstSelfFoldCreaseDeg, Report.SelfFoldGashEdgeCount),
 				P3);
-			RenderCrossSectionPanel(
-				SliceClothPts, SliceSuctionPts, SliceThighL, SliceThighR, bHasSliceThighs, Res,
-				TEXT("4 THIGH SLICE"),
-				FString::Printf(TEXT("SUCT=%.1fMM SLIP=%.2f"), Report.WorstInterThighSuctionMm, Report.SubClothTangentialSlipRatio),
-				P4);
-
 			TArray<FColor> Strip;
 			Strip.Init(FColor(14, 16, 22, 255), StripW * StripH);
-			const TArray<FColor>* Panels[4] = { &P1, &P2, &P3, &P4 };
-			for (int32 p = 0; p < 4; ++p)
+			const TArray<FColor>* Panels[3] = { &P1, &P2, &P3 };
+			for (int32 p = 0; p < 3; ++p)
 			{
 				const TArray<FColor>& Src = *Panels[p];
 				for (int32 y = 0; y < Res; ++y)
@@ -5388,15 +5094,14 @@ namespace ADO_NS
 					FMemory::Memcpy(&Strip[y * StripW + p * Res], &Src[y * Res], static_cast<SIZE_T>(Res) * sizeof(FColor));
 				}
 			}
-			const FString Footer = FString::Printf(TEXT("CLOTH SOLVER OPTICS | %s | %s | LIMBTETH=%.0f%% DESYNC=%.0f%% FOLD=%.0fDEG(%d) SLIP=%.2f SUCT=%.1fMM"),
+			const FString Footer = FString::Printf(TEXT("CLOTH SOLVER OPTICS | %s | %s | LIMBTETH=%.0f%% DESYNC=%.0f%% FOLD=%.0fDEG(%d) SLIP=%.2f"),
 				Report.bPassed ? TEXT("PASS") : *Report.FailureCode,
 				*Report.TargetName,
 				Report.LimbAnchoredTetherRatio * 100.0f,
 				Report.DoubleWallPinDesyncRatio * 100.0f,
 				Report.WorstSelfFoldCreaseDeg,
 				Report.SelfFoldGashEdgeCount,
-				Report.SubClothTangentialSlipRatio,
-				Report.WorstInterThighSuctionMm);
+				Report.SubClothTangentialSlipRatio);
 			DrawBitmapText(Strip, StripW, StripH, Footer, 8, Res + 8,
 				Report.bPassed ? FColor(115, 240, 150, 255) : FColor(255, 110, 110, 255), 1);
 
@@ -5406,7 +5111,7 @@ namespace ADO_NS
 			}
 		}
 
-		// 7. Serialize SummaryJson & SummaryLog
+		// 6. Serialize SummaryJson & SummaryLog
 		TSharedRef<FJsonObject> Root = MakeShared<FJsonObject>();
 		Root->SetBoolField(TEXT("passed"), Report.bPassed);
 		Root->SetBoolField(TEXT("usedHardwareRhi"), Report.bUsedHardwareRhi);
@@ -5464,11 +5169,6 @@ namespace ADO_NS
 		Root->SetNumberField(TEXT("selfFoldGashEdgeCount"), Report.SelfFoldGashEdgeCount);
 		Root->SetBoolField(TEXT("measuredSubClothSlip"), Report.bMeasuredSubClothSlip);
 		Root->SetNumberField(TEXT("subClothTangentialSlipRatio"), Report.SubClothTangentialSlipRatio);
-		Root->SetBoolField(TEXT("measuredInterThighSuction"), Report.bMeasuredInterThighSuction);
-		Root->SetNumberField(TEXT("liveSagittalThighSplitCm"), Report.LiveSagittalThighSplitCm);
-		Root->SetNumberField(TEXT("allowedInterThighSuctionMm"), Report.AllowedInterThighSuctionMm);
-		Root->SetNumberField(TEXT("worstInterThighSuctionMm"), Report.WorstInterThighSuctionMm);
-		Root->SetNumberField(TEXT("interThighSuctionVertCount"), Report.InterThighSuctionVertCount);
 		Root->SetNumberField(TEXT("externalCollisionSourceCount"), Report.ExternalCollisionSourceCount);
 		Root->SetNumberField(TEXT("externalCollisionPrimitiveCount"), Report.ExternalCollisionPrimitiveCount);
 		Root->SetNumberField(TEXT("externalDynamicBoneCollisionCount"), Report.ExternalDynamicBoneCollisionCount);
@@ -5498,7 +5198,7 @@ namespace ADO_NS
 		FJsonSerializer::Serialize(Root, Writer);
 
 		Report.SummaryLog = FString::Printf(
-			TEXT("[AgentDataOptics — ClothSolverOptics] %s (%s) | Target=%s Assets=%d SimV=%d(Kin=%d,Dyn=%d) LiveSim=%d | LimbTeth=%.1f%%(%d/%d,%s) Desync=%.1f%%(%d/%d) ZeroSlack=%d ExtDynCol=%d(Ovr=%.1fmm) LowFpsStep=%.2fcm | Fold=%.1fdeg(%d) Slip=%.2f(meas=%d) Suction=%.1fmm/%0.1fmm(%dV)"),
+			TEXT("[AgentDataOptics — ClothSolverOptics] %s (%s) | Target=%s Assets=%d SimV=%d(Kin=%d,Dyn=%d) LiveSim=%d | LimbTeth=%.1f%%(%d/%d,%s) Desync=%.1f%%(%d/%d) ZeroSlack=%d ExtDynCol=%d(Ovr=%.1fmm) LowFpsStep=%.2fcm | Fold=%.1fdeg(%d) Slip=%.2f(meas=%d)"),
 			Report.bPassed ? TEXT("PASS") : TEXT("FAIL"),
 			*Report.FailureCode,
 			*Report.TargetName,
@@ -5521,10 +5221,7 @@ namespace ADO_NS
 			Report.WorstSelfFoldCreaseDeg,
 			Report.SelfFoldGashEdgeCount,
 			Report.SubClothTangentialSlipRatio,
-			Report.bMeasuredSubClothSlip ? 1 : 0,
-			Report.WorstInterThighSuctionMm,
-			Report.AllowedInterThighSuctionMm,
-			Report.InterThighSuctionVertCount);
+			Report.bMeasuredSubClothSlip ? 1 : 0);
 
 		return Report;
 	}

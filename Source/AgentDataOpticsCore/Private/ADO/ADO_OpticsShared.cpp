@@ -1935,6 +1935,226 @@ namespace ADO_NS
 		return DeepestCm > 0.0;
 	}
 
+	int32 CountClothFoldsNotLining(
+		const TArray<FClothFoldTri>& Candidates,
+		const TArray<FClothFoldTri>& Outward,
+		const FVector& Origin,
+		FVector* OutMeanLocation)
+	{
+		if (Candidates.Num() == 0) return 0;
+		constexpr double CellCm = 2.0;
+		auto CellOf = [&Origin](const FVector& P)
+		{
+			return FIntVector(
+				FMath::FloorToInt((P.X - Origin.X) / CellCm),
+				FMath::FloorToInt((P.Y - Origin.Y) / CellCm),
+				FMath::FloorToInt((P.Z - Origin.Z) / CellCm));
+		};
+		// Filed under every cell it spans, so a large triangle is found from anywhere along it. Stretched-out ones that would
+		// fill the grid are simply always checked.
+		constexpr int64 MaxCellsPerTri = 512;
+		TMap<FIntVector, TArray<int32>> Grid;
+		TArray<int32> Oversized;
+		for (int32 oi = 0; oi < Outward.Num(); ++oi)
+		{
+			const FClothFoldTri& T = Outward[oi];
+			const FVector Lo(FMath::Min3(T.P0.X, T.P1.X, T.P2.X), FMath::Min3(T.P0.Y, T.P1.Y, T.P2.Y), FMath::Min3(T.P0.Z, T.P1.Z, T.P2.Z));
+			const FVector Hi(FMath::Max3(T.P0.X, T.P1.X, T.P2.X), FMath::Max3(T.P0.Y, T.P1.Y, T.P2.Y), FMath::Max3(T.P0.Z, T.P1.Z, T.P2.Z));
+			const FIntVector A = CellOf(Lo), B = CellOf(Hi);
+			if (static_cast<int64>(B.X - A.X + 1) * (B.Y - A.Y + 1) * (B.Z - A.Z + 1) > MaxCellsPerTri)
+			{
+				Oversized.Add(oi);
+				continue;
+			}
+			for (int32 z = A.Z; z <= B.Z; ++z)
+				for (int32 y = A.Y; y <= B.Y; ++y)
+					for (int32 x = A.X; x <= B.X; ++x)
+						Grid.FindOrAdd(FIntVector(x, y, z)).Add(oi);
+		}
+		// Distance is measured to the outer triangle, not its centre, so coarser or differently cut linings are still
+		// recognised without a wide search that would swallow a real 10 to 25 mm fold.
+		auto IsBackedBy = [&Outward](const FClothFoldTri& Cand, int32 oi) -> bool
+		{
+			const FClothFoldTri& Out = Outward[oi];
+			if (FVector::DotProduct(Cand.Norm, Out.Norm) > -0.45) return false;
+			const FVector Delta = FMath::ClosestPointOnTriangleToPoint(Cand.Cent, Out.P0, Out.P1, Out.P2) - Cand.Cent;
+			const double Along = FVector::DotProduct(Delta, Out.Norm);
+			return Along >= -0.05 && Along <= 0.85 && Delta.SizeSquared() - Along * Along <= 0.50 * 0.50;
+		};
+		auto IsLining = [&](const FClothFoldTri& Cand) -> bool
+		{
+			for (const int32 oi : Oversized)
+			{
+				if (IsBackedBy(Cand, oi)) return true;
+			}
+			const FIntVector CK = CellOf(Cand.Cent);
+			for (int32 dz = -1; dz <= 1; ++dz)
+				for (int32 dy = -1; dy <= 1; ++dy)
+					for (int32 dx = -1; dx <= 1; ++dx)
+					{
+						const TArray<int32>* Bucket = Grid.Find(CK + FIntVector(dx, dy, dz));
+						if (!Bucket) continue;
+						for (const int32 oi : *Bucket)
+						{
+							if (IsBackedBy(Cand, oi)) return true;
+						}
+					}
+			return false;
+		};
+		int32 Count = 0;
+		FVector Sum = FVector::ZeroVector;
+		for (const FClothFoldTri& Cand : Candidates)
+		{
+			if (IsLining(Cand)) continue;
+			++Count;
+			Sum += Cand.Cent;
+		}
+		if (OutMeanLocation && Count > 0) *OutMeanLocation = Sum / static_cast<double>(Count);
+		return Count;
+	}
+
+	FClothPouchReading MeasureClothPouch(
+		const FActualGpuMeshReadbackData& Cloth,
+		const FActualGpuMeshReadbackData& Body,
+		const FClothPouchBand& Band)
+	{
+		FClothPouchReading Out;
+		const double BandCm = Band.TopUpCm - Band.BottomUpCm;
+		if (BandCm < 8.0) return Out;
+
+		constexpr int32 NumSlices = 12;
+		constexpr double MidlineHalfCm = 3.5;
+		const double StepCm = BandCm / static_cast<double>(NumSlices);
+		struct FProfile
+		{
+			float Fwd[NumSlices] = {};
+			bool bOk[NumSlices] = {};
+			bool bMidline[NumSlices] = {};
+		};
+		// How far forward the surface reaches in each height slice (85th percentile, so a stray point doesn't set it).
+		auto BuildProfile = [&](const FActualGpuMeshReadbackData& Mesh, FProfile& P)
+		{
+			TArray<float> SliceFwds[NumSlices];
+			for (int32 v = 0; v < Mesh.WorldPositions.Num(); ++v)
+			{
+				if (Mesh.ValidSectionVertexMask.IsValidIndex(v) && !Mesh.ValidSectionVertexMask[v]) continue;
+				if (Mesh.WorldPositions[v].ContainsNaN()) continue;
+				if (Mesh.WorldNormals.IsValidIndex(v) && FVector::DotProduct(Mesh.WorldNormals[v], Band.Fwd) < 0.05) continue;
+				const FVector Rel = Mesh.WorldPositions[v] - Band.Origin;
+				const double UpCm = FVector::DotProduct(Rel, Band.Up);
+				const double AbsLeft = FMath::Abs(FVector::DotProduct(Rel, Band.Left));
+				const double FwdCm = FVector::DotProduct(Rel, Band.Fwd);
+				if (UpCm < Band.BottomUpCm || UpCm > Band.TopUpCm || AbsLeft > Band.MaxAbsLeftCm || FwdCm <= 0.5) continue;
+				const int32 S = FMath::Clamp(FMath::FloorToInt((Band.TopUpCm - UpCm) / StepCm), 0, NumSlices - 1);
+				SliceFwds[S].Add(static_cast<float>(FwdCm));
+				if (AbsLeft <= MidlineHalfCm) P.bMidline[S] = true;
+			}
+			for (int32 S = 0; S < NumSlices; ++S)
+			{
+				TArray<float>& F = SliceFwds[S];
+				if (F.Num() < 3) continue;
+				F.Sort();
+				const float Idx = 0.85f * static_cast<float>(F.Num() - 1);
+				const int32 Lo = FMath::FloorToInt(Idx);
+				P.Fwd[S] = FMath::Lerp(F[Lo], F[FMath::Min(Lo + 1, F.Num() - 1)], Idx - static_cast<float>(Lo));
+				P.bOk[S] = true;
+			}
+		};
+		FProfile ClothP, BodyP;
+		BuildProfile(Cloth, ClothP);
+
+		int32 NumOk = 0, NumMidline = 0, First = INDEX_NONE, Last = INDEX_NONE;
+		for (int32 S = 0; S < NumSlices; ++S)
+		{
+			if (!ClothP.bOk[S]) continue;
+			++NumOk;
+			if (ClothP.bMidline[S]) ++NumMidline;
+			if (First == INDEX_NONE) First = S;
+			Last = S;
+		}
+		if (NumOk == 0) return Out;
+		if (NumMidline * 2 < NumOk)
+		{
+			Out.bOpenFront = true;
+			return Out;
+		}
+		Out.bMeasured = true;
+		BuildProfile(Body, BodyP);
+
+		for (int32 S = First + 1; S < Last; ++S)
+		{
+			if (!ClothP.bOk[S]) continue;
+			// A pouch stands out past the cloth both above and below it. Cloth that only slopes one way scores 0.
+			int32 Above = INDEX_NONE, Below = INDEX_NONE;
+			for (int32 k = First; k < S; ++k)
+				if (ClothP.bOk[k] && (Above == INDEX_NONE || ClothP.Fwd[k] < ClothP.Fwd[Above])) Above = k;
+			for (int32 k = S + 1; k <= Last; ++k)
+				if (ClothP.bOk[k] && (Below == INDEX_NONE || ClothP.Fwd[k] < ClothP.Fwd[Below])) Below = k;
+			if (Above == INDEX_NONE || Below == INDEX_NONE) continue;
+			if (ClothP.Fwd[S] <= ClothP.Fwd[Above] + 0.15f || ClothP.Fwd[S] <= ClothP.Fwd[Below] + 0.15f) continue;
+
+			const float Alpha = static_cast<float>(S - Above) / static_cast<float>(Below - Above);
+			float BulgeMm = FMath::Max(0.0f, (ClothP.Fwd[S] - FMath::Lerp(ClothP.Fwd[Above], ClothP.Fwd[Below], Alpha)) * 10.0f);
+			if (BodyP.bOk[S] && BodyP.bOk[Above] && BodyP.bOk[Below])
+			{
+				const float BodyMm = (BodyP.Fwd[S] - FMath::Lerp(BodyP.Fwd[Above], BodyP.Fwd[Below], Alpha)) * 10.0f;
+				BulgeMm = FMath::Max(0.0f, BulgeMm - FMath::Max(0.0f, BodyMm));
+			}
+			if (BulgeMm > Out.BulgeMm)
+			{
+				Out.BulgeMm = BulgeMm;
+				const double UpCm = Band.TopUpCm - (static_cast<double>(S) + 0.5) * StepCm;
+				Out.Location = Band.Origin + Band.Up * UpCm + Band.Fwd * static_cast<double>(ClothP.Fwd[S]);
+			}
+			if (BulgeMm < 6.0f) continue;
+			for (int32 k = S + 1; k <= FMath::Min(S + 2, Last); ++k)
+			{
+				const double InwardCm = static_cast<double>(ClothP.Fwd[S] - ClothP.Fwd[k]);
+				if (!ClothP.bOk[k] || InwardCm <= 0.35) continue;
+				const double DownCm = static_cast<double>(k - S) * StepCm;
+				Out.LipDeg = FMath::Max(Out.LipDeg, static_cast<float>(FMath::RadiansToDegrees(FMath::Atan2(InwardCm, DownCm))));
+			}
+		}
+
+		TArray<FClothFoldTri> Outward, Folded;
+		auto IsUsable = [&Cloth](int32 I)
+		{
+			return Cloth.WorldPositions.IsValidIndex(I) && !Cloth.WorldPositions[I].ContainsNaN() &&
+				(!Cloth.ValidSectionVertexMask.IsValidIndex(I) || Cloth.ValidSectionVertexMask[I]);
+		};
+		for (int32 t = 0; t + 2 < Cloth.Indices.Num(); t += 3)
+		{
+			const int32 I0 = static_cast<int32>(Cloth.Indices[t]);
+			const int32 I1 = static_cast<int32>(Cloth.Indices[t + 1]);
+			const int32 I2 = static_cast<int32>(Cloth.Indices[t + 2]);
+			if (!IsUsable(I0) || !IsUsable(I1) || !IsUsable(I2)) continue;
+			const FVector& P0 = Cloth.WorldPositions[I0];
+			const FVector& P1 = Cloth.WorldPositions[I1];
+			const FVector& P2 = Cloth.WorldPositions[I2];
+			const FVector Cent = (P0 + P1 + P2) / 3.0;
+			const FVector Rel = Cent - Band.Origin;
+			const double UpCm = FVector::DotProduct(Rel, Band.Up);
+			if (UpCm < Band.BottomUpCm - 2.0 || UpCm > Band.TopUpCm + 2.0) continue;
+			if (FVector::DotProduct(Rel, Band.Fwd) <= 0.5 || FMath::Abs(FVector::DotProduct(Rel, Band.Left)) > Band.MaxAbsLeftCm) continue;
+			const FVector N = FVector::CrossProduct(P2 - P0, P1 - P0).GetSafeNormal();
+			if (N.IsNearlyZero()) continue;
+			const double NFwd = FVector::DotProduct(N, Band.Fwd);
+			const double NUp = FVector::DotProduct(N, Band.Up);
+			if (NFwd > 0.15)
+			{
+				Outward.Add({ P0, P1, P2, Cent, N });
+			}
+			else if (UpCm >= Band.BottomUpCm && UpCm <= Band.TopUpCm && NFwd < -0.25 && (NUp < -0.35 || NUp > 0.25))
+			{
+				Folded.Add({ P0, P1, P2, Cent, N });
+			}
+		}
+		FVector FoldLocation = Out.Location;
+		Out.FoldTriCount = CountClothFoldsNotLining(Folded, Outward, Band.Origin, &FoldLocation);
+		if (Out.BulgeMm <= 0.0f) Out.Location = FoldLocation;
+		return Out;
+	}
+
 	bool ConfirmInteriorPointBySignedRayWinding(
 		const FVector& QueryPt,
 		const FVector& UnitRayDir,

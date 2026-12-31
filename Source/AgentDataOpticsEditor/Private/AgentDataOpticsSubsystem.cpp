@@ -565,6 +565,8 @@ namespace
 		Out.UpperBustSlopeShelfDeg = In.UpperBustSlopeShelfDeg;
 		Out.UnderbustFoldedFlapCount = In.UnderbustFoldedFlapCount;
 		Out.WaistFoldedFlapCount = In.WaistFoldedFlapCount;
+		Out.WaistPouchBulgeMm = In.WaistPouchBulgeMm;
+		Out.WaistPouchLipDeg = In.WaistPouchLipDeg;
 		Out.HipTrochanterGapP90Mm = In.HipTrochanterGapP90Mm;
 		Out.bDetectedFlatMorphPhantomCup = In.bDetectedFlatMorphPhantomCup;
 		Out.TopOffenders = ConvertOpticsOffenders(In.TopOffenders);
@@ -4011,7 +4013,6 @@ FADOClothSolverOpticsReport UAgentDataOpticsSubsystem::AuditClothSolverAndSubClo
 	float MaxAllowedDynamicTissueFriction,
 	float MaxAllowedSelfFoldCreaseDeg,
 	float MinExpectedSubClothSlipRatio,
-	float MaxAllowedInterThighSuctionMm,
 	const FString& OptionalDiagnosticStripPngPath,
 	int32 StripResolution,
 	bool bStepLiveClothForAnimation,
@@ -4038,7 +4039,6 @@ FADOClothSolverOpticsReport UAgentDataOpticsSubsystem::AuditClothSolverAndSubClo
 	Cfg.MaxAllowedDynamicTissueFriction = MaxAllowedDynamicTissueFriction;
 	Cfg.MaxAllowedSelfFoldCreaseDeg = MaxAllowedSelfFoldCreaseDeg;
 	Cfg.MinExpectedSubClothSlipRatio = MinExpectedSubClothSlipRatio;
-	Cfg.MaxAllowedInterThighSuctionMm = MaxAllowedInterThighSuctionMm;
 	Cfg.bStepLiveClothForAnimation = bStepLiveClothForAnimation;
 	Cfg.bFlagDynamicExternalClothColliders = bFlagDynamicExternalClothColliders;
 	Cfg.LowFpsStressTargetFps = LowFpsStressTargetFps;
@@ -4111,11 +4111,6 @@ FADOClothSolverOpticsReport UAgentDataOpticsSubsystem::AuditClothSolverAndSubClo
 	Out.bMeasuredSubClothSlip = In.bMeasuredSubClothSlip;
 	Out.MedianBodyTangentialDispCm = In.MedianBodyTangentialDispCm;
 	Out.SubClothTangentialSlipRatio = In.SubClothTangentialSlipRatio;
-	Out.bMeasuredInterThighSuction = In.bMeasuredInterThighSuction;
-	Out.LiveSagittalThighSplitCm = In.LiveSagittalThighSplitCm;
-	Out.AllowedInterThighSuctionMm = In.AllowedInterThighSuctionMm;
-	Out.WorstInterThighSuctionMm = In.WorstInterThighSuctionMm;
-	Out.InterThighSuctionVertCount = In.InterThighSuctionVertCount;
 	Out.ExternalCollisionSourceCount = In.ExternalCollisionSourceCount;
 	Out.ExternalCollisionPrimitiveCount = In.ExternalCollisionPrimitiveCount;
 	Out.ExternalDynamicBoneCollisionCount = In.ExternalDynamicBoneCollisionCount;
@@ -5118,6 +5113,7 @@ FADOStrideRatchetOpticsReport UAgentDataOpticsSubsystem::RunMultiStrideGarmentRa
 	Out.PeakAnkleStrideSepCm = In.PeakAnkleStrideSepCm;
 	Out.HemGirthToStrideEnvelopeRatio = In.HemGirthToStrideEnvelopeRatio;
 	Out.PeakWalkWaistPouchBulgeMm = In.PeakWalkWaistPouchBulgeMm;
+	Out.WaistPouchBuckledCheckpointCount = In.WaistPouchBuckledCheckpointCount;
 	Out.HemElevationSlopeMmPerSec = In.HemElevationSlopeMmPerSec;
 	Out.WorstFloorSubmergenceMm = In.WorstFloorSubmergenceMm;
 	Out.MinLateBellWidthRetentionRatio = In.MinLateBellWidthRetentionRatio;
@@ -5374,7 +5370,15 @@ FADOExtremePoseOpticsReport UAgentDataOpticsSubsystem::RunExtremePoseClothAndFlo
 	float MaxAllowedUpwardSurfaceLoftMm,
 	bool bStepRealPlay,
 	float PlayFps,
-	float MaxAllowedRawInsidePct)
+	float MaxAllowedRawInsidePct,
+	int32 MaxAllowedBodyPokeVertCount,
+	bool bCheckOpenNeckline,
+	float MinTorsoPitchForGapeDeg,
+	float MaxAllowedShoulderSaddleGapMm,
+	float MinExpectedAnteriorGapeMm,
+	float MaxAllowedRimSingleStepSnapMm,
+	float MaxAllowedRimSnagKinkDeg,
+	int32 MaxAllowedRimEdgePierceCount)
 {
 	FADOExtremePoseOpticsReport Out;
 	if (IsRejectedTemplateObject(BodyMeshOrComponent) ||
@@ -5392,6 +5396,14 @@ FADOExtremePoseOpticsReport UAgentDataOpticsSubsystem::RunExtremePoseClothAndFlo
 	Cfg.bStepRealPlay = bStepRealPlay;
 	Cfg.PlayFps = PlayFps;
 	Cfg.MaxAllowedRawInsidePct = MaxAllowedRawInsidePct;
+	Cfg.MaxAllowedBodyPokeVertCount = MaxAllowedBodyPokeVertCount;
+	Cfg.Neckline.bEnabled = bCheckOpenNeckline;
+	Cfg.Neckline.MinTorsoPitchForGapeDeg = MinTorsoPitchForGapeDeg;
+	Cfg.Neckline.MaxAllowedShoulderSaddleGapMm = MaxAllowedShoulderSaddleGapMm;
+	Cfg.Neckline.MinExpectedAnteriorGapeMm = MinExpectedAnteriorGapeMm;
+	Cfg.Neckline.MaxAllowedRimSingleStepSnapMm = MaxAllowedRimSingleStepSnapMm;
+	Cfg.Neckline.MaxAllowedRimSnagKinkDeg = MaxAllowedRimSnagKinkDeg;
+	Cfg.Neckline.MaxAllowedRimEdgePierceCount = MaxAllowedRimEdgePierceCount;
 	Cfg.GarmentStyle = GarmentStyle;
 	Cfg.InitialSettleSec = InitialSettleSec;
 	Cfg.SubstepHz = SubstepHz;
@@ -5464,9 +5476,9 @@ FADOExtremePoseOpticsReport UAgentDataOpticsSubsystem::RunExtremePoseClothAndFlo
 	Out.WorstUpwardLoftCheckpoint = In.WorstUpwardLoftCheckpoint;
 	Out.WorstFloorSubmergenceMm = In.WorstFloorSubmergenceMm;
 	Out.PeakFloorPoolSpreadCm = In.PeakFloorPoolSpreadCm;
-	Out.PeakSeatOrThighPokeVertCount = In.PeakSeatOrThighPokeVertCount;
-	Out.PeakUpperTorsoOrAxillaPokeVertCount = In.PeakUpperTorsoOrAxillaPokeVertCount;
-	Out.PeakKneeOrShinPokeVertCount = In.PeakKneeOrShinPokeVertCount;
+	Out.PeakBodyPokeVertCount = In.PeakBodyPokeVertCount;
+	Out.DeepestPokeMm = In.DeepestPokeMm;
+	Out.DeepestPokeNearestBone = In.DeepestPokeNearestBone;
 	Out.StandUpPeakHemSnapMm = In.StandUpPeakHemSnapMm;
 	Out.PostStandUpResidualHemRiseMm = In.PostStandUpResidualHemRiseMm;
 	Out.PeakQuadrupedHandFloorGapMm = In.PeakQuadrupedHandFloorGapMm;
@@ -5491,9 +5503,9 @@ FADOExtremePoseOpticsReport UAgentDataOpticsSubsystem::RunExtremePoseClothAndFlo
 		Dst.FloorSubmergenceMm = C.FloorSubmergenceMm;
 		Dst.FloorPoolSpreadCm = C.FloorPoolSpreadCm;
 		Dst.HemMeanAboveFloorCm = C.HemMeanAboveFloorCm;
-		Dst.SeatOrThighPokeVertCount = C.SeatOrThighPokeVertCount;
-		Dst.UpperTorsoOrAxillaPokeVertCount = C.UpperTorsoOrAxillaPokeVertCount;
-		Dst.KneeOrShinPokeVertCount = C.KneeOrShinPokeVertCount;
+		Dst.BodyPokeVertCount = C.BodyPokeVertCount;
+		Dst.DeepestPokeMm = C.DeepestPokeMm;
+		Dst.DeepestPokeNearestBone = C.DeepestPokeNearestBone;
 		Dst.HemTransitionSnapMm = C.HemTransitionSnapMm;
 		Dst.bQuadrupedHandsLowered = C.bQuadrupedHandsLowered;
 		Dst.QuadrupedHandFloorGapMm = C.QuadrupedHandFloorGapMm;
@@ -5509,100 +5521,31 @@ FADOExtremePoseOpticsReport UAgentDataOpticsSubsystem::RunExtremePoseClothAndFlo
 		Dst.RenderedInsideDepthMm = C.RawDepth.RenderedDeepestMm;
 		Out.Checkpoints.Add(Dst);
 	}
-	Out.TopOffenders = ConvertOpticsOffenders(In.TopOffenders);
-	Out.DiagnosticStripPngPath = In.DiagnosticStripPngPath;
-	Out.SummaryJson = In.SummaryJson;
-	Out.SummaryLog = In.SummaryLog;
-#else
-	Out.FailureCode = TEXT("EXTREME_POSE_DISABLED");
-	Out.FailureCodes.Add(TEXT("EXTREME_POSE_DISABLED"));
-	Out.SummaryLog = TEXT("[AgentDataOptics — ExtremePose] extreme_pose_optics slice disabled at compile time (ADO_WITH_EXTREME_POSE_OPTICS=0).");
-#endif
-	return Out;
-}
-
-FADOOpenNecklineOpticsReport UAgentDataOpticsSubsystem::RunOpenNecklineLeanAndRimGlideOptics(
-	UObject* BodyMeshOrComponent,
-	UObject* GarmentMeshOrComponent,
-	UAnimSequenceBase* LeanTaskAnimation,
-	int32 ActiveLOD,
-	float InitialSettleSec,
-	float SubstepHz,
-	int32 CheckpointCount,
-	bool bUseGpuVramReadback,
-	float MinTorsoPitchForGapeDeg,
-	float MaxAllowedShoulderSaddleGapMm,
-	float MinExpectedAnteriorGapeMm,
-	float MaxAllowedRimSingleStepSnapMm,
-	float MaxAllowedRimSnagKinkDeg,
-	int32 MaxAllowedRimEdgePierceCount,
-	bool bRestoreStateOnExit,
-	const FString& OptionalDiagnosticStripPngPath,
-	int32 StripResolution)
-{
-	FADOOpenNecklineOpticsReport Out;
-	if (IsRejectedTemplateObject(BodyMeshOrComponent) ||
-		IsRejectedTemplateObject(GarmentMeshOrComponent) ||
-		IsRejectedTemplateObject(LeanTaskAnimation))
+	Out.Neckline.bEvaluated = In.Neckline.bEvaluated;
+	Out.Neckline.bPassed = In.Neckline.bPassed;
+	Out.Neckline.FailureCodes = In.Neckline.FailureCodes;
+	Out.Neckline.DetectedNecklineRimVertexCount = In.Neckline.DetectedNecklineRimVertexCount;
+	Out.Neckline.AnteriorRimVertexCount = In.Neckline.AnteriorRimVertexCount;
+	Out.Neckline.ShoulderSaddleVertexCount = In.Neckline.ShoulderSaddleVertexCount;
+	Out.Neckline.PeakTorsoPitchFromUpDeg = In.Neckline.PeakTorsoPitchFromUpDeg;
+	Out.Neckline.PeakTorsoAxialTwistDeg = In.Neckline.PeakTorsoAxialTwistDeg;
+	Out.Neckline.bReachedForwardLeanPhase = In.Neckline.bReachedForwardLeanPhase;
+	Out.Neckline.bReachedStandUpRecoveryPhase = In.Neckline.bReachedStandUpRecoveryPhase;
+	Out.Neckline.PeakShoulderSaddleGapP90Mm = In.Neckline.PeakShoulderSaddleGapP90Mm;
+	Out.Neckline.PeakAnteriorNecklineGapeMm = In.Neckline.PeakAnteriorNecklineGapeMm;
+	Out.Neckline.MinRimToApexMarginMm = In.Neckline.MinRimToApexMarginMm;
+	Out.Neckline.PeakRimSingleStepSnapMm = In.Neckline.PeakRimSingleStepSnapMm;
+	Out.Neckline.PeakRimApexSnagKinkDeg = In.Neckline.PeakRimApexSnagKinkDeg;
+	Out.Neckline.PeakRimEdgeBreastPierceCount = In.Neckline.PeakRimEdgeBreastPierceCount;
+	Out.Neckline.WorstRimEdgePierceDepthMm = In.Neckline.WorstRimEdgePierceDepthMm;
+	Out.Neckline.bDetectedApexGrazing = In.Neckline.bDetectedApexGrazing;
+	Out.Neckline.bDetectedRimSlippedPastApex = In.Neckline.bDetectedRimSlippedPastApex;
+	Out.Neckline.bRecoveredCleanlyOnStandUp = In.Neckline.bRecoveredCleanlyOnStandUp;
+	Out.Neckline.bHonestlyCaughtUnderBustOnStandUp = In.Neckline.bHonestlyCaughtUnderBustOnStandUp;
+	Out.Neckline.Checkpoints.Reserve(In.Neckline.Checkpoints.Num());
+	for (const ADO_NS::FNecklineCheckpointSample& C : In.Neckline.Checkpoints)
 	{
-		Out.FailureCode = TEXT("OPEN_NECKLINE_INVALID_INPUT");
-		Out.FailureCodes.Add(TEXT("OPEN_NECKLINE_INVALID_INPUT"));
-		Out.SummaryLog = TEXT("[AgentDataOptics — OpenNeckline] Rejected invalid or CDO/Blueprint template input.");
-		return Out;
-	}
-#if ADO_WITH_EXTREME_POSE_OPTICS
-	ADO_NS::FOpenNecklineOpticsConfig Cfg;
-	Cfg.ActiveLOD = ActiveLOD;
-	Cfg.InitialSettleSec = InitialSettleSec;
-	Cfg.SubstepHz = SubstepHz;
-	Cfg.CheckpointCount = CheckpointCount;
-	Cfg.bUseGpuVramReadback = bUseGpuVramReadback;
-	Cfg.MinTorsoPitchForGapeDeg = MinTorsoPitchForGapeDeg;
-	Cfg.MaxAllowedShoulderSaddleGapMm = MaxAllowedShoulderSaddleGapMm;
-	Cfg.MinExpectedAnteriorGapeMm = MinExpectedAnteriorGapeMm;
-	Cfg.MaxAllowedRimSingleStepSnapMm = MaxAllowedRimSingleStepSnapMm;
-	Cfg.MaxAllowedRimSnagKinkDeg = MaxAllowedRimSnagKinkDeg;
-	Cfg.MaxAllowedRimEdgePierceCount = MaxAllowedRimEdgePierceCount;
-	Cfg.bRestoreStateOnExit = bRestoreStateOnExit;
-	Cfg.OptionalDiagnosticStripPngPath = OptionalDiagnosticStripPngPath;
-	Cfg.StripResolution = StripResolution;
-
-	const ADO_NS::FOpenNecklineOpticsReport In = ADO_NS::RunOpenNecklineLeanAndRimGlideOptics(
-		BodyMeshOrComponent, GarmentMeshOrComponent, LeanTaskAnimation, Cfg);
-
-	Out.bPassed = In.bPassed;
-	Out.bUsedHardwareRhi = In.bUsedHardwareRhi;
-	Out.bSteppedLiveClothSimulation = In.bSteppedLiveClothSimulation;
-	Out.bUsedGpuVramCheckpoints = In.bUsedGpuVramCheckpoints;
-	Out.BodyTargetName = In.BodyTargetName;
-	Out.GarmentTargetName = In.GarmentTargetName;
-	Out.AnimationName = In.AnimationName;
-	Out.FailureCode = In.FailureCode;
-	Out.FailureCodes = In.FailureCodes;
-	Out.EvaluatedCheckpointCount = In.EvaluatedCheckpointCount;
-	Out.TotalSimulatedSubsteps = In.TotalSimulatedSubsteps;
-	Out.DetectedNecklineRimVertexCount = In.DetectedNecklineRimVertexCount;
-	Out.AnteriorRimVertexCount = In.AnteriorRimVertexCount;
-	Out.ShoulderSaddleVertexCount = In.ShoulderSaddleVertexCount;
-	Out.PeakTorsoPitchFromUpDeg = In.PeakTorsoPitchFromUpDeg;
-	Out.PeakTorsoAxialTwistDeg = In.PeakTorsoAxialTwistDeg;
-	Out.bReachedForwardLeanPhase = In.bReachedForwardLeanPhase;
-	Out.bReachedStandUpRecoveryPhase = In.bReachedStandUpRecoveryPhase;
-	Out.PeakShoulderSaddleGapP90Mm = In.PeakShoulderSaddleGapP90Mm;
-	Out.PeakAnteriorNecklineGapeMm = In.PeakAnteriorNecklineGapeMm;
-	Out.MinRimToApexMarginMm = In.MinRimToApexMarginMm;
-	Out.PeakRimSingleStepSnapMm = In.PeakRimSingleStepSnapMm;
-	Out.PeakRimApexSnagKinkDeg = In.PeakRimApexSnagKinkDeg;
-	Out.PeakRimEdgeBreastPierceCount = In.PeakRimEdgeBreastPierceCount;
-	Out.WorstRimEdgePierceDepthMm = In.WorstRimEdgePierceDepthMm;
-	Out.bDetectedApexGrazing = In.bDetectedApexGrazing;
-	Out.bDetectedRimSlippedPastApex = In.bDetectedRimSlippedPastApex;
-	Out.bRecoveredCleanlyOnStandUp = In.bRecoveredCleanlyOnStandUp;
-	Out.bHonestlyCaughtUnderBustOnStandUp = In.bHonestlyCaughtUnderBustOnStandUp;
-	Out.Checkpoints.Reserve(In.Checkpoints.Num());
-	for (const ADO_NS::FOpenNecklineCheckpointSample& C : In.Checkpoints)
-	{
-		FADOOpenNecklineCheckpointSample Dst;
+		FADONecklineCheckpointSample Dst;
 		Dst.TimeSec = C.TimeSec;
 		Dst.TorsoPitchFromUpDeg = C.TorsoPitchFromUpDeg;
 		Dst.bTorsoFacingDown = C.bTorsoFacingDown;
@@ -5617,8 +5560,9 @@ FADOOpenNecklineOpticsReport UAgentDataOpticsSubsystem::RunOpenNecklineLeanAndRi
 		Dst.WorstRimEdgePierceDepthMm = C.WorstRimEdgePierceDepthMm;
 		Dst.bAnySideGrazingApex = C.bAnySideGrazingApex;
 		Dst.bAnySideSlippedPastApex = C.bAnySideSlippedPastApex;
-		Out.Checkpoints.Add(Dst);
+		Out.Neckline.Checkpoints.Add(Dst);
 	}
+	Out.Neckline.DiagnosticStripPngPath = In.Neckline.DiagnosticStripPngPath;
 	Out.TopOffenders = ConvertOpticsOffenders(In.TopOffenders);
 	Out.DiagnosticStripPngPath = In.DiagnosticStripPngPath;
 	Out.SummaryJson = In.SummaryJson;
@@ -5626,7 +5570,7 @@ FADOOpenNecklineOpticsReport UAgentDataOpticsSubsystem::RunOpenNecklineLeanAndRi
 #else
 	Out.FailureCode = TEXT("EXTREME_POSE_DISABLED");
 	Out.FailureCodes.Add(TEXT("EXTREME_POSE_DISABLED"));
-	Out.SummaryLog = TEXT("[AgentDataOptics — OpenNeckline] extreme_pose_optics slice disabled at compile time (ADO_WITH_EXTREME_POSE_OPTICS=0).");
+	Out.SummaryLog = TEXT("[AgentDataOptics — ExtremePose] extreme_pose_optics slice disabled at compile time (ADO_WITH_EXTREME_POSE_OPTICS=0).");
 #endif
 	return Out;
 }
@@ -5728,10 +5672,10 @@ FString UAgentDataOpticsSubsystem::GetAgentCapabilitiesJson() const
 	Lenses.Add(MakeLens(TEXT("audit_skeletal_mesh_lod_pose_parity"), TEXT("Audits SkeletalMesh corrective-bone pose & skin-weight parity across LOD 0..N-1 (detects UE 5.9 MetaHuman breast LOD height drift & stripped clavicle_pec_l/r; PR #15585)"), TEXT("mm drift, sec sample time"), TEXT("LOD_PARITY_INVALID_COMPONENT, LOD_PARITY_NO_AUDITED_BONES, METAHUMAN_BREAST_LOD_POSE_DRIFT, METAHUMAN_BREAST_LOD_WEIGHTS_DROPPED, SKELETAL_LOD_BONE_STRIPPED, SKELETAL_LOD_CORRECTIVE_DRIFT")));
 	Lenses.Add(MakeLens(TEXT("auto_fix_meta_human_breast_lod_parity"), TEXT("Stock-UE-5.9 one-call workaround for MetaHuman breast LOD drift (PR #15585): clones local LODSettings preserving clavicle_pec_l/r & latissimus, transfers LOD0 pectoral skin weights to LOD1..N-1, and clamps owner ULODSyncComponent Body mapping <= LOD1"), TEXT("cm transfer radius, LOD indices"), TEXT("Returns success, cloned_local_lod_settings, restored_bones_in_lod_info_count, transferred_skin_weight_vertex_count, patched_lod_sync_mapping")));
 	Lenses.Add(MakeLens(TEXT("audit_nanite_assembly_and_shadow_visibility"), TEXT("Audits UStaticMesh/USkeletalMesh/UPrimitiveComponent/AActor/UWorld for UE 5.9 Nanite bugs: negative-scale Nanite Assembly inverted back-faces (PR #15583) and Nanite bOwnerNoSee/bOnlyOwnerSee + bCastHiddenShadow VSM shadow drops (PR #15582)"), TEXT("determinant, counts"), TEXT("NANITE_ASSEMBLY_NEGATIVE_SCALE_INVERTED_WINDING, NANITE_OWNERSHIP_HIDDEN_SHADOW_DROPPED, NANITE_OPTICS_INVALID_TARGET")));
-	Lenses.Add(MakeLens(TEXT("run_garment_fit_data_optics"), TEXT("Two-sided 7-zone 3D garment clearance + auto companion Face discovery on headless bodies + 13-point sub-triangle chord poke sampling + tight anterior bust-apex contact cap (GARMENT_BUST_APEX_AIR_BUFFER) + convex-crest bust air-bubble halo / tabletop shelf / underbust & waist folded pouch-lip flaps / hip saddlebag / Flat phantom-cup checks + open collar-rim loop + GarmentStyle presets (fitted|tunic|robe|cape|custom) + 4-panel Tailor's Cutaway PNG"), TEXT("mm signed clearance, deg shelf slope"), TEXT("INVALID_INPUT, GARMENT_NO_EVALUATED_GEOMETRY, GARMENT_FLOATING_AND_POKE_THROUGH, COLLAR_RING_HOVER, GARMENT_FLOATING_SHOULDERS, GARMENT_FLOATING_SUPPORT_ZONE, GARMENT_BODY_POKE_THROUGH, GARMENT_TRIANGLE_CHORD_POKE_THROUGH, GARMENT_BUST_APEX_AIR_BUFFER, GARMENT_BUST_AIR_BUBBLE_HALO, GARMENT_UPPER_BUST_TABLETOP_SHELF, GARMENT_UNDERBUST_FOLDED_FLAP, GARMENT_WAIST_POUCH_FOLD_LIP, GARMENT_HIP_SADDLEBAG_FLOAT, GARMENT_FLAT_MORPH_PHANTOM_CUP_TENTPOLE, GARMENT_SKIRT_LAMPSHADE_BALLOON, PASS")));
+	Lenses.Add(MakeLens(TEXT("run_garment_fit_data_optics"), TEXT("Two-sided 7-zone 3D garment clearance + auto companion Face discovery on headless bodies + 13-point sub-triangle chord poke sampling + tight anterior bust-apex contact cap (GARMENT_BUST_APEX_AIR_BUFFER) + convex-crest bust air-bubble halo / tabletop shelf / underbust & waist folded pouch-lip flaps / hip saddlebag / Flat phantom-cup checks + open collar-rim loop + GarmentStyle presets (fitted|tunic|robe|cape|custom) + 4-panel Tailor's Cutaway PNG"), TEXT("mm signed clearance, deg shelf slope"), TEXT("INVALID_INPUT, GARMENT_NO_EVALUATED_GEOMETRY, GARMENT_FLOATING_AND_POKE_THROUGH, GARMENT_FLOATING_SUPPORT_ZONE, GARMENT_BODY_POKE_THROUGH, GARMENT_TRIANGLE_CHORD_POKE_THROUGH, GARMENT_BUST_APEX_AIR_BUFFER, GARMENT_BUST_AIR_BUBBLE_HALO, GARMENT_UPPER_BUST_TABLETOP_SHELF, CLOTH_BUCKLED_OR_FOLDED, GARMENT_FLAT_MORPH_PHANTOM_CUP_TENTPOLE, GARMENT_SKIRT_LAMPSHADE_BALLOON, PASS")));
 	Lenses.Add(MakeLens(TEXT("run_garment_deformer_ablation_optics"), TEXT("Single-call CPU pre-deformer vs live GPU FGPUSkinCache post-deformer ablation diff (covering any UMeshDeformer or FSceneViewExtension with zero manual CVar toggles, priming cold SkinCache automatically, preserving SkinCache via SetForceRenderedLOD, excluding MetaHuman M_Hide/internal Face slots, and dispatching Body+Face strictly before Garment): peak/P95 GPU push (mm), burial-rescue vs air-gap over-push separation, collar/neckline rim bevel over-push (DEFORMER_COLLAR_RIM_OVERPUSH), normal flip/inversion, pre-vs-post poke & bust-apex gap + 4-panel diff PNG"), TEXT("mm push/collar/gap, deg normal flip, counts"), TEXT("DEFORMER_ABLATION_INVALID_INPUT, DEFORMER_ABLATION_UNREADABLE_GEOMETRY, DEFORMER_RESIDUAL_POKE_THROUGH, DEFORMER_SHADING_NORMAL_INVERSION, DEFORMER_EXCESSIVE_GPU_PUSH_OFFSET, DEFORMER_COLLAR_RIM_OVERPUSH, NONE")));
-	Lenses.Add(MakeLens(TEXT("run_multi_layer_garment_fit_data_optics"), TEXT("Multi-layer 3D garment clearance measuring an outer garment (coat/bodice/armor) against the union of body + inner garment support components"), TEXT("mm signed clearance"), TEXT("INVALID_INPUT, GARMENT_NO_EVALUATED_GEOMETRY, GARMENT_FLOATING_AND_POKE_THROUGH, COLLAR_RING_HOVER, GARMENT_FLOATING_SHOULDERS, GARMENT_FLOATING_SUPPORT_ZONE, GARMENT_BODY_POKE_THROUGH, GARMENT_SKIRT_LAMPSHADE_BALLOON, PASS")));
-	Lenses.Add(MakeLens(TEXT("run_cloth_settle_delta_optics"), TEXT("Pre-sim vs post-sim Chaos Cloth collider inflation hover & frozen cloth check + TopOffenders + SummaryJson"), TEXT("mm delta, substeps"), TEXT("INVALID_INPUT, COLLIDER_CAPSULE_INFLATION_HOVER, FROZEN_RIGID_CLOTH_SIM, GARMENT_NO_EVALUATED_GEOMETRY, COLLAR_RING_HOVER, GARMENT_FLOATING_SHOULDERS, GARMENT_FLOATING_SUPPORT_ZONE, GARMENT_BODY_POKE_THROUGH, GARMENT_SKIRT_LAMPSHADE_BALLOON, GARMENT_FLOATING_AND_POKE_THROUGH, PASS")));
+	Lenses.Add(MakeLens(TEXT("run_multi_layer_garment_fit_data_optics"), TEXT("Multi-layer 3D garment clearance measuring an outer garment (coat/bodice/armor) against the union of body + inner garment support components"), TEXT("mm signed clearance"), TEXT("INVALID_INPUT, GARMENT_NO_EVALUATED_GEOMETRY, GARMENT_FLOATING_AND_POKE_THROUGH, GARMENT_FLOATING_SUPPORT_ZONE, GARMENT_BODY_POKE_THROUGH, GARMENT_SKIRT_LAMPSHADE_BALLOON, PASS")));
+	Lenses.Add(MakeLens(TEXT("run_cloth_settle_delta_optics"), TEXT("Pre-sim vs post-sim Chaos Cloth collider inflation hover & frozen cloth check + TopOffenders + SummaryJson"), TEXT("mm delta, substeps"), TEXT("INVALID_INPUT, COLLIDER_CAPSULE_INFLATION_HOVER, FROZEN_RIGID_CLOTH_SIM, GARMENT_NO_EVALUATED_GEOMETRY, GARMENT_FLOATING_SUPPORT_ZONE, GARMENT_BODY_POKE_THROUGH, GARMENT_SKIRT_LAMPSHADE_BALLOON, GARMENT_FLOATING_AND_POKE_THROUGH, PASS")));
 	Lenses.Add(MakeLens(TEXT("run_contour_and_symmetry_data_optics"), TEXT("Skeleton-anchored intrinsic-frame horizontal cross-section peak/central-ridge/flat-shelf Pass-1 sanity bands (works on headless modular bodies & rotated rigs), localized 8x8 bilateral normal asymmetry patch scan, vertical weight-cliff step, silhouette peaks, true 3D mirrored-surface asymmetry, Face Laplacian lumpiness, translucent depth-proxy merge, TopOffenders, SummaryJson & 512px Face ROI Glossy Matcap strip"), TEXT("cm heights/widths, mm 3D asymmetry/cliff/roughness, deg normal patch"), TEXT("Check pass1_visual_sanity_clean, detected_sanity_anomalies (incl. LOCALIZED_SHADING_NORMAL_ASYMMETRY), max_localized_normal_asymmetry_patch_deg, face3d_mirror_asymmetry_p95_mm, face_laplacian_roughness_p90_mm, bilateral_silhouette_overlap_iou")));
 	Lenses.Add(MakeLens(TEXT("audit_mesh_or_garment_topology"), TEXT("Read-only Stage-0 onboarding topology audit on raw USkeletalMesh/UStaticMesh: double walls, unwelded seams, slivers, ClothingAssetFactory collinear-tri pre-flight, read-only USkeleton bone desync, accidental LOD0 reduction, >500 micro-tris/2cm^3 clusters, ChaosClothAsset multi-LOD parity, Delaunay asymmetry, sharp boxy creases, isolated spikes, UV0 collapse, inverted single-sided winding, Nanite/LODs, initial body penetration & open split-body voids"), TEXT("cm edges/thickness, mm penetration, deg dihedral"), TEXT("TOPO_INVALID_TARGET, TOPO_MISSING_MESH_DESCRIPTION, TOPO_COLLAPSED_UV0, TOPO_INVERTED_SINGLE_SIDED_WINDING, TOPO_READONLY_SKELETON_BONE_DESYNC, TOPO_CLOTH_FACTORY_REJECT_DEGENERATE_TRIS, TOPO_ACCIDENTAL_LOD0_REDUCTION, TOPO_EXTREME_MICRO_TRIANGLE_CLUSTER, TOPO_CHAOS_CLOTH_LOD_PARITY_DESYNC, TOPO_ISOLATED_SPIKES, TOPO_BOXY_CREASES, TOPO_OPEN_BODY_SPLIT_VOID, TOPO_INITIAL_PENETRATION, TOPO_SLIVER_TRIANGLES, TOPO_NANITE_ENABLED_ON_SKELMESH, TOPO_UNWELDED_SEAMS, TOPO_DOUBLE_WALLED, TOPO_UNSTRUCTURED_DELAUNAY, TOPO_COARSE_APEX_MESH, TOPO_AGGRESSIVE_LOD_SCREENSIZE")));
 	Lenses.Add(MakeLens(TEXT("inspect_asset_topology"), TEXT("Zero-spawn raw asset metadata & fallback-material-slot inspector for USkeletalMesh, UStaticMesh, UGroomAsset, UGeometryCollection & UChaosClothAssetBase"), TEXT("cm bounds, counts, JSON"), TEXT("Check fallback_material_slot_names, valid")));
@@ -5762,8 +5706,8 @@ FString UAgentDataOpticsSubsystem::GetAgentCapabilitiesJson() const
 	Lenses.Add(MakeLens(TEXT("audit_skeletal_skin_weights_and_deformation_stages"), TEXT("3-Stage Deformation Attribution (Stage A RestPose vs Stage B PosedLBS via live/anim/synthetic stress poses ArmsDown_Idle/ArmsOverhead/Stride vs Stage C LiveGPU/Cloth/Deformer VRAM) + cross-region skin-weight contamination + posed co-weighted parent/child helper bone scale buckling + pure-C++ 4-panel orthographic diagnostic strip PNG"), TEXT("0..1 weights, stretch/scale ratio, deg creases, cm centroids"), TEXT("SKIN_WEIGHT_INVALID_TARGET, SKIN_WEIGHT_UNREADABLE_DATA, STAGE_A_REST_POSE_DEFECT, SKIN_WEIGHT_UNNORMALIZED_OR_ZERO, SKIN_WEIGHT_CROSS_REGION_LEAK, SKIN_WEIGHT_HELPER_BONE_SCALE_BUCKLE, STAGE_B_LBS_FOLD_OR_STRETCH_SPIKE, STAGE_C_SIM_OR_DEFORMER_FOLD_OR_STRETCH_SPIKE")));
 	Lenses.Add(MakeLens(TEXT("audit_physics_asset_colliders"), TEXT("3D UPhysicsAsset collider-vs-skin (incl. active MorphTargets & live GPU SkinCache VRAM) & motion envelope audit across Sphere/Sphyl/TaperedCapsule (exact UE 5.9 FTaperedCapsule guillotine check)/Box/Convex primitives (+ optional companion PA & Frame-0 garment traps): detects oversized protruding capsules, uncovered skin gaps, longitudinal step cliffs, stacked duplicate overlaps, mid-air motion protrusion, collider centers outside rest garments, cross-bone pinch valleys, distal arm/hand capsules trapped inside garment cones, and anterior-medial sternum concavity bridges exposed above a low-cut garment's open 3D neckline aperture (COLLIDER_STERNUM_BRIDGE_EXPOSED_ABOVE_APERTURE) + pure-C++ 4-panel orthographic strip PNG"), TEXT("mm protrusion/uncovered/step/midair/bridge-above-aperture, cm thickness/locations/aperture Z, sec time"), TEXT("PHYSICS_ASSET_INVALID_TARGET, PHYSICS_ASSET_MISSING, PHYSICS_ASSET_EMPTY, PHYSICS_ASSET_UNREADABLE_MESH, PHYSICS_ASSET_UNREADABLE_ANIMATION, COLLIDER_TAPERED_CAPSULE_GUILLOTINE_TRUNCATION, COLLIDER_CENTER_OUTSIDE_REST_GARMENT_NORMAL_FLIP, COLLIDER_CROSS_BONE_PINCH_TRAP, COLLIDER_TRAPPED_INSIDE_GARMENT_AT_FRAME0, COLLIDER_STERNUM_BRIDGE_EXPOSED_ABOVE_APERTURE, COLLIDER_SKIN_OVERSHOOT_BULGE, COLLIDER_UNCOVERED_LIMB_GAP, COLLIDER_LONGITUDINAL_STEP_CLIFF, COLLIDER_DUPLICATE_OVERLAP, COLLIDER_MIDAIR_PROTRUSION_IN_MOTION")));
 	Lenses.Add(MakeLens(TEXT("audit_silhouette_and_trim_fidelity"), TEXT("Vertical outer silhouette continuity (R_left(Z), R_right(Z), Y_front(Z), Y_back(Z)) + asymmetric one-sided lateral wing/spike outlier scan + opening/trim/armhole/hem rim loop audit across BOTH single-walled 1-manifold borders AND watertight double-walled 155..180 deg fold rims (incl. 1D rim sawtooth/V-notch jaggedness) + pure-C++ 4-panel strip PNG"), TEXT("mm shelf/ripple/snag/wing/sawtooth, cm widths/heights, deg curl, 0..1 drift"), TEXT("SILHOUETTE_INVALID_TARGET, SILHOUETTE_UNREADABLE_MESH, SILHOUETTE_UNREADABLE_REFERENCE, SILHOUETTE_SLOPE_REVERSAL_SHELF, SILHOUETTE_ASYMMETRIC_WING_OR_SPIKE, SILHOUETTE_LIMB_RIPPLE_OSCILLATION, TRIM_OPENING_WIDTH_DRIFT_OR_CROSSOVER, TRIM_SAWTOOTH_OR_V_NOTCH_JAGGEDNESS, HEM_LEVELNESS_OR_SNAG_ARCH")));
-	Lenses.Add(MakeLens(TEXT("audit_cloth_solver_and_sub_cloth_slip"), TEXT("Compiled UClothingAssetCommon & UE 5.9 Dataflow UChaosClothComponent weight-map, Geodesic/Euclidean tether graph, FPBDStiffness (1000^x-1)/999 exponential stiffness dead-zone, BoneData soft-body/pectoral-RBF sway contamination, FMeshToMeshVertData (ClothMappingDataLODs), zero-link reflected ChaosClothConfig & SharedSimConfig, UE 5.9 AddClothCollisionSource dynamic-bone zero-substep-interp & runtime skin-overshoot audit, low-FPS fixed-substep tunneling risk, AND live stepped FClothSimulData / Dataflow self-fold gash, decoupled tangential slip, and stride-coplanar inter-thigh suction audit + pure-C++ 4-panel strip PNG"), TEXT("0..1 ratios & effective stiffness, deg crease, mm suction/drift/sway/overshoot, cm split/substep travel"), TEXT("CLOTH_SOLVER_INVALID_TARGET, CLOTH_SOLVER_NO_CLOTH_DATA, CLOTH_SOLVER_UNREADABLE_ANIMATION, CLOTH_CAUSTIC_MESH_TO_MESH_BARYCENTRICS, CLOTH_MAPPING_INVERTED_SIM_NORMAL_SIGN, CLOTH_POST_BIND_REST_TO_PROXY_DRIFT, CLOTH_MAPPING_UNWELDED_SEAM_TEAR_RISK, CLOTH_MAPPING_ISOLATED_STATIC_PIN_PUCKER, CLOTH_MAPPING_ABRUPT_KINEMATIC_TRANSITION_CLIFF, CLOTH_HIDDEN_COMPONENT_SIMULATING_LEAK, CLOTH_UNPROXIED_HIGH_POLY_SIM_MESH, CLOTH_EXP_STIFFNESS_DEAD_ZONE, CLOTH_ANIM_DRIVE_BONE_SWAY_CONTAMINATION, CLOTH_SELF_COLLISION_DISABLED_ON_FREE_SKIRT, CLOTH_EXTERNAL_COLLIDER_NO_SUBSTEP_INTERP, CLOTH_FIXED_SUBSTEPS_LOW_FPS_TUNNEL_RISK, CLOTH_TETHER_ANCHORED_TO_LIMB, CLOTH_DOUBLE_WALL_PIN_DESYNC, CLOTH_ZERO_SLACK_OVER_DYNAMIC_TISSUE, CLOTH_SELF_FOLD_GASH_OR_HEM_CURL, CLOTH_SUBCLOTH_SLIP_GLUED, CLOTH_STRIDE_INTER_THIGH_SUCTION")));
-	Lenses.Add(MakeLens(TEXT("run_drape_and_layering_data_optics"), TEXT("Woven garment drape, two-sided sternum bridge (vacuum cleft < 0.25 AND outward convex bow > 1.04 / +3.0 mm), unbelted underbust drape-lip departure angle, sub-apex flat overextension wedges & break-off corners (SUB_APEX_FLAT_WEDGE_OVEREXTENSION), dynamic animation drape-point tracking (STATIC_DRAPE_POINT_PINNED_TO_SPINE), multi-phase walking/standing anterior waist/abdomen pouch buckle & lower fold-lip overhang, stride inter-thigh concavity, azimuthal gore-flute convexity, rigid-bodice-subtracted 120 Hz walk-cycle Medieval Sway (catching BOTH glued bodice drag AND dead/frozen mid-air bust pockets), translucent depth-proxy merge, and cinch-belt waist hoop flushness/poke + TopOffenders + SummaryJson + 4-panel Polar Slice & Sagittal Cutaway PNG"), TEXT("mm concavity/bow/sub-apex overextension/waist pouch/sway/local relief/cinch gap, 0..1+ span/tracking/convexity/drag ratios, deg lip/break/facet"), TEXT("DRAPE_INVALID_INPUT, DRAPE_COMPONENT_DESTROYED, GARMENT_BODY_POKE_THROUGH, CINCH_INNER_POKE_THROUGH, CINCH_FLOATING_BAND, SKIRT_INTER_THIGH_SUCTION, WOVEN_BUST_VACUUM_CLEFT, STERNUM_BRIDGE_OUTWARD_BOW, UNBELTED_IMF_SHRINK_WRAP, WAIST_POUCH_BUCKLE_OVERHANG, SUB_APEX_FLAT_WEDGE_OVEREXTENSION, STATIC_DRAPE_POINT_PINNED_TO_SPINE, BODICE_LATERAL_SWAY_GLUE, BODICE_DEAD_FROZEN_SWAY_POCKET")));
+	Lenses.Add(MakeLens(TEXT("audit_cloth_solver_and_sub_cloth_slip"), TEXT("Compiled UClothingAssetCommon & UE 5.9 Dataflow UChaosClothComponent weight-map, Geodesic/Euclidean tether graph, FPBDStiffness (1000^x-1)/999 exponential stiffness dead-zone, BoneData soft-body/pectoral-RBF sway contamination, FMeshToMeshVertData (ClothMappingDataLODs), zero-link reflected ChaosClothConfig & SharedSimConfig, UE 5.9 AddClothCollisionSource dynamic-bone zero-substep-interp & runtime skin-overshoot audit, low-FPS fixed-substep tunneling risk, AND live stepped FClothSimulData / Dataflow self-fold gash, and decoupled tangential slip audit + pure-C++ 3-panel strip PNG"), TEXT("0..1 ratios & effective stiffness, deg crease, mm drift/sway/overshoot, cm substep travel"), TEXT("CLOTH_SOLVER_INVALID_TARGET, CLOTH_SOLVER_NO_CLOTH_DATA, CLOTH_SOLVER_UNREADABLE_ANIMATION, CLOTH_CAUSTIC_MESH_TO_MESH_BARYCENTRICS, CLOTH_MAPPING_INVERTED_SIM_NORMAL_SIGN, CLOTH_POST_BIND_REST_TO_PROXY_DRIFT, CLOTH_MAPPING_UNWELDED_SEAM_TEAR_RISK, CLOTH_MAPPING_ISOLATED_STATIC_PIN_PUCKER, CLOTH_MAPPING_ABRUPT_KINEMATIC_TRANSITION_CLIFF, CLOTH_HIDDEN_COMPONENT_SIMULATING_LEAK, CLOTH_UNPROXIED_HIGH_POLY_SIM_MESH, CLOTH_EXP_STIFFNESS_DEAD_ZONE, CLOTH_ANIM_DRIVE_BONE_SWAY_CONTAMINATION, CLOTH_SELF_COLLISION_DISABLED_ON_FREE_SKIRT, CLOTH_EXTERNAL_COLLIDER_NO_SUBSTEP_INTERP, CLOTH_FIXED_SUBSTEPS_LOW_FPS_TUNNEL_RISK, CLOTH_TETHER_ANCHORED_TO_LIMB, CLOTH_DOUBLE_WALL_PIN_DESYNC, CLOTH_ZERO_SLACK_OVER_DYNAMIC_TISSUE, CLOTH_SELF_FOLD_GASH_OR_HEM_CURL, CLOTH_SUBCLOTH_SLIP_GLUED")));
+	Lenses.Add(MakeLens(TEXT("run_drape_and_layering_data_optics"), TEXT("Woven garment drape, two-sided sternum bridge (vacuum cleft < 0.25 AND outward convex bow > 1.04 / +3.0 mm), unbelted underbust drape-lip departure angle, sub-apex flat overextension wedges & break-off corners (SUB_APEX_FLAT_WEDGE_OVEREXTENSION), dynamic animation drape-point tracking (STATIC_DRAPE_POINT_PINNED_TO_SPINE), multi-phase walking/standing anterior waist/abdomen pouch buckle & lower fold-lip overhang, cloth pulled in between the legs (three heights down the thigh, every stride), azimuthal gore-flute convexity, rigid-bodice-subtracted 120 Hz walk-cycle Medieval Sway (catching BOTH glued bodice drag AND dead/frozen mid-air bust pockets), translucent depth-proxy merge, and cinch-belt waist hoop flushness/poke + TopOffenders + SummaryJson + 4-panel Polar Slice & Sagittal Cutaway PNG"), TEXT("mm concavity/bow/sub-apex overextension/waist pouch/sway/local relief/cinch gap, 0..1+ span/tracking/convexity/drag ratios, deg lip/break/facet"), TEXT("DRAPE_INVALID_INPUT, DRAPE_COMPONENT_DESTROYED, GARMENT_BODY_POKE_THROUGH, CINCH_INNER_POKE_THROUGH, CINCH_FLOATING_BAND, CLOTH_PULLED_BETWEEN_LEGS, WOVEN_BUST_VACUUM_CLEFT, STERNUM_BRIDGE_OUTWARD_BOW, UNBELTED_IMF_SHRINK_WRAP, CLOTH_BUCKLED_OR_FOLDED, SUB_APEX_FLAT_WEDGE_OVEREXTENSION, STATIC_DRAPE_POINT_PINNED_TO_SPINE, BODICE_LATERAL_SWAY_GLUE, CLOTH_NOT_MOVING_FREELY")));
 	Lenses.Add(MakeLens(TEXT("audit_anatomical_cross_sections_and_continuum_optics"), TEXT("Skeleton-anchored exact 3D triangle-plane arm-free horizontal torso loops + double-valued overhang sagittal meridian chains (tucked IMF overhangs invisible to front depth buffers, works on headless modular bodies) + clinical Upper-Pole fraction UP/(UP+LP) & upper-pole shelf bulge (optional MORPH_UPPER_POLE_IMPLANT_SHELF_RATIO gate), caliper base footprint width (cm), lateral sidewinder reach ratio, per-breast mL volumes + single-session MorphTarget continuum enclosed mL prism volume monotonicity sweep + TopOffenders + SummaryJson + pure-C++ 4-panel scientific cross-section overlay PNG"), TEXT("deg splay/kink/beak/IMF corner, mm bottom plank/dent/upper-pole shelf bulge, cm overhang/elevation/base footprint width, 0..1 UP:LP & flatness, mL==cm^3 total/left/right/mean-single volume"), TEXT("MORPH_OPTICS_INVALID_TARGET, MORPH_OPTICS_NO_TORSO_CONTOUR, MORPH_EXCESSIVE_LATERAL_APEX_SPLAY, MORPH_FLAT_HORIZONTAL_UNDERSIDE_PLANK, MORPH_UPPER_PECTORAL_C1_SLOPE_KINK, MORPH_UPPER_POLE_IMPLANT_SHELF_RATIO, MORPH_SAGITTAL_SKI_RAMP_BEAK, MORPH_INTRA_MOUND_CONCAVE_SADDLE_DENT, MORPH_PERIPHERAL_SIDE_CURVE_DEFLATION, MORPH_TORPEDO_FLAT_SIDE_WALLS, MORPH_CONTINUUM_VOLUME_NON_MONOTONIC")));
 	Lenses.Add(MakeLens(TEXT("describe_morph_shape"), TEXT("Describes what morph targets do to any surface in numbers and sentences, without rendering: volume, reach, highest point and middle of the form against an optional marker, level and upright outlines in words, edge and inner shelves, bumps, growth between sizes, and changes from an earlier mesh. Read description first; notes say what to expect where and are not a pass or fail"), TEXT("cm, mL, deg, mm bumps/hollows, 0..1 shares"), TEXT("Notes: SHAPE_EDGE_OUTLINE, SHAPE_INNER_LEDGE, SHAPE_MARKER_OFF_TOP, SHAPE_MASS_OFF_MARKER, SHAPE_SECOND_CORNER, SHAPE_RIDGE, SHAPE_HOLLOW, SHAPE_LOCAL_BUMP, SHAPE_STRAIGHT_EDGE, SHAPE_SECOND_LEVEL, SHAPE_GROWTH_OUT_OF_ORDER. Failures: SHAPE_INVALID_TARGET, SHAPE_NO_TIERS, SHAPE_TOPOLOGY_MISMATCH, SHAPE_MARKER_NOT_FOUND, SHAPE_NOTHING_MOVES, MORPH_OPTICS_DISABLED")));
 	Lenses.Add(MakeLens(TEXT("audit_anatomical_pose_delta_optics"), TEXT("Same-woman / same-character 1G pose-delta biomechanics ruler (Neutral -> ArmsOverhead or ForwardLean): aligns paired 3D scans (two UStaticMesh/USkeletalMesh) OR live rigged characters (animation peak or synthetic 140-deg arm raise) into an invariant ribcage-local frame to measure torso-local apex lift (+ upward mm), anterior gravity pendulation (+ forward mm), lateral shift (mm), IMF vertical shift (mm), upper-pole fascia stretch ratio, and bilateral L/R symmetry + TopOffenders + SummaryJson + 4-panel Neutral-vs-Posed overlay PNG"), TEXT("mm apex lift/pendulation/lateral/total shift/IMF shift/asymmetry, deg arm raise & torso pitch deltas, ratio upper-pole stretch"), TEXT("POSE_DELTA_INVALID_INPUT, POSE_DELTA_UNREADABLE_GEOMETRY, POSE_DELTA_FROZEN_RIGID_TISSUE, POSE_DELTA_EXCESSIVE_TISSUE_EXPLOSION, POSE_DELTA_BILATERAL_ASYMMETRY, MORPH_OPTICS_DISABLED")));
@@ -5774,10 +5718,9 @@ FString UAgentDataOpticsSubsystem::GetAgentCapabilitiesJson() const
 	Lenses.Add(MakeLens(TEXT("audit_intra_mesh_collision_and_tissue_dynamics_optics"), TEXT("Partitions a single monolithic USkinnedMeshComponent (incl. UE 5.9 Dataflow UChaosClothComponent) into Core Body Hull, Auxiliary Dangling Bone-Chains (ribbons/sashes/tails), Embedded Cloth Sections, and Paired Double-Wall Shells to catch intra-component stabs & live inner-lining bleed, plus runs a 120 Hz soft-tissue temporal sweep measuring excursion-to-rest-relief, damping ratio zeta, respiratory heave, core-vs-periphery blister shear, and flush panel flapping + TopOffenders + SummaryJson + 4-panel PNG"), TEXT("mm penetration/bleed/excursion/relief/flap, ratios, deg blister shear, Hz heave"), TEXT("INTRAMESH_INVALID_TARGET, INTRAMESH_UNREADABLE_MESH, INTRAMESH_AUX_CHAIN_BODY_PENETRATION, INTRAMESH_EMBEDDED_CLOTH_BODY_PENETRATION, INTRAMESH_DOUBLE_WALL_INNER_LINING_BLEED, TISSUE_EXCURSION_EXCEEDS_ANATOMICAL_RELIEF, TISSUE_UNDERDAMPED_OSCILLATION_JIGGLE, TISSUE_BLISTER_SHEAR_CORE_DECOHESION, TISSUE_FLUSH_PANEL_FLAPPING")));
 	Lenses.Add(MakeLens(TEXT("audit_pie_lifecycle_and_package_sync_optics"), TEXT("Pre-PIE / live-PIE package & lifecycle hygiene audit: dirty unsaved /Game/ packages, stale cached .png/.json verification artifacts older than modified on-disk .uasset timestamps, non-idempotent double-rigging accumulation (duplicate pp_* bones/morphs/components), modular follower missing LeaderPoseComponent or inverted tick order, and AController IgnoreLookInput / IgnoreMoveInput counter leaks + SummaryJson"), TEXT("counts, package/file/component/controller lists"), TEXT("PIE_SYNC_INVALID_WORLD_OR_TARGET, PIE_DIRTY_UNSAVED_GAME_PACKAGES, PIE_STALE_VERIFICATION_ARTIFACTS, PIE_NON_IDEMPOTENT_DUPLICATE_RIG_ARTIFACTS, PIE_FOLLOWER_MISSING_LEADER_POSE_SYNC, PIE_CONTROLLER_INPUT_LOCK_LEAK")));
 	Lenses.Add(MakeLens(TEXT("run_morph_expansion_cloth_transient_optics"), TEXT("Dynamic MorphTarget volume expansion (e.g. 360 mL -> 1450 mL bust scaling, muscle flex, heavy-build morphs) vs Chaos Cloth (legacy UClothingAssetCommon & UE 5.9 Dataflow UChaosClothComponent) MaxDistance sphere-center volcano-crater inversion, 3D meridian over-apex TetherScale choke, per-substep collider-ramp anti-tunneling speed vs 0.90*CollisionThickness, and 120 Hz two-stage live transient simulation (83 ms early morph-snap lag poke + 1.2 s settled crater/poke) + pure-C++ 4-panel strip PNG"), TEXT("mm expansion/shortfall/poke, cm thickness/recommended MaxDistance/substep travel, >=1.0 arc & tether ratios, sec durations"), TEXT("CLOTH_MORPH_INVALID_INPUT, CLOTH_MORPH_NO_CLOTH_DATA, CLOTH_MAXDISTANCE_BEHIND_EXPANDED_COLLIDER_CENTER, CLOTH_MAXDISTANCE_CHOKES_MORPH_EXPANSION, CLOTH_TETHER_CHOKES_MORPH_EXPANSION, CLOTH_COLLIDER_RAMP_TUNNELING_SPEED, CLOTH_MORPH_TRANSIENT_EARLY_POKE, CLOTH_MORPH_SETTLED_POKE_OR_CRATER, CLOTH_MORPH_DISABLED")));
-	Lenses.Add(MakeLens(TEXT("run_multi_stride_garment_ratchet_optics"), TEXT("Continuous multi-stride locomotion walk audit (legacy SkeletalMesh & UE 5.9 Dataflow UChaosClothComponent, zero mid-walk cloth resets, equilibrium gravity warmup, GPU VRAM checkpoints, optional PIE variable-dt hitch profile preserving UseTimeStepSmoothing=1) catching irreversible 360-deg & anterior-sector hem ratcheting, rest-mesh hem girth narrower than stride envelope, gravity floor-sag step-over, 3-slice 12-sector lower-leg shin wrapping & bell collapse, body-subtracted below-underbust walking waist pouch buckle (GARMENT_WALK_WAIST_POUCH_BUCKLE), and uncovered shin/instep tunneling + TopOffenders + 4-panel strip PNG. In a running Play world steps the whole game on the same clip every run."), TEXT("mm net/anterior ratchet rise/floor submergence/waist pouch, mm/sec drift slope, cm floor/hem height/width/girth, 0..1 width retention & shin wrap"), TEXT("STRIDE_RATCHET_INVALID_INPUT, STRIDE_RATCHET_UNREADABLE_GEOMETRY, GARMENT_HEM_FLOOR_SAG_STEP_OVER, GARMENT_STRIDE_HEM_RIDEUP_RATCHET, GARMENT_HEM_GIRTH_TOO_NARROW_FOR_STRIDE, GARMENT_LOWER_LEG_WRAP_COLLAPSE, GARMENT_FOOT_OR_SHIN_HEM_TUNNELING, GARMENT_WALK_WAIST_POUCH_BUCKLE, PLAY_STOPPED_EARLY, PLAY_MOTION_OVERRIDDEN, STRIDE_RATCHET_DISABLED")));
+	Lenses.Add(MakeLens(TEXT("run_multi_stride_garment_ratchet_optics"), TEXT("Continuous multi-stride locomotion walk audit (legacy SkeletalMesh & UE 5.9 Dataflow UChaosClothComponent, zero mid-walk cloth resets, equilibrium gravity warmup, GPU VRAM checkpoints, optional PIE variable-dt hitch profile preserving UseTimeStepSmoothing=1) catching irreversible 360-deg & anterior-sector hem ratcheting, rest-mesh hem girth narrower than stride envelope, gravity floor-sag step-over, 3-slice 12-sector lower-leg shin wrapping & bell collapse, body-subtracted below-underbust walking waist pouch buckle (CLOTH_BUCKLED_OR_FOLDED), and uncovered shin/instep tunneling + TopOffenders + 4-panel strip PNG. In a running Play world steps the whole game on the same clip every run."), TEXT("mm net/anterior ratchet rise/floor submergence/waist pouch, mm/sec drift slope, cm floor/hem height/width/girth, 0..1 width retention & shin wrap"), TEXT("STRIDE_RATCHET_INVALID_INPUT, STRIDE_RATCHET_UNREADABLE_GEOMETRY, GARMENT_HEM_FLOOR_SAG_STEP_OVER, GARMENT_STRIDE_HEM_RIDEUP_RATCHET, GARMENT_HEM_GIRTH_TOO_NARROW_FOR_STRIDE, GARMENT_LOWER_LEG_WRAP_COLLAPSE, GARMENT_BODY_POKE_THROUGH, CLOTH_BUCKLED_OR_FOLDED, PLAY_STOPPED_EARLY, PLAY_MOTION_OVERRIDDEN, STRIDE_RATCHET_DISABLED")));
 	Lenses.Add(MakeLens(TEXT("run_cloth_temporal_jitter_optics"), TEXT("Consecutive rendered-frame live GPU VRAM + CPU Chaos Cloth + bare-body bust temporal jitter, NPC conversation-distance shimmer & shading-normal flicker audit (honoring anim RateScale, slow-mo TimeDilation e.g. 0.40/0.20/0.08, companion Face sync, multi-zone UpperTorso/Pelvis/Root reference frames eliminating spine_04 lever-arm projection onto ankle hems, and decoupled global gates) deterministically separating bare-body SBP breast oscillation (BodyDriven / CLOTH_BODY_TISSUE_DRIVEN_JITTER) vs CPU Chaos Cloth solver vs GPU UMeshDeformer snapping, plus slow (~0.5-4 Hz) idle cloth-vs-skin wobble over the whole garment with body motion subtracted + TopOffenders + 4-panel Heatmap & Waveform PNG. In a running Play world steps the whole game on the same clip every run."), TEXT("mm RMS/P95/peak jitter, mm peak-to-peak slow wobble & GPU/Body jitter, px conversation shimmer, deg normal flicker, 0..1 chatter rate, Hz FPS, TimeDilation"), TEXT("JITTER_INVALID_INPUT, JITTER_UNREADABLE_GEOMETRY, CLOTH_GPU_DEFORMER_TEMPORAL_JITTER, CLOTH_CPU_SOLVER_TEMPORAL_JITTER, CLOTH_BODY_TISSUE_DRIVEN_JITTER, CLOTH_UNATTRIBUTED_TEMPORAL_JITTER, CLOTH_CONVERSATION_DISTANCE_BUST_JITTER, CLOTH_SHADING_NORMAL_FLICKER_JITTER, CLOTH_LOW_FREQ_WOBBLE_NORMAL, CLOTH_LOW_FREQ_WOBBLE_TANGENTIAL, PLAY_STOPPED_EARLY, PLAY_MOTION_OVERRIDDEN, CLOTH_JITTER_DISABLED")));
-	Lenses.Add(MakeLens(TEXT("run_extreme_pose_cloth_and_floor_optics"), TEXT("Continuous extreme-pose gravity-inversion, 90-deg hip-flexion, kneeling floor-pooling, quadruped hand support & stand-up recovery cloth audit (clean t=0 reset before warmup, honoring anim RateScale & companion Face sync, zero mid-clip resets) separating honest short-skirt ride-up and downward gravity drape of loose tunics from genuine solver errors: AnimDrive gravity-tenting freeze, stiff rear-hem board hover, rigid posterior rear-glute horizontal shelf overhang (EXTREME_POSE_REAR_PELVIS_SHELF_OVERHANG), seat/thigh vs upper-torso/axilla (EXTREME_POSE_UPPER_TORSO_OR_AXILLA_POKE_THROUGH) vs knee/shin poke-through (excluding bare feet extending past open hems), groin collider ballooning, floor-pool tunneling, floor-pooled hem self-intersection (EXTREME_POSE_FLOOR_HEM_SELF_INTERSECTION), quadruped floating palms / thumb kickstands (EXTREME_POSE_FLOATING_HANDS_GAP), and stand-up snags; in every pose also measures cloth floating above any upward-facing skin on any body part (EXTREME_POSE_UPWARD_SURFACE_GRAVITY_LOFT), and raw cloth simulation points inside the body before a GPU clean-up hides them (CLOTH_SOLVER_INSIDE_BODY) + TopOffenders + 4-panel PNG. In a running Play world steps the whole game on the same clip every run."), TEXT("deg pitch/flexion/drop, mm tent drop/rear shelf/upward-surface loft/balloon/floor submergence/hand gap/thumb drop/snap/rise, cm floor Z/pool spread, crossing count, % and mm raw cloth inside body"), TEXT("EXTREME_POSE_INVALID_INPUT, EXTREME_POSE_UNREADABLE_GEOMETRY, BODICE_GRAVITY_TENTING_FROZEN_BY_ANIMDRIVE, SKIRT_STIFF_BOARD_GRAVITY_DEFY, EXTREME_POSE_REAR_PELVIS_SHELF_OVERHANG, EXTREME_POSE_UPWARD_SURFACE_GRAVITY_LOFT, EXTREME_POSE_SEAT_OR_THIGH_POKE_THROUGH, EXTREME_POSE_UPPER_TORSO_OR_AXILLA_POKE_THROUGH, EXTREME_POSE_PELVIS_COLLIDER_BALLOON, GARMENT_FLOOR_POOL_TUNNELING, EXTREME_POSE_FLOOR_HEM_SELF_INTERSECTION, EXTREME_POSE_FLOATING_HANDS_GAP, EXTREME_POSE_KNEE_OR_SHIN_TUNNELING, GARMENT_STANDUP_HEM_SNAG_EXPLOSION, CLOTH_SOLVER_INSIDE_BODY, PLAY_STOPPED_EARLY, PLAY_MOTION_OVERRIDDEN, EXTREME_POSE_DISABLED")));
-	Lenses.Add(MakeLens(TEXT("run_open_neckline_lean_and_rim_glide_optics"), TEXT("Loose low-cut top + asymmetric 30-60 deg forward-lean task (dishwashing/laundry) & stand-up recovery optics: splits 1D neckline rim into seated Shoulder Saddles (NECKLINE_SHOULDER_SADDLE_FLOATING) vs free Anterior Neckline Gape under gravity (NECKLINE_ANTERIOR_GAPE_FROZEN_BY_PINNING), tracks rim trajectory over live moving SBP breast apices (NECKLINE_RIM_DEFORMER_TELEPORT_SNAP, NECKLINE_RIM_APEX_VHOOK_SNAG), tests 1D neckline border edges against torso-only body triangles for chord phase-through (NECKLINE_RIM_BREAST_PHASE_THROUGH), and separates physically honest slip & catch-under-bust (bHonestlyCaughtUnderBustOnStandUp) from illegal stand-up phase-through (NECKLINE_RIM_STANDUP_PHASE_THROUGH) + TopOffenders + 4-panel PNG"), TEXT("deg pitch/twist/kink, mm saddle gap/anterior gape/apex margin/step snap/pierce depth, edge count"), TEXT("OPEN_NECKLINE_INVALID_INPUT, OPEN_NECKLINE_UNREADABLE_GEOMETRY, OPEN_NECKLINE_NO_RIM_LOOP_FOUND, NECKLINE_SHOULDER_SADDLE_FLOATING, NECKLINE_ANTERIOR_GAPE_FROZEN_BY_PINNING, NECKLINE_RIM_DEFORMER_TELEPORT_SNAP, NECKLINE_RIM_APEX_VHOOK_SNAG, NECKLINE_RIM_BREAST_PHASE_THROUGH, NECKLINE_RIM_STANDUP_PHASE_THROUGH, EXTREME_POSE_DISABLED")));
+	Lenses.Add(MakeLens(TEXT("run_extreme_pose_cloth_and_floor_optics"), TEXT("Continuous extreme-pose gravity-inversion, 90-deg hip-flexion, kneeling floor-pooling, quadruped hand support & stand-up recovery cloth audit (clean t=0 reset before warmup, honoring anim RateScale & companion Face sync, zero mid-clip resets) separating honest short-skirt ride-up and downward gravity drape of loose tunics from genuine solver errors: AnimDrive gravity-tenting freeze, stiff rear-hem board hover, rigid posterior rear-glute horizontal shelf overhang (EXTREME_POSE_REAR_PELVIS_SHELF_OVERHANG), skin poking through the cloth with the nearest bone (excluding bare feet extending past open hems), groin collider ballooning, floor-pool tunneling, floor-pooled hem self-intersection (EXTREME_POSE_FLOOR_HEM_SELF_INTERSECTION), quadruped floating palms / thumb kickstands (EXTREME_POSE_FLOATING_HANDS_GAP), and stand-up snags; in every pose also measures cloth floating above any upward-facing skin on any body part (EXTREME_POSE_UPWARD_SURFACE_GRAVITY_LOFT), and raw cloth simulation points inside the body before a GPU clean-up hides them (CLOTH_SOLVER_INSIDE_BODY) + TopOffenders + 4-panel PNG. check_open_neckline=True also follows the edge of a low-cut or oversized neckline through a 30-60 deg lean and back up: shoulder hover, a front that does not hang free, jumps, snags, and edges cutting through the chest, while honest slip and catch never fail (neckline sub-result + _neckline.png). In a running Play world steps the whole game on the same clip every run."), TEXT("deg pitch/flexion/drop, mm tent drop/rear shelf/upward-surface loft/balloon/floor submergence/hand gap/thumb drop/snap/rise, cm floor Z/pool spread, crossing count, % and mm raw cloth inside body"), TEXT("EXTREME_POSE_INVALID_INPUT, EXTREME_POSE_UNREADABLE_GEOMETRY, CLOTH_NOT_MOVING_FREELY, SKIRT_STIFF_BOARD_GRAVITY_DEFY, EXTREME_POSE_REAR_PELVIS_SHELF_OVERHANG, EXTREME_POSE_UPWARD_SURFACE_GRAVITY_LOFT, GARMENT_BODY_POKE_THROUGH, EXTREME_POSE_PELVIS_COLLIDER_BALLOON, GARMENT_FLOOR_POOL_TUNNELING, EXTREME_POSE_FLOOR_HEM_SELF_INTERSECTION, EXTREME_POSE_FLOATING_HANDS_GAP, GARMENT_STANDUP_HEM_SNAG_EXPLOSION, CLOTH_SOLVER_INSIDE_BODY, PLAY_STOPPED_EARLY, PLAY_MOTION_OVERRIDDEN, OPEN_NECKLINE_NO_RIM_LOOP_FOUND, GARMENT_FLOATING_SUPPORT_ZONE, NECKLINE_RIM_DEFORMER_TELEPORT_SNAP, NECKLINE_RIM_APEX_VHOOK_SNAG, NECKLINE_RIM_BREAST_PHASE_THROUGH, NECKLINE_RIM_STANDUP_PHASE_THROUGH, EXTREME_POSE_DISABLED")));
 	Lenses.Add(MakeLens(TEXT("run_external_learned_character_optics"), TEXT("Optional GameAssetPipeline Tier-2 bridge (InsightFace + DINOv2 + LPIPS + DSINE + MediaPipe Hands)"), TEXT("cosine, deg, ratios"), TEXT("FACE_DETECTION_COLLAPSE, FACE_IDENTITY_DRIFT, FACE_NORMAL_RELIEF_CAMOUFLAGE, HAND_ANATOMY_COLLAPSE")));
 	Lenses.Add(MakeLens(TEXT("build_blind_critic_packet"), TEXT("Optional GameAssetPipeline Tier-3 sanitized neutral packet builder (zero filename/verdict leaks)"), TEXT("max 4 strips <= 2048px"), TEXT("Returns success, packet_id, packet_directory, prompt_file_path, verdict_schema_path")));
 	Lenses.Add(MakeLens(TEXT("route_data_optics_escalation"), TEXT("Optional Upstream-vs-Downstream router with deterministic max-2-iteration Stop Polishing Garbage gate"), TEXT("exit codes: 0 SHIP, 1 FIX_DOWNSTREAM, 3 REJECT_UPSTREAM_REROLL, 4 ESCALATE_BLIND_CRITIC"), TEXT("SHIP, FIX_DOWNSTREAM, REJECT_UPSTREAM_REROLL, ESCALATE_BLIND_CRITIC")));
@@ -5834,8 +5777,8 @@ FString UAgentDataOpticsSubsystem::GetAgentQuickstartGuide() const
 		TEXT("   - `pa = ado.audit_physics_asset_colliders(skel_mesh_or_comp, None, optional_companion_pa, optional_anim_seq, 0, 5, 15.0, 20.0, 18.0, 35.0, 'C:/out/pa_colliders.png', 384)` (check `passed`, `failure_code`, `worst_collider_skin_protrusion_mm`, `worst_uncovered_skin_mm`, `worst_longitudinal_step_cliff_mm`, `duplicate_collider_pair_count`, `worst_motion_mid_air_gap_mm`)\n")
 		TEXT("13. Vertical Silhouette Continuity & Garment Trim / Hem / Watertight Fold-Rim Audit (single-wall & double-wall garments):\n")
 		TEXT("   - `sil = ado.audit_silhouette_and_trim_fidelity(garment_or_comp, optional_ref_mesh, 0, 18.0, 8.0, 3, 0.25, 35.0, 'C:/out/silhouette_trim.png', 384)` (check `passed`, `failure_code`, `worst_shelf_step_mm`, `worst_ripple_alternation_count`, `neckline_width_drift_ratio`, `neckline_crossover_count`, `hem_localized_snag_arch_mm`)\n")
-		TEXT("14. Chaos Cloth Weight-Map / Tether Graph, Self-Fold Gash, Sub-Cloth Slip & Stride Inter-Thigh Suction Audit:\n")
-		TEXT("   - `cs = ado.audit_cloth_solver_and_sub_cloth_slip(cloth_mesh_or_comp, optional_body_comp, optional_anim_seq, 0, 0.05, 0.05, 0.90, 135.0, 0.10, 28.0, 'C:/out/cloth_solver.png', 384)` (check `passed`, `failure_code`, `limb_anchored_tether_ratio`, `double_wall_pin_desync_ratio`, `worst_self_fold_crease_deg`, `sub_cloth_tangential_slip_ratio`, `worst_inter_thigh_suction_mm`)\n")
+		TEXT("14. Chaos Cloth Weight-Map / Tether Graph, Self-Fold Gash & Sub-Cloth Slip Audit:\n")
+		TEXT("   - `cs = ado.audit_cloth_solver_and_sub_cloth_slip(cloth_mesh_or_comp, optional_body_comp, optional_anim_seq, 0, 0.05, 0.05, 0.90, 135.0, 0.10, 'C:/out/cloth_solver.png', 384)` (check `passed`, `failure_code`, `limb_anchored_tether_ratio`, `double_wall_pin_desync_ratio`, `worst_self_fold_crease_deg`, `sub_cloth_tangential_slip_ratio`)\n")
 		TEXT("15. Drape & Layering, Exact 3D Morphology Cross-Sections, Bare-Skin Purity, Body-Glove X-Ray, AnimPipeline, IntraMesh & PIE Readiness:\n")
 		TEXT("   - `ado.run_drape_and_layering_data_optics(body_comp, garment_comp, opt_cinch_comp, opt_stride_anim, -1.0, 'C:/out/drape.png')` (two-sided sternum bridge cleft/bow, underbust lip, gore flutes, 120Hz bodice sway slip, cinch belt)\n")
 		TEXT("   - `ado.audit_anatomical_cross_sections_and_continuum_optics(mesh_or_comp, 0, -1000.0, 'Flat,Small,Medium,Large,ExtraLarge', 38.0, 28.0, 26.0, 72.0, 2.5, 'C:/out/morph.png')` (arm-free horizontal loops + double-valued IMF overhang sagittal chains + UP:LP upper-pole fraction/shelf bulge, base footprint width, sidewinder reach & mL volume monotonicity)\n")
@@ -5851,8 +5794,7 @@ FString UAgentDataOpticsSubsystem::GetAgentQuickstartGuide() const
 		TEXT("   - `ado.run_garment_deformer_ablation_optics(body_comp, garment_comp, 'C:/out/deformer_ablation.png')` (1-call CPU Chaos Cloth vs live GPU VRAM deformer diff without CVar toggling)\n")
 		TEXT("   - `ado.run_cloth_temporal_jitter_optics(body_comp, garment_comp, walk_anim, 0, 0.35, 30, 45.0, True, True, 1.25, 3.5, 12.0, True, 'C:/out/cloth_jitter.png')` (consecutive rendered-frame GPU vs CPU cloth jitter, NPC conversation-distance shimmer & normal-flicker attribution)\n")
 		TEXT("   - `ado.audit_dressed_protrusion_and_anatomy_preservation(body_comp, garment_comp, 'Vasoconstriction', 0.0, 1.0)` (bare-body anatomy preservation & fabric-resistance-scaled soft cloth printing underneath a dressed garment + Digital Sheer X-Ray PNG)\n")
-		TEXT("   - `ado.run_extreme_pose_cloth_and_floor_optics(body_comp, garment_comp, extreme_pose_anim, 0, 'tunic')` (All-Fours gravity-inverted bodice tenting, 90-deg hip-flexion rear-hem drop vs honest short-skirt ride-up telemetry, kneeling floor pooling & stand-up recovery)\n")
-		TEXT("   - `ado.run_open_neckline_lean_and_rim_glide_optics(body_comp, garment_comp, lean_task_anim)` (loose low-cut top asymmetric 30-60 deg forward-lean gape vs seated shoulder saddles, 1D neckline rim glide/teleport/V-hook/pierce & honest slip/catch vs stand-up phase-through)\n")
+		TEXT("   - `ado.run_extreme_pose_cloth_and_floor_optics(body_comp, garment_comp, extreme_pose_anim, 0, 'tunic')` (All-Fours gravity-inverted bodice tenting, 90-deg hip-flexion rear-hem drop vs honest short-skirt ride-up telemetry, kneeling floor pooling & stand-up recovery; add `check_open_neckline=True` for a low-cut or oversized top)\n")
 		TEXT("   - `ado.audit_groom_gravity_drape_optics(groom_comp, body_comp, extreme_pose_anim)` (animated long-hair gravity cascade, dynamic head/body penetration & stand-up face recovery)\n")
 		TEXT("Note: UE Python strips leading 'b' from BOTH C++ bool properties (`bPassed` -> `passed`) and bool parameters (`bSaveModifiedAssets` -> `save_modified_assets`). Always pass forward slashes in `-script=\"C:/.../script.py\"`."),
 		*FEngineVersion::Current().ToString(EVersionComponent::Patch),

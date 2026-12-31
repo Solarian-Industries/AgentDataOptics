@@ -758,6 +758,100 @@ bool FAgentDataOpticsSharedCoreHardeningTest::RunTest(const FString& Parameters)
 		TestEqual(TEXT("3d Opposing-wall DeformationDiff reports 0 false folded triangles"),
 			DiffRep.FoldedOrDegenerateTriangleCount, 0);
 
+		{
+			// Shared pouch check: a front sheet of cloth described by its side profile (forward cm, height cm), 20 cm wide.
+			auto MakeSheet = [](const TArray<FVector2D>& Profile, double GapHalfCm) -> ADO_NS::FActualGpuMeshReadbackData
+			{
+				ADO_NS::FActualGpuMeshReadbackData M;
+				for (int32 Side = 0; Side < 2; ++Side)
+				{
+					const double X0 = (Side == 0) ? -10.0 : GapHalfCm;
+					const double X1 = (Side == 0) ? -GapHalfCm : 10.0;
+					const int32 Cols = 10;
+					const uint32 Base = static_cast<uint32>(M.WorldPositions.Num());
+					for (int32 r = 0; r < Profile.Num(); ++r)
+					{
+						const FVector2D T = Profile[FMath::Min(r + 1, Profile.Num() - 1)] - Profile[FMath::Max(r - 1, 0)];
+						for (int32 c = 0; c <= Cols; ++c)
+						{
+							M.WorldPositions.Add(FVector(X0 + (X1 - X0) * c / Cols, Profile[r].X, Profile[r].Y));
+							M.WorldNormals.Add(FVector(0.0, T.Y, -T.X).GetSafeNormal());
+						}
+					}
+					for (int32 r = 0; r + 1 < Profile.Num(); ++r)
+					{
+						for (int32 c = 0; c < Cols; ++c)
+						{
+							const uint32 A = Base + static_cast<uint32>(r * (Cols + 1) + c);
+							const uint32 B = A + static_cast<uint32>(Cols + 1);
+							M.Indices.Append({ A, A + 1, B, A + 1, B + 1, B });
+						}
+					}
+				}
+				return M;
+			};
+			TArray<FVector2D> Straight, Smooth, Shelf, Folded;
+			for (int32 i = 0; i <= 40; ++i)
+			{
+				const double Z = 0.75 * i;
+				Straight.Add(FVector2D(10.0, Z));
+				Smooth.Add(FVector2D(10.0 + 2.4 * FMath::Exp(-FMath::Square((Z - 15.0) / 7.0)), Z));
+				Shelf.Add(FVector2D(10.0 + ((Z >= 12.0) ? 3.0 * FMath::Exp(-FMath::Square((Z - 12.0) / 6.0)) : 0.0), Z));
+				if (Z <= 12.0 || Z >= 14.0) Folded.Add(FVector2D((Z <= 12.0) ? 10.0 + 2.0 * Z / 12.0 : 12.0, Z));
+				if (i == 16)
+				{
+					// Cloth doubled back: up to 12 cm, forward, then down and back behind itself before going on up.
+					Folded.Append({ FVector2D(12.8, 11.4), FVector2D(12.6, 10.0), FVector2D(11.0, 9.0), FVector2D(10.9, 11.0) });
+				}
+			}
+			ADO_NS::FClothPouchBand Band;
+			Band.TopUpCm = 28.0;
+			Band.BottomUpCm = 2.0;
+			const ADO_NS::FActualGpuMeshReadbackData FlatBody = MakeSheet({ FVector2D(9.0, 0.0), FVector2D(9.0, 15.0), FVector2D(9.0, 30.0) }, 0.0);
+			const ADO_NS::FClothPouchLimits PouchLimits;
+			const ADO_NS::FClothPouchReading RStraight = ADO_NS::MeasureClothPouch(MakeSheet(Straight, 0.0), FlatBody, Band);
+			TestTrue(TEXT("Straight cloth: measured, no pouch"), RStraight.bMeasured && RStraight.BulgeMm < 0.5f && RStraight.FoldTriCount == 0 && !PouchLimits.IsBuckled(RStraight));
+			const ADO_NS::FClothPouchReading RSmooth = ADO_NS::MeasureClothPouch(MakeSheet(Smooth, 0.0), FlatBody, Band);
+			TestTrue(FString::Printf(TEXT("Smooth 24 mm bulge: over the bulge limit but loose, not buckled (%.1f mm, %.0f deg)"), RSmooth.BulgeMm, RSmooth.LipDeg),
+				RSmooth.BulgeMm > 16.0f && !PouchLimits.IsBuckled(RSmooth));
+			const ADO_NS::FClothPouchReading RSame = ADO_NS::MeasureClothPouch(MakeSheet(Smooth, 0.0), MakeSheet(Smooth, 0.0), Band);
+			TestTrue(TEXT("The same bulge in the body under it is not a pouch"), RSame.BulgeMm < 1.0f);
+			const ADO_NS::FClothPouchReading RShelf = ADO_NS::MeasureClothPouch(MakeSheet(Shelf, 0.0), FlatBody, Band);
+			TestTrue(FString::Printf(TEXT("30 mm shelf dropping straight back: buckled (%.1f mm, %.0f deg)"), RShelf.BulgeMm, RShelf.LipDeg),
+				RShelf.BulgeMm > 16.0f && RShelf.LipDeg > 38.0f && PouchLimits.IsBuckled(RShelf));
+			TestTrue(TEXT("Shelf location is on the shelf"), FMath::Abs(RShelf.Location.Z - 13.0) < 2.5);
+			const ADO_NS::FClothPouchReading RFolded = ADO_NS::MeasureClothPouch(MakeSheet(Folded, 0.0), FlatBody, Band);
+			TestTrue(FString::Printf(TEXT("Cloth doubled back on itself: buckled (%d folded triangles)"), RFolded.FoldTriCount),
+				RFolded.FoldTriCount >= 5 && PouchLimits.IsBuckled(RFolded));
+			const ADO_NS::FClothPouchReading ROpen = ADO_NS::MeasureClothPouch(MakeSheet(Shelf, 4.5), FlatBody, Band);
+			TestTrue(TEXT("Garment open at the front is not judged"), ROpen.bOpenFront && !ROpen.bMeasured && !PouchLimits.IsBuckled(ROpen));
+			ADO_NS::FClothPouchLimits PouchOff;
+			PouchOff.MaxBulgeMm = 0.0f;
+			TestTrue(TEXT("A bulge limit of 0 turns the whole check off, folds included"), !PouchOff.IsBuckled(RFolded));
+
+			// A lining 3 mm behind a coarse outer layer: the outer triangle's centre is far away, but it is still its lining.
+			auto MakeFoldTri = [](const FVector& P0, const FVector& P1, const FVector& P2, const FVector& N)
+			{
+				ADO_NS::FClothFoldTri Tri;
+				Tri.P0 = P0; Tri.P1 = P1; Tri.P2 = P2; Tri.Cent = (P0 + P1 + P2) / 3.0; Tri.Norm = N;
+				return Tri;
+			};
+			auto MakeLining = [&](double OuterCm, double GapCm)
+			{
+				TArray<ADO_NS::FClothFoldTri> Outer, Inner;
+				Outer.Add(MakeFoldTri(FVector(0.0, 0.0, 0.0), FVector(OuterCm, 0.0, 0.0), FVector(0.0, 0.0, OuterCm), FVector(0.0, 1.0, 0.0)));
+				for (int32 i = 0; i < 6; ++i)
+				{
+					const FVector P(0.4 + 0.1 * i, -GapCm, 0.4);
+					Inner.Add(MakeFoldTri(P, P + FVector(0.2, 0.0, 0.0), P + FVector(0.0, 0.0, 0.2), FVector(0.0, -1.0, 0.0)));
+				}
+				return ADO_NS::CountClothFoldsNotLining(Inner, Outer, FVector::ZeroVector);
+			};
+			TestEqual(TEXT("Lining of a coarse 14 cm triangle is not a fold"), MakeLining(14.0, 0.3), 0);
+			TestEqual(TEXT("Lining of a huge stretched triangle is not a fold"), MakeLining(400.0, 0.3), 0);
+			TestEqual(TEXT("Cloth 15 mm behind that triangle is still a fold"), MakeLining(14.0, 1.5), 6);
+		}
+
 		// 3e: Closed 20 cm box with 180-deg inverted winding under remeshed/non-matching topology MUST still catch
 		// all 12 folded triangles (proves SameHemispherePreferred does NOT jump to the far wall of a closed mesh!).
 		AActor* ClosedBaseOwner = nullptr;

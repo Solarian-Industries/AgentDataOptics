@@ -369,6 +369,7 @@ namespace ADO_NS
 		const FDrapeAndLayeringConfig& Config)
 	{
 		FDrapeAndLayeringReport Report;
+		TArray<FClothPouchReading> PouchReadings;
 		if (!IsValid(BodyComponent) || !IsValid(GarmentComponent) || BodyComponent == GarmentComponent ||
 			BodyComponent->IsTemplate() || GarmentComponent->IsTemplate() ||
 			(OptionalCinchBeltComponent != nullptr && (!IsValid(OptionalCinchBeltComponent) || OptionalCinchBeltComponent->IsTemplate() ||
@@ -520,6 +521,8 @@ namespace ADO_NS
 		TWeakObjectPtr<USkinnedMeshComponent> WeakBeltSkinned(BeltSkinned);
 		TWeakObjectPtr<UWorld> WeakWorld(World);
 		bool bMeasuredBustDomeSway = false;
+		FVector BustSwayPos = FVector::ZeroVector;
+		FString BustSwayBone;
 		FScopedCompanionFaceSync CompanionFaceSync(
 			bScrubbingStrideAnim ? BodySkinned : nullptr,
 			AnimDriver,
@@ -1160,6 +1163,8 @@ namespace ADO_NS
 				if (RibLeftW.IsNearlyZero()) return;
 				const FVector MidBreastW = 0.5 * (BLXf.GetLocation() + BRXf.GetLocation());
 				const FVector MidBreastRel = MidBreastW - RibW.GetLocation();
+				BustSwayPos = MidBreastW;
+				if (BustSwayBone.IsEmpty()) BustSwayBone = FindNearestBoneName(WeakBodySkel.Get(), MidBreastW);
 				const double BreastLat = FVector::DotProduct(MidBreastRel, RibLeftW);
 				const FVector BreastApexRib(
 					BreastLat,
@@ -1206,7 +1211,7 @@ namespace ADO_NS
 					if (!RibFwdW.IsNearlyZero())
 					{
 						// Subtract rigid central-bodice rib-relative motion so rigid whole-bodice walk bobbing
-						// cancels to 0.0 mm and a truly frozen bust pocket deterministically fires BODICE_DEAD_FROZEN_SWAY_POCKET!
+						// cancels to 0.0 mm and a truly frozen bust pocket deterministically fires CLOTH_NOT_MOVING_FREELY!
 						auto AccumDomeStats = [&](const TArray<FBodiceSimSample>& DomeSamples, double& MinF, double& MaxF, double& MinL, double& MaxL)
 						{
 							if (DomeSamples.Num() < 2) return;
@@ -1378,10 +1383,7 @@ namespace ADO_NS
 			};
 			SampleRibRelativeLateralSway();
 
-			// Also sample quick multi-phase mid-walk waist pouch (bulge + bottom overhang lip angle) across 4 stride phases
-			// Deferred into Section 2b so open-front coats/robes suppress mid-walk waist pouch cleanly too!
-			float MidWalkPeakWaistPouchMm = 0.0f;
-			float MidWalkPeakWaistLipDeg = 0.0f;
+			// Sample the pouch at 4 moments of the walk; section 2b judges them together with the final pose.
 			const float WallLeadInSec = LeadInDuration / SafeRateScale;
 			const int32 SweepSteps = FMath::Clamp(FMath::CeilToInt(FMath::Max(WallLeadInSec, SubDt) * 120.0f), 1, 600);
 			const int32 WaistSampleStride = FMath::Max(1, SweepSteps / 4);
@@ -1403,97 +1405,19 @@ namespace ADO_NS
 						FAnatomicalBustRegion TmpBust;
 						if (ResolveAnatomicalBustRegion(WeakBodySkel.Get(), TmpBody, nullptr, TmpF, TmpBust) && TmpBust.bValid)
 						{
-							const double WBTop = TmpBust.UnderbustUp - 2.0;
-							const double WBBot = TmpBust.PelvisUp - 2.0;
-							if (WBTop - WBBot >= 8.0)
-							{
-								constexpr int32 NW = 8;
-								const double WSt = (WBTop - WBBot) / static_cast<double>(NW);
-								TArray<float> GFwds[NW], BFwds[NW];
-								for (int32 gv = 0; gv < TmpGarm.WorldPositions.Num(); ++gv)
-								{
-									if (TmpGarm.ValidSectionVertexMask.IsValidIndex(gv) && !TmpGarm.ValidSectionVertexMask[gv]) continue;
-									const FVector R = TmpGarm.WorldPositions[gv] - TmpF.Origin;
-									const double U = FVector::DotProduct(R, TmpF.UpAxis);
-									if (U < WBBot || U > WBTop || FMath::Abs(FVector::DotProduct(R, TmpF.LeftAxis)) > TmpBust.BustApexLatHalfSepCm * 1.25) continue;
-									const float Fv = static_cast<float>(FVector::DotProduct(R, TmpF.FwdAxis));
-									if (Fv > 0.5f) GFwds[FMath::Clamp(FMath::FloorToInt((WBTop - U) / WSt), 0, NW - 1)].Add(Fv);
-								}
-								for (int32 bv = 0; bv < TmpBody.WorldPositions.Num(); ++bv)
-								{
-									if (TmpBody.ValidSectionVertexMask.IsValidIndex(bv) && !TmpBody.ValidSectionVertexMask[bv]) continue;
-									const FVector R = TmpBody.WorldPositions[bv] - TmpF.Origin;
-									const double U = FVector::DotProduct(R, TmpF.UpAxis);
-									if (U < WBBot || U > WBTop || FMath::Abs(FVector::DotProduct(R, TmpF.LeftAxis)) > TmpBust.BustApexLatHalfSepCm * 1.25) continue;
-									const float Fv = static_cast<float>(FVector::DotProduct(R, TmpF.FwdAxis));
-									if (Fv > 0.5f) BFwds[FMath::Clamp(FMath::FloorToInt((WBTop - U) / WSt), 0, NW - 1)].Add(Fv);
-								}
-								float GP[NW] = {}, BP[NW] = {};
-								bool GOk[NW] = {}, BOk[NW] = {};
-								int32 F0 = INDEX_NONE, F1 = INDEX_NONE;
-								for (int32 k = 0; k < NW; ++k)
-								{
-									if (GFwds[k].Num() >= 3) { GP[k] = DrapeAndLayeringInternal::EvaluateSortedPercentile(GFwds[k], 0.85f); GOk[k] = true; if (F0 == INDEX_NONE) F0 = k; F1 = k; }
-									if (BFwds[k].Num() >= 3) { BP[k] = DrapeAndLayeringInternal::EvaluateSortedPercentile(BFwds[k], 0.85f); BOk[k] = true; }
-								}
-								if (F0 != INDEX_NONE && F1 >= F0 + 3)
-								{
-									for (int32 k = F0 + 1; k < F1; ++k)
-									{
-										if (!GOk[k]) continue;
-										// Require strict local outward peak flanked by deeper valleys above & below (matches Section 2b!)
-										int32 MinA = INDEX_NONE;
-										for (int32 sa = F0; sa < k; ++sa)
-										{
-											if (GOk[sa] && (MinA == INDEX_NONE || GP[sa] < GP[MinA])) MinA = sa;
-										}
-										int32 MinB = INDEX_NONE;
-										for (int32 sb = k + 1; sb <= F1; ++sb)
-										{
-											if (GOk[sb] && (MinB == INDEX_NONE || GP[sb] < GP[MinB])) MinB = sb;
-										}
-										if (MinA == INDEX_NONE || MinB == INDEX_NONE) continue;
-										if (GP[k] <= GP[MinA] + 0.15f || GP[k] <= GP[MinB] + 0.15f) continue;
-
-										const float A = static_cast<float>(k - MinA) / static_cast<float>(MinB - MinA);
-										float BMm = FMath::Max(0.0f, (GP[k] - FMath::Lerp(GP[MinA], GP[MinB], A)) * 10.0f);
-										if (BOk[k] && BOk[MinA] && BOk[MinB])
-										{
-											BMm = FMath::Max(0.0f, BMm - FMath::Max(0.0f, (BP[k] - FMath::Lerp(BP[MinA], BP[MinB], A)) * 10.0f));
-										}
-										if (BMm > MidWalkPeakWaistPouchMm)
-										{
-											MidWalkPeakWaistPouchMm = BMm;
-										}
-										if (BMm >= 6.0f)
-										{
-											for (int32 sj = k + 1; sj <= FMath::Min(k + 2, F1); ++sj)
-											{
-												if (!GOk[sj]) continue;
-												const double DropCm = static_cast<double>(sj - k) * WSt;
-												const double InDropCm = static_cast<double>(GP[k] - GP[sj]);
-												if (InDropCm > 0.35 && DropCm > 0.5)
-												{
-													const float LipDeg = static_cast<float>(FMath::RadiansToDegrees(FMath::Atan2(InDropCm, DropCm)));
-													MidWalkPeakWaistLipDeg = FMath::Max(MidWalkPeakWaistLipDeg, LipDeg);
-												}
-											}
-										}
-									}
-								}
-							}
+							FClothPouchBand Band;
+							Band.Origin = TmpF.Origin;
+							Band.Up = TmpF.UpAxis;
+							Band.Left = TmpF.LeftAxis;
+							Band.Fwd = TmpF.FwdAxis;
+							Band.TopUpCm = TmpBust.UnderbustUp - 2.0;
+							Band.BottomUpCm = TmpBust.PelvisUp - 2.0;
+							Band.MaxAbsLeftCm = TmpBust.BustApexLatHalfSepCm * 1.25;
+							FClothPouchReading& R = PouchReadings.Add_GetRef(MeasureClothPouch(TmpGarm, TmpBody, Band));
+							if (R.FoldTriCount > 0 || R.BulgeMm > 0.0f) R.NearestBone = FindNearestBoneName(WeakBodySkel.Get(), R.Location);
 						}
 					}
 				}
-			}
-			// Store mid-walk peak metrics in Report temporarily; Section 2b enforces !bDetectedOpenVerticalFront before finalizing!
-			if (MidWalkPeakWaistPouchMm > Report.WaistPouchOutwardBulgeMm)
-			{
-				Report.WaistPouchOutwardBulgeMm = MidWalkPeakWaistPouchMm;
-			}
-			if (MidWalkPeakWaistLipDeg > Report.WaistPouchBottomLipDeg)
-			{
-				Report.WaistPouchBottomLipDeg = MidWalkPeakWaistLipDeg;
 			}
 			if (MaxBreastLatCm >= MinBreastLatCm)
 			{
@@ -1881,9 +1805,10 @@ namespace ADO_NS
 		double ThighHalfSepCm = FMath::Clamp(BodyMaxAbsLat * 0.42, 6.5, 14.0);
 		FVector ThighLeftCenter = WorldOrigin + LeftAxis * ThighHalfSepCm - UpAxis * (0.14 * BodySpanCm);
 		FVector ThighRightCenter = WorldOrigin - LeftAxis * ThighHalfSepCm - UpAxis * (0.14 * BodySpanCm);
+		FVector HipL = FVector::ZeroVector, HipR = FVector::ZeroVector, KneeL = FVector::ZeroVector, KneeR = FVector::ZeroVector;
+		bool bHasThighBones = false;
 		if (BodySkinned)
 		{
-			FVector HipL = FVector::ZeroVector, HipR = FVector::ZeroVector, KneeL = FVector::ZeroVector, KneeR = FVector::ZeroVector;
 			const bool bGotHipL = TryGetValidBoneWorldLocation(BodySkinned, TEXT("thigh_l"), HipL, true) ||
 				TryGetValidBoneWorldLocation(BodySkinned, TEXT("LeftUpLeg"), HipL, true);
 			const bool bGotHipR = TryGetValidBoneWorldLocation(BodySkinned, TEXT("thigh_r"), HipR, true) ||
@@ -1892,7 +1817,8 @@ namespace ADO_NS
 				TryGetValidBoneWorldLocation(BodySkinned, TEXT("LeftLeg"), KneeL, true);
 			const bool bGotKneeR = TryGetValidBoneWorldLocation(BodySkinned, TEXT("calf_r"), KneeR, true) ||
 				TryGetValidBoneWorldLocation(BodySkinned, TEXT("RightLeg"), KneeR, true);
-			if (bGotHipL && bGotHipR && bGotKneeL && bGotKneeR)
+			bHasThighBones = bGotHipL && bGotHipR && bGotKneeL && bGotKneeR;
+			if (bHasThighBones)
 			{
 				ThighLeftCenter = FMath::Lerp(HipL, KneeL, 0.46f);
 				ThighRightCenter = FMath::Lerp(HipR, KneeR, 0.46f);
@@ -2251,271 +2177,161 @@ namespace ADO_NS
 			}
 		}
 
-		// 2b. Anterior Waist / Abdomen Outward Pouch Buckle & Lower Overhang Fold-Lip Scan
-		// Catches horizontal protruding midriff pouches with sharp backward folds above the lower belly (which
-		// UnderbustLipDepartureDeg clamps to 0 deg because pouch LowerFwd > UpperFwd!).
+		// 2b. Cloth buckled into a pouch at the front of the waist (shared check, also used by garment fit and the walking lens).
+		// A belt gathers cloth on purpose, and an open coat has no front to buckle.
 		bool bFailedWaistPouchBuckle = false;
-		if (OptionalCinchBeltComponent != nullptr || Report.bDetectedOpenVerticalFront)
+		if (OptionalCinchBeltComponent == nullptr && !Report.bDetectedOpenVerticalFront)
 		{
-			// Clear any mid-walk sampled waist pouch telemetry on belted or open-front garments
-			Report.WaistPouchOutwardBulgeMm = 0.0f;
-			Report.WaistPouchBottomLipDeg = 0.0f;
-		}
-		const double PelvisElev = bOriginIsPelvis ? 0.0 : (BodyMinElev + 0.50 * BodySpanCm);
-		const double WaistBandTop = BustElev - FMath::Max(BustLowerRadiusCm * 1.65, 5.5);
-		const double WaistBandBot = FMath::Max(BodyMinElev + 2.0, FMath::Min(PelvisElev - 4.0, WaistBandTop - 18.0));
-		if (OptionalCinchBeltComponent == nullptr && !Report.bDetectedOpenVerticalFront &&
-			GarmentMaxElev >= BustElev && GarmentMinElev <= WaistBandBot + 6.0 &&
-			WaistBandTop - WaistBandBot >= 10.0)
-		{
+			const double PelvisElev = bOriginIsPelvis ? 0.0 : (BodyMinElev + 0.50 * BodySpanCm);
+			FClothPouchBand Band;
+			Band.Origin = WorldOrigin;
+			Band.Up = UpAxis;
+			Band.Left = LeftAxis;
+			Band.Fwd = FwdAxis;
+			Band.TopUpCm = BustElev - FMath::Max(BustLowerRadiusCm * 1.65, 5.5);
+			Band.BottomUpCm = FMath::Max(BodyMinElev + 2.0, FMath::Min(PelvisElev - 4.0, Band.TopUpCm - 18.0));
+			Band.MaxAbsLeftCm = BustMoundSepHalf * 1.25;
+			if (GarmentMaxElev >= BustElev && GarmentMinElev <= Band.BottomUpCm + 6.0)
 			{
-				constexpr int32 NumWaistSlices = 12;
-				const double SliceStepCm = (WaistBandTop - WaistBandBot) / static_cast<double>(NumWaistSlices);
-				TArray<TArray<float>> WaistSliceFwds;
-				WaistSliceFwds.SetNum(NumWaistSlices);
-				for (int32 gv = 0; gv < GarmentGpu->WorldPositions.Num(); ++gv)
-				{
-					if (!IsValidVert(*GarmentGpu, gv)) continue;
-					if (GarmentGpu->WorldNormals.IsValidIndex(gv) && FVector::DotProduct(GarmentGpu->WorldNormals[gv], FwdAxis) < 0.05) continue;
-					const FVector Rel = GarmentGpu->WorldPositions[gv] - WorldOrigin;
-					const double Lat = FVector::DotProduct(Rel, LeftAxis);
-					if (FMath::Abs(Lat) > BustMoundSepHalf * 1.25) continue;
-					const double Elev = FVector::DotProduct(Rel, UpAxis);
-					if (Elev < WaistBandBot || Elev > WaistBandTop) continue;
-					const float Fwd = static_cast<float>(FVector::DotProduct(Rel, FwdAxis));
-					if (Fwd <= 0.0f) continue;
-					const int32 SIdx = FMath::Clamp(FMath::FloorToInt((WaistBandTop - Elev) / SliceStepCm), 0, NumWaistSlices - 1);
-					WaistSliceFwds[SIdx].Add(Fwd);
-				}
+				PouchReadings.Add(MeasureClothPouch(*GarmentGpu, *BodyGpu, Band));
+			}
 
-				TArray<float> SliceP85;
-				TArray<bool> SliceValid;
-				SliceP85.Init(0.0f, NumWaistSlices);
-				SliceValid.Init(false, NumWaistSlices);
-				for (int32 si = 0; si < NumWaistSlices; ++si)
-				{
-					if (WaistSliceFwds[si].Num() >= 3)
-					{
-						SliceP85[si] = DrapeAndLayeringInternal::EvaluateSortedPercentile(WaistSliceFwds[si], 0.85f);
-						SliceValid[si] = true;
-					}
-				}
-
-				// Also measure anterior Body abdomen profile in the same slices so skin-tight shirts over natural
-				// rounded/stout body anatomy never false-fire as excess cloth waist pouching!
-				TArray<TArray<float>> BodyWaistSliceFwds;
-				BodyWaistSliceFwds.SetNum(NumWaistSlices);
-				for (int32 bv = 0; bv < BodyGpu->WorldPositions.Num(); ++bv)
-				{
-					if (!IsValidVert(*BodyGpu, bv)) continue;
-					if (BodyGpu->WorldNormals.IsValidIndex(bv) && FVector::DotProduct(BodyGpu->WorldNormals[bv], FwdAxis) < 0.05) continue;
-					const FVector Rel = BodyGpu->WorldPositions[bv] - WorldOrigin;
-					if (FMath::Abs(FVector::DotProduct(Rel, LeftAxis)) > BustMoundSepHalf * 1.25) continue;
-					const double Elev = FVector::DotProduct(Rel, UpAxis);
-					if (Elev < WaistBandBot || Elev > WaistBandTop) continue;
-					const float Fwd = static_cast<float>(FVector::DotProduct(Rel, FwdAxis));
-					if (Fwd <= 0.0f) continue;
-					const int32 SIdx = FMath::Clamp(FMath::FloorToInt((WaistBandTop - Elev) / SliceStepCm), 0, NumWaistSlices - 1);
-					BodyWaistSliceFwds[SIdx].Add(Fwd);
-				}
-				TArray<float> BodySliceP85;
-				TArray<bool> BodySliceValid;
-				BodySliceP85.Init(0.0f, NumWaistSlices);
-				BodySliceValid.Init(false, NumWaistSlices);
-				for (int32 si = 0; si < NumWaistSlices; ++si)
-				{
-					if (BodyWaistSliceFwds[si].Num() >= 3)
-					{
-						BodySliceP85[si] = DrapeAndLayeringInternal::EvaluateSortedPercentile(BodyWaistSliceFwds[si], 0.85f);
-						BodySliceValid[si] = true;
-					}
-				}
-
-				int32 FirstValid = INDEX_NONE, LastValid = INDEX_NONE;
-				for (int32 si = 0; si < NumWaistSlices; ++si)
-				{
-					if (SliceValid[si])
-					{
-						if (FirstValid == INDEX_NONE) FirstValid = si;
-						LastValid = si;
-					}
-				}
-				if (FirstValid != INDEX_NONE && LastValid >= FirstValid + 3)
-				{
-					for (int32 si = FirstValid + 1; si < LastValid; ++si)
-					{
-						if (!SliceValid[si]) continue;
-						// Find nearest-valley minimum above and below si so a true protruding waist pouch is measured
-						// cleanly even when upper bust or lower hip curves differ in baseline projection, while smooth
-						// monotonic drapes from bust to waist always score 0 mm!
-						int32 MinAboveIdx = INDEX_NONE;
-						for (int32 sa = FirstValid; sa < si; ++sa)
-						{
-							if (SliceValid[sa] && (MinAboveIdx == INDEX_NONE || SliceP85[sa] < SliceP85[MinAboveIdx]))
-							{
-								MinAboveIdx = sa;
-							}
-						}
-						int32 MinBelowIdx = INDEX_NONE;
-						for (int32 sb = si + 1; sb <= LastValid; ++sb)
-						{
-							if (SliceValid[sb] && (MinBelowIdx == INDEX_NONE || SliceP85[sb] < SliceP85[MinBelowIdx]))
-							{
-								MinBelowIdx = sb;
-							}
-						}
-						if (MinAboveIdx == INDEX_NONE || MinBelowIdx == INDEX_NONE) continue;
-						if (SliceP85[si] <= SliceP85[MinAboveIdx] + 0.15f || SliceP85[si] <= SliceP85[MinBelowIdx] + 0.15f)
-						{
-							continue;
-						}
-						const float Alpha = static_cast<float>(si - MinAboveIdx) / static_cast<float>(MinBelowIdx - MinAboveIdx);
-						const float ChordFwd = FMath::Lerp(SliceP85[MinAboveIdx], SliceP85[MinBelowIdx], Alpha);
-						float OutBulgeMm = FMath::Max(0.0f, (SliceP85[si] - ChordFwd) * 10.0f);
-						// Subtract any matching natural body-belly prominence so fitted garments over a rounded abdomen do not false-fire!
-						if (BodySliceValid[si] && BodySliceValid[MinAboveIdx] && BodySliceValid[MinBelowIdx])
-						{
-							const float BodyChord = FMath::Lerp(BodySliceP85[MinAboveIdx], BodySliceP85[MinBelowIdx], Alpha);
-							const float BodyBellyMm = FMath::Max(0.0f, (BodySliceP85[si] - BodyChord) * 10.0f);
-							OutBulgeMm = FMath::Max(0.0f, OutBulgeMm - BodyBellyMm);
-						}
-						if (OutBulgeMm > Report.WaistPouchOutwardBulgeMm)
-						{
-							Report.WaistPouchOutwardBulgeMm = OutBulgeMm;
-						}
-						// Measure sharpest inward drop right beneath a protruding waist peak (over 1..2 slices downward)
-						for (int32 sj = si + 1; sj <= FMath::Min(si + 2, LastValid); ++sj)
-						{
-							if (!SliceValid[sj]) continue;
-							const double DropCm = static_cast<double>(sj - si) * SliceStepCm;
-							const double InwardDropCm = static_cast<double>(SliceP85[si] - SliceP85[sj]);
-							if (InwardDropCm > 0.35 && DropCm > 0.5)
-							{
-								const float LipDeg = static_cast<float>(FMath::RadiansToDegrees(FMath::Atan2(InwardDropCm, DropCm)));
-								if (OutBulgeMm >= 6.0f)
-								{
-									Report.WaistPouchBottomLipDeg = FMath::Max(Report.WaistPouchBottomLipDeg, LipDeg);
-								}
-							}
-						}
-					}
-				}
-
-				// Also count anterior waist/abdomen downward/backward-folded overhang lip triangles (double-wall filtered via 2 cm spatial hash!)
-				struct FWaistTriSample { FVector P0, P1, P2; FVector Cent; FVector Norm; };
-				TArray<FWaistTriSample> OutwardWaistTris;
-				TArray<FWaistTriSample> FoldCandidateTris;
-				for (int32 t = 0; t + 2 < GarmentGpu->Indices.Num(); t += 3)
-				{
-					const int32 I0 = static_cast<int32>(GarmentGpu->Indices[t]);
-					const int32 I1 = static_cast<int32>(GarmentGpu->Indices[t + 1]);
-					const int32 I2 = static_cast<int32>(GarmentGpu->Indices[t + 2]);
-					if (!IsValidVert(*GarmentGpu, I0) || !IsValidVert(*GarmentGpu, I1) || !IsValidVert(*GarmentGpu, I2)) continue;
-					const FVector& P0 = GarmentGpu->WorldPositions[I0];
-					const FVector& P1 = GarmentGpu->WorldPositions[I1];
-					const FVector& P2 = GarmentGpu->WorldPositions[I2];
-					const FVector Cent = (P0 + P1 + P2) / 3.0;
-					const FVector Rel = Cent - WorldOrigin;
-					const double Elev = FVector::DotProduct(Rel, UpAxis);
-					if (Elev < WaistBandBot - 2.0 || Elev > WaistBandTop + 2.0) continue;
-					const double Fwd = FVector::DotProduct(Rel, FwdAxis);
-					const double LatAbs = FMath::Abs(FVector::DotProduct(Rel, LeftAxis));
-					if (Fwd <= 0.5 || LatAbs > BustMoundSepHalf * 1.20) continue;
-					const FVector TriN = FVector::CrossProduct(P2 - P0, P1 - P0).GetSafeNormal();
-					if (TriN.IsNearlyZero()) continue;
-					if (FVector::DotProduct(TriN, FwdAxis) > 0.15)
-					{
-						OutwardWaistTris.Add({ P0, P1, P2, Cent, TriN });
-					}
-					else if (Elev >= WaistBandBot && Elev <= WaistBandTop &&
-						FVector::DotProduct(TriN, FwdAxis) < -0.25 &&
-						(FVector::DotProduct(TriN, UpAxis) < -0.35 || FVector::DotProduct(TriN, UpAxis) > 0.25))
-					{
-						FoldCandidateTris.Add({ P0, P1, P2, Cent, TriN });
-					}
-				}
-				if (FoldCandidateTris.Num() > 0)
-				{
-					constexpr double WaistCellCm = 2.0;
-					TMap<FInt64Vector, TArray<int32>> OutwardWaistGrid;
-					for (int32 oi = 0; oi < OutwardWaistTris.Num(); ++oi)
-					{
-						const FVector& OC = OutwardWaistTris[oi].Cent;
-						OutwardWaistGrid.FindOrAdd(FInt64Vector(
-							FMath::FloorToInt64((OC.X - WorldOrigin.X) / WaistCellCm),
-							FMath::FloorToInt64((OC.Y - WorldOrigin.Y) / WaistCellCm),
-							FMath::FloorToInt64((OC.Z - WorldOrigin.Z) / WaistCellCm))).Add(oi);
-					}
-					for (const FWaistTriSample& Cand : FoldCandidateTris)
-					{
-						bool bDoubleWallBacked = false;
-						const FInt64Vector CK(
-							FMath::FloorToInt64((Cand.Cent.X - WorldOrigin.X) / WaistCellCm),
-							FMath::FloorToInt64((Cand.Cent.Y - WorldOrigin.Y) / WaistCellCm),
-							FMath::FloorToInt64((Cand.Cent.Z - WorldOrigin.Z) / WaistCellCm));
-						for (int64 dz = -1; dz <= 1 && !bDoubleWallBacked; ++dz)
-						{
-							for (int64 dy = -1; dy <= 1 && !bDoubleWallBacked; ++dy)
-							{
-								for (int64 dx = -1; dx <= 1 && !bDoubleWallBacked; ++dx)
-								{
-									const TArray<int32>* Bucket = OutwardWaistGrid.Find(CK + FInt64Vector(dx, dy, dz));
-									if (!Bucket) continue;
-									for (int32 oi : *Bucket)
-									{
-										const FWaistTriSample& OutT = OutwardWaistTris[oi];
-										if (FVector::DotProduct(Cand.Norm, OutT.Norm) > -0.45) continue;
-										const FVector ClosestOnOut = FMath::ClosestPointOnTriangleToPoint(Cand.Cent, OutT.P0, OutT.P1, OutT.P2);
-										const FVector Delta = ClosestOnOut - Cand.Cent;
-										const double Along = FVector::DotProduct(Delta, OutT.Norm);
-										if (Along >= -0.05 && Along <= 0.85)
-										{
-											const double TangSq = FMath::Max(0.0, Delta.SizeSquared() - Along * Along);
-											if (TangSq <= 0.50 * 0.50)
-											{
-												bDoubleWallBacked = true;
-												break;
-											}
-										}
-									}
-								}
-							}
-						}
-						if (!bDoubleWallBacked)
-						{
-							++Report.WaistPouchFoldTriCount;
-						}
-					}
-				}
-
-				const bool bWaistPouchEnabled = (Config.MaxAllowedWaistPouchBulgeMm > 0.0f || Config.MaxAllowedWaistPouchLipDeg > 0.0f);
-				const bool bBulgeAndLip =
-					(Config.MaxAllowedWaistPouchBulgeMm > 0.0f && Report.WaistPouchOutwardBulgeMm > Config.MaxAllowedWaistPouchBulgeMm) &&
-					(Config.MaxAllowedWaistPouchLipDeg <= 0.0f || Report.WaistPouchBottomLipDeg > Config.MaxAllowedWaistPouchLipDeg || Report.WaistPouchFoldTriCount >= 3);
-				if (bWaistPouchEnabled && (bBulgeAndLip || Report.WaistPouchFoldTriCount >= 5))
-				{
-					bFailedWaistPouchBuckle = true;
-				}
+			FClothPouchLimits Limits;
+			Limits.MaxBulgeMm = Config.MaxAllowedWaistPouchBulgeMm;
+			Limits.MaxLipDeg = Config.MaxAllowedWaistPouchLipDeg;
+			const FClothPouchReading* WorstBuckle = nullptr;
+			for (const FClothPouchReading& R : PouchReadings)
+			{
+				Report.WaistPouchOutwardBulgeMm = FMath::Max(Report.WaistPouchOutwardBulgeMm, R.BulgeMm);
+				Report.WaistPouchBottomLipDeg = FMath::Max(Report.WaistPouchBottomLipDeg, R.LipDeg);
+				Report.WaistPouchFoldTriCount = FMath::Max(Report.WaistPouchFoldTriCount, R.FoldTriCount);
+				if (Limits.IsBuckled(R) && (WorstBuckle == nullptr || R.BulgeMm > WorstBuckle->BulgeMm)) WorstBuckle = &R;
+			}
+			bFailedWaistPouchBuckle = (WorstBuckle != nullptr);
+			if (WorstBuckle)
+			{
+				FOpticsVertexOffender Off;
+				Off.IssueType = TEXT("CLOTH_BUCKLED");
+				Off.LocationCm = WorstBuckle->Location;
+				Off.BoneName = WorstBuckle->NearestBone;
+				Off.SeverityMm = WorstBuckle->BulgeMm;
+				Off.SecondaryMetricMm = WorstBuckle->LipDeg;
+				Off.Detail = FString::Printf(TEXT("Bulge=%.1fmm Lip=%.1fdeg FoldTris=%d"),
+					WorstBuckle->BulgeMm, WorstBuckle->LipDeg, WorstBuckle->FoldTriCount);
+				Report.TopOffenders.Add(MoveTemp(Off));
 			}
 		}
 
-		// 3. Inter-Thigh Inward Curtain Concavity & 4. Gore-Flute Convexity
+		// 3. Cloth pulled in between the thighs & 4. Gore-Flute Convexity
 		bool bFailedInterThighSuction = false;
 		if (!Report.bDetectedBifurcatedLowerGarment && GarmentMinElev <= MidThighElev - 4.0 && GarmentMaxElev >= MidThighElev + 6.0)
 		{
 			const double ThighSlabHalfCm = FMath::Clamp(BodySpanCm * 0.032, 2.4, 5.5);
-			const double LatL = FVector::DotProduct(ThighLeftCenter - WorldOrigin, LeftAxis);
-			const double LatR = FVector::DotProduct(ThighRightCenter - WorldOrigin, LeftAxis);
-			const double MidCanyonCenterLat = 0.5 * (LatL + LatR);
-			const double MidCanyonHalfLat = FMath::Max(ThighHalfSepCm * 0.48, 3.2);
-			constexpr double ColWidthCm = 1.6;
-			const double MinColLat = FMath::Min(LatR, LatL) - 3.2;
-			const double MaxColLat = FMath::Max(LatR, LatL) + 3.2;
-			const int32 NumLatCols = FMath::Max(5, FMath::CeilToInt((MaxColLat - MinColLat) / ColWidthCm));
+			float WorstConcavityMm = 0.0f;
+			FVector WorstConcavityPos = FVector::ZeroVector;
+			bool bMeasuredAnyCurtain = false;
 
-			TArray<TArray<float>> FrontColFwds, RearColFwds;
-			FrontColFwds.SetNum(NumLatCols);
-			RearColFwds.SetNum(NumLatCols);
+			// Compares cloth between the thighs with a straight line across the cloth over each thigh, at one height.
+			auto MeasureBetweenThighs = [&](const FVector& ThighL, const FVector& ThighR, bool bDrawThisSlice)
+			{
+				const double SliceElev = 0.5 * FVector::DotProduct(ThighL + ThighR - 2.0 * WorldOrigin, UpAxis);
+				if (GarmentMinElev > SliceElev - 4.0 || GarmentMaxElev < SliceElev + 6.0) return;
+				const double LatL = FVector::DotProduct(ThighL - WorldOrigin, LeftAxis);
+				const double LatR = FVector::DotProduct(ThighR - WorldOrigin, LeftAxis);
+				const double HalfSepCm = FMath::Max(0.5 * FMath::Abs(LatL - LatR), 5.5);
+				const double MidLat = 0.5 * (LatL + LatR);
+				const double InteriorHalfLat = FMath::Max(HalfSepCm * 0.48, 3.2);
+				const double CrestHalfWindow = FMath::Max(2.2, HalfSepCm * 0.26);
+				constexpr double ColWidthCm = 1.6;
+				const double MinColLat = FMath::Min(LatR, LatL) - 3.2;
+				const double MaxColLat = FMath::Max(LatR, LatL) + 3.2;
+				const int32 NumLatCols = FMath::Max(5, FMath::CeilToInt((MaxColLat - MinColLat) / ColWidthCm));
+				TArray<TArray<float>> ColFwds[2]; // 0 = front, 1 = back, stored as distance outward
+				ColFwds[0].SetNum(NumLatCols);
+				ColFwds[1].SetNum(NumLatCols);
+				for (int32 gv = 0; gv < GarmentGpu->WorldPositions.Num(); ++gv)
+				{
+					if (!IsValidVert(*GarmentGpu, gv)) continue;
+					const FVector Rel = GarmentGpu->WorldPositions[gv] - WorldOrigin;
+					if (FMath::Abs(FVector::DotProduct(Rel, UpAxis) - SliceElev) > ThighSlabHalfCm) continue;
+					const double Lat = FVector::DotProduct(Rel, LeftAxis);
+					if (Lat < MinColLat || Lat > MaxColLat) continue;
+					const double Fwd = FVector::DotProduct(Rel, FwdAxis);
+					const int32 Side = (Fwd >= 0.0) ? 0 : 1;
+					const double Outward = (Side == 0) ? 1.0 : -1.0;
+					if (GarmentGpu->WorldNormals.IsValidIndex(gv) && FVector::DotProduct(GarmentGpu->WorldNormals[gv], FwdAxis) * Outward < 0.18) continue;
+					const int32 CIdx = FMath::Clamp(FMath::FloorToInt((Lat - MinColLat) / ColWidthCm), 0, NumLatCols - 1);
+					ColFwds[Side][CIdx].Add(static_cast<float>(Fwd * Outward));
+				}
+
+				// With one leg ahead of the other, cloth runs diagonally between them and a dip is normal, so it counts for less.
+				const double SplitCm = FMath::Abs(FVector::DotProduct(ThighL - ThighR, FwdAxis));
+				const float Weights[2] = {
+					FMath::Lerp(1.0f, 0.28f, static_cast<float>(FMath::SmoothStep(8.0, 22.0, SplitCm))),
+					Report.bDetectedOpenVerticalFront ? 0.0f : static_cast<float>(1.0 - FMath::SmoothStep(6.0, 14.0, SplitCm)) };
+				for (int32 Side = 0; Side < 2; ++Side)
+				{
+					if (Weights[Side] <= 0.02f) continue;
+					TArray<float> CrestL, CrestR;
+					TArray<TPair<double, float>> Interior;
+					for (int32 c = 0; c < NumLatCols; ++c)
+					{
+						if (ColFwds[Side][c].Num() < 1) continue;
+						const double ColLat = MinColLat + (static_cast<double>(c) + 0.5) * ColWidthCm;
+						const float Outer = DrapeAndLayeringInternal::EvaluateSortedPercentile(ColFwds[Side][c], 0.75f);
+						if (FMath::Abs(ColLat - LatL) <= CrestHalfWindow) CrestL.Add(Outer);
+						if (FMath::Abs(ColLat - LatR) <= CrestHalfWindow) CrestR.Add(Outer);
+						if (FMath::Abs(ColLat - MidLat) <= InteriorHalfLat) Interior.Emplace(ColLat, Outer);
+					}
+					if (CrestL.Num() < 1 || CrestR.Num() < 1 || Interior.Num() < 1) continue;
+					const float ChordL = DrapeAndLayeringInternal::EvaluateSortedPercentile(CrestL, 0.55f);
+					const float ChordR = DrapeAndLayeringInternal::EvaluateSortedPercentile(CrestR, 0.55f);
+					if (bDrawThisSlice && Side == 0)
+					{
+						Viz.ThighChordLeftLat = LatL;
+						Viz.ThighChordLeftFwd = ChordL;
+						Viz.ThighChordRightLat = LatR;
+						Viz.ThighChordRightFwd = ChordR;
+					}
+					for (const TPair<double, float>& Col : Interior)
+					{
+						const double LatSpan = LatL - LatR;
+						const float Alpha = (FMath::Abs(LatSpan) > 1.0e-3) ? static_cast<float>(FMath::Clamp((Col.Key - LatR) / LatSpan, 0.0, 1.0)) : 0.5f;
+						const float DipMm = (FMath::Lerp(ChordR, ChordL, Alpha) - Col.Value) * 10.0f * Weights[Side];
+						if (DipMm > WorstConcavityMm)
+						{
+							WorstConcavityMm = DipMm;
+							WorstConcavityPos = WorldOrigin + UpAxis * SliceElev + LeftAxis * Col.Key +
+								FwdAxis * static_cast<double>(Side == 0 ? Col.Value : -Col.Value);
+						}
+					}
+					bMeasuredAnyCurtain = true;
+				}
+			};
+			MeasureBetweenThighs(ThighLeftCenter, ThighRightCenter, true);
+			if (bHasThighBones)
+			{
+				for (const double Frac : { 0.30, 0.62 })
+				{
+					MeasureBetweenThighs(FMath::Lerp(HipL, KneeL, Frac), FMath::Lerp(HipR, KneeR, Frac), false);
+				}
+			}
+
+			if (bMeasuredAnyCurtain)
+			{
+				Report.InterThighInwardConcavityMm = WorstConcavityMm;
+				bFailedInterThighSuction = Config.MaxAllowedInterThighConcavityMm > 0.0f &&
+					Report.InterThighInwardConcavityMm > Config.MaxAllowedInterThighConcavityMm;
+				if (bFailedInterThighSuction)
+				{
+					FOpticsVertexOffender Off;
+					Off.IssueType = TEXT("CLOTH_PULLED_BETWEEN_LEGS");
+					Off.LocationCm = WorstConcavityPos;
+					Off.SeverityMm = WorstConcavityMm;
+					Off.Detail = FString::Printf(TEXT("Dip=%.1fmm Limit=%.1fmm"), WorstConcavityMm, Config.MaxAllowedInterThighConcavityMm);
+					Report.TopOffenders.Add(MoveTemp(Off));
+				}
+			}
 
 			constexpr int32 NumAzBins = 36;
 			TArray<float> AzBinMaxRad;
@@ -2523,109 +2339,15 @@ namespace ADO_NS
 			FVector2D SliceCentroid(0.0, 0.0);
 			int32 SliceCount = 0;
 			TArray<FVector2D> AllPlanarSlicePts;
-
 			for (int32 gv = 0; gv < GarmentGpu->WorldPositions.Num(); ++gv)
 			{
 				if (!IsValidVert(*GarmentGpu, gv)) continue;
 				const FVector Rel = GarmentGpu->WorldPositions[gv] - WorldOrigin;
-				const double Elev = FVector::DotProduct(Rel, UpAxis);
-				if (FMath::Abs(Elev - MidThighElev) > ThighSlabHalfCm) continue;
-
-				const double Lat = FVector::DotProduct(Rel, LeftAxis);
-				const double Fwd = FVector::DotProduct(Rel, FwdAxis);
-				const double NormFwd = GarmentGpu->WorldNormals.IsValidIndex(gv)
-					? FVector::DotProduct(GarmentGpu->WorldNormals[gv], FwdAxis)
-					: (Fwd >= 0.0 ? 1.0 : -1.0);
-
-				AllPlanarSlicePts.Add(FVector2D(Lat, Fwd));
-				SliceCentroid += FVector2D(Lat, Fwd);
+				if (FMath::Abs(FVector::DotProduct(Rel, UpAxis) - MidThighElev) > ThighSlabHalfCm) continue;
+				const FVector2D P2(FVector::DotProduct(Rel, LeftAxis), FVector::DotProduct(Rel, FwdAxis));
+				AllPlanarSlicePts.Add(P2);
+				SliceCentroid += P2;
 				++SliceCount;
-
-				if (Lat >= MinColLat && Lat <= MaxColLat)
-				{
-					const int32 CIdx = FMath::Clamp(FMath::FloorToInt((Lat - MinColLat) / ColWidthCm), 0, NumLatCols - 1);
-					if (Fwd >= 0.0 && NormFwd >= 0.18) FrontColFwds[CIdx].Add(static_cast<float>(Fwd));
-					else if (Fwd < 0.0 && NormFwd <= -0.18) RearColFwds[CIdx].Add(static_cast<float>(Fwd));
-				}
-			}
-
-			bool bMeasuredAnyCurtain = false;
-			float WorstConcavityMm = 0.0f;
-			const double SagittalThighSplitCm = FMath::Abs(FVector::DotProduct(ThighLeftCenter - ThighRightCenter, FwdAxis));
-			const float FrontCoplanarWeight = FMath::Lerp(1.0f, 0.28f, static_cast<float>(FMath::SmoothStep(8.0, 22.0, SagittalThighSplitCm)));
-			const double ThighCrestHalfWindow = FMath::Max(2.2, ThighHalfSepCm * 0.26);
-
-			{
-				TArray<float> LeftColEnv, RightColEnv;
-				struct FColSample { double Lat; double Fwd; };
-				TArray<FColSample> InteriorCols;
-				for (int32 c = 0; c < NumLatCols; ++c)
-				{
-					if (FrontColFwds[c].Num() < 1) continue;
-					const double ColLat = MinColLat + (static_cast<double>(c) + 0.5) * ColWidthCm;
-					const float ColOuterFwd = DrapeAndLayeringInternal::EvaluateSortedPercentile(FrontColFwds[c], 0.75f);
-					if (FMath::Abs(ColLat - LatL) <= ThighCrestHalfWindow) LeftColEnv.Add(ColOuterFwd);
-					if (FMath::Abs(ColLat - LatR) <= ThighCrestHalfWindow) RightColEnv.Add(ColOuterFwd);
-					if (FMath::Abs(ColLat - MidCanyonCenterLat) <= MidCanyonHalfLat) InteriorCols.Add({ ColLat, static_cast<double>(ColOuterFwd) });
-				}
-				if (LeftColEnv.Num() >= 1 && RightColEnv.Num() >= 1 && InteriorCols.Num() >= 1)
-				{
-					const double CrestFwdL = DrapeAndLayeringInternal::EvaluateSortedPercentile(LeftColEnv, 0.55f);
-					const double CrestFwdR = DrapeAndLayeringInternal::EvaluateSortedPercentile(RightColEnv, 0.55f);
-					Viz.ThighChordLeftLat = LatL;
-					Viz.ThighChordLeftFwd = CrestFwdL;
-					Viz.ThighChordRightLat = LatR;
-					Viz.ThighChordRightFwd = CrestFwdR;
-
-					for (const FColSample& CS : InteriorCols)
-					{
-						const double LatSpan = LatL - LatR;
-						const double Alpha = (FMath::Abs(LatSpan) > 1.0e-3) ? FMath::Clamp((CS.Lat - LatR) / LatSpan, 0.0, 1.0) : 0.5;
-						const double ChordFwd = FMath::Lerp(CrestFwdR, CrestFwdL, Alpha);
-						WorstConcavityMm = FMath::Max(WorstConcavityMm, static_cast<float>((ChordFwd - CS.Fwd) * 10.0) * FrontCoplanarWeight);
-					}
-					bMeasuredAnyCurtain = true;
-				}
-			}
-
-			const float RearCoplanarWeight = static_cast<float>(1.0 - FMath::SmoothStep(6.0, 14.0, SagittalThighSplitCm));
-			if (!Report.bDetectedOpenVerticalFront && RearCoplanarWeight > 0.02f)
-			{
-				TArray<float> RearLeftEnv, RearRightEnv;
-				struct FColSample { double Lat; double Fwd; };
-				TArray<FColSample> RearInteriorCols;
-				for (int32 c = 0; c < NumLatCols; ++c)
-				{
-					if (RearColFwds[c].Num() < 1) continue;
-					const double ColLat = MinColLat + (static_cast<double>(c) + 0.5) * ColWidthCm;
-					const float ColOuterFwd = DrapeAndLayeringInternal::EvaluateSortedPercentile(RearColFwds[c], 0.25f);
-					if (FMath::Abs(ColLat - LatL) <= ThighCrestHalfWindow) RearLeftEnv.Add(ColOuterFwd);
-					if (FMath::Abs(ColLat - LatR) <= ThighCrestHalfWindow) RearRightEnv.Add(ColOuterFwd);
-					if (FMath::Abs(ColLat - MidCanyonCenterLat) <= MidCanyonHalfLat) RearInteriorCols.Add({ ColLat, static_cast<double>(ColOuterFwd) });
-				}
-				if (RearLeftEnv.Num() >= 1 && RearRightEnv.Num() >= 1 && RearInteriorCols.Num() >= 1)
-				{
-					const double RearCrestL = DrapeAndLayeringInternal::EvaluateSortedPercentile(RearLeftEnv, 0.45f);
-					const double RearCrestR = DrapeAndLayeringInternal::EvaluateSortedPercentile(RearRightEnv, 0.45f);
-					for (const FColSample& CS : RearInteriorCols)
-					{
-						const double LatSpan = LatL - LatR;
-						const double Alpha = (FMath::Abs(LatSpan) > 1.0e-3) ? FMath::Clamp((CS.Lat - LatR) / LatSpan, 0.0, 1.0) : 0.5;
-						const double RearChord = FMath::Lerp(RearCrestR, RearCrestL, Alpha);
-						WorstConcavityMm = FMath::Max(WorstConcavityMm, static_cast<float>((CS.Fwd - RearChord) * 10.0) * RearCoplanarWeight);
-					}
-					bMeasuredAnyCurtain = true;
-				}
-			}
-
-			if (bMeasuredAnyCurtain)
-			{
-				Report.InterThighInwardConcavityMm = WorstConcavityMm;
-				if (Config.MaxAllowedInterThighConcavityMm > 0.0f &&
-					Report.InterThighInwardConcavityMm > Config.MaxAllowedInterThighConcavityMm)
-				{
-					bFailedInterThighSuction = true;
-				}
 			}
 
 			if (SliceCount >= 16)
@@ -3039,7 +2761,7 @@ namespace ADO_NS
 			FSurfaceTriangleGrid GarmentGrid;
 			GarmentGrid.Build(*GarmentGpu, WorldOrigin);
 
-			auto AuditBodyGeomPoke = [&](const FActualGpuMeshReadbackData* BGeom, const USkinnedMeshComponent* BoneSource)
+			auto AuditBodyGeomPoke = [&](const FActualGpuMeshReadbackData* BGeom)
 			{
 				if (!BGeom) return;
 				for (int32 bv = 0; bv < BGeom->WorldPositions.Num(); ++bv)
@@ -3056,23 +2778,17 @@ namespace ADO_NS
 					if (GarmentGrid.IsSkinThroughCloth(BP, BN, DepthMm))
 					{
 						++Report.BodyPokeThroughVertexCount;
-						if (Report.TopOffenders.Num() < 24)
-						{
-							FOpticsVertexOffender Off;
-							Off.VertexIndex = bv;
-							Off.IssueType = TEXT("BODY_POKE");
-							Off.RegionName = (Elev > BustElev + 6.0) ? TEXT("ShoulderOrUpperChest") : ((Elev < BustElev - 12.0) ? TEXT("LowerBody") : TEXT("Bust"));
-							Off.LocationCm = BP;
-							Off.BoneName = FindNearestBoneName(BoneSource, BP);
-							Off.SeverityMm = DepthMm;
-							Off.Detail = FString::Printf(TEXT("BodyV=%d Depth=%.1fmm Elev=%.1fcm World=(%.1f,%.1f,%.1f) Norm=(%.2f,%.2f,%.2f)"), bv, DepthMm, Elev, BP.X, BP.Y, BP.Z, BN.X, BN.Y, BN.Z);
-							Report.TopOffenders.Add(MoveTemp(Off));
-						}
+						FOpticsVertexOffender Off;
+						Off.VertexIndex = bv;
+						Off.IssueType = TEXT("CLOTH_INSIDE_BODY");
+						Off.LocationCm = BP;
+						Off.SeverityMm = DepthMm;
+						PushBoundedOpticsOffender(Report.TopOffenders, MoveTemp(Off), 24);
 					}
 				}
 			};
-			AuditBodyGeomPoke(BodyGpu, BodySkinned);
-			AuditBodyGeomPoke(FaceGpu, CompanionFaceComp);
+			AuditBodyGeomPoke(BodyGpu);
+			AuditBodyGeomPoke(FaceGpu);
 			if (Report.BodyPokeThroughVertexCount > 0)
 			{
 				bFailedBodyPoke = true;
@@ -3106,19 +2822,41 @@ namespace ADO_NS
 		if (bFailedBodyPoke) Report.FailureCodes.Add(TEXT("GARMENT_BODY_POKE_THROUGH"));
 		if (bFailedCinchPoke) Report.FailureCodes.Add(TEXT("CINCH_INNER_POKE_THROUGH"));
 		if (bFailedCinchFloating) Report.FailureCodes.Add(TEXT("CINCH_FLOATING_BAND"));
-		if (bFailedInterThighSuction) Report.FailureCodes.Add(TEXT("SKIRT_INTER_THIGH_SUCTION"));
+		if (bFailedInterThighSuction) Report.FailureCodes.Add(TEXT("CLOTH_PULLED_BETWEEN_LEGS"));
 		if (bFailedWovenSternumCleft) Report.FailureCodes.Add(TEXT("WOVEN_BUST_VACUUM_CLEFT"));
 		if (bFailedSternumOutwardBow) Report.FailureCodes.Add(TEXT("STERNUM_BRIDGE_OUTWARD_BOW"));
 		if (bFailedUnderbustShrinkWrap) Report.FailureCodes.Add(TEXT("UNBELTED_IMF_SHRINK_WRAP"));
-		if (bFailedWaistPouchBuckle) Report.FailureCodes.Add(TEXT("WAIST_POUCH_BUCKLE_OVERHANG"));
+		if (bFailedWaistPouchBuckle) Report.FailureCodes.Add(TEXT("CLOTH_BUCKLED_OR_FOLDED"));
 		if (bFailedSubApexFlatWedge) Report.FailureCodes.Add(TEXT("SUB_APEX_FLAT_WEDGE_OVEREXTENSION"));
 		if (bFailedStaticDrapePoint) Report.FailureCodes.Add(TEXT("STATIC_DRAPE_POINT_PINNED_TO_SPINE"));
 		if (bFailedBodiceLateralGlue) Report.FailureCodes.Add(TEXT("BODICE_LATERAL_SWAY_GLUE"));
-		if (bFailedDeadFrozenSwayPocket) Report.FailureCodes.Add(TEXT("BODICE_DEAD_FROZEN_SWAY_POCKET"));
+		if (bFailedDeadFrozenSwayPocket) Report.FailureCodes.Add(TEXT("CLOTH_NOT_MOVING_FREELY"));
+
+		if (bFailedDeadFrozenSwayPocket)
+		{
+			FOpticsVertexOffender Off;
+			Off.IssueType = TEXT("CLOTH_NOT_MOVING");
+			Off.LocationCm = BustSwayPos;
+			Off.BoneName = BustSwayBone;
+			Off.SeverityMm = Config.MinExpectedLocalBustSwayReliefMm - Report.LocalBustMoundReliefExcursionMm;
+			Off.Detail = FString::Printf(TEXT("cloth moved only %.1fmm while the body under it swayed %.1fmm (expected at least %.1fmm)"),
+				Report.LocalBustMoundReliefExcursionMm, Report.BreastLateralSwayExcursionMm, Config.MinExpectedLocalBustSwayReliefMm);
+			PushBoundedOpticsOffender(Report.TopOffenders, MoveTemp(Off), 64);
+		}
 
 		Report.FailureCode = (Report.FailureCodes.Num() > 0) ? Report.FailureCodes[0] : TEXT("NONE");
 		Report.bPassed = (Report.FailureCodes.Num() == 0);
-		if (Report.TopOffenders.Num() > 8) Report.TopOffenders.SetNum(8);
+		FinalizeTopOpticsOffenders(Report.TopOffenders, 8);
+		for (FOpticsVertexOffender& Off : Report.TopOffenders)
+		{
+			if (Off.BoneName.IsEmpty()) Off.BoneName = FindNearestBoneName(BodySkinned, Off.LocationCm);
+			if (Off.RegionName.IsEmpty()) Off.RegionName = Off.BoneName;
+			if (Off.Detail.IsEmpty())
+			{
+				Off.Detail = FString::Printf(TEXT("BodyV=%d Depth=%.1fmm Bone=%s World=(%.1f,%.1f,%.1f)"),
+					Off.VertexIndex, Off.SeverityMm, *Off.BoneName, Off.LocationCm.X, Off.LocationCm.Y, Off.LocationCm.Z);
+			}
+		}
 
 		{
 			TSharedRef<FJsonObject> JRoot = MakeShared<FJsonObject>();
