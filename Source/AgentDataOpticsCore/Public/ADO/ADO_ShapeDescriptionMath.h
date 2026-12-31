@@ -989,9 +989,10 @@ namespace ShapeDescription
 			for (const FTurn& X : Found)
 			{
 				if (X.Deg <= G.SharpBendDeg) break;
-				double Along = -1; const FBend& K = X.Bend; const double g = 0.5 * std::atan2(2 * K.Part[1], K.Part[0] - K.Part[2]); const FVec3 Across = K.U * std::cos(g) + K.V * std::sin(g), Line = K.V * std::cos(g) - K.U * std::sin(g);
-				for (const FTurn& Y : Found) { const FVec3 e = Y.P - X.P; const double d = Length(e); if (d > 0.5 && d < 1.0 && std::fabs(Dot(e, Line)) > 0.7 * d) Along = std::max(Along, std::min(180.0, std::max(0.0, Y.Bend.Across(Across) - Y.Was))); }
-				const double Holds = Along < 0 ? X.Deg : std::min(X.Deg, Along); // no other place that near: the mesh is too coarse to ask
+				bool bNear = false; double Along = -1; const FBend& K = X.Bend; const double g = 0.5 * std::atan2(2 * K.Part[1], K.Part[0] - K.Part[2]); const FVec3 Across = K.U * std::cos(g) + K.V * std::sin(g), Line = K.V * std::cos(g) - K.U * std::sin(g);
+				for (const FTurn& Y : Found) { const FVec3 e = Y.P - X.P; const double d = Length(e); if (d <= 0.5 || d >= 1.0) continue; bNear = true; if (std::fabs(Dot(e, Line)) > 0.7 * d) Along = std::max(Along, std::min(180.0, std::max(0.0, Y.Bend.Across(Across) - Y.Was))); }
+				if (bNear && Along < 0) continue; // measured beside the bend, but not along it: nothing says it goes on
+				const double Holds = bNear ? std::min(X.Deg, Along) : X.Deg; // no other place that near: the mesh is too coarse to ask
 				if (Holds <= G.SharpBendDeg || !InView(X.P, Unit(N[X.A] + N[X.B]))) continue;
 				G.SharpBendDeg = Holds; G.SharpBendOutCm = Dot(X.P - C, Out); G.SharpBendUpCm = Dot(X.P - C, Up);
 			}

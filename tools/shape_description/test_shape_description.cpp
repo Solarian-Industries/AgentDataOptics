@@ -50,6 +50,8 @@ int main(int Argc, char**)
 		// where the morph stops at a high step, its rim is a sharp edge as well. And two short creases side by side: each is too short to be a line, and the other does not make it one
 		{"stops at a high step", [](double U, double Z) { const double R = std::hypot(U, Z); return R < 8 ? 1 + Dome(U, Z, 8.5, 8.5, 1.2) : 0; }, {"SHAPE_EDGE_OUTLINE", "SHAPE_SHARP_BEND"}, {}, 0.25},
 		{"two short creases", [](double U, double Z) { const auto Nick = [&](double z) { return .32 * std::max(0., 1 - std::fabs(Z - z) / .4) * Detail::Smooth01((.3 - std::fabs(U - 4)) / .3); }; return Dome(U, Z, 9.5, 9.5, 4) + Nick(0) + Nick(.8); }, {}, {"SHAPE_SHARP_BEND"}, 0.2},
+		// one sharp point near the edge of what moves, with moved skin on its inner side only: nothing along its line says it goes on
+		{"one sharp point by the edge", [](double U, double Z) { return Dome(U, Z, 9.5, 9.5, 4) + .7 * std::max(0., 1 - std::fabs(U - 8) / .4) * Detail::Smooth01((.35 - std::fabs(Z)) / .3); }, {}, {"SHAPE_SHARP_BEND"}, 0.2},
 		// the lower edge rises to both ends, or turns down toward the midline
 		{"fold runs out at both ends", [Shelf](double V, double Z) { return Shelf(V, Z, -7 + .03 * V * V); }, {}, Joins},
 		{"fold drops at its inner end", [Shelf](double V, double Z) { return Shelf(V, Z, -7 + (V > 0 ? .03 : -.03) * V * V); }, {"SHAPE_FOLD_WRAP"}, {}},
