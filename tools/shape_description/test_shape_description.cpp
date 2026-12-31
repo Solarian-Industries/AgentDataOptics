@@ -155,10 +155,10 @@ int main(int Argc, char**)
 	// A full form that hangs over its fold. Its outline below the marker is laid out by how much it bends: evenly down the front, then a tight
 	// turn that carries the skin under, then straight back up to the fold. With a second level, the front goes nearly straight and bends again
 	struct FHang { std::vector<double> Down, Out; double Hang = 0, LevelDown = 0; }; // against the length along the skin, from the marker to the fold
-	const auto Hanging = [](bool bLevel)
+	const auto Hanging = [](bool bLevel, double End)
 	{
 		FHang O; const double Step = .01; double Face = 0, D = 0, H = 0, Low = 0;
-		for (double s = 0; s < 16; s += Step)
+		for (double s = 0; s < End; s += Step)
 		{
 			O.Down.push_back(D); O.Out.push_back(H); if (s < 8.75) O.LevelDown = D; Low = std::max(Low, D);
 			Face += Step * (s < 11 ? !bLevel || s < 6 || s > 9.5 ? 5 : s < 7.5 ? 1 : s > 8 ? 9 : 5 : s < 13.8 ? 30 : 0); D += Step * std::cos(Face / Degrees(1)); H -= Step * std::sin(Face / Degrees(1));
@@ -167,9 +167,9 @@ int main(int Argc, char**)
 		O.Hang = Low - D; return O;
 	};
 	// Last, a tall form with that outline on its outer side: it bulges sideways past its base, and nothing hangs
-	for (int Kind : {0, 1, 2})
+	for (int Kind : {0, 1, 2, 3, 4})
 	{
-		const bool bLevel = Kind == 1, bOutward = Kind == 2; const FHang F = Hanging(bLevel); const double Rim = F.Down.back(), Deep = F.Out[0]; FInput In; FTier Full{"Full", {}}; const double S = .25; const int NU = 200, NZ = 160;
+		const bool bLevel = Kind == 1 || Kind == 4, bOutward = Kind == 2, bFar = Kind > 2; const FHang F = Hanging(bLevel, bFar ? 18.5 : 16); const double Rim = F.Down.back(), Deep = F.Out[0]; FInput In; FTier Full{"Full", {}}; const double S = .25; const int NU = 200, NZ = 160;
 		for (int z = 0; z <= NZ; ++z) for (int u = 0; u <= NU; ++u)
 		{
 			const double U = (u - NU / 2) * S, Z = (z - NZ / 2) * S, V = std::fabs(U) - 10, R = std::hypot(V, Z), Q = R / Rim; double Far = R, H = 0; const double Tall = bOutward && std::fabs(V) < Rim ? Detail::Smooth01((19 - std::fabs(Z)) / 4) : 0;
@@ -195,7 +195,7 @@ int main(int Argc, char**)
 			if (bVerbose) { std::printf("     hangs %.2f (built %.2f), second level %.2f at %.1f (planted %.1f)\n", G.HangCm, F.Hang, G.TerraceShare, G.TerraceUpCm, -F.LevelDown); for (const FSection& O : G.Sections) if (O.bLevel) std::printf("     level %+.1f: second corner %.1f at %+.1f\n", O.AtCm, O.SecondCorner, O.SecondCornerAtCm); }
 		}
 		if (bVerbose && R.bValid) { for (const auto& X : R.Tiers[0].Sentences) std::printf("     %s\n", X.c_str()); for (const FNote& X : R.Notes) std::printf("     [%s %s] %s\n", X.Code.c_str(), X.Side.c_str(), X.Text.c_str()); }
-		Check(bOutward ? "bulging outward past its base is not hanging" : bLevel ? "a second level on the front of a hanging form" : "a form that hangs over its fold", Ok);
+		Check(bFar ? bLevel ? "a second level on the front of a form that hangs far" : "a form that hangs far over its fold" : bOutward ? "bulging outward past its base is not hanging" : bLevel ? "a second level on the front of a hanging form" : "a form that hangs over its fold", Ok);
 	}
 	return Bad ? 1 : 0;
 }

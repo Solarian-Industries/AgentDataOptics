@@ -812,7 +812,7 @@ namespace ShapeDescription
 					double Low = R.K[i], Rises = 0; for (int j = i; j <= To; ++j) { if (R.K[j] > R.K[i]) { Rises = std::max(Rises, R.K[j] - Low); break; } Low = std::min(Low, R.K[j]); Rises = std::max(Rises, R.K[j] - Low); }
 					const double Clear = std::min(R.K[i] - Low, Rises); if (Clear > Best) { Best = Clear; At = i; }
 				}
-				if (Best < 0.7 || (At - Fd) * R.Step < 1.0 || At - Fd > Top - At) continue; // in the half nearer the fold
+				if (Best < 0.7 || (At - Fd) * R.Step < 1.0 || At - From > Top - At) continue; // in the half nearer the lower end of the skin searched: the fold, or the turn that hides it
 				Up.push_back(Dot(C, Plane) * Plane.Z + R.Y[At] * Rise.Z - C.Z); Away.push_back((At - Fd) * R.Step);
 			}
 			G.TerraceShare = static_cast<double>(Up.size()) / Cuts; if (Up.empty()) return;
