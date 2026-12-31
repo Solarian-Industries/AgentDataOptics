@@ -4476,6 +4476,7 @@ FADOShapeDescriptionReport UAgentDataOpticsSubsystem::DescribeMorphShape(
 		Dst.FrontHalfOffsetOutCm = S.FrontHalfOffsetOutCm;
 		Dst.FrontHalfOffsetUpCm = S.FrontHalfOffsetUpCm;
 		Dst.LowerFoldDeg = S.LowerFoldDeg;
+		Dst.HangCm = S.HangCm;
 		Dst.EdgeSlopeDeg = S.EdgeSlopeDeg;
 		Dst.InnerLedgeShare = S.InnerLedgeShare;
 		Dst.Sentences = S.Sentences;
