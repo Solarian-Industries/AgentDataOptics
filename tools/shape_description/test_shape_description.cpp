@@ -17,8 +17,13 @@ static double Dome(double U, double Z, double A, double B, double D) { const dou
 int main(int Argc, char**)
 {
 	const bool bVerbose = Argc > 1; int Bad = 0;
-	const std::set<std::string> All = {"SHAPE_EDGE_OUTLINE", "SHAPE_INNER_LEDGE", "SHAPE_MARKER_OFF_TOP", "SHAPE_MASS_OFF_MARKER", "SHAPE_SECOND_CORNER", "SHAPE_RIDGE", "SHAPE_HOLLOW", "SHAPE_LOCAL_BUMP", "SHAPE_STRAIGHT_EDGE", "SHAPE_SECOND_LEVEL", "SHAPE_TALL"};
+	const std::set<std::string> All = {"SHAPE_EDGE_OUTLINE", "SHAPE_INNER_LEDGE", "SHAPE_MARKER_OFF_TOP", "SHAPE_MASS_OFF_MARKER", "SHAPE_SECOND_CORNER", "SHAPE_RIDGE", "SHAPE_HOLLOW", "SHAPE_LOCAL_BUMP", "SHAPE_STRAIGHT_EDGE", "SHAPE_SECOND_LEVEL", "SHAPE_TALL", "SHAPE_SHARP_BEND", "SHAPE_BRIDGE", "SHAPE_FOLD_WRAP"};
+	const std::set<std::string> Joins = {"SHAPE_SHARP_BEND", "SHAPE_BRIDGE", "SHAPE_FOLD_WRAP"};
 	const auto Clean = [](double D) { return [D](double U, double Z) { return Dome(U, Z, 9.5, 9.5, D); }; };
+	// a form that rises steeply from a lower edge at height Edge(V), V = distance outward from the marker
+	const auto Shelf = [](double V, double Z, double Edge) { const double Up = Z - Edge; return Up > 0 ? 5 * (1 - std::exp(-Up / 1.5)) * Detail::Smooth01((9 - Z) / 9) * Detail::Smooth01((9.5 - std::fabs(V)) / 5) : 0; };
+	// a strip of skin across the midline at the height of the folds
+	const auto Strip = [](double U, double Z, double High) { return High * std::exp(-Sq((U + 10) / 1.2)) * Detail::Smooth01((3.5 - std::fabs(Z + 7)) / 1.5); };
 	std::vector<FCase> Cases = {
 		{"clean small", Clean(1.2), {}, All}, {"clean medium", Clean(4), {}, All}, {"clean large", Clean(6), {}, All},
 		{"stops at a step", [](double U, double Z) { const double R = std::hypot(U, Z); return R < 8 ? .35 + Dome(U, Z, 8.5, 8.5, 1.2) : 0; }, {"SHAPE_EDGE_OUTLINE"}, {}},
@@ -37,6 +42,14 @@ int main(int Argc, char**)
 		{"second level underneath", [](double U, double Z) { return Dome(U, Z, 8.5, 8.5, 7.5) + (Z < 0 ? .2 * std::exp(-Sq((std::hypot(U, Z) - 5) / .8)) : 0); }, {"SHAPE_SECOND_LEVEL"}, {}},
 		{"sides that meet in a groove", [](double U, double Z) { return Dome(U, Z, 14, 9.5, 6); }, {}, {"SHAPE_LOCAL_BUMP"}},
 		{"a wide groove, finer mesh", [](double U, double Z) { return Dome(U, Z, 14, 9.5, 6) * (1 - .7 * std::exp(-Sq(U + 10) / .8)); }, {}, {"SHAPE_LOCAL_BUMP"}, 0.25},
+		// a crease that runs around the front, and the same step up made softly
+		{"a sharp crease", [](double U, double Z) { return 5 * std::max(0., 1 - std::max(0., std::hypot(U, Z) - 5) / 3) * (1 - Sq(std::hypot(U, Z) / 16)); }, {"SHAPE_SHARP_BEND"}, {}, 0.25},
+		{"the same turn, rounded", [](double U, double Z) { return 5 * Detail::Smooth01((8.6 - std::hypot(U, Z)) / 4) * (1 - Sq(std::hypot(U, Z) / 16)); }, {}, Joins, 0.25},
+		{"a strip joins the pair", [Strip](double U, double Z) { return Dome(U, Z, 8.5, 8.5, 7.5) + Strip(U, Z, .5); }, {"SHAPE_BRIDGE"}, {"SHAPE_FOLD_WRAP"}},
+		{"skin barely raised between", [Strip](double U, double Z) { return Dome(U, Z, 8.5, 8.5, 7.5) + Strip(U, Z, .1); }, {}, Joins},
+		// the lower edge rises to both ends, or turns down toward the midline
+		{"fold runs out at both ends", [Shelf](double V, double Z) { return Shelf(V, Z, -7 + .03 * V * V); }, {}, Joins},
+		{"fold drops at its inner end", [Shelf](double V, double Z) { return Shelf(V, Z, -7 + (V > 0 ? .03 : -.03) * V * V); }, {"SHAPE_FOLD_WRAP"}, {}},
 	};
 	for (const FCase& C : Cases)
 	{
@@ -59,7 +72,7 @@ int main(int Argc, char**)
 		if (R.bValid) { const double Vm = R.Tiers[1].Regions[0].VolumeMl; Ok &= std::fabs(Vm - V) < 0.03 * V + 1; std::printf("%s  %-22s volume %.0f (true %.0f)", Ok ? "ok  " : "FAIL", C.Name, Vm, V); } else std::printf("FAIL %s %s", C.Name, R.Error.c_str());
 		for (const auto& G : Got) std::printf(" %s", G.c_str());
 		std::printf("\n"); Bad += !Ok;
-		if (bVerbose && R.bValid) { for (const FRegion& G : R.Tiers[1].Regions) std::printf("     second level %.2f, %.1f up, %.1f to fold\n", G.TerraceShare, G.TerraceUpCm, G.TerraceFoldCm); for (const FRegion& G : R.Tiers[1].Regions) std::printf("     edge %.1f cm, straight %.2f, turn %.0f, corner %.1f %.1f\n", G.SeenEdgeCm, G.SeenStraight, G.SeenTurnDeg, G.SeenCornerOutCm, G.SeenCornerUpCm); for (const auto& X : R.Tiers[1].Sentences) std::printf("     %s\n", X.c_str()); for (const auto& N : R.Notes) std::printf("     [%s %s %s] %s\n", N.Code.c_str(), N.Tier.c_str(), N.Side.c_str(), N.Text.c_str()); for (const auto& X : R.Growth) std::printf("     %s\n", X.c_str()); }
+		if (bVerbose && R.bValid) { for (const FRegion& G : R.Tiers[1].Regions) std::printf("     second level %.2f, %.1f up, %.1f to fold\n", G.TerraceShare, G.TerraceUpCm, G.TerraceFoldCm); for (const FRegion& G : R.Tiers[1].Regions) std::printf("     edge %.1f cm, straight %.2f, turn %.0f, corner %.1f %.1f\n", G.SeenEdgeCm, G.SeenStraight, G.SeenTurnDeg, G.SeenCornerOutCm, G.SeenCornerUpCm); for (const FRegion& G : R.Tiers[1].Regions) std::printf("     sharp %.0f at %.1f %.1f, bridge %.2f, fold ends %.2f (drops %.2f) and %.2f\n", G.SharpBendDeg, G.SharpBendOutCm, G.SharpBendUpCm, G.BridgeCm, G.FoldInnerCm, G.FoldInnerDropCm, G.FoldOuterCm); for (const auto& X : R.Tiers[1].Sentences) std::printf("     %s\n", X.c_str()); for (const auto& N : R.Notes) std::printf("     [%s %s %s] %s\n", N.Code.c_str(), N.Tier.c_str(), N.Side.c_str(), N.Text.c_str()); for (const auto& X : R.Growth) std::printf("     %s\n", X.c_str()); }
 	}
 	// Edge cases on a flat panel: which way it faces, sinking instead of growing, and a morph of a few points
 	const auto Panel = [&](bool bUp, double Depth, double Radius, bool bNormals)
@@ -155,13 +168,13 @@ int main(int Argc, char**)
 	// A full form that hangs over its fold. Its outline below the marker is laid out by how much it bends: evenly down the front, then a tight
 	// turn that carries the skin under, then straight back up to the fold. With a second level, the front goes nearly straight and bends again
 	struct FHang { std::vector<double> Down, Out; double Hang = 0, LevelDown = 0; }; // against the length along the skin, from the marker to the fold
-	const auto Hanging = [](bool bLevel, double End)
+	const auto Hanging = [](bool bLevel, double End, double Tight = 30)
 	{
 		FHang O; const double Step = .01; double Face = 0, D = 0, H = 0, Low = 0;
 		for (double s = 0; s < End; s += Step)
 		{
 			O.Down.push_back(D); O.Out.push_back(H); if (s < 8.75) O.LevelDown = D; Low = std::max(Low, D);
-			Face += Step * (s < 11 ? !bLevel || s < 6 || s > 9.5 ? 5 : s < 7.5 ? 1 : s > 8 ? 9 : 5 : s < 13.8 ? 30 : 0); D += Step * std::cos(Face / Degrees(1)); H -= Step * std::sin(Face / Degrees(1));
+			Face += Step * (s < 11 ? !bLevel || s < 6 || s > 9.5 ? 5 : s < 7.5 ? 1 : s > 8 ? 9 : 5 : s < 11 + 84 / Tight ? Tight : 0); D += Step * std::cos(Face / Degrees(1)); H -= Step * std::sin(Face / Degrees(1));
 		}
 		for (double& X : O.Out) X -= H; // it ends on the wall
 		O.Hang = Low - D; return O;
@@ -196,6 +209,33 @@ int main(int Argc, char**)
 		}
 		if (bVerbose && R.bValid) { for (const auto& X : R.Tiers[0].Sentences) std::printf("     %s\n", X.c_str()); for (const FNote& X : R.Notes) std::printf("     [%s %s] %s\n", X.Code.c_str(), X.Side.c_str(), X.Text.c_str()); }
 		Check(bFar ? bLevel ? "a second level on the front of a form that hangs far" : "a form that hangs far over its fold" : bOutward ? "bulging outward past its base is not hanging" : bLevel ? "a second level on the front of a hanging form" : "a form that hangs over its fold", Ok);
+	}
+	// The same outline in upright columns that shrink to both sides, the overhang sooner than the depth, so the fold behind the form is known everywhere: it rises to both ends. Then
+	// the skin turns under almost in an edge, and last the fold turns down toward the midline, where the front reaches over it
+	for (int Kind : {0, 1, 2})
+	{
+		const bool bEdge = Kind == 1, bWrap = Kind == 2; const FHang F = Hanging(false, 16, bEdge ? 120 : 30); const double Rim = F.Down.back(), Deep = F.Out[0]; FInput In; FTier Full{"Full", {}}; const double S = .25; const int NU = 200, NZ = 160;
+		for (int z = 0; z <= NZ; ++z) for (int u = 0; u <= NU; ++u)
+		{
+			const double U = (u - NU / 2) * S, Z = (z - NZ / 2) * S, V = std::fabs(U) - 10, Size = Detail::Smooth01((9.5 - std::fabs(V)) / 7), Low = Rim + (bWrap && V < 0 ? .03 : -.03) * V * V; double Zn = Z, H = 0;
+			if (Size > 0 && Z > -Low && Z < Rim)
+			{
+				if (Z >= 0) H = Size * Deep * std::pow(1 - Sq(Z / Rim), 1.3);
+				else { const double q = -Z / Low; const size_t k = static_cast<size_t>(q * (F.Down.size() - 1)); H = Size * F.Out[k]; Zn = -Low * q - Size * Size * (F.Down[k] - q * Rim); }
+			}
+			const FVec3 P = Wall(U, Z), N = Unit(FVec3(P.X, P.Y, 0)), M = Wall(U, Zn) + N * H;
+			In.Reference.push_back(P); In.Normals.push_back(N); Full.P.push_back(M); if (std::fabs(V) < 1e-9 && Z == 0) In.Markers.push_back(static_cast<int>(In.Reference.size()) - 1);
+			if (u < NU && z < NZ) { const int a = z * (NU + 1) + u, b = a + 1, c = a + NU + 1, d = c + 1; if (u < NU / 2) { In.Tris.push_back({a, b, c}); In.Tris.push_back({b, d, c}); } else { In.Tris.push_back({a, b, d}); In.Tris.push_back({a, d, c}); } }
+		}
+		In.Tiers = {Full}; const FResult R = DescribeShape(In); std::set<std::string> Got; for (const FNote& X : R.Notes) Got.insert(X.Code);
+		bool Ok = R.bValid && R.Tiers[0].Regions.size() == 2; for (const auto& J : Joins) Ok &= (Got.count(J) > 0) == (bEdge ? J == "SHAPE_SHARP_BEND" : bWrap && J == "SHAPE_FOLD_WRAP");
+		if (R.bValid) for (const FRegion& G : R.Tiers[0].Regions)
+		{
+			Ok &= G.bHasFoldEnds && G.bHasBridge && std::fabs(G.ChannelDeepCm - F.Hang) < .3 && G.ChannelGapMm > 0 && std::fabs(G.FoldMidCm + Rim) < .5;
+			if (bVerbose) std::printf("     sharp %.0f at %.1f %.1f, bridge %.2f, fold at %.2f (built %.2f), ends %.2f (drops %.2f) and %.2f, opening %.2f deep (built %.2f), %.1f mm wide\n", G.SharpBendDeg, G.SharpBendOutCm, G.SharpBendUpCm, G.BridgeCm, G.FoldMidCm, -Rim, G.FoldInnerCm, G.FoldInnerDropCm, G.FoldOuterCm, G.ChannelDeepCm, F.Hang, G.ChannelGapMm);
+		}
+		if (bVerbose) for (const FNote& X : R.Notes) std::printf("     [%s %s] %s\n", X.Code.c_str(), X.Side.c_str(), X.Text.c_str());
+		Check(bEdge ? "a hanging form that turns under in a sharp edge" : bWrap ? "a hanging form that wraps around the inner end of its fold" : "a hanging form with a clean fold", Ok);
 	}
 	return Bad ? 1 : 0;
 }

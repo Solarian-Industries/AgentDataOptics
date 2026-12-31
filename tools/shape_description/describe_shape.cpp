@@ -29,7 +29,7 @@ int main(int Argc, char** Argv)
 	const bool bNotes = Argc > 2 && !std::strcmp(Argv[2], "--notes"), bNumbers = Argc > 2 && !std::strcmp(Argv[2], "--numbers");
 	if (bNumbers)
 	{
-		std::printf("tier,side,move,sink,volume,outer_share,upper_share,depth,inner,outer,upper,lower,facing_out,marker_out,top_out,top_up,mass_out,mass_up,far_out,far_up,fold_deg,fold_down,edge_slope,edge_step,ledge_deg,ledge_share,second_corner,second_at,ridge_max,ridge_mean,ridge_at,hollow,worst_departure,hang,raised_high,raised_wide,raised_across,sharp_bend,sharp_out,sharp_up,bridge,fold_mid,fold_inner,fold_outer,channel_depth,channel_gap\n");
+		std::printf("tier,side,move,sink,volume,outer_share,upper_share,depth,inner,outer,upper,lower,facing_out,marker_out,top_out,top_up,mass_out,mass_up,far_out,far_up,fold_deg,fold_down,edge_slope,edge_step,ledge_deg,ledge_share,second_corner,second_at,ridge_max,ridge_mean,ridge_at,hollow,worst_departure,hang,raised_high,raised_wide,raised_across,sharp_bend,sharp_out,sharp_up,bridge,fold_mid,fold_inner,fold_inner_drop,fold_outer,channel_depth,channel_gap\n");
 		for (const FTierResult& T : R.Tiers) for (const FRegion& G : T.Regions)
 		{
 			double Sc = 0, ScAt = 0, Rm = 0, Rn = 0, Ra = 0, Ho = 0, De = 0;
@@ -39,7 +39,7 @@ int main(int Argc, char** Argv)
 			for (double V : {G.MoveCm, G.SinkCm, G.VolumeMl, G.OuterShare, G.UpperShare, G.DepthCm, G.InnerCm, G.OuterCm, G.UpperCm, G.LowerCm, G.FacingOutDeg, G.MarkerOutDeg, G.TopOutCm, G.TopUpCm, G.MassOutCm, G.MassUpCm, G.FarOutCm, G.FarUpCm, G.FoldDeg, G.FoldDownCm, G.EdgeSlopeDeg, G.EdgeStepMm, G.LedgeDeg, G.LedgeShare, Sc, ScAt, Rm, Rn, Ra, Ho, De, G.HangCm, G.RaisedHighCm, G.RaisedWideCm, G.RaisedAcrossCm, G.SharpBendDeg, G.SharpBendOutCm, G.SharpBendUpCm}) std::printf(",%.2f", V);
 			// left empty where there is no pair or no fold to measure
 			if (G.bHasBridge) std::printf(",%.2f", G.BridgeCm); else std::printf(",");
-			if (G.bHasFoldEnds) std::printf(",%.2f,%.2f,%.2f,%.2f,%.1f", G.FoldMidCm, G.FoldInnerCm, G.FoldOuterCm, G.ChannelDeepCm, G.ChannelGapMm); else std::printf(",,,,,");
+			if (G.bHasFoldEnds) std::printf(",%.2f,%.2f,%.2f,%.2f,%.2f,%.1f", G.FoldMidCm, G.FoldInnerCm, G.FoldInnerDropCm, G.FoldOuterCm, G.ChannelDeepCm, G.ChannelGapMm); else std::printf(",,,,,,");
 			std::printf("\n");
 		}
 		return 0;

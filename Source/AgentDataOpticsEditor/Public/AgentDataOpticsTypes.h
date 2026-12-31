@@ -5067,6 +5067,39 @@ struct AGENTDATAOPTICSEDITOR_API FADOShapeRegionSample
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Morphology")
 	float RaisedWidthCm = 0.0f;
 
+	/** Sharpest outward turn over 1 cm that the morph adds to skin in view. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Morphology")
+	float SharpBendDeg = 0.0f;
+
+	/** True when a fold was found below the form. Without one the next five are 0 and mean nothing. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Morphology")
+	bool bHasFold = false;
+
+	/** Height of the fold at its inner and outer end against its middle; below 0 it drops toward that end. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Morphology")
+	float FoldInnerEndCm = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Morphology")
+	float FoldOuterEndCm = 0.0f;
+
+	/** How far the fold falls to its inner end from the highest place on the way there. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Morphology")
+	float FoldInnerDropCm = 0.0f;
+
+	/** The opening behind a hanging part: how high it reaches above the lowest skin, and its usual width halfway up. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Morphology")
+	float ChannelDepthCm = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Morphology")
+	float ChannelGapMm = 0.0f;
+
+	/** True for a pair with folds: then BridgeCm is how far the skin between the two stands off the reference, level with the folds. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Morphology")
+	bool bHasBridge = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Morphology")
+	float BridgeCm = 0.0f;
+
 	/** How far the skin tilts where the morph stops, away from the lower side. */
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Morphology")
 	float EdgeSlopeDeg = 0.0f;
