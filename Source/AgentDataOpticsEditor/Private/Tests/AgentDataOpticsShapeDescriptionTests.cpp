@@ -200,6 +200,7 @@ bool FAgentDataOpticsShapeDescriptionTest::RunTest(const FString& Parameters)
 	{
 		const FADOShapeRegionSample& Region = Crease.Regions[0];
 		TestTrue(FString::Printf(TEXT("The crease turns %.0f deg, more than the limit"), Region.SharpBendDeg), Region.SharpBendDeg > 55.0f && Crease.SummaryJson.Contains(TEXT("sharp_bend_deg")));
+		TestTrue(FString::Printf(TEXT("Its foot turns inward %.0f deg, and no face is turned over"), Region.CreaseDeg), Region.CreaseDeg > 40.0f && Region.FoldedFaces == 0 && Crease.SummaryJson.Contains(TEXT("crease_deg")) && Crease.SummaryJson.Contains(TEXT("folded_faces")));
 		TestTrue(TEXT("One form has no skin between a pair to report"), !Region.bHasBridge && !Crease.SummaryJson.Contains(TEXT("bridge_cm")));
 		TestEqual(TEXT("Fold numbers are in the JSON only when there is a fold"), Crease.SummaryJson.Contains(TEXT("fold_inner_end_cm")), Region.bHasFold);
 	}

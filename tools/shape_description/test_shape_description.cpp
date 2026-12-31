@@ -17,7 +17,7 @@ static double Dome(double U, double Z, double A, double B, double D) { const dou
 int main(int Argc, char**)
 {
 	const bool bVerbose = Argc > 1; int Bad = 0;
-	const std::set<std::string> All = {"SHAPE_EDGE_OUTLINE", "SHAPE_INNER_LEDGE", "SHAPE_MARKER_OFF_TOP", "SHAPE_MASS_OFF_MARKER", "SHAPE_SECOND_CORNER", "SHAPE_RIDGE", "SHAPE_HOLLOW", "SHAPE_LOCAL_BUMP", "SHAPE_STRAIGHT_EDGE", "SHAPE_SECOND_LEVEL", "SHAPE_TALL", "SHAPE_SHARP_BEND", "SHAPE_BRIDGE", "SHAPE_FOLD_WRAP"};
+	const std::set<std::string> All = {"SHAPE_EDGE_OUTLINE", "SHAPE_INNER_LEDGE", "SHAPE_MARKER_OFF_TOP", "SHAPE_MASS_OFF_MARKER", "SHAPE_SECOND_CORNER", "SHAPE_RIDGE", "SHAPE_HOLLOW", "SHAPE_LOCAL_BUMP", "SHAPE_STRAIGHT_EDGE", "SHAPE_SECOND_LEVEL", "SHAPE_TALL", "SHAPE_SHARP_BEND", "SHAPE_BRIDGE", "SHAPE_FOLD_WRAP", "SHAPE_SHARP_CREASE", "SHAPE_FOLDED_SKIN"};
 	const std::set<std::string> Joins = {"SHAPE_SHARP_BEND", "SHAPE_BRIDGE", "SHAPE_FOLD_WRAP"};
 	const auto Clean = [](double D) { return [D](double U, double Z) { return Dome(U, Z, 9.5, 9.5, D); }; };
 	// a form that rises steeply from a lower edge at height Edge(V), V = distance outward from the marker
@@ -52,6 +52,9 @@ int main(int Argc, char**)
 		{"two short creases", [](double U, double Z) { const auto Nick = [&](double z) { return .32 * std::max(0., 1 - std::fabs(Z - z) / .4) * Detail::Smooth01((.3 - std::fabs(U - 4)) / .3); }; return Dome(U, Z, 9.5, 9.5, 4) + Nick(0) + Nick(.8); }, {}, {"SHAPE_SHARP_BEND"}, 0.2},
 		// one sharp point near the edge of what moves, with moved skin on its inner side only: nothing along its line says it goes on
 		{"one sharp point by the edge", [](double U, double Z) { return Dome(U, Z, 9.5, 9.5, 4) + .7 * std::max(0., 1 - std::fabs(U - 8) / .4) * Detail::Smooth01((.35 - std::fabs(Z)) / .3); }, {}, {"SHAPE_SHARP_BEND"}, 0.2},
+		// a wall that meets the still skin above it at a hard angle, and the same made softly
+		{"a hard crease above", [](double U, double Z) { return Dome(U, Z, 9.5, 9.5, 4) + 2.5 * std::max(0., 1 - std::fabs(Z - 6) / 1.5) * Detail::Smooth01((5 - std::fabs(U)) / 2); }, {"SHAPE_SHARP_CREASE"}, {"SHAPE_FOLDED_SKIN"}, 0.25},
+		{"a soft crease above", [](double U, double Z) { return Dome(U, Z, 9.5, 9.5, 4) + 1.5 * Detail::Smooth01(1 - std::fabs(Z - 6) / 3) * Detail::Smooth01((5 - std::fabs(U)) / 2); }, {}, {"SHAPE_SHARP_CREASE", "SHAPE_FOLDED_SKIN"}, 0.25},
 		// the lower edge rises to both ends, or turns down toward the midline
 		{"fold runs out at both ends", [Shelf](double V, double Z) { return Shelf(V, Z, -7 + .03 * V * V); }, {}, Joins},
 		{"fold drops at its inner end", [Shelf](double V, double Z) { return Shelf(V, Z, -7 + (V > 0 ? .03 : -.03) * V * V); }, {"SHAPE_FOLD_WRAP"}, {}},
@@ -228,11 +231,29 @@ int main(int Argc, char**)
 		if (Ok) { const FRegion& G = R.Tiers[0].Regions[0]; Ok = G.SharpBendDeg > 55 && std::fabs(std::hypot(G.SharpBendOutCm, G.SharpBendUpCm) - 5) < .4; if (bVerbose) std::printf("     sharp %.0f at %.1f %.1f\n", G.SharpBendDeg, G.SharpBendOutCm, G.SharpBendUpCm); }
 		Check("a crease on a form that faces upward", Ok);
 	}
+	// One point of a clean form pushed past its neighbours, so a face or two turn over: far too small for the outlines and fits
+	for (bool bPinch : {false, true})
+	{
+		FInput In; FTier Full{"Full", {}}; const double S = .5; const int M = 60; int At = -1;
+		for (int z = 0; z <= M; ++z) for (int u = 0; u <= M; ++u)
+		{
+			const double U = 15 + (u - M / 2) * S, Z = (z - M / 2) * S; In.Reference.push_back({U, 0, Z}); In.Normals.push_back({0, 1, 0}); Full.P.push_back({U, Dome(U - 15, Z, 9.5, 9.5, 4), Z});
+			if (u == M / 2 && z == M / 2) In.Markers.push_back(static_cast<int>(In.Reference.size()) - 1);
+			if (u == M / 2 + 6 && z == M / 2 + 8) At = static_cast<int>(In.Reference.size()) - 1;
+			if (u < M && z < M) { const int a = z * (M + 1) + u, b = a + 1, c = a + M + 1, d = c + 1; In.Tris.push_back({a, b, d}); In.Tris.push_back({a, d, c}); }
+		}
+		if (bPinch) Full.P[At] = Full.P[At] + FVec3(.6, 0, 0);
+		In.Tiers = {Full}; const FResult R = DescribeShape(In); bool Is = false; for (const FNote& X : R.Notes) Is |= X.Code == "SHAPE_FOLDED_SKIN";
+		bool Ok = R.bValid && R.Tiers[0].Regions.size() == 1 && Is == bPinch; if (Ok && bPinch) { const FRegion& G = R.Tiers[0].Regions[0]; Ok = G.FoldedFaces > 0 && std::fabs(G.FoldedOutCm - 3.3) < .5 && std::fabs(G.FoldedUpCm - 4) < .5; }
+		Check(bPinch ? "a face pushed over its neighbours" : "the same form without it", Ok);
+	}
 	// The same outline in upright columns that shrink to both sides, the overhang sooner than the depth, so the fold behind the form is known everywhere: it rises to both ends. Then
 	// the skin turns under almost in an edge, and last the fold turns down toward the midline, where the front reaches over it
 	// (and a pair so wide that the two nearly meet: a groove between them, no strip)
 	for (int Kind : {0, 1, 2, 3})
 	{
+		for (bool bRear : {false, true}) // the same pair on the back of the wall reads the same
+		{
 		const bool bEdge = Kind == 1, bWrap = Kind == 2, bClose = Kind == 3; const FHang F = Hanging(false, 16, bEdge ? 120 : 30); const size_t Lowest = static_cast<size_t>(std::max_element(F.Down.begin(), F.Down.end()) - F.Down.begin()); double Opening = 0; for (size_t k = Lowest; k < F.Down.size(); ++k) if (F.Down[k] > F.Down.back() + .5 * F.Hang) Opening = 10 * F.Out[k]; // from the wall to the back of the hanging part, halfway up
 		const double Rim = F.Down.back(), Deep = F.Out[0]; FInput In; FTier Full{"Full", {}}; const double S = .25; const int NU = 200, NZ = 160;
 		for (int z = 0; z <= NZ; ++z) for (int u = 0; u <= NU; ++u)
@@ -240,22 +261,24 @@ int main(int Argc, char**)
 			const double U = (u - NU / 2) * S, Z = (z - NZ / 2) * S, V = std::fabs(U) - 10, Size = Detail::Smooth01(bClose ? (9.9 - std::fabs(V)) / .9 : (9.5 - std::fabs(V)) / 7), Low = Rim + (bClose ? 0 : bWrap && V < 0 ? .03 : -.03) * V * V; double Zn = Z, H = 0;
 			if (Size > 0 && Z > -Low && Z < Rim)
 			{
-				if (Z >= 0) H = Size * Deep * std::pow(1 - Sq(Z / Rim), 1.3);
+				if (Z >= 0) H = Size * Deep * Sq(1 - Sq(Z / Rim)); // it runs out softly at the top
 				else { const double q = -Z / Low; const size_t k = static_cast<size_t>(q * (F.Down.size() - 1)); H = Size * F.Out[k]; Zn = -Low * q - Size * Size * (F.Down[k] - q * Rim); }
 			}
 			const FVec3 P = Wall(U, Z), N = Unit(FVec3(P.X, P.Y, 0)), M = Wall(U, Zn) + N * H;
 			In.Reference.push_back(P); In.Normals.push_back(N); Full.P.push_back(M); if (std::fabs(V) < 1e-9 && Z == 0) In.Markers.push_back(static_cast<int>(In.Reference.size()) - 1);
 			if (u < NU && z < NZ) { const int a = z * (NU + 1) + u, b = a + 1, c = a + NU + 1, d = c + 1; if (u < NU / 2) { In.Tris.push_back({a, b, c}); In.Tris.push_back({b, d, c}); } else { In.Tris.push_back({a, b, d}); In.Tris.push_back({a, d, c}); } }
 		}
+		if (bRear) { for (auto* X : {&In.Reference, &In.Normals, &Full.P}) for (FVec3& p : *X) p.Y = -p.Y; for (FTri& X : In.Tris) std::swap(X[1], X[2]); }
 		In.Tiers = {Full}; const FResult R = DescribeShape(In); std::set<std::string> Got; for (const FNote& X : R.Notes) Got.insert(X.Code);
-		bool Ok = R.bValid && R.Tiers[0].Regions.size() == 2; for (const auto& J : Joins) if (!bClose || J == "SHAPE_BRIDGE") Ok &= (Got.count(J) > 0) == (bEdge ? J == "SHAPE_SHARP_BEND" : bWrap && J == "SHAPE_FOLD_WRAP");
+		bool Ok = R.bValid && R.Tiers[0].Regions.size() == 2; Ok &= bClose || (Got.count("SHAPE_SECOND_LEVEL") + Got.count("SHAPE_SHARP_CREASE") + Got.count("SHAPE_FOLDED_SKIN")) == 0; for (const auto& J : Joins) if (!bClose || J == "SHAPE_BRIDGE") Ok &= (Got.count(J) > 0) == (bEdge ? J == "SHAPE_SHARP_BEND" : bWrap && J == "SHAPE_FOLD_WRAP");
 		if (R.bValid) for (const FRegion& G : R.Tiers[0].Regions)
 		{
 			Ok &= G.bHasFoldEnds && G.bHasBridge && std::fabs(G.ChannelDeepCm - F.Hang) < .3 && std::fabs(G.ChannelGapMm - Opening) < 2 && std::fabs(G.FoldMidCm + Rim) < .5;
 			if (bVerbose) std::printf("     sharp %.0f at %.1f %.1f, bridge %.2f, fold at %.2f (built %.2f), ends %.2f (drops %.2f) and %.2f, opening %.2f deep (built %.2f), %.1f mm wide (built %.1f)\n", G.SharpBendDeg, G.SharpBendOutCm, G.SharpBendUpCm, G.BridgeCm, G.FoldMidCm, -Rim, G.FoldInnerCm, G.FoldInnerDropCm, G.FoldOuterCm, G.ChannelDeepCm, F.Hang, G.ChannelGapMm, Opening);
 		}
 		if (bVerbose) for (const FNote& X : R.Notes) std::printf("     [%s %s] %s\n", X.Code.c_str(), X.Side.c_str(), X.Text.c_str());
-		Check(bEdge ? "a hanging form that turns under in a sharp edge" : bWrap ? "a hanging form that wraps around the inner end of its fold" : bClose ? "two hanging forms that nearly meet are not joined" : "a hanging form with a clean fold", Ok);
+		Check((std::string(bEdge ? "a hanging form that turns under in a sharp edge" : bWrap ? "a hanging form that wraps around the inner end of its fold" : bClose ? "two hanging forms that nearly meet are not joined" : "a hanging form with a clean fold") + (bRear ? ", facing backward" : "")).c_str(), Ok);
+		}
 	}
 	return Bad ? 1 : 0;
 }
