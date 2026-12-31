@@ -2262,7 +2262,8 @@ namespace ADO_NS
 		// From just above the hips to just below the bust.
 		Out.BottomUpCm = SpanCm * 0.03;
 		Out.TopUpCm = SpanCm * 0.40;
-		Out.MaxAbsLeftCm = SpanCm * 0.23;
+		// Narrow enough to leave out the creases an arm presses into the sides.
+		Out.MaxAbsLeftCm = SpanCm * 0.19;
 		return true;
 	}
 
@@ -2282,6 +2283,13 @@ namespace ADO_NS
 			{
 				const FIntrinsicCharacterFrame Frame = DeriveIntrinsicCharacterFrame(BodyComp, /*bAllowRefPoseFallback=*/true);
 				MakeFrontWaistBand(LM.PelvisLoc, LM.bHasNeck ? LM.NeckLoc : LM.SpineTopLoc, Frame.LeftAxis, Frame.FwdAxis, Band);
+				// The lap would hide a pouch, so say nothing was measured instead of reading 0.
+				if (LM.bHasThighs &&
+					(FVector::DotProduct(LM.KneeLLoc - LM.ThighLLoc, Band.Up) > 0.0 ||
+					 FVector::DotProduct(LM.KneeRLoc - LM.ThighRLoc, Band.Up) > 0.0))
+				{
+					return FClothPouchReading();
+				}
 			}
 		}
 		// A hand or sleeve in front of the body is not the waist.

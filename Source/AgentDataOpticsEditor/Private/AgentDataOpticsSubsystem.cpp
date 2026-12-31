@@ -565,6 +565,7 @@ namespace
 		Out.UpperBustSlopeShelfDeg = In.UpperBustSlopeShelfDeg;
 		Out.UnderbustFoldedFlapCount = In.UnderbustFoldedFlapCount;
 		Out.WaistFoldedFlapCount = In.WaistFoldedFlapCount;
+		Out.bWaistPouchMeasured = In.bWaistPouchMeasured;
 		Out.WaistPouchBulgeMm = In.WaistPouchBulgeMm;
 		Out.WaistPouchLipDeg = In.WaistPouchLipDeg;
 		Out.HipTrochanterGapP90Mm = In.HipTrochanterGapP90Mm;
@@ -4220,6 +4221,7 @@ FADODrapeAndLayeringReport UAgentDataOpticsSubsystem::RunDrapeAndLayeringDataOpt
 	Out.BodiceLateralDragRatio = In.BodiceLateralDragRatio;
 	Out.LocalBustMoundReliefExcursionMm = In.LocalBustMoundReliefExcursionMm;
 	Out.LocalBustMoundReliefRatio = In.LocalBustMoundReliefRatio;
+	Out.bWaistPouchMeasured = In.bWaistPouchMeasured;
 	Out.WaistPouchOutwardBulgeMm = In.WaistPouchOutwardBulgeMm;
 	Out.WaistPouchBottomLipDeg = In.WaistPouchBottomLipDeg;
 	Out.WaistPouchFoldTriCount = In.WaistPouchFoldTriCount;

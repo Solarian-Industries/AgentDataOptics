@@ -141,6 +141,12 @@ namespace ADO_NS
 		int32 UpperArmRBoneIndex = INDEX_NONE;
 		FVector UpperArmLLoc = FVector::ZeroVector;
 		FVector UpperArmRLoc = FVector::ZeroVector;
+		/** Hip and knee joints. */
+		bool bHasThighs = false;
+		FVector ThighLLoc = FVector::ZeroVector;
+		FVector ThighRLoc = FVector::ZeroVector;
+		FVector KneeLLoc = FVector::ZeroVector;
+		FVector KneeRLoc = FVector::ZeroVector;
 		bool bHasEyes = false;
 		FVector EyeLLoc = FVector::ZeroVector;
 		FVector EyeRLoc = FVector::ZeroVector;

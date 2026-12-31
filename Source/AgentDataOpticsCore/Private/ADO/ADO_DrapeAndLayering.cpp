@@ -2213,8 +2213,10 @@ namespace ADO_NS
 			Limits.MaxBulgeMm = Config.MaxAllowedWaistPouchBulgeMm;
 			Limits.MaxLipDeg = Config.MaxAllowedWaistPouchLipDeg;
 			const FClothPouchReading* WorstBuckle = nullptr;
+			Report.bWaistPouchMeasured = true;
 			for (const FClothPouchReading& R : PouchReadings)
 			{
+				Report.bWaistPouchMeasured &= R.bMeasured;
 				Report.WaistPouchOutwardBulgeMm = FMath::Max(Report.WaistPouchOutwardBulgeMm, R.BulgeMm);
 				Report.WaistPouchBottomLipDeg = FMath::Max(Report.WaistPouchBottomLipDeg, R.LipDeg);
 				Report.WaistPouchFoldTriCount = FMath::Max(Report.WaistPouchFoldTriCount, R.FoldTriCount);
@@ -2881,6 +2883,7 @@ namespace ADO_NS
 			JRoot->SetNumberField(TEXT("sternum_bridge_span_ratio"), Report.SternumBridgeSpanRatio);
 			JRoot->SetNumberField(TEXT("sternum_bridge_outward_bow_mm"), Report.SternumBridgeOutwardBowMm);
 			JRoot->SetNumberField(TEXT("underbust_lip_departure_deg"), Report.UnderbustLipDepartureDeg);
+			JRoot->SetBoolField(TEXT("waist_pouch_measured"), Report.bWaistPouchMeasured);
 			JRoot->SetNumberField(TEXT("waist_pouch_outward_bulge_mm"), Report.WaistPouchOutwardBulgeMm);
 			JRoot->SetNumberField(TEXT("waist_pouch_bottom_lip_deg"), Report.WaistPouchBottomLipDeg);
 			JRoot->SetNumberField(TEXT("sub_apex_forward_overextension_mm"), Report.SubApexForwardOverextensionMm);

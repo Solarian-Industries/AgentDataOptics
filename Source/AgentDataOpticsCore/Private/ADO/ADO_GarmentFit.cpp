@@ -1703,6 +1703,7 @@ namespace ADO_NS
 				Pouch = MeasureFrontWaistPouch(
 					*GarmentGeom, Cast<USkinnedMeshComponent>(WeakGarment.Get()),
 					*BodyGeom, Cast<USkinnedMeshComponent>(WeakBody.Get()), Band);
+				Report.bWaistPouchMeasured = Pouch.bMeasured;
 				Report.WaistFoldedFlapCount = Pouch.FoldTriCount;
 				Report.WaistPouchBulgeMm = Pouch.BulgeMm;
 				Report.WaistPouchLipDeg = Pouch.LipDeg;

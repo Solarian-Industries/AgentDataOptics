@@ -38,7 +38,7 @@ guide_md  = ado.get_agent_quickstart_guide()    # concise copy-paste cheat-sheet
 | :--- | :--- |
 | `GARMENT_BODY_POKE_THROUGH` | Skin shows through the cloth. `CLOTH_SOLVER_INSIDE_BODY` is the raw simulation being inside the body, even if a clean-up hides it in the picture. |
 | `GARMENT_FLOATING_SUPPORT_ZONE` | Cloth hovers off something it should rest on (collar, shoulders, back, neckline, hips). |
-| `CLOTH_BUCKLED_OR_FOLDED` | Cloth is buckled into a pouch or folded back on itself. A smooth, loose bulge is not a fault. |
+| `CLOTH_BUCKLED_OR_FOLDED` | Cloth is buckled into a pouch or folded back on itself. A smooth, loose bulge is not a fault. The waist can't be checked with a hip bent past 90 degrees: garment fit and drape then set `bWaistPouchMeasured` to false, which is not a pass. |
 | `CLOTH_NOT_MOVING_FREELY` | Cloth stays put when gravity or the body under it should move it, usually pinned or driven too hard. |
 | `CLOTH_PULLED_BETWEEN_LEGS` | Skirt front or back is sucked in between the thighs. |
 

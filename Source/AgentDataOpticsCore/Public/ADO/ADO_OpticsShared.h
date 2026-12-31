@@ -672,7 +672,7 @@ namespace ADO_NS
 
 	struct FClothPouchReading
 	{
-		/** False when the band is under 8 cm tall, holds too little cloth, or the garment is open at the front. */
+		/** False when the band is under 8 cm tall, holds too little cloth, the garment is open at the front, or a hip is bent past 90 degrees. */
 		bool bMeasured = false;
 		bool bOpenFront = false;
 		/** How far cloth stands out past a straight line between the cloth above and below it, less the same bulge in the body. */
@@ -741,6 +741,7 @@ namespace ADO_NS
 	/**
 	 * MeasureClothPouch at the front of the waist, for world-space geometry: takes the band from the body's bones, and
 	 * ignores arms, hands and sleeves. FallbackBand is used only when the body has no pelvis and neck bones.
+	 * Not measured (bMeasured false) with a hip bent past 90 degrees: the lap then stands further out than the belly.
 	 */
 	ADO_API FClothPouchReading MeasureFrontWaistPouch(
 		const FActualGpuMeshReadbackData& Cloth,

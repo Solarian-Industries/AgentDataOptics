@@ -659,6 +659,22 @@ bool FAgentDataOpticsWave5ClothPieParityTest::RunTest(const FString& Parameters)
 				TestTrue(FString::Printf(TEXT("3a2 Drape and garment fit read the same pouch (%.1f and %.1f mm)"),
 					PouchDrapeRep.WaistPouchOutwardBulgeMm, PlainFitRep.WaistPouchBulgeMm),
 					FMath::IsNearlyEqual(PouchDrapeRep.WaistPouchOutwardBulgeMm, PlainFitRep.WaistPouchBulgeMm, 0.5f));
+				TestTrue(TEXT("3a2 Both say the waist was measured"), HandDrapeRep.bWaistPouchMeasured && HandFitRep.bWaistPouchMeasured);
+
+				// Hips bent past 90 degrees: the lap hides the waist, so the lenses must say so rather than report a clean 0.
+				TStrongObjectPtr<USkeleton> BentSkel = BuildWave5HumanoidSkeleton(TEXT("W5_BentHipSkel"));
+				{
+					FReferenceSkeletonModifier Mod(BentSkel.Get());
+					Mod.UpdateRefPoseTransform(CalfLIdx, FTransform(FVector(0.0, 40.0, 6.0)));
+					Mod.UpdateRefPoseTransform(CalfRIdx, FTransform(FVector(0.0, 40.0, 6.0)));
+				}
+				TStrongObjectPtr<USkeletalMesh> BentBodyMesh = BuildTubeMesh(
+					TEXT("W5_BentHipBody"), BentSkel.Get(), SkinMat.Get(), 28, 32, FemaleTorsoPos, TorsoWeights);
+				BodyComp->SetSkeletalMesh(BentBodyMesh.Get());
+				const FADODrapeAndLayeringReport BentDrapeRep = Sub->RunDrapeAndLayeringDataOptics(BodyComp, GarmentComp);
+				const FADOGarmentFitReport BentFitRep = Sub->RunGarmentFitDataOptics(BodyComp, GarmentComp);
+				TestTrue(TEXT("3a2 With the hips bent past 90 degrees both say the waist was not measured"),
+					!BentDrapeRep.bWaistPouchMeasured && !BentFitRep.bWaistPouchMeasured);
 				BodyComp->SetSkeletalMesh(HeadlessBodyMesh.Get());
 
 				// Bent forward to all fours, the band follows the spine: along it, facing the floor.
