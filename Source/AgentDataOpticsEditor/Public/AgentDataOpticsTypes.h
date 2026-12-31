@@ -5048,6 +5048,10 @@ struct AGENTDATAOPTICSEDITOR_API FADOShapeRegionSample
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Morphology")
 	float LowerFoldDeg = 0.0f;
 
+	/** How far the lowest point of the form lies below the fold it hides; 0 when it does not hang. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Morphology")
+	float HangCm = 0.0f;
+
 	/** How far the skin tilts where the morph stops, away from the lower side. */
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Morphology")
 	float EdgeSlopeDeg = 0.0f;

@@ -54,6 +54,8 @@ namespace ADO_NS
 		float FrontHalfOffsetOutCm = 0.0f;
 		float FrontHalfOffsetUpCm = 0.0f;
 		float LowerFoldDeg = 0.0f;
+		/** How far the lowest point of the form lies below the fold it hides; 0 when it does not hang. */
+		float HangCm = 0.0f;
 		float EdgeSlopeDeg = 0.0f;
 		float InnerLedgeShare = 0.0f;
 		TArray<FString> Sentences;

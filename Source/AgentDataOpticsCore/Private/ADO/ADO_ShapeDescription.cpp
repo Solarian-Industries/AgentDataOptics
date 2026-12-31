@@ -329,6 +329,7 @@ namespace ADO_NS
 				S.FrontHalfOffsetOutCm = static_cast<float>(G.MassOutCm);
 				S.FrontHalfOffsetUpCm = static_cast<float>(G.MassUpCm);
 				S.LowerFoldDeg = static_cast<float>(G.FoldDeg);
+				S.HangCm = static_cast<float>(G.HangCm);
 				S.EdgeSlopeDeg = static_cast<float>(G.EdgeSlopeDeg);
 				S.InnerLedgeShare = static_cast<float>(G.LedgeShare);
 				for (const size_t End = Next + G.SentenceCount; Next < End && Next < Tier.Sentences.size(); ++Next)
@@ -343,7 +344,7 @@ namespace ADO_NS
 					{TEXT("volume_ml"), S.VolumeMl}, {TEXT("depth_cm"), S.DepthCm}, {TEXT("inner_reach_cm"), S.InnerReachCm}, {TEXT("outer_reach_cm"), S.OuterReachCm},
 					{TEXT("upper_reach_cm"), S.UpperReachCm}, {TEXT("lower_reach_cm"), S.LowerReachCm}, {TEXT("outer_volume_share"), S.OuterVolumeShare}, {TEXT("upper_volume_share"), S.UpperVolumeShare},
 					{TEXT("facing_outward_deg"), S.FacingOutwardDeg}, {TEXT("top_offset_out_cm"), S.TopOffsetOutCm}, {TEXT("top_offset_up_cm"), S.TopOffsetUpCm},
-					{TEXT("front_half_offset_out_cm"), S.FrontHalfOffsetOutCm}, {TEXT("front_half_offset_up_cm"), S.FrontHalfOffsetUpCm}, {TEXT("lower_fold_deg"), S.LowerFoldDeg},
+					{TEXT("front_half_offset_out_cm"), S.FrontHalfOffsetOutCm}, {TEXT("front_half_offset_up_cm"), S.FrontHalfOffsetUpCm}, {TEXT("lower_fold_deg"), S.LowerFoldDeg}, {TEXT("hang_cm"), S.HangCm},
 					{TEXT("edge_slope_deg"), S.EdgeSlopeDeg}, {TEXT("inner_ledge_share"), S.InnerLedgeShare}};
 				for (const TPair<const TCHAR*, float>& Field : Fields) J->SetNumberField(Field.Key, Field.Value);
 				JsonRegions.Add(MakeShared<FJsonValueObject>(J));
