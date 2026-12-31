@@ -804,7 +804,7 @@ namespace ShapeDescription
 		 */
 		void Terrace(const FPositions& P, const FPositions& N, const FPositions& B0, const std::vector<double>& H, const FSide& S, const FVec3& C, const FVec3& Out, double Edge, FRegion& G) const
 		{
-			const FVec3 Fore(-Out.Y * S.Hand, Out.X * S.Hand, 0); std::vector<double> Up, Away; int Cuts = 0;
+			const FVec3 Fore(-Out.Y * S.Hand, Out.X * S.Hand, 0); std::vector<double> Up, Away, Flat, Second; int Cuts = 0; // Flat: the least bend between the two, and Second: the second bend itself, in each cut that has one
 			for (int a = -20; a <= 40; a += 5)
 			{
 				++Cuts; const double r = a / Degrees(1.0); const FVec3 Z(0, 0, 1), Rise = Z * std::cos(r) - Out * std::sin(r), Plane = Out * std::cos(r) + Z * std::sin(r);
@@ -838,16 +838,20 @@ namespace ShapeDescription
 				}
 				// the clearest second bend: up from the fold it must rise to a peak, drop again, and rise into the main curve. In between the skin must go
 				// nearly flat, against its usual bend or against the second bend: a form that hangs also rounds at the centre and again at its rim, but never flattens between
-				double Best = 0; int At = -1;
+				double Best = 0, Between = 0; int At = -1;
 				for (int i = From + 1; i < To; ++i)
 				{
-					if (R.K[i] < R.K[i - 1] || R.K[i] <= R.K[i + 1]) continue;
-					double Low = R.K[i], Rises = 0; for (int j = i; j <= To; ++j) { if (R.K[j] > R.K[i]) { Rises = std::max(Rises, R.K[j] - Low); break; } Low = std::min(Low, R.K[j]); Rises = std::max(Rises, R.K[j] - Low); }
-					const double Clear = std::min(R.K[i] - Low, Rises); if ((Low < 0.55 * Usual || Low < 0.4 * R.K[i]) && Clear > Best) { Best = Clear; At = i; }
+					if (R.K[i] <= 0 || R.K[i] < R.K[i - 1] || R.K[i] <= R.K[i + 1]) continue; // a bend outward
+					double Low = R.K[i], Rises = 0, Dip = Low; for (int j = i; j <= To; ++j) { if (Rises < 0.7) Dip = std::min(Dip, R.K[j]); if (R.K[j] > R.K[i]) { Rises = std::max(Rises, R.K[j] - Low); break; } Low = std::min(Low, R.K[j]); Rises = std::max(Rises, R.K[j] - Low); }
+					const double Clear = std::min(R.K[i] - Low, Rises); if ((Low < 0.55 * Usual || Low < 0.4 * R.K[i]) && Clear > Best) { Best = Clear; At = i; Between = Dip; } // Dip: up to where the main curve starts, not a dip beyond it
 				}
 				if (Best < 0.7 || (At - Fd) * R.Step < 1.0 || At - From > Top - At) continue; // in the half nearer the lower end of the skin searched: the fold, or the turn that hides it
-				Up.push_back(Dot(C, Plane) * Plane.Z + R.Y[At] * Rise.Z - C.Z); Away.push_back((At - Fd) * R.Step);
+				Up.push_back(Dot(C, Plane) * Plane.Z + R.Y[At] * Rise.Z - C.Z); Away.push_back((At - Fd) * R.Step); Flat.push_back(Between); Second.push_back(R.K[At]);
 			}
+			// where the skin between typically dips inward and then bends only weakly, the front runs through a hollow into the fold: the hollow is
+			// what shows, not a level. A strong bend after the dip is the edge of a raised shelf
+			std::sort(Flat.begin(), Flat.end()); std::sort(Second.begin(), Second.end());
+			if (!Flat.empty() && Flat[Flat.size() / 2] < -2 && Second[Second.size() / 2] < 8) return;
 			G.TerraceShare = static_cast<double>(Up.size()) / Cuts; if (Up.empty()) return;
 			std::sort(Up.begin(), Up.end()); std::sort(Away.begin(), Away.end()); G.TerraceUpCm = Up[Up.size() / 2]; G.TerraceFoldCm = Away[Away.size() / 2];
 		}
