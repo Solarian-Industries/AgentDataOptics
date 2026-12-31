@@ -842,8 +842,8 @@ namespace ShapeDescription
 				for (int i = From + 1; i < To; ++i)
 				{
 					if (R.K[i] <= 0 || R.K[i] < R.K[i - 1] || R.K[i] <= R.K[i + 1]) continue; // a bend outward
-					double Low = R.K[i], Rises = 0; for (int j = i; j <= To; ++j) { if (R.K[j] > R.K[i]) { Rises = std::max(Rises, R.K[j] - Low); break; } Low = std::min(Low, R.K[j]); Rises = std::max(Rises, R.K[j] - Low); }
-					const double Clear = std::min(R.K[i] - Low, Rises); if ((Low < 0.55 * Usual || Low < 0.4 * R.K[i]) && Clear > Best) { Best = Clear; At = i; Between = Low; }
+					double Low = R.K[i], Rises = 0, Dip = Low; for (int j = i; j <= To; ++j) { if (Rises < 0.7) Dip = std::min(Dip, R.K[j]); if (R.K[j] > R.K[i]) { Rises = std::max(Rises, R.K[j] - Low); break; } Low = std::min(Low, R.K[j]); Rises = std::max(Rises, R.K[j] - Low); }
+					const double Clear = std::min(R.K[i] - Low, Rises); if ((Low < 0.55 * Usual || Low < 0.4 * R.K[i]) && Clear > Best) { Best = Clear; At = i; Between = Dip; } // Dip: up to where the main curve starts, not a dip beyond it
 				}
 				if (Best < 0.7 || (At - Fd) * R.Step < 1.0 || At - From > Top - At) continue; // in the half nearer the lower end of the skin searched: the fold, or the turn that hides it
 				Up.push_back(Dot(C, Plane) * Plane.Z + R.Y[At] * Rise.Z - C.Z); Away.push_back((At - Fd) * R.Step); Flat.push_back(Between); Second.push_back(R.K[At]);
