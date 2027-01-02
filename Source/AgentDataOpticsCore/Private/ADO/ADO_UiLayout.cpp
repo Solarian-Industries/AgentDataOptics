@@ -348,11 +348,22 @@ namespace ADO_NS
 					FUiListReport List;
 					List.Rect = Seen[i];
 					List.WidgetName = E[i].Name;
+					// A line of its own. In a grid, a cell in another style beside ordinary ones is just another value.
+					TArray<float> ItemTops;
+					for (const FRow& Row : Rows)
+					{
+						if (Row.Signature == Main.Key) ItemTops.Add(E[Row.Root].Rect.Min.Y);
+					}
+					auto StandsAlone = [&](const FRow& Row)
+					{
+						const float Top = E[Row.Root].Rect.Min.Y;
+						return !ItemTops.ContainsByPredicate([&](float Other) { return FMath::Abs(Other - Top) <= 2.0f * Scale; });
+					};
 					TArray<FRow> Items;
 					int32 Run = 0, Section = 0;
 					for (FRow& Row : Rows)
 					{
-						if (Row.Signature != Main.Key && Row.ControlCount == 0 && Row.TextCount == 1)
+						if (Row.Signature != Main.Key && Row.ControlCount == 0 && Row.TextCount == 1 && StandsAlone(Row))
 						{
 							Run = 0;
 							++Section;

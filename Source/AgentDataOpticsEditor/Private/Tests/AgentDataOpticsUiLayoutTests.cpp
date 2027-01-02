@@ -390,6 +390,18 @@ bool FADOUiOrganizationTest::RunTest(const FString& Parameters)
 		TestEqual(FString::Printf(TEXT("Grid needs groups, buttons=%d: %s"), bButtons, *R.SummaryLog), Find(R, TEXT("UI_LIST_NEEDS_GROUPS")) != nullptr, bButtons);
 	}
 
+	// A bold amount in every line of a tall grid isn't a heading: the grid still needs groups.
+	{
+		FTestScreen S;
+		UVerticalBox* Box = S.Make<UVerticalBox>();
+		UUniformGridPanel* Grid = S.Make<UUniformGridPanel>(TEXT("TallGrid"));
+		for (int32 i = 0; i < 42; ++i) Grid->AddChildToUniformGrid(S.Text(FString::Printf(TEXT("Fe%c %d kg"), TEXT('a') + i % 26, 60 + i), 20.0f, i % 3 == 1), i / 3, i % 3);
+		Box->AddChildToVerticalBox(Grid);
+		S.Place(Box, 50.0f, 20.0f);
+		const FADOUiOrganizationReport R = S.Judge(*Sub);
+		TestNotNull(*FString::Printf(TEXT("A tall grid with bold cells needs groups: %s"), *R.SummaryLog), Find(R, TEXT("UI_LIST_NEEDS_GROUPS")));
+	}
+
 	// The same names again under another heading are set apart. Without the headings they are versions in a flat list.
 	for (const bool bHeadings : { false, true })
 	{
