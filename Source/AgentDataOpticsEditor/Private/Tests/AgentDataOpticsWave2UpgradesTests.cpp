@@ -449,7 +449,7 @@ bool FADOWave2ExistingLensUpgradesTest::RunTest(const FString& Parameters)
 			const FString JsonLeakPath = FPaths::Combine(TempDir, TEXT("perf_leak.json"));
 			const FADOPerfOpticsReport LeakPerf = Sub->RunFramePerformanceDataOptics(
 				1, 3, 200.0f, /*bRunSubsystemAblation=*/true, TEXT(""), JsonLeakPath, 128,
-				99.0f, 1.0f, 1.0f, true, FVector(0.0, 220.0, 110.0), FRotator(0.0, -90.0, 0.0), 60.0f, PerfWorld);
+				99.0f, 1.0f, 1.0f, true, FVector(0.0, 220.0, 110.0), FRotator(0.0, -90.0, 0.0), 60.0f, 0, 0, PerfWorld);
 			TestEqual(FString::Printf(TEXT("Case 7b: HiddenSimulatingClothCount == 1 (%s)"), *LeakPerf.SummaryLog),
 				LeakPerf.HiddenSimulatingClothCount, 1);
 			TestTrue(TEXT("Case 7b: Emits PERF_HIDDEN_COMPONENT_SIMULATION_LEAK"),
@@ -468,7 +468,7 @@ bool FADOWave2ExistingLensUpgradesTest::RunTest(const FString& Parameters)
 			const FString JsonCleanPath = FPaths::Combine(TempDir, TEXT("perf_clean.json"));
 			const FADOPerfOpticsReport CleanPerf = Sub->RunFramePerformanceDataOptics(
 				1, 3, 200.0f, /*bRunSubsystemAblation=*/false, TEXT(""), JsonCleanPath, 128,
-				99.0f, 1.0f, 1.0f, true, FVector(0.0, 220.0, 110.0), FRotator(0.0, -90.0, 0.0), 60.0f, PerfWorld);
+				99.0f, 1.0f, 1.0f, true, FVector(0.0, 220.0, 110.0), FRotator(0.0, -90.0, 0.0), 60.0f, 0, 0, PerfWorld);
 			TestEqual(TEXT("Case 7b negative control: OnlyTickPoseWhenRendered clears HiddenSimulatingClothCount"),
 				CleanPerf.HiddenSimulatingClothCount, 0);
 			TestFalse(TEXT("Case 7b negative control: Does not emit PERF_HIDDEN_COMPONENT_SIMULATION_LEAK"),

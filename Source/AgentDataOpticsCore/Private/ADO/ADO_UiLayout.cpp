@@ -816,34 +816,124 @@ namespace ADO_NS
 		return UiLayoutInternal::FAnalyzer(Elements, Width, Height, 0.0f).ContrastRegions();
 	}
 
-	void DrawUiLayoutFindings(TArray<FColor>& Pixels, int32 Width, int32 Height, const FUiLayoutReport& Report)
+	void DrawUiLayoutFindings(TArray<FColor>& Pixels, int32 Width, int32& InOutHeight, const FUiLayoutReport& Report)
 	{
+		const int32 Height = InOutHeight;
 		if (Width <= 0 || Height <= 0 || static_cast<int64>(Pixels.Num()) != static_cast<int64>(Width) * Height) return;
 		const int32 TextScale = FMath::Clamp(FMath::Min(Width / 960, Height / 540), 1, 4);
-		TMap<FIntPoint, int32> UsedCorners; // findings on the same widget put their numbers side by side
+		const int32 TagH = 11 * TextScale;
+		auto ColorOf = [](EUiFindingSeverity Severity)
+		{
+			return Severity == EUiFindingSeverity::Serious ? FColor(255, 70, 70, 255)
+				: Severity == EUiFindingSeverity::Problem ? FColor(255, 170, 40, 255) : FColor(90, 190, 255, 255);
+		};
+
+		// A number goes on the emptiest spot along its outline, so it doesn't hide a label.
+		const TArray<FColor> Before = Pixels;
+		TArray<FIntRect> UsedTags;
+		auto CostAt = [&](const FIntRect& Tag) -> int32
+		{
+			if (Tag.Min.X < 0 || Tag.Min.Y < 0 || Tag.Max.X > Width || Tag.Max.Y > Height) return MAX_int32;
+			for (const FIntRect& Used : UsedTags)
+			{
+				if (Tag.Min.X < Used.Max.X && Used.Min.X < Tag.Max.X && Tag.Min.Y < Used.Max.Y && Used.Min.Y < Tag.Max.Y) return MAX_int32;
+			}
+			int32 Steps = 0;
+			for (int32 y = Tag.Min.Y; y < Tag.Max.Y; ++y)
+			{
+				for (int32 x = Tag.Min.X + 1; x < Tag.Max.X; ++x)
+				{
+					const FColor& P = Before[y * Width + x];
+					const FColor& Q = Before[y * Width + x - 1];
+					if (FMath::Abs(P.R - Q.R) + FMath::Abs(P.G - Q.G) + FMath::Abs(P.B - Q.B) > 36) ++Steps;
+				}
+			}
+			return Steps;
+		};
+
 		for (int32 i = 0; i < Report.Findings.Num(); ++i)
 		{
 			const FUiLayoutFinding& F = Report.Findings[i];
 			if (!F.Rect.bIsValid) continue;
-			const FColor Color = F.Severity == EUiFindingSeverity::Serious ? FColor(255, 70, 70, 255)
-				: F.Severity == EUiFindingSeverity::Problem ? FColor(255, 170, 40, 255) : FColor(90, 190, 255, 255);
-			const int32 X = FMath::Clamp(FMath::FloorToInt(F.Rect.Min.X), 0, Width - 1);
-			const int32 Y = FMath::Clamp(FMath::FloorToInt(F.Rect.Min.Y), 0, Height - 1);
-			DrawRectOutline(Pixels, Width, Height, X, Y,
-				FMath::Clamp(FMath::CeilToInt(F.Rect.Max.X), X, Width - 1), FMath::Clamp(FMath::CeilToInt(F.Rect.Max.Y), Y, Height - 1), Color, 2);
+			const FColor Color = ColorOf(F.Severity);
+			const int32 X0 = FMath::Clamp(FMath::FloorToInt(F.Rect.Min.X), 0, Width - 1);
+			const int32 Y0 = FMath::Clamp(FMath::FloorToInt(F.Rect.Min.Y), 0, Height - 1);
+			const int32 X1 = FMath::Clamp(FMath::CeilToInt(F.Rect.Max.X), X0, Width - 1);
+			const int32 Y1 = FMath::Clamp(FMath::CeilToInt(F.Rect.Max.Y), Y0, Height - 1);
+			DrawRectOutline(Pixels, Width, Height, X0, Y0, X1, Y1, Color, 2);
 
-			int32& Used = UsedCorners.FindOrAdd(FIntPoint(X, Y));
 			const FString Number = FString::FromInt(i + 1);
-			const int32 TagH = 11 * TextScale;
 			const int32 TagW = (6 * Number.Len() + 4) * TextScale;
-			const int32 TagX = X + Used;
-			const int32 TagY = Y >= TagH ? Y - TagH : Y;
-			Used += TagW + TextScale;
-			for (int32 py = TagY; py < FMath::Min(Height, TagY + TagH); ++py)
+			FIntRect Best(X0, Y0, X0 + TagW, Y0 + TagH);
+			int32 BestCost = MAX_int32;
+			auto Try = [&](int32 X, int32 Y)
 			{
-				for (int32 px = TagX; px < FMath::Min(Width, TagX + TagW); ++px) Pixels[py * Width + px] = FColor(10, 12, 16, 255);
+				const FIntRect Tag(X, Y, X + TagW, Y + TagH);
+				const int32 Cost = CostAt(Tag);
+				if (Cost < BestCost)
+				{
+					BestCost = Cost;
+					Best = Tag;
+				}
+			};
+			const int32 Step = FMath::Max(TagW / 2, 1);
+			for (int32 X = X0; X <= FMath::Max(X0, X1 - TagW) && BestCost > 0; X += Step)
+			{
+				Try(X, Y0 - TagH);
+				Try(X, Y0);
+				Try(X, Y1 - TagH);
+				Try(X, Y1);
 			}
-			DrawBitmapText(Pixels, Width, Height, Number, TagX + 2 * TextScale, TagY + 2 * TextScale, Color, TextScale);
+			for (int32 Y = Y0; Y <= Y1 - TagH && BestCost > 0; Y += TagH)
+			{
+				Try(X0 - TagW, Y);
+				Try(X0, Y);
+				Try(X1 - TagW, Y);
+				Try(X1, Y);
+			}
+			UsedTags.Add(Best);
+			for (int32 y = FMath::Max(0, Best.Min.Y); y < FMath::Min(Height, Best.Max.Y); ++y)
+			{
+				for (int32 x = FMath::Max(0, Best.Min.X); x < FMath::Min(Width, Best.Max.X); ++x) Pixels[y * Width + x] = FColor(10, 12, 16, 255);
+			}
+			DrawBitmapText(Pixels, Width, Height, Number, Best.Min.X + 2 * TextScale, Best.Min.Y + 2 * TextScale, Color, TextScale);
+		}
+
+		// The key goes below the picture: number, widget and what is wrong, wrapped to the picture's width.
+		struct FKeyLine
+		{
+			FString Text;
+			FColor Color;
+		};
+		TArray<FKeyLine> Lines;
+		const int32 MaxChars = FMath::Max(16, (Width - 16 * TextScale) / (6 * TextScale));
+		for (int32 i = 0; i < Report.Findings.Num(); ++i)
+		{
+			const FUiLayoutFinding& F = Report.Findings[i];
+			FString Line = FString::Printf(TEXT("%d"), i + 1);
+			if (!F.WidgetName.IsEmpty()) Line += FString::Printf(TEXT(" [%s]"), *F.WidgetName);
+			TArray<FString> Words;
+			F.Message.ParseIntoArrayWS(Words);
+			for (const FString& Word : Words)
+			{
+				if (Line.Len() + 1 + Word.Len() > MaxChars)
+				{
+					Lines.Add({ Line, ColorOf(F.Severity) });
+					Line = TEXT("  ");
+				}
+				Line += TEXT(" ") + Word;
+			}
+			Lines.Add({ Line, ColorOf(F.Severity) });
+		}
+		const int32 LineH = 10 * TextScale;
+		const int32 KeyTop = Height + 8 * TextScale;
+		InOutHeight = KeyTop + Lines.Num() * LineH + 8 * TextScale;
+		const int32 OldNum = Pixels.Num();
+		Pixels.SetNumUninitialized(Width * InOutHeight);
+		for (int32 i = OldNum; i < Pixels.Num(); ++i) Pixels[i] = FColor(10, 12, 16, 255);
+		for (int32 i = 0; i < Lines.Num(); ++i)
+		{
+			DrawBitmapText(Pixels, Width, InOutHeight, Lines[i].Text, 8 * TextScale, KeyTop + i * LineH, Lines[i].Color, TextScale);
 		}
 	}
 }

@@ -21,6 +21,20 @@ class UPrimitiveComponent;
 
 namespace ADO_NS
 {
+	/** An unlit plane or backdrop that still affects the scene's lighting. */
+	struct FLightingBackdrop
+	{
+		/** Name shown in the level's Outliner. */
+		FString ActorLabel;
+		FString ComponentPath;
+		FString MeshName;
+		FString MaterialName;
+		/** Why it was taken for a backdrop. */
+		FString Reason;
+		bool bCastsShadow = false;
+		bool bInDistanceFieldLighting = false;
+	};
+
 	struct FLumenLookdevReport
 	{
 		FString TargetName;
@@ -40,7 +54,8 @@ namespace ADO_NS
 		int32 NanOrInfPixelCount = 0;
 		int32 ForegroundPixelCount = 0;
 		int32 ShadowCastingBackdropCount = 0;
-		TArray<FString> ShadowCastingBackdropNames;
+		int32 DistanceFieldBackdropCount = 0;
+		TArray<FLightingBackdrop> Backdrops;
 		float MeanBaseColorLuminance = 0.0f;
 		float DarkCoalRatio = 0.0f;
 		float BlownSnowRatio = 0.0f;
@@ -74,6 +89,7 @@ namespace ADO_NS
 		int32 MaskedLandscapeBlockingLumenCount = 0;
 		int32 NiagaraHwrtShadowAliasComponentCount = 0;
 		int32 ShadowCastingBackdropCount = 0;
+		int32 DistanceFieldBackdropCount = 0;
 		int32 VsmNaniteSkinnedRigidComponentCount = 0;
 		int32 VsmNonNaniteGhostShadowComponentCount = 0;
 		int32 VsmDistantPointLightThrashCount = 0;
@@ -95,7 +111,7 @@ namespace ADO_NS
 		TArray<FString> RtShadowCapsuleLeakLightNames;
 		TArray<FString> MaskedLandscapeNames;
 		TArray<FString> NiagaraHwrtShadowAliasNames;
-		TArray<FString> ShadowCastingBackdropNames;
+		TArray<FLightingBackdrop> Backdrops;
 		TArray<FString> VsmNaniteSkinnedRigidNames;
 		TArray<FString> VsmNonNaniteGhostShadowNames;
 		TArray<FString> VsmDistantPointLightThrashNames;
@@ -152,7 +168,8 @@ namespace ADO_NS
 	 *   - RT_SHADOWS_CAPSULE_SOURCE_LENGTH_LEAK_RISK (Classic RT Shadows SourceLength > 0 on SSS/TwoSidedFoliage/Eye/Hair)
 	 *   - LUMEN_HWRT_MASKED_LANDSCAPE_SHADOW_BLOCK (UE-347428: HWRT + masked landscape with Landscape.VertexMask=0)
 	 *   - LUMEN_DYNAMIC_RT_NIAGARA_MESHCARDS_ALIAS_RISK (HWRT + CastShadow Niagara mesh particle GPUScene slot aliasing)
-	 *   - LOOKDEV_UNLIT_BACKDROP_CASTS_SHADOW_OR_DFAO (unlit image planes casting shadows/DFAO)
+	 *   - LOOKDEV_UNLIT_BACKDROP_CASTS_SHADOW (unlit planes or backdrops casting shadows)
+	 *   - LOOKDEV_UNLIT_BACKDROP_IN_DISTANCE_FIELD (the same, counted in distance field lighting)
 	 *   - VSM_NANITE_SKINNED_RIGID_INVALIDATION_RISK (UE-328823: Nanite skinned meshes ignoring Rigid/Static VSM behavior)
 	 *   - VSM_NONNANITE_UNREFERENCED_GHOST_SHADOW_RISK (UE-384626: Non-Nanite ghost shadows with IncludeInCoarsePages=0)
 	 *   - VSM_DISTANT_POINT_LIGHT_CACHE_THRASH_RISK (UE-351204: clean distant VSM local lights evicted every frame)

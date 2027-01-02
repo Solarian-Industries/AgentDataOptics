@@ -86,6 +86,8 @@ namespace ADO_NS
 		FVector CameraLocation = FVector::ZeroVector;
 		FRotator CameraRotation = FRotator::ZeroRotator;
 		float CameraFovDeg = 60.0f;
+		/** Window size to measure at, restored afterwards. (0, 0) keeps the size the window has now. */
+		FIntPoint RequestedResolution = FIntPoint::ZeroValue;
 		FString OptionalOutputJsonPath;
 		FString OptionalDiagnosticStripPngPath;
 	};
@@ -113,6 +115,8 @@ namespace ADO_NS
 		float MedianRenderThreadMs = 0.0f;
 		float MedianRhiThreadMs = 0.0f;
 		float MedianGpuMs = 0.0f;
+		/** "PerFrame" (each frame's own GPU time), "LastFrameCounter" (fallback: one reading used for all frames) or "None". Empty in older reports. */
+		FString GpuTimeSource;
 		FString PrimaryBottleneckThread;
 
 		float TotalProfiledGpuMs = 0.0f;
@@ -139,6 +143,11 @@ namespace ADO_NS
 		float ShaderComplexityHotspotFraction = 0.0f;
 		float QuadOverdrawMean = 0.0f;
 		float QuadOverdrawHotspotFraction = 0.0f;
+		/** False when the debug picture came back empty. The readings above are then unknown, not zero. */
+		bool bShaderComplexityMeasured = false;
+		bool bQuadOverdrawMeasured = false;
+		/** Plain-language notes on readings that should not be taken at face value. They don't fail the report. */
+		TArray<FString> Warnings;
 
 		int32 TotalVisibleMeshComponents = 0;
 		int32 ActiveMeshDeformerCount = 0;
@@ -168,6 +177,11 @@ namespace ADO_NS
 
 		FString GpuAdapterName;
 		FIntPoint ViewportResolution = FIntPoint::ZeroValue;
+		/** What was measured, so two reports can be checked for the same scene. MapName is empty in older reports. */
+		FString MapName;
+		FVector CameraLocation = FVector::ZeroVector;
+		FRotator CameraRotation = FRotator::ZeroRotator;
+		float CameraFovDeg = 0.0f;
 		float ScreenPercentage = 100.0f;
 		bool bHwrtEnabled = false;
 		FString ScalabilitySummary;
@@ -181,7 +195,11 @@ namespace ADO_NS
 	struct FPerfOpticsDiffReport
 	{
 		bool bValid = false;
+		/** Worsened past the threshold. Says nothing about why: check bLikeForLike first. */
 		bool bRegressed = false;
+		/** False when the two reports did not measure the same thing; SceneDifferences says how. */
+		bool bLikeForLike = true;
+		TArray<FString> SceneDifferences;
 		float BaselineMedianFrameMs = 0.0f;
 		float CurrentMedianFrameMs = 0.0f;
 		float DeltaMedianFrameMs = 0.0f;

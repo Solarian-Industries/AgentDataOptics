@@ -1253,6 +1253,39 @@ struct AGENTDATAOPTICSEDITOR_API FADOLocomotionVatReport
 	FString SummaryLog;
 };
 
+/** An unlit plane or backdrop that still affects the scene's lighting. */
+USTRUCT(BlueprintType)
+struct AGENTDATAOPTICSEDITOR_API FADOLightingBackdrop
+{
+	GENERATED_BODY()
+
+	/** Name shown in the level's Outliner. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	FString ActorLabel;
+
+	/** Object name and component, e.g. StaticMeshActor_6.StaticMeshComponent0. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	FString ComponentPath;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	FString MeshName;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	FString MaterialName;
+
+	/** Why it was taken for a backdrop, e.g. "flat plane with an unlit material". */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	FString Reason;
+
+	/** Cast Shadow is on. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	bool bCastsShadow = false;
+
+	/** Affect Distance Field Lighting is on and the project builds mesh distance fields. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	bool bInDistanceFieldLighting = false;
+};
+
 USTRUCT(BlueprintType)
 struct AGENTDATAOPTICSEDITOR_API FADOLumenLookdevReport
 {
@@ -1312,13 +1345,17 @@ struct AGENTDATAOPTICSEDITOR_API FADOLumenLookdevReport
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
 	int32 ForegroundPixelCount = 0;
 
-	/** Count of unlit/image-plane backdrop static meshes casting shadows or affecting DFAO (UE 5.9 Known Issue #5). */
+	/** Count of unlit/image-plane backdrop static meshes casting shadows (UE 5.9 Known Issue #5). */
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
 	int32 ShadowCastingBackdropCount = 0;
 
-	/** Component names & flag diagnostics for shadow/DFAO-casting unlit backdrops. */
+	/** Count of unlit/image-plane backdrop static meshes counted in distance field lighting. */
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
-	TArray<FString> ShadowCastingBackdropNames;
+	int32 DistanceFieldBackdropCount = 0;
+
+	/** Each backdrop found, with its label, mesh, material and which lighting it affects. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	TArray<FADOLightingBackdrop> Backdrops;
 
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
 	float MeanBaseColorLuminance = 0.0f;
@@ -1423,6 +1460,10 @@ struct AGENTDATAOPTICSEDITOR_API FADOLumenLightingHazardsReport
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
 	int32 ShadowCastingBackdropCount = 0;
 
+	/** Count of unlit/image-plane backdrop static meshes counted in distance field lighting. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	int32 DistanceFieldBackdropCount = 0;
+
 	/** Count of Nanite SkinnedMesh components set to Rigid/Static VSM invalidation behavior (UE-328823: ignored by GPU deformation path in stock UE 5.9). */
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
 	int32 VsmNaniteSkinnedRigidComponentCount = 0;
@@ -1501,7 +1542,7 @@ struct AGENTDATAOPTICSEDITOR_API FADOLumenLightingHazardsReport
 	TArray<FString> NiagaraHwrtShadowAliasNames;
 
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
-	TArray<FString> ShadowCastingBackdropNames;
+	TArray<FADOLightingBackdrop> Backdrops;
 
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
 	TArray<FString> VsmNaniteSkinnedRigidNames;
@@ -3621,6 +3662,10 @@ struct AGENTDATAOPTICSEDITOR_API FADOPerfOpticsReport
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
 	float MedianGpuMs = 0.0f;
 
+	/** PerFrame (each frame's own GPU time), LastFrameCounter (fallback: one reading used for every frame), or None. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
+	FString GpuTimeSource;
+
 	/** Bottleneck thread classification: GPU, GameThread, RenderThread, RHIThread, or Balanced. */
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
 	FString PrimaryBottleneckThread;
@@ -3693,6 +3738,18 @@ struct AGENTDATAOPTICSEDITOR_API FADOPerfOpticsReport
 	/** Fraction (0..1) of active foreground pixels at or above 6x quad overdraw (orange/red/purple/white). */
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
 	float QuadOverdrawHotspotFraction = 0.0f;
+
+	/** False when the shader complexity picture came back empty: its readings are then unknown, not 0. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
+	bool bShaderComplexityMeasured = false;
+
+	/** False when the quad overdraw picture came back empty: its readings are then unknown, not 0. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
+	bool bQuadOverdrawMeasured = false;
+
+	/** Readings that should not be taken at face value, and why. Warnings don't fail the report. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
+	TArray<FString> Warnings;
 
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
 	int32 TotalVisibleMeshComponents = 0;
@@ -3780,6 +3837,19 @@ struct AGENTDATAOPTICSEDITOR_API FADOPerfOpticsReport
 	FIntPoint ViewportResolution = FIntPoint::ZeroValue;
 
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
+	FString MapName;
+
+	/** Camera the frames were measured from (cm, degrees). */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
+	FVector CameraLocation = FVector::ZeroVector;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
+	FRotator CameraRotation = FRotator::ZeroRotator;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
+	float CameraFovDeg = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
 	float ScreenPercentage = 100.0f;
 
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
@@ -3812,6 +3882,14 @@ struct AGENTDATAOPTICSEDITOR_API FADOPerfOpticsDiffReport
 	/** True when frame or GPU median regressed beyond RegressionThresholdPct (and >= 0.5 ms). */
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
 	bool bRegressed = false;
+
+	/** False when the two reports did not measure the same map, camera, window size, settings or amount of scene. Check before trusting bRegressed. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
+	bool bLikeForLike = true;
+
+	/** What differed, in plain words, e.g. "Draw calls: 141, then 240". */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
+	TArray<FString> SceneDifferences;
 
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
 	float BaselineMedianFrameMs = 0.0f;
