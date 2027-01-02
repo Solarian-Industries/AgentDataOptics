@@ -114,22 +114,39 @@ namespace ADO_NS
 			TArray<FUmgHudRegion> ContrastRegions()
 			{
 				Prepare();
+				// Symbols such as "-" and "[ ]" count here, unlike in the word checks.
+				TArray<int32> Labels;
+				for (int32 i = 0; i < E.Num(); ++i)
+				{
+					if (E[i].Kind == EUiElementKind::Text && !E[i].Text.TrimStartAndEnd().IsEmpty()) Labels.Add(i);
+				}
 				TArray<FUmgHudRegion> Out;
 				for (int32 i = 0; i < E.Num(); ++i)
 				{
 					const bool bText = E[i].Kind == EUiElementKind::Text;
-					if (!bVisible[i] || (bText ? !VisibleText.Contains(i) : E[i].Kind != EUiElementKind::Image && E[i].Kind != EUiElementKind::Control)) continue;
-					if (!bText)
+					if (!bVisible[i] || (bText ? !Labels.Contains(i) : E[i].Kind != EUiElementKind::Image && E[i].Kind != EUiElementKind::Control)) continue;
+					// The sliver of a row at the edge of a scrolling list, often faded on purpose.
+					if (Seen[i].GetArea() < 0.6f * E[i].Rect.GetArea()) continue;
+					FBox2f Box = Seen[i];
+					if (bText)
+					{
+						// The line's spare height above and below the letters can hold a neighbour's edge.
+						const float LineHeight = Box.GetSize().Y / LinesOf(i);
+						const float Spare = FMath::Clamp(0.5f * (LineHeight - 0.95f * E[i].TextPx), 0.0f, 0.2f * LineHeight);
+						Box.Min.Y += Spare;
+						Box.Max.Y -= Spare;
+					}
+					else
 					{
 						// Words on or in it already say what it is, and a big picture is a backdrop.
-						bool bLabelled = Seen[i].GetArea() > 0.1f * Screen.GetArea();
-						for (const int32 t : VisibleText) bLabelled |= Seen[i].Intersect(Seen[t]);
+						bool bLabelled = Box.GetArea() > 0.1f * Screen.GetArea();
+						for (const int32 Label : Labels) bLabelled |= IsAncestor(i, Label) || (bVisible[Label] && Box.Intersect(Seen[Label]));
 						if (bLabelled) continue;
 					}
 					FUmgHudRegion Region;
 					Region.WidgetName = bText ? FString::Printf(TEXT("%s \"%s\""), *E[i].Name, *Shorten(E[i].Text)) : E[i].Name;
 					Region.bIsText = bText;
-					Region.Rect = FIntRect(FMath::FloorToInt(Seen[i].Min.X), FMath::FloorToInt(Seen[i].Min.Y), FMath::CeilToInt(Seen[i].Max.X), FMath::CeilToInt(Seen[i].Max.Y));
+					Region.Rect = FIntRect(FMath::CeilToInt(Box.Min.X), FMath::CeilToInt(Box.Min.Y), FMath::FloorToInt(Box.Max.X), FMath::FloorToInt(Box.Max.Y));
 					Out.Add(MoveTemp(Region));
 				}
 				return Out;

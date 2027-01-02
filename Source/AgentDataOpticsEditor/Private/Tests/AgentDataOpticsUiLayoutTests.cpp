@@ -5,6 +5,7 @@
 
 #if WITH_DEV_AUTOMATION_TESTS
 
+#include "ADO/ADO_UmgHud.h"
 #include "AgentDataOpticsSubsystem.h"
 
 #include "Blueprint/UserWidget.h"
@@ -141,7 +142,8 @@ bool FADOUiOrganizationTest::RunTest(const FString& Parameters)
 		for (int32 i = 0; i < 24; ++i)
 		{
 			UHorizontalBox* Row = S.Make<UHorizontalBox>();
-			const FString Base = FString(TEXT("Structural frame piece mk")).Left(12 + (i / 2) % 10);
+			// Short and long names in turn, also among the few rows on screen.
+			const FString Base = (i / 2) % 2 ? TEXT("Structural frame piece ") : TEXT("Dock ");
 			Row->AddChildToHorizontalBox(S.Button(FString::Printf(TEXT("Place: %s%d (%s)"), *Base, i / 2, i % 2 ? TEXT("standard") : TEXT("bootstrap")), 12.0f, true));
 			UVerticalBox* Info = S.Make<UVerticalBox>();
 			Info->AddChildToVerticalBox(S.Text(TEXT("330 kg Al, 120 kg Mg, 110 kg C, 90 kg Fe, 80 kg Ti, 20 kg O, 12 kg H, 8 kg N"), 12.0f, false, true));
@@ -222,6 +224,10 @@ bool FADOUiOrganizationTest::RunTest(const FString& Parameters)
 			UTextBlock* Label = CastChecked<UTextBlock>(Button->GetContent());
 			Label->SetColorAndOpacity(FSlateColor(bDimText ? FLinearColor(0.14f, 0.19f, 0.28f) : FLinearColor(0.9f, 0.92f, 0.95f)));
 			S.Place(Button, 300.0f, 300.0f);
+			// A label without letters is still a label, and a neighbour's edge in the gap above a text isn't the text.
+			UButton* Minus = S.Button(TEXT("-"), 24.0f, true);
+			Minus->SetStyle(Style);
+			S.Place(Minus, 700.0f, 300.0f);
 			const FADOUmgHudOpticsReport R = Sub->RunUmgWidgetDataOptics(S.Root.Get(), 1920, 1080);
 			TestEqual(FString::Printf(TEXT("Low text contrast, dim=%d: %s"), bDimText, *R.SummaryLog), R.bDetectedLowInternalTextContrast, bDimText);
 			TestFalse(TEXT("A labelled button's fill isn't judged as a shape"), R.bDetectedLowShapeContrast);
