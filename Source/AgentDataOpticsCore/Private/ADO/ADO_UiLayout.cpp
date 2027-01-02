@@ -382,23 +382,24 @@ namespace ADO_NS
 			/** Lines one above the other in a row: texts side by side share a line, details under the name add to it. */
 			int32 StackedLines(const FRow& Row) const
 			{
-				TArray<TPair<float, float>> Centers; // height on screen, line height
+				TArray<FVector2f> Spans; // top and bottom of each line
 				auto AddText = [&](int32 Text)
 				{
 					const int32 Count = LinesOf(Text);
 					const float Step = E[Text].Rect.GetSize().Y / Count;
-					for (int32 k = 0; k < Count; ++k) Centers.Emplace(E[Text].Rect.Min.Y + (k + 0.5f) * Step, Step);
+					for (int32 k = 0; k < Count; ++k) Spans.Emplace(E[Text].Rect.Min.Y + k * Step, E[Text].Rect.Min.Y + (k + 1) * Step);
 				};
 				AddText(Row.Label);
 				for (const int32 Detail : Row.Details) AddText(Detail);
-				Centers.Sort([](const TPair<float, float>& A, const TPair<float, float>& B) { return A.Key < B.Key; });
-				int32 Lines = 1;
-				float LineStart = Centers[0].Key;
-				for (const TPair<float, float>& Center : Centers)
+				// The most lines that don't share any height, whatever their sizes.
+				Spans.Sort([](const FVector2f& A, const FVector2f& B) { return A.Y < B.Y; });
+				int32 Lines = 0;
+				float Bottom = 0.0f;
+				for (const FVector2f& Span : Spans)
 				{
-					if (Center.Key - LineStart < 0.6f * Center.Value) continue;
+					if (Lines > 0 && Span.X < Bottom - 0.3f * (Span.Y - Span.X)) continue;
 					++Lines;
-					LineStart = Center.Key;
+					Bottom = Span.Y;
 				}
 				return Lines;
 			}

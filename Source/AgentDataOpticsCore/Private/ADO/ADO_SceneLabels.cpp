@@ -278,7 +278,7 @@ namespace ADO_NS
 			{
 				if (Comp->IsRegistered() && Comp->IsVisible() && !Comp->bHiddenInGame && !Comp->IsEditorOnly()) Box += Comp->Bounds.GetBox();
 			});
-			if (!Box.IsValid) Box = Actor->GetComponentsBoundingBox(/*bNonColliding=*/true);
+			if (!Box.IsValid || Actor->IsHidden()) continue;
 			A.Rect = View.ProjectBox(Box, FTransform::Identity);
 			if (!A.Rect.bIsValid || !SceneLabelsInternal::Touches(A.Rect, Screen)) continue;
 			A.Rect = A.Rect.Overlap(Screen);

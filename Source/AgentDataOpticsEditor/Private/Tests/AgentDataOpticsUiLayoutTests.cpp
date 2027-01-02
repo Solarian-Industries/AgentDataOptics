@@ -350,6 +350,28 @@ bool FADOUiOrganizationTest::RunTest(const FString& Parameters)
 		TestEqual(FString::Printf(TEXT("Rows run together, own background=%d: %s"), bBacked, *R.SummaryLog), Find(R, TEXT("UI_ROWS_RUN_TOGETHER")) != nullptr, !bBacked);
 	}
 
+	// A small text beside a big name is on the name's line; two small lines beside it make two.
+	for (const int32 SmallLines : { 1, 2 })
+	{
+		FTestScreen S;
+		UVerticalBox* List = S.Make<UVerticalBox>(TEXT("MixedRows"));
+		for (int32 i = 0; i < 8; ++i)
+		{
+			UVerticalBox* Details = S.Make<UVerticalBox>();
+			for (int32 k = 0; k < SmallLines; ++k) Details->AddChildToVerticalBox(S.Text(FString::Printf(TEXT("Makes %d power"), i + k + 3), 14.0f));
+			UHorizontalBox* Row = S.Make<UHorizontalBox>();
+			Row->AddChildToHorizontalBox(S.Button(FString::Printf(TEXT("%c module"), TEXT('A') + i), 28.0f));
+			Row->AddChildToHorizontalBox(Details);
+			List->AddChildToVerticalBox(Row);
+		}
+		S.Place(List, 200.0f, 200.0f);
+		const FADOUiOrganizationReport R = S.Judge(*Sub);
+		if (TestEqual(FString::Printf(TEXT("List of mixed sizes found: %s"), *R.SummaryLog), R.Lists.Num(), 1))
+		{
+			TestEqual(TEXT("Lines per row with mixed sizes"), R.Lists[0].MedianLinesPerRow, static_cast<float>(SmallLines));
+		}
+	}
+
 	// 11. An icon behind an open window isn't judged for contrast.
 	{
 		TArray<ADO_NS::FUiLayoutElement> Screen;
