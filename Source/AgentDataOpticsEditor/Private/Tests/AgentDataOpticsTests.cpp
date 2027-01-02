@@ -8141,7 +8141,7 @@ bool FADOPerfOpticsJsonParsingDiffAndInventoryTest::RunTest(const FString& Param
 
 		const FADOPerfOpticsReport CdoRep = Sub->RunFramePerformanceDataOptics(
 			1, 2, 33.333f, false, TEXT(""), TEXT(""), 256, 40.0f, 0.20f, 0.20f,
-			false, FVector::ZeroVector, FRotator::ZeroRotator, 60.0f, AActor::StaticClass()->GetDefaultObject());
+			false, FVector::ZeroVector, FRotator::ZeroRotator, 60.0f, 0, 0, AActor::StaticClass()->GetDefaultObject());
 		TestFalse(TEXT("CDO world context rejected"), CdoRep.bPassed);
 		TestEqual(TEXT("CDO world context emits PERF_INVALID_WORLD"), CdoRep.FailureCode, FString(TEXT("PERF_INVALID_WORLD")));
 
