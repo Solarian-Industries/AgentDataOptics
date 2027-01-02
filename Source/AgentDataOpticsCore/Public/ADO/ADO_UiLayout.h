@@ -182,7 +182,7 @@ namespace ADO_NS
 	/** The parts of a HUD that hide what is behind them. Panels seen as covering the whole screen are included. */
 	ADO_API TArray<FHudPanel> FindHudPanels(const TArray<FUiLayoutElement>& Elements, int32 Width, int32 Height);
 
-	/** Share (0..1) of Rect behind any of the panels. OutPanels lists them, the one covering most first. */
+	/** Share (0..1) of Rect behind any of the panels. OutPanels lists them, the one covering most first, without those inside another. */
 	ADO_API float HudCoverShare(const TArray<FHudPanel>& Panels, const FBox2f& Rect, TArray<FString>* OutPanels = nullptr);
 
 	/** Everything CompareUiLayoutReports needs, as JSON. */

@@ -312,7 +312,7 @@ bool FADOUiOrganizationTest::RunTest(const FString& Parameters)
 		TestEqual(TEXT("Text alone covers nothing"), ADO_NS::HudCoverShare(Panels, FBox2f(FVector2f(1000, 500), FVector2f(1040, 520))), 0.0f);
 		const ADO_NS::FHudPanel Twice[2] = { { TEXT("A"), FBox2f(FVector2f(0, 0), FVector2f(50, 100)) }, { TEXT("B"), FBox2f(FVector2f(0, 0), FVector2f(60, 100)) } };
 		TestEqual(TEXT("Panels over each other count once"), ADO_NS::HudCoverShare(TArray<ADO_NS::FHudPanel>(Twice, 2), FBox2f(FVector2f(0, 0), FVector2f(100, 100)), &Names), 0.6f, 0.03f);
-		TestEqual(TEXT("The one covering most comes first"), Names[0], FString(TEXT("B")));
+		TestTrue(TEXT("Only the outer one is named"), Names.Num() == 1 && Names[0] == TEXT("B"));
 	}
 
 	// 9. A long list needs no groups when a search box sits right above it, also in a menu that fills the screen.

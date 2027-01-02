@@ -31,6 +31,7 @@
 #include "Misc/App.h"
 #include "Misc/Paths.h"
 #include "RHI.h"
+#include "UObject/StrongObjectPtr.h"
 
 #if ADO_WITH_SCENE_LABELS && ADO_WITH_UMG_HUD
 
@@ -51,6 +52,14 @@ bool FADOSceneLabelTest::RunTest(const FString& Parameters)
 	// The camera sits at the origin and looks along X. At 5 m, one cm is 1.92 pixels.
 	ACameraActor* Camera = World->SpawnActor<ACameraActor>();
 	Camera->GetCameraComponent()->SetFieldOfView(90.0f);
+	// Fixed exposure: auto exposure turns the nearly black wall grey.
+	FPostProcessSettings& Look = Camera->GetCameraComponent()->PostProcessSettings;
+	Look.bOverride_AutoExposureMethod = true;
+	Look.AutoExposureMethod = AEM_Manual;
+	Look.bOverride_AutoExposureApplyPhysicalCameraExposure = true;
+	Look.AutoExposureApplyPhysicalCameraExposure = false;
+	Look.bOverride_AutoExposureBias = true;
+	Look.AutoExposureBias = 0.0f;
 	ADirectionalLight* Sun = World->SpawnActor<ADirectionalLight>();
 	Sun->SetMobility(EComponentMobility::Movable);
 	Sun->GetLightComponent()->SetCastShadows(false);
@@ -159,6 +168,7 @@ bool FADOSceneLabelTest::RunTest(const FString& Parameters)
 		Words->SetFont(Font);
 		Words->SetColorAndOpacity(FSlateColor(bDim ? FLinearColor(0.045f, 0.045f, 0.045f) : FLinearColor::White));
 		UBorder* Panel = NewObject<UBorder>(Sign);
+		const TStrongObjectPtr<UBorder> KeepPanel(Panel); // the widget component holds only its Slate half, which draws a brush inside this object
 		Panel->SetBrushColor(FLinearColor(0.02f, 0.02f, 0.02f, 1.0f));
 		Panel->SetContent(Words);
 		UWidgetComponent* Widget = NewObject<UWidgetComponent>(Sign);
@@ -166,10 +176,13 @@ bool FADOSceneLabelTest::RunTest(const FString& Parameters)
 		Widget->SetMobility(EComponentMobility::Movable);
 		Widget->SetBlendMode(EWidgetBlendMode::Opaque);
 		Widget->SetDrawSize(FVector2D(300.0, 80.0));
+		Widget->SetTickWhenOffscreen(true); // no player's view ever shows it, which would stop it redrawing
 		Widget->SetSlateWidget(Panel->TakeWidget());
 		Widget->RegisterComponentWithWorld(World);
 		Sign->SetActorLocationAndRotation(FVector(400.0, 0.0, 20.0), FRotator(0.0, 180.0, 0.0));
 		for (int32 i = 0; i < 3; ++i) World->Tick(LEVELTICK_All, 0.03f); // its first ticks lay the widget out and draw it
+		// The first scene render after a render target is made clears it. This check steps play, so the widget draws again.
+		Judge(1.0f, TEXT("ado_labels_widget_first.png"));
 		const FADOSceneLabelReport R = Judge(1.0f, bDim ? TEXT("ado_labels_widget_dim.png") : TEXT("ado_labels_widget.png"));
 		const FADOSceneLabelResult* L = R.Labels.FindByPredicate([](const FADOSceneLabelResult& X) { return X.ActorLabel == TEXT("WidgetSign"); });
 		if (bGpu && TestNotNull(TEXT("The widget's text is found"), L))

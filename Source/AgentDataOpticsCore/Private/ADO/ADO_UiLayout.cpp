@@ -888,7 +888,15 @@ namespace ADO_NS
 			TArray<int32> Order;
 			for (int32 p = 0; p < Panels.Num(); ++p)
 			{
-				if (Hits[p] > 0) Order.Add(p);
+				// A button inside a panel that is listed anyway tells the reader nothing.
+				bool bInsideAnother = false;
+				for (int32 o = 0; o < Panels.Num() && !bInsideAnother; ++o)
+				{
+					const FBox2f& Outer = Panels[o].Rect;
+					const FBox2f& Inner = Panels[p].Rect;
+					bInsideAnother = o != p && Outer.ExpandBy(1.0f).IsInside(Inner) && (Outer.GetArea() > Inner.GetArea() || (Outer.GetArea() == Inner.GetArea() && o < p));
+				}
+				if (Hits[p] > 0 && !bInsideAnother) Order.Add(p);
 			}
 			Order.StableSort([&Hits](int32 A, int32 B) { return Hits[A] > Hits[B]; });
 			for (const int32 p : Order) OutPanels->AddUnique(Panels[p].Name);
