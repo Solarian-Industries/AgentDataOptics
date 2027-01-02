@@ -272,7 +272,13 @@ namespace ADO_NS
 			if (!IsValid(Actor)) continue;
 			FHudCoveredActor& A = Out.AddDefaulted_GetRef();
 			A.ActorLabel = SceneLabelsInternal::LabelOf(Actor);
-			const FBox Box = Actor->GetComponentsBoundingBox(/*bNonColliding=*/true);
+			// Only what the player sees: an editor icon or a trigger volume can be far bigger than the object.
+			FBox Box(ForceInit);
+			Actor->ForEachComponent<UPrimitiveComponent>(/*bIncludeFromChildActors=*/true, [&Box](const UPrimitiveComponent* Comp)
+			{
+				if (Comp->IsRegistered() && Comp->IsVisible() && !Comp->bHiddenInGame && !Comp->IsEditorOnly()) Box += Comp->Bounds.GetBox();
+			});
+			if (!Box.IsValid) Box = Actor->GetComponentsBoundingBox(/*bNonColliding=*/true);
 			A.Rect = View.ProjectBox(Box, FTransform::Identity);
 			if (!A.Rect.bIsValid || !SceneLabelsInternal::Touches(A.Rect, Screen)) continue;
 			A.Rect = A.Rect.Overlap(Screen);

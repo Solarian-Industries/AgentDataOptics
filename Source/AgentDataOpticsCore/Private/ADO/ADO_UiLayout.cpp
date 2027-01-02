@@ -379,6 +379,30 @@ namespace ADO_NS
 				return FMath::Max(1, FMath::RoundToInt(E[TextIndex].Rect.GetSize().Y / FMath::Max(1.0f, E[TextIndex].TextPx * 1.2f)));
 			}
 
+			/** Lines one above the other in a row: texts side by side share a line, details under the name add to it. */
+			int32 StackedLines(const FRow& Row) const
+			{
+				TArray<TPair<float, float>> Centers; // height on screen, line height
+				auto AddText = [&](int32 Text)
+				{
+					const int32 Count = LinesOf(Text);
+					const float Step = E[Text].Rect.GetSize().Y / Count;
+					for (int32 k = 0; k < Count; ++k) Centers.Emplace(E[Text].Rect.Min.Y + (k + 0.5f) * Step, Step);
+				};
+				AddText(Row.Label);
+				for (const int32 Detail : Row.Details) AddText(Detail);
+				Centers.Sort([](const TPair<float, float>& A, const TPair<float, float>& B) { return A.Key < B.Key; });
+				int32 Lines = 1;
+				float LineStart = Centers[0].Key;
+				for (const TPair<float, float>& Center : Centers)
+				{
+					if (Center.Key - LineStart < 0.6f * Center.Value) continue;
+					++Lines;
+					LineStart = Center.Key;
+				}
+				return Lines;
+			}
+
 			void MeasureList(int32 Index, const TArray<FRow>& Rows, FUiListReport& List) const
 			{
 				const int32 Scroll = E[Index].Kind == EUiElementKind::Scroll ? Index : FindAncestor(Index, EUiElementKind::Scroll);
@@ -399,19 +423,17 @@ namespace ADO_NS
 					bGrid |= r > 0 && Root.Rect.Min.Y <= E[Rows[r - 1].Root].Rect.Min.Y + 2.0f * Scale;
 
 					int32 RowWords = 0;
-					int32 DetailLines = 0;
 					float FirstDetail = -1.0f;
 					for (const int32 Detail : Row.Details)
 					{
 						RowWords += Words(E[Detail].Text).Num();
-						DetailLines += LinesOf(Detail);
 						if (FirstDetail < 0.0f && Detail > Row.Label && LetterCount(E[Detail].Text) > 0) FirstDetail = E[Detail].Rect.Min.X - Root.Rect.Min.X;
 					}
 					DetailWords.Add(RowWords);
 					// Only rows on screen have wrapped their text, so only their height is real.
 					if (bVisible[Row.Root])
 					{
-						Lines.Add(FMath::Max(LinesOf(Row.Label), DetailLines));
+						Lines.Add(StackedLines(Row));
 						if (FirstDetail >= 0.0f) DetailStarts.Add(FirstDetail);
 					}
 				}
