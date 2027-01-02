@@ -11,10 +11,12 @@
 
 #include "Blueprint/UserWidget.h"
 #include "Brushes/SlateColorBrush.h"
+#include "Brushes/SlateNoResource.h"
 #include "Components/Border.h"
 #include "Components/Button.h"
 #include "Components/CanvasPanel.h"
 #include "Components/CanvasPanelSlot.h"
+#include "Components/EditableTextBox.h"
 #include "Components/HorizontalBox.h"
 #include "Components/HorizontalBoxSlot.h"
 #include "Components/ScrollBox.h"
@@ -300,6 +302,61 @@ bool FADOUiOrganizationTest::RunTest(const FString& Parameters)
 		const ADO_NS::FHudPanel Twice[2] = { { TEXT("A"), FBox2f(FVector2f(0, 0), FVector2f(50, 100)) }, { TEXT("B"), FBox2f(FVector2f(0, 0), FVector2f(60, 100)) } };
 		TestEqual(TEXT("Panels over each other count once"), ADO_NS::HudCoverShare(TArray<ADO_NS::FHudPanel>(Twice, 2), FBox2f(FVector2f(0, 0), FVector2f(100, 100)), &Names), 0.6f, 0.03f);
 		TestEqual(TEXT("The one covering most comes first"), Names[0], FString(TEXT("B")));
+	}
+
+	// 9. A long list needs no groups when a search box sits right above it, also in a menu that fills the screen.
+	for (const bool bAbove : { false, true })
+	{
+		FTestScreen S;
+		UScrollBox* Scroll = S.Make<UScrollBox>(TEXT("LongScroll"));
+		for (int32 i = 0; i < 24; ++i) Scroll->AddChild(S.Button(FString::Printf(TEXT("%c part"), TEXT('A') + i), 20.0f));
+		S.Place(Scroll, 200.0f, 200.0f, 500.0f, 700.0f);
+		S.Place(S.Make<UEditableTextBox>(TEXT("SearchBox")), bAbove ? 200.0f : 1300.0f, bAbove ? 150.0f : 950.0f, 500.0f, 40.0f);
+		const FADOUiOrganizationReport R = S.Judge(*Sub);
+		TestEqual(FString::Printf(TEXT("List needs groups, search box above=%d: %s"), bAbove, *R.SummaryLog), Find(R, TEXT("UI_LIST_NEEDS_GROUPS")) != nullptr, !bAbove);
+	}
+
+	// 10. Rows of several lines that touch: fine when each row is a button with a background of its own.
+	for (const bool bBacked : { false, true })
+	{
+		FTestScreen S;
+		UVerticalBox* List = S.Make<UVerticalBox>(TEXT("TwoLineRows"));
+		for (int32 i = 0; i < 8; ++i)
+		{
+			UVerticalBox* Lines = S.Make<UVerticalBox>();
+			Lines->AddChildToVerticalBox(S.Text(FString::Printf(TEXT("%c module"), TEXT('A') + i), 20.0f));
+			Lines->AddChildToVerticalBox(S.Text(FString::Printf(TEXT("Makes %d power"), i + 3), 20.0f));
+			UButton* Row = S.Make<UButton>();
+			FButtonStyle Style = Row->GetStyle();
+			Style.Normal = bBacked ? FSlateBrush(FSlateColorBrush(FLinearColor(0.1f, 0.15f, 0.2f))) : FSlateBrush(FSlateNoResource());
+			Style.NormalPadding = FMargin(0.0f);
+			Row->SetStyle(Style);
+			Row->SetContent(Lines);
+			List->AddChildToVerticalBox(Row);
+		}
+		S.Place(List, 200.0f, 200.0f);
+		const FADOUiOrganizationReport R = S.Judge(*Sub);
+		TestEqual(FString::Printf(TEXT("Rows run together, own background=%d: %s"), bBacked, *R.SummaryLog), Find(R, TEXT("UI_ROWS_RUN_TOGETHER")) != nullptr, !bBacked);
+	}
+
+	// 11. An icon behind an open window isn't judged for contrast.
+	{
+		TArray<ADO_NS::FUiLayoutElement> Screen;
+		auto Add = [&Screen](const TCHAR* Name, ADO_NS::EUiElementKind Kind, FVector2f Min, FVector2f Max)
+		{
+			ADO_NS::FUiLayoutElement& El = Screen.AddDefaulted_GetRef();
+			El.Name = Name;
+			El.Kind = Kind;
+			El.bHasBacking = true;
+			El.Rect = FBox2f(Min, Max);
+			El.Clip = FBox2f(FVector2f::ZeroVector, FVector2f(1920.0f, 1080.0f));
+		};
+		Add(TEXT("HiddenIcon"), ADO_NS::EUiElementKind::Image, FVector2f(400, 400), FVector2f(440, 440));
+		Add(TEXT("ShownIcon"), ADO_NS::EUiElementKind::Image, FVector2f(1400, 400), FVector2f(1440, 440));
+		Add(TEXT("Window"), ADO_NS::EUiElementKind::Panel, FVector2f(300, 300), FVector2f(900, 900));
+		const TArray<ADO_NS::FUmgHudRegion> Regions = ADO_NS::FindContrastRegions(Screen, 1920, 1080);
+		TestFalse(TEXT("The covered icon is left out"), Regions.ContainsByPredicate([](const ADO_NS::FUmgHudRegion& R) { return R.WidgetName == TEXT("HiddenIcon"); }));
+		TestTrue(TEXT("The one in view is judged"), Regions.ContainsByPredicate([](const ADO_NS::FUmgHudRegion& R) { return R.WidgetName == TEXT("ShownIcon"); }));
 	}
 	return true;
 }
