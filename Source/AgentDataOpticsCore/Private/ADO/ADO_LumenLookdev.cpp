@@ -81,7 +81,7 @@ namespace ADO_NS
 				Name.Contains(TEXT("Backdrop"), ESearchCase::IgnoreCase);
 		}
 
-		static bool IsUnlitFlatPlaneComponent(UStaticMeshComponent* SMC)
+		static bool IsUnlitFlatPlaneComponent(UStaticMeshComponent* SMC, FString* OutUnlitMaterialName = nullptr)
 		{
 			if (!SMC) return false;
 			UStaticMesh* SM = SMC->GetStaticMesh();
@@ -99,6 +99,7 @@ namespace ADO_NS
 				if (Mat && Mat->GetShadingModels().HasShadingModel(MSM_Unlit))
 				{
 					bHasUnlitMaterial = true;
+					if (OutUnlitMaterialName) *OutUnlitMaterialName = Mat->GetName();
 					break;
 				}
 			}
@@ -112,6 +113,55 @@ namespace ADO_NS
 			return (E[2] >= 1.0 && E[1] >= 1.0 && (E[0] <= 2.0 || E[0] <= E[2] * 0.05));
 		}
 
+		/** True when the component is a backdrop that casts shadows or counts in distance field lighting. */
+		static bool FindLightingBackdrop(UStaticMeshComponent* SMC, FLightingBackdrop& Out)
+		{
+			if (!SMC || !SMC->GetStaticMesh()) return false;
+
+			const IConsoleVariable* MdfCVar = IConsoleManager::Get().FindConsoleVariable(TEXT("r.GenerateMeshDistanceFields"));
+			const bool bMeshDistanceFieldsActive = (MdfCVar != nullptr) && (MdfCVar->GetInt() != 0);
+			Out.bCastsShadow = SMC->CastShadow;
+			Out.bInDistanceFieldLighting = bMeshDistanceFieldsActive && SMC->bAffectDistanceFieldLighting;
+			if (!Out.bCastsShadow && !Out.bInDistanceFieldLighting) return false;
+
+			const AActor* Owner = SMC->GetOwner();
+			const FString OwnerName = Owner ? Owner->GetName() : TEXT("Component");
+			Out.ActorLabel = OwnerName;
+#if WITH_EDITOR
+			if (Owner && !Owner->GetActorLabel().IsEmpty()) Out.ActorLabel = Owner->GetActorLabel();
+#endif
+			Out.ComponentPath = FString::Printf(TEXT("%s.%s"), *OwnerName, *SMC->GetName());
+			Out.MeshName = SMC->GetStaticMesh()->GetName();
+			const UMaterialInterface* FirstMaterial = SMC->GetMaterial(0);
+			Out.MaterialName = FirstMaterial ? FirstMaterial->GetName() : TEXT("none");
+
+			if (IsUnlitFlatPlaneComponent(SMC, &Out.MaterialName)) Out.Reason = TEXT("flat plane with an unlit material");
+			else if (IsBackdropNameMatch(Out.ActorLabel)) Out.Reason = TEXT("its label names it a backdrop");
+			else if (IsBackdropNameMatch(OwnerName) || IsBackdropNameMatch(SMC->GetName())) Out.Reason = TEXT("its object name names it a backdrop");
+			else if (IsBackdropNameMatch(Out.MeshName)) Out.Reason = TEXT("its mesh name names it a backdrop");
+			else return false;
+			return true;
+		}
+
+		static FString DescribeBackdrops(const TArray<FLightingBackdrop>& Backdrops)
+		{
+			constexpr int32 MaxNamed = 8;
+			TArray<FString> Lines;
+			for (int32 i = 0; i < FMath::Min(MaxNamed, Backdrops.Num()); ++i)
+			{
+				const FLightingBackdrop& B = Backdrops[i];
+				Lines.Add(FString::Printf(TEXT("%s [%s, mesh %s, material %s, %s: %s]"),
+					*B.ActorLabel, *B.ComponentPath, *B.MeshName, *B.MaterialName, *B.Reason,
+					B.bCastsShadow && B.bInDistanceFieldLighting ? TEXT("shadows and distance field")
+						: B.bCastsShadow ? TEXT("shadows") : TEXT("distance field")));
+			}
+			if (Backdrops.Num() > MaxNamed)
+			{
+				Lines.Add(FString::Printf(TEXT("and %d more"), Backdrops.Num() - MaxNamed));
+			}
+			return FString::Join(Lines, TEXT("; "));
+		}
+
 		static void AuditUnlitBackdropsForShadowAndDfao(
 			AActor* TargetActor,
 			const FVector& SubjectCenter,
@@ -121,7 +171,7 @@ namespace ADO_NS
 			if (!TargetActor || !TargetActor->GetWorld()) return;
 			const double MaxSearchDistCm = FMath::Max(static_cast<double>(SubjectSpanCm) * 15.0, 5000.0);
 
-			auto InspectStaticMeshComp = [&](UStaticMeshComponent* SMC, const FString& OwnerLabel, bool bIsOnTargetActor)
+			auto InspectStaticMeshComp = [&](UStaticMeshComponent* SMC, bool bIsOnTargetActor)
 			{
 				if (!SMC || !SMC->GetStaticMesh() || !SMC->IsRegistered() || !SMC->IsVisible() || SMC->bHiddenInGame || SMC->IsEditorOnly()) return;
 				if (SMC->ComponentHasTag(TEXT("ADO_Ignore"))) return;
@@ -135,26 +185,12 @@ namespace ADO_NS
 					}
 				}
 
-				const FString MeshName = SMC->GetStaticMesh() ? SMC->GetStaticMesh()->GetName() : FString();
-				const bool bIsBackdrop =
-					IsBackdropNameMatch(SMC->GetName()) ||
-					IsBackdropNameMatch(OwnerLabel) ||
-					IsBackdropNameMatch(MeshName) ||
-					IsUnlitFlatPlaneComponent(SMC);
-
-				const IConsoleVariable* MdfCVar = IConsoleManager::Get().FindConsoleVariable(TEXT("r.GenerateMeshDistanceFields"));
-				const bool bMeshDistanceFieldsActive = (MdfCVar != nullptr) && (MdfCVar->GetInt() != 0);
-				const bool bEffectiveDfao = bMeshDistanceFieldsActive && SMC->bAffectDistanceFieldLighting;
-
-				if (bIsBackdrop && (SMC->CastShadow || bEffectiveDfao))
+				FLightingBackdrop Backdrop;
+				if (FindLightingBackdrop(SMC, Backdrop))
 				{
-					++Report.ShadowCastingBackdropCount;
-					Report.ShadowCastingBackdropNames.AddUnique(FString::Printf(
-						TEXT("%s.%s (CastShadow=%d, DFAO=%d)"),
-						*OwnerLabel,
-						*SMC->GetName(),
-						SMC->CastShadow ? 1 : 0,
-						bEffectiveDfao ? 1 : 0));
+					Report.ShadowCastingBackdropCount += Backdrop.bCastsShadow ? 1 : 0;
+					Report.DistanceFieldBackdropCount += Backdrop.bInDistanceFieldLighting ? 1 : 0;
+					Report.Backdrops.Add(MoveTemp(Backdrop));
 				}
 			};
 
@@ -176,19 +212,12 @@ namespace ADO_NS
 				TargetActorSet.Add(TAct);
 				TArray<UStaticMeshComponent*> TargetStaticComps;
 				TAct->GetComponents<UStaticMeshComponent>(TargetStaticComps);
-				FString TargetLabel = TAct->GetName();
-#if WITH_EDITOR
-				if (!TAct->GetActorLabel().IsEmpty() && TAct->GetActorLabel() != TargetLabel)
-				{
-					TargetLabel = FString::Printf(TEXT("%s (%s)"), *TAct->GetActorLabel(), *TargetLabel);
-				}
-#endif
 				for (UStaticMeshComponent* SMC : TargetStaticComps)
 				{
 					if (SMC && !Inspected.Contains(SMC))
 					{
 						Inspected.Add(SMC);
-						InspectStaticMeshComp(SMC, TargetLabel, true);
+						InspectStaticMeshComp(SMC, true);
 					}
 				}
 			}
@@ -200,13 +229,6 @@ namespace ADO_NS
 #if WITH_EDITOR
 				if (Other->IsHiddenEd()) continue;
 #endif
-				FString OtherLabel = Other->GetName();
-#if WITH_EDITOR
-				if (!Other->GetActorLabel().IsEmpty() && Other->GetActorLabel() != OtherLabel)
-				{
-					OtherLabel = FString::Printf(TEXT("%s (%s)"), *Other->GetActorLabel(), *OtherLabel);
-				}
-#endif
 				TArray<UStaticMeshComponent*> OtherComps;
 				Other->GetComponents<UStaticMeshComponent>(OtherComps);
 				for (UStaticMeshComponent* SMC : OtherComps)
@@ -214,7 +236,7 @@ namespace ADO_NS
 					if (SMC && !Inspected.Contains(SMC))
 					{
 						Inspected.Add(SMC);
-						InspectStaticMeshComp(SMC, OtherLabel, false);
+						InspectStaticMeshComp(SMC, false);
 					}
 				}
 			}
@@ -666,7 +688,8 @@ namespace ADO_NS
 		if (CaptureFailureCount > 0 || Report.EvaluatedViewCount < 4) Report.FailureCode = TEXT("LUMEN_CAPTURE_FAILED");
 		else if (Report.bDetectedNanOrInfFireflies) Report.FailureCode = TEXT("LUMEN_NAN_OR_INF_FIREFLIES");
 		else if (Report.bFallbackMaterialDetected) Report.FailureCode = TEXT("WORLD_GRID_FALLBACK_MATERIAL");
-		else if (Report.ShadowCastingBackdropCount > 0) Report.FailureCode = TEXT("LOOKDEV_UNLIT_BACKDROP_CASTS_SHADOW_OR_DFAO");
+		else if (Report.ShadowCastingBackdropCount > 0) Report.FailureCode = TEXT("LOOKDEV_UNLIT_BACKDROP_CASTS_SHADOW");
+		else if (Report.DistanceFieldBackdropCount > 0) Report.FailureCode = TEXT("LOOKDEV_UNLIT_BACKDROP_IN_DISTANCE_FIELD");
 		else if (Report.bDetectedCrushedShadows) Report.FailureCode = TEXT("LUMEN_CRUSHED_SHADOWS_DARKENING");
 		else if (Report.bDetectedNegativeNoVReflectionRisk) Report.FailureCode = TEXT("LUMEN_REFLECTION_NEGATIVE_NOV_NAN_RISK");
 		else if (Report.bDetectedSubGeometricReflectionBlackSpots) Report.FailureCode = TEXT("LUMEN_REFLECTION_SUBGEOMETRIC_BLACK_SPOTS");
@@ -716,13 +739,18 @@ namespace ADO_NS
 		}
 
 		Report.SummaryLog = FString::Printf(
-			TEXT("[AgentDataOptics — LumenLookdev] %s (%s, %d views, Worst=%s, RHI=%s, FgPx=%d) | Lum=%.2f Coal=%.1f%% Snow=%.1f%% Crushed=%.1f%% NegNoV=%.1f%% SubGeoBlk=%.1f%% HdrClip=%.1f%% GrazingGlare=%.1f%% NanPx=%d BackdropsShadow=%d DR=%.1fEV"),
+			TEXT("[AgentDataOptics — LumenLookdev] %s (%s, %d views, Worst=%s, RHI=%s, FgPx=%d) | Lum=%.2f Coal=%.1f%% Snow=%.1f%% Crushed=%.1f%% NegNoV=%.1f%% SubGeoBlk=%.1f%% HdrClip=%.1f%% GrazingGlare=%.1f%% NanPx=%d BackdropsShadow=%d BackdropsDistField=%d DR=%.1fEV"),
 			*Report.TargetName, Report.bPassed ? TEXT("PASS") : *Report.FailureCode,
 			Report.EvaluatedViewCount, *Report.WorstViewName, Report.bUsedHardwareRhi ? TEXT("GPU") : TEXT("CPU"), TotalFgCount,
 			Report.MeanBaseColorLuminance, Report.DarkCoalRatio * 100.0f, Report.BlownSnowRatio * 100.0f,
 			Report.CrushedBlackRatio * 100.0f, Report.NegativeNoVRatio * 100.0f, Report.SubGeometricReflectionBlackSpotRatio * 100.0f,
 			Report.HdrClippedHighlightRatio * 100.0f, Report.GrazingFresnelGlareRatio * 100.0f,
-			Report.NanOrInfPixelCount, Report.ShadowCastingBackdropCount, Report.EstimatedDynamicRangeStops);
+			Report.NanOrInfPixelCount, Report.ShadowCastingBackdropCount, Report.DistanceFieldBackdropCount, Report.EstimatedDynamicRangeStops);
+		if (Report.Backdrops.Num() > 0)
+		{
+			Report.SummaryLog += TEXT(" | Backdrops: ") + LumenLookdevDetail::DescribeBackdrops(Report.Backdrops);
+		}
+
 		return Report;
 	}
 
@@ -2709,30 +2737,14 @@ namespace ADO_NS
 				}
 			}
 
-			// 6. Unlit backdrop casting shadow or DFAO
-			if (UStaticMeshComponent* SMC = Cast<UStaticMeshComponent>(P))
+			// 6. Unlit backdrop casting shadows or counted in distance field lighting
 			{
-				if (SMC->GetStaticMesh())
+				FLightingBackdrop Backdrop;
+				if (LumenLookdevDetail::FindLightingBackdrop(Cast<UStaticMeshComponent>(P), Backdrop))
 				{
-					const FString MeshName = SMC->GetStaticMesh()->GetName();
-					FString OwnerActorLabel;
-#if WITH_EDITOR
-					if (P->GetOwner()) OwnerActorLabel = P->GetOwner()->GetActorLabel();
-#endif
-					const bool bIsBackdrop =
-						LumenLookdevDetail::IsBackdropNameMatch(SMC->GetName()) ||
-						LumenLookdevDetail::IsBackdropNameMatch(OwnerName) ||
-						(!OwnerActorLabel.IsEmpty() && LumenLookdevDetail::IsBackdropNameMatch(OwnerActorLabel)) ||
-						LumenLookdevDetail::IsBackdropNameMatch(MeshName) ||
-						LumenLookdevDetail::IsUnlitFlatPlaneComponent(SMC);
-					const bool bEffectiveBackdropDfao = bMeshDistanceFields && SMC->bAffectDistanceFieldLighting;
-					if (bIsBackdrop && (SMC->CastShadow || bEffectiveBackdropDfao))
-					{
-						++Report.ShadowCastingBackdropCount;
-						Report.ShadowCastingBackdropNames.AddUnique(FString::Printf(
-							TEXT("%s (CastShadow=%d, DFAO=%d)"),
-							*CompLabel, SMC->CastShadow ? 1 : 0, bEffectiveBackdropDfao ? 1 : 0));
-					}
+					Report.ShadowCastingBackdropCount += Backdrop.bCastsShadow ? 1 : 0;
+					Report.DistanceFieldBackdropCount += Backdrop.bInDistanceFieldLighting ? 1 : 0;
+					Report.Backdrops.Add(MoveTemp(Backdrop));
 				}
 			}
 
@@ -3196,8 +3208,13 @@ namespace ADO_NS
 		}
 		if (Report.ShadowCastingBackdropCount > 0)
 		{
-			Report.FailureCodes.AddUnique(TEXT("LOOKDEV_UNLIT_BACKDROP_CASTS_SHADOW_OR_DFAO"));
-			Report.RecommendedActions.Add(TEXT("Disable CastShadow and bAffectDistanceFieldLighting on unlit backdrop/footage plane components."));
+			Report.FailureCodes.AddUnique(TEXT("LOOKDEV_UNLIT_BACKDROP_CASTS_SHADOW"));
+			Report.RecommendedActions.Add(TEXT("Turn off Cast Shadow on the unlit planes and backdrops listed in Backdrops with bCastsShadow."));
+		}
+		if (Report.DistanceFieldBackdropCount > 0)
+		{
+			Report.FailureCodes.AddUnique(TEXT("LOOKDEV_UNLIT_BACKDROP_IN_DISTANCE_FIELD"));
+			Report.RecommendedActions.Add(TEXT("Turn off Affect Distance Field Lighting on the unlit planes and backdrops listed in Backdrops with bInDistanceFieldLighting. It is a separate setting from Cast Shadow."));
 		}
 		if (Report.VsmNaniteSkinnedRigidComponentCount > 0)
 		{
@@ -3281,11 +3298,16 @@ namespace ADO_NS
 			Report.CardSharingCpdCollisionCount, Report.MaskedRefractionHazardMaterialCount,
 			Report.RtShadowCapsuleLeakLightCount, Report.MaskedLandscapeBlockingLumenCount,
 			Report.NiagaraHwrtShadowAliasComponentCount, Report.GroomZeroRbfGlobalInterpCrashComponentCount,
-			Report.ShadowCastingBackdropCount,
+			Report.Backdrops.Num(),
 			Report.VsmNaniteSkinnedRigidComponentCount, Report.VsmNonNaniteGhostShadowComponentCount,
 			Report.VsmDistantPointLightThrashCount, Report.LocalExposurePreExposureHazardVolumeCount,
 			Report.HwrtCubeArrayOpcodeMaterialCount, Report.WaterBodyStaticShadowComponentCount,
 			Report.bDfaoHistoryVelocityOffsetRisk ? 1 : 0, Report.bHzbOcclusionFlushOrStereoRisk ? 1 : 0);
+		if (Report.Backdrops.Num() > 0)
+		{
+			Report.SummaryLog += TEXT(" | Backdrops: ") + LumenLookdevDetail::DescribeBackdrops(Report.Backdrops);
+		}
+
 		return Report;
 	}
 

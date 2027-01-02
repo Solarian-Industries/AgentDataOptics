@@ -1643,6 +1643,23 @@ FADOLocomotionVatReport UAgentDataOpticsSubsystem::RunLocomotionVatDataOptics(
 	return Out;
 }
 
+#if ADO_WITH_LUMEN_LOOKDEV
+static void CopyLightingBackdrops(const TArray<ADO_NS::FLightingBackdrop>& In, TArray<FADOLightingBackdrop>& Out)
+{
+	for (const ADO_NS::FLightingBackdrop& B : In)
+	{
+		FADOLightingBackdrop& Dst = Out.AddDefaulted_GetRef();
+		Dst.ActorLabel = B.ActorLabel;
+		Dst.ComponentPath = B.ComponentPath;
+		Dst.MeshName = B.MeshName;
+		Dst.MaterialName = B.MaterialName;
+		Dst.Reason = B.Reason;
+		Dst.bCastsShadow = B.bCastsShadow;
+		Dst.bInDistanceFieldLighting = B.bInDistanceFieldLighting;
+	}
+}
+#endif
+
 FADOLumenLookdevReport UAgentDataOpticsSubsystem::RunLumenLookdevDataOptics(
 	AActor* TargetActor,
 	int32 Resolution,
@@ -1684,7 +1701,8 @@ FADOLumenLookdevReport UAgentDataOpticsSubsystem::RunLumenLookdevDataOptics(
 	Out.NanOrInfPixelCount = In.NanOrInfPixelCount;
 	Out.ForegroundPixelCount = In.ForegroundPixelCount;
 	Out.ShadowCastingBackdropCount = In.ShadowCastingBackdropCount;
-	Out.ShadowCastingBackdropNames = In.ShadowCastingBackdropNames;
+	Out.DistanceFieldBackdropCount = In.DistanceFieldBackdropCount;
+	CopyLightingBackdrops(In.Backdrops, Out.Backdrops);
 	Out.MeanBaseColorLuminance = In.MeanBaseColorLuminance;
 	Out.DarkCoalRatio = In.DarkCoalRatio;
 	Out.BlownSnowRatio = In.BlownSnowRatio;
@@ -1732,6 +1750,7 @@ FADOLumenLightingHazardsReport UAgentDataOpticsSubsystem::AuditLumenAndRayTracin
 	Out.MaskedLandscapeBlockingLumenCount = In.MaskedLandscapeBlockingLumenCount;
 	Out.NiagaraHwrtShadowAliasComponentCount = In.NiagaraHwrtShadowAliasComponentCount;
 	Out.ShadowCastingBackdropCount = In.ShadowCastingBackdropCount;
+	Out.DistanceFieldBackdropCount = In.DistanceFieldBackdropCount;
 	Out.VsmNaniteSkinnedRigidComponentCount = In.VsmNaniteSkinnedRigidComponentCount;
 	Out.VsmNonNaniteGhostShadowComponentCount = In.VsmNonNaniteGhostShadowComponentCount;
 	Out.VsmDistantPointLightThrashCount = In.VsmDistantPointLightThrashCount;
@@ -1753,7 +1772,7 @@ FADOLumenLightingHazardsReport UAgentDataOpticsSubsystem::AuditLumenAndRayTracin
 	Out.RtShadowCapsuleLeakLightNames = In.RtShadowCapsuleLeakLightNames;
 	Out.MaskedLandscapeNames = In.MaskedLandscapeNames;
 	Out.NiagaraHwrtShadowAliasNames = In.NiagaraHwrtShadowAliasNames;
-	Out.ShadowCastingBackdropNames = In.ShadowCastingBackdropNames;
+	CopyLightingBackdrops(In.Backdrops, Out.Backdrops);
 	Out.VsmNaniteSkinnedRigidNames = In.VsmNaniteSkinnedRigidNames;
 	Out.VsmNonNaniteGhostShadowNames = In.VsmNonNaniteGhostShadowNames;
 	Out.VsmDistantPointLightThrashNames = In.VsmDistantPointLightThrashNames;
@@ -2757,9 +2776,10 @@ FADOUmgHudOpticsReport UAgentDataOpticsSubsystem::RunUmgWidgetDataOptics(
 					static_cast<uint8>(FMath::Min(255, Px.B + 34 * Under / 255)),
 					255);
 			}
-			ADO_NS::DrawUiLayoutFindings(Pixels, SafeW, SafeH, Layout);
+			int32 PictureH = SafeH; // grows by the key drawn below the picture
+			ADO_NS::DrawUiLayoutFindings(Pixels, SafeW, PictureH, Layout);
 			const FString FindingsPath = FPaths::Combine(FPaths::GetPath(OptionalDiagnosticStripPngPath), FPaths::GetBaseFilename(OptionalDiagnosticStripPngPath) + TEXT("_findings.png"));
-			if (ADO_NS::SaveColorBufferToPng(FindingsPath, SafeW, SafeH, Pixels))
+			if (ADO_NS::SaveColorBufferToPng(FindingsPath, SafeW, PictureH, Pixels))
 			{
 				Out.Organization.FindingsPngPath = FPaths::ConvertRelativePathToFull(FindingsPath);
 			}
@@ -3387,6 +3407,8 @@ FADOPerfOpticsReport UAgentDataOpticsSubsystem::RunFramePerformanceDataOptics(
 	FVector OptionalCameraLocation,
 	FRotator OptionalCameraRotation,
 	float CameraFovDeg,
+	int32 WindowWidth,
+	int32 WindowHeight,
 	UObject* OptionalWorldContext)
 {
 	FADOPerfOpticsReport Out;
@@ -3446,6 +3468,7 @@ FADOPerfOpticsReport UAgentDataOpticsSubsystem::RunFramePerformanceDataOptics(
 	Config.CameraLocation = OptionalCameraLocation;
 	Config.CameraRotation = OptionalCameraRotation;
 	Config.CameraFovDeg = CameraFovDeg;
+	Config.RequestedResolution = FIntPoint(WindowWidth, WindowHeight);
 
 	const ADO_NS::FPerfOpticsReport In = ADO_NS::RunFramePerformanceDataOptics(World, Config);
 
@@ -3467,6 +3490,7 @@ FADOPerfOpticsReport UAgentDataOpticsSubsystem::RunFramePerformanceDataOptics(
 	Out.MedianStepMs = In.MedianStepMs;
 	Out.MedianRhiThreadMs = In.MedianRhiThreadMs;
 	Out.MedianGpuMs = In.MedianGpuMs;
+	Out.GpuTimeSource = In.GpuTimeSource;
 	Out.PrimaryBottleneckThread = In.PrimaryBottleneckThread;
 	Out.TotalProfiledGpuMs = In.TotalProfiledGpuMs;
 	Out.TopSelfPassName = In.TopSelfPassName;
@@ -3502,6 +3526,9 @@ FADOPerfOpticsReport UAgentDataOpticsSubsystem::RunFramePerformanceDataOptics(
 	Out.ShaderComplexityHotspotFraction = In.ShaderComplexityHotspotFraction;
 	Out.QuadOverdrawMean = In.QuadOverdrawMean;
 	Out.QuadOverdrawHotspotFraction = In.QuadOverdrawHotspotFraction;
+	Out.bShaderComplexityMeasured = In.bShaderComplexityMeasured;
+	Out.bQuadOverdrawMeasured = In.bQuadOverdrawMeasured;
+	Out.Warnings = In.Warnings;
 	Out.TotalVisibleMeshComponents = In.TotalVisibleMeshComponents;
 	Out.ActiveMeshDeformerCount = In.ActiveMeshDeformerCount;
 	Out.ActiveMeshDeformerVertices = In.ActiveMeshDeformerVertices;
@@ -3551,6 +3578,10 @@ FADOPerfOpticsReport UAgentDataOpticsSubsystem::RunFramePerformanceDataOptics(
 	}
 	Out.GpuAdapterName = In.GpuAdapterName;
 	Out.ViewportResolution = In.ViewportResolution;
+	Out.MapName = In.MapName;
+	Out.CameraLocation = In.CameraLocation;
+	Out.CameraRotation = In.CameraRotation;
+	Out.CameraFovDeg = In.CameraFovDeg;
 	Out.ScreenPercentage = In.ScreenPercentage;
 	Out.bHwrtEnabled = In.bHwrtEnabled;
 	Out.ScalabilitySummary = In.ScalabilitySummary;
@@ -3707,6 +3738,8 @@ FADOPerfOpticsDiffReport UAgentDataOpticsSubsystem::CompareFramePerformanceOptic
 
 	Out.bValid = In.bValid;
 	Out.bRegressed = In.bRegressed;
+	Out.bLikeForLike = In.bLikeForLike;
+	Out.SceneDifferences = In.SceneDifferences;
 	Out.BaselineMedianFrameMs = In.BaselineMedianFrameMs;
 	Out.CurrentMedianFrameMs = In.CurrentMedianFrameMs;
 	Out.DeltaMedianFrameMs = In.DeltaMedianFrameMs;
@@ -5803,8 +5836,8 @@ FString UAgentDataOpticsSubsystem::GetAgentCapabilitiesJson() const
 	Lenses.Add(MakeLens(TEXT("inspect_destructible_data_optics"), TEXT("GeometryCollection intact RootProxy pinhole, depth pop & internal fracture fallback material check"), TEXT("mm pop, cm dispersion"), TEXT("Check success, intact_root_proxy_pinhole_pixels, root_proxy_to_collection_surface_pop_mm, internal_fracture_face_fallback_detected, fallback_material_detected")));
 	Lenses.Add(MakeLens(TEXT("run_level_grounding_data_optics"), TEXT("Multi-footprint raycast + software triangle fallback detecting floating, sunk, or unsupported props (trailing optional_world_context defaults to None, resolving from target_actors or active Editor world)"), TEXT("mm gap (+ floating, - sunk), deg slope"), TEXT("Check passed, floating_actor_count, sunk_actor_count, unsupported_actor_count, worst_floating_gap_mm, worst_sunk_depth_mm, worst_actor_name")));
 	Lenses.Add(MakeLens(TEXT("run_locomotion_vat_data_optics"), TEXT("Per-foot planted stance skate (foot_l/foot_r bones or L/R clusters), frozen motion & skinning/VAT spikes"), TEXT("cm disp, mm jump, cm/s foot slide"), TEXT("SKINNING_OR_VAT_SPIKE_EXPLOSION, FROZEN_LOCOMOTION_OR_VAT, FOOT_SKATE_SLIP")));
-	Lenses.Add(MakeLens(TEXT("run_lumen_lookdev_data_optics"), TEXT("4-angle polar-included orbit (0/120/240 deg + Overhead -65 deg) HDR NaN fireflies, coal/snow albedo traps, HDR clipping, grazing Fresnel glare, normal-vs-depth reflection black spots (UE-350323: NegativeNoVRatio & SubGeometricReflectionBlackSpotRatio), optional crushed-shadow darkening bound, and nearby unlit/image-plane backdrop CastShadow/DFAO audit (UE 5.9 Known Issue #5)"), TEXT("0..1 ratios, EV dynamic range, backdrop count"), TEXT("LUMEN_CAPTURE_FAILED, LUMEN_NO_FOREGROUND_PIXELS, LUMEN_NAN_OR_INF_FIREFLIES, WORLD_GRID_FALLBACK_MATERIAL, LOOKDEV_UNLIT_BACKDROP_CASTS_SHADOW_OR_DFAO, LUMEN_CRUSHED_SHADOWS_DARKENING, LUMEN_REFLECTION_NEGATIVE_NOV_NAN_RISK, LUMEN_REFLECTION_SUBGEOMETRIC_BLACK_SPOTS, LUMEN_GRAZING_FRESNEL_GLARE, LUMEN_HDR_HIGHLIGHT_CLIPPING, LUMEN_COAL_ALBEDO_TRAP, LUMEN_SNOW_ALBEDO_TRAP")));
-	Lenses.Add(MakeLens(TEXT("audit_lumen_and_ray_tracing_scene_hazards"), TEXT("Scene-wide Light Director / Lumen / VSM / Local Exposure / HWRT / Classic RT Shadows / DFAO / HZB / Groom RDG / Material-Usage hazard audit (works under GPU & -NullRHI, zero extra UE plugin deps): UE-313528 Nanite CPD Card Sharing, HWRT masked refraction phantom ray / 2x sky, Classic RT capsule SourceLength leak, UE-347428 masked Landscape VertexMask=0, Niagara HWRT MeshCards aliasing, unlit/floating-text shadow casters, UE-328823 Nanite Skinned Rigid VSM thrash, UE-384626 Non-Nanite VSM ghost shadows, UE-351204 distant PointLight VSM thrash, UE-327117 Local Exposure PreExposure swings, UE-263190 HWRT TextureCubeArray Sample opcode error, UE-238815 WaterBody static shadows, UE-261854 Non-Lumen DFAO velocity UV offset, UE-347709/UE-347065 HZB occlusion flush/stereo culling, zero-RBF GlobalInterpolation Groom D3D12 RDG crash, Skinned-Nanite+Masked+Morph RHIThread crash, dynamic masked follower HWRT SBT crash, read-only GetUsageByFlag missing EMaterialUsage, and VSM <5mm conformal follower self-shadow diamonds"), TEXT("counts, lists, recommended actions"), TEXT("LUMEN_HAZARDS_INVALID_TARGET, LUMEN_CARD_SHARING_CPD_COLLISION, LUMEN_HWRT_MASKED_REFRACTION_PHANTOM_RAY_RISK, RT_SHADOWS_CAPSULE_SOURCE_LENGTH_LEAK_RISK, LUMEN_HWRT_MASKED_LANDSCAPE_SHADOW_BLOCK, LUMEN_DYNAMIC_RT_NIAGARA_MESHCARDS_ALIAS_RISK, LOOKDEV_UNLIT_BACKDROP_CASTS_SHADOW_OR_DFAO, FLOATING_DEBUG_TEXT_OR_WIDGET_CASTS_SHADOW, VSM_NANITE_SKINNED_RIGID_INVALIDATION_RISK, VSM_NONNANITE_UNREFERENCED_GHOST_SHADOW_RISK, VSM_DISTANT_POINT_LIGHT_CACHE_THRASH_RISK, VSM_CONFORMAL_FOLLOWER_SELF_SHADOW_DIAMOND_RISK, LOCAL_EXPOSURE_PREEXPOSURE_SWING_RISK, HWRT_TEXTURE_CUBE_ARRAY_SAMPLE_OPCODE_ERROR, HWRT_SKINNED_NANITE_MASKED_MORPHTARGET_CRASH_RISK, HWRT_DYNAMIC_MASKED_FOLLOWER_SBT_RISK, MATERIAL_MISSING_REQUIRED_USAGE_FLAG, WATER_BODY_STATIC_SHADOW_BAKE_RISK, DFAO_HISTORY_VELOCITY_UV_OFFSET_RISK, HZB_OCCLUSION_FLUSH_OR_STEREO_RISK, GROOM_GLOBAL_INTERP_ZERO_RBF_RDG_CRASH_HAZARD")));
+	Lenses.Add(MakeLens(TEXT("run_lumen_lookdev_data_optics"), TEXT("4-angle polar-included orbit (0/120/240 deg + Overhead -65 deg) HDR NaN fireflies, coal/snow albedo traps, HDR clipping, grazing Fresnel glare, normal-vs-depth reflection black spots (UE-350323: NegativeNoVRatio & SubGeometricReflectionBlackSpotRatio), optional crushed-shadow darkening bound, and nearby unlit/image-plane backdrop CastShadow/DFAO audit (UE 5.9 Known Issue #5)"), TEXT("0..1 ratios, EV dynamic range, backdrop count"), TEXT("LUMEN_CAPTURE_FAILED, LUMEN_NO_FOREGROUND_PIXELS, LUMEN_NAN_OR_INF_FIREFLIES, WORLD_GRID_FALLBACK_MATERIAL, LOOKDEV_UNLIT_BACKDROP_CASTS_SHADOW, LOOKDEV_UNLIT_BACKDROP_IN_DISTANCE_FIELD, LUMEN_CRUSHED_SHADOWS_DARKENING, LUMEN_REFLECTION_NEGATIVE_NOV_NAN_RISK, LUMEN_REFLECTION_SUBGEOMETRIC_BLACK_SPOTS, LUMEN_GRAZING_FRESNEL_GLARE, LUMEN_HDR_HIGHLIGHT_CLIPPING, LUMEN_COAL_ALBEDO_TRAP, LUMEN_SNOW_ALBEDO_TRAP")));
+	Lenses.Add(MakeLens(TEXT("audit_lumen_and_ray_tracing_scene_hazards"), TEXT("Scene-wide Light Director / Lumen / VSM / Local Exposure / HWRT / Classic RT Shadows / DFAO / HZB / Groom RDG / Material-Usage hazard audit (works under GPU & -NullRHI, zero extra UE plugin deps): UE-313528 Nanite CPD Card Sharing, HWRT masked refraction phantom ray / 2x sky, Classic RT capsule SourceLength leak, UE-347428 masked Landscape VertexMask=0, Niagara HWRT MeshCards aliasing, unlit/floating-text shadow casters, UE-328823 Nanite Skinned Rigid VSM thrash, UE-384626 Non-Nanite VSM ghost shadows, UE-351204 distant PointLight VSM thrash, UE-327117 Local Exposure PreExposure swings, UE-263190 HWRT TextureCubeArray Sample opcode error, UE-238815 WaterBody static shadows, UE-261854 Non-Lumen DFAO velocity UV offset, UE-347709/UE-347065 HZB occlusion flush/stereo culling, zero-RBF GlobalInterpolation Groom D3D12 RDG crash, Skinned-Nanite+Masked+Morph RHIThread crash, dynamic masked follower HWRT SBT crash, read-only GetUsageByFlag missing EMaterialUsage, and VSM <5mm conformal follower self-shadow diamonds"), TEXT("counts, lists, recommended actions"), TEXT("LUMEN_HAZARDS_INVALID_TARGET, LUMEN_CARD_SHARING_CPD_COLLISION, LUMEN_HWRT_MASKED_REFRACTION_PHANTOM_RAY_RISK, RT_SHADOWS_CAPSULE_SOURCE_LENGTH_LEAK_RISK, LUMEN_HWRT_MASKED_LANDSCAPE_SHADOW_BLOCK, LUMEN_DYNAMIC_RT_NIAGARA_MESHCARDS_ALIAS_RISK, LOOKDEV_UNLIT_BACKDROP_CASTS_SHADOW, LOOKDEV_UNLIT_BACKDROP_IN_DISTANCE_FIELD, FLOATING_DEBUG_TEXT_OR_WIDGET_CASTS_SHADOW, VSM_NANITE_SKINNED_RIGID_INVALIDATION_RISK, VSM_NONNANITE_UNREFERENCED_GHOST_SHADOW_RISK, VSM_DISTANT_POINT_LIGHT_CACHE_THRASH_RISK, VSM_CONFORMAL_FOLLOWER_SELF_SHADOW_DIAMOND_RISK, LOCAL_EXPOSURE_PREEXPOSURE_SWING_RISK, HWRT_TEXTURE_CUBE_ARRAY_SAMPLE_OPCODE_ERROR, HWRT_SKINNED_NANITE_MASKED_MORPHTARGET_CRASH_RISK, HWRT_DYNAMIC_MASKED_FOLLOWER_SBT_RISK, MATERIAL_MISSING_REQUIRED_USAGE_FLAG, WATER_BODY_STATIC_SHADOW_BAKE_RISK, DFAO_HISTORY_VELOCITY_UV_OFFSET_RISK, HZB_OCCLUSION_FLUSH_OR_STEREO_RISK, GROOM_GLOBAL_INTERP_ZERO_RBF_RDG_CRASH_HAZARD")));
 	Lenses.Add(MakeLens(TEXT("auto_fix_lumen_card_sharing_for_custom_primitive_data"), TEXT("Stock-UE-5.9 one-call AutoFix for UE-313528 (Nanite Custom Primitive Data Lumen Card Sharing collisions): injects an idempotent zero-shader-cost disconnected ActorPositionWS node into offending user materials (dead-code-eliminated by HLSL compiler while disabling card sharing ONLY for CPD materials), or toggles r.LumenScene.SurfaceCache.DetectCardSharingCompatibility=0 when use_global_cvar_fallback=True"), TEXT("before/after collision counts, fixed materials"), TEXT("Returns success, before_collision_count, after_collision_count, fixed_material_count, skipped_read_only_engine_material_count")));
 	Lenses.Add(MakeLens(TEXT("run_umg_hud_png_data_optics"), TEXT("Ultrawide 32:9 centered 16:9 safe-zone, Snow/Dungeon WCAG, local internal panel-vs-text WCAG p10 & hover jitter"), TEXT("px shift, 0..1 leak ratio, WCAG ratio"), TEXT("HUD_PNG_LOAD_FAILED, HUD_HOVER_PNG_LOAD_FAILED, HUD_HOVER_DIMENSION_MISMATCH, HUD_INVALID_BUFFER, HUD_EMPTY_TRANSPARENT_CANVAS, ULTRAWIDE_OUTER_WING_SAFEZONE_LEAK, HUD_HOVER_LAYOUT_JITTER, HUD_LOW_INTERNAL_TEXT_CONTRAST, HUD_LOW_WCAG_CONTRAST")));
 	Lenses.Add(MakeLens(TEXT("run_umg_widget_data_optics"), TEXT("Live offscreen FWidgetRenderer capture of any UWidget (UUserWidget, UCanvasPanel, UBorder, etc.) -> full UMG/HUD optics check (requires hardware RHI + initialized Slate), plus Organization: names the widgets that make the screen hard to read or search (long, wordy, ragged or hidden lists, small/cut-off/overlapping text, crowding, focus order) with a rough time to find an item"), TEXT("px width/height, WCAG ratio"), TEXT("HUD_NULL_WIDGET, HUD_REQUIRES_HARDWARE_RHI, HUD_REQUIRES_SLATE_APPLICATION, HUD_RENDER_TARGET_FAILED, HUD_READBACK_FAILED, HUD_INVALID_BUFFER, HUD_EMPTY_TRANSPARENT_CANVAS, ULTRAWIDE_OUTER_WING_SAFEZONE_LEAK, HUD_LOW_INTERNAL_TEXT_CONTRAST, HUD_LOW_SHAPE_CONTRAST, HUD_LOW_WCAG_CONTRAST, HUD_POORLY_ORGANIZED")));

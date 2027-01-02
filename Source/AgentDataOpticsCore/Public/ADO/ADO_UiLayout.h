@@ -120,8 +120,11 @@ namespace ADO_NS
 	/** Where text and bare shapes (icons, buttons without a label) are on screen, for RunUmgHudBufferDataOptics. */
 	ADO_API TArray<FUmgHudRegion> FindContrastRegions(const TArray<FUiLayoutElement>& Elements, int32 Width, int32 Height);
 
-	/** Outlines each finding on a picture of the same size and numbers it by its place in Findings, from 1. */
-	ADO_API void DrawUiLayoutFindings(TArray<FColor>& Pixels, int32 Width, int32 Height, const FUiLayoutReport& Report);
+	/**
+	 * Outlines each finding on a picture of the same size and numbers it by its place in Findings, from 1.
+	 * Adds a key below the picture that says what each number means; InOutHeight returns the taller height.
+	 */
+	ADO_API void DrawUiLayoutFindings(TArray<FColor>& Pixels, int32 Width, int32& InOutHeight, const FUiLayoutReport& Report);
 }
 
 #endif // ADO_WITH_UMG_HUD

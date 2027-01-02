@@ -36,6 +36,8 @@ public class AgentDataOpticsCore : ModuleRules
 			"ImageWrapper",
 			"Json",
 			"JsonUtilities",
+			"Slate",
+			"SlateCore",
 			"MeshDescription",
 			"StaticMeshDescription",
 			"SkeletalMeshDescription",

@@ -2488,13 +2488,17 @@ bool FADOLumenLookdevUnlitBackdropAuditTest::RunTest(const FString& Parameters)
 	BackdropActor->SetActorScale3D(FVector(3.0, 3.0, 1.0));
 	BackdropComp->RegisterComponent();
 
-	// 1. Shadow/DFAO-casting unlit plane MUST FAIL LOOKDEV_UNLIT_BACKDROP_CASTS_SHADOW_OR_DFAO
+	// 1. An unlit plane that casts shadows and counts in distance field lighting fails, and is described
 	const FADOLumenLookdevReport FailRep = Sub->RunLumenLookdevDataOptics(SubjectActor, 128);
 	TestFalse(TEXT("Unlit backdrop casting shadows/DFAO fails LumenLookdev audit"), FailRep.bPassed);
-	TestEqual(TEXT("FailureCode is LOOKDEV_UNLIT_BACKDROP_CASTS_SHADOW_OR_DFAO"),
-		FailRep.FailureCode, FString(TEXT("LOOKDEV_UNLIT_BACKDROP_CASTS_SHADOW_OR_DFAO")));
+	TestEqual(TEXT("FailureCode is LOOKDEV_UNLIT_BACKDROP_CASTS_SHADOW"),
+		FailRep.FailureCode, FString(TEXT("LOOKDEV_UNLIT_BACKDROP_CASTS_SHADOW")));
 	TestEqual(TEXT("ShadowCastingBackdropCount == 1"), FailRep.ShadowCastingBackdropCount, 1);
-	TestEqual(TEXT("ShadowCastingBackdropNames has 1 entry"), FailRep.ShadowCastingBackdropNames.Num(), 1);
+	if (TestEqual(TEXT("Backdrops has 1 entry"), FailRep.Backdrops.Num(), 1))
+	{
+		TestEqual(TEXT("Backdrop mesh is named"), FailRep.Backdrops[0].MeshName, FString(TEXT("Plane")));
+		TestTrue(TEXT("Backdrop casts shadows"), FailRep.Backdrops[0].bCastsShadow);
+	}
 
 	// 2. Disabling CastShadow & bAffectDistanceFieldLighting -> PASS!
 	BackdropComp->CastShadow = false;
@@ -2663,8 +2667,7 @@ bool FADOBugHunt2RegressionsTest::RunTest(const FString& Parameters)
 		TestTrue(FString::Printf(TEXT("Hidden-in-game & null-mesh Backdrop components pass LumenLookdev (%s)"), *BackdropRep.SummaryLog),
 			BackdropRep.bPassed);
 		TestEqual(TEXT("ShadowCastingBackdropCount == 0 for hidden/null-mesh backdrops"), BackdropRep.ShadowCastingBackdropCount, 0);
-		TestNotEqual(TEXT("FailureCode is not LOOKDEV_UNLIT_BACKDROP_CASTS_SHADOW_OR_DFAO"),
-			BackdropRep.FailureCode, FString(TEXT("LOOKDEV_UNLIT_BACKDROP_CASTS_SHADOW_OR_DFAO")));
+		TestEqual(TEXT("DistanceFieldBackdropCount == 0 for hidden/null-mesh backdrops"), BackdropRep.DistanceFieldBackdropCount, 0);
 	}
 
 	// (d) TopologyAudit: fine watertight mesh (0.3 mm edges) NOT falsely flagged as TOPO_UNWELDED_SEAMS,
@@ -5466,12 +5469,23 @@ bool FADOStarshipTroopersWaveBRegressionsTest::RunTest(const FString& Parameters
 			ScopedMdf.OverrideInt(TEXT("r.GenerateMeshDistanceFields"), 0);
 			const FADOLumenLightingHazardsReport NoMdfRep = Sub->AuditLumenAndRayTracingSceneHazards(BackdropActor);
 			TestEqual(TEXT("Backdrop with CastShadow=false, DFAO=true does not false-positive when r.GenerateMeshDistanceFields==0"),
-				NoMdfRep.ShadowCastingBackdropCount, 0);
+				NoMdfRep.Backdrops.Num(), 0);
 
 			ScopedMdf.OverrideInt(TEXT("r.GenerateMeshDistanceFields"), 1);
 			const FADOLumenLightingHazardsReport WithMdfRep = Sub->AuditLumenAndRayTracingSceneHazards(BackdropActor);
 			TestEqual(TEXT("Backdrop with CastShadow=false, DFAO=true IS flagged when r.GenerateMeshDistanceFields==1"),
-				WithMdfRep.ShadowCastingBackdropCount, 1);
+				WithMdfRep.DistanceFieldBackdropCount, 1);
+			TestTrue(TEXT("Distance field code is reported"), WithMdfRep.FailureCodes.Contains(TEXT("LOOKDEV_UNLIT_BACKDROP_IN_DISTANCE_FIELD")));
+			TestFalse(TEXT("Shadow code is not reported when shadows are off"), WithMdfRep.FailureCodes.Contains(TEXT("LOOKDEV_UNLIT_BACKDROP_CASTS_SHADOW")));
+			if (TestEqual(TEXT("Backdrops has 1 entry"), WithMdfRep.Backdrops.Num(), 1))
+			{
+				const FADOLightingBackdrop& Found = WithMdfRep.Backdrops[0];
+				TestEqual(TEXT("Backdrop label"), Found.ActorLabel, BackdropActor->GetActorLabel());
+				TestEqual(TEXT("Backdrop mesh"), Found.MeshName, FString(TEXT("Plane")));
+				TestEqual(TEXT("Backdrop material"), Found.MaterialName, UnlitMat->GetName());
+				TestFalse(TEXT("Backdrop casts no shadow"), Found.bCastsShadow);
+				TestTrue(TEXT("Backdrop says why"), Found.Reason.Contains(TEXT("unlit")));
+			}
 		}
 
 		// Vertex-only WPO CubeArray & statically inactive StaticSwitch branch must NOT false-positive UE-263190
@@ -8016,6 +8030,40 @@ bool FADOPerfOpticsJsonParsingDiffAndInventoryTest::RunTest(const FString& Param
 		const ADO_NS::FPerfOpticsDiffReport ZeroSpikeDiff = ADO_NS::CompareFramePerformanceReports(ZeroBase, Base, 10.0f);
 		TestTrue(TEXT("Near-zero baseline jumping to 50 ms flags bRegressed=true"), ZeroSpikeDiff.bRegressed);
 
+		// Like for like: the same scene says so; a busier scene, moved camera or other window size is named.
+		{
+			ADO_NS::FPerfOpticsReport SceneA = Base;
+			SceneA.MapName = TEXT("/Game/Maps/Start");
+			SceneA.ViewportResolution = FIntPoint(1920, 1080);
+			SceneA.CameraLocation = FVector(100.0, 200.0, 300.0);
+			SceneA.CameraFovDeg = 90.0f;
+			SceneA.GpuTimeSource = TEXT("PerFrame");
+			SceneA.DrawCalls = 141;
+			SceneA.TotalVisibleMeshComponents = 60;
+			SceneA.Warnings = { TEXT("A note") };
+			ADO_NS::FPerfOpticsReport SceneB = SceneA;
+			SceneB.MedianFrameMs = 60.0f;
+			const FString SceneAJson = ADO_NS::SerializePerfOpticsReportToJson(SceneA);
+			const FADOPerfOpticsDiffReport Same = Sub->CompareFramePerformanceOptics(SceneAJson, ADO_NS::SerializePerfOpticsReportToJson(SceneB), 10.0f);
+			TestTrue(FString::Printf(TEXT("Same scene is like for like (%s)"), *Same.SummaryLog), Same.bLikeForLike);
+			TestTrue(TEXT("Same scene, slower, is a regression"), Same.bRegressed);
+
+			SceneB.DrawCalls = 240;
+			SceneB.ViewportResolution = FIntPoint(992, 550);
+			SceneB.CameraLocation.X += 500.0;
+			SceneB.GpuTimeSource = TEXT("LastFrameCounter");
+			const FADOPerfOpticsDiffReport Other = Sub->CompareFramePerformanceOptics(SceneAJson, ADO_NS::SerializePerfOpticsReportToJson(SceneB), 10.0f);
+			TestFalse(TEXT("Different scene is not like for like"), Other.bLikeForLike);
+			TestEqual(FString::Printf(TEXT("All four differences are named (%s)"), *Other.SummaryLog), Other.SceneDifferences.Num(), 4);
+			TestTrue(TEXT("Summary says it isn't like for like"), Other.SummaryLog.Contains(TEXT("NOT LIKE FOR LIKE")));
+
+			ADO_NS::FPerfOpticsReport SceneRead;
+			ADO_NS::DeserializePerfOpticsReportFromJson(SceneAJson, SceneRead);
+			TestEqual(TEXT("Map survives saving"), SceneRead.MapName, SceneA.MapName);
+			TestEqual(TEXT("Warnings survive saving"), SceneRead.Warnings.Num(), 1);
+			TestFalse(TEXT("Reports without a map can't be called like for like"), Sub->CompareFramePerformanceOptics(BaseJson, BaseJson, 10.0f).bLikeForLike);
+		}
+
 		const FADOPerfOpticsDiffReport DiffMalformed = Sub->CompareFramePerformanceOptics(TEXT("not_valid_json"), OptJson, 10.0f);
 		TestFalse(TEXT("Malformed baseline JSON fails closed"), DiffMalformed.bValid);
 		const FADOPerfOpticsDiffReport DiffEmptyObj = Sub->CompareFramePerformanceOptics(TEXT("{}"), OptJson, 10.0f);
@@ -8096,7 +8144,7 @@ bool FADOPerfOpticsJsonParsingDiffAndInventoryTest::RunTest(const FString& Param
 		{
 			const FADOPerfOpticsReport WorldlessRep = Sub->RunFramePerformanceDataOptics(
 				1, 2, 33.333f, false, TEXT(""), TEXT(""), 256, 40.0f, 0.20f, 0.20f,
-				false, FVector::ZeroVector, FRotator::ZeroRotator, 60.0f, WorldlessAsset);
+				false, FVector::ZeroVector, FRotator::ZeroRotator, 60.0f, 0, 0, WorldlessAsset);
 			TestFalse(TEXT("Unresolved explicit OptionalWorldContext fails closed"), WorldlessRep.bPassed);
 			TestEqual(TEXT("Unresolved explicit OptionalWorldContext emits PERF_INVALID_WORLD"), WorldlessRep.FailureCode, FString(TEXT("PERF_INVALID_WORLD")));
 		}
@@ -8188,6 +8236,8 @@ bool FADOPerfOpticsJsonParsingDiffAndInventoryTest::RunTest(const FString& Param
 			FVector::ZeroVector,
 			FRotator::ZeroRotator,
 			60.0f,
+			/*WindowWidth=*/0,
+			/*WindowHeight=*/0,
 			World);
 
 		TestEqual(TEXT("SampledFrameCount == 4"), Rep.SampledFrameCount, 4);

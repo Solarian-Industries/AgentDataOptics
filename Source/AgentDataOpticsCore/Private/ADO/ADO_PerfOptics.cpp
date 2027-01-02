@@ -61,6 +61,7 @@
 #include "Serialization/JsonWriter.h"
 #include "ShaderPipelineCache.h"
 #include "ShowFlags.h"
+#include "Slate/SceneViewport.h"
 #include "StaticMeshResources.h"
 #include "Stats/StatsData.h"
 #include "UObject/StrongObjectPtr.h"
@@ -73,6 +74,7 @@
 #include "EditorViewportClient.h"
 #include "LevelEditorViewport.h"
 #include "MeshDescription.h"
+#include "ShaderCompiler.h"
 #include "Rendering/SkeletalMeshLODModel.h"
 #include "Rendering/SkeletalMeshModel.h"
 #endif
@@ -1065,6 +1067,7 @@ namespace ADO_NS
 			int32 LastDrawCalls = 0;
 			int32 LastPrimitives = 0;
 			bool bWorldInvalidated = false;
+			const TCHAR* GpuTimeSource = TEXT("None");
 		};
 
 		// Ticks one component's animation and cloth in a world that is not playing. Mirrors the other cloth lenses: the
@@ -1460,6 +1463,7 @@ namespace ADO_NS
 						Batch.FrameMs[i] = FMath::Max(Batch.FrameMs[i], SlotGpuMs);
 					}
 					Batch.GpuMs = MoveTemp(ValidGpuMs);
+					Batch.GpuTimeSource = TEXT("PerFrame");
 				}
 				else
 				{
@@ -1468,6 +1472,7 @@ namespace ADO_NS
 					const float FallbackGpuMs = (RawCycles > 0) ? FPlatformTime::ToMilliseconds(RawCycles) : 0.0f;
 					if (FallbackGpuMs > 0.0f)
 					{
+						Batch.GpuTimeSource = TEXT("LastFrameCounter");
 						for (int32 i = 0; i < Batch.GpuMs.Num(); ++i)
 						{
 							Batch.GpuMs[i] = FallbackGpuMs;
@@ -1688,7 +1693,10 @@ namespace ADO_NS
 			float& OutShaderMeanNorm,
 			float& OutShaderHotspotFrac,
 			float& OutQuadMean,
-			float& OutQuadHotspotFrac)
+			float& OutQuadHotspotFrac,
+			bool& bOutShaderMeasured,
+			bool& bOutQuadMeasured,
+			bool& bOutShadersStillCompiling)
 		{
 			const int32 TileSize = StripRes;
 			OutBeautyPanel.Init(FColor(10, 14, 18, 255), TileSize * TileSize);
@@ -1698,6 +1706,9 @@ namespace ADO_NS
 			OutShaderHotspotFrac = 0.0f;
 			OutQuadMean = 0.0f;
 			OutQuadHotspotFrac = 0.0f;
+			bOutShaderMeasured = false;
+			bOutQuadMeasured = false;
+			bOutShadersStillCompiling = false;
 
 			if (!IsValid(World) || !bHardwareRhi || !World->Scene)
 			{
@@ -1830,6 +1841,30 @@ namespace ADO_NS
 				}
 			}
 
+#if WITH_EDITOR
+			// A mesh whose debug shader isn't compiled yet is left out of these views, which makes it look free. Drawing
+			// each view once requests the shaders; then wait for them, within a limit, before taking the readings.
+			if (GShaderCompilingManager != nullptr)
+			{
+				for (const EViewModeIndex Mode : { VMI_ShaderComplexity, VMI_QuadOverdraw })
+				{
+					CapComp->CaptureSource = ESceneCaptureSource::SCS_FinalColorLDR;
+					CapComp->ShowFlags = FEngineShowFlags(ESFIM_Editor);
+					ApplyViewMode(Mode, /*bPerspective=*/true, CapComp->ShowFlags);
+					CapComp->PostProcessBlendWeight = 0.0f;
+					CapComp->CaptureScene();
+				}
+				FlushRenderingCommands();
+				const double DeadlineSec = FPlatformTime::Seconds() + 30.0;
+				while (GShaderCompilingManager->IsCompiling() && FPlatformTime::Seconds() < DeadlineSec)
+				{
+					GShaderCompilingManager->ProcessAsyncResults(/*bLimitExecutionTime=*/false, /*bBlockOnGlobalShaderCompletion=*/false);
+					FPlatformProcess::Sleep(0.02f);
+				}
+				bOutShadersStillCompiling = GShaderCompilingManager->IsCompiling();
+			}
+#endif
+
 			// 2. Shader Complexity panel: raw float32 (PS/Budget, VS/Budget, Overdraw) via SCS_SceneColorHDR
 			//    (zero HUD crosshair / bottom legend pollution!).
 			{
@@ -1872,6 +1907,7 @@ namespace ADO_NS
 						if (MaxRawR > 1.0e-4f && ActivePx > 0)
 						{
 							bGotRawShaderComplexity = true;
+							bOutShaderMeasured = true;
 							OutShaderMeanNorm = static_cast<float>(SumComplexity / static_cast<double>(ActivePx));
 							OutShaderHotspotFrac = static_cast<float>(HotPx) / static_cast<float>(ActivePx);
 							BlitCaptureToLetterbox(CapColorBuf, OutShaderPanel);
@@ -1954,6 +1990,7 @@ namespace ADO_NS
 							BlitCaptureToLetterbox(CapColorBuf, OutShaderPanel);
 							if (ActivePx > 0)
 							{
+								bOutShaderMeasured = true;
 								OutShaderMeanNorm = static_cast<float>(SumNorm / static_cast<double>(ActivePx));
 								OutShaderHotspotFrac = static_cast<float>(HotPx) / static_cast<float>(ActivePx);
 							}
@@ -2066,6 +2103,7 @@ namespace ADO_NS
 						BlitCaptureToLetterbox(CapColorBuf, OutQuadPanel);
 						if (ActivePx > 0)
 						{
+							bOutQuadMeasured = true;
 							OutQuadMean = static_cast<float>(SumOverdraw / static_cast<double>(ActivePx));
 							OutQuadHotspotFrac = static_cast<float>(HotPx) / static_cast<float>(ActivePx);
 						}
@@ -2714,6 +2752,7 @@ namespace ADO_NS
 		Root->SetNumberField(TEXT("median_render_thread_ms"), Report.MedianRenderThreadMs);
 		Root->SetNumberField(TEXT("median_rhi_thread_ms"), Report.MedianRhiThreadMs);
 		Root->SetNumberField(TEXT("median_gpu_ms"), Report.MedianGpuMs);
+		Root->SetStringField(TEXT("gpu_time_source"), Report.GpuTimeSource);
 		Root->SetStringField(TEXT("primary_bottleneck_thread"), Report.PrimaryBottleneckThread);
 
 		Root->SetNumberField(TEXT("total_profiled_gpu_ms"), Report.TotalProfiledGpuMs);
@@ -2756,6 +2795,14 @@ namespace ADO_NS
 		Root->SetNumberField(TEXT("shader_complexity_hotspot_fraction"), Report.ShaderComplexityHotspotFraction);
 		Root->SetNumberField(TEXT("quad_overdraw_mean"), Report.QuadOverdrawMean);
 		Root->SetNumberField(TEXT("quad_overdraw_hotspot_fraction"), Report.QuadOverdrawHotspotFraction);
+		Root->SetBoolField(TEXT("shader_complexity_measured"), Report.bShaderComplexityMeasured);
+		Root->SetBoolField(TEXT("quad_overdraw_measured"), Report.bQuadOverdrawMeasured);
+		TArray<TSharedPtr<FJsonValue>> WarningsArr;
+		for (const FString& W : Report.Warnings)
+		{
+			WarningsArr.Add(MakeShared<FJsonValueString>(W));
+		}
+		Root->SetArrayField(TEXT("warnings"), WarningsArr);
 
 		Root->SetNumberField(TEXT("total_visible_mesh_components"), Report.TotalVisibleMeshComponents);
 		Root->SetNumberField(TEXT("active_mesh_deformer_count"), Report.ActiveMeshDeformerCount);
@@ -2816,6 +2863,14 @@ namespace ADO_NS
 		Root->SetStringField(TEXT("gpu_adapter_name"), Report.GpuAdapterName);
 		Root->SetNumberField(TEXT("viewport_width"), Report.ViewportResolution.X);
 		Root->SetNumberField(TEXT("viewport_height"), Report.ViewportResolution.Y);
+		Root->SetStringField(TEXT("map_name"), Report.MapName);
+		Root->SetNumberField(TEXT("camera_x"), Report.CameraLocation.X);
+		Root->SetNumberField(TEXT("camera_y"), Report.CameraLocation.Y);
+		Root->SetNumberField(TEXT("camera_z"), Report.CameraLocation.Z);
+		Root->SetNumberField(TEXT("camera_pitch"), Report.CameraRotation.Pitch);
+		Root->SetNumberField(TEXT("camera_yaw"), Report.CameraRotation.Yaw);
+		Root->SetNumberField(TEXT("camera_roll"), Report.CameraRotation.Roll);
+		Root->SetNumberField(TEXT("camera_fov_deg"), Report.CameraFovDeg);
 		Root->SetNumberField(TEXT("screen_percentage"), Report.ScreenPercentage);
 		Root->SetBoolField(TEXT("hwrt_enabled"), Report.bHwrtEnabled);
 		Root->SetStringField(TEXT("scalability_summary"), Report.ScalabilitySummary);
@@ -2914,6 +2969,7 @@ namespace ADO_NS
 		ReadFloat(TEXT("median_render_thread_ms"), OutReport.MedianRenderThreadMs);
 		ReadFloat(TEXT("median_rhi_thread_ms"), OutReport.MedianRhiThreadMs);
 		ReadFloat(TEXT("median_gpu_ms"), OutReport.MedianGpuMs);
+		Root->TryGetStringField(TEXT("gpu_time_source"), OutReport.GpuTimeSource);
 		Root->TryGetStringField(TEXT("primary_bottleneck_thread"), OutReport.PrimaryBottleneckThread);
 
 		ReadFloat(TEXT("total_profiled_gpu_ms"), OutReport.TotalProfiledGpuMs);
@@ -2964,6 +3020,12 @@ namespace ADO_NS
 		ReadFloat(TEXT("shader_complexity_hotspot_fraction"), OutReport.ShaderComplexityHotspotFraction);
 		ReadFloat(TEXT("quad_overdraw_mean"), OutReport.QuadOverdrawMean);
 		ReadFloat(TEXT("quad_overdraw_hotspot_fraction"), OutReport.QuadOverdrawHotspotFraction);
+		// Older reports don't say; a reading above zero must have been measured.
+		OutReport.bShaderComplexityMeasured = OutReport.ShaderComplexityMeanNormalized > 0.0f;
+		OutReport.bQuadOverdrawMeasured = OutReport.QuadOverdrawMean > 0.0f;
+		Root->TryGetBoolField(TEXT("shader_complexity_measured"), OutReport.bShaderComplexityMeasured);
+		Root->TryGetBoolField(TEXT("quad_overdraw_measured"), OutReport.bQuadOverdrawMeasured);
+		Root->TryGetStringArrayField(TEXT("warnings"), OutReport.Warnings);
 
 		ReadInt(TEXT("total_visible_mesh_components"), OutReport.TotalVisibleMeshComponents);
 		ReadInt(TEXT("active_mesh_deformer_count"), OutReport.ActiveMeshDeformerCount);
@@ -3045,6 +3107,14 @@ namespace ADO_NS
 		Root->TryGetStringField(TEXT("gpu_adapter_name"), OutReport.GpuAdapterName);
 		ReadInt(TEXT("viewport_width"), OutReport.ViewportResolution.X);
 		ReadInt(TEXT("viewport_height"), OutReport.ViewportResolution.Y);
+		Root->TryGetStringField(TEXT("map_name"), OutReport.MapName);
+		Root->TryGetNumberField(TEXT("camera_x"), OutReport.CameraLocation.X);
+		Root->TryGetNumberField(TEXT("camera_y"), OutReport.CameraLocation.Y);
+		Root->TryGetNumberField(TEXT("camera_z"), OutReport.CameraLocation.Z);
+		Root->TryGetNumberField(TEXT("camera_pitch"), OutReport.CameraRotation.Pitch);
+		Root->TryGetNumberField(TEXT("camera_yaw"), OutReport.CameraRotation.Yaw);
+		Root->TryGetNumberField(TEXT("camera_roll"), OutReport.CameraRotation.Roll);
+		ReadFloat(TEXT("camera_fov_deg"), OutReport.CameraFovDeg);
 		ReadFloat(TEXT("screen_percentage"), OutReport.ScreenPercentage);
 		Root->TryGetBoolField(TEXT("hwrt_enabled"), OutReport.bHwrtEnabled);
 		Root->TryGetStringField(TEXT("scalability_summary"), OutReport.ScalabilitySummary);
@@ -3119,7 +3189,45 @@ namespace ADO_NS
 		};
 
 		// 1. Resolve execution mode, camera, viewport resolution, and environment fingerprint.
-		const FResolvedCameraAndViewport Ctx = ResolveExecutionContext(World, Config, bHardwareRhi);
+		FResolvedCameraAndViewport Ctx = ResolveExecutionContext(World, Config, bHardwareRhi);
+
+		// Measure at the requested window size, and put the old size back afterwards.
+		FViewport* ResizedViewport = nullptr;
+		FIntPoint FixedSizeBefore = FIntPoint::ZeroValue;
+		if (bHardwareRhi && Config.RequestedResolution.X > 0 && Config.RequestedResolution.Y > 0)
+		{
+			const FIntPoint Wanted(FMath::Clamp(Config.RequestedResolution.X, 256, 3840), FMath::Clamp(Config.RequestedResolution.Y, 256, 2160));
+			FViewport* LiveViewport = Ctx.ResolveLiveViewport();
+			if (LiveViewport == nullptr)
+			{
+				Ctx.ViewportResolution = Wanted;
+			}
+			else
+			{
+				if (LiveViewport->IsSlateViewport())
+				{
+					FSceneViewport* SceneViewport = static_cast<FSceneViewport*>(LiveViewport);
+					FixedSizeBefore = SceneViewport->HasFixedSize() ? SceneViewport->GetSizeXY() : FIntPoint::ZeroValue;
+					ResizedViewport = LiveViewport;
+					SceneViewport->SetFixedViewportSize(Wanted.X, Wanted.Y);
+					FlushRenderingCommands();
+				}
+				Ctx.ViewportResolution = LiveViewport->GetSizeXY();
+			}
+			if (Ctx.ViewportResolution != Config.RequestedResolution)
+			{
+				Report.Warnings.Add(FString::Printf(TEXT("Asked for a %dx%d window but measured at %dx%d."),
+					Config.RequestedResolution.X, Config.RequestedResolution.Y, Ctx.ViewportResolution.X, Ctx.ViewportResolution.Y));
+			}
+		}
+		ON_SCOPE_EXIT
+		{
+			// Only if it is still the same live viewport: PIE may have ended while measuring.
+			if (ResizedViewport != nullptr && Ctx.ResolveLiveViewport() == ResizedViewport)
+			{
+				static_cast<FSceneViewport*>(ResizedViewport)->SetFixedViewportSize(FixedSizeBefore.X, FixedSizeBefore.Y);
+			}
+		};
 
 #if WITH_EDITOR
 		// If caller explicitly supplied a camera while profiling an EditorViewport, temporarily position the
@@ -3153,6 +3261,10 @@ namespace ADO_NS
 
 		Report.ExecutionMode = Ctx.ExecutionMode;
 		Report.ViewportResolution = Ctx.ViewportResolution;
+		Report.MapName = UWorld::RemovePIEPrefix(World->GetOutermost()->GetName());
+		Report.CameraLocation = Ctx.CamLoc;
+		Report.CameraRotation = Ctx.CamRot;
+		Report.CameraFovDeg = Ctx.FovDeg;
 		Report.GpuAdapterName = bHardwareRhi ? FString(GRHIAdapterName) : TEXT("NullRHI");
 		if (Report.GpuAdapterName.IsEmpty())
 		{
@@ -3312,6 +3424,13 @@ namespace ADO_NS
 		Report.MedianRenderThreadMs = ComputePercentile(BaseBatch.RenderThreadMs, 0.50f);
 		Report.MedianRhiThreadMs = ComputePercentile(BaseBatch.RhiThreadMs, 0.50f);
 		Report.MedianGpuMs = ComputePercentile(BaseBatch.GpuMs, 0.50f);
+		Report.GpuTimeSource = BaseBatch.GpuTimeSource;
+		if (bHardwareRhi && Report.GpuTimeSource != TEXT("PerFrame"))
+		{
+			Report.Warnings.Add(Report.GpuTimeSource == TEXT("None")
+				? TEXT("No GPU time was available, so frame times cover the CPU only.")
+				: TEXT("GPU time is one reading from the last-frame counter, not measured per frame. Treat it as approximate."));
+		}
 		Report.DrawCalls = BaseBatch.LastDrawCalls;
 		Report.Primitives = BaseBatch.LastPrimitives;
 
@@ -3434,6 +3553,7 @@ namespace ADO_NS
 		TArray<FColor> BeautyPanel;
 		TArray<FColor> ShaderPanel;
 		TArray<FColor> QuadPanel;
+		bool bDebugShadersStillCompiling = false;
 		CaptureBeautyAndDebugHeatmaps(
 			WeakWorld.Get(),
 			Ctx,
@@ -3445,7 +3565,21 @@ namespace ADO_NS
 			Report.ShaderComplexityMeanNormalized,
 			Report.ShaderComplexityHotspotFraction,
 			Report.QuadOverdrawMean,
-			Report.QuadOverdrawHotspotFraction);
+			Report.QuadOverdrawHotspotFraction,
+			Report.bShaderComplexityMeasured,
+			Report.bQuadOverdrawMeasured,
+			bDebugShadersStillCompiling);
+		if (bDebugShadersStillCompiling)
+		{
+			Report.Warnings.Add(TEXT("Shaders were still compiling after 30 s. Objects without theirs are left out of shader complexity and overdraw, so both may read too low."));
+		}
+		if (bHardwareRhi && (!Report.bShaderComplexityMeasured || !Report.bQuadOverdrawMeasured))
+		{
+			Report.Warnings.Add(FString::Printf(
+				TEXT("%s came back empty: treat it as unknown, not 0. Either nothing solid is in view, or the debug view's shaders were not ready."),
+				Report.bQuadOverdrawMeasured ? TEXT("Shader complexity")
+					: Report.bShaderComplexityMeasured ? TEXT("Quad overdraw") : TEXT("Shader complexity and quad overdraw")));
+		}
 
 		// 8. Opt-in reversible subsystem & actor ablation (every toggled component is restored via ON_SCOPE_EXIT).
 		bool bAblationWorldInvalidated = false;
@@ -4400,8 +4534,73 @@ namespace ADO_NS
 			Report.TopTickingActorSummary.IsEmpty() ? TEXT("None") : *Report.TopTickingActorSummary,
 			Report.TextureStreamingOverBudgetMb,
 			Report.PsoPrecompilesRemaining);
+		if (Report.Warnings.Num() > 0)
+		{
+			Report.SummaryLog += TEXT(" | WARNING: ") + FString::Join(Report.Warnings, TEXT(" "));
+		}
 
 		return Report;
+	}
+
+	/** Lists every way two reports did not measure the same thing. Empty means like for like. */
+	static TArray<FString> FindPerfSceneDifferences(const FPerfOpticsReport& A, const FPerfOpticsReport& B)
+	{
+		TArray<FString> Out;
+		auto AddIfTextDiffers = [&Out](const TCHAR* What, const FString& X, const FString& Y)
+		{
+			if (X != Y && !X.IsEmpty() && !Y.IsEmpty())
+			{
+				Out.Add(FString::Printf(TEXT("%s: %s, then %s"), What, *X, *Y));
+			}
+		};
+		AddIfTextDiffers(TEXT("Map"), A.MapName, B.MapName);
+		AddIfTextDiffers(TEXT("Way of running"), A.ExecutionMode, B.ExecutionMode);
+		AddIfTextDiffers(TEXT("Graphics card"), A.GpuAdapterName, B.GpuAdapterName);
+		AddIfTextDiffers(TEXT("Quality settings"), A.ScalabilitySummary, B.ScalabilitySummary);
+		AddIfTextDiffers(TEXT("GPU time source"), A.GpuTimeSource, B.GpuTimeSource);
+
+		if (A.ViewportResolution != B.ViewportResolution && A.ViewportResolution.X > 0 && B.ViewportResolution.X > 0)
+		{
+			Out.Add(FString::Printf(TEXT("Window size: %dx%d, then %dx%d"),
+				A.ViewportResolution.X, A.ViewportResolution.Y, B.ViewportResolution.X, B.ViewportResolution.Y));
+		}
+		if (!FMath::IsNearlyEqual(A.ScreenPercentage, B.ScreenPercentage, 0.5f))
+		{
+			Out.Add(FString::Printf(TEXT("Screen percentage: %.0f, then %.0f"), A.ScreenPercentage, B.ScreenPercentage));
+		}
+		if (A.bHwrtEnabled != B.bHwrtEnabled)
+		{
+			Out.Add(FString::Printf(TEXT("Hardware ray tracing: %s, then %s"),
+				A.bHwrtEnabled ? TEXT("on") : TEXT("off"), B.bHwrtEnabled ? TEXT("on") : TEXT("off")));
+		}
+
+		// Reports saved before the map and camera were stored can't be checked for them.
+		if (A.MapName.IsEmpty() || B.MapName.IsEmpty())
+		{
+			Out.Add(TEXT("Map and camera: not saved in at least one report, so they can't be compared"));
+		}
+		else
+		{
+			const double MovedCm = FVector::Dist(A.CameraLocation, B.CameraLocation);
+			const double TurnedDeg = FMath::RadiansToDegrees(A.CameraRotation.Quaternion().AngularDistance(B.CameraRotation.Quaternion()));
+			if (MovedCm > 10.0 || TurnedDeg > 1.0 || FMath::Abs(A.CameraFovDeg - B.CameraFovDeg) > 0.5f)
+			{
+				Out.Add(FString::Printf(TEXT("Camera: moved %.0f cm, turned %.1f degrees, field of view %.0f, then %.0f"),
+					MovedCm, TurnedDeg, A.CameraFovDeg, B.CameraFovDeg));
+			}
+		}
+
+		auto AddIfCountDiffers = [&Out](const TCHAR* What, int32 X, int32 Y, float Share, int32 AtLeast)
+		{
+			const int32 Delta = FMath::Abs(X - Y);
+			if (X > 0 && Y > 0 && Delta >= AtLeast && Delta > Share * FMath::Min(X, Y))
+			{
+				Out.Add(FString::Printf(TEXT("%s: %d, then %d"), What, X, Y));
+			}
+		};
+		AddIfCountDiffers(TEXT("Visible objects"), A.TotalVisibleMeshComponents, B.TotalVisibleMeshComponents, 0.10f, 3);
+		AddIfCountDiffers(TEXT("Draw calls"), A.DrawCalls, B.DrawCalls, 0.25f, 20);
+		return Out;
 	}
 
 	FPerfOpticsDiffReport CompareFramePerformanceReports(
@@ -4432,6 +4631,8 @@ namespace ADO_NS
 		const bool bGpuRegressed = (Diff.DeltaMedianGpuMs >= 0.5f) &&
 			((Baseline.MedianGpuMs <= 0.05f) || (((Diff.DeltaMedianGpuMs / Baseline.MedianGpuMs) * 100.0f) > SafeThreshPct));
 		Diff.bRegressed = bFrameRegressed || bGpuRegressed;
+		Diff.SceneDifferences = FindPerfSceneDifferences(Baseline, Current);
+		Diff.bLikeForLike = Diff.SceneDifferences.Num() == 0;
 
 		TMap<FString, const FPerfGpuPassEntry*> BaseMap;
 		TMap<FString, const FPerfGpuPassEntry*> CurrMap;
@@ -4562,6 +4763,12 @@ namespace ADO_NS
 			Diff.DeltaActiveMeshDeformerCount,
 			Diff.TopImprovedPasses.Num(),
 			Diff.TopRegressedPasses.Num());
+		if (!Diff.bLikeForLike)
+		{
+			Diff.SummaryLog += FString::Printf(
+				TEXT(" | NOT LIKE FOR LIKE: %s. Unless one of these is the change being tested, the times can't be blamed on it."),
+				*FString::Join(Diff.SceneDifferences, TEXT("; ")));
+		}
 
 		return Diff;
 	}

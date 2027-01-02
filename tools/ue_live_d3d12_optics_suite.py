@@ -692,7 +692,7 @@ def run_suite() -> None:
             2, 6, 100.0, True,
             p_perf_base_png.as_posix(), p_perf_base_json.as_posix(),
             384, 95.0, 0.50, 0.50,
-            True, perf_cam_loc, perf_cam_rot, 55.0, None
+            True, perf_cam_loc, perf_cam_rot, 55.0, 0, 0, None
         )
         if _png_ok(p_perf_base_png):
             generated_pngs.append(str(p_perf_base_png))
@@ -728,7 +728,7 @@ def run_suite() -> None:
             2, 6, 100.0, False,
             p_perf_heavy_png.as_posix(), p_perf_heavy_json.as_posix(),
             384, 95.0, 0.15, 0.15,
-            True, perf_cam_loc, perf_cam_rot, 55.0, None
+            True, perf_cam_loc, perf_cam_rot, 55.0, 0, 0, None
         )
         if _png_ok(p_perf_heavy_png):
             generated_pngs.append(str(p_perf_heavy_png))

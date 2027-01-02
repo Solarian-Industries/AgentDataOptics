@@ -622,7 +622,7 @@ public:
 	 * Pass MaxAllowedCrushedBlackRatio < 1.0 to enforce crushed-shadow darkening bounds on Hardware RHI.
 	 * Auto-emits WorstViewStripPngPath when a non-Front angle fails.
 	 * Failure codes: LUMEN_CAPTURE_FAILED, LUMEN_NO_FOREGROUND_PIXELS, LUMEN_NAN_OR_INF_FIREFLIES, WORLD_GRID_FALLBACK_MATERIAL,
-	 * LOOKDEV_UNLIT_BACKDROP_CASTS_SHADOW_OR_DFAO, LUMEN_CRUSHED_SHADOWS_DARKENING, LUMEN_REFLECTION_NEGATIVE_NOV_NAN_RISK,
+	 * LOOKDEV_UNLIT_BACKDROP_CASTS_SHADOW, LOOKDEV_UNLIT_BACKDROP_IN_DISTANCE_FIELD, LUMEN_CRUSHED_SHADOWS_DARKENING, LUMEN_REFLECTION_NEGATIVE_NOV_NAN_RISK,
 	 * LUMEN_REFLECTION_SUBGEOMETRIC_BLACK_SPOTS, LUMEN_GRAZING_FRESNEL_GLARE, LUMEN_HDR_HIGHLIGHT_CLIPPING,
 	 * LUMEN_COAL_ALBEDO_TRAP, LUMEN_SNOW_ALBEDO_TRAP.
 	 */
@@ -646,7 +646,7 @@ public:
 	 * Failure codes: LUMEN_HAZARDS_INVALID_TARGET, LUMEN_CARD_SHARING_CPD_COLLISION (UE-313528),
 	 * LUMEN_HWRT_MASKED_REFRACTION_PHANTOM_RAY_RISK, RT_SHADOWS_CAPSULE_SOURCE_LENGTH_LEAK_RISK,
 	 * LUMEN_HWRT_MASKED_LANDSCAPE_SHADOW_BLOCK (UE-347428), LUMEN_DYNAMIC_RT_NIAGARA_MESHCARDS_ALIAS_RISK,
-	 * LOOKDEV_UNLIT_BACKDROP_CASTS_SHADOW_OR_DFAO, VSM_NANITE_SKINNED_RIGID_INVALIDATION_RISK (UE-328823),
+	 * LOOKDEV_UNLIT_BACKDROP_CASTS_SHADOW, LOOKDEV_UNLIT_BACKDROP_IN_DISTANCE_FIELD, VSM_NANITE_SKINNED_RIGID_INVALIDATION_RISK (UE-328823),
 	 * VSM_NONNANITE_UNREFERENCED_GHOST_SHADOW_RISK (UE-384626), VSM_DISTANT_POINT_LIGHT_CACHE_THRASH_RISK (UE-351204),
 	 * LOCAL_EXPOSURE_PREEXPOSURE_SWING_RISK (UE-327117), HWRT_TEXTURE_CUBE_ARRAY_SAMPLE_OPCODE_ERROR (UE-263190),
 	 * WATER_BODY_STATIC_SHADOW_BAKE_RISK (UE-238815), DFAO_HISTORY_VELOCITY_UV_OFFSET_RISK (UE-261854),
@@ -818,6 +818,8 @@ public:
 	 * Emits an optional 4-panel Perf Optics strip PNG (Beauty | ShaderComplexity | QuadOverdraw | Threads & Top GPU Passes)
 	 * and JSON report for wave-to-wave CompareFramePerformanceOptics diffs.
 	 * Units: ms (frame/thread/GPU), FPS, 0..100% dominance, 0..1 hotspot/offscreen fractions, MB memory.
+	 * WindowWidth x WindowHeight sets the size to measure at and restores it afterwards (0 keeps the current size).
+	 * Warnings lists readings not to take at face value, such as GPU time from a fallback counter or an empty overdraw picture.
 	 * OptionalWorldContext defaults to active PIE world if running, otherwise the active Editor world.
 	 * Failure codes: PERF_INVALID_WORLD, PERF_GPU_FRAME_BUDGET_EXCEEDED, PERF_GAME_THREAD_BOUND,
 	 * PERF_RENDER_THREAD_BOUND, PERF_FRAME_HITCH_SPIKE, PERF_SINGLE_PASS_DOMINANCE,
@@ -840,12 +842,15 @@ public:
 		FVector OptionalCameraLocation = FVector(0.0, 0.0, 0.0),
 		FRotator OptionalCameraRotation = FRotator(0.0, 0.0, 0.0),
 		float CameraFovDeg = 60.0f,
+		int32 WindowWidth = 0,
+		int32 WindowHeight = 0,
 		UObject* OptionalWorldContext = nullptr);
 
 	/**
 	 * Compares two RunFramePerformanceDataOptics captures (accepting either JSON file paths or inline report_json
 	 * strings) and returns per-pass exclusive self-time deltas, speedup factor, draw/deformer count deltas, and
 	 * regression verdict (bRegressed when frame or GPU median worsens > RegressionThresholdPct and >= 0.5 ms).
+	 * bLikeForLike is false when map, camera, window size, settings or the amount of scene differ; SceneDifferences says how.
 	 * Canonical call order: baseline = run_frame_performance_data_optics(..., json_a) -> optimize ->
 	 * current = run_frame_performance_data_optics(..., json_b) -> compare_frame_performance_optics(json_a, json_b).
 	 */
