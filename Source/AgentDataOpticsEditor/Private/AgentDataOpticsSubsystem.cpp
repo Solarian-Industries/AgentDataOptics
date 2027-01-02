@@ -2273,7 +2273,8 @@ FADOUmgHudOpticsReport UAgentDataOpticsSubsystem::RunUmgWidgetDataOptics(
 	float MinWcagContrastRatio,
 	const FString& OptionalDiagnosticStripPngPath,
 	bool bCheckOrganization,
-	float MinTextPxAt1080p)
+	float MinTextPxAt1080p,
+	int32 MaxWordsOnScreen)
 {
 	FADOUmgHudOpticsReport Out;
 #if ADO_WITH_UMG_HUD
@@ -2650,7 +2651,7 @@ FADOUmgHudOpticsReport UAgentDataOpticsSubsystem::RunUmgWidgetDataOptics(
 	ADO_NS::FUiLayoutReport Layout;
 	if (bCheckOrganization)
 	{
-		Layout = ADO_NS::RunUiLayoutOptics(Elements, SafeW, SafeH, MinTextPxAt1080p);
+		Layout = ADO_NS::RunUiLayoutOptics(Elements, SafeW, SafeH, MinTextPxAt1080p, MaxWordsOnScreen);
 		Out.Organization = ADOUiLayout::ToReflected(Layout);
 		if (Layout.bMeasured && !OptionalDiagnosticStripPngPath.IsEmpty())
 		{

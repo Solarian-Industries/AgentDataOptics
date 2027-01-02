@@ -172,12 +172,14 @@ namespace ADO_NS
 	/**
 	 * Judges a laid-out UI. Pixel limits are scaled from a 1920x1080 screen.
 	 * MinTextPxAt1080p follows Xbox Accessibility Guideline 101: 18 for PC, 26 for a console on a TV.
+	 * Above MaxWordsOnScreen the screen counts as crowded, and as seriously crowded above 1.67 times that.
 	 */
 	ADO_API FUiLayoutReport RunUiLayoutOptics(
 		const TArray<FUiLayoutElement>& Elements,
 		int32 Width,
 		int32 Height,
-		float MinTextPxAt1080p = 18.0f);
+		float MinTextPxAt1080p = 18.0f,
+		int32 MaxWordsOnScreen = 150);
 
 	/** The parts of a HUD that hide what is behind them. Panels seen as covering the whole screen are included. */
 	ADO_API TArray<FHudPanel> FindHudPanels(const TArray<FUiLayoutElement>& Elements, int32 Width, int32 Height);
