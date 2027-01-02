@@ -50,6 +50,8 @@ namespace ADO_NS
 		float TextHeightCm = 0.0f;
 		/** For a label with a panel of its own: where its texts are, in the component's space. Each is judged against the panel around it. */
 		TArray<FBox> TextBoxes;
+		/** Off for a curved panel: its texts can't be placed, and its edge against the world says nothing about them. */
+		bool bMeasureContrast = true;
 	};
 
 	struct FSceneLabelConfig

@@ -494,6 +494,7 @@ namespace ADO_NS
 								const double Focal = 0.5 * View.Size.X / FMath::Tan(FMath::DegreesToRadians(View.FovDeg * 0.5));
 								M.HiddenPoint = View.Location + View.Rotation.RotateVector(FVector(1.0, (Mid.X - 0.5 * View.Size.X) / Focal, (0.5 * View.Size.Y - Mid.Y) / Focal)) * CenterDepth;
 							}
+							if (!Labels[i].bMeasureContrast) continue;
 							if (!Labels[i].TextBoxes.IsEmpty())
 							{
 								// Letters on a panel: the brightest and darkest parts of each text's box are the letters and what they are on.
@@ -625,6 +626,7 @@ namespace ADO_NS
 			FSceneLabelResult& R = Report.Labels[i];
 			if (R.OnScreenSamples == 0) continue;
 			++Judged;
+			if (!Labels[i].bMeasureContrast) Lines.Add(FString::Printf(TEXT("Not measured: %s is on a curved panel, so look at the contrast of its text yourself."), *R.ActorLabel));
 			R.HiddenSampleShare /= R.OnScreenSamples;
 			auto Add = [&](const TCHAR* Code, const FString& Message, float Measured, float Limit)
 			{
