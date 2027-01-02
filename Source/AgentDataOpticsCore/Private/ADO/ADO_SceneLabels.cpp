@@ -19,6 +19,7 @@
 #include "GameFramework/Actor.h"
 #include "GameFramework/PlayerController.h"
 #include "HAL/FileManager.h"
+#include "HAL/IConsoleManager.h"
 #include "Misc/App.h"
 #include "Misc/Paths.h"
 #include "Misc/ScopeExit.h"
@@ -62,8 +63,9 @@ namespace ADO_NS
 			{
 				Capture->bCaptureEveryFrame = false;
 				Capture->bCaptureOnMovement = false;
-				// With a view of its own, and a cut each time, exposure settles at once as on a camera cut in the game.
+				// With a view of its own, and a cut for each new moment, exposure settles at once as on a camera cut in the game.
 				Capture->bAlwaysPersistRenderingState = true;
+				Capture->bUseRayTracingIfEnabled = true;
 				Capture->ShowFlags = FEngineShowFlags(ESFIM_Game);
 				Capture->ShowFlags.SetMotionBlur(false);
 				Capture->ShowFlags.SetAntiAliasing(false);
@@ -86,11 +88,31 @@ namespace ADO_NS
 			{
 				Capture->SetWorldLocationAndRotation(View.Location, View.Rotation);
 				Capture->FOVAngle = View.FovDeg;
-				if (PlayerLook)
+				FPostProcessSettings Look;
+				if (PlayerLook && LookWeight > 0.5f) Look = *PlayerLook;
+				// Captures leave out indirect light and reflections unless asked, which makes what is behind a label too dark.
+				static const IConsoleVariable* GiMethod = IConsoleManager::Get().FindConsoleVariable(TEXT("r.DynamicGlobalIlluminationMethod"));
+				static const IConsoleVariable* ReflectionMethod = IConsoleManager::Get().FindConsoleVariable(TEXT("r.ReflectionMethod"));
+				if (!Look.bOverride_DynamicGlobalIlluminationMethod && GiMethod)
 				{
-					Capture->PostProcessSettings = *PlayerLook;
-					Capture->PostProcessBlendWeight = LookWeight;
+					Look.bOverride_DynamicGlobalIlluminationMethod = true;
+					Look.DynamicGlobalIlluminationMethod = static_cast<EDynamicGlobalIlluminationMethod::Type>(GiMethod->GetInt());
 				}
+				if (!Look.bOverride_ReflectionMethod && ReflectionMethod)
+				{
+					Look.bOverride_ReflectionMethod = true;
+					Look.ReflectionMethod = static_cast<EReflectionMethod::Type>(ReflectionMethod->GetInt());
+				}
+				Capture->PostProcessSettings = Look;
+				Capture->PostProcessBlendWeight = 1.0f;
+				bCut = true;
+			}
+
+			/** Indirect light builds up over a few frames after a cut. */
+			void Settle()
+			{
+				TArray<FLinearColor> Unused;
+				for (int32 i = 0; i < 4; ++i) TakeColor({}, Unused);
 			}
 
 			bool TakeColor(const TArray<UPrimitiveComponent*>& Without, TArray<FLinearColor>& Out)
@@ -116,6 +138,7 @@ namespace ADO_NS
 
 		private:
 			const FIntPoint Size;
+			bool bCut = true;
 			TStrongObjectPtr<UTextureRenderTarget2D> ColorTarget;
 			TStrongObjectPtr<UTextureRenderTarget2D> DepthTarget;
 			TStrongObjectPtr<USceneCaptureComponent2D> Capture;
@@ -143,7 +166,8 @@ namespace ADO_NS
 			{
 				Capture->TextureTarget = Target;
 				Capture->CaptureSource = Source;
-				Capture->bCameraCutThisFrame = true;
+				Capture->bCameraCutThisFrame = bCut;
+				bCut = false;
 				Capture->CaptureScene();
 				FlushRenderingCommands();
 				FTextureRenderTargetResource* Resource = Target->GameThread_GetRenderTargetResource();
@@ -330,11 +354,14 @@ namespace ADO_NS
 					UPrimitiveComponent* Comp = Labels[i].Component.Get();
 					if (!IsValid(Comp) || !Comp->IsRegistered() || !Comp->IsVisible() || Comp->bHiddenInGame || (Comp->GetOwner() && Comp->GetOwner()->IsHidden())) continue;
 					FLabelMoment& M = Moments[i];
-					const FBox2f Whole = View.ProjectBox(Comp->CalcLocalBounds().GetBox(), Comp->GetComponentTransform());
+					// Where it is drawn: text leaves its alignment out of its bounds and component transform.
+					const FBox LocalBox = Comp->CalcLocalBounds().GetBox();
+					const FTransform Drawn(Comp->GetRenderMatrix());
+					const FBox2f Whole = View.ProjectBox(LocalBox, Drawn);
 					if (!Whole.bIsValid || !Touches(Whole, Screen)) continue;
 					M.Rect = Whole.Overlap(Screen);
 					if (M.Rect.GetArea() < 0.5f * Whole.GetArea()) continue; // sliding off the edge, which a player expects
-					const FVector Center = Comp->Bounds.Origin;
+					const FVector Center = Drawn.TransformPosition(LocalBox.GetCenter());
 					FVector2f Low, High;
 					if (!View.Project(Center, Low) || !View.Project(Center + Comp->GetUpVector() * Labels[i].TextHeightCm, High)) continue;
 					M.TextPx = FVector2f::Distance(Low, High) * To1080p;
@@ -352,6 +379,7 @@ namespace ADO_NS
 						// The first picture asks for the shaders it needs, and shows stand-ins for any that aren't ready.
 						WaitForShaders(30.0f);
 					}
+					Camera->Settle();
 				}
 				if (bPicture && Camera->TakeColor({}, With) && Camera->TakeColor(AllLabels, Without) && Camera->TakeDepth(AllLabels, SceneDepth))
 				{

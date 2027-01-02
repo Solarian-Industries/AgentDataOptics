@@ -21,6 +21,7 @@
 #include "Engine/StaticMeshActor.h"
 #include "Engine/TextRenderActor.h"
 #include "Engine/World.h"
+#include "EngineUtils.h"
 #include "GameFramework/RotatingMovementComponent.h"
 #include "GameFramework/WorldSettings.h"
 #include "Materials/MaterialInstanceDynamic.h"
@@ -162,6 +163,21 @@ bool FADOSceneLabelTest::RunTest(const FString& Parameters)
 			TestTrue(TEXT("The other is in the clear"), Covered[1].bOnScreen && Covered[1].CoveredShare == 0.0f);
 		}
 		TestEqual(TEXT("No HUD to judge without a player's view"), Sub->RunHudCoverDataOptics(Actors, NAME_None, 0.5f, World).FailureCode, FString(TEXT("HUD_COVER_NO_VIEW")));
+	}
+
+	// Text hangs from, stands on or is centered on its actor. The box has to follow the letters: if it didn't,
+	// these two would overlap and their contrast would be read from the empty wall.
+	{
+		for (TActorIterator<ATextRenderActor> It(World); It; ++It) It->Destroy();
+		AddText(TEXT("StandingLabel"), TEXT("DEPOT"), -300.0f, 0.0f, 40.0f)->GetTextRender()->SetVerticalAlignment(EVRTA_TextBottom);
+		AddText(TEXT("HangingLabel"), TEXT("DEPOT"), -300.0f, -4.0f, 40.0f)->GetTextRender()->SetVerticalAlignment(EVRTA_TextTop);
+		const FADOSceneLabelReport R = Judge(0.0f, TEXT("ado_labels_alignment.png"));
+		TestEqual(TEXT("Both aligned labels found"), R.Labels.Num(), 2);
+		for (const FADOSceneLabelResult& L : R.Labels)
+		{
+			TestTrue(FString::Printf(TEXT("%s has no faults (%s)"), *L.ActorLabel, *FString::Join(L.FailureCodes, TEXT(","))), L.FailureCodes.IsEmpty());
+			TestTrue(FString::Printf(TEXT("%s: contrast %.1f is read from its letters"), *L.ActorLabel, L.LowestContrast), !bGpu || L.LowestContrast > 3.0f);
+		}
 	}
 
 	World->EndPlay(EEndPlayReason::Quit);
