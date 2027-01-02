@@ -509,13 +509,26 @@ namespace ADO_NS
 									{
 										Spot.Contrast = LocalContrast;
 										float Light = -1.0f, Dark = 2.0f;
+										// The colour as it was set, without the alpha already multiplied in.
+										auto ColorAt = [&](int32 N)
+										{
+											FColor C = RgbaPixels[N];
+											if (bPremultipliedAlpha && C.A > 0)
+											{
+												C.R = static_cast<uint8>(FMath::Min(255, C.R * 255 / C.A));
+												C.G = static_cast<uint8>(FMath::Min(255, C.G * 255 / C.A));
+												C.B = static_cast<uint8>(FMath::Min(255, C.B * 255 / C.A));
+											}
+											return C;
+										};
 										for (int32 dy = -3; dy <= 3; ++dy)
 										{
 											for (int32 dx = -3; dx <= 3; ++dx)
 											{
 												const int32 N = (y + dy) * Width + x + dx;
-												if (PixLumSnow[N] > Light) { Light = PixLumSnow[N]; Spot.Lighter = RgbaPixels[N]; }
-												if (PixLumSnow[N] < Dark) { Dark = PixLumSnow[N]; Spot.Darker = RgbaPixels[N]; }
+												if (PixLumSnow[N] < 0.0f) continue; // too transparent to have been measured
+												if (PixLumSnow[N] > Light) { Light = PixLumSnow[N]; Spot.Lighter = ColorAt(N); }
+												if (PixLumSnow[N] < Dark) { Dark = PixLumSnow[N]; Spot.Darker = ColorAt(N); }
 											}
 										}
 									}

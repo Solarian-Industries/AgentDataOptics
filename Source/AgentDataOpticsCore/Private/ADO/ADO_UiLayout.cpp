@@ -223,7 +223,7 @@ namespace ADO_NS
 				}
 				for (int32 i = 0; i < E.Num(); ++i)
 				{
-					if (!bVisible[i] || (E[i].Kind != EUiElementKind::Text && !IsControl(E[i]))) continue;
+					if (!bVisible[i]) continue;
 					const float Area = Seen[i].GetArea();
 					for (int32 c = Covers.Num() - 1; c >= 0 && Covers[c] > i; --c)
 					{
@@ -251,7 +251,9 @@ namespace ADO_NS
 			void DescribeRow(int32 Index, FRow& Row) const
 			{
 				const FUiLayoutElement& El = E[Index];
-				Row.bBacked |= El.bHasBacking && !IsControl(El) && El.Rect.GetSize().X >= 0.8f * E[Row.Root].Rect.GetSize().X;
+				// A button counts when it is the whole row, not when it is one line of it.
+				const FVector2f RowSize = E[Row.Root].Rect.GetSize();
+				Row.bBacked |= El.bHasBacking && El.Rect.GetSize().X >= 0.8f * RowSize.X && (!IsControl(El) || El.Rect.GetSize().Y >= 0.8f * RowSize.Y);
 				if (El.Kind == EUiElementKind::Text && !El.Text.TrimStartAndEnd().IsEmpty())
 				{
 					++Row.TextCount;
@@ -362,7 +364,8 @@ namespace ADO_NS
 				List.Rect = View;
 				List.FirstRowLabel = Shorten(E[Rows[0].Label].Text);
 				List.RowCount = FMath::Max(Rows.Num(), FMath::Max(E[Index].TotalItemCount, Scroll != INDEX_NONE ? E[Scroll].TotalItemCount : 0));
-				if (List.RowCount > Rows.Num()) List.LongestRunWithoutHeading = List.RowCount;
+				// No heading among the rows that were laid out: assume none further down either.
+				if (List.RowCount > Rows.Num() && List.LongestRunWithoutHeading >= Rows.Num()) List.LongestRunWithoutHeading = List.RowCount;
 
 				TArray<float> DetailWords, Lines, DetailStarts;
 				bool bGrid = false;
@@ -410,8 +413,11 @@ namespace ADO_NS
 
 				for (int32 i = 0; i < E.Num() && !List.bHasFilter; ++i)
 				{
-					// A text box in the same panel as the list. Shared by the whole screen doesn't count.
+					// A text box just above the list, or in the same panel. A panel that fills the screen doesn't count.
 					if (E[i].Kind != EUiElementKind::TextInput || !bVisible[i] || IsAncestor(Index, i)) continue;
+					const FBox2f& Box = Seen[i];
+					const float Gap = View.Min.Y - Box.Max.Y;
+					List.bHasFilter = Box.Min.X < View.Max.X && View.Min.X < Box.Max.X && Gap >= -2.0f && Gap < 0.12f * Screen.GetSize().Y;
 					for (int32 p = E[i].Parent, Up = 0; p != INDEX_NONE && Up < 4; p = E[p].Parent, ++Up)
 					{
 						if (IsAncestor(p, Index) && Seen[p].GetArea() < 0.6f * Screen.GetArea()) List.bHasFilter = true;
@@ -685,7 +691,7 @@ namespace ADO_NS
 					Add(TEXT("UI_TOO_MANY_TEXT_SIZES"), Sizes.Num() > 7 ? EUiFindingSeverity::Problem : EUiFindingSeverity::Note, INDEX_NONE,
 						FString::Printf(TEXT("%d different text sizes are on screen. Three or four are enough to show what matters."), Sizes.Num()), Sizes.Num(), 5.0f);
 				}
-				if (Report.VisibleWordCount < 40) return;
+				if (Report.VisibleWordCount < 40 || Strongest == INDEX_NONE) return;
 				const float BoldRatio = static_cast<float>(BoldWords) / Report.VisibleWordCount;
 				if (BoldRatio > 0.6f)
 				{
