@@ -421,7 +421,7 @@ namespace ADO_NS
 
 				TArray<float> DetailWords, Lines, DetailStarts;
 				bool bGrid = false;
-				int32 ScreenRows = 0, MostLines = 1, Controls = 0;
+				int32 SectionRows = 0, MostSectionRows = 0, MostLines = 1, Controls = 0;
 				float RowTop = 0.0f;
 				for (int32 r = 0; r < Rows.Num(); ++r)
 				{
@@ -430,9 +430,11 @@ namespace ADO_NS
 					List.FullyVisibleRowCount += bVisible[Row.Root] && Root.Rect.Min.Y >= View.Min.Y - 1.0f && Root.Rect.Max.Y <= View.Max.Y + 1.0f ? 1 : 0;
 					bGrid |= r > 0 && Root.Rect.Min.Y <= E[Rows[r - 1].Root].Rect.Min.Y + 2.0f * Scale;
 
-					if (r == 0 || FMath::Abs(Root.Rect.Min.Y - RowTop) > 2.0f * Scale)
+					// Lines on screen between two headings. Cells side by side share one.
+					if (r > 0 && Row.Section != Rows[r - 1].Section) SectionRows = 0;
+					if (SectionRows == 0 || FMath::Abs(Root.Rect.Min.Y - RowTop) > 2.0f * Scale)
 					{
-						++ScreenRows;
+						MostSectionRows = FMath::Max(MostSectionRows, ++SectionRows);
 						RowTop = Root.Rect.Min.Y;
 					}
 					Controls += Row.ControlCount;
@@ -459,7 +461,7 @@ namespace ADO_NS
 				// Short values side by side, such as the amounts in a top bar, are read a line at a time rather than searched one by one.
 				if (bGrid && Controls == 0 && MostLines == 1 && List.FullyVisibleRowCount == List.RowCount)
 				{
-					List.LongestRunWithoutHeading = FMath::Min(List.LongestRunWithoutHeading, ScreenRows);
+					List.LongestRunWithoutHeading = FMath::Min(List.LongestRunWithoutHeading, MostSectionRows);
 				}
 				if (!bGrid && DetailStarts.Num() >= 4) // a grid has no shared detail column
 				{
