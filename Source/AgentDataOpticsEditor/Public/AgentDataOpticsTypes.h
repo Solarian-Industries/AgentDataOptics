@@ -1273,7 +1273,7 @@ struct AGENTDATAOPTICSEDITOR_API FADOLightingBackdrop
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
 	FString MaterialName;
 
-	/** Why it was taken for a backdrop, e.g. "flat plane with an unlit material". */
+	/** Why it was taken for a backdrop, e.g. "flat or very thin, with an unlit material". */
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
 	FString Reason;
 

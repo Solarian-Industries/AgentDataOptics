@@ -862,7 +862,7 @@ public:
 	 * Emits an optional 4-panel Perf Optics strip PNG (Beauty | ShaderComplexity | QuadOverdraw | Threads & Top GPU Passes)
 	 * and JSON report for wave-to-wave CompareFramePerformanceOptics diffs.
 	 * Units: ms (frame/thread/GPU), FPS, 0..100% dominance, 0..1 hotspot/offscreen fractions, MB memory.
-	 * WindowWidth x WindowHeight sets the size to measure at and restores it afterwards (0 keeps the current size).
+	 * WindowWidth x WindowHeight sets the size to measure at; the window goes back a moment after the call (0 keeps the current size).
 	 * Warnings lists readings not to take at face value, such as GPU time from a fallback counter or an empty overdraw picture.
 	 * OptionalWorldContext defaults to active PIE world if running, otherwise the active Editor world.
 	 * Failure codes: PERF_INVALID_WORLD, PERF_GPU_FRAME_BUDGET_EXCEEDED, PERF_GAME_THREAD_BOUND,

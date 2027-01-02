@@ -8057,6 +8057,19 @@ bool FADOPerfOpticsJsonParsingDiffAndInventoryTest::RunTest(const FString& Param
 			TestEqual(FString::Printf(TEXT("All four differences are named (%s)"), *Other.SummaryLog), Other.SceneDifferences.Num(), 4);
 			TestTrue(TEXT("Summary says it isn't like for like"), Other.SummaryLog.Contains(TEXT("NOT LIKE FOR LIKE")));
 
+			ADO_NS::FPerfOpticsReport Small = SceneA, Large = SceneA;
+			ADO_NS::FPerfGpuPassEntry Upscale;
+			Upscale.Queue = TEXT("Graphics");
+			Upscale.EventName = Upscale.FullPath = TEXT("TSR 1280x720 -> 1280x720");
+			Upscale.ExclusiveSelfMs = Upscale.InclusiveMs = 0.5f;
+			Small.TopPasses = { Upscale };
+			Upscale.EventName = Upscale.FullPath = TEXT("TSR 1600x900 -> 1600x900");
+			Upscale.ExclusiveSelfMs = Upscale.InclusiveMs = 0.8f;
+			Large.TopPasses = { Upscale };
+			const ADO_NS::FPerfOpticsDiffReport Sizes = ADO_NS::CompareFramePerformanceReports(Small, Large, 10.0f);
+			TestTrue(TEXT("A pass named after the window size is matched at another size"),
+				Sizes.TopImprovedPasses.IsEmpty() && Sizes.TopRegressedPasses.Num() == 1 && FMath::IsNearlyEqual(Sizes.TopRegressedPasses[0].DeltaSelfMs, 0.3f, 0.01f));
+
 			ADO_NS::FPerfOpticsReport EmptyScene = SceneA;
 			EmptyScene.DrawCalls = 0;
 			EmptyScene.TotalVisibleMeshComponents = 0;

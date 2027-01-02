@@ -2511,6 +2511,29 @@ namespace ADO_NS
 			}
 			return Path;
 		}
+
+		/** "TSR 1280x720 -> 1280x720" becomes "TSR #x# -> #x#". */
+		static FString StripSizes(const FString& Path)
+		{
+			FString Out;
+			for (int32 i = 0; i < Path.Len();)
+			{
+				int32 x = i;
+				while (x < Path.Len() && FChar::IsDigit(Path[x])) ++x;
+				int32 End = x + 1;
+				while (End < Path.Len() && FChar::IsDigit(Path[End])) ++End;
+				if (x > i && x < Path.Len() && Path[x] == TEXT('x') && End > x + 1)
+				{
+					Out += TEXT("#x#");
+					i = End;
+					continue;
+				}
+				const int32 Next = FMath::Max(x, i + 1);
+				Out += Path.Mid(i, Next - i);
+				i = Next;
+			}
+			return Out;
+		}
 	} // namespace PerfOpticsInternal
 
 	bool ParseProfileGpuJsonTree(
@@ -3184,6 +3207,11 @@ namespace ADO_NS
 
 		// 1. Resolve execution mode, camera, viewport resolution, and environment fingerprint.
 		FResolvedCameraAndViewport Ctx = ResolveExecutionContext(World, Config, bHardwareRhi);
+
+		if (World->IsGameWorld() && World->HasBegunPlay() && World->GetTimeSeconds() < 5.0)
+		{
+			Report.Warnings.Add(FString::Printf(TEXT("The game started only %.1f s ago and may still be filling in. Measure again after it has run for a while."), World->GetTimeSeconds()));
+		}
 
 		// Measure at the requested window size, and put the old size back afterwards.
 		FViewport* ResizedViewport = nullptr;
@@ -4644,6 +4672,25 @@ namespace ADO_NS
 			const FString Key = P.Queue + TEXT("|") + NormPath;
 			CurrMap.Add(Key, &P);
 			AllKeys.Add(Key);
+		}
+
+		// Some pass names hold the render size. At another window size they are still the same pass, as long as only one
+		// on each side is left without a partner.
+		{
+			TMap<FString, TArray<FString>> OnlyBefore, OnlyAfter;
+			for (const FString& Key : AllKeys)
+			{
+				const FString Plain = PerfOpticsInternal::StripSizes(Key);
+				if (Plain == Key || (BaseMap.Contains(Key) && CurrMap.Contains(Key))) continue;
+				(BaseMap.Contains(Key) ? OnlyBefore : OnlyAfter).FindOrAdd(Plain).Add(Key);
+			}
+			for (const TPair<FString, TArray<FString>>& Pair : OnlyBefore)
+			{
+				const TArray<FString>* After = OnlyAfter.Find(Pair.Key);
+				if (!After || Pair.Value.Num() != 1 || After->Num() != 1) continue;
+				CurrMap.Add(Pair.Value[0], CurrMap.FindAndRemoveChecked((*After)[0]));
+				AllKeys.Remove((*After)[0]);
+			}
 		}
 
 		// Bound passes missing from a truncated TopPasses list against that side's TruncatedPassFloorMs
