@@ -356,8 +356,7 @@ namespace ADO_NS
 					}
 					auto StandsAlone = [&](const FRow& Row)
 					{
-						const float Middle = E[Row.Root].Rect.GetCenter().Y;
-						return !ItemRects.ContainsByPredicate([Middle](const FBox2f& Item) { return Middle > Item.Min.Y && Middle < Item.Max.Y; });
+						return !ItemRects.ContainsByPredicate([&](const FBox2f& Item) { return OnSameLine(E[Row.Root].Rect, Item); });
 					};
 					TArray<FRow> Items;
 					int32 Run = 0, Section = 0;
@@ -420,6 +419,13 @@ namespace ADO_NS
 				return Lines;
 			}
 
+			// Most of the shorter one lies beside the other, however the two are aligned.
+			static bool OnSameLine(const FBox2f& A, const FBox2f& B)
+			{
+				const float Shared = FMath::Min(A.Max.Y, B.Max.Y) - FMath::Max(A.Min.Y, B.Min.Y);
+				return Shared > 0.5f * FMath::Min(A.GetSize().Y, B.GetSize().Y);
+			}
+
 			void MeasureList(int32 Index, const TArray<FRow>& Rows, FUiListReport& List) const
 			{
 				const int32 Scroll = E[Index].Kind == EUiElementKind::Scroll ? Index : FindAncestor(Index, EUiElementKind::Scroll);
@@ -433,7 +439,7 @@ namespace ADO_NS
 				TArray<float> DetailWords, Lines, DetailStarts;
 				bool bGrid = false;
 				int32 SectionRows = 0, MostSectionRows = 0, MostLines = 1, Controls = 0;
-				float RowTop = 0.0f;
+				FBox2f Line(ForceInit);
 				for (int32 r = 0; r < Rows.Num(); ++r)
 				{
 					const FRow& Row = Rows[r];
@@ -443,10 +449,10 @@ namespace ADO_NS
 
 					// Lines on screen between two headings. Cells side by side share one.
 					if (r > 0 && Row.Section != Rows[r - 1].Section) SectionRows = 0;
-					if (SectionRows == 0 || FMath::Abs(Root.Rect.Min.Y - RowTop) > 2.0f * Scale)
+					if (SectionRows == 0 || !OnSameLine(Root.Rect, Line))
 					{
 						MostSectionRows = FMath::Max(MostSectionRows, ++SectionRows);
-						RowTop = Root.Rect.Min.Y;
+						Line = Root.Rect;
 					}
 					Controls += Row.ControlCount;
 
