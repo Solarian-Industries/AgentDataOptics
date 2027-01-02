@@ -25,8 +25,7 @@ namespace ADO_NS
 		constexpr float VeryHiddenListRatio = 5.0f;
 		constexpr float WordyRowWords = 10.0f;
 		constexpr float VeryWordyRowWords = 25.0f;
-		constexpr int32 CrowdedScreenWords = 150;
-		constexpr int32 VeryCrowdedScreenWords = 250;
+		constexpr float VeryCrowdedRatio = 250.0f / 150.0f;
 		constexpr int32 PackedNumberCount = 8;
 		// Nilsen's novices, as reported by Byrne et al. (CHI 97), took about 0.1 s per one-line menu item.
 		constexpr float SecondsPerLine = 0.1f;
@@ -41,6 +40,8 @@ namespace ADO_NS
 			int32 TextCount = 0;
 			int32 ControlCount = 0;
 			bool bBacked = false;
+			/** Counts up at each heading. */
+			int32 Section = 0;
 			FString Signature;
 		};
 
@@ -86,11 +87,12 @@ namespace ADO_NS
 		class FAnalyzer
 		{
 		public:
-			FAnalyzer(const TArray<FUiLayoutElement>& InElements, int32 InWidth, int32 InHeight, float InMinTextPx)
+			FAnalyzer(const TArray<FUiLayoutElement>& InElements, int32 InWidth, int32 InHeight, float InMinTextPx = 18.0f, int32 InMaxWords = 150)
 				: E(InElements)
 				, Screen(FVector2f::ZeroVector, FVector2f(static_cast<float>(InWidth), static_cast<float>(InHeight)))
 				, Scale(FMath::Max(0.01f, FMath::Min(InWidth / 1920.0f, InHeight / 1080.0f)))
 				, MinTextPx(InMinTextPx)
+				, MaxWords(FMath::Max(1, InMaxWords))
 			{
 			}
 
@@ -175,6 +177,7 @@ namespace ADO_NS
 			const FBox2f Screen;
 			const float Scale;
 			const float MinTextPx;
+			const int32 MaxWords;
 			FUiLayoutReport Report;
 			TArray<TArray<int32>> Children;
 			TArray<FBox2f> Seen; // the visible part of each element
@@ -346,14 +349,16 @@ namespace ADO_NS
 					List.Rect = Seen[i];
 					List.WidgetName = E[i].Name;
 					TArray<FRow> Items;
-					int32 Run = 0;
+					int32 Run = 0, Section = 0;
 					for (FRow& Row : Rows)
 					{
 						if (Row.Signature != Main.Key && Row.ControlCount == 0 && Row.TextCount == 1)
 						{
 							Run = 0;
+							++Section;
 							continue;
 						}
+						Row.Section = Section;
 						List.LongestRunWithoutHeading = FMath::Max(List.LongestRunWithoutHeading, ++Run);
 						Items.Add(MoveTemp(Row));
 					}
@@ -416,12 +421,21 @@ namespace ADO_NS
 
 				TArray<float> DetailWords, Lines, DetailStarts;
 				bool bGrid = false;
+				int32 ScreenRows = 0, MostLines = 1, Controls = 0;
+				float RowTop = 0.0f;
 				for (int32 r = 0; r < Rows.Num(); ++r)
 				{
 					const FRow& Row = Rows[r];
 					const FUiLayoutElement& Root = E[Row.Root];
 					List.FullyVisibleRowCount += bVisible[Row.Root] && Root.Rect.Min.Y >= View.Min.Y - 1.0f && Root.Rect.Max.Y <= View.Max.Y + 1.0f ? 1 : 0;
 					bGrid |= r > 0 && Root.Rect.Min.Y <= E[Rows[r - 1].Root].Rect.Min.Y + 2.0f * Scale;
+
+					if (r == 0 || FMath::Abs(Root.Rect.Min.Y - RowTop) > 2.0f * Scale)
+					{
+						++ScreenRows;
+						RowTop = Root.Rect.Min.Y;
+					}
+					Controls += Row.ControlCount;
 
 					int32 RowWords = 0;
 					float FirstDetail = -1.0f;
@@ -434,12 +448,19 @@ namespace ADO_NS
 					// Only rows on screen have wrapped their text, so only their height is real.
 					if (bVisible[Row.Root])
 					{
-						Lines.Add(StackedLines(Row));
+						const int32 RowLines = StackedLines(Row);
+						MostLines = FMath::Max(MostLines, RowLines);
+						Lines.Add(RowLines);
 						if (FirstDetail >= 0.0f) DetailStarts.Add(FirstDetail);
 					}
 				}
 				List.MedianDetailWordsPerRow = Median(DetailWords);
 				List.MedianLinesPerRow = FMath::Max(1.0f, Median(Lines));
+				// Short values side by side, such as the amounts in a top bar, are read a line at a time rather than searched one by one.
+				if (bGrid && Controls == 0 && MostLines == 1 && List.FullyVisibleRowCount == List.RowCount)
+				{
+					List.LongestRunWithoutHeading = FMath::Min(List.LongestRunWithoutHeading, ScreenRows);
+				}
 				if (!bGrid && DetailStarts.Num() >= 4) // a grid has no shared detail column
 				{
 					DetailStarts.Sort();
@@ -511,7 +532,7 @@ namespace ADO_NS
 
 				// Names
 				TMap<FString, int32> FirstWords;
-				TMap<FString, int32> BaseNames;
+				TMap<TPair<int32, FString>, int32> BaseNames; // by section: a name under another heading is set apart already
 				for (const FRow& Row : Rows)
 				{
 					const FString& Label = E[Row.Label].Text;
@@ -520,7 +541,7 @@ namespace ADO_NS
 					FString Base = Label;
 					int32 Paren = INDEX_NONE;
 					if (Label.FindChar(TEXT('('), Paren) && Paren > 0) Base = Label.Left(Paren);
-					++BaseNames.FindOrAdd(Base.TrimStartAndEnd().ToLower());
+					++BaseNames.FindOrAdd(TPair<int32, FString>(Row.Section, Base.TrimStartAndEnd().ToLower()));
 				}
 				for (const TPair<FString, int32>& Pair : FirstWords)
 				{
@@ -531,11 +552,11 @@ namespace ADO_NS
 				}
 				int32 VariantRows = 0;
 				FString VariantExample;
-				for (const TPair<FString, int32>& Pair : BaseNames)
+				for (const TPair<TPair<int32, FString>, int32>& Pair : BaseNames)
 				{
 					if (Pair.Value < 2) continue;
 					VariantRows += Pair.Value;
-					if (VariantExample.IsEmpty()) VariantExample = Pair.Key;
+					if (VariantExample.IsEmpty()) VariantExample = Pair.Key.Value;
 				}
 				if (VariantRows >= 4 && VariantRows >= 0.3f * Rows.Num())
 				{
@@ -689,10 +710,10 @@ namespace ADO_NS
 
 			void CheckCrowding()
 			{
-				if (Report.VisibleWordCount <= CrowdedScreenWords) return;
-				Add(TEXT("UI_CROWDED"), Report.VisibleWordCount > VeryCrowdedScreenWords ? EUiFindingSeverity::Serious : EUiFindingSeverity::Problem, INDEX_NONE,
+				if (Report.VisibleWordCount <= MaxWords) return;
+				Add(TEXT("UI_CROWDED"), Report.VisibleWordCount > VeryCrowdedRatio * MaxWords ? EUiFindingSeverity::Serious : EUiFindingSeverity::Problem, INDEX_NONE,
 					FString::Printf(TEXT("%d words and %d buttons are on screen at once."), Report.VisibleWordCount, Report.VisibleControlCount),
-					Report.VisibleWordCount, CrowdedScreenWords);
+					Report.VisibleWordCount, MaxWords);
 			}
 
 			void CheckPackedNumbers()
@@ -849,10 +870,10 @@ namespace ADO_NS
 		};
 	}
 
-	FUiLayoutReport RunUiLayoutOptics(const TArray<FUiLayoutElement>& Elements, int32 Width, int32 Height, float MinTextPxAt1080p)
+	FUiLayoutReport RunUiLayoutOptics(const TArray<FUiLayoutElement>& Elements, int32 Width, int32 Height, float MinTextPxAt1080p, int32 MaxWordsOnScreen)
 	{
 		if (Width <= 0 || Height <= 0) return FUiLayoutReport();
-		return UiLayoutInternal::FAnalyzer(Elements, Width, Height, MinTextPxAt1080p).Run();
+		return UiLayoutInternal::FAnalyzer(Elements, Width, Height, MinTextPxAt1080p, MaxWordsOnScreen).Run();
 	}
 
 	TArray<FHudPanel> FindHudPanels(const TArray<FUiLayoutElement>& Elements, int32 Width, int32 Height)

@@ -3218,7 +3218,7 @@ namespace ADO_NS
 		FIntPoint FixedSizeBefore = FIntPoint::ZeroValue;
 		if (bHardwareRhi && Config.RequestedResolution.X > 0 && Config.RequestedResolution.Y > 0)
 		{
-			const FIntPoint Wanted(FMath::Clamp(Config.RequestedResolution.X, 256, 3840), FMath::Clamp(Config.RequestedResolution.Y, 256, 2160));
+			const FIntPoint Wanted(FMath::Clamp(Config.RequestedResolution.X, 256, 7680), FMath::Clamp(Config.RequestedResolution.Y, 256, 4320));
 			FViewport* LiveViewport = Ctx.ResolveLiveViewport();
 			if (LiveViewport == nullptr)
 			{
@@ -3350,7 +3350,7 @@ namespace ADO_NS
 			HeadlessRT->RenderTargetFormat = ETextureRenderTargetFormat::RTF_RGBA16f;
 			HeadlessRT->ClearColor = FLinearColor::Black;
 			HeadlessRT->bAutoGenerateMips = false;
-			HeadlessRT->InitAutoFormat(FMath::Clamp(Ctx.ViewportResolution.X, 256, 3840), FMath::Clamp(Ctx.ViewportResolution.Y, 256, 2160));
+			HeadlessRT->InitAutoFormat(FMath::Clamp(Ctx.ViewportResolution.X, 256, 7680), FMath::Clamp(Ctx.ViewportResolution.Y, 256, 4320));
 			HeadlessRT->UpdateResourceImmediate(true);
 
 			HeadlessCaptureComp.Reset(NewObject<USceneCaptureComponent2D>(World, NAME_None, RF_Transient));
@@ -4291,7 +4291,7 @@ namespace ADO_NS
 					TempSkyRT->RenderTargetFormat = ETextureRenderTargetFormat::RTF_RGBA16f;
 					TempSkyRT->ClearColor = FLinearColor::Black;
 					TempSkyRT->bAutoGenerateMips = false;
-					TempSkyRT->InitAutoFormat(FMath::Clamp(Ctx.ViewportResolution.X, 256, 3840), FMath::Clamp(Ctx.ViewportResolution.Y, 256, 2160));
+					TempSkyRT->InitAutoFormat(FMath::Clamp(Ctx.ViewportResolution.X, 256, 7680), FMath::Clamp(Ctx.ViewportResolution.Y, 256, 4320));
 					TempSkyRT->UpdateResourceImmediate(true);
 
 					TempSkyCap.Reset(NewObject<USceneCaptureComponent2D>(WeakWorld.Get(), NAME_None, RF_Transient));
@@ -5294,7 +5294,7 @@ namespace ADO_NS
 			HeadlessRT->RenderTargetFormat = ETextureRenderTargetFormat::RTF_RGBA16f;
 			HeadlessRT->ClearColor = FLinearColor::Black;
 			HeadlessRT->bAutoGenerateMips = false;
-			HeadlessRT->InitAutoFormat(FMath::Clamp(Ctx.ViewportResolution.X, 256, 3840), FMath::Clamp(Ctx.ViewportResolution.Y, 256, 2160));
+			HeadlessRT->InitAutoFormat(FMath::Clamp(Ctx.ViewportResolution.X, 256, 7680), FMath::Clamp(Ctx.ViewportResolution.Y, 256, 4320));
 			HeadlessRT->UpdateResourceImmediate(true);
 
 			HeadlessCaptureComp.Reset(NewObject<USceneCaptureComponent2D>(World, NAME_None, RF_Transient));

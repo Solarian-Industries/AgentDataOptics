@@ -694,6 +694,7 @@ public:
 	 * With bCheckOrganization it also reads the laid-out widgets and fills Organization: small, cut-off or overlapping
 	 * text, long or wordy or ragged lists and how long an item takes to find, crowding, and focus order. Each finding
 	 * names the widget at fault. This part also works under -NullRHI. MinTextPxAt1080p is 18 for PC, 26 for a TV.
+	 * MaxWordsOnScreen is where crowding starts; raise it for games that show a lot by nature, such as factory or strategy games.
 	 * LowContrastSpots says where contrast is low, in which widget and between which colors. In a running game, ask for
 	 * the size of its window: at another size the safe zone isn't judged (bGameWindowSizeDiffers).
 	 * Show the screen as a player sees it first (open the tab or window), since hidden widgets aren't judged.
@@ -711,7 +712,8 @@ public:
 		float MinWcagContrastRatio = 3.0f,
 		const FString& OptionalDiagnosticStripPngPath = TEXT(""),
 		bool bCheckOrganization = true,
-		float MinTextPxAt1080p = 18.0f);
+		float MinTextPxAt1080p = 18.0f,
+		int32 MaxWordsOnScreen = 150);
 
 	/**
 	 * Says what changed between two screens judged by RunUmgWidgetDataOptics: widgets that appeared or disappeared,

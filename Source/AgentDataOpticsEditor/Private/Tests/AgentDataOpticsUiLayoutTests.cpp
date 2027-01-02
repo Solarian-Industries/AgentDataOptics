@@ -22,6 +22,7 @@
 #include "Components/ScrollBox.h"
 #include "Components/SizeBox.h"
 #include "Components/TextBlock.h"
+#include "Components/UniformGridPanel.h"
 #include "Components/VerticalBox.h"
 #include "Components/VerticalBoxSlot.h"
 #include "Editor.h"
@@ -370,6 +371,50 @@ bool FADOUiOrganizationTest::RunTest(const FString& Parameters)
 		{
 			TestEqual(TEXT("Lines per row with mixed sizes"), R.Lists[0].MedianLinesPerRow, static_cast<float>(SmallLines));
 		}
+	}
+
+	// Amounts in a grid, as in a top bar, aren't a long list. The same number of buttons is.
+	for (const bool bButtons : { false, true })
+	{
+		FTestScreen S;
+		UVerticalBox* Bar = S.Make<UVerticalBox>();
+		UUniformGridPanel* Grid = S.Make<UUniformGridPanel>(TEXT("AmountGrid"));
+		for (int32 i = 0; i < 22; ++i)
+		{
+			const FString Words = FString::Printf(TEXT("Fe%c %d kg"), TEXT('a') + i, 60 + i);
+			Grid->AddChildToUniformGrid(bButtons ? static_cast<UWidget*>(S.Button(Words, 20.0f)) : S.Text(Words, 20.0f), i / 11, i % 11);
+		}
+		Bar->AddChildToVerticalBox(Grid);
+		S.Place(Bar, 50.0f, 20.0f);
+		const FADOUiOrganizationReport R = S.Judge(*Sub);
+		TestEqual(FString::Printf(TEXT("Grid needs groups, buttons=%d: %s"), bButtons, *R.SummaryLog), Find(R, TEXT("UI_LIST_NEEDS_GROUPS")) != nullptr, bButtons);
+	}
+
+	// The same names again under another heading are set apart. Without the headings they are versions in a flat list.
+	for (const bool bHeadings : { false, true })
+	{
+		FTestScreen S;
+		UVerticalBox* List = S.Make<UVerticalBox>(TEXT("UnitRows"));
+		for (const TCHAR* Version : { TEXT("Bootstrap"), TEXT("Standard") })
+		{
+			if (bHeadings) List->AddChildToVerticalBox(S.Text(Version, 26.0f, true));
+			for (const TCHAR* Name : { TEXT("Miner"), TEXT("Hauler"), TEXT("Builder"), TEXT("Scout"), TEXT("Tug") })
+			{
+				List->AddChildToVerticalBox(S.Button(bHeadings ? FString(Name) : FString::Printf(TEXT("%s (%s)"), Name, Version), 20.0f));
+			}
+		}
+		S.Place(List, 200.0f, 100.0f);
+		const FADOUiOrganizationReport R = S.Judge(*Sub);
+		TestEqual(FString::Printf(TEXT("Versions as rows, headings=%d: %s"), bHeadings, *R.SummaryLog), Find(R, TEXT("UI_VARIANTS_AS_ROWS")) != nullptr, !bHeadings);
+	}
+
+	// The crowding limit can be raised for a game that shows a lot by nature.
+	for (const int32 MaxWords : { 150, 300 })
+	{
+		FTestScreen S;
+		for (int32 i = 0; i < 20; ++i) S.Place(S.Text(TEXT("one two three four five six seven eight nine ten"), 20.0f), 100.0f + 900.0f * (i % 2), 60.0f + 90.0f * (i / 2));
+		const FADOUiOrganizationReport R = Sub->RunUmgWidgetDataOptics(S.Root.Get(), 1920, 1080, 0.005f, 3.0f, TEXT(""), true, 18.0f, MaxWords).Organization;
+		TestEqual(FString::Printf(TEXT("Crowded with a limit of %d words: %s"), MaxWords, *R.SummaryLog), Find(R, TEXT("UI_CROWDED")) != nullptr, MaxWords == 150);
 	}
 
 	// 11. An icon behind an open window isn't judged for contrast.
