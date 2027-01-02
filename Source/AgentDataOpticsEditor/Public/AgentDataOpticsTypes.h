@@ -1970,6 +1970,35 @@ struct AGENTDATAOPTICSEDITOR_API FADOUiOrganizationReport
 	FString SummaryLog;
 };
 
+/** One spot where text or a shape is hard to tell from what is behind it. */
+USTRUCT(BlueprintType)
+struct AGENTDATAOPTICSEDITOR_API FADOUmgHudContrastSpot
+{
+	GENERATED_BODY()
+
+	/** Empty when the lens was given a picture, which has no widgets. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	FString WidgetName;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	bool bIsText = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	float Contrast = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	FVector2D PositionPx = FVector2D::ZeroVector;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	FVector2D SizePx = FVector2D::ZeroVector;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	FColor Lighter = FColor::White;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	FColor Darker = FColor::Black;
+};
+
 USTRUCT(BlueprintType)
 struct AGENTDATAOPTICSEDITOR_API FADOUmgHudOpticsReport
 {
@@ -1994,10 +2023,18 @@ struct AGENTDATAOPTICSEDITOR_API FADOUmgHudOpticsReport
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
 	bool bDetectedLowInternalTextContrast = false;
 
+	/** True when icons or buttons without a label are hard to see. Live widgets only; in a picture these count as text. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	bool bDetectedLowShapeContrast = false;
+
+	/** True when the widget is in a running game whose window isn't Width x Height. The safe zone isn't judged then, because a HUD that lays itself out from the window size would be in the wrong place. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	bool bGameWindowSizeDiffers = false;
+
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
 	bool bDetectedHoverLayoutJitter = false;
 
-	/** Failure codes: HUD_NULL_WIDGET, HUD_PNG_LOAD_FAILED, HUD_HOVER_PNG_LOAD_FAILED, HUD_HOVER_DIMENSION_MISMATCH, HUD_INVALID_BUFFER, HUD_REQUIRES_HARDWARE_RHI, HUD_REQUIRES_SLATE_APPLICATION, HUD_RENDER_TARGET_FAILED, HUD_READBACK_FAILED, HUD_EMPTY_TRANSPARENT_CANVAS, ULTRAWIDE_OUTER_WING_SAFEZONE_LEAK, HUD_HOVER_LAYOUT_JITTER, HUD_LOW_INTERNAL_TEXT_CONTRAST, HUD_LOW_WCAG_CONTRAST, HUD_POORLY_ORGANIZED. */
+	/** Failure codes: HUD_NULL_WIDGET, HUD_PNG_LOAD_FAILED, HUD_HOVER_PNG_LOAD_FAILED, HUD_HOVER_DIMENSION_MISMATCH, HUD_INVALID_BUFFER, HUD_REQUIRES_HARDWARE_RHI, HUD_REQUIRES_SLATE_APPLICATION, HUD_RENDER_TARGET_FAILED, HUD_READBACK_FAILED, HUD_EMPTY_TRANSPARENT_CANVAS, ULTRAWIDE_OUTER_WING_SAFEZONE_LEAK, HUD_HOVER_LAYOUT_JITTER, HUD_LOW_INTERNAL_TEXT_CONTRAST, HUD_LOW_SHAPE_CONTRAST, HUD_LOW_WCAG_CONTRAST, HUD_POORLY_ORGANIZED. */
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
 	FString FailureCode;
 
@@ -2032,6 +2069,13 @@ struct AGENTDATAOPTICSEDITOR_API FADOUmgHudOpticsReport
 	/** 10th-percentile local WCAG contrast ratio of internal text/icons against their own panel backing (AA large >= 3.0, AA body >= 4.5). */
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
 	float InternalTextWcagContrastP10 = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	float ShapeWcagContrastP10 = 0.0f;
+
+	/** The worst low-contrast spots, at most 8, outlined in pink on the diagnostic strip. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	TArray<FADOUmgHudContrastSpot> LowContrastSpots;
 
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
 	float HoverPixelDiffRatio = 0.0f;

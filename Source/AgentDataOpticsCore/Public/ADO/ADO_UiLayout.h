@@ -117,6 +117,9 @@ namespace ADO_NS
 		int32 Height,
 		float MinTextPxAt1080p = 18.0f);
 
+	/** Where text and bare shapes (icons, buttons without a label) are on screen, for RunUmgHudBufferDataOptics. */
+	ADO_API TArray<FUmgHudRegion> FindContrastRegions(const TArray<FUiLayoutElement>& Elements, int32 Width, int32 Height);
+
 	/** Outlines each finding on a picture of the same size and numbers it by its place in Findings, from 1. */
 	ADO_API void DrawUiLayoutFindings(TArray<FColor>& Pixels, int32 Width, int32 Height, const FUiLayoutReport& Report);
 }

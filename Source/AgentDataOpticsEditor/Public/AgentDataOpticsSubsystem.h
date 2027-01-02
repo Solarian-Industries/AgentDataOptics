@@ -694,10 +694,13 @@ public:
 	 * With bCheckOrganization it also reads the laid-out widgets and fills Organization: small, cut-off or overlapping
 	 * text, long or wordy or ragged lists and how long an item takes to find, crowding, and focus order. Each finding
 	 * names the widget at fault. This part also works under -NullRHI. MinTextPxAt1080p is 18 for PC, 26 for a TV.
+	 * LowContrastSpots says where contrast is low, in which widget and between which colors. In a running game, ask for
+	 * the size of its window: at another size the safe zone isn't judged (bGameWindowSizeDiffers).
 	 * Show the screen as a player sees it first (open the tab or window), since hidden widgets aren't judged.
 	 * Failure codes: HUD_NULL_WIDGET, HUD_REQUIRES_HARDWARE_RHI, HUD_REQUIRES_SLATE_APPLICATION,
 	 * HUD_RENDER_TARGET_FAILED, HUD_READBACK_FAILED, HUD_INVALID_BUFFER, HUD_EMPTY_TRANSPARENT_CANVAS,
-	 * ULTRAWIDE_OUTER_WING_SAFEZONE_LEAK, HUD_LOW_INTERNAL_TEXT_CONTRAST, HUD_LOW_WCAG_CONTRAST, HUD_POORLY_ORGANIZED.
+	 * ULTRAWIDE_OUTER_WING_SAFEZONE_LEAK, HUD_LOW_INTERNAL_TEXT_CONTRAST, HUD_LOW_SHAPE_CONTRAST,
+	 * HUD_LOW_WCAG_CONTRAST, HUD_POORLY_ORGANIZED.
 	 */
 	UFUNCTION(BlueprintCallable, Category = "AgentDataOptics|UmgHud", meta = (AICallable, AIAccessMode = "Read"))
 	FADOUmgHudOpticsReport RunUmgWidgetDataOptics(

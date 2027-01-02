@@ -111,6 +111,30 @@ namespace ADO_NS
 				return Report;
 			}
 
+			TArray<FUmgHudRegion> ContrastRegions()
+			{
+				Prepare();
+				TArray<FUmgHudRegion> Out;
+				for (int32 i = 0; i < E.Num(); ++i)
+				{
+					const bool bText = E[i].Kind == EUiElementKind::Text;
+					if (!bVisible[i] || (bText ? !VisibleText.Contains(i) : E[i].Kind != EUiElementKind::Image && E[i].Kind != EUiElementKind::Control)) continue;
+					if (!bText)
+					{
+						// Words on or in it already say what it is, and a big picture is a backdrop.
+						bool bLabelled = Seen[i].GetArea() > 0.1f * Screen.GetArea();
+						for (const int32 t : VisibleText) bLabelled |= Seen[i].Intersect(Seen[t]);
+						if (bLabelled) continue;
+					}
+					FUmgHudRegion Region;
+					Region.WidgetName = bText ? FString::Printf(TEXT("%s \"%s\""), *E[i].Name, *Shorten(E[i].Text)) : E[i].Name;
+					Region.bIsText = bText;
+					Region.Rect = FIntRect(FMath::FloorToInt(Seen[i].Min.X), FMath::FloorToInt(Seen[i].Min.Y), FMath::CeilToInt(Seen[i].Max.X), FMath::CeilToInt(Seen[i].Max.Y));
+					Out.Add(MoveTemp(Region));
+				}
+				return Out;
+			}
+
 		private:
 			const TArray<FUiLayoutElement>& E;
 			const FBox2f Screen;
@@ -761,6 +785,12 @@ namespace ADO_NS
 	{
 		if (Width <= 0 || Height <= 0) return FUiLayoutReport();
 		return UiLayoutInternal::FAnalyzer(Elements, Width, Height, MinTextPxAt1080p).Run();
+	}
+
+	TArray<FUmgHudRegion> FindContrastRegions(const TArray<FUiLayoutElement>& Elements, int32 Width, int32 Height)
+	{
+		if (Width <= 0 || Height <= 0) return {};
+		return UiLayoutInternal::FAnalyzer(Elements, Width, Height, 0.0f).ContrastRegions();
 	}
 
 	void DrawUiLayoutFindings(TArray<FColor>& Pixels, int32 Width, int32 Height, const FUiLayoutReport& Report)

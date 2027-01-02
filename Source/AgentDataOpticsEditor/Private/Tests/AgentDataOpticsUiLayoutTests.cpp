@@ -8,6 +8,7 @@
 #include "AgentDataOpticsSubsystem.h"
 
 #include "Blueprint/UserWidget.h"
+#include "Brushes/SlateColorBrush.h"
 #include "Components/Border.h"
 #include "Components/Button.h"
 #include "Components/CanvasPanel.h"
@@ -22,6 +23,8 @@
 #include "Editor.h"
 #include "Engine/UserInterfaceSettings.h"
 #include "Framework/Application/SlateApplication.h"
+#include "Misc/App.h"
+#include "RHI.h"
 #include "UObject/StrongObjectPtr.h"
 
 #if ADO_WITH_UMG_HUD
@@ -203,7 +206,33 @@ bool FADOUiOrganizationTest::RunTest(const FString& Parameters)
 		TestEqual(FString::Printf(TEXT("Focus order, jumpy=%d: %s"), bJumpy, *R.SummaryLog), Find(R, TEXT("UI_FOCUS_ORDER_JUMPS")) != nullptr, bJumpy);
 	}
 
-	// 5. Switched off
+	// 5. Contrast: a dark button on a dark panel is fine when its label reads well, and dim text is found by name.
+	if (!GUsingNullRHI && FApp::CanEverRender())
+	{
+		for (const bool bDimText : { false, true })
+		{
+			FTestScreen S;
+			UBorder* Panel = S.Make<UBorder>();
+			Panel->SetBrushColor(FLinearColor(0.022f, 0.036f, 0.068f));
+			S.Place(Panel, 200.0f, 200.0f, 600.0f, 300.0f);
+			UButton* Button = S.Button(TEXT("Build the refinery"), 24.0f, true);
+			FButtonStyle Style = Button->GetStyle();
+			Style.Normal = FSlateColorBrush(FLinearColor(0.075f, 0.115f, 0.185f));
+			Button->SetStyle(Style);
+			UTextBlock* Label = CastChecked<UTextBlock>(Button->GetContent());
+			Label->SetColorAndOpacity(FSlateColor(bDimText ? FLinearColor(0.14f, 0.19f, 0.28f) : FLinearColor(0.9f, 0.92f, 0.95f)));
+			S.Place(Button, 300.0f, 300.0f);
+			const FADOUmgHudOpticsReport R = Sub->RunUmgWidgetDataOptics(S.Root.Get(), 1920, 1080);
+			TestEqual(FString::Printf(TEXT("Low text contrast, dim=%d: %s"), bDimText, *R.SummaryLog), R.bDetectedLowInternalTextContrast, bDimText);
+			TestFalse(TEXT("A labelled button's fill isn't judged as a shape"), R.bDetectedLowShapeContrast);
+			if (bDimText && TestTrue(TEXT("The dim text has a spot"), R.LowContrastSpots.Num() > 0))
+			{
+				TestTrue(TEXT("The spot names the text"), R.LowContrastSpots[0].bIsText && R.LowContrastSpots[0].WidgetName.Contains(TEXT("Build the refinery")));
+			}
+		}
+	}
+
+	// 6. Switched off
 	{
 		FTestScreen S;
 		S.Place(S.Text(TEXT("Tiny"), 8.0f), 10.0f, 10.0f);
