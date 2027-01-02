@@ -80,7 +80,10 @@ namespace ADO_NS
 		float SmallestTextPxAt1080p = 0.0f;
 		/** False when no picture could be taken, or no letters were drawn. */
 		bool bContrastMeasured = false;
+		/** What all but a fifth of its letters reach, at the worst sample. */
 		float LowestContrast = 0.0f;
+		/** Largest share of its letters under the contrast limit. */
+		float MostDimShare = 0.0f;
 		float MostHiddenShare = 0.0f;
 		/** Share of the on-screen samples in which too much of it was hidden. */
 		float HiddenSampleShare = 0.0f;

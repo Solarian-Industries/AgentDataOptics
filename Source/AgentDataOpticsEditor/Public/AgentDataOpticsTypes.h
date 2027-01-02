@@ -2316,6 +2316,10 @@ struct AGENTDATAOPTICSEDITOR_API FADOSceneLabelResult
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
 	float LowestContrast = 0.0f;
 
+	/** Largest share (0..1) of its letters under the contrast limit at one sample. LowestContrast is what all but a fifth of them reach. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	float MostDimShare = 0.0f;
+
 	/** Share (0..1) hidden by objects at the worst moment. */
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
 	float MostHiddenShare = 0.0f;

@@ -194,7 +194,9 @@ namespace ADO_NS
 			float TextPx = 0.0f;
 			float HiddenShare = 0.0f;
 			FVector HiddenPoint = FVector::ZeroVector;
+			/** What all but a fifth of the letters reach. */
 			float Contrast = -1.0f;
+			float DimShare = 0.0f;
 		};
 	}
 
@@ -457,6 +459,10 @@ namespace ADO_NS
 							int32 Total = 0, Hidden = 0;
 							FVector2f HiddenSum = FVector2f::ZeroVector;
 							TArray<float> Contrasts;
+							// Cells about one letter wide and one line high, so that a few bright letters can't make up for the rest.
+							const float LetterPx = M.TextPx / To1080p;
+							const int32 CellW = FMath::Max(4, FMath::RoundToInt(0.6f * LetterPx)), CellH = FMath::Max(6, FMath::RoundToInt(LetterPx));
+							TMap<int32, TArray<float>> Cells;
 							for (int32 y = Y0; y < Y1; ++y)
 							{
 								for (int32 x = X0; x < X1; ++x)
@@ -473,7 +479,9 @@ namespace ADO_NS
 									}
 									else
 									{
-										Contrasts.Add(Contrast(With[P], Without[P]));
+										const float C = Contrast(With[P], Without[P]);
+										Contrasts.Add(C);
+										if (bKnowsLetters) Cells.FindOrAdd((y - Y0) / CellH * 10000 + (x - X0) / CellW).Add(C);
 									}
 								}
 							}
@@ -511,11 +519,36 @@ namespace ADO_NS
 									M.Contrast = M.Contrast < 0.0f ? TextContrast : FMath::Min(M.Contrast, TextContrast);
 								}
 							}
+							else if (bKnowsLetters)
+							{
+								struct FCell { float Contrast; int32 Pixels; };
+								TArray<FCell> Judged;
+								int32 Pixels = 0, DimPixels = 0;
+								for (TPair<int32, TArray<float>>& Pair : Cells)
+								{
+									TArray<float>& C = Pair.Value;
+									if (C.Num() < 4) continue;
+									C.Sort(); // letter edges blend into the background, so read near the strong end
+									const float Value = C[FMath::Min(C.Num() - 1, C.Num() * 3 / 4)];
+									Judged.Add({ Value, C.Num() });
+									Pixels += C.Num();
+									DimPixels += Value < Config.MinContrast ? C.Num() : 0;
+								}
+								Judged.Sort([](const FCell& A, const FCell& B) { return A.Contrast < B.Contrast; });
+								int32 Seen = 0;
+								for (const FCell& Cell : Judged)
+								{
+									M.Contrast = Cell.Contrast;
+									Seen += Cell.Pixels;
+									if (Seen > 0.2f * Pixels) break;
+								}
+								M.DimShare = Pixels > 0 ? static_cast<float>(DimPixels) / Pixels : 0.0f;
+							}
 							else if (Contrasts.Num() >= 8)
 							{
-								// Letter edges blend into the background, so read near the strong end. Without letters, most of the box is background.
+								// Most of the box is background, so look at the strongest few.
 								Contrasts.Sort();
-								M.Contrast = Contrasts[FMath::Min(Contrasts.Num() - 1, static_cast<int32>(Contrasts.Num() * (bKnowsLetters ? 0.75f : 0.97f)))];
+								M.Contrast = Contrasts[FMath::Min(Contrasts.Num() - 1, static_cast<int32>(Contrasts.Num() * 0.97f))];
 							}
 						}
 					}
@@ -533,6 +566,7 @@ namespace ADO_NS
 					{
 						R.LowestContrast = R.bContrastMeasured ? FMath::Min(R.LowestContrast, M.Contrast) : M.Contrast;
 						R.bContrastMeasured = true;
+						R.MostDimShare = FMath::Max(R.MostDimShare, M.DimShare);
 						bTrouble |= M.Contrast < Config.MinContrast;
 					}
 					if (M.HiddenShare > Config.MaxHiddenShare)
@@ -614,7 +648,9 @@ namespace ADO_NS
 			}
 			if (R.bContrastMeasured && R.LowestContrast < Config.MinContrast)
 			{
-				Add(TEXT("LABEL_LOW_CONTRAST"), FString::Printf(TEXT("has a contrast of only %.1f to 1 with what is behind it; aim for %.1f."), R.LowestContrast, Config.MinContrast),
+				Add(TEXT("LABEL_LOW_CONTRAST"), R.MostDimShare > 0.0f && R.MostDimShare < 0.9f
+					? FString::Printf(TEXT("has up to %.0f%% of its letters too close to what is behind them, at a contrast of %.1f to 1 or less; aim for %.1f."), R.MostDimShare * 100.0f, R.LowestContrast, Config.MinContrast)
+					: FString::Printf(TEXT("has a contrast of only %.1f to 1 with what is behind it; aim for %.1f."), R.LowestContrast, Config.MinContrast),
 					R.LowestContrast, Config.MinContrast);
 			}
 			if (R.MostHiddenShare > Config.MaxHiddenShare)

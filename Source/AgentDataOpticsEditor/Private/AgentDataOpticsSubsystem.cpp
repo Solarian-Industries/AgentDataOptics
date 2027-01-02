@@ -2956,6 +2956,7 @@ FADOSceneLabelReport UAgentDataOpticsSubsystem::RunSceneLabelDataOptics(
 		To.SmallestTextPxAt1080p = L.SmallestTextPxAt1080p;
 		To.bContrastMeasured = L.bContrastMeasured;
 		To.LowestContrast = L.LowestContrast;
+		To.MostDimShare = L.MostDimShare;
 		To.MostHiddenShare = L.MostHiddenShare;
 		To.HiddenSampleShare = L.HiddenSampleShare;
 		To.HiddenBy = L.HiddenBy;

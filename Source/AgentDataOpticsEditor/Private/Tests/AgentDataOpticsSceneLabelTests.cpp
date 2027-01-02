@@ -215,6 +215,19 @@ bool FADOSceneLabelTest::RunTest(const FString& Parameters)
 		}
 	}
 
+	// White text half over the pale sign and half over the dark wall: the readable half doesn't make up for the other.
+	if (bGpu)
+	{
+		for (TActorIterator<ATextRenderActor> It(World); It; ++It) It->Destroy();
+		AddText(TEXT("HalfLabel"), TEXT("HHHHHHHH"), 45.0f, 130.0f, 30.0f);
+		const FADOSceneLabelReport R = Judge(0.0f, TEXT("ado_labels_half.png"));
+		if (TestEqual(TEXT("Half label found"), R.Labels.Num(), 1))
+		{
+			TestTrue(TEXT("Half a label lost in the background fails"), R.Labels[0].FailureCodes.Contains(TEXT("LABEL_LOW_CONTRAST")));
+			TestTrue(FString::Printf(TEXT("The lost share is reported (%.2f)"), R.Labels[0].MostDimShare), R.Labels[0].MostDimShare > 0.3f && R.Labels[0].MostDimShare < 0.7f);
+		}
+	}
+
 	World->EndPlay(EEndPlayReason::Quit);
 	GEngine->DestroyWorldContext(World);
 	World->DestroyWorld(/*bInformEngineOfWorld=*/false);
