@@ -1273,7 +1273,7 @@ struct AGENTDATAOPTICSEDITOR_API FADOLightingBackdrop
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
 	FString MaterialName;
 
-	/** Why it was taken for a backdrop, e.g. "flat plane with an unlit material". */
+	/** Why it was taken for a backdrop, e.g. "flat or very thin, with an unlit material". */
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
 	FString Reason;
 
@@ -2007,6 +2007,10 @@ struct AGENTDATAOPTICSEDITOR_API FADOUiOrganizationReport
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
 	FString FindingsPngPath;
 
+	/** What was on screen, for CompareUmgWidgetDataOptics. Written beside the strip, as <strip>_ui.json. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	FString JsonPath;
+
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
 	FString SummaryLog;
 };
@@ -2130,6 +2134,250 @@ struct AGENTDATAOPTICSEDITOR_API FADOUmgHudOpticsReport
 
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
 	FString DiagnosticStripPngPath;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	FString SummaryLog;
+};
+
+USTRUCT(BlueprintType)
+struct AGENTDATAOPTICSEDITOR_API FADOUiScrollChange
+{
+	GENERATED_BODY()
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	FString WidgetName;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	float Before = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	float After = 0.0f;
+
+	/** How far it can scroll, in the same units. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	float End = 0.0f;
+};
+
+USTRUCT(BlueprintType)
+struct AGENTDATAOPTICSEDITOR_API FADOUiListChange
+{
+	GENERATED_BODY()
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	FString WidgetName;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	int32 RowsBefore = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	int32 RowsAfter = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	float AverageFindSecondsBefore = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	float AverageFindSecondsAfter = 0.0f;
+};
+
+/** What changed between two screens judged by RunUmgWidgetDataOptics. */
+USTRUCT(BlueprintType)
+struct AGENTDATAOPTICSEDITOR_API FADOUiCompareReport
+{
+	GENERATED_BODY()
+
+	/** False when a report could not be read. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	bool bValid = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	bool bChanged = false;
+
+	/** Widgets that are only on the second screen. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	TArray<FString> Appeared;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	TArray<FString> Disappeared;
+
+	/** Widgets with a name of their own whose text differs. Without such a name, the old text is in Disappeared and the new one in Appeared. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	TArray<FString> TextChanged;
+
+	/** Leaves out what is inside a scrolled list, since scrolling moves all of it. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	TArray<FString> Moved;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	TArray<FADOUiScrollChange> Scrolled;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	TArray<FADOUiListChange> Lists;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	TArray<FString> FixedFindings;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	TArray<FString> NewFindings;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	TArray<FString> RemainingFindings;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	int32 WordsBefore = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	int32 WordsAfter = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	FString SummaryLog;
+};
+
+USTRUCT(BlueprintType)
+struct AGENTDATAOPTICSEDITOR_API FADOHudCoveredActor
+{
+	GENERATED_BODY()
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	FString ActorLabel;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	bool bOnScreen = false;
+
+	/** Share (0..1) of its box on screen that is behind HUD panels. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	float CoveredShare = 0.0f;
+
+	/** The panel covering most of it first. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	TArray<FString> Panels;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	FVector2D PositionPx = FVector2D::ZeroVector;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	FVector2D SizePx = FVector2D::ZeroVector;
+};
+
+USTRUCT(BlueprintType)
+struct AGENTDATAOPTICSEDITOR_API FADOHudCoverReport
+{
+	GENERATED_BODY()
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	bool bPassed = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	FString FailureCode;
+
+	/** Share (0..1) of the screen behind HUD panels. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	float ScreenCoveredShare = 0.0f;
+
+	/** Every panel on screen, the largest first. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	TArray<FString> Panels;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	FVector2D ViewSizePx = FVector2D::ZeroVector;
+
+	/** Most covered first. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	TArray<FADOHudCoveredActor> Actors;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	FString SummaryLog;
+};
+
+/** One 3D text label at its worst over the samples. */
+USTRUCT(BlueprintType)
+struct AGENTDATAOPTICSEDITOR_API FADOSceneLabelResult
+{
+	GENERATED_BODY()
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	FString ActorLabel;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	FString ComponentName;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	FString Text;
+
+	/** Samples in which most of it was on screen. The values below only cover those. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	int32 OnScreenSamples = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	float SmallestTextPxAt1080p = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	bool bContrastMeasured = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	float LowestContrast = 0.0f;
+
+	/** Largest share (0..1) of its letters under the contrast limit at one sample. LowestContrast is what all but a fifth of them reach. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	float MostDimShare = 0.0f;
+
+	/** Share (0..1) hidden by objects at the worst moment. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	float MostHiddenShare = 0.0f;
+
+	/** Share (0..1) of the samples in which too much was hidden. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	float HiddenSampleShare = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	FString HiddenBy;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	float MostOverlapShare = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	FString OverlapsWith;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	float MostHudCoveredShare = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	FString HudPanel;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	TArray<FString> FailureCodes;
+};
+
+USTRUCT(BlueprintType)
+struct AGENTDATAOPTICSEDITOR_API FADOSceneLabelReport
+{
+	GENERATED_BODY()
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	bool bPassed = false;
+
+	/** False without a graphics card: contrast and hidden parts are then unknown. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	bool bPictureMeasured = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	FString FailureCode;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	TArray<FString> FailureCodes;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	int32 SampleCount = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	FVector2D ViewSizePx = FVector2D::ZeroVector;
+
+	/** Failing labels first. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	TArray<FADOSceneLabelResult> Labels;
+
+	/** The worst moment, with each fault outlined and a key below. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	FString PngPath;
 
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
 	FString SummaryLog;

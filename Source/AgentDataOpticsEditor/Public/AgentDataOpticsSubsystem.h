@@ -714,6 +714,50 @@ public:
 		float MinTextPxAt1080p = 18.0f);
 
 	/**
+	 * Says what changed between two screens judged by RunUmgWidgetDataOptics: widgets that appeared or disappeared,
+	 * changed text, moved or scrolled, each list's rows and find time, and findings fixed, new or remaining.
+	 * Use it around a click in a script (did the tab really switch?) or between two versions of a screen.
+	 * Each argument is the other call's Organization.JsonPath, or that file's contents. bValid is false when one can't be read.
+	 */
+	UFUNCTION(BlueprintCallable, Category = "AgentDataOptics|UmgHud", meta = (AICallable, AIAccessMode = "Read"))
+	FADOUiCompareReport CompareUmgWidgetDataOptics(
+		const FString& BeforeJsonPathOrJson,
+		const FString& AfterJsonPathOrJson);
+
+	/**
+	 * In a running game, says how much of the screen the HUD covers, and which of the given actors sit behind HUD panels
+	 * in the player's view now, with the panel's name. Give actors, a tag, or both. With neither, only the panels are listed.
+	 * Goes by each actor's box, and by UMG widgets with a mostly opaque background. A HUD painted in AHUD::DrawHUD isn't seen.
+	 * Failure codes: HUD_COVER_NO_VIEW, HUD_COVER_NO_ACTORS, HUD_COVERS_ACTOR (more than MaxCoveredShare of one is covered).
+	 */
+	UFUNCTION(BlueprintCallable, Category = "AgentDataOptics|UmgHud", meta = (AICallable, AIAccessMode = "Read"))
+	FADOHudCoverReport RunHudCoverDataOptics(
+		const TArray<AActor*>& Actors,
+		FName ActorTag = NAME_None,
+		float MaxCoveredShare = 0.5f,
+		UObject* OptionalWorldContext = nullptr);
+
+	/**
+	 * Checks that text placed in the 3D world can be read from the camera: text render components, and world-space widget
+	 * components with text. In a running game it plays on for SampleSeconds and reports each label at its worst moment, so a
+	 * part that turns in front of a label is caught. SampleSeconds 0 judges the current moment.
+	 * Without OptionalCamera it uses the player's view and also counts HUD panels in front of a label. With one, or when the
+	 * game isn't running, it looks from that actor at 1920x1080.
+	 * OptionalPngPath saves the worst moment with the faults outlined. Screen-space widgets aren't judged.
+	 * Failure codes: LABEL_TOO_SMALL, LABEL_LOW_CONTRAST, LABEL_HIDDEN_BY_OBJECT, LABELS_OVERLAP, LABEL_BEHIND_HUD,
+	 * LABELS_NONE_FOUND, LABELS_NONE_ON_SCREEN, LABELS_NO_VIEW, LABELS_INVALID_WORLD, LABELS_REQUIRES_HARDWARE_RHI, PLAY_STOPPED_EARLY.
+	 */
+	UFUNCTION(BlueprintCallable, Category = "AgentDataOptics|SceneLabels", meta = (AICallable, AIAccessMode = "Read"))
+	FADOSceneLabelReport RunSceneLabelDataOptics(
+		float SampleSeconds = 3.0f,
+		int32 SampleCount = 8,
+		float MinTextPxAt1080p = 18.0f,
+		float MinContrastRatio = 3.0f,
+		AActor* OptionalCamera = nullptr,
+		const FString& OptionalPngPath = TEXT(""),
+		UObject* OptionalWorldContext = nullptr);
+
+	/**
 	 * Differential HDR capture (VFX visible vs hidden across temporal ticks) with zero Niagara link dep.
 	 * Failure codes: VFX_CAPTURE_FAILED, VFX_NAN_OR_INF_SHADER_EXPLOSION, VFX_BOUNDS_EXPLOSION,
 	 * VFX_INVISIBLE_OR_DEAD_EMITTER, VFX_HDR_BLOOM_BLOWOUT, VFX_NIAGARA_DISABLED_IN_COMMANDLET.
@@ -818,7 +862,7 @@ public:
 	 * Emits an optional 4-panel Perf Optics strip PNG (Beauty | ShaderComplexity | QuadOverdraw | Threads & Top GPU Passes)
 	 * and JSON report for wave-to-wave CompareFramePerformanceOptics diffs.
 	 * Units: ms (frame/thread/GPU), FPS, 0..100% dominance, 0..1 hotspot/offscreen fractions, MB memory.
-	 * WindowWidth x WindowHeight sets the size to measure at and restores it afterwards (0 keeps the current size).
+	 * WindowWidth x WindowHeight sets the size to measure at; the window goes back a moment after the call (0 keeps the current size).
 	 * Warnings lists readings not to take at face value, such as GPU time from a fallback counter or an empty overdraw picture.
 	 * OptionalWorldContext defaults to active PIE world if running, otherwise the active Editor world.
 	 * Failure codes: PERF_INVALID_WORLD, PERF_GPU_FRAME_BUDGET_EXCEEDED, PERF_GAME_THREAD_BOUND,

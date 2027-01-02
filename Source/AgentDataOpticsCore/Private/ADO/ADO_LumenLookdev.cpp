@@ -135,7 +135,7 @@ namespace ADO_NS
 			const UMaterialInterface* FirstMaterial = SMC->GetMaterial(0);
 			Out.MaterialName = FirstMaterial ? FirstMaterial->GetName() : TEXT("none");
 
-			if (IsUnlitFlatPlaneComponent(SMC, &Out.MaterialName)) Out.Reason = TEXT("flat plane with an unlit material");
+			if (IsUnlitFlatPlaneComponent(SMC, &Out.MaterialName)) Out.Reason = TEXT("flat or very thin, with an unlit material");
 			else if (IsBackdropNameMatch(Out.ActorLabel)) Out.Reason = TEXT("its label names it a backdrop");
 			else if (IsBackdropNameMatch(OwnerName) || IsBackdropNameMatch(SMC->GetName())) Out.Reason = TEXT("its object name names it a backdrop");
 			else if (IsBackdropNameMatch(Out.MeshName)) Out.Reason = TEXT("its mesh name names it a backdrop");

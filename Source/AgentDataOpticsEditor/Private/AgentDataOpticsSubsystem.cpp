@@ -31,6 +31,7 @@
 #include "ADO/ADO_PhysicsAssetOptics.h"
 #include "ADO/ADO_PoseIntegrity.h"
 #include "ADO/ADO_RhiGuards.h"
+#include "ADO/ADO_SceneLabels.h"
 #include "ADO/ADO_SeamDiff.h"
 #include "ADO/ADO_SilhouetteAndTrimOptics.h"
 #include "ADO/ADO_SkinCache.h"
@@ -59,6 +60,7 @@
 #include "Engine/TextureRenderTarget2D.h"
 #include "Engine/UserInterfaceSettings.h"
 #include "Engine/World.h"
+#include "EngineUtils.h"
 #include "Framework/Application/SlateApplication.h"
 #include "HAL/FileManager.h"
 #include "HAL/PlatformMisc.h"
@@ -2650,6 +2652,15 @@ FADOUmgHudOpticsReport UAgentDataOpticsSubsystem::RunUmgWidgetDataOptics(
 	{
 		Layout = ADO_NS::RunUiLayoutOptics(Elements, SafeW, SafeH, MinTextPxAt1080p);
 		Out.Organization = ADOUiLayout::ToReflected(Layout);
+		if (Layout.bMeasured && !OptionalDiagnosticStripPngPath.IsEmpty())
+		{
+			const FString JsonPath = FPaths::ConvertRelativePathToFull(FPaths::Combine(
+				FPaths::GetPath(OptionalDiagnosticStripPngPath), FPaths::GetBaseFilename(OptionalDiagnosticStripPngPath) + TEXT("_ui.json")));
+			if (FFileHelper::SaveStringToFile(ADO_NS::SerializeUiLayoutReport(Layout), *JsonPath, FFileHelper::EEncodingOptions::ForceUTF8WithoutBOM))
+			{
+				Out.Organization.JsonPath = JsonPath;
+			}
+		}
 	}
 	if (!bCanRender)
 	{
@@ -2788,6 +2799,176 @@ FADOUmgHudOpticsReport UAgentDataOpticsSubsystem::RunUmgWidgetDataOptics(
 #else
 	Out.FailureCode = TEXT("UMG_HUD_DISABLED");
 	Out.SummaryLog = TEXT("[AgentDataOptics — UmgHud] Disabled (ADO_WITH_UMG_HUD=0).");
+#endif
+	return Out;
+}
+
+FADOUiCompareReport UAgentDataOpticsSubsystem::CompareUmgWidgetDataOptics(const FString& BeforeJsonPathOrJson, const FString& AfterJsonPathOrJson)
+{
+	FADOUiCompareReport Out;
+#if ADO_WITH_UMG_HUD
+	const ADO_NS::FUiLayoutDiff In = ADO_NS::CompareUiLayoutReports(BeforeJsonPathOrJson, AfterJsonPathOrJson);
+	Out.bValid = In.bValid;
+	Out.bChanged = In.bChanged;
+	Out.Appeared = In.Appeared;
+	Out.Disappeared = In.Disappeared;
+	Out.TextChanged = In.TextChanged;
+	Out.Moved = In.Moved;
+	for (const ADO_NS::FUiScrollChange& S : In.Scrolled)
+	{
+		FADOUiScrollChange& To = Out.Scrolled.AddDefaulted_GetRef();
+		To.WidgetName = S.WidgetName;
+		To.Before = S.Before;
+		To.After = S.After;
+		To.End = S.End;
+	}
+	for (const ADO_NS::FUiListChange& L : In.Lists)
+	{
+		FADOUiListChange& To = Out.Lists.AddDefaulted_GetRef();
+		To.WidgetName = L.WidgetName;
+		To.RowsBefore = L.RowsBefore;
+		To.RowsAfter = L.RowsAfter;
+		To.AverageFindSecondsBefore = L.AverageFindSecondsBefore;
+		To.AverageFindSecondsAfter = L.AverageFindSecondsAfter;
+	}
+	Out.FixedFindings = In.FixedFindings;
+	Out.NewFindings = In.NewFindings;
+	Out.RemainingFindings = In.RemainingFindings;
+	Out.WordsBefore = In.WordsBefore;
+	Out.WordsAfter = In.WordsAfter;
+	Out.SummaryLog = In.SummaryLog;
+#else
+	Out.SummaryLog = TEXT("[AgentDataOptics — UmgHud] Disabled (ADO_WITH_UMG_HUD=0).");
+#endif
+	return Out;
+}
+
+/** The given world, or else the running game, or else the open level. Null when the given context leads to no world. */
+static UWorld* ResolveSceneWorld(UObject* OptionalWorldContext)
+{
+	if (OptionalWorldContext)
+	{
+		if (!IsValid(OptionalWorldContext) || IsRejectedTemplateObject(OptionalWorldContext) || !GEngine) return nullptr;
+		if (UWorld* World = Cast<UWorld>(OptionalWorldContext)) return World;
+		return GEngine->GetWorldFromContextObject(OptionalWorldContext, EGetWorldErrorMode::ReturnNull);
+	}
+	if (!GEditor) return nullptr;
+	return IsValid(GEditor->PlayWorld) ? GEditor->PlayWorld.Get() : GEditor->GetEditorWorldContext().World();
+}
+
+FADOHudCoverReport UAgentDataOpticsSubsystem::RunHudCoverDataOptics(const TArray<AActor*>& Actors, FName ActorTag, float MaxCoveredShare, UObject* OptionalWorldContext)
+{
+	FADOHudCoverReport Out;
+#if ADO_WITH_UMG_HUD && ADO_WITH_SCENE_LABELS
+	UWorld* World = ResolveSceneWorld(OptionalWorldContext);
+	ADO_NS::FLabelView View;
+	if (!World || !ADO_NS::GetPlayerView(World, View))
+	{
+		Out.FailureCode = TEXT("HUD_COVER_NO_VIEW");
+		Out.SummaryLog = TEXT("[AgentDataOptics — HudCover] No player's view. The game has to be running, with a window.");
+		return Out;
+	}
+	TArray<AActor*> Wanted;
+	for (AActor* Actor : Actors)
+	{
+		if (IsValid(Actor) && Actor->GetWorld() == World) Wanted.AddUnique(Actor);
+	}
+	if (!ActorTag.IsNone())
+	{
+		for (TActorIterator<AActor> It(World); It; ++It)
+		{
+			if (It->ActorHasTag(ActorTag)) Wanted.AddUnique(*It);
+		}
+	}
+
+	const TArray<ADO_NS::FHudPanel> Panels = ADOUiLayout::FindGameHudPanels(*World, View.Size);
+	Out.ViewSizePx = FVector2D(View.Size);
+	Out.ScreenCoveredShare = ADO_NS::HudCoverShare(Panels, FBox2f(FVector2f::ZeroVector, FVector2f(View.Size)), &Out.Panels);
+	FString Lines;
+	int32 Covered = 0;
+	for (const ADO_NS::FHudCoveredActor& A : ADO_NS::FindActorsBehindHud(Wanted, Panels, View))
+	{
+		FADOHudCoveredActor& To = Out.Actors.AddDefaulted_GetRef();
+		To.ActorLabel = A.ActorLabel;
+		To.bOnScreen = A.bOnScreen;
+		To.CoveredShare = A.CoveredShare;
+		To.Panels = A.Panels;
+		if (A.bOnScreen)
+		{
+			To.PositionPx = FVector2D(A.Rect.Min);
+			To.SizePx = FVector2D(A.Rect.GetSize());
+		}
+		Covered += A.CoveredShare > MaxCoveredShare ? 1 : 0;
+		if (A.CoveredShare > 0.0f) Lines += FString::Printf(TEXT("\n  %s is %.0f%% behind %s"), *A.ActorLabel, A.CoveredShare * 100.0f, *FString::Join(A.Panels, TEXT(", ")));
+	}
+	const bool bNoneFound = Wanted.IsEmpty() && (!Actors.IsEmpty() || !ActorTag.IsNone());
+	Out.FailureCode = bNoneFound ? TEXT("HUD_COVER_NO_ACTORS") : Covered > 0 ? TEXT("HUD_COVERS_ACTOR") : TEXT("NONE");
+	Out.bPassed = !bNoneFound && Covered == 0;
+	Out.SummaryLog = FString::Printf(TEXT("[AgentDataOptics — HudCover] %s (%s) | HUD covers %.0f%% of %dx%d with %d panels | %d of %d actors more than %.0f%% covered%s"),
+		Out.bPassed ? TEXT("PASS") : TEXT("FAIL"), *Out.FailureCode, Out.ScreenCoveredShare * 100.0f, View.Size.X, View.Size.Y, Panels.Num(), Covered, Wanted.Num(), MaxCoveredShare * 100.0f, *Lines);
+#else
+	Out.FailureCode = TEXT("UMG_HUD_DISABLED");
+	Out.SummaryLog = TEXT("[AgentDataOptics — HudCover] Disabled (ADO_WITH_UMG_HUD=0 or ADO_WITH_SCENE_LABELS=0).");
+#endif
+	return Out;
+}
+
+FADOSceneLabelReport UAgentDataOpticsSubsystem::RunSceneLabelDataOptics(
+	float SampleSeconds,
+	int32 SampleCount,
+	float MinTextPxAt1080p,
+	float MinContrastRatio,
+	AActor* OptionalCamera,
+	const FString& OptionalPngPath,
+	UObject* OptionalWorldContext)
+{
+	FADOSceneLabelReport Out;
+#if ADO_WITH_UMG_HUD && ADO_WITH_SCENE_LABELS
+	UWorld* World = ResolveSceneWorld(OptionalWorldContext ? OptionalWorldContext : OptionalCamera);
+	ADO_NS::FSceneLabelConfig Config;
+	Config.SampleSeconds = SampleSeconds;
+	Config.SampleCount = SampleCount;
+	Config.MinTextPxAt1080p = MinTextPxAt1080p;
+	Config.MinContrast = MinContrastRatio;
+	Config.OptionalPngPath = OptionalPngPath;
+	if (IsValid(OptionalCamera)) Config.Camera = OptionalCamera;
+	else if (World) Config.GetHudPanels = [WeakWorld = TWeakObjectPtr<UWorld>(World)](FIntPoint ViewSize)
+	{
+		UWorld* Live = WeakWorld.Get();
+		return Live ? ADOUiLayout::FindGameHudPanels(*Live, ViewSize) : TArray<ADO_NS::FHudPanel>();
+	};
+	const ADO_NS::FSceneLabelReport In = ADO_NS::RunSceneLabelOptics(World, World ? ADOUiLayout::GatherSceneLabels(*World) : TArray<ADO_NS::FSceneLabelInput>(), Config);
+	Out.bPassed = In.bPassed;
+	Out.bPictureMeasured = In.bPictureMeasured;
+	Out.FailureCode = In.FailureCode;
+	Out.FailureCodes = In.FailureCodes;
+	Out.SampleCount = In.SampleCount;
+	Out.ViewSizePx = FVector2D(In.ViewSize);
+	Out.PngPath = In.PngPath;
+	Out.SummaryLog = In.SummaryLog;
+	for (const ADO_NS::FSceneLabelResult& L : In.Labels)
+	{
+		FADOSceneLabelResult& To = Out.Labels.AddDefaulted_GetRef();
+		To.ActorLabel = L.ActorLabel;
+		To.ComponentName = L.ComponentName;
+		To.Text = L.Text;
+		To.OnScreenSamples = L.OnScreenSamples;
+		To.SmallestTextPxAt1080p = L.SmallestTextPxAt1080p;
+		To.bContrastMeasured = L.bContrastMeasured;
+		To.LowestContrast = L.LowestContrast;
+		To.MostDimShare = L.MostDimShare;
+		To.MostHiddenShare = L.MostHiddenShare;
+		To.HiddenSampleShare = L.HiddenSampleShare;
+		To.HiddenBy = L.HiddenBy;
+		To.MostOverlapShare = L.MostOverlapShare;
+		To.OverlapsWith = L.OverlapsWith;
+		To.MostHudCoveredShare = L.MostHudCoveredShare;
+		To.HudPanel = L.HudPanel;
+		To.FailureCodes = L.FailureCodes;
+	}
+#else
+	Out.FailureCode = TEXT("SCENE_LABELS_DISABLED");
+	Out.SummaryLog = TEXT("[AgentDataOptics — SceneLabels] Disabled (ADO_WITH_UMG_HUD=0 or ADO_WITH_SCENE_LABELS=0).");
 #endif
 	return Out;
 }
@@ -5744,6 +5925,9 @@ FString UAgentDataOpticsSubsystem::GetAgentCapabilitiesJson() const
 	Slices->SetBoolField(TEXT("locomotion_vat"), ADO_WITH_LOCOMOTION_VAT != 0);
 	Slices->SetBoolField(TEXT("lumen_lookdev"), ADO_WITH_LUMEN_LOOKDEV != 0);
 	Slices->SetBoolField(TEXT("umg_hud"), ADO_WITH_UMG_HUD != 0);
+#if ADO_WITH_UMG_HUD
+	Slices->SetBoolField(TEXT("scene_labels"), ADO_WITH_SCENE_LABELS != 0);
+#endif
 	Slices->SetBoolField(TEXT("niagara_vfx"), ADO_WITH_NIAGARA_VFX != 0);
 	Slices->SetBoolField(TEXT("seam_diff"), ADO_WITH_SEAM_DIFF != 0);
 	Slices->SetBoolField(TEXT("lod_pose_parity"), ADO_WITH_LOD_POSE_PARITY != 0);
@@ -5841,6 +6025,9 @@ FString UAgentDataOpticsSubsystem::GetAgentCapabilitiesJson() const
 	Lenses.Add(MakeLens(TEXT("auto_fix_lumen_card_sharing_for_custom_primitive_data"), TEXT("Stock-UE-5.9 one-call AutoFix for UE-313528 (Nanite Custom Primitive Data Lumen Card Sharing collisions): injects an idempotent zero-shader-cost disconnected ActorPositionWS node into offending user materials (dead-code-eliminated by HLSL compiler while disabling card sharing ONLY for CPD materials), or toggles r.LumenScene.SurfaceCache.DetectCardSharingCompatibility=0 when use_global_cvar_fallback=True"), TEXT("before/after collision counts, fixed materials"), TEXT("Returns success, before_collision_count, after_collision_count, fixed_material_count, skipped_read_only_engine_material_count")));
 	Lenses.Add(MakeLens(TEXT("run_umg_hud_png_data_optics"), TEXT("Ultrawide 32:9 centered 16:9 safe-zone, Snow/Dungeon WCAG, local internal panel-vs-text WCAG p10 & hover jitter"), TEXT("px shift, 0..1 leak ratio, WCAG ratio"), TEXT("HUD_PNG_LOAD_FAILED, HUD_HOVER_PNG_LOAD_FAILED, HUD_HOVER_DIMENSION_MISMATCH, HUD_INVALID_BUFFER, HUD_EMPTY_TRANSPARENT_CANVAS, ULTRAWIDE_OUTER_WING_SAFEZONE_LEAK, HUD_HOVER_LAYOUT_JITTER, HUD_LOW_INTERNAL_TEXT_CONTRAST, HUD_LOW_WCAG_CONTRAST")));
 	Lenses.Add(MakeLens(TEXT("run_umg_widget_data_optics"), TEXT("Live offscreen FWidgetRenderer capture of any UWidget (UUserWidget, UCanvasPanel, UBorder, etc.) -> full UMG/HUD optics check (requires hardware RHI + initialized Slate), plus Organization: names the widgets that make the screen hard to read or search (long, wordy, ragged or hidden lists, small/cut-off/overlapping text, crowding, focus order) with a rough time to find an item"), TEXT("px width/height, WCAG ratio"), TEXT("HUD_NULL_WIDGET, HUD_REQUIRES_HARDWARE_RHI, HUD_REQUIRES_SLATE_APPLICATION, HUD_RENDER_TARGET_FAILED, HUD_READBACK_FAILED, HUD_INVALID_BUFFER, HUD_EMPTY_TRANSPARENT_CANVAS, ULTRAWIDE_OUTER_WING_SAFEZONE_LEAK, HUD_LOW_INTERNAL_TEXT_CONTRAST, HUD_LOW_SHAPE_CONTRAST, HUD_LOW_WCAG_CONTRAST, HUD_POORLY_ORGANIZED")));
+	Lenses.Add(MakeLens(TEXT("compare_umg_widget_data_optics"), TEXT("What changed between two screens judged by run_umg_widget_data_optics (organization.json_path of each): widgets that appeared, disappeared, changed text, moved or scrolled, list rows and find times, findings fixed/new/remaining. For checking a click in a script, or comparing two versions of a screen"), TEXT("px moved, scroll units, s to find an item"), TEXT("Returns valid, changed, appeared, disappeared, text_changed, moved, scrolled, lists, fixed_findings, new_findings")));
+	Lenses.Add(MakeLens(TEXT("run_hud_cover_data_optics"), TEXT("In a running game: share of the screen the HUD covers, and which given or tagged actors sit behind HUD panels in the player's view, with the panel's name"), TEXT("0..1 share covered, px"), TEXT("HUD_COVER_NO_VIEW, HUD_COVER_NO_ACTORS, HUD_COVERS_ACTOR")));
+	Lenses.Add(MakeLens(TEXT("run_scene_label_data_optics"), TEXT("Readability of text placed in the 3D world (text render components, world-space widgets) from the player's view or a camera actor, sampled over a few seconds of play and reported at its worst: letter height, contrast with what is behind it, share hidden by objects and by which, overlap with other labels, share behind the HUD"), TEXT("px letter height at 1080p, WCAG ratio, 0..1 shares"), TEXT("LABEL_TOO_SMALL, LABEL_LOW_CONTRAST, LABEL_HIDDEN_BY_OBJECT, LABELS_OVERLAP, LABEL_BEHIND_HUD, LABELS_NONE_FOUND, LABELS_NONE_ON_SCREEN, LABELS_NO_VIEW, LABELS_INVALID_WORLD, LABELS_REQUIRES_HARDWARE_RHI, PLAY_STOPPED_EARLY")));
 	Lenses.Add(MakeLens(TEXT("run_niagara_vfx_data_optics"), TEXT("Differential HDR VFX visible vs hidden audit (NaN shader explosions, bounds blowouts, dead emitters, bloom)"), TEXT("cm bounds, linear HDR lum"), TEXT("VFX_CAPTURE_FAILED, VFX_NAN_OR_INF_SHADER_EXPLOSION, VFX_BOUNDS_EXPLOSION, VFX_INVISIBLE_OR_DEAD_EMITTER, VFX_HDR_BLOOM_BLOWOUT, VFX_NIAGARA_DISABLED_IN_COMMANDLET")));
 	Lenses.Add(MakeLens(TEXT("run_frame_performance_data_optics"), TEXT("Deterministic frame performance & frame-drop metrology across PIE, Editor viewport, and headless -RenderOffscreen (clean -NullRHI CPU/inventory fallback): unclamped Frame/Game/Render/RHI/GPU timings, hierarchical UE 5.9 ProfileGPU inclusive & exclusive self-time pass trees + per-instance MaxSingleDispatchMs skew, hidden unsuspended cloth leak scan, active ISceneViewExtension & ticking-actor/GameThread attribution, 180-deg empty-sky frustum-cull probe, opt-in reversible subsystem & per-actor ablation, and 4-panel Perf Optics strip PNG"), TEXT("ms frame/thread/GPU, FPS, 0..100% dominance, 0..1 hotspots, MB memory"), TEXT("PERF_INVALID_WORLD, PERF_GPU_FRAME_BUDGET_EXCEEDED, PERF_GAME_THREAD_BOUND, PERF_RENDER_THREAD_BOUND, PERF_FRAME_HITCH_SPIKE, PERF_SINGLE_PASS_DOMINANCE, PERF_OFFSCREEN_ACTOR_COST_LEAK, PERF_HIDDEN_COMPONENT_SIMULATION_LEAK, PERF_UNFRUSTUM_CULLED_COMPUTE_DISPATCH, PERF_TEXTURE_STREAMING_OVER_BUDGET, PERF_SHADER_COMPLEXITY_HOTSPOT, PERF_QUAD_OVERDRAW_HOTSPOT, PERF_PSO_COMPILES_PENDING")));
 	Lenses.Add(MakeLens(TEXT("compare_frame_performance_optics"), TEXT("Wave-to-wave before/after comparison of two RunFramePerformanceDataOptics JSON reports (file paths or inline JSON), returning speedup factor, frame/GPU/draw/deformer deltas, top improved/regressed GPU self-time passes, and regression flag"), TEXT("ms deltas, speedup ratio, counts"), TEXT("Returns valid, regressed, speedup_factor, top_improved_passes, top_regressed_passes")));
@@ -5908,6 +6095,8 @@ FString UAgentDataOpticsSubsystem::GetAgentQuickstartGuide() const
 		TEXT("   - `ado.run_lumen_lookdev_data_optics(actor)` (4-angle polar orbit + NaN firefly + UE-350323 negative-NoV/sub-geo reflection black-spot detector + unlit backdrop CastShadow/DFAO leak + optional crushed-shadow darkening bound; UE 5.9 Known Issue #5)\n")
 		TEXT("   - `ado.audit_lumen_and_ray_tracing_scene_hazards(world_or_actor_or_mat)` & `ado.auto_fix_lumen_card_sharing_for_custom_primitive_data(world_or_actor_or_mat)` (UE-313528 CPD Card Sharing audit & AutoFix + HWRT masked refraction + RT capsule leak + UE-347428 landscape + Niagara HWRT + UE-328823/UE-384626/UE-351204 VSM + UE-327117 LocalExposure + UE-263190 CubeArray HWRT + UE-238815 Water + UE-261854 DFAO + UE-347709/UE-347065 HZB)\n")
 		TEXT("   - `ado.run_umg_widget_data_optics(widget, 3840, 1080)` or `ado.run_umg_hud_png_data_optics(png_path)`\n")
+		TEXT("   - `ado.compare_umg_widget_data_optics(before.organization.json_path, after.organization.json_path)` (what a click or a new version changed)\n")
+		TEXT("   - `ado.run_hud_cover_data_optics([], 'Objective')` (running game: what the HUD hides) & `ado.run_scene_label_data_optics(3.0, 8)` (can 3D text be read from the camera)\n")
 		TEXT("   - `ado.run_niagara_vfx_data_optics(vfx_comp)`\n")
 		TEXT("10. Frame Performance, Bottleneck Isolation & Wave Diffs:\n")
 		TEXT("   - `rep = ado.run_frame_performance_data_optics(4, 12, 33.333, False, 'C:/out/perf_strip.png', 'C:/out/perf_base.json')` (pass `run_subsystem_ablation=True` for reversible OutOfFrustum/MeshDeformers/Cloth/Grooms/VFX/Lights ablation)\n")
