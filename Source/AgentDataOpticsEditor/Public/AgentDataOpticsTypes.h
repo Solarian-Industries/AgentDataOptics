@@ -2203,7 +2203,7 @@ struct AGENTDATAOPTICSEDITOR_API FADOUiCompareReport
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
 	TArray<FString> TextChanged;
 
-	/** Empty when a list was scrolled, which moves everything in it. */
+	/** Leaves out what is inside a scrolled list, since scrolling moves all of it. */
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
 	TArray<FString> Moved;
 

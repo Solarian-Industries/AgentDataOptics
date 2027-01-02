@@ -7,6 +7,7 @@
 #include "CoreMinimal.h"
 #include "ADO/ADO_Config.h"
 #include "ADO/ADO_UiLayout.h"
+#include "Templates/Function.h"
 
 #ifndef ADO_WITH_SCENE_LABELS
 	#define ADO_WITH_SCENE_LABELS 1
@@ -37,6 +38,9 @@ namespace ADO_NS
 	/** The view the local player has now. @return false without a local player or a game window. */
 	ADO_API bool GetPlayerView(UWorld* World, FLabelView& OutView);
 
+	/** The view from an actor: its camera component if it has one, 1080 pixels high. */
+	ADO_API FLabelView GetActorView(AActor& Actor);
+
 	struct FSceneLabelInput
 	{
 		TWeakObjectPtr<UPrimitiveComponent> Component;
@@ -44,6 +48,8 @@ namespace ADO_NS
 		FString Text;
 		/** Height of the smallest letters' em square, in world cm. */
 		float TextHeightCm = 0.0f;
+		/** For a label with a panel of its own: where its texts are, in the component's space. Each is judged against the panel around it. */
+		TArray<FBox> TextBoxes;
 	};
 
 	struct FSceneLabelConfig
@@ -56,9 +62,10 @@ namespace ADO_NS
 		float MaxHiddenShare = 0.25f;
 		float MaxOverlapShare = 0.15f;
 		float MaxHudCoveredShare = 0.25f;
-		/** Used instead of the player's view, and required when the world isn't playing. */
-		bool bUseView = false;
-		FLabelView View;
+		/** Looks from this actor, wherever it is at each sample, instead of from the player. Required when the world isn't playing. */
+		TWeakObjectPtr<AActor> Camera;
+		/** The HUD in front of the player at the time of the call, in pixels of a window of the given size. Not used with Camera. */
+		TFunction<TArray<FHudPanel>(FIntPoint)> GetHudPanels;
 		FString OptionalPngPath;
 	};
 
@@ -102,7 +109,6 @@ namespace ADO_NS
 	ADO_API FSceneLabelReport RunSceneLabelOptics(
 		UWorld* World,
 		const TArray<FSceneLabelInput>& Labels,
-		const TArray<FHudPanel>& HudPanels,
 		const FSceneLabelConfig& Config = FSceneLabelConfig());
 
 	struct FHudCoveredActor

@@ -11,9 +11,12 @@
 
 #include "Camera/CameraActor.h"
 #include "Camera/CameraComponent.h"
+#include "Components/Border.h"
 #include "Components/DirectionalLightComponent.h"
 #include "Components/StaticMeshComponent.h"
+#include "Components/TextBlock.h"
 #include "Components/TextRenderComponent.h"
+#include "Components/WidgetComponent.h"
 #include "Editor.h"
 #include "Engine/DirectionalLight.h"
 #include "Engine/Engine.h"
@@ -142,6 +145,38 @@ bool FADOSceneLabelTest::RunTest(const FString& Parameters)
 			TestEqual(TEXT("What hides it is named"), Turned->HiddenBy, FString(TEXT("SpinningBox")));
 			TestTrue(FString::Printf(TEXT("It is hidden for part of the time (%.2f)"), Turned->HiddenSampleShare), Turned->HiddenSampleShare > 0.0f && Turned->HiddenSampleShare < 0.7f);
 		}
+	}
+
+	// A widget panel in the world: its text is judged against the panel, not against what is behind the panel.
+	for (const bool bDim : { false, true })
+	{
+		AActor* Sign = World->SpawnActor<AActor>();
+		Sign->SetActorLabel(TEXT("WidgetSign"));
+		UTextBlock* Words = NewObject<UTextBlock>(Sign);
+		Words->SetText(FText::FromString(TEXT("DOCKING BAY")));
+		FSlateFontInfo Font = Words->GetFont();
+		Font.Size = 30.0f;
+		Words->SetFont(Font);
+		Words->SetColorAndOpacity(FSlateColor(bDim ? FLinearColor(0.045f, 0.045f, 0.045f) : FLinearColor::White));
+		UBorder* Panel = NewObject<UBorder>(Sign);
+		Panel->SetBrushColor(FLinearColor(0.02f, 0.02f, 0.02f, 1.0f));
+		Panel->SetContent(Words);
+		UWidgetComponent* Widget = NewObject<UWidgetComponent>(Sign);
+		Sign->SetRootComponent(Widget);
+		Widget->SetMobility(EComponentMobility::Movable);
+		Widget->SetBlendMode(EWidgetBlendMode::Opaque);
+		Widget->SetDrawSize(FVector2D(300.0, 80.0));
+		Widget->SetSlateWidget(Panel->TakeWidget());
+		Widget->RegisterComponentWithWorld(World);
+		Sign->SetActorLocationAndRotation(FVector(400.0, 0.0, 20.0), FRotator(0.0, 180.0, 0.0));
+		for (int32 i = 0; i < 3; ++i) World->Tick(LEVELTICK_All, 0.03f); // its first ticks lay the widget out and draw it
+		const FADOSceneLabelReport R = Judge(1.0f, bDim ? TEXT("ado_labels_widget_dim.png") : TEXT("ado_labels_widget.png"));
+		const FADOSceneLabelResult* L = R.Labels.FindByPredicate([](const FADOSceneLabelResult& X) { return X.ActorLabel == TEXT("WidgetSign"); });
+		if (bGpu && TestNotNull(TEXT("The widget's text is found"), L))
+		{
+			TestEqual(FString::Printf(TEXT("Widget text contrast %.1f, dim=%d"), L->LowestContrast, bDim), L->FailureCodes.Contains(TEXT("LABEL_LOW_CONTRAST")), bDim);
+		}
+		Sign->Destroy();
 	}
 
 	// A HUD panel over the clear label, and which actors it covers.

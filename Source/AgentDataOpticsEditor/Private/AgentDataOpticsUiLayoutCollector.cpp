@@ -305,6 +305,7 @@ namespace ADOUiLayout
 					const TSharedPtr<SWidget> Slate = User ? User->GetCachedWidget() : Widget->GetSlateWidget();
 					const FVector2D Size = Widget->GetCurrentDrawSize();
 					if (!Slate.IsValid() || Size.GetMin() < 1.0) return;
+					const FBox Panel = Widget->CalcLocalBounds().GetBox();
 					float SmallestPx = 0.0f;
 					for (const FUiLayoutElement& El : CollectInPlace(*Slate, FMath::RoundToInt(Size.X), FMath::RoundToInt(Size.Y), 1.0f))
 					{
@@ -312,6 +313,10 @@ namespace ADOUiLayout
 						if (El.Kind != EUiElementKind::Text || Words.IsEmpty() || El.TextPx <= 0.0f) continue;
 						SmallestPx = SmallestPx > 0.0f ? FMath::Min(SmallestPx, El.TextPx) : El.TextPx;
 						Label.Text += (Label.Text.IsEmpty() ? TEXT("") : TEXT(" ")) + Words;
+						// Seen from the front, the widget's left edge is at the largest Y and its top at the largest Z.
+						Label.TextBoxes.Add(FBox(
+							FVector(Panel.Min.X, Panel.Max.Y - El.Rect.Max.X, Panel.Max.Z - El.Rect.Max.Y),
+							FVector(Panel.Max.X, Panel.Max.Y - El.Rect.Min.X, Panel.Max.Z - El.Rect.Min.Y)));
 					}
 					Label.TextHeightCm = SmallestPx * static_cast<float>(Widget->GetComponentScale().Z); // one drawn pixel is 1 cm
 				}

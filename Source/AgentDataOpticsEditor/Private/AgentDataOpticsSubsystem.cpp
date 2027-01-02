@@ -46,7 +46,6 @@
 #include "Blueprint/UserWidget.h"
 #include "Blueprint/WidgetBlueprintGeneratedClass.h"
 #include "Blueprint/WidgetTree.h"
-#include "Camera/CameraComponent.h"
 #include "Components/DynamicEntryBoxBase.h"
 #include "Components/ListViewBase.h"
 #include "Components/NamedSlot.h"
@@ -2932,20 +2931,13 @@ FADOSceneLabelReport UAgentDataOpticsSubsystem::RunSceneLabelDataOptics(
 	Config.MinTextPxAt1080p = MinTextPxAt1080p;
 	Config.MinContrast = MinContrastRatio;
 	Config.OptionalPngPath = OptionalPngPath;
-	TArray<ADO_NS::FHudPanel> HudPanels;
-	if (IsValid(OptionalCamera))
+	if (IsValid(OptionalCamera)) Config.Camera = OptionalCamera;
+	else if (World) Config.GetHudPanels = [WeakWorld = TWeakObjectPtr<UWorld>(World)](FIntPoint ViewSize)
 	{
-		const UCameraComponent* Camera = OptionalCamera->FindComponentByClass<UCameraComponent>();
-		Config.bUseView = true;
-		Config.View.Location = Camera ? Camera->GetComponentLocation() : OptionalCamera->GetActorLocation();
-		Config.View.Rotation = Camera ? Camera->GetComponentRotation() : OptionalCamera->GetActorRotation();
-		if (Camera) Config.View.FovDeg = Camera->FieldOfView;
-	}
-	else if (ADO_NS::FLabelView Player; World && ADO_NS::GetPlayerView(World, Player))
-	{
-		HudPanels = ADOUiLayout::FindGameHudPanels(*World, Player.Size);
-	}
-	const ADO_NS::FSceneLabelReport In = ADO_NS::RunSceneLabelOptics(World, World ? ADOUiLayout::GatherSceneLabels(*World) : TArray<ADO_NS::FSceneLabelInput>(), HudPanels, Config);
+		UWorld* Live = WeakWorld.Get();
+		return Live ? ADOUiLayout::FindGameHudPanels(*Live, ViewSize) : TArray<ADO_NS::FHudPanel>();
+	};
+	const ADO_NS::FSceneLabelReport In = ADO_NS::RunSceneLabelOptics(World, World ? ADOUiLayout::GatherSceneLabels(*World) : TArray<ADO_NS::FSceneLabelInput>(), Config);
 	Out.bPassed = In.bPassed;
 	Out.bPictureMeasured = In.bPictureMeasured;
 	Out.FailureCode = In.FailureCode;

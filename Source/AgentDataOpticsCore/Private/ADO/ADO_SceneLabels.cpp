@@ -6,6 +6,7 @@
 
 #include "ADO/ADO_OpticsShared.h"
 #include "ADO/ADO_PngStrip.h"
+#include "Camera/CameraComponent.h"
 #include "Camera/PlayerCameraManager.h"
 #include "CollisionQueryParams.h"
 #include "Components/PrimitiveComponent.h"
@@ -245,6 +246,21 @@ namespace ADO_NS
 		return true;
 	}
 
+	FLabelView GetActorView(AActor& Actor)
+	{
+		FLabelView View;
+		const UCameraComponent* Camera = Actor.FindComponentByClass<UCameraComponent>();
+		View.Location = Camera ? Camera->GetComponentLocation() : Actor.GetActorLocation();
+		View.Rotation = Camera ? Camera->GetComponentRotation() : Actor.GetActorRotation();
+		if (Camera)
+		{
+			View.FovDeg = Camera->FieldOfView;
+			// A camera that insists on its own shape is shown in that shape, so its field of view stays the horizontal one.
+			if (Camera->bConstrainAspectRatio) View.Size.X = FMath::Clamp(FMath::RoundToInt(View.Size.Y * Camera->AspectRatio), 64, 7680);
+		}
+		return View;
+	}
+
 	TArray<FHudCoveredActor> FindActorsBehindHud(const TArray<AActor*>& Actors, const TArray<FHudPanel>& HudPanels, const FLabelView& View)
 	{
 		TArray<FHudCoveredActor> Out;
@@ -268,7 +284,6 @@ namespace ADO_NS
 	FSceneLabelReport RunSceneLabelOptics(
 		UWorld* World,
 		const TArray<FSceneLabelInput>& Labels,
-		const TArray<FHudPanel>& HudPanels,
 		const FSceneLabelConfig& Config)
 	{
 		using namespace SceneLabelsInternal;
@@ -283,8 +298,13 @@ namespace ADO_NS
 		};
 		if (!IsValid(World)) return Fail(TEXT("LABELS_INVALID_WORLD"), TEXT("No valid world."));
 		if (Labels.IsEmpty()) return Fail(TEXT("LABELS_NONE_FOUND"), TEXT("No visible 3D text was found to check."));
-		FLabelView View = Config.View;
-		if (!Config.bUseView && !GetPlayerView(World, View))
+		const bool bFromActor = Config.Camera.IsValid();
+		FLabelView View;
+		if (bFromActor)
+		{
+			View = GetActorView(*Config.Camera);
+		}
+		else if (!GetPlayerView(World, View))
 		{
 			return Fail(TEXT("LABELS_NO_VIEW"), TEXT("No local player's view. Start Play, or give a camera."));
 		}
@@ -327,18 +347,31 @@ namespace ADO_NS
 				const FPostProcessSettings* PlayerLook = nullptr;
 				float LookWeight = 0.0f;
 				FMinimalViewInfo PlayerCamera;
-				if (!Config.bUseView)
+				TArray<FHudPanel> HudPanels;
+				const FIntPoint Size = View.Size;
+				if (bFromActor)
 				{
-					const FIntPoint Size = View.Size;
+					AActor* From = Config.Camera.Get();
+					if (!IsValid(From)) break;
+					View = GetActorView(*From);
+					if (UCameraComponent* Lens = From->FindComponentByClass<UCameraComponent>())
+					{
+						PlayerLook = &Lens->PostProcessSettings;
+						LookWeight = Lens->PostProcessBlendWeight;
+					}
+				}
+				else
+				{
 					if (!GetPlayerView(World, View)) break;
-					View.Size = Size;
 					if (const APlayerController* Player = World->GetFirstPlayerController(); Player && Player->PlayerCameraManager)
 					{
 						PlayerCamera = Player->PlayerCameraManager->GetCameraCacheView();
 						PlayerLook = &PlayerCamera.PostProcessSettings;
 						LookWeight = PlayerCamera.PostProcessBlendWeight;
 					}
+					if (Config.GetHudPanels) HudPanels = Config.GetHudPanels(Size);
 				}
+				View.Size = Size;
 				++Report.SampleCount;
 
 				TArray<FLabelMoment> Moments;
@@ -453,7 +486,32 @@ namespace ADO_NS
 								const double Focal = 0.5 * View.Size.X / FMath::Tan(FMath::DegreesToRadians(View.FovDeg * 0.5));
 								M.HiddenPoint = View.Location + View.Rotation.RotateVector(FVector(1.0, (Mid.X - 0.5 * View.Size.X) / Focal, (0.5 * View.Size.Y - Mid.Y) / Focal)) * CenterDepth;
 							}
-							if (Contrasts.Num() >= 8)
+							if (!Labels[i].TextBoxes.IsEmpty())
+							{
+								// Letters on a panel: the brightest and darkest parts of each text's box are the letters and what they are on.
+								for (const FBox& TextBox : Labels[i].TextBoxes)
+								{
+									const FBox2f Whole = View.ProjectBox(TextBox, FTransform(Comp->GetRenderMatrix()));
+									if (!Whole.bIsValid || !Touches(Whole, Screen)) continue;
+									const FBox2f Box = Whole.Overlap(Screen);
+									TArray<float> Lums;
+									for (int32 y = FMath::CeilToInt(Box.Min.Y); y < FMath::FloorToInt(Box.Max.Y); ++y)
+									{
+										for (int32 x = FMath::CeilToInt(Box.Min.X); x < FMath::FloorToInt(Box.Max.X); ++x)
+										{
+											const int32 P = y * View.Size.X + x;
+											const bool bBehind = SceneDepth[P].R > 0.0f && SceneDepth[P].R < CenterDepth - Comp->Bounds.SphereRadius - 2.0;
+											if (!bBehind) Lums.Add(Luminance(With[P]));
+										}
+									}
+									if (Lums.Num() < 30) continue;
+									Lums.Sort();
+									const int32 Edge = Lums.Num() * 3 / 100;
+									const float TextContrast = (Lums[Lums.Num() - 1 - Edge] + 0.05f) / (Lums[Edge] + 0.05f);
+									M.Contrast = M.Contrast < 0.0f ? TextContrast : FMath::Min(M.Contrast, TextContrast);
+								}
+							}
+							else if (Contrasts.Num() >= 8)
 							{
 								// Letter edges blend into the background, so read near the strong end. Without letters, most of the box is background.
 								Contrasts.Sort();

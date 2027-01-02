@@ -1054,13 +1054,21 @@ namespace ADO_NS
 		{
 			if (!New.Contains(Pair.Key)) Diff.Disappeared.Add(DescribeWidget(*Pair.Value));
 		}
-		// Scrolling moves everything in the list, which Scrolled already says.
-		for (auto It = New.CreateConstIterator(); It && Diff.Scrolled.IsEmpty(); ++It)
+		// Scrolling moves everything in that list, which Scrolled already says.
+		TArray<FBox2f> ScrolledAreas;
+		for (const TPair<FString, const FUiVisibleWidget*>& Pair : New)
 		{
-			const FUiVisibleWidget* const* Found = Old.Find(It.Key());
+			const FUiVisibleWidget* const* Found = Old.Find(Pair.Key);
+			if (Found && Pair.Value->Kind == EUiElementKind::Scroll && !FMath::IsNearlyEqual((*Found)->ScrollOffset, Pair.Value->ScrollOffset, 0.01f)) ScrolledAreas.Add(Pair.Value->Rect);
+		}
+		for (const TPair<FString, const FUiVisibleWidget*>& Pair : New)
+		{
+			const FUiVisibleWidget* const* Found = Old.Find(Pair.Key);
 			if (!Found) continue;
-			const FVector2f By = It.Value()->Rect.Min - (*Found)->Rect.Min;
-			if (By.Size() > 4.0f) Diff.Moved.Add(FString::Printf(TEXT("%s by %.0f, %.0f px"), *DescribeWidget(*It.Value()), By.X, By.Y));
+			const FVector2f By = Pair.Value->Rect.Min - (*Found)->Rect.Min;
+			const bool bInScrolled = Pair.Value->Kind != EUiElementKind::Scroll
+				&& ScrolledAreas.ContainsByPredicate([&Pair](const FBox2f& Area) { return Area.IsInsideOrOn(Pair.Value->Rect.GetCenter()); });
+			if (By.Size() > 4.0f && !bInScrolled) Diff.Moved.Add(FString::Printf(TEXT("%s by %.0f, %.0f px"), *DescribeWidget(*Pair.Value), By.X, By.Y));
 		}
 
 		TArray<FUiListReport> Left = Before.Lists;
@@ -1085,7 +1093,8 @@ namespace ADO_NS
 			if (!NewFindings.Contains(F.Key)) Diff.FixedFindings.Add(F.Value);
 		}
 
-		Diff.bChanged = Diff.Appeared.Num() + Diff.Disappeared.Num() + Diff.TextChanged.Num() + Diff.Moved.Num() + Diff.Scrolled.Num() > 0;
+		Diff.bChanged = Diff.Appeared.Num() + Diff.Disappeared.Num() + Diff.TextChanged.Num() + Diff.Moved.Num() + Diff.Scrolled.Num() + Diff.FixedFindings.Num() + Diff.NewFindings.Num() > 0
+			|| Before.Lists.Num() != After.Lists.Num() || Diff.Lists.ContainsByPredicate([](const FUiListChange& L) { return L.RowsBefore != L.RowsAfter; });
 		Diff.SummaryLog = FString::Printf(TEXT("[AgentDataOptics — UiLayout Diff] %s | %d appeared, %d disappeared, %d changed text, %d moved, %d scrolled | words %d then %d | findings: %d fixed, %d new, %d remain"),
 			Diff.bChanged ? TEXT("CHANGED") : TEXT("NOTHING CHANGED"), Diff.Appeared.Num(), Diff.Disappeared.Num(), Diff.TextChanged.Num(), Diff.Moved.Num(), Diff.Scrolled.Num(),
 			Diff.WordsBefore, Diff.WordsAfter, Diff.FixedFindings.Num(), Diff.NewFindings.Num(), Diff.RemainingFindings.Num());

@@ -284,6 +284,17 @@ bool FADOUiOrganizationTest::RunTest(const FString& Parameters)
 		B.Widgets[0].ScrollOffset = 250.0f;
 		const FADOUiCompareReport Scrolled = Sub->CompareUmgWidgetDataOptics(ADO_NS::SerializeUiLayoutReport(A), ADO_NS::SerializeUiLayoutReport(B));
 		TestTrue(TEXT("Scrolling is reported with its position"), Scrolled.Scrolled.Num() == 1 && Scrolled.Scrolled[0].After == 250.0f && Scrolled.Scrolled[0].End == 900.0f);
+
+		A.Widgets.Add({ TEXT("RowButton"), ADO_NS::EUiElementKind::Control, FString(), FBox2f(FVector2f(10, 60), FVector2f(90, 80)) });
+		A.Widgets.Add({ TEXT("CloseButton"), ADO_NS::EUiElementKind::Control, FString(), FBox2f(FVector2f(300, 10), FVector2f(340, 30)) });
+		B.Widgets.Add({ TEXT("RowButton"), ADO_NS::EUiElementKind::Control, FString(), FBox2f(FVector2f(10, 20), FVector2f(90, 40)) });
+		B.Widgets.Add({ TEXT("CloseButton"), ADO_NS::EUiElementKind::Control, FString(), FBox2f(FVector2f(400, 10), FVector2f(440, 30)) });
+		const FADOUiCompareReport Both = Sub->CompareUmgWidgetDataOptics(ADO_NS::SerializeUiLayoutReport(A), ADO_NS::SerializeUiLayoutReport(B));
+		TestTrue(TEXT("Only what moved outside the scrolled list is listed"), Both.Moved.Num() == 1 && Both.Moved[0].Contains(TEXT("CloseButton")));
+
+		A = B;
+		A.Findings.AddDefaulted_GetRef().Code = TEXT("UI_CROWDED");
+		TestTrue(TEXT("A fixed finding alone counts as a change"), Sub->CompareUmgWidgetDataOptics(ADO_NS::SerializeUiLayoutReport(A), ADO_NS::SerializeUiLayoutReport(B)).bChanged);
 	}
 
 	// 8. What a HUD covers: opaque panels count, bare text doesn't.
