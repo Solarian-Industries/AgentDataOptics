@@ -4587,7 +4587,7 @@ namespace ADO_NS
 		auto AddIfCountDiffers = [&Out](const TCHAR* What, int32 X, int32 Y, float Share, int32 AtLeast)
 		{
 			const int32 Delta = FMath::Abs(X - Y);
-			if (X > 0 && Y > 0 && Delta >= AtLeast && Delta > Share * FMath::Min(X, Y))
+			if (Delta >= AtLeast && Delta > Share * FMath::Min(X, Y))
 			{
 				Out.Add(FString::Printf(TEXT("%s: %d, then %d"), What, X, Y));
 			}

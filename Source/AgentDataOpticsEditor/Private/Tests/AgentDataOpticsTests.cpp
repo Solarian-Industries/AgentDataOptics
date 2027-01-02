@@ -8057,6 +8057,12 @@ bool FADOPerfOpticsJsonParsingDiffAndInventoryTest::RunTest(const FString& Param
 			TestEqual(FString::Printf(TEXT("All four differences are named (%s)"), *Other.SummaryLog), Other.SceneDifferences.Num(), 4);
 			TestTrue(TEXT("Summary says it isn't like for like"), Other.SummaryLog.Contains(TEXT("NOT LIKE FOR LIKE")));
 
+			ADO_NS::FPerfOpticsReport EmptyScene = SceneA;
+			EmptyScene.DrawCalls = 0;
+			EmptyScene.TotalVisibleMeshComponents = 0;
+			TestEqual(TEXT("An empty scene isn't like a full one"),
+				Sub->CompareFramePerformanceOptics(SceneAJson, ADO_NS::SerializePerfOpticsReportToJson(EmptyScene), 10.0f).SceneDifferences.Num(), 2);
+
 			ADO_NS::FPerfOpticsReport SceneRead;
 			ADO_NS::DeserializePerfOpticsReportFromJson(SceneAJson, SceneRead);
 			TestEqual(TEXT("Map survives saving"), SceneRead.MapName, SceneA.MapName);
