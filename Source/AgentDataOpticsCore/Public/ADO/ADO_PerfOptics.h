@@ -115,7 +115,7 @@ namespace ADO_NS
 		float MedianRenderThreadMs = 0.0f;
 		float MedianRhiThreadMs = 0.0f;
 		float MedianGpuMs = 0.0f;
-		/** "PerFrame" (each frame's own GPU time), "LastFrameCounter" (fallback: one reading used for all frames) or "None". Empty in older reports. */
+		/** "PerFrame" (each frame's own GPU time), "LastFrameCounter" (fallback: one reading used for all frames), "ProfiledFrame" (fallback: one profiled frame) or "None". Empty in older reports. */
 		FString GpuTimeSource;
 		FString PrimaryBottleneckThread;
 

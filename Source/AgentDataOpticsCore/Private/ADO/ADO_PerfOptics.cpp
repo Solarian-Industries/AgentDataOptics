@@ -458,11 +458,12 @@ namespace ADO_NS
 			/** Step for the next PIE frame: what the previous timed frame took, as in real play. ProfileGPU frames reuse the last one. */
 			mutable float NextStepSeconds = 1.0f / 60.0f;
 
-			FViewport* ResolveLiveViewport() const
+			/** @param bAllowEmpty Also return a viewport with no size, such as that of a minimized window. */
+			FViewport* ResolveLiveViewport(bool bAllowEmpty = false) const
 			{
 				if (UGameViewportClient* GVC = WeakGameViewport.Get())
 				{
-					if (GVC->Viewport && GVC->Viewport->GetSizeXY().X > 0 && GVC->Viewport->GetSizeXY().Y > 0)
+					if (GVC->Viewport && (bAllowEmpty || (GVC->Viewport->GetSizeXY().X > 0 && GVC->Viewport->GetSizeXY().Y > 0)))
 					{
 						return GVC->Viewport;
 					}
@@ -472,8 +473,7 @@ namespace ADO_NS
 				{
 					if (GEditor->GetLevelViewportClients().Contains(EditorViewportClient) &&
 						EditorViewportClient->Viewport &&
-						EditorViewportClient->Viewport->GetSizeXY().X > 0 &&
-						EditorViewportClient->Viewport->GetSizeXY().Y > 0)
+						(bAllowEmpty || (EditorViewportClient->Viewport->GetSizeXY().X > 0 && EditorViewportClient->Viewport->GetSizeXY().Y > 0)))
 					{
 						return EditorViewportClient->Viewport;
 					}
@@ -3245,7 +3245,7 @@ namespace ADO_NS
 		ON_SCOPE_EXIT
 		{
 			// Only if it is still the same live viewport: PIE may have ended while measuring.
-			if (ResizedViewport != nullptr && Ctx.ResolveLiveViewport() == ResizedViewport)
+			if (ResizedViewport != nullptr && Ctx.ResolveLiveViewport(/*bAllowEmpty=*/true) == ResizedViewport)
 			{
 				static_cast<FSceneViewport*>(ResizedViewport)->SetFixedViewportSize(FixedSizeBefore.X, FixedSizeBefore.Y);
 			}
@@ -3447,12 +3447,6 @@ namespace ADO_NS
 		Report.MedianRhiThreadMs = ComputePercentile(BaseBatch.RhiThreadMs, 0.50f);
 		Report.MedianGpuMs = ComputePercentile(BaseBatch.GpuMs, 0.50f);
 		Report.GpuTimeSource = BaseBatch.GpuTimeSource;
-		if (bHardwareRhi && Report.GpuTimeSource != TEXT("PerFrame"))
-		{
-			Report.Warnings.Add(Report.GpuTimeSource == TEXT("None")
-				? TEXT("No GPU time was available, so frame times cover the CPU only.")
-				: TEXT("GPU time is one reading from the last-frame counter, not measured per frame. Treat it as approximate."));
-		}
 		Report.DrawCalls = BaseBatch.LastDrawCalls;
 		Report.Primitives = BaseBatch.LastPrimitives;
 
@@ -3468,6 +3462,7 @@ namespace ADO_NS
 					if (Report.MedianGpuMs <= 0.001f && Report.TotalProfiledGpuMs > 0.0f)
 					{
 						Report.MedianGpuMs = Report.TotalProfiledGpuMs;
+						Report.GpuTimeSource = TEXT("ProfiledFrame");
 						Report.MedianFrameMs = FMath::Max(Report.MedianFrameMs, Report.MedianGpuMs);
 						Report.P90FrameMs = FMath::Max(Report.P90FrameMs, Report.MedianFrameMs);
 						Report.P99FrameMs = FMath::Max(Report.P99FrameMs, Report.P90FrameMs);
@@ -3511,6 +3506,14 @@ namespace ADO_NS
 			}
 		}
 #endif // WITH_PROFILEGPU
+		if (bHardwareRhi && Report.GpuTimeSource != TEXT("PerFrame"))
+		{
+			Report.Warnings.Add(Report.GpuTimeSource == TEXT("None")
+				? TEXT("No GPU time was available, so frame times cover the CPU only.")
+				: Report.GpuTimeSource == TEXT("ProfiledFrame")
+				? TEXT("GPU time comes from one profiled frame, not measured per frame. Treat it as approximate.")
+				: TEXT("GPU time is one reading from the last-frame counter, not measured per frame. Treat it as approximate."));
+		}
 
 		// Classify primary bottleneck thread.
 		{

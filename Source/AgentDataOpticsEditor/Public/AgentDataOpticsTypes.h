@@ -3910,7 +3910,7 @@ struct AGENTDATAOPTICSEDITOR_API FADOPerfOpticsReport
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
 	float MedianGpuMs = 0.0f;
 
-	/** PerFrame (each frame's own GPU time), LastFrameCounter (fallback: one reading used for every frame), or None. */
+	/** PerFrame (each frame's own GPU time), LastFrameCounter (fallback: one reading used for every frame), ProfiledFrame (fallback: one profiled frame), or None. */
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics|Performance")
 	FString GpuTimeSource;
 
