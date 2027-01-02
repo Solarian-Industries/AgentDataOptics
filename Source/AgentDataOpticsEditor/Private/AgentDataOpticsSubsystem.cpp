@@ -1,6 +1,7 @@
 // Copyright 2026 Solarian Industries LLC. All Rights Reserved.
 
 #include "AgentDataOpticsSubsystem.h"
+#include "AgentDataOpticsUiLayoutCollector.h"
 
 #include "ADO/ADO_AnimPipelineOptics.h"
 #include "ADO/ADO_BareSkinOptics.h"
@@ -35,7 +36,9 @@
 #include "ADO/ADO_SkinCache.h"
 #include "ADO/ADO_SkinWeightOptics.h"
 #include "ADO/ADO_StrideRatchetOptics.h"
+#include "ADO/ADO_PngStrip.h"
 #include "ADO/ADO_TopologyAudit.h"
+#include "ADO/ADO_UiLayout.h"
 #include "ADO/ADO_UmgHud.h"
 
 #include "Animation/PoseAsset.h"
@@ -52,6 +55,7 @@
 #include "Editor.h"
 #include "Engine/Blueprint.h"
 #include "Engine/Engine.h"
+#include "Engine/GameViewportClient.h"
 #include "Engine/TextureRenderTarget2D.h"
 #include "Engine/UserInterfaceSettings.h"
 #include "Engine/World.h"
@@ -2178,6 +2182,25 @@ FADONaniteOpticsAuditReport UAgentDataOpticsSubsystem::AuditNaniteAssemblyAndSha
 	return Out;
 }
 
+#if ADO_WITH_UMG_HUD
+static void CopyContrastSpots(const ADO_NS::FUmgHudOpticsReport& In, FADOUmgHudOpticsReport& Out)
+{
+	Out.bDetectedLowShapeContrast = In.bDetectedLowShapeContrast;
+	Out.ShapeWcagContrastP10 = In.ShapeWcagContrastP10;
+	for (const ADO_NS::FUmgHudContrastSpot& Spot : In.LowContrastSpots)
+	{
+		FADOUmgHudContrastSpot& To = Out.LowContrastSpots.AddDefaulted_GetRef();
+		To.WidgetName = Spot.WidgetName;
+		To.bIsText = Spot.bIsText;
+		To.Contrast = Spot.Contrast;
+		To.PositionPx = FVector2D(Spot.Rect.Min);
+		To.SizePx = FVector2D(Spot.Rect.Size());
+		To.Lighter = Spot.Lighter;
+		To.Darker = Spot.Darker;
+	}
+}
+#endif
+
 FADOUmgHudOpticsReport UAgentDataOpticsSubsystem::RunUmgHudPngDataOptics(
 	const FString& HudPngPath,
 	const FString& OptionalHoverPngPath,
@@ -2213,6 +2236,7 @@ FADOUmgHudOpticsReport UAgentDataOpticsSubsystem::RunUmgHudPngDataOptics(
 	Out.HoverCentroidShiftPx = In.HoverCentroidShiftPx;
 	Out.DiagnosticStripPngPath = In.DiagnosticStripPngPath;
 	Out.SummaryLog = In.SummaryLog;
+	CopyContrastSpots(In, Out);
 #else
 	Out.FailureCode = TEXT("UMG_HUD_DISABLED");
 	Out.SummaryLog = TEXT("[AgentDataOptics — UmgHud] Disabled (ADO_WITH_UMG_HUD=0).");
@@ -2226,7 +2250,9 @@ FADOUmgHudOpticsReport UAgentDataOpticsSubsystem::RunUmgWidgetDataOptics(
 	int32 Height,
 	float MaxAllowedOuterWingLeakRatio,
 	float MinWcagContrastRatio,
-	const FString& OptionalDiagnosticStripPngPath)
+	const FString& OptionalDiagnosticStripPngPath,
+	bool bCheckOrganization,
+	float MinTextPxAt1080p)
 {
 	FADOUmgHudOpticsReport Out;
 #if ADO_WITH_UMG_HUD
@@ -2236,13 +2262,19 @@ FADOUmgHudOpticsReport UAgentDataOpticsSubsystem::RunUmgWidgetDataOptics(
 		Out.SummaryLog = TEXT("[AgentDataOptics — UmgHud] Failed: TargetWidget is null, invalid, a CDO/archetype/template, or owned by a UBlueprint/UClass WidgetTree asset.");
 		return Out;
 	}
-	if (GUsingNullRHI || GDynamicRHI == nullptr || !FApp::CanEverRender())
+	const bool bCanRender = !GUsingNullRHI && GDynamicRHI != nullptr && FApp::CanEverRender();
+	const bool bHasSlate = FSlateApplication::IsInitialized() && FSlateApplication::Get().GetRenderer() != nullptr;
+	auto FailWithoutRhi = [&Out]()
 	{
 		Out.FailureCode = TEXT("HUD_REQUIRES_HARDWARE_RHI");
 		Out.SummaryLog = TEXT("[AgentDataOptics — UmgHud] Live UMG widget rendering requires hardware RHI (run with UnrealEditor.exe -RenderOffscreen -ExecutePythonScript=... or use RunUmgHudPngDataOptics).");
+	};
+	if (!bCanRender && !(bHasSlate && bCheckOrganization))
+	{
+		FailWithoutRhi();
 		return Out;
 	}
-	if (!FSlateApplication::IsInitialized() || !FSlateApplication::Get().GetRenderer())
+	if (!bHasSlate)
 	{
 		Out.FailureCode = TEXT("HUD_REQUIRES_SLATE_APPLICATION");
 		Out.SummaryLog = TEXT("[AgentDataOptics — UmgHud] Live UWidget rendering requires an initialized Slate application (run via UnrealEditor.exe -RenderOffscreen -ExecutePythonScript=... or inside Editor/MCP; in headless UnrealEditor-Cmd.exe commandlets use RunUmgHudPngDataOptics).");
@@ -2591,6 +2623,24 @@ FADOUmgHudOpticsReport UAgentDataOpticsSubsystem::RunUmgWidgetDataOptics(
 	}
 #endif
 
+	const UUserInterfaceSettings* UISettings = GetDefault<UUserInterfaceSettings>();
+	const float DpiScale = UISettings ? FMath::Max(UISettings->GetDPIScaleBasedOnSize(FIntPoint(SafeW, SafeH)), 0.1f) : 1.0f;
+	const TArray<ADO_NS::FUiLayoutElement> Elements = ADOUiLayout::Collect(SlateWidget, SafeW, SafeH, DpiScale);
+	ADO_NS::FUiLayoutReport Layout;
+	if (bCheckOrganization)
+	{
+		Layout = ADO_NS::RunUiLayoutOptics(Elements, SafeW, SafeH, MinTextPxAt1080p);
+		Out.Organization = ADOUiLayout::ToReflected(Layout);
+	}
+	if (!bCanRender)
+	{
+		FailWithoutRhi();
+		Out.Width = SafeW;
+		Out.Height = SafeH;
+		if (!Out.Organization.SummaryLog.IsEmpty()) Out.SummaryLog += TEXT("\n") + Out.Organization.SummaryLog;
+		return Out;
+	}
+
 	// FWidgetRenderer(true) applies sRGB gamma in SlateElementPixelShader.usf (SOURCE_IN_LINEAR_SPACE==1).
 	// Create a UNORM render target (bInForceLinearGamma=true -> UTextureRenderTarget2D::IsSRGB()==false)
 	// so the GPU ROP does NOT apply a second hardware Linear->sRGB curve (which FWidgetRenderer::CreateTargetFor(..., true)
@@ -2623,8 +2673,6 @@ FADOUmgHudOpticsReport UAgentDataOpticsSubsystem::RunUmgWidgetDataOptics(
 		Out.SummaryLog = TEXT("[AgentDataOptics — UmgHud] Failed to initialize UTextureRenderTarget2D GPU resource.");
 		return Out;
 	}
-	const UUserInterfaceSettings* UISettings = GetDefault<UUserInterfaceSettings>();
-	const float DpiScale = UISettings ? FMath::Max(UISettings->GetDPIScaleBasedOnSize(FIntPoint(SafeW, SafeH)), 0.1f) : 1.0f;
 	Renderer->DrawWidget(RT.Get(), SlateWidget, DpiScale, FVector2D(SafeW, SafeH), 0.0f, false);
 	FlushRenderingCommands();
 
@@ -2648,8 +2696,20 @@ FADOUmgHudOpticsReport UAgentDataOpticsSubsystem::RunUmgWidgetDataOptics(
 		return Out;
 	}
 
+	// A HUD that centers itself from the game window's size lands off center in a picture of another size.
+	FVector2D GameWindow(SafeW, SafeH);
+	const UWorld* GameWorld = TargetWidget->GetWorld();
+	if (UGameViewportClient* Viewport = GameWorld && GameWorld->IsGameWorld() ? GameWorld->GetGameViewport() : nullptr)
+	{
+		Viewport->GetViewportSize(GameWindow);
+		Out.bGameWindowSizeDiffers = !GameWindow.IsZero() && !GameWindow.Equals(FVector2D(SafeW, SafeH), 2.0);
+	}
+	// Without a text widget, such as a HUD that paints its own letters, the picture alone has to do.
+	const TArray<ADO_NS::FUmgHudRegion> Regions = ADO_NS::FindContrastRegions(Elements, SafeW, SafeH);
+	const bool bKnowsText = Regions.ContainsByPredicate([](const ADO_NS::FUmgHudRegion& R) { return R.bIsText; });
 	const ADO_NS::FUmgHudOpticsReport In = ADO_NS::RunUmgHudBufferDataOptics(
-		Pixels, SafeW, SafeH, nullptr, MaxAllowedOuterWingLeakRatio, MinWcagContrastRatio, 2.0f, OptionalDiagnosticStripPngPath, /*bPremultipliedAlpha=*/true);
+		Pixels, SafeW, SafeH, nullptr, Out.bGameWindowSizeDiffers ? 1.0f : MaxAllowedOuterWingLeakRatio, MinWcagContrastRatio, 2.0f,
+		OptionalDiagnosticStripPngPath, /*bPremultipliedAlpha=*/true, bKnowsText ? &Regions : nullptr);
 	Out.bPassed = In.bPassed;
 	Out.bIsUltrawideCanvas = In.bIsUltrawideCanvas;
 	Out.bDetectedOuterWingSafeZoneLeak = In.bDetectedOuterWingSafeZoneLeak;
@@ -2672,6 +2732,39 @@ FADOUmgHudOpticsReport UAgentDataOpticsSubsystem::RunUmgWidgetDataOptics(
 	Out.HoverCentroidShiftPx = In.HoverCentroidShiftPx;
 	Out.DiagnosticStripPngPath = In.DiagnosticStripPngPath;
 	Out.SummaryLog = In.SummaryLog;
+	CopyContrastSpots(In, Out);
+	if (Out.bGameWindowSizeDiffers)
+	{
+		Out.SummaryLog += FString::Printf(TEXT("\n  Safe zone not judged: the game window is %.0fx%.0f, not %dx%d. Ask for that size, or resize the window to match."), GameWindow.X, GameWindow.Y, SafeW, SafeH);
+	}
+	if (Layout.bMeasured)
+	{
+		if (Out.bPassed && Layout.bPoorlyOrganized)
+		{
+			Out.bPassed = false;
+			Out.FailureCode = TEXT("HUD_POORLY_ORGANIZED");
+		}
+		Out.SummaryLog += TEXT("\n") + Layout.SummaryLog;
+		if (!OptionalDiagnosticStripPngPath.IsEmpty() && !Layout.Findings.IsEmpty())
+		{
+			// Premultiplied pixels over a dark backdrop, as the strip shows them.
+			for (FColor& Px : Pixels)
+			{
+				const int32 Under = 255 - Px.A;
+				Px = FColor(
+					static_cast<uint8>(FMath::Min(255, Px.R + 26 * Under / 255)),
+					static_cast<uint8>(FMath::Min(255, Px.G + 28 * Under / 255)),
+					static_cast<uint8>(FMath::Min(255, Px.B + 34 * Under / 255)),
+					255);
+			}
+			ADO_NS::DrawUiLayoutFindings(Pixels, SafeW, SafeH, Layout);
+			const FString FindingsPath = FPaths::Combine(FPaths::GetPath(OptionalDiagnosticStripPngPath), FPaths::GetBaseFilename(OptionalDiagnosticStripPngPath) + TEXT("_findings.png"));
+			if (ADO_NS::SaveColorBufferToPng(FindingsPath, SafeW, SafeH, Pixels))
+			{
+				Out.Organization.FindingsPngPath = FPaths::ConvertRelativePathToFull(FindingsPath);
+			}
+		}
+	}
 #else
 	Out.FailureCode = TEXT("UMG_HUD_DISABLED");
 	Out.SummaryLog = TEXT("[AgentDataOptics — UmgHud] Disabled (ADO_WITH_UMG_HUD=0).");
@@ -5714,7 +5807,7 @@ FString UAgentDataOpticsSubsystem::GetAgentCapabilitiesJson() const
 	Lenses.Add(MakeLens(TEXT("audit_lumen_and_ray_tracing_scene_hazards"), TEXT("Scene-wide Light Director / Lumen / VSM / Local Exposure / HWRT / Classic RT Shadows / DFAO / HZB / Groom RDG / Material-Usage hazard audit (works under GPU & -NullRHI, zero extra UE plugin deps): UE-313528 Nanite CPD Card Sharing, HWRT masked refraction phantom ray / 2x sky, Classic RT capsule SourceLength leak, UE-347428 masked Landscape VertexMask=0, Niagara HWRT MeshCards aliasing, unlit/floating-text shadow casters, UE-328823 Nanite Skinned Rigid VSM thrash, UE-384626 Non-Nanite VSM ghost shadows, UE-351204 distant PointLight VSM thrash, UE-327117 Local Exposure PreExposure swings, UE-263190 HWRT TextureCubeArray Sample opcode error, UE-238815 WaterBody static shadows, UE-261854 Non-Lumen DFAO velocity UV offset, UE-347709/UE-347065 HZB occlusion flush/stereo culling, zero-RBF GlobalInterpolation Groom D3D12 RDG crash, Skinned-Nanite+Masked+Morph RHIThread crash, dynamic masked follower HWRT SBT crash, read-only GetUsageByFlag missing EMaterialUsage, and VSM <5mm conformal follower self-shadow diamonds"), TEXT("counts, lists, recommended actions"), TEXT("LUMEN_HAZARDS_INVALID_TARGET, LUMEN_CARD_SHARING_CPD_COLLISION, LUMEN_HWRT_MASKED_REFRACTION_PHANTOM_RAY_RISK, RT_SHADOWS_CAPSULE_SOURCE_LENGTH_LEAK_RISK, LUMEN_HWRT_MASKED_LANDSCAPE_SHADOW_BLOCK, LUMEN_DYNAMIC_RT_NIAGARA_MESHCARDS_ALIAS_RISK, LOOKDEV_UNLIT_BACKDROP_CASTS_SHADOW_OR_DFAO, FLOATING_DEBUG_TEXT_OR_WIDGET_CASTS_SHADOW, VSM_NANITE_SKINNED_RIGID_INVALIDATION_RISK, VSM_NONNANITE_UNREFERENCED_GHOST_SHADOW_RISK, VSM_DISTANT_POINT_LIGHT_CACHE_THRASH_RISK, VSM_CONFORMAL_FOLLOWER_SELF_SHADOW_DIAMOND_RISK, LOCAL_EXPOSURE_PREEXPOSURE_SWING_RISK, HWRT_TEXTURE_CUBE_ARRAY_SAMPLE_OPCODE_ERROR, HWRT_SKINNED_NANITE_MASKED_MORPHTARGET_CRASH_RISK, HWRT_DYNAMIC_MASKED_FOLLOWER_SBT_RISK, MATERIAL_MISSING_REQUIRED_USAGE_FLAG, WATER_BODY_STATIC_SHADOW_BAKE_RISK, DFAO_HISTORY_VELOCITY_UV_OFFSET_RISK, HZB_OCCLUSION_FLUSH_OR_STEREO_RISK, GROOM_GLOBAL_INTERP_ZERO_RBF_RDG_CRASH_HAZARD")));
 	Lenses.Add(MakeLens(TEXT("auto_fix_lumen_card_sharing_for_custom_primitive_data"), TEXT("Stock-UE-5.9 one-call AutoFix for UE-313528 (Nanite Custom Primitive Data Lumen Card Sharing collisions): injects an idempotent zero-shader-cost disconnected ActorPositionWS node into offending user materials (dead-code-eliminated by HLSL compiler while disabling card sharing ONLY for CPD materials), or toggles r.LumenScene.SurfaceCache.DetectCardSharingCompatibility=0 when use_global_cvar_fallback=True"), TEXT("before/after collision counts, fixed materials"), TEXT("Returns success, before_collision_count, after_collision_count, fixed_material_count, skipped_read_only_engine_material_count")));
 	Lenses.Add(MakeLens(TEXT("run_umg_hud_png_data_optics"), TEXT("Ultrawide 32:9 centered 16:9 safe-zone, Snow/Dungeon WCAG, local internal panel-vs-text WCAG p10 & hover jitter"), TEXT("px shift, 0..1 leak ratio, WCAG ratio"), TEXT("HUD_PNG_LOAD_FAILED, HUD_HOVER_PNG_LOAD_FAILED, HUD_HOVER_DIMENSION_MISMATCH, HUD_INVALID_BUFFER, HUD_EMPTY_TRANSPARENT_CANVAS, ULTRAWIDE_OUTER_WING_SAFEZONE_LEAK, HUD_HOVER_LAYOUT_JITTER, HUD_LOW_INTERNAL_TEXT_CONTRAST, HUD_LOW_WCAG_CONTRAST")));
-	Lenses.Add(MakeLens(TEXT("run_umg_widget_data_optics"), TEXT("Live offscreen FWidgetRenderer capture of any UWidget (UUserWidget, UCanvasPanel, UBorder, etc.) -> full UMG/HUD optics check (requires hardware RHI + initialized Slate)"), TEXT("px width/height, WCAG ratio"), TEXT("HUD_NULL_WIDGET, HUD_REQUIRES_HARDWARE_RHI, HUD_REQUIRES_SLATE_APPLICATION, HUD_RENDER_TARGET_FAILED, HUD_READBACK_FAILED, HUD_INVALID_BUFFER, HUD_EMPTY_TRANSPARENT_CANVAS, ULTRAWIDE_OUTER_WING_SAFEZONE_LEAK, HUD_LOW_INTERNAL_TEXT_CONTRAST, HUD_LOW_WCAG_CONTRAST")));
+	Lenses.Add(MakeLens(TEXT("run_umg_widget_data_optics"), TEXT("Live offscreen FWidgetRenderer capture of any UWidget (UUserWidget, UCanvasPanel, UBorder, etc.) -> full UMG/HUD optics check (requires hardware RHI + initialized Slate), plus Organization: names the widgets that make the screen hard to read or search (long, wordy, ragged or hidden lists, small/cut-off/overlapping text, crowding, focus order) with a rough time to find an item"), TEXT("px width/height, WCAG ratio"), TEXT("HUD_NULL_WIDGET, HUD_REQUIRES_HARDWARE_RHI, HUD_REQUIRES_SLATE_APPLICATION, HUD_RENDER_TARGET_FAILED, HUD_READBACK_FAILED, HUD_INVALID_BUFFER, HUD_EMPTY_TRANSPARENT_CANVAS, ULTRAWIDE_OUTER_WING_SAFEZONE_LEAK, HUD_LOW_INTERNAL_TEXT_CONTRAST, HUD_LOW_SHAPE_CONTRAST, HUD_LOW_WCAG_CONTRAST, HUD_POORLY_ORGANIZED")));
 	Lenses.Add(MakeLens(TEXT("run_niagara_vfx_data_optics"), TEXT("Differential HDR VFX visible vs hidden audit (NaN shader explosions, bounds blowouts, dead emitters, bloom)"), TEXT("cm bounds, linear HDR lum"), TEXT("VFX_CAPTURE_FAILED, VFX_NAN_OR_INF_SHADER_EXPLOSION, VFX_BOUNDS_EXPLOSION, VFX_INVISIBLE_OR_DEAD_EMITTER, VFX_HDR_BLOOM_BLOWOUT, VFX_NIAGARA_DISABLED_IN_COMMANDLET")));
 	Lenses.Add(MakeLens(TEXT("run_frame_performance_data_optics"), TEXT("Deterministic frame performance & frame-drop metrology across PIE, Editor viewport, and headless -RenderOffscreen (clean -NullRHI CPU/inventory fallback): unclamped Frame/Game/Render/RHI/GPU timings, hierarchical UE 5.9 ProfileGPU inclusive & exclusive self-time pass trees + per-instance MaxSingleDispatchMs skew, hidden unsuspended cloth leak scan, active ISceneViewExtension & ticking-actor/GameThread attribution, 180-deg empty-sky frustum-cull probe, opt-in reversible subsystem & per-actor ablation, and 4-panel Perf Optics strip PNG"), TEXT("ms frame/thread/GPU, FPS, 0..100% dominance, 0..1 hotspots, MB memory"), TEXT("PERF_INVALID_WORLD, PERF_GPU_FRAME_BUDGET_EXCEEDED, PERF_GAME_THREAD_BOUND, PERF_RENDER_THREAD_BOUND, PERF_FRAME_HITCH_SPIKE, PERF_SINGLE_PASS_DOMINANCE, PERF_OFFSCREEN_ACTOR_COST_LEAK, PERF_HIDDEN_COMPONENT_SIMULATION_LEAK, PERF_UNFRUSTUM_CULLED_COMPUTE_DISPATCH, PERF_TEXTURE_STREAMING_OVER_BUDGET, PERF_SHADER_COMPLEXITY_HOTSPOT, PERF_QUAD_OVERDRAW_HOTSPOT, PERF_PSO_COMPILES_PENDING")));
 	Lenses.Add(MakeLens(TEXT("compare_frame_performance_optics"), TEXT("Wave-to-wave before/after comparison of two RunFramePerformanceDataOptics JSON reports (file paths or inline JSON), returning speedup factor, frame/GPU/draw/deformer deltas, top improved/regressed GPU self-time passes, and regression flag"), TEXT("ms deltas, speedup ratio, counts"), TEXT("Returns valid, regressed, speedup_factor, top_improved_passes, top_regressed_passes")));

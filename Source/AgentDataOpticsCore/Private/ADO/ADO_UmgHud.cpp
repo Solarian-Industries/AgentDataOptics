@@ -47,7 +47,8 @@ namespace ADO_NS
 		float MinWcagContrastRatio,
 		float MaxAllowedHoverJitterPx,
 		const FString& OptionalDiagnosticStripPngPath,
-		bool bPremultipliedAlpha)
+		bool bPremultipliedAlpha,
+		const TArray<FUmgHudRegion>* OptionalRegions)
 	{
 		FUmgHudOpticsReport Report;
 		Report.Width = Width;
@@ -164,6 +165,9 @@ namespace ADO_NS
 		// Laplacian) so uniform-color alpha drop shadows and AA halos are excluded, then measure full stroke-to-panel
 		// contrast across a 7x7 window (min across Snow & Dungeon for translucent panels) and take P10.
 		TArray<float> InternalEdgeContrasts;
+		TArray<float> ShapeEdgeContrasts;
+		TMap<FIntVector, FUmgHudContrastSpot> SpotCells; // region and 48 px cell
+		TMap<FIntVector, int32> SpotHits;
 		if (Width >= 7 && Height >= 7)
 		{
 			InternalEdgeContrasts.Reserve(FMath::Min(Report.ActiveUiPixelCount / 4, 32768));
@@ -173,6 +177,15 @@ namespace ADO_NS
 				{
 					const float C = PixLumStraight[y * Width + x];
 					if (C < 0.0f) continue;
+					int32 RegionIdx = INDEX_NONE;
+					if (OptionalRegions)
+					{
+						for (int32 r = OptionalRegions->Num() - 1; r >= 0 && RegionIdx == INDEX_NONE; --r)
+						{
+							if ((*OptionalRegions)[r].Rect.Contains(FIntPoint(x, y))) RegionIdx = r;
+						}
+						if (RegionIdx == INDEX_NONE) continue;
+					}
 
 					// Require a true high-frequency stroke edge (3x3 straight-color contrast >= 1.10 AND sharper than a linear gradient)
 					bool bAllValid3 = true;
@@ -479,7 +492,47 @@ namespace ADO_NS
 								UmgHudInternal::WcagContrast(MaxDung, MinDung));
 							if (LocalContrast >= 1.04f)
 							{
-								InternalEdgeContrasts.Add(LocalContrast);
+								const bool bText = RegionIdx == INDEX_NONE || (*OptionalRegions)[RegionIdx].bIsText;
+								(bText ? InternalEdgeContrasts : ShapeEdgeContrasts).Add(LocalContrast);
+								if (LocalContrast < MinWcagContrastRatio)
+								{
+									const FIntVector Cell(RegionIdx, RegionIdx == INDEX_NONE ? x / 48 : 0, RegionIdx == INDEX_NONE ? y / 48 : 0);
+									++SpotHits.FindOrAdd(Cell);
+									FUmgHudContrastSpot& Spot = SpotCells.FindOrAdd(Cell);
+									if (Spot.Contrast == 0.0f) Spot.Rect = FIntRect(x, y, x + 1, y + 1);
+									Spot.Rect.Include(FIntPoint(x, y));
+									Spot.Rect.Include(FIntPoint(x + 1, y + 1));
+									Spot.bIsText = bText;
+									if (RegionIdx != INDEX_NONE) Spot.WidgetName = (*OptionalRegions)[RegionIdx].WidgetName;
+									// The strongest contrast at the spot is its real one: blurred glyph edges always read lower.
+									if (LocalContrast > Spot.Contrast)
+									{
+										Spot.Contrast = LocalContrast;
+										float Light = -1.0f, Dark = 2.0f;
+										// The colour as it was set, without the alpha already multiplied in.
+										auto ColorAt = [&](int32 N)
+										{
+											FColor C = RgbaPixels[N];
+											if (bPremultipliedAlpha && C.A > 0)
+											{
+												C.R = static_cast<uint8>(FMath::Min(255, C.R * 255 / C.A));
+												C.G = static_cast<uint8>(FMath::Min(255, C.G * 255 / C.A));
+												C.B = static_cast<uint8>(FMath::Min(255, C.B * 255 / C.A));
+											}
+											return C;
+										};
+										for (int32 dy = -3; dy <= 3; ++dy)
+										{
+											for (int32 dx = -3; dx <= 3; ++dx)
+											{
+												const int32 N = (y + dy) * Width + x + dx;
+												if (PixLumSnow[N] < 0.0f) continue; // too transparent to have been measured
+												if (PixLumSnow[N] > Light) { Light = PixLumSnow[N]; Spot.Lighter = ColorAt(N); }
+												if (PixLumSnow[N] < Dark) { Dark = PixLumSnow[N]; Spot.Darker = ColorAt(N); }
+											}
+										}
+									}
+								}
 							}
 						}
 					}
@@ -492,6 +545,18 @@ namespace ADO_NS
 			InternalEdgeContrasts.Sort();
 			Report.InternalTextWcagContrastP10 = InternalEdgeContrasts[InternalEdgeContrasts.Num() / 10];
 		}
+		if (ShapeEdgeContrasts.Num() > 0)
+		{
+			ShapeEdgeContrasts.Sort();
+			Report.ShapeWcagContrastP10 = ShapeEdgeContrasts[ShapeEdgeContrasts.Num() / 10];
+			Report.bDetectedLowShapeContrast = ShapeEdgeContrasts.Num() >= 32 && Report.ShapeWcagContrastP10 < MinWcagContrastRatio;
+		}
+		for (const TPair<FIntVector, FUmgHudContrastSpot>& Pair : SpotCells)
+		{
+			if (SpotHits[Pair.Key] >= 8) Report.LowContrastSpots.Add(Pair.Value);
+		}
+		Report.LowContrastSpots.Sort([](const FUmgHudContrastSpot& A, const FUmgHudContrastSpot& B) { return A.Contrast < B.Contrast; });
+		if (Report.LowContrastSpots.Num() > 8) Report.LowContrastSpots.SetNum(8);
 
 		if (OptionalHoverPixels)
 		{
@@ -539,6 +604,7 @@ namespace ADO_NS
 		else if (Report.bDetectedOuterWingSafeZoneLeak) Report.FailureCode = TEXT("ULTRAWIDE_OUTER_WING_SAFEZONE_LEAK");
 		else if (Report.bDetectedHoverLayoutJitter) Report.FailureCode = TEXT("HUD_HOVER_LAYOUT_JITTER");
 		else if (Report.bDetectedLowInternalTextContrast) Report.FailureCode = TEXT("HUD_LOW_INTERNAL_TEXT_CONTRAST");
+		else if (Report.bDetectedLowShapeContrast) Report.FailureCode = TEXT("HUD_LOW_SHAPE_CONTRAST");
 		else if (Report.bDetectedLowContrastOnSnow && Report.bDetectedLowContrastOnDungeon) Report.FailureCode = TEXT("HUD_LOW_WCAG_CONTRAST");
 
 		Report.bPassed = Report.FailureCode.IsEmpty();
@@ -593,6 +659,10 @@ namespace ADO_NS
 						Canvas[(y + BannerH) * Width + x] = Out;
 					}
 				}
+				for (const FUmgHudContrastSpot& Spot : Report.LowContrastSpots)
+				{
+					DrawRectOutline(Canvas, Width, OutH, Spot.Rect.Min.X, Spot.Rect.Min.Y + BannerH, Spot.Rect.Max.X, Spot.Rect.Max.Y + BannerH, FColor(255, 60, 200, 255), 2);
+				}
 				if (Report.bIsUltrawideCanvas)
 				{
 					DrawRectOutline(Canvas, Width, OutH, SafeMinX, BannerH + 2, FMath::Max(SafeMinX + 1, SafeMaxX - 1), OutH - 3, FColor(60, 225, 115, 255), 2);
@@ -619,6 +689,13 @@ namespace ADO_NS
 			Report.OuterWingLeakPixelCount, Report.OuterWingLeakRatio * 100.0f,
 			Report.MeanWcagContrastOnSnow, Report.MeanWcagContrastOnDungeon,
 			Report.InternalTextWcagContrastP10, Report.HoverCentroidShiftPx);
+		for (const FUmgHudContrastSpot& Spot : Report.LowContrastSpots)
+		{
+			Report.SummaryLog += FString::Printf(TEXT("\n  Low contrast %.2f:1 in %s %s at (%d, %d), %dx%d px: #%02X%02X%02X on #%02X%02X%02X"),
+				Spot.Contrast, Spot.bIsText ? TEXT("text") : TEXT("shape"), Spot.WidgetName.IsEmpty() ? TEXT("(unknown widget)") : *Spot.WidgetName,
+				Spot.Rect.Min.X, Spot.Rect.Min.Y, Spot.Rect.Width(), Spot.Rect.Height(),
+				Spot.Lighter.R, Spot.Lighter.G, Spot.Lighter.B, Spot.Darker.R, Spot.Darker.G, Spot.Darker.B);
+		}
 		return Report;
 	}
 

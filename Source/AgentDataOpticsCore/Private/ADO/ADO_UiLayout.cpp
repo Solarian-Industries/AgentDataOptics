@@ -1,0 +1,851 @@
+// Copyright 2026 Solarian Industries LLC. All Rights Reserved.
+
+#include "ADO/ADO_UiLayout.h"
+
+#if ADO_WITH_UMG_HUD
+
+#include "ADO/ADO_PngStrip.h"
+
+namespace ADO_NS
+{
+	namespace UiLayoutInternal
+	{
+		// Only the text size limit comes from a published guideline. The others are working limits, set so that
+		// ordinary game menus stay quiet.
+		constexpr int32 LongListRows = 10;
+		constexpr int32 VeryLongListRows = 20;
+		constexpr float HiddenListRatio = 2.5f;
+		constexpr float VeryHiddenListRatio = 5.0f;
+		constexpr float WordyRowWords = 10.0f;
+		constexpr float VeryWordyRowWords = 25.0f;
+		constexpr int32 CrowdedScreenWords = 150;
+		constexpr int32 VeryCrowdedScreenWords = 250;
+		constexpr int32 PackedNumberCount = 8;
+		// Nilsen's novices, as reported by Byrne et al. (CHI 97), took about 0.1 s per one-line menu item.
+		constexpr float SecondsPerLine = 0.1f;
+		// Working value for moving the list by one view.
+		constexpr float SecondsPerScroll = 1.0f;
+
+		struct FRow
+		{
+			int32 Root = INDEX_NONE;
+			int32 Label = INDEX_NONE;
+			TArray<int32> Details;
+			int32 TextCount = 0;
+			int32 ControlCount = 0;
+			bool bBacked = false;
+			FString Signature;
+		};
+
+		float Median(TArray<float> Values)
+		{
+			if (Values.IsEmpty()) return 0.0f;
+			Values.Sort();
+			return Values[Values.Num() / 2];
+		}
+
+		float Overlap(float AMin, float AMax, float BMin, float BMax)
+		{
+			return FMath::Min(AMax, BMax) - FMath::Max(AMin, BMin);
+		}
+
+		TArray<FString> Words(const FString& Text)
+		{
+			TArray<FString> Raw;
+			Text.ParseIntoArrayWS(Raw);
+			TArray<FString> Out;
+			for (FString& Word : Raw)
+			{
+				bool bHasContent = false;
+				for (const TCHAR C : Word) bHasContent |= FChar::IsAlnum(C);
+				if (bHasContent) Out.Add(MoveTemp(Word));
+			}
+			return Out;
+		}
+
+		int32 LetterCount(const FString& Text)
+		{
+			int32 Count = 0;
+			for (const TCHAR C : Text) Count += FChar::IsAlpha(C) ? 1 : 0;
+			return Count;
+		}
+
+		FString Shorten(const FString& Text, int32 MaxLen = 40)
+		{
+			FString Out = Text.Replace(TEXT("\n"), TEXT(" ")).TrimStartAndEnd();
+			return Out.Len() > MaxLen ? Out.Left(MaxLen - 3).TrimEnd() + TEXT("...") : Out;
+		}
+
+		class FAnalyzer
+		{
+		public:
+			FAnalyzer(const TArray<FUiLayoutElement>& InElements, int32 InWidth, int32 InHeight, float InMinTextPx)
+				: E(InElements)
+				, Screen(FVector2f::ZeroVector, FVector2f(static_cast<float>(InWidth), static_cast<float>(InHeight)))
+				, Scale(FMath::Max(0.01f, FMath::Min(InWidth / 1920.0f, InHeight / 1080.0f)))
+				, MinTextPx(InMinTextPx)
+			{
+			}
+
+			FUiLayoutReport Run()
+			{
+				Prepare();
+				if (VisibleText.IsEmpty() && Report.VisibleControlCount == 0)
+				{
+					Report.SummaryLog = TEXT("[AgentDataOptics — UiLayout] Nothing to judge: no visible text or controls.");
+					return Report;
+				}
+				Report.bMeasured = true;
+
+				FindLists();
+				for (int32 i = 0; i < Report.Lists.Num(); ++i) CheckList(Report.Lists[i], ListRows[i]);
+				CheckTextSize();
+				CheckCutOffText();
+				CheckOverlaps();
+				CheckCrowding();
+				CheckPackedNumbers();
+				CheckTextStyles();
+				CheckAlignment();
+				CheckFocusOrder();
+				Finish();
+				return Report;
+			}
+
+			TArray<FUmgHudRegion> ContrastRegions()
+			{
+				Prepare();
+				// Symbols such as "-" and "[ ]" count here, unlike in the word checks.
+				TArray<int32> Labels;
+				for (int32 i = 0; i < E.Num(); ++i)
+				{
+					if (E[i].Kind == EUiElementKind::Text && !E[i].Text.TrimStartAndEnd().IsEmpty()) Labels.Add(i);
+				}
+				TArray<FUmgHudRegion> Out;
+				for (int32 i = 0; i < E.Num(); ++i)
+				{
+					const bool bText = E[i].Kind == EUiElementKind::Text;
+					if (!bVisible[i] || (bText ? !Labels.Contains(i) : E[i].Kind != EUiElementKind::Image && E[i].Kind != EUiElementKind::Control)) continue;
+					// The sliver of a row at the edge of a scrolling list, often faded on purpose.
+					if (Seen[i].GetArea() < 0.6f * E[i].Rect.GetArea()) continue;
+					FBox2f Box = Seen[i];
+					if (bText)
+					{
+						// The line's spare height above and below the letters can hold a neighbour's edge.
+						const float LineHeight = Box.GetSize().Y / LinesOf(i);
+						const float Spare = FMath::Clamp(0.5f * (LineHeight - 0.95f * E[i].TextPx), 0.0f, 0.2f * LineHeight);
+						Box.Min.Y += Spare;
+						Box.Max.Y -= Spare;
+					}
+					else
+					{
+						// Words on or in it already say what it is, and a big picture is a backdrop.
+						bool bLabelled = Box.GetArea() > 0.1f * Screen.GetArea();
+						for (const int32 Label : Labels) bLabelled |= IsAncestor(i, Label) || (bVisible[Label] && Box.Intersect(Seen[Label]));
+						if (bLabelled) continue;
+					}
+					FUmgHudRegion Region;
+					Region.WidgetName = bText ? FString::Printf(TEXT("%s \"%s\""), *E[i].Name, *Shorten(E[i].Text)) : E[i].Name;
+					Region.bIsText = bText;
+					Region.Rect = FIntRect(FMath::CeilToInt(Box.Min.X), FMath::CeilToInt(Box.Min.Y), FMath::FloorToInt(Box.Max.X), FMath::FloorToInt(Box.Max.Y));
+					Out.Add(MoveTemp(Region));
+				}
+				return Out;
+			}
+
+		private:
+			const TArray<FUiLayoutElement>& E;
+			const FBox2f Screen;
+			const float Scale;
+			const float MinTextPx;
+			FUiLayoutReport Report;
+			TArray<TArray<int32>> Children;
+			TArray<FBox2f> Seen; // the visible part of each element
+			TArray<bool> bVisible;
+			TArray<int32> VisibleText;
+			TArray<TArray<FRow>> ListRows;
+			TSet<int32> ListText;
+
+			static bool IsControl(const FUiLayoutElement& El)
+			{
+				return El.Kind == EUiElementKind::Control || El.Kind == EUiElementKind::TextInput;
+			}
+
+			bool IsAncestor(int32 Ancestor, int32 Index) const
+			{
+				for (int32 i = E[Index].Parent; i != INDEX_NONE; i = E[i].Parent)
+				{
+					if (i == Ancestor) return true;
+				}
+				return false;
+			}
+
+			int32 FindAncestor(int32 Index, EUiElementKind Kind) const
+			{
+				for (int32 i = E[Index].Parent; i != INDEX_NONE; i = E[i].Parent)
+				{
+					if (E[i].Kind == Kind) return i;
+				}
+				return INDEX_NONE;
+			}
+
+			void Add(const TCHAR* Code, EUiFindingSeverity Severity, int32 Index, const FString& Message, float Measured, float Limit, const FBox2f* Rect = nullptr)
+			{
+				FUiLayoutFinding F;
+				F.Code = Code;
+				F.Severity = Severity;
+				F.WidgetName = Index != INDEX_NONE ? E[Index].Name : FString(TEXT("(whole screen)"));
+				F.Message = Message;
+				F.Measured = Measured;
+				F.Limit = Limit;
+				F.Rect = Rect ? *Rect : (Index != INDEX_NONE ? Seen[Index] : Screen);
+				Report.Findings.Add(MoveTemp(F));
+			}
+
+			void Prepare()
+			{
+				Children.SetNum(E.Num());
+				Seen.SetNum(E.Num());
+				bVisible.Init(false, E.Num());
+				for (int32 i = 0; i < E.Num(); ++i)
+				{
+					if (E[i].Parent != INDEX_NONE) Children[E[i].Parent].Add(i);
+					const FBox2f Clip = E[i].Clip.bIsValid ? E[i].Clip.Overlap(Screen) : Screen;
+					Seen[i] = E[i].Rect.Overlap(Clip);
+					const FVector2f Size = Seen[i].GetSize();
+					bVisible[i] = Seen[i].bIsValid && Size.X >= 1.0f && Size.Y >= 1.0f;
+				}
+
+				// Anything mostly behind a later opaque panel, such as the HUD behind an open window, isn't on screen.
+				TArray<int32> Covers;
+				for (int32 i = 0; i < E.Num(); ++i)
+				{
+					if (bVisible[i] && E[i].bHasBacking) Covers.Add(i);
+				}
+				for (int32 i = 0; i < E.Num(); ++i)
+				{
+					if (!bVisible[i]) continue;
+					const float Area = Seen[i].GetArea();
+					for (int32 c = Covers.Num() - 1; c >= 0 && Covers[c] > i; --c)
+					{
+						const int32 Cover = Covers[c];
+						const FBox2f Shared = Seen[i].Overlap(Seen[Cover]);
+						if (Shared.bIsValid && Shared.GetArea() >= 0.9f * Area && !IsAncestor(i, Cover))
+						{
+							bVisible[i] = false;
+							break;
+						}
+					}
+				}
+				for (int32 i = 0; i < E.Num(); ++i)
+				{
+					if (!bVisible[i]) continue;
+					if (E[i].Kind == EUiElementKind::Text && !Words(E[i].Text).IsEmpty())
+					{
+						VisibleText.Add(i);
+						Report.VisibleWordCount += Words(E[i].Text).Num();
+					}
+					if (IsControl(E[i])) ++Report.VisibleControlCount;
+				}
+			}
+
+			void DescribeRow(int32 Index, FRow& Row) const
+			{
+				const FUiLayoutElement& El = E[Index];
+				// A button counts when it is the whole row, not when it is one line of it.
+				const FVector2f RowSize = E[Row.Root].Rect.GetSize();
+				Row.bBacked |= El.bHasBacking && El.Rect.GetSize().X >= 0.8f * RowSize.X && (!IsControl(El) || El.Rect.GetSize().Y >= 0.8f * RowSize.Y);
+				if (El.Kind == EUiElementKind::Text && !El.Text.TrimStartAndEnd().IsEmpty())
+				{
+					++Row.TextCount;
+					Row.Signature += TEXT("T");
+					if (LetterCount(El.Text) >= 2 && Row.Label == INDEX_NONE) Row.Label = Index;
+					else Row.Details.Add(Index);
+				}
+				else if (IsControl(El))
+				{
+					++Row.ControlCount;
+					Row.Signature += TEXT("C");
+				}
+				else if (El.Kind == EUiElementKind::Image)
+				{
+					Row.Signature += TEXT("I");
+				}
+				for (const int32 Child : Children[Index]) DescribeRow(Child, Row);
+			}
+
+			FRow MakeRow(int32 Root) const
+			{
+				FRow Row;
+				Row.Root = Root;
+				DescribeRow(Root, Row);
+				// A bare line of text: a heading among other lines only differs in style.
+				if (Row.TextCount == 1 && Row.ControlCount == 0 && Row.Label != INDEX_NONE)
+				{
+					Row.Signature += FString::Printf(TEXT("%d%s"), FMath::RoundToInt(E[Row.Label].TextPx), E[Row.Label].bBold ? TEXT("b") : TEXT(""));
+				}
+				return Row;
+			}
+
+			void FindLists()
+			{
+				TSet<int32> InsideList;
+				for (int32 i = 0; i < E.Num(); ++i)
+				{
+					if (E[i].Parent != INDEX_NONE && InsideList.Contains(E[i].Parent))
+					{
+						InsideList.Add(i);
+						continue;
+					}
+					if (Children[i].Num() < 4 || !Seen[i].bIsValid) continue;
+
+					TArray<FRow> Rows;
+					TMap<FString, int32> SignatureCounts;
+					for (const int32 Child : Children[i])
+					{
+						FRow Row = MakeRow(Child);
+						if (Row.Label == INDEX_NONE || E[Child].Rect.GetSize().Y < 1.0f) continue;
+						++SignatureCounts.FindOrAdd(Row.Signature);
+						Rows.Add(MoveTemp(Row));
+					}
+					SignatureCounts.ValueSort([](int32 A, int32 B) { return A > B; });
+					if (Rows.Num() < 4) continue;
+					const TPair<FString, int32> Main = *SignatureCounts.CreateConstIterator();
+					if (Main.Value * 2 < Rows.Num()) continue;
+
+					// Rows run down the screen, or wrap onto several lines. A single line, such as tabs, isn't a list.
+					int32 Downward = 0;
+					for (int32 r = 1; r < Rows.Num(); ++r)
+					{
+						Downward += E[Rows[r].Root].Rect.Min.Y > E[Rows[r - 1].Root].Rect.Min.Y + 2.0f * Scale ? 1 : 0;
+					}
+					if (Downward == 0) continue;
+
+					FUiListReport List;
+					List.Rect = Seen[i];
+					List.WidgetName = E[i].Name;
+					TArray<FRow> Items;
+					int32 Run = 0;
+					for (FRow& Row : Rows)
+					{
+						if (Row.Signature != Main.Key && Row.ControlCount == 0 && Row.TextCount == 1)
+						{
+							Run = 0;
+							continue;
+						}
+						List.LongestRunWithoutHeading = FMath::Max(List.LongestRunWithoutHeading, ++Run);
+						Items.Add(MoveTemp(Row));
+					}
+					if (Items.Num() < 4) continue;
+
+					int32 VisibleRows = 0;
+					for (const FRow& Row : Items) VisibleRows += bVisible[Row.Root] && bVisible[Row.Label] ? 1 : 0;
+					if (VisibleRows == 0) continue;
+					MeasureList(i, Items, List);
+					InsideList.Add(i);
+					for (const FRow& Row : Items)
+					{
+						ListText.Add(Row.Label);
+						ListText.Append(Row.Details);
+					}
+					Report.Lists.Add(MoveTemp(List));
+					ListRows.Add(MoveTemp(Items));
+				}
+			}
+
+			int32 LinesOf(int32 TextIndex) const
+			{
+				return FMath::Max(1, FMath::RoundToInt(E[TextIndex].Rect.GetSize().Y / FMath::Max(1.0f, E[TextIndex].TextPx * 1.2f)));
+			}
+
+			void MeasureList(int32 Index, const TArray<FRow>& Rows, FUiListReport& List) const
+			{
+				const int32 Scroll = E[Index].Kind == EUiElementKind::Scroll ? Index : FindAncestor(Index, EUiElementKind::Scroll);
+				const FBox2f View = Scroll != INDEX_NONE ? Seen[Scroll] : Seen[Index];
+				List.Rect = View;
+				List.FirstRowLabel = Shorten(E[Rows[0].Label].Text);
+				List.RowCount = FMath::Max(Rows.Num(), FMath::Max(E[Index].TotalItemCount, Scroll != INDEX_NONE ? E[Scroll].TotalItemCount : 0));
+				// No heading among the rows that were laid out: assume none further down either.
+				if (List.RowCount > Rows.Num() && List.LongestRunWithoutHeading >= Rows.Num()) List.LongestRunWithoutHeading = List.RowCount;
+
+				TArray<float> DetailWords, Lines, DetailStarts;
+				bool bGrid = false;
+				for (int32 r = 0; r < Rows.Num(); ++r)
+				{
+					const FRow& Row = Rows[r];
+					const FUiLayoutElement& Root = E[Row.Root];
+					List.FullyVisibleRowCount += bVisible[Row.Root] && Root.Rect.Min.Y >= View.Min.Y - 1.0f && Root.Rect.Max.Y <= View.Max.Y + 1.0f ? 1 : 0;
+					bGrid |= r > 0 && Root.Rect.Min.Y <= E[Rows[r - 1].Root].Rect.Min.Y + 2.0f * Scale;
+
+					int32 RowWords = 0;
+					int32 DetailLines = 0;
+					float FirstDetail = -1.0f;
+					for (const int32 Detail : Row.Details)
+					{
+						RowWords += Words(E[Detail].Text).Num();
+						DetailLines += LinesOf(Detail);
+						if (FirstDetail < 0.0f && Detail > Row.Label && LetterCount(E[Detail].Text) > 0) FirstDetail = E[Detail].Rect.Min.X - Root.Rect.Min.X;
+					}
+					DetailWords.Add(RowWords);
+					// Only rows on screen have wrapped their text, so only their height is real.
+					if (bVisible[Row.Root])
+					{
+						Lines.Add(FMath::Max(LinesOf(Row.Label), DetailLines));
+						if (FirstDetail >= 0.0f) DetailStarts.Add(FirstDetail);
+					}
+				}
+				List.MedianDetailWordsPerRow = Median(DetailWords);
+				List.MedianLinesPerRow = FMath::Max(1.0f, Median(Lines));
+				if (!bGrid && DetailStarts.Num() >= 4) // a grid has no shared detail column
+				{
+					DetailStarts.Sort();
+					List.DetailColumnSpreadPx = DetailStarts[(DetailStarts.Num() - 1) * 9 / 10] - DetailStarts[DetailStarts.Num() / 10];
+				}
+
+				// The visible rows' average height stands in for rows that were never laid out at full height.
+				if (Scroll != INDEX_NONE && List.FullyVisibleRowCount > 0)
+				{
+					List.ContentToViewRatio = FMath::Max(1.0f, static_cast<float>(List.RowCount) / List.FullyVisibleRowCount);
+				}
+				else if (Scroll != INDEX_NONE)
+				{
+					List.ContentToViewRatio = List.RowCount;
+				}
+
+				for (int32 i = 0; i < E.Num() && !List.bHasFilter; ++i)
+				{
+					// A text box just above the list, or in the same panel. A panel that fills the screen doesn't count.
+					if (E[i].Kind != EUiElementKind::TextInput || !bVisible[i] || IsAncestor(Index, i)) continue;
+					const FBox2f& Box = Seen[i];
+					const float Gap = View.Min.Y - Box.Max.Y;
+					List.bHasFilter = Box.Min.X < View.Max.X && View.Min.X < Box.Max.X && Gap >= -2.0f && Gap < 0.12f * Screen.GetSize().Y;
+					for (int32 p = E[i].Parent, Up = 0; p != INDEX_NONE && Up < 4; p = E[p].Parent, ++Up)
+					{
+						if (IsAncestor(p, Index) && Seen[p].GetArea() < 0.6f * Screen.GetArea()) List.bHasFilter = true;
+					}
+				}
+
+				const float PassSeconds = List.RowCount * List.MedianLinesPerRow * SecondsPerLine + (List.ContentToViewRatio - 1.0f) * SecondsPerScroll;
+				List.WorstFindSeconds = PassSeconds;
+				List.AverageFindSeconds = PassSeconds * 0.5f;
+			}
+
+			void CheckList(const FUiListReport& List, const TArray<FRow>& Rows)
+			{
+				const int32 Index = E[Rows[0].Root].Parent;
+				const FBox2f& Rect = List.Rect;
+				const FString Title = FString::Printf(TEXT("The list starting with \"%s\""), *List.FirstRowLabel);
+
+				if (List.LongestRunWithoutHeading > LongListRows && !List.bHasFilter)
+				{
+					Add(TEXT("UI_LIST_NEEDS_GROUPS"),
+						List.LongestRunWithoutHeading > VeryLongListRows ? EUiFindingSeverity::Serious : EUiFindingSeverity::Problem, Index,
+						FString::Printf(TEXT("%s runs %d rows with no heading or search box to jump to. Finding one takes a newcomer at least %.1f s on average, %.1f s at worst."),
+							*Title, List.LongestRunWithoutHeading, List.AverageFindSeconds, List.WorstFindSeconds),
+						List.LongestRunWithoutHeading, LongListRows, &Rect);
+				}
+				if (List.ContentToViewRatio > HiddenListRatio)
+				{
+					Add(TEXT("UI_LIST_MOSTLY_HIDDEN"),
+						List.ContentToViewRatio > VeryHiddenListRatio ? EUiFindingSeverity::Serious : EUiFindingSeverity::Problem, Index,
+						FString::Printf(TEXT("%s shows %d of %d rows. The rest need scrolling."), *Title, List.FullyVisibleRowCount, List.RowCount),
+						List.ContentToViewRatio, HiddenListRatio, &Rect);
+				}
+				if (List.MedianDetailWordsPerRow > WordyRowWords)
+				{
+					Add(TEXT("UI_ROWS_TOO_WORDY"),
+						List.MedianDetailWordsPerRow > VeryWordyRowWords ? EUiFindingSeverity::Serious : EUiFindingSeverity::Problem, Index,
+						FString::Printf(TEXT("%s has about %.0f words of detail beside each name. Show them for the selected or hovered row only."), *Title, List.MedianDetailWordsPerRow),
+						List.MedianDetailWordsPerRow, WordyRowWords, &Rect);
+				}
+				if (List.DetailColumnSpreadPx > 12.0f * Scale)
+				{
+					Add(TEXT("UI_RAGGED_COLUMNS"), EUiFindingSeverity::Problem, Index,
+						FString::Printf(TEXT("%s starts its details at a different place in each row (%.0f px apart), so they can't be scanned as a column."), *Title, List.DetailColumnSpreadPx),
+						List.DetailColumnSpreadPx, 12.0f * Scale, &Rect);
+				}
+
+				// Names
+				TMap<FString, int32> FirstWords;
+				TMap<FString, int32> BaseNames;
+				for (const FRow& Row : Rows)
+				{
+					const FString& Label = E[Row.Label].Text;
+					const TArray<FString> LabelWords = Words(Label);
+					if (LabelWords.Num() >= 2) ++FirstWords.FindOrAdd(LabelWords[0]);
+					FString Base = Label;
+					int32 Paren = INDEX_NONE;
+					if (Label.FindChar(TEXT('('), Paren) && Paren > 0) Base = Label.Left(Paren);
+					++BaseNames.FindOrAdd(Base.TrimStartAndEnd().ToLower());
+				}
+				for (const TPair<FString, int32>& Pair : FirstWords)
+				{
+					if (Pair.Value < 4 || Pair.Value < 0.6f * Rows.Num()) continue;
+					Add(TEXT("UI_SAME_FIRST_WORD"), EUiFindingSeverity::Problem, Index,
+						FString::Printf(TEXT("%s has %d of %d names starting with \"%s\", so the eye has to read past it every time."), *Title, Pair.Value, Rows.Num(), *Pair.Key),
+						static_cast<float>(Pair.Value) / Rows.Num(), 0.6f, &Rect);
+				}
+				int32 VariantRows = 0;
+				FString VariantExample;
+				for (const TPair<FString, int32>& Pair : BaseNames)
+				{
+					if (Pair.Value < 2) continue;
+					VariantRows += Pair.Value;
+					if (VariantExample.IsEmpty()) VariantExample = Pair.Key;
+				}
+				if (VariantRows >= 4 && VariantRows >= 0.3f * Rows.Num())
+				{
+					Add(TEXT("UI_VARIANTS_AS_ROWS"), EUiFindingSeverity::Problem, Index,
+						FString::Printf(TEXT("%s spends %d of %d rows on versions of the same thing, such as \"%s\". One row with a version choice would shorten it to %d."),
+							*Title, VariantRows, Rows.Num(), *VariantExample, BaseNames.Num()),
+						static_cast<float>(VariantRows) / Rows.Num(), 0.3f, &Rect);
+				}
+
+				// The same facts twice in one row
+				int32 RepeatingRows = 0;
+				int32 DetailedRows = 0;
+				for (const FRow& Row : Rows)
+				{
+					TSet<FString> Before;
+					bool bRepeats = false;
+					int32 DetailTexts = 0;
+					for (const int32 Detail : Row.Details)
+					{
+						TArray<FString> Numbers;
+						for (const FString& Word : Words(E[Detail].Text))
+						{
+							if (FChar::IsDigit(Word[0])) Numbers.Add(Word);
+						}
+						if (Numbers.IsEmpty()) continue;
+						++DetailTexts;
+						int32 Known = 0;
+						for (const FString& Number : Numbers) Known += Before.Contains(Number) ? 1 : 0;
+						bRepeats |= Numbers.Num() >= 2 && Known >= 0.5f * Numbers.Num();
+						Before.Append(Numbers);
+					}
+					DetailedRows += DetailTexts > 0 ? 1 : 0;
+					RepeatingRows += bRepeats ? 1 : 0;
+				}
+				if (RepeatingRows >= 3 && RepeatingRows >= 0.3f * DetailedRows)
+				{
+					Add(TEXT("UI_ROW_REPEATS_ITSELF"), EUiFindingSeverity::Problem, Index,
+						FString::Printf(TEXT("%s gives the same amounts twice in %d of %d rows. Mark what is missing in the first line instead of listing it again."), *Title, RepeatingRows, Rows.Num()),
+						static_cast<float>(RepeatingRows) / FMath::Max(1, DetailedRows), 0.3f, &Rect);
+				}
+
+				// Separation between rows of several lines
+				if (List.MedianLinesPerRow >= 2.0f)
+				{
+					TArray<float> Gaps;
+					float LinePx = 0.0f;
+					bool bAllBacked = true;
+					for (int32 r = 0; r < Rows.Num(); ++r)
+					{
+						if (!bVisible[Rows[r].Root]) continue;
+						bAllBacked &= Rows[r].bBacked;
+						LinePx = FMath::Max(LinePx, E[Rows[r].Label].TextPx);
+						if (r == 0 || !bVisible[Rows[r - 1].Root]) continue;
+						Gaps.Add(ContentTop(Rows[r]) - ContentBottom(Rows[r - 1]));
+					}
+					const float Gap = Median(Gaps);
+					if (Gaps.Num() >= 2 && !bAllBacked && Gap < 0.5f * LinePx)
+					{
+						Add(TEXT("UI_ROWS_RUN_TOGETHER"), List.MedianLinesPerRow >= 3.0f ? EUiFindingSeverity::Problem : EUiFindingSeverity::Note, Index,
+							FString::Printf(TEXT("%s leaves %.0f px between rows of %.0f lines, so it's hard to see where one ends. Add space, a line or a background."),
+								*Title, FMath::Max(0.0f, Gap), List.MedianLinesPerRow),
+							Gap, 0.5f * LinePx, &Rect);
+					}
+				}
+			}
+
+			float ContentTop(const FRow& Row) const
+			{
+				float Top = E[Row.Label].Rect.Min.Y;
+				for (const int32 Detail : Row.Details) Top = FMath::Min(Top, E[Detail].Rect.Min.Y);
+				return Top;
+			}
+
+			float ContentBottom(const FRow& Row) const
+			{
+				float Bottom = E[Row.Label].Rect.Max.Y;
+				for (const int32 Detail : Row.Details) Bottom = FMath::Max(Bottom, E[Detail].Rect.Max.Y);
+				return Bottom;
+			}
+
+			void CheckTextSize()
+			{
+				int32 SmallWords = 0;
+				int32 Smallest = INDEX_NONE;
+				for (const int32 i : VisibleText)
+				{
+					if (E[i].TextPx <= 0.0f) continue;
+					if (Smallest == INDEX_NONE || E[i].TextPx < E[Smallest].TextPx) Smallest = i;
+					if (E[i].TextPx < (MinTextPx - 0.5f) * Scale) SmallWords += Words(E[i].Text).Num();
+				}
+				if (Smallest == INDEX_NONE) return;
+				Report.SmallestTextPxAt1080p = E[Smallest].TextPx / Scale;
+				Report.SmallTextWordRatio = static_cast<float>(SmallWords) / FMath::Max(1, Report.VisibleWordCount);
+				if (SmallWords == 0) return;
+				Add(TEXT("UI_TEXT_TOO_SMALL"),
+					Report.SmallTextWordRatio >= 0.5f ? EUiFindingSeverity::Serious : Report.SmallTextWordRatio >= 0.15f ? EUiFindingSeverity::Problem : EUiFindingSeverity::Note,
+					Smallest,
+					FString::Printf(TEXT("%.0f%% of the words are under %.0f px tall on a 1080p screen. The smallest is %.0f px: \"%s\"."),
+						Report.SmallTextWordRatio * 100.0f, MinTextPx, Report.SmallestTextPxAt1080p, *Shorten(E[Smallest].Text)),
+					Report.SmallestTextPxAt1080p, MinTextPx);
+			}
+
+			void CheckCutOffText()
+			{
+				TArray<int32> Cut;
+				for (const int32 i : VisibleText)
+				{
+					const bool bInScroll = FindAncestor(i, EUiElementKind::Scroll) != INDEX_NONE;
+					const FVector2f Lost = E[i].Rect.GetSize() - Seen[i].GetSize();
+					// A row half scrolled out of view is normal.
+					if (E[i].MissingWidthPx > 2.0f * Scale || (!bInScroll && Lost.GetMax() > 2.0f * Scale)) Cut.Add(i);
+				}
+				if (Cut.IsEmpty()) return;
+				FString Examples;
+				for (int32 c = 0; c < FMath::Min(3, Cut.Num()); ++c)
+				{
+					Examples += FString::Printf(TEXT("%s\"%s\" (%s)"), c ? TEXT(", ") : TEXT(""), *Shorten(E[Cut[c]].Text), *E[Cut[c]].Name);
+				}
+				Add(TEXT("UI_TEXT_CUT_OFF"), EUiFindingSeverity::Problem, Cut[0],
+					FString::Printf(TEXT("%d text(s) don't fit their space and are cut off: %s."), Cut.Num(), *Examples), Cut.Num(), 0.0f);
+			}
+
+			void CheckOverlaps()
+			{
+				const TArray<int32>& Items = VisibleText;
+				int32 Count = 0;
+				int32 First = INDEX_NONE, Second = INDEX_NONE;
+				for (int32 a = 0; a < Items.Num(); ++a)
+				{
+					for (int32 b = a + 1; b < Items.Num(); ++b)
+					{
+						const FBox2f& A = Seen[Items[a]];
+						const FBox2f& B = Seen[Items[b]];
+						const float X = Overlap(A.Min.X, A.Max.X, B.Min.X, B.Max.X);
+						const float Y = Overlap(A.Min.Y, A.Max.Y, B.Min.Y, B.Max.Y);
+						if (X < 3.0f * Scale || Y < 3.0f * Scale || X * Y < 0.15f * FMath::Min(A.GetArea(), B.GetArea())) continue;
+						if (Count++ == 0)
+						{
+							First = Items[a];
+							Second = Items[b];
+						}
+					}
+				}
+				if (Count == 0) return;
+				const FBox2f Both = Seen[First] + Seen[Second];
+				Add(TEXT("UI_TEXT_OVERLAPS"), Count >= 3 ? EUiFindingSeverity::Serious : EUiFindingSeverity::Problem, First,
+					FString::Printf(TEXT("%d pair(s) of text are drawn over each other, such as \"%s\" and \"%s\" (%s)."),
+						Count, *Shorten(E[First].Text), *Shorten(E[Second].Text), *E[Second].Name),
+					Count, 0.0f, &Both);
+			}
+
+			void CheckCrowding()
+			{
+				if (Report.VisibleWordCount <= CrowdedScreenWords) return;
+				Add(TEXT("UI_CROWDED"), Report.VisibleWordCount > VeryCrowdedScreenWords ? EUiFindingSeverity::Serious : EUiFindingSeverity::Problem, INDEX_NONE,
+					FString::Printf(TEXT("%d words and %d buttons are on screen at once."), Report.VisibleWordCount, Report.VisibleControlCount),
+					Report.VisibleWordCount, CrowdedScreenWords);
+			}
+
+			void CheckPackedNumbers()
+			{
+				for (const int32 i : VisibleText)
+				{
+					if (ListText.Contains(i)) continue;
+					int32 Numbers = 0;
+					for (const FString& Word : Words(E[i].Text)) Numbers += FChar::IsDigit(Word[0]) ? 1 : 0;
+					const int32 Lines = LinesOf(i);
+					if (Numbers < PackedNumberCount || Numbers < 4 * Lines) continue;
+					Add(TEXT("UI_NUMBERS_PACKED_IN_TEXT"), EUiFindingSeverity::Problem, i,
+						FString::Printf(TEXT("%d amounts are run together in one text: \"%s\". Separate cells in a grid keep each one in a fixed place."), Numbers, *Shorten(E[i].Text, 60)),
+						Numbers, PackedNumberCount);
+				}
+			}
+
+			void CheckTextStyles()
+			{
+				TSet<int32> Sizes;
+				int32 BoldWords = 0;
+				TArray<float> Emphasis;
+				int32 Strongest = INDEX_NONE;
+				float StrongestValue = 0.0f;
+				for (const int32 i : VisibleText)
+				{
+					const int32 Count = Words(E[i].Text).Num();
+					Sizes.Add(FMath::RoundToInt(E[i].TextPx / Scale));
+					BoldWords += E[i].bBold ? Count : 0;
+					const float Value = E[i].TextPx * (E[i].bBold ? 1.15f : 1.0f);
+					for (int32 w = 0; w < Count; ++w) Emphasis.Add(Value);
+					if (Value > StrongestValue)
+					{
+						StrongestValue = Value;
+						Strongest = i;
+					}
+				}
+				Report.DistinctTextSizeCount = Sizes.Num();
+				if (Sizes.Num() > 5)
+				{
+					Add(TEXT("UI_TOO_MANY_TEXT_SIZES"), Sizes.Num() > 7 ? EUiFindingSeverity::Problem : EUiFindingSeverity::Note, INDEX_NONE,
+						FString::Printf(TEXT("%d different text sizes are on screen. Three or four are enough to show what matters."), Sizes.Num()), Sizes.Num(), 5.0f);
+				}
+				if (Report.VisibleWordCount < 40 || Strongest == INDEX_NONE) return;
+				const float BoldRatio = static_cast<float>(BoldWords) / Report.VisibleWordCount;
+				if (BoldRatio > 0.6f)
+				{
+					Add(TEXT("UI_MOST_TEXT_IS_BOLD"), EUiFindingSeverity::Note, INDEX_NONE,
+						FString::Printf(TEXT("%.0f%% of the words are bold, so bold no longer marks what matters."), BoldRatio * 100.0f), BoldRatio, 0.6f);
+				}
+				const float Ratio = StrongestValue / FMath::Max(1.0f, Median(Emphasis));
+				if (Ratio < 1.3f)
+				{
+					Add(TEXT("UI_NOTHING_STANDS_OUT"), EUiFindingSeverity::Problem, Strongest,
+						FString::Printf(TEXT("The strongest text, \"%s\", is only %.1f times as prominent as ordinary text, so nothing leads the eye."), *Shorten(E[Strongest].Text), Ratio), Ratio, 1.3f);
+				}
+			}
+
+			void CheckAlignment()
+			{
+				// Children stacked in one panel whose left edges almost agree.
+				int32 Misses = 0;
+				int32 Example = INDEX_NONE;
+				float ExamplePx = 0.0f;
+				for (int32 p = 0; p < E.Num(); ++p)
+				{
+					TArray<int32> Stack;
+					for (const int32 Child : Children[p])
+					{
+						if (bVisible[Child] && (E[Child].Kind != EUiElementKind::Image)) Stack.Add(Child);
+					}
+					for (int32 s = 1; s < Stack.Num(); ++s)
+					{
+						const FBox2f& A = E[Stack[s - 1]].Rect;
+						const FBox2f& B = E[Stack[s]].Rect;
+						if (B.Min.Y < A.Max.Y - 1.0f) continue;
+						const float Left = FMath::Abs(B.Min.X - A.Min.X);
+						const float Right = FMath::Abs(B.Max.X - A.Max.X);
+						const float Middle = FMath::Abs(B.GetCenter().X - A.GetCenter().X);
+						// Centred and right-aligned stacks don't share a left edge on purpose.
+						if (Left < 1.5f * Scale || Left > 7.0f * Scale || Right < 1.5f * Scale || Middle < 1.0f * Scale) continue;
+						if (Misses++ == 0)
+						{
+							Example = Stack[s];
+							ExamplePx = Left;
+						}
+					}
+				}
+				if (Misses < 2) return;
+				Add(TEXT("UI_ALMOST_ALIGNED"), EUiFindingSeverity::Note, Example,
+					FString::Printf(TEXT("%d stacked widgets almost line up with the one above but miss by a few pixels, such as %s by %.0f px."), Misses, *E[Example].Name, ExamplePx),
+					Misses, 1.0f);
+			}
+
+			void CheckFocusOrder()
+			{
+				TArray<int32> Stops;
+				int32 Controls = 0;
+				for (int32 i = 0; i < E.Num(); ++i)
+				{
+					if (!bVisible[i] || !IsControl(E[i])) continue;
+					++Controls;
+					if (E[i].bFocusable) Stops.Add(i);
+				}
+				if (Controls >= 3 && Stops.IsEmpty())
+				{
+					Add(TEXT("UI_NO_KEYBOARD_FOCUS"), EUiFindingSeverity::Note, INDEX_NONE,
+						FString::Printf(TEXT("None of the %d buttons can take keyboard or controller focus. Fine for a mouse-only game."), Controls), Controls, 0.0f);
+				}
+				if (Stops.Num() < 6) return;
+				int32 Jumps = 0;
+				int32 Example = INDEX_NONE;
+				for (int32 s = 1; s < Stops.Num(); ++s)
+				{
+					const FBox2f& A = Seen[Stops[s - 1]];
+					const FBox2f& B = Seen[Stops[s]];
+					// Going back up is fine when it starts a new column to the right.
+					if (B.Max.Y <= A.Min.Y && B.Min.X < A.Max.X)
+					{
+						if (Jumps++ == 0) Example = Stops[s];
+					}
+				}
+				const float Ratio = static_cast<float>(Jumps) / (Stops.Num() - 1);
+				if (Jumps < 2 || Ratio < 0.15f) return;
+				Add(TEXT("UI_FOCUS_ORDER_JUMPS"), EUiFindingSeverity::Problem, Example,
+					FString::Printf(TEXT("Moving with Tab goes back up the screen %d times in %d steps, first at %s."), Jumps, Stops.Num() - 1, *E[Example].Name), Ratio, 0.15f);
+			}
+
+			void Finish()
+			{
+				Report.Findings.StableSort([](const FUiLayoutFinding& A, const FUiLayoutFinding& B) { return A.Severity > B.Severity; });
+				// The same fault on several lists counts once, or a screen with many panels would fail on one habit.
+				TMap<FString, EUiFindingSeverity> Kinds;
+				for (const FUiLayoutFinding& F : Report.Findings)
+				{
+					if (!Kinds.Contains(F.Code)) Kinds.Add(F.Code, F.Severity);
+				}
+				for (const TPair<FString, EUiFindingSeverity>& Kind : Kinds)
+				{
+					if (Kind.Value == EUiFindingSeverity::Serious) ++Report.SeriousCount;
+					else if (Kind.Value == EUiFindingSeverity::Problem) ++Report.ProblemCount;
+					else ++Report.NoteCount;
+				}
+				Report.bPoorlyOrganized = Report.SeriousCount >= 2 || Report.SeriousCount + Report.ProblemCount >= 4;
+
+				Report.SummaryLog = FString::Printf(TEXT("[AgentDataOptics — UiLayout] %s | %d serious, %d problems, %d notes | %d words, %d buttons, %d lists on screen"),
+					Report.bPoorlyOrganized ? TEXT("POORLY ORGANIZED") : TEXT("OK"),
+					Report.SeriousCount, Report.ProblemCount, Report.NoteCount, Report.VisibleWordCount, Report.VisibleControlCount, Report.Lists.Num());
+				for (int32 i = 0; i < Report.Findings.Num(); ++i)
+				{
+					Report.SummaryLog += FString::Printf(TEXT("\n  %d. %s [%s] %s"), i + 1, *Report.Findings[i].Code, *Report.Findings[i].WidgetName, *Report.Findings[i].Message);
+				}
+			}
+		};
+	}
+
+	FUiLayoutReport RunUiLayoutOptics(const TArray<FUiLayoutElement>& Elements, int32 Width, int32 Height, float MinTextPxAt1080p)
+	{
+		if (Width <= 0 || Height <= 0) return FUiLayoutReport();
+		return UiLayoutInternal::FAnalyzer(Elements, Width, Height, MinTextPxAt1080p).Run();
+	}
+
+	TArray<FUmgHudRegion> FindContrastRegions(const TArray<FUiLayoutElement>& Elements, int32 Width, int32 Height)
+	{
+		if (Width <= 0 || Height <= 0) return {};
+		return UiLayoutInternal::FAnalyzer(Elements, Width, Height, 0.0f).ContrastRegions();
+	}
+
+	void DrawUiLayoutFindings(TArray<FColor>& Pixels, int32 Width, int32 Height, const FUiLayoutReport& Report)
+	{
+		if (Width <= 0 || Height <= 0 || static_cast<int64>(Pixels.Num()) != static_cast<int64>(Width) * Height) return;
+		const int32 TextScale = FMath::Clamp(FMath::Min(Width / 960, Height / 540), 1, 4);
+		TMap<FIntPoint, int32> UsedCorners; // findings on the same widget put their numbers side by side
+		for (int32 i = 0; i < Report.Findings.Num(); ++i)
+		{
+			const FUiLayoutFinding& F = Report.Findings[i];
+			if (!F.Rect.bIsValid) continue;
+			const FColor Color = F.Severity == EUiFindingSeverity::Serious ? FColor(255, 70, 70, 255)
+				: F.Severity == EUiFindingSeverity::Problem ? FColor(255, 170, 40, 255) : FColor(90, 190, 255, 255);
+			const int32 X = FMath::Clamp(FMath::FloorToInt(F.Rect.Min.X), 0, Width - 1);
+			const int32 Y = FMath::Clamp(FMath::FloorToInt(F.Rect.Min.Y), 0, Height - 1);
+			DrawRectOutline(Pixels, Width, Height, X, Y,
+				FMath::Clamp(FMath::CeilToInt(F.Rect.Max.X), X, Width - 1), FMath::Clamp(FMath::CeilToInt(F.Rect.Max.Y), Y, Height - 1), Color, 2);
+
+			int32& Used = UsedCorners.FindOrAdd(FIntPoint(X, Y));
+			const FString Number = FString::FromInt(i + 1);
+			const int32 TagH = 11 * TextScale;
+			const int32 TagW = (6 * Number.Len() + 4) * TextScale;
+			const int32 TagX = X + Used;
+			const int32 TagY = Y >= TagH ? Y - TagH : Y;
+			Used += TagW + TextScale;
+			for (int32 py = TagY; py < FMath::Min(Height, TagY + TagH); ++py)
+			{
+				for (int32 px = TagX; px < FMath::Min(Width, TagX + TagW); ++px) Pixels[py * Width + px] = FColor(10, 12, 16, 255);
+			}
+			DrawBitmapText(Pixels, Width, Height, Number, TagX + 2 * TextScale, TagY + 2 * TextScale, Color, TextScale);
+		}
+	}
+}
+
+#endif // ADO_WITH_UMG_HUD

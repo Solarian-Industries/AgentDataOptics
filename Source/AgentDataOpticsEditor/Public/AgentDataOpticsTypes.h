@@ -1836,6 +1836,169 @@ struct AGENTDATAOPTICSEDITOR_API FADOModularSeamFixReport
 	FString SummaryLog;
 };
 
+/** One thing that makes a UI hard to use, with the widget at fault. */
+USTRUCT(BlueprintType)
+struct AGENTDATAOPTICSEDITOR_API FADOUiFinding
+{
+	GENERATED_BODY()
+
+	/** What is wrong, such as UI_LIST_NEEDS_GROUPS. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	FString Code;
+
+	/** Serious, Problem or Note. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	FString Severity;
+
+	/** The widget at fault: its variable on the owning UUserWidget where it has one, else its object name. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	FString WidgetName;
+
+	/** What is wrong in plain words, with the text it concerns. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	FString Message;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	float Measured = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	float Limit = 0.0f;
+
+	/** Top-left corner in the captured picture. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	FVector2D PositionPx = FVector2D::ZeroVector;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	FVector2D SizePx = FVector2D::ZeroVector;
+};
+
+/** One list, menu or grid of similar rows on screen. */
+USTRUCT(BlueprintType)
+struct AGENTDATAOPTICSEDITOR_API FADOUiListReport
+{
+	GENERATED_BODY()
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	FString WidgetName;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	FString FirstRowLabel;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	int32 RowCount = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	int32 FullyVisibleRowCount = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	int32 LongestRunWithoutHeading = 0;
+
+	/** 1 when the whole list shows, 3 when it takes three views to see it all. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	float ContentToViewRatio = 1.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	float MedianDetailWordsPerRow = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	float MedianLinesPerRow = 1.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	float DetailColumnSpreadPx = 0.0f;
+
+	/** Rough lower bound for a newcomer reading down the list (0.1 s a line, 1 s a scroll). Use it to compare versions, not as a stopwatch. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	float AverageFindSeconds = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	float WorstFindSeconds = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	bool bHasFilter = false;
+};
+
+/** How well a UI is organized: causes of a hard-to-use screen that can be measured. It can't tell whether the grouping makes sense or whether it looks good. */
+USTRUCT(BlueprintType)
+struct AGENTDATAOPTICSEDITOR_API FADOUiOrganizationReport
+{
+	GENERATED_BODY()
+
+	/** False when it was switched off or there was no visible text or control to judge. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	bool bMeasured = false;
+
+	/** Two serious findings, or four kinds of problem at once. Fewer are listed in Findings without failing the screen. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	bool bPoorlyOrganized = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	int32 SeriousCount = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	int32 ProblemCount = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	int32 NoteCount = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	int32 VisibleWordCount = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	int32 VisibleControlCount = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	int32 DistinctTextSizeCount = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	float SmallestTextPxAt1080p = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	float SmallTextWordRatio = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	TArray<FADOUiListReport> Lists;
+
+	/** Worst first. The number drawn on FindingsPngPath is the place in this list, from 1. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	TArray<FADOUiFinding> Findings;
+
+	/** The captured picture with each finding outlined and numbered. Saved beside the diagnostic strip. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	FString FindingsPngPath;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	FString SummaryLog;
+};
+
+/** One spot where text or a shape is hard to tell from what is behind it. */
+USTRUCT(BlueprintType)
+struct AGENTDATAOPTICSEDITOR_API FADOUmgHudContrastSpot
+{
+	GENERATED_BODY()
+
+	/** Empty when the lens was given a picture, which has no widgets. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	FString WidgetName;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	bool bIsText = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	float Contrast = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	FVector2D PositionPx = FVector2D::ZeroVector;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	FVector2D SizePx = FVector2D::ZeroVector;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	FColor Lighter = FColor::White;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	FColor Darker = FColor::Black;
+};
+
 USTRUCT(BlueprintType)
 struct AGENTDATAOPTICSEDITOR_API FADOUmgHudOpticsReport
 {
@@ -1860,10 +2023,18 @@ struct AGENTDATAOPTICSEDITOR_API FADOUmgHudOpticsReport
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
 	bool bDetectedLowInternalTextContrast = false;
 
+	/** True when icons or buttons without a label are hard to see. Live widgets only; in a picture these count as text. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	bool bDetectedLowShapeContrast = false;
+
+	/** True when the widget is in a running game whose window isn't Width x Height. The safe zone isn't judged then, because a HUD that lays itself out from the window size would be in the wrong place. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	bool bGameWindowSizeDiffers = false;
+
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
 	bool bDetectedHoverLayoutJitter = false;
 
-	/** Failure codes: HUD_NULL_WIDGET, HUD_PNG_LOAD_FAILED, HUD_HOVER_PNG_LOAD_FAILED, HUD_HOVER_DIMENSION_MISMATCH, HUD_INVALID_BUFFER, HUD_REQUIRES_HARDWARE_RHI, HUD_REQUIRES_SLATE_APPLICATION, HUD_RENDER_TARGET_FAILED, HUD_READBACK_FAILED, HUD_EMPTY_TRANSPARENT_CANVAS, ULTRAWIDE_OUTER_WING_SAFEZONE_LEAK, HUD_HOVER_LAYOUT_JITTER, HUD_LOW_INTERNAL_TEXT_CONTRAST, HUD_LOW_WCAG_CONTRAST. */
+	/** Failure codes: HUD_NULL_WIDGET, HUD_PNG_LOAD_FAILED, HUD_HOVER_PNG_LOAD_FAILED, HUD_HOVER_DIMENSION_MISMATCH, HUD_INVALID_BUFFER, HUD_REQUIRES_HARDWARE_RHI, HUD_REQUIRES_SLATE_APPLICATION, HUD_RENDER_TARGET_FAILED, HUD_READBACK_FAILED, HUD_EMPTY_TRANSPARENT_CANVAS, ULTRAWIDE_OUTER_WING_SAFEZONE_LEAK, HUD_HOVER_LAYOUT_JITTER, HUD_LOW_INTERNAL_TEXT_CONTRAST, HUD_LOW_SHAPE_CONTRAST, HUD_LOW_WCAG_CONTRAST, HUD_POORLY_ORGANIZED. */
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
 	FString FailureCode;
 
@@ -1900,10 +2071,21 @@ struct AGENTDATAOPTICSEDITOR_API FADOUmgHudOpticsReport
 	float InternalTextWcagContrastP10 = 0.0f;
 
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	float ShapeWcagContrastP10 = 0.0f;
+
+	/** The worst low-contrast spots, at most 8, outlined in pink on the diagnostic strip. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	TArray<FADOUmgHudContrastSpot> LowContrastSpots;
+
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
 	float HoverPixelDiffRatio = 0.0f;
 
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
 	float HoverCentroidShiftPx = 0.0f;
+
+	/** Filled by RunUmgWidgetDataOptics only, since a picture has no widgets to name. */
+	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
+	FADOUiOrganizationReport Organization;
 
 	UPROPERTY(BlueprintReadOnly, Category = "AgentDataOptics")
 	FString DiagnosticStripPngPath;

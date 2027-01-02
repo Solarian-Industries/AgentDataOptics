@@ -81,6 +81,8 @@ SLICE_FILES: Dict[str, List[str]] = {
         "ADO_LumenLookdev.cpp",
     ],
     "umg_hud": [
+        "ADO_UiLayout.h",
+        "ADO_UiLayout.cpp",
         "ADO_UmgHud.h",
         "ADO_UmgHud.cpp",
     ],
