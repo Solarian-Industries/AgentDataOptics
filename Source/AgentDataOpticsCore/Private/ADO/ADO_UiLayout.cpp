@@ -349,15 +349,15 @@ namespace ADO_NS
 					List.Rect = Seen[i];
 					List.WidgetName = E[i].Name;
 					// A line of its own. In a grid, a cell in another style beside ordinary ones is just another value.
-					TArray<float> ItemTops;
+					TArray<FBox2f> ItemRects;
 					for (const FRow& Row : Rows)
 					{
-						if (Row.Signature == Main.Key) ItemTops.Add(E[Row.Root].Rect.Min.Y);
+						if (Row.Signature == Main.Key) ItemRects.Add(E[Row.Root].Rect);
 					}
 					auto StandsAlone = [&](const FRow& Row)
 					{
-						const float Top = E[Row.Root].Rect.Min.Y;
-						return !ItemTops.ContainsByPredicate([&](float Other) { return FMath::Abs(Other - Top) <= 2.0f * Scale; });
+						const float Middle = E[Row.Root].Rect.GetCenter().Y;
+						return !ItemRects.ContainsByPredicate([Middle](const FBox2f& Item) { return Middle > Item.Min.Y && Middle < Item.Max.Y; });
 					};
 					TArray<FRow> Items;
 					int32 Run = 0, Section = 0;
