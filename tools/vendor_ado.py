@@ -115,6 +115,10 @@ SLICE_FILES: Dict[str, List[str]] = {
         "ADO_PoseIntegrity.h",
         "ADO_PoseIntegrity.cpp",
     ],
+    "scene_labels": [
+        "ADO_SceneLabels.h",
+        "ADO_SceneLabels.cpp",
+    ],
     "perf_optics": [
         "ADO_PerfOptics.h",
         "ADO_PerfOptics.cpp",

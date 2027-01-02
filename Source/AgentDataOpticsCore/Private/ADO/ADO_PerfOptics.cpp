@@ -1855,13 +1855,7 @@ namespace ADO_NS
 					CapComp->CaptureScene();
 				}
 				FlushRenderingCommands();
-				const double DeadlineSec = FPlatformTime::Seconds() + 30.0;
-				while (GShaderCompilingManager->IsCompiling() && FPlatformTime::Seconds() < DeadlineSec)
-				{
-					GShaderCompilingManager->ProcessAsyncResults(/*bLimitExecutionTime=*/false, /*bBlockOnGlobalShaderCompletion=*/false);
-					FPlatformProcess::Sleep(0.02f);
-				}
-				bOutShadersStillCompiling = GShaderCompilingManager->IsCompiling();
+				bOutShadersStillCompiling = !WaitForShaders(30.0f);
 			}
 #endif
 

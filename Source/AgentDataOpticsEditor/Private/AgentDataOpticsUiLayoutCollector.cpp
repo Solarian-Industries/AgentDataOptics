@@ -22,7 +22,12 @@
 #include "Components/ScrollBox.h"
 #include "Components/Slider.h"
 #include "Components/SpinBox.h"
+#include "Components/TextRenderComponent.h"
 #include "Components/TextWidgetTypes.h"
+#include "Components/WidgetComponent.h"
+#include "Engine/GameViewportClient.h"
+#include "Engine/World.h"
+#include "EngineUtils.h"
 #include "Fonts/SlateFontInfo.h"
 #include "Input/HittestGrid.h"
 #include "Layout/ArrangedChildren.h"
@@ -30,6 +35,7 @@
 #include "Rendering/DrawElements.h"
 #include "Types/ReflectionMetadata.h"
 #include "UObject/UnrealType.h"
+#include "Widgets/SViewport.h"
 #include "Widgets/SVirtualWindow.h"
 #include "Widgets/Text/SRichTextBlock.h"
 #include "Widgets/Text/STextBlock.h"
@@ -149,14 +155,21 @@ namespace ADOUiLayout
 					El.Kind = EUiElementKind::TextInput;
 					El.bFocusable = true;
 				}
-				else if (Widget.IsA<UScrollBox>())
+				else if (const UScrollBox* ScrollBox = Cast<UScrollBox>(&Widget))
 				{
 					El.Kind = EUiElementKind::Scroll;
+					El.ScrollOffset = ScrollBox->GetScrollOffset();
+					El.ScrollEnd = ScrollBox->GetScrollOffsetOfEnd();
 				}
 				else if (Widget.IsA<UListViewBase>())
 				{
 					El.Kind = EUiElementKind::Scroll;
-					if (const UListView* List = Cast<UListView>(&Widget)) El.TotalItemCount = List->GetNumItems();
+					El.ScrollOffset = CastChecked<UListViewBase>(&Widget)->GetScrollOffset();
+					if (const UListView* List = Cast<UListView>(&Widget))
+					{
+						El.TotalItemCount = List->GetNumItems();
+						El.ScrollEnd = El.TotalItemCount;
+					}
 				}
 				else if (const UImage* Image = Cast<UImage>(&Widget))
 				{
@@ -245,6 +258,72 @@ namespace ADOUiLayout
 		if (OldParent.IsValid()) Root->AssignParentWidget(OldParent);
 		return MoveTemp(Collector.Elements);
 	}
+
+	TArray<FUiLayoutElement> CollectInPlace(const SWidget& Root, int32 Width, int32 Height, float Scale)
+	{
+		const FVector2D PixelSize(Width, Height);
+		FCollector Collector;
+		Collector.Walk(Root, FGeometry::MakeRoot(PixelSize / Scale, FSlateLayoutTransform(Scale)), INDEX_NONE, FBox2f(FVector2f::ZeroVector, FVector2f(PixelSize)), nullptr);
+		return MoveTemp(Collector.Elements);
+	}
+
+	TArray<ADO_NS::FHudPanel> FindGameHudPanels(UWorld& World, FIntPoint ViewSize)
+	{
+		UGameViewportClient* Client = World.GetGameViewport();
+		const TSharedPtr<SViewport> Viewport = Client ? Client->GetGameViewportWidget() : nullptr;
+		if (!Viewport.IsValid()) return {};
+		// Lay it out at the size it has in its window, which a fixed render size can differ from.
+		const FGeometry& Shown = Viewport->GetCachedGeometry();
+		const FVector2f ShownSize = FVector2f(Shown.GetAbsoluteSize());
+		const FIntPoint Size(FMath::RoundToInt(ShownSize.X), FMath::RoundToInt(ShownSize.Y));
+		if (Size.GetMin() <= 0 || Shown.Scale <= 0.0f) return {};
+		TArray<ADO_NS::FHudPanel> Panels = ADO_NS::FindHudPanels(CollectInPlace(*Viewport, Size.X, Size.Y, Shown.Scale), Size.X, Size.Y);
+		const FVector2f ToView = FVector2f(ViewSize) / FVector2f(Size);
+		for (ADO_NS::FHudPanel& P : Panels) P.Rect = FBox2f(P.Rect.Min * ToView, P.Rect.Max * ToView);
+		return Panels;
+	}
+
+#if ADO_WITH_SCENE_LABELS
+	TArray<ADO_NS::FSceneLabelInput> GatherSceneLabels(UWorld& World)
+	{
+		TArray<ADO_NS::FSceneLabelInput> Out;
+		for (TActorIterator<AActor> It(&World); It; ++It)
+		{
+			if (It->IsHidden() || It->IsEditorOnly()) continue;
+			It->ForEachComponent<UPrimitiveComponent>(/*bIncludeFromChildActors=*/false, [&](UPrimitiveComponent* Comp)
+			{
+				if (!Comp->IsRegistered() || !Comp->IsVisible() || Comp->bHiddenInGame || Comp->IsEditorOnly()) return;
+				ADO_NS::FSceneLabelInput Label;
+				if (const UTextRenderComponent* Text = Cast<UTextRenderComponent>(Comp))
+				{
+					Label.Text = Text->Text.ToString().TrimStartAndEnd();
+					Label.TextHeightCm = Text->WorldSize * Text->YScale * static_cast<float>(Text->GetComponentScale().Z);
+				}
+				else if (const UWidgetComponent* Widget = Cast<UWidgetComponent>(Comp); Widget && Widget->GetWidgetSpace() == EWidgetSpace::World)
+				{
+					const UUserWidget* User = Widget->GetUserWidgetObject();
+					const TSharedPtr<SWidget> Slate = User ? User->GetCachedWidget() : Widget->GetSlateWidget();
+					const FVector2D Size = Widget->GetCurrentDrawSize();
+					if (!Slate.IsValid() || Size.GetMin() < 1.0) return;
+					float SmallestPx = 0.0f;
+					for (const FUiLayoutElement& El : CollectInPlace(*Slate, FMath::RoundToInt(Size.X), FMath::RoundToInt(Size.Y), 1.0f))
+					{
+						const FString Words = El.Text.TrimStartAndEnd();
+						if (El.Kind != EUiElementKind::Text || Words.IsEmpty() || El.TextPx <= 0.0f) continue;
+						SmallestPx = SmallestPx > 0.0f ? FMath::Min(SmallestPx, El.TextPx) : El.TextPx;
+						Label.Text += (Label.Text.IsEmpty() ? TEXT("") : TEXT(" ")) + Words;
+					}
+					Label.TextHeightCm = SmallestPx * static_cast<float>(Widget->GetComponentScale().Z); // one drawn pixel is 1 cm
+				}
+				if (Label.Text.IsEmpty() || Label.TextHeightCm <= 0.0f) return;
+				Label.Component = Comp;
+				Label.ActorLabel = It->GetActorLabel();
+				Out.Add(MoveTemp(Label));
+			});
+		}
+		return Out;
+	}
+#endif // ADO_WITH_SCENE_LABELS
 
 	FADOUiOrganizationReport ToReflected(const ADO_NS::FUiLayoutReport& In)
 	{

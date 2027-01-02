@@ -5,6 +5,13 @@
 #if ADO_WITH_UMG_HUD
 
 #include "ADO/ADO_PngStrip.h"
+#include "Dom/JsonObject.h"
+#include "Dom/JsonValue.h"
+#include "Misc/FileHelper.h"
+#include "Misc/Paths.h"
+#include "Serialization/JsonReader.h"
+#include "Serialization/JsonSerializer.h"
+#include "Serialization/JsonWriter.h"
 
 namespace ADO_NS
 {
@@ -109,6 +116,17 @@ namespace ADO_NS
 				CheckFocusOrder();
 				Finish();
 				return Report;
+			}
+
+			TArray<FHudPanel> HudPanels()
+			{
+				Prepare();
+				TArray<FHudPanel> Out;
+				for (int32 i = 0; i < E.Num(); ++i)
+				{
+					if (bVisible[i] && E[i].bHasBacking) Out.Add({ E[i].Name, Seen[i] });
+				}
+				return Out;
 			}
 
 			TArray<FUmgHudRegion> ContrastRegions()
@@ -245,6 +263,10 @@ namespace ADO_NS
 						Report.VisibleWordCount += Words(E[i].Text).Num();
 					}
 					if (IsControl(E[i])) ++Report.VisibleControlCount;
+					if (E[i].Kind != EUiElementKind::Panel && !(E[i].Kind == EUiElementKind::Text && E[i].Text.TrimStartAndEnd().IsEmpty()))
+					{
+						Report.Widgets.Add({ E[i].Name, E[i].Kind, E[i].Text, Seen[i], E[i].ScrollOffset, E[i].ScrollEnd });
+					}
 				}
 			}
 
@@ -808,6 +830,271 @@ namespace ADO_NS
 	{
 		if (Width <= 0 || Height <= 0) return FUiLayoutReport();
 		return UiLayoutInternal::FAnalyzer(Elements, Width, Height, MinTextPxAt1080p).Run();
+	}
+
+	TArray<FHudPanel> FindHudPanels(const TArray<FUiLayoutElement>& Elements, int32 Width, int32 Height)
+	{
+		if (Width <= 0 || Height <= 0) return {};
+		return UiLayoutInternal::FAnalyzer(Elements, Width, Height, 0.0f).HudPanels();
+	}
+
+	float HudCoverShare(const TArray<FHudPanel>& Panels, const FBox2f& Rect, TArray<FString>* OutPanels)
+	{
+		if (OutPanels) OutPanels->Reset();
+		if (!Rect.bIsValid || Panels.IsEmpty()) return 0.0f;
+		// Panels overlap each other, so count points rather than adding areas.
+		constexpr int32 Grid = 48;
+		TArray<int32> Hits;
+		Hits.Init(0, Panels.Num());
+		int32 Covered = 0;
+		for (int32 i = 0; i < Grid * Grid; ++i)
+		{
+			const FVector2f P = Rect.Min + Rect.GetSize() * FVector2f((i % Grid + 0.5f) / Grid, (i / Grid + 0.5f) / Grid);
+			bool bCovered = false;
+			for (int32 p = 0; p < Panels.Num(); ++p)
+			{
+				const FBox2f& B = Panels[p].Rect;
+				if (P.X < B.Min.X || P.X > B.Max.X || P.Y < B.Min.Y || P.Y > B.Max.Y) continue;
+				++Hits[p];
+				bCovered = true;
+			}
+			Covered += bCovered ? 1 : 0;
+		}
+		if (OutPanels)
+		{
+			TArray<int32> Order;
+			for (int32 p = 0; p < Panels.Num(); ++p)
+			{
+				if (Hits[p] > 0) Order.Add(p);
+			}
+			Order.StableSort([&Hits](int32 A, int32 B) { return Hits[A] > Hits[B]; });
+			for (const int32 p : Order) OutPanels->AddUnique(Panels[p].Name);
+		}
+		return static_cast<float>(Covered) / (Grid * Grid);
+	}
+
+	namespace UiLayoutInternal
+	{
+		/** "TextBlock_203" is numbered by the engine and differs from run to run, so it can't be matched by name. */
+		bool IsAutoName(const FString& Name)
+		{
+			int32 Underscore = INDEX_NONE;
+			return Name.FindLastChar(TEXT('_'), Underscore) && Underscore + 1 < Name.Len() && Name.Mid(Underscore + 1).IsNumeric();
+		}
+
+		FString DescribeWidget(const FUiVisibleWidget& W)
+		{
+			if (W.Text.IsEmpty()) return W.Name;
+			return IsAutoName(W.Name) ? FString::Printf(TEXT("\"%s\""), *Shorten(W.Text)) : FString::Printf(TEXT("%s \"%s\""), *W.Name, *Shorten(W.Text));
+		}
+
+		/** Widgets by a name that stays the same between reports, numbered when several share it. */
+		TMap<FString, const FUiVisibleWidget*> IndexWidgets(const TArray<FUiVisibleWidget>& Widgets)
+		{
+			TMap<FString, const FUiVisibleWidget*> Out;
+			TMap<FString, int32> Used;
+			for (const FUiVisibleWidget& W : Widgets)
+			{
+				FString Key = W.Name;
+				if (IsAutoName(W.Name) && W.Kind != EUiElementKind::Scroll)
+				{
+					if (W.Text.IsEmpty()) continue; // an unnamed picture or button; its label is listed by itself
+					Key = TEXT("text:") + W.Text;
+				}
+				Out.Add(FString::Printf(TEXT("%s#%d"), *Key, Used.FindOrAdd(Key)++), &W);
+			}
+			return Out;
+		}
+
+		bool ReadReport(const FString& JsonOrPath, FUiLayoutReport& Out)
+		{
+			FString Json = JsonOrPath.TrimStartAndEnd();
+			if (!Json.StartsWith(TEXT("{")) && (Json.IsEmpty() || !FFileHelper::LoadFileToString(Json, *JsonOrPath.TrimStartAndEnd()))) return false;
+			TSharedPtr<FJsonObject> Root;
+			if (!FJsonSerializer::Deserialize(TJsonReaderFactory<>::Create(Json), Root) || !Root.IsValid()) return false;
+			const TArray<TSharedPtr<FJsonValue>>* Widgets = nullptr;
+			if (!Root->TryGetArrayField(TEXT("widgets"), Widgets)) return false;
+			double Number = 0.0;
+			auto Read = [&Number](const TSharedPtr<FJsonObject>& Obj, const TCHAR* Key) { return Obj->TryGetNumberField(Key, Number) ? static_cast<float>(Number) : 0.0f; };
+			Out.VisibleWordCount = static_cast<int32>(Read(Root, TEXT("words")));
+			for (const TSharedPtr<FJsonValue>& V : *Widgets)
+			{
+				const TSharedPtr<FJsonObject>* Obj = nullptr;
+				if (!V.IsValid() || !V->TryGetObject(Obj)) continue;
+				FUiVisibleWidget& W = Out.Widgets.AddDefaulted_GetRef();
+				(*Obj)->TryGetStringField(TEXT("name"), W.Name);
+				(*Obj)->TryGetStringField(TEXT("text"), W.Text);
+				W.Kind = static_cast<EUiElementKind>(FMath::Clamp(static_cast<int32>(Read(*Obj, TEXT("kind"))), 0, static_cast<int32>(EUiElementKind::Scroll)));
+				const FVector2f Min(Read(*Obj, TEXT("x")), Read(*Obj, TEXT("y")));
+				W.Rect = FBox2f(Min, Min + FVector2f(Read(*Obj, TEXT("w")), Read(*Obj, TEXT("h"))));
+				W.ScrollOffset = Read(*Obj, TEXT("scroll"));
+				W.ScrollEnd = Read(*Obj, TEXT("scroll_end"));
+			}
+			const TArray<TSharedPtr<FJsonValue>>* Items = nullptr;
+			if (Root->TryGetArrayField(TEXT("lists"), Items))
+			{
+				for (const TSharedPtr<FJsonValue>& V : *Items)
+				{
+					const TSharedPtr<FJsonObject>* Obj = nullptr;
+					if (!V.IsValid() || !V->TryGetObject(Obj)) continue;
+					FUiListReport& L = Out.Lists.AddDefaulted_GetRef();
+					(*Obj)->TryGetStringField(TEXT("name"), L.WidgetName);
+					L.RowCount = static_cast<int32>(Read(*Obj, TEXT("rows")));
+					L.AverageFindSeconds = Read(*Obj, TEXT("average_find_seconds"));
+				}
+			}
+			if (Root->TryGetArrayField(TEXT("findings"), Items))
+			{
+				for (const TSharedPtr<FJsonValue>& V : *Items)
+				{
+					const TSharedPtr<FJsonObject>* Obj = nullptr;
+					if (!V.IsValid() || !V->TryGetObject(Obj)) continue;
+					FUiLayoutFinding& F = Out.Findings.AddDefaulted_GetRef();
+					(*Obj)->TryGetStringField(TEXT("code"), F.Code);
+					(*Obj)->TryGetStringField(TEXT("name"), F.WidgetName);
+					(*Obj)->TryGetStringField(TEXT("message"), F.Message);
+				}
+			}
+			return true;
+		}
+
+		TMap<FString, FString> IndexFindings(const TArray<FUiLayoutFinding>& Findings)
+		{
+			TMap<FString, FString> Out;
+			TMap<FString, int32> Used;
+			for (const FUiLayoutFinding& F : Findings)
+			{
+				const FString Key = F.Code + (IsAutoName(F.WidgetName) ? FString() : TEXT(" ") + F.WidgetName);
+				Out.Add(FString::Printf(TEXT("%s#%d"), *Key, Used.FindOrAdd(Key)++), FString::Printf(TEXT("%s: %s"), *F.Code, *F.Message));
+			}
+			return Out;
+		}
+	}
+
+	FString SerializeUiLayoutReport(const FUiLayoutReport& Report)
+	{
+		TArray<TSharedPtr<FJsonValue>> Widgets, Lists, Findings;
+		for (const FUiVisibleWidget& W : Report.Widgets)
+		{
+			const TSharedRef<FJsonObject> Obj = MakeShared<FJsonObject>();
+			Obj->SetStringField(TEXT("name"), W.Name);
+			Obj->SetNumberField(TEXT("kind"), static_cast<int32>(W.Kind));
+			if (!W.Text.IsEmpty()) Obj->SetStringField(TEXT("text"), W.Text);
+			Obj->SetNumberField(TEXT("x"), FMath::RoundToInt(W.Rect.Min.X));
+			Obj->SetNumberField(TEXT("y"), FMath::RoundToInt(W.Rect.Min.Y));
+			Obj->SetNumberField(TEXT("w"), FMath::RoundToInt(W.Rect.GetSize().X));
+			Obj->SetNumberField(TEXT("h"), FMath::RoundToInt(W.Rect.GetSize().Y));
+			if (W.Kind == EUiElementKind::Scroll)
+			{
+				Obj->SetNumberField(TEXT("scroll"), W.ScrollOffset);
+				Obj->SetNumberField(TEXT("scroll_end"), W.ScrollEnd);
+			}
+			Widgets.Add(MakeShared<FJsonValueObject>(Obj));
+		}
+		for (const FUiListReport& L : Report.Lists)
+		{
+			const TSharedRef<FJsonObject> Obj = MakeShared<FJsonObject>();
+			Obj->SetStringField(TEXT("name"), L.WidgetName);
+			Obj->SetNumberField(TEXT("rows"), L.RowCount);
+			Obj->SetNumberField(TEXT("average_find_seconds"), L.AverageFindSeconds);
+			Lists.Add(MakeShared<FJsonValueObject>(Obj));
+		}
+		for (const FUiLayoutFinding& F : Report.Findings)
+		{
+			const TSharedRef<FJsonObject> Obj = MakeShared<FJsonObject>();
+			Obj->SetStringField(TEXT("code"), F.Code);
+			Obj->SetStringField(TEXT("name"), F.WidgetName);
+			Obj->SetStringField(TEXT("message"), F.Message);
+			Findings.Add(MakeShared<FJsonValueObject>(Obj));
+		}
+		const TSharedRef<FJsonObject> Root = MakeShared<FJsonObject>();
+		Root->SetNumberField(TEXT("words"), Report.VisibleWordCount);
+		Root->SetArrayField(TEXT("widgets"), Widgets);
+		Root->SetArrayField(TEXT("lists"), Lists);
+		Root->SetArrayField(TEXT("findings"), Findings);
+		FString Json;
+		FJsonSerializer::Serialize(Root, TJsonWriterFactory<>::Create(&Json));
+		return Json;
+	}
+
+	FUiLayoutDiff CompareUiLayoutReports(const FString& BeforeJsonOrPath, const FString& AfterJsonOrPath)
+	{
+		using namespace UiLayoutInternal;
+		FUiLayoutDiff Diff;
+		FUiLayoutReport Before, After;
+		const bool bBefore = ReadReport(BeforeJsonOrPath, Before);
+		if (!bBefore || !ReadReport(AfterJsonOrPath, After))
+		{
+			Diff.SummaryLog = FString::Printf(TEXT("[AgentDataOptics — UiLayout Diff] The %s report is neither UI report JSON nor a file that holds it."), bBefore ? TEXT("second") : TEXT("first"));
+			return Diff;
+		}
+		Diff.bValid = true;
+		Diff.WordsBefore = Before.VisibleWordCount;
+		Diff.WordsAfter = After.VisibleWordCount;
+
+		const TMap<FString, const FUiVisibleWidget*> Old = IndexWidgets(Before.Widgets);
+		const TMap<FString, const FUiVisibleWidget*> New = IndexWidgets(After.Widgets);
+		for (const TPair<FString, const FUiVisibleWidget*>& Pair : New)
+		{
+			const FUiVisibleWidget& Now = *Pair.Value;
+			const FUiVisibleWidget* const* Found = Old.Find(Pair.Key);
+			if (!Found)
+			{
+				Diff.Appeared.Add(DescribeWidget(Now));
+				continue;
+			}
+			const FUiVisibleWidget& Was = **Found;
+			if (Was.Text != Now.Text) Diff.TextChanged.Add(FString::Printf(TEXT("%s: \"%s\" then \"%s\""), *Now.Name, *Shorten(Was.Text), *Shorten(Now.Text)));
+			if (Now.Kind == EUiElementKind::Scroll && !FMath::IsNearlyEqual(Was.ScrollOffset, Now.ScrollOffset, 0.01f))
+			{
+				Diff.Scrolled.Add({ Now.Name, Was.ScrollOffset, Now.ScrollOffset, Now.ScrollEnd });
+			}
+		}
+		for (const TPair<FString, const FUiVisibleWidget*>& Pair : Old)
+		{
+			if (!New.Contains(Pair.Key)) Diff.Disappeared.Add(DescribeWidget(*Pair.Value));
+		}
+		// Scrolling moves everything in the list, which Scrolled already says.
+		for (auto It = New.CreateConstIterator(); It && Diff.Scrolled.IsEmpty(); ++It)
+		{
+			const FUiVisibleWidget* const* Found = Old.Find(It.Key());
+			if (!Found) continue;
+			const FVector2f By = It.Value()->Rect.Min - (*Found)->Rect.Min;
+			if (By.Size() > 4.0f) Diff.Moved.Add(FString::Printf(TEXT("%s by %.0f, %.0f px"), *DescribeWidget(*It.Value()), By.X, By.Y));
+		}
+
+		TArray<FUiListReport> Left = Before.Lists;
+		for (const bool bByName : { true, false }) // lists with the same name first, then the rest in order
+		{
+			for (FUiListReport& L : After.Lists)
+			{
+				if (L.RowCount < 0) continue;
+				const int32 Match = bByName ? Left.IndexOfByPredicate([&L](const FUiListReport& B) { return B.WidgetName == L.WidgetName; }) : (Left.IsEmpty() ? INDEX_NONE : 0);
+				if (Match == INDEX_NONE) continue;
+				Diff.Lists.Add({ L.WidgetName, Left[Match].RowCount, L.RowCount, Left[Match].AverageFindSeconds, L.AverageFindSeconds });
+				Left.RemoveAt(Match);
+				L.RowCount = -1; // matched
+			}
+		}
+
+		const TMap<FString, FString> OldFindings = IndexFindings(Before.Findings);
+		const TMap<FString, FString> NewFindings = IndexFindings(After.Findings);
+		for (const TPair<FString, FString>& F : NewFindings) (OldFindings.Contains(F.Key) ? Diff.RemainingFindings : Diff.NewFindings).Add(F.Value);
+		for (const TPair<FString, FString>& F : OldFindings)
+		{
+			if (!NewFindings.Contains(F.Key)) Diff.FixedFindings.Add(F.Value);
+		}
+
+		Diff.bChanged = Diff.Appeared.Num() + Diff.Disappeared.Num() + Diff.TextChanged.Num() + Diff.Moved.Num() + Diff.Scrolled.Num() > 0;
+		Diff.SummaryLog = FString::Printf(TEXT("[AgentDataOptics — UiLayout Diff] %s | %d appeared, %d disappeared, %d changed text, %d moved, %d scrolled | words %d then %d | findings: %d fixed, %d new, %d remain"),
+			Diff.bChanged ? TEXT("CHANGED") : TEXT("NOTHING CHANGED"), Diff.Appeared.Num(), Diff.Disappeared.Num(), Diff.TextChanged.Num(), Diff.Moved.Num(), Diff.Scrolled.Num(),
+			Diff.WordsBefore, Diff.WordsAfter, Diff.FixedFindings.Num(), Diff.NewFindings.Num(), Diff.RemainingFindings.Num());
+		for (const FUiScrollChange& S : Diff.Scrolled) Diff.SummaryLog += FString::Printf(TEXT("\n  %s scrolled from %.0f to %.0f of %.0f"), *S.WidgetName, S.Before, S.After, S.End);
+		for (const FUiListChange& L : Diff.Lists)
+		{
+			Diff.SummaryLog += FString::Printf(TEXT("\n  %s: %d then %d rows, average find time %.1f then %.1f s"), *L.WidgetName, L.RowsBefore, L.RowsAfter, L.AverageFindSecondsBefore, L.AverageFindSecondsAfter);
+		}
+		return Diff;
 	}
 
 	TArray<FUmgHudRegion> FindContrastRegions(const TArray<FUiLayoutElement>& Elements, int32 Width, int32 Height)

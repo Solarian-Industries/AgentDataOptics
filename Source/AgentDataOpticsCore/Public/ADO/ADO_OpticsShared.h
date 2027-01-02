@@ -335,6 +335,9 @@ namespace ADO_NS
 		bool bShouldSync = false;
 	};
 
+	/** Waits for shaders already asked for. Draw once first, since drawing is what asks. @return false when time ran out. */
+	ADO_API bool WaitForShaders(float MaxSeconds);
+
 	/** What happened while a lens stepped a real Play world. All zero when it did not. */
 	struct FPlayStepStats
 	{
@@ -371,6 +374,9 @@ namespace ADO_NS
 
 		/** @return false, leaving everything untouched, when World cannot be stepped. */
 		bool Begin(UWorld* World, USkinnedMeshComponent* Body, USkinnedMeshComponent* Garment);
+
+		/** Steps the game as it is, leaving the player's view alone. For lenses that judge what the player sees. */
+		bool Begin(UWorld* World);
 
 		/** The component and clip checked against game code taking the animation over. Both may be null (live pose). */
 		void SetExpectedMotion(USkeletalMeshComponent* AnimDriver, const UAnimSequenceBase* Clip);

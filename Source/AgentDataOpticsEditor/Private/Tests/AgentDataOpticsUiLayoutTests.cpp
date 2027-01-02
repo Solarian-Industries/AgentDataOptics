@@ -7,6 +7,7 @@
 
 #include "ADO/ADO_UmgHud.h"
 #include "AgentDataOpticsSubsystem.h"
+#include "AgentDataOpticsUiLayoutCollector.h"
 
 #include "Blueprint/UserWidget.h"
 #include "Brushes/SlateColorBrush.h"
@@ -25,6 +26,7 @@
 #include "Engine/UserInterfaceSettings.h"
 #include "Framework/Application/SlateApplication.h"
 #include "Misc/App.h"
+#include "Misc/Paths.h"
 #include "RHI.h"
 #include "UObject/StrongObjectPtr.h"
 
@@ -244,6 +246,60 @@ bool FADOUiOrganizationTest::RunTest(const FString& Parameters)
 		S.Place(S.Text(TEXT("Tiny"), 8.0f), 10.0f, 10.0f);
 		TestFalse(TEXT("bCheckOrganization=false leaves it out"),
 			Sub->RunUmgWidgetDataOptics(S.Root.Get(), 1920, 1080, 0.005f, 3.0f, TEXT(""), false).Organization.bMeasured);
+	}
+
+	// 7. Before and after a click: the details window opens, a count changes, and the list is the same.
+	{
+		FTestScreen S;
+		UTextBlock* Gold = S.Make<UTextBlock>(TEXT("GoldText"));
+		Gold->SetText(FText::FromString(TEXT("12")));
+		S.Place(Gold, 40.0f, 40.0f);
+		S.Place(S.Button(TEXT("Open details"), 20.0f), 40.0f, 100.0f);
+		UTextBlock* Hint = S.Text(TEXT("Pick something"), 20.0f);
+		S.Place(Hint, 40.0f, 200.0f);
+		auto Save = [&](const TCHAR* Name)
+		{
+			return Sub->RunUmgWidgetDataOptics(S.Root.Get(), 1920, 1080, 0.005f, 3.0f, FPaths::AutomationTransientDir() / Name).Organization.JsonPath;
+		};
+		const FString Before = Save(TEXT("ado_ui_before.png"));
+		const FADOUiCompareReport Same = Sub->CompareUmgWidgetDataOptics(Before, Save(TEXT("ado_ui_same.png")));
+		TestTrue(FString::Printf(TEXT("The same screen has no changes: %s"), *Same.SummaryLog), Same.bValid && !Same.bChanged);
+
+		Gold->SetText(FText::FromString(TEXT("15")));
+		Hint->SetVisibility(ESlateVisibility::Collapsed);
+		S.Place(S.Text(TEXT("Drill rig details"), 24.0f), 800.0f, 300.0f);
+		const FADOUiCompareReport Diff = Sub->CompareUmgWidgetDataOptics(Before, Save(TEXT("ado_ui_after.png")));
+		TestTrue(TEXT("The click changed something"), Diff.bValid && Diff.bChanged);
+		TestTrue(FString::Printf(TEXT("Only the details appeared: %s"), *FString::Join(Diff.Appeared, TEXT("; "))), Diff.Appeared.Num() == 1 && Diff.Appeared[0].Contains(TEXT("Drill rig details")));
+		TestTrue(FString::Printf(TEXT("Only the hint disappeared: %s"), *FString::Join(Diff.Disappeared, TEXT("; "))), Diff.Disappeared.Num() == 1 && Diff.Disappeared[0].Contains(TEXT("Pick something")));
+		TestTrue(TEXT("The count's old and new text are given"), Diff.TextChanged.Num() == 1 && Diff.TextChanged[0].Contains(TEXT("GoldText")) && Diff.TextChanged[0].Contains(TEXT("15")));
+		TestEqual(TEXT("Nothing moved"), Diff.Moved.Num(), 0);
+		TestFalse(TEXT("An unreadable report is said to be one"), Sub->CompareUmgWidgetDataOptics(Before, TEXT("C:/no/such/file.json")).bValid);
+
+		ADO_NS::FUiLayoutReport A, B;
+		A.Widgets.Add({ TEXT("BuildScroll"), ADO_NS::EUiElementKind::Scroll, FString(), FBox2f(FVector2f(0, 0), FVector2f(100, 100)), 0.0f, 900.0f });
+		B.Widgets = A.Widgets;
+		B.Widgets[0].ScrollOffset = 250.0f;
+		const FADOUiCompareReport Scrolled = Sub->CompareUmgWidgetDataOptics(ADO_NS::SerializeUiLayoutReport(A), ADO_NS::SerializeUiLayoutReport(B));
+		TestTrue(TEXT("Scrolling is reported with its position"), Scrolled.Scrolled.Num() == 1 && Scrolled.Scrolled[0].After == 250.0f && Scrolled.Scrolled[0].End == 900.0f);
+	}
+
+	// 8. What a HUD covers: opaque panels count, bare text doesn't.
+	{
+		FTestScreen S;
+		UBorder* Left = S.Make<UBorder>(TEXT("LeftPanel"));
+		Left->SetBrushColor(FLinearColor(0.02f, 0.02f, 0.03f, 1.0f));
+		S.Place(Left, 0.0f, 0.0f, 480.0f, 1080.0f);
+		S.Place(S.Text(TEXT("Hull 100%"), 24.0f), 1000.0f, 500.0f);
+		const TArray<ADO_NS::FHudPanel> Panels = ADO_NS::FindHudPanels(ADOUiLayout::Collect(S.Root->TakeWidget(), 1920, 1080, S.Dpi), 1920, 1080);
+		TArray<FString> Names;
+		TestEqual(TEXT("A quarter of the screen is covered"), ADO_NS::HudCoverShare(Panels, FBox2f(FVector2f::ZeroVector, FVector2f(1920, 1080)), &Names), 0.25f, 0.02f);
+		TestTrue(TEXT("The panel is named"), Names.Num() == 1 && Names[0] == TEXT("LeftPanel"));
+		TestEqual(TEXT("Half of an object across its edge is covered"), ADO_NS::HudCoverShare(Panels, FBox2f(FVector2f(430, 400), FVector2f(530, 500))), 0.5f, 0.03f);
+		TestEqual(TEXT("Text alone covers nothing"), ADO_NS::HudCoverShare(Panels, FBox2f(FVector2f(1000, 500), FVector2f(1040, 520))), 0.0f);
+		const ADO_NS::FHudPanel Twice[2] = { { TEXT("A"), FBox2f(FVector2f(0, 0), FVector2f(50, 100)) }, { TEXT("B"), FBox2f(FVector2f(0, 0), FVector2f(60, 100)) } };
+		TestEqual(TEXT("Panels over each other count once"), ADO_NS::HudCoverShare(TArray<ADO_NS::FHudPanel>(Twice, 2), FBox2f(FVector2f(0, 0), FVector2f(100, 100)), &Names), 0.6f, 0.03f);
+		TestEqual(TEXT("The one covering most comes first"), Names[0], FString(TEXT("B")));
 	}
 	return true;
 }

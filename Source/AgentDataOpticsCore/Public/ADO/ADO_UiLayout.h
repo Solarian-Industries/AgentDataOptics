@@ -48,6 +48,27 @@ namespace ADO_NS
 		bool bFocusable = false;
 		/** Items in a virtualized list, which only lays out the rows on screen. 0 when not such a list. */
 		int32 TotalItemCount = 0;
+		/** For a scrolling list: how far it is scrolled and how far it can go, in its own units. */
+		float ScrollOffset = 0.0f;
+		float ScrollEnd = 0.0f;
+	};
+
+	/** A mostly opaque part of the HUD. */
+	struct FHudPanel
+	{
+		FString Name;
+		FBox2f Rect = FBox2f(ForceInit);
+	};
+
+	/** A widget on screen, kept so that two reports can be compared. */
+	struct FUiVisibleWidget
+	{
+		FString Name;
+		EUiElementKind Kind = EUiElementKind::Panel;
+		FString Text;
+		FBox2f Rect = FBox2f(ForceInit);
+		float ScrollOffset = 0.0f;
+		float ScrollEnd = 0.0f;
 	};
 
 	enum class EUiFindingSeverity : uint8
@@ -104,6 +125,47 @@ namespace ADO_NS
 		TArray<FUiListReport> Lists;
 		/** Worst first. */
 		TArray<FUiLayoutFinding> Findings;
+		/** Visible text, controls, images and scrolling lists. */
+		TArray<FUiVisibleWidget> Widgets;
+		FString SummaryLog;
+	};
+
+	struct FUiScrollChange
+	{
+		FString WidgetName;
+		float Before = 0.0f;
+		float After = 0.0f;
+		float End = 0.0f;
+	};
+
+	struct FUiListChange
+	{
+		FString WidgetName;
+		int32 RowsBefore = 0;
+		int32 RowsAfter = 0;
+		float AverageFindSecondsBefore = 0.0f;
+		float AverageFindSecondsAfter = 0.0f;
+	};
+
+	/** What changed between two reports of a UI: before and after a click, or an older and a newer version. */
+	struct FUiLayoutDiff
+	{
+		bool bValid = false;
+		bool bChanged = false;
+		/** "BuildButton "Drill rig"" for widgets that are only on one of the two screens. */
+		TArray<FString> Appeared;
+		TArray<FString> Disappeared;
+		/** "GoldText: "12" then "15"" */
+		TArray<FString> TextChanged;
+		TArray<FString> Moved;
+		TArray<FUiScrollChange> Scrolled;
+		/** Lists on both screens, matched by name. */
+		TArray<FUiListChange> Lists;
+		TArray<FString> FixedFindings;
+		TArray<FString> NewFindings;
+		TArray<FString> RemainingFindings;
+		int32 WordsBefore = 0;
+		int32 WordsAfter = 0;
 		FString SummaryLog;
 	};
 
@@ -116,6 +178,18 @@ namespace ADO_NS
 		int32 Width,
 		int32 Height,
 		float MinTextPxAt1080p = 18.0f);
+
+	/** The parts of a HUD that hide what is behind them. Panels seen as covering the whole screen are included. */
+	ADO_API TArray<FHudPanel> FindHudPanels(const TArray<FUiLayoutElement>& Elements, int32 Width, int32 Height);
+
+	/** Share (0..1) of Rect behind any of the panels. OutPanels lists them, the one covering most first. */
+	ADO_API float HudCoverShare(const TArray<FHudPanel>& Panels, const FBox2f& Rect, TArray<FString>* OutPanels = nullptr);
+
+	/** Everything CompareUiLayoutReports needs, as JSON. */
+	ADO_API FString SerializeUiLayoutReport(const FUiLayoutReport& Report);
+
+	/** Each argument is JSON from SerializeUiLayoutReport, or the path of a file that holds it. */
+	ADO_API FUiLayoutDiff CompareUiLayoutReports(const FString& BeforeJsonOrPath, const FString& AfterJsonOrPath);
 
 	/** Where text and bare shapes (icons, buttons without a label) are on screen, for RunUmgHudBufferDataOptics. */
 	ADO_API TArray<FUmgHudRegion> FindContrastRegions(const TArray<FUiLayoutElement>& Elements, int32 Width, int32 Height);

@@ -26,6 +26,8 @@
 #include "GameFramework/Actor.h"
 #include "GameFramework/PlayerController.h"
 #include "GameFramework/WorldSettings.h"
+#include "HAL/PlatformProcess.h"
+#include "HAL/PlatformTime.h"
 #include "Materials/MaterialInterface.h"
 #include "Misc/App.h"
 #include "Misc/CoreDelegates.h"
@@ -44,6 +46,7 @@
 
 #if WITH_EDITOR
 #include "Editor.h"
+#include "ShaderCompiler.h"
 #endif
 
 namespace ADO_NS
@@ -1044,6 +1047,32 @@ namespace ADO_NS
 			AimCamera();
 			Player->SetViewTarget(Camera);
 		}
+		return true;
+	}
+
+	bool WaitForShaders(float MaxSeconds)
+	{
+#if WITH_EDITOR
+		if (!GShaderCompilingManager) return true;
+		const double DeadlineSec = FPlatformTime::Seconds() + MaxSeconds;
+		while (GShaderCompilingManager->IsCompiling() && FPlatformTime::Seconds() < DeadlineSec)
+		{
+			GShaderCompilingManager->ProcessAsyncResults(/*bLimitExecutionTime=*/false, /*bBlockOnGlobalShaderCompletion=*/false);
+			FPlatformProcess::Sleep(0.02f);
+		}
+		return !GShaderCompilingManager->IsCompiling();
+#else
+		return true;
+#endif
+	}
+
+	bool FScopedPlayStepper::Begin(UWorld* World)
+	{
+		if (bActive || !CanStep(World)) return false;
+		WeakWorld = World;
+		Stats = FPlayStepStats();
+		Stats.bSteppedRealPlay = true;
+		bActive = true;
 		return true;
 	}
 
