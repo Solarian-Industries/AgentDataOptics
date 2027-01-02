@@ -314,7 +314,7 @@ namespace ADOUiLayout
 						SmallestPx = SmallestPx > 0.0f ? FMath::Min(SmallestPx, El.TextPx) : El.TextPx;
 						Label.Text += (Label.Text.IsEmpty() ? TEXT("") : TEXT(" ")) + Words;
 						// Seen from the front, the widget's left edge is at the largest Y and its top at the largest Z.
-						Label.TextBoxes.Add(FBox(
+						if (Widget->GetGeometryMode() == EWidgetGeometryMode::Plane) Label.TextBoxes.Add(FBox(
 							FVector(Panel.Min.X, Panel.Max.Y - El.Rect.Max.X, Panel.Max.Z - El.Rect.Max.Y),
 							FVector(Panel.Max.X, Panel.Max.Y - El.Rect.Min.X, Panel.Max.Z - El.Rect.Min.Y)));
 					}

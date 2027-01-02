@@ -1066,8 +1066,10 @@ namespace ADO_NS
 			const FUiVisibleWidget* const* Found = Old.Find(Pair.Key);
 			if (!Found) continue;
 			const FVector2f By = Pair.Value->Rect.Min - (*Found)->Rect.Min;
-			const bool bInScrolled = Pair.Value->Kind != EUiElementKind::Scroll
-				&& ScrolledAreas.ContainsByPredicate([&Pair](const FBox2f& Area) { return Area.IsInsideOrOn(Pair.Value->Rect.GetCenter()); });
+			const bool bInScrolled = ScrolledAreas.ContainsByPredicate([&Pair](const FBox2f& Area)
+			{
+				return Area != Pair.Value->Rect && Area.IsInsideOrOn(Pair.Value->Rect.GetCenter()); // a list isn't inside itself
+			});
 			if (By.Size() > 4.0f && !bInScrolled) Diff.Moved.Add(FString::Printf(TEXT("%s by %.0f, %.0f px"), *DescribeWidget(*Pair.Value), By.X, By.Y));
 		}
 
